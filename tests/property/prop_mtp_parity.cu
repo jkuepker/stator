@@ -1,0 +1,1090 @@
+// tests/property/prop_mtp_parity.cu — randomized property suite for the Qwen4 MTP speculative-step optimizer
+// (src/models/qwen4/qwen4_mtp_opt.{hpp,cpp}, kernels/qw4_mtp_exact.cu) and the commit-by-replay parity it relies on.
+//
+// Properties (SplitMix64-seeded; every GPU check is a bitwise memcmp / exact integer oracle):
+//   3. (pure CPU, runs first) AcceptanceTracker / Qwen4MtpOptimizer: 1 <= K <= max_k (0 when disabled), monotonicity
+//      (pointwise-higher acceptance never yields a smaller K / EWMA from identical state), sustained 0% throttles to 1,
+//      sustained 100% recovers to max_k, reset() restores the exact initial state, env parsing (STATOR_QWEN4_MTP_K,
+//      STATOR_NO_V02_MTP rollback) incl. one setenv round trip, verdict decode validation.
+//   1. qw4_mtp_write_pos / qw4_mtp_chain_prep / qw4_mtp_verdict_greedy for K = 0..7, P_c up to INT32_MAX - 7 and
+//      EVERY match length m = 0..K (all (K, m) pairs are enumerated first): exact int32 outputs vs a CPU oracle, zero
+//      out-of-bounds writes (canary guard words on both sides of every output buffer, interior pre-filled with the
+//      canary so a missed write is caught), greedy targets incl. equal-max ties (lowest id wins), negative / subnormal
+//      / huge logits and +huge padding columns that must never be read. Both the sampler-composed path
+//      (Qwen4MtpOptimizer::run_greedy_verdict) and the precomputed-trunk path are covered.
+//   2. Commit parity for R = K + 1 verify rows, EVERY n_commit a = 1..K+1 (the `.accepted` of GdnReplayArgs /
+//      RingCommitArgs / QsaTailCommitArgs): batched gdn_conv + gdn_recurrent(write_tape) + (a < R ? gdn_replay +
+//      ring_commit : the verify pass's own state) == a sequential R = 1 chain, bit for bit (GDN state, conv ring, per-row
+//      y / out rows); qsa_compress(R) + qsa_tail_commit(a) == a sequential qsa_compress(1) + qsa_tail_commit(1) chain
+//      (tail + committed pool groups), with default and non-default k_stride.
+//
+// Seed: `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED (0x.. ok); default fixed. Exit: 0 pass, 1 fail, 77 no CUDA
+// device (property 3 still runs first), 2 usage.
+
+#include "models/qwen4/kernels/qwen4_kernels.hpp"
+#include "models/qwen4/qwen4_mtp_opt.hpp"
+
+#include "stator/cuda_ctx.hpp"
+#include "stator/kernels.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cinttypes>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+using stator::BufferView;
+using stator::CudaBuffer;
+using stator::CudaDevice;
+using stator::CudaStream;
+using stator::ErrorCode;
+using stator::MemKind;
+using stator::SamplerDispatchParams;
+using stator::Status;
+using namespace stator::qwen4;
+
+namespace {
+
+constexpr uint64_t kDefaultSeed = 0x4D5450A21117A5EDULL;
+constexpr uint8_t  kSentinel    = 0xA5u;
+constexpr uint32_t kGuard       = 4;                                  // guard words on each side of an int32 buffer
+constexpr int32_t  kCanary      = static_cast<int32_t>(0xC0DEC0DEu);
+
+// =================================================================================================================
+// Reporting
+// =================================================================================================================
+uint64_t g_seed     = kDefaultSeed;
+int      g_checks   = 0;
+int      g_failures = 0;
+
+__attribute__((format(printf, 2, 3))) bool chk(bool ok, const char* f, ...) {
+    ++g_checks;
+    if (!ok) {
+        ++g_failures;
+    }
+    std::printf("  [%s] ", ok ? "PASS" : "FAIL");
+    va_list ap;
+    va_start(ap, f);
+    std::vprintf(f, ap);
+    va_end(ap);
+    std::printf("\n");
+    return ok;
+}
+
+void section(const char* title) {
+    std::printf("\n== %s ==\n", title);
+}
+
+void print_summary() {
+    std::printf("\n=== prop_mtp_parity: %d checks, %d failures (seed 0x%016" PRIx64 ") ===\n", g_checks, g_failures,
+                g_seed);
+}
+
+// First few failure details only (keeps logs readable).
+struct Tally {
+    size_t bad  = 0;
+    size_t seen = 0;
+    __attribute__((format(printf, 2, 3))) void fail(const char* f, ...) {
+        ++bad;
+        if (bad > 6) {
+            return;
+        }
+        std::printf("    ! ");
+        va_list ap;
+        va_start(ap, f);
+        std::vprintf(f, ap);
+        va_end(ap);
+        std::printf("\n");
+    }
+};
+
+// =================================================================================================================
+// SplitMix64 (all randomness from raw bits: reproducible across standard libraries)
+// =================================================================================================================
+struct SplitMix64 {
+    uint64_t s = 0;
+    uint64_t next() {
+        uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    uint32_t u32() { return static_cast<uint32_t>(next() >> 32); }
+    uint32_t below(uint32_t n) { return static_cast<uint32_t>((uint64_t(u32()) * n) >> 32); } // n > 0
+    double   unit() { return double(next() >> 11) * (1.0 / 9007199254740992.0); }             // [0, 1)
+};
+
+SplitMix64 g_rng;
+
+float uni(float lo, float hi) {
+    return lo + (hi - lo) * static_cast<float>(g_rng.unit());
+}
+
+uint32_t fbits(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+
+float bitsf(uint32_t u) {
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+// IEEE RNE FP32 -> BF16 (NaN quietened).
+uint16_t f2bf(float f) {
+    uint32_t u = fbits(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+std::vector<uint16_t> rbf16(size_t n, float lo, float hi) {
+    std::vector<uint16_t> v(n);
+    for (uint16_t& x : v) {
+        x = f2bf(uni(lo, hi));
+    }
+    return v;
+}
+
+std::vector<float> rf32(size_t n, float lo, float hi) {
+    std::vector<float> v(n);
+    for (float& x : v) {
+        x = uni(lo, hi);
+    }
+    return v;
+}
+
+// =================================================================================================================
+// Property 3 (pure CPU): AcceptanceTracker / Qwen4MtpOptimizer / env parsing / verdict decode
+// =================================================================================================================
+Qwen4MtpOptimizer make_opt(uint32_t engine_k, bool v02, MtpEnvK::Kind kind, uint32_t k) {
+    MtpOptimizerConfig c;
+    c.engine_k = engine_k;
+    c.v02      = v02;
+    c.env.kind = kind;
+    c.env.k    = k;
+    return Qwen4MtpOptimizer(c);
+}
+
+void prop_tracker_bounds() {
+    section("Property 3a: AcceptanceTracker bounds (1 <= K <= max_k when enabled, 0 when disabled)");
+    Tally t;
+    for (uint32_t trial = 0; trial < 400; ++trial) {
+        const uint32_t max_k = g_rng.below(11); // 0 (disabled) .. 10 (>7 clamps)
+        const uint32_t eff   = max_k == 0u ? 0u : std::min(max_k, kMaxMtpK);
+        AcceptanceTracker tr(max_k);
+        if (tr.max_k() != eff || tr.current_k() != eff || tr.enabled() != (eff != 0u)) {
+            t.fail("trial %u: init max_k=%u k=%u (want %u)", trial, tr.max_k(), tr.current_k(), eff);
+        }
+        for (uint32_t s = 0; s < 200; ++s) {
+            const uint32_t ran = g_rng.below(10);          // 0..9 (0 is ignored)
+            const uint32_t acc = g_rng.below(ran + 3u);    // may exceed `ran` (clamped)
+            tr.observe(acc, ran);
+            const uint32_t k = tr.current_k();
+            const bool     ok = eff == 0u ? (k == 0u) : (k >= 1u && k <= eff);
+            if (!ok || tr.ewma_q16() < 0 || tr.ewma_q16() > AcceptanceTracker::kOne) {
+                t.fail("trial %u step %u: k=%u ewma=%d eff=%u", trial, s, k, tr.ewma_q16(), eff);
+                break;
+            }
+        }
+    }
+    chk(t.bad == 0, "tracker K stays in [1, max_k] (0 when disabled), EWMA in [0, 1] (%zu bad)", t.bad);
+}
+
+void prop_tracker_monotone() {
+    section("Property 3b: monotonicity, throttle-down, recovery, reset");
+    Tally mono;
+    Tally sustained;
+    Tally reset_t;
+    for (uint32_t trial = 0; trial < 300; ++trial) {
+        const uint32_t max_k = 1u + g_rng.below(kMaxMtpK);
+        AcceptanceTracker base(max_k);
+        const uint32_t warm = g_rng.below(40);
+        for (uint32_t i = 0; i < warm; ++i) {
+            const uint32_t p = 1u + g_rng.below(kMaxMtpK);
+            base.observe(g_rng.below(p + 1u), p);
+        }
+        // Pointwise-higher acceptance, identical proposals.
+        AcceptanceTracker hi = base;
+        AcceptanceTracker lo = base;
+        for (uint32_t i = 0; i < 80; ++i) {
+            const uint32_t p     = 1u + g_rng.below(kMaxMtpK);
+            const uint32_t acc_b = g_rng.below(p + 1u);
+            const uint32_t acc_a = acc_b + g_rng.below(p - acc_b + 1u);
+            hi.observe(acc_a, p);
+            lo.observe(acc_b, p);
+            if (hi.current_k() < lo.current_k() || hi.ewma_q16() < lo.ewma_q16()) {
+                mono.fail("trial %u step %u: hi k=%u/%d < lo k=%u/%d", trial, i, hi.current_k(), hi.ewma_q16(),
+                          lo.current_k(), lo.ewma_q16());
+                break;
+            }
+        }
+        // Sustained 100% vs 0% from the identical initial state.
+        AcceptanceTracker all(max_k), none(max_k);
+        uint32_t          prev_all = all.current_k(), prev_none = none.current_k();
+        for (uint32_t i = 0; i < 100; ++i) {
+            const uint32_t p = 1u + g_rng.below(kMaxMtpK);
+            all.observe(p, p);
+            none.observe(0u, p);
+            if (all.current_k() < none.current_k() || all.current_k() < prev_all || none.current_k() > prev_none) {
+                sustained.fail("trial %u step %u: all=%u none=%u", trial, i, all.current_k(), none.current_k());
+                break;
+            }
+            prev_all  = all.current_k();
+            prev_none = none.current_k();
+        }
+        if (all.current_k() != max_k || none.current_k() != 1u) {
+            sustained.fail("trial %u: end all=%u (want %u) none=%u (want 1)", trial, all.current_k(), max_k,
+                           none.current_k());
+        }
+        // Recovery after a collapse.
+        for (uint32_t i = 0; i < 100; ++i) {
+            none.observe(4u, 4u);
+        }
+        if (none.current_k() != max_k) {
+            sustained.fail("trial %u: no recovery to max_k (%u != %u)", trial, none.current_k(), max_k);
+        }
+        // reset() restores the exact initial state.
+        none.reset();
+        if (!(none == AcceptanceTracker(max_k)) || none.steps() != 0u || none.current_k() != max_k) {
+            reset_t.fail("trial %u: reset state differs", trial);
+        }
+    }
+    chk(mono.bad == 0, "pointwise-higher acceptance never yields smaller K / EWMA (%zu bad)", mono.bad);
+    chk(sustained.bad == 0, "sustained 100%% >= sustained 0%%, 0%% throttles to K=1, 100%% recovers to max_k (%zu bad)",
+        sustained.bad);
+    chk(reset_t.bad == 0, "reset() restores the exact initial tracker state (%zu bad)", reset_t.bad);
+}
+
+void prop_env_and_optimizer() {
+    section("Property 3c: env parsing, STATOR_NO_V02_MTP rollback, Qwen4MtpOptimizer K selection");
+    {
+        struct Case {
+            const char*      v;
+            MtpEnvK::Kind    kind;
+            uint32_t         k;
+        };
+        const Case cases[] = {
+            {nullptr, MtpEnvK::Kind::Unset, 0},    {"", MtpEnvK::Kind::Unset, 0},
+            {"0", MtpEnvK::Kind::Disabled, 0},     {"00", MtpEnvK::Kind::Disabled, 0},
+            {"1", MtpEnvK::Kind::Fixed, 1},        {"4", MtpEnvK::Kind::Fixed, 4},
+            {"7", MtpEnvK::Kind::Fixed, 7},        {"07", MtpEnvK::Kind::Fixed, 7},
+            {"8", MtpEnvK::Kind::Invalid, 0},      {"-1", MtpEnvK::Kind::Invalid, 0},
+            {"abc", MtpEnvK::Kind::Invalid, 0},    {"4x", MtpEnvK::Kind::Invalid, 0},
+            {" 4", MtpEnvK::Kind::Invalid, 0},     {"99999", MtpEnvK::Kind::Invalid, 0},
+            {"+3", MtpEnvK::Kind::Invalid, 0},     {"3.0", MtpEnvK::Kind::Invalid, 0},
+        };
+        Tally t;
+        for (const Case& c : cases) {
+            const MtpEnvK e = parse_mtp_k_env(c.v);
+            if (e.kind != c.kind || (c.kind == MtpEnvK::Kind::Fixed && e.k != c.k)) {
+                t.fail("parse_mtp_k_env('%s') -> kind %d k %u", c.v != nullptr ? c.v : "(null)",
+                       static_cast<int>(e.kind), e.k);
+            }
+        }
+        const char* yes[] = {"1"};
+        const char* no[]  = {nullptr, "", "0", "11", "true", " 1", "2"};
+        for (const char* v : yes) {
+            if (!parse_no_v02_mtp_env(v)) {
+                t.fail("parse_no_v02_mtp_env('%s') should be true", v);
+            }
+        }
+        for (const char* v : no) {
+            if (parse_no_v02_mtp_env(v)) {
+                t.fail("parse_no_v02_mtp_env('%s') should be false", v != nullptr ? v : "(null)");
+            }
+        }
+        chk(t.bad == 0, "STATOR_QWEN4_MTP_K / STATOR_NO_V02_MTP pure parsers (%zu bad)", t.bad);
+    }
+    {
+        Tally t;
+        // engine without MTP
+        {
+            Qwen4MtpOptimizer o = make_opt(0, true, MtpEnvK::Kind::Unset, 0);
+            if (o.enabled() || o.select_k() != 0u || o.use_device_verdict()) t.fail("engine_k=0 must disable");
+        }
+        // adaptive default: ceiling min(4, engine_k)
+        for (uint32_t engine_k = 1; engine_k <= kMaxMtpK; ++engine_k) {
+            const uint32_t want = std::min(kDefaultMtpK, engine_k);
+            Qwen4MtpOptimizer o = make_opt(engine_k, true, MtpEnvK::Kind::Unset, 0);
+            if (!o.enabled() || !o.adaptive() || o.max_k() != want || o.select_k() != want ||
+                !o.use_device_verdict() || !o.is_v02_enabled()) {
+                t.fail("adaptive engine_k=%u: max_k=%u select=%u (want %u)", engine_k, o.max_k(), o.select_k(), want);
+            }
+            if (o.select_k(0) != 0u || o.select_k(1) != 1u || o.select_k(kMaxMtpK) != want) {
+                t.fail("adaptive engine_k=%u: cap handling", engine_k);
+            }
+            for (uint32_t i = 0; i < 60; ++i) o.observe(0, o.select_k());
+            if (o.select_k() != 1u) t.fail("adaptive engine_k=%u: no throttle to 1 (%u)", engine_k, o.select_k());
+            for (uint32_t i = 0; i < 60; ++i) o.observe(o.select_k(), o.select_k());
+            if (o.select_k() != want) t.fail("adaptive engine_k=%u: no recovery (%u != %u)", engine_k, o.select_k(), want);
+            o.observe(0, 0); // ran_k == 0 is ignored
+            for (uint32_t i = 0; i < 60; ++i) o.observe(0, o.select_k());
+            o.reset();
+            if (o.select_k() != want) t.fail("adaptive engine_k=%u: reset", engine_k);
+        }
+        // invalid env falls back to adaptive
+        {
+            Qwen4MtpOptimizer o = make_opt(7, true, MtpEnvK::Kind::Invalid, 0);
+            if (!o.adaptive() || o.max_k() != kDefaultMtpK) t.fail("invalid env must be ignored");
+        }
+        // env disabled
+        {
+            Qwen4MtpOptimizer o = make_opt(7, true, MtpEnvK::Kind::Disabled, 0);
+            if (o.enabled() || o.select_k() != 0u || o.use_device_verdict()) t.fail("env K=0 must disable");
+        }
+        // env fixed: K independent of engine_k and of acceptance history
+        for (uint32_t fk = 1; fk <= kMaxMtpK; ++fk) {
+            Qwen4MtpOptimizer o = make_opt(1 + g_rng.below(kMaxMtpK), true, MtpEnvK::Kind::Fixed, fk);
+            for (uint32_t i = 0; i < 40; ++i) o.observe(0, o.select_k());
+            if (o.adaptive() || o.select_k() != fk || o.select_k(fk + 1u) != fk || (fk > 1u && o.select_k(fk - 1u) != fk - 1u)) {
+                t.fail("fixed K=%u: select=%u", fk, o.select_k());
+            }
+        }
+        // rollback: v0.1.0 behaviour (fixed engine_k, env ignored, no device verdict)
+        for (uint32_t engine_k = 1; engine_k <= kMaxMtpK; ++engine_k) {
+            Qwen4MtpOptimizer o = make_opt(engine_k, false, MtpEnvK::Kind::Fixed, 1 + g_rng.below(kMaxMtpK));
+            for (uint32_t i = 0; i < 40; ++i) o.observe(0, o.select_k());
+            if (o.is_v02_enabled() || o.adaptive() || o.use_device_verdict() || o.select_k() != engine_k) {
+                t.fail("rollback engine_k=%u: select=%u", engine_k, o.select_k());
+            }
+            Qwen4MtpOptimizer d = make_opt(engine_k, false, MtpEnvK::Kind::Disabled, 0);
+            if (d.select_k() != engine_k) t.fail("rollback must ignore env K=0");
+        }
+        // engine_k above kMaxMtpK clamps
+        {
+            Qwen4MtpOptimizer o = make_opt(99, false, MtpEnvK::Kind::Unset, 0);
+            if (o.select_k() != kMaxMtpK) t.fail("engine_k clamp");
+        }
+        // accepted_drafts <-> committed_rows
+        for (uint32_t m = 0; m <= kMaxMtpK; ++m) {
+            const uint32_t c = Qwen4MtpOptimizer::committed_rows_of(m);
+            if (c != m + 1u || Qwen4MtpOptimizer::accepted_drafts_of(c) != m) t.fail("rows/accepted mapping m=%u", m);
+        }
+        chk(t.bad == 0, "Qwen4MtpOptimizer: adaptive / env-fixed / env-disabled / rollback / caps / reset (%zu bad)", t.bad);
+    }
+    {
+        // One real setenv / unsetenv round trip through config_from_environment.
+        Tally       t;
+        const char* old_a = std::getenv("STATOR_NO_V02_MTP");
+        const char* old_b = std::getenv("STATOR_QWEN4_MTP_K");
+        const std::string sa = old_a != nullptr ? old_a : "";
+        const std::string sb = old_b != nullptr ? old_b : "";
+        const bool        ha = old_a != nullptr, hb = old_b != nullptr;
+        ::unsetenv("STATOR_NO_V02_MTP");
+        ::unsetenv("STATOR_QWEN4_MTP_K");
+        {
+            Qwen4MtpOptimizer o(Qwen4MtpOptimizer::config_from_environment(7));
+            if (!o.is_v02_enabled() || !o.adaptive() || o.select_k() != kDefaultMtpK) t.fail("default env");
+        }
+        ::setenv("STATOR_QWEN4_MTP_K", "3", 1);
+        {
+            Qwen4MtpOptimizer o(Qwen4MtpOptimizer::config_from_environment(7));
+            if (o.env_k_override().kind != MtpEnvK::Kind::Fixed || o.select_k() != 3u) t.fail("env K=3");
+        }
+        ::setenv("STATOR_QWEN4_MTP_K", "0", 1);
+        {
+            Qwen4MtpOptimizer o(Qwen4MtpOptimizer::config_from_environment(7));
+            if (o.enabled()) t.fail("env K=0");
+        }
+        ::setenv("STATOR_QWEN4_MTP_K", "banana", 1);
+        {
+            Qwen4MtpOptimizer o(Qwen4MtpOptimizer::config_from_environment(7));
+            if (o.env_k_override().kind != MtpEnvK::Kind::Invalid || !o.adaptive()) t.fail("env invalid");
+        }
+        ::setenv("STATOR_QWEN4_MTP_K", "3", 1);
+        ::setenv("STATOR_NO_V02_MTP", "1", 1);
+        {
+            Qwen4MtpOptimizer o(Qwen4MtpOptimizer::config_from_environment(5));
+            if (o.is_v02_enabled() || o.use_device_verdict() || o.select_k() != 5u) t.fail("STATOR_NO_V02_MTP=1");
+        }
+        if (ha) ::setenv("STATOR_NO_V02_MTP", sa.c_str(), 1); else ::unsetenv("STATOR_NO_V02_MTP");
+        if (hb) ::setenv("STATOR_QWEN4_MTP_K", sb.c_str(), 1); else ::unsetenv("STATOR_QWEN4_MTP_K");
+        chk(t.bad == 0, "config_from_environment setenv / unsetenv round trip (%zu bad)", t.bad);
+    }
+    {
+        // decode_verdict: valid vectors round trip, corrupt ones are rejected.
+        Tally t;
+        for (uint32_t trial = 0; trial < 300; ++trial) {
+            const uint32_t k = g_rng.below(kMaxMtpK + 1u);
+            const uint32_t m = g_rng.below(k + 1u);
+            std::vector<int32_t> v(k + 2u, kMtpVerdictPad);
+            v[0] = static_cast<int32_t>(m);
+            for (uint32_t i = 0; i <= m; ++i) v[1u + i] = static_cast<int32_t>(g_rng.below(248320u));
+            MtpVerdict out;
+            Status     st = Qwen4MtpOptimizer::decode_verdict(v.data(), k, &out);
+            bool       ok = st.ok() && out.accepted_drafts == m && out.committed_rows == m + 1u && out.emitted_count == m + 1u;
+            for (uint32_t i = 0; ok && i <= m; ++i) ok = out.tokens[i] == v[1u + i];
+            if (!ok) t.fail("trial %u: decode k=%u m=%u", trial, k, m);
+            if (m < k) {
+                std::vector<int32_t> w = v;
+                w[m + 2u + g_rng.below(k - m)] = 5; // corrupt one padding word
+                if (Qwen4MtpOptimizer::decode_verdict(w.data(), k, &out).ok()) t.fail("trial %u: corrupt padding accepted", trial);
+            }
+            std::vector<int32_t> bad_m = v;
+            bad_m[0] = static_cast<int32_t>(k + 1u);
+            if (Qwen4MtpOptimizer::decode_verdict(bad_m.data(), k, &out).ok()) t.fail("trial %u: m > K accepted", trial);
+            bad_m[0] = -1;
+            if (Qwen4MtpOptimizer::decode_verdict(bad_m.data(), k, &out).ok()) t.fail("trial %u: m < 0 accepted", trial);
+        }
+        chk(t.bad == 0, "decode_verdict validates range of m and the -1 padding of verdict[m+2 .. K+1] (%zu bad)", t.bad);
+    }
+}
+
+// =================================================================================================================
+// GPU harness
+// =================================================================================================================
+struct Gpu {
+    std::unique_ptr<CudaDevice> dev;
+    std::unique_ptr<CudaStream> stream;
+    Qwen4Kernels                k;
+};
+
+Gpu* g_gpu = nullptr;
+
+[[noreturn]] void fatal(const char* what, const char* msg) {
+    ++g_failures;
+    std::fprintf(stderr, "FATAL: %s: %s (seed 0x%016" PRIx64 ") -- aborting (CUDA context errors are sticky)\n", what,
+                 msg, g_seed);
+    std::printf("  [FAIL] FATAL: %s: %s\n", what, msg);
+    print_summary();
+    std::fflush(stdout);
+    std::exit(1);
+}
+
+struct Buf {
+    CudaBuffer cb;
+    uint8_t*   h() const { return static_cast<uint8_t*>(cb.host_ptr); }
+    template <typename T>
+    T* as() const {
+        return static_cast<T*>(cb.host_ptr);
+    }
+    BufferView view() const { return cb.view(); }
+    BufferView at(uint64_t off, uint64_t len) const { return cb.view(off, len); }
+    uint64_t   bytes() const { return cb.size; }
+};
+
+Buf make_buf(uint64_t bytes, bool pinned = false) {
+    Buf          b;
+    const uint64_t n  = std::max<uint64_t>(bytes, 16);
+    const Status st = pinned ? g_gpu->dev->alloc_pinned_mapped(n, &b.cb) : g_gpu->dev->alloc_managed(n, 256, &b.cb);
+    if (!st.ok() || b.cb.host_ptr == nullptr) {
+        fatal(pinned ? "alloc_pinned_mapped" : "alloc_managed", st.message.c_str());
+    }
+    std::memset(b.cb.host_ptr, 0, size_t(b.cb.size));
+    return b;
+}
+
+template <typename T>
+Buf buf_from(const std::vector<T>& v) {
+    Buf b = make_buf(uint64_t(v.size()) * sizeof(T));
+    std::memcpy(b.h(), v.data(), v.size() * sizeof(T));
+    return b;
+}
+
+std::vector<uint8_t> image(const Buf& b) {
+    return std::vector<uint8_t>(b.h(), b.h() + b.bytes());
+}
+
+bool same_bytes(const Buf& a, const Buf& b, uint64_t bytes) {
+    return std::memcmp(a.h(), b.h(), size_t(bytes)) == 0;
+}
+
+// int32 buffer with kGuard canary words on each side. The interior is also canary-filled so that a missed write shows.
+struct Guarded {
+    Buf      b;
+    uint32_t n = 0;
+    int32_t* data() const { return b.as<int32_t>() + kGuard; }
+    BufferView view() const { return b.at(uint64_t(kGuard) * 4u, uint64_t(n) * 4u); }
+    void fill_canary() const {
+        int32_t* p = b.as<int32_t>();
+        for (uint32_t i = 0; i < n + 2u * kGuard; ++i) p[i] = kCanary;
+    }
+    bool guards_ok() const {
+        const int32_t* p = b.as<int32_t>();
+        for (uint32_t i = 0; i < kGuard; ++i) {
+            if (p[i] != kCanary || p[kGuard + n + i] != kCanary) return false;
+        }
+        return true;
+    }
+};
+
+Guarded make_guarded(uint32_t n, bool pinned) {
+    Guarded g;
+    g.n = n;
+    g.b = make_buf(uint64_t(n + 2u * kGuard) * 4u, pinned);
+    g.fill_canary();
+    return g;
+}
+
+template <typename F>
+Status frame(F&& enc) {
+    CudaStream&       s   = *g_gpu->stream;
+    const Status      est = enc(s);
+    const Status      sst = s.synchronize();
+    const cudaError_t ce  = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        fatal(cudaGetErrorName(ce), cudaGetErrorString(ce));
+    }
+    if (!sst.ok()) {
+        fatal("CudaStream::synchronize", sst.message.c_str());
+    }
+    return est;
+}
+
+const Qwen4Kernels& K() {
+    return g_gpu->k;
+}
+
+#define PROP_TRY(expr)                       \
+    do {                                     \
+        const ::stator::Status _ps = (expr); \
+        if (!_ps.ok()) {                     \
+            return _ps;                      \
+        }                                    \
+    } while (0)
+
+template <typename F>
+bool run_ok(const char* what, F&& enc) {
+    const Status st = frame(std::forward<F>(enc));
+    if (!st.ok()) {
+        chk(false, "%s: dispatch failed: %s", what, st.message.c_str());
+        return false;
+    }
+    return true;
+}
+
+// =================================================================================================================
+// Property 1: position prep + greedy verdict
+// =================================================================================================================
+uint32_t cpu_argmax(const float* row, uint32_t vocab) {
+    uint32_t best = 0;
+    for (uint32_t i = 1; i < vocab; ++i) {
+        if (row[i] > row[best]) best = i; // strict: lowest id wins ties (+0 == -0)
+    }
+    return best;
+}
+
+void fill_logit_row(float* row, uint32_t vocab, uint32_t stride) {
+    const uint32_t regime = g_rng.below(6);
+    for (uint32_t i = 0; i < vocab; ++i) {
+        switch (regime) {
+            case 0: row[i] = uni(-10.0f, 10.0f); break;
+            case 1: row[i] = -uni(1.0e30f, 3.0e38f); break;                          // large negative
+            case 2: {                                                                 // subnormals, both signs
+                const uint32_t mant = static_cast<uint32_t>(g_rng.next() & 0x007FFFFFu);
+                row[i] = bitsf(mant | (g_rng.below(2) != 0u ? 0x80000000u : 0u));
+                break;
+            }
+            case 3: row[i] = uni(1.0e30f, 3.0e38f); break;                            // large positive
+            case 4: row[i] = (g_rng.below(2) != 0u) ? 0.0f : -0.0f; break;           // all ties (+-0)
+            default: row[i] = uni(-3.0f, 3.0f); break;
+        }
+    }
+    if (regime == 5 || regime == 0) { // duplicate the maximum at 1..3 other positions: lowest id must win
+        const uint32_t m   = cpu_argmax(row, vocab);
+        const uint32_t dup = g_rng.below(4);
+        for (uint32_t d = 0; d < dup; ++d) row[g_rng.below(vocab)] = row[m];
+    }
+    for (uint32_t i = vocab; i < stride; ++i) row[i] = 3.0e38f; // padding: must never be a candidate
+}
+
+struct VerdictCase {
+    uint32_t k;
+    uint32_t m_target;
+};
+
+void prop_pos_and_verdict() {
+    section("Property 1: qw4_mtp_write_pos / chain_prep / verdict_greedy (K = 0..7, every match length m = 0..K)");
+    static const uint32_t kPcEdges[] = {0u,      1u,      2u,       3u,       4u,       5u,       255u,
+                                        256u,    4095u,   4096u,    65535u,   65536u,   131071u,  262143u,
+                                        262144u, 262145u, 1u << 20, 1u << 22, 0x7FFFFFF0u, uint32_t(INT32_MAX) - kMaxMtpK};
+    constexpr uint32_t kNumEdges = sizeof(kPcEdges) / sizeof(kPcEdges[0]);
+
+    std::vector<VerdictCase> cases;
+    for (uint32_t k = 0; k <= kMaxMtpK; ++k) {
+        for (uint32_t m = 0; m <= k; ++m) cases.push_back({k, m});
+    }
+    const size_t enumerated = cases.size();
+    for (uint32_t i = 0; i < 400; ++i) {
+        const uint32_t k = g_rng.below(16) == 0u ? 0u : 1u + g_rng.below(kMaxMtpK);
+        cases.push_back({k, g_rng.below(k + 1u)});
+    }
+
+    Tally pos_t, chain_t, verdict_t, trunk_t, oob_t;
+    size_t coverage[kMaxMtpK + 1][kMaxMtpK + 1] = {};
+    const Qwen4MtpOptimizer opt = make_opt(kMaxMtpK, true, MtpEnvK::Kind::Unset, 0);
+
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const uint32_t k   = cases[ci].k;
+        const uint32_t mt  = cases[ci].m_target;
+        const uint32_t p_c = (g_rng.below(2) != 0u) ? kPcEdges[g_rng.below(kNumEdges)] : g_rng.below(1u << 22);
+        const int32_t  anchor = static_cast<int32_t>(g_rng.below(248320u));
+        CudaStream&    cs     = *g_gpu->stream;
+
+        // ---- mtp_pos: by value, then via device scalar ----
+        for (int variant = 0; variant < 2; ++variant) {
+            const Guarded pos = make_guarded(mtp_pos_ints(k), true);
+            Buf           pc  = make_buf(16, true);
+            pc.as<int32_t>()[0] = static_cast<int32_t>(p_c);
+            Status st;
+            if (variant == 0) {
+                st = frame([&](CudaStream& s) { return dispatch_mtp_write_pos(s, pos.view(), k, p_c); });
+            } else {
+                st = frame([&](CudaStream& s) { return dispatch_mtp_write_pos(s, pos.view(), k, 0u, pc.at(0, 4)); });
+            }
+            if (!st.ok()) {
+                pos_t.fail("case %zu: write_pos failed: %s", ci, st.message.c_str());
+                continue;
+            }
+            for (uint32_t i = 0; i < mtp_pos_ints(k); ++i) {
+                const int32_t want = static_cast<int32_t>(p_c + i / 3u);
+                if (pos.data()[i] != want) {
+                    pos_t.fail("case %zu (K=%u P_c=%u var=%d): pos[%u]=%d want %d", ci, k, p_c, variant, i,
+                               pos.data()[i], want);
+                    break;
+                }
+            }
+            if (!pos.guards_ok()) oob_t.fail("case %zu: write_pos wrote outside mtp_pos (K=%u)", ci, k);
+        }
+
+        // ---- chain_prep: positions + draft_tok[0] = anchor, draft_tok[1..K] untouched ----
+        for (int variant = 0; variant < 2; ++variant) {
+            const Guarded pos   = make_guarded(mtp_pos_ints(k), true);
+            const Guarded draft = make_guarded(k + 1u, true);
+            std::vector<int32_t> before(k + 1u);
+            for (uint32_t i = 1; i <= k; ++i) {
+                before[i]        = static_cast<int32_t>(g_rng.below(248320u));
+                draft.data()[i]  = before[i];
+            }
+            Buf pc = make_buf(16, true);
+            Buf an = make_buf(16, true);
+            pc.as<int32_t>()[0] = static_cast<int32_t>(p_c);
+            an.as<int32_t>()[0] = anchor;
+            Status st;
+            if (variant == 0) {
+                st = frame([&](CudaStream& s) {
+                    return dispatch_mtp_chain_prep(s, pos.view(), draft.view(), k, p_c, anchor);
+                });
+            } else {
+                st = frame([&](CudaStream& s) {
+                    return dispatch_mtp_chain_prep(s, pos.view(), draft.view(), k, 0u, 0, pc.at(0, 4), an.at(0, 4));
+                });
+            }
+            if (!st.ok()) {
+                chain_t.fail("case %zu: chain_prep failed: %s", ci, st.message.c_str());
+                continue;
+            }
+            bool ok = draft.data()[0] == anchor;
+            for (uint32_t i = 1; i <= k; ++i) ok = ok && draft.data()[i] == before[i];
+            for (uint32_t i = 0; i < mtp_pos_ints(k); ++i) ok = ok && pos.data()[i] == static_cast<int32_t>(p_c + i / 3u);
+            if (!ok) chain_t.fail("case %zu (K=%u P_c=%u var=%d): chain_prep result mismatch", ci, k, p_c, variant);
+            if (!pos.guards_ok() || !draft.guards_ok()) oob_t.fail("case %zu: chain_prep out-of-bounds write", ci);
+        }
+
+        // ---- verdict ----
+        const uint32_t R      = k + 1u;
+        const uint32_t vocab  = 16u + g_rng.below(1500);
+        const uint32_t stride = vocab + g_rng.below(3) * g_rng.below(9);
+        Buf            logits = make_buf(uint64_t(R) * stride * 4u);
+        std::vector<uint32_t> trunk_ref(R);
+        for (uint32_t r = 0; r < R; ++r) {
+            float* row = logits.as<float>() + size_t(r) * stride;
+            fill_logit_row(row, vocab, stride);
+            trunk_ref[r] = cpu_argmax(row, vocab);
+        }
+        const Guarded draft = make_guarded(R, true);
+        draft.data()[0]     = anchor;
+        for (uint32_t t = 0; t < k; ++t) {
+            if (t < mt) {
+                draft.data()[t + 1u] = static_cast<int32_t>(trunk_ref[t]);
+            } else if (t == mt) {
+                draft.data()[t + 1u] = static_cast<int32_t>((trunk_ref[t] + 1u + g_rng.below(vocab - 1u)) % vocab);
+            } else {
+                draft.data()[t + 1u] = static_cast<int32_t>(g_rng.below(vocab));
+            }
+        }
+        uint32_t m = 0;
+        while (m < k && draft.data()[m + 1u] == static_cast<int32_t>(trunk_ref[m])) ++m;
+        if (m > mt || (mt < k && m != mt)) {
+            verdict_t.fail("case %zu: harness bug m=%u mt=%u", ci, m, mt);
+        }
+        ++coverage[k][m];
+        std::vector<int32_t> want(k + 2u, kMtpVerdictPad);
+        want[0] = static_cast<int32_t>(m);
+        for (uint32_t t = 0; t <= m; ++t) want[1u + t] = static_cast<int32_t>(trunk_ref[t]);
+        const std::vector<int32_t> draft_snapshot(draft.data(), draft.data() + R);
+
+        // Path A: sampler (st_dispatch_sample_greedy) composed with the device verdict, one sync.
+        {
+            const Guarded verdict = make_guarded(mtp_verdict_ints(k), true);
+            const Guarded trunk   = make_guarded(R, false);
+            MtpVerdict    out;
+            const Status  st = opt.run_greedy_verdict(cs, logits.view(), vocab, stride, trunk.view(), draft.view(),
+                                                      verdict.view(), k, &out);
+            const cudaError_t ce = cudaGetLastError();
+            if (ce != cudaSuccess) fatal(cudaGetErrorName(ce), cudaGetErrorString(ce));
+            if (!st.ok()) {
+                verdict_t.fail("case %zu: run_greedy_verdict failed: %s", ci, st.message.c_str());
+            } else {
+                bool ok = true;
+                for (uint32_t i = 0; i < k + 2u; ++i) ok = ok && verdict.data()[i] == want[i];
+                if (!ok) {
+                    verdict_t.fail("case %zu (K=%u m=%u vocab=%u): verdict array mismatch (got[0]=%d want[0]=%d)", ci,
+                                   k, m, vocab, verdict.data()[0], want[0]);
+                }
+                bool dec = out.accepted_drafts == m && out.committed_rows == m + 1u && out.emitted_count == m + 1u;
+                for (uint32_t t = 0; dec && t <= m; ++t) dec = out.tokens[t] == static_cast<int32_t>(trunk_ref[t]);
+                if (!dec) verdict_t.fail("case %zu: decoded verdict mismatch", ci);
+                bool tk = true;
+                for (uint32_t r = 0; r < R; ++r) tk = tk && trunk.data()[r] == static_cast<int32_t>(trunk_ref[r]);
+                if (!tk) trunk_t.fail("case %zu (K=%u vocab=%u stride=%u): st_dispatch_sample_greedy != CPU argmax", ci, k, vocab, stride);
+            }
+            if (!verdict.guards_ok() || !trunk.guards_ok() || !draft.guards_ok()) {
+                oob_t.fail("case %zu: path A wrote outside verdict / trunk / draft", ci);
+            }
+        }
+        // Path B: precomputed trunk_greedy (host oracle values) straight into the verdict kernel.
+        {
+            const Guarded verdict = make_guarded(mtp_verdict_ints(k), true);
+            const Guarded trunk   = make_guarded(R, false);
+            for (uint32_t r = 0; r < R; ++r) trunk.data()[r] = static_cast<int32_t>(trunk_ref[r]);
+            const Status st = frame([&](CudaStream& s) {
+                return dispatch_mtp_verdict_greedy(s, trunk.view(), draft.view(), verdict.view(), k);
+            });
+            if (!st.ok()) {
+                verdict_t.fail("case %zu: verdict_greedy failed: %s", ci, st.message.c_str());
+            } else {
+                bool ok = true;
+                for (uint32_t i = 0; i < k + 2u; ++i) ok = ok && verdict.data()[i] == want[i];
+                if (!ok) verdict_t.fail("case %zu (K=%u m=%u): direct verdict mismatch", ci, k, m);
+            }
+            if (!verdict.guards_ok() || !trunk.guards_ok() || !draft.guards_ok()) {
+                oob_t.fail("case %zu: path B wrote outside verdict / trunk / draft", ci);
+            }
+        }
+        // The verdict kernels must never modify their inputs.
+        for (uint32_t i = 0; i < R; ++i) {
+            if (draft.data()[i] != draft_snapshot[i]) {
+                oob_t.fail("case %zu: draft_tok[%u] modified", ci, i);
+                break;
+            }
+        }
+    }
+
+    size_t uncovered = 0;
+    for (uint32_t k = 0; k <= kMaxMtpK; ++k) {
+        for (uint32_t m = 0; m <= k; ++m) uncovered += coverage[k][m] == 0u ? 1u : 0u;
+    }
+    chk(pos_t.bad == 0, "qw4_mtp_write_pos == P_c + j (j = 0..K, 3 axes), by value and via device scalar (%zu bad)", pos_t.bad);
+    chk(chain_t.bad == 0, "qw4_mtp_chain_prep: positions exact, draft_tok[0] = anchor, draft_tok[1..K] untouched (%zu bad)", chain_t.bad);
+    chk(trunk_t.bad == 0, "st_dispatch_sample_greedy == CPU argmax (ties -> lowest id; neg / subnormal / huge; padding unread) (%zu bad)", trunk_t.bad);
+    chk(verdict_t.bad == 0, "qw4_mtp_verdict_greedy == CPU [m, trunk[0..m], -1 x (K - m)] over %zu cases, both paths (%zu bad)", cases.size(), verdict_t.bad);
+    chk(oob_t.bad == 0, "zero out-of-bounds writes: canary guards intact around mtp_pos / draft_tok / verdict / trunk (%zu bad)", oob_t.bad);
+    chk(uncovered == 0 && enumerated == 36u, "every (K, m) pair with 0 <= m <= K was exercised (%zu uncovered)", uncovered);
+
+    // Host-side validation (no launches).
+    {
+        Tally       t;
+        const Guarded pos   = make_guarded(mtp_pos_ints(kMaxMtpK), true);
+        const Guarded small = make_guarded(2, true);
+        CudaStream&   cs    = *g_gpu->stream;
+        if (dispatch_mtp_write_pos(cs, pos.view(), kMaxMtpK + 1u, 0u).ok()) t.fail("K=8 accepted");
+        if (dispatch_mtp_write_pos(cs, pos.view(), 4u, static_cast<uint32_t>(INT32_MAX) - 3u).ok()) t.fail("P_c overflow accepted");
+        if (dispatch_mtp_write_pos(cs, small.view(), 4u, 0u).ok()) t.fail("undersized mtp_pos accepted");
+        if (dispatch_mtp_verdict_greedy(cs, small.view(), small.view(), small.view(), 4u).ok()) t.fail("undersized verdict accepted");
+        if (!pos.guards_ok() || !small.guards_ok()) t.fail("validation path wrote memory");
+        chk(t.bad == 0, "dispatchers reject K > 7, P_c + K overflow and undersized views without launching (%zu bad)", t.bad);
+    }
+}
+
+// =================================================================================================================
+// Property 2: commit-by-replay parity (R = K + 1 verify + commit a rows == a sequential R = 1 chain)
+// =================================================================================================================
+void prop_gdn_commit_parity(uint32_t k_draft, uint32_t hk, uint32_t hv, Tally& t_y, Tally& t_state, Tally& t_conv) {
+    const uint32_t R     = k_draft + 1u;
+    const uint32_t width = 2u * hk * QW4_GDN_DK + hv * QW4_GDN_DV;
+    const uint32_t trb   = gdn_tape_row_bytes(hk, hv);
+    const uint32_t moff  = gdn_tape_mixed_off(hk, hv);
+    const uint64_t sb    = uint64_t(hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
+    const uint64_t cb    = uint64_t(3) * width * 2u;
+    const uint64_t ob    = uint64_t(hv) * QW4_GDN_DV * 2u;
+    const uint64_t yb    = uint64_t(width) * 2u;
+
+    const Buf mixed = buf_from(rbf16(size_t(R) * width, -1.0f, 1.0f));
+    const Buf conv0 = buf_from(rbf16(size_t(3) * width, -1.0f, 1.0f));
+    const Buf cw    = buf_from(rbf16(size_t(width) * 4u, -0.5f, 0.5f));
+    const Buf beta  = buf_from(rf32(size_t(R) * hv, 0.05f, 0.95f));
+    const Buf gg    = buf_from(rf32(size_t(R) * hv, -2.0f, -0.01f));
+    const Buf s0    = buf_from(rf32(size_t(sb / 4u), -0.2f, 0.2f));
+
+    // ---- batched verify pass (R rows, tape written) ----
+    const Buf y_b    = make_buf(uint64_t(R) * yb);
+    const Buf conv_f = make_buf(cb);
+    const Buf s_f    = make_buf(sb);
+    const Buf out_b  = make_buf(uint64_t(R) * ob);
+    const Buf tape   = make_buf(uint64_t(R - 1u) * trb);
+    if (!run_ok("batched gdn_conv + gdn_recurrent", [&](CudaStream& cs) {
+            GdnConvArgs ca{};
+            ca.mixed = mixed.view(); ca.state_in = conv0.view(); ca.w = cw.view(); ca.y = y_b.view();
+            ca.state_out = conv_f.view(); ca.tape = tape.view(); ca.rows = R; ca.channels = width;
+            ca.write_tape = true; ca.tape_row_bytes = trb; ca.tape_mixed_off = moff;
+            PROP_TRY(K().gdn_conv(cs, ca));
+            GdnRecurrentArgs ra{};
+            ra.qkv = y_b.view(); ra.beta = beta.view(); ra.g = gg.view(); ra.state_in = s0.view();
+            ra.state_out = s_f.view(); ra.out = out_b.view(); ra.tape = tape.view(); ra.rows = R; ra.hv = hv;
+            ra.hk = hk; ra.write_out = true; ra.write_tape = true;
+            return K().gdn_recurrent(cs, ra);
+        })) {
+        return;
+    }
+
+    // ---- sequential R = 1 chain with ping-pong state buffers; snapshot after every step ----
+    const Buf y_s   = make_buf(uint64_t(R) * yb);
+    const Buf out_s = make_buf(uint64_t(R) * ob);
+    Buf       cbuf[2];
+    Buf       sbuf[2];
+    cbuf[0] = make_buf(cb);
+    cbuf[1] = make_buf(cb);
+    sbuf[0] = make_buf(sb);
+    sbuf[1] = make_buf(sb);
+    std::memcpy(cbuf[0].h(), conv0.h(), size_t(cb));
+    std::memcpy(sbuf[0].h(), s0.h(), size_t(sb));
+    std::vector<std::vector<uint8_t>> conv_snap, s_snap;
+    for (uint32_t i = 0; i < R; ++i) {
+        const Buf& c_in  = cbuf[i & 1u];
+        const Buf& c_out = cbuf[(i & 1u) ^ 1u];
+        const Buf& s_in  = sbuf[i & 1u];
+        const Buf& s_out = sbuf[(i & 1u) ^ 1u];
+        if (!run_ok("sequential gdn_conv + gdn_recurrent", [&](CudaStream& cs) {
+                GdnConvArgs ca{};
+                ca.mixed = mixed.at(uint64_t(i) * yb, yb); ca.state_in = c_in.view(); ca.w = cw.view();
+                ca.y = y_s.at(uint64_t(i) * yb, yb); ca.state_out = c_out.view(); ca.rows = 1; ca.channels = width;
+                PROP_TRY(K().gdn_conv(cs, ca));
+                GdnRecurrentArgs ra{};
+                ra.qkv = y_s.at(uint64_t(i) * yb, yb); ra.beta = beta.at(uint64_t(i) * hv * 4u, uint64_t(hv) * 4u);
+                ra.g = gg.at(uint64_t(i) * hv * 4u, uint64_t(hv) * 4u); ra.state_in = s_in.view();
+                ra.state_out = s_out.view(); ra.out = out_s.at(uint64_t(i) * ob, ob); ra.rows = 1; ra.hv = hv;
+                ra.hk = hk; ra.write_out = true;
+                return K().gdn_recurrent(cs, ra);
+            })) {
+            return;
+        }
+        conv_snap.push_back(image(c_out));
+        s_snap.push_back(image(s_out));
+    }
+
+    // ---- every n_commit a = 1..R ----
+    for (uint32_t a = 1; a <= R; ++a) {
+        // per-row conv outputs and recurrent outputs of rows 0..a-1
+        if (!same_bytes(y_b, y_s, uint64_t(a) * yb)) t_y.fail("K=%u hk=%u hv=%u a=%u: conv y rows differ", k_draft, hk, hv, a);
+        if (!same_bytes(out_b, out_s, uint64_t(a) * ob)) t_y.fail("K=%u hk=%u hv=%u a=%u: gdn out rows differ", k_draft, hk, hv, a);
+        const std::vector<uint8_t>& want_s = s_snap[a - 1u];
+        const std::vector<uint8_t>& want_c = conv_snap[a - 1u];
+        if (a == R) { // full accept: the verify pass's own state is the committed state (no replay)
+            if (std::memcmp(s_f.h(), want_s.data(), size_t(sb)) != 0) t_state.fail("K=%u a=%u (full accept): GDN state differs", k_draft, a);
+            if (std::memcmp(conv_f.h(), want_c.data(), size_t(cb)) != 0) t_conv.fail("K=%u a=%u (full accept): conv ring differs", k_draft, a);
+            ++t_state.seen;
+            continue;
+        }
+        const Buf s_rep = make_buf(sb);
+        const Buf c_rep = make_buf(cb);
+        std::memset(s_rep.h(), kSentinel, size_t(sb));
+        std::memset(c_rep.h(), kSentinel, size_t(cb));
+        if (!run_ok("gdn_replay + ring_commit", [&](CudaStream& cs) {
+                GdnReplayArgs ra{};
+                ra.tape = tape.at(0, uint64_t(a) * trb); ra.state_in = s0.view(); ra.state_out = s_rep.view();
+                ra.accepted = a; ra.hv = hv; ra.hk = hk; ra.tape_row_bytes = trb;
+                PROP_TRY(K().gdn_replay(cs, ra));
+                RingCommitArgs rc{};
+                rc.old_state = conv0.view(); rc.rows = tape.view(); rc.new_state = c_rep.view(); rc.lags = 3;
+                rc.channels = width; rc.accepted = a; rc.src_row_bytes = trb; rc.src_off_bytes = moff;
+                return K().ring_commit(cs, rc);
+            })) {
+            return;
+        }
+        if (std::memcmp(s_rep.h(), want_s.data(), size_t(sb)) != 0) t_state.fail("K=%u hk=%u hv=%u a=%u: gdn_replay state != %u sequential steps", k_draft, hk, hv, a, a);
+        if (std::memcmp(c_rep.h(), want_c.data(), size_t(cb)) != 0) t_conv.fail("K=%u hk=%u hv=%u a=%u: ring_commit state != %u sequential steps", k_draft, hk, hv, a, a);
+        ++t_state.seen;
+    }
+}
+
+void prop_qsa_commit_parity(uint32_t k_draft, Tally& t_tail, Tally& t_pool) {
+    const uint32_t R      = k_draft + 1u;
+    static const uint32_t kStrides[] = {QW4_QSA_DIM, 256u, 640u};
+    const uint32_t stride = kStrides[g_rng.below(3)];
+    const uint32_t ks_arg = (stride == QW4_QSA_DIM && g_rng.below(2) != 0u) ? 0u : stride; // 0 => default stride
+    const uint32_t pos0   = g_rng.below(3) == 0u ? 4u * g_rng.below(40) + 3u : g_rng.below(200);
+    const uint32_t groups = (pos0 + R) / QW4_QSA_RATIO + 1u;
+    const uint64_t row_b  = uint64_t(QW4_QSA_DIM) * 2u;
+
+    const Buf kr    = buf_from(rbf16(size_t(R) * stride, -2.0f, 2.0f));
+    const Buf tail0 = buf_from(rbf16(size_t(QW4_QSA_RATIO) * QW4_QSA_DIM, -2.0f, 2.0f));
+    const Buf wn    = buf_from(rbf16(QW4_QSA_DIM, -0.5f, 0.5f));
+    std::vector<float> invf(QW4_ROT_PAIRS);
+    rope_inv_freq_fp32(kRopeTheta, invf.data());
+    const Buf inv    = buf_from(invf);
+    const Buf pool_b = make_buf(uint64_t(groups) * row_b);
+
+    if (!run_ok("qsa_compress (R rows)", [&](CudaStream& cs) {
+            QsaCompressArgs ca{};
+            ca.k_rows = kr.view(); ca.tail = tail0.view(); ca.w_norm = wn.view(); ca.inv_freq = inv.view();
+            ca.pool = pool_b.view(); ca.pos0 = pos0; ca.rows = R; ca.k_stride = ks_arg;
+            return K().qsa_compress(cs, ca);
+        })) {
+        return;
+    }
+    for (uint32_t a = 1; a <= R; ++a) {
+        const Buf tail_b = buf_from(std::vector<uint8_t>(tail0.h(), tail0.h() + tail0.bytes()));
+        const Buf tail_s = buf_from(std::vector<uint8_t>(tail0.h(), tail0.h() + tail0.bytes()));
+        const Buf pool_s = make_buf(uint64_t(groups) * row_b);
+        if (!run_ok("qsa_tail_commit (a rows) / sequential chain", [&](CudaStream& cs) {
+                QsaTailCommitArgs tc{};
+                tc.k_rows = kr.view(); tc.tail = tail_b.view(); tc.pos0 = pos0; tc.accepted = a; tc.k_stride = ks_arg;
+                PROP_TRY(K().qsa_tail_commit(cs, tc));
+                for (uint32_t i = 0; i < a; ++i) {
+                    QsaCompressArgs ca{};
+                    ca.k_rows = kr.at(uint64_t(i) * stride * 2u, row_b); ca.tail = tail_s.view(); ca.w_norm = wn.view();
+                    ca.inv_freq = inv.view(); ca.pool = pool_s.view(); ca.pos0 = pos0 + i; ca.rows = 1;
+                    ca.k_stride = ks_arg;
+                    PROP_TRY(K().qsa_compress(cs, ca));
+                    QsaTailCommitArgs ts{};
+                    ts.k_rows = kr.at(uint64_t(i) * stride * 2u, row_b); ts.tail = tail_s.view(); ts.pos0 = pos0 + i;
+                    ts.accepted = 1; ts.k_stride = ks_arg;
+                    PROP_TRY(K().qsa_tail_commit(cs, ts));
+                }
+                return Status::Ok();
+            })) {
+            return;
+        }
+        if (!same_bytes(tail_b, tail_s, tail0.bytes())) t_tail.fail("K=%u pos0=%u stride=%u a=%u: tail != sequential", k_draft, pos0, stride, a);
+        const uint64_t committed_groups = (pos0 + a) / QW4_QSA_RATIO;
+        if (!same_bytes(pool_b, pool_s, committed_groups * row_b)) t_pool.fail("K=%u pos0=%u stride=%u a=%u: pool groups < %" PRIu64 " != sequential", k_draft, pos0, stride, a, committed_groups);
+        ++t_tail.seen;
+    }
+}
+
+void prop_commit_parity() {
+    section("Property 2: commit-by-replay parity, R = K + 1 verify + commit a (1..K+1) == a sequential R = 1 steps");
+    static const uint32_t kShapes[3][2] = {{1u, 1u}, {1u, 2u}, {2u, 4u}};
+    Tally                 t_y, t_state, t_conv, t_tail, t_pool;
+    for (uint32_t round = 0; round < 3; ++round) {
+        for (uint32_t k = 1; k <= kMaxMtpK; ++k) {
+            const uint32_t si = g_rng.below(3);
+            prop_gdn_commit_parity(k, kShapes[si][0], kShapes[si][1], t_y, t_state, t_conv);
+            prop_qsa_commit_parity(k, t_tail, t_pool);
+        }
+    }
+    chk(t_y.bad == 0, "per-row gdn_conv y / gdn_recurrent out rows 0..a-1 of the R-row pass == sequential (%zu bad)", t_y.bad);
+    chk(t_state.bad == 0 && t_state.seen > 0, "GDN state: replay(a < R) / verify state_out (a == R) == a sequential steps, 0-bit diff, %zu commits (%zu bad)", t_state.seen, t_state.bad);
+    chk(t_conv.bad == 0, "conv ring: ring_commit(a < R) / verify state_out (a == R) == sequential, 0-bit diff (%zu bad)", t_conv.bad);
+    chk(t_tail.bad == 0 && t_tail.seen > 0, "QSA tail: qsa_tail_commit(a) == sequential qsa_tail_commit(1) chain, %zu commits (%zu bad)", t_tail.seen, t_tail.bad);
+    chk(t_pool.bad == 0, "QSA pool: committed groups of qsa_compress(R) == sequential qsa_compress(1) chain (%zu bad)", t_pool.bad);
+}
+
+bool parse_u64(const char* s, uint64_t* out) {
+    if (s == nullptr || s[0] == '\0') {
+        return false;
+    }
+    char*              end = nullptr;
+    const unsigned long long v = std::strtoull(s, &end, 0);
+    if (end == nullptr || *end != '\0') {
+        return false;
+    }
+    *out = static_cast<uint64_t>(v);
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    uint64_t seed = kDefaultSeed;
+    if (const char* env = std::getenv("STATOR_PROP_SEED")) {
+        if (!parse_u64(env, &seed)) {
+            std::fprintf(stderr, "STATOR_PROP_SEED: not an unsigned integer: '%s'\n", env);
+            return 2;
+        }
+    }
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--seed" && i + 1 < argc) {
+            if (!parse_u64(argv[++i], &seed)) {
+                std::fprintf(stderr, "--seed: not an unsigned integer: '%s'\n", argv[i]);
+                return 2;
+            }
+        } else if (a.rfind("--seed=", 0) == 0) {
+            if (!parse_u64(a.c_str() + 7, &seed)) {
+                std::fprintf(stderr, "--seed: not an unsigned integer: '%s'\n", a.c_str() + 7);
+                return 2;
+            }
+        } else if (a != "--gpu") {
+            std::fprintf(stderr, "usage: %s [--seed <u64>]   (or STATOR_PROP_SEED=<u64>)\n", argv[0]);
+            return 2;
+        }
+    }
+    g_seed  = seed;
+    g_rng.s = seed;
+    std::printf("=== stator Qwen4 MTP parity property suite (tests/property/prop_mtp_parity) ===\n");
+    std::printf("seed = 0x%016" PRIx64 "  (reproduce: --seed 0x%016" PRIx64 " or STATOR_PROP_SEED)\n", seed, seed);
+
+    // Property 3 (pure CPU) first.
+    prop_tracker_bounds();
+    prop_tracker_monotone();
+    prop_env_and_optimizer();
+
+    int               n_dev = 0;
+    const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
+    if (pe != cudaSuccess || n_dev == 0) {
+        std::printf("\nSKIP: no CUDA device (%s, %d devices) -- GPU properties not run\n",
+                    pe != cudaSuccess ? cudaGetErrorString(pe) : "ok", n_dev);
+        (void)cudaGetLastError();
+        print_summary();
+        return g_failures != 0 ? 1 : 77;
+    }
+    Gpu gpu;
+    g_gpu     = &gpu;
+    Status st = CudaDevice::create(&gpu.dev, 0);
+    if (!st.ok() || gpu.dev == nullptr) {
+        std::printf("\nSKIP: CudaDevice::create failed (%s) -- GPU properties not run\n", st.message.c_str());
+        (void)cudaGetLastError();
+        g_gpu = nullptr;
+        print_summary();
+        return g_failures != 0 ? 1 : 77;
+    }
+    st = CudaStream::create(*gpu.dev, &gpu.stream);
+    if (st.ok()) {
+        st = gpu.k.init(*gpu.dev);
+    }
+    if (!st.ok()) {
+        chk(false, "GPU setup (CudaStream::create / Qwen4Kernels::init): %s", st.message.c_str());
+        gpu.stream.reset();
+        g_gpu = nullptr;
+        print_summary();
+        return 1;
+    }
+    std::printf("Device: %s (sm_%d%d)\n", gpu.dev->caps().name.c_str(), gpu.dev->caps().sm_major,
+                gpu.dev->caps().sm_minor);
+
+    prop_pos_and_verdict();
+    prop_commit_parity();
+
+    print_summary();
+    std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");
+    gpu.stream.reset();
+    gpu.dev.reset();
+    g_gpu = nullptr;
+    return g_failures == 0 ? 0 : 1;
+}

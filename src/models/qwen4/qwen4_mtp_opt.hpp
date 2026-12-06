@@ -1,0 +1,206 @@
+#pragma once
+
+// src/models/qwen4/qwen4_mtp_opt.hpp — Qwen4 MTP speculative-step optimizer (v0.2.0, rollback: STATOR_NO_V02_MTP=1).
+//
+// Pure C++20 (no <cuda_runtime.h>): callable from qwen4_graph.cpp, qwen4_mtp_opt.cpp and tests/property/prop_mtp_parity.cu.
+// The device side lives in kernels/qw4_mtp_exact.cu (IEEE-strict, `qw4_*` kernels); the dispatchers below are the only
+// symbols the rest of the engine needs.
+//
+// ---- Conventions, pinned to qwen4_graph.cpp::spec_step / commit_verify (K = drafts this step, 0..kMaxMtpK) ---------
+//   * R = K + 1 verify rows. `draft_tok` is int32 [K + 1]: draft_tok[0] = anchor (the seed token), draft_tok[1..K] = the
+//     K drafted tokens d_1..d_K (draft d_j is the input of verify row j).
+//   * `trunk_greedy` is int32 [K + 1]: trunk_greedy[t] = greedy target of verify row t (st_dispatch_sample_greedy output,
+//     lowest-id tie break, i.e. `sc.mb_tok`). Draft d_{t+1} is accepted iff trunk_greedy[t] == draft_tok[t + 1].
+//   * accepted_drafts m in [0, K]    = length of the leading run of matches (graph: `accepted`).
+//     committed_rows  m + 1 in [1, K + 1] = rows kept by commit_verify (graph: `n_commit`). This is the value placed in
+//     GdnReplayArgs / RingCommitArgs / QsaTailCommitArgs `.accepted` — NOT the number of accepted drafts.
+//   * Emitted tokens = trunk_greedy[0 .. m] (m accepted drafts equal their targets, plus the bonus / correction token).
+//   * `mtp_pos` is int32 [K + 1][3] (row-major by chain step j, 3 M-RoPE axes): every entry of row j is P_c + j, i.e.
+//     exactly 3 * (K + 1) ints (graph: `mpos[j * 3 + ax]`, draft step views it at byte offset j * 12 with stride 1).
+//     NOT the prefill [3][R] layout.
+//   * `verdict` is int32 [K + 2] (single pinned buffer, read after ONE stream synchronize):
+//        verdict[0]           = m
+//        verdict[1 + t]       = trunk_greedy[t]   for t = 0 .. m          (m + 1 emitted tokens)
+//        verdict[m + 2 .. K+1] = kMtpVerdictPad (-1)                       (padding, mirrors the sampler's out[n..] = -1)
+//     The kernel writes exactly verdict[0 .. K + 1] and never anything at index >= K + 2.
+//
+// ---- Numerics ----------------------------------------------------------------------------------------------------
+//   Nothing here changes any sampling math. The greedy targets come from st_dispatch_sample_greedy (same routine as
+//   spec_step), so T = 0 spec-on output stays 0-bit-diff identical to spec-off. Mode B (T > 0) is untouched. The
+//   adaptive K depends only on the outcomes of PREVIOUS steps (never on the current step's tokens), so the
+//   per-step accept/reject law is unchanged and Mode B stays unbiased.
+
+#include "qwen4_constants.hpp"
+
+#include "stator/cuda_ctx.hpp"
+#include "stator/types.hpp"
+
+#include <cstdint>
+
+namespace stator::qwen4 {
+
+inline constexpr uint32_t kDefaultMtpK = 4;                  // default adaptive ceiling
+inline constexpr uint32_t kMaxMtpK     = kMaxSpecDraft;      // 7 == kMaxTokensPerStep - 1
+inline constexpr int32_t  kMtpVerdictPad = -1;
+static_assert(kMaxMtpK == kMaxTokensPerStep - 1u, "MTP depth is bounded by the verify row count");
+static_assert(kDefaultMtpK >= 1u && kDefaultMtpK <= kMaxMtpK, "default MTP K must be a valid depth");
+
+constexpr uint32_t mtp_pos_ints(uint32_t k) noexcept { return 3u * (k + 1u); }
+constexpr uint32_t mtp_verdict_ints(uint32_t k) noexcept { return k + 2u; }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Device dispatchers (kernels/qw4_mtp_exact.cu). All are stream-ordered, allocation-free and CUDA-graph capturable.
+// Views must be valid device-addressable (device or pinned-mapped) memory; sizes are validated.
+// ---------------------------------------------------------------------------------------------------------------
+
+// mtp_pos[j * 3 + ax] = P_c + j for j = 0..K, ax = 0..2. Writes exactly mtp_pos_ints(K) ints.
+// `p_c_dev` (optional, int32 device scalar): when non-null it overrides `p_c` (graph-capture friendly).
+Status dispatch_mtp_write_pos(CudaStream& stream, const BufferView& mtp_pos, uint32_t k, uint32_t p_c,
+                              const BufferView& p_c_dev = BufferView{});
+
+// Draft-chain prep: mtp_pos as above AND draft_tok[0] = anchor (draft_tok[1..K] are left untouched: the drafter
+// writes them). `anchor_dev` / `p_c_dev` (optional int32 device scalars) override the by-value arguments.
+Status dispatch_mtp_chain_prep(CudaStream& stream, const BufferView& mtp_pos, const BufferView& draft_tok, uint32_t k,
+                               uint32_t p_c, int32_t anchor, const BufferView& p_c_dev = BufferView{},
+                               const BufferView& anchor_dev = BufferView{});
+
+// Greedy verdict (<<<1, 32>>>): reads trunk_greedy[0..K] and draft_tok[1..K], writes verdict[0..K+1] (see above).
+Status dispatch_mtp_verdict_greedy(CudaStream& stream, const BufferView& trunk_greedy, const BufferView& draft_tok,
+                                   const BufferView& verdict, uint32_t k);
+
+// Decoded, validated verdict.
+struct MtpVerdict {
+    uint32_t accepted_drafts = 0;               // m in [0, K]
+    uint32_t committed_rows  = 1;               // m + 1 in [1, K + 1]  (== emitted_count)
+    uint32_t emitted_count   = 1;               // number of valid entries of tokens[]
+    int32_t  tokens[kMaxTokensPerStep] = {};    // trunk_greedy[0 .. m]
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Acceptance tracking / depth control
+// ---------------------------------------------------------------------------------------------------------------
+// Integer fixed-point EWMA (Q16) of the per-step acceptance fraction accepted / proposed, with a +-1 step depth
+// controller and hysteresis. Fully deterministic (no floating point) and monotone: from identical state, a
+// pointwise-higher acceptance history never yields a smaller K.
+class AcceptanceTracker {
+public:
+    static constexpr int32_t kOne      = 1 << 16;       // 1.0 in Q16
+    static constexpr int32_t kLowQ16   = 22938;         // ~0.35: below -> K - 1
+    static constexpr int32_t kHighQ16  = 42598;         // ~0.65: above -> K + 1
+    static constexpr int32_t kAlphaShift = 3;           // EWMA weight 1/8
+
+    AcceptanceTracker() noexcept { configure(0); }
+    explicit AcceptanceTracker(uint32_t max_k) noexcept { configure(max_k); }
+
+    // max_k == 0 disables (current_k() == 0). Otherwise max_k is clamped to [1, kMaxMtpK]; state is reset.
+    void configure(uint32_t max_k) noexcept;
+    // Restore the exact initial state (optimistic: K = max_k, EWMA = 1.0). Call on slot reset / new request.
+    void reset() noexcept;
+    // Account one finished step: `accepted_drafts` of `proposed` drafts (proposed = the K that ACTUALLY ran) were
+    // accepted. proposed == 0 is ignored; accepted_drafts is clamped to proposed.
+    void observe(uint32_t accepted_drafts, uint32_t proposed) noexcept;
+
+    uint32_t current_k() const noexcept { return k_; }
+    uint32_t max_k() const noexcept { return max_k_; }
+    bool     enabled() const noexcept { return max_k_ != 0u; }
+    int32_t  ewma_q16() const noexcept { return ewma_; }
+    uint64_t steps() const noexcept { return steps_; }
+
+    bool operator==(const AcceptanceTracker& o) const noexcept {
+        return max_k_ == o.max_k_ && k_ == o.k_ && ewma_ == o.ewma_ && steps_ == o.steps_;
+    }
+
+private:
+    uint32_t max_k_ = 0;
+    uint32_t k_     = 0;
+    int32_t  ewma_  = kOne;
+    uint64_t steps_ = 0;
+};
+
+// Result of parsing STATOR_QWEN4_MTP_K.
+struct MtpEnvK {
+    enum class Kind : uint8_t { Unset, Invalid, Disabled, Fixed };
+    Kind     kind = Kind::Unset;
+    uint32_t k    = 0; // valid for Fixed (1..kMaxMtpK)
+};
+
+// Pure parsers (no getenv): nullptr / "" -> Unset; "0" -> Disabled; "1".."7" -> Fixed; anything else -> Invalid.
+MtpEnvK parse_mtp_k_env(const char* value) noexcept;
+// STATOR_NO_V02_MTP: true iff the value is exactly "1".
+bool parse_no_v02_mtp_env(const char* value) noexcept;
+
+struct MtpOptimizerConfig {
+    uint32_t engine_k = 0;      // v0.1.0 configured depth (spec.max_draft_k clamped); 0 => no MTP in this engine
+    bool     v02      = true;   // false => STATOR_NO_V02_MTP rollback
+    MtpEnvK  env{};             // STATOR_QWEN4_MTP_K
+};
+
+class Qwen4MtpOptimizer {
+public:
+    using Config = MtpOptimizerConfig;
+
+    Qwen4MtpOptimizer() noexcept { apply(Config{}); }
+    explicit Qwen4MtpOptimizer(const Config& cfg) noexcept { apply(cfg); }
+
+    // Reads STATOR_NO_V02_MTP and STATOR_QWEN4_MTP_K from the process environment.
+    static Config config_from_environment(uint32_t engine_k) noexcept;
+
+    // v0.2 semantics:
+    //   engine_k == 0                    -> disabled (select_k() == 0).
+    //   STATOR_QWEN4_MTP_K = 0           -> disabled.   = 1..7 -> fixed depth K (adaptation off).
+    //   unset / invalid                  -> adaptive, ceiling min(kDefaultMtpK, engine_k).
+    // Rollback (v02 == false): fixed depth engine_k, env ignored, tracker unused, no device verdict path.
+    void apply(const Config& cfg) noexcept;
+
+    bool is_v02_enabled() const noexcept { return cfg_.v02; }
+    bool enabled() const noexcept { return max_k_ != 0u; }
+    bool adaptive() const noexcept { return adaptive_; }
+    // True iff the engine should use the device chain-prep / device verdict path (v0.2 on and MTP enabled).
+    bool use_device_verdict() const noexcept { return cfg_.v02 && enabled(); }
+    const MtpEnvK& env_k_override() const noexcept { return cfg_.env; }
+    uint32_t max_k() const noexcept { return max_k_; }
+    const AcceptanceTracker& tracker() const noexcept { return tracker_; }
+
+    // Depth for the next step: 0 when disabled, else min(base depth, cap) clamped to >= 1 when cap >= 1.
+    // `cap` is the room / token-budget limit the engine already computes (0 => no room => returns 0).
+    uint32_t select_k(uint32_t cap = kMaxMtpK) const noexcept;
+    // Feed one step's outcome: `ran_k` is the depth that actually ran (after room/budget clamping).
+    void observe(uint32_t accepted_drafts, uint32_t ran_k) noexcept;
+    // Slot reset / new request.
+    void reset() noexcept { tracker_.reset(); }
+
+    // accepted_drafts (0..K) <-> committed_rows (1..K+1)
+    static constexpr uint32_t committed_rows_of(uint32_t accepted_drafts) noexcept { return accepted_drafts + 1u; }
+    static constexpr uint32_t accepted_drafts_of(uint32_t committed_rows) noexcept { return committed_rows - 1u; }
+
+    // ---- device helpers ------------------------------------------------------------------------------------------
+    Status prepare_chain(CudaStream& stream, const BufferView& mtp_pos, const BufferView& draft_tok, uint32_t k,
+                         uint32_t p_c, int32_t anchor) const {
+        return dispatch_mtp_chain_prep(stream, mtp_pos, draft_tok, k, p_c, anchor);
+    }
+    Status write_positions(CudaStream& stream, const BufferView& mtp_pos, uint32_t k, uint32_t p_c) const {
+        return dispatch_mtp_write_pos(stream, mtp_pos, k, p_c);
+    }
+
+    // Enqueue (no sync): greedy targets of the R = K + 1 verify rows via st_dispatch_sample_greedy into
+    // `trunk_scratch` (int32 [K + 1]), then the device verdict into `verdict` (int32 [K + 2]).
+    // logits_f32: F32 [K + 1, vocab_stride].
+    Status enqueue_greedy_verdict(CudaStream& stream, const BufferView& logits_f32, uint32_t vocab_real,
+                                  uint32_t vocab_stride, const BufferView& trunk_scratch, const BufferView& draft_tok,
+                                  const BufferView& verdict, uint32_t k) const;
+    // enqueue_greedy_verdict + ONE stream synchronize + decode from the verdict's pinned host mapping.
+    Status run_greedy_verdict(CudaStream& stream, const BufferView& logits_f32, uint32_t vocab_real,
+                              uint32_t vocab_stride, const BufferView& trunk_scratch, const BufferView& draft_tok,
+                              const BufferView& verdict, uint32_t k, MtpVerdict* out) const;
+    // Decode + validate a host verdict[K + 2] (range of m, padding == -1 for indices m + 2 .. K + 1).
+    static Status decode_verdict(const int32_t* host_verdict, uint32_t k, MtpVerdict* out);
+
+private:
+    Config            cfg_{};
+    AcceptanceTracker tracker_{};
+    uint32_t          max_k_    = 0;
+    uint32_t          fixed_k_  = 0;
+    bool              adaptive_ = false;
+};
+
+} // namespace stator::qwen4
