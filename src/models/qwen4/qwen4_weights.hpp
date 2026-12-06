@@ -17,6 +17,7 @@
 
 #include "qwen4_config.hpp"
 #include "qwen4_constants.hpp"
+#include "kernels/qw4_nvfp4_dispatch.hpp"
 
 #include "stator/cuda_ctx.hpp"
 #include "stator/format.hpp"
@@ -55,7 +56,7 @@ struct AttnWeights {
     BufferView idx_q_norm, idx_k_norm; // BF16 [128]
 };
 
-// Stacked routed experts (FP8_Block128 E4M3 + F32 weight_scale_inv), owned here so no kernel header is needed.
+// Stacked routed experts (FP8_Block128 E4M3 or NVFP4_G16), owned here so the hot path indexes POD views.
 struct ExpertStack {
     BufferView w_gate;         // U8 [E, I, D]
     BufferView s_gate;         // F32 [E, I/128, D/128]
@@ -63,6 +64,8 @@ struct ExpertStack {
     BufferView s_up;           // F32 [E, I/128, D/128]
     BufferView w_down;         // U8 [E, D, I]
     BufferView s_down;         // F32 [E, D/128, I/128]
+    bool       is_nvfp4 = false;
+    nvfp4::Nvfp4ExpertWeights nvfp4;
     uint32_t   n_experts = 0;
     uint32_t   d_model   = 0;
     uint32_t   d_ff      = 0;
@@ -141,6 +144,7 @@ public:
     std::vector<LayerWeights> layers;
     PleWeights                ple;
     MtpWeights                mtp;
+    bool                      has_nvfp4_experts = false;
 
     // Register an engine-created buffer for the residency audit (host / device range overlap check vs the PLE slab).
     void track_buffer(const BufferView& buf);

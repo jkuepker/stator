@@ -431,6 +431,8 @@ def plan_requant(input_path: str | os.PathLike[str], *, include_mtp: bool = True
         srcs = [by_e[e] for e in range(E)]
         N, K = _validate_source_expert(srcs[0])
         ref = srcs[0]
+        if ref.data_offset + ref.byte_length > h.data_bytes or ref.aux_offset + ref.aux_bytes > h.data_bytes:
+            raise ValueError(f"{ref.name}: payload exceeds the wired slab")
         for d in srcs[1:]:
             _validate_source_expert(d)
             if (tuple(d.shape), d.dtype, d.quant_kind, d.group_size) != (tuple(ref.shape), ref.dtype, ref.quant_kind, ref.group_size):

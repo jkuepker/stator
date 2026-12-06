@@ -7,11 +7,13 @@
 
 #include "qwen4_graph.hpp"
 
+#include "qwen4_batch_decode.hpp"
 #include "qwen4_constants.hpp"
 #include "qwen4_cuda_graph.hpp"
 #include "qwen4_mtp_opt.hpp"
 #include "qwen4_state_codec.hpp"
 #include "qwen4_weights.hpp"
+#include "kernels/qw4_nvfp4_dispatch.hpp"
 #include "kernels/qw4_prefill_dispatch.hpp"
 #include "kernels/qwen4_kernels.hpp" // Bf16GemvArgs, HcReadArgs, MoeLayerArgs, ... + qw4_* dispatchers (kernels lane)
 
@@ -60,7 +62,7 @@ uint64_t mix64(uint64_t x) noexcept {
 }
 
 enum class Head : uint8_t { None, Last, All, Logits };     // Logits: mixer + lm_head for every row (<= kLogitRowBlock)
-enum class Mode : uint8_t { Prompt, Decode, Verify, MtpDraft };
+enum class Mode : uint8_t { Prompt, Decode, Verify, MtpDraft, BatchDecode };
 
 struct PassReq {
     SequenceKVState* kv   = nullptr;
@@ -185,9 +187,11 @@ struct Qwen4Engine::Impl {
     uint32_t spec_k = 0;                // drafts per step (1..kMaxSpecDraft)
     std::atomic<bool> spec_rt{true};    // runtime A/B flag (set_runtime_ab_flags)
     Qwen4CudaGraphRunner graph_runner;  // Phase 2 (v0.2.0) CUDA Graph capture/replay (rollback: STATOR_NO_V02_GRAPHS=1)
+    Qwen4BatchDecodeRunner batch_runner; // Phase 3 (v0.3.0) batched R=1 decode runner (rollback: STATOR_NO_V03_BATCH_DECODE=1)
     HeadScreenState      head_screen;   // Phase 2 (v0.2.0) FP8 HeadScreen (rollback: STATOR_NO_V02_HEAD_SCREEN=1)
     Qwen4MtpOptimizer    mtp_opt;       // Phase 2 (v0.2.0) MTP adaptive depth + device verdict (rollback: STATOR_NO_V02_MTP=1)
     uint64_t             l2_persist_bytes = 0;
+    uint32_t             batch_step_seq   = 0;
 
     // ---- scratch -------------------------------------------------------------------------------------------
     // `host` buffers are pinned zero-copy (read by the CPU after a stream sync); everything else is device memory.
@@ -271,7 +275,8 @@ struct Qwen4Engine::Impl {
         const uint64_t hd = mc.head_dim, ih = mc.idx_heads, rank = mc.hc_lowrank, E = mc.num_experts;
         const uint64_t K = mc.top_k, Iff = mc.moe_inter, Is = mc.shared_inter;
         const uint64_t M = std::max<uint64_t>(kMoeRowBlock, r), U = kMoeRowBlock;
-        const uint64_t Rs = kQsaRowBlock, bg = mc.budget_groups(), qk_w = (ih + 1u) * 128u;
+        const uint64_t Rs = std::max<uint64_t>(kQsaRowBlock, kMaxBatchDecode);
+        const uint64_t bg = mc.budget_groups(), qk_w = (ih + 1u) * 128u;
         Q4_TRY(alloc_host((r + 1) * 4, &sc.ids));
         Q4_TRY(alloc_host(3 * r * 4, &sc.pos));
         Q4_TRY(alloc_dev(r * W * 2, &sc.X));
@@ -322,9 +327,12 @@ struct Qwen4Engine::Impl {
         Q4_TRY(alloc_dev(M * Is * 2, &sc.m_shh));
         Q4_TRY(alloc_dev(M * D * 2, &sc.m_sho));
         Q4_TRY(alloc_dev(M * 2, &sc.m_shgate));
-        Q4_TRY(alloc_dev(prefill::moe_group_ws_bytes(static_cast<uint32_t>(M), static_cast<uint32_t>(K),
-                                                     static_cast<uint32_t>(E)),
-                         &sc.m_group_ws));
+        Q4_TRY(alloc_dev(
+            std::max(prefill::moe_group_ws_bytes(static_cast<uint32_t>(M), static_cast<uint32_t>(K),
+                                                 static_cast<uint32_t>(E)),
+                     nvfp4::nvfp4_group_ws_bytes(static_cast<uint32_t>(M), static_cast<uint32_t>(K),
+                                                 static_cast<uint32_t>(E))),
+            &sc.m_group_ws));
         if (mc.ple.present) {
             const uint64_t P = mc.ple.embed_dim;
             for (uint32_t i = 0; i < kPleStagingBuffers; ++i) {
@@ -636,6 +644,47 @@ struct Qwen4Engine::Impl {
 
     Status encode_moe(const PassReq& p, const LayerWeights& L, uint32_t layer_idx) {
         const MoeWeights& Mw = L.moe;
+        auto copy_router_decisions = [&](uint32_t n) -> Status {
+            if (p.decisions != nullptr && layer_idx < p.decisions->router_ids.size()) {
+                std::vector<int32_t> rids(size_t(n) * mc.top_k);
+                Q4_TRY(stream->copy_d2h_async(rids.data(), sc.m_ids.view(), uint64_t(n) * mc.top_k * 4u));
+                Q4_TRY(stream->synchronize());
+                p.decisions->router_ids[layer_idx].insert(p.decisions->router_ids[layer_idx].end(),
+                                                          rids.begin(), rids.end());
+            }
+            return Status::Ok();
+        };
+        if (Mw.experts.is_nvfp4) {
+            auto fill_nvfp4 = [&](uint32_t r0, uint32_t n) {
+                nvfp4::Nvfp4MoeLayerArgs a{};
+                a.x = sc.x_in.view(uint64_t(r0) * D * 2u); a.w_router = Mw.router; a.experts = Mw.experts.nvfp4;
+                a.w_sh_gate = Mw.sh_gate; a.w_sh_up = Mw.sh_up; a.w_sh_down = Mw.sh_down;
+                a.w_sh_gate_scalar = Mw.sh_gate_scalar; a.shared_ff = mc.shared_inter;
+                a.logits = sc.m_logits.view(); a.ids = sc.m_ids.view(); a.weights = sc.m_w.view();
+                a.probs = sc.m_probs.view(); a.union_ids = sc.m_union.view(); a.union_count = sc.m_ucount.view();
+                a.h = sc.m_h.view(); a.y_experts = sc.m_ye.view(); a.sh_g = sc.m_shg.view(); a.sh_u = sc.m_shu.view();
+                a.sh_h = sc.m_shh.view(); a.sh_out = sc.m_sho.view(); a.sh_gate = sc.m_shgate.view();
+                a.out = sc.y.view(uint64_t(r0) * D * 2u); a.hc_x = sc.X.view(uint64_t(r0) * W * 2u);
+                a.hc_inj = sc.inj.view(uint64_t(r0) * HC * 2u); a.rows = n; a.top_k = mc.top_k;
+                a.hf_bitwise = false; a.hc_fuse = true; a.hc_count = HC;
+                return a;
+            };
+            if (p.mode == Mode::Prompt && p.rows >= nvfp4::kMmaMinRows) {
+                const nvfp4::Nvfp4MoeLayerArgs af = fill_nvfp4(0, p.rows);
+                Status ne;
+                if (nvfp4::nvfp4_moe_mma(k, *stream, af, sc.m_group_ws.view(), &ne)) {
+                    return copy_router_decisions(p.rows);
+                }
+                if (!ne.ok()) return ne;
+            }
+            for (uint32_t r0 = 0; r0 < p.rows; r0 += kMoeRowBlock) {
+                const uint32_t n = std::min(kMoeRowBlock, p.rows - r0);
+                const nvfp4::Nvfp4MoeLayerArgs a = fill_nvfp4(r0, n);
+                Q4_TRY(nvfp4::nvfp4_moe_exact(k, *stream, a));
+                Q4_TRY(copy_router_decisions(n));
+            }
+            return Status::Ok();
+        }
         const MoeExpertWeights experts = to_kernel_experts(Mw.experts);
         auto fill_moe_args = [&](uint32_t r0, uint32_t n) {
             MoeLayerArgs a{};
@@ -655,14 +704,7 @@ struct Qwen4Engine::Impl {
             const MoeLayerArgs af = fill_moe_args(0, p.rows);
             Status pe;
             if (prefill::prefill_moe_layer(k, *stream, af, sc.m_group_ws.view(), &pe)) {
-                if (p.decisions != nullptr && layer_idx < p.decisions->router_ids.size()) {
-                    std::vector<int32_t> rids(size_t(p.rows) * mc.top_k);
-                    Q4_TRY(stream->copy_d2h_async(rids.data(), sc.m_ids.view(), uint64_t(p.rows) * mc.top_k * 4u));
-                    Q4_TRY(stream->synchronize());
-                    p.decisions->router_ids[layer_idx].insert(p.decisions->router_ids[layer_idx].end(),
-                                                              rids.begin(), rids.end());
-                }
-                return Status::Ok();
+                return copy_router_decisions(p.rows);
             }
             if (!pe.ok()) return pe;
         }
@@ -670,13 +712,7 @@ struct Qwen4Engine::Impl {
             const uint32_t n = std::min(kMoeRowBlock, p.rows - r0);
             const MoeLayerArgs a = fill_moe_args(r0, n);
             Q4_TRY(k.moe_layer(*stream, a));
-            if (p.decisions != nullptr && layer_idx < p.decisions->router_ids.size()) {
-                std::vector<int32_t> rids(size_t(n) * mc.top_k);
-                Q4_TRY(stream->copy_d2h_async(rids.data(), sc.m_ids.view(), uint64_t(n) * mc.top_k * 4u));
-                Q4_TRY(stream->synchronize());
-                p.decisions->router_ids[layer_idx].insert(p.decisions->router_ids[layer_idx].end(),
-                                                          rids.begin(), rids.end());
-            }
+            Q4_TRY(copy_router_decisions(n));
         }
         return Status::Ok();
     }
@@ -1416,6 +1452,273 @@ struct Qwen4Engine::Impl {
         emit(a, tok);
     }
 
+    void decode_batch(std::vector<Active*>& candidates) {
+        std::vector<Active*> live;
+        live.reserve(candidates.size());
+        for (Active* ap : candidates) {
+            if (ap->done) continue;
+            if (ap->req.cancel_flag && ap->req.cancel_flag->load(std::memory_order_relaxed)) {
+                finish(*ap, FinishReason::Cancelled, {});
+                continue;
+            }
+            live.push_back(ap);
+        }
+        if (live.empty()) return;
+        if (live.size() == 1u) {
+            decode_one(*live[0]);
+            return;
+        }
+        const uint32_t B = static_cast<uint32_t>(live.size());
+        const uint16_t bucket = Qwen4BatchDecodeRunner::bucket_of(B);
+        if (bucket == 0u || !Qwen4BatchDecodeRunner::batch_decode_enabled()) {
+            for (Active* ap : live) decode_one(*ap);
+            return;
+        }
+        auto fail_all = [&](const Status& st) {
+            for (Active* ap : live) {
+                if (!ap->done) finish(*ap, FinishReason::Error, {}, st.message);
+            }
+        };
+        auto* ids_host = static_cast<int32_t*>(sc.ids.host_ptr);
+        for (uint32_t b = 0; b < B; ++b) {
+            Active& a = *live[b];
+            const uint32_t pos_b = a.kv->seq_len;
+            if (pos_b + 1u > cfg.max_model_len) {
+                fail_all(Status::Err(ErrorCode::ContextOverflow, "qwen4: context overflow in decode_batch"));
+                return;
+            }
+            const uint32_t cap_rows = pos_b + 1u + (mtp_on ? 1u : 0u);
+            Status st = mgr->ensure_capacity(*a.kv, std::min(cap_rows, cfg.max_model_len));
+            if (!st.ok()) {
+                fail_all(st);
+                return;
+            }
+            const int32_t tok_b = a.toks.back();
+            ids_host[b] = tok_b;
+            if (mc.ple.present) {
+                const auto t0 = Clock::now();
+                st = ple_gather_rows_cpu(
+                    w->ple, &tok_b, 1u, a.st->ple_ctx, mc.eos_id, ple_row_ids.data() + size_t(b) * kPleHeads,
+                    static_cast<uint16_t*>(sc.ple_host[0].host_ptr) + size_t(b) * mc.ple.embed_dim);
+                ple_gather_ns.fetch_add(
+                    static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count()),
+                    std::memory_order_relaxed);
+                if (!st.ok()) {
+                    fail_all(st);
+                    return;
+                }
+            }
+        }
+        for (uint32_t b = B; b < bucket; ++b) ids_host[b] = ids_host[0];
+        if (mc.ple.present) {
+            const Status hst =
+                stream->copy_h2d_async(sc.ple_e[0].view(), sc.ple_host[0].host_ptr, uint64_t(B) * mc.ple.embed_dim * 2u);
+            if (!hst.ok()) {
+                fail_all(hst);
+                return;
+            }
+        }
+        for (uint32_t f = 0; f < kvv.size(); ++f) kvv[f] = get_full_layer_kv_views(*mgr, *live[0]->kv, f);
+
+        Qw4BatchCtrl ctrl{};
+        ctrl.active_count = B;
+        ctrl.step_idx = ++batch_step_seq;
+        ctrl.num_full_layers = mc.num_full();
+        for (uint32_t b = 0; b < B; ++b) {
+            Active& a = *live[b];
+            Qwen4SlotState* st = a.st;
+            const uint32_t pos_b = a.kv->seq_len;
+            ctrl.pos[b] = pos_b;
+            ctrl.sparse[b] = qw4_batch_slot_is_sparse(pos_b, mc.budget_groups()) ? 1u : 0u;
+            ctrl.ple_ctx0[b] = st->ple_ctx[0];
+            ctrl.ple_ctx1[b] = st->ple_ctx[1];
+            ctrl.page_table[b] = a.kv->full_page_table_gpu.dev_ptr<const int32_t>();
+            if (mc.num_gdn() > 0) {
+                ctrl.gdn_state[b] = st->gdn_state[st->gdn_cur].dev_ptr<float>();
+                ctrl.gdn_conv_in[b] = st->gdn_conv[st->conv_cur].dev_ptr<const uint16_t>();
+                ctrl.gdn_conv_out[b] = st->gdn_conv[st->conv_cur ^ 1u].dev_ptr<uint16_t>();
+            }
+            if (mc.ple.present) {
+                ctrl.ple_ring_in[b] = st->ple_ring[st->ple_cur].dev_ptr<const uint16_t>();
+                ctrl.ple_ring_out[b] = st->ple_ring[st->ple_cur ^ 1u].dev_ptr<uint16_t>();
+            }
+            if (mc.num_full() > 0) {
+                ctrl.qsa_tail_in[b] = st->qsa_tail.dev_ptr<const uint16_t>();
+                ctrl.qsa_tail_out[b] = st->qsa_tail.dev_ptr<uint16_t>();
+                for (uint32_t f = 0; f < mc.num_full() && f < kMaxBatchFullLayers; ++f) {
+                    ctrl.qsa_keys[b][f] = st->qsa_keys[f].dev_ptr<uint16_t>();
+                }
+            }
+        }
+
+        bool used_rollback = false;
+        const Qw4BatchCtrl* d_ctrl = batch_runner.device_ctrl();
+        const GraphKey key = Qwen4BatchDecodeRunner::make_key(B, 0u, 0u);
+        auto record_batch = [&]() -> Status {
+            EmbedArgs ea{};
+            ea.ids = sc.ids.view(); ea.embed = w->embed; ea.x = sc.X.view(); ea.rows = bucket;
+            ea.d_model = D; ea.hc_count = HC; ea.vocab = V;
+            Q4_TRY(k.embed_hc_init(*stream, ea));
+            const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim();
+            const uint32_t Hq = mc.num_heads, Kvh = mc.num_kv_heads, hd = mc.head_dim, ih = mc.idx_heads;
+            const uint32_t qk_w = (ih + 1u) * 128u, bg = mc.budget_groups();
+            for (uint32_t l = 0; l < mc.num_layers; ++l) {
+                const LayerWeights& L = w->layers[l];
+                if (mc.ple.present && l == mc.ple.layer) {
+                    const PleWeights& P = w->ple;
+                    const uint32_t Pd = mc.ple.embed_dim;
+                    Q4_TRY(gemv(sc.ple_e[0].view(), P.key, sc.ple_kp.view(), bucket, W, Pd));
+                    Q4_TRY(gemv(sc.ple_e[0].view(), P.value, sc.ple_v.view(), bucket, D, Pd));
+                    RmsNormArgs nq{};
+                    nq.x = sc.X.view(); nq.w = P.norm_query; nq.y = sc.ple_qn.view(); nq.rows = bucket;
+                    nq.n_seg = HC; nq.seg_len = D; nq.w_len = W;
+                    Q4_TRY(k.rmsnorm(*stream, nq));
+                    RmsNormArgs nk = nq;
+                    nk.x = sc.ple_kp.view(); nk.w = P.norm_key; nk.y = sc.ple_kn.view();
+                    Q4_TRY(k.rmsnorm(*stream, nk));
+                    PleGateArgs ga{};
+                    ga.k = sc.ple_kn.view(); ga.q = sc.ple_qn.view(); ga.v = sc.ple_v.view(); ga.g = sc.ple_g.view();
+                    ga.rows = bucket; ga.hc_count = HC; ga.d_model = D;
+                    Q4_TRY(k.ple_gate(*stream, ga));
+                    RmsNormArgs nc = nq;
+                    nc.x = sc.ple_g.view(); nc.w = P.norm_conv; nc.y = sc.ple_gn.view();
+                    Q4_TRY(k.rmsnorm(*stream, nc));
+                    BatchPleConvArgs bpc{};
+                    bpc.gn = sc.ple_gn.view(); bpc.w = P.conv; bpc.g = sc.ple_g.view(); bpc.x = sc.X.view();
+                    bpc.batch_bucket = bucket; bpc.channels = W;
+                    Q4_TRY(qw4_batch_ple_conv(*stream, d_ctrl, bpc));
+                }
+                Q4_TRY(hc_read(L.attn_hc, 0, bucket, true, sc.x_in.view()));
+                if (!L.full) {
+                    const GdnWeights& G = L.gdn;
+                    Q4_TRY(gemv(sc.x_in.view(), G.qkv, sc.mixed.view(), bucket, C, D));
+                    Q4_TRY(gemv(sc.x_in.view(), G.z, sc.z.view(), bucket, Hv * 128u, D));
+                    Q4_TRY(gemv(sc.x_in.view(), G.b, sc.gb.view(), bucket, Hv, D));
+                    Q4_TRY(gemv(sc.x_in.view(), G.a, sc.ga.view(), bucket, Hv, D));
+                    BatchGdnConvArgs bgc{};
+                    bgc.mixed = sc.mixed.view(); bgc.w = G.conv; bgc.y = sc.conv_out.view();
+                    bgc.batch_bucket = bucket; bgc.gdn_layer_idx = L.sub; bgc.channels = C;
+                    Q4_TRY(qw4_batch_gdn_conv(*stream, d_ctrl, bgc));
+                    GdnGatesArgs gg{};
+                    gg.a = sc.ga.view(); gg.b = sc.gb.view(); gg.a_log = G.a_log; gg.dt_bias = G.dt_bias;
+                    gg.beta = sc.beta.view(); gg.g = sc.g.view(); gg.rows = bucket; gg.hv = Hv;
+                    Q4_TRY(k.gdn_gates(*stream, gg));
+                    BatchGdnRecurrentArgs bgr{};
+                    bgr.qkv = sc.conv_out.view(); bgr.beta = sc.beta.view(); bgr.g = sc.g.view();
+                    bgr.out = sc.gout.view(); bgr.batch_bucket = bucket; bgr.gdn_layer_idx = L.sub;
+                    bgr.hv = Hv; bgr.hk = Hk; bgr.write_out = true;
+                    Q4_TRY(qw4_batch_gdn_recurrent(*stream, d_ctrl, bgr));
+                    GatedNormArgs gn{};
+                    gn.x = sc.gout.view(); gn.z = sc.z.view(); gn.w = G.norm; gn.y = sc.gnorm.view();
+                    gn.rows = bucket; gn.heads = Hv; gn.dim = 128;
+                    Q4_TRY(k.rmsnorm_gated(*stream, gn));
+                    Q4_TRY(gemv(sc.gnorm.view(), G.out, sc.y.view(), bucket, D, Hv * 128u, /*hc_fuse=*/true));
+                } else {
+                    const uint32_t f = L.sub;
+                    const AttnWeights& A = L.attn;
+                    Q4_TRY(gemv(sc.x_in.view(), A.q, sc.qg.view(), bucket, 2u * Hq * hd, D));
+                    Q4_TRY(gemv(sc.x_in.view(), A.k, sc.kk.view(), bucket, Kvh * hd, D));
+                    Q4_TRY(gemv(sc.x_in.view(), A.v, sc.v.view(), bucket, Kvh * hd, D));
+                    Q4_TRY(gemv(sc.x_in.view(), A.idx_qk, sc.qk.view(), bucket, qk_w, D));
+                    RmsNormArgs nq{};
+                    nq.x = sc.qg.view(); nq.w = A.q_norm; nq.y = sc.q.view(); nq.rows = bucket;
+                    nq.n_seg = Hq; nq.seg_len = hd; nq.x_seg_stride = 2u * hd; nq.x_row_stride = 2u * Hq * hd;
+                    Q4_TRY(k.rmsnorm(*stream, nq));
+                    RmsNormArgs nk{};
+                    nk.x = sc.kk.view(); nk.w = A.k_norm; nk.y = sc.kn.view(); nk.rows = bucket;
+                    nk.n_seg = Kvh; nk.seg_len = hd;
+                    Q4_TRY(k.rmsnorm(*stream, nk));
+                    RmsNormArgs ni{};
+                    ni.x = sc.qk.view(); ni.w = A.idx_q_norm; ni.y = sc.qi.view(); ni.rows = bucket;
+                    ni.n_seg = ih; ni.seg_len = 128; ni.x_row_stride = qk_w;
+                    Q4_TRY(k.rmsnorm(*stream, ni));
+                    const BufferView k_rows = sc.qk.view(uint64_t(ih) * 128u * 2u, sc.qk.size - uint64_t(ih) * 128u * 2u);
+                    BatchQsaCompressArgs bqc{};
+                    bqc.k_rows = k_rows; bqc.w_norm = A.idx_k_norm; bqc.inv_freq = sc.inv_freq.view();
+                    bqc.batch_bucket = bucket; bqc.full_layer_idx = f; bqc.k_stride = qk_w;
+                    Q4_TRY(qw4_batch_qsa_compress(*stream, d_ctrl, bqc));
+                    BatchRopeArgs bro{};
+                    bro.inv_freq = sc.inv_freq.view(); bro.batch_bucket = bucket;
+                    bro.x = sc.q.view(); bro.y = bro.x; bro.heads = Hq; bro.head_dim = hd;
+                    Q4_TRY(qw4_batch_rope64(*stream, d_ctrl, bro));
+                    bro.x = sc.kn.view(); bro.y = bro.x; bro.heads = Kvh; bro.head_dim = hd;
+                    Q4_TRY(qw4_batch_rope64(*stream, d_ctrl, bro));
+                    bro.x = sc.qi.view(); bro.y = bro.x; bro.heads = ih; bro.head_dim = 128;
+                    Q4_TRY(qw4_batch_rope64(*stream, d_ctrl, bro));
+                    BatchQsaTailCommitArgs btc{};
+                    btc.k_rows = k_rows; btc.batch_bucket = bucket; btc.full_layer_idx = f; btc.k_stride = qk_w;
+                    Q4_TRY(qw4_batch_qsa_tail_commit(*stream, d_ctrl, btc));
+                    const FullLayerKVViews& kv = kvv[f];
+                    BatchKvAppendArgs bka{};
+                    bka.k = sc.kn.view(); bka.v = sc.v.view(); bka.k_pool = kv.kv_cache_k; bka.v_pool = kv.kv_cache_v;
+                    bka.batch_bucket = bucket; bka.hk = Kvh; bka.head_dim = hd; bka.page_tokens = pt;
+                    Q4_TRY(qw4_batch_kv_append(*stream, d_ctrl, bka));
+                    BatchQsaScoreArgs bqs{};
+                    bqs.q = sc.qi.view(); bqs.scores = sc.scores.view(); bqs.batch_bucket = bucket;
+                    bqs.full_layer_idx = f; bqs.n_heads = ih; bqs.q_row_stride = ih * 128u;
+                    bqs.q_head_stride = 128u; bqs.score_stride = Gcap;
+                    Q4_TRY(qw4_batch_qsa_score(*stream, d_ctrl, bqs));
+                    BatchQsaTopkArgs btk{};
+                    btk.scores = sc.scores.view(); btk.sel = sc.sel.view(); btk.sel_count = sc.sel_count.view();
+                    btk.batch_bucket = bucket; btk.budget_groups = bg; btk.score_stride = Gcap; btk.sel_stride = bg;
+                    Q4_TRY(qw4_batch_qsa_topk(*stream, d_ctrl, btk));
+                    BatchAttnDecodeArgs baa{};
+                    baa.q = sc.q.view(); baa.gate = sc.qg.view(uint64_t(hd) * 2u); baa.out = sc.attn_out.view();
+                    baa.k_pool = kv.kv_cache_k; baa.v_pool = kv.kv_cache_v;
+                    baa.sel = sc.sel.view(); baa.sel_count = sc.sel_count.view();
+                    baa.batch_bucket = bucket; baa.heads = Hq; baa.hk = Kvh; baa.head_dim = hd; baa.page_tokens = pt;
+                    baa.q_row_stride = Hq * hd; baa.q_head_stride = hd;
+                    baa.g_row_stride = 2u * Hq * hd; baa.g_head_stride = 2u * hd;
+                    baa.o_row_stride = Hq * hd; baa.o_head_stride = hd; baa.sel_stride = bg;
+                    Q4_TRY(qw4_batch_attn_decode(*stream, d_ctrl, baa));
+                    Q4_TRY(gemv(sc.attn_out.view(), A.o, sc.y.view(), bucket, D, Hq * hd, /*hc_fuse=*/true));
+                }
+                Q4_TRY(hc_read(L.mlp_hc, 0, bucket, true, sc.x_in.view()));
+                PassReq mp{};
+                mp.rows = bucket; mp.mode = Mode::BatchDecode;
+                Q4_TRY(encode_moe(mp, L, l));
+            }
+            Q4_TRY(hc_read(w->mixer, 0, bucket, false, sc.h.view()));
+            Q4_TRY(gemv(sc.h.view(), w->lm_head, sc.logits.view(), bucket, V, D, false, /*out_f32=*/true));
+            SamplingParams g;
+            const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.am_ids.view(), bucket, g, 0, 0);
+            return st_dispatch_sample_greedy(*stream, q);
+        };
+        auto rollback_seq = [&]() -> Status {
+            used_rollback = true;
+            for (Active* ap : live) decode_one(*ap);
+            return Status::Ok();
+        };
+
+        const auto tg = Clock::now();
+        const Status st = batch_runner.run_step(*stream, key, ctrl, record_batch, rollback_seq);
+        if (!st.ok()) {
+            fail_all(st);
+            return;
+        }
+        if (used_rollback) return;
+        const Status ws = commit_wait();
+        if (!ws.ok()) {
+            fail_all(ws);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            metrics.gpu_step_seconds_sum += std::chrono::duration<double>(Clock::now() - tg).count();
+            metrics.gpu_step_count += 1;
+        }
+        const auto* picked = static_cast<const int32_t*>(sc.am_ids.host_ptr);
+        for (uint32_t b = 0; b < B; ++b) {
+            Active& a = *live[b];
+            a.kv->seq_len += 1u;
+            if (mc.num_gdn() > 0) a.st->conv_cur ^= 1u;
+            if (mc.ple.present) a.st->ple_cur ^= 1u;
+            advance_ple_ctx(a.st, &a.toks.back(), 1u);
+            emit(a, picked[b]);
+        }
+    }
+
     void worker_loop() {
         for (;;) {
             std::vector<Pending> admit_now;
@@ -1433,8 +1736,28 @@ struct Qwen4Engine::Impl {
             }
             std::lock_guard<std::mutex> ex(exec_mu);
             for (Pending& pd : admit_now) admit(std::move(pd));
+            std::vector<Active*> batch_greedy;
+            std::vector<Active*> serial;
             for (Active& a : active) {
-                if (!a.done) decode_one(a);
+                if (a.done) continue;
+                const bool use_spec =
+                    spec_eligible(a) && remaining_tokens(a) >= 2u && cfg.max_model_len > a.kv->seq_len + 2u;
+                if (!use_spec && a.req.sampling.temperature <= 0.0f && a.req.sampling.logit_bias.empty() &&
+                    batch_greedy.size() < kMaxBatchDecode) {
+                    batch_greedy.push_back(&a);
+                } else {
+                    serial.push_back(&a);
+                }
+            }
+            if (batch_greedy.size() >= 2u && Qwen4BatchDecodeRunner::batch_decode_enabled()) {
+                decode_batch(batch_greedy);
+            } else {
+                for (Active* ap : batch_greedy) {
+                    if (!ap->done) decode_one(*ap);
+                }
+            }
+            for (Active* ap : serial) {
+                if (!ap->done) decode_one(*ap);
             }
             active.erase(std::remove_if(active.begin(), active.end(), [](const Active& a) { return a.done; }),
                          active.end());
@@ -1466,6 +1789,7 @@ Qwen4Engine::Qwen4Engine() : impl_(std::make_unique<Impl>()) {}
 Qwen4Engine::~Qwen4Engine() {
     stop();
     if (impl_ && impl_->stream) {
+        impl_->batch_runner.invalidate(*impl_->stream);
         impl_->graph_runner.invalidate(*impl_->stream);
         (void)reset_l2_persistence(*impl_->stream);
         prefill::release_resources();
@@ -1555,6 +1879,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     for (uint32_t i = nslots; i-- > 0;) I.free_states.push_back(i); // slot 0 is handed out first
     Q4_TRY(I.init_scratch());
     Q4_TRY(I.graph_runner.init(*I.dev));
+    Q4_TRY(I.batch_runner.init(*I.dev));
     if ((I.D % 16u) == 0u && I.D <= kHeadScreenMaxDim && (I.w->lm_head.dev_addr % 16u) == 0u) {
         Q4_TRY(head_screen_build(*I.dev, *I.stream, I.w->lm_head, I.V, I.D, &I.head_screen));
     }
@@ -1687,7 +2012,7 @@ ServerInfo Qwen4Engine::server_info() const {
                                                  : I.cfg.served_model_name;
     s.model_root = I.cfg.model_path;
     s.system_fingerprint = "fp_" + format::hex_encode(I.build_fp).substr(0, 12);
-    s.weight_tier = "bf16+fp8_block128";
+    s.weight_tier = I.w->has_nvfp4_experts ? "bf16+nvfp4_g16" : "bf16+fp8_block128";
     s.draft_tier = I.mtp_on ? "mtp.layers.0" : "none";
     s.kv_dtype = "bf16";
     s.spec_mode = I.mtp_on ? "mtp" : "off";

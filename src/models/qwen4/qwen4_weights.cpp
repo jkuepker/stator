@@ -146,6 +146,34 @@ struct Qwen4Weights::Impl {
     // Stack the routed experts of one layer (`mp` = "<layer>.mlp.") into [E, ...] views.
     Status stack_experts(const std::string& mp, const Qwen4Config& c, ExpertStack* ew) {
         const uint64_t E = c.num_experts, Iff = c.moe_inter, D = c.hidden;
+        if (const TensorEntry* tg = bundle->find_tensor(mp + "experts.gate_proj.nvfp4"); tg != nullptr) {
+            const TensorEntry* tu = bundle->find_tensor(mp + "experts.up_proj.nvfp4");
+            const TensorEntry* td = bundle->find_tensor(mp + "experts.down_proj.nvfp4");
+            if (tu == nullptr || td == nullptr) return werr(mp + "missing stacked NVFP4 up/down projection");
+            const TensorEntry* ts[3] = {tg, tu, td};
+            const uint64_t ns[3] = {Iff, Iff, D};
+            const uint64_t ks[3] = {D, D, Iff};
+            for (uint32_t pi = 0; pi < 3; ++pi) {
+                const TensorEntry* t = ts[pi];
+                if (t->desc.quant_kind != static_cast<uint16_t>(QuantKind::NVFP4_G16) || t->desc.group_size != 16 ||
+                    t->desc.shape[0] != E || t->desc.shape[1] != ns[pi] || t->desc.shape[2] != ks[pi] ||
+                    !t->data.valid() || !t->aux.valid()) {
+                    return werr(std::string(t->desc.name) + ": expected stacked NVFP4_G16 [" + std::to_string(E) +
+                                ", " + std::to_string(ns[pi]) + ", " + std::to_string(ks[pi]) + "] in device memory");
+                }
+            }
+            QW4W_TRY(nvfp4::Nvfp4ExpertWeights::bind_stacked(
+                tg->data, tg->aux, tu->data, tu->aux, td->data, td->aux,
+                static_cast<uint32_t>(E), static_cast<uint32_t>(D), static_cast<uint32_t>(Iff), &ew->nvfp4));
+            ew->is_nvfp4  = true;
+            ew->n_experts = c.num_experts;
+            ew->d_model   = c.hidden;
+            ew->d_ff      = c.moe_inter;
+            ++zero_copy_layers;
+            wired_bytes += tg->desc.byte_length + tg->desc.aux_bytes + tu->desc.byte_length + tu->desc.aux_bytes +
+                           td->desc.byte_length + td->desc.aux_bytes;
+            return Status::Ok();
+        }
         const uint64_t eg = Iff * D;                         // bytes of one expert gate/up/down (E4M3)
         const uint64_t es = (Iff / 128u) * (D / 128u) * 4u;  // bytes of one expert scale block (F32)
         struct Proj { const char* name; uint64_t n, k; };
@@ -322,6 +350,7 @@ Status Qwen4Weights::load(CudaDevice& device, CudaStream& stream, const std::str
     for (uint32_t l = 0; l < c.num_layers; ++l) {
         QW4W_TRY(I.layer(names::layer(l), c, c.is_full[l] != 0, c.sub_index[l], &w->layers[l]));
     }
+    w->has_nvfp4_experts = !w->layers.empty() && w->layers[0].moe.experts.is_nvfp4;
 
     // ---- PLE ----------------------------------------------------------------------------------------------------------
     if (c.ple.present) {

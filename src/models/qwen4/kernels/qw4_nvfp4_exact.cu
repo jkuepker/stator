@@ -114,22 +114,20 @@ __global__ void qw4_nvfp4_gemv(const uint16_t* x, const uint8_t* w, const uint8_
     qw4n_dot_rows(w + uint64_t(n) * (p.k >> 1), sbk + uint64_t(n) * (p.k >> 4), x, xoff, p.k, mask, lane, acc);
     const float ts = (p.has_tensor_ptr != 0u) ? st[0] : p.tensor_scale;
     if (lane == 0u) {
-#pragma unroll
-        for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
-            if (r < R) {
-                const float v = __fmul_rn(acc[r], ts);
-                if (p.out_f32 != 0u) {
-                    reinterpret_cast<float*>(y)[uint64_t(r) * p.y_stride + n] = v;
-                } else {
-                    const uint16_t yb = qw4_f2bf(v);
-                    reinterpret_cast<uint16_t*>(y)[uint64_t(r) * p.y_stride + n] = yb;
-                    if (p.hc_fuse != 0u) {
-                        const float yv = qw4_bf2f(yb);
-                        for (uint32_t s = 0u; s < p.hc_count; ++s) {
-                            const uint64_t xi  = uint64_t(r) * p.hc_row_stride + uint64_t(s) * p.n + n;
-                            const float    inj = qw4_bf2f(hc_inj[uint64_t(r) * p.inj_stride + s]);
-                            hc_x[xi] = qw4_hc_write_elem(hc_x[xi], yv, inj);
-                        }
+#pragma unroll 1
+        for (uint32_t r = 0u; r < R; ++r) {
+            const float v = __fmul_rn(acc[r], ts);
+            if (p.out_f32 != 0u) {
+                reinterpret_cast<float*>(y)[uint64_t(r) * p.y_stride + n] = v;
+            } else {
+                const uint16_t yb = qw4_f2bf(v);
+                reinterpret_cast<uint16_t*>(y)[uint64_t(r) * p.y_stride + n] = yb;
+                if (p.hc_fuse != 0u) {
+                    const float yv = qw4_bf2f(yb);
+                    for (uint32_t s = 0u; s < p.hc_count; ++s) {
+                        const uint64_t xi  = uint64_t(r) * p.hc_row_stride + uint64_t(s) * p.n + n;
+                        const float    inj = qw4_bf2f(hc_inj[uint64_t(r) * p.inj_stride + s]);
+                        hc_x[xi] = qw4_hc_write_elem(hc_x[xi], yv, inj);
                     }
                 }
             }

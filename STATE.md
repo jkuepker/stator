@@ -1,24 +1,28 @@
 # `STATE.md` — `stator`
 
 ## Current Focus
-- **Active Milestone:** Phase 2 (`v0.2.0`) COMPLETE & TAGGED; advancing to **Phase 3 (`v0.3.0`)**: continuous multi-sequence batched decode (`c=4 / c=16`), `32K–128K` context + `O_DIRECT` SSD prefix cache, and calibrated pre-stacked `qwen4-nvfp4` (`~20.5 GiB` wired + native `sm_121a` `mxf4nvf4` kernels + `--prefault-unwired` PLE).
-- **Hardware Target:** `spark1` (`NVIDIA GB10 / sm_121a`, `48 SMs`, `121.69 GiB` unified LPDDR5X, `earlyoom=active`, `missioncntrl-guidance` ~34 GiB standing).
+- **Active Milestone:** Phase 3 (`v0.3.0`) COMPLETE & VERIFIED on `spark1` (`NVIDIA GB10 / sm_121a`, `121.69 GiB` unified LPDDR5X).
+- **Next Major Phases:** Multi-Spark `TP=2` over ConnectX-7 RoCE (`spark1,spark2`) and `Inkling2` (`thinkingmachines/Inkling-2-Mini`) bring-up.
 
 ## Completed & Key Decisions
-- **`v0.1.0` (`3aa80af`):** IEEE-strict eager MVP (`13/13 ctest`, 0 warnings, `KL21 = 0.0750 / 0.0195`, `4K prefill 116 tok/s`, `decode 11.5 tok/s`, `16.0 peak`, `c=4 4.5 tok/s`).
-- **`v0.2.0` (SM121 Tensor Core Prefill + CUDA Graphs + HeadScreen + MTP):**
-  - **Build & Tests:** Release `-DSTATOR_WERROR=ON` (`-j4`, `sm_121a`): **0 compiler/nvcc warnings**, **18/18 `ctest` PASS** (`20.07 s`), including `prop_mtp_parity`, `prop_qwen4_cuda_graph`, `prop_qwen4_prefill`, `test_qwen4_cuda_graph`, `test_qwen4_prefill_mma`.
-  - **Verification (`Qwen4-35B-A3B-FP8`):** Short `KL21 = 0.072966` (`top1=90.02%`, `conf_miss=3/312`), long `KL21 = 0.019786` (`top1=92.14%`, `conf_miss=0/159`); live `T=0` `spec_off == spec_mtp` 0-bit identical; `/server_info` reports `"cuda_graphs_on": true`.
-  - **`localeval` (`spark1`, `2398 MHz`, `11.19–11.43 W`, `46–48 °C`):**
-    - `--spec off`: `4K prefill = 251 tok/s` (`320` marginal, `2.16x` `v0.1.0`, `TTFT 16.36s`), `1K prefill = 147` (`292` marginal), `c=1` peak burst `33.6 tok/s` (`c=4 7.4 tok/s`), median `8.4–8.9 tok/s`.
-    - `--spec mtp`: `4K prefill = 238 tok/s` (`275–530` marginal), **`GSM8K-25 = 0.960` (`24/25`, `0` errors)**, **`46.0%` MTP accept rate (`2,774 / 6,030` across `1,677` drafts)**.
-  - **Root-Cause Diagnostic (`v0.2.0` decode bottleneck):** `stator_ple_gather_seconds = 977.81 s` (~88% of server wall time, GPU idle at `11.2 W`!). With FP8 `.dynamo` + restacked experts consuming `~82 GiB` (`38–39 GiB` free), random tokens faulted cold 4 KB pages from the `19.074 GiB` unwired PLE `mmap` over `/mnt/models` NFS.
+- **`v0.1.0` (`3aa80af`):** IEEE-strict eager FP8 MVP (`13/13 ctest`, 0 warnings, `KL21 = 0.0750 / 0.0195`, `4K prefill 116 tok/s`, `decode 11.5 tok/s`, `16.0 peak`, `c=4 4.5 tok/s`).
+- **`v0.2.0` (`1e24aa2`):** SM121 Tensor Core prefill + CUDA Graphs + HeadScreen + `mtp.layers.0` (`18/18 ctest`, 0 warnings, `4K prefill 251 tok/s`, `33.6` peak, `96.0% GSM8K-25`, `46.0%` MTP accept). Diagnosed `stator_ple_gather_seconds = 977.81 s` NFS page-fault bottleneck.
+- **`v0.3.0` (SM121 NVFP4 + Continuous Batched CUDA Graphs + `32K` + `--prefault-unwired` PLE + `O_DIRECT` SSD Cache):**
+  - **Build & Tests:** Release `-DSTATOR_WERROR=ON` (`-j4`, `sm_121a`, CUDA `13.0.88`): **0 compiler/nvcc warnings**, **22/22 `ctest` PASS** (`28.43 s`), **`451 passed, 7 skipped` `pytest`**, `./scripts/check_kernel_prefixes.sh` OK.
+  - **NVCC 13.0 `ULEA` Fix & Property Test:** Diagnosed `ptxas` `13.0.88` emitting 32-bit `ULEA` pointer truncation on `r >= 1` uniform `hc_inj` address computation in unrolled `qw4_nvfp4_gemv`; fixed via `#pragma unroll 1`, verified 0 `ULEA` instructions via `cuobjdump`, and added `P2` `nvfp4_gemv_exact` `hc_fuse=true` (`R >= 2`, dense + strided, bitwise `R`-row vs `1`-row parity) regression test in `tests/property/prop_nvfp4_kernels.cu`.
+  - **Calibrated Bundle (`/mnt/models/stator/qwen4-35b-a3b-nvfp4.stator`):** `41.73 GiB` total (`22.659 GiB` wired zero-copy pre-stacked `[E, ...]` + `19.074 GiB` unwired PLE). With `--prefault-unwired` + `8 GiB` KV, `spark1` held **`82–84 GiB` available OS RAM** (`0` swap) and reduced cumulative PLE gather time **2,700×** (`977.81 s` -> `0.23–0.36 s`).
+  - **Verification (`Qwen4-35B-A3B-NVFP4`):**
+    - `KL21` vs HF BF16: Short **`0.128892`** (`top1=85.03%`, `nonfinite=0`), Long **`0.051788`** (`top1=87.47%`, `nonfinite=0`).
+    - Live `T=0` `spec_off == spec_mtp`: character-for-character 0-diff match.
+  - **`localeval` (`spark1`, `2411 MHz`, `12.84–13.77 W`, `56–61 °C`):**
+    - `--spec off`: `125t` **`186 tok/s`** / `27.5` dec, `1001t` **`330 tok/s`** (`372` marg) / `25.5` dec, `4099t` **`335 tok/s`** / `23.4` dec, `c=4` **`24.1 tok/s`** (`5.36x` `v0.1.0`), `c=16` **`14.3 tok/s`**, `33.8K` **`314 tok/s`** prefill / **`22.9 tok/s`** decode (`b6128676`, `f5832cb9`, `00ead8e0`).
+    - `--spec mtp`: `126t` **`29.5 tok/s`** (`43.1` peak), `999t` **`374`** marg / `27.5` dec (`41.0` peak), `4097t` **`333`** prefill / **`27.2` dec** (`42.3` peak, `43.6` max), `c=4` `17.4 tok/s`, **`GSM8K-25 = 0.920` (`23/25`, `154.0 s` wall = `5.27x` faster than `v0.2.0`, `32.3` inc. dec, `46.1%` MTP accept)** (`f0320d8a`, `7d42a2e0`).
 
 ## Open Questions / Blockers
-- Resolve NFS `ple_gather` bottleneck in Phase 3 (`v0.3.0`) via pre-stacked `NVFP4` (`~20.5 GiB` wired -> `~90 GiB` free OS RAM, fitting the full `19.074 GiB` PLE slab in local page cache via `--prefault-unwired`).
-- Re-benchmark `TP=2` across `spark1,spark2` (`sm_121a` RoCE) after `v0.3.0`.
+- Decode batch scaling at `c=16` (`14.3` vs `24.1 tok/s` at `c=4`) runs `nvfp4_moe_exact` over union experts (~112/256 unique experts per layer); future `R >= 8` MMA MoE threshold tuning / grouped NVFP4 tensor-core decode can push `c=16` higher.
+- Next phases: 2× DGX Spark `TP=2` (`spark1,spark2` over ConnectX-7 RoCE) and `Inkling2` model family bring-up.
 
 ## Next Steps
-1. Implement Phase 3 (`v0.3.0`) via `/hybrid-swarm`: `batch-longctx` (`c=4/c=16` batched CUDA Graphs, `32K–128K`, `O_DIRECT` SSD prefix cache) and `qwen4-nvfp4` (offline calibrated `requant_nvfp4.py`, `~20.5 GiB` pre-stacked, `sm_121a` `mxf4nvf4` kernels — NO `tcgen05`/TMEM).
-2. Build & run 100% `ctest` + `pytest`, repack NVFP4 bundle, run `localeval` (`c=1/4/16`, `32K`, `NVFP4 + MTP + --prefault-unwired`, `GSM8K-25`).
-3. Update `docs/assets/stator-bench.png`, `README.md`, `STATE.md`, `unanimis`, tag `v0.3.0`, clean up swarm & `.worktrees/`, and present final summary + X post.
+1. Tune `nvfp4_moe_mma` union-row dispatch threshold for `c=8..16` batch decode.
+2. Implement `TP=2` NCCL/RoCE ring all-reduce path across `spark1,spark2`.
+3. Bring up `Inkling2` (`thinkingmachines/Inkling-2-Mini`) reusing `stator` core (`KL21`, `DFlash2`/`DSpark`).

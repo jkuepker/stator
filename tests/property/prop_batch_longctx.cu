@@ -152,9 +152,12 @@ struct Side {
     Buf               scores, sel, selc;
 };
 
+using RowBufPtr = Buf Side::*;
+using SlotBufPtr = Buf Slot::*;
+
 struct RowDesc {
     const char* name;
-    Buf Side::* buf;
+    RowBufPtr   buf;
     uint64_t    row_bytes;
     uint32_t    layers;
     Kind        kind;
@@ -163,7 +166,7 @@ struct RowDesc {
 
 struct SlotDesc {
     const char* name;
-    Buf Slot::* buf;
+    SlotBufPtr  buf;
     Kind        kind;
     float       scale;
 };

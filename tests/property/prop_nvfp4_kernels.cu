@@ -823,44 +823,92 @@ void prop_fp64_oracle(uint32_t trials) {
     section("P2 nvfp4_gemv_exact / nvfp4_moe_exact vs FP64 dequant oracle (max_abs <= 2e-2)");
     begin_property(2);
     for (uint32_t t = 0; t < trials; ++t) {
-        // GEMV: originals ~ U(-1/sqrt(K), 1/sqrt(K)) quantised on the host.
-        const uint32_t rows = g_rng.range(1u, 12u), n = g_rng.range(1u, 200u), k = 64u * g_rng.range(1u, 6u);
-        const uint32_t xs = k + 2u * g_rng.below(5u);
-        const bool     f32 = g_rng.below(3u) == 0u;
-        std::vector<float> wo(size_t(n) * k);
-        const float        amp = 1.0f / std::sqrt(float(k));
-        for (auto& v : wo) {
-            v = g_rng.unif(-amp, amp);
-        }
-        const QProj                 q  = quantize(wo, 1, n, k);
-        Buf                         wd = upload(q.data), wa = upload(q.aux);
-        const std::vector<uint16_t> xh = rand_bf16(size_t(rows) * xs, -1.0f, 1.0f);
-        Buf                         xb = upload(xh), y = make_buf(uint64_t(rows) * n * (f32 ? 4u : 2u));
-        nv::Nvfp4GemvArgs           g{};
-        const Status bs = NvW::bind_projection(wd.view(), wa.view(), 1, n, k, &g.w, &g.s_block, &g.s_tensor);
-        g.x             = xb.view();
-        g.y             = y.view();
-        g.rows          = rows;
-        g.n             = n;
-        g.k             = k;
-        g.x_stride      = xs;
-        g.out_f32       = f32;
-        const std::string gn = fmt("P2[%u] gemv rows=%u n=%u k=%u xs=%u %s", t, rows, n, k, xs, f32 ? "F32" : "BF16");
-        const Status      gs = bs.ok() ? run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_exact(s, g); }) : bs;
-        if (check(gs.ok(), "%s: launch (%s)", gn.c_str(), gs.message.c_str())) {
-            std::vector<double> ref(size_t(rows) * n, 0.0);
-            for (uint32_t r = 0; r < rows; ++r) {
-                for (uint32_t j = 0; j < n; ++j) {
-                    for (uint32_t kk = 0; kk < k; ++kk) {
-                        ref[size_t(r) * n + j] += q.w64(0, j, kk) * double(bf2f(xh[size_t(r) * xs + kk]));
+        {
+            // GEMV: originals ~ U(-1/sqrt(K), 1/sqrt(K)) quantised on the host.
+            // Trial 0 forces rows >= 2 with hc_fuse=true so multi-row hc_inj/hc_x epilogue pointer math is always covered.
+            const uint32_t rows = (t == 0u) ? g_rng.range(2u, 12u) : g_rng.range(1u, 12u);
+            const uint32_t n = g_rng.range(1u, 200u), k = 64u * g_rng.range(1u, 6u);
+            const uint32_t xs      = k + 2u * g_rng.below(5u);
+            const bool     f32     = (t > 0u) && (g_rng.below(4u) == 0u);
+            const bool     hc_fuse = !f32 && ((t == 0u) ? true : (g_rng.below(4u) != 0u));
+            const bool     strided = hc_fuse && ((t == 0u) ? false : (g_rng.below(2u) == 0u));
+            const uint32_t hc_rs   = strided ? (kHc * n + 2u * g_rng.range(1u, 6u)) : 0u;
+            const uint32_t inj_s   = strided ? (kHc + 2u * g_rng.range(1u, 4u)) : 0u;
+            const uint32_t eff_hcs = (hc_rs == 0u) ? (kHc * n) : hc_rs;
+            const uint32_t eff_ijs = (inj_s == 0u) ? kHc : inj_s;
+            std::vector<float> wo(size_t(n) * k);
+            const float        amp = 1.0f / std::sqrt(float(k));
+            for (auto& v : wo) {
+                v = g_rng.unif(-amp, amp);
+            }
+            const QProj                 q   = quantize(wo, 1, n, k);
+            Buf                         wd  = upload(q.data), wa = upload(q.aux);
+            const std::vector<uint16_t> xh  = rand_bf16(size_t(rows) * xs, -1.0f, 1.0f);
+            const std::vector<uint16_t> hc0 = hc_fuse ? rand_bf16(size_t(rows) * eff_hcs, -2.0f, 2.0f) : std::vector<uint16_t>{};
+            const std::vector<uint16_t> inj = hc_fuse ? rand_bf16(size_t(rows) * eff_ijs, 0.0f, 2.0f) : std::vector<uint16_t>{};
+            Buf                         xb  = upload(xh), y = make_buf(uint64_t(rows) * n * (f32 ? 4u : 2u));
+            Buf                         hcx = hc_fuse ? upload(hc0) : Buf{};
+            Buf                         ijb = hc_fuse ? upload(inj) : Buf{};
+            nv::Nvfp4GemvArgs           g{};
+            const Status bs = NvW::bind_projection(wd.view(), wa.view(), 1, n, k, &g.w, &g.s_block, &g.s_tensor);
+            g.x             = xb.view();
+            g.y             = y.view();
+            g.rows          = rows;
+            g.n             = n;
+            g.k             = k;
+            g.x_stride      = xs;
+            g.out_f32       = f32;
+            if (hc_fuse) {
+                g.hc_x          = hcx.view();
+                g.hc_inj        = ijb.view();
+                g.hc_fuse       = true;
+                g.hc_count      = kHc;
+                g.hc_row_stride = hc_rs;
+                g.inj_stride    = inj_s;
+            }
+            const std::string gn = fmt("P2[%u] gemv rows=%u n=%u k=%u xs=%u %s hc=%d strided=%d", t, rows, n, k, xs,
+                                       f32 ? "F32" : "BF16", int(hc_fuse), int(strided));
+            const Status      gs = bs.ok() ? run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_exact(s, g); }) : bs;
+            if (check(gs.ok(), "%s: launch (%s)", gn.c_str(), gs.message.c_str())) {
+                std::vector<double> ref(size_t(rows) * n, 0.0);
+                for (uint32_t r = 0; r < rows; ++r) {
+                    for (uint32_t j = 0; j < n; ++j) {
+                        for (uint32_t kk = 0; kk < k; ++kk) {
+                            ref[size_t(r) * n + j] += q.w64(0, j, kk) * double(bf2f(xh[size_t(r) * xs + kk]));
+                        }
                     }
                 }
+                tol(gn, measure(ref.size(),
+                                [&](size_t i) { return f32 ? double(y.as<float>()[i]) : double(bf2f(y.as<uint16_t>()[i])); },
+                                [&](size_t i) { return ref[i]; }),
+                    2e-2, -1.0);
+                check(guards_ok(y), "%s: canaries intact", gn.c_str());
+                if (hc_fuse) {
+                    check(guards_ok(hcx), "%s: hc_x canaries intact", gn.c_str());
+                    if (!strided) {
+                        check(hc_write_matches(hc0, y, ijb, hcx, rows, n), "%s: hc_write matches", gn.c_str());
+                    }
+                    Buf  y1  = make_buf(uint64_t(rows) * n * 2u);
+                    Buf  hc1 = upload(hc0);
+                    bool ok1 = true;
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        nv::Nvfp4GemvArgs g1 = g;
+                        g1.x                = xb.at(uint64_t(r) * xs * 2u, uint64_t(k) * 2u);
+                        g1.y                = y1.at(uint64_t(r) * n * 2u, uint64_t(n) * 2u);
+                        g1.hc_x             = hc1.at(uint64_t(r) * eff_hcs * 2u, uint64_t(kHc) * n * 2u);
+                        g1.hc_inj           = ijb.at(uint64_t(r) * eff_ijs * 2u, uint64_t(kHc) * 2u);
+                        g1.rows             = 1u;
+                        g1.x_stride         = 0u;
+                        g1.y_stride         = 0u;
+                        g1.hc_row_stride    = 0u;
+                        g1.inj_stride       = 0u;
+                        ok1                 = ok1 && run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_exact(s, g1); }).ok();
+                    }
+                    check(ok1 && same(y1, y, uint64_t(rows) * n * 2u) &&
+                              same(hc1, hcx, uint64_t(rows) * eff_hcs * 2u) && guards_ok(y1) && guards_ok(hc1),
+                          "%s: R-row vs 1-row bitwise parity", gn.c_str());
+                }
             }
-            tol(gn, measure(ref.size(),
-                            [&](size_t i) { return f32 ? double(y.as<float>()[i]) : double(bf2f(y.as<uint16_t>()[i])); },
-                            [&](size_t i) { return ref[i]; }),
-                2e-2, -1.0);
-            check(guards_ok(y), "%s: canaries intact", gn.c_str());
         }
 
         // MoE (R = 1..8): routing / shared expert from the device, NVFP4 experts + combine re-derived in FP64.
