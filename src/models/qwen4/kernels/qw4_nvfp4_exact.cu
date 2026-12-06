@@ -96,6 +96,32 @@ __device__ __forceinline__ void qw4n_dequant8(uint32_t wpack, uint8_t sb_byte, f
 #endif
 }
 
+inline constexpr uint32_t kQw4Nvfp4SmemMaxVec = 2048u; // 32 KiB (<= 48 KiB default dynamic SMEM limit)
+
+__host__ __device__ __forceinline__ uint32_t qw4n_smem_cap_vecs(uint32_t rows, uint32_t K) {
+    const uint32_t kv = K >> 3;
+    if (kv == 0u || kv > kQw4Nvfp4SmemMaxVec) {
+        return 0u;
+    }
+    const uint32_t total = rows * kv;
+    return total < kQw4Nvfp4SmemMaxVec ? total : kQw4Nvfp4SmemMaxVec;
+}
+
+__device__ __forceinline__ void qw4n_smem_load_row(uint4* dst, const uint16_t* xr, uint32_t kv) {
+    if ((reinterpret_cast<uintptr_t>(xr) & 15u) == 0u) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(xr);
+        for (uint32_t i = threadIdx.x; i < kv; i += 256u) {
+            dst[i] = __ldg(&x4[i]);
+        }
+    } else {
+        const uint32_t* x32 = reinterpret_cast<const uint32_t*>(xr);
+        for (uint32_t i = threadIdx.x; i < kv; i += 256u) {
+            const uint64_t o = uint64_t(i) * 4u;
+            dst[i] = make_uint4(__ldg(&x32[o]), __ldg(&x32[o + 1u]), __ldg(&x32[o + 2u]), __ldg(&x32[o + 3u]));
+        }
+    }
+}
+
 __device__ __forceinline__ uint4 qw4n_load_x8(const uint16_t* xr, bool x16, uint32_t lane) {
     if (x16) {
         return __ldg(reinterpret_cast<const uint4*>(xr) + lane);
@@ -106,51 +132,6 @@ __device__ __forceinline__ uint4 qw4n_load_x8(const uint16_t* xr, bool x16, uint
 
 __device__ __forceinline__ bool qw4n_can_vec(const uint8_t* wrow, uint32_t K) {
     return ((K & 255u) == 0u) && ((reinterpret_cast<uintptr_t>(wrow) & 3u) == 0u);
-}
-
-// Fast coalesced path when K % 256 == 0 and wrow is 4B aligned (row-independent, preserving G0 R=1..8 parity
-// across arbitrary even x_stride): each step kb covers 256 columns (32 lanes x 8 cols): 1 uint32_t packed E2M1
-// (128 B/warp), 1 E4M3 scale byte (lane >> 1), and 8 BF16 activations (uint4 __ldg when row is 16B aligned,
-// 4x uint32_t __ldg when only 4B aligned). Fixed ascending kb + 0..7 + qw4_warp_sum.
-__device__ __forceinline__ void qw4n_dot_rows_vec(const uint8_t* wrow, const uint8_t* sbrow, const uint16_t* x,
-                                                  const uint64_t* xoff, uint32_t K, uint32_t mask, uint32_t lane,
-                                                  float* acc) {
-    const uint32_t  nkb = K >> 8;
-    const uint32_t  gl  = lane >> 1;
-    const uint32_t* w4  = reinterpret_cast<const uint32_t*>(wrow);
-    uint32_t        x16_mask = 0u;
-#pragma unroll
-    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
-        if (((mask >> r) & 1u) != 0u && ((reinterpret_cast<uintptr_t>(x + xoff[r]) & 15u) == 0u)) {
-            x16_mask |= (1u << r);
-        }
-    }
-    for (uint32_t kb = 0u; kb < nkb; ++kb) {
-        const uint32_t wpack   = __ldg(&w4[uint64_t(kb) * 32u + lane]);
-        const uint8_t  sb_byte = __ldg(&sbrow[uint64_t(kb) * 16u + gl]);
-        float wf[8];
-        qw4n_dequant8(wpack, sb_byte, wf);
-#pragma unroll
-        for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
-            if ((mask >> r) & 1u) { // warp-uniform
-                const uint4 xq = qw4n_load_x8(x + xoff[r] + uint64_t(kb) * 256u, ((x16_mask >> r) & 1u) != 0u, lane);
-                float xf[8];
-                qw4_unpack8(xq, xf);
-                float a = acc[r];
-#pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    a = fmaf(wf[j], xf[j], a);
-                }
-                acc[r] = a;
-            }
-        }
-    }
-#pragma unroll
-    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
-        if ((mask >> r) & 1u) { // warp-uniform: all 32 lanes join the butterfly
-            acc[r] = qw4_warp_sum(acc[r]);
-        }
-    }
 }
 
 // Scalar R == 1 vectorized dot product (2-way kb unroll, optional SMEM activation cache, exact kb + j=0..7 order).
@@ -198,54 +179,211 @@ __device__ __forceinline__ float qw4n_dot_r1_vec(const uint8_t* wrow, const uint
     return qw4_warp_sum(acc);
 }
 
-// Scalar R == 1 64-col dot product fallback (when K % 256 != 0 or wrow is not 4B aligned).
-__device__ __forceinline__ float qw4n_dot_r1(const uint8_t* wrow, const uint8_t* sbrow, const uint16_t* x, uint32_t K,
-                                             uint32_t lane) {
-    const uint32_t nkb = K >> 6;
-    const uint32_t gl  = lane >> 3;
-    float          acc = 0.0f;
+// Scalar R == 1 64-col dot product fallback (when K % 256 != 0 or wrow is not 4B aligned), optional SMEM x cache.
+__device__ __forceinline__ float qw4n_dot_r1(const uint8_t* wrow, const uint8_t* sbrow, const uint16_t* x,
+                                             const uint4* sx, bool use_smem, uint32_t K, uint32_t lane) {
+    const uint32_t  nkb = K >> 6;
+    const uint32_t  gl  = lane >> 3;
+    const uint32_t* s32 = reinterpret_cast<const uint32_t*>(sx);
+    float           acc = 0.0f;
 #pragma unroll 2
     for (uint32_t kb = 0u; kb < nkb; ++kb) {
         const uint32_t b  = __ldg(&wrow[uint64_t(kb) * 32u + lane]);
         const float    sb = qw4_e4m3_to_f32(__ldg(&sbrow[uint64_t(kb) * 4u + gl]));
         const float    w0 = __fmul_rn(qw4n_e2m1_to_f32(b & 0xFu), sb);
         const float    w1 = __fmul_rn(qw4n_e2m1_to_f32(b >> 4), sb);
-        const uint32_t xq = __ldg(reinterpret_cast<const uint32_t*>(x + uint64_t(kb) * 64u + lane * 2u));
+        const uint32_t xq = use_smem ? s32[uint64_t(kb) * 32u + lane]
+                                     : __ldg(reinterpret_cast<const uint32_t*>(x + uint64_t(kb) * 64u + lane * 2u));
         acc = fmaf(w0, __uint_as_float(xq << 16), acc);
         acc = fmaf(w1, __uint_as_float(xq & 0xFFFF0000u), acc);
     }
     return qw4_warp_sum(acc);
 }
 
-// One warp: NVFP4 dot products of weight row `wrow` (K / 2 packed bytes, block scales `sbrow`) against up to 8 BF16
-// rows (row r iff bit r of the warp-uniform `mask`; rows at x + xoff[r]). On return acc[r] (masked rows) holds the
-// warp-reduced UNSCALED sum (identical in every lane). Alignment (validated by the dispatcher): x rows 4 B.
-__device__ __forceinline__ void qw4n_dot_rows(const uint8_t* wrow, const uint8_t* sbrow, const uint16_t* x,
-                                              const uint64_t* xoff, uint32_t K, uint32_t mask, uint32_t lane,
-                                              float* acc) {
-    const uint32_t nkb = K >> 6;
-    const uint32_t gl  = lane >> 3;
-#pragma unroll 2
-    for (uint32_t kb = 0u; kb < nkb; ++kb) {
-        const uint32_t b  = wrow[uint64_t(kb) * 32u + lane];
-        const float    sb = qw4_e4m3_to_f32(sbrow[uint64_t(kb) * 4u + gl]);
-        const float    w0 = __fmul_rn(qw4n_e2m1_to_f32(b & 0xFu), sb); // exact
-        const float    w1 = __fmul_rn(qw4n_e2m1_to_f32(b >> 4), sb);   // exact
+// Fast coalesced compact-row vectorized dot product (n_act in 1..MAX_R) with cooperative SMEM activation caching
+// and SM121 HW FP4/FP8 PTX dequant. Identical ascending kb + j = 0..7 + qw4_warp_sum order => 0-bit G0 parity.
+template <uint32_t MAX_R>
+__device__ __forceinline__ void qw4n_dot_compact_vec(const uint8_t* wrow, const uint8_t* sbrow, const uint16_t* x,
+                                                     const uint64_t* xoff, const uint4* sx, bool use_smem, uint32_t K,
+                                                     uint32_t n_act, uint32_t lane, float* acc) {
+    if (n_act == 1u) {
+        const uint16_t* x0  = x + xoff[0];
+        const bool      x16 = (reinterpret_cast<uintptr_t>(x0) & 15u) == 0u;
+        acc[0]              = qw4n_dot_r1_vec(wrow, sbrow, x0, sx, use_smem, x16, K, lane);
+        return;
+    }
+    const uint32_t  kv  = K >> 3;
+    const uint32_t  nkb = K >> 8;
+    const uint32_t  gl  = lane >> 1;
+    const uint32_t* w4  = reinterpret_cast<const uint32_t*>(wrow);
+    if (use_smem) {
+        for (uint32_t kb = 0u; kb < nkb; ++kb) {
+            const uint32_t wpack   = __ldg(&w4[uint64_t(kb) * 32u + lane]);
+            const uint8_t  sb_byte = __ldg(&sbrow[uint64_t(kb) * 16u + gl]);
+            float          wf[8];
+            qw4n_dequant8(wpack, sb_byte, wf);
+            const uint32_t sc = kb * 32u + lane;
 #pragma unroll
-        for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
-            if ((mask >> r) & 1u) { // warp-uniform
-                const uint32_t xq = *reinterpret_cast<const uint32_t*>(x + xoff[r] + uint64_t(kb) * 64u + lane * 2u);
-                acc[r] = fmaf(w0, __uint_as_float(xq << 16), acc[r]);
-                acc[r] = fmaf(w1, __uint_as_float(xq & 0xFFFF0000u), acc[r]);
+            for (uint32_t a = 0u; a < MAX_R; ++a) {
+                if (a < n_act) { // block-uniform
+                    float xf[8];
+                    qw4_unpack8(sx[uint64_t(a) * kv + sc], xf);
+                    float v = acc[a];
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        v = fmaf(wf[j], xf[j], v);
+                    }
+                    acc[a] = v;
+                }
+            }
+        }
+    } else {
+        uint32_t x16_mask = 0u;
+#pragma unroll
+        for (uint32_t a = 0u; a < MAX_R; ++a) {
+            if (a < n_act && ((reinterpret_cast<uintptr_t>(x + xoff[a]) & 15u) == 0u)) {
+                x16_mask |= (1u << a);
+            }
+        }
+        for (uint32_t kb = 0u; kb < nkb; ++kb) {
+            const uint32_t wpack   = __ldg(&w4[uint64_t(kb) * 32u + lane]);
+            const uint8_t  sb_byte = __ldg(&sbrow[uint64_t(kb) * 16u + gl]);
+            float          wf[8];
+            qw4n_dequant8(wpack, sb_byte, wf);
+#pragma unroll
+            for (uint32_t a = 0u; a < MAX_R; ++a) {
+                if (a < n_act) { // block-uniform
+                    const uint4 xq =
+                        qw4n_load_x8(x + xoff[a] + uint64_t(kb) * 256u, ((x16_mask >> a) & 1u) != 0u, lane);
+                    float xf[8];
+                    qw4_unpack8(xq, xf);
+                    float v = acc[a];
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        v = fmaf(wf[j], xf[j], v);
+                    }
+                    acc[a] = v;
+                }
             }
         }
     }
 #pragma unroll
-    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
-        if ((mask >> r) & 1u) { // warp-uniform: all 32 lanes join the butterfly
-            acc[r] = qw4_warp_sum(acc[r]);
+    for (uint32_t a = 0u; a < MAX_R; ++a) {
+        if (a < n_act) { // block-uniform: all 32 lanes join the butterfly
+            acc[a] = qw4_warp_sum(acc[a]);
         }
     }
+}
+
+// Compact-row 64-col fallback dot product (when K % 256 != 0 or wrow is not 4B aligned), optional SMEM x cache.
+template <uint32_t MAX_R>
+__device__ __forceinline__ void qw4n_dot_compact_scalar(const uint8_t* wrow, const uint8_t* sbrow, const uint16_t* x,
+                                                        const uint64_t* xoff, const uint4* sx, bool use_smem,
+                                                        uint32_t K, uint32_t n_act, uint32_t lane, float* acc) {
+    if (n_act == 1u) {
+        acc[0] = qw4n_dot_r1(wrow, sbrow, x + xoff[0], sx, use_smem, K, lane);
+        return;
+    }
+    const uint32_t kv  = K >> 3;
+    const uint32_t nkb = K >> 6;
+    const uint32_t gl  = lane >> 3;
+#pragma unroll 2
+    for (uint32_t kb = 0u; kb < nkb; ++kb) {
+        const uint32_t b  = __ldg(&wrow[uint64_t(kb) * 32u + lane]);
+        const float    sb = qw4_e4m3_to_f32(__ldg(&sbrow[uint64_t(kb) * 4u + gl]));
+        const float    w0 = __fmul_rn(qw4n_e2m1_to_f32(b & 0xFu), sb); // exact
+        const float    w1 = __fmul_rn(qw4n_e2m1_to_f32(b >> 4), sb);   // exact
+#pragma unroll
+        for (uint32_t a = 0u; a < MAX_R; ++a) {
+            if (a < n_act) { // block-uniform
+                const uint32_t xq =
+                    use_smem ? reinterpret_cast<const uint32_t*>(sx + uint64_t(a) * kv)[uint64_t(kb) * 32u + lane]
+                             : __ldg(reinterpret_cast<const uint32_t*>(x + xoff[a] + uint64_t(kb) * 64u + lane * 2u));
+                acc[a] = fmaf(w0, __uint_as_float(xq << 16), acc[a]);
+                acc[a] = fmaf(w1, __uint_as_float(xq & 0xFFFF0000u), acc[a]);
+            }
+        }
+    }
+#pragma unroll
+    for (uint32_t a = 0u; a < MAX_R; ++a) {
+        if (a < n_act) { // block-uniform: all 32 lanes join the butterfly
+            acc[a] = qw4_warp_sum(acc[a]);
+        }
+    }
+}
+
+// Single-row fused gate+up vectorized dot product (2-way kb unroll, optional SMEM x cache, exact kb + j=0..7 order).
+__device__ __forceinline__ void qw4n_dot_gate_up_r1_vec(const uint8_t* wgate_r, const uint8_t* sbgate_r,
+                                                        const uint8_t* wup_r, const uint8_t* sbup_r, const uint16_t* x,
+                                                        const uint4* sx, bool use_smem, bool x16, uint32_t d_model,
+                                                        uint32_t lane, float& ag_out, float& au_out) {
+    const uint32_t  nkb = d_model >> 8;
+    const uint32_t  gl  = lane >> 1;
+    const uint32_t* wg4 = reinterpret_cast<const uint32_t*>(wgate_r);
+    const uint32_t* wu4 = reinterpret_cast<const uint32_t*>(wup_r);
+    float           ag  = 0.0f;
+    float           au  = 0.0f;
+    uint32_t        kb  = 0u;
+    for (; kb + 1u < nkb; kb += 2u) {
+        const uint4 xq0 = use_smem ? sx[kb * 32u + lane] : qw4n_load_x8(x + uint64_t(kb) * 256u, x16, lane);
+        const uint4 xq1 =
+            use_smem ? sx[(kb + 1u) * 32u + lane] : qw4n_load_x8(x + uint64_t(kb + 1u) * 256u, x16, lane);
+        const uint32_t wg0 = __ldg(&wg4[uint64_t(kb) * 32u + lane]);
+        const uint8_t  sg0 = __ldg(&sbgate_r[uint64_t(kb) * 16u + gl]);
+        const uint32_t wg1 = __ldg(&wg4[uint64_t(kb + 1u) * 32u + lane]);
+        const uint8_t  sg1 = __ldg(&sbgate_r[uint64_t(kb + 1u) * 16u + gl]);
+        const uint32_t wu0 = __ldg(&wu4[uint64_t(kb) * 32u + lane]);
+        const uint8_t  su0 = __ldg(&sbup_r[uint64_t(kb) * 16u + gl]);
+        const uint32_t wu1 = __ldg(&wu4[uint64_t(kb + 1u) * 32u + lane]);
+        const uint8_t  su1 = __ldg(&sbup_r[uint64_t(kb + 1u) * 16u + gl]);
+
+        float xf0[8], xf1[8], wf[8];
+        qw4_unpack8(xq0, xf0);
+        qw4_unpack8(xq1, xf1);
+
+        qw4n_dequant8(wg0, sg0, wf);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            ag = fmaf(wf[j], xf0[j], ag);
+        }
+        qw4n_dequant8(wg1, sg1, wf);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            ag = fmaf(wf[j], xf1[j], ag);
+        }
+
+        qw4n_dequant8(wu0, su0, wf);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            au = fmaf(wf[j], xf0[j], au);
+        }
+        qw4n_dequant8(wu1, su1, wf);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            au = fmaf(wf[j], xf1[j], au);
+        }
+    }
+    if (kb < nkb) {
+        const uint4    xq  = use_smem ? sx[kb * 32u + lane] : qw4n_load_x8(x + uint64_t(kb) * 256u, x16, lane);
+        const uint32_t wg  = __ldg(&wg4[uint64_t(kb) * 32u + lane]);
+        const uint8_t  sbg = __ldg(&sbgate_r[uint64_t(kb) * 16u + gl]);
+        const uint32_t wu  = __ldg(&wu4[uint64_t(kb) * 32u + lane]);
+        const uint8_t  sbu = __ldg(&sbup_r[uint64_t(kb) * 16u + gl]);
+        float          xf[8], wf[8];
+        qw4_unpack8(xq, xf);
+        qw4n_dequant8(wg, sbg, wf);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            ag = fmaf(wf[j], xf[j], ag);
+        }
+        qw4n_dequant8(wu, sbu, wf);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            au = fmaf(wf[j], xf[j], au);
+        }
+    }
+    ag_out = qw4_warp_sum(ag);
+    au_out = qw4_warp_sum(au);
 }
 
 // Rows of the step that selected expert `e` (bit r) and their slot index (== qw4_fp8b128_moe_exact.cu).
@@ -300,36 +438,55 @@ __device__ __forceinline__ bool qw4n_slot_for_r1(const int32_t* ids, uint32_t K,
 
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_nvfp4_gemv: y[r, n] = rA(s_t * W[n, :] . x[r, :]) (or FP32), optional fused HcWrite.
-// Grid: ceil(N / 4) x 128 threads (4 warps/block, one warp per output feature), rows <= 8 per launch.
+// Grid: ceil(N / 8) x 256 threads (8 warps/block, cooperative dynamic SMEM x cache up to 32 KiB), rows = 2..8.
 // ---------------------------------------------------------------------------------------------------------------
+template <uint32_t MAX_R>
 __global__ void qw4_nvfp4_gemv(const uint16_t* x, const uint8_t* w, const uint8_t* sbk, const float* st, void* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4NvxGemvP p) {
+    extern __shared__ uint4 sx[];
+
+    const uint32_t R        = qw4_minu(p.rows, MAX_R);
+    const uint32_t kv       = p.k >> 3;
+    const uint32_t smem_cap = qw4n_smem_cap_vecs(R, p.k);
+    const bool     use_smem = (smem_cap > 0u) && (R * kv <= smem_cap);
+    if (use_smem) {
+        for (uint32_t r = 0u; r < R; ++r) {
+            qw4n_smem_load_row(sx + uint64_t(r) * kv, x + uint64_t(r) * p.x_stride, kv);
+        }
+        __syncthreads();
+    }
+
     const uint32_t sg   = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t n    = blockIdx.x * 4u + sg;
+    const uint32_t n    = blockIdx.x * 8u + sg;
     if (n >= p.n) {
         return; // warp-uniform
     }
-    const uint32_t R = qw4_minu(p.rows, QW4_MAX_ROWS);
-    uint64_t xoff[QW4_MAX_ROWS];
-    float    acc[QW4_MAX_ROWS];
+    uint64_t xoff[MAX_R];
+    float    acc[MAX_R];
 #pragma unroll
-    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+    for (uint32_t r = 0u; r < MAX_R; ++r) {
         xoff[r] = uint64_t(r) * p.x_stride;
         acc[r]  = 0.0f;
     }
-    const uint32_t mask  = (1u << R) - 1u;
     const uint8_t* wrow  = w + uint64_t(n) * (p.k >> 1);
     const uint8_t* sbrow = sbk + uint64_t(n) * (p.k >> 4);
     if (qw4n_can_vec(wrow, p.k)) {
-        qw4n_dot_rows_vec(wrow, sbrow, x, xoff, p.k, mask, lane, acc);
+        qw4n_dot_compact_vec<MAX_R>(wrow, sbrow, x, xoff, sx, use_smem, p.k, R, lane, acc);
     } else {
-        qw4n_dot_rows(wrow, sbrow, x, xoff, p.k, mask, lane, acc);
+        qw4n_dot_compact_scalar<MAX_R>(wrow, sbrow, x, xoff, sx, use_smem, p.k, R, lane, acc);
     }
     const float ts = (p.has_tensor_ptr != 0u) ? st[0] : p.tensor_scale;
+    __shared__ float ep_acc[8][MAX_R];
     if (lane == 0u) {
+#pragma unroll
+        for (uint32_t r = 0u; r < MAX_R; ++r) {
+            if (r < R) {
+                ep_acc[sg][r] = acc[r];
+            }
+        }
 #pragma unroll 1
         for (uint32_t r = 0u; r < R; ++r) {
-            qw4n_store_gemv_row(n, r, __fmul_rn(acc[r], ts), y, hc_x, hc_inj, p);
+            qw4n_store_gemv_row(n, r, __fmul_rn(ep_acc[sg][r], ts), y, hc_x, hc_inj, p);
         }
     }
 }
@@ -357,7 +514,7 @@ __global__ void qw4_nvfp4_gemv_r1(const uint16_t* x, const uint8_t* w, const uin
     const uint8_t* sbrow = sbk + uint64_t(n) * (p.k >> 4);
     const float    acc   = qw4n_can_vec(wrow, p.k)
                                ? qw4n_dot_r1_vec(wrow, sbrow, x, sx, use_smem, x16, p.k, lane)
-                               : qw4n_dot_r1(wrow, sbrow, x, p.k, lane);
+                               : qw4n_dot_r1(wrow, sbrow, x, sx, use_smem, p.k, lane);
     if (lane == 0u) {
         const float ts = (p.has_tensor_ptr != 0u) ? st[0] : p.tensor_scale;
         qw4n_store_gemv_row(n, 0u, __fmul_rn(acc, ts), y, hc_x, hc_inj, p);
@@ -365,59 +522,162 @@ __global__ void qw4_nvfp4_gemv_r1(const uint16_t* x, const uint8_t* w, const uin
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// qw4_nvfp4_moe_gate_up: h[r, s, n] = rA(rA(silu(g)) * u) for every row r selecting union expert e.
-// Grid: (ceil(I / 4), R * k) x 128 threads; blocks beyond union_count exit.
+// qw4_nvfp4_moe_gate_up: h[r, s, n] = rA(rA(silu(g)) * u) for every row r selecting union expert e (R = 2..8).
+// Grid: (ceil(I / 8), R * k) x 256 threads; cooperative dynamic SMEM x cache for active rows + fused gate/up pass.
 // ---------------------------------------------------------------------------------------------------------------
+template <uint32_t MAX_R>
 __global__ void qw4_nvfp4_moe_gate_up(const uint16_t* x, const int32_t* ids, const int32_t* union_ids, const uint32_t* union_count, Qw4NvxPtrs w, uint16_t* h, Qw4NvxExpert p) {
     if (blockIdx.y >= union_count[0]) {
         return; // block-uniform
     }
-    const int32_t  e    = union_ids[blockIdx.y];
+    const int32_t e = union_ids[blockIdx.y];
+    if (e < 0 || uint32_t(e) >= p.n_experts) {
+        return; // block-uniform
+    }
+    const uint32_t R = qw4_minu(p.rows, MAX_R);
+    const uint32_t K = qw4_minu(p.top_k, 16u);
+
+    __shared__ struct {
+        uint64_t xoff[MAX_R];
+        uint32_t act_r[MAX_R];
+        uint32_t act_slot[MAX_R];
+        uint32_t n_act;
+    } meta;
+    if (threadIdx.x == 0u) {
+        uint32_t slot[QW4_MAX_ROWS];
+        const uint32_t mask = qw4n_rows_for_expert(ids, R, K, e, slot);
+        uint32_t       cnt  = 0u;
+        for (uint32_t r = 0u; r < R; ++r) {
+            if (((mask >> r) & 1u) != 0u) {
+                meta.act_r[cnt]    = r;
+                meta.act_slot[cnt] = slot[r];
+                meta.xoff[cnt]     = uint64_t(r) * p.x_stride;
+                ++cnt;
+            }
+        }
+        meta.n_act = cnt;
+    }
+    __syncthreads();
+
+    const uint32_t n_act = meta.n_act;
+    if (n_act == 0u) {
+        return; // block-uniform
+    }
+
+    extern __shared__ uint4 sx[];
+    const uint32_t kv       = p.d_model >> 3;
+    const uint32_t smem_cap = qw4n_smem_cap_vecs(R, p.d_model);
+    const bool     use_smem = (smem_cap > 0u) && (n_act * kv <= smem_cap);
+    if (use_smem) {
+        for (uint32_t a = 0u; a < n_act; ++a) {
+            qw4n_smem_load_row(sx + uint64_t(a) * kv, x + meta.xoff[a], kv);
+        }
+        __syncthreads();
+    }
+
     const uint32_t sg   = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t n    = blockIdx.x * 4u + sg;
-    if (e < 0 || uint32_t(e) >= p.n_experts || n >= p.d_ff) {
+    const uint32_t n    = blockIdx.x * 8u + sg;
+    if (n >= p.d_ff) {
         return; // warp-uniform
     }
-    const uint32_t R = qw4_minu(p.rows, QW4_MAX_ROWS);
-    const uint32_t K = qw4_minu(p.top_k, 16u);
-    uint32_t       slot[QW4_MAX_ROWS];
-    const uint32_t mask = qw4n_rows_for_expert(ids, R, K, e, slot);
 
-    uint64_t xoff[QW4_MAX_ROWS];
-    float    ag[QW4_MAX_ROWS];
-    float    au[QW4_MAX_ROWS];
+    float ag[MAX_R];
+    float au[MAX_R];
 #pragma unroll
-    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
-        xoff[r] = uint64_t(r) * p.x_stride;
-        ag[r]   = 0.0f;
-        au[r]   = 0.0f;
+    for (uint32_t a = 0u; a < MAX_R; ++a) {
+        ag[a] = 0.0f;
+        au[a] = 0.0f;
     }
+
     const uint64_t row      = uint64_t(e) * p.d_ff + n;
     const uint8_t* wgate_r  = w.w_gate + row * (p.d_model >> 1);
     const uint8_t* sbgate_r = w.sb_gate + row * (p.d_model >> 4);
     const uint8_t* wup_r    = w.w_up + row * (p.d_model >> 1);
     const uint8_t* sbup_r   = w.sb_up + row * (p.d_model >> 4);
-    if (qw4n_can_vec(wgate_r, p.d_model)) {
-        qw4n_dot_rows_vec(wgate_r, sbgate_r, x, xoff, p.d_model, mask, lane, ag);
+
+    if (qw4n_can_vec(wgate_r, p.d_model) && qw4n_can_vec(wup_r, p.d_model)) {
+        if (n_act == 1u) {
+            const uint16_t* x0  = x + meta.xoff[0];
+            const bool      x16 = (reinterpret_cast<uintptr_t>(x0) & 15u) == 0u;
+            qw4n_dot_gate_up_r1_vec(wgate_r, sbgate_r, wup_r, sbup_r, x0, sx, use_smem, x16, p.d_model, lane, ag[0],
+                                    au[0]);
+        } else {
+            const uint32_t  nkb = p.d_model >> 8;
+            const uint32_t  gl  = lane >> 1;
+            const uint32_t* wg4 = reinterpret_cast<const uint32_t*>(wgate_r);
+            const uint32_t* wu4 = reinterpret_cast<const uint32_t*>(wup_r);
+            uint32_t        x16_mask = 0u;
+            if (!use_smem) {
+#pragma unroll
+                for (uint32_t a = 0u; a < MAX_R; ++a) {
+                    if (a < n_act && ((reinterpret_cast<uintptr_t>(x + meta.xoff[a]) & 15u) == 0u)) {
+                        x16_mask |= (1u << a);
+                    }
+                }
+            }
+            for (uint32_t kb = 0u; kb < nkb; ++kb) {
+                const uint32_t wg  = __ldg(&wg4[uint64_t(kb) * 32u + lane]);
+                const uint8_t  sbg = __ldg(&sbgate_r[uint64_t(kb) * 16u + gl]);
+                const uint32_t wu  = __ldg(&wu4[uint64_t(kb) * 32u + lane]);
+                const uint8_t  sbu = __ldg(&sbup_r[uint64_t(kb) * 16u + gl]);
+                float          wfg[8];
+                float          wfu[8];
+                qw4n_dequant8(wg, sbg, wfg);
+                qw4n_dequant8(wu, sbu, wfu);
+                const uint32_t sc = kb * 32u + lane;
+#pragma unroll
+                for (uint32_t a = 0u; a < MAX_R; ++a) {
+                    if (a < n_act) { // block-uniform
+                        const uint4 xq = use_smem
+                                             ? sx[uint64_t(a) * kv + sc]
+                                             : qw4n_load_x8(x + meta.xoff[a] + uint64_t(kb) * 256u,
+                                                            ((x16_mask >> a) & 1u) != 0u, lane);
+                        float xf[8];
+                        qw4_unpack8(xq, xf);
+                        float vg = ag[a];
+                        float vu = au[a];
+#pragma unroll
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            vg = fmaf(wfg[j], xf[j], vg);
+                            vu = fmaf(wfu[j], xf[j], vu);
+                        }
+                        ag[a] = vg;
+                        au[a] = vu;
+                    }
+                }
+            }
+#pragma unroll
+            for (uint32_t a = 0u; a < MAX_R; ++a) {
+                if (a < n_act) { // block-uniform
+                    ag[a] = qw4_warp_sum(ag[a]);
+                    au[a] = qw4_warp_sum(au[a]);
+                }
+            }
+        }
     } else {
-        qw4n_dot_rows(wgate_r, sbgate_r, x, xoff, p.d_model, mask, lane, ag);
+        if (qw4n_can_vec(wgate_r, p.d_model)) {
+            qw4n_dot_compact_vec<MAX_R>(wgate_r, sbgate_r, x, meta.xoff, sx, use_smem, p.d_model, n_act, lane, ag);
+        } else {
+            qw4n_dot_compact_scalar<MAX_R>(wgate_r, sbgate_r, x, meta.xoff, sx, use_smem, p.d_model, n_act, lane, ag);
+        }
+        if (qw4n_can_vec(wup_r, p.d_model)) {
+            qw4n_dot_compact_vec<MAX_R>(wup_r, sbup_r, x, meta.xoff, sx, use_smem, p.d_model, n_act, lane, au);
+        } else {
+            qw4n_dot_compact_scalar<MAX_R>(wup_r, sbup_r, x, meta.xoff, sx, use_smem, p.d_model, n_act, lane, au);
+        }
     }
-    if (qw4n_can_vec(wup_r, p.d_model)) {
-        qw4n_dot_rows_vec(wup_r, sbup_r, x, xoff, p.d_model, mask, lane, au);
-    } else {
-        qw4n_dot_rows(wup_r, sbup_r, x, xoff, p.d_model, mask, lane, au);
-    }
+
     if (lane == 0u) {
         const float stg = w.st_gate[e];
         const float stu = w.st_up[e];
 #pragma unroll
-        for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
-            if (r < R && ((mask >> r) & 1u)) {
-                const float g  = qw4_rA(__fmul_rn(ag[r], stg));
-                const float u  = qw4_rA(__fmul_rn(au[r], stu));
+        for (uint32_t a = 0u; a < MAX_R; ++a) {
+            if (a < n_act) {
+                const float g  = qw4_rA(__fmul_rn(ag[a], stg));
+                const float u  = qw4_rA(__fmul_rn(au[a], stu));
                 const float hv = __fmul_rn(qw4_rA(qw4_silu(g)), u);
-                h[(uint64_t(r) * K + slot[r]) * p.d_ff + n] = qw4_f2bf(hv);
+                h[(uint64_t(meta.act_r[a]) * K + meta.act_slot[a]) * p.d_ff + n] = qw4_f2bf(hv);
             }
         }
     }
@@ -466,78 +726,14 @@ __global__ void qw4_nvfp4_moe_gate_up_r1(const uint16_t* x, const int32_t* ids, 
     float ag = 0.0f;
     float au = 0.0f;
     if (qw4n_can_vec(wgate_r, p.d_model) && qw4n_can_vec(wup_r, p.d_model)) {
-        const uint32_t  nkb = p.d_model >> 8;
-        const uint32_t  gl  = lane >> 1;
-        const uint32_t* wg4 = reinterpret_cast<const uint32_t*>(wgate_r);
-        const uint32_t* wu4 = reinterpret_cast<const uint32_t*>(wup_r);
-        uint32_t        kb  = 0u;
-        for (; kb + 1u < nkb; kb += 2u) {
-            const uint4 xq0 = use_smem ? sx[kb * 32u + lane] : qw4n_load_x8(x + uint64_t(kb) * 256u, x16, lane);
-            const uint4 xq1 = use_smem ? sx[(kb + 1u) * 32u + lane]
-                                       : qw4n_load_x8(x + uint64_t(kb + 1u) * 256u, x16, lane);
-            const uint32_t wg0 = __ldg(&wg4[uint64_t(kb) * 32u + lane]);
-            const uint8_t  sg0 = __ldg(&sbgate_r[uint64_t(kb) * 16u + gl]);
-            const uint32_t wg1 = __ldg(&wg4[uint64_t(kb + 1u) * 32u + lane]);
-            const uint8_t  sg1 = __ldg(&sbgate_r[uint64_t(kb + 1u) * 16u + gl]);
-            const uint32_t wu0 = __ldg(&wu4[uint64_t(kb) * 32u + lane]);
-            const uint8_t  su0 = __ldg(&sbup_r[uint64_t(kb) * 16u + gl]);
-            const uint32_t wu1 = __ldg(&wu4[uint64_t(kb + 1u) * 32u + lane]);
-            const uint8_t  su1 = __ldg(&sbup_r[uint64_t(kb + 1u) * 16u + gl]);
-
-            float xf0[8], xf1[8], wf[8];
-            qw4_unpack8(xq0, xf0);
-            qw4_unpack8(xq1, xf1);
-
-            qw4n_dequant8(wg0, sg0, wf);
-#pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                ag = fmaf(wf[j], xf0[j], ag);
-            }
-            qw4n_dequant8(wg1, sg1, wf);
-#pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                ag = fmaf(wf[j], xf1[j], ag);
-            }
-
-            qw4n_dequant8(wu0, su0, wf);
-#pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                au = fmaf(wf[j], xf0[j], au);
-            }
-            qw4n_dequant8(wu1, su1, wf);
-#pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                au = fmaf(wf[j], xf1[j], au);
-            }
-        }
-        if (kb < nkb) {
-            const uint4 xq = use_smem ? sx[kb * 32u + lane] : qw4n_load_x8(x + uint64_t(kb) * 256u, x16, lane);
-            const uint32_t wg  = __ldg(&wg4[uint64_t(kb) * 32u + lane]);
-            const uint8_t  sbg = __ldg(&sbgate_r[uint64_t(kb) * 16u + gl]);
-            const uint32_t wu  = __ldg(&wu4[uint64_t(kb) * 32u + lane]);
-            const uint8_t  sbu = __ldg(&sbup_r[uint64_t(kb) * 16u + gl]);
-            float xf[8], wf[8];
-            qw4_unpack8(xq, xf);
-            qw4n_dequant8(wg, sbg, wf);
-#pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                ag = fmaf(wf[j], xf[j], ag);
-            }
-            qw4n_dequant8(wu, sbu, wf);
-#pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                au = fmaf(wf[j], xf[j], au);
-            }
-        }
-        ag = qw4_warp_sum(ag);
-        au = qw4_warp_sum(au);
+        qw4n_dot_gate_up_r1_vec(wgate_r, sbgate_r, wup_r, sbup_r, x, sx, use_smem, x16, p.d_model, lane, ag, au);
     } else {
         ag = qw4n_can_vec(wgate_r, p.d_model)
                  ? qw4n_dot_r1_vec(wgate_r, sbgate_r, x, sx, use_smem, x16, p.d_model, lane)
-                 : qw4n_dot_r1(wgate_r, sbgate_r, x, p.d_model, lane);
+                 : qw4n_dot_r1(wgate_r, sbgate_r, x, sx, use_smem, p.d_model, lane);
         au = qw4n_can_vec(wup_r, p.d_model)
                  ? qw4n_dot_r1_vec(wup_r, sbup_r, x, sx, use_smem, x16, p.d_model, lane)
-                 : qw4n_dot_r1(wup_r, sbup_r, x, p.d_model, lane);
+                 : qw4n_dot_r1(wup_r, sbup_r, x, sx, use_smem, p.d_model, lane);
     }
 
     if (lane == 0u) {
@@ -549,48 +745,88 @@ __global__ void qw4_nvfp4_moe_gate_up_r1(const uint16_t* x, const int32_t* ids, 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// qw4_nvfp4_moe_down: y[r, s, n] = rA(rA(s_d * Wd_e . h[r, s]) * w[r, s]) for every row r selecting e.
-// Grid: (ceil(D / 4), R * k) x 128 threads.
+// qw4_nvfp4_moe_down: y[r, s, n] = rA(rA(s_d * Wd_e . h[r, s]) * w[r, s]) for every row r selecting e (R = 2..8).
+// Grid: (ceil(D / 8), R * k) x 256 threads; cooperative dynamic SMEM h cache for active rows.
 // ---------------------------------------------------------------------------------------------------------------
+template <uint32_t MAX_R>
 __global__ void qw4_nvfp4_moe_down(const uint16_t* hsrc, const int32_t* ids, const uint16_t* wts, const int32_t* union_ids, const uint32_t* union_count, Qw4NvxPtrs w, uint16_t* y, Qw4NvxExpert p) {
     if (blockIdx.y >= union_count[0]) {
         return; // block-uniform
     }
-    const int32_t  e    = union_ids[blockIdx.y];
+    const int32_t e = union_ids[blockIdx.y];
+    if (e < 0 || uint32_t(e) >= p.n_experts) {
+        return; // block-uniform
+    }
+    const uint32_t R = qw4_minu(p.rows, MAX_R);
+    const uint32_t K = qw4_minu(p.top_k, 16u);
+
+    __shared__ struct {
+        uint64_t xoff[MAX_R];
+        uint32_t act_r[MAX_R];
+        uint32_t act_slot[MAX_R];
+        uint32_t n_act;
+    } meta;
+    if (threadIdx.x == 0u) {
+        uint32_t       slot[QW4_MAX_ROWS];
+        const uint32_t mask = qw4n_rows_for_expert(ids, R, K, e, slot);
+        uint32_t       cnt  = 0u;
+        for (uint32_t r = 0u; r < R; ++r) {
+            if (((mask >> r) & 1u) != 0u) {
+                meta.act_r[cnt]    = r;
+                meta.act_slot[cnt] = slot[r];
+                meta.xoff[cnt]     = (uint64_t(r) * K + slot[r]) * p.d_ff;
+                ++cnt;
+            }
+        }
+        meta.n_act = cnt;
+    }
+    __syncthreads();
+
+    const uint32_t n_act = meta.n_act;
+    if (n_act == 0u) {
+        return; // block-uniform
+    }
+
+    extern __shared__ uint4 sx[];
+    const uint32_t kv       = p.d_ff >> 3;
+    const uint32_t smem_cap = qw4n_smem_cap_vecs(R, p.d_ff);
+    const bool     use_smem = (smem_cap > 0u) && (n_act * kv <= smem_cap);
+    if (use_smem) {
+        for (uint32_t a = 0u; a < n_act; ++a) {
+            qw4n_smem_load_row(sx + uint64_t(a) * kv, hsrc + meta.xoff[a], kv);
+        }
+        __syncthreads();
+    }
+
     const uint32_t sg   = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t n    = blockIdx.x * 4u + sg;
-    if (e < 0 || uint32_t(e) >= p.n_experts || n >= p.d_model) {
+    const uint32_t n    = blockIdx.x * 8u + sg;
+    if (n >= p.d_model) {
         return; // warp-uniform
     }
-    const uint32_t R = qw4_minu(p.rows, QW4_MAX_ROWS);
-    const uint32_t K = qw4_minu(p.top_k, 16u);
-    uint32_t       slot[QW4_MAX_ROWS];
-    const uint32_t mask = qw4n_rows_for_expert(ids, R, K, e, slot);
 
-    uint64_t xoff[QW4_MAX_ROWS];
-    float    acc[QW4_MAX_ROWS];
+    float acc[MAX_R];
 #pragma unroll
-    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
-        xoff[r] = (uint64_t(r) * K + slot[r]) * p.d_ff;
-        acc[r]  = 0.0f;
+    for (uint32_t a = 0u; a < MAX_R; ++a) {
+        acc[a] = 0.0f;
     }
     const uint64_t row      = uint64_t(e) * p.d_model + n;
     const uint8_t* wdown_r  = w.w_down + row * (p.d_ff >> 1);
     const uint8_t* sbdown_r = w.sb_down + row * (p.d_ff >> 4);
     if (qw4n_can_vec(wdown_r, p.d_ff)) {
-        qw4n_dot_rows_vec(wdown_r, sbdown_r, hsrc, xoff, p.d_ff, mask, lane, acc);
+        qw4n_dot_compact_vec<MAX_R>(wdown_r, sbdown_r, hsrc, meta.xoff, sx, use_smem, p.d_ff, n_act, lane, acc);
     } else {
-        qw4n_dot_rows(wdown_r, sbdown_r, hsrc, xoff, p.d_ff, mask, lane, acc);
+        qw4n_dot_compact_scalar<MAX_R>(wdown_r, sbdown_r, hsrc, meta.xoff, sx, use_smem, p.d_ff, n_act, lane, acc);
     }
     if (lane == 0u) {
         const float sdn = w.st_down[e];
 #pragma unroll
-        for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
-            if (r < R && ((mask >> r) & 1u)) {
-                const float wk = qw4_bf2f(wts[uint64_t(r) * K + slot[r]]);
-                const float d  = qw4_rA(__fmul_rn(acc[r], sdn));
-                y[(uint64_t(r) * K + slot[r]) * p.d_model + n] = qw4_f2bf(__fmul_rn(d, wk));
+        for (uint32_t a = 0u; a < MAX_R; ++a) {
+            if (a < n_act) {
+                const uint64_t p_idx = uint64_t(meta.act_r[a]) * K + meta.act_slot[a];
+                const float    wk    = qw4_bf2f(wts[p_idx]);
+                const float    d     = qw4_rA(__fmul_rn(acc[a], sdn));
+                y[p_idx * p.d_model + n] = qw4_f2bf(__fmul_rn(d, wk));
             }
         }
     }
@@ -635,7 +871,7 @@ __global__ void qw4_nvfp4_moe_down_r1(const uint16_t* hsrc, const int32_t* ids, 
     const uint8_t* sbdown_r = w.sb_down + row * (p.d_ff >> 4);
     const float    acc      = qw4n_can_vec(wdown_r, p.d_ff)
                                   ? qw4n_dot_r1_vec(wdown_r, sbdown_r, h_slot, sx, use_smem, h16, p.d_ff, lane)
-                                  : qw4n_dot_r1(wdown_r, sbdown_r, h_slot, p.d_ff, lane);
+                                  : qw4n_dot_r1(wdown_r, sbdown_r, h_slot, sx, use_smem, p.d_ff, lane);
     if (lane == 0u) {
         const float wk = qw4_bf2f(wts[slot]);
         const float d  = qw4_rA(__fmul_rn(acc, w.st_down[e]));
@@ -671,39 +907,71 @@ Status last_launch(const char* what) {
 Status launch_nvfp4_gemv(void* stream, const Qw4Nvfp4GemvParams& p, const uint16_t* x, const uint8_t* w,
                          const uint8_t* s_block, const float* s_tensor, void* y, uint16_t* hc_x,
                          const uint16_t* hc_inj) {
-    if (p.rows == 1u) {
-        q4::qw4_nvfp4_gemv_r1<<<dim3(q4::qw4_ceil_div(p.n, 8u)), dim3(256), 0, as_stream(stream)>>>(
-            x, w, s_block, s_tensor, y, hc_x, hc_inj, p);
+    const uint32_t R = q4::qw4_minu(p.rows, QW4_MAX_ROWS);
+    const dim3     grid(q4::qw4_ceil_div(p.n, 8u));
+    if (R == 1u) {
+        q4::qw4_nvfp4_gemv_r1<<<grid, dim3(256), 0, as_stream(stream)>>>(x, w, s_block, s_tensor, y, hc_x, hc_inj, p);
         return last_launch("qw4_nvfp4_gemv_r1");
     }
-    q4::qw4_nvfp4_gemv<<<dim3(q4::qw4_ceil_div(p.n, 4u)), dim3(128), 0, as_stream(stream)>>>(x, w, s_block, s_tensor, y,
-                                                                                           hc_x, hc_inj, p);
+    const size_t smem_bytes = size_t(q4::qw4n_smem_cap_vecs(R, p.k)) * sizeof(uint4);
+    if (R <= 2u) {
+        q4::qw4_nvfp4_gemv<2u><<<grid, dim3(256), smem_bytes, as_stream(stream)>>>(x, w, s_block, s_tensor, y, hc_x,
+                                                                                   hc_inj, p);
+    } else if (R <= 4u) {
+        q4::qw4_nvfp4_gemv<4u><<<grid, dim3(256), smem_bytes, as_stream(stream)>>>(x, w, s_block, s_tensor, y, hc_x,
+                                                                                   hc_inj, p);
+    } else {
+        q4::qw4_nvfp4_gemv<QW4_MAX_ROWS><<<grid, dim3(256), smem_bytes, as_stream(stream)>>>(
+            x, w, s_block, s_tensor, y, hc_x, hc_inj, p);
+    }
     return last_launch("qw4_nvfp4_gemv");
 }
 
 Status launch_nvfp4_moe_gate_up(void* stream, const Qw4Nvfp4ExpertParams& p, uint32_t grid_y, const uint16_t* x,
                                 const int32_t* ids, const int32_t* union_ids, const uint32_t* union_count,
                                 const Nvfp4ExpertPtrs& w, uint16_t* h) {
-    if (p.rows == 1u) {
-        q4::qw4_nvfp4_moe_gate_up_r1<<<dim3(q4::qw4_ceil_div(p.d_ff, 8u), grid_y), dim3(256), 0, as_stream(stream)>>>(
-            x, ids, union_ids, union_count, w, h, p);
+    const uint32_t R = q4::qw4_minu(p.rows, QW4_MAX_ROWS);
+    const dim3     grid(q4::qw4_ceil_div(p.d_ff, 8u), grid_y);
+    if (R == 1u) {
+        q4::qw4_nvfp4_moe_gate_up_r1<<<grid, dim3(256), 0, as_stream(stream)>>>(x, ids, union_ids, union_count, w, h,
+                                                                                p);
         return last_launch("qw4_nvfp4_moe_gate_up_r1");
     }
-    q4::qw4_nvfp4_moe_gate_up<<<dim3(q4::qw4_ceil_div(p.d_ff, 4u), grid_y), dim3(128), 0, as_stream(stream)>>>(
-        x, ids, union_ids, union_count, w, h, p);
+    const size_t smem_bytes = size_t(q4::qw4n_smem_cap_vecs(R, p.d_model)) * sizeof(uint4);
+    if (R <= 2u) {
+        q4::qw4_nvfp4_moe_gate_up<2u><<<grid, dim3(256), smem_bytes, as_stream(stream)>>>(
+            x, ids, union_ids, union_count, w, h, p);
+    } else if (R <= 4u) {
+        q4::qw4_nvfp4_moe_gate_up<4u><<<grid, dim3(256), smem_bytes, as_stream(stream)>>>(
+            x, ids, union_ids, union_count, w, h, p);
+    } else {
+        q4::qw4_nvfp4_moe_gate_up<QW4_MAX_ROWS><<<grid, dim3(256), smem_bytes, as_stream(stream)>>>(
+            x, ids, union_ids, union_count, w, h, p);
+    }
     return last_launch("qw4_nvfp4_moe_gate_up");
 }
 
 Status launch_nvfp4_moe_down(void* stream, const Qw4Nvfp4ExpertParams& p, uint32_t grid_y, const uint16_t* h,
                              const int32_t* ids, const uint16_t* weights, const int32_t* union_ids,
                              const uint32_t* union_count, const Nvfp4ExpertPtrs& w, uint16_t* y) {
-    if (p.rows == 1u) {
-        q4::qw4_nvfp4_moe_down_r1<<<dim3(q4::qw4_ceil_div(p.d_model, 8u), grid_y), dim3(256), 0, as_stream(stream)>>>(
-            h, ids, weights, union_ids, union_count, w, y, p);
+    const uint32_t R = q4::qw4_minu(p.rows, QW4_MAX_ROWS);
+    const dim3     grid(q4::qw4_ceil_div(p.d_model, 8u), grid_y);
+    if (R == 1u) {
+        q4::qw4_nvfp4_moe_down_r1<<<grid, dim3(256), 0, as_stream(stream)>>>(h, ids, weights, union_ids, union_count, w,
+                                                                             y, p);
         return last_launch("qw4_nvfp4_moe_down_r1");
     }
-    q4::qw4_nvfp4_moe_down<<<dim3(q4::qw4_ceil_div(p.d_model, 4u), grid_y), dim3(128), 0, as_stream(stream)>>>(
-        h, ids, weights, union_ids, union_count, w, y, p);
+    const size_t smem_bytes = size_t(q4::qw4n_smem_cap_vecs(R, p.d_ff)) * sizeof(uint4);
+    if (R <= 2u) {
+        q4::qw4_nvfp4_moe_down<2u><<<grid, dim3(256), smem_bytes, as_stream(stream)>>>(
+            h, ids, weights, union_ids, union_count, w, y, p);
+    } else if (R <= 4u) {
+        q4::qw4_nvfp4_moe_down<4u><<<grid, dim3(256), smem_bytes, as_stream(stream)>>>(
+            h, ids, weights, union_ids, union_count, w, y, p);
+    } else {
+        q4::qw4_nvfp4_moe_down<QW4_MAX_ROWS><<<grid, dim3(256), smem_bytes, as_stream(stream)>>>(
+            h, ids, weights, union_ids, union_count, w, y, p);
+    }
     return last_launch("qw4_nvfp4_moe_down");
 }
 

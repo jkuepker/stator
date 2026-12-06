@@ -1651,6 +1651,263 @@ void test_stator_blob() {
            "blob bytes unchanged by exact / MMA runs (read-only weights), blob canaries intact");
 }
 
+// =================================================================================================================
+// GPU: Deterministic property test — 0-bit G0 parity (R = 1 vs R = 2, 3, 4, 5, 8) for NVFP4 MoE gate_up / down /
+// GEMV across SMEM-cached vectorized (K % 256 == 0), 64-col fallback (K % 256 != 0), dynamic SMEM overflow
+// (R * kv > 2048), forced expert collisions (n_act = 1..R), and 4B-aligned / strided inputs.
+// =================================================================================================================
+void test_verify_g0_property() {
+    section("GPU: property G0 0-bit parity (R = 1 vs R = 2, 3, 4, 5, 8) on gate_up / down / gemv");
+    Rng prng{0x7057A70A2026C0DEULL};
+    static constexpr uint32_t kVerifyRs[] = {2u, 3u, 4u, 5u, 8u};
+
+    struct MoeCase {
+        const char* label;
+        uint32_t    E, topk, D, I;
+        uint32_t    x_extra_stride;
+        uint32_t    x_byte_off; // 0 or 4 (4B-aligned, non-16B-aligned)
+        uint32_t    h_byte_off; // 0 or 4
+        bool        force_collision;
+    };
+    static const MoeCase kCases[] = {
+        {"qwen4-35b-vec-smem", 32, 8, 2048, 512, 0, 0, 0, false},
+        {"vec-smem-collisions", 16, 4, 512, 256, 0, 0, 0, true},
+        {"fallback-64col-smem", 8, 4, 128, 192, 0, 0, 0, true},
+        {"smem-cap-overflow-4096", 8, 2, 4096, 256, 0, 0, 0, true},
+        {"unaligned4B-strided", 16, 4, 512, 256, 6, 4, 4, true},
+    };
+
+    for (const MoeCase& tc : kCases) {
+        QMoe m = make_qmoe(prng, tc.E, tc.topk, tc.D, tc.I, 64, false, Router::Normal);
+        const uint32_t xs = tc.D + tc.x_extra_stride;
+        const uint32_t maxR = 8u;
+        const std::vector<uint16_t> xh = rand_bf16(prng, size_t(maxR) * xs, -1.0f, 1.0f);
+        const std::vector<uint16_t> wh = rand_bf16(prng, size_t(maxR) * tc.topk, 0.05f, 0.95f);
+
+        // Build deterministic routing ids with guaranteed mix of n_act = 1, 2, ..., R when force_collision is set.
+        std::vector<int32_t> idsh(size_t(maxR) * tc.topk);
+        for (uint32_t r = 0u; r < maxR; ++r) {
+            std::vector<int32_t> picked;
+            if (tc.force_collision) {
+                picked.push_back(0); // expert 0 hit by ALL R rows (n_act == R, stresses SMEM cap at R=8)
+                if (tc.topk >= 2u && r < 2u) {
+                    picked.push_back(1); // expert 1 hit by 2 rows (n_act == 2)
+                }
+            }
+            while (picked.size() < tc.topk) {
+                const int32_t e = int32_t(prng.below(tc.E));
+                if (std::find(picked.begin(), picked.end(), e) == picked.end()) {
+                    picked.push_back(e);
+                }
+            }
+            for (uint32_t s = 0u; s < tc.topk; ++s) {
+                idsh[size_t(r) * tc.topk + s] = picked[s];
+            }
+        }
+
+        Buf xb = make_buf(uint64_t(maxR) * xs * 2u + tc.x_byte_off);
+        std::memcpy(xb.as<uint8_t>() + tc.x_byte_off, xh.data(), xh.size() * 2u);
+        Buf idsb = upload(idsh);
+        Buf wtsb = upload(wh);
+
+        // Compute R = 1 ground truth for every row r = 0..7.
+        const uint64_t h_row_bytes = uint64_t(tc.topk) * tc.I * 2u;
+        const uint64_t y_row_bytes = uint64_t(tc.topk) * tc.D * 2u;
+        Buf            h_ref       = make_buf(uint64_t(maxR) * h_row_bytes + tc.h_byte_off);
+        Buf            y_ref       = make_buf(uint64_t(maxR) * y_row_bytes);
+        Buf            uids1       = make_buf(uint64_t(tc.topk) * 4u);
+        Buf            ucnt1       = make_buf(16u);
+        bool           r1_ok       = true;
+        for (uint32_t r = 0u; r < maxR && r1_ok; ++r) {
+            const uint64_t x_off = tc.x_byte_off + uint64_t(r) * xs * 2u;
+            const uint64_t h_off = tc.h_byte_off + uint64_t(r) * h_row_bytes;
+            const uint64_t y_off = uint64_t(r) * y_row_bytes;
+            const Status   st    = run_frame([&](CudaStream& s) {
+                const MoeUnionArgs ua{idsb.at(uint64_t(r) * tc.topk * 4u, uint64_t(tc.topk) * 4u), uids1.view(),
+                                      ucnt1.view(), 1u, tc.topk, tc.E};
+                Status e = K().moe_union(s, ua);
+                if (!e.ok()) {
+                    return e;
+                }
+                nv::Nvfp4MoeGateUpArgs gu{};
+                gu.x           = xb.at(x_off, uint64_t(tc.D) * 2u);
+                gu.ids         = idsb.at(uint64_t(r) * tc.topk * 4u, uint64_t(tc.topk) * 4u);
+                gu.union_ids   = uids1.view();
+                gu.union_count = ucnt1.view();
+                gu.h           = h_ref.at(h_off, h_row_bytes);
+                gu.ew          = m.ew;
+                gu.rows        = 1u;
+                gu.top_k       = tc.topk;
+                e              = nv::nvfp4_moe_gate_up_exact(s, gu);
+                if (!e.ok()) {
+                    return e;
+                }
+                nv::Nvfp4MoeDownArgs dn{};
+                dn.h           = h_ref.at(h_off, h_row_bytes);
+                dn.ids         = idsb.at(uint64_t(r) * tc.topk * 4u, uint64_t(tc.topk) * 4u);
+                dn.weights     = wtsb.at(uint64_t(r) * tc.topk * 2u, uint64_t(tc.topk) * 2u);
+                dn.union_ids   = uids1.view();
+                dn.union_count = ucnt1.view();
+                dn.y           = y_ref.at(y_off, y_row_bytes);
+                dn.ew          = m.ew;
+                dn.rows        = 1u;
+                dn.top_k       = tc.topk;
+                return nv::nvfp4_moe_down_exact(s, dn);
+            });
+            r1_ok = r1_ok && st.ok();
+        }
+        if (!report(r1_ok && guards_ok(h_ref) && guards_ok(y_ref), "%s: R=1 baseline gate_up + down", tc.label)) {
+            continue;
+        }
+
+        // Compare R = 2, 3, 4, 5, 8 against R = 1 (0-bit memcmp == 0 on both h and y).
+        Buf h_mr   = make_buf(uint64_t(maxR) * h_row_bytes + tc.h_byte_off);
+        Buf y_mr   = make_buf(uint64_t(maxR) * y_row_bytes);
+        Buf uids_m = make_buf(uint64_t(maxR) * tc.topk * 4u);
+        Buf ucnt_m = make_buf(16u);
+        bool all_ok = true;
+        std::string fail_detail;
+        for (const uint32_t R : kVerifyRs) {
+            fill(h_mr, 0x5Au);
+            fill(y_mr, 0x5Au);
+            const uint64_t x_span = (uint64_t(R - 1u) * xs + tc.D) * 2u;
+            const Status   st     = run_frame([&](CudaStream& s) {
+                const MoeUnionArgs ua{idsb.at(0, uint64_t(R) * tc.topk * 4u),
+                                      uids_m.at(0, uint64_t(R) * tc.topk * 4u), ucnt_m.view(), R, tc.topk, tc.E};
+                Status e = K().moe_union(s, ua);
+                if (!e.ok()) {
+                    return e;
+                }
+                nv::Nvfp4MoeGateUpArgs gu{};
+                gu.x           = xb.at(tc.x_byte_off, x_span);
+                gu.ids         = idsb.at(0, uint64_t(R) * tc.topk * 4u);
+                gu.union_ids   = uids_m.at(0, uint64_t(R) * tc.topk * 4u);
+                gu.union_count = ucnt_m.view();
+                gu.h           = h_mr.at(tc.h_byte_off, uint64_t(R) * h_row_bytes);
+                gu.ew          = m.ew;
+                gu.rows        = R;
+                gu.top_k       = tc.topk;
+                gu.x_stride    = xs;
+                e              = nv::nvfp4_moe_gate_up_exact(s, gu);
+                if (!e.ok()) {
+                    return e;
+                }
+                nv::Nvfp4MoeDownArgs dn{};
+                dn.h           = h_mr.at(tc.h_byte_off, uint64_t(R) * h_row_bytes);
+                dn.ids         = idsb.at(0, uint64_t(R) * tc.topk * 4u);
+                dn.weights     = wtsb.at(0, uint64_t(R) * tc.topk * 2u);
+                dn.union_ids   = uids_m.at(0, uint64_t(R) * tc.topk * 4u);
+                dn.union_count = ucnt_m.view();
+                dn.y           = y_mr.at(0, uint64_t(R) * y_row_bytes);
+                dn.ew          = m.ew;
+                dn.rows        = R;
+                dn.top_k       = tc.topk;
+                return nv::nvfp4_moe_down_exact(s, dn);
+            });
+            const bool h_eq = st.ok() && same_host(h_mr.as<uint8_t>() + tc.h_byte_off,
+                                                   h_ref.as<uint8_t>() + tc.h_byte_off, size_t(R * h_row_bytes));
+            const bool y_eq = st.ok() && same_host(y_mr.as<uint8_t>(), y_ref.as<uint8_t>(), size_t(R * y_row_bytes));
+            if (!st.ok() || !h_eq || !y_eq) {
+                all_ok = false;
+                if (fail_detail.empty()) {
+                    fail_detail = fmt(" first fail at R=%u (st=%s h_eq=%d y_eq=%d)", R, st.message.c_str(), int(h_eq),
+                                      int(y_eq));
+                }
+            }
+        }
+        report(all_ok && guards_ok(h_mr) && guards_ok(y_mr) && guards_ok(uids_m) && guards_ok(ucnt_m),
+               "%s (E=%u k=%u D=%u I=%u xs=%u xoff=%u hoff=%u): R={2,3,4,5,8} == R=1 bitwise (memcmp==0)%s", tc.label,
+               tc.E, tc.topk, tc.D, tc.I, xs, tc.x_byte_off, tc.h_byte_off, fail_detail.c_str());
+    }
+
+    // Also verify standalone nvfp4_gemv_exact across R = 2, 3, 4, 5, 8 vs R = 1 for vec-SMEM (K=2048),
+    // SMEM-cap-overflow (K=4096 at R=8), and 4B-aligned strided fallback (K=192, +4B).
+    struct GemvCase {
+        const char* label;
+        uint32_t    n, k, x_extra, x_off;
+        bool        f32, hc;
+    };
+    static const GemvCase kGemvCases[] = {
+        {"gemv-vec-smem-2048", 520, 2048, 0, 0, false, true},
+        {"gemv-smem-overflow-4096", 136, 4096, 0, 0, true, false},
+        {"gemv-fallback-unaligned-192", 73, 192, 6, 4, false, true},
+    };
+    for (const GemvCase& gc : kGemvCases) {
+        const uint32_t maxR = 8u;
+        const uint32_t xs   = gc.k + gc.x_extra;
+        const uint32_t yb   = gc.f32 ? 4u : 2u;
+        const QProj    q    = random_qproj(prng, 1, gc.n, gc.k, 0.1f);
+        Buf            wd = upload(q.data), wa = upload(q.aux);
+        BufferView     vw{}, vsb{}, vst{};
+        (void)NvW::bind_projection(wd.view(), wa.view(), 1, gc.n, gc.k, &vw, &vsb, &vst);
+        const std::vector<uint16_t> xh  = rand_bf16(prng, size_t(maxR) * xs, -1.0f, 1.0f);
+        const std::vector<uint16_t> hc0 = rand_bf16(prng, size_t(maxR) * kHc * gc.n, -2.0f, 2.0f);
+        const std::vector<uint16_t> inj = rand_bf16(prng, size_t(maxR) * kHc, 0.0f, 2.0f);
+        Buf                         xb  = make_buf(uint64_t(maxR) * xs * 2u + gc.x_off);
+        std::memcpy(xb.as<uint8_t>() + gc.x_off, xh.data(), xh.size() * 2u);
+        Buf injb = upload(inj);
+        Buf yref = make_buf(uint64_t(maxR) * gc.n * yb);
+        Buf href = upload(hc0);
+        bool r1_ok = true;
+        for (uint32_t r = 0u; r < maxR && r1_ok; ++r) {
+            nv::Nvfp4GemvArgs a1{};
+            a1.x        = xb.at(gc.x_off + uint64_t(r) * xs * 2u, uint64_t(gc.k) * 2u);
+            a1.w        = vw;
+            a1.s_block  = vsb;
+            a1.s_tensor = vst;
+            a1.y        = yref.at(uint64_t(r) * gc.n * yb, uint64_t(gc.n) * yb);
+            a1.rows     = 1u;
+            a1.n        = gc.n;
+            a1.k        = gc.k;
+            a1.out_f32  = gc.f32;
+            a1.hc_fuse  = gc.hc;
+            a1.hc_count = kHc;
+            if (gc.hc) {
+                a1.hc_x   = href.at(uint64_t(r) * kHc * gc.n * 2u, uint64_t(kHc) * gc.n * 2u);
+                a1.hc_inj = injb.at(uint64_t(r) * kHc * 2u, uint64_t(kHc) * 2u);
+            }
+            r1_ok = run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_exact(s, a1); }).ok();
+        }
+        Buf         ymr = make_buf(uint64_t(maxR) * gc.n * yb);
+        Buf         hmr = make_buf(uint64_t(maxR) * kHc * gc.n * 2u);
+        bool        ok  = r1_ok;
+        std::string fail_detail;
+        for (const uint32_t R : kVerifyRs) {
+            fill(ymr, 0x5Au);
+            std::memcpy(hmr.as<uint8_t>(), hc0.data(), hc0.size() * 2u);
+            nv::Nvfp4GemvArgs am{};
+            am.x        = xb.at(gc.x_off, (uint64_t(R - 1u) * xs + gc.k) * 2u);
+            am.w        = vw;
+            am.s_block  = vsb;
+            am.s_tensor = vst;
+            am.y        = ymr.at(0, uint64_t(R) * gc.n * yb);
+            am.rows     = R;
+            am.n        = gc.n;
+            am.k        = gc.k;
+            am.x_stride = xs;
+            am.out_f32  = gc.f32;
+            am.hc_fuse  = gc.hc;
+            am.hc_count = kHc;
+            if (gc.hc) {
+                am.hc_x   = hmr.at(0, uint64_t(R) * kHc * gc.n * 2u);
+                am.hc_inj = injb.at(0, uint64_t(R) * kHc * 2u);
+            }
+            const Status st  = run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_exact(s, am); });
+            const bool   yeq = st.ok() && same_host(ymr.as<uint8_t>(), yref.as<uint8_t>(), size_t(R) * gc.n * yb);
+            const bool   heq = !gc.hc || same_host(hmr.as<uint8_t>(), href.as<uint8_t>(), size_t(R) * kHc * gc.n * 2u);
+            if (!st.ok() || !yeq || !heq) {
+                ok = false;
+                if (fail_detail.empty()) {
+                    fail_detail = fmt(" first fail at R=%u (st=%s yeq=%d heq=%d)", R, st.message.c_str(), int(yeq),
+                                      int(heq));
+                }
+            }
+        }
+        report(ok && guards_ok(ymr) && guards_ok(hmr), "%s (n=%u k=%u): R={2,3,4,5,8} == R=1 bitwise (memcmp==0)%s",
+               gc.label, gc.n, gc.k, fail_detail.c_str());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1698,6 +1955,7 @@ int main() {
                 test_gemv();
                 test_moe_exact();
                 test_rows_exact();
+                test_verify_g0_property();
                 test_moe_mma();
                 test_rollback_guards();
                 test_stator_blob();

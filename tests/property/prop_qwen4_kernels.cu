@@ -737,6 +737,101 @@ void prop_bf16_gemv() {
         check(rne_mismatches(y16, y32, size_t(kR) * n) == 0, "BF16 store == RNE(F32 store) for all %u x %u outputs",
               kR, n);
     }
+
+    // Explicit G0 memcmp == 0 across R = 1 vs R = {2, 3, 4, 5, 8} covering regular SMEM (R=2..8),
+    // SMEM-cap overflow (K = 4096 at R = 5, 8), smalln (router, in_proj_a/b, shared gate scalar),
+    // and strided / hc_fuse / out_f32 variants.
+    struct VerifyCfg {
+        const char* label;
+        uint32_t    n, k, x_extra, y_extra;
+        bool        f32, hc;
+    };
+    static const VerifyCfg kVerifyCfgs[] = {
+        {"shared_down-smem", 520, 512, 0, 0, false, true},
+        {"qkv-smem-2048", 640, 2048, 16, 7, false, false},
+        {"out_proj-smem-cap-4096", 576, 4096, 0, 0, true, false},
+        {"router-smalln-256", 256, 2048, 0, 0, false, false},
+        {"in_proj_ab-smalln-32", 32, 2048, 8, 5, true, false},
+        {"shared_gate_scalar-smalln-1", 1, 2048, 0, 0, false, false},
+    };
+    static constexpr uint32_t kVerifyRs[] = {2u, 3u, 4u, 5u, 8u};
+    for (const VerifyCfg& vc : kVerifyCfgs) {
+        const uint32_t xs = vc.k + vc.x_extra;
+        const uint32_t ys = vc.n + vc.y_extra;
+        const uint32_t yb = vc.f32 ? 4u : 2u;
+        const Buf      vx = buf_from(rbf16(size_t(kR) * xs, -1.0f, 1.0f));
+        const Buf      vw = buf_from(rbf16(size_t(vc.n) * vc.k, -0.5f, 0.5f));
+        const std::vector<uint16_t> hc0 = rbf16(size_t(kR) * hc * vc.n, -1.0f, 1.0f);
+        const Buf      vinj = buf_from(rbf16(size_t(kR) * hc, -2.0f, 2.0f));
+        const Buf      yref = make_buf(uint64_t(kR) * vc.n * yb);
+        const Buf      href = buf_from(hc0);
+        bool           ok   = true;
+        for (uint32_t r = 0u; r < kR && ok; ++r) {
+            ok = run_ok("bf16_gemv_r1_ref", [&](CudaStream& cs) {
+                Bf16GemvArgs a1{};
+                a1.x       = vx.at(uint64_t(r) * xs * 2u, uint64_t(vc.k) * 2u);
+                a1.w       = vw.view();
+                a1.y       = yref.at(uint64_t(r) * vc.n * yb, uint64_t(vc.n) * yb);
+                a1.rows    = 1u;
+                a1.n       = vc.n;
+                a1.k       = vc.k;
+                a1.out_f32 = vc.f32;
+                if (vc.hc) {
+                    a1.hc_x     = href.at(uint64_t(r) * hc * vc.n * 2u, uint64_t(hc) * vc.n * 2u);
+                    a1.hc_inj   = vinj.at(uint64_t(r) * hc * 2u, uint64_t(hc) * 2u);
+                    a1.hc_fuse  = true;
+                    a1.hc_count = hc;
+                }
+                return K().bf16_gemv(cs, a1);
+            });
+        }
+        const Buf   ymr = make_buf(uint64_t(kR) * ys * yb);
+        const Buf   hmr = make_buf(uint64_t(kR) * hc * vc.n * 2u);
+        std::string fail_at;
+        for (const uint32_t R : kVerifyRs) {
+            if (!ok) {
+                break;
+            }
+            std::memset(ymr.h(), kSentinel, size_t(ymr.bytes()));
+            std::memcpy(hmr.h(), hc0.data(), hc0.size() * 2u);
+            if (!run_ok("bf16_gemv_verify_mr", [&](CudaStream& cs) {
+                    Bf16GemvArgs am{};
+                    am.x        = vx.view();
+                    am.w        = vw.view();
+                    am.y        = ymr.view();
+                    am.rows     = R;
+                    am.n        = vc.n;
+                    am.k        = vc.k;
+                    am.x_stride = xs;
+                    am.y_stride = ys;
+                    am.out_f32  = vc.f32;
+                    if (vc.hc) {
+                        am.hc_x     = hmr.view();
+                        am.hc_inj   = vinj.view();
+                        am.hc_fuse  = true;
+                        am.hc_count = hc;
+                    }
+                    return K().bf16_gemv(cs, am);
+                })) {
+                ok = false;
+                break;
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                if (std::memcmp(ymr.h() + uint64_t(r) * ys * yb, yref.h() + uint64_t(r) * vc.n * yb,
+                                size_t(vc.n) * yb) != 0) {
+                    ok      = false;
+                    fail_at = fmt(" (y diff at R=%u row=%u)", R, r);
+                    break;
+                }
+            }
+            if (ok && vc.hc && std::memcmp(hmr.h(), href.h(), size_t(R) * hc * vc.n * 2u) != 0) {
+                ok      = false;
+                fail_at = fmt(" (hc_x diff at R=%u)", R);
+            }
+        }
+        check(ok, "bf16_gemv G0[%s n=%u k=%u xs=%u ys=%u]: R={2,3,4,5,8} == R=1 bitwise (memcmp==0)%s", vc.label,
+              vc.n, vc.k, xs, ys, fail_at.c_str());
+    }
 }
 
 void prop_moe_layer() {
@@ -996,6 +1091,274 @@ void prop_rope() {
                        a.pos_stride = kR; // pinned: the default (= rows) depends on R
                        return K().rope64(cs, a);
                    });
+    }
+}
+
+// Reference 1-column scalar GDN recurrent kernel (exact original 4-slice algorithm, no float2 / __ldcs / __stcs)
+// used to verify 0-bit memcmp == 0 equivalence of vectorized qw4_gdn_recurrent across aligned & unaligned pointers.
+__global__ void prop_gdn_recurrent_scalar_ref(const uint16_t* qkv, const float* beta, const float* g,
+                                              const float* state_in, float* state_out, uint16_t* out, uint8_t* tape,
+                                              Qw4GdnParams p) {
+    __shared__ float tg_k[QW4_GDN_DK];
+    __shared__ float tg_q[QW4_GDN_DK];
+    __shared__ float tg_red[4];
+    __shared__ float tg_part[4][32];
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t sgi   = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t slice = blockIdx.x;
+    const uint32_t j     = blockIdx.y;
+    const uint32_t grp   = q4d::qw4_maxu(p.hv / p.hk, 1u);
+    const uint32_t hk    = j / grp;
+    const uint32_t v     = slice * 32u + lane;
+    const uint32_t kb    = sgi * 32u;
+    const uint64_t sbase = uint64_t(j) * QW4_GDN_DK * QW4_GDN_DV;
+
+    float S[32];
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        S[i] = state_in[sbase + uint64_t(kb + i) * QW4_GDN_DV + v];
+    }
+
+    const uint32_t R = p.rows;
+    for (uint32_t r = 0u; r < R; ++r) {
+        const uint16_t* row   = qkv + uint64_t(r) * p.qkv_stride;
+        const float     kraw  = q4d::qw4_bf2f(row[p.hk * QW4_GDN_DK + hk * QW4_GDN_DK + tid]);
+        const float     qraw  = q4d::qw4_bf2f(row[hk * QW4_GDN_DK + tid]);
+        const uint16_t  vbits = row[2u * p.hk * QW4_GDN_DK + j * QW4_GDN_DV + v];
+        const float     ssk   = q4d::qw4_block_sum128(__fmul_rn(kraw, kraw), tg_red, sgi, lane);
+        tg_k[tid]             = __fmul_rn(kraw, rsqrtf(__fadd_rn(ssk, 1e-6f)));
+        const float     ssq   = q4d::qw4_block_sum128(__fmul_rn(qraw, qraw), tg_red, sgi, lane);
+        tg_q[tid]             = __fmul_rn(__fmul_rn(qraw, rsqrtf(__fadd_rn(ssq, 1e-6f))), 0.08838834764831845f);
+        __syncthreads();
+
+        const float bt    = beta[uint64_t(r) * p.hv + j];
+        const float gt    = g[uint64_t(r) * p.hv + j];
+        const float decay = expf(gt);
+        float       acc   = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            S[i] = __fmul_rn(S[i], decay);
+            acc  = fmaf(S[i], tg_k[kb + i], acc);
+        }
+        tg_part[sgi][lane] = acc;
+        __syncthreads();
+        const float kv = __fadd_rn(__fadd_rn(__fadd_rn(tg_part[0][lane], tg_part[1][lane]), tg_part[2][lane]),
+                                   tg_part[3][lane]);
+        __syncthreads();
+        const float delta = __fmul_rn(__fsub_rn(q4d::qw4_bf2f(vbits), kv), bt);
+#pragma unroll
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            S[i] = fmaf(tg_k[kb + i], delta, S[i]);
+        }
+
+        if (p.write_out != 0u) {
+            float oacc = 0.0f;
+#pragma unroll
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                oacc = fmaf(S[i], tg_q[kb + i], oacc);
+            }
+            tg_part[sgi][lane] = oacc;
+            __syncthreads();
+            if (sgi == 0u) {
+                const float o = __fadd_rn(
+                    __fadd_rn(__fadd_rn(tg_part[0][lane], tg_part[1][lane]), tg_part[2][lane]), tg_part[3][lane]);
+                out[(uint64_t(r) * p.hv + j) * QW4_GDN_DV + v] = q4d::qw4_f2bf(o);
+            }
+        }
+        if (p.write_tape != 0u && r + 1u < R) {
+            uint8_t*       trow  = tape + uint64_t(r) * p.tape_row_bytes;
+            const uint32_t v_off = p.hk * QW4_GDN_DK * 2u;
+            const uint32_t g_off = v_off + p.hv * QW4_GDN_DV * 2u;
+            const uint32_t b_off = g_off + p.hv * 4u;
+            if (sgi == 0u) {
+                reinterpret_cast<uint16_t*>(trow + v_off)[j * QW4_GDN_DV + v] = vbits;
+                if ((j % grp) == 0u) {
+                    reinterpret_cast<uint16_t*>(trow)[hk * QW4_GDN_DK + v] =
+                        row[p.hk * QW4_GDN_DK + hk * QW4_GDN_DK + v];
+                }
+            }
+            if (slice == 0u && tid == 0u) {
+                reinterpret_cast<float*>(trow + g_off)[j] = gt;
+                reinterpret_cast<float*>(trow + b_off)[j] = bt;
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        state_out[sbase + uint64_t(kb + i) * QW4_GDN_DV + v] = S[i];
+    }
+}
+
+void prop_gdn_vec_vs_scalar() {
+    section("GDN vectorized float2 __ldcs/__stcs vs scalar reference: 0-bit parity (aligned & unaligned, Hv <= 32, R = 1..8)");
+    struct GdnCase {
+        const char* label;
+        uint32_t    hk, hv;
+        uint32_t    sin_off, sout_off; // 0 (8B aligned) or 4 (4B aligned, unaligned for float2)
+        uint32_t    qkv_off, out_off;  // 0 (4B aligned) or 2 (2B aligned, unaligned for uint32)
+        uint32_t    qkv_extra_stride;  // 0 or odd (e.g. 3)
+        bool        aliased;
+    };
+    static const GdnCase kCases[] = {
+        {"aligned-hv1", 1, 1, 0, 0, 0, 0, 0, false},
+        {"aligned-hv4-alias", 2, 4, 0, 0, 0, 0, 0, true},
+        {"unaligned-s4-q2-o2-hv4", 2, 4, 4, 4, 2, 2, 3, false},
+        {"unaligned-alias-s4-hv8", 4, 8, 4, 4, 2, 2, 1, true},
+        {"mixed-align-sin0-sout4-hv16", 8, 16, 0, 4, 0, 2, 0, false},
+        {"qwen4-full-hv32-aligned", 16, 32, 0, 0, 0, 0, 0, false},
+        {"qwen4-full-hv32-unaligned", 16, 32, 4, 4, 2, 2, 3, true},
+    };
+    static constexpr uint32_t kTestRs[] = {1u, 2u, 3u, 4u, 5u, 8u};
+
+    for (const GdnCase& c : kCases) {
+        const uint32_t width   = 2u * c.hk * QW4_GDN_DK + c.hv * QW4_GDN_DV;
+        const uint32_t qs      = width + c.qkv_extra_stride;
+        const uint32_t trb     = gdn_tape_row_bytes(c.hk, c.hv);
+        const uint32_t moff    = gdn_tape_mixed_off(c.hk, c.hv);
+        const uint64_t sfloats = uint64_t(c.hv) * QW4_GDN_DK * QW4_GDN_DV;
+        const uint64_t sbytes  = sfloats * 4u;
+        const uint64_t obytes  = uint64_t(kR) * c.hv * QW4_GDN_DV * 2u;
+
+        const std::vector<float>    sinit = rf32(size_t(sfloats), -0.25f, 0.25f);
+        const std::vector<uint16_t> qkvh  = rbf16(size_t(kR) * qs, -1.0f, 1.0f);
+        const Buf                   beta  = buf_from(rf32(size_t(kR) * c.hv, 0.05f, 0.95f));
+        const Buf                   gg    = buf_from(rf32(size_t(kR) * c.hv, -2.0f, -0.01f));
+
+        const Buf qkv   = make_buf(uint64_t(kR) * qs * 2u + c.qkv_off);
+        std::memcpy(qkv.h() + c.qkv_off, qkvh.data(), qkvh.size() * 2u);
+        const Buf sin_v = make_buf(sbytes + c.sin_off);
+        const Buf sin_r = make_buf(sbytes + c.sin_off);
+        const Buf sot_v = make_buf(sbytes + c.sout_off);
+        const Buf sot_r = make_buf(sbytes + c.sout_off);
+        const Buf out_v = make_buf(obytes + c.out_off);
+        const Buf out_r = make_buf(obytes + c.out_off);
+        const Buf tp_v  = make_buf(uint64_t(kR - 1u) * trb);
+        const Buf tp_r  = make_buf(uint64_t(kR - 1u) * trb);
+
+        bool        ok = true;
+        std::string fail_at;
+        for (const uint32_t R : kTestRs) {
+            for (const bool wt : {false, true}) {
+                if (!ok) {
+                    break;
+                }
+                const bool     wo    = !wt || (R & 1u) != 0u;
+                const uint64_t qspan = (uint64_t(R - 1u) * qs + width) * 2u;
+                std::memcpy(sin_v.h() + c.sin_off, sinit.data(), size_t(sbytes));
+                std::memcpy(sin_r.h() + c.sin_off, sinit.data(), size_t(sbytes));
+                std::memset(sot_v.h(), kSentinel, size_t(sot_v.bytes()));
+                std::memset(sot_r.h(), kSentinel, size_t(sot_r.bytes()));
+                std::memset(out_v.h(), kSentinel, size_t(out_v.bytes()));
+                std::memset(out_r.h(), kSentinel, size_t(out_r.bytes()));
+                std::memset(tp_v.h(), kSentinel, size_t(tp_v.bytes()));
+                std::memset(tp_r.h(), kSentinel, size_t(tp_r.bytes()));
+
+                const BufferView si_v = sin_v.at(c.sin_off, sbytes);
+                const BufferView so_v = c.aliased ? si_v : sot_v.at(c.sout_off, sbytes);
+                const BufferView si_r = sin_r.at(c.sin_off, sbytes);
+                const BufferView so_r = c.aliased ? si_r : sot_r.at(c.sout_off, sbytes);
+
+                if (!run_ok("gdn_vec_vs_scalar", [&](CudaStream& cs) {
+                        GdnRecurrentArgs a{};
+                        a.qkv            = qkv.at(c.qkv_off, qspan);
+                        a.beta           = beta.at(0, uint64_t(R) * c.hv * 4u);
+                        a.g              = gg.at(0, uint64_t(R) * c.hv * 4u);
+                        a.state_in       = si_v;
+                        a.state_out      = so_v;
+                        a.out            = wo ? out_v.at(c.out_off, uint64_t(R) * c.hv * QW4_GDN_DV * 2u) : BufferView{};
+                        a.tape           = (wt && R > 1u) ? tp_v.at(0, uint64_t(R - 1u) * trb) : BufferView{};
+                        a.rows           = R;
+                        a.hv             = c.hv;
+                        a.hk             = c.hk;
+                        a.qkv_stride     = qs;
+                        a.write_out      = wo;
+                        a.write_tape     = wt;
+                        a.tape_row_bytes = trb;
+                        PROP_TRY(K().gdn_recurrent(cs, a));
+
+                        const bool         do_tape = wt && R > 1u;
+                        const Qw4GdnParams rp{R, c.hv, c.hk, qs, wo ? 1u : 0u, do_tape ? 1u : 0u, trb, 0u};
+                        const BufferView   qkv_v = qkv.at(c.qkv_off, qspan);
+                        const BufferView   out_rv = out_r.at(c.out_off, uint64_t(R) * c.hv * QW4_GDN_DV * 2u);
+                        prop_gdn_recurrent_scalar_ref<<<dim3(4, c.hv), dim3(128), 0,
+                                                        static_cast<cudaStream_t>(cs.raw_stream())>>>(
+                            qkv_v.dev_ptr<const uint16_t>(), beta.view().dev_ptr<const float>(),
+                            gg.view().dev_ptr<const float>(), si_r.dev_ptr<const float>(), so_r.dev_ptr<float>(),
+                            wo ? out_rv.dev_ptr<uint16_t>() : nullptr,
+                            do_tape ? tp_r.view().dev_ptr<uint8_t>() : nullptr, rp);
+                        const cudaError_t ce = cudaGetLastError();
+                        return ce == cudaSuccess ? Status::Ok()
+                                                 : Status::Err(stator::ErrorCode::CudaError, cudaGetErrorString(ce));
+                    })) {
+                    ok = false;
+                    break;
+                }
+
+                const uint8_t* sv_p = c.aliased ? (sin_v.h() + c.sin_off) : (sot_v.h() + c.sout_off);
+                const uint8_t* sr_p = c.aliased ? (sin_r.h() + c.sin_off) : (sot_r.h() + c.sout_off);
+                if (std::memcmp(sv_p, sr_p, size_t(sbytes)) != 0) {
+                    ok      = false;
+                    fail_at = fmt(" (state_out diff at R=%u wt=%d)", R, int(wt));
+                }
+                if (ok && wo &&
+                    std::memcmp(out_v.h() + c.out_off, out_r.h() + c.out_off,
+                                size_t(uint64_t(R) * c.hv * QW4_GDN_DV * 2u)) != 0) {
+                    ok      = false;
+                    fail_at = fmt(" (out diff at R=%u wt=%d)", R, int(wt));
+                }
+                if (ok && wt && R > 1u) {
+                    for (uint32_t u = 0u; u + 1u < R; ++u) {
+                        if (std::memcmp(tp_v.h() + uint64_t(u) * trb, tp_r.h() + uint64_t(u) * trb, size_t(moff)) != 0) {
+                            ok      = false;
+                            fail_at = fmt(" (tape diff at R=%u row=%u)", R, u);
+                            break;
+                        }
+                    }
+                }
+                // Verify gdn_replay with the same state alignment matches scalar reference state_out!
+                if (ok && wt && R == kR) {
+                    const uint32_t acc = 3u;
+                    std::memcpy(sin_v.h() + c.sin_off, sinit.data(), size_t(sbytes));
+                    std::memcpy(sin_r.h() + c.sin_off, sinit.data(), size_t(sbytes));
+                    std::memset(sot_v.h(), kSentinel, size_t(sot_v.bytes()));
+                    std::memset(sot_r.h(), kSentinel, size_t(sot_r.bytes()));
+                    if (!run_ok("gdn_replay_vec_vs_scalar", [&](CudaStream& cs) {
+                            GdnReplayArgs ra{};
+                            ra.tape           = tp_v.view();
+                            ra.state_in       = si_v;
+                            ra.state_out      = so_v;
+                            ra.accepted       = acc;
+                            ra.hv             = c.hv;
+                            ra.hk             = c.hk;
+                            ra.tape_row_bytes = trb;
+                            PROP_TRY(K().gdn_replay(cs, ra));
+
+                            const Qw4GdnParams rp{acc, c.hv, c.hk, qs, 0u, 0u, trb, 0u};
+                            const BufferView   qkv_v = qkv.at(c.qkv_off, (uint64_t(acc - 1u) * qs + width) * 2u);
+                            prop_gdn_recurrent_scalar_ref<<<dim3(4, c.hv), dim3(128), 0,
+                                                            static_cast<cudaStream_t>(cs.raw_stream())>>>(
+                                qkv_v.dev_ptr<const uint16_t>(), beta.view().dev_ptr<const float>(),
+                                gg.view().dev_ptr<const float>(), si_r.dev_ptr<const float>(), so_r.dev_ptr<float>(),
+                                nullptr, nullptr, rp);
+                            const cudaError_t ce = cudaGetLastError();
+                            return ce == cudaSuccess ? Status::Ok()
+                                                     : Status::Err(stator::ErrorCode::CudaError, cudaGetErrorString(ce));
+                        })) {
+                        ok = false;
+                        break;
+                    }
+                    if (std::memcmp(sv_p, sr_p, size_t(sbytes)) != 0) {
+                        ok      = false;
+                        fail_at = " (gdn_replay state_out diff)";
+                    }
+                }
+            }
+        }
+        check(ok, "gdn_recurrent+replay[%s hk=%u hv=%u]: R={1,2,3,4,5,8} wt={0,1} == scalar ref (memcmp==0)%s",
+              c.label, c.hk, c.hv, fail_at.c_str());
     }
 }
 
@@ -2429,6 +2792,7 @@ int main(int argc, char** argv) {
     prop_hc();
     prop_rope();
     prop_gdn();
+    prop_gdn_vec_vs_scalar();
     prop_qsa();
     prop_attn();
     prop_ple();
