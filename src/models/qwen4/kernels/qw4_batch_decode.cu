@@ -351,16 +351,28 @@ __global__ void qw4_batch_qsa_compress(const uint16_t* k_rows, const uint16_t* w
 
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_batch_qsa_tail_commit. Grid batch_bucket x 128. Must run AFTER qw4_batch_qsa_compress when in == out.
+// When qsa_tail_out[b] != qsa_tail_in[b] (ping-pong tail buffers), copies the 3 unchanged ring slots from tail_in.
 // ---------------------------------------------------------------------------------------------------------------
 __global__ void qw4_batch_qsa_tail_commit(const uint16_t* k_rows, const Qw4BatchCtrl* ctrl, Qw4QsaTailParams p, uint32_t layer) {
     const uint32_t b = blockIdx.x;
     if (b >= ctrl->active_count) {
         return;
     }
-    const uint32_t tid  = threadIdx.x;
-    const uint32_t pos0 = ctrl->pos[b];
-    uint16_t*      tail = ctrl->qsa_tail_out[b] + uint64_t(layer) * QW4_QSA_RATIO * QW4_QSA_DIM;
-    tail[(pos0 % QW4_QSA_RATIO) * QW4_QSA_DIM + tid] = k_rows[uint64_t(b) * p.k_stride + tid];
+    const uint32_t  tid      = threadIdx.x;
+    const uint32_t  pos0     = ctrl->pos[b];
+    const uint32_t  cur_slot = pos0 % QW4_QSA_RATIO;
+    const uint64_t  lay_off  = uint64_t(layer) * QW4_QSA_RATIO * QW4_QSA_DIM;
+    const uint16_t* tail_in  = ctrl->qsa_tail_in[b] != nullptr ? (ctrl->qsa_tail_in[b] + lay_off) : nullptr;
+    uint16_t*       tail_out = ctrl->qsa_tail_out[b] + lay_off;
+    if (tail_in != nullptr && tail_out != tail_in) {
+#pragma unroll
+        for (uint32_t s = 0u; s < QW4_QSA_RATIO; ++s) {
+            if (s != cur_slot) {
+                tail_out[s * QW4_QSA_DIM + tid] = tail_in[s * QW4_QSA_DIM + tid];
+            }
+        }
+    }
+    tail_out[cur_slot * QW4_QSA_DIM + tid] = k_rows[uint64_t(b) * p.k_stride + tid];
 }
 
 // ---------------------------------------------------------------------------------------------------------------

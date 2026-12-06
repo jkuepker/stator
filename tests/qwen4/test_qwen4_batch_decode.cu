@@ -386,6 +386,10 @@ Status eager_seq(Fix& F, Side& S, uint32_t b, uint32_t pos, bool sep_tail) {
         TRY_ST(rope(row(S.q, f, kHq * kHd * 2ull), kHq, kHd));
         TRY_ST(rope(row(S.kn, f, kHk * kHd * 2ull), kHk, kHd));
         TRY_ST(rope(row(S.qi, f, kIH * kQD * 2ull), kIH, kQD));
+        if (sep_tail) {
+            TRY_ST(s.copy_d2d_async(sl.tail_out.view(uint64_t(f) * 4 * kQD * 2, 4ull * kQD * 2),
+                                    sl.tail_in.view(uint64_t(f) * 4 * kQD * 2, 4ull * kQD * 2), 4ull * kQD * 2));
+        }
         QsaTailCommitArgs ta{};
         ta.k_rows = row(S.krow, f, kQD * 2ull);
         ta.tail = (sep_tail ? sl.tail_out : sl.tail_in).view(uint64_t(f) * 4 * kQD * 2, 4ull * kQD * 2);
@@ -1098,6 +1102,155 @@ void test_zero_recapture_and_canaries(CudaDevice& dev) {
           "graph_captures == 5 (one per bucket), captures + replays == trials");
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// 6. Multi-step ping-pong sequence test (regression for qsa_tail_in != qsa_tail_out across pos % 4 == 3 completion)
+// ---------------------------------------------------------------------------------------------------------------------
+void test_multistep_pingpong(CudaDevice& dev) {
+    std::printf("\n[multi-step ping-pong sequence (qsa_tail_in <-> qsa_tail_out, conv_in <-> conv_out, ple_in <-> ple_out)]\n");
+    Fix      F(dev, 2, 8448, 512, false, 0xB10C0006ULL);
+    Rng      rng(0x6789ULL);
+    uint32_t B = 7; // non-power-of-two inside bucket 8
+    // Starting positions covering dense, 512-group boundary (2049->2054), and sparse (4096->4101), all crossing pos % 4 == 3!
+    std::array<uint32_t, kSlots> pos0 = {0, 1, 2048, 2049, 2050, 4096, 8189};
+
+    Status st = F.stream->synchronize();
+    check_ok(st, "pre-sync");
+    randomize_and_mirror(F, rng);
+
+    const size_t         page_elems = static_cast<size_t>(kPT) * kHk * kHd;
+    const size_t         page_bytes = page_elems * 2;
+    std::vector<int32_t> pt(F.pages);
+    // Give each slot 2 consecutive private write pages so crossing a 64-token page boundary across 6 steps never collides!
+    Buf kpool_e = alloc(dev, uint64_t(kHist + 2 * kSlots) * page_bytes);
+    Buf vpool_e = alloc(dev, uint64_t(kHist + 2 * kSlots) * page_bytes);
+    Buf kpool_g = alloc(dev, uint64_t(kHist + 2 * kSlots) * page_bytes);
+    Buf vpool_g = alloc(dev, uint64_t(kHist + 2 * kSlots) * page_bytes);
+    fill_bf16(kpool_e.as<uint16_t>(), page_elems * (kHist + 2 * kSlots), rng, 1.0f);
+    fill_bf16(vpool_e.as<uint16_t>(), page_elems * (kHist + 2 * kSlots), rng, 1.0f);
+    std::memcpy(kpool_g.host(), kpool_e.host(), static_cast<size_t>(kpool_e.bytes));
+    std::memcpy(vpool_g.host(), vpool_e.host(), static_cast<size_t>(vpool_e.bytes));
+    F.E.kpool = std::move(kpool_e);
+    F.E.vpool = std::move(vpool_e);
+    F.G.kpool = std::move(kpool_g);
+    F.G.vpool = std::move(vpool_g);
+
+    for (uint32_t b = 0; b < B; ++b) {
+        for (uint32_t p = 0; p < F.pages; ++p) pt[p] = static_cast<int32_t>(hist_page(b, p));
+        const uint32_t p0 = pos0[b] / kPT;
+        pt[p0]            = static_cast<int32_t>(kHist + 2 * b);
+        if (p0 + 1 < F.pages) pt[p0 + 1] = static_cast<int32_t>(kHist + 2 * b + 1);
+        std::memcpy(F.E.slot[b].pt.host(), pt.data(), pt.size() * 4);
+        std::memcpy(F.G.slot[b].pt.host(), pt.data(), pt.size() * 4);
+    }
+
+    constexpr uint32_t kSteps = 6; // >= 4 steps guarantees every slot crosses pos % 4 == 3 at least once!
+    const uint32_t     bk     = Qwen4BatchDecodeRunner::bucket_of(B);
+    const GraphKey     key    = Qwen4BatchDecodeRunner::make_key(B, 0, F.key_flags);
+    bool               all_ok = true;
+
+    for (uint32_t step_i = 0; step_i < kSteps && all_ok; ++step_i) {
+        const uint32_t parity = step_i & 1u;
+        // Fresh per-step activations (WITHOUT resetting slot recurrent / conv / PLE / QSA tail / landmark key state!)
+        for (const RowDesc& d : F.descs) {
+            Buf& eb = F.E.*(d.buf);
+            if (d.kind == Kind::Bf16) fill_bf16(eb.as<uint16_t>(), static_cast<size_t>(eb.bytes / 2), rng, d.scale);
+            else if (d.kind == Kind::F32Beta) fill_f32(eb.as<float>(), static_cast<size_t>(eb.bytes / 4), rng, 0.05f, 0.95f);
+            else if (d.kind == Kind::F32G) fill_f32(eb.as<float>(), static_cast<size_t>(eb.bytes / 4), rng, -2.0f, -0.01f);
+            else if (d.kind == Kind::Out) std::memset(eb.host(), 0x5A, static_cast<size_t>(eb.bytes));
+            std::memcpy((F.G.*(d.buf)).host(), eb.host(), static_cast<size_t>(eb.bytes));
+        }
+        // Poison the destination ping-pong buffers before each step so unwritten slots cannot hide!
+        for (uint32_t b = 0; b < B; ++b) {
+            Slot& se = F.E.slot[b];
+            Slot& sg = F.G.slot[b];
+            Buf&  ec_out = parity ? se.conv_in : se.conv_out;
+            Buf&  gc_out = parity ? sg.conv_in : sg.conv_out;
+            Buf&  ep_out = parity ? se.ple_in : se.ple_out;
+            Buf&  gp_out = parity ? sg.ple_in : sg.ple_out;
+            Buf&  et_out = parity ? se.tail_in : se.tail_out;
+            Buf&  gt_out = parity ? sg.tail_in : sg.tail_out;
+            for (Buf* bp : {&ec_out, &gc_out, &ep_out, &gp_out, &et_out, &gt_out}) {
+                std::memset(bp->host(), static_cast<int>(0xA0u + step_i), static_cast<size_t>(bp->bytes));
+            }
+        }
+
+        // E: sequential eager single-sequence step using swapped ping-pong buffers when parity == 1
+        for (uint32_t b = 0; b < B && st.ok(); ++b) {
+            const uint32_t pos = pos0[b] + step_i;
+            int32_t*       pp  = F.posE.as<int32_t>() + b * 4;
+            pp[0] = pp[1] = pp[2] = static_cast<int32_t>(pos);
+            Slot& sl = F.E.slot[b];
+            if (parity) {
+                std::swap(sl.conv_in, sl.conv_out);
+                std::swap(sl.ple_in, sl.ple_out);
+                std::swap(sl.tail_in, sl.tail_out);
+            }
+            st = eager_seq(F, F.E, b, pos, /*sep_tail=*/true);
+            if (parity) {
+                std::swap(sl.conv_in, sl.conv_out);
+                std::swap(sl.ple_in, sl.ple_out);
+                std::swap(sl.tail_in, sl.tail_out);
+            }
+        }
+        if (st.ok()) st = F.stream->synchronize();
+        if (!st.ok()) { all_ok = false; break; }
+
+        // G: batched step via ONE captured graph (pointers swap in Qw4BatchCtrl every step -> 0 recapture!)
+        Qw4BatchCtrl ctrl{};
+        ctrl.active_count    = B;
+        ctrl.num_full_layers = F.Lf;
+        ctrl.step_idx        = ++F.step;
+        for (uint32_t b = 0; b < kSlots; ++b) {
+            if (b >= B) { ctrl.pos[b] = 0xFFFFFFFFu; ctrl.sparse[b] = 1u; continue; }
+            Slot&          sl  = F.G.slot[b];
+            const uint32_t pos = pos0[b] + step_i;
+            ctrl.pos[b]         = pos;
+            ctrl.sparse[b]      = qw4_batch_slot_is_sparse(pos, F.budget) ? 1u : 0u;
+            ctrl.page_table[b]  = sl.pt.dev<const int32_t>();
+            ctrl.gdn_state[b]   = sl.gdn_state.dev<float>();
+            ctrl.gdn_conv_in[b]  = (parity ? sl.conv_out : sl.conv_in).dev<const uint16_t>();
+            ctrl.gdn_conv_out[b] = (parity ? sl.conv_in : sl.conv_out).dev<uint16_t>();
+            ctrl.ple_ring_in[b]  = (parity ? sl.ple_out : sl.ple_in).dev<const uint16_t>();
+            ctrl.ple_ring_out[b] = (parity ? sl.ple_in : sl.ple_out).dev<uint16_t>();
+            ctrl.qsa_tail_in[b]  = (parity ? sl.tail_out : sl.tail_in).dev<const uint16_t>();
+            ctrl.qsa_tail_out[b] = (parity ? sl.tail_in : sl.tail_out).dev<uint16_t>();
+            for (uint32_t f = 0; f < F.Lf; ++f) ctrl.qsa_keys[b][f] = sl.keys[f].dev<uint16_t>();
+        }
+        st = F.runner.run_step(*F.stream, key, ctrl, [&F, bk]() { return record_batch(F, F.G, F.runner.device_ctrl(), bk); });
+        if (st.ok()) st = F.stream->synchronize();
+        if (!st.ok()) { all_ok = false; break; }
+
+        // Verify 0-bit diff on active outputs, ping-pong rings, GDN state, KV pool, and QSA landmark keys after EVERY step!
+        for (const RowDesc& d : F.descs) {
+            const Buf& eb = F.E.*(d.buf);
+            const Buf& gb = F.G.*(d.buf);
+            for (uint32_t l = 0; l < d.layers; ++l) {
+                for (uint32_t b = 0; b < B; ++b) {
+                    const size_t off = static_cast<size_t>((static_cast<uint64_t>(l) * kSlots + b) * d.row_bytes);
+                    all_ok = all_ok && std::memcmp(eb.host() + off, gb.host() + off, static_cast<size_t>(d.row_bytes)) == 0;
+                }
+            }
+        }
+        for (uint32_t b = 0; b < B; ++b) {
+            for (const SlotDesc& sd : slot_descs()) {
+                const Buf& eb = F.E.slot[b].*(sd.buf);
+                const Buf& gb = F.G.slot[b].*(sd.buf);
+                all_ok = all_ok && std::memcmp(eb.host(), gb.host(), static_cast<size_t>(eb.bytes)) == 0;
+            }
+            for (uint32_t f = 0; f < F.Lf; ++f) {
+                all_ok = all_ok && std::memcmp(F.E.slot[b].keys[f].host(), F.G.slot[b].keys[f].host(),
+                                               static_cast<size_t>(F.E.slot[b].keys[f].bytes)) == 0;
+            }
+        }
+        all_ok = all_ok && std::memcmp(F.E.kpool.host(), F.G.kpool.host(), static_cast<size_t>(F.E.kpool.bytes)) == 0;
+        all_ok = all_ok && std::memcmp(F.E.vpool.host(), F.G.vpool.host(), static_cast<size_t>(F.E.vpool.bytes)) == 0;
+        all_ok = all_ok && F.side_guards_ok(F.E) && F.side_guards_ok(F.G);
+    }
+    check(all_ok, "6 consecutive ping-pong steps (crossing pos % 4 == 3 & dense->sparse): 0-bit diff on qsa_keys, qsa_tail, conv, PLE, GDN, KV, attn_out");
+    check(F.runner.graph_captures() == 1 && F.runner.graph_replays() == kSteps - 1,
+          "ping-pong pointer swap in Qw4BatchCtrl: 1 capture, 5 replays (0 recapture)");
+}
+
 } // namespace
 
 int main() {
@@ -1126,6 +1279,7 @@ int main() {
     test_shared_hc_and_moe(*dev);
     test_kernel_suites(*dev);
     test_zero_recapture_and_canaries(*dev);
+    test_multistep_pingpong(*dev);
 
     std::printf("\n%d checks, %d failures\n%s\n", g_checks, g_failures, g_failures == 0 ? "ALL PASS" : "FAILED");
     return g_failures == 0 ? 0 : 1;

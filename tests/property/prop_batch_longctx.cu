@@ -377,6 +377,10 @@ Status eager_seq(Fix& F, Side& S, uint32_t b, uint32_t pos, bool sep_tail) {
         TRY_ST(rope(row(S.q, f, kHq * kHd * 2ull), kHq, kHd));
         TRY_ST(rope(row(S.kn, f, kHk * kHd * 2ull), kHk, kHd));
         TRY_ST(rope(row(S.qi, f, kIH * kQD * 2ull), kIH, kQD));
+        if (sep_tail) {
+            TRY_ST(s.copy_d2d_async(sl.tail_out.view(uint64_t(f) * 4 * kQD * 2, 4ull * kQD * 2),
+                                    sl.tail_in.view(uint64_t(f) * 4 * kQD * 2, 4ull * kQD * 2), 4ull * kQD * 2));
+        }
         QsaTailCommitArgs ta{};
         ta.k_rows = row(S.krow, f, kQD * 2ull);
         ta.tail = (sep_tail ? sl.tail_out : sl.tail_in).view(uint64_t(f) * 4 * kQD * 2, 4ull * kQD * 2);
@@ -809,6 +813,211 @@ bool prop_rollback_toggle(CudaDevice& dev, const stator::prop::Config& cfg) {
     return ok;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// P5 (AGENTS.md §1.6 bug-fix property test): multi-step ping-pong sequence (4..8 consecutive steps swapping
+// qsa_tail_in/out, gdn_conv_in/out, ple_ring_in/out across pos % 4 == 3 group completion & page/regime boundaries)
+// ---------------------------------------------------------------------------------------------------------------------
+struct PingPongIn {
+    uint32_t                      B     = 1;
+    uint32_t                      steps = 4;
+    std::array<uint32_t, kSlots> pos0{};
+    uint64_t                      seed  = 0;
+};
+
+bool prop_multistep_pingpong(CudaDevice& dev, const stator::prop::Config& cfg) {
+    Fix                  F(dev, 2, 8448, 512, false, 0xC0DE0005ULL);
+    const size_t         page_elems = static_cast<size_t>(kPT) * kHk * kHd;
+    const size_t         page_bytes = page_elems * 2;
+    // Allocate 2 private write pages per slot so multi-step progression across a 64-token page boundary never aliases!
+    Rng init_rng(0x55AA1234ULL);
+    F.E.kpool = alloc(dev, uint64_t(kHist + 2 * kSlots) * page_bytes);
+    F.E.vpool = alloc(dev, uint64_t(kHist + 2 * kSlots) * page_bytes);
+    F.G.kpool = alloc(dev, uint64_t(kHist + 2 * kSlots) * page_bytes);
+    F.G.vpool = alloc(dev, uint64_t(kHist + 2 * kSlots) * page_bytes);
+    fill_bf16(F.E.kpool.as<uint16_t>(), page_elems * (kHist + 2 * kSlots), init_rng, 1.0f);
+    fill_bf16(F.E.vpool.as<uint16_t>(), page_elems * (kHist + 2 * kSlots), init_rng, 1.0f);
+    std::memcpy(F.G.kpool.host(), F.E.kpool.host(), static_cast<size_t>(F.E.kpool.bytes));
+    std::memcpy(F.G.vpool.host(), F.E.vpool.host(), static_cast<size_t>(F.E.vpool.bytes));
+    std::vector<uint16_t> wk_master(F.E.kpool.as<uint16_t>() + page_elems * kHist,
+                                    F.E.kpool.as<uint16_t>() + page_elems * (kHist + 2 * kSlots));
+    std::vector<uint16_t> wv_master(F.E.vpool.as<uint16_t>() + page_elems * kHist,
+                                    F.E.vpool.as<uint16_t>() + page_elems * (kHist + 2 * kSlots));
+
+    std::set<uint16_t> buckets;
+    uint64_t           total_steps = 0;
+
+    auto gen = [](stator::prop::Rng& r) {
+        PingPongIn in;
+        in.B     = 1u + static_cast<uint32_t>(r.below(16));
+        in.steps = 4u + static_cast<uint32_t>(r.below(5)); // 4..8 consecutive steps (always crosses pos % 4 == 3!)
+        for (uint32_t b = 0; b < kSlots; ++b) {
+            in.pos0[b] = std::min(draw_pos(r, 0, 8448), 8448u - in.steps - 1u);
+        }
+        in.seed = r.next_u64();
+        return in;
+    };
+    auto show = [](const PingPongIn& in) {
+        std::string s = "B=" + std::to_string(in.B) + " steps=" + std::to_string(in.steps) + " pos0=[";
+        for (uint32_t b = 0; b < in.B; ++b) s += (b ? "," : "") + std::to_string(in.pos0[b]);
+        return s + "] seed=" + stator::prop::hex64(in.seed);
+    };
+    auto prop = [&](const PingPongIn& in, std::string* why) {
+        CudaStream& s  = *F.stream;
+        Status      st = s.synchronize();
+        if (!st.ok()) { *why = "pre-sync: " + st.message; return false; }
+
+        Rng rng(in.seed);
+        randomize_and_mirror(F, rng);
+        for (Side* S : {&F.E, &F.G}) {
+            std::memcpy(S->kpool.as<uint16_t>() + page_elems * kHist, wk_master.data(), wk_master.size() * 2);
+            std::memcpy(S->vpool.as<uint16_t>() + page_elems * kHist, wv_master.data(), wv_master.size() * 2);
+        }
+        std::vector<int32_t> pt(F.pages);
+        for (uint32_t b = 0; b < in.B; ++b) {
+            for (uint32_t p = 0; p < F.pages; ++p) pt[p] = static_cast<int32_t>(hist_page(b, p));
+            const uint32_t p0 = in.pos0[b] / kPT;
+            pt[p0]            = static_cast<int32_t>(kHist + 2 * b);
+            if (p0 + 1 < F.pages) pt[p0 + 1] = static_cast<int32_t>(kHist + 2 * b + 1);
+            std::memcpy(F.E.slot[b].pt.host(), pt.data(), pt.size() * 4);
+            std::memcpy(F.G.slot[b].pt.host(), pt.data(), pt.size() * 4);
+            // Restore landmark groups that may complete across steps
+            for (uint32_t step_i = 0; step_i < in.steps; ++step_i) {
+                const uint32_t pos = in.pos0[b] + step_i;
+                if ((pos % 4u) != 3u) continue;
+                const uint32_t g = pos / 4u;
+                for (uint32_t f = 0; f < F.Lf; ++f) {
+                    const uint16_t salt = static_cast<uint16_t>(((b * 16u + f + 1u) * 37u) & 0x7Fu);
+                    for (Side* S : {&F.E, &F.G}) {
+                        uint16_t* dst = S->slot[b].keys[f].as<uint16_t>() + static_cast<size_t>(g) * kQD;
+                        for (uint32_t d = 0; d < kQD; ++d) dst[d] = static_cast<uint16_t>(F.key_tpl[static_cast<size_t>(g) * kQD + d] ^ salt);
+                    }
+                }
+            }
+        }
+
+        const uint32_t bk  = Qwen4BatchDecodeRunner::bucket_of(in.B);
+        const GraphKey key = Qwen4BatchDecodeRunner::make_key(in.B, 0, F.key_flags);
+        buckets.insert(bk);
+
+        for (uint32_t step_i = 0; step_i < in.steps; ++step_i) {
+            const uint32_t parity = step_i & 1u;
+            for (const RowDesc& d : F.descs) {
+                Buf& eb = F.E.*(d.buf);
+                if (d.kind == Kind::Bf16) fill_bf16(eb.as<uint16_t>(), static_cast<size_t>(eb.bytes / 2), rng, d.scale);
+                else if (d.kind == Kind::F32Beta) fill_f32(eb.as<float>(), static_cast<size_t>(eb.bytes / 4), rng, 0.05f, 0.95f);
+                else if (d.kind == Kind::F32G) fill_f32(eb.as<float>(), static_cast<size_t>(eb.bytes / 4), rng, -2.0f, -0.01f);
+                else if (d.kind == Kind::Out) std::memset(eb.host(), 0x5A, static_cast<size_t>(eb.bytes));
+                std::memcpy((F.G.*(d.buf)).host(), eb.host(), static_cast<size_t>(eb.bytes));
+            }
+            // Poison destination ping-pong buffers before each step so stale/unwritten ring slots fail immediately
+            for (uint32_t b = 0; b < in.B; ++b) {
+                Slot& se = F.E.slot[b];
+                Slot& sg = F.G.slot[b];
+                for (Buf* bp : {parity ? &se.conv_in : &se.conv_out, parity ? &sg.conv_in : &sg.conv_out,
+                                parity ? &se.ple_in : &se.ple_out,   parity ? &sg.ple_in : &sg.ple_out,
+                                parity ? &se.tail_in : &se.tail_out, parity ? &sg.tail_in : &sg.tail_out}) {
+                    std::memset(bp->host(), static_cast<int>(0xB0u + step_i), static_cast<size_t>(bp->bytes));
+                }
+            }
+
+            // E: sequential eager single-sequence runs
+            for (uint32_t b = 0; b < in.B && st.ok(); ++b) {
+                const uint32_t pos = in.pos0[b] + step_i;
+                int32_t*       pp  = F.posE.as<int32_t>() + b * 4;
+                pp[0] = pp[1] = pp[2] = static_cast<int32_t>(pos);
+                Slot& sl = F.E.slot[b];
+                if (parity) {
+                    std::swap(sl.conv_in, sl.conv_out);
+                    std::swap(sl.ple_in, sl.ple_out);
+                    std::swap(sl.tail_in, sl.tail_out);
+                }
+                st = eager_seq(F, F.E, b, pos, /*sep_tail=*/true);
+                if (parity) {
+                    std::swap(sl.conv_in, sl.conv_out);
+                    std::swap(sl.ple_in, sl.ple_out);
+                    std::swap(sl.tail_in, sl.tail_out);
+                }
+            }
+            if (st.ok()) st = s.synchronize();
+            if (!st.ok()) { *why = "eager step " + std::to_string(step_i) + ": " + st.message; return false; }
+
+            // G: batched graph step with swapped ping-pong pointers in Qw4BatchCtrl
+            Qw4BatchCtrl ctrl{};
+            ctrl.active_count    = in.B;
+            ctrl.num_full_layers = F.Lf;
+            ctrl.step_idx        = ++F.step;
+            for (uint32_t b = 0; b < kSlots; ++b) {
+                if (b >= in.B) { ctrl.pos[b] = 0xFFFFFFFFu; ctrl.sparse[b] = 1u; continue; }
+                Slot&          sl  = F.G.slot[b];
+                const uint32_t pos = in.pos0[b] + step_i;
+                ctrl.pos[b]          = pos;
+                ctrl.sparse[b]       = qw4_batch_slot_is_sparse(pos, F.budget) ? 1u : 0u;
+                ctrl.page_table[b]   = sl.pt.dev<const int32_t>();
+                ctrl.gdn_state[b]    = sl.gdn_state.dev<float>();
+                ctrl.gdn_conv_in[b]  = (parity ? sl.conv_out : sl.conv_in).dev<const uint16_t>();
+                ctrl.gdn_conv_out[b] = (parity ? sl.conv_in : sl.conv_out).dev<uint16_t>();
+                ctrl.ple_ring_in[b]  = (parity ? sl.ple_out : sl.ple_in).dev<const uint16_t>();
+                ctrl.ple_ring_out[b] = (parity ? sl.ple_in : sl.ple_out).dev<uint16_t>();
+                ctrl.qsa_tail_in[b]  = (parity ? sl.tail_out : sl.tail_in).dev<const uint16_t>();
+                ctrl.qsa_tail_out[b] = (parity ? sl.tail_in : sl.tail_out).dev<uint16_t>();
+                for (uint32_t f = 0; f < F.Lf; ++f) ctrl.qsa_keys[b][f] = sl.keys[f].dev<uint16_t>();
+            }
+            st = F.runner.run_step(s, key, ctrl, [&F, bk]() { return record_batch(F, F.G, F.runner.device_ctrl(), bk); });
+            if (st.ok()) st = s.synchronize();
+            if (!st.ok()) { *why = "batched step " + std::to_string(step_i) + ": " + st.message; return false; }
+            ++total_steps;
+        }
+
+        // Assert 0-bit diff across all outputs, ping-pong rings, GDN state, QSA landmark pools, and KV pages
+        for (const RowDesc& d : F.descs) {
+            const Buf& eb = F.E.*(d.buf);
+            const Buf& gb = F.G.*(d.buf);
+            for (uint32_t l = 0; l < d.layers; ++l) {
+                for (uint32_t b = 0; b < in.B; ++b) {
+                    const size_t off = static_cast<size_t>((static_cast<uint64_t>(l) * kSlots + b) * d.row_bytes);
+                    if (std::memcmp(eb.host() + off, gb.host() + off, static_cast<size_t>(d.row_bytes)) != 0) {
+                        *why = std::string(d.name) + " mismatch at slot " + std::to_string(b);
+                        return false;
+                    }
+                }
+            }
+        }
+        for (uint32_t b = 0; b < in.B; ++b) {
+            for (const SlotDesc& sd : slot_descs()) {
+                const Buf& eb = F.E.slot[b].*(sd.buf);
+                const Buf& gb = F.G.slot[b].*(sd.buf);
+                if (std::memcmp(eb.host(), gb.host(), static_cast<size_t>(eb.bytes)) != 0) {
+                    *why = std::string(sd.name) + " mismatch at slot " + std::to_string(b);
+                    return false;
+                }
+            }
+            for (uint32_t f = 0; f < F.Lf; ++f) {
+                if (std::memcmp(F.E.slot[b].keys[f].host(), F.G.slot[b].keys[f].host(),
+                                static_cast<size_t>(F.E.slot[b].keys[f].bytes)) != 0) {
+                    *why = "qsa_keys mismatch at slot " + std::to_string(b) + " layer " + std::to_string(f);
+                    return false;
+                }
+            }
+        }
+        if (std::memcmp(F.E.kpool.host(), F.G.kpool.host(), static_cast<size_t>(F.E.kpool.bytes)) != 0 ||
+            std::memcmp(F.E.vpool.host(), F.G.vpool.host(), static_cast<size_t>(F.E.vpool.bytes)) != 0) {
+            *why = "KV pool mismatch";
+            return false;
+        }
+        if (!F.side_guards_ok(F.E) || !F.side_guards_ok(F.G)) {
+            *why = "guard band corrupted";
+            return false;
+        }
+        if (F.runner.graph_captures() != buckets.size() ||
+            F.runner.graph_captures() + F.runner.graph_replays() != total_steps) {
+            *why = "recapture detected during ping-pong pointer swaps";
+            return false;
+        }
+        return true;
+    };
+    return stator::prop::check<PingPongIn>("multi-step ping-pong (qsa_tail / conv / ple) across pos % 4 == 3 == eager (0-bit, 0 recapture)", cfg, gen, prop, show);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -844,6 +1053,7 @@ int main(int argc, char** argv) {
     }
     ok = prop_zero_recapture(*dev, cfg) && ok;
     ok = prop_rollback_toggle(*dev, cfg) && ok;
+    ok = prop_multistep_pingpong(*dev, cfg) && ok;
     std::printf("\n%s\n", ok ? "ALL PROPERTIES PASS" : "PROPERTY FAILURES");
     return ok ? 0 : 1;
 }
