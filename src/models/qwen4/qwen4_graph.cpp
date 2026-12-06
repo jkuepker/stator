@@ -1625,8 +1625,9 @@ struct Qwen4Engine::Impl {
 
         bool used_rollback = false;
         const bool batch_tc = bucket >= prefill::kTcMinRows;
+        const bool use_batch_screen = head_screen.valid() && Qwen4CudaGraphRunner::head_screen_enabled();
         const Qw4BatchCtrl* d_ctrl = batch_runner.device_ctrl();
-        const GraphKey key = Qwen4BatchDecodeRunner::make_key(B, 0u, 0u);
+        const GraphKey key = Qwen4BatchDecodeRunner::make_key(B, 0u, use_batch_screen ? 1u : 0u);
         auto record_batch = [&]() -> Status {
             EmbedArgs ea{};
             ea.ids = sc.ids.view(); ea.embed = w->embed; ea.x = sc.X.view(); ea.rows = bucket;
@@ -1754,6 +1755,10 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(encode_moe(mp, L, l));
             }
             Q4_TRY(hc_read(w->mixer, 0, bucket, false, sc.h.view(), batch_tc));
+            if (use_batch_screen) {
+                return qw4_head_screen_batch(*stream, head_screen, d_ctrl, w->lm_head, sc.h.view(), bucket,
+                                             sc.am_ids.view());
+            }
             Q4_TRY(gemv(sc.h.view(), w->lm_head, sc.logits.view(), bucket, V, D, false, /*out_f32=*/true, batch_tc));
             SamplingParams g;
             const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.am_ids.view(), bucket, g, 0, 0);
@@ -1801,7 +1806,7 @@ struct Qwen4Engine::Impl {
                 queue_cv.wait(lk, [&] { return stop_req || !pending.empty() || !active.empty(); });
                 if (stop_req) break;
                 const size_t cap = std::min<size_t>(states.size(), kMaxDecodeBatch);
-                if (!pending.empty() && active.size() < cap) {
+                while (!pending.empty() && active.size() + admit_now.size() < cap) {
                     admit_now.push_back(std::move(pending.front()));
                     pending.pop_front();
                 }
