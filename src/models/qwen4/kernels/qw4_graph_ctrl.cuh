@@ -99,6 +99,12 @@ inline bool qw4_env_flag_set(const char* name) noexcept {
     return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
 }
 inline bool head_screen_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V02_HEAD_SCREEN"); }
+// v0.7 (A): batched lossless HeadScreen + fused device verdict on greedy MTP verify passes (R = 2..8).
+inline bool verify_head_screen_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V07_VERIFY_HEADSCREEN"); }
+// v0.7 (B): single-pass NVFP4 lm_head argmax for greedy MTP DRAFT tokens (never used for target tokens).
+inline bool nvfp4_draft_head_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V07_NVFP4_DRAFT_HEAD"); }
+// v0.7 (C): the trailing j = K MTP KV-completion row runs only when all K drafts are accepted.
+inline bool mtp_defer_tail_row_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V07_MTP_DEFER_TAIL"); }
 
 // ---------------------------------------------------------------------------------------------------------------
 // FP8 HeadScreen: exact greedy top-1 over lm_head [V, D] BF16 with an FP8 e4m3 screening pass.
@@ -143,10 +149,43 @@ struct HeadScreenState {
     CudaBuffer work;         // Qw4HeadScreenWork (device, single-row)
     CudaBuffer batch_approx; // f32 [kMaxHeadScreenBatch, V] scratch (batched)
     CudaBuffer batch_work;   // Qw4HeadScreenWork [kMaxHeadScreenBatch] (device, batched)
+    // v0.7 optional NVFP4 draft head (APPROXIMATE greedy argmax for MTP draft tokens only; built on demand by
+    // head_screen_build_draft_nvfp4, independent of the FP8 screen above).
+    uint32_t   draft_vocab = 0;
+    uint32_t   draft_dim   = 0;
+    CudaBuffer draft_w_q;     // u8  [V, D / 2]  packed E2M1 codes, element e of a row at nibble e (low nibble first)
+    CudaBuffer draft_sb;      // u8  [V, D / 16] E4M3 block scales (one per 16 consecutive elements)
+    CudaBuffer draft_s_row;   // f32 [V]         per-row global scale
+    CudaBuffer draft_partial; // u64 [kDraftNvfp4MaxBlocks] per-block packed (logit key, ~row) maxima
     bool valid() const noexcept {
         return vocab != 0 && dim != 0 && w_fp8.valid() && work.valid() && batch_approx.valid() && batch_work.valid();
     }
+    bool draft_valid() const noexcept {
+        return draft_vocab != 0 && draft_dim != 0 && draft_w_q.valid() && draft_sb.valid() && draft_s_row.valid() &&
+               draft_partial.valid();
+    }
 };
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.7 NVFP4 draft head: W ~= s_row[v] * sb[v, d / 16] * e2m1[v, d], s_row = absmax_row / (6 * 448),
+// sb = e4m3_satfinite(absmax_block / (6 * s_row)), codes = RNE-to-E2M1(w / (sb * s_row)) (never the -0 nibble 0x8).
+// Dequantisation is exact (E2M1 x E4M3 products are exact FP16), accumulation is FP32 in fixed order; the result is an
+// APPROXIMATE argmax (quantisation error), so it may only ever select DRAFT tokens: every draft is re-checked by the
+// exact trunk verify pass, so target parity (T = 0 spec_off == spec_mtp) is unaffected. Single weight pass:
+//   pass (grid <= kDraftNvfp4MaxBlocks x 256, x staged once per block in bank-conflict-free SMEM) -> per-block argmax
+//   -> 1-block final argmax into out_token[0]. Zero host branches / syncs: CUDA-graph capturable. Ties / NaN follow the
+//   HeadScreen key order (largest logit, then lowest id; NaN ranks as -inf).
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kDraftNvfp4MaxBlocks = 768;
+
+// Requires vocab > 0, dim % 32 == 0, dim <= kHeadScreenMaxDim, lm_head BF16 [V, D] 16-byte aligned. Allocates
+// ~V * D * 0.5625 + 4 V bytes into `st` (the FP8 screen members are untouched). Synchronises `s` before returning.
+Status head_screen_build_draft_nvfp4(CudaDevice& dev, CudaStream& s, const BufferView& lm_head, uint32_t vocab,
+                                     uint32_t dim, HeadScreenState* st);
+
+// Enqueue the NVFP4 draft argmax of ONE row: x BF16 [D] -> out_token I32 [1]. Requires st.draft_valid().
+Status qw4_head_screen_draft_nvfp4(CudaStream& s, const HeadScreenState& st, const BufferView& x,
+                                   const BufferView& out_token);
 
 // Offline startup quantisation of lm_head (BF16 [V, D], 16-byte aligned, D % 16 == 0, D <= kHeadScreenMaxDim).
 // Synchronises `s` before returning.

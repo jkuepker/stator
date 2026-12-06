@@ -66,6 +66,13 @@ uint64_t mix64(uint64_t x) noexcept {
 enum class Head : uint8_t { None, Last, All, Logits };     // Logits: mixer + lm_head for every row (<= kLogitRowBlock)
 enum class Mode : uint8_t { Prompt, Decode, Verify, MtpDraft, BatchDecode };
 
+// What a Verify pass left on the device besides (possibly) sc.logits. run_pass is the ONLY place that decides; the
+// caller branches on this report instead of re-deriving the gates.
+struct VerifyOut {
+    bool targets = false; // sc.mb_tok[0 .. R - 1] = greedy target of every verify row (sc.logits may be unwritten)
+    bool verdict = false; // sc.mtp_verdict[0 .. K + 1] = device greedy verdict (K = R - 1), visible after run_pass
+};
+
 struct PassReq {
     SequenceKVState* kv   = nullptr;
     Qwen4SlotState*  st   = nullptr;
@@ -77,7 +84,9 @@ struct PassReq {
     bool             collect     = false;
     bool             last_prompt = false;  // this pass contains the final prompt row (MTP row for it comes from drafting)
     bool             next_ids_ok = false;  // ids[rows] is a real prompt token (MTP prefill rows need the shifted ids)
-    bool             need_logits = true;   // when false on greedy Decode R=1, HeadScreen skips writing full [V] logits
+    bool             need_logits = true;   // when false on greedy Decode R=1 / Verify, HeadScreen skips writing [R, V] logits
+    bool             fuse_verdict = false; // Verify: greedy targets -> sc.mb_tok + device verdict inside the pass (graph)
+    VerifyOut*       verify_out  = nullptr; // Verify: filled by run_pass
     // Position plumbing (default: the trunk position buffer).
     BufferView       pos;
     BufferView       ids_view;             // optional device token ids (skips host->sc.ids copy, e.g. Verify draft_tok)
@@ -191,6 +200,10 @@ struct Qwen4Engine::Impl {
     Qwen4CudaGraphRunner graph_runner;  // Phase 2 (v0.2.0) CUDA Graph capture/replay (rollback: STATOR_NO_V02_GRAPHS=1)
     Qwen4BatchDecodeRunner batch_runner; // Phase 3 (v0.3.0) batched R=1 decode runner (rollback: STATOR_NO_V03_BATCH_DECODE=1)
     HeadScreenState      head_screen;   // Phase 2 (v0.2.0) FP8 HeadScreen (rollback: STATOR_NO_V02_HEAD_SCREEN=1)
+                                        // + v0.7 NVFP4 draft head (rollback: STATOR_NO_V07_NVFP4_DRAFT_HEAD=1)
+    // v0.7 (A): Qw4BatchCtrl[kRowsPerStepMax + 1], entry r has active_count = r (read-only after init): the device ctrl of
+    // the batched verify HeadScreen (never the batch-decode runner's ctrl, whose active_count changes per step).
+    CudaBuffer           verify_hs_ctrl;
     Qwen4MtpOptimizer    mtp_opt;       // Phase 2 (v0.2.0) MTP adaptive depth + device verdict (rollback: STATOR_NO_V02_MTP=1)
     uint64_t             l2_persist_bytes = 0;
     uint32_t             batch_step_seq   = 0;
@@ -401,6 +414,18 @@ struct Qwen4Engine::Impl {
             Q4_TRY(stream->copy_h2d_async(sc.mtp_ones.view(), ones.data(), ones.size() * 2u));
             Q4_TRY(stream->synchronize()); // `ones` is heap memory freed at scope exit
             host_q.assign(V, 0.0f);
+            // v0.7 (A): one immutable Qw4BatchCtrl per verify row count r = 0..kRowsPerStepMax (active_count = r).
+            {
+                std::vector<Qw4BatchCtrl> vc(kRowsPerStepMax + 1u);
+                for (uint32_t r_rows = 0; r_rows <= kRowsPerStepMax; ++r_rows) {
+                    std::memset(static_cast<void*>(&vc[r_rows]), 0, sizeof(Qw4BatchCtrl));
+                    vc[r_rows].active_count = r_rows;
+                }
+                const uint64_t bytes = uint64_t(vc.size()) * sizeof(Qw4BatchCtrl);
+                Q4_TRY(alloc_dev(bytes, &verify_hs_ctrl));
+                Q4_TRY(stream->copy_h2d_async(verify_hs_ctrl.view(), vc.data(), bytes));
+                Q4_TRY(stream->synchronize()); // `vc` is heap memory freed at scope exit
+            }
         }
         return stream->synchronize();
     }
@@ -869,8 +894,14 @@ struct Qwen4Engine::Impl {
         return s.temperature <= 0.0f ? st_dispatch_sample_greedy(*stream, q) : st_dispatch_sample_mode_b(*stream, q);
     }
 
+    // v0.7 (A): device ctrl of the batched verify HeadScreen for `rows` live rows (1..kRowsPerStepMax).
+    const Qw4BatchCtrl* verify_ctrl(uint32_t rows) const noexcept {
+        return verify_hs_ctrl.view(uint64_t(rows) * sizeof(Qw4BatchCtrl), sizeof(Qw4BatchCtrl)).dev_ptr<const Qw4BatchCtrl>();
+    }
+
     Status record_pass_kernels(const PassReq& p, const BufferView& ple_E, const SamplingParams* sp, uint64_t seed,
-                               const Qw4StepCtrl* d_ctrl, bool use_head_screen) {
+                               const Qw4StepCtrl* d_ctrl, bool use_head_screen, bool verify_screen = false,
+                               bool fuse_verdict = false) {
         const bool host_bias = sp != nullptr && !sp->logit_bias.empty();
         EmbedArgs ea{};
         ea.ids = p.ids_view.valid() ? p.ids_view : sc.ids.view();
@@ -893,10 +924,26 @@ struct Qwen4Engine::Impl {
                 if (hr > kLogitRowBlock) return Status::Err(ErrorCode::InvalidArgument, "qwen4: too many logit rows");
                 if (use_head_screen && p.head == Head::Last && hr == 1u) {
                     Q4_TRY(qw4_head_screen_candidates(*stream, head_screen, w->lm_head, sc.h.view(), sc.am_ids.view()));
+                } else if (verify_screen) {
+                    // v0.7 (A): greedy verify targets of all R rows with the lossless batched HeadScreen (exact top-1 of
+                    // the eager BF16 -> FP32 logits, lowest id on ties): no [R, V] logits, ~half the lm_head bytes.
+                    // batch_bucket == R exactly => finalize writes sc.mb_tok[0 .. R - 1] only.
+                    Q4_TRY(qw4_head_screen_batch(*stream, head_screen, verify_ctrl(hr), w->lm_head, sc.h.view(), hr,
+                                                 sc.mb_tok.view()));
                 } else {
                     const bool tc_head = p.mode == Mode::Prompt;
                     Q4_TRY(gemv(sc.h.view(), w->lm_head, sc.logits.view(), hr, V, D, false, /*out_f32=*/true, tc_head));
                     if (p.head == Head::Last && sp != nullptr && !host_bias) Q4_TRY(enqueue_pick(sp, seed, p.pos0 + p.rows - 1u));
+                    if (fuse_verdict) {
+                        SamplingParams g; // T = 0
+                        const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), hr, g, 0, 0);
+                        Q4_TRY(st_dispatch_sample_greedy(*stream, q));
+                    }
+                }
+                if (fuse_verdict) {
+                    // v0.7 (A): verdict[0 .. K + 1] (K = R - 1) lands in pinned sc.mtp_verdict before run_pass's ONE sync.
+                    Q4_TRY(dispatch_mtp_verdict_greedy(*stream, sc.mb_tok.view(), sc.draft_tok.view(),
+                                                       sc.mtp_verdict.view(), hr - 1u));
                 }
             }
         }
@@ -934,6 +981,14 @@ struct Qwen4Engine::Impl {
                                (p.mode == Mode::Verify || (p.rows == 1u && p.head == Head::Last && greedy_pick));
         const bool use_screen = (p.mode == Mode::Decode && p.rows == 1u && p.head == Head::Last && !p.need_logits &&
                                  greedy_pick && head_screen.valid() && Qwen4CudaGraphRunner::head_screen_enabled());
+        // v0.7 (A). Verify passes get sp == nullptr, so `greedy_pick` is always true there: the caller's
+        // `need_logits = false` (greedy spec step) is what licenses skipping the [R, V] logits (Mode B keeps them).
+        const bool verify_logits_head = p.mode == Mode::Verify && p.head == Head::Logits && mtp_on;
+        const bool verify_screen = verify_logits_head && !p.need_logits && greedy_pick && p.rows <= kRowsPerStepMax &&
+                                   verify_hs_ctrl.valid() && head_screen.valid() &&
+                                   Qwen4CudaGraphRunner::head_screen_enabled() && verify_head_screen_enabled();
+        const bool fuse_verdict = verify_logits_head && p.fuse_verdict && !p.need_logits && greedy_pick &&
+                                  p.rows >= 1u && p.rows - 1u <= kMaxMtpK;
         if (!can_graph) {
             auto* pos = static_cast<int32_t*>(sc.pos.host_ptr);
             for (uint32_t a = 0; a < 3; ++a) {
@@ -955,20 +1010,26 @@ struct Qwen4Engine::Impl {
             Qw4StepCtrl ctrl = qw4_make_step_ctrl(p.pos0, p.rows, mc.budget_groups());
             ctrl.page_table = p.kv->full_page_table_gpu.dev_ptr<const int32_t>();
             const uint32_t slot_idx = slot_index_of(p.st);
+            // Bits 64 / 128 (v0.7): verify HeadScreen / fused verdict, both read at record time => part of the key.
             const uint8_t flags = static_cast<uint8_t>((p.st->conv_cur & 1u) | ((p.st->ple_cur & 1u) << 1) |
                                                        ((p.st->gdn_cur & 1u) << 2) | (use_screen ? 8u : 0u) |
-                                                       (p.ids_view.valid() ? 16u : 0u) | (sp != nullptr ? 32u : 0u));
+                                                       (p.ids_view.valid() ? 16u : 0u) | (sp != nullptr ? 32u : 0u) |
+                                                       (verify_screen ? 64u : 0u) | (fuse_verdict ? 128u : 0u));
             GraphKey key = Qwen4CudaGraphRunner::make_decode_key(
                 static_cast<uint16_t>(p.rows), 1u, static_cast<uint8_t>(slot_idx & 0xFFu), flags);
             key.step_kind = (p.mode == Mode::Verify) ? 1u : 0u;
             const Qw4StepCtrl* d_ctrl = graph_runner.device_ctrl();
             Q4_TRY(graph_runner.run_step(*stream, key, ctrl, [&]() {
-                return record_pass_kernels(p, E, sp, seed, d_ctrl, use_screen);
+                return record_pass_kernels(p, E, sp, seed, d_ctrl, use_screen, verify_screen, fuse_verdict);
             }));
         } else {
-            Q4_TRY(record_pass_kernels(p, E, sp, seed, nullptr, use_screen));
+            Q4_TRY(record_pass_kernels(p, E, sp, seed, nullptr, use_screen, verify_screen, fuse_verdict));
         }
         Q4_TRY(commit_wait());
+        if (p.verify_out != nullptr) {
+            p.verify_out->targets = verify_screen || fuse_verdict;
+            p.verify_out->verdict = fuse_verdict;
+        }
         {
             std::lock_guard<std::mutex> lk(state_mu);
             metrics.gpu_step_seconds_sum += std::chrono::duration<double>(Clock::now() - tg).count();
@@ -1137,8 +1198,10 @@ struct Qwen4Engine::Impl {
     // =========================================================================================================
     // Commit the first `n_commit` rows of a verify pass (n_commit = accepted drafts + 1, 1 <= n_commit <= R) by
     // flip-or-replay. All work is stream-ordered; the caller synchronises once afterwards.
+    // `xprev_saved`: the caller already enqueued the st->spec_xprev copy of verify row n_commit - 1 (v0.7 (C): it must be
+    // taken BEFORE the deferred j = K MTP row, which reuses sc.X).
     Status commit_verify(SequenceKVState* kv, Qwen4SlotState* st, uint32_t R_rows, uint32_t n_commit, uint32_t P_c,
-                         const int32_t* committed_ids) {
+                         const int32_t* committed_ids, bool xprev_saved = false) {
         const bool partial = n_commit < R_rows;
         const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim();
         const uint64_t cs = uint64_t(3) * C * 2, ss = uint64_t(Hv) * 128u * 128u * 4u;
@@ -1189,7 +1252,9 @@ struct Qwen4Engine::Impl {
             Q4_TRY(k.qsa_tail_commit(*stream, tc));
         }
         // Pre-mixer stream of the last committed row is Xprev for the next draft.
-        Q4_TRY(stream->copy_d2d_async(st->spec_xprev, sc.X.view(uint64_t(n_commit - 1u) * W * 2u), uint64_t(W) * 2u));
+        if (!xprev_saved) {
+            Q4_TRY(stream->copy_d2d_async(st->spec_xprev, sc.X.view(uint64_t(n_commit - 1u) * W * 2u), uint64_t(W) * 2u));
+        }
         for (uint32_t i = 0; i < n_commit; ++i) {
             st->ple_ctx[0] = st->ple_ctx[1];
             st->ple_ctx[1] = committed_ids[i];
@@ -1203,13 +1268,18 @@ struct Qwen4Engine::Impl {
     // One MTP draft row (rows = 1) at MTP position pos_p1 = (trunk position p) + 1 for chain step j.
     // `want_logits = false` is the trailing row at position P_c + K: it only completes the MTP KV / QSA state / indexer-k row
     // for the full-acceptance case (n_commit == K + 1), so the MTP plane has no hole before the next step's first row.
+    // v0.7 (C): spec_step runs it only after a full-accept verdict (it reads mtp_yprime / draft_tok[K] / mtp_pos[K] /
+    // mtp_tail_work / the MTP KV plane, none of which the trunk verify pass touches).
     Status encode_mtp_draft_step(Active& a, uint32_t j, uint32_t P_c, const SamplingParams& sp, bool want_logits) {
         Qwen4SlotState* st = a.st;
         const uint32_t pos_row = P_c + j;
         const BufferView xprev = j == 0 ? st->spec_xprev : sc.mtp_yprime[(j - 1u) & 1u].view();
         const bool greedy = sp.temperature <= 0.0f;
-        const bool use_screen =
-            greedy && want_logits && head_screen.valid() && Qwen4CudaGraphRunner::head_screen_enabled();
+        // v0.7 (B): greedy drafts take the single-pass NVFP4 lm_head argmax. Draft tokens only steer acceptance (every
+        // draft is re-checked by the exact verify pass), so T = 0 target parity is unaffected. T > 0 keeps exact logits.
+        const bool use_nvfp4 = greedy && want_logits && head_screen.draft_valid() && nvfp4_draft_head_enabled();
+        const bool use_screen = !use_nvfp4 && greedy && want_logits && head_screen.valid() &&
+                                Qwen4CudaGraphRunner::head_screen_enabled();
         const bool use_graph = greedy && Qwen4CudaGraphRunner::graphs_enabled();
         auto record_draft = [&](const Qw4StepCtrl* d_ctrl) -> Status {
             Q4_TRY(encode_mtp_fuse(1, xprev, sc.draft_tok.view(uint64_t(j) * 4u)));
@@ -1223,6 +1293,10 @@ struct Qwen4Engine::Impl {
             Q4_TRY(stream->copy_d2d_async(sc.mtp_yprime[j & 1u].view(), sc.X.view(), uint64_t(W) * 2u));
             if (!want_logits) return Status::Ok();
             Q4_TRY(hc_read(w->mtp.mixer, 0, 1, false, sc.h.view()));
+            if (use_nvfp4) {
+                return qw4_head_screen_draft_nvfp4(*stream, head_screen, sc.h.view(),
+                                                   sc.draft_tok.view(uint64_t(j + 1u) * 4u));
+            }
             if (use_screen) {
                 return qw4_head_screen_candidates(*stream, head_screen, w->lm_head, sc.h.view(),
                                                   sc.draft_tok.view(uint64_t(j + 1u) * 4u));
@@ -1245,7 +1319,7 @@ struct Qwen4Engine::Impl {
             key.rows = static_cast<uint16_t>(j);
             key.batch_bucket = static_cast<uint16_t>(want_logits ? 1u : 0u);
             key.spec_mode = static_cast<uint8_t>(a.state_idx & 0xFFu);
-            key.flags = static_cast<uint8_t>(use_screen ? 1u : 0u);
+            key.flags = static_cast<uint8_t>((use_screen ? 1u : 0u) | (use_nvfp4 ? 2u : 0u));
             const Qw4StepCtrl* d_ctrl = graph_runner.device_ctrl();
             return graph_runner.run_step(*stream, key, ctrl, [&]() { return record_draft(d_ctrl); });
         }
@@ -1284,7 +1358,11 @@ struct Qwen4Engine::Impl {
             }
             Q4_TRY(stream->synchronize()); // dtok / mpos host writes are visible before the first kernel
         }
-        for (uint32_t j = 0; j <= K; ++j) {
+        // v0.7 (C): the trailing j = K KV-completion row (want_logits = false) is only needed when all K drafts are
+        // accepted; it is deferred to the full-accept branch below (rollback STATOR_NO_V07_MTP_DEFER_TAIL=1).
+        const bool defer_tail = mtp_defer_tail_row_enabled();
+        const uint32_t chain_rows = defer_tail ? K : K + 1u;
+        for (uint32_t j = 0; j < chain_rows; ++j) {
             Q4_TRY(encode_mtp_draft_step(a, j, P_c, sp, /*want_logits=*/j < K));
             if (!greedy && j < K) {
                 // T > 0: sample d_{j+1} from q = filtered softmax(draft logits) on the host (needs the logits now).
@@ -1309,6 +1387,12 @@ struct Qwen4Engine::Impl {
         PassReq p{};
         p.kv = a.kv; p.st = st; p.ids = dtok; p.ids_view = sc.draft_tok.view();
         p.pos0 = P_c; p.rows = R_rows; p.mode = Mode::Verify; p.head = Head::Logits;
+        // v0.7 (A): greedy steps need only the R greedy targets (batched lossless HeadScreen, no [R, V] logits) and, with
+        // the v0.2 device verdict, get the verdict from inside the same captured pass (no extra launch / sync).
+        VerifyOut vo{};
+        p.need_logits  = !greedy;
+        p.fuse_verdict = greedy && mtp_opt.use_device_verdict();
+        p.verify_out   = &vo;
         Q4_TRY(run_pass(p, nullptr, 0, nullptr));
 
         // ---- 3. verdict ---------------------------------------------------------------------------------------------
@@ -1316,15 +1400,25 @@ struct Qwen4Engine::Impl {
         uint32_t accepted = 0;
         emitted->clear();
         if (greedy && mtp_opt.use_device_verdict()) {
+            if (!vo.verdict) {
+                // Unfused fallback: greedy targets (unless the pass already produced them) + device verdict, ONE sync.
+                if (!vo.targets) {
+                    const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), R_rows, sp, 0, 0);
+                    Q4_TRY(st_dispatch_sample_greedy(*stream, q));
+                }
+                Q4_TRY(dispatch_mtp_verdict_greedy(*stream, sc.mb_tok.view(), sc.draft_tok.view(), sc.mtp_verdict.view(), K));
+                Q4_TRY(commit_wait());
+            }
             MtpVerdict mv{};
-            Q4_TRY(mtp_opt.run_greedy_verdict(*stream, sc.logits.view(), V, V, sc.mb_tok.view(), sc.draft_tok.view(),
-                                              sc.mtp_verdict.view(), K, &mv));
+            Q4_TRY(Qwen4MtpOptimizer::decode_verdict(static_cast<const int32_t*>(sc.mtp_verdict.host_ptr), K, &mv));
             accepted = mv.accepted_drafts;
             emitted->assign(mv.tokens, mv.tokens + mv.emitted_count);
         } else if (greedy) {
-            const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), R_rows, sp, 0, 0);
-            Q4_TRY(st_dispatch_sample_greedy(*stream, q));
-            Q4_TRY(commit_wait());
+            if (!vo.targets) {
+                const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), R_rows, sp, 0, 0);
+                Q4_TRY(st_dispatch_sample_greedy(*stream, q));
+                Q4_TRY(commit_wait());
+            }
             while (accepted < K && dtok[accepted + 1u] == mb[accepted]) ++accepted;
             for (uint32_t i = 0; i < accepted; ++i) emitted->push_back(dtok[i + 1u]);
             emitted->push_back(mb[accepted]); // bonus = the target's own pick at the first mismatch (or after the last draft)
@@ -1343,8 +1437,19 @@ struct Qwen4Engine::Impl {
         }
         if (mtp_opt.use_device_verdict()) mtp_opt.observe(accepted, K);
 
+        // ---- 3b. v0.7 (C): full accept => complete the MTP row at P_c + K now -----------------------------------------
+        // Identical inputs to the eager-chain version: mtp_yprime[(K - 1) & 1], draft_tok[K], mtp_pos[K], mtp_tail_work
+        // and the MTP KV / QSA planes are untouched by the trunk verify pass; it writes mtp_krows[K] for commit_verify.
+        // It reuses sc.X, so Xprev (verify row K, pre-mixer) is saved first (stream-ordered).
+        bool xprev_saved = false;
+        if (defer_tail && accepted == K) {
+            Q4_TRY(stream->copy_d2d_async(st->spec_xprev, sc.X.view(uint64_t(K) * W * 2u), uint64_t(W) * 2u));
+            xprev_saved = true;
+            Q4_TRY(encode_mtp_draft_step(a, K, P_c, sp, /*want_logits=*/false));
+        }
+
         // ---- 4. commit: rows [anchor, d_1..d_accepted] are now part of the sequence ---------------------------------
-        Q4_TRY(commit_verify(a.kv, st, R_rows, accepted + 1u, P_c, dtok));
+        Q4_TRY(commit_verify(a.kv, st, R_rows, accepted + 1u, P_c, dtok, xprev_saved));
         {
             std::lock_guard<std::mutex> lk(state_mu);
             metrics.spec_draft_tokens_total += K;
@@ -2026,6 +2131,12 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     Q4_TRY(I.batch_runner.init(*I.dev));
     if ((I.D % 16u) == 0u && I.D <= kHeadScreenMaxDim && (I.w->lm_head.dev_addr % 16u) == 0u) {
         Q4_TRY(head_screen_build(*I.dev, *I.stream, I.w->lm_head, I.V, I.D, &I.head_screen));
+    }
+    // v0.7 (B): NVFP4 draft head (~0.56 B/weight of lm_head) only when MTP drafting can use it (read at startup; the
+    // per-step record-time check of STATOR_NO_V07_NVFP4_DRAFT_HEAD still falls back to the FP8 screen).
+    const bool build_draft_nvfp4 = I.mtp_on && nvfp4_draft_head_enabled();
+    if (build_draft_nvfp4 && (I.D % 32u) == 0u && I.D <= kHeadScreenMaxDim && (I.w->lm_head.dev_addr % 16u) == 0u) {
+        Q4_TRY(head_screen_build_draft_nvfp4(*I.dev, *I.stream, I.w->lm_head, I.V, I.D, &I.head_screen));
     }
     if (!I.states.empty()) {
         const BufferView l2_buf = !I.states[0]->gdn_state[0].valid()
