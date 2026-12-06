@@ -27,6 +27,10 @@
 //      {8, 12, 16, 24, 32} (including 5..9-pair expert hotspots, invalid expert ids, K > 2048 __ldg fallback),
 //      STATOR_NO_V06_MOE_GROUPED_GEMV=1 -> bm16 fallback, 256-thread BM=32 across {33, 64, 128, 256, 1024}, and
 //      dense workspace monotonicity across 32/1024.
+//   P9 SM121 mxf4nvf4.block_scale.scale_vec::4X.m16n8k64 empirical fragment & scale {tidA, tidB, byte_id} probe
+//      + 0-ULP exactness proof against scalar FP32 oracle for exact E2M1 x UE4M3 inputs.
+//   P10 qw4_nvfp4_moe_mma mxf4nvf4 vs W4A16 BF16 MMA reference across rows={33, 64, 128, 512, 1024, 1088}
+//      (gate_up + down) + STATOR_NO_V07_HW_FP4_MMA=1 rollback + paired A-B-B-A timing speedup benchmark.
 //
 // Seed / trials: SplitMix64; `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED, `--trials <u32>` / `--trials=<u32>` /
 // STATOR_PROP_TRIALS. Each property reseeds from (seed, property id), so a failure replays with the printed command.
@@ -1727,6 +1731,520 @@ void prop_grouped_gemv_and_bm32(uint32_t trials) {
     }
 }
 
+// =================================================================================================================
+// P9: SM121 mxf4nvf4.block_scale.scale_vec::4X.m16n8k64 fragment & scale operand empirical probe + 0-ULP oracle
+// =================================================================================================================
+void prop_mxf4nvf4_mma_probe(uint32_t trials) {
+    section("P9 SM121 mxf4nvf4.block_scale.scale_vec::4X.m16n8k64 empirical layout probe + 0-ULP oracle");
+    begin_property(9);
+
+    auto run_probe = [&](uint32_t n_cases, const std::vector<uint32_t>& a, const std::vector<uint32_t>& b,
+                         const std::vector<uint32_t>& sa, const std::vector<uint32_t>& sb,
+                         const std::vector<float>* c, std::vector<float>* d_out) -> bool {
+        Buf ba  = upload(a);
+        Buf bb  = upload(b);
+        Buf bsa = upload(sa);
+        Buf bsb = upload(sb);
+        Buf bc  = c ? upload(*c) : Buf{};
+        Buf bd  = make_buf(uint64_t(n_cases) * 128u * sizeof(float));
+        const Status st = run_frame([&](CudaStream& s) {
+            return nv::detail::launch_nvfp4_mxf4_mma_probe(
+                s.raw_stream(), n_cases, ba.as<uint32_t>(), bb.as<uint32_t>(), bsa.as<uint32_t>(), bsb.as<uint32_t>(),
+                c ? bc.as<float>() : nullptr, bd.as<float>());
+        });
+        if (!st.ok()) {
+            check(false, "P9 probe launch failed: %s", st.message.c_str());
+            return false;
+        }
+        d_out->assign(bd.as<float>(), bd.as<float>() + size_t(n_cases) * 128u);
+        return guards_ok(bd);
+    };
+
+    // P9a: Assert exact sa(lane, byte) -> (row, k_blk) and sb(lane, byte) -> (col, k_blk) for {0, 0}:
+    //   sa: tig==0 -> row gid, k_blk=byte; tig==1 -> row gid+8, k_blk=byte; tig>=2 -> unused.
+    //   sb: tig==0 -> col gid, k_blk=byte; tig>=1 -> unused.
+    {
+        const uint32_t        n_cases = 256u;
+        std::vector<uint32_t> a(size_t(n_cases) * 128u, 0x22222222u);
+        std::vector<uint32_t> b(size_t(n_cases) * 64u, 0x22222222u);
+        std::vector<uint32_t> sa(size_t(n_cases) * 32u, 0u);
+        std::vector<uint32_t> sb(size_t(n_cases) * 32u, 0u);
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            const uint32_t lane = i >> 2, byt = i & 3u;
+            for (uint32_t l = 0u; l < 32u; ++l) {
+                sb[size_t(i) * 32u + l] = 0x38383838u;
+            }
+            sa[size_t(i) * 32u + lane] = 0x38u << (8u * byt);
+
+            const uint32_t j = 128u + i;
+            for (uint32_t l = 0u; l < 32u; ++l) {
+                sa[size_t(j) * 32u + l] = 0x38383838u;
+            }
+            sb[size_t(j) * 32u + lane] = 0x38u << (8u * byt);
+        }
+        std::vector<float> d;
+        if (!run_probe(n_cases, a, b, sa, sb, nullptr, &d)) {
+            return;
+        }
+        bool sa_ok = true, sb_ok = true;
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            const uint32_t lane = i >> 2, byt = i & 3u, gid = lane >> 2, tig = lane & 3u;
+            const int32_t  exp_row = (tig < 2u) ? int32_t(gid + tig * 8u) : -1;
+            const int32_t  exp_col = (tig == 0u) ? int32_t(gid) : -1;
+            (void)byt;
+            for (uint32_t dl = 0u; dl < 32u; ++dl) {
+                for (uint32_t dr = 0u; dr < 4u; ++dr) {
+                    const uint32_t dm  = (dl >> 2) + ((dr >= 2u) ? 8u : 0u);
+                    const uint32_t dn  = (dl & 3u) * 2u + (dr & 1u);
+                    const float    va  = d[size_t(i) * 128u + dl * 4u + dr];
+                    const float    expa = (int32_t(dm) == exp_row) ? 16.0f : 0.0f;
+                    sa_ok              = sa_ok && (va == expa);
+                    const float vb     = d[size_t(128u + i) * 128u + dl * 4u + dr];
+                    const float expb   = (int32_t(dn) == exp_col) ? 16.0f : 0.0f;
+                    sb_ok              = sb_ok && (vb == expb);
+                }
+            }
+        }
+        check(sa_ok && sb_ok, "P9a sa/sb {0,0} lane/byte -> row/col mapping exact (sa=%d sb=%d)", int(sa_ok),
+              int(sb_ok));
+    }
+
+    // P9b: Pair every active sa(row, k_blk) with every active sb(col, k_blk) to prove exact K-block matching.
+    {
+        const uint32_t        n_cases = 256u;
+        std::vector<uint32_t> a(size_t(n_cases) * 128u, 0x22222222u);
+        std::vector<uint32_t> b(size_t(n_cases) * 64u, 0x22222222u);
+        std::vector<uint32_t> sa(size_t(n_cases) * 32u, 0u);
+        std::vector<uint32_t> sb(size_t(n_cases) * 32u, 0u);
+        for (uint32_t ia = 0u; ia < 16u; ++ia) {
+            const uint32_t gid_a = (ia & 7u), tig_a = (ia >> 3) & 1u;
+            for (uint32_t ib = 0u; ib < 16u; ++ib) {
+                const uint32_t cid  = ia * 16u + ib;
+                // ia encodes (row_0_or_8, kba) on gid=0; ib encodes (col_0, kbb) on gid=0
+                const uint32_t kba = ia & 3u, rhalf = (ia >> 2) & 1u;
+                const uint32_t kbb = ib & 3u;
+                (void)gid_a;
+                (void)tig_a;
+                sa[size_t(cid) * 32u + rhalf] = 0x38u << (8u * kba);
+                sb[size_t(cid) * 32u + 0u]    = 0x38u << (8u * kbb);
+            }
+        }
+        std::vector<float> d;
+        if (!run_probe(n_cases, a, b, sa, sb, nullptr, &d)) {
+            return;
+        }
+        bool kb_ok = true;
+        for (uint32_t ia = 0u; ia < 16u; ++ia) {
+            const uint32_t kba = ia & 3u, rhalf = (ia >> 2) & 1u;
+            for (uint32_t ib = 0u; ib < 16u; ++ib) {
+                const uint32_t cid = ia * 16u + ib;
+                const uint32_t kbb = ib & 3u;
+                const float    d0  = d[size_t(cid) * 128u + 0u];
+                const float    d2  = d[size_t(cid) * 128u + 2u];
+                const float    e0  = (kba == kbb && rhalf == 0u) ? 16.0f : 0.0f;
+                const float    e2  = (kba == kbb && rhalf == 1u) ? 16.0f : 0.0f;
+                kb_ok              = kb_ok && (d0 == e0) && (d2 == e2);
+            }
+        }
+        check(kb_ok, "P9b sa/sb byte index -> k_block 0..3 correspondence exact across all 16x16 pairs");
+    }
+
+    auto pack_a = [&](const uint8_t matA[16][64], std::vector<uint32_t>& out_a, size_t off) {
+        for (uint32_t lane = 0u; lane < 32u; ++lane) {
+            const uint32_t gid = lane >> 2, tig = lane & 3u;
+            uint32_t       r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u;
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                r0 |= uint32_t(matA[gid][tig * 8u + j] & 0xFu) << (4u * j);
+                r1 |= uint32_t(matA[gid + 8u][tig * 8u + j] & 0xFu) << (4u * j);
+                r2 |= uint32_t(matA[gid][32u + tig * 8u + j] & 0xFu) << (4u * j);
+                r3 |= uint32_t(matA[gid + 8u][32u + tig * 8u + j] & 0xFu) << (4u * j);
+            }
+            out_a[off + lane * 4u + 0u] = r0;
+            out_a[off + lane * 4u + 1u] = r1;
+            out_a[off + lane * 4u + 2u] = r2;
+            out_a[off + lane * 4u + 3u] = r3;
+        }
+    };
+    auto pack_b = [&](const uint8_t matB[8][64], std::vector<uint32_t>& out_b, size_t off) {
+        for (uint32_t lane = 0u; lane < 32u; ++lane) {
+            const uint32_t gid = lane >> 2, tig = lane & 3u;
+            uint32_t       r0 = 0u, r1 = 0u;
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                r0 |= uint32_t(matB[gid][tig * 8u + j] & 0xFu) << (4u * j);
+                r1 |= uint32_t(matB[gid][32u + tig * 8u + j] & 0xFu) << (4u * j);
+            }
+            out_b[off + lane * 2u + 0u] = r0;
+            out_b[off + lane * 2u + 1u] = r1;
+        }
+    };
+    auto pack_sa = [&](const uint8_t scA[16][4], std::vector<uint32_t>& out_sa, size_t off) {
+        for (uint32_t lane = 0u; lane < 32u; ++lane) {
+            const uint32_t gid = lane >> 2, tig = lane & 3u;
+            if (tig < 2u) {
+                const uint32_t r = gid + tig * 8u;
+                out_sa[off + lane] = uint32_t(scA[r][0]) | (uint32_t(scA[r][1]) << 8) |
+                                     (uint32_t(scA[r][2]) << 16) | (uint32_t(scA[r][3]) << 24);
+            } else {
+                out_sa[off + lane] = 0u;
+            }
+        }
+    };
+    auto pack_sb = [&](const uint8_t scB[8][4], std::vector<uint32_t>& out_sb, size_t off) {
+        for (uint32_t lane = 0u; lane < 32u; ++lane) {
+            const uint32_t gid = lane >> 2, tig = lane & 3u;
+            if (tig == 0u) {
+                out_sb[off + lane] = uint32_t(scB[gid][0]) | (uint32_t(scB[gid][1]) << 8) |
+                                     (uint32_t(scB[gid][2]) << 16) | (uint32_t(scB[gid][3]) << 24);
+            } else {
+                out_sb[off + lane] = 0u;
+            }
+        }
+    };
+
+    // P9c: Probe exact mapping of A(lane, reg, nib) and B(lane, reg, nib) across all 64 k-positions.
+    {
+        const uint32_t        n_cases = 128u;
+        std::vector<uint32_t> a(size_t(n_cases) * 128u, 0u);
+        std::vector<uint32_t> b(size_t(n_cases) * 64u, 0u);
+        std::vector<uint32_t> sa(size_t(n_cases) * 32u, 0x38383838u);
+        std::vector<uint32_t> sb(size_t(n_cases) * 32u, 0x38383838u);
+        for (uint32_t k = 0u; k < 64u; ++k) {
+            uint8_t        matA[16][64]{}, matB[8][64]{};
+            const uint32_t m = k % 16u, n = k % 8u;
+            matA[m][k] = 0x2u; // 1.0
+            matB[n][k] = 0x2u; // 1.0
+            pack_a(matA, a, size_t(k) * 128u);
+            pack_b(matB, b, size_t(k) * 64u);
+
+            std::memset(matB, 0, sizeof(matB));
+            matB[n][k ^ 1u] = 0x2u;
+            pack_a(matA, a, size_t(64u + k) * 128u);
+            pack_b(matB, b, size_t(64u + k) * 64u);
+        }
+        std::vector<float> d;
+        if (run_probe(n_cases, a, b, sa, sb, nullptr, &d)) {
+            bool frag_ok = true;
+            for (uint32_t k = 0u; k < 64u; ++k) {
+                const uint32_t m = k % 16u, n = k % 8u;
+                for (uint32_t dl = 0u; dl < 32u; ++dl) {
+                    for (uint32_t dr = 0u; dr < 4u; ++dr) {
+                        const uint32_t dm  = (dl >> 2) + ((dr >= 2u) ? 8u : 0u);
+                        const uint32_t dn  = (dl & 3u) * 2u + (dr & 1u);
+                        const float    got = d[size_t(k) * 128u + dl * 4u + dr];
+                        const float    exp = (dm == m && dn == n) ? 1.0f : 0.0f;
+                        frag_ok            = frag_ok && (got == exp) && (d[size_t(64u + k) * 128u + dl * 4u + dr] == 0.0f);
+                    }
+                }
+            }
+            check(frag_ok, "P9c m16n8k64 A/B/D fragment nibble layout exact across all 64 k-positions & 16x8 coords");
+        }
+    }
+
+    // P9d: Randomized 16x64x8 tiles with exact E2M1 (all 16 codes including 0x8 '-0') x UE4M3 scales -> 0-ULP vs FP32!
+    // Use UE4M3 scale exponents in [5..9] (values 0.25..15.0) so every partial sum <= 64*36*225 = 518,400 is exact in FP32
+    // (0 ULP independent of summation tree order), plus edge case checks for -0 (0x8) and UE4M3 0x00..0x7E.
+    {
+        const uint32_t        n_cases = std::max(trials * 8u, 16u);
+        std::vector<uint32_t> a(size_t(n_cases) * 128u, 0u);
+        std::vector<uint32_t> b(size_t(n_cases) * 64u, 0u);
+        std::vector<uint32_t> sa(size_t(n_cases) * 32u, 0u);
+        std::vector<uint32_t> sb(size_t(n_cases) * 32u, 0u);
+        std::vector<float>    c(size_t(n_cases) * 128u, 0.0f);
+        std::vector<float>    oracle(size_t(n_cases) * 16u * 8u, 0.0f);
+
+        for (uint32_t cid = 0u; cid < n_cases; ++cid) {
+            uint8_t matA[16][64], matB[8][64], scA[16][4], scB[8][4];
+            for (uint32_t m = 0u; m < 16u; ++m) {
+                for (uint32_t k = 0u; k < 64u; ++k) {
+                    matA[m][k] = uint8_t(g_rng.below(16u)); // includes 0x8 (-0)
+                }
+                for (uint32_t kb = 0u; kb < 4u; ++kb) {
+                    // exp 5..9 (2^-2 .. 2^2), mantissa 0..7 => exact integer/quarter multiples
+                    scA[m][kb] = (cid == 0u && kb == 0u) ? 0x00u : uint8_t(((5u + g_rng.below(5u)) << 3) | g_rng.below(8u));
+                }
+            }
+            for (uint32_t n = 0u; n < 8u; ++n) {
+                for (uint32_t k = 0u; k < 64u; ++k) {
+                    matB[n][k] = uint8_t(g_rng.below(16u));
+                }
+                for (uint32_t kb = 0u; kb < 4u; ++kb) {
+                    scB[n][kb] = uint8_t(((5u + g_rng.below(5u)) << 3) | g_rng.below(8u));
+                }
+            }
+            // Force case 1 to test E2M1 -0 (0x8) x max finite UE4M3 (0x7E = 448.0) == +0.0f!
+            if (cid == 1u) {
+                for (uint32_t k = 0u; k < 64u; ++k) {
+                    matA[0][k] = 0x8u;
+                    matB[0][k] = 0x7u; // 6.0
+                }
+                for (uint32_t kb = 0u; kb < 4u; ++kb) {
+                    scA[0][kb] = 0x7Eu; // 448.0
+                    scB[0][kb] = 0x7Eu; // 448.0
+                }
+            }
+            pack_a(matA, a, size_t(cid) * 128u);
+            pack_b(matB, b, size_t(cid) * 64u);
+            pack_sa(scA, sa, size_t(cid) * 32u);
+            pack_sb(scB, sb, size_t(cid) * 32u);
+
+            // C = small exact integers
+            for (uint32_t l = 0u; l < 128u; ++l) {
+                c[size_t(cid) * 128u + l] = float(int32_t(g_rng.range(0u, 10u)) - 5);
+            }
+            for (uint32_t m = 0u; m < 16u; ++m) {
+                for (uint32_t n = 0u; n < 8u; ++n) {
+                    const uint32_t dl = (m & 7u) * 4u + (n >> 1);
+                    const uint32_t dr = ((m >= 8u) ? 2u : 0u) + (n & 1u);
+                    double         acc = double(c[size_t(cid) * 128u + dl * 4u + dr]);
+                    for (uint32_t kb = 0u; kb < 4u; ++kb) {
+                        double dot = 0.0;
+                        for (uint32_t j = 0u; j < 16u; ++j) {
+                            dot += double(e2m1_f(matA[m][kb * 16u + j])) * double(e2m1_f(matB[n][kb * 16u + j]));
+                        }
+                        acc += dot * double(e4m3_f(scA[m][kb])) * double(e4m3_f(scB[n][kb]));
+                    }
+                    oracle[size_t(cid) * 128u + m * 8u + n] = float(acc);
+                }
+            }
+        }
+        std::vector<float> d;
+        if (run_probe(n_cases, a, b, sa, sb, &c, &d)) {
+            uint32_t max_ulp = 0u;
+            size_t   mismatches = 0u;
+            for (uint32_t cid = 0u; cid < n_cases; ++cid) {
+                for (uint32_t dl = 0u; dl < 32u; ++dl) {
+                    for (uint32_t dr = 0u; dr < 4u; ++dr) {
+                        const uint32_t dm  = (dl >> 2) + ((dr >= 2u) ? 8u : 0u);
+                        const uint32_t dn  = (dl & 3u) * 2u + (dr & 1u);
+                        const float    got = d[size_t(cid) * 128u + dl * 4u + dr];
+                        const float    ref = oracle[size_t(cid) * 128u + dm * 8u + dn];
+                        if (got != ref) {
+                            ++mismatches;
+                            const uint32_t ug = f_bits(got), ur = f_bits(ref);
+                            const uint32_t ulp = (ug > ur) ? (ug - ur) : (ur - ug);
+                            max_ulp            = std::max(max_ulp, ulp);
+                        }
+                    }
+                }
+            }
+            check(mismatches == 0u,
+                  "P9d mxf4nvf4 m16n8k64 0-ULP exact vs scalar FP32 oracle across %u tiles (mismatches=%zu max_ulp=%u)",
+                  n_cases, mismatches, max_ulp);
+        }
+    }
+}
+
+// =================================================================================================================
+// P10: qw4_nvfp4_moe_mma (mxf4nvf4) vs W4A16 BF16 reference (rows=33,64,128,512,1024) + speedup vs STATOR_NO_V07_HW_FP4_MMA=1
+// =================================================================================================================
+void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
+    section("P10 mxf4nvf4 MoE MMA vs W4A16 BF16 reference (rows=33,64,128,512,1024) + speedup");
+    begin_property(10);
+
+    // P10a: STATOR_NO_V07_HW_FP4_MMA live env toggle check.
+    {
+        static const char* kOff[] = {"1", "true", "TRUE", "yes", "on"};
+        static const char* kOn[]  = {"0", "", "false", "off"};
+        bool               env_ok = true;
+        for (const char* v : kOff) {
+            setenv(nv::kHwFp4MmaDisableEnv, v, 1);
+            env_ok = env_ok && !nv::hw_fp4_mma_enabled();
+        }
+        for (const char* v : kOn) {
+            setenv(nv::kHwFp4MmaDisableEnv, v, 1);
+            env_ok = env_ok && nv::hw_fp4_mma_enabled();
+        }
+        unsetenv(nv::kHwFp4MmaDisableEnv);
+        check(env_ok, "P10a hw_fp4_mma_enabled() re-reads %s across disable/enable spellings",
+              nv::kHwFp4MmaDisableEnv);
+    }
+
+    // P10b: gate_up + down parity against W4A16 BF16 MMA reference (STATOR_NO_V07_HW_FP4_MMA=1).
+    static const uint32_t kRows[] = {33u, 64u, 128u, 512u, 1024u, 1088u};
+    for (uint32_t ri = 0u; ri < 6u; ++ri) {
+        const uint32_t R = kRows[ri];
+        if (trials < 2u && ri == 5u) {
+            continue;
+        }
+        const uint32_t E    = (R >= 512u) ? 16u : 64u;
+        const uint32_t topk = (R >= 512u) ? 4u : 8u;
+        const uint32_t D    = (R >= 512u) ? 128u : 256u;
+        const uint32_t I    = (R >= 512u) ? 128u : 192u;
+        const QMoe     m    = make_qmoe(E, topk, D, I, 64u, (ri % 2u == 1u) ? Router::Zero : Router::Normal);
+        const uint32_t P    = R * topk;
+        const std::vector<uint16_t> h_x = rand_bf16(size_t(R) * D, -1.0f, 1.0f);
+        std::vector<int32_t>        h_ids(P);
+        std::vector<uint16_t>       h_wts(P);
+        for (uint32_t pi = 0u; pi < P; ++pi) {
+            h_ids[pi] = (ri == 1u && pi % 13u == 0u) ? -1 : int32_t(g_rng.below(E));
+            h_wts[pi] = f2bf(g_rng.unif(0.05f, 0.5f));
+        }
+        Buf xb  = upload(h_x);
+        Buf idb = upload(h_ids);
+        Buf wtb = upload(h_wts);
+        Buf h_fp4 = make_buf(uint64_t(P) * I * 2u), y_fp4 = make_buf(uint64_t(P) * D * 2u);
+        Buf h_fast = make_buf(uint64_t(P) * I * 2u), y_fast = make_buf(uint64_t(P) * D * 2u);
+        Buf h_bf16 = make_buf(uint64_t(P) * I * 2u), y_bf16 = make_buf(uint64_t(P) * D * 2u);
+        Buf ws = make_buf(nv::nvfp4_group_ws_bytes(R, topk, E));
+
+        auto make_gl = [&](Buf& hb, Buf& yb) {
+            nv::detail::Nvfp4GroupLaunch gl{};
+            gl.x         = xb.as<uint16_t>();
+            gl.ids       = idb.as<int32_t>();
+            gl.weights   = wtb.as<uint16_t>();
+            gl.w.w_gate  = m.ew.w_gate.dev_ptr<const uint8_t>();
+            gl.w.sb_gate = m.ew.s_gate_block.dev_ptr<const uint8_t>();
+            gl.w.st_gate = m.ew.s_gate_tensor.dev_ptr<const float>();
+            gl.w.w_up    = m.ew.w_up.dev_ptr<const uint8_t>();
+            gl.w.sb_up   = m.ew.s_up_block.dev_ptr<const uint8_t>();
+            gl.w.st_up   = m.ew.s_up_tensor.dev_ptr<const float>();
+            gl.w.w_down  = m.ew.w_down.dev_ptr<const uint8_t>();
+            gl.w.sb_down = m.ew.s_down_block.dev_ptr<const uint8_t>();
+            gl.w.st_down = m.ew.s_down_tensor.dev_ptr<const float>();
+            gl.h         = hb.as<uint16_t>();
+            gl.y         = yb.as<uint16_t>();
+            gl.ws        = ws.as<void>();
+            gl.rows      = R;
+            gl.top_k     = topk;
+            gl.n_experts = E;
+            gl.d_model   = D;
+            gl.d_ff      = I;
+            return gl;
+        };
+
+        unsetenv(nv::kHwFp4MmaDisableEnv);
+        const Status s_fp4 =
+            run_frame([&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), make_gl(h_fp4, y_fp4)); });
+        auto         gl_fast = make_gl(h_fast, y_fast);
+        gl_fast.preserve_h   = false;
+        const Status s_fast  = run_frame([&](CudaStream& s) {
+            return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), gl_fast);
+        });
+        setenv(nv::kHwFp4MmaDisableEnv, "1", 1);
+        const Status s_bf16 =
+            run_frame([&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), make_gl(h_bf16, y_bf16)); });
+        unsetenv(nv::kHwFp4MmaDisableEnv);
+
+        const std::string nm = fmt("P10b[%u] rows=%u E=%u k=%u D=%u I=%u", ri, R, E, topk, D, I);
+        if (!check(s_fp4.ok() && s_fast.ok() && s_bf16.ok(), "%s: launch (fp4=%s fast=%s bf16=%s)", nm.c_str(),
+                   s_fp4.message.c_str(), s_fast.message.c_str(), s_bf16.message.c_str())) {
+            continue;
+        }
+        const uint16_t* hf = h_fp4.as<uint16_t>();
+        const uint16_t* hb = h_bf16.as<uint16_t>();
+        const uint16_t* yf = y_fp4.as<uint16_t>();
+        const uint16_t* yq = y_fast.as<uint16_t>();
+        const uint16_t* yb = y_bf16.as<uint16_t>();
+        tol(nm + " gate_up h", measure(size_t(P) * I, [&](size_t i) { return double(bf2f(hf[i])); },
+                                        [&](size_t i) { return double(bf2f(hb[i])); }),
+            2e-2, 4e-3);
+        tol(nm + " down y", measure(size_t(P) * D, [&](size_t i) { return double(bf2f(yf[i])); },
+                                    [&](size_t i) { return double(bf2f(yb[i])); }),
+            2e-2, 4e-3);
+        tol(nm + " down y(inplace-h)", measure(size_t(P) * D, [&](size_t i) { return double(bf2f(yq[i])); },
+                                               [&](size_t i) { return double(bf2f(yb[i])); }),
+            2e-2, 4e-3);
+        check(guards_ok(h_fp4) && guards_ok(h_fast) && guards_ok(y_fp4) && guards_ok(y_fast) && guards_ok(h_bf16) &&
+                  guards_ok(y_bf16) && guards_ok(ws),
+              "%s: canaries intact", nm.c_str());
+    }
+
+    // P10c: Paired A-B-B-A timing benchmark across compute-bound (E=16) and Qwen4-35B sparse (E=256) MoE shapes.
+    {
+        struct BenchCfg {
+            uint32_t E, topk, D, I, rows;
+            bool     assert_speedup;
+        };
+        static const BenchCfg kBench[] = {
+            {16u, 8u, 2048u, 512u, 512u, true},
+            {16u, 8u, 2048u, 512u, 1024u, false},
+            {16u, 8u, 2048u, 1024u, 1024u, true},
+            {16u, 8u, 2048u, 512u, 2048u, false},
+            {256u, 8u, 2048u, 512u, 1024u, false},
+        };
+        for (const BenchCfg& bc : kBench) {
+            const QMoe     m = make_qmoe(bc.E, bc.topk, bc.D, bc.I, 256u, Router::Normal);
+            const uint32_t R = bc.rows, P = R * bc.topk;
+            const std::vector<uint16_t> h_x = rand_bf16(size_t(R) * bc.D, -1.0f, 1.0f);
+            std::vector<int32_t>        h_ids(P);
+            std::vector<uint16_t>       h_wts(P);
+            for (uint32_t pi = 0u; pi < P; ++pi) {
+                h_ids[pi] = int32_t((pi * 17u + (pi / bc.topk) * 7u) % bc.E);
+                h_wts[pi] = f2bf(0.125f);
+            }
+            Buf xb  = upload(h_x);
+            Buf idb = upload(h_ids);
+            Buf wtb = upload(h_wts);
+            Buf hb  = make_buf(uint64_t(P) * bc.I * 2u);
+            Buf yb  = make_buf(uint64_t(P) * bc.D * 2u);
+            Buf ws  = make_buf(nv::nvfp4_group_ws_bytes(R, bc.topk, bc.E));
+
+            nv::detail::Nvfp4GroupLaunch gl{};
+            gl.x         = xb.as<uint16_t>();
+            gl.ids       = idb.as<int32_t>();
+            gl.weights   = wtb.as<uint16_t>();
+            gl.w.w_gate  = m.ew.w_gate.dev_ptr<const uint8_t>();
+            gl.w.sb_gate = m.ew.s_gate_block.dev_ptr<const uint8_t>();
+            gl.w.st_gate = m.ew.s_gate_tensor.dev_ptr<const float>();
+            gl.w.w_up    = m.ew.w_up.dev_ptr<const uint8_t>();
+            gl.w.sb_up   = m.ew.s_up_block.dev_ptr<const uint8_t>();
+            gl.w.st_up   = m.ew.s_up_tensor.dev_ptr<const float>();
+            gl.w.w_down  = m.ew.w_down.dev_ptr<const uint8_t>();
+            gl.w.sb_down = m.ew.s_down_block.dev_ptr<const uint8_t>();
+            gl.w.st_down = m.ew.s_down_tensor.dev_ptr<const float>();
+            gl.h         = hb.as<uint16_t>();
+            gl.y         = yb.as<uint16_t>();
+            gl.ws        = ws.as<void>();
+            gl.rows      = R;
+            gl.top_k     = bc.topk;
+            gl.n_experts = bc.E;
+            gl.d_model    = bc.D;
+            gl.d_ff       = bc.I;
+            gl.preserve_h = false;
+
+            auto time_mode = [&](bool hw_fp4) -> double {
+                if (hw_fp4) {
+                    unsetenv(nv::kHwFp4MmaDisableEnv);
+                } else {
+                    setenv(nv::kHwFp4MmaDisableEnv, "1", 1);
+                }
+                cudaStream_t st = static_cast<cudaStream_t>(g_gpu->stream->raw_stream());
+                for (int w = 0; w < 3; ++w) {
+                    (void)nv::detail::launch_nvfp4_moe_experts_mma(st, gl);
+                }
+                (void)g_gpu->stream->synchronize();
+                cudaEvent_t ev0, ev1;
+                cudaEventCreate(&ev0);
+                cudaEventCreate(&ev1);
+                cudaEventRecord(ev0, st);
+                constexpr int kIters = 10;
+                for (int it = 0; it < kIters; ++it) {
+                    (void)nv::detail::launch_nvfp4_moe_experts_mma(st, gl);
+                }
+                cudaEventRecord(ev1, st);
+                cudaEventSynchronize(ev1);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, ev0, ev1);
+                cudaEventDestroy(ev0);
+                cudaEventDestroy(ev1);
+                return double(ms) / double(kIters);
+            };
+
+            const double a1 = time_mode(true);
+            const double b1 = time_mode(false);
+            const double b2 = time_mode(false);
+            const double a2 = time_mode(true);
+            unsetenv(nv::kHwFp4MmaDisableEnv);
+            const double fp4_ms  = 0.5 * (a1 + a2);
+            const double bf16_ms = 0.5 * (b1 + b2);
+            const double speedup = bf16_ms / fp4_ms;
+            check(fp4_ms > 0.0 && bf16_ms > 0.0 && (!bc.assert_speedup || speedup > 1.0),
+                  "P10c bench rows=%u (E=%u k=%u D=%u I=%u): mxf4nvf4=%.3f ms vs bf16_w4a16=%.3f ms (speedup=%.2fx)",
+                  R, bc.E, bc.topk, bc.D, bc.I, fp4_ms, bf16_ms, speedup);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1776,6 +2294,10 @@ int main(int argc, char** argv) {
     const bool        had_env_gg = prev_gg != nullptr;
     const std::string saved_gg   = had_env_gg ? std::string(prev_gg) : std::string();
     unsetenv(nv::kGroupedGemvDisableEnv);
+    const char*       prev_hf    = std::getenv(nv::kHwFp4MmaDisableEnv);
+    const bool        had_env_hf = prev_hf != nullptr;
+    const std::string saved_hf   = had_env_hf ? std::string(prev_hf) : std::string();
+    unsetenv(nv::kHwFp4MmaDisableEnv);
 
     prop_quant_cpu(8u * g_trials);
 
@@ -1810,6 +2332,8 @@ int main(int argc, char** argv) {
                 prop_mma(2u * g_trials);
                 prop_adaptive_bm(g_trials);
                 prop_grouped_gemv_and_bm32(g_trials);
+                prop_mxf4nvf4_mma_probe(g_trials);
+                prop_hw_fp4_mma_parity_and_bench(g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 code = g_failures != 0 ? 1 : 0;
@@ -1828,6 +2352,11 @@ int main(int argc, char** argv) {
         setenv(nv::kGroupedGemvDisableEnv, saved_gg.c_str(), 1);
     } else {
         unsetenv(nv::kGroupedGemvDisableEnv);
+    }
+    if (had_env_hf) {
+        setenv(nv::kHwFp4MmaDisableEnv, saved_hf.c_str(), 1);
+    } else {
+        unsetenv(nv::kHwFp4MmaDisableEnv);
     }
     print_summary();
     if (code == 1) {

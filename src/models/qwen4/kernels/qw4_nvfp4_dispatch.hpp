@@ -58,6 +58,7 @@ inline constexpr uint32_t    kNvfp4KAlign           = 64;                       
 inline constexpr uint32_t    kMmaMinRows            = 8;                                 // MMA fast path only for rows >= 8
 inline constexpr const char* kMmaDisableEnv         = "STATOR_NO_V03_NVFP4_MMA";         // rollback flag
 inline constexpr const char* kGroupedGemvDisableEnv = "STATOR_NO_V06_MOE_GROUPED_GEMV";    // grouped Warp-GEMV rollback
+inline constexpr const char* kHwFp4MmaDisableEnv    = "STATOR_NO_V07_HW_FP4_MMA";        // SM121 mxf4nvf4 MMA rollback
 
 // MoE grouped-GEMM / Warp-GEMV tile geometry:
 //   rows <= 32:          tile_m = 4  (grouped Warp-GEMV; falls back to BM=16 when STATOR_NO_V06_MOE_GROUPED_GEMV=1)
@@ -90,6 +91,9 @@ bool mma_enabled() noexcept;
 
 // Grouped Warp-GEMV (rows <= 32) enabled? Re-reads STATOR_NO_V06_MOE_GROUPED_GEMV on every call (never cached).
 bool grouped_gemv_enabled() noexcept;
+
+// Hardware SM121 mxf4nvf4 block-scale FP4 MMA (rows > 32) enabled? Re-reads STATOR_NO_V07_HW_FP4_MMA on every call.
+bool hw_fp4_mma_enabled() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Weights
@@ -390,8 +394,9 @@ struct Nvfp4GroupLaunch {
     uint32_t        rows      = 0;
     uint32_t        top_k     = 0;
     uint32_t        n_experts = 0;
-    uint32_t        d_model   = 0;
-    uint32_t        d_ff      = 0;
+    uint32_t        d_model    = 0;
+    uint32_t        d_ff       = 0;
+    bool            preserve_h = true; // when false, `h` may be quantized in-place for down projection
 };
 Status launch_nvfp4_moe_experts_mma(void* stream, const Nvfp4GroupLaunch& m);
 
@@ -400,6 +405,14 @@ Status launch_nvfp4_moe_experts_mma(void* stream, const Nvfp4GroupLaunch& m);
 // bytes each). Writes `n_pairs * 32` BF16 values to `out_bf16`, and optionally scalar reference to `out_scalar_bf16`.
 Status launch_nvfp4_dequant_probe(void* stream, const void* wpacks, const uint16_t* sb_pairs, uint32_t n_pairs,
                                   uint16_t* out_bf16, uint16_t* out_scalar_bf16);
+
+// Diagnostic / property-test probe for SM121 hardware mxf4nvf4.block_scale.scale_vec::4X.m16n8k64 MMA:
+// Runs `n_cases` single-warp executions of the instruction with raw per-lane fragments (`a_frags[n_cases*32*4]`,
+// `b_frags[n_cases*32*2]`, `sa_regs[n_cases*32]`, `sb_regs[n_cases*32]`, optional `c_frags[n_cases*32*4]`) and writes
+// `d_frags[n_cases*32*4]`. Returns Unsupported on < sm_120.
+Status launch_nvfp4_mxf4_mma_probe(void* stream, uint32_t n_cases, const uint32_t* a_frags, const uint32_t* b_frags,
+                                   const uint32_t* sa_regs, const uint32_t* sb_regs, const float* c_frags,
+                                   float* d_frags);
 
 } // namespace detail
 
