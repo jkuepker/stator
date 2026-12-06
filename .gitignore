@@ -1,0 +1,37 @@
+# Build outputs & compiler artifacts
+build/
+build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+*.cubin
+*.ptx
+*.fatbin
+*.o
+*.a
+*.so
+
+# Model weights, packed bundles & caches
+*.stator
+*.dynamo
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+*.tiktoken
+
+# Logs & runtime outputs
+logs/
+*.log
+
+# Python & editor artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.hypothesis/
+.venv/
+.DS_Store
+*.swp
+*.swo
