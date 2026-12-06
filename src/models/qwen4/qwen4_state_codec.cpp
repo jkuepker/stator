@@ -335,19 +335,16 @@ Status Qwen4StateCodec::capture_io(const StateIO& io, const SequenceKVState& slo
         if (pidx >= slot.full_page_ids.size()) return cerr("capture: partial page not allocated");
         const int32_t pid = slot.full_page_ids[pidx];
         if (pid < 0) return cerr("capture: bad partial page id");
-        const uint64_t hd_bytes = uint64_t(cfg_.head_dim) * 2u;
-        const uint64_t head_stride = uint64_t(pt) * hd_bytes;            // bytes between heads inside a page
-        const uint64_t page_bytes  = uint64_t(cfg_.num_kv_heads) * head_stride;
-        const uint64_t run = uint64_t(L.partial_rows) * hd_bytes;        // one head's partial rows
+        const uint64_t row_bytes  = uint64_t(cfg_.num_kv_heads) * uint64_t(cfg_.head_dim) * 2u;
+        const uint64_t page_bytes = uint64_t(pt) * row_bytes;
+        const uint64_t run        = uint64_t(L.partial_rows) * row_bytes;
         uint8_t* q = p + L.off[4];
         for (uint32_t f = 0; f < kv_layers(); ++f) {
             const FullLayerKVViews v = pool_views(slot, f);
             if (!v.kv_cache_k.valid() || !v.kv_cache_v.valid()) return cerr("capture: pool planes missing");
             for (const BufferView* plane : {&v.kv_cache_k, &v.kv_cache_v}) {
-                for (uint32_t h = 0; h < cfg_.num_kv_heads; ++h) {
-                    QW4S_TRY(io.d2h(io.ctx, q, plane->slice(uint64_t(pid) * page_bytes + h * head_stride, run), run));
-                    q += run;
-                }
+                QW4S_TRY(io.d2h(io.ctx, q, plane->slice(uint64_t(pid) * page_bytes, run), run));
+                q += run;
             }
             const uint64_t kn = uint64_t(L.partial_groups) * kKeyRowBytes;
             QW4S_TRY(io.d2h(io.ctx, q, st->qsa_keys[f].slice(uint64_t(L.base / kQsaRatio) * kKeyRowBytes, kn), kn));
@@ -384,10 +381,9 @@ Status Qwen4StateCodec::restore_io(const StateIO& io, SequenceKVState& slot, con
     }
 
     const uint64_t gpp = pt / kQsaRatio, page_key_bytes = gpp * kKeyRowBytes;
-    const uint64_t hd_bytes = uint64_t(cfg_.head_dim) * 2u;
-    const uint64_t head_stride = uint64_t(pt) * hd_bytes;
-    const uint64_t page_bytes  = uint64_t(cfg_.num_kv_heads) * head_stride;
-    const uint64_t run = uint64_t(L.partial_rows) * hd_bytes;
+    const uint64_t row_bytes  = uint64_t(cfg_.num_kv_heads) * uint64_t(cfg_.head_dim) * 2u;
+    const uint64_t page_bytes = uint64_t(pt) * row_bytes;
+    const uint64_t run        = uint64_t(L.partial_rows) * row_bytes;
     const uint8_t* q = p + snap.sections[4].offset;
     for (uint32_t f = 0; f < kv_layers() && (full_pages > 0 || L.partial_rows > 0); ++f) {
         const FullLayerKVViews v = pool_views(slot, f);
@@ -404,10 +400,8 @@ Status Qwen4StateCodec::restore_io(const StateIO& io, SequenceKVState& slot, con
             const int32_t pid = slot.full_page_ids[full_pages];
             if (pid < 0 || !v.kv_cache_k.valid() || !v.kv_cache_v.valid()) return cerr("restore: bad partial page");
             for (const BufferView* plane : {&v.kv_cache_k, &v.kv_cache_v}) {
-                for (uint32_t h = 0; h < cfg_.num_kv_heads; ++h) {
-                    QW4S_TRY(io.h2d(io.ctx, plane->slice(uint64_t(pid) * page_bytes + h * head_stride, run), q, run));
-                    q += run;
-                }
+                QW4S_TRY(io.h2d(io.ctx, plane->slice(uint64_t(pid) * page_bytes, run), q, run));
+                q += run;
             }
             const uint64_t kn = uint64_t(L.partial_groups) * kKeyRowBytes;
             QW4S_TRY(io.h2d(io.ctx, st->qsa_keys[f].slice(uint64_t(L.base / kQsaRatio) * kKeyRowBytes, kn), q, kn));

@@ -71,7 +71,7 @@ void write_file(const fs::path& p, const StatorHeader& h, const std::string& jso
     std::vector<char> bytes(static_cast<size_t>(file_bytes), 0);
     const size_t n = std::min<size_t>(sizeof(h), bytes.size());
     std::memcpy(bytes.data(), &h, n);
-    if (!json.empty() && json_at + json.size() <= bytes.size()) {
+    if (!json.empty() && json_at <= bytes.size() && json.size() <= bytes.size() - json_at) {
         std::memcpy(bytes.data() + json_at, json.data(), json.size());
     }
     std::ofstream out(p, std::ios::binary);
@@ -375,6 +375,131 @@ int main() {
         cfg.model_path = (tmp / "missing.stator").string();
         CHECK(!Engine::create(cfg, &eng).ok());
         CHECK(!Engine::create(cfg, nullptr).ok());
+    }
+
+    // ---- Qwen4Backend::create_tokenizer fallback (tiktoken <-> HF tokenizer.json / tokenizer-compat) ----
+    {
+        const ModelBackend* qbe = ModelRegistry::find(ModelFamily::Qwen4);
+        CHECK(qbe != nullptr);
+        if (qbe != nullptr) {
+            BundleInfo qinfo{};
+            qinfo.family = ModelFamily::Qwen4;
+            qinfo.format_version = kFormatVersionV2;
+            qinfo.json_meta =
+                R"({"family":"qwen4","family_config_version":1,"dims":{)"
+                R"("hidden_size":128,"vocab_size":532,"num_hidden_layers":1,"layer_types":["full_attention"],)"
+                R"("hc_count":4,"hc_lowrank":16,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":256,)"
+                R"("linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,)"
+                R"("num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":128,"shared_expert_intermediate_size":128,)"
+                R"("indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":8,"indexer_compress_ratio":4,"indexer_kv_heads":1,)"
+                R"("rms_norm_eps":1e-6,"output_gate_type":"sigmoid",)"
+                R"("rope_parameters":{"partial_rotary_factor":0.25,"rope_theta":10000000,"mrope_section":[11,11,10]},)"
+                R"("eos_token_id":256,"bos_token_id":256}})";
+
+            const fs::path tk_dir = tmp / "qwen4_tk_only";
+            const fs::path hf_root = tmp / "qwen4_hf_root";
+            const fs::path hf_compat = tmp / "qwen4_hf_compat";
+            const fs::path hf_subdir = hf_compat / "tokenizer-compat";
+            const fs::path empty_dir = tmp / "qwen4_tok_empty";
+            const fs::path bad_hf = tmp / "qwen4_tok_bad_hf";
+            for (const fs::path& d : {tk_dir, hf_root, hf_subdir, empty_dir, bad_hf}) fs::create_directories(d);
+
+            // Base64 table for 256 byte tokens + <|endoftext|> / <|im_end|>
+            const char* b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            auto b64_byte = [&](int v) {
+                const uint32_t b0 = static_cast<uint8_t>(v);
+                std::string s(4, '=');
+                s[0] = b64[(b0 >> 2) & 0x3Fu];
+                s[1] = b64[((b0 & 0x3u) << 4)];
+                return s;
+            };
+            {
+                std::ofstream f(tk_dir / "tiktoken.model");
+                for (int i = 0; i < 256; ++i) f << b64_byte(i) << ' ' << i << '\n';
+                write_text(tk_dir / "tokenizer_config.json",
+                           R"({"added_tokens_decoder":{)"
+                           R"("256":{"content":"<|endoftext|>","special":true},)"
+                           R"("257":{"content":"<|im_start|>","special":true},)"
+                           R"("258":{"content":"<|im_end|>","special":true},)"
+                           R"("259":{"content":"<think>","special":true},)"
+                           R"("260":{"content":"</think>","special":true},)"
+                           R"("261":{"content":"<tool_call>","special":true},)"
+                           R"("262":{"content":"</tool_call>","special":true}}})");
+            }
+            auto write_min_hf = [&](const fs::path& dir) {
+                // GPT-2 bytes_to_unicode printable ASCII 33..126 -> themselves; encode just printable + minimal rest
+                std::string vocab = "{";
+                int cs = 256;
+                for (int b = 0; b < 256; ++b) {
+                    const bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+                    const int cp = direct ? b : cs++;
+                    std::string u8;
+                    if (cp < 0x80) {
+                        if (cp == '"' || cp == '\\') u8.push_back('\\');
+                        u8.push_back(static_cast<char>(cp));
+                    } else {
+                        u8.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                        u8.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    }
+                    if (b > 0) vocab += ",";
+                    vocab += "\"" + u8 + "\":" + std::to_string(b);
+                }
+                vocab += "}";
+                write_text(dir / "tokenizer.json",
+                           R"({"model":{"type":"BPE","vocab":)" + vocab +
+                               R"(,"merges":[]},"added_tokens":[)"
+                               R"({"id":256,"content":"<|endoftext|>","special":true},)"
+                               R"({"id":257,"content":"<|im_start|>","special":true},)"
+                               R"({"id":258,"content":"<|im_end|>","special":true},)"
+                               R"({"id":259,"content":"<think>","special":true},)"
+                               R"({"id":260,"content":"</think>","special":true},)"
+                               R"({"id":261,"content":"<tool_call>","special":true},)"
+                               R"({"id":262,"content":"</tool_call>","special":true}]})");
+                write_text(dir / "tokenizer_config.json",
+                           R"({"added_tokens_decoder":{)"
+                           R"("256":{"content":"<|endoftext|>","special":true},)"
+                           R"("257":{"content":"<|im_start|>","special":true},)"
+                           R"("258":{"content":"<|im_end|>","special":true},)"
+                           R"("259":{"content":"<think>","special":true},)"
+                           R"("260":{"content":"</think>","special":true},)"
+                           R"("261":{"content":"<tool_call>","special":true},)"
+                           R"("262":{"content":"</tool_call>","special":true}}})");
+            };
+            write_min_hf(hf_root);
+            write_min_hf(hf_subdir);
+            write_text(bad_hf / "tokenizer.json", "{not valid json");
+
+            uint64_t rng = 0x51A705ULL;
+            auto next_u64 = [&]() {
+                rng += 0x9E3779B97F4A7C15ULL;
+                uint64_t z = rng;
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                return z ^ (z >> 31);
+            };
+            for (int trial = 0; trial < 24; ++trial) {
+                qinfo.tokenizer_kind = (next_u64() & 1u) ? TokenizerKind::Qwen4Tiktoken
+                                                         : TokenizerKind::Qwen4HfTokenizerJson;
+                std::unique_ptr<Tokenizer> tok;
+                const uint32_t kind_pick = static_cast<uint32_t>(next_u64() % 5u);
+                if (kind_pick == 0) {
+                    CHECK(qbe->create_tokenizer(tk_dir.string(), qinfo, &tok).ok() && tok != nullptr);
+                    if (tok) CHECK(tok->kind() == TokenizerKind::Qwen4Tiktoken);
+                } else if (kind_pick == 1) {
+                    CHECK(qbe->create_tokenizer(hf_root.string(), qinfo, &tok).ok() && tok != nullptr);
+                    if (tok) CHECK(tok->kind() == TokenizerKind::Qwen4HfTokenizerJson);
+                } else if (kind_pick == 2) {
+                    CHECK(qbe->create_tokenizer(hf_compat.string(), qinfo, &tok).ok() && tok != nullptr);
+                    if (tok) CHECK(tok->kind() == TokenizerKind::Qwen4HfTokenizerJson);
+                } else if (kind_pick == 3) {
+                    const Status es = qbe->create_tokenizer(empty_dir.string(), qinfo, &tok);
+                    CHECK(!es.ok() && es.code == ErrorCode::IoError && tok == nullptr);
+                } else {
+                    const Status bs = qbe->create_tokenizer(bad_hf.string(), qinfo, &tok);
+                    CHECK(!bs.ok() && bs.code == ErrorCode::FormatError && tok == nullptr);
+                }
+            }
+        }
     }
 
     fs::remove_all(tmp, ec);

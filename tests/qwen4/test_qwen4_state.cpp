@@ -139,8 +139,8 @@ Qwen4Config tiny_cfg() { return make_cfg(4, 4, 128, 2, 4, true); }
 Qwen4Config cfg_35b() { return make_cfg(40, 4, 2048, 16, 32, true); }
 
 // ---------------------------------------------------------------------------------------------------------
-// Fake host-backed KV pool: planes laid out as documented in cache/kv_pool_views.hpp
-//   K/V [num_pages, Hk, page_tokens, Dh] BF16, index keys [num_pages, page_tokens / 4, 128] BF16.
+// Fake host-backed KV pool: physical planes match `qw4_kv_addr` in `qw4_qsa_attn_exact.cu`:
+//   K/V [num_pages, page_tokens, Hk, Dh] BF16, index keys [num_pages, page_tokens / 4, 128] BF16.
 // ---------------------------------------------------------------------------------------------------------
 struct FakePool {
     uint32_t layers = 0, pages = 0, pt = 0, hk = 0, dh = 0;
@@ -290,15 +290,14 @@ void roundtrip_case(uint64_t seed, const Qwen4Config& c, uint32_t pt, bool mtp, 
         const uint64_t groups = prompt_len / kQsaRatio;
         const BufferView keys = a.st->qsa_keys[f].slice(0, groups * kQsaDim * 2u);
         if (groups > 0) fill_random(keys, &rng);
-        // Partial page of the pool holds the freshest KV rows of this prompt.
+        // Partial page of the pool holds the freshest KV rows `[0, rows)` in `[page, slot, Hk, Dh]` order.
         if (prompt_len % pt != 0 || n_pages > 0) {
             const uint32_t last = n_pages - 1u;
             const uint64_t rows = prompt_len - last * pt;
+            const uint64_t row_bytes = uint64_t(c.num_kv_heads) * c.head_dim * 2u;
             for (std::vector<uint8_t>* plane : {&a.pool.k[f], &a.pool.v[f]}) {
-                for (uint32_t h = 0; h < c.num_kv_heads; ++h) {
-                    const uint64_t off = uint64_t(ids[last]) * a.pool.page_bytes() + uint64_t(h) * pt * c.head_dim * 2u;
-                    for (uint64_t i = 0; i < rows * c.head_dim * 2u; ++i) (*plane)[off + i] = static_cast<uint8_t>(rng.next() >> 20);
-                }
+                const uint64_t off = uint64_t(ids[last]) * a.pool.page_bytes();
+                for (uint64_t i = 0; i < rows * row_bytes; ++i) (*plane)[off + i] = static_cast<uint8_t>(rng.next() >> 20);
             }
         }
     }
@@ -335,16 +334,16 @@ void roundtrip_case(uint64_t seed, const Qwen4Config& c, uint32_t pt, bool mtp, 
         const uint64_t rows = prompt_len - last * pt;
         const uint64_t base_pages = prompt_len / pt;
         if (rows < pt && base_pages < n_pages) {
-            // Partial page: per-head [0, rows) rows restored; the rest of the page stays zero.
-            for (uint32_t h = 0; h < c.num_kv_heads; ++h) {
-                const uint64_t off = uint64_t(ids[last]) * a.pool.page_bytes() + uint64_t(h) * pt * c.head_dim * 2u;
-                const uint64_t run = rows * c.head_dim * 2u;
-                CHECK(std::memcmp(&a.pool.k[f][off], &b.pool.k[f][off], static_cast<size_t>(run)) == 0);
-                CHECK(std::memcmp(&a.pool.v[f][off], &b.pool.v[f][off], static_cast<size_t>(run)) == 0);
-                bool tail_zero = true;
-                for (uint64_t i = run; i < uint64_t(pt) * c.head_dim * 2u; ++i) tail_zero = tail_zero && b.pool.k[f][off + i] == 0;
-                CHECK(tail_zero);
+            // Partial page: contiguous [0, rows) x [Hk, Dh] rows restored; trailing slots [rows, pt) stay zero.
+            const uint64_t off = uint64_t(ids[last]) * a.pool.page_bytes();
+            const uint64_t run = rows * uint64_t(c.num_kv_heads) * c.head_dim * 2u;
+            CHECK(std::memcmp(&a.pool.k[f][off], &b.pool.k[f][off], static_cast<size_t>(run)) == 0);
+            CHECK(std::memcmp(&a.pool.v[f][off], &b.pool.v[f][off], static_cast<size_t>(run)) == 0);
+            bool tail_zero = true;
+            for (uint64_t i = run; i < a.pool.page_bytes(); ++i) {
+                tail_zero = tail_zero && b.pool.k[f][off + i] == 0 && b.pool.v[f][off + i] == 0;
             }
+            CHECK(tail_zero);
         }
     }
 }
@@ -364,6 +363,65 @@ void test_roundtrip() {
         const uint32_t pt = pts[sweep.below(3)];
         const uint32_t n = 64u * (1u + sweep.below(12));
         roundtrip_case(100 + i, i % 2 ? tiny : make_cfg(8, 4, 128, 2, 4, i % 3 != 0), pt, (i % 4) < 2, n);
+    }
+    // Property test: elements written via exact `qw4_kv_addr` addressing ((page * pt + slot) * Hk + kvh) * Dh + d
+    // round-trip bit-identically through `capture_io` -> `restore_io` and keep trailing page slots zeroed.
+    Rng prop_rng(0xC0DEC45EULL);
+    for (int trial = 0; trial < 24; ++trial) {
+        const uint32_t pt = 64u << prop_rng.below(3);
+        const uint32_t hk = 1u + prop_rng.below(4);
+        const Qwen4Config rc = make_cfg(4, 4, 128, hk, hk * 2u, (trial & 1) != 0);
+        const uint32_t plen = 64u * (1u + prop_rng.below(10));
+        const uint32_t n_pages = (plen + pt - 1u) / pt;
+        const bool mtp = (trial & 2) != 0;
+        Rig a(rc, pt, mtp, 1024), b(rc, pt, mtp, 1024);
+        const auto ids = page_ids(n_pages, &prop_rng);
+        a.slot.full_page_ids = ids;
+        b.slot.full_page_ids = ids;
+        a.slot.seq_len = plen;
+        const uint32_t base = (plen / pt) * pt;
+        const uint32_t kvl = a.st->num_kv_layers;
+        for (uint32_t f = 0; f < kvl; ++f) {
+            for (uint32_t pos = base; pos < plen; ++pos) {
+                const uint64_t page = static_cast<uint64_t>(ids[pos / pt]);
+                const uint64_t slot = pos % pt;
+                for (uint32_t kvh = 0; kvh < rc.num_kv_heads; ++kvh) {
+                    const uint64_t elem_off = ((page * pt + slot) * rc.num_kv_heads + kvh) * rc.head_dim;
+                    for (uint32_t d = 0; d < rc.head_dim; ++d) {
+                        const uint16_t kv = static_cast<uint16_t>(prop_rng.next() & 0xFFFFu);
+                        const uint16_t vv = static_cast<uint16_t>(prop_rng.next() & 0xFFFFu);
+                        std::memcpy(&a.pool.k[f][(elem_off + d) * 2u], &kv, 2);
+                        std::memcpy(&a.pool.v[f][(elem_off + d) * 2u], &vv, 2);
+                    }
+                }
+            }
+        }
+        const StateIO host_io = make_host_io();
+        CHECK_OK(a.codec.mirror_qsa_keys_to_pool(host_io, a.slot, plen));
+        b.pool.idx = a.pool.idx;
+        RecurrentStateSnapshot snap;
+        CHECK_OK(a.codec.capture_io(host_io, a.slot, plen, &snap));
+        CHECK_OK(b.codec.restore_io(host_io, b.slot, snap, plen));
+        for (uint32_t f = 0; f < kvl; ++f) {
+            for (uint32_t pos = base; pos < plen; ++pos) {
+                const uint64_t page = static_cast<uint64_t>(ids[pos / pt]);
+                const uint64_t slot = pos % pt;
+                for (uint32_t kvh = 0; kvh < rc.num_kv_heads; ++kvh) {
+                    const uint64_t byte_off = (((page * pt + slot) * rc.num_kv_heads + kvh) * rc.head_dim) * 2u;
+                    const uint64_t row_bytes = uint64_t(rc.head_dim) * 2u;
+                    CHECK(std::memcmp(&a.pool.k[f][byte_off], &b.pool.k[f][byte_off], row_bytes) == 0);
+                    CHECK(std::memcmp(&a.pool.v[f][byte_off], &b.pool.v[f][byte_off], row_bytes) == 0);
+                }
+            }
+            if (plen % pt != 0) {
+                const uint32_t tail_page = static_cast<uint32_t>(ids[base / pt]);
+                const uint64_t run = uint64_t(plen - base) * rc.num_kv_heads * rc.head_dim * 2u;
+                const uint64_t poff = uint64_t(tail_page) * a.pool.page_bytes();
+                for (uint64_t i = run; i < a.pool.page_bytes(); ++i) {
+                    CHECK(b.pool.k[f][poff + i] == 0 && b.pool.v[f][poff + i] == 0);
+                }
+            }
+        }
     }
 }
 

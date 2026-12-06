@@ -1325,6 +1325,175 @@ void prop_qsa() {
         check(bad == 0, "qsa_tail_commit[pos0=%u]: tail[p %% 4] = raw k of the accepted rows, accepted = 1..8 (%zu bad)",
               pos0, bad);
     }
+    {
+        // End-to-end sparse QSA oracle property test for small-budget configs (budget_groups in {1,2,4,8}, cg in
+        // 1..64), including exact score ties to verify deterministic `(score desc, g asc)` tie-breaking + visible
+        // set attention parity against an FP64 host oracle.
+        size_t qsa_bad = 0;
+        for (int trial = 0; trial < 8; ++trial) {
+            const uint32_t budgets[4] = {1u, 2u, 4u, 8u};
+            const uint32_t budget     = budgets[trial % 4];
+            const uint32_t R          = 1u + g_rng.below(kR);
+            const uint32_t pos0       = g_rng.below(200u);
+            const uint32_t total_t    = pos0 + R;
+            const uint32_t ng         = total_t / QW4_QSA_RATIO;
+            const uint32_t nh = 4u, H = 4u, hk = 2u, hd = 64u, pt = 16u;
+            const uint32_t np = (total_t + pt - 1u) / pt;
+
+            // Compressed keys via qsa_compress
+            const std::vector<uint16_t> kr_h = rbf16(size_t(total_t) * QW4_QSA_DIM, -1.0f, 1.0f);
+            const std::vector<uint16_t> wn_h = rbf16(QW4_QSA_DIM, -0.2f, 0.2f);
+            const Buf                   tail = make_buf(uint64_t(QW4_QSA_RATIO) * QW4_QSA_DIM * 2u);
+            const Buf                   pool = make_buf(uint64_t(std::max(ng, 1u)) * QW4_QSA_DIM * 2u);
+            const Buf                   kr   = buf_from(kr_h);
+            const Buf                   wn   = buf_from(wn_h);
+            const Buf                   inv  = buf_from(rope_inv_freq());
+
+            // Inject quantized queries to exercise exact ties in qsa_score -> qsa_topk
+            std::vector<uint16_t> qi_h(size_t(R) * nh * QW4_QSA_DIM);
+            for (uint16_t& x : qi_h) {
+                x = f2bf(float(int(g_rng.below(5u)) - 2) * 0.5f);
+            }
+            const Buf qi  = buf_from(qi_h);
+            const Buf sc  = make_buf(uint64_t(R) * std::max(ng, 1u) * 4u);
+            const Buf sel = make_buf(uint64_t(R) * budget * 4u);
+            const Buf cnt = make_buf(uint64_t(R) * 4u);
+
+            std::vector<int32_t> ptab(np);
+            for (uint32_t i = 0; i < np; ++i) ptab[i] = int32_t(i);
+            for (uint32_t i = np - 1u; i > 0u; --i) std::swap(ptab[i], ptab[g_rng.below(i + 1u)]);
+
+            const std::vector<uint16_t> kk_h   = rbf16(size_t(total_t) * hk * hd, -1.0f, 1.0f);
+            const std::vector<uint16_t> vv_h   = rbf16(size_t(total_t) * hk * hd, -1.0f, 1.0f);
+            const std::vector<uint16_t> q_h    = rbf16(size_t(R) * H * hd, -1.0f, 1.0f);
+            const std::vector<uint16_t> gate_h = rbf16(size_t(R) * H * hd, -1.5f, 1.5f);
+            const Buf kp   = make_buf(uint64_t(np) * pt * hk * hd * 2u);
+            const Buf vp   = make_buf(uint64_t(np) * pt * hk * hd * 2u);
+            const Buf kk   = buf_from(kk_h);
+            const Buf vv   = buf_from(vv_h);
+            const Buf pg   = buf_from(ptab);
+            const Buf qb   = buf_from(q_h);
+            const Buf gb   = buf_from(gate_h);
+            const Buf odec = make_buf(uint64_t(R) * H * hd * 2u);
+            const Buf oref = make_buf(uint64_t(R) * H * hd * 2u);
+
+            if (!run_ok("prop_qsa_small_budget", [&](CudaStream& cs) {
+                    if (ng > 0u) {
+                        QsaCompressArgs ca{};
+                        ca.k_rows   = kr.view();
+                        ca.tail     = tail.view();
+                        ca.w_norm   = wn.view();
+                        ca.inv_freq = inv.view();
+                        ca.pool     = pool.view();
+                        ca.pos0     = 0u;
+                        ca.rows     = total_t;
+                        PROP_TRY(K().qsa_compress(cs, ca));
+
+                        QsaScoreArgs sa{};
+                        sa.q      = qi.view();
+                        sa.pool   = pool.view();
+                        sa.scores = sc.view();
+                        sa.rows   = R;
+                        sa.pos0   = pos0;
+                        sa.n_heads = nh;
+                        sa.score_stride = ng;
+                        PROP_TRY(K().qsa_score(cs, sa));
+                    }
+                    QsaTopkArgs ta{};
+                    ta.scores        = sc.view();
+                    ta.sel           = sel.view();
+                    ta.sel_count     = cnt.view();
+                    ta.rows          = R;
+                    ta.pos0          = pos0;
+                    ta.budget_groups = budget;
+                    ta.score_stride  = std::max(ng, 1u);
+                    ta.sel_stride    = budget;
+                    PROP_TRY(K().qsa_topk(cs, ta));
+
+                    KvAppendArgs ka{};
+                    ka.k = kk.view(); ka.v = vv.view(); ka.page_table = pg.view();
+                    ka.k_pool = kp.view(); ka.v_pool = vp.view();
+                    ka.rows = total_t; ka.pos0 = 0u; ka.hk = hk; ka.head_dim = hd; ka.page_tokens = pt;
+                    PROP_TRY(K().kv_append(cs, ka));
+
+                    AttnArgs aa{};
+                    aa.q = qb.view(); aa.gate = gb.view(); aa.k_pool = kp.view(); aa.v_pool = vp.view();
+                    aa.page_table = pg.view(); aa.sel = sel.view(); aa.sel_count = cnt.view();
+                    aa.out = odec.view(); aa.rows = R; aa.pos0 = pos0; aa.heads = H; aa.hk = hk;
+                    aa.head_dim = hd; aa.page_tokens = pt; aa.sparse = true; aa.sel_stride = budget;
+                    PROP_TRY(K().attn_decode(cs, aa));
+                    aa.out = oref.view();
+                    return K().attn_ref(cs, aa);
+                })) {
+                return;
+            }
+
+            // Host oracle: verify (score desc, g asc) top-k selection and sparse attention against FP64
+            const double scale = 1.0 / std::sqrt(double(hd));
+            for (uint32_t r = 0; r < R; ++r) {
+                const uint32_t t   = pos0 + r;
+                const uint32_t cgr = (t + 1u) / QW4_QSA_RATIO;
+                const uint32_t want_cnt = std::min(budget, cgr);
+                if (cnt.as<uint32_t>()[r] != want_cnt) {
+                    ++qsa_bad;
+                    continue;
+                }
+                std::vector<std::pair<float, uint32_t>> cand;
+                for (uint32_t g = 0; g < cgr; ++g) {
+                    cand.emplace_back(sc.as<float>()[size_t(r) * ng + g], g);
+                }
+                std::stable_sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+                    const uint32_t ka = (fbits(a.first) & 0x80000000u) ? ~fbits(a.first) : (fbits(a.first) ^ 0x80000000u);
+                    const uint32_t kb = (fbits(b.first) & 0x80000000u) ? ~fbits(b.first) : (fbits(b.first) ^ 0x80000000u);
+                    return ka != kb ? ka > kb : a.second < b.second;
+                });
+                std::vector<uint32_t> want_g;
+                for (uint32_t i = 0; i < want_cnt; ++i) want_g.push_back(cand[i].second);
+                std::sort(want_g.begin(), want_g.end());
+                std::vector<uint32_t> vis;
+                for (uint32_t i = 0; i < want_cnt; ++i) {
+                    const int32_t got_g = sel.as<int32_t>()[size_t(r) * budget + i];
+                    if (got_g != int32_t(want_g[i])) ++qsa_bad;
+                    for (uint32_t o = 0; o < QW4_QSA_RATIO; ++o) vis.push_back(want_g[i] * QW4_QSA_RATIO + o);
+                }
+                for (uint32_t p = cgr * QW4_QSA_RATIO; p <= t; ++p) vis.push_back(p);
+
+                const uint32_t grp = H / hk;
+                for (uint32_t h = 0; h < H; ++h) {
+                    const uint32_t kvh = h / grp;
+                    std::vector<double> scores(vis.size());
+                    double maxs = -std::numeric_limits<double>::infinity();
+                    for (size_t vi = 0; vi < vis.size(); ++vi) {
+                        const uint32_t pos = vis[vi];
+                        double dot = 0.0;
+                        for (uint32_t d = 0; d < hd; ++d) {
+                            const double qv = bf2f(q_h[(size_t(r) * H + h) * hd + d]);
+                            const double kv = bf2f(kk_h[(size_t(pos) * hk + kvh) * hd + d]);
+                            dot += qv * kv;
+                        }
+                        scores[vi] = dot * scale;
+                        maxs = std::max(maxs, scores[vi]);
+                    }
+                    double sumw = 0.0;
+                    for (double s : scores) sumw += std::exp(s - maxs);
+                    for (uint32_t d = 0; d < hd; ++d) {
+                        double acc = 0.0;
+                        for (size_t vi = 0; vi < vis.size(); ++vi) {
+                            const double w = std::exp(scores[vi] - maxs) / sumw;
+                            acc += w * double(bf2f(vv_h[(size_t(vis[vi]) * hk + kvh) * hd + d]));
+                        }
+                        const double gv = 1.0 / (1.0 + std::exp(-double(bf2f(gate_h[(size_t(r) * H + h) * hd + d]))));
+                        const double want = acc * gv;
+                        const size_t oi = (size_t(r) * H + h) * hd + d;
+                        const double gd = bf2f(odec.as<uint16_t>()[oi]);
+                        const double gr = bf2f(oref.as<uint16_t>()[oi]);
+                        if (std::fabs(gd - want) > 2e-2 || std::fabs(gr - want) > 2e-2) ++qsa_bad;
+                    }
+                }
+            }
+        }
+        check(qsa_bad == 0, "qsa small-budget sparse (score desc, g asc) + FP64 oracle parity (%zu bad)", qsa_bad);
+    }
 }
 
 void prop_attn() {

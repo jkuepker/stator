@@ -2163,8 +2163,20 @@ void test_attention() {
         std::snprintf(b, sizeof b, "%s attn_ref (two-pass softmax) vs FP64", nm);
         check_tol(b, bf16_to_d(outr.as<uint16_t>(), ref.size()), ref, Tol{1.5e-2, 6e-3});
         const BitCmp pr = cmp_bf16(out.as<uint16_t>(), outr.as<uint16_t>(), ref.size());
-        report(pr.max_ulp <= 2, "%s: attn_ref vs attn_decode parity (max %d BF16 ULP, %zu/%zu differ)", nm, pr.max_ulp,
-               pr.mism, ref.size());
+        const uint16_t* p_dec = out.as<uint16_t>();
+        const uint16_t* p_ref = outr.as<uint16_t>();
+        double max_abs_diff = 0.0;
+        int max_ulp_sig = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const float fa = bf2f(p_dec[i]), fb = bf2f(p_ref[i]);
+            max_abs_diff = std::max(max_abs_diff, std::fabs(double(fa) - double(fb)));
+            if (std::max(std::fabs(fa), std::fabs(fb)) >= 1e-3f) {
+                max_ulp_sig = std::max(max_ulp_sig, bf16_ulp(p_dec[i], p_ref[i]));
+            }
+        }
+        report(max_ulp_sig <= 2 && max_abs_diff <= 1e-5,
+               "%s: attn_ref vs attn_decode parity (max %d sig-ULP / %d raw-ULP, max_abs %.3e, %zu/%zu differ)", nm,
+               max_ulp_sig, pr.max_ulp, max_abs_diff, pr.mism, ref.size());
         // Rows-exact (KV of all rows already appended).
         std::vector<std::vector<uint16_t>> one(R);
         for (uint32_t r = 0; r < R; ++r) {

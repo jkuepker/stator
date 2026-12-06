@@ -40,8 +40,9 @@ namespace stator::qwen4 {
 struct DebugForwardOptions {
     bool     use_prefix_cache = false; // lookup_and_restore before the prompt + capture at floor64(P)
     bool     all_logits       = false; // logits of every evaluated prompt row (else only the last prompt row)
-    bool     collect_layers   = false; // per-layer X (after the MoE HcWrite) + final mixer output for prompt rows
-    uint32_t greedy_tokens    = 0;     // greedy R = 1 decode steps after the prompt (logits of each recorded)
+    bool     collect_layers    = false; // per-layer X (after the MoE HcWrite) + final mixer output for prompt rows
+    bool     collect_decisions = false; // discrete QSA selections & MoE route ids for prompt rows
+    uint32_t greedy_tokens     = 0;     // greedy R = 1 decode steps after the prompt (logits of each recorded)
     uint32_t verify_rows      = 0;     // after the prompt + greedy tokens: R-row strict verify pass over the next
                                        // `verify_rows` greedy tokens (G0: row t must equal the R = 1 decode at pos0 + t)
 };
@@ -54,6 +55,9 @@ struct DebugForwardResult {
     std::vector<float>    logits;            // [rows, V] F32 (all_logits) or [1, V] (last prompt row)
     std::vector<std::vector<uint16_t>> layer_x; // [L][rows * hc * D] BF16 (collect_layers)
     std::vector<uint16_t> final_h;           // [rows, D] BF16 (collect_layers)
+    std::vector<std::vector<uint32_t>> qsa_count;  // [num_full][rows] UINT32_MAX when dense (collect_decisions)
+    std::vector<std::vector<int32_t>>  qsa_sel;    // [num_full][rows * budget_groups] (collect_decisions)
+    std::vector<std::vector<int32_t>>  router_ids; // [num_layers][rows * top_k] (collect_decisions)
     std::vector<int32_t>  gen_tokens;        // first token = argmax of the last prompt row, then greedy steps
     std::vector<float>    gen_logits;        // [greedy_tokens, V] logits of each decode step
     // verify_rows > 0: R-row strict verify pass over `verify_ids`; `verify_logits` is [R, V] F32 and

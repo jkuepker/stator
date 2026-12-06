@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Render a restrained, modern editorial benchmark chart for stator's README.md.
+
+Usage:
+    python3 scripts/render_readme_chart.py --input docs/assets/bench_stats.json --output docs/assets/stator-bench.png
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont
+
+
+def load_font(size: int, bold: bool = False, mono: bool = False):
+    candidates = (
+        ["/System/Library/Fonts/Menlo.ttc"]
+        if mono
+        else [
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/SFCompact.ttf",
+            "/System/Library/Fonts/HelveticaNeue.ttc",
+        ]
+    )
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                idx = 1 if (bold and path.endswith(".ttc")) else 0
+                return ImageFont.truetype(path, size=size, index=idx)
+            except Exception:
+                try:
+                    return ImageFont.truetype(path, size=size)
+                except Exception:
+                    pass
+    return ImageFont.load_default()
+
+
+def draw_rounded_rect(draw: ImageDraw.ImageDraw, xy, radius: int, fill=None, outline=None, width: int = 1):
+    draw.rounded_rectangle(xy, radius=radius, fill=fill, outline=outline, width=width)
+
+
+def render_chart(data: dict, out_path: Path):
+    S = 2  # 2x supersampling
+    W, H = 1280 * S, 700 * S
+
+    # Modern understated editorial dark-slate palette (no neon glows)
+    BG = "#0F141B"
+    CARD = "#151C25"
+    BORDER = "#242F3D"
+    TEXT = "#E6EDF5"
+    MUTED = "#8B98A9"
+    SUBTLE = "#2B3748"
+
+    PHASE_COLORS = [
+        "#64748B",  # v0.1.0 slate
+        "#38BDF8",  # v0.2.0 sky
+        "#2DD4BF",  # v0.3.0 teal
+        "#818CF8",  # extra indigo
+    ]
+
+    img = Image.new("RGB", (W, H), BG)
+    d = ImageDraw.Draw(img)
+
+    f_title = load_font(28 * S, bold=True)
+    f_sub = load_font(14 * S)
+    f_badge = load_font(12 * S, mono=True)
+    f_card_lbl = load_font(11 * S, mono=True)
+    f_kpi = load_font(30 * S, bold=True)
+    f_kpi_sub = load_font(12 * S)
+    f_sec = load_font(16 * S, bold=True)
+    f_lbl = load_font(13 * S)
+    f_val = load_font(13 * S, mono=True)
+
+    pad = 40 * S
+
+    # Header pill + title
+    hw_badge = data.get("hardware", "NVIDIA DGX SPARK (GB10 / SM121) · 121 GB UNIFIED LPDDR5X · CUDA 13.0")
+    draw_rounded_rect(d, [pad, 28 * S, pad + 560 * S, 54 * S], 13 * S, fill="#19222E", outline=BORDER, width=S)
+    d.text((pad + 14 * S, 34 * S), hw_badge, font=f_badge, fill="#9FB0C3")
+
+    title = data.get("title", "stator")
+    version = data.get("version", "v0.1.0")
+    subtitle = data.get("subtitle", "Qwen4-35B-A3B-FP8 · Pure C++20 + CUDA C++ · localeval verified")
+
+    d.text((pad, 68 * S), f"{title}  ", font=f_title, fill=TEXT)
+    tw = d.textlength(f"{title}  ", font=f_title)
+    d.text((pad + tw, 68 * S), version, font=f_title, fill="#38BDF8")
+    d.text((pad, 106 * S), subtitle, font=f_sub, fill=MUTED)
+
+    meta_right = data.get("meta_right", "0 warnings · pure native runtime")
+    mw = d.textlength(meta_right, font=f_badge)
+    d.text((W - pad - mw, 76 * S), meta_right, font=f_badge, fill=MUTED)
+
+    # Top KPI cards (4 cards)
+    kpis = data.get("kpis", [])[:4]
+    card_y = 144 * S
+    card_h = 104 * S
+    gap = 16 * S
+    card_w = (W - 2 * pad - 3 * gap) // 4
+    accents = ["#38BDF8", "#2DD4BF", "#818CF8", "#A78BFA"]
+
+    for i, k in enumerate(kpis):
+        x0 = pad + i * (card_w + gap)
+        x1 = x0 + card_w
+        draw_rounded_rect(d, [x0, card_y, x1, card_y + card_h], 10 * S, fill=CARD, outline=BORDER, width=S)
+        d.text((x0 + 18 * S, card_y + 16 * S), k["label"].upper(), font=f_card_lbl, fill=MUTED)
+        d.text((x0 + 18 * S, card_y + 38 * S), k["value"], font=f_kpi, fill=accents[i % len(accents)])
+        d.text((x0 + 18 * S, card_y + 78 * S), k.get("note", ""), font=f_kpi_sub, fill=MUTED)
+
+    # Two side-by-side panels: Prefill (left) and Decode (right)
+    panel_y = 272 * S
+    panel_h = 372 * S
+    panel_w = (W - 2 * pad - 20 * S) // 2
+
+    panels = [
+        ("Prefill Throughput (tok/s)", "Cold HTTP Prompt Eval", data.get("prefill_series", [])),
+        ("Decode Throughput (tok/s)", "Streamed Generation", data.get("decode_series", [])),
+    ]
+
+    phases = data.get("phases", [version])
+
+    for p_idx, (p_title, p_sub, series) in enumerate(panels):
+        px0 = pad + p_idx * (panel_w + 20 * S)
+        px1 = px0 + panel_w
+        draw_rounded_rect(d, [px0, panel_y, px1, panel_y + panel_h], 10 * S, fill=CARD, outline=BORDER, width=S)
+        d.text((px0 + 22 * S, panel_y + 20 * S), p_title, font=f_sec, fill=TEXT)
+        sw = d.textlength(p_sub, font=f_badge)
+        d.text((px1 - 22 * S - sw, panel_y + 23 * S), p_sub, font=f_badge, fill=MUTED)
+
+        # Legend for phases
+        lx = px0 + 22 * S
+        ly = panel_y + 52 * S
+        for ph_i, ph_name in enumerate(phases):
+            col = PHASE_COLORS[ph_i % len(PHASE_COLORS)]
+            draw_rounded_rect(d, [lx, ly + 3 * S, lx + 10 * S, ly + 13 * S], 2 * S, fill=col)
+            d.text((lx + 16 * S, ly), ph_name, font=f_badge, fill=MUTED)
+            lx += int(d.textlength(ph_name, font=f_badge)) + 32 * S
+
+        # Find max value for scaling
+        max_val = 1.0
+        for row in series:
+            for v in row.get("values", []):
+                if v is not None and v > max_val:
+                    max_val = float(v)
+        max_val *= 1.15
+
+        chart_top = panel_y + 84 * S
+        chart_bottom = panel_y + panel_h - 24 * S
+        n_rows = max(1, len(series))
+        row_h = (chart_bottom - chart_top) // n_rows
+        label_w = 138 * S
+        val_w = 88 * S
+        bar_x0 = px0 + 22 * S + label_w
+        bar_max_w = panel_w - 44 * S - label_w - val_w
+
+        # Subtle vertical gridlines
+        for frac in (0.25, 0.5, 0.75, 1.0):
+            gx = int(bar_x0 + frac * bar_max_w)
+            d.line([(gx, chart_top), (gx, chart_bottom)], fill="#1E2734", width=S)
+
+        for r_i, row in enumerate(series):
+            ry = chart_top + r_i * row_h
+            d.text((px0 + 22 * S, ry + 6 * S), row["label"], font=f_lbl, fill=TEXT)
+            if row.get("sub"):
+                d.text((px0 + 22 * S, ry + 24 * S), row["sub"], font=f_badge, fill=MUTED)
+
+            vals = row.get("values", [])
+            n_bars = max(1, len(vals))
+            bar_h = min(14 * S, max(7 * S, (row_h - 14 * S) // n_bars - 3 * S))
+            for b_i, val in enumerate(vals):
+                by0 = ry + 6 * S + b_i * (bar_h + 4 * S)
+                by1 = by0 + bar_h
+                # Background track
+                draw_rounded_rect(d, [bar_x0, by0, bar_x0 + bar_max_w, by1], 3 * S, fill="#1B232E")
+                if val is None or val <= 0:
+                    continue
+                bw = max(6 * S, int((float(val) / max_val) * bar_max_w))
+                col = PHASE_COLORS[b_i % len(PHASE_COLORS)]
+                draw_rounded_rect(d, [bar_x0, by0, bar_x0 + bw, by1], 3 * S, fill=col)
+                v_str = f"{val:,.0f}" if val >= 100 else f"{val:.1f}"
+                d.text((bar_x0 + bw + 8 * S, by0 - 1 * S), v_str, font=f_val, fill=TEXT if b_i == len(vals) - 1 else MUTED)
+
+    # Footer
+    footer_l = data.get("footer_left", "Pure C++20 + CUDA SM121 · Zero Python/PyTorch in Hot Path")
+    footer_r = data.get("footer_right", "github.com/stator · DGX Spark GB10")
+    d.text((pad, H - 32 * S), footer_l, font=f_badge, fill=MUTED)
+    fw = d.textlength(footer_r, font=f_badge)
+    d.text((W - pad - fw, H - 32 * S), footer_r, font=f_badge, fill=MUTED)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    final = img.resize((1280, 700), Image.Resampling.LANCZOS)
+    final.save(out_path, format="PNG", optimize=True)
+    print(f"Wrote {out_path} ({out_path.stat().st_size} bytes)")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--input", required=True)
+    ap.add_argument("--output", required=True)
+    args = ap.parse_args()
+    with open(args.input, "r") as f:
+        data = json.load(f)
+    render_chart(data, Path(args.output))
+
+
+if __name__ == "__main__":
+    main()

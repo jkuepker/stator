@@ -133,7 +133,15 @@ public:
         // (synthetic tiny fixtures are not). Unparseable / missing config metadata => canonical (strict).
         Qwen4Config mc;
         const bool canonical = !(parse_qwen4_config(info, &mc).ok() && !mc.is_35b);
-        return load_qwen4_tokenizer(info.tokenizer_kind, tokenizer_dir, out, canonical);
+        Status st = load_qwen4_tokenizer(info.tokenizer_kind, tokenizer_dir, out, canonical);
+        if (!st.ok() && st.code == ErrorCode::IoError) {
+            const TokenizerKind alt = (info.tokenizer_kind == TokenizerKind::Qwen4Tiktoken)
+                                          ? TokenizerKind::Qwen4HfTokenizerJson
+                                          : TokenizerKind::Qwen4Tiktoken;
+            Status st2 = load_qwen4_tokenizer(alt, tokenizer_dir, out, canonical);
+            if (st2.ok() || st2.code != ErrorCode::IoError) return st2;
+        }
+        return st;
     }
 
     Status create_chat_template(const Tokenizer& tok, const BundleInfo& info,
