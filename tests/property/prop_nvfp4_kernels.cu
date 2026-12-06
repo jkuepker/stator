@@ -1,0 +1,1183 @@
+// tests/property/prop_nvfp4_kernels.cu — randomized property suite for the Qwen4 v0.3.0 NVFP4_G16 routed-expert
+// kernels (stator::qwen4::nvfp4): exact IEEE-strict GEMV / MoE and the SM121 expert-grouped MMA fast path.
+//
+// Properties (every GPU output / scratch buffer carries 256-byte 0xA5 canaries before and after the payload):
+//   P0 (pure CPU, always runs) two-level quantisation invariants for random (E, N, K) and weight distributions
+//      (normal, heavy-tailed outliers, all-zero experts, subnormal-scale blocks, alternating signs): no E4M3 NaN /
+//      negative scale codes, 16-byte aligned F32 tensor scales after a zero pad, bind_projection / bind_stacked
+//      zero-copy slicing (+ rejection of a 1-byte-short view), bf16(s_block * q) == double(s_block) * double(q)
+//      losslessly, and |w - w_fp64| <= 1.125 * block_amax / 6 + s_tensor * 2^-9.
+//   P1 G0 rows-exact: every row of an R-row nvfp4_moe_exact (R = 1..8) is BITWISE identical to a 1-row call on that
+//      row (out, hc_x, logits, ids, weights) for random E / top_k / D / I / I_s / hf_bitwise / hc_fuse, including tied
+//      and NaN router logits.
+//   P2 nvfp4_gemv_exact and nvfp4_moe_exact vs the FP64 dequant oracle (w = s_tensor * s_block * q, weights ~ 1/sqrt(K)):
+//      max_abs <= 2e-2.
+//   P3 nvfp4_moe_mma (rows in [8, 160], tile-edge biased; skewed routing included) vs nvfp4_moe_exact_chunked: taken,
+//      rel_l2 <= 4e-3 and max_abs <= 2e-2 on out / hc_x, router logits / ids / weights BITWISE, fused HcWrite BITWISE ==
+//      qw4_hc_write applied to the MMA path's own out.
+//   P4 random disable spellings of STATOR_NO_V03_NVFP4_MMA or rows 1..7 => false, err OK, outputs untouched; row
+//      permutation invariance (BITWISE for nvfp4_moe_exact_chunked, rel_l2 <= 4e-3 for nvfp4_moe_mma).
+//
+// Seed / trials: SplitMix64; `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED, `--trials <u32>` / `--trials=<u32>` /
+// STATOR_PROP_TRIALS. Each property reseeds from (seed, property id), so a failure replays with the printed command.
+// Exit code: 0 = pass, 1 = failure, 77 = no CUDA device (after P0), 2 = usage.
+
+#include "models/qwen4/kernels/qw4_nvfp4_dispatch.hpp"
+#include "models/qwen4/kernels/qw4_prefill_dispatch.hpp"
+#include "models/qwen4/kernels/qwen4_kernels.hpp"
+
+#include "stator/cuda_ctx.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cinttypes>
+#include <cmath>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+using stator::BufferView;
+using stator::CudaBuffer;
+using stator::CudaDevice;
+using stator::CudaStream;
+using stator::Status;
+using namespace stator::qwen4;
+namespace nv = stator::qwen4::nvfp4;
+namespace pf = stator::qwen4::prefill;
+
+namespace {
+
+using NvW = nv::Nvfp4ExpertWeights;
+
+constexpr uint64_t kDefaultSeed   = 0x5EED0F4A7B032026ULL;
+constexpr uint32_t kDefaultTrials = 6;
+constexpr uint32_t kHc            = 4;
+
+// =================================================================================================================
+// Reporting
+// =================================================================================================================
+uint64_t g_seed     = kDefaultSeed;
+uint32_t g_trials   = kDefaultTrials;
+int      g_checks   = 0;
+int      g_failures = 0;
+
+__attribute__((format(printf, 2, 3))) bool check(bool ok, const char* f, ...) {
+    ++g_checks;
+    if (!ok) {
+        ++g_failures;
+    }
+    std::printf("  [%s] ", ok ? "PASS" : "FAIL");
+    va_list ap;
+    va_start(ap, f);
+    std::vprintf(f, ap);
+    va_end(ap);
+    if (!ok) {
+        std::printf("   (reproduce: --seed 0x%016" PRIx64 " --trials %u)", g_seed, g_trials);
+    }
+    std::printf("\n");
+    return ok;
+}
+
+__attribute__((format(printf, 1, 2))) std::string fmt(const char* f, ...) {
+    char    buf[320];
+    va_list ap;
+    va_start(ap, f);
+    std::vsnprintf(buf, sizeof(buf), f, ap);
+    va_end(ap);
+    return std::string(buf);
+}
+
+void section(const char* title) {
+    std::printf("\n== %s ==\n", title);
+}
+
+void print_summary() {
+    std::printf("\n=== prop_nvfp4_kernels: %d checks, %d failures (seed 0x%016" PRIx64 ", trials %u) ===\n", g_checks,
+                g_failures, g_seed, g_trials);
+}
+
+// =================================================================================================================
+// SplitMix64
+// =================================================================================================================
+struct SplitMix64 {
+    uint64_t s = 0;
+    uint64_t next() {
+        uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+        z          = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z          = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    uint32_t below(uint32_t n) { return n == 0u ? 0u : uint32_t(next() % n); }
+    uint32_t range(uint32_t lo, uint32_t hi) { return lo + below(hi - lo + 1u); } // inclusive
+    float    unif(float lo, float hi) { return lo + (hi - lo) * float(double(next() >> 11) / 9007199254740992.0); }
+    double   normal() {
+        const double u1 = (double(next() >> 11) + 1.0) / 9007199254740993.0;
+        const double u2 = double(next() >> 11) / 9007199254740992.0;
+        return std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+    }
+    template <typename T, size_t N> T pick(const T (&a)[N]) { return a[below(uint32_t(N))]; }
+};
+SplitMix64 g_rng;
+
+// Each property draws from its own stream: replaying (seed, trials) reproduces it independently of the others.
+void begin_property(uint32_t id) {
+    g_rng.s = g_seed ^ (0xD1B54A32D192ED03ULL * (uint64_t(id) + 1u));
+}
+
+bool parse_u64(const char* s, uint64_t* out) {
+    if (s == nullptr || *s == '\0') {
+        return false;
+    }
+    char*                    end = nullptr;
+    const unsigned long long v   = std::strtoull(s, &end, 0);
+    if (end == nullptr || *end != '\0') {
+        return false;
+    }
+    *out = static_cast<uint64_t>(v);
+    return true;
+}
+
+// =================================================================================================================
+// Scalars + NVFP4_G16 codec (CPU)
+// =================================================================================================================
+inline uint32_t f_bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+
+inline float bf2f(uint16_t b) {
+    const uint32_t u = uint32_t(b) << 16;
+    float          f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+inline uint16_t f2bf(float f) {
+    uint32_t u = f_bits(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return uint16_t((u >> 16) | 0x0040u);
+    }
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+
+inline float mul_rn(float a, float b) {
+    return std::fmaf(a, b, -0.0f); // never contracted by the host compiler
+}
+
+std::vector<uint16_t> rand_bf16(size_t n, float lo, float hi) {
+    std::vector<uint16_t> v(n);
+    for (auto& x : v) {
+        x = f2bf(g_rng.unif(lo, hi));
+    }
+    return v;
+}
+
+constexpr float kE2m1Mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+
+inline float e2m1_f(uint32_t c) {
+    const float m = kE2m1Mag[c & 7u];
+    return ((c & 8u) != 0u && (c & 7u) != 0u) ? -m : m;
+}
+
+inline bool e4m3_is_nan(uint32_t v) {
+    return (v & 0x7Fu) == 0x7Fu;
+}
+
+inline float e4m3_f(uint32_t v) {
+    const uint32_t s = (v >> 7) & 1u, e = (v >> 3) & 15u, m = v & 7u;
+    if (e == 15u && m == 7u) {
+        return std::nanf("");
+    }
+    const float mag = (e == 0u) ? float(m) * 0.001953125f : std::ldexp(float(8u + m), int(e) - 10);
+    return s != 0u ? -mag : mag;
+}
+
+uint8_t e4m3_ceil(double v) { // smallest code 0..126 with value >= v
+    if (!(v > 0.0)) {
+        return 0u;
+    }
+    if (v >= 448.0) {
+        return 126u;
+    }
+    uint32_t lo = 1u, hi = 126u;
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi) / 2u;
+        if (double(e4m3_f(mid)) >= v) {
+            hi = mid;
+        } else {
+            lo = mid + 1u;
+        }
+    }
+    return uint8_t(lo);
+}
+
+uint32_t e2m1_nearest(double v) { // magnitude clamped to 6, ties to the even index
+    const double a    = std::min(std::fabs(v), 6.0);
+    uint32_t     best = 0u;
+    double       bd   = a;
+    for (uint32_t i = 1u; i < 8u; ++i) {
+        const double d = std::fabs(a - double(kE2m1Mag[i]));
+        if (d < bd || (d == bd && (i & 1u) == 0u)) {
+            best = i;
+            bd   = d;
+        }
+    }
+    return (v < 0.0 && best != 0u) ? (best | 8u) : best;
+}
+
+struct QProj {
+    uint32_t             E = 0, N = 0, K = 0;
+    std::vector<uint8_t> data; // U8 [E, N, K / 2]
+    std::vector<uint8_t> aux;  // E4M3 [E, N, K / 16] | pad16 | F32 [E]
+
+    const uint8_t* sb_row(uint32_t e, uint32_t n) const { return aux.data() + (uint64_t(e) * N + n) * (K / 16u); }
+    float          st(uint32_t e) const {
+        float f;
+        std::memcpy(&f, aux.data() + NvW::tensor_scale_offset(E, N, K) + 4u * uint64_t(e), 4);
+        return f;
+    }
+    uint32_t code(uint32_t e, uint32_t n, uint32_t k) const {
+        const uint8_t b = data[size_t((uint64_t(e) * N + n) * (K / 2u) + k / 2u)];
+        return (k & 1u) != 0u ? uint32_t(b >> 4) : uint32_t(b & 0xFu);
+    }
+    double w64(uint32_t e, uint32_t n, uint32_t k) const { // FP64 dequant oracle
+        return double(st(e)) * double(e4m3_f(sb_row(e, n)[k / 16u])) * double(e2m1_f(code(e, n, k)));
+    }
+};
+
+QProj alloc_qproj(uint32_t E, uint32_t N, uint32_t K) {
+    QProj q;
+    q.E = E;
+    q.N = N;
+    q.K = K;
+    q.data.assign(size_t(NvW::data_bytes(E, N, K)), 0u);
+    q.aux.assign(size_t(NvW::total_aux_bytes(E, N, K)), 0u);
+    return q;
+}
+
+void set_st(QProj& q, uint32_t e, float v) {
+    std::memcpy(q.aux.data() + NvW::tensor_scale_offset(q.E, q.N, q.K) + 4u * uint64_t(e), &v, 4);
+}
+
+// s_tensor = amax / 2688 (1 if all-zero), s_block = ceil_e4m3(block_amax / (6 s_tensor)), q = nearest E2M1.
+QProj quantize(const std::vector<float>& w, uint32_t E, uint32_t N, uint32_t K) {
+    QProj q = alloc_qproj(E, N, K);
+    for (uint32_t e = 0; e < E; ++e) {
+        const uint64_t base = uint64_t(e) * N * K;
+        double         amax = 0.0;
+        for (uint64_t i = 0; i < uint64_t(N) * K; ++i) {
+            amax = std::max(amax, std::fabs(double(w[size_t(base + i)])));
+        }
+        float st = amax > 0.0 ? float(amax / 2688.0) : 1.0f;
+        if (!(st > 0.0f)) {
+            st = 1.0f;
+        }
+        set_st(q, e, st);
+        for (uint32_t n = 0; n < N; ++n) {
+            for (uint32_t b = 0; b < K / 16u; ++b) {
+                const float* blk  = &w[size_t(base + uint64_t(n) * K + uint64_t(b) * 16u)];
+                double       bmax = 0.0;
+                for (uint32_t j = 0; j < 16u; ++j) {
+                    bmax = std::max(bmax, std::fabs(double(blk[j])));
+                }
+                const uint8_t code                                 = e4m3_ceil(bmax / (double(st) * 6.0));
+                q.aux[size_t((uint64_t(e) * N + n) * (K / 16u) + b)] = code;
+                const double sbv                                   = double(e4m3_f(code));
+                for (uint32_t j = 0; j < 16u; ++j) {
+                    const uint32_t k  = b * 16u + j;
+                    const uint32_t c  = sbv > 0.0 ? e2m1_nearest(double(blk[j]) / (double(st) * sbv)) : 0u;
+                    uint8_t&       by = q.data[size_t((uint64_t(e) * N + n) * (K / 2u) + k / 2u)];
+                    by                = uint8_t(by | ((k & 1u) != 0u ? (c << 4) : c));
+                }
+            }
+        }
+    }
+    return q;
+}
+
+// Random codes (all 16 nibbles), ~1/16 zero / subnormal block scales, tensor scales ~ scale.
+QProj random_qproj(uint32_t E, uint32_t N, uint32_t K, float scale) {
+    QProj q = alloc_qproj(E, N, K);
+    for (auto& b : q.data) {
+        b = uint8_t(g_rng.next());
+    }
+    const uint64_t nsb = NvW::block_scale_bytes(E, N, K);
+    for (uint64_t i = 0; i < nsb; ++i) {
+        q.aux[size_t(i)] = g_rng.below(16u) == 0u ? uint8_t(g_rng.below(8u))
+                                                  : uint8_t(((4u + g_rng.below(4u)) << 3) | g_rng.below(8u));
+    }
+    for (uint32_t e = 0; e < E; ++e) {
+        set_st(q, e, scale * g_rng.unif(0.75f, 1.25f));
+    }
+    return q;
+}
+
+BufferView host_view(void* host, uint64_t dev, uint64_t size) {
+    BufferView v{};
+    v.host_ptr = host;
+    v.dev_addr = dev;
+    v.size     = size;
+    return v;
+}
+
+// =================================================================================================================
+// Tolerance
+// =================================================================================================================
+struct Err {
+    double max_abs   = 0.0;
+    double rel_l2    = 0.0;
+    size_t n         = 0;
+    size_t nonfinite = 0;
+};
+
+template <typename G, typename R> Err measure(size_t n, G got, R ref) {
+    Err    e;
+    double num = 0.0, den = 0.0;
+    e.n = n;
+    for (size_t i = 0; i < n; ++i) {
+        const double g = got(i), r = ref(i);
+        if (!std::isfinite(g)) {
+            ++e.nonfinite;
+            continue;
+        }
+        e.max_abs = std::max(e.max_abs, std::fabs(g - r));
+        num += (g - r) * (g - r);
+        den += r * r;
+    }
+    e.rel_l2 = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    return e;
+}
+
+bool tol(const std::string& what, const Err& e, double max_lim, double rel_lim) { // rel_lim < 0: info only
+    const bool ok = e.n > 0 && e.nonfinite == 0 && e.max_abs <= max_lim && (rel_lim < 0.0 || e.rel_l2 <= rel_lim);
+    return check(ok, "%s: n=%zu max_abs=%.3e (lim %.1e) rel_l2=%.3e (lim %s) nonfinite=%zu", what.c_str(), e.n,
+                 e.max_abs, max_lim, e.rel_l2, rel_lim < 0.0 ? "info" : fmt("%.1e", rel_lim).c_str(), e.nonfinite);
+}
+
+// =================================================================================================================
+// P0: quantisation invariants (pure CPU)
+// =================================================================================================================
+void prop_quant_cpu(uint32_t trials) {
+    section("P0 two-level NVFP4 quantisation invariants (CPU)");
+    begin_property(0);
+    static const char* kDist[] = {"normal", "heavy-tail", "zero-experts", "subnormal-scale", "alt-sign"};
+    for (uint32_t t = 0; t < trials; ++t) {
+        const uint32_t E = g_rng.range(1u, 6u), N = g_rng.range(1u, 40u), K = 16u * g_rng.range(1u, 16u);
+        const uint32_t dist = g_rng.below(5u);
+        std::vector<float> w(size_t(E) * N * K);
+        std::vector<bool>  zero_e(E, false);
+        for (uint32_t e = 0; e < E; ++e) {
+            zero_e[e] = dist == 2u && (e == 0u || g_rng.below(2u) == 0u);
+        }
+        for (size_t i = 0; i < w.size(); ++i) {
+            const uint32_t e = uint32_t(i / (size_t(N) * K)), k = uint32_t(i % K);
+            double         v = g_rng.normal() * 0.5;
+            switch (dist) {
+                case 1: v *= g_rng.below(50u) == 0u ? 100.0 : 1.0; break;          // outliers
+                case 2: v = zero_e[e] ? 0.0 : v; break;                              // all-zero experts
+                case 3: v = (i % 211u == 0u) ? 1e3 : v * 1e-4; break;               // subnormal / zero block scales
+                case 4: v = (k & 1u) != 0u ? -std::fabs(v) : std::fabs(v); break;   // alternating signs
+                default: break;
+            }
+            w[i] = float(v);
+        }
+        const QProj    q   = quantize(w, E, N, K);
+        const uint64_t bs  = NvW::block_scale_bytes(E, N, K), off = NvW::tensor_scale_offset(E, N, K);
+        bool           lay = q.aux.size() == NvW::total_aux_bytes(E, N, K) && (off % 16u) == 0u && off >= bs &&
+                   q.data.size() == NvW::data_bytes(E, N, K);
+        for (uint64_t i = bs; i < off; ++i) {
+            lay = lay && q.aux[size_t(i)] == 0u; // zero pad
+        }
+        bool codes = true, lossless = true, bound = true, zeros = true;
+        for (uint32_t e = 0; e < E; ++e) {
+            const double st = double(q.st(e));
+            if (zero_e[e]) {
+                zeros = zeros && q.st(e) == 1.0f;
+            }
+            for (uint32_t n = 0; n < N; ++n) {
+                for (uint32_t b = 0; b < K / 16u; ++b) {
+                    const uint32_t sc = q.sb_row(e, n)[b];
+                    codes             = codes && !e4m3_is_nan(sc) && sc < 0x80u;
+                    double bmax       = 0.0;
+                    for (uint32_t j = 0; j < 16u; ++j) {
+                        bmax = std::max(bmax, std::fabs(double(w[size_t((uint64_t(e) * N + n) * K + b * 16u + j)])));
+                    }
+                    const double lim = (1.125 * bmax / 6.0 + st / 512.0) * (1.0 + 1e-6);
+                    for (uint32_t j = 0; j < 16u; ++j) {
+                        const uint32_t k  = b * 16u + j;
+                        const uint32_t qc = q.code(e, n, k);
+                        const float    p  = mul_rn(e4m3_f(sc), e2m1_f(qc));
+                        lossless = lossless && double(p) == double(e4m3_f(sc)) * double(e2m1_f(qc)) &&
+                                   f_bits(bf2f(f2bf(p))) == f_bits(p);
+                        bound = bound &&
+                                std::fabs(q.w64(e, n, k) - double(w[size_t((uint64_t(e) * N + n) * K + k)])) <= lim;
+                        if (zero_e[e]) {
+                            zeros = zeros && sc == 0u && qc == 0u;
+                        }
+                    }
+                }
+            }
+        }
+        // bind_projection zero-copy + 1-byte-short rejection; bind_stacked (gate / up [E, I, D], down [E, D, I]).
+        std::vector<uint8_t> data = q.data, aux = q.aux;
+        const BufferView     dv = host_view(data.data(), 0x10000u, data.size()), av = host_view(aux.data(), 0x90000u, aux.size());
+        BufferView           vw{}, vsb{}, vst{};
+        const bool           bound_ok = NvW::bind_projection(dv, av, E, N, K, &vw, &vsb, &vst).ok() &&
+                              vw.dev_addr == dv.dev_addr && vw.size == data.size() && vsb.dev_addr == av.dev_addr &&
+                              vsb.size == bs && vst.dev_addr == av.dev_addr + off && vst.size == 4u * uint64_t(E) &&
+                              vst.host_ptr == aux.data() + off;
+        BufferView o1{}, o2{}, o3{};
+        const bool short_rej = !NvW::bind_projection(host_view(data.data(), 0x10000u, data.size() - 1u), av, E, N, K,
+                                                     &o1, &o2, &o3)
+                                    .ok() &&
+                               !NvW::bind_projection(dv, host_view(aux.data(), 0x90000u, aux.size() - 1u), E, N, K,
+                                                     &o1, &o2, &o3)
+                                    .ok();
+        const uint32_t       I  = 16u * ((N + 15u) / 16u);
+        std::vector<uint8_t> gd(size_t(NvW::data_bytes(E, I, K))), ga(size_t(NvW::total_aux_bytes(E, I, K)));
+        std::vector<uint8_t> dd(size_t(NvW::data_bytes(E, K, I))), da(size_t(NvW::total_aux_bytes(E, K, I)));
+        NvW                  ew{};
+        const auto           V = [](std::vector<uint8_t>& v, uint64_t dev, uint64_t trim) {
+            return host_view(v.data(), dev, v.size() - trim);
+        };
+        const bool stacked = NvW::bind_stacked(V(gd, 0x100000u, 0), V(ga, 0x200000u, 0), V(gd, 0x300000u, 0),
+                                               V(ga, 0x400000u, 0), V(dd, 0x500000u, 0), V(da, 0x600000u, 0), E, K, I,
+                                               &ew)
+                                 .ok() &&
+                             ew.n_experts == E && ew.d_model == K && ew.d_ff == I &&
+                             ew.s_down_tensor.dev_addr == 0x600000u + NvW::tensor_scale_offset(E, K, I) &&
+                             ew.s_up_tensor.dev_addr == 0x400000u + NvW::tensor_scale_offset(E, I, K);
+        const bool stacked_rej = !NvW::bind_stacked(V(gd, 0x100000u, 0), V(ga, 0x200000u, 0), V(gd, 0x300000u, 0),
+                                                    V(ga, 0x400000u, 0), V(dd, 0x500000u, 0), V(da, 0x600000u, 1), E, K,
+                                                    I, &ew)
+                                      .ok();
+        check(lay && codes && lossless && bound && zeros && bound_ok && short_rej && stacked && stacked_rej,
+              "P0[%u] E=%u N=%u K=%u %s: layout=%d codes=%d lossless=%d err-bound=%d zero-experts=%d bind=%d "
+              "short-reject=%d stacked=%d stacked-reject=%d",
+              t, E, N, K, kDist[dist], int(lay), int(codes), int(lossless), int(bound), int(zeros), int(bound_ok),
+              int(short_rej), int(stacked), int(stacked_rej));
+    }
+}
+
+// =================================================================================================================
+// GPU harness
+// =================================================================================================================
+struct Gpu {
+    std::unique_ptr<CudaDevice> dev;
+    std::unique_ptr<CudaStream> stream;
+    Qwen4Kernels                k;
+};
+Gpu* g_gpu = nullptr;
+
+[[noreturn]] void fatal_cuda(const char* what, const char* msg) {
+    ++g_failures;
+    std::printf("  [FAIL] FATAL CUDA error: %s: %s (sticky, aborting; reproduce: --seed 0x%016" PRIx64 " --trials %u)\n",
+                what, msg, g_seed, g_trials);
+    print_summary();
+    std::fflush(stdout);
+    std::exit(1);
+}
+
+constexpr uint64_t kGuard  = 256;
+constexpr uint8_t  kCanary = 0xA5u;
+
+struct Buf {
+    CudaBuffer cb;
+    uint64_t   bytes = 0;
+    uint8_t*   raw() const { return static_cast<uint8_t*>(cb.host_ptr); }
+    template <typename T> T* as() const { return reinterpret_cast<T*>(raw() + kGuard); }
+    BufferView view() const { return cb.view(kGuard, bytes); }
+    BufferView at(uint64_t off, uint64_t len) const { return cb.view(kGuard + off, len); }
+};
+
+Buf make_buf(uint64_t bytes) {
+    Buf            b;
+    const uint64_t payload = std::max<uint64_t>(bytes, 16u);
+    const uint64_t total   = ((payload + 255u) / 256u) * 256u + 2u * kGuard;
+    const Status   st      = g_gpu->dev->alloc_managed(total, 256, &b.cb);
+    if (!st.ok() || b.cb.host_ptr == nullptr) {
+        std::printf("alloc_managed(%" PRIu64 ") failed: %s\n", total, st.message.c_str());
+        std::exit(1);
+    }
+    b.bytes = payload;
+    std::memset(b.raw(), kCanary, size_t(b.cb.size));
+    std::memset(b.raw() + kGuard, 0, size_t(payload));
+    return b;
+}
+
+template <typename T> Buf upload(const std::vector<T>& v) {
+    Buf b = make_buf(v.size() * sizeof(T));
+    if (!v.empty()) {
+        std::memcpy(b.as<uint8_t>(), v.data(), v.size() * sizeof(T));
+    }
+    return b;
+}
+
+void fill(const Buf& b, uint8_t v) {
+    std::memset(b.as<uint8_t>(), v, size_t(b.bytes));
+}
+
+bool guards_ok(const Buf& b) {
+    const uint8_t* p = b.raw();
+    for (uint64_t i = 0; i < kGuard; ++i) {
+        if (p[i] != kCanary) {
+            return false;
+        }
+    }
+    for (uint64_t i = kGuard + b.bytes; i < b.cb.size; ++i) {
+        if (p[i] != kCanary) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool all_bytes(const Buf& b, uint8_t v) {
+    const uint8_t* p = b.as<uint8_t>();
+    for (uint64_t i = 0; i < b.bytes; ++i) {
+        if (p[i] != v) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool same(const Buf& a, const Buf& b, uint64_t n) {
+    return std::memcmp(a.as<uint8_t>(), b.as<uint8_t>(), size_t(n)) == 0;
+}
+
+bool same_host(const void* a, const void* b, size_t n) {
+    return std::memcmp(a, b, n) == 0;
+}
+
+template <typename F> Status run_frame(F&& enc) {
+    CudaStream&       s   = *g_gpu->stream;
+    const Status      est = enc(s);
+    const Status      sst = s.synchronize();
+    const cudaError_t ce  = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        fatal_cuda(cudaGetErrorName(ce), cudaGetErrorString(ce));
+    }
+    if (!sst.ok()) {
+        fatal_cuda("CudaStream::synchronize", sst.message.c_str());
+    }
+    return est;
+}
+
+Qwen4Kernels& K() {
+    return g_gpu->k;
+}
+
+// =================================================================================================================
+// MoE fixtures
+// =================================================================================================================
+enum class Router : uint32_t { Normal = 0, Tied = 1, NaN = 2, Zero = 3 };
+
+const char* router_name(Router r) {
+    switch (r) {
+        case Router::Normal: return "normal";
+        case Router::Tied: return "tied";
+        case Router::NaN: return "nan";
+        case Router::Zero: return "skewed";
+    }
+    return "?";
+}
+
+struct QMoe {
+    uint32_t E = 0, topk = 0, D = 0, I = 0, Is = 0;
+    QProj    g, u, d;
+    Buf      gd, ga, ud, ua, dd, da, router, shg, shu, shd, shs;
+    NvW      ew;
+};
+
+QMoe make_qmoe(uint32_t E, uint32_t topk, uint32_t D, uint32_t I, uint32_t Is, Router mode) {
+    QMoe m;
+    m.E    = E;
+    m.topk = topk;
+    m.D    = D;
+    m.I    = I;
+    m.Is   = Is;
+    m.g    = random_qproj(E, I, D, 0.17f / std::sqrt(float(D)));
+    m.u    = random_qproj(E, I, D, 0.17f / std::sqrt(float(D)));
+    m.d    = random_qproj(E, D, I, 0.17f / std::sqrt(float(I)));
+    std::vector<uint16_t> rt = rand_bf16(size_t(E) * D, -0.1f, 0.1f);
+    switch (mode) {
+        case Router::Normal: break;
+        case Router::Tied: // pairs of identical router rows => tied logits (lowest id wins)
+            for (uint32_t e = 1; e < E; e += 2u) {
+                std::copy(rt.begin() + std::ptrdiff_t(size_t(e - 1u) * D), rt.begin() + std::ptrdiff_t(size_t(e) * D),
+                          rt.begin() + std::ptrdiff_t(size_t(e) * D));
+            }
+            break;
+        case Router::NaN: // up to E/2 experts with a NaN router weight => NaN logits (lose to every finite value)
+            for (uint32_t i = 0, n = std::max(1u, g_rng.range(1u, E / 2u)); i < n; ++i) {
+                rt[size_t(g_rng.below(E)) * D + g_rng.below(D)] = 0x7FC0u;
+            }
+            break;
+        case Router::Zero: std::fill(rt.begin(), rt.end(), uint16_t(0)); break; // every token on experts 0..k-1
+    }
+    m.router = upload(rt);
+    m.gd     = upload(m.g.data);
+    m.ga     = upload(m.g.aux);
+    m.ud     = upload(m.u.data);
+    m.ua     = upload(m.u.aux);
+    m.dd     = upload(m.d.data);
+    m.da     = upload(m.d.aux);
+    m.shg    = upload(rand_bf16(size_t(Is) * D, -0.08f, 0.08f));
+    m.shu    = upload(rand_bf16(size_t(Is) * D, -0.08f, 0.08f));
+    m.shd    = upload(rand_bf16(size_t(D) * Is, -0.08f, 0.08f));
+    m.shs    = upload(rand_bf16(D, -0.1f, 0.1f));
+    const Status st = NvW::bind_stacked(m.gd.view(), m.ga.view(), m.ud.view(), m.ua.view(), m.dd.view(), m.da.view(),
+                                        E, D, I, &m.ew);
+    if (!st.ok()) {
+        check(false, "fixture bind_stacked(E=%u D=%u I=%u): %s", E, D, I, st.message.c_str());
+    }
+    return m;
+}
+
+struct Scr {
+    Buf logits, ids, weights, probs, uids, ucnt, h, ye, shg, shu, shh, sho, shgate;
+};
+
+Scr make_scr(const QMoe& m, uint32_t rows) {
+    Scr            s;
+    const uint64_t P = uint64_t(rows) * m.topk;
+    s.logits         = make_buf(uint64_t(rows) * m.E * 2u);
+    s.ids            = make_buf(P * 4u);
+    s.weights        = make_buf(P * 2u);
+    s.probs          = make_buf(uint64_t(rows) * m.E * 4u);
+    s.uids           = make_buf(P * 4u);
+    s.ucnt           = make_buf(16u);
+    s.h              = make_buf(P * m.I * 2u);
+    s.ye             = make_buf(P * m.D * 2u);
+    s.shg            = make_buf(uint64_t(rows) * m.Is * 2u);
+    s.shu            = make_buf(uint64_t(rows) * m.Is * 2u);
+    s.shh            = make_buf(uint64_t(rows) * m.Is * 2u);
+    s.sho            = make_buf(uint64_t(rows) * m.D * 2u);
+    s.shgate         = make_buf(uint64_t(rows) * 2u);
+    return s;
+}
+
+bool scr_guards_ok(const Scr& s) {
+    return guards_ok(s.logits) && guards_ok(s.ids) && guards_ok(s.weights) && guards_ok(s.probs) &&
+           guards_ok(s.uids) && guards_ok(s.ucnt) && guards_ok(s.h) && guards_ok(s.ye) && guards_ok(s.shg) &&
+           guards_ok(s.shu) && guards_ok(s.shh) && guards_ok(s.sho) && guards_ok(s.shgate);
+}
+
+nv::Nvfp4MoeLayerArgs layer_args(const QMoe& m, const Scr& s, const BufferView& x, const BufferView& out,
+                                 const BufferView& hcx, const BufferView& inj, uint32_t rows, bool hc, bool hf) {
+    nv::Nvfp4MoeLayerArgs a{};
+    a.x                = x;
+    a.w_router         = m.router.view();
+    a.experts          = m.ew;
+    a.w_sh_gate        = m.shg.view();
+    a.w_sh_up          = m.shu.view();
+    a.w_sh_down        = m.shd.view();
+    a.w_sh_gate_scalar = m.shs.view();
+    a.shared_ff        = m.Is;
+    a.logits           = s.logits.view();
+    a.ids              = s.ids.view();
+    a.weights          = s.weights.view();
+    a.probs            = s.probs.view();
+    a.union_ids        = s.uids.view();
+    a.union_count      = s.ucnt.view();
+    a.h                = s.h.view();
+    a.y_experts        = s.ye.view();
+    a.sh_g             = s.shg.view();
+    a.sh_u             = s.shu.view();
+    a.sh_h             = s.shh.view();
+    a.sh_out           = s.sho.view();
+    a.sh_gate          = s.shgate.view();
+    a.out              = out;
+    if (hc) {
+        a.hc_x   = hcx;
+        a.hc_inj = inj;
+    }
+    a.rows       = rows;
+    a.top_k      = m.topk;
+    a.hf_bitwise = hf;
+    a.hc_fuse    = hc;
+    a.hc_count   = kHc;
+    return a;
+}
+
+struct Act {
+    std::vector<uint16_t> x, inj, hc0;
+    Buf                   xb, injb;
+};
+
+Act make_act(uint32_t rows, uint32_t D) {
+    Act a;
+    a.x    = rand_bf16(size_t(rows) * D, -1.0f, 1.0f);
+    a.inj  = rand_bf16(size_t(rows) * kHc, 0.0f, 2.0f);
+    a.hc0  = rand_bf16(size_t(rows) * kHc * D, -2.0f, 2.0f);
+    a.xb   = upload(a.x);
+    a.injb = upload(a.inj);
+    return a;
+}
+
+Status run_exact(const nv::Nvfp4MoeLayerArgs& a, bool chunked) {
+    return run_frame([&](CudaStream& s) {
+        return chunked ? nv::nvfp4_moe_exact_chunked(K(), s, a) : nv::nvfp4_moe_exact(K(), s, a);
+    });
+}
+
+bool run_mma(const nv::Nvfp4MoeLayerArgs& a, const Buf& ws, Status* e) {
+    bool took = false;
+    (void)run_frame([&](CudaStream& s) {
+        took = nv::nvfp4_moe_mma(K(), s, a, ws.view(), e);
+        return Status::Ok();
+    });
+    return took;
+}
+
+// qw4_hc_write applied to `out` on a twin of the original hc_x == the fused epilogue's hc_x?
+bool hc_write_matches(const std::vector<uint16_t>& hc0, const Buf& out, const Buf& inj, const Buf& fused, uint32_t rows,
+                      uint32_t D) {
+    Buf         twin = upload(hc0);
+    HcWriteArgs hw{};
+    hw.x            = twin.view();
+    hw.y            = out.view();
+    hw.inj          = inj.view();
+    hw.rows         = rows;
+    hw.d_model      = D;
+    hw.hc_count     = kHc;
+    const Status st = run_frame([&](CudaStream& s) { return K().hc_write(s, hw); });
+    return st.ok() && same(twin, fused, uint64_t(rows) * kHc * D * 2u);
+}
+
+uint32_t rand_rows(uint32_t lo, uint32_t hi) { // tile-edge biased
+    static const uint32_t kEdges[] = {8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129};
+    if (g_rng.below(2u) == 0u) {
+        for (int tries = 0; tries < 8; ++tries) {
+            const uint32_t r = g_rng.pick(kEdges);
+            if (r >= lo && r <= hi) {
+                return r;
+            }
+        }
+    }
+    return g_rng.range(lo, hi);
+}
+
+const uint32_t kDI[] = {64, 128, 192, 256};
+const uint32_t kIs[] = {64, 128, 256};
+
+// =================================================================================================================
+// P1: G0 rows-exact
+// =================================================================================================================
+void prop_rows_exact(uint32_t trials) {
+    section("P1 G0 rows-exact: R-row nvfp4_moe_exact == 1-row calls (bitwise)");
+    begin_property(1);
+    static const uint32_t kE[] = {4, 8, 16, 32, 64, 128};
+    for (uint32_t t = 0; t < trials; ++t) {
+        const uint32_t E = g_rng.pick(kE), topk = g_rng.range(1u, std::min(8u, E));
+        const uint32_t D = g_rng.pick(kDI), I = g_rng.pick(kDI), Is = g_rng.pick(kIs), R = g_rng.range(1u, 8u);
+        const bool     hf = g_rng.below(2u) == 0u, hc = g_rng.below(2u) == 0u;
+        const Router   mode = Router(g_rng.below(4u));
+        const QMoe     m    = make_qmoe(E, topk, D, I, Is, mode);
+        const std::string nm = fmt("P1[%u] E=%u k=%u D=%u I=%u Is=%u R=%u hf=%d hc=%d router=%s", t, E, topk, D, I, Is,
+                                   R, int(hf), int(hc), router_name(mode));
+        Act act = make_act(R, D);
+        Scr S   = make_scr(m, R);
+        Buf out = make_buf(uint64_t(R) * D * 2u), hcx = upload(act.hc0);
+        const Status st =
+            run_exact(layer_args(m, S, act.xb.view(), out.view(), hcx.view(), act.injb.view(), R, hc, hf), false);
+        if (!check(st.ok(), "%s: R-row launch (%s)", nm.c_str(), st.message.c_str())) {
+            continue;
+        }
+        Scr  S1   = make_scr(m, 1);
+        Buf  out1 = make_buf(uint64_t(R) * D * 2u), hc1 = upload(act.hc0);
+        bool ok1 = true, lg = true, ids = true, wt = true;
+        for (uint32_t r = 0; r < R; ++r) {
+            const auto a1 = layer_args(m, S1, act.xb.at(uint64_t(r) * D * 2u, uint64_t(D) * 2u),
+                                       out1.at(uint64_t(r) * D * 2u, uint64_t(D) * 2u),
+                                       hc1.at(uint64_t(r) * kHc * D * 2u, uint64_t(kHc) * D * 2u),
+                                       act.injb.at(uint64_t(r) * kHc * 2u, uint64_t(kHc) * 2u), 1, hc, hf);
+            ok1 = ok1 && run_exact(a1, false).ok();
+            lg  = lg && same_host(S1.logits.as<uint8_t>(), S.logits.as<uint8_t>() + size_t(r) * E * 2u, size_t(E) * 2u);
+            ids = ids && same_host(S1.ids.as<uint8_t>(), S.ids.as<uint8_t>() + size_t(r) * topk * 4u, size_t(topk) * 4u);
+            wt  = wt && same_host(S1.weights.as<uint8_t>(), S.weights.as<uint8_t>() + size_t(r) * topk * 2u,
+                                  size_t(topk) * 2u);
+        }
+        const bool o = same(out1, out, uint64_t(R) * D * 2u), h = same(hc1, hcx, uint64_t(R) * kHc * D * 2u);
+        check(ok1 && o && h && lg && ids && wt && guards_ok(out) && guards_ok(hcx) && guards_ok(out1) &&
+                  guards_ok(hc1) && scr_guards_ok(S) && scr_guards_ok(S1),
+              "%s: out=%d hc_x=%d logits=%d ids=%d weights=%d bitwise, canaries intact", nm.c_str(), int(o), int(h),
+              int(lg), int(ids), int(wt));
+    }
+}
+
+// =================================================================================================================
+// P2: FP64 dequant oracle
+// =================================================================================================================
+void prop_fp64_oracle(uint32_t trials) {
+    section("P2 nvfp4_gemv_exact / nvfp4_moe_exact vs FP64 dequant oracle (max_abs <= 2e-2)");
+    begin_property(2);
+    for (uint32_t t = 0; t < trials; ++t) {
+        // GEMV: originals ~ U(-1/sqrt(K), 1/sqrt(K)) quantised on the host.
+        const uint32_t rows = g_rng.range(1u, 12u), n = g_rng.range(1u, 200u), k = 64u * g_rng.range(1u, 6u);
+        const uint32_t xs = k + 2u * g_rng.below(5u);
+        const bool     f32 = g_rng.below(3u) == 0u;
+        std::vector<float> wo(size_t(n) * k);
+        const float        amp = 1.0f / std::sqrt(float(k));
+        for (auto& v : wo) {
+            v = g_rng.unif(-amp, amp);
+        }
+        const QProj                 q  = quantize(wo, 1, n, k);
+        Buf                         wd = upload(q.data), wa = upload(q.aux);
+        const std::vector<uint16_t> xh = rand_bf16(size_t(rows) * xs, -1.0f, 1.0f);
+        Buf                         xb = upload(xh), y = make_buf(uint64_t(rows) * n * (f32 ? 4u : 2u));
+        nv::Nvfp4GemvArgs           g{};
+        const Status bs = NvW::bind_projection(wd.view(), wa.view(), 1, n, k, &g.w, &g.s_block, &g.s_tensor);
+        g.x             = xb.view();
+        g.y             = y.view();
+        g.rows          = rows;
+        g.n             = n;
+        g.k             = k;
+        g.x_stride      = xs;
+        g.out_f32       = f32;
+        const std::string gn = fmt("P2[%u] gemv rows=%u n=%u k=%u xs=%u %s", t, rows, n, k, xs, f32 ? "F32" : "BF16");
+        const Status      gs = bs.ok() ? run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_exact(s, g); }) : bs;
+        if (check(gs.ok(), "%s: launch (%s)", gn.c_str(), gs.message.c_str())) {
+            std::vector<double> ref(size_t(rows) * n, 0.0);
+            for (uint32_t r = 0; r < rows; ++r) {
+                for (uint32_t j = 0; j < n; ++j) {
+                    for (uint32_t kk = 0; kk < k; ++kk) {
+                        ref[size_t(r) * n + j] += q.w64(0, j, kk) * double(bf2f(xh[size_t(r) * xs + kk]));
+                    }
+                }
+            }
+            tol(gn, measure(ref.size(),
+                            [&](size_t i) { return f32 ? double(y.as<float>()[i]) : double(bf2f(y.as<uint16_t>()[i])); },
+                            [&](size_t i) { return ref[i]; }),
+                2e-2, -1.0);
+            check(guards_ok(y), "%s: canaries intact", gn.c_str());
+        }
+
+        // MoE (R = 1..8): routing / shared expert from the device, NVFP4 experts + combine re-derived in FP64.
+        static const uint32_t kE[] = {4, 8, 16, 32};
+        const uint32_t E = g_rng.pick(kE), topk = g_rng.range(1u, std::min(8u, E));
+        const uint32_t D = g_rng.pick(kDI), I = g_rng.pick(kDI), Is = g_rng.pick(kIs), R = g_rng.range(1u, 8u);
+        const bool     hf = g_rng.below(2u) == 0u, hc = g_rng.below(2u) == 0u;
+        const QMoe     m  = make_qmoe(E, topk, D, I, Is, Router::Normal);
+        const std::string mn = fmt("P2[%u] moe E=%u k=%u D=%u I=%u Is=%u R=%u hf=%d hc=%d", t, E, topk, D, I, Is, R,
+                                   int(hf), int(hc));
+        Act act = make_act(R, D);
+        Scr S   = make_scr(m, R);
+        Buf out = make_buf(uint64_t(R) * D * 2u), hcx = upload(act.hc0);
+        const Status ms =
+            run_exact(layer_args(m, S, act.xb.view(), out.view(), hcx.view(), act.injb.view(), R, hc, hf), false);
+        if (!check(ms.ok(), "%s: launch (%s)", mn.c_str(), ms.message.c_str())) {
+            continue;
+        }
+        const int32_t*      ids  = S.ids.as<int32_t>();
+        const uint16_t*     wts  = S.weights.as<uint16_t>();
+        const uint16_t*     sh   = S.sho.as<uint16_t>();
+        const uint16_t*     gate = S.shgate.as<uint16_t>();
+        std::vector<double> ref(size_t(R) * D, 0.0), xd(D), h(I);
+        for (uint32_t r = 0; r < R; ++r) {
+            for (uint32_t kk = 0; kk < D; ++kk) {
+                xd[kk] = double(bf2f(act.x[size_t(r) * D + kk]));
+            }
+            for (uint32_t s = 0; s < topk; ++s) {
+                const int32_t e = ids[r * topk + s];
+                if (e < 0 || uint32_t(e) >= E) {
+                    continue;
+                }
+                const uint32_t eu = uint32_t(e);
+                for (uint32_t j = 0; j < I; ++j) {
+                    double gv = 0.0, uv = 0.0;
+                    for (uint32_t kk = 0; kk < D; ++kk) {
+                        gv += m.g.w64(eu, j, kk) * xd[kk];
+                        uv += m.u.w64(eu, j, kk) * xd[kk];
+                    }
+                    h[j] = gv / (1.0 + std::exp(-gv)) * uv;
+                }
+                const double wk = double(bf2f(wts[r * topk + s]));
+                for (uint32_t j = 0; j < D; ++j) {
+                    double yv = 0.0;
+                    for (uint32_t ii = 0; ii < I; ++ii) {
+                        yv += m.d.w64(eu, j, ii) * h[ii];
+                    }
+                    ref[size_t(r) * D + j] += yv * wk;
+                }
+            }
+            const double sig = 1.0 / (1.0 + std::exp(-double(bf2f(gate[r]))));
+            for (uint32_t j = 0; j < D; ++j) {
+                ref[size_t(r) * D + j] += sig * double(bf2f(sh[size_t(r) * D + j]));
+            }
+        }
+        const uint16_t* go = out.as<uint16_t>();
+        tol(mn, measure(ref.size(), [&](size_t i) { return double(bf2f(go[i])); }, [&](size_t i) { return ref[i]; }),
+            2e-2, -1.0);
+        check(guards_ok(out) && guards_ok(hcx) && scr_guards_ok(S), "%s: canaries intact", mn.c_str());
+    }
+}
+
+// =================================================================================================================
+// P3: MMA vs exact
+// =================================================================================================================
+void prop_mma(uint32_t trials) {
+    section("P3 nvfp4_moe_mma ~ nvfp4_moe_exact_chunked (bitwise routing + HcWrite)");
+    begin_property(3);
+    static const uint32_t kE[] = {8, 16, 32, 64, 128, 256};
+    for (uint32_t t = 0; t < trials; ++t) {
+        const bool     skew = g_rng.below(4u) == 0u;
+        const uint32_t E = g_rng.pick(kE), topk = skew && g_rng.below(2u) == 0u ? 1u : g_rng.range(1u, std::min(8u, E));
+        const uint32_t D = g_rng.pick(kDI), I = g_rng.pick(kDI), Is = g_rng.pick(kIs), R = rand_rows(8u, 160u);
+        const bool     hf = g_rng.below(2u) == 0u, hc = g_rng.below(4u) != 0u;
+        const Router   mode = skew ? Router::Zero : (g_rng.below(4u) == 0u ? Router::Tied : Router::Normal);
+        const QMoe     m    = make_qmoe(E, topk, D, I, Is, mode);
+        const std::string nm = fmt("P3[%u] E=%u k=%u D=%u I=%u Is=%u rows=%u hf=%d hc=%d router=%s", t, E, topk, D, I,
+                                   Is, R, int(hf), int(hc), router_name(mode));
+        Act act = make_act(R, D);
+        Scr Sr = make_scr(m, R), St = make_scr(m, R);
+        Buf o_ref = make_buf(uint64_t(R) * D * 2u), o_tc = make_buf(uint64_t(R) * D * 2u);
+        Buf h_ref = upload(act.hc0), h_tc = upload(act.hc0);
+        Buf ws    = make_buf(nv::nvfp4_group_ws_bytes(R, topk, E));
+        const Status es =
+            run_exact(layer_args(m, Sr, act.xb.view(), o_ref.view(), h_ref.view(), act.injb.view(), R, hc, hf), true);
+        if (!check(es.ok(), "%s: exact_chunked reference (%s)", nm.c_str(), es.message.c_str())) {
+            continue;
+        }
+        Status     e;
+        const bool took =
+            run_mma(layer_args(m, St, act.xb.view(), o_tc.view(), h_tc.view(), act.injb.view(), R, hc, hf), ws, &e);
+        if (!check(took && e.ok(), "%s: taken (%s)", nm.c_str(), e.message.c_str())) {
+            continue;
+        }
+        const uint16_t* a = o_tc.as<uint16_t>();
+        const uint16_t* b = o_ref.as<uint16_t>();
+        tol(nm + " out", measure(size_t(R) * D, [&](size_t i) { return double(bf2f(a[i])); },
+                                 [&](size_t i) { return double(bf2f(b[i])); }),
+            2e-2, 4e-3);
+        if (hc) {
+            const uint16_t* ha = h_tc.as<uint16_t>();
+            const uint16_t* hb = h_ref.as<uint16_t>();
+            tol(nm + " hc_x", measure(size_t(R) * kHc * D, [&](size_t i) { return double(bf2f(ha[i])); },
+                                      [&](size_t i) { return double(bf2f(hb[i])); }),
+                2e-2, 4e-3);
+        }
+        const bool lg  = same(St.logits, Sr.logits, uint64_t(R) * E * 2u);
+        const bool ids = same(St.ids, Sr.ids, uint64_t(R) * topk * 4u);
+        const bool wt  = same(St.weights, Sr.weights, uint64_t(R) * topk * 2u);
+        const bool hcw = hc ? hc_write_matches(act.hc0, o_tc, act.injb, h_tc, R, D)
+                            : same_host(h_tc.as<uint16_t>(), act.hc0.data(), act.hc0.size() * 2u);
+        check(lg && ids && wt && hcw && guards_ok(o_tc) && guards_ok(h_tc) && guards_ok(ws) && scr_guards_ok(St) &&
+                  guards_ok(o_ref) && scr_guards_ok(Sr),
+              "%s: logits=%d ids=%d weights=%d bitwise, HcWrite %s=%d, canaries intact", nm.c_str(), int(lg), int(ids),
+              int(wt), hc ? "bitwise == qw4_hc_write(out_mma)" : "untouched", int(hcw));
+    }
+}
+
+// =================================================================================================================
+// P4: rollback / rows < 8 not taken + row-permutation invariance
+// =================================================================================================================
+void prop_rollback_perm(uint32_t trials) {
+    section("P4 rollback flag / rows < 8 untouched + row-permutation invariance");
+    begin_property(4);
+    static const char* kOff[] = {"1", "true", "TRUE", "True", "yes", "YES", "Yes", "on", "ON", "On"};
+    static const char* kOn[]  = {"0", "", "false", "off", "no", "2", "enable", "onn"};
+    for (uint32_t t = 0; t < trials; ++t) {
+        // (a) not taken => nothing written.
+        const bool     by_env = g_rng.below(2u) == 0u;
+        const uint32_t R      = by_env ? g_rng.range(8u, 40u) : g_rng.range(1u, 7u);
+        const char*    val    = by_env ? g_rng.pick(kOff) : g_rng.pick(kOn);
+        const QMoe     m = make_qmoe(8, g_rng.range(1u, 4u), g_rng.pick(kDI), g_rng.pick(kDI), g_rng.pick(kIs),
+                                     Router::Normal);
+        Act            act = make_act(R, m.D);
+        Scr            S   = make_scr(m, R);
+        Buf            out = make_buf(uint64_t(R) * m.D * 2u), hcx = upload(act.hc0);
+        Buf            ws  = make_buf(nv::nvfp4_group_ws_bytes(R, m.topk, m.E));
+        fill(out, 0xFFu);
+        fill(S.logits, 0xEEu);
+        fill(S.ye, 0xEEu);
+        fill(S.sho, 0xEEu);
+        setenv(nv::kMmaDisableEnv, val, 1);
+        Status     e;
+        const bool took =
+            run_mma(layer_args(m, S, act.xb.view(), out.view(), hcx.view(), act.injb.view(), R, true, false), ws, &e);
+        unsetenv(nv::kMmaDisableEnv);
+        const bool untouched = all_bytes(out, 0xFFu) && all_bytes(S.logits, 0xEEu) && all_bytes(S.ye, 0xEEu) &&
+                               all_bytes(S.sho, 0xEEu) &&
+                               same_host(hcx.as<uint16_t>(), act.hc0.data(), act.hc0.size() * 2u) && guards_ok(out) &&
+                               guards_ok(hcx) && guards_ok(ws) && scr_guards_ok(S);
+        check(!took && e.ok() && untouched, "P4a[%u] rows=%u %s='%s' (%s): false, err OK, outputs untouched", t, R,
+              nv::kMmaDisableEnv, val, by_env ? "disable spelling" : "rows < 8");
+        const char* on = g_rng.pick(kOn);
+        setenv(nv::kMmaDisableEnv, on, 1);
+        const bool enabled = nv::mma_enabled();
+        unsetenv(nv::kMmaDisableEnv);
+        check(enabled, "P4a[%u] %s='%s' keeps mma_enabled() == true", t, nv::kMmaDisableEnv, on);
+
+        // (b) permutation: x'[r] = x[perm[r]] => out'[r] == out[perm[r]].
+        const uint32_t        P = g_rng.range(8u, 64u);
+        const QMoe            pm = make_qmoe(16, g_rng.range(1u, 8u), g_rng.pick(kDI), g_rng.pick(kDI), g_rng.pick(kIs),
+                                             Router::Normal);
+        const uint32_t        D  = pm.D;
+        const bool            hf = g_rng.below(2u) == 0u;
+        std::vector<uint32_t> perm(P);
+        for (uint32_t r = 0; r < P; ++r) {
+            perm[r] = r;
+        }
+        for (uint32_t r = P - 1u; r > 0u; --r) {
+            std::swap(perm[r], perm[g_rng.below(r + 1u)]);
+        }
+        Act a0 = make_act(P, D);
+        Act a1;
+        a1.x.resize(a0.x.size());
+        a1.inj.resize(a0.inj.size());
+        a1.hc0.resize(a0.hc0.size());
+        for (uint32_t r = 0; r < P; ++r) {
+            std::copy_n(a0.x.begin() + std::ptrdiff_t(size_t(perm[r]) * D), D, a1.x.begin() + std::ptrdiff_t(size_t(r) * D));
+            std::copy_n(a0.inj.begin() + std::ptrdiff_t(size_t(perm[r]) * kHc), kHc,
+                        a1.inj.begin() + std::ptrdiff_t(size_t(r) * kHc));
+            std::copy_n(a0.hc0.begin() + std::ptrdiff_t(size_t(perm[r]) * kHc * D), kHc * D,
+                        a1.hc0.begin() + std::ptrdiff_t(size_t(r) * kHc * D));
+        }
+        a1.xb   = upload(a1.x);
+        a1.injb = upload(a1.inj);
+        const std::string nm = fmt("P4b[%u] rows=%u E=16 k=%u D=%u I=%u Is=%u hf=%d", t, P, pm.topk, D, pm.I, pm.Is,
+                                   int(hf));
+        bool exact_bitwise = true, mma_taken = true;
+        Err  mma_err{};
+        for (uint32_t pass = 0; pass < 2u; ++pass) { // 0 = exact_chunked, 1 = mma
+            Scr          S0 = make_scr(pm, P), S1 = make_scr(pm, P);
+            Buf          o0 = make_buf(uint64_t(P) * D * 2u), o1 = make_buf(uint64_t(P) * D * 2u);
+            Buf          h0 = upload(a0.hc0), h1 = upload(a1.hc0);
+            Buf          w0 = make_buf(nv::nvfp4_group_ws_bytes(P, pm.topk, pm.E));
+            Buf          w1 = make_buf(nv::nvfp4_group_ws_bytes(P, pm.topk, pm.E));
+            const auto   l0 = layer_args(pm, S0, a0.xb.view(), o0.view(), h0.view(), a0.injb.view(), P, true, hf);
+            const auto   l1 = layer_args(pm, S1, a1.xb.view(), o1.view(), h1.view(), a1.injb.view(), P, true, hf);
+            if (pass == 0u) {
+                exact_bitwise = run_exact(l0, true).ok() && run_exact(l1, true).ok();
+                for (uint32_t r = 0; r < P && exact_bitwise; ++r) {
+                    exact_bitwise =
+                        same_host(o1.as<uint16_t>() + size_t(r) * D, o0.as<uint16_t>() + size_t(perm[r]) * D, size_t(D) * 2u) &&
+                        same_host(h1.as<uint16_t>() + size_t(r) * kHc * D, h0.as<uint16_t>() + size_t(perm[r]) * kHc * D,
+                                  size_t(kHc) * D * 2u);
+                }
+                exact_bitwise = exact_bitwise && guards_ok(o0) && guards_ok(o1) && guards_ok(h0) && guards_ok(h1);
+            } else {
+                Status e0, e1;
+                mma_taken = run_mma(l0, w0, &e0) && run_mma(l1, w1, &e1) && e0.ok() && e1.ok();
+                const uint16_t* p0 = o0.as<uint16_t>();
+                const uint16_t* p1 = o1.as<uint16_t>();
+                mma_err            = measure(
+                    size_t(P) * D, [&](size_t i) { return double(bf2f(p1[i])); },
+                    [&](size_t i) { return double(bf2f(p0[size_t(perm[i / D]) * D + i % D])); });
+                mma_taken = mma_taken && guards_ok(o0) && guards_ok(o1) && guards_ok(w0) && guards_ok(w1);
+            }
+        }
+        check(exact_bitwise, "%s: exact_chunked out / hc_x permute bitwise, canaries intact", nm.c_str());
+        if (check(mma_taken, "%s: mma taken on both orders, canaries intact", nm.c_str())) {
+            tol(nm + " mma out[perm] vs permuted run", mma_err, 2e-2, 4e-3);
+        }
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    uint64_t seed   = kDefaultSeed;
+    uint64_t trials = kDefaultTrials;
+    if (const char* env = std::getenv("STATOR_PROP_SEED"); env != nullptr && *env != '\0' && !parse_u64(env, &seed)) {
+        std::fprintf(stderr, "STATOR_PROP_SEED: not an unsigned integer: '%s'\n", env);
+        return 2;
+    }
+    if (const char* env = std::getenv("STATOR_PROP_TRIALS"); env != nullptr && *env != '\0' && !parse_u64(env, &trials)) {
+        std::fprintf(stderr, "STATOR_PROP_TRIALS: not an unsigned integer: '%s'\n", env);
+        return 2;
+    }
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        bool              ok = true;
+        if (a == "--seed" && i + 1 < argc) {
+            ok = parse_u64(argv[++i], &seed);
+        } else if (a.rfind("--seed=", 0) == 0) {
+            ok = parse_u64(a.c_str() + 7, &seed);
+        } else if (a == "--trials" && i + 1 < argc) {
+            ok = parse_u64(argv[++i], &trials);
+        } else if (a.rfind("--trials=", 0) == 0) {
+            ok = parse_u64(a.c_str() + 9, &trials);
+        } else if (a != "--gpu") {
+            ok = false;
+        }
+        if (!ok) {
+            std::fprintf(stderr,
+                         "usage: %s [--seed <u64>] [--trials <u32>]   (or STATOR_PROP_SEED / STATOR_PROP_TRIALS)\n",
+                         argv[0]);
+            return 2;
+        }
+    }
+    g_seed   = seed;
+    g_trials = uint32_t(std::min<uint64_t>(std::max<uint64_t>(trials, 1u), 100000u));
+    std::printf("=== stator Qwen4 NVFP4_G16 kernel property suite (tests/property/prop_nvfp4_kernels) ===\n");
+    std::printf("seed = 0x%016" PRIx64 ", trials = %u  (reproduce: --seed 0x%016" PRIx64 " --trials %u)\n", g_seed,
+                g_trials, g_seed, g_trials);
+
+    // CI may export the rollback flag: clear it for the run and restore it at exit.
+    const char*       prev    = std::getenv(nv::kMmaDisableEnv);
+    const bool        had_env = prev != nullptr;
+    const std::string saved   = had_env ? std::string(prev) : std::string();
+    unsetenv(nv::kMmaDisableEnv);
+
+    prop_quant_cpu(8u * g_trials);
+
+    int               n_dev = 0;
+    const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
+    int               code  = 0;
+    if (pe != cudaSuccess || n_dev == 0) {
+        std::printf("\nSKIP: no CUDA device (%s) -- GPU properties not run\n", cudaGetErrorString(pe));
+        (void)cudaGetLastError();
+        code = g_failures != 0 ? 1 : 77;
+    } else {
+        Gpu gpu;
+        g_gpu     = &gpu;
+        Status st = CudaDevice::create(&gpu.dev, 0);
+        if (!st.ok() || gpu.dev == nullptr) {
+            std::printf("\nSKIP: CudaDevice::create failed (%s)\n", st.message.c_str());
+            (void)cudaGetLastError();
+            code = g_failures != 0 ? 1 : 77;
+        } else {
+            st = CudaStream::create(*gpu.dev, &gpu.stream);
+            if (st.ok()) {
+                st = gpu.k.init(*gpu.dev);
+            }
+            if (!st.ok()) {
+                check(false, "GPU setup: %s", st.message.c_str());
+                code = 1;
+            } else {
+                prop_rows_exact(2u * g_trials);
+                prop_fp64_oracle(g_trials);
+                prop_mma(2u * g_trials);
+                prop_rollback_perm(g_trials);
+                pf::release_resources();
+                code = g_failures != 0 ? 1 : 0;
+            }
+            gpu.stream.reset();
+        }
+        gpu.dev.reset();
+        g_gpu = nullptr;
+    }
+    if (had_env) {
+        setenv(nv::kMmaDisableEnv, saved.c_str(), 1);
+    } else {
+        unsetenv(nv::kMmaDisableEnv);
+    }
+    print_summary();
+    if (code == 1) {
+        std::printf("reproduce: STATOR_PROP_SEED=0x%016" PRIx64 " STATOR_PROP_TRIALS=%u %s\n", g_seed, g_trials, argv[0]);
+    }
+    std::printf("%s\n", code == 0 ? "ALL PASS" : (code == 77 ? "SKIP (no CUDA device)" : "FAILED"));
+    return code;
+}

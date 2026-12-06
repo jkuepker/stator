@@ -1,0 +1,352 @@
+#pragma once
+
+// src/models/qwen4/kernels/qw4_nvfp4_dispatch.hpp — Qwen4 v0.3.0 NVFP4_G16 routed-expert entrypoints
+// (namespace stator::qwen4::nvfp4). Pure C++20 header (no <cuda_runtime.h>): safe to include from host-only
+// translation units (qw4_nvfp4_dispatch.cpp builds with -DSTATOR_HAS_CUDA=0 -fsyntax-only).
+//
+// Weight format (tools/packers/qwen4/requant_nvfp4.py, `.stator` weight_tier = 1): one pre-stacked tensor per
+// (layer, proj) named `{root}layers.{i}.mlp.experts.{gate_proj|up_proj|down_proj}.nvfp4`:
+//   data : U8 [E, N, K / 2]   packed E2M1, low nibble = even k, high nibble = odd k, bit 3 = sign
+//   aux  : U8 E4M3FN [E, N, K / 16] block scales | zero pad to 16 B | F32 [E] per-expert tensor scales
+//   W[e, n, k] = s_tensor[e] * (e4m3(s_block[e, n, k / 16]) * e2m1(q[e, n, k]))
+// `e4m3 * e2m1` has <= 6 significant bits and magnitude in [2^-10, 2688]: it is EXACT in FP32 and in BF16, so the
+// exact kernels (FP32 fmaf chains) and the MMA kernels (BF16 tensor-core operands) see bit-identical weights; both
+// apply s_tensor[e] once, to the FP32 dot product, before the contract's BF16 rounding.
+//
+// Kernels:
+//   * qw4_nvfp4_exact.cu (IEEE-strict, rows-exact R = 1..8): qw4_nvfp4_gemv, qw4_nvfp4_moe_gate_up,
+//     qw4_nvfp4_moe_down. One warp per output feature; lane l covers columns 64 kb + 2 l, 64 kb + 2 l + 1 of every
+//     64-wide K step (one packed byte, block-16 scale byte kb * 4 + l / 8), fixed fmaf chain + fixed xor tree, so every
+//     row is bit-identical whatever R / mask (contract rounding points identical to qw4_fp8b128_moe_exact.cu).
+//   * qw4_nvfp4_mma.cu (fast-math TU, prefill / batched R >= 8): expert-grouped W4A16 GEMMs on warp-level
+//     `mma.sync.aligned.m16n8k16` BF16 (FP32 accumulate); E2M1 x E4M3 dequantised losslessly to BF16 in registers.
+//     Activations stay BF16 (no activation quantisation). No sm_100a-only tensor-memory ops (sm_121a has none).
+//
+// Rollback flag: STATOR_NO_V03_NVFP4_MMA = 1 | true | TRUE | True | yes | YES | Yes | on | ON | On disables the MMA
+// fast path (re-read on every call). It is independent of STATOR_NO_V02_TC_PREFILL.
+//
+// nvfp4_moe_mma calling convention (identical to prefill::prefill_moe_layer):
+//
+//     Status e;
+//     if (!nvfp4::nvfp4_moe_mma(k, *stream, a, group_ws, &e)) {   // false => NOT handled
+//         if (!e.ok()) return e;                                  // invalid arguments / CUDA failure
+//         Q4_TRY(nvfp4::nvfp4_moe_exact_chunked(k, *stream, a));  // exact fallback (8-row slices)
+//     }
+//
+//   * `false` + OK: disabled by env, rows < 8, unsupported shape (D / I not multiples of 64, I_s not a multiple of 8)
+//     or alignment, grid limits. NOTHING caller-visible (out, hc_x) was written.
+//   * `false` + error: a view is too small (validated for all rows BEFORE the first launch) or a launch failed.
+//   * Router logits, shared scalar gate, ids, weights and probs are BITWISE identical to nvfp4_moe_exact (bitwise
+//     replica of the exact BF16 GEMV + the exact router); combine (+ fused HcWrite) is the exact qw4_moe_combine and
+//     is always the LAST launch.
+
+#include "qwen4_kernels.hpp"
+
+#include "stator/cuda_ctx.hpp"
+#include "stator/types.hpp"
+
+#include <cstdint>
+
+namespace stator::qwen4::nvfp4 {
+
+inline constexpr uint32_t    kNvfp4GroupSize = 16;                        // E2M1 elements per E4M3 block scale
+inline constexpr uint32_t    kNvfp4KAlign    = 64;                        // K (and N for the MMA) multiple
+inline constexpr uint32_t    kMmaMinRows     = 8;                         // MMA fast path only for rows >= 8
+inline constexpr const char* kMmaDisableEnv  = "STATOR_NO_V03_NVFP4_MMA"; // rollback flag
+
+// MMA grouped-GEMM tile geometry (qw4_nvfp4_moe_mma): BM token-pairs x BN outputs per block, BK reduction step.
+inline constexpr uint32_t kNvfp4MoeTileM = 64;
+inline constexpr uint32_t kNvfp4MoeTileN = 64;
+inline constexpr uint32_t kNvfp4MoeTileK = 32;
+
+// True iff `v` is one of the accepted "disable" spellings (pure function, exposed for tests).
+bool env_value_disables(const char* v) noexcept;
+
+// MMA fast path enabled? Re-reads STATOR_NO_V03_NVFP4_MMA on every call (never cached).
+bool mma_enabled() noexcept;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Weights
+// ---------------------------------------------------------------------------------------------------------------
+
+// Pre-stacked NVFP4_G16 routed-expert weights for one MoE layer (`quant_kind = NVFP4_G16`, `group_size = 16`).
+// Reconstruction: W[e, n, k] = s_tensor_e * fp8_e4m3(s_block[e, n, k / 16]) * fp4_e2m1(nibble(w[e, n, k / 2], k & 1))
+//   where nibble(byte, 0) = byte & 0xF (even k), nibble(byte, 1) = (byte >> 4) & 0xF (odd k),
+//   E2M1 magnitude LUT = {0, 0.5, 1, 1.5, 2, 3, 4, 6}, bit 3 = sign (code 8, "-0", decodes to +0).
+struct Nvfp4ExpertWeights {
+    BufferView w_gate;          // U8 [E, d_ff, d_model / 2]      packed E2M1 nibbles
+    BufferView s_gate_block;    // U8 [E, d_ff, d_model / 16]     FP8 E4M3FN block-16 scales
+    BufferView s_gate_tensor;   // F32 [E]                        per-expert FP32 tensor scale
+    BufferView w_up;            // U8 [E, d_ff, d_model / 2]
+    BufferView s_up_block;      // U8 [E, d_ff, d_model / 16]
+    BufferView s_up_tensor;     // F32 [E]
+    BufferView w_down;          // U8 [E, d_model, d_ff / 2]
+    BufferView s_down_block;    // U8 [E, d_model, d_ff / 16]
+    BufferView s_down_tensor;   // F32 [E]
+    uint32_t   n_experts = 256;
+    uint32_t   d_model   = 2048;
+    uint32_t   d_ff      = 512;
+
+    // Byte math of a `.stator` NVFP4 stacked tensor's aux companion (`E4M3 [E*N*(K/16)]` + 16B-aligned `F32 [E]`);
+    // identical to requant_nvfp4.py `nvfp4_{block_scale_bytes, tensor_scale_offset, aux_bytes}`.
+    static constexpr uint64_t data_bytes(uint32_t e, uint32_t n, uint32_t k) noexcept {
+        return uint64_t(e) * n * (k / 2u);
+    }
+    static constexpr uint64_t block_scale_bytes(uint32_t e, uint32_t n, uint32_t k) noexcept {
+        return uint64_t(e) * n * (k / kNvfp4GroupSize);
+    }
+    static constexpr uint64_t tensor_scale_offset(uint32_t e, uint32_t n, uint32_t k) noexcept {
+        const uint64_t b = block_scale_bytes(e, n, k);
+        return ((b + 15ull) / 16ull) * 16ull;
+    }
+    static constexpr uint64_t total_aux_bytes(uint32_t e, uint32_t n, uint32_t k) noexcept {
+        return tensor_scale_offset(e, n, k) + uint64_t(e) * 4ull;
+    }
+
+    // Zero-copy slicing of one stacked projection: data -> w [E, n, k/2]; aux -> (s_block [E, n, k/16], s_tensor [E]).
+    // InvalidArgument when a view is too small, k % 16 != 0, or an output pointer is null.
+    static Status bind_projection(const BufferView& data, const BufferView& aux, uint32_t e, uint32_t n, uint32_t k,
+                                  BufferView* out_w, BufferView* out_s_block, BufferView* out_s_tensor);
+
+    // Binds all three projections (gate / up: [E, I, D], down: [E, D, I]) and sets n_experts / d_model / d_ff.
+    static Status bind_stacked(const BufferView& gate_data, const BufferView& gate_aux, const BufferView& up_data,
+                               const BufferView& up_aux, const BufferView& down_data, const BufferView& down_aux,
+                               uint32_t n_experts, uint32_t d_model, uint32_t d_ff, Nvfp4ExpertWeights* out);
+};
+
+static_assert(Nvfp4ExpertWeights::total_aux_bytes(3, 5, 16) == 16 + 12, "aux layout: 15 B scales -> 1 B pad");
+static_assert(Nvfp4ExpertWeights::total_aux_bytes(256, 512, 2048) == 256ull * 512 * 128 + 1024, "35B aux bytes");
+
+// ---------------------------------------------------------------------------------------------------------------
+// Argument structs (POD views; strides in ELEMENTS, 0 => dense)
+// ---------------------------------------------------------------------------------------------------------------
+
+// Standalone NVFP4_G16 GEMV: y[r, n] = rA(s_tensor * sum_k (e4m3(s_block[n, k/16]) * e2m1(w[n, k])) * x[r, k])
+// (or the FP32 value when out_f32). Any rows >= 1 (8-row launches, rows-exact). k % 64 == 0.
+struct Nvfp4GemvArgs {
+    BufferView x;              // BF16 [rows, x_stride]           (4-byte aligned, x_stride even)
+    BufferView w;              // U8 [n, k / 2]                    packed E2M1
+    BufferView s_block;        // U8 [n, k / 16]                   E4M3 block scales
+    BufferView s_tensor;       // F32 [1] (optional; invalid => tensor_scale)
+    BufferView y;              // BF16 | F32 [rows, y_stride]
+    BufferView hc_x;           // BF16 [rows, hc_row_stride] (hc_fuse only)
+    BufferView hc_inj;         // BF16 [rows, inj_stride]    (hc_fuse only)
+    uint32_t   rows          = 1;
+    uint32_t   n             = 0;
+    uint32_t   k             = 0;
+    uint32_t   x_stride      = 0;
+    uint32_t   y_stride      = 0;
+    float      tensor_scale  = 1.0f;
+    bool       out_f32       = false;
+    bool       hc_fuse       = false;
+    uint32_t   hc_count      = 4;
+    uint32_t   hc_row_stride = 0; // 0 => hc_count * n
+    uint32_t   inj_stride    = 0; // 0 => hc_count
+};
+
+// Mirror of MoeGateUpArgs: h[r, s, n] = rA(rA(silu(g)) * u), g = rA(st_g * Wg_e . x_r), u = rA(st_u * Wu_e . x_r).
+struct Nvfp4MoeGateUpArgs {
+    BufferView         x;           // BF16 [rows, x_stride]
+    BufferView         ids;         // I32 [rows, top_k]
+    BufferView         union_ids;   // I32 [rows * top_k]
+    BufferView         union_count; // U32 [1]
+    BufferView         h;           // BF16 [rows, top_k, d_ff]
+    Nvfp4ExpertWeights ew;
+    uint32_t           rows     = 1;
+    uint32_t           top_k    = 8;
+    uint32_t           x_stride = 0;
+};
+
+// Mirror of MoeDownArgs: y[r, s, n] = rA(rA(st_d * Wd_e . h[r, s]) * w[r, s]).
+struct Nvfp4MoeDownArgs {
+    BufferView         h;           // BF16 [rows, top_k, d_ff]
+    BufferView         ids;
+    BufferView         weights;     // BF16 [rows, top_k]
+    BufferView         union_ids;
+    BufferView         union_count;
+    BufferView         y;           // BF16 [rows, top_k, d_model]
+    Nvfp4ExpertWeights ew;
+    uint32_t           rows  = 1;
+    uint32_t           top_k = 8;
+};
+
+// Exact mirror of MoeLayerArgs with NVFP4 routed experts (router / shared expert stay BF16).
+struct Nvfp4MoeLayerArgs {
+    BufferView         x;               // BF16 [rows, d_model]
+    BufferView         w_router;        // BF16 [E, D]
+    Nvfp4ExpertWeights experts;
+    BufferView         w_sh_gate;       // BF16 [I_s, D]
+    BufferView         w_sh_up;         // BF16 [I_s, D]
+    BufferView         w_sh_down;       // BF16 [D, I_s]
+    BufferView         w_sh_gate_scalar;// BF16 [1, D] (shared_expert_gate)
+    uint32_t           shared_ff = 512;
+    // scratch (sized for `rows`; union_ids / union_count for min(rows, 8) rows, exact path only)
+    BufferView logits;      // BF16 [rows, E]
+    BufferView ids;         // I32 [rows, k]
+    BufferView weights;     // BF16 [rows, k]
+    BufferView probs;       // F32 [rows, E]
+    BufferView union_ids;   // I32 [rows * k]
+    BufferView union_count; // U32 [1]
+    BufferView h;           // BF16 [rows, k, I]
+    BufferView y_experts;   // BF16 [rows, k, D]
+    BufferView sh_g;        // BF16 [rows, I_s]
+    BufferView sh_u;        // BF16 [rows, I_s]
+    BufferView sh_h;        // BF16 [rows, I_s]
+    BufferView sh_out;      // BF16 [rows, D]
+    BufferView sh_gate;     // BF16 [rows]
+    // output
+    BufferView out;         // BF16 [rows, D]
+    BufferView hc_x;        // BF16 [rows, hc * D] (hc_fuse)
+    BufferView hc_inj;      // BF16 [rows, hc]     (hc_fuse)
+    uint32_t   rows       = 1;
+    uint32_t   top_k      = 8;
+    bool       hf_bitwise = false;
+    bool       hc_fuse    = false;
+    uint32_t   hc_count   = 4;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Exact (IEEE-strict, rows-exact) entrypoints. Validation errors => InvalidArgument; launch errors => CudaError.
+// CUDA-Graph capturable: no host synchronisation, no allocation.
+// ---------------------------------------------------------------------------------------------------------------
+
+// Any rows >= 1 (chunked into <= 8-row launches like Qwen4Kernels::bf16_gemv).
+Status nvfp4_gemv_exact(CudaStream& s, const Nvfp4GemvArgs& a);
+
+// rows 1..8, top_k 1..16, d_model / d_ff multiples of 64, x 4-byte aligned (x_stride even).
+Status nvfp4_moe_gate_up_exact(CudaStream& s, const Nvfp4MoeGateUpArgs& a);
+Status nvfp4_moe_down_exact(CudaStream& s, const Nvfp4MoeDownArgs& a);
+
+// Full MoE block, rows 1..8 (decode / verify contract; mirror of Qwen4Kernels::moe_layer):
+//   router bf16_gemv -> shared gate / up / scalar-gate bf16_gemv -> moe_route -> swiglu -> moe_union ->
+//   shared down bf16_gemv -> nvfp4 gate_up -> nvfp4 down -> moe_combine (+ fused HcWrite).
+// Every view is validated before the first launch; `out` / `hc_x` are written by the last launch only.
+Status nvfp4_moe_exact(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs& a);
+
+// Any rows >= 1: nvfp4_moe_exact over consecutive 8-row slices (rollback path for R >= 8 when the MMA path is
+// disabled / not taken). Per-row views must hold `rows` rows; union_ids / union_count min(rows, 8) rows.
+Status nvfp4_moe_exact_chunked(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs& a);
+
+// ---------------------------------------------------------------------------------------------------------------
+// MMA fast path (rows >= 8)
+// ---------------------------------------------------------------------------------------------------------------
+
+// Device workspace (bytes, 4-byte aligned) for the expert-grouping metadata of nvfp4_moe_mma.
+uint64_t nvfp4_group_ws_bytes(uint32_t rows, uint32_t top_k, uint32_t n_experts) noexcept;
+
+// Full MoE block for ANY rows >= 8 (see the calling convention at the top of this header).
+// Fast-path requirements (else false + OK): D, I multiples of 64, I_s multiple of 8, top_k <= 16, n_experts <= 1024,
+// x / h / sh_h / BF16 weights 16-byte aligned, packed expert weights / tensor scales / y_experts / ids 4-byte aligned.
+bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs& a, const BufferView& group_ws,
+                   Status* err = nullptr);
+
+// ===============================================================================================================
+// Internal launchers (defined in qw4_nvfp4_exact.cu / qw4_nvfp4_mma.cu; arguments already validated by
+// qw4_nvfp4_dispatch.cpp). `stream` is a cudaStream_t. Each returns Status::Ok() on a successful enqueue.
+// ===============================================================================================================
+namespace detail {
+
+// Raw device pointers of one layer's stacked NVFP4 experts (passed BY VALUE as a kernel argument).
+struct Nvfp4ExpertPtrs {
+    const uint8_t* w_gate   = nullptr; // U8 [E, I, D/2]
+    const uint8_t* sb_gate  = nullptr; // U8 [E, I, D/16]
+    const float*   st_gate  = nullptr; // F32 [E]
+    const uint8_t* w_up     = nullptr;
+    const uint8_t* sb_up    = nullptr;
+    const float*   st_up    = nullptr;
+    const uint8_t* w_down   = nullptr; // U8 [E, D, I/2]
+    const uint8_t* sb_down  = nullptr; // U8 [E, D, I/16]
+    const float*   st_down  = nullptr; // F32 [E]
+};
+
+// qw4_nvfp4_gemv (layout pinned: passed by value).
+struct Qw4Nvfp4GemvParams {
+    uint32_t n;
+    uint32_t k;              // % 64 == 0
+    uint32_t rows;           // 1..8 per launch
+    uint32_t x_stride;
+    uint32_t y_stride;
+    uint32_t out_f32;
+    uint32_t hc_fuse;
+    uint32_t hc_count;
+    uint32_t hc_row_stride;
+    uint32_t inj_stride;
+    uint32_t has_tensor_ptr; // 1: s_tensor[0], 0: tensor_scale
+    float    tensor_scale;
+};
+
+// qw4_nvfp4_moe_gate_up / qw4_nvfp4_moe_down.
+struct Qw4Nvfp4ExpertParams {
+    uint32_t rows;
+    uint32_t top_k;
+    uint32_t d_model;        // % 64 == 0
+    uint32_t d_ff;           // % 64 == 0
+    uint32_t x_stride;       // elements between rows of x (gate_up input)
+    uint32_t n_experts;
+    uint32_t _pad0;
+    uint32_t _pad1;
+};
+
+Status launch_nvfp4_gemv(void* stream, const Qw4Nvfp4GemvParams& p, const uint16_t* x, const uint8_t* w,
+                         const uint8_t* s_block, const float* s_tensor, void* y, uint16_t* hc_x,
+                         const uint16_t* hc_inj);
+
+Status launch_nvfp4_moe_gate_up(void* stream, const Qw4Nvfp4ExpertParams& p, uint32_t grid_y, const uint16_t* x,
+                                const int32_t* ids, const int32_t* union_ids, const uint32_t* union_count,
+                                const Nvfp4ExpertPtrs& w, uint16_t* h);
+
+Status launch_nvfp4_moe_down(void* stream, const Qw4Nvfp4ExpertParams& p, uint32_t grid_y, const uint16_t* h,
+                             const int32_t* ids, const uint16_t* weights, const int32_t* union_ids,
+                             const uint32_t* union_count, const Nvfp4ExpertPtrs& w, uint16_t* y);
+
+// Expert-grouping workspace layout (offsets in uint32 elements). P = rows * top_k token-expert pairs; the tile list
+// has at most ceil(P / BM) + min(E, P) entries (each non-empty expert adds at most one partial tile).
+struct Nvfp4WsLayout {
+    uint64_t counts    = 0; // u32 [E]      pairs per expert
+    uint64_t cursor    = 0; // u32 [E]      scatter cursors (contiguous with counts: one memset)
+    uint64_t offsets   = 0; // u32 [E + 1]  exclusive prefix of counts
+    uint64_t n_tiles   = 0; // u32 [1]
+    uint64_t tile_e    = 0; // u32 [max_tiles] expert of tile t
+    uint64_t tile_m0   = 0; // u32 [max_tiles] first group row of tile t
+    uint64_t perm      = 0; // u32 [P]      pair indices grouped by expert
+    uint64_t words     = 0; // total u32 words
+    uint32_t max_tiles = 0;
+};
+
+inline Nvfp4WsLayout nvfp4_ws_layout(uint32_t rows, uint32_t top_k, uint32_t n_experts) noexcept {
+    Nvfp4WsLayout  l{};
+    const uint64_t P  = uint64_t(rows) * top_k;
+    const uint64_t mt = (P + kNvfp4MoeTileM - 1u) / kNvfp4MoeTileM + (uint64_t(n_experts) < P ? uint64_t(n_experts) : P);
+    l.max_tiles = static_cast<uint32_t>(mt > 0xFFFFFFFFull ? 0xFFFFFFFFull : mt);
+    l.counts    = 0;
+    l.cursor    = l.counts + n_experts;
+    l.offsets   = l.cursor + n_experts;
+    l.n_tiles   = l.offsets + n_experts + 1u;
+    l.tile_e    = l.n_tiles + 1u;
+    l.tile_m0   = l.tile_e + mt;
+    l.perm      = l.tile_m0 + mt;
+    l.words     = l.perm + P;
+    return l;
+}
+
+// Routed experts, expert-grouped: count / scan / scatter + gate_up MMA + down MMA. Writes h [P, I] and
+// y_experts [P, D] (pair p = r * top_k + slot); pairs with an invalid expert id get y = 0 (h untouched).
+struct Nvfp4GroupLaunch {
+    const uint16_t* x         = nullptr; // BF16 [rows, d_model] (dense)
+    const int32_t*  ids       = nullptr; // I32 [rows, top_k]
+    const uint16_t* weights   = nullptr; // BF16 [rows, top_k]
+    Nvfp4ExpertPtrs w{};
+    uint16_t*       h         = nullptr; // BF16 [P, I]
+    uint16_t*       y         = nullptr; // BF16 [P, D]
+    void*           ws        = nullptr; // nvfp4_group_ws_bytes()
+    uint32_t        rows      = 0;
+    uint32_t        top_k     = 0;
+    uint32_t        n_experts = 0;
+    uint32_t        d_model   = 0;
+    uint32_t        d_ff      = 0;
+};
+Status launch_nvfp4_moe_experts_mma(void* stream, const Nvfp4GroupLaunch& m);
+
+} // namespace detail
+
+} // namespace stator::qwen4::nvfp4

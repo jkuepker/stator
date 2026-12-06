@@ -1,0 +1,540 @@
+// src/models/qwen4/kernels/qw4_nvfp4_dispatch.cpp — Qwen4 v0.3.0 NVFP4_G16 routed-expert entrypoints
+// (stator::qwen4::nvfp4). Pure C++20 host translation unit: argument validation, the STATOR_NO_V03_NVFP4_MMA rollback
+// flag, and orchestration of the launchers in qw4_nvfp4_exact.cu / qw4_nvfp4_mma.cu plus the exact Qwen4Kernels
+// dispatchers (bf16_gemv / route / swiglu / union / combine) and the prefill BF16 helpers (cuBLASLt GEMM, bitwise
+// any-rows GEMV replica). See qw4_nvfp4_dispatch.hpp for the contracts.
+//
+// Ordering guarantees: every view is validated for the full row count BEFORE the first launch, and the combine
+// (+ fused HcWrite), the only caller-visible write, is always the last launch.
+
+#include "qw4_nvfp4_dispatch.hpp"
+
+#include "qw4_prefill_dispatch.hpp"
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <utility>
+
+namespace stator::qwen4::nvfp4 {
+
+namespace {
+
+inline Status bad(const char* msg) {
+    return Status::Err(ErrorCode::InvalidArgument, msg);
+}
+
+inline bool fail(Status* err, Status st) {
+    if (err != nullptr) {
+        *err = std::move(st);
+    }
+    return false;
+}
+
+inline void reset(Status* err) {
+    if (err != nullptr) {
+        *err = Status::Ok();
+    }
+}
+
+inline bool has(const BufferView& v, uint64_t bytes) noexcept {
+    return v.valid() && v.size >= bytes;
+}
+
+inline bool aligned(const BufferView& v, uint64_t align) noexcept {
+    return (v.dev_addr % align) == 0u;
+}
+
+inline uint32_t or_default(uint32_t v, uint32_t d) noexcept {
+    return v != 0u ? v : d;
+}
+
+inline uint32_t min_u32(uint32_t a, uint32_t b) noexcept {
+    return a < b ? a : b;
+}
+
+// Bytes of a strided row-major tensor: (rows - 1) * stride + width elements.
+inline uint64_t span(uint32_t rows, uint32_t stride, uint32_t width, uint32_t elem) noexcept {
+    return rows == 0u ? 0u : (uint64_t(rows - 1u) * stride + width) * elem;
+}
+
+// Status-returning functions.
+#define QW4N_REQUIRE(cond, msg) \
+    do {                        \
+        if (!(cond)) {          \
+            return bad(msg);    \
+        }                       \
+    } while (0)
+
+#define QW4N_TRY(expr)              \
+    do {                            \
+        Status _st = (expr);        \
+        if (!_st.ok()) {            \
+            return _st;             \
+        }                           \
+    } while (0)
+
+// bool + Status* functions (MMA calling convention).
+#define QW4N_MREQUIRE(cond, msg)        \
+    do {                                \
+        if (!(cond)) {                  \
+            return fail(err, bad(msg)); \
+        }                               \
+    } while (0)
+
+#define QW4N_MTRY(expr)                       \
+    do {                                      \
+        Status _st = (expr);                  \
+        if (!_st.ok()) {                      \
+            return fail(err, std::move(_st)); \
+        }                                     \
+    } while (0)
+
+// Sizes of one layer's stacked NVFP4 experts (gate / up: [E, I, D], down: [E, D, I]). Alignment is checked by the
+// callers (exact: InvalidArgument for the F32 tensor scales; MMA: not handled).
+Status check_experts(const Nvfp4ExpertWeights& ew) {
+    const uint32_t E = ew.n_experts, D = ew.d_model, I = ew.d_ff;
+    QW4N_REQUIRE(E > 0u && E <= 1024u && D > 0u && I > 0u, "nvfp4 moe: bad expert shape (E must be 1..1024)");
+    QW4N_REQUIRE((D % kNvfp4KAlign) == 0u && (I % kNvfp4KAlign) == 0u,
+                 "nvfp4 moe: d_model / d_ff must be multiples of 64");
+    const uint64_t wb = Nvfp4ExpertWeights::data_bytes(E, I, D); // == data_bytes(E, D, I)
+    const uint64_t sb = Nvfp4ExpertWeights::block_scale_bytes(E, I, D);
+    const uint64_t tb = uint64_t(E) * 4u;
+    QW4N_REQUIRE(has(ew.w_gate, wb) && has(ew.w_up, wb) && has(ew.w_down, wb), "nvfp4 moe: expert weight view too small");
+    QW4N_REQUIRE(has(ew.s_gate_block, sb) && has(ew.s_up_block, sb) && has(ew.s_down_block, sb),
+                 "nvfp4 moe: expert block-scale view too small");
+    QW4N_REQUIRE(has(ew.s_gate_tensor, tb) && has(ew.s_up_tensor, tb) && has(ew.s_down_tensor, tb),
+                 "nvfp4 moe: expert tensor-scale view too small");
+    return Status::Ok();
+}
+
+inline bool tensor_scales_aligned(const Nvfp4ExpertWeights& ew) noexcept {
+    return aligned(ew.s_gate_tensor, 4u) && aligned(ew.s_up_tensor, 4u) && aligned(ew.s_down_tensor, 4u);
+}
+
+detail::Nvfp4ExpertPtrs expert_ptrs(const Nvfp4ExpertWeights& ew) noexcept {
+    detail::Nvfp4ExpertPtrs p{};
+    p.w_gate  = ew.w_gate.dev_ptr<const uint8_t>();
+    p.sb_gate = ew.s_gate_block.dev_ptr<const uint8_t>();
+    p.st_gate = ew.s_gate_tensor.dev_ptr<const float>();
+    p.w_up    = ew.w_up.dev_ptr<const uint8_t>();
+    p.sb_up   = ew.s_up_block.dev_ptr<const uint8_t>();
+    p.st_up   = ew.s_up_tensor.dev_ptr<const float>();
+    p.w_down  = ew.w_down.dev_ptr<const uint8_t>();
+    p.sb_down = ew.s_down_block.dev_ptr<const uint8_t>();
+    p.st_down = ew.s_down_tensor.dev_ptr<const float>();
+    return p;
+}
+
+// Every view of a full MoE layer for `R` rows (dense layouts, like MoeLayerArgs). `exact` additionally requires the
+// union scratch (min(R, 8) rows: the exact path processes at most 8 rows per launch).
+Status validate_layer(const Nvfp4MoeLayerArgs& a, uint32_t R, bool exact) {
+    const Nvfp4ExpertWeights& ew = a.experts;
+    const uint32_t K = a.top_k, D = ew.d_model, I = ew.d_ff, E = ew.n_experts, Is = a.shared_ff;
+    QW4N_REQUIRE(R > 0u, "nvfp4 moe: rows must be > 0");
+    QW4N_REQUIRE(Is > 0u, "nvfp4 moe: shared_ff must be > 0");
+    QW4N_REQUIRE(K > 0u && K <= 16u && K <= E, "nvfp4 moe: top_k must be 1..min(16, n_experts)");
+    QW4N_TRY(check_experts(ew));
+    const uint64_t P = uint64_t(R) * K;
+    QW4N_REQUIRE(has(a.w_router, uint64_t(E) * D * 2u), "nvfp4 moe: router weight view too small");
+    QW4N_REQUIRE(has(a.w_sh_gate, uint64_t(Is) * D * 2u) && has(a.w_sh_up, uint64_t(Is) * D * 2u) &&
+                     has(a.w_sh_down, uint64_t(D) * Is * 2u) && has(a.w_sh_gate_scalar, uint64_t(D) * 2u),
+                 "nvfp4 moe: shared expert weight view too small");
+    QW4N_REQUIRE(has(a.x, uint64_t(R) * D * 2u), "nvfp4 moe: x view too small");
+    QW4N_REQUIRE(has(a.logits, uint64_t(R) * E * 2u) && has(a.probs, uint64_t(R) * E * 4u),
+                 "nvfp4 moe: logits / probs scratch too small for rows");
+    QW4N_REQUIRE(has(a.ids, P * 4u) && has(a.weights, P * 2u), "nvfp4 moe: ids / weights too small for rows");
+    QW4N_REQUIRE(has(a.h, P * I * 2u) && has(a.y_experts, P * D * 2u),
+                 "nvfp4 moe: h / y_experts scratch too small for rows");
+    QW4N_REQUIRE(has(a.sh_g, uint64_t(R) * Is * 2u) && has(a.sh_u, uint64_t(R) * Is * 2u) &&
+                     has(a.sh_h, uint64_t(R) * Is * 2u) && has(a.sh_out, uint64_t(R) * D * 2u) &&
+                     has(a.sh_gate, uint64_t(R) * 2u),
+                 "nvfp4 moe: shared expert scratch too small for rows");
+    QW4N_REQUIRE(has(a.out, uint64_t(R) * D * 2u), "nvfp4 moe: out view too small");
+    if (a.hc_fuse) {
+        QW4N_REQUIRE(a.hc_count > 0u && a.hc_count <= 8u, "nvfp4 moe: hc_count out of range");
+        QW4N_REQUIRE(has(a.hc_x, uint64_t(R) * a.hc_count * D * 2u) && has(a.hc_inj, uint64_t(R) * a.hc_count * 2u),
+                     "nvfp4 moe: hc views too small");
+    }
+    if (exact) {
+        const uint64_t ub = uint64_t(min_u32(R, QW4_MAX_ROWS)) * K * 4u;
+        QW4N_REQUIRE(has(a.union_ids, ub) && has(a.union_count, 4u), "nvfp4 moe: union scratch too small");
+        QW4N_REQUIRE((Is % 8u) == 0u, "nvfp4 moe: shared_ff must be a multiple of 8");
+        QW4N_REQUIRE(aligned(a.x, 16u) && aligned(a.sh_h, 16u) && aligned(a.w_router, 16u) &&
+                         aligned(a.w_sh_gate, 16u) && aligned(a.w_sh_up, 16u) && aligned(a.w_sh_down, 16u) &&
+                         aligned(a.w_sh_gate_scalar, 16u),
+                     "nvfp4 moe: x / sh_h / BF16 weights must be 16-byte aligned");
+        QW4N_REQUIRE(aligned(a.h, 4u), "nvfp4 moe: h scratch must be 4-byte aligned");
+        QW4N_REQUIRE(tensor_scales_aligned(ew), "nvfp4 moe: expert tensor scales must be 4-byte aligned");
+    }
+    return Status::Ok();
+}
+
+// Rows [r0, r0 + rr) of a dense layer argument set (per-row views sliced; weights / union scratch shared).
+Nvfp4MoeLayerArgs slice_rows(const Nvfp4MoeLayerArgs& a, uint32_t r0, uint32_t rr) noexcept {
+    const uint32_t K = a.top_k, D = a.experts.d_model, I = a.experts.d_ff, E = a.experts.n_experts, Is = a.shared_ff;
+    const uint64_t p0 = uint64_t(r0) * K, pn = uint64_t(rr) * K;
+    Nvfp4MoeLayerArgs c = a;
+    c.rows      = rr;
+    c.x         = a.x.slice(uint64_t(r0) * D * 2u, uint64_t(rr) * D * 2u);
+    c.logits    = a.logits.slice(uint64_t(r0) * E * 2u, uint64_t(rr) * E * 2u);
+    c.probs     = a.probs.slice(uint64_t(r0) * E * 4u, uint64_t(rr) * E * 4u);
+    c.ids       = a.ids.slice(p0 * 4u, pn * 4u);
+    c.weights   = a.weights.slice(p0 * 2u, pn * 2u);
+    c.h         = a.h.slice(p0 * I * 2u, pn * I * 2u);
+    c.y_experts = a.y_experts.slice(p0 * D * 2u, pn * D * 2u);
+    c.sh_g      = a.sh_g.slice(uint64_t(r0) * Is * 2u, uint64_t(rr) * Is * 2u);
+    c.sh_u      = a.sh_u.slice(uint64_t(r0) * Is * 2u, uint64_t(rr) * Is * 2u);
+    c.sh_h      = a.sh_h.slice(uint64_t(r0) * Is * 2u, uint64_t(rr) * Is * 2u);
+    c.sh_out    = a.sh_out.slice(uint64_t(r0) * D * 2u, uint64_t(rr) * D * 2u);
+    c.sh_gate   = a.sh_gate.slice(uint64_t(r0) * 2u, uint64_t(rr) * 2u);
+    c.out       = a.out.slice(uint64_t(r0) * D * 2u, uint64_t(rr) * D * 2u);
+    if (a.hc_fuse) {
+        c.hc_x   = a.hc_x.slice(uint64_t(r0) * a.hc_count * D * 2u, uint64_t(rr) * a.hc_count * D * 2u);
+        c.hc_inj = a.hc_inj.slice(uint64_t(r0) * a.hc_count * 2u, uint64_t(rr) * a.hc_count * 2u);
+    }
+    return c;
+}
+
+Qw4GemvParams gemv_params(uint32_t rows, uint32_t n, uint32_t k, uint32_t xs, uint32_t ys) noexcept {
+    Qw4GemvParams p{};
+    p.n        = n;
+    p.k        = k;
+    p.rows     = rows;
+    p.x_stride = xs;
+    p.y_stride = ys;
+    return p;
+}
+
+// BF16 projection without HcWrite (MMA path shared expert): cuBLASLt when an algorithm exists, else the bitwise
+// exact any-rows GEMV. Preconditions (validated by the caller): x / w 16-byte aligned, k % 8 == 0, xs % 8 == 0.
+Status gemm_or_exact(void* st, const BufferView& x, uint32_t xs, const BufferView& w, const BufferView& y, uint32_t ys,
+                     uint32_t rows, uint32_t n, uint32_t k) {
+    bool   handled = false;
+    Status s       = prefill::detail::lt_gemm_bf16(st, x.dev_ptr<const uint16_t>(), xs, w.dev_ptr<const uint16_t>(),
+                                                   y.dev_ptr<void>(), ys, rows, n, k, false, &handled);
+    if (!s.ok() || handled) {
+        return s;
+    }
+    return prefill::detail::launch_prefill_gemv_rows(st, gemv_params(rows, n, k, xs, ys), x.dev_ptr<const uint16_t>(),
+                                                     w.dev_ptr<const uint16_t>(), y.dev_ptr<void>(), nullptr, nullptr);
+}
+
+MoeCombineArgs combine_args(const Nvfp4MoeLayerArgs& a) noexcept {
+    MoeCombineArgs cb{};
+    cb.y_experts   = a.y_experts;
+    cb.ids         = a.ids;
+    cb.shared      = a.sh_out;
+    cb.shared_gate = a.sh_gate;
+    cb.out         = a.out;
+    cb.hc_x        = a.hc_x;
+    cb.hc_inj      = a.hc_inj;
+    cb.rows        = a.rows;
+    cb.top_k       = a.top_k;
+    cb.d_model     = a.experts.d_model;
+    cb.gate_stride = 1u;
+    cb.has_shared  = true;
+    cb.hf_bitwise  = a.hf_bitwise;
+    cb.hc_fuse     = a.hc_fuse;
+    cb.hc_count    = a.hc_count;
+    return cb;
+}
+
+} // namespace
+
+// =================================================================================================================
+// Rollback flag
+// =================================================================================================================
+bool env_value_disables(const char* v) noexcept {
+    if (v == nullptr) {
+        return false;
+    }
+    static constexpr const char* kDisable[] = {"1", "true", "TRUE", "True", "yes", "YES", "Yes", "on", "ON", "On"};
+    for (const char* s : kDisable) {
+        if (std::strcmp(v, s) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool mma_enabled() noexcept {
+    return !env_value_disables(std::getenv(kMmaDisableEnv)); // re-read on every call (tests toggle it at runtime)
+}
+
+// =================================================================================================================
+// Weight binding
+// =================================================================================================================
+Status Nvfp4ExpertWeights::bind_projection(const BufferView& data, const BufferView& aux, uint32_t e, uint32_t n,
+                                           uint32_t k, BufferView* out_w, BufferView* out_s_block,
+                                           BufferView* out_s_tensor) {
+    QW4N_REQUIRE(out_w != nullptr && out_s_block != nullptr && out_s_tensor != nullptr,
+                 "nvfp4 bind_projection: null output view");
+    QW4N_REQUIRE(e > 0u && n > 0u && k > 0u && (k % kNvfp4GroupSize) == 0u,
+                 "nvfp4 bind_projection: need e, n > 0 and k a positive multiple of 16");
+    const uint64_t wb = data_bytes(e, n, k);
+    QW4N_REQUIRE(has(data, wb), "nvfp4 bind_projection: data view smaller than E * N * K / 2");
+    QW4N_REQUIRE(has(aux, total_aux_bytes(e, n, k)), "nvfp4 bind_projection: aux view smaller than the aux layout");
+    *out_w        = data.slice(0u, wb);
+    *out_s_block  = aux.slice(0u, block_scale_bytes(e, n, k));
+    *out_s_tensor = aux.slice(tensor_scale_offset(e, n, k), uint64_t(e) * 4u);
+    return Status::Ok();
+}
+
+Status Nvfp4ExpertWeights::bind_stacked(const BufferView& gate_data, const BufferView& gate_aux,
+                                        const BufferView& up_data, const BufferView& up_aux,
+                                        const BufferView& down_data, const BufferView& down_aux, uint32_t n_experts,
+                                        uint32_t d_model, uint32_t d_ff, Nvfp4ExpertWeights* out) {
+    QW4N_REQUIRE(out != nullptr, "nvfp4 bind_stacked: null output");
+    Nvfp4ExpertWeights ew{};
+    QW4N_TRY(bind_projection(gate_data, gate_aux, n_experts, d_ff, d_model, &ew.w_gate, &ew.s_gate_block,
+                             &ew.s_gate_tensor));
+    QW4N_TRY(bind_projection(up_data, up_aux, n_experts, d_ff, d_model, &ew.w_up, &ew.s_up_block, &ew.s_up_tensor));
+    QW4N_TRY(bind_projection(down_data, down_aux, n_experts, d_model, d_ff, &ew.w_down, &ew.s_down_block,
+                             &ew.s_down_tensor));
+    ew.n_experts = n_experts;
+    ew.d_model   = d_model;
+    ew.d_ff      = d_ff;
+    *out         = ew;
+    return Status::Ok();
+}
+
+// =================================================================================================================
+// Exact GEMV (any rows, 8-row launches)
+// =================================================================================================================
+Status nvfp4_gemv_exact(CudaStream& s, const Nvfp4GemvArgs& a) {
+    const uint32_t xs = or_default(a.x_stride, a.k);
+    const uint32_t ys = or_default(a.y_stride, a.n);
+    const uint32_t hs = or_default(a.hc_row_stride, a.hc_count * a.n);
+    const uint32_t is = or_default(a.inj_stride, a.hc_count);
+    QW4N_REQUIRE(a.rows > 0u && a.n > 0u && a.k > 0u, "nvfp4_gemv: empty shape");
+    QW4N_REQUIRE((a.k % kNvfp4KAlign) == 0u, "nvfp4_gemv: k must be a multiple of 64");
+    QW4N_REQUIRE((xs % 2u) == 0u && xs >= a.k && ys >= a.n, "nvfp4_gemv: bad strides (x_stride even, >= row)");
+    QW4N_REQUIRE(!(a.hc_fuse && a.out_f32), "nvfp4_gemv: hc_fuse requires BF16 output");
+    const uint32_t yb = a.out_f32 ? 4u : 2u;
+    QW4N_REQUIRE(has(a.w, Nvfp4ExpertWeights::data_bytes(1u, a.n, a.k)), "nvfp4_gemv: weight view too small");
+    QW4N_REQUIRE(has(a.s_block, Nvfp4ExpertWeights::block_scale_bytes(1u, a.n, a.k)),
+                 "nvfp4_gemv: block-scale view too small");
+    const bool tptr = a.s_tensor.valid();
+    if (tptr) {
+        QW4N_REQUIRE(a.s_tensor.size >= 4u && aligned(a.s_tensor, 4u), "nvfp4_gemv: s_tensor must be F32 [1], aligned");
+    }
+    QW4N_REQUIRE(has(a.x, span(a.rows, xs, a.k, 2u)), "nvfp4_gemv: x view too small");
+    QW4N_REQUIRE(has(a.y, span(a.rows, ys, a.n, yb)), "nvfp4_gemv: y view too small");
+    QW4N_REQUIRE(aligned(a.x, 4u) && aligned(a.y, yb), "nvfp4_gemv: x must be 4-byte aligned, y element-aligned");
+    if (a.hc_fuse) {
+        QW4N_REQUIRE(a.hc_count > 0u && a.hc_count <= 8u, "nvfp4_gemv: hc_count out of range");
+        QW4N_REQUIRE(has(a.hc_x, span(a.rows, hs, a.hc_count * a.n, 2u)), "nvfp4_gemv: hc_x view too small");
+        QW4N_REQUIRE(has(a.hc_inj, span(a.rows, is, a.hc_count, 2u)), "nvfp4_gemv: hc_inj view too small");
+    }
+    void* st = s.raw_stream();
+    for (uint32_t r0 = 0u; r0 < a.rows; r0 += QW4_MAX_ROWS) {
+        const uint32_t rr = min_u32(QW4_MAX_ROWS, a.rows - r0);
+        detail::Qw4Nvfp4GemvParams p{};
+        p.n              = a.n;
+        p.k              = a.k;
+        p.rows           = rr;
+        p.x_stride       = xs;
+        p.y_stride       = ys;
+        p.out_f32        = a.out_f32 ? 1u : 0u;
+        p.hc_fuse        = a.hc_fuse ? 1u : 0u;
+        p.hc_count       = a.hc_count;
+        p.hc_row_stride  = hs;
+        p.inj_stride     = is;
+        p.has_tensor_ptr = tptr ? 1u : 0u;
+        p.tensor_scale   = a.tensor_scale;
+        const BufferView xv = a.x.slice(uint64_t(r0) * xs * 2u, span(rr, xs, a.k, 2u));
+        const BufferView yv = a.y.slice(uint64_t(r0) * ys * yb, span(rr, ys, a.n, yb));
+        uint16_t*        hx = a.hc_fuse ? a.hc_x.slice(uint64_t(r0) * hs * 2u, span(rr, hs, a.hc_count * a.n, 2u))
+                                              .dev_ptr<uint16_t>()
+                                        : nullptr;
+        const uint16_t*  hi = a.hc_fuse ? a.hc_inj.slice(uint64_t(r0) * is * 2u, span(rr, is, a.hc_count, 2u))
+                                              .dev_ptr<const uint16_t>()
+                                        : nullptr;
+        QW4N_TRY(detail::launch_nvfp4_gemv(st, p, xv.dev_ptr<const uint16_t>(), a.w.dev_ptr<const uint8_t>(),
+                                           a.s_block.dev_ptr<const uint8_t>(),
+                                           tptr ? a.s_tensor.dev_ptr<const float>() : nullptr, yv.dev_ptr<void>(), hx,
+                                           hi));
+    }
+    return Status::Ok();
+}
+
+// =================================================================================================================
+// Exact routed experts (R = 1..8)
+// =================================================================================================================
+Status nvfp4_moe_gate_up_exact(CudaStream& s, const Nvfp4MoeGateUpArgs& a) {
+    QW4N_TRY(check_experts(a.ew));
+    QW4N_REQUIRE(tensor_scales_aligned(a.ew), "nvfp4_moe_gate_up: expert tensor scales must be 4-byte aligned");
+    const uint32_t xs = or_default(a.x_stride, a.ew.d_model);
+    QW4N_REQUIRE(a.rows > 0u && a.rows <= QW4_MAX_ROWS && a.top_k > 0u && a.top_k <= 16u,
+                 "nvfp4_moe_gate_up: rows must be 1..8 and top_k 1..16");
+    QW4N_REQUIRE((xs % 2u) == 0u && xs >= a.ew.d_model, "nvfp4_moe_gate_up: x_stride must be even and >= d_model");
+    QW4N_REQUIRE(has(a.x, span(a.rows, xs, a.ew.d_model, 2u)), "nvfp4_moe_gate_up: x view too small");
+    QW4N_REQUIRE(aligned(a.x, 4u), "nvfp4_moe_gate_up: x must be 4-byte aligned");
+    const uint64_t P = uint64_t(a.rows) * a.top_k;
+    QW4N_REQUIRE(has(a.ids, P * 4u) && has(a.union_ids, P * 4u) && has(a.union_count, 4u),
+                 "nvfp4_moe_gate_up: routing views too small");
+    QW4N_REQUIRE(has(a.h, P * a.ew.d_ff * 2u), "nvfp4_moe_gate_up: h view too small");
+    const detail::Qw4Nvfp4ExpertParams p{a.rows, a.top_k, a.ew.d_model, a.ew.d_ff, xs, a.ew.n_experts, 0u, 0u};
+    return detail::launch_nvfp4_moe_gate_up(s.raw_stream(), p, a.rows * a.top_k, a.x.dev_ptr<const uint16_t>(),
+                                            a.ids.dev_ptr<const int32_t>(), a.union_ids.dev_ptr<const int32_t>(),
+                                            a.union_count.dev_ptr<const uint32_t>(), expert_ptrs(a.ew),
+                                            a.h.dev_ptr<uint16_t>());
+}
+
+Status nvfp4_moe_down_exact(CudaStream& s, const Nvfp4MoeDownArgs& a) {
+    QW4N_TRY(check_experts(a.ew));
+    QW4N_REQUIRE(tensor_scales_aligned(a.ew), "nvfp4_moe_down: expert tensor scales must be 4-byte aligned");
+    QW4N_REQUIRE(a.rows > 0u && a.rows <= QW4_MAX_ROWS && a.top_k > 0u && a.top_k <= 16u,
+                 "nvfp4_moe_down: rows must be 1..8 and top_k 1..16");
+    const uint64_t P = uint64_t(a.rows) * a.top_k;
+    QW4N_REQUIRE(has(a.h, P * a.ew.d_ff * 2u), "nvfp4_moe_down: h view too small");
+    QW4N_REQUIRE(aligned(a.h, 4u), "nvfp4_moe_down: h must be 4-byte aligned");
+    QW4N_REQUIRE(has(a.ids, P * 4u) && has(a.weights, P * 2u) && has(a.union_ids, P * 4u) && has(a.union_count, 4u),
+                 "nvfp4_moe_down: routing views too small");
+    QW4N_REQUIRE(has(a.y, P * a.ew.d_model * 2u), "nvfp4_moe_down: y view too small");
+    const detail::Qw4Nvfp4ExpertParams p{a.rows, a.top_k, a.ew.d_model, a.ew.d_ff, a.ew.d_ff, a.ew.n_experts, 0u, 0u};
+    return detail::launch_nvfp4_moe_down(s.raw_stream(), p, a.rows * a.top_k, a.h.dev_ptr<const uint16_t>(),
+                                         a.ids.dev_ptr<const int32_t>(), a.weights.dev_ptr<const uint16_t>(),
+                                         a.union_ids.dev_ptr<const int32_t>(), a.union_count.dev_ptr<const uint32_t>(),
+                                         expert_ptrs(a.ew), a.y.dev_ptr<uint16_t>());
+}
+
+Status nvfp4_moe_exact(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs& a) {
+    QW4N_REQUIRE(a.rows > 0u && a.rows <= QW4_MAX_ROWS, "nvfp4_moe_exact: rows must be 1..8");
+    QW4N_REQUIRE(k.ready(), "nvfp4_moe_exact: kernels not initialised");
+    QW4N_TRY(validate_layer(a, a.rows, true));
+    const Nvfp4ExpertWeights& ew = a.experts;
+    const uint32_t D = ew.d_model, E = ew.n_experts, Is = a.shared_ff;
+
+    // Router logits + shared expert gate / up + scalar gate (independent of routing), exactly like moe_layer.
+    Bf16GemvArgs g{};
+    g.x = a.x; g.w = a.w_router; g.y = a.logits; g.rows = a.rows; g.n = E; g.k = D;
+    QW4N_TRY(k.bf16_gemv(s, g));
+    g.w = a.w_sh_gate; g.y = a.sh_g; g.n = Is;
+    QW4N_TRY(k.bf16_gemv(s, g));
+    g.w = a.w_sh_up; g.y = a.sh_u;
+    QW4N_TRY(k.bf16_gemv(s, g));
+    g.w = a.w_sh_gate_scalar; g.y = a.sh_gate; g.n = 1u;
+    QW4N_TRY(k.bf16_gemv(s, g));
+
+    const MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, a.rows, E, a.top_k, E};
+    QW4N_TRY(k.moe_route(s, ra));
+    const SwigluArgs sw{a.sh_g, a.sh_u, a.sh_h, a.rows, Is, 0u, 0u, 0u};
+    QW4N_TRY(k.swiglu(s, sw));
+
+    const MoeUnionArgs ua{a.ids, a.union_ids, a.union_count, a.rows, a.top_k, E};
+    QW4N_TRY(k.moe_union(s, ua));
+    Bf16GemvArgs gd{};
+    gd.x = a.sh_h; gd.w = a.w_sh_down; gd.y = a.sh_out; gd.rows = a.rows; gd.n = D; gd.k = Is;
+    QW4N_TRY(k.bf16_gemv(s, gd));
+
+    Nvfp4MoeGateUpArgs gu{};
+    gu.x = a.x; gu.ids = a.ids; gu.union_ids = a.union_ids; gu.union_count = a.union_count; gu.h = a.h;
+    gu.ew = ew; gu.rows = a.rows; gu.top_k = a.top_k;
+    QW4N_TRY(nvfp4_moe_gate_up_exact(s, gu));
+
+    Nvfp4MoeDownArgs dn{};
+    dn.h = a.h; dn.ids = a.ids; dn.weights = a.weights; dn.union_ids = a.union_ids; dn.union_count = a.union_count;
+    dn.y = a.y_experts; dn.ew = ew; dn.rows = a.rows; dn.top_k = a.top_k;
+    QW4N_TRY(nvfp4_moe_down_exact(s, dn));
+
+    return k.moe_combine(s, combine_args(a));
+}
+
+Status nvfp4_moe_exact_chunked(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs& a) {
+    QW4N_REQUIRE(a.rows > 0u, "nvfp4_moe_exact_chunked: rows must be > 0");
+    QW4N_REQUIRE(k.ready(), "nvfp4_moe_exact_chunked: kernels not initialised");
+    if (a.rows <= QW4_MAX_ROWS) {
+        return nvfp4_moe_exact(k, s, a);
+    }
+    QW4N_TRY(validate_layer(a, a.rows, true)); // every slice is in bounds before the first launch
+    for (uint32_t r0 = 0u; r0 < a.rows; r0 += QW4_MAX_ROWS) {
+        const uint32_t rr = min_u32(QW4_MAX_ROWS, a.rows - r0);
+        QW4N_TRY(nvfp4_moe_exact(k, s, slice_rows(a, r0, rr)));
+    }
+    return Status::Ok();
+}
+
+// =================================================================================================================
+// MMA fast path (rows >= 8)
+// =================================================================================================================
+uint64_t nvfp4_group_ws_bytes(uint32_t rows, uint32_t top_k, uint32_t n_experts) noexcept {
+    return detail::nvfp4_ws_layout(rows, top_k, n_experts).words * 4u;
+}
+
+bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs& a, const BufferView& group_ws,
+                   Status* err) {
+    reset(err);
+    if (!mma_enabled() || a.rows < kMmaMinRows) {
+        return false;
+    }
+    const Nvfp4ExpertWeights& ew = a.experts;
+    const uint32_t R = a.rows, K = a.top_k, D = ew.d_model, I = ew.d_ff, E = ew.n_experts, Is = a.shared_ff;
+    QW4N_MREQUIRE(k.ready(), "nvfp4_moe_mma: kernels not initialised");
+    QW4N_MREQUIRE(D > 0u && I > 0u && E > 0u && Is > 0u, "nvfp4_moe_mma: empty shape");
+    QW4N_MREQUIRE(E <= 1024u && K > 0u && K <= 16u && K <= E, "nvfp4_moe_mma: bad n_experts / top_k");
+    if ((D % kNvfp4KAlign) != 0u || (I % kNvfp4KAlign) != 0u || (Is % 8u) != 0u) {
+        return false; // MMA tiling (64-wide N tiles, 32-wide K steps) / uint4 GEMV loads impossible: not handled
+    }
+    const uint64_t P = uint64_t(R) * K;
+    if (P > 0xFFFFFFFFull || detail::nvfp4_ws_layout(R, K, E).max_tiles > 65535u || R > 65535u) {
+        return false; // grid limits: not handled
+    }
+    QW4N_MTRY(validate_layer(a, R, false));
+    QW4N_MREQUIRE(has(group_ws, nvfp4_group_ws_bytes(R, K, E)) && aligned(group_ws, 4u),
+                  "nvfp4_moe_mma: group_ws too small or misaligned");
+    // Vector-load alignment of the fast kernels (else: not handled).
+    if (!aligned(a.x, 16u) || !aligned(a.h, 16u) || !aligned(a.sh_h, 16u) || !aligned(a.w_router, 16u) ||
+        !aligned(a.w_sh_gate, 16u) || !aligned(a.w_sh_up, 16u) || !aligned(a.w_sh_down, 16u) ||
+        !aligned(a.w_sh_gate_scalar, 16u) || !aligned(ew.w_gate, 4u) || !aligned(ew.w_up, 4u) ||
+        !aligned(ew.w_down, 4u) || !tensor_scales_aligned(ew) || !aligned(a.y_experts, 4u) || !aligned(a.ids, 4u)) {
+        return false;
+    }
+
+    void* st = s.raw_stream();
+
+    // 1. Router logits + shared-expert scalar gate: bitwise replicas of the exact GEMV (routing == exact path).
+    QW4N_MTRY(prefill::detail::launch_prefill_gemv_rows(st, gemv_params(R, E, D, D, E), a.x.dev_ptr<const uint16_t>(),
+                                                        a.w_router.dev_ptr<const uint16_t>(), a.logits.dev_ptr<void>(),
+                                                        nullptr, nullptr));
+    QW4N_MTRY(prefill::detail::launch_prefill_gemv_rows(st, gemv_params(R, 1u, D, D, 1u), a.x.dev_ptr<const uint16_t>(),
+                                                        a.w_sh_gate_scalar.dev_ptr<const uint16_t>(),
+                                                        a.sh_gate.dev_ptr<void>(), nullptr, nullptr));
+    // 2. Shared expert gate / up projections (tensor cores, one BF16 rounding).
+    QW4N_MTRY(gemm_or_exact(st, a.x, D, a.w_sh_gate, a.sh_g, Is, R, Is, D));
+    QW4N_MTRY(gemm_or_exact(st, a.x, D, a.w_sh_up, a.sh_u, Is, R, Is, D));
+    // 3. Exact routing (any rows): softmax -> top-k (value desc, id asc) -> renormalised BF16 weights.
+    const MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, R, E, K, E};
+    QW4N_MTRY(k.moe_route(s, ra));
+    // 4. Shared expert SwiGLU + down projection.
+    const SwigluArgs sw{a.sh_g, a.sh_u, a.sh_h, R, Is, 0u, 0u, 0u};
+    QW4N_MTRY(k.swiglu(s, sw));
+    QW4N_MTRY(gemm_or_exact(st, a.sh_h, Is, a.w_sh_down, a.sh_out, D, R, D, Is));
+    // 5. Routed experts: expert-grouped NVFP4 W4A16 MMA GEMMs.
+    detail::Nvfp4GroupLaunch m{};
+    m.x         = a.x.dev_ptr<const uint16_t>();
+    m.ids       = a.ids.dev_ptr<const int32_t>();
+    m.weights   = a.weights.dev_ptr<const uint16_t>();
+    m.w         = expert_ptrs(ew);
+    m.h         = a.h.dev_ptr<uint16_t>();
+    m.y         = a.y_experts.dev_ptr<uint16_t>();
+    m.ws        = group_ws.dev_ptr<void>();
+    m.rows      = R;
+    m.top_k     = K;
+    m.n_experts = E;
+    m.d_model   = D;
+    m.d_ff      = I;
+    QW4N_MTRY(detail::launch_nvfp4_moe_experts_mma(st, m));
+    // 6. Exact combine (ascending expert id) + shared expert gate + fused HcWrite: the ONLY caller-visible write.
+    QW4N_MTRY(k.moe_combine(s, combine_args(a)));
+    return true;
+}
+
+#undef QW4N_MTRY
+#undef QW4N_MREQUIRE
+#undef QW4N_TRY
+#undef QW4N_REQUIRE
+
+} // namespace stator::qwen4::nvfp4
