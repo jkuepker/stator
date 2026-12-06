@@ -193,15 +193,21 @@ struct Qwen4Weights::Impl {
             if (e->desc.dtype != static_cast<uint16_t>(DType::FP4_E2M1_PACKED)) {
                 return werr(name + ": NVFP4_G16 requires FP4_E2M1_PACKED dtype");
             }
-            if (e->desc.group_size != nvfp4::kNvfp4GroupSize) return werr(name + ": NVFP4_G16 requires group_size == 16");
+            if (static_cast<uint32_t>(e->desc.group_size) != nvfp4::kNvfp4GroupSize) {
+                return werr(name + ": NVFP4_G16 requires group_size == 16");
+            }
             const bool shape2 = e->desc.ndim == 2 && e->desc.shape[0] == n && e->desc.shape[1] == k;
             const bool shape3 = e->desc.ndim == 3 && e->desc.shape[0] == 1u && e->desc.shape[1] == n && e->desc.shape[2] == k;
             if (!shape2 && !shape3) {
                 return werr(name + ": NVFP4_G16 shape mismatch vs [" + std::to_string(n) + ", " + std::to_string(k) + "]");
             }
+            // bind_projection itself needs only K % 16 == 0, but EVERY consumer of a dense NVFP4 weight needs K % 64:
+            // nvfp4_gemv_exact rejects K % 64 != 0 (InvalidArgument at the first decode; its kernel lane mapping covers 64
+            // columns per step) and the W4A8 GEMM declines it. Fail at load instead of at the first token. Qwen4-35B
+            // shapes are all multiples of 64 (K in {D = 2048, hc*D = 8192, hc_lowrank = 256, Is = 512, Hv*128, Hq*hd}).
             if (k == 0 || n == 0 || (k % nvfp4::kNvfp4KAlign) != 0 || n > 0xFFFFFFFFull || k > 0xFFFFFFFFull) {
-                return werr(name + ": NVFP4_G16 dense requires K % 64 == 0 (got N=" + std::to_string(n) + ", K=" +
-                            std::to_string(k) + ")");
+                return werr(name + ": NVFP4_G16 dense requires K % 64 == 0 (nvfp4_gemv_exact contract; got N=" +
+                            std::to_string(n) + ", K=" + std::to_string(k) + ")");
             }
             const uint32_t n32 = static_cast<uint32_t>(n), k32 = static_cast<uint32_t>(k);
             const uint64_t expect_data = nvfp4::Nvfp4ExpertWeights::data_bytes(1u, n32, k32);

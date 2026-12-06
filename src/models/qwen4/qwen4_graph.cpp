@@ -249,10 +249,10 @@ struct Qwen4Engine::Impl {
         RequestMetrics    m;
         Clock::time_point t0, t_dec;
         bool              done = false;
-        // v0.8: false while this request is routed through the batched R = 1 decode (concurrency >= 2) instead of serial
-        // MTP spec_step. Recomputed by worker_loop every iteration; MTP-side draft state (spec_xprev, MTP KV / QSA plane)
-        // simply goes stale while false, which can only lower acceptance (every draft is re-verified by the exact trunk
-        // pass), never change a T = 0 token.
+        // v0.8: set to false (STICKY) the first time worker_loop routes this request through the batched R = 1 decode
+        // (concurrency >= 2) instead of serial MTP spec_step. decode_batch never writes the MTP KV / QSA plane or
+        // spec_xprev, so letting the request return to spec_step would read stale MTP state (KV pages are not zeroed on
+        // reuse) and feed junk drafts into the engine-global mtp_opt acceptance tracker. Never reset to true.
         bool              mtp_eligible = true;
     };
     struct Pending {
@@ -2103,9 +2103,11 @@ struct Qwen4Engine::Impl {
             std::vector<Active*> batch_greedy;
             std::vector<Active*> serial;
             // v0.8: with >= 2 requests that CAN share a batched R = 1 decode (live, greedy, no logit_bias), batched decode
-            // beats serial MTP spec_step, so those requests skip MTP this iteration. Recomputed every iteration (a request
-            // returns to spec_step when concurrency drops back to 1). Both directions are trunk-safe: decode_batch and
-            // commit_verify each leave seq_len, the GDN / conv / PLE cursors, ple_ctx and the trunk QSA tails consistent.
+            // beats serial MTP spec_step, so those requests are demoted (mtp_eligible = false, sticky: see Active). The
+            // count is of batchable requests, not all live ones: decode_batch only ever batches `batch_greedy`, T > 0 /
+            // logit_bias requests stay serial, so demoting the lone greedy request next to a T > 0 one would just lose
+            // its speculation (batch of 1 == decode_one). c = 1 never demotes. spec -> batch is trunk-safe: decode_batch
+            // and commit_verify each leave seq_len, the GDN / conv / PLE cursors, ple_ctx and the trunk QSA tails consistent.
             uint32_t batchable = 0;
             for (const Active& a : active) {
                 if (!a.done && a.req.sampling.temperature <= 0.0f && a.req.sampling.logit_bias.empty()) ++batchable;
@@ -2114,7 +2116,6 @@ struct Qwen4Engine::Impl {
                                     mtp_auto_batch_enabled();
             for (Active& a : active) {
                 if (a.done) continue;
-                a.mtp_eligible = true;
                 if (auto_batch && a.req.sampling.temperature <= 0.0f && a.req.sampling.logit_bias.empty() &&
                     batch_greedy.size() < kMaxBatchDecode) {
                     a.mtp_eligible = false; // lands in batch_greedy below (!use_spec), within the batch capacity
@@ -2263,11 +2264,13 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     if ((I.D % 16u) == 0u && I.D <= kHeadScreenMaxDim && (I.w->lm_head.dev_addr % 16u) == 0u) {
         Q4_TRY(head_screen_build(*I.dev, *I.stream, I.w->lm_head, I.V, I.D, &I.head_screen));
     }
-    // v0.7 (B) / v0.8: NVFP4 draft head (~0.56 B/weight of lm_head), built whenever the HeadScreen is (also with --spec off and
-    // for BatchDecode: the 2-tier lossless NVFP4 -> FP8 screen). Read at startup; the per-step record-time check of
-    // STATOR_NO_V07_NVFP4_DRAFT_HEAD still falls back to the FP8 screen.
-    const bool build_draft_nvfp4 = nvfp4_draft_head_enabled();
-    if (build_draft_nvfp4 && (I.D % 32u) == 0u && I.D <= kHeadScreenMaxDim && (I.w->lm_head.dev_addr % 16u) == 0u) {
+    // v0.7 (B) / v0.8: NVFP4 head (~0.56 B/weight of lm_head), built whenever the FP8 HeadScreen is valid and D % 32 == 0 and either
+    // the v0.8 Tier-1 NVFP4 HeadScreen is enabled (also --spec off / BatchDecode, independent of
+    // STATOR_NO_V07_NVFP4_DRAFT_HEAD) or MTP drafting can use it as the v0.7 draft head. Read at startup; the per-step
+    // record-time checks still fall back to the FP8 screen. (head_screen.valid() implies D % 16, D <= kHeadScreenMaxDim
+    // and a 16 B aligned lm_head.)
+    if (I.head_screen.valid() && (I.D % 32u) == 0u &&
+        (nvfp4_head_screen_enabled() || (I.mtp_on && nvfp4_draft_head_enabled()))) {
         Q4_TRY(head_screen_build_draft_nvfp4(*I.dev, *I.stream, I.w->lm_head, I.V, I.D, &I.head_screen));
     }
     if (!I.states.empty()) {

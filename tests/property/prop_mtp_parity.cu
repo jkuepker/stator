@@ -21,7 +21,7 @@
 //      MTP pool groups, mtp_krows[0..a-1] and spec_xprev are bit-identical to the eager K + 1 row chain for every a.
 //   5. (v0.8, engine level) `--spec mtp` concurrency >= 2 auto-batch: greedy requests are routed through the batched R = 1
 //      decode instead of serial spec_step. T = 0 token streams must equal `--spec off` exactly at c = 1 and c = 4
-//      (submitted together AND staggered, so the worker flips spec -> batch -> spec mid-flight), with the auto-batch
+//      (submitted together AND staggered, so request 0 is demoted from spec_step to batched decode mid-flight; the demotion is sticky), with the auto-batch
 //      default AND with STATOR_NO_V08_MTP_AUTO_BATCH=1 (rollback: every request keeps proposing drafts; with auto-batch the
 //      total proposed drafts is strictly smaller). Needs a Qwen4 bundle with mtp.layers.0: $STATOR_QWEN4_FIXTURE_DIR/tiny.stator
 //      (written by tests/qwen4/test_qwen4_forward), else ./qwen4_forward_fixture/tiny.stator, else (with --gpu only)
@@ -1419,8 +1419,13 @@ void prop_mtp_auto_batch_engine() {
         const Wave    tg = run_wave(*on, prompts, max_toks, false);
         const Wave    st = run_wave(*on, prompts, max_toks, true);
         chk(all_match(tg, ref, max_toks), "auto-batch default, c=4 together: T=0 tokens == spec off");
-        chk(all_match(st, ref, max_toks), "auto-batch default, c=4 staggered (spec -> batch -> spec): T=0 tokens == spec off");
+        chk(all_match(st, ref, max_toks),
+            "auto-batch default, c=4 staggered (request 0: spec_step -> sticky demotion -> batched/plain decode): T=0 tokens == spec off");
         proposed_default = tg.proposed_total + st.proposed_total;
+        // Demotion is per request, never engine-global: a fresh c=1 request after the c=4 waves speculates again.
+        const Wave one = run_wave(*on, {prompts[0]}, {kShort}, false);
+        chk(all_match(one, {ref[0]}, {kShort}) && one.proposed[0] > 0,
+            "auto-batch default: c=1 after c=4 waves still speculates and matches spec off (demotion is per request)");
     }
     {
         EnvGuard      rollback("STATOR_NO_V08_MTP_AUTO_BATCH", "1"); // rollback: serial spec_step at any concurrency
