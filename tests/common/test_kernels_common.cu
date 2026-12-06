@@ -543,6 +543,170 @@ void test_greedy_feedback(Gpu& g) {
     check_slot(hp<TokenFeedbackSlot>(fb), t, kR, "greedy feedback: slot fields (n = R, -1 fill, flags 2, ids kept)");
 }
 
+// Deterministic seeded randomized property test for st_dispatch_sample_greedy across rows in {1,2,4,8,9,16,17,32}:
+// covers exact ties (including cross-warp and -0/+0), -inf, NaN, subnormal edges, non-tight vocab_stride with
+// poisoned padding, softcap rows-exact parity, and bit-exact agreement with CPU argmax.
+void test_greedy_batch_property(Gpu& g) {
+    std::mt19937_64    rng(0xC16BA7C420260001ULL);
+    const uint32_t     row_counts[] = {1u, 2u, 4u, 8u, 9u, 16u, 17u, 32u};
+    const uint32_t     vocabs[]     = {1u, 33u, 1025u, 3077u};
+    const uint32_t     pads[]       = {1u, 7u, 19u, 64u};
+    constexpr float    kDenormMin   = std::numeric_limits<float>::denorm_min();
+    constexpr float    kSubA        = 1.0e-40f;
+    constexpr float    kSubB        = 3.0e-40f;
+    constexpr int32_t  kGuardTok    = -777777;
+    constexpr uint32_t kGuardLen    = 4u;
+
+    uint32_t    total_trials = 0u;
+    uint32_t    total_rows   = 0u;
+    uint32_t    cpu_mism     = 0u;
+    uint32_t    row1_mism    = 0u;
+    uint32_t    guard_bad    = 0u;
+    std::string first_fail;
+
+    for (size_t ri = 0u; ri < sizeof(row_counts) / sizeof(row_counts[0]); ++ri) {
+        const uint32_t R = row_counts[ri];
+        for (uint32_t trial = 0u; trial < 4u; ++trial) {
+            const uint32_t vocab  = (trial < 3u) ? vocabs[(ri + trial) % 4u]
+                                                 : static_cast<uint32_t>(1u + (rng() % 4096u));
+            const uint32_t pad    = pads[(ri * 3u + trial) % 4u] + static_cast<uint32_t>(rng() % 17u);
+            const uint32_t stride = vocab + pad; // always non-tight: vocab_stride > vocab_real
+            const float    cap    = (trial == 3u) ? 30.0f : 0.0f;
+
+            std::vector<float> host(static_cast<size_t>(R) * stride, 0.0f);
+            for (uint32_t r = 0u; r < R; ++r) {
+                float*         row  = host.data() + static_cast<size_t>(r) * stride;
+                const uint32_t mode = static_cast<uint32_t>((r + trial + ri) % 8u);
+                for (uint32_t i = 0u; i < vocab; ++i) {
+                    switch (mode) {
+                        case 0u: // random floats with occasional NaN
+                            row[i] = (rng() % 23u == 0u) ? kNaN : urand(rng, -50.0f, 50.0f);
+                            break;
+                        case 1u: // discrete grid -> frequent exact ties across warps
+                            row[i] = static_cast<float>(rng() % 16u) - 8.0f;
+                            if (rng() % 31u == 0u) {
+                                row[i] = kNaN;
+                            }
+                            break;
+                        case 2u: // subnormal-only regime (positive & negative subnormals + -0/+0 + -inf)
+                            switch (rng() % 6u) {
+                                case 0u: row[i] = -kInf; break;
+                                case 1u: row[i] = -kDenormMin; break;
+                                case 2u: row[i] = -0.0f; break;
+                                case 3u: row[i] = 0.0f; break;
+                                case 4u: row[i] = kDenormMin; break;
+                                default: row[i] = (rng() & 1u) ? kSubA : kSubB; break;
+                            }
+                            break;
+                        case 3u: // all -inf with sporadic NaN (and optional single negative subnormal winner)
+                            row[i] = (rng() & 1u) ? -kInf : kNaN;
+                            break;
+                        case 4u: // all NaN -> must return 0
+                            row[i] = kNaN;
+                            break;
+                        case 5u: // -0.0f / +0.0f max ties among negative values
+                            row[i] = (rng() % 5u == 0u) ? ((rng() & 1u) ? -0.0f : 0.0f) : urand(rng, -20.0f, -0.01f);
+                            break;
+                        case 6u: // +inf ties + large values (tests softcap saturation too)
+                            row[i] = (rng() % 19u == 0u) ? kInf : urand(rng, -1e5f, 1e5f);
+                            break;
+                        default: // subnormals strictly beating -inf and NaN
+                            row[i] = (rng() % 7u == 0u) ? kNaN : -kInf;
+                            break;
+                    }
+                }
+                if (mode == 3u && vocab >= 2u && (rng() & 1u) != 0u) {
+                    row[rng() % vocab] = -kDenormMin;
+                }
+                if (mode == 7u) {
+                    const uint32_t w1 = static_cast<uint32_t>(rng() % vocab);
+                    const uint32_t w2 = static_cast<uint32_t>(rng() % vocab);
+                    row[w1]           = kSubA;
+                    row[w2]           = kSubA; // exact subnormal tie -> min(w1, w2) must win
+                }
+                // Poison non-tight padding columns [vocab, stride): must never be selected.
+                for (uint32_t i = vocab; i < stride; ++i) {
+                    const uint32_t sel = (i + r) % 4u;
+                    row[i]             = (sel == 0u) ? kInf
+                                                     : (sel == 1u ? std::numeric_limits<float>::max()
+                                                                  : (sel == 2u ? 1e30f : kNaN));
+                }
+            }
+
+            CudaBuffer logits = make_f32(*g.dev, host);
+            CudaBuffer tok_b  = must_alloc(*g.dev, static_cast<uint64_t>(R + kGuardLen) * 4u);
+            CudaBuffer tok_1  = must_alloc(*g.dev, static_cast<uint64_t>(R) * 4u);
+            int32_t*   tb     = hp<int32_t>(tok_b);
+            int32_t*   t1     = hp<int32_t>(tok_1);
+            for (uint32_t i = 0u; i < R + kGuardLen; ++i) {
+                tb[i] = kGuardTok;
+            }
+            for (uint32_t i = 0u; i < R; ++i) {
+                t1[i] = kGuardTok;
+            }
+
+            SamplerDispatchParams pb =
+                make_params(logits.view(0, static_cast<uint64_t>(R) * stride * 4u),
+                            tok_b.view(0, static_cast<uint64_t>(R) * 4u), R, vocab, stride);
+            pb.logit_softcap = cap;
+            if (!dispatch_ok(st_dispatch_sample_greedy(*g.stream, pb),
+                             "greedy batch property R=" + std::to_string(R))) {
+                return;
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                SamplerDispatchParams p1 =
+                    make_params(logits.view(static_cast<uint64_t>(r) * stride * 4u, static_cast<uint64_t>(stride) * 4u),
+                                tok_1.view(static_cast<uint64_t>(r) * 4u, 4u), 1u, vocab, stride);
+                p1.logit_softcap = cap;
+                if (!dispatch_ok(st_dispatch_sample_greedy(*g.stream, p1),
+                                 "greedy 1-row property R=" + std::to_string(R))) {
+                    return;
+                }
+            }
+            must_sync(*g.stream, "greedy batch property");
+
+            ++total_trials;
+            total_rows += R;
+            for (uint32_t r = 0u; r < R; ++r) {
+                if (tb[r] != t1[r]) {
+                    ++row1_mism;
+                    if (first_fail.empty()) {
+                        first_fail = "R=" + std::to_string(R) + " trial=" + std::to_string(trial) +
+                                     " r=" + std::to_string(r) + " batch=" + std::to_string(tb[r]) +
+                                     " row1=" + std::to_string(t1[r]);
+                    }
+                }
+                if (cap == 0.0f) {
+                    const int32_t ref = static_cast<int32_t>(
+                        cpu_greedy(host.data() + static_cast<size_t>(r) * stride, vocab));
+                    if (tb[r] != ref) {
+                        ++cpu_mism;
+                        if (first_fail.empty()) {
+                            first_fail = "R=" + std::to_string(R) + " trial=" + std::to_string(trial) +
+                                         " r=" + std::to_string(r) + " got=" + std::to_string(tb[r]) +
+                                         " cpu=" + std::to_string(ref);
+                        }
+                    }
+                }
+            }
+            for (uint32_t j = 0u; j < kGuardLen; ++j) {
+                if (tb[R + j] != kGuardTok) {
+                    ++guard_bad;
+                }
+            }
+        }
+    }
+
+    check(cpu_mism == 0u,
+          "greedy batch property (R in {1,2,4,8,9,16,17,32}): bit-exact vs CPU argmax across " +
+              std::to_string(total_trials) + " randomized trials (" + std::to_string(total_rows) + " rows)",
+          first_fail);
+    check(row1_mism == 0u,
+          "greedy batch property (R in {1,2,4,8,9,16,17,32}): R-row dispatch == 1-row dispatch (cap=0 & cap=30)",
+          first_fail);
+    check(guard_bad == 0u, "greedy batch property: out_tokens_i32 trailing sentinels untouched");
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Validation
 // ---------------------------------------------------------------------------------------------------------------------
@@ -568,7 +732,7 @@ void test_validation(Gpu& g) {
     };
     std::vector<VCase> cases;
     cases.push_back({"rows = 0", false, [](SamplerDispatchParams& p) { p.rows = 0u; }});
-    cases.push_back({"rows = 9", false, [](SamplerDispatchParams& p) { p.rows = 9u; }});
+    cases.push_back({"rows = 65536", false, [](SamplerDispatchParams& p) { p.rows = 65536u; }});
     cases.push_back({"vocab_real = 0", false, [](SamplerDispatchParams& p) { p.vocab_real = 0u; }});
     cases.push_back({"vocab_real > vocab_stride", false, [](SamplerDispatchParams& p) { p.vocab_real = 17u; }});
     cases.push_back({"top_p = 0", false, [](SamplerDispatchParams& p) { p.top_p = 0.0f; }});
@@ -607,6 +771,48 @@ void test_validation(Gpu& g) {
         const Status st =
             c.mode_b ? st_dispatch_sample_mode_b(*g.stream, p) : st_dispatch_sample_greedy(*g.stream, p);
         check(st.code == ErrorCode::InvalidArgument, "validation: " + c.name + " -> InvalidArgument", st.message);
+    }
+    // Multi-row (> kMaxTokensPerStep) validation split with buffers sized for 16 rows so only the rows cap triggers:
+    //   * greedy without out_feedback allows rows in [1, 65535] (e.g. 9, 16)
+    //   * greedy with out_feedback and mode_b still reject rows = 9, 16
+    {
+        constexpr uint32_t kMaxR = 16u;
+        constexpr uint32_t kV16  = 10u;
+        constexpr uint32_t kS16  = 16u;
+        CudaBuffer         lg16  = must_alloc(*g.dev, static_cast<uint64_t>(kMaxR) * kS16 * 4u);
+        CudaBuffer         tk16  = must_alloc(*g.dev, static_cast<uint64_t>(kMaxR) * 4u);
+        CudaBuffer         dr16  = must_alloc(*g.dev, static_cast<uint64_t>(kMaxR - 1u) * kS16 * 4u);
+        for (uint32_t i = 0u; i < (kMaxR - 1u) * kS16; ++i) {
+            hp<float>(dr16)[i] = 0.1f;
+        }
+        for (const uint32_t R : {9u, 16u}) {
+            const std::string rs = std::to_string(R);
+            {
+                SamplerDispatchParams p = make_params(lg16.view(0, static_cast<uint64_t>(R) * kS16 * 4u),
+                                                      tk16.view(0, static_cast<uint64_t>(R) * 4u), R, kV16, kS16);
+                const Status st = st_dispatch_sample_greedy(*g.stream, p);
+                check(st.ok(), "validation: greedy without feedback rows = " + rs + " -> Ok", st.message);
+            }
+            {
+                SamplerDispatchParams p = make_params(lg16.view(0, static_cast<uint64_t>(R) * kS16 * 4u),
+                                                      tk16.view(0, static_cast<uint64_t>(R) * 4u), R, kV16, kS16);
+                p.out_feedback          = fb.view(0, 64u);
+                const Status st         = st_dispatch_sample_greedy(*g.stream, p);
+                check(st.code == ErrorCode::InvalidArgument && st.message.find("rows") != std::string::npos,
+                      "validation: greedy + out_feedback rows = " + rs + " -> InvalidArgument (rows)", st.message);
+            }
+            for (const float temp : {0.0f, 1.0f}) {
+                SamplerDispatchParams p = make_params(lg16.view(0, static_cast<uint64_t>(R) * kS16 * 4u),
+                                                      tk16.view(0, static_cast<uint64_t>(R) * 4u), R, kV16, kS16);
+                p.temperature           = temp;
+                p.draft_probs_f32       = dr16.view(0, static_cast<uint64_t>(R - 1u) * kS16 * 4u);
+                const Status st         = st_dispatch_sample_mode_b(*g.stream, p);
+                check(st.code == ErrorCode::InvalidArgument && st.message.find("rows") != std::string::npos,
+                      "validation: mode_b (T=" + std::to_string(static_cast<int>(temp)) + ") rows = " + rs +
+                          " -> InvalidArgument (rows)",
+                      st.message);
+            }
+        }
     }
     // Positive controls (valid params launch).
     {
@@ -1290,6 +1496,7 @@ int main() {
     test_greedy_edges(g);
     test_greedy_rows_exact(g);
     test_greedy_feedback(g);
+    test_greedy_batch_property(g);
     test_validation(g);
     test_mode_b_greedy(g);
     test_mode_b_conventions(g);

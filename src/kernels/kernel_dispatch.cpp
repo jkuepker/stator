@@ -5,7 +5,8 @@
 // dispatch is CUDA-graph captured); strings are only built on the error path.
 //
 // Validation (both greedy and Mode B; the sampling fields are checked for greedy too):
-//   1 <= rows <= kMaxTokensPerStep; 1 <= vocab_real <= vocab_stride; vocab_real <= INT32_MAX;
+//   1 <= rows <= kMaxTokensPerStep when mode_b or out_feedback.valid(), else 1 <= rows <= 65535;
+//   1 <= vocab_real <= vocab_stride; vocab_real <= INT32_MAX;
 //   logits_f32 valid, 4 B aligned, size >= ((rows-1) * vocab_stride + vocab_real) * 4;
 //   out_tokens_i32 valid, 4 B aligned, size >= rows * 4;
 //   temperature finite >= 0; 0 < top_p <= 1; top_k >= 0; 0 <= min_p <= 1; logit_softcap finite >= 0;
@@ -51,8 +52,9 @@ Status st_check_view4(const char* fn, const char* name, const BufferView& v, uin
 }
 
 Status st_validate_sampler(const char* fn, const SamplerDispatchParams& p, bool mode_b) {
-    if (p.rows < 1u || p.rows > kMaxTokensPerStep) {
-        return st_invalid(fn, "rows must be in [1, " + st_u64(kMaxTokensPerStep) + "], got " + st_u64(p.rows));
+    const uint32_t max_rows = (mode_b || p.out_feedback.valid()) ? kMaxTokensPerStep : 65535u;
+    if (p.rows < 1u || p.rows > max_rows) {
+        return st_invalid(fn, "rows must be in [1, " + st_u64(max_rows) + "], got " + st_u64(p.rows));
     }
     if (p.vocab_real < 1u) {
         return st_invalid(fn, "vocab_real must be >= 1");
