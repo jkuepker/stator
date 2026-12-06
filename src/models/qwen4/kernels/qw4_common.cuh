@@ -193,7 +193,9 @@ __host__ __device__ __forceinline__ uint4 qw4_philox4x32_10(uint4 ctr, uint2 key
     constexpr uint32_t kM1 = 0xCD9E8D57u;
     constexpr uint32_t kW0 = 0x9E3779B9u;
     constexpr uint32_t kW1 = 0xBB67AE85u;
+#ifdef __CUDA_ARCH__
 #pragma unroll
+#endif
     for (int r = 0; r < 10; ++r) {
         const uint32_t hi0 = qw4_mulhi(kM0, ctr.x);
         const uint32_t lo0 = kM0 * ctr.x;
