@@ -56,6 +56,7 @@ def render_chart(data: dict, out_path: Path):
         "#2DD4BF",  # v0.3.0 teal
         "#818CF8",  # v0.4.0 indigo
         "#34D399",  # v0.5.0 mint
+        "#F59E0B",  # v0.6.0 amber
     ]
 
     img = Image.new("RGB", (W, H), BG)
@@ -93,7 +94,7 @@ def render_chart(data: dict, out_path: Path):
 
     # Top KPI cards (4 cards)
     kpis = data.get("kpis", [])[:4]
-    card_y = 144 * S
+    card_y = 140 * S
     card_h = 104 * S
     gap = 16 * S
     card_w = (W - 2 * pad - 3 * gap) // 4
@@ -108,8 +109,8 @@ def render_chart(data: dict, out_path: Path):
         d.text((x0 + 18 * S, card_y + 78 * S), k.get("note", ""), font=f_kpi_sub, fill=MUTED)
 
     # Two side-by-side panels: Prefill (left) and Decode (right)
-    panel_y = 272 * S
-    panel_h = 372 * S
+    panel_y = 264 * S
+    panel_h = 388 * S
     panel_w = (W - 2 * pad - 20 * S) // 2
 
     panels = [
@@ -134,7 +135,7 @@ def render_chart(data: dict, out_path: Path):
             col = PHASE_COLORS[ph_i % len(PHASE_COLORS)]
             draw_rounded_rect(d, [lx, ly + 3 * S, lx + 10 * S, ly + 13 * S], 2 * S, fill=col)
             d.text((lx + 16 * S, ly), ph_name, font=f_badge, fill=MUTED)
-            lx += int(d.textlength(ph_name, font=f_badge)) + 32 * S
+            lx += int(d.textlength(ph_name, font=f_badge)) + 24 * S
 
         # Find max value for scaling
         max_val = 1.0
@@ -144,14 +145,15 @@ def render_chart(data: dict, out_path: Path):
                     max_val = float(v)
         max_val *= 1.15
 
-        chart_top = panel_y + 84 * S
-        chart_bottom = panel_y + panel_h - 24 * S
+        chart_top = panel_y + 78 * S
+        chart_bottom = panel_y + panel_h - 18 * S
         n_rows = max(1, len(series))
         row_h = (chart_bottom - chart_top) // n_rows
         label_w = 138 * S
         val_w = 88 * S
         bar_x0 = px0 + 22 * S + label_w
         bar_max_w = panel_w - 44 * S - label_w - val_w
+        f_val_row = load_font(10 * S, mono=True) if any(len(r.get("values", [])) >= 6 for r in series) else f_val
 
         # Subtle vertical gridlines
         for frac in (0.25, 0.5, 0.75, 1.0):
@@ -166,8 +168,8 @@ def render_chart(data: dict, out_path: Path):
 
             vals = row.get("values", [])
             n_bars = max(1, len(vals))
-            gap_b = (2 * S) if n_bars >= 5 else (4 * S)
-            bar_h = min(13 * S, max(5 * S, (row_h - 14 * S) // n_bars - gap_b))
+            gap_b = (3 * S) if n_bars >= 6 else ((2 * S) if n_bars >= 5 else (4 * S))
+            bar_h = min(13 * S, max(5 * S, (row_h - 10 * S) // n_bars - gap_b))
             for b_i, val in enumerate(vals):
                 by0 = ry + 6 * S + b_i * (bar_h + gap_b)
                 by1 = by0 + bar_h
@@ -179,7 +181,7 @@ def render_chart(data: dict, out_path: Path):
                 col = PHASE_COLORS[b_i % len(PHASE_COLORS)]
                 draw_rounded_rect(d, [bar_x0, by0, bar_x0 + bw, by1], 3 * S, fill=col)
                 v_str = f"{val:,.0f}" if val >= 100 else f"{val:.1f}"
-                d.text((bar_x0 + bw + 8 * S, by0 - 1 * S), v_str, font=f_val, fill=TEXT if b_i == len(vals) - 1 else MUTED)
+                d.text((bar_x0 + bw + 8 * S, by0 - 2 * S), v_str, font=f_val if b_i == len(vals) - 1 else f_val_row, fill=TEXT if b_i == len(vals) - 1 else MUTED)
 
     # Footer
     footer_l = data.get("footer_left", "Pure C++20 + CUDA SM121 · Zero Python/PyTorch in Hot Path")
