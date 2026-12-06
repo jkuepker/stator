@@ -1,42 +1,24 @@
-# STATE.md — `stator`
-
-**Last Updated:** 2026-12-06
-**Branch:** `main` (`v0.1.0` Milestone 1 complete; starting Phase 2 `v0.2.0`)
+# `STATE.md` — `stator`
 
 ## Current Focus
-
-**Milestone 1 (`v0.1.0` — IEEE-strict `Qwen4-35B-A3B-FP8` MVP on GB10) COMPLETE & VERIFIED.**
-Proceeding directly to **Phase 2 (`v0.2.0`)**: `sm_121a` Tensor Core prefill (`*_mma.cu` / `*_prefill.cu`), full `cudaGraphExec_t` decode/verify capture via `StepControlBlock` + L2 persistence + FP8 `HeadScreen`, and tuned built-in `mtp.layers.0` speculative decoding.
+- **Active Milestone:** Phase 2 (`v0.2.0`) COMPLETE & TAGGED; advancing to **Phase 3 (`v0.3.0`)**: continuous multi-sequence batched decode (`c=4 / c=16`), `32K–128K` context + `O_DIRECT` SSD prefix cache, and calibrated pre-stacked `qwen4-nvfp4` (`~20.5 GiB` wired + native `sm_121a` `mxf4nvf4` kernels + `--prefault-unwired` PLE).
+- **Hardware Target:** `spark1` (`NVIDIA GB10 / sm_121a`, `48 SMs`, `121.69 GiB` unified LPDDR5X, `earlyoom=active`, `missioncntrl-guidance` ~34 GiB standing).
 
 ## Completed & Key Decisions
+- **`v0.1.0` (`3aa80af`):** IEEE-strict eager MVP (`13/13 ctest`, 0 warnings, `KL21 = 0.0750 / 0.0195`, `4K prefill 116 tok/s`, `decode 11.5 tok/s`, `16.0 peak`, `c=4 4.5 tok/s`).
+- **`v0.2.0` (SM121 Tensor Core Prefill + CUDA Graphs + HeadScreen + MTP):**
+  - **Build & Tests:** Release `-DSTATOR_WERROR=ON` (`-j4`, `sm_121a`): **0 compiler/nvcc warnings**, **18/18 `ctest` PASS** (`20.07 s`), including `prop_mtp_parity`, `prop_qwen4_cuda_graph`, `prop_qwen4_prefill`, `test_qwen4_cuda_graph`, `test_qwen4_prefill_mma`.
+  - **Verification (`Qwen4-35B-A3B-FP8`):** Short `KL21 = 0.072966` (`top1=90.02%`, `conf_miss=3/312`), long `KL21 = 0.019786` (`top1=92.14%`, `conf_miss=0/159`); live `T=0` `spec_off == spec_mtp` 0-bit identical; `/server_info` reports `"cuda_graphs_on": true`.
+  - **`localeval` (`spark1`, `2398 MHz`, `11.19–11.43 W`, `46–48 °C`):**
+    - `--spec off`: `4K prefill = 251 tok/s` (`320` marginal, `2.16x` `v0.1.0`, `TTFT 16.36s`), `1K prefill = 147` (`292` marginal), `c=1` peak burst `33.6 tok/s` (`c=4 7.4 tok/s`), median `8.4–8.9 tok/s`.
+    - `--spec mtp`: `4K prefill = 238 tok/s` (`275–530` marginal), **`GSM8K-25 = 0.960` (`24/25`, `0` errors)**, **`46.0%` MTP accept rate (`2,774 / 6,030` across `1,677` drafts)**.
+  - **Root-Cause Diagnostic (`v0.2.0` decode bottleneck):** `stator_ple_gather_seconds = 977.81 s` (~88% of server wall time, GPU idle at `11.2 W`!). With FP8 `.dynamo` + restacked experts consuming `~82 GiB` (`38–39 GiB` free), random tokens faulted cold 4 KB pages from the `19.074 GiB` unwired PLE `mmap` over `/mnt/models` NFS.
 
-- **Phase 0 (`b7afdaa`, `7b319bd`):** `spark1` probe (`fleetq #15958`–`#15960`), architecture blueprint, GB10 roofline roadmap, and `unanimis` `850083b0-f962-4008-ba0d-308c9919d15c` approved. Option B (`Qwen4-35B-A3B-FP8` first) selected.
-- **Milestone 1 (`v0.1.0`):**
-  - Core native C++20 + CUDA (`sm_121a`) runtime (`src/cuda/`, `src/format/`, `src/kernels/`, `src/cache/`, `src/tokenizer/`, `src/server/`, `src/models/registry.cpp`, `src/models/qwen4/`).
-  - Bug fixes & property tests added per mandate:
-    - Fixed GCC 13 `-Werror=dangling-pointer=` `simdjson` temporary range-for lifetimes (`tests/property/prop_cache_tokenizer.cpp` `PROP 6`).
-    - Fixed `test_registry.cpp:74` uint64 addition overflow in test helper + added `Qwen4Backend::create_tokenizer` tiktoken<->HF fallback + randomized property test in `tests/common/test_registry.cpp`.
-    - Fixed `Qwen4StateCodec` partial-page KV capture/restore stride (`[page, slot, Hk, Dh]` matching `qw4_kv_addr`) + randomized property test in `tests/qwen4/test_qwen4_state.cpp`.
-    - Added test-only discrete-decision dumps (`collect_decisions`: `qsa_sel`, `qsa_count`, `router_ids`) to `src/models/qwen4/qwen4_graph.{hpp,cpp}` and ported Dynamo's exact decision parity/tie-propagation gate to `tests/qwen4/test_qwen4_forward.cpp`; added small-budget QSA sparse tie-breaking property test in `tests/property/prop_qwen4_kernels.cu`.
-  - **Build & Tests (`fleetq #16020`):** Release `-DSTATOR_WERROR=ON` (`sm_121a`), **0 warnings**, **13/13 `ctest` PASS** (`16.17s`), `./scripts/check_kernel_prefixes.sh` OK.
-  - **GB10 Microbench (`fleetq #16021`):** `cudaMalloc` D2D `241.30 GB/s` (Managed `166.55`), BF16 GEMV `239.56 GB/s` (Managed `161.57`), BF16 GEMM `99.26 TFLOPS` (`n=2048`), FP8 GEMM `213.30 TFLOPS` (`n=8192`).
-  - **Full `Qwen4-35B-A3B-FP8` Verification (`fleetq #16022`):**
-    - Memory: `36.12 GiB` wired + `19.07 GiB` unwired PLE `mmap` + `8 GiB` KV (`40–42 GiB` free OS RAM, `0` swap, `earlyoom: active`).
-    - `3x golden-dump`: `0` byte diff across logprob rows; `hf-short-top20` `mean_kl21 = 0.074985`, `top1 = 91.42%`, `conf_miss = 3/312` (30% tighter than HF self-noise `0.106548`); `hf-long-top20` (`long_architecture`, `n=407`) `mean_kl21 = 0.019548`, `top1 = 92.63%`.
-    - `localeval speed` (`20261205-230210-adhoc-stator-v0.1.0-qwen4-fp8`, `unanimis` `1f6f7636-ac32-4dda-a427-588456bf61d3`): `125t` `pf=21 dec=5.6`, `1004t` `pf=84 (marg 145) dec=9.9`, `4100t` `pf=116 (marg 133) dec=11.5 (peak 16.0)`, `c=4` `agg=4.5 (1.7/stream)`. Telemetry: `2398–2437 MHz`, `43–48 °C`.
-  - Rendered `docs/assets/stator-bench.png` and created `README.md`.
-
-## Open Questions / Key Optimization Targets for Phase 2
-
-1. **Prefill & Decode Latency in `v0.1.0`:** First-touch NFS PLE `mmap` faults + scalar IEEE-strict GEMV prefill (`116–145 tok/s`) and un-graphed decode launches (`11.5 tok/s`) leave huge headroom. Phase 2 adds Tensor Core MMA prefill (`sm_121a`), `cudaGraphExec_t` decode capture, L2 persistence, and `mtp.layers.0` speculative decoding.
-2. **Storage:** Keep `spark1:/` clean (`~198 GB` free); raw/large bundles live under `/mnt/models/stator/`.
+## Open Questions / Blockers
+- Resolve NFS `ple_gather` bottleneck in Phase 3 (`v0.3.0`) via pre-stacked `NVFP4` (`~20.5 GiB` wired -> `~90 GiB` free OS RAM, fitting the full `19.074 GiB` PLE slab in local page cache via `--prefault-unwired`).
+- Re-benchmark `TP=2` across `spark1,spark2` (`sm_121a` RoCE) after `v0.3.0`.
 
 ## Next Steps
-
-1. Execute Phase 2 (`v0.2.0`) via `/hybrid-swarm`: `sm121-prefill` + `cuda-graphs-decode` + `qwen4-mtp` + `reviewer`, verify 0 warnings, `ctest`, `T=0` `0`-bit `off == mtp`, and `localeval` (`speed` + `GSM8K-25`).
-2. Update `docs/assets/stator-bench.png`, `README.md`, `STATE.md`, `unanimis`, and tag `v0.2.0`.
-3. Execute Phase 3 (`v0.3.0`) via `/hybrid-swarm`: `batch-longctx` (`c=4/c=16`, `32K–128K` SSD cache) + `qwen4-nvfp4` (`~20.5 GiB` calibrated NVFP4 + native `sm_121a` `mxf4nvf4` kernels), verify + `localeval` + `GSM8K-25`, tag `v0.3.0`, and present final report + X post.
-
-## Reverted Losers (Do Not Retry)
-
-*(None yet.)*
+1. Implement Phase 3 (`v0.3.0`) via `/hybrid-swarm`: `batch-longctx` (`c=4/c=16` batched CUDA Graphs, `32K–128K`, `O_DIRECT` SSD prefix cache) and `qwen4-nvfp4` (offline calibrated `requant_nvfp4.py`, `~20.5 GiB` pre-stacked, `sm_121a` `mxf4nvf4` kernels — NO `tcgen05`/TMEM).
+2. Build & run 100% `ctest` + `pytest`, repack NVFP4 bundle, run `localeval` (`c=1/4/16`, `32K`, `NVFP4 + MTP + --prefault-unwired`, `GSM8K-25`).
+3. Update `docs/assets/stator-bench.png`, `README.md`, `STATE.md`, `unanimis`, tag `v0.3.0`, clean up swarm & `.worktrees/`, and present final summary + X post.

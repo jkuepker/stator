@@ -525,12 +525,12 @@ void prop_moe(uint32_t trials) {
     static const uint32_t kE[]  = {8, 16, 32, 64};
     static const uint32_t kDI[] = {128, 256};
     for (uint32_t t = 0; t < trials; ++t) {
-        const uint32_t E = g_rng.pick(kE), K = g_rng.range(1u, std::min<uint32_t>(8u, E));
+        const uint32_t E = g_rng.pick(kE), top_k = g_rng.range(1u, std::min<uint32_t>(8u, E));
         const uint32_t D = g_rng.pick(kDI), I = g_rng.pick(kDI), Is = g_rng.pick(kDI);
         const uint32_t rows = rand_rows(8, 160);
         const bool     hc   = g_rng.below(4u) != 0u;
-        const Moe      m    = make_moe(E, K, D, I, Is);
-        const std::string nm = fmt("P3[%u] E=%u k=%u D=%u I=%u Is=%u rows=%u hc=%d", t, E, K, D, I, Is, rows, int(hc));
+        const Moe      m    = make_moe(E, top_k, D, I, Is);
+        const std::string nm = fmt("P3[%u] E=%u k=%u D=%u I=%u Is=%u rows=%u hc=%d", t, E, top_k, D, I, Is, rows, int(hc));
         Buf x   = upload(rand_bf16(size_t(rows) * D, -1.0f, 1.0f));
         Buf inj = upload(rand_bf16(size_t(rows) * kHc, 0.0f, 2.0f));
         const std::vector<uint16_t> hx = rand_bf16(size_t(rows) * kHc * D, -2.0f, 2.0f);
@@ -557,7 +557,7 @@ void prop_moe(uint32_t trials) {
             continue;
         }
         const MoeScr sr = make_scr(m, rows);
-        Buf          ws = make_buf(pf::moe_group_ws_bytes(rows, K, E));
+        Buf          ws = make_buf(pf::moe_group_ws_bytes(rows, top_k, E));
         MoeLayerArgs a  = moe_args(m, sr, rows, hc);
         a.x      = x.view();
         a.out    = out_tc.view();
@@ -576,8 +576,8 @@ void prop_moe(uint32_t trials) {
         if (hc) {
             tol_bf16(nm + " hc_x", hc_tc.as<uint16_t>(), hc_ref.as<uint16_t>(), size_t(rows) * kHc * D);
         }
-        Buf lg = make_buf(uint64_t(rows) * E * 2u), ids = make_buf(uint64_t(rows) * K * 4u);
-        Buf wt = make_buf(uint64_t(rows) * K * 2u), pr = make_buf(uint64_t(rows) * E * 4u);
+        Buf lg = make_buf(uint64_t(rows) * E * 2u), ids = make_buf(uint64_t(rows) * top_k * 4u);
+        Buf wt = make_buf(uint64_t(rows) * top_k * 2u), pr = make_buf(uint64_t(rows) * E * 4u);
         const Status rs = run_frame([&](CudaStream& s) {
             Bf16GemvArgs g{};
             g.x    = x.view();
@@ -590,11 +590,11 @@ void prop_moe(uint32_t trials) {
             if (!st.ok()) {
                 return st;
             }
-            const MoeRouteArgs ra{lg.view(), ids.view(), wt.view(), pr.view(), rows, E, K, E};
+            const MoeRouteArgs ra{lg.view(), ids.view(), wt.view(), pr.view(), rows, E, top_k, E};
             return K().moe_route(s, ra);
         });
         const bool routing = ref_ok(rs, nm) && same(lg, sr.logits, uint64_t(rows) * E * 2u) &&
-                             same(ids, sr.ids, uint64_t(rows) * K * 4u) && same(wt, sr.weights, uint64_t(rows) * K * 2u);
+                             same(ids, sr.ids, uint64_t(rows) * top_k * 4u) && same(wt, sr.weights, uint64_t(rows) * top_k * 2u);
         check(routing && (hc || same(hc_tc, hc_ref, uint64_t(rows) * kHc * D * 2u)) && guards_ok(out_tc) &&
                   guards_ok(hc_tc) && guards_ok(sr.h) && guards_ok(sr.ye) && guards_ok(ws),
               "%s: routing bitwise == exact, hc_x untouched unless fused, canaries intact", nm.c_str());

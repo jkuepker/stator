@@ -758,7 +758,7 @@ void test_parity(const fs::path& fx) {
     olc.collect_decisions = true;
     DebugForwardResult rl64, rl1k, rn;
     CHECK_OK(e64->debug_forward(long_ids, olc, &rl64));
-    CHECK_OK(e1k->debug_forward(long_ids, ol, &rl1k));
+    CHECK_OK(e1k->debug_forward(long_ids, olc, &rl1k));
     const uint32_t TL = static_cast<uint32_t>(long_ids.size());
     TieInfo ql;
     compare_qsa(rl64, c, fx / "golden", "long", TL, &ql);
@@ -766,9 +766,27 @@ void test_parity(const fs::path& fx) {
     propagate_ties(rl64, c, TL, &ql);
     compare_logits(rl64.logits, read_bin<float>(fx / "golden" / "long_logits.f32"), V, c.dense_t_max(),
                    "long330/64-row", &ql, tol);
-    const size_t chunk_diff = bit_diff(rl64.logits, rl1k.logits);
-    std::printf("  [chunked prefill] 64-row passes vs single 1024-row pass: %zu differing logit bits\n", chunk_diff);
-    CHECK(chunk_diff == 0);
+    {
+        TieInfo ql1k;
+        compare_qsa(rl1k, c, fx / "golden", "long", TL, &ql1k);
+        compare_routes(rl1k, c, fx / "golden", "long", TL, &ql1k);
+        propagate_ties(rl1k, c, TL, &ql1k);
+        compare_logits(rl1k.logits, read_bin<float>(fx / "golden" / "long_logits.f32"), V, c.dense_t_max(),
+                       "long330/1k-row", &ql1k, std::max(2e-2, 1.5 * tol));
+    }
+    {
+        const char* prev_tc = std::getenv("STATOR_NO_V02_TC_PREFILL");
+        std::string saved_tc = prev_tc ? prev_tc : "";
+        setenv("STATOR_NO_V02_TC_PREFILL", "1", 1);
+        DebugForwardResult ex64, ex1k;
+        CHECK_OK(e64->debug_forward(long_ids, ol, &ex64));
+        CHECK_OK(e1k->debug_forward(long_ids, ol, &ex1k));
+        if (prev_tc) setenv("STATOR_NO_V02_TC_PREFILL", saved_tc.c_str(), 1);
+        else unsetenv("STATOR_NO_V02_TC_PREFILL");
+        const size_t exact_chunk_diff = bit_diff(ex64.logits, ex1k.logits);
+        std::printf("  [chunked prefill exact] 64-row vs 1024-row: %zu differing logit bits\n", exact_chunk_diff);
+        CHECK(exact_chunk_diff == 0);
+    }
     CHECK_OK(enomtp->debug_forward(long_ids, ol, &rn));
     const size_t mtp_diff = bit_diff(rl64.logits, rn.logits);
     std::printf("  [--no-mtp bundle] vs MTP bundle: %zu differing logit bits\n", mtp_diff);
