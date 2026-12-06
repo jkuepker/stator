@@ -719,9 +719,9 @@ void prop_ssd_unaligned_zero_padding(PropRng& rng) {
 void prop_simdjson_schema_type_arrays_and_canon(PropRng& rng) {
     std::printf("[PROP 6] JsonSchemaGrammar type-array & canonicalize_json lifetimes (256 trials)...\n");
     std::error_code ec;
-    const fs::path tmp_dir =
-        fs::temp_directory_path() / ("stator_prop6_" + std::to_string(rng.next_u64()));
-    fs::create_directories(tmp_dir, ec);
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / ("stator_prop6_" + std::to_string(rng.next_u64()));
+    std::filesystem::create_directories(tmp_dir, ec);
     {
         std::ofstream mf(tmp_dir / "tiktoken.model", std::ios::binary);
         for (int b = 0; b < 256; ++b) {
@@ -772,7 +772,7 @@ void prop_simdjson_schema_type_arrays_and_canon(PropRng& rng) {
         PROP_ASSERT(detail::canonicalize_json(c1, true, &c2).ok(), "canonicalize_json idempotent");
         PROP_ASSERT(c1 == c2, "canonicalize_json must be idempotent");
     }
-    fs::remove_all(tmp_dir, ec);
+    std::filesystem::remove_all(tmp_dir, ec);
     std::printf("  -> PASS (256 type-array schemas & nested canonicalization verified)\n");
 }
 
