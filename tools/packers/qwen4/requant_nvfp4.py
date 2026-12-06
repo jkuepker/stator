@@ -1,8 +1,15 @@
-"""Offline streaming NVFP4 re-quantizer: Qwen4 `.stator`/`.dynamo` v2 FP8 bundle -> v2 `STATOR01` NVFP4 bundle.
+"""Offline streaming NVFP4 re-quantizer: Qwen4 `.stator`/`.dynamo` v2 FP8/NVFP4 bundle -> v2 `STATOR01` NVFP4 bundle.
 
 Input: a v2 `ModelFamily::Qwen4` bundle produced by `pack_qwen4.py` (`weight_tier = 0`, routed experts stored
 per expert as `QuantKind::FP8_Block128` E4M3 `[N, K]` + F32 `weight_scale_inv [N/128, K/128]` aux; BF16
-`QuantKind::None` expert weights are accepted too).  Output: a v2 bundle with `weight_tier = 1` (`NVFP4_G16`):
+`QuantKind::None` expert weights are accepted too), OR an already tier-1 NVFP4 bundle with pre-stacked `*.nvfp4`
+routed experts when upgrading dense projections (`--nvfp4-dense`, `--nvfp4-mtp`, or `--fp8-dense`).
+Output weight tiers:
+  * `weight_tier = 1` (`NVFP4_G16`): routed experts stacked to `*.nvfp4`, dense copied verbatim;
+  * `weight_tier = 2` (`--fp8-dense`): routed experts + trunk dense projections in `FP8_PerRow`;
+  * `weight_tier = 3` (`--nvfp4-dense` / `--nvfp4-mtp`): routed experts + dense/shared/MTP projections in 2D
+    `NVFP4_G16` (`_quantize_refined(..., calibrated=True)`), with `index_qk_proj` (and optional `--keep-hc-fp8` /
+    `--keep-shared-fp8`) in `FP8_PerRow`.
 
   * every `(layer, proj)` routed-expert group (`proj` in gate/up/down, trunk + `mtp.layers.*`) collapses into
     ONE pre-stacked tensor `{root}layers.{i}.mlp.experts.{proj}.nvfp4`:
@@ -63,11 +70,13 @@ TOOL = "tools/packers/qwen4/requant_nvfp4.py"
 WEIGHT_TIER_FP8 = 0
 WEIGHT_TIER_NVFP4_G16 = 1
 WEIGHT_TIER_NVFP4_FP8D = 2
+WEIGHT_TIER_NVFP4_DENSE = 3
 NVFP4_GROUP = dt.NVFP4_GROUP  # 16
 NVFP4_AUX_ALIGN = 16          # E4M3 block-scale region padded to 16 B before the F32 [E] tensor scales
 NVFP4_PROJS = ("gate_proj", "up_proj", "down_proj")
 NVFP4_EXPERT_SUFFIX = ".nvfp4"
 NVFP4_AUX_LAYOUT = "e4m3_block16_aligned16_f32_per_expert"
+NVFP4_DENSE_AUX_LAYOUT = "e4m3_block16_aligned16_f32_scalar"
 NVFP4_QUANT_TAG = "nvfp4_g16"
 FP8_PER_ROW_QUANT_TAG = "fp8_per_row"
 FP8_PER_ROW_MIN_SCALE = 1.0e-30
@@ -75,7 +84,7 @@ LM_ROOT = pq.LM            # "model.language_model."
 MTP_ROOT = pq.MTP_PREFIX   # "mtp."
 FP8_BLOCK = pq.FP8_BLOCK   # 128
 DEFAULT_CHUNK_BYTES = 16 * 1024 * 1024
-HOST_RAM_BUDGET_BYTES = 6 * 2**30
+HOST_RAM_BUDGET_BYTES = 2 * 2**30
 
 CAT_TRUNK, CAT_MTP, CAT_UNWIRED = "trunk", "mtp", "unwired"
 _CAT_ORDER = {CAT_TRUNK: 0, CAT_MTP: 1, CAT_UNWIRED: 2}
@@ -95,6 +104,37 @@ _FP8_DENSE_LAYER_RE = re.compile(
 _FP8_DENSE_MIXER_NAMES = frozenset((
     LM_ROOT + "hyper_connection_mixer.input_mix_weight_down.weight",
     LM_ROOT + "hyper_connection_mixer.input_mix_weight_up.weight",
+))
+_TRUNK_CORE_DENSE_RE = re.compile(
+    r"^model\.language_model\.layers\.\d+\.(?:"
+    r"linear_attn\.(?:in_proj_qkv|in_proj_z|out_proj)"
+    r"|self_attn\.(?:q_proj|k_proj|v_proj|o_proj)"
+    r")\.weight$")
+_TRUNK_INDEXER_RE = re.compile(
+    r"^model\.language_model\.layers\.\d+\.self_attn\.indexer\.index_qk_proj\.weight$")
+_TRUNK_HC_RE = re.compile(
+    r"^model\.language_model\.layers\.\d+\.(?:attn|mlp)_hyper_connection\.input_mix_weight_(?:down|up)\.weight$")
+_TRUNK_SHARED_RE = re.compile(
+    r"^model\.language_model\.layers\.\d+\.mlp\.shared_expert\.(?:gate_proj|up_proj|down_proj)\.weight$")
+
+_MTP_CORE_DENSE_RE = re.compile(
+    r"^mtp\.layers\.\d+\.(?:"
+    r"linear_attn\.(?:in_proj_qkv|in_proj_z|out_proj)"
+    r"|self_attn\.(?:q_proj|k_proj|v_proj|o_proj)"
+    r")\.weight$")
+_MTP_INDEXER_RE = re.compile(
+    r"^mtp\.layers\.\d+\.self_attn\.indexer\.index_qk_proj\.weight$")
+_MTP_HC_RE = re.compile(
+    r"^mtp\.layers\.\d+\.(?:attn|mlp)_hyper_connection\.input_mix_weight_(?:down|up)\.weight$")
+_MTP_SHARED_RE = re.compile(
+    r"^mtp\.layers\.\d+\.mlp\.shared_expert\.(?:gate_proj|up_proj|down_proj)\.weight$")
+_MTP_MIXER_NAMES = frozenset((
+    MTP_ROOT + "hyper_connection_mixer.input_mix_weight_down.weight",
+    MTP_ROOT + "hyper_connection_mixer.input_mix_weight_up.weight",
+))
+_MTP_FC_NAMES = frozenset((
+    MTP_ROOT + "fc_embedding.weight",
+    MTP_ROOT + "fc_hidden.weight",
 ))
 
 # Source expert dtypes accepted with QuantKind::None (dense float experts), element size in bytes.
@@ -133,6 +173,45 @@ def is_trunk_fp8_dense_tensor(name: str) -> bool:
     return name in _FP8_DENSE_MIXER_NAMES or bool(_FP8_DENSE_LAYER_RE.match(name))
 
 
+def classify_dense_target(
+    name: str,
+    *,
+    fp8_dense: bool = False,
+    nvfp4_dense: bool = False,
+    keep_hc_fp8: bool = False,
+    keep_shared_fp8: bool = False,
+    nvfp4_mtp: bool = False,
+) -> str | None:
+    """Return dense target quant tag (`"nvfp4_g16"`, `"fp8_per_row"`, or `None` for verbatim).
+
+    `self_attn.indexer.index_qk_proj.weight` is ALWAYS kept in `FP8_PerRow` (never NVFP4) under
+    `--nvfp4-dense` / `--nvfp4-mtp`.  `embed_tokens`, `lm_head`, norms, `in_proj_{a,b}`, `conv1d`,
+    `A_log`, `dt_bias`, `mlp.gate.weight` (router), `shared_expert_gate.weight`, `ple_*`, and
+    `block_inject_weight` always return `None` (verbatim).
+    """
+    if fp8_dense:
+        return FP8_PER_ROW_QUANT_TAG if is_trunk_fp8_dense_tensor(name) else None
+    if nvfp4_dense:
+        if _TRUNK_INDEXER_RE.match(name):
+            return FP8_PER_ROW_QUANT_TAG
+        if _TRUNK_CORE_DENSE_RE.match(name):
+            return NVFP4_QUANT_TAG
+        if name in _FP8_DENSE_MIXER_NAMES or _TRUNK_HC_RE.match(name):
+            return FP8_PER_ROW_QUANT_TAG if keep_hc_fp8 else NVFP4_QUANT_TAG
+        if _TRUNK_SHARED_RE.match(name):
+            return FP8_PER_ROW_QUANT_TAG if keep_shared_fp8 else NVFP4_QUANT_TAG
+    if nvfp4_mtp:
+        if _MTP_INDEXER_RE.match(name):
+            return FP8_PER_ROW_QUANT_TAG
+        if name in _MTP_FC_NAMES or _MTP_CORE_DENSE_RE.match(name):
+            return NVFP4_QUANT_TAG
+        if name in _MTP_MIXER_NAMES or _MTP_HC_RE.match(name):
+            return FP8_PER_ROW_QUANT_TAG if keep_hc_fp8 else NVFP4_QUANT_TAG
+        if _MTP_SHARED_RE.match(name):
+            return FP8_PER_ROW_QUANT_TAG if keep_shared_fp8 else NVFP4_QUANT_TAG
+    return None
+
+
 def _check_enk(E: int, N: int, K: int) -> None:
     if E < 1 or N < 1 or K < NVFP4_GROUP or K % NVFP4_GROUP:
         raise ValueError(f"NVFP4 stack needs E >= 1, N >= 1, K % {NVFP4_GROUP} == 0; got E={E} N={N} K={K}")
@@ -167,11 +246,16 @@ def _nan_e4m3(codes: np.ndarray) -> int:
     return int(np.count_nonzero((np.asarray(codes, dtype=np.uint8) & np.uint8(0x7F)) == np.uint8(0x7F)))
 
 
-def _quantize_refined(w: np.ndarray, calibrated: bool) -> tuple[np.ndarray, np.ndarray, np.float32]:
+def _quantize_refined(
+    w: np.ndarray, calibrated: bool, *, gs: np.float32 | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.float32]:
     """L1 search over E4M3 block-scale codes {c6, c4, c6 +- 1, c4 +- 1} (exactly dtypes' metric + tie order)."""
     n, k = w.shape
-    amax = float(np.max(np.abs(w)))
-    gs = np.float32(amax / dt.NVFP4_OUTER_DEN if amax > 0.0 else 1.0)
+    if gs is None:
+        amax = float(np.max(np.abs(w)))
+        gs = np.float32(amax / dt.NVFP4_OUTER_DEN if amax > 0.0 else 1.0)
+    else:
+        gs = np.float32(gs)
     blocks = w.reshape(n, k // NVFP4_GROUP, NVFP4_GROUP)
     bmax = np.max(np.abs(blocks), axis=2)
     c6 = dt.f32_to_fp8_e4m3((bmax / np.float32(6.0)) / gs).astype(np.int16)
@@ -196,6 +280,16 @@ def _quantize_refined(w: np.ndarray, calibrated: bool) -> tuple[np.ndarray, np.n
         best_q = np.where(better[..., None], q, best_q)
         best_err = np.where(better, err, best_err)
     return dt.pack_e2m1_pairs(best_q.reshape(n, k)), best_c.astype(np.uint8), gs
+
+
+def quantize_dense_nvfp4(
+    w_f32: np.ndarray, *, calibrated: bool = True, refine: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.float32]:
+    """Quantize a 2D dense projection `[N, K]` (`K % 16 == 0`) to 2D `NVFP4_G16`.
+
+    Defaults to `_quantize_refined(w, calibrated=True)` (4-over-6 + +-1 E4M3 L1 refinement).
+    """
+    return quantize_expert_nvfp4(w_f32, calibrated=calibrated, refine=refine)
 
 
 def quantize_expert_nvfp4(
@@ -269,6 +363,20 @@ def unpack_nvfp4_aux(aux: bytes, E: int, N: int, K: int) -> tuple[np.ndarray, np
     blocks = np.frombuffer(aux, dtype=np.uint8, count=sb).reshape(E, N, K // NVFP4_GROUP).copy()
     scales = np.frombuffer(aux, dtype="<f4", count=E, offset=off).astype(np.float32)
     return blocks, scales
+
+
+def pack_nvfp4_dense_aux(block_scales: np.ndarray, tensor_scale: float | np.float32) -> bytes:
+    """2D dense aux: `E4M3 u8 [N, K/16]` | zero pad to 16 B | `f32 [1]` (little-endian)."""
+    b = np.ascontiguousarray(block_scales, dtype=np.uint8)
+    if b.ndim != 2:
+        raise ValueError(f"expected 2D block scales [N, K/16], got {b.shape}")
+    return pack_nvfp4_aux(b[None, :, :], np.array([tensor_scale], dtype=np.float32))
+
+
+def unpack_nvfp4_dense_aux(aux: bytes, N: int, K: int) -> tuple[np.ndarray, np.float32]:
+    """Inverse of `pack_nvfp4_dense_aux`: `(block_scales u8 [N, K/16], tensor_scale f32)`."""
+    blocks, scales = unpack_nvfp4_aux(aux, 1, N, K)
+    return blocks[0], np.float32(scales[0])
 
 
 def dequantize_fp8_block128(codes_u8: np.ndarray, scale_inv: np.ndarray, block: int = FP8_BLOCK) -> np.ndarray:
@@ -364,7 +472,7 @@ class ExpertStack:
 
 @dataclass
 class Fp8DensePlan:
-    """One trunk dense projection to convert to `QuantKind::FP8_PerRow` (`FP8_E4M3 [N, K]` + F32 `[N]` aux)."""
+    """One dense projection to convert to `QuantKind::FP8_PerRow` (`FP8_E4M3 [N, K]` + F32 `[N]` aux)."""
 
     name: str
     N: int
@@ -385,12 +493,36 @@ class Fp8DensePlan:
 
 
 @dataclass
+class Nvfp4DensePlan:
+    """One dense projection to convert to 2D `QuantKind::NVFP4_G16` (`U8 [N, K/2]` + `E4M3 [N, K/16] | pad16 | F32 [1]`)."""
+
+    name: str
+    N: int
+    K: int
+    src_desc: df.StatorTensorDesc
+
+    @property
+    def data_bytes(self) -> int:
+        return nvfp4_data_bytes(1, self.N, self.K)
+
+    @property
+    def aux_bytes(self) -> int:
+        return nvfp4_aux_bytes(1, self.N, self.K)
+
+    @property
+    def source_bytes(self) -> int:
+        return self.src_desc.byte_length + self.src_desc.aux_bytes
+
+
+@dataclass
 class PlannedOut:
     tensor: df.TensorInput            # data / aux are `_Extent`s
     category: str
     stack: ExpertStack | None = None
     fp8_dense: Fp8DensePlan | None = None
+    nvfp4_dense: Nvfp4DensePlan | None = None
     src_desc: df.StatorTensorDesc | None = None
+    passthrough_nvfp4: bool = False
 
 
 @dataclass
@@ -402,6 +534,10 @@ class RequantPlan:
     outputs: list[PlannedOut]
     include_mtp: bool
     fp8_dense: bool = False
+    nvfp4_dense: bool = False
+    keep_hc_fp8: bool = False
+    keep_shared_fp8: bool = False
+    nvfp4_mtp: bool = False
     excluded: list[df.StatorTensorDesc] = field(default_factory=list)
 
     @property
@@ -415,6 +551,22 @@ class RequantPlan:
     @property
     def fp8_dense_plans(self) -> list[Fp8DensePlan]:
         return [o.fp8_dense for o in self.outputs if o.fp8_dense is not None]
+
+    @property
+    def nvfp4_dense_plans(self) -> list[Nvfp4DensePlan]:
+        return [o.nvfp4_dense for o in self.outputs if o.nvfp4_dense is not None]
+
+    @property
+    def passthrough_nvfp4_experts(self) -> int:
+        return sum(1 for o in self.outputs if o.passthrough_nvfp4)
+
+    @property
+    def target_weight_tier(self) -> int:
+        if self.nvfp4_dense or self.nvfp4_mtp:
+            return WEIGHT_TIER_NVFP4_DENSE
+        if self.fp8_dense:
+            return WEIGHT_TIER_NVFP4_FP8D
+        return WEIGHT_TIER_NVFP4_G16
 
     @property
     def excluded_bytes(self) -> int:
@@ -448,14 +600,21 @@ def _validate_source_expert(d: df.StatorTensorDesc) -> tuple[int, int]:
     return N, K
 
 
-def _validate_source_dense(d: df.StatorTensorDesc) -> tuple[int, int]:
+def _validate_source_dense(d: df.StatorTensorDesc, *, for_nvfp4: bool = False) -> tuple[int, int]:
+    target = "NVFP4_G16" if for_nvfp4 else "FP8_PerRow"
+    if d.quant_kind == df.QuantKind.FP8_PER_ROW:
+        raise ValueError(f"{d.name}: refusing to double-quantize already-FP8_PerRow dense tensor to {target}")
+    if d.quant_kind in (df.QuantKind.NVFP4_G16, df.QuantKind.NVFP4_AWQ_GPTQ):
+        raise ValueError(f"{d.name}: dense tensor is already NVFP4")
     if len(d.shape) != 2:
-        raise AssertionError(f"{d.name}: FP8_PerRow target must be 2D [N, K], got {tuple(d.shape)}")
+        raise AssertionError(f"{d.name}: {target} target must be 2D [N, K], got {tuple(d.shape)}")
     N, K = (int(x) for x in d.shape)
     if N < 1 or K < 1:
-        raise AssertionError(f"{d.name}: FP8_PerRow target needs N >= 1, K >= 1, got {(N, K)}")
+        raise AssertionError(f"{d.name}: {target} target needs N >= 1, K >= 1, got {(N, K)}")
+    if for_nvfp4 and (K < NVFP4_GROUP or K % NVFP4_GROUP):
+        raise AssertionError(f"{d.name}: 2D NVFP4_G16 target needs K % {NVFP4_GROUP} == 0, got {(N, K)}")
     if d.tensor_flags & df.TensorFlags.UNWIRED:
-        raise AssertionError(f"{d.name}: FP8_PerRow target must live in the wired slab")
+        raise AssertionError(f"{d.name}: {target} target must live in the wired slab")
     if d.quant_kind == df.QuantKind.FP8_BLOCK128:
         if d.dtype != df.DTypeId.FP8_E4M3 or d.group_size != FP8_BLOCK:
             raise AssertionError(f"{d.name}: FP8_Block128 needs dtype FP8_E4M3 / group_size 128")
@@ -475,18 +634,54 @@ def _validate_source_dense(d: df.StatorTensorDesc) -> tuple[int, int]:
     return N, K
 
 
+def _validate_passthrough_nvfp4_expert(d: df.StatorTensorDesc) -> tuple[int, int, int]:
+    if d.tensor_flags & df.TensorFlags.UNWIRED:
+        raise AssertionError(f"{d.name}: stacked NVFP4 experts must live in the wired slab")
+    if d.dtype != df.DTypeId.FP4_E2M1_PACKED or d.quant_kind != df.QuantKind.NVFP4_G16 or d.group_size != NVFP4_GROUP:
+        raise AssertionError(
+            f"{d.name}: pre-stacked .nvfp4 expert needs FP4_E2M1_PACKED / NVFP4_G16 / group_size=16, "
+            f"got dtype={d.dtype} quant={d.quant_kind} group_size={d.group_size}"
+        )
+    if len(d.shape) != 3:
+        raise AssertionError(f"{d.name}: pre-stacked .nvfp4 expert must be 3D [E, N, K], got {tuple(d.shape)}")
+    E, N, K = (int(x) for x in d.shape)
+    if d.byte_length != nvfp4_data_bytes(E, N, K) or d.aux_bytes != nvfp4_aux_bytes(E, N, K):
+        raise AssertionError(f"{d.name}: pre-stacked .nvfp4 byte_length/aux_bytes inconsistent with {(E, N, K)}")
+    return E, N, K
+
+
 def plan_requant(
-    input_path: str | os.PathLike[str], *, include_mtp: bool = True, fp8_dense: bool = False,
+    input_path: str | os.PathLike[str],
+    *,
+    include_mtp: bool = True,
+    fp8_dense: bool = False,
+    nvfp4_dense: bool = False,
+    keep_hc_fp8: bool = False,
+    keep_shared_fp8: bool = False,
+    nvfp4_mtp: bool = False,
 ) -> RequantPlan:
     """Read header + tensor table + JSON (no payload I/O) and plan the NVFP4 output bundle."""
+    if fp8_dense and (nvfp4_dense or nvfp4_mtp):
+        raise ValueError("cannot combine --fp8-dense with --nvfp4-dense / --nvfp4-mtp")
     input_path = Path(input_path)
     h = df.read_bundle_header(input_path)
     if not h.is_v2:
         raise ValueError(f"{input_path}: requant_nvfp4 needs a v2 bundle (format_version {h.format_version})")
     if h.family != df.ModelFamily.QWEN4:
         raise ValueError(f"{input_path}: model_family {h.model_family} is not Qwen4")
-    if h.weight_tier in (WEIGHT_TIER_NVFP4_G16, WEIGHT_TIER_NVFP4_FP8D):
+    upgrade_dense = bool(fp8_dense or nvfp4_dense or nvfp4_mtp)
+    if not upgrade_dense and h.weight_tier in (WEIGHT_TIER_NVFP4_G16, WEIGHT_TIER_NVFP4_FP8D, WEIGHT_TIER_NVFP4_DENSE):
         raise ValueError(f"{input_path}: bundle is already NVFP4 (weight_tier {h.weight_tier})")
+    if h.weight_tier == WEIGHT_TIER_NVFP4_DENSE:
+        raise ValueError(f"{input_path}: bundle is already NVFP4 (weight_tier {h.weight_tier})")
+    if h.weight_tier == WEIGHT_TIER_NVFP4_FP8D:
+        if fp8_dense:
+            raise ValueError(f"{input_path}: bundle is already NVFP4 (weight_tier {h.weight_tier})")
+        if nvfp4_dense:
+            raise ValueError(
+                f"{input_path}: refusing to double-quantize already-FP8_PerRow dense bundle "
+                f"(weight_tier {h.weight_tier}) to NVFP4"
+            )
     size = os.path.getsize(input_path)
     if size < h.total_file_bytes:
         raise ValueError(f"{input_path}: truncated ({size} < total_file_bytes {h.total_file_bytes})")
@@ -498,6 +693,7 @@ def plan_requant(
     e_expected = dims.get("num_experts")
 
     groups: dict[tuple[str, int, str], dict[int, df.StatorTensorDesc]] = {}
+    passthrough_expert_keys: set[tuple[str, int, str]] = set()
     outputs: list[PlannedOut] = []
     excluded: list[df.StatorTensorDesc] = []
     seen: set[str] = set()
@@ -505,10 +701,32 @@ def plan_requant(
         if d.name in seen:
             raise ValueError(f"duplicate tensor name {d.name!r}")
         seen.add(d.name)
-        if d.name.endswith(NVFP4_EXPERT_SUFFIX) or d.quant_kind in (df.QuantKind.NVFP4_G16, df.QuantKind.NVFP4_AWQ_GPTQ):
-            raise ValueError(f"{input_path}: {d.name} is already NVFP4")
         is_unwired = bool(d.tensor_flags & df.TensorFlags.UNWIRED)
         is_mtp = d.name.startswith(MTP_ROOT) or bool(d.tensor_flags & df.TensorFlags.MTP_MODULE)
+        nv_match = _NVFP4_EXPERT_RE.match(d.name)
+        if nv_match or d.name.endswith(NVFP4_EXPERT_SUFFIX) or d.quant_kind in (
+            df.QuantKind.NVFP4_G16, df.QuantKind.NVFP4_AWQ_GPTQ,
+        ):
+            if upgrade_dense and nv_match and d.quant_kind == df.QuantKind.NVFP4_G16:
+                if is_mtp and not include_mtp:
+                    excluded.append(d)
+                    continue
+                E_pt, _, _ = _validate_passthrough_nvfp4_expert(d)
+                if e_expected is not None and E_pt != int(e_expected):
+                    raise AssertionError(f"{d.name}: {E_pt} experts != dims.num_experts {e_expected}")
+                if d.data_offset + d.byte_length > h.data_bytes or d.aux_offset + d.aux_bytes > h.data_bytes:
+                    raise ValueError(f"{d.name}: payload exceeds the wired slab")
+                passthrough_expert_keys.add((nv_match.group("root"), int(nv_match.group("l")), nv_match.group("proj")))
+                ti = df.TensorInput(
+                    name=d.name, dtype=d.dtype, quant_kind=d.quant_kind, shape=tuple(d.shape),
+                    data=_Extent(d.byte_length, h.data_offset + d.data_offset),  # type: ignore[arg-type]
+                    aux=_Extent(d.aux_bytes, h.data_offset + d.aux_offset),  # type: ignore[arg-type]
+                    layout_flags=d.layout_flags, group_size=d.group_size, scalar_scale=d.scalar_scale,
+                    tensor_flags=d.tensor_flags, checksum_xxh64=d.checksum_xxh64,
+                )
+                outputs.append(PlannedOut(ti, CAT_MTP if is_mtp else CAT_TRUNK, src_desc=d, passthrough_nvfp4=True))
+                continue
+            raise ValueError(f"{input_path}: {d.name} is already NVFP4")
         if is_mtp and not include_mtp:
             excluded.append(d)
             continue
@@ -522,8 +740,17 @@ def plan_requant(
         slab = h.unwired_data_bytes if is_unwired else h.data_bytes
         if d.data_offset + d.byte_length > slab or (d.aux_bytes and d.aux_offset + d.aux_bytes > slab):
             raise ValueError(f"{d.name}: payload exceeds its slab")
-        if fp8_dense and not is_unwired and not is_mtp and is_trunk_fp8_dense_tensor(d.name):
-            N, K = _validate_source_dense(d)
+        cat = CAT_UNWIRED if is_unwired else (CAT_MTP if is_mtp else CAT_TRUNK)
+        dense_target = None if is_unwired else classify_dense_target(
+            d.name,
+            fp8_dense=fp8_dense,
+            nvfp4_dense=nvfp4_dense,
+            keep_hc_fp8=keep_hc_fp8,
+            keep_shared_fp8=keep_shared_fp8,
+            nvfp4_mtp=nvfp4_mtp,
+        )
+        if dense_target == FP8_PER_ROW_QUANT_TAG:
+            N, K = _validate_source_dense(d, for_nvfp4=False)
             fd = Fp8DensePlan(d.name, N, K, d)
             ti = df.TensorInput(
                 name=d.name, dtype=df.DTypeId.FP8_E4M3, quant_kind=df.QuantKind.FP8_PER_ROW, shape=(N, K),
@@ -531,7 +758,18 @@ def plan_requant(
                 layout_flags=df.TensorLayoutFlags.ROW_MAJOR, group_size=0, scalar_scale=1.0,
                 tensor_flags=d.tensor_flags,
             )
-            outputs.append(PlannedOut(ti, CAT_TRUNK, fp8_dense=fd, src_desc=d))
+            outputs.append(PlannedOut(ti, cat, fp8_dense=fd, src_desc=d))
+            continue
+        if dense_target == NVFP4_QUANT_TAG:
+            N, K = _validate_source_dense(d, for_nvfp4=True)
+            nd = Nvfp4DensePlan(d.name, N, K, d)
+            ti = df.TensorInput(
+                name=d.name, dtype=df.DTypeId.FP4_E2M1_PACKED, quant_kind=df.QuantKind.NVFP4_G16, shape=(N, K),
+                data=_Extent(nd.data_bytes), aux=_Extent(nd.aux_bytes),  # type: ignore[arg-type]
+                layout_flags=df.TensorLayoutFlags.ROW_MAJOR, group_size=NVFP4_GROUP, scalar_scale=1.0,
+                tensor_flags=d.tensor_flags,
+            )
+            outputs.append(PlannedOut(ti, cat, nvfp4_dense=nd, src_desc=d))
             continue
         ti = df.TensorInput(
             name=d.name, dtype=d.dtype, quant_kind=d.quant_kind, shape=tuple(d.shape),
@@ -540,10 +778,11 @@ def plan_requant(
             layout_flags=d.layout_flags, group_size=d.group_size, scalar_scale=d.scalar_scale,
             tensor_flags=d.tensor_flags, checksum_xxh64=d.checksum_xxh64,
         )
-        cat = CAT_UNWIRED if is_unwired else (CAT_MTP if is_mtp else CAT_TRUNK)
         outputs.append(PlannedOut(ti, cat, src_desc=d))
 
     for (root, layer, proj), by_e in groups.items():
+        if (root, layer, proj) in passthrough_expert_keys:
+            raise ValueError(f"{input_path}: mixed stacked .nvfp4 and per-expert .weight for {root}layers.{layer} {proj}")
         E = len(by_e)
         if sorted(by_e) != list(range(E)):
             raise AssertionError(f"{root}layers.{layer} {proj}: experts not contiguous 0..E-1: {sorted(by_e)[:8]}")
@@ -575,7 +814,11 @@ def plan_requant(
     for o in outputs:
         if len(o.tensor.name.encode()) >= df.STATOR_NAME_MAX:
             raise AssertionError(f"tensor name too long: {o.tensor.name}")
-    return RequantPlan(input_path, h, descs, meta, outputs, include_mtp, fp8_dense=fp8_dense, excluded=excluded)
+    return RequantPlan(
+        input_path, h, descs, meta, outputs, include_mtp,
+        fp8_dense=fp8_dense, nvfp4_dense=nvfp4_dense, keep_hc_fp8=keep_hc_fp8,
+        keep_shared_fp8=keep_shared_fp8, nvfp4_mtp=nvfp4_mtp, excluded=excluded,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -597,6 +840,7 @@ def byte_report(plan: RequantPlan, lay: pq.BundleLayout | None = None) -> dict[s
         raise AssertionError("MTP tensors are not trailing in the wired slab")
     stacks = plan.stacks
     fp8_denses = plan.fp8_dense_plans
+    nvfp4_denses = plan.nvfp4_dense_plans
     nv_data = sum(s.data_bytes for s in stacks)
     nv_aux = sum(s.aux_bytes for s in stacks)
     nv_tscale = sum(4 * s.E for s in stacks)
@@ -605,7 +849,7 @@ def byte_report(plan: RequantPlan, lay: pq.BundleLayout | None = None) -> dict[s
         "bundle": len(plan.outputs), "trunk": counts[CAT_TRUNK], "mtp": counts[CAT_MTP],
         "unwired": counts[CAT_UNWIRED], "nvfp4_stacked": len(stacks),
         "nvfp4_stacked_mtp": sum(s.is_mtp for s in stacks),
-        "verbatim": len(plan.outputs) - len(stacks) - len(fp8_denses),
+        "verbatim": len(plan.outputs) - len(stacks) - len(fp8_denses) - len(nvfp4_denses),
         "source_experts": sum(s.E for s in stacks), "excluded_mtp": len(plan.excluded),
     }
     requant_rep: dict[str, int] = {
@@ -613,9 +857,24 @@ def byte_report(plan: RequantPlan, lay: pq.BundleLayout | None = None) -> dict[s
         "nvfp4_data_bytes": nv_data, "nvfp4_aux_bytes": nv_aux,
         "nvfp4_block_scale_bytes": nv_bscale, "nvfp4_tensor_scale_bytes": nv_tscale,
     }
+    if plan.passthrough_nvfp4_experts:
+        tensors_rep["nvfp4_passthrough"] = plan.passthrough_nvfp4_experts
     if plan.fp8_dense:
         tensors_rep["fp8_dense"] = len(fp8_denses)
         requant_rep.update({
+            "source_fp8_dense_bytes": sum(f.source_bytes for f in fp8_denses),
+            "fp8_dense_data_bytes": sum(f.data_bytes for f in fp8_denses),
+            "fp8_dense_aux_bytes": sum(f.aux_bytes for f in fp8_denses),
+        })
+    if plan.nvfp4_dense or plan.nvfp4_mtp:
+        tensors_rep["nvfp4_dense"] = len(nvfp4_denses)
+        tensors_rep["nvfp4_dense_mtp"] = sum(1 for o in plan.outputs if o.nvfp4_dense is not None and o.category == CAT_MTP)
+        tensors_rep["fp8_dense"] = len(fp8_denses)
+        tensors_rep["fp8_dense_mtp"] = sum(1 for o in plan.outputs if o.fp8_dense is not None and o.category == CAT_MTP)
+        requant_rep.update({
+            "source_nvfp4_dense_bytes": sum(n.source_bytes for n in nvfp4_denses),
+            "nvfp4_dense_data_bytes": sum(n.data_bytes for n in nvfp4_denses),
+            "nvfp4_dense_aux_bytes": sum(n.aux_bytes for n in nvfp4_denses),
             "source_fp8_dense_bytes": sum(f.source_bytes for f in fp8_denses),
             "fp8_dense_data_bytes": sum(f.data_bytes for f in fp8_denses),
             "fp8_dense_aux_bytes": sum(f.aux_bytes for f in fp8_denses),
@@ -644,9 +903,10 @@ def build_metadata(plan: RequantPlan, rep: Mapping[str, Any], *, calibrated: boo
     meta: dict[str, Any] = copy.deepcopy(plan.src_meta) if plan.src_meta else {
         "schema": pq.BUNDLE_SCHEMA_V2, "family": "qwen4", "family_config_version": 1}
     quant = dict(meta.get("quant") or {})
-    src_routed = quant.get("routed_moe")
+    src_routed = quant.get("nvfp4_source_routed_moe") if (not plan.stacks and plan.passthrough_nvfp4_experts) else quant.get("routed_moe")
     src_dense = quant.get("dense")
     calib = ("fouroversix_mae" if calibrated else "rtn_bmax_div_6") + ("+e4m3_pm1_l1_refine" if refine else "")
+    routed_calib = quant.get("nvfp4_calibration", calib) if (not plan.stacks and plan.passthrough_nvfp4_experts) else calib
     quant.update({
         "routed_moe": NVFP4_QUANT_TAG, "mtp_routed_moe": NVFP4_QUANT_TAG, "nvfp4_stacked": True,
         "nvfp4_group_size": NVFP4_GROUP, "nvfp4_expert_tensor_suffix": NVFP4_EXPERT_SUFFIX,
@@ -654,7 +914,7 @@ def build_metadata(plan: RequantPlan, rep: Mapping[str, Any], *, calibrated: boo
         "nvfp4_block_scale": "e4m3fn", "nvfp4_tensor_scale": "f32_per_expert_amax_div_2688",
         "nvfp4_dequant": "s_tensor[e] * (e4m3(s_block[e,n,k//16]) * e2m1(q[e,n,k]))",
         "nvfp4_nibble_order": "low=even_k,high=odd_k", "nvfp4_projs": list(NVFP4_PROJS),
-        "nvfp4_calibration": calib, "nvfp4_source_routed_moe": src_routed,
+        "nvfp4_calibration": routed_calib, "nvfp4_source_routed_moe": src_routed,
     })
     if plan.fp8_dense:
         quant.update({
@@ -666,6 +926,42 @@ def build_metadata(plan: RequantPlan, rep: Mapping[str, Any], *, calibrated: boo
             "fp8_dense_source_dense": src_dense,
             "fp8_dense_tensors": rep["tensors"]["fp8_dense"],
         })
+    if plan.nvfp4_dense or plan.nvfp4_mtp:
+        dense_calib = ("fouroversix_mae" if calibrated else "rtn_bmax_div_6") + "+e4m3_pm1_l1_refine"
+        dense_summary: dict[str, Any] = {
+            "mode": NVFP4_QUANT_TAG,
+            "weight_tier": WEIGHT_TIER_NVFP4_DENSE,
+            "nvfp4_dense": bool(plan.nvfp4_dense),
+            "nvfp4_mtp": bool(plan.nvfp4_mtp),
+            "keep_hc_fp8": bool(plan.keep_hc_fp8),
+            "keep_shared_fp8": bool(plan.keep_shared_fp8),
+            "nvfp4_dense_tensors": rep["tensors"]["nvfp4_dense"],
+            "nvfp4_dense_mtp_tensors": rep["tensors"]["nvfp4_dense_mtp"],
+            "fp8_per_row_tensors": rep["tensors"]["fp8_dense"],
+            "fp8_per_row_mtp_tensors": rep["tensors"]["fp8_dense_mtp"],
+            "nvfp4_calibration": dense_calib,
+            "nvfp4_aux_layout": NVFP4_DENSE_AUX_LAYOUT,
+            "index_qk_proj": FP8_PER_ROW_QUANT_TAG,
+            "hc": FP8_PER_ROW_QUANT_TAG if plan.keep_hc_fp8 else NVFP4_QUANT_TAG,
+            "shared_expert": FP8_PER_ROW_QUANT_TAG if plan.keep_shared_fp8 else NVFP4_QUANT_TAG,
+            "source_dense": src_dense,
+            "routed_experts_passthrough": plan.passthrough_nvfp4_experts,
+        }
+        quant.update({
+            "dense": NVFP4_QUANT_TAG if plan.nvfp4_dense else src_dense,
+            "weight_tier": WEIGHT_TIER_NVFP4_DENSE,
+            "nvfp4_dense": bool(plan.nvfp4_dense),
+            "nvfp4_mtp": bool(plan.nvfp4_mtp),
+            "keep_hc_fp8": bool(plan.keep_hc_fp8),
+            "keep_shared_fp8": bool(plan.keep_shared_fp8),
+            "nvfp4_dense_calibration": dense_calib,
+            "nvfp4_dense_aux_layout": NVFP4_DENSE_AUX_LAYOUT,
+            "nvfp4_dense_source_dense": src_dense,
+            "nvfp4_dense_tensors": rep["tensors"]["nvfp4_dense"],
+            "fp8_dense_tensors": rep["tensors"]["fp8_dense"],
+            "dense_quant": dense_summary,
+        })
+        meta["dense_quant"] = dict(dense_summary)
     meta["quant"] = quant
     sb, nt = rep["slab_bytes"], rep["tensors"]
     mtp = dict(meta.get("mtp") or {})
@@ -687,8 +983,8 @@ def build_metadata(plan: RequantPlan, rep: Mapping[str, Any], *, calibrated: boo
         "source_tool": src_packer.get("tool"), "source_git_sha": src_packer.get("git_sha"),
         "source_weight_tier": int(plan.header.weight_tier),
     }
-    if plan.fp8_dense:
-        packer_meta["weight_tier"] = WEIGHT_TIER_NVFP4_FP8D
+    if plan.fp8_dense or plan.nvfp4_dense or plan.nvfp4_mtp:
+        packer_meta["weight_tier"] = plan.target_weight_tier
     meta["packer"] = packer_meta
     return meta
 
@@ -750,6 +1046,42 @@ def _copy_extent(src, dst, src_off: int, dst_off: int, n: int, buf: memoryview, 
     return nan if nan_check else chunks
 
 
+def _read_dense_rows_f32(
+    src, src_h: df.StatorHeader, sd: df.StatorTensorDesc, r0: int, nr: int, K: int,
+) -> np.ndarray:
+    """Read rows `[r0, r0 + nr)` of a BF16/F16/F32 or FP8_Block128 dense tensor as F32 `[nr, K]`."""
+    if sd.quant_kind == df.QuantKind.FP8_BLOCK128:
+        k_blocks = K // FP8_BLOCK
+        raw_q = _read_exact(src, src_h.data_offset + sd.data_offset + r0 * K, nr * K)
+        codes = np.frombuffer(raw_q, dtype=np.uint8).reshape(nr, K)
+        nan = _nan_e4m3(codes)
+        if nan:
+            raise AssertionError(f"{sd.name}: {nan} E4M3 NaN codes (0x7F/0xFF) in source dense tensor")
+        b0, bn = r0 // FP8_BLOCK, nr // FP8_BLOCK
+        raw_s = _read_exact(src, src_h.data_offset + sd.aux_offset + b0 * k_blocks * 4, bn * k_blocks * 4)
+        sinv = np.frombuffer(raw_s, dtype="<f4").reshape(bn, k_blocks)
+        w = dequantize_fp8_block128(codes, sinv)
+    else:
+        elem_bytes = _DENSE_EXPERT_DTYPES[sd.dtype]
+        raw = _read_exact(src, src_h.data_offset + sd.data_offset + r0 * K * elem_bytes, nr * K * elem_bytes)
+        if sd.dtype == df.DTypeId.BF16:
+            w = dt.bf16_u16_to_f32(np.frombuffer(raw, dtype="<u2")).reshape(nr, K)
+        elif sd.dtype == df.DTypeId.F16:
+            w = np.frombuffer(raw, dtype="<f2").astype(np.float32).reshape(nr, K)
+        else:
+            w = np.frombuffer(raw, dtype="<f4").astype(np.float32).reshape(nr, K)
+    if not np.all(np.isfinite(w)):
+        raise AssertionError(f"{sd.name}: non-finite source dense weights")
+    return w
+
+
+def _dense_row_step(sd: df.StatorTensorDesc, K: int, chunk_bytes: int) -> int:
+    if sd.quant_kind == df.QuantKind.FP8_BLOCK128:
+        blocks_per_chunk = max(1, (chunk_bytes // max(1, K * 4)) // FP8_BLOCK)
+        return blocks_per_chunk * FP8_BLOCK
+    return max(1, chunk_bytes // max(1, K * 4))
+
+
 def _quantize_dense_stream(
     src,
     dst,
@@ -761,63 +1093,97 @@ def _quantize_dense_stream(
     hasher,
     stats: dict[str, int],
 ) -> None:
-    """Stream one trunk dense projection to `FP8_PerRow` (`U8 [N, K]` + F32 `[N]` aux) in row chunks."""
+    """Stream one dense projection to `FP8_PerRow` (`U8 [N, K]` + F32 `[N]` aux) in row chunks."""
     sd = fd.src_desc
     N, K = fd.N, fd.K
-    if sd.quant_kind == df.QuantKind.FP8_BLOCK128:
-        blocks_per_chunk = max(1, (chunk_bytes // max(1, K * 4)) // FP8_BLOCK)
-        row_step = blocks_per_chunk * FP8_BLOCK
-        k_blocks = K // FP8_BLOCK
-        for r0 in range(0, N, row_step):
-            r1 = min(N, r0 + row_step)
-            nr = r1 - r0
-            raw_q = _read_exact(src, src_h.data_offset + sd.data_offset + r0 * K, nr * K)
-            codes = np.frombuffer(raw_q, dtype=np.uint8).reshape(nr, K)
-            nan = _nan_e4m3(codes)
-            if nan:
-                raise AssertionError(f"{sd.name}: {nan} E4M3 NaN codes (0x7F/0xFF) in source dense tensor")
-            b0, bn = r0 // FP8_BLOCK, nr // FP8_BLOCK
-            raw_s = _read_exact(src, src_h.data_offset + sd.aux_offset + b0 * k_blocks * 4, bn * k_blocks * 4)
-            sinv = np.frombuffer(raw_s, dtype="<f4").reshape(bn, k_blocks)
-            w = dequantize_fp8_block128(codes, sinv)
-            if not np.all(np.isfinite(w)):
-                raise AssertionError(f"{sd.name}: non-finite dequantized source dense weights")
-            q, scales = quantize_dense_fp8_per_row(w)
-            del w
-            qb = q.tobytes()
-            dst.seek(dst_data_off + r0 * K)
-            dst.write(qb)
-            if hasher is not None:
-                hasher.update(qb)
-            dst.seek(dst_aux_off + r0 * 4)
-            dst.write(scales.astype("<f4").tobytes())
-            stats["max_dense_chunk_elems"] = max(stats["max_dense_chunk_elems"], nr * K)
-    else:
-        elem_bytes = _DENSE_EXPERT_DTYPES[sd.dtype]
-        row_step = max(1, chunk_bytes // max(1, K * 4))
-        for r0 in range(0, N, row_step):
-            r1 = min(N, r0 + row_step)
-            nr = r1 - r0
-            raw = _read_exact(src, src_h.data_offset + sd.data_offset + r0 * K * elem_bytes, nr * K * elem_bytes)
-            if sd.dtype == df.DTypeId.BF16:
-                w = dt.bf16_u16_to_f32(np.frombuffer(raw, dtype="<u2")).reshape(nr, K)
-            elif sd.dtype == df.DTypeId.F16:
-                w = np.frombuffer(raw, dtype="<f2").astype(np.float32).reshape(nr, K)
-            else:
-                w = np.frombuffer(raw, dtype="<f4").astype(np.float32).reshape(nr, K)
-            if not np.all(np.isfinite(w)):
-                raise AssertionError(f"{sd.name}: non-finite source dense weights")
-            q, scales = quantize_dense_fp8_per_row(w)
-            del w
-            qb = q.tobytes()
-            dst.seek(dst_data_off + r0 * K)
-            dst.write(qb)
-            if hasher is not None:
-                hasher.update(qb)
-            dst.seek(dst_aux_off + r0 * 4)
-            dst.write(scales.astype("<f4").tobytes())
-            stats["max_dense_chunk_elems"] = max(stats["max_dense_chunk_elems"], nr * K)
+    row_step = _dense_row_step(sd, K, chunk_bytes)
+    for r0 in range(0, N, row_step):
+        nr = min(N - r0, row_step)
+        w = _read_dense_rows_f32(src, src_h, sd, r0, nr, K)
+        q, scales = quantize_dense_fp8_per_row(w)
+        del w
+        qb = q.tobytes()
+        dst.seek(dst_data_off + r0 * K)
+        dst.write(qb)
+        if hasher is not None:
+            hasher.update(qb)
+        dst.seek(dst_aux_off + r0 * 4)
+        dst.write(scales.astype("<f4").tobytes())
+        stats["max_dense_chunk_elems"] = max(stats["max_dense_chunk_elems"], nr * K)
     stats["fp8_dense_tensors"] += 1
+
+
+def _quantize_nvfp4_dense_stream(
+    src,
+    dst,
+    src_h: df.StatorHeader,
+    nd: Nvfp4DensePlan,
+    dst_data_off: int,
+    dst_aux_off: int,
+    chunk_bytes: int,
+    calibrated: bool,
+    hasher,
+    stats: dict[str, int],
+) -> np.float32:
+    """Stream one dense projection to 2D `NVFP4_G16` (`U8 [N, K/2]` + `E4M3 [N, K/16] | pad16 | F32 [1]`).
+
+    Uses `_quantize_refined(..., calibrated=calibrated)`.  Streams in `row_step` row chunks (2-pass when
+    `row_step < N` to compute the exact tensor-wide `amax` first) so output is bit-identical regardless
+    of `chunk_bytes` while keeping peak host RAM bounded.
+    """
+    sd = nd.src_desc
+    N, K = nd.N, nd.K
+    row_step = _dense_row_step(sd, K, chunk_bytes)
+    pk_row = K // 2
+    sb_row = K // NVFP4_GROUP
+    if row_step >= N:
+        w = _read_dense_rows_f32(src, src_h, sd, 0, N, K)
+        packed, sc, gs = quantize_dense_nvfp4(w, calibrated=calibrated, refine=True)
+        del w
+        pb = packed.tobytes()
+        dst.seek(dst_data_off)
+        dst.write(pb)
+        if hasher is not None:
+            hasher.update(pb)
+        dst.seek(dst_aux_off)
+        dst.write(sc.tobytes())
+        stats["max_dense_chunk_elems"] = max(stats["max_dense_chunk_elems"], N * K)
+    else:
+        amax = 0.0
+        for r0 in range(0, N, row_step):
+            nr = min(N - r0, row_step)
+            w = _read_dense_rows_f32(src, src_h, sd, r0, nr, K)
+            cmax = float(np.max(np.abs(w)))
+            if cmax > amax:
+                amax = cmax
+            del w
+            stats["max_dense_chunk_elems"] = max(stats["max_dense_chunk_elems"], nr * K)
+        gs = np.float32(amax / dt.NVFP4_OUTER_DEN if amax > 0.0 else 1.0)
+        if not (np.isfinite(gs) and gs > 0.0):
+            raise AssertionError(f"{sd.name}: invalid NVFP4 tensor scale {gs!r}")
+        for r0 in range(0, N, row_step):
+            nr = min(N - r0, row_step)
+            w = _read_dense_rows_f32(src, src_h, sd, r0, nr, K)
+            packed, sc, _ = _quantize_refined(w, calibrated, gs=gs)
+            del w
+            packed = np.ascontiguousarray(packed, dtype=np.uint8)
+            sc = np.ascontiguousarray(sc, dtype=np.uint8)
+            if _nan_e4m3(sc):
+                raise AssertionError(f"{sd.name}: NVFP4 block scales contain E4M3 NaN codes (0x7F/0xFF)")
+            pb = packed.tobytes()
+            dst.seek(dst_data_off + r0 * pk_row)
+            dst.write(pb)
+            if hasher is not None:
+                hasher.update(pb)
+            dst.seek(dst_aux_off + r0 * sb_row)
+            dst.write(sc.tobytes())
+    sbytes = nvfp4_block_scale_bytes(1, N, K)
+    toff = nvfp4_tensor_scale_offset(1, N, K)
+    dst.seek(dst_aux_off + sbytes)
+    dst.write(b"\x00" * (toff - sbytes))
+    dst.write(np.array([gs], dtype="<f4").tobytes())
+    stats["nvfp4_dense_tensors"] += 1
+    return gs
 
 
 def requant_bundle(
@@ -826,6 +1192,10 @@ def requant_bundle(
     *,
     include_mtp: bool = True,
     fp8_dense: bool = False,
+    nvfp4_dense: bool = False,
+    keep_hc_fp8: bool = False,
+    keep_shared_fp8: bool = False,
+    nvfp4_mtp: bool = False,
     calibrated: bool = True,
     refine: bool = False,
     chunk_bytes: int = DEFAULT_CHUNK_BYTES,
@@ -835,7 +1205,7 @@ def requant_bundle(
     git_sha: str | None = None,
     progress: bool = False,
 ) -> tuple[df.StatorHeader, dict[str, Any]]:
-    """Stream-requantize a Qwen4 v2 FP8 bundle into a v2 NVFP4 (`weight_tier = 1` or `2` with `fp8_dense`) bundle.
+    """Stream-requantize a Qwen4 v2 FP8 (or tier-1 NVFP4) bundle into a v2 NVFP4 bundle (`weight_tier` 1/2/3).
 
     `checksums` / `fingerprint`: True = required, None = if `xxhash` / `blake3` are importable, False = off
     (verbatim tensors then keep their source checksum, which covers the identical bytes; requantized tensors get 0).
@@ -848,7 +1218,10 @@ def requant_bundle(
     if output_path.exists() and output_path.resolve() == input_path.resolve():
         raise ValueError("output_path must differ from input_path")
     xxh, b3 = pq._hash_modules(checksums, fingerprint)
-    plan = plan_requant(input_path, include_mtp=include_mtp, fp8_dense=fp8_dense)
+    plan = plan_requant(
+        input_path, include_mtp=include_mtp, fp8_dense=fp8_dense, nvfp4_dense=nvfp4_dense,
+        keep_hc_fp8=keep_hc_fp8, keep_shared_fp8=keep_shared_fp8, nvfp4_mtp=nvfp4_mtp,
+    )
     tensors = plan.tensor_inputs
     rep = byte_report(plan)  # slab-relative offsets do not depend on the JSON size
     meta = build_metadata(plan, rep, calibrated=calibrated, refine=refine, git_sha=git_sha)
@@ -858,9 +1231,10 @@ def requant_bundle(
 
     stats = {"copy_chunks": 0, "copied_bytes": 0, "max_chunk_bytes": 0, "ple_chunks": 0, "ple_bytes": 0,
              "experts_quantized": 0, "max_expert_elems": 0, "nvfp4_tensors": 0,
-             "fp8_dense_tensors": 0, "max_dense_chunk_elems": 0}
+             "fp8_dense_tensors": 0, "nvfp4_dense_tensors": 0, "nvfp4_passthrough_tensors": 0,
+             "max_dense_chunk_elems": 0}
     max_extent = max((max(len(t.data), len(t.aux) if t.aux else 0) for o, t in zip(plan.outputs, tensors)
-                      if o.stack is None and o.fp8_dense is None), default=1)
+                      if o.stack is None and o.fp8_dense is None and o.nvfp4_dense is None), default=1)
     buf = memoryview(bytearray(max(1, min(chunk_bytes, max_extent))))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = output_path.with_name(output_path.name + ".part")
@@ -871,7 +1245,7 @@ def requant_bundle(
                 t, d = o.tensor, lay.descs[i]
                 base = lay.unwired_data_offset if (t.tensor_flags & df.TensorFlags.UNWIRED) else lay.data_offset
                 h = xxh.xxh64(seed=0) if xxh is not None else None
-                if o.fp8_dense is not None:  # ---- FP8_PerRow trunk dense projection --------------------------
+                if o.fp8_dense is not None:  # ---- FP8_PerRow dense projection --------------------------------
                     _quantize_dense_stream(
                         src, dst, src_h, o.fp8_dense, base + d.data_offset, base + d.aux_offset,
                         chunk_bytes, h, stats,
@@ -880,7 +1254,20 @@ def requant_bundle(
                     if progress:
                         print(f"  {o.fp8_dense.name}: FP8_PerRow N={o.fp8_dense.N} K={o.fp8_dense.K}", file=sys.stderr)
                     continue
-                if o.stack is None:  # ---- verbatim ----------------------------------------------------------
+                if o.nvfp4_dense is not None:  # ---- 2D NVFP4_G16 dense projection ----------------------------
+                    gs = _quantize_nvfp4_dense_stream(
+                        src, dst, src_h, o.nvfp4_dense, base + d.data_offset, base + d.aux_offset,
+                        chunk_bytes, calibrated, h, stats,
+                    )
+                    d.checksum_xxh64 = h.intdigest() if h is not None else 0
+                    d.scalar_scale = float(gs)
+                    if progress:
+                        print(
+                            f"  {o.nvfp4_dense.name}: NVFP4_G16 N={o.nvfp4_dense.N} K={o.nvfp4_dense.K} scale={float(gs):.6g}",
+                            file=sys.stderr,
+                        )
+                    continue
+                if o.stack is None:  # ---- verbatim (including pre-stacked .nvfp4 passthrough) ----------------
                     before = stats["copy_chunks"]
                     nan = _copy_extent(src, dst, t.data.src_offset, base + d.data_offset, len(t.data), buf, h,
                                        t.dtype == df.DTypeId.FP8_E4M3, stats)
@@ -892,6 +1279,8 @@ def requant_bundle(
                     if t.aux:
                         _copy_extent(src, dst, t.aux.src_offset, base + d.aux_offset, len(t.aux), buf, None, False,
                                      stats)
+                    if o.passthrough_nvfp4:
+                        stats["nvfp4_passthrough_tensors"] += 1
                     d.checksum_xxh64 = h.intdigest() if h is not None else t.checksum_xxh64
                     continue
                 st = o.stack  # ---- NVFP4 stack: one expert at a time, written at its final offset ----------
@@ -924,9 +1313,8 @@ def requant_bundle(
                     print(f"  {st.name}: E={st.E} N={st.N} K={st.K}", file=sys.stderr)
             table = b"".join(d.pack(df.FORMAT_VERSION_V2) for d in lay.descs)
             model_fp = b3.blake3(table + json_raw).digest() if b3 is not None else b"\x00" * 32
-            weight_tier = WEIGHT_TIER_NVFP4_FP8D if fp8_dense else WEIGHT_TIER_NVFP4_G16
             header = df.StatorHeader(
-                format_version=df.FORMAT_VERSION_V2, weight_tier=weight_tier, draft_tier=src_h.draft_tier,
+                format_version=df.FORMAT_VERSION_V2, weight_tier=plan.target_weight_tier, draft_tier=src_h.draft_tier,
                 model_family=df.ModelFamily.QWEN4, flags=src_h.flags, num_tensors=len(tensors),
                 table_offset=lay.table_offset, table_bytes=lay.table_bytes, json_meta_offset=lay.json_meta_offset,
                 json_meta_bytes=len(json_raw), data_offset=lay.data_offset, data_bytes=lay.data_bytes,
@@ -999,13 +1387,21 @@ def _fmt_report(rep: Mapping[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Qwen4 v2 FP8 .stator/.dynamo bundle -> v2 NVFP4 (weight_tier 1) bundle")
-    ap.add_argument("input", type=Path, help="input Qwen4 v2 bundle (pack_qwen4.py output)")
+    ap = argparse.ArgumentParser(description="Qwen4 v2 FP8/NVFP4 .stator/.dynamo bundle -> v2 NVFP4 (weight_tier 1/2/3) bundle")
+    ap.add_argument("input", type=Path, help="input Qwen4 v2 bundle (pack_qwen4.py or tier-1 NVFP4 output)")
     ap.add_argument("-o", "--output", type=Path, help="output .stator path (required unless --dry-run)")
     ap.add_argument("--include-mtp", action=argparse.BooleanOptionalAction, default=True,
                     help="keep mtp.* (routed experts requantized too) as trailing kTensorMtpModule tensors")
     ap.add_argument("--fp8-dense", action="store_true",
                     help="also quantize trunk dense projections (GDN/Attn/HC) to FP8_PerRow (weight_tier 2)")
+    ap.add_argument("--nvfp4-dense", action="store_true",
+                    help="quantize trunk dense + shared_expert projections to 2D NVFP4_G16 (index_qk_proj in FP8_PerRow, weight_tier 3)")
+    ap.add_argument("--keep-hc-fp8", action="store_true",
+                    help="with --nvfp4-dense/--nvfp4-mtp, keep HC down/up + mixer projections in FP8_PerRow")
+    ap.add_argument("--keep-shared-fp8", action="store_true",
+                    help="with --nvfp4-dense/--nvfp4-mtp, keep mlp.shared_expert.* projections in FP8_PerRow")
+    ap.add_argument("--nvfp4-mtp", action="store_true",
+                    help="quantize mtp.layers.0 dense/shared + mtp.fc_{embedding,hidden} to 2D NVFP4_G16 (indexer in FP8_PerRow)")
     ap.add_argument("--calibrated", action=argparse.BooleanOptionalAction, default=True,
                     help="fouroversix_mae block scales (bmax/6 vs bmax/4 by L1 error); --no-calibrated = bmax/6 RTN")
     ap.add_argument("--refine", action="store_true", help="also search +-1 E4M3 block-scale codes (L1)")
@@ -1023,7 +1419,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {k:24s} {v:>18,d} B  ({v / 1e9:8.3f} GB, {v / 2**30:8.3f} GiB)")
         return 0
     if args.dry_run:
-        plan = plan_requant(args.input, include_mtp=args.include_mtp, fp8_dense=args.fp8_dense)
+        plan = plan_requant(
+            args.input, include_mtp=args.include_mtp, fp8_dense=args.fp8_dense,
+            nvfp4_dense=args.nvfp4_dense, keep_hc_fp8=args.keep_hc_fp8,
+            keep_shared_fp8=args.keep_shared_fp8, nvfp4_mtp=args.nvfp4_mtp,
+        )
         rep = byte_report(plan)
     else:
         if args.output is None:
@@ -1031,6 +1431,8 @@ def main(argv: list[str] | None = None) -> int:
         strict = None if args.allow_missing_hashes else True
         header, rep = requant_bundle(
             args.input, args.output, include_mtp=args.include_mtp, fp8_dense=args.fp8_dense,
+            nvfp4_dense=args.nvfp4_dense, keep_hc_fp8=args.keep_hc_fp8,
+            keep_shared_fp8=args.keep_shared_fp8, nvfp4_mtp=args.nvfp4_mtp,
             calibrated=args.calibrated, refine=args.refine, chunk_bytes=args.chunk_bytes,
             checksums=strict, fingerprint=strict, magic=args.magic.encode("ascii"), progress=True)
         print(f"wrote {args.output}: {header.total_file_bytes:,} B, {header.num_tensors} tensors, weight_tier "

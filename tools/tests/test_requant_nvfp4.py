@@ -883,6 +883,11 @@ if HAS_HYPOTHESIS:
     def test_hyp_fp8_per_row_quantize(seed):
         _check_fp8_per_row(seed)
 
+    @_SET
+    @given(seed=st.integers(min_value=0, max_value=2 ** 32 - 1))
+    def test_hyp_nvfp4_dense_2d(seed):
+        _check_nvfp4_dense_2d(seed)
+
 
 # ---------------------------------------------------------------------------
 # 5. `--fp8-dense` (QuantKind::FP8_PerRow, weight_tier = 2)
@@ -1248,3 +1253,610 @@ def test_fp8_dense_checksums_and_model_fp(nvfp4_fp8d):
     table = raw[h.table_offset:h.table_offset + h.table_bytes]
     js = raw[h.json_meta_offset:h.json_meta_offset + h.json_meta_bytes]
     assert h.model_fp == blake3.blake3(table + js).digest() != b"\x00" * 32
+
+
+# ---------------------------------------------------------------------------
+# 6. `--nvfp4-dense`, `--keep-hc-fp8`, `--keep-shared-fp8`, `--nvfp4-mtp`,
+#    and pre-stacked `.nvfp4` pass-through (weight_tier = 3)
+# ---------------------------------------------------------------------------
+def _check_nvfp4_dense_2d(seed: int) -> None:
+    rng = np.random.Generator(np.random.PCG64(seed))
+    n = int(rng.integers(1, 35))
+    k = 16 * int(rng.integers(1, 10))
+    scale = float(10.0 ** rng.uniform(-4, 2))
+    kind = int(rng.integers(0, 4))
+    if kind == 0:
+        w = rng.standard_normal((n, k)) * scale
+    elif kind == 1:
+        w = rng.standard_t(3, (n, k)) * scale
+    elif kind == 2:
+        w = rng.standard_normal((n, k)) * scale * (10.0 ** rng.uniform(-3, 0, (n, 1)))
+        w[rng.random((n, k)) < 0.15] = 0.0
+    else:
+        w = np.zeros((n, k), dtype=np.float32)
+    w = w.astype(np.float32)
+
+    packed, sc, gs = rq.quantize_dense_nvfp4(w)
+    p_ref, s_ref, g_ref = rq._quantize_refined(w, calibrated=True)
+    assert np.array_equal(packed, p_ref) and np.array_equal(sc, s_ref) and gs == g_ref
+
+    # Exact 2D NVFP4_G16 byte sizes and aux layout
+    assert packed.dtype == np.uint8 and packed.shape == (n, k // 2)
+    assert packed.nbytes == rq.nvfp4_data_bytes(1, n, k) == n * k // 2
+    assert sc.dtype == np.uint8 and sc.shape == (n, k // 16)
+    assert not np.any((sc & 0x7F) == 0x7F)  # 0 E4M3 NaN codes
+    assert not np.any(sc & 0x80)            # non-negative block scales
+    assert isinstance(gs, np.float32) and np.isfinite(gs) and gs > 0.0
+
+    aux = rq.pack_nvfp4_dense_aux(sc, gs)
+    sb = n * (k // 16)
+    pad_end = df.align_up(sb, 16)
+    assert len(aux) == rq.nvfp4_aux_bytes(1, n, k) == pad_end + 4
+    assert aux[:sb] == sc.tobytes()
+    assert aux[sb:pad_end] == b"\x00" * (pad_end - sb)
+    sc2, gs2 = rq.unpack_nvfp4_dense_aux(aux, n, k)
+    assert np.array_equal(sc2, sc) and gs2 == gs
+    assert np.float32(float(gs)) == gs2
+
+    # Refined MAE <= calibrated MAE <= RTN MAE
+    w_ref = rq.dequantize_expert_nvfp4(packed, sc, gs)
+    p_cal, s_cal, g_cal = rq.quantize_expert_nvfp4(w, calibrated=True, refine=False)
+    p_rtn, s_rtn, g_rtn = rq.quantize_expert_nvfp4(w, calibrated=False, refine=False)
+    e_ref = _l1(w, w_ref) / (n * k)
+    e_cal = _l1(w, rq.dequantize_expert_nvfp4(p_cal, s_cal, g_cal)) / (n * k)
+    e_rtn = _l1(w, rq.dequantize_expert_nvfp4(p_rtn, s_rtn, g_rtn)) / (n * k)
+    assert e_ref <= e_cal * (1 + 1e-5) + 1e-30
+    assert e_ref <= e_rtn * (1 + 1e-5) + 1e-30
+
+    # Row-chunked `_quantize_refined(..., gs=gs)` is bit-identical to single-shot
+    if n >= 2:
+        mid = n // 2
+        p0, s0, g0 = rq._quantize_refined(w[:mid], True, gs=gs)
+        p1, s1, g1 = rq._quantize_refined(w[mid:], True, gs=gs)
+        assert g0 == g1 == gs
+        assert np.array_equal(np.vstack([p0, p1]), packed)
+        assert np.array_equal(np.vstack([s0, s1]), sc)
+
+
+@pytest.mark.parametrize("seed", range(25))
+def test_nvfp4_dense_2d_property(seed):
+    _check_nvfp4_dense_2d(seed)
+
+
+def test_nvfp4_dense_classification_filters():
+    trunk_core = [
+        "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+        "model.language_model.layers.12.linear_attn.in_proj_z.weight",
+        "model.language_model.layers.29.linear_attn.out_proj.weight",
+        "model.language_model.layers.3.self_attn.q_proj.weight",
+        "model.language_model.layers.3.self_attn.k_proj.weight",
+        "model.language_model.layers.3.self_attn.v_proj.weight",
+        "model.language_model.layers.3.self_attn.o_proj.weight",
+    ]
+    trunk_indexer = ["model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"]
+    trunk_hc = [
+        "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+        "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+        "model.language_model.layers.39.mlp_hyper_connection.input_mix_weight_down.weight",
+        "model.language_model.layers.39.mlp_hyper_connection.input_mix_weight_up.weight",
+        "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
+        "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
+    ]
+    trunk_shared = [
+        "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight",
+        "model.language_model.layers.0.mlp.shared_expert.up_proj.weight",
+        "model.language_model.layers.0.mlp.shared_expert.down_proj.weight",
+    ]
+    mtp_core = [
+        "mtp.layers.0.self_attn.q_proj.weight",
+        "mtp.layers.0.self_attn.k_proj.weight",
+        "mtp.layers.0.self_attn.v_proj.weight",
+        "mtp.layers.0.self_attn.o_proj.weight",
+        "mtp.fc_embedding.weight",
+        "mtp.fc_hidden.weight",
+    ]
+    mtp_indexer = ["mtp.layers.0.self_attn.indexer.index_qk_proj.weight"]
+    mtp_hc = [
+        "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+        "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+        "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight",
+        "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+        "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+        "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+    ]
+    mtp_shared = [
+        "mtp.layers.0.mlp.shared_expert.gate_proj.weight",
+        "mtp.layers.0.mlp.shared_expert.up_proj.weight",
+        "mtp.layers.0.mlp.shared_expert.down_proj.weight",
+    ]
+    always_verbatim = [
+        "model.language_model.embed_tokens.weight",
+        "lm_head.weight",
+        "model.language_model.hyper_connection_mixer.hc_norm.weight",
+        "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight",
+        "model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight",
+        "model.language_model.layers.0.mlp_hyper_connection.block_inject_weight.weight",
+        "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+        "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+        "model.language_model.layers.0.linear_attn.conv1d.weight",
+        "model.language_model.layers.0.linear_attn.A_log",
+        "model.language_model.layers.0.linear_attn.dt_bias",
+        "model.language_model.layers.0.linear_attn.norm.weight",
+        "model.language_model.layers.3.self_attn.q_norm.weight",
+        "model.language_model.layers.3.self_attn.k_norm.weight",
+        "model.language_model.layers.3.self_attn.indexer.q_layernorm.weight",
+        "model.language_model.layers.3.self_attn.indexer.k_layernorm.weight",
+        "model.language_model.layers.0.mlp.gate.weight",
+        "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+        "model.language_model.layers.1.ple.key_proj.weight",
+        "model.language_model.layers.1.ple.value_proj.weight",
+        "model.language_model.layers.1.ple.conv1d.weight",
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight",
+        "mtp.pre_fc_norm_embedding.weight",
+        "mtp.pre_fc_norm_hidden.weight",
+        "mtp.hyper_connection_mixer.hc_norm.weight",
+        "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight",
+        "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight",
+        "mtp.layers.0.mlp.gate.weight",
+        "mtp.layers.0.mlp.shared_expert_gate.weight",
+    ]
+
+    # Default --nvfp4-dense (without --nvfp4-mtp)
+    for n in trunk_core + trunk_hc + trunk_shared:
+        assert rq.classify_dense_target(n, nvfp4_dense=True) == "nvfp4_g16", n
+    for n in trunk_indexer:
+        assert rq.classify_dense_target(n, nvfp4_dense=True) == "fp8_per_row", n
+    for n in mtp_core + mtp_indexer + mtp_hc + mtp_shared + always_verbatim:
+        assert rq.classify_dense_target(n, nvfp4_dense=True) is None, n
+
+    # --keep-hc-fp8 and --keep-shared-fp8
+    for n in trunk_hc:
+        assert rq.classify_dense_target(n, nvfp4_dense=True, keep_hc_fp8=True) == "fp8_per_row", n
+        assert rq.classify_dense_target(n, nvfp4_dense=True, keep_shared_fp8=True) == "nvfp4_g16", n
+    for n in trunk_shared:
+        assert rq.classify_dense_target(n, nvfp4_dense=True, keep_shared_fp8=True) == "fp8_per_row", n
+        assert rq.classify_dense_target(n, nvfp4_dense=True, keep_hc_fp8=True) == "nvfp4_g16", n
+
+    # --nvfp4-dense + --nvfp4-mtp (with and without keep flags)
+    for n in mtp_core:
+        assert rq.classify_dense_target(n, nvfp4_dense=True, nvfp4_mtp=True) == "nvfp4_g16", n
+    for n in mtp_indexer:
+        assert rq.classify_dense_target(n, nvfp4_dense=True, nvfp4_mtp=True) == "fp8_per_row", n
+    for n in mtp_hc:
+        assert rq.classify_dense_target(n, nvfp4_dense=True, nvfp4_mtp=True) == "nvfp4_g16", n
+        assert rq.classify_dense_target(n, nvfp4_dense=True, nvfp4_mtp=True, keep_hc_fp8=True) == "fp8_per_row", n
+    for n in mtp_shared:
+        assert rq.classify_dense_target(n, nvfp4_dense=True, nvfp4_mtp=True) == "nvfp4_g16", n
+        assert rq.classify_dense_target(n, nvfp4_dense=True, nvfp4_mtp=True, keep_shared_fp8=True) == "fp8_per_row", n
+
+    for keep_hc in (False, True):
+        for keep_sh in (False, True):
+            for n in always_verbatim:
+                assert rq.classify_dense_target(
+                    n, nvfp4_dense=True, nvfp4_mtp=True, keep_hc_fp8=keep_hc, keep_shared_fp8=keep_sh,
+                ) is None, (n, keep_hc, keep_sh)
+
+
+@pytest.fixture(scope="module")
+def nvfp4_dense_direct(src_stator, tmp_path_factory):
+    out = tmp_path_factory.mktemp("qwen4_nvfp4_dense") / "tiny-nvfp4-dense.stator"
+    header, rep = rq.requant_bundle(src_stator, out, nvfp4_dense=True, chunk_bytes=CHUNK, git_sha=GIT)
+    return out, header, rep
+
+
+@pytest.fixture(scope="module")
+def nvfp4_dense_passthrough(nvfp4, tmp_path_factory):
+    nv_path, _, _ = nvfp4
+    out = tmp_path_factory.mktemp("qwen4_nvfp4_dense_pt") / "tiny-nvfp4-dense-pt.stator"
+    header, rep = rq.requant_bundle(nv_path, out, nvfp4_dense=True, chunk_bytes=CHUNK, git_sha=GIT)
+    return out, header, rep
+
+
+def test_nvfp4_dense_bundle_roundtrip_and_passthrough(nvfp4_dense_direct, nvfp4_dense_passthrough, nvfp4, src_stator, tmp_path):
+    d_path, dh, drep = nvfp4_dense_direct
+    p_path, ph, prep = nvfp4_dense_passthrough
+    nv_path, nv_h, _ = nvfp4
+    hs, src = _descs(src_stator)
+    _, d_out = _descs(d_path)
+    _, p_out = _descs(p_path)
+    _, nv_out = _descs(nv_path)
+
+    # Header & JSON metadata
+    for h, path in ((dh, d_path), (ph, p_path)):
+        assert h.magic == b"STATOR01" and h.format_version == 2
+        assert h.weight_tier == 3 == rq.WEIGHT_TIER_NVFP4_DENSE
+        assert h.data_bytes < nv_h.data_bytes and h.unwired_data_bytes == nv_h.unwired_data_bytes
+        meta = df.read_json_meta(path, h)
+        assert meta["quant"]["weight_tier"] == 3
+        assert meta["quant"]["dense"] == "nvfp4_g16"
+        assert meta["quant"]["nvfp4_dense"] is True and meta["quant"]["nvfp4_mtp"] is False
+        assert meta["packer"]["weight_tier"] == 3
+        dq = meta["dense_quant"]
+        assert dq == meta["quant"]["dense_quant"]
+        assert dq["mode"] == "nvfp4_g16" and dq["weight_tier"] == 3
+        assert dq["index_qk_proj"] == "fp8_per_row"
+        assert dq["hc"] == "nvfp4_g16" and dq["shared_expert"] == "nvfp4_g16"
+        assert dq["nvfp4_dense_tensors"] == 43 and dq["fp8_per_row_tensors"] == 1
+
+    # Pass-through metadata & counters
+    assert drep["tensors"]["nvfp4_stacked"] == 15 and drep["stream"]["experts_quantized"] == 15 * 8
+    assert prep["tensors"]["nvfp4_stacked"] == 0 and prep["tensors"]["nvfp4_passthrough"] == 15
+    assert prep["stream"]["experts_quantized"] == 0 and prep["stream"]["nvfp4_passthrough_tensors"] == 15
+    assert df.read_json_meta(p_path, ph)["dense_quant"]["routed_experts_passthrough"] == 15
+    assert df.read_json_meta(p_path, ph)["quant"]["nvfp4_source_routed_moe"] == "fp8_block128"
+
+    # Tiny fixture trunk targets: 3 GDN * (3+4+3) + 1 Full * (4+4+3) + 1 mixer * 2 = 43 NVFP4, 1 FP8_PerRow (indexer)
+    expected_nv4 = {n for n in src if rq.classify_dense_target(n, nvfp4_dense=True) == "nvfp4_g16"}
+    expected_fp8 = {n for n in src if rq.classify_dense_target(n, nvfp4_dense=True) == "fp8_per_row"}
+    assert len(expected_nv4) == 43 == drep["tensors"]["nvfp4_dense"] == drep["stream"]["nvfp4_dense_tensors"]
+    assert expected_fp8 == {"model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"}
+    assert set(d_out) == set(p_out) == set(nv_out)
+
+    # Direct (tier 0 -> 3) and pass-through (tier 0 -> 1 -> 3) produce BIT-IDENTICAL payloads for EVERY tensor!
+    for n in sorted(d_out):
+        a, b = d_out[n], p_out[n]
+        assert (a.dtype, a.quant_kind, tuple(a.shape), a.layout_flags, a.group_size,
+                a.byte_length, a.aux_bytes, a.tensor_flags) == (
+            b.dtype, b.quant_kind, tuple(b.shape), b.layout_flags, b.group_size,
+            b.byte_length, b.aux_bytes, b.tensor_flags), n
+        assert np.float32(a.scalar_scale) == np.float32(b.scalar_scale), n
+        assert df.read_tensor_payload(d_path, dh, a) == df.read_tensor_payload(p_path, ph, b), n
+        if a.aux_bytes:
+            assert df.read_tensor_payload(d_path, dh, a, aux=True) == df.read_tensor_payload(p_path, ph, b, aux=True), n
+
+    # Verify every 2D NVFP4_G16 dense tensor descriptor, aux layout, scalar_scale, 0 NaNs, refined MAE <= RTN MAE
+    for n in sorted(expected_nv4):
+        sd, od = src[n], d_out[n]
+        N, K = sd.shape
+        assert od.dtype == df.DTypeId.FP4_E2M1_PACKED == 11
+        assert od.quant_kind == df.QuantKind.NVFP4_G16 == 1
+        assert od.group_size == 16 and od.layout_flags == df.TensorLayoutFlags.ROW_MAJOR
+        assert tuple(od.shape) == (N, K) and len(od.shape) == 2
+        assert od.byte_length == N * K // 2
+        assert od.aux_bytes == df.align_up(N * (K // 16), 16) + 4
+        assert od.data_offset % 128 == 0 and od.aux_offset % 128 == 0
+        assert od.tensor_flags == df.TensorFlags.NONE
+        src_bf16 = dt.bf16_u16_to_f32(np.frombuffer(df.read_tensor_payload(src_stator, hs, sd), "<u2")).reshape(N, K)
+        packed = np.frombuffer(df.read_tensor_payload(d_path, dh, od), np.uint8).reshape(N, K // 2)
+        sc, ts = rq.unpack_nvfp4_dense_aux(df.read_tensor_payload(d_path, dh, od, aux=True), N, K)
+        assert not np.any((sc & 0x7F) == 0x7F)
+        assert np.float32(od.scalar_scale) == ts
+        p_ref, s_ref, g_ref = rq._quantize_refined(src_bf16, calibrated=True)
+        assert np.array_equal(packed, p_ref) and np.array_equal(sc, s_ref) and ts == g_ref
+        p_rtn, s_rtn, g_rtn = rq.quantize_expert_nvfp4(src_bf16, calibrated=False, refine=False)
+        mae_ref = _l1(src_bf16, rq.dequantize_expert_nvfp4(packed, sc, ts)) / (N * K)
+        mae_rtn = _l1(src_bf16, rq.dequantize_expert_nvfp4(p_rtn, s_rtn, g_rtn)) / (N * K)
+        assert mae_ref <= mae_rtn * (1 + 1e-5) + 1e-30
+
+    # Verify index_qk_proj is ALWAYS FP8_PerRow (NOT NVFP4)
+    idx_name = "model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"
+    idx_d = d_out[idx_name]
+    assert idx_d.dtype == df.DTypeId.FP8_E4M3 and idx_d.quant_kind == df.QuantKind.FP8_PerRow
+    assert idx_d.group_size == 0 and idx_d.aux_bytes == 4 * idx_d.shape[0]
+
+    # Verify pre-stacked .nvfp4 routed experts are bit-identical to tier-1 bundle
+    for n, od in p_out.items():
+        if n.endswith(rq.NVFP4_EXPERT_SUFFIX):
+            nd = nv_out[n]
+            assert df.read_tensor_payload(p_path, ph, od) == df.read_tensor_payload(nv_path, nv_h, nd)
+            assert df.read_tensor_payload(p_path, ph, od, aux=True) == df.read_tensor_payload(nv_path, nv_h, nd, aux=True)
+
+    # Verify preserved families stay verbatim BF16 / U64 / FP8_Embedding
+    for must_stay_bf16 in (
+        "model.language_model.embed_tokens.weight",
+        "lm_head.weight",
+        "model.language_model.layers.0.mlp.gate.weight",
+        "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+        "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+        "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+        "model.language_model.layers.0.linear_attn.conv1d.weight",
+        "model.language_model.layers.0.linear_attn.A_log",
+        "model.language_model.layers.0.linear_attn.dt_bias",
+        "model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight",
+        "model.language_model.layers.1.ple.key_proj.weight",
+        "mtp.fc_embedding.weight",
+        "mtp.fc_hidden.weight",
+        "mtp.layers.0.self_attn.q_proj.weight",
+    ):
+        assert d_out[must_stay_bf16].dtype == df.DTypeId.BF16
+        assert d_out[must_stay_bf16].quant_kind == df.QuantKind.NONE
+        assert df.read_tensor_payload(d_path, dh, d_out[must_stay_bf16]) == df.read_tensor_payload(src_stator, hs, src[must_stay_bf16])
+
+    # Chunk-size independence + reference stator_format.write_v2_bundle byte-exact match
+    big = tmp_path / "nvfp4d-bigchunk.stator"
+    rq.requant_bundle(src_stator, big, nvfp4_dense=True, git_sha=GIT)
+    assert _sha(big) == _sha(d_path)
+    descs = df.read_tensor_table(d_path, dh)
+    meta = df.read_json_meta(d_path, dh)
+    tensors = [df.TensorInput(
+        name=d.name, dtype=d.dtype, quant_kind=d.quant_kind, shape=tuple(d.shape),
+        data=df.read_tensor_payload(d_path, dh, d),
+        aux=df.read_tensor_payload(d_path, dh, d, aux=True) if d.aux_bytes else None,
+        layout_flags=d.layout_flags, group_size=d.group_size, scalar_scale=d.scalar_scale,
+        tensor_flags=d.tensor_flags, checksum_xxh64=d.checksum_xxh64) for d in descs]
+    ref = tmp_path / "nvfp4d-ref.stator"
+    df.write_v2_bundle(ref, tensors, model_family=df.ModelFamily.QWEN4, tokenizer_kind=dh.tokenizer_kind,
+                       weight_tier=3, metadata_json=meta, model_fp=dh.model_fp, source_sha256=dh.source_sha256)
+    assert _sha(ref) == _sha(d_path)
+
+
+def test_keep_hc_fp8_and_keep_shared_fp8(nvfp4, tmp_path):
+    nv_path, _, _ = nvfp4
+
+    # --keep-hc-fp8: 18 HC+mixer + 1 indexer = 19 FP8_PerRow, 25 NVFP4_G16
+    out_hc = tmp_path / "keep-hc.stator"
+    h_hc, rep_hc = rq.requant_bundle(nv_path, out_hc, nvfp4_dense=True, keep_hc_fp8=True, chunk_bytes=CHUNK, git_sha=GIT)
+    assert h_hc.weight_tier == 3
+    assert rep_hc["tensors"]["nvfp4_dense"] == 25 and rep_hc["tensors"]["fp8_dense"] == 19
+    assert df.read_json_meta(out_hc, h_hc)["dense_quant"]["hc"] == "fp8_per_row"
+    assert df.read_json_meta(out_hc, h_hc)["dense_quant"]["shared_expert"] == "nvfp4_g16"
+    _, od_hc = _descs(out_hc)
+    assert od_hc["model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight"].quant_kind == df.QuantKind.FP8_PerRow
+    assert od_hc["model.language_model.hyper_connection_mixer.input_mix_weight_up.weight"].quant_kind == df.QuantKind.FP8_PerRow
+    assert od_hc["model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"].quant_kind == df.QuantKind.FP8_PerRow
+    assert od_hc["model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"].quant_kind == df.QuantKind.NVFP4_G16
+    assert od_hc["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"].quant_kind == df.QuantKind.NVFP4_G16
+
+    # --keep-shared-fp8: 12 shared_expert + 1 indexer = 13 FP8_PerRow, 31 NVFP4_G16
+    out_sh = tmp_path / "keep-sh.stator"
+    h_sh, rep_sh = rq.requant_bundle(nv_path, out_sh, nvfp4_dense=True, keep_shared_fp8=True, chunk_bytes=CHUNK, git_sha=GIT)
+    assert h_sh.weight_tier == 3
+    assert rep_sh["tensors"]["nvfp4_dense"] == 31 and rep_sh["tensors"]["fp8_dense"] == 13
+    assert df.read_json_meta(out_sh, h_sh)["dense_quant"]["hc"] == "nvfp4_g16"
+    assert df.read_json_meta(out_sh, h_sh)["dense_quant"]["shared_expert"] == "fp8_per_row"
+    _, od_sh = _descs(out_sh)
+    assert od_sh["model.language_model.layers.0.mlp.shared_expert.down_proj.weight"].quant_kind == df.QuantKind.FP8_PerRow
+    assert od_sh["model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight"].quant_kind == df.QuantKind.NVFP4_G16
+    assert od_sh["model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"].quant_kind == df.QuantKind.FP8_PerRow
+
+    # Both --keep-hc-fp8 and --keep-shared-fp8: 31 FP8_PerRow, 13 NVFP4_G16
+    out_both = tmp_path / "keep-both.stator"
+    h_b, rep_b = rq.requant_bundle(
+        nv_path, out_both, nvfp4_dense=True, keep_hc_fp8=True, keep_shared_fp8=True, chunk_bytes=CHUNK, git_sha=GIT,
+    )
+    assert h_b.weight_tier == 3
+    assert rep_b["tensors"]["nvfp4_dense"] == 13 and rep_b["tensors"]["fp8_dense"] == 31
+
+
+def test_nvfp4_mtp_bundle_and_flags_preserved(nvfp4, src_stator, tmp_path):
+    nv_path, _, _ = nvfp4
+    hs, src = _descs(src_stator)
+    out = tmp_path / "nvfp4-dense-mtp.stator"
+    h, rep = rq.requant_bundle(nv_path, out, nvfp4_dense=True, nvfp4_mtp=True, chunk_bytes=CHUNK, git_sha=GIT)
+    assert h.weight_tier == 3
+    # 43 trunk + 15 MTP = 58 NVFP4_G16 dense; 1 trunk + 1 MTP = 2 FP8_PerRow (indexers)
+    assert rep["tensors"]["nvfp4_dense"] == 58 and rep["tensors"]["nvfp4_dense_mtp"] == 15
+    assert rep["tensors"]["fp8_dense"] == 2 and rep["tensors"]["fp8_dense_mtp"] == 1
+    meta = df.read_json_meta(out, h)
+    assert meta["dense_quant"]["nvfp4_mtp"] is True
+    assert meta["dense_quant"]["nvfp4_dense_mtp_tensors"] == 15
+    assert meta["dense_quant"]["fp8_per_row_mtp_tensors"] == 1
+
+    descs = df.read_tensor_table(out, h)
+    od = {d.name: d for d in descs}
+    mtp_descs = [d for d in descs if d.tensor_flags & df.TensorFlags.MTP_MODULE]
+    trunk_descs = [d for d in descs if not d.tensor_flags & (df.TensorFlags.MTP_MODULE | df.TensorFlags.UNWIRED)]
+    # All MTP tensors still carry kTensorMtpModule and remain trailing in the wired slab
+    assert all(d.name.startswith("mtp.") for d in mtp_descs)
+    assert min(d.data_offset for d in mtp_descs) >= max(
+        max(d.data_offset + d.byte_length, d.aux_offset + d.aux_bytes) for d in trunk_descs
+    )
+
+    mtp_nvfp4_names = [
+        "mtp.fc_embedding.weight",
+        "mtp.fc_hidden.weight",
+        "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+        "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+        "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+        "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+        "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight",
+        "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+        "mtp.layers.0.self_attn.q_proj.weight",
+        "mtp.layers.0.self_attn.k_proj.weight",
+        "mtp.layers.0.self_attn.v_proj.weight",
+        "mtp.layers.0.self_attn.o_proj.weight",
+        "mtp.layers.0.mlp.shared_expert.gate_proj.weight",
+        "mtp.layers.0.mlp.shared_expert.up_proj.weight",
+        "mtp.layers.0.mlp.shared_expert.down_proj.weight",
+    ]
+    for nm in mtp_nvfp4_names:
+        d = od[nm]
+        N, K = src[nm].shape
+        assert d.quant_kind == df.QuantKind.NVFP4_G16 and d.dtype == df.DTypeId.FP4_E2M1_PACKED
+        assert d.group_size == 16 and tuple(d.shape) == (N, K)
+        assert d.byte_length == N * K // 2 and d.aux_bytes == df.align_up(N * (K // 16), 16) + 4
+        assert d.tensor_flags == df.TensorFlags.MTP_MODULE
+        sc, ts = rq.unpack_nvfp4_dense_aux(df.read_tensor_payload(out, h, d, aux=True), N, K)
+        assert not np.any((sc & 0x7F) == 0x7F) and np.float32(d.scalar_scale) == ts
+
+    mtp_idx = od["mtp.layers.0.self_attn.indexer.index_qk_proj.weight"]
+    assert mtp_idx.quant_kind == df.QuantKind.FP8_PerRow and mtp_idx.dtype == df.DTypeId.FP8_E4M3
+    assert mtp_idx.tensor_flags == df.TensorFlags.MTP_MODULE
+
+    # MTP verbatim tensors preserved with kTensorMtpModule
+    for nm in (
+        "mtp.pre_fc_norm_embedding.weight",
+        "mtp.pre_fc_norm_hidden.weight",
+        "mtp.layers.0.mlp.gate.weight",
+        "mtp.layers.0.mlp.shared_expert_gate.weight",
+        "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight",
+    ):
+        assert od[nm].dtype == df.DTypeId.BF16 and od[nm].quant_kind == df.QuantKind.NONE
+        assert od[nm].tensor_flags == df.TensorFlags.MTP_MODULE
+        assert df.read_tensor_payload(out, h, od[nm]) == df.read_tensor_payload(src_stator, hs, src[nm])
+
+
+def test_double_quant_and_invalid_nvfp4_dense_rejected(nvfp4_fp8d, nvfp4_dense_direct, src_stator, tmp_path):
+    fp8d_path, _, _ = nvfp4_fp8d
+    tier3_path, _, _ = nvfp4_dense_direct
+
+    # 1. Refuses to re-quantize weight_tier=2 (FP8_PerRow dense) bundle to NVFP4
+    with pytest.raises(ValueError, match="FP8_PerRow|double-quantize"):
+        rq.requant_bundle(fp8d_path, tmp_path / "from-fp8d.stator", nvfp4_dense=True, chunk_bytes=CHUNK)
+
+    # 2. Refuses to re-quantize weight_tier=3 bundle
+    with pytest.raises(ValueError, match="already NVFP4"):
+        rq.requant_bundle(tier3_path, tmp_path / "from-tier3.stator", nvfp4_dense=True, chunk_bytes=CHUNK)
+
+    # 3. Refuses mutually exclusive --fp8-dense + --nvfp4-dense / --nvfp4-mtp
+    with pytest.raises(ValueError, match="cannot combine"):
+        rq.requant_bundle(src_stator, tmp_path / "both.stator", fp8_dense=True, nvfp4_dense=True)
+    with pytest.raises(ValueError, match="cannot combine"):
+        rq.requant_bundle(src_stator, tmp_path / "both2.stator", fp8_dense=True, nvfp4_mtp=True)
+
+    # 4. Refuses per-tensor FP8_PerRow dense source even in a weight_tier=0 bundle
+    rng = np.random.Generator(np.random.PCG64(99))
+    w = rng.standard_normal((32, 64)).astype(np.float32)
+    q, sc = rq.quantize_dense_fp8_per_row(w)
+    bad_fp8r = tmp_path / "bad-fp8-per-row.stator"
+    df.write_v2_bundle(
+        bad_fp8r,
+        [df.TensorInput(
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+            df.DTypeId.FP8_E4M3, df.QuantKind.FP8_PER_ROW, (32, 64),
+            q.tobytes(), aux=sc.tobytes(), group_size=0,
+        )],
+        model_family=df.ModelFamily.QWEN4, tokenizer_kind=df.TokenizerKind.QWEN4_TIKTOKEN, weight_tier=0,
+    )
+    with pytest.raises(ValueError, match="FP8_PerRow|double-quantize"):
+        rq.requant_bundle(bad_fp8r, tmp_path / "bad-fp8r-out.stator", nvfp4_dense=True)
+
+    # 5. Refuses 2D dense target with K % 16 != 0
+    bad_k = tmp_path / "bad-k.stator"
+    df.write_v2_bundle(
+        bad_k,
+        [df.TensorInput(
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+            df.DTypeId.BF16, df.QuantKind.NONE, (16, 24),
+            dt.f32_to_bf16_u16(np.zeros((16, 24), np.float32)).tobytes(),
+        )],
+        model_family=df.ModelFamily.QWEN4, tokenizer_kind=df.TokenizerKind.QWEN4_TIKTOKEN, weight_tier=0,
+    )
+    with pytest.raises(AssertionError, match="K % 16"):
+        rq.requant_bundle(bad_k, tmp_path / "bad-k-out.stator", nvfp4_dense=True)
+
+
+def test_nvfp4_dense_fp8_block128_source_and_peak_ram(tmp_path):
+    """Synthetic tier-1 bundle with pre-stacked `.nvfp4` experts + mixed FP8_Block128 / BF16 dense projections."""
+    rng = np.random.Generator(np.random.PCG64(77))
+    finite = np.array([c for c in range(256) if (c & 0x7F) != 0x7F], np.uint8)
+    E, D, I = 2, 256, 256
+
+    tensors: list[df.TensorInput] = []
+    ref_f32: dict[str, np.ndarray] = {}
+
+    # Pre-stacked .nvfp4 routed experts
+    for proj, (N, K) in (("gate_proj", (I, D)), ("up_proj", (I, D)), ("down_proj", (D, I))):
+        ws = [rng.standard_normal((N, K)).astype(np.float32) for _ in range(E)]
+        qs = [rq.quantize_expert_nvfp4(w) for w in ws]
+        packed = np.stack([p for p, _, _ in qs])
+        blocks = np.stack([b for _, b, _ in qs])
+        ts = np.array([g for _, _, g in qs], np.float32)
+        tensors.append(df.TensorInput(
+            rq.nvfp4_expert_tensor_name(0, proj), df.DTypeId.FP4_E2M1_PACKED, df.QuantKind.NVFP4_G16,
+            (E, N, K), packed.tobytes(), aux=rq.pack_nvfp4_aux(blocks, ts), group_size=16,
+        ))
+
+    # FP8_Block128 dense projection
+    codes = rng.choice(finite[:126], size=(512, D)).astype(np.uint8)
+    codes |= (rng.random((512, D)) < 0.5).astype(np.uint8) << 7
+    sinv = rng.uniform(1e-4, 1e-2, (512 // 128, D // 128)).astype(np.float32)
+    nm_qkv = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
+    tensors.append(df.TensorInput(
+        nm_qkv, df.DTypeId.FP8_E4M3, df.QuantKind.FP8_BLOCK128, (512, D),
+        codes.tobytes(), aux=sinv.tobytes(), group_size=128,
+    ))
+    ref_f32[nm_qkv] = rq.dequantize_fp8_block128(codes, sinv)
+
+    # BF16 shared_expert + non-16-aligned aux-pad shape (N=5, K=32 -> 10 B block scales -> 6 B zero pad + 4 B scale)
+    nm_sh = "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"
+    w_sh = (rng.standard_normal((5, 32)) / np.sqrt(32)).astype(np.float32)
+    u16_sh = dt.f32_to_bf16_u16(w_sh)
+    tensors.append(df.TensorInput(nm_sh, df.DTypeId.BF16, df.QuantKind.NONE, (5, 32), u16_sh.tobytes()))
+    ref_f32[nm_sh] = dt.bf16_u16_to_f32(u16_sh)
+
+    src_path = tmp_path / "synth-tier1.stator"
+    meta = {
+        "schema": pq.BUNDLE_SCHEMA_V2, "family": "qwen4", "family_config_version": 1,
+        "dims": {"num_experts": E, "hidden_size": D, "moe_intermediate_size": I, "num_hidden_layers": 1},
+        "tokenizer": {"kind": "qwen4_tiktoken"},
+        "quant": {"dense": "bf16", "routed_moe": "nvfp4_g16", "nvfp4_source_routed_moe": "fp8_block128"},
+        "ple": None,
+        "mtp": {"included": False, "tensors": 0, "wired_offset": None, "wired_bytes": 0, "layer_types": []},
+    }
+    df.write_v2_bundle(
+        src_path, tensors, model_family=df.ModelFamily.QWEN4,
+        tokenizer_kind=df.TokenizerKind.QWEN4_TIKTOKEN, weight_tier=1, metadata_json=meta,
+    )
+
+    out_small = tmp_path / "out-small.stator"
+    out_big = tmp_path / "out-big.stator"
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        h, rep = rq.requant_bundle(src_path, out_small, nvfp4_dense=True, chunk_bytes=CHUNK, git_sha=GIT)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    rq.requant_bundle(src_path, out_big, nvfp4_dense=True, git_sha=GIT)
+    assert _sha(out_small) == _sha(out_big)  # chunk-independent across FP8_Block128 & BF16 2D NVFP4
+    assert peak < 64 * 2**20  # far below 2 GiB budget
+    assert h.weight_tier == 3 and rep["tensors"]["nvfp4_passthrough"] == 3 and rep["tensors"]["nvfp4_dense"] == 2
+
+    _, od = _descs(out_small)
+    for nm, wf in ref_f32.items():
+        d = od[nm]
+        N, K = wf.shape
+        assert d.byte_length == N * K // 2 and d.aux_bytes == df.align_up(N * (K // 16), 16) + 4
+        packed = np.frombuffer(df.read_tensor_payload(out_small, h, d), np.uint8).reshape(N, K // 2)
+        sc, ts = rq.unpack_nvfp4_dense_aux(df.read_tensor_payload(out_small, h, d, aux=True), N, K)
+        p_ref, s_ref, g_ref = rq._quantize_refined(wf, calibrated=True)
+        assert np.array_equal(packed, p_ref) and np.array_equal(sc, s_ref) and ts == g_ref
+        assert np.float32(d.scalar_scale) == ts
+
+
+def test_cli_nvfp4_dense(nvfp4, nvfp4_dense_passthrough, tmp_path):
+    nv_path, _, _ = nvfp4
+    rj = tmp_path / "nvfp4d-rep.json"
+    assert rq.main([str(nv_path), "--nvfp4-dense", "--dry-run", "--report-json", str(rj)]) == 0
+    rep = json.loads(rj.read_text())
+    assert rep["tensors"]["nvfp4_dense"] == 43 and rep["tensors"]["fp8_dense"] == 1
+    assert rep["tensors"]["nvfp4_passthrough"] == 15
+
+    out = tmp_path / "cli-nvfp4d.stator"
+    assert rq.main([
+        str(nv_path), "-o", str(out), "--nvfp4-dense", "--allow-missing-hashes", "--chunk-bytes", str(CHUNK),
+    ]) == 0
+    h = df.read_bundle_header(out)
+    assert h.weight_tier == 3 and h.magic == b"STATOR01"
+    ma, mb = df.read_json_meta(out), df.read_json_meta(nvfp4_dense_passthrough[0])
+    ma["packer"].pop("git_sha")
+    mb["packer"].pop("git_sha")
+    assert ma == mb
+
+    out_all = tmp_path / "cli-nvfp4d-opts.stator"
+    assert rq.main([
+        str(nv_path), "-o", str(out_all), "--nvfp4-dense", "--keep-hc-fp8", "--keep-shared-fp8", "--nvfp4-mtp",
+        "--allow-missing-hashes", "--chunk-bytes", str(CHUNK),
+    ]) == 0
+    ha = df.read_bundle_header(out_all)
+    assert ha.weight_tier == 3
+    dq = df.read_json_meta(out_all, ha)["dense_quant"]
+    assert dq["keep_hc_fp8"] is True and dq["keep_shared_fp8"] is True and dq["nvfp4_mtp"] is True
+    # trunk: 13 NVFP4 + 31 FP8_PerRow; MTP: 6 NVFP4 (q/k/v/o + fc_emb/fc_hid) + 10 FP8_PerRow (1 idx + 6 hc + 3 shared)
+    assert dq["nvfp4_dense_tensors"] == 19 and dq["fp8_per_row_tensors"] == 41
+
+
+@pytest.mark.skipif(not HAS_HASHES, reason="xxhash/blake3 not installed")
+def test_nvfp4_dense_checksums_and_model_fp(nvfp4_dense_direct, nvfp4_dense_passthrough):
+    import blake3
+    import xxhash
+
+    for path, h, _ in (nvfp4_dense_direct, nvfp4_dense_passthrough):
+        descs = df.read_tensor_table(path, h)
+        for d in descs:
+            assert d.checksum_xxh64 == xxhash.xxh64(df.read_tensor_payload(path, h, d), seed=0).intdigest(), d.name
+        raw = path.read_bytes()
+        table = raw[h.table_offset:h.table_offset + h.table_bytes]
+        js = raw[h.json_meta_offset:h.json_meta_offset + h.json_meta_bytes]
+        assert h.model_fp == blake3.blake3(table + js).digest() != b"\x00" * 32
