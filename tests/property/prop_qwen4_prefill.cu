@@ -1,0 +1,887 @@
+// tests/property/prop_qwen4_prefill.cu — randomized property suite for the Qwen4 v0.2.0 SM121 tensor-core PROMPT
+// prefill (stator::qwen4::prefill) against the exact IEEE-strict Qwen4Kernels dispatchers.
+//
+// Properties (randomized shapes; every fast-path output has 256-byte canaries before and after):
+//   P1 prefill_bf16_gemm ~ bf16_gemv (tolerance) for random rows in [8, 256] (tile-tail biased), N, K, x_stride,
+//      BF16 / F32 out; with hc_fuse the HcWrite epilogue is BITWISE qw4_hc_write applied to the fast path's own y.
+//   P2 prefill_bf16_gemv_rows == bf16_gemv BITWISE (y + fused HcWrite) for random shapes / row counts.
+//   P3 prefill_moe_layer ~ moe_layer looped over 8-row chunks (tolerance on out / hc_x) for random E, top_k, D, I,
+//      I_s, rows; router logits / ids / weights BITWISE == bf16_gemv + moe_route over all rows.
+//   P4 prefill_qsa_attn ~ attn_ref (tolerance) for random head_dim, GQA group, page size, pos0, rows, dense / sparse
+//      (random ascending selections incl. short / empty-selection rows), plus row-split invariance: splitting the rows
+//      into [0, s) and [s, R) (pos0 + s) is BITWISE identical to one call (per-row results never depend on the block).
+//   P5 not-taken invariants: rows in [1, 7] or a random "disable" spelling of STATOR_NO_V02_TC_PREFILL => false, error
+//      OK, outputs byte-identical (a random non-disable spelling keeps the path enabled).
+//
+// Seed: SplitMix64 (raw bits only, reproducible across standard libraries); `--seed <u64>` / `--seed=<u64>` or
+// STATOR_PROP_SEED. Exit code: 0 = pass, 1 = failure, 77 = no CUDA device, 2 = usage.
+
+#include "models/qwen4/kernels/qw4_prefill_dispatch.hpp"
+#include "models/qwen4/kernels/qwen4_kernels.hpp"
+
+#include "stator/cuda_ctx.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cinttypes>
+#include <cmath>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+using stator::BufferView;
+using stator::CudaBuffer;
+using stator::CudaDevice;
+using stator::CudaStream;
+using stator::Status;
+using namespace stator::qwen4;
+namespace pf = stator::qwen4::prefill;
+
+namespace {
+
+constexpr uint64_t kDefaultSeed = 0x5EED0F57A70B2026ULL;
+constexpr uint32_t kHc          = 4;
+
+// =================================================================================================================
+// Reporting
+// =================================================================================================================
+uint64_t g_seed     = kDefaultSeed;
+int      g_checks   = 0;
+int      g_failures = 0;
+
+__attribute__((format(printf, 2, 3))) bool check(bool ok, const char* f, ...) {
+    ++g_checks;
+    if (!ok) {
+        ++g_failures;
+    }
+    std::printf("  [%s] ", ok ? "PASS" : "FAIL");
+    va_list ap;
+    va_start(ap, f);
+    std::vprintf(f, ap);
+    va_end(ap);
+    if (!ok) {
+        std::printf("   (reproduce: --seed 0x%016" PRIx64 ")", g_seed);
+    }
+    std::printf("\n");
+    return ok;
+}
+
+__attribute__((format(printf, 1, 2))) std::string fmt(const char* f, ...) {
+    char    buf[320];
+    va_list ap;
+    va_start(ap, f);
+    std::vsnprintf(buf, sizeof(buf), f, ap);
+    va_end(ap);
+    return std::string(buf);
+}
+
+void section(const char* title) {
+    std::printf("\n== %s ==\n", title);
+}
+
+void print_summary() {
+    std::printf("\n=== prop_qwen4_prefill: %d checks, %d failures (seed 0x%016" PRIx64 ") ===\n", g_checks,
+                g_failures, g_seed);
+}
+
+// =================================================================================================================
+// SplitMix64
+// =================================================================================================================
+struct SplitMix64 {
+    uint64_t s = 0;
+    uint64_t next() {
+        uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    uint32_t below(uint32_t n) { return n == 0u ? 0u : uint32_t(next() % n); }
+    uint32_t range(uint32_t lo, uint32_t hi) { return lo + below(hi - lo + 1u); } // inclusive
+    float    unif(float lo, float hi) { return lo + (hi - lo) * float(double(next() >> 11) / 9007199254740992.0); }
+    template <typename T, size_t N> T pick(const T (&a)[N]) { return a[below(uint32_t(N))]; }
+};
+SplitMix64 g_rng;
+
+bool parse_u64(const char* s, uint64_t* out) {
+    if (s == nullptr || *s == '\0') {
+        return false;
+    }
+    char*                    end = nullptr;
+    const unsigned long long v   = std::strtoull(s, &end, 0);
+    if (end == nullptr || *end != '\0') {
+        return false;
+    }
+    *out = static_cast<uint64_t>(v);
+    return true;
+}
+
+// =================================================================================================================
+// BF16 / E4M3 data
+// =================================================================================================================
+inline float bf2f(uint16_t b) {
+    const uint32_t u = uint32_t(b) << 16;
+    float          f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+inline uint16_t f2bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return uint16_t((u >> 16) | 0x0040u);
+    }
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+
+std::vector<uint16_t> rand_bf16(size_t n, float lo, float hi) {
+    std::vector<uint16_t> v(n);
+    for (auto& x : v) {
+        x = f2bf(g_rng.unif(lo, hi));
+    }
+    return v;
+}
+
+std::vector<uint8_t> rand_e4m3(size_t n) {
+    std::vector<uint8_t> v(n);
+    for (auto& b : v) {
+        const uint32_t s = g_rng.below(2u), e = 5u + g_rng.below(4u), m = g_rng.below(8u);
+        b = uint8_t((s << 7) | (e << 3) | m); // finite, |v| in [0.25, 3.75]
+    }
+    return v;
+}
+
+std::vector<float> rand_f32(size_t n, float lo, float hi) {
+    std::vector<float> v(n);
+    for (auto& x : v) {
+        x = g_rng.unif(lo, hi);
+    }
+    return v;
+}
+
+// Contract §10.1 style tolerance: max_abs <= 1e-2 * max(1, max|ref|) AND rel_l2 <= 3e-3.
+bool tol_bf16(const std::string& what, const uint16_t* got, const uint16_t* ref, size_t n) {
+    double max_ref = 0.0, max_err = 0.0, num = 0.0, den = 0.0;
+    size_t bad = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double g = bf2f(got[i]), r = bf2f(ref[i]);
+        if (!std::isfinite(g)) {
+            ++bad;
+        }
+        max_ref = std::max(max_ref, std::fabs(r));
+        max_err = std::max(max_err, std::fabs(g - r));
+        num += (g - r) * (g - r);
+        den += r * r;
+    }
+    const double rel = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    const double lim = 1e-2 * std::max(1.0, max_ref);
+    return check(bad == 0 && max_err <= lim && rel <= 3e-3 && n > 0,
+                 "%s: n=%zu max_abs=%.3e (lim %.3e) rel_l2=%.3e nonfinite=%zu", what.c_str(), n, max_err, lim, rel, bad);
+}
+
+bool tol_f32(const std::string& what, const float* got, const float* ref, size_t n) {
+    double max_ref = 0.0, max_err = 0.0, num = 0.0, den = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double g = got[i], r = ref[i];
+        max_ref = std::max(max_ref, std::fabs(r));
+        max_err = std::max(max_err, std::fabs(g - r));
+        num += (g - r) * (g - r);
+        den += r * r;
+    }
+    const double rel = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    const double lim = 1e-2 * std::max(1.0, max_ref);
+    return check(max_err <= lim && rel <= 3e-3 && n > 0, "%s: n=%zu max_abs=%.3e (lim %.3e) rel_l2=%.3e", what.c_str(),
+                 n, max_err, lim, rel);
+}
+
+// =================================================================================================================
+// GPU harness
+// =================================================================================================================
+struct Gpu {
+    std::unique_ptr<CudaDevice> dev;
+    std::unique_ptr<CudaStream> stream;
+    Qwen4Kernels                k;
+};
+Gpu* g_gpu = nullptr;
+
+[[noreturn]] void fatal_cuda(const char* what, const char* msg) {
+    ++g_failures;
+    std::printf("  [FAIL] FATAL CUDA error: %s: %s (sticky, aborting; seed 0x%016" PRIx64 ")\n", what, msg, g_seed);
+    print_summary();
+    std::fflush(stdout);
+    std::exit(1);
+}
+
+constexpr uint64_t kGuard  = 256;
+constexpr uint8_t  kCanary = 0xA5u;
+
+struct Buf {
+    CudaBuffer cb;
+    uint64_t   bytes = 0;
+    uint8_t*   raw() const { return static_cast<uint8_t*>(cb.host_ptr); }
+    template <typename T> T* as() const { return reinterpret_cast<T*>(raw() + kGuard); }
+    BufferView view() const { return cb.view(kGuard, bytes); }
+    BufferView at(uint64_t off, uint64_t len) const { return cb.view(kGuard + off, len); }
+};
+
+Buf make_buf(uint64_t bytes) {
+    Buf            b;
+    const uint64_t payload = std::max<uint64_t>(bytes, 16u);
+    const uint64_t total   = ((payload + 255u) / 256u) * 256u + 2u * kGuard;
+    const Status   st      = g_gpu->dev->alloc_managed(total, 256, &b.cb);
+    if (!st.ok() || b.cb.host_ptr == nullptr) {
+        std::printf("alloc_managed(%" PRIu64 ") failed: %s\n", total, st.message.c_str());
+        std::exit(1);
+    }
+    b.bytes = payload;
+    std::memset(b.raw(), kCanary, size_t(b.cb.size));
+    std::memset(b.raw() + kGuard, 0, size_t(payload));
+    return b;
+}
+
+template <typename T> Buf upload(const std::vector<T>& v) {
+    Buf b = make_buf(v.size() * sizeof(T));
+    std::memcpy(b.as<uint8_t>(), v.data(), v.size() * sizeof(T));
+    return b;
+}
+
+bool guards_ok(const Buf& b) {
+    const uint8_t* p = b.raw();
+    for (uint64_t i = 0; i < kGuard; ++i) {
+        if (p[i] != kCanary) {
+            return false;
+        }
+    }
+    for (uint64_t i = kGuard + b.bytes; i < b.cb.size; ++i) {
+        if (p[i] != kCanary) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool same(const Buf& a, const Buf& b, uint64_t n) {
+    return std::memcmp(a.as<uint8_t>(), b.as<uint8_t>(), size_t(n)) == 0;
+}
+
+template <typename F> Status run_frame(F&& enc) {
+    CudaStream&       s   = *g_gpu->stream;
+    const Status      est = enc(s);
+    const Status      sst = s.synchronize();
+    const cudaError_t ce  = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        fatal_cuda(cudaGetErrorName(ce), cudaGetErrorString(ce));
+    }
+    if (!sst.ok()) {
+        fatal_cuda("CudaStream::synchronize", sst.message.c_str());
+    }
+    return est;
+}
+
+Qwen4Kernels& K() {
+    return g_gpu->k;
+}
+
+bool ref_ok(const Status& st, const std::string& what) {
+    return st.ok() || check(false, "%s: exact reference failed: %s", what.c_str(), st.message.c_str());
+}
+
+// Row counts biased to tile edges (8 / 16 / 32 / 64-row tiles) plus uniform draws.
+uint32_t rand_rows(uint32_t lo, uint32_t hi) {
+    static const uint32_t kEdges[] = {8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256};
+    if (g_rng.below(2u) == 0u) {
+        for (int tries = 0; tries < 8; ++tries) {
+            const uint32_t r = g_rng.pick(kEdges);
+            if (r >= lo && r <= hi) {
+                return r;
+            }
+        }
+    }
+    return g_rng.range(lo, hi);
+}
+
+// =================================================================================================================
+// P1 / P2: dense projections
+// =================================================================================================================
+struct Proj {
+    uint32_t rows = 0, n = 0, k = 0, xs = 0;
+    bool     hc = false, f32 = false;
+    Buf      x, w, inj, y_ref, y_tc, hc_ref, hc_tc, hc_twin;
+};
+
+Proj make_proj(uint32_t rows, uint32_t n, uint32_t k, uint32_t xs, bool hc, bool f32) {
+    Proj p;
+    p.rows = rows;
+    p.n    = n;
+    p.k    = k;
+    p.xs   = xs;
+    p.hc   = hc;
+    p.f32  = f32;
+    p.x    = upload(rand_bf16(size_t(rows) * xs, -1.0f, 1.0f));
+    p.w    = upload(rand_bf16(size_t(n) * k, -0.1f, 0.1f));
+    p.inj  = upload(rand_bf16(size_t(rows) * kHc, 0.0f, 2.0f));
+    const uint64_t yb = uint64_t(rows) * n * (f32 ? 4u : 2u);
+    p.y_ref = make_buf(yb);
+    p.y_tc  = make_buf(yb);
+    const std::vector<uint16_t> hx = rand_bf16(size_t(rows) * kHc * n, -2.0f, 2.0f);
+    p.hc_ref  = upload(hx);
+    p.hc_tc   = upload(hx);
+    p.hc_twin = upload(hx);
+    return p;
+}
+
+Bf16GemvArgs proj_args(const Proj& p, const Buf& y, const Buf& hcx) {
+    Bf16GemvArgs g{};
+    g.x        = p.x.view();
+    g.w        = p.w.view();
+    g.y        = y.view();
+    g.rows     = p.rows;
+    g.n        = p.n;
+    g.k        = p.k;
+    g.x_stride = p.xs;
+    g.out_f32  = p.f32;
+    if (p.hc) {
+        g.hc_fuse  = true;
+        g.hc_count = kHc;
+        g.hc_x     = hcx.view();
+        g.hc_inj   = p.inj.view();
+    }
+    return g;
+}
+
+void prop_gemm(uint32_t trials) {
+    section("P1 prefill_bf16_gemm ~ bf16_gemv (+ bitwise HcWrite epilogue)");
+    static const uint32_t kN[] = {64, 128, 192, 256, 512};
+    static const uint32_t kK[] = {64, 128, 256, 384};
+    for (uint32_t t = 0; t < trials; ++t) {
+        const uint32_t rows = rand_rows(8, 256), n = g_rng.pick(kN), k = g_rng.pick(kK);
+        const uint32_t xs   = k + 8u * g_rng.below(3u);
+        const bool     f32  = g_rng.below(4u) == 0u;
+        const bool     hc   = !f32 && g_rng.below(2u) == 0u;
+        Proj           p    = make_proj(rows, n, k, xs, hc, f32);
+        const std::string nm = fmt("P1[%u] rows=%u N=%u K=%u xs=%u hc=%d f32=%d", t, rows, n, k, xs, int(hc), int(f32));
+        if (!ref_ok(run_frame([&](CudaStream& s) { return K().bf16_gemv(s, proj_args(p, p.y_ref, p.hc_ref)); }), nm)) {
+            continue;
+        }
+        bool   took = false;
+        Status e;
+        (void)run_frame([&](CudaStream& s) {
+            took = pf::prefill_bf16_gemm(s, proj_args(p, p.y_tc, p.hc_tc), &e);
+            return e;
+        });
+        if (!check(took && e.ok(), "%s: taken (%s)", nm.c_str(), e.message.c_str())) {
+            continue;
+        }
+        const size_t ny = size_t(rows) * n;
+        if (f32) {
+            tol_f32(nm + " y", p.y_tc.as<float>(), p.y_ref.as<float>(), ny);
+        } else {
+            tol_bf16(nm + " y", p.y_tc.as<uint16_t>(), p.y_ref.as<uint16_t>(), ny);
+        }
+        bool hc_bitwise = true;
+        if (hc) {
+            const size_t nh = size_t(rows) * kHc * n;
+            tol_bf16(nm + " hc_x", p.hc_tc.as<uint16_t>(), p.hc_ref.as<uint16_t>(), nh);
+            HcWriteArgs hw{};
+            hw.x        = p.hc_twin.view();
+            hw.y        = p.y_tc.view();
+            hw.inj      = p.inj.view();
+            hw.rows     = rows;
+            hw.d_model  = n;
+            hw.hc_count = kHc;
+            hc_bitwise  = ref_ok(run_frame([&](CudaStream& s) { return K().hc_write(s, hw); }), nm) &&
+                         same(p.hc_twin, p.hc_tc, uint64_t(nh) * 2u);
+        }
+        check(hc_bitwise && guards_ok(p.y_tc) && guards_ok(p.hc_tc),
+              "%s: HcWrite epilogue bitwise == qw4_hc_write(y_tc); canaries intact", nm.c_str());
+    }
+}
+
+void prop_gemv_rows(uint32_t trials) {
+    section("P2 prefill_bf16_gemv_rows == bf16_gemv (bitwise)");
+    static const uint32_t kN[] = {1, 7, 32, 100, 256};
+    static const uint32_t kK[] = {8, 64, 136, 256};
+    for (uint32_t t = 0; t < trials; ++t) {
+        const uint32_t rows = rand_rows(8, 200), n = g_rng.pick(kN), k = g_rng.pick(kK);
+        const bool     hc   = g_rng.below(2u) == 0u;
+        Proj           p    = make_proj(rows, n, k, k, hc, false);
+        const std::string nm = fmt("P2[%u] rows=%u N=%u K=%u hc=%d", t, rows, n, k, int(hc));
+        if (!ref_ok(run_frame([&](CudaStream& s) { return K().bf16_gemv(s, proj_args(p, p.y_ref, p.hc_ref)); }), nm)) {
+            continue;
+        }
+        bool   took = false;
+        Status e;
+        (void)run_frame([&](CudaStream& s) {
+            took = pf::prefill_bf16_gemv_rows(s, proj_args(p, p.y_tc, p.hc_tc), &e);
+            return e;
+        });
+        check(took && e.ok() && same(p.y_tc, p.y_ref, uint64_t(rows) * n * 2u) &&
+                  same(p.hc_tc, p.hc_ref, uint64_t(rows) * kHc * n * 2u) && guards_ok(p.y_tc) && guards_ok(p.hc_tc),
+              "%s: bitwise y / HcWrite, canaries intact (%s)", nm.c_str(), e.message.c_str());
+    }
+}
+
+// =================================================================================================================
+// P3: sparse-MoE block
+// =================================================================================================================
+struct Moe {
+    uint32_t E = 0, K = 0, D = 0, I = 0, Is = 0;
+    Buf      router, wg, sg, wu, su, wd, sd, shg, shu, shd, shs;
+};
+
+struct MoeScr {
+    Buf logits, ids, weights, probs, uids, ucnt, h, ye, shg, shu, shh, sho, shgate;
+};
+
+Moe make_moe(uint32_t E, uint32_t K, uint32_t D, uint32_t I, uint32_t Is) {
+    Moe m;
+    m.E  = E;
+    m.K  = K;
+    m.D  = D;
+    m.I  = I;
+    m.Is = Is;
+    const size_t ew = size_t(E) * I * D, es = size_t(E) * (I / 128u) * (D / 128u);
+    m.router = upload(rand_bf16(size_t(E) * D, -0.1f, 0.1f));
+    m.wg     = upload(rand_e4m3(ew));
+    m.sg     = upload(rand_f32(es, 0.004f, 0.012f));
+    m.wu     = upload(rand_e4m3(ew));
+    m.su     = upload(rand_f32(es, 0.004f, 0.012f));
+    m.wd     = upload(rand_e4m3(ew));
+    m.sd     = upload(rand_f32(es, 0.004f, 0.012f));
+    m.shg    = upload(rand_bf16(size_t(Is) * D, -0.08f, 0.08f));
+    m.shu    = upload(rand_bf16(size_t(Is) * D, -0.08f, 0.08f));
+    m.shd    = upload(rand_bf16(size_t(D) * Is, -0.08f, 0.08f));
+    m.shs    = upload(rand_bf16(D, -0.1f, 0.1f));
+    return m;
+}
+
+MoeScr make_scr(const Moe& m, uint32_t rows) {
+    MoeScr         s;
+    const uint64_t P = uint64_t(rows) * m.K;
+    s.logits  = make_buf(uint64_t(rows) * m.E * 2u);
+    s.ids     = make_buf(P * 4u);
+    s.weights = make_buf(P * 2u);
+    s.probs   = make_buf(uint64_t(rows) * m.E * 4u);
+    s.uids    = make_buf(P * 4u);
+    s.ucnt    = make_buf(16u);
+    s.h       = make_buf(P * m.I * 2u);
+    s.ye      = make_buf(P * m.D * 2u);
+    s.shg     = make_buf(uint64_t(rows) * m.Is * 2u);
+    s.shu     = make_buf(uint64_t(rows) * m.Is * 2u);
+    s.shh     = make_buf(uint64_t(rows) * m.Is * 2u);
+    s.sho     = make_buf(uint64_t(rows) * m.D * 2u);
+    s.shgate  = make_buf(uint64_t(rows) * 2u);
+    return s;
+}
+
+MoeLayerArgs moe_args(const Moe& m, const MoeScr& s, uint32_t rows, bool hc) {
+    MoeLayerArgs a{};
+    a.w_router          = m.router.view();
+    a.experts.w_gate    = m.wg.view();
+    a.experts.s_gate    = m.sg.view();
+    a.experts.w_up      = m.wu.view();
+    a.experts.s_up      = m.su.view();
+    a.experts.w_down    = m.wd.view();
+    a.experts.s_down    = m.sd.view();
+    a.experts.n_experts = m.E;
+    a.experts.d_model   = m.D;
+    a.experts.d_ff      = m.I;
+    a.w_sh_gate         = m.shg.view();
+    a.w_sh_up           = m.shu.view();
+    a.w_sh_down         = m.shd.view();
+    a.w_sh_gate_scalar  = m.shs.view();
+    a.shared_ff         = m.Is;
+    a.logits            = s.logits.view();
+    a.ids               = s.ids.view();
+    a.weights           = s.weights.view();
+    a.probs             = s.probs.view();
+    a.union_ids         = s.uids.view();
+    a.union_count       = s.ucnt.view();
+    a.h                 = s.h.view();
+    a.y_experts         = s.ye.view();
+    a.sh_g              = s.shg.view();
+    a.sh_u              = s.shu.view();
+    a.sh_h              = s.shh.view();
+    a.sh_out            = s.sho.view();
+    a.sh_gate           = s.shgate.view();
+    a.rows              = rows;
+    a.top_k             = m.K;
+    a.hc_fuse           = hc;
+    a.hc_count          = kHc;
+    return a;
+}
+
+void prop_moe(uint32_t trials) {
+    section("P3 prefill_moe_layer ~ looped moe_layer (bitwise routing)");
+    static const uint32_t kE[]  = {8, 16, 32, 64};
+    static const uint32_t kDI[] = {128, 256};
+    for (uint32_t t = 0; t < trials; ++t) {
+        const uint32_t E = g_rng.pick(kE), K = g_rng.range(1u, std::min<uint32_t>(8u, E));
+        const uint32_t D = g_rng.pick(kDI), I = g_rng.pick(kDI), Is = g_rng.pick(kDI);
+        const uint32_t rows = rand_rows(8, 160);
+        const bool     hc   = g_rng.below(4u) != 0u;
+        const Moe      m    = make_moe(E, K, D, I, Is);
+        const std::string nm = fmt("P3[%u] E=%u k=%u D=%u I=%u Is=%u rows=%u hc=%d", t, E, K, D, I, Is, rows, int(hc));
+        Buf x   = upload(rand_bf16(size_t(rows) * D, -1.0f, 1.0f));
+        Buf inj = upload(rand_bf16(size_t(rows) * kHc, 0.0f, 2.0f));
+        const std::vector<uint16_t> hx = rand_bf16(size_t(rows) * kHc * D, -2.0f, 2.0f);
+        Buf hc_ref = upload(hx), hc_tc = upload(hx);
+        Buf out_ref = make_buf(uint64_t(rows) * D * 2u), out_tc = make_buf(uint64_t(rows) * D * 2u);
+
+        const MoeScr s8 = make_scr(m, QW4_MAX_ROWS);
+        const Status es = run_frame([&](CudaStream& s) {
+            for (uint32_t r0 = 0; r0 < rows; r0 += QW4_MAX_ROWS) {
+                const uint32_t n = std::min<uint32_t>(QW4_MAX_ROWS, rows - r0);
+                MoeLayerArgs   a = moe_args(m, s8, n, hc);
+                a.x      = x.at(uint64_t(r0) * D * 2u, uint64_t(n) * D * 2u);
+                a.out    = out_ref.at(uint64_t(r0) * D * 2u, uint64_t(n) * D * 2u);
+                a.hc_x   = hc_ref.at(uint64_t(r0) * kHc * D * 2u, uint64_t(n) * kHc * D * 2u);
+                a.hc_inj = inj.at(uint64_t(r0) * kHc * 2u, uint64_t(n) * kHc * 2u);
+                const Status st = K().moe_layer(s, a);
+                if (!st.ok()) {
+                    return st;
+                }
+            }
+            return Status::Ok();
+        });
+        if (!ref_ok(es, nm)) {
+            continue;
+        }
+        const MoeScr sr = make_scr(m, rows);
+        Buf          ws = make_buf(pf::moe_group_ws_bytes(rows, K, E));
+        MoeLayerArgs a  = moe_args(m, sr, rows, hc);
+        a.x      = x.view();
+        a.out    = out_tc.view();
+        a.hc_x   = hc_tc.view();
+        a.hc_inj = inj.view();
+        bool   took = false;
+        Status e;
+        (void)run_frame([&](CudaStream& s) {
+            took = pf::prefill_moe_layer(K(), s, a, ws.view(), &e);
+            return e;
+        });
+        if (!check(took && e.ok(), "%s: taken (%s)", nm.c_str(), e.message.c_str())) {
+            continue;
+        }
+        tol_bf16(nm + " out", out_tc.as<uint16_t>(), out_ref.as<uint16_t>(), size_t(rows) * D);
+        if (hc) {
+            tol_bf16(nm + " hc_x", hc_tc.as<uint16_t>(), hc_ref.as<uint16_t>(), size_t(rows) * kHc * D);
+        }
+        Buf lg = make_buf(uint64_t(rows) * E * 2u), ids = make_buf(uint64_t(rows) * K * 4u);
+        Buf wt = make_buf(uint64_t(rows) * K * 2u), pr = make_buf(uint64_t(rows) * E * 4u);
+        const Status rs = run_frame([&](CudaStream& s) {
+            Bf16GemvArgs g{};
+            g.x    = x.view();
+            g.w    = m.router.view();
+            g.y    = lg.view();
+            g.rows = rows;
+            g.n    = E;
+            g.k    = D;
+            const Status st = K().bf16_gemv(s, g);
+            if (!st.ok()) {
+                return st;
+            }
+            const MoeRouteArgs ra{lg.view(), ids.view(), wt.view(), pr.view(), rows, E, K, E};
+            return K().moe_route(s, ra);
+        });
+        const bool routing = ref_ok(rs, nm) && same(lg, sr.logits, uint64_t(rows) * E * 2u) &&
+                             same(ids, sr.ids, uint64_t(rows) * K * 4u) && same(wt, sr.weights, uint64_t(rows) * K * 2u);
+        check(routing && (hc || same(hc_tc, hc_ref, uint64_t(rows) * kHc * D * 2u)) && guards_ok(out_tc) &&
+                  guards_ok(hc_tc) && guards_ok(sr.h) && guards_ok(sr.ye) && guards_ok(ws),
+              "%s: routing bitwise == exact, hc_x untouched unless fused, canaries intact", nm.c_str());
+    }
+}
+
+// =================================================================================================================
+// P4: attention prefill
+// =================================================================================================================
+struct Attn {
+    uint32_t hd = 0, H = 0, Hk = 0, pt = 0, pos0 = 0, rows = 0, budget = 0;
+    bool     sparse = false;
+    Buf      q, qg, kpool, vpool, ptab, sel, scnt;
+};
+
+Attn make_attn(uint32_t hd, uint32_t H, uint32_t Hk, uint32_t pt, uint32_t pos0, uint32_t rows, bool sparse,
+               uint32_t budget) {
+    Attn f;
+    f.hd     = hd;
+    f.H      = H;
+    f.Hk     = Hk;
+    f.pt     = pt;
+    f.pos0   = pos0;
+    f.rows   = rows;
+    f.sparse = sparse;
+    f.budget = budget;
+    const uint32_t used = (pos0 + rows + pt - 1u) / pt, npages = used + 2u;
+    std::vector<int32_t> perm(npages);
+    for (uint32_t i = 0; i < npages; ++i) {
+        perm[i] = int32_t(i);
+    }
+    for (uint32_t i = npages - 1u; i > 0u; --i) {
+        std::swap(perm[i], perm[g_rng.below(i + 1u)]);
+    }
+    perm.resize(used);
+    f.ptab  = upload(perm);
+    f.kpool = upload(rand_bf16(size_t(npages) * pt * Hk * hd, -1.0f, 1.0f));
+    f.vpool = upload(rand_bf16(size_t(npages) * pt * Hk * hd, -1.0f, 1.0f));
+    f.q     = upload(rand_bf16(size_t(rows) * H * hd, -2.0f, 2.0f));
+    f.qg    = upload(rand_bf16(size_t(rows) * 2u * H * hd, -3.0f, 3.0f));
+    std::vector<int32_t>  sel(size_t(rows) * budget, -1);
+    std::vector<uint32_t> cnt(rows, 0u);
+    for (uint32_t r = 0; r < rows; ++r) {
+        const uint32_t t  = pos0 + r;
+        const uint32_t cg = (t + 1u) / 4u;
+        uint32_t       ns = std::min(budget, cg);
+        if (ns > 0u && g_rng.below(3u) == 0u) {
+            ns = g_rng.below(ns + 1u);
+        }
+        if (ns == 0u && cg > 0u && t + 1u == 4u * cg) {
+            ns = 1u; // keep the exact visible set non-empty (exact: NaN, fast path: 0)
+        }
+        std::vector<int32_t> pool(cg);
+        for (uint32_t g = 0; g < cg; ++g) {
+            pool[g] = int32_t(g);
+        }
+        for (uint32_t i = 0; i < ns; ++i) {
+            std::swap(pool[i], pool[i + g_rng.below(cg - i)]);
+        }
+        std::sort(pool.begin(), pool.begin() + ns);
+        for (uint32_t i = 0; i < ns; ++i) {
+            sel[size_t(r) * budget + i] = pool[i];
+        }
+        cnt[r] = ns;
+    }
+    f.sel  = upload(sel);
+    f.scnt = upload(cnt);
+    return f;
+}
+
+// Args for rows [r0, r0 + n) of the fixture (positions pos0 + r0 ..), writing into `out` at the same row offset.
+stator::qwen4::AttnArgs attn_args(const Attn& f, const Buf& out, uint32_t r0, uint32_t n) {
+    const uint64_t qrow = uint64_t(f.H) * f.hd * 2u, grow = 2u * qrow;
+    AttnArgs       a{};
+    a.q             = f.q.at(r0 * qrow, uint64_t(n) * qrow);
+    a.gate          = f.qg.at(r0 * grow + uint64_t(f.hd) * 2u, uint64_t(n) * grow - uint64_t(f.hd) * 2u);
+    a.k_pool        = f.kpool.view();
+    a.v_pool        = f.vpool.view();
+    a.page_table    = f.ptab.view();
+    a.sel           = f.sel.at(uint64_t(r0) * f.budget * 4u, uint64_t(n) * f.budget * 4u);
+    a.sel_count     = f.scnt.at(uint64_t(r0) * 4u, uint64_t(n) * 4u);
+    a.out           = out.at(r0 * qrow, uint64_t(n) * qrow);
+    a.rows          = n;
+    a.pos0          = f.pos0 + r0;
+    a.heads         = f.H;
+    a.hk            = f.Hk;
+    a.head_dim      = f.hd;
+    a.page_tokens   = f.pt;
+    a.q_row_stride  = f.H * f.hd;
+    a.q_head_stride = f.hd;
+    a.g_row_stride  = 2u * f.H * f.hd;
+    a.g_head_stride = 2u * f.hd;
+    a.o_row_stride  = f.H * f.hd;
+    a.o_head_stride = f.hd;
+    a.sparse        = f.sparse;
+    a.sel_stride    = f.budget;
+    return a;
+}
+
+void prop_attn(uint32_t trials) {
+    section("P4 prefill_qsa_attn ~ attn_ref + bitwise row-split invariance");
+    static const uint32_t kHd[] = {32, 64, 128, 256};
+    static const uint32_t kG[]  = {1, 2, 3, 4, 8, 20};
+    static const uint32_t kHk[] = {1, 2, 4};
+    static const uint32_t kPt[] = {8, 16, 64};
+    for (uint32_t t = 0; t < trials; ++t) {
+        const uint32_t hd = g_rng.pick(kHd), G = g_rng.pick(kG), Hk = g_rng.pick(kHk), pt = g_rng.pick(kPt);
+        const uint32_t H = G * Hk, pos0 = g_rng.below(2u) == 0u ? 0u : g_rng.range(1u, 300u);
+        const uint32_t rows = rand_rows(16, 80);
+        const bool     sparse = g_rng.below(2u) == 0u;
+        const uint32_t budget = g_rng.range(1u, 12u);
+        const Attn     f = make_attn(hd, H, Hk, pt, pos0, rows, sparse, budget);
+        const std::string nm = fmt("P4[%u] hd=%u H=%u Hk=%u page=%u pos0=%u rows=%u %s budget=%u", t, hd, H, Hk, pt,
+                                   pos0, rows, sparse ? "sparse" : "dense", budget);
+        const uint64_t ob = uint64_t(rows) * H * hd * 2u;
+        Buf out_ref = make_buf(ob), out_tc = make_buf(ob), out_split = make_buf(ob);
+        if (!ref_ok(run_frame([&](CudaStream& s) { return K().attn_ref(s, attn_args(f, out_ref, 0, rows)); }), nm)) {
+            continue;
+        }
+        bool   took = false;
+        Status e;
+        (void)run_frame([&](CudaStream& s) {
+            took = pf::prefill_qsa_attn(s, attn_args(f, out_tc, 0, rows), &e);
+            return e;
+        });
+        if (!check(took && e.ok(), "%s: taken (%s)", nm.c_str(), e.message.c_str())) {
+            continue;
+        }
+        tol_bf16(nm, out_tc.as<uint16_t>(), out_ref.as<uint16_t>(), size_t(rows) * H * hd);
+        const uint32_t sp = g_rng.range(8u, rows - 8u);
+        bool           t1 = false, t2 = false;
+        Status         e1, e2;
+        (void)run_frame([&](CudaStream& s) {
+            t1 = pf::prefill_qsa_attn(s, attn_args(f, out_split, 0, sp), &e1);
+            t2 = pf::prefill_qsa_attn(s, attn_args(f, out_split, sp, rows - sp), &e2);
+            return Status::Ok();
+        });
+        check(t1 && t2 && e1.ok() && e2.ok() && same(out_split, out_tc, ob) && guards_ok(out_tc) &&
+                  guards_ok(out_split),
+              "%s: split at %u bitwise == single call; canaries intact", nm.c_str(), sp);
+    }
+}
+
+// =================================================================================================================
+// P5: not-taken invariants
+// =================================================================================================================
+void prop_not_taken(uint32_t trials) {
+    section("P5 rows < 8 / disable flag => false, err OK, outputs untouched");
+    static const char* kOff[] = {"1", "true", "TRUE", "True", "yes", "YES", "on", "ON"};
+    static const char* kOn[]  = {"0", "", "false", "off", "no", "2"};
+    for (uint32_t t = 0; t < trials; ++t) {
+        const bool     by_env = g_rng.below(2u) == 0u;
+        const uint32_t rows   = by_env ? g_rng.range(8u, 40u) : g_rng.range(1u, 7u);
+        const char*    val    = by_env ? g_rng.pick(kOff) : g_rng.pick(kOn);
+        setenv(pf::kTcDisableEnv, val, 1);
+        Proj p = make_proj(rows, 64, 64, 64, true, false);
+        std::memset(p.y_tc.as<uint8_t>(), 0xEE, size_t(p.y_tc.bytes));
+        Attn f = make_attn(32, 2, 1, 8, g_rng.below(20u), rows, g_rng.below(2u) == 0u, 3u);
+        Buf  ao = make_buf(uint64_t(rows) * 2u * 32u * 2u);
+        std::memset(ao.as<uint8_t>(), 0xEE, size_t(ao.bytes));
+        bool   tg = true, tv = true, ta = true;
+        Status eg, ev, ea;
+        (void)run_frame([&](CudaStream& s) {
+            tg = pf::prefill_bf16_gemm(s, proj_args(p, p.y_tc, p.hc_tc), &eg);
+            tv = pf::prefill_bf16_gemv_rows(s, proj_args(p, p.y_tc, p.hc_tc), &ev);
+            ta = pf::prefill_qsa_attn(s, attn_args(f, ao, 0, rows), &ea);
+            return Status::Ok();
+        });
+        unsetenv(pf::kTcDisableEnv);
+        bool untouched = same(p.hc_tc, p.hc_ref, uint64_t(rows) * kHc * 64u * 2u);
+        for (uint64_t i = 0; i < p.y_tc.bytes; ++i) {
+            untouched = untouched && p.y_tc.as<uint8_t>()[i] == 0xEEu;
+        }
+        for (uint64_t i = 0; i < ao.bytes; ++i) {
+            untouched = untouched && ao.as<uint8_t>()[i] == 0xEEu;
+        }
+        check(!tg && !tv && !ta && eg.ok() && ev.ok() && ea.ok() && untouched,
+              "P5[%u] rows=%u env='%s' (%s): all entrypoints false, err OK, outputs untouched", t, rows, val,
+              by_env ? "disable spelling" : "rows < 8");
+    }
+    // A non-disable spelling keeps the fast path on.
+    const char* on = g_rng.pick(kOn);
+    setenv(pf::kTcDisableEnv, on, 1);
+    const bool enabled = pf::tc_prefill_enabled();
+    unsetenv(pf::kTcDisableEnv);
+    check(enabled, "P5: env='%s' keeps tc_prefill_enabled() == true", on);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    uint64_t seed = kDefaultSeed;
+    if (const char* env = std::getenv("STATOR_PROP_SEED")) {
+        if (!parse_u64(env, &seed)) {
+            std::fprintf(stderr, "STATOR_PROP_SEED: not an unsigned integer: '%s'\n", env);
+            return 2;
+        }
+    }
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--seed" && i + 1 < argc) {
+            if (!parse_u64(argv[++i], &seed)) {
+                std::fprintf(stderr, "--seed: not an unsigned integer: '%s'\n", argv[i]);
+                return 2;
+            }
+        } else if (a.rfind("--seed=", 0) == 0) {
+            if (!parse_u64(a.c_str() + 7, &seed)) {
+                std::fprintf(stderr, "--seed: not an unsigned integer: '%s'\n", a.c_str() + 7);
+                return 2;
+            }
+        } else if (a != "--gpu") {
+            std::fprintf(stderr, "usage: %s [--seed <u64>]   (or STATOR_PROP_SEED=<u64>)\n", argv[0]);
+            return 2;
+        }
+    }
+    g_seed  = seed;
+    g_rng.s = seed;
+    std::printf("=== stator Qwen4 tensor-core prefill property suite (tests/property/prop_qwen4_prefill) ===\n");
+    std::printf("seed = 0x%016" PRIx64 "  (reproduce: --seed 0x%016" PRIx64 " or STATOR_PROP_SEED)\n", seed, seed);
+
+    // CI may export the rollback flag: clear it for the run and restore it at exit.
+    const char*       prev    = std::getenv(pf::kTcDisableEnv);
+    const bool        had_env = prev != nullptr;
+    const std::string saved   = had_env ? std::string(prev) : std::string();
+    unsetenv(pf::kTcDisableEnv);
+
+    // Pure-CPU property: the disable parser accepts exactly the documented spellings.
+    {
+        static const char* kOff[] = {"1", "true", "TRUE", "True", "yes", "YES", "on", "ON"};
+        bool               ok     = !pf::env_value_disables(nullptr) && pf::tc_prefill_enabled();
+        for (const char* v : kOff) {
+            ok = ok && pf::env_value_disables(v);
+        }
+        for (uint32_t i = 0; i < 64u; ++i) { // random non-matching strings never disable
+            char           buf[8] = {};
+            const uint32_t len    = g_rng.range(1u, 6u);
+            for (uint32_t j = 0; j < len; ++j) {
+                buf[j] = char('a' + g_rng.below(26u));
+            }
+            if (std::strcmp(buf, "true") != 0 && std::strcmp(buf, "yes") != 0 && std::strcmp(buf, "on") != 0) {
+                ok = ok && !pf::env_value_disables(buf);
+            }
+        }
+        check(ok, "CPU: env_value_disables accepts exactly 1/true/TRUE/True/yes/YES/on/ON (+64 random strings)");
+    }
+
+    int               n_dev = 0;
+    const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
+    int               code  = 0;
+    if (pe != cudaSuccess || n_dev == 0) {
+        std::printf("\nSKIP: no CUDA device (%s) -- GPU properties not run\n", cudaGetErrorString(pe));
+        (void)cudaGetLastError();
+        code = g_failures != 0 ? 1 : 77;
+    } else {
+        Gpu gpu;
+        g_gpu     = &gpu;
+        Status st = CudaDevice::create(&gpu.dev, 0);
+        if (!st.ok() || gpu.dev == nullptr) {
+            std::printf("\nSKIP: CudaDevice::create failed (%s)\n", st.message.c_str());
+            (void)cudaGetLastError();
+            code = g_failures != 0 ? 1 : 77;
+        } else {
+            st = CudaStream::create(*gpu.dev, &gpu.stream);
+            if (st.ok()) {
+                st = gpu.k.init(*gpu.dev);
+            }
+            if (!st.ok()) {
+                check(false, "GPU setup: %s", st.message.c_str());
+                code = 1;
+            } else {
+                prop_gemm(12);
+                prop_gemv_rows(8);
+                prop_moe(6);
+                prop_attn(10);
+                prop_not_taken(6);
+                pf::release_resources();
+                code = g_failures != 0 ? 1 : 0;
+            }
+            gpu.stream.reset();
+        }
+        gpu.dev.reset();
+        g_gpu = nullptr;
+    }
+    if (had_env) {
+        setenv(pf::kTcDisableEnv, saved.c_str(), 1);
+    }
+    print_summary();
+    std::printf("%s\n", code == 0 ? "ALL PASS" : (code == 77 ? "SKIP (no CUDA device)" : "FAILED"));
+    return code;
+}

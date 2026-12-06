@@ -1,0 +1,197 @@
+#pragma once
+
+// src/models/qwen4/kernels/qw4_prefill_dispatch.hpp — Qwen4 v0.2.0 SM121 (`sm_121a`) tensor-core PROMPT prefill
+// entrypoints (namespace stator::qwen4::prefill). Pure C++20 header (no <cuda_runtime.h>): safe to include from
+// host-only translation units such as qwen4_graph.cpp.
+//
+// Kernels:
+//   * qw4_prefill_mma.cu   (fast-math TU): cuBLASLt BF16 GEMM (CUBLAS_COMPUTE_32F, one BF16 rounding),
+//     qw4_prefill_hc_write (HcWrite epilogue), qw4_prefill_gemv_rows (bitwise replica of qw4_bf16_gemv for ANY row
+//     count in one launch; non-ftz inline PTX), and the expert-grouped FP8_Block128 routed-MoE GEMMs
+//     (qw4_prefill_fp8b128_moe_mma, warp-level `mma.sync.m16n8k16` BF16 with FP32 accumulation; no sm_100a-only tensor-memory ops).
+//   * qw4_qsa_prefill.cu   (fast-math TU): qw4_qsa_attn_prefill, shared-memory KV-tiled online-softmax (FlashAttention
+//     style) gated attention over the paged BF16 KV cache, dense causal or QSA-sparse (sel / sel_count), GQA aware.
+//
+// Rollback flag (AGENTS.md §5): STATOR_NO_V02_TC_PREFILL = 1 | true | TRUE | True | yes | YES | on | ON disables every
+// entrypoint ("0", empty, unset or anything else keeps it enabled). The variable is re-read on every call (one
+// getenv, ~20 ns), so runtime setenv / unsetenv in tests is honoured deterministically.
+//
+// Calling convention (drop-in next to the exact `Qwen4Kernels` dispatchers used by `Qwen4Engine` Prompt passes):
+//
+//     Status e;
+//     if (!prefill::prefill_bf16_gemm(*stream, g, &e)) {   // false => NOT handled
+//         if (!e.ok()) return e;                            // hard error (bad arguments / CUDA failure)
+//         Q4_TRY(k.bf16_gemv(*stream, g));                  // clean fallback to the exact kernels
+//     }
+//
+//   * `true`  : the op was fully enqueued on `s` (stream ordered, no synchronisation).
+//   * `false` with `err` OK (or `err == nullptr`): not taken — disabled by env, rows < 8, unsupported shape /
+//     alignment, or no cuBLASLt algorithm. NOTHING caller-visible was written: outputs, `hc_x` and `out` are
+//     untouched (scratch views may have been overwritten, the exact fallback rewrites them).
+//   * `false` with `err` not OK: invalid arguments (views too small, ...) or a CUDA / cuBLASLt launch error.
+//     Every view is validated for the full `rows` BEFORE the first launch, and the in-place HcWrite (`hc_x`) is always
+//     the LAST launch, so a fallback can never apply HcWrite twice.
+//
+// Numerics (fast path, NOT rows-exact / bitwise — Prompt passes only, never decode / verify):
+//   * GEMM: y = rA(sum_k W[n, k] x[r, k]) with FP32 accumulation in tensor-core order (cuBLASLt reduction restricted to
+//     the FP32 compute type, so there is still exactly one BF16 rounding). HcWrite epilogue is bitwise the exact
+//     `qw4_hc_write_elem` applied to the stored BF16 y.
+//   * MoE: router logits + shared-expert scalar gate use qw4_prefill_gemv_rows (bitwise == Qwen4Kernels::bf16_gemv),
+//     routing uses the exact qw4_moe_route, so expert ids / weights are BITWISE identical to the exact path; experts
+//     keep every BF16 rounding point of the contract (g, u, silu, h, Wd.h, * w_k) with tensor-core FP32 accumulation
+//     and the FP8_Block128 scale applied per 128-wide K block (acc += S * block_partial); combine (+ fused HcWrite) is
+//     the exact qw4_moe_combine.
+//   * Attention: FP32 online softmax, fast-math exp2, contract rounding of o and the sigmoid gate.
+
+#include "qwen4_kernels.hpp"
+
+#include "stator/cuda_ctx.hpp"
+#include "stator/types.hpp"
+
+#include <cstdint>
+
+namespace stator::qwen4::prefill {
+
+inline constexpr uint32_t    kTcMinRows    = 8;                          // fast path only for rows >= 8
+inline constexpr const char* kTcDisableEnv = "STATOR_NO_V02_TC_PREFILL"; // rollback flag
+
+// MoE grouped-GEMM tile geometry (qw4_prefill_fp8b128_moe_mma): BM token-pairs x BN outputs per block.
+inline constexpr uint32_t kMoeTileM = 64;
+inline constexpr uint32_t kMoeTileN = 64;
+
+// Attention prefill tile: Bc keys per shared-memory KV tile, up to kAttnVecs (row, head) query vectors per block.
+inline constexpr uint32_t kAttnTileKeys = 32;
+inline constexpr uint32_t kAttnVecs     = 16;
+
+// True iff `v` is one of the accepted "disable" spellings (pure function, exposed for tests).
+bool env_value_disables(const char* v) noexcept;
+
+// Fast path enabled? Re-reads STATOR_NO_V02_TC_PREFILL on every call (no static caching).
+bool tc_prefill_enabled() noexcept;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Dense BF16 projection (same Bf16GemvArgs contract as Qwen4Kernels::bf16_gemv, any rows >= 8):
+//   y[r, n] = rA(W[n, :] . x[r, :]) (or FP32 when out_f32), optional fused HcWrite
+//   X[r, s * n + j] <- rA(X + rA(y[r, j] * inj[r, s])) on hc_x / hc_inj (hc_row_stride / inj_stride, 0 => dense).
+// cuBLASLt (BF16 x BF16 -> BF16 | F32, CUBLAS_COMPUTE_32F, scale CUDA_R_32F); the handle and a fixed per-(device,
+// stream) workspace are created lazily once and reused (no per-call allocation after the first call on a stream).
+// ---------------------------------------------------------------------------------------------------------------
+bool prefill_bf16_gemm(CudaStream& s, const Bf16GemvArgs& a, Status* err = nullptr);
+
+// Single-launch any-rows replica of Qwen4Kernels::bf16_gemv (same lane assignment, fmaf chain, xor tree and fused
+// HcWrite, IEEE non-ftz inline PTX): BITWISE identical to the exact dispatcher. Used for the MoE router logits and the
+// shared-expert scalar gate (N = 1), and usable for small-N projections where a GEMM tile is wasteful. Honours the env
+// flag and rows >= 8 like every other entrypoint.
+bool prefill_bf16_gemv_rows(CudaStream& s, const Bf16GemvArgs& a, Status* err = nullptr);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Full sparse-MoE block for ANY rows >= 8 (same MoeLayerArgs as Qwen4Kernels::moe_layer, which is limited to 8 rows):
+//   router -> exact route -> shared expert (cuBLASLt + exact swiglu) -> expert-grouped FP8_Block128 MMA gate/up/down
+//   -> exact combine (+ fused HcWrite when a.hc_fuse).
+// SCRATCH SIZING: every MoeLayerArgs scratch view must hold `a.rows` rows (logits [rows, E] BF16, probs [rows, E] F32,
+// ids / weights [rows, k], h [rows, k, I], y_experts [rows, k, D], sh_g / sh_u / sh_h [rows, I_s], sh_out [rows, D],
+// sh_gate [rows]); union_ids / union_count are unused. The engine's current 8-row (kMoeRowBlock) scratch is too small:
+// wiring this in requires sizing them for the pass rows (kMaxPassRows). `group_ws` is a device workspace of at least
+// moe_group_ws_bytes(rows, top_k, n_experts) bytes (4-byte aligned) for the expert grouping metadata.
+// Requirements for the fast path (else returns false, not handled): D, I, I_s multiples of 128, top_k <= 16,
+// n_experts <= 1024, x / sh_h 16-byte aligned, expert weights / scales 4-byte aligned.
+// ---------------------------------------------------------------------------------------------------------------
+uint64_t moe_group_ws_bytes(uint32_t rows, uint32_t top_k, uint32_t n_experts) noexcept;
+
+bool prefill_moe_layer(const Qwen4Kernels& k, CudaStream& s, const MoeLayerArgs& a, const BufferView& group_ws,
+                       Status* err = nullptr);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Gated (Q)SA attention prefill for ANY rows >= 8 (same AttnArgs as Qwen4Kernels::attn_ref / attn_decode):
+//   dense (a.sparse == false): row r attends causally to positions 0 .. pos0 + r;
+//   sparse: row r attends to {4 sel[r][i] + o : i < min(sel_count[r], sel_stride), o < 4} U {4 cg .. t} with
+//   cg = (t + 1) / 4 (the exact qw4_visible set). Out-of-range selections (g < 0 or g >= cg) are masked instead of
+//   read. A row with an empty visible set writes 0 (the exact kernels produce NaN there).
+// out = rA(rA(softmax(q K^T * scale) V) * rA(sigmoid(gate))). head_dim multiple of 32 in [32, 256], heads % hk == 0,
+// k_pool / v_pool 16-byte aligned (else not handled).
+// ---------------------------------------------------------------------------------------------------------------
+bool prefill_qsa_attn(CudaStream& s, const AttnArgs& a, Status* err = nullptr);
+
+// Frees the cached cuBLASLt handles / workspaces (optional; call at engine shutdown before the CUDA context dies).
+void release_resources() noexcept;
+
+// ===============================================================================================================
+// Internal launchers (defined in the .cu files; arguments already validated by qw4_prefill_dispatch.cpp).
+// `stream` is a cudaStream_t. Each returns Status::Ok() on a successful enqueue.
+// ===============================================================================================================
+namespace detail {
+
+// cuBLASLt GEMM. Sets *handled = false (and returns Ok) when no algorithm is available for the shape / alignment.
+Status lt_gemm_bf16(void* stream, const uint16_t* x, uint32_t x_stride, const uint16_t* w, void* y, uint32_t y_stride,
+                    uint32_t rows, uint32_t n, uint32_t k, bool out_f32, bool* handled);
+
+// X[r, s * n + j] <- rA(X + rA(y[r, j] * inj[r, s])) (bitwise == qw4_hc_write_elem epilogue).
+Status launch_prefill_hc_write(void* stream, uint16_t* hc_x, const uint16_t* y, const uint16_t* inj, uint32_t rows,
+                               uint32_t n, uint32_t y_stride, uint32_t hc_count, uint32_t hc_row_stride,
+                               uint32_t inj_stride);
+
+// Bitwise replica of qw4_bf16_gemv over any rows (one launch, grid.y = ceil(rows / 8)).
+Status launch_prefill_gemv_rows(void* stream, const Qw4GemvParams& p, const uint16_t* x, const uint16_t* w, void* y,
+                                uint16_t* hc_x, const uint16_t* hc_inj);
+
+// Expert-grouping workspace layout (offsets in uint32 elements). P = rows * top_k token-expert pairs; the tile list
+// has at most ceil(P / BM) + min(E, P) entries (each non-empty expert adds at most one partial tile).
+struct MoeWsLayout {
+    uint64_t counts    = 0; // u32 [E]      pairs per expert
+    uint64_t cursor    = 0; // u32 [E]      scatter cursors
+    uint64_t offsets   = 0; // u32 [E + 1]  exclusive prefix of counts
+    uint64_t n_tiles   = 0; // u32 [1]
+    uint64_t tile_e    = 0; // u32 [max_tiles] expert of tile t
+    uint64_t tile_m0   = 0; // u32 [max_tiles] first group row of tile t
+    uint64_t perm      = 0; // u32 [P]      pair indices grouped by expert
+    uint64_t words     = 0; // total u32 words
+    uint32_t max_tiles = 0;
+};
+
+inline MoeWsLayout moe_ws_layout(uint32_t rows, uint32_t top_k, uint32_t n_experts) noexcept {
+    MoeWsLayout l{};
+    const uint64_t P  = uint64_t(rows) * top_k;
+    const uint64_t mt = (P + kMoeTileM - 1u) / kMoeTileM + (uint64_t(n_experts) < P ? uint64_t(n_experts) : P);
+    l.max_tiles = static_cast<uint32_t>(mt);
+    l.counts    = 0;
+    l.cursor    = l.counts + n_experts;
+    l.offsets   = l.cursor + n_experts;
+    l.n_tiles   = l.offsets + n_experts + 1u;
+    l.tile_e    = l.n_tiles + 1u;
+    l.tile_m0   = l.tile_e + mt;
+    l.perm      = l.tile_m0 + mt;
+    l.words     = l.perm + P;
+    return l;
+}
+
+// Routed experts, expert-grouped: count / scan / scatter + gate_up MMA + down MMA. Writes h [P, I] and
+// y_experts [P, D] (P = rows * top_k, pair p = r * top_k + slot); pairs with an invalid expert id get y = 0.
+struct MoeGroupLaunch {
+    const uint16_t* x        = nullptr; // BF16 [rows, d_model] (dense)
+    const int32_t*  ids      = nullptr; // I32 [rows, top_k]
+    const uint16_t* weights  = nullptr; // BF16 [rows, top_k]
+    const uint8_t*  w_gate   = nullptr; // U8 [E, I, D]
+    const float*    s_gate   = nullptr; // F32 [E, I/128, D/128]
+    const uint8_t*  w_up     = nullptr;
+    const float*    s_up     = nullptr;
+    const uint8_t*  w_down   = nullptr; // U8 [E, D, I]
+    const float*    s_down   = nullptr; // F32 [E, D/128, I/128]
+    uint16_t*       h        = nullptr; // BF16 [P, I]
+    uint16_t*       y        = nullptr; // BF16 [P, D]
+    void*           ws       = nullptr; // moe_group_ws_bytes()
+    uint32_t        rows     = 0;
+    uint32_t        top_k    = 0;
+    uint32_t        n_experts = 0;
+    uint32_t        d_model  = 0;
+    uint32_t        d_ff     = 0;
+};
+Status launch_prefill_moe_experts(void* stream, const MoeGroupLaunch& m);
+
+// Attention prefill.
+Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint16_t* q, const uint16_t* gate,
+                               const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
+                               const int32_t* sel, const uint32_t* sel_count, uint16_t* out);
+
+} // namespace detail
+
+} // namespace stator::qwen4::prefill
