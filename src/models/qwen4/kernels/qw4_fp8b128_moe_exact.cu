@@ -1,0 +1,485 @@
+// src/models/qwen4/kernels/qw4_fp8b128_moe_exact.cu — Qwen4 routed-expert FP8_Block128 GEMV + MoE router /
+// union / SwiGLU / combine (decode & verify, R = 1..8), IEEE-strict (sm_121a).
+// 1:1 port of Metal `shaders/qwen4/qw4_fp8b128_moe.metal`.
+//
+// Contract §7:
+//   W[n, k] = e4m3(Wq[n, k]) * S[n / 128, k / 128]     (S = `weight_scale_inv`, MULTIPLICATIVE, F32)
+//   y[n]    = sum_{kblk ascending} S[n/128, kblk] * ( sum_{k in kblk} float(e4m3) * float(x[k]) )
+//   -> the K loop splits at every 128 columns; each block partial is an FP32 fma chain (4 per lane) + the fixed
+//      warp xor tree, then `acc = fmaf(block_sum, S, acc)`. Exact E4M3 decode (`qw4_e4m3_to_f32`), never folded
+//      into BF16.
+//
+// Router (§7.4): l = rA(W_gate . x) (BF16 logits from qw4_bf16_gemv), p = softmax_fp32(l) (max-subtracted, expf),
+//   top-k by (value desc, expert id asc), w_k = rA(v_k / sum_m v_m) (renorm in FP32 over the k selected values in
+//   selection order). NaN logits lose to every finite value.
+// Experts: g = rA(Wg . x), u = rA(Wu . x), h = rA(rA(silu(g)) * u), y_e = rA(rA(Wd . h) * w_k).
+// Shared: s = BF16 SwiGLU (qw4_bf16_gemv + qw4_swiglu), sigma_s = rA(sigmoid(rA(w_sgate . x))).
+// Combine: out = rA( sum_{experts ascending id} float(y_e) + rA(sigma_s * s) )   (FP32, one rounding)
+//          hf_bitwise: acc = 0; for e ascending: acc = rA(acc + y_e); out = rA(acc + rA(sigma_s * s)).
+//
+// Rows-exact: the union kernels evaluate every (row, expert) pair with the same lane assignment and FMA chain
+// whatever other rows share the expert, and the combine order is ascending expert id (independent of slot order
+// and of R).
+
+#include "qw4_common.cuh"
+
+namespace stator::qwen4::detail {
+
+// One warp: FP8 block-128 dot products of weight row `wrow` (K bytes) against up to 8 BF16 rows.
+// Row r participates iff bit r of `mask` is set (mask is warp-uniform). x rows are at `x + xoff[r]`.
+// Alignment (validated by the dispatcher): wrow 4 B, x rows 8 B.
+__device__ __forceinline__ void qw4_fp8b128_dot_rows(const uint8_t* wrow, const float* srow, const uint16_t* x,
+                                                     const uint64_t* xoff, uint32_t K, uint32_t mask, uint32_t lane,
+                                                     float* acc) {
+    const uint32_t nkb = K >> 7;
+    for (uint32_t kb = 0u; kb < nkb; ++kb) {
+        const uint32_t wq = *reinterpret_cast<const uint32_t*>(wrow + uint64_t(kb) * 128u + lane * 4u);
+        const float    w0 = qw4_e4m3_to_f32(wq & 0xFFu);
+        const float    w1 = qw4_e4m3_to_f32((wq >> 8) & 0xFFu);
+        const float    w2 = qw4_e4m3_to_f32((wq >> 16) & 0xFFu);
+        const float    w3 = qw4_e4m3_to_f32(wq >> 24);
+        const float    sc = srow[kb];
+#pragma unroll
+        for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+            if ((mask >> r) & 1u) { // warp-uniform
+                const uint2 xq = *reinterpret_cast<const uint2*>(x + xoff[r] + uint64_t(kb) * 128u + lane * 4u);
+                float xf[4];
+                qw4_unpack4(xq, xf);
+                float part = 0.0f;
+                part = fmaf(w0, xf[0], part);
+                part = fmaf(w1, xf[1], part);
+                part = fmaf(w2, xf[2], part);
+                part = fmaf(w3, xf[3], part);
+                const float bs = qw4_warp_sum(part);
+                acc[r] = fmaf(bs, sc, acc[r]);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// qw4_fp8b128_gemv: generic FP8_Block128 GEMV y[r, n] (BF16 or F32 out). Grid: ceil(N / 8) x 256 threads.
+// ---------------------------------------------------------------------------------------------------------------
+__global__ void qw4_fp8b128_gemv(const uint16_t* x, const uint8_t* wq, const float* s, void* y, Qw4GemvParams p) {
+    const uint32_t sg   = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n    = blockIdx.x * 8u + sg;
+    if (n >= p.n) {
+        return; // warp-uniform
+    }
+    const uint32_t R = qw4_minu(p.rows, QW4_MAX_ROWS);
+    uint64_t xoff[QW4_MAX_ROWS];
+    float    acc[QW4_MAX_ROWS];
+#pragma unroll
+    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+        xoff[r] = uint64_t(r) * p.x_stride;
+        acc[r]  = 0.0f;
+    }
+    const uint32_t mask = (1u << R) - 1u;
+    qw4_fp8b128_dot_rows(wq + uint64_t(n) * p.k, s + uint64_t(n >> 7) * (p.k >> 7), x, xoff, p.k, mask, lane, acc);
+    if (lane == 0u) {
+#pragma unroll
+        for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+            if (r < R) {
+                if (p.out_f32 != 0u) {
+                    reinterpret_cast<float*>(y)[uint64_t(r) * p.y_stride + n] = acc[r];
+                } else {
+                    reinterpret_cast<uint16_t*>(y)[uint64_t(r) * p.y_stride + n] = qw4_f2bf(acc[r]);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// qw4_moe_route: one block (256 threads) per row.
+// ---------------------------------------------------------------------------------------------------------------
+__device__ __forceinline__ bool qw4_route_better(float va, uint32_t ia, float vb, uint32_t ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+__global__ void qw4_moe_route(const uint16_t* logits, int32_t* ids, uint16_t* wout, float* probs, Qw4RouteParams p) {
+    __shared__ float    tg_p[1024];
+    __shared__ float    tg_red[8];
+    __shared__ float    tg_bv[8];
+    __shared__ uint32_t tg_bi[8];
+    __shared__ float    tg_selv[16];
+    __shared__ uint32_t tg_seli[16];
+
+    const uint32_t row  = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t sg   = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t E    = qw4_minu(p.n_experts, 1024u);
+    const uint32_t K    = qw4_minu(p.top_k, 16u);
+    const uint16_t* lrow = logits + uint64_t(row) * p.logit_stride;
+
+    // Max (order-independent exactly).
+    float m = -qw4_inf();
+    for (uint32_t e = tid; e < E; e += 256u) {
+        float l = qw4_bf2f(lrow[e]);
+        if (qw4_isnan(l)) {
+            l = -qw4_inf();
+        }
+        tg_p[e] = l;
+        m = fmaxf(m, l);
+    }
+    m = qw4_warp_max(m);
+    if (lane == 0u) {
+        tg_red[sg] = m;
+    }
+    __syncthreads();
+    float gm = tg_red[0];
+#pragma unroll
+    for (uint32_t i = 1u; i < 8u; ++i) {
+        gm = fmaxf(gm, tg_red[i]);
+    }
+    __syncthreads();
+
+    // exp + fixed-order sum.
+    float part = 0.0f;
+    for (uint32_t e = tid; e < E; e += 256u) {
+        const float ex = (gm == -qw4_inf()) ? 1.0f : expf(__fsub_rn(tg_p[e], gm));
+        tg_p[e] = ex;
+        part = __fadd_rn(part, ex);
+    }
+    part = qw4_warp_sum(part);
+    if (lane == 0u) {
+        tg_red[sg] = part;
+    }
+    __syncthreads();
+    float sum = 0.0f;
+#pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        sum = __fadd_rn(sum, tg_red[i]);
+    }
+    for (uint32_t e = tid; e < E; e += 256u) {
+        const float pe = tg_p[e] / sum;
+        tg_p[e] = pe;
+        probs[uint64_t(row) * E + e] = pe;
+    }
+    __syncthreads();
+
+    // Top-k: k rounds of (value desc, id asc) argmax; selected entries are knocked out with -1.
+    for (uint32_t it = 0u; it < K; ++it) {
+        float    bv = -2.0f;
+        uint32_t bi = 0xFFFFFFFFu;
+        for (uint32_t e = tid; e < E; e += 256u) {
+            const float v = tg_p[e];
+            if (qw4_route_better(v, e, bv, bi)) {
+                bv = v;
+                bi = e;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float    ov = __shfl_xor_sync(kQw4FullMask, bv, off);
+            const uint32_t oi = __shfl_xor_sync(kQw4FullMask, bi, off);
+            if (qw4_route_better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0u) {
+            tg_bv[sg] = bv;
+            tg_bi[sg] = bi;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            float    wv = tg_bv[0];
+            uint32_t wi = tg_bi[0];
+            for (uint32_t i = 1u; i < 8u; ++i) {
+                if (qw4_route_better(tg_bv[i], tg_bi[i], wv, wi)) {
+                    wv = tg_bv[i];
+                    wi = tg_bi[i];
+                }
+            }
+            tg_selv[it] = wv;
+            tg_seli[it] = wi;
+            tg_p[wi]    = -1.0f;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        float s = 0.0f;
+        for (uint32_t i = 0u; i < K; ++i) {
+            s = __fadd_rn(s, tg_selv[i]);
+        }
+        for (uint32_t i = 0u; i < K; ++i) {
+            ids[uint64_t(row) * K + i] = int32_t(tg_seli[i]);
+            const float wv = (s > 0.0f) ? tg_selv[i] / s : 0.0f;
+            wout[uint64_t(row) * K + i] = qw4_f2bf(wv);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// qw4_moe_union: ascending unique experts over the R x k selections (single thread; <= 128 ids).
+// ---------------------------------------------------------------------------------------------------------------
+__global__ void qw4_moe_union(const int32_t* ids, int32_t* union_ids, uint32_t* union_count, Qw4MoeUnionParams p) {
+    if (threadIdx.x != 0u || blockIdx.x != 0u) {
+        return;
+    }
+    uint32_t bits[32];
+#pragma unroll
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        bits[i] = 0u;
+    }
+    const uint32_t n  = qw4_minu(p.rows, QW4_MAX_ROWS) * qw4_minu(p.top_k, 16u);
+    const uint32_t ne = qw4_minu(p.n_experts, 1024u);
+    for (uint32_t i = 0u; i < n; ++i) {
+        const int32_t e = ids[i];
+        if (e >= 0 && uint32_t(e) < ne) {
+            bits[uint32_t(e) >> 5] |= 1u << (uint32_t(e) & 31u);
+        }
+    }
+    uint32_t c = 0u;
+    for (uint32_t wi = 0u; wi < 32u; ++wi) {
+        uint32_t b = bits[wi];
+        while (b != 0u) {
+            const uint32_t t = uint32_t(__ffs(int32_t(b)) - 1);
+            union_ids[c++] = int32_t(wi * 32u + t);
+            b &= b - 1u;
+        }
+    }
+    for (uint32_t i = c; i < n; ++i) {
+        union_ids[i] = -1;
+    }
+    union_count[0] = c;
+}
+
+// Rows of the step that selected expert `e` (bit r) and their slot index.
+__device__ __forceinline__ uint32_t qw4_rows_for_expert(const int32_t* ids, uint32_t R, uint32_t K, int32_t e,
+                                                        uint32_t* slot) {
+    uint32_t mask = 0u;
+#pragma unroll
+    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+        slot[r] = 0u;
+        if (r < R) {
+            for (uint32_t s = 0u; s < K; ++s) {
+                if (ids[r * K + s] == e) {
+                    mask |= 1u << r;
+                    slot[r] = s;
+                }
+            }
+        }
+    }
+    return mask;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// qw4_moe_gate_up: h[r, s, n] = rA(rA(silu(rA(Wg_e . x_r))) * rA(Wu_e . x_r)) for every row r selecting e.
+// Grid: (ceil(I / 8), R * k) x 256 threads; blocks beyond union_count exit.
+// ---------------------------------------------------------------------------------------------------------------
+__global__ void qw4_moe_gate_up(const uint16_t* x, const int32_t* ids, const int32_t* union_ids, const uint32_t* union_count, const uint8_t* wg, const float* sgs, const uint8_t* wu, const float* sus, uint16_t* h, Qw4MoeExpertParams p) {
+    if (blockIdx.y >= union_count[0]) {
+        return; // block-uniform
+    }
+    const int32_t  e    = union_ids[blockIdx.y];
+    const uint32_t sg   = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n    = blockIdx.x * 8u + sg;
+    if (e < 0 || n >= p.d_ff) {
+        return; // warp-uniform
+    }
+    const uint32_t R = qw4_minu(p.rows, QW4_MAX_ROWS);
+    const uint32_t K = qw4_minu(p.top_k, 16u);
+    uint32_t slot[QW4_MAX_ROWS];
+    const uint32_t mask = qw4_rows_for_expert(ids, R, K, e, slot);
+
+    uint64_t xoff[QW4_MAX_ROWS];
+    float    ag[QW4_MAX_ROWS];
+    float    au[QW4_MAX_ROWS];
+#pragma unroll
+    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+        xoff[r] = uint64_t(r) * p.x_stride;
+        ag[r]   = 0.0f;
+        au[r]   = 0.0f;
+    }
+    const uint64_t wrow = (uint64_t(e) * p.d_ff + n) * uint64_t(p.d_model);
+    const uint64_t srow = (uint64_t(e) * (p.d_ff >> 7) + (n >> 7)) * uint64_t(p.d_model >> 7);
+    qw4_fp8b128_dot_rows(wg + wrow, sgs + srow, x, xoff, p.d_model, mask, lane, ag);
+    qw4_fp8b128_dot_rows(wu + wrow, sus + srow, x, xoff, p.d_model, mask, lane, au);
+    if (lane == 0u) {
+#pragma unroll
+        for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+            if (r < R && ((mask >> r) & 1u)) {
+                const float g  = qw4_rA(ag[r]);
+                const float u  = qw4_rA(au[r]);
+                const float hv = __fmul_rn(qw4_rA(qw4_silu(g)), u);
+                h[(uint64_t(r) * K + slot[r]) * p.d_ff + n] = qw4_f2bf(hv);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// qw4_moe_down: y[r, s, n] = rA(rA(Wd_e . h[r, s]) * w[r, s]) for every row r selecting e.
+// Grid: (ceil(D / 8), R * k) x 256 threads.
+// ---------------------------------------------------------------------------------------------------------------
+__global__ void qw4_moe_down(const uint16_t* h, const int32_t* ids, const uint16_t* wts, const int32_t* union_ids, const uint32_t* union_count, const uint8_t* wd, const float* sds, uint16_t* y, Qw4MoeExpertParams p) {
+    if (blockIdx.y >= union_count[0]) {
+        return; // block-uniform
+    }
+    const int32_t  e    = union_ids[blockIdx.y];
+    const uint32_t sg   = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n    = blockIdx.x * 8u + sg;
+    if (e < 0 || n >= p.d_model) {
+        return; // warp-uniform
+    }
+    const uint32_t R = qw4_minu(p.rows, QW4_MAX_ROWS);
+    const uint32_t K = qw4_minu(p.top_k, 16u);
+    uint32_t slot[QW4_MAX_ROWS];
+    const uint32_t mask = qw4_rows_for_expert(ids, R, K, e, slot);
+
+    uint64_t xoff[QW4_MAX_ROWS];
+    float    acc[QW4_MAX_ROWS];
+#pragma unroll
+    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+        xoff[r] = (uint64_t(r) * K + slot[r]) * p.d_ff;
+        acc[r]  = 0.0f;
+    }
+    const uint64_t wrow = (uint64_t(e) * p.d_model + n) * uint64_t(p.d_ff);
+    const uint64_t srow = (uint64_t(e) * (p.d_model >> 7) + (n >> 7)) * uint64_t(p.d_ff >> 7);
+    qw4_fp8b128_dot_rows(wd + wrow, sds + srow, h, xoff, p.d_ff, mask, lane, acc);
+    if (lane == 0u) {
+#pragma unroll
+        for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+            if (r < R && ((mask >> r) & 1u)) {
+                const float wk = qw4_bf2f(wts[uint64_t(r) * K + slot[r]]);
+                y[(uint64_t(r) * K + slot[r]) * p.d_model + n] = qw4_f2bf(__fmul_rn(qw4_rA(acc[r]), wk));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// qw4_swiglu: h = rA(rA(silu(g)) * u) (shared expert; g/u are BF16 GEMV outputs). Grid: (ceil(n / 256), R) x 256.
+// ---------------------------------------------------------------------------------------------------------------
+__global__ void qw4_swiglu(const uint16_t* g, const uint16_t* u, uint16_t* h, Qw4SwigluParams p) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t r = blockIdx.y;
+    if (i >= p.n || r >= p.rows) {
+        return;
+    }
+    const float gv = qw4_bf2f(g[uint64_t(r) * p.g_stride + i]);
+    const float uv = qw4_bf2f(u[uint64_t(r) * p.u_stride + i]);
+    h[uint64_t(r) * p.h_stride + i] = qw4_f2bf(__fmul_rn(qw4_rA(qw4_silu(gv)), uv));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// qw4_moe_combine. Grid: (ceil(D / 256), R) x 256.
+// ---------------------------------------------------------------------------------------------------------------
+__global__ void qw4_moe_combine(const uint16_t* y, const int32_t* ids, const uint16_t* sh, const uint16_t* gate, uint16_t* out, uint16_t* hc_x, const uint16_t* hc_inj, Qw4MoeCombineParams p) {
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t r = blockIdx.y;
+    if (d >= p.d_model || r >= p.rows) {
+        return;
+    }
+    const uint32_t K = qw4_minu(p.top_k, 16u);
+
+    // Slot order by ascending expert id (insertion sort, k <= 16).
+    uint32_t ord[16];
+    int32_t  key[16];
+#pragma unroll
+    for (uint32_t s = 0u; s < 16u; ++s) {
+        ord[s] = 0u;
+        key[s] = 0;
+    }
+    for (uint32_t s = 0u; s < K; ++s) {
+        const int32_t e = ids[uint64_t(r) * K + s];
+        uint32_t      j = s;
+        while (j > 0u && key[j - 1u] > e) {
+            key[j] = key[j - 1u];
+            ord[j] = ord[j - 1u];
+            --j;
+        }
+        key[j] = e;
+        ord[j] = s;
+    }
+
+    float shv = 0.0f;
+    if (p.has_shared != 0u) {
+        const float sig = qw4_rA(qw4_sigmoid(qw4_bf2f(gate[uint64_t(r) * p.gate_stride])));
+        shv = qw4_rA(__fmul_rn(sig, qw4_bf2f(sh[uint64_t(r) * p.shared_stride + d])));
+    }
+
+    float res;
+    if (p.hf_bitwise != 0u) {
+        float acc = 0.0f;
+        for (uint32_t i = 0u; i < K; ++i) {
+            acc = qw4_rA(__fadd_rn(acc, qw4_bf2f(y[(uint64_t(r) * K + ord[i]) * p.d_model + d])));
+        }
+        res = __fadd_rn(acc, shv);
+    } else {
+        float acc = 0.0f;
+        for (uint32_t i = 0u; i < K; ++i) {
+            acc = __fadd_rn(acc, qw4_bf2f(y[(uint64_t(r) * K + ord[i]) * p.d_model + d]));
+        }
+        res = __fadd_rn(acc, shv);
+    }
+    const uint16_t ob = qw4_f2bf(res);
+    out[uint64_t(r) * p.out_stride + d] = ob;
+    if (p.hc_fuse != 0u) {
+        const float ov = qw4_bf2f(ob);
+        for (uint32_t st = 0u; st < p.hc_count; ++st) {
+            const uint64_t xi = uint64_t(r) * p.hc_row_stride + uint64_t(st) * p.d_model + d;
+            hc_x[xi] = qw4_hc_write_elem(hc_x[xi], ov, qw4_bf2f(hc_inj[uint64_t(r) * p.inj_stride + st]));
+        }
+    }
+}
+
+// ===============================================================================================================
+// Host launchers
+// ===============================================================================================================
+cudaError_t launch_fp8b128_gemv(cudaStream_t s, const Qw4GemvParams& p, const uint16_t* x, const uint8_t* wq,
+                                const float* scale, void* y) {
+    qw4_fp8b128_gemv<<<dim3(qw4_ceil_div(p.n, 8u)), dim3(256), 0, s>>>(x, wq, scale, y, p);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_moe_route(cudaStream_t s, const Qw4RouteParams& p, const uint16_t* logits, int32_t* ids,
+                             uint16_t* weights, float* probs) {
+    qw4_moe_route<<<dim3(p.rows), dim3(256), 0, s>>>(logits, ids, weights, probs, p);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_moe_union(cudaStream_t s, const Qw4MoeUnionParams& p, const int32_t* ids, int32_t* union_ids,
+                             uint32_t* union_count) {
+    qw4_moe_union<<<dim3(1), dim3(32), 0, s>>>(ids, union_ids, union_count, p);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_moe_gate_up(cudaStream_t s, const Qw4MoeExpertParams& p, uint32_t grid_y, const uint16_t* x,
+                               const int32_t* ids, const int32_t* union_ids, const uint32_t* union_count,
+                               const uint8_t* wg, const float* sg, const uint8_t* wu, const float* su, uint16_t* h) {
+    qw4_moe_gate_up<<<dim3(qw4_ceil_div(p.d_ff, 8u), grid_y), dim3(256), 0, s>>>(x, ids, union_ids, union_count, wg,
+                                                                                 sg, wu, su, h, p);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_moe_down(cudaStream_t s, const Qw4MoeExpertParams& p, uint32_t grid_y, const uint16_t* h,
+                            const int32_t* ids, const uint16_t* weights, const int32_t* union_ids,
+                            const uint32_t* union_count, const uint8_t* wd, const float* sd, uint16_t* y) {
+    qw4_moe_down<<<dim3(qw4_ceil_div(p.d_model, 8u), grid_y), dim3(256), 0, s>>>(h, ids, weights, union_ids,
+                                                                                union_count, wd, sd, y, p);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_swiglu(cudaStream_t s, const Qw4SwigluParams& p, const uint16_t* g, const uint16_t* u,
+                          uint16_t* h) {
+    qw4_swiglu<<<dim3(qw4_ceil_div(p.n, 256u), p.rows), dim3(256), 0, s>>>(g, u, h, p);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_moe_combine(cudaStream_t s, const Qw4MoeCombineParams& p, const uint16_t* y, const int32_t* ids,
+                               const uint16_t* sh, const uint16_t* gate, uint16_t* out, uint16_t* hc_x,
+                               const uint16_t* hc_inj) {
+    qw4_moe_combine<<<dim3(qw4_ceil_div(p.d_model, 256u), p.rows), dim3(256), 0, s>>>(y, ids, sh, gate, out, hc_x,
+                                                                                     hc_inj, p);
+    return cudaGetLastError();
+}
+
+} // namespace stator::qwen4::detail

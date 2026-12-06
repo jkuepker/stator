@@ -1,0 +1,49 @@
+{
+  "prompts": [
+    {
+      "name": "count",
+      "text": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,"
+    },
+    {
+      "name": "story",
+      "text": "The harbor master stood on the stone jetty before dawn, watching the tide turn gray under low Atlantic clouds. In his coat pocket rested the brass key to the old lighthouse lens."
+    },
+    {
+      "name": "code",
+      "text": "def binary_search(nums: list[int], target: int) -> int:\n    lo, hi = 0, len(nums) - 1\n    while lo <= hi:\n        mid = lo + (hi - lo) // 2\n        if nums[mid] == target:\n            return mid\n        if nums[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\n"
+    },
+    {
+      "name": "science",
+      "text": "When an electron transitions between discrete energy levels in a hydrogen atom, it emits or absorbs a photon whose energy equals the difference between the two eigenstates, producing sharp spectral lines described by the Rydberg formula."
+    },
+    {
+      "name": "chat_short",
+      "messages": [
+        {"role": "system", "content": "You are concise and accurate."},
+        {"role": "user", "content": "What is the capital of Italy? Answer in one word."}
+      ],
+      "kwargs": {"add_generation_prompt": true, "reasoning_effort": "off"}
+    },
+    {
+      "name": "tool_use",
+      "messages": [
+        {"role": "user", "content": "Check the weather in Zurich today."}
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {"city": {"type": "string"}},
+              "required": ["city"]
+            }
+          }
+        }
+      ],
+      "kwargs": {"add_generation_prompt": true, "reasoning_effort": "high"}
+    }
+  ]
+}

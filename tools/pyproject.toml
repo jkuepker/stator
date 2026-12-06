@@ -1,0 +1,19 @@
+[project]
+name = "stator-tools"
+version = "0.1.0"
+description = "Offline weight packing, quantization, calibration, and golden verification toolkit for stator"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=2.0",
+  "safetensors>=0.4.5",
+]
+
+[project.optional-dependencies]
+torch = ["torch>=2.4"]          # tools/eval/qwen4_reference.py + qwen4_tiny.py golden dumps
+hashes = ["xxhash>=3.4", "blake3>=0.4"]  # per-tensor XXH64 + model_fp (pack_qwen4.py --allow-missing-hashes otherwise)
+tokenizer = ["tiktoken>=0.7"]   # qwen4_dump_chat_fixtures.py
+dev = ["pytest>=8.0", "hypothesis>=6.100"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".."]

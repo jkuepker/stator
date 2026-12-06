@@ -1,0 +1,2275 @@
+// tests/property/prop_qwen4_kernels.cu — randomized property suite for the Qwen4 IEEE-strict CUDA kernels
+// (`stator::qwen4::Qwen4Kernels`, sm_121a) and the family-agnostic greedy / Mode B samplers.
+//
+// Properties (every one is a bitwise memcmp or an exact / statistically bounded oracle):
+//   1. Rows-exact (contract §0.4, AGENTS.md §4): for every kernel family, the per-row output of an R-row launch is
+//      bitwise identical to the same row of the R = 8 launch, for every R = 1..8 (random order), and rows >= R are
+//      never written. Strides whose default depends on R are pinned; in-place buffers are restored between runs.
+//      Covered: bf16_gemv (BF16 / F32 / fused HcWrite), fp8b128_gemv, moe_layer (router, route, union, FP8 experts,
+//      swiglu, shared expert, combine incl. hf_bitwise + hc_fuse), rmsnorm, rmsnorm_gated, hc_read (rmsnorm grouped,
+//      lowrank_act, hc_mix), hc_write, embed_hc_init, rope64 (incl. in place), gdn_conv (+ tape), gdn_gates,
+//      gdn_recurrent (+ tape, + aliased state), qsa_compress, qsa_score, qsa_topk, kv_append + attn_decode (dense /
+//      sparse) + attn_ref, ple_ngram_ids, ple_gather, ple_layer (ple_gate + ple_conv), argmax, sample,
+//      st_dispatch_sample_greedy, and spec_verify_mode_b (per-sequence exact in n_seq).
+//   2. GDN: gdn_replay(tape, a) state == gdn_recurrent(rows = a) state bitwise; gdn_chunk causal prefix exactness;
+//      ring_commit and qsa_tail_commit against exact host oracles.
+//   3. Exhaustive 256-code E4M3 decode through qw4_ple_gather (scale 1 and the PLE scalar scale: both products are
+//      exact in FP32, so the host RNE oracle is bitwise); FP8_Block128 invariants (uniform 2^e scale => output
+//      exactly 2^e y; perturbing one scale block only changes its 128-row output band; BF16 store == RNE(F32)).
+//   4. Mode B zero bias (qw4_spec_verify_mode_b and st_dispatch_sample_mode_b): the first emitted token ~ p_0 and
+//      the bonus ~ p_1 (chi^2 at alpha ~ 1e-6 via Wilson-Hilferty + total-variation bound), acceptance rate ==
+//      sum min(p, q), a p = 0 token is never emitted; q == p (uniform logits, power-of-two vocab) accepts every draft.
+//      Regression: a draft with p(d) = 0 (logit -inf / NaN) and q(d) in {0, -1, NaN} is always rejected at a random
+//      row j (earlier drafts accepted) and resampled from p_j > 0 tokens only, in both Mode B implementations.
+//   5. Philox4x32-10: Random123 KAT on the host implementation, GPU qw4_philox_fill == host for random counters.
+//
+// Seed: SplitMix64, default fixed; override with `--seed <u64>` / `--seed=<u64>` or STATOR_PROP_SEED (0x.. ok). The
+// seed is printed at start-up and next to every failure. All random draws are derived from raw SplitMix64 bits (no
+// std:: distributions), so a seed reproduces bit-identically across standard libraries.
+//
+// Exit code: 0 = all pass, 1 = failure (CPU or GPU), 77 = no CUDA device (pure-CPU checks still run first), 2 = usage.
+
+#include "models/qwen4/kernels/qwen4_kernels.hpp"
+#include "models/qwen4/kernels/qw4_common.cuh"
+
+#include "stator/cuda_ctx.hpp"
+#include "stator/kernels.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cinttypes>
+#include <cmath>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+using stator::BufferView;
+using stator::CudaBuffer;
+using stator::CudaDevice;
+using stator::CudaStream;
+using stator::SamplerDispatchParams;
+using stator::Status;
+using namespace stator::qwen4;
+
+namespace q4d = stator::qwen4::detail;
+
+namespace {
+
+constexpr uint32_t kR         = QW4_MAX_ROWS;
+constexpr uint8_t  kSentinel  = 0xA5u;
+constexpr uint64_t kDefaultSeed = 0x5EED0F57A70A2026ULL;
+constexpr float    kInf       = std::numeric_limits<float>::infinity();
+
+// =================================================================================================================
+// Reporting
+// =================================================================================================================
+uint64_t g_seed     = kDefaultSeed;
+int      g_checks   = 0;
+int      g_failures = 0;
+
+__attribute__((format(printf, 2, 3))) bool check(bool ok, const char* f, ...) {
+    ++g_checks;
+    if (!ok) {
+        ++g_failures;
+    }
+    std::printf("  [%s] ", ok ? "PASS" : "FAIL");
+    va_list ap;
+    va_start(ap, f);
+    std::vprintf(f, ap);
+    va_end(ap);
+    if (!ok) {
+        std::printf("   (reproduce: --seed 0x%016" PRIx64 ")", g_seed);
+    }
+    std::printf("\n");
+    return ok;
+}
+
+__attribute__((format(printf, 1, 2))) std::string fmt(const char* f, ...) {
+    char    buf[320];
+    va_list ap;
+    va_start(ap, f);
+    std::vsnprintf(buf, sizeof(buf), f, ap);
+    va_end(ap);
+    return std::string(buf);
+}
+
+void section(const char* title) {
+    std::printf("\n== %s ==\n", title);
+}
+
+void print_summary() {
+    std::printf("\n=== prop_qwen4_kernels: %d checks, %d failures (seed 0x%016" PRIx64 ") ===\n", g_checks, g_failures,
+                g_seed);
+}
+
+// =================================================================================================================
+// SplitMix64 (all randomness derives from raw bits: reproducible across standard libraries)
+// =================================================================================================================
+struct SplitMix64 {
+    uint64_t s = 0;
+    uint64_t next() {
+        uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    uint32_t u32() { return uint32_t(next() >> 32); }
+    uint32_t below(uint32_t n) { return uint32_t((uint64_t(u32()) * n) >> 32); } // n > 0
+    double   unit() { return double(next() >> 11) * (1.0 / 9007199254740992.0); } // [0, 1)
+};
+
+SplitMix64 g_rng;
+
+float uni(float lo, float hi) {
+    return lo + (hi - lo) * float(g_rng.unit());
+}
+
+// =================================================================================================================
+// Host numerics
+// =================================================================================================================
+uint32_t fbits(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+
+float bitsf(uint32_t u) {
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+// IEEE RNE FP32 -> BF16 (NaN quietened), identical to qw4_f2bf.
+uint16_t f2bf(float f) {
+    uint32_t u = fbits(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return uint16_t((u >> 16) | 0x0040u);
+    }
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+
+float bf2f(uint16_t h) {
+    return bitsf(uint32_t(h) << 16);
+}
+
+bool bf_isnan(uint16_t h) {
+    return (h & 0x7F80u) == 0x7F80u && (h & 0x007Fu) != 0u;
+}
+
+// Independent E4M3 (OCP FP8, bias 7, no inf, S.1111.111 = NaN) reference.
+float e4m3_ref(uint32_t c) {
+    const uint32_t e   = (c >> 3) & 15u;
+    const uint32_t m   = c & 7u;
+    const bool     neg = (c & 0x80u) != 0u;
+    if (e == 15u && m == 7u) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    const double mag = (e == 0u) ? std::ldexp(double(m), -9) : std::ldexp(1.0 + double(m) / 8.0, int(e) - 7);
+    return neg ? -float(mag) : float(mag);
+}
+
+std::vector<uint16_t> rbf16(size_t n, float lo, float hi) {
+    std::vector<uint16_t> v(n);
+    for (uint16_t& x : v) {
+        x = f2bf(uni(lo, hi));
+    }
+    return v;
+}
+
+std::vector<float> rf32(size_t n, float lo, float hi) {
+    std::vector<float> v(n);
+    for (float& x : v) {
+        x = uni(lo, hi);
+    }
+    return v;
+}
+
+// Moderate E4M3 codes (|v| <= 3.75, incl. subnormals and both zeros; never NaN).
+std::vector<uint8_t> re4m3(size_t n) {
+    std::vector<uint8_t> v(n);
+    for (uint8_t& c : v) {
+        const uint32_t e = g_rng.below(9u), m = g_rng.below(8u), sg = g_rng.below(2u);
+        c = uint8_t((sg << 7) | (e << 3) | m);
+    }
+    return v;
+}
+
+std::vector<float> rope_inv_freq() {
+    std::vector<float> v(QW4_ROT_PAIRS);
+    rope_inv_freq_fp32(kRopeTheta, v.data());
+    return v;
+}
+
+// =================================================================================================================
+// GPU harness (managed buffers; every frame is synchronised before the host touches a buffer)
+// =================================================================================================================
+struct Gpu {
+    std::unique_ptr<CudaDevice> dev;
+    std::unique_ptr<CudaStream> stream;
+    Qwen4Kernels                k;
+};
+
+Gpu* g_gpu = nullptr;
+
+[[noreturn]] void fatal(const char* what, const char* msg) {
+    ++g_failures;
+    std::fprintf(stderr, "FATAL: %s: %s (seed 0x%016" PRIx64 ") -- aborting (CUDA context errors are sticky)\n",
+                 what, msg, g_seed);
+    std::printf("  [FAIL] FATAL: %s: %s\n", what, msg);
+    print_summary();
+    std::fflush(stdout);
+    std::exit(1);
+}
+
+struct Buf {
+    CudaBuffer cb;
+    uint8_t*   h() const { return static_cast<uint8_t*>(cb.host_ptr); }
+    template <typename T>
+    T* as() const {
+        return static_cast<T*>(cb.host_ptr);
+    }
+    BufferView view() const { return cb.view(); }
+    BufferView at(uint64_t off, uint64_t len) const { return cb.view(off, len); }
+    uint64_t   bytes() const { return cb.size; }
+};
+
+Buf make_buf(uint64_t bytes) {
+    Buf          b;
+    const Status st = g_gpu->dev->alloc_managed(std::max<uint64_t>(bytes, 16), 256, &b.cb);
+    if (!st.ok() || b.cb.host_ptr == nullptr) {
+        fatal("alloc_managed", st.message.c_str());
+    }
+    std::memset(b.cb.host_ptr, 0, size_t(b.cb.size));
+    return b;
+}
+
+template <typename T>
+Buf buf_from(const std::vector<T>& v) {
+    Buf b = make_buf(uint64_t(v.size()) * sizeof(T));
+    std::memcpy(b.h(), v.data(), v.size() * sizeof(T));
+    return b;
+}
+
+std::vector<uint8_t> image(const Buf& b) {
+    return std::vector<uint8_t>(b.h(), b.h() + b.bytes());
+}
+
+void load(const Buf& b, const std::vector<uint8_t>& img) {
+    std::memcpy(b.h(), img.data(), img.size());
+}
+
+std::vector<uint8_t> sentinel_image(const Buf& b) {
+    return std::vector<uint8_t>(size_t(b.bytes()), kSentinel);
+}
+
+template <typename F>
+Status frame(F&& enc) {
+    CudaStream&       s   = *g_gpu->stream;
+    const Status      est = enc(s);
+    const Status      sst = s.synchronize();
+    const cudaError_t ce  = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        fatal(cudaGetErrorName(ce), cudaGetErrorString(ce));
+    }
+    if (!sst.ok()) {
+        fatal("CudaStream::synchronize", sst.message.c_str());
+    }
+    return est;
+}
+
+const Qwen4Kernels& K() {
+    return g_gpu->k;
+}
+
+#define PROP_TRY(expr)                        \
+    do {                                      \
+        const ::stator::Status _ps = (expr);  \
+        if (!_ps.ok()) {                      \
+            return _ps;                       \
+        }                                     \
+    } while (0)
+
+// Runs `enc` in one frame; reports (and returns false) on a dispatcher error.
+template <typename F>
+bool run_ok(const char* what, F&& enc) {
+    const Status st = frame(std::forward<F>(enc));
+    if (!st.ok()) {
+        check(false, "%s: dispatch failed: %s", what, st.message.c_str());
+        return false;
+    }
+    return true;
+}
+
+// =================================================================================================================
+// Rows-exact harness
+// =================================================================================================================
+using BytesFn = std::function<uint64_t(uint32_t, uint32_t)>; // (R, unit) -> compared bytes; 0: unit not produced
+using RunFn   = std::function<Status(CudaStream&, uint32_t)>;
+
+struct Out {
+    const Buf*           buf = nullptr;
+    std::vector<uint8_t> init;       // contents restored before every run (sentinel or pristine in-place data)
+    uint64_t             stride = 0; // bytes between units
+    uint64_t             off    = 0; // byte offset of the compared region inside a unit
+    uint32_t             units  = 0;
+    BytesFn              bytes;
+};
+
+struct Reset {
+    const Buf*           buf = nullptr;
+    std::vector<uint8_t> init;
+};
+
+Out unit_out(const Buf& b, bool keep, uint64_t stride, uint64_t off, uint32_t units, BytesFn bytes) {
+    Out o;
+    o.buf    = &b;
+    o.init   = keep ? image(b) : sentinel_image(b);
+    o.stride = stride;
+    o.off    = off;
+    o.units  = units;
+    o.bytes  = std::move(bytes);
+    return o;
+}
+
+Out row_out(const Buf& b, uint64_t row_stride, uint64_t row_bytes, bool keep = false) {
+    return unit_out(b, keep, row_stride, 0, kR,
+                    [row_bytes](uint32_t R, uint32_t u) -> uint64_t { return u < R ? row_bytes : 0; });
+}
+
+Reset keep_reset(const Buf& b) {
+    return Reset{&b, image(b)};
+}
+
+Reset sentinel_reset(const Buf& b) {
+    return Reset{&b, sentinel_image(b)};
+}
+
+// For every R = 1..8 (random order, R = 8 repeated): restore, run, and require produced units bitwise equal to the
+// first R = 8 run and unproduced units untouched. Also rejects a vacuous pass (a produced unit left at its initial
+// contents by the R = 8 run).
+void rows_exact(const std::string& name, const std::vector<Out>& outs, const std::vector<Reset>& resets,
+                const RunFn& run) {
+    auto prep = [&]() {
+        for (const Out& o : outs) {
+            load(*o.buf, o.init);
+        }
+        for (const Reset& r : resets) {
+            load(*r.buf, r.init);
+        }
+    };
+    prep();
+    Status st = frame([&](CudaStream& cs) { return run(cs, kR); });
+    if (!st.ok()) {
+        check(false, "%s: R = %u dispatch failed: %s", name.c_str(), kR, st.message.c_str());
+        return;
+    }
+    std::vector<std::vector<uint8_t>> ref;
+    size_t                            produced = 0, unwritten = 0, geometry = 0;
+    for (const Out& o : outs) {
+        ref.push_back(image(*o.buf));
+        for (uint32_t u = 0; u < o.units; ++u) {
+            const uint64_t b   = o.bytes(kR, u);
+            const uint64_t pos = uint64_t(u) * o.stride + o.off;
+            if (b == 0) {
+                continue;
+            }
+            if (pos + b > o.init.size()) {
+                ++geometry;
+                continue;
+            }
+            ++produced;
+            if (std::memcmp(ref.back().data() + pos, o.init.data() + pos, size_t(b)) == 0) {
+                ++unwritten;
+            }
+        }
+    }
+    std::array<uint32_t, kR> order{};
+    for (uint32_t i = 0; i < kR; ++i) {
+        order[i] = i + 1u;
+    }
+    for (uint32_t i = kR - 1u; i > 0u; --i) {
+        std::swap(order[i], order[g_rng.below(i + 1u)]);
+    }
+    size_t      bad = 0, stray = 0;
+    std::string first;
+    for (const uint32_t R : order) {
+        prep();
+        st = frame([&](CudaStream& cs) { return run(cs, R); });
+        if (!st.ok()) {
+            check(false, "%s: R = %u dispatch failed: %s", name.c_str(), R, st.message.c_str());
+            return;
+        }
+        for (size_t j = 0; j < outs.size(); ++j) {
+            const Out&     o   = outs[j];
+            const uint8_t* cur = o.buf->h();
+            for (uint32_t u = 0; u < o.units; ++u) {
+                const uint64_t b    = o.bytes(R, u);
+                const bool     prod = b > 0;
+                const uint64_t n    = prod ? b : o.bytes(kR, u);
+                const uint64_t pos  = uint64_t(u) * o.stride + o.off;
+                if (n == 0 || pos + n > o.init.size()) {
+                    continue;
+                }
+                const uint8_t* want = prod ? ref[j].data() + pos : o.init.data() + pos;
+                if (std::memcmp(cur + pos, want, size_t(n)) != 0) {
+                    if (prod) {
+                        ++bad;
+                    } else {
+                        ++stray;
+                    }
+                    if (first.empty()) {
+                        first = fmt("; first: output %zu, R = %u, unit %u %s", j, R, u,
+                                    prod ? "differs from R = 8" : "written although outside R");
+                    }
+                }
+            }
+        }
+    }
+    check(produced > 0 && geometry == 0 && unwritten == 0 && bad == 0 && stray == 0,
+          "%s: rows-exact R = 1..8 (%zu units; %zu differ, %zu stray writes, %zu unwritten at R = 8, %zu geometry)%s",
+          name.c_str(), produced, bad, stray, unwritten, geometry, first.c_str());
+}
+
+// =================================================================================================================
+// 0. Pure-CPU checks (run before the device probe)
+// =================================================================================================================
+void cpu_philox_kat() {
+    section("Philox4x32-10 host implementation: Random123 known-answer vectors");
+    const uint4 k0 = q4d::qw4_philox4x32_10(make_uint4(0u, 0u, 0u, 0u), make_uint2(0u, 0u));
+    const uint4 k1 = q4d::qw4_philox4x32_10(make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu),
+                                            make_uint2(0xFFFFFFFFu, 0xFFFFFFFFu));
+    const uint4 k2 = q4d::qw4_philox4x32_10(make_uint4(0x243F6A88u, 0x85A308D3u, 0x13198A2Eu, 0x03707344u),
+                                            make_uint2(0xA4093822u, 0x299F31D0u));
+    const bool ok0 = k0.x == 0x6627E8D5u && k0.y == 0xE169C58Du && k0.z == 0xBC57AC4Cu && k0.w == 0x9B00DBD8u;
+    const bool ok1 = k1.x == 0x408F276Du && k1.y == 0x41C83B0Eu && k1.z == 0xA20BC7C6u && k1.w == 0x6D5451FDu;
+    const bool ok2 = k2.x == 0xD16CFE09u && k2.y == 0x94FDCCEBu && k2.z == 0x5001E420u && k2.w == 0x24126EA1u;
+    check(ok0 && ok1 && ok2, "qw4_philox4x32_10 (host) matches the 3 Random123 KAT vectors (%d%d%d)", int(ok0),
+          int(ok1), int(ok2));
+}
+
+void cpu_u01() {
+    section("qw4_u01: exact 23-bit interior lattice (2k + 1) 2^-24, strictly inside (0, 1)");
+    const float lo = q4d::qw4_u01(0u);
+    const float hi = q4d::qw4_u01(0xFFFFFFFFu);
+    size_t      bad = 0;
+    for (int i = 0; i < 200000; ++i) {
+        const float  u = q4d::qw4_u01(g_rng.u32());
+        const double s = double(u) * 16777216.0;
+        if (!(u > 0.0f && u < 1.0f) || s != std::floor(s) || std::fmod(s, 2.0) != 1.0) {
+            ++bad;
+        }
+    }
+    check(lo == std::ldexp(1.0f, -24) && hi == 1.0f - std::ldexp(1.0f, -24) && bad == 0,
+          "u01(0) = 2^-24 (%a), u01(~0) = 1 - 2^-24 (%a), 200000 random draws on the lattice (%zu bad)", double(lo),
+          double(hi), bad);
+}
+
+void cpu_e4m3_bf16_ref() {
+    section("Host oracles: E4M3 reference decode and BF16 RNE");
+    const bool spot = e4m3_ref(0x38u) == 1.0f && e4m3_ref(0x7Eu) == 448.0f && e4m3_ref(0xFEu) == -448.0f &&
+                      e4m3_ref(0x01u) == std::ldexp(1.0f, -9) && e4m3_ref(0x08u) == std::ldexp(1.0f, -6) &&
+                      e4m3_ref(0x00u) == 0.0f && !std::signbit(e4m3_ref(0x00u)) && std::signbit(e4m3_ref(0x80u)) &&
+                      std::isnan(e4m3_ref(0x7Fu)) && std::isnan(e4m3_ref(0xFFu));
+    size_t mono = 0;
+    for (uint32_t c = 1; c < 0x7Fu; ++c) {
+        mono += !(e4m3_ref(c) > e4m3_ref(c - 1u)) || e4m3_ref(c | 0x80u) != -e4m3_ref(c);
+    }
+    check(spot && mono == 0, "E4M3 oracle: 1.0, +-448, 2^-9, 2^-6, +-0, NaN codes; strictly monotone, odd (%zu bad)",
+          mono);
+    const bool rne = f2bf(1.0f + std::ldexp(1.0f, -8)) == 0x3F80u &&      // tie -> even
+                     f2bf(1.0f + 3.0f * std::ldexp(1.0f, -8)) == 0x3F82u && // tie -> even (up)
+                     f2bf(bitsf(0x3F808001u)) == 0x3F81u &&                 // above tie -> up
+                     bf_isnan(f2bf(bitsf(0x7F800001u))) && f2bf(kInf) == 0x7F80u;
+    size_t rt = 0;
+    for (int i = 0; i < 4096; ++i) {
+        const uint16_t h = uint16_t(g_rng.u32());
+        rt += !bf_isnan(h) && f2bf(bf2f(h)) != h;
+    }
+    check(rne && rt == 0, "BF16 RNE: ties-to-even, above-tie rounds up, NaN quietened, round trip (%zu bad)", rt);
+}
+
+void cpu_ple_ids() {
+    section("ple_ngram_row_ids_cpu: every row id lies in its head's shard [off_h, off_h + P_h)");
+    std::vector<int32_t> ids(512);
+    for (int32_t& t : ids) {
+        t = g_rng.below(4u) == 0u ? kPleEosId : int32_t(g_rng.below(248320u));
+    }
+    const int32_t         ctx[2] = {kPleEosId, int32_t(g_rng.below(248320u))};
+    std::vector<uint32_t> out(ids.size() * QW4_PLE_HEADS);
+    ple_ngram_row_ids_cpu(ids.data(), uint32_t(ids.size()), ctx, kPleEosId, kPleHash, out.data());
+    size_t bad = 0;
+    for (size_t r = 0; r < ids.size(); ++r) {
+        for (uint32_t hh = 0; hh < QW4_PLE_HEADS; ++hh) {
+            const uint32_t v = out[r * QW4_PLE_HEADS + hh];
+            bad += v < kPleHash.off[hh] || v >= kPleHash.off[hh] + kPleHash.prime[hh];
+        }
+    }
+    check(bad == 0, "512 random rows x 16 heads in range (%zu bad)", bad);
+}
+
+// =================================================================================================================
+// 1. Philox / E4M3 / FP8_Block128
+// =================================================================================================================
+void prop_philox_fill() {
+    section("qw4_philox_fill: GPU == host Philox4x32-10 for random keys / counters");
+    const uint32_t count = 1024u + g_rng.below(4096u);
+    const uint64_t key   = g_rng.next();
+    const uint32_t x0 = g_rng.u32(), cy = g_rng.u32(), cz = g_rng.u32(), cw = g_rng.u32();
+    const Buf      out = make_buf(uint64_t(count) * 16u);
+    if (!run_ok("philox_fill", [&](CudaStream& cs) {
+            PhiloxArgs a{};
+            a.out    = out.view();
+            a.count  = count;
+            a.key    = key;
+            a.ctr_x0 = x0;
+            a.ctr_y  = cy;
+            a.ctr_z  = cz;
+            a.ctr_w  = cw;
+            return K().philox_fill(cs, a);
+        })) {
+        return;
+    }
+    size_t       bad = 0;
+    const uint4* g   = out.as<uint4>();
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint4 h = q4d::qw4_philox4x32_10(make_uint4(x0 + i, cy, cz, cw), make_uint2(uint32_t(key), uint32_t(key >> 32)));
+        bad += g[i].x != h.x || g[i].y != h.y || g[i].z != h.z || g[i].w != h.w;
+    }
+    check(bad == 0, "%u counters (%zu mismatches)", count, bad);
+}
+
+void prop_e4m3_exhaustive() {
+    section("Exhaustive E4M3 decode (256 codes) via qw4_ple_gather, scale 1 and the PLE scalar scale");
+    std::vector<uint8_t> codes(256);
+    for (uint32_t c = 0; c < 256u; ++c) {
+        codes[c] = uint8_t(c);
+    }
+    const Buf table = buf_from(codes);
+    const Buf rid   = buf_from(std::vector<uint32_t>{0u});
+    const Buf e     = make_buf(256u * 2u);
+    for (const float scale : {1.0f, kPleScalarScale}) {
+        std::memset(e.h(), 0x5A, size_t(e.bytes())); // 0x5A5A: finite BF16 no E4M3 code maps to (0xFFFF would be NaN)
+        if (!run_ok("ple_gather", [&](CudaStream& cs) {
+                PleGatherArgs a{};
+                a.table    = table.view();
+                a.row_ids  = rid.view();
+                a.e        = e.view();
+                a.rows     = 1;
+                a.n_heads  = 1;
+                a.head_dim = 256;
+                a.scale    = scale;
+                return K().ple_gather(cs, a);
+            })) {
+            return;
+        }
+        size_t          bad = 0;
+        const uint16_t* g   = e.as<uint16_t>();
+        for (uint32_t c = 0; c < 256u; ++c) {
+            const float ref = e4m3_ref(c);
+            if (std::isnan(ref)) {
+                bad += !bf_isnan(g[c]);
+            } else {
+                bad += g[c] != f2bf(ref * scale); // the FP32 product is exact (<= 9 significant bits)
+            }
+        }
+        check(bad == 0, "scale %a: 254 finite codes bitwise (incl. -0 -> 0x8000, subnormals), 2 NaN codes (%zu bad)",
+              double(scale), bad);
+    }
+}
+
+size_t rne_mismatches(const Buf& y16, const Buf& y32, size_t count) {
+    size_t bad = 0;
+    for (size_t i = 0; i < count; ++i) {
+        bad += y16.as<uint16_t>()[i] != f2bf(y32.as<float>()[i]);
+    }
+    return bad;
+}
+
+void prop_fp8b128() {
+    section("fp8b128_gemv: rows-exact, BF16 == RNE(F32), FP8_Block128 scale invariants");
+    const uint32_t nb = 2u + g_rng.below(2u), kb = 2u + g_rng.below(2u);
+    const uint32_t n = 128u * nb, k = 128u * kb;
+    const Buf      x  = buf_from(rbf16(size_t(kR) * k, -1.0f, 1.0f));
+    const Buf      wq = buf_from(re4m3(size_t(n) * k));
+    std::vector<float> sc(size_t(nb) * kb);
+    for (float& v : sc) {
+        v = std::ldexp(1.0f + float(g_rng.unit()), -int(1u + g_rng.below(4u)));
+    }
+    const Buf sbuf = buf_from(sc);
+    const Buf y16  = make_buf(uint64_t(kR) * n * 2u);
+    const Buf y32  = make_buf(uint64_t(kR) * n * 4u);
+    auto      args = [&](uint32_t R, bool f32) {
+        Fp8GemvArgs a{};
+        a.x       = x.view();
+        a.w       = wq.view();
+        a.scale   = sbuf.view();
+        a.y       = f32 ? y32.view() : y16.view();
+        a.rows    = R;
+        a.n       = n;
+        a.k       = k;
+        a.out_f32 = f32;
+        return a;
+    };
+    for (const bool f32 : {false, true}) {
+        const uint64_t eb = f32 ? 4u : 2u;
+        rows_exact(fmt("fp8b128_gemv[n=%u k=%u%s]", n, k, f32 ? " out_f32" : ""),
+                   {row_out(f32 ? y32 : y16, n * eb, n * eb)}, {},
+                   [&](CudaStream& cs, uint32_t R) { return K().fp8b128_gemv(cs, args(R, f32)); });
+    }
+    if (!run_ok("fp8b128_gemv", [&](CudaStream& cs) {
+            PROP_TRY(K().fp8b128_gemv(cs, args(kR, false)));
+            return K().fp8b128_gemv(cs, args(kR, true));
+        })) {
+        return;
+    }
+    check(rne_mismatches(y16, y32, size_t(kR) * n) == 0, "BF16 store == RNE(F32 store) for all %u x %u outputs", kR, n);
+
+    auto run32 = [&](const std::vector<float>& scales, std::vector<float>* out) {
+        std::memcpy(sbuf.h(), scales.data(), scales.size() * sizeof(float));
+        if (!run_ok("fp8b128_gemv", [&](CudaStream& cs) { return K().fp8b128_gemv(cs, args(kR, true)); })) {
+            return false;
+        }
+        out->assign(y32.as<float>(), y32.as<float>() + size_t(kR) * n);
+        return true;
+    };
+    std::vector<float> y0, y1;
+    if (!run32(sc, &y0)) {
+        return;
+    }
+    size_t bad_pow2 = 0;
+    for (int e = -3; e <= 3; ++e) {
+        if (e == 0) {
+            continue;
+        }
+        std::vector<float> sc2(sc);
+        for (float& v : sc2) {
+            v = std::ldexp(v, e);
+        }
+        if (!run32(sc2, &y1)) {
+            return;
+        }
+        for (size_t i = 0; i < y0.size(); ++i) {
+            bad_pow2 += fbits(y1[i]) != fbits(std::ldexp(y0[i], e));
+        }
+    }
+    check(bad_pow2 == 0, "uniform 2^e block scales (e = -3..3) give exactly 2^e * y (%zu bad)", bad_pow2);
+
+    const uint32_t     bn = g_rng.below(nb), bk = g_rng.below(kb);
+    std::vector<float> sc3(sc);
+    sc3[size_t(bn) * kb + bk] *= 3.0f;
+    if (!run32(sc3, &y1)) {
+        return;
+    }
+    size_t outside = 0, inside = 0;
+    for (uint32_t r = 0; r < kR; ++r) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const size_t idx  = size_t(r) * n + i;
+            const bool   band = i / 128u == bn;
+            const bool   diff = fbits(y1[idx]) != fbits(y0[idx]);
+            outside += !band && diff;
+            inside += band && diff;
+        }
+    }
+    check(outside == 0 && inside > 0,
+          "perturbing scale block (%u, %u) changes only output band [%u, %u) (%zu outside, %zu inside changed)", bn, bk,
+          128u * bn, 128u * bn + 128u, outside, inside);
+    std::memcpy(sbuf.h(), sc.data(), sc.size() * sizeof(float));
+}
+
+// =================================================================================================================
+// 2. Dense GEMV / MoE
+// =================================================================================================================
+void prop_bf16_gemv() {
+    section("bf16_gemv: rows-exact (BF16 / F32 / fused HcWrite), BF16 == RNE(F32)");
+    const uint32_t n  = 33u + g_rng.below(96u);
+    const uint32_t k  = 8u * (8u + g_rng.below(48u));
+    const uint32_t hc = 4u;
+    const Buf      x   = buf_from(rbf16(size_t(kR) * k, -1.0f, 1.0f));
+    const Buf      w   = buf_from(rbf16(size_t(n) * k, -0.5f, 0.5f));
+    const Buf      y16 = make_buf(uint64_t(kR) * n * 2u);
+    const Buf      y32 = make_buf(uint64_t(kR) * n * 4u);
+    const Buf      hx  = buf_from(rbf16(size_t(kR) * hc * n, -1.0f, 1.0f));
+    const Buf      inj = buf_from(rbf16(size_t(kR) * hc, -2.0f, 2.0f));
+    auto           args = [&](uint32_t R, bool f32, bool fuse) {
+        Bf16GemvArgs a{};
+        a.x       = x.view();
+        a.w       = w.view();
+        a.y       = f32 ? y32.view() : y16.view();
+        a.rows    = R;
+        a.n       = n;
+        a.k       = k;
+        a.out_f32 = f32;
+        if (fuse) {
+            a.hc_x     = hx.view();
+            a.hc_inj   = inj.view();
+            a.hc_fuse  = true;
+            a.hc_count = hc;
+        }
+        return a;
+    };
+    for (int v = 0; v < 3; ++v) {
+        const bool       f32 = v == 1, fuse = v == 2;
+        std::vector<Out> outs;
+        outs.push_back(f32 ? row_out(y32, uint64_t(n) * 4u, uint64_t(n) * 4u)
+                           : row_out(y16, uint64_t(n) * 2u, uint64_t(n) * 2u));
+        if (fuse) {
+            outs.push_back(row_out(hx, uint64_t(hc) * n * 2u, uint64_t(hc) * n * 2u, true));
+        }
+        rows_exact(fmt("bf16_gemv[n=%u k=%u%s]", n, k, f32 ? " out_f32" : (fuse ? " hc_fuse" : "")), outs, {},
+                   [&](CudaStream& cs, uint32_t R) { return K().bf16_gemv(cs, args(R, f32, fuse)); });
+    }
+    if (run_ok("bf16_gemv", [&](CudaStream& cs) {
+            PROP_TRY(K().bf16_gemv(cs, args(kR, false, false)));
+            return K().bf16_gemv(cs, args(kR, true, false));
+        })) {
+        check(rne_mismatches(y16, y32, size_t(kR) * n) == 0, "BF16 store == RNE(F32 store) for all %u x %u outputs",
+              kR, n);
+    }
+}
+
+void prop_moe_layer() {
+    section("moe_layer (router GEMV, route, union, FP8 experts, swiglu, shared expert, combine): rows-exact");
+    const uint32_t D = 128u, I = 128u, Is = 128u * (1u + g_rng.below(2u)), hc = 4u;
+    const uint32_t E  = 8u + g_rng.below(9u);
+    const uint32_t tk = 1u + g_rng.below(4u);
+    auto           scales = [&](size_t cnt) {
+        std::vector<float> v(cnt);
+        for (float& s : v) {
+            s = std::ldexp(1.0f + float(g_rng.unit()), -4);
+        }
+        return v;
+    };
+    const Buf x    = buf_from(rbf16(size_t(kR) * D, -1.0f, 1.0f));
+    const Buf wr   = buf_from(rbf16(size_t(E) * D, -0.25f, 0.25f));
+    const Buf wg   = buf_from(re4m3(size_t(E) * I * D));
+    const Buf wu   = buf_from(re4m3(size_t(E) * I * D));
+    const Buf wd   = buf_from(re4m3(size_t(E) * D * I));
+    const Buf sg   = buf_from(scales(size_t(E) * (I / 128u) * (D / 128u)));
+    const Buf su   = buf_from(scales(size_t(E) * (I / 128u) * (D / 128u)));
+    const Buf sd   = buf_from(scales(size_t(E) * (D / 128u) * (I / 128u)));
+    const Buf wsg  = buf_from(rbf16(size_t(Is) * D, -0.1f, 0.1f));
+    const Buf wsu  = buf_from(rbf16(size_t(Is) * D, -0.1f, 0.1f));
+    const Buf wsd  = buf_from(rbf16(size_t(D) * Is, -0.1f, 0.1f));
+    const Buf wss  = buf_from(rbf16(D, -0.1f, 0.1f));
+    const Buf lg   = make_buf(uint64_t(kR) * E * 2u);
+    const Buf ids  = make_buf(uint64_t(kR) * tk * 4u);
+    const Buf wts  = make_buf(uint64_t(kR) * tk * 2u);
+    const Buf prb  = make_buf(uint64_t(kR) * E * 4u);
+    const Buf uid  = make_buf(uint64_t(kR) * tk * 4u);
+    const Buf ucn  = make_buf(4u);
+    const Buf hh   = make_buf(uint64_t(kR) * tk * I * 2u);
+    const Buf ye   = make_buf(uint64_t(kR) * tk * D * 2u);
+    const Buf shg  = make_buf(uint64_t(kR) * Is * 2u);
+    const Buf shu  = make_buf(uint64_t(kR) * Is * 2u);
+    const Buf shh  = make_buf(uint64_t(kR) * Is * 2u);
+    const Buf sho  = make_buf(uint64_t(kR) * D * 2u);
+    const Buf shgt = make_buf(uint64_t(kR) * 2u);
+    const Buf out  = make_buf(uint64_t(kR) * D * 2u);
+    const Buf hx   = buf_from(rbf16(size_t(kR) * hc * D, -1.0f, 1.0f));
+    const Buf hinj = buf_from(rbf16(size_t(kR) * hc, -2.0f, 2.0f));
+    MoeExpertWeights ew{};
+    ew.w_gate    = wg.view();
+    ew.s_gate    = sg.view();
+    ew.w_up      = wu.view();
+    ew.s_up      = su.view();
+    ew.w_down    = wd.view();
+    ew.s_down    = sd.view();
+    ew.n_experts = E;
+    ew.d_model   = D;
+    ew.d_ff      = I;
+    for (const bool alt : {false, true}) { // alt: hf_bitwise + fused HcWrite epilogue
+        std::vector<Out> outs = {row_out(out, D * 2u, D * 2u),       row_out(ids, tk * 4u, tk * 4u),
+                                 row_out(wts, tk * 2u, tk * 2u),     row_out(prb, E * 4u, E * 4u),
+                                 row_out(lg, E * 2u, E * 2u),        row_out(hh, tk * I * 2u, tk * I * 2u),
+                                 row_out(ye, tk * D * 2u, tk * D * 2u), row_out(sho, D * 2u, D * 2u),
+                                 row_out(shg, Is * 2u, Is * 2u),     row_out(shu, Is * 2u, Is * 2u),
+                                 row_out(shh, Is * 2u, Is * 2u),     row_out(shgt, 2u, 2u)};
+        if (alt) {
+            outs.push_back(row_out(hx, hc * D * 2u, hc * D * 2u, true));
+        }
+        rows_exact(fmt("moe_layer[E=%u top_k=%u I_s=%u%s]", E, tk, Is, alt ? " hf_bitwise hc_fuse" : ""), outs,
+                   {sentinel_reset(uid), sentinel_reset(ucn)}, [&](CudaStream& cs, uint32_t R) {
+                       MoeLayerArgs a{};
+                       a.x                = x.view();
+                       a.w_router         = wr.view();
+                       a.experts          = ew;
+                       a.w_sh_gate        = wsg.view();
+                       a.w_sh_up          = wsu.view();
+                       a.w_sh_down        = wsd.view();
+                       a.w_sh_gate_scalar = wss.view();
+                       a.shared_ff        = Is;
+                       a.logits           = lg.view();
+                       a.ids              = ids.view();
+                       a.weights          = wts.view();
+                       a.probs            = prb.view();
+                       a.union_ids        = uid.view();
+                       a.union_count      = ucn.view();
+                       a.h                = hh.view();
+                       a.y_experts        = ye.view();
+                       a.sh_g             = shg.view();
+                       a.sh_u             = shu.view();
+                       a.sh_h             = shh.view();
+                       a.sh_out           = sho.view();
+                       a.sh_gate          = shgt.view();
+                       a.out              = out.view();
+                       a.hc_x             = hx.view();
+                       a.hc_inj           = hinj.view();
+                       a.rows             = R;
+                       a.top_k            = tk;
+                       a.hf_bitwise       = alt;
+                       a.hc_fuse          = alt;
+                       a.hc_count         = hc;
+                       return K().moe_layer(cs, a);
+                   });
+    }
+}
+
+// =================================================================================================================
+// 3. Norms / HC / RoPE
+// =================================================================================================================
+void prop_norms() {
+    section("rmsnorm (grouped, (1 + w) / plain) and rmsnorm_gated: rows-exact");
+    {
+        const uint32_t nseg = 1u + g_rng.below(4u), seg = 32u * (1u + g_rng.below(8u)), W = nseg * seg;
+        const bool     grouped = g_rng.below(2u) == 1u, add_one = g_rng.below(2u) == 1u;
+        const uint32_t wl = grouped ? W : seg;
+        const Buf      x  = buf_from(rbf16(size_t(kR) * W, -2.0f, 2.0f));
+        const Buf      w  = buf_from(rbf16(wl, -0.5f, 0.5f));
+        const Buf      y  = make_buf(uint64_t(kR) * W * 2u);
+        rows_exact(fmt("rmsnorm[n_seg=%u seg=%u w_len=%u add_one=%d]", nseg, seg, wl, int(add_one)),
+                   {row_out(y, W * 2u, W * 2u)}, {}, [&](CudaStream& cs, uint32_t R) {
+                       RmsNormArgs a{};
+                       a.x       = x.view();
+                       a.w       = w.view();
+                       a.y       = y.view();
+                       a.rows    = R;
+                       a.n_seg   = nseg;
+                       a.seg_len = seg;
+                       a.w_len   = wl;
+                       a.add_one = add_one;
+                       return K().rmsnorm(cs, a);
+                   });
+    }
+    {
+        const uint32_t heads = 1u + g_rng.below(4u), dim = 32u << g_rng.below(3u), W = heads * dim;
+        const Buf      x = buf_from(rbf16(size_t(kR) * W, -2.0f, 2.0f));
+        const Buf      z = buf_from(rbf16(size_t(kR) * W, -3.0f, 3.0f));
+        const Buf      w = buf_from(rbf16(dim, -1.0f, 1.0f));
+        const Buf      y = make_buf(uint64_t(kR) * W * 2u);
+        rows_exact(fmt("rmsnorm_gated[heads=%u dim=%u]", heads, dim), {row_out(y, W * 2u, W * 2u)}, {},
+                   [&](CudaStream& cs, uint32_t R) {
+                       GatedNormArgs a{};
+                       a.x     = x.view();
+                       a.z     = z.view();
+                       a.w     = w.view();
+                       a.y     = y.view();
+                       a.rows  = R;
+                       a.heads = heads;
+                       a.dim   = dim;
+                       return K().rmsnorm_gated(cs, a);
+                   });
+    }
+}
+
+void prop_hc() {
+    section("hc_read (grouped rmsnorm, GEMVs, lowrank_act, hc_mix), hc_write, embed_hc_init: rows-exact");
+    const uint32_t D = 64u, hc = 4u, rank = 32u, W = hc * D;
+    {
+        const Buf x    = buf_from(rbf16(size_t(kR) * W, -2.0f, 2.0f));
+        const Buf wn   = buf_from(rbf16(W, -0.5f, 0.5f));
+        const Buf wdn  = buf_from(rbf16(size_t(rank) * W, -0.1f, 0.1f));
+        const Buf wup  = buf_from(rbf16(size_t(W) * rank, -0.2f, 0.2f));
+        const Buf winj = buf_from(rbf16(size_t(hc) * W, -0.1f, 0.1f));
+        const Buf nrm  = make_buf(uint64_t(kR) * W * 2u);
+        const Buf dd   = make_buf(uint64_t(kR) * rank * 2u);
+        const Buf aa   = make_buf(uint64_t(kR) * rank * 2u);
+        const Buf uu   = make_buf(uint64_t(kR) * W * 2u);
+        const Buf injr = make_buf(uint64_t(kR) * hc * 2u);
+        const Buf xin  = make_buf(uint64_t(kR) * D * 2u);
+        const Buf inj  = make_buf(uint64_t(kR) * hc * 2u);
+        for (const bool has_inj : {true, false}) {
+            std::vector<Out> outs = {row_out(xin, D * 2u, D * 2u), row_out(nrm, W * 2u, W * 2u),
+                                     row_out(dd, rank * 2u, rank * 2u), row_out(aa, rank * 2u, rank * 2u),
+                                     row_out(uu, W * 2u, W * 2u)};
+            if (has_inj) {
+                outs.push_back(row_out(inj, hc * 2u, hc * 2u));
+                outs.push_back(row_out(injr, hc * 2u, hc * 2u));
+            }
+            rows_exact(fmt("hc_read[D=%u hc=%u rank=%u has_inj=%d]", D, hc, rank, int(has_inj)), outs, {},
+                       [&](CudaStream& cs, uint32_t R) {
+                           HcReadArgs ha{};
+                           ha.x        = x.view();
+                           ha.w_norm   = wn.view();
+                           ha.w_down   = wdn.view();
+                           ha.w_up     = wup.view();
+                           ha.w_inj    = winj.view();
+                           ha.normed   = nrm.view();
+                           ha.d        = dd.view();
+                           ha.a        = aa.view();
+                           ha.u        = uu.view();
+                           ha.inj_raw  = injr.view();
+                           ha.x_in     = xin.view();
+                           ha.inj      = inj.view();
+                           ha.rows     = R;
+                           ha.d_model  = D;
+                           ha.hc_count = hc;
+                           ha.rank     = rank;
+                           ha.has_inj  = has_inj;
+                           return K().hc_read(cs, ha);
+                       });
+        }
+    }
+    {
+        const Buf x   = buf_from(rbf16(size_t(kR) * W, -1.0f, 1.0f));
+        const Buf y   = buf_from(rbf16(size_t(kR) * D, -1.0f, 1.0f));
+        const Buf inj = buf_from(rbf16(size_t(kR) * hc, 0.0f, 2.0f));
+        rows_exact("hc_write (in place)", {row_out(x, W * 2u, W * 2u, true)}, {}, [&](CudaStream& cs, uint32_t R) {
+            HcWriteArgs a{};
+            a.x        = x.view();
+            a.y        = y.view();
+            a.inj      = inj.view();
+            a.rows     = R;
+            a.d_model  = D;
+            a.hc_count = hc;
+            return K().hc_write(cs, a);
+        });
+    }
+    {
+        const uint32_t       vocab = 50u + g_rng.below(200u);
+        std::vector<int32_t> idv(kR);
+        for (int32_t& t : idv) {
+            t = int32_t(g_rng.below(vocab));
+        }
+        const Buf ids = buf_from(idv);
+        const Buf emb = buf_from(rbf16(size_t(vocab) * D, -1.0f, 1.0f));
+        const Buf x   = make_buf(uint64_t(kR) * W * 2u);
+        rows_exact(fmt("embed_hc_init[vocab=%u]", vocab), {row_out(x, W * 2u, W * 2u)}, {},
+                   [&](CudaStream& cs, uint32_t R) {
+                       EmbedArgs a{};
+                       a.ids      = ids.view();
+                       a.embed    = emb.view();
+                       a.x        = x.view();
+                       a.rows     = R;
+                       a.d_model  = D;
+                       a.hc_count = hc;
+                       a.vocab    = vocab;
+                       return K().embed_hc_init(cs, a);
+                   });
+    }
+}
+
+void prop_rope() {
+    section("rope64 (partial interleaved mRoPE): rows-exact, separate output and in place");
+    const uint32_t       heads = 1u + g_rng.below(3u), hd = 64u * (1u + g_rng.below(4u)), W = heads * hd;
+    std::vector<int32_t> pos(3u * kR);
+    for (int32_t& p : pos) {
+        p = int32_t(g_rng.below(1u << 20));
+    }
+    const Buf x   = buf_from(rbf16(size_t(kR) * W, -2.0f, 2.0f));
+    const Buf y   = make_buf(uint64_t(kR) * W * 2u);
+    const Buf pb  = buf_from(pos);
+    const Buf inv = buf_from(rope_inv_freq());
+    for (const bool inplace : {false, true}) {
+        rows_exact(fmt("rope64[heads=%u head_dim=%u%s]", heads, hd, inplace ? " in place" : ""),
+                   {inplace ? row_out(x, W * 2u, W * 2u, true) : row_out(y, W * 2u, W * 2u)}, {},
+                   [&](CudaStream& cs, uint32_t R) {
+                       RopeArgs a{};
+                       a.x          = x.view();
+                       a.positions  = pb.view();
+                       a.inv_freq   = inv.view();
+                       a.y          = inplace ? x.view() : y.view();
+                       a.rows       = R;
+                       a.heads      = heads;
+                       a.head_dim   = hd;
+                       a.pos_stride = kR; // pinned: the default (= rows) depends on R
+                       return K().rope64(cs, a);
+                   });
+    }
+}
+
+// =================================================================================================================
+// 4. Gated DeltaNet
+// =================================================================================================================
+void prop_gdn() {
+    section("GDN: conv (+ tape), gates, recurrent (+ tape, aliased state): rows-exact; replay == recurrent; chunk "
+            "causal prefix; ring_commit oracle");
+    static const uint32_t kShapes[3][2] = {{1u, 1u}, {1u, 2u}, {2u, 4u}};
+    const uint32_t        si = g_rng.below(3u);
+    const uint32_t        hk = kShapes[si][0], hv = kShapes[si][1];
+    const uint32_t        width = 2u * hk * QW4_GDN_DK + hv * QW4_GDN_DV;
+    const uint32_t        trb = gdn_tape_row_bytes(hk, hv), moff = gdn_tape_mixed_off(hk, hv);
+    const uint64_t        sfloats = uint64_t(hv) * QW4_GDN_DK * QW4_GDN_DV;
+
+    // ---- gdn_conv ----
+    {
+        const Buf mixed = buf_from(rbf16(size_t(kR) * width, -1.0f, 1.0f));
+        const Buf cst   = buf_from(rbf16(size_t(3) * width, -1.0f, 1.0f));
+        const Buf cw    = buf_from(rbf16(size_t(width) * 4u, -0.5f, 0.5f));
+        const Buf cy    = make_buf(uint64_t(kR) * width * 2u);
+        const Buf cso   = make_buf(uint64_t(3) * width * 2u);
+        const Buf tape  = make_buf(uint64_t(kR - 1u) * trb);
+        for (const bool wt : {false, true}) {
+            std::vector<Out> outs = {row_out(cy, width * 2u, width * 2u)};
+            if (wt) {
+                outs.push_back(unit_out(tape, false, trb, moff, kR - 1u, [width](uint32_t R, uint32_t u) -> uint64_t {
+                    return u + 1u < R ? uint64_t(width) * 2u : 0u;
+                }));
+            }
+            rows_exact(fmt("gdn_conv[C=%u%s]", width, wt ? " write_tape" : ""), outs, {sentinel_reset(cso)},
+                       [&](CudaStream& cs, uint32_t R) {
+                           GdnConvArgs a{};
+                           a.mixed          = mixed.view();
+                           a.state_in       = cst.view();
+                           a.w              = cw.view();
+                           a.y              = cy.view();
+                           a.state_out      = cso.view();
+                           a.tape           = tape.view();
+                           a.rows           = R;
+                           a.channels       = width;
+                           a.write_tape     = wt;
+                           a.tape_row_bytes = trb;
+                           a.tape_mixed_off = moff;
+                           return K().gdn_conv(cs, a);
+                       });
+        }
+    }
+    // ---- gdn_gates ----
+    {
+        const uint32_t hvg  = 1u + g_rng.below(70u);
+        const Buf      ga   = buf_from(rbf16(size_t(kR) * hvg, -3.0f, 3.0f));
+        const Buf      gb   = buf_from(rbf16(size_t(kR) * hvg, -3.0f, 3.0f));
+        const Buf      alog = buf_from(rbf16(hvg, -1.0f, 1.0f));
+        const Buf      dtb  = buf_from(rbf16(hvg, -1.0f, 1.0f));
+        const Buf      beta = make_buf(uint64_t(kR) * hvg * 4u);
+        const Buf      gg   = make_buf(uint64_t(kR) * hvg * 4u);
+        rows_exact(fmt("gdn_gates[hv=%u]", hvg), {row_out(beta, hvg * 4u, hvg * 4u), row_out(gg, hvg * 4u, hvg * 4u)},
+                   {}, [&](CudaStream& cs, uint32_t R) {
+                       GdnGatesArgs a{};
+                       a.a       = ga.view();
+                       a.b       = gb.view();
+                       a.a_log   = alog.view();
+                       a.dt_bias = dtb.view();
+                       a.beta    = beta.view();
+                       a.g       = gg.view();
+                       a.rows    = R;
+                       a.hv      = hvg;
+                       return K().gdn_gates(cs, a);
+                   });
+    }
+    // ---- gdn_recurrent / gdn_replay ----
+    const std::vector<float> sinit = rf32(size_t(sfloats), -0.2f, 0.2f);
+    const Buf                qkv   = buf_from(rbf16(size_t(kR) * width, -1.0f, 1.0f));
+    const Buf                beta  = buf_from(rf32(size_t(kR) * hv, 0.05f, 0.95f));
+    const Buf                gg    = buf_from(rf32(size_t(kR) * hv, -2.0f, -0.01f));
+    const Buf                s_in  = buf_from(sinit);
+    const Buf                sout  = make_buf(sfloats * 4u);
+    const Buf                salias = buf_from(sinit);
+    const Buf                out   = make_buf(uint64_t(kR) * hv * QW4_GDN_DV * 2u);
+    const Buf                tape  = make_buf(uint64_t(kR - 1u) * trb);
+    auto rec = [&](uint32_t R, const Buf& si_, const Buf& so_, bool write_out, bool write_tape) {
+        GdnRecurrentArgs a{};
+        a.qkv        = qkv.view();
+        a.beta       = beta.view();
+        a.g          = gg.view();
+        a.state_in   = si_.view();
+        a.state_out  = so_.view();
+        a.out        = out.view();
+        a.tape       = tape.view();
+        a.rows       = R;
+        a.hv         = hv;
+        a.hk         = hk;
+        a.write_out  = write_out;
+        a.write_tape = write_tape;
+        return a;
+    };
+    const uint64_t ob = uint64_t(hv) * QW4_GDN_DV * 2u;
+    rows_exact(fmt("gdn_recurrent[hk=%u hv=%u write_tape]", hk, hv),
+               {row_out(out, ob, ob), unit_out(tape, false, trb, 0, kR - 1u, [moff](uint32_t R, uint32_t u) -> uint64_t {
+                    return u + 1u < R ? moff : 0u;
+                })},
+               {sentinel_reset(sout)},
+               [&](CudaStream& cs, uint32_t R) { return K().gdn_recurrent(cs, rec(R, s_in, sout, true, true)); });
+    rows_exact(fmt("gdn_recurrent[hk=%u hv=%u state_in == state_out]", hk, hv), {row_out(out, ob, ob)},
+               {keep_reset(salias)},
+               [&](CudaStream& cs, uint32_t R) { return K().gdn_recurrent(cs, rec(R, salias, salias, true, false)); });
+    {
+        const Buf sB = make_buf(sfloats * 4u);
+        const Buf sC = make_buf(sfloats * 4u);
+        if (run_ok("gdn_recurrent", [&](CudaStream& cs) { return K().gdn_recurrent(cs, rec(kR, s_in, sout, false, true)); })) {
+            size_t bad = 0;
+            for (uint32_t acc = 1; acc < kR; ++acc) {
+                std::memset(sB.h(), kSentinel, size_t(sB.bytes()));
+                std::memset(sC.h(), 0x5A, size_t(sC.bytes()));
+                if (!run_ok("gdn_replay / gdn_recurrent", [&](CudaStream& cs) {
+                        GdnReplayArgs ra{};
+                        ra.tape      = tape.view();
+                        ra.state_in  = s_in.view();
+                        ra.state_out = sB.view();
+                        ra.accepted  = acc;
+                        ra.hv        = hv;
+                        ra.hk        = hk;
+                        PROP_TRY(K().gdn_replay(cs, ra));
+                        return K().gdn_recurrent(cs, rec(acc, s_in, sC, false, false));
+                    })) {
+                    return;
+                }
+                bad += std::memcmp(sB.h(), sC.h(), size_t(sfloats * 4u)) != 0;
+            }
+            check(bad == 0, "gdn_replay(tape of an R = 8 step, accepted = a) state == gdn_recurrent(rows = a) state, "
+                            "bitwise, a = 1..7 (%zu differ)", bad);
+        }
+    }
+    // ---- gdn_chunk: causal prefix exactness (full chunks are unaffected by later tokens) + determinism ----
+    {
+        const uint32_t T1 = QW4_GDN_CHUNK * (1u + g_rng.below(2u));
+        const uint32_t T2 = T1 + 1u + g_rng.below(QW4_GDN_CHUNK - 1u);
+        const Buf      cq   = buf_from(rbf16(size_t(T2) * width, -1.0f, 1.0f));
+        const Buf      cb   = buf_from(rf32(size_t(T2) * hv, 0.05f, 0.95f));
+        const Buf      cg   = buf_from(rf32(size_t(T2) * hv, -2.0f, -0.01f));
+        const Buf      work = make_buf(gdn_chunk_work_bytes(T2, hv));
+        const Buf      cso  = make_buf(sfloats * 4u);
+        const Buf      co1  = make_buf(uint64_t(T2) * ob);
+        const Buf      co2  = make_buf(uint64_t(T2) * ob);
+        const Buf      co3  = make_buf(uint64_t(T2) * ob);
+        auto           chunk = [&](uint32_t T, const Buf& o) {
+            GdnChunkArgs a{};
+            a.qkv       = cq.view();
+            a.beta      = cb.view();
+            a.g         = cg.view();
+            a.work      = work.view();
+            a.state_in  = s_in.view();
+            a.state_out = cso.view();
+            a.out       = o.view();
+            a.tokens    = T;
+            a.hv        = hv;
+            a.hk        = hk;
+            return a;
+        };
+        if (run_ok("gdn_chunk", [&](CudaStream& cs) {
+                PROP_TRY(K().gdn_chunk(cs, chunk(T1, co1)));
+                PROP_TRY(K().gdn_chunk(cs, chunk(T2, co2)));
+                return K().gdn_chunk(cs, chunk(T2, co3));
+            })) {
+            const bool prefix = std::memcmp(co1.h(), co2.h(), size_t(uint64_t(T1) * ob)) == 0;
+            const bool det    = std::memcmp(co2.h(), co3.h(), size_t(uint64_t(T2) * ob)) == 0;
+            check(prefix && det, "gdn_chunk: outputs of the first %u tokens identical for %u vs %u tokens (%d), "
+                                 "repeat bit-identical (%d)", T1, T1, T2, int(prefix), int(det));
+        }
+    }
+    // ---- ring_commit: exact oracle new[i] = (old ++ rows)[accepted + i] ----
+    {
+        const uint32_t L = g_rng.below(2u) == 0u ? 3u : QW4_PLE_CONV_LAGS;
+        const uint32_t C = 64u + g_rng.below(200u);
+        const uint32_t srb = 2u * C + 2u * g_rng.below(8u), soff = 2u * g_rng.below(4u);
+        const std::vector<uint16_t> oldv = rbf16(size_t(L) * C, -1.0f, 1.0f);
+        std::vector<uint8_t>        rowsv(size_t(kR) * srb + 16u);
+        for (uint8_t& b : rowsv) {
+            b = uint8_t(g_rng.u32());
+        }
+        const Buf ob_  = buf_from(oldv);
+        const Buf rb   = buf_from(rowsv);
+        const Buf nb_  = make_buf(uint64_t(L) * C * 2u);
+        size_t    bad  = 0;
+        for (uint32_t acc = 1; acc <= kR; ++acc) {
+            std::memset(nb_.h(), kSentinel, size_t(nb_.bytes()));
+            if (!run_ok("ring_commit", [&](CudaStream& cs) {
+                    RingCommitArgs a{};
+                    a.old_state     = ob_.view();
+                    a.rows          = rb.view();
+                    a.new_state     = nb_.view();
+                    a.lags          = L;
+                    a.channels      = C;
+                    a.accepted      = acc;
+                    a.src_row_bytes = srb;
+                    a.src_off_bytes = soff;
+                    return K().ring_commit(cs, a);
+                })) {
+                return;
+            }
+            for (uint32_t i = 0; i < L; ++i) {
+                for (uint32_t c = 0; c < C; ++c) {
+                    const uint32_t idx = acc + i;
+                    uint16_t       want = 0;
+                    if (idx < L) {
+                        want = oldv[size_t(idx) * C + c];
+                    } else {
+                        std::memcpy(&want, rowsv.data() + size_t(idx - L) * srb + soff + 2u * c, 2);
+                    }
+                    bad += nb_.as<uint16_t>()[size_t(i) * C + c] != want;
+                }
+            }
+        }
+        check(bad == 0, "ring_commit[L=%u C=%u row_bytes=%u off=%u] == (old ++ rows)[accepted + i], accepted = 1..8 "
+                        "(%zu bad)", L, C, srb, soff, bad);
+    }
+}
+
+// =================================================================================================================
+// 5. QSA indexer + attention
+// =================================================================================================================
+void prop_qsa() {
+    section("QSA: compress (groups completing in the step), score (cg(t) columns), top-k: rows-exact; tail oracle");
+    const Buf inv = buf_from(rope_inv_freq());
+    {
+        const uint32_t pos0 = g_rng.below(13u);
+        const Buf      kr   = buf_from(rbf16(size_t(kR) * QW4_QSA_DIM, -2.0f, 2.0f));
+        const Buf      tail = buf_from(rbf16(size_t(QW4_QSA_RATIO) * QW4_QSA_DIM, -2.0f, 2.0f));
+        const Buf      wn   = buf_from(rbf16(QW4_QSA_DIM, -0.5f, 0.5f));
+        const Buf      pool = make_buf(6u * QW4_QSA_DIM * 2u);
+        rows_exact(fmt("qsa_compress[pos0=%u]", pos0),
+                   {unit_out(pool, false, QW4_QSA_DIM * 2u, 0, 6u, [pos0](uint32_t R, uint32_t u) -> uint64_t {
+                       return (u >= pos0 / QW4_QSA_RATIO && u < (pos0 + R) / QW4_QSA_RATIO) ? QW4_QSA_DIM * 2u : 0u;
+                   })},
+                   {}, [&](CudaStream& cs, uint32_t R) {
+                       QsaCompressArgs a{};
+                       a.k_rows   = kr.view();
+                       a.tail     = tail.view();
+                       a.w_norm   = wn.view();
+                       a.inv_freq = inv.view();
+                       a.pool     = pool.view();
+                       a.pos0     = pos0;
+                       a.rows     = R;
+                       return K().qsa_compress(cs, a);
+                   });
+    }
+    {
+        const uint32_t pos0 = g_rng.below(24u), nh = 4u;
+        const uint32_t ng8  = (pos0 + kR) / QW4_QSA_RATIO;
+        const Buf      q    = buf_from(rbf16(size_t(kR) * nh * QW4_QSA_DIM, -1.0f, 1.0f));
+        const Buf      pool = buf_from(rbf16(size_t(ng8) * QW4_QSA_DIM, -1.0f, 1.0f));
+        const Buf      sc   = make_buf(uint64_t(kR) * ng8 * 4u);
+        rows_exact(fmt("qsa_score[pos0=%u]", pos0),
+                   {unit_out(sc, false, uint64_t(ng8) * 4u, 0, kR, [pos0](uint32_t R, uint32_t u) -> uint64_t {
+                       return u < R ? uint64_t((pos0 + u + 1u) / QW4_QSA_RATIO) * 4u : 0u;
+                   })},
+                   {}, [&](CudaStream& cs, uint32_t R) {
+                       QsaScoreArgs a{};
+                       a.q            = q.view();
+                       a.pool         = pool.view();
+                       a.scores       = sc.view();
+                       a.rows         = R;
+                       a.pos0         = pos0;
+                       a.n_heads      = nh;
+                       a.score_stride = ng8; // pinned: the default (= cg of the last row) depends on R
+                       return K().qsa_score(cs, a);
+                   });
+    }
+    {
+        const uint32_t     pos0 = g_rng.below(40u), budget = 1u + g_rng.below(6u);
+        const uint32_t     ss   = std::max((pos0 + kR) / QW4_QSA_RATIO, 1u);
+        std::vector<float> scv(size_t(kR) * ss);
+        for (float& v : scv) {
+            v = g_rng.below(33u) == 0u ? std::numeric_limits<float>::quiet_NaN()
+                                       : float(int(g_rng.below(9u)) - 4) * 0.5f; // many exact ties
+        }
+        const Buf sc  = buf_from(scv);
+        const Buf sel = make_buf(uint64_t(kR) * budget * 4u);
+        const Buf cnt = make_buf(uint64_t(kR) * 4u);
+        rows_exact(fmt("qsa_topk[pos0=%u budget=%u]", pos0, budget),
+                   {unit_out(sel, false, uint64_t(budget) * 4u, 0, kR,
+                             [pos0, budget](uint32_t R, uint32_t u) -> uint64_t {
+                                 return u < R ? uint64_t(std::min(budget, (pos0 + u + 1u) / QW4_QSA_RATIO)) * 4u : 0u;
+                             }),
+                    row_out(cnt, 4u, 4u)},
+                   {}, [&](CudaStream& cs, uint32_t R) {
+                       QsaTopkArgs a{};
+                       a.scores        = sc.view();
+                       a.sel           = sel.view();
+                       a.sel_count     = cnt.view();
+                       a.rows          = R;
+                       a.pos0          = pos0;
+                       a.budget_groups = budget;
+                       a.score_stride  = ss;     // pinned
+                       a.sel_stride    = budget; // pinned
+                       return K().qsa_topk(cs, a);
+                   });
+    }
+    {
+        const uint32_t              pos0 = g_rng.below(30u);
+        const std::vector<uint16_t> kv   = rbf16(size_t(kR) * QW4_QSA_DIM, -2.0f, 2.0f);
+        const std::vector<uint16_t> t0   = rbf16(size_t(QW4_QSA_RATIO) * QW4_QSA_DIM, -2.0f, 2.0f);
+        const Buf                   kr   = buf_from(kv);
+        const Buf                   tail = buf_from(t0);
+        size_t                      bad  = 0;
+        for (uint32_t acc = 1; acc <= kR; ++acc) {
+            std::memcpy(tail.h(), t0.data(), t0.size() * 2u);
+            if (!run_ok("qsa_tail_commit", [&](CudaStream& cs) {
+                    QsaTailCommitArgs a{};
+                    a.k_rows   = kr.view();
+                    a.tail     = tail.view();
+                    a.pos0     = pos0;
+                    a.accepted = acc;
+                    return K().qsa_tail_commit(cs, a);
+                })) {
+                return;
+            }
+            std::vector<uint16_t> want(t0);
+            for (uint32_t i = 0; i < acc; ++i) {
+                std::memcpy(want.data() + size_t((pos0 + i) % QW4_QSA_RATIO) * QW4_QSA_DIM,
+                            kv.data() + size_t(i) * QW4_QSA_DIM, QW4_QSA_DIM * 2u);
+            }
+            bad += std::memcmp(tail.h(), want.data(), want.size() * 2u) != 0;
+        }
+        check(bad == 0, "qsa_tail_commit[pos0=%u]: tail[p %% 4] = raw k of the accepted rows, accepted = 1..8 (%zu bad)",
+              pos0, bad);
+    }
+}
+
+void prop_attn() {
+    section("kv_append + attn_decode (dense / QSA-sparse) and attn_ref: rows-exact (paged, permuted page table)");
+    const uint32_t H = 4u, hk = 2u, hd = 64u << g_rng.below(2u), pt = 8u, np = 4u;
+    const uint32_t pos0  = g_rng.below(21u);
+    const uint32_t selst = 3u;
+    std::vector<int32_t> ptab = {0, 1, 2, 3};
+    for (uint32_t i = np - 1u; i > 0u; --i) {
+        std::swap(ptab[i], ptab[g_rng.below(i + 1u)]);
+    }
+    std::vector<int32_t>  selv(size_t(kR) * selst, -1);
+    std::vector<uint32_t> cntv(kR, 0u);
+    for (uint32_t r = 0; r < kR; ++r) {
+        const uint32_t cgr = (pos0 + r + 1u) / QW4_QSA_RATIO;
+        const uint32_t c   = std::min(selst, cgr);
+        uint32_t       need = c;
+        for (uint32_t g = 0; g < cgr && need > 0u; ++g) {
+            if (g_rng.below(cgr - g) < need) {
+                selv[size_t(r) * selst + (c - need)] = int32_t(g);
+                --need;
+            }
+        }
+        cntv[r] = c;
+    }
+    const uint64_t pool_elems = uint64_t(np) * pt * hk * hd;
+    const Buf      kp   = buf_from(rbf16(size_t(pool_elems), -1.0f, 1.0f));
+    const Buf      vp   = buf_from(rbf16(size_t(pool_elems), -1.0f, 1.0f));
+    const Buf      kk   = buf_from(rbf16(size_t(kR) * hk * hd, -1.0f, 1.0f));
+    const Buf      vv   = buf_from(rbf16(size_t(kR) * hk * hd, -1.0f, 1.0f));
+    const Buf      q    = buf_from(rbf16(size_t(kR) * H * hd, -1.0f, 1.0f));
+    const Buf      gate = buf_from(rbf16(size_t(kR) * H * hd, -2.0f, 2.0f));
+    const Buf      pg   = buf_from(ptab);
+    const Buf      sel  = buf_from(selv);
+    const Buf      cnt  = buf_from(cntv);
+    const Buf      out  = make_buf(uint64_t(kR) * H * hd * 2u);
+    struct Variant {
+        bool        ref;
+        bool        sparse;
+        const char* name;
+    };
+    for (const Variant v : {Variant{false, false, "attn_decode"}, Variant{false, true, "attn_decode sparse"},
+                            Variant{true, false, "attn_ref"}}) {
+        rows_exact(fmt("kv_append + %s[head_dim=%u pos0=%u]", v.name, hd, pos0),
+                   {row_out(out, uint64_t(H) * hd * 2u, uint64_t(H) * hd * 2u)}, {keep_reset(kp), keep_reset(vp)},
+                   [&](CudaStream& cs, uint32_t R) {
+                       KvAppendArgs ka{};
+                       ka.k           = kk.view();
+                       ka.v           = vv.view();
+                       ka.page_table  = pg.view();
+                       ka.k_pool      = kp.view();
+                       ka.v_pool      = vp.view();
+                       ka.rows        = R;
+                       ka.pos0        = pos0;
+                       ka.hk          = hk;
+                       ka.head_dim    = hd;
+                       ka.page_tokens = pt;
+                       PROP_TRY(K().kv_append(cs, ka));
+                       AttnArgs aa{};
+                       aa.q           = q.view();
+                       aa.gate        = gate.view();
+                       aa.k_pool      = kp.view();
+                       aa.v_pool      = vp.view();
+                       aa.page_table  = pg.view();
+                       aa.sel         = sel.view();
+                       aa.sel_count   = cnt.view();
+                       aa.out         = out.view();
+                       aa.rows        = R;
+                       aa.pos0        = pos0;
+                       aa.heads       = H;
+                       aa.hk          = hk;
+                       aa.head_dim    = hd;
+                       aa.page_tokens = pt;
+                       aa.sparse      = v.sparse;
+                       aa.sel_stride  = selst;
+                       return v.ref ? K().attn_ref(cs, aa) : K().attn_decode(cs, aa);
+                   });
+    }
+}
+
+// =================================================================================================================
+// 6. PLE
+// =================================================================================================================
+void prop_ple() {
+    section("PLE: ngram ids (GPU == CPU), gather, ple_layer (gate + conv, in-place X): rows-exact");
+    {
+        std::vector<int32_t> idv(kR);
+        for (int32_t& t : idv) {
+            t = g_rng.below(4u) == 0u ? kPleEosId : int32_t(g_rng.below(248320u));
+        }
+        const int32_t ctx0 = g_rng.below(2u) == 0u ? kPleEosId : int32_t(g_rng.below(248320u));
+        const int32_t ctx1 = g_rng.below(2u) == 0u ? kPleEosId : int32_t(g_rng.below(248320u));
+        const Buf     ids  = buf_from(idv);
+        const Buf     hcb  = make_buf(sizeof(Qw4PleHashConsts));
+        std::memcpy(hcb.h(), &kPleHash, sizeof(Qw4PleHashConsts));
+        const Buf rid = make_buf(uint64_t(kR) * QW4_PLE_HEADS * 4u);
+        auto      run = [&](CudaStream& cs, uint32_t R) {
+            PleIdsArgs a{};
+            a.ids     = ids.view();
+            a.consts  = hcb.view();
+            a.row_ids = rid.view();
+            a.rows    = R;
+            a.eos     = kPleEosId;
+            a.ctx0    = ctx0;
+            a.ctx1    = ctx1;
+            return K().ple_ngram_ids(cs, a);
+        };
+        rows_exact("ple_ngram_ids", {row_out(rid, QW4_PLE_HEADS * 4u, QW4_PLE_HEADS * 4u)}, {}, run);
+        if (run_ok("ple_ngram_ids", [&](CudaStream& cs) { return run(cs, kR); })) {
+            std::vector<uint32_t> cpu(size_t(kR) * QW4_PLE_HEADS);
+            const int32_t         ctx[2] = {ctx0, ctx1};
+            ple_ngram_row_ids_cpu(idv.data(), kR, ctx, kPleEosId, kPleHash, cpu.data());
+            check(std::memcmp(cpu.data(), rid.h(), cpu.size() * 4u) == 0,
+                  "ple_ngram_ids GPU == ple_ngram_row_ids_cpu (8 rows x 16 heads, EOS segmentation)");
+        }
+    }
+    {
+        const uint32_t        trows = 64u;
+        std::vector<uint8_t>  tbl(size_t(trows) * QW4_PLE_HEAD_DIM);
+        std::vector<uint32_t> ridv(size_t(kR) * QW4_PLE_HEADS);
+        for (uint8_t& b : tbl) {
+            b = uint8_t(g_rng.u32());
+        }
+        for (uint32_t& r : ridv) {
+            r = g_rng.below(trows);
+        }
+        const Buf      table = buf_from(tbl);
+        const Buf      rid   = buf_from(ridv);
+        const uint64_t ew    = uint64_t(QW4_PLE_HEADS) * QW4_PLE_HEAD_DIM * 2u;
+        const Buf      e     = make_buf(uint64_t(kR) * ew);
+        rows_exact("ple_gather", {row_out(e, ew, ew)}, {}, [&](CudaStream& cs, uint32_t R) {
+            PleGatherArgs a{};
+            a.table   = table.view();
+            a.row_ids = rid.view();
+            a.e       = e.view();
+            a.rows    = R;
+            return K().ple_gather(cs, a);
+        });
+    }
+    {
+        const uint32_t D = 64u, hc = 4u, W = hc * D;
+        const Buf      e    = buf_from(rbf16(size_t(kR) * D, -1.0f, 1.0f));
+        const Buf      x    = buf_from(rbf16(size_t(kR) * W, -2.0f, 2.0f));
+        const Buf      wk   = buf_from(rbf16(size_t(W) * D, -0.2f, 0.2f));
+        const Buf      wv   = buf_from(rbf16(size_t(D) * D, -0.2f, 0.2f));
+        const Buf      wnk  = buf_from(rbf16(W, -0.3f, 0.3f));
+        const Buf      wnq  = buf_from(rbf16(W, -0.3f, 0.3f));
+        const Buf      wnc  = buf_from(rbf16(W, -0.3f, 0.3f));
+        const Buf      wc   = buf_from(rbf16(size_t(W) * 4u, -0.5f, 0.5f));
+        const Buf      rin  = buf_from(rbf16(size_t(QW4_PLE_CONV_LAGS) * W, -1.0f, 1.0f));
+        const Buf      rout = make_buf(uint64_t(QW4_PLE_CONV_LAGS) * W * 2u);
+        const Buf      kp   = make_buf(uint64_t(kR) * W * 2u);
+        const Buf      kn   = make_buf(uint64_t(kR) * W * 2u);
+        const Buf      qn   = make_buf(uint64_t(kR) * W * 2u);
+        const Buf      vv   = make_buf(uint64_t(kR) * D * 2u);
+        const Buf      gg   = make_buf(uint64_t(kR) * W * 2u);
+        const Buf      gn   = make_buf(uint64_t(kR) * W * 2u);
+        const Buf      pout = make_buf(uint64_t(kR) * W * 2u);
+        rows_exact("ple_layer[D=64 hc=4]",
+                   {row_out(x, W * 2u, W * 2u, true), row_out(pout, W * 2u, W * 2u), row_out(kp, W * 2u, W * 2u),
+                    row_out(kn, W * 2u, W * 2u), row_out(qn, W * 2u, W * 2u), row_out(vv, D * 2u, D * 2u),
+                    row_out(gg, W * 2u, W * 2u), row_out(gn, W * 2u, W * 2u)},
+                   {sentinel_reset(rout)}, [&](CudaStream& cs, uint32_t R) {
+                       PleLayerArgs a{};
+                       a.e            = e.view();
+                       a.x            = x.view();
+                       a.w_key        = wk.view();
+                       a.w_value      = wv.view();
+                       a.w_norm_key   = wnk.view();
+                       a.w_norm_query = wnq.view();
+                       a.w_norm_conv  = wnc.view();
+                       a.w_conv       = wc.view();
+                       a.ring_in      = rin.view();
+                       a.ring_out     = rout.view();
+                       a.kp           = kp.view();
+                       a.kn           = kn.view();
+                       a.qn           = qn.view();
+                       a.v            = vv.view();
+                       a.g            = gg.view();
+                       a.gn           = gn.view();
+                       a.ple_out      = pout.view();
+                       a.rows         = R;
+                       a.d_model      = D;
+                       a.hc_count     = hc;
+                       return K().ple_layer(cs, a);
+                   });
+    }
+}
+
+// =================================================================================================================
+// 7. Sampling: rows-exact (argmax / sample / st greedy / Mode B per sequence)
+// =================================================================================================================
+void prop_sampling_exact() {
+    section("argmax, sample, st_dispatch_sample_greedy: rows-exact; Mode B per-sequence exact in n_seq");
+    const uint32_t     vocab = 1000u + g_rng.below(4000u), stride = vocab + g_rng.below(8u);
+    std::vector<float> lg(size_t(kR) * stride);
+    for (uint32_t r = 0; r < kR; ++r) {
+        for (uint32_t i = 0; i < stride; ++i) {
+            float& v = lg[size_t(r) * stride + i];
+            if (i >= vocab) {
+                v = 1.0e30f; // padding: must never be selected
+            } else if (g_rng.below(200u) == 0u) {
+                v = std::numeric_limits<float>::quiet_NaN();
+            } else if (g_rng.below(500u) == 0u) {
+                v = -kInf;
+            } else {
+                v = float(int(g_rng.below(257u)) - 128) / 16.0f; // many exact ties
+            }
+        }
+    }
+    const Buf      logits = buf_from(lg);
+    const Buf      ids    = make_buf(uint64_t(kR) * 4u);
+    const Buf      vals   = make_buf(uint64_t(kR) * 4u);
+    const Buf      tok    = make_buf(uint64_t(kR) * 4u);
+    const uint64_t seed   = g_rng.next();
+    const uint32_t pos0   = g_rng.below(1u << 20);
+    const float    temp   = 0.5f + float(g_rng.unit());
+    const float    cap    = g_rng.below(2u) == 0u ? 0.0f : 30.0f;
+    auto           am     = [&](uint32_t R) {
+        ArgmaxArgs a{};
+        a.logits = logits.view();
+        a.ids    = ids.view();
+        a.vals   = vals.view();
+        a.rows   = R;
+        a.vocab  = vocab;
+        a.stride = stride;
+        return a;
+    };
+    auto greedy = [&](uint32_t R, float softcap) {
+        SamplerDispatchParams p{};
+        p.logits_f32     = logits.view();
+        p.out_tokens_i32 = tok.view();
+        p.rows           = R;
+        p.vocab_real     = vocab;
+        p.vocab_stride   = stride;
+        p.temperature    = 0.0f;
+        p.logit_softcap  = softcap;
+        return p;
+    };
+    rows_exact(fmt("argmax[V=%u stride=%u]", vocab, stride), {row_out(ids, 4u, 4u), row_out(vals, 4u, 4u)}, {},
+               [&](CudaStream& cs, uint32_t R) { return K().argmax(cs, am(R)); });
+    rows_exact(fmt("sample[V=%u T=%.3f softcap=%.0f]", vocab, double(temp), double(cap)), {row_out(ids, 4u, 4u)}, {},
+               [&](CudaStream& cs, uint32_t R) {
+                   SampleArgs a{};
+                   a.logits      = logits.view();
+                   a.ids         = ids.view();
+                   a.rows        = R;
+                   a.vocab       = vocab;
+                   a.stride      = stride;
+                   a.seed        = seed;
+                   a.pos0        = pos0;
+                   a.temperature = temp;
+                   a.softcap     = cap;
+                   return K().sample(cs, a);
+               });
+    rows_exact(fmt("st_dispatch_sample_greedy[V=%u softcap=%.0f]", vocab, double(cap)), {row_out(tok, 4u, 4u)}, {},
+               [&](CudaStream& cs, uint32_t R) { return stator::st_dispatch_sample_greedy(cs, greedy(R, cap)); });
+    if (run_ok("argmax / st greedy", [&](CudaStream& cs) {
+            PROP_TRY(K().argmax(cs, am(kR)));
+            return stator::st_dispatch_sample_greedy(cs, greedy(kR, 0.0f));
+        })) {
+        size_t oob = 0;
+        for (uint32_t r = 0; r < kR; ++r) {
+            oob += tok.as<int32_t>()[r] < 0 || tok.as<int32_t>()[r] >= int32_t(vocab);
+        }
+        check(std::memcmp(ids.h(), tok.h(), kR * 4u) == 0 && oob == 0,
+              "st_dispatch_sample_greedy == qw4_argmax ids (same comparator), never a padding id (%zu oob)", oob);
+    }
+    // Mode B: sequence b's result is independent of how many sequences share the launch.
+    {
+        const uint32_t     V2 = 300u + g_rng.below(300u), Rm = 2u + g_rng.below(7u), Km = Rm - 1u;
+        std::vector<float> ml = rf32(size_t(kR) * Rm * V2, -3.0f, 3.0f);
+        std::vector<float> mq(size_t(kR) * Km * V2);
+        std::vector<int32_t> md(size_t(kR) * Km);
+        for (size_t row = 0; row < size_t(kR) * Km; ++row) {
+            double s = 0.0;
+            for (uint32_t i = 0; i < V2; ++i) {
+                mq[row * V2 + i] = float(0.01 + g_rng.unit());
+                s += double(mq[row * V2 + i]);
+            }
+            for (uint32_t i = 0; i < V2; ++i) {
+                mq[row * V2 + i] = float(double(mq[row * V2 + i]) / s);
+            }
+            md[row] = int32_t(g_rng.below(V2));
+        }
+        const Buf      bl   = buf_from(ml);
+        const Buf      bq   = buf_from(mq);
+        const Buf      bd   = buf_from(md);
+        const Buf      bt   = make_buf(uint64_t(kR) * Rm * 4u);
+        const Buf      bc   = make_buf(uint64_t(kR) * 4u);
+        const uint64_t mseed = g_rng.next();
+        rows_exact(fmt("spec_verify_mode_b[V=%u rows=%u] per-sequence exact in n_seq", V2, Rm),
+                   {row_out(bt, Rm * 4u, Rm * 4u), row_out(bc, 4u, 4u)}, {}, [&](CudaStream& cs, uint32_t nseq) {
+                       ModeBArgs a{};
+                       a.logits      = bl.view();
+                       a.q_probs     = bq.view();
+                       a.drafts      = bd.view();
+                       a.tokens      = bt.view();
+                       a.count       = bc.view();
+                       a.rows        = Rm;
+                       a.vocab       = V2;
+                       a.seed        = mseed;
+                       a.pos0        = pos0;
+                       a.temperature = temp;
+                       a.n_seq       = nseq;
+                       return K().spec_verify_mode_b(cs, a);
+                   });
+    }
+}
+
+// =================================================================================================================
+// 8. Mode B zero bias (statistical) + q == p acceptance
+// =================================================================================================================
+struct Fit {
+    double   chi2 = 0.0, crit = 0.0, tv = 0.0, tv_bound = 0.0;
+    uint64_t n = 0, impossible = 0;
+    uint32_t dof = 0;
+};
+
+// Pearson chi^2 over cells with p > 0 (critical value at alpha ~ 1e-6 via Wilson-Hilferty), total variation vs a
+// 4x-expected bound, and the count of draws in p == 0 cells (must be 0).
+Fit fit(const std::vector<uint64_t>& c, const std::vector<double>& p) {
+    Fit f;
+    for (const uint64_t v : c) {
+        f.n += v;
+    }
+    if (f.n == 0) {
+        return f;
+    }
+    const double kPi = 3.14159265358979323846;
+    uint32_t     nz  = 0;
+    for (size_t i = 0; i < c.size(); ++i) {
+        const double ph = double(c[i]) / double(f.n);
+        f.tv += std::fabs(ph - p[i]);
+        if (p[i] > 0.0) {
+            ++nz;
+            const double e = double(f.n) * p[i];
+            f.chi2 += (double(c[i]) - e) * (double(c[i]) - e) / e;
+            f.tv_bound += std::sqrt(2.0 * p[i] * (1.0 - p[i]) / (kPi * double(f.n)));
+        } else {
+            f.impossible += c[i];
+        }
+    }
+    f.tv *= 0.5;
+    f.tv_bound *= 2.0; // 4 x E[TV] (E[TV] = 0.5 sum sqrt(2 p (1 - p) / (pi N)))
+    f.dof = nz > 0u ? nz - 1u : 0u;
+    if (f.dof > 0u) {
+        const double z = 4.753424; // upper-tail 1e-6 normal quantile
+        const double a = 2.0 / (9.0 * double(f.dof));
+        f.crit = double(f.dof) * std::pow(1.0 - a + z * std::sqrt(a), 3.0);
+    }
+    return f;
+}
+
+bool fit_ok(const Fit& f) {
+    return f.n > 0 && f.impossible == 0 && (f.dof == 0u || f.chi2 < f.crit) && f.tv <= f.tv_bound + 1e-12;
+}
+
+std::vector<double> softmax_host(const std::vector<float>& z) {
+    float m = -kInf;
+    for (const float v : z) {
+        m = std::max(m, v);
+    }
+    std::vector<double> p(z.size());
+    double              s = 0.0;
+    for (size_t i = 0; i < z.size(); ++i) {
+        p[i] = std::exp(double(z[i]) - double(m));
+        s += p[i];
+    }
+    for (double& v : p) {
+        v /= s;
+    }
+    return p;
+}
+
+struct Dist {
+    uint32_t           V  = 0;
+    float              T  = 1.0f;
+    uint32_t           zp = 0; // p_0(zp) == 0 (logit -inf), q(zp) > 0
+    uint32_t           zq = 0; // q(zq) == 0, p_0(zq) > 0
+    std::vector<float> l0, l1, q;
+    std::vector<double> qn, qcdf;
+};
+
+Dist make_dist() {
+    Dist d;
+    d.V  = 6u + g_rng.below(11u);
+    d.T  = 0.6f + 0.8f * float(g_rng.unit());
+    d.l0 = rf32(d.V, -2.0f, 2.0f);
+    d.l1 = rf32(d.V, -2.0f, 2.0f);
+    d.zp = g_rng.below(d.V);
+    d.zq = (d.zp + 1u + g_rng.below(d.V - 1u)) % d.V;
+    d.l0[d.zp] = -kInf;
+    std::vector<double> w(d.V);
+    double              s = 0.0;
+    for (uint32_t i = 0; i < d.V; ++i) {
+        w[i] = (i == d.zq) ? 0.0 : 0.05 + g_rng.unit();
+        s += w[i];
+    }
+    d.q.resize(d.V);
+    double qs = 0.0;
+    for (uint32_t i = 0; i < d.V; ++i) {
+        d.q[i] = float(w[i] / s);
+        qs += double(d.q[i]);
+    }
+    d.qn.resize(d.V);
+    d.qcdf.resize(d.V);
+    double c = 0.0;
+    for (uint32_t i = 0; i < d.V; ++i) {
+        d.qn[i] = double(d.q[i]) / qs; // the exact distribution the host draws drafts from
+        c += d.qn[i];
+        d.qcdf[i] = c;
+    }
+    d.qcdf[d.V - 1u] = 2.0; // guard against rounding of the last cdf entry
+    return d;
+}
+
+int32_t draw(const Dist& d) {
+    const double u = g_rng.unit();
+    for (uint32_t i = 0; i < d.V; ++i) {
+        if (u < d.qcdf[i]) {
+            return int32_t(i);
+        }
+    }
+    return int32_t(d.V - 1u);
+}
+
+void report_mode_b(const char* who, const Dist& d, const std::vector<double>& p0, const std::vector<double>& p1,
+                   const std::vector<uint64_t>& first, const std::vector<uint64_t>& bonus, uint64_t trials,
+                   uint64_t accepted, size_t malformed) {
+    double alpha = 0.0;
+    for (uint32_t i = 0; i < d.V; ++i) {
+        alpha += std::min(p0[i], d.qn[i]);
+    }
+    const Fit    ff = fit(first, p0);
+    const Fit    fb = fit(bonus, p1);
+    const double sd = std::sqrt(double(trials) * alpha * (1.0 - alpha));
+    check(malformed == 0, "%s: %" PRIu64 " trials well-formed (count 1..2, ids in range, -1 tail) (%zu bad)", who,
+          trials, malformed);
+    check(fit_ok(ff),
+          "%s: first emitted token ~ p_0 (zero bias, V = %u, T = %.3f): chi2 %.2f < %.2f (dof %u), TV %.5f <= %.5f, "
+          "p = 0 token emitted %" PRIu64 "x",
+          who, d.V, double(d.T), ff.chi2, ff.crit, ff.dof, ff.tv, ff.tv_bound, ff.impossible);
+    check(std::fabs(double(accepted) - double(trials) * alpha) < 6.0 * sd + 1.0,
+          "%s: acceptance %.5f == sum min(p, q) = %.5f (+- 6 sd)", who, double(accepted) / double(trials), alpha);
+    check(fit_ok(fb), "%s: bonus after full acceptance ~ p_1: chi2 %.2f < %.2f (dof %u), TV %.5f <= %.5f (n = %" PRIu64
+                      ")", who, fb.chi2, fb.crit, fb.dof, fb.tv, fb.tv_bound, fb.n);
+}
+
+void prop_mode_b_qw4(const Dist& d) {
+    const uint32_t V = d.V, NS = 4096u, L = 16u;
+    const float    it = 1.0f / d.T; // the dispatcher's inv_temp
+    std::vector<float> z0(V), z1(V);
+    for (uint32_t i = 0; i < V; ++i) {
+        z0[i] = d.l0[i] * it;
+        z1[i] = d.l1[i] * it;
+    }
+    const std::vector<double> p0 = softmax_host(z0), p1 = softmax_host(z1);
+    std::vector<float>        lg(size_t(NS) * 2u * V), qv(size_t(NS) * V);
+    for (uint32_t b = 0; b < NS; ++b) {
+        std::memcpy(lg.data() + size_t(b) * 2u * V, d.l0.data(), V * 4u);
+        std::memcpy(lg.data() + size_t(b) * 2u * V + V, d.l1.data(), V * 4u);
+        std::memcpy(qv.data() + size_t(b) * V, d.q.data(), V * 4u);
+    }
+    const Buf             bl = buf_from(lg), bq = buf_from(qv);
+    const Buf             bd = make_buf(uint64_t(NS) * 4u), bt = make_buf(uint64_t(NS) * 8u), bc = make_buf(uint64_t(NS) * 4u);
+    std::vector<uint64_t> first(V, 0), bonus(V, 0);
+    uint64_t              accepted = 0;
+    size_t                malformed = 0;
+    for (uint32_t l = 0; l < L; ++l) {
+        for (uint32_t b = 0; b < NS; ++b) {
+            bd.as<int32_t>()[b] = draw(d);
+        }
+        std::memset(bt.h(), kSentinel, size_t(bt.bytes()));
+        std::memset(bc.h(), kSentinel, size_t(bc.bytes()));
+        const uint64_t seed = g_rng.next(); // the accept counter has no token id: a fresh key per launch
+        const uint32_t pos0 = g_rng.u32() >> 8;
+        if (!run_ok("spec_verify_mode_b", [&](CudaStream& cs) {
+                ModeBArgs a{};
+                a.logits      = bl.view();
+                a.q_probs     = bq.view();
+                a.drafts      = bd.view();
+                a.tokens      = bt.view();
+                a.count       = bc.view();
+                a.rows        = 2;
+                a.vocab       = V;
+                a.seed        = seed;
+                a.pos0        = pos0;
+                a.temperature = d.T;
+                a.n_seq       = NS;
+                return K().spec_verify_mode_b(cs, a);
+            })) {
+            return;
+        }
+        for (uint32_t b = 0; b < NS; ++b) {
+            const int32_t  t0 = bt.as<int32_t>()[2u * b], t1 = bt.as<int32_t>()[2u * b + 1u];
+            const uint32_t c  = bc.as<uint32_t>()[b];
+            if (t0 < 0 || t0 >= int32_t(V) || (c != 1u && c != 2u) || (c == 1u && t1 != -1) ||
+                (c == 2u && (t1 < 0 || t1 >= int32_t(V) || t0 != bd.as<int32_t>()[b]))) {
+                ++malformed;
+                continue;
+            }
+            ++first[uint32_t(t0)];
+            if (c == 2u) {
+                ++accepted;
+                ++bonus[uint32_t(t1)];
+            }
+        }
+    }
+    report_mode_b("qw4_spec_verify_mode_b", d, p0, p1, first, bonus, uint64_t(NS) * L, accepted, malformed);
+}
+
+void prop_mode_b_common(const Dist& d) {
+    const uint32_t V = d.V, TN = 16384u, CH = 4096u;
+    std::vector<float> z0(V), z1(V);
+    for (uint32_t i = 0; i < V; ++i) {
+        z0[i] = d.l0[i] / d.T; // st sampler: z = softcap(l) / T (IEEE division)
+        z1[i] = d.l1[i] / d.T;
+    }
+    const std::vector<double> p0 = softmax_host(z0), p1 = softmax_host(z1);
+    std::vector<float>        lg(2u * size_t(V));
+    std::memcpy(lg.data(), d.l0.data(), V * 4u);
+    std::memcpy(lg.data() + V, d.l1.data(), V * 4u);
+    const Buf             bl = buf_from(lg), bq = buf_from(d.q), bo = make_buf(uint64_t(TN) * 8u);
+    std::vector<int32_t>  drafts(TN);
+    std::vector<uint64_t> first(V, 0), bonus(V, 0);
+    uint64_t              accepted = 0;
+    size_t                malformed = 0;
+    for (uint32_t c0 = 0; c0 < TN; c0 += CH) {
+        const uint64_t seed = g_rng.next();
+        for (uint32_t b = c0; b < c0 + CH; ++b) {
+            drafts[b]                     = draw(d);
+            bo.as<int32_t>()[2u * b]      = drafts[b]; // drafts are carried IN through out_tokens
+            bo.as<int32_t>()[2u * b + 1u] = 0x5A5A5A5A;
+        }
+        if (!run_ok("st_dispatch_sample_mode_b", [&](CudaStream& cs) {
+                for (uint32_t b = c0; b < c0 + CH; ++b) {
+                    SamplerDispatchParams p{};
+                    p.logits_f32      = bl.view();
+                    p.draft_probs_f32 = bq.view();
+                    p.out_tokens_i32  = bo.at(uint64_t(b) * 8u, 8u);
+                    p.rows            = 2;
+                    p.vocab_real      = V;
+                    p.vocab_stride    = V;
+                    p.temperature     = d.T;
+                    p.philox_seed     = seed;
+                    p.philox_offset   = b; // distinct Philox stream per trial
+                    PROP_TRY(stator::st_dispatch_sample_mode_b(cs, p));
+                }
+                return Status::Ok();
+            })) {
+            return;
+        }
+    }
+    for (uint32_t b = 0; b < TN; ++b) {
+        const int32_t t0 = bo.as<int32_t>()[2u * b], t1 = bo.as<int32_t>()[2u * b + 1u];
+        if (t0 < 0 || t0 >= int32_t(V) || (t1 != -1 && (t1 < 0 || t1 >= int32_t(V) || t0 != drafts[b]))) {
+            ++malformed;
+            continue;
+        }
+        ++first[uint32_t(t0)];
+        if (t1 != -1) {
+            ++accepted;
+            ++bonus[uint32_t(t1)];
+        }
+    }
+    report_mode_b("st_dispatch_sample_mode_b", d, p0, p1, first, bonus, TN, accepted, malformed);
+}
+
+void prop_mode_b_qeqp() {
+    section("Mode B q == p (all-zero logits, V = 64 = 2^6, R = 8): every draft accepted, bonus in range");
+    const uint32_t V = 64u, RQ = kR, KQ = RQ - 1u; // (not `K`: that would shadow the K() accessor)
+    {
+        const uint32_t       NS = 512u;
+        std::vector<int32_t> dr(size_t(NS) * KQ);
+        for (int32_t& t : dr) {
+            t = int32_t(g_rng.below(V));
+        }
+        const Buf      bl    = buf_from(std::vector<float>(size_t(NS) * RQ * V, 0.0f));
+        const Buf      bq    = buf_from(std::vector<float>(size_t(NS) * KQ * V, 1.0f / float(V)));
+        const Buf      bd    = buf_from(dr);
+        const Buf      bt    = make_buf(uint64_t(NS) * RQ * 4u), bc = make_buf(uint64_t(NS) * 4u);
+        const uint64_t qseed = g_rng.next();
+        const uint32_t qpos0 = g_rng.below(1u << 20);
+        if (run_ok("spec_verify_mode_b", [&](CudaStream& cs) {
+                ModeBArgs a{};
+                a.logits      = bl.view();
+                a.q_probs     = bq.view();
+                a.drafts      = bd.view();
+                a.tokens      = bt.view();
+                a.count       = bc.view();
+                a.rows        = RQ;
+                a.vocab       = V;
+                a.seed        = qseed;
+                a.pos0        = qpos0;
+                a.temperature = 1.0f;
+                a.n_seq       = NS;
+                return K().spec_verify_mode_b(cs, a);
+            })) {
+            size_t bad = 0;
+            for (uint32_t b = 0; b < NS; ++b) {
+                const int32_t* t = bt.as<int32_t>() + size_t(b) * RQ;
+                bool           ok = bc.as<uint32_t>()[b] == RQ && t[KQ] >= 0 && t[KQ] < int32_t(V);
+                for (uint32_t r = 0; r < KQ; ++r) {
+                    ok = ok && t[r] == dr[size_t(b) * KQ + r];
+                }
+                bad += !ok;
+            }
+            check(bad == 0, "qw4_spec_verify_mode_b: %u sequences x 7 drafts all accepted (acceptance 1.0) (%zu bad)",
+                  NS, bad);
+        }
+    }
+    {
+        const uint32_t       TN = 256u;
+        std::vector<int32_t> dr(size_t(TN) * KQ);
+        for (int32_t& t : dr) {
+            t = int32_t(g_rng.below(V));
+        }
+        const Buf bl = buf_from(std::vector<float>(size_t(RQ) * V, 0.0f));
+        const Buf bq = buf_from(std::vector<float>(size_t(KQ) * V, 1.0f / float(V)));
+        const Buf bo = make_buf(uint64_t(TN) * RQ * 4u);
+        for (uint32_t b = 0; b < TN; ++b) {
+            for (uint32_t r = 0; r < RQ; ++r) {
+                bo.as<int32_t>()[size_t(b) * RQ + r] = r < KQ ? dr[size_t(b) * KQ + r] : 0x5A5A5A5A;
+            }
+        }
+        const uint64_t seed = g_rng.next();
+        if (run_ok("st_dispatch_sample_mode_b", [&](CudaStream& cs) {
+                for (uint32_t b = 0; b < TN; ++b) {
+                    SamplerDispatchParams p{};
+                    p.logits_f32      = bl.view();
+                    p.draft_probs_f32 = bq.view();
+                    p.out_tokens_i32  = bo.at(uint64_t(b) * RQ * 4u, uint64_t(RQ) * 4u);
+                    p.rows            = RQ;
+                    p.vocab_real      = V;
+                    p.vocab_stride    = V;
+                    p.temperature     = 1.0f;
+                    p.philox_seed     = seed;
+                    p.philox_offset   = b;
+                    PROP_TRY(stator::st_dispatch_sample_mode_b(cs, p));
+                }
+                return Status::Ok();
+            })) {
+            size_t bad = 0;
+            for (uint32_t b = 0; b < TN; ++b) {
+                const int32_t* t  = bo.as<int32_t>() + size_t(b) * RQ;
+                bool           ok = t[KQ] >= 0 && t[KQ] < int32_t(V);
+                for (uint32_t r = 0; r < KQ; ++r) {
+                    ok = ok && t[r] == dr[size_t(b) * KQ + r];
+                }
+                bad += !ok;
+            }
+            check(bad == 0, "st_dispatch_sample_mode_b: %u trials x 7 drafts all accepted (acceptance 1.0) (%zu bad)",
+                  TN, bad);
+        }
+    }
+}
+
+// ---- Regression: a zero-probability draft (logit -inf / NaN) with q(d) in {0, -1, NaN} is ALWAYS rejected ----
+// One verify step of R rows: drafts at rows r < j are certainly accepted (logit 20 => p ~ 1 >> q = 0.01); the draft at
+// row j is a p = 0 token whose draft probability is 0, -1 or NaN (sanitised to 0, so the pre-fix rule `p >= q` would
+// have accepted it). Up to 2 further p = 0 tokens (some carrying positive q mass) sit in row j. Expected: rows < j
+// emit their drafts, row j emits a token with a finite logit (p_j > 0), and every later slot is -1.
+struct ZeroPCase {
+    uint32_t             V = 0, R = 0, j = 0;
+    std::vector<float>   logits; // [R, V]
+    std::vector<float>   q;      // [R - 1, V]
+    std::vector<int32_t> drafts; // [R - 1]
+};
+
+float zero_p_logit() {
+    return g_rng.below(2u) == 0u ? -kInf : std::numeric_limits<float>::quiet_NaN();
+}
+
+ZeroPCase make_zero_p_case(uint32_t V, uint32_t R) {
+    ZeroPCase c;
+    c.V      = V;
+    c.R      = R;
+    c.j      = g_rng.below(R - 1u);
+    c.logits = rf32(size_t(R) * V, -2.0f, 2.0f);
+    c.q.assign(size_t(R - 1u) * V, 0.0f);
+    c.drafts.assign(R - 1u, 0);
+    for (uint32_t r = 0; r + 1u < R; ++r) {
+        float*         l = c.logits.data() + size_t(r) * V;
+        float*         q = c.q.data() + size_t(r) * V;
+        const uint32_t d = g_rng.below(V);
+        for (uint32_t i = 0; i < V; ++i) {
+            q[i] = float(0.05 + g_rng.unit()) / float(V); // positive, sum < 1
+        }
+        c.drafts[r] = int32_t(d);
+        if (r < c.j) {
+            l[d] = 20.0f; // p(d) ~ 1 >= q(d) = 0.01: accepted with certainty
+            q[d] = 0.01f;
+        } else if (r == c.j) {
+            const uint32_t extra = g_rng.below(3u);
+            for (uint32_t e = 0; e < extra; ++e) {
+                const uint32_t z = g_rng.below(V);
+                if (z != d) {
+                    l[z] = zero_p_logit();
+                    q[z] = g_rng.below(2u) == 0u ? 0.0f : 0.2f; // p = 0 tokens with and without draft mass
+                }
+            }
+            l[d]             = zero_p_logit();
+            const uint32_t k = g_rng.below(3u);
+            q[d] = k == 0u ? 0.0f : (k == 1u ? -1.0f : std::numeric_limits<float>::quiet_NaN());
+        }
+    }
+    return c;
+}
+
+bool zero_p_ok(const ZeroPCase& c, const int32_t* t) {
+    for (uint32_t r = 0; r < c.j; ++r) {
+        if (t[r] != c.drafts[r]) {
+            return false;
+        }
+    }
+    const int32_t x = t[c.j];
+    if (x < 0 || x >= int32_t(c.V)) {
+        return false;
+    }
+    const float lx = c.logits[size_t(c.j) * c.V + uint32_t(x)];
+    if (std::isnan(lx) || lx == -kInf) {
+        return false; // emitted a p = 0 token (the rejected draft or another zero-probability id)
+    }
+    for (uint32_t r = c.j + 1u; r < c.R; ++r) {
+        if (t[r] != -1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void prop_mode_b_zero_p() {
+    section("Mode B regression: p_0(d) = 0 draft (logit -inf / NaN) with q(d) in {0, -1, NaN} is always rejected");
+    // qw4_spec_verify_mode_b: 4 launches x 1024 sequences, each its own random case.
+    {
+        const uint32_t NS = 1024u, L = 4u;
+        size_t         bad = 0, total = 0;
+        for (uint32_t l = 0; l < L; ++l) {
+            const uint32_t         V = 8u + g_rng.below(57u), R = 2u + g_rng.below(kR - 1u);
+            std::vector<ZeroPCase> cs(NS);
+            std::vector<float>     lg(size_t(NS) * R * V), qv(size_t(NS) * (R - 1u) * V);
+            std::vector<int32_t>   dr(size_t(NS) * (R - 1u));
+            for (uint32_t b = 0; b < NS; ++b) {
+                cs[b] = make_zero_p_case(V, R);
+                std::copy(cs[b].logits.begin(), cs[b].logits.end(), lg.begin() + std::ptrdiff_t(size_t(b) * R * V));
+                std::copy(cs[b].q.begin(), cs[b].q.end(), qv.begin() + std::ptrdiff_t(size_t(b) * (R - 1u) * V));
+                std::copy(cs[b].drafts.begin(), cs[b].drafts.end(), dr.begin() + std::ptrdiff_t(size_t(b) * (R - 1u)));
+            }
+            const Buf      bl = buf_from(lg), bq = buf_from(qv), bd = buf_from(dr);
+            const Buf      bt = make_buf(uint64_t(NS) * R * 4u), bc = make_buf(uint64_t(NS) * 4u);
+            const uint64_t seed = g_rng.next();
+            const uint32_t pos0 = g_rng.below(1u << 20);
+            const float    temp = 0.5f + float(g_rng.unit());
+            std::memset(bt.h(), kSentinel, size_t(bt.bytes()));
+            std::memset(bc.h(), kSentinel, size_t(bc.bytes()));
+            if (!run_ok("spec_verify_mode_b", [&](CudaStream& cs_) {
+                    ModeBArgs a{};
+                    a.logits      = bl.view();
+                    a.q_probs     = bq.view();
+                    a.drafts      = bd.view();
+                    a.tokens      = bt.view();
+                    a.count       = bc.view();
+                    a.rows        = R;
+                    a.vocab       = V;
+                    a.seed        = seed;
+                    a.pos0        = pos0;
+                    a.temperature = temp;
+                    a.n_seq       = NS;
+                    return K().spec_verify_mode_b(cs_, a);
+                })) {
+                return;
+            }
+            for (uint32_t b = 0; b < NS; ++b) {
+                const bool ok = bc.as<uint32_t>()[b] == cs[b].j + 1u &&
+                                zero_p_ok(cs[b], bt.as<int32_t>() + size_t(b) * R);
+                bad += !ok;
+                ++total;
+            }
+        }
+        check(bad == 0, "qw4_spec_verify_mode_b: %zu random sequences (V 8..64, R 2..8, rejection at a random row): "
+                        "earlier drafts accepted, p = 0 draft rejected, resample has p > 0, -1 tail (%zu bad)",
+              total, bad);
+    }
+    // st_dispatch_sample_mode_b: 32 random cases x 64 trials (distinct Philox offsets), drafts carried IN.
+    {
+        const uint32_t NC = 32u, TPC = 64u;
+        size_t         bad = 0, total = 0;
+        for (uint32_t ci = 0; ci < NC; ++ci) {
+            const uint32_t  V = 8u + g_rng.below(57u), R = 2u + g_rng.below(kR - 1u);
+            const ZeroPCase c  = make_zero_p_case(V, R);
+            const Buf       bl = buf_from(c.logits), bq = buf_from(c.q);
+            const Buf       bo = make_buf(uint64_t(TPC) * R * 4u);
+            for (uint32_t t = 0; t < TPC; ++t) {
+                for (uint32_t r = 0; r < R; ++r) {
+                    bo.as<int32_t>()[size_t(t) * R + r] = r + 1u < R ? c.drafts[r] : 0x5A5A5A5A;
+                }
+            }
+            const uint64_t seed = g_rng.next();
+            const float    temp = 0.5f + float(g_rng.unit());
+            if (!run_ok("st_dispatch_sample_mode_b", [&](CudaStream& cs_) {
+                    for (uint32_t t = 0; t < TPC; ++t) {
+                        SamplerDispatchParams p{};
+                        p.logits_f32      = bl.view();
+                        p.draft_probs_f32 = bq.view();
+                        p.out_tokens_i32  = bo.at(uint64_t(t) * R * 4u, uint64_t(R) * 4u);
+                        p.rows            = R;
+                        p.vocab_real      = V;
+                        p.vocab_stride    = V;
+                        p.temperature     = temp;
+                        p.philox_seed     = seed;
+                        p.philox_offset   = ci * TPC + t;
+                        PROP_TRY(stator::st_dispatch_sample_mode_b(cs_, p));
+                    }
+                    return Status::Ok();
+                })) {
+                return;
+            }
+            for (uint32_t t = 0; t < TPC; ++t) {
+                bad += !zero_p_ok(c, bo.as<int32_t>() + size_t(t) * R);
+                ++total;
+            }
+        }
+        check(bad == 0, "st_dispatch_sample_mode_b: %zu trials over %u random cases: earlier drafts accepted, p = 0 "
+                        "draft rejected, resample has p > 0, -1 tail (%zu bad)",
+              total, NC, bad);
+    }
+}
+
+void prop_mode_b() {
+    prop_mode_b_zero_p();
+    const Dist d = make_dist();
+    section("Mode B zero bias: qw4_spec_verify_mode_b (65536 trials) and st_dispatch_sample_mode_b (16384 trials)");
+    std::printf("  dist: V = %u, T = %.4f, p_0(%u) = 0 with q > 0, q(%u) = 0 with p_0 > 0\n", d.V, double(d.T), d.zp,
+                d.zq);
+    prop_mode_b_qw4(d);
+    prop_mode_b_common(d);
+    prop_mode_b_qeqp();
+}
+
+bool parse_u64(const char* s, uint64_t* out) {
+    char*                    end = nullptr;
+    const unsigned long long v   = std::strtoull(s, &end, 0);
+    if (end == s || *end != '\0') {
+        return false;
+    }
+    *out = uint64_t(v);
+    return true;
+}
+
+} // namespace
+
+// =================================================================================================================
+// main
+// =================================================================================================================
+int main(int argc, char** argv) {
+    uint64_t seed = kDefaultSeed;
+    if (const char* env = std::getenv("STATOR_PROP_SEED")) {
+        if (!parse_u64(env, &seed)) {
+            std::fprintf(stderr, "STATOR_PROP_SEED: not an unsigned integer: '%s'\n", env);
+            return 2;
+        }
+    }
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--seed" && i + 1 < argc) {
+            if (!parse_u64(argv[++i], &seed)) {
+                std::fprintf(stderr, "--seed: not an unsigned integer: '%s'\n", argv[i]);
+                return 2;
+            }
+        } else if (a.rfind("--seed=", 0) == 0) {
+            if (!parse_u64(a.c_str() + 7, &seed)) {
+                std::fprintf(stderr, "--seed: not an unsigned integer: '%s'\n", a.c_str() + 7);
+                return 2;
+            }
+        } else if (a != "--gpu") {
+            std::fprintf(stderr, "usage: %s [--seed <u64>]   (or STATOR_PROP_SEED=<u64>)\n", argv[0]);
+            return 2;
+        }
+    }
+    g_seed  = seed;
+    g_rng.s = seed;
+    std::printf("=== stator Qwen4 kernel property suite (tests/property/prop_qwen4_kernels) ===\n");
+    std::printf("seed = 0x%016" PRIx64 "  (reproduce: --seed 0x%016" PRIx64 " or STATOR_PROP_SEED)\n", seed, seed);
+
+    // 1. Pure-CPU checks.
+    cpu_philox_kat();
+    cpu_u01();
+    cpu_e4m3_bf16_ref();
+    cpu_ple_ids();
+
+    // 2. Device probe: no device -> 77 unless a CPU check failed.
+    int               n_dev = 0;
+    const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
+    if (pe != cudaSuccess || n_dev == 0) {
+        std::printf("\nSKIP: no CUDA device (%s, %d devices) -- GPU properties not run\n",
+                    pe != cudaSuccess ? cudaGetErrorString(pe) : "cudaSuccess", n_dev);
+        (void)cudaGetLastError();
+        print_summary();
+        return g_failures != 0 ? 1 : 77;
+    }
+    Gpu gpu;
+    g_gpu     = &gpu;
+    Status st = CudaDevice::create(&gpu.dev, 0);
+    if (!st.ok() || gpu.dev == nullptr) {
+        std::printf("\nSKIP: CudaDevice::create failed (%s) -- GPU properties not run\n", st.message.c_str());
+        (void)cudaGetLastError();
+        g_gpu = nullptr;
+        print_summary();
+        return g_failures != 0 ? 1 : 77;
+    }
+    st = CudaStream::create(*gpu.dev, &gpu.stream);
+    if (st.ok()) {
+        st = gpu.k.init(*gpu.dev);
+    }
+    if (!st.ok()) {
+        check(false, "GPU setup (CudaStream::create / Qwen4Kernels::init): %s", st.message.c_str());
+        gpu.stream.reset();
+        g_gpu = nullptr;
+        print_summary();
+        return 1;
+    }
+    const stator::DeviceCapabilities& caps = gpu.dev->caps();
+    std::printf("Device: %s (sm_%d%d)\n", caps.name.c_str(), caps.sm_major, caps.sm_minor);
+
+    // 3. GPU properties.
+    prop_philox_fill();
+    prop_e4m3_exhaustive();
+    prop_fp8b128();
+    prop_bf16_gemv();
+    prop_moe_layer();
+    prop_norms();
+    prop_hc();
+    prop_rope();
+    prop_gdn();
+    prop_qsa();
+    prop_attn();
+    prop_ple();
+    prop_sampling_exact();
+    prop_mode_b();
+
+    print_summary();
+    std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");
+    gpu.stream.reset();
+    gpu.dev.reset();
+    g_gpu = nullptr;
+    return g_failures == 0 ? 0 : 1;
+}

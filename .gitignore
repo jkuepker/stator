@@ -16,6 +16,7 @@ compile_commands.json
 *.stator
 *.dynamo
 *.safetensors
+!tools/eval/golden/**/*.safetensors
 *.bin
 *.pt
 *.pth

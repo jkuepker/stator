@@ -1,0 +1,409 @@
+// src/models/qwen4/qwen4_weights.cpp — Qwen4 weight resolution (device BufferViews), expert stacking, MTP module,
+// PLE table binding + CPU gather, and the unwired-overlap audit. See qwen4_weights.hpp for the residency model.
+
+#include "qwen4_weights.hpp"
+
+#include "qwen4_constants.hpp"
+#include "qwen4_tensor_names.hpp"
+
+#include "format/bundle_mmap.hpp" // stator::BundleMmap / TensorEntry / BundleLoadOptions (src/format, format lane)
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace stator::qwen4 {
+
+namespace {
+
+Status werr(const std::string& msg) { return Status::Err(ErrorCode::FormatError, "qwen4 weights: " + msg); }
+
+#define QW4W_TRY(expr)                    \
+    do {                                  \
+        Status _st = (expr);              \
+        if (!_st.ok()) return _st;        \
+    } while (0)
+
+constexpr uint64_t kPage = kPageAlign;
+
+uint64_t align_up(uint64_t v, uint64_t a) noexcept { return ((v + a - 1u) / a) * a; }
+
+// ---- the ONLY places that touch BundleMmap's unwired accessors (isolates the format-lane naming) -------------------
+const uint8_t* bundle_unwired_ptr(const BundleMmap& b) noexcept { return static_cast<const uint8_t*>(b.unwired_host_ptr()); }
+uint64_t       bundle_unwired_len(const BundleMmap& b) noexcept { return b.unwired_mapped_bytes(); }
+
+} // namespace
+
+// =============================================================================================================
+// CPU PLE helpers
+// =============================================================================================================
+uint16_t f32_to_bf16_rne(float f) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+float e4m3_to_f32(uint8_t b) noexcept {
+    const uint32_t s = b >> 7, e = (b >> 3) & 0xFu, m = b & 7u;
+    if (e == 0xFu && m == 7u) return std::numeric_limits<float>::quiet_NaN();
+    const float v = (e == 0) ? std::ldexp(float(m) / 8.0f, -6) : std::ldexp(1.0f + float(m) / 8.0f, int(e) - 7);
+    return s ? -v : v;
+}
+
+void ple_ngram_row_ids_cpu(const int32_t* ids, uint32_t rows, const int32_t ctx[2], int32_t eos,
+                           const PleHashConsts35b& hc, uint32_t* out) {
+    auto hist = [&](int64_t t) -> int32_t { return t == 0 ? ctx[0] : (t == 1 ? ctx[1] : ids[t - 2]); };
+    for (uint32_t r = 0; r < rows; ++r) {
+        const int64_t t = int64_t(r) + 2;
+        const int32_t s0 = hist(t);
+        const int32_t s1 = hist(t - 1);
+        const int32_t s2 = (s1 == eos) ? eos : hist(t - 2);
+        const uint64_t m2 = (uint64_t(uint32_t(s0)) * hc.mult[0]) ^ (uint64_t(uint32_t(s1)) * hc.mult[1]);
+        const uint64_t m3 = m2 ^ (uint64_t(uint32_t(s2)) * hc.mult[2]);
+        for (uint32_t h = 0; h < kPleHeads; ++h) {
+            const uint64_t mixed = h < 8 ? m2 : m3;
+            out[size_t(r) * kPleHeads + h] = uint32_t(mixed % hc.prime[h]) + hc.off[h];
+        }
+    }
+}
+
+Status ple_gather_rows_cpu(const PleWeights& p, const int32_t* ids, uint32_t rows, const int32_t ctx[2], int32_t eos,
+                           uint32_t* row_scratch, uint16_t* out_bf16) {
+    if (!p.present || p.table == nullptr) return werr("PLE gather: no table bound");
+    static const std::vector<float> lut = [] {
+        std::vector<float> t(256);
+        for (uint32_t b = 0; b < 256; ++b) t[b] = e4m3_to_f32(static_cast<uint8_t>(b));
+        return t;
+    }();
+    ple_ngram_row_ids_cpu(ids, rows, ctx, eos, p.consts, row_scratch);
+    const uint32_t hd = p.head_dim, nh = p.num_heads, Pd = p.embed_dim;
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t h = 0; h < nh; ++h) {
+            const uint32_t row = row_scratch[size_t(r) * kPleHeads + h];
+            if (row >= p.table_rows) return Status::Err(ErrorCode::FormatError, "qwen4 PLE row id out of range");
+            const uint8_t* src = p.table + uint64_t(row) * hd;
+            uint16_t* dst = out_bf16 + size_t(r) * Pd + size_t(h) * hd;
+            for (uint32_t d = 0; d < hd; ++d) dst[d] = f32_to_bf16_rne(lut[src[d]] * p.scale);
+        }
+    }
+    return Status::Ok();
+}
+
+// =============================================================================================================
+// Qwen4Weights
+// =============================================================================================================
+struct Qwen4Weights::Impl {
+    std::unique_ptr<BundleMmap> bundle;
+    std::vector<CudaBuffer>     restacked;   // per-layer expert buffers that could not alias the slab
+    std::vector<std::pair<uintptr_t, uint64_t>> tracked; // [lo, len) ranges (host + device) of engine buffers
+    uint32_t zero_copy_layers = 0;
+    uint64_t wired_bytes = 0;
+    Hash256  model_fp{};
+    CudaDevice*  device = nullptr;
+    CudaStream*  stream = nullptr;
+
+    void track(const BufferView& v) {
+        if (v.size == 0) return;
+        if (v.host_ptr != nullptr) tracked.emplace_back(reinterpret_cast<uintptr_t>(v.host_ptr), v.size);
+        if (v.dev_addr != 0) tracked.emplace_back(static_cast<uintptr_t>(v.dev_addr), v.size);
+    }
+
+    Status view(const std::string& name, uint64_t expect_bytes, DType dtype, BufferView* out) {
+        const TensorEntry* e = bundle->find_tensor(name);
+        if (e == nullptr) return werr("missing tensor " + name);
+        if (e->unwired) return werr(name + ": unexpectedly in the unwired slab");
+        if (e->desc.dtype != static_cast<uint16_t>(dtype)) return werr(name + ": unexpected dtype");
+        if (expect_bytes != 0 && e->desc.byte_length != expect_bytes) {
+            return werr(name + ": byte length " + std::to_string(e->desc.byte_length) + " != expected " +
+                        std::to_string(expect_bytes));
+        }
+        if (!e->data.valid()) return werr(name + ": no device view (wired slab not resident)");
+        if ((e->data.dev_addr % kTensorAlign) != 0) return werr(name + ": device address not 128 B aligned");
+        *out = e->data;
+        wired_bytes += e->desc.byte_length;
+        return Status::Ok();
+    }
+
+    Status bf16(const std::string& name, uint64_t elems, BufferView* out) {
+        return view(name, elems * 2u, DType::BF16, out);
+    }
+
+    Status hc(const std::string& prefix, const Qwen4Config& c, bool inject, HcWeights* out) {
+        const uint64_t W = c.hc_width();
+        QW4W_TRY(bf16(prefix + names::kHcNorm, W, &out->norm));
+        QW4W_TRY(bf16(prefix + names::kHcDown, uint64_t(c.hc_lowrank) * W, &out->down));
+        QW4W_TRY(bf16(prefix + names::kHcUp, W * c.hc_lowrank, &out->up));
+        if (inject) QW4W_TRY(bf16(prefix + names::kHcInject, uint64_t(c.hc_count) * W, &out->inject));
+        return Status::Ok();
+    }
+
+    // Stack the routed experts of one layer (`mp` = "<layer>.mlp.") into [E, ...] views.
+    Status stack_experts(const std::string& mp, const Qwen4Config& c, ExpertStack* ew) {
+        const uint64_t E = c.num_experts, Iff = c.moe_inter, D = c.hidden;
+        const uint64_t eg = Iff * D;                         // bytes of one expert gate/up/down (E4M3)
+        const uint64_t es = (Iff / 128u) * (D / 128u) * 4u;  // bytes of one expert scale block (F32)
+        struct Proj { const char* name; uint64_t n, k; };
+        const Proj projs[3] = {{"gate_proj", Iff, D}, {"up_proj", Iff, D}, {"down_proj", D, Iff}};
+
+        std::vector<const TensorEntry*> te(3 * E, nullptr);
+        bool contiguous = true;
+        for (uint64_t e = 0; e < E; ++e) {
+            for (uint32_t pi = 0; pi < 3; ++pi) {
+                const std::string nm = mp + "experts." + std::to_string(e) + "." + projs[pi].name + ".weight";
+                const TensorEntry* t = bundle->find_tensor(nm);
+                if (t == nullptr) return werr("missing expert tensor " + nm);
+                if (t->desc.quant_kind != static_cast<uint16_t>(QuantKind::FP8_Block128) || t->desc.group_size != 128 ||
+                    t->desc.shape[0] != projs[pi].n || t->desc.shape[1] != projs[pi].k ||
+                    t->desc.byte_length != projs[pi].n * projs[pi].k || t->desc.aux_bytes != es ||
+                    !t->data.valid() || !t->aux.valid()) {
+                    return werr(nm + ": expected FP8_Block128 [" + std::to_string(projs[pi].n) + ", " +
+                                std::to_string(projs[pi].k) + "] with an F32 weight_scale_inv aux in device memory");
+                }
+                te[e * 3 + pi] = t;
+                if (e > 0) {
+                    const TensorEntry* t0 = te[pi];
+                    contiguous = contiguous && t->data.dev_addr == t0->data.dev_addr + e * eg &&
+                                 t->aux.dev_addr == t0->aux.dev_addr + e * es;
+                }
+            }
+        }
+        BufferView* wv[3] = {&ew->w_gate, &ew->w_up, &ew->w_down};
+        BufferView* sv[3] = {&ew->s_gate, &ew->s_up, &ew->s_down};
+        if (contiguous) {
+            for (uint32_t pi = 0; pi < 3; ++pi) {
+                *wv[pi] = te[pi]->data.slice(0, E * eg);
+                *sv[pi] = te[pi]->aux.slice(0, E * es);
+            }
+            ++zero_copy_layers;
+        } else {
+            const uint64_t off_up = align_up(E * eg, kPage), off_down = off_up + align_up(E * eg, kPage);
+            const uint64_t off_sg = off_down + align_up(E * eg, kPage), off_su = off_sg + align_up(E * es, kPage);
+            const uint64_t off_sd = off_su + align_up(E * es, kPage), total = off_sd + align_up(E * es, kPage);
+            const uint64_t woff[3] = {0, off_up, off_down};
+            const uint64_t soff[3] = {off_sg, off_su, off_sd};
+            CudaBuffer eb;
+            QW4W_TRY(device->alloc_device(total, kPage, &eb));
+            for (uint32_t pi = 0; pi < 3; ++pi) {
+                *wv[pi] = eb.view(woff[pi], E * eg);
+                *sv[pi] = eb.view(soff[pi], E * es);
+            }
+            for (uint64_t e = 0; e < E; ++e) {
+                for (uint32_t pi = 0; pi < 3; ++pi) {
+                    const TensorEntry* t = te[e * 3 + pi];
+                    QW4W_TRY(stream->copy_d2d_async(wv[pi]->slice(e * eg, eg), t->data, eg));
+                    QW4W_TRY(stream->copy_d2d_async(sv[pi]->slice(e * es, es), t->aux, es));
+                }
+            }
+            restacked.push_back(std::move(eb));
+        }
+        ew->n_experts = c.num_experts;
+        ew->d_model   = c.hidden;
+        ew->d_ff      = c.moe_inter;
+        wired_bytes += 3u * E * eg + 3u * E * es;
+        return Status::Ok();
+    }
+
+    // One decoder layer under prefix `lp` ("model.language_model.layers.N." or "mtp.layers.0.").
+    Status layer(const std::string& lp, const Qwen4Config& c, bool full, uint32_t sub, LayerWeights* L) {
+        const uint64_t D = c.hidden, E = c.num_experts, Is = c.shared_inter;
+        L->full = full;
+        L->sub  = sub;
+        QW4W_TRY(hc(lp + "attn_hyper_connection.", c, true, &L->attn_hc));
+        QW4W_TRY(hc(lp + "mlp_hyper_connection.", c, true, &L->mlp_hc));
+        if (full) {
+            const std::string p = lp + "self_attn.";
+            const uint64_t hd = c.head_dim, Hq = c.num_heads, Hk = c.num_kv_heads;
+            QW4W_TRY(bf16(p + "q_proj.weight", 2u * Hq * hd * D, &L->attn.q));
+            QW4W_TRY(bf16(p + "k_proj.weight", Hk * hd * D, &L->attn.k));
+            QW4W_TRY(bf16(p + "v_proj.weight", Hk * hd * D, &L->attn.v));
+            QW4W_TRY(bf16(p + "o_proj.weight", D * Hq * hd, &L->attn.o));
+            QW4W_TRY(bf16(p + "q_norm.weight", hd, &L->attn.q_norm));
+            QW4W_TRY(bf16(p + "k_norm.weight", hd, &L->attn.k_norm));
+            QW4W_TRY(bf16(p + "indexer.index_qk_proj.weight", uint64_t(c.idx_heads + 1u) * c.idx_head_dim * D, &L->attn.idx_qk));
+            QW4W_TRY(bf16(p + "indexer.q_layernorm.weight", c.idx_head_dim, &L->attn.idx_q_norm));
+            QW4W_TRY(bf16(p + "indexer.k_layernorm.weight", c.idx_head_dim, &L->attn.idx_k_norm));
+        } else {
+            const std::string p = lp + "linear_attn.";
+            const uint64_t C = c.gdn_conv_dim(), Hv = c.lin_v_heads;
+            QW4W_TRY(bf16(p + "in_proj_qkv.weight", C * D, &L->gdn.qkv));
+            QW4W_TRY(bf16(p + "in_proj_z.weight", Hv * 128u * D, &L->gdn.z));
+            QW4W_TRY(bf16(p + "in_proj_b.weight", Hv * D, &L->gdn.b));
+            QW4W_TRY(bf16(p + "in_proj_a.weight", Hv * D, &L->gdn.a));
+            QW4W_TRY(bf16(p + "conv1d.weight", C * 4u, &L->gdn.conv));
+            QW4W_TRY(bf16(p + "A_log", Hv, &L->gdn.a_log));
+            QW4W_TRY(bf16(p + "dt_bias", Hv, &L->gdn.dt_bias));
+            QW4W_TRY(bf16(p + "norm.weight", 128u, &L->gdn.norm));
+            QW4W_TRY(bf16(p + "out_proj.weight", D * Hv * 128u, &L->gdn.out));
+        }
+        const std::string mp = lp + "mlp.";
+        QW4W_TRY(bf16(mp + "gate.weight", E * D, &L->moe.router));
+        QW4W_TRY(bf16(mp + "shared_expert.gate_proj.weight", Is * D, &L->moe.sh_gate));
+        QW4W_TRY(bf16(mp + "shared_expert.up_proj.weight", Is * D, &L->moe.sh_up));
+        QW4W_TRY(bf16(mp + "shared_expert.down_proj.weight", D * Is, &L->moe.sh_down));
+        QW4W_TRY(bf16(mp + "shared_expert_gate.weight", D, &L->moe.sh_gate_scalar));
+        return stack_experts(mp, c, &L->moe.experts);
+    }
+
+    // Small device tensor -> host (hash buffers etc.), via the host mapping when present, else a stream readback.
+    Status read_small(const BufferView& v, uint64_t bytes, void* dst) {
+        if (bytes > v.size) return werr("small read beyond tensor");
+        if (v.host_ptr != nullptr) {
+            std::memcpy(dst, v.host_ptr, static_cast<size_t>(bytes));
+            return Status::Ok();
+        }
+        QW4W_TRY(stream->copy_d2h_async(dst, v, bytes));
+        return stream->synchronize();
+    }
+};
+
+Qwen4Weights::Qwen4Weights() : impl_(std::make_unique<Impl>()) {}
+Qwen4Weights::~Qwen4Weights() = default;
+
+const void* Qwen4Weights::unwired_base() const noexcept { return impl_->bundle ? bundle_unwired_ptr(*impl_->bundle) : nullptr; }
+uint64_t Qwen4Weights::unwired_bytes() const noexcept { return impl_->bundle ? bundle_unwired_len(*impl_->bundle) : 0; }
+const Hash256& Qwen4Weights::model_fp() const noexcept { return impl_->model_fp; }
+
+void Qwen4Weights::track_buffer(const BufferView& buf) { impl_->track(buf); }
+
+uint64_t Qwen4Weights::unwired_bytes_overlapping_engine_buffers() const noexcept {
+    return audit().unwired_bytes_overlapping_engine_buffers;
+}
+
+ResidencyAudit Qwen4Weights::audit() const noexcept {
+    ResidencyAudit a{};
+    const uintptr_t ub = reinterpret_cast<uintptr_t>(unwired_base());
+    const uint64_t  ul = unwired_bytes();
+    a.unwired_slab_bytes = ul;
+    a.wired_weight_bytes = impl_->wired_bytes;
+    a.restacked_expert_buffers = static_cast<uint32_t>(impl_->restacked.size());
+    a.zero_copy_expert_layers  = impl_->zero_copy_layers;
+    for (const auto& [p, n] : impl_->tracked) {
+        ++a.audited_buffers;
+        if (ub == 0 || ul == 0) continue;
+        const uintptr_t lo = std::max(p, ub);
+        const uintptr_t hi = std::min<uintptr_t>(p + n, ub + ul);
+        if (hi > lo) a.unwired_bytes_overlapping_engine_buffers += hi - lo;
+    }
+    return a;
+}
+
+Status Qwen4Weights::load(CudaDevice& device, CudaStream& stream, const std::string& bundle_path, const Qwen4Config& c,
+                          const WeightLoadOptions& opts, std::unique_ptr<Qwen4Weights>* out) {
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "Qwen4Weights::load: null out");
+    std::unique_ptr<Qwen4Weights> w(new Qwen4Weights());
+    Impl& I = *w->impl_;
+    I.device = &device;
+    I.stream = &stream;
+
+    BundleLoadOptions bo{};
+    bo.verify_xxh64_checksums = opts.verify_checksums;
+    bo.require_nonzero_blake3 = false;
+    bo.wire_weights_on_start  = opts.wire_weights_on_start;
+    bo.prefault_unwired       = opts.prefault_unwired;
+    QW4W_TRY(BundleMmap::load(bundle_path, &device, bo, &I.bundle));
+    const BundleInfo& info = I.bundle->info();
+    if (info.family != ModelFamily::Qwen4 || info.format_version != kFormatVersionV2) {
+        return werr("bundle is not a Qwen4 v2 bundle");
+    }
+    I.model_fp = info.model_fp;
+
+    // ---- trunk tensors ----------------------------------------------------------------------------------------------
+    const uint64_t D = c.hidden, V = c.vocab;
+    QW4W_TRY(I.bf16(names::kEmbed, V * D, &w->embed));
+    QW4W_TRY(I.bf16(names::kLmHead, V * D, &w->lm_head));
+    QW4W_TRY(I.hc(names::kMixer, c, /*inject=*/false, &w->mixer));
+    w->layers.resize(c.num_layers);
+    for (uint32_t l = 0; l < c.num_layers; ++l) {
+        QW4W_TRY(I.layer(names::layer(l), c, c.is_full[l] != 0, c.sub_index[l], &w->layers[l]));
+    }
+
+    // ---- PLE ----------------------------------------------------------------------------------------------------------
+    if (c.ple.present) {
+        PleWeights& P = w->ple;
+        const uint64_t W = c.hc_width();
+        const std::string pp = names::ple(c.ple.layer);
+        P.present = true;
+        QW4W_TRY(I.bf16(pp + names::kPleKey, W * c.ple.embed_dim, &P.key));
+        QW4W_TRY(I.bf16(pp + names::kPleValue, D * c.ple.embed_dim, &P.value));
+        QW4W_TRY(I.bf16(pp + names::kPleNormKey, W, &P.norm_key));
+        QW4W_TRY(I.bf16(pp + names::kPleNormQuery, W, &P.norm_query));
+        QW4W_TRY(I.bf16(pp + names::kPleNormConv, W, &P.norm_conv));
+        QW4W_TRY(I.bf16(pp + names::kPleConv, W * 4u, &P.conv));
+
+        const TensorEntry* t = I.bundle->find_tensor(pp + names::kPleTable);
+        if (t == nullptr) return werr("missing PLE table " + pp + names::kPleTable);
+        if (!t->unwired || (t->desc.tensor_flags & kTensorUnwired) == 0) return werr("PLE table must live in the unwired slab");
+        if (t->desc.quant_kind != static_cast<uint16_t>(QuantKind::FP8_Embedding) || t->desc.aux_bytes != 0) {
+            return werr("PLE table must be FP8_Embedding without aux");
+        }
+        if (t->desc.shape[0] != c.ple.padded_rows || t->desc.shape[1] != c.ple.head_dim ||
+            t->desc.byte_length != c.ple.padded_rows * c.ple.head_dim) {
+            return werr("PLE table shape mismatch vs config");
+        }
+        if (t->desc.scalar_scale != kPleScalarScaleContract) return werr("PLE scalar_scale != 0.005126953125f (BF16 0x3BA8)");
+        P.table      = static_cast<const uint8_t*>(t->data.host_ptr);
+        P.table_rows = c.ple.padded_rows;
+        P.head_dim   = c.ple.head_dim;
+        P.num_heads  = c.ple.num_heads;
+        P.embed_dim  = c.ple.embed_dim;
+        P.scale      = t->desc.scalar_scale;
+        if (P.table == nullptr) return werr("PLE table has no host mapping");
+        const uint8_t* ub = bundle_unwired_ptr(*I.bundle);
+        if (ub == nullptr || P.table < ub || P.table + t->desc.byte_length > ub + bundle_unwired_len(*I.bundle)) {
+            return werr("PLE table outside the unwired mapping");
+        }
+
+        // I64 hash buffers stored as U64: every element <= INT64_MAX and equal to the closed-form formulas.
+        auto check_u64 = [&](const char* suffix, uint32_t n, const uint64_t* expect) -> Status {
+            const std::string nm = pp + suffix;
+            const TensorEntry* b = I.bundle->find_tensor(nm);
+            if (b == nullptr) return werr("missing PLE hash buffer " + nm);
+            if (b->desc.dtype != static_cast<uint16_t>(DType::U64) || b->desc.byte_length != uint64_t(n) * 8u) {
+                return werr(nm + ": expected U64 [" + std::to_string(n) + "]");
+            }
+            std::vector<uint64_t> got(n, 0);
+            QW4W_TRY(I.read_small(b->data, uint64_t(n) * 8u, got.data()));
+            for (uint32_t i = 0; i < n; ++i) {
+                if (got[i] > uint64_t(std::numeric_limits<int64_t>::max())) return werr(nm + ": element exceeds INT64_MAX");
+                if (got[i] != expect[i]) return werr(nm + "[" + std::to_string(i) + "] != contract §5.1 formula");
+            }
+            return Status::Ok();
+        };
+        QW4W_TRY(check_u64(names::kPleMultipliers, c.ple.ngram_size, c.ple.multipliers.data()));
+        QW4W_TRY(check_u64(names::kPleVocabSizes, c.ple.num_heads, c.ple.primes.data()));
+        QW4W_TRY(check_u64(names::kPleOffsets, c.ple.num_heads, c.ple.offsets.data()));
+        for (uint32_t i = 0; i < 3; ++i) P.consts.mult[i] = c.ple.multipliers[i];
+        P.consts.mult[3] = 0;
+        for (uint32_t h = 0; h < kPleHeads; ++h) {
+            P.consts.prime[h] = static_cast<uint32_t>(c.ple.primes[h]);
+            P.consts.off[h]   = static_cast<uint32_t>(c.ple.offsets[h]);
+        }
+    }
+
+    // ---- MTP module (mtp.layers.0) -------------------------------------------------------------------------------------
+    if (opts.load_mtp) {
+        if (!c.mtp_usable()) return werr("MTP requested but the bundle carries no mtp.* tensors (--no-mtp bundle?)");
+        MtpWeights& M = w->mtp;
+        const uint64_t W = c.hc_width();
+        M.present = true;
+        QW4W_TRY(I.bf16("mtp.fc_embedding.weight", D * D, &M.fc_embedding));
+        QW4W_TRY(I.bf16("mtp.fc_hidden.weight", D * D, &M.fc_hidden));
+        QW4W_TRY(I.bf16("mtp.pre_fc_norm_embedding.weight", D, &M.pre_fc_norm_embedding));
+        QW4W_TRY(I.bf16("mtp.pre_fc_norm_hidden.weight", W, &M.pre_fc_norm_hidden));
+        QW4W_TRY(I.hc("mtp.hyper_connection_mixer.", c, /*inject=*/false, &M.mixer));
+        QW4W_TRY(I.layer(names::mtp_layer(0), c, /*full=*/true, c.num_full(), &M.layer));
+    }
+
+    QW4W_TRY(stream.synchronize()); // restack copies complete before any kernel reads the stacks
+    for (const CudaBuffer& b : I.restacked) I.track(b.view());
+    *out = std::move(w);
+    return Status::Ok();
+}
+
+} // namespace stator::qwen4
