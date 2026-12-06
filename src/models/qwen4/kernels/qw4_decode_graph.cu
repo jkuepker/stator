@@ -568,8 +568,9 @@ __device__ __forceinline__ float qw4c_exact_dot(const uint16_t* wrow, const uint
 }
 
 // One warp: T = exact logit of the approximate argmax row. Grid 1 x 32.
-__global__ void qw4_head_exact_best(const uint16_t* w, const uint16_t* x, Qw4HeadScreenWork* work, uint32_t dim) {
-    if (work->force_fallback != 0u) {
+__global__ void qw4_head_exact_best(const uint16_t* w, const uint16_t* x, Qw4HeadScreenWork* work, uint32_t dim,
+                                    uint32_t tier2_only) {
+    if (work->force_fallback != 0u || (tier2_only != 0u && work->used_tier2 == 0u)) {
         return;
     }
     const uint32_t lane = threadIdx.x & 31u;
@@ -585,7 +586,7 @@ __global__ void qw4_head_exact_best(const uint16_t* w, const uint16_t* x, Qw4Hea
 }
 
 // Grid ceil(V / 8) x 256 (8 warps, one row each). Screening mode: warp slot i evaluates candidate i; fallback mode
-// (num_cand > 64, forced, or non-finite T): warp slot i evaluates row i of the full vocabulary.
+// (num_cand > kMaxHeadScreenCandidates, forced, or non-finite T): warp slot i evaluates row i of the full vocabulary.
 __global__ void qw4_head_exact_verify(const uint16_t* w, const uint16_t* x, Qw4HeadScreenWork* work, uint32_t vocab, uint32_t dim) {
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
@@ -612,13 +613,14 @@ __global__ void qw4_head_exact_verify(const uint16_t* w, const uint16_t* x, Qw4H
 
 // Batched HeadScreen strict exact threshold dot. Grid (1, batch_bucket) x 32: one warp per live sequence.
 __global__ void qw4_head_exact_best_batch(const Qw4BatchCtrl* ctrl, const uint16_t* w, const uint16_t* x,
-                                          Qw4HeadScreenWork* work_arr, uint32_t batch_bucket, uint32_t dim) {
+                                          Qw4HeadScreenWork* work_arr, uint32_t batch_bucket, uint32_t dim,
+                                          uint32_t tier2_only) {
     const uint32_t b = blockIdx.y;
     if (b >= qw4_minu(ctrl->active_count, batch_bucket)) {
         return; // block-uniform
     }
     Qw4HeadScreenWork* work = &work_arr[b];
-    if (work->force_fallback != 0u) {
+    if (work->force_fallback != 0u || (tier2_only != 0u && work->used_tier2 == 0u)) {
         return;
     }
     const uint32_t lane = threadIdx.x & 31u;
@@ -896,8 +898,9 @@ Status qw4_ple_ids_ctrl(CudaStream& s, const Qw4StepCtrl* ctrl, const PleIdsArgs
 namespace detail {
 
 Status head_exact_best_launch(void* raw_stream, const uint16_t* lm_head, const uint16_t* x, Qw4HeadScreenWork* work,
-                              uint32_t dim) {
-    qw4_head_exact_best<<<dim3(1), dim3(32), 0, static_cast<cudaStream_t>(raw_stream)>>>(lm_head, x, work, dim);
+                              uint32_t dim, uint32_t tier2_only) {
+    qw4_head_exact_best<<<dim3(1), dim3(32), 0, static_cast<cudaStream_t>(raw_stream)>>>(
+        lm_head, x, work, dim, tier2_only);
     const cudaError_t e = cudaGetLastError();
     return e == cudaSuccess ? Status::Ok() : cuda_fail(e, "qw4_head_exact_best");
 }
@@ -911,9 +914,10 @@ Status head_exact_verify_launch(void* raw_stream, const uint16_t* lm_head, const
 }
 
 Status head_exact_best_batch_launch(void* raw_stream, const Qw4BatchCtrl* d_ctrl, const uint16_t* lm_head,
-                                    const uint16_t* x, Qw4HeadScreenWork* work, uint32_t batch_bucket, uint32_t dim) {
+                                    const uint16_t* x, Qw4HeadScreenWork* work, uint32_t batch_bucket, uint32_t dim,
+                                    uint32_t tier2_only) {
     qw4_head_exact_best_batch<<<dim3(1u, batch_bucket), dim3(32), 0, static_cast<cudaStream_t>(raw_stream)>>>(
-        d_ctrl, lm_head, x, work, batch_bucket, dim);
+        d_ctrl, lm_head, x, work, batch_bucket, dim, tier2_only);
     const cudaError_t e = cudaGetLastError();
     return e == cudaSuccess ? Status::Ok() : cuda_fail(e, "qw4_head_exact_best_batch");
 }

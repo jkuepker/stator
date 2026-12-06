@@ -21,6 +21,7 @@
 #include "stator/cuda_ctx.hpp"
 #include "stator/types.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <type_traits>
@@ -105,21 +106,26 @@ inline bool verify_head_screen_enabled() noexcept { return !qw4_env_flag_set("ST
 inline bool nvfp4_draft_head_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V07_NVFP4_DRAFT_HEAD"); }
 // v0.7 (C): the trailing j = K MTP KV-completion row runs only when all K drafts are accepted.
 inline bool mtp_defer_tail_row_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V07_MTP_DEFER_TAIL"); }
+// v0.8: 2-tier NVFP4-first lossless HeadScreen (falls back to FP8 HeadScreen when disabled).
+inline bool nvfp4_head_screen_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V08_NVFP4_HEAD_SCREEN"); }
 
 // ---------------------------------------------------------------------------------------------------------------
-// FP8 HeadScreen: exact greedy top-1 over lm_head [V, D] BF16 with an FP8 e4m3 screening pass.
+// 2-Tier NVFP4-First HeadScreen: exact greedy top-1 over lm_head [V, D] BF16 with NVFP4 Tier-1 + conditional FP8 Tier-2.
 //
-// Guarantee (zero false negatives): with W_hat = scale[v] * e4m3(code), E = W - W_hat and x the hidden state,
-//   |exact_fp32(v) - approx(v)| <= coeff[v] * ||x||_2,
-//   coeff[v] = 1.002 ||E_v||_2 (1 + g) + 2.002 g ||W_v||_2,  g = 1.01 (D + 4) 2^-24 (+ fp32 summation error),
-// (Cauchy-Schwarz for the quantisation term, standard gamma_n bounds for both FP32 dot products). T is the exact
-// FP32 logit of the approximate argmax row (an achievable logit), so every row whose upper bound is below T is
-// provably not the argmax. Candidates (<= 64) are re-evaluated with the SAME reduction order as the eager
-// qw4_bf16_gemv (out_f32); more than 64 candidates (or a non-finite threshold, or STATOR_NO_V02_HEAD_SCREEN) takes
-// the full exact BF16 -> FP32 argmax fallback on the GPU. No host branch / sync anywhere: graph capturable.
+// Guarantee (zero false negatives): with W_hat = s_row[v] * sb[v, d / 16] * e2m1(code), E = W - W_hat and x the
+// hidden state partitioned into 4 block-16-aligned chunks c = 0..3:
+//   |exact_fp32(v) - approx(v)| <= sum_c coeff4[v, c] * ||x_c||_2,
+//   coeff4[v, c] = nextafterf(float(1.002 * (||E_{v,c}||_2 (1 + g) + 2 g ||W_{v,c}||_2)), +inf),
+//   g = 1.01 (D + 4) 2^-24,
+// (Cauchy-Schwarz per chunk + gamma_n bounds for both FP32 dot products). T is the exact FP32 logit of the
+// approximate argmax row, so every row whose upper bound is below T is provably not the argmax.
+// Tier 1 (NVFP4, ~286 MB) collects up to kMaxHeadScreenCandidates (512) candidates; if > 512 (or force_fallback),
+// Tier 2 conditionally runs FP8 screening per live slot on the GPU (zero host branch; CUDA-graph capturable).
+// Candidates (<= 512) are re-evaluated with the SAME reduction order as eager qw4_bf16_gemv (out_f32); > 512 after
+// Tier 2 (or non-finite T, or STATOR_NO_V02_HEAD_SCREEN) takes full exact BF16 -> FP32 argmax fallback on the GPU.
 // Ties resolve to the lowest token id.
 // ---------------------------------------------------------------------------------------------------------------
-inline constexpr uint32_t kMaxHeadScreenCandidates = 64;
+inline constexpr uint32_t kMaxHeadScreenCandidates = 512;
 inline constexpr uint32_t kHeadScreenMaxDim        = 8192;
 inline constexpr uint32_t kMaxHeadScreenBatch      = 16; // == kMaxBatchDecode
 
@@ -134,10 +140,19 @@ struct alignas(16) Qw4HeadScreenWork {
     float    out_logit;
     uint32_t used_fallback;             // 1 when the full exact argmax produced the result
     uint32_t approx_row;
+    float    x_l2_chunk[4];             // upper bounds of ||x_c||_2 for c = 0..3
+    uint32_t used_tier2;                // 1 when Tier-2 FP8 fallback ran for this slot
+    uint32_t tier1_cand_count;          // Tier-1 candidate count (captured before Tier-2 reset)
     uint32_t cand_ids[kMaxHeadScreenCandidates];
 };
 static_assert(std::is_trivially_copyable_v<Qw4HeadScreenWork>, "Qw4HeadScreenWork must be trivially copyable");
 static_assert(std::is_standard_layout_v<Qw4HeadScreenWork>, "Qw4HeadScreenWork must be standard layout");
+static_assert(alignof(Qw4HeadScreenWork) == 16, "Qw4HeadScreenWork must be 16-byte aligned");
+static_assert((sizeof(Qw4HeadScreenWork) % 16u) == 0u, "Qw4HeadScreenWork size must be a multiple of 16 bytes");
+static_assert(offsetof(Qw4HeadScreenWork, x_l2_chunk) == 48u, "Qw4HeadScreenWork::x_l2_chunk offset");
+static_assert(offsetof(Qw4HeadScreenWork, used_tier2) == 64u, "Qw4HeadScreenWork::used_tier2 offset");
+static_assert(offsetof(Qw4HeadScreenWork, tier1_cand_count) == 68u, "Qw4HeadScreenWork::tier1_cand_count offset");
+static_assert(offsetof(Qw4HeadScreenWork, cand_ids) == 72u, "Qw4HeadScreenWork::cand_ids offset");
 
 struct HeadScreenState {
     uint32_t   vocab = 0;
@@ -149,20 +164,20 @@ struct HeadScreenState {
     CudaBuffer work;         // Qw4HeadScreenWork (device, single-row)
     CudaBuffer batch_approx; // f32 [kMaxHeadScreenBatch, V] scratch (batched)
     CudaBuffer batch_work;   // Qw4HeadScreenWork [kMaxHeadScreenBatch] (device, batched)
-    // v0.7 optional NVFP4 draft head (APPROXIMATE greedy argmax for MTP draft tokens only; built on demand by
-    // head_screen_build_draft_nvfp4, independent of the FP8 screen above).
+    // v0.7/v0.8 NVFP4 head (serves both approximate Mode::MtpDraft and lossless Tier-1 screening when built).
     uint32_t   draft_vocab = 0;
     uint32_t   draft_dim   = 0;
-    CudaBuffer draft_w_q;     // u8  [V, D / 2]  packed E2M1 codes, element e of a row at nibble e (low nibble first)
-    CudaBuffer draft_sb;      // u8  [V, D / 16] E4M3 block scales (one per 16 consecutive elements)
-    CudaBuffer draft_s_row;   // f32 [V]         per-row global scale
-    CudaBuffer draft_partial; // u64 [kDraftNvfp4MaxBlocks] per-block packed (logit key, ~row) maxima
+    CudaBuffer draft_w_q;        // u8     [V, D / 2]  packed E2M1 codes, element e of a row at nibble e (low nibble first)
+    CudaBuffer draft_sb;         // u8     [V, D / 16] E4M3 block scales (one per 16 consecutive elements)
+    CudaBuffer draft_s_row;      // f32    [V]         per-row global scale
+    CudaBuffer draft_row_coeff4; // float4 [V]         4-chunk FP64 error-bound coefficients (rounded up)
+    CudaBuffer draft_partial;    // u64    [kDraftNvfp4MaxBlocks] per-block packed (logit key, ~row) maxima
     bool valid() const noexcept {
         return vocab != 0 && dim != 0 && w_fp8.valid() && work.valid() && batch_approx.valid() && batch_work.valid();
     }
     bool draft_valid() const noexcept {
         return draft_vocab != 0 && draft_dim != 0 && draft_w_q.valid() && draft_sb.valid() && draft_s_row.valid() &&
-               draft_partial.valid();
+               draft_row_coeff4.valid() && draft_partial.valid();
     }
 };
 
@@ -218,11 +233,12 @@ Status head_screen_read_work(CudaStream& s, const HeadScreenState& st, Qw4HeadSc
 namespace detail {
 // Strict-IEEE exact stages (compiled in qw4_decode_graph.cu; the screening stages live in qw4_head_screen.cu).
 Status head_exact_best_launch(void* raw_stream, const uint16_t* lm_head, const uint16_t* x, Qw4HeadScreenWork* work,
-                              uint32_t dim);
+                              uint32_t dim, uint32_t tier2_only = 0u);
 Status head_exact_verify_launch(void* raw_stream, const uint16_t* lm_head, const uint16_t* x,
                                 Qw4HeadScreenWork* work, uint32_t vocab, uint32_t dim);
 Status head_exact_best_batch_launch(void* raw_stream, const Qw4BatchCtrl* d_ctrl, const uint16_t* lm_head,
-                                    const uint16_t* x, Qw4HeadScreenWork* work, uint32_t batch_bucket, uint32_t dim);
+                                    const uint16_t* x, Qw4HeadScreenWork* work, uint32_t batch_bucket, uint32_t dim,
+                                    uint32_t tier2_only = 0u);
 Status head_exact_verify_batch_launch(void* raw_stream, const Qw4BatchCtrl* d_ctrl, const uint16_t* lm_head,
                                       const uint16_t* x, Qw4HeadScreenWork* work, uint32_t batch_bucket,
                                       uint32_t vocab, uint32_t dim);
