@@ -1,0 +1,169 @@
+#pragma once
+
+// include/stator/types.hpp — Frozen family-agnostic fundamental enums & config structs.
+// Pure C++20 header — compiles cleanly in both .cpp and .cu translation units.
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace stator {
+
+// Maximum rows of one rows-exact decode / verify step (anchor + drafts).
+inline constexpr uint32_t kMaxTokensPerStep = 8;
+
+// BLAKE3 content-addressed key / fingerprint.
+using Hash256 = std::array<uint8_t, 32>;
+
+enum class ModelFamily : uint16_t {
+    Unknown  = 0,  // auto-detect (EngineConfig) / invalid (bundle)
+    Inkling2 = 1,  // thinkingmachines/Inkling-2-Mini
+    Qwen4    = 2,  // Qwen/Qwen4-35B-A3B-FP8 & BF16
+};
+
+enum class ArchTier : uint8_t {
+    Unknown = 0,
+    Sm121a  = 1,  // NVIDIA GB10 (DGX Spark, compute_cap 12.1)
+    Sm120a  = 2,  // Consumer Blackwell (compute_cap 12.0)
+    Sm100a  = 3,  // Datacenter Blackwell (compute_cap 10.0, tcgen05)
+    Sm90a   = 4,  // Hopper (compute_cap 9.0)
+    Generic = 5,
+};
+
+enum class DType : uint16_t {
+    F32             = 0,
+    BF16            = 1,
+    F16             = 2,
+    U8              = 3,
+    I8              = 4,
+    I32             = 5,
+    U32             = 6,
+    U64             = 7,
+    FP8_E4M3        = 8,   // float8_e4m3fn
+    FP8_E5M2        = 9,
+    UE8M0           = 10,  // unsigned 8-bit exponent (bias 127)
+    FP4_E2M1_PACKED = 11,  // 2x E2M1 nibbles packed per U8
+    P12_CODES       = 12,
+    P12_AUX         = 13,
+};
+
+enum class KVDtype : uint8_t {
+    BF16              = 0,
+    Q8_B32            = 1,
+    WHT_KQ8B16_VQ8B32 = 2,
+    WHT_KQ8B16_VQ4B32 = 3,
+};
+
+enum class SpecMode : uint8_t {
+    Off        = 0,
+    SuffixOnly = 1,
+    DSpark     = 2,
+    Cascade    = 3,
+    Mtp        = 4,  // Qwen4 built-in 1-layer MTP drafter
+};
+
+enum class FinishReason : uint8_t {
+    None      = 0,
+    Stop      = 1,
+    Length    = 2,
+    ToolCalls = 3,
+    Cancelled = 4,
+    Error     = 5,
+};
+
+enum class ErrorCode : int32_t {
+    Ok              = 0,
+    InvalidArgument = 1,
+    IoError         = 2,
+    FormatError     = 3,
+    OutOfMemory     = 4,
+    CudaError       = 5,
+    ContextOverflow = 6,
+    Cancelled       = 7,
+    Unsupported     = 8,
+    Busy            = 9,
+};
+
+struct Status {
+    ErrorCode   code = ErrorCode::Ok;
+    std::string message;
+
+    bool ok() const noexcept { return code == ErrorCode::Ok; }
+    static Status Ok() { return {}; }
+    static Status Err(ErrorCode c, std::string msg) { return {c, std::move(msg)}; }
+};
+
+struct SamplingParams {
+    float    temperature = 0.0f;  // 0.0 = strictly deterministic greedy (lowest-id tie break)
+    float    top_p       = 1.0f;
+    int32_t  top_k       = 0;
+    float    min_p       = 0.0f;
+    uint64_t seed        = 0;     // Philox4x32-10 PRNG seed
+    bool     has_seed    = false;
+    uint32_t max_tokens  = 8192;
+    uint32_t min_tokens  = 0;
+    bool     ignore_eos  = false;
+    std::vector<int32_t>                   stop_token_ids;
+    std::vector<std::pair<int32_t, float>> logit_bias;
+};
+
+struct SpecConfig {
+    SpecMode mode                   = SpecMode::Off;
+    uint8_t  draft_tier             = 0;
+    uint32_t max_draft_k            = 7;
+    bool     adaptive_cut           = true;
+    float    fixed_cut              = 0.50f;
+    float    per_step_tau           = 0.0f;
+    bool     sampled_spec           = true;
+    bool     use_open_verify        = true;
+    uint32_t suffix_min_ngram       = 6;
+    uint32_t suffix_confident_match = 24;
+    uint32_t suffix_max_k           = 16;
+    uint32_t suffix_cooldown_steps  = 16;
+    bool     enable_head_screen     = true;
+};
+
+struct EngineConfig {
+    std::string model_path;
+    ModelFamily family                 = ModelFamily::Unknown;
+    std::string tokenizer_dir;
+    std::string served_model_name;
+    std::string ssd_cache_dir;
+    uint64_t    ssd_cache_max_bytes    = 64ULL * 1024 * 1024 * 1024;
+    uint64_t    ram_cache_max_bytes    = 8ULL * 1024 * 1024 * 1024;
+    uint64_t    kv_budget_bytes        = 0;     // 0 => auto-cap from /proc/meminfo MemAvailable
+    uint32_t    max_model_len          = 65536;
+    uint32_t    max_num_seqs           = 16;
+    uint32_t    prefill_chunk          = 2048;  // Multiple of 64
+    uint32_t    busy_chunk             = 2048;  // Multiple of 64
+    uint32_t    kv_page_tokens         = 256;
+    uint32_t    ssd_io_threads         = 4;
+    KVDtype     kv_dtype               = KVDtype::BF16;
+    SpecConfig  spec                   = {};
+    bool        wire_weights_on_start  = true;
+    bool        prefault_unwired       = false;
+    bool        enable_prefix_cache    = true;
+    bool        enable_ring_snapshots  = true;
+    bool        enable_cuda_graphs     = true;
+    bool        enable_macro_fused     = true;
+    bool        strict_rows_exact      = false;
+};
+
+struct RequestMetrics {
+    uint32_t prompt_tokens      = 0;
+    uint32_t cached_tokens      = 0;
+    uint32_t completion_tokens  = 0;
+    uint32_t reasoning_tokens   = 0;
+    double   prompt_ms          = 0.0;
+    double   decode_ms          = 0.0;
+    double   ssd_load_ms        = 0.0;
+    uint64_t ssd_read_bytes     = 0;
+    uint32_t spec_proposed      = 0;
+    uint32_t spec_accepted      = 0;
+    uint32_t spec_steps         = 0;
+};
+
+} // namespace stator

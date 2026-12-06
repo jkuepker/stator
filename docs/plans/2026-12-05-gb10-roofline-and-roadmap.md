@@ -119,22 +119,21 @@ From `2026-12-04-qwen4-math-contracts.md` §1.6, batch-1 `R=1` weight reads tota
 
 ---
 
-## 5. Phased Delivery Roadmap
+## 5. Phased Delivery Roadmap (Approved: Option B — `Qwen4-35B-A3B-FP8` First)
 
-### Milestone 1 (`v0.1.0`) — Core CUDA Runtime + `Inkling-2-Mini` NVFP4/BF16 MVP
-*(Default Milestone 1 target because math contracts, golden logits, `16.2 GB` `turbo-v5` / `19.4 GB` `p12` bundles, and `localeval` baselines already exist — and `17–20 GB` coexists cleanly alongside `spark1-vllm`. Alternatively, Qwen4-35B-A3B-FP8 can go first if preferred.)*
-1. **Build & Core Runtime:** `CMakeLists.txt`, `cmake/{CudaBlackwell,StatorDeps,StatorModules}.cmake`, `src/cuda/` (`CudaDevice`, `CudaStream`, `MemoryArena`, `/proc/meminfo` `OomGuard`, initial `CudaGraphPool`), `src/format/` (`STATOR01` + `DYNAMO01` + `O_DIRECT`), `src/cache/`, `src/tokenizer/`, `src/server/`, `src/models/registry.cpp`.
-2. **GB10 Roofline Microbench (`stator-bench microbench`):** Measure actual LPDDR5X GEMV BW (`cudaMalloc` vs `cudaMallocManaged` vs L2 persistence) and SM121 BF16/FP8/NVFP4 Tensor Core TFLOPS on `spark1`.
-3. **Inkling2 Forward + Native Blackwell Kernels:** Port `InklingEngine` (`src/models/inkling2/`), implement `gemv_nvfp4_exact.cu`, `gemv_bf16_p12_exact.cu`, `gemm_nvfp4_mma.cu` / `gemm_bf16_mma.cu`, `attn_paged_exact.cu` (`Dh=128` BF16 SWA+Full), `norms_exact.cu`, `sampler_exact.cu`, `head_screen.cu`.
-4. **Verification & Baseline Sweep:** Build with `-DSTATOR_WERROR=ON` (0 warnings), pass `ctest` (`common`, `property`, `inkling2`), pass `T=0` determinism + `KL21` (`<= 0.0087` `turbo-v5`, `<= 0.0063` `p12`), and run first `localeval` sweep on `spark1` (`fleetq`).
+### Milestone 1 (`v0.1.0`) — Core CUDA Runtime + `Qwen4-35B-A3B-FP8` Bit-Verified MVP
+1. **Build & Core Runtime:** `CMakeLists.txt`, `cmake/{CudaBlackwell,StatorDeps,StatorModules}.cmake`, `src/cuda/` (`CudaDevice`, `CudaStream`, `MemoryArena`, `/proc/meminfo` `OomGuard`, `CudaGraphPool`), `src/format/` (`STATOR01` + `DYNAMO01` + `O_DIRECT` + unwired `mmap(MADV_RANDOM)`), `src/cache/`, `src/tokenizer/` (Qwen4 BPE + ChatML + XML parser), `src/server/`, `src/models/registry.cpp`.
+2. **GB10 Roofline Microbench (`stator-bench microbench`):** Measure actual LPDDR5X GEMV BW (`cudaMalloc` vs `cudaMallocManaged`) and SM121 cuBLASLt BF16/FP8 TFLOPS on `spark1`.
+3. **Qwen4 Forward + IEEE-Strict Blackwell Kernels:** `128×128` `FP8_Block128` decode GEMV, BF16 dense GEMV, Gated DeltaNet recurrent + commit-by-replay ping-pong state, 4-stream Hyper-Connections + `(1+w)` FP32 norms, unwired `10M` N-gram PLE + CPU staging gather, `Dh=256` Full Gated Attn + partial mRoPE-64 + Sparse QSA Indexer (`budget=2048`), and Mode B sampler.
+4. **Verification & Baseline Sweep:** Build `-DSTATOR_WERROR=ON` (0 warnings), pass `ctest` (`common`, `property`, `qwen4`), pass G0 209-check oracle + G1 (`qwen4_tiny.py` + `golden-dump` 3× bit-exact) + G2 (`hf-short-top20`), run initial `localeval` sweep on `spark1` (using `--takes-down` and restoring `missioncntrl-guidance` before release), update `README.md` chart/table, and tag `v0.1.0`.
 
-### Milestone 2 (`v0.2.0`) — `Qwen4-35B-A3B-FP8` MVP + Built-in `mtp.layers.0`
-1. **Qwen4 Host & Tokenizer:** Qwen4 BPE (`tokenizer.json` + `tiktoken`), ChatML templates, `<think>`/`<tool_call>` parsers, `qwen4_state_codec.cpp` (64-token chunk-grid resume + `gdn_state[2]` ping-pong + 5.8 MiB replay tape).
-2. **Qwen4 Blackwell Kernels:** `128×128` `FP8_Block128` SIMT decode GEMV & CUTLASS `sm_121a` prefill GEMM, Gated DeltaNet recurrent + chunk-64 WY prefill + `RMSNormGated` sigmoid, 4-stream Hyper-Connections + `(1+w)` FP32 norms, unwired `mmap(MADV_RANDOM)` `10M` N-gram PLE + CPU staging gather, `Dh=256` Full Gated Attn + partial mRoPE-64 + Sparse QSA Indexer (`budget=2048`), and `mtp.layers.0` spec decoding (`0`-bit-diff `T=0`).
-3. **Verification & Sweep:** G0/G1 (`qwen4_tiny.py` + `off == mtp` 0-bit diff), G2/KL21 vs HF BF16-activation eager, and official `localeval` `speed` + `GSM8K` sweeps on `spark1`.
+### Milestone 2 (`v0.2.0`) — `sm_121a` Tensor Core Prefill + CUDA Graphs + FP8 `HeadScreen` + Built-in `mtp.layers.0`
+1. **Blackwell Prefill Kernels (`*_mma.cu`, `*_prefill.cu`):** cuBLASLt / CUTLASS `sm_121a` BF16 dense prefill, grouped `FP8_Block128` MoE prefill (FP32 epilogue scales), chunk-64 WY Gated DeltaNet prefill, and tiled FlashAttention `Dh=256` prefill.
+2. **Full CUDA Graph Decode & `HeadScreen`:** `cudaGraphExec_t` decode (`R=1`) and verify (`R=2..8`) capture via `StepControlBlock` device-indirection, `24 MiB` L2 persisting hints, union-MoE across verify rows, and greedy 1-row FP8 `HeadScreen` (`C_cap=64`, cutting `lm_head` reads `1.017 GB → < 50 MB`).
+3. **Built-in `mtp.layers.0` Speculative Decoding:** `--spec mtp` (`K=1..3`) with GDN commit-by-replay (`0`-bit-diff `T=0` `off == mtp`) and Mode B `T>0` rejection sampling.
+4. **Verification & Sweep:** Pass G0/G1/G2/KL21 + `localeval` (`speed` + `GSM8K-25`), update `README.md` chart/table, and tag `v0.2.0`.
 
-### Milestone 3 (`v0.3.0+`) — Full CUDA Graphs, Continuous Batching, `1M` Ctx, NVFP4 Qwen4 & `TP=2`
-1. **Full CUDA Graph Capture & Continuous Batching (`c=4 / c=16`):** Capture full `Decode` and `Verify` (`R=1..8`, `R=12` tree) graphs with device-indirection `StepControlBlock` across both families.
-2. **Inkling Spec & 1M Context:** `DFlash2` + `DSpark` + tree verify (`0`-bit `T=0`, Mode B `T>0`), `EXL3` kernels, `WHT-Q4` KV cache, and `1M` context verification (`Inkling2` & `Qwen4`).
-3. **Qwen4 NVFP4 Repack (`tools/packers/qwen4/requant_nvfp4.py`):** Calibrated NVFP4 for dense GDN/attn + `lm_head` + routed experts (`~20.5 GiB` wired, targeting `2×+` GB10 decode).
-4. **2× DGX Spark `TP=2` (`spark1,spark2`):** Enable `STATOR_ENABLE_NCCL=ON` (`NcclCollective` over 4× ConnectX-7 RoCE HCAs), sharded column/row-parallel MoE/Attn/GDN, and multi-box `fleetq --host spark1,spark2` `localeval` sweeps.
+### Milestone 3 (`v0.3.0+`) — Continuous Batching (`c=4/c=16`), Long Context, Qwen4 NVFP4 Repack & Future Inkling2 / `TP=2`
+1. **Continuous Batching (`c=4 / c=16`) & Long Context (`32K–256K`):** Batched union-MoE, batched GDN/QSA, `O_DIRECT` SSD prefix cache (`64`-token chunk-grid bitwise resume).
+2. **Qwen4 NVFP4 Repack (`tools/packers/qwen4/requant_nvfp4.py`):** Calibrated NVFP4 for dense GDN/attn + `lm_head` + routed experts (`~20.5 GiB` wired, breaking the `5.64 GB/tok` wall) + native `sm_121a` `NVFP4` (`mma.sync.kind::mxf4nvf4.block_scale` + exact `R=1..8` SIMT GEMV) + `KL21` / `GSM8K` verification + `README.md` chart/table + tag `v0.3.0`.
+3. **Follow-on (`v0.4.0+`):** Bring up `Inkling-2-Mini` (`DFlash2` + `WHT-Q4`) and `2× DGX Spark TP=2` (`spark1,spark2` over 4× ConnectX-7 RoCE).
