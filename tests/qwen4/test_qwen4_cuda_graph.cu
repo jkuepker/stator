@@ -1,16 +1,22 @@
 // tests/qwen4/test_qwen4_cuda_graph.cu -- Phase 2 (v0.2.0) unit tests: Qw4StepCtrl, Qwen4CudaGraphRunner,
 // L2 persistence, the `_ctrl` kernels (graph-captured, replayed across pos0 / sparse regimes, 0-bit diff against the
 // eager Qwen4Kernels launches) and the FP8 HeadScreen (exact greedy parity, candidate bound, graph capture).
+// v0.7: batched verify HeadScreen (R = 2..8, engine per-R ctrl) == rows-exact BF16 GEMV + greedy sampler == per-row
+// HeadScreen (0 token mismatches, no out-of-range writes) + fused device verdict (eager and graph-captured), and the
+// NVFP4 draft head (packing invariants, -0 scrub, dequant-consistent argmax, planted peaks / ties, graph replay).
 //
 // Harness: every buffer is cudaMallocManaged (host_ptr coherent) and the stream is synchronised before the host
 // touches a buffer. Each Pipe fixture owns its own CudaStream, so cached graphs never outlive the buffers they captured.
 //
 // Usage: test_qwen4_cuda_graph        Exit code: 0 = all pass, 1 = failure, 77 = no CUDA device.
 
+#include "models/qwen4/qwen4_batch_decode.hpp"
 #include "models/qwen4/qwen4_cuda_graph.hpp"
+#include "models/qwen4/qwen4_mtp_opt.hpp"
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
 
 #include "stator/cuda_ctx.hpp"
+#include "stator/kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -666,6 +672,427 @@ void test_head_screen(CudaDevice& dev) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// v0.7 env rollbacks (read on every call, never cached)
+// ---------------------------------------------------------------------------------------------------------------------
+void test_v07_env() {
+    std::printf("\n[v0.7 rollback flags]\n");
+    struct Flag {
+        const char* name;
+        bool (*fn)();
+    };
+    const Flag flags[] = {{"STATOR_NO_V07_VERIFY_HEADSCREEN", +[]() { return verify_head_screen_enabled(); }},
+                          {"STATOR_NO_V07_NVFP4_DRAFT_HEAD", +[]() { return nvfp4_draft_head_enabled(); }},
+                          {"STATOR_NO_V07_MTP_DEFER_TAIL", +[]() { return mtp_defer_tail_row_enabled(); }}};
+    for (const Flag& f : flags) {
+        unsetenv(f.name);
+        const bool on_unset = f.fn();
+        setenv(f.name, "1", 1);
+        const bool on_one = f.fn();
+        setenv(f.name, "0", 1);
+        const bool on_zero = f.fn();
+        unsetenv(f.name);
+        check(on_unset && !on_one && on_zero, std::string(f.name) + ": unset/'0' => enabled, '1' => disabled");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// v0.7 (A): batched lossless verify HeadScreen (R = 2..8) + fused device verdict
+// ---------------------------------------------------------------------------------------------------------------------
+constexpr int32_t  kTokCanary = static_cast<int32_t>(0x7EADBEEF);
+constexpr uint32_t kTokGuard  = 4;
+
+void test_verify_head_screen(CudaDevice& dev) {
+    std::printf("\n[v0.7 verify HeadScreen (R = 2..8) + fused verdict]\n");
+    std::unique_ptr<CudaStream> sp;
+    if (!check_ok(CudaStream::create(dev, &sp), "CudaStream::create")) return;
+    CudaStream&  s = *sp;
+    Qwen4Kernels k;
+    if (!check_ok(k.init(dev), "Qwen4Kernels::init")) return;
+    unsetenv("STATOR_NO_V02_HEAD_SCREEN");
+    Rng            rng(0x7E41F1ULL);
+    const uint32_t V = 1003, D = 256; // V not a multiple of 8 (partial warps / blocks)
+    std::vector<uint16_t> w(static_cast<size_t>(V) * D);
+    fill_bf16(w.data(), w.size(), rng, 1.0f);
+    // Exact duplicate rows 11 / 500 / 900 == row 42: x == row 42 makes a 4-way exact tie (lowest id 11 must win).
+    for (uint32_t r : {11u, 500u, 900u}) std::memcpy(w.data() + static_cast<size_t>(r) * D, w.data() + static_cast<size_t>(42) * D, D * 2);
+    Buf bw = alloc(dev, static_cast<uint64_t>(V) * D * 2);
+    std::memcpy(bw.host(), w.data(), w.size() * 2);
+    HeadScreenState hs;
+    if (!check_ok(head_screen_build(dev, s, bw.view(), V, D, &hs), "head_screen_build(V=1003, D=256)")) return;
+    check(hs.valid() && !hs.draft_valid(), "FP8 HeadScreen is valid() without the optional NVFP4 draft head");
+
+    // Engine layout: one immutable Qw4BatchCtrl per verify row count r, active_count = r.
+    Buf ctrl = alloc(dev, static_cast<uint64_t>(kRowsPerStepMax + 1u) * sizeof(Qw4BatchCtrl));
+    for (uint32_t r = 0; r <= kRowsPerStepMax; ++r) ctrl.as<Qw4BatchCtrl>()[r].active_count = r;
+    auto ctrl_of = [&](uint32_t r) {
+        return ctrl.view(static_cast<uint64_t>(r) * sizeof(Qw4BatchCtrl), sizeof(Qw4BatchCtrl)).dev_ptr<const Qw4BatchCtrl>();
+    };
+
+    Buf bx      = alloc(dev, static_cast<uint64_t>(kRowsPerStepMax) * D * 2);
+    Buf logits  = alloc(dev, static_cast<uint64_t>(kRowsPerStepMax) * V * 4);
+    Buf tok_g   = alloc(dev, static_cast<uint64_t>(kRowsPerStepMax) * 4);
+    Buf tok_1   = alloc(dev, 4);
+    Buf tok_b   = alloc(dev, static_cast<uint64_t>(kRowsPerStepMax + 2u * kTokGuard) * 4);
+    Buf dtok    = alloc(dev, static_cast<uint64_t>(kMaxMtpK + 1u) * 4);
+    Buf verdict = alloc(dev, static_cast<uint64_t>(kMaxMtpK + 2u + kTokGuard) * 4);
+
+    auto fill_x = [&](uint32_t R) {
+        std::vector<uint16_t> x(static_cast<size_t>(R) * D);
+        fill_bf16(x.data(), x.size(), rng, 1.0f);
+        for (uint32_t r = 0; r < R; ++r) {
+            const uint32_t mode = rng.below(4);
+            if (mode == 0) { // 4-way exact tie
+                std::memcpy(x.data() + static_cast<size_t>(r) * D, w.data() + static_cast<size_t>(42) * D, D * 2);
+            } else if (mode == 1) { // peaked at a random row
+                std::memcpy(x.data() + static_cast<size_t>(r) * D, w.data() + static_cast<size_t>(rng.below(V)) * D, D * 2);
+            } else if (mode == 2) { // all-zero row: every logit is +0 => token 0
+                std::memset(x.data() + static_cast<size_t>(r) * D, 0, D * 2);
+            }
+        }
+        std::memcpy(bx.host(), x.data(), x.size() * 2);
+    };
+    auto reset_tok_b = [&]() {
+        int32_t* p = tok_b.as<int32_t>();
+        for (uint32_t i = 0; i < kRowsPerStepMax + 2u * kTokGuard; ++i) p[i] = kTokCanary;
+    };
+    auto guards_ok = [&](uint32_t R) {
+        const int32_t* p = tok_b.as<int32_t>();
+        for (uint32_t i = 0; i < kTokGuard; ++i) {
+            if (p[i] != kTokCanary) return false;
+        }
+        for (uint32_t i = kTokGuard + R; i < kRowsPerStepMax + 2u * kTokGuard; ++i) {
+            if (p[i] != kTokCanary) return false;
+        }
+        return true;
+    };
+    // Drafts with exactly m accepted (m == K => full accept): d_{j+1} = target_j for j < m, then a forced mismatch.
+    auto plant_drafts = [&](const int32_t* tgt, uint32_t K, uint32_t m) {
+        int32_t* d = dtok.as<int32_t>();
+        d[0]       = 4321;
+        for (uint32_t j = 0; j < K; ++j) {
+            if (j < m) {
+                d[j + 1] = tgt[j];
+            } else if (j == m) {
+                d[j + 1] = static_cast<int32_t>((static_cast<uint32_t>(tgt[j]) + 1u + rng.below(V - 1u)) % V);
+            } else {
+                d[j + 1] = static_cast<int32_t>(rng.below(V));
+            }
+        }
+    };
+    auto verdict_ok = [&](const int32_t* tgt, uint32_t K, uint32_t m) {
+        MtpVerdict mv{};
+        if (!Qwen4MtpOptimizer::decode_verdict(verdict.as<int32_t>(), K, &mv).ok()) return false;
+        if (mv.accepted_drafts != m || mv.emitted_count != m + 1u) return false;
+        for (uint32_t t = 0; t <= m; ++t) {
+            if (mv.tokens[t] != tgt[t]) return false;
+        }
+        const int32_t* v = verdict.as<int32_t>();
+        for (uint32_t i = K + 2u; i < kMaxMtpK + 2u + kTokGuard; ++i) {
+            if (v[i] != kTokCanary) return false; // nothing past verdict[K + 1]
+        }
+        return true;
+    };
+
+    uint32_t runs = 0, mism_gemv = 0, mism_single = 0, guard_bad = 0, verdict_bad = 0;
+    for (uint32_t trial = 0; trial < 6; ++trial) {
+        for (uint32_t R = 2; R <= kRowsPerStepMax; ++R) {
+            fill_x(R);
+            reset_tok_b();
+            const BufferView out_b = tok_b.view(static_cast<uint64_t>(kTokGuard) * 4u, static_cast<uint64_t>(R) * 4u);
+            Status st = qw4_head_screen_batch(s, hs, ctrl_of(R), bw.view(), bx.view(), R, out_b);
+            Bf16GemvArgs g{};
+            g.x = bx.view(); g.w = bw.view(); g.y = logits.view(); g.rows = R; g.n = V; g.k = D; g.out_f32 = true;
+            if (st.ok()) st = k.bf16_gemv(s, g);
+            SamplerDispatchParams q{};
+            q.logits_f32 = logits.view(); q.out_tokens_i32 = tok_g.view(); q.rows = R; q.vocab_real = V; q.vocab_stride = V;
+            q.temperature = 0.0f;
+            if (st.ok()) st = st_dispatch_sample_greedy(s, q);
+            if (st.ok()) st = s.synchronize();
+            if (!check_ok(st, "R=" + std::to_string(R) + ": batch HeadScreen / GEMV + greedy ran")) return;
+            const int32_t* tb = tok_b.as<int32_t>() + kTokGuard;
+            const int32_t* tg = tok_g.as<int32_t>();
+            for (uint32_t r = 0; r < R; ++r) {
+                if (tb[r] != tg[r]) ++mism_gemv;
+                st = qw4_head_screen_candidates(s, hs, bw.view(), bx.view(static_cast<uint64_t>(r) * D * 2u, static_cast<uint64_t>(D) * 2u), tok_1.view());
+                if (st.ok()) st = s.synchronize();
+                if (!check_ok(st, "per-row HeadScreen ran")) return;
+                if (tb[r] != *tok_1.as<int32_t>()) ++mism_single;
+            }
+            if (!guards_ok(R)) ++guard_bad;
+            // Fused verdict on the batch-HeadScreen targets (every m = 0..K is hit across the trials).
+            const uint32_t K = R - 1u;
+            const uint32_t m = (trial + R) % (K + 1u);
+            plant_drafts(tb, K, m);
+            int32_t* v = verdict.as<int32_t>();
+            for (uint32_t i = 0; i < kMaxMtpK + 2u + kTokGuard; ++i) v[i] = kTokCanary;
+            st = dispatch_mtp_verdict_greedy(s, out_b, dtok.view(), verdict.view(0, static_cast<uint64_t>(K + 2u) * 4u), K);
+            if (st.ok()) st = s.synchronize();
+            if (!check_ok(st, "dispatch_mtp_verdict_greedy ran")) return;
+            if (!verdict_ok(tb, K, m)) ++verdict_bad;
+            ++runs;
+        }
+    }
+    check(mism_gemv == 0, "batch HeadScreen targets == rows-exact BF16 GEMV [R, V] + greedy sampler (pre-v0.7 verify), " + std::to_string(runs) + " passes, R = 2..8 (" + std::to_string(mism_gemv) + " mismatches)");
+    check(mism_single == 0, "batch HeadScreen row r == single-row HeadScreen (spec-off decode path) (" + std::to_string(mism_single) + " mismatches)");
+    check(guard_bad == 0, "batch HeadScreen with batch_bucket == R writes out[0..R-1] only (canaries intact)");
+    check(verdict_bad == 0, "fused device verdict on HeadScreen targets: m accepted + bonus decode, nothing past verdict[K+1] (" + std::to_string(verdict_bad) + " bad)");
+
+    // Graph: HeadScreen(R = 5) + verdict captured ONCE (as inside the verify graph), replayed with new x / drafts.
+    {
+        const uint32_t R = 5, K = R - 1u;
+        GraphKey       key{};
+        key.step_kind    = 1u;
+        key.rows         = static_cast<uint16_t>(R);
+        key.batch_bucket = 1u;
+        key.spec_mode    = 0xA7u;
+        key.flags        = 192u;
+        const BufferView out_b = tok_b.view(static_cast<uint64_t>(kTokGuard) * 4u, static_cast<uint64_t>(R) * 4u);
+        uint32_t ok_replays = 0, total = 0;
+        for (uint32_t it = 0; it < 6; ++it) {
+            fill_x(R);
+            // Reference targets first (eager GEMV + greedy), then drafts derived from them.
+            Bf16GemvArgs g{};
+            g.x = bx.view(); g.w = bw.view(); g.y = logits.view(); g.rows = R; g.n = V; g.k = D; g.out_f32 = true;
+            Status st = k.bf16_gemv(s, g);
+            SamplerDispatchParams q{};
+            q.logits_f32 = logits.view(); q.out_tokens_i32 = tok_g.view(); q.rows = R; q.vocab_real = V; q.vocab_stride = V;
+            if (st.ok()) st = st_dispatch_sample_greedy(s, q);
+            if (st.ok()) st = s.synchronize();
+            if (!check_ok(st, "graph: reference targets")) break;
+            const uint32_t m = it % (K + 1u);
+            plant_drafts(tok_g.as<int32_t>(), K, m);
+            reset_tok_b();
+            int32_t* v = verdict.as<int32_t>();
+            for (uint32_t i = 0; i < kMaxMtpK + 2u + kTokGuard; ++i) v[i] = kTokCanary;
+            auto record = [&]() -> Status {
+                TRY_ST(qw4_head_screen_batch(s, hs, ctrl_of(R), bw.view(), bx.view(), R, out_b));
+                return dispatch_mtp_verdict_greedy(s, out_b, dtok.view(), verdict.view(0, static_cast<uint64_t>(K + 2u) * 4u), K);
+            };
+            st = s.has_graph(key) ? s.launch_graph(key) : s.capture_and_launch(key, record);
+            if (st.ok()) st = s.synchronize();
+            if (!check_ok(st, "graph: HeadScreen + verdict step")) break;
+            ++total;
+            if (verdict_ok(tok_g.as<int32_t>(), K, m) && guards_ok(R)) ++ok_replays;
+        }
+        check(total == 6 && ok_replays == total, "graph-captured verify HeadScreen + fused verdict == eager GEMV-greedy verdict on all " + std::to_string(total) + " replays");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// v0.7 (B): NVFP4 draft head
+// ---------------------------------------------------------------------------------------------------------------------
+float e4m3_host(uint8_t c8) {
+    const uint32_t c = c8;
+    const uint32_t sgn = c >> 7, e = (c >> 3) & 15u, m = c & 7u;
+    float          v;
+    if (e == 15u && m == 7u) {
+        v = std::nanf("");
+    } else if (e == 0u) {
+        v = std::ldexp(static_cast<float>(m) / 8.0f, -6);
+    } else {
+        v = std::ldexp(1.0f + static_cast<float>(m) / 8.0f, static_cast<int>(e) - 7);
+    }
+    return sgn != 0u ? -v : v;
+}
+
+float e2m1_host(uint32_t n) {
+    static const float t[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float        v    = t[n & 7u];
+    return (n & 8u) != 0u ? -v : v;
+}
+
+struct DraftHost {
+    uint32_t             V = 0, D = 0;
+    std::vector<uint8_t> q, sb;
+    std::vector<float>   srow;
+    // Dequantised weight (element d at nibble d: low nibble first).
+    double w(uint32_t v, uint32_t d) const {
+        const uint32_t byte = q[static_cast<size_t>(v) * (D / 2u) + d / 2u];
+        const uint32_t nib  = (d & 1u) != 0u ? (byte >> 4) : (byte & 15u);
+        return double(e2m1_host(nib)) * double(e4m3_host(sb[static_cast<size_t>(v) * (D / 16u) + d / 16u])) * double(srow[v]);
+    }
+};
+
+Status draft_download(CudaStream& s, const HeadScreenState& st, DraftHost* h) {
+    h->V = st.draft_vocab;
+    h->D = st.draft_dim;
+    h->q.assign(static_cast<size_t>(h->V) * h->D / 2u, 0);
+    h->sb.assign(static_cast<size_t>(h->V) * h->D / 16u, 0);
+    h->srow.assign(h->V, 0.0f);
+    TRY_ST(s.copy_d2h_async(h->q.data(), st.draft_w_q.view(), h->q.size()));
+    TRY_ST(s.copy_d2h_async(h->sb.data(), st.draft_sb.view(), h->sb.size()));
+    TRY_ST(s.copy_d2h_async(h->srow.data(), st.draft_s_row.view(), static_cast<uint64_t>(h->V) * 4u));
+    return s.synchronize();
+}
+
+void draft_case(CudaDevice& dev, uint32_t V, uint32_t D, uint64_t seed) {
+    const std::string tag = "NVFP4 draft V=" + std::to_string(V) + " D=" + std::to_string(D) + ": ";
+    // Own stream per case: cached graphs never outlive the buffers they captured.
+    std::unique_ptr<CudaStream> sp;
+    if (!check_ok(CudaStream::create(dev, &sp), tag + "CudaStream::create")) return;
+    CudaStream& s = *sp;
+    Rng               rng(seed);
+    std::vector<uint16_t> w(static_cast<size_t>(V) * D);
+    fill_bf16(w.data(), w.size(), rng, 1.0f);
+    const uint32_t zrow = 3u % V, trow = 5u % V;
+    for (uint32_t d = 0; d < D; ++d) {
+        // Row zrow: -0, +0 and tiny negatives (must quantise to +0 codes, never the -0 nibble 0x8).
+        w[static_cast<size_t>(zrow) * D + d] =
+            static_cast<uint16_t>((d % 3u == 0u) ? 0x8000u : (d % 3u == 1u ? 0x0000u : 0x8001u));
+    }
+    // Row trow: one 2.0 per 16-block next to tiny negatives in the same block (those round to +0 codes).
+    for (uint32_t d = 0; d < D; ++d) w[static_cast<size_t>(trow) * D + d] = (d % 16u == 0u) ? f2bf(2.0f) : f2bf(-1.0e-6f);
+    // Exact duplicate rows for the tie check (lowest id wins): rows t0 < t1 < t2 identical (V > 20 only).
+    const uint32_t t0 = 7u % V, t1 = (V > 20u ? 13u : t0), t2 = (V > 20u ? V - 2u : t0);
+    if (V > 20u) {
+        std::memcpy(w.data() + static_cast<size_t>(t1) * D, w.data() + static_cast<size_t>(t0) * D, D * 2);
+        std::memcpy(w.data() + static_cast<size_t>(t2) * D, w.data() + static_cast<size_t>(t0) * D, D * 2);
+    }
+
+    Buf bw = alloc(dev, static_cast<uint64_t>(V) * D * 2);
+    std::memcpy(bw.host(), w.data(), w.size() * 2);
+    HeadScreenState st;
+    if (!check_ok(head_screen_build_draft_nvfp4(dev, s, bw.view(), V, D, &st), tag + "build")) return;
+    check(st.draft_valid() && !st.valid(), tag + "draft_valid() without the FP8 screen (independent)");
+    DraftHost h;
+    if (!check_ok(draft_download(s, st, &h), tag + "download packed weights")) return;
+
+    size_t neg_zero = 0;
+    for (uint8_t b8 : h.q) {
+        const uint32_t b = b8;
+        if ((b & 15u) == 8u || (b >> 4) == 8u) ++neg_zero;
+    }
+    check(neg_zero == 0, tag + "no -0 E2M1 nibble (0x8) anywhere (" + std::to_string(neg_zero) + " bytes)");
+    bool srow_ok = true;
+    for (float f : h.srow) srow_ok = srow_ok && std::isfinite(f) && f > 0.0f;
+    check(srow_ok, tag + "per-row scales finite and > 0 (zero / -0 rows included)");
+    double err2 = 0.0, sig2 = 0.0;
+    for (uint32_t v = 0; v < V; ++v) {
+        if (v == zrow || v == trow) continue;
+        for (uint32_t d = 0; d < D; ++d) {
+            const double ref = bf2f(w[static_cast<size_t>(v) * D + d]);
+            const double e   = h.w(v, d) - ref;
+            err2 += e * e;
+            sig2 += ref * ref;
+        }
+    }
+    const double rel = std::sqrt(err2 / std::max(sig2, 1e-30));
+    check(rel < 0.2, tag + "dequant relative RMS error " + std::to_string(rel) + " < 0.2");
+    bool zrow_zero = true;
+    for (uint32_t d = 0; d < D; ++d) zrow_zero = zrow_zero && h.w(zrow, d) == 0.0;
+    check(zrow_zero, tag + "-0 / +0 / tiny-negative row dequantises to exact zeros");
+    check(std::fabs(h.w(trow, 0) - 2.0) <= 1e-5 && h.w(trow, 1) == 0.0,
+          tag + "block max 2.0 survives (code 6 x E4M3 448 x s_row) and its tiny neighbours are +0 (" + std::to_string(h.w(trow, 0)) + ")");
+
+    Buf bx  = alloc(dev, static_cast<uint64_t>(D) * 2);
+    Buf out = alloc(dev, static_cast<uint64_t>(1u + 2u * kTokGuard) * 4);
+    auto run = [&](const std::vector<uint16_t>& x, int32_t* tok, bool* guards) -> Status {
+        std::memcpy(bx.host(), x.data(), x.size() * 2);
+        int32_t* o = out.as<int32_t>();
+        for (uint32_t i = 0; i < 1u + 2u * kTokGuard; ++i) o[i] = kTokCanary;
+        TRY_ST(qw4_head_screen_draft_nvfp4(s, st, bx.view(), out.view(static_cast<uint64_t>(kTokGuard) * 4u, 4u)));
+        TRY_ST(s.synchronize());
+        *tok    = o[kTokGuard];
+        *guards = true;
+        for (uint32_t i = 0; i < 1u + 2u * kTokGuard; ++i) {
+            if (i != kTokGuard && o[i] != kTokCanary) *guards = false;
+        }
+        return Status::Ok();
+    };
+    // Dequant-consistent argmax on random x: the token's CPU-dequant logit is the maximum up to FP32 summation slack.
+    uint32_t cons_bad = 0, peak_bad = 0, guard_bad = 0;
+    for (uint32_t it = 0; it < 8; ++it) {
+        std::vector<uint16_t> x(D);
+        fill_bf16(x.data(), D, rng, 1.0f);
+        int32_t tok = -1;
+        bool    gok = false;
+        if (!check_ok(run(x, &tok, &gok), tag + "random x run")) return;
+        if (!gok) ++guard_bad;
+        double best = -1e300, at_tok = -1e300, mag = 0.0;
+        for (uint32_t v = 0; v < V; ++v) {
+            double l = 0.0;
+            for (uint32_t d = 0; d < D; ++d) {
+                const double t = h.w(v, d) * double(bf2f(x[d]));
+                l += t;
+                mag = std::max(mag, std::fabs(t));
+            }
+            best = std::max(best, l);
+            if (static_cast<int32_t>(v) == tok) at_tok = l;
+        }
+        if (tok < 0 || static_cast<uint32_t>(tok) >= V || at_tok < best - 1e-4 * (1.0 + std::fabs(best) + mag * D)) ++cons_bad;
+    }
+    check(cons_bad == 0, tag + "argmax consistent with the CPU-dequantised logits on random x (" + std::to_string(cons_bad) + " bad)");
+    // Planted peaks: x == W[p] => p (rows outside the tie group / special rows).
+    for (uint32_t it = 0; it < 8; ++it) {
+        uint32_t p = rng.below(V);
+        if (p == zrow || p == trow || p == t0 || p == t1 || p == t2) p = (V > 20u) ? 17u : p;
+        if (V <= 20u && (p == zrow || p == trow || p == t0)) continue;
+        std::vector<uint16_t> x(w.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(p) * D),
+                                w.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(p + 1u) * D));
+        int32_t tok = -1;
+        bool    gok = false;
+        if (!check_ok(run(x, &tok, &gok), tag + "peaked x run")) return;
+        if (!gok) ++guard_bad;
+        if (tok != static_cast<int32_t>(p)) ++peak_bad;
+    }
+    check(peak_bad == 0, tag + "x == W[p] selects p on every planted peak (" + std::to_string(peak_bad) + " bad)");
+    if (V > 20u) {
+        std::vector<uint16_t> x(w.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(t0) * D),
+                                w.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(t0 + 1u) * D));
+        int32_t tok = -1;
+        bool    gok = false;
+        if (check_ok(run(x, &tok, &gok), tag + "tie run")) {
+            check(tok == static_cast<int32_t>(t0) && gok, tag + "3-way exact tie resolves to the lowest id " + std::to_string(t0) + " (got " + std::to_string(tok) + ")");
+        }
+    }
+    check(guard_bad == 0, tag + "writes out_token[0] only (canaries intact)");
+
+    // Graph capture once, replay with different peaked x.
+    {
+        GraphKey key{};
+        key.step_kind    = 2u;
+        key.rows         = 1u;
+        key.batch_bucket = 1u;
+        key.spec_mode    = 0xD7u;
+        key.flags        = 2u;
+        int32_t* o = out.as<int32_t>();
+        uint32_t ok_replays = 0, total = 0;
+        for (uint32_t it = 0; it < 5; ++it) {
+            const uint32_t p = (V > 20u) ? 20u + it : (it % 2u == 0u ? 0u : 1u);
+            if (p == zrow || p == trow || p == t0 || p == t1 || p == t2) continue;
+            std::memcpy(bx.host(), w.data() + static_cast<size_t>(p) * D, D * 2);
+            o[kTokGuard] = kTokCanary;
+            Status gs = s.has_graph(key) ? s.launch_graph(key) : s.capture_and_launch(key, [&]() {
+                return qw4_head_screen_draft_nvfp4(s, st, bx.view(), out.view(static_cast<uint64_t>(kTokGuard) * 4u, 4u));
+            });
+            if (gs.ok()) gs = s.synchronize();
+            if (!check_ok(gs, tag + "graph step")) break;
+            ++total;
+            if (o[kTokGuard] == static_cast<int32_t>(p)) ++ok_replays;
+        }
+        check(total > 0 && ok_replays == total, tag + "graph-captured draft argmax == planted peak on all " + std::to_string(total) + " replays");
+    }
+}
+
+void test_draft_nvfp4(CudaDevice& dev) {
+    std::printf("\n[v0.7 NVFP4 draft head]\n");
+    draft_case(dev, 1003, 256, 0xD1AF7ULL);   // 8 chunks per row (< 32 lanes), V % 8 != 0
+    draft_case(dev, 4096, 2048, 0xD2AF7ULL);  // Qwen4 hidden size: 2 chunks per lane
+    draft_case(dev, 13, 64, 0xD3AF7ULL);      // 2 chunks, tiny vocab (2 blocks, 1 partial warp set)
+    std::unique_ptr<CudaStream> sp;
+    if (!check_ok(CudaStream::create(dev, &sp), "CudaStream::create")) return;
+    CudaStream& s = *sp;
+    {
+        Buf             bw = alloc(dev, static_cast<uint64_t>(64) * 48 * 2);
+        HeadScreenState st;
+        check(!head_screen_build_draft_nvfp4(dev, s, bw.view(), 64, 48, &st).ok() && !st.draft_valid(), "NVFP4 draft: D % 32 != 0 rejected");
+        check(!head_screen_build_draft_nvfp4(dev, s, bw.view(), 0, 32, &st).ok(), "NVFP4 draft: V == 0 rejected");
+        Buf x = alloc(dev, 64), o = alloc(dev, 4);
+        check(!qw4_head_screen_draft_nvfp4(s, st, x.view(), o.view()).ok(), "NVFP4 draft: launch without a built head rejected");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -694,6 +1121,9 @@ int main() {
     run_parity(*dev, "parity budget=512", 512, 2112, {0, 1, 63, 64, 1500, 2040, 2043, 2044, 2047, 2048, 2051, 2052, 2056}, {1, 4, 8}, 2, 0xB0B);
     test_nosync_loop(*dev);
     test_head_screen(*dev);
+    test_v07_env();
+    test_verify_head_screen(*dev);
+    test_draft_nvfp4(*dev);
 
     std::printf("\n%d checks, %d failures\n%s\n", g_checks, g_failures, g_failures == 0 ? "ALL PASS" : "FAILED");
     return g_failures == 0 ? 0 : 1;

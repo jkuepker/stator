@@ -14,6 +14,10 @@
 // win nor tie. Pipeline (all device-side, zero host branches => CUDA-graph capturable):
 //   prep -> pass1 (FP8 dot + approx argmax) -> exact_best (T) -> collect (<= 64 ids, true count kept)
 //        -> exact_verify (candidates, or the whole vocabulary when count > 64) -> finalize.
+//
+// v0.7 also hosts the optional NVFP4 DRAFT head (qw4_head_screen_draft_*): an approximate single-pass argmax used only
+// for MTP draft tokens (rollback STATOR_NO_V07_NVFP4_DRAFT_HEAD=1). Fast math is harmless there by construction: the
+// dequantisation is explicit exact PTX and any draft error only lowers acceptance, never changes target tokens.
 
 #include "qw4_common.cuh"
 #include "qw4_graph_ctrl.cuh"
@@ -525,6 +529,252 @@ __global__ void qw4_head_screen_finalize_batch(const Qw4BatchCtrl* ctrl, Qw4Head
     }
 }
 
+// ===================================================================================================================
+// v0.7 NVFP4 draft head (APPROXIMATE argmax, MTP draft tokens only; see qw4_graph_ctrl.cuh)
+// ===================================================================================================================
+
+// E2M1 magnitude code -> value: {0, 0.5, 1, 1.5, 2, 3, 4, 6} (bit 3 = sign). Exact under any math flags.
+__device__ __forceinline__ float hs_e2m1_to_f32(uint32_t n) {
+    const uint32_t m = n & 7u;
+    const uint32_t e = m >> 1;
+    const float    f = (m & 1u) != 0u ? 1.5f : 1.0f;
+    const float    v = e == 0u ? ((m & 1u) != 0u ? 0.5f : 0.0f) : static_cast<float>(1u << e) * 0.5f * f;
+    return (n & 8u) != 0u ? -v : v;
+}
+
+// Round-to-nearest-even onto the E2M1 grid, saturating at 6; NaN -> 0. Never returns the -0 nibble (0x8).
+__device__ __forceinline__ uint32_t hs_f32_to_e2m1(float r) {
+    const float a = fabsf(r);
+    uint32_t    m;
+    if (!(a > 0.25f)) {
+        m = 0u;
+    } else if (a < 0.75f) {
+        m = 1u;
+    } else if (a <= 1.25f) {
+        m = 2u;
+    } else if (a < 1.75f) {
+        m = 3u;
+    } else if (a <= 2.5f) {
+        m = 4u;
+    } else if (a < 3.5f) {
+        m = 5u;
+    } else if (a <= 5.0f) {
+        m = 6u;
+    } else {
+        m = 7u;
+    }
+    return (m != 0u && r < 0.0f) ? (m | 8u) : m;
+}
+
+// 8 packed E2M1 nibbles (element e at nibble e) x one E4M3 block-scale byte -> 8 exact FP32 weights.
+// SM120+: -0 nibble scrub (SWAR) + cvt.rn.f16x2.{e2m1x2,e4m3x2} + mul.rn.f16x2 (exact: <= 6 significant bits, never
+// subnormal) + cvt.f32.f16, i.e. the qw4_nvfp4_mma.cu dequant (unaffected by --use_fast_math).
+__device__ __forceinline__ void hs_nvfp4_dequant8(uint32_t wpack, uint32_t sb_byte, float* wf) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    const uint32_t nz    = ((wpack & 0x77777777u) + 0x77777777u) & 0x88888888u;
+    const uint32_t clean = (wpack & 0x77777777u) | ((wpack & 0x88888888u) & nz);
+
+    uint32_t             h_sb;
+    const unsigned short sb2 = static_cast<unsigned short>((sb_byte & 0xFFu) | ((sb_byte & 0xFFu) << 8));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h_sb) : "h"(sb2));
+
+    uint32_t h0, h1, h2, h3;
+    asm("{\n"
+        "  .reg .b8 b0, b1, b2, b3;\n"
+        "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+        "  cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+        "}\n"
+        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+        : "r"(clean));
+
+    const uint32_t hh[4] = {h0, h1, h2, h3};
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        uint32_t prod;
+        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(prod) : "r"(hh[i]), "r"(h_sb));
+        asm("{\n"
+            "  .reg .b16 lo, hi;\n"
+            "  mov.b32 {lo, hi}, %2;\n"
+            "  cvt.f32.f16 %0, lo;\n"
+            "  cvt.f32.f16 %1, hi;\n"
+            "}\n"
+            : "=f"(wf[2u * i]), "=f"(wf[2u * i + 1u])
+            : "r"(prod));
+    }
+#else
+    const float s = qw4_e4m3_to_f32(sb_byte & 0xFFu);
+#pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        wf[e] = hs_e2m1_to_f32((wpack >> (4u * e)) & 0xFu) * s;
+    }
+#endif
+}
+
+// qw4_head_screen_draft_quant. Grid V x 256: one block per lm_head row (startup only).
+__global__ void qw4_head_screen_draft_quant(const uint16_t* w, uint8_t* wq, uint8_t* sb, float* s_row, uint32_t dim) {
+    __shared__ float red_f[8];
+    const uint32_t   row = blockIdx.x;
+    const uint32_t   tid = threadIdx.x;
+    const uint16_t*  wr  = w + uint64_t(row) * dim;
+
+    float amax = 0.0f;
+    for (uint32_t d = tid; d < dim; d += 256u) {
+        amax = fmaxf(amax, fabsf(qw4_bf2f(wr[d])));
+    }
+    amax = hs_block_max(amax, red_f);
+    // amax / (6 * 448): every block scale fits E4M3 (satfinite guards the rounding edge); tiny / zero rows get a
+    // harmless positive scale.
+    const float srow = fmaxf(amax * (1.0f / 2688.0f), 1.0e-30f);
+
+    const uint32_t nblk = dim >> 4;
+    for (uint32_t b = tid; b < nblk; b += 256u) {
+        const uint16_t* wb = wr + uint64_t(b) * 16u;
+        float           wv[16];
+        float           bmax = 0.0f;
+#pragma unroll
+        for (uint32_t e = 0u; e < 16u; ++e) {
+            wv[e] = qw4_bf2f(wb[e]);
+            bmax  = fmaxf(bmax, fabsf(wv[e]));
+        }
+        const __nv_fp8_storage_t code =
+            __nv_cvt_float_to_fp8(bmax / (6.0f * srow), __NV_SATFINITE, __NV_E4M3);
+        const float sdec  = qw4_e4m3_to_f32(static_cast<uint32_t>(code));
+        const float denom = sdec * srow;
+        uint32_t    lo = 0u, hi = 0u;
+        if (denom > 0.0f) { // a zero (underflowed) block scale quantises the whole block to +0 codes
+            const float inv = 1.0f / denom;
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                lo |= hs_f32_to_e2m1(wv[e] * inv) << (4u * e);
+                hi |= hs_f32_to_e2m1(wv[8u + e] * inv) << (4u * e);
+            }
+        }
+        reinterpret_cast<uint2*>(wq + uint64_t(row) * (dim >> 1))[b] = make_uint2(lo, hi);
+        sb[uint64_t(row) * nblk + b] = static_cast<uint8_t>(code);
+    }
+    if (tid == 0u) {
+        s_row[row] = srow;
+    }
+}
+
+// qw4_head_screen_draft_nvfp4_pass. Grid min(ceil(V / 8), kDraftNvfp4MaxBlocks) x 256, dynamic SMEM
+// (D + D / 32) floats: x is staged ONCE per block with one pad float per 32 (lane l reads chunk l + 32k element j at
+// padded index 33 (l + 32k) + j => bank (l + j) mod 32: conflict-free). Warp per row (grid-stride); lane handles one
+// 32-element chunk (one uint4 of codes + 2 block-scale bytes) per iteration; FP32 accumulation; per-block argmax.
+__global__ void qw4_head_screen_draft_nvfp4_pass(const uint8_t* wq, const uint8_t* sb, const float* s_row,
+                                                 const uint16_t* x, unsigned long long* partial, uint32_t vocab,
+                                                 uint32_t dim) {
+    extern __shared__ float hs_draft_xs[];
+    __shared__ unsigned long long warp_best[8];
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    for (uint32_t d = tid; d < dim; d += 256u) {
+        hs_draft_xs[d + (d >> 5)] = qw4_bf2f(x[d]);
+    }
+    __syncthreads();
+
+    const uint32_t     nchunk     = dim >> 5;
+    const uint64_t     q_stride   = uint64_t(dim >> 1);
+    const uint64_t     sb_stride  = uint64_t(dim >> 4);
+    unsigned long long local_best = 0ull;
+
+    for (uint32_t row = blockIdx.x * 8u + warp; row < vocab; row += gridDim.x * 8u) {
+        const uint4*    wr  = reinterpret_cast<const uint4*>(wq + uint64_t(row) * q_stride);
+        const uint16_t* sr  = reinterpret_cast<const uint16_t*>(sb + uint64_t(row) * sb_stride);
+        float           acc = 0.0f;
+        for (uint32_t c = lane; c < nchunk; c += 32u) {
+            const uint4    q   = __ldg(&wr[c]);
+            const uint32_t s2  = __ldg(&sr[c]);
+            const float*   xc  = hs_draft_xs + c * 33u;
+            float          wf[8];
+            hs_nvfp4_dequant8(q.x, s2 & 0xFFu, wf);
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                acc = fmaf(wf[j], xc[j], acc);
+            }
+            hs_nvfp4_dequant8(q.y, s2 & 0xFFu, wf);
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                acc = fmaf(wf[j], xc[8u + j], acc);
+            }
+            hs_nvfp4_dequant8(q.z, s2 >> 8, wf);
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                acc = fmaf(wf[j], xc[16u + j], acc);
+            }
+            hs_nvfp4_dequant8(q.w, s2 >> 8, wf);
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                acc = fmaf(wf[j], xc[24u + j], acc);
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_xor_sync(kQw4FullMask, acc, off);
+        }
+        if (lane == 0u) {
+            const unsigned long long k = qw4_hs_pack(acc * __ldg(&s_row[row]), row);
+            if (k > local_best) {
+                local_best = k;
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        warp_best[warp] = local_best;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        unsigned long long best = warp_best[0];
+#pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) {
+            if (warp_best[w] > best) {
+                best = warp_best[w];
+            }
+        }
+        partial[blockIdx.x] = best;
+    }
+}
+
+// qw4_head_screen_draft_nvfp4_final. Grid 1 x 256: argmax over the `n_partial` per-block keys -> out_token[0].
+__global__ void qw4_head_screen_draft_nvfp4_final(const unsigned long long* partial, uint32_t n_partial,
+                                                  int32_t* out_token) {
+    __shared__ unsigned long long warp_best[8];
+    unsigned long long            best = 0ull;
+    for (uint32_t i = threadIdx.x; i < n_partial; i += 256u) {
+        const unsigned long long k = partial[i];
+        if (k > best) {
+            best = k;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const unsigned long long o = __shfl_xor_sync(kQw4FullMask, best, off);
+        if (o > best) {
+            best = o;
+        }
+    }
+    if ((threadIdx.x & 31u) == 0u) {
+        warp_best[threadIdx.x >> 5] = best;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        unsigned long long b = warp_best[0];
+#pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) {
+            if (warp_best[w] > b) {
+                b = warp_best[w];
+            }
+        }
+        *out_token = b == 0ull ? 0 : static_cast<int32_t>(qw4_hs_unpack_row(b));
+    }
+}
+
 } // namespace stator::qwen4::detail
 
 // ===================================================================================================================
@@ -699,6 +949,68 @@ Status qw4_head_screen_batch(CudaStream& s, const HeadScreenState& st, const Qw4
         d_ctrl, work_arr, batch_bucket, out_tokens.dev_ptr<int32_t>());
     e = cudaGetLastError();
     if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_finalize_batch");
+    return Status::Ok();
+}
+
+Status head_screen_build_draft_nvfp4(CudaDevice& dev, CudaStream& s, const BufferView& lm_head, uint32_t vocab,
+                                     uint32_t dim, HeadScreenState* st) {
+    if (st == nullptr) return hs_bad("head_screen_build_draft_nvfp4: null state");
+    if (vocab == 0 || dim == 0 || (dim % 32u) != 0 || dim > kHeadScreenMaxDim) {
+        return hs_bad("head_screen_build_draft_nvfp4: need V > 0, D % 32 == 0, D <= 8192");
+    }
+    if (!lm_head.valid() || lm_head.size < uint64_t(vocab) * dim * 2u || (lm_head.dev_addr % 16u) != 0u) {
+        return hs_bad("head_screen_build_draft_nvfp4: lm_head view too small / not 16-byte aligned");
+    }
+    CudaBuffer wq, sb, srow, partial;
+    Status     r = dev.alloc_device(uint64_t(vocab) * (dim / 2u), 256, &wq);
+    if (!r.ok()) return r;
+    r = dev.alloc_device(uint64_t(vocab) * (dim / 16u), 256, &sb);
+    if (!r.ok()) return r;
+    r = dev.alloc_device(uint64_t(vocab) * 4u, 256, &srow);
+    if (!r.ok()) return r;
+    r = dev.alloc_device(uint64_t(kDraftNvfp4MaxBlocks) * 8u, 256, &partial);
+    if (!r.ok()) return r;
+
+    detail::qw4_head_screen_draft_quant<<<dim3(vocab), dim3(256), 0, hs_raw(s)>>>(
+        lm_head.dev_ptr<const uint16_t>(), wq.view().dev_ptr<uint8_t>(), sb.view().dev_ptr<uint8_t>(),
+        srow.view().dev_ptr<float>(), dim);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_draft_quant");
+    r = s.synchronize();
+    if (!r.ok()) return r;
+    st->draft_w_q     = std::move(wq);
+    st->draft_sb      = std::move(sb);
+    st->draft_s_row   = std::move(srow);
+    st->draft_partial = std::move(partial);
+    st->draft_vocab   = vocab;
+    st->draft_dim     = dim;
+    return Status::Ok();
+}
+
+Status qw4_head_screen_draft_nvfp4(CudaStream& s, const HeadScreenState& st, const BufferView& x,
+                                   const BufferView& out_token) {
+    if (!st.draft_valid()) return hs_bad("qw4_head_screen_draft_nvfp4: draft head not built");
+    const uint32_t V = st.draft_vocab;
+    const uint32_t D = st.draft_dim;
+    if (!x.valid() || x.size < uint64_t(D) * 2u || (x.dev_addr % 16u) != 0u) {
+        return hs_bad("qw4_head_screen_draft_nvfp4: x view too small / not 16-byte aligned");
+    }
+    if (!out_token.valid() || out_token.size < 4u) return hs_bad("qw4_head_screen_draft_nvfp4: out_token view too small");
+
+    const cudaStream_t  cs      = hs_raw(s);
+    unsigned long long* partial = st.draft_partial.view().dev_ptr<unsigned long long>();
+    const uint32_t      g       = std::min<uint32_t>((V + 7u) / 8u, kDraftNvfp4MaxBlocks);
+    const size_t        smem    = size_t(D + D / 32u) * sizeof(float);
+    if (smem > 48u * 1024u) return hs_bad("qw4_head_screen_draft_nvfp4: x staging exceeds 48 KiB");
+    detail::qw4_head_screen_draft_nvfp4_pass<<<dim3(g), dim3(256), smem, cs>>>(
+        st.draft_w_q.view().dev_ptr<const uint8_t>(), st.draft_sb.view().dev_ptr<const uint8_t>(),
+        st.draft_s_row.view().dev_ptr<const float>(), x.dev_ptr<const uint16_t>(), partial, V, D);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_draft_nvfp4_pass");
+    detail::qw4_head_screen_draft_nvfp4_final<<<dim3(1), dim3(256), 0, cs>>>(partial, g,
+                                                                           out_token.dev_ptr<int32_t>());
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_draft_nvfp4_final");
     return Status::Ok();
 }
 

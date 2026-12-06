@@ -17,6 +17,9 @@
 //      ring_commit : the verify pass's own state) == a sequential R = 1 chain, bit for bit (GDN state, conv ring, per-row
 //      y / out rows); qsa_compress(R) + qsa_tail_commit(a) == a sequential qsa_compress(1) + qsa_tail_commit(1) chain
 //      (tail + committed pool groups), with default and non-default k_stride.
+//   4. (v0.7 C) Deferring the trailing j = K MTP KV-completion row to the full-accept branch: committed MTP tail, committed
+//      MTP pool groups, mtp_krows[0..a-1] and spec_xprev are bit-identical to the eager K + 1 row chain for every a.
+//   (3c also pins the v0.7 default adaptive ceiling kDefaultMtpK = 3 with STATOR_QWEN4_MTP_K / rollback overrides.)
 //
 // Seed: `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED (0x.. ok); default fixed. Exit: 0 pass, 1 fail, 77 no CUDA
 // device (property 3 still runs first), 2 usage.
@@ -316,7 +319,16 @@ void prop_env_and_optimizer() {
             Qwen4MtpOptimizer o = make_opt(0, true, MtpEnvK::Kind::Unset, 0);
             if (o.enabled() || o.select_k() != 0u || o.use_device_verdict()) t.fail("engine_k=0 must disable");
         }
-        // adaptive default: ceiling min(4, engine_k)
+        // adaptive default: ceiling min(kDefaultMtpK = 3 (v0.7), engine_k)
+        static_assert(kDefaultMtpK == 3u, "v0.7 kDefaultMtpK must be 3");
+        {
+            Qwen4MtpOptimizer o4 = make_opt(4, true, MtpEnvK::Kind::Unset, 0);
+            if (o4.max_k() != 3u || o4.select_k() != 3u) t.fail("v0.7: engine_k=4 adaptive ceiling must be 3");
+            Qwen4MtpOptimizer f4 = make_opt(7, true, MtpEnvK::Kind::Fixed, 4);
+            if (f4.select_k() != 4u) t.fail("v0.7: STATOR_QWEN4_MTP_K=4 must still pin K=4 above the default ceiling");
+            Qwen4MtpOptimizer r4 = make_opt(4, false, MtpEnvK::Kind::Unset, 0);
+            if (r4.select_k() != 4u) t.fail("v0.7: STATOR_NO_V02_MTP rollback must keep the engine depth 4");
+        }
         for (uint32_t engine_k = 1; engine_k <= kMaxMtpK; ++engine_k) {
             const uint32_t want = std::min(kDefaultMtpK, engine_k);
             Qwen4MtpOptimizer o = make_opt(engine_k, true, MtpEnvK::Kind::Unset, 0);
@@ -995,6 +1007,144 @@ void prop_commit_parity() {
     chk(t_pool.bad == 0, "QSA pool: committed groups of qsa_compress(R) == sequential qsa_compress(1) chain (%zu bad)", t_pool.bad);
 }
 
+// =================================================================================================================
+// Property 4 (v0.7 C): deferring the trailing j = K MTP KV-completion row to the full-accept branch is exact.
+//
+// Mirrors spec_step at the level of the buffers the deferral reorders. The MTP draft row j (QSA side of encode_attn in
+// Mode::MtpDraft) runs qsa_compress(1 row at P_c + j, tail = mtp_tail_work, MTP pool), keeps its raw indexer-k row in
+// mtp_krows[j], then qsa_tail_commit(1) into mtp_tail_work, and overwrites the pre-mixer stream sc.X. The trunk verify pass
+// writes ONLY trunk planes plus sc.X. commit_verify then does qsa_tail_commit(mtp_krows, committed MTP tail,
+// accepted = a) and copies sc.X row a - 1 into st->spec_xprev.
+//   eager    (v0.2 .. v0.6): rows 0..K, verify, commit(a)                         for every a = 1..K + 1
+//   deferred (v0.7)        : rows 0..K - 1, verify, [a == K + 1: Xprev copy, row K], commit(a, xprev_saved)
+// Required: committed MTP tail (the ONLY MTP QSA state the next step reads, via its tail_work copy), the committed
+// MTP pool groups (< (P_c + a) / 4), mtp_krows[0 .. a - 1] and spec_xprev are bit-identical. The Xprev check also pins the
+// hazard: without the early copy the deferred row's sc.X writes would corrupt spec_xprev.
+// =================================================================================================================
+void prop_deferred_tail_once(uint32_t k_draft, Tally& t_tail, Tally& t_pool, Tally& t_krow, Tally& t_xprev) {
+    const uint32_t R      = k_draft + 1u;
+    const uint32_t pos0   = g_rng.below(3) == 0u ? 4u * g_rng.below(40) + g_rng.below(4) : g_rng.below(300);
+    const uint32_t groups = (pos0 + R) / QW4_QSA_RATIO + 1u;
+    const uint64_t row_b  = uint64_t(QW4_QSA_DIM) * 2u;
+    constexpr uint32_t kXw = 64; // stand-in pre-mixer stream width (BF16 elements per row)
+    const uint64_t x_row_b = uint64_t(kXw) * 2u;
+
+    const Buf kr     = buf_from(rbf16(size_t(R) * QW4_QSA_DIM, -2.0f, 2.0f));            // MTP raw k row of chain step j
+    const Buf tail_c = buf_from(rbf16(size_t(QW4_QSA_RATIO) * QW4_QSA_DIM, -2.0f, 2.0f)); // committed MTP tail
+    const Buf wn     = buf_from(rbf16(QW4_QSA_DIM, -0.5f, 0.5f));
+    std::vector<float> invf(QW4_ROT_PAIRS);
+    rope_inv_freq_fp32(kRopeTheta, invf.data());
+    const Buf inv  = buf_from(invf);
+    const Buf tr_k = buf_from(rbf16(size_t(R) * QW4_QSA_DIM, -2.0f, 2.0f)); // trunk verify stand-in inputs
+    const Buf xv   = buf_from(rbf16(size_t(R) * kXw, -4.0f, 4.0f));         // verify's pre-mixer rows
+
+    struct Side {
+        Buf tail_work, pool, krows, tail, X, xprev, tr_tail, tr_pool;
+    };
+    auto make_side = [&]() {
+        Side s;
+        s.tail_work = buf_from(image(tail_c));
+        s.pool      = make_buf(uint64_t(groups) * row_b);
+        s.krows     = make_buf(uint64_t(R) * row_b);
+        s.tail      = buf_from(image(tail_c));
+        s.X         = make_buf(uint64_t(R) * x_row_b);
+        s.xprev     = make_buf(x_row_b);
+        s.tr_tail   = buf_from(image(tail_c));
+        s.tr_pool   = make_buf(uint64_t(groups) * row_b);
+        return s;
+    };
+    // MTP draft row j (QSA side) + its sc.X clobber.
+    auto mtp_row = [&](CudaStream& cs, const Side& s, uint32_t j) -> Status {
+        const BufferView kj = kr.at(uint64_t(j) * row_b, row_b);
+        QsaCompressArgs  ca{};
+        ca.k_rows = kj; ca.tail = s.tail_work.view(); ca.w_norm = wn.view(); ca.inv_freq = inv.view();
+        ca.pool = s.pool.view(); ca.pos0 = pos0 + j; ca.rows = 1; ca.k_stride = 0;
+        PROP_TRY(K().qsa_compress(cs, ca));
+        PROP_TRY(cs.copy_d2d_async(s.krows.at(uint64_t(j) * row_b, row_b), kj, row_b));
+        QsaTailCommitArgs tc{};
+        tc.k_rows = kj; tc.tail = s.tail_work.view(); tc.pos0 = pos0 + j; tc.accepted = 1; tc.k_stride = 0;
+        PROP_TRY(K().qsa_tail_commit(cs, tc));
+        return cs.memset_async(s.X.view(), static_cast<int>(0x5A + j), s.X.bytes());
+    };
+    // Trunk verify stand-in: trunk QSA planes only + writes sc.X rows 0..R-1.
+    auto verify = [&](CudaStream& cs, const Side& s) -> Status {
+        QsaCompressArgs ca{};
+        ca.k_rows = tr_k.view(); ca.tail = s.tr_tail.view(); ca.w_norm = wn.view(); ca.inv_freq = inv.view();
+        ca.pool = s.tr_pool.view(); ca.pos0 = pos0; ca.rows = R; ca.k_stride = 0;
+        PROP_TRY(K().qsa_compress(cs, ca));
+        return cs.copy_d2d_async(s.X.view(), xv.view(), uint64_t(R) * x_row_b);
+    };
+    auto commit = [&](CudaStream& cs, const Side& s, uint32_t a, bool xprev_saved) -> Status {
+        QsaTailCommitArgs tc{};
+        tc.k_rows = s.krows.view(); tc.tail = s.tail.view(); tc.pos0 = pos0; tc.accepted = a; tc.k_stride = QW4_QSA_DIM;
+        PROP_TRY(K().qsa_tail_commit(cs, tc));
+        if (!xprev_saved) {
+            PROP_TRY(cs.copy_d2d_async(s.xprev.view(), s.X.at(uint64_t(a - 1u) * x_row_b, x_row_b), x_row_b));
+        }
+        return Status::Ok();
+    };
+
+    for (uint32_t a = 1; a <= R; ++a) {
+        const Side e = make_side();
+        const Side d = make_side();
+        if (!run_ok("deferred tail: eager chain (rows 0..K) + verify + commit", [&](CudaStream& cs) {
+                for (uint32_t j = 0; j <= k_draft; ++j) PROP_TRY(mtp_row(cs, e, j));
+                PROP_TRY(verify(cs, e));
+                return commit(cs, e, a, false);
+            })) {
+            return;
+        }
+        // Deferred: the chain and the verify are separate frames (separate syncs), exactly like spec_step.
+        if (!run_ok("deferred tail: chain rows 0..K-1", [&](CudaStream& cs) {
+                for (uint32_t j = 0; j < k_draft; ++j) PROP_TRY(mtp_row(cs, d, j));
+                return Status::Ok();
+            })) {
+            return;
+        }
+        if (!run_ok("deferred tail: verify", [&](CudaStream& cs) { return verify(cs, d); })) {
+            return;
+        }
+        const bool full = a == R;
+        if (!run_ok("deferred tail: [Xprev + row K] + commit", [&](CudaStream& cs) {
+                if (full) {
+                    PROP_TRY(cs.copy_d2d_async(d.xprev.view(), d.X.at(uint64_t(k_draft) * x_row_b, x_row_b), x_row_b));
+                    PROP_TRY(mtp_row(cs, d, k_draft));
+                }
+                return commit(cs, d, a, full);
+            })) {
+            return;
+        }
+        if (!same_bytes(e.tail, d.tail, e.tail.bytes())) {
+            t_tail.fail("K=%u pos0=%u a=%u: committed MTP tail differs (deferred row K)", k_draft, pos0, a);
+        }
+        const uint64_t committed_groups = (pos0 + a) / QW4_QSA_RATIO;
+        if (!same_bytes(e.pool, d.pool, committed_groups * row_b)) {
+            t_pool.fail("K=%u pos0=%u a=%u: committed MTP pool groups < %" PRIu64 " differ", k_draft, pos0, a, committed_groups);
+        }
+        if (!same_bytes(e.krows, d.krows, uint64_t(a) * row_b)) {
+            t_krow.fail("K=%u pos0=%u a=%u: mtp_krows[0..a-1] differ", k_draft, pos0, a);
+        }
+        if (!same_bytes(e.xprev, d.xprev, x_row_b) || std::memcmp(d.xprev.h(), xv.h() + uint64_t(a - 1u) * x_row_b, x_row_b) != 0) {
+            t_xprev.fail("K=%u pos0=%u a=%u: spec_xprev != verify row a-1", k_draft, pos0, a);
+        }
+        ++t_tail.seen;
+    }
+}
+
+void prop_deferred_tail() {
+    section("Property 4 (v0.7 C): trailing j = K MTP row deferred to full accept == eager K + 1 row chain");
+    Tally t_tail, t_pool, t_krow, t_xprev;
+    for (uint32_t round = 0; round < 3; ++round) {
+        for (uint32_t k = 1; k <= kMaxMtpK; ++k) {
+            prop_deferred_tail_once(k, t_tail, t_pool, t_krow, t_xprev);
+        }
+    }
+    chk(t_tail.bad == 0 && t_tail.seen > 0, "committed MTP QSA tail: deferred == eager for every a = 1..K+1, %zu commits (%zu bad)", t_tail.seen, t_tail.bad);
+    chk(t_pool.bad == 0, "committed MTP landmark pool groups: deferred == eager (%zu bad)", t_pool.bad);
+    chk(t_krow.bad == 0, "mtp_krows[0..a-1] consumed by commit_verify: deferred == eager (%zu bad)", t_krow.bad);
+    chk(t_xprev.bad == 0, "spec_xprev == verify pre-mixer row a-1 (Xprev saved before the deferred row) (%zu bad)", t_xprev.bad);
+}
+
 bool parse_u64(const char* s, uint64_t* out) {
     if (s == nullptr || s[0] == '\0') {
         return false;
@@ -1080,6 +1230,7 @@ int main(int argc, char** argv) {
 
     prop_pos_and_verdict();
     prop_commit_parity();
+    prop_deferred_tail();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");
