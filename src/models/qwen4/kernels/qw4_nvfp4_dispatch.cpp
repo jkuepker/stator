@@ -267,6 +267,11 @@ bool grouped_gemv_enabled() noexcept {
     return !env_value_disables(std::getenv(kGroupedGemvDisableEnv)); // re-read on every call
 }
 
+bool hw_fp4_mma_enabled() noexcept {
+    // Re-read env on every call (tests toggle it at runtime) and require runtime compute capability >= sm_120.
+    return !env_value_disables(std::getenv(kHwFp4MmaDisableEnv)) && detail::device_supports_hw_fp4_mma();
+}
+
 // =================================================================================================================
 // Weight binding
 // =================================================================================================================
@@ -530,8 +535,9 @@ bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs
     m.rows      = R;
     m.top_k     = K;
     m.n_experts = E;
-    m.d_model   = D;
-    m.d_ff      = I;
+    m.d_model    = D;
+    m.d_ff       = I;
+    m.preserve_h = false;
     QW4N_MTRY(detail::launch_nvfp4_moe_experts_mma(st, m));
     // 6. Exact combine (ascending expert id) + shared expert gate + fused HcWrite: the ONLY caller-visible write.
     QW4N_MTRY(k.moe_combine(s, combine_args(a)));
