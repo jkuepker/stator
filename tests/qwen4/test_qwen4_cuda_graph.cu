@@ -1377,20 +1377,24 @@ void test_head_screen_2tier_nvfp4(CudaDevice& dev) {
                   "batch mixed B=5: per-slot Tier-1 / Tier-2 / Full-Fallback flags exact");
         }
 
-        // 3b. CUDA Graph capture ONCE (bucket=16) and replay across: all-Tier-1 (B=16), Tier-2 subset (B=3),
-        //     and full-fallback (B=1), plus STATOR_NO_V08_NVFP4_HEAD_SCREEN=1 batch check!
+        // 3b. CUDA Graph capture ONCE (bucket=16) and replay across: all-Tier-1 (B=16), Tier-2 subset (B=3, slot 1 = Tier2),
+        //     active-slot Tier-2 -> Tier-1 transition (B=3, slot 1 = Tier1), and full-fallback (B=1), plus exact logit bits!
         {
             const uint32_t bucket = 16;
             GraphKey key{};
             key.step_kind = 4u; key.rows = 1u; key.batch_bucket = bucket; key.spec_mode = 0xE8u; key.flags = 8u;
             const BufferView out_b = tok_hs.view(static_cast<uint64_t>(kTokGuard) * 4u, static_cast<uint64_t>(bucket) * 4u);
-            uint32_t graph_mism = 0u, tier_flags_ok = 0u;
-            const uint32_t kBs[3] = {16u, 3u, 1u};
-            for (uint32_t step = 0; step < 3u; ++step) {
+            uint32_t graph_mism = 0u, logit_mism = 0u, tier_flags_ok = 0u;
+            const uint32_t kBs[4] = {16u, 3u, 3u, 1u};
+            for (uint32_t step = 0; step < 4u; ++step) {
                 const uint32_t B = kBs[step];
                 ctrl.as<Qw4BatchCtrl>()->active_count = B;
                 for (uint32_t b = 0; b < B; ++b) {
-                    const std::vector<uint16_t>& src = (step == 0u) ? x_t1 : ((step == 1u && b == 1u) ? x_t2 : ((step == 2u) ? x_fb : x_t1));
+                    const std::vector<uint16_t>& src =
+                        (step == 0u) ? x_t1 :
+                        (step == 1u) ? ((b == 1u) ? x_t2 : x_t1) :
+                        (step == 2u) ? x_t1 : // slot 1 transitions Tier 2 -> Tier 1 while active!
+                        x_fb;
                     std::memcpy(bx.as<uint16_t>() + static_cast<size_t>(b) * D, src.data(), D * 2u);
                 }
                 int32_t* th = tok_hs.as<int32_t>();
@@ -1414,7 +1418,13 @@ void test_head_screen_2tier_nvfp4(CudaDevice& dev) {
                 check_ok(s.synchronize(), "sync graph batch");
 
                 for (uint32_t b = 0; b < B; ++b) {
-                    if (th[kTokGuard + b] != tok_ref.as<int32_t>()[b]) ++graph_mism;
+                    const int32_t rtok = tok_ref.as<int32_t>()[b];
+                    if (th[kTokGuard + b] != rtok) ++graph_mism;
+                    uint32_t a_bits = 0, b_bits = 0;
+                    const float ref_l_b = logits.as<float>()[static_cast<size_t>(b) * V + static_cast<size_t>(rtok)];
+                    std::memcpy(&a_bits, &bwk[b].out_logit, 4);
+                    std::memcpy(&b_bits, &ref_l_b, 4);
+                    if (a_bits != b_bits) ++logit_mism;
                 }
                 if (step == 0u) {
                     bool all_t1 = true;
@@ -1422,12 +1432,77 @@ void test_head_screen_2tier_nvfp4(CudaDevice& dev) {
                     if (all_t1) ++tier_flags_ok;
                 } else if (step == 1u) {
                     if (bwk[0].used_tier2 == 0u && bwk[1].used_tier2 == 1u && bwk[1].used_fallback == 0u && bwk[2].used_tier2 == 0u) ++tier_flags_ok;
+                } else if (step == 2u) {
+                    if (bwk[0].used_tier2 == 0u && bwk[1].used_tier2 == 0u && bwk[1].used_fallback == 0u && bwk[2].used_tier2 == 0u) ++tier_flags_ok;
                 } else {
                     if (bwk[0].used_tier2 == 1u && bwk[0].used_fallback == 1u) ++tier_flags_ok;
                 }
             }
-            check(graph_mism == 0u && tier_flags_ok == 3u,
-                  "graph-captured 2-tier batch (bucket=16): 0 mismatches & exact per-slot Tier-1/Tier-2/Full states across B=16,3,1");
+            check(graph_mism == 0u && logit_mism == 0u && tier_flags_ok == 4u,
+                  "graph-captured 2-tier batch (bucket=16): 0 token & logit-bit mismatches + Tier-2->Tier-1 active-slot transition");
+
+            // 3c. Exercise buckets 2 and 4 (pass1_nvfp4_batch<2>/<4> and pass1_batch<2,true>/<4,true>)
+            for (const uint32_t bkt : {2u, 4u}) {
+                const uint32_t B = bkt;
+                ctrl.as<Qw4BatchCtrl>()->active_count = B;
+                for (uint32_t b = 0; b < B; ++b) {
+                    const std::vector<uint16_t>& src = (b == B - 1u) ? x_t2 : x_t1;
+                    std::memcpy(bx.as<uint16_t>() + static_cast<size_t>(b) * D, src.data(), D * 2u);
+                }
+                int32_t* th = tok_hs.as<int32_t>();
+                for (uint32_t i = 0; i < kMaxHeadScreenBatch + 2u * kTokGuard; ++i) th[i] = kTokCanary;
+                check_ok(qw4_head_screen_batch(s, st, d_ctrl, bw.view(), bx.view(), bkt, out_b),
+                         "batch bucket=" + std::to_string(bkt));
+                std::vector<Qw4HeadScreenWork> bwk(B);
+                check_ok(s.copy_d2h_async(bwk.data(), st.batch_work.view(0, static_cast<uint64_t>(B) * sizeof(Qw4HeadScreenWork)),
+                                          static_cast<uint64_t>(B) * sizeof(Qw4HeadScreenWork)),
+                         "copy bkt batch_work");
+                check_ok(s.synchronize(), "sync bkt batch");
+                bool ok = true;
+                for (uint32_t b = 0; b < B; ++b) {
+                    const std::vector<uint16_t>& src = (b == B - 1u) ? x_t2 : x_t1;
+                    float rl_b = 0.0f;
+                    const uint32_t rt_b = ref_top1(w, src, V, D, &rl_b);
+                    uint32_t a_bits = 0, b_bits = 0;
+                    std::memcpy(&a_bits, &bwk[b].out_logit, 4);
+                    std::memcpy(&b_bits, &rl_b, 4);
+                    if (static_cast<uint32_t>(th[kTokGuard + b]) != rt_b || a_bits != b_bits) ok = false;
+                    const uint32_t exp_t2 = (b == B - 1u) ? 1u : 0u;
+                    if (bwk[b].used_tier2 != exp_t2 || bwk[b].used_fallback != 0u) ok = false;
+                }
+                check(ok, "2-tier batch bucket=" + std::to_string(bkt) + ": 0-bit-diff token/logit + selective Tier-2");
+            }
+
+            // 3d. R=1 2-tier CUDA Graph capture & multi-replay across Tier 1 -> Tier 2 -> Full Fallback -> Tier 1
+            {
+                GraphKey k1{};
+                k1.step_kind = 4u; k1.rows = 1u; k1.batch_bucket = 1u; k1.spec_mode = 0xE9u; k1.flags = 9u;
+                const std::vector<uint16_t>* seq_x[4] = {&x_t1, &x_t2, &x_fb, &x_t1};
+                const uint32_t exp_t2[4] = {0u, 1u, 1u, 0u};
+                const uint32_t exp_fb[4] = {0u, 0u, 1u, 0u};
+                uint32_t ok_steps = 0u;
+                for (uint32_t step = 0; step < 4u; ++step) {
+                    std::memcpy(bx.host(), seq_x[step]->data(), D * 2u);
+                    Status gs = s.has_graph(k1) ? s.launch_graph(k1)
+                                                : s.capture_and_launch(k1, [&]() {
+                                                      return qw4_head_screen_candidates(s, st, bw.view(), bx.view(), ot.view(), ol.view());
+                                                  });
+                    if (!check_ok(gs, "R=1 graph step")) break;
+                    Qw4HeadScreenWork wk1{};
+                    check_ok(head_screen_read_work(s, st, &wk1), "R=1 graph read work");
+                    float rl1 = 0.0f;
+                    const uint32_t rt1 = ref_top1(w, *seq_x[step], V, D, &rl1);
+                    uint32_t a_bits = 0, b_bits = 0;
+                    const float got_l1 = *ol.as<float>();
+                    std::memcpy(&a_bits, &got_l1, 4);
+                    std::memcpy(&b_bits, &rl1, 4);
+                    if (static_cast<uint32_t>(*ot.as<int32_t>()) == rt1 && a_bits == b_bits &&
+                        wk1.used_tier2 == exp_t2[step] && wk1.used_fallback == exp_fb[step]) {
+                        ++ok_steps;
+                    }
+                }
+                check(ok_steps == 4u, "graph-captured R=1 2-tier HeadScreen: 0-bit-diff & Tier-1/Tier-2/Full states across 4 replays");
+            }
 
             // STATOR_NO_V08_NVFP4_HEAD_SCREEN=1 on batch
             setenv("STATOR_NO_V08_NVFP4_HEAD_SCREEN", "1", 1);
@@ -1447,6 +1522,161 @@ void test_head_screen_2tier_nvfp4(CudaDevice& dev) {
                       bwk[0].used_tier2 == 0u && bwk[1].used_tier2 == 0u,
                   "STATOR_NO_V08_NVFP4_HEAD_SCREEN=1 on batch: FP8 path exact");
         }
+    }
+
+    // 4. F1 Counterexample property tests: subnormal BF16 weights + large x, and subnormal x + large weights
+    //    (must NEVER flush subnormal bounds to zero under --use_fast_math / -ftz=true).
+    {
+        const uint32_t V = 2, D = 2048;
+        // 4a. Subnormal BF16 weights 0x0040 (2^-127) with x = all 1e10 (exact logit ~ 1.20e-25 > row 0 ~ 5e-26)
+        {
+            std::vector<uint16_t> w(static_cast<size_t>(V) * D, 0);
+            w[0] = f2bf(5.0e-36f);
+            for (uint32_t d = 0; d < D; ++d) w[D + d] = 0x0040u; // 2^-127 BF16 subnormal
+            std::vector<uint16_t> x(D, f2bf(1.0e10f));
+            Buf bw = alloc(dev, static_cast<uint64_t>(V) * D * 2u);
+            Buf bx = alloc(dev, static_cast<uint64_t>(D) * 2u);
+            Buf ot = alloc(dev, 4u);
+            Buf ol = alloc(dev, 4u);
+            std::memcpy(bw.host(), w.data(), w.size() * 2u);
+            std::memcpy(bx.host(), x.data(), x.size() * 2u);
+            HeadScreenState st;
+            if (!check_ok(build_2tier_hs(dev, s, bw.view(), V, D, &st), "F1a build")) return;
+            check_ok(qw4_head_screen_candidates(s, st, bw.view(), bx.view(), ot.view(), ol.view()), "F1a run");
+            Qw4HeadScreenWork wk{};
+            check_ok(head_screen_read_work(s, st, &wk), "F1a read");
+            float rl = 0.0f;
+            const uint32_t rt = ref_top1(w, x, V, D, &rl);
+            uint32_t a_bits = 0, b_bits = 0;
+            const float gl = *ol.as<float>();
+            std::memcpy(&a_bits, &gl, 4);
+            std::memcpy(&b_bits, &rl, 4);
+            check(rt == 1u && *ot.as<int32_t>() == 1 && a_bits == b_bits && wk.used_fallback == 0u,
+                  "F1a subnormal weight (2^-127) + large x (1e10): 0-bit-diff exact winner 1 (cand=" +
+                      std::to_string(wk.num_cand) + ")");
+        }
+
+        // 4b. Tiny subnormal weight 0x0001 (2^-133) with x = all 1e15 (coeff4 < FLT_MIN)
+        {
+            std::vector<uint16_t> w(static_cast<size_t>(V) * D, 0);
+            w[0] = f2bf(5.0e-39f); // 5e-39 * 1e15 = 5e-24 < 256 * 2^-133 * 1e15 (~2.35e-23)
+            for (uint32_t d = 0; d < 256u; ++d) w[D + d] = 0x0001u;
+            std::vector<uint16_t> x(D, f2bf(1.0e15f));
+            Buf bw = alloc(dev, static_cast<uint64_t>(V) * D * 2u);
+            Buf bx = alloc(dev, static_cast<uint64_t>(D) * 2u);
+            Buf ot = alloc(dev, 4u);
+            Buf ol = alloc(dev, 4u);
+            std::memcpy(bw.host(), w.data(), w.size() * 2u);
+            std::memcpy(bx.host(), x.data(), x.size() * 2u);
+            HeadScreenState st;
+            if (!check_ok(build_2tier_hs(dev, s, bw.view(), V, D, &st), "F1b build")) return;
+            check_ok(qw4_head_screen_candidates(s, st, bw.view(), bx.view(), ot.view(), ol.view()), "F1b run");
+            check_ok(s.synchronize(), "F1b sync");
+            float rl = 0.0f;
+            const uint32_t rt = ref_top1(w, x, V, D, &rl);
+            uint32_t a_bits = 0, b_bits = 0;
+            const float gl = *ol.as<float>();
+            std::memcpy(&a_bits, &gl, 4);
+            std::memcpy(&b_bits, &rl, 4);
+            check(rt == 1u && *ot.as<int32_t>() == 1 && a_bits == b_bits,
+                  "F1b tiny subnormal weight (2^-133) + x (1e15): 0-bit-diff exact winner 1");
+        }
+
+        // 4c. Symmetric: subnormal x (0x0040 = 2^-127) + large weights (row 0 = 1e24 on 1 elem -> 5.9e-15, row 1 = 1e22 on 2048 -> 1.2e-13)
+        {
+            std::vector<uint16_t> w(static_cast<size_t>(V) * D, 0);
+            w[0] = f2bf(1.0e24f);
+            for (uint32_t d = 0; d < D; ++d) w[D + d] = f2bf(1.0e22f);
+            std::vector<uint16_t> x(D, 0x0040u);
+            Buf bw = alloc(dev, static_cast<uint64_t>(V) * D * 2u);
+            Buf bx = alloc(dev, static_cast<uint64_t>(D) * 2u);
+            Buf ot = alloc(dev, 4u);
+            Buf ol = alloc(dev, 4u);
+            std::memcpy(bw.host(), w.data(), w.size() * 2u);
+            std::memcpy(bx.host(), x.data(), x.size() * 2u);
+            HeadScreenState st;
+            if (!check_ok(build_2tier_hs(dev, s, bw.view(), V, D, &st), "F1c build")) return;
+            check_ok(qw4_head_screen_candidates(s, st, bw.view(), bx.view(), ot.view(), ol.view()), "F1c run");
+            check_ok(s.synchronize(), "F1c sync");
+            float rl = 0.0f;
+            const uint32_t rt = ref_top1(w, x, V, D, &rl);
+            uint32_t a_bits = 0, b_bits = 0;
+            const float gl = *ol.as<float>();
+            std::memcpy(&a_bits, &gl, 4);
+            std::memcpy(&b_bits, &rl, 4);
+            check(rt == 1u && *ot.as<int32_t>() == 1 && a_bits == b_bits,
+                  "F1c subnormal x (2^-127) + large weight: 0-bit-diff exact winner 1");
+        }
+    }
+
+    // 5. ULP-level near-ties and non-finite (Inf / NaN) inputs
+    {
+        const uint32_t V = 128, D = 256;
+        Rng rng(0x11112222ULL);
+        std::vector<uint16_t> w(static_cast<size_t>(V) * D);
+        fill_bf16(w.data(), w.size(), rng, 1.0f);
+        // Row 10 and Row 77 identical except 1 BF16 ULP in element 0 (row 77 wins by 1 ULP on x > 0)
+        std::memcpy(w.data() + static_cast<size_t>(10) * D, w.data() + static_cast<size_t>(77) * D, D * 2u);
+        w[static_cast<size_t>(77) * D] = f2bf(1.0f);
+        w[static_cast<size_t>(10) * D] = static_cast<uint16_t>(f2bf(1.0f) - 1u); // 1 BF16 ULP lower
+
+        Buf bw = alloc(dev, static_cast<uint64_t>(V) * D * 2u);
+        std::memcpy(bw.host(), w.data(), w.size() * 2u);
+        HeadScreenState st;
+        if (!check_ok(build_2tier_hs(dev, s, bw.view(), V, D, &st), "ULP/Inf build")) return;
+        Buf bx = alloc(dev, static_cast<uint64_t>(D) * 2u);
+        Buf ot = alloc(dev, 4u);
+        Buf ol = alloc(dev, 4u);
+
+        // 5a. ULP near-tie
+        std::vector<uint16_t> xu(D);
+        std::memcpy(xu.data(), w.data() + static_cast<size_t>(77) * D, D * 2u);
+        xu[0] = f2bf(2.0f); // positive -> row 77 beats row 10 by 2 * 1 ULP
+        std::memcpy(bx.host(), xu.data(), D * 2u);
+        check_ok(qw4_head_screen_candidates(s, st, bw.view(), bx.view(), ot.view(), ol.view()), "ULP tie run");
+        check_ok(s.synchronize(), "ULP tie sync");
+        float rl = 0.0f;
+        const uint32_t rt = ref_top1(w, xu, V, D, &rl);
+        uint32_t a_bits = 0, b_bits = 0;
+        const float gl = *ol.as<float>();
+        std::memcpy(&a_bits, &gl, 4);
+        std::memcpy(&b_bits, &rl, 4);
+        check(rt == 77u && *ot.as<int32_t>() == 77 && a_bits == b_bits,
+              "ULP-level near-tie (1 BF16 ULP difference): exact winner 77 & 0-bit-diff logit");
+
+        // 5b. Non-finite T (+inf): head_exact_best sets force_fallback=1, prep_tier2 keeps used_tier2=0, full fallback exact
+        std::vector<uint16_t> xi(D, 0);
+        xi[0] = 0x7F80u; // BF16 +inf
+        std::memcpy(bx.host(), xi.data(), D * 2u);
+        check_ok(qw4_head_screen_candidates(s, st, bw.view(), bx.view(), ot.view(), ol.view()), "Inf input run");
+        Qw4HeadScreenWork wk{};
+        check_ok(head_screen_read_work(s, st, &wk), "Inf input read");
+        Buf logits_1 = alloc(dev, static_cast<uint64_t>(V) * 4u);
+        Buf tok_1 = alloc(dev, 4u);
+        Bf16GemvArgs ga{};
+        ga.x = bx.view(); ga.w = bw.view(); ga.y = logits_1.view(); ga.rows = 1u; ga.n = V; ga.k = D; ga.out_f32 = true;
+        check_ok(k.bf16_gemv(s, ga), "Inf ref gemv");
+        SamplerDispatchParams sp_p{};
+        sp_p.logits_f32 = logits_1.view(); sp_p.out_tokens_i32 = tok_1.view();
+        sp_p.rows = 1u; sp_p.vocab_real = V; sp_p.vocab_stride = V;
+        check_ok(st_dispatch_sample_greedy(s, sp_p), "Inf ref greedy");
+        check_ok(s.synchronize(), "Inf sync");
+        check(*ot.as<int32_t>() == *tok_1.as<int32_t>() && wk.force_fallback == 1u && wk.used_tier2 == 0u &&
+                  wk.used_fallback == 1u,
+              "non-finite input (+inf): force_fallback=1, used_tier2=0, used_fallback=1, matches eager GEMV");
+
+        // 5c. NaN input: all logits become NaN -> key maps NaN to -inf, lowest token id 0 wins, matches eager GEMV
+        std::vector<uint16_t> xnan(D, 0);
+        xnan[0] = 0x7FC0u; // BF16 quiet NaN
+        std::memcpy(bx.host(), xnan.data(), D * 2u);
+        check_ok(qw4_head_screen_candidates(s, st, bw.view(), bx.view(), ot.view(), ol.view()), "NaN input run");
+        check_ok(head_screen_read_work(s, st, &wk), "NaN input read");
+        check_ok(k.bf16_gemv(s, ga), "NaN ref gemv");
+        check_ok(st_dispatch_sample_greedy(s, sp_p), "NaN ref greedy");
+        check_ok(s.synchronize(), "NaN sync");
+        check(*ot.as<int32_t>() == *tok_1.as<int32_t>() && wk.force_fallback == 1u && wk.used_tier2 == 0u &&
+                  wk.used_fallback == 1u,
+              "non-finite input (NaN): force_fallback=1, used_tier2=0, used_fallback=1, matches eager GEMV");
     }
 }
 

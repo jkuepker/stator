@@ -116,7 +116,7 @@ inline bool nvfp4_head_screen_enabled() noexcept { return !qw4_env_flag_set("STA
 // hidden state partitioned into 4 block-16-aligned chunks c = 0..3:
 //   |exact_fp32(v) - approx(v)| <= sum_c coeff4[v, c] * ||x_c||_2,
 //   coeff4[v, c] = nextafterf(float(1.002 * (||E_{v,c}||_2 (1 + g) + 2 g ||W_{v,c}||_2)), +inf),
-//   g = 1.01 (D + 4) 2^-24,
+//   g = 1.01 * (max(D, 32) + 6) * 2^-24,
 // (Cauchy-Schwarz per chunk + gamma_n bounds for both FP32 dot products). T is the exact FP32 logit of the
 // approximate argmax row, so every row whose upper bound is below T is provably not the argmax.
 // Tier 1 (NVFP4, ~286 MB) collects up to kMaxHeadScreenCandidates (512) candidates; if > 512 (or force_fallback),

@@ -54,6 +54,47 @@ __device__ __forceinline__ float hs_mul(float a, float b) {
     asm("mul.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
     return r;
 }
+__device__ __forceinline__ float hs_abs(float f) {
+    return __uint_as_float(__float_as_uint(f) & 0x7FFFFFFFu);
+}
+__device__ __forceinline__ float hs_fmax_nonneg(float a, float b) {
+    const uint32_t ua = __float_as_uint(a);
+    const uint32_t ub = __float_as_uint(b);
+    if (ua > 0x7F800000u) return b;
+    if (ub > 0x7F800000u) return a;
+    return __uint_as_float(ua >= ub ? ua : ub);
+}
+// Explicit non-.ftz IEEE conversions (unaffected by --use_fast_math / -ftz=true).
+__device__ __forceinline__ double hs_f2d(float f) {
+    double r;
+    asm("cvt.f64.f32 %0, %1;" : "=d"(r) : "f"(f));
+    return r;
+}
+__device__ __forceinline__ float hs_d2f_rn(double d) {
+    float r;
+    asm("cvt.rn.f32.f64 %0, %1;" : "=f"(r) : "d"(d));
+    return r;
+}
+__device__ __forceinline__ float hs_d2f_ru(double d) {
+    float r;
+    asm("cvt.rp.f32.f64 %0, %1;" : "=f"(r) : "d"(d));
+    return r;
+}
+__device__ __forceinline__ float hs_nextafter_up(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u || u == 0x7F800000u) {
+        return f; // NaN or +inf stays as-is
+    }
+    if (u == 0x80000000u) {
+        u = 0u;
+    }
+    if ((u & 0x80000000u) != 0u) {
+        --u;
+    } else {
+        ++u;
+    }
+    return __uint_as_float(u);
+}
 
 __device__ __forceinline__ bool hs_nonfinite(float f) {
     return (__float_as_uint(f) & 0x7F800000u) == 0x7F800000u;
@@ -129,11 +170,11 @@ __device__ __forceinline__ float hs_warp_sum(float v) {
     return v;
 }
 
-// 256-thread block reductions (all threads must call; `red` holds >= 8 elements).
+// 256-thread block reductions for non-negative values (all threads must call; `red` holds >= 8 elements).
 __device__ __forceinline__ float hs_block_max(float v, float* red) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(kQw4FullMask, v, off));
+        v = hs_fmax_nonneg(v, __shfl_xor_sync(kQw4FullMask, v, off));
     }
     if ((threadIdx.x & 31u) == 0u) {
         red[threadIdx.x >> 5] = v;
@@ -142,7 +183,7 @@ __device__ __forceinline__ float hs_block_max(float v, float* red) {
     float r = red[0];
 #pragma unroll
     for (uint32_t i = 1u; i < 8u; ++i) {
-        r = fmaxf(r, red[i]);
+        r = hs_fmax_nonneg(r, red[i]);
     }
     __syncthreads();
     return r;
@@ -180,32 +221,34 @@ __global__ void qw4_head_screen_quant(const uint16_t* w, uint8_t* wq, float* sca
 
     float amax = 0.0f;
     for (uint32_t d = tid; d < dim; d += 256u) {
-        amax = fmaxf(amax, fabsf(qw4_bf2f(wr[d])));
+        amax = hs_fmax_nonneg(amax, hs_abs(qw4_bf2f(wr[d])));
     }
     amax = hs_block_max(amax, red_f);
     // max(amax / 448, 1e-30): |w| / scale <= 448 always (all-zero / tiny rows get a harmless positive scale).
-    const float scale = fmaxf(__double2float_rn(static_cast<double>(amax) / 448.0), 1.0e-30f);
+    const float scale = hs_fmax_nonneg(hs_d2f_rn(hs_f2d(amax) / 448.0), 1.0e-30f);
 
     double sum_e = 0.0;
     double sum_w = 0.0;
     for (uint32_t d = tid; d < dim; d += 256u) {
         const float                wv   = qw4_bf2f(wr[d]);
-        const __nv_fp8_storage_t   code = __nv_cvt_float_to_fp8(wv / scale, __NV_SATFINITE, __NV_E4M3);
+        const __nv_fp8_storage_t   code = __nv_cvt_float_to_fp8(hs_d2f_rn(hs_f2d(wv) / hs_f2d(scale)), __NV_SATFINITE, __NV_E4M3);
         qr[d]                           = static_cast<uint8_t>(code);
         // fp8 (4 significant bits) x fp32 scale (24 bits) is exact in double.
-        const double dec = static_cast<double>(qw4_e4m3_to_f32(static_cast<uint32_t>(code))) * static_cast<double>(scale);
-        const double e   = static_cast<double>(wv) - dec;
+        const double wvd = hs_f2d(wv);
+        const double dec = hs_f2d(qw4_e4m3_to_f32(static_cast<uint32_t>(code))) * hs_f2d(scale);
+        const double e   = wvd - dec;
         sum_e += e * e;
-        sum_w += static_cast<double>(wv) * static_cast<double>(wv);
+        sum_w += wvd * wvd;
     }
     sum_e = hs_block_sum(sum_e, red_d);
     sum_w = hs_block_sum(sum_w, red_d);
     if (tid == 0u) {
-        const double g  = 1.01 * (static_cast<double>(dim) + 4.0) * (1.0 / 16777216.0);
-        const double e2 = sqrt(sum_e) * (1.0 + 1.0e-6);
-        const double w2 = sqrt(sum_w) * (1.0 + 1.0e-6);
-        scale_out[row]  = scale;
-        coeff_out[row]  = __double2float_ru((e2 * (1.0 + g) + 2.0 * g * w2) * 1.001);
+        const double eff_d = static_cast<double>(dim < 32u ? 32u : dim);
+        const double g     = 1.01 * (eff_d + 6.0) * (1.0 / 16777216.0);
+        const double e2    = sqrt(sum_e) * (1.0 + 1.0e-6);
+        const double w2    = sqrt(sum_w) * (1.0 + 1.0e-6);
+        scale_out[row]     = scale;
+        coeff_out[row]     = hs_nextafter_up(hs_d2f_ru((e2 * (1.0 + g) + 2.0 * g * w2) * 1.001));
     }
 }
 
@@ -218,7 +261,7 @@ __global__ void qw4_head_screen_prep(Qw4HeadScreenWork* work, const uint16_t* x,
     const uint32_t    nblk        = dim >> 4;
     double            s_chunk[4]  = {0.0, 0.0, 0.0, 0.0};
     for (uint32_t d = threadIdx.x; d < dim; d += 256u) {
-        const double xv = static_cast<double>(qw4_bf2f(x[d]));
+        const double xv = hs_f2d(qw4_bf2f(x[d]));
         s_chunk[hs_blk_chunk(d >> 4, nblk)] += xv * xv;
     }
     double s = 0.0;
@@ -232,7 +275,7 @@ __global__ void qw4_head_screen_prep(Qw4HeadScreenWork* work, const uint16_t* x,
         work->best_key         = 0ull;
         work->num_cand         = 0u;
         work->force_fallback   = force_fallback;
-        work->x_l2             = __double2float_ru(sqrt(s) * 1.001);
+        work->x_l2             = hs_d2f_ru(sqrt(s) * 1.001);
         work->threshold        = 0.0f;
         work->out_token        = -1;
         work->out_logit        = 0.0f;
@@ -240,7 +283,7 @@ __global__ void qw4_head_screen_prep(Qw4HeadScreenWork* work, const uint16_t* x,
         work->approx_row       = 0u;
 #pragma unroll
         for (uint32_t c = 0u; c < 4u; ++c) {
-            work->x_l2_chunk[c] = __double2float_ru(sqrt(s_chunk[c]) * 1.001);
+            work->x_l2_chunk[c] = hs_d2f_ru(sqrt(s_chunk[c]) * 1.001);
         }
         work->used_tier2       = 0u;
         work->tier1_cand_count = 0u;
@@ -348,11 +391,11 @@ __global__ void qw4_head_screen_candidates(const float* approx, const float* coe
     const bool nonfinite = hs_nonfinite(a) || hs_nonfinite(c) || hs_nonfinite(xl);
     bool candidate = nonfinite || v == work->approx_row;
     if (!candidate) {
-        // Upper bound in double (unaffected by --use_fast_math / -ftz): finite floats convert exactly and the
+        // Upper bound in double (non-.ftz explicit PTX widening): finite floats convert exactly and the
         // double expression cannot overflow, so only the relative slack below is needed.
-        double ub = static_cast<double>(a) + static_cast<double>(c) * static_cast<double>(xl);
+        double ub = hs_f2d(a) + hs_f2d(c) * hs_f2d(xl);
         ub        = ub + (fabs(ub) * 1.0e-6 + 1.0e-30);
-        candidate = !(ub < static_cast<double>(work->threshold)); // NaN threshold => candidate
+        candidate = !(ub < hs_f2d(work->threshold)); // NaN threshold => candidate
     }
     if (candidate) {
         const uint32_t idx = atomicAdd(&work->num_cand, 1u);
@@ -396,7 +439,7 @@ __global__ void qw4_head_screen_prep_batch(const Qw4BatchCtrl* ctrl, Qw4HeadScre
     const uint16_t*   xb         = x + uint64_t(b) * dim;
     double            s_chunk[4] = {0.0, 0.0, 0.0, 0.0};
     for (uint32_t d = threadIdx.x; d < dim; d += 256u) {
-        const double xv = static_cast<double>(qw4_bf2f(xb[d]));
+        const double xv = hs_f2d(qw4_bf2f(xb[d]));
         s_chunk[hs_blk_chunk(d >> 4, nblk)] += xv * xv;
     }
     double s = 0.0;
@@ -411,7 +454,7 @@ __global__ void qw4_head_screen_prep_batch(const Qw4BatchCtrl* ctrl, Qw4HeadScre
         work->best_key          = 0ull;
         work->num_cand          = 0u;
         work->force_fallback    = force_fallback;
-        work->x_l2              = __double2float_ru(sqrt(s) * 1.001);
+        work->x_l2              = hs_d2f_ru(sqrt(s) * 1.001);
         work->threshold         = 0.0f;
         work->out_token         = -1;
         work->out_logit         = 0.0f;
@@ -419,7 +462,7 @@ __global__ void qw4_head_screen_prep_batch(const Qw4BatchCtrl* ctrl, Qw4HeadScre
         work->approx_row        = 0u;
 #pragma unroll
         for (uint32_t c = 0u; c < 4u; ++c) {
-            work->x_l2_chunk[c] = __double2float_ru(sqrt(s_chunk[c]) * 1.001);
+            work->x_l2_chunk[c] = hs_d2f_ru(sqrt(s_chunk[c]) * 1.001);
         }
         work->used_tier2        = 0u;
         work->tier1_cand_count  = 0u;
@@ -564,9 +607,9 @@ __global__ void qw4_head_screen_candidates_batch(const Qw4BatchCtrl* ctrl, const
     const bool  nonfinite = hs_nonfinite(a) || hs_nonfinite(c) || hs_nonfinite(xl);
     bool candidate = nonfinite || v == work->approx_row;
     if (!candidate) {
-        double ub = static_cast<double>(a) + static_cast<double>(c) * static_cast<double>(xl);
+        double ub = hs_f2d(a) + hs_f2d(c) * hs_f2d(xl);
         ub        = ub + (fabs(ub) * 1.0e-6 + 1.0e-30);
-        candidate = !(ub < static_cast<double>(work->threshold)); // NaN threshold => candidate
+        candidate = !(ub < hs_f2d(work->threshold)); // NaN threshold => candidate
     }
     if (candidate) {
         const uint32_t idx = atomicAdd(&work->num_cand, 1u);
@@ -691,12 +734,12 @@ __global__ void qw4_head_screen_draft_quant(const uint16_t* w, uint8_t* wq, uint
 
     float amax = 0.0f;
     for (uint32_t d = tid; d < dim; d += 256u) {
-        amax = fmaxf(amax, fabsf(qw4_bf2f(wr[d])));
+        amax = hs_fmax_nonneg(amax, hs_abs(qw4_bf2f(wr[d])));
     }
     amax = hs_block_max(amax, red_f);
     // amax / (6 * 448): every block scale fits E4M3 (satfinite guards the rounding edge); tiny / zero rows get a
     // harmless positive scale.
-    const float srow = fmaxf(__double2float_rn(static_cast<double>(amax) / 2688.0), 1.0e-30f);
+    const float srow = hs_fmax_nonneg(hs_d2f_rn(hs_f2d(amax) / 2688.0), 1.0e-30f);
 
     const uint32_t nblk   = dim >> 4;
     double         se[4]  = {0.0, 0.0, 0.0, 0.0};
@@ -709,63 +752,64 @@ __global__ void qw4_head_screen_draft_quant(const uint16_t* w, uint8_t* wq, uint
 #pragma unroll
         for (uint32_t e = 0u; e < 16u; ++e) {
             wv[e] = qw4_bf2f(wb[e]);
-            bmax  = fmaxf(bmax, fabsf(wv[e]));
+            bmax  = hs_fmax_nonneg(bmax, hs_abs(wv[e]));
         }
+
+        const double dsrow = hs_f2d(srow);
+        const double dbmax = hs_f2d(bmax);
 
         // Candidate 1: bmax / 6
         const __nv_fp8_storage_t c6 =
-            __nv_cvt_float_to_fp8(static_cast<float>(static_cast<double>(bmax) / (6.0 * static_cast<double>(srow))),
-                                  __NV_SATFINITE, __NV_E4M3);
-        const float sdec6  = qw4_e4m3_to_f32(static_cast<uint32_t>(c6));
-        const float denom6 = static_cast<float>(static_cast<double>(sdec6) * static_cast<double>(srow));
-        uint32_t    lo6 = 0u, hi6 = 0u;
-        float       err6 = 0.0f;
-        if (denom6 > 0.0f) {
-            const double inv6 = 1.0 / (static_cast<double>(sdec6) * static_cast<double>(srow));
+            __nv_cvt_float_to_fp8(hs_d2f_rn(dbmax / (6.0 * dsrow)), __NV_SATFINITE, __NV_E4M3);
+        const float  sdec6  = qw4_e4m3_to_f32(static_cast<uint32_t>(c6));
+        const double denom6 = hs_f2d(sdec6) * dsrow;
+        uint32_t     lo6 = 0u, hi6 = 0u;
+        double       err6 = 0.0;
+        if (denom6 > 0.0) {
+            const double inv6 = 1.0 / denom6;
 #pragma unroll
             for (uint32_t e = 0u; e < 8u; ++e) {
-                const uint32_t q_lo = hs_f32_to_e2m1(static_cast<float>(static_cast<double>(wv[e]) * inv6));
-                const uint32_t q_hi = hs_f32_to_e2m1(static_cast<float>(static_cast<double>(wv[8u + e]) * inv6));
+                const uint32_t q_lo = hs_f32_to_e2m1(hs_d2f_rn(hs_f2d(wv[e]) * inv6));
+                const uint32_t q_hi = hs_f32_to_e2m1(hs_d2f_rn(hs_f2d(wv[8u + e]) * inv6));
                 lo6 |= q_lo << (4u * e);
                 hi6 |= q_hi << (4u * e);
-                err6 += fabsf(wv[e] - hs_e2m1_to_f32(q_lo) * denom6);
-                err6 += fabsf(wv[8u + e] - hs_e2m1_to_f32(q_hi) * denom6);
+                err6 += fabs(hs_f2d(wv[e]) - hs_f2d(hs_e2m1_to_f32(q_lo)) * denom6);
+                err6 += fabs(hs_f2d(wv[8u + e]) - hs_f2d(hs_e2m1_to_f32(q_hi)) * denom6);
             }
         } else {
 #pragma unroll
             for (uint32_t e = 0u; e < 16u; ++e) {
-                err6 += fabsf(wv[e]);
+                err6 += hs_f2d(hs_abs(wv[e]));
             }
         }
 
         // Candidate 2: bmax / 4 (L1-error selection)
         const __nv_fp8_storage_t c4 =
-            __nv_cvt_float_to_fp8(static_cast<float>(static_cast<double>(bmax) / (4.0 * static_cast<double>(srow))),
-                                  __NV_SATFINITE, __NV_E4M3);
+            __nv_cvt_float_to_fp8(hs_d2f_rn(dbmax / (4.0 * dsrow)), __NV_SATFINITE, __NV_E4M3);
         __nv_fp8_storage_t best_code = c6;
         uint32_t           best_lo   = lo6;
         uint32_t           best_hi   = hi6;
         float              best_sdec = sdec6;
         if (c4 != c6) {
-            const float sdec4  = qw4_e4m3_to_f32(static_cast<uint32_t>(c4));
-            const float denom4 = static_cast<float>(static_cast<double>(sdec4) * static_cast<double>(srow));
-            uint32_t    lo4 = 0u, hi4 = 0u;
-            float       err4 = 0.0f;
-            if (denom4 > 0.0f) {
-                const double inv4 = 1.0 / (static_cast<double>(sdec4) * static_cast<double>(srow));
+            const float  sdec4  = qw4_e4m3_to_f32(static_cast<uint32_t>(c4));
+            const double denom4 = hs_f2d(sdec4) * dsrow;
+            uint32_t     lo4 = 0u, hi4 = 0u;
+            double       err4 = 0.0;
+            if (denom4 > 0.0) {
+                const double inv4 = 1.0 / denom4;
 #pragma unroll
                 for (uint32_t e = 0u; e < 8u; ++e) {
-                    const uint32_t q_lo = hs_f32_to_e2m1(static_cast<float>(static_cast<double>(wv[e]) * inv4));
-                    const uint32_t q_hi = hs_f32_to_e2m1(static_cast<float>(static_cast<double>(wv[8u + e]) * inv4));
+                    const uint32_t q_lo = hs_f32_to_e2m1(hs_d2f_rn(hs_f2d(wv[e]) * inv4));
+                    const uint32_t q_hi = hs_f32_to_e2m1(hs_d2f_rn(hs_f2d(wv[8u + e]) * inv4));
                     lo4 |= q_lo << (4u * e);
                     hi4 |= q_hi << (4u * e);
-                    err4 += fabsf(wv[e] - hs_e2m1_to_f32(q_lo) * denom4);
-                    err4 += fabsf(wv[8u + e] - hs_e2m1_to_f32(q_hi) * denom4);
+                    err4 += fabs(hs_f2d(wv[e]) - hs_f2d(hs_e2m1_to_f32(q_lo)) * denom4);
+                    err4 += fabs(hs_f2d(wv[8u + e]) - hs_f2d(hs_e2m1_to_f32(q_hi)) * denom4);
                 }
             } else {
 #pragma unroll
                 for (uint32_t e = 0u; e < 16u; ++e) {
-                    err4 += fabsf(wv[e]);
+                    err4 += hs_f2d(hs_abs(wv[e]));
                 }
             }
             if (err4 < err6) {
@@ -780,15 +824,15 @@ __global__ void qw4_head_screen_draft_quant(const uint16_t* w, uint8_t* wq, uint
         sb[uint64_t(row) * nblk + b] = static_cast<uint8_t>(best_code);
 
         const uint32_t chunk = hs_blk_chunk(b, nblk);
-        const double   dsb   = static_cast<double>(best_sdec) * static_cast<double>(srow);
+        const double   dsb   = hs_f2d(best_sdec) * dsrow;
 #pragma unroll
         for (uint32_t e = 0u; e < 8u; ++e) {
             const uint32_t n0   = (best_lo >> (4u * e)) & 0xFu;
             const uint32_t n1   = (best_hi >> (4u * e)) & 0xFu;
-            const double   w0   = static_cast<double>(wv[e]);
-            const double   w1   = static_cast<double>(wv[8u + e]);
-            const double   e0   = w0 - static_cast<double>(hs_e2m1_to_f32(n0)) * dsb;
-            const double   e1   = w1 - static_cast<double>(hs_e2m1_to_f32(n1)) * dsb;
+            const double   w0   = hs_f2d(wv[e]);
+            const double   w1   = hs_f2d(wv[8u + e]);
+            const double   e0   = w0 - hs_f2d(hs_e2m1_to_f32(n0)) * dsb;
+            const double   e1   = w1 - hs_f2d(hs_e2m1_to_f32(n1)) * dsb;
             se[chunk] += e0 * e0 + e1 * e1;
             sw[chunk] += w0 * w0 + w1 * w1;
         }
@@ -801,15 +845,15 @@ __global__ void qw4_head_screen_draft_quant(const uint16_t* w, uint8_t* wq, uint
     }
 
     if (tid == 0u) {
-        const double g = 1.01 * (static_cast<double>(dim) + 4.0) * (1.0 / 16777216.0);
+        const double eff_d = static_cast<double>(dim < 32u ? 32u : dim);
+        const double g     = 1.01 * (eff_d + 6.0) * (1.0 / 16777216.0);
         float        c_out[4];
 #pragma unroll
         for (uint32_t c = 0u; c < 4u; ++c) {
             const double e2  = sqrt(se[c]);
             const double w2  = sqrt(sw[c]);
             const double val = 1.002 * (e2 * (1.0 + g) + 2.0 * g * w2);
-            const float  f   = __double2float_ru(val);
-            c_out[c]         = ((__float_as_uint(f) & 0x7F800000u) < 0x7F800000u) ? nextafterf(f, INFINITY) : f;
+            c_out[c]         = hs_nextafter_up(hs_d2f_ru(val));
         }
         s_row[row]      = srow;
         coeff4_out[row] = make_float4(c_out[0], c_out[1], c_out[2], c_out[3]);
@@ -917,13 +961,11 @@ __global__ void qw4_head_screen_candidates_nvfp4(const float* approx, const floa
                              hs_nonfinite(x3);
     bool candidate = nonfinite || v == work->approx_row;
     if (!candidate) {
-        const double err = static_cast<double>(c.x) * static_cast<double>(x0) +
-                           static_cast<double>(c.y) * static_cast<double>(x1) +
-                           static_cast<double>(c.z) * static_cast<double>(x2) +
-                           static_cast<double>(c.w) * static_cast<double>(x3);
-        double ub = static_cast<double>(a) + err;
+        const double err = hs_f2d(c.x) * hs_f2d(x0) + hs_f2d(c.y) * hs_f2d(x1) +
+                           hs_f2d(c.z) * hs_f2d(x2) + hs_f2d(c.w) * hs_f2d(x3);
+        double ub = hs_f2d(a) + err;
         ub        = ub + (fabs(ub) * 1.0e-6 + 1.0e-30);
-        candidate = !(ub < static_cast<double>(work->threshold)); // NaN threshold => candidate
+        candidate = !(ub < hs_f2d(work->threshold)); // NaN threshold => candidate
     }
     if (candidate) {
         const uint32_t idx = atomicAdd(&work->num_cand, 1u);
@@ -936,7 +978,7 @@ __global__ void qw4_head_screen_candidates_nvfp4(const float* approx, const floa
 // qw4_head_screen_prep_tier2. Grid 1 x 1: zero-host-branch trigger for Tier-2 FP8 fallback.
 __global__ void qw4_head_screen_prep_tier2(Qw4HeadScreenWork* work) {
     work->tier1_cand_count = work->num_cand;
-    if (work->num_cand <= kMaxHeadScreenCandidates && work->force_fallback == 0u) {
+    if (work->force_fallback != 0u || work->num_cand <= kMaxHeadScreenCandidates) {
         return;
     }
     work->used_tier2      = 1u;
@@ -1070,13 +1112,11 @@ __global__ void qw4_head_screen_candidates_nvfp4_batch(const Qw4BatchCtrl* ctrl,
                              hs_nonfinite(x3);
     bool candidate = nonfinite || v == work->approx_row;
     if (!candidate) {
-        const double err = static_cast<double>(c.x) * static_cast<double>(x0) +
-                           static_cast<double>(c.y) * static_cast<double>(x1) +
-                           static_cast<double>(c.z) * static_cast<double>(x2) +
-                           static_cast<double>(c.w) * static_cast<double>(x3);
-        double ub = static_cast<double>(a) + err;
+        const double err = hs_f2d(c.x) * hs_f2d(x0) + hs_f2d(c.y) * hs_f2d(x1) +
+                           hs_f2d(c.z) * hs_f2d(x2) + hs_f2d(c.w) * hs_f2d(x3);
+        double ub = hs_f2d(a) + err;
         ub        = ub + (fabs(ub) * 1.0e-6 + 1.0e-30);
-        candidate = !(ub < static_cast<double>(work->threshold)); // NaN threshold => candidate
+        candidate = !(ub < hs_f2d(work->threshold)); // NaN threshold => candidate
     }
     if (candidate) {
         const uint32_t idx = atomicAdd(&work->num_cand, 1u);
@@ -1095,7 +1135,7 @@ __global__ void qw4_head_screen_prep_tier2_batch(const Qw4BatchCtrl* ctrl, Qw4He
     }
     Qw4HeadScreenWork* work = &work_arr[b];
     work->tier1_cand_count  = work->num_cand;
-    if (work->num_cand <= kMaxHeadScreenCandidates && work->force_fallback == 0u) {
+    if (work->force_fallback != 0u || work->num_cand <= kMaxHeadScreenCandidates) {
         return;
     }
     work->used_tier2      = 1u;
