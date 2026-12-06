@@ -34,26 +34,34 @@ class BundleMmap; // src/format/bundle_mmap.hpp
 
 namespace stator::qwen4 {
 
+struct DenseWeight {
+    BufferView w;
+    BufferView row_scale; // valid F32 [N] iff QuantKind::FP8_PerRow
+    bool is_fp8_row() const noexcept { return row_scale.valid(); }
+    operator const BufferView&() const noexcept { return w; }
+};
+
 struct HcWeights {
-    BufferView norm;   // BF16 [hc * D] raw w (1 + w applied in-kernel)
-    BufferView down;   // BF16 [rank, hc * D]
-    BufferView up;     // BF16 [hc * D, rank]
-    BufferView inject; // BF16 [hc, hc * D] (invalid for the final mixer)
+    BufferView  norm;   // BF16 [hc * D] raw w (1 + w applied in-kernel)
+    DenseWeight down;   // BF16 or FP8_PerRow [rank, hc * D]
+    DenseWeight up;     // BF16 or FP8_PerRow [hc * D, rank]
+    BufferView  inject; // BF16 [hc, hc * D] (invalid for the final mixer)
 };
 
 struct GdnWeights {
-    BufferView qkv, z, b, a;       // BF16 projections
-    BufferView conv;               // BF16 [C, 4]
-    BufferView a_log, dt_bias;     // BF16 [Hv]
-    BufferView norm;               // BF16 [128] (plain w, gated)
-    BufferView out;                // BF16 [D, Hv * 128]
+    DenseWeight qkv, z;             // BF16 or FP8_PerRow projections
+    BufferView  b, a;               // BF16 projections
+    BufferView  conv;               // BF16 [C, 4]
+    BufferView  a_log, dt_bias;     // BF16 [Hv]
+    BufferView  norm;               // BF16 [128] (plain w, gated)
+    DenseWeight out;                // BF16 or FP8_PerRow [D, Hv * 128]
 };
 
 struct AttnWeights {
-    BufferView q, k, v, o;         // BF16
-    BufferView q_norm, k_norm;     // BF16 [head_dim]
-    BufferView idx_qk;             // BF16 [(ih + 1) * 128, D]
-    BufferView idx_q_norm, idx_k_norm; // BF16 [128]
+    DenseWeight q, k, v, o;         // BF16 or FP8_PerRow
+    BufferView  q_norm, k_norm;     // BF16 [head_dim]
+    DenseWeight idx_qk;             // BF16 or FP8_PerRow [(ih + 1) * 128, D]
+    BufferView  idx_q_norm, idx_k_norm; // BF16 [128]
 };
 
 // Stacked routed experts (FP8_Block128 E4M3 or NVFP4_G16), owned here so the hot path indexes POD views.
@@ -145,6 +153,7 @@ public:
     PleWeights                ple;
     MtpWeights                mtp;
     bool                      has_nvfp4_experts = false;
+    bool                      has_fp8_dense     = false;
 
     // Register an engine-created buffer for the residency audit (host / device range overlap check vs the PLE slab).
     void track_buffer(const BufferView& buf);
