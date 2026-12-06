@@ -748,12 +748,14 @@ struct RunOutcome {
 };
 
 RunOutcome run_sync_request(Engine& engine, uint64_t req_id, std::vector<int32_t> prompt_tokens,
-                            const SamplingParams& sampling) {
+                            const SamplingParams& sampling,
+                            std::shared_ptr<std::atomic<bool>> cancel_flag = nullptr) {
     GenerationRequest req;
     req.request_id = req_id;
     req.prompt_tokens = std::move(prompt_tokens);
     req.sampling = sampling;
     req.stream = true;
+    req.cancel_flag = std::move(cancel_flag);
 
     auto done_promise = std::make_shared<std::promise<RunOutcome>>();
     auto done_future = done_promise->get_future();
@@ -893,26 +895,46 @@ int run_speed_sweep(Engine& engine, const BenchCli& cli, uint32_t vocab) {
         for (const uint32_t sz : sizes) {
             if (sz >= cli.engine_cfg.max_model_len) continue;
             for (uint32_t rep = 1; rep <= cli.reps; ++rep) {
+                auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
                 std::vector<std::future<RunOutcome>> futs;
+                futs.reserve(conc);
                 const auto t0 = Clock::now();
                 for (uint32_t s = 0; s < conc; ++s) {
                     const uint64_t rid = req_id++;
-                    futs.push_back(std::async(std::launch::async, [&engine, rid, sp, sz, vocab, seed = cli.seed]() {
-                        return run_sync_request(engine, rid, make_synthetic_prompt(sz, seed + rid * 131ULL, vocab), sp);
+                    futs.push_back(std::async(std::launch::async, [&engine, rid, sp, sz, vocab, seed = cli.seed, cancel_flag]() {
+                        RunOutcome r = run_sync_request(
+                            engine, rid, make_synthetic_prompt(sz, seed + rid * 131ULL, vocab), sp, cancel_flag);
+                        if (r.finish == FinishReason::Error) {
+                            cancel_flag->store(true, std::memory_order_relaxed);
+                        }
+                        return r;
                     }));
                 }
                 double sum_ttft = 0, max_ttft = 0, sum_stream = 0;
                 uint64_t gen_total = 0;
+                bool any_error = false;
+                std::string first_error;
                 for (auto& f : futs) {
                     const RunOutcome r = f.get();
                     if (r.finish == FinishReason::Error) {
-                        std::cerr << "Concurrent speed request failed (conc=" << conc << " size=" << sz << "): " << r.error << "\n";
-                        return 5;
+                        cancel_flag->store(true, std::memory_order_relaxed);
+                        if (!any_error) {
+                            any_error = true;
+                            first_error = r.error;
+                        }
+                        continue;
                     }
-                    sum_ttft += r.ttft_ms;
-                    max_ttft = std::max(max_ttft, r.ttft_ms);
-                    sum_stream += r.decode_tok_s;
-                    gen_total += r.generated_tokens;
+                    if (!any_error) {
+                        sum_ttft += r.ttft_ms;
+                        max_ttft = std::max(max_ttft, r.ttft_ms);
+                        sum_stream += r.decode_tok_s;
+                        gen_total += r.generated_tokens;
+                    }
+                }
+                if (any_error) {
+                    std::cerr << "Concurrent speed request failed (conc=" << conc << " size=" << sz << "): "
+                              << first_error << "\n";
+                    return 5;
                 }
                 const double wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 const double agg_tok_s = wall_ms > 0.0 ? 1000.0 * double(gen_total) / wall_ms : 0.0;

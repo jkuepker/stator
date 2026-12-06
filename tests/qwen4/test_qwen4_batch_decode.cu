@@ -21,6 +21,7 @@
 #include "models/qwen4/qwen4_batch_decode.hpp"
 
 #include "stator/cuda_ctx.hpp"
+#include "stator/kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -32,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <set>
 #include <string>
@@ -1366,6 +1368,211 @@ void test_batch_tc_and_nvfp4_mma_graph(CudaDevice& dev) {
           "captured cuBLASLt y matches eager cuBLASLt bitwise");
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// 9. Regression: bucket=16 (B in {9, 12, 16}) decode_batch + lm_head + st_dispatch_sample_greedy inside
+//    Qwen4BatchDecodeRunner CUDA Graph capture & replay == B sequential R=1 decode (0-bit diff on logits & tokens).
+// ---------------------------------------------------------------------------------------------------------------------
+void test_bucket16_greedy_sampler_graph(CudaDevice& dev) {
+    std::printf("\n[regression: bucket=16 (B in {9,12,16}) decode_batch + st_dispatch_sample_greedy graph capture/replay]\n");
+    unsetenv("STATOR_NO_V03_BATCH_DECODE");
+    unsetenv("STATOR_NO_V02_GRAPHS");
+
+    constexpr uint32_t kLmK           = kHq * kHd; // 256 (% 8 == 0, 16 B aligned)
+    constexpr uint32_t kLmVocabReal   = 1003u;
+    constexpr uint32_t kLmVocabPadded = 1024u;
+    constexpr uint32_t kBucket16      = 16u;
+    constexpr float    kPadInf        = std::numeric_limits<float>::infinity();
+
+    Fix F(dev, /*Lf_=*/2u, /*max_ctx_=*/8448u, /*budget_=*/512u, /*dense_=*/true, /*seed=*/0xC16B1601ULL);
+    Rng rng(0xC16B1602ULL);
+
+    Buf w_lm     = alloc(dev, uint64_t(kLmVocabReal) * kLmK * 2u);
+    Buf logits_e = alloc(dev, uint64_t(kSlots) * kLmVocabPadded * 4u);
+    Buf logits_g = alloc(dev, uint64_t(kSlots) * kLmVocabPadded * 4u);
+    Buf toks_e   = alloc(dev, uint64_t(kSlots) * 4u);
+    Buf toks_g   = alloc(dev, uint64_t(kSlots) * 4u);
+    fill_bf16(w_lm.as<uint16_t>(), static_cast<size_t>(kLmVocabReal) * kLmK, rng, 0.5f);
+
+    const uint32_t last_f   = F.Lf - 1u;
+    const uint64_t aout_off = uint64_t(last_f) * kSlots * kLmK * 2u;
+
+    auto lm_head_and_greedy = [&](const BufferView& aout_rows, const BufferView& logits_rows,
+                                  const BufferView& tok_rows, uint32_t rows) -> Status {
+        Bf16GemvArgs lm{};
+        lm.x        = aout_rows;
+        lm.w        = w_lm.view();
+        lm.y        = logits_rows;
+        lm.rows     = rows;
+        lm.n        = kLmVocabReal;
+        lm.k        = kLmK;
+        lm.x_stride = kLmK;
+        lm.y_stride = kLmVocabPadded;
+        lm.out_f32  = true;
+        TRY_ST(F.k.bf16_gemv(*F.stream, lm));
+
+        SamplerDispatchParams sp{};
+        sp.logits_f32     = logits_rows;
+        sp.out_tokens_i32 = tok_rows;
+        sp.rows           = rows;
+        sp.vocab_real     = kLmVocabReal;
+        sp.vocab_stride   = kLmVocabPadded;
+        return st_dispatch_sample_greedy(*F.stream, sp);
+    };
+
+    const std::vector<uint32_t> kPos = {0u,    3u,    63u,   64u,   2047u, 2048u, 2050u,
+                                        2051u, 2055u, 4095u, 4096u, 8191u, 8195u, 8447u};
+    const uint32_t              kBs[]     = {9u, 12u, 16u};
+    constexpr uint32_t          kRepsPerB = 2u;
+
+    uint32_t          trials     = 0u;
+    uint32_t          tok_mism   = 0u;
+    uint32_t          logit_mism = 0u;
+    uint32_t          range_bad  = 0u;
+    uint32_t          guard_bad  = 0u;
+    uint32_t          rb_calls   = 0u;
+    std::set<int32_t> unique_toks;
+    std::string       first_err;
+
+    const size_t         page_elems = static_cast<size_t>(kPT) * kHk * kHd;
+    std::vector<int32_t> pt(F.pages);
+
+    for (const uint32_t B : kBs) {
+        check(Qwen4BatchDecodeRunner::bucket_of(B) == kBucket16, "bucket_of(" + std::to_string(B) + ") == 16");
+        for (uint32_t rep = 0u; rep < kRepsPerB; ++rep) {
+            Trial t;
+            t.B        = B;
+            t.sep_tail = (rep & 1u) != 0u;
+            for (uint32_t b = 0u; b < B; ++b) {
+                t.pos[b] = kPos[(static_cast<size_t>(b) * 3u + rep * 5u + B) % kPos.size()];
+            }
+
+            Status st = F.stream->synchronize();
+            if (!st.ok()) { first_err = "pre-sync: " + st.message; break; }
+
+            randomize_and_mirror(F, rng);
+            int32_t ids[kSlots];
+            for (uint32_t b = 0u; b < kSlots; ++b) ids[b] = (b < B) ? static_cast<int32_t>(rng.below(kVocab)) : 0;
+            std::memcpy(F.eids.host(), ids, sizeof(ids));
+            std::memcpy(F.dids.host(), ids, sizeof(ids));
+
+            for (uint32_t b = 0u; b < kSlots; ++b) {
+                const uint32_t pos = (b < B) ? t.pos[b] : 0u;
+                for (uint32_t p = 0u; p < F.pages; ++p) pt[p] = static_cast<int32_t>(hist_page(b, p));
+                pt[pos / kPT] = static_cast<int32_t>(kHist + b);
+                std::memcpy(F.E.slot[b].pt.host(), pt.data(), pt.size() * 4u);
+                std::memcpy(F.G.slot[b].pt.host(), pt.data(), pt.size() * 4u);
+                int32_t* pp = F.posE.as<int32_t>() + b * 4u;
+                pp[0] = pp[1] = pp[2] = static_cast<int32_t>(pos);
+            }
+            for (Side* S : {&F.E, &F.G}) {
+                std::memcpy(S->kpool.as<uint16_t>() + page_elems * kHist, F.m_wk.data(), F.m_wk.size() * 2u);
+                std::memcpy(S->vpool.as<uint16_t>() + page_elems * kHist, F.m_wv.data(), F.m_wv.size() * 2u);
+            }
+            for (uint32_t b = 0u; b < B; ++b) {
+                if ((t.pos[b] % 4u) != 3u) continue;
+                const uint32_t g = t.pos[b] / 4u;
+                for (uint32_t f = 0u; f < F.Lf; ++f) {
+                    const uint16_t salt = static_cast<uint16_t>(((b * 16u + f + 1u) * 37u) & 0x7Fu);
+                    for (Side* S : {&F.E, &F.G}) {
+                        uint16_t* dst = S->slot[b].keys[f].as<uint16_t>() + static_cast<size_t>(g) * kQD;
+                        for (uint32_t d = 0u; d < kQD; ++d) {
+                            dst[d] = static_cast<uint16_t>(F.key_tpl[static_cast<size_t>(g) * kQD + d] ^ salt);
+                        }
+                    }
+                }
+            }
+            // Poison logits padding [kLmVocabReal, kLmVocabPadded) with +inf and output tokens with -99.
+            for (Buf* lb : {&logits_e, &logits_g}) {
+                float* lp = lb->as<float>();
+                for (uint32_t r = 0u; r < kSlots; ++r) {
+                    for (uint32_t c = 0u; c < kLmVocabPadded; ++c) {
+                        lp[static_cast<size_t>(r) * kLmVocabPadded + c] = (c < kLmVocabReal) ? -1234.0f : kPadInf;
+                    }
+                }
+            }
+            for (uint32_t b = 0u; b < kSlots; ++b) {
+                toks_e.as<int32_t>()[b] = -99;
+                toks_g.as<int32_t>()[b] = -99;
+            }
+
+            // Side E: B sequential R = 1 eager decodes + lm_head + greedy sampler.
+            for (uint32_t b = 0u; b < B && st.ok(); ++b) {
+                st = eager_seq(F, F.E, b, t.pos[b], t.sep_tail);
+                if (st.ok()) {
+                    st = lm_head_and_greedy(
+                        F.E.aout.view(aout_off + uint64_t(b) * kLmK * 2u, uint64_t(kLmK) * 2u),
+                        logits_e.view(uint64_t(b) * kLmVocabPadded * 4u, uint64_t(kLmVocabPadded) * 4u),
+                        toks_e.view(uint64_t(b) * 4u, 4u), 1u);
+                }
+            }
+            if (st.ok()) st = F.stream->synchronize();
+            if (!st.ok()) { first_err = "eager B=" + std::to_string(B) + ": " + st.message; break; }
+
+            // Side G: single bucket=16 CUDA Graph step (decode_batch + lm_head + st_dispatch_sample_greedy(rows=16)).
+            const Qw4BatchCtrl ctrl = make_ctrl(F, t);
+            const GraphKey     key  = Qwen4BatchDecodeRunner::make_key(B, 0u, static_cast<uint8_t>(F.key_flags | 0x40u));
+            auto rec = [&]() -> Status {
+                TRY_ST(record_batch(F, F.G, F.runner.device_ctrl(), kBucket16));
+                return lm_head_and_greedy(
+                    F.G.aout.view(aout_off, uint64_t(kBucket16) * kLmK * 2u),
+                    logits_g.view(0, uint64_t(kBucket16) * kLmVocabPadded * 4u),
+                    toks_g.view(0, uint64_t(kBucket16) * 4u), kBucket16);
+            };
+            auto fb = [&]() -> Status { ++rb_calls; return Status::Ok(); };
+            st = F.runner.run_step(*F.stream, key, ctrl, rec, fb);
+            if (st.ok()) st = F.stream->synchronize();
+            if (!st.ok()) { first_err = "batched B=" + std::to_string(B) + ": " + st.message; break; }
+
+            ++trials;
+            const int32_t* te = toks_e.as<int32_t>();
+            const int32_t* tg = toks_g.as<int32_t>();
+            for (uint32_t b = 0u; b < B; ++b) {
+                if (tg[b] < 0 || static_cast<uint32_t>(tg[b]) >= kLmVocabReal) {
+                    ++range_bad;
+                }
+                unique_toks.insert(tg[b]);
+                if (tg[b] != te[b]) {
+                    ++tok_mism;
+                    if (first_err.empty()) {
+                        first_err = "B=" + std::to_string(B) + " rep=" + std::to_string(rep) +
+                                    " slot=" + std::to_string(b) + " got=" + std::to_string(tg[b]) +
+                                    " want=" + std::to_string(te[b]);
+                    }
+                }
+                const size_t loff = static_cast<size_t>(b) * kLmVocabPadded * 4u;
+                if (std::memcmp(logits_e.host() + loff, logits_g.host() + loff,
+                                static_cast<size_t>(kLmVocabReal) * 4u) != 0) {
+                    ++logit_mism;
+                    if (first_err.empty()) {
+                        first_err = "logit diff at B=" + std::to_string(B) + " rep=" + std::to_string(rep) +
+                                    " slot=" + std::to_string(b);
+                    }
+                }
+            }
+            if (!F.side_guards_ok(F.E) || !F.side_guards_ok(F.G) || !w_lm.guards_ok() ||
+                !logits_e.guards_ok() || !logits_g.guards_ok() || !toks_e.guards_ok() || !toks_g.guards_ok()) {
+                ++guard_bad;
+            }
+        }
+    }
+
+    const uint32_t expected_trials = 3u * kRepsPerB;
+    check(trials == expected_trials && first_err.empty(),
+          "bucket=16 (B in {9,12,16}) decode_batch + st_dispatch_sample_greedy ran all " +
+              std::to_string(expected_trials) + " trials without error" +
+              (first_err.empty() ? std::string() : " (" + first_err + ")"));
+    check(tok_mism == 0u && logit_mism == 0u,
+          "bucket=16 (B in {9,12,16}): 0-bit diff on F32 logits and greedy tokens vs B=1 sequential decode");
+    check(range_bad == 0u && unique_toks.size() > 1u,
+          "bucket=16: all tokens in [0, vocab_real) (padding +inf ignored) and non-trivial (" +
+              std::to_string(unique_toks.size()) + " distinct ids)");
+    check(guard_bad == 0u, "bucket=16: all 256 B guard bands intact");
+    check(rb_calls == 0u && F.runner.rollback_steps() == 0u && F.runner.graph_captures() == 1u &&
+              F.runner.graph_replays() == expected_trials - 1u,
+          "bucket=16: 1 CUDA Graph capture, " + std::to_string(expected_trials - 1u) +
+              " replays across B in {9,12,16}, 0 rollbacks");
+}
+
 } // namespace
 
 int main() {
@@ -1396,6 +1603,7 @@ int main() {
     test_zero_recapture_and_canaries(*dev);
     test_multistep_pingpong(*dev);
     test_batch_tc_and_nvfp4_mma_graph(*dev);
+    test_bucket16_greedy_sampler_graph(*dev);
 
     std::printf("\n%d checks, %d failures\n%s\n", g_checks, g_failures, g_failures == 0 ? "ALL PASS" : "FAILED");
     return g_failures == 0 ? 0 : 1;
