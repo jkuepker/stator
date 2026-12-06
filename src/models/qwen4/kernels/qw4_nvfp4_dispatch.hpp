@@ -21,11 +21,12 @@
 //   * qw4_nvfp4_mma.cu (fast-math TU, prefill / batched R >= 8): expert-grouped W4A16 GEMMs:
 //     - rows <= 32: grouped Warp-GEMV (`qw4_nvfp4_moe_grouped_gemv`, tile_m = 4, 256 threads / 8 warps/block,
 //       zero B SMEM staging, SMEM activation cache for K <= 2048). Rollback: STATOR_NO_V06_MOE_GROUPED_GEMV=1 -> bm16.
-//     - rows > 32: on sm_120+ (`hw_fp4_mma_enabled()`), native hardware block-scaled FP4 Tensor Core MMA
+//     - rows > 32: on sm_120+ when `STATOR_V07_HW_FP4_MMA=1` (`hw_fp4_mma_enabled()`, opt-in), native hardware
+//       block-scaled FP4 Tensor Core MMA
 //       `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3`
 //       with 3-term residual E2M1 + UE4M3 activation quantization, direct B E2M1 + UE4M3 SMEM staging, and
-//       `mul.rn.f32` epilogue scaling (rollback `STATOR_NO_V07_HW_FP4_MMA=1` or `< sm_120` falls back to W4A16 BF16
-//       `mma.sync.aligned.m16n8k16`, adaptive BM = 32 / 64, BK = 64).
+//       `mul.rn.f32` epilogue scaling. Default (`unset`) uses W4A16 BF16 `mma.sync.aligned.m16n8k16` (adaptive
+//       BM = 32 / 64, BK = 64) for best KL21/GSM8K fidelity on Qwen4 I=512.
 //     Weight `s_block` bytes are assumed unsigned/non-negative E4M3FN (`[0x00..0x7E]`, identical to `ue4m3`).
 //     No sm_100a-only tensor-memory ops (`tcgen05` / TMEM): sm_121a has none.
 //
@@ -33,7 +34,8 @@
 //   * STATOR_NO_V03_NVFP4_MMA = 1 | true | TRUE | True | yes | YES | Yes | on | ON | On disables the MMA fast path
 //     (re-read on every call). It is independent of STATOR_NO_V02_TC_PREFILL.
 //   * STATOR_NO_V06_MOE_GROUPED_GEMV = ... disables grouped Warp-GEMV (`rows <= 32` -> BM=16).
-//   * STATOR_NO_V07_HW_FP4_MMA = ... disables SM121 `mxf4nvf4` MMA (`rows > 32` -> W4A16 BF16 `m16n8k16`).
+//   * STATOR_V07_HW_FP4_MMA = 1 | ... opts into SM121 `mxf4nvf4` MMA (`rows > 32`; default off -> W4A16 BF16).
+//   * STATOR_NO_V07_HW_FP4_MMA = ... explicitly disables `mxf4nvf4` MMA (takes precedence over opt-in).
 //
 // nvfp4_moe_mma calling convention (identical to prefill::prefill_moe_layer):
 //
@@ -64,7 +66,8 @@ inline constexpr uint32_t    kNvfp4KAlign           = 64;                       
 inline constexpr uint32_t    kMmaMinRows            = 8;                                 // MMA fast path only for rows >= 8
 inline constexpr const char* kMmaDisableEnv         = "STATOR_NO_V03_NVFP4_MMA";         // rollback flag
 inline constexpr const char* kGroupedGemvDisableEnv = "STATOR_NO_V06_MOE_GROUPED_GEMV";    // grouped Warp-GEMV rollback
-inline constexpr const char* kHwFp4MmaDisableEnv    = "STATOR_NO_V07_HW_FP4_MMA";        // SM121 mxf4nvf4 MMA rollback
+inline constexpr const char* kHwFp4MmaEnableEnv     = "STATOR_V07_HW_FP4_MMA";           // SM121 mxf4nvf4 MMA opt-in
+inline constexpr const char* kHwFp4MmaDisableEnv    = "STATOR_NO_V07_HW_FP4_MMA";        // SM121 mxf4nvf4 MMA disable override
 
 // MoE grouped-GEMM / Warp-GEMV tile geometry:
 //   rows <= 32:          tile_m = 4  (grouped Warp-GEMV; falls back to BM=16 when STATOR_NO_V06_MOE_GROUPED_GEMV=1)

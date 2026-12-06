@@ -490,13 +490,14 @@ struct Qwen4Engine::Impl {
     }
 
     Status gemv(const BufferView& x, const DenseWeight& wt, const BufferView& y, uint32_t rows, uint32_t n, uint32_t kk,
-                bool hc_fuse = false, bool out_f32 = false, bool allow_tc = false) {
+                bool hc_fuse = false, bool out_f32 = false, bool allow_tc = false, bool prequantized_x = false) {
         if (!wt.is_fp8_row()) {
             return gemv(x, static_cast<const BufferView&>(wt), y, rows, n, kk, hc_fuse, out_f32, allow_tc);
         }
         fp8row::Fp8RowGemvArgs a{};
         a.x = x; a.w = wt.w; a.row_scale = wt.row_scale; a.y = y;
         a.rows = rows; a.n = n; a.k = kk; a.out_f32 = out_f32;
+        a.prequantized_x = prequantized_x;
         if (hc_fuse) {
             a.hc_fuse = true; a.hc_x = sc.X.view(); a.hc_inj = sc.inj.view(); a.hc_count = HC;
         }
@@ -543,8 +544,16 @@ struct Qwen4Engine::Impl {
         const GdnWeights& G = L.gdn;
         const bool verify = p.mode == Mode::Verify;
         const bool tc = p.mode == Mode::Prompt;
-        Q4_TRY(gemv(sc.x_in.view(), G.qkv, sc.mixed.view(), rows, C, D, false, false, tc));
-        Q4_TRY(gemv(sc.x_in.view(), G.z, sc.z.view(), rows, Hv * 128u, D, false, false, tc));
+        bool prequant_x = false;
+        if (tc && rows >= fp8row::kMmaMinRows && fp8row::tc_fp8_enabled() && G.qkv.is_fp8_row() && G.z.is_fp8_row() &&
+            sc.m_fp8_x.valid() && sc.m_fp8_xs.valid() && sc.m_fp8_x.size >= uint64_t(rows) * D &&
+            sc.m_fp8_xs.size >= uint64_t(rows) * 4u) {
+            Q4_TRY(fp8row::quantize_bf16_to_fp8_row(*stream, sc.x_in.view(), sc.m_fp8_x.view(), sc.m_fp8_xs.view(),
+                                                    rows, D));
+            prequant_x = true;
+        }
+        Q4_TRY(gemv(sc.x_in.view(), G.qkv, sc.mixed.view(), rows, C, D, false, false, tc, prequant_x));
+        Q4_TRY(gemv(sc.x_in.view(), G.z, sc.z.view(), rows, Hv * 128u, D, false, false, tc, prequant_x));
         Q4_TRY(gemv(sc.x_in.view(), G.b, sc.gb.view(), rows, Hv, D, false, false, tc));
         Q4_TRY(gemv(sc.x_in.view(), G.a, sc.ga.view(), rows, Hv, D, false, false, tc));
         const uint64_t cs = uint64_t(3) * C * 2, ss = uint64_t(Hv) * 128u * 128u * 4u;
@@ -601,10 +610,18 @@ struct Qwen4Engine::Impl {
         const bool tc = p.mode == Mode::Prompt;
         // Verify keeps each layer's raw indexer k rows for the deferred (accepted-count) tail commit.
         const BufferView qkbuf = verify ? sc.qk_keep.view(uint64_t(f) * kRowsPerStepMax * qk_w * 2u) : sc.qk.view();
-        Q4_TRY(gemv(sc.x_in.view(), A.q, sc.qg.view(), rows, 2u * Hq * hd, D, false, false, tc));
-        Q4_TRY(gemv(sc.x_in.view(), A.k, sc.kk.view(), rows, Hk * hd, D, false, false, tc));
-        Q4_TRY(gemv(sc.x_in.view(), A.v, sc.v.view(), rows, Hk * hd, D, false, false, tc));
-        Q4_TRY(gemv(sc.x_in.view(), A.idx_qk, qkbuf, rows, qk_w, D, false, false, tc));
+        bool prequant_x = false;
+        if (tc && rows >= fp8row::kMmaMinRows && fp8row::tc_fp8_enabled() && A.q.is_fp8_row() && A.k.is_fp8_row() &&
+            A.v.is_fp8_row() && A.idx_qk.is_fp8_row() && sc.m_fp8_x.valid() && sc.m_fp8_xs.valid() &&
+            sc.m_fp8_x.size >= uint64_t(rows) * D && sc.m_fp8_xs.size >= uint64_t(rows) * 4u) {
+            Q4_TRY(fp8row::quantize_bf16_to_fp8_row(*stream, sc.x_in.view(), sc.m_fp8_x.view(), sc.m_fp8_xs.view(),
+                                                    rows, D));
+            prequant_x = true;
+        }
+        Q4_TRY(gemv(sc.x_in.view(), A.q, sc.qg.view(), rows, 2u * Hq * hd, D, false, false, tc, prequant_x));
+        Q4_TRY(gemv(sc.x_in.view(), A.k, sc.kk.view(), rows, Hk * hd, D, false, false, tc, prequant_x));
+        Q4_TRY(gemv(sc.x_in.view(), A.v, sc.v.view(), rows, Hk * hd, D, false, false, tc, prequant_x));
+        Q4_TRY(gemv(sc.x_in.view(), A.idx_qk, qkbuf, rows, qk_w, D, false, false, tc, prequant_x));
         RmsNormArgs nq{};
         nq.x = sc.qg.view(); nq.w = A.q_norm; nq.y = sc.q.view(); nq.rows = rows; nq.n_seg = Hq; nq.seg_len = hd;
         nq.x_seg_stride = 2u * hd; nq.x_row_stride = 2u * Hq * hd;

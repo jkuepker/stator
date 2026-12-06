@@ -913,7 +913,9 @@ Status launch_nvfp4_gemv(void* stream, const Qw4Nvfp4GemvParams& p, const uint16
         q4::qw4_nvfp4_gemv_r1<<<grid, dim3(256), 0, as_stream(stream)>>>(x, w, s_block, s_tensor, y, hc_x, hc_inj, p);
         return last_launch("qw4_nvfp4_gemv_r1");
     }
-    const size_t smem_bytes = size_t(q4::qw4n_smem_cap_vecs(R, p.k)) * sizeof(uint4);
+    const uint64_t total_vecs = uint64_t(R) * uint64_t(p.k >> 3);
+    const size_t   smem_bytes =
+        (total_vecs > 0u && total_vecs <= q4::kQw4Nvfp4SmemMaxVec) ? size_t(total_vecs) * sizeof(uint4) : 0u;
     if (R <= 2u) {
         q4::qw4_nvfp4_gemv<2u><<<grid, dim3(256), smem_bytes, as_stream(stream)>>>(x, w, s_block, s_tensor, y, hc_x,
                                                                                    hc_inj, p);

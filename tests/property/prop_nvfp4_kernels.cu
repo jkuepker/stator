@@ -2059,23 +2059,36 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
     }
     const bool sm120_plus = (maj >= 12);
 
-    // P10a: STATOR_NO_V07_HW_FP4_MMA live env toggle + runtime sm >= 12.0 gate check.
+    // P10a: STATOR_V07_HW_FP4_MMA opt-in + STATOR_NO_V07_HW_FP4_MMA disable override + runtime sm >= 12.0 gate.
     {
-        static const char* kOff[] = {"1", "true", "TRUE", "yes", "on"};
-        static const char* kOn[]  = {"0", "", "false", "off"};
-        bool               env_ok = true;
-        for (const char* v : kOff) {
+        static const char* kTrue[]  = {"1", "true", "TRUE", "yes", "on"};
+        static const char* kFalse[] = {"0", "", "false", "off"};
+        bool               env_ok   = true;
+        unsetenv(nv::kHwFp4MmaEnableEnv);
+        unsetenv(nv::kHwFp4MmaDisableEnv);
+        env_ok = env_ok && !nv::hw_fp4_mma_enabled(); // default off
+        for (const char* v : kTrue) {
+            setenv(nv::kHwFp4MmaEnableEnv, v, 1);
+            env_ok = env_ok && (nv::hw_fp4_mma_enabled() == sm120_plus);
+        }
+        for (const char* v : kFalse) {
+            setenv(nv::kHwFp4MmaEnableEnv, v, 1);
+            env_ok = env_ok && !nv::hw_fp4_mma_enabled();
+        }
+        setenv(nv::kHwFp4MmaEnableEnv, "1", 1);
+        for (const char* v : kTrue) {
             setenv(nv::kHwFp4MmaDisableEnv, v, 1);
             env_ok = env_ok && !nv::hw_fp4_mma_enabled();
         }
-        for (const char* v : kOn) {
+        for (const char* v : kFalse) {
             setenv(nv::kHwFp4MmaDisableEnv, v, 1);
             env_ok = env_ok && (nv::hw_fp4_mma_enabled() == sm120_plus);
         }
         unsetenv(nv::kHwFp4MmaDisableEnv);
-        check(env_ok && (nv::hw_fp4_mma_enabled() == sm120_plus),
-              "P10a hw_fp4_mma_enabled() re-reads %s across disable/enable spellings and gates on sm_%d%d (>=120=%d)",
-              nv::kHwFp4MmaDisableEnv, maj, min, int(sm120_plus));
+        unsetenv(nv::kHwFp4MmaEnableEnv);
+        check(env_ok && !nv::hw_fp4_mma_enabled(),
+              "P10a hw_fp4_mma_enabled() defaults off, honors %s opt-in & %s disable override on sm_%d%d (>=120=%d)",
+              nv::kHwFp4MmaEnableEnv, nv::kHwFp4MmaDisableEnv, maj, min, int(sm120_plus));
     }
     if (!sm120_plus) {
         std::printf("  [SKIP] P10b/P10c require sm_120+ (found sm_%d%d)\n", maj, min);
@@ -2135,6 +2148,7 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
             return gl;
         };
 
+        setenv(nv::kHwFp4MmaEnableEnv, "1", 1);
         unsetenv(nv::kHwFp4MmaDisableEnv);
         const Status s_fp4 =
             run_frame([&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), make_gl(h_fp4, y_fp4)); });
@@ -2143,10 +2157,9 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
         const Status s_fast  = run_frame([&](CudaStream& s) {
             return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), gl_fast);
         });
-        setenv(nv::kHwFp4MmaDisableEnv, "1", 1);
+        unsetenv(nv::kHwFp4MmaEnableEnv);
         const Status s_bf16 =
             run_frame([&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), make_gl(h_bf16, y_bf16)); });
-        unsetenv(nv::kHwFp4MmaDisableEnv);
 
         const std::string nm = fmt("P10b[%u] rows=%u E=%u k=%u D=%u I=%u", ri, R, E, topk, D, I);
         if (!check(s_fp4.ok() && s_fast.ok() && s_bf16.ok(), "%s: launch (fp4=%s fast=%s bf16=%s)", nm.c_str(),
@@ -2273,13 +2286,13 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
                 return gl;
             };
 
+            setenv(nv::kHwFp4MmaEnableEnv, "1", 1);
             unsetenv(nv::kHwFp4MmaDisableEnv);
             const Status s_fp4 = run_frame(
                 [&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), make_gl(h_fp4, y_fp4, preserve_h)); });
-            setenv(nv::kHwFp4MmaDisableEnv, "1", 1);
+            unsetenv(nv::kHwFp4MmaEnableEnv);
             const Status s_bf16 = run_frame(
                 [&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), make_gl(h_bf16, y_bf16, true)); });
-            unsetenv(nv::kHwFp4MmaDisableEnv);
 
             if (!check(s_fp4.ok() && s_bf16.ok(), "%s: launch (fp4=%s bf16=%s)", nm.c_str(), s_fp4.message.c_str(),
                        s_bf16.message.c_str())) {
@@ -2407,8 +2420,10 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
             gl.n_experts = E;
             gl.d_model   = D;
             gl.d_ff      = I;
+            setenv(nv::kHwFp4MmaEnableEnv, "1", 1);
             unsetenv(nv::kHwFp4MmaDisableEnv);
             const Status st = run_frame([&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), gl); });
+            unsetenv(nv::kHwFp4MmaEnableEnv);
             if (check(st.ok(), "P10b_inf_nan launch (%s)", st.message.c_str())) {
                 const uint16_t* hf = h_fp4.as<uint16_t>();
                 const uint16_t* yf = y_fp4.as<uint16_t>();
@@ -2495,9 +2510,10 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
             Status launch_st = Status::Ok();
             auto   time_mode = [&](bool hw_fp4) -> double {
                 if (hw_fp4) {
+                    setenv(nv::kHwFp4MmaEnableEnv, "1", 1);
                     unsetenv(nv::kHwFp4MmaDisableEnv);
                 } else {
-                    setenv(nv::kHwFp4MmaDisableEnv, "1", 1);
+                    unsetenv(nv::kHwFp4MmaEnableEnv);
                 }
                 cudaStream_t st = static_cast<cudaStream_t>(g_gpu->stream->raw_stream());
                 for (int w = 0; w < 3; ++w) {
@@ -2534,6 +2550,7 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
             const double b1 = time_mode(false);
             const double b2 = time_mode(false);
             const double a2 = time_mode(true);
+            unsetenv(nv::kHwFp4MmaEnableEnv);
             unsetenv(nv::kHwFp4MmaDisableEnv);
             const double fp4_ms  = 0.5 * (a1 + a2);
             const double bf16_ms = 0.5 * (b1 + b2);
@@ -2595,6 +2612,10 @@ int main(int argc, char** argv) {
     const bool        had_env_gg = prev_gg != nullptr;
     const std::string saved_gg   = had_env_gg ? std::string(prev_gg) : std::string();
     unsetenv(nv::kGroupedGemvDisableEnv);
+    const char*       prev_hf_en    = std::getenv(nv::kHwFp4MmaEnableEnv);
+    const bool        had_env_hf_en = prev_hf_en != nullptr;
+    const std::string saved_hf_en   = had_env_hf_en ? std::string(prev_hf_en) : std::string();
+    unsetenv(nv::kHwFp4MmaEnableEnv);
     const char*       prev_hf    = std::getenv(nv::kHwFp4MmaDisableEnv);
     const bool        had_env_hf = prev_hf != nullptr;
     const std::string saved_hf   = had_env_hf ? std::string(prev_hf) : std::string();
@@ -2653,6 +2674,11 @@ int main(int argc, char** argv) {
         setenv(nv::kGroupedGemvDisableEnv, saved_gg.c_str(), 1);
     } else {
         unsetenv(nv::kGroupedGemvDisableEnv);
+    }
+    if (had_env_hf_en) {
+        setenv(nv::kHwFp4MmaEnableEnv, saved_hf_en.c_str(), 1);
+    } else {
+        unsetenv(nv::kHwFp4MmaEnableEnv);
     }
     if (had_env_hf) {
         setenv(nv::kHwFp4MmaDisableEnv, saved_hf.c_str(), 1);

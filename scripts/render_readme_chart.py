@@ -57,6 +57,7 @@ def render_chart(data: dict, out_path: Path):
         "#818CF8",  # v0.4.0 indigo
         "#34D399",  # v0.5.0 mint
         "#F59E0B",  # v0.6.0 amber
+        "#F43F5E",  # v0.7.0 rose
     ]
 
     img = Image.new("RGB", (W, H), BG)
@@ -94,8 +95,8 @@ def render_chart(data: dict, out_path: Path):
 
     # Top KPI cards (4 cards)
     kpis = data.get("kpis", [])[:4]
-    card_y = 140 * S
-    card_h = 104 * S
+    card_y = 136 * S
+    card_h = 98 * S
     gap = 16 * S
     card_w = (W - 2 * pad - 3 * gap) // 4
     accents = ["#38BDF8", "#2DD4BF", "#818CF8", "#A78BFA"]
@@ -104,13 +105,13 @@ def render_chart(data: dict, out_path: Path):
         x0 = pad + i * (card_w + gap)
         x1 = x0 + card_w
         draw_rounded_rect(d, [x0, card_y, x1, card_y + card_h], 10 * S, fill=CARD, outline=BORDER, width=S)
-        d.text((x0 + 18 * S, card_y + 16 * S), k["label"].upper(), font=f_card_lbl, fill=MUTED)
-        d.text((x0 + 18 * S, card_y + 38 * S), k["value"], font=f_kpi, fill=accents[i % len(accents)])
-        d.text((x0 + 18 * S, card_y + 78 * S), k.get("note", ""), font=f_kpi_sub, fill=MUTED)
+        d.text((x0 + 18 * S, card_y + 14 * S), k["label"].upper(), font=f_card_lbl, fill=MUTED)
+        d.text((x0 + 18 * S, card_y + 34 * S), k["value"], font=f_kpi, fill=accents[i % len(accents)])
+        d.text((x0 + 18 * S, card_y + 74 * S), k.get("note", ""), font=f_kpi_sub, fill=MUTED)
 
     # Two side-by-side panels: Prefill (left) and Decode (right)
-    panel_y = 264 * S
-    panel_h = 388 * S
+    panel_y = 250 * S
+    panel_h = 406 * S
     panel_w = (W - 2 * pad - 20 * S) // 2
 
     panels = [
@@ -130,12 +131,13 @@ def render_chart(data: dict, out_path: Path):
 
         # Legend for phases
         lx = px0 + 22 * S
-        ly = panel_y + 52 * S
+        ly = panel_y + 50 * S
+        leg_gap = (14 * S) if len(phases) >= 7 else (24 * S)
         for ph_i, ph_name in enumerate(phases):
             col = PHASE_COLORS[ph_i % len(PHASE_COLORS)]
             draw_rounded_rect(d, [lx, ly + 3 * S, lx + 10 * S, ly + 13 * S], 2 * S, fill=col)
-            d.text((lx + 16 * S, ly), ph_name, font=f_badge, fill=MUTED)
-            lx += int(d.textlength(ph_name, font=f_badge)) + 24 * S
+            d.text((lx + 14 * S, ly), ph_name, font=f_badge, fill=MUTED)
+            lx += int(d.textlength(ph_name, font=f_badge)) + 14 * S + leg_gap
 
         # Find max value for scaling
         max_val = 1.0
@@ -153,7 +155,7 @@ def render_chart(data: dict, out_path: Path):
         val_w = 88 * S
         bar_x0 = px0 + 22 * S + label_w
         bar_max_w = panel_w - 44 * S - label_w - val_w
-        f_val_row = load_font(10 * S, mono=True) if any(len(r.get("values", [])) >= 6 for r in series) else f_val
+        f_val_row = load_font(9 * S if any(len(r.get("values", [])) >= 7 for r in series) else 10 * S, mono=True) if any(len(r.get("values", [])) >= 6 for r in series) else f_val
 
         # Subtle vertical gridlines
         for frac in (0.25, 0.5, 0.75, 1.0):
@@ -168,7 +170,7 @@ def render_chart(data: dict, out_path: Path):
 
             vals = row.get("values", [])
             n_bars = max(1, len(vals))
-            gap_b = (3 * S) if n_bars >= 6 else ((2 * S) if n_bars >= 5 else (4 * S))
+            gap_b = (2 * S) if n_bars >= 7 else ((3 * S) if n_bars >= 6 else ((2 * S) if n_bars >= 5 else (4 * S)))
             bar_h = min(13 * S, max(5 * S, (row_h - 10 * S) // n_bars - gap_b))
             for b_i, val in enumerate(vals):
                 by0 = ry + 6 * S + b_i * (bar_h + gap_b)
