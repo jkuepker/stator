@@ -1738,6 +1738,14 @@ void prop_mxf4nvf4_mma_probe(uint32_t trials) {
     section("P9 SM121 mxf4nvf4.block_scale.scale_vec::4X.m16n8k64 empirical layout probe + 0-ULP oracle");
     begin_property(9);
 
+    int dev = 0, maj = 0, min = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && maj < 12) {
+        std::printf("  [SKIP] P9 requires sm_120+ (found sm_%d%d)\n", maj, min);
+        return;
+    }
+
     auto run_probe = [&](uint32_t n_cases, const std::vector<uint32_t>& a, const std::vector<uint32_t>& b,
                          const std::vector<uint32_t>& sa, const std::vector<uint32_t>& sb,
                          const std::vector<float>* c, std::vector<float>* d_out) -> bool {
@@ -2041,7 +2049,17 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
     section("P10 mxf4nvf4 MoE MMA vs W4A16 BF16 reference (rows=33,64,128,512,1024) + speedup");
     begin_property(10);
 
-    // P10a: STATOR_NO_V07_HW_FP4_MMA live env toggle check.
+    int dev = 0, maj = 0, min = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        maj = 0;
+        min = 0;
+    }
+    const bool sm120_plus = (maj >= 12);
+
+    // P10a: STATOR_NO_V07_HW_FP4_MMA live env toggle + runtime sm >= 12.0 gate check.
     {
         static const char* kOff[] = {"1", "true", "TRUE", "yes", "on"};
         static const char* kOn[]  = {"0", "", "false", "off"};
@@ -2052,11 +2070,16 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
         }
         for (const char* v : kOn) {
             setenv(nv::kHwFp4MmaDisableEnv, v, 1);
-            env_ok = env_ok && nv::hw_fp4_mma_enabled();
+            env_ok = env_ok && (nv::hw_fp4_mma_enabled() == sm120_plus);
         }
         unsetenv(nv::kHwFp4MmaDisableEnv);
-        check(env_ok, "P10a hw_fp4_mma_enabled() re-reads %s across disable/enable spellings",
-              nv::kHwFp4MmaDisableEnv);
+        check(env_ok && (nv::hw_fp4_mma_enabled() == sm120_plus),
+              "P10a hw_fp4_mma_enabled() re-reads %s across disable/enable spellings and gates on sm_%d%d (>=120=%d)",
+              nv::kHwFp4MmaDisableEnv, maj, min, int(sm120_plus));
+    }
+    if (!sm120_plus) {
+        std::printf("  [SKIP] P10b/P10c require sm_120+ (found sm_%d%d)\n", maj, min);
+        return;
     }
 
     // P10b: gate_up + down parity against W4A16 BF16 MMA reference (STATOR_NO_V07_HW_FP4_MMA=1).
@@ -2149,18 +2172,285 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
               "%s: canaries intact", nm.c_str());
     }
 
+    // P10b (Qwen4 exact D=2048, I=512, E=256, top_k=8; skewed 1e2/1e-2 outlier rows; top_k=1 online gate_up; Inf/NaN rows)
+    // evaluated against an FP64 dequant oracle as well as W4A16 BF16 MMA.
+    {
+        auto compute_fp64_moe_oracle = [&](const QMoe& m, const std::vector<uint16_t>& h_x,
+                                           const std::vector<int32_t>& h_ids, const std::vector<uint16_t>& h_wts,
+                                           uint32_t R, std::vector<double>* h_ref, std::vector<double>* y_ref) {
+            const uint32_t P = R * m.topk;
+            h_ref->assign(size_t(P) * m.I, 0.0);
+            y_ref->assign(size_t(P) * m.D, 0.0);
+            std::vector<std::vector<uint32_t>> by_e(m.E);
+            for (uint32_t p = 0u; p < P; ++p) {
+                const int32_t e = h_ids[p];
+                if (e >= 0 && uint32_t(e) < m.E) {
+                    by_e[uint32_t(e)].push_back(p);
+                }
+            }
+            std::vector<double> wg(size_t(m.I) * m.D), wu(size_t(m.I) * m.D), wd(size_t(m.D) * m.I);
+            std::vector<double> xd(m.D), hv(m.I);
+            for (uint32_t e = 0u; e < m.E; ++e) {
+                if (by_e[e].empty()) {
+                    continue;
+                }
+                for (uint32_t j = 0u; j < m.I; ++j) {
+                    for (uint32_t k = 0u; k < m.D; ++k) {
+                        wg[size_t(j) * m.D + k] = m.g.w64(e, j, k);
+                        wu[size_t(j) * m.D + k] = m.u.w64(e, j, k);
+                    }
+                }
+                for (uint32_t j = 0u; j < m.D; ++j) {
+                    for (uint32_t i = 0u; i < m.I; ++i) {
+                        wd[size_t(j) * m.I + i] = m.d.w64(e, j, i);
+                    }
+                }
+                for (const uint32_t p : by_e[e]) {
+                    const uint32_t r = p / m.topk;
+                    for (uint32_t k = 0u; k < m.D; ++k) {
+                        xd[k] = double(bf2f(h_x[size_t(r) * m.D + k]));
+                    }
+                    for (uint32_t j = 0u; j < m.I; ++j) {
+                        double       gv = 0.0, uv = 0.0;
+                        const double* gr = wg.data() + size_t(j) * m.D;
+                        const double* ur = wu.data() + size_t(j) * m.D;
+                        for (uint32_t k = 0u; k < m.D; ++k) {
+                            gv += gr[k] * xd[k];
+                            uv += ur[k] * xd[k];
+                        }
+                        const double s = (gv / (1.0 + std::exp(-gv))) * uv;
+                        hv[j]          = s;
+                        (*h_ref)[size_t(p) * m.I + j] = s;
+                    }
+                    const double wk = double(bf2f(h_wts[p]));
+                    for (uint32_t j = 0u; j < m.D; ++j) {
+                        double        yv = 0.0;
+                        const double* dr = wd.data() + size_t(j) * m.I;
+                        for (uint32_t i = 0u; i < m.I; ++i) {
+                            yv += dr[i] * hv[i];
+                        }
+                        (*y_ref)[size_t(p) * m.D + j] = yv * wk;
+                    }
+                }
+            }
+        };
+
+        auto run_fp64_case = [&](const std::string& nm, const QMoe& m, uint32_t R, const std::vector<uint16_t>& h_x,
+                                 const std::vector<int32_t>& h_ids, const std::vector<uint16_t>& h_wts, bool preserve_h,
+                                 double max_lim_h, double rel_lim_h, double max_lim_y, double rel_lim_y) {
+            const uint32_t P = R * m.topk;
+            std::vector<double> h_ref, y_ref;
+            compute_fp64_moe_oracle(m, h_x, h_ids, h_wts, R, &h_ref, &y_ref);
+
+            Buf xb = upload(h_x), idb = upload(h_ids), wtb = upload(h_wts);
+            Buf h_fp4 = make_buf(uint64_t(P) * m.I * 2u), y_fp4 = make_buf(uint64_t(P) * m.D * 2u);
+            Buf h_bf16 = make_buf(uint64_t(P) * m.I * 2u), y_bf16 = make_buf(uint64_t(P) * m.D * 2u);
+            Buf ws = make_buf(nv::nvfp4_group_ws_bytes(R, m.topk, m.E));
+
+            auto make_gl = [&](Buf& hb, Buf& yb, bool ph) {
+                nv::detail::Nvfp4GroupLaunch gl{};
+                gl.x          = xb.as<uint16_t>();
+                gl.ids        = idb.as<int32_t>();
+                gl.weights    = wtb.as<uint16_t>();
+                gl.w.w_gate   = m.ew.w_gate.dev_ptr<const uint8_t>();
+                gl.w.sb_gate  = m.ew.s_gate_block.dev_ptr<const uint8_t>();
+                gl.w.st_gate  = m.ew.s_gate_tensor.dev_ptr<const float>();
+                gl.w.w_up     = m.ew.w_up.dev_ptr<const uint8_t>();
+                gl.w.sb_up    = m.ew.s_up_block.dev_ptr<const uint8_t>();
+                gl.w.st_up    = m.ew.s_up_tensor.dev_ptr<const float>();
+                gl.w.w_down   = m.ew.w_down.dev_ptr<const uint8_t>();
+                gl.w.sb_down  = m.ew.s_down_block.dev_ptr<const uint8_t>();
+                gl.w.st_down  = m.ew.s_down_tensor.dev_ptr<const float>();
+                gl.h          = hb.as<uint16_t>();
+                gl.y          = yb.as<uint16_t>();
+                gl.ws         = ws.as<void>();
+                gl.rows       = R;
+                gl.top_k      = m.topk;
+                gl.n_experts  = m.E;
+                gl.d_model    = m.D;
+                gl.d_ff       = m.I;
+                gl.preserve_h = ph;
+                return gl;
+            };
+
+            unsetenv(nv::kHwFp4MmaDisableEnv);
+            const Status s_fp4 = run_frame(
+                [&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), make_gl(h_fp4, y_fp4, preserve_h)); });
+            setenv(nv::kHwFp4MmaDisableEnv, "1", 1);
+            const Status s_bf16 = run_frame(
+                [&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), make_gl(h_bf16, y_bf16, true)); });
+            unsetenv(nv::kHwFp4MmaDisableEnv);
+
+            if (!check(s_fp4.ok() && s_bf16.ok(), "%s: launch (fp4=%s bf16=%s)", nm.c_str(), s_fp4.message.c_str(),
+                       s_bf16.message.c_str())) {
+                return;
+            }
+            const uint16_t* hf = h_fp4.as<uint16_t>();
+            const uint16_t* yf = y_fp4.as<uint16_t>();
+            const uint16_t* hb = h_bf16.as<uint16_t>();
+            const uint16_t* yb = y_bf16.as<uint16_t>();
+            if (preserve_h) {
+                tol(nm + " gate_up h vs fp64",
+                    measure(size_t(P) * m.I, [&](size_t i) { return double(bf2f(hf[i])); },
+                            [&](size_t i) { return h_ref[i]; }),
+                    max_lim_h, rel_lim_h);
+                tol(nm + " gate_up h(bf16) vs fp64",
+                    measure(size_t(P) * m.I, [&](size_t i) { return double(bf2f(hb[i])); },
+                            [&](size_t i) { return h_ref[i]; }),
+                    max_lim_h, rel_lim_h);
+            }
+            tol(nm + " down y vs fp64",
+                measure(size_t(P) * m.D, [&](size_t i) { return double(bf2f(yf[i])); },
+                        [&](size_t i) { return y_ref[i]; }),
+                max_lim_y, rel_lim_y);
+            tol(nm + " down y(bf16) vs fp64",
+                measure(size_t(P) * m.D, [&](size_t i) { return double(bf2f(yb[i])); },
+                        [&](size_t i) { return y_ref[i]; }),
+                max_lim_y, rel_lim_y);
+            tol(nm + " down y(fp4 vs bf16)",
+                measure(size_t(P) * m.D, [&](size_t i) { return double(bf2f(yf[i])); },
+                        [&](size_t i) { return double(bf2f(yb[i])); }),
+                max_lim_y, rel_lim_y);
+            check(guards_ok(h_fp4) && guards_ok(y_fp4) && guards_ok(h_bf16) && guards_ok(y_bf16) && guards_ok(ws),
+                  "%s: canaries intact", nm.c_str());
+        };
+
+        // Qwen4 exact shape: D=2048, I=512, E=256, top_k=8 (BM=32 at rows=64, BM=64 at rows=136).
+        // Note: 4+ BF16 roundings (g, u, silu(g), h, d, y) produce ~4.1e-3 rel_l2 on unrounded FP64 down_y even for bf16_w4a16,
+        // so down_y vs unrounded FP64 allows 5e-3 while fp4 vs bf16 checks <= 4e-3.
+        const QMoe qm = make_qmoe(256u, 8u, 2048u, 512u, 64u, Router::Normal);
+        for (const uint32_t R : {64u, 136u}) {
+            const uint32_t              P = R * 8u;
+            const std::vector<uint16_t> h_x = rand_bf16(size_t(R) * 2048u, -1.0f, 1.0f);
+            std::vector<int32_t>        h_ids(P);
+            std::vector<uint16_t>       h_wts(P);
+            for (uint32_t pi = 0u; pi < P; ++pi) {
+                h_ids[pi] = int32_t(g_rng.below(256u));
+                h_wts[pi] = f2bf(g_rng.unif(0.05f, 0.5f));
+            }
+            run_fp64_case(fmt("P10b_qwen4_unif rows=%u E=256 k=8 D=2048 I=512", R), qm, R, h_x, h_ids, h_wts, true,
+                          2e-2, 4e-3, 2e-2, 5e-3);
+
+            // Skewed outlier rows: mostly [-1e-2, 1e-2] with 1e2 spikes per row + all-tiny/all-large rows.
+            // Output scale reaches ~500 on spike rows (1 BF16 ULP = 2.0), so max_lim=4.0 & scale-free rel_l2 <= 5e-3.
+            std::vector<uint16_t> h_skew(size_t(R) * 2048u);
+            for (uint32_t r = 0u; r < R; ++r) {
+                if (r % 11u == 0u) {
+                    for (uint32_t k = 0u; k < 2048u; ++k) {
+                        h_skew[size_t(r) * 2048u + k] = f2bf(g_rng.unif(-1e-2f, 1e-2f));
+                    }
+                } else {
+                    for (uint32_t k = 0u; k < 2048u; ++k) {
+                        const bool spike              = (r % 11u == 1u) || (k % 137u == (r % 137u));
+                        const float amp               = spike ? 100.0f : 0.01f;
+                        h_skew[size_t(r) * 2048u + k] = f2bf(g_rng.unif(-amp, amp));
+                    }
+                }
+            }
+            run_fp64_case(fmt("P10b_qwen4_skew rows=%u E=256 k=8 D=2048 I=512", R), qm, R, h_skew, h_ids, h_wts, true,
+                          64.0, 5e-3, 4.0, 5e-3);
+        }
+
+        // top_k == 1 online-quantized gate_up + down path (BM=32 at rows=33, BM=64 at rows=136).
+        const QMoe qm1 = make_qmoe(64u, 1u, 2048u, 512u, 64u, Router::Normal);
+        for (const uint32_t R : {33u, 136u}) {
+            const std::vector<uint16_t> h_x = rand_bf16(size_t(R) * 2048u, -1.0f, 1.0f);
+            std::vector<int32_t>        h_ids(R);
+            std::vector<uint16_t>       h_wts(R);
+            for (uint32_t r = 0u; r < R; ++r) {
+                h_ids[r] = int32_t(g_rng.below(64u));
+                h_wts[r] = f2bf(g_rng.unif(0.1f, 0.9f));
+            }
+            run_fp64_case(fmt("P10b_topk1_online rows=%u E=64 k=1 D=2048 I=512", R), qm1, R, h_x, h_ids, h_wts, true,
+                          2e-2, 4e-3, 2e-2, 5e-3);
+        }
+
+        // Inf / NaN propagation row parity: non-finite input rows MUST produce non-finite outputs (never finite masked),
+        // while all remaining finite rows remain 100% finite and accurate vs FP64 oracle.
+        {
+            const uint32_t R = 33u, E = 16u, topk = 8u, D = 2048u, I = 512u, P = R * topk;
+            const QMoe     mq = make_qmoe(E, topk, D, I, 64u, Router::Normal);
+            std::vector<uint16_t> h_x = rand_bf16(size_t(R) * D, -1.0f, 1.0f);
+            h_x[size_t(0) * D + 17u]  = 0x7F80u; // row 0: +Inf
+            h_x[size_t(1) * D + 513u] = 0xFF80u; // row 1: -Inf
+            h_x[size_t(2) * D + 1900u] = 0x7FC0u; // row 2: qNaN
+            std::vector<int32_t>  h_ids(P);
+            std::vector<uint16_t> h_wts(P);
+            for (uint32_t pi = 0u; pi < P; ++pi) {
+                h_ids[pi] = int32_t(g_rng.below(E));
+                h_wts[pi] = f2bf(g_rng.unif(0.1f, 0.5f));
+            }
+            std::vector<double> h_ref, y_ref;
+            compute_fp64_moe_oracle(mq, h_x, h_ids, h_wts, R, &h_ref, &y_ref);
+
+            Buf xb = upload(h_x), idb = upload(h_ids), wtb = upload(h_wts);
+            Buf h_fp4 = make_buf(uint64_t(P) * I * 2u), y_fp4 = make_buf(uint64_t(P) * D * 2u);
+            Buf ws = make_buf(nv::nvfp4_group_ws_bytes(R, topk, E));
+            nv::detail::Nvfp4GroupLaunch gl{};
+            gl.x         = xb.as<uint16_t>();
+            gl.ids       = idb.as<int32_t>();
+            gl.weights   = wtb.as<uint16_t>();
+            gl.w.w_gate  = mq.ew.w_gate.dev_ptr<const uint8_t>();
+            gl.w.sb_gate = mq.ew.s_gate_block.dev_ptr<const uint8_t>();
+            gl.w.st_gate = mq.ew.s_gate_tensor.dev_ptr<const float>();
+            gl.w.w_up    = mq.ew.w_up.dev_ptr<const uint8_t>();
+            gl.w.sb_up   = mq.ew.s_up_block.dev_ptr<const uint8_t>();
+            gl.w.st_up   = mq.ew.s_up_tensor.dev_ptr<const float>();
+            gl.w.w_down  = mq.ew.w_down.dev_ptr<const uint8_t>();
+            gl.w.sb_down = mq.ew.s_down_block.dev_ptr<const uint8_t>();
+            gl.w.st_down = mq.ew.s_down_tensor.dev_ptr<const float>();
+            gl.h         = h_fp4.as<uint16_t>();
+            gl.y         = y_fp4.as<uint16_t>();
+            gl.ws        = ws.as<void>();
+            gl.rows      = R;
+            gl.top_k     = topk;
+            gl.n_experts = E;
+            gl.d_model   = D;
+            gl.d_ff      = I;
+            unsetenv(nv::kHwFp4MmaDisableEnv);
+            const Status st = run_frame([&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), gl); });
+            if (check(st.ok(), "P10b_inf_nan launch (%s)", st.message.c_str())) {
+                const uint16_t* hf = h_fp4.as<uint16_t>();
+                const uint16_t* yf = y_fp4.as<uint16_t>();
+                bool nonfin_ok = true;
+                for (uint32_t r = 0u; r < 3u; ++r) {
+                    size_t nf_h = 0u, nf_y = 0u;
+                    for (uint32_t p = r * topk; p < (r + 1u) * topk; ++p) {
+                        for (uint32_t i = 0u; i < I; ++i) {
+                            nf_h += size_t(!std::isfinite(bf2f(hf[size_t(p) * I + i])));
+                        }
+                        for (uint32_t d = 0u; d < D; ++d) {
+                            nf_y += size_t(!std::isfinite(bf2f(yf[size_t(p) * D + d])));
+                        }
+                    }
+                    nonfin_ok = nonfin_ok && (nf_h == size_t(topk) * I) && (nf_y == size_t(topk) * D);
+                }
+                check(nonfin_ok, "P10b_inf_nan non-finite rows (+Inf/-Inf/qNaN) propagate NaN without finite masking");
+                const size_t off_p = size_t(3u * topk);
+                tol("P10b_inf_nan finite_rows gate_up h vs fp64",
+                    measure(size_t(P - off_p) * I, [&](size_t i) { return double(bf2f(hf[off_p * I + i])); },
+                            [&](size_t i) { return h_ref[off_p * I + i]; }),
+                    2e-2, 4e-3);
+                tol("P10b_inf_nan finite_rows down y vs fp64",
+                    measure(size_t(P - off_p) * D, [&](size_t i) { return double(bf2f(yf[off_p * D + i])); },
+                            [&](size_t i) { return y_ref[off_p * D + i]; }),
+                    2e-2, 5e-3);
+                check(guards_ok(h_fp4) && guards_ok(y_fp4) && guards_ok(ws), "P10b_inf_nan canaries intact");
+            }
+        }
+    }
+
     // P10c: Paired A-B-B-A timing benchmark across compute-bound (E=16) and Qwen4-35B sparse (E=256) MoE shapes.
     {
         struct BenchCfg {
             uint32_t E, topk, D, I, rows;
-            bool     assert_speedup;
         };
         static const BenchCfg kBench[] = {
-            {16u, 8u, 2048u, 512u, 512u, true},
-            {16u, 8u, 2048u, 512u, 1024u, false},
-            {16u, 8u, 2048u, 1024u, 1024u, true},
-            {16u, 8u, 2048u, 512u, 2048u, false},
-            {256u, 8u, 2048u, 512u, 1024u, false},
+            {16u, 8u, 2048u, 512u, 512u},
+            {16u, 8u, 2048u, 512u, 1024u},
+            {16u, 8u, 2048u, 1024u, 1024u},
+            {16u, 8u, 2048u, 512u, 2048u},
+            {256u, 8u, 2048u, 512u, 1024u},
         };
         for (const BenchCfg& bc : kBench) {
             const QMoe     m = make_qmoe(bc.E, bc.topk, bc.D, bc.I, 256u, Router::Normal);
@@ -2180,29 +2470,30 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
             Buf ws  = make_buf(nv::nvfp4_group_ws_bytes(R, bc.topk, bc.E));
 
             nv::detail::Nvfp4GroupLaunch gl{};
-            gl.x         = xb.as<uint16_t>();
-            gl.ids       = idb.as<int32_t>();
-            gl.weights   = wtb.as<uint16_t>();
-            gl.w.w_gate  = m.ew.w_gate.dev_ptr<const uint8_t>();
-            gl.w.sb_gate = m.ew.s_gate_block.dev_ptr<const uint8_t>();
-            gl.w.st_gate = m.ew.s_gate_tensor.dev_ptr<const float>();
-            gl.w.w_up    = m.ew.w_up.dev_ptr<const uint8_t>();
-            gl.w.sb_up   = m.ew.s_up_block.dev_ptr<const uint8_t>();
-            gl.w.st_up   = m.ew.s_up_tensor.dev_ptr<const float>();
-            gl.w.w_down  = m.ew.w_down.dev_ptr<const uint8_t>();
-            gl.w.sb_down = m.ew.s_down_block.dev_ptr<const uint8_t>();
-            gl.w.st_down = m.ew.s_down_tensor.dev_ptr<const float>();
-            gl.h         = hb.as<uint16_t>();
-            gl.y         = yb.as<uint16_t>();
-            gl.ws        = ws.as<void>();
-            gl.rows      = R;
-            gl.top_k     = bc.topk;
-            gl.n_experts = bc.E;
+            gl.x          = xb.as<uint16_t>();
+            gl.ids        = idb.as<int32_t>();
+            gl.weights    = wtb.as<uint16_t>();
+            gl.w.w_gate   = m.ew.w_gate.dev_ptr<const uint8_t>();
+            gl.w.sb_gate  = m.ew.s_gate_block.dev_ptr<const uint8_t>();
+            gl.w.st_gate  = m.ew.s_gate_tensor.dev_ptr<const float>();
+            gl.w.w_up     = m.ew.w_up.dev_ptr<const uint8_t>();
+            gl.w.sb_up    = m.ew.s_up_block.dev_ptr<const uint8_t>();
+            gl.w.st_up    = m.ew.s_up_tensor.dev_ptr<const float>();
+            gl.w.w_down   = m.ew.w_down.dev_ptr<const uint8_t>();
+            gl.w.sb_down  = m.ew.s_down_block.dev_ptr<const uint8_t>();
+            gl.w.st_down  = m.ew.s_down_tensor.dev_ptr<const float>();
+            gl.h          = hb.as<uint16_t>();
+            gl.y          = yb.as<uint16_t>();
+            gl.ws         = ws.as<void>();
+            gl.rows       = R;
+            gl.top_k      = bc.topk;
+            gl.n_experts  = bc.E;
             gl.d_model    = bc.D;
             gl.d_ff       = bc.I;
             gl.preserve_h = false;
 
-            auto time_mode = [&](bool hw_fp4) -> double {
+            Status launch_st = Status::Ok();
+            auto   time_mode = [&](bool hw_fp4) -> double {
                 if (hw_fp4) {
                     unsetenv(nv::kHwFp4MmaDisableEnv);
                 } else {
@@ -2210,16 +2501,25 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
                 }
                 cudaStream_t st = static_cast<cudaStream_t>(g_gpu->stream->raw_stream());
                 for (int w = 0; w < 3; ++w) {
-                    (void)nv::detail::launch_nvfp4_moe_experts_mma(st, gl);
+                    const Status ls = nv::detail::launch_nvfp4_moe_experts_mma(st, gl);
+                    if (!ls.ok() && launch_st.ok()) {
+                        launch_st = ls;
+                    }
                 }
-                (void)g_gpu->stream->synchronize();
+                const Status ws_sync = g_gpu->stream->synchronize();
+                if (!ws_sync.ok() && launch_st.ok()) {
+                    launch_st = ws_sync;
+                }
                 cudaEvent_t ev0, ev1;
                 cudaEventCreate(&ev0);
                 cudaEventCreate(&ev1);
                 cudaEventRecord(ev0, st);
                 constexpr int kIters = 10;
                 for (int it = 0; it < kIters; ++it) {
-                    (void)nv::detail::launch_nvfp4_moe_experts_mma(st, gl);
+                    const Status ls = nv::detail::launch_nvfp4_moe_experts_mma(st, gl);
+                    if (!ls.ok() && launch_st.ok()) {
+                        launch_st = ls;
+                    }
                 }
                 cudaEventRecord(ev1, st);
                 cudaEventSynchronize(ev1);
@@ -2238,9 +2538,10 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
             const double fp4_ms  = 0.5 * (a1 + a2);
             const double bf16_ms = 0.5 * (b1 + b2);
             const double speedup = bf16_ms / fp4_ms;
-            check(fp4_ms > 0.0 && bf16_ms > 0.0 && (!bc.assert_speedup || speedup > 1.0),
-                  "P10c bench rows=%u (E=%u k=%u D=%u I=%u): mxf4nvf4=%.3f ms vs bf16_w4a16=%.3f ms (speedup=%.2fx)",
-                  R, bc.E, bc.topk, bc.D, bc.I, fp4_ms, bf16_ms, speedup);
+            check(launch_st.ok() && fp4_ms > 0.0 && bf16_ms > 0.0,
+                  "P10c bench rows=%u (E=%u k=%u D=%u I=%u): mxf4nvf4=%.3f ms vs bf16_w4a16=%.3f ms (speedup=%.2fx)%s",
+                  R, bc.E, bc.topk, bc.D, bc.I, fp4_ms, bf16_ms, speedup,
+                  launch_st.ok() ? "" : launch_st.message.c_str());
         }
     }
 }

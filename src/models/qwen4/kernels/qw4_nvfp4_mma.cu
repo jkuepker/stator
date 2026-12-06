@@ -30,6 +30,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -256,16 +257,25 @@ __global__ void qw4_nvfp4_mxf4_mma_probe(uint32_t n_cases, const uint32_t* a_fra
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-// Exact power-of-2 >= amax / 256.0f, safe across full BF16 range (subnormals to ~3.3e38).
-__device__ __forceinline__ float qw4nm_pow2_ceil_div256(float amax) {
+// Magnitude merge that preserves non-finite inputs (+Inf or NaN -> +Inf), since fmaxf drops NaNs.
+__device__ __forceinline__ float qw4nm_abs_merge(float acc, float v) {
+    return (!isfinite(v)) ? __uint_as_float(0x7F800000u) : fmaxf(acc, fabsf(v));
+}
+
+// Exact power-of-2 >= amax / 1024.0f, safe across full BF16 range (subnormals to ~3.3e38).
+// Returns qNaN for non-finite `amax` so Inf/NaN input rows propagate cleanly without finite masking.
+__device__ __forceinline__ float qw4nm_pow2_ceil_div1024(float amax) {
+    if (!isfinite(amax)) {
+        return __uint_as_float(0x7FC00000u);
+    }
     if (!(amax > 0.0f)) {
         return 0.0f;
     }
-    const bool     tiny = (amax < 3.01e-36f);
-    const float    v    = tiny ? (amax * 16777216.0f) : (amax * 0.00390625f);
+    const bool     tiny = (amax < 3.01e-35f);
+    const float    v    = tiny ? (amax * 16384.0f) : (amax * 0.0009765625f);
     const uint32_t u    = (__float_as_uint(v) + 0x007FFFFFu) & 0x7F800000u;
     const float    p    = __uint_as_float(u);
-    return tiny ? (p * 2.3283064365386963e-10f) : p;
+    return tiny ? (p * 5.960464477539063e-8f) : p;
 }
 
 // Smallest normal UE4M3 code in [8..126] (or 0 if v <= 0) whose value >= v.
@@ -820,6 +830,7 @@ __device__ __forceinline__ void qw4_nvfp4_moe_mma_fp4_impl(const uint16_t* asrc,
         }
     }
 
+    float cur_s_row = 0.0f;
     const uint32_t nk = p.k_dim / kQw4NvBK;
     for (uint32_t kt = 0u; kt < nk; ++kt) {
         // Stage B packed E2M1 + UE4M3 block scales directly into SMEM (zero BF16 dequant).
@@ -840,7 +851,7 @@ __device__ __forceinline__ void qw4_nvfp4_moe_mma_fp4_impl(const uint16_t* asrc,
             qw4_unpack8(ra[u], &xf[u * 8u]);
 #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j) {
-                am = fmaxf(am, fabsf(xf[u * 8u + j]));
+                am = qw4nm_abs_merge(am, xf[u * 8u + j]);
             }
         }
         float bmax, rmax;
@@ -854,16 +865,19 @@ __device__ __forceinline__ void qw4_nvfp4_moe_mma_fp4_impl(const uint16_t* asrc,
             rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 2));
         }
 
-        const float old_s       = s_row[arow_l];
-        const float needed_s    = qw4nm_pow2_ceil_div256(rmax);
-        const float new_s       = fmaxf(old_s, needed_s);
-        const bool  row_grew    = (kt > 0u) && (new_s > old_s);
+        const float old_s    = cur_s_row;
+        const float needed_s = qw4nm_pow2_ceil_div1024(rmax);
+        const float new_s =
+            (!isfinite(old_s)) ? old_s : ((!isfinite(needed_s)) ? needed_s : fmaxf(old_s, needed_s));
+        const bool row_grew =
+            (kt > 0u) && ((!isfinite(new_s) && isfinite(old_s)) || (isfinite(new_s) && new_s > old_s));
+        cur_s_row = new_s;
         if (is_row_leader) {
-            s_rescale[arow_l] = row_grew ? (old_s / new_s) : 1.0f;
+            s_rescale[arow_l] = (row_grew && isfinite(new_s)) ? (old_s * __frcp_rn(new_s)) : 1.0f;
             s_row[arow_l]     = new_s;
         }
 
-        const float inv_row = (new_s > 0.0f) ? (1.0f / new_s) : 0.0f;
+        const float inv_row = (isfinite(new_s) && new_s > 0.0f) ? __frcp_rn(new_s) : 0.0f;
 #pragma unroll
         for (uint32_t j = 0u; j < kAUnits * 8u; ++j) {
             xf[j] *= inv_row;
@@ -1090,9 +1104,6 @@ __device__ __forceinline__ void qw4_nvfp4_moe_mma_fp4_impl(const uint16_t* asrc,
             }
         }
     }
-#else
-    qw4_nvfp4_moe_mma_impl<kGateUp, kBM>(asrc, w0, sb0, st0, w1, sb1, st1, offsets, n_tiles, tile_e, tile_m0, perm,
-                                         wts, out, p);
 #endif
 }
 
@@ -1323,6 +1334,11 @@ __launch_bounds__(256)
 __global__ void qw4_nvfp4_quant_a_3term_w32(const uint16_t* asrc, uint32_t rows, uint32_t k_dim, uint32_t* xq,
                                             float* s_row_out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (kInPlace) {
+        if (k_dim > 512u) {
+            return;
+        }
+    }
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -1343,17 +1359,17 @@ __global__ void qw4_nvfp4_quant_a_3term_w32(const uint16_t* asrc, uint32_t rows,
         qw4_unpack8(v1, &xf[8]);
 #pragma unroll
         for (uint32_t j = 0u; j < 16u; ++j) {
-            bmax = fmaxf(bmax, fabsf(xf[j]));
+            bmax = qw4nm_abs_merge(bmax, xf[j]);
         }
     }
     const float rmax      = qw4_warp_max(bmax);
-    const float row_scale = qw4nm_pow2_ceil_div256(rmax);
+    const float row_scale = qw4nm_pow2_ceil_div1024(rmax);
     __syncwarp(); // all lanes finished reading rowp[r] before in-place write
 
     if (!kInPlace && lane == 0u) {
         s_row_out[r] = row_scale;
     }
-    const float    inv_row = (row_scale > 0.0f) ? (1.0f / row_scale) : 0.0f;
+    const float    inv_row = (isfinite(row_scale) && row_scale > 0.0f) ? __frcp_rn(row_scale) : 0.0f;
     const bool     active  = (lane < nblk);
     const uint32_t kt      = lane >> 2;
     const uint32_t sub     = lane & 3u;
@@ -1404,6 +1420,11 @@ __launch_bounds__(kBlockThreads)
 __global__ void qw4_nvfp4_quant_a_3term(const uint16_t* asrc, uint32_t rows, uint32_t k_dim, uint32_t* xq,
                                         float* s_row_out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (kInPlace) {
+        if (k_dim > kBlockThreads * 16u) {
+            return;
+        }
+    }
     const uint32_t r = blockIdx.x;
     if (r >= rows) {
         return;
@@ -1429,7 +1450,7 @@ __global__ void qw4_nvfp4_quant_a_3term(const uint16_t* asrc, uint32_t rows, uin
             qw4_unpack8(v1, &xf_reg[8]);
 #pragma unroll
             for (uint32_t j = 0u; j < 16u; ++j) {
-                bmax_reg = fmaxf(bmax_reg, fabsf(xf_reg[j]));
+                bmax_reg = qw4nm_abs_merge(bmax_reg, xf_reg[j]);
             }
             local_max = bmax_reg;
         }
@@ -1442,7 +1463,7 @@ __global__ void qw4_nvfp4_quant_a_3term(const uint16_t* asrc, uint32_t rows, uin
             qw4_unpack8(v1, &tmp[8]);
 #pragma unroll
             for (uint32_t j = 0u; j < 16u; ++j) {
-                local_max = fmaxf(local_max, fabsf(tmp[j]));
+                local_max = qw4nm_abs_merge(local_max, tmp[j]);
             }
         }
     }
@@ -1458,11 +1479,11 @@ __global__ void qw4_nvfp4_quant_a_3term(const uint16_t* asrc, uint32_t rows, uin
     for (uint32_t w = 0u; w < kWarps; ++w) {
         rmax = fmaxf(rmax, smax[w]);
     }
-    const float row_scale = qw4nm_pow2_ceil_div256(rmax);
+    const float row_scale = qw4nm_pow2_ceil_div1024(rmax);
     if (!kInPlace && tid == 0u) {
         s_row_out[r] = row_scale;
     }
-    const float inv_row = (row_scale > 0.0f) ? (1.0f / row_scale) : 0.0f;
+    const float inv_row = (isfinite(row_scale) && row_scale > 0.0f) ? __frcp_rn(row_scale) : 0.0f;
 
     auto emit_blk = [&](uint32_t blk, float* xf, float bmax) {
         const bool      active = (blk < nblk);
@@ -1523,7 +1544,7 @@ __global__ void qw4_nvfp4_quant_a_3term(const uint16_t* asrc, uint32_t rows, uin
                 qw4_unpack8(v1, &xf[8]);
 #pragma unroll
                 for (uint32_t j = 0u; j < 16u; ++j) {
-                    bm = fmaxf(bm, fabsf(xf[j]));
+                    bm = qw4nm_abs_merge(bm, xf[j]);
                 }
             }
             emit_blk(blk, xf, bm);
@@ -2004,7 +2025,13 @@ Status launch_nvfp4_moe_experts_mma(void* stream, const Nvfp4GroupLaunch& m) {
         return last_launch("qw4_nvfp4_moe_grouped_gemv<down>");
     }
 
-    if (bm >= kNvfp4MoeTileM32 && m.top_k >= 2u && hw_fp4_mma_enabled()) {
+    const uintptr_t x0          = reinterpret_cast<uintptr_t>(m.x);
+    const uintptr_t x1          = x0 + uint64_t(m.rows) * m.d_model * sizeof(uint16_t);
+    const uintptr_t y0          = reinterpret_cast<uintptr_t>(m.y);
+    const uintptr_t y1          = y0 + P64 * m.d_model * sizeof(uint16_t);
+    const bool      y_non_alias = (x1 <= y0 || y1 <= x0);
+
+    if (bm >= kNvfp4MoeTileM32 && m.top_k >= 2u && y_non_alias && hw_fp4_mma_enabled()) {
         const uintptr_t y_aligned = (reinterpret_cast<uintptr_t>(m.y) + 15u) & ~uintptr_t(15u);
         uint32_t* const xq        = reinterpret_cast<uint32_t*>(y_aligned);
         float* const    s_row_in  = reinterpret_cast<float*>(xq + uint64_t(m.rows) * (m.d_model >> 1));
@@ -2108,18 +2135,39 @@ Status launch_nvfp4_dequant_probe(void* stream, const void* wpacks, const uint16
     return last_launch("qw4_nvfp4_dequant_probe");
 }
 
+bool device_supports_hw_fp4_mma() noexcept {
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    static constexpr int    kMaxCachedDevs = 16;
+    static std::atomic<int> s_major_plus_one[kMaxCachedDevs]{};
+    if (dev < kMaxCachedDevs) {
+        const int cached = s_major_plus_one[dev].load(std::memory_order_relaxed);
+        if (cached > 0) {
+            return (cached - 1) >= 12;
+        }
+    }
+    int maj = 0;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (dev < kMaxCachedDevs) {
+        s_major_plus_one[dev].store(maj + 1, std::memory_order_relaxed);
+    }
+    return maj >= 12;
+}
+
 Status launch_nvfp4_mxf4_mma_probe(void* stream, uint32_t n_cases, const uint32_t* a_frags, const uint32_t* b_frags,
                                    const uint32_t* sa_regs, const uint32_t* sb_regs, const float* c_frags,
                                    float* d_frags) {
     if (n_cases == 0u) {
         return Status::Ok();
     }
-    int dev = 0;
-    cudaDeviceProp prop{};
-    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-        if (prop.major * 10 + prop.minor < 120) {
-            return Status::Err(ErrorCode::Unsupported, "mxf4nvf4 MMA probe requires sm_120+");
-        }
+    if (!device_supports_hw_fp4_mma()) {
+        return Status::Err(ErrorCode::Unsupported, "mxf4nvf4 MMA probe requires sm_120+");
     }
     const cudaStream_t st = as_stream(stream);
     q4::qw4_nvfp4_mxf4_mma_probe<<<dim3(n_cases), dim3(32), 0, st>>>(n_cases, a_frags, b_frags, sa_regs, sb_regs,
