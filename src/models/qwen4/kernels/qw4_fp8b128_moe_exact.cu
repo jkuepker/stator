@@ -373,50 +373,54 @@ __global__ void qw4_swiglu(const uint16_t* g, const uint16_t* u, uint16_t* h, Qw
 // qw4_moe_combine. Grid: (ceil(D / 256), R) x 256.
 // ---------------------------------------------------------------------------------------------------------------
 __global__ void qw4_moe_combine(const uint16_t* y, const int32_t* ids, const uint16_t* sh, const uint16_t* gate, uint16_t* out, uint16_t* hc_x, const uint16_t* hc_inj, Qw4MoeCombineParams p) {
-    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t r = blockIdx.y;
-    if (d >= p.d_model || r >= p.rows) {
-        return;
+    if (r >= p.rows) {
+        return; // block-uniform
     }
     const uint32_t K = qw4_minu(p.top_k, 16u);
 
-    // Slot order by ascending expert id (insertion sort, k <= 16).
-    uint32_t ord[16];
-    int32_t  key[16];
-#pragma unroll
-    for (uint32_t s = 0u; s < 16u; ++s) {
-        ord[s] = 0u;
-        key[s] = 0;
-    }
-    for (uint32_t s = 0u; s < K; ++s) {
-        const int32_t e = ids[uint64_t(r) * K + s];
-        uint32_t      j = s;
-        while (j > 0u && key[j - 1u] > e) {
-            key[j] = key[j - 1u];
-            ord[j] = ord[j - 1u];
-            --j;
+    // Slot order by ascending expert id (insertion sort, k <= 16) and shared gate scalar computed once per block.
+    __shared__ uint32_t s_ord[16];
+    __shared__ int32_t  s_key[16];
+    __shared__ float    s_sig;
+
+    if (threadIdx.x == 0u) {
+        for (uint32_t s = 0u; s < K; ++s) {
+            const int32_t e = ids[uint64_t(r) * K + s];
+            uint32_t      j = s;
+            while (j > 0u && s_key[j - 1u] > e) {
+                s_key[j] = s_key[j - 1u];
+                s_ord[j] = s_ord[j - 1u];
+                --j;
+            }
+            s_key[j] = e;
+            s_ord[j] = s;
         }
-        key[j] = e;
-        ord[j] = s;
+        s_sig = (p.has_shared != 0u) ? qw4_rA(qw4_sigmoid(qw4_bf2f(gate[uint64_t(r) * p.gate_stride]))) : 0.0f;
+    }
+    __syncthreads();
+
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= p.d_model) {
+        return;
     }
 
     float shv = 0.0f;
     if (p.has_shared != 0u) {
-        const float sig = qw4_rA(qw4_sigmoid(qw4_bf2f(gate[uint64_t(r) * p.gate_stride])));
-        shv = qw4_rA(__fmul_rn(sig, qw4_bf2f(sh[uint64_t(r) * p.shared_stride + d])));
+        shv = qw4_rA(__fmul_rn(s_sig, qw4_bf2f(sh[uint64_t(r) * p.shared_stride + d])));
     }
 
     float res;
     if (p.hf_bitwise != 0u) {
         float acc = 0.0f;
         for (uint32_t i = 0u; i < K; ++i) {
-            acc = qw4_rA(__fadd_rn(acc, qw4_bf2f(y[(uint64_t(r) * K + ord[i]) * p.d_model + d])));
+            acc = qw4_rA(__fadd_rn(acc, qw4_bf2f(y[(uint64_t(r) * K + s_ord[i]) * p.d_model + d])));
         }
         res = __fadd_rn(acc, shv);
     } else {
         float acc = 0.0f;
         for (uint32_t i = 0u; i < K; ++i) {
-            acc = __fadd_rn(acc, qw4_bf2f(y[(uint64_t(r) * K + ord[i]) * p.d_model + d]));
+            acc = __fadd_rn(acc, qw4_bf2f(y[(uint64_t(r) * K + s_ord[i]) * p.d_model + d]));
         }
         res = __fadd_rn(acc, shv);
     }
@@ -424,6 +428,7 @@ __global__ void qw4_moe_combine(const uint16_t* y, const int32_t* ids, const uin
     out[uint64_t(r) * p.out_stride + d] = ob;
     if (p.hc_fuse != 0u) {
         const float ov = qw4_bf2f(ob);
+#pragma unroll 1
         for (uint32_t st = 0u; st < p.hc_count; ++st) {
             const uint64_t xi = uint64_t(r) * p.hc_row_stride + uint64_t(st) * p.d_model + d;
             hc_x[xi] = qw4_hc_write_elem(hc_x[xi], ov, qw4_bf2f(hc_inj[uint64_t(r) * p.inj_stride + st]));
