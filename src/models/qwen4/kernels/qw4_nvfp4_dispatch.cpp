@@ -9,6 +9,7 @@
 
 #include "qw4_nvfp4_dispatch.hpp"
 
+#include "qw4_fp8row_dispatch.hpp"
 #include "qw4_prefill_dispatch.hpp"
 
 #include <cstdint>
@@ -127,6 +128,79 @@ detail::Nvfp4ExpertPtrs expert_ptrs(const Nvfp4ExpertWeights& ew) noexcept {
     return p;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Shared-expert projections (v0.8.0 QuantKind dispatch). y[rows, n] = W . x[rows, k], dense rows (x stride k,
+// y stride n). gate / up: n = I_s, k = D, x = a.x; down: n = D, k = I_s, x = a.sh_h.
+// ---------------------------------------------------------------------------------------------------------------
+struct ShProj {
+    QuantKind   q = QuantKind::None;
+    BufferView  w;
+    BufferView  aux1; // FP8_PerRow: row_scale F32 [n]; NVFP4_G16: s_block E4M3 [n, k / 16]
+    BufferView  aux2; // NVFP4_G16: s_tensor F32 [1] (optional)
+    uint32_t    n    = 0;
+    uint32_t    k    = 0;
+    const char* name = "";
+};
+
+ShProj sh_proj(const Nvfp4MoeLayerArgs& a, uint32_t which) noexcept { // 0 = gate, 1 = up, 2 = down
+    ShProj p{};
+    const uint32_t D = a.experts.d_model, Is = a.shared_ff;
+    if (which == 0u) {
+        p.q = a.sh_gate_quant; p.w = a.w_sh_gate; p.aux1 = a.sh_gate_aux1; p.aux2 = a.sh_gate_aux2;
+        p.n = Is; p.k = D; p.name = "nvfp4 moe: shared gate_proj";
+    } else if (which == 1u) {
+        p.q = a.sh_up_quant; p.w = a.w_sh_up; p.aux1 = a.sh_up_aux1; p.aux2 = a.sh_up_aux2;
+        p.n = Is; p.k = D; p.name = "nvfp4 moe: shared up_proj";
+    } else {
+        p.q = a.sh_down_quant; p.w = a.w_sh_down; p.aux1 = a.sh_down_aux1; p.aux2 = a.sh_down_aux2;
+        p.n = D; p.k = Is; p.name = "nvfp4 moe: shared down_proj";
+    }
+    return p;
+}
+
+inline Status bad_sh(const ShProj& p, const char* msg) {
+    return Status::Err(ErrorCode::InvalidArgument, std::string(p.name) + ": " + msg);
+}
+
+// View sizes (InvalidArgument) + supported QuantKind (None / FP8_PerRow / NVFP4_G16, else InvalidArgument).
+Status check_sh_sizes(const ShProj& p) {
+    const uint64_t nk = uint64_t(p.n) * p.k;
+    switch (p.q) {
+        case QuantKind::None:
+            if (!has(p.w, nk * 2u)) {
+                return bad_sh(p, "BF16 weight view too small");
+            }
+            return Status::Ok();
+        case QuantKind::FP8_PerRow:
+            if (!has(p.w, nk) || !has(p.aux1, uint64_t(p.n) * 4u)) {
+                return bad_sh(p, "FP8_PerRow weight / row_scale (aux1) view too small");
+            }
+            return Status::Ok();
+        case QuantKind::NVFP4_G16:
+            if ((p.k % kNvfp4GroupSize) != 0u || !has(p.w, Nvfp4ExpertWeights::data_bytes(1u, p.n, p.k)) ||
+                !has(p.aux1, Nvfp4ExpertWeights::block_scale_bytes(1u, p.n, p.k))) {
+                return bad_sh(p, "NVFP4_G16 weight / s_block (aux1) view too small");
+            }
+            if (p.aux2.valid() && (p.aux2.size < 4u || !aligned(p.aux2, 4u))) {
+                return bad_sh(p, "NVFP4_G16 s_tensor (aux2) must be F32 [1], 4-byte aligned");
+            }
+            return Status::Ok();
+        default:
+            return bad_sh(p, "unsupported QuantKind (expected None, FP8_PerRow or NVFP4_G16)");
+    }
+}
+
+// Shape / alignment preconditions of the exact GEMV serving `p` on activations `x` (dense, stride k).
+bool sh_supported(const ShProj& p, const BufferView& x) noexcept {
+    switch (p.q) {
+        case QuantKind::None: return aligned(p.w, 16u) && (p.k % 8u) == 0u;
+        case QuantKind::FP8_PerRow:
+            return (p.k % 16u) == 0u && aligned(x, 16u) && aligned(p.w, 16u) && aligned(p.aux1, 4u);
+        case QuantKind::NVFP4_G16: return (p.k % kNvfp4KAlign) == 0u && aligned(x, 4u);
+        default: return false;
+    }
+}
+
 // Every view of a full MoE layer for `R` rows (dense layouts, like MoeLayerArgs). `exact` additionally requires the
 // union scratch (min(R, 8) rows: the exact path processes at most 8 rows per launch).
 Status validate_layer(const Nvfp4MoeLayerArgs& a, uint32_t R, bool exact) {
@@ -138,9 +212,10 @@ Status validate_layer(const Nvfp4MoeLayerArgs& a, uint32_t R, bool exact) {
     QW4N_TRY(check_experts(ew));
     const uint64_t P = uint64_t(R) * K;
     QW4N_REQUIRE(has(a.w_router, uint64_t(E) * D * 2u), "nvfp4 moe: router weight view too small");
-    QW4N_REQUIRE(has(a.w_sh_gate, uint64_t(Is) * D * 2u) && has(a.w_sh_up, uint64_t(Is) * D * 2u) &&
-                     has(a.w_sh_down, uint64_t(D) * Is * 2u) && has(a.w_sh_gate_scalar, uint64_t(D) * 2u),
-                 "nvfp4 moe: shared expert weight view too small");
+    for (uint32_t which = 0u; which < 3u; ++which) {
+        QW4N_TRY(check_sh_sizes(sh_proj(a, which)));
+    }
+    QW4N_REQUIRE(has(a.w_sh_gate_scalar, uint64_t(D) * 2u), "nvfp4 moe: shared expert scalar gate view too small");
     QW4N_REQUIRE(has(a.x, uint64_t(R) * D * 2u), "nvfp4 moe: x view too small");
     QW4N_REQUIRE(has(a.logits, uint64_t(R) * E * 2u) && has(a.probs, uint64_t(R) * E * 4u),
                  "nvfp4 moe: logits / probs scratch too small for rows");
@@ -162,9 +237,12 @@ Status validate_layer(const Nvfp4MoeLayerArgs& a, uint32_t R, bool exact) {
         QW4N_REQUIRE(has(a.union_ids, ub) && has(a.union_count, 4u), "nvfp4 moe: union scratch too small");
         QW4N_REQUIRE((Is % 8u) == 0u, "nvfp4 moe: shared_ff must be a multiple of 8");
         QW4N_REQUIRE(aligned(a.x, 16u) && aligned(a.sh_h, 16u) && aligned(a.w_router, 16u) &&
-                         aligned(a.w_sh_gate, 16u) && aligned(a.w_sh_up, 16u) && aligned(a.w_sh_down, 16u) &&
                          aligned(a.w_sh_gate_scalar, 16u),
                      "nvfp4 moe: x / sh_h / BF16 weights must be 16-byte aligned");
+        QW4N_REQUIRE(sh_supported(sh_proj(a, 0u), a.x) && sh_supported(sh_proj(a, 1u), a.x) &&
+                         sh_supported(sh_proj(a, 2u), a.sh_h),
+                     "nvfp4 moe: shared expert weights unsupported by the exact GEMV (BF16 / FP8_PerRow weights "
+                     "16-byte aligned, FP8_PerRow K % 16, NVFP4_G16 K % 64)");
         QW4N_REQUIRE(aligned(a.h, 4u), "nvfp4 moe: h scratch must be 4-byte aligned");
         QW4N_REQUIRE(tensor_scales_aligned(ew), "nvfp4 moe: expert tensor scales must be 4-byte aligned");
     }
@@ -241,6 +319,131 @@ MoeCombineArgs combine_args(const Nvfp4MoeLayerArgs& a) noexcept {
     return cb;
 }
 
+// Exact (rows-exact) shared-expert projection: None -> Qwen4Kernels::bf16_gemv, FP8_PerRow -> fp8row_gemv_exact,
+// NVFP4_G16 -> nvfp4_gemv_exact (preconditions validated by validate_layer before the first launch).
+Status run_sh_exact(const Qwen4Kernels& k, CudaStream& s, const ShProj& p, const BufferView& x, const BufferView& y,
+                    uint32_t rows) {
+    switch (p.q) {
+        case QuantKind::None: {
+            Bf16GemvArgs g{};
+            g.x    = x;
+            g.w    = p.w;
+            g.y    = y;
+            g.rows = rows;
+            g.n    = p.n;
+            g.k    = p.k;
+            return k.bf16_gemv(s, g);
+        }
+        case QuantKind::FP8_PerRow: {
+            fp8row::Fp8RowGemvArgs f{};
+            f.x         = x;
+            f.w         = p.w;
+            f.row_scale = p.aux1;
+            f.y         = y;
+            f.rows      = rows;
+            f.n         = p.n;
+            f.k         = p.k;
+            return fp8row::fp8row_gemv_exact(s, f);
+        }
+        case QuantKind::NVFP4_G16: {
+            Nvfp4GemvArgs g{};
+            g.x        = x;
+            g.w        = p.w;
+            g.s_block  = p.aux1;
+            g.s_tensor = p.aux2;
+            g.y        = y;
+            g.rows     = rows;
+            g.n        = p.n;
+            g.k        = p.k;
+            return nvfp4_gemv_exact(s, g);
+        }
+        default: return bad_sh(p, "unsupported QuantKind (expected None, FP8_PerRow or NVFP4_G16)");
+    }
+}
+
+// MMA-path shared-expert projection. FP8_PerRow: fp8row_gemm_mma (rows >= 16, sh_x_fp8 / sh_x_scale large enough),
+// NVFP4_G16: nvfp4_dense_gemm_w4a8 (rows >= 32), each falling back to its exact GEMV when declined (false + OK).
+// `x_q` (gate / up only, `share_x`): true once a projection's tensor-core path actually quantized `x` (== a.x) into
+// sh_x_fp8 / sh_x_scale, so a later sibling may pass prequantized_x. Never set / read for down (x = sh_h).
+Status run_sh_mma(void* st, CudaStream& s, const Nvfp4MoeLayerArgs& a, const ShProj& p, const BufferView& x,
+                  const BufferView& y, uint32_t rows, bool share_x, bool* x_q) {
+    const bool preq = share_x && *x_q;
+    switch (p.q) {
+        case QuantKind::None: return gemm_or_exact(st, x, p.k, p.w, y, p.n, rows, p.n, p.k);
+        case QuantKind::FP8_PerRow: {
+            fp8row::Fp8RowGemvArgs f{};
+            f.x         = x;
+            f.w         = p.w;
+            f.row_scale = p.aux1;
+            f.y         = y;
+            f.rows      = rows;
+            f.n         = p.n;
+            f.k         = p.k;
+            // fp8row_gemm_mma errors (rather than declines) on VALID but undersized scratch: pre-check it here.
+            const bool scratch = has(a.sh_x_fp8, uint64_t(rows) * p.k) && aligned(a.sh_x_fp8, 16u) &&
+                                 has(a.sh_x_scale, uint64_t(rows) * 4u) && aligned(a.sh_x_scale, 4u);
+            if (rows >= fp8row::kMmaMinRows && scratch) {
+                fp8row::Fp8RowGemvArgs m = f;
+                m.x_fp8                  = a.sh_x_fp8;
+                m.x_scale                = a.sh_x_scale;
+                m.raw_f32 = has(a.sh_raw_f32, uint64_t(rows) * p.n * 4u) ? a.sh_raw_f32 : BufferView{};
+                m.prequantized_x = preq;
+                Status e;
+                if (fp8row::fp8row_gemm_mma(s, m, &e)) {
+                    if (share_x) {
+                        *x_q = true;
+                    }
+                    return Status::Ok();
+                }
+                if (!e.ok()) {
+                    return e;
+                }
+            }
+            return fp8row::fp8row_gemv_exact(s, f);
+        }
+        case QuantKind::NVFP4_G16: {
+            if (rows >= kDenseW4A8MinRows) {
+                Nvfp4DenseMmaArgs d{};
+                d.x                   = x;
+                d.w                   = p.w;
+                d.s_block             = p.aux1;
+                d.s_tensor            = p.aux2;
+                d.y                   = y;
+                d.x_fp8               = a.sh_x_fp8;
+                d.x_scale             = a.sh_x_scale;
+                d.raw_f32             = a.sh_raw_f32;
+                d.w_fp8_scratch       = a.sh_w_fp8;
+                d.w_row_scale_scratch = a.sh_w_row_scale;
+                d.rows                = rows;
+                d.n                   = p.n;
+                d.k                   = p.k;
+                d.prequantized_x      = preq;
+                Status e;
+                if (nvfp4_dense_gemm_w4a8(s, d, &e)) {
+                    if (share_x) {
+                        *x_q = true;
+                    }
+                    return Status::Ok();
+                }
+                if (!e.ok()) {
+                    return e;
+                }
+            }
+            Nvfp4GemvArgs g{};
+            g.x        = x;
+            g.w        = p.w;
+            g.s_block  = p.aux1;
+            g.s_tensor = p.aux2;
+            g.y        = y;
+            g.rows     = rows;
+            g.n        = p.n;
+            g.k        = p.k;
+            return nvfp4_gemv_exact(s, g);
+        }
+        default: return bad_sh(p, "unsupported QuantKind (expected None, FP8_PerRow or NVFP4_G16)");
+    }
+}
+
 } // namespace
 
 // =================================================================================================================
@@ -265,6 +468,10 @@ bool mma_enabled() noexcept {
 
 bool grouped_gemv_enabled() noexcept {
     return !env_value_disables(std::getenv(kGroupedGemvDisableEnv)); // re-read on every call
+}
+
+bool dense_w4a8_enabled() noexcept {
+    return !env_value_disables(std::getenv(kDenseW4A8DisableEnv)); // re-read on every call
 }
 
 bool hw_fp4_mma_enabled() noexcept {
@@ -339,8 +546,11 @@ Status nvfp4_gemv_exact(CudaStream& s, const Nvfp4GemvArgs& a) {
         QW4N_REQUIRE(has(a.hc_inj, span(a.rows, is, a.hc_count, 2u)), "nvfp4_gemv: hc_inj view too small");
     }
     void* st = s.raw_stream();
-    for (uint32_t r0 = 0u; r0 < a.rows; r0 += QW4_MAX_ROWS) {
-        const uint32_t rr = min_u32(QW4_MAX_ROWS, a.rows - r0);
+    // rows <= 8: one launch (unchanged); rows > 8: 16-row slices (qw4_nvfp4_gemv<16>), every view advanced by
+    // r0 * stride exactly like the 8-row slicing. Rows-exact: the per-row sequence never depends on the slice size.
+    const uint32_t step = a.rows > QW4_MAX_ROWS ? kNvfp4GemvMaxRows : QW4_MAX_ROWS;
+    for (uint32_t r0 = 0u; r0 < a.rows; r0 += step) {
+        const uint32_t rr = min_u32(step, a.rows - r0);
         detail::Qw4Nvfp4GemvParams p{};
         p.n              = a.n;
         p.k              = a.k;
@@ -422,10 +632,8 @@ Status nvfp4_moe_exact(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayer
     Bf16GemvArgs g{};
     g.x = a.x; g.w = a.w_router; g.y = a.logits; g.rows = a.rows; g.n = E; g.k = D;
     QW4N_TRY(k.bf16_gemv(s, g));
-    g.w = a.w_sh_gate; g.y = a.sh_g; g.n = Is;
-    QW4N_TRY(k.bf16_gemv(s, g));
-    g.w = a.w_sh_up; g.y = a.sh_u;
-    QW4N_TRY(k.bf16_gemv(s, g));
+    QW4N_TRY(run_sh_exact(k, s, sh_proj(a, 0u), a.x, a.sh_g, a.rows));
+    QW4N_TRY(run_sh_exact(k, s, sh_proj(a, 1u), a.x, a.sh_u, a.rows));
     g.w = a.w_sh_gate_scalar; g.y = a.sh_gate; g.n = 1u;
     QW4N_TRY(k.bf16_gemv(s, g));
 
@@ -436,9 +644,7 @@ Status nvfp4_moe_exact(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayer
 
     const MoeUnionArgs ua{a.ids, a.union_ids, a.union_count, a.rows, a.top_k, E};
     QW4N_TRY(k.moe_union(s, ua));
-    Bf16GemvArgs gd{};
-    gd.x = a.sh_h; gd.w = a.w_sh_down; gd.y = a.sh_out; gd.rows = a.rows; gd.n = D; gd.k = Is;
-    QW4N_TRY(k.bf16_gemv(s, gd));
+    QW4N_TRY(run_sh_exact(k, s, sh_proj(a, 2u), a.sh_h, a.sh_out, a.rows));
 
     Nvfp4MoeGateUpArgs gu{};
     gu.x = a.x; gu.ids = a.ids; gu.union_ids = a.union_ids; gu.union_count = a.union_count; gu.h = a.h;
@@ -497,7 +703,8 @@ bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs
                   "nvfp4_moe_mma: group_ws too small or misaligned");
     // Vector-load alignment of the fast kernels (else: not handled).
     if (!aligned(a.x, 16u) || !aligned(a.h, 16u) || !aligned(a.sh_h, 16u) || !aligned(a.w_router, 16u) ||
-        !aligned(a.w_sh_gate, 16u) || !aligned(a.w_sh_up, 16u) || !aligned(a.w_sh_down, 16u) ||
+        !sh_supported(sh_proj(a, 0u), a.x) || !sh_supported(sh_proj(a, 1u), a.x) ||
+        !sh_supported(sh_proj(a, 2u), a.sh_h) ||
         !aligned(a.w_sh_gate_scalar, 16u) || !aligned(ew.w_gate, 16u) || !aligned(ew.w_up, 16u) ||
         !aligned(ew.w_down, 16u) || !aligned(ew.s_gate_block, 2u) || !aligned(ew.s_up_block, 2u) ||
         !aligned(ew.s_down_block, 2u) || !tensor_scales_aligned(ew) || !aligned(a.y_experts, 4u) ||
@@ -514,16 +721,19 @@ bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs
     QW4N_MTRY(prefill::detail::launch_prefill_gemv_rows(st, gemv_params(R, 1u, D, D, 1u), a.x.dev_ptr<const uint16_t>(),
                                                         a.w_sh_gate_scalar.dev_ptr<const uint16_t>(),
                                                         a.sh_gate.dev_ptr<void>(), nullptr, nullptr));
-    // 2. Shared expert gate / up projections (tensor cores, one BF16 rounding).
-    QW4N_MTRY(gemm_or_exact(st, a.x, D, a.w_sh_gate, a.sh_g, Is, R, Is, D));
-    QW4N_MTRY(gemm_or_exact(st, a.x, D, a.w_sh_up, a.sh_u, Is, R, Is, D));
+    // 2. Shared expert gate / up projections by QuantKind (tensor cores, one BF16 rounding). up reuses the FP8
+    //    activations only if gate's tensor-core path actually quantized a.x into sh_x_fp8 / sh_x_scale.
+    bool x_q = false;
+    QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 0u), a.x, a.sh_g, R, true, &x_q));
+    QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 1u), a.x, a.sh_u, R, true, &x_q));
     // 3. Exact routing (any rows): softmax -> top-k (value desc, id asc) -> renormalised BF16 weights.
     const MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, R, E, K, E};
     QW4N_MTRY(k.moe_route(s, ra));
     // 4. Shared expert SwiGLU + down projection.
     const SwigluArgs sw{a.sh_g, a.sh_u, a.sh_h, R, Is, 0u, 0u, 0u};
     QW4N_MTRY(k.swiglu(s, sw));
-    QW4N_MTRY(gemm_or_exact(st, a.sh_h, Is, a.w_sh_down, a.sh_out, D, R, D, Is));
+    bool down_q = false; // never prequantized: x = sh_h, not a.x
+    QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 2u), a.sh_h, a.sh_out, R, false, &down_q));
     // 5. Routed experts: expert-grouped NVFP4 W4A16 MMA GEMMs.
     detail::Nvfp4GroupLaunch m{};
     m.x         = a.x.dev_ptr<const uint16_t>();
@@ -543,6 +753,108 @@ bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs
     // 6. Exact combine (ascending expert id) + shared expert gate + fused HcWrite: the ONLY caller-visible write.
     QW4N_MTRY(k.moe_combine(s, combine_args(a)));
     return true;
+}
+
+// =================================================================================================================
+// Dense NVFP4_G16 W4A8 prefill GEMM (rows >= 32): qw4_nvfp4_dequant_to_fp8_row -> fp8row::fp8row_gemm_mma
+// =================================================================================================================
+bool nvfp4_dense_gemm_w4a8(CudaStream& s, const Nvfp4DenseMmaArgs& a, Status* err) {
+    reset(err);
+    // Every decline below happens BEFORE the first launch: nothing (caller-visible or scratch) is written. The checks
+    // are a superset of fp8row_gemm_mma's own preconditions (its InvalidArgument cases become clean declines here) so
+    // the dequant kernel never runs for a GEMM that fp8row would refuse.
+    if (!dense_w4a8_enabled() || !fp8row::tc_fp8_enabled() || a.rows < kDenseW4A8MinRows || a.rows > 65535u) {
+        return false;
+    }
+    if (a.n == 0u || a.k == 0u || (a.k % kNvfp4KAlign) != 0u || (a.n % 16u) != 0u) {
+        return false; // unsupported shape (FP8 TN GEMM: n, k multiples of 16; NVFP4 64-wide K steps)
+    }
+    const uint32_t xs = or_default(a.x_stride, a.k);
+    const uint32_t ys = or_default(a.y_stride, a.n);
+    const uint32_t hs = or_default(a.hc_row_stride, a.hc_count * a.n);
+    const uint32_t is = or_default(a.inj_stride, a.hc_count);
+    if (xs < a.k || ys < a.n || (a.hc_fuse && a.out_f32)) {
+        return false;
+    }
+    const uint32_t yb = a.out_f32 ? 4u : 2u;
+    const uint64_t nk = uint64_t(a.n) * a.k;
+    // Weights: packed E2M1 rows are read as 8-byte chunks.
+    if (!has(a.w, Nvfp4ExpertWeights::data_bytes(1u, a.n, a.k)) || !aligned(a.w, 16u) ||
+        !has(a.s_block, Nvfp4ExpertWeights::block_scale_bytes(1u, a.n, a.k))) {
+        return false;
+    }
+    const bool tptr = a.s_tensor.valid();
+    if (tptr && (a.s_tensor.size < 4u || !aligned(a.s_tensor, 4u))) {
+        return false;
+    }
+    // Activations / output / HcWrite.
+    if (!a.prequantized_x && (!has(a.x, span(a.rows, xs, a.k, 2u)) || !aligned(a.x, 2u))) {
+        return false;
+    }
+    if (!has(a.y, span(a.rows, ys, a.n, yb)) || !aligned(a.y, yb)) {
+        return false;
+    }
+    if (a.hc_fuse && (a.hc_count == 0u || a.hc_count > 8u || !has(a.hc_x, span(a.rows, hs, a.hc_count * a.n, 2u)) ||
+                      !has(a.hc_inj, span(a.rows, is, a.hc_count, 2u)))) {
+        return false;
+    }
+    // Scratch (all required; raw_f32 guarantees fp8row's F32 epilogue path is always available).
+    if (!has(a.x_fp8, uint64_t(a.rows) * a.k) || !aligned(a.x_fp8, 16u) || !has(a.x_scale, uint64_t(a.rows) * 4u) ||
+        !aligned(a.x_scale, 4u) || !has(a.raw_f32, uint64_t(a.rows) * a.n * 4u) || !aligned(a.raw_f32, 16u) ||
+        !has(a.w_fp8_scratch, nk) || !aligned(a.w_fp8_scratch, 16u) ||
+        !has(a.w_row_scale_scratch, uint64_t(a.n) * 4u) || !aligned(a.w_row_scale_scratch, 4u)) {
+        return false;
+    }
+    // cuBLASLt FP8 plan probe: enqueues nothing and touches no tensor (cached after the first call per shape).
+    {
+        Status     pe;
+        const bool plan = fp8row::prewarm_fp8row_gemm(s, a.rows, a.n, a.k, &pe);
+        if (!pe.ok()) {
+            return fail(err, std::move(pe));
+        }
+        if (!plan) {
+            return false;
+        }
+    }
+
+    // 1. NVFP4_G16 -> FP8 E4M3 [n, k] + F32 row_scale [n] (scratch only).
+    const BufferView wf = a.w_fp8_scratch.slice(0u, nk);
+    const BufferView rs = a.w_row_scale_scratch.slice(0u, uint64_t(a.n) * 4u);
+    QW4N_MTRY(detail::launch_nvfp4_dequant_to_fp8_row(s.raw_stream(), a.w.dev_ptr<const uint8_t>(),
+                                                      a.s_block.dev_ptr<const uint8_t>(),
+                                                      tptr ? a.s_tensor.dev_ptr<const float>() : nullptr,
+                                                      a.tensor_scale, a.n, a.k, wf.dev_ptr<uint8_t>(),
+                                                      rs.dev_ptr<float>()));
+    // 2. fp8row FP8 TN GEMM (+ per-row activation quantization unless prequantized, + fused HcWrite).
+    fp8row::Fp8RowGemvArgs f{};
+    f.x              = a.x;
+    f.w              = wf;
+    f.row_scale      = rs;
+    f.y              = a.y;
+    f.hc_x           = a.hc_x;
+    f.hc_inj         = a.hc_inj;
+    f.x_fp8          = a.x_fp8;
+    f.x_scale        = a.x_scale;
+    f.raw_f32        = a.raw_f32;
+    f.rows           = a.rows;
+    f.n              = a.n;
+    f.k              = a.k;
+    f.x_stride       = xs;
+    f.y_stride       = ys;
+    f.out_f32        = a.out_f32;
+    f.hc_fuse        = a.hc_fuse;
+    f.hc_count       = a.hc_count;
+    f.hc_row_stride  = hs;
+    f.inj_stride     = is;
+    f.prequantized_x = a.prequantized_x;
+    Status fe;
+    if (fp8row::fp8row_gemm_mma(s, f, &fe)) {
+        return true;
+    }
+    if (!fe.ok()) {
+        return fail(err, std::move(fe));
+    }
+    return false; // late cuBLASLt decline (unexpected after the probe): only scratch was written, never y / hc_x
 }
 
 #undef QW4N_MTRY

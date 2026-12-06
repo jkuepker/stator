@@ -21,6 +21,9 @@
 //     free), adaptive BM = 32 (32 < rows <= 1024, 256 threads, 2x4 warps) and BM = 64 (rows > 1024, 256 threads,
 //     2x4 warps), launched once per projection with zero double-launch overhead.
 // B loader uses coalesced 16B `uint4` packed-weight loads (32 nibbles) + `uint16_t` block-scale pair loads (2 E4M3).
+//
+// v0.8.0 dense W4A8 prefill: `qw4_nvfp4_dequant_to_fp8_row` (NVFP4_G16 [N, K] -> E4M3 [N, K] + F32 row_scale [N],
+// `cvt.rn.satfinite.e4m3x2.f32`) feeding fp8row::fp8row_gemm_mma (nvfp4_dense_gemm_w4a8 in qw4_nvfp4_dispatch.cpp).
 
 #include "qw4_nvfp4_dispatch.hpp"
 
@@ -28,6 +31,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -1890,6 +1894,112 @@ __global__ void qw4_nvfp4_moe_zero_invalid_y(const int32_t* ids, uint32_t n_pair
     }
 }
 
+// ===============================================================================================================
+// v0.8.0 dense W4A8: qw4_nvfp4_dequant_to_fp8_row — NVFP4_G16 [N, K] -> FP8 E4M3 [N, K] + F32 row_scale [N].
+// Grid: ceil(N / 8) x 256 threads, one warp per output row n. Per row:
+//   p[k]   = e4m3(sb[n, k / 16]) * e2m1(q[n, k])     exact FP32 (qw4nm_dequant8_f32: HW cvt + mul.rn, -0 scrubbed)
+//   sc     = max(__fdiv_rn(amax_k |p[k]|, 448), 1e-30),  inv = __frcp_rn(sc)
+//   w8[k]  = cvt.rn.satfinite.e4m3x2.f32(mul.rn(p[k], inv))  (|p * inv| <= 448 (+rounding) -> satfinite: never NaN)
+//   row_scale[n] = mul.rn(sc, ts),  ts = s_tensor[0] (when non-null) else tensor_scale
+// Every operation is correctly rounded and flag independent (no ftz-sensitive values: p >= 2^-10, sc >= 1e-30), so
+// the output is reproducible bit-for-bit on the host. Lane l owns 16-element chunks c = l + 32 i (8 packed bytes + one
+// block-scale byte -> one coalesced 16-byte E4M3 store). K <= 4096 (<= 8 chunks / lane): the packed chunks stay in
+// registers (single DRAM read). K > 4096: pass 1 reduces amax, pass 2 re-reads w / s_block (L1/L2-hot) and stores.
+// ===============================================================================================================
+inline constexpr uint32_t kQw4NvDqRegChunks = 8u; // chunks per lane held in registers (K <= 32 * 8 * 16 = 4096)
+
+__device__ __forceinline__ float qw4nm_amax16(uint2 wp, uint8_t sb, float amax) {
+    float f[8];
+    qw4nm_dequant8_f32(wp.x, sb, f);
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        amax = fmaxf(amax, fabsf(f[j]));
+    }
+    qw4nm_dequant8_f32(wp.y, sb, f);
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        amax = fmaxf(amax, fabsf(f[j]));
+    }
+    return amax;
+}
+
+// 4 floats * inv -> 4 E4M3 bytes (element 0 in the low byte).
+__device__ __forceinline__ uint32_t qw4nm_e4m3x4(const float* v, float inv) {
+    const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(
+        make_float2(qw4nm_mul_rn(v[0], inv), qw4nm_mul_rn(v[1], inv)), __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(
+        make_float2(qw4nm_mul_rn(v[2], inv), qw4nm_mul_rn(v[3], inv)), __NV_SATFINITE, __NV_E4M3);
+    return uint32_t(lo) | (uint32_t(hi) << 16);
+}
+
+// One 16-element chunk (8 packed bytes, one block scale) -> 16 E4M3 bytes.
+__device__ __forceinline__ uint4 qw4nm_quant16_e4m3(uint2 wp, uint8_t sb, float inv) {
+    float a[8];
+    float b[8];
+    qw4nm_dequant8_f32(wp.x, sb, a);
+    qw4nm_dequant8_f32(wp.y, sb, b);
+    return make_uint4(qw4nm_e4m3x4(a, inv), qw4nm_e4m3x4(a + 4, inv), qw4nm_e4m3x4(b, inv),
+                      qw4nm_e4m3x4(b + 4, inv));
+}
+
+__global__ void qw4_nvfp4_dequant_to_fp8_row(const uint8_t* w, const uint8_t* sbk, const float* st, float tensor_scale,
+                                             uint32_t n_rows, uint32_t k, uint8_t* w_fp8, float* row_scale) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row  = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (row >= n_rows) {
+        return; // warp-uniform
+    }
+    const uint32_t nc = k >> 4; // 16-element chunks == block-16 scales per row
+    const uint2*   wr = reinterpret_cast<const uint2*>(w + uint64_t(row) * uint64_t(k >> 1));
+    const uint8_t* sr = sbk + uint64_t(row) * uint64_t(nc);
+    uint4*         dr = reinterpret_cast<uint4*>(w_fp8 + uint64_t(row) * uint64_t(k));
+
+    float amax = 0.0f;
+    if (nc <= 32u * kQw4NvDqRegChunks) {
+        // Single read: the row's packed chunks stay in registers between the amax reduction and the stores.
+        uint2   wp[kQw4NvDqRegChunks];
+        uint8_t sb[kQw4NvDqRegChunks];
+#pragma unroll
+        for (uint32_t i = 0u; i < kQw4NvDqRegChunks; ++i) {
+            const uint32_t c = lane + 32u * i;
+            wp[i]            = make_uint2(0u, 0u);
+            sb[i]            = 0u;
+            if (c < nc) {
+                wp[i] = __ldg(&wr[c]);
+                sb[i] = __ldg(&sr[c]);
+                amax  = qw4nm_amax16(wp[i], sb[i], amax);
+            }
+        }
+        amax           = qw4_warp_max(amax);
+        const float sc = fmaxf(__fdiv_rn(amax, 448.0f), 1.0e-30f);
+        const float iv = __frcp_rn(sc);
+#pragma unroll
+        for (uint32_t i = 0u; i < kQw4NvDqRegChunks; ++i) {
+            const uint32_t c = lane + 32u * i;
+            if (c < nc) {
+                dr[c] = qw4nm_quant16_e4m3(wp[i], sb[i], iv);
+            }
+        }
+        if (lane == 0u) {
+            row_scale[row] = qw4nm_mul_rn(sc, st != nullptr ? __ldg(st) : tensor_scale);
+        }
+        return;
+    }
+    // K > 4096: pass 1 (amax + row_scale), pass 2 (re-read + coalesced 16-byte stores).
+    for (uint32_t c = lane; c < nc; c += 32u) {
+        amax = qw4nm_amax16(__ldg(&wr[c]), __ldg(&sr[c]), amax);
+    }
+    amax           = qw4_warp_max(amax);
+    const float sc = fmaxf(__fdiv_rn(amax, 448.0f), 1.0e-30f);
+    const float iv = __frcp_rn(sc);
+    if (lane == 0u) {
+        row_scale[row] = qw4nm_mul_rn(sc, st != nullptr ? __ldg(st) : tensor_scale);
+    }
+    for (uint32_t c = lane; c < nc; c += 32u) {
+        dr[c] = qw4nm_quant16_e4m3(__ldg(&wr[c]), __ldg(&sr[c]), iv);
+    }
+}
+
 } // namespace stator::qwen4::detail
 
 // ===============================================================================================================
@@ -2133,6 +2243,16 @@ Status launch_nvfp4_dequant_probe(void* stream, const void* wpacks, const uint16
         static_cast<const uint4*>(wpacks), sb_pairs, n_pairs, reinterpret_cast<uint4*>(out_bf16),
         reinterpret_cast<uint4*>(out_scalar_bf16));
     return last_launch("qw4_nvfp4_dequant_probe");
+}
+
+Status launch_nvfp4_dequant_to_fp8_row(void* stream, const uint8_t* w, const uint8_t* s_block, const float* s_tensor,
+                                       float tensor_scale, uint32_t n, uint32_t k, uint8_t* w_fp8, float* row_scale) {
+    if (n == 0u || k == 0u) {
+        return Status::Ok();
+    }
+    q4::qw4_nvfp4_dequant_to_fp8_row<<<dim3(q4::qw4_ceil_div(n, 8u)), dim3(256), 0, as_stream(stream)>>>(
+        w, s_block, s_tensor, tensor_scale, n, k, w_fp8, row_scale);
+    return last_launch("qw4_nvfp4_dequant_to_fp8_row");
 }
 
 bool device_supports_hw_fp4_mma() noexcept {

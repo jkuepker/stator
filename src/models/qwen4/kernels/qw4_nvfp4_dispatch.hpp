@@ -30,9 +30,16 @@
 //     Weight `s_block` bytes are assumed unsigned/non-negative E4M3FN (`[0x00..0x7E]`, identical to `ue4m3`).
 //     No sm_100a-only tensor-memory ops (`tcgen05` / TMEM): sm_121a has none.
 //
+//   * v0.8.0 exact GEMV (qw4_nvfp4_exact.cu): `rows > 8` launches 16-row slices (`qw4_nvfp4_gemv<16>`), rows-exact
+//     (row r of a 16-row slice is BITWISE identical to a 1-row call). Activation SMEM cache: 64 KiB opt-in dynamic SMEM
+//     (cached per device; `%dynamic_smem_size` guards the device side), else the identical-order `__ldg` path.
+//   * v0.8.0 dense W4A8 prefill (qw4_nvfp4_mma.cu `qw4_nvfp4_dequant_to_fp8_row` + fp8row::fp8row_gemm_mma):
+//     NVFP4_G16 [N, K] -> FP8 E4M3 [N, K] + F32 row_scale [N] scratch, then the cuBLASLt FP8 TN GEMM (rows >= 32).
+//
 // Rollback flags:
 //   * STATOR_NO_V03_NVFP4_MMA = 1 | true | TRUE | True | yes | YES | Yes | on | ON | On disables the MMA fast path
 //     (re-read on every call). It is independent of STATOR_NO_V02_TC_PREFILL.
+//   * STATOR_NO_V08_NVFP4_DENSE_W4A8 = ... disables nvfp4_dense_gemm_w4a8 (re-read on every call).
 //   * STATOR_NO_V06_MOE_GROUPED_GEMV = ... disables grouped Warp-GEMV (`rows <= 32` -> BM=16).
 //   * STATOR_V07_HW_FP4_MMA = 1 | ... opts into SM121 `mxf4nvf4` MMA (`rows > 32`; default off -> W4A16 BF16).
 //   * STATOR_NO_V07_HW_FP4_MMA = ... explicitly disables `mxf4nvf4` MMA (takes precedence over opt-in).
@@ -55,11 +62,16 @@
 #include "qwen4_kernels.hpp"
 
 #include "stator/cuda_ctx.hpp"
+#include "stator/format.hpp"
 #include "stator/types.hpp"
 
 #include <cstdint>
 
 namespace stator::qwen4::nvfp4 {
+
+inline constexpr uint32_t    kNvfp4GemvMaxRows      = 16;                                // exact GEMV slice (rows > 8)
+inline constexpr uint32_t    kDenseW4A8MinRows      = 32;
+inline constexpr const char* kDenseW4A8DisableEnv   = "STATOR_NO_V08_NVFP4_DENSE_W4A8";  // W4A8 dense rollback flag
 
 inline constexpr uint32_t    kNvfp4GroupSize        = 16;                                // E2M1 elements per E4M3 block scale
 inline constexpr uint32_t    kNvfp4KAlign           = 64;                                // K (and N for the MMA) multiple
@@ -103,6 +115,9 @@ bool grouped_gemv_enabled() noexcept;
 
 // Hardware SM121 mxf4nvf4 block-scale FP4 MMA (rows > 32) enabled? Re-reads STATOR_NO_V07_HW_FP4_MMA on every call.
 bool hw_fp4_mma_enabled() noexcept;
+
+// Dense W4A8 (nvfp4_dense_gemm_w4a8) enabled? Re-reads STATOR_NO_V08_NVFP4_DENSE_W4A8 on every call (never cached).
+bool dense_w4a8_enabled() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Weights
@@ -161,7 +176,8 @@ static_assert(Nvfp4ExpertWeights::total_aux_bytes(256, 512, 2048) == 256ull * 51
 // ---------------------------------------------------------------------------------------------------------------
 
 // Standalone NVFP4_G16 GEMV: y[r, n] = rA(s_tensor * sum_k (e4m3(s_block[n, k/16]) * e2m1(w[n, k])) * x[r, k])
-// (or the FP32 value when out_f32). Any rows >= 1 (8-row launches, rows-exact). k % 64 == 0.
+// (or the FP32 value when out_f32). Any rows >= 1 (rows <= 8: one launch; rows > 8: 16-row launches; rows-exact).
+// k % 64 == 0.
 struct Nvfp4GemvArgs {
     BufferView x;              // BF16 [rows, x_stride]           (4-byte aligned, x_stride even)
     BufferView w;              // U8 [n, k / 2]                    packed E2M1
@@ -181,6 +197,27 @@ struct Nvfp4GemvArgs {
     uint32_t   hc_count      = 4;
     uint32_t   hc_row_stride = 0; // 0 => hc_count * n
     uint32_t   inj_stride    = 0; // 0 => hc_count
+};
+
+// Dense NVFP4_G16 W4A8 prefill projection (same math / views as Nvfp4GemvArgs + fp8row scratch):
+//   W[n, k]     = ts * e4m3(s_block[n, k / 16]) * e2m1(w[n, k]),  ts = s_tensor[0] if s_tensor is valid else tensor_scale
+//   w_fp8[n, k] = e4m3_satfinite(p[n, k] * (1 / sc[n])),  p = e4m3(s_block) * e2m1(w) (exact FP32),
+//                 sc[n] = max(amax_k |p[n, k]| / 448, 1e-30)   (never E4M3 NaN 0x7F / 0xFF for finite weights)
+//   row_scale[n] = sc[n] * ts                                  (F32, written to w_row_scale_scratch)
+//   y = fp8row::fp8row_gemm_mma(x, w_fp8, row_scale)            (per-row dynamic FP8 activations, FP32 accumulate)
+// Scratch: x_fp8 U8 [rows, k] (16B aligned), x_scale F32 [rows], raw_f32 F32 [rows, n] (16B aligned),
+//          w_fp8_scratch U8 [n, k] (16B aligned), w_row_scale_scratch F32 [n] (4B aligned).
+// prequantized_x = true: x_fp8 / x_scale already hold fp8row::quantize_bf16_to_fp8_row(x) (e.g. written by a sibling
+// projection's successful call on the same x); `x` is then not read.
+struct Nvfp4DenseMmaArgs {
+    BufferView x, w, s_block, s_tensor, y, hc_x, hc_inj;
+    BufferView x_fp8, x_scale, raw_f32;
+    BufferView w_fp8_scratch, w_row_scale_scratch;
+    uint32_t   rows = 1, n = 0, k = 0, x_stride = 0, y_stride = 0;
+    float      tensor_scale = 1.0f;
+    bool       out_f32 = false, hc_fuse = false;
+    uint32_t   hc_count = 4, hc_row_stride = 0, inj_stride = 0;
+    bool       prequantized_x = false;
 };
 
 // Mirror of MoeGateUpArgs: h[r, s, n] = rA(rA(silu(g)) * u), g = rA(st_g * Wg_e . x_r), u = rA(st_u * Wu_e . x_r).
@@ -209,14 +246,22 @@ struct Nvfp4MoeDownArgs {
     uint32_t           top_k = 8;
 };
 
-// Exact mirror of MoeLayerArgs with NVFP4 routed experts (router / shared expert stay BF16).
+// Exact mirror of MoeLayerArgs with NVFP4 routed experts (router / shared scalar gate stay BF16). The shared expert
+// gate / up / down projections are dispatched by `sh_*_quant` (trailing fields, default QuantKind::None = BF16):
+//   None       : w_sh_*  BF16 [N, K]
+//   FP8_PerRow : w_sh_*  U8 E4M3 [N, K],   aux1 = row_scale F32 [N]
+//   NVFP4_G16  : w_sh_*  U8 [N, K / 2],    aux1 = s_block E4M3 [N, K / 16], aux2 = s_tensor F32 [1] (optional)
+// (gate / up: N = I_s, K = D; down: N = D, K = I_s). Any other QuantKind => InvalidArgument.
+// nvfp4_moe_mma additionally uses the optional sh_x_fp8 (U8 [rows, max(D, I_s)]), sh_x_scale (F32 [rows]),
+// sh_raw_f32 (F32 [rows, max(D, I_s)]), sh_w_fp8 (U8 [max N * K]) and sh_w_row_scale (F32 [max(D, I_s)]) scratch for the
+// FP8_PerRow (rows >= 16) / NVFP4_G16 W4A8 (rows >= 32) tensor-core GEMMs; missing / undersized scratch => exact GEMV.
 struct Nvfp4MoeLayerArgs {
     BufferView         x;               // BF16 [rows, d_model]
     BufferView         w_router;        // BF16 [E, D]
     Nvfp4ExpertWeights experts;
-    BufferView         w_sh_gate;       // BF16 [I_s, D]
-    BufferView         w_sh_up;         // BF16 [I_s, D]
-    BufferView         w_sh_down;       // BF16 [D, I_s]
+    BufferView         w_sh_gate;       // [I_s, D]  (sh_gate_quant)
+    BufferView         w_sh_up;         // [I_s, D]  (sh_up_quant)
+    BufferView         w_sh_down;       // [D, I_s]  (sh_down_quant)
     BufferView         w_sh_gate_scalar;// BF16 [1, D] (shared_expert_gate)
     uint32_t           shared_ff = 512;
     // scratch (sized for `rows`; union_ids / union_count for min(rows, 8) rows, exact path only)
@@ -242,6 +287,14 @@ struct Nvfp4MoeLayerArgs {
     bool       hf_bitwise = false;
     bool       hc_fuse    = false;
     uint32_t   hc_count   = 4;
+    // v0.8.0 shared-expert quantization (trailing, optional).
+    QuantKind  sh_gate_quant = QuantKind::None;
+    QuantKind  sh_up_quant   = QuantKind::None;
+    QuantKind  sh_down_quant = QuantKind::None;
+    BufferView sh_gate_aux1, sh_gate_aux2;
+    BufferView sh_up_aux1,   sh_up_aux2;
+    BufferView sh_down_aux1, sh_down_aux2;
+    BufferView sh_x_fp8, sh_x_scale, sh_raw_f32, sh_w_fp8, sh_w_row_scale;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -249,7 +302,8 @@ struct Nvfp4MoeLayerArgs {
 // CUDA-Graph capturable: no host synchronisation, no allocation.
 // ---------------------------------------------------------------------------------------------------------------
 
-// Any rows >= 1 (chunked into <= 8-row launches like Qwen4Kernels::bf16_gemv).
+// Any rows >= 1: rows <= 8 => one launch; rows > 8 => consecutive 16-row launches (remainder 1..15 rows). Every row
+// is BITWISE identical to a 1-row call (same per-lane fmaf chain + xor tree whatever the slice size).
 Status nvfp4_gemv_exact(CudaStream& s, const Nvfp4GemvArgs& a);
 
 // rows 1..8, top_k 1..16, d_model / d_ff multiples of 64, x 4-byte aligned (x_stride even).
@@ -280,6 +334,17 @@ uint64_t nvfp4_group_ws_bytes(uint32_t rows, uint32_t top_k, uint32_t n_experts)
 bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs& a, const BufferView& group_ws,
                    Status* err = nullptr);
 
+// ---------------------------------------------------------------------------------------------------------------
+// Dense NVFP4_G16 W4A8 prefill GEMM (rows >= kDenseW4A8MinRows): qw4_nvfp4_dequant_to_fp8_row -> fp8row_gemm_mma.
+// Returns true when handled. Returns false with `err` OK BEFORE any launch / any write (caller-visible or scratch)
+// when: disabled (STATOR_NO_V08_NVFP4_DENSE_W4A8 or fp8row's STATOR_NO_V06_FP8_DENSE_TC), rows < 32 or > 65535,
+// n == 0 / n % 16 != 0, k == 0 / k % 64 != 0, bad strides, hc_fuse with out_f32, any missing / undersized / misaligned
+// view or scratch (x_fp8, x_scale, raw_f32, w_fp8_scratch, w_row_scale_scratch are all required), or no usable
+// cuBLASLt FP8 plan (fp8row::prewarm_fp8row_gemm probe). Should cuBLASLt still decline after the dequant launch (not
+// expected once the probe succeeded), false + OK is returned with only scratch written (never y / hc_x).
+// Returns false with a non-OK `err` on a CUDA / cuBLASLt failure. CUDA-Graph capturable after a prewarm.
+bool nvfp4_dense_gemm_w4a8(CudaStream& s, const Nvfp4DenseMmaArgs& a, Status* err = nullptr);
+
 // ===============================================================================================================
 // Internal launchers (defined in qw4_nvfp4_exact.cu / qw4_nvfp4_mma.cu; arguments already validated by
 // qw4_nvfp4_dispatch.cpp). `stream` is a cudaStream_t. Each returns Status::Ok() on a successful enqueue.
@@ -303,7 +368,7 @@ struct Nvfp4ExpertPtrs {
 struct Qw4Nvfp4GemvParams {
     uint32_t n;
     uint32_t k;              // % 64 == 0
-    uint32_t rows;           // 1..8 per launch
+    uint32_t rows;           // 1..16 per launch (kNvfp4GemvMaxRows)
     uint32_t x_stride;
     uint32_t y_stride;
     uint32_t out_f32;
@@ -330,6 +395,11 @@ struct Qw4Nvfp4ExpertParams {
 Status launch_nvfp4_gemv(void* stream, const Qw4Nvfp4GemvParams& p, const uint16_t* x, const uint8_t* w,
                          const uint8_t* s_block, const float* s_tensor, void* y, uint16_t* hc_x,
                          const uint16_t* hc_inj);
+
+// qw4_nvfp4_dequant_to_fp8_row (qw4_nvfp4_mma.cu): w [n, k/2] + s_block [n, k/16] (+ s_tensor[0] or tensor_scale)
+// -> w_fp8 [n, k] E4M3 (16B aligned) + row_scale [n] F32. One warp per row; k % 64 == 0, w 8B aligned.
+Status launch_nvfp4_dequant_to_fp8_row(void* stream, const uint8_t* w, const uint8_t* s_block, const float* s_tensor,
+                                       float tensor_scale, uint32_t n, uint32_t k, uint8_t* w_fp8, float* row_scale);
 
 Status launch_nvfp4_moe_gate_up(void* stream, const Qw4Nvfp4ExpertParams& p, uint32_t grid_y, const uint16_t* x,
                                 const int32_t* ids, const int32_t* union_ids, const uint32_t* union_count,
