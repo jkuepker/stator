@@ -24,7 +24,8 @@
 //      (submitted together AND staggered, so the worker flips spec -> batch -> spec mid-flight), with the auto-batch
 //      default AND with STATOR_NO_V08_MTP_AUTO_BATCH=1 (rollback: every request keeps proposing drafts; with auto-batch the
 //      total proposed drafts is strictly smaller). Needs a Qwen4 bundle with mtp.layers.0: $STATOR_QWEN4_FIXTURE_DIR/tiny.stator
-//      (written by tests/qwen4/test_qwen4_forward) else $STATOR_QWEN4_BUNDLE; SKIPs (exit 0) when neither exists.
+//      (written by tests/qwen4/test_qwen4_forward), else ./qwen4_forward_fixture/tiny.stator, else (with --gpu only)
+//      $STATOR_QWEN4_BUNDLE; SKIPs (exit 0) when none exists (e.g. before test_qwen4_forward has produced the fixture).
 //   (3c also pins the v0.7 default adaptive ceiling kDefaultMtpK = 3 with STATOR_QWEN4_MTP_K / rollback overrides.)
 //
 // Seed: `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED (0x.. ok); default fixed. Exit: 0 pass, 1 fail, 77 no CUDA
@@ -1296,18 +1297,27 @@ bool all_match(const Wave& w, const std::vector<std::vector<int32_t>>& ref, cons
     return true;
 }
 
+bool g_gpu_flag = false; // `--gpu`: also allow the (large) $STATOR_QWEN4_BUNDLE
+
+// Fixture search order: $STATOR_QWEN4_FIXTURE_DIR/tiny.stator, then ./qwen4_forward_fixture/tiny.stator (the default scratch
+// of tests/qwen4/test_qwen4_forward, which shares this test's ctest working directory and reuses the fixture), then -- only
+// with `--gpu`, so a routine ctest never loads a 35B bundle -- $STATOR_QWEN4_BUNDLE.
 bool find_qwen4_bundle(std::string* out) {
     namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<fs::path> cands;
     if (const char* dir = std::getenv("STATOR_QWEN4_FIXTURE_DIR")) {
-        const fs::path p = fs::path(dir) / "tiny.stator";
-        if (fs::exists(p)) {
-            *out = p.string();
-            return true;
+        cands.push_back(fs::path(dir) / "tiny.stator");
+    }
+    cands.push_back(fs::current_path(ec) / "qwen4_forward_fixture" / "tiny.stator");
+    if (g_gpu_flag) {
+        if (const char* b = std::getenv("STATOR_QWEN4_BUNDLE")) {
+            cands.push_back(fs::path(b));
         }
     }
-    if (const char* b = std::getenv("STATOR_QWEN4_BUNDLE")) {
-        if (std::filesystem::exists(b)) {
-            *out = b;
+    for (const fs::path& p : cands) {
+        if (fs::exists(p, ec)) {
+            *out = p.string();
             return true;
         }
     }
@@ -1470,7 +1480,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "--seed: not an unsigned integer: '%s'\n", a.c_str() + 7);
                 return 2;
             }
-        } else if (a != "--gpu") {
+        } else if (a == "--gpu") {
+            g_gpu_flag = true;
+        } else {
             std::fprintf(stderr, "usage: %s [--seed <u64>]   (or STATOR_PROP_SEED=<u64>)\n", argv[0]);
             return 2;
         }
