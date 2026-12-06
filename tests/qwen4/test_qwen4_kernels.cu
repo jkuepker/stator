@@ -21,6 +21,7 @@
 // Usage: test_qwen4_kernels [test-name]      Exit code: 0 = all pass, 1 = failure, 77 = no CUDA device.
 
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
+#include "models/qwen4/kernels/qw4_nvfp4_dispatch.hpp"
 
 #include "stator/cuda_ctx.hpp"
 
@@ -2908,6 +2909,273 @@ void test_sampling() {
 }
 
 // =========================================================================================================
+// 13. R == 1 specialized decode kernels vs R in {2, 4, 8} 0-bit-diff G0 parity
+// =========================================================================================================
+void test_r1_parity() {
+    std::printf("\n== R == 1 vs R in {2, 4, 8} 0-bit-diff G0 parity (bf16_gemv + nvfp4) ==\n");
+    std::mt19937_64 rng(0x5231504152495459ULL);
+    auto rbf16 = [&](size_t n, float lo, float hi) {
+        std::uniform_real_distribution<float> d(lo, hi);
+        std::vector<uint16_t> v(n);
+        for (auto& x : v) x = f2bf(d(rng));
+        return v;
+    };
+    auto rbytes = [&](size_t n) {
+        std::vector<uint8_t> v(n);
+        std::uniform_int_distribution<int> d(0, 255);
+        for (auto& b : v) b = uint8_t(d(rng));
+        return v;
+    };
+    auto re4m3_finite = [&](size_t n) {
+        std::vector<uint8_t> v(n);
+        std::uniform_int_distribution<int> s(0, 1), e(0, 14), m(0, 7);
+        for (auto& b : v) b = uint8_t((s(rng) << 7) | (e(rng) << 3) | m(rng));
+        return v;
+    };
+
+    // 1. qw4_bf16_gemv_r1 & qw4_bf16_gemv_smalln_r1 vs R in {2, 4, 8}
+    {
+        struct Shape { uint32_t N, Kd, xs_pad, ys_pad; };
+        const Shape shapes[] = {
+            {32,   2048, 0,  0},   // smalln, K <= 4096
+            {256,  4096, 8,  4},   // smalln, K == 4096, padded strides
+            {512,  8192, 16, 8},   // smalln, K == 8192
+            {17,   1024, 0,  0},   // smalln, non-multiple-of-8 N
+            {513,  2048, 8,  5},   // largen, K <= 4096 (SMEM x), tail warp
+            {1024, 512,  0,  0},   // largen, K < 1024 (SMEM x)
+            {2048, 4096, 8,  0},   // largen, K == 4096 (SMEM x boundary)
+            {260,  8192, 0,  0},   // largen? no, 260 <= 512 && 8192 >= 1024 => smalln
+            {520,  8192, 16, 4},   // largen, K > 4096 (no SMEM fallback)
+            {19,   256,  0,  0},   // largen, K < 1024, tail warps
+        };
+        const uint32_t Rs[] = {2, 4, 8};
+        size_t cases = 0, bad_y = 0, bad_hc = 0, sentinels = 0;
+
+        for (const auto& sh : shapes) {
+            const uint32_t Rmax = 8, xs = sh.Kd + sh.xs_pad, ys = sh.N + sh.ys_pad;
+            const uint32_t hc_count = 4, hs = hc_count * sh.N + 8, is = hc_count + 2;
+            const float ws = 1.5f / std::sqrt(float(sh.Kd));
+            auto w = rbf16(size_t(sh.N) * sh.Kd, -ws, ws);
+            auto x = rbf16(size_t(Rmax) * xs, -2.0f, 2.0f);
+            auto hc_init = rbf16(size_t(Rmax) * hs, -1.0f, 1.0f);
+            auto hc_inj = rbf16(size_t(Rmax) * is, -0.5f, 0.5f);
+            Buf bw = make_buf_from(w), bx = make_buf_from(x), binj = make_buf_from(hc_inj);
+
+            for (int mode = 0; mode < 3; ++mode) {
+                const bool out_f32 = (mode == 1);
+                const bool hc_fuse = (mode == 2);
+                const uint32_t eb = out_f32 ? 4u : 2u;
+
+                Buf y1 = make_buf(size_t(ys) * eb), hc1 = make_buf_from(hc_init);
+                fill_sentinel(y1);
+                REQUIRE_OK(run_frame([&](CudaStream& s) {
+                    Bf16GemvArgs a;
+                    a.x = bx.view(); a.w = bw.view(); a.y = y1.view();
+                    a.rows = 1; a.n = sh.N; a.k = sh.Kd; a.x_stride = xs; a.y_stride = ys;
+                    a.out_f32 = out_f32; a.hc_fuse = hc_fuse; a.hc_count = hc_count;
+                    a.hc_row_stride = hs; a.inj_stride = is;
+                    if (hc_fuse) { a.hc_x = hc1.view(); a.hc_inj = binj.view(); }
+                    return K().bf16_gemv(s, a);
+                }));
+                if (out_f32) sentinels += count_sentinel_u32(y1.as<uint32_t>(), sh.N);
+                else sentinels += count_sentinel_u16(y1.as<uint16_t>(), sh.N);
+
+                for (uint32_t RR : Rs) {
+                    ++cases;
+                    Buf yR = make_buf(size_t(RR) * ys * eb), hcR = make_buf_from(hc_init);
+                    fill_sentinel(yR);
+                    REQUIRE_OK(run_frame([&](CudaStream& s) {
+                        Bf16GemvArgs a;
+                        a.x = bx.view(); a.w = bw.view(); a.y = yR.view();
+                        a.rows = RR; a.n = sh.N; a.k = sh.Kd; a.x_stride = xs; a.y_stride = ys;
+                        a.out_f32 = out_f32; a.hc_fuse = hc_fuse; a.hc_count = hc_count;
+                        a.hc_row_stride = hs; a.inj_stride = is;
+                        if (hc_fuse) { a.hc_x = hcR.view(); a.hc_inj = binj.view(); }
+                        return K().bf16_gemv(s, a);
+                    }));
+                    if (!same_bytes(y1.as<uint8_t>(), yR.as<uint8_t>(), size_t(sh.N) * eb)) ++bad_y;
+                    if (hc_fuse && !same_bytes(hc1.as<uint16_t>(), hcR.as<uint16_t>(), size_t(hc_count) * sh.N * 2)) ++bad_hc;
+                }
+            }
+        }
+        report(sentinels == 0 && bad_y == 0 && bad_hc == 0,
+               "bf16_gemv R=1 vs R={2,4,8} across %zu cases (smalln/largen, K=256..8192, f32/hc_fuse): "
+               "%zu bad_y, %zu bad_hc, %zu sentinels",
+               cases, bad_y, bad_hc, sentinels);
+    }
+
+    // 2. nvfp4_gemv_exact R=1 vs R in {2, 4, 8} (incl. -0 nibbles, E4M3 subnormals, negative scales, 4B align, K>4096)
+    {
+        namespace nv = stator::qwen4::nvfp4;
+        struct NvShape { uint32_t N, Kd, x_off_b, w_off_b; };
+        const NvShape shapes[] = {
+            {19,  256,  0, 0},  // vec + tail warps
+            {256, 512,  0, 0},  // vec SMEM
+            {513, 2048, 4, 0},  // vec non-16B 4B-aligned x
+            {128, 4096, 0, 0},  // vec SMEM boundary
+            {64,  8192, 0, 0},  // vec K > 4096 (no SMEM)
+            {17,  256,  0, 1},  // unaligned w => 64-col scalar fallback
+            {33,  192,  4, 0},  // K % 256 != 0 => 64-col scalar fallback
+        };
+        const uint32_t Rs[] = {2, 4, 8};
+        size_t cases = 0, bad_y = 0, bad_hc = 0, sentinels = 0;
+
+        for (const auto& sh : shapes) {
+            const uint32_t Rmax = 8, xs = sh.Kd + 2, ys = sh.N + 3;
+            const uint32_t hc_count = 4, hs = hc_count * sh.N + 4, is = hc_count + 1;
+            auto w = rbytes(sh.w_off_b + size_t(sh.N) * (sh.Kd / 2));
+            // Inject explicit -0 (0x8) and +0 (0x0) nibbles in the first 256 bytes so -0 scrub is exercised.
+            for (size_t i = sh.w_off_b; i < std::min(w.size(), size_t(sh.w_off_b + 128)); i += 4) {
+                w[i] = uint8_t((i & 4) ? 0x88u : 0x08u);
+            }
+            auto sb = re4m3_finite(size_t(sh.N) * (sh.Kd / 16));
+            // Inject negative zero, subnormal, and negative scales into early blocks.
+            if (sb.size() >= 8) {
+                sb[0] = 0x80; sb[1] = 0x81; sb[2] = 0x01; sb[3] = 0x87;
+                sb[4] = 0xFE; sb[5] = 0x7E; sb[6] = 0x00; sb[7] = 0x88;
+            }
+            auto x = rbf16(sh.x_off_b / 2 + size_t(Rmax) * xs, -2.0f, 2.0f);
+            auto hc_init = rbf16(size_t(Rmax) * hs, -1.0f, 1.0f);
+            auto hc_inj = rbf16(size_t(Rmax) * is, -0.5f, 0.5f);
+            std::vector<float> st_vec = {0.125f};
+            Buf bw = make_buf_from(w), bsb = make_buf_from(sb), bst = make_buf_from(st_vec);
+            Buf bx = make_buf_from(x), binj = make_buf_from(hc_inj);
+
+            for (int mode = 0; mode < 3; ++mode) {
+                const bool out_f32 = (mode == 1);
+                const bool hc_fuse = (mode == 2);
+                const uint32_t eb = out_f32 ? 4u : 2u;
+
+                Buf y1 = make_buf(size_t(ys) * eb), hc1 = make_buf_from(hc_init);
+                fill_sentinel(y1);
+                REQUIRE_OK(run_frame([&](CudaStream& s) {
+                    nv::Nvfp4GemvArgs a;
+                    a.x = bx.from(sh.x_off_b); a.w = bw.from(sh.w_off_b); a.s_block = bsb.view();
+                    if (mode != 0) a.s_tensor = bst.view();
+                    a.tensor_scale = 0.25f;
+                    a.y = y1.view(); a.rows = 1; a.n = sh.N; a.k = sh.Kd; a.x_stride = xs; a.y_stride = ys;
+                    a.out_f32 = out_f32; a.hc_fuse = hc_fuse; a.hc_count = hc_count;
+                    a.hc_row_stride = hs; a.inj_stride = is;
+                    if (hc_fuse) { a.hc_x = hc1.view(); a.hc_inj = binj.view(); }
+                    return nv::nvfp4_gemv_exact(s, a);
+                }));
+                if (out_f32) sentinels += count_sentinel_u32(y1.as<uint32_t>(), sh.N);
+                else sentinels += count_sentinel_u16(y1.as<uint16_t>(), sh.N);
+
+                for (uint32_t RR : Rs) {
+                    ++cases;
+                    Buf yR = make_buf(size_t(RR) * ys * eb), hcR = make_buf_from(hc_init);
+                    fill_sentinel(yR);
+                    REQUIRE_OK(run_frame([&](CudaStream& s) {
+                        nv::Nvfp4GemvArgs a;
+                        a.x = bx.from(sh.x_off_b); a.w = bw.from(sh.w_off_b); a.s_block = bsb.view();
+                        if (mode != 0) a.s_tensor = bst.view();
+                        a.tensor_scale = 0.25f;
+                        a.y = yR.view(); a.rows = RR; a.n = sh.N; a.k = sh.Kd; a.x_stride = xs; a.y_stride = ys;
+                        a.out_f32 = out_f32; a.hc_fuse = hc_fuse; a.hc_count = hc_count;
+                        a.hc_row_stride = hs; a.inj_stride = is;
+                        if (hc_fuse) { a.hc_x = hcR.view(); a.hc_inj = binj.view(); }
+                        return nv::nvfp4_gemv_exact(s, a);
+                    }));
+                    if (!same_bytes(y1.as<uint8_t>(), yR.as<uint8_t>(), size_t(sh.N) * eb)) ++bad_y;
+                    if (hc_fuse && !same_bytes(hc1.as<uint16_t>(), hcR.as<uint16_t>(), size_t(hc_count) * sh.N * 2)) ++bad_hc;
+                }
+            }
+        }
+        report(sentinels == 0 && bad_y == 0 && bad_hc == 0,
+               "nvfp4_gemv_exact R=1 vs R={2,4,8} across %zu cases (PTX/-0/subnormal/4B/unaligned): "
+               "%zu bad_y, %zu bad_hc, %zu sentinels",
+               cases, bad_y, bad_hc, sentinels);
+    }
+
+    // 3. nvfp4_moe_gate_up_exact & nvfp4_moe_down_exact R=1 vs R in {2, 4, 8}
+    {
+        namespace nv = stator::qwen4::nvfp4;
+        struct MoeShape { uint32_t E, D, I, topk, x_off_b, h_off_b; };
+        const MoeShape shapes[] = {
+            {8, 2048, 512, 8, 0, 0},  // Qwen4-35B routed geometry (16B aligned, fused gate+up)
+            {4, 256,  256, 2, 4, 4},  // 4B-only aligned x & h
+            {4, 192,  64,  2, 0, 0},  // non-256-multiple D/I fallback
+        };
+        const uint32_t Rs[] = {2, 4, 8};
+        size_t cases = 0, bad_h = 0, bad_y = 0;
+
+        for (const auto& sh : shapes) {
+            const uint32_t Rmax = 8;
+            nv::Nvfp4ExpertWeights ew;
+            ew.n_experts = sh.E; ew.d_model = sh.D; ew.d_ff = sh.I;
+            const size_t wgu_n = size_t(sh.E) * sh.I * (sh.D / 2);
+            const size_t sgu_n = size_t(sh.E) * sh.I * (sh.D / 16);
+            const size_t wdn_n = size_t(sh.E) * sh.D * (sh.I / 2);
+            const size_t sdn_n = size_t(sh.E) * sh.D * (sh.I / 16);
+
+            auto wg = rbytes(wgu_n), wu = rbytes(wgu_n), wd = rbytes(wdn_n);
+            auto sg = re4m3_finite(sgu_n), su = re4m3_finite(sgu_n), sd = re4m3_finite(sdn_n);
+            auto stg = rand_f32(sh.E, 0.05f, 0.25f), stu = rand_f32(sh.E, 0.05f, 0.25f), stdn = rand_f32(sh.E, 0.05f, 0.25f);
+            Buf bwg = make_buf_from(wg), bwu = make_buf_from(wu), bwd = make_buf_from(wd);
+            Buf bsg = make_buf_from(sg), bsu = make_buf_from(su), bsd = make_buf_from(sd);
+            Buf bstg = make_buf_from(stg), bstu = make_buf_from(stu), bstd = make_buf_from(stdn);
+            ew.w_gate = bwg.view(); ew.s_gate_block = bsg.view(); ew.s_gate_tensor = bstg.view();
+            ew.w_up   = bwu.view(); ew.s_up_block   = bsu.view(); ew.s_up_tensor   = bstu.view();
+            ew.w_down = bwd.view(); ew.s_down_block = bsd.view(); ew.s_down_tensor = bstd.view();
+
+            const uint32_t xs = sh.D + 2;
+            auto x = rbf16(sh.x_off_b / 2 + size_t(Rmax) * xs, -1.5f, 1.5f);
+            auto wts = rbf16(size_t(Rmax) * sh.topk, 0.05f, 0.4f);
+            std::vector<int32_t> ids(size_t(Rmax) * sh.topk);
+            for (uint32_t r = 0; r < Rmax; ++r) {
+                for (uint32_t s = 0; s < sh.topk; ++s) {
+                    ids[size_t(r) * sh.topk + s] = int32_t((r * 3u + s) % sh.E);
+                }
+            }
+            Buf bx = make_buf_from(x), bwts = make_buf_from(wts), bids = make_buf_from(ids);
+
+            // Compute union for R=1 and R=RR via K().moe_union.
+            Buf u1_ids = make_buf(size_t(sh.topk) * 4), u1_cnt = make_buf(4);
+            Buf h1 = make_buf(sh.h_off_b + size_t(sh.topk) * sh.I * 2);
+            Buf y1 = make_buf(size_t(sh.topk) * sh.D * 2);
+            REQUIRE_OK(run_frame([&](CudaStream& s) {
+                MoeUnionArgs ua{bids.view(), u1_ids.view(), u1_cnt.view(), 1, sh.topk, sh.E};
+                TRY_ST(K().moe_union(s, ua));
+                nv::Nvfp4MoeGateUpArgs gu{bx.from(sh.x_off_b), bids.view(), u1_ids.view(), u1_cnt.view(),
+                                          h1.from(sh.h_off_b), ew, 1, sh.topk, xs};
+                TRY_ST(nv::nvfp4_moe_gate_up_exact(s, gu));
+                nv::Nvfp4MoeDownArgs dn{h1.from(sh.h_off_b), bids.view(), bwts.view(), u1_ids.view(), u1_cnt.view(),
+                                        y1.view(), ew, 1, sh.topk};
+                return nv::nvfp4_moe_down_exact(s, dn);
+            }));
+
+            for (uint32_t RR : Rs) {
+                ++cases;
+                Buf uR_ids = make_buf(size_t(RR) * sh.topk * 4), uR_cnt = make_buf(4);
+                Buf hR = make_buf(sh.h_off_b + size_t(RR) * sh.topk * sh.I * 2);
+                Buf yR = make_buf(size_t(RR) * sh.topk * sh.D * 2);
+                REQUIRE_OK(run_frame([&](CudaStream& s) {
+                    MoeUnionArgs ua{bids.view(), uR_ids.view(), uR_cnt.view(), RR, sh.topk, sh.E};
+                    TRY_ST(K().moe_union(s, ua));
+                    nv::Nvfp4MoeGateUpArgs gu{bx.from(sh.x_off_b), bids.view(), uR_ids.view(), uR_cnt.view(),
+                                              hR.from(sh.h_off_b), ew, RR, sh.topk, xs};
+                    TRY_ST(nv::nvfp4_moe_gate_up_exact(s, gu));
+                    nv::Nvfp4MoeDownArgs dn{hR.from(sh.h_off_b), bids.view(), bwts.view(), uR_ids.view(), uR_cnt.view(),
+                                            yR.view(), ew, RR, sh.topk};
+                    return nv::nvfp4_moe_down_exact(s, dn);
+                }));
+                if (!same_bytes(h1.from(sh.h_off_b).host_ptr, hR.from(sh.h_off_b).host_ptr,
+                                size_t(sh.topk) * sh.I * 2)) {
+                    ++bad_h;
+                }
+                if (!same_bytes(y1.as<uint16_t>(), yR.as<uint16_t>(), size_t(sh.topk) * sh.D * 2)) {
+                    ++bad_y;
+                }
+            }
+        }
+        report(bad_h == 0 && bad_y == 0,
+               "nvfp4_moe_{gate_up,down}_exact R=1 vs R={2,4,8} across %zu cases: %zu bad_h, %zu bad_y",
+               cases, bad_h, bad_y);
+    }
+}
+
+// =========================================================================================================
 // Test table (same order and filter names as the Metal .mm). `cpu` parts run before the device probe; `mm` is
 // the number of checks the Metal suite performs for that test (cpu + gpu parts; parity is printed at the end).
 // =========================================================================================================
@@ -2943,6 +3211,7 @@ const TestEntry kTests[] = {
     {"argmax", "test_argmax", nullptr, test_argmax, 2},
     {"philox", "test_philox", test_philox_cpu, test_philox, 3},
     {"sampling", "test_sampling", nullptr, test_sampling, 12},
+    {"r1_parity", "test_r1_parity", nullptr, test_r1_parity, 3},
 };
 constexpr size_t kNumTests = sizeof(kTests) / sizeof(kTests[0]);
 

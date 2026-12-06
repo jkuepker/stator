@@ -185,12 +185,129 @@ __global__ void qw4_bf16_gemv(const uint16_t* x, const uint16_t* w, void* y, uin
     }
 }
 
+__device__ __forceinline__ float qw4_bf16_dot8(uint4 wq, uint4 xq, float acc) {
+    float wf[8], xf[8];
+    qw4_unpack8(wq, wf);
+    qw4_unpack8(xq, xf);
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        acc = fmaf(wf[j], xf[j], acc);
+    }
+    return acc;
+}
+
+__global__ void qw4_bf16_gemv_smalln_r1(const uint16_t* x, const uint16_t* w, void* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4GemvParams p) {
+    __shared__ float ws[8];
+
+    const uint32_t sg   = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n    = blockIdx.x;
+    if (n >= p.n) {
+        return; // block-uniform
+    }
+    const uint32_t kv = p.k >> 3;
+    const uint4*   x4 = reinterpret_cast<const uint4*>(x);
+    const uint4*   w4 = reinterpret_cast<const uint4*>(w) + uint64_t(n) * uint64_t(kv);
+
+    float    acc = 0.0f;
+    uint32_t c   = sg * 32u + lane;
+    for (; c + 256u < kv; c += 512u) {
+        const uint4 wq0 = __ldg(&w4[c]);
+        const uint4 wq1 = __ldg(&w4[c + 256u]);
+        const uint4 xq0 = __ldg(&x4[c]);
+        const uint4 xq1 = __ldg(&x4[c + 256u]);
+        acc = qw4_bf16_dot8(wq0, xq0, acc);
+        acc = qw4_bf16_dot8(wq1, xq1, acc);
+    }
+    if (c < kv) {
+        acc = qw4_bf16_dot8(__ldg(&w4[c]), __ldg(&x4[c]), acc);
+    }
+
+    const float s = qw4_warp_sum(acc);
+    if (lane == 0u) {
+        ws[sg] = s;
+    }
+    __syncthreads();
+
+    if (sg == 0u && lane == 0u) {
+        float sum = ws[0];
+#pragma unroll
+        for (uint32_t widx = 1u; widx < 8u; ++widx) {
+            sum = __fadd_rn(sum, ws[widx]);
+        }
+        qw4_bf16_gemv_store(n, 0u, sum, y, hc_x, hc_inj, p);
+    }
+}
+
+__global__ void qw4_bf16_gemv_r1(const uint16_t* x, const uint16_t* w, void* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4GemvParams p) {
+    __shared__ uint4 sx[512]; // 8 KiB: covers K <= 4096 (kv <= 512)
+
+    const uint32_t kv       = p.k >> 3;
+    const bool     use_smem = (kv <= 512u);
+    if (use_smem) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(x);
+        for (uint32_t i = threadIdx.x; i < kv; i += 256u) {
+            sx[i] = __ldg(&x4[i]);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t sg   = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n    = blockIdx.x * 8u + sg;
+    if (n >= p.n) {
+        return; // warp-uniform
+    }
+    const uint4* w4  = reinterpret_cast<const uint4*>(w) + uint64_t(n) * uint64_t(kv);
+    float        acc = 0.0f;
+    uint32_t     c   = lane;
+    if (use_smem) {
+        for (; c + 32u < kv; c += 64u) {
+            const uint4 wq0 = __ldg(&w4[c]);
+            const uint4 wq1 = __ldg(&w4[c + 32u]);
+            const uint4 xq0 = sx[c];
+            const uint4 xq1 = sx[c + 32u];
+            acc = qw4_bf16_dot8(wq0, xq0, acc);
+            acc = qw4_bf16_dot8(wq1, xq1, acc);
+        }
+        if (c < kv) {
+            acc = qw4_bf16_dot8(__ldg(&w4[c]), sx[c], acc);
+        }
+    } else {
+        const uint4* x4 = reinterpret_cast<const uint4*>(x);
+        for (; c + 32u < kv; c += 64u) {
+            const uint4 wq0 = __ldg(&w4[c]);
+            const uint4 wq1 = __ldg(&w4[c + 32u]);
+            const uint4 xq0 = __ldg(&x4[c]);
+            const uint4 xq1 = __ldg(&x4[c + 32u]);
+            acc = qw4_bf16_dot8(wq0, xq0, acc);
+            acc = qw4_bf16_dot8(wq1, xq1, acc);
+        }
+        if (c < kv) {
+            acc = qw4_bf16_dot8(__ldg(&w4[c]), __ldg(&x4[c]), acc);
+        }
+    }
+
+    const float sum = qw4_warp_sum(acc);
+    if (lane == 0u) {
+        qw4_bf16_gemv_store(n, 0u, sum, y, hc_x, hc_inj, p);
+    }
+}
+
 cudaError_t launch_bf16_gemv(cudaStream_t s, const Qw4GemvParams& p, const uint16_t* x, const uint16_t* w, void* y,
                              uint16_t* hc_x, const uint16_t* hc_inj) {
     if (p.n <= 512u && p.k >= 1024u) {
-        qw4_bf16_gemv_smalln<<<dim3(p.n), dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
+        if (p.rows == 1u) {
+            qw4_bf16_gemv_smalln_r1<<<dim3(p.n), dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
+        } else {
+            qw4_bf16_gemv_smalln<<<dim3(p.n), dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
+        }
     } else {
-        qw4_bf16_gemv<<<dim3(qw4_ceil_div(p.n, 4u)), dim3(128), 0, s>>>(x, w, y, hc_x, hc_inj, p);
+        if (p.rows == 1u) {
+            qw4_bf16_gemv_r1<<<dim3(qw4_ceil_div(p.n, 8u)), dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
+        } else {
+            qw4_bf16_gemv<<<dim3(qw4_ceil_div(p.n, 4u)), dim3(128), 0, s>>>(x, w, y, hc_x, hc_inj, p);
+        }
     }
     return cudaGetLastError();
 }
