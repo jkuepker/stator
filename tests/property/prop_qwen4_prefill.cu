@@ -143,6 +143,14 @@ inline uint16_t f2bf(float f) {
     return uint16_t(u >> 16);
 }
 
+inline float rA(float f) {
+    return bf2f(f2bf(f));
+}
+
+inline float mul_rn(float a, float b) {
+    return std::fmaf(a, b, -0.0f);
+}
+
 std::vector<uint16_t> rand_bf16(size_t n, float lo, float hi) {
     std::vector<uint16_t> v(n);
     for (auto& x : v) {
@@ -783,6 +791,237 @@ void prop_not_taken(uint32_t trials) {
     check(enabled, "P5: env='%s' keeps tc_prefill_enabled() == true", on);
 }
 
+// =================================================================================================================
+// P6: qw4_moe_combine bitwise CPU insertion-sort oracle (rows 1..256, top_k 1..8, hf_bitwise 0/1, hc_fuse 0/1)
+// =================================================================================================================
+void prop_moe_combine(uint32_t trials) {
+    section("P6 qw4_moe_combine == bitwise CPU insertion-sort oracle");
+    static const uint32_t kD[]    = {64, 136, 256, 300, 512};
+    static const uint32_t kEdge[] = {1, 2, 7, 8, 16, 31, 64, 128, 255, 256};
+    for (uint32_t t = 0; t < trials; ++t) {
+        const uint32_t rows       = (g_rng.below(2u) == 0u) ? g_rng.pick(kEdge) : g_rng.range(1u, 256u);
+        const uint32_t top_k      = g_rng.range(1u, 8u);
+        const uint32_t d_model    = g_rng.pick(kD);
+        const bool     hf_bitwise = (t & 1u) != 0u;
+        const bool     hc_fuse    = ((t >> 1) & 1u) != 0u;
+        const bool     has_shared = (t % 3u) != 0u;
+        const uint32_t sh_stride  = d_model + 8u * g_rng.below(2u);
+        const uint32_t gt_stride  = 1u + g_rng.below(3u);
+        const uint32_t out_stride = d_model + 8u * g_rng.below(2u);
+        const uint32_t hc_rstride = kHc * d_model + 8u * g_rng.below(2u);
+        const uint32_t inj_stride = kHc + g_rng.below(3u);
+
+        const std::vector<uint16_t> y_h   = rand_bf16(size_t(rows) * top_k * d_model, -1.5f, 1.5f);
+        const std::vector<uint16_t> sh_h  = rand_bf16(size_t(rows) * sh_stride, -1.5f, 1.5f);
+        const std::vector<uint16_t> inj_h = rand_bf16(size_t(rows) * inj_stride, 0.0f, 2.0f);
+        const std::vector<uint16_t> hx0   = rand_bf16(size_t(rows) * hc_rstride, -2.0f, 2.0f);
+
+        std::vector<int32_t> ids_h(size_t(rows) * top_k);
+        for (size_t i = 0; i < ids_h.size(); ++i) {
+            ids_h[i] = int32_t(g_rng.below(256u));
+        }
+        // Choose gate BF16 inputs whose sigmoid is not near a BF16 halfway tie so CPU/GPU expf agree to 0 bits.
+        std::vector<uint16_t> gate_h(size_t(rows) * gt_stride, 0u);
+        for (uint32_t r = 0; r < rows; ++r) {
+            uint16_t gb = f2bf(0.0f);
+            for (int tries = 0; tries < 16; ++tries) {
+                const uint16_t cand = f2bf(g_rng.unif(-3.0f, 3.0f));
+                const float    s    = 1.0f / (1.0f + std::exp(-bf2f(cand)));
+                uint32_t       sb   = 0u;
+                std::memcpy(&sb, &s, 4);
+                const uint32_t frac = sb & 0xFFFFu;
+                if (frac < 0x7F00u || frac > 0x8100u) {
+                    gb = cand;
+                    break;
+                }
+            }
+            gate_h[size_t(r) * gt_stride] = gb;
+        }
+
+        const Buf y_d    = upload(y_h);
+        const Buf ids_d  = upload(ids_h);
+        const Buf sh_d   = upload(sh_h);
+        const Buf gate_d = upload(gate_h);
+        const Buf inj_d  = upload(inj_h);
+        const Buf out_d  = make_buf(uint64_t(rows) * out_stride * 2u);
+        const Buf hcx_d  = upload(hx0);
+
+        MoeCombineArgs a{};
+        a.y_experts     = y_d.view();
+        a.ids           = ids_d.view();
+        a.shared        = sh_d.view();
+        a.shared_gate   = gate_d.view();
+        a.out           = out_d.view();
+        a.hc_x          = hcx_d.view();
+        a.hc_inj        = inj_d.view();
+        a.rows          = rows;
+        a.top_k         = top_k;
+        a.d_model       = d_model;
+        a.has_shared    = has_shared;
+        a.shared_stride = sh_stride;
+        a.gate_stride   = gt_stride;
+        a.out_stride    = out_stride;
+        a.hf_bitwise    = hf_bitwise;
+        a.hc_fuse       = hc_fuse;
+        a.hc_count      = kHc;
+        a.hc_row_stride = hc_rstride;
+        a.inj_stride    = inj_stride;
+
+        const std::string nm = fmt("P6[%u] rows=%u top_k=%u D=%u sh=%d hf=%d hc=%d", t, rows, top_k, d_model,
+                                   int(has_shared), int(hf_bitwise), int(hc_fuse));
+        if (!ref_ok(run_frame([&](CudaStream& s) { return K().moe_combine(s, a); }), nm)) {
+            continue;
+        }
+
+        std::vector<uint16_t> out_ref(size_t(rows) * out_stride, 0u);
+        std::vector<uint16_t> hcx_ref = hx0;
+        for (uint32_t r = 0; r < rows; ++r) {
+            uint32_t ord[16] = {};
+            int32_t  key[16] = {};
+            for (uint32_t s = 0; s < top_k; ++s) {
+                const int32_t e = ids_h[size_t(r) * top_k + s];
+                uint32_t      j = s;
+                while (j > 0u && key[j - 1u] > e) {
+                    key[j] = key[j - 1u];
+                    ord[j] = ord[j - 1u];
+                    --j;
+                }
+                key[j] = e;
+                ord[j] = s;
+            }
+            const float sig = has_shared ? rA(1.0f / (1.0f + std::exp(-bf2f(gate_h[size_t(r) * gt_stride])))) : 0.0f;
+            for (uint32_t d = 0; d < d_model; ++d) {
+                const float shv = has_shared ? rA(mul_rn(sig, bf2f(sh_h[size_t(r) * sh_stride + d]))) : 0.0f;
+                float       acc = 0.0f;
+                for (uint32_t i = 0; i < top_k; ++i) {
+                    const float ye = bf2f(y_h[(size_t(r) * top_k + ord[i]) * d_model + d]);
+                    acc            = hf_bitwise ? rA(acc + ye) : (acc + ye);
+                }
+                const uint16_t ob                   = f2bf(acc + shv);
+                out_ref[size_t(r) * out_stride + d] = ob;
+                if (hc_fuse) {
+                    const float ov = bf2f(ob);
+                    for (uint32_t st = 0; st < kHc; ++st) {
+                        const size_t xi = size_t(r) * hc_rstride + size_t(st) * d_model + d;
+                        const float  tv = rA(mul_rn(ov, bf2f(inj_h[size_t(r) * inj_stride + st])));
+                        hcx_ref[xi]     = f2bf(bf2f(hcx_ref[xi]) + tv);
+                    }
+                }
+            }
+        }
+
+        const bool out_ok = std::memcmp(out_d.as<uint8_t>(), out_ref.data(), out_ref.size() * 2u) == 0;
+        const bool hc_ok  = std::memcmp(hcx_d.as<uint8_t>(), hcx_ref.data(), hcx_ref.size() * 2u) == 0;
+        check(out_ok && hc_ok && guards_ok(out_d) && guards_ok(hcx_d),
+              "%s: out bitwise=%d hc_x bitwise=%d, canaries intact", nm.c_str(), int(out_ok), int(hc_ok));
+    }
+}
+
+// =================================================================================================================
+// P7: qw4_gdn_chunk vs qw4_gdn_recurrent equivalence across chunk boundaries (64, 128, 192 + non-multiples)
+// =================================================================================================================
+void prop_gdn_chunk_vs_recurrent(uint32_t trials) {
+    section("P7 qw4_gdn_chunk ~ qw4_gdn_recurrent (state <= 1e-6, chunk-split bitwise)");
+    static const uint32_t kBounds[] = {64, 128, 192};
+    static const uint32_t kMisc[]   = {63, 65, 127, 129, 191};
+    for (uint32_t t = 0; t < trials; ++t) {
+        const uint32_t tokens = (t < 3u) ? kBounds[t] : ((t & 1u) == 0u ? g_rng.pick(kBounds) : g_rng.pick(kMisc));
+        const uint32_t hk     = (t == 0u) ? 4u : 2u;
+        const uint32_t hv     = hk * 2u;
+        const uint32_t width  = 2u * hk * QW4_GDN_DK + hv * QW4_GDN_DV;
+        const uint32_t qstr   = width + 4u * g_rng.below(2u);
+        const size_t   sfloats = size_t(hv) * QW4_GDN_DK * QW4_GDN_DV;
+
+        const Buf qkv_d  = upload(rand_bf16(size_t(tokens) * qstr, -0.8f, 0.8f));
+        const Buf beta_d = upload(rand_f32(size_t(tokens) * hv, 0.05f, 0.95f));
+        const Buf g_d    = upload(rand_f32(size_t(tokens) * hv, -0.8f, -0.02f));
+        const Buf sin_d  = upload(rand_f32(sfloats, -0.25f, 0.25f));
+        const Buf work_d = make_buf(gdn_chunk_work_bytes(tokens, hv));
+        const Buf so_chk = make_buf(sfloats * 4u);
+        const Buf so_rec = make_buf(sfloats * 4u);
+        const Buf o_chk  = make_buf(uint64_t(tokens) * hv * QW4_GDN_DV * 2u);
+        const Buf o_rec  = make_buf(uint64_t(tokens) * hv * QW4_GDN_DV * 2u);
+
+        GdnChunkArgs ca{};
+        ca.qkv        = qkv_d.view();
+        ca.beta       = beta_d.view();
+        ca.g          = g_d.view();
+        ca.work       = work_d.view();
+        ca.state_in   = sin_d.view();
+        ca.state_out  = so_chk.view();
+        ca.out        = o_chk.view();
+        ca.tokens     = tokens;
+        ca.hv         = hv;
+        ca.hk         = hk;
+        ca.qkv_stride = qstr;
+
+        GdnRecurrentArgs ra{};
+        ra.qkv        = qkv_d.view();
+        ra.beta       = beta_d.view();
+        ra.g          = g_d.view();
+        ra.state_in   = sin_d.view();
+        ra.state_out  = so_rec.view();
+        ra.out        = o_rec.view();
+        ra.rows       = tokens;
+        ra.hv         = hv;
+        ra.hk         = hk;
+        ra.qkv_stride = qstr;
+        ra.write_out  = true;
+
+        const std::string nm = fmt("P7[%u] tokens=%u hk=%u hv=%u qstr=%u", t, tokens, hk, hv, qstr);
+        if (!ref_ok(run_frame([&](CudaStream& s) { return K().gdn_recurrent(s, ra); }), nm)) {
+            continue;
+        }
+        if (!ref_ok(run_frame([&](CudaStream& s) { return K().gdn_chunk(s, ca); }), nm)) {
+            continue;
+        }
+
+        double max_state_err = 0.0;
+        for (size_t i = 0; i < sfloats; ++i) {
+            max_state_err = std::max(max_state_err, std::fabs(double(so_chk.as<float>()[i]) - so_rec.as<float>()[i]));
+        }
+        check(max_state_err <= 1e-6 && guards_ok(so_chk) && guards_ok(o_chk) && guards_ok(work_d),
+              "%s: state_out max_abs=%.3e (<= 1e-6), canaries intact", nm.c_str(), max_state_err);
+        tol_bf16(nm + " out", o_chk.as<uint16_t>(), o_rec.as<uint16_t>(), size_t(tokens) * hv * QW4_GDN_DV);
+
+        // Chunk-split exactness (resuming at a 64-token boundary is bitwise identical to a cold run).
+        if (tokens > QW4_GDN_CHUNK) {
+            const uint32_t t1    = QW4_GDN_CHUNK;
+            const uint32_t t2    = tokens - t1;
+            const Buf      s_mid = make_buf(sfloats * 4u);
+            const Buf      so_sp = make_buf(sfloats * 4u);
+            const Buf      o_sp  = make_buf(uint64_t(tokens) * hv * QW4_GDN_DV * 2u);
+            const uint64_t qoff  = uint64_t(t1) * qstr * 2u;
+            const uint64_t goff  = uint64_t(t1) * hv * 4u;
+            const uint64_t ooff  = uint64_t(t1) * hv * QW4_GDN_DV * 2u;
+
+            GdnChunkArgs c1 = ca;
+            c1.tokens       = t1;
+            c1.state_out    = s_mid.view();
+            c1.out          = o_sp.at(0u, ooff);
+
+            GdnChunkArgs c2 = ca;
+            c2.qkv          = qkv_d.at(qoff, uint64_t(t2) * qstr * 2u);
+            c2.beta         = beta_d.at(goff, uint64_t(t2) * hv * 4u);
+            c2.g            = g_d.at(goff, uint64_t(t2) * hv * 4u);
+            c2.tokens       = t2;
+            c2.state_in     = s_mid.view();
+            c2.state_out    = so_sp.view();
+            c2.out          = o_sp.at(ooff, uint64_t(t2) * hv * QW4_GDN_DV * 2u);
+
+            if (ref_ok(run_frame([&](CudaStream& s) {
+                    const Status st = K().gdn_chunk(s, c1);
+                    return st.ok() ? K().gdn_chunk(s, c2) : st;
+                }), nm + " split")) {
+                const bool s_same = same(so_chk, so_sp, sfloats * 4u);
+                const bool o_same = same(o_chk, o_sp, uint64_t(tokens) * hv * QW4_GDN_DV * 2u);
+                check(s_same && o_same, "%s: 64+%u chunk-split bitwise == cold run (state=%d out=%d)", nm.c_str(), t2,
+                      int(s_same), int(o_same));
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -870,6 +1109,8 @@ int main(int argc, char** argv) {
                 prop_moe(6);
                 prop_attn(10);
                 prop_not_taken(6);
+                prop_moe_combine(12);
+                prop_gdn_chunk_vs_recurrent(8);
                 pf::release_resources();
                 code = g_failures != 0 ? 1 : 0;
             }
