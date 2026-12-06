@@ -1133,6 +1133,112 @@ void prop_rollback_perm(uint32_t trials) {
     }
 }
 
+// =================================================================================================================
+// P5: vectorized NVFP4 GEMV (K in {256, 512, 2048}, x 16B aligned, x_stride % 8 == 0): FP64 oracle + R=1..8 parity
+// =================================================================================================================
+void prop_gemv_vec_k(uint32_t trials) {
+    section("P5 nvfp4_gemv_exact vectorized K in {256, 512, 2048}: FP64 oracle + R=1..8 bitwise parity");
+    begin_property(5);
+    static const uint32_t kKs[] = {256u, 512u, 2048u};
+    static const uint32_t kNs[] = {1u, 4u, 7u, 16u, 64u, 128u, 256u};
+    for (uint32_t t = 0; t < trials; ++t) {
+        const uint32_t k       = (t < 3u) ? kKs[t] : g_rng.pick(kKs);
+        const uint32_t n       = (t < 3u) ? kNs[(t * 2u + 1u) % 7u] : g_rng.pick(kNs);
+        const uint32_t rows    = g_rng.range(1u, 8u);
+        const uint32_t xs      = k + 8u * g_rng.below(3u); // multiple of 8 => 16B-aligned rows
+        const bool     f32     = (t >= 3u) && (g_rng.below(4u) == 0u);
+        const bool     hc_fuse = !f32 && ((t < 3u) || (g_rng.below(2u) == 0u));
+        const bool     strided = hc_fuse && (g_rng.below(2u) == 0u);
+        const uint32_t hc_rs   = strided ? (kHc * n + 8u * g_rng.range(1u, 3u)) : 0u;
+        const uint32_t inj_s   = strided ? (kHc + 2u * g_rng.range(1u, 4u)) : 0u;
+        const uint32_t eff_hcs = (hc_rs == 0u) ? (kHc * n) : hc_rs;
+        const uint32_t eff_ijs = (inj_s == 0u) ? kHc : inj_s;
+        const uint32_t yb      = f32 ? 4u : 2u;
+
+        std::vector<float> wo(size_t(n) * k);
+        const float        amp = 1.0f / std::sqrt(float(k));
+        for (auto& v : wo) {
+            v = g_rng.unif(-amp, amp);
+        }
+        const QProj                 q   = quantize(wo, 1, n, k);
+        Buf                         wd  = upload(q.data);
+        Buf                         wa  = upload(q.aux);
+        const std::vector<uint16_t> xh  = rand_bf16(size_t(rows) * xs, -1.0f, 1.0f);
+        const std::vector<uint16_t> hc0 = hc_fuse ? rand_bf16(size_t(rows) * eff_hcs, -2.0f, 2.0f) : std::vector<uint16_t>{};
+        const std::vector<uint16_t> inj = hc_fuse ? rand_bf16(size_t(rows) * eff_ijs, 0.0f, 2.0f) : std::vector<uint16_t>{};
+        Buf                         xb  = upload(xh);
+        Buf                         y   = make_buf(uint64_t(rows) * n * yb);
+        Buf                         hcx = hc_fuse ? upload(hc0) : Buf{};
+        Buf                         ijb = hc_fuse ? upload(inj) : Buf{};
+
+        nv::Nvfp4GemvArgs g{};
+        const Status      bs = NvW::bind_projection(wd.view(), wa.view(), 1, n, k, &g.w, &g.s_block, &g.s_tensor);
+        g.x                  = xb.view();
+        g.y                  = y.view();
+        g.rows               = rows;
+        g.n                  = n;
+        g.k                  = k;
+        g.x_stride           = xs;
+        g.out_f32            = f32;
+        if (hc_fuse) {
+            g.hc_x          = hcx.view();
+            g.hc_inj        = ijb.view();
+            g.hc_fuse       = true;
+            g.hc_count      = kHc;
+            g.hc_row_stride = hc_rs;
+            g.inj_stride    = inj_s;
+        }
+        const std::string nm = fmt("P5[%u] rows=%u n=%u k=%u xs=%u %s hc=%d strided=%d", t, rows, n, k, xs,
+                                   f32 ? "F32" : "BF16", int(hc_fuse), int(strided));
+        const Status      gs = bs.ok() ? run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_exact(s, g); }) : bs;
+        if (!check(gs.ok(), "%s: launch (%s)", nm.c_str(), gs.message.c_str())) {
+            continue;
+        }
+        std::vector<double> ref(size_t(rows) * n, 0.0);
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t j = 0; j < n; ++j) {
+                for (uint32_t kk = 0; kk < k; ++kk) {
+                    ref[size_t(r) * n + j] += q.w64(0, j, kk) * double(bf2f(xh[size_t(r) * xs + kk]));
+                }
+            }
+        }
+        tol(nm,
+            measure(ref.size(),
+                    [&](size_t i) { return f32 ? double(y.as<float>()[i]) : double(bf2f(y.as<uint16_t>()[i])); },
+                    [&](size_t i) { return ref[i]; }),
+            2e-2, -1.0);
+        check(guards_ok(y) && (!hc_fuse || guards_ok(hcx)), "%s: canaries intact", nm.c_str());
+
+        if (hc_fuse && !strided) {
+            check(hc_write_matches(hc0, y, ijb, hcx, rows, n), "%s: hc_write matches", nm.c_str());
+        }
+
+        // G0 R=1..8 bitwise parity vs 1-row calls (for both hc_fuse=false and hc_fuse=true).
+        Buf  y1  = make_buf(uint64_t(rows) * n * yb);
+        Buf  hc1 = hc_fuse ? upload(hc0) : Buf{};
+        bool ok1 = true;
+        for (uint32_t r = 0; r < rows; ++r) {
+            nv::Nvfp4GemvArgs g1 = g;
+            g1.x                 = xb.at(uint64_t(r) * xs * 2u, uint64_t(k) * 2u);
+            g1.y                 = y1.at(uint64_t(r) * n * yb, uint64_t(n) * yb);
+            g1.rows              = 1u;
+            g1.x_stride          = 0u;
+            g1.y_stride          = 0u;
+            if (hc_fuse) {
+                g1.hc_x          = hc1.at(uint64_t(r) * eff_hcs * 2u, uint64_t(kHc) * n * 2u);
+                g1.hc_inj        = ijb.at(uint64_t(r) * eff_ijs * 2u, uint64_t(kHc) * 2u);
+                g1.hc_row_stride = 0u;
+                g1.inj_stride    = 0u;
+            }
+            ok1 = ok1 && run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_exact(s, g1); }).ok();
+        }
+        const bool y_eq  = same(y1, y, uint64_t(rows) * n * yb);
+        const bool hc_eq = !hc_fuse || same(hc1, hcx, uint64_t(rows) * eff_hcs * 2u);
+        check(ok1 && y_eq && hc_eq && guards_ok(y1) && (!hc_fuse || guards_ok(hc1)),
+              "%s: R-row vs 1-row bitwise parity (y=%d hc_x=%d)", nm.c_str(), int(y_eq), int(hc_eq));
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1207,6 +1313,7 @@ int main(int argc, char** argv) {
             } else {
                 prop_rows_exact(2u * g_trials);
                 prop_fp64_oracle(g_trials);
+                prop_gemv_vec_k(std::max<uint32_t>(g_trials, 6u));
                 prop_mma(2u * g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();

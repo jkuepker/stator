@@ -415,6 +415,102 @@ __global__ void qw4_attn_decode_ctrl(const uint16_t* q, const uint16_t* gate, co
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// qw4_attn_decode_ctrl_vec256. Grid (H, rows) x 512 (16 warps/block).
+// Used when head_dim == 256 and q / k_pool / v_pool are 16B aligned: each lane owns 8 contiguous dims [lane*8..+7]
+// and loads q, k_pool, v_pool via uint4 (512 B coalesced per warp). G0 R=1..8 rows-exact preserved.
+// ---------------------------------------------------------------------------------------------------------------
+__global__ void qw4_attn_decode_ctrl_vec256(const uint16_t* q, const uint16_t* gate, const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table_arg, const int32_t* sel, const uint32_t* sel_count, uint16_t* out, const Qw4StepCtrl* ctrl, Qw4AttnParams p) {
+    __shared__ float tg_m[16];
+    __shared__ float tg_l[16];
+    __shared__ float tg_o[16][QW4_ATTN_MAX_HEAD_DIM];
+
+    const uint32_t r = blockIdx.y;
+    if (r >= ctrl->rows) {
+        return; // block-uniform, before any barrier
+    }
+    p.rows   = ctrl->rows;
+    p.pos0   = ctrl->pos0;
+    p.sparse = ctrl->sparse;
+    const int32_t* page_table = (ctrl->page_table != nullptr) ? ctrl->page_table : page_table_arg;
+
+    const uint32_t  tid  = threadIdx.x;
+    const uint32_t  sg   = tid >> 5;
+    const uint32_t  lane = tid & 31u;
+    const uint32_t  h    = blockIdx.x;
+    const uint32_t  t    = p.pos0 + r;
+    const uint32_t  kvh  = h / qw4_maxu(p.heads / p.hk, 1u);
+    const uint16_t* qr   = q + uint64_t(r) * p.q_row_stride + uint64_t(h) * p.q_head_stride;
+
+    float qf[8];
+    float o[8];
+    qw4_unpack8(__ldg(reinterpret_cast<const uint4*>(qr + lane * 8u)), qf);
+#pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        o[e] = 0.0f;
+    }
+    const float       sl2 = __fmul_rn(p.scale, kQw4cLog2e);
+    const Qw4cVisible vis = qw4c_visible(p, sel, sel_count, r, t);
+
+    float m = -qw4_inf();
+    float l = 0.0f;
+    for (uint32_t i = sg; i < vis.nvis; i += 16u) { // warp-uniform
+        const uint32_t pos = qw4c_visible_pos(vis, i);
+        const uint64_t a   = qw4c_kv_addr(page_table, pos, p.page_tokens, p.hk, kvh, 256u);
+        const uint4    kv  = __ldg(reinterpret_cast<const uint4*>(k_pool + a + lane * 8u));
+        const uint4    vv  = __ldg(reinterpret_cast<const uint4*>(v_pool + a + lane * 8u));
+        float kf[8];
+        float vf[8];
+        qw4_unpack8(kv, kf);
+        qw4_unpack8(vv, vf);
+        float acc = 0.0f;
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            acc = fmaf(qf[e], kf[e], acc);
+        }
+        const float s2   = __fmul_rn(qw4_warp_sum(acc), sl2);
+        const float mn   = fmaxf(m, s2);
+        const float corr = exp2f(__fsub_rn(m, mn));
+        const float pe   = exp2f(__fsub_rn(s2, mn));
+        l = fmaf(l, corr, pe);
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            o[e] = fmaf(pe, vf[e], __fmul_rn(o[e], corr));
+        }
+        m = mn;
+    }
+    if (lane == 0u) {
+        tg_m[sg] = m;
+        tg_l[sg] = l;
+    }
+#pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        tg_o[sg][lane * 8u + e] = o[e];
+    }
+    __syncthreads();
+
+    if (tid < 256u) {
+        const uint32_t d = tid;
+        float M = tg_m[0];
+#pragma unroll
+        for (uint32_t s = 1u; s < 16u; ++s) {
+            M = fmaxf(M, tg_m[s]);
+        }
+        float L = 0.0f;
+        float O = 0.0f;
+#pragma unroll
+        for (uint32_t s = 0u; s < 16u; ++s) {
+            const float f = (tg_m[s] == -qw4_inf()) ? 0.0f : exp2f(__fsub_rn(tg_m[s], M));
+            L = fmaf(tg_l[s], f, L);
+            O = fmaf(tg_o[s][d], f, O);
+        }
+        const float ov = qw4_rA(O / L);
+        const float gv =
+            qw4_rA(qw4_sigmoid(qw4_bf2f(gate[uint64_t(r) * p.g_row_stride + uint64_t(h) * p.g_head_stride + d])));
+        out[uint64_t(r) * p.o_row_stride + uint64_t(h) * p.o_head_stride + d] = qw4_f2bf(__fmul_rn(ov, gv));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // qw4_ple_ids_ctrl. Grid ceil(rows / 64) x 64. History context from ctrl (host-written ctx0 / ctx1, or derived from
 // token_history[pos0 - 2 .. pos0 - 1] with EOS before the sequence start when kQw4CtrlFlagPleFromHistory is set).
 // ---------------------------------------------------------------------------------------------------------------
@@ -702,10 +798,19 @@ Status qw4_attn_decode_ctrl(CudaStream& s, const Qw4StepCtrl* ctrl, const AttnAr
     p.o_head_stride = ohs;
     p.sel_stride    = a.sel_stride;
     p.scale         = a.scale > 0.0f ? a.scale : 1.0f / std::sqrt(static_cast<float>(a.head_dim));
-    detail::qw4_attn_decode_ctrl<<<dim3(a.heads, a.rows), dim3(256), 0, raw_of(s)>>>(
-        a.q.dev_ptr<const uint16_t>(), a.gate.dev_ptr<const uint16_t>(), a.k_pool.dev_ptr<const uint16_t>(),
-        a.v_pool.dev_ptr<const uint16_t>(), a.page_table.valid() ? a.page_table.dev_ptr<const int32_t>() : nullptr,
-        a.sel.dev_ptr<const int32_t>(), a.sel_count.dev_ptr<const uint32_t>(), a.out.dev_ptr<uint16_t>(), ctrl, p);
+    const bool vec256 = (a.head_dim == 256u) && ((a.q.dev_addr & 15u) == 0u) && ((qrs & 7u) == 0u) &&
+                        ((qhs & 7u) == 0u) && ((a.k_pool.dev_addr & 15u) == 0u) && ((a.v_pool.dev_addr & 15u) == 0u);
+    if (vec256) {
+        detail::qw4_attn_decode_ctrl_vec256<<<dim3(a.heads, a.rows), dim3(512), 0, raw_of(s)>>>(
+            a.q.dev_ptr<const uint16_t>(), a.gate.dev_ptr<const uint16_t>(), a.k_pool.dev_ptr<const uint16_t>(),
+            a.v_pool.dev_ptr<const uint16_t>(), a.page_table.valid() ? a.page_table.dev_ptr<const int32_t>() : nullptr,
+            a.sel.dev_ptr<const int32_t>(), a.sel_count.dev_ptr<const uint32_t>(), a.out.dev_ptr<uint16_t>(), ctrl, p);
+    } else {
+        detail::qw4_attn_decode_ctrl<<<dim3(a.heads, a.rows), dim3(256), 0, raw_of(s)>>>(
+            a.q.dev_ptr<const uint16_t>(), a.gate.dev_ptr<const uint16_t>(), a.k_pool.dev_ptr<const uint16_t>(),
+            a.v_pool.dev_ptr<const uint16_t>(), a.page_table.valid() ? a.page_table.dev_ptr<const int32_t>() : nullptr,
+            a.sel.dev_ptr<const int32_t>(), a.sel_count.dev_ptr<const uint32_t>(), a.out.dev_ptr<uint16_t>(), ctrl, p);
+    }
     const cudaError_t e = cudaGetLastError();
     return e == cudaSuccess ? Status::Ok() : cuda_fail(e, "qw4_attn_decode_ctrl");
 }

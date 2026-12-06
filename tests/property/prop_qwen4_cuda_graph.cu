@@ -637,6 +637,262 @@ bool prop_head_screen_overflow(CudaDevice& dev, const stator::prop::Config& cfg)
     return stator::prop::check<OvIn>("HeadScreen top-1 exact under pass1 overflow (tiny w x huge x)", cfg, gen, prop, show);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Property 5: head_dim = 256 vectorized uint4 + 16-warp qw4_attn_decode_ctrl (dense + sparse QSA, FP64 oracle +
+// R = 1..8 rows-exact bitwise parity, 0 recapture across replays).
+// ---------------------------------------------------------------------------------------------------------------------
+struct Vec256In {
+    uint32_t heads      = 16;
+    uint32_t hk         = 2;
+    uint32_t budget_idx = 0;
+    uint32_t budget     = 8;
+    uint32_t pos0       = 0;
+    uint32_t R          = 1;
+    bool     sparse     = false;
+    uint64_t seed       = 0;
+};
+
+bool prop_attn_vec256(CudaDevice& dev, const stator::prop::Config& cfg) {
+    constexpr uint32_t kVecHd = 256u;
+    constexpr uint32_t kVecPT = 64u;
+    constexpr uint32_t kMaxT  = 1024u;
+    constexpr uint32_t kPages = kMaxT / kVecPT;
+    constexpr uint32_t kMaxH  = 16u;
+    constexpr uint32_t kMaxHk = 2u;
+    constexpr uint32_t kMaxB  = 512u;
+
+    std::unique_ptr<CudaStream> sp;
+    if (!CudaStream::create(dev, &sp).ok()) return false;
+    CudaStream&          s = *sp;
+    Qwen4CudaGraphRunner runner;
+    if (!runner.init(dev).ok()) return false;
+
+    const uint64_t kv_elems = uint64_t(kPages) * kVecPT * kMaxHk * kVecHd;
+    Buf            q        = alloc(dev, uint64_t(kMaxR) * kMaxH * kVecHd * 2u);
+    Buf            gate     = alloc(dev, uint64_t(kMaxR) * kMaxH * kVecHd * 2u);
+    Buf            kpool    = alloc(dev, kv_elems * 2u);
+    Buf            vpool    = alloc(dev, kv_elems * 2u);
+    Buf            pt       = alloc(dev, uint64_t(kPages) * 4u);
+    Buf            sel      = alloc(dev, uint64_t(kMaxR) * kMaxB * 4u);
+    Buf            selc     = alloc(dev, uint64_t(kMaxR) * 4u);
+    Buf            outR     = alloc(dev, uint64_t(kMaxR) * kMaxH * kVecHd * 2u);
+    Buf            out1     = alloc(dev, uint64_t(kMaxR) * kMaxH * kVecHd * 2u);
+    Buf            ctrl_buf = alloc(dev, sizeof(Qw4StepCtrl));
+
+    std::set<uint32_t> distinct_keys;
+    uint32_t           total_trials = 0;
+
+    auto gen = [](stator::prop::Rng& rr) {
+        Vec256In in;
+        Rng      g(rr.next_u64());
+        static const uint32_t kHeads[]  = {4u, 8u, 16u};
+        static const uint32_t kHks[]    = {1u, 2u};
+        static const uint32_t kBudget[] = {8u, 64u, 512u};
+        in.heads                        = kHeads[g.below(3)];
+        in.hk                           = kHks[g.below(2)];
+        in.budget_idx                   = g.below(3);
+        in.budget                       = kBudget[in.budget_idx];
+        in.R                            = 1u + g.below(8);
+        in.sparse                       = g.below(2) != 0u;
+        const uint32_t max_pos          = kMaxT - in.R;
+        if (in.sparse && g.below(3) != 0u) {
+            const uint32_t thr = std::min(max_pos, in.budget * 4u + 16u);
+            in.pos0            = thr + g.below(max_pos - thr + 1u);
+        } else {
+            in.pos0 = g.below(max_pos + 1u);
+        }
+        in.seed = rr.next_u64();
+        return in;
+    };
+
+    auto prop = [&](const Vec256In& in, std::string* why) {
+        Rng rng(in.seed);
+        fill_bf16(q.as<uint16_t>(), uint64_t(in.R) * in.heads * kVecHd, rng, 0.8f);
+        fill_bf16(gate.as<uint16_t>(), uint64_t(in.R) * in.heads * kVecHd, rng, 2.0f);
+        const size_t used_kv = size_t(kPages) * kVecPT * in.hk * kVecHd;
+        fill_bf16(kpool.as<uint16_t>(), used_kv, rng, 0.5f);
+        fill_bf16(vpool.as<uint16_t>(), used_kv, rng, 0.8f);
+
+        std::vector<int32_t> perm(kPages);
+        for (uint32_t i = 0; i < kPages; ++i) perm[i] = static_cast<int32_t>(i);
+        for (uint32_t i = kPages; i > 1; --i) std::swap(perm[i - 1], perm[rng.below(i)]);
+        std::memcpy(pt.host(), perm.data(), perm.size() * 4u);
+
+        int32_t*  selp  = sel.as<int32_t>();
+        uint32_t* selcp = selc.as<uint32_t>();
+        for (uint32_t r = 0; r < in.R; ++r) {
+            const uint32_t t  = in.pos0 + r;
+            const uint32_t cg = (t + 1u) / QW4_QSA_RATIO;
+            const uint32_t ns = std::min(cg, in.budget);
+            selcp[r]          = ns;
+            std::vector<int32_t> grps(cg);
+            for (uint32_t g = 0; g < cg; ++g) grps[g] = static_cast<int32_t>(g);
+            for (uint32_t g = cg; g > 1; --g) std::swap(grps[g - 1], grps[rng.below(g)]);
+            std::sort(grps.begin(), grps.begin() + ns);
+            for (uint32_t i = 0; i < ns; ++i) selp[size_t(r) * in.budget + i] = grps[i];
+        }
+        std::memset(outR.host(), 0, static_cast<size_t>(outR.bytes));
+        std::memset(out1.host(), 0, static_cast<size_t>(out1.bytes));
+
+        auto make_args = [&](uint32_t r0, uint32_t rows, const BufferView& outv) {
+            AttnArgs a{};
+            const uint64_t row_elems = uint64_t(in.heads) * kVecHd;
+            a.q             = q.view(uint64_t(r0) * row_elems * 2u, uint64_t(rows) * row_elems * 2u);
+            a.gate          = gate.view(uint64_t(r0) * row_elems * 2u, uint64_t(rows) * row_elems * 2u);
+            a.k_pool        = kpool.view();
+            a.v_pool        = vpool.view();
+            a.page_table    = pt.view();
+            a.sel           = sel.view(uint64_t(r0) * in.budget * 4u, uint64_t(rows) * in.budget * 4u);
+            a.sel_count     = selc.view(uint64_t(r0) * 4u, uint64_t(rows) * 4u);
+            a.out           = outv;
+            a.rows          = rows;
+            a.pos0          = 0u;
+            a.heads         = in.heads;
+            a.hk            = in.hk;
+            a.head_dim      = kVecHd;
+            a.page_tokens   = kVecPT;
+            a.q_row_stride  = static_cast<uint32_t>(row_elems);
+            a.q_head_stride = kVecHd;
+            a.g_row_stride  = static_cast<uint32_t>(row_elems);
+            a.g_head_stride = kVecHd;
+            a.o_row_stride  = static_cast<uint32_t>(row_elems);
+            a.o_head_stride = kVecHd;
+            a.sel_stride    = in.budget;
+            return a;
+        };
+
+        Qw4StepCtrl ctrl = qw4_make_step_ctrl(in.pos0, in.R, in.budget);
+        ctrl.sparse      = in.sparse ? 1u : 0u;
+        ctrl.page_table  = reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(pt.cb.dev_addr));
+        ctrl.page_tokens = kVecPT;
+        ctrl.max_pages   = kPages;
+        // Encode capture-invariant geometry (R, heads, hk, budget_idx); sparse toggles via ctrl->sparse without recapture.
+        const uint16_t geom_tag = static_cast<uint16_t>((in.heads << 4) | (in.hk << 2) | in.budget_idx);
+        const GraphKey gkey     = Qwen4CudaGraphRunner::make_decode_key(static_cast<uint16_t>(in.R), geom_tag, 0u, 0u);
+        distinct_keys.insert((uint32_t(in.R) << 16) | geom_tag);
+        Status st = runner.run_step(s, gkey, ctrl, [&]() {
+            return qw4_attn_decode_ctrl(s, runner.device_ctrl(), make_args(0u, in.R, outR.view()));
+        });
+        if (st.ok()) st = s.synchronize();
+        if (!st.ok()) {
+            *why = "graph step failed: " + st.message;
+            return false;
+        }
+        ++total_trials;
+
+        // 1-row calls for G0 R=1..8 rows-exact parity (bypassing graph cache to test every row directly).
+        const auto* d_ctrl1 = reinterpret_cast<const Qw4StepCtrl*>(static_cast<uintptr_t>(ctrl_buf.cb.dev_addr));
+        for (uint32_t r = 0; r < in.R; ++r) {
+            Qw4StepCtrl c1 = ctrl;
+            c1.pos0        = in.pos0 + r;
+            c1.rows        = 1u;
+            std::memcpy(ctrl_buf.host(), &c1, sizeof(c1));
+            const uint64_t row_bytes = uint64_t(in.heads) * kVecHd * 2u;
+            st = qw4_attn_decode_ctrl(s, d_ctrl1, make_args(r, 1u, out1.view(uint64_t(r) * row_bytes, row_bytes)));
+            if (st.ok()) st = s.synchronize();
+            if (!st.ok()) {
+                *why = "1-row ctrl failed: " + st.message;
+                return false;
+            }
+        }
+        const size_t out_bytes = size_t(in.R) * in.heads * kVecHd * 2u;
+        if (std::memcmp(outR.host(), out1.host(), out_bytes) != 0) {
+            *why = "R-row vs 1-row bitwise mismatch in head_dim=256 qw4_attn_decode_ctrl";
+            return false;
+        }
+
+        // Independent FP64 attention oracle.
+        const uint16_t* qp   = q.as<const uint16_t>();
+        const uint16_t* gp   = gate.as<const uint16_t>();
+        const uint16_t* kp   = kpool.as<const uint16_t>();
+        const uint16_t* vp   = vpool.as<const uint16_t>();
+        const uint16_t* gotp = outR.as<const uint16_t>();
+        const double    sc   = 1.0 / std::sqrt(double(kVecHd));
+        double          max_abs = 0.0, num = 0.0, den = 0.0;
+        const uint32_t  gqa = in.heads / in.hk;
+        for (uint32_t r = 0; r < in.R; ++r) {
+            const uint32_t t   = in.pos0 + r;
+            const uint32_t cg  = (t + 1u) / QW4_QSA_RATIO;
+            const uint32_t ns  = in.sparse ? selcp[r] : 0u;
+            const uint32_t n4  = ns * QW4_QSA_RATIO;
+            const uint32_t t0  = cg * QW4_QSA_RATIO;
+            const uint32_t nvs = in.sparse ? (n4 + (t + 1u - t0)) : (t + 1u);
+            for (uint32_t h = 0; h < in.heads; ++h) {
+                const uint32_t kvh = h / gqa;
+                std::vector<double> scores(nvs);
+                double              mx = -1e300;
+                for (uint32_t i = 0; i < nvs; ++i) {
+                    const uint32_t pos = in.sparse
+                                             ? ((i < n4) ? (uint32_t(selp[size_t(r) * in.budget + i / 4u]) * 4u + (i % 4u))
+                                                         : (t0 + (i - n4)))
+                                             : i;
+                    const uint64_t pg  = uint64_t(uint32_t(perm[pos / kVecPT]));
+                    const uint64_t sl  = uint64_t(pos % kVecPT);
+                    const uint64_t ka  = ((pg * kVecPT + sl) * in.hk + kvh) * kVecHd;
+                    double         dot = 0.0;
+                    for (uint32_t d = 0; d < kVecHd; ++d) {
+                        const uint64_t qi = (uint64_t(r) * in.heads + h) * kVecHd + d;
+                        dot += double(bf2f(qp[qi])) * double(bf2f(kp[ka + d]));
+                    }
+                    scores[i] = dot * sc;
+                    mx        = std::max(mx, scores[i]);
+                }
+                double sum_e = 0.0;
+                std::vector<double> probs(nvs);
+                for (uint32_t i = 0; i < nvs; ++i) {
+                    probs[i] = std::exp(scores[i] - mx);
+                    sum_e += probs[i];
+                }
+                for (uint32_t d = 0; d < kVecHd; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t i = 0; i < nvs; ++i) {
+                        const uint32_t pos = in.sparse
+                                                 ? ((i < n4) ? (uint32_t(selp[size_t(r) * in.budget + i / 4u]) * 4u + (i % 4u))
+                                                             : (t0 + (i - n4)))
+                                                 : i;
+                        const uint64_t pg = uint64_t(uint32_t(perm[pos / kVecPT]));
+                        const uint64_t sl = uint64_t(pos % kVecPT);
+                        const uint64_t va = ((pg * kVecPT + sl) * in.hk + kvh) * kVecHd;
+                        acc += (probs[i] / sum_e) * double(bf2f(vp[va + d]));
+                    }
+                    const uint64_t oi  = (uint64_t(r) * in.heads + h) * kVecHd + d;
+                    const double   gv  = 1.0 / (1.0 + std::exp(-double(bf2f(gp[oi]))));
+                    const double   ref = acc * gv;
+                    const double   got = double(bf2f(gotp[oi]));
+                    max_abs            = std::max(max_abs, std::fabs(got - ref));
+                    num += (got - ref) * (got - ref);
+                    den += ref * ref;
+                }
+            }
+        }
+        const double rel_l2 = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+        if (max_abs > 1.5e-2 || rel_l2 > 6e-3) {
+            *why = "head_dim=256 FP64 mismatch: max_abs=" + std::to_string(max_abs) +
+                   " rel_l2=" + std::to_string(rel_l2);
+            return false;
+        }
+        return true;
+    };
+
+    auto show = [](const Vec256In& in) {
+        return "H=" + std::to_string(in.heads) + " Hk=" + std::to_string(in.hk) +
+               " budget=" + std::to_string(in.budget) + " sparse=" + std::to_string(int(in.sparse)) +
+               " pos0=" + std::to_string(in.pos0) + " R=" + std::to_string(in.R) +
+               " seed=" + stator::prop::hex64(in.seed);
+    };
+
+    stator::prop::Config c5 = cfg;
+    c5.trials               = std::min<uint32_t>(std::max<uint32_t>(cfg.trials / 2u, 16u), 64u);
+    const bool ok           = stator::prop::check<Vec256In>(
+        "head_dim=256 qw4_attn_decode_ctrl (16-warp uint4, dense+sparse QSA, R=1..8 parity)", c5, gen, prop, show);
+    const bool caps_ok = (runner.graph_captures() == distinct_keys.size()) &&
+                         (runner.graph_captures() + runner.graph_replays() == total_trials);
+    std::printf("[prop] head_dim=256 attn_decode_ctrl: %u trials, %llu captures (%zu distinct keys), %llu replays -> %s\n",
+                total_trials, static_cast<unsigned long long>(runner.graph_captures()), distinct_keys.size(),
+                static_cast<unsigned long long>(runner.graph_replays()), caps_ok ? "0 recapture" : "RECAPTURE DETECTED");
+    return ok && caps_ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -662,6 +918,7 @@ int main(int argc, char** argv) {
     ok = prop_head_screen(*dev, cfg) && ok;
     ok = prop_head_screen_overflow(*dev, cfg) && ok;
     ok = prop_ple_history(*dev, cfg) && ok;
+    ok = prop_attn_vec256(*dev, cfg) && ok;
     std::printf("\n%s\n", ok ? "ALL PROPERTIES PASS" : "PROPERTY FAILURES");
     return ok ? 0 : 1;
 }

@@ -14,19 +14,43 @@
 // Optional fused HcWrite epilogue (`hc_fuse = 1`, contract §3.5): X_s <- rA(X_s + rA(y * inj_s)) for all
 // streams, sharing `qw4_hc_write_elem` with the unfused `qw4_hc_write` (fused == unfused bitwise).
 //
-// Grid: ceil(N / 8) blocks of 256 threads (8 warps, one output feature each). x / W rows are read as uint4
-// (8 BF16); the dispatcher guarantees 16-byte alignment (K % 8 == 0, x_stride % 8 == 0, 16 B base addresses).
+// Grid:
+//   * p.n <= 512 && p.k >= 1024 (`qw4_bf16_gemv_smalln`): p.n blocks of 256 threads (8 warps cooperate per output
+//     feature n; warp sums reduced in ascending w = 0..7 order for G0 R=1..8 rows-exact parity).
+//   * otherwise (`qw4_bf16_gemv`): ceil(N / 4) blocks of 128 threads (4 warps, one output feature each, 2-way K unroll).
+// x / W rows are read as uint4 (8 BF16) via __ldg; the dispatcher guarantees 16-byte alignment (K % 8 == 0,
+// x_stride % 8 == 0, 16 B base addresses).
 
 #include "qw4_common.cuh"
 
 namespace stator::qwen4::detail {
 
-__global__ void qw4_bf16_gemv(const uint16_t* x, const uint16_t* w, void* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4GemvParams p) {
+__device__ __forceinline__ void qw4_bf16_gemv_store(uint32_t n, uint32_t r, float s, void* y, uint16_t* hc_x,
+                                                    const uint16_t* hc_inj, const Qw4GemvParams& p) {
+    if (p.out_f32 != 0u) {
+        reinterpret_cast<float*>(y)[uint64_t(r) * p.y_stride + n] = s;
+    } else {
+        const uint16_t yb = qw4_f2bf(s);
+        reinterpret_cast<uint16_t*>(y)[uint64_t(r) * p.y_stride + n] = yb;
+        if (p.hc_fuse != 0u) {
+            const float yv = qw4_bf2f(yb);
+            for (uint32_t st = 0u; st < p.hc_count; ++st) {
+                const uint64_t xi  = uint64_t(r) * p.hc_row_stride + uint64_t(st) * p.n + n;
+                const float    inj = qw4_bf2f(hc_inj[uint64_t(r) * p.inj_stride + st]);
+                hc_x[xi] = qw4_hc_write_elem(hc_x[xi], yv, inj);
+            }
+        }
+    }
+}
+
+__global__ void qw4_bf16_gemv_smalln(const uint16_t* x, const uint16_t* w, void* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4GemvParams p) {
+    __shared__ float ws[8][QW4_MAX_ROWS];
+
     const uint32_t sg   = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t n    = blockIdx.x * 8u + sg;
+    const uint32_t n    = blockIdx.x;
     if (n >= p.n) {
-        return; // warp-uniform (n depends only on the warp index)
+        return; // block-uniform
     }
     const uint32_t R  = qw4_minu(p.rows, QW4_MAX_ROWS);
     const uint32_t kv = p.k >> 3;
@@ -38,15 +62,15 @@ __global__ void qw4_bf16_gemv(const uint16_t* x, const uint16_t* w, void* y, uin
         acc[r] = 0.0f;
     }
 
-    for (uint32_t c = lane; c < kv; c += 32u) {
+    for (uint32_t c = sg * 32u + lane; c < kv; c += 256u) {
         float wf[8];
-        qw4_unpack8(w4[c], wf);
+        qw4_unpack8(__ldg(&w4[c]), wf);
 #pragma unroll
         for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
             if (r < R) {
                 const uint4* x4 = reinterpret_cast<const uint4*>(x + uint64_t(r) * uint64_t(p.x_stride));
                 float xf[8];
-                qw4_unpack8(x4[c], xf);
+                qw4_unpack8(__ldg(&x4[c]), xf);
                 float a = acc[r];
 #pragma unroll
                 for (uint32_t j = 0u; j < 8u; ++j) {
@@ -62,28 +86,112 @@ __global__ void qw4_bf16_gemv(const uint16_t* x, const uint16_t* w, void* y, uin
         if (r < R) { // warp-uniform
             const float s = qw4_warp_sum(acc[r]);
             if (lane == 0u) {
-                if (p.out_f32 != 0u) {
-                    reinterpret_cast<float*>(y)[uint64_t(r) * p.y_stride + n] = s;
-                } else {
-                    const uint16_t yb = qw4_f2bf(s);
-                    reinterpret_cast<uint16_t*>(y)[uint64_t(r) * p.y_stride + n] = yb;
-                    if (p.hc_fuse != 0u) {
-                        const float yv = qw4_bf2f(yb);
-                        for (uint32_t st = 0u; st < p.hc_count; ++st) {
-                            const uint64_t xi  = uint64_t(r) * p.hc_row_stride + uint64_t(st) * p.n + n;
-                            const float    inj = qw4_bf2f(hc_inj[uint64_t(r) * p.inj_stride + st]);
-                            hc_x[xi] = qw4_hc_write_elem(hc_x[xi], yv, inj);
-                        }
-                    }
-                }
+                ws[sg][r] = s;
             }
+        }
+    }
+    __syncthreads();
+
+    if (sg == 0u && lane == 0u) {
+#pragma unroll 1
+        for (uint32_t r = 0u; r < R; ++r) {
+            float s = ws[0][r];
+#pragma unroll
+            for (uint32_t widx = 1u; widx < 8u; ++widx) {
+                s = __fadd_rn(s, ws[widx][r]);
+            }
+            qw4_bf16_gemv_store(n, r, s, y, hc_x, hc_inj, p);
+        }
+    }
+}
+
+__global__ void qw4_bf16_gemv(const uint16_t* x, const uint16_t* w, void* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4GemvParams p) {
+    const uint32_t sg   = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n    = blockIdx.x * 4u + sg;
+    if (n >= p.n) {
+        return; // warp-uniform (n depends only on the warp index)
+    }
+    const uint32_t R  = qw4_minu(p.rows, QW4_MAX_ROWS);
+    const uint32_t kv = p.k >> 3;
+    const uint4*   w4 = reinterpret_cast<const uint4*>(w) + uint64_t(n) * uint64_t(kv);
+
+    float acc[QW4_MAX_ROWS];
+#pragma unroll
+    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+        acc[r] = 0.0f;
+    }
+
+    uint32_t c = lane;
+    for (; c + 32u < kv; c += 64u) {
+        const uint4 wq0 = __ldg(&w4[c]);
+        const uint4 wq1 = __ldg(&w4[c + 32u]);
+#pragma unroll
+        for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+            if (r < R) {
+                const uint4* x4  = reinterpret_cast<const uint4*>(x + uint64_t(r) * uint64_t(p.x_stride));
+                const uint4  xq0 = __ldg(&x4[c]);
+                const uint4  xq1 = __ldg(&x4[c + 32u]);
+                float wf[8];
+                float xf[8];
+                float a = acc[r];
+                qw4_unpack8(wq0, wf);
+                qw4_unpack8(xq0, xf);
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    a = fmaf(wf[j], xf[j], a);
+                }
+                qw4_unpack8(wq1, wf);
+                qw4_unpack8(xq1, xf);
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    a = fmaf(wf[j], xf[j], a);
+                }
+                acc[r] = a;
+            }
+        }
+    }
+    if (c < kv) {
+        float wf[8];
+        qw4_unpack8(__ldg(&w4[c]), wf);
+#pragma unroll
+        for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+            if (r < R) {
+                const uint4* x4 = reinterpret_cast<const uint4*>(x + uint64_t(r) * uint64_t(p.x_stride));
+                float xf[8];
+                qw4_unpack8(__ldg(&x4[c]), xf);
+                float a = acc[r];
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    a = fmaf(wf[j], xf[j], a);
+                }
+                acc[r] = a;
+            }
+        }
+    }
+
+    float sums[QW4_MAX_ROWS];
+#pragma unroll
+    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+        if (r < R) { // warp-uniform
+            sums[r] = qw4_warp_sum(acc[r]);
+        }
+    }
+    if (lane == 0u) {
+#pragma unroll 1
+        for (uint32_t r = 0u; r < R; ++r) {
+            qw4_bf16_gemv_store(n, r, sums[r], y, hc_x, hc_inj, p);
         }
     }
 }
 
 cudaError_t launch_bf16_gemv(cudaStream_t s, const Qw4GemvParams& p, const uint16_t* x, const uint16_t* w, void* y,
                              uint16_t* hc_x, const uint16_t* hc_inj) {
-    qw4_bf16_gemv<<<dim3(qw4_ceil_div(p.n, 8u)), dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
+    if (p.n <= 512u && p.k >= 1024u) {
+        qw4_bf16_gemv_smalln<<<dim3(p.n), dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
+    } else {
+        qw4_bf16_gemv<<<dim3(qw4_ceil_div(p.n, 4u)), dim3(128), 0, s>>>(x, w, y, hc_x, hc_inj, p);
+    }
     return cudaGetLastError();
 }
 

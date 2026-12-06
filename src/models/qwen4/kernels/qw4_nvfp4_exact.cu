@@ -33,12 +33,63 @@ using Qw4NvxGemvP  = ::stator::qwen4::nvfp4::detail::Qw4Nvfp4GemvParams;
 using Qw4NvxExpert = ::stator::qwen4::nvfp4::detail::Qw4Nvfp4ExpertParams;
 
 // E2M1 code (0..15) -> exact FP32: magnitude {0, 0.5, 1, 1.5, 2, 3, 4, 6}, bit 3 = sign; code 8 ("-0") -> +0.
+__constant__ float kQw4E2m1Lut[16] = {
+    0.f,  0.5f,  1.f,  1.5f,  2.f,  3.f,  4.f,  6.f,
+    0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f,
+};
+
 // m >= 2: value = (1 + (m & 1) / 2) * 2^((m >> 1) - 1), built from bits (no table, no local memory).
 __device__ __forceinline__ float qw4n_e2m1_to_f32(uint32_t c) {
     const uint32_t m    = c & 7u;
     const uint32_t mag  = (m < 2u) ? (m == 1u ? 0x3F000000u : 0u) : (((126u + (m >> 1)) << 23) | ((m & 1u) << 22));
     const uint32_t sign = (m != 0u) ? ((c & 8u) << 28) : 0u;
     return __uint_as_float(mag | sign);
+}
+
+__device__ __forceinline__ bool qw4n_can_vec(const uint8_t* wrow, const uint16_t* x, uint32_t x_stride, uint32_t K) {
+    return ((K & 255u) == 0u) && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) && ((x_stride & 7u) == 0u) &&
+           ((reinterpret_cast<uintptr_t>(wrow) & 3u) == 0u);
+}
+
+// Fast coalesced path when K % 256 == 0, x is 16B aligned with x_stride % 8 == 0, and wrow is 4B aligned:
+// each step kb covers 256 columns (32 lanes x 8 cols): 1 uint32_t packed E2M1 (128 B/warp), 1 E4M3 scale byte
+// (lane >> 1), and 1 uint4 BF16 activation load via __ldg (128 B/warp). Fixed ascending kb + 0..7 + qw4_warp_sum.
+__device__ __forceinline__ void qw4n_dot_rows_vec(const uint8_t* wrow, const uint8_t* sbrow, const uint16_t* x,
+                                                  const uint64_t* xoff, uint32_t K, uint32_t mask, uint32_t lane,
+                                                  float* acc) {
+    const uint32_t  nkb = K >> 8;
+    const uint32_t  gl  = lane >> 1;
+    const uint32_t* w4  = reinterpret_cast<const uint32_t*>(wrow);
+    for (uint32_t kb = 0u; kb < nkb; ++kb) {
+        const uint32_t wpack = __ldg(&w4[uint64_t(kb) * 32u + lane]);
+        const float    sb    = qw4_e4m3_to_f32(__ldg(&sbrow[uint64_t(kb) * 16u + gl]));
+        float wf[8];
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            wf[j] = __fmul_rn(kQw4E2m1Lut[(wpack >> (4u * j)) & 0xFu], sb); // exact
+        }
+#pragma unroll
+        for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+            if ((mask >> r) & 1u) { // warp-uniform
+                const uint4* x4 = reinterpret_cast<const uint4*>(x + xoff[r] + uint64_t(kb) * 256u);
+                const uint4  xq = __ldg(&x4[lane]);
+                float xf[8];
+                qw4_unpack8(xq, xf);
+                float a = acc[r];
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    a = fmaf(wf[j], xf[j], a);
+                }
+                acc[r] = a;
+            }
+        }
+    }
+#pragma unroll
+    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+        if ((mask >> r) & 1u) { // warp-uniform: all 32 lanes join the butterfly
+            acc[r] = qw4_warp_sum(acc[r]);
+        }
+    }
 }
 
 // One warp: NVFP4 dot products of weight row `wrow` (K / 2 packed bytes, block scales `sbrow`) against up to 8 BF16
@@ -93,12 +144,12 @@ __device__ __forceinline__ uint32_t qw4n_rows_for_expert(const int32_t* ids, uin
 
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_nvfp4_gemv: y[r, n] = rA(s_t * W[n, :] . x[r, :]) (or FP32), optional fused HcWrite.
-// Grid: ceil(N / 8) x 256 threads (one warp per output feature), rows <= 8 per launch.
+// Grid: ceil(N / 4) x 128 threads (4 warps/block, one warp per output feature), rows <= 8 per launch.
 // ---------------------------------------------------------------------------------------------------------------
 __global__ void qw4_nvfp4_gemv(const uint16_t* x, const uint8_t* w, const uint8_t* sbk, const float* st, void* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4NvxGemvP p) {
     const uint32_t sg   = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t n    = blockIdx.x * 8u + sg;
+    const uint32_t n    = blockIdx.x * 4u + sg;
     if (n >= p.n) {
         return; // warp-uniform
     }
@@ -110,8 +161,14 @@ __global__ void qw4_nvfp4_gemv(const uint16_t* x, const uint8_t* w, const uint8_
         xoff[r] = uint64_t(r) * p.x_stride;
         acc[r]  = 0.0f;
     }
-    const uint32_t mask = (1u << R) - 1u;
-    qw4n_dot_rows(w + uint64_t(n) * (p.k >> 1), sbk + uint64_t(n) * (p.k >> 4), x, xoff, p.k, mask, lane, acc);
+    const uint32_t mask  = (1u << R) - 1u;
+    const uint8_t* wrow  = w + uint64_t(n) * (p.k >> 1);
+    const uint8_t* sbrow = sbk + uint64_t(n) * (p.k >> 4);
+    if (qw4n_can_vec(wrow, x, p.x_stride, p.k)) {
+        qw4n_dot_rows_vec(wrow, sbrow, x, xoff, p.k, mask, lane, acc);
+    } else {
+        qw4n_dot_rows(wrow, sbrow, x, xoff, p.k, mask, lane, acc);
+    }
     const float ts = (p.has_tensor_ptr != 0u) ? st[0] : p.tensor_scale;
     if (lane == 0u) {
 #pragma unroll 1
@@ -137,7 +194,7 @@ __global__ void qw4_nvfp4_gemv(const uint16_t* x, const uint8_t* w, const uint8_
 
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_nvfp4_moe_gate_up: h[r, s, n] = rA(rA(silu(g)) * u) for every row r selecting union expert e.
-// Grid: (ceil(I / 8), R * k) x 256 threads; blocks beyond union_count exit.
+// Grid: (ceil(I / 4), R * k) x 128 threads; blocks beyond union_count exit.
 // ---------------------------------------------------------------------------------------------------------------
 __global__ void qw4_nvfp4_moe_gate_up(const uint16_t* x, const int32_t* ids, const int32_t* union_ids, const uint32_t* union_count, Qw4NvxPtrs w, uint16_t* h, Qw4NvxExpert p) {
     if (blockIdx.y >= union_count[0]) {
@@ -146,7 +203,7 @@ __global__ void qw4_nvfp4_moe_gate_up(const uint16_t* x, const int32_t* ids, con
     const int32_t  e    = union_ids[blockIdx.y];
     const uint32_t sg   = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t n    = blockIdx.x * 8u + sg;
+    const uint32_t n    = blockIdx.x * 4u + sg;
     if (e < 0 || uint32_t(e) >= p.n_experts || n >= p.d_ff) {
         return; // warp-uniform
     }
@@ -164,11 +221,21 @@ __global__ void qw4_nvfp4_moe_gate_up(const uint16_t* x, const int32_t* ids, con
         ag[r]   = 0.0f;
         au[r]   = 0.0f;
     }
-    const uint64_t row = uint64_t(e) * p.d_ff + n;
-    qw4n_dot_rows(w.w_gate + row * (p.d_model >> 1), w.sb_gate + row * (p.d_model >> 4), x, xoff, p.d_model, mask,
-                  lane, ag);
-    qw4n_dot_rows(w.w_up + row * (p.d_model >> 1), w.sb_up + row * (p.d_model >> 4), x, xoff, p.d_model, mask, lane,
-                  au);
+    const uint64_t row      = uint64_t(e) * p.d_ff + n;
+    const uint8_t* wgate_r  = w.w_gate + row * (p.d_model >> 1);
+    const uint8_t* sbgate_r = w.sb_gate + row * (p.d_model >> 4);
+    const uint8_t* wup_r    = w.w_up + row * (p.d_model >> 1);
+    const uint8_t* sbup_r   = w.sb_up + row * (p.d_model >> 4);
+    if (qw4n_can_vec(wgate_r, x, p.x_stride, p.d_model)) {
+        qw4n_dot_rows_vec(wgate_r, sbgate_r, x, xoff, p.d_model, mask, lane, ag);
+    } else {
+        qw4n_dot_rows(wgate_r, sbgate_r, x, xoff, p.d_model, mask, lane, ag);
+    }
+    if (qw4n_can_vec(wup_r, x, p.x_stride, p.d_model)) {
+        qw4n_dot_rows_vec(wup_r, sbup_r, x, xoff, p.d_model, mask, lane, au);
+    } else {
+        qw4n_dot_rows(wup_r, sbup_r, x, xoff, p.d_model, mask, lane, au);
+    }
     if (lane == 0u) {
         const float stg = w.st_gate[e];
         const float stu = w.st_up[e];
@@ -186,7 +253,7 @@ __global__ void qw4_nvfp4_moe_gate_up(const uint16_t* x, const int32_t* ids, con
 
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_nvfp4_moe_down: y[r, s, n] = rA(rA(s_d * Wd_e . h[r, s]) * w[r, s]) for every row r selecting e.
-// Grid: (ceil(D / 8), R * k) x 256 threads.
+// Grid: (ceil(D / 4), R * k) x 128 threads.
 // ---------------------------------------------------------------------------------------------------------------
 __global__ void qw4_nvfp4_moe_down(const uint16_t* hsrc, const int32_t* ids, const uint16_t* wts, const int32_t* union_ids, const uint32_t* union_count, Qw4NvxPtrs w, uint16_t* y, Qw4NvxExpert p) {
     if (blockIdx.y >= union_count[0]) {
@@ -195,7 +262,7 @@ __global__ void qw4_nvfp4_moe_down(const uint16_t* hsrc, const int32_t* ids, con
     const int32_t  e    = union_ids[blockIdx.y];
     const uint32_t sg   = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t n    = blockIdx.x * 8u + sg;
+    const uint32_t n    = blockIdx.x * 4u + sg;
     if (e < 0 || uint32_t(e) >= p.n_experts || n >= p.d_model) {
         return; // warp-uniform
     }
@@ -211,9 +278,14 @@ __global__ void qw4_nvfp4_moe_down(const uint16_t* hsrc, const int32_t* ids, con
         xoff[r] = (uint64_t(r) * K + slot[r]) * p.d_ff;
         acc[r]  = 0.0f;
     }
-    const uint64_t row = uint64_t(e) * p.d_model + n;
-    qw4n_dot_rows(w.w_down + row * (p.d_ff >> 1), w.sb_down + row * (p.d_ff >> 4), hsrc, xoff, p.d_ff, mask, lane,
-                  acc);
+    const uint64_t row      = uint64_t(e) * p.d_model + n;
+    const uint8_t* wdown_r  = w.w_down + row * (p.d_ff >> 1);
+    const uint8_t* sbdown_r = w.sb_down + row * (p.d_ff >> 4);
+    if (qw4n_can_vec(wdown_r, hsrc, p.d_ff, p.d_ff)) {
+        qw4n_dot_rows_vec(wdown_r, sbdown_r, hsrc, xoff, p.d_ff, mask, lane, acc);
+    } else {
+        qw4n_dot_rows(wdown_r, sbdown_r, hsrc, xoff, p.d_ff, mask, lane, acc);
+    }
     if (lane == 0u) {
         const float sdn = w.st_down[e];
 #pragma unroll
@@ -255,7 +327,7 @@ Status last_launch(const char* what) {
 Status launch_nvfp4_gemv(void* stream, const Qw4Nvfp4GemvParams& p, const uint16_t* x, const uint8_t* w,
                          const uint8_t* s_block, const float* s_tensor, void* y, uint16_t* hc_x,
                          const uint16_t* hc_inj) {
-    q4::qw4_nvfp4_gemv<<<dim3(q4::qw4_ceil_div(p.n, 8u)), dim3(256), 0, as_stream(stream)>>>(x, w, s_block, s_tensor, y,
+    q4::qw4_nvfp4_gemv<<<dim3(q4::qw4_ceil_div(p.n, 4u)), dim3(128), 0, as_stream(stream)>>>(x, w, s_block, s_tensor, y,
                                                                                            hc_x, hc_inj, p);
     return last_launch("qw4_nvfp4_gemv");
 }
@@ -263,7 +335,7 @@ Status launch_nvfp4_gemv(void* stream, const Qw4Nvfp4GemvParams& p, const uint16
 Status launch_nvfp4_moe_gate_up(void* stream, const Qw4Nvfp4ExpertParams& p, uint32_t grid_y, const uint16_t* x,
                                 const int32_t* ids, const int32_t* union_ids, const uint32_t* union_count,
                                 const Nvfp4ExpertPtrs& w, uint16_t* h) {
-    q4::qw4_nvfp4_moe_gate_up<<<dim3(q4::qw4_ceil_div(p.d_ff, 8u), grid_y), dim3(256), 0, as_stream(stream)>>>(
+    q4::qw4_nvfp4_moe_gate_up<<<dim3(q4::qw4_ceil_div(p.d_ff, 4u), grid_y), dim3(128), 0, as_stream(stream)>>>(
         x, ids, union_ids, union_count, w, h, p);
     return last_launch("qw4_nvfp4_moe_gate_up");
 }
@@ -271,7 +343,7 @@ Status launch_nvfp4_moe_gate_up(void* stream, const Qw4Nvfp4ExpertParams& p, uin
 Status launch_nvfp4_moe_down(void* stream, const Qw4Nvfp4ExpertParams& p, uint32_t grid_y, const uint16_t* h,
                              const int32_t* ids, const uint16_t* weights, const int32_t* union_ids,
                              const uint32_t* union_count, const Nvfp4ExpertPtrs& w, uint16_t* y) {
-    q4::qw4_nvfp4_moe_down<<<dim3(q4::qw4_ceil_div(p.d_model, 8u), grid_y), dim3(256), 0, as_stream(stream)>>>(
+    q4::qw4_nvfp4_moe_down<<<dim3(q4::qw4_ceil_div(p.d_model, 4u), grid_y), dim3(128), 0, as_stream(stream)>>>(
         h, ids, weights, union_ids, union_count, w, y, p);
     return last_launch("qw4_nvfp4_moe_down");
 }
