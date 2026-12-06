@@ -1,0 +1,210 @@
+#pragma once
+
+// src/models/qwen4/kernels/qw4_graph_ctrl.cuh — Phase 2 (v0.2.0) CUDA-Graph control block, `_ctrl` kernel launchers
+// and FP8 HeadScreen declarations for Qwen4.
+//
+// Safe to include from pure C++20 translation units (no <cuda_runtime.h>; device helpers are guarded by
+// `__CUDACC__`) and from `.cu` files.
+//
+// Device-indirection pattern (AGENTS.md §3.4): every host-varying per-step argument (pos0, rows, sparse flag,
+// page-table pointer, token / ping-pong pointers, PLE context) lives in ONE device-resident `Qw4StepCtrl`, refreshed
+// by a single tiny async H2D copy before `cudaGraphLaunch`. The `_ctrl` launchers below read those fields ON THE
+// DEVICE, so a captured graph is never re-captured as the context grows or the QSA regime toggles. Launch
+// dimensions depend ONLY on capture constants (rows, heads, head_dim, score_stride, ...), never on pos0 / sparse;
+// blocks / threads beyond the live extent return early (block-uniform, before any barrier).
+//
+// Bit-exactness: every `_ctrl` kernel is the eager kernel body of qw4_qsa_attn_exact.cu / qw4_norm_hc_exact.cu /
+// qw4_ple_exact.cu with its per-step parameters loaded from the ctrl block, so outputs are bitwise identical.
+
+#include "qwen4_kernels.hpp"
+
+#include "stator/cuda_ctx.hpp"
+#include "stator/types.hpp"
+
+#include <cstdint>
+#include <cstdlib>
+#include <type_traits>
+
+namespace stator::qwen4 {
+
+// ---------------------------------------------------------------------------------------------------------------
+// Qw4StepCtrl
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kQw4CtrlFlagPleFromHistory = 1u; // derive PLE ctx0/ctx1 from token_history[pos0 - 2 .. pos0 - 1]
+
+struct alignas(64) Qw4StepCtrl {
+    uint32_t pos0;        // absolute position of row 0 (row r sits at pos0 + r)
+    uint32_t rows;        // R = 1..8 active rows in this step
+    uint32_t sparse;      // 1: sparse QSA regime ((pos0 + rows) / 4 > budget_groups), 0: dense causal
+    uint32_t accepted;    // rows committed to the QSA tail ring (decode: == rows)
+    uint32_t step_idx;    // monotonically increasing step counter (diagnostics)
+    uint32_t flags;       // kQw4CtrlFlag*
+    uint32_t page_tokens; // informational (kernels use the capture-time geometry)
+    uint32_t max_pages;   // informational (page-table capacity)
+    int32_t  ple_ctx0;    // history token h[pos0 - 2] (EOS before the sequence start)
+    int32_t  ple_ctx1;    // history token h[pos0 - 1]
+    uint32_t reserved0;
+    uint32_t reserved1;
+    const int32_t* page_table;    // device page table (null => fall back to the launcher argument)
+    const int32_t* token_ids;     // device token ids of this step's rows (null => launcher argument)
+    const int32_t* token_history; // device token history (used when kQw4CtrlFlagPleFromHistory is set)
+    int32_t*       out_token_ids; // device output token ids
+    void*          ping_buf;      // ping-pong buffers (selected per step by the host; kernels may use either)
+    void*          pong_buf;
+    uint64_t       ping_pong_offset;
+    uint64_t       reserved2;
+};
+
+static_assert(std::is_trivially_copyable_v<Qw4StepCtrl>, "Qw4StepCtrl must be trivially copyable");
+static_assert(std::is_standard_layout_v<Qw4StepCtrl>, "Qw4StepCtrl must be standard layout");
+static_assert(alignof(Qw4StepCtrl) == 64, "Qw4StepCtrl is cache-line aligned");
+static_assert(sizeof(Qw4StepCtrl) == 128, "Qw4StepCtrl layout");
+
+// The QSA regime is a per-step property: sparse iff the LAST row sees more than `budget_groups` complete groups.
+inline bool qw4_step_is_sparse(uint32_t pos0, uint32_t rows, uint32_t budget_groups = kQsaBudgetGroups) noexcept {
+    return ((pos0 + rows) / QW4_QSA_RATIO) > budget_groups;
+}
+
+inline Qw4StepCtrl qw4_make_step_ctrl(uint32_t pos0, uint32_t rows, uint32_t budget_groups = kQsaBudgetGroups) noexcept {
+    Qw4StepCtrl c{};
+    c.pos0     = pos0;
+    c.rows     = rows;
+    c.sparse   = qw4_step_is_sparse(pos0, rows, budget_groups) ? 1u : 0u;
+    c.accepted = rows;
+    return c;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// `_ctrl` launchers (defined in qw4_decode_graph.cu). `ctrl` is a DEVICE pointer to a Qw4StepCtrl. The eager *Args
+// structs are reused; their pos0 / sparse / accepted members are ignored (read from ctrl on the device), and
+// `rows` is the capture-time row count (must equal ctrl->rows at launch time).
+// ---------------------------------------------------------------------------------------------------------------
+Status qw4_rope64_ctrl(CudaStream& s, const Qw4StepCtrl* ctrl, const RopeArgs& a);
+Status qw4_kv_append_ctrl(CudaStream& s, const Qw4StepCtrl* ctrl, const KvAppendArgs& a);
+Status qw4_qsa_compress_ctrl(CudaStream& s, const Qw4StepCtrl* ctrl, const QsaCompressArgs& a);
+Status qw4_qsa_tail_commit_ctrl(CudaStream& s, const Qw4StepCtrl* ctrl, const QsaTailCommitArgs& a);
+// a.score_stride MUST be set (capture-time column capacity >= any cg).
+Status qw4_qsa_score_ctrl(CudaStream& s, const Qw4StepCtrl* ctrl, const QsaScoreArgs& a);
+Status qw4_qsa_topk_ctrl(CudaStream& s, const Qw4StepCtrl* ctrl, const QsaTopkArgs& a);
+Status qw4_attn_decode_ctrl(CudaStream& s, const Qw4StepCtrl* ctrl, const AttnArgs& a);
+Status qw4_ple_ids_ctrl(CudaStream& s, const Qw4StepCtrl* ctrl, const PleIdsArgs& a);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Environment toggles (read on EVERY call; never cached, so tests can setenv / unsetenv)
+// ---------------------------------------------------------------------------------------------------------------
+inline bool qw4_env_flag_set(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+inline bool head_screen_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V02_HEAD_SCREEN"); }
+
+// ---------------------------------------------------------------------------------------------------------------
+// FP8 HeadScreen: exact greedy top-1 over lm_head [V, D] BF16 with an FP8 e4m3 screening pass.
+//
+// Guarantee (zero false negatives): with W_hat = scale[v] * e4m3(code), E = W - W_hat and x the hidden state,
+//   |exact_fp32(v) - approx(v)| <= coeff[v] * ||x||_2,
+//   coeff[v] = 1.002 ||E_v||_2 (1 + g) + 2.002 g ||W_v||_2,  g = 1.01 (D + 4) 2^-24 (+ fp32 summation error),
+// (Cauchy-Schwarz for the quantisation term, standard gamma_n bounds for both FP32 dot products). T is the exact
+// FP32 logit of the approximate argmax row (an achievable logit), so every row whose upper bound is below T is
+// provably not the argmax. Candidates (<= 64) are re-evaluated with the SAME reduction order as the eager
+// qw4_bf16_gemv (out_f32); more than 64 candidates (or a non-finite threshold, or STATOR_NO_V02_HEAD_SCREEN) takes
+// the full exact BF16 -> FP32 argmax fallback on the GPU. No host branch / sync anywhere: graph capturable.
+// Ties resolve to the lowest token id.
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kMaxHeadScreenCandidates = 64;
+inline constexpr uint32_t kHeadScreenMaxDim        = 8192;
+
+struct alignas(16) Qw4HeadScreenWork {
+    unsigned long long approx_best_key; // packed (order_key(approx), ~row) running max
+    unsigned long long best_key;        // packed (order_key(exact logit), ~row) running max
+    uint32_t num_cand;                  // TRUE candidate count (may exceed kMaxHeadScreenCandidates)
+    uint32_t force_fallback;            // 1: skip screening, run the full exact argmax
+    float    x_l2;                      // upper bound of ||x||_2
+    float    threshold;                 // T = exact FP32 logit of the approximate argmax row
+    int32_t  out_token;
+    float    out_logit;
+    uint32_t used_fallback;             // 1 when the full exact argmax produced the result
+    uint32_t approx_row;
+    uint32_t cand_ids[kMaxHeadScreenCandidates];
+};
+static_assert(std::is_trivially_copyable_v<Qw4HeadScreenWork>, "Qw4HeadScreenWork must be trivially copyable");
+static_assert(std::is_standard_layout_v<Qw4HeadScreenWork>, "Qw4HeadScreenWork must be standard layout");
+
+struct HeadScreenState {
+    uint32_t   vocab = 0;
+    uint32_t   dim   = 0;
+    CudaBuffer w_fp8;     // u8  [V, D]
+    CudaBuffer row_scale; // f32 [V]
+    CudaBuffer row_coeff; // f32 [V]  error-bound coefficient
+    CudaBuffer approx;    // f32 [V]  scratch
+    CudaBuffer work;      // Qw4HeadScreenWork (device)
+    bool valid() const noexcept { return vocab != 0 && dim != 0 && w_fp8.valid() && work.valid(); }
+};
+
+// Offline startup quantisation of lm_head (BF16 [V, D], 16-byte aligned, D % 16 == 0, D <= kHeadScreenMaxDim).
+// Synchronises `s` before returning.
+Status head_screen_build(CudaDevice& dev, CudaStream& s, const BufferView& lm_head, uint32_t vocab, uint32_t dim,
+                         HeadScreenState* out);
+
+// Enqueue the full greedy pipeline for ONE row: x BF16 [D] -> out_token I32 [1] (+ optional out_logit F32 [1]).
+// With STATOR_NO_V02_HEAD_SCREEN set at record time only the exact fallback is recorded.
+Status qw4_head_screen_candidates(CudaStream& s, const HeadScreenState& st, const BufferView& lm_head,
+                                  const BufferView& x, const BufferView& out_token,
+                                  const BufferView& out_logit = BufferView{});
+
+// Backward-compatible alias (same pipeline).
+inline Status head_screen_greedy(CudaStream& s, const HeadScreenState& st, const BufferView& lm_head,
+                                 const BufferView& x, const BufferView& out_token,
+                                 const BufferView& out_logit = BufferView{}) {
+    return qw4_head_screen_candidates(s, st, lm_head, x, out_token, out_logit);
+}
+
+// Copies the device work block to the host and synchronises (tests / diagnostics only).
+Status head_screen_read_work(CudaStream& s, const HeadScreenState& st, Qw4HeadScreenWork* out);
+
+namespace detail {
+// Strict-IEEE exact stages (compiled in qw4_decode_graph.cu; the screening stages live in qw4_head_screen.cu).
+Status head_exact_best_launch(void* raw_stream, const uint16_t* lm_head, const uint16_t* x, Qw4HeadScreenWork* work,
+                              uint32_t dim);
+Status head_exact_verify_launch(void* raw_stream, const uint16_t* lm_head, const uint16_t* x,
+                                Qw4HeadScreenWork* work, uint32_t vocab, uint32_t dim);
+} // namespace detail
+
+} // namespace stator::qwen4
+
+// ---------------------------------------------------------------------------------------------------------------
+// Device helpers shared by the two head-screen translation units (integer only: identical under any math flags).
+// ---------------------------------------------------------------------------------------------------------------
+#if defined(__CUDACC__)
+namespace stator::qwen4::detail {
+
+// Monotone FP32 -> u32 key (larger float => larger key). NaN maps to the -inf key; -0 maps to +0.
+__device__ __forceinline__ uint32_t qw4_hs_order_key(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        u = 0xFF800000u;
+    } else if ((u & 0x7FFFFFFFu) == 0u) {
+        u = 0u;
+    }
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+
+__device__ __forceinline__ float qw4_hs_key_to_float(uint32_t key) {
+    const uint32_t u = (key & 0x80000000u) != 0u ? (key & 0x7FFFFFFFu) : ~key;
+    return __uint_as_float(u);
+}
+
+// (order key, ~row): atomicMax keeps the largest logit, ties to the LOWEST row.
+__device__ __forceinline__ unsigned long long qw4_hs_pack(float logit, uint32_t row) {
+    return (static_cast<unsigned long long>(qw4_hs_order_key(logit)) << 32) |
+           static_cast<unsigned long long>(0xFFFFFFFFu - row);
+}
+__device__ __forceinline__ uint32_t qw4_hs_unpack_row(unsigned long long k) {
+    return 0xFFFFFFFFu - static_cast<uint32_t>(k & 0xFFFFFFFFull);
+}
+__device__ __forceinline__ float qw4_hs_unpack_logit(unsigned long long k) {
+    return qw4_hs_key_to_float(static_cast<uint32_t>(k >> 32));
+}
+
+} // namespace stator::qwen4::detail
+#endif
