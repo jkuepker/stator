@@ -18,9 +18,12 @@
 //     qw4_nvfp4_moe_down. One warp per output feature; lane l covers columns 64 kb + 2 l, 64 kb + 2 l + 1 of every
 //     64-wide K step (one packed byte, block-16 scale byte kb * 4 + l / 8), fixed fmaf chain + fixed xor tree, so every
 //     row is bit-identical whatever R / mask (contract rounding points identical to qw4_fp8b128_moe_exact.cu).
-//   * qw4_nvfp4_mma.cu (fast-math TU, prefill / batched R >= 8): expert-grouped W4A16 GEMMs on warp-level
-//     `mma.sync.aligned.m16n8k16` BF16 (FP32 accumulate) with BK = 64 coalesced uint4 loads, adaptive BM = 16/32/64
-//     tiles, and SM121 hardware FP4/FP8 PTX dequant (portable scalar fallback on < sm_120).
+//   * qw4_nvfp4_mma.cu (fast-math TU, prefill / batched R >= 8): expert-grouped W4A16 GEMMs:
+//     - rows <= 32: grouped Warp-GEMV (`qw4_nvfp4_moe_grouped_gemv`, tile_m = 4, 256 threads / 8 warps/block,
+//       zero B SMEM staging, SMEM activation cache for K <= 2048). Rollback: STATOR_NO_V06_MOE_GROUPED_GEMV=1 -> bm16.
+//     - rows > 32: warp-level `mma.sync.aligned.m16n8k16` BF16 (FP32 accumulate) with BK = 64 coalesced uint4 loads,
+//       adaptive BM = 32 (32 < rows <= 1024, 256 threads) / BM = 64 (rows > 1024, 256 threads) tiles, and SM121
+//       hardware FP4/FP8 PTX dequant (portable scalar fallback on < sm_120).
 //     Activations stay BF16 (no activation quantisation). No sm_100a-only tensor-memory ops (sm_121a has none).
 //
 // Rollback flag: STATOR_NO_V03_NVFP4_MMA = 1 | true | TRUE | True | yes | YES | Yes | on | ON | On disables the MMA
@@ -50,23 +53,28 @@
 
 namespace stator::qwen4::nvfp4 {
 
-inline constexpr uint32_t    kNvfp4GroupSize = 16;                        // E2M1 elements per E4M3 block scale
-inline constexpr uint32_t    kNvfp4KAlign    = 64;                        // K (and N for the MMA) multiple
-inline constexpr uint32_t    kMmaMinRows     = 8;                         // MMA fast path only for rows >= 8
-inline constexpr const char* kMmaDisableEnv  = "STATOR_NO_V03_NVFP4_MMA"; // rollback flag
+inline constexpr uint32_t    kNvfp4GroupSize        = 16;                                // E2M1 elements per E4M3 block scale
+inline constexpr uint32_t    kNvfp4KAlign           = 64;                                // K (and N for the MMA) multiple
+inline constexpr uint32_t    kMmaMinRows            = 8;                                 // MMA fast path only for rows >= 8
+inline constexpr const char* kMmaDisableEnv         = "STATOR_NO_V03_NVFP4_MMA";         // rollback flag
+inline constexpr const char* kGroupedGemvDisableEnv = "STATOR_NO_V06_MOE_GROUPED_GEMV";    // grouped Warp-GEMV rollback
 
-// MMA grouped-GEMM tile geometry (qw4_nvfp4_moe_mma): adaptive BM (16/32/64) token-pairs x BN outputs, BK = 64.
+// MoE grouped-GEMM / Warp-GEMV tile geometry:
+//   rows <= 32:          tile_m = 4  (grouped Warp-GEMV; falls back to BM=16 when STATOR_NO_V06_MOE_GROUPED_GEMV=1)
+//   32 < rows <= 1024:   tile_m = 32 (256-thread MMA)
+//   rows > 1024:         tile_m = 64 (256-thread MMA)
 inline constexpr uint32_t kNvfp4MoeTileM       = 64;
+inline constexpr uint32_t kNvfp4MoeTileM4      = 4;
 inline constexpr uint32_t kNvfp4MoeTileM16     = 16;
 inline constexpr uint32_t kNvfp4MoeTileM32     = 32;
 inline constexpr uint32_t kNvfp4MoeTileN       = 64;
 inline constexpr uint32_t kNvfp4MoeTileK       = 64;
-inline constexpr uint32_t kNvfp4MoeBm16MaxRows = 64;
+inline constexpr uint32_t kNvfp4MoeBm4MaxRows  = 32;
 inline constexpr uint32_t kNvfp4MoeBm32MaxRows = 1024;
 
 inline constexpr uint32_t nvfp4_moe_tile_m(uint32_t rows) noexcept {
-    if (rows <= kNvfp4MoeBm16MaxRows) {
-        return kNvfp4MoeTileM16;
+    if (rows <= kNvfp4MoeBm4MaxRows) {
+        return kNvfp4MoeTileM4;
     }
     if (rows <= kNvfp4MoeBm32MaxRows) {
         return kNvfp4MoeTileM32;
@@ -79,6 +87,9 @@ bool env_value_disables(const char* v) noexcept;
 
 // MMA fast path enabled? Re-reads STATOR_NO_V03_NVFP4_MMA on every call (never cached).
 bool mma_enabled() noexcept;
+
+// Grouped Warp-GEMV (rows <= 32) enabled? Re-reads STATOR_NO_V06_MOE_GROUPED_GEMV on every call (never cached).
+bool grouped_gemv_enabled() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Weights
@@ -342,10 +353,10 @@ inline Nvfp4WsLayout nvfp4_ws_layout(uint32_t rows, uint32_t top_k, uint32_t n_e
     const uint64_t P  = uint64_t(rows) * top_k;
     const uint32_t bm = nvfp4_moe_tile_m(rows);
     uint64_t       mt = nvfp4_tile_bound(P, n_experts, bm);
-    if (rows > kNvfp4MoeBm16MaxRows) {
-        const uint64_t mt16 = nvfp4_tile_bound(uint64_t(kNvfp4MoeBm16MaxRows) * top_k, n_experts, kNvfp4MoeTileM16);
-        if (mt16 > mt) {
-            mt = mt16;
+    if (rows > kNvfp4MoeBm4MaxRows) {
+        const uint64_t mt4 = nvfp4_tile_bound(uint64_t(kNvfp4MoeBm4MaxRows) * top_k, n_experts, kNvfp4MoeTileM4);
+        if (mt4 > mt) {
+            mt = mt4;
         }
     }
     if (rows > kNvfp4MoeBm32MaxRows) {

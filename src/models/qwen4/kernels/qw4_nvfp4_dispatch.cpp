@@ -263,6 +263,10 @@ bool mma_enabled() noexcept {
     return !env_value_disables(std::getenv(kMmaDisableEnv)); // re-read on every call (tests toggle it at runtime)
 }
 
+bool grouped_gemv_enabled() noexcept {
+    return !env_value_disables(std::getenv(kGroupedGemvDisableEnv)); // re-read on every call
+}
+
 // =================================================================================================================
 // Weight binding
 // =================================================================================================================

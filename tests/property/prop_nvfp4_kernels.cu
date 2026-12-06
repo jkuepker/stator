@@ -20,8 +20,13 @@
 //   P5 vectorized NVFP4 GEMV (K in {256, 512, 2048}) vs FP64 oracle + G0 R=1..8 bitwise parity.
 //   P6 exhaustive 4,096-pair (e2m1, e4m3) device test proving SM121 hardware PTX dequant matches scalar
 //      qw4_e4m3_to_f32 * qw4nm_e2m1_to_f32 bit-for-bit (including -0, E4M3 subnormals, and NaN 0x7F/0xFF).
-//   P7 adaptive BM = 16 / 32 / 64 parity (nvfp4_moe_mma vs nvfp4_moe_exact_chunked across rows covering BM=16
-//      {8, 16, 32}, BM=32 {128, 256}, BM=64 {1025, 1088}) + ws monotonicity + 16B/2B weight alignment fallback.
+//   P7 adaptive tile_m = 4 / 32 / 64 parity (nvfp4_moe_mma vs nvfp4_moe_exact_chunked across rows covering
+//      grouped Warp-GEMV {8, 16, 32}, 256-thread BM=32 {33, 64, 128, 256, 1024}, BM=64 {1025, 1088}) + ws
+//      monotonicity across 32/1024 + 16B/2B weight alignment fallback.
+//   P8 grouped Warp-GEMV (`qw4_nvfp4_moe_grouped_gemv`) & 256-thread BM=32 deep property suite: rows in
+//      {8, 12, 16, 24, 32} (including 5..9-pair expert hotspots, invalid expert ids, K > 2048 __ldg fallback),
+//      STATOR_NO_V06_MOE_GROUPED_GEMV=1 -> bm16 fallback, 256-thread BM=32 across {33, 64, 128, 256, 1024}, and
+//      dense workspace monotonicity across 32/1024.
 //
 // Seed / trials: SplitMix64; `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED, `--trials <u32>` / `--trials=<u32>` /
 // STATOR_PROP_TRIALS. Each property reseeds from (seed, property id), so a failure replays with the printed command.
@@ -1322,37 +1327,39 @@ void prop_sm121_dequant_exhaustive() {
 }
 
 // =================================================================================================================
-// P7: adaptive BM = 16 / 32 / 64 parity + ws monotonicity + 16B/2B weight alignment fallback
+// P7: adaptive tile_m = 4 / 32 / 64 parity + ws monotonicity + 16B/2B weight alignment fallback
 // =================================================================================================================
 void prop_adaptive_bm(uint32_t trials) {
-    section("P7 adaptive BM = 16 / 32 / 64 parity vs nvfp4_moe_exact_chunked + alignment fallback");
+    section("P7 adaptive tile_m = 4 / 32 / 64 parity vs nvfp4_moe_exact_chunked + alignment fallback");
     begin_property(7);
 
-    // Monotonicity across BM tier boundaries (64 -> 65 and 1024 -> 1025).
+    // Monotonicity across tier boundaries (32 -> 33 and 1024 -> 1025).
     bool mono = true;
     for (uint32_t E : {1u, 8u, 256u, 1024u}) {
         for (uint32_t k : {1u, 4u, 8u, 16u}) {
             uint64_t prev = 0ull;
-            for (uint32_t r : {1u, 8u, 63u, 64u, 65u, 66u, 512u, 1024u, 1025u, 1026u, 2048u}) {
+            for (uint32_t r : {1u, 8u, 31u, 32u, 33u, 34u, 63u, 64u, 65u, 512u, 1024u, 1025u, 1026u, 2048u}) {
                 const uint64_t b = nv::nvfp4_group_ws_bytes(r, k, E);
                 mono             = mono && (b > 0ull) && ((b % 4ull) == 0ull) && (b >= prev);
                 prev             = b;
             }
         }
     }
-    check(mono && nv::nvfp4_moe_tile_m(8u) == 16u && nv::nvfp4_moe_tile_m(64u) == 16u &&
-              nv::nvfp4_moe_tile_m(65u) == 32u && nv::nvfp4_moe_tile_m(1024u) == 32u &&
+    check(mono && nv::nvfp4_moe_tile_m(8u) == 4u && nv::nvfp4_moe_tile_m(32u) == 4u &&
+              nv::nvfp4_moe_tile_m(33u) == 32u && nv::nvfp4_moe_tile_m(1024u) == 32u &&
               nv::nvfp4_moe_tile_m(1025u) == 64u,
-          "P7 adaptive BM tier selection (16/32/64) and workspace monotonicity across 64/1024");
+          "P7 adaptive tile_m tier selection (4/32/64) and workspace monotonicity across 32/1024");
 
-    // Parity across BM=16 (8, 16, 32), BM=32 (128, 256), and BM=64 (1025, 1088).
+    // Parity across grouped Warp-GEMV (8, 16, 32), BM=32 (33, 64, 128, 256), and BM=64 (1025, 1088).
     struct BmCase {
         uint32_t rows, bm, E, topk, D, I, Is;
     };
     static const BmCase kCases[] = {
-        {8u, 16u, 32u, 4u, 128u, 128u, 64u},
-        {16u, 16u, 64u, 8u, 128u, 192u, 128u},
-        {32u, 16u, 128u, 8u, 256u, 128u, 128u},
+        {8u, 4u, 32u, 4u, 128u, 128u, 64u},
+        {16u, 4u, 64u, 8u, 128u, 192u, 128u},
+        {32u, 4u, 128u, 8u, 256u, 128u, 128u},
+        {33u, 32u, 64u, 4u, 128u, 128u, 64u},
+        {64u, 32u, 64u, 8u, 128u, 192u, 64u},
         {128u, 32u, 64u, 4u, 128u, 128u, 64u},
         {256u, 32u, 32u, 4u, 128u, 128u, 64u},
         {1025u, 64u, 8u, 2u, 64u, 64u, 64u},
@@ -1438,6 +1445,288 @@ void prop_adaptive_bm(uint32_t trials) {
     }
 }
 
+// =================================================================================================================
+// P8: grouped Warp-GEMV (rows <= 32, hotspots 5..9, invalid experts, K > 2048, rollback) + 256-thread BM=32
+// =================================================================================================================
+void prop_grouped_gemv_and_bm32(uint32_t trials) {
+    section("P8 grouped Warp-GEMV (rows <= 32, hotspots, invalid ids, fallback) + 256-thread BM=32");
+    begin_property(8);
+
+    // P8a: Dense workspace monotonicity across 32/1024 boundaries.
+    bool mono = true;
+    for (uint32_t E : {1u, 8u, 256u, 1024u}) {
+        for (uint32_t k : {1u, 4u, 8u, 16u}) {
+            uint64_t prev = 0ull;
+            for (uint32_t r = 1u; r <= 40u; ++r) {
+                const uint64_t b = nv::nvfp4_group_ws_bytes(r, k, E);
+                mono             = mono && (b > 0ull) && ((b % 4ull) == 0ull) && (b >= prev);
+                prev             = b;
+            }
+            prev = nv::nvfp4_group_ws_bytes(1020u, k, E);
+            for (uint32_t r = 1021u; r <= 1030u; ++r) {
+                const uint64_t b = nv::nvfp4_group_ws_bytes(r, k, E);
+                mono             = mono && (b > 0ull) && ((b % 4ull) == 0ull) && (b >= prev);
+                prev             = b;
+            }
+        }
+    }
+    check(mono, "P8a nvfp4_group_ws_bytes dense monotonicity across 1..40 (32->33) and 1020..1030 (1024->1025)");
+
+    // P8b: Grouped Warp-GEMV full-layer parity across rows in {8, 12, 16, 24, 32} + K > 2048 __ldg path.
+    static const uint32_t kGemvRows[] = {8u, 12u, 16u, 24u, 32u};
+    for (uint32_t ri = 0u; ri < 5u; ++ri) {
+        const uint32_t R     = kGemvRows[ri];
+        const bool     big_k = (ri == 2u); // exercises use_smem == false (__ldg fallback for k_dim > 2048)
+        const uint32_t E     = big_k ? 8u : 32u;
+        const uint32_t topk  = big_k ? 4u : 8u;
+        const uint32_t D     = big_k ? 2112u : g_rng.pick(kDI);
+        const uint32_t I     = big_k ? 64u : g_rng.pick(kDI);
+        const uint32_t Is    = 64u;
+        const bool     hf    = (g_rng.below(2u) == 0u);
+        const bool     hc    = (g_rng.below(2u) == 0u);
+        const Router   mode  = (ri % 2u == 1u) ? Router::Zero : Router::Normal;
+        const QMoe     m     = make_qmoe(E, topk, D, I, Is, mode);
+        const std::string nm = fmt("P8b[%u] rows=%u E=%u k=%u D=%u I=%u router=%s", ri, R, E, topk, D, I,
+                                   router_name(mode));
+        Act act   = make_act(R, D);
+        Scr Sr    = make_scr(m, R), St = make_scr(m, R);
+        Buf o_ref = make_buf(uint64_t(R) * D * 2u), o_tc = make_buf(uint64_t(R) * D * 2u);
+        Buf h_ref = upload(act.hc0), h_tc = upload(act.hc0);
+        Buf ws    = make_buf(nv::nvfp4_group_ws_bytes(R, topk, E));
+        const Status es =
+            run_exact(layer_args(m, Sr, act.xb.view(), o_ref.view(), h_ref.view(), act.injb.view(), R, hc, hf), true);
+        if (!check(es.ok(), "%s: exact_chunked reference (%s)", nm.c_str(), es.message.c_str())) {
+            continue;
+        }
+        Status     e;
+        const bool took =
+            run_mma(layer_args(m, St, act.xb.view(), o_tc.view(), h_tc.view(), act.injb.view(), R, hc, hf), ws, &e);
+        if (!check(took && e.ok(), "%s: taken (%s)", nm.c_str(), e.message.c_str())) {
+            continue;
+        }
+        const uint16_t* a = o_tc.as<uint16_t>();
+        const uint16_t* b = o_ref.as<uint16_t>();
+        tol(nm + " out", measure(size_t(R) * D, [&](size_t i) { return double(bf2f(a[i])); },
+                                 [&](size_t i) { return double(bf2f(b[i])); }),
+            2e-2, 4e-3);
+        const bool lg  = same(St.logits, Sr.logits, uint64_t(R) * E * 2u);
+        const bool ids = same(St.ids, Sr.ids, uint64_t(R) * topk * 4u);
+        const bool wt  = same(St.weights, Sr.weights, uint64_t(R) * topk * 2u);
+        const bool hcw = hc ? hc_write_matches(act.hc0, o_tc, act.injb, h_tc, R, D)
+                            : same_host(h_tc.as<uint16_t>(), act.hc0.data(), act.hc0.size() * 2u);
+        check(lg && ids && wt && hcw && guards_ok(o_tc) && guards_ok(h_tc) && guards_ok(ws) && scr_guards_ok(St),
+              "%s: routing bitwise, HcWrite intact, canaries intact", nm.c_str());
+    }
+
+    // P8c: Direct launch_nvfp4_moe_experts_mma with 5..9-pair expert hotspots + invalid expert IDs (-1, E, E+5).
+    for (uint32_t t = 0u; t < std::max(trials, 5u); ++t) {
+        const uint32_t R       = kGemvRows[t % 5u];
+        const uint32_t hotspot = 5u + (t % 5u); // 5, 6, 7, 8, 9 pairs on expert 0
+        const uint32_t E       = 16u;
+        const uint32_t topk    = 4u;
+        const uint32_t D       = (t == 0u) ? 512u : g_rng.pick(kDI);
+        const uint32_t I       = (t == 1u) ? 192u : g_rng.pick(kDI); // 192 tests non-256-multiple tail
+        const QMoe     m       = make_qmoe(E, topk, D, I, 64u, Router::Normal);
+        const uint32_t P       = R * topk;
+        std::vector<int32_t>  h_ids(P);
+        std::vector<uint16_t> h_wts(P);
+        for (uint32_t pi = 0u; pi < P; ++pi) {
+            if (pi < hotspot) {
+                h_ids[pi] = 0; // hotspot expert 0 with 5..9 pairs (splits across 2..3 tile_m=4 tiles)
+            } else if (pi % 7u == 0u) {
+                h_ids[pi] = -1; // negative invalid expert id
+            } else if (pi % 11u == 0u) {
+                h_ids[pi] = int32_t(E + (pi % 3u)); // out-of-range invalid expert id
+            } else {
+                h_ids[pi] = int32_t(1u + g_rng.below(E - 1u));
+            }
+            h_wts[pi] = f2bf(g_rng.unif(0.1f, 0.5f));
+        }
+        const std::vector<uint16_t> h_x = rand_bf16(size_t(R) * D, -1.0f, 1.0f);
+        Buf xb  = upload(h_x);
+        Buf idb = upload(h_ids);
+        Buf wtb = upload(h_wts);
+        Buf hb  = make_buf(uint64_t(P) * I * 2u);
+        Buf yb  = make_buf(uint64_t(P) * D * 2u);
+        fill(yb, 0xCCu);
+        Buf ws = make_buf(nv::nvfp4_group_ws_bytes(R, topk, E));
+
+        nv::detail::Nvfp4GroupLaunch gl{};
+        gl.x               = xb.as<uint16_t>();
+        gl.ids             = idb.as<int32_t>();
+        gl.weights         = wtb.as<uint16_t>();
+        gl.w.w_gate        = m.ew.w_gate.dev_ptr<const uint8_t>();
+        gl.w.sb_gate       = m.ew.s_gate_block.dev_ptr<const uint8_t>();
+        gl.w.st_gate       = m.ew.s_gate_tensor.dev_ptr<const float>();
+        gl.w.w_up          = m.ew.w_up.dev_ptr<const uint8_t>();
+        gl.w.sb_up         = m.ew.s_up_block.dev_ptr<const uint8_t>();
+        gl.w.st_up         = m.ew.s_up_tensor.dev_ptr<const float>();
+        gl.w.w_down        = m.ew.w_down.dev_ptr<const uint8_t>();
+        gl.w.sb_down       = m.ew.s_down_block.dev_ptr<const uint8_t>();
+        gl.w.st_down       = m.ew.s_down_tensor.dev_ptr<const float>();
+        gl.h               = hb.as<uint16_t>();
+        gl.y               = yb.as<uint16_t>();
+        gl.ws              = ws.as<void>();
+        gl.rows            = R;
+        gl.top_k           = topk;
+        gl.n_experts       = E;
+        gl.d_model         = D;
+        gl.d_ff            = I;
+        const Status st = run_frame([&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), gl); });
+        const std::string nm = fmt("P8c[%u] rows=%u hotspot=%u D=%u I=%u", t, R, hotspot, D, I);
+        if (!check(st.ok(), "%s: launch (%s)", nm.c_str(), st.message.c_str())) {
+            continue;
+        }
+
+        // Contract BF16-rounded FP64 oracle for all P pairs (invalid expert ids must be exact 0x0000).
+        std::vector<double> ref(size_t(P) * D, 0.0), xd(D), hv(I);
+        bool                invalid_zero = true;
+        const uint16_t*     yg           = yb.as<uint16_t>();
+        for (uint32_t pi = 0u; pi < P; ++pi) {
+            const int32_t e = h_ids[pi];
+            if (e < 0 || uint32_t(e) >= E) {
+                for (uint32_t d = 0u; d < D; ++d) {
+                    invalid_zero = invalid_zero && (yg[size_t(pi) * D + d] == 0u);
+                }
+                continue;
+            }
+            const uint32_t r  = pi / topk;
+            const uint32_t eu = uint32_t(e);
+            for (uint32_t kk = 0u; kk < D; ++kk) {
+                xd[kk] = double(bf2f(h_x[size_t(r) * D + kk]));
+            }
+            for (uint32_t j = 0u; j < I; ++j) {
+                double gv = 0.0, uv = 0.0;
+                for (uint32_t kk = 0u; kk < D; ++kk) {
+                    gv += m.g.w64(eu, j, kk) * xd[kk];
+                    uv += m.u.w64(eu, j, kk) * xd[kk];
+                }
+                const float g_bf   = bf2f(f2bf(float(gv)));
+                const float u_bf   = bf2f(f2bf(float(uv)));
+                const float silu_g = bf2f(f2bf(g_bf / (1.0f + std::exp(-g_bf))));
+                hv[j]              = double(bf2f(f2bf(mul_rn(silu_g, u_bf))));
+            }
+            const float wk = bf2f(h_wts[pi]);
+            for (uint32_t d = 0u; d < D; ++d) {
+                double yv = 0.0;
+                for (uint32_t ii = 0u; ii < I; ++ii) {
+                    yv += m.d.w64(eu, d, ii) * hv[ii];
+                }
+                const float d_bf         = bf2f(f2bf(float(yv)));
+                ref[size_t(pi) * D + d]  = double(bf2f(f2bf(mul_rn(d_bf, wk))));
+            }
+        }
+        tol(nm + " y_experts", measure(ref.size(), [&](size_t i) { return double(bf2f(yg[i])); },
+                                       [&](size_t i) { return ref[i]; }),
+            2e-2, 4e-3);
+        check(invalid_zero && guards_ok(hb) && guards_ok(yb) && guards_ok(ws),
+              "%s: invalid expert ids exact 0x0000, canaries intact", nm.c_str());
+    }
+
+    // P8d: STATOR_NO_V06_MOE_GROUPED_GEMV rollback toggles + fallback to bm16 for rows <= 32.
+    {
+        static const char* kOff[] = {"1", "true", "TRUE", "yes", "on"};
+        static const char* kOn[]  = {"0", "", "false", "off"};
+        bool               env_ok = true;
+        for (const char* v : kOff) {
+            setenv(nv::kGroupedGemvDisableEnv, v, 1);
+            env_ok = env_ok && !nv::grouped_gemv_enabled();
+        }
+        for (const char* v : kOn) {
+            setenv(nv::kGroupedGemvDisableEnv, v, 1);
+            env_ok = env_ok && nv::grouped_gemv_enabled();
+        }
+        unsetenv(nv::kGroupedGemvDisableEnv);
+        check(env_ok, "P8d grouped_gemv_enabled() re-reads %s across disable/enable spellings",
+              nv::kGroupedGemvDisableEnv);
+
+        for (uint32_t R : {8u, 16u, 32u}) {
+            const QMoe m   = make_qmoe(32u, 4u, 128u, 128u, 64u, Router::Normal);
+            Act        act = make_act(R, m.D);
+            Scr        Sr  = make_scr(m, R), St = make_scr(m, R);
+            Buf        o_ref = make_buf(uint64_t(R) * m.D * 2u), o_fb = make_buf(uint64_t(R) * m.D * 2u);
+            Buf        h_ref = upload(act.hc0), h_fb = upload(act.hc0);
+            Buf        ws = make_buf(nv::nvfp4_group_ws_bytes(R, m.topk, m.E));
+            const Status es =
+                run_exact(layer_args(m, Sr, act.xb.view(), o_ref.view(), h_ref.view(), act.injb.view(), R, true, false),
+                          true);
+            setenv(nv::kGroupedGemvDisableEnv, "1", 1);
+            Status     e;
+            const bool took =
+                run_mma(layer_args(m, St, act.xb.view(), o_fb.view(), h_fb.view(), act.injb.view(), R, true, false),
+                        ws, &e);
+            unsetenv(nv::kGroupedGemvDisableEnv);
+            const std::string nm = fmt("P8d fallback rows=%u", R);
+            if (check(es.ok() && took && e.ok(), "%s: taken via bm16 fallback (%s)", nm.c_str(), e.message.c_str())) {
+                const uint16_t* a = o_fb.as<uint16_t>();
+                const uint16_t* b = o_ref.as<uint16_t>();
+                tol(nm + " out", measure(size_t(R) * m.D, [&](size_t i) { return double(bf2f(a[i])); },
+                                         [&](size_t i) { return double(bf2f(b[i])); }),
+                    2e-2, 4e-3);
+                check(same(St.logits, Sr.logits, uint64_t(R) * m.E * 2u) &&
+                          same(St.ids, Sr.ids, uint64_t(R) * m.topk * 4u) &&
+                          same(St.weights, Sr.weights, uint64_t(R) * m.topk * 2u) &&
+                          hc_write_matches(act.hc0, o_fb, act.injb, h_fb, R, m.D) && guards_ok(o_fb) &&
+                          guards_ok(h_fb) && guards_ok(ws) && scr_guards_ok(St),
+                      "%s: routing + HcWrite bitwise, canaries intact", nm.c_str());
+            }
+        }
+    }
+
+    // P8e: 256-thread BM=32 parity across rows in {33, 64, 128, 256, 1024}.
+    {
+        struct Bm32Case {
+            uint32_t rows, E, topk, D, I, Is;
+            Router   mode;
+        };
+        static const Bm32Case kBm32[] = {
+            {33u, 64u, 4u, 128u, 192u, 64u, Router::Normal},
+            {64u, 32u, 8u, 256u, 128u, 128u, Router::Zero},
+            {128u, 64u, 4u, 192u, 128u, 64u, Router::Tied},
+            {256u, 32u, 4u, 128u, 128u, 64u, Router::Normal},
+            {1024u, 8u, 2u, 64u, 64u, 64u, Router::Normal},
+        };
+        for (uint32_t ci = 0u; ci < 5u; ++ci) {
+            const Bm32Case& c = kBm32[ci];
+            if (trials < 2u && ci == 4u) {
+                continue;
+            }
+            const bool hf = (ci % 2u == 0u);
+            const bool hc = (ci % 2u == 1u);
+            const QMoe m  = make_qmoe(c.E, c.topk, c.D, c.I, c.Is, c.mode);
+            const std::string nm = fmt("P8e[%u] rows=%u E=%u k=%u D=%u I=%u router=%s", ci, c.rows, c.E, c.topk,
+                                       c.D, c.I, router_name(c.mode));
+            Act act   = make_act(c.rows, c.D);
+            Scr Sr    = make_scr(m, c.rows), St = make_scr(m, c.rows);
+            Buf o_ref = make_buf(uint64_t(c.rows) * c.D * 2u), o_tc = make_buf(uint64_t(c.rows) * c.D * 2u);
+            Buf h_ref = upload(act.hc0), h_tc = upload(act.hc0);
+            Buf ws    = make_buf(nv::nvfp4_group_ws_bytes(c.rows, c.topk, c.E));
+            const Status es =
+                run_exact(layer_args(m, Sr, act.xb.view(), o_ref.view(), h_ref.view(), act.injb.view(), c.rows, hc, hf),
+                          true);
+            Status     e;
+            const bool took =
+                run_mma(layer_args(m, St, act.xb.view(), o_tc.view(), h_tc.view(), act.injb.view(), c.rows, hc, hf),
+                        ws, &e);
+            if (!check(es.ok() && took && e.ok(), "%s: taken (%s)", nm.c_str(), e.message.c_str())) {
+                continue;
+            }
+            const uint16_t* a = o_tc.as<uint16_t>();
+            const uint16_t* b = o_ref.as<uint16_t>();
+            tol(nm + " out", measure(size_t(c.rows) * c.D, [&](size_t i) { return double(bf2f(a[i])); },
+                                     [&](size_t i) { return double(bf2f(b[i])); }),
+                2e-2, 4e-3);
+            const bool hcw = hc ? hc_write_matches(act.hc0, o_tc, act.injb, h_tc, c.rows, c.D)
+                                : same_host(h_tc.as<uint16_t>(), act.hc0.data(), act.hc0.size() * 2u);
+            check(same(St.logits, Sr.logits, uint64_t(c.rows) * c.E * 2u) &&
+                      same(St.ids, Sr.ids, uint64_t(c.rows) * c.topk * 4u) &&
+                      same(St.weights, Sr.weights, uint64_t(c.rows) * c.topk * 2u) && hcw && guards_ok(o_tc) &&
+                      guards_ok(h_tc) && guards_ok(ws) && scr_guards_ok(St),
+                  "%s: routing + HcWrite bitwise, canaries intact", nm.c_str());
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1478,11 +1767,15 @@ int main(int argc, char** argv) {
     std::printf("seed = 0x%016" PRIx64 ", trials = %u  (reproduce: --seed 0x%016" PRIx64 " --trials %u)\n", g_seed,
                 g_trials, g_seed, g_trials);
 
-    // CI may export the rollback flag: clear it for the run and restore it at exit.
+    // CI may export the rollback flags: clear them for the run and restore them at exit.
     const char*       prev    = std::getenv(nv::kMmaDisableEnv);
     const bool        had_env = prev != nullptr;
     const std::string saved   = had_env ? std::string(prev) : std::string();
     unsetenv(nv::kMmaDisableEnv);
+    const char*       prev_gg    = std::getenv(nv::kGroupedGemvDisableEnv);
+    const bool        had_env_gg = prev_gg != nullptr;
+    const std::string saved_gg   = had_env_gg ? std::string(prev_gg) : std::string();
+    unsetenv(nv::kGroupedGemvDisableEnv);
 
     prop_quant_cpu(8u * g_trials);
 
@@ -1516,6 +1809,7 @@ int main(int argc, char** argv) {
                 prop_sm121_dequant_exhaustive();
                 prop_mma(2u * g_trials);
                 prop_adaptive_bm(g_trials);
+                prop_grouped_gemv_and_bm32(g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 code = g_failures != 0 ? 1 : 0;
@@ -1529,6 +1823,11 @@ int main(int argc, char** argv) {
         setenv(nv::kMmaDisableEnv, saved.c_str(), 1);
     } else {
         unsetenv(nv::kMmaDisableEnv);
+    }
+    if (had_env_gg) {
+        setenv(nv::kGroupedGemvDisableEnv, saved_gg.c_str(), 1);
+    } else {
+        unsetenv(nv::kGroupedGemvDisableEnv);
     }
     print_summary();
     if (code == 1) {
