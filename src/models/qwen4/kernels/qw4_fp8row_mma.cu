@@ -17,6 +17,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -97,10 +98,25 @@ __device__ __forceinline__ uint16_t qw4f_hc_write_elem(uint16_t x_bits, float y,
 
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_bf16_to_fp8_row: Grid(rows) x 256. Computes per-row absmax -> x_scale[r] = max(amax / 448, 1e-30) and
-// quantises x[r, k] (stride x_stride) into dense x_fp8[r, k] (stride k).
+// quantises x[r, k] (stride x_stride) into dense x_fp8[r, k] (stride k) as e4m3(x * (1 / x_scale)).
+// Single DRAM read: when the row is 16B-vector-loadable and k <= 8192 the BF16 row is cached in a 16 KiB SMEM tile
+// (pass 1 absmax + fill, pass 2 reads SMEM). Larger k / unaligned rows fall back to global re-reads (never OOB).
 // ---------------------------------------------------------------------------------------------------------------
+constexpr uint32_t kQuantSmemVec = 1024u; // uint4 entries -> k <= 8192
+
+__device__ __forceinline__ uint32_t qw4f_quant4(const float* v, float inv) {
+    uint32_t o = 0u;
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        o |= (static_cast<uint32_t>(__nv_cvt_float_to_fp8(v[j] * inv, __NV_SATFINITE, __NV_E4M3)) & 0xFFu)
+             << (8u * j);
+    }
+    return o;
+}
+
 __global__ void qw4_bf16_to_fp8_row(const uint16_t* x, uint8_t* x_fp8, float* x_scale, uint32_t k,
                                     uint32_t x_stride) {
+    __shared__ uint4 sx[kQuantSmemVec];
     __shared__ float red[8];
     const uint32_t   r    = blockIdx.x;
     const uint32_t   tid  = threadIdx.x;
@@ -109,11 +125,24 @@ __global__ void qw4_bf16_to_fp8_row(const uint16_t* x, uint8_t* x_fp8, float* x_
     const uint16_t*  xr   = x + uint64_t(r) * uint64_t(x_stride);
     uint8_t*         dst  = x_fp8 + uint64_t(r) * uint64_t(k);
 
-    const bool vec_x = ((k & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(xr) & 15u) == 0u);
-    float      amax  = 0.0f;
-    if (vec_x) {
-        const uint32_t kv8 = k >> 3;
-        const uint4*   x4  = reinterpret_cast<const uint4*>(xr);
+    const bool     vec_x    = ((k & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(xr) & 15u) == 0u);
+    const uint32_t kv8      = k >> 3;
+    const bool     use_smem = vec_x && (kv8 <= kQuantSmemVec);
+    float          amax     = 0.0f;
+    if (use_smem) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(xr);
+        for (uint32_t c = tid; c < kv8; c += 256u) {
+            const uint4 v = __ldg(&x4[c]);
+            sx[c]         = v;
+            float xf[8];
+            q4::qw4_unpack8(v, xf);
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                amax = fmaxf(amax, fabsf(xf[j]));
+            }
+        }
+    } else if (vec_x) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(xr);
         for (uint32_t c = tid; c < kv8; c += 256u) {
             float xf[8];
             q4::qw4_unpack8(__ldg(&x4[c]), xf);
@@ -147,32 +176,59 @@ __global__ void qw4_bf16_to_fp8_row(const uint16_t* x, uint8_t* x_fp8, float* x_
         x_scale[r] = scale;
     }
 
-    if (vec_x && ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u)) {
-        const uint32_t kv8 = k >> 3;
-        const uint4*   x4  = reinterpret_cast<const uint4*>(xr);
-        uint2*         d2  = reinterpret_cast<uint2*>(dst);
-        for (uint32_t c = tid; c < kv8; c += 256u) {
-            float xf[8];
-            q4::qw4_unpack8(__ldg(&x4[c]), xf);
-            uint32_t lo = 0u;
-            uint32_t hi = 0u;
-#pragma unroll
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                const uint32_t qlo = static_cast<uint32_t>(
-                    __nv_cvt_float_to_fp8(xf[j] / scale, __NV_SATFINITE, __NV_E4M3));
-                const uint32_t qhi = static_cast<uint32_t>(
-                    __nv_cvt_float_to_fp8(xf[4u + j] / scale, __NV_SATFINITE, __NV_E4M3));
-                lo |= (qlo & 0xFFu) << (8u * j);
-                hi |= (qhi & 0xFFu) << (8u * j);
+    const float    inv   = __frcp_rn(scale); // pass 2 multiplies; never a division in the inner loop
+    const uint32_t d_al  = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dst) & 15u);
+    if (use_smem) {
+        if ((k & 15u) == 0u && d_al == 0u) {
+            // 16B coalesced stores: each thread quantises 16 consecutive elements (two SMEM uint4).
+            uint4*         d4   = reinterpret_cast<uint4*>(dst);
+            const uint32_t kv16 = k >> 4;
+            for (uint32_t c = tid; c < kv16; c += 256u) {
+                float a[8];
+                float b[8];
+                q4::qw4_unpack8(sx[2u * c], a);
+                q4::qw4_unpack8(sx[2u * c + 1u], b);
+                d4[c] = make_uint4(qw4f_quant4(a, inv), qw4f_quant4(a + 4, inv), qw4f_quant4(b, inv),
+                                   qw4f_quant4(b + 4, inv));
             }
-            d2[c] = make_uint2(lo, hi);
+        } else if ((d_al & 7u) == 0u) {
+            uint2* d2 = reinterpret_cast<uint2*>(dst);
+            for (uint32_t c = tid; c < kv8; c += 256u) {
+                float a[8];
+                q4::qw4_unpack8(sx[c], a);
+                d2[c] = make_uint2(qw4f_quant4(a, inv), qw4f_quant4(a + 4, inv));
+            }
+        } else {
+            for (uint32_t c = tid; c < kv8; c += 256u) {
+                float a[8];
+                q4::qw4_unpack8(sx[c], a);
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    dst[8u * c + j] = static_cast<uint8_t>(
+                        __nv_cvt_float_to_fp8(a[j] * inv, __NV_SATFINITE, __NV_E4M3));
+                }
+            }
+        }
+    } else if (vec_x && ((d_al & 7u) == 0u)) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(xr);
+        uint2*       d2 = reinterpret_cast<uint2*>(dst);
+        for (uint32_t c = tid; c < kv8; c += 256u) {
+            float a[8];
+            q4::qw4_unpack8(__ldg(&x4[c]), a);
+            d2[c] = make_uint2(qw4f_quant4(a, inv), qw4f_quant4(a + 4, inv));
         }
     } else {
         for (uint32_t c = tid; c < k; c += 256u) {
             dst[c] = static_cast<uint8_t>(
-                __nv_cvt_float_to_fp8(q4::qw4_bf2f(xr[c]) / scale, __NV_SATFINITE, __NV_E4M3));
+                __nv_cvt_float_to_fp8(q4::qw4_bf2f(xr[c]) * inv, __NV_SATFINITE, __NV_E4M3));
         }
     }
+}
+
+Status launch_quant(cudaStream_t st, const uint16_t* x, uint8_t* x_fp8, float* x_scale, uint32_t rows, uint32_t k,
+                    uint32_t x_stride) {
+    qw4_bf16_to_fp8_row<<<dim3(rows), dim3(256), 0, st>>>(x, x_fp8, x_scale, k, x_stride);
+    return last_launch("qw4_bf16_to_fp8_row");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -219,9 +275,74 @@ __global__ void qw4_fp8row_epilogue(const float* raw_f32, const float* x_scale, 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// qw4_fp8row_hc_write_bf16: Grid(ceil(chunks / 256), rows) x 256, chunks = n / 8 (vec) or n (scalar).
+// HcWrite X_s <- rA(X_s + rA(y * inj_s)) from the BF16 OUTER_VEC output `y` (non-ftz PTX qw4f_hc_write_elem), 16B
+// vectorised over 8 consecutive columns when y / hc_x are 16B-aligned and the strides are multiples of 8.
+// ---------------------------------------------------------------------------------------------------------------
+struct Qw4Fp8HcParams {
+    uint32_t rows;
+    uint32_t n;
+    uint32_t y_stride;
+    uint32_t hc_count;
+    uint32_t hc_row_stride;
+    uint32_t inj_stride;
+    uint32_t vec;
+};
+
+__global__ void qw4_fp8row_hc_write_bf16(const uint16_t* y, uint16_t* hc_x, const uint16_t* hc_inj,
+                                         Qw4Fp8HcParams p) {
+    const uint32_t r = blockIdx.y;
+    const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= p.rows) {
+        return;
+    }
+    if (p.vec != 0u) {
+        if (t * 8u >= p.n) {
+            return;
+        }
+        const uint4 yq = *reinterpret_cast<const uint4*>(y + uint64_t(r) * p.y_stride + uint64_t(t) * 8u);
+        float       yv[8];
+        q4::qw4_unpack8(yq, yv);
+#pragma unroll 1
+        for (uint32_t s = 0u; s < p.hc_count; ++s) {
+            const float inj = q4::qw4_bf2f(__ldg(&hc_inj[uint64_t(r) * p.inj_stride + s]));
+            uint4*      hp  = reinterpret_cast<uint4*>(hc_x + uint64_t(r) * p.hc_row_stride + uint64_t(s) * p.n +
+                                                   uint64_t(t) * 8u);
+            const uint4 hq  = *hp;
+            uint32_t    w[4] = {hq.x, hq.y, hq.z, hq.w};
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t lo = qw4f_hc_write_elem(static_cast<uint16_t>(w[j] & 0xFFFFu), yv[2u * j], inj);
+                const uint32_t hi = qw4f_hc_write_elem(static_cast<uint16_t>(w[j] >> 16), yv[2u * j + 1u], inj);
+                w[j]              = lo | (hi << 16);
+            }
+            *hp = make_uint4(w[0], w[1], w[2], w[3]);
+        }
+    } else {
+        if (t >= p.n) {
+            return;
+        }
+        const float yv = q4::qw4_bf2f(y[uint64_t(r) * p.y_stride + t]);
+#pragma unroll 1
+        for (uint32_t s = 0u; s < p.hc_count; ++s) {
+            const uint64_t xi  = uint64_t(r) * p.hc_row_stride + uint64_t(s) * p.n + t;
+            const float    inj = q4::qw4_bf2f(__ldg(&hc_inj[uint64_t(r) * p.inj_stride + s]));
+            hc_x[xi]           = qw4f_hc_write_elem(hc_x[xi], yv, inj);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // cuBLASLt handle / workspace / FP8 heuristic cache (identical lifecycle to qw4_prefill_mma.cu).
 // ---------------------------------------------------------------------------------------------------------------
 constexpr uint64_t kLtWorkspaceBytes = 8ull << 20;
+
+// CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F landed in cuBLAS 12.9.
+#if defined(CUBLAS_VERSION) && (CUBLAS_VERSION >= 120900)
+#define QW4F_HAVE_OUTER_VEC 1
+#else
+#define QW4F_HAVE_OUTER_VEC 0
+#endif
 
 struct LtWorkspace {
     void*    ptr   = nullptr;
@@ -234,8 +355,8 @@ struct LtAlgo {
     uint64_t              ws = 0;
 };
 
-// Key: (device, ws_bytes, rows, n, k, align_key)
-using LtKey = std::tuple<int, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+// Key: (device, ws_bytes, rows, n, k, align_key | mode bit 24 (1 = BF16 OUTER_VEC_32F), ldc)
+using LtKey = std::tuple<int, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
 
 struct LtState {
     std::mutex                                     mu;
@@ -320,9 +441,42 @@ struct LtPrepared {
     bool             ready = false;
 };
 
-Status prepare_lt_fp8_f32(cudaStream_t st, const void* w, const void* x_fp8, const void* raw_f32, uint32_t rows,
-                          uint32_t n, uint32_t k, LtDescs* d, LtPrepared* out) {
+// Plan request. vec = false: C = D = raw F32 [rows, n] (ld n). vec = true: C = D = BF16 y (ld ldc) with OUTER_VEC_32F
+// scaling (A scale = row_scale [n], B scale = x_scale [rows]); scale pointers may be null while prewarming.
+struct LtReq {
+    const void* w        = nullptr;
+    const void* x_fp8    = nullptr;
+    const void* c        = nullptr;
+    const void* a_scale  = nullptr;
+    const void* b_scale  = nullptr;
+    uint32_t    rows     = 0;
+    uint32_t    n        = 0;
+    uint32_t    k        = 0;
+    uint32_t    ldc      = 0;
+    bool        vec      = false;
+};
+
+uint32_t low_align_128(uint64_t v) noexcept {
+    if (v == 0u) {
+        return 128u;
+    }
+    const uint64_t low = v & (~v + 1u);
+    return low >= 128u ? 128u : static_cast<uint32_t>(low);
+}
+
+Status prepare_lt_fp8(cudaStream_t st, const LtReq& q, LtDescs* d, LtPrepared* out) {
     out->ready = false;
+    const void*    w      = q.w;
+    const void*    x_fp8  = q.x_fp8;
+    const uint32_t rows   = q.rows;
+    const uint32_t n      = q.n;
+    const uint32_t k      = q.k;
+    const bool     vec    = q.vec;
+#if !QW4F_HAVE_OUTER_VEC
+    if (vec) {
+        return Status::Ok(); // toolkit predates OUTER_VEC_32F: not handled -> raw_f32 fallback
+    }
+#endif
     int dev = 0;
     {
         const cudaError_t ce = cudaGetDevice(&dev);
@@ -359,11 +513,14 @@ Status prepare_lt_fp8_f32(cudaStream_t st, const void* w, const void* x_fp8, con
 
     const uint32_t al_a = w != nullptr ? ptr_align_128(w) : 128u;
     const uint32_t al_b = x_fp8 != nullptr ? ptr_align_128(x_fp8) : 128u;
-    const uint32_t al_c = raw_f32 != nullptr ? ptr_align_128(raw_f32) : 128u;
+    // C / D alignment = pointer alignment AND leading-dimension byte alignment (BF16 y rows may be padded).
+    const uint32_t ebytes = vec ? 2u : 4u;
+    uint32_t       al_c   = q.c != nullptr ? ptr_align_128(q.c) : 128u;
+    al_c                  = std::min(al_c, low_align_128(uint64_t(q.ldc) * ebytes));
     if (al_a < 16u || al_b < 16u || al_c < 16u) {
         return Status::Ok(); // not handled: FP8 tensor cores require >= 16B alignment
     }
-    const uint32_t align_key = al_a | (al_b << 8) | (al_c << 16);
+    const uint32_t align_key = al_a | (al_b << 8) | (al_c << 16) | (vec ? (1u << 24) : 0u);
 
     QW4F_LT(cublasLtMatmulDescCreate(&d->op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "fp8row_gemm_mma: MatmulDescCreate");
     const cublasOperation_t op_t = CUBLAS_OP_T;
@@ -372,11 +529,40 @@ Status prepare_lt_fp8_f32(cudaStream_t st, const void* w, const void* x_fp8, con
             "fp8row_gemm_mma: TRANSA");
     QW4F_LT(cublasLtMatmulDescSetAttribute(d->op, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)),
             "fp8row_gemm_mma: TRANSB");
+#if QW4F_HAVE_OUTER_VEC
+    if (vec) {
+        // Any failure to configure the vec scale modes means "OUTER_VEC unsupported" -> caller falls back.
+        const cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
+        if (cublasLtMatmulDescSetAttribute(d->op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode)) !=
+                CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(d->op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode)) !=
+                CUBLAS_STATUS_SUCCESS) {
+            return Status::Ok();
+        }
+        // Prewarm has no real scale vectors yet: hand the heuristic non-null (16B-aligned workspace) placeholders;
+        // the real pointers are re-set on the per-call descriptor, the cached algorithm is pointer-independent.
+        if (q.a_scale != nullptr || out->ws.ptr != nullptr) {
+            const void* p = q.a_scale != nullptr ? q.a_scale : out->ws.ptr;
+            if (cublasLtMatmulDescSetAttribute(d->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &p, sizeof(p)) !=
+                CUBLAS_STATUS_SUCCESS) {
+                return Status::Ok();
+            }
+        }
+        if (q.b_scale != nullptr || out->ws.ptr != nullptr) {
+            const void* p = q.b_scale != nullptr ? q.b_scale : out->ws.ptr;
+            if (cublasLtMatmulDescSetAttribute(d->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &p, sizeof(p)) !=
+                CUBLAS_STATUS_SUCCESS) {
+                return Status::Ok();
+            }
+        }
+    }
+#endif
     QW4F_LT(cublasLtMatrixLayoutCreate(&d->a, CUDA_R_8F_E4M3, k, n, int64_t(k)), "fp8row_gemm_mma: layout A");
     QW4F_LT(cublasLtMatrixLayoutCreate(&d->b, CUDA_R_8F_E4M3, k, rows, int64_t(k)), "fp8row_gemm_mma: layout B");
-    QW4F_LT(cublasLtMatrixLayoutCreate(&d->c, CUDA_R_32F, n, rows, int64_t(n)), "fp8row_gemm_mma: layout C");
+    QW4F_LT(cublasLtMatrixLayoutCreate(&d->c, vec ? CUDA_R_16BF : CUDA_R_32F, n, rows, int64_t(q.ldc)),
+            "fp8row_gemm_mma: layout C");
 
-    const LtKey key{dev, out->ws.bytes, rows, n, k, align_key};
+    const LtKey key{dev, out->ws.bytes, rows, n, k, align_key, q.ldc};
     bool        cached = false;
     {
         std::lock_guard<std::mutex> lk(S.mu);
@@ -412,7 +598,8 @@ Status prepare_lt_fp8_f32(cudaStream_t st, const void* w, const void* x_fp8, con
             out->algo.ok   = true;
             out->algo.algo = res.algo;
             out->algo.ws   = static_cast<uint64_t>(res.workspaceSize);
-        } else if (hs != CUBLAS_STATUS_SUCCESS && hs != CUBLAS_STATUS_NOT_SUPPORTED && hs != CUBLAS_STATUS_INVALID_VALUE) {
+        } else if (!vec && hs != CUBLAS_STATUS_SUCCESS && hs != CUBLAS_STATUS_NOT_SUPPORTED &&
+                   hs != CUBLAS_STATUS_INVALID_VALUE) { // vec: any heuristic failure => cached negative -> fallback
             return lt_err(hs, "fp8row_gemm_mma: cublasLtMatmulAlgoGetHeuristic");
         }
         std::lock_guard<std::mutex> lk(S.mu);
@@ -461,16 +648,61 @@ bool tc_fp8_enabled() noexcept {
     return !env_value_disables(std::getenv(kTcDisableEnv));
 }
 
+bool outervec_fp8_enabled() noexcept {
+    return !env_value_disables(std::getenv(kOuterVecDisableEnv));
+}
+
 bool prewarm_fp8row_gemm(CudaStream& s, uint32_t rows, uint32_t n, uint32_t k, Status* err) {
     reset(err);
     if (!tc_fp8_enabled() || rows < kMmaMinRows || rows > 65535u || n == 0u || k == 0u || (k % 16u) != 0u ||
         (n % 16u) != 0u) {
         return false;
     }
-    LtDescs    d;
-    LtPrepared prep;
-    QW4FM_TRY(prepare_lt_fp8_f32(as_stream(s.raw_stream()), nullptr, nullptr, nullptr, rows, n, k, &d, &prep));
-    return prep.ready;
+    const cudaStream_t st  = as_stream(s.raw_stream());
+    bool               any = false;
+    if (outervec_fp8_enabled()) {
+        LtDescs    dv;
+        LtPrepared pv;
+        LtReq      q;
+        q.rows = rows;
+        q.n    = n;
+        q.k    = k;
+        q.ldc  = n;
+        q.vec  = true;
+        QW4FM_TRY(prepare_lt_fp8(st, q, &dv, &pv));
+        any = pv.ready;
+    }
+    {
+        LtDescs    dl;
+        LtPrepared pl;
+        LtReq      q;
+        q.rows = rows;
+        q.n    = n;
+        q.k    = k;
+        q.ldc  = n;
+        QW4FM_TRY(prepare_lt_fp8(st, q, &dl, &pl));
+        any = any || pl.ready;
+    }
+    return any;
+}
+
+Status quantize_bf16_to_fp8_row(CudaStream& s, const BufferView& x, const BufferView& x_fp8, const BufferView& x_scale,
+                                uint32_t rows, uint32_t k, uint32_t x_stride) {
+    const uint32_t xs = or_default(x_stride, k);
+    if (rows == 0u || k == 0u) {
+        return bad("quantize_bf16_to_fp8_row: empty shape");
+    }
+    if (xs < k) {
+        return bad("quantize_bf16_to_fp8_row: x_stride smaller than row");
+    }
+    if (!has(x, span(rows, xs, k, 2u)) || !has(x_fp8, uint64_t(rows) * k) || !has(x_scale, uint64_t(rows) * 4u)) {
+        return bad("quantize_bf16_to_fp8_row: view too small");
+    }
+    if ((x.dev_addr % 2u) != 0u || (x_scale.dev_addr % 4u) != 0u) {
+        return bad("quantize_bf16_to_fp8_row: x must be 2-byte and x_scale 4-byte aligned");
+    }
+    return launch_quant(as_stream(s.raw_stream()), x.dev_ptr<const uint16_t>(), x_fp8.dev_ptr<uint8_t>(),
+                        x_scale.dev_ptr<float>(), rows, k, xs);
 }
 
 bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
@@ -488,47 +720,122 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
     const uint32_t yb = a.out_f32 ? 4u : 2u;
     QW4FM_REQUIRE(has(a.w, uint64_t(a.n) * a.k), "fp8row_gemm_mma: weight view too small");
     QW4FM_REQUIRE(has(a.row_scale, uint64_t(a.n) * 4u), "fp8row_gemm_mma: row_scale view too small");
-    QW4FM_REQUIRE(has(a.x, span(a.rows, xs, a.k, 2u)), "fp8row_gemm_mma: x view too small");
+    QW4FM_REQUIRE(a.prequantized_x || has(a.x, span(a.rows, xs, a.k, 2u)), "fp8row_gemm_mma: x view too small");
     QW4FM_REQUIRE(has(a.y, span(a.rows, ys, a.n, yb)), "fp8row_gemm_mma: y view too small");
     if (a.hc_fuse) {
         QW4FM_REQUIRE(a.hc_count > 0u && a.hc_count <= 8u, "fp8row_gemm_mma: hc_count out of range");
         QW4FM_REQUIRE(has(a.hc_x, span(a.rows, hs, a.hc_count * a.n, 2u)), "fp8row_gemm_mma: hc_x view too small");
         QW4FM_REQUIRE(has(a.hc_inj, span(a.rows, is, a.hc_count, 2u)), "fp8row_gemm_mma: hc_inj view too small");
     }
-    if (!a.x_fp8.valid() || !a.x_scale.valid() || !a.raw_f32.valid()) {
+    if (!a.x_fp8.valid() || !a.x_scale.valid()) {
         return false; // scratch not provided: clean fallback
     }
     QW4FM_REQUIRE(has(a.x_fp8, uint64_t(a.rows) * a.k), "fp8row_gemm_mma: x_fp8 scratch too small");
     QW4FM_REQUIRE(has(a.x_scale, uint64_t(a.rows) * 4u), "fp8row_gemm_mma: x_scale scratch too small");
-    QW4FM_REQUIRE(has(a.raw_f32, uint64_t(a.rows) * a.n * 4u), "fp8row_gemm_mma: raw_f32 scratch too small");
+    // raw_f32 is optional: only the F32-output / OUTER_VEC-fallback path needs it.
+    QW4FM_REQUIRE(!a.raw_f32.valid() || has(a.raw_f32, uint64_t(a.rows) * a.n * 4u),
+                  "fp8row_gemm_mma: raw_f32 scratch too small");
 
-    if (a.rows > 65535u || (a.k % 16u) != 0u || (a.n % 16u) != 0u || (a.x.dev_addr % 2u) != 0u ||
-        (a.w.dev_addr % 16u) != 0u || (a.x_fp8.dev_addr % 16u) != 0u || (a.raw_f32.dev_addr % 16u) != 0u ||
-        (a.row_scale.dev_addr % 4u) != 0u || (a.x_scale.dev_addr % 4u) != 0u || (a.y.dev_addr % yb) != 0u) {
+    if (a.rows > 65535u || (a.k % 16u) != 0u || (a.n % 16u) != 0u || (!a.prequantized_x && (a.x.dev_addr % 2u) != 0u) ||
+        (a.w.dev_addr % 16u) != 0u || (a.x_fp8.dev_addr % 16u) != 0u || (a.row_scale.dev_addr % 4u) != 0u ||
+        (a.x_scale.dev_addr % 4u) != 0u || (a.y.dev_addr % yb) != 0u) {
         return false; // unsupported shape / alignment: clean fallback
     }
 
     const cudaStream_t st     = as_stream(s.raw_stream());
     const void*        w_ptr  = a.w.dev_ptr<const void>();
     void*              xf_ptr = a.x_fp8.dev_ptr<void>();
-    void*              rf_ptr = a.raw_f32.dev_ptr<void>();
+    const float        alpha  = 1.0f;
+    const float        beta   = 0.0f;
+    bool               quantized = a.prequantized_x; // Dynamic per-row BF16 -> FP8 quantization (scratch only)
+
+    // ---- Path A: BF16 OUTER_VEC_32F straight into y (zero raw_f32) ------------------------------------------
+    const bool want_vec = !a.out_f32 && outervec_fp8_enabled() && (a.row_scale.dev_addr % 16u) == 0u &&
+                          (a.x_scale.dev_addr % 16u) == 0u;
+    if (want_vec) {
+        LtDescs    dv;
+        LtPrepared pv;
+        LtReq      q;
+        q.w       = w_ptr;
+        q.x_fp8   = xf_ptr;
+        q.c       = a.y.dev_ptr<const void>();
+        q.a_scale = a.row_scale.dev_ptr<const void>();
+        q.b_scale = a.x_scale.dev_ptr<const void>();
+        q.rows    = a.rows;
+        q.n       = a.n;
+        q.k       = a.k;
+        q.ldc     = ys;
+        q.vec     = true;
+        QW4FM_TRY(prepare_lt_fp8(st, q, &dv, &pv));
+        if (pv.ready) {
+            if (!quantized) {
+                QW4FM_TRY(launch_quant(st, a.x.dev_ptr<const uint16_t>(), a.x_fp8.dev_ptr<uint8_t>(),
+                                       a.x_scale.dev_ptr<float>(), a.rows, a.k, xs));
+                quantized = true;
+            }
+            void*                y_ptr = a.y.dev_ptr<void>();
+            const cublasStatus_t vs    = cublasLtMatmul(pv.handle, dv.op, &alpha, w_ptr, dv.a, xf_ptr, dv.b, &beta, y_ptr,
+                                                        dv.c, y_ptr, dv.c, &pv.algo.algo, pv.ws.ptr,
+                                                        static_cast<size_t>(pv.ws.bytes), st);
+            if (vs == CUBLAS_STATUS_SUCCESS) {
+                QW4FM_TRY(last_launch("fp8row_gemm_mma: cublasLtMatmul (OUTER_VEC_32F)"));
+                if (a.hc_fuse) {
+                    const bool vec8 = (a.n % 8u) == 0u && (ys % 8u) == 0u && (hs % 8u) == 0u &&
+                                      (a.y.dev_addr % 16u) == 0u && (a.hc_x.dev_addr % 16u) == 0u;
+                    Qw4Fp8HcParams hp{};
+                    hp.rows          = a.rows;
+                    hp.n             = a.n;
+                    hp.y_stride      = ys;
+                    hp.hc_count      = a.hc_count;
+                    hp.hc_row_stride = hs;
+                    hp.inj_stride    = is;
+                    hp.vec           = vec8 ? 1u : 0u;
+                    const uint32_t items = vec8 ? (a.n / 8u) : a.n;
+                    qw4_fp8row_hc_write_bf16<<<dim3(q4::qw4_ceil_div(items, 256u), a.rows), dim3(256), 0, st>>>(
+                        a.y.dev_ptr<const uint16_t>(), a.hc_x.dev_ptr<uint16_t>(), a.hc_inj.dev_ptr<const uint16_t>(),
+                        hp);
+                    QW4FM_TRY(last_launch("qw4_fp8row_hc_write_bf16"));
+                }
+                return true;
+            }
+            if (vs != CUBLAS_STATUS_NOT_SUPPORTED && vs != CUBLAS_STATUS_INVALID_VALUE) {
+                return fail(err, lt_err(vs, "fp8row_gemm_mma: cublasLtMatmul (OUTER_VEC_32F)"));
+            }
+            // NOT_SUPPORTED / INVALID_VALUE: nothing caller-visible was written -> fall through to the raw_f32 path.
+            (void)cudaGetLastError();
+        }
+    }
+
+    // ---- Path B: raw F32 -> scaled epilogue (F32 output / OUTER_VEC disabled or unsupported) ---------------
+    if (!a.raw_f32.valid() || (a.raw_f32.dev_addr % 16u) != 0u) {
+        return false; // no usable raw_f32 scratch: clean fallback
+    }
+    void* rf_ptr = a.raw_f32.dev_ptr<void>();
 
     LtDescs    d;
     LtPrepared prep;
-    QW4FM_TRY(prepare_lt_fp8_f32(st, w_ptr, xf_ptr, rf_ptr, a.rows, a.n, a.k, &d, &prep));
+    {
+        LtReq q;
+        q.w     = w_ptr;
+        q.x_fp8 = xf_ptr;
+        q.c     = rf_ptr;
+        q.rows  = a.rows;
+        q.n     = a.n;
+        q.k     = a.k;
+        q.ldc   = a.n;
+        QW4FM_TRY(prepare_lt_fp8(st, q, &d, &prep));
+    }
     if (!prep.ready) {
-        return false; // no cuBLASLt FP8 algorithm: nothing was written
+        return false; // no cuBLASLt FP8 algorithm: nothing caller-visible was written
     }
 
-    // 1. Dynamic per-row BF16 -> FP8 E4M3 activation quantization (writes scratch only).
-    qw4_bf16_to_fp8_row<<<dim3(a.rows), dim3(256), 0, st>>>(a.x.dev_ptr<const uint16_t>(),
-                                                             a.x_fp8.dev_ptr<uint8_t>(),
-                                                             a.x_scale.dev_ptr<float>(), a.k, xs);
-    QW4FM_TRY(last_launch("qw4_bf16_to_fp8_row"));
+    // 1. Dynamic per-row BF16 -> FP8 E4M3 activation quantization (writes scratch only; skipped if done / prequantized).
+    if (!quantized) {
+        QW4FM_TRY(launch_quant(st, a.x.dev_ptr<const uint16_t>(), a.x_fp8.dev_ptr<uint8_t>(),
+                               a.x_scale.dev_ptr<float>(), a.rows, a.k, xs));
+    }
 
     // 2. Native SM121 cuBLASLt FP8 TN GEMM -> raw_f32 (writes scratch only).
-    const float          alpha = 1.0f;
-    const float          beta  = 0.0f;
     const cublasStatus_t ms    = cublasLtMatmul(prep.handle, d.op, &alpha, w_ptr, d.a, xf_ptr, d.b, &beta, rf_ptr, d.c,
                                                 rf_ptr, d.c, &prep.algo.algo, prep.ws.ptr,
                                                 static_cast<size_t>(prep.ws.bytes), st);

@@ -324,10 +324,135 @@ __global__ void qw4_fp8row_gemv_r1(const uint16_t* x, const uint8_t* w, const fl
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Large-N R = 2..8: 4 warps/block (128 threads, 4 outputs/block), 2-way K unroll, exact per-lane fmaf order.
+// Large-N R = 2..8, k <= 4096: 8 warps/block (256 threads, 8 outputs/block). The R x K activation block is staged
+// through SMEM in K-tiles of 64 chunks (64 * 16 = 1024 elements; sx[8][128] uint4 = 16 KiB, lo/hi halves split so
+// the lane-strided reads are bank-conflict free) and shared by all 8 warps. Each lane still visits chunks
+// c = lane, lane + 32, ... in ascending order and issues the identical ascending-j fmaf sequence per row, so the
+// result is bit-identical to qw4_fp8row_gemv_r1 (R = 1) and to the large-k kernel below. All warps (even
+// n >= p.n) take part in every __syncthreads.
 // ---------------------------------------------------------------------------------------------------------------
+constexpr uint32_t kGemvTileChunks = 64u; // 16-element chunks per K-tile (2 per lane)
+
 __global__ void qw4_fp8row_gemv(const uint16_t* x, const uint8_t* w, const float* row_scale, void* y, uint16_t* hc_x,
                                 const uint16_t* hc_inj, Qw4GemvParams p) {
+    __shared__ uint4 sx[QW4_MAX_ROWS][2u * kGemvTileChunks];
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200)
+    __shared__ float lut[256];
+    lut[threadIdx.x] = qw4_e4m3_to_f32(threadIdx.x);
+    __syncthreads();
+#else
+    const float* lut = nullptr;
+#endif
+
+    const uint32_t sg    = threadIdx.x >> 5;
+    const uint32_t lane  = threadIdx.x & 31u;
+    const uint32_t n     = blockIdx.x * 8u + sg;
+    const bool     valid = n < p.n;
+    const uint32_t R     = qw4_minu(p.rows, QW4_MAX_ROWS);
+    const uint32_t kv16  = p.k >> 4;
+    const uint4*   w4    = reinterpret_cast<const uint4*>(w) + uint64_t(valid ? n : 0u) * uint64_t(kv16);
+
+    float acc[QW4_MAX_ROWS];
+#pragma unroll
+    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+        acc[r] = 0.0f;
+    }
+
+    for (uint32_t t0 = 0u; t0 < kv16; t0 += kGemvTileChunks) {
+        const uint32_t tc  = qw4_minu(kv16 - t0, kGemvTileChunks);
+        const uint32_t c0  = t0 + lane;
+        const uint32_t c1  = t0 + lane + 32u;
+        const bool     h0  = valid && (lane < tc);
+        const bool     h1  = valid && (lane + 32u < tc);
+        // Weight prefetch (independent of the activation tile) before the cooperative SMEM fill.
+        uint4 wq0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 wq1 = make_uint4(0u, 0u, 0u, 0u);
+        if (h0) {
+            wq0 = __ldg(&w4[c0]);
+        }
+        if (h1) {
+            wq1 = __ldg(&w4[c1]);
+        }
+
+        __syncthreads(); // previous tile fully consumed
+        for (uint32_t i = threadIdx.x; i < R * 2u * tc; i += 256u) {
+            const uint32_t r   = i / (2u * tc);
+            const uint32_t j   = i - r * (2u * tc); // uint4 index inside the tile row: chunk lc = j / 2, half = j & 1
+            const uint4*   x4  = reinterpret_cast<const uint4*>(x + uint64_t(r) * uint64_t(p.x_stride));
+            sx[r][(j & 1u) * kGemvTileChunks + (j >> 1)] = __ldg(&x4[uint64_t(t0) * 2u + j]);
+        }
+        __syncthreads();
+
+        if (h0) {
+            float wf[16];
+            qw4f_decode16(wq0, lut, wf);
+#pragma unroll
+            for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+                if (r < R) {
+                    float xf[8];
+                    float a = acc[r];
+                    qw4_unpack8(sx[r][lane], xf);
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        a = fmaf(wf[j], xf[j], a);
+                    }
+                    qw4_unpack8(sx[r][kGemvTileChunks + lane], xf);
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        a = fmaf(wf[8u + j], xf[j], a);
+                    }
+                    acc[r] = a;
+                }
+            }
+        }
+        if (h1) {
+            float wf[16];
+            qw4f_decode16(wq1, lut, wf);
+#pragma unroll
+            for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+                if (r < R) {
+                    float xf[8];
+                    float a = acc[r];
+                    qw4_unpack8(sx[r][lane + 32u], xf);
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        a = fmaf(wf[j], xf[j], a);
+                    }
+                    qw4_unpack8(sx[r][kGemvTileChunks + lane + 32u], xf);
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        a = fmaf(wf[8u + j], xf[j], a);
+                    }
+                    acc[r] = a;
+                }
+            }
+        }
+    }
+
+    if (!valid) {
+        return; // warp-uniform; no further block-level sync below
+    }
+    float sums[QW4_MAX_ROWS];
+#pragma unroll
+    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+        if (r < R) { // warp-uniform
+            sums[r] = qw4_warp_sum(acc[r]);
+        }
+    }
+    if (lane == 0u) {
+        const float rs = __ldg(&row_scale[n]);
+#pragma unroll 1
+        for (uint32_t r = 0u; r < R; ++r) {
+            qw4f_gemv_store(n, r, __fmul_rn(sums[r], rs), y, hc_x, hc_inj, p);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Large-N R = 2..8, k > 4096: 4 warps/block (128 threads, 4 outputs/block), 2-way K unroll, exact per-lane fmaf order.
+// ---------------------------------------------------------------------------------------------------------------
+__global__ void qw4_fp8row_gemv_bigk(const uint16_t* x, const uint8_t* w, const float* row_scale, void* y,
+                                     uint16_t* hc_x, const uint16_t* hc_inj, Qw4GemvParams p) {
 #if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200)
     __shared__ float lut[256];
     lut[threadIdx.x]        = qw4_e4m3_to_f32(threadIdx.x);
@@ -447,7 +572,12 @@ static cudaError_t launch_fp8row_gemv(cudaStream_t s, const Qw4GemvParams& p, co
         if (p.rows == 1u) {
             qw4_fp8row_gemv_r1<<<dim3(qw4_ceil_div(p.n, 8u)), dim3(256), 0, s>>>(x, w, row_scale, y, hc_x, hc_inj, p);
         } else {
-            qw4_fp8row_gemv<<<dim3(qw4_ceil_div(p.n, 4u)), dim3(128), 0, s>>>(x, w, row_scale, y, hc_x, hc_inj, p);
+            if (p.k <= 4096u) {
+                qw4_fp8row_gemv<<<dim3(qw4_ceil_div(p.n, 8u)), dim3(256), 0, s>>>(x, w, row_scale, y, hc_x, hc_inj, p);
+            } else {
+                qw4_fp8row_gemv_bigk<<<dim3(qw4_ceil_div(p.n, 4u)), dim3(128), 0, s>>>(x, w, row_scale, y, hc_x,
+                                                                                         hc_inj, p);
+            }
         }
     }
     return cudaGetLastError();

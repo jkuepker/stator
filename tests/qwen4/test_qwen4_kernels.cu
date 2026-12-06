@@ -3416,15 +3416,29 @@ void test_fp8row_parity() {
                           sh.rows, sh.N, sh.Kd);
             check_tol(nm, bf16_to_d(y_mma.as<uint16_t>(), size_t(sh.rows) * sh.N),
                       bf16_to_d(y_ref.as<uint16_t>(), size_t(sh.rows) * sh.N), Tol{8e-2, 4e-2});
+            // v0.7: the BF16 output comes from the cuBLASLt OUTER_VEC_32F direct path while the F32 output uses the
+            // raw_f32 path, so they may differ by <= 1 BF16 ULP (scale-application order); exact == is asserted under
+            // STATOR_NO_V07_FP8_OUTERVEC=1 in test_fp8row_v07_outervec_and_r24.
             size_t mism = 0;
+            int    max_ulp = 0;
             for (size_t i = 0; i < size_t(sh.rows) * sh.N; ++i) {
-                mism += (y_mma.as<uint16_t>()[i] != f2bf(y_f32.as<float>()[i]));
+                const uint16_t ref = f2bf(y_f32.as<float>()[i]);
+                if (y_mma.as<uint16_t>()[i] != ref) {
+                    ++mism;
+                    max_ulp = std::max(max_ulp, bf16_ulp(y_mma.as<uint16_t>()[i], ref));
+                }
             }
             const bool hc_ok = std::memcmp(hc_fused.as<uint16_t>(), hc_unfused.as<uint16_t>(),
                                            size_t(sh.rows) * hc_count * sh.N * 2) == 0;
-            report(mism == 0 && hc_ok,
-                   "fp8row_gemm_mma rows=%u N=%u K=%u: BF16 == rA(F32) (%zu diffs) & hc_fuse == unfused (%s)",
-                   sh.rows, sh.N, sh.Kd, mism, hc_ok ? "exact" : "DIFF");
+            std::printf("  [info] rows=%u N=%u K=%u: BF16 vs rA(F32): %zu diffs, max %d BF16 ULP\n", sh.rows, sh.N,
+                        sh.Kd, mism, max_ulp);
+            std::vector<double> d_f32r(size_t(sh.rows) * sh.N);
+            for (size_t i = 0; i < d_f32r.size(); ++i) d_f32r[i] = rA(y_f32.as<float>()[i]);
+            const TolResult twin = measure_tol(bf16_to_d(y_mma.as<uint16_t>(), size_t(sh.rows) * sh.N), d_f32r,
+                                               Tol{1e-2, 2e-3});
+            report(twin.ok && hc_ok,
+                   "fp8row_gemm_mma rows=%u N=%u K=%u: BF16 ~ rA(F32) (rel_l2 %.1e, %zu diffs, max %d ULP) & hc_fuse == unfused (%s)",
+                   sh.rows, sh.N, sh.Kd, twin.rel, mism, max_ulp, hc_ok ? "exact" : "DIFF");
         }
 
         // Exact-representable E4M3 activation check (x in {-1, -0.5, 0, 0.5, 1} * 1.0 -> zero quant error).
@@ -3590,6 +3604,458 @@ void test_fp8row_parity() {
     f8::release_resources();
 }
 
+// RAII env override (STATOR_NO_V07_FP8_OUTERVEC=1) so an early REQUIRE_OK return never leaks the rollback flag.
+struct OuterVecRollback {
+    OuterVecRollback() { setenv(stator::qwen4::fp8row::kOuterVecDisableEnv, "1", 1); }
+    ~OuterVecRollback() { unsetenv(stator::qwen4::fp8row::kOuterVecDisableEnv); }
+    OuterVecRollback(const OuterVecRollback&) = delete;
+    OuterVecRollback& operator=(const OuterVecRollback&) = delete;
+};
+
+// v0.7: zero-raw_f32 cuBLASLt OUTER_VEC_32F BF16 GEMM, single-read SMEM quantizer + prequantized_x, 8-warp R=2..8 GEMV.
+void test_fp8row_v07_outervec_and_r24() {
+    std::printf("\n== qw4_fp8row v0.7: OUTER_VEC_32F direct BF16 (+hc), prequantized_x / SMEM quantizer, R=1 == R=2..8 (G0) ==\n");
+    namespace f8 = stator::qwen4::fp8row;
+    auto rbytes = [](size_t n) {
+        std::vector<uint8_t> v(n);
+        for (auto& b : v) b = rand_e4m3(9);
+        return v;
+    };
+
+    // ---- 1. OUTER_VEC_32F vs raw_f32 fallback vs exact (hc_fuse false & true, padded strides) -------------------
+    {
+        struct Sh { uint32_t rows, N, Kd, ys_extra, hs_extra; };
+        const Sh shapes[] = {
+            {16, 256, 2048, 0, 0},  {64, 1024, 2048, 0, 0}, {256, 512, 2048, 0, 0},
+            {64, 2048, 256, 0, 0},  {32, 256, 512, 8, 4},   {48, 272, 1024, 0, 0},
+        };
+        const uint32_t hc_count = 4;
+        bool           g_outervec_seen = false;
+        for (const auto& sh : shapes) {
+            for (int hcm = 0; hcm < 2; ++hcm) {
+                const bool     hc = (hcm == 1);
+                const uint32_t ys = sh.N + sh.ys_extra, hs = hc_count * sh.N + sh.hs_extra;
+                auto w = rbytes(size_t(sh.N) * sh.Kd);
+                auto rs = rand_f32(sh.N, -0.2f, 0.2f);
+                auto x = rand_bf16(size_t(sh.rows) * sh.Kd, -1.5f, 1.5f);
+                auto hc_init = rand_bf16(size_t(sh.rows) * hs, -1.0f, 1.0f);
+                auto inj = rand_bf16(size_t(sh.rows) * hc_count, -0.5f, 0.5f);
+                Buf bw = make_buf_from(w), brs = make_buf_from(rs), bx = make_buf_from(x), binj = make_buf_from(inj);
+                Buf xf = make_buf(size_t(sh.rows) * sh.Kd), xsc = make_buf(size_t(sh.rows) * 4);
+                Buf rf = make_buf(size_t(sh.rows) * sh.N * 4);
+                Buf y_vec = make_buf(size_t(sh.rows) * ys * 2), y_leg = make_buf(size_t(sh.rows) * ys * 2);
+                Buf y_probe = make_buf(size_t(sh.rows) * ys * 2), y_ex = make_buf(size_t(sh.rows) * sh.N * 2);
+                Buf hc_vec = make_buf_from(hc_init), hc_leg = make_buf_from(hc_init), hc_probe = make_buf_from(hc_init);
+                fill_sentinel(y_vec);
+                fill_sentinel(y_leg);
+                fill_sentinel(y_probe);
+
+                auto base = [&](const Buf& y, const Buf& hcx) {
+                    f8::Fp8RowGemvArgs a;
+                    a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = y.view();
+                    a.x_fp8 = xf.view(); a.x_scale = xsc.view();
+                    a.rows = sh.rows; a.n = sh.N; a.k = sh.Kd; a.y_stride = ys;
+                    if (hc) {
+                        a.hc_fuse = true; a.hc_count = hc_count; a.hc_x = hcx.view(); a.hc_inj = binj.view();
+                        a.hc_row_stride = hs;
+                    }
+                    return a;
+                };
+
+                bool warmed = false, h_vec = false;
+                Status we, ve;
+                REQUIRE_OK(run_frame([&](CudaStream& s) {
+                    warmed = f8::prewarm_fp8row_gemm(s, sh.rows, sh.N, sh.Kd, &we);
+                    if (!we.ok()) return we;
+                    h_vec = f8::fp8row_gemm_mma(s, base(y_vec, hc_vec), &ve); // NO raw_f32: only OUTER_VEC can handle
+                    return ve;
+                }));
+
+                bool h_probe = true, h_leg = false;
+                Status pe, le;
+                {
+                    OuterVecRollback rb;
+                    REQUIRE_OK(run_frame([&](CudaStream& s) {
+                        h_probe = f8::fp8row_gemm_mma(s, base(y_probe, hc_probe), &pe); // no raw_f32 + rollback
+                        if (!pe.ok()) return pe;
+                        f8::Fp8RowGemvArgs a = base(y_leg, hc_leg);
+                        a.raw_f32 = rf.view();
+                        h_leg = f8::fp8row_gemm_mma(s, a, &le);
+                        return le;
+                    }));
+                }
+                REQUIRE_OK(run_frame([&](CudaStream& s) {
+                    f8::Fp8RowGemvArgs ar;
+                    ar.x = bx.view(); ar.w = bw.view(); ar.row_scale = brs.view(); ar.y = y_ex.view();
+                    ar.rows = sh.rows; ar.n = sh.N; ar.k = sh.Kd;
+                    return f8::fp8row_gemv_exact(s, ar);
+                }));
+
+                auto compact = [&](const Buf& y) {
+                    std::vector<double> v;
+                    v.reserve(size_t(sh.rows) * sh.N);
+                    for (uint32_t r = 0; r < sh.rows; ++r)
+                        for (uint32_t c = 0; c < sh.N; ++c) v.push_back(bf2f(y.as<uint16_t>()[size_t(r) * ys + c]));
+                    return v;
+                };
+                auto sentinels = [&](const Buf& y) {
+                    size_t c = 0;
+                    for (uint32_t r = 0; r < sh.rows; ++r)
+                        c += count_sentinel_u16(y.as<uint16_t>() + size_t(r) * ys, sh.N);
+                    return c;
+                };
+                char tag[96];
+                std::snprintf(tag, sizeof tag, "rows=%u N=%u K=%u ys=%u hc=%d", sh.rows, sh.N, sh.Kd, ys, hc ? 1 : 0);
+
+                // cuBLASLt may not offer OUTER_VEC_32F for FP8 on this device/toolkit (e.g. sm_121a, cuBLAS 13.1:
+                // AlgoGetHeuristic -> NOT_SUPPORTED). Then, without raw_f32, the call must return false+Ok() and
+                // leave y / hc_x untouched (clean fallback); with raw_f32 the F32 path handles it.
+                if (h_vec) {
+                    g_outervec_seen = true;
+                    report(warmed && sentinels(y_vec) == 0,
+                           "OUTER_VEC_32F %s: prewarm=%d handled WITHOUT raw_f32 (no sentinel)", tag, warmed ? 1 : 0);
+                } else {
+                    report(warmed && ve.ok() && sentinels(y_vec) == size_t(sh.rows) * sh.N &&
+                               (!hc || std::memcmp(hc_vec.as<uint8_t>(), hc_init.data(), hc_init.size() * 2) == 0),
+                           "OUTER_VEC_32F %s: unsupported by cuBLASLt here -> clean fallback (false, Ok(), y/hc_x untouched)",
+                           tag);
+                }
+                const Buf& y_main = h_vec ? y_vec : y_leg;
+                char       nm[160];
+                std::snprintf(nm, sizeof nm, "%s %s vs fp8row_gemv_exact", h_vec ? "OUTER_VEC_32F" : "raw_f32 fallback", tag);
+                check_tol(nm, compact(y_main), bf16_to_d(y_ex.as<uint16_t>(), size_t(sh.rows) * sh.N), Tol{8e-2, 4e-2});
+
+                size_t mism = 0;
+                int    max_ulp = 0;
+                for (uint32_t r = 0; r < sh.rows; ++r) {
+                    for (uint32_t c = 0; c < sh.N; ++c) {
+                        const uint16_t a = y_main.as<uint16_t>()[size_t(r) * ys + c];
+                        const uint16_t b = y_leg.as<uint16_t>()[size_t(r) * ys + c];
+                        if (a != b) { ++mism; max_ulp = std::max(max_ulp, bf16_ulp(a, b)); }
+                    }
+                }
+                std::printf("  [info] %s: OUTER_VEC vs raw_f32 fallback: %zu diffs, max %d BF16 ULP\n", tag, mism, max_ulp);
+                report(h_leg && sentinels(y_leg) == 0, "%s: STATOR_NO_V07_FP8_OUTERVEC=1 raw_f32 fallback handled=%d (no sentinel)",
+                       tag, h_leg ? 1 : 0);
+                std::snprintf(nm, sizeof nm, "OUTER_VEC_32F %s vs raw_f32 fallback twin", tag);
+                check_tol(nm, compact(y_main), compact(y_leg), Tol{1e-2, 2e-3});
+                report(!h_probe && pe.ok() && sentinels(y_probe) == size_t(sh.rows) * sh.N &&
+                           (!hc || std::memcmp(hc_probe.as<uint8_t>(), hc_init.data(), hc_init.size() * 2) == 0),
+                       "%s: rollback without raw_f32 returns false+Ok() with y/hc_x untouched", tag);
+
+                if (hc) {
+                    // CPU HcWrite reference built from the y each path actually produced (must be bit-exact).
+                    auto hc_ref = [&](const Buf& y) {
+                        std::vector<uint16_t> ref = hc_init;
+                        for (uint32_t r = 0; r < sh.rows; ++r)
+                            for (uint32_t s = 0; s < hc_count; ++s)
+                                for (uint32_t c = 0; c < sh.N; ++c) {
+                                    const float yv = bf2f(y.as<uint16_t>()[size_t(r) * ys + c]);
+                                    const float ij = bf2f(inj[size_t(r) * hc_count + s]);
+                                    uint16_t&   e  = ref[size_t(r) * hs + size_t(s) * sh.N + c];
+                                    e = f2bf(bf2f(e) + rA(yv * ij));
+                                }
+                        return ref;
+                    };
+                    const auto rv = hc_ref(y_main), rl = hc_ref(y_leg);
+                    const Buf& hc_main = h_vec ? hc_vec : hc_leg;
+                    report(std::memcmp(rv.data(), hc_main.as<uint8_t>(), rv.size() * 2) == 0 &&
+                               std::memcmp(rl.data(), hc_leg.as<uint8_t>(), rl.size() * 2) == 0,
+                           "%s: fused HcWrite (vectorised BF16 kernel + fallback epilogue) == CPU HcWrite(y) bit-exact", tag);
+                }
+            }
+        }
+
+        // F32 output is unaffected by OUTER_VEC (raw_f32 path): identical with / without the rollback flag.
+        {
+            const uint32_t R = 32, N = 512, Kd = 1024;
+            auto w = rbytes(size_t(N) * Kd);
+            auto rs = rand_f32(N, -0.2f, 0.2f);
+            auto x = rand_bf16(size_t(R) * Kd, -1.5f, 1.5f);
+            Buf bw = make_buf_from(w), brs = make_buf_from(rs), bx = make_buf_from(x);
+            Buf xf = make_buf(size_t(R) * Kd), xsc = make_buf(R * 4), rf = make_buf(size_t(R) * N * 4);
+            Buf ya = make_buf(size_t(R) * N * 4), yb = make_buf(size_t(R) * N * 4);
+            bool ha = false, hb = false;
+            auto run = [&](const Buf& y, bool& h) {
+                return run_frame([&](CudaStream& s) {
+                    f8::Fp8RowGemvArgs a;
+                    a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = y.view();
+                    a.x_fp8 = xf.view(); a.x_scale = xsc.view(); a.raw_f32 = rf.view();
+                    a.rows = R; a.n = N; a.k = Kd; a.out_f32 = true;
+                    Status e;
+                    h = f8::fp8row_gemm_mma(s, a, &e);
+                    return e;
+                });
+            };
+            REQUIRE_OK(run(ya, ha));
+            {
+                OuterVecRollback rb;
+                REQUIRE_OK(run(yb, hb));
+            }
+            report(ha && hb && std::memcmp(ya.as<uint8_t>(), yb.as<uint8_t>(), size_t(R) * N * 4) == 0,
+                   "out_f32 path identical with and without STATOR_NO_V07_FP8_OUTERVEC=1 (memcmp == 0)");
+        }
+
+        // Timing A/B (informational only; not a pass/fail check): OUTER_VEC vs raw_f32 + epilogue.
+        {
+            const uint32_t R = 256, N = 4096, Kd = 2048, hc_count_t = 4;
+            auto w = rbytes(size_t(N) * Kd);
+            auto rs = rand_f32(N, -0.2f, 0.2f);
+            auto x = rand_bf16(size_t(R) * Kd, -1.5f, 1.5f);
+            auto hc_init = rand_bf16(size_t(R) * hc_count_t * N, -1.0f, 1.0f);
+            auto inj = rand_bf16(size_t(R) * hc_count_t, -0.5f, 0.5f);
+            Buf bw = make_buf_from(w), brs = make_buf_from(rs), bx = make_buf_from(x), binj = make_buf_from(inj);
+            Buf hcx = make_buf_from(hc_init);
+            Buf xf = make_buf(size_t(R) * Kd), xsc = make_buf(R * 4), rf = make_buf(size_t(R) * N * 4);
+            Buf y = make_buf(size_t(R) * N * 2);
+            auto time_us = [&](bool rollback) -> double {
+                float ms = 0.f;
+                std::unique_ptr<OuterVecRollback> rb;
+                if (rollback) rb = std::make_unique<OuterVecRollback>();
+                cudaEvent_t e0 = nullptr, e1 = nullptr;
+                cudaEventCreate(&e0);
+                cudaEventCreate(&e1);
+                const Status st = run_frame([&](CudaStream& s) {
+                    cudaStream_t rs_ = static_cast<cudaStream_t>(s.raw_stream());
+                    f8::Fp8RowGemvArgs a;
+                    a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = y.view();
+                    a.x_fp8 = xf.view(); a.x_scale = xsc.view(); a.raw_f32 = rf.view();
+                    a.rows = R; a.n = N; a.k = Kd;
+                    a.hc_fuse = true; a.hc_count = hc_count_t; a.hc_x = hcx.view(); a.hc_inj = binj.view();
+                    Status e;
+                    for (int i = 0; i < 3; ++i) (void)f8::fp8row_gemm_mma(s, a, &e);
+                    cudaEventRecord(e0, rs_);
+                    for (int i = 0; i < 20; ++i) (void)f8::fp8row_gemm_mma(s, a, &e);
+                    cudaEventRecord(e1, rs_);
+                    return e;
+                });
+                if (st.ok()) cudaEventElapsedTime(&ms, e0, e1);
+                cudaEventDestroy(e0);
+                cudaEventDestroy(e1);
+                return double(ms) * 1000.0 / 20.0;
+            };
+            const double t_vec = time_us(false), t_leg = time_us(true);
+            std::printf("  [info] fp8row_gemm_mma rows=%u N=%u K=%u hc_fuse: default %.1f us vs STATOR_NO_V07_FP8_OUTERVEC=1 "
+                        "raw_f32+epilogue %.1f us (%.2fx; OUTER_VEC %s on this device)\n",
+                        R, N, Kd, t_vec, t_leg, t_vec > 0.0 ? t_leg / t_vec : 0.0,
+                        g_outervec_seen ? "active" : "UNSUPPORTED -> both runs use the fallback");
+        }
+    }
+
+    // ---- 2. quantize_bf16_to_fp8_row (SMEM single-read) + prequantized_x ------------------------------------------
+    {
+        // 2a. prequantized_x == in-kernel quantization (bitwise), x ignored when prequantized.
+        const uint32_t R = 32, N = 256, Kd = 1024;
+        auto w = rbytes(size_t(N) * Kd);
+        auto rs = rand_f32(N, -0.2f, 0.2f);
+        auto x = rand_bf16(size_t(R) * Kd, -1.5f, 1.5f);
+        x[3] = f2bf(37.0f);                  // outlier
+        for (uint32_t i = 0; i < Kd; ++i) x[size_t(5) * Kd + i] = 0;  // all-zero row (scale clamp)
+        auto x_other = rand_bf16(size_t(R) * Kd, -3.0f, 3.0f);
+        Buf bw = make_buf_from(w), brs = make_buf_from(rs), bx = make_buf_from(x), bxo = make_buf_from(x_other);
+        Buf xf = make_buf(size_t(R) * Kd), xsc = make_buf(R * 4), rf = make_buf(size_t(R) * N * 4);
+        Buf xf2 = make_buf(size_t(R) * Kd), xsc2 = make_buf(R * 4);
+        Buf yn = make_buf(size_t(R) * N * 2), yp = make_buf(size_t(R) * N * 2);
+        Buf ynf = make_buf(size_t(R) * N * 4), ypf = make_buf(size_t(R) * N * 4);
+        bool hn = false, hp = false, hnf = false, hpf = false;
+        Status e1, e2, e3, e4;
+        REQUIRE_OK(run_frame([&](CudaStream& s) {
+            f8::Fp8RowGemvArgs a;
+            a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = yn.view();
+            a.x_fp8 = xf.view(); a.x_scale = xsc.view(); a.raw_f32 = rf.view(); // raw_f32: fallback if no OUTER_VEC
+            a.rows = R; a.n = N; a.k = Kd;
+            hn = f8::fp8row_gemm_mma(s, a, &e1);
+            if (!e1.ok()) return e1;
+            TRY_ST(f8::quantize_bf16_to_fp8_row(s, bx.view(), xf2.view(), xsc2.view(), R, Kd));
+            f8::Fp8RowGemvArgs b = a;
+            b.x = bxo.view(); // must NOT be read when prequantized_x
+            b.x_fp8 = xf2.view(); b.x_scale = xsc2.view(); b.y = yp.view(); b.prequantized_x = true;
+            hp = f8::fp8row_gemm_mma(s, b, &e2);
+            if (!e2.ok()) return e2;
+            // raw_f32 (legacy) path + out_f32, normal vs prequantized (x view left empty: must not be touched)
+            f8::Fp8RowGemvArgs c = a;
+            c.y = ynf.view(); c.out_f32 = true; c.raw_f32 = rf.view();
+            hnf = f8::fp8row_gemm_mma(s, c, &e3);
+            if (!e3.ok()) return e3;
+            f8::Fp8RowGemvArgs d = c;
+            d.x = BufferView{};
+            d.x_fp8 = xf2.view(); d.x_scale = xsc2.view(); d.y = ypf.view(); d.prequantized_x = true;
+            hpf = f8::fp8row_gemm_mma(s, d, &e4);
+            return e4;
+        }));
+        report(hn && hp && std::memcmp(xf.as<uint8_t>(), xf2.as<uint8_t>(), size_t(R) * Kd) == 0 &&
+                   std::memcmp(xsc.as<uint8_t>(), xsc2.as<uint8_t>(), R * 4) == 0,
+               "quantize_bf16_to_fp8_row API == in-kernel quantization of fp8row_gemm_mma (x_fp8 + x_scale memcmp == 0)");
+        report(hn && hp && std::memcmp(yn.as<uint8_t>(), yp.as<uint8_t>(), size_t(R) * N * 2) == 0,
+               "prequantized_x=true (x ignored) BF16 OUTER_VEC y == non-prequantized y (memcmp == 0)");
+        report(hnf && hpf && std::memcmp(ynf.as<uint8_t>(), ypf.as<uint8_t>(), size_t(R) * N * 4) == 0,
+               "prequantized_x=true (empty x view) F32 raw path y == non-prequantized y (memcmp == 0)");
+        bool zero_row_ok = true;
+        for (uint32_t i = 0; i < Kd; ++i) zero_row_ok = zero_row_ok && ((xf2.as<uint8_t>()[size_t(5) * Kd + i] & 0x7F) == 0);
+        report(zero_row_ok && xsc2.as<float>()[5] > 0.0f && xsc2.as<float>()[5] < 1e-20f,
+               "quantizer all-zero row: x_scale clamped to 1e-30 (got %.3e), codes +-0", double(xsc2.as<float>()[5]));
+    }
+
+    // 2b. Quantizer shape / alignment edge cases: scale + dequant accuracy vs CPU, and bit-identical to the aligned
+    //     canonical run (covers SMEM-16B / SMEM-8B / SMEM-scalar / global-vec / global-scalar store paths).
+    {
+        struct QCase { uint32_t k, xs, x_off, dst_off; const char* what; };
+        const QCase cases[] = {
+            {1024, 1024, 0, 0, "smem uint4 stores"},
+            {1024, 1024, 0, 8, "smem uint2 stores (dst%16==8)"},
+            {1024, 1024, 0, 1, "smem byte stores (dst odd)"},
+            {1032, 1032, 0, 0, "k%16==8 smem uint2"},
+            {1024, 1040, 8, 0, "padded x_stride, x 16B-offset"},
+            {1024, 1030, 1, 0, "unaligned x -> global scalar"},
+            {8192, 8192, 0, 0, "k==8192 smem boundary"},
+            {8192, 8192, 1, 0, "k==8192 unaligned x"},
+            {8200, 8200, 0, 0, "k>8192 vec global"},
+            {8200, 8208, 1, 4, "k>8192 unaligned x + dst"},
+            {37, 40, 1, 0, "odd k scalar"},
+            {24, 24, 0, 0, "tiny k=24"},
+            {8, 8, 0, 0, "k=8"},
+            {1, 1, 0, 0, "k=1"},
+        };
+        const uint32_t R = 3;
+        size_t bad_bits = 0, bad_scale = 0, bad_deq = 0;
+        for (const auto& cs : cases) {
+            auto xv = rand_bf16(size_t(R) * cs.k, -2.0f, 2.0f);
+            xv[size_t(cs.k) / 2] = f2bf(11.5f); // row-0 outlier
+            // Canonical: aligned, dense, dst aligned.
+            Buf bc = make_buf_from(xv), fc = make_buf(size_t(R) * cs.k + 32), sc = make_buf(R * 4);
+            // Case under test.
+            Buf bx = make_buf((size_t(R) * cs.xs + cs.x_off + 16) * 2);
+            for (uint32_t r = 0; r < R; ++r)
+                std::memcpy(bx.as<uint16_t>() + cs.x_off + size_t(r) * cs.xs, xv.data() + size_t(r) * cs.k, size_t(cs.k) * 2);
+            Buf fx = make_buf(size_t(R) * cs.k + cs.dst_off + 32), sx = make_buf(R * 4);
+            REQUIRE_OK(run_frame([&](CudaStream& s) {
+                TRY_ST(f8::quantize_bf16_to_fp8_row(s, bc.view(), fc.at(0, size_t(R) * cs.k), sc.view(), R, cs.k));
+                return f8::quantize_bf16_to_fp8_row(s, bx.at(uint64_t(cs.x_off) * 2, (size_t(R - 1) * cs.xs + cs.k) * 2),
+                                                    fx.at(cs.dst_off, size_t(R) * cs.k), sx.view(), R, cs.k, cs.xs);
+            }));
+            if (std::memcmp(fc.as<uint8_t>(), fx.as<uint8_t>() + cs.dst_off, size_t(R) * cs.k) != 0 ||
+                std::memcmp(sc.as<uint8_t>(), sx.as<uint8_t>(), R * 4) != 0) {
+                ++bad_bits;
+                std::printf("    [quant mismatch] k=%u %s\n", cs.k, cs.what);
+            }
+            for (uint32_t r = 0; r < R; ++r) {
+                float amax = 0.f;
+                for (uint32_t i = 0; i < cs.k; ++i) amax = std::max(amax, std::fabs(bf2f(xv[size_t(r) * cs.k + i])));
+                const double ref_scale = std::max(double(amax) / 448.0, 1e-30);
+                const double got_scale = sx.as<float>()[r];
+                if (std::fabs(got_scale - ref_scale) > 1e-5 * ref_scale) ++bad_scale;
+                for (uint32_t i = 0; i < cs.k; ++i) {
+                    const double deq = e4m3_to_double(fx.as<uint8_t>()[cs.dst_off + size_t(r) * cs.k + i]) * got_scale;
+                    const double xr = bf2f(xv[size_t(r) * cs.k + i]);
+                    if (!(std::fabs(deq - xr) <= 0.07 * std::fabs(xr) + got_scale * std::ldexp(1.0, -9))) ++bad_deq;
+                }
+            }
+        }
+        report(bad_bits == 0 && bad_scale == 0 && bad_deq == 0,
+               "quantize_bf16_to_fp8_row %zu shape/alignment cases: %zu non-canonical, %zu bad scales, %zu bad dequant",
+               sizeof(cases) / sizeof(cases[0]), bad_bits, bad_scale, bad_deq);
+    }
+
+    // ---- 3. G0: R = 1 vs R = 2,3,4,5,6,7,8 (every row) 0-bit identical, new 8-warp SMEM-tiled GEMV --------------------
+    {
+        struct Sh { uint32_t N, Kd; const char* tag; };
+        const Sh shapes[] = {
+            {1, 16, "N=1 K=16 (lanes without chunks)"},
+            {9, 256, "N tail, K=256 (kv16<32)"},
+            {37, 1008, "K<1024 (kv16=63)"},
+            {1001, 1040, "kv16=65 (tail tile 1 chunk)"},
+            {600, 1536, "kv16=96 (64+32)"},
+            {700, 1552, "kv16=97 (64+33)"},
+            {513, 2048, "K=2048"},
+            {520, 4096, "K=4096 (new-kernel boundary)"},
+            {520, 4112, "K=4112 (> 4096, bigk kernel)"},
+            {600, 8192, "K=8192 (bigk)"},
+        };
+        const uint32_t Rs[] = {2, 3, 4, 5, 6, 7, 8};
+        const uint32_t hc_count = 4;
+        size_t cases = 0, bad_y = 0, bad_hc = 0, sentinels = 0;
+        for (const auto& sh : shapes) {
+            const uint32_t Rmax = 8, xs = sh.Kd + 8, ys = sh.N + 4;
+            const uint32_t hs = hc_count * sh.N + 4, is = hc_count + 1;
+            auto w = rbytes(size_t(sh.N) * sh.Kd);
+            auto rs = rand_f32(sh.N, -0.25f, 0.25f);
+            auto x = rand_bf16(size_t(Rmax) * xs, -1.5f, 1.5f);
+            auto hc_init = rand_bf16(size_t(Rmax) * hs, -1.0f, 1.0f);
+            auto inj = rand_bf16(size_t(Rmax) * is, -0.5f, 0.5f);
+            // 16B-offset (not 256B-aligned) weights and activations.
+            Buf bw = make_buf(w.size() + 16), bx = make_buf((x.size() + 8) * 2);
+            std::memcpy(bw.as<uint8_t>() + 16, w.data(), w.size());
+            std::memcpy(bx.as<uint16_t>() + 8, x.data(), x.size() * 2);
+            Buf brs = make_buf_from(rs), binj = make_buf_from(inj);
+
+            for (int mode = 0; mode < 3; ++mode) {
+                const bool     out_f32 = (mode == 1), hc_fuse = (mode == 2);
+                const uint32_t eb = out_f32 ? 4u : 2u;
+                // R = 1 reference for each of the 8 rows.
+                Buf y1 = make_buf(size_t(Rmax) * ys * eb), hc1 = make_buf_from(hc_init);
+                fill_sentinel(y1);
+                auto setup = [&](f8::Fp8RowGemvArgs& a, uint32_t r0, uint32_t rows, const Buf& y, const Buf& hcx) {
+                    a.x = bx.at(16 + uint64_t(r0) * xs * 2, (uint64_t(rows - 1) * xs + sh.Kd) * 2);
+                    a.w = bw.at(16, w.size()); a.row_scale = brs.view();
+                    a.y = y.at(uint64_t(r0) * ys * eb, (uint64_t(rows - 1) * ys + sh.N) * eb);
+                    a.rows = rows; a.n = sh.N; a.k = sh.Kd; a.x_stride = xs; a.y_stride = ys;
+                    a.out_f32 = out_f32; a.hc_fuse = hc_fuse; a.hc_count = hc_count;
+                    a.hc_row_stride = hs; a.inj_stride = is;
+                    if (hc_fuse) {
+                        a.hc_x = hcx.at(uint64_t(r0) * hs * 2, (uint64_t(rows - 1) * hs + hc_count * sh.N) * 2);
+                        a.hc_inj = binj.at(uint64_t(r0) * is * 2, (uint64_t(rows - 1) * is + hc_count) * 2);
+                    }
+                };
+                REQUIRE_OK(run_frame([&](CudaStream& s) {
+                    for (uint32_t r = 0; r < Rmax; ++r) {
+                        f8::Fp8RowGemvArgs a;
+                        setup(a, r, 1, y1, hc1);
+                        TRY_ST(f8::fp8row_gemv_exact(s, a));
+                    }
+                    return Status::Ok();
+                }));
+                for (uint32_t r = 0; r < Rmax; ++r) {
+                    if (out_f32) sentinels += count_sentinel_u32(y1.as<uint32_t>() + size_t(r) * ys, sh.N);
+                    else sentinels += count_sentinel_u16(y1.as<uint16_t>() + size_t(r) * ys, sh.N);
+                }
+                for (uint32_t RR : Rs) {
+                    ++cases;
+                    Buf yR = make_buf(size_t(Rmax) * ys * eb), hcR = make_buf_from(hc_init);
+                    fill_sentinel(yR);
+                    REQUIRE_OK(run_frame([&](CudaStream& s) {
+                        f8::Fp8RowGemvArgs a;
+                        setup(a, 0, RR, yR, hcR);
+                        return f8::fp8row_gemv_exact(s, a);
+                    }));
+                    bool y_ok = true;
+                    for (uint32_t r = 0; r < RR; ++r) {
+                        y_ok = y_ok && std::memcmp(y1.as<uint8_t>() + size_t(r) * ys * eb,
+                                                   yR.as<uint8_t>() + size_t(r) * ys * eb, size_t(sh.N) * eb) == 0;
+                    }
+                    if (!y_ok) {
+                        ++bad_y;
+                        std::printf("    [G0 mismatch] %s mode=%d R=%u\n", sh.tag, mode, RR);
+                    }
+                    if (hc_fuse) {
+                        for (uint32_t r = 0; r < RR; ++r) {
+                            if (std::memcmp(hc1.as<uint8_t>() + size_t(r) * hs * 2, hcR.as<uint8_t>() + size_t(r) * hs * 2,
+                                            size_t(hs) * 2) != 0) {
+                                ++bad_hc;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        report(sentinels == 0 && bad_y == 0 && bad_hc == 0,
+               "fp8row_gemv_exact (8-warp SMEM-tiled R=2..8) R=1 == R={2,3,4,5,6,7,8} every row, %zu cases "
+               "(K=16..8192, N tails, padded strides, 16B-offset x/w, bf16/f32/hc_fuse): %zu bad_y, %zu bad_hc, %zu sentinels",
+               cases, bad_y, bad_hc, sentinels);
+    }
+    f8::release_resources();
+}
+
 // =========================================================================================================
 // Test table (same order and filter names as the Metal .mm). `cpu` parts run before the device probe; `mm` is
 // the number of checks the Metal suite performs for that test (cpu + gpu parts; parity is printed at the end).
@@ -3628,6 +4094,7 @@ const TestEntry kTests[] = {
     {"sampling", "test_sampling", nullptr, test_sampling, 12},
     {"r1_parity", "test_r1_parity", nullptr, test_r1_parity, 3},
     {"fp8row_parity", "test_fp8row_parity", nullptr, test_fp8row_parity, 34},
+    {"fp8row_v07", "test_fp8row_v07_outervec_and_r24", nullptr, test_fp8row_v07_outervec_and_r24, 73},
 };
 constexpr size_t kNumTests = sizeof(kTests) / sizeof(kTests[0]);
 

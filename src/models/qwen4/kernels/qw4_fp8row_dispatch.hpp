@@ -12,8 +12,10 @@
 //     qw4_bf16_to_fp8_row -> cuBLASLt FP8 TN GEMM (`CUBLAS_COMPUTE_32F` -> F32) -> qw4_fp8row_epilogue
 //     (per-row x_scale * per-output row_scale + optional non-ftz `qw4_hc_write_elem` HcWrite).
 //
-// Rollback flag: STATOR_NO_V06_FP8_DENSE_TC = 1 | true | TRUE | True | yes | YES | Yes | on | ON | On disables the
-// MMA fast path (re-read on every call).
+// Rollback flags (re-read on every call):
+//   STATOR_NO_V06_FP8_DENSE_TC = 1 | true | TRUE | True | yes | YES | Yes | on | ON | On disables the MMA fast path.
+//   STATOR_NO_V07_FP8_OUTERVEC = (same spellings) disables the zero-raw_f32 cuBLASLt OUTER_VEC_32F BF16-direct GEMM
+//   (v0.7) and restores the v0.6 raw_f32 -> qw4_fp8row_epilogue path.
 
 #include "stator/cuda_ctx.hpp"
 #include "stator/types.hpp"
@@ -24,12 +26,16 @@ namespace stator::qwen4::fp8row {
 
 inline constexpr uint32_t    kMmaMinRows   = 16;                           // MMA fast path minimum rows
 inline constexpr const char* kTcDisableEnv = "STATOR_NO_V06_FP8_DENSE_TC"; // rollback flag
+inline constexpr const char* kOuterVecDisableEnv = "STATOR_NO_V07_FP8_OUTERVEC"; // v0.7 rollback flag
 
 // True iff `v` is one of the accepted "disable" spellings.
 bool env_value_disables(const char* v) noexcept;
 
 // Fast MMA path enabled? Re-reads STATOR_NO_V06_FP8_DENSE_TC on every call (never cached).
 bool tc_fp8_enabled() noexcept;
+
+// cuBLASLt OUTER_VEC_32F BF16-direct GEMM enabled? Re-reads STATOR_NO_V07_FP8_OUTERVEC on every call (never cached).
+bool outervec_fp8_enabled() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Dense FP8_Row projection arguments:
@@ -46,7 +52,7 @@ struct Fp8RowGemvArgs {
     BufferView hc_inj;             // BF16 [rows, inj_stride]    (hc_fuse only)
     BufferView x_fp8;              // U8 [rows, k]   scratch for MMA
     BufferView x_scale;            // F32 [rows]     scratch for MMA
-    BufferView raw_f32;            // F32 [rows, n]  scratch for MMA
+    BufferView raw_f32;            // F32 [rows, n]  scratch for MMA (optional on the BF16 OUTER_VEC path)
     uint32_t   rows          = 1;
     uint32_t   n             = 0;
     uint32_t   k             = 0;
@@ -57,6 +63,9 @@ struct Fp8RowGemvArgs {
     uint32_t   hc_count      = 4;
     uint32_t   hc_row_stride = 0;  // 0 => hc_count * n
     uint32_t   inj_stride    = 0;  // 0 => hc_count
+    // true => `x_fp8` / `x_scale` already hold quantize_bf16_to_fp8_row(x) (dense [rows, k] / [rows]); fp8row_gemm_mma
+    // skips re-quantizing and does not read `x` (which stays the BF16 source for the exact fallback).
+    bool       prequantized_x = false;
 };
 
 // IEEE-strict rows-exact FP8_Row GEMV (chunked into <= 8-row launches for any rows >= 1; k % 16 == 0, x_stride % 8 == 0,
@@ -66,13 +75,23 @@ Status fp8row_gemv_exact(CudaStream& s, const Fp8RowGemvArgs& a);
 // Explicit alias for callers emphasising arbitrary rows >= 1 chunking.
 Status fp8row_gemv_exact_chunked(CudaStream& s, const Fp8RowGemvArgs& a);
 
-// Fast-math cuBLASLt FP8 TN GEMM -> F32 -> scaled epilogue (+ optional fused HcWrite).
+// Fast-math cuBLASLt FP8 TN GEMM. BF16 output: OUTER_VEC_32F (A = row_scale, B = x_scale) straight into `y` (zero
+// raw_f32; + optional vectorised non-ftz HcWrite from BF16 y). F32 output / OUTER_VEC unsupported or disabled: raw F32
+// -> scaled epilogue (needs `raw_f32`).
 // Returns false with `err` OK when disabled by env, rows < 16, unsupported shape/alignment, missing scratch, or no
 // cuBLASLt FP8 algorithm (leaving caller-visible `y` / `hc_x` untouched).
 bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err = nullptr);
 
+// Per-row dynamic BF16 -> FP8 E4M3 activation quantizer used by fp8row_gemm_mma: x_scale[r] = max(amax_r / 448, 1e-30),
+// x_fp8[r, :] = e4m3_satfinite(x[r, :] * (1 / x_scale[r])). x_fp8 is dense [rows, k], x_scale F32 [rows]; x_stride 0 => k.
+// Any k >= 1 is accepted (x 2B-aligned, x_scale 4B-aligned); k <= 8192 reads x from DRAM once (SMEM row cache).
+// Enqueues one kernel on `s`; CUDA-Graph capturable.
+Status quantize_bf16_to_fp8_row(CudaStream& s, const BufferView& x, const BufferView& x_fp8, const BufferView& x_scale,
+                                uint32_t rows, uint32_t k, uint32_t x_stride = 0);
+
 // Pre-allocates the per-stream cuBLASLt workspace + caches the FP8 heuristic algorithm BEFORE CUDA Graph capture.
-// Enqueues nothing on `s` and touches no caller tensors; returns true when a cuBLASLt plan was cached.
+// Enqueues nothing on `s` and touches no caller tensors; prewarms BOTH the BF16 OUTER_VEC and the F32 raw plans and
+// returns true when at least one cuBLASLt plan is usable.
 bool prewarm_fp8row_gemm(CudaStream& s, uint32_t rows, uint32_t n, uint32_t k, Status* err = nullptr);
 
 // Frees cached cuBLASLt handles / workspaces (call at engine shutdown before the CUDA context dies).
