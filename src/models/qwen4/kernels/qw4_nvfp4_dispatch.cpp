@@ -476,7 +476,7 @@ bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs
     QW4N_MREQUIRE(D > 0u && I > 0u && E > 0u && Is > 0u, "nvfp4_moe_mma: empty shape");
     QW4N_MREQUIRE(E <= 1024u && K > 0u && K <= 16u && K <= E, "nvfp4_moe_mma: bad n_experts / top_k");
     if ((D % kNvfp4KAlign) != 0u || (I % kNvfp4KAlign) != 0u || (Is % 8u) != 0u) {
-        return false; // MMA tiling (64-wide N tiles, 32-wide K steps) / uint4 GEMV loads impossible: not handled
+        return false; // MMA tiling (64-wide N tiles, 64-wide K steps) / uint4 GEMV loads impossible: not handled
     }
     const uint64_t P = uint64_t(R) * K;
     if (P > 0xFFFFFFFFull || detail::nvfp4_ws_layout(R, K, E).max_tiles > 65535u || R > 65535u) {
@@ -488,8 +488,10 @@ bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs
     // Vector-load alignment of the fast kernels (else: not handled).
     if (!aligned(a.x, 16u) || !aligned(a.h, 16u) || !aligned(a.sh_h, 16u) || !aligned(a.w_router, 16u) ||
         !aligned(a.w_sh_gate, 16u) || !aligned(a.w_sh_up, 16u) || !aligned(a.w_sh_down, 16u) ||
-        !aligned(a.w_sh_gate_scalar, 16u) || !aligned(ew.w_gate, 4u) || !aligned(ew.w_up, 4u) ||
-        !aligned(ew.w_down, 4u) || !tensor_scales_aligned(ew) || !aligned(a.y_experts, 4u) || !aligned(a.ids, 4u)) {
+        !aligned(a.w_sh_gate_scalar, 16u) || !aligned(ew.w_gate, 16u) || !aligned(ew.w_up, 16u) ||
+        !aligned(ew.w_down, 16u) || !aligned(ew.s_gate_block, 2u) || !aligned(ew.s_up_block, 2u) ||
+        !aligned(ew.s_down_block, 2u) || !tensor_scales_aligned(ew) || !aligned(a.y_experts, 4u) ||
+        !aligned(a.ids, 4u)) {
         return false;
     }
 
