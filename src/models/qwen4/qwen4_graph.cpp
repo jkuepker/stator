@@ -32,6 +32,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <initializer_list>
 #include <limits>
 #include <mutex>
 #include <random>
@@ -221,6 +222,7 @@ struct Qwen4Engine::Impl {
         CudaBuffer m_logits, m_ids, m_w, m_probs, m_union, m_ucount, m_h, m_ye, m_shg, m_shu, m_shh, m_sho, m_shgate,
                    m_group_ws;
         CudaBuffer m_fp8_x, m_fp8_xs, m_fp8_raw;
+        CudaBuffer m_nvfp4_wfp8, m_nvfp4_wrs; // v0.8 NVFP4 dense W4A8: FP8 dequant of one weight + its per-row scales
         CudaBuffer ple_e[kPleStagingBuffers], ple_kp, ple_kn, ple_qn, ple_v, ple_g, ple_gn;
         CudaBuffer h, inv_freq;
         CudaBuffer dump;  // lazily allocated: [L, R, W] BF16 (collect_layers)
@@ -247,6 +249,11 @@ struct Qwen4Engine::Impl {
         RequestMetrics    m;
         Clock::time_point t0, t_dec;
         bool              done = false;
+        // v0.8: false while this request is routed through the batched R = 1 decode (concurrency >= 2) instead of serial
+        // MTP spec_step. Recomputed by worker_loop every iteration; MTP-side draft state (spec_xprev, MTP KV / QSA plane)
+        // simply goes stale while false, which can only lower acceptance (every draft is re-verified by the exact trunk
+        // pass), never change a T = 0 token.
+        bool              mtp_eligible = true;
     };
     struct Pending {
         GenerationRequest req;
@@ -352,17 +359,35 @@ struct Qwen4Engine::Impl {
                                                  static_cast<uint32_t>(E))),
             &sc.m_group_ws));
         {
-            const uint64_t fp8_max_k = std::max<uint64_t>({W, D, rank,
+            // `Is` (shared expert, K of sh_down / N of sh_gate+sh_up) joins both maxima: the shared expert's quantised
+            // projections share these scratch views. W >= D, so the MTP `fc_hidden` (rows = m * HC, K = N = D) fits too.
+            const uint64_t fp8_max_k = std::max<uint64_t>({W, D, rank, Is,
                 mc.num_gdn() > 0 ? Hv * 128u : 0u,
                 (mc.num_full() > 0 || mtp_on) ? Hq * hd : 0u});
-            const uint64_t fp8_max_n = std::max<uint64_t>({W, D, rank,
+            const uint64_t fp8_max_n = std::max<uint64_t>({W, D, rank, Is,
                 mc.num_gdn() > 0 ? C : 0u,
                 mc.num_gdn() > 0 ? Hv * 128u : 0u,
                 (mc.num_full() > 0 || mtp_on) ? 2u * Hq * hd : 0u,
                 (mc.num_full() > 0 || mtp_on) ? qk_w : 0u});
             Q4_TRY(alloc_dev(r * fp8_max_k, &sc.m_fp8_x));
-            Q4_TRY(alloc_dev(r * 4u, &sc.m_fp8_xs));
+            Q4_TRY(alloc_dev(r * HC * 4u, &sc.m_fp8_xs)); // MTP fc_hidden quantises m * HC rows (<= r * HC)
             Q4_TRY(alloc_dev(r * fp8_max_n * 4u, &sc.m_fp8_raw));
+            if (w->has_nvfp4_dense) {
+                // W4A8 dequantises ONE projection's weights NVFP4 -> FP8 per launch: N * K bytes + N F32 row scales,
+                // sized for the largest dense / shared-expert / HC / MTP-fc projection of this model.
+                uint64_t nk_max = std::max<uint64_t>({rank * W, Is * D, uint64_t(D) * D});
+                uint64_t n_max  = std::max<uint64_t>({W, D, rank, Is});
+                if (mc.num_gdn() > 0) {
+                    nk_max = std::max<uint64_t>({nk_max, C * D, Hv * 128u * D, D * Hv * 128u});
+                    n_max  = std::max<uint64_t>({n_max, C, Hv * 128u});
+                }
+                if (mc.num_full() > 0 || mtp_on) {
+                    nk_max = std::max<uint64_t>({nk_max, 2u * Hq * hd * D, Hk * hd * D, qk_w * D, D * Hq * hd});
+                    n_max  = std::max<uint64_t>({n_max, 2u * Hq * hd, qk_w});
+                }
+                Q4_TRY(alloc_dev(nk_max, &sc.m_nvfp4_wfp8));
+                Q4_TRY(alloc_dev(n_max * 4u, &sc.m_nvfp4_wrs));
+            }
         }
         if (mc.ple.present) {
             const uint64_t P = mc.ple.embed_dim;
@@ -443,7 +468,9 @@ struct Qwen4Engine::Impl {
         a.normed = sc.normed.view(); a.d = sc.hd.view(); a.a = sc.ha.view(); a.u = sc.hu.view();
         a.inj_raw = sc.inj_raw.view(); a.x_in = x_in; a.inj = sc.inj.view();
         a.rows = rows; a.d_model = D; a.hc_count = HC; a.rank = mc.hc_lowrank; a.has_inj = inj;
-        const bool fp8_hc = hw.down.is_fp8_row() || hw.up.is_fp8_row();
+        // The fused BF16 `k.hc_read` reads `w_down` / `w_up` as BF16: any quantised (FP8_PerRow / NVFP4_G16) HC weight
+        // must take the split path whose projections go through gemv(DenseWeight).
+        const bool fp8_hc = hw.down.is_fp8_row() || hw.up.is_fp8_row() || hw.down.is_nvfp4() || hw.up.is_nvfp4();
         if (fp8_hc || (allow_tc && rows >= prefill::kTcMinRows && prefill::tc_prefill_enabled())) {
             RmsNormArgs n{};
             n.x = a.x; n.w = hw.norm; n.y = sc.normed.view(); n.rows = rows; n.n_seg = HC; n.seg_len = D;
@@ -491,6 +518,32 @@ struct Qwen4Engine::Impl {
 
     Status gemv(const BufferView& x, const DenseWeight& wt, const BufferView& y, uint32_t rows, uint32_t n, uint32_t kk,
                 bool hc_fuse = false, bool out_f32 = false, bool allow_tc = false, bool prequantized_x = false) {
+        if (wt.is_nvfp4()) {
+            if (allow_tc && rows >= nvfp4::kDenseW4A8MinRows) {
+                // W4A8: NVFP4 weights -> FP8 (+ per-row scales), then the cuBLASLt FP8 GEMM. `false` + OK == declined
+                // (env rollback, unsupported shape / alignment, no cuBLASLt plan): nothing was written, fall through to
+                // the IEEE-strict rows-exact GEMV below.
+                nvfp4::Nvfp4DenseMmaArgs na{};
+                na.x = x; na.w = wt.w; na.s_block = wt.s_block; na.s_tensor = wt.s_tensor; na.y = y;
+                na.x_fp8 = sc.m_fp8_x.view(); na.x_scale = sc.m_fp8_xs.view(); na.raw_f32 = sc.m_fp8_raw.view();
+                na.w_fp8_scratch = sc.m_nvfp4_wfp8.view(); na.w_row_scale_scratch = sc.m_nvfp4_wrs.view();
+                na.rows = rows; na.n = n; na.k = kk; na.tensor_scale = 1.0f; na.out_f32 = out_f32;
+                na.prequantized_x = prequantized_x;
+                if (hc_fuse) {
+                    na.hc_fuse = true; na.hc_x = sc.X.view(); na.hc_inj = sc.inj.view(); na.hc_count = HC;
+                }
+                Status pe;
+                if (nvfp4::nvfp4_dense_gemm_w4a8(*stream, na, &pe)) return Status::Ok();
+                if (!pe.ok()) return pe;
+            }
+            nvfp4::Nvfp4GemvArgs ga{};
+            ga.x = x; ga.w = wt.w; ga.s_block = wt.s_block; ga.s_tensor = wt.s_tensor; ga.y = y;
+            ga.rows = rows; ga.n = n; ga.k = kk; ga.tensor_scale = 1.0f; ga.out_f32 = out_f32;
+            if (hc_fuse) {
+                ga.hc_fuse = true; ga.hc_x = sc.X.view(); ga.hc_inj = sc.inj.view(); ga.hc_count = HC;
+            }
+            return nvfp4::nvfp4_gemv_exact(*stream, ga);
+        }
         if (!wt.is_fp8_row()) {
             return gemv(x, static_cast<const BufferView&>(wt), y, rows, n, kk, hc_fuse, out_f32, allow_tc);
         }
@@ -539,15 +592,34 @@ struct Qwen4Engine::Impl {
         return k.ple_conv(*stream, ca);
     }
 
+    // True iff x_in [rows, D] may be quantised ONCE to FP8 and shared by all sibling projections `ws`: every sibling is
+    // FP8_PerRow / NVFP4_G16 and every one of them is on its tensor-core path for this pass (FP8: rows >= kMmaMinRows and
+    // tc_fp8_enabled(); NVFP4: rows >= kDenseW4A8MinRows and dense_w4a8_enabled()). `prequantized_x` is only a hint to the
+    // tensor-core kernels; an exact-GEMV fallback always reads the BF16 `x`, so a declined sibling stays correct.
+    bool siblings_prequant_ok(bool tc, uint32_t rows, std::initializer_list<const DenseWeight*> ws) const {
+        if (!tc || !sc.m_fp8_x.valid() || !sc.m_fp8_xs.valid() || sc.m_fp8_x.size < uint64_t(rows) * D ||
+            sc.m_fp8_xs.size < uint64_t(rows) * 4u) {
+            return false;
+        }
+        for (const DenseWeight* wt : ws) {
+            if (wt->is_nvfp4()) {
+                if (rows < nvfp4::kDenseW4A8MinRows || !nvfp4::dense_w4a8_enabled()) return false;
+            } else if (wt->is_fp8_row()) {
+                if (rows < fp8row::kMmaMinRows || !fp8row::tc_fp8_enabled()) return false;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
     Status encode_gdn(const PassReq& p, const LayerWeights& L) {
         const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim(), rows = p.rows;
         const GdnWeights& G = L.gdn;
         const bool verify = p.mode == Mode::Verify;
         const bool tc = p.mode == Mode::Prompt;
         bool prequant_x = false;
-        if (tc && rows >= fp8row::kMmaMinRows && fp8row::tc_fp8_enabled() && G.qkv.is_fp8_row() && G.z.is_fp8_row() &&
-            sc.m_fp8_x.valid() && sc.m_fp8_xs.valid() && sc.m_fp8_x.size >= uint64_t(rows) * D &&
-            sc.m_fp8_xs.size >= uint64_t(rows) * 4u) {
+        if (siblings_prequant_ok(tc, rows, {&G.qkv, &G.z})) {
             Q4_TRY(fp8row::quantize_bf16_to_fp8_row(*stream, sc.x_in.view(), sc.m_fp8_x.view(), sc.m_fp8_xs.view(),
                                                     rows, D));
             prequant_x = true;
@@ -611,9 +683,7 @@ struct Qwen4Engine::Impl {
         // Verify keeps each layer's raw indexer k rows for the deferred (accepted-count) tail commit.
         const BufferView qkbuf = verify ? sc.qk_keep.view(uint64_t(f) * kRowsPerStepMax * qk_w * 2u) : sc.qk.view();
         bool prequant_x = false;
-        if (tc && rows >= fp8row::kMmaMinRows && fp8row::tc_fp8_enabled() && A.q.is_fp8_row() && A.k.is_fp8_row() &&
-            A.v.is_fp8_row() && A.idx_qk.is_fp8_row() && sc.m_fp8_x.valid() && sc.m_fp8_xs.valid() &&
-            sc.m_fp8_x.size >= uint64_t(rows) * D && sc.m_fp8_xs.size >= uint64_t(rows) * 4u) {
+        if (siblings_prequant_ok(tc, rows, {&A.q, &A.k, &A.v, &A.idx_qk})) {
             Q4_TRY(fp8row::quantize_bf16_to_fp8_row(*stream, sc.x_in.view(), sc.m_fp8_x.view(), sc.m_fp8_xs.view(),
                                                     rows, D));
             prequant_x = true;
@@ -738,6 +808,13 @@ struct Qwen4Engine::Impl {
         return gemv(sc.attn_out.view(), A.o, sc.y.view(), rows, D, Hq * hd, /*hc_fuse=*/true, false, tc);
     }
 
+    // Quantisation companions of a shared-expert projection for Nvfp4MoeLayerArgs: aux1 = FP8 row_scale | NVFP4 s_block,
+    // aux2 = NVFP4 s_tensor; both empty for BF16.
+    static BufferView dense_aux1(const DenseWeight& d) noexcept {
+        return d.is_nvfp4() ? d.s_block : (d.is_fp8_row() ? d.row_scale : BufferView{});
+    }
+    static BufferView dense_aux2(const DenseWeight& d) noexcept { return d.is_nvfp4() ? d.s_tensor : BufferView{}; }
+
     static MoeExpertWeights to_kernel_experts(const ExpertStack& e) {
         MoeExpertWeights m{};
         m.w_gate = e.w_gate; m.s_gate = e.s_gate; m.w_up = e.w_up; m.s_up = e.s_up;
@@ -762,8 +839,17 @@ struct Qwen4Engine::Impl {
             auto fill_nvfp4 = [&](uint32_t r0, uint32_t n) {
                 nvfp4::Nvfp4MoeLayerArgs a{};
                 a.x = sc.x_in.view(uint64_t(r0) * D * 2u); a.w_router = Mw.router; a.experts = Mw.experts.nvfp4;
-                a.w_sh_gate = Mw.sh_gate; a.w_sh_up = Mw.sh_up; a.w_sh_down = Mw.sh_down;
+                a.w_sh_gate = Mw.sh_gate.w; a.w_sh_up = Mw.sh_up.w; a.w_sh_down = Mw.sh_down.w;
                 a.w_sh_gate_scalar = Mw.sh_gate_scalar; a.shared_ff = mc.shared_inter;
+                // Shared-expert quantisation (BF16 => None / empty aux): FP8_PerRow aux1 = row_scale; NVFP4_G16 aux1 = s_block,
+                // aux2 = s_tensor. The FP8 / W4A8 scratch is the engine's dense scratch (the MoE pass runs after the
+                // attention / GDN projections of the same layer, so it is free).
+                a.sh_gate_quant = Mw.sh_gate.quant; a.sh_up_quant = Mw.sh_up.quant; a.sh_down_quant = Mw.sh_down.quant;
+                a.sh_gate_aux1 = dense_aux1(Mw.sh_gate); a.sh_gate_aux2 = dense_aux2(Mw.sh_gate);
+                a.sh_up_aux1 = dense_aux1(Mw.sh_up); a.sh_up_aux2 = dense_aux2(Mw.sh_up);
+                a.sh_down_aux1 = dense_aux1(Mw.sh_down); a.sh_down_aux2 = dense_aux2(Mw.sh_down);
+                a.sh_x_fp8 = sc.m_fp8_x.view(); a.sh_x_scale = sc.m_fp8_xs.view(); a.sh_raw_f32 = sc.m_fp8_raw.view();
+                a.sh_w_fp8 = sc.m_nvfp4_wfp8.view(); a.sh_w_row_scale = sc.m_nvfp4_wrs.view();
                 a.logits = sc.m_logits.view(); a.ids = sc.m_ids.view(); a.weights = sc.m_w.view();
                 a.probs = sc.m_probs.view(); a.union_ids = sc.m_union.view(); a.union_count = sc.m_ucount.view();
                 a.h = sc.m_h.view(); a.y_experts = sc.m_ye.view(); a.sh_g = sc.m_shg.view(); a.sh_u = sc.m_shu.view();
@@ -793,7 +879,8 @@ struct Qwen4Engine::Impl {
         auto fill_moe_args = [&](uint32_t r0, uint32_t n) {
             MoeLayerArgs a{};
             a.x = sc.x_in.view(uint64_t(r0) * D * 2u); a.w_router = Mw.router; a.experts = experts;
-            a.w_sh_gate = Mw.sh_gate; a.w_sh_up = Mw.sh_up; a.w_sh_down = Mw.sh_down;
+            // FP8_Block128 routed experts: BF16 shared expert only (qwen4_weights.cpp rejects a quantised shared expert here).
+            a.w_sh_gate = Mw.sh_gate.w; a.w_sh_up = Mw.sh_up.w; a.w_sh_down = Mw.sh_down.w;
             a.w_sh_gate_scalar = Mw.sh_gate_scalar; a.shared_ff = mc.shared_inter;
             a.logits = sc.m_logits.view(); a.ids = sc.m_ids.view(); a.weights = sc.m_w.view();
             a.probs = sc.m_probs.view(); a.union_ids = sc.m_union.view(); a.union_count = sc.m_ucount.view();
@@ -1488,9 +1575,13 @@ struct Qwen4Engine::Impl {
 
     bool spec_eligible(const Active& a) const {
         const uint32_t k_eff = mtp_opt.is_v02_enabled() ? mtp_opt.max_k() : spec_k;
-        return mtp_on && spec_rt.load(std::memory_order_relaxed) && a.st != nullptr && a.st->spec_xprev.valid() &&
-               a.req.sampling.logit_bias.empty() && k_eff > 0;
+        return a.mtp_eligible && mtp_on && spec_rt.load(std::memory_order_relaxed) && a.st != nullptr &&
+               a.st->spec_xprev.valid() && a.req.sampling.logit_bias.empty() && k_eff > 0;
     }
+
+    // v0.8 rollback: STATOR_NO_V08_MTP_AUTO_BATCH=1 keeps every request on serial spec_step at any concurrency.
+    // Re-read on every call (never cached).
+    static bool mtp_auto_batch_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V08_MTP_AUTO_BATCH"); }
 
     // =========================================================================================================
     // Worker
@@ -1750,6 +1841,14 @@ struct Qwen4Engine::Impl {
             auto pw = [&](const BufferView& x, const auto& wt, const BufferView& y, uint32_t n, uint32_t kk,
                           bool out_f32 = false) -> Status {
                 if constexpr (std::is_same_v<std::decay_t<decltype(wt)>, DenseWeight>) {
+                    if (wt.is_nvfp4()) {
+                        // NVFP4 never reaches cuBLASLt below kDenseW4A8MinRows (the bucket's exact GEMV is plan-free); at
+                        // or above it W4A8 dequantises to FP8 and runs the FP8 GEMM, so warm that plan. Never BF16.
+                        if (!need_fp8 || bkt < nvfp4::kDenseW4A8MinRows) return Status::Ok();
+                        Status e;
+                        (void)fp8row::prewarm_fp8row_gemm(*stream, bkt, n, kk, &e);
+                        return e;
+                    }
                     if (wt.is_fp8_row()) {
                         if (!need_fp8) return Status::Ok();
                         Status e;
@@ -2003,8 +2102,23 @@ struct Qwen4Engine::Impl {
             for (Pending& pd : admit_now) admit(std::move(pd));
             std::vector<Active*> batch_greedy;
             std::vector<Active*> serial;
+            // v0.8: with >= 2 requests that CAN share a batched R = 1 decode (live, greedy, no logit_bias), batched decode
+            // beats serial MTP spec_step, so those requests skip MTP this iteration. Recomputed every iteration (a request
+            // returns to spec_step when concurrency drops back to 1). Both directions are trunk-safe: decode_batch and
+            // commit_verify each leave seq_len, the GDN / conv / PLE cursors, ple_ctx and the trunk QSA tails consistent.
+            uint32_t batchable = 0;
+            for (const Active& a : active) {
+                if (!a.done && a.req.sampling.temperature <= 0.0f && a.req.sampling.logit_bias.empty()) ++batchable;
+            }
+            const bool auto_batch = batchable >= 2u && Qwen4BatchDecodeRunner::batch_decode_enabled() &&
+                                    mtp_auto_batch_enabled();
             for (Active& a : active) {
                 if (a.done) continue;
+                a.mtp_eligible = true;
+                if (auto_batch && a.req.sampling.temperature <= 0.0f && a.req.sampling.logit_bias.empty() &&
+                    batch_greedy.size() < kMaxBatchDecode) {
+                    a.mtp_eligible = false; // lands in batch_greedy below (!use_spec), within the batch capacity
+                }
                 const bool use_spec =
                     spec_eligible(a) && remaining_tokens(a) >= 2u && cfg.max_model_len > a.kv->seq_len + 2u;
                 if (!use_spec && a.req.sampling.temperature <= 0.0f && a.req.sampling.logit_bias.empty() &&
@@ -2149,9 +2263,10 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     if ((I.D % 16u) == 0u && I.D <= kHeadScreenMaxDim && (I.w->lm_head.dev_addr % 16u) == 0u) {
         Q4_TRY(head_screen_build(*I.dev, *I.stream, I.w->lm_head, I.V, I.D, &I.head_screen));
     }
-    // v0.7 (B): NVFP4 draft head (~0.56 B/weight of lm_head) only when MTP drafting can use it (read at startup; the
-    // per-step record-time check of STATOR_NO_V07_NVFP4_DRAFT_HEAD still falls back to the FP8 screen).
-    const bool build_draft_nvfp4 = I.mtp_on && nvfp4_draft_head_enabled();
+    // v0.7 (B) / v0.8: NVFP4 draft head (~0.56 B/weight of lm_head), built whenever the HeadScreen is (also with --spec off and
+    // for BatchDecode: the 2-tier lossless NVFP4 -> FP8 screen). Read at startup; the per-step record-time check of
+    // STATOR_NO_V07_NVFP4_DRAFT_HEAD still falls back to the FP8 screen.
+    const bool build_draft_nvfp4 = nvfp4_draft_head_enabled();
     if (build_draft_nvfp4 && (I.D % 32u) == 0u && I.D <= kHeadScreenMaxDim && (I.w->lm_head.dev_addr % 16u) == 0u) {
         Q4_TRY(head_screen_build_draft_nvfp4(*I.dev, *I.stream, I.w->lm_head, I.V, I.D, &I.head_screen));
     }
