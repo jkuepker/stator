@@ -104,6 +104,7 @@ struct Qwen4Weights::Impl {
     std::vector<std::pair<uintptr_t, uint64_t>> tracked; // [lo, len) ranges (host + device) of engine buffers
     uint32_t zero_copy_layers = 0;
     uint64_t wired_bytes = 0;
+    bool     has_fp8_dense = false;
     Hash256  model_fp{};
     CudaDevice*  device = nullptr;
     CudaStream*  stream = nullptr;
@@ -134,11 +135,62 @@ struct Qwen4Weights::Impl {
         return view(name, elems * 2u, DType::BF16, out);
     }
 
+    Status dense(const std::string& name, uint64_t n, uint64_t k, DenseWeight* out) {
+        const TensorEntry* e = bundle->find_tensor(name);
+        if (e == nullptr) return werr("missing tensor " + name);
+        if (e->unwired) return werr(name + ": unexpectedly in the unwired slab");
+        if (!e->data.valid()) return werr(name + ": no device view (wired slab not resident)");
+        if ((e->data.dev_addr % kTensorAlign) != 0) return werr(name + ": device address not 128 B aligned");
+        if (e->desc.quant_kind == static_cast<uint16_t>(QuantKind::None)) {
+            if (e->desc.dtype != static_cast<uint16_t>(DType::BF16)) return werr(name + ": unexpected dtype");
+            const uint64_t expect_bytes = n * k * 2u;
+            if (e->desc.byte_length != expect_bytes) {
+                return werr(name + ": byte length " + std::to_string(e->desc.byte_length) + " != expected " +
+                            std::to_string(expect_bytes));
+            }
+            if (e->desc.aux_bytes != 0) return werr(name + ": unexpected aux bytes on BF16 dense tensor");
+            out->w         = e->data;
+            out->row_scale = BufferView{};
+            wired_bytes += e->desc.byte_length;
+            return Status::Ok();
+        }
+        if (e->desc.quant_kind == static_cast<uint16_t>(QuantKind::FP8_PerRow)) {
+            if (e->desc.dtype != static_cast<uint16_t>(DType::FP8_E4M3)) {
+                return werr(name + ": FP8_PerRow requires FP8_E4M3 dtype");
+            }
+            if (e->desc.group_size != 0) {
+                return werr(name + ": FP8_PerRow requires group_size == 0");
+            }
+            if (e->desc.ndim != 2 || e->desc.shape[0] != n || e->desc.shape[1] != k) {
+                return werr(name + ": FP8_PerRow shape mismatch vs [" + std::to_string(n) + ", " + std::to_string(k) +
+                            "]");
+            }
+            const uint64_t expect_data = n * k;
+            const uint64_t expect_aux  = n * 4u;
+            if (e->desc.byte_length != expect_data) {
+                return werr(name + ": FP8_PerRow byte length " + std::to_string(e->desc.byte_length) +
+                            " != expected " + std::to_string(expect_data));
+            }
+            if (e->desc.aux_bytes != expect_aux) {
+                return werr(name + ": FP8_PerRow aux bytes " + std::to_string(e->desc.aux_bytes) + " != expected " +
+                            std::to_string(expect_aux));
+            }
+            if (!e->aux.valid()) return werr(name + ": FP8_PerRow missing device row_scale aux");
+            if ((e->aux.dev_addr % 4u) != 0) return werr(name + ": FP8_PerRow aux device address not 4 B aligned");
+            out->w         = e->data;
+            out->row_scale = e->aux;
+            has_fp8_dense  = true;
+            wired_bytes += e->desc.byte_length + e->desc.aux_bytes;
+            return Status::Ok();
+        }
+        return werr(name + ": unsupported quant_kind " + std::to_string(e->desc.quant_kind) + " for dense weight");
+    }
+
     Status hc(const std::string& prefix, const Qwen4Config& c, bool inject, HcWeights* out) {
         const uint64_t W = c.hc_width();
         QW4W_TRY(bf16(prefix + names::kHcNorm, W, &out->norm));
-        QW4W_TRY(bf16(prefix + names::kHcDown, uint64_t(c.hc_lowrank) * W, &out->down));
-        QW4W_TRY(bf16(prefix + names::kHcUp, W * c.hc_lowrank, &out->up));
+        QW4W_TRY(dense(prefix + names::kHcDown, c.hc_lowrank, W, &out->down));
+        QW4W_TRY(dense(prefix + names::kHcUp, W, c.hc_lowrank, &out->up));
         if (inject) QW4W_TRY(bf16(prefix + names::kHcInject, uint64_t(c.hc_count) * W, &out->inject));
         return Status::Ok();
     }
@@ -247,27 +299,28 @@ struct Qwen4Weights::Impl {
         if (full) {
             const std::string p = lp + "self_attn.";
             const uint64_t hd = c.head_dim, Hq = c.num_heads, Hk = c.num_kv_heads;
-            QW4W_TRY(bf16(p + "q_proj.weight", 2u * Hq * hd * D, &L->attn.q));
-            QW4W_TRY(bf16(p + "k_proj.weight", Hk * hd * D, &L->attn.k));
-            QW4W_TRY(bf16(p + "v_proj.weight", Hk * hd * D, &L->attn.v));
-            QW4W_TRY(bf16(p + "o_proj.weight", D * Hq * hd, &L->attn.o));
+            QW4W_TRY(dense(p + "q_proj.weight", 2u * Hq * hd, D, &L->attn.q));
+            QW4W_TRY(dense(p + "k_proj.weight", Hk * hd, D, &L->attn.k));
+            QW4W_TRY(dense(p + "v_proj.weight", Hk * hd, D, &L->attn.v));
+            QW4W_TRY(dense(p + "o_proj.weight", D, Hq * hd, &L->attn.o));
             QW4W_TRY(bf16(p + "q_norm.weight", hd, &L->attn.q_norm));
             QW4W_TRY(bf16(p + "k_norm.weight", hd, &L->attn.k_norm));
-            QW4W_TRY(bf16(p + "indexer.index_qk_proj.weight", uint64_t(c.idx_heads + 1u) * c.idx_head_dim * D, &L->attn.idx_qk));
+            QW4W_TRY(dense(p + "indexer.index_qk_proj.weight", uint64_t(c.idx_heads + 1u) * c.idx_head_dim, D,
+                           &L->attn.idx_qk));
             QW4W_TRY(bf16(p + "indexer.q_layernorm.weight", c.idx_head_dim, &L->attn.idx_q_norm));
             QW4W_TRY(bf16(p + "indexer.k_layernorm.weight", c.idx_head_dim, &L->attn.idx_k_norm));
         } else {
             const std::string p = lp + "linear_attn.";
             const uint64_t C = c.gdn_conv_dim(), Hv = c.lin_v_heads;
-            QW4W_TRY(bf16(p + "in_proj_qkv.weight", C * D, &L->gdn.qkv));
-            QW4W_TRY(bf16(p + "in_proj_z.weight", Hv * 128u * D, &L->gdn.z));
+            QW4W_TRY(dense(p + "in_proj_qkv.weight", C, D, &L->gdn.qkv));
+            QW4W_TRY(dense(p + "in_proj_z.weight", Hv * 128u, D, &L->gdn.z));
             QW4W_TRY(bf16(p + "in_proj_b.weight", Hv * D, &L->gdn.b));
             QW4W_TRY(bf16(p + "in_proj_a.weight", Hv * D, &L->gdn.a));
             QW4W_TRY(bf16(p + "conv1d.weight", C * 4u, &L->gdn.conv));
             QW4W_TRY(bf16(p + "A_log", Hv, &L->gdn.a_log));
             QW4W_TRY(bf16(p + "dt_bias", Hv, &L->gdn.dt_bias));
             QW4W_TRY(bf16(p + "norm.weight", 128u, &L->gdn.norm));
-            QW4W_TRY(bf16(p + "out_proj.weight", D * Hv * 128u, &L->gdn.out));
+            QW4W_TRY(dense(p + "out_proj.weight", D, Hv * 128u, &L->gdn.out));
         }
         const std::string mp = lp + "mlp.";
         QW4W_TRY(bf16(mp + "gate.weight", E * D, &L->moe.router));
@@ -351,6 +404,7 @@ Status Qwen4Weights::load(CudaDevice& device, CudaStream& stream, const std::str
         QW4W_TRY(I.layer(names::layer(l), c, c.is_full[l] != 0, c.sub_index[l], &w->layers[l]));
     }
     w->has_nvfp4_experts = !w->layers.empty() && w->layers[0].moe.experts.is_nvfp4;
+    w->has_fp8_dense     = I.has_fp8_dense;
 
     // ---- PLE ----------------------------------------------------------------------------------------------------------
     if (c.ple.present) {
@@ -427,6 +481,7 @@ Status Qwen4Weights::load(CudaDevice& device, CudaStream& stream, const std::str
         QW4W_TRY(I.bf16("mtp.pre_fc_norm_hidden.weight", W, &M.pre_fc_norm_hidden));
         QW4W_TRY(I.hc("mtp.hyper_connection_mixer.", c, /*inject=*/false, &M.mixer));
         QW4W_TRY(I.layer(names::mtp_layer(0), c, /*full=*/true, c.num_full(), &M.layer));
+        w->has_fp8_dense = I.has_fp8_dense;
     }
 
     QW4W_TRY(stream.synchronize()); // restack copies complete before any kernel reads the stacks
