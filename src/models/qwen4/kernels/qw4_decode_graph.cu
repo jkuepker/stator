@@ -20,6 +20,9 @@
 #include "qw4_common.cuh"
 #include "qw4_graph_ctrl.cuh"
 
+#include "models/qwen4/qwen4_batch_decode.hpp"
+
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -607,6 +610,62 @@ __global__ void qw4_head_exact_verify(const uint16_t* w, const uint16_t* x, Qw4H
     }
 }
 
+// Batched HeadScreen strict exact threshold dot. Grid (1, batch_bucket) x 32: one warp per live sequence.
+__global__ void qw4_head_exact_best_batch(const Qw4BatchCtrl* ctrl, const uint16_t* w, const uint16_t* x,
+                                          Qw4HeadScreenWork* work_arr, uint32_t batch_bucket, uint32_t dim) {
+    const uint32_t b = blockIdx.y;
+    if (b >= qw4_minu(ctrl->active_count, batch_bucket)) {
+        return; // block-uniform
+    }
+    Qw4HeadScreenWork* work = &work_arr[b];
+    if (work->force_fallback != 0u) {
+        return;
+    }
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row  = qw4_hs_unpack_row(work->approx_best_key);
+    const float    t    = qw4c_exact_dot(w + uint64_t(row) * uint64_t(dim), x + uint64_t(b) * uint64_t(dim), dim, lane);
+    if (lane == 0u) {
+        work->threshold  = t;
+        work->approx_row = row;
+        if ((__float_as_uint(t) & 0x7F800000u) == 0x7F800000u) { // inf / NaN threshold: screening is unsound
+            work->force_fallback = 1u;
+        }
+    }
+}
+
+// Batched HeadScreen strict exact candidate verification / full-vocab fallback.
+// Grid (min(ceil(V / 8), 1024), batch_bucket) x 256 (8 warps per block, grid-stride over candidates or full V).
+__global__ void qw4_head_exact_verify_batch(const Qw4BatchCtrl* ctrl, const uint16_t* w, const uint16_t* x,
+                                            Qw4HeadScreenWork* work_arr, uint32_t batch_bucket, uint32_t vocab,
+                                            uint32_t dim) {
+    const uint32_t b = blockIdx.y;
+    if (b >= qw4_minu(ctrl->active_count, batch_bucket)) {
+        return; // block-uniform
+    }
+    Qw4HeadScreenWork* work  = &work_arr[b];
+    const uint32_t     warp  = threadIdx.x >> 5;
+    const uint32_t     lane  = threadIdx.x & 31u;
+    const uint32_t     n     = work->num_cand;
+    const bool         full  = (work->force_fallback != 0u) || (n > kMaxHeadScreenCandidates);
+    const uint32_t     limit = full ? vocab : n;
+    const uint16_t*    xb    = x + uint64_t(b) * uint64_t(dim);
+
+    unsigned long long best = 0ull;
+    for (uint32_t slot = blockIdx.x * 8u + warp; slot < limit; slot += gridDim.x * 8u) {
+        const uint32_t row = full ? slot : work->cand_ids[slot];
+        const float    v   = qw4c_exact_dot(w + uint64_t(row) * uint64_t(dim), xb, dim, lane);
+        if (lane == 0u) {
+            const unsigned long long k = qw4_hs_pack(v, row);
+            if (k > best) {
+                best = k;
+            }
+        }
+    }
+    if (lane == 0u && best != 0ull) {
+        atomicMax(&work->best_key, best);
+    }
+}
+
 } // namespace stator::qwen4::detail
 
 // ===================================================================================================================
@@ -849,6 +908,24 @@ Status head_exact_verify_launch(void* raw_stream, const uint16_t* lm_head, const
         lm_head, x, work, vocab, dim);
     const cudaError_t e = cudaGetLastError();
     return e == cudaSuccess ? Status::Ok() : cuda_fail(e, "qw4_head_exact_verify");
+}
+
+Status head_exact_best_batch_launch(void* raw_stream, const Qw4BatchCtrl* d_ctrl, const uint16_t* lm_head,
+                                    const uint16_t* x, Qw4HeadScreenWork* work, uint32_t batch_bucket, uint32_t dim) {
+    qw4_head_exact_best_batch<<<dim3(1u, batch_bucket), dim3(32), 0, static_cast<cudaStream_t>(raw_stream)>>>(
+        d_ctrl, lm_head, x, work, batch_bucket, dim);
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? Status::Ok() : cuda_fail(e, "qw4_head_exact_best_batch");
+}
+
+Status head_exact_verify_batch_launch(void* raw_stream, const Qw4BatchCtrl* d_ctrl, const uint16_t* lm_head,
+                                      const uint16_t* x, Qw4HeadScreenWork* work, uint32_t batch_bucket,
+                                      uint32_t vocab, uint32_t dim) {
+    const uint32_t g_ver = std::min<uint32_t>((vocab + 7u) / 8u, 1024u);
+    qw4_head_exact_verify_batch<<<dim3(g_ver, batch_bucket), dim3(256), 0, static_cast<cudaStream_t>(raw_stream)>>>(
+        d_ctrl, lm_head, x, work, batch_bucket, vocab, dim);
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? Status::Ok() : cuda_fail(e, "qw4_head_exact_verify_batch");
 }
 
 } // namespace detail

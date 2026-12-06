@@ -27,6 +27,8 @@
 
 namespace stator::qwen4 {
 
+struct Qw4BatchCtrl; // defined in models/qwen4/qwen4_batch_decode.hpp
+
 // ---------------------------------------------------------------------------------------------------------------
 // Qw4StepCtrl
 // ---------------------------------------------------------------------------------------------------------------
@@ -113,6 +115,7 @@ inline bool head_screen_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO
 // ---------------------------------------------------------------------------------------------------------------
 inline constexpr uint32_t kMaxHeadScreenCandidates = 64;
 inline constexpr uint32_t kHeadScreenMaxDim        = 8192;
+inline constexpr uint32_t kMaxHeadScreenBatch      = 16; // == kMaxBatchDecode
 
 struct alignas(16) Qw4HeadScreenWork {
     unsigned long long approx_best_key; // packed (order_key(approx), ~row) running max
@@ -133,12 +136,16 @@ static_assert(std::is_standard_layout_v<Qw4HeadScreenWork>, "Qw4HeadScreenWork m
 struct HeadScreenState {
     uint32_t   vocab = 0;
     uint32_t   dim   = 0;
-    CudaBuffer w_fp8;     // u8  [V, D]
-    CudaBuffer row_scale; // f32 [V]
-    CudaBuffer row_coeff; // f32 [V]  error-bound coefficient
-    CudaBuffer approx;    // f32 [V]  scratch
-    CudaBuffer work;      // Qw4HeadScreenWork (device)
-    bool valid() const noexcept { return vocab != 0 && dim != 0 && w_fp8.valid() && work.valid(); }
+    CudaBuffer w_fp8;        // u8  [V, D]
+    CudaBuffer row_scale;    // f32 [V]
+    CudaBuffer row_coeff;    // f32 [V]  error-bound coefficient
+    CudaBuffer approx;       // f32 [V]  scratch (single-row)
+    CudaBuffer work;         // Qw4HeadScreenWork (device, single-row)
+    CudaBuffer batch_approx; // f32 [kMaxHeadScreenBatch, V] scratch (batched)
+    CudaBuffer batch_work;   // Qw4HeadScreenWork [kMaxHeadScreenBatch] (device, batched)
+    bool valid() const noexcept {
+        return vocab != 0 && dim != 0 && w_fp8.valid() && work.valid() && batch_approx.valid() && batch_work.valid();
+    }
 };
 
 // Offline startup quantisation of lm_head (BF16 [V, D], 16-byte aligned, D % 16 == 0, D <= kHeadScreenMaxDim).
@@ -151,6 +158,13 @@ Status head_screen_build(CudaDevice& dev, CudaStream& s, const BufferView& lm_he
 Status qw4_head_screen_candidates(CudaStream& s, const HeadScreenState& st, const BufferView& lm_head,
                                   const BufferView& x, const BufferView& out_token,
                                   const BufferView& out_logit = BufferView{});
+
+// Enqueue the batched greedy pipeline for up to `batch_bucket` (1..kMaxHeadScreenBatch) rows:
+// x BF16 [batch_bucket, D] -> out_tokens I32 [batch_bucket] (only live slots b < d_ctrl->active_count are touched).
+// CUDA-Graph capturable via device-resident `d_ctrl`.
+Status qw4_head_screen_batch(CudaStream& s, const HeadScreenState& st, const Qw4BatchCtrl* d_ctrl,
+                             const BufferView& lm_head, const BufferView& x, uint32_t batch_bucket,
+                             const BufferView& out_tokens);
 
 // Backward-compatible alias (same pipeline).
 inline Status head_screen_greedy(CudaStream& s, const HeadScreenState& st, const BufferView& lm_head,
@@ -168,6 +182,11 @@ Status head_exact_best_launch(void* raw_stream, const uint16_t* lm_head, const u
                               uint32_t dim);
 Status head_exact_verify_launch(void* raw_stream, const uint16_t* lm_head, const uint16_t* x,
                                 Qw4HeadScreenWork* work, uint32_t vocab, uint32_t dim);
+Status head_exact_best_batch_launch(void* raw_stream, const Qw4BatchCtrl* d_ctrl, const uint16_t* lm_head,
+                                    const uint16_t* x, Qw4HeadScreenWork* work, uint32_t batch_bucket, uint32_t dim);
+Status head_exact_verify_batch_launch(void* raw_stream, const Qw4BatchCtrl* d_ctrl, const uint16_t* lm_head,
+                                      const uint16_t* x, Qw4HeadScreenWork* work, uint32_t batch_bucket,
+                                      uint32_t vocab, uint32_t dim);
 } // namespace detail
 
 } // namespace stator::qwen4
