@@ -251,13 +251,16 @@ private:
             if (type_el.type() == simdjson::dom::element_type::ARRAY) {
                 SchemaNode n;
                 n.kind = NodeKind::Union;
-                for (simdjson::dom::element t : type_el.get_array().value()) {
-                    std::string_view tsv;
-                    if (t.get_string().get(tsv) != simdjson::SUCCESS) continue;
-                    uint32_t sub_id = 0;
-                    Status st = compile_typed_object(tsv, obj, &sub_id);
-                    if (!st.ok()) return st;
-                    n.variants.push_back(sub_id);
+                simdjson::dom::array type_arr;
+                if (type_el.get_array().get(type_arr) == simdjson::SUCCESS) {
+                    for (simdjson::dom::element t : type_arr) {
+                        std::string_view tsv;
+                        if (t.get_string().get(tsv) != simdjson::SUCCESS) continue;
+                        uint32_t sub_id = 0;
+                        Status st = compile_typed_object(tsv, obj, &sub_id);
+                        if (!st.ok()) return st;
+                        n.variants.push_back(sub_id);
+                    }
                 }
                 *out_id = alloc_node(std::move(n));
                 return Status::Ok();

@@ -141,37 +141,43 @@ void serialize_dom_element(simdjson::dom::element el,
         case simdjson::dom::element_type::ARRAY: {
             out->push_back('[');
             bool first = true;
-            for (simdjson::dom::element item : el.get_array().value()) {
-                if (!first) out->push_back(',');
-                first = false;
-                serialize_dom_element(item, sort_keys_recursive, out);
+            simdjson::dom::array arr;
+            if (el.get_array().get(arr) == simdjson::SUCCESS) {
+                for (simdjson::dom::element item : arr) {
+                    if (!first) out->push_back(',');
+                    first = false;
+                    serialize_dom_element(item, sort_keys_recursive, out);
+                }
             }
             out->push_back(']');
             break;
         }
         case simdjson::dom::element_type::OBJECT: {
             out->push_back('{');
-            if (sort_keys_recursive) {
-                std::vector<std::pair<std::string_view, simdjson::dom::element>> entries;
-                for (auto kv : el.get_object().value()) {
-                    entries.emplace_back(kv.key, kv.value);
-                }
-                std::sort(entries.begin(), entries.end(),
-                          [](const auto& a, const auto& b) { return a.first < b.first; });
-                for (size_t i = 0; i < entries.size(); ++i) {
-                    if (i > 0) out->push_back(',');
-                    append_json_string(entries[i].first, out);
-                    out->push_back(':');
-                    serialize_dom_element(entries[i].second, true, out);
-                }
-            } else {
-                bool first = true;
-                for (auto kv : el.get_object().value()) {
-                    if (!first) out->push_back(',');
-                    first = false;
-                    append_json_string(kv.key, out);
-                    out->push_back(':');
-                    serialize_dom_element(kv.value, false, out);
+            simdjson::dom::object obj;
+            if (el.get_object().get(obj) == simdjson::SUCCESS) {
+                if (sort_keys_recursive) {
+                    std::vector<std::pair<std::string_view, simdjson::dom::element>> entries;
+                    for (auto kv : obj) {
+                        entries.emplace_back(kv.key, kv.value);
+                    }
+                    std::sort(entries.begin(), entries.end(),
+                              [](const auto& a, const auto& b) { return a.first < b.first; });
+                    for (size_t i = 0; i < entries.size(); ++i) {
+                        if (i > 0) out->push_back(',');
+                        append_json_string(entries[i].first, out);
+                        out->push_back(':');
+                        serialize_dom_element(entries[i].second, true, out);
+                    }
+                } else {
+                    bool first = true;
+                    for (auto kv : obj) {
+                        if (!first) out->push_back(',');
+                        first = false;
+                        append_json_string(kv.key, out);
+                        out->push_back(':');
+                        serialize_dom_element(kv.value, false, out);
+                    }
                 }
             }
             out->push_back('}');

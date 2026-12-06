@@ -285,10 +285,13 @@ Status parse_sampling_params(simdjson::dom::object root,
             std::string_view sv = el.get_string().value();
             if (!sv.empty()) out_stop_strings->emplace_back(sv);
         } else if (el.type() == simdjson::dom::element_type::ARRAY) {
-            for (simdjson::dom::element s : el.get_array().value()) {
-                std::string_view sv;
-                if (s.get_string().get(sv) == simdjson::SUCCESS && !sv.empty()) {
-                    out_stop_strings->emplace_back(sv);
+            simdjson::dom::array arr;
+            if (el.get_array().get(arr) == simdjson::SUCCESS) {
+                for (simdjson::dom::element s : arr) {
+                    std::string_view sv;
+                    if (s.get_string().get(sv) == simdjson::SUCCESS && !sv.empty()) {
+                        out_stop_strings->emplace_back(sv);
+                    }
                 }
             }
         }
@@ -423,22 +426,26 @@ Status parse_chat_messages(simdjson::dom::object root, std::vector<ChatMessage>*
             if (c_el.type() == simdjson::dom::element_type::STRING) {
                 cm.content = std::string(c_el.get_string().value());
             } else if (c_el.type() == simdjson::dom::element_type::ARRAY) {
-                for (simdjson::dom::element part : c_el.get_array().value()) {
-                    if (part.type() == simdjson::dom::element_type::STRING) {
-                        cm.content.append(part.get_string().value());
-                    } else if (part.type() == simdjson::dom::element_type::OBJECT) {
-                        simdjson::dom::object po = part.get_object().value();
-                        std::string_view ptype;
-                        bool has_type = (po["type"].get_string().get(ptype) == simdjson::SUCCESS);
-                        if (!has_type || ptype == "text" || ptype == "input_text") {
-                            std::string_view txt;
-                            if (po["text"].get_string().get(txt) == simdjson::SUCCESS) {
-                                cm.content.append(txt);
+                simdjson::dom::array c_arr;
+                if (c_el.get_array().get(c_arr) == simdjson::SUCCESS) {
+                    for (simdjson::dom::element part : c_arr) {
+                        if (part.type() == simdjson::dom::element_type::STRING) {
+                            cm.content.append(part.get_string().value());
+                        } else if (part.type() == simdjson::dom::element_type::OBJECT) {
+                            simdjson::dom::object po;
+                            if (part.get_object().get(po) != simdjson::SUCCESS) continue;
+                            std::string_view ptype;
+                            bool has_type = (po["type"].get_string().get(ptype) == simdjson::SUCCESS);
+                            if (!has_type || ptype == "text" || ptype == "input_text") {
+                                std::string_view txt;
+                                if (po["text"].get_string().get(txt) == simdjson::SUCCESS) {
+                                    cm.content.append(txt);
+                                }
+                            } else {
+                                return Status::Err(ErrorCode::InvalidArgument,
+                                                   "Unsupported multimodal content part type: " +
+                                                       std::string(ptype));
                             }
-                        } else {
-                            return Status::Err(ErrorCode::InvalidArgument,
-                                               "Unsupported multimodal content part type: " +
-                                                   std::string(ptype));
                         }
                     }
                 }

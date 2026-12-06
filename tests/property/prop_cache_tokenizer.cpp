@@ -716,6 +716,43 @@ void prop_ssd_unaligned_zero_padding(PropRng& rng) {
     std::printf("  -> PASS (unaligned small & pooled dirty-slab zero-padding verified)\n");
 }
 
+void prop_simdjson_schema_type_arrays_and_canon(PropRng& rng) {
+    std::printf("[PROP 6] JsonSchemaGrammar type-array & canonicalize_json lifetimes (256 trials)...\n");
+    auto tok = make_prop_bpe_tokenizer(rng);
+    static const char* kTypes[] = {"string", "integer", "number", "boolean", "null"};
+
+    for (int t = 0; t < 256; ++t) {
+        int cnt = static_cast<int>(rng.uniform_u32(1, 4));
+        std::string arr_json = "[";
+        for (int i = 0; i < cnt; ++i) {
+            if (i > 0) arr_json += ",";
+            arr_json += "\"";
+            arr_json += kTypes[rng.uniform_u32(0, 4)];
+            arr_json += "\"";
+        }
+        arr_json += "]";
+
+        std::string schema = "{\"type\":\"object\",\"properties\":{\"v\":{\"type\":" + arr_json +
+                             "}},\"required\":[\"v\"],\"additionalProperties\":false}";
+        std::unique_ptr<JsonSchemaGrammar> g;
+        Status st = JsonSchemaGrammar::compile(*tok, schema, &g);
+        PROP_ASSERT(st.ok() && g != nullptr, "JsonSchemaGrammar::compile type-array failed");
+
+        std::vector<uint32_t> mask((tok->vocab_size_real() + 31) / 32, 0);
+        g->compute_allowed_mask(mask.data(), mask.size());
+        uint32_t allowed_any = 0;
+        for (uint32_t w : mask) allowed_any |= w;
+        PROP_ASSERT(allowed_any != 0, "compiled schema mask must allow at least one token");
+
+        std::string nested = "{\"z\":" + arr_json + ",\"a\":{\"k\":1,\"b\":[true,false,null]}}";
+        std::string c1, c2;
+        PROP_ASSERT(detail::canonicalize_json(nested, true, &c1).ok(), "canonicalize_json sort");
+        PROP_ASSERT(detail::canonicalize_json(c1, true, &c2).ok(), "canonicalize_json idempotent");
+        PROP_ASSERT(c1 == c2, "canonicalize_json must be idempotent");
+    }
+    std::printf("  -> PASS (256 type-array schemas & nested canonicalization verified)\n");
+}
+
 } // namespace
 
 int main() {
@@ -729,6 +766,7 @@ int main() {
     prop_bpe_encode_decode_roundtrip(rng);
     prop_wht_and_suffix_automaton(rng);
     prop_ssd_unaligned_zero_padding(rng);
+    prop_simdjson_schema_type_arrays_and_canon(rng);
 
     if (g_failures == 0) {
         std::printf("=== ALL CACHE & TOKENIZER PROPERTY TESTS PASSED ===\n");
