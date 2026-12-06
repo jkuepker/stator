@@ -241,6 +241,23 @@ __global__ void qw4_kv_append(const uint16_t* k, const uint16_t* v, const int32_
     v_pool[a] = v[uint64_t(r) * p.v_row_stride + e];
 }
 
+__global__ void qw4_kv_append_vec(const uint16_t* k, const uint16_t* v, const int32_t* page_table, uint16_t* k_pool, uint16_t* v_pool, Qw4KvAppendParams p) {
+    const uint32_t w8 = (p.hk * p.head_dim) >> 3;
+    const uint32_t e8 = blockIdx.y * blockDim.x + threadIdx.x;
+    const uint32_t r  = blockIdx.x * blockDim.y + threadIdx.y;
+    if (e8 >= w8 || r >= p.rows) {
+        return;
+    }
+    const uint32_t pos  = p.pos0 + r;
+    const uint64_t page = uint64_t(uint32_t(page_table[pos / p.page_tokens]));
+    const uint64_t slot = uint64_t(pos % p.page_tokens);
+    const uint64_t dst8 = (page * uint64_t(p.page_tokens) + slot) * uint64_t(w8) + uint64_t(e8);
+    const uint64_t k8   = uint64_t(r) * uint64_t(p.k_row_stride >> 3) + uint64_t(e8);
+    const uint64_t v8   = uint64_t(r) * uint64_t(p.v_row_stride >> 3) + uint64_t(e8);
+    reinterpret_cast<uint4*>(k_pool)[dst8] = __ldg(reinterpret_cast<const uint4*>(k) + k8);
+    reinterpret_cast<uint4*>(v_pool)[dst8] = __ldg(reinterpret_cast<const uint4*>(v) + v8);
+}
+
 // Visible-set enumeration (dense causal or QSA-selected groups + incomplete-group tail).
 struct Qw4Visible {
     uint32_t       nvis;
@@ -486,8 +503,22 @@ cudaError_t launch_qsa_topk(cudaStream_t s, const Qw4QsaTopkParams& p, const flo
 
 cudaError_t launch_kv_append(cudaStream_t s, const Qw4KvAppendParams& p, const uint16_t* k, const uint16_t* v,
                              const int32_t* page_table, uint16_t* k_pool, uint16_t* v_pool) {
-    qw4_kv_append<<<dim3(qw4_ceil_div(p.hk * p.head_dim, 256u), p.rows), dim3(256), 0, s>>>(k, v, page_table, k_pool,
-                                                                                          v_pool, p);
+    const uint32_t w     = p.hk * p.head_dim;
+    const bool     vec16 = ((p.head_dim & 7u) == 0u) && ((p.k_row_stride & 7u) == 0u) &&
+                       ((p.v_row_stride & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(k) & 15u) == 0u) &&
+                       ((reinterpret_cast<uintptr_t>(v) & 15u) == 0u) &&
+                       ((reinterpret_cast<uintptr_t>(k_pool) & 15u) == 0u) &&
+                       ((reinterpret_cast<uintptr_t>(v_pool) & 15u) == 0u);
+    if (vec16) {
+        const uint32_t w8 = w >> 3;
+        const uint32_t bx = (w8 <= 256u) ? w8 : 256u;
+        const uint32_t by = (w8 <= 128u) ? qw4_minu(256u / w8, p.rows) : 1u;
+        const uint32_t gx = qw4_ceil_div(p.rows, by);
+        const uint32_t gy = qw4_ceil_div(w8, bx);
+        qw4_kv_append_vec<<<dim3(gx, gy), dim3(bx, by), 0, s>>>(k, v, page_table, k_pool, v_pool, p);
+    } else {
+        qw4_kv_append<<<dim3(qw4_ceil_div(w, 256u), p.rows), dim3(256), 0, s>>>(k, v, page_table, k_pool, v_pool, p);
+    }
     return cudaGetLastError();
 }
 

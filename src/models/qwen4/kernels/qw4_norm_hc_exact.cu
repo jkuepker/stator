@@ -22,35 +22,144 @@
 
 namespace stator::qwen4::detail {
 
+__device__ __forceinline__ uint4 qw4_pack8(const uint16_t* b) {
+    return make_uint4(uint32_t(b[0]) | (uint32_t(b[1]) << 16),
+                      uint32_t(b[2]) | (uint32_t(b[3]) << 16),
+                      uint32_t(b[4]) | (uint32_t(b[5]) << 16),
+                      uint32_t(b[6]) | (uint32_t(b[7]) << 16));
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_rmsnorm. Grid (n_seg, rows) x 256.
+// Single-read register-cached paths for L <= 256 and L <= 4096 preserve exact c = tid, tid + 256, ... fmaf order
+// with 0 second DRAM reads of x.
 // ---------------------------------------------------------------------------------------------------------------
 __global__ void qw4_rmsnorm(const uint16_t* x, const uint16_t* w, uint16_t* y, Qw4RmsNormParams p) {
     __shared__ float red[8];
-    const uint32_t j    = blockIdx.x;
-    const uint32_t r    = blockIdx.y;
-    const uint32_t tid  = threadIdx.x;
-    const uint32_t sg   = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    const uint32_t L    = p.seg_len;
+    const uint32_t  j    = blockIdx.x;
+    const uint32_t  r    = blockIdx.y;
+    const uint32_t  tid  = threadIdx.x;
+    const uint32_t  sg   = tid >> 5;
+    const uint32_t  lane = tid & 31u;
+    const uint32_t  L    = p.seg_len;
     const uint16_t* xin  = x + uint64_t(r) * p.x_row_stride + uint64_t(j) * p.x_seg_stride;
     uint16_t*       yout = y + uint64_t(r) * p.y_row_stride + uint64_t(j) * p.y_seg_stride;
+    const uint32_t  wsegs = qw4_maxu(p.w_len / L, 1u);
+    const uint16_t* wseg  = w + uint64_t(j % wsegs) * L;
 
     float ss = 0.0f;
+    if (L <= 256u) {
+        float v = 0.0f;
+        if (tid < L) {
+            v  = qw4_bf2f(xin[tid]);
+            ss = fmaf(v, v, ss);
+        }
+        const float total = qw4_block_sum256(ss, red, sg, lane);
+        const float rs    = rsqrtf(__fadd_rn(total / float(L), p.eps));
+        if (tid < L) {
+            const float wv = qw4_bf2f(__ldg(wseg + tid));
+            const float g  = (p.add_one != 0u) ? __fadd_rn(1.0f, wv) : wv;
+            yout[tid]      = qw4_f2bf(__fmul_rn(__fmul_rn(v, rs), g));
+        }
+        return;
+    }
+    if (L <= 4096u) {
+        float xv[16];
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            const uint32_t c = tid + i * 256u;
+            if (c < L) {
+                const float v = qw4_bf2f(xin[c]);
+                xv[i]         = v;
+                ss            = fmaf(v, v, ss);
+            }
+        }
+        const float total = qw4_block_sum256(ss, red, sg, lane);
+        const float rs    = rsqrtf(__fadd_rn(total / float(L), p.eps));
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            const uint32_t c = tid + i * 256u;
+            if (c < L) {
+                const float wv = qw4_bf2f(__ldg(wseg + c));
+                const float g  = (p.add_one != 0u) ? __fadd_rn(1.0f, wv) : wv;
+                yout[c]        = qw4_f2bf(__fmul_rn(__fmul_rn(xv[i], rs), g));
+            }
+        }
+        return;
+    }
+
     for (uint32_t c = tid; c < L; c += 256u) {
         const float v = qw4_bf2f(xin[c]);
         ss = fmaf(v, v, ss);
+    }
+    const float total = qw4_block_sum256(ss, red, sg, lane);
+    const float mean  = total / float(L);
+    const float rs    = rsqrtf(__fadd_rn(mean, p.eps));
+    for (uint32_t c = tid; c < L; c += 256u) {
+        const float v  = qw4_bf2f(xin[c]);
+        const float wv = qw4_bf2f(__ldg(wseg + c));
+        const float g  = (p.add_one != 0u) ? __fadd_rn(1.0f, wv) : wv;
+        yout[c] = qw4_f2bf(__fmul_rn(__fmul_rn(v, rs), g));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// qw4_rmsnorm_vec2048. Grid (n_seg, rows) x 256. Vectorized uint4 (16B) single-read path for 16B-aligned
+// L = 2048 * kChunks (L in {2048, 4096, 8192}): stages each 4 KiB chunk in shared memory so the sum-of-squares
+// reduction visits c = tid, tid + 256, ... in exact bit-identical order while pass 2 reuses register-cached uint4.
+// ---------------------------------------------------------------------------------------------------------------
+template <uint32_t kChunks>
+__global__ void qw4_rmsnorm_vec2048(const uint16_t* x, const uint16_t* w, uint16_t* y, Qw4RmsNormParams p) {
+    __shared__ float red[8];
+    __shared__ uint4 smem_x[256];
+    const uint32_t  j    = blockIdx.x;
+    const uint32_t  r    = blockIdx.y;
+    const uint32_t  tid  = threadIdx.x;
+    const uint32_t  sg   = tid >> 5;
+    const uint32_t  lane = tid & 31u;
+    const uint32_t  L    = kChunks * 2048u;
+    const uint4*    xin4 =
+        reinterpret_cast<const uint4*>(x + uint64_t(r) * p.x_row_stride + uint64_t(j) * p.x_seg_stride);
+    uint4* yot4 = reinterpret_cast<uint4*>(y + uint64_t(r) * p.y_row_stride + uint64_t(j) * p.y_seg_stride);
+
+    uint4 xv4[kChunks];
+    float ss = 0.0f;
+#pragma unroll
+    for (uint32_t ch = 0u; ch < kChunks; ++ch) {
+        const uint4 v4 = xin4[ch * 256u + tid];
+        xv4[ch]        = v4;
+        smem_x[tid]    = v4;
+        __syncthreads();
+        const uint16_t* sx = reinterpret_cast<const uint16_t*>(smem_x);
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const float v = qw4_bf2f(sx[tid + i * 256u]);
+            ss = fmaf(v, v, ss);
+        }
+        if (ch + 1u < kChunks) {
+            __syncthreads();
+        }
     }
     const float    total = qw4_block_sum256(ss, red, sg, lane);
     const float    mean  = total / float(L);
     const float    rs    = rsqrtf(__fadd_rn(mean, p.eps));
     const uint32_t wsegs = qw4_maxu(p.w_len / L, 1u);
-    const uint16_t* wseg = w + uint64_t(j % wsegs) * L;
-    for (uint32_t c = tid; c < L; c += 256u) {
-        const float v  = qw4_bf2f(xin[c]);
-        const float wv = qw4_bf2f(wseg[c]);
-        const float g  = (p.add_one != 0u) ? __fadd_rn(1.0f, wv) : wv;
-        yout[c] = qw4_f2bf(__fmul_rn(__fmul_rn(v, rs), g));
+    const uint4*   wseg4 = reinterpret_cast<const uint4*>(w + uint64_t(j % wsegs) * L);
+
+#pragma unroll
+    for (uint32_t ch = 0u; ch < kChunks; ++ch) {
+        const uint4 wv4 = __ldg(wseg4 + ch * 256u + tid);
+        float       xf[8];
+        float       wf[8];
+        qw4_unpack8(xv4[ch], xf);
+        qw4_unpack8(wv4, wf);
+        uint16_t ob[8];
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const float g = (p.add_one != 0u) ? __fadd_rn(1.0f, wf[e]) : wf[e];
+            ob[e]         = qw4_f2bf(__fmul_rn(__fmul_rn(xf[e], rs), g));
+        }
+        yot4[ch * 256u + tid] = qw4_pack8(ob);
     }
 }
 
@@ -189,7 +298,19 @@ __global__ void qw4_rope64(const uint16_t* x, const int32_t* pos, const float* i
 // ===============================================================================================================
 cudaError_t launch_rmsnorm(cudaStream_t s, const Qw4RmsNormParams& p, const uint16_t* x, const uint16_t* w,
                            uint16_t* y) {
-    qw4_rmsnorm<<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+    const bool vec16 = ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+                       ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u) &&
+                       ((reinterpret_cast<uintptr_t>(y) & 15u) == 0u) &&
+                       (((p.x_row_stride | p.x_seg_stride | p.y_row_stride | p.y_seg_stride) & 7u) == 0u);
+    if (vec16 && p.seg_len == 2048u) {
+        qw4_rmsnorm_vec2048<1u><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+    } else if (vec16 && p.seg_len == 4096u) {
+        qw4_rmsnorm_vec2048<2u><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+    } else if (vec16 && p.seg_len == 8192u) {
+        qw4_rmsnorm_vec2048<4u><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+    } else {
+        qw4_rmsnorm<<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+    }
     return cudaGetLastError();
 }
 
