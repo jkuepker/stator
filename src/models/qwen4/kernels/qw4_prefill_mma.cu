@@ -554,8 +554,9 @@ struct LtDescs {
 
 } // namespace
 
-Status lt_gemm_bf16(void* stream, const uint16_t* x, uint32_t x_stride, const uint16_t* w, void* y, uint32_t y_stride,
-                    uint32_t rows, uint32_t n, uint32_t k, bool out_f32, bool* handled) {
+static Status lt_gemm_bf16_impl(void* stream, const uint16_t* x, uint32_t x_stride, const uint16_t* w, void* y,
+                                uint32_t y_stride, uint32_t rows, uint32_t n, uint32_t k, bool out_f32, bool launch,
+                                bool* handled) {
     *handled = false;
     int dev = 0;
     {
@@ -665,6 +666,10 @@ Status lt_gemm_bf16(void* stream, const uint16_t* x, uint32_t x_stride, const ui
     if (!algo.ok || algo.ws > ws.bytes) {
         return Status::Ok(); // not handled: caller falls back to the exact kernels
     }
+    if (!launch) {
+        *handled = true;
+        return Status::Ok();
+    }
 
     const float alpha = 1.0f;
     const float beta  = 0.0f;
@@ -678,6 +683,17 @@ Status lt_gemm_bf16(void* stream, const uint16_t* x, uint32_t x_stride, const ui
     }
     *handled = true;
     return last_launch("prefill_bf16_gemm: cublasLtMatmul launch");
+}
+
+Status lt_gemm_bf16(void* stream, const uint16_t* x, uint32_t x_stride, const uint16_t* w, void* y, uint32_t y_stride,
+                    uint32_t rows, uint32_t n, uint32_t k, bool out_f32, bool* handled) {
+    return lt_gemm_bf16_impl(stream, x, x_stride, w, y, y_stride, rows, n, k, out_f32, true, handled);
+}
+
+Status lt_prewarm_bf16(void* stream, const uint16_t* x, uint32_t x_stride, const uint16_t* w, const void* y,
+                       uint32_t y_stride, uint32_t rows, uint32_t n, uint32_t k, bool out_f32, bool* handled) {
+    return lt_gemm_bf16_impl(stream, x, x_stride, w, const_cast<void*>(y), y_stride, rows, n, k, out_f32, false,
+                             handled);
 }
 
 #undef QW4P_LT

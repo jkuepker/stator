@@ -78,6 +78,10 @@ bool tc_prefill_enabled() noexcept;
 // ---------------------------------------------------------------------------------------------------------------
 bool prefill_bf16_gemm(CudaStream& s, const Bf16GemvArgs& a, Status* err = nullptr);
 
+// Pre-allocates the per-stream cuBLASLt workspace + caches the heuristic algorithm BEFORE CUDA Graph capture.
+// Enqueues nothing on `s` and touches no caller tensors; returns true when a cuBLASLt plan was cached.
+bool prewarm_bf16_gemm(CudaStream& s, const Bf16GemvArgs& a, Status* err = nullptr);
+
 // Single-launch any-rows replica of Qwen4Kernels::bf16_gemv (same lane assignment, fmaf chain, xor tree and fused
 // HcWrite, IEEE non-ftz inline PTX): BITWISE identical to the exact dispatcher. Used for the MoE router logits and the
 // shared-expert scalar gate (N = 1), and usable for small-N projections where a GEMM tile is wasteful. Honours the env
@@ -124,6 +128,10 @@ namespace detail {
 // cuBLASLt GEMM. Sets *handled = false (and returns Ok) when no algorithm is available for the shape / alignment.
 Status lt_gemm_bf16(void* stream, const uint16_t* x, uint32_t x_stride, const uint16_t* w, void* y, uint32_t y_stride,
                     uint32_t rows, uint32_t n, uint32_t k, bool out_f32, bool* handled);
+
+// Pre-warm only (create handle/workspace and cache heuristic without launching cublasLtMatmul).
+Status lt_prewarm_bf16(void* stream, const uint16_t* x, uint32_t x_stride, const uint16_t* w, const void* y,
+                       uint32_t y_stride, uint32_t rows, uint32_t n, uint32_t k, bool out_f32, bool* handled);
 
 // X[r, s * n + j] <- rA(X + rA(y[r, j] * inj[r, s])) (bitwise == qw4_hc_write_elem epilogue).
 Status launch_prefill_hc_write(void* stream, uint16_t* hc_x, const uint16_t* y, const uint16_t* inj, uint32_t rows,

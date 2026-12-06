@@ -1,80 +1,81 @@
 {
   "hardware": "NVIDIA DGX SPARK (GB10 / SM121) · 121 GB UNIFIED LPDDR5X · CUDA 13.0",
   "title": "stator",
-  "version": "v0.3.0",
-  "subtitle": "Qwen4-35B-A3B · SM121 NVFP4 + Batched CUDA Graphs + MTP + 32K · localeval verified",
+  "version": "v0.4.0",
+  "subtitle": "Qwen4-35B-A3B · SM121 NVFP4 + Prewarmed Batched TC/MMA + Roofline Kernels · localeval verified",
   "meta_right": "0 warnings · 22/22 ctest · 92% GSM8K-25",
   "phases": [
-    "v0.1.0 (FP8 Eager)",
-    "v0.2.0 (FP8 TC + Graphs)",
-    "v0.3.0 (NVFP4 + Graphs/MTP)"
+    "v0.1.0 (FP8)",
+    "v0.2.0 (FP8+TC)",
+    "v0.3.0 (NVFP4)",
+    "v0.4.0 (Roofline)"
   ],
   "kpis": [
     {
-      "label": "4K Prefill (v0.3.0)",
-      "value": "335 tok/s",
-      "note": "374 marg · 2.89x v0.1 · 314 @ 32K"
+      "label": "4K Prefill (v0.4.0)",
+      "value": "879 tok/s",
+      "note": "1,197 marg · 7.58x v0.1 · 732 @ 32K"
     },
     {
       "label": "Decode c=1 (NVFP4+MTP)",
-      "value": "29.5 tok/s",
-      "note": "43.1 peak · 27.2 @ 4K · 22.9 @ 32K"
+      "value": "33.8 tok/s",
+      "note": "51.8 max · 32.7 @ 128 · 31.7 @ 4K"
     },
     {
-      "label": "Batch c=4 Decode",
-      "value": "24.1 tok/s",
-      "note": "5.36x v0.1 · 14.3 c=16 · 84 GiB free"
+      "label": "Batch c=4 / c=16",
+      "value": "39.9 tok/s",
+      "note": "8.87x v0.1 · 24.8 c=16 · 84 GiB free"
     },
     {
       "label": "Quality & Parity",
       "value": "92% GSM8K",
-      "note": "23/25 · 46.1% MTP · 0-bit T=0"
+      "note": "118.6 s wall · 45.2% MTP · 0-bit T=0"
     }
   ],
   "prefill_series": [
     {
       "label": "128 tok",
-      "sub": "0.67 s TTFT",
-      "values": [21.0, 35.0, 186.0]
+      "sub": "0.51 s TTFT",
+      "values": [21.0, 35.0, 186.0, 241.0]
     },
     {
       "label": "1,024 tok",
-      "sub": "3.03 s TTFT",
-      "values": [84.0, 147.0, 330.0]
+      "sub": "1.25 s TTFT",
+      "values": [84.0, 147.0, 330.0, 804.0]
     },
     {
       "label": "4,096 tok",
-      "sub": "12.23 s TTFT",
-      "values": [116.0, 251.0, 335.0]
+      "sub": "4.67 s TTFT",
+      "values": [116.0, 251.0, 335.0, 879.0]
     },
     {
       "label": "Marginal Prefill",
       "sub": "Δtok / ΔTTFT",
-      "values": [145.0, 320.0, 374.0]
+      "values": [145.0, 320.0, 374.0, 1197.0]
     }
   ],
   "decode_series": [
     {
       "label": "c=1 @ 128 ctx",
-      "sub": "3.3x vs v0.2",
-      "values": [5.6, 8.9, 29.5]
+      "sub": "3.7x vs v0.2",
+      "values": [5.6, 8.9, 29.5, 32.7]
     },
     {
       "label": "c=1 @ 4,096 ctx",
-      "sub": "22.9 @ 32K ctx",
-      "values": [11.5, 8.4, 27.2]
+      "sub": "28.6 @ 32K ctx",
+      "values": [11.5, 8.4, 27.2, 31.7]
     },
     {
       "label": "Peak Burst c=1",
       "sub": "32-tok burst",
-      "values": [16.0, 33.6, 43.1]
+      "values": [16.0, 33.6, 43.1, 46.2]
     },
     {
       "label": "c=4 Aggregate",
-      "sub": "5.36x vs v0.1",
-      "values": [4.5, 7.4, 24.1]
+      "sub": "24.8 @ c=16",
+      "values": [4.5, 7.4, 24.1, 39.9]
     }
   ],
-  "footer_left": "Pure C++20 + CUDA SM121 · 22.7 GiB NVFP4 + 19.1 GiB PLE · 84 GiB free · PLE 0.23 s",
-  "footer_right": "stator v0.3.0 · DGX Spark GB10 · localeval 0.4.0"
+  "footer_left": "Pure C++20 + CUDA SM121 · 22.7 GiB NVFP4 + 19.1 GiB PLE · 84 GiB free · PLE 0.21 s",
+  "footer_right": "stator v0.4.0 · DGX Spark GB10 · localeval 0.4.0"
 }

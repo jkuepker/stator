@@ -20,7 +20,9 @@ Pure-native **C++20 + CUDA C++ / PTX / CUTLASS (`sm_121a`)** multi-model inferen
 | **`v0.2.0`** | BF16 + Block-128 FP8 (SM121 TC Prefill + CUDA Graphs + HeadScreen, `--spec off`) | `35 tok/s` (`3.71 s`) | `147 tok/s` (`6.62 s`) | **`251 tok/s`** (`16.36 s`) | `292–320 tok/s` | `8.4 tok/s`† | **`33.6 tok/s`** | `7.4 tok/s` | `cuda_graphs=on`, `2.16x` 4K prefill; `unanimis` `9e06bb9f` |
 | **`v0.2.0`** | BF16 + Block-128 FP8 (SM121 TC + CUDA Graphs + `mtp.layers.0`, `--spec mtp`) | `29 tok/s` (`4.28 s`) | `168 tok/s` (`5.94 s`) | `238 tok/s` (`17.19 s`) | **`275–530 tok/s`** | `7.7 tok/s`† | `22.1 tok/s` | `5.3 tok/s` | `0`-bit `T=0` parity, **96.0% GSM8K-25** (`24/25`), **46.0% MTP accept** (`2774/6030`); `unanimis` `9a7a1080` / `37255eac` |
 | **`v0.3.0`** | BF16 + Calibrated **NVFP4 (`e2m1`+`e4m3`)** + Batched Graphs + `--prefault-unwired` (`--spec off`) | **`186 tok/s`** (`0.67 s`) | **`330 tok/s`** (`3.03 s`) | **`335 tok/s`** (`12.23 s`) | `337–372 tok/s` | `23.4 tok/s` (`22.9` @ 32K) | `29.3 tok/s` (`44.8` max) | **`24.1 tok/s`** (`14.3` @ `c=16`) | `82–84 GiB` free RAM, PLE `0.36 s` total, `314 tok/s` prefill @ 33.8K; `unanimis` `b6128676` / `f5832cb9` / `00ead8e0` |
-| **`v0.3.0`** | BF16 + Calibrated **NVFP4** + `mtp.layers.0` (`--spec mtp`, `--prefault-unwired`) | `180 tok/s` (`0.70 s`) | `330 tok/s` (`3.03 s`) | `333 tok/s` (`12.30 s`) | **`334–374 tok/s`** | **`27.2 tok/s`** (`29.5` @ 126t) | **`43.1 tok/s`** (`43.6` max) | `17.4 tok/s` | `0`-bit `T=0` parity, **92.0% GSM8K-25** (`23/25`, `154.0 s` wall = `5.27x` faster), **46.1% MTP accept** (`3326/7222`), `32.3` inc. decode; `unanimis` `f0320d8a` / `7d42a2e0` |
+| **`v0.3.0`** | BF16 + Calibrated **NVFP4** + `mtp.layers.0` (`--spec mtp`, `--prefault-unwired`) | `180 tok/s` (`0.70 s`) | `330 tok/s` (`3.03 s`) | `333 tok/s` (`12.30 s`) | `334–374 tok/s` | `27.2 tok/s` (`29.5` @ 126t) | `43.1 tok/s` (`43.6` max) | `17.4 tok/s` | `0`-bit `T=0` parity, **92.0% GSM8K-25** (`23/25`, `154.0 s` wall = `5.27x` faster), **46.1% MTP accept** (`3326/7222`), `32.3` inc. decode; `unanimis` `f0320d8a` / `7d42a2e0` |
+| **`v0.4.0`** | **NVFP4 + Roofline Kernels** + Prewarmed Batched TC/MMA + `BM=32` (`--spec off`) | **`241 tok/s`** (`0.51 s`) | **`804 tok/s`** (`1.25 s`) | **`879 tok/s`** (`4.67 s`) | **`906–1197 tok/s`** | `29.5 tok/s` (`28.6` @ 32K) | `33.3 tok/s` | **`39.9 tok/s`** (`24.8` @ `c=16`) | **`732 tok/s`** prefill @ `33.8K`, `4.07x` kernel speedup in `nsys`; `unanimis` `cd471754` / `56080e8b` / `ad430316` |
+| **`v0.4.0`** | **NVFP4 + Roofline Kernels** + `mtp.layers.0` (`--spec mtp`) | `235 tok/s` (`0.53 s`) | `781 tok/s` (`1.29 s`) | `855 tok/s` (`4.80 s`) | `883–1158 tok/s` | **`31.7 tok/s`** (`33.8` @ 1K) | **`46.2 tok/s`** (`51.8` max) | `25.6 tok/s` | `0`-bit `T=0` parity, **92.0% GSM8K-25** (`23/25`, **`118.6 s` wall = `6.84x` faster** vs `v0.2`), **45.2% MTP accept** (`3195/7061`), **`36.5`** inc. decode; `unanimis` `605d4158` / `af4e34f3` |
 
 † `v0.2.0` diagnostic finding (`stator_ple_gather_seconds = 977.81 s`, ~88% of server wall time, `11.19–11.43 W` GPU draw): random-access CPU page faults against the `19.074 GiB` unwired PLE `mmap` over `/mnt/models` NFS bottlenecked median decode when wired FP8 weights + restacked expert buffers occupied ~82 GiB (`38–39 GiB` remaining free), while warm-page stretches reached `33.6 tok/s`. Phase 3 (`v0.3.0`) resolves this directly with pre-stacked `NVFP4` (`~20.5 GiB` wired), keeping the full PLE table resident in local OS page cache with `--prefault-unwired`.
 
@@ -37,18 +39,18 @@ Pure-native **C++20 + CUDA C++ / PTX / CUTLASS (`sm_121a`)** multi-model inferen
 
 ---
 
-## Verification & Quality (`v0.3.0`)
+## Verification & Quality (`v0.4.0`)
 
 - **Build:** `Release` + `-DSTATOR_WERROR=ON` (`sm_121a`, `-j4`, CUDA `13.0.88`): **0 compiler warnings, 0 `nvcc` warnings**.
 - **Test Suites:**
-  - **`ctest`:** **22/22 PASS** (`28.43 s` on `spark1` — common `7`, property `8` including `prop_batch_longctx`, `prop_nvfp4_kernels`, `prop_mtp_parity`, `prop_qwen4_cuda_graph`, `prop_qwen4_prefill`, and `qwen4` `7` including `test_qwen4_nvfp4`, `test_qwen4_batch_decode`, `test_qwen4_forward`).
-  - **Offline tooling (`pytest`):** **451 passed, 7 skipped** (`torch`/`safetensors`/`xxhash` optional skips). `./scripts/check_kernel_prefixes.sh`: OK.
+  - **`ctest`:** **22/22 PASS** (`29.78 s` on `spark1` — common `7`, property `8` including `prop_batch_longctx`, `prop_nvfp4_kernels` `P0–P5`, `prop_mtp_parity`, `prop_qwen4_cuda_graph` incl. `prop_attn_vec256`, `prop_qwen4_prefill` `P0–P7` incl. `qw4_moe_combine` & `qw4_gdn_chunk`, and `qwen4` `7` incl. `test_batch_tc_and_nvfp4_mma_graph`).
+  - **Offline tooling (`pytest`):** **451 passed, 7 skipped** (`torch`/`safetensors`/`xxhash` optional skips). `./scripts/check_kernel_prefixes.sh`: OK. `cuobjdump` SASS audit: 0 `ULEA` pointer-truncation patterns.
 - **Golden `KL21` & Speculative Parity (`Qwen4-35B-A3B-NVFP4` calibrated vs HF BF16):**
-  - `hf-short-top20` (`n=501`): **`mean_kl21 = 0.128892`**, `top1 = 85.03%`, `top5 = 80.40%`, `conf_miss = 6/312`, `nonfinite = 0` -> PASS (`count=0.007007`, `code=0.001394`, `science=0.008665`, `story=0.031691`).
-  - `hf-long-top20` (`long_architecture`, `n=407`): **`mean_kl21 = 0.051788`**, `top1 = 87.47%`, `top5 = 87.76%`, `conf_miss = 2/159`, `nonfinite = 0` -> PASS.
+  - `hf-short-top20` (`n=501`): **`mean_kl21 = 0.148367`**, **`top1 = 86.23%`**, `top5 = 80.08%`, `conf_miss = 6/312`, `nonfinite = 0` -> PASS (`count=0.005810`, `code=0.001359`, `science=0.010633`, `story=0.023995`).
+  - `hf-long-top20` (`long_architecture`, `n=407`): **`mean_kl21 = 0.049083`**, `max_kl21 = 2.038525`, `top1 = 86.98%`, `top5 = 86.78%`, `conf_miss = 2/159`, `nonfinite = 0` -> PASS.
   - **Live `T=0` `off == mtp`:** 0-bit-diff character-for-character identical completion across `reasoning_content` + `content`.
-  - **Accuracy (`localeval quality`):** **`GSM8K-25` = `0.920` (`23/25`, `gsm8k_flexible`, `0` errors, `154.0 s` wall)**; MTP draft accept = **`46.1%`** (`3,326 / 7,222` across `2,049` verify drafts).
-- **Memory Footprint (`Qwen4-35B-A3B-NVFP4`, `41.73 GiB` total bundle):** `22.659 GiB` wired slab (`22.138` trunk + `0.521` MTP, zero-copy pre-stacked `[E, ...]`) + `19.074 GiB` unwired PLE prefaulted into local OS page cache (`--prefault-unwired`, cumulative `stator_ple_gather_seconds = 0.23–0.36 s` vs `977.81 s` in `v0.2.0`) + `8 GiB` paged KV pool -> **`82–84 GiB` OS RAM remaining available** (`0` swap) on 121.69 GiB GB10.
+  - **Accuracy (`localeval quality`):** **`GSM8K-25` = `0.920` (`23/25`, `gsm8k_flexible`, `0` errors, `118.6 s` wall)**; MTP draft accept = **`45.2%`** (`3,195 / 7,061` across `2,064` verify drafts).
+- **Memory Footprint (`Qwen4-35B-A3B-NVFP4`, `41.73 GiB` total bundle):** `22.659 GiB` wired slab (`22.138` trunk + `0.521` MTP, zero-copy pre-stacked `[E, ...]`) + `19.074 GiB` unwired PLE prefaulted into local OS page cache (`--prefault-unwired`, cumulative `stator_ple_gather_seconds = 0.21–0.36 s` vs `977.81 s` in `v0.2.0`) + `8 GiB` paged KV pool -> **`82–84 GiB` OS RAM remaining available** (`0` swap) on 121.69 GiB GB10.
 
 ---
 

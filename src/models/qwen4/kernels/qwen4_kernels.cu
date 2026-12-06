@@ -724,8 +724,9 @@ Status Qwen4Kernels::rmsnorm_gated(CudaStream& s, const GatedNormArgs& a) const 
     return Status::Ok();
 }
 
-Status Qwen4Kernels::hc_read(CudaStream& s, const HcReadArgs& a) const {
-    QW4_REQUIRE(ready_, "hc_read: kernels not initialised");
+namespace {
+
+Status validate_hc_read_args(const HcReadArgs& a) {
     QW4_REQUIRE(a.rows > 0 && a.d_model > 0 && a.hc_count > 0 && a.hc_count <= 8 && a.rank > 0, "hc_read: bad shape");
     const uint32_t W = a.hc_count * a.d_model;
     QW4_REQUIRE(has(a.x_in, uint64_t(a.rows) * a.d_model * 2u), "hc_read: x_in view too small");
@@ -737,6 +738,37 @@ Status Qwen4Kernels::hc_read(CudaStream& s, const HcReadArgs& a) const {
                         has(a.inj_raw, uint64_t(a.rows) * a.hc_count * 2u),
                     "hc_read: inj views too small");
     }
+    return Status::Ok();
+}
+
+} // namespace
+
+Status Qwen4Kernels::hc_lowrank_act(CudaStream& s, const HcReadArgs& a) const {
+    QW4_REQUIRE(ready_, "hc_lowrank_act: kernels not initialised");
+    QW4_TRY(validate_hc_read_args(a));
+    const Qw4HcActParams p{a.rows, a.rank, a.hc_count, a.rank, a.rank, a.hc_count, a.hc_count, a.has_inj ? 1u : 0u};
+    QW4_CUDA(detail::launch_hc_lowrank_act(raw(s), p, a.d.dev_ptr<const uint16_t>(), a.a.dev_ptr<uint16_t>(),
+                                           a.has_inj ? a.inj_raw.dev_ptr<const uint16_t>() : nullptr,
+                                           a.has_inj ? a.inj.dev_ptr<uint16_t>() : nullptr),
+             "hc_lowrank_act");
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::hc_mix(CudaStream& s, const HcReadArgs& a) const {
+    QW4_REQUIRE(ready_, "hc_mix: kernels not initialised");
+    QW4_TRY(validate_hc_read_args(a));
+    const uint32_t W = a.hc_count * a.d_model;
+    const Qw4HcMixParams mp{a.rows, a.d_model, a.hc_count, W, W, a.d_model, 0u, 0u};
+    QW4_CUDA(detail::launch_hc_mix(raw(s), mp, a.normed.dev_ptr<const uint16_t>(), a.u.dev_ptr<const uint16_t>(),
+                                   a.x_in.dev_ptr<uint16_t>()),
+             "hc_mix");
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::hc_read(CudaStream& s, const HcReadArgs& a) const {
+    QW4_REQUIRE(ready_, "hc_read: kernels not initialised");
+    QW4_TRY(validate_hc_read_args(a));
+    const uint32_t W = a.hc_count * a.d_model;
 
     RmsNormArgs n{};
     n.x = a.x; n.w = a.w_norm; n.y = a.normed; n.rows = a.rows; n.n_seg = a.hc_count; n.seg_len = a.d_model;
@@ -751,21 +783,13 @@ Status Qwen4Kernels::hc_read(CudaStream& s, const HcReadArgs& a) const {
         QW4_TRY(bf16_gemv(s, g));
     }
 
-    const Qw4HcActParams p{a.rows, a.rank, a.hc_count, a.rank, a.rank, a.hc_count, a.hc_count, a.has_inj ? 1u : 0u};
-    QW4_CUDA(detail::launch_hc_lowrank_act(raw(s), p, a.d.dev_ptr<const uint16_t>(), a.a.dev_ptr<uint16_t>(),
-                                           a.has_inj ? a.inj_raw.dev_ptr<const uint16_t>() : nullptr,
-                                           a.has_inj ? a.inj.dev_ptr<uint16_t>() : nullptr),
-             "hc_lowrank_act");
+    QW4_TRY(hc_lowrank_act(s, a));
 
     Bf16GemvArgs gu{};
     gu.x = a.a; gu.w = a.w_up; gu.y = a.u; gu.rows = a.rows; gu.n = W; gu.k = a.rank;
     QW4_TRY(bf16_gemv(s, gu));
 
-    const Qw4HcMixParams mp{a.rows, a.d_model, a.hc_count, W, W, a.d_model, 0u, 0u};
-    QW4_CUDA(detail::launch_hc_mix(raw(s), mp, a.normed.dev_ptr<const uint16_t>(), a.u.dev_ptr<const uint16_t>(),
-                                   a.x_in.dev_ptr<uint16_t>()),
-             "hc_mix");
-    return Status::Ok();
+    return hc_mix(s, a);
 }
 
 Status Qwen4Kernels::hc_write(CudaStream& s, const HcWriteArgs& a) const {

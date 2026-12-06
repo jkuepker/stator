@@ -15,6 +15,8 @@
 // Usage: test_qwen4_batch_decode        Exit code: 0 = all pass, 1 = failure, 77 = no CUDA device.
 
 #include "models/qwen4/kernels/qw4_graph_ctrl.cuh"
+#include "models/qwen4/kernels/qw4_nvfp4_dispatch.hpp"
+#include "models/qwen4/kernels/qw4_prefill_dispatch.hpp"
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
 #include "models/qwen4/qwen4_batch_decode.hpp"
 
@@ -1254,6 +1256,116 @@ void test_multistep_pingpong(CudaDevice& dev) {
           "ping-pong pointer swap in Qw4BatchCtrl: 1 capture, 5 replays (0 recapture)");
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// 8. Prewarmed cuBLASLt BF16 GEMM (+ HcWrite) & NVFP4 MMA inside Qwen4BatchDecodeRunner CUDA Graph capture
+// ---------------------------------------------------------------------------------------------------------------------
+void test_batch_tc_and_nvfp4_mma_graph(CudaDevice& dev) {
+    std::printf("\n[batch cuBLASLt prewarm + NVFP4 MMA graph capture]\n");
+    unsetenv("STATOR_NO_V03_BATCH_DECODE");
+    unsetenv("STATOR_NO_V02_GRAPHS");
+    unsetenv("STATOR_NO_V02_TC_PREFILL");
+    unsetenv("STATOR_NO_V03_NVFP4_MMA");
+    std::unique_ptr<CudaStream> stream;
+    check_ok(CudaStream::create(dev, &stream), "CudaStream::create");
+    Qwen4Kernels k;
+    check_ok(k.init(dev), "Qwen4Kernels::init");
+    Qwen4BatchDecodeRunner runner;
+    check_ok(runner.init(dev), "runner.init");
+
+    constexpr uint32_t B = 8u, D = 128u, N = 128u, Hc = 4u, E = 8u, I = 128u, Is = 64u, TopK = 4u;
+    Rng                rng(0x70412345ull);
+    Buf x      = alloc(dev, uint64_t(B) * D * 2u);
+    Buf w      = alloc(dev, uint64_t(N) * D * 2u);
+    Buf y      = alloc(dev, uint64_t(B) * N * 2u);
+    Buf y_ref  = alloc(dev, uint64_t(B) * N * 2u);
+    Buf hcx    = alloc(dev, uint64_t(B) * Hc * N * 2u);
+    Buf inj    = alloc(dev, uint64_t(B) * Hc * 2u);
+    fill_bf16(x.as<uint16_t>(), size_t(B) * D, rng, 0.25f);
+    fill_bf16(w.as<uint16_t>(), size_t(N) * D, rng, 0.125f);
+    fill_bf16(hcx.as<uint16_t>(), size_t(B) * Hc * N, rng, 0.25f);
+    fill_bf16(inj.as<uint16_t>(), size_t(B) * Hc, rng, 0.5f);
+
+    Bf16GemvArgs g{};
+    g.x = x.view(); g.w = w.view(); g.y = y.view(); g.hc_x = hcx.view(); g.hc_inj = inj.view();
+    g.rows = B; g.n = N; g.k = D; g.hc_fuse = true; g.hc_count = Hc;
+    Status pw_err;
+    check(prefill::prewarm_bf16_gemm(*stream, g, &pw_err) && pw_err.ok(), "prewarm_bf16_gemm caches heuristic outside capture");
+
+    // Zero-initialized valid NVFP4 weights -> fast grouping + BM=32/64 mma.sync capture test.
+    Buf wg = alloc(dev, uint64_t(E) * I * (D / 2u));
+    Buf wu = alloc(dev, uint64_t(E) * I * (D / 2u));
+    Buf wd = alloc(dev, uint64_t(E) * D * (I / 2u));
+    Buf ag = alloc(dev, nvfp4::Nvfp4ExpertWeights::total_aux_bytes(E, I, D));
+    Buf au = alloc(dev, nvfp4::Nvfp4ExpertWeights::total_aux_bytes(E, I, D));
+    Buf ad = alloc(dev, nvfp4::Nvfp4ExpertWeights::total_aux_bytes(E, D, I));
+    Buf wr = alloc(dev, uint64_t(E) * D * 2u), wsg = alloc(dev, uint64_t(Is) * D * 2u);
+    Buf wsu = alloc(dev, uint64_t(Is) * D * 2u), wsd = alloc(dev, uint64_t(D) * Is * 2u);
+    Buf wss = alloc(dev, uint64_t(D) * 2u);
+    Buf m_lg = alloc(dev, uint64_t(B) * E * 2u), m_id = alloc(dev, uint64_t(B) * TopK * 4u);
+    Buf m_wt = alloc(dev, uint64_t(B) * TopK * 2u), m_pr = alloc(dev, uint64_t(B) * E * 4u);
+    Buf m_un = alloc(dev, uint64_t(B) * TopK * 4u), m_uc = alloc(dev, 16u);
+    Buf m_h = alloc(dev, uint64_t(B) * TopK * I * 2u), m_ye = alloc(dev, uint64_t(B) * TopK * D * 2u);
+    Buf m_sg = alloc(dev, uint64_t(B) * Is * 2u), m_su = alloc(dev, uint64_t(B) * Is * 2u);
+    Buf m_sh = alloc(dev, uint64_t(B) * Is * 2u), m_so = alloc(dev, uint64_t(B) * D * 2u);
+    Buf m_sgt = alloc(dev, uint64_t(B) * 2u), m_out = alloc(dev, uint64_t(B) * D * 2u);
+    Buf g_ws = alloc(dev, nvfp4::nvfp4_group_ws_bytes(B, TopK, E));
+
+    nvfp4::Nvfp4ExpertWeights ew{};
+    check_ok(nvfp4::Nvfp4ExpertWeights::bind_stacked(wg.view(), ag.view(), wu.view(), au.view(), wd.view(), ad.view(),
+                                                     E, D, I, &ew),
+             "bind_stacked NVFP4");
+    Bf16GemvArgs shg{x.view(), wsg.view(), m_sg.view(), {}, {}, B, Is, D, 0, 0, false, false, 4, 0, 0};
+    Bf16GemvArgs shu{x.view(), wsu.view(), m_su.view(), {}, {}, B, Is, D, 0, 0, false, false, 4, 0, 0};
+    Bf16GemvArgs shd{m_sh.view(), wsd.view(), m_so.view(), {}, {}, B, D, Is, 0, 0, false, false, 4, 0, 0};
+    check(prefill::prewarm_bf16_gemm(*stream, shg) && prefill::prewarm_bf16_gemm(*stream, shu) &&
+              prefill::prewarm_bf16_gemm(*stream, shd),
+          "prewarm shared expert GEMMs");
+
+    nvfp4::Nvfp4MoeLayerArgs ma{};
+    ma.x = x.view(); ma.w_router = wr.view(); ma.experts = ew; ma.w_sh_gate = wsg.view(); ma.w_sh_up = wsu.view();
+    ma.w_sh_down = wsd.view(); ma.w_sh_gate_scalar = wss.view(); ma.shared_ff = Is;
+    ma.logits = m_lg.view(); ma.ids = m_id.view(); ma.weights = m_wt.view(); ma.probs = m_pr.view();
+    ma.union_ids = m_un.view(); ma.union_count = m_uc.view(); ma.h = m_h.view(); ma.y_experts = m_ye.view();
+    ma.sh_g = m_sg.view(); ma.sh_u = m_su.view(); ma.sh_h = m_sh.view(); ma.sh_out = m_so.view();
+    ma.sh_gate = m_sgt.view(); ma.out = m_out.view(); ma.hc_x = hcx.view(); ma.hc_inj = inj.view();
+    ma.rows = B; ma.top_k = TopK; ma.hc_fuse = true; ma.hc_count = Hc;
+
+    // Eager TC reference for GEMM leg before graph capture.
+    Bf16GemvArgs g_ref = g;
+    g_ref.hc_fuse = false;
+    g_ref.y = y_ref.view();
+    Status e_tc;
+    check(prefill::prefill_bf16_gemm(*stream, g_ref, &e_tc) && e_tc.ok(), "eager prefill_bf16_gemm");
+    check_ok(stream->synchronize(), "sync eager ref");
+
+    const GraphKey key = Qwen4BatchDecodeRunner::make_key(B, 0, 1);
+    Qw4BatchCtrl   c{};
+    c.active_count = B;
+    c.num_full_layers = 1;
+    int rb = 0;
+    auto rec = [&]() -> Status {
+        Status pe;
+        if (!prefill::prefill_bf16_gemm(*stream, g, &pe)) {
+            return pe.ok() ? Status::Err(ErrorCode::Unsupported, "gemm not handled") : pe;
+        }
+        Status ne;
+        if (!nvfp4::nvfp4_moe_mma(k, *stream, ma, g_ws.view(), &ne)) {
+            return ne.ok() ? Status::Err(ErrorCode::Unsupported, "nvfp4_moe_mma not handled") : ne;
+        }
+        return Status::Ok();
+    };
+    auto fb = [&]() -> Status { ++rb; return Status::Ok(); };
+    for (uint32_t s = 0; s < 4u; ++s) {
+        c.step_idx = s;
+        check_ok(runner.run_step(*stream, key, c, rec, fb), "batch TC+NVFP4 graph step");
+    }
+    check_ok(stream->synchronize(), "sync batch TC+NVFP4 steps");
+    check(rb == 0 && runner.rollback_steps() == 0 && runner.graph_captures() == 1 && runner.graph_replays() == 3,
+          "cuBLASLt + NVFP4 MMA captured cleanly: 1 capture, 3 replays, 0 rollbacks");
+    check(std::memcmp(y.host(), y_ref.host(), static_cast<size_t>(B) * N * 2u) == 0,
+          "captured cuBLASLt y matches eager cuBLASLt bitwise");
+}
+
 } // namespace
 
 int main() {
@@ -1283,6 +1395,7 @@ int main() {
     test_kernel_suites(*dev);
     test_zero_recapture_and_canaries(*dev);
     test_multistep_pingpong(*dev);
+    test_batch_tc_and_nvfp4_mma_graph(*dev);
 
     std::printf("\n%d checks, %d failures\n%s\n", g_checks, g_failures, g_failures == 0 ? "ALL PASS" : "FAILED");
     return g_failures == 0 ? 0 : 1;

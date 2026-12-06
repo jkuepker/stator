@@ -118,7 +118,7 @@ bool tc_prefill_enabled() noexcept {
 // =================================================================================================================
 // Dense BF16 GEMM (+ HcWrite)
 // =================================================================================================================
-bool prefill_bf16_gemm(CudaStream& s, const Bf16GemvArgs& a, Status* err) {
+static bool prepare_bf16_gemm(CudaStream& s, const Bf16GemvArgs& a, bool launch, Status* err) {
     reset(err);
     if (!tc_prefill_enabled() || a.rows < kTcMinRows) {
         return false;
@@ -145,6 +145,11 @@ bool prefill_bf16_gemm(CudaStream& s, const Bf16GemvArgs& a, Status* err) {
 
     void* st      = s.raw_stream();
     bool  handled = false;
+    if (!launch) {
+        QW4P_TRY(detail::lt_prewarm_bf16(st, a.x.dev_ptr<const uint16_t>(), xs, a.w.dev_ptr<const uint16_t>(),
+                                         a.y.dev_ptr<const void>(), ys, a.rows, a.n, a.k, a.out_f32, &handled));
+        return handled;
+    }
     QW4P_TRY(detail::lt_gemm_bf16(st, a.x.dev_ptr<const uint16_t>(), xs, a.w.dev_ptr<const uint16_t>(),
                                   a.y.dev_ptr<void>(), ys, a.rows, a.n, a.k, a.out_f32, &handled));
     if (!handled) {
@@ -156,6 +161,14 @@ bool prefill_bf16_gemm(CudaStream& s, const Bf16GemvArgs& a, Status* err) {
                                                  is));
     }
     return true;
+}
+
+bool prefill_bf16_gemm(CudaStream& s, const Bf16GemvArgs& a, Status* err) {
+    return prepare_bf16_gemm(s, a, true, err);
+}
+
+bool prewarm_bf16_gemm(CudaStream& s, const Bf16GemvArgs& a, Status* err) {
+    return prepare_bf16_gemm(s, a, false, err);
 }
 
 // =================================================================================================================

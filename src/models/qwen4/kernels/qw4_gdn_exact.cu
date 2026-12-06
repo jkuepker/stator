@@ -278,7 +278,6 @@ __global__ void qw4_gdn_chunk_prep(const uint16_t* qkv, const float* beta, const
     } tg_smem;
     __shared__ float tg_gamma[QW4_GDN_CHUNK];
     __shared__ float tg_beta[QW4_GDN_CHUNK];
-    __shared__ float tg_exp_gamma[QW4_GDN_CHUNK];
     __shared__ float tg_beta_exp_gamma[QW4_GDN_CHUNK];
 
     const uint32_t tid            = threadIdx.x;
@@ -301,7 +300,7 @@ __global__ void qw4_gdn_chunk_prep(const uint16_t* qkv, const float* beta, const
     const bool     qkv_aligned8   = ((reinterpret_cast<uintptr_t>(qkv) & 7u) == 0u) && ((p.qkv_stride & 3u) == 0u);
     const bool     work_aligned16 = (reinterpret_cast<uintptr_t>(work) & 15u) == 0u;
 
-    // 1. Load beta / g, compute cumulative gamma and precompute exp(gamma) / beta * exp(gamma) once per chunk.
+    // 1. Load beta / g, compute cumulative gamma and precompute beta * exp(gamma) once per chunk.
     if (tid < C) {
         const uint32_t t = c * C + tid;
         tg_beta[tid]     = (t < p.tokens) ? beta[uint64_t(t) * p.hv + j] : 0.0f;
@@ -318,9 +317,7 @@ __global__ void qw4_gdn_chunk_prep(const uint16_t* qkv, const float* beta, const
     }
     __syncthreads();
     if (tid < C) {
-        const float eg         = expf(tg_gamma[tid]);
-        tg_exp_gamma[tid]      = eg;
-        tg_beta_exp_gamma[tid] = __fmul_rn(tg_beta[tid], eg);
+        tg_beta_exp_gamma[tid] = __fmul_rn(tg_beta[tid], expf(tg_gamma[tid]));
     }
 
     // 2. Coalesced k/q L2 norm + khat / qhat stores (4 warps x 32 lanes, 4 dims per lane).

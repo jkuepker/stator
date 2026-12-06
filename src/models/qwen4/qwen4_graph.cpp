@@ -192,6 +192,7 @@ struct Qwen4Engine::Impl {
     Qwen4MtpOptimizer    mtp_opt;       // Phase 2 (v0.2.0) MTP adaptive depth + device verdict (rollback: STATOR_NO_V02_MTP=1)
     uint64_t             l2_persist_bytes = 0;
     uint32_t             batch_step_seq   = 0;
+    bool                 batch_lt_warmed[kMaxBatchDecode + 1]{};
 
     // ---- scratch -------------------------------------------------------------------------------------------
     // `host` buffers are pinned zero-copy (read by the CPU after a stream sync); everything else is device memory.
@@ -392,13 +393,27 @@ struct Qwen4Engine::Impl {
     // =========================================================================================================
     Status commit_wait() { return stream->synchronize(); }
 
-    Status hc_read(const HcWeights& hw, uint64_t row0, uint32_t rows, bool inj, const BufferView& x_in) {
+    Status hc_read(const HcWeights& hw, uint64_t row0, uint32_t rows, bool inj, const BufferView& x_in,
+                   bool allow_tc = false) {
         HcReadArgs a{};
         a.x = sc.X.view(row0 * W * 2);
         a.w_norm = hw.norm; a.w_down = hw.down; a.w_up = hw.up; a.w_inj = hw.inject;
         a.normed = sc.normed.view(); a.d = sc.hd.view(); a.a = sc.ha.view(); a.u = sc.hu.view();
         a.inj_raw = sc.inj_raw.view(); a.x_in = x_in; a.inj = sc.inj.view();
         a.rows = rows; a.d_model = D; a.hc_count = HC; a.rank = mc.hc_lowrank; a.has_inj = inj;
+        if (allow_tc && rows >= prefill::kTcMinRows && prefill::tc_prefill_enabled()) {
+            RmsNormArgs n{};
+            n.x = a.x; n.w = hw.norm; n.y = sc.normed.view(); n.rows = rows; n.n_seg = HC; n.seg_len = D;
+            n.w_len = W; n.add_one = true; n.eps = a.eps;
+            Q4_TRY(k.rmsnorm(*stream, n));
+            Q4_TRY(gemv(sc.normed.view(), hw.down, sc.hd.view(), rows, mc.hc_lowrank, W, false, false, true));
+            if (inj) {
+                Q4_TRY(gemv(sc.normed.view(), hw.inject, sc.inj_raw.view(), rows, HC, W, false, false, false));
+            }
+            Q4_TRY(k.hc_lowrank_act(*stream, a));
+            Q4_TRY(gemv(sc.ha.view(), hw.up, sc.hu.view(), rows, W, mc.hc_lowrank, false, false, true));
+            return k.hc_mix(*stream, a);
+        }
         return k.hc_read(*stream, a);
     }
 
@@ -669,7 +684,7 @@ struct Qwen4Engine::Impl {
                 a.hf_bitwise = false; a.hc_fuse = true; a.hc_count = HC;
                 return a;
             };
-            if (p.mode == Mode::Prompt && p.rows >= nvfp4::kMmaMinRows) {
+            if ((p.mode == Mode::Prompt || p.mode == Mode::BatchDecode) && p.rows >= nvfp4::kMmaMinRows) {
                 const nvfp4::Nvfp4MoeLayerArgs af = fill_nvfp4(0, p.rows);
                 Status ne;
                 if (nvfp4::nvfp4_moe_mma(k, *stream, af, sc.m_group_ws.view(), &ne)) {
@@ -700,7 +715,7 @@ struct Qwen4Engine::Impl {
             a.hf_bitwise = false; a.hc_fuse = true; a.hc_count = HC;
             return a;
         };
-        if (p.mode == Mode::Prompt && p.rows >= prefill::kTcMinRows) {
+        if ((p.mode == Mode::Prompt || p.mode == Mode::BatchDecode) && p.rows >= prefill::kTcMinRows) {
             const MoeLayerArgs af = fill_moe_args(0, p.rows);
             Status pe;
             if (prefill::prefill_moe_layer(k, *stream, af, sc.m_group_ws.view(), &pe)) {
@@ -720,9 +735,10 @@ struct Qwen4Engine::Impl {
     // One decoder layer body (trunk or MTP): HcRead -> {GDN | attention} -> HcRead -> MoE.
     Status encode_layer(const PassReq& p, const LayerWeights& L, uint32_t layer_idx = UINT32_MAX,
                         const Qw4StepCtrl* d_ctrl = nullptr) {
-        Q4_TRY(hc_read(L.attn_hc, 0, p.rows, true, sc.x_in.view()));
+        const bool tc = p.mode == Mode::Prompt || p.mode == Mode::BatchDecode;
+        Q4_TRY(hc_read(L.attn_hc, 0, p.rows, true, sc.x_in.view(), tc));
         Q4_TRY(L.full ? encode_attn(p, L, d_ctrl) : encode_gdn(p, L));
-        Q4_TRY(hc_read(L.mlp_hc, 0, p.rows, true, sc.x_in.view()));
+        Q4_TRY(hc_read(L.mlp_hc, 0, p.rows, true, sc.x_in.view(), tc));
         return encode_moe(p, L, layer_idx);
     }
 
@@ -825,7 +841,7 @@ struct Qwen4Engine::Impl {
         }
         if (p.head != Head::None) {
             const uint32_t hr = p.head == Head::Last ? 1u : p.rows;
-            Q4_TRY(hc_read(w->mixer, p.rows - hr, hr, false, sc.h.view()));
+            Q4_TRY(hc_read(w->mixer, p.rows - hr, hr, false, sc.h.view(), p.mode == Mode::Prompt));
             if (p.head == Head::Last || p.head == Head::Logits) {
                 if (hr > kLogitRowBlock) return Status::Err(ErrorCode::InvalidArgument, "qwen4: too many logit rows");
                 if (use_head_screen && p.head == Head::Last && hr == 1u) {
@@ -1552,7 +1568,63 @@ struct Qwen4Engine::Impl {
             }
         }
 
+        auto prewarm_batch_lt = [&](uint32_t bkt) -> Status {
+            if (bkt < prefill::kTcMinRows || bkt > kMaxBatchDecode || batch_lt_warmed[bkt] ||
+                !prefill::tc_prefill_enabled()) {
+                return Status::Ok();
+            }
+            auto pw = [&](const BufferView& x, const BufferView& wt, const BufferView& y, uint32_t n, uint32_t kk,
+                          bool out_f32 = false) -> Status {
+                Bf16GemvArgs g{};
+                g.x = x; g.w = wt; g.y = y; g.rows = bkt; g.n = n; g.k = kk; g.out_f32 = out_f32;
+                Status e;
+                (void)prefill::prewarm_bf16_gemm(*stream, g, &e);
+                return e;
+            };
+            const uint32_t Hv = mc.lin_v_heads, C = mc.gdn_conv_dim(), Hq = mc.num_heads, Kvh = mc.num_kv_heads;
+            const uint32_t hd = mc.head_dim, qk_w = (mc.idx_heads + 1u) * 128u;
+            if (mc.ple.present) {
+                const uint32_t Pd = mc.ple.embed_dim;
+                Q4_TRY(pw(sc.ple_e[0].view(), w->ple.key, sc.ple_kp.view(), W, Pd));
+                Q4_TRY(pw(sc.ple_e[0].view(), w->ple.value, sc.ple_v.view(), D, Pd));
+            }
+            for (uint32_t l = 0; l < mc.num_layers; ++l) {
+                const LayerWeights& L = w->layers[l];
+                Q4_TRY(pw(sc.normed.view(), L.attn_hc.down, sc.hd.view(), mc.hc_lowrank, W));
+                Q4_TRY(pw(sc.ha.view(), L.attn_hc.up, sc.hu.view(), W, mc.hc_lowrank));
+                if (!L.full) {
+                    Q4_TRY(pw(sc.x_in.view(), L.gdn.qkv, sc.mixed.view(), C, D));
+                    Q4_TRY(pw(sc.x_in.view(), L.gdn.z, sc.z.view(), Hv * 128u, D));
+                    Q4_TRY(pw(sc.gnorm.view(), L.gdn.out, sc.y.view(), D, Hv * 128u));
+                } else {
+                    Q4_TRY(pw(sc.x_in.view(), L.attn.q, sc.qg.view(), 2u * Hq * hd, D));
+                    Q4_TRY(pw(sc.x_in.view(), L.attn.k, sc.kk.view(), Kvh * hd, D));
+                    Q4_TRY(pw(sc.x_in.view(), L.attn.v, sc.v.view(), Kvh * hd, D));
+                    Q4_TRY(pw(sc.x_in.view(), L.attn.idx_qk, sc.qk.view(), qk_w, D));
+                    Q4_TRY(pw(sc.attn_out.view(), L.attn.o, sc.y.view(), D, Hq * hd));
+                }
+                Q4_TRY(pw(sc.normed.view(), L.mlp_hc.down, sc.hd.view(), mc.hc_lowrank, W));
+                Q4_TRY(pw(sc.ha.view(), L.mlp_hc.up, sc.hu.view(), W, mc.hc_lowrank));
+                Q4_TRY(pw(sc.x_in.view(), L.moe.sh_gate, sc.m_shg.view(), mc.shared_inter, D));
+                Q4_TRY(pw(sc.x_in.view(), L.moe.sh_up, sc.m_shu.view(), mc.shared_inter, D));
+                Q4_TRY(pw(sc.m_shh.view(), L.moe.sh_down, sc.m_sho.view(), D, mc.shared_inter));
+            }
+            Q4_TRY(pw(sc.normed.view(), w->mixer.down, sc.hd.view(), mc.hc_lowrank, W));
+            Q4_TRY(pw(sc.ha.view(), w->mixer.up, sc.hu.view(), W, mc.hc_lowrank));
+            Q4_TRY(pw(sc.h.view(), w->lm_head, sc.logits.view(), V, D, true));
+            batch_lt_warmed[bkt] = true;
+            return Status::Ok();
+        };
+        if (Qwen4BatchDecodeRunner::batch_decode_enabled() && Qwen4BatchDecodeRunner::graphs_enabled()) {
+            const Status pws = prewarm_batch_lt(bucket);
+            if (!pws.ok()) {
+                fail_all(pws);
+                return;
+            }
+        }
+
         bool used_rollback = false;
+        const bool batch_tc = bucket >= prefill::kTcMinRows;
         const Qw4BatchCtrl* d_ctrl = batch_runner.device_ctrl();
         const GraphKey key = Qwen4BatchDecodeRunner::make_key(B, 0u, 0u);
         auto record_batch = [&]() -> Status {
@@ -1568,8 +1640,8 @@ struct Qwen4Engine::Impl {
                 if (mc.ple.present && l == mc.ple.layer) {
                     const PleWeights& P = w->ple;
                     const uint32_t Pd = mc.ple.embed_dim;
-                    Q4_TRY(gemv(sc.ple_e[0].view(), P.key, sc.ple_kp.view(), bucket, W, Pd));
-                    Q4_TRY(gemv(sc.ple_e[0].view(), P.value, sc.ple_v.view(), bucket, D, Pd));
+                    Q4_TRY(gemv(sc.ple_e[0].view(), P.key, sc.ple_kp.view(), bucket, W, Pd, false, false, batch_tc));
+                    Q4_TRY(gemv(sc.ple_e[0].view(), P.value, sc.ple_v.view(), bucket, D, Pd, false, false, batch_tc));
                     RmsNormArgs nq{};
                     nq.x = sc.X.view(); nq.w = P.norm_query; nq.y = sc.ple_qn.view(); nq.rows = bucket;
                     nq.n_seg = HC; nq.seg_len = D; nq.w_len = W;
@@ -1589,11 +1661,11 @@ struct Qwen4Engine::Impl {
                     bpc.batch_bucket = bucket; bpc.channels = W;
                     Q4_TRY(qw4_batch_ple_conv(*stream, d_ctrl, bpc));
                 }
-                Q4_TRY(hc_read(L.attn_hc, 0, bucket, true, sc.x_in.view()));
+                Q4_TRY(hc_read(L.attn_hc, 0, bucket, true, sc.x_in.view(), batch_tc));
                 if (!L.full) {
                     const GdnWeights& G = L.gdn;
-                    Q4_TRY(gemv(sc.x_in.view(), G.qkv, sc.mixed.view(), bucket, C, D));
-                    Q4_TRY(gemv(sc.x_in.view(), G.z, sc.z.view(), bucket, Hv * 128u, D));
+                    Q4_TRY(gemv(sc.x_in.view(), G.qkv, sc.mixed.view(), bucket, C, D, false, false, batch_tc));
+                    Q4_TRY(gemv(sc.x_in.view(), G.z, sc.z.view(), bucket, Hv * 128u, D, false, false, batch_tc));
                     Q4_TRY(gemv(sc.x_in.view(), G.b, sc.gb.view(), bucket, Hv, D));
                     Q4_TRY(gemv(sc.x_in.view(), G.a, sc.ga.view(), bucket, Hv, D));
                     BatchGdnConvArgs bgc{};
@@ -1613,14 +1685,15 @@ struct Qwen4Engine::Impl {
                     gn.x = sc.gout.view(); gn.z = sc.z.view(); gn.w = G.norm; gn.y = sc.gnorm.view();
                     gn.rows = bucket; gn.heads = Hv; gn.dim = 128;
                     Q4_TRY(k.rmsnorm_gated(*stream, gn));
-                    Q4_TRY(gemv(sc.gnorm.view(), G.out, sc.y.view(), bucket, D, Hv * 128u, /*hc_fuse=*/true));
+                    Q4_TRY(gemv(sc.gnorm.view(), G.out, sc.y.view(), bucket, D, Hv * 128u, /*hc_fuse=*/true, false,
+                                batch_tc));
                 } else {
                     const uint32_t f = L.sub;
                     const AttnWeights& A = L.attn;
-                    Q4_TRY(gemv(sc.x_in.view(), A.q, sc.qg.view(), bucket, 2u * Hq * hd, D));
-                    Q4_TRY(gemv(sc.x_in.view(), A.k, sc.kk.view(), bucket, Kvh * hd, D));
-                    Q4_TRY(gemv(sc.x_in.view(), A.v, sc.v.view(), bucket, Kvh * hd, D));
-                    Q4_TRY(gemv(sc.x_in.view(), A.idx_qk, sc.qk.view(), bucket, qk_w, D));
+                    Q4_TRY(gemv(sc.x_in.view(), A.q, sc.qg.view(), bucket, 2u * Hq * hd, D, false, false, batch_tc));
+                    Q4_TRY(gemv(sc.x_in.view(), A.k, sc.kk.view(), bucket, Kvh * hd, D, false, false, batch_tc));
+                    Q4_TRY(gemv(sc.x_in.view(), A.v, sc.v.view(), bucket, Kvh * hd, D, false, false, batch_tc));
+                    Q4_TRY(gemv(sc.x_in.view(), A.idx_qk, sc.qk.view(), bucket, qk_w, D, false, false, batch_tc));
                     RmsNormArgs nq{};
                     nq.x = sc.qg.view(); nq.w = A.q_norm; nq.y = sc.q.view(); nq.rows = bucket;
                     nq.n_seg = Hq; nq.seg_len = hd; nq.x_seg_stride = 2u * hd; nq.x_row_stride = 2u * Hq * hd;
@@ -1672,15 +1745,16 @@ struct Qwen4Engine::Impl {
                     baa.g_row_stride = 2u * Hq * hd; baa.g_head_stride = 2u * hd;
                     baa.o_row_stride = Hq * hd; baa.o_head_stride = hd; baa.sel_stride = bg;
                     Q4_TRY(qw4_batch_attn_decode(*stream, d_ctrl, baa));
-                    Q4_TRY(gemv(sc.attn_out.view(), A.o, sc.y.view(), bucket, D, Hq * hd, /*hc_fuse=*/true));
+                    Q4_TRY(gemv(sc.attn_out.view(), A.o, sc.y.view(), bucket, D, Hq * hd, /*hc_fuse=*/true, false,
+                                batch_tc));
                 }
-                Q4_TRY(hc_read(L.mlp_hc, 0, bucket, true, sc.x_in.view()));
+                Q4_TRY(hc_read(L.mlp_hc, 0, bucket, true, sc.x_in.view(), batch_tc));
                 PassReq mp{};
                 mp.rows = bucket; mp.mode = Mode::BatchDecode;
                 Q4_TRY(encode_moe(mp, L, l));
             }
-            Q4_TRY(hc_read(w->mixer, 0, bucket, false, sc.h.view()));
-            Q4_TRY(gemv(sc.h.view(), w->lm_head, sc.logits.view(), bucket, V, D, false, /*out_f32=*/true));
+            Q4_TRY(hc_read(w->mixer, 0, bucket, false, sc.h.view(), batch_tc));
+            Q4_TRY(gemv(sc.h.view(), w->lm_head, sc.logits.view(), bucket, V, D, false, /*out_f32=*/true, batch_tc));
             SamplingParams g;
             const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.am_ids.view(), bucket, g, 0, 0);
             return st_dispatch_sample_greedy(*stream, q);

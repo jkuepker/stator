@@ -1142,6 +1142,8 @@ public:
     Status rmsnorm(CudaStream& s, const RmsNormArgs& a) const;
     Status rmsnorm_gated(CudaStream& s, const GatedNormArgs& a) const;
     Status hc_read(CudaStream& s, const HcReadArgs& a) const;
+    Status hc_lowrank_act(CudaStream& s, const HcReadArgs& a) const;
+    Status hc_mix(CudaStream& s, const HcReadArgs& a) const;
     Status hc_write(CudaStream& s, const HcWriteArgs& a) const;
     Status embed_hc_init(CudaStream& s, const EmbedArgs& a) const;
     Status rope64(CudaStream& s, const RopeArgs& a) const;
