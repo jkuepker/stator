@@ -1573,6 +1573,124 @@ void test_bucket16_greedy_sampler_graph(CudaDevice& dev) {
               " replays across B in {9,12,16}, 0 rollbacks");
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// 10. Batch FP8 HeadScreen: qw4_head_screen_batch (buckets 2, 4, 8, 16, partial active_count, non-8 V,
+//     candidate-overflow fallback, STATOR_NO_V02_HEAD_SCREEN=1 fallback) inside Qwen4BatchDecodeRunner graph == eager.
+// ---------------------------------------------------------------------------------------------------------------------
+void test_batch_headscreen_exact_and_graph(CudaDevice& dev) {
+    std::printf("\n[regression: qw4_head_screen_batch (buckets 2/4/8/16, partial B, overflow, no-screen fallback)]\n");
+    unsetenv("STATOR_NO_V03_BATCH_DECODE");
+    unsetenv("STATOR_NO_V02_GRAPHS");
+    unsetenv("STATOR_NO_V02_HEAD_SCREEN");
+
+    constexpr uint32_t V = 1003u; // non-8 aligned
+    constexpr uint32_t D = 256u;  // % 16 == 0
+    Rng rng(0xB47C45E1ULL);
+
+    std::unique_ptr<CudaStream> stream;
+    check_ok(CudaStream::create(dev, &stream), "create stream for batch HeadScreen");
+    Qwen4Kernels k;
+    check_ok(k.init(dev), "k.init");
+
+    Buf lm_head = alloc(dev, uint64_t(V) * D * 2u);
+    Buf x       = alloc(dev, uint64_t(kMaxBatchDecode) * D * 2u);
+    Buf logits  = alloc(dev, uint64_t(kMaxBatchDecode) * V * 4u);
+    Buf tok_ref = alloc(dev, uint64_t(kMaxBatchDecode) * 4u);
+    Buf tok_hs  = alloc(dev, uint64_t(kMaxBatchDecode) * 4u);
+
+    fill_bf16(lm_head.as<uint16_t>(), static_cast<size_t>(V) * D, rng, 0.5f);
+    // Inject an exact-tie pair on rows 17 and 501 (lowest row 17 must win)
+    std::memcpy(lm_head.as<uint16_t>() + 501u * D, lm_head.as<uint16_t>() + 17u * D, D * 2u);
+
+    HeadScreenState hs;
+    check_ok(head_screen_build(dev, *stream, lm_head.view(), V, D, &hs), "head_screen_build(V=1003, D=256)");
+
+    Qwen4BatchDecodeRunner runner;
+    check_ok(runner.init(dev), "runner.init");
+
+    const uint32_t kTestBs[] = {1u, 2u, 3u, 4u, 5u, 8u, 11u, 16u};
+    uint32_t       mismatches = 0u;
+    uint32_t       guard_bad  = 0u;
+    uint32_t       trials     = 0u;
+
+    for (const uint32_t noscreen : {0u, 1u}) {
+        if (noscreen != 0u) setenv("STATOR_NO_V02_HEAD_SCREEN", "1", 1);
+        else unsetenv("STATOR_NO_V02_HEAD_SCREEN");
+
+        for (const uint32_t overflow_zero_x : {0u, 1u}) {
+            for (const uint32_t B : kTestBs) {
+                const uint16_t bucket = Qwen4BatchDecodeRunner::bucket_of(B);
+                const uint16_t bkt    = bucket == 1u ? 2u : bucket; // qw4_head_screen_batch supports 1..16 (graph uses >=2)
+                for (uint32_t b = 0u; b < bkt; ++b) {
+                    uint16_t* xb = x.as<uint16_t>() + static_cast<size_t>(b) * D;
+                    if (b < B) {
+                        if (overflow_zero_x != 0u && (b & 1u) == 0u) {
+                            std::memset(xb, 0, D * 2u); // forces all V rows to score 0 => num_cand > 64 overflow
+                        } else {
+                            fill_bf16(xb, D, rng, 0.7f);
+                        }
+                    } else {
+                        fill_bf16(xb, D, rng, 1.5f); // inactive rows must be ignored
+                    }
+                    tok_ref.as<int32_t>()[b] = -123;
+                    tok_hs.as<int32_t>()[b]  = -456;
+                }
+
+                // Sequential IEEE-strict greedy reference
+                for (uint32_t b = 0u; b < B; ++b) {
+                    Bf16GemvArgs ga{};
+                    ga.x       = x.view(uint64_t(b) * D * 2u, uint64_t(D) * 2u);
+                    ga.w       = lm_head.view();
+                    ga.y       = logits.view(uint64_t(b) * V * 4u, uint64_t(V) * 4u);
+                    ga.rows    = 1u;
+                    ga.n       = V;
+                    ga.k       = D;
+                    ga.out_f32 = true;
+                    check_ok(k.bf16_gemv(*stream, ga), "ref bf16_gemv");
+                    SamplerDispatchParams sp{};
+                    sp.logits_f32     = ga.y;
+                    sp.out_tokens_i32 = tok_ref.view(uint64_t(b) * 4u, 4u);
+                    sp.rows           = 1u;
+                    sp.vocab_real     = V;
+                    sp.vocab_stride   = V;
+                    check_ok(st_dispatch_sample_greedy(*stream, sp), "ref greedy");
+                }
+                check_ok(stream->synchronize(), "sync batch HeadScreen ref");
+
+                Qw4BatchCtrl ctrl{};
+                ctrl.active_count = B;
+                ctrl.step_idx     = trials;
+                const uint8_t flags = static_cast<uint8_t>(noscreen ? 0x10u : 0x20u);
+                const GraphKey key{kBatchDecodeStepKind, 1u, bkt, 0u, flags};
+                auto rec = [&]() -> Status {
+                    return qw4_head_screen_batch(*stream, hs, runner.device_ctrl(), lm_head.view(),
+                                                 x.view(0, uint64_t(bkt) * D * 2u), bkt,
+                                                 tok_hs.view(0, uint64_t(bkt) * 4u));
+                };
+                check_ok(runner.run_step(*stream, key, ctrl, rec), "runner.run_step batch HeadScreen");
+                check_ok(stream->synchronize(), "sync batch HeadScreen");
+
+                ++trials;
+                for (uint32_t b = 0u; b < B; ++b) {
+                    if (tok_hs.as<int32_t>()[b] != tok_ref.as<int32_t>()[b]) {
+                        ++mismatches;
+                    }
+                }
+                for (uint32_t b = B; b < bkt; ++b) {
+                    if (tok_hs.as<int32_t>()[b] != -456) ++guard_bad; // inactive slot must stay untouched
+                }
+                if (!x.guards_ok() || !tok_hs.guards_ok()) ++guard_bad;
+            }
+        }
+    }
+    unsetenv("STATOR_NO_V02_HEAD_SCREEN");
+    check(mismatches == 0u, "qw4_head_screen_batch: 0 token mismatches across " + std::to_string(trials) +
+                                " trials (buckets 2/4/8/16, partial B, overflow, no-screen fallback)");
+    check(guard_bad == 0u, "qw4_head_screen_batch: inactive slots and 256 B guard bands untouched");
+    check(runner.graph_captures() == 8u && runner.graph_replays() == trials - 8u,
+          "qw4_head_screen_batch: captured 4 buckets x 2 modes (8 graphs) and replayed remaining trials");
+}
+
 } // namespace
 
 int main() {
@@ -1604,6 +1722,7 @@ int main() {
     test_multistep_pingpong(*dev);
     test_batch_tc_and_nvfp4_mma_graph(*dev);
     test_bucket16_greedy_sampler_graph(*dev);
+    test_batch_headscreen_exact_and_graph(*dev);
 
     std::printf("\n%d checks, %d failures\n%s\n", g_checks, g_failures, g_failures == 0 ? "ALL PASS" : "FAILED");
     return g_failures == 0 ? 0 : 1;

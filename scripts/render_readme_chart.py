@@ -54,7 +54,8 @@ def render_chart(data: dict, out_path: Path):
         "#64748B",  # v0.1.0 slate
         "#38BDF8",  # v0.2.0 sky
         "#2DD4BF",  # v0.3.0 teal
-        "#818CF8",  # extra indigo
+        "#818CF8",  # v0.4.0 indigo
+        "#34D399",  # v0.5.0 mint
     ]
 
     img = Image.new("RGB", (W, H), BG)
@@ -165,9 +166,10 @@ def render_chart(data: dict, out_path: Path):
 
             vals = row.get("values", [])
             n_bars = max(1, len(vals))
-            bar_h = min(14 * S, max(7 * S, (row_h - 14 * S) // n_bars - 3 * S))
+            gap_b = (2 * S) if n_bars >= 5 else (4 * S)
+            bar_h = min(13 * S, max(5 * S, (row_h - 14 * S) // n_bars - gap_b))
             for b_i, val in enumerate(vals):
-                by0 = ry + 6 * S + b_i * (bar_h + 4 * S)
+                by0 = ry + 6 * S + b_i * (bar_h + gap_b)
                 by1 = by0 + bar_h
                 # Background track
                 draw_rounded_rect(d, [bar_x0, by0, bar_x0 + bar_max_w, by1], 3 * S, fill="#1B232E")
