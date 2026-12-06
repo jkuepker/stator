@@ -616,6 +616,20 @@ void test_head_screen(CudaDevice& dev) {
     for (size_t i = 0; i < ws.size(); i += 3) ws[i] = static_cast<uint16_t>(1u + rng.below(0x7F));
     expect_hs("subnormal-w", dev, s, ws, x, V, D, -1, -1);
 
+    // Regression: pass1 sums UNSCALED e4m3 codes * x. Tiny weights x huge x overflow lane 0 to -inf while the exact
+    // logit of row 1 is finite and positive (> row 0 == 0): the row must not be pruned.
+    {
+        const uint32_t        Do = 64;
+        std::vector<uint16_t> wo(2 * Do, 0), xo(Do, f2bf(std::ldexp(0.7f, 118)));
+        for (uint32_t d = 0; d < Do; ++d) wo[Do + d] = (d < 4) ? f2bf(-std::ldexp(1.0f, -39)) : f2bf(std::ldexp(1.0f, -42));
+        HsRun r;
+        if (check_ok(hs_run(dev, s, wo, xo, 2, Do, &r), "pass1-overflow: pipeline ran")) {
+            float ref_l = 0.0f;
+            check(r.token == 1 && ref_top1(wo, xo, 2, Do, &ref_l) == 1 && ref_l > 0.0f,
+                  "pass1-overflow: row 1 (exact logit > 0) wins, got token " + std::to_string(r.token));
+        }
+    }
+
     // Env rollback: only the exact fallback is recorded.
     setenv("STATOR_NO_V02_HEAD_SCREEN", "1", 1);
     expect_hs("env-off", dev, s, wp, x, V, D, -1, 1);

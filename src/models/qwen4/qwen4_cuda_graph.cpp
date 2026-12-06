@@ -35,7 +35,11 @@ bool benign_l2_error(cudaError_t e) noexcept {
            e == cudaErrorInvalidDevice || e == cudaErrorNotPermitted || e == cudaErrorOperatingSystem;
 }
 
-Status set_window(cudaStream_t cs, void* base, uint64_t num_bytes, float hit_ratio, bool persisting) {
+// `*applied` is true ONLY when the persisting window was really installed (cudaSuccess and persisting == true).
+Status set_window(cudaStream_t cs, void* base, uint64_t num_bytes, float hit_ratio, bool persisting, bool* applied) {
+    if (applied != nullptr) {
+        *applied = false;
+    }
     cudaStreamAttrValue attr{};
     attr.accessPolicyWindow.base_ptr  = base;
     attr.accessPolicyWindow.num_bytes = static_cast<size_t>(num_bytes);
@@ -51,6 +55,9 @@ Status set_window(cudaStream_t cs, void* base, uint64_t num_bytes, float hit_rat
         return Status::Err(ErrorCode::CudaError, std::string("cudaStreamSetAttribute(accessPolicyWindow): ") +
                                                      cudaGetErrorString(e));
     }
+    if (applied != nullptr) {
+        *applied = persisting;
+    }
     return Status::Ok();
 }
 
@@ -59,22 +66,31 @@ Status set_window(cudaStream_t cs, void* base, uint64_t num_bytes, float hit_rat
 
 Status reset_l2_persistence(CudaStream& stream) {
 #if STATOR_HAS_CUDA
-    return set_window(static_cast<cudaStream_t>(stream.raw_stream()), nullptr, 0, 0.0f, false);
+    return set_window(static_cast<cudaStream_t>(stream.raw_stream()), nullptr, 0, 0.0f, false, nullptr);
 #else
     (void)stream;
     return Status::Ok();
 #endif
 }
 
-Status configure_l2_persistence(CudaStream& stream, const void* ptr, uint64_t bytes, uint64_t* out_applied_bytes) {
+namespace {
+
+// Shared implementation of both configure_l2_persistence overloads.
+Status configure_l2_for_device(int dev, CudaStream& stream, const void* ptr, uint64_t bytes, uint64_t* out_applied_bytes) {
     if (out_applied_bytes != nullptr) {
         *out_applied_bytes = 0;
     }
 #if STATOR_HAS_CUDA
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
+    int cur = -1;
+    if (cudaGetDevice(&cur) != cudaSuccess) {
         (void)cudaGetLastError();
         return Status::Ok();
+    }
+    if (cur != dev) { // cudaDeviceSetLimit acts on the current device
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return Status::Ok();
+        }
     }
     int max_persist = 0;
     int max_window  = 0;
@@ -99,13 +115,15 @@ Status configure_l2_persistence(CudaStream& stream, const void* ptr, uint64_t by
                            std::string("cudaDeviceSetLimit(PersistingL2CacheSize): ") + cudaGetErrorString(e));
     }
     const float hit_ratio = std::min(1.0f, static_cast<float>(static_cast<double>(set_aside) / static_cast<double>(num_bytes)));
+    bool applied = false;
     Status st = set_window(static_cast<cudaStream_t>(stream.raw_stream()), const_cast<void*>(ptr), num_bytes,
-                           hit_ratio, true);
-    if (st.ok() && out_applied_bytes != nullptr) {
+                           hit_ratio, true, &applied);
+    if (st.ok() && applied && out_applied_bytes != nullptr) {
         *out_applied_bytes = num_bytes;
     }
     return st;
 #else
+    (void)dev;
     (void)stream;
     (void)ptr;
     (void)bytes;
@@ -113,10 +131,25 @@ Status configure_l2_persistence(CudaStream& stream, const void* ptr, uint64_t by
 #endif
 }
 
+} // namespace
+
+Status configure_l2_persistence(CudaStream& stream, const void* ptr, uint64_t bytes, uint64_t* out_applied_bytes) {
+    int dev = 0;
+#if STATOR_HAS_CUDA
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (out_applied_bytes != nullptr) {
+            *out_applied_bytes = 0;
+        }
+        return Status::Ok();
+    }
+#endif
+    return configure_l2_for_device(dev, stream, ptr, bytes, out_applied_bytes);
+}
+
 Status configure_l2_persistence(CudaDevice& device, CudaStream& stream, const void* ptr, uint64_t bytes,
                                 uint64_t* out_applied_bytes) {
-    (void)device;
-    return configure_l2_persistence(stream, ptr, bytes, out_applied_bytes);
+    return configure_l2_for_device(device.caps().device_id, stream, ptr, bytes, out_applied_bytes);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

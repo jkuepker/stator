@@ -204,10 +204,23 @@ __global__ void qw4_head_screen_candidates(const float* approx, const float* coe
     if (v >= vocab || work->force_fallback != 0u) {
         return;
     }
-    const float t  = work->threshold;
-    float       ub = approx[v] + coeff[v] * work->x_l2;
-    ub             = ub + (fabsf(ub) * 1.0e-6f + 1.0e-30f); // covers fp32 rounding of this expression and FTZ
-    if (v == work->approx_row || !(ub < t)) { // !(ub < t): NaN is a candidate
+    const float a  = approx[v];
+    const float c  = coeff[v];
+    const float xl = work->x_l2;
+    // Any non-finite screening quantity (e.g. pass1 overflow to +-inf / NaN before the row scale is applied) cannot
+    // bound the row: it is a candidate unconditionally.
+    const bool nonfinite = ((__float_as_uint(a) & 0x7F800000u) == 0x7F800000u) ||
+                           ((__float_as_uint(c) & 0x7F800000u) == 0x7F800000u) ||
+                           ((__float_as_uint(xl) & 0x7F800000u) == 0x7F800000u);
+    bool candidate = nonfinite || v == work->approx_row;
+    if (!candidate) {
+        // Upper bound in double (unaffected by --use_fast_math / -ftz): finite floats convert exactly and the
+        // double expression cannot overflow, so only the relative slack below is needed.
+        double ub = static_cast<double>(a) + static_cast<double>(c) * static_cast<double>(xl);
+        ub        = ub + (fabs(ub) * 1.0e-6 + 1.0e-30);
+        candidate = !(ub < static_cast<double>(work->threshold)); // NaN threshold => candidate
+    }
+    if (candidate) {
         const uint32_t idx = atomicAdd(&work->num_cand, 1u);
         if (idx < kMaxHeadScreenCandidates) {
             work->cand_ids[idx] = v;

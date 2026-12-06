@@ -565,6 +565,78 @@ bool prop_ple_history(CudaDevice& dev, const stator::prop::Config& cfg) {
     return stator::prop::check<In>("PLE ctx from device token_history == host ctx0 / ctx1", cfg, gen, prop, show);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Property 4 (regression): tiny weights (2^-45 .. 2^-35, mixed-sign 4-code words) x huge activations (2^110 .. 2^125).
+// pass1 sums the UNSCALED e4m3 codes times x, which overflows to +-inf / NaN while the exact FP32 logit stays finite;
+// such rows must be treated as candidates (never pruned), keeping greedy top-1 exact.
+// ---------------------------------------------------------------------------------------------------------------------
+struct OvIn {
+    uint32_t V = 2, D = 16;
+    uint64_t seed = 0;
+};
+
+bool prop_head_screen_overflow(CudaDevice& dev, const stator::prop::Config& cfg) {
+    std::unique_ptr<CudaStream> sp;
+    if (!CudaStream::create(dev, &sp).ok()) return false;
+    CudaStream& s = *sp;
+    unsetenv("STATOR_NO_V02_HEAD_SCREEN");
+    auto gen = [](stator::prop::Rng& rr) {
+        OvIn in;
+        Rng  g(rr.next_u64());
+        static const uint32_t kD[] = {16, 32, 64, 128, 256, 512};
+        in.D    = kD[g.below(6)];
+        in.V    = 2 + g.below(300);
+        in.seed = rr.next_u64();
+        return in;
+    };
+    auto prop = [&](const OvIn& in, std::string* why) {
+        Rng                   rng(in.seed);
+        const uint32_t        V = in.V, D = in.D;
+        std::vector<uint16_t> w(static_cast<size_t>(V) * D, 0), x(D);
+        for (uint32_t v = 0; v < V; ++v) {
+            if (rng.below(8) == 0) continue; // all-zero row
+            for (uint32_t d = 0; d < D; d += 4) {
+                const int  e   = -45 + static_cast<int>(rng.below(11));
+                const bool neg = rng.below(3) == 0; // mostly negative-vs-positive word mix
+                const bool big = rng.below(2) == 0;
+                for (uint32_t j = 0; j < 4; ++j) {
+                    float m = std::ldexp(1.0f + 0.5f * std::fabs(rng.uni()), big ? e + 3 : e);
+                    w[static_cast<size_t>(v) * D + d + j] = f2bf(neg ? -m : m);
+                }
+            }
+        }
+        for (uint32_t d = 0; d < D; ++d) x[d] = f2bf(std::ldexp(1.0f + std::fabs(rng.uni()) * 0.9f, 110 + static_cast<int>(rng.below(16))));
+        uint32_t ref_t = 0;
+        float    ref_l = ref_logit(w.data(), x.data(), D);
+        for (uint32_t v = 1; v < V; ++v) {
+            const float l = ref_logit(w.data() + static_cast<size_t>(v) * D, x.data(), D);
+            if (l > ref_l) { ref_l = l; ref_t = v; }
+        }
+        Buf bw = alloc(dev, static_cast<uint64_t>(V) * D * 2);
+        Buf bx = alloc(dev, static_cast<uint64_t>(D) * 2);
+        Buf ot = alloc(dev, 4);
+        Buf ol = alloc(dev, 4);
+        std::memcpy(bw.host(), w.data(), w.size() * 2);
+        std::memcpy(bx.host(), x.data(), x.size() * 2);
+        HeadScreenState st;
+        Status r = head_screen_build(dev, s, bw.view(), V, D, &st);
+        if (r.ok()) r = qw4_head_screen_candidates(s, st, bw.view(), bx.view(), ot.view(), ol.view());
+        if (r.ok()) r = s.synchronize();
+        if (!r.ok()) { *why = "harness: " + r.message; return false; }
+        uint32_t a = 0, b = 0;
+        const float got_l = *ol.as<float>();
+        std::memcpy(&a, &got_l, 4);
+        std::memcpy(&b, &ref_l, 4);
+        if (static_cast<uint32_t>(*ot.as<int32_t>()) != ref_t || a != b) {
+            *why = "top-1 / logit mismatch: screen " + std::to_string(*ot.as<int32_t>()) + " vs exact " + std::to_string(ref_t);
+            return false;
+        }
+        return true;
+    };
+    auto show = [](const OvIn& in) { return "V=" + std::to_string(in.V) + " D=" + std::to_string(in.D) + " seed=" + stator::prop::hex64(in.seed); };
+    return stator::prop::check<OvIn>("HeadScreen top-1 exact under pass1 overflow (tiny w x huge x)", cfg, gen, prop, show);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -588,6 +660,7 @@ int main(int argc, char** argv) {
     bool ok = true;
     ok = prop_graph_vs_eager(*dev, cfg) && ok;
     ok = prop_head_screen(*dev, cfg) && ok;
+    ok = prop_head_screen_overflow(*dev, cfg) && ok;
     ok = prop_ple_history(*dev, cfg) && ok;
     std::printf("\n%s\n", ok ? "ALL PROPERTIES PASS" : "PROPERTY FAILURES");
     return ok ? 0 : 1;
