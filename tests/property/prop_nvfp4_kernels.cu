@@ -1144,8 +1144,11 @@ void prop_gemv_vec_k(uint32_t trials) {
     for (uint32_t t = 0; t < trials; ++t) {
         const uint32_t k       = (t < 3u) ? kKs[t] : g_rng.pick(kKs);
         const uint32_t n       = (t < 3u) ? kNs[(t * 2u + 1u) % 7u] : g_rng.pick(kNs);
-        const uint32_t rows    = g_rng.range(1u, 8u);
-        const uint32_t xs      = k + 8u * g_rng.below(3u); // multiple of 8 => 16B-aligned rows
+        const uint32_t rows    = (t < 3u) ? g_rng.range(2u, 8u) : g_rng.range(1u, 8u);
+        // Mix 16B-aligned (% 8 == 0) and 4B-aligned even (% 8 != 0) x_stride to test 16B vs 4B row parity.
+        const uint32_t xs = (t < 3u) ? (k + 2u * g_rng.range(1u, 3u))
+                                     : ((g_rng.below(2u) == 0u) ? (k + 8u * g_rng.below(3u))
+                                                                : (k + 2u * g_rng.below(5u)));
         const bool     f32     = (t >= 3u) && (g_rng.below(4u) == 0u);
         const bool     hc_fuse = !f32 && ((t < 3u) || (g_rng.below(2u) == 0u));
         const bool     strided = hc_fuse && (g_rng.below(2u) == 0u);

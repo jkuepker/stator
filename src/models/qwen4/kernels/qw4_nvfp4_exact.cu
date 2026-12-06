@@ -46,20 +46,27 @@ __device__ __forceinline__ float qw4n_e2m1_to_f32(uint32_t c) {
     return __uint_as_float(mag | sign);
 }
 
-__device__ __forceinline__ bool qw4n_can_vec(const uint8_t* wrow, const uint16_t* x, uint32_t x_stride, uint32_t K) {
-    return ((K & 255u) == 0u) && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) && ((x_stride & 7u) == 0u) &&
-           ((reinterpret_cast<uintptr_t>(wrow) & 3u) == 0u);
+__device__ __forceinline__ bool qw4n_can_vec(const uint8_t* wrow, uint32_t K) {
+    return ((K & 255u) == 0u) && ((reinterpret_cast<uintptr_t>(wrow) & 3u) == 0u);
 }
 
-// Fast coalesced path when K % 256 == 0, x is 16B aligned with x_stride % 8 == 0, and wrow is 4B aligned:
-// each step kb covers 256 columns (32 lanes x 8 cols): 1 uint32_t packed E2M1 (128 B/warp), 1 E4M3 scale byte
-// (lane >> 1), and 1 uint4 BF16 activation load via __ldg (128 B/warp). Fixed ascending kb + 0..7 + qw4_warp_sum.
+// Fast coalesced path when K % 256 == 0 and wrow is 4B aligned (row-independent, preserving G0 R=1..8 parity
+// across arbitrary even x_stride): each step kb covers 256 columns (32 lanes x 8 cols): 1 uint32_t packed E2M1
+// (128 B/warp), 1 E4M3 scale byte (lane >> 1), and 8 BF16 activations (uint4 __ldg when row is 16B aligned,
+// 4x uint32_t __ldg when only 4B aligned). Fixed ascending kb + 0..7 + qw4_warp_sum.
 __device__ __forceinline__ void qw4n_dot_rows_vec(const uint8_t* wrow, const uint8_t* sbrow, const uint16_t* x,
                                                   const uint64_t* xoff, uint32_t K, uint32_t mask, uint32_t lane,
                                                   float* acc) {
     const uint32_t  nkb = K >> 8;
     const uint32_t  gl  = lane >> 1;
     const uint32_t* w4  = reinterpret_cast<const uint32_t*>(wrow);
+    uint32_t        x16_mask = 0u;
+#pragma unroll
+    for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+        if (((mask >> r) & 1u) != 0u && ((reinterpret_cast<uintptr_t>(x + xoff[r]) & 15u) == 0u)) {
+            x16_mask |= (1u << r);
+        }
+    }
     for (uint32_t kb = 0u; kb < nkb; ++kb) {
         const uint32_t wpack = __ldg(&w4[uint64_t(kb) * 32u + lane]);
         const float    sb    = qw4_e4m3_to_f32(__ldg(&sbrow[uint64_t(kb) * 16u + gl]));
@@ -71,8 +78,14 @@ __device__ __forceinline__ void qw4n_dot_rows_vec(const uint8_t* wrow, const uin
 #pragma unroll
         for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
             if ((mask >> r) & 1u) { // warp-uniform
-                const uint4* x4 = reinterpret_cast<const uint4*>(x + xoff[r] + uint64_t(kb) * 256u);
-                const uint4  xq = __ldg(&x4[lane]);
+                const uint16_t* xr = x + xoff[r] + uint64_t(kb) * 256u;
+                uint4           xq;
+                if ((x16_mask >> r) & 1u) { // warp-uniform
+                    xq = __ldg(reinterpret_cast<const uint4*>(xr) + lane);
+                } else {
+                    const uint32_t* x32 = reinterpret_cast<const uint32_t*>(xr) + uint64_t(lane) * 4u;
+                    xq = make_uint4(__ldg(&x32[0]), __ldg(&x32[1]), __ldg(&x32[2]), __ldg(&x32[3]));
+                }
                 float xf[8];
                 qw4_unpack8(xq, xf);
                 float a = acc[r];
@@ -164,7 +177,7 @@ __global__ void qw4_nvfp4_gemv(const uint16_t* x, const uint8_t* w, const uint8_
     const uint32_t mask  = (1u << R) - 1u;
     const uint8_t* wrow  = w + uint64_t(n) * (p.k >> 1);
     const uint8_t* sbrow = sbk + uint64_t(n) * (p.k >> 4);
-    if (qw4n_can_vec(wrow, x, p.x_stride, p.k)) {
+    if (qw4n_can_vec(wrow, p.k)) {
         qw4n_dot_rows_vec(wrow, sbrow, x, xoff, p.k, mask, lane, acc);
     } else {
         qw4n_dot_rows(wrow, sbrow, x, xoff, p.k, mask, lane, acc);
@@ -226,12 +239,12 @@ __global__ void qw4_nvfp4_moe_gate_up(const uint16_t* x, const int32_t* ids, con
     const uint8_t* sbgate_r = w.sb_gate + row * (p.d_model >> 4);
     const uint8_t* wup_r    = w.w_up + row * (p.d_model >> 1);
     const uint8_t* sbup_r   = w.sb_up + row * (p.d_model >> 4);
-    if (qw4n_can_vec(wgate_r, x, p.x_stride, p.d_model)) {
+    if (qw4n_can_vec(wgate_r, p.d_model)) {
         qw4n_dot_rows_vec(wgate_r, sbgate_r, x, xoff, p.d_model, mask, lane, ag);
     } else {
         qw4n_dot_rows(wgate_r, sbgate_r, x, xoff, p.d_model, mask, lane, ag);
     }
-    if (qw4n_can_vec(wup_r, x, p.x_stride, p.d_model)) {
+    if (qw4n_can_vec(wup_r, p.d_model)) {
         qw4n_dot_rows_vec(wup_r, sbup_r, x, xoff, p.d_model, mask, lane, au);
     } else {
         qw4n_dot_rows(wup_r, sbup_r, x, xoff, p.d_model, mask, lane, au);
@@ -281,7 +294,7 @@ __global__ void qw4_nvfp4_moe_down(const uint16_t* hsrc, const int32_t* ids, con
     const uint64_t row      = uint64_t(e) * p.d_model + n;
     const uint8_t* wdown_r  = w.w_down + row * (p.d_ff >> 1);
     const uint8_t* sbdown_r = w.sb_down + row * (p.d_ff >> 4);
-    if (qw4n_can_vec(wdown_r, hsrc, p.d_ff, p.d_ff)) {
+    if (qw4n_can_vec(wdown_r, p.d_ff)) {
         qw4n_dot_rows_vec(wdown_r, sbdown_r, hsrc, xoff, p.d_ff, mask, lane, acc);
     } else {
         qw4n_dot_rows(wdown_r, sbdown_r, hsrc, xoff, p.d_ff, mask, lane, acc);
