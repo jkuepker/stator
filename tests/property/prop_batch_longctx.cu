@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -1021,6 +1022,614 @@ bool prop_multistep_pingpong(CudaDevice& dev, const stator::prop::Config& cfg) {
     return stator::prop::check<PingPongIn>("multi-step ping-pong (qsa_tail / conv / ple) across pos % 4 == 3 == eager (0-bit, 0 recapture)", cfg, gen, prop, show);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// P6: float2 __ldcs/__stcs qw4_batch_gdn_recurrent + uint4 qw4_batch_kv_append (aligned & unaligned) == R=1 eager
+// ---------------------------------------------------------------------------------------------------------------------
+struct VecBatchIn {
+    uint32_t                      B            = 1;
+    uint32_t                      hv           = 32;
+    uint32_t                      hk           = 16;
+    uint32_t                      kv_hk        = 2;
+    uint32_t                      head_dim     = 256;
+    uint32_t                      page_tokens  = 64;
+    bool                          write_out    = true;
+    bool                          unaligned_st = false;
+    bool                          odd_stride   = false;
+    bool                          unaligned_kv = false;
+    std::array<uint32_t, kSlots>  pos{};
+    uint64_t                      seed         = 0;
+};
+
+bool prop_vec_gdn_kv_batch(CudaDevice& dev, const stator::prop::Config& cfg) {
+    std::unique_ptr<CudaStream> stream;
+    Qwen4Kernels                k;
+    if (!CudaStream::create(dev, &stream).ok() || !k.init(dev).ok()) {
+        std::fprintf(stderr, "prop_vec_gdn_kv_batch: init failed\n");
+        return false;
+    }
+
+    constexpr uint32_t kMaxHv    = 32;
+    constexpr uint32_t kMaxHk    = 16;
+    constexpr uint32_t kMaxQkvW  = (2 * kMaxHk + kMaxHv) * 128 + 16; // room for odd stride padding
+    constexpr uint32_t kMaxOutW  = kMaxHv * 128 + 16;
+    constexpr uint32_t kMaxKvHk  = 4;
+    constexpr uint32_t kMaxKvHd  = 256;
+    constexpr uint32_t kMaxKvPT  = 64;
+    constexpr uint32_t kMaxPages = 32; // >= kSlots + spare
+
+    // Reusable managed buffers (zero per-trial cudaMalloc overhead).
+    Buf ctrl_buf = alloc(dev, sizeof(Qw4BatchCtrl));
+    Buf qkv      = alloc(dev, uint64_t(kSlots) * kMaxQkvW * 2u + 16u);
+    Buf beta     = alloc(dev, uint64_t(kSlots) * kMaxHv * 4u);
+    Buf gg       = alloc(dev, uint64_t(kSlots) * kMaxHv * 4u);
+    Buf out_e    = alloc(dev, uint64_t(kSlots) * kMaxOutW * 2u + 16u);
+    Buf out_b    = alloc(dev, uint64_t(kSlots) * kMaxOutW * 2u + 16u);
+
+    std::vector<Buf> st_e, st_b, pt_b;
+    st_e.reserve(kSlots);
+    st_b.reserve(kSlots);
+    pt_b.reserve(kSlots);
+    for (uint32_t b = 0; b < kSlots; ++b) {
+        st_e.push_back(alloc(dev, uint64_t(kMaxHv) * 16384u * 4u + 16u));
+        st_b.push_back(alloc(dev, uint64_t(kMaxHv) * 16384u * 4u + 16u));
+        pt_b.push_back(alloc(dev, uint64_t(kMaxPages) * 4u));
+    }
+
+    const uint64_t kv_row_max  = uint64_t(kMaxKvHk) * kMaxKvHd + 16u;
+    const uint64_t kv_pool_max = uint64_t(kMaxPages) * kMaxKvPT * kMaxKvHk * kMaxKvHd * 2u + 32u;
+    Buf            kv_k        = alloc(dev, uint64_t(kSlots) * kv_row_max * 2u + 32u);
+    Buf            kv_v        = alloc(dev, uint64_t(kSlots) * kv_row_max * 2u + 32u);
+    Buf            kpool_e     = alloc(dev, kv_pool_max);
+    Buf            vpool_e     = alloc(dev, kv_pool_max);
+    Buf            kpool_b     = alloc(dev, kv_pool_max);
+    Buf            vpool_b     = alloc(dev, kv_pool_max);
+
+    auto gen = [](stator::prop::Rng& r) {
+        static constexpr uint32_t kHvs[]  = {4, 8, 16, 32};
+        static constexpr uint32_t kHds[]  = {64, 128, 256, 68};
+        static constexpr uint32_t kPts[]  = {16, 64};
+        VecBatchIn                in;
+        in.B            = 1u + static_cast<uint32_t>(r.below(16));
+        in.hv           = kHvs[r.below(4)];
+        in.hk           = (in.hv == 4u) ? 2u : (r.chance(1, 2) ? in.hv / 2u : in.hv / 4u);
+        in.kv_hk        = r.chance(3, 4) ? 2u : 4u;
+        in.head_dim     = r.chance(4, 5) ? kHds[r.below(3)] : kHds[3];
+        in.page_tokens  = kPts[r.below(2)];
+        in.write_out    = r.chance(4, 5);
+        in.unaligned_st = r.chance(1, 5);
+        in.odd_stride   = r.chance(1, 4);
+        in.unaligned_kv = r.chance(1, 4);
+        for (uint32_t b = 0; b < kSlots; ++b) {
+            in.pos[b] = static_cast<uint32_t>(r.below(in.page_tokens * 8u));
+        }
+        in.seed = r.next_u64();
+        return in;
+    };
+    auto show = [](const VecBatchIn& in) {
+        return "B=" + std::to_string(in.B) + " hv=" + std::to_string(in.hv) + " hk=" + std::to_string(in.hk) +
+               " kv_hk=" + std::to_string(in.kv_hk) + " hd=" + std::to_string(in.head_dim) +
+               " write_out=" + std::to_string(in.write_out) + " unaligned_st=" + std::to_string(in.unaligned_st) +
+               " odd_stride=" + std::to_string(in.odd_stride) + " unaligned_kv=" + std::to_string(in.unaligned_kv) +
+               " seed=" + stator::prop::hex64(in.seed);
+    };
+    auto prop = [&](const VecBatchIn& in, std::string* why) {
+        Rng            rng(in.seed);
+        const uint32_t bk         = Qwen4BatchDecodeRunner::bucket_of(in.B);
+        const uint32_t qkv_w      = (2u * in.hk + in.hv) * 128u;
+        const uint32_t qkv_stride = qkv_w + (in.odd_stride ? 1u : 0u);
+        const uint32_t out_w      = in.hv * 128u;
+        const uint32_t out_stride = out_w + (in.odd_stride ? 1u : 0u);
+        const uint64_t st_off     = in.unaligned_st ? 4u : 0u; // 4B shift tests non-8B-aligned state fallback
+        const uint64_t st_bytes   = uint64_t(in.hv) * 16384u * 4u;
+
+        fill_bf16(qkv.as<uint16_t>(), static_cast<size_t>(kSlots) * qkv_stride, rng, 1.5f);
+        fill_f32(beta.as<float>(), static_cast<size_t>(kSlots) * in.hv, rng, 0.05f, 0.95f);
+        fill_f32(gg.as<float>(), static_cast<size_t>(kSlots) * in.hv, rng, -2.0f, -0.01f);
+        std::memset(out_e.host(), 0x5A, static_cast<size_t>(out_e.bytes));
+        std::memset(out_b.host(), 0x5A, static_cast<size_t>(out_b.bytes));
+
+        for (uint32_t b = 0; b < kSlots; ++b) {
+            fill_f32(reinterpret_cast<float*>(st_e[b].host() + st_off), static_cast<size_t>(st_bytes / 4u), rng, -0.5f,
+                     0.5f);
+            std::memcpy(st_b[b].host(), st_e[b].host(), static_cast<size_t>(st_e[b].bytes));
+        }
+
+        // KV append setup: each active slot b writes to its own private page (kMaxPages - 1 - b) so slots never collide.
+        const uint64_t kv_w       = uint64_t(in.kv_hk) * in.head_dim;
+        const uint32_t k_stride   = static_cast<uint32_t>(kv_w) + (in.unaligned_kv ? 1u : 0u);
+        const uint32_t v_stride   = static_cast<uint32_t>(kv_w) + (in.unaligned_kv ? 3u : 0u);
+        const uint64_t kv_ptr_off = in.unaligned_kv ? 2u : 0u;
+        const uint64_t page_bytes = uint64_t(in.page_tokens) * kv_w * 2u;
+        const uint64_t pool_used  = uint64_t(kMaxPages) * page_bytes;
+        fill_bf16(reinterpret_cast<uint16_t*>(kv_k.host() + kv_ptr_off), static_cast<size_t>(kSlots) * k_stride, rng,
+                  2.0f);
+        fill_bf16(reinterpret_cast<uint16_t*>(kv_v.host() + kv_ptr_off), static_cast<size_t>(kSlots) * v_stride, rng,
+                  2.0f);
+        std::memset(kpool_e.host(), 0x3C, static_cast<size_t>(kpool_e.bytes));
+        std::memset(vpool_e.host(), 0x3C, static_cast<size_t>(vpool_e.bytes));
+        std::memcpy(kpool_b.host(), kpool_e.host(), static_cast<size_t>(kpool_e.bytes));
+        std::memcpy(vpool_b.host(), vpool_e.host(), static_cast<size_t>(vpool_e.bytes));
+
+        Qw4BatchCtrl ctrl{};
+        ctrl.active_count    = in.B;
+        ctrl.num_full_layers = 1;
+        for (uint32_t b = 0; b < kSlots; ++b) {
+            if (b >= in.B) {
+                ctrl.pos[b]    = 0xFFFFFFFFu;
+                ctrl.sparse[b] = 1u;
+                continue;
+            }
+            int32_t* pt = pt_b[b].as<int32_t>();
+            for (uint32_t p = 0; p < kMaxPages; ++p) pt[p] = static_cast<int32_t>(p % 8u);
+            pt[in.pos[b] / in.page_tokens] = static_cast<int32_t>(kMaxPages - 1u - b);
+            ctrl.pos[b]                    = in.pos[b];
+            ctrl.page_table[b]             = pt_b[b].dev<const int32_t>();
+            ctrl.gdn_state[b]              = reinterpret_cast<float*>(st_b[b].dev<uint8_t>() + st_off);
+        }
+        std::memcpy(ctrl_buf.host(), &ctrl, sizeof(ctrl));
+
+        // Eager R=1 sequential runs.
+        Status st = Status::Ok();
+        for (uint32_t b = 0; b < in.B && st.ok(); ++b) {
+            GdnRecurrentArgs ga{};
+            ga.qkv        = qkv.view(uint64_t(b) * qkv_stride * 2u, uint64_t(qkv_w) * 2u);
+            ga.beta       = beta.view(uint64_t(b) * in.hv * 4u, uint64_t(in.hv) * 4u);
+            ga.g          = gg.view(uint64_t(b) * in.hv * 4u, uint64_t(in.hv) * 4u);
+            ga.state_in   = st_e[b].view(st_off, st_bytes);
+            ga.state_out  = st_e[b].view(st_off, st_bytes);
+            ga.out        = out_e.view(uint64_t(b) * out_stride * 2u, uint64_t(out_w) * 2u);
+            ga.rows       = 1;
+            ga.hv         = in.hv;
+            ga.hk         = in.hk;
+            ga.qkv_stride = qkv_w;
+            ga.write_out  = in.write_out;
+            st            = k.gdn_recurrent(*stream, ga);
+            if (!st.ok()) break;
+
+            KvAppendArgs ka{};
+            ka.k            = kv_k.view(kv_ptr_off + uint64_t(b) * k_stride * 2u, kv_w * 2u);
+            ka.v            = kv_v.view(kv_ptr_off + uint64_t(b) * v_stride * 2u, kv_w * 2u);
+            ka.page_table   = pt_b[b].view();
+            ka.k_pool       = kpool_e.view(kv_ptr_off, pool_used);
+            ka.v_pool       = vpool_e.view(kv_ptr_off, pool_used);
+            ka.rows         = 1;
+            ka.pos0         = in.pos[b];
+            ka.hk           = in.kv_hk;
+            ka.head_dim     = in.head_dim;
+            ka.page_tokens  = in.page_tokens;
+            ka.k_row_stride = static_cast<uint32_t>(kv_w);
+            ka.v_row_stride = static_cast<uint32_t>(kv_w);
+            st              = k.kv_append(*stream, ka);
+        }
+        if (st.ok()) {
+            BatchGdnRecurrentArgs bga{};
+            bga.qkv          = qkv.view();
+            bga.beta         = beta.view();
+            bga.g            = gg.view();
+            bga.out          = out_b.view();
+            bga.batch_bucket = bk;
+            bga.gdn_layer_idx = 0;
+            bga.hv           = in.hv;
+            bga.hk           = in.hk;
+            bga.qkv_stride   = qkv_stride;
+            bga.beta_stride  = in.hv;
+            bga.g_stride     = in.hv;
+            bga.out_stride   = out_stride;
+            bga.write_out    = in.write_out;
+            st               = qw4_batch_gdn_recurrent(*stream, ctrl_buf.dev<const Qw4BatchCtrl>(), bga);
+        }
+        if (st.ok()) {
+            BatchKvAppendArgs bka{};
+            bka.k            = kv_k.view(kv_ptr_off);
+            bka.v            = kv_v.view(kv_ptr_off);
+            bka.k_pool       = kpool_b.view(kv_ptr_off, pool_used);
+            bka.v_pool       = vpool_b.view(kv_ptr_off, pool_used);
+            bka.batch_bucket = bk;
+            bka.hk           = in.kv_hk;
+            bka.head_dim     = in.head_dim;
+            bka.page_tokens  = in.page_tokens;
+            bka.k_row_stride = k_stride;
+            bka.v_row_stride = v_stride;
+            st               = qw4_batch_kv_append(*stream, ctrl_buf.dev<const Qw4BatchCtrl>(), bka);
+        }
+        if (st.ok()) st = stream->synchronize();
+        if (!st.ok()) { *why = "cuda: " + st.message; return false; }
+
+        if (std::memcmp(out_e.host(), out_b.host(), static_cast<size_t>(out_e.bytes)) != 0) {
+            *why = "qw4_batch_gdn_recurrent out != eager (0-bit diff failed)";
+            return false;
+        }
+        for (uint32_t b = 0; b < kSlots; ++b) {
+            if (std::memcmp(st_e[b].host(), st_b[b].host(), static_cast<size_t>(st_e[b].bytes)) != 0) {
+                *why = "qw4_batch_gdn_recurrent state mismatch at slot " + std::to_string(b);
+                return false;
+            }
+        }
+        if (std::memcmp(kpool_e.host(), kpool_b.host(), static_cast<size_t>(kpool_e.bytes)) != 0 ||
+            std::memcmp(vpool_e.host(), vpool_b.host(), static_cast<size_t>(vpool_e.bytes)) != 0) {
+            *why = "qw4_batch_kv_append pool != eager (0-bit diff failed)";
+            return false;
+        }
+        bool guards = ctrl_buf.guards_ok() && qkv.guards_ok() && beta.guards_ok() && gg.guards_ok() &&
+                      out_e.guards_ok() && out_b.guards_ok() && kv_k.guards_ok() && kv_v.guards_ok() &&
+                      kpool_e.guards_ok() && vpool_e.guards_ok() && kpool_b.guards_ok() && vpool_b.guards_ok();
+        for (uint32_t b = 0; b < kSlots; ++b) {
+            guards = guards && st_e[b].guards_ok() && st_b[b].guards_ok() && pt_b[b].guards_ok();
+        }
+        if (!guards) { *why = "guard band corrupted"; return false; }
+        return true;
+    };
+    return stator::prop::check<VecBatchIn>(
+        "float2 __ldcs/__stcs qw4_batch_gdn_recurrent + uint4 qw4_batch_kv_append (B=1..16, Hd<=256) == eager (0-bit)",
+        cfg, gen, prop, show);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// P7: qw4_kv_append (rows = 1..1024) vectorized (uint4) vs scalar (+2B fallback) + host oracle parity
+// ---------------------------------------------------------------------------------------------------------------------
+struct KvPrefillIn {
+    uint32_t rows        = 1;
+    uint32_t pos0        = 0;
+    uint32_t hk          = 2;
+    uint32_t head_dim    = 256;
+    uint32_t page_tokens = 64;
+    uint32_t k_pad       = 0; // multiple of 8 for aligned path
+    uint32_t v_pad       = 0;
+    uint64_t seed        = 0;
+};
+
+bool prop_vec_kv_append_prefill(CudaDevice& dev, const stator::prop::Config& cfg) {
+    std::unique_ptr<CudaStream> stream;
+    Qwen4Kernels                k;
+    if (!CudaStream::create(dev, &stream).ok() || !k.init(dev).ok()) {
+        std::fprintf(stderr, "prop_vec_kv_append_prefill: init failed\n");
+        return false;
+    }
+    constexpr uint32_t kMaxRows  = 1024;
+    constexpr uint32_t kMaxHk    = 4;
+    constexpr uint32_t kMaxHd    = 256;
+    constexpr uint32_t kMaxPad   = 16;
+    constexpr uint32_t kMaxPages = 96; // covers pos0 + 1024 even at page_tokens = 16
+    constexpr uint32_t kMaxPT    = 64;
+
+    const uint64_t kv_src_bytes = uint64_t(kMaxRows) * (kMaxHk * kMaxHd + kMaxPad) * 2u + 32u;
+    const uint64_t pool_bytes   = uint64_t(kMaxPages) * kMaxPT * kMaxHk * kMaxHd * 2u + 32u;
+    Buf            k_al         = alloc(dev, kv_src_bytes);
+    Buf            v_al         = alloc(dev, kv_src_bytes);
+    Buf            k_un         = alloc(dev, kv_src_bytes);
+    Buf            v_un         = alloc(dev, kv_src_bytes);
+    Buf            kpool_vec    = alloc(dev, pool_bytes);
+    Buf            vpool_vec    = alloc(dev, pool_bytes);
+    Buf            kpool_scl    = alloc(dev, pool_bytes);
+    Buf            vpool_scl    = alloc(dev, pool_bytes);
+    Buf            pt_buf       = alloc(dev, uint64_t(kMaxPages) * 4u);
+
+    auto gen = [](stator::prop::Rng& r) {
+        static constexpr uint32_t kEdgeRows[] = {1, 2, 3, 7, 8, 15, 16, 33, 64, 127, 256, 513, 1024};
+        static constexpr uint32_t kHks[]      = {1, 2, 4};
+        static constexpr uint32_t kHds[]      = {64, 128, 256};
+        static constexpr uint32_t kPts[]      = {16, 64};
+        KvPrefillIn               in;
+        in.rows        = r.chance(1, 2) ? kEdgeRows[r.below(13)] : (1u + static_cast<uint32_t>(r.below(1024)));
+        in.hk          = kHks[r.below(3)];
+        in.head_dim    = kHds[r.below(3)];
+        in.page_tokens = kPts[r.below(2)];
+        const uint32_t max_pos0 = (kMaxPages * in.page_tokens > in.rows) ? (kMaxPages * in.page_tokens - in.rows) : 0u;
+        in.pos0        = static_cast<uint32_t>(r.below(std::min<uint32_t>(max_pos0, 256u) + 1u));
+        in.k_pad       = r.chance(1, 2) ? 0u : 8u;
+        in.v_pad       = r.chance(1, 2) ? 0u : 16u;
+        in.seed        = r.next_u64();
+        return in;
+    };
+    auto show = [](const KvPrefillIn& in) {
+        return "rows=" + std::to_string(in.rows) + " pos0=" + std::to_string(in.pos0) +
+               " hk=" + std::to_string(in.hk) + " hd=" + std::to_string(in.head_dim) +
+               " pt=" + std::to_string(in.page_tokens) + " k_pad=" + std::to_string(in.k_pad) +
+               " v_pad=" + std::to_string(in.v_pad) + " seed=" + stator::prop::hex64(in.seed);
+    };
+    auto prop = [&](const KvPrefillIn& in, std::string* why) {
+        Rng            rng(in.seed);
+        const uint32_t w        = in.hk * in.head_dim;
+        const uint32_t ks       = w + in.k_pad;
+        const uint32_t vs       = w + in.v_pad;
+        const uint32_t n_pages  = (in.pos0 + in.rows + in.page_tokens - 1u) / in.page_tokens;
+        const uint64_t used_pl  = uint64_t(n_pages) * in.page_tokens * w * 2u;
+
+        // Permuted page table [0..n_pages-1] so physical pages are shuffled.
+        std::vector<int32_t> perm(n_pages);
+        for (uint32_t p = 0; p < n_pages; ++p) perm[p] = static_cast<int32_t>(p);
+        for (uint32_t p = n_pages; p > 1u; --p) std::swap(perm[p - 1u], perm[rng.below(p)]);
+        std::memcpy(pt_buf.host(), perm.data(), perm.size() * 4u);
+
+        const size_t k_elems = static_cast<size_t>(in.rows) * ks;
+        const size_t v_elems = static_cast<size_t>(in.rows) * vs;
+        fill_bf16(k_al.as<uint16_t>(), k_elems, rng, 2.0f);
+        fill_bf16(v_al.as<uint16_t>(), v_elems, rng, 2.0f);
+        // Copy identical K/V to +2B-shifted views so launch_kv_append takes the scalar fallback path.
+        std::memcpy(k_un.host() + 2u, k_al.host(), k_elems * 2u);
+        std::memcpy(v_un.host() + 2u, v_al.host(), v_elems * 2u);
+
+        std::memset(kpool_vec.host(), 0x6B, static_cast<size_t>(used_pl + 16u));
+        std::memset(vpool_vec.host(), 0x7D, static_cast<size_t>(used_pl + 16u));
+        std::memset(kpool_scl.host() + 2u, 0x6B, static_cast<size_t>(used_pl));
+        std::memset(vpool_scl.host() + 2u, 0x7D, static_cast<size_t>(used_pl));
+
+        KvAppendArgs avec{};
+        avec.k            = k_al.view(0, uint64_t(k_elems) * 2u);
+        avec.v            = v_al.view(0, uint64_t(v_elems) * 2u);
+        avec.page_table   = pt_buf.view(0, uint64_t(n_pages) * 4u);
+        avec.k_pool       = kpool_vec.view(0, used_pl);
+        avec.v_pool       = vpool_vec.view(0, used_pl);
+        avec.rows         = in.rows;
+        avec.pos0         = in.pos0;
+        avec.hk           = in.hk;
+        avec.head_dim     = in.head_dim;
+        avec.page_tokens  = in.page_tokens;
+        avec.k_row_stride = ks;
+        avec.v_row_stride = vs;
+
+        KvAppendArgs ascl = avec;
+        ascl.k            = k_un.view(2u, uint64_t(k_elems) * 2u);
+        ascl.v            = v_un.view(2u, uint64_t(v_elems) * 2u);
+        ascl.k_pool       = kpool_scl.view(2u, used_pl);
+        ascl.v_pool       = vpool_scl.view(2u, used_pl);
+
+        Status st = k.kv_append(*stream, avec);
+        if (st.ok()) st = k.kv_append(*stream, ascl);
+        if (st.ok()) st = stream->synchronize();
+        if (!st.ok()) { *why = "cuda: " + st.message; return false; }
+
+        if (std::memcmp(kpool_vec.host(), kpool_scl.host() + 2u, static_cast<size_t>(used_pl)) != 0 ||
+            std::memcmp(vpool_vec.host(), vpool_scl.host() + 2u, static_cast<size_t>(used_pl)) != 0) {
+            *why = "qw4_kv_append vectorized != scalar fallback";
+            return false;
+        }
+        // Independent host oracle verification of every written row.
+        for (uint32_t r = 0; r < in.rows; ++r) {
+            const uint32_t pos  = in.pos0 + r;
+            const uint64_t page = static_cast<uint64_t>(static_cast<uint32_t>(perm[pos / in.page_tokens]));
+            const uint64_t slot = static_cast<uint64_t>(pos % in.page_tokens);
+            const uint64_t off  = (page * in.page_tokens + slot) * w * 2u;
+            if (std::memcmp(kpool_vec.host() + off, k_al.host() + uint64_t(r) * ks * 2u, uint64_t(w) * 2u) != 0 ||
+                std::memcmp(vpool_vec.host() + off, v_al.host() + uint64_t(r) * vs * 2u, uint64_t(w) * 2u) != 0) {
+                *why = "qw4_kv_append host oracle mismatch at row " + std::to_string(r);
+                return false;
+            }
+        }
+        if (!k_al.guards_ok() || !v_al.guards_ok() || !k_un.guards_ok() || !v_un.guards_ok() ||
+            !kpool_vec.guards_ok() || !vpool_vec.guards_ok() || !kpool_scl.guards_ok() || !vpool_scl.guards_ok()) {
+            *why = "guard band corrupted";
+            return false;
+        }
+        return true;
+    };
+    return stator::prop::check<KvPrefillIn>(
+        "qw4_kv_append (rows=1..1024): uint4 vectorized == scalar fallback == host oracle (0-bit)", cfg, gen, prop,
+        show);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// P8: qw4_rmsnorm (L in {128, 256, 2048, 8192} + intermediates, rows = 1..256): single-read & vec2048 == CPU twin,
+//     aligned == unaligned fallback, out-of-place == in-place, rows-exact (0-bit diff)
+// ---------------------------------------------------------------------------------------------------------------------
+float host_bf2f(uint16_t b) {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float          f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+float host_tree32(const float* v) {
+    float a[32];
+    float b[32] = {};
+    std::memcpy(a, v, sizeof(a));
+    for (int off = 16; off > 0; off >>= 1) {
+        for (int l = 0; l < 32; ++l) b[l] = a[l] + a[l ^ off];
+        std::memcpy(a, b, sizeof(a));
+    }
+    return a[0];
+}
+
+float host_twin_sumsq256(const uint16_t* x, uint32_t L) {
+    float part[256] = {};
+    for (uint32_t c = 0; c < L; ++c) {
+        const float v = host_bf2f(x[c]);
+        part[c % 256u] = std::fma(v, v, part[c % 256u]);
+    }
+    float s = host_tree32(part);
+    for (int sg = 1; sg < 8; ++sg) s += host_tree32(part + 32 * sg);
+    return s;
+}
+
+struct RmsNormIn {
+    uint32_t rows         = 1;
+    uint32_t n_seg        = 1;
+    uint32_t seg_len      = 2048;
+    uint32_t x_seg_stride = 2048;
+    bool     grouped_w    = true;
+    bool     add_one      = true;
+    uint64_t seed         = 0;
+};
+
+bool prop_rmsnorm_vec_single_read(CudaDevice& dev, const stator::prop::Config& cfg) {
+    std::unique_ptr<CudaStream> stream;
+    Qwen4Kernels                k;
+    if (!CudaStream::create(dev, &stream).ok() || !k.init(dev).ok()) {
+        std::fprintf(stderr, "prop_rmsnorm_vec_single_read: init failed\n");
+        return false;
+    }
+    // Max working set per trial: 256 rows * 8192 elems * 2B = 4 MiB.
+    constexpr uint64_t kMaxElems = 256ull * 8192ull;
+    Buf                x_al      = alloc(dev, kMaxElems * 2u + 32u);
+    Buf                w_al      = alloc(dev, 8192ull * 2u + 32u);
+    Buf                y_al      = alloc(dev, kMaxElems * 2u + 32u);
+    Buf                x_un      = alloc(dev, kMaxElems * 2u + 32u);
+    Buf                w_un      = alloc(dev, 8192ull * 2u + 32u);
+    Buf                y_un      = alloc(dev, kMaxElems * 2u + 32u);
+    Buf                y_ip      = alloc(dev, kMaxElems * 2u + 32u);
+    Buf                y_one     = alloc(dev, 8192ull * 2u + 32u);
+
+    auto gen = [](stator::prop::Rng& r) {
+        static constexpr uint32_t kLens[] = {128, 256, 2048, 8192, 384, 4096};
+        static constexpr uint32_t kRows[] = {1, 2, 7, 8, 16, 64, 128, 256};
+        RmsNormIn                 in;
+        const uint32_t            pick = static_cast<uint32_t>(r.below(10));
+        in.seg_len = (pick < 8u) ? kLens[pick & 3u] : kLens[4u + (pick & 1u)]; // heavy weight on {128, 256, 2048, 8192}
+        in.rows    = r.chance(1, 2) ? kRows[r.below(8)] : (1u + static_cast<uint32_t>(r.below(256)));
+        if (in.seg_len == 8192u) {
+            in.n_seg        = 1u;
+            in.x_seg_stride = 8192u;
+        } else if (in.seg_len == 4096u) {
+            in.n_seg        = 1u + static_cast<uint32_t>(r.below(2));
+            in.x_seg_stride = 4096u;
+        } else if (in.seg_len == 2048u) {
+            in.n_seg        = r.chance(1, 2) ? 4u : 1u;
+            in.x_seg_stride = 2048u;
+        } else if (in.seg_len == 256u) {
+            in.n_seg        = r.chance(1, 2) ? 16u : 2u;
+            in.x_seg_stride = (in.n_seg == 16u && r.chance(1, 2)) ? 512u : 256u; // mirrors QG-interleaved q_norm
+        } else {
+            in.n_seg        = 1u + static_cast<uint32_t>(r.below(4));
+            in.x_seg_stride = in.seg_len;
+        }
+        in.grouped_w = r.chance(1, 2) && (in.n_seg * in.seg_len <= 8192u);
+        in.add_one   = r.chance(3, 4);
+        in.seed      = r.next_u64();
+        return in;
+    };
+    auto show = [](const RmsNormIn& in) {
+        return "rows=" + std::to_string(in.rows) + " n_seg=" + std::to_string(in.n_seg) +
+               " L=" + std::to_string(in.seg_len) + " xss=" + std::to_string(in.x_seg_stride) +
+               " grouped_w=" + std::to_string(in.grouped_w) + " add_one=" + std::to_string(in.add_one) +
+               " seed=" + stator::prop::hex64(in.seed);
+    };
+    auto prop = [&](const RmsNormIn& in, std::string* why) {
+        Rng            rng(in.seed);
+        const uint32_t xrs = in.n_seg * in.x_seg_stride;
+        const uint32_t yrs = in.n_seg * in.seg_len;
+        const uint32_t wl  = in.grouped_w ? (in.n_seg * in.seg_len) : in.seg_len;
+        const uint64_t xb  = uint64_t(in.rows) * xrs * 2u;
+        const uint64_t yb  = uint64_t(in.rows) * yrs * 2u;
+        const uint64_t wb  = uint64_t(wl) * 2u;
+
+        fill_bf16(x_al.as<uint16_t>(), static_cast<size_t>(in.rows) * xrs, rng, 3.0f);
+        // Include an all-zero row when rows >= 2 to guard against 0/0 / rsqrt edge cases.
+        if (in.rows >= 2u) {
+            std::memset(x_al.host() + uint64_t(xrs) * 2u, 0, uint64_t(xrs) * 2u);
+        }
+        fill_bf16(w_al.as<uint16_t>(), wl, rng, 1.5f);
+
+        std::memcpy(x_un.host() + 2u, x_al.host(), static_cast<size_t>(xb));
+        std::memcpy(w_un.host() + 2u, w_al.host(), static_cast<size_t>(wb));
+        std::memset(y_al.host(), 0x5A, static_cast<size_t>(yb));
+        std::memset(y_un.host() + 2u, 0x5A, static_cast<size_t>(yb));
+        if (in.x_seg_stride == in.seg_len) {
+            std::memcpy(y_ip.host(), x_al.host(), static_cast<size_t>(xb));
+        }
+
+        RmsNormArgs a_al{};
+        a_al.x            = x_al.view(0, xb);
+        a_al.w            = w_al.view(0, wb);
+        a_al.y            = y_al.view(0, yb);
+        a_al.rows         = in.rows;
+        a_al.n_seg        = in.n_seg;
+        a_al.seg_len      = in.seg_len;
+        a_al.x_row_stride = xrs;
+        a_al.x_seg_stride = in.x_seg_stride;
+        a_al.y_row_stride = yrs;
+        a_al.y_seg_stride = in.seg_len;
+        a_al.w_len        = wl;
+        a_al.add_one      = in.add_one;
+
+        RmsNormArgs a_un = a_al;
+        a_un.x           = x_un.view(2u, xb);
+        a_un.w           = w_un.view(2u, wb);
+        a_un.y           = y_un.view(2u, yb);
+
+        const uint32_t probe_row = static_cast<uint32_t>(rng.below(in.rows));
+        RmsNormArgs    a_one     = a_al;
+        a_one.x                  = x_al.view(uint64_t(probe_row) * xrs * 2u, uint64_t(xrs) * 2u);
+        a_one.y                  = y_one.view(0, uint64_t(yrs) * 2u);
+        a_one.rows               = 1;
+
+        Status st = k.rmsnorm(*stream, a_al);
+        if (st.ok()) st = k.rmsnorm(*stream, a_un);
+        if (st.ok() && in.x_seg_stride == in.seg_len) {
+            RmsNormArgs a_ip = a_al;
+            a_ip.x           = y_ip.view(0, xb);
+            a_ip.y           = y_ip.view(0, xb);
+            st               = k.rmsnorm(*stream, a_ip);
+        }
+        if (st.ok()) st = k.rmsnorm(*stream, a_one);
+        if (st.ok()) st = stream->synchronize();
+        if (!st.ok()) { *why = "cuda: " + st.message; return false; }
+
+        if (std::memcmp(y_al.host(), y_un.host() + 2u, static_cast<size_t>(yb)) != 0) {
+            *why = "qw4_rmsnorm aligned != unaligned fallback (0-bit diff failed)";
+            return false;
+        }
+        if (in.x_seg_stride == in.seg_len &&
+            std::memcmp(y_al.host(), y_ip.host(), static_cast<size_t>(yb)) != 0) {
+            *why = "qw4_rmsnorm in-place (x == y) != out-of-place (0-bit diff failed)";
+            return false;
+        }
+        if (std::memcmp(y_one.host(), y_al.host() + uint64_t(probe_row) * yrs * 2u, uint64_t(yrs) * 2u) != 0) {
+            *why = "qw4_rmsnorm rows-exact failed at row " + std::to_string(probe_row);
+            return false;
+        }
+
+        // Verify probe_row (and zero row 1 when rows >= 2) bit-for-bit against the exact CPU twin_sumsq256 oracle.
+        const uint16_t* xh = x_al.as<uint16_t>();
+        const uint16_t* wh = w_al.as<uint16_t>();
+        const uint16_t* yh = y_al.as<uint16_t>();
+        const uint32_t  wsegs = std::max<uint32_t>(wl / in.seg_len, 1u);
+        std::vector<uint32_t> check_rows = {0u, probe_row};
+        if (in.rows >= 2u) check_rows.push_back(1u);
+        for (const uint32_t r : check_rows) {
+            for (uint32_t j = 0; j < in.n_seg; ++j) {
+                const uint16_t* xs   = xh + static_cast<size_t>(r) * xrs + static_cast<size_t>(j) * in.x_seg_stride;
+                const uint16_t* ws   = wh + static_cast<size_t>(j % wsegs) * in.seg_len;
+                const uint16_t* ys   = yh + static_cast<size_t>(r) * yrs + static_cast<size_t>(j) * in.seg_len;
+                const float     tot  = host_twin_sumsq256(xs, in.seg_len);
+                const float     mean = tot / static_cast<float>(in.seg_len);
+                const float     rs32 = static_cast<float>(1.0 / std::sqrt(static_cast<double>(mean + kRmsEps)));
+                size_t          ulp1 = 0;
+                for (uint32_t c = 0; c < in.seg_len; ++c) {
+                    const float    v    = host_bf2f(xs[c]);
+                    const float    wv   = host_bf2f(ws[c]);
+                    const float    g    = in.add_one ? (1.0f + wv) : wv;
+                    const uint16_t want = f2bf((v * rs32) * g);
+                    if (ys[c] != want) {
+                        // GPU rsqrtf vs CPU 1/sqrt(double) can differ by 1 FP32 ULP (at most 1 BF16 ULP at a midpoint).
+                        auto ord = [](uint16_t u) -> int { return (u & 0x8000u) ? -int(u & 0x7FFFu) : int(u); };
+                        const int ulp = std::abs(ord(ys[c]) - ord(want));
+                        if (ulp > 1 || (ys[c] & 0x7FFFu) > 0x7F80u) {
+                            *why = "qw4_rmsnorm != CPU twin (>1 ULP) at row=" + std::to_string(r) +
+                                   " seg=" + std::to_string(j) + " c=" + std::to_string(c);
+                            return false;
+                        }
+                        ++ulp1;
+                    }
+                }
+                if (ulp1 * 1000u > std::max<size_t>(in.seg_len, 1000u)) {
+                    *why = "qw4_rmsnorm CPU twin 1-ULP rate too high: " + std::to_string(ulp1) + "/" +
+                           std::to_string(in.seg_len);
+                    return false;
+                }
+            }
+        }
+        if (!x_al.guards_ok() || !w_al.guards_ok() || !y_al.guards_ok() || !x_un.guards_ok() || !w_un.guards_ok() ||
+            !y_un.guards_ok() || !y_ip.guards_ok() || !y_one.guards_ok()) {
+            *why = "guard band corrupted";
+            return false;
+        }
+        return true;
+    };
+    return stator::prop::check<RmsNormIn>(
+        "qw4_rmsnorm (L in {128,256,2048,8192}, rows=1..256): single-read/vec2048 == fallback == in-place == CPU twin",
+        cfg, gen, prop, show);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1057,6 +1666,9 @@ int main(int argc, char** argv) {
     ok = prop_zero_recapture(*dev, cfg) && ok;
     ok = prop_rollback_toggle(*dev, cfg) && ok;
     ok = prop_multistep_pingpong(*dev, cfg) && ok;
+    ok = prop_vec_gdn_kv_batch(*dev, cfg) && ok;
+    ok = prop_vec_kv_append_prefill(*dev, cfg) && ok;
+    ok = prop_rmsnorm_vec_single_read(*dev, cfg) && ok;
     std::printf("\n%s\n", ok ? "ALL PROPERTIES PASS" : "PROPERTY FAILURES");
     return ok ? 0 : 1;
 }

@@ -34,22 +34,33 @@ inline constexpr float kQw4bSqrtQsaDim  = 11.313708498984761f; // sqrt(128)
 // ---------------------------------------------------------------------------------------------------------------
 // Device helpers (token-for-token copies of the eager helpers; same operation order)
 // ---------------------------------------------------------------------------------------------------------------
-__device__ __forceinline__ void qw4b_gdn_update(float* S, const float* khat, uint32_t kb, float v, float beta,
-                                                float decay, float (*part)[32], uint32_t sgi, uint32_t lane) {
-    float acc = 0.0f;
+__device__ __forceinline__ void qw4b_gdn_update2(float* S0, float* S1, const float* khat, uint32_t kb,
+                                                 float v0_val, float v1_val, float beta, float decay,
+                                                 float (*part)[64], uint32_t sgi, uint32_t lane) {
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
 #pragma unroll
     for (uint32_t i = 0u; i < 32u; ++i) {
-        S[i] = __fmul_rn(S[i], decay);
-        acc  = fmaf(S[i], khat[kb + i], acc);
+        const float kh = khat[kb + i];
+        S0[i] = __fmul_rn(S0[i], decay);
+        S1[i] = __fmul_rn(S1[i], decay);
+        acc0  = fmaf(S0[i], kh, acc0);
+        acc1  = fmaf(S1[i], kh, acc1);
     }
-    part[sgi][lane] = acc;
+    part[sgi][lane]       = acc0;
+    part[sgi][32u + lane] = acc1;
     __syncthreads();
-    const float kv = __fadd_rn(__fadd_rn(__fadd_rn(part[0][lane], part[1][lane]), part[2][lane]), part[3][lane]);
+    const float kv0 = __fadd_rn(__fadd_rn(__fadd_rn(part[0][lane], part[1][lane]), part[2][lane]), part[3][lane]);
+    const float kv1 = __fadd_rn(__fadd_rn(__fadd_rn(part[0][32u + lane], part[1][32u + lane]), part[2][32u + lane]),
+                                part[3][32u + lane]);
     __syncthreads();
-    const float delta = __fmul_rn(__fsub_rn(v, kv), beta);
+    const float delta0 = __fmul_rn(__fsub_rn(v0_val, kv0), beta);
+    const float delta1 = __fmul_rn(__fsub_rn(v1_val, kv1), beta);
 #pragma unroll
     for (uint32_t i = 0u; i < 32u; ++i) {
-        S[i] = fmaf(khat[kb + i], delta, S[i]);
+        const float kh = khat[kb + i];
+        S0[i] = fmaf(kh, delta0, S0[i]);
+        S1[i] = fmaf(kh, delta1, S1[i]);
     }
 }
 
@@ -190,14 +201,16 @@ __global__ void qw4_batch_gdn_conv(const uint16_t* mixed, const uint16_t* w, uin
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// qw4_batch_gdn_recurrent. Grid (4, Hv, batch_bucket) x 128. The committed state is updated in place (every thread
-// reads its own entries into registers first and writes them last).
+// qw4_batch_gdn_recurrent. Grid (2, Hv, batch_bucket) x 128. Each thread owns 2 adjacent V columns (v0, v0 + 1)
+// across 32 K rows (64 V-cols per warp = 256-byte coalesced float2 streaming __ldcs / __stcs transactions).
+// The committed state is updated in place (every thread reads its own entries into registers first and writes last).
 // ---------------------------------------------------------------------------------------------------------------
 __global__ void qw4_batch_gdn_recurrent(const uint16_t* qkv, const float* beta, const float* g, uint16_t* out, const Qw4BatchCtrl* ctrl, Qw4GdnParams p, uint32_t beta_stride, uint32_t g_stride, uint32_t out_stride, uint32_t layer) {
+    static_assert(QW4_GDN_DK == 128u && QW4_GDN_DV == 128u, "qw4_batch_gdn_recurrent assumes DK == DV == 128");
     __shared__ float tg_k[QW4_GDN_DK];
     __shared__ float tg_q[QW4_GDN_DK];
     __shared__ float tg_red[4];
-    __shared__ float tg_part[4][32];
+    __shared__ float tg_part[4][64];
 
     const uint32_t b = blockIdx.z;
     if (b >= ctrl->active_count) {
@@ -210,47 +223,96 @@ __global__ void qw4_batch_gdn_recurrent(const uint16_t* qkv, const float* beta, 
     const uint32_t j     = blockIdx.y;
     const uint32_t grp   = qw4_maxu(p.hv / p.hk, 1u);
     const uint32_t hk    = j / grp;
-    const uint32_t v     = slice * 32u + lane;
+    const uint32_t v0    = slice * 64u + lane * 2u;
     const uint32_t kb    = sgi * 32u;
     float*         state = ctrl->gdn_state[b] + uint64_t(layer) * uint64_t(p.hv) * QW4_GDN_DK * QW4_GDN_DV;
     const uint64_t sbase = uint64_t(j) * QW4_GDN_DK * QW4_GDN_DV;
+    const bool     s_al8 = (reinterpret_cast<uintptr_t>(state) & 7u) == 0u;
 
-    float S[32];
+    float S0[32];
+    float S1[32];
+    if (s_al8) {
 #pragma unroll
-    for (uint32_t i = 0u; i < 32u; ++i) {
-        S[i] = state[sbase + uint64_t(kb + i) * QW4_GDN_DV + v];
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const float2 sv =
+                __ldcs(reinterpret_cast<const float2*>(state + sbase + uint64_t(kb + i) * QW4_GDN_DV + v0));
+            S0[i] = sv.x;
+            S1[i] = sv.y;
+        }
+    } else {
+#pragma unroll
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const uint64_t off = sbase + uint64_t(kb + i) * QW4_GDN_DV + v0;
+            S0[i] = __ldcs(&state[off]);
+            S1[i] = __ldcs(&state[off + 1u]);
+        }
     }
 
     const uint16_t* row   = qkv + uint64_t(b) * p.qkv_stride;
     const uint16_t  kbits = row[p.hk * QW4_GDN_DK + hk * QW4_GDN_DK + tid];
     const uint16_t  qbits = row[hk * QW4_GDN_DK + tid];
-    const uint16_t  vbits = row[2u * p.hk * QW4_GDN_DK + j * QW4_GDN_DV + v];
+    const uint16_t* vptr  = row + 2u * p.hk * QW4_GDN_DK + j * QW4_GDN_DV + v0;
+    uint16_t        vbits0;
+    uint16_t        vbits1;
+    if ((reinterpret_cast<uintptr_t>(vptr) & 3u) == 0u) {
+        const uint32_t vp = *reinterpret_cast<const uint32_t*>(vptr);
+        vbits0 = uint16_t(vp & 0xFFFFu);
+        vbits1 = uint16_t(vp >> 16);
+    } else {
+        vbits0 = vptr[0];
+        vbits1 = vptr[1];
+    }
     qw4b_gdn_load_k(qw4_bf2f(kbits), tg_k, tg_red, tid, sgi, lane);
     qw4b_gdn_load_q(qw4_bf2f(qbits), tg_q, tg_red, tid, sgi, lane);
     __syncthreads();
 
-    const float bt = beta[uint64_t(b) * beta_stride + j];
-    const float gt = g[uint64_t(b) * g_stride + j];
-    qw4b_gdn_update(S, tg_k, kb, qw4_bf2f(vbits), bt, expf(gt), tg_part, sgi, lane);
+    const float bt    = beta[uint64_t(b) * beta_stride + j];
+    const float gt    = g[uint64_t(b) * g_stride + j];
+    const float decay = expf(gt);
+    qw4b_gdn_update2(S0, S1, tg_k, kb, qw4_bf2f(vbits0), qw4_bf2f(vbits1), bt, decay, tg_part, sgi, lane);
 
     if (p.write_out != 0u) { // block-uniform
-        float acc = 0.0f;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
 #pragma unroll
         for (uint32_t i = 0u; i < 32u; ++i) {
-            acc = fmaf(S[i], tg_q[kb + i], acc);
+            const float qh = tg_q[kb + i];
+            acc0 = fmaf(S0[i], qh, acc0);
+            acc1 = fmaf(S1[i], qh, acc1);
         }
-        tg_part[sgi][lane] = acc;
+        tg_part[sgi][lane]       = acc0;
+        tg_part[sgi][32u + lane] = acc1;
         __syncthreads();
         if (sgi == 0u) {
-            const float o = __fadd_rn(
+            const float o0 = __fadd_rn(
                 __fadd_rn(__fadd_rn(tg_part[0][lane], tg_part[1][lane]), tg_part[2][lane]), tg_part[3][lane]);
-            out[uint64_t(b) * out_stride + uint64_t(j) * QW4_GDN_DV + v] = qw4_f2bf(o);
+            const float o1 = __fadd_rn(
+                __fadd_rn(__fadd_rn(tg_part[0][32u + lane], tg_part[1][32u + lane]), tg_part[2][32u + lane]),
+                tg_part[3][32u + lane]);
+            const uint16_t b0  = qw4_f2bf(o0);
+            const uint16_t b1  = qw4_f2bf(o1);
+            uint16_t*      dst = out + uint64_t(b) * out_stride + uint64_t(j) * QW4_GDN_DV + v0;
+            if ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0u) {
+                *reinterpret_cast<uint32_t*>(dst) = uint32_t(b0) | (uint32_t(b1) << 16);
+            } else {
+                dst[0] = b0;
+                dst[1] = b1;
+            }
         }
     }
-    __syncthreads();
+    if (s_al8) {
 #pragma unroll
-    for (uint32_t i = 0u; i < 32u; ++i) {
-        state[sbase + uint64_t(kb + i) * QW4_GDN_DV + v] = S[i];
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            __stcs(reinterpret_cast<float2*>(state + sbase + uint64_t(kb + i) * QW4_GDN_DV + v0),
+                   make_float2(S0[i], S1[i]));
+        }
+    } else {
+#pragma unroll
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const uint64_t off = sbase + uint64_t(kb + i) * QW4_GDN_DV + v0;
+            __stcs(&state[off], S0[i]);
+            __stcs(&state[off + 1u], S1[i]);
+        }
     }
 }
 
@@ -283,7 +345,7 @@ __global__ void qw4_batch_rope64(const uint16_t* x, const float* inv_freq, uint1
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// qw4_batch_kv_append. Grid (ceil(Hk * head_dim / 256), batch_bucket) x 256. One shared pool, per-sequence page table.
+// qw4_batch_kv_append / qw4_batch_kv_append_vec. One shared pool, per-sequence page table.
 // ---------------------------------------------------------------------------------------------------------------
 __global__ void qw4_batch_kv_append(const uint16_t* k, const uint16_t* v, uint16_t* k_pool, uint16_t* v_pool, const Qw4BatchCtrl* ctrl, Qw4KvAppendParams p) {
     const uint32_t e = blockIdx.x * blockDim.x + threadIdx.x;
@@ -296,6 +358,23 @@ __global__ void qw4_batch_kv_append(const uint16_t* k, const uint16_t* v, uint16
     const uint64_t a   = qw4b_kv_addr(ctrl->page_table[b], ctrl->pos[b], p.page_tokens, p.hk, kvh, p.head_dim) + d;
     k_pool[a] = k[uint64_t(b) * p.k_row_stride + e];
     v_pool[a] = v[uint64_t(b) * p.v_row_stride + e];
+}
+
+__global__ void qw4_batch_kv_append_vec(const uint16_t* k, const uint16_t* v, uint16_t* k_pool, uint16_t* v_pool, const Qw4BatchCtrl* ctrl, Qw4KvAppendParams p) {
+    const uint32_t w8 = (p.hk * p.head_dim) >> 3;
+    const uint32_t e8 = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t b  = blockIdx.y;
+    if (e8 >= w8 || b >= ctrl->active_count) {
+        return;
+    }
+    const uint32_t pos  = ctrl->pos[b];
+    const uint64_t page = uint64_t(uint32_t(ctrl->page_table[b][pos / p.page_tokens]));
+    const uint64_t slot = uint64_t(pos % p.page_tokens);
+    const uint64_t dst8 = (page * uint64_t(p.page_tokens) + slot) * uint64_t(w8) + uint64_t(e8);
+    const uint64_t k8   = uint64_t(b) * uint64_t(p.k_row_stride >> 3) + uint64_t(e8);
+    const uint64_t v8   = uint64_t(b) * uint64_t(p.v_row_stride >> 3) + uint64_t(e8);
+    reinterpret_cast<uint4*>(k_pool)[dst8] = __ldg(reinterpret_cast<const uint4*>(k) + k8);
+    reinterpret_cast<uint4*>(v_pool)[dst8] = __ldg(reinterpret_cast<const uint4*>(v) + v8);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -762,7 +841,7 @@ Status qw4_batch_gdn_recurrent(CudaStream& s, const Qw4BatchCtrl* ctrl, const Ba
     }
     if (a.write_out && !has(a.out, span_bytes(B, os, a.hv * QW4_GDN_DV, 2))) return bad("gdn_recurrent: out too small");
     const Qw4GdnParams p{1u, a.hv, a.hk, qs, a.write_out ? 1u : 0u, 0u, 0u, 0u};
-    detail::qw4_batch_gdn_recurrent<<<dim3(4u, a.hv, B), dim3(128), 0, raw_of(s)>>>(
+    detail::qw4_batch_gdn_recurrent<<<dim3(2u, a.hv, B), dim3(128), 0, raw_of(s)>>>(
         a.qkv.dev_ptr<const uint16_t>(), a.beta.dev_ptr<const float>(), a.g.dev_ptr<const float>(),
         a.write_out ? a.out.dev_ptr<uint16_t>() : nullptr, ctrl, p, bs, gs, os, a.gdn_layer_idx);
     return finish("qw4_batch_gdn_recurrent");
@@ -794,9 +873,20 @@ Status qw4_batch_kv_append(CudaStream& s, const Qw4BatchCtrl* ctrl, const BatchK
     if (!has(a.k, span_bytes(B, ks, w, 2)) || !has(a.v, span_bytes(B, vs, w, 2))) return bad("kv_append: k/v too small");
     if (!a.k_pool.valid() || !a.v_pool.valid()) return bad("kv_append: pools required");
     const Qw4KvAppendParams p{1u, 0u, a.hk, a.head_dim, a.page_tokens, ks, vs, 0u};
-    detail::qw4_batch_kv_append<<<dim3(detail::qw4_ceil_div(w, 256u), B), dim3(256), 0, raw_of(s)>>>(
-        a.k.dev_ptr<const uint16_t>(), a.v.dev_ptr<const uint16_t>(), a.k_pool.dev_ptr<uint16_t>(),
-        a.v_pool.dev_ptr<uint16_t>(), ctrl, p);
+    const bool vec16 = ((a.head_dim & 7u) == 0u) && ((ks & 7u) == 0u) && ((vs & 7u) == 0u) &&
+                       ((a.k.dev_addr & 15u) == 0u) && ((a.v.dev_addr & 15u) == 0u) &&
+                       ((a.k_pool.dev_addr & 15u) == 0u) && ((a.v_pool.dev_addr & 15u) == 0u);
+    if (vec16) {
+        const uint32_t w8  = w >> 3;
+        const uint32_t blk = (w8 <= 64u) ? 64u : 128u;
+        detail::qw4_batch_kv_append_vec<<<dim3(detail::qw4_ceil_div(w8, blk), B), dim3(blk), 0, raw_of(s)>>>(
+            a.k.dev_ptr<const uint16_t>(), a.v.dev_ptr<const uint16_t>(), a.k_pool.dev_ptr<uint16_t>(),
+            a.v_pool.dev_ptr<uint16_t>(), ctrl, p);
+    } else {
+        detail::qw4_batch_kv_append<<<dim3(detail::qw4_ceil_div(w, 256u), B), dim3(256), 0, raw_of(s)>>>(
+            a.k.dev_ptr<const uint16_t>(), a.v.dev_ptr<const uint16_t>(), a.k_pool.dev_ptr<uint16_t>(),
+            a.v_pool.dev_ptr<uint16_t>(), ctrl, p);
+    }
     return finish("qw4_batch_kv_append");
 }
 
