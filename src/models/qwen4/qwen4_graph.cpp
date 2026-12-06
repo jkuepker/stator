@@ -13,6 +13,7 @@
 #include "qwen4_mtp_opt.hpp"
 #include "qwen4_state_codec.hpp"
 #include "qwen4_weights.hpp"
+#include "kernels/qw4_fp8row_dispatch.hpp"
 #include "kernels/qw4_nvfp4_dispatch.hpp"
 #include "kernels/qw4_prefill_dispatch.hpp"
 #include "kernels/qwen4_kernels.hpp" // Bf16GemvArgs, HcReadArgs, MoeLayerArgs, ... + qw4_* dispatchers (kernels lane)
@@ -36,6 +37,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 namespace stator::qwen4 {
@@ -193,6 +195,7 @@ struct Qwen4Engine::Impl {
     uint64_t             l2_persist_bytes = 0;
     uint32_t             batch_step_seq   = 0;
     bool                 batch_lt_warmed[kMaxBatchDecode + 1]{};
+    bool                 batch_fp8_warmed[kMaxBatchDecode + 1]{};
 
     // ---- scratch -------------------------------------------------------------------------------------------
     // `host` buffers are pinned zero-copy (read by the CPU after a stream sync); everything else is device memory.
@@ -204,6 +207,7 @@ struct Qwen4Engine::Impl {
         CudaBuffer qg, q, kk, kn, v, qk, qk_keep, qi, attn_out, scores, sel, sel_count;
         CudaBuffer m_logits, m_ids, m_w, m_probs, m_union, m_ucount, m_h, m_ye, m_shg, m_shu, m_shh, m_sho, m_shgate,
                    m_group_ws;
+        CudaBuffer m_fp8_x, m_fp8_xs, m_fp8_raw;
         CudaBuffer ple_e[kPleStagingBuffers], ple_kp, ple_kn, ple_qn, ple_v, ple_g, ple_gn;
         CudaBuffer h, inv_freq;
         CudaBuffer dump;  // lazily allocated: [L, R, W] BF16 (collect_layers)
@@ -334,6 +338,19 @@ struct Qwen4Engine::Impl {
                      nvfp4::nvfp4_group_ws_bytes(static_cast<uint32_t>(M), static_cast<uint32_t>(K),
                                                  static_cast<uint32_t>(E))),
             &sc.m_group_ws));
+        {
+            const uint64_t fp8_max_k = std::max<uint64_t>({W, D, rank,
+                mc.num_gdn() > 0 ? Hv * 128u : 0u,
+                (mc.num_full() > 0 || mtp_on) ? Hq * hd : 0u});
+            const uint64_t fp8_max_n = std::max<uint64_t>({W, D, rank,
+                mc.num_gdn() > 0 ? C : 0u,
+                mc.num_gdn() > 0 ? Hv * 128u : 0u,
+                (mc.num_full() > 0 || mtp_on) ? 2u * Hq * hd : 0u,
+                (mc.num_full() > 0 || mtp_on) ? qk_w : 0u});
+            Q4_TRY(alloc_dev(r * fp8_max_k, &sc.m_fp8_x));
+            Q4_TRY(alloc_dev(r * 4u, &sc.m_fp8_xs));
+            Q4_TRY(alloc_dev(r * fp8_max_n * 4u, &sc.m_fp8_raw));
+        }
         if (mc.ple.present) {
             const uint64_t P = mc.ple.embed_dim;
             for (uint32_t i = 0; i < kPleStagingBuffers; ++i) {
@@ -401,17 +418,19 @@ struct Qwen4Engine::Impl {
         a.normed = sc.normed.view(); a.d = sc.hd.view(); a.a = sc.ha.view(); a.u = sc.hu.view();
         a.inj_raw = sc.inj_raw.view(); a.x_in = x_in; a.inj = sc.inj.view();
         a.rows = rows; a.d_model = D; a.hc_count = HC; a.rank = mc.hc_lowrank; a.has_inj = inj;
-        if (allow_tc && rows >= prefill::kTcMinRows && prefill::tc_prefill_enabled()) {
+        const bool fp8_hc = hw.down.is_fp8_row() || hw.up.is_fp8_row();
+        if (fp8_hc || (allow_tc && rows >= prefill::kTcMinRows && prefill::tc_prefill_enabled())) {
             RmsNormArgs n{};
             n.x = a.x; n.w = hw.norm; n.y = sc.normed.view(); n.rows = rows; n.n_seg = HC; n.seg_len = D;
             n.w_len = W; n.add_one = true; n.eps = a.eps;
             Q4_TRY(k.rmsnorm(*stream, n));
-            Q4_TRY(gemv(sc.normed.view(), hw.down, sc.hd.view(), rows, mc.hc_lowrank, W, false, false, true));
+            Q4_TRY(gemv(sc.normed.view(), hw.down, sc.hd.view(), rows, mc.hc_lowrank, W, false, false, allow_tc));
             if (inj) {
-                Q4_TRY(gemv(sc.normed.view(), hw.inject, sc.inj_raw.view(), rows, HC, W, false, false, false));
+                Q4_TRY(gemv(sc.normed.view(), hw.inject, sc.inj_raw.view(), rows, HC, W, false, false,
+                            allow_tc && rows > 16u));
             }
             Q4_TRY(k.hc_lowrank_act(*stream, a));
-            Q4_TRY(gemv(sc.ha.view(), hw.up, sc.hu.view(), rows, W, mc.hc_lowrank, false, false, true));
+            Q4_TRY(gemv(sc.ha.view(), hw.up, sc.hu.view(), rows, W, mc.hc_lowrank, false, false, allow_tc));
             return k.hc_mix(*stream, a);
         }
         return k.hc_read(*stream, a);
@@ -433,10 +452,38 @@ struct Qwen4Engine::Impl {
         }
         if (allow_tc && rows >= prefill::kTcMinRows) {
             Status pe;
-            if (prefill::prefill_bf16_gemm(*stream, g, &pe)) return Status::Ok();
+            if (n <= 64u) {
+                if (prefill::tc_prefill_enabled() && prefill::prefill_bf16_gemv_rows(*stream, g, &pe)) {
+                    return Status::Ok();
+                }
+            } else {
+                if (prefill::prefill_bf16_gemm(*stream, g, &pe)) return Status::Ok();
+            }
             if (!pe.ok()) return pe;
         }
         return k.bf16_gemv(*stream, g);
+    }
+
+    Status gemv(const BufferView& x, const DenseWeight& wt, const BufferView& y, uint32_t rows, uint32_t n, uint32_t kk,
+                bool hc_fuse = false, bool out_f32 = false, bool allow_tc = false) {
+        if (!wt.is_fp8_row()) {
+            return gemv(x, static_cast<const BufferView&>(wt), y, rows, n, kk, hc_fuse, out_f32, allow_tc);
+        }
+        fp8row::Fp8RowGemvArgs a{};
+        a.x = x; a.w = wt.w; a.row_scale = wt.row_scale; a.y = y;
+        a.rows = rows; a.n = n; a.k = kk; a.out_f32 = out_f32;
+        if (hc_fuse) {
+            a.hc_fuse = true; a.hc_x = sc.X.view(); a.hc_inj = sc.inj.view(); a.hc_count = HC;
+        }
+        if (allow_tc && rows >= fp8row::kMmaMinRows) {
+            a.x_fp8   = sc.m_fp8_x.view();
+            a.x_scale = sc.m_fp8_xs.view();
+            a.raw_f32 = sc.m_fp8_raw.view();
+            Status pe;
+            if (fp8row::fp8row_gemm_mma(*stream, a, &pe)) return Status::Ok();
+            if (!pe.ok()) return pe;
+        }
+        return fp8row::fp8row_gemv_exact(*stream, a);
     }
 
     Status encode_ple(const PassReq& p, const BufferView& E) {
@@ -1569,12 +1616,26 @@ struct Qwen4Engine::Impl {
         }
 
         auto prewarm_batch_lt = [&](uint32_t bkt) -> Status {
-            if (bkt < prefill::kTcMinRows || bkt > kMaxBatchDecode || batch_lt_warmed[bkt] ||
-                !prefill::tc_prefill_enabled()) {
+            if (bkt < prefill::kTcMinRows || bkt > kMaxBatchDecode) {
                 return Status::Ok();
             }
-            auto pw = [&](const BufferView& x, const BufferView& wt, const BufferView& y, uint32_t n, uint32_t kk,
+            const bool need_bf16 = prefill::tc_prefill_enabled() && !batch_lt_warmed[bkt];
+            const bool need_fp8 =
+                bkt >= fp8row::kMmaMinRows && fp8row::tc_fp8_enabled() && !batch_fp8_warmed[bkt];
+            if (!need_bf16 && !need_fp8) {
+                return Status::Ok();
+            }
+            auto pw = [&](const BufferView& x, const auto& wt, const BufferView& y, uint32_t n, uint32_t kk,
                           bool out_f32 = false) -> Status {
+                if constexpr (std::is_same_v<std::decay_t<decltype(wt)>, DenseWeight>) {
+                    if (wt.is_fp8_row()) {
+                        if (!need_fp8) return Status::Ok();
+                        Status e;
+                        (void)fp8row::prewarm_fp8row_gemm(*stream, bkt, n, kk, &e);
+                        return e;
+                    }
+                }
+                if (!need_bf16) return Status::Ok();
                 Bf16GemvArgs g{};
                 g.x = x; g.w = wt; g.y = y; g.rows = bkt; g.n = n; g.k = kk; g.out_f32 = out_f32;
                 Status e;
@@ -1612,7 +1673,8 @@ struct Qwen4Engine::Impl {
             Q4_TRY(pw(sc.normed.view(), w->mixer.down, sc.hd.view(), mc.hc_lowrank, W));
             Q4_TRY(pw(sc.ha.view(), w->mixer.up, sc.hu.view(), W, mc.hc_lowrank));
             Q4_TRY(pw(sc.h.view(), w->lm_head, sc.logits.view(), V, D, true));
-            batch_lt_warmed[bkt] = true;
+            if (need_bf16) batch_lt_warmed[bkt] = true;
+            if (need_fp8) batch_fp8_warmed[bkt] = true;
             return Status::Ok();
         };
         if (Qwen4BatchDecodeRunner::batch_decode_enabled() && Qwen4BatchDecodeRunner::graphs_enabled()) {
@@ -1626,8 +1688,10 @@ struct Qwen4Engine::Impl {
         bool used_rollback = false;
         const bool batch_tc = bucket >= prefill::kTcMinRows;
         const bool use_batch_screen = head_screen.valid() && Qwen4CudaGraphRunner::head_screen_enabled();
+        const bool use_fp8_tc = bucket >= fp8row::kMmaMinRows && fp8row::tc_fp8_enabled();
+        const uint8_t graph_flags = static_cast<uint8_t>((use_batch_screen ? 1u : 0u) | (use_fp8_tc ? 2u : 0u));
         const Qw4BatchCtrl* d_ctrl = batch_runner.device_ctrl();
-        const GraphKey key = Qwen4BatchDecodeRunner::make_key(B, 0u, use_batch_screen ? 1u : 0u);
+        const GraphKey key = Qwen4BatchDecodeRunner::make_key(B, 0u, graph_flags);
         auto record_batch = [&]() -> Status {
             EmbedArgs ea{};
             ea.ids = sc.ids.view(); ea.embed = w->embed; ea.x = sc.X.view(); ea.rows = bucket;
@@ -1872,6 +1936,7 @@ Qwen4Engine::~Qwen4Engine() {
         impl_->graph_runner.invalidate(*impl_->stream);
         (void)reset_l2_persistence(*impl_->stream);
         prefill::release_resources();
+        fp8row::release_resources();
     }
 }
 
