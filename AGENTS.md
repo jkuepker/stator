@@ -37,6 +37,9 @@ Blueprints & contracts:
    - **Every bug discovered and fixed MUST be turned into an automated property test** before merge:
      - C++/CUDA bugs: add a deterministic-seed randomized property test under `tests/property/` (testing invariants across randomized shapes, edge values, `R=1..8` equivalence, alignment offsets, or failure states).
      - Python offline packer/tool bugs: add a `hypothesis` (or seeded property) test under `tools/tests/`.
+7. **Token efficiency & right-sized model routing:**
+   - Every session, subagent, and swarm lane must minimize wasted tokens (targeted line-range reads, batched independent tool calls, concise diffs/outputs, no redundant re-reads or re-checks).
+   - Match the model to task complexity: use lightweight/fast models (`flash_lite`/`flash` or local/light delegated workers) for mechanical edits, boilerplate, searches, and log parsing; reserve top reasoning models for architecture, `sm_121a` CUDA/PTX kernels, numerics, and complex debugging; use `hybrid-swarm` / `model-delegate` when parallel offload fits.
 
 ---
 
