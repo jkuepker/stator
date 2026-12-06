@@ -653,6 +653,7 @@ __global__ void qw4_gdn_chunk_scan(const float* work, const float* state_in, flo
                     acc[kk] = fmaf(tg_tile[sgi][ii][kk], vn, acc[kk]);
                 }
             }
+            __syncwarp();
         }
 #pragma unroll
         for (uint32_t kk = 0u; kk < 32u; ++kk) {
