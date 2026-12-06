@@ -718,7 +718,29 @@ void prop_ssd_unaligned_zero_padding(PropRng& rng) {
 
 void prop_simdjson_schema_type_arrays_and_canon(PropRng& rng) {
     std::printf("[PROP 6] JsonSchemaGrammar type-array & canonicalize_json lifetimes (256 trials)...\n");
-    auto tok = make_prop_bpe_tokenizer(rng);
+    std::error_code ec;
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / ("stator_prop6_" + std::to_string(rng.next_u64()));
+    fs::create_directories(tmp_dir, ec);
+    {
+        std::ofstream mf(tmp_dir / "tiktoken.model", std::ios::binary);
+        for (int b = 0; b < 256; ++b) {
+            mf << base64_encode_bytes(std::string(1, static_cast<char>(b))) << ' ' << b << '\n';
+        }
+        std::ofstream cf(tmp_dir / "tokenizer_config.json", std::ios::binary);
+        cf << R"({"added_tokens_decoder":{)"
+           << R"("256":{"content":"<|endoftext|>","special":true},)"
+           << R"("257":{"content":"<|im_start|>","special":true},)"
+           << R"("258":{"content":"<|im_end|>","special":true},)"
+           << R"("259":{"content":"<think>","special":true},)"
+           << R"("260":{"content":"</think>","special":true},)"
+           << R"("261":{"content":"<tool_call>","special":true},)"
+           << R"("262":{"content":"</tool_call>","special":true}}})";
+    }
+    std::unique_ptr<Tokenizer> tok;
+    PROP_ASSERT(load_qwen4_tokenizer(TokenizerKind::Qwen4Tiktoken, tmp_dir.string(), &tok,
+                                     /*require_canonical_vocab=*/false).ok() && tok != nullptr,
+                "load minimal synthetic tokenizer");
     static const char* kTypes[] = {"string", "integer", "number", "boolean", "null"};
 
     for (int t = 0; t < 256; ++t) {
@@ -750,6 +772,7 @@ void prop_simdjson_schema_type_arrays_and_canon(PropRng& rng) {
         PROP_ASSERT(detail::canonicalize_json(c1, true, &c2).ok(), "canonicalize_json idempotent");
         PROP_ASSERT(c1 == c2, "canonicalize_json must be idempotent");
     }
+    fs::remove_all(tmp_dir, ec);
     std::printf("  -> PASS (256 type-array schemas & nested canonicalization verified)\n");
 }
 

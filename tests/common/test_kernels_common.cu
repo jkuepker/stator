@@ -744,7 +744,7 @@ void test_mode_b_greedy(Gpu& g) {
     bool     ok = true;
     for (size_t k = 0; k < kN; ++k) {
         for (uint32_t j = 0; j < 4u; ++j) {
-            th[k * 4u + j] = (j + 1u < cases[k].rows) ? cases[k].drafts[j] : 1234;
+            th[k * 4u + j] = (j < 3u && j + 1u < cases[k].rows) ? cases[k].drafts[j] : 1234;
         }
         SamplerDispatchParams p = make_params(logits.view(0, static_cast<uint64_t>(cases[k].rows) * kV * 4u),
                                               toks.view(k * 16u, 16u), cases[k].rows, kV, kV);
