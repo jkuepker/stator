@@ -1,0 +1,1132 @@
+// tests/qwen4/test_qwen4_batch_decode.cu -- Phase 3 (v0.3.0) unit tests: Qw4BatchCtrl layout, Qwen4BatchDecodeRunner
+// (staging ring, env rollback, capture / replay) and the ten qw4_batch_* kernels (+ the dense embed / rmsnorm / gemv
+// leg at rows = bucket) against B sequential single-sequence (rows = 1) eager Qwen4Kernels runs: 0-bit diff on every
+// output and state buffer, mixed dense / sparse QSA regimes inside one batch, positions up to 131071 (Gcap = 32769).
+//
+// Harness: every buffer is cudaMallocManaged with 256 B 0xCD guard bands (OOB canaries) around the payload. Two
+// identical "sides" are built per fixture: E (eager reference, one rows = 1 launch sequence per active slot) and G
+// (the batched graph path). Inactive slots (b >= B) get null pointers in the ctrl block, so any stray dereference
+// faults; E never touches them either, so whole-buffer equality also proves inactive-slot invariance.
+//
+// KV memory trick: every slot owns ONE private write page (kHist + b) restored from a master copy before each trial;
+// all other virtual pages of its (up to 2048-entry) page table map pseudo-randomly onto read-only history pages. So a
+// 128K-token context costs ~35 MB of KV instead of 16 sequences x 32 MB.
+//
+// Usage: test_qwen4_batch_decode        Exit code: 0 = all pass, 1 = failure, 77 = no CUDA device.
+
+#include "models/qwen4/kernels/qw4_graph_ctrl.cuh"
+#include "models/qwen4/kernels/qwen4_kernels.hpp"
+#include "models/qwen4/qwen4_batch_decode.hpp"
+
+#include "stator/cuda_ctx.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace stator;
+using namespace stator::qwen4;
+
+namespace {
+
+int g_checks   = 0;
+int g_failures = 0;
+
+bool check(bool ok, const std::string& what) {
+    ++g_checks;
+    if (!ok) ++g_failures;
+    std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
+    return ok;
+}
+
+bool check_ok(const Status& st, const std::string& what) {
+    return check(st.ok(), st.ok() ? what : what + " -> " + st.message);
+}
+
+#define TRY_ST(expr)                        \
+    do {                                    \
+        const ::stator::Status _s = (expr); \
+        if (!_s.ok()) return _s;            \
+    } while (0)
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Host helpers
+// ---------------------------------------------------------------------------------------------------------------------
+struct Rng {
+    uint64_t s;
+    explicit Rng(uint64_t seed) : s(seed) {}
+    uint64_t next() {
+        uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+        z          = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z          = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    uint32_t below(uint32_t n) { return n == 0 ? 0u : static_cast<uint32_t>(next() % n); }
+    float    uni() { return static_cast<float>(next() >> 40) * (1.0f / 16777216.0f) * 2.0f - 1.0f; } // [-1, 1)
+};
+
+uint16_t f2bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+void fill_bf16(uint16_t* p, size_t n, Rng& rng, float scale) {
+    for (size_t i = 0; i < n; ++i) p[i] = f2bf(rng.uni() * scale);
+}
+
+void fill_f32(float* p, size_t n, Rng& rng, float lo, float hi) {
+    for (size_t i = 0; i < n; ++i) p[i] = lo + (hi - lo) * (0.5f * (rng.uni() + 1.0f));
+}
+
+constexpr uint64_t kGuard = 256;
+
+struct Buf {
+    CudaBuffer cb;
+    uint64_t   bytes = 0;
+    uint8_t*   host() const { return static_cast<uint8_t*>(cb.host_ptr) + kGuard; }
+    template <class T>
+    T* as() const {
+        return reinterpret_cast<T*>(host());
+    }
+    template <class T>
+    T* dev() const {
+        return reinterpret_cast<T*>(static_cast<uintptr_t>(cb.dev_addr + kGuard));
+    }
+    BufferView view(uint64_t off = 0, uint64_t len = UINT64_MAX) const {
+        return cb.view(kGuard + off, len == UINT64_MAX ? bytes - off : len);
+    }
+    bool guards_ok() const {
+        const uint8_t* base = static_cast<const uint8_t*>(cb.host_ptr);
+        for (uint64_t i = 0; i < kGuard; ++i) {
+            if (base[i] != 0xCD || base[kGuard + bytes + i] != 0xCD) return false;
+        }
+        return true;
+    }
+};
+
+Buf alloc(CudaDevice& dev, uint64_t bytes) {
+    Buf b;
+    b.bytes         = bytes;
+    const Status st = dev.alloc_managed(bytes + 2 * kGuard, 256, &b.cb);
+    if (!st.ok() || b.cb.host_ptr == nullptr) {
+        std::fprintf(stderr, "alloc_managed(%llu) failed: %s\n", static_cast<unsigned long long>(bytes), st.message.c_str());
+        std::exit(1);
+    }
+    std::memset(b.cb.host_ptr, 0, static_cast<size_t>(bytes + 2 * kGuard));
+    std::memset(b.cb.host_ptr, 0xCD, kGuard);
+    std::memset(static_cast<uint8_t*>(b.cb.host_ptr) + kGuard + bytes, 0xCD, kGuard);
+    return b;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Geometry (reduced shapes; the kernels are shape-generic)
+// ---------------------------------------------------------------------------------------------------------------------
+constexpr uint32_t kHq = 4, kHk = 2, kHd = 64, kPT = 64, kIH = 4, kQD = 128; // attention + indexer
+constexpr uint32_t kGdnHv = 4, kGdnHk = 2;
+constexpr uint32_t kGdnC  = (2 * kGdnHk + kGdnHv) * 128; // 1024 conv channels == qkv width
+constexpr uint32_t kCp    = 512;                         // PLE channels
+constexpr uint32_t kLg    = 2;                           // GDN layers
+constexpr uint32_t kSlots = kMaxBatchDecode;
+constexpr uint32_t kHist  = 1024;                        // read-only history pages
+constexpr uint32_t kVocab = 64, kDm = 128, kHc = 4;      // dense leg
+constexpr uint32_t kDW    = kHc * kDm;                   // 512
+
+enum class Kind { Bf16, F32Beta, F32G, F32State, Out, Fixed };
+
+struct Slot {
+    Buf              gdn_state, conv_in, conv_out, ple_in, ple_out, tail_in, tail_out, pt;
+    std::vector<Buf> keys;
+};
+
+struct Side {
+    std::vector<Slot> slot;
+    Buf               kpool, vpool;
+    Buf               gn, gv, hx, pleo;
+    Buf               mixed, convy, qkv, beta, gg, gout;
+    Buf               q, gate, kn, v, krow, qi, aout;
+    Buf               scores, sel, selc;
+};
+
+struct RowDesc {
+    const char* name;
+    Buf Side::* buf;
+    uint64_t    row_bytes;
+    uint32_t    layers;
+    Kind        kind;
+    float       scale;
+};
+
+struct SlotDesc {
+    const char* name;
+    Buf Slot::* buf;
+    Kind        kind;
+    float       scale;
+};
+
+const std::vector<SlotDesc>& slot_descs() {
+    static const std::vector<SlotDesc> d = {
+        {"gdn_state", &Slot::gdn_state, Kind::F32State, 0.2f}, {"conv_in", &Slot::conv_in, Kind::Bf16, 1.0f},
+        {"conv_out", &Slot::conv_out, Kind::Out, 0.0f},        {"ple_in", &Slot::ple_in, Kind::Bf16, 1.0f},
+        {"ple_out", &Slot::ple_out, Kind::Out, 0.0f},          {"tail_in", &Slot::tail_in, Kind::Bf16, 1.0f},
+        {"tail_out", &Slot::tail_out, Kind::Out, 0.0f},        {"page_table", &Slot::pt, Kind::Fixed, 0.0f},
+    };
+    return d;
+}
+
+struct Fix {
+    CudaDevice&            dev;
+    Qwen4Kernels           k;
+    Qwen4BatchDecodeRunner runner;
+    uint32_t               Lf = 1, max_ctx = 0, gcap = 0, pages = 0, budget = 512;
+    bool                   dense = false;
+    uint8_t                key_flags = 0;
+    uint32_t               step = 0;
+    Side                   E, G;
+    std::vector<RowDesc>   descs;
+    Buf                    wnorm, invf, wple, wconv, posE;
+    Buf                    emb, dwn, dwg, eids, dids, ex, en, dx, dn; // dense leg
+    std::vector<uint16_t>  key_tpl, m_wk, m_wv;
+    std::unique_ptr<CudaStream> stream; // declared last: destroyed first (cached graphs never outlive the buffers)
+
+    Fix(CudaDevice& d, uint32_t Lf_, uint32_t max_ctx_, uint32_t budget_, bool dense_, uint64_t seed)
+        : dev(d), Lf(Lf_), max_ctx(max_ctx_), gcap(max_ctx_ / 4 + 1), pages(max_ctx_ / kPT), budget(budget_), dense(dense_) {
+        key_flags = static_cast<uint8_t>((dense ? 1 : 0) | (Lf << 1));
+        Status st = CudaStream::create(dev, &stream);
+        if (!st.ok()) { std::fprintf(stderr, "stream: %s\n", st.message.c_str()); std::exit(1); }
+        st = k.init(dev);
+        if (!st.ok()) { std::fprintf(stderr, "kernels: %s\n", st.message.c_str()); std::exit(1); }
+        st = runner.init(dev);
+        if (!st.ok()) { std::fprintf(stderr, "runner: %s\n", st.message.c_str()); std::exit(1); }
+
+        const uint64_t R2 = kSlots;
+        descs = {
+            {"gn", &Side::gn, kCp * 2ull, 1, Kind::Bf16, 1.0f},
+            {"g", &Side::gv, kCp * 2ull, 1, Kind::Bf16, 1.0f},
+            {"x", &Side::hx, kCp * 2ull, 1, Kind::Bf16, 1.0f},
+            {"ple_out", &Side::pleo, kCp * 2ull, 1, Kind::Out, 0.0f},
+            {"mixed", &Side::mixed, kGdnC * 2ull, kLg, Kind::Bf16, 1.0f},
+            {"conv_y", &Side::convy, kGdnC * 2ull, kLg, Kind::Out, 0.0f},
+            {"qkv", &Side::qkv, kGdnC * 2ull, kLg, Kind::Bf16, 1.0f},
+            {"beta", &Side::beta, kGdnHv * 4ull, kLg, Kind::F32Beta, 0.0f},
+            {"gdn_g", &Side::gg, kGdnHv * 4ull, kLg, Kind::F32G, 0.0f},
+            {"gdn_out", &Side::gout, kGdnHv * 128ull * 2ull, kLg, Kind::Out, 0.0f},
+            {"q", &Side::q, kHq * kHd * 2ull, Lf, Kind::Bf16, 1.0f},
+            {"gate", &Side::gate, kHq * kHd * 2ull, Lf, Kind::Bf16, 2.0f},
+            {"kn", &Side::kn, kHk * kHd * 2ull, Lf, Kind::Bf16, 1.0f},
+            {"v", &Side::v, kHk * kHd * 2ull, Lf, Kind::Bf16, 1.0f},
+            {"krow", &Side::krow, kQD * 2ull, Lf, Kind::Bf16, 1.0f},
+            {"qi", &Side::qi, kIH * kQD * 2ull, Lf, Kind::Bf16, 1.0f},
+            {"attn_out", &Side::aout, kHq * kHd * 2ull, Lf, Kind::Out, 0.0f},
+            {"scores", &Side::scores, gcap * 4ull, 1, Kind::Out, 0.0f},
+            {"sel", &Side::sel, budget * 4ull, 1, Kind::Out, 0.0f},
+            {"sel_count", &Side::selc, 4ull, 1, Kind::Out, 0.0f},
+        };
+        wnorm = alloc(dev, kQD * 2);
+        invf  = alloc(dev, 32 * 4);
+        wple  = alloc(dev, kCp * 8ull);
+        wconv = alloc(dev, kGdnC * 8ull);
+        posE  = alloc(dev, kSlots * 16ull);
+        emb   = alloc(dev, kVocab * kDm * 2ull);
+        dwn   = alloc(dev, kDW * 2ull);
+        dwg   = alloc(dev, kGdnC * kDW * 2ull);
+        eids  = alloc(dev, R2 * 4);
+        dids  = alloc(dev, R2 * 4);
+        ex    = alloc(dev, R2 * kDW * 2);
+        en    = alloc(dev, R2 * kDW * 2);
+        dx    = alloc(dev, R2 * kDW * 2);
+        dn    = alloc(dev, R2 * kDW * 2);
+        Rng rng(seed);
+        fill_bf16(wnorm.as<uint16_t>(), kQD, rng, 0.5f);
+        rope_inv_freq_fp32(kRopeTheta, invf.as<float>());
+        fill_bf16(wple.as<uint16_t>(), kCp * 4ull, rng, 0.5f);
+        fill_bf16(wconv.as<uint16_t>(), kGdnC * 4ull, rng, 0.5f);
+        fill_bf16(emb.as<uint16_t>(), kVocab * kDm, rng, 1.0f);
+        fill_bf16(dwn.as<uint16_t>(), kDW, rng, 0.5f);
+        fill_bf16(dwg.as<uint16_t>(), static_cast<size_t>(kGdnC) * kDW, rng, 0.1f);
+
+        for (Side* S : {&E, &G}) alloc_side(*S);
+
+        // Master data: history KV pages + write pages, per-slot salted landmark keys.
+        const size_t page_elems = static_cast<size_t>(kPT) * kHk * kHd;
+        fill_bf16(E.kpool.as<uint16_t>(), page_elems * (kHist + kSlots), rng, 1.0f);
+        fill_bf16(E.vpool.as<uint16_t>(), page_elems * (kHist + kSlots), rng, 1.0f);
+        std::memcpy(G.kpool.host(), E.kpool.host(), static_cast<size_t>(E.kpool.bytes));
+        std::memcpy(G.vpool.host(), E.vpool.host(), static_cast<size_t>(E.vpool.bytes));
+        m_wk.assign(E.kpool.as<uint16_t>() + page_elems * kHist, E.kpool.as<uint16_t>() + page_elems * (kHist + kSlots));
+        m_wv.assign(E.vpool.as<uint16_t>() + page_elems * kHist, E.vpool.as<uint16_t>() + page_elems * (kHist + kSlots));
+        key_tpl.resize(static_cast<size_t>(gcap) * kQD);
+        fill_bf16(key_tpl.data(), key_tpl.size(), rng, 1.0f);
+        for (uint32_t b = 0; b < kSlots; ++b) {
+            for (uint32_t f = 0; f < Lf; ++f) {
+                const uint16_t salt = static_cast<uint16_t>(((b * 16u + f + 1u) * 37u) & 0x7Fu);
+                uint16_t*      dst  = E.slot[b].keys[f].as<uint16_t>();
+                for (size_t i = 0; i < key_tpl.size(); ++i) dst[i] = static_cast<uint16_t>(key_tpl[i] ^ salt);
+                std::memcpy(G.slot[b].keys[f].host(), dst, static_cast<size_t>(E.slot[b].keys[f].bytes));
+            }
+        }
+    }
+
+    void alloc_side(Side& S) {
+        S.slot.resize(kSlots);
+        for (uint32_t b = 0; b < kSlots; ++b) {
+            Slot& sl     = S.slot[b];
+            sl.gdn_state = alloc(dev, uint64_t(kLg) * kGdnHv * 16384 * 4);
+            sl.conv_in   = alloc(dev, uint64_t(kLg) * 3 * kGdnC * 2);
+            sl.conv_out  = alloc(dev, uint64_t(kLg) * 3 * kGdnC * 2);
+            sl.ple_in    = alloc(dev, 9ull * kCp * 2);
+            sl.ple_out   = alloc(dev, 9ull * kCp * 2);
+            sl.tail_in   = alloc(dev, uint64_t(Lf) * 4 * kQD * 2);
+            sl.tail_out  = alloc(dev, uint64_t(Lf) * 4 * kQD * 2);
+            sl.pt        = alloc(dev, uint64_t(pages) * 4);
+            for (uint32_t f = 0; f < Lf; ++f) sl.keys.push_back(alloc(dev, uint64_t(gcap) * kQD * 2));
+        }
+        const uint64_t pool_bytes = uint64_t(kHist + kSlots) * kPT * kHk * kHd * 2;
+        S.kpool                   = alloc(dev, pool_bytes);
+        S.vpool                   = alloc(dev, pool_bytes);
+        for (const RowDesc& d : descs) S.*(d.buf) = alloc(dev, uint64_t(d.layers) * kSlots * d.row_bytes);
+    }
+
+    bool side_guards_ok(const Side& S) const {
+        bool ok = S.kpool.guards_ok() && S.vpool.guards_ok();
+        for (const RowDesc& d : descs) ok = (S.*(d.buf)).guards_ok() && ok;
+        for (const Slot& sl : S.slot) {
+            for (const SlotDesc& sd : slot_descs()) ok = (sl.*(sd.buf)).guards_ok() && ok;
+            for (const Buf& kb : sl.keys) ok = kb.guards_ok() && ok;
+        }
+        return ok;
+    }
+};
+
+uint32_t hist_page(uint32_t b, uint32_t p) {
+    uint64_t h = (uint64_t(p) * 0x9E3779B97F4A7C15ULL) ^ (uint64_t(b + 1) * 0xC2B2AE3D27D4EB4FULL);
+    h ^= h >> 29;
+    return static_cast<uint32_t>(h % kHist);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Dense leg (shared-weight ops at rows = R): embed_hc_init -> rmsnorm -> bf16_gemv (writes the layer-0 GDN input)
+// ---------------------------------------------------------------------------------------------------------------------
+Status dense_leg(Fix& F, const BufferView& ids, const BufferView& x, const BufferView& nrm, const BufferView& y,
+                 uint32_t rows) {
+    CudaStream& s = *F.stream;
+    EmbedArgs   e{};
+    e.ids = ids; e.embed = F.emb.view(); e.x = x; e.rows = rows; e.d_model = kDm; e.hc_count = kHc; e.vocab = kVocab;
+    TRY_ST(F.k.embed_hc_init(s, e));
+    RmsNormArgs n{};
+    n.x = x; n.w = F.dwn.view(); n.y = nrm; n.rows = rows; n.n_seg = 1; n.seg_len = kDW;
+    TRY_ST(F.k.rmsnorm(s, n));
+    Bf16GemvArgs g{};
+    g.x = nrm; g.w = F.dwg.view(); g.y = y; g.rows = rows; g.n = kGdnC; g.k = kDW; g.x_stride = kDW; g.y_stride = kGdnC;
+    return F.k.bf16_gemv(s, g);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Eager reference: ONE sequence (slot b of side S), rows = 1 launches of the v0.2 Qwen4Kernels
+// ---------------------------------------------------------------------------------------------------------------------
+Status eager_seq(Fix& F, Side& S, uint32_t b, uint32_t pos, bool sep_tail) {
+    CudaStream&   s  = *F.stream;
+    Qwen4Kernels& k  = F.k;
+    Slot&         sl = S.slot[b];
+    auto          row = [&](const Buf& buf, uint32_t layer, uint64_t rb) {
+        return buf.view((uint64_t(layer) * kSlots + b) * rb, rb);
+    };
+    if (F.dense) {
+        TRY_ST(dense_leg(F, F.eids.view(uint64_t(b) * 4, 4), F.ex.view(uint64_t(b) * kDW * 2, kDW * 2ull),
+                         F.en.view(uint64_t(b) * kDW * 2, kDW * 2ull), row(S.mixed, 0, kGdnC * 2ull), 1));
+    }
+    {
+        PleConvArgs a{};
+        a.gn = row(S.gn, 0, kCp * 2ull); a.ring_in = sl.ple_in.view(); a.w = F.wple.view(); a.g = row(S.gv, 0, kCp * 2ull);
+        a.x = row(S.hx, 0, kCp * 2ull); a.ple_out = row(S.pleo, 0, kCp * 2ull); a.ring_out = sl.ple_out.view();
+        a.rows = 1; a.channels = kCp; a.write_ple = true;
+        TRY_ST(k.ple_conv(s, a));
+    }
+    for (uint32_t l = 0; l < kLg; ++l) {
+        GdnConvArgs c{};
+        c.mixed = row(S.mixed, l, kGdnC * 2ull);
+        c.state_in  = sl.conv_in.view(uint64_t(l) * 3 * kGdnC * 2, 3ull * kGdnC * 2);
+        c.state_out = sl.conv_out.view(uint64_t(l) * 3 * kGdnC * 2, 3ull * kGdnC * 2);
+        c.w = F.wconv.view(); c.y = row(S.convy, l, kGdnC * 2ull); c.rows = 1; c.channels = kGdnC;
+        TRY_ST(k.gdn_conv(s, c));
+        GdnRecurrentArgs r{};
+        const BufferView st = sl.gdn_state.view(uint64_t(l) * kGdnHv * 16384 * 4, uint64_t(kGdnHv) * 16384 * 4);
+        r.qkv = row(S.qkv, l, kGdnC * 2ull); r.beta = row(S.beta, l, kGdnHv * 4ull); r.g = row(S.gg, l, kGdnHv * 4ull);
+        r.state_in = st; r.state_out = st; r.out = row(S.gout, l, kGdnHv * 128ull * 2);
+        r.rows = 1; r.hv = kGdnHv; r.hk = kGdnHk; r.write_out = true;
+        TRY_ST(k.gdn_recurrent(s, r));
+    }
+    const BufferView posv = F.posE.view(uint64_t(b) * 16, 12);
+    auto             rope = [&](const BufferView& x, uint32_t heads, uint32_t hd) {
+        RopeArgs a{};
+        a.x = x; a.y = x; a.positions = posv; a.inv_freq = F.invf.view(); a.rows = 1; a.heads = heads; a.head_dim = hd;
+        a.pos_stride = 1;
+        return k.rope64(s, a);
+    };
+    const bool sparse = qw4_batch_slot_is_sparse(pos, F.budget);
+    for (uint32_t f = 0; f < F.Lf; ++f) {
+        QsaCompressArgs ca{};
+        ca.k_rows = row(S.krow, f, kQD * 2ull); ca.tail = sl.tail_in.view(uint64_t(f) * 4 * kQD * 2, 4ull * kQD * 2);
+        ca.w_norm = F.wnorm.view(); ca.inv_freq = F.invf.view(); ca.pool = sl.keys[f].view(); ca.pos0 = pos; ca.rows = 1;
+        ca.k_stride = kQD;
+        TRY_ST(k.qsa_compress(s, ca));
+        TRY_ST(rope(row(S.q, f, kHq * kHd * 2ull), kHq, kHd));
+        TRY_ST(rope(row(S.kn, f, kHk * kHd * 2ull), kHk, kHd));
+        TRY_ST(rope(row(S.qi, f, kIH * kQD * 2ull), kIH, kQD));
+        QsaTailCommitArgs ta{};
+        ta.k_rows = row(S.krow, f, kQD * 2ull);
+        ta.tail = (sep_tail ? sl.tail_out : sl.tail_in).view(uint64_t(f) * 4 * kQD * 2, 4ull * kQD * 2);
+        ta.pos0 = pos; ta.accepted = 1; ta.k_stride = kQD;
+        TRY_ST(k.qsa_tail_commit(s, ta));
+        KvAppendArgs ka{};
+        ka.k = row(S.kn, f, kHk * kHd * 2ull); ka.v = row(S.v, f, kHk * kHd * 2ull); ka.page_table = sl.pt.view();
+        ka.k_pool = S.kpool.view(); ka.v_pool = S.vpool.view(); ka.rows = 1; ka.pos0 = pos; ka.hk = kHk; ka.head_dim = kHd;
+        ka.page_tokens = kPT;
+        TRY_ST(k.kv_append(s, ka));
+        const BufferView selv = row(S.sel, 0, F.budget * 4ull);
+        const BufferView selc = S.selc.view(uint64_t(b) * 4, 4);
+        if (sparse) {
+            QsaScoreArgs sa{};
+            sa.q = row(S.qi, f, kIH * kQD * 2ull); sa.pool = sl.keys[f].view(); sa.scores = row(S.scores, 0, F.gcap * 4ull);
+            sa.rows = 1; sa.pos0 = pos; sa.n_heads = kIH; sa.q_row_stride = kIH * kQD; sa.q_head_stride = kQD;
+            sa.score_stride = F.gcap;
+            TRY_ST(k.qsa_score(s, sa));
+            QsaTopkArgs pa{};
+            pa.scores = row(S.scores, 0, F.gcap * 4ull); pa.sel = selv; pa.sel_count = selc; pa.rows = 1; pa.pos0 = pos;
+            pa.budget_groups = F.budget; pa.score_stride = F.gcap; pa.sel_stride = F.budget;
+            TRY_ST(k.qsa_topk(s, pa));
+        }
+        AttnArgs aa{};
+        aa.q = row(S.q, f, kHq * kHd * 2ull); aa.gate = row(S.gate, f, kHq * kHd * 2ull); aa.k_pool = S.kpool.view();
+        aa.v_pool = S.vpool.view(); aa.page_table = sl.pt.view(); aa.sel = selv; aa.sel_count = selc;
+        aa.out = row(S.aout, f, kHq * kHd * 2ull); aa.rows = 1; aa.pos0 = pos; aa.heads = kHq; aa.hk = kHk;
+        aa.head_dim = kHd; aa.page_tokens = kPT; aa.q_row_stride = kHq * kHd; aa.q_head_stride = kHd;
+        aa.g_row_stride = kHq * kHd; aa.g_head_stride = kHd; aa.o_row_stride = kHq * kHd; aa.o_head_stride = kHd;
+        aa.sparse = sparse; aa.sel_stride = F.budget;
+        TRY_ST(k.attn_decode(s, aa));
+    }
+    return Status::Ok();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Batched step: ONE sequence of launches for all slots of the bucket (captured into a CUDA Graph by the runner)
+// ---------------------------------------------------------------------------------------------------------------------
+Status record_batch(Fix& F, Side& S, const Qw4BatchCtrl* dc, uint32_t bk) {
+    CudaStream& s    = *F.stream;
+    auto        full = [&](const Buf& buf, uint32_t layer, uint64_t rb) {
+        return buf.view(uint64_t(layer) * kSlots * rb, uint64_t(kSlots) * rb);
+    };
+    if (F.dense) {
+        TRY_ST(dense_leg(F, F.dids.view(0, uint64_t(bk) * 4), F.dx.view(0, uint64_t(bk) * kDW * 2),
+                         F.dn.view(0, uint64_t(bk) * kDW * 2), S.mixed.view(0, uint64_t(bk) * kGdnC * 2), bk));
+    }
+    {
+        BatchPleConvArgs a{};
+        a.gn = full(S.gn, 0, kCp * 2ull); a.w = F.wple.view(); a.g = full(S.gv, 0, kCp * 2ull);
+        a.x = full(S.hx, 0, kCp * 2ull); a.ple_out = full(S.pleo, 0, kCp * 2ull); a.batch_bucket = bk; a.channels = kCp;
+        a.write_ple = true;
+        TRY_ST(qw4_batch_ple_conv(s, dc, a));
+    }
+    for (uint32_t l = 0; l < kLg; ++l) {
+        BatchGdnConvArgs c{};
+        c.mixed = full(S.mixed, l, kGdnC * 2ull); c.w = F.wconv.view(); c.y = full(S.convy, l, kGdnC * 2ull);
+        c.batch_bucket = bk; c.gdn_layer_idx = l; c.channels = kGdnC;
+        TRY_ST(qw4_batch_gdn_conv(s, dc, c));
+        BatchGdnRecurrentArgs r{};
+        r.qkv = full(S.qkv, l, kGdnC * 2ull); r.beta = full(S.beta, l, kGdnHv * 4ull); r.g = full(S.gg, l, kGdnHv * 4ull);
+        r.out = full(S.gout, l, kGdnHv * 128ull * 2); r.batch_bucket = bk; r.gdn_layer_idx = l; r.hv = kGdnHv;
+        r.hk = kGdnHk; r.write_out = true;
+        TRY_ST(qw4_batch_gdn_recurrent(s, dc, r));
+    }
+    auto rope = [&](const BufferView& x, uint32_t heads, uint32_t hd) {
+        BatchRopeArgs a{};
+        a.x = x; a.inv_freq = F.invf.view(); a.y = x; a.batch_bucket = bk; a.heads = heads; a.head_dim = hd;
+        return qw4_batch_rope64(s, dc, a);
+    };
+    for (uint32_t f = 0; f < F.Lf; ++f) {
+        BatchQsaCompressArgs ca{};
+        ca.k_rows = full(S.krow, f, kQD * 2ull); ca.w_norm = F.wnorm.view(); ca.inv_freq = F.invf.view();
+        ca.batch_bucket = bk; ca.full_layer_idx = f; ca.k_stride = kQD;
+        TRY_ST(qw4_batch_qsa_compress(s, dc, ca));
+        TRY_ST(rope(full(S.q, f, kHq * kHd * 2ull), kHq, kHd));
+        TRY_ST(rope(full(S.kn, f, kHk * kHd * 2ull), kHk, kHd));
+        TRY_ST(rope(full(S.qi, f, kIH * kQD * 2ull), kIH, kQD));
+        BatchQsaTailCommitArgs ta{};
+        ta.k_rows = full(S.krow, f, kQD * 2ull); ta.batch_bucket = bk; ta.full_layer_idx = f; ta.k_stride = kQD;
+        TRY_ST(qw4_batch_qsa_tail_commit(s, dc, ta));
+        BatchKvAppendArgs ka{};
+        ka.k = full(S.kn, f, kHk * kHd * 2ull); ka.v = full(S.v, f, kHk * kHd * 2ull); ka.k_pool = S.kpool.view();
+        ka.v_pool = S.vpool.view(); ka.batch_bucket = bk; ka.hk = kHk; ka.head_dim = kHd; ka.page_tokens = kPT;
+        TRY_ST(qw4_batch_kv_append(s, dc, ka));
+        BatchQsaScoreArgs sa{};
+        sa.q = full(S.qi, f, kIH * kQD * 2ull); sa.scores = S.scores.view(); sa.batch_bucket = bk; sa.full_layer_idx = f;
+        sa.n_heads = kIH; sa.q_row_stride = kIH * kQD; sa.q_head_stride = kQD; sa.score_stride = F.gcap;
+        TRY_ST(qw4_batch_qsa_score(s, dc, sa));
+        BatchQsaTopkArgs pa{};
+        pa.scores = S.scores.view(); pa.sel = S.sel.view(); pa.sel_count = S.selc.view(); pa.batch_bucket = bk;
+        pa.budget_groups = F.budget; pa.score_stride = F.gcap; pa.sel_stride = F.budget;
+        TRY_ST(qw4_batch_qsa_topk(s, dc, pa));
+        BatchAttnDecodeArgs aa{};
+        aa.q = full(S.q, f, kHq * kHd * 2ull); aa.gate = full(S.gate, f, kHq * kHd * 2ull); aa.k_pool = S.kpool.view();
+        aa.v_pool = S.vpool.view(); aa.sel = S.sel.view(); aa.sel_count = S.selc.view();
+        aa.out = full(S.aout, f, kHq * kHd * 2ull); aa.batch_bucket = bk; aa.heads = kHq; aa.hk = kHk; aa.head_dim = kHd;
+        aa.page_tokens = kPT; aa.q_row_stride = kHq * kHd; aa.q_head_stride = kHd; aa.g_row_stride = kHq * kHd;
+        aa.g_head_stride = kHd; aa.o_row_stride = kHq * kHd; aa.o_head_stride = kHd; aa.sel_stride = F.budget;
+        TRY_ST(qw4_batch_attn_decode(s, dc, aa));
+    }
+    return Status::Ok();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// One trial
+// ---------------------------------------------------------------------------------------------------------------------
+struct Trial {
+    uint32_t                      B = 1;
+    std::array<uint32_t, kSlots> pos{};
+    bool                          sep_tail     = false;
+    bool                          use_fallback = false; // pass a sequential-eager rollback function to run_step
+};
+
+struct Result {
+    bool        ran         = true;
+    bool        active_ok   = true;
+    bool        inactive_ok = true;
+    bool        guards_ok   = true;
+    std::string err;
+    std::string first;
+    bool        ok() const { return ran && active_ok && inactive_ok && guards_ok; }
+};
+
+void note(Result* r, bool equal, bool active, const std::string& what) {
+    if (equal) return;
+    if (active) r->active_ok = false; else r->inactive_ok = false;
+    if (r->first.empty()) r->first = what;
+}
+
+Qw4BatchCtrl make_ctrl(Fix& F, const Trial& t) {
+    Qw4BatchCtrl c{};
+    c.active_count    = t.B;
+    c.num_full_layers = F.Lf;
+    c.step_idx        = ++F.step;
+    for (uint32_t b = 0; b < kSlots; ++b) {
+        if (b >= t.B) { // inactive: poisoned position, null pointers (any dereference would fault)
+            c.pos[b]    = 0xFFFFFFFFu;
+            c.sparse[b] = 1u;
+            continue;
+        }
+        Slot& sl         = F.G.slot[b];
+        c.pos[b]         = t.pos[b];
+        c.sparse[b]      = qw4_batch_slot_is_sparse(t.pos[b], F.budget) ? 1u : 0u;
+        c.page_table[b]  = sl.pt.dev<const int32_t>();
+        c.gdn_state[b]   = sl.gdn_state.dev<float>();
+        c.gdn_conv_in[b] = sl.conv_in.dev<const uint16_t>();
+        c.gdn_conv_out[b] = sl.conv_out.dev<uint16_t>();
+        c.ple_ring_in[b]  = sl.ple_in.dev<const uint16_t>();
+        c.ple_ring_out[b] = sl.ple_out.dev<uint16_t>();
+        c.qsa_tail_in[b]  = sl.tail_in.dev<const uint16_t>();
+        c.qsa_tail_out[b] = t.sep_tail ? sl.tail_out.dev<uint16_t>() : sl.tail_in.dev<uint16_t>();
+        for (uint32_t f = 0; f < F.Lf; ++f) c.qsa_keys[b][f] = sl.keys[f].dev<uint16_t>();
+    }
+    return c;
+}
+
+void randomize_and_mirror(Fix& F, Rng& rng) {
+    auto init = [&](Buf& b, Kind kind, float scale) {
+        switch (kind) {
+            case Kind::Bf16:     fill_bf16(b.as<uint16_t>(), static_cast<size_t>(b.bytes / 2), rng, scale); break;
+            case Kind::F32Beta:  fill_f32(b.as<float>(), static_cast<size_t>(b.bytes / 4), rng, 0.05f, 0.95f); break;
+            case Kind::F32G:     fill_f32(b.as<float>(), static_cast<size_t>(b.bytes / 4), rng, -2.0f, -0.01f); break;
+            case Kind::F32State: fill_f32(b.as<float>(), static_cast<size_t>(b.bytes / 4), rng, -scale, scale); break;
+            case Kind::Out:      std::memset(b.host(), 0x5A, static_cast<size_t>(b.bytes)); break;
+            case Kind::Fixed:    break;
+        }
+    };
+    for (const RowDesc& d : F.descs) init(F.E.*(d.buf), d.kind, d.scale);
+    for (Slot& sl : F.E.slot) {
+        for (const SlotDesc& sd : slot_descs()) init(sl.*(sd.buf), sd.kind, sd.scale);
+    }
+    for (const RowDesc& d : F.descs) std::memcpy((F.G.*(d.buf)).host(), (F.E.*(d.buf)).host(), static_cast<size_t>((F.E.*(d.buf)).bytes));
+    for (uint32_t b = 0; b < kSlots; ++b) {
+        for (const SlotDesc& sd : slot_descs()) {
+            std::memcpy((F.G.slot[b].*(sd.buf)).host(), (F.E.slot[b].*(sd.buf)).host(),
+                        static_cast<size_t>((F.E.slot[b].*(sd.buf)).bytes));
+        }
+    }
+}
+
+Result run_trial(Fix& F, Rng& rng, const Trial& t) {
+    Result res;
+    CudaStream& s = *F.stream;
+    Status      st = s.synchronize();
+    if (!st.ok()) { res.ran = false; res.err = "pre-sync: " + st.message; return res; }
+
+    randomize_and_mirror(F, rng);
+    // dense-leg token ids (padded rows = 0), identical for both sides
+    int32_t ids[kSlots];
+    for (uint32_t b = 0; b < kSlots; ++b) ids[b] = (b < t.B) ? static_cast<int32_t>(rng.below(kVocab)) : 0;
+    std::memcpy(F.eids.host(), ids, sizeof(ids));
+    std::memcpy(F.dids.host(), ids, sizeof(ids));
+    // page tables + restore of the private write pages / compress rows from the masters
+    const size_t page_elems = static_cast<size_t>(kPT) * kHk * kHd;
+    std::vector<int32_t> pt(F.pages);
+    for (uint32_t b = 0; b < kSlots; ++b) {
+        const uint32_t pos = (b < t.B) ? t.pos[b] : 0u;
+        for (uint32_t p = 0; p < F.pages; ++p) pt[p] = static_cast<int32_t>(hist_page(b, p));
+        pt[pos / kPT] = static_cast<int32_t>(kHist + b);
+        std::memcpy(F.E.slot[b].pt.host(), pt.data(), pt.size() * 4);
+        std::memcpy(F.G.slot[b].pt.host(), pt.data(), pt.size() * 4);
+        int32_t* pp = F.posE.as<int32_t>() + b * 4;
+        pp[0] = pp[1] = pp[2] = static_cast<int32_t>(pos);
+    }
+    for (Side* S : {&F.E, &F.G}) {
+        std::memcpy(S->kpool.as<uint16_t>() + page_elems * kHist, F.m_wk.data(), F.m_wk.size() * 2);
+        std::memcpy(S->vpool.as<uint16_t>() + page_elems * kHist, F.m_wv.data(), F.m_wv.size() * 2);
+    }
+    for (uint32_t b = 0; b < t.B; ++b) {
+        if ((t.pos[b] % 4u) != 3u) continue;
+        const uint32_t g = t.pos[b] / 4u;
+        for (uint32_t f = 0; f < F.Lf; ++f) {
+            const uint16_t salt = static_cast<uint16_t>(((b * 16u + f + 1u) * 37u) & 0x7Fu);
+            for (Side* S : {&F.E, &F.G}) {
+                uint16_t* dst = S->slot[b].keys[f].as<uint16_t>() + static_cast<size_t>(g) * kQD;
+                for (uint32_t d = 0; d < kQD; ++d) dst[d] = static_cast<uint16_t>(F.key_tpl[static_cast<size_t>(g) * kQD + d] ^ salt);
+            }
+        }
+    }
+
+    // E: B sequential single-sequence eager runs.
+    for (uint32_t b = 0; b < t.B && st.ok(); ++b) st = eager_seq(F, F.E, b, t.pos[b], t.sep_tail);
+    if (st.ok()) st = s.synchronize();
+    if (!st.ok()) { res.ran = false; res.err = "eager: " + st.message; return res; }
+
+    // G: batched step through the runner (graph path, or the env rollback).
+    const Qw4BatchCtrl ctrl = make_ctrl(F, t);
+    const uint32_t     bk   = Qwen4BatchDecodeRunner::bucket_of(t.B);
+    const GraphKey     key  = Qwen4BatchDecodeRunner::make_key(t.B, 0, F.key_flags);
+    std::function<Status()> rollback;
+    if (t.use_fallback) {
+        rollback = [&]() {
+            for (uint32_t b = 0; b < t.B; ++b) TRY_ST(eager_seq(F, F.G, b, t.pos[b], t.sep_tail));
+            return Status::Ok();
+        };
+    }
+    st = F.runner.run_step(s, key, ctrl, [&F, bk]() { return record_batch(F, F.G, F.runner.device_ctrl(), bk); }, rollback);
+    if (st.ok()) st = s.synchronize();
+    if (!st.ok()) { res.ran = false; res.err = "batched: " + st.message; return res; }
+
+    // Dense-leg padded rows [B, bucket) of the layer-0 gemv output are written by the rows = bucket graph only.
+    if (F.dense) {
+        const size_t rb = static_cast<size_t>(kGdnC) * 2;
+        std::memcpy(F.G.mixed.host() + t.B * rb, F.E.mixed.host() + t.B * rb, (kSlots - t.B) * rb);
+    }
+
+    // Compare everything (active rows / slots vs inactive rows / slots are classified separately).
+    for (const RowDesc& d : F.descs) {
+        const Buf& eb = F.E.*(d.buf);
+        const Buf& gb = F.G.*(d.buf);
+        for (uint32_t l = 0; l < d.layers; ++l) {
+            for (uint32_t r = 0; r < kSlots; ++r) {
+                const size_t off = static_cast<size_t>((static_cast<uint64_t>(l) * kSlots + r) * d.row_bytes);
+                note(&res, std::memcmp(eb.host() + off, gb.host() + off, static_cast<size_t>(d.row_bytes)) == 0, r < t.B,
+                     std::string(d.name) + " layer " + std::to_string(l) + " row " + std::to_string(r));
+            }
+        }
+    }
+    for (uint32_t b = 0; b < kSlots; ++b) {
+        for (const SlotDesc& sd : slot_descs()) {
+            const Buf& eb = F.E.slot[b].*(sd.buf);
+            const Buf& gb = F.G.slot[b].*(sd.buf);
+            note(&res, std::memcmp(eb.host(), gb.host(), static_cast<size_t>(eb.bytes)) == 0, b < t.B,
+                 std::string(sd.name) + " slot " + std::to_string(b));
+        }
+        for (uint32_t f = 0; f < F.Lf; ++f) {
+            const Buf& eb = F.E.slot[b].keys[f];
+            const Buf& gb = F.G.slot[b].keys[f];
+            note(&res, std::memcmp(eb.host(), gb.host(), static_cast<size_t>(eb.bytes)) == 0, b < t.B,
+                 "qsa_keys slot " + std::to_string(b) + " layer " + std::to_string(f));
+        }
+    }
+    const size_t page_bytes = page_elems * 2;
+    note(&res, std::memcmp(F.E.kpool.host(), F.G.kpool.host(), page_bytes * kHist) == 0, false, "k_pool history pages");
+    note(&res, std::memcmp(F.E.vpool.host(), F.G.vpool.host(), page_bytes * kHist) == 0, false, "v_pool history pages");
+    for (uint32_t b = 0; b < kSlots; ++b) {
+        const size_t off = page_bytes * (kHist + b);
+        note(&res, std::memcmp(F.E.kpool.host() + off, F.G.kpool.host() + off, page_bytes) == 0, b < t.B,
+             "k_pool write page " + std::to_string(b));
+        note(&res, std::memcmp(F.E.vpool.host() + off, F.G.vpool.host() + off, page_bytes) == 0, b < t.B,
+             "v_pool write page " + std::to_string(b));
+    }
+    res.guards_ok = F.side_guards_ok(F.E) && F.side_guards_ok(F.G);
+    return res;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 1. Layout + helpers
+// ---------------------------------------------------------------------------------------------------------------------
+void test_static_and_helpers() {
+    std::printf("\n[Qw4BatchCtrl layout + helpers]\n");
+    check(sizeof(Qw4BatchCtrl) == 3392 && alignof(Qw4BatchCtrl) == 64 && (sizeof(Qw4BatchCtrl) % 64) == 0,
+          "Qw4BatchCtrl is 3392 B (53 cache lines), 64 B aligned");
+    check(offsetof(Qw4BatchCtrl, pos) == 16 && offsetof(Qw4BatchCtrl, sparse) == 80 &&
+              offsetof(Qw4BatchCtrl, page_table) == 272 && offsetof(Qw4BatchCtrl, qsa_keys) == 1296,
+          "Qw4BatchCtrl key field offsets");
+    check(kMaxBatchDecode == 16 && kMaxBatchFullLayers == 16 && kBatchDecodeStepKind == 3, "constants");
+    bool ok = batch_bucket_of(0) == 1 && batch_bucket_of(1) == 1 && batch_bucket_of(2) == 2 && batch_bucket_of(3) == 4 &&
+              batch_bucket_of(4) == 4 && batch_bucket_of(16) == 16 && batch_bucket_of(17) == 0;
+    for (uint32_t b = 5; b <= 8; ++b) ok = ok && batch_bucket_of(b) == 8;
+    for (uint32_t b = 9; b <= 16; ++b) ok = ok && batch_bucket_of(b) == 16;
+    check(ok, "batch_bucket_of(0..17) == {1,1,2,4,4,8x4,16x8,0}");
+    bool rok = Qwen4BatchDecodeRunner::bucket_of(0) == 0 && Qwen4BatchDecodeRunner::bucket_of(17) == 0 &&
+               Qwen4BatchDecodeRunner::bucket_of(1) == 1 && Qwen4BatchDecodeRunner::bucket_of(16) == 16;
+    for (uint32_t b = 1; b <= 16; ++b) rok = rok && Qwen4BatchDecodeRunner::bucket_of(b) == batch_bucket_of(b);
+    check(rok, "Qwen4BatchDecodeRunner::bucket_of: 0 for 0 / >16, else batch_bucket_of");
+    const GraphKey k5 = Qwen4BatchDecodeRunner::make_key(5, 2, 9);
+    check(k5.step_kind == 3 && k5.rows == 1 && k5.batch_bucket == 8 && k5.spec_mode == 2 && k5.flags == 9,
+          "make_key(5): step_kind 3, rows 1, bucket 8");
+    bool sp = true;
+    for (uint32_t budget : {8u, 512u, 2048u}) {
+        for (uint32_t pos = 0; pos < 9000; ++pos) sp = sp && (qw4_batch_slot_is_sparse(pos, budget) == qw4_step_is_sparse(pos, 1, budget));
+    }
+    check(sp, "qw4_batch_slot_is_sparse == qw4_step_is_sparse(pos, 1, budget)");
+    check(!qw4_batch_slot_is_sparse(2050) && qw4_batch_slot_is_sparse(2051) && !qw4_batch_slot_is_sparse(8194, 2048) &&
+              qw4_batch_slot_is_sparse(8195, 2048),
+          "sparse boundaries: 512 groups -> pos 2051, 2048 groups -> pos 8195");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 2. Runner lifecycle + staging ring
+// ---------------------------------------------------------------------------------------------------------------------
+void test_runner_lifecycle(CudaDevice& dev) {
+    std::printf("\n[runner lifecycle]\n");
+    unsetenv("STATOR_NO_V03_BATCH_DECODE");
+    unsetenv("STATOR_NO_V02_GRAPHS");
+    std::unique_ptr<CudaStream> stream;
+    check_ok(CudaStream::create(dev, &stream), "CudaStream::create");
+    Qwen4BatchDecodeRunner runner;
+    Qw4BatchCtrl           c{};
+    c.active_count = 1;
+    check(!runner.update_ctrl_async(*stream, c).ok(), "update_ctrl_async before init is rejected");
+    check_ok(runner.init(dev), "runner.init");
+    check(runner.device_ctrl() != nullptr && (reinterpret_cast<uintptr_t>(runner.device_ctrl()) % 64) == 0 && runner.ctrl_view().valid(),
+          "device ctrl block is valid and 64 B aligned");
+    c.active_count = 0;
+    check(!runner.update_ctrl_async(*stream, c).ok(), "active_count 0 is rejected");
+    c.active_count = 17;
+    check(!runner.update_ctrl_async(*stream, c).ok(), "active_count 17 is rejected");
+    c.active_count    = 4;
+    c.num_full_layers = 17;
+    check(!runner.update_ctrl_async(*stream, c).ok(), "num_full_layers 17 is rejected");
+    c.num_full_layers = 10;
+
+    const std::function<Status()> noop = []() { return Status::Ok(); };
+    check(!runner.run_step(*stream, Qwen4BatchDecodeRunner::make_key(4), c, std::function<Status()>{}).ok(), "empty record function is rejected");
+    check(!runner.run_step(*stream, GraphKey{0, 1, 4, 0, 0}, c, noop).ok(), "key.step_kind != 3 is rejected");
+    check(!runner.run_step(*stream, GraphKey{3, 2, 4, 0, 0}, c, noop).ok(), "key.rows != 1 is rejected");
+    check(!runner.run_step(*stream, GraphKey{3, 1, 3, 0, 0}, c, noop).ok(), "key.batch_bucket 3 is rejected");
+    c.active_count = 5;
+    check(!runner.run_step(*stream, Qwen4BatchDecodeRunner::make_key(4), c, noop).ok(), "active_count 5 > bucket 4 is rejected");
+    check(runner.graph_captures() == 0 && runner.graph_replays() == 0 && runner.eager_steps() == 0, "rejected steps count nothing");
+
+    // H2D readback.
+    Qw4BatchCtrl probe{};
+    probe.active_count = 7; probe.step_idx = 77; probe.num_full_layers = 10;
+    for (uint32_t b = 0; b < kSlots; ++b) { probe.pos[b] = 131071u - b; probe.sparse[b] = b & 1u; probe.ple_ctx0[b] = int32_t(b) - 3; }
+    probe.page_table[3] = reinterpret_cast<const int32_t*>(uintptr_t(0x1000));
+    probe.qsa_keys[15][15] = reinterpret_cast<uint16_t*>(uintptr_t(0x2000));
+    check_ok(runner.update_ctrl_async(*stream, probe), "update_ctrl_async");
+    Qw4BatchCtrl back{};
+    check_ok(stream->copy_d2h_async(&back, runner.ctrl_view(), sizeof(Qw4BatchCtrl)), "copy ctrl back");
+    check_ok(stream->synchronize(), "sync");
+    check(std::memcmp(&back, &probe, sizeof(Qw4BatchCtrl)) == 0, "device ctrl == host ctrl (bitwise)");
+
+    // 8-slot staging ring: 72 back-to-back updates, NO host sync, each snapshotted on the stream right after its H2D.
+    // Snapshots are device -> managed D2D copies, so the host never blocks inside the loop.
+    constexpr uint32_t kN = 72;
+    constexpr uint64_t kSz = sizeof(Qw4BatchCtrl);
+    Buf                snap = alloc(dev, kN * kSz);
+    bool               enq_ok = true;
+    for (uint32_t i = 0; i < kN; ++i) {
+        Qw4BatchCtrl x{};
+        x.active_count = 1 + (i % 16);
+        x.step_idx     = i;
+        x.pos[0]       = 100000u + i;
+        enq_ok         = enq_ok && runner.update_ctrl_async(*stream, x).ok();
+        enq_ok         = enq_ok && stream->copy_d2d_async(snap.view(i * kSz, kSz), runner.ctrl_view(), kSz).ok();
+    }
+    check(enq_ok, "72 unsynchronised ctrl updates enqueued");
+    check_ok(stream->synchronize(), "sync");
+    const Qw4BatchCtrl* snaps = snap.as<Qw4BatchCtrl>();
+    bool                ring_ok = true;
+    for (uint32_t i = 0; i < kN; ++i) ring_ok = ring_ok && snaps[i].step_idx == i && snaps[i].pos[0] == 100000u + i && snaps[i].active_count == 1 + (i % 16);
+    check(ring_ok, "staging ring (8 slots) is event-fenced: no slot clobbered before its H2D ran");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 3. Env rollback (re-read on every call, never cached)
+// ---------------------------------------------------------------------------------------------------------------------
+void test_env_rollback(CudaDevice& dev) {
+    std::printf("\n[STATOR_NO_V03_BATCH_DECODE rollback]\n");
+    unsetenv("STATOR_NO_V03_BATCH_DECODE");
+    unsetenv("STATOR_NO_V02_GRAPHS");
+    std::unique_ptr<CudaStream> stream;
+    check_ok(CudaStream::create(dev, &stream), "CudaStream::create");
+    Qwen4BatchDecodeRunner runner;
+    check_ok(runner.init(dev), "runner.init");
+    Buf scratch = alloc(dev, 256);
+
+    check(Qwen4BatchDecodeRunner::batch_decode_enabled() && Qwen4BatchDecodeRunner::graphs_enabled(), "env unset => enabled");
+    setenv("STATOR_NO_V03_BATCH_DECODE", "0", 1);
+    check(Qwen4BatchDecodeRunner::batch_decode_enabled(), "=0 => enabled");
+    setenv("STATOR_NO_V03_BATCH_DECODE", "", 1);
+    check(Qwen4BatchDecodeRunner::batch_decode_enabled(), "='' => enabled");
+    setenv("STATOR_NO_V03_BATCH_DECODE", "1", 1);
+    check(!Qwen4BatchDecodeRunner::batch_decode_enabled() && !Qwen4BatchDecodeRunner::graphs_enabled(), "=1 => disabled (not cached)");
+    setenv("STATOR_NO_V03_BATCH_DECODE", "yes", 1);
+    check(!Qwen4BatchDecodeRunner::batch_decode_enabled(), "=yes => disabled");
+    unsetenv("STATOR_NO_V03_BATCH_DECODE");
+    check(Qwen4BatchDecodeRunner::batch_decode_enabled(), "unset again => enabled (re-read per call)");
+    setenv("STATOR_NO_V02_GRAPHS", "1", 1);
+    check(Qwen4BatchDecodeRunner::batch_decode_enabled() && !Qwen4BatchDecodeRunner::graphs_enabled(), "V02_GRAPHS=1 => graphs off, batch decode still on");
+    unsetenv("STATOR_NO_V02_GRAPHS");
+
+    Qw4BatchCtrl c{};
+    c.active_count    = 3;
+    c.num_full_layers = 2;
+    const GraphKey key = Qwen4BatchDecodeRunner::make_key(3, 0, 7);
+    int            rec = 0, fb = 0;
+    const std::function<Status()> record = [&]() { ++rec; return stream->memset_async(scratch.view(0, 16), 0, 16); };
+    const std::function<Status()> fallback = [&]() { ++fb; return Status::Ok(); };
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        c.pos[0] = i;
+        check_ok(runner.run_step(*stream, key, c, record, fallback), "run_step (enabled)");
+    }
+    check(runner.graph_captures() == 1 && runner.graph_replays() == 2 && runner.eager_steps() == 0 && rec == 1 && fb == 0,
+          "enabled: 1 capture + 2 replays, fallback unused");
+
+    setenv("STATOR_NO_V03_BATCH_DECODE", "1", 1);
+    for (uint32_t i = 0; i < 4; ++i) check_ok(runner.run_step(*stream, key, c, record, fallback), "run_step (rollback + fallback)");
+    check(fb == 4 && rec == 1 && runner.eager_steps() == 4 && runner.rollback_steps() == 4 && runner.graph_captures() == 1 &&
+              runner.graph_replays() == 2,
+          "rollback: fallback runs, no replay, no new capture");
+    for (uint32_t i = 0; i < 2; ++i) check_ok(runner.run_step(*stream, key, c, record), "run_step (rollback, no fallback)");
+    check(rec == 3 && runner.eager_steps() == 6 && runner.rollback_steps() == 6 && runner.graph_captures() == 1,
+          "rollback without fallback: record fn runs eagerly");
+    // Rollback also applies to a bucket that was never captured.
+    Qw4BatchCtrl c9{};
+    c9.active_count = 9;
+    check_ok(runner.run_step(*stream, Qwen4BatchDecodeRunner::make_key(9), c9, record, fallback), "rollback on an uncaptured bucket");
+    check(runner.graph_captures() == 1 && runner.rollback_steps() == 7, "no capture while rolled back");
+    unsetenv("STATOR_NO_V03_BATCH_DECODE");
+
+    for (uint32_t i = 0; i < 3; ++i) check_ok(runner.run_step(*stream, key, c, record, fallback), "run_step (resumed)");
+    check(runner.graph_captures() == 1 && runner.graph_replays() == 5 && fb == 5, "resumed: cached graph replays, 0 recapture");
+
+    setenv("STATOR_NO_V02_GRAPHS", "1", 1);
+    check_ok(runner.run_step(*stream, key, c, record, fallback), "run_step (V02 graphs off)");
+    unsetenv("STATOR_NO_V02_GRAPHS");
+    check(runner.eager_steps() == 8 && runner.rollback_steps() == 7 && runner.graph_replays() == 5 && rec == 4 && fb == 5,
+          "V02_GRAPHS=1: eager record fn (not a rollback), no replay");
+    check_ok(stream->synchronize(), "sync");
+    runner.invalidate(*stream);
+    check_ok(runner.run_step(*stream, key, c, record, fallback), "run_step after invalidate (recaptures)");
+    check(runner.graph_captures() == 2, "invalidate drops the cached graph");
+    check_ok(stream->synchronize(), "sync");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 3b. Shared-weight hc_read + moe_layer over rows = batch_bucket (including B = 16 -> two 8-row slices) == B eager R=1
+// ---------------------------------------------------------------------------------------------------------------------
+void test_shared_hc_and_moe(CudaDevice& dev) {
+    std::printf("\n[shared-weight hc_read + moe_layer over rows = batch_bucket]\n");
+    std::unique_ptr<CudaStream> sp;
+    check_ok(CudaStream::create(dev, &sp), "CudaStream::create");
+    CudaStream&  s = *sp;
+    Qwen4Kernels k;
+    check_ok(k.init(dev), "k.init");
+
+    constexpr uint32_t D = 128, E = 16, K = 4, I = 128, Is = 128, HC = 4, Rank = 32, W = HC * D, Rmax = 16;
+    Rng                rng(0x90E1234ULL);
+
+    // Weights
+    Buf w_norm   = alloc(dev, W * 2);
+    Buf w_down   = alloc(dev, Rank * W * 2);
+    Buf w_up     = alloc(dev, W * Rank * 2);
+    Buf w_inj    = alloc(dev, HC * W * 2);
+    Buf w_router = alloc(dev, E * D * 2);
+    Buf w_gate   = alloc(dev, E * I * D);
+    Buf s_gate   = alloc(dev, E * (I / 128) * (D / 128) * 4);
+    Buf w_eup    = alloc(dev, E * I * D);
+    Buf s_eup    = alloc(dev, E * (I / 128) * (D / 128) * 4);
+    Buf w_edown  = alloc(dev, E * D * I);
+    Buf s_edown  = alloc(dev, E * (D / 128) * (I / 128) * 4);
+    Buf w_shg    = alloc(dev, Is * D * 2);
+    Buf w_shu    = alloc(dev, Is * D * 2);
+    Buf w_shd    = alloc(dev, D * Is * 2);
+    Buf w_shgs   = alloc(dev, D * 2);
+
+    fill_bf16(w_norm.as<uint16_t>(), W, rng, 0.3f);
+    fill_bf16(w_down.as<uint16_t>(), Rank * W, rng, 0.2f);
+    fill_bf16(w_up.as<uint16_t>(), W * Rank, rng, 0.2f);
+    fill_bf16(w_inj.as<uint16_t>(), HC * W, rng, 0.2f);
+    fill_bf16(w_router.as<uint16_t>(), E * D, rng, 0.5f);
+    for (Buf* wb : {&w_gate, &w_eup, &w_edown}) {
+        uint8_t* p = wb->host();
+        for (size_t i = 0; i < wb->bytes; ++i) {
+            const uint8_t code = static_cast<uint8_t>(rng.below(256));
+            p[i]               = ((code & 0x7Fu) == 0x7Fu) ? 0x38u : code; // avoid E4M3 NaN (0x7F / 0xFF)
+        }
+    }
+    for (Buf* sb : {&s_gate, &s_eup, &s_edown}) fill_f32(sb->as<float>(), sb->bytes / 4, rng, 0.01f, 0.05f);
+    fill_bf16(w_shg.as<uint16_t>(), Is * D, rng, 0.2f);
+    fill_bf16(w_shu.as<uint16_t>(), Is * D, rng, 0.2f);
+    fill_bf16(w_shd.as<uint16_t>(), D * Is, rng, 0.2f);
+    fill_bf16(w_shgs.as<uint16_t>(), D, rng, 0.2f);
+
+    MoeExpertWeights ew{};
+    ew.w_gate = w_gate.view(); ew.s_gate = s_gate.view();
+    ew.w_up = w_eup.view(); ew.s_up = s_eup.view();
+    ew.w_down = w_edown.view(); ew.s_down = s_edown.view();
+    ew.n_experts = E; ew.d_model = D; ew.d_ff = I;
+
+    // Activations & scratch (two sides: E_hc vs B_hc)
+    Buf x_e = alloc(dev, Rmax * W * 2), x_b = alloc(dev, Rmax * W * 2);
+    Buf normed = alloc(dev, Rmax * W * 2), hd = alloc(dev, Rmax * Rank * 2), ha = alloc(dev, Rmax * Rank * 2);
+    Buf hu = alloc(dev, Rmax * W * 2), inj_raw = alloc(dev, Rmax * HC * 2);
+    Buf xin_e = alloc(dev, Rmax * D * 2), xin_b = alloc(dev, Rmax * D * 2);
+    Buf inj_e = alloc(dev, Rmax * HC * 2), inj_b = alloc(dev, Rmax * HC * 2);
+    Buf out_e = alloc(dev, Rmax * D * 2), out_b = alloc(dev, Rmax * D * 2);
+
+    Buf logits = alloc(dev, 8 * E * 2), ids = alloc(dev, 8 * K * 4), weights = alloc(dev, 8 * K * 2);
+    Buf probs = alloc(dev, 8 * E * 4), uids = alloc(dev, 8 * K * 4), ucnt = alloc(dev, 16);
+    Buf mh = alloc(dev, 8 * K * I * 2), mye = alloc(dev, 8 * K * D * 2);
+    Buf shg = alloc(dev, 8 * Is * 2), shu = alloc(dev, 8 * Is * 2), shh = alloc(dev, 8 * Is * 2);
+    Buf sho = alloc(dev, 8 * D * 2), shgate = alloc(dev, 8 * 2);
+
+    auto run_hc = [&](const BufferView& x, const BufferView& xin, const BufferView& inj, uint32_t rows) {
+        HcReadArgs h{};
+        h.x = x; h.w_norm = w_norm.view(); h.w_down = w_down.view(); h.w_up = w_up.view(); h.w_inj = w_inj.view();
+        h.normed = normed.view(); h.d = hd.view(); h.a = ha.view(); h.u = hu.view(); h.inj_raw = inj_raw.view();
+        h.x_in = xin; h.inj = inj; h.rows = rows; h.d_model = D; h.hc_count = HC; h.rank = Rank; h.has_inj = true;
+        return k.hc_read(s, h);
+    };
+    auto run_moe = [&](const BufferView& xin, const BufferView& out, const BufferView& hcx, const BufferView& hcinj,
+                       uint32_t rows) {
+        for (uint32_t r0 = 0; r0 < rows; r0 += 8u) {
+            const uint32_t rr = std::min<uint32_t>(8u, rows - r0);
+            MoeLayerArgs m{};
+            m.x = xin.slice(uint64_t(r0) * D * 2, uint64_t(rr) * D * 2);
+            m.w_router = w_router.view(); m.experts = ew;
+            m.w_sh_gate = w_shg.view(); m.w_sh_up = w_shu.view(); m.w_sh_down = w_shd.view();
+            m.w_sh_gate_scalar = w_shgs.view(); m.shared_ff = Is;
+            m.logits = logits.view(); m.ids = ids.view(); m.weights = weights.view(); m.probs = probs.view();
+            m.union_ids = uids.view(); m.union_count = ucnt.view(); m.h = mh.view(); m.y_experts = mye.view();
+            m.sh_g = shg.view(); m.sh_u = shu.view(); m.sh_h = shh.view(); m.sh_out = sho.view(); m.sh_gate = shgate.view();
+            m.out = out.slice(uint64_t(r0) * D * 2, uint64_t(rr) * D * 2);
+            m.hc_x = hcx.slice(uint64_t(r0) * W * 2, uint64_t(rr) * W * 2);
+            m.hc_inj = hcinj.slice(uint64_t(r0) * HC * 2, uint64_t(rr) * HC * 2);
+            m.rows = rr; m.top_k = K; m.hc_fuse = true; m.hc_count = HC;
+            TRY_ST(k.moe_layer(s, m));
+        }
+        return Status::Ok();
+    };
+
+    bool all_ok = true;
+    for (uint32_t B : {1u, 3u, 5u, 8u, 11u, 16u}) {
+        const uint32_t bk = Qwen4BatchDecodeRunner::bucket_of(B);
+        fill_bf16(x_e.as<uint16_t>(), Rmax * W, rng, 0.8f);
+        std::memcpy(x_b.host(), x_e.host(), static_cast<size_t>(x_e.bytes));
+        Status st;
+        for (uint32_t b = 0; b < B && st.ok(); ++b) {
+            st = run_hc(x_e.view(uint64_t(b) * W * 2, W * 2), xin_e.view(uint64_t(b) * D * 2, D * 2),
+                        inj_e.view(uint64_t(b) * HC * 2, HC * 2), 1);
+            if (st.ok()) {
+                st = run_moe(xin_e.view(uint64_t(b) * D * 2, D * 2), out_e.view(uint64_t(b) * D * 2, D * 2),
+                             x_e.view(uint64_t(b) * W * 2, W * 2), inj_e.view(uint64_t(b) * HC * 2, HC * 2), 1);
+            }
+        }
+        if (st.ok()) st = run_hc(x_b.view(0, uint64_t(bk) * W * 2), xin_b.view(0, uint64_t(bk) * D * 2),
+                                 inj_b.view(0, uint64_t(bk) * HC * 2), bk);
+        if (st.ok()) st = run_moe(xin_b.view(0, uint64_t(bk) * D * 2), out_b.view(0, uint64_t(bk) * D * 2),
+                                  x_b.view(0, uint64_t(bk) * W * 2), inj_b.view(0, uint64_t(bk) * HC * 2), bk);
+        if (st.ok()) st = s.synchronize();
+        all_ok = all_ok && st.ok() &&
+                 std::memcmp(xin_e.host(), xin_b.host(), static_cast<size_t>(B) * D * 2) == 0 &&
+                 std::memcmp(inj_e.host(), inj_b.host(), static_cast<size_t>(B) * HC * 2) == 0 &&
+                 std::memcmp(out_e.host(), out_b.host(), static_cast<size_t>(B) * D * 2) == 0 &&
+                 std::memcmp(x_e.host(), x_b.host(), static_cast<size_t>(B) * W * 2) == 0 &&
+                 x_b.guards_ok() && out_b.guards_ok();
+    }
+    check(all_ok, "hc_read + moe_layer (hc_fuse) over rows = bucket (B in {1,3,5,8,11,16}) == B sequential R=1 runs (0-bit diff)");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 4. Kernel parity suites
+// ---------------------------------------------------------------------------------------------------------------------
+struct Suite {
+    uint32_t           trials = 0, failed = 0, mixed_trials = 0;
+    std::set<uint16_t> buckets;
+    std::string        first_fail;
+};
+
+void run_suite(Fix& F, Suite* su, Rng& rng, const std::vector<uint32_t>& P, const std::vector<uint32_t>& Bs,
+               uint32_t rotations, bool alt_fallback) {
+    for (uint32_t B : Bs) {
+        for (uint32_t rot = 0; rot < rotations; ++rot) {
+            Trial t;
+            t.B        = B;
+            t.sep_tail = (rot & 1u) != 0u;
+            uint32_t sp = 0;
+            for (uint32_t b = 0; b < B; ++b) {
+                t.pos[b] = P[(static_cast<size_t>(b) * 5 + rot * 3 + B) % P.size()];
+                if (qw4_batch_slot_is_sparse(t.pos[b], F.budget)) ++sp;
+            }
+            t.use_fallback = alt_fallback && (rot == 1);
+            const Result r = run_trial(F, rng, t);
+            ++su->trials;
+            su->buckets.insert(Qwen4BatchDecodeRunner::bucket_of(B));
+            if (sp > 0 && sp < B) ++su->mixed_trials;
+            if (!r.ok()) {
+                ++su->failed;
+                if (su->first_fail.empty()) {
+                    su->first_fail = "B=" + std::to_string(B) + " rot=" + std::to_string(rot) + " " + (r.ran ? r.first : r.err) +
+                                     (r.guards_ok ? "" : " [guard band corrupted]") + (r.inactive_ok ? "" : " [inactive slot touched]");
+                }
+            }
+        }
+    }
+}
+
+void report_suite(const char* label, const Suite& su, const Fix& F) {
+    check(su.failed == 0, std::string(label) + ": 0-bit diff vs sequential eager on " + std::to_string(su.trials) + " trials" +
+                              (su.failed == 0 ? "" : " (first failure: " + su.first_fail + ")"));
+    check(su.mixed_trials > 0, std::string(label) + ": " + std::to_string(su.mixed_trials) + " trials mix dense and sparse slots in one batch");
+    check(F.runner.graph_captures() == su.buckets.size(),
+          std::string(label) + ": graph_captures == " + std::to_string(su.buckets.size()) + " (one per bucket), got " +
+              std::to_string(F.runner.graph_captures()));
+    check(F.runner.graph_captures() + F.runner.graph_replays() + F.runner.rollback_steps() == su.trials,
+          std::string(label) + ": captures + replays (+ rollbacks) == trials (0 recapture across pos jumps / regime flips / B changes)");
+}
+
+void test_kernel_suites(CudaDevice& dev) {
+    unsetenv("STATOR_NO_V03_BATCH_DECODE");
+    unsetenv("STATOR_NO_V02_GRAPHS");
+    // (a) budget 512 (default): dense -> sparse at pos 2051; two full layers + dense leg; positions up to 8447.
+    {
+        std::printf("\n[batched kernels, budget_groups=512, 2 GDN + 2 full layers, dense leg, max_ctx=8448]\n");
+        Fix   F(dev, 2, 8448, 512, true, 0xB10C0001ULL);
+        Rng   rng(0x1234ULL);
+        Suite su;
+        const std::vector<uint32_t> P = {0,    1,    2,    3,    4,    7,    63,   64,   65,   200,  2043, 2044, 2046, 2047, 2048,
+                                         2049, 2050, 2051, 2052, 2055, 2059, 4095, 4096, 5000, 8188, 8191, 8192, 8195, 8199, 8447};
+        run_suite(F, &su, rng, P, {1, 2, 3, 4, 5, 8, 9, 13, 16}, 4, true);
+        report_suite("budget 512", su, F);
+        check(su.buckets.size() == 5, "budget 512: all five buckets {1,2,4,8,16} exercised");
+    }
+    // (b) budget 2048 (8K): dense up to pos 8194, sparse from 8195; page / landmark boundaries.
+    {
+        std::printf("\n[batched kernels, budget_groups=2048, 8188..8200 boundary, max_ctx=8448]\n");
+        Fix   F(dev, 2, 8448, 2048, false, 0xB10C0002ULL);
+        Rng   rng(0x2345ULL);
+        Suite su;
+        const std::vector<uint32_t> P = {8187, 8188, 8189, 8190, 8191, 8192, 8193, 8194, 8195, 8196, 8197, 8198,
+                                         8199, 8200, 8255, 8256, 8447, 2050, 2051, 100,  63,   64,   3,    0};
+        run_suite(F, &su, rng, P, {1, 2, 3, 5, 7, 8, 11, 16}, 3, false);
+        report_suite("budget 2048", su, F);
+    }
+    // (c) long context: positions 32K .. 131071 (Gcap = 32769 landmark groups), one full layer.
+    {
+        std::printf("\n[batched kernels, budget_groups=512, long context to 131071 (Gcap=32769)]\n");
+        Fix   F(dev, 1, 131072, 512, false, 0xB10C0003ULL);
+        Rng   rng(0x3456ULL);
+        Suite su;
+        const std::vector<uint32_t> P = {32767, 32768, 32771,  32772,  65535,  65536,  98303,  98304,  131063, 131067, 131068,
+                                         131069, 131070, 131071, 4095,  2051,   2050,   17,     3,      0,      100000, 77777};
+        run_suite(F, &su, rng, P, {1, 2, 4, 6, 8, 12, 16}, 3, false);
+        report_suite("long ctx", su, F);
+        const std::vector<uint32_t> Pmax = {131071};
+        Suite                       su2;
+        const uint64_t              before = F.runner.graph_captures();
+        run_suite(F, &su2, rng, Pmax, {16, 9}, 1, false);
+        check(su2.failed == 0 && F.runner.graph_captures() == before, "long ctx: 16 / 9 slots all at pos 131071, 0-bit diff, no recapture" + (su2.failed == 0 ? std::string() : " (" + su2.first_fail + ")"));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 5. Zero recapture + canaries (explicit): B changes inside one bucket, regime flips per slot, guard bands
+// ---------------------------------------------------------------------------------------------------------------------
+void test_zero_recapture_and_canaries(CudaDevice& dev) {
+    std::printf("\n[zero recapture + canaries]\n");
+    Fix F(dev, 1, 8448, 512, false, 0xB10C0004ULL);
+    Rng rng(0x4567ULL);
+    uint32_t trials = 0, fails = 0, inactive_bad = 0, guard_bad = 0;
+    std::set<uint16_t> buckets;
+    const std::vector<uint32_t> bs = {1, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 9, 11, 13, 16, 3, 1, 5};
+    for (uint32_t i = 0; i < bs.size(); ++i) {
+        Trial t;
+        t.B = bs[i];
+        for (uint32_t b = 0; b < t.B; ++b) {
+            static const uint32_t kPos[] = {0, 2046, 2047, 2048, 2051, 2052, 3, 200, 8188, 8447, 2050, 4095};
+            t.pos[b] = kPos[(b + i) % 12];
+        }
+        t.sep_tail = (i % 3) == 0;
+        const Result r = run_trial(F, rng, t);
+        ++trials;
+        buckets.insert(Qwen4BatchDecodeRunner::bucket_of(t.B));
+        if (!r.ok()) ++fails;
+        if (!r.inactive_ok) ++inactive_bad;
+        if (!r.guards_ok) ++guard_bad;
+    }
+    check(fails == 0, "all " + std::to_string(trials) + " trials: 0-bit diff");
+    check(inactive_bad == 0, "inactive slots / rows [B, bucket) are bit-identical to their sentinels (never touched)");
+    check(guard_bad == 0, "256 B 0xCD guard bands around every buffer intact");
+    check(F.runner.graph_captures() == buckets.size() && buckets.size() == 5 &&
+              F.runner.graph_captures() + F.runner.graph_replays() == trials,
+          "graph_captures == 5 (one per bucket), captures + replays == trials");
+}
+
+} // namespace
+
+int main() {
+    std::printf("=== stator Qwen4 batched decode unit suite (tests/qwen4/test_qwen4_batch_decode) ===\n");
+    int               n_dev = 0;
+    const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
+    if (pe != cudaSuccess || n_dev == 0) {
+        std::printf("\nSKIP: no CUDA device (%s, %d devices)\n", pe != cudaSuccess ? cudaGetErrorString(pe) : "cudaSuccess", n_dev);
+        (void)cudaGetLastError();
+        return 77;
+    }
+    std::unique_ptr<CudaDevice> dev;
+    const Status                st = CudaDevice::create(&dev, 0);
+    if (!st.ok() || dev == nullptr) {
+        std::printf("\nSKIP: CudaDevice::create failed (%s)\n", st.message.c_str());
+        (void)cudaGetLastError();
+        return 77;
+    }
+    std::printf("Device: %s (sm_%d%d)\n", dev->caps().name.c_str(), dev->caps().sm_major, dev->caps().sm_minor);
+    unsetenv("STATOR_NO_V03_BATCH_DECODE");
+    unsetenv("STATOR_NO_V02_GRAPHS");
+
+    test_static_and_helpers();
+    test_runner_lifecycle(*dev);
+    test_env_rollback(*dev);
+    test_shared_hc_and_moe(*dev);
+    test_kernel_suites(*dev);
+    test_zero_recapture_and_canaries(*dev);
+
+    std::printf("\n%d checks, %d failures\n%s\n", g_checks, g_failures, g_failures == 0 ? "ALL PASS" : "FAILED");
+    return g_failures == 0 ? 0 : 1;
+}
