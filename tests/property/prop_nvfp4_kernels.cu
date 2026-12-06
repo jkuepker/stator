@@ -17,6 +17,11 @@
 //      qw4_hc_write applied to the MMA path's own out.
 //   P4 random disable spellings of STATOR_NO_V03_NVFP4_MMA or rows 1..7 => false, err OK, outputs untouched; row
 //      permutation invariance (BITWISE for nvfp4_moe_exact_chunked, rel_l2 <= 4e-3 for nvfp4_moe_mma).
+//   P5 vectorized NVFP4 GEMV (K in {256, 512, 2048}) vs FP64 oracle + G0 R=1..8 bitwise parity.
+//   P6 exhaustive 4,096-pair (e2m1, e4m3) device test proving SM121 hardware PTX dequant matches scalar
+//      qw4_e4m3_to_f32 * qw4nm_e2m1_to_f32 bit-for-bit (including -0, E4M3 subnormals, and NaN 0x7F/0xFF).
+//   P7 adaptive BM = 16 / 32 / 64 parity (nvfp4_moe_mma vs nvfp4_moe_exact_chunked across rows covering BM=16
+//      {8, 16, 32}, BM=32 {128, 256}, BM=64 {1025, 1088}) + ws monotonicity + 16B/2B weight alignment fallback.
 //
 // Seed / trials: SplitMix64; `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED, `--trials <u32>` / `--trials=<u32>` /
 // STATOR_PROP_TRIALS. Each property reseeds from (seed, property id), so a failure replays with the printed command.
@@ -1242,6 +1247,197 @@ void prop_gemv_vec_k(uint32_t trials) {
     }
 }
 
+// =================================================================================================================
+// P6: exhaustive 4,096-pair (e2m1, e4m3) SM121 hardware PTX dequant vs scalar reference
+// =================================================================================================================
+void prop_sm121_dequant_exhaustive() {
+    section("P6 exhaustive 4,096-pair (e2m1, e4m3) SM121 hardware PTX dequant vs scalar");
+    begin_property(6);
+    // 256 pairs x 2 passes: pass 0 sets s0 = s, s1 = s ^ 0x5A; pass 1 sets s0 = s, s1 = s.
+    // Each pair has w.x = 0x76543210 (e2m1 0..7), w.y = 0xFEDCBA98 (e2m1 8..15), w.z = w.x, w.w = w.y,
+    // covering all 16 E2M1 codes x all 256 E4M3 codes in both low-byte (s0) and high-byte (s1) scale lanes.
+    constexpr uint32_t kPairs = 256u;
+    bool               all_finite_bit_exact = true;
+    bool               all_nan_valid        = true;
+    uint32_t           finite_checked       = 0u;
+    uint32_t           nan_checked          = 0u;
+    uint32_t           mismatch_sample      = 0u;
+
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        std::vector<uint4>    wpacks(kPairs);
+        std::vector<uint16_t> sb_pairs(kPairs);
+        for (uint32_t s = 0u; s < kPairs; ++s) {
+            wpacks[s]       = make_uint4(0x76543210u, 0xFEDCBA98u, 0x76543210u, 0xFEDCBA98u);
+            const uint8_t s0 = uint8_t(s);
+            const uint8_t s1 = uint8_t(pass == 0u ? (s ^ 0x5Au) : s);
+            sb_pairs[s]      = uint16_t(s0) | (uint16_t(s1) << 8);
+        }
+        Buf wb  = upload(wpacks);
+        Buf sbb = upload(sb_pairs);
+        Buf out_hw  = make_buf(uint64_t(kPairs) * 32u * 2u);
+        Buf out_ref = make_buf(uint64_t(kPairs) * 32u * 2u);
+        const Status st = run_frame([&](CudaStream& strm) {
+            return nv::detail::launch_nvfp4_dequant_probe(strm.raw_stream(), wb.as<void>(), sbb.as<uint16_t>(), kPairs,
+                                                          out_hw.as<uint16_t>(), out_ref.as<uint16_t>());
+        });
+        if (!check(st.ok(), "P6 pass=%u launch (%s)", pass, st.message.c_str())) {
+            continue;
+        }
+        check(guards_ok(out_hw) && guards_ok(out_ref), "P6 pass=%u canaries intact", pass);
+        const uint16_t* hw  = out_hw.as<uint16_t>();
+        const uint16_t* ref = out_ref.as<uint16_t>();
+        for (uint32_t s = 0u; s < kPairs; ++s) {
+            const uint32_t s0 = sb_pairs[s] & 0xFFu;
+            const uint32_t s1 = sb_pairs[s] >> 8;
+            for (uint32_t elem = 0u; elem < 32u; ++elem) {
+                const uint32_t sc   = (elem < 16u) ? s0 : s1;
+                const uint32_t nib  = elem & 15u;
+                const uint16_t got  = hw[s * 32u + elem];
+                const uint16_t dref = ref[s * 32u + elem];
+                if (e4m3_is_nan(sc)) {
+                    ++nan_checked;
+                    const bool got_nan = (got & 0x7FFFu) > 0x7F80u;
+                    const bool ref_nan = (dref & 0x7FFFu) > 0x7F80u;
+                    if (!got_nan || !ref_nan) {
+                        all_nan_valid = false;
+                    }
+                } else {
+                    ++finite_checked;
+                    const uint16_t href = f2bf(mul_rn(e2m1_f(nib), e4m3_f(sc)));
+                    if (got != dref || got != href) {
+                        if (mismatch_sample == 0u) {
+                            mismatch_sample = (sc << 24) | (nib << 16) | got;
+                        }
+                        all_finite_bit_exact = false;
+                    }
+                }
+            }
+        }
+    }
+    check(all_finite_bit_exact && finite_checked == 2u * 254u * 32u,
+          "P6 finite (e2m1, e4m3) bit-exact vs device scalar & CPU (checked=%u, sample=0x%08x)", finite_checked,
+          mismatch_sample);
+    check(all_nan_valid && nan_checked == 2u * 2u * 32u,
+          "P6 NaN E4M3 (0x7F/0xFF) preserves NaN across all 16 E2M1 codes (checked=%u)", nan_checked);
+}
+
+// =================================================================================================================
+// P7: adaptive BM = 16 / 32 / 64 parity + ws monotonicity + 16B/2B weight alignment fallback
+// =================================================================================================================
+void prop_adaptive_bm(uint32_t trials) {
+    section("P7 adaptive BM = 16 / 32 / 64 parity vs nvfp4_moe_exact_chunked + alignment fallback");
+    begin_property(7);
+
+    // Monotonicity across BM tier boundaries (64 -> 65 and 1024 -> 1025).
+    bool mono = true;
+    for (uint32_t E : {1u, 8u, 256u, 1024u}) {
+        for (uint32_t k : {1u, 4u, 8u, 16u}) {
+            uint64_t prev = 0ull;
+            for (uint32_t r : {1u, 8u, 63u, 64u, 65u, 66u, 512u, 1024u, 1025u, 1026u, 2048u}) {
+                const uint64_t b = nv::nvfp4_group_ws_bytes(r, k, E);
+                mono             = mono && (b > 0ull) && ((b % 4ull) == 0ull) && (b >= prev);
+                prev             = b;
+            }
+        }
+    }
+    check(mono && nv::nvfp4_moe_tile_m(8u) == 16u && nv::nvfp4_moe_tile_m(64u) == 16u &&
+              nv::nvfp4_moe_tile_m(65u) == 32u && nv::nvfp4_moe_tile_m(1024u) == 32u &&
+              nv::nvfp4_moe_tile_m(1025u) == 64u,
+          "P7 adaptive BM tier selection (16/32/64) and workspace monotonicity across 64/1024");
+
+    // Parity across BM=16 (8, 16, 32), BM=32 (128, 256), and BM=64 (1025, 1088).
+    struct BmCase {
+        uint32_t rows, bm, E, topk, D, I, Is;
+    };
+    static const BmCase kCases[] = {
+        {8u, 16u, 32u, 4u, 128u, 128u, 64u},
+        {16u, 16u, 64u, 8u, 128u, 192u, 128u},
+        {32u, 16u, 128u, 8u, 256u, 128u, 128u},
+        {128u, 32u, 64u, 4u, 128u, 128u, 64u},
+        {256u, 32u, 32u, 4u, 128u, 128u, 64u},
+        {1025u, 64u, 8u, 2u, 64u, 64u, 64u},
+        {1088u, 64u, 8u, 2u, 64u, 64u, 64u},
+    };
+    const uint32_t n_cases = sizeof(kCases) / sizeof(kCases[0]);
+    for (uint32_t ci = 0u; ci < n_cases; ++ci) {
+        const BmCase& c = kCases[ci];
+        if (trials < 2u && ci == n_cases - 1u) {
+            continue;
+        }
+        const bool        hf   = (g_rng.below(2u) == 0u);
+        const bool        hc   = (g_rng.below(2u) == 0u);
+        const Router      mode = (ci == 1u) ? Router::Zero : (ci == 3u ? Router::Tied : Router::Normal);
+        const QMoe        m    = make_qmoe(c.E, c.topk, c.D, c.I, c.Is, mode);
+        const std::string nm   = fmt("P7[%u] bm=%u rows=%u E=%u k=%u D=%u I=%u hf=%d hc=%d", ci, c.bm, c.rows, c.E,
+                                     c.topk, c.D, c.I, int(hf), int(hc));
+        Act act   = make_act(c.rows, c.D);
+        Scr Sr    = make_scr(m, c.rows), St = make_scr(m, c.rows);
+        Buf o_ref = make_buf(uint64_t(c.rows) * c.D * 2u), o_tc = make_buf(uint64_t(c.rows) * c.D * 2u);
+        Buf h_ref = upload(act.hc0), h_tc = upload(act.hc0);
+        Buf ws    = make_buf(nv::nvfp4_group_ws_bytes(c.rows, c.topk, c.E));
+        const Status es =
+            run_exact(layer_args(m, Sr, act.xb.view(), o_ref.view(), h_ref.view(), act.injb.view(), c.rows, hc, hf),
+                      true);
+        if (!check(es.ok(), "%s: exact_chunked reference (%s)", nm.c_str(), es.message.c_str())) {
+            continue;
+        }
+        Status     e;
+        const bool took =
+            run_mma(layer_args(m, St, act.xb.view(), o_tc.view(), h_tc.view(), act.injb.view(), c.rows, hc, hf), ws,
+                    &e);
+        if (!check(took && e.ok(), "%s: taken (%s)", nm.c_str(), e.message.c_str())) {
+            continue;
+        }
+        const uint16_t* a = o_tc.as<uint16_t>();
+        const uint16_t* b = o_ref.as<uint16_t>();
+        tol(nm + " out", measure(size_t(c.rows) * c.D, [&](size_t i) { return double(bf2f(a[i])); },
+                                 [&](size_t i) { return double(bf2f(b[i])); }),
+            2e-2, 4e-3);
+        if (hc) {
+            const uint16_t* ha = h_tc.as<uint16_t>();
+            const uint16_t* hb = h_ref.as<uint16_t>();
+            tol(nm + " hc_x", measure(size_t(c.rows) * kHc * c.D, [&](size_t i) { return double(bf2f(ha[i])); },
+                                      [&](size_t i) { return double(bf2f(hb[i])); }),
+                2e-2, 4e-3);
+        }
+        const bool lg  = same(St.logits, Sr.logits, uint64_t(c.rows) * c.E * 2u);
+        const bool ids = same(St.ids, Sr.ids, uint64_t(c.rows) * c.topk * 4u);
+        const bool wt  = same(St.weights, Sr.weights, uint64_t(c.rows) * c.topk * 2u);
+        const bool hcw = hc ? hc_write_matches(act.hc0, o_tc, act.injb, h_tc, c.rows, c.D)
+                            : same_host(h_tc.as<uint16_t>(), act.hc0.data(), act.hc0.size() * 2u);
+        check(lg && ids && wt && hcw && guards_ok(o_tc) && guards_ok(h_tc) && guards_ok(ws) && scr_guards_ok(St),
+              "%s: routing bitwise, HcWrite intact, canaries intact", nm.c_str());
+    }
+
+    // 4B-aligned w_gate (not 16B-aligned) and 1B-aligned s_gate_block (not 2B-aligned) cleanly fall back.
+    {
+        const QMoe     m = make_qmoe(8u, 2u, 64u, 64u, 64u, Router::Normal);
+        const uint32_t R = 16u;
+        Act            act = make_act(R, m.D);
+        Scr            S   = make_scr(m, R);
+        Buf            out = make_buf(uint64_t(R) * m.D * 2u), hcx = upload(act.hc0);
+        Buf            ws  = make_buf(nv::nvfp4_group_ws_bytes(R, m.topk, m.E));
+        Buf            wm  = make_buf(m.g.data.size() + 16u);
+        std::memcpy(wm.as<uint8_t>() + 4u, m.g.data.data(), m.g.data.size());
+        Buf sbm = make_buf(m.g.aux.size() + 16u);
+        std::memcpy(sbm.as<uint8_t>() + 1u, m.g.aux.data(), m.g.aux.size());
+
+        auto base = layer_args(m, S, act.xb.view(), out.view(), hcx.view(), act.injb.view(), R, true, false);
+        fill(out, 0xFFu);
+        auto a_w4           = base;
+        a_w4.experts.w_gate = wm.at(4u, m.g.data.size());
+        Status     e1;
+        const bool t1 = run_mma(a_w4, ws, &e1);
+        check(!t1 && e1.ok() && all_bytes(out, 0xFFu), "P7 w_gate 4B-aligned (non-16B): false + OK, untouched");
+
+        auto a_sb1                 = base;
+        a_sb1.experts.s_gate_block = sbm.at(1u, NvW::block_scale_bytes(m.E, m.I, m.D));
+        Status     e2;
+        const bool t2 = run_mma(a_sb1, ws, &e2);
+        check(!t2 && e2.ok() && all_bytes(out, 0xFFu), "P7 s_gate_block 1B-aligned (non-2B): false + OK, untouched");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1317,7 +1513,9 @@ int main(int argc, char** argv) {
                 prop_rows_exact(2u * g_trials);
                 prop_fp64_oracle(g_trials);
                 prop_gemv_vec_k(std::max<uint32_t>(g_trials, 6u));
+                prop_sm121_dequant_exhaustive();
                 prop_mma(2u * g_trials);
+                prop_adaptive_bm(g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 code = g_failures != 0 ? 1 : 0;

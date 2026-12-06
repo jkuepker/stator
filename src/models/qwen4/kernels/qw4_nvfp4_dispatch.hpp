@@ -19,7 +19,8 @@
 //     64-wide K step (one packed byte, block-16 scale byte kb * 4 + l / 8), fixed fmaf chain + fixed xor tree, so every
 //     row is bit-identical whatever R / mask (contract rounding points identical to qw4_fp8b128_moe_exact.cu).
 //   * qw4_nvfp4_mma.cu (fast-math TU, prefill / batched R >= 8): expert-grouped W4A16 GEMMs on warp-level
-//     `mma.sync.aligned.m16n8k16` BF16 (FP32 accumulate); E2M1 x E4M3 dequantised losslessly to BF16 in registers.
+//     `mma.sync.aligned.m16n8k16` BF16 (FP32 accumulate) with BK = 64 coalesced uint4 loads, adaptive BM = 16/32/64
+//     tiles, and SM121 hardware FP4/FP8 PTX dequant (portable scalar fallback on < sm_120).
 //     Activations stay BF16 (no activation quantisation). No sm_100a-only tensor-memory ops (sm_121a has none).
 //
 // Rollback flag: STATOR_NO_V03_NVFP4_MMA = 1 | true | TRUE | True | yes | YES | Yes | on | ON | On disables the MMA
@@ -54,10 +55,24 @@ inline constexpr uint32_t    kNvfp4KAlign    = 64;                        // K (
 inline constexpr uint32_t    kMmaMinRows     = 8;                         // MMA fast path only for rows >= 8
 inline constexpr const char* kMmaDisableEnv  = "STATOR_NO_V03_NVFP4_MMA"; // rollback flag
 
-// MMA grouped-GEMM tile geometry (qw4_nvfp4_moe_mma): BM token-pairs x BN outputs per block, BK reduction step.
-inline constexpr uint32_t kNvfp4MoeTileM = 64;
-inline constexpr uint32_t kNvfp4MoeTileN = 64;
-inline constexpr uint32_t kNvfp4MoeTileK = 32;
+// MMA grouped-GEMM tile geometry (qw4_nvfp4_moe_mma): adaptive BM (16/32/64) token-pairs x BN outputs, BK = 64.
+inline constexpr uint32_t kNvfp4MoeTileM       = 64;
+inline constexpr uint32_t kNvfp4MoeTileM16     = 16;
+inline constexpr uint32_t kNvfp4MoeTileM32     = 32;
+inline constexpr uint32_t kNvfp4MoeTileN       = 64;
+inline constexpr uint32_t kNvfp4MoeTileK       = 64;
+inline constexpr uint32_t kNvfp4MoeBm16MaxRows = 64;
+inline constexpr uint32_t kNvfp4MoeBm32MaxRows = 1024;
+
+inline constexpr uint32_t nvfp4_moe_tile_m(uint32_t rows) noexcept {
+    if (rows <= kNvfp4MoeBm16MaxRows) {
+        return kNvfp4MoeTileM16;
+    }
+    if (rows <= kNvfp4MoeBm32MaxRows) {
+        return kNvfp4MoeTileM32;
+    }
+    return kNvfp4MoeTileM;
+}
 
 // True iff `v` is one of the accepted "disable" spellings (pure function, exposed for tests).
 bool env_value_disables(const char* v) noexcept;
@@ -236,7 +251,8 @@ uint64_t nvfp4_group_ws_bytes(uint32_t rows, uint32_t top_k, uint32_t n_experts)
 
 // Full MoE block for ANY rows >= 8 (see the calling convention at the top of this header).
 // Fast-path requirements (else false + OK): D, I multiples of 64, I_s multiple of 8, top_k <= 16, n_experts <= 1024,
-// x / h / sh_h / BF16 weights 16-byte aligned, packed expert weights / tensor scales / y_experts / ids 4-byte aligned.
+// x / h / sh_h / BF16 weights / packed expert weights 16-byte aligned, expert block scales 2-byte aligned,
+// tensor scales / y_experts / ids 4-byte aligned.
 bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs& a, const BufferView& group_ws,
                    Status* err = nullptr);
 
@@ -313,10 +329,31 @@ struct Nvfp4WsLayout {
     uint32_t max_tiles = 0;
 };
 
+inline constexpr uint64_t nvfp4_tile_bound(uint64_t P, uint32_t n_experts, uint32_t bm) noexcept {
+    if (P == 0ull) {
+        return 0ull;
+    }
+    const uint64_t a = uint64_t(n_experts) < P ? uint64_t(n_experts) : P;
+    return a + (P - a) / bm;
+}
+
 inline Nvfp4WsLayout nvfp4_ws_layout(uint32_t rows, uint32_t top_k, uint32_t n_experts) noexcept {
     Nvfp4WsLayout  l{};
     const uint64_t P  = uint64_t(rows) * top_k;
-    const uint64_t mt = (P + kNvfp4MoeTileM - 1u) / kNvfp4MoeTileM + (uint64_t(n_experts) < P ? uint64_t(n_experts) : P);
+    const uint32_t bm = nvfp4_moe_tile_m(rows);
+    uint64_t       mt = nvfp4_tile_bound(P, n_experts, bm);
+    if (rows > kNvfp4MoeBm16MaxRows) {
+        const uint64_t mt16 = nvfp4_tile_bound(uint64_t(kNvfp4MoeBm16MaxRows) * top_k, n_experts, kNvfp4MoeTileM16);
+        if (mt16 > mt) {
+            mt = mt16;
+        }
+    }
+    if (rows > kNvfp4MoeBm32MaxRows) {
+        const uint64_t mt32 = nvfp4_tile_bound(uint64_t(kNvfp4MoeBm32MaxRows) * top_k, n_experts, kNvfp4MoeTileM32);
+        if (mt32 > mt) {
+            mt = mt32;
+        }
+    }
     l.max_tiles = static_cast<uint32_t>(mt > 0xFFFFFFFFull ? 0xFFFFFFFFull : mt);
     l.counts    = 0;
     l.cursor    = l.counts + n_experts;
@@ -346,6 +383,12 @@ struct Nvfp4GroupLaunch {
     uint32_t        d_ff      = 0;
 };
 Status launch_nvfp4_moe_experts_mma(void* stream, const Nvfp4GroupLaunch& m);
+
+// Diagnostic / property-test probe for SM121 hardware FP4/FP8 dequant vs scalar reference:
+// `wpacks` is 16B-aligned uint4[n_pairs] (32 packed E2M1 nibbles each), `sb_pairs` is uint16_t[n_pairs] (2 E4M3FN
+// bytes each). Writes `n_pairs * 32` BF16 values to `out_bf16`, and optionally scalar reference to `out_scalar_bf16`.
+Status launch_nvfp4_dequant_probe(void* stream, const void* wpacks, const uint16_t* sb_pairs, uint32_t n_pairs,
+                                  uint16_t* out_bf16, uint16_t* out_scalar_bf16);
 
 } // namespace detail
 
