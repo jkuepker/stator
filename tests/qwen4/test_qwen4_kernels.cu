@@ -21,6 +21,7 @@
 // Usage: test_qwen4_kernels [test-name]      Exit code: 0 = all pass, 1 = failure, 77 = no CUDA device.
 
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
+#include "models/qwen4/kernels/qw4_fp8row_dispatch.hpp"
 #include "models/qwen4/kernels/qw4_nvfp4_dispatch.hpp"
 
 #include "stator/cuda_ctx.hpp"
@@ -3175,6 +3176,420 @@ void test_r1_parity() {
     }
 }
 
+void test_fp8row_parity() {
+    std::printf("\n== qw4_fp8row_{exact,mma}: R=1..8 parity, FP64 oracle, cuBLASLt MMA + HcWrite + CUDA Graph ==\n");
+    namespace f8 = stator::qwen4::fp8row;
+    auto rbytes = [](size_t n) {
+        std::vector<uint8_t> v(n);
+        for (auto& b : v) b = rand_e4m3(9);
+        return v;
+    };
+    auto rbf16 = [](size_t n, float lo, float hi) { return rand_bf16(n, lo, hi); };
+
+    // 1. Exact GEMV vs FP64 dequant oracle + single rounding + fused HcWrite == unfused hc_write
+    {
+        struct OracleShape { uint32_t N, Kd; const char* tag; };
+        const OracleShape shapes[] = {
+            {256,  8192, "smalln K>4096"},
+            {512,  2048, "smalln K<=4096"},
+            {1000, 2048, "largen K<=4096"},
+            {256,  256,  "largen small K"},
+        };
+        for (const auto& sh : shapes) {
+            const uint32_t R = 8, hc_count = 4;
+            auto w = rbytes(size_t(sh.N) * sh.Kd);
+            // Inject edge E4M3 codes (-0, min subnormal, negative subnormal, +-448).
+            if (w.size() >= 16) {
+                w[0] = 0x80; w[1] = 0x01; w[2] = 0x81; w[3] = 0x7E; w[4] = 0xFE; w[5] = 0x00;
+            }
+            std::vector<float> rs(sh.N);
+            for (uint32_t n = 0; n < sh.N; ++n) {
+                const float mag = std::ldexp(urand(0.5f, 1.0f), irand(-9, -2));
+                rs[n] = (n & 1u) ? -mag : mag;
+            }
+            auto x = rbf16(size_t(R) * sh.Kd, -1.5f, 1.5f);
+            auto hc_init = rbf16(size_t(R) * hc_count * sh.N, -1.0f, 1.0f);
+            auto hc_inj = rbf16(size_t(R) * hc_count, -0.5f, 0.5f);
+            Buf bw = make_buf_from(w), brs = make_buf_from(rs), bx = make_buf_from(x), binj = make_buf_from(hc_inj);
+            Buf yb = make_buf(size_t(R) * sh.N * 2), yf = make_buf(size_t(R) * sh.N * 4);
+            Buf hc_fused = make_buf_from(hc_init), hc_unfused = make_buf_from(hc_init);
+            fill_sentinel(yb);
+            fill_sentinel(yf);
+            REQUIRE_OK(run_frame([&](CudaStream& s) {
+                f8::Fp8RowGemvArgs a;
+                a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = yf.view();
+                a.rows = R; a.n = sh.N; a.k = sh.Kd; a.out_f32 = true;
+                TRY_ST(f8::fp8row_gemv_exact(s, a));
+
+                a.y = yb.view(); a.out_f32 = false; a.hc_fuse = true; a.hc_count = hc_count;
+                a.hc_x = hc_fused.view(); a.hc_inj = binj.view();
+                TRY_ST(f8::fp8row_gemv_exact(s, a));
+
+                HcWriteArgs hw{hc_unfused.view(), yb.view(), binj.view(), R, sh.N, hc_count, 0, 0, 0};
+                return K().hc_write(s, hw);
+            }));
+
+            std::vector<double> ref(size_t(R) * sh.N);
+            for (uint32_t r = 0; r < R; ++r) {
+                for (uint32_t n = 0; n < sh.N; ++n) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < sh.Kd; ++k) {
+                        acc += e4m3_to_double(w[size_t(n) * sh.Kd + k]) * bf2f(x[size_t(r) * sh.Kd + k]);
+                    }
+                    ref[size_t(r) * sh.N + n] = acc * double(rs[n]);
+                }
+            }
+            const size_t sent = count_sentinel_u16(yb.as<uint16_t>(), size_t(R) * sh.N) +
+                                count_sentinel_u32(yf.as<uint32_t>(), size_t(R) * sh.N);
+            report(sent == 0, "fp8row_gemv_exact %s (N=%u K=%u): no surviving sentinel", sh.tag, sh.N, sh.Kd);
+            char nm[160];
+            std::snprintf(nm, sizeof nm, "fp8row_gemv_exact %s BF16 vs FP64 oracle", sh.tag);
+            check_tol(nm, bf16_to_d(yb.as<uint16_t>(), size_t(R) * sh.N), ref, Tol{1.5e-2, 2e-3});
+            std::snprintf(nm, sizeof nm, "fp8row_gemv_exact %s F32 vs FP64 oracle", sh.tag);
+            check_tol(nm, f32_to_d(yf.as<float>(), size_t(R) * sh.N), ref, Tol{1e-5, 1e-5});
+            size_t mism = 0;
+            for (size_t i = 0; i < size_t(R) * sh.N; ++i) mism += (yb.as<uint16_t>()[i] != f2bf(yf.as<float>()[i]));
+            const bool hc_ok = same_bytes(hc_fused.as<uint16_t>(), hc_unfused.as<uint16_t>(),
+                                          size_t(R) * hc_count * sh.N * 2);
+            report(mism == 0 && hc_ok,
+                   "fp8row_gemv_exact %s: BF16 == rA(F32) (%zu diffs) & fused HcWrite == unfused (%s)",
+                   sh.tag, mism, hc_ok ? "exact" : "DIFF");
+        }
+    }
+
+    // 2. R=1 vs R={2,4,8} bitwise parity (`memcmp == 0`) + chunked (rows=19)
+    {
+        struct Shape { uint32_t N, Kd; };
+        const Shape shapes[] = {
+            {256,  8192},  // smalln, K > 4096
+            {512,  2048},  // smalln, K <= 4096
+            {32,   1024},  // smalln boundary
+            {256,  256},   // largen, small K
+            {1000, 2048},  // largen, tail warps
+            {64,   8192},  // largen, K > 4096 (no SMEM)
+        };
+        const uint32_t Rs[] = {2, 4, 8};
+        size_t cases = 0, bad_y = 0, bad_hc = 0, sentinels = 0;
+
+        for (const auto& sh : shapes) {
+            const uint32_t Rmax = 8, xs = sh.Kd + 8, ys = sh.N + 4;
+            const uint32_t hc_count = 4, hs = hc_count * sh.N + 4, is = hc_count + 1;
+            auto w = rbytes(size_t(sh.N) * sh.Kd);
+            auto rs = rand_f32(sh.N, -0.25f, 0.25f);
+            auto x = rbf16(size_t(Rmax) * xs, -1.5f, 1.5f);
+            auto hc_init = rbf16(size_t(Rmax) * hs, -1.0f, 1.0f);
+            auto hc_inj = rbf16(size_t(Rmax) * is, -0.5f, 0.5f);
+            Buf bw = make_buf_from(w), brs = make_buf_from(rs), bx = make_buf_from(x), binj = make_buf_from(hc_inj);
+
+            for (int mode = 0; mode < 3; ++mode) {
+                const bool out_f32 = (mode == 1);
+                const bool hc_fuse = (mode == 2);
+                const uint32_t eb = out_f32 ? 4u : 2u;
+
+                Buf y1 = make_buf(size_t(ys) * eb), hc1 = make_buf_from(hc_init);
+                fill_sentinel(y1);
+                REQUIRE_OK(run_frame([&](CudaStream& s) {
+                    f8::Fp8RowGemvArgs a;
+                    a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = y1.view();
+                    a.rows = 1; a.n = sh.N; a.k = sh.Kd; a.x_stride = xs; a.y_stride = ys;
+                    a.out_f32 = out_f32; a.hc_fuse = hc_fuse; a.hc_count = hc_count;
+                    a.hc_row_stride = hs; a.inj_stride = is;
+                    if (hc_fuse) { a.hc_x = hc1.view(); a.hc_inj = binj.view(); }
+                    return f8::fp8row_gemv_exact(s, a);
+                }));
+                if (out_f32) sentinels += count_sentinel_u32(y1.as<uint32_t>(), sh.N);
+                else sentinels += count_sentinel_u16(y1.as<uint16_t>(), sh.N);
+
+                for (uint32_t RR : Rs) {
+                    ++cases;
+                    Buf yR = make_buf(size_t(RR) * ys * eb), hcR = make_buf_from(hc_init);
+                    fill_sentinel(yR);
+                    REQUIRE_OK(run_frame([&](CudaStream& s) {
+                        f8::Fp8RowGemvArgs a;
+                        a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = yR.view();
+                        a.rows = RR; a.n = sh.N; a.k = sh.Kd; a.x_stride = xs; a.y_stride = ys;
+                        a.out_f32 = out_f32; a.hc_fuse = hc_fuse; a.hc_count = hc_count;
+                        a.hc_row_stride = hs; a.inj_stride = is;
+                        if (hc_fuse) { a.hc_x = hcR.view(); a.hc_inj = binj.view(); }
+                        return f8::fp8row_gemv_exact(s, a);
+                    }));
+                    if (std::memcmp(y1.as<uint8_t>(), yR.as<uint8_t>(), size_t(sh.N) * eb) != 0) ++bad_y;
+                    if (hc_fuse && std::memcmp(hc1.as<uint16_t>(), hcR.as<uint16_t>(), size_t(hc_count) * sh.N * 2) != 0) {
+                        ++bad_hc;
+                    }
+                }
+            }
+        }
+        report(sentinels == 0 && bad_y == 0 && bad_hc == 0,
+               "fp8row_gemv_exact R=1 vs R={2,4,8} across %zu cases (smalln/largen, K=256..8192, f32/hc_fuse): "
+               "%zu bad_y, %zu bad_hc, %zu sentinels",
+               cases, bad_y, bad_hc, sentinels);
+
+        // Chunked wrapper (rows = 19 = 8 + 8 + 3) vs 19 single-row calls.
+        {
+            const uint32_t R = 19, N = 256, Kd = 1024;
+            auto w = rbytes(size_t(N) * Kd);
+            auto rs = rand_f32(N, -0.2f, 0.2f);
+            auto x = rbf16(size_t(R) * Kd, -1.5f, 1.5f);
+            Buf bw = make_buf_from(w), brs = make_buf_from(rs), bx = make_buf_from(x);
+            Buf yc = make_buf(size_t(R) * N * 2), y1s = make_buf(size_t(R) * N * 2);
+            fill_sentinel(yc);
+            REQUIRE_OK(run_frame([&](CudaStream& s) {
+                f8::Fp8RowGemvArgs a;
+                a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = yc.view();
+                a.rows = R; a.n = N; a.k = Kd;
+                TRY_ST(f8::fp8row_gemv_exact_chunked(s, a));
+                for (uint32_t r = 0; r < R; ++r) {
+                    f8::Fp8RowGemvArgs a1 = a;
+                    a1.x = bx.at(uint64_t(r) * Kd * 2, uint64_t(Kd) * 2);
+                    a1.y = y1s.at(uint64_t(r) * N * 2, uint64_t(N) * 2);
+                    a1.rows = 1;
+                    TRY_ST(f8::fp8row_gemv_exact(s, a1));
+                }
+                return Status::Ok();
+            }));
+            const bool eq = std::memcmp(yc.as<uint8_t>(), y1s.as<uint8_t>(), size_t(R) * N * 2) == 0;
+            report(eq && count_sentinel_u16(yc.as<uint16_t>(), size_t(R) * N) == 0,
+                   "fp8row_gemv_exact_chunked rows=19 == 19 sequential 1-row calls (memcmp == 0)");
+        }
+    }
+
+    // 3. fp8row_gemm_mma (rows in {16, 64, 256}, hc_fuse, out_f32, exact-E4M3 sanity, rollback, CUDA Graph)
+    {
+        struct MmaShape { uint32_t rows, N, Kd; };
+        const MmaShape shapes[] = {
+            {16,  256,  2048},
+            {64,  1024, 2048},
+            {256, 512,  2048},
+            {64,  2048, 256},
+        };
+        for (const auto& sh : shapes) {
+            const uint32_t hc_count = 4;
+            auto w = rbytes(size_t(sh.N) * sh.Kd);
+            auto rs = rand_f32(sh.N, -0.2f, 0.2f);
+            auto x = rbf16(size_t(sh.rows) * sh.Kd, -1.5f, 1.5f);
+            auto hc_init = rbf16(size_t(sh.rows) * hc_count * sh.N, -1.0f, 1.0f);
+            auto hc_inj = rbf16(size_t(sh.rows) * hc_count, -0.5f, 0.5f);
+            Buf bw = make_buf_from(w), brs = make_buf_from(rs), bx = make_buf_from(x), binj = make_buf_from(hc_inj);
+            Buf xf = make_buf(size_t(sh.rows) * sh.Kd), xs = make_buf(size_t(sh.rows) * 4);
+            Buf rf = make_buf(size_t(sh.rows) * sh.N * 4);
+            Buf y_mma = make_buf(size_t(sh.rows) * sh.N * 2), y_ref = make_buf(size_t(sh.rows) * sh.N * 2);
+            Buf y_f32 = make_buf(size_t(sh.rows) * sh.N * 4);
+            Buf hc_fused = make_buf_from(hc_init), hc_unfused = make_buf_from(hc_init);
+            fill_sentinel(y_mma);
+            fill_sentinel(y_f32);
+
+            bool warmed = false, handled = false, handled_f32 = false;
+            Status werr, merr, ferr;
+            REQUIRE_OK(run_frame([&](CudaStream& s) {
+                warmed = f8::prewarm_fp8row_gemm(s, sh.rows, sh.N, sh.Kd, &werr);
+                if (!werr.ok()) return werr;
+                f8::Fp8RowGemvArgs a;
+                a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = y_mma.view();
+                a.x_fp8 = xf.view(); a.x_scale = xs.view(); a.raw_f32 = rf.view();
+                a.rows = sh.rows; a.n = sh.N; a.k = sh.Kd;
+                a.hc_fuse = true; a.hc_count = hc_count; a.hc_x = hc_fused.view(); a.hc_inj = binj.view();
+                handled = f8::fp8row_gemm_mma(s, a, &merr);
+                if (!merr.ok()) return merr;
+
+                f8::Fp8RowGemvArgs af = a;
+                af.y = y_f32.view(); af.out_f32 = true; af.hc_fuse = false;
+                handled_f32 = f8::fp8row_gemm_mma(s, af, &ferr);
+                if (!ferr.ok()) return ferr;
+
+                if (handled) {
+                    HcWriteArgs hw{hc_unfused.view(), y_mma.view(), binj.view(), sh.rows, sh.N, hc_count, 0, 0, 0};
+                    TRY_ST(K().hc_write(s, hw));
+                }
+                f8::Fp8RowGemvArgs ar;
+                ar.x = bx.view(); ar.w = bw.view(); ar.row_scale = brs.view(); ar.y = y_ref.view();
+                ar.rows = sh.rows; ar.n = sh.N; ar.k = sh.Kd;
+                return f8::fp8row_gemv_exact(s, ar);
+            }));
+            report(warmed && handled && handled_f32 &&
+                       count_sentinel_u16(y_mma.as<uint16_t>(), size_t(sh.rows) * sh.N) == 0 &&
+                       count_sentinel_u32(y_f32.as<uint32_t>(), size_t(sh.rows) * sh.N) == 0,
+                   "fp8row_gemm_mma rows=%u N=%u K=%u: prewarm=%d handled=%d f32=%d (no sentinel)",
+                   sh.rows, sh.N, sh.Kd, warmed ? 1 : 0, handled ? 1 : 0, handled_f32 ? 1 : 0);
+            char nm[160];
+            std::snprintf(nm, sizeof nm, "fp8row_gemm_mma rows=%u N=%u K=%u vs exact (E4M3 act quant)",
+                          sh.rows, sh.N, sh.Kd);
+            check_tol(nm, bf16_to_d(y_mma.as<uint16_t>(), size_t(sh.rows) * sh.N),
+                      bf16_to_d(y_ref.as<uint16_t>(), size_t(sh.rows) * sh.N), Tol{8e-2, 4e-2});
+            size_t mism = 0;
+            for (size_t i = 0; i < size_t(sh.rows) * sh.N; ++i) {
+                mism += (y_mma.as<uint16_t>()[i] != f2bf(y_f32.as<float>()[i]));
+            }
+            const bool hc_ok = std::memcmp(hc_fused.as<uint16_t>(), hc_unfused.as<uint16_t>(),
+                                           size_t(sh.rows) * hc_count * sh.N * 2) == 0;
+            report(mism == 0 && hc_ok,
+                   "fp8row_gemm_mma rows=%u N=%u K=%u: BF16 == rA(F32) (%zu diffs) & hc_fuse == unfused (%s)",
+                   sh.rows, sh.N, sh.Kd, mism, hc_ok ? "exact" : "DIFF");
+        }
+
+        // Exact-representable E4M3 activation check (x in {-1, -0.5, 0, 0.5, 1} * 1.0 -> zero quant error).
+        {
+            const uint32_t R = 16, N = 256, Kd = 512;
+            auto w = rbytes(size_t(N) * Kd);
+            auto rs = rand_f32(N, -0.2f, 0.2f);
+            std::vector<uint16_t> x(size_t(R) * Kd);
+            const float vals[] = {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f};
+            for (size_t i = 0; i < x.size(); ++i) x[i] = f2bf(vals[size_t(irand(0, 4))]);
+            for (uint32_t r = 0; r < R; ++r) x[size_t(r) * Kd] = f2bf(448.0f * (1.0f / 64.0f)); // max = 7.0 (exact)
+            Buf bw = make_buf_from(w), brs = make_buf_from(rs), bx = make_buf_from(x);
+            Buf xf = make_buf(size_t(R) * Kd), xs = make_buf(R * 4), rf = make_buf(size_t(R) * N * 4);
+            Buf y_mma = make_buf(size_t(R) * N * 2), y_ref = make_buf(size_t(R) * N * 2);
+            bool handled = false;
+            Status err;
+            REQUIRE_OK(run_frame([&](CudaStream& s) {
+                f8::Fp8RowGemvArgs a;
+                a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = y_mma.view();
+                a.x_fp8 = xf.view(); a.x_scale = xs.view(); a.raw_f32 = rf.view();
+                a.rows = R; a.n = N; a.k = Kd;
+                handled = f8::fp8row_gemm_mma(s, a, &err);
+                if (!err.ok()) return err;
+                a.y = y_ref.view();
+                return f8::fp8row_gemv_exact(s, a);
+            }));
+            report(handled, "fp8row_gemm_mma exact-E4M3 inputs handled");
+            check_tol("fp8row_gemm_mma exact-E4M3 inputs vs fp8row_gemv_exact",
+                      bf16_to_d(y_mma.as<uint16_t>(), size_t(R) * N),
+                      bf16_to_d(y_ref.as<uint16_t>(), size_t(R) * N), Tol{1e-2, 3e-3});
+        }
+
+        // Rollback STATOR_NO_V06_FP8_DENSE_TC=1 & rows < 16 fallback safety.
+        {
+            const uint32_t R = 16, N = 256, Kd = 512, hc_count = 4;
+            auto w = rbytes(size_t(N) * Kd);
+            auto rs = rand_f32(N, -0.2f, 0.2f);
+            auto x = rbf16(size_t(R) * Kd, -1.0f, 1.0f);
+            Buf bw = make_buf_from(w), brs = make_buf_from(rs), bx = make_buf_from(x);
+            Buf xf = make_buf(size_t(R) * Kd), xs = make_buf(R * 4), rf = make_buf(size_t(R) * N * 4);
+            Buf y = make_buf(size_t(R) * N * 2), hcx = make_buf(size_t(R) * hc_count * N * 2), hinj = make_buf(R * hc_count * 2);
+            fill_sentinel(y);
+            fill_sentinel(hcx);
+
+            setenv(f8::kTcDisableEnv, "1", 1);
+            bool pre = true, run = true;
+            Status pe, re;
+            REQUIRE_OK(run_frame([&](CudaStream& s) {
+                pre = f8::prewarm_fp8row_gemm(s, R, N, Kd, &pe);
+                f8::Fp8RowGemvArgs a;
+                a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = y.view();
+                a.x_fp8 = xf.view(); a.x_scale = xs.view(); a.raw_f32 = rf.view();
+                a.rows = R; a.n = N; a.k = Kd;
+                a.hc_fuse = true; a.hc_count = hc_count; a.hc_x = hcx.view(); a.hc_inj = hinj.view();
+                run = f8::fp8row_gemm_mma(s, a, &re);
+                return Status::Ok();
+            }));
+            unsetenv(f8::kTcDisableEnv);
+
+            bool run8 = true;
+            Status re8;
+            REQUIRE_OK(run_frame([&](CudaStream& s) {
+                f8::Fp8RowGemvArgs a;
+                a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = y.view();
+                a.x_fp8 = xf.view(); a.x_scale = xs.view(); a.raw_f32 = rf.view();
+                a.rows = 8; a.n = N; a.k = Kd;
+                a.hc_fuse = true; a.hc_count = hc_count; a.hc_x = hcx.view(); a.hc_inj = hinj.view();
+                run8 = f8::fp8row_gemm_mma(s, a, &re8);
+                return Status::Ok();
+            }));
+
+            const bool untouched = count_sentinel_u16(y.as<uint16_t>(), size_t(R) * N) == size_t(R) * N &&
+                                   count_sentinel_u16(hcx.as<uint16_t>(), size_t(R) * hc_count * N) ==
+                                       size_t(R) * hc_count * N;
+            report(!pre && pe.ok() && !run && re.ok() && !run8 && re8.ok() && untouched,
+                   "STATOR_NO_V06_FP8_DENSE_TC=1 & rows=8 return false+Ok() with y/hc_x untouched");
+        }
+
+        // CUDA Graph capture & replay for prewarmed fp8row_gemm_mma (rows=16, hc_fuse=true)
+        {
+            const uint32_t R = 16, N = 256, Kd = 2048, hc_count = 4;
+            auto w = rbytes(size_t(N) * Kd);
+            auto rs = rand_f32(N, -0.2f, 0.2f);
+            auto x1 = rbf16(size_t(R) * Kd, -1.5f, 1.5f);
+            auto x2 = rbf16(size_t(R) * Kd, -1.5f, 1.5f);
+            auto hc_init = rbf16(size_t(R) * hc_count * N, -1.0f, 1.0f);
+            auto hc_inj = rbf16(size_t(R) * hc_count, -0.5f, 0.5f);
+            Buf bw = make_buf_from(w), brs = make_buf_from(rs), bx = make_buf_from(x1), binj = make_buf_from(hc_inj);
+            Buf xf = make_buf(size_t(R) * Kd), xs = make_buf(R * 4), rf = make_buf(size_t(R) * N * 4);
+            Buf y_g = make_buf(size_t(R) * N * 2), y_e = make_buf(size_t(R) * N * 2);
+            Buf hc_g = make_buf_from(hc_init), hc_e = make_buf_from(hc_init);
+
+            bool warmed = false, cap_handled = false;
+            Status werr, cerr;
+            REQUIRE_OK(run_frame([&](CudaStream& s) {
+                warmed = f8::prewarm_fp8row_gemm(s, R, N, Kd, &werr);
+                return werr;
+            }));
+
+            cudaStream_t raw_s = static_cast<cudaStream_t>(g_gpu->stream->raw_stream());
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            cudaError_t ce = cudaStreamBeginCapture(raw_s, cudaStreamCaptureModeGlobal);
+            if (ce == cudaSuccess) {
+                f8::Fp8RowGemvArgs a;
+                a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = y_g.view();
+                a.x_fp8 = xf.view(); a.x_scale = xs.view(); a.raw_f32 = rf.view();
+                a.rows = R; a.n = N; a.k = Kd;
+                a.hc_fuse = true; a.hc_count = hc_count; a.hc_x = hc_g.view(); a.hc_inj = binj.view();
+                cap_handled = f8::fp8row_gemm_mma(*g_gpu->stream, a, &cerr);
+                ce = cudaStreamEndCapture(raw_s, &graph);
+            }
+            if (ce == cudaSuccess && graph != nullptr) {
+                ce = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+            }
+
+            // Replay 1 (with x1) and Replay 2 (with x2) vs eager calls.
+            bool ok_r1 = false, ok_r2 = false;
+            if (ce == cudaSuccess && exec != nullptr && cap_handled && cerr.ok()) {
+                // Reset hc_g to hc_init and replay with x1
+                std::memcpy(hc_g.cb.host_ptr, hc_init.data(), hc_init.size() * 2);
+                fill_sentinel(y_g);
+                ce = cudaGraphLaunch(exec, raw_s);
+                if (ce == cudaSuccess) ce = cudaStreamSynchronize(raw_s);
+                REQUIRE_OK(run_frame([&](CudaStream& s) {
+                    f8::Fp8RowGemvArgs a;
+                    a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = y_e.view();
+                    a.x_fp8 = xf.view(); a.x_scale = xs.view(); a.raw_f32 = rf.view();
+                    a.rows = R; a.n = N; a.k = Kd;
+                    a.hc_fuse = true; a.hc_count = hc_count; a.hc_x = hc_e.view(); a.hc_inj = binj.view();
+                    return f8::fp8row_gemm_mma(s, a, &cerr) ? Status::Ok() : cerr;
+                }));
+                ok_r1 = (ce == cudaSuccess) &&
+                        std::memcmp(y_g.as<uint8_t>(), y_e.as<uint8_t>(), size_t(R) * N * 2) == 0 &&
+                        std::memcmp(hc_g.as<uint8_t>(), hc_e.as<uint8_t>(), size_t(R) * hc_count * N * 2) == 0;
+
+                // Replay 2 with x2
+                std::memcpy(bx.cb.host_ptr, x2.data(), x2.size() * 2);
+                std::memcpy(hc_g.cb.host_ptr, hc_init.data(), hc_init.size() * 2);
+                std::memcpy(hc_e.cb.host_ptr, hc_init.data(), hc_init.size() * 2);
+                fill_sentinel(y_g);
+                ce = cudaGraphLaunch(exec, raw_s);
+                if (ce == cudaSuccess) ce = cudaStreamSynchronize(raw_s);
+                REQUIRE_OK(run_frame([&](CudaStream& s) {
+                    f8::Fp8RowGemvArgs a;
+                    a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = y_e.view();
+                    a.x_fp8 = xf.view(); a.x_scale = xs.view(); a.raw_f32 = rf.view();
+                    a.rows = R; a.n = N; a.k = Kd;
+                    a.hc_fuse = true; a.hc_count = hc_count; a.hc_x = hc_e.view(); a.hc_inj = binj.view();
+                    return f8::fp8row_gemm_mma(s, a, &cerr) ? Status::Ok() : cerr;
+                }));
+                ok_r2 = (ce == cudaSuccess) &&
+                        std::memcmp(y_g.as<uint8_t>(), y_e.as<uint8_t>(), size_t(R) * N * 2) == 0 &&
+                        std::memcmp(hc_g.as<uint8_t>(), hc_e.as<uint8_t>(), size_t(R) * hc_count * N * 2) == 0;
+            }
+            if (exec != nullptr) cudaGraphExecDestroy(exec);
+            if (graph != nullptr) cudaGraphDestroy(graph);
+            report(warmed && cap_handled && cerr.ok() && ce == cudaSuccess && ok_r1 && ok_r2,
+                   "fp8row_gemm_mma CUDA Graph capture & 2 replays == eager (0-bit diff; ce=%s)",
+                   cudaGetErrorName(ce));
+        }
+    }
+    f8::release_resources();
+}
+
 // =========================================================================================================
 // Test table (same order and filter names as the Metal .mm). `cpu` parts run before the device probe; `mm` is
 // the number of checks the Metal suite performs for that test (cpu + gpu parts; parity is printed at the end).
@@ -3212,6 +3627,7 @@ const TestEntry kTests[] = {
     {"philox", "test_philox", test_philox_cpu, test_philox, 3},
     {"sampling", "test_sampling", nullptr, test_sampling, 12},
     {"r1_parity", "test_r1_parity", nullptr, test_r1_parity, 3},
+    {"fp8row_parity", "test_fp8row_parity", nullptr, test_fp8row_parity, 34},
 };
 constexpr size_t kNumTests = sizeof(kTests) / sizeof(kTests[0]);
 
