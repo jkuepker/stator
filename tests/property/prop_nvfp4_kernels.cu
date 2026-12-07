@@ -3386,9 +3386,115 @@ void moe_shared_case(const std::string& nm, uint32_t R, QuantKind qg, QuantKind 
     }
 }
 
+// Capture `enc` into a CUDA Graph on the test stream (cudaStreamCaptureModeThreadLocal, like CudaStream::
+// capture_and_launch), instantiate, launch, synchronize, destroy. True iff every step and `enc` succeeded and no CUDA
+// error is pending; `est` = enc's Status, `cerr` = first CUDA error (or the pending one).
+template <typename F> bool graph_run(F&& enc, Status* est, cudaError_t* cerr) {
+    CudaStream&        s     = *g_gpu->stream;
+    const cudaStream_t raw   = static_cast<cudaStream_t>(s.raw_stream());
+    cudaGraph_t        graph = nullptr;
+    cudaGraphExec_t    exec  = nullptr;
+    cudaError_t        ce    = cudaStreamBeginCapture(raw, cudaStreamCaptureModeThreadLocal);
+    if (ce == cudaSuccess) {
+        *est = enc(s);
+        ce   = cudaStreamEndCapture(raw, &graph); // always end the capture
+    }
+    if (ce == cudaSuccess && est->ok() && graph != nullptr) {
+        ce = cudaGraphInstantiate(&exec, graph, 0ULL); // CUDA >= 12: (exec, graph, flags)
+    }
+    if (ce == cudaSuccess && exec != nullptr) {
+        ce = cudaGraphLaunch(exec, raw);
+    }
+    if (ce == cudaSuccess) {
+        ce = cudaStreamSynchronize(raw);
+    }
+    if (exec != nullptr) {
+        (void)cudaGraphExecDestroy(exec);
+    }
+    if (graph != nullptr) {
+        (void)cudaGraphDestroy(graph);
+    }
+    const cudaError_t le = cudaGetLastError();
+    *cerr                = ce != cudaSuccess ? ce : le;
+    return ce == cudaSuccess && le == cudaSuccess && est->ok() && exec != nullptr;
+}
+
+// F1 regression: a 16-row nvfp4_gemv_exact captured into a CUDA Graph while the per-device SMEM cap is COLD (never
+// armed) must not issue cudaFuncSetAttribute inside the capture (cudaErrorStreamCaptureUnsupported), must take the
+// bit-identical __ldg path, and must leave the cap un-armed; a later uncaptured call arms it; a WARM capture (armed
+// cap, opt-in SMEM path) is also BITWISE == 1-row calls.
+void prop_gemv16_graph_capture() {
+    const uint32_t              rows = 16, n = 64, k = 2048;
+    std::vector<float>          wo(size_t(n) * k);
+    const float                 amp = 1.0f / std::sqrt(float(k));
+    for (auto& v : wo) {
+        v = g_rng.unif(-amp, amp);
+    }
+    const QProj                 q  = quantize(wo, 1, n, k);
+    Buf                         wd = upload(q.data), wa = upload(q.aux);
+    const std::vector<uint16_t> xh = rand_bf16(size_t(rows) * k, -1.0f, 1.0f);
+    Buf                         xb = upload(xh);
+    Buf yc = make_buf(uint64_t(rows) * n * 2u), yu = make_buf(uint64_t(rows) * n * 2u),
+        yw = make_buf(uint64_t(rows) * n * 2u), y1 = make_buf(uint64_t(rows) * n * 2u);
+    nv::Nvfp4GemvArgs g{};
+    const bool        bound = NvW::bind_projection(wd.view(), wa.view(), 1, n, k, &g.w, &g.s_block, &g.s_tensor).ok();
+    g.x                     = xb.view();
+    g.rows                  = rows;
+    g.n                     = n;
+    g.k                     = k;
+    const auto gemv_into    = [&](const Buf& y) {
+        nv::Nvfp4GemvArgs a = g;
+        a.y                 = y.view();
+        return [a](CudaStream& s) { return nv::nvfp4_gemv_exact(s, a); };
+    };
+
+    // (1) Cold capture.
+    nv::detail::reset_gemv16_smem_cache_for_test();
+    Status      cs;
+    cudaError_t cce   = cudaSuccess;
+    const bool  cold  = bound && graph_run(gemv_into(yc), &cs, &cce);
+    uint32_t    cap   = 0u;
+    const bool  armed_after_capture = nv::detail::gemv16_smem_cap_cached(&cap);
+
+    // (2) Uncaptured 16-row call arms the cap.
+    const Status us    = run_frame(gemv_into(yu));
+    const bool   armed = nv::detail::gemv16_smem_cap_cached(&cap);
+
+    // (3) Warm capture.
+    Status      ws;
+    cudaError_t wce  = cudaSuccess;
+    const bool  warm = graph_run(gemv_into(yw), &ws, &wce);
+
+    // 1-row references (uncaptured).
+    bool ok1 = true;
+    for (uint32_t r = 0; r < rows; ++r) {
+        nv::Nvfp4GemvArgs g1 = g;
+        g1.x                 = xb.at(uint64_t(r) * k * 2u, uint64_t(k) * 2u);
+        g1.y                 = y1.at(uint64_t(r) * n * 2u, uint64_t(n) * 2u);
+        g1.rows              = 1u;
+        ok1                  = ok1 && run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_exact(s, g1); }).ok();
+    }
+    const uint64_t yb = uint64_t(rows) * n * 2u;
+    const bool     ec = same(yc, y1, yb), eu = same(yu, y1, yb), ew = same(yw, y1, yb);
+    check(cold && !armed_after_capture && ec && guards_ok(yc),
+          "P12 F1 cold-cap CUDA Graph capture rows=16 k=2048: capture/instantiate/launch OK (%s / %s), cap NOT armed "
+          "inside the capture=%d, BITWISE == 1-row=%d",
+          cudaGetErrorName(cce), cs.message.c_str(), int(!armed_after_capture), int(ec));
+    check(us.ok() && armed && eu && ok1 && guards_ok(yu) && guards_ok(y1),
+          "P12 F1 uncaptured rows=16 k=2048 arms the 16-row SMEM cap (armed=%d, cap=%u B), BITWISE == 1-row=%d (%s)",
+          int(armed), cap, int(eu), us.message.c_str());
+    check(warm && ew && guards_ok(yw),
+          "P12 F1 warm-cap CUDA Graph capture rows=16 k=2048 (cap=%u B): capture/instantiate/launch OK (%s / %s), "
+          "BITWISE == 1-row=%d",
+          cap, cudaGetErrorName(wce), ws.message.c_str(), int(ew));
+}
+
 void prop_gemv16_and_shared_moe(uint32_t trials) {
     section("P12 16-row exact GEMV slices (BITWISE vs R=1) + shared-expert QuantKind dispatch (exact / mma)");
     begin_property(12);
+    // (0) F1: cold / warm CUDA Graph capture of a 16-row slice (resets the per-device cap cache first, since P1..P11
+    //     already armed it through uncaptured launches).
+    prop_gemv16_graph_capture();
     // (a) 16-row GEMV slices: explicit SMEM-boundary cases + randomized rows 9..33. K % 256 != 0 (64, 192, 320,
     //     1984 = 63488 B opt-in SMEM, 2112 = 67584 B -> __ldg) exercises the 64-col scalar dot path of
     //     qw4_nvfp4_gemv<16>; K % 256 == 0 the vectorized one.

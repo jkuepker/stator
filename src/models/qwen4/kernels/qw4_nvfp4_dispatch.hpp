@@ -396,6 +396,15 @@ Status launch_nvfp4_gemv(void* stream, const Qw4Nvfp4GemvParams& p, const uint16
                          const uint8_t* s_block, const float* s_tensor, void* y, uint16_t* hc_x,
                          const uint16_t* hc_inj);
 
+// 16-row GEMV opt-in SMEM cap (qw4_nvfp4_exact.cu). prewarm_gemv16_smem arms the per-device cap (64 KiB opt-in via
+// cudaFuncSetAttribute) when `stream` is NOT capturing; on a capturing stream it is a no-op (cold) / atomic load (warm),
+// so it never invalidates a CUDA Graph capture. Called by every launch_nvfp4_gemv, nvfp4_moe_mma and
+// nvfp4_dense_gemm_w4a8 (uncaptured prefill arms it before decode graphs are captured).
+void prewarm_gemv16_smem(void* stream) noexcept;
+// Test-only: forget the armed caps (the function attribute itself stays set) / read the current device's armed cap.
+void reset_gemv16_smem_cache_for_test() noexcept;
+bool gemv16_smem_cap_cached(uint32_t* cap) noexcept;
+
 // qw4_nvfp4_dequant_to_fp8_row (qw4_nvfp4_mma.cu): w [n, k/2] + s_block [n, k/16] (+ s_tensor[0] or tensor_scale)
 // -> w_fp8 [n, k] E4M3 (16B aligned) + row_scale [n] F32. One warp per row; k % 64 == 0, w 8B aligned.
 Status launch_nvfp4_dequant_to_fp8_row(void* stream, const uint8_t* w, const uint8_t* s_block, const float* s_tensor,

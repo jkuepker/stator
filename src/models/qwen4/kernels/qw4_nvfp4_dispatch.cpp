@@ -713,6 +713,7 @@ bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs
     }
 
     void* st = s.raw_stream();
+    detail::prewarm_gemv16_smem(st); // arm the 16-row exact-GEMV SMEM cap while uncaptured (no-op if capturing)
 
     // 1. Router logits + shared-expert scalar gate: bitwise replicas of the exact GEMV (routing == exact path).
     QW4N_MTRY(prefill::detail::launch_prefill_gemv_rows(st, gemv_params(R, E, D, D, E), a.x.dev_ptr<const uint16_t>(),
@@ -817,6 +818,8 @@ bool nvfp4_dense_gemm_w4a8(CudaStream& s, const Nvfp4DenseMmaArgs& a, Status* er
         }
     }
 
+    // Uncaptured prefill arms the 16-row exact-GEMV SMEM cap before decode graphs are captured (no-op if capturing).
+    detail::prewarm_gemv16_smem(s.raw_stream());
     // 1. NVFP4_G16 -> FP8 E4M3 [n, k] + F32 row_scale [n] (scratch only).
     const BufferView wf = a.w_fp8_scratch.slice(0u, nk);
     const BufferView rs = a.w_row_scale_scratch.slice(0u, uint64_t(a.n) * 4u);

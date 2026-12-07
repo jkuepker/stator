@@ -933,21 +933,36 @@ static_assert(q4::kQw4Nvfp4Gemv16Rows == kNvfp4GemvMaxRows, "16-row GEMV slice m
 // per device (idempotent, thread-safe: racing first calls perform the same attribute set); the cap is then re-read via
 // cudaFuncGetAttributes so a refused opt-in yields the default limit minus the kernel's static SMEM, and a launch is
 // never sized beyond what the driver accepts. 0 => always the `__ldg` path.
+//
+// CUDA Graph safety: once armed, the cap is a lock-free atomic load after cudaGetDevice (both capture-safe). The
+// attribute calls themselves are NOT legal while `stream` is capturing (they would invalidate the capture with
+// cudaErrorStreamCaptureUnsupported), so a cold call on a capturing stream returns 0 (bit-identical `__ldg` path)
+// WITHOUT caching, and a later uncaptured call (any nvfp4_gemv_exact launch, nvfp4_moe_mma, nvfp4_dense_gemm_w4a8 or
+// prewarm_gemv16_smem) arms it.
 constexpr uint32_t kGemv16SmemOptIn = 65536u; // 16 rows * 2048 cols * 2 B
+constexpr int      kMaxCachedDevs   = 16;
 
-uint32_t gemv16_dyn_smem_cap() noexcept {
+std::atomic<uint32_t> g_gemv16_cap_plus_one[kMaxCachedDevs]{}; // 0 = not armed, else cap + 1
+
+uint32_t gemv16_dyn_smem_cap(cudaStream_t stream) noexcept {
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
         (void)cudaGetLastError();
         return 0u;
     }
-    static constexpr int         kMaxCachedDevs = 16;
-    static std::atomic<uint32_t> s_cap_plus_one[kMaxCachedDevs]{};
     if (dev < kMaxCachedDevs) {
-        const uint32_t cached = s_cap_plus_one[dev].load(std::memory_order_acquire);
+        const uint32_t cached = g_gemv16_cap_plus_one[dev].load(std::memory_order_acquire);
         if (cached != 0u) {
             return cached - 1u;
         }
+    }
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const cudaError_t       ce     = cudaStreamIsCapturing(stream, &cap_st);
+    if (ce != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+        if (ce != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+        return 0u; // cold + capturing (or unknown): no attribute calls, no caching
     }
     if (cudaFuncSetAttribute(q4::qw4_nvfp4_gemv<q4::kQw4Nvfp4Gemv16Rows>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              static_cast<int>(kGemv16SmemOptIn)) != cudaSuccess) {
@@ -962,18 +977,44 @@ uint32_t gemv16_dyn_smem_cap() noexcept {
     }
     cap = cap < kGemv16SmemOptIn ? cap : kGemv16SmemOptIn;
     if (dev < kMaxCachedDevs) {
-        s_cap_plus_one[dev].store(cap + 1u, std::memory_order_release);
+        g_gemv16_cap_plus_one[dev].store(cap + 1u, std::memory_order_release);
     }
     return cap;
 }
 
 } // namespace
 
+void prewarm_gemv16_smem(void* stream) noexcept {
+    (void)gemv16_dyn_smem_cap(as_stream(stream));
+}
+
+void reset_gemv16_smem_cache_for_test() noexcept {
+    for (auto& c : g_gemv16_cap_plus_one) {
+        c.store(0u, std::memory_order_release);
+    }
+}
+
+bool gemv16_smem_cap_cached(uint32_t* cap) noexcept {
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxCachedDevs) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    const uint32_t c = g_gemv16_cap_plus_one[dev].load(std::memory_order_acquire);
+    if (c != 0u && cap != nullptr) {
+        *cap = c - 1u;
+    }
+    return c != 0u;
+}
+
 Status launch_nvfp4_gemv(void* stream, const Qw4Nvfp4GemvParams& p, const uint16_t* x, const uint8_t* w,
                          const uint8_t* s_block, const float* s_tensor, void* y, uint16_t* hc_x,
                          const uint16_t* hc_inj) {
     const uint32_t R = q4::qw4_minu(p.rows, kNvfp4GemvMaxRows);
     const dim3     grid(q4::qw4_ceil_div(p.n, 8u));
+    // Arm (or read) the 16-row SMEM cap on every launch: uncaptured decode / prefill calls arm it before any 16-row
+    // slice gets captured into a CUDA Graph; when armed this is cudaGetDevice + one atomic load.
+    const uint32_t smem16_cap = gemv16_dyn_smem_cap(as_stream(stream));
     if (R == 1u) {
         q4::qw4_nvfp4_gemv_r1<<<grid, dim3(256), 0, as_stream(stream)>>>(x, w, s_block, s_tensor, y, hc_x, hc_inj, p);
         return last_launch("qw4_nvfp4_gemv_r1");
@@ -982,7 +1023,7 @@ Status launch_nvfp4_gemv(void* stream, const Qw4Nvfp4GemvParams& p, const uint16
     if (R > QW4_MAX_ROWS) {
         // rows 9..16: one 16-row slice. SMEM x cache iff R * K * 2 bytes fit the opt-in cap, else `__ldg` (same bits).
         const uint64_t need = total_vecs * uint64_t(sizeof(uint4));
-        const size_t   smem = (need > 0u && need <= uint64_t(gemv16_dyn_smem_cap())) ? size_t(need) : 0u;
+        const size_t   smem = (need > 0u && need <= uint64_t(smem16_cap)) ? size_t(need) : 0u;
         q4::qw4_nvfp4_gemv<q4::kQw4Nvfp4Gemv16Rows><<<grid, dim3(256), smem, as_stream(stream)>>>(
             x, w, s_block, s_tensor, y, hc_x, hc_inj, p);
         return last_launch("qw4_nvfp4_gemv<16>");
