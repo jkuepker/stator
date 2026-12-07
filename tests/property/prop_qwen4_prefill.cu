@@ -764,6 +764,29 @@ void prop_attn(uint32_t trials) {
         check(t1 && t2 && e1.ok() && e2.ok() && same(out_split, out_tc, ob) && guards_ok(out_tc) &&
                   guards_ok(out_split),
               "%s: split at %u bitwise == single call; canaries intact", nm.c_str(), sp);
+        if (!sparse) {
+            Buf out_simt = make_buf(ob), out_simt_split = make_buf(ob);
+            setenv("STATOR_NO_V10_QSA_TC", "1", 1);
+            bool   ts = false, ts1 = false, ts2 = false;
+            Status es, es1, es2;
+            (void)run_frame([&](CudaStream& s) {
+                ts = pf::prefill_qsa_attn(s, attn_args(f, out_simt, 0, rows), &es);
+                return es;
+            });
+            if (check(ts && es.ok(), "%s [SIMT rollback]: taken (%s)", nm.c_str(), es.message.c_str())) {
+                tol_bf16(nm + " [SIMT rollback]", out_simt.as<uint16_t>(), out_ref.as<uint16_t>(),
+                         size_t(rows) * H * hd);
+                (void)run_frame([&](CudaStream& s) {
+                    ts1 = pf::prefill_qsa_attn(s, attn_args(f, out_simt_split, 0, sp), &es1);
+                    ts2 = pf::prefill_qsa_attn(s, attn_args(f, out_simt_split, sp, rows - sp), &es2);
+                    return Status::Ok();
+                });
+                check(ts1 && ts2 && es1.ok() && es2.ok() && same(out_simt_split, out_simt, ob) &&
+                          guards_ok(out_simt) && guards_ok(out_simt_split),
+                      "%s [SIMT rollback]: split at %u bitwise == single call; canaries intact", nm.c_str(), sp);
+            }
+            unsetenv("STATOR_NO_V10_QSA_TC");
+        }
     }
 }
 
@@ -1109,16 +1132,20 @@ void prop_qsa_tc(uint32_t extra_trials) {
     section("P8 qw4_qsa_attn_prefill_tc vs STATOR_NO_V10_QSA_TC=1");
     static const uint32_t kRows[] = {1u, 3u, 17u, 64u, 128u, 513u, 1024u, 2048u};
     static const uint32_t kPos0[] = {0u, 19u, 256u};
-    static const uint32_t kHd[]   = {128u, 256u};
+    static const uint32_t kHd[]   = {96u, 128u, 160u, 256u};
     static const uint32_t kG[]    = {1u, 3u, 4u, 8u, 20u};
     static const uint32_t kHk[]   = {1u, 2u, 4u};
     static const uint32_t kPt[]   = {8u, 16u, 32u, 64u};
 
-    // Live env re-read check: toggle STATOR_NO_V10_QSA_TC without restart and verify determinism.
+    // Live env re-read check: toggle STATOR_NO_V10_QSA_TC without restart and verify kernel switch + determinism.
     {
         const Attn     f  = make_dense_attn(256u, 16u, 2u, 32u, 19u, 17u);
         const uint64_t ob = uint64_t(f.rows) * f.H * f.hd * 2u;
         Buf tc1 = make_buf(ob), tc2 = make_buf(ob), simt1 = make_buf(ob), simt2 = make_buf(ob);
+        std::memset(tc1.as<uint8_t>(), 0xEE, size_t(ob));
+        std::memset(tc2.as<uint8_t>(), 0xEE, size_t(ob));
+        std::memset(simt1.as<uint8_t>(), 0xEE, size_t(ob));
+        std::memset(simt2.as<uint8_t>(), 0xEE, size_t(ob));
         unsetenv(kQsaTcDisableEnv);
         const Status st_tc1 =
             run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, tc1, 0u, f.rows)); });
@@ -1133,15 +1160,16 @@ void prop_qsa_tc(uint32_t extra_trials) {
             run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, simt2, 0u, f.rows)); });
         unsetenv(kQsaTcDisableEnv);
         check(st_tc1.ok() && st_tc2.ok() && st_s1.ok() && st_s2.ok() && same(tc1, tc2, ob) &&
-                  same(simt1, simt2, ob) && guards_ok(tc1) && guards_ok(simt1),
-              "P8 env live re-read: toggling STATOR_NO_V10_QSA_TC is deterministic, canaries intact");
+                  same(simt1, simt2, ob) && !same(tc1, simt1, ob) && guards_ok(tc1) && guards_ok(simt1),
+              "P8 env live re-read: toggling STATOR_NO_V10_QSA_TC switches TC/SIMT deterministically, canaries intact");
     }
 
-    const uint32_t total = uint32_t(sizeof(kRows) / sizeof(kRows[0])) + extra_trials;
+    uint32_t       diff_count = 0u;
+    const uint32_t total      = uint32_t(sizeof(kRows) / sizeof(kRows[0])) + extra_trials;
     for (uint32_t t = 0u; t < total; ++t) {
         const uint32_t rows = (t < 8u) ? kRows[t] : g_rng.pick(kRows);
         const uint32_t pos0 = (t < 8u) ? kPos0[t % 3u] : g_rng.pick(kPos0);
-        const uint32_t hd   = (t < 8u) ? kHd[t & 1u] : g_rng.pick(kHd);
+        const uint32_t hd   = (t < 8u) ? ((t & 1u) != 0u ? 256u : 128u) : g_rng.pick(kHd);
         const uint32_t G    = (t < 8u) ? kG[t % 5u] : g_rng.pick(kG);
         const uint32_t Hk   = (G == 20u) ? 1u : g_rng.pick(kHk);
         const uint32_t H    = G * Hk;
@@ -1153,6 +1181,8 @@ void prop_qsa_tc(uint32_t extra_trials) {
 
         Buf out_simt = make_buf(ob);
         Buf out_tc   = make_buf(ob);
+        std::memset(out_simt.as<uint8_t>(), 0xEE, size_t(ob));
+        std::memset(out_tc.as<uint8_t>(), 0xEE, size_t(ob));
 
         setenv(kQsaTcDisableEnv, "1", 1);
         const Status st_simt = run_frame([&](CudaStream& s) {
@@ -1180,11 +1210,15 @@ void prop_qsa_tc(uint32_t extra_trials) {
             continue;
         }
 
+        if (!same(out_tc, out_simt, ob)) {
+            ++diff_count;
+        }
         tol_qsa_tc(nm, out_tc.as<uint16_t>(), out_simt.as<uint16_t>(), size_t(rows) * H * hd);
         check(guards_ok(out_tc) && guards_ok(out_simt), "%s: canaries intact", nm.c_str());
 
         if (rows >= 17u) {
             Buf            out_split = make_buf(ob);
+            std::memset(out_split.as<uint8_t>(), 0xEE, size_t(ob));
             const uint32_t sp        = g_rng.range(8u, rows - 8u);
             const Status   st_sp     = run_frame([&](CudaStream& s) {
                 Status     e1, e2;
@@ -1201,6 +1235,8 @@ void prop_qsa_tc(uint32_t extra_trials) {
                   "%s: split at %u bitwise == single call; canaries intact", nm.c_str(), sp);
         }
     }
+    check(diff_count > 0u, "P8 dispatch proof: TC and STATOR_NO_V10_QSA_TC=1 differed bitwise in %u/%u trials",
+          diff_count, total);
 }
 
 } // namespace

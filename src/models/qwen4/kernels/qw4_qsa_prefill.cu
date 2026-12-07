@@ -283,6 +283,7 @@ __global__ void qw4_qsa_attn_prefill(const uint16_t* q, const uint16_t* gate, co
 //   * Epilogue == contract §6.3: out = rA(rA(o / l) * rA(sigmoid(gate))). Empty visible set => 0 (never NaN).
 // ===============================================================================================================
 inline constexpr uint32_t kQw4ApTcBc = 64u;
+static_assert(kQw4ApMaxD == 256u && kQw4ApTcBc == 64u, "TC swizzle shifts assume 256 max head_dim and 64 keys");
 
 __device__ __forceinline__ uint32_t qw4a_ld32(const uint16_t* p) {
     return *reinterpret_cast<const uint32_t*>(p);
