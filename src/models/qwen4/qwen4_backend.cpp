@@ -8,6 +8,7 @@
 #include "qwen4_config.hpp"
 #include "qwen4_constants.hpp"
 #include "qwen4_graph.hpp"
+#include "kernels/qw4_graph_ctrl.cuh"
 
 #include "stator/engine.hpp"
 #include "stator/format.hpp"
@@ -74,7 +75,8 @@ public:
         d.supported_kv_mask = bit(KVDtype::BF16);
         d.default_max_model_len = 65536;
         d.max_model_len_cap = 1048576;
-        d.default_prefill_chunk = kMaxPassRows; // engine pass rows are capped at kMaxPassRows (multiple of 64)
+        d.default_prefill_chunk =
+            qw4_env_flag_set("STATOR_NO_V10_CHUNK2048") ? 1024u : kMaxPassRows; // capped at 1024 or kMaxPassRows (multiple of 64)
         d.default_busy_chunk = 256;
         d.per_slot_wired_state_bytes = kLegacyPerSlotWiredBudget;
         *out = std::move(d);
