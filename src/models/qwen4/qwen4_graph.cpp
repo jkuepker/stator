@@ -243,7 +243,7 @@ struct Qwen4Engine::Impl {
         uint32_t          seq_id = 0;
         SequenceKVState*  kv = nullptr;
         Qwen4SlotState*   st = nullptr;
-        uint32_t          state_idx = 0;
+        uint32_t          state_idx = UINT32_MAX;
         std::vector<int32_t> toks;
         uint32_t          prompt_len = 0;
         uint32_t          gen = 0;
@@ -252,6 +252,7 @@ struct Qwen4Engine::Impl {
         Clock::time_point t0, t_dec;
         bool              done = false;
         bool              prefilling = false;
+        bool              acquired = false;
         uint32_t          prefill_done = 0;
         // v0.8: set to false (STICKY) the first time worker_loop routes this request through the batched R = 1 decode
         // (concurrency >= 2) instead of serial MTP spec_step. decode_batch never writes the MTP KV / QSA plane or
@@ -269,7 +270,6 @@ struct Qwen4Engine::Impl {
     std::condition_variable queue_cv;
     std::deque<Pending>     pending;
     std::vector<Active>     active;    // worker thread only
-    uint32_t                prefill_rr_cursor = 0;
     std::thread             worker;
     bool                    stop_req = false;
     std::atomic<bool>       running{false};
@@ -1766,7 +1766,7 @@ struct Qwen4Engine::Impl {
         ev.metrics = a.m;
         ev.error_message = std::move(err);
         if (a.kv != nullptr) release(a.seq_id, a.kv, a.state_idx);
-        set_status(a.state_idx, false, 0, 0, 0);
+        if (a.state_idx != UINT32_MAX) set_status(a.state_idx, false, 0, 0, 0);
         {
             std::lock_guard<std::mutex> lk(state_mu);
             metrics.requests_running = metrics.requests_running > 0 ? metrics.requests_running - 1 : 0;
@@ -1826,29 +1826,9 @@ struct Qwen4Engine::Impl {
             return false;
         }
         a.seq_id = next_seq_id++;
-        Status st = acquire(a.seq_id, &a.kv, &a.st, &a.state_idx);
-        if (!st.ok()) {
-            a.kv = nullptr;
-            finish(a, FinishReason::Error, {}, st.message);
-            return false;
-        }
-        st = sync_async_commit();
-        if (!st.ok()) {
-            finish(a, FinishReason::Error, {}, st.message);
-            return false;
-        }
-        PrefixMatch m;
-        st = lookup(a.kv, a.req.prompt_tokens.data(), P, &m);
-        if (!st.ok()) {
-            finish(a, FinishReason::Error, {}, st.message);
-            return false;
-        }
-        a.m.cached_tokens = m.matched_tokens;
-        a.m.ssd_load_ms = m.ssd_load_ms;
-        a.m.ssd_read_bytes = m.ssd_read_bytes;
-        set_status(a.state_idx, true, P, m.matched_tokens, 0);
         a.prefilling = true;
-        a.prefill_done = m.matched_tokens;
+        a.acquired = false;
+        a.prefill_done = 0;
         active.push_back(std::move(a));
         return true;
     }
@@ -1858,6 +1838,31 @@ struct Qwen4Engine::Impl {
         if (a.req.cancel_flag && a.req.cancel_flag->load(std::memory_order_relaxed)) {
             finish(a, FinishReason::Cancelled, {});
             return;
+        }
+        if (!a.acquired) {
+            Status st = acquire(a.seq_id, &a.kv, &a.st, &a.state_idx);
+            if (!st.ok()) {
+                a.kv = nullptr;
+                finish(a, FinishReason::Error, {}, st.message);
+                return;
+            }
+            st = sync_async_commit();
+            if (!st.ok()) {
+                finish(a, FinishReason::Error, {}, st.message);
+                return;
+            }
+            PrefixMatch m;
+            st = lookup(a.kv, a.req.prompt_tokens.data(), a.prompt_len, &m);
+            if (!st.ok()) {
+                finish(a, FinishReason::Error, {}, st.message);
+                return;
+            }
+            a.m.cached_tokens = m.matched_tokens;
+            a.m.ssd_load_ms = m.ssd_load_ms;
+            a.m.ssd_read_bytes = m.ssd_read_bytes;
+            set_status(a.state_idx, true, a.prompt_len, m.matched_tokens, 0);
+            a.prefill_done = m.matched_tokens;
+            a.acquired = true;
         }
         const uint32_t chunk =
             std::clamp<uint32_t>((max_rows / kResumeGranularity) * kResumeGranularity, kResumeGranularity, R);
@@ -2321,22 +2326,33 @@ struct Qwen4Engine::Impl {
                 else decoding_reqs.push_back(&a);
             }
 
-            if (!prefilling_reqs.empty()) {
-                const uint32_t n_pre = static_cast<uint32_t>(prefilling_reqs.size());
-                const uint32_t rr_idx = prefill_rr_cursor % n_pre;
-                Active* target = prefilling_reqs[rr_idx];
+            // FCFS prefill chunk: advance the head prefilling request by one chunk so req #0 completes and captures
+            // its prefix-cache snapshot while active slots < 4, allowing subsequent burst requests to hit cache;
+            // meanwhile any already-decoding requests interleave one decode step on every loop iteration.
+            Active* prefill_target = nullptr;
+            uint32_t live_pre = 0;
+            for (Active* ap : prefilling_reqs) {
+                if (!ap->done && !ap->acquired && ap->req.cancel_flag &&
+                    ap->req.cancel_flag->load(std::memory_order_relaxed)) {
+                    finish(*ap, FinishReason::Cancelled, {});
+                    continue;
+                }
+                if (!ap->done) {
+                    if (prefill_target == nullptr) prefill_target = ap;
+                    ++live_pre;
+                }
+            }
+            if (prefill_target != nullptr) {
                 uint32_t chunk_rows = R;
                 if (!decoding_reqs.empty()) {
-                    chunk_rows = std::clamp<uint32_t>(256u, kResumeGranularity, R);
-                } else if (n_pre >= 2u) {
+                    const uint32_t busy_target =
+                        (cfg.busy_chunk >= kResumeGranularity && cfg.busy_chunk < R) ? cfg.busy_chunk : 256u;
+                    chunk_rows = std::clamp<uint32_t>((busy_target / kResumeGranularity) * kResumeGranularity,
+                                                      kResumeGranularity, R);
+                } else if (live_pre >= 2u) {
                     chunk_rows = std::clamp<uint32_t>(512u, kResumeGranularity, R);
                 }
-                prefill_step(*target, chunk_rows);
-                if (!target->done && target->prefilling) {
-                    prefill_rr_cursor = rr_idx + 1u;
-                } else {
-                    prefill_rr_cursor = rr_idx;
-                }
+                prefill_step(*prefill_target, chunk_rows);
             }
 
             if (!decoding_reqs.empty()) {

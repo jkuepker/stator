@@ -1727,7 +1727,8 @@ struct StreamCollector {
 
 constexpr uint64_t synth_align_up(uint64_t v, uint64_t a) { return ((v + a - 1ull) / a) * a; }
 
-bool write_synth_qwen4_bundle(const std::string& path, QuantKind dense_quant, uint64_t seed) {
+bool write_synth_qwen4_bundle(const std::string& path, QuantKind dense_quant, uint64_t seed,
+                             bool include_mtp = false) {
     constexpr uint32_t V = 256, D = 128, L = 2, HC = 4, Rank = 64, W = HC * D;
     constexpr uint32_t Hq = 4, Hk = 2, Hd = 256, LinK = 2, LinV = 4, C = (2 * LinK + LinV) * 128;
     constexpr uint32_t Ih = 2, Qd = 128, QkW = (Ih + 1) * Qd, E = 4, Iff = 128, Is = 128;
@@ -1848,6 +1849,31 @@ bool write_synth_qwen4_bundle(const std::string& path, QuantKind dense_quant, ui
         add_dense(p + "input_mix_weight_up.weight", W, Rank);
         if (inject) add_bf16(p + "block_inject_weight.weight", 2, HC, W, 0.05f, 0.0f);
     };
+    auto add_mlp = [&](const std::string& mp) {
+        add_bf16(mp + "gate.weight", 2, E, D, 0.1f, 0.0f);
+        add_dense(mp + "shared_expert.gate_proj.weight", Is, D);
+        add_dense(mp + "shared_expert.up_proj.weight", Is, D);
+        add_dense(mp + "shared_expert.down_proj.weight", D, Is);
+        add_bf16(mp + "shared_expert_gate.weight", 1, D, 0, 0.05f, 0.0f);
+        add_nvfp4_experts(mp, "gate_proj", Iff, D);
+        add_nvfp4_experts(mp, "up_proj", Iff, D);
+        add_nvfp4_experts(mp, "down_proj", D, Iff);
+    };
+    auto add_full_layer = [&](const std::string& lp) {
+        add_hc(lp + "attn_hyper_connection.", true);
+        add_hc(lp + "mlp_hyper_connection.", true);
+        const std::string ap = lp + "self_attn.";
+        add_dense(ap + "q_proj.weight", 2u * Hq * Hd, D);
+        add_dense(ap + "k_proj.weight", Hk * Hd, D);
+        add_dense(ap + "v_proj.weight", Hk * Hd, D);
+        add_dense(ap + "o_proj.weight", D, Hq * Hd);
+        add_bf16(ap + "q_norm.weight", 1, Hd, 0, 0.05f, 0.5f);
+        add_bf16(ap + "k_norm.weight", 1, Hd, 0, 0.05f, 0.5f);
+        add_dense(ap + "indexer.index_qk_proj.weight", QkW, D);
+        add_bf16(ap + "indexer.q_layernorm.weight", 1, Qd, 0, 0.05f, 0.5f);
+        add_bf16(ap + "indexer.k_layernorm.weight", 1, Qd, 0, 0.05f, 0.5f);
+        add_mlp(lp + "mlp.");
+    };
 
     add_bf16("model.language_model.embed_tokens.weight", 2, V, D, 0.25f, 0.0f);
     add_bf16("lm_head.weight", 2, V, D, 0.25f, 0.0f);
@@ -1855,9 +1881,9 @@ bool write_synth_qwen4_bundle(const std::string& path, QuantKind dense_quant, ui
 
     for (uint32_t l = 0; l < L; ++l) {
         const std::string lp = "model.language_model.layers." + std::to_string(l) + ".";
-        add_hc(lp + "attn_hyper_connection.", true);
-        add_hc(lp + "mlp_hyper_connection.", true);
         if (l == 0) {
+            add_hc(lp + "attn_hyper_connection.", true);
+            add_hc(lp + "mlp_hyper_connection.", true);
             const std::string gp = lp + "linear_attn.";
             add_dense(gp + "in_proj_qkv.weight", C, D);
             add_dense(gp + "in_proj_z.weight", LinV * 128u, D);
@@ -1868,42 +1894,35 @@ bool write_synth_qwen4_bundle(const std::string& path, QuantKind dense_quant, ui
             add_bf16(gp + "dt_bias", 1, LinV, 0, 0.1f, 0.0f);
             add_bf16(gp + "norm.weight", 1, 128, 0, 0.05f, 0.5f);
             add_dense(gp + "out_proj.weight", D, LinV * 128u);
+            add_mlp(lp + "mlp.");
         } else {
-            const std::string ap = lp + "self_attn.";
-            add_dense(ap + "q_proj.weight", 2u * Hq * Hd, D);
-            add_dense(ap + "k_proj.weight", Hk * Hd, D);
-            add_dense(ap + "v_proj.weight", Hk * Hd, D);
-            add_dense(ap + "o_proj.weight", D, Hq * Hd);
-            add_bf16(ap + "q_norm.weight", 1, Hd, 0, 0.05f, 0.5f);
-            add_bf16(ap + "k_norm.weight", 1, Hd, 0, 0.05f, 0.5f);
-            add_dense(ap + "indexer.index_qk_proj.weight", QkW, D);
-            add_bf16(ap + "indexer.q_layernorm.weight", 1, Qd, 0, 0.05f, 0.5f);
-            add_bf16(ap + "indexer.k_layernorm.weight", 1, Qd, 0, 0.05f, 0.5f);
+            add_full_layer(lp);
         }
-        const std::string mp = lp + "mlp.";
-        add_bf16(mp + "gate.weight", 2, E, D, 0.1f, 0.0f);
-        add_dense(mp + "shared_expert.gate_proj.weight", Is, D);
-        add_dense(mp + "shared_expert.up_proj.weight", Is, D);
-        add_dense(mp + "shared_expert.down_proj.weight", D, Is);
-        add_bf16(mp + "shared_expert_gate.weight", 1, D, 0, 0.05f, 0.0f);
-        add_nvfp4_experts(mp, "gate_proj", Iff, D);
-        add_nvfp4_experts(mp, "up_proj", Iff, D);
-        add_nvfp4_experts(mp, "down_proj", D, Iff);
+    }
+    if (include_mtp) {
+        add_dense("mtp.fc_embedding.weight", D, D);
+        add_dense("mtp.fc_hidden.weight", D, D);
+        add_bf16("mtp.pre_fc_norm_embedding.weight", 1, D, 0, 0.05f, 0.0f);
+        add_bf16("mtp.pre_fc_norm_hidden.weight", 1, W, 0, 0.05f, 0.0f);
+        add_hc("mtp.hyper_connection_mixer.", false);
+        add_full_layer("mtp.layers.0.");
     }
 
     const std::string json =
-        R"({"schema":"stator.bundle/v2","family":"qwen4","family_config_version":1,)"
-        R"("dims":{"hidden_size":128,"vocab_size":256,"num_hidden_layers":2,"hc_count":4,"hc_lowrank":64,)"
-        R"("num_attention_heads":4,"num_key_value_heads":2,"head_dim":256,)"
-        R"("linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":128,)"
-        R"("linear_value_head_dim":128,"linear_conv_kernel_dim":4,)"
-        R"("num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":128,)"
-        R"("shared_expert_intermediate_size":128,"indexer_n_heads":2,"indexer_head_dim":128,)"
-        R"("indexer_kv_heads":1,"indexer_budget":16,"indexer_compress_ratio":4,)"
-        R"("norm_topk_prob":true,"rms_norm_eps":1e-6,"output_gate_type":"sigmoid","tie_word_embeddings":false,)"
-        R"("full_attention_interval":2,"layer_types":["linear_attention","full_attention"],)"
-        R"("rope_parameters":{"partial_rotary_factor":0.25,"rope_theta":10000000.0,"mrope_section":[11,11,10]},)"
-        R"("eos_token_id":250,"bos_token_id":1,"mtp_num_hidden_layers":0},"mtp":{"included":false}})";
+        std::string(
+            R"({"schema":"stator.bundle/v2","family":"qwen4","family_config_version":1,)"
+            R"("dims":{"hidden_size":128,"vocab_size":256,"num_hidden_layers":2,"hc_count":4,"hc_lowrank":64,)"
+            R"("num_attention_heads":4,"num_key_value_heads":2,"head_dim":256,)"
+            R"("linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":128,)"
+            R"("linear_value_head_dim":128,"linear_conv_kernel_dim":4,)"
+            R"("num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":128,)"
+            R"("shared_expert_intermediate_size":128,"indexer_n_heads":2,"indexer_head_dim":128,)"
+            R"("indexer_kv_heads":1,"indexer_budget":16,"indexer_compress_ratio":4,)"
+            R"("norm_topk_prob":true,"rms_norm_eps":1e-6,"output_gate_type":"sigmoid","tie_word_embeddings":false,)"
+            R"("full_attention_interval":2,"layer_types":["linear_attention","full_attention"],)"
+            R"("rope_parameters":{"partial_rotary_factor":0.25,"rope_theta":10000000.0,"mrope_section":[11,11,10]},)"
+            R"("eos_token_id":250,"bos_token_id":1,"mtp_num_hidden_layers":)") +
+        (include_mtp ? "1" : "0") + R"(},"mtp":{"included":)" + (include_mtp ? "true" : "false") + R"(}})";
 
     StatorHeader hdr{};
     std::memcpy(hdr.magic, kStatorMagic, sizeof(hdr.magic));
@@ -1936,17 +1955,19 @@ bool write_synth_qwen4_bundle(const std::string& path, QuantKind dense_quant, ui
 }
 
 Status open_synth_engine(const std::string& bundle, uint32_t prefill_chunk, bool prefix_cache,
-                         std::unique_ptr<Qwen4Engine>* out) {
+                         std::unique_ptr<Qwen4Engine>* out, SpecMode spec_mode = SpecMode::Off) {
     EngineConfig cfg;
     cfg.model_path          = bundle;
     cfg.family              = ModelFamily::Qwen4;
     cfg.max_model_len       = 4096;
     cfg.max_num_seqs        = 16;
     cfg.prefill_chunk       = prefill_chunk;
+    cfg.busy_chunk          = 256;
     cfg.kv_page_tokens      = 256;
     cfg.ram_cache_max_bytes = 64ULL << 20;
     cfg.enable_prefix_cache = prefix_cache;
-    cfg.spec.mode           = SpecMode::Off;
+    cfg.spec.mode           = spec_mode;
+    cfg.spec.max_draft_k    = 3;
     BundleInfo info;
     Status st = peek_bundle_info(bundle, &info);
     if (!st.ok()) return st;
@@ -2008,13 +2029,22 @@ bool waves_equal(const EngineWave& a, const EngineWave& b, const std::vector<uin
     return true;
 }
 
+void wait_engine_idle(Engine& e) {
+    for (int i = 0; i < 200; ++i) {
+        if (e.metrics_snapshot().requests_running == 0u) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
     const std::string base =
         "prop_batch_longctx_synth_" + std::to_string(static_cast<unsigned long>(::getpid()));
     TempFileGuard nvfp4_guard{base + "_nvfp4.stator"};
     TempFileGuard fp8_guard{base + "_fp8.stator"};
+    TempFileGuard mtp_guard{base + "_nvfp4_mtp.stator"};
     if (!write_synth_qwen4_bundle(nvfp4_guard.path, QuantKind::NVFP4_G16, 0xA11CE001ULL) ||
-        !write_synth_qwen4_bundle(fp8_guard.path, QuantKind::FP8_PerRow, 0xA11CE002ULL)) {
+        !write_synth_qwen4_bundle(fp8_guard.path, QuantKind::FP8_PerRow, 0xA11CE002ULL) ||
+        !write_synth_qwen4_bundle(mtp_guard.path, QuantKind::NVFP4_G16, 0xA11CE003ULL, /*include_mtp=*/true)) {
         std::fprintf(stderr, "FAIL: could not write synthetic Qwen4 v2 bundles\n");
         return false;
     }
@@ -2107,10 +2137,12 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
                 }
                 EngineWave w_on, w_off;
                 {
+                    wait_engine_idle(*eng);
                     EnvGuard g("STATOR_NO_V10_INTERLEAVE", nullptr);
                     w_on = run_engine_wave(*eng, ps, mts);
                 }
                 {
+                    wait_engine_idle(*eng);
                     EnvGuard g("STATOR_NO_V10_INTERLEAVE", "1");
                     w_off = run_engine_wave(*eng, ps, mts);
                 }
@@ -2118,52 +2150,60 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
             }
             check_cond(il_ok, "v1.0 interleave: T=0 token parity across c=1,2,4,8 vs STATOR_NO_V10_INTERLEAVE=1");
 
-            // 2b. Mid-prefill cancellation safety
+            // 2b. Mid-prefill cancellation safety (prefix_cache=false so kv_pages_used must return to 0)
             {
-                EnvGuard g("STATOR_NO_V10_INTERLEAVE", nullptr);
-                Rng      rng(0xCA11CE11ULL);
-                const auto p_short0 = make_prompt(33, rng);
-                const auto p_long1  = make_prompt(1200, rng);
-                const auto p_long2  = make_prompt(1200, rng);
-                const auto p_short3 = make_prompt(193, rng);
+                std::unique_ptr<Qwen4Engine> eng_nopc;
+                const Status nst = open_synth_engine(nvfp4_guard.path, 2048, false, &eng_nopc);
+                bool cancel_ok = nst.ok() && eng_nopc != nullptr;
+                if (cancel_ok) {
+                    EnvGuard g("STATOR_NO_V10_INTERLEAVE", nullptr);
+                    Rng      rng(0xCA11CE11ULL);
+                    const auto p_short0 = make_prompt(33, rng);
+                    const auto p_long1  = make_prompt(1200, rng);
+                    const auto p_long2  = make_prompt(1200, rng);
+                    const auto p_short3 = make_prompt(193, rng);
 
-                const EngineWave ref_w = run_engine_wave(*eng, {p_short0, p_short3}, {16u, 16u});
-                auto c1 = std::make_shared<std::atomic<bool>>(false);
-                auto c2 = std::make_shared<std::atomic<bool>>(false);
-                StreamCollector col0, col1, col2, col3;
+                    const EngineWave ref_w = run_engine_wave(*eng_nopc, {p_short0, p_short3}, {16u, 16u});
+                    auto c1 = std::make_shared<std::atomic<bool>>(false);
+                    auto c2 = std::make_shared<std::atomic<bool>>(false);
+                    StreamCollector col0, col1, col2, col3;
 
-                auto submit_one = [&](uint64_t id, const std::vector<int32_t>& p, uint32_t mt,
-                                      std::shared_ptr<std::atomic<bool>> cf, StreamCollector& col) {
-                    GenerationRequest req;
-                    req.request_id           = id;
-                    req.prompt_tokens        = p;
-                    req.sampling.temperature = 0.0f;
-                    req.sampling.max_tokens  = mt;
-                    req.sampling.ignore_eos  = true;
-                    req.cancel_flag          = std::move(cf);
-                    return eng->submit(std::move(req), col.cb()).ok();
-                };
-                bool sub_ok = true;
-                sub_ok = sub_ok && submit_one(20001, p_short0, 16, nullptr, col0);
-                sub_ok = sub_ok && submit_one(20002, p_long1, 16, c1, col1);
-                sub_ok = sub_ok && submit_one(20003, p_long2, 16, c2, col2);
-                sub_ok = sub_ok && submit_one(20004, p_short3, 16, nullptr, col3);
-                // Wait until short request 0 emits token 0, then cancel long requests 1 & 2 mid-prefill.
-                (void)col0.wait_tokens(1, 30);
-                c1->store(true, std::memory_order_relaxed);
-                c2->store(true, std::memory_order_relaxed);
-                const bool done_ok = col0.wait_done(60) && col1.wait_done(60) && col2.wait_done(60) && col3.wait_done(60);
-                const PrometheusSnapshot snap = eng->metrics_snapshot();
-                const bool cancel_ok = sub_ok && done_ok && col0.fr == FinishReason::Length &&
-                                       col3.fr == FinishReason::Length && col0.toks == ref_w.toks[0] &&
-                                       col3.toks == ref_w.toks[1] &&
-                                       (col1.fr == FinishReason::Cancelled || col1.fr == FinishReason::Length) &&
-                                       (col2.fr == FinishReason::Cancelled || col2.fr == FinishReason::Length) &&
-                                       snap.requests_running == 0u && snap.kv_pages_used == 0u;
+                    auto submit_one = [&](uint64_t id, const std::vector<int32_t>& p, uint32_t mt,
+                                          std::shared_ptr<std::atomic<bool>> cf, StreamCollector& col) {
+                        GenerationRequest req;
+                        req.request_id           = id;
+                        req.prompt_tokens        = p;
+                        req.sampling.temperature = 0.0f;
+                        req.sampling.max_tokens  = mt;
+                        req.sampling.ignore_eos  = true;
+                        req.cancel_flag          = std::move(cf);
+                        return eng_nopc->submit(std::move(req), col.cb()).ok();
+                    };
+                    bool sub_ok = true;
+                    sub_ok = sub_ok && submit_one(20001, p_short0, 16, nullptr, col0);
+                    sub_ok = sub_ok && submit_one(20002, p_long1, 16, c1, col1);
+                    sub_ok = sub_ok && submit_one(20003, p_long2, 16, c2, col2);
+                    sub_ok = sub_ok && submit_one(20004, p_short3, 16, nullptr, col3);
+                    // Wait until short request 0 emits token 0, then cancel long requests 1 & 2 mid-prefill/queued.
+                    (void)col0.wait_tokens(1, 30);
+                    c1->store(true, std::memory_order_relaxed);
+                    c2->store(true, std::memory_order_relaxed);
+                    const bool done_ok =
+                        col0.wait_done(60) && col1.wait_done(60) && col2.wait_done(60) && col3.wait_done(60);
+                    wait_engine_idle(*eng_nopc);
+                    const PrometheusSnapshot snap = eng_nopc->metrics_snapshot();
+                    cancel_ok = sub_ok && done_ok && col0.fr == FinishReason::Length &&
+                                col3.fr == FinishReason::Length && col0.toks == ref_w.toks[0] &&
+                                col3.toks == ref_w.toks[1] &&
+                                (col1.fr == FinishReason::Cancelled || col1.fr == FinishReason::Length) &&
+                                (col2.fr == FinishReason::Cancelled || col2.fr == FinishReason::Length) &&
+                                snap.requests_running == 0u && snap.kv_pages_used == 0u;
+                    eng_nopc->stop();
+                }
                 check_cond(cancel_ok, "v1.0 interleave: mid-prefill cancellation releases slots/KV & keeps survivors exact");
             }
 
-            // 2c. Prefix-cache reuse parity under interleaved scheduling
+            // 2c. Prefix-cache reuse parity (both pre-warmed and cold concurrent burst)
             {
                 Rng  rng(0xBEEFCAFEULL);
                 auto shared_pref = make_prompt(256, rng);
@@ -2182,10 +2222,12 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
                 const std::vector<uint32_t>             mts   = {16u, 16u, 16u, 16u};
                 EngineWave w_on, w_off;
                 {
+                    wait_engine_idle(*eng);
                     EnvGuard g("STATOR_NO_V10_INTERLEAVE", nullptr);
                     w_on = run_engine_wave(*eng, batch, mts);
                 }
                 {
+                    wait_engine_idle(*eng);
                     EnvGuard g("STATOR_NO_V10_INTERLEAVE", "1");
                     w_off = run_engine_wave(*eng, batch, mts);
                 }
@@ -2193,6 +2235,37 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
                                           w_on.metrics[1].cached_tokens >= 256u;
                 check_cond(cache_hit_ok && waves_equal(w_on, w_off, mts),
                            "v1.0 interleave: prefix-cache reuse hits >= 256 & matches STATOR_NO_V10_INTERLEAVE=1");
+
+                // Cold simultaneous c=4 burst sharing a 512-token prefix: FCFS + deferred acquire/lookup captures
+                // snapshot on req 0 while active slots < 4 so reqs 1..3 hit the cache in the same burst.
+                std::unique_ptr<Qwen4Engine> eng_burst;
+                const Status bst = open_synth_engine(nvfp4_guard.path, 2048, true, &eng_burst);
+                bool burst_ok = bst.ok() && eng_burst != nullptr;
+                if (burst_ok) {
+                    auto burst_pref = make_prompt(512, rng);
+                    std::vector<std::vector<int32_t>> bp(4, burst_pref);
+                    for (uint32_t i = 0; i < 4u; ++i) {
+                        auto suf = make_prompt(24u + i * 13u, rng);
+                        bp[i].insert(bp[i].end(), suf.begin(), suf.end());
+                    }
+                    EngineWave bw_on, bw_off;
+                    {
+                        EnvGuard g("STATOR_NO_V10_INTERLEAVE", nullptr);
+                        bw_on = run_engine_wave(*eng_burst, bp, mts);
+                    }
+                    {
+                        wait_engine_idle(*eng_burst);
+                        EnvGuard g("STATOR_NO_V10_INTERLEAVE", "1");
+                        bw_off = run_engine_wave(*eng_burst, bp, mts);
+                    }
+                    const bool hits = bw_on.metrics[0].cached_tokens == 0u &&
+                                      bw_on.metrics[1].cached_tokens >= 512u &&
+                                      bw_on.metrics[2].cached_tokens >= 512u &&
+                                      bw_on.metrics[3].cached_tokens >= 512u;
+                    burst_ok = hits && waves_equal(bw_on, bw_off, mts);
+                    eng_burst->stop();
+                }
+                check_cond(burst_ok, "v1.0 interleave: cold c=4 burst hits req 0's 512-tok snapshot & matches rollback");
             }
 
             // 2d. decode_batch sibling NVFP4 multi-GEMV parity vs STATOR_NO_V10_BATCH_MULTI=1 (c = 2, 4, 8, 16)
@@ -2205,14 +2278,17 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
                     for (uint32_t i = 0; i < c; ++i) ps[i] = make_prompt(16u + (i * 7u) % 48u, rng);
                     EngineWave w_on, w_off, w_re;
                     {
+                        wait_engine_idle(*eng);
                         EnvGuard g("STATOR_NO_V10_BATCH_MULTI", nullptr);
                         w_on = run_engine_wave(*eng, ps, mts);
                     }
                     {
+                        wait_engine_idle(*eng);
                         EnvGuard g("STATOR_NO_V10_BATCH_MULTI", "1");
                         w_off = run_engine_wave(*eng, ps, mts);
                     }
                     {
+                        wait_engine_idle(*eng);
                         EnvGuard g("STATOR_NO_V10_BATCH_MULTI", nullptr);
                         w_re = run_engine_wave(*eng, ps, mts);
                     }
@@ -2243,12 +2319,65 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
                 w_on = run_engine_wave(*eng_fp8, ps, mts);
             }
             {
+                wait_engine_idle(*eng_fp8);
                 EnvGuard g("STATOR_NO_V10_BATCH_MULTI", "1");
                 w_off = run_engine_wave(*eng_fp8, ps, mts);
             }
             check_cond(waves_equal(w_on, w_off, mts),
                        "v1.0 batch_multi (FP8_PerRow c=16 prequantized_x): T=0 parity vs STATOR_NO_V10_BATCH_MULTI=1");
             eng_fp8->stop();
+        }
+    }
+
+    // ---- 4. MTP + interleaved chunked prefill-decode parity (SpecMode::Mtp, AsyncCommit + chunk boundary) ---------
+    {
+        std::unique_ptr<Qwen4Engine> eng_mtp;
+        // prefix_cache=false ensures p_long (1100 tokens) always executes multi-chunk (256-row) prefill while req0
+        // is actively running MTP spec_step + AsyncCommit.
+        const Status st = open_synth_engine(mtp_guard.path, 2048, false, &eng_mtp, SpecMode::Mtp);
+        check_cond(st.ok() && eng_mtp != nullptr, "v1.0 open MTP synth Qwen4Engine");
+        if (st.ok() && eng_mtp) {
+            Rng rng(0x47504970ULL);
+            const auto p_short = make_prompt(33, rng);
+            const auto p_long  = make_prompt(1100, rng);
+            const std::vector<uint32_t> mts_2 = {24u, 16u};
+
+            // Reference with STATOR_NO_V10_INTERLEAVE=1
+            EngineWave w_ref_1, w_ref_2;
+            {
+                EnvGuard g("STATOR_NO_V10_INTERLEAVE", "1");
+                w_ref_1 = run_engine_wave(*eng_mtp, {p_short}, {24u});
+                w_ref_2 = run_engine_wave(*eng_mtp, {p_short, p_long}, mts_2);
+            }
+
+            // Interleaved ON: staggered c=2 (MTP spec_step + AsyncCommit running on req0 when req1 prefills 1100
+            // tokens in 256-row chunks) + simultaneous c=2 + follow-up c=1 (mtp_opt.reset() check).
+            bool mtp_ok = w_ref_1.all_finished && w_ref_2.all_finished && w_ref_1.metrics[0].spec_proposed > 0u;
+            {
+                wait_engine_idle(*eng_mtp);
+                EnvGuard g("STATOR_NO_V10_INTERLEAVE", nullptr);
+                StreamCollector col0, col1;
+                GenerationRequest r0, r1;
+                r0.request_id = 30001; r0.prompt_tokens = p_short;
+                r0.sampling.temperature = 0.0f; r0.sampling.max_tokens = 24u; r0.sampling.ignore_eos = true;
+                r1.request_id = 30002; r1.prompt_tokens = p_long;
+                r1.sampling.temperature = 0.0f; r1.sampling.max_tokens = 16u; r1.sampling.ignore_eos = true;
+                bool sub = eng_mtp->submit(std::move(r0), col0.cb()).ok();
+                (void)col0.wait_tokens(3, 30);
+                sub = sub && eng_mtp->submit(std::move(r1), col1.cb()).ok();
+                const bool done = col0.wait_done(120) && col1.wait_done(120);
+                mtp_ok = mtp_ok && sub && done && col0.fr == FinishReason::Length &&
+                         col1.fr == FinishReason::Length && col0.toks == w_ref_1.toks[0] &&
+                         col1.toks == w_ref_2.toks[1];
+
+                const EngineWave w_sim   = run_engine_wave(*eng_mtp, {p_short, p_long}, mts_2);
+                const EngineWave w_after = run_engine_wave(*eng_mtp, {p_short}, {24u});
+                mtp_ok = mtp_ok && waves_equal(w_sim, w_ref_2, mts_2) && waves_equal(w_after, w_ref_1, {24u}) &&
+                         w_after.metrics[0].spec_proposed > 0u;
+            }
+            check_cond(mtp_ok,
+                       "v1.0 interleave + SpecMode::Mtp (staggered AsyncCommit + c=2 + follow-up c=1): T=0 parity");
+            eng_mtp->stop();
         }
     }
     return all_ok;
