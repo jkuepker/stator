@@ -19,6 +19,9 @@ namespace stator::qwen4 {
 
 namespace detail {
 
+cudaError_t launch_bf16_gemv_pair(cudaStream_t s, const Qw4GemvPairParams& p, const uint16_t* x, const uint16_t* w0,
+                                  const uint16_t* w1, uint16_t* y0, uint16_t* y1);
+
 // =================================================================================================================
 // Sampler kernels (contract §9.6 / roadmap §9.10 / AGENTS.md §5)
 //   * Greedy: argmax with the LOWEST token id on exact ties; NaN never wins (+0 == -0 -> lower id).
@@ -456,6 +459,34 @@ Status Qwen4Kernels::bf16_gemv(CudaStream& s, const Bf16GemvArgs& a) const {
                                           yv.dev_ptr<void>(), hx, hi),
                  "bf16_gemv");
     }
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::bf16_gemv_pair(CudaStream& s, const Bf16GemvPairArgs& a) const {
+    QW4_REQUIRE(ready_, "bf16_gemv_pair: kernels not initialised");
+    const uint32_t xs  = or_default(a.x_stride, a.k);
+    const uint32_t y0s = or_default(a.y0_stride, a.n0);
+    const uint32_t y1s = or_default(a.y1_stride, a.n1);
+    QW4_REQUIRE(a.rows > 0u && a.rows <= QW4_MAX_ROWS, "bf16_gemv_pair: rows must be 1..8");
+    QW4_REQUIRE(a.n0 >= 1u && a.n0 <= 512u && a.n1 >= 1u && a.n1 <= 512u, "bf16_gemv_pair: n0 and n1 must be in [1, 512]");
+    QW4_REQUIRE(a.k >= 1024u && (a.k % 8u) == 0u && (xs % 8u) == 0u, "bf16_gemv_pair: k >= 1024 and k / x_stride multiples of 8 required");
+    QW4_REQUIRE(xs >= a.k && y0s >= a.n0 && y1s >= a.n1, "bf16_gemv_pair: stride smaller than row");
+    QW4_REQUIRE(has(a.w0, uint64_t(a.n0) * a.k * 2u) && has(a.w1, uint64_t(a.n1) * a.k * 2u), "bf16_gemv_pair: weight view too small");
+    QW4_REQUIRE(has(a.x, span(a.rows, xs, a.k, 2u)), "bf16_gemv_pair: x view too small");
+    QW4_REQUIRE(has(a.y0, span(a.rows, y0s, a.n0, 2u)) && has(a.y1, span(a.rows, y1s, a.n1, 2u)), "bf16_gemv_pair: y view too small");
+    QW4_REQUIRE(aligned(a.x, 16) && aligned(a.w0, 16) && aligned(a.w1, 16), "bf16_gemv_pair: x / w0 / w1 must be 16-byte aligned");
+    Qw4GemvPairParams p{};
+    p.n0        = a.n0;
+    p.n1        = a.n1;
+    p.k         = a.k;
+    p.rows      = a.rows;
+    p.x_stride  = xs;
+    p.y0_stride = y0s;
+    p.y1_stride = y1s;
+    QW4_CUDA(detail::launch_bf16_gemv_pair(raw(s), p, a.x.dev_ptr<const uint16_t>(), a.w0.dev_ptr<const uint16_t>(),
+                                           a.w1.dev_ptr<const uint16_t>(), a.y0.dev_ptr<uint16_t>(),
+                                           a.y1.dev_ptr<uint16_t>()),
+             "bf16_gemv_pair");
     return Status::Ok();
 }
 

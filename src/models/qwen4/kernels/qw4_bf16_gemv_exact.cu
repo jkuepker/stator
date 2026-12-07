@@ -69,18 +69,14 @@ __device__ __forceinline__ void qw4_bf16_gemv_store(uint32_t n, uint32_t r, floa
 }
 
 template <uint32_t MAX_R>
-__global__ void qw4_bf16_gemv_smalln(const uint16_t* x, const uint16_t* w, void* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4GemvParams p) {
-    __shared__ float ws[8][MAX_R];
-
+__device__ __forceinline__ void qw4_bf16_gemv_smalln_impl(const uint16_t* x, const uint16_t* w, void* y,
+                                                          uint16_t* hc_x, const uint16_t* hc_inj,
+                                                          const Qw4GemvParams& p, uint32_t n, float (*ws)[MAX_R]) {
     const uint32_t sg   = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t n    = blockIdx.x;
-    if (n >= p.n) {
-        return; // block-uniform
-    }
-    const uint32_t R  = qw4_minu(p.rows, MAX_R);
-    const uint32_t kv = p.k >> 3;
-    const uint4*   w4 = reinterpret_cast<const uint4*>(w) + uint64_t(n) * uint64_t(kv);
+    const uint32_t R    = qw4_minu(p.rows, MAX_R);
+    const uint32_t kv   = p.k >> 3;
+    const uint4*   w4   = reinterpret_cast<const uint4*>(w) + uint64_t(n) * uint64_t(kv);
 
     float acc[MAX_R];
 #pragma unroll
@@ -143,6 +139,36 @@ __global__ void qw4_bf16_gemv_smalln(const uint16_t* x, const uint16_t* w, void*
             qw4_bf16_gemv_store(n, r, s, y, hc_x, hc_inj, p);
         }
     }
+}
+
+template <uint32_t MAX_R>
+__global__ void qw4_bf16_gemv_smalln(const uint16_t* x, const uint16_t* w, void* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4GemvParams p) {
+    __shared__ float ws[8][MAX_R];
+
+    const uint32_t n = blockIdx.x;
+    if (n >= p.n) {
+        return; // block-uniform
+    }
+    qw4_bf16_gemv_smalln_impl<MAX_R>(x, w, y, hc_x, hc_inj, p, n, ws);
+}
+
+template <uint32_t MAX_R>
+__global__ void qw4_bf16_gemv_pair(const uint16_t* x, const uint16_t* w0, const uint16_t* w1, uint16_t* y0, uint16_t* y1, Qw4GemvPairParams pair) {
+    __shared__ float ws[8][MAX_R];
+
+    const bool     is_w1 = blockIdx.x >= pair.n0;
+    const uint32_t n     = is_w1 ? (blockIdx.x - pair.n0) : blockIdx.x;
+    const uint32_t n_lim = is_w1 ? pair.n1 : pair.n0;
+    if (n >= n_lim) {
+        return; // block-uniform
+    }
+    Qw4GemvParams p{};
+    p.n        = n_lim;
+    p.k        = pair.k;
+    p.rows     = pair.rows;
+    p.x_stride = pair.x_stride;
+    p.y_stride = is_w1 ? pair.y1_stride : pair.y0_stride;
+    qw4_bf16_gemv_smalln_impl<MAX_R>(x, is_w1 ? w1 : w0, is_w1 ? y1 : y0, nullptr, nullptr, p, n, ws);
 }
 
 template <uint32_t MAX_R>
@@ -261,18 +287,14 @@ __global__ void qw4_bf16_gemv(const uint16_t* x, const uint16_t* w, void* y, uin
     }
 }
 
-__global__ void qw4_bf16_gemv_smalln_r1(const uint16_t* x, const uint16_t* w, void* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4GemvParams p) {
-    __shared__ float ws[8];
-
+__device__ __forceinline__ void qw4_bf16_gemv_smalln_r1_impl(const uint16_t* x, const uint16_t* w, void* y,
+                                                             uint16_t* hc_x, const uint16_t* hc_inj,
+                                                             const Qw4GemvParams& p, uint32_t n, float* ws) {
     const uint32_t sg   = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t n    = blockIdx.x;
-    if (n >= p.n) {
-        return; // block-uniform
-    }
-    const uint32_t kv = p.k >> 3;
-    const uint4*   x4 = reinterpret_cast<const uint4*>(x);
-    const uint4*   w4 = reinterpret_cast<const uint4*>(w) + uint64_t(n) * uint64_t(kv);
+    const uint32_t kv   = p.k >> 3;
+    const uint4*   x4   = reinterpret_cast<const uint4*>(x);
+    const uint4*   w4   = reinterpret_cast<const uint4*>(w) + uint64_t(n) * uint64_t(kv);
 
     float    acc = 0.0f;
     uint32_t c   = sg * 32u + lane;
@@ -302,6 +324,34 @@ __global__ void qw4_bf16_gemv_smalln_r1(const uint16_t* x, const uint16_t* w, vo
         }
         qw4_bf16_gemv_store(n, 0u, sum, y, hc_x, hc_inj, p);
     }
+}
+
+__global__ void qw4_bf16_gemv_smalln_r1(const uint16_t* x, const uint16_t* w, void* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4GemvParams p) {
+    __shared__ float ws[8];
+
+    const uint32_t n = blockIdx.x;
+    if (n >= p.n) {
+        return; // block-uniform
+    }
+    qw4_bf16_gemv_smalln_r1_impl(x, w, y, hc_x, hc_inj, p, n, ws);
+}
+
+__global__ void qw4_bf16_gemv_pair_r1(const uint16_t* x, const uint16_t* w0, const uint16_t* w1, uint16_t* y0, uint16_t* y1, Qw4GemvPairParams pair) {
+    __shared__ float ws[8];
+
+    const bool     is_w1 = blockIdx.x >= pair.n0;
+    const uint32_t n     = is_w1 ? (blockIdx.x - pair.n0) : blockIdx.x;
+    const uint32_t n_lim = is_w1 ? pair.n1 : pair.n0;
+    if (n >= n_lim) {
+        return; // block-uniform
+    }
+    Qw4GemvParams p{};
+    p.n        = n_lim;
+    p.k        = pair.k;
+    p.rows     = 1u;
+    p.x_stride = pair.x_stride;
+    p.y_stride = is_w1 ? pair.y1_stride : pair.y0_stride;
+    qw4_bf16_gemv_smalln_r1_impl(x, is_w1 ? w1 : w0, is_w1 ? y1 : y0, nullptr, nullptr, p, n, ws);
 }
 
 __global__ void qw4_bf16_gemv_r1(const uint16_t* x, const uint16_t* w, void* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4GemvParams p) {
@@ -386,6 +436,22 @@ cudaError_t launch_bf16_gemv(cudaStream_t s, const Qw4GemvParams& p, const uint1
                 qw4_bf16_gemv<QW4_MAX_ROWS><<<grid, dim3(256), smem_bytes, s>>>(x, w, y, hc_x, hc_inj, p);
             }
         }
+    }
+    return cudaGetLastError();
+}
+
+cudaError_t launch_bf16_gemv_pair(cudaStream_t s, const Qw4GemvPairParams& p, const uint16_t* x, const uint16_t* w0,
+                                  const uint16_t* w1, uint16_t* y0, uint16_t* y1) {
+    const uint32_t R = qw4_minu(p.rows, QW4_MAX_ROWS);
+    const dim3     grid(p.n0 + p.n1);
+    if (R == 1u) {
+        qw4_bf16_gemv_pair_r1<<<grid, dim3(256), 0, s>>>(x, w0, w1, y0, y1, p);
+    } else if (R <= 2u) {
+        qw4_bf16_gemv_pair<2u><<<grid, dim3(256), 0, s>>>(x, w0, w1, y0, y1, p);
+    } else if (R <= 4u) {
+        qw4_bf16_gemv_pair<4u><<<grid, dim3(256), 0, s>>>(x, w0, w1, y0, y1, p);
+    } else {
+        qw4_bf16_gemv_pair<QW4_MAX_ROWS><<<grid, dim3(256), 0, s>>>(x, w0, w1, y0, y1, p);
     }
     return cudaGetLastError();
 }
