@@ -87,6 +87,18 @@ struct Qw4GemvParams {
     uint32_t _pad1;
 };
 
+// qw4_bf16_gemv_pair: y0[r, n0] = rA(W0[n0, :] . x[r, :]), y1[r, n1] = rA(W1[n1, :] . x[r, :]) (n0, n1 <= 512, k >= 1024)
+struct Qw4GemvPairParams {
+    uint32_t n0;
+    uint32_t n1;
+    uint32_t k;
+    uint32_t rows;
+    uint32_t x_stride;
+    uint32_t y0_stride;
+    uint32_t y1_stride;
+    uint32_t _pad0;
+};
+
 // qw4_moe_route: softmax_fp32(rA logits) -> top-k (value desc, id asc) -> w = rA(v / sum(v))
 struct Qw4RouteParams {
     uint32_t rows;
@@ -467,6 +479,7 @@ struct Qw4PleHashConsts {
 };
 
 static_assert(sizeof(Qw4GemvParams) == 48, "Qw4GemvParams layout");
+static_assert(sizeof(Qw4GemvPairParams) == 32, "Qw4GemvPairParams layout");
 static_assert(sizeof(Qw4RouteParams) == 16, "Qw4RouteParams layout");
 static_assert(sizeof(Qw4MoeUnionParams) == 16, "Qw4MoeUnionParams layout");
 static_assert(sizeof(Qw4MoeExpertParams) == 32, "Qw4MoeExpertParams layout");
@@ -614,6 +627,58 @@ struct Bf16GemvArgs {
     uint32_t   hc_count      = 4;
     uint32_t   hc_row_stride = 0; // 0 => hc_count * n
     uint32_t   inj_stride    = 0; // 0 => hc_count
+};
+
+// Fused small-N BF16 GEMV pair sharing input x: y0 = W0 . x, y1 = W1 . x (n0, n1 in [1, 512], k >= 1024, rows <= 8).
+struct Bf16GemvPairArgs {
+    BufferView x;              // BF16 [rows, x_stride]
+    BufferView w0;             // BF16 [n0, k]
+    BufferView w1;             // BF16 [n1, k]
+    BufferView y0;             // BF16 [rows, y0_stride]
+    BufferView y1;             // BF16 [rows, y1_stride]
+    uint32_t   rows      = 1;
+    uint32_t   n0        = 0;
+    uint32_t   n1        = 0;
+    uint32_t   k         = 0;
+    uint32_t   x_stride  = 0;
+    uint32_t   y0_stride = 0;
+    uint32_t   y1_stride = 0;
+};
+
+// Adaptive draft shortlist self-protection guard: disables shortlist truncation after >= 2 mid-vocab misses
+// (tokens in [shortlist_n, vocab - tail_rows)), while never disabling on [0, shortlist_n) or [vocab - tail_rows, vocab).
+struct DraftShortlistGuard {
+    uint32_t shortlist_n = 32768u;
+    uint32_t vocab       = 248320u;
+    uint32_t tail_rows   = 512u;
+    uint32_t misses      = 0u;
+    bool     active      = true;
+
+    void reset(uint32_t n, uint32_t v, uint32_t tail = 512u) noexcept {
+        shortlist_n = n;
+        vocab       = v;
+        tail_rows   = tail;
+        misses      = 0u;
+        active      = true;
+    }
+
+    void observe_miss(int32_t bonus_tok) noexcept {
+        if (!active || shortlist_n == 0u || uint64_t(shortlist_n) + tail_rows >= vocab) {
+            return;
+        }
+        const int64_t tok = static_cast<int64_t>(bonus_tok);
+        if (tok >= static_cast<int64_t>(shortlist_n) &&
+            tok < static_cast<int64_t>(vocab - tail_rows)) {
+            ++misses;
+            if (misses >= 2u) {
+                active = false;
+            }
+        }
+    }
+
+    uint32_t effective_shortlist_n() const noexcept {
+        return (active && shortlist_n > 0u && uint64_t(shortlist_n) + tail_rows < vocab) ? shortlist_n : 0u;
+    }
 };
 
 // Generic FP8_Block128 GEMV (W E4M3 [n, k], S F32 [n/128, k/128]). Any row count.
@@ -1127,6 +1192,7 @@ public:
 
     // Dense / FP8 GEMV
     Status bf16_gemv(CudaStream& s, const Bf16GemvArgs& a) const;
+    Status bf16_gemv_pair(CudaStream& s, const Bf16GemvPairArgs& a) const;
     Status fp8b128_gemv(CudaStream& s, const Fp8GemvArgs& a) const;
 
     // MoE

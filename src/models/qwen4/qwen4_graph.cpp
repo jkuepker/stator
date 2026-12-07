@@ -210,6 +210,8 @@ struct Qwen4Engine::Impl {
     uint32_t             batch_step_seq   = 0;
     bool                 batch_lt_warmed[kMaxBatchDecode + 1]{};
     bool                 batch_fp8_warmed[kMaxBatchDecode + 1]{};
+    bool                 async_commit_inflight = false;
+    bool                 async_tail_inflight   = false;
 
     // ---- scratch -------------------------------------------------------------------------------------------
     // `host` buffers are pinned zero-copy (read by the CPU after a stream sync); everything else is device memory.
@@ -253,7 +255,8 @@ struct Qwen4Engine::Impl {
         // (concurrency >= 2) instead of serial MTP spec_step. decode_batch never writes the MTP KV / QSA plane or
         // spec_xprev, so letting the request return to spec_step would read stale MTP state (KV pages are not zeroed on
         // reuse) and feed junk drafts into the engine-global mtp_opt acceptance tracker. Never reset to true.
-        bool              mtp_eligible = true;
+        bool                mtp_eligible = true;
+        DraftShortlistGuard shortlist_guard;
     };
     struct Pending {
         GenerationRequest req;
@@ -458,7 +461,18 @@ struct Qwen4Engine::Impl {
     // =========================================================================================================
     // Encoding helpers
     // =========================================================================================================
-    Status commit_wait() { return stream->synchronize(); }
+    Status commit_wait() {
+        const Status st = stream->synchronize();
+        if (st.ok()) {
+            async_commit_inflight = false;
+            async_tail_inflight   = false;
+        }
+        return st;
+    }
+
+    Status sync_async_commit() {
+        return async_commit_inflight ? commit_wait() : Status::Ok();
+    }
 
     Status hc_read(const HcWeights& hw, uint64_t row0, uint32_t rows, bool inj, const BufferView& x_in,
                    bool allow_tc = false) {
@@ -613,6 +627,28 @@ struct Qwen4Engine::Impl {
         return true;
     }
 
+    static bool smalln_pair_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_SMALLN_PAIR"); }
+    static bool commit_graph_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_COMMIT_GRAPH"); }
+    static bool async_commit_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_ASYNC_COMMIT"); }
+    static constexpr uint8_t kCommitVerifyStepKind = 4u;
+    static_assert(kCommitVerifyStepKind != kBatchDecodeStepKind,
+                  "commit_verify GraphKey::step_kind must not collide with batch_decode");
+    static_assert(kCommitVerifyStepKind > 2u,
+                  "commit_verify GraphKey::step_kind must not collide with decode/verify/draft");
+
+    Status encode_gdn_ba(uint32_t rows, const GdnWeights& G, uint32_t Hv, bool tc) {
+        if (!tc && smalln_pair_enabled() && rows <= QW4_MAX_ROWS && D >= 1024u && (D % 8u) == 0u &&
+            Hv >= 1u && Hv <= 512u && (sc.x_in.view().dev_addr % 16u) == 0u &&
+            (G.b.dev_addr % 16u) == 0u && (G.a.dev_addr % 16u) == 0u) {
+            Bf16GemvPairArgs pa{};
+            pa.x = sc.x_in.view(); pa.w0 = G.b; pa.w1 = G.a; pa.y0 = sc.gb.view(); pa.y1 = sc.ga.view();
+            pa.rows = rows; pa.n0 = Hv; pa.n1 = Hv; pa.k = D;
+            return k.bf16_gemv_pair(*stream, pa);
+        }
+        Q4_TRY(gemv(sc.x_in.view(), G.b, sc.gb.view(), rows, Hv, D, false, false, tc));
+        return gemv(sc.x_in.view(), G.a, sc.ga.view(), rows, Hv, D, false, false, tc);
+    }
+
     Status encode_gdn(const PassReq& p, const LayerWeights& L) {
         const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim(), rows = p.rows;
         const GdnWeights& G = L.gdn;
@@ -626,8 +662,7 @@ struct Qwen4Engine::Impl {
         }
         Q4_TRY(gemv(sc.x_in.view(), G.qkv, sc.mixed.view(), rows, C, D, false, false, tc, prequant_x));
         Q4_TRY(gemv(sc.x_in.view(), G.z, sc.z.view(), rows, Hv * 128u, D, false, false, tc, prequant_x));
-        Q4_TRY(gemv(sc.x_in.view(), G.b, sc.gb.view(), rows, Hv, D, false, false, tc));
-        Q4_TRY(gemv(sc.x_in.view(), G.a, sc.ga.view(), rows, Hv, D, false, false, tc));
+        Q4_TRY(encode_gdn_ba(rows, G, Hv, tc));
         const uint64_t cs = uint64_t(3) * C * 2, ss = uint64_t(Hv) * 128u * 128u * 4u;
         const uint32_t trb = gdn_tape_row_bytes(Hk, Hv);
         Qwen4SlotState& st = *p.st;
@@ -1072,7 +1107,12 @@ struct Qwen4Engine::Impl {
             }
         }
         const uint32_t cap_rows = p.pos0 + p.rows + (mtp_on ? 1u : 0u); // MTP prefill rows sit one position ahead
-        if (p.mode != Mode::Verify) Q4_TRY(mgr->ensure_capacity(*p.kv, std::min(cap_rows, cfg.max_model_len)));
+        if (p.mode != Mode::Verify) {
+            Q4_TRY(sync_async_commit());
+            Q4_TRY(mgr->ensure_capacity(*p.kv, std::min(cap_rows, cfg.max_model_len)));
+        } else {
+            Q4_TRY(sync_async_commit());
+        }
         for (uint32_t f = 0; f < kvv.size(); ++f) kvv[f] = get_full_layer_kv_views(*mgr, *p.kv, f);
         if (!p.ids_view.valid()) {
             if (p.ids == nullptr) return Status::Err(ErrorCode::InvalidArgument, "qwen4: null host token ids");
@@ -1301,7 +1341,7 @@ struct Qwen4Engine::Impl {
     // MTP speculative step (contract §8.4)
     // =========================================================================================================
     // Commit the first `n_commit` rows of a verify pass (n_commit = accepted drafts + 1, 1 <= n_commit <= R) by
-    // flip-or-replay. All work is stream-ordered; the caller synchronises once afterwards.
+    // flip-or-replay. All work is stream-ordered (no redundant host sync; finish() / slot reuse synchronises).
     // `xprev_saved`: the caller already enqueued the st->spec_xprev copy of verify row n_commit - 1 (v0.7 (C): it must be
     // taken BEFORE the deferred j = K MTP row, which reuses sc.X).
     Status commit_verify(SequenceKVState* kv, Qwen4SlotState* st, uint32_t R_rows, uint32_t n_commit, uint32_t P_c,
@@ -1310,62 +1350,96 @@ struct Qwen4Engine::Impl {
         const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim();
         const uint64_t cs = uint64_t(3) * C * 2, ss = uint64_t(Hv) * 128u * 128u * 4u;
         const uint32_t trb = gdn_tape_row_bytes(Hk, Hv);
-        if (mc.num_gdn() > 0) {
-            for (uint32_t g = 0; g < mc.num_gdn(); ++g) {
-                if (!partial) continue;
-                const BufferView tape = st->gdn_tape.slice(uint64_t(g) * kGdnTapeRows * trb, uint64_t(n_commit) * trb);
-                GdnReplayArgs ra{};
-                ra.tape = tape; ra.state_in = st->gdn_state[st->gdn_cur].slice(g * ss, ss);
-                ra.state_out = st->gdn_state[st->gdn_cur ^ 1u].slice(g * ss, ss);
-                ra.accepted = n_commit; ra.hv = Hv; ra.hk = Hk; ra.tape_row_bytes = trb;
-                Q4_TRY(k.gdn_replay(*stream, ra));
-                RingCommitArgs rc{};
-                rc.old_state = st->gdn_conv[st->conv_cur].slice(g * cs, cs);
-                rc.rows = tape; rc.new_state = st->gdn_conv[st->conv_cur ^ 1u].slice(g * cs, cs);
-                rc.lags = 3; rc.channels = C; rc.accepted = n_commit; rc.src_row_bytes = trb;
-                rc.src_off_bytes = gdn_tape_mixed_off(Hk, Hv);
-                Q4_TRY(k.ring_commit(*stream, rc));
+        const uint32_t ih = mc.idx_heads, qk_w = (ih + 1u) * 128u;
+        const uint64_t tail_bytes = uint64_t(kQsaRatio) * kQsaDim * 2;
+        const uint32_t gdn_cur_cap = st->gdn_cur & 1u;
+        const uint32_t conv_cur_cap = st->conv_cur & 1u;
+        const uint32_t ple_cur_cap = st->ple_cur & 1u;
+
+        auto record_commit = [&](const Qw4StepCtrl* d_ctrl) -> Status {
+            if (mc.num_gdn() > 0 && partial) {
+                for (uint32_t g = 0; g < mc.num_gdn(); ++g) {
+                    const BufferView tape = st->gdn_tape.slice(uint64_t(g) * kGdnTapeRows * trb, uint64_t(n_commit) * trb);
+                    GdnReplayArgs ra{};
+                    ra.tape = tape; ra.state_in = st->gdn_state[gdn_cur_cap].slice(g * ss, ss);
+                    ra.state_out = st->gdn_state[gdn_cur_cap ^ 1u].slice(g * ss, ss);
+                    ra.accepted = n_commit; ra.hv = Hv; ra.hk = Hk; ra.tape_row_bytes = trb;
+                    Q4_TRY(k.gdn_replay(*stream, ra));
+                    RingCommitArgs rc{};
+                    rc.old_state = st->gdn_conv[conv_cur_cap].slice(g * cs, cs);
+                    rc.rows = tape; rc.new_state = st->gdn_conv[conv_cur_cap ^ 1u].slice(g * cs, cs);
+                    rc.lags = 3; rc.channels = C; rc.accepted = n_commit; rc.src_row_bytes = trb;
+                    rc.src_off_bytes = gdn_tape_mixed_off(Hk, Hv);
+                    Q4_TRY(k.ring_commit(*stream, rc));
+                }
             }
-            st->gdn_cur ^= 1u;   // full accept: the verify pass already wrote the post-R state into the spare half
-            st->conv_cur ^= 1u;
-        }
-        if (mc.ple.present) {
-            if (partial) {
+            if (mc.ple.present && partial) {
                 RingCommitArgs rc{};
-                rc.old_state = st->ple_ring[st->ple_cur]; rc.rows = sc.ple_gn.view();
-                rc.new_state = st->ple_ring[st->ple_cur ^ 1u]; rc.lags = kPleConvLags; rc.channels = W;
+                rc.old_state = st->ple_ring[ple_cur_cap]; rc.rows = sc.ple_gn.view();
+                rc.new_state = st->ple_ring[ple_cur_cap ^ 1u]; rc.lags = kPleConvLags; rc.channels = W;
                 rc.accepted = n_commit; rc.src_row_bytes = W * 2u; rc.src_off_bytes = 0;
                 Q4_TRY(k.ring_commit(*stream, rc));
             }
-            st->ple_cur ^= 1u;
+            // QSA tails: trunk full layers from the kept per-layer indexer-k rows, MTP from its draft rows.
+            for (uint32_t f = 0; f < mc.num_full(); ++f) {
+                const BufferView keep = sc.qk_keep.view(uint64_t(f) * kRowsPerStepMax * qk_w * 2u + uint64_t(ih) * 128u * 2u);
+                QsaTailCommitArgs tc{};
+                tc.k_rows = keep; tc.tail = st->qsa_tail.slice(f * tail_bytes, tail_bytes); tc.pos0 = P_c;
+                tc.accepted = n_commit; tc.k_stride = qk_w;
+                Q4_TRY(d_ctrl ? qw4_qsa_tail_commit_ctrl(*stream, d_ctrl, tc) : k.qsa_tail_commit(*stream, tc));
+            }
+            {
+                QsaTailCommitArgs tc{};
+                tc.k_rows = sc.mtp_krows.view(); tc.tail = st->qsa_tail.slice(uint64_t(mc.num_full()) * tail_bytes, tail_bytes);
+                tc.pos0 = P_c; tc.accepted = n_commit; tc.k_stride = kQsaDim;
+                Q4_TRY(d_ctrl ? qw4_qsa_tail_commit_ctrl(*stream, d_ctrl, tc) : k.qsa_tail_commit(*stream, tc));
+            }
+            // Pre-mixer stream of the last committed row is Xprev for the next draft.
+            if (!xprev_saved) {
+                Q4_TRY(stream->copy_d2d_async(st->spec_xprev, sc.X.view(uint64_t(n_commit - 1u) * W * 2u), uint64_t(W) * 2u));
+            }
+            return Status::Ok();
+        };
+
+        const bool has_layers = mc.num_gdn() > 0 || mc.ple.present || mc.num_full() > 0;
+        const uint32_t slot_idx = slot_index_of(st);
+        const bool use_graph =
+            has_layers && slot_idx < 256u && Qwen4CudaGraphRunner::graphs_enabled() && commit_graph_enabled();
+        if (use_graph) {
+            Qw4StepCtrl ctrl = qw4_make_step_ctrl(P_c, R_rows, mc.budget_groups());
+            ctrl.accepted = n_commit;
+            const uint8_t cur_flags = partial
+                ? static_cast<uint8_t>(gdn_cur_cap | (conv_cur_cap << 1) | (ple_cur_cap << 2))
+                : 0u;
+            GraphKey key{};
+            key.step_kind = kCommitVerifyStepKind;
+            key.rows = static_cast<uint16_t>(n_commit);
+            key.batch_bucket = static_cast<uint16_t>(R_rows);
+            key.spec_mode = static_cast<uint8_t>(slot_idx & 0xFFu);
+            key.flags = static_cast<uint8_t>(cur_flags | (xprev_saved ? 8u : 0u));
+            const Qw4StepCtrl* d_ctrl = graph_runner.device_ctrl();
+            Q4_TRY(graph_runner.run_step(*stream, key, ctrl, [&]() { return record_commit(d_ctrl); }));
+        } else {
+            Q4_TRY(record_commit(nullptr));
         }
-        // QSA tails: trunk full layers from the kept per-layer indexer-k rows, MTP from its draft rows.
-        const uint32_t ih = mc.idx_heads, qk_w = (ih + 1u) * 128u;
-        const uint64_t tail_bytes = uint64_t(kQsaRatio) * kQsaDim * 2;
-        for (uint32_t f = 0; f < mc.num_full(); ++f) {
-            const BufferView keep = sc.qk_keep.view(uint64_t(f) * kRowsPerStepMax * qk_w * 2u + uint64_t(ih) * 128u * 2u);
-            QsaTailCommitArgs tc{};
-            tc.k_rows = keep; tc.tail = st->qsa_tail.slice(f * tail_bytes, tail_bytes); tc.pos0 = P_c;
-            tc.accepted = n_commit; tc.k_stride = qk_w;
-            Q4_TRY(k.qsa_tail_commit(*stream, tc));
+
+        if (mc.num_gdn() > 0) {
+            st->gdn_cur ^= 1u;   // full accept: the verify pass already wrote the post-R state into the spare half
+            st->conv_cur ^= 1u;
         }
-        {
-            QsaTailCommitArgs tc{};
-            tc.k_rows = sc.mtp_krows.view(); tc.tail = st->qsa_tail.slice(uint64_t(mc.num_full()) * tail_bytes, tail_bytes);
-            tc.pos0 = P_c; tc.accepted = n_commit; tc.k_stride = kQsaDim;
-            Q4_TRY(k.qsa_tail_commit(*stream, tc));
-        }
-        // Pre-mixer stream of the last committed row is Xprev for the next draft.
-        if (!xprev_saved) {
-            Q4_TRY(stream->copy_d2d_async(st->spec_xprev, sc.X.view(uint64_t(n_commit - 1u) * W * 2u), uint64_t(W) * 2u));
-        }
+        if (mc.ple.present) st->ple_cur ^= 1u;
         for (uint32_t i = 0; i < n_commit; ++i) {
             st->ple_ctx[0] = st->ple_ctx[1];
             st->ple_ctx[1] = committed_ids[i];
         }
-        Q4_TRY(commit_wait());
         mgr->commit_open(*kv, n_commit);
         kv->seq_len = P_c + n_commit;
+        if (async_commit_enabled()) {
+            async_commit_inflight = true;
+            async_tail_inflight   = xprev_saved;
+        } else {
+            Q4_TRY(commit_wait());
+        }
         return Status::Ok();
     }
 
@@ -1444,6 +1518,13 @@ struct Qwen4Engine::Impl {
         if (K == 0) return Status::Err(ErrorCode::ContextOverflow, "qwen4: no room for a speculative step");
         const uint32_t R_rows = K + 1u;
         Qwen4SlotState* st = a.st;
+        const uint32_t needed_pages = (P_c + R_rows + pt - 1u) / pt;
+        if (async_commit_inflight &&
+            (async_tail_inflight || a.kv->full_page_ids.size() < needed_pages || P_c <= a.m.cached_tokens)) {
+            // Sync before ensure_capacity mutates mapped full_page_table_gpu while an in-flight deferred tail row
+            // (or CoW page reallocation) could be reading it.
+            Q4_TRY(commit_wait());
+        }
         Q4_TRY(mgr->ensure_capacity(*a.kv, P_c + R_rows));
         for (uint32_t f = 0; f < kvv.size(); ++f) kvv[f] = get_full_layer_kv_views(*mgr, *a.kv, f);
 
@@ -1455,6 +1536,9 @@ struct Qwen4Engine::Impl {
         if (mtp_opt.use_device_verdict()) {
             Q4_TRY(mtp_opt.prepare_chain(*stream, sc.mtp_pos.view(), sc.draft_tok.view(), K, P_c, anchor));
         } else {
+            // Host writes to zero-copy mapped sc.draft_tok / sc.mtp_pos must wait for any in-flight async commit /
+            // deferred tail MTP row before mutating them.
+            Q4_TRY(sync_async_commit());
             auto* mpos = static_cast<int32_t*>(sc.mtp_pos.host_ptr);
             dtok[0] = anchor;
             for (uint32_t j = 0; j <= K; ++j) { // K draft rows + the trailing KV-completion row
@@ -1540,6 +1624,9 @@ struct Qwen4Engine::Impl {
             accepted = n - 1u;
         }
         if (mtp_opt.use_device_verdict()) mtp_opt.observe(accepted, K);
+        if (greedy && accepted < K && !emitted->empty()) {
+            a.shortlist_guard.observe_miss(emitted->back());
+        }
 
         // ---- 3b. v0.7 (C): full accept => complete the MTP row at P_c + K now -----------------------------------------
         // Identical inputs to the eager-chain version: mtp_yprime[(K - 1) & 1], draft_tok[K], mtp_pos[K], mtp_tail_work
@@ -1605,6 +1692,7 @@ struct Qwen4Engine::Impl {
     }
 
     void finish(Active& a, FinishReason fr, const std::vector<int32_t>& last_tokens, std::string err = {}) {
+        if (stream) (void)commit_wait();
         a.m.completion_tokens = a.gen;
         a.m.decode_ms = a.gen > 0 ? ms_since(a.t_dec) : 0.0;
         TokenStreamEvent ev;
@@ -1656,6 +1744,7 @@ struct Qwen4Engine::Impl {
         const uint32_t P = static_cast<uint32_t>(a.req.prompt_tokens.size());
         a.prompt_len = P;
         a.m.prompt_tokens = P;
+        a.shortlist_guard.reset(32768u, V, 512u);
         a.seed = a.req.sampling.has_seed ? a.req.sampling.seed
                                          : (uint64_t(std::random_device{}()) << 32) ^ a.req.request_id;
         {
@@ -1755,6 +1844,13 @@ struct Qwen4Engine::Impl {
                 if (!ap->done) finish(*ap, FinishReason::Error, {}, st.message);
             }
         };
+        if (async_commit_inflight) {
+            const Status ws = commit_wait();
+            if (!ws.ok()) {
+                fail_all(ws);
+                return;
+            }
+        }
         auto* ids_host = static_cast<int32_t*>(sc.ids.host_ptr);
         for (uint32_t b = 0; b < B; ++b) {
             Active& a = *live[b];
@@ -1952,8 +2048,7 @@ struct Qwen4Engine::Impl {
                     const GdnWeights& G = L.gdn;
                     Q4_TRY(gemv(sc.x_in.view(), G.qkv, sc.mixed.view(), bucket, C, D, false, false, batch_tc));
                     Q4_TRY(gemv(sc.x_in.view(), G.z, sc.z.view(), bucket, Hv * 128u, D, false, false, batch_tc));
-                    Q4_TRY(gemv(sc.x_in.view(), G.b, sc.gb.view(), bucket, Hv, D));
-                    Q4_TRY(gemv(sc.x_in.view(), G.a, sc.ga.view(), bucket, Hv, D));
+                    Q4_TRY(encode_gdn_ba(bucket, G, Hv, false));
                     BatchGdnConvArgs bgc{};
                     bgc.mixed = sc.mixed.view(); bgc.w = G.conv; bgc.y = sc.conv_out.view();
                     bgc.batch_bucket = bucket; bgc.gdn_layer_idx = L.sub; bgc.channels = C;
@@ -2361,6 +2456,7 @@ Status Qwen4Engine::eval_prompt_logprobs(const std::vector<int32_t>& ids, uint32
                                  if (j < P) out->rows[j] = logprob_row(logits + size_t(r) * I.V, I.V, top_k, ids[j]);
                              }
                          });
+    if (I.stream) (void)I.commit_wait();
     I.release(seq, kv, idx);
     out->eval_ms = ms_since(t0);
     return s;
@@ -2500,6 +2596,7 @@ Status Qwen4Engine::debug_forward(const std::vector<int32_t>& ids, const DebugFo
             }
         }
     }
+    if (I.stream) (void)I.commit_wait();
     I.release(seq, kv, idx);
     return s;
 }

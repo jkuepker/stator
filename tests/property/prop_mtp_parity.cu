@@ -33,6 +33,7 @@
 
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
 #include "models/qwen4/qwen4_batch_decode.hpp"
+#include "models/qwen4/qwen4_cuda_graph.hpp"
 #include "models/qwen4/qwen4_graph.hpp"
 #include "models/qwen4/qwen4_mtp_opt.hpp"
 
@@ -471,6 +472,85 @@ void prop_env_and_optimizer() {
         }
         chk(t.bad == 0, "decode_verdict validates range of m and the -1 padding of verdict[m+2 .. K+1] (%zu bad)", t.bad);
     }
+}
+
+void prop_draft_shortlist_guard() {
+    section("Property 3d (v0.9): DraftShortlistGuard mid-vocab miss tracking and reset");
+    Tally t;
+    {
+        DraftShortlistGuard g;
+        if (!g.active || g.shortlist_n != 32768u || g.vocab != 248320u || g.tail_rows != 512u ||
+            g.misses != 0u || g.effective_shortlist_n() != 32768u) {
+            t.fail("default DraftShortlistGuard state unexpected");
+        }
+    }
+    for (uint32_t trial = 0; trial < 200; ++trial) {
+        const uint32_t vocab = 64u + g_rng.below(248320u);
+        const uint32_t tail  = 16u + g_rng.below(std::min<uint32_t>(512u, vocab / 3u));
+        const uint32_t n     = 8u + g_rng.below(vocab - tail - 10u);
+        DraftShortlistGuard g;
+        g.reset(n, vocab, tail);
+        if (!g.active || g.misses != 0u || g.effective_shortlist_n() != n) {
+            t.fail("trial %u: reset did not restore active state", trial);
+            continue;
+        }
+        // Tokens in [0, n), [vocab - tail, vocab), and negative ids must never disable or increment misses.
+        for (uint32_t i = 0; i < 60; ++i) {
+            int32_t tok = 0;
+            const uint32_t sel = g_rng.below(4);
+            if (sel == 0u) tok = static_cast<int32_t>(g_rng.below(n));
+            else if (sel == 1u) tok = static_cast<int32_t>(vocab - tail + g_rng.below(tail));
+            else if (sel == 2u) tok = (i & 1u) ? static_cast<int32_t>(n - 1u) : static_cast<int32_t>(vocab - tail);
+            else tok = -1 - static_cast<int32_t>(g_rng.below(100));
+            g.observe_miss(tok);
+            if (!g.active || g.misses != 0u || g.effective_shortlist_n() != n) {
+                t.fail("trial %u: non-mid token %d altered guard (n=%u V=%u tail=%u)", trial, tok, n, vocab, tail);
+                break;
+            }
+        }
+        // First mid-vocab miss in [n, vocab - tail) keeps active = true.
+        const uint32_t mid_span = vocab - tail - n;
+        const int32_t  miss0 = static_cast<int32_t>(n + (trial == 0u ? 0u : g_rng.below(mid_span)));
+        g.observe_miss(miss0);
+        if (!g.active || g.misses != 1u || g.effective_shortlist_n() != n) {
+            t.fail("trial %u: single mid miss should keep guard active (misses=%u)", trial, g.misses);
+        }
+        // Extra in-shortlist / tail tokens after 1 miss do not trigger disable.
+        g.observe_miss(0);
+        g.observe_miss(static_cast<int32_t>(vocab - 1u));
+        if (!g.active || g.misses != 1u) {
+            t.fail("trial %u: in-shortlist/tail token after 1 miss disabled guard", trial);
+        }
+        // Second mid-vocab miss flips active = false.
+        const int32_t miss1 = static_cast<int32_t>(n + (trial == 0u ? (mid_span - 1u) : g_rng.below(mid_span)));
+        g.observe_miss(miss1);
+        if (g.active || g.misses != 2u || g.effective_shortlist_n() != 0u) {
+            t.fail("trial %u: second mid miss did not disable guard", trial);
+        }
+        // Stays disabled on further observations until reset().
+        g.observe_miss(0);
+        if (g.active || g.effective_shortlist_n() != 0u) {
+            t.fail("trial %u: guard re-enabled without reset", trial);
+        }
+        g.reset(n, vocab, tail);
+        if (!g.active || g.misses != 0u || g.effective_shortlist_n() != n) {
+            t.fail("trial %u: second reset failed", trial);
+        }
+    }
+    // Degenerate shapes (n == 0 or n + tail >= vocab) never disable and report effective_shortlist_n() == 0.
+    {
+        DraftShortlistGuard g;
+        g.reset(0u, 1000u, 512u);
+        g.observe_miss(100);
+        g.observe_miss(200);
+        if (!g.active || g.effective_shortlist_n() != 0u) t.fail("n=0 guard mutated");
+        g.reset(600u, 1000u, 512u);
+        g.observe_miss(700);
+        g.observe_miss(800);
+        if (!g.active || g.effective_shortlist_n() != 0u) t.fail("n+tail>=vocab guard mutated");
+    }
+    chk(t.bad == 0, "DraftShortlistGuard: [0, n) & [V-tail, V) never disable, 2 mid-vocab misses disable, reset restores (%zu bad)",
+        t.bad);
 }
 
 // =================================================================================================================
@@ -1440,6 +1520,51 @@ void prop_mtp_auto_batch_engine() {
         chk(every_spec, "rollback keeps every concurrent request on spec_step (spec_proposed > 0 for all 4)");
         proposed_rollback = tg.proposed_total + st.proposed_total;
     }
+    {
+        bool ok_cg_on = true;
+        bool ok_cg_off = true;
+        bool ok_pair_off = true;
+        {
+            EnvGuard unset_cg("STATOR_NO_V09_COMMIT_GRAPH", nullptr);
+            EnvGuard unset_sp("STATOR_NO_V09_SMALLN_PAIR", nullptr);
+            for (size_t i = 0; i < prompts.size(); ++i) {
+                const Wave w = run_wave(*on, {prompts[i]}, {kShort}, false);
+                ok_cg_on     = ok_cg_on && all_match(w, {ref[i]}, {kShort}) && w.proposed[0] > 0;
+            }
+        }
+        {
+            EnvGuard set_cg("STATOR_NO_V09_COMMIT_GRAPH", "1");
+            for (size_t i = 0; i < prompts.size(); ++i) {
+                const Wave w = run_wave(*on, {prompts[i]}, {kShort}, false);
+                ok_cg_off    = ok_cg_off && all_match(w, {ref[i]}, {kShort}) && w.proposed[0] > 0;
+            }
+        }
+        {
+            EnvGuard set_sp("STATOR_NO_V09_SMALLN_PAIR", "1");
+            for (size_t i = 0; i < prompts.size(); ++i) {
+                const Wave w = run_wave(*on, {prompts[i]}, {kShort}, false);
+                ok_pair_off  = ok_pair_off && all_match(w, {ref[i]}, {kShort}) && w.proposed[0] > 0;
+            }
+        }
+        chk(ok_cg_on && ok_cg_off, "v0.9 c=1 commit_graph ON vs STATOR_NO_V09_COMMIT_GRAPH=1: T=0 tokens == spec off");
+        chk(ok_pair_off, "v0.9 c=1 STATOR_NO_V09_SMALLN_PAIR=1: T=0 tokens == spec off");
+        // Alternating c=1 MTP (slot 0, with draft rejections) <-> c=2/c=4 batch decode regression for GraphKey::step_kind
+        // isolation (Blocker 1: kCommitVerifyStepKind = 4 vs kBatchDecodeStepKind = 3).
+        bool ok_alt = true;
+        {
+            EnvGuard unset_cg("STATOR_NO_V09_COMMIT_GRAPH", nullptr);
+            EnvGuard unset_ab("STATOR_NO_V08_MTP_AUTO_BATCH", nullptr);
+            const Wave w1a = run_wave(*on, {prompts[0]}, {kShort}, false);
+            const Wave w2  = run_wave(*on, {prompts[0], prompts[1]}, {kShort, kShort}, false);
+            const Wave w1b = run_wave(*on, {prompts[0]}, {kShort}, false);
+            const Wave w4  = run_wave(*on, prompts, max_toks, false);
+            ok_alt = all_match(w1a, {ref[0]}, {kShort}) && w1a.proposed[0] > 0 &&
+                     all_match(w2, {ref[0], ref[1]}, {kShort, kShort}) &&
+                     all_match(w1b, {ref[0]}, {kShort}) && w1b.proposed[0] > 0 &&
+                     all_match(w4, ref, max_toks);
+        }
+        chk(ok_alt, "v0.9 alternating c=1 MTP <-> c=2/c=4 batch decode: T=0 tokens == spec off (no step_kind collision)");
+    }
     if (Qwen4BatchDecodeRunner::batch_decode_enabled()) {
         chk(proposed_default < proposed_rollback,
             "auto-batch routes concurrent greedy requests off spec_step (proposed drafts %" PRIu64 " < rollback %" PRIu64 ")",
@@ -1448,6 +1573,285 @@ void prop_mtp_auto_batch_engine() {
         std::printf("  note: STATOR_NO_V03_BATCH_DECODE is set -> batched routing not exercised\n");
     }
     on->stop();
+}
+
+// =================================================================================================================
+// 6. (v0.9) bf16_gemv_pair 0-bit parity vs 2 separate bf16_gemv calls (R = 1..8, canary guards)
+// =================================================================================================================
+void prop_bf16_gemv_pair() {
+    section("Property 6 (v0.9): bf16_gemv_pair 0-bit parity vs 2 separate bf16_gemv calls");
+    static const uint32_t kNs[5] = {1u, 32u, 256u, 511u, 512u};
+    static const uint32_t kKs[4] = {1024u, 2048u, 2056u, 4096u};
+    constexpr uint32_t    kGuardBf16 = 16u;
+    constexpr uint16_t    kCanaryBf16 = 0xBEEFu;
+
+    Tally t_parity, t_oob, t_val;
+    for (uint32_t k : kKs) {
+        for (uint32_t n0 : kNs) {
+            for (uint32_t n1 : kNs) {
+                const Buf w0 = buf_from(rbf16(size_t(n0) * k, -1.5f, 1.5f));
+                const Buf w1 = buf_from(rbf16(size_t(n1) * k, -1.5f, 1.5f));
+                for (uint32_t rows = 1u; rows <= QW4_MAX_ROWS; ++rows) {
+                    const uint32_t xs  = (rows > 1u && g_rng.below(2) != 0u) ? (k + 8u) : k;
+                    const uint32_t y0s = (g_rng.below(2) != 0u) ? (n0 + 7u) : n0;
+                    const uint32_t y1s = (g_rng.below(2) != 0u) ? (n1 + 5u) : n1;
+                    const Buf x = buf_from(rbf16(size_t(rows) * xs, -2.0f, 2.0f));
+
+                    const uint64_t y0_span_elems = uint64_t(rows - 1u) * y0s + n0;
+                    const uint64_t y1_span_elems = uint64_t(rows - 1u) * y1s + n1;
+                    const Buf y0_pair = make_buf((y0_span_elems + 2u * kGuardBf16) * 2u);
+                    const Buf y1_pair = make_buf((y1_span_elems + 2u * kGuardBf16) * 2u);
+                    const Buf y0_ref  = make_buf(y0_span_elems * 2u);
+                    const Buf y1_ref  = make_buf(y1_span_elems * 2u);
+
+                    for (uint64_t i = 0; i < y0_span_elems + 2u * kGuardBf16; ++i) y0_pair.as<uint16_t>()[i] = kCanaryBf16;
+                    for (uint64_t i = 0; i < y1_span_elems + 2u * kGuardBf16; ++i) y1_pair.as<uint16_t>()[i] = kCanaryBf16;
+                    for (uint64_t i = 0; i < y0_span_elems; ++i) y0_ref.as<uint16_t>()[i] = kCanaryBf16;
+                    for (uint64_t i = 0; i < y1_span_elems; ++i) y1_ref.as<uint16_t>()[i] = kCanaryBf16;
+
+                    const BufferView y0_pv = y0_pair.at(uint64_t(kGuardBf16) * 2u, y0_span_elems * 2u);
+                    const BufferView y1_pv = y1_pair.at(uint64_t(kGuardBf16) * 2u, y1_span_elems * 2u);
+
+                    if (!run_ok("bf16_gemv_pair vs 2x bf16_gemv", [&](CudaStream& cs) {
+                            Bf16GemvPairArgs pa{};
+                            pa.x = x.view(); pa.w0 = w0.view(); pa.w1 = w1.view();
+                            pa.y0 = y0_pv; pa.y1 = y1_pv;
+                            pa.rows = rows; pa.n0 = n0; pa.n1 = n1; pa.k = k;
+                            pa.x_stride = (xs == k && g_rng.below(2) != 0u) ? 0u : xs;
+                            pa.y0_stride = (y0s == n0 && g_rng.below(2) != 0u) ? 0u : y0s;
+                            pa.y1_stride = (y1s == n1 && g_rng.below(2) != 0u) ? 0u : y1s;
+                            PROP_TRY(K().bf16_gemv_pair(cs, pa));
+
+                            Bf16GemvArgs ga{};
+                            ga.x = x.view(); ga.w = w0.view(); ga.y = y0_ref.view();
+                            ga.rows = rows; ga.n = n0; ga.k = k; ga.x_stride = xs; ga.y_stride = y0s;
+                            PROP_TRY(K().bf16_gemv(cs, ga));
+
+                            Bf16GemvArgs gb{};
+                            gb.x = x.view(); gb.w = w1.view(); gb.y = y1_ref.view();
+                            gb.rows = rows; gb.n = n1; gb.k = k; gb.x_stride = xs; gb.y_stride = y1s;
+                            return K().bf16_gemv(cs, gb);
+                        })) {
+                        return;
+                    }
+
+                    const uint16_t* p0 = y0_pair.as<uint16_t>() + kGuardBf16;
+                    const uint16_t* p1 = y1_pair.as<uint16_t>() + kGuardBf16;
+                    const uint16_t* r0 = y0_ref.as<uint16_t>();
+                    const uint16_t* r1 = y1_ref.as<uint16_t>();
+                    if (std::memcmp(p0, r0, size_t(y0_span_elems * 2u)) != 0 ||
+                        std::memcmp(p1, r1, size_t(y1_span_elems * 2u)) != 0) {
+                        t_parity.fail("R=%u n0=%u n1=%u k=%u: bf16_gemv_pair != 2x bf16_gemv", rows, n0, n1, k);
+                    }
+                    bool guards_ok = true;
+                    for (uint32_t g = 0; g < kGuardBf16; ++g) {
+                        if (y0_pair.as<uint16_t>()[g] != kCanaryBf16 ||
+                            y0_pair.as<uint16_t>()[kGuardBf16 + y0_span_elems + g] != kCanaryBf16 ||
+                            y1_pair.as<uint16_t>()[g] != kCanaryBf16 ||
+                            y1_pair.as<uint16_t>()[kGuardBf16 + y1_span_elems + g] != kCanaryBf16) {
+                            guards_ok = false;
+                        }
+                    }
+                    if (!guards_ok) {
+                        t_oob.fail("R=%u n0=%u n1=%u k=%u: out-of-bounds canary overwritten", rows, n0, n1, k);
+                    }
+                    ++t_parity.seen;
+                }
+            }
+        }
+    }
+    // Host validation checks (must reject invalid shapes/alignments without launching).
+    {
+        const Buf x  = make_buf(2048u * 2u);
+        const Buf w  = make_buf(32u * 2048u * 2u);
+        const Buf y  = make_buf(32u * 2u);
+        CudaStream& cs = *g_gpu->stream;
+        auto base = [&]() {
+            Bf16GemvPairArgs a{};
+            a.x = x.view(); a.w0 = w.view(); a.w1 = w.view(); a.y0 = y.view(); a.y1 = y.view();
+            a.rows = 1u; a.n0 = 32u; a.n1 = 32u; a.k = 1024u;
+            return a;
+        };
+        { auto a = base(); a.rows = 0u; if (K().bf16_gemv_pair(cs, a).ok()) t_val.fail("rows=0 accepted"); }
+        { auto a = base(); a.rows = QW4_MAX_ROWS + 1u; if (K().bf16_gemv_pair(cs, a).ok()) t_val.fail("rows>8 accepted"); }
+        { auto a = base(); a.n0 = 0u; if (K().bf16_gemv_pair(cs, a).ok()) t_val.fail("n0=0 accepted"); }
+        { auto a = base(); a.n1 = 513u; if (K().bf16_gemv_pair(cs, a).ok()) t_val.fail("n1=513 accepted"); }
+        { auto a = base(); a.k = 512u; if (K().bf16_gemv_pair(cs, a).ok()) t_val.fail("k=512 accepted"); }
+        { auto a = base(); a.k = 1028u; if (K().bf16_gemv_pair(cs, a).ok()) t_val.fail("k%8!=0 accepted"); }
+        {
+            auto a = base();
+            a.w0 = w.at(2u, w.bytes() - 2u);
+            if (K().bf16_gemv_pair(cs, a).ok()) t_val.fail("unaligned w0 accepted");
+        }
+    }
+    chk(t_parity.bad == 0 && t_parity.seen > 0, "bf16_gemv_pair == 2x bf16_gemv 0-bit identical across %zu cases (%zu bad)",
+        t_parity.seen, t_parity.bad);
+    chk(t_oob.bad == 0, "bf16_gemv_pair canary guards & stride padding intact (%zu bad)", t_oob.bad);
+    chk(t_val.bad == 0, "bf16_gemv_pair rejects invalid rows/n/k/alignment without launching (%zu bad)", t_val.bad);
+}
+
+// =================================================================================================================
+// 7. (v0.9) Direct CUDA-Graph commit_verify parity across changing pos0 and n_commit = 1..4
+// =================================================================================================================
+void prop_commit_verify_graph_unit() {
+    section("Property 7 (v0.9): CUDA-Graph commit_verify (qw4_qsa_tail_commit_ctrl + gdn_replay + ring_commit) vs eager");
+    Qwen4CudaGraphRunner gr;
+    const Status ist = gr.init(*g_gpu->dev);
+    if (!ist.ok()) {
+        chk(false, "Qwen4CudaGraphRunner::init failed: %s", ist.message.c_str());
+        return;
+    }
+
+    constexpr uint32_t kR      = 4u; // K = 3 => R = 4
+    constexpr uint32_t kHk     = 2u;
+    constexpr uint32_t kHv     = 4u;
+    constexpr uint32_t kGdnL   = 2u;
+    constexpr uint32_t kFullL  = 2u;
+    constexpr uint32_t kWidth  = 2u * kHk * QW4_GDN_DK + kHv * QW4_GDN_DV;
+    constexpr uint32_t kXw     = 256u;
+    const uint32_t     trb     = gdn_tape_row_bytes(kHk, kHv);
+    const uint32_t     moff    = gdn_tape_mixed_off(kHk, kHv);
+    const uint64_t     ss      = uint64_t(kHv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
+    const uint64_t     cs      = uint64_t(3) * kWidth * 2u;
+    const uint64_t     tail_b  = uint64_t(QW4_QSA_RATIO) * QW4_QSA_DIM * 2u;
+    const uint32_t     kStride = 512u; // non-default k_stride for trunk full layers
+    static const uint32_t kPosSeq[5] = {0u, 3u, 7u, 14u, 127u};
+
+    Tally t_gdn, t_conv, t_tail, t_xprev;
+    for (uint32_t n_commit = 1u; n_commit <= kR; ++n_commit) {
+        const bool partial = n_commit < kR;
+        const Buf  tape    = buf_from(rbf16(size_t(kGdnL) * kR * trb / 2u, -1.0f, 1.0f));
+        const Buf  qk_keep = buf_from(rbf16(size_t(kFullL) * kR * kStride, -2.0f, 2.0f));
+        const Buf  mtp_kr  = buf_from(rbf16(size_t(kR) * QW4_QSA_DIM, -2.0f, 2.0f));
+        const Buf  sc_X    = buf_from(rbf16(size_t(kR) * kXw, -3.0f, 3.0f));
+
+        const Buf gdn0 = buf_from(rf32(size_t(kGdnL) * (ss / 4u), -0.5f, 0.5f));
+        const Buf gdn1 = buf_from(rf32(size_t(kGdnL) * (ss / 4u), -0.5f, 0.5f));
+        const Buf cnv0 = buf_from(rbf16(size_t(kGdnL) * (cs / 2u), -1.0f, 1.0f));
+        const Buf cnv1 = buf_from(rbf16(size_t(kGdnL) * (cs / 2u), -1.0f, 1.0f));
+        const Buf t0   = buf_from(rbf16(size_t(kFullL + 1u) * QW4_QSA_RATIO * QW4_QSA_DIM, -2.0f, 2.0f));
+
+        struct Side {
+            Buf gdn[2], conv[2], tail, xprev;
+        };
+        auto make_side = [&]() {
+            Side s;
+            s.gdn[0]  = buf_from(image(gdn0));
+            s.gdn[1]  = buf_from(image(gdn1));
+            s.conv[0] = buf_from(image(cnv0));
+            s.conv[1] = buf_from(image(cnv1));
+            s.tail    = buf_from(image(t0));
+            s.xprev   = make_buf(uint64_t(kXw) * 2u);
+            return s;
+        };
+
+        const Side gs = make_side();
+        const Side es = make_side();
+
+        uint32_t g_gdn = 0u, g_conv = 0u;
+        uint32_t e_gdn = 0u, e_conv = 0u;
+
+        // Replay the same captured graph keys across changing pos0 (and both ping-pong halves).
+        const Status fst = frame([&](CudaStream& stream) {
+            for (uint32_t step = 0; step < 5u; ++step) {
+                const uint32_t pos0        = kPosSeq[step];
+                const bool     xprev_saved = (n_commit == kR) && ((step & 1u) != 0u);
+                const uint32_t gdn_cap     = g_gdn & 1u;
+                const uint32_t conv_cap    = g_conv & 1u;
+
+                auto record_side = [&](const Side& s, uint32_t gc, uint32_t cc, const Qw4StepCtrl* d_ctrl) -> Status {
+                    if (partial) {
+                        for (uint32_t g = 0; g < kGdnL; ++g) {
+                            const BufferView tp = tape.at(uint64_t(g) * kR * trb, uint64_t(n_commit) * trb);
+                            GdnReplayArgs ra{};
+                            ra.tape = tp;
+                            ra.state_in = s.gdn[gc].at(uint64_t(g) * ss, ss);
+                            ra.state_out = s.gdn[gc ^ 1u].at(uint64_t(g) * ss, ss);
+                            ra.accepted = n_commit; ra.hv = kHv; ra.hk = kHk; ra.tape_row_bytes = trb;
+                            PROP_TRY(K().gdn_replay(stream, ra));
+                            RingCommitArgs rc{};
+                            rc.old_state = s.conv[cc].at(uint64_t(g) * cs, cs);
+                            rc.rows = tp;
+                            rc.new_state = s.conv[cc ^ 1u].at(uint64_t(g) * cs, cs);
+                            rc.lags = 3u; rc.channels = kWidth; rc.accepted = n_commit;
+                            rc.src_row_bytes = trb; rc.src_off_bytes = moff;
+                            PROP_TRY(K().ring_commit(stream, rc));
+                        }
+                    }
+                    for (uint32_t f = 0; f < kFullL; ++f) {
+                        QsaTailCommitArgs tc{};
+                        tc.k_rows   = qk_keep.at(uint64_t(f) * kR * kStride * 2u, uint64_t(n_commit) * kStride * 2u);
+                        tc.tail     = s.tail.at(uint64_t(f) * tail_b, tail_b);
+                        tc.pos0     = pos0;
+                        tc.accepted = n_commit;
+                        tc.k_stride = kStride;
+                        PROP_TRY(d_ctrl ? qw4_qsa_tail_commit_ctrl(stream, d_ctrl, tc) : K().qsa_tail_commit(stream, tc));
+                    }
+                    {
+                        QsaTailCommitArgs tc{};
+                        tc.k_rows   = mtp_kr.view();
+                        tc.tail     = s.tail.at(uint64_t(kFullL) * tail_b, tail_b);
+                        tc.pos0     = pos0;
+                        tc.accepted = n_commit;
+                        tc.k_stride = QW4_QSA_DIM;
+                        PROP_TRY(d_ctrl ? qw4_qsa_tail_commit_ctrl(stream, d_ctrl, tc) : K().qsa_tail_commit(stream, tc));
+                    }
+                    if (!xprev_saved) {
+                        PROP_TRY(stream.copy_d2d_async(s.xprev.view(), sc_X.at(uint64_t(n_commit - 1u) * kXw * 2u, uint64_t(kXw) * 2u),
+                                                       uint64_t(kXw) * 2u));
+                    }
+                    return Status::Ok();
+                };
+
+                Qw4StepCtrl ctrl = qw4_make_step_ctrl(pos0, kR);
+                ctrl.accepted    = n_commit;
+                GraphKey key{};
+                key.step_kind    = 4u;
+                key.rows         = static_cast<uint16_t>(n_commit);
+                key.batch_bucket = static_cast<uint16_t>(kR);
+                key.spec_mode    = 0u;
+                const uint8_t cur_flags = partial ? static_cast<uint8_t>(gdn_cap | (conv_cap << 1)) : 0u;
+                key.flags        = static_cast<uint8_t>(cur_flags | (xprev_saved ? 8u : 0u));
+                const Qw4StepCtrl* d_ctrl = gr.device_ctrl();
+                PROP_TRY(gr.run_step(stream, key, ctrl, [&]() { return record_side(gs, gdn_cap, conv_cap, d_ctrl); }));
+                g_gdn ^= 1u;
+                g_conv ^= 1u;
+
+                PROP_TRY(record_side(es, e_gdn & 1u, e_conv & 1u, nullptr));
+                e_gdn ^= 1u;
+                e_conv ^= 1u;
+            }
+            return Status::Ok();
+        });
+        if (!fst.ok()) {
+            chk(false, "commit_verify graph unit n_commit=%u failed: %s", n_commit, fst.message.c_str());
+            gr.invalidate(*g_gpu->stream);
+            return;
+        }
+        if (!same_bytes(gs.gdn[0], es.gdn[0], gs.gdn[0].bytes()) || !same_bytes(gs.gdn[1], es.gdn[1], gs.gdn[1].bytes())) {
+            t_gdn.fail("n_commit=%u: GDN state differs between graph and eager", n_commit);
+        }
+        if (!same_bytes(gs.conv[0], es.conv[0], gs.conv[0].bytes()) || !same_bytes(gs.conv[1], es.conv[1], gs.conv[1].bytes())) {
+            t_conv.fail("n_commit=%u: conv ring differs between graph and eager", n_commit);
+        }
+        if (!same_bytes(gs.tail, es.tail, gs.tail.bytes())) {
+            t_tail.fail("n_commit=%u: QSA tail differs between graph and eager", n_commit);
+        }
+        if (!same_bytes(gs.xprev, es.xprev, gs.xprev.bytes())) {
+            t_xprev.fail("n_commit=%u: xprev differs between graph and eager", n_commit);
+        }
+        ++t_tail.seen;
+    }
+
+    gr.invalidate(*g_gpu->stream);
+    if (Qwen4CudaGraphRunner::graphs_enabled()) {
+        chk(gr.graph_captures() > 0 && gr.graph_replays() > 0,
+            "commit_verify graph unit captured (%" PRIu64 ") and replayed (%" PRIu64 ") across changing pos0",
+            gr.graph_captures(), gr.graph_replays());
+    }
+    chk(t_gdn.bad == 0 && t_conv.bad == 0 && t_tail.bad == 0 && t_xprev.bad == 0 && t_tail.seen == kR,
+        "CUDA-Graph commit_verify (n_commit=1..4, changing pos0): GDN/conv/QSA-tail/xprev 0-bit identical to eager (%zu bad)",
+        t_gdn.bad + t_conv.bad + t_tail.bad + t_xprev.bad);
 }
 
 bool parse_u64(const char* s, uint64_t* out) {
@@ -1501,6 +1905,7 @@ int main(int argc, char** argv) {
     prop_tracker_bounds();
     prop_tracker_monotone();
     prop_env_and_optimizer();
+    prop_draft_shortlist_guard();
 
     int               n_dev = 0;
     const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
@@ -1538,6 +1943,8 @@ int main(int argc, char** argv) {
     prop_pos_and_verdict();
     prop_commit_parity();
     prop_deferred_tail();
+    prop_bf16_gemv_pair();
+    prop_commit_verify_graph_unit();
     prop_mtp_auto_batch_engine();
 
     print_summary();
