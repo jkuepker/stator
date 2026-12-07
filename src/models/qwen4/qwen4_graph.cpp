@@ -210,6 +210,8 @@ struct Qwen4Engine::Impl {
     uint32_t             batch_step_seq   = 0;
     bool                 batch_lt_warmed[kMaxBatchDecode + 1]{};
     bool                 batch_fp8_warmed[kMaxBatchDecode + 1]{};
+    bool                 async_commit_inflight = false;
+    bool                 async_tail_inflight   = false;
 
     // ---- scratch -------------------------------------------------------------------------------------------
     // `host` buffers are pinned zero-copy (read by the CPU after a stream sync); everything else is device memory.
@@ -459,7 +461,18 @@ struct Qwen4Engine::Impl {
     // =========================================================================================================
     // Encoding helpers
     // =========================================================================================================
-    Status commit_wait() { return stream->synchronize(); }
+    Status commit_wait() {
+        const Status st = stream->synchronize();
+        if (st.ok()) {
+            async_commit_inflight = false;
+            async_tail_inflight   = false;
+        }
+        return st;
+    }
+
+    Status sync_async_commit() {
+        return async_commit_inflight ? commit_wait() : Status::Ok();
+    }
 
     Status hc_read(const HcWeights& hw, uint64_t row0, uint32_t rows, bool inj, const BufferView& x_in,
                    bool allow_tc = false) {
@@ -616,6 +629,12 @@ struct Qwen4Engine::Impl {
 
     static bool smalln_pair_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_SMALLN_PAIR"); }
     static bool commit_graph_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_COMMIT_GRAPH"); }
+    static bool async_commit_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_ASYNC_COMMIT"); }
+    static constexpr uint8_t kCommitVerifyStepKind = 4u;
+    static_assert(kCommitVerifyStepKind != kBatchDecodeStepKind,
+                  "commit_verify GraphKey::step_kind must not collide with batch_decode");
+    static_assert(kCommitVerifyStepKind > 2u,
+                  "commit_verify GraphKey::step_kind must not collide with decode/verify/draft");
 
     Status encode_gdn_ba(uint32_t rows, const GdnWeights& G, uint32_t Hv, bool tc) {
         if (!tc && smalln_pair_enabled() && rows <= QW4_MAX_ROWS && D >= 1024u && (D % 8u) == 0u &&
@@ -1088,7 +1107,12 @@ struct Qwen4Engine::Impl {
             }
         }
         const uint32_t cap_rows = p.pos0 + p.rows + (mtp_on ? 1u : 0u); // MTP prefill rows sit one position ahead
-        if (p.mode != Mode::Verify) Q4_TRY(mgr->ensure_capacity(*p.kv, std::min(cap_rows, cfg.max_model_len)));
+        if (p.mode != Mode::Verify) {
+            Q4_TRY(sync_async_commit());
+            Q4_TRY(mgr->ensure_capacity(*p.kv, std::min(cap_rows, cfg.max_model_len)));
+        } else {
+            Q4_TRY(sync_async_commit());
+        }
         for (uint32_t f = 0; f < kvv.size(); ++f) kvv[f] = get_full_layer_kv_views(*mgr, *p.kv, f);
         if (!p.ids_view.valid()) {
             if (p.ids == nullptr) return Status::Err(ErrorCode::InvalidArgument, "qwen4: null host token ids");
@@ -1378,18 +1402,21 @@ struct Qwen4Engine::Impl {
         };
 
         const bool has_layers = mc.num_gdn() > 0 || mc.ple.present || mc.num_full() > 0;
-        const bool use_graph = has_layers && Qwen4CudaGraphRunner::graphs_enabled() && commit_graph_enabled();
+        const uint32_t slot_idx = slot_index_of(st);
+        const bool use_graph =
+            has_layers && slot_idx < 256u && Qwen4CudaGraphRunner::graphs_enabled() && commit_graph_enabled();
         if (use_graph) {
             Qw4StepCtrl ctrl = qw4_make_step_ctrl(P_c, R_rows, mc.budget_groups());
             ctrl.accepted = n_commit;
-            const uint32_t slot_idx = slot_index_of(st);
+            const uint8_t cur_flags = partial
+                ? static_cast<uint8_t>(gdn_cur_cap | (conv_cur_cap << 1) | (ple_cur_cap << 2))
+                : 0u;
             GraphKey key{};
-            key.step_kind = 3u;
+            key.step_kind = kCommitVerifyStepKind;
             key.rows = static_cast<uint16_t>(n_commit);
             key.batch_bucket = static_cast<uint16_t>(R_rows);
             key.spec_mode = static_cast<uint8_t>(slot_idx & 0xFFu);
-            key.flags = static_cast<uint8_t>(gdn_cur_cap | (conv_cur_cap << 1) | (ple_cur_cap << 2) |
-                                             (xprev_saved ? 8u : 0u));
+            key.flags = static_cast<uint8_t>(cur_flags | (xprev_saved ? 8u : 0u));
             const Qw4StepCtrl* d_ctrl = graph_runner.device_ctrl();
             Q4_TRY(graph_runner.run_step(*stream, key, ctrl, [&]() { return record_commit(d_ctrl); }));
         } else {
@@ -1407,6 +1434,12 @@ struct Qwen4Engine::Impl {
         }
         mgr->commit_open(*kv, n_commit);
         kv->seq_len = P_c + n_commit;
+        if (async_commit_enabled()) {
+            async_commit_inflight = true;
+            async_tail_inflight   = xprev_saved;
+        } else {
+            Q4_TRY(commit_wait());
+        }
         return Status::Ok();
     }
 
@@ -1485,6 +1518,13 @@ struct Qwen4Engine::Impl {
         if (K == 0) return Status::Err(ErrorCode::ContextOverflow, "qwen4: no room for a speculative step");
         const uint32_t R_rows = K + 1u;
         Qwen4SlotState* st = a.st;
+        const uint32_t needed_pages = (P_c + R_rows + pt - 1u) / pt;
+        if (async_commit_inflight &&
+            (async_tail_inflight || a.kv->full_page_ids.size() < needed_pages || P_c <= a.m.cached_tokens)) {
+            // Sync before ensure_capacity mutates mapped full_page_table_gpu while an in-flight deferred tail row
+            // (or CoW page reallocation) could be reading it.
+            Q4_TRY(commit_wait());
+        }
         Q4_TRY(mgr->ensure_capacity(*a.kv, P_c + R_rows));
         for (uint32_t f = 0; f < kvv.size(); ++f) kvv[f] = get_full_layer_kv_views(*mgr, *a.kv, f);
 
@@ -1496,6 +1536,9 @@ struct Qwen4Engine::Impl {
         if (mtp_opt.use_device_verdict()) {
             Q4_TRY(mtp_opt.prepare_chain(*stream, sc.mtp_pos.view(), sc.draft_tok.view(), K, P_c, anchor));
         } else {
+            // Host writes to zero-copy mapped sc.draft_tok / sc.mtp_pos must wait for any in-flight async commit /
+            // deferred tail MTP row before mutating them.
+            Q4_TRY(sync_async_commit());
             auto* mpos = static_cast<int32_t*>(sc.mtp_pos.host_ptr);
             dtok[0] = anchor;
             for (uint32_t j = 0; j <= K; ++j) { // K draft rows + the trailing KV-completion row
@@ -1581,7 +1624,7 @@ struct Qwen4Engine::Impl {
             accepted = n - 1u;
         }
         if (mtp_opt.use_device_verdict()) mtp_opt.observe(accepted, K);
-        if (accepted < K && !emitted->empty()) {
+        if (greedy && accepted < K && !emitted->empty()) {
             a.shortlist_guard.observe_miss(emitted->back());
         }
 
@@ -1801,6 +1844,13 @@ struct Qwen4Engine::Impl {
                 if (!ap->done) finish(*ap, FinishReason::Error, {}, st.message);
             }
         };
+        if (async_commit_inflight) {
+            const Status ws = commit_wait();
+            if (!ws.ok()) {
+                fail_all(ws);
+                return;
+            }
+        }
         auto* ids_host = static_cast<int32_t*>(sc.ids.host_ptr);
         for (uint32_t b = 0; b < B; ++b) {
             Active& a = *live[b];

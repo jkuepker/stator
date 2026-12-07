@@ -1548,6 +1548,22 @@ void prop_mtp_auto_batch_engine() {
         }
         chk(ok_cg_on && ok_cg_off, "v0.9 c=1 commit_graph ON vs STATOR_NO_V09_COMMIT_GRAPH=1: T=0 tokens == spec off");
         chk(ok_pair_off, "v0.9 c=1 STATOR_NO_V09_SMALLN_PAIR=1: T=0 tokens == spec off");
+        // Alternating c=1 MTP (slot 0, with draft rejections) <-> c=2/c=4 batch decode regression for GraphKey::step_kind
+        // isolation (Blocker 1: kCommitVerifyStepKind = 4 vs kBatchDecodeStepKind = 3).
+        bool ok_alt = true;
+        {
+            EnvGuard unset_cg("STATOR_NO_V09_COMMIT_GRAPH", nullptr);
+            EnvGuard unset_ab("STATOR_NO_V08_MTP_AUTO_BATCH", nullptr);
+            const Wave w1a = run_wave(*on, {prompts[0]}, {kShort}, false);
+            const Wave w2  = run_wave(*on, {prompts[0], prompts[1]}, {kShort, kShort}, false);
+            const Wave w1b = run_wave(*on, {prompts[0]}, {kShort}, false);
+            const Wave w4  = run_wave(*on, prompts, max_toks, false);
+            ok_alt = all_match(w1a, {ref[0]}, {kShort}) && w1a.proposed[0] > 0 &&
+                     all_match(w2, {ref[0], ref[1]}, {kShort, kShort}) &&
+                     all_match(w1b, {ref[0]}, {kShort}) && w1b.proposed[0] > 0 &&
+                     all_match(w4, ref, max_toks);
+        }
+        chk(ok_alt, "v0.9 alternating c=1 MTP <-> c=2/c=4 batch decode: T=0 tokens == spec off (no step_kind collision)");
     }
     if (Qwen4BatchDecodeRunner::batch_decode_enabled()) {
         chk(proposed_default < proposed_rollback,
@@ -1564,8 +1580,8 @@ void prop_mtp_auto_batch_engine() {
 // =================================================================================================================
 void prop_bf16_gemv_pair() {
     section("Property 6 (v0.9): bf16_gemv_pair 0-bit parity vs 2 separate bf16_gemv calls");
-    static const uint32_t kNs[3] = {1u, 32u, 256u};
-    static const uint32_t kKs[2] = {1024u, 2048u};
+    static const uint32_t kNs[5] = {1u, 32u, 256u, 511u, 512u};
+    static const uint32_t kKs[4] = {1024u, 2048u, 2056u, 4096u};
     constexpr uint32_t    kGuardBf16 = 16u;
     constexpr uint16_t    kCanaryBf16 = 0xBEEFu;
 
@@ -1790,11 +1806,12 @@ void prop_commit_verify_graph_unit() {
                 Qw4StepCtrl ctrl = qw4_make_step_ctrl(pos0, kR);
                 ctrl.accepted    = n_commit;
                 GraphKey key{};
-                key.step_kind    = 3u;
+                key.step_kind    = 4u;
                 key.rows         = static_cast<uint16_t>(n_commit);
                 key.batch_bucket = static_cast<uint16_t>(kR);
                 key.spec_mode    = 0u;
-                key.flags        = static_cast<uint8_t>(gdn_cap | (conv_cap << 1) | (xprev_saved ? 8u : 0u));
+                const uint8_t cur_flags = partial ? static_cast<uint8_t>(gdn_cap | (conv_cap << 1)) : 0u;
+                key.flags        = static_cast<uint8_t>(cur_flags | (xprev_saved ? 8u : 0u));
                 const Qw4StepCtrl* d_ctrl = gr.device_ctrl();
                 PROP_TRY(gr.run_step(stream, key, ctrl, [&]() { return record_side(gs, gdn_cap, conv_cap, d_ctrl); }));
                 g_gdn ^= 1u;
