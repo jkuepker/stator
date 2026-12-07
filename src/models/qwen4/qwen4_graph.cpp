@@ -641,7 +641,9 @@ struct Qwen4Engine::Impl {
     static bool commit_graph_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_COMMIT_GRAPH"); }
     static bool async_commit_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_ASYNC_COMMIT"); }
     static bool batch_multi_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V10_BATCH_MULTI"); }
-    static bool interleave_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V10_INTERLEAVE"); }
+    static bool interleave_enabled() noexcept {
+        return qw4_env_flag_set("STATOR_V10_INTERLEAVE") && !qw4_env_flag_set("STATOR_NO_V10_INTERLEAVE");
+    }
 
     // Shared sibling-projection dispatcher (GDN qkv+z, Attn q+k+v+idx_qk) for both eager/graph passes and decode_batch.
     Status encode_siblings(uint32_t rows, bool tc, bool allow_multi, bool allow_nvfp4_multi,

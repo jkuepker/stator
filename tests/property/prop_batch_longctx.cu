@@ -1646,7 +1646,7 @@ bool prop_rmsnorm_vec_single_read(CudaDevice& dev, const stator::prop::Config& c
 
 // ---------------------------------------------------------------------------------------------------------------------
 // v1.0 Qwen4Engine property suite:
-//   P9  interleaved chunked prefill-decode parity across c = 1, 2, 4, 8 vs STATOR_NO_V10_INTERLEAVE=1
+//   P9  interleaved chunked prefill-decode parity across c = 1, 2, 4, 8 vs default FIFO
 //   P10 mid-prefill cancellation safety + prefix-cache reuse parity
 //   P11 decode_batch sibling multi-GEMV / prequant parity vs STATOR_NO_V10_BATCH_MULTI=1 (NVFP4 + FP8_PerRow c=16)
 //   P12 kMaxPassRows=2048 parity vs STATOR_NO_V10_CHUNK2048=1 + backend defaults check
@@ -2125,7 +2125,7 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
         const Status st = open_synth_engine(nvfp4_guard.path, 2048, true, &eng);
         check_cond(st.ok() && eng != nullptr, "v1.0 open NVFP4 synth Qwen4Engine");
         if (st.ok() && eng) {
-            // 2a. c = 1, 2, 4, 8 interleaved parity vs STATOR_NO_V10_INTERLEAVE=1
+            // 2a. c = 1, 2, 4, 8 interleaved (STATOR_V10_INTERLEAVE=1) parity vs default FIFO
             const uint32_t n_trials = std::max<uint32_t>(4u, std::min<uint32_t>(cfg.trials, 12u));
             const uint32_t cs[4]    = {1u, 2u, 4u, 8u};
             bool           il_ok    = true;
@@ -2142,17 +2142,17 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
                 EngineWave w_on, w_off;
                 {
                     wait_engine_idle(*eng);
-                    EnvGuard g("STATOR_NO_V10_INTERLEAVE", nullptr);
+                    EnvGuard g("STATOR_V10_INTERLEAVE", "1");
                     w_on = run_engine_wave(*eng, ps, mts);
                 }
                 {
                     wait_engine_idle(*eng);
-                    EnvGuard g("STATOR_NO_V10_INTERLEAVE", "1");
+                    EnvGuard g("STATOR_V10_INTERLEAVE", nullptr);
                     w_off = run_engine_wave(*eng, ps, mts);
                 }
                 if (!waves_equal(w_on, w_off, mts)) il_ok = false;
             }
-            check_cond(il_ok, "v1.0 interleave: T=0 token parity across c=1,2,4,8 vs STATOR_NO_V10_INTERLEAVE=1");
+            check_cond(il_ok, "v1.0 interleave: T=0 token parity across c=1,2,4,8 vs default FIFO");
 
             // 2b. Mid-prefill cancellation safety (prefix_cache=false so kv_pages_used must return to 0)
             {
@@ -2160,7 +2160,7 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
                 const Status nst = open_synth_engine(nvfp4_guard.path, 2048, false, &eng_nopc);
                 bool cancel_ok = nst.ok() && eng_nopc != nullptr;
                 if (cancel_ok) {
-                    EnvGuard g("STATOR_NO_V10_INTERLEAVE", nullptr);
+                    EnvGuard g("STATOR_V10_INTERLEAVE", "1");
                     Rng      rng(0xCA11CE11ULL);
                     const auto p_short0 = make_prompt(33, rng);
                     const auto p_long1  = make_prompt(1200, rng);
@@ -2228,12 +2228,12 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
                 EngineWave w_on, w_off;
                 {
                     wait_engine_idle(*eng);
-                    EnvGuard g("STATOR_NO_V10_INTERLEAVE", nullptr);
+                    EnvGuard g("STATOR_V10_INTERLEAVE", "1");
                     w_on = run_engine_wave(*eng, batch, mts);
                 }
                 {
                     wait_engine_idle(*eng);
-                    EnvGuard g("STATOR_NO_V10_INTERLEAVE", "1");
+                    EnvGuard g("STATOR_V10_INTERLEAVE", nullptr);
                     w_off = run_engine_wave(*eng, batch, mts);
                 }
                 const bool cache_hit_ok = warm.all_finished && w_on.metrics[0].cached_tokens >= 256u &&
@@ -2255,12 +2255,12 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
                     }
                     EngineWave bw_on, bw_off;
                     {
-                        EnvGuard g("STATOR_NO_V10_INTERLEAVE", nullptr);
+                        EnvGuard g("STATOR_V10_INTERLEAVE", "1");
                         bw_on = run_engine_wave(*eng_burst, bp, mts);
                     }
                     {
                         wait_engine_idle(*eng_burst);
-                        EnvGuard g("STATOR_NO_V10_INTERLEAVE", "1");
+                        EnvGuard g("STATOR_V10_INTERLEAVE", nullptr);
                         bw_off = run_engine_wave(*eng_burst, bp, mts);
                     }
                     const bool hits = bw_on.metrics[0].cached_tokens == 0u &&
@@ -2347,10 +2347,10 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
             const auto p_long  = make_prompt(1100, rng);
             const std::vector<uint32_t> mts_2 = {24u, 16u};
 
-            // Reference with STATOR_NO_V10_INTERLEAVE=1
+            // Reference with default FIFO (interleave off)
             EngineWave w_ref_1, w_ref_2;
             {
-                EnvGuard g("STATOR_NO_V10_INTERLEAVE", "1");
+                EnvGuard g("STATOR_V10_INTERLEAVE", nullptr);
                 w_ref_1 = run_engine_wave(*eng_mtp, {p_short}, {24u});
                 w_ref_2 = run_engine_wave(*eng_mtp, {p_short, p_long}, mts_2);
             }
@@ -2360,7 +2360,7 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
             bool mtp_ok = w_ref_1.all_finished && w_ref_2.all_finished && w_ref_1.metrics[0].spec_proposed > 0u;
             {
                 wait_engine_idle(*eng_mtp);
-                EnvGuard g("STATOR_NO_V10_INTERLEAVE", nullptr);
+                EnvGuard g("STATOR_V10_INTERLEAVE", "1");
                 StreamCollector col0, col1;
                 GenerationRequest r0, r1;
                 r0.request_id = 30001; r0.prompt_tokens = p_short;
