@@ -119,7 +119,7 @@ static_assert(tape_layout_row_bytes(16, 32) == 28928, "contract §4.4.1: 28,928 
 // Engine limits
 // ---------------------------------------------------------------------------------------------------------
 inline constexpr uint32_t kMaxDecodeBatch       = 16;   // B <= 16 concurrent decode slots (sequential per slot)
-inline constexpr uint32_t kMaxPassRows          = 1024; // activation scratch rows per prefill pass (multiple of 64)
+inline constexpr uint32_t kMaxPassRows          = 2048; // activation scratch rows per prefill pass (multiple of 64)
 inline constexpr uint32_t kGdnChunkCallTokens   = 512;  // gdn_chunk tokens per dispatch (bounds the work scratch)
 inline constexpr uint32_t kQsaRowBlock          = 64;   // QSA score/topk/sparse-attention query rows per block
 inline constexpr uint32_t kLogitRowBlock        = 64;   // lm_head rows per frame for prompt_logprobs

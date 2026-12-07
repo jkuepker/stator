@@ -19,26 +19,40 @@
 
 #include "prop_runner.hpp"
 
+#include "format/bundle_mmap.hpp"
 #include "models/qwen4/kernels/qw4_graph_ctrl.cuh"
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
 #include "models/qwen4/qwen4_batch_decode.hpp"
+#include "models/qwen4/qwen4_constants.hpp"
+#include "models/qwen4/qwen4_graph.hpp"
 
 #include "stator/cuda_ctx.hpp"
+#include "stator/engine.hpp"
+#include "stator/format.hpp"
+#include "stator/model_registry.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace stator;
@@ -1630,6 +1644,616 @@ bool prop_rmsnorm_vec_single_read(CudaDevice& dev, const stator::prop::Config& c
         cfg, gen, prop, show);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// v1.0 Qwen4Engine property suite:
+//   P9  interleaved chunked prefill-decode parity across c = 1, 2, 4, 8 vs STATOR_NO_V10_INTERLEAVE=1
+//   P10 mid-prefill cancellation safety + prefix-cache reuse parity
+//   P11 decode_batch sibling multi-GEMV / prequant parity vs STATOR_NO_V10_BATCH_MULTI=1 (NVFP4 + FP8_PerRow c=16)
+//   P12 kMaxPassRows=2048 parity vs STATOR_NO_V10_CHUNK2048=1 + backend defaults check
+// ---------------------------------------------------------------------------------------------------------------------
+static_assert(kMaxPassRows == 2048, "kMaxPassRows must be 2048");
+
+struct EnvGuard {
+    EnvGuard(const char* name, const char* value) : name_(name) {
+        if (const char* old = std::getenv(name)) {
+            had_ = true;
+            old_ = old;
+        }
+        apply(value);
+    }
+    ~EnvGuard() { apply(had_ ? old_.c_str() : nullptr); }
+    EnvGuard(const EnvGuard&)            = delete;
+    EnvGuard& operator=(const EnvGuard&) = delete;
+
+private:
+    void apply(const char* v) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        if (v != nullptr) {
+            ::setenv(name_.c_str(), v, 1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+    std::string name_;
+    bool        had_ = false;
+    std::string old_;
+};
+
+struct TempFileGuard {
+    explicit TempFileGuard(std::string p) : path(std::move(p)) {}
+    TempFileGuard(const TempFileGuard&)            = delete;
+    TempFileGuard& operator=(const TempFileGuard&) = delete;
+    std::string path;
+    ~TempFileGuard() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    }
+};
+
+struct StreamCollector {
+    std::mutex              m;
+    std::condition_variable cv;
+    std::vector<int32_t>    toks;
+    FinishReason            fr      = FinishReason::None;
+    RequestMetrics          metrics = {};
+    bool                    done    = false;
+    std::string             err;
+
+    TokenCallback cb() {
+        return [this](const TokenStreamEvent& ev) {
+            std::lock_guard<std::mutex> lk(m);
+            toks.insert(toks.end(), ev.token_ids.begin(), ev.token_ids.end());
+            if (ev.finish_reason != FinishReason::None) {
+                fr      = ev.finish_reason;
+                metrics = ev.metrics;
+                err     = ev.error_message;
+                done    = true;
+            }
+            cv.notify_all();
+        };
+    }
+    bool wait_done(int seconds) {
+        std::unique_lock<std::mutex> lk(m);
+        return cv.wait_for(lk, std::chrono::seconds(seconds), [&] { return done; });
+    }
+    bool wait_tokens(size_t n, int seconds) {
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait_for(lk, std::chrono::seconds(seconds), [&] { return toks.size() >= n || done; });
+        return toks.size() >= n;
+    }
+};
+
+constexpr uint64_t synth_align_up(uint64_t v, uint64_t a) { return ((v + a - 1ull) / a) * a; }
+
+bool write_synth_qwen4_bundle(const std::string& path, QuantKind dense_quant, uint64_t seed) {
+    constexpr uint32_t V = 256, D = 128, L = 2, HC = 4, Rank = 64, W = HC * D;
+    constexpr uint32_t Hq = 4, Hk = 2, Hd = 256, LinK = 2, LinV = 4, C = (2 * LinK + LinV) * 128;
+    constexpr uint32_t Ih = 2, Qd = 128, QkW = (Ih + 1) * Qd, E = 4, Iff = 128, Is = 128;
+
+    Rng rng(seed);
+    std::vector<StatorTensorDesc> descs;
+    std::vector<uint8_t>          wired;
+
+    auto push_bytes = [&](size_t n_bytes) -> uint64_t {
+        const uint64_t off = synth_align_up(wired.size(), kTensorAlign);
+        wired.resize(static_cast<size_t>(off + n_bytes), 0);
+        return off;
+    };
+    auto add_bf16 = [&](const std::string& name, uint8_t ndim, uint64_t d0, uint64_t d1, float scale, float bias) {
+        const uint64_t elems = (ndim == 1) ? d0 : (d0 * d1);
+        const uint64_t off   = push_bytes(static_cast<size_t>(elems * 2ull));
+        uint16_t*      dst   = reinterpret_cast<uint16_t*>(wired.data() + off);
+        for (uint64_t i = 0; i < elems; ++i) dst[i] = f2bf(bias + rng.uni() * scale);
+        StatorTensorDesc d{};
+        std::snprintf(d.name, sizeof(d.name), "%s", name.c_str());
+        d.dtype        = static_cast<uint16_t>(DType::BF16);
+        d.quant_kind   = static_cast<uint16_t>(QuantKind::None);
+        d.ndim         = ndim;
+        d.shape[0]     = d0;
+        d.shape[1]     = (ndim > 1) ? d1 : 0;
+        d.data_offset  = off;
+        d.byte_length  = elems * 2ull;
+        d.scalar_scale = 1.0f;
+        descs.push_back(d);
+    };
+    auto add_dense = [&](const std::string& name, uint32_t n, uint32_t k) {
+        if (dense_quant == QuantKind::None) {
+            add_bf16(name, 2, n, k, 0.05f, 0.0f);
+            return;
+        }
+        if (dense_quant == QuantKind::FP8_PerRow) {
+            const uint64_t data_bytes = uint64_t(n) * k;
+            const uint64_t aux_bytes  = uint64_t(n) * 4ull;
+            const uint64_t off        = push_bytes(static_cast<size_t>(data_bytes));
+            for (uint64_t i = 0; i < data_bytes; ++i) {
+                const uint8_t sign = static_cast<uint8_t>((rng.next() & 1ull) << 7);
+                wired[off + i]     = static_cast<uint8_t>(sign | (0x20u + rng.below(24)));
+            }
+            const uint64_t aoff = push_bytes(static_cast<size_t>(aux_bytes));
+            float*         rs   = reinterpret_cast<float*>(wired.data() + aoff);
+            for (uint32_t i = 0; i < n; ++i) rs[i] = 0.03f + 0.02f * (0.5f * (rng.uni() + 1.0f));
+            StatorTensorDesc d{};
+            std::snprintf(d.name, sizeof(d.name), "%s", name.c_str());
+            d.dtype        = static_cast<uint16_t>(DType::FP8_E4M3);
+            d.quant_kind   = static_cast<uint16_t>(QuantKind::FP8_PerRow);
+            d.ndim         = 2;
+            d.shape[0]     = n;
+            d.shape[1]     = k;
+            d.data_offset  = off;
+            d.byte_length  = data_bytes;
+            d.aux_offset   = aoff;
+            d.aux_bytes    = aux_bytes;
+            d.scalar_scale = 1.0f;
+            descs.push_back(d);
+            return;
+        }
+        // QuantKind::NVFP4_G16
+        const uint64_t data_bytes = nvfp4::Nvfp4ExpertWeights::data_bytes(1u, n, k);
+        const uint64_t bs_bytes   = nvfp4::Nvfp4ExpertWeights::block_scale_bytes(1u, n, k);
+        const uint64_t aux_bytes  = nvfp4::Nvfp4ExpertWeights::total_aux_bytes(1u, n, k);
+        const uint64_t off        = push_bytes(static_cast<size_t>(data_bytes));
+        for (uint64_t i = 0; i < data_bytes; ++i) wired[off + i] = static_cast<uint8_t>(rng.next() & 0xFFu);
+        const uint64_t aoff = push_bytes(static_cast<size_t>(aux_bytes));
+        for (uint64_t i = 0; i < bs_bytes; ++i) wired[aoff + i] = static_cast<uint8_t>(0x2Cu + rng.below(16));
+        const uint64_t tsoff = nvfp4::Nvfp4ExpertWeights::tensor_scale_offset(1u, n, k);
+        const float    ts    = 0.04f;
+        std::memcpy(wired.data() + aoff + tsoff, &ts, sizeof(float));
+        StatorTensorDesc d{};
+        std::snprintf(d.name, sizeof(d.name), "%s", name.c_str());
+        d.dtype        = static_cast<uint16_t>(DType::FP4_E2M1_PACKED);
+        d.quant_kind   = static_cast<uint16_t>(QuantKind::NVFP4_G16);
+        d.group_size   = 16;
+        d.ndim         = 2;
+        d.shape[0]     = n;
+        d.shape[1]     = k;
+        d.data_offset  = off;
+        d.byte_length  = data_bytes;
+        d.aux_offset   = aoff;
+        d.aux_bytes    = aux_bytes;
+        d.scalar_scale = 1.0f;
+        descs.push_back(d);
+    };
+    auto add_nvfp4_experts = [&](const std::string& mp, const char* suffix, uint32_t n, uint32_t k) {
+        const uint64_t data_bytes = nvfp4::Nvfp4ExpertWeights::data_bytes(E, n, k);
+        const uint64_t bs_bytes   = nvfp4::Nvfp4ExpertWeights::block_scale_bytes(E, n, k);
+        const uint64_t aux_bytes  = nvfp4::Nvfp4ExpertWeights::total_aux_bytes(E, n, k);
+        const uint64_t off        = push_bytes(static_cast<size_t>(data_bytes));
+        for (uint64_t i = 0; i < data_bytes; ++i) wired[off + i] = static_cast<uint8_t>(rng.next() & 0xFFu);
+        const uint64_t aoff = push_bytes(static_cast<size_t>(aux_bytes));
+        for (uint64_t i = 0; i < bs_bytes; ++i) wired[aoff + i] = static_cast<uint8_t>(0x2Cu + rng.below(16));
+        const uint64_t tsoff = nvfp4::Nvfp4ExpertWeights::tensor_scale_offset(E, n, k);
+        float*         ts    = reinterpret_cast<float*>(wired.data() + aoff + tsoff);
+        for (uint32_t e = 0; e < E; ++e) ts[e] = 0.04f;
+        StatorTensorDesc d{};
+        std::snprintf(d.name, sizeof(d.name), "%sexperts.%s.nvfp4", mp.c_str(), suffix);
+        d.dtype        = static_cast<uint16_t>(DType::FP4_E2M1_PACKED);
+        d.quant_kind   = static_cast<uint16_t>(QuantKind::NVFP4_G16);
+        d.group_size   = 16;
+        d.ndim         = 3;
+        d.shape[0]     = E;
+        d.shape[1]     = n;
+        d.shape[2]     = k;
+        d.data_offset  = off;
+        d.byte_length  = data_bytes;
+        d.aux_offset   = aoff;
+        d.aux_bytes    = aux_bytes;
+        d.scalar_scale = 1.0f;
+        descs.push_back(d);
+    };
+    auto add_hc = [&](const std::string& p, bool inject) {
+        add_bf16(p + "hc_norm.weight", 1, W, 0, 0.05f, 0.0f);
+        add_dense(p + "input_mix_weight_down.weight", Rank, W);
+        add_dense(p + "input_mix_weight_up.weight", W, Rank);
+        if (inject) add_bf16(p + "block_inject_weight.weight", 2, HC, W, 0.05f, 0.0f);
+    };
+
+    add_bf16("model.language_model.embed_tokens.weight", 2, V, D, 0.25f, 0.0f);
+    add_bf16("lm_head.weight", 2, V, D, 0.25f, 0.0f);
+    add_hc("model.language_model.hyper_connection_mixer.", false);
+
+    for (uint32_t l = 0; l < L; ++l) {
+        const std::string lp = "model.language_model.layers." + std::to_string(l) + ".";
+        add_hc(lp + "attn_hyper_connection.", true);
+        add_hc(lp + "mlp_hyper_connection.", true);
+        if (l == 0) {
+            const std::string gp = lp + "linear_attn.";
+            add_dense(gp + "in_proj_qkv.weight", C, D);
+            add_dense(gp + "in_proj_z.weight", LinV * 128u, D);
+            add_bf16(gp + "in_proj_b.weight", 2, LinV, D, 0.05f, 0.0f);
+            add_bf16(gp + "in_proj_a.weight", 2, LinV, D, 0.05f, 0.0f);
+            add_bf16(gp + "conv1d.weight", 2, C, 4, 0.05f, 0.0f);
+            add_bf16(gp + "A_log", 1, LinV, 0, 0.2f, -1.0f);
+            add_bf16(gp + "dt_bias", 1, LinV, 0, 0.1f, 0.0f);
+            add_bf16(gp + "norm.weight", 1, 128, 0, 0.05f, 0.5f);
+            add_dense(gp + "out_proj.weight", D, LinV * 128u);
+        } else {
+            const std::string ap = lp + "self_attn.";
+            add_dense(ap + "q_proj.weight", 2u * Hq * Hd, D);
+            add_dense(ap + "k_proj.weight", Hk * Hd, D);
+            add_dense(ap + "v_proj.weight", Hk * Hd, D);
+            add_dense(ap + "o_proj.weight", D, Hq * Hd);
+            add_bf16(ap + "q_norm.weight", 1, Hd, 0, 0.05f, 0.5f);
+            add_bf16(ap + "k_norm.weight", 1, Hd, 0, 0.05f, 0.5f);
+            add_dense(ap + "indexer.index_qk_proj.weight", QkW, D);
+            add_bf16(ap + "indexer.q_layernorm.weight", 1, Qd, 0, 0.05f, 0.5f);
+            add_bf16(ap + "indexer.k_layernorm.weight", 1, Qd, 0, 0.05f, 0.5f);
+        }
+        const std::string mp = lp + "mlp.";
+        add_bf16(mp + "gate.weight", 2, E, D, 0.1f, 0.0f);
+        add_dense(mp + "shared_expert.gate_proj.weight", Is, D);
+        add_dense(mp + "shared_expert.up_proj.weight", Is, D);
+        add_dense(mp + "shared_expert.down_proj.weight", D, Is);
+        add_bf16(mp + "shared_expert_gate.weight", 1, D, 0, 0.05f, 0.0f);
+        add_nvfp4_experts(mp, "gate_proj", Iff, D);
+        add_nvfp4_experts(mp, "up_proj", Iff, D);
+        add_nvfp4_experts(mp, "down_proj", D, Iff);
+    }
+
+    const std::string json =
+        R"({"schema":"stator.bundle/v2","family":"qwen4","family_config_version":1,)"
+        R"("dims":{"hidden_size":128,"vocab_size":256,"num_hidden_layers":2,"hc_count":4,"hc_lowrank":64,)"
+        R"("num_attention_heads":4,"num_key_value_heads":2,"head_dim":256,)"
+        R"("linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":128,)"
+        R"("linear_value_head_dim":128,"linear_conv_kernel_dim":4,)"
+        R"("num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":128,)"
+        R"("shared_expert_intermediate_size":128,"indexer_n_heads":2,"indexer_head_dim":128,)"
+        R"("indexer_kv_heads":1,"indexer_budget":16,"indexer_compress_ratio":4,)"
+        R"("norm_topk_prob":true,"rms_norm_eps":1e-6,"output_gate_type":"sigmoid","tie_word_embeddings":false,)"
+        R"("full_attention_interval":2,"layer_types":["linear_attention","full_attention"],)"
+        R"("rope_parameters":{"partial_rotary_factor":0.25,"rope_theta":10000000.0,"mrope_section":[11,11,10]},)"
+        R"("eos_token_id":250,"bos_token_id":1,"mtp_num_hidden_layers":0},"mtp":{"included":false}})";
+
+    StatorHeader hdr{};
+    std::memcpy(hdr.magic, kStatorMagic, sizeof(hdr.magic));
+    hdr.format_version   = kFormatVersionV2;
+    hdr.header_size      = kHeaderBytes;
+    hdr.weight_tier      = static_cast<uint8_t>(dense_quant == QuantKind::NVFP4_G16 ? 1 : 0);
+    hdr.model_family     = static_cast<uint16_t>(ModelFamily::Qwen4);
+    hdr.tokenizer_kind   = static_cast<uint8_t>(TokenizerKind::Qwen4Tiktoken);
+    hdr.num_tensors      = static_cast<uint32_t>(descs.size());
+    hdr.tensor_desc_size = kTensorDescBytes;
+    hdr.table_offset     = kHeaderBytes;
+    hdr.table_bytes      = descs.size() * sizeof(StatorTensorDesc);
+    hdr.json_meta_offset = hdr.table_offset + hdr.table_bytes;
+    hdr.json_meta_bytes  = json.size();
+    hdr.data_offset      = synth_align_up(hdr.json_meta_offset + hdr.json_meta_bytes, kPageAlign);
+    wired.resize(static_cast<size_t>(synth_align_up(std::max<size_t>(wired.size(), 1), kPageAlign)), 0);
+    hdr.data_bytes       = wired.size();
+    hdr.total_file_bytes = hdr.data_offset + hdr.data_bytes;
+    for (size_t i = 0; i < 32; ++i) hdr.model_fp_blake3[i] = static_cast<uint8_t>(0x41 + ((seed + i) & 0x3Fu));
+
+    std::vector<uint8_t> file(static_cast<size_t>(hdr.total_file_bytes), 0);
+    std::memcpy(file.data(), &hdr, sizeof(hdr));
+    std::memcpy(file.data() + hdr.table_offset, descs.data(), descs.size() * sizeof(StatorTensorDesc));
+    std::memcpy(file.data() + hdr.json_meta_offset, json.data(), json.size());
+    std::memcpy(file.data() + hdr.data_offset, wired.data(), wired.size());
+    std::ofstream os(path, std::ios::binary | std::ios::trunc);
+    if (!os.good()) return false;
+    os.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+    return os.good();
+}
+
+Status open_synth_engine(const std::string& bundle, uint32_t prefill_chunk, bool prefix_cache,
+                         std::unique_ptr<Qwen4Engine>* out) {
+    EngineConfig cfg;
+    cfg.model_path          = bundle;
+    cfg.family              = ModelFamily::Qwen4;
+    cfg.max_model_len       = 4096;
+    cfg.max_num_seqs        = 16;
+    cfg.prefill_chunk       = prefill_chunk;
+    cfg.kv_page_tokens      = 256;
+    cfg.ram_cache_max_bytes = 64ULL << 20;
+    cfg.enable_prefix_cache = prefix_cache;
+    cfg.spec.mode           = SpecMode::Off;
+    BundleInfo info;
+    Status st = peek_bundle_info(bundle, &info);
+    if (!st.ok()) return st;
+    st = Qwen4Engine::create(cfg, info, out);
+    if (!st.ok()) return st;
+    return (*out)->start();
+}
+
+std::vector<int32_t> make_prompt(uint32_t len, Rng& rng, uint32_t vocab = 256, int32_t eos = 250) {
+    std::vector<int32_t> p(len);
+    for (uint32_t i = 0; i < len; ++i) {
+        int32_t t = static_cast<int32_t>(rng.below(vocab));
+        if (t == eos) t = (t + 1) % static_cast<int32_t>(vocab);
+        p[i] = t;
+    }
+    return p;
+}
+
+struct EngineWave {
+    std::vector<std::vector<int32_t>> toks;
+    std::vector<FinishReason>         frs;
+    std::vector<RequestMetrics>       metrics;
+    bool                              all_finished = true;
+};
+
+EngineWave run_engine_wave(Engine& e, const std::vector<std::vector<int32_t>>& prompts,
+                           const std::vector<uint32_t>& max_toks) {
+    EngineWave w;
+    const size_t n = prompts.size();
+    std::vector<std::unique_ptr<StreamCollector>> cols(n);
+    for (size_t i = 0; i < n; ++i) cols[i] = std::make_unique<StreamCollector>();
+    for (size_t i = 0; i < n; ++i) {
+        GenerationRequest req;
+        req.request_id           = 10000u + i;
+        req.prompt_tokens        = prompts[i];
+        req.sampling.temperature = 0.0f;
+        req.sampling.max_tokens  = max_toks[i];
+        req.sampling.ignore_eos  = true;
+        const Status st          = e.submit(std::move(req), cols[i]->cb());
+        if (!st.ok()) w.all_finished = false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const bool ok = cols[i]->wait_done(120);
+        w.all_finished = w.all_finished && ok;
+        std::lock_guard<std::mutex> lk(cols[i]->m);
+        w.toks.push_back(cols[i]->toks);
+        w.frs.push_back(cols[i]->fr);
+        w.metrics.push_back(cols[i]->metrics);
+    }
+    return w;
+}
+
+bool waves_equal(const EngineWave& a, const EngineWave& b, const std::vector<uint32_t>& max_toks) {
+    if (!a.all_finished || !b.all_finished || a.toks.size() != b.toks.size()) return false;
+    for (size_t i = 0; i < a.toks.size(); ++i) {
+        if (a.frs[i] != FinishReason::Length || b.frs[i] != FinishReason::Length) return false;
+        if (a.toks[i].size() != max_toks[i] || a.toks[i] != b.toks[i]) return false;
+    }
+    return true;
+}
+
+bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
+    const std::string base =
+        "prop_batch_longctx_synth_" + std::to_string(static_cast<unsigned long>(::getpid()));
+    TempFileGuard nvfp4_guard{base + "_nvfp4.stator"};
+    TempFileGuard fp8_guard{base + "_fp8.stator"};
+    if (!write_synth_qwen4_bundle(nvfp4_guard.path, QuantKind::NVFP4_G16, 0xA11CE001ULL) ||
+        !write_synth_qwen4_bundle(fp8_guard.path, QuantKind::FP8_PerRow, 0xA11CE002ULL)) {
+        std::fprintf(stderr, "FAIL: could not write synthetic Qwen4 v2 bundles\n");
+        return false;
+    }
+
+    bool all_ok = true;
+    auto check_cond = [&](bool cond, const char* msg) {
+        if (cond) {
+            std::printf("[PASS] %s\n", msg);
+        } else {
+            std::printf("[FAIL] %s\n", msg);
+            all_ok = false;
+        }
+    };
+
+    // ---- 1. kMaxPassRows=2048 defaults & engine parity vs STATOR_NO_V10_CHUNK2048=1 -------------------------------
+    {
+        BundleInfo info;
+        const Status ps = peek_bundle_info(nvfp4_guard.path, &info);
+        const ModelBackend* bk = ModelRegistry::find(ModelFamily::Qwen4);
+        ModelDefaults d_on{}, d_off{};
+        {
+            EnvGuard g("STATOR_NO_V10_CHUNK2048", nullptr);
+            if (ps.ok() && bk != nullptr) (void)bk->defaults(info, &d_on);
+        }
+        {
+            EnvGuard g("STATOR_NO_V10_CHUNK2048", "1");
+            if (ps.ok() && bk != nullptr) (void)bk->defaults(info, &d_off);
+        }
+        check_cond(d_on.default_prefill_chunk == 2048u && d_off.default_prefill_chunk == 1024u,
+                   "v1.0 defaults: default_prefill_chunk == 2048 (rollback == 1024)");
+
+        Rng rng(0xBADC0FFEULL);
+        const std::vector<std::vector<int32_t>> p_chunk = {
+            make_prompt(1100, rng),
+            make_prompt(2100, rng),
+            make_prompt(300, rng),
+            make_prompt(65, rng),
+        };
+        const std::vector<uint32_t> mt_c1 = {16};
+        const std::vector<uint32_t> mt_c4 = {16, 16, 16, 16};
+        EngineWave w2048_1, w2048_4, w1024_1, w1024_4;
+        uint32_t   pr_on = 0, pr_off = 0;
+        {
+            EnvGuard g("STATOR_NO_V10_CHUNK2048", nullptr);
+            std::unique_ptr<Qwen4Engine> e;
+            const Status st = open_synth_engine(nvfp4_guard.path, 2048, false, &e);
+            if (st.ok() && e) {
+                pr_on   = e->memory_report().pass_rows;
+                w2048_1 = run_engine_wave(*e, {p_chunk[1]}, mt_c1);
+                w2048_4 = run_engine_wave(*e, p_chunk, mt_c4);
+                e->stop();
+            }
+        }
+        {
+            EnvGuard g("STATOR_NO_V10_CHUNK2048", "1");
+            std::unique_ptr<Qwen4Engine> e;
+            const Status st = open_synth_engine(nvfp4_guard.path, 2048, false, &e);
+            if (st.ok() && e) {
+                pr_off  = e->memory_report().pass_rows;
+                w1024_1 = run_engine_wave(*e, {p_chunk[1]}, mt_c1);
+                w1024_4 = run_engine_wave(*e, p_chunk, mt_c4);
+                e->stop();
+            }
+        }
+        check_cond(pr_on == 2048u && pr_off == 1024u,
+                   "v1.0 chunk2048: engine pass_rows == 2048 vs STATOR_NO_V10_CHUNK2048=1 -> 1024");
+        check_cond(waves_equal(w2048_1, w1024_1, mt_c1) && waves_equal(w2048_4, w1024_4, mt_c4),
+                   "v1.0 chunk2048: T=0 token parity across c=1 (P=2100) and c=4 vs STATOR_NO_V10_CHUNK2048=1");
+    }
+
+    // ---- 2. Interleaved prefill-decode parity (c = 1, 2, 4, 8), cancellation safety, prefix cache & batch multi ----
+    {
+        std::unique_ptr<Qwen4Engine> eng;
+        const Status st = open_synth_engine(nvfp4_guard.path, 2048, true, &eng);
+        check_cond(st.ok() && eng != nullptr, "v1.0 open NVFP4 synth Qwen4Engine");
+        if (st.ok() && eng) {
+            // 2a. c = 1, 2, 4, 8 interleaved parity vs STATOR_NO_V10_INTERLEAVE=1
+            const uint32_t n_trials = std::max<uint32_t>(4u, std::min<uint32_t>(cfg.trials, 12u));
+            const uint32_t cs[4]    = {1u, 2u, 4u, 8u};
+            bool           il_ok    = true;
+            for (uint32_t t = 0; t < n_trials && il_ok; ++t) {
+                Rng            rng(cfg.seed ^ (0x9E3779B97F4A7C15ULL * (t + 1u)));
+                const uint32_t c = cs[t % 4u];
+                static constexpr uint32_t kLens[] = {17, 64, 65, 193, 320, 600, 1100};
+                std::vector<std::vector<int32_t>> ps(c);
+                std::vector<uint32_t>             mts(c, 16u);
+                for (uint32_t i = 0; i < c; ++i) {
+                    const uint32_t len = (i == 0 && c >= 2) ? 1100u : kLens[rng.below(7)];
+                    ps[i]              = make_prompt(len, rng);
+                }
+                EngineWave w_on, w_off;
+                {
+                    EnvGuard g("STATOR_NO_V10_INTERLEAVE", nullptr);
+                    w_on = run_engine_wave(*eng, ps, mts);
+                }
+                {
+                    EnvGuard g("STATOR_NO_V10_INTERLEAVE", "1");
+                    w_off = run_engine_wave(*eng, ps, mts);
+                }
+                if (!waves_equal(w_on, w_off, mts)) il_ok = false;
+            }
+            check_cond(il_ok, "v1.0 interleave: T=0 token parity across c=1,2,4,8 vs STATOR_NO_V10_INTERLEAVE=1");
+
+            // 2b. Mid-prefill cancellation safety
+            {
+                EnvGuard g("STATOR_NO_V10_INTERLEAVE", nullptr);
+                Rng      rng(0xCA11CE11ULL);
+                const auto p_short0 = make_prompt(33, rng);
+                const auto p_long1  = make_prompt(1200, rng);
+                const auto p_long2  = make_prompt(1200, rng);
+                const auto p_short3 = make_prompt(193, rng);
+
+                const EngineWave ref_w = run_engine_wave(*eng, {p_short0, p_short3}, {16u, 16u});
+                auto c1 = std::make_shared<std::atomic<bool>>(false);
+                auto c2 = std::make_shared<std::atomic<bool>>(false);
+                StreamCollector col0, col1, col2, col3;
+
+                auto submit_one = [&](uint64_t id, const std::vector<int32_t>& p, uint32_t mt,
+                                      std::shared_ptr<std::atomic<bool>> cf, StreamCollector& col) {
+                    GenerationRequest req;
+                    req.request_id           = id;
+                    req.prompt_tokens        = p;
+                    req.sampling.temperature = 0.0f;
+                    req.sampling.max_tokens  = mt;
+                    req.sampling.ignore_eos  = true;
+                    req.cancel_flag          = std::move(cf);
+                    return eng->submit(std::move(req), col.cb()).ok();
+                };
+                bool sub_ok = true;
+                sub_ok = sub_ok && submit_one(20001, p_short0, 16, nullptr, col0);
+                sub_ok = sub_ok && submit_one(20002, p_long1, 16, c1, col1);
+                sub_ok = sub_ok && submit_one(20003, p_long2, 16, c2, col2);
+                sub_ok = sub_ok && submit_one(20004, p_short3, 16, nullptr, col3);
+                // Wait until short request 0 emits token 0, then cancel long requests 1 & 2 mid-prefill.
+                (void)col0.wait_tokens(1, 30);
+                c1->store(true, std::memory_order_relaxed);
+                c2->store(true, std::memory_order_relaxed);
+                const bool done_ok = col0.wait_done(60) && col1.wait_done(60) && col2.wait_done(60) && col3.wait_done(60);
+                const PrometheusSnapshot snap = eng->metrics_snapshot();
+                const bool cancel_ok = sub_ok && done_ok && col0.fr == FinishReason::Length &&
+                                       col3.fr == FinishReason::Length && col0.toks == ref_w.toks[0] &&
+                                       col3.toks == ref_w.toks[1] &&
+                                       (col1.fr == FinishReason::Cancelled || col1.fr == FinishReason::Length) &&
+                                       (col2.fr == FinishReason::Cancelled || col2.fr == FinishReason::Length) &&
+                                       snap.requests_running == 0u && snap.kv_pages_used == 0u;
+                check_cond(cancel_ok, "v1.0 interleave: mid-prefill cancellation releases slots/KV & keeps survivors exact");
+            }
+
+            // 2c. Prefix-cache reuse parity under interleaved scheduling
+            {
+                Rng  rng(0xBEEFCAFEULL);
+                auto shared_pref = make_prompt(256, rng);
+                auto p0          = shared_pref;
+                auto p1          = shared_pref;
+                auto s0          = make_prompt(67, rng);
+                auto s1          = make_prompt(140, rng);
+                p0.insert(p0.end(), s0.begin(), s0.end());
+                p1.insert(p1.end(), s1.begin(), s1.end());
+                auto p2 = make_prompt(300, rng);
+                auto p3 = make_prompt(95, rng);
+
+                // Warm prefix cache with p0 (captures snapshot at floor64(323) = 320, covering 256).
+                const EngineWave warm = run_engine_wave(*eng, {p0}, {8u});
+                const std::vector<std::vector<int32_t>> batch = {p0, p1, p2, p3};
+                const std::vector<uint32_t>             mts   = {16u, 16u, 16u, 16u};
+                EngineWave w_on, w_off;
+                {
+                    EnvGuard g("STATOR_NO_V10_INTERLEAVE", nullptr);
+                    w_on = run_engine_wave(*eng, batch, mts);
+                }
+                {
+                    EnvGuard g("STATOR_NO_V10_INTERLEAVE", "1");
+                    w_off = run_engine_wave(*eng, batch, mts);
+                }
+                const bool cache_hit_ok = warm.all_finished && w_on.metrics[0].cached_tokens >= 256u &&
+                                          w_on.metrics[1].cached_tokens >= 256u;
+                check_cond(cache_hit_ok && waves_equal(w_on, w_off, mts),
+                           "v1.0 interleave: prefix-cache reuse hits >= 256 & matches STATOR_NO_V10_INTERLEAVE=1");
+            }
+
+            // 2d. decode_batch sibling NVFP4 multi-GEMV parity vs STATOR_NO_V10_BATCH_MULTI=1 (c = 2, 4, 8, 16)
+            {
+                bool multi_nvfp4_ok = true;
+                for (uint32_t c : {2u, 4u, 8u, 16u}) {
+                    Rng rng(0x51B11700ULL + c);
+                    std::vector<std::vector<int32_t>> ps(c);
+                    std::vector<uint32_t>             mts(c, 12u);
+                    for (uint32_t i = 0; i < c; ++i) ps[i] = make_prompt(16u + (i * 7u) % 48u, rng);
+                    EngineWave w_on, w_off, w_re;
+                    {
+                        EnvGuard g("STATOR_NO_V10_BATCH_MULTI", nullptr);
+                        w_on = run_engine_wave(*eng, ps, mts);
+                    }
+                    {
+                        EnvGuard g("STATOR_NO_V10_BATCH_MULTI", "1");
+                        w_off = run_engine_wave(*eng, ps, mts);
+                    }
+                    {
+                        EnvGuard g("STATOR_NO_V10_BATCH_MULTI", nullptr);
+                        w_re = run_engine_wave(*eng, ps, mts);
+                    }
+                    if (!waves_equal(w_on, w_off, mts) || !waves_equal(w_on, w_re, mts)) {
+                        multi_nvfp4_ok = false;
+                    }
+                }
+                check_cond(multi_nvfp4_ok,
+                           "v1.0 batch_multi (NVFP4 c=2,4,8,16): T=0 parity vs STATOR_NO_V10_BATCH_MULTI=1 + graph toggle");
+            }
+            eng->stop();
+        }
+    }
+
+    // ---- 3. decode_batch sibling FP8_PerRow prequantize parity (bucket = 16, c = 16) -------------------------------
+    {
+        std::unique_ptr<Qwen4Engine> eng_fp8;
+        const Status st = open_synth_engine(fp8_guard.path, 2048, false, &eng_fp8);
+        check_cond(st.ok() && eng_fp8 != nullptr, "v1.0 open FP8_PerRow synth Qwen4Engine");
+        if (st.ok() && eng_fp8) {
+            Rng rng(0xF98B47C4ULL);
+            std::vector<std::vector<int32_t>> ps(16);
+            std::vector<uint32_t>             mts(16, 12u);
+            for (uint32_t i = 0; i < 16u; ++i) ps[i] = make_prompt(16u + (i * 5u) % 32u, rng);
+            EngineWave w_on, w_off;
+            {
+                EnvGuard g("STATOR_NO_V10_BATCH_MULTI", nullptr);
+                w_on = run_engine_wave(*eng_fp8, ps, mts);
+            }
+            {
+                EnvGuard g("STATOR_NO_V10_BATCH_MULTI", "1");
+                w_off = run_engine_wave(*eng_fp8, ps, mts);
+            }
+            check_cond(waves_equal(w_on, w_off, mts),
+                       "v1.0 batch_multi (FP8_PerRow c=16 prequantized_x): T=0 parity vs STATOR_NO_V10_BATCH_MULTI=1");
+            eng_fp8->stop();
+        }
+    }
+    return all_ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1669,6 +2293,7 @@ int main(int argc, char** argv) {
     ok = prop_vec_gdn_kv_batch(*dev, cfg) && ok;
     ok = prop_vec_kv_append_prefill(*dev, cfg) && ok;
     ok = prop_rmsnorm_vec_single_read(*dev, cfg) && ok;
+    ok = prop_v10_interleave_and_batch(cfg) && ok;
     std::printf("\n%s\n", ok ? "ALL PROPERTIES PASS" : "PROPERTY FAILURES");
     return ok ? 0 : 1;
 }
