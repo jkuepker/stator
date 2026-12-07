@@ -838,9 +838,19 @@ Status nvfp4_moe_exact(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayer
     const uint32_t D = ew.d_model, E = ew.n_experts, Is = a.shared_ff;
 
     // Router logits + shared expert gate / up + scalar gate (independent of routing), exactly like moe_layer.
-    Bf16GemvArgs g{};
-    g.x = a.x; g.w = a.w_router; g.y = a.logits; g.rows = a.rows; g.n = E; g.k = D;
-    QW4N_TRY(k.bf16_gemv(s, g));
+    const bool pair_router = !env_value_disables(std::getenv("STATOR_NO_V09_SMALLN_PAIR")) && D >= 1024u &&
+                             (D % 8u) == 0u && E >= 1u && E <= 512u && aligned(a.x, 16u) &&
+                             aligned(a.w_router, 16u) && aligned(a.w_sh_gate_scalar, 16u);
+    if (pair_router) {
+        Bf16GemvPairArgs pa{};
+        pa.x = a.x; pa.w0 = a.w_router; pa.w1 = a.w_sh_gate_scalar; pa.y0 = a.logits; pa.y1 = a.sh_gate;
+        pa.rows = a.rows; pa.n0 = E; pa.n1 = 1u; pa.k = D;
+        QW4N_TRY(k.bf16_gemv_pair(s, pa));
+    } else {
+        Bf16GemvArgs g{};
+        g.x = a.x; g.w = a.w_router; g.y = a.logits; g.rows = a.rows; g.n = E; g.k = D;
+        QW4N_TRY(k.bf16_gemv(s, g));
+    }
     // v0.9.0: NVFP4_G16 shared gate AND up => one fused gate + up + SwiGLU (writes sh_g / sh_u / sh_h, BITWISE ==
     // the unfused nvfp4_gemv_exact x 2 + swiglu below; it falls back to exactly that sequence when not fusable).
     const bool fuse_sh = a.sh_gate_quant == QuantKind::NVFP4_G16 && a.sh_up_quant == QuantKind::NVFP4_G16;
@@ -864,8 +874,11 @@ Status nvfp4_moe_exact(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayer
         QW4N_TRY(run_sh_exact(k, s, sh_proj(a, 0u), a.x, a.sh_g, a.rows));
         QW4N_TRY(run_sh_exact(k, s, sh_proj(a, 1u), a.x, a.sh_u, a.rows));
     }
-    g.w = a.w_sh_gate_scalar; g.y = a.sh_gate; g.n = 1u;
-    QW4N_TRY(k.bf16_gemv(s, g));
+    if (!pair_router) {
+        Bf16GemvArgs g{};
+        g.x = a.x; g.w = a.w_sh_gate_scalar; g.y = a.sh_gate; g.rows = a.rows; g.n = 1u; g.k = D;
+        QW4N_TRY(k.bf16_gemv(s, g));
+    }
 
     const MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, a.rows, E, a.top_k, E};
     QW4N_TRY(k.moe_route(s, ra));

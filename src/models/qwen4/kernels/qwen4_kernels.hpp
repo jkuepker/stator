@@ -645,13 +645,17 @@ struct Bf16GemvPairArgs {
     uint32_t   y1_stride = 0;
 };
 
-// Adaptive draft shortlist self-protection guard: disables shortlist truncation after >= 2 mid-vocab misses
-// (tokens in [shortlist_n, vocab - tail_rows)), while never disabling on [0, shortlist_n) or [vocab - tail_rows, vocab).
+// Adaptive draft shortlist self-protection guard: tracks mid-vocab misses ([shortlist_n, vocab - tail_rows)) over
+// a 16-rejection sliding window so sparse English/code/math outliers keep the shortlist active, while dense
+// out-of-shortlist languages (e.g. >= 6 misses in 16, 37.5%) disable shortlist until reset().
 struct DraftShortlistGuard {
+    static constexpr uint32_t kDisableWindowMisses = 6u;
+
     uint32_t shortlist_n = 32768u;
     uint32_t vocab       = 248320u;
     uint32_t tail_rows   = 512u;
     uint32_t misses      = 0u;
+    uint16_t window_mask = 0u;
     bool     active      = true;
 
     void reset(uint32_t n, uint32_t v, uint32_t tail = 512u) noexcept {
@@ -659,6 +663,7 @@ struct DraftShortlistGuard {
         vocab       = v;
         tail_rows   = tail;
         misses      = 0u;
+        window_mask = 0u;
         active      = true;
     }
 
@@ -667,10 +672,16 @@ struct DraftShortlistGuard {
             return;
         }
         const int64_t tok = static_cast<int64_t>(bonus_tok);
-        if (tok >= static_cast<int64_t>(shortlist_n) &&
-            tok < static_cast<int64_t>(vocab - tail_rows)) {
+        const bool is_mid =
+            tok >= static_cast<int64_t>(shortlist_n) && tok < static_cast<int64_t>(vocab - tail_rows);
+        window_mask = static_cast<uint16_t>((window_mask << 1) | (is_mid ? 1u : 0u));
+        if (is_mid) {
             ++misses;
-            if (misses >= 2u) {
+            uint32_t win_cnt = 0u;
+            for (uint32_t m = window_mask; m != 0u; m &= (m - 1u)) {
+                ++win_cnt;
+            }
+            if (win_cnt >= kDisableWindowMisses) {
                 active = false;
             }
         }

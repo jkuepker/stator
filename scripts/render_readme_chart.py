@@ -59,6 +59,7 @@ def render_chart(data: dict, out_path: Path):
         "#F59E0B",  # v0.6.0 amber
         "#F43F5E",  # v0.7.0 rose
         "#A78BFA",  # v0.8.0 violet
+        "#22D3EE",  # v0.9.0 cyan
     ]
 
     img = Image.new("RGB", (W, H), BG)
@@ -133,9 +134,9 @@ def render_chart(data: dict, out_path: Path):
         # Legend for phases
         lx = px0 + 22 * S
         ly = panel_y + 50 * S
-        f_leg = load_font(10 * S, mono=True) if len(phases) >= 8 else f_badge
-        leg_gap = (7 * S) if len(phases) >= 8 else ((14 * S) if len(phases) >= 7 else (24 * S))
-        sw_sz = (8 * S) if len(phases) >= 8 else (10 * S)
+        f_leg = load_font((9 if len(phases) >= 9 else 10) * S, mono=True) if len(phases) >= 8 else f_badge
+        leg_gap = (5 * S) if len(phases) >= 9 else ((7 * S) if len(phases) >= 8 else ((14 * S) if len(phases) >= 7 else (24 * S)))
+        sw_sz = (7 * S) if len(phases) >= 9 else ((8 * S) if len(phases) >= 8 else (10 * S))
         for ph_i, ph_name in enumerate(phases):
             col = PHASE_COLORS[ph_i % len(PHASE_COLORS)]
             draw_rounded_rect(d, [lx, ly + 3 * S, lx + sw_sz, ly + 3 * S + sw_sz], 2 * S, fill=col)

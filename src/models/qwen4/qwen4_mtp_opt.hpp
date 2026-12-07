@@ -39,15 +39,15 @@
 
 namespace stator::qwen4 {
 
-// v0.7: default adaptive ceiling lowered 4 -> 3. On GB10 c = 1 the measured acceptance tail beyond depth 3 does not pay
-// for the extra draft row + verify row; STATOR_QWEN4_MTP_K = 1..7 still pins any depth, STATOR_NO_V02_MTP = 1 still
-// restores the v0.1.0 fixed engine depth.
-inline constexpr uint32_t kDefaultMtpK = 3;                  // default adaptive ceiling
+// v0.9: default adaptive ceiling lowered 3 -> 2. On GB10 c = 1 (`100.25` vs `93.44 tok/s`), fewer wasted draft
+// rows and smaller verify passes beat depth 3; STATOR_QWEN4_MTP_K = 1..7 / --spec-k still pin any depth, and
+// STATOR_NO_V02_MTP = 1 still restores the v0.1.0 fixed engine depth.
+inline constexpr uint32_t kDefaultMtpK = 2;                  // default adaptive ceiling
 inline constexpr uint32_t kMaxMtpK     = kMaxSpecDraft;      // 7 == kMaxTokensPerStep - 1
 inline constexpr int32_t  kMtpVerdictPad = -1;
 static_assert(kMaxMtpK == kMaxTokensPerStep - 1u, "MTP depth is bounded by the verify row count");
 static_assert(kDefaultMtpK >= 1u && kDefaultMtpK <= kMaxMtpK, "default MTP K must be a valid depth");
-static_assert(kDefaultMtpK == 3u, "v0.7 default adaptive MTP depth ceiling");
+static_assert(kDefaultMtpK == 2u, "v0.9 default adaptive MTP depth ceiling");
 
 constexpr uint32_t mtp_pos_ints(uint32_t k) noexcept { return 3u * (k + 1u); }
 constexpr uint32_t mtp_verdict_ints(uint32_t k) noexcept { return k + 2u; }

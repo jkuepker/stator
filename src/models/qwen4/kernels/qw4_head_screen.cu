@@ -767,16 +767,14 @@ __device__ __forceinline__ void hs_e2m1x8_scale(uint32_t clean, uint32_t h_sb, f
 }
 #endif
 
-// One 32-element NVFP4 chunk: q = 32 packed E2M1 nibbles (q.x = elements 0..7, q.y 8..15, q.z 16..23, q.w 24..31),
-// s2 = the chunk's two E4M3 block-scale bytes (low byte scales elements 0..15, high byte 16..31). SM120+: BOTH scales
-// are converted by ONE cvt.rn.f16x2.e4m3x2 (low byte -> low half, as in hs_decode4), each half is broadcast into
-// h_sb0 / h_sb1, then -0 scrub + cvt.rn.f16x2.e2m1x2 + mul.rn.f16x2 + cvt.f32.f16 per 8 nibbles. No .ftz anywhere and
-// bit-identical to four hs_nvfp4_dequant8 calls (same F16 scale value, same exact F16 products), so the coeff4 error
-// bounds of the 2-tier screen hold unchanged. < sm_120 / host pass: the identical-numerics hs_nvfp4_dequant8 fallback.
-__device__ __forceinline__ void hs_nvfp4_dequant32(uint4 q, uint32_t s2, float* wf0, float* wf1, float* wf2,
-                                                   float* wf3) {
+// Swizzled float4 SMEM slot for 32-element chunk c and float4 j in 0..7: conflict-free LDS.128 across a warp.
+__device__ __forceinline__ uint32_t hs_f32_slot(uint32_t c, uint32_t j) {
+    return c * 8u + (j ^ (c & 7u));
+}
+
+// Decode two E4M3FN block-scale bytes packed in low 16 bits of s2 (elements 0..15 / 16..31) once per chunk.
+__device__ __forceinline__ void hs_nvfp4_dequant_scales(uint32_t s2, uint32_t& h_sb0, uint32_t& h_sb1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    uint32_t             h_sb0, h_sb1;
     const unsigned short sb2 = static_cast<unsigned short>(s2 & 0xFFFFu);
     asm("{\n"
         "  .reg .b16 slo, shi;\n"
@@ -788,15 +786,18 @@ __device__ __forceinline__ void hs_nvfp4_dequant32(uint4 q, uint32_t s2, float* 
         "}\n"
         : "=r"(h_sb0), "=r"(h_sb1)
         : "h"(sb2));
-    hs_e2m1x8_scale(hs_e2m1_scrub(q.x), h_sb0, wf0);
-    hs_e2m1x8_scale(hs_e2m1_scrub(q.y), h_sb0, wf1);
-    hs_e2m1x8_scale(hs_e2m1_scrub(q.z), h_sb1, wf2);
-    hs_e2m1x8_scale(hs_e2m1_scrub(q.w), h_sb1, wf3);
 #else
-    hs_nvfp4_dequant8(q.x, s2 & 0xFFu, wf0);
-    hs_nvfp4_dequant8(q.y, s2 & 0xFFu, wf1);
-    hs_nvfp4_dequant8(q.z, (s2 >> 8) & 0xFFu, wf2);
-    hs_nvfp4_dequant8(q.w, (s2 >> 8) & 0xFFu, wf3);
+    h_sb0 = s2 & 0xFFu;
+    h_sb1 = (s2 >> 8) & 0xFFu;
+#endif
+}
+
+// One 8-element quarter of a 32-element NVFP4 chunk using a pre-decoded block scale from hs_nvfp4_dequant_scales.
+__device__ __forceinline__ void hs_nvfp4_dequant8_q(uint32_t wpack, uint32_t h_sb, float* wf) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    hs_e2m1x8_scale(hs_e2m1_scrub(wpack), h_sb, wf);
+#else
+    hs_nvfp4_dequant8(wpack, h_sb, wf);
 #endif
 }
 
@@ -942,10 +943,11 @@ __global__ void qw4_head_screen_draft_quant(const uint16_t* w, uint8_t* wq, uint
 // v0.8 Tier-1 NVFP4 Exact Screening Kernels (explicit non-.ftz PTX arithmetic)
 // ===================================================================================================================
 
-// qw4_head_screen_pass1_nvfp4. Grid min(ceil(V / 8), 4096) x 256, dynamic SMEM (D + D / 32) floats.
+// qw4_head_screen_pass1_nvfp4. Grid min(ceil(V / 8), 288) x 256 (persistent 6 blocks/SM), dynamic SMEM D floats.
 // Layout (D % 32 == 0, enforced by head_screen_build_draft_nvfp4): row r holds D / 32 chunks of 16 B codes (uint4,
 // 16-byte aligned: row stride D / 2 is a multiple of 16) + 2 scale bytes (uint16_t, row stride D / 16 is even); lane l
-// handles chunks c = l, l + 32, ... so any valid D (32, 96, ..., 8192) is covered with no tail.
+// handles chunks c = l, l + 32, ... so any valid D (32, 96, ..., 8192) is covered with no tail, overlapping chunk-0
+// __ldcs prefetches across persistent row steps.
 __global__ void qw4_head_screen_pass1_nvfp4(const uint8_t* wq, const uint8_t* sb, const float* s_row,
                                             const uint16_t* x, float* approx, Qw4HeadScreenWork* work,
                                             uint32_t vocab, uint32_t dim) {
@@ -955,42 +957,67 @@ __global__ void qw4_head_screen_pass1_nvfp4(const uint8_t* wq, const uint8_t* sb
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    for (uint32_t d = tid; d < dim; d += 256u) {
-        hs_draft_xs[d + (d >> 5)] = qw4_bf2f(x[d]);
+    const uint32_t  nf4 = dim >> 2;
+    float4*         ds  = reinterpret_cast<float4*>(hs_draft_xs);
+    const uint32_t* x32 = reinterpret_cast<const uint32_t*>(x);
+    for (uint32_t i = tid; i < nf4; i += 256u) {
+        const uint32_t lo = __ldg(&x32[2u * i]);
+        const uint32_t hi = __ldg(&x32[2u * i + 1u]);
+        ds[hs_f32_slot(i >> 3, i & 7u)] =
+            make_float4(__uint_as_float(lo << 16), __uint_as_float(lo & 0xFFFF0000u),
+                        __uint_as_float(hi << 16), __uint_as_float(hi & 0xFFFF0000u));
     }
     __syncthreads();
 
+    const float4*      df         = reinterpret_cast<const float4*>(hs_draft_xs);
     const uint32_t     nchunk     = dim >> 5;
     const uint64_t     q_stride   = uint64_t(dim >> 1);
     const uint64_t     sb_stride  = uint64_t(dim >> 4);
+    const uint32_t     row_step   = gridDim.x * 8u;
+    const uint32_t     row0       = blockIdx.x * 8u + warp;
     unsigned long long local_best = 0ull;
 
-    for (uint32_t row = blockIdx.x * 8u + warp; row < vocab; row += gridDim.x * 8u) {
-        const uint4*    wr  = reinterpret_cast<const uint4*>(wq + uint64_t(row) * q_stride);
-        const uint16_t* sr  = reinterpret_cast<const uint16_t*>(sb + uint64_t(row) * sb_stride);
-        float           acc = 0.0f;
+    uint4    qn = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t sn = 0u;
+    if (row0 < vocab && lane < nchunk) {
+        qn = __ldcs(reinterpret_cast<const uint4*>(wq + uint64_t(row0) * q_stride) + lane);
+        sn = __ldcs(reinterpret_cast<const uint16_t*>(sb + uint64_t(row0) * sb_stride) + lane);
+    }
+
+    for (uint32_t row = row0; row < vocab; row += row_step) {
+        const uint32_t  row_next = row + row_step;
+        const uint4*    wr       = reinterpret_cast<const uint4*>(wq + uint64_t(row) * q_stride);
+        const uint16_t* sr       = reinterpret_cast<const uint16_t*>(sb + uint64_t(row) * sb_stride);
+        float           acc      = 0.0f;
         for (uint32_t c = lane; c < nchunk; c += 32u) {
-            const uint4    q  = __ldcs(&wr[c]); // streaming (evict-first): lm_head codes are read once per pass
-            const uint32_t s2 = __ldcs(&sr[c]);
-            const float*   xc = hs_draft_xs + c * 33u;
-            float          wf0[8], wf1[8], wf2[8], wf3[8];
-            hs_nvfp4_dequant32(q, s2, wf0, wf1, wf2, wf3);
-            // Fixed accumulation order (elements 0..31 of the chunk), explicit non-.ftz fma.rn.f32.
-#pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                acc = hs_fma(wf0[j], xc[j], acc);
+            const uint4    q  = qn;
+            const uint32_t s2 = sn;
+            const uint32_t cn = c + 32u;
+            if (cn < nchunk) {
+                qn = __ldcs(&wr[cn]);
+                sn = __ldcs(&sr[cn]);
+            } else if (row_next < vocab) {
+                qn = __ldcs(reinterpret_cast<const uint4*>(wq + uint64_t(row_next) * q_stride) + lane);
+                sn = __ldcs(reinterpret_cast<const uint16_t*>(sb + uint64_t(row_next) * sb_stride) + lane);
             }
+            uint32_t h_sb0, h_sb1;
+            hs_nvfp4_dequant_scales(s2, h_sb0, h_sb1);
+            const uint32_t qp[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                acc = hs_fma(wf1[j], xc[8u + j], acc);
-            }
-#pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                acc = hs_fma(wf2[j], xc[16u + j], acc);
-            }
-#pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                acc = hs_fma(wf3[j], xc[24u + j], acc);
+            for (uint32_t qtr = 0u; qtr < 4u; ++qtr) {
+                float wf[8];
+                hs_nvfp4_dequant8_q(qp[qtr], (qtr < 2u) ? h_sb0 : h_sb1, wf);
+                const float4 lo = df[hs_f32_slot(c, 2u * qtr)];
+                const float4 hi = df[hs_f32_slot(c, 2u * qtr + 1u)];
+                // Fixed accumulation order (elements 0..31 of the chunk), explicit non-.ftz fma.rn.f32.
+                acc = hs_fma(wf[0], lo.x, acc);
+                acc = hs_fma(wf[1], lo.y, acc);
+                acc = hs_fma(wf[2], lo.z, acc);
+                acc = hs_fma(wf[3], lo.w, acc);
+                acc = hs_fma(wf[4], hi.x, acc);
+                acc = hs_fma(wf[5], hi.y, acc);
+                acc = hs_fma(wf[6], hi.z, acc);
+                acc = hs_fma(wf[7], hi.w, acc);
             }
         }
         const float sum = hs_warp_sum(acc);
@@ -1066,11 +1093,11 @@ __global__ void qw4_head_screen_prep_tier2(Qw4HeadScreenWork* work) {
     work->best_key        = 0ull;
 }
 
-// qw4_head_screen_pass1_nvfp4_batch<kBucket>. Grid min(ceil(V / 8), 4096) x 256.
-// xs_bytes > 0 (only passed for kBucket <= 4 when B * (D + D / 32) floats fit, see qw4_head_screen_batch): x[0..B-1]
-// is staged once per block as FP32 in dynamic SMEM, padded hs_xs[b * (D + D / 32) + d + (d >> 5)] (lane l reads chunk
-// l + 32k element j at bank (l + j) mod 32: conflict-free). Otherwise (kBucket > 4 or xs_bytes == 0) x is read via
-// __ldg. Both paths feed the SAME FP32 values (exact BF16 -> FP32) in the SAME hs_fma order.
+// qw4_head_screen_pass1_nvfp4_batch<kBucket>. Grid min(ceil(V / 8), 288|192) x 256.
+// xs_bytes > 0 (only passed for kBucket <= 4 when B * D floats fit in dynamic SMEM, see qw4_head_screen_batch):
+// x[0..B-1] is staged once per block as swizzled float4 in dynamic SMEM (conflict-free LDS.128). Otherwise
+// (kBucket > 4 or xs_bytes == 0) x is read via __ldg. Both paths feed the SAME FP32 values (exact BF16 -> FP32)
+// in the SAME hs_fma order, overlapping chunk-0 __ldcs prefetches across persistent row steps.
 template <uint32_t kBucket>
 __global__ void qw4_head_screen_pass1_nvfp4_batch(const Qw4BatchCtrl* ctrl, const uint8_t* wq, const uint8_t* sb,
                                                   const float* s_row, const uint16_t* x, float* approx,
@@ -1086,15 +1113,20 @@ __global__ void qw4_head_screen_pass1_nvfp4_batch(const Qw4BatchCtrl* ctrl, cons
     const uint32_t lane = tid & 31u;
 
     // Block-uniform staging decision (compile-time false for kBucket > 4: the dynamic SMEM array is never touched).
-    const uint32_t xs_stride = dim + (dim >> 5);
-    const bool     use_xs    = (kBucket <= 4u) && (xs_bytes != 0u) &&
-                               (uint64_t(B) * xs_stride * sizeof(float) <= uint64_t(xs_bytes));
+    const uint32_t nf4    = dim >> 2;
+    const bool     use_xs = (kBucket <= 4u) && (xs_bytes != 0u) &&
+                            (uint64_t(B) * dim * sizeof(float) <= uint64_t(xs_bytes));
     if (use_xs) {
+        float4* ds = reinterpret_cast<float4*>(hs_draft_xs);
         for (uint32_t b = 0u; b < B; ++b) {
-            const uint16_t* xb = x + uint64_t(b) * dim;
-            float*          xs = hs_draft_xs + b * xs_stride;
-            for (uint32_t d = tid; d < dim; d += 256u) {
-                xs[d + (d >> 5)] = qw4_bf2f(xb[d]);
+            const uint32_t* x32 = reinterpret_cast<const uint32_t*>(x + uint64_t(b) * dim);
+            float4*         dr  = ds + uint64_t(b) * nf4;
+            for (uint32_t i = tid; i < nf4; i += 256u) {
+                const uint32_t lo = __ldg(&x32[2u * i]);
+                const uint32_t hi = __ldg(&x32[2u * i + 1u]);
+                dr[hs_f32_slot(i >> 3, i & 7u)] =
+                    make_float4(__uint_as_float(lo << 16), __uint_as_float(lo & 0xFFFF0000u),
+                                __uint_as_float(hi << 16), __uint_as_float(hi & 0xFFFF0000u));
             }
         }
         __syncthreads();
@@ -1110,56 +1142,75 @@ __global__ void qw4_head_screen_pass1_nvfp4_batch(const Qw4BatchCtrl* ctrl, cons
         }
     }
 
+    const float4*  df        = reinterpret_cast<const float4*>(hs_draft_xs);
     const uint32_t nchunk    = dim >> 5;
     const uint64_t q_stride  = uint64_t(dim >> 1);
     const uint64_t sb_stride = uint64_t(dim >> 4);
     const uint64_t x_row_vec = uint64_t(dim >> 3); // uint4 (8 BF16) chunks per row of x
     const uint4*   x4        = reinterpret_cast<const uint4*>(x);
+    const uint32_t row_step  = gridDim.x * 8u;
+    const uint32_t row0      = blockIdx.x * 8u + warp;
 
-    for (uint32_t row = blockIdx.x * 8u + warp; row < vocab; row += gridDim.x * 8u) {
-        const uint4*    wr = reinterpret_cast<const uint4*>(wq + uint64_t(row) * q_stride);
-        const uint16_t* sr = reinterpret_cast<const uint16_t*>(sb + uint64_t(row) * sb_stride);
+    uint4    qn = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t sn = 0u;
+    if (row0 < vocab && lane < nchunk) {
+        qn = __ldcs(reinterpret_cast<const uint4*>(wq + uint64_t(row0) * q_stride) + lane);
+        sn = __ldcs(reinterpret_cast<const uint16_t*>(sb + uint64_t(row0) * sb_stride) + lane);
+    }
+
+    for (uint32_t row = row0; row < vocab; row += row_step) {
+        const uint32_t  row_next = row + row_step;
+        const uint4*    wr       = reinterpret_cast<const uint4*>(wq + uint64_t(row) * q_stride);
+        const uint16_t* sr       = reinterpret_cast<const uint16_t*>(sb + uint64_t(row) * sb_stride);
         float           acc[kBucket];
 #pragma unroll
         for (uint32_t b = 0u; b < kBucket; ++b) {
             acc[b] = 0.0f;
         }
         for (uint32_t c = lane; c < nchunk; c += 32u) {
-            const uint4    q  = __ldcs(&wr[c]); // streaming (evict-first): weights loaded once, reused for all B rows
-            const uint32_t s2 = __ldcs(&sr[c]);
-            float          wf0[8], wf1[8], wf2[8], wf3[8];
-            hs_nvfp4_dequant32(q, s2, wf0, wf1, wf2, wf3);
+            const uint4    q  = qn;
+            const uint32_t s2 = sn;
+            const uint32_t cn = c + 32u;
+            if (cn < nchunk) {
+                qn = __ldcs(&wr[cn]);
+                sn = __ldcs(&sr[cn]);
+            } else if (row_next < vocab) {
+                qn = __ldcs(reinterpret_cast<const uint4*>(wq + uint64_t(row_next) * q_stride) + lane);
+                sn = __ldcs(reinterpret_cast<const uint16_t*>(sb + uint64_t(row_next) * sb_stride) + lane);
+            }
+            uint32_t h_sb0, h_sb1;
+            hs_nvfp4_dequant_scales(s2, h_sb0, h_sb1);
+            const uint32_t qp[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
-            for (uint32_t b = 0u; b < kBucket; ++b) {
-                if (b < B) {
-                    float a = acc[b];
-                    if (use_xs) {
-                        const float* xc = hs_draft_xs + b * xs_stride + c * 33u;
+            for (uint32_t qtr = 0u; qtr < 4u; ++qtr) {
+                float wf[8];
+                hs_nvfp4_dequant8_q(qp[qtr], (qtr < 2u) ? h_sb0 : h_sb1, wf);
 #pragma unroll
-                        for (uint32_t j = 0u; j < 8u; ++j) a = hs_fma(wf0[j], xc[j], a);
+                for (uint32_t b = 0u; b < kBucket; ++b) {
+                    if (b < B) {
+                        float a = acc[b];
+                        if (use_xs) {
+                            const float4* rb = df + uint64_t(b) * nf4;
+                            const float4  lo = rb[hs_f32_slot(c, 2u * qtr)];
+                            const float4  hi = rb[hs_f32_slot(c, 2u * qtr + 1u)];
+                            a                = hs_fma(wf[0], lo.x, a);
+                            a                = hs_fma(wf[1], lo.y, a);
+                            a                = hs_fma(wf[2], lo.z, a);
+                            a                = hs_fma(wf[3], lo.w, a);
+                            a                = hs_fma(wf[4], hi.x, a);
+                            a                = hs_fma(wf[5], hi.y, a);
+                            a                = hs_fma(wf[6], hi.z, a);
+                            a                = hs_fma(wf[7], hi.w, a);
+                        } else {
+                            float xf[8];
+                            qw4_unpack8(__ldg(&x4[uint64_t(b) * x_row_vec + uint64_t(4u * c) + qtr]), xf);
 #pragma unroll
-                        for (uint32_t j = 0u; j < 8u; ++j) a = hs_fma(wf1[j], xc[8u + j], a);
-#pragma unroll
-                        for (uint32_t j = 0u; j < 8u; ++j) a = hs_fma(wf2[j], xc[16u + j], a);
-#pragma unroll
-                        for (uint32_t j = 0u; j < 8u; ++j) a = hs_fma(wf3[j], xc[24u + j], a);
-                    } else {
-                        const uint64_t xoff = uint64_t(b) * x_row_vec + uint64_t(4u * c);
-                        float          xf[8];
-                        qw4_unpack8(__ldg(&x4[xoff]), xf);
-#pragma unroll
-                        for (uint32_t j = 0u; j < 8u; ++j) a = hs_fma(wf0[j], xf[j], a);
-                        qw4_unpack8(__ldg(&x4[xoff + 1u]), xf);
-#pragma unroll
-                        for (uint32_t j = 0u; j < 8u; ++j) a = hs_fma(wf1[j], xf[j], a);
-                        qw4_unpack8(__ldg(&x4[xoff + 2u]), xf);
-#pragma unroll
-                        for (uint32_t j = 0u; j < 8u; ++j) a = hs_fma(wf2[j], xf[j], a);
-                        qw4_unpack8(__ldg(&x4[xoff + 3u]), xf);
-#pragma unroll
-                        for (uint32_t j = 0u; j < 8u; ++j) a = hs_fma(wf3[j], xf[j], a);
+                            for (uint32_t j = 0u; j < 8u; ++j) {
+                                a = hs_fma(wf[j], xf[j], a);
+                            }
+                        }
+                        acc[b] = a;
                     }
-                    acc[b] = a;
                 }
             }
         }
@@ -1252,11 +1303,10 @@ __global__ void qw4_head_screen_prep_tier2_batch(const Qw4BatchCtrl* ctrl, Qw4He
     work->best_key        = 0ull;
 }
 
-// qw4_head_screen_draft_nvfp4_pass. Grid min(ceil(V / 8), kDraftNvfp4MaxBlocks) x 256, dynamic SMEM
-// (D + D / 32) floats: x is staged ONCE per block with one pad float per 32 (lane l reads chunk l + 32k element j at
-// padded index 33 (l + 32k) + j => bank (l + j) mod 32: conflict-free). Warp per row (grid-stride); lane handles one
-// 32-element chunk (one uint4 of codes + 2 block-scale bytes, streamed via __ldcs, dequantised by hs_nvfp4_dequant32)
-// per iteration; FP32 accumulation; per-block argmax.
+// qw4_head_screen_draft_nvfp4_pass. Grid min(ceil(n_rows / 8), kDraftNvfp4MaxBlocks) x 256, dynamic SMEM
+// D floats (swizzled float4 layout: conflict-free LDS.128 across a warp). Warp per row (grid-stride); lane handles
+// one 32-element chunk (one uint4 of codes + 2 block-scale bytes, streamed via __ldcs, quarter-decoded by
+// hs_nvfp4_dequant8_q) per iteration, overlapping chunk-0 __ldcs prefetches across persistent row steps.
 // v0.9 shortlist: warps iterate VIRTUAL indices idx in [0, n_rows) mapped to
 //   row = (idx < head_n) ? idx : tail_base + (idx - head_n)
 // Full vocabulary: n_rows = head_n = V. Shortlist: n_rows = N + kDraftShortlistTailRows, head_n = N,
@@ -1270,42 +1320,69 @@ __global__ void qw4_head_screen_draft_nvfp4_pass(const uint8_t* wq, const uint8_
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    for (uint32_t d = tid; d < dim; d += 256u) {
-        hs_draft_xs[d + (d >> 5)] = qw4_bf2f(x[d]);
+    const uint32_t  nf4 = dim >> 2;
+    float4*         ds  = reinterpret_cast<float4*>(hs_draft_xs);
+    const uint32_t* x32 = reinterpret_cast<const uint32_t*>(x);
+    for (uint32_t i = tid; i < nf4; i += 256u) {
+        const uint32_t lo = __ldg(&x32[2u * i]);
+        const uint32_t hi = __ldg(&x32[2u * i + 1u]);
+        ds[hs_f32_slot(i >> 3, i & 7u)] =
+            make_float4(__uint_as_float(lo << 16), __uint_as_float(lo & 0xFFFF0000u),
+                        __uint_as_float(hi << 16), __uint_as_float(hi & 0xFFFF0000u));
     }
     __syncthreads();
 
+    const float4*      df         = reinterpret_cast<const float4*>(hs_draft_xs);
     const uint32_t     nchunk     = dim >> 5;
     const uint64_t     q_stride   = uint64_t(dim >> 1);
     const uint64_t     sb_stride  = uint64_t(dim >> 4);
+    const uint32_t     idx_step   = gridDim.x * 8u;
+    const uint32_t     idx0       = blockIdx.x * 8u + warp;
     unsigned long long local_best = 0ull;
 
-    for (uint32_t idx = blockIdx.x * 8u + warp; idx < n_rows; idx += gridDim.x * 8u) {
-        const uint32_t  row = (idx < head_n) ? idx : tail_base + (idx - head_n);
-        const uint4*    wr  = reinterpret_cast<const uint4*>(wq + uint64_t(row) * q_stride);
-        const uint16_t* sr  = reinterpret_cast<const uint16_t*>(sb + uint64_t(row) * sb_stride);
-        float           acc = 0.0f;
+    uint4    qn = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t sn = 0u;
+    if (idx0 < n_rows && lane < nchunk) {
+        const uint32_t row0 = (idx0 < head_n) ? idx0 : tail_base + (idx0 - head_n);
+        qn = __ldcs(reinterpret_cast<const uint4*>(wq + uint64_t(row0) * q_stride) + lane);
+        sn = __ldcs(reinterpret_cast<const uint16_t*>(sb + uint64_t(row0) * sb_stride) + lane);
+    }
+
+    for (uint32_t idx = idx0; idx < n_rows; idx += idx_step) {
+        const uint32_t  row      = (idx < head_n) ? idx : tail_base + (idx - head_n);
+        const uint32_t  idx_next = idx + idx_step;
+        const uint4*    wr       = reinterpret_cast<const uint4*>(wq + uint64_t(row) * q_stride);
+        const uint16_t* sr       = reinterpret_cast<const uint16_t*>(sb + uint64_t(row) * sb_stride);
+        float           acc      = 0.0f;
         for (uint32_t c = lane; c < nchunk; c += 32u) {
-            const uint4    q  = __ldcs(&wr[c]); // streaming (evict-first)
-            const uint32_t s2 = __ldcs(&sr[c]);
-            const float*   xc = hs_draft_xs + c * 33u;
-            float          wf0[8], wf1[8], wf2[8], wf3[8];
-            hs_nvfp4_dequant32(q, s2, wf0, wf1, wf2, wf3);
-#pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                acc = fmaf(wf0[j], xc[j], acc);
+            const uint4    q  = qn;
+            const uint32_t s2 = sn;
+            const uint32_t cn = c + 32u;
+            if (cn < nchunk) {
+                qn = __ldcs(&wr[cn]);
+                sn = __ldcs(&sr[cn]);
+            } else if (idx_next < n_rows) {
+                const uint32_t row_next = (idx_next < head_n) ? idx_next : tail_base + (idx_next - head_n);
+                qn = __ldcs(reinterpret_cast<const uint4*>(wq + uint64_t(row_next) * q_stride) + lane);
+                sn = __ldcs(reinterpret_cast<const uint16_t*>(sb + uint64_t(row_next) * sb_stride) + lane);
             }
+            uint32_t h_sb0, h_sb1;
+            hs_nvfp4_dequant_scales(s2, h_sb0, h_sb1);
+            const uint32_t qp[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                acc = fmaf(wf1[j], xc[8u + j], acc);
-            }
-#pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                acc = fmaf(wf2[j], xc[16u + j], acc);
-            }
-#pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                acc = fmaf(wf3[j], xc[24u + j], acc);
+            for (uint32_t qtr = 0u; qtr < 4u; ++qtr) {
+                float wf[8];
+                hs_nvfp4_dequant8_q(qp[qtr], (qtr < 2u) ? h_sb0 : h_sb1, wf);
+                const float4 lo = df[hs_f32_slot(c, 2u * qtr)];
+                const float4 hi = df[hs_f32_slot(c, 2u * qtr + 1u)];
+                acc             = fmaf(wf[0], lo.x, acc);
+                acc             = fmaf(wf[1], lo.y, acc);
+                acc             = fmaf(wf[2], lo.z, acc);
+                acc             = fmaf(wf[3], lo.w, acc);
+                acc             = fmaf(wf[4], hi.x, acc);
+                acc             = fmaf(wf[5], hi.y, acc);
+                acc             = fmaf(wf[6], hi.z, acc);
+                acc             = fmaf(wf[7], hi.w, acc);
             }
         }
 #pragma unroll
@@ -1451,13 +1528,14 @@ Status qw4_head_screen_candidates(CudaStream& s, const HeadScreenState& st, cons
     if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_prep");
 
     if (use_nvfp4) {
-        const uint32_t g1   = std::min<uint32_t>((V + 7u) / 8u, 4096u);
-        const size_t   smem = size_t(D + D / 32u) * sizeof(float);
+        const uint32_t g1_nv = std::min<uint32_t>((V + 7u) / 8u, 288u);
+        const uint32_t g1    = std::min<uint32_t>((V + 7u) / 8u, 4096u);
+        const size_t   smem  = size_t(D) * sizeof(float);
         if (smem > 48u * 1024u) return hs_bad("qw4_head_screen_candidates: x staging exceeds 48 KiB");
         float* const approx = st.approx.view().dev_ptr<float>();
 
         // Tier 1: NVFP4 pass + exact threshold + 4-chunk exact candidate collection.
-        detail::qw4_head_screen_pass1_nvfp4<<<dim3(g1), dim3(256), smem, cs>>>(
+        detail::qw4_head_screen_pass1_nvfp4<<<dim3(g1_nv), dim3(256), smem, cs>>>(
             st.draft_w_q.view().dev_ptr<const uint8_t>(), st.draft_sb.view().dev_ptr<const uint8_t>(),
             st.draft_s_row.view().dev_ptr<const float>(), xp, approx, work, V, D);
         e = cudaGetLastError();
@@ -1549,6 +1627,7 @@ Status qw4_head_screen_batch(CudaStream& s, const HeadScreenState& st, const Qw4
     if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_prep_batch");
 
     if (use_nvfp4) {
+        const uint32_t g1_nv  = std::min<uint32_t>((V + 7u) / 8u, (batch_bucket <= 2u) ? 288u : 192u);
         const uint32_t g1     = std::min<uint32_t>((V + 7u) / 8u, 4096u);
         float* const   approx = st.batch_approx.view().dev_ptr<float>();
 
@@ -1556,27 +1635,27 @@ Status qw4_head_screen_batch(CudaStream& s, const HeadScreenState& st, const Qw4
         const uint8_t* nwq = st.draft_w_q.view().dev_ptr<const uint8_t>();
         const uint8_t* nsb = st.draft_sb.view().dev_ptr<const uint8_t>();
         const float*   nsr = st.draft_s_row.view().dev_ptr<const float>();
-        // Buckets <= 4: stage x[0..bucket-1] in padded dynamic SMEM when it fits the default 48 KiB budget alongside
-        // the static warp_best[8][4] table (sized on the capture-time bucket >= any live active_count).
+        // Buckets <= 4: stage x[0..bucket-1] in swizzled dynamic SMEM when it fits the default 48 KiB budget
+        // alongside the static warp_best[8][4] table (sized on the capture-time bucket >= any live active_count).
         uint32_t xs_bytes = 0u;
         if (batch_bucket <= 4u) {
-            const uint64_t need     = uint64_t(batch_bucket) * (D + D / 32u) * sizeof(float);
+            const uint64_t need     = uint64_t(batch_bucket) * D * sizeof(float);
             const uint64_t static_b = uint64_t(8u) * 4u * sizeof(unsigned long long);
             if (need + static_b <= 48u * 1024u) {
                 xs_bytes = static_cast<uint32_t>(need);
             }
         }
         if (batch_bucket <= 2u) {
-            detail::qw4_head_screen_pass1_nvfp4_batch<2u><<<dim3(g1), dim3(256), xs_bytes, cs>>>(
+            detail::qw4_head_screen_pass1_nvfp4_batch<2u><<<dim3(g1_nv), dim3(256), xs_bytes, cs>>>(
                 d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D, xs_bytes);
         } else if (batch_bucket <= 4u) {
-            detail::qw4_head_screen_pass1_nvfp4_batch<4u><<<dim3(g1), dim3(256), xs_bytes, cs>>>(
+            detail::qw4_head_screen_pass1_nvfp4_batch<4u><<<dim3(g1_nv), dim3(256), xs_bytes, cs>>>(
                 d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D, xs_bytes);
         } else if (batch_bucket <= 8u) {
-            detail::qw4_head_screen_pass1_nvfp4_batch<8u><<<dim3(g1), dim3(256), 0, cs>>>(
+            detail::qw4_head_screen_pass1_nvfp4_batch<8u><<<dim3(g1_nv), dim3(256), 0, cs>>>(
                 d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D, 0u);
         } else {
-            detail::qw4_head_screen_pass1_nvfp4_batch<16u><<<dim3(g1), dim3(256), 0, cs>>>(
+            detail::qw4_head_screen_pass1_nvfp4_batch<16u><<<dim3(g1_nv), dim3(256), 0, cs>>>(
                 d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D, 0u);
         }
         e = cudaGetLastError();
@@ -1719,7 +1798,7 @@ Status qw4_head_screen_draft_nvfp4(CudaStream& s, const HeadScreenState& st, con
     const cudaStream_t  cs      = hs_raw(s);
     unsigned long long* partial = st.draft_partial.view().dev_ptr<unsigned long long>();
     const uint32_t      g       = std::min<uint32_t>((n_rows + 7u) / 8u, kDraftNvfp4MaxBlocks);
-    const size_t        smem    = size_t(D + D / 32u) * sizeof(float);
+    const size_t        smem    = size_t(D) * sizeof(float);
     if (smem > 48u * 1024u) return hs_bad("qw4_head_screen_draft_nvfp4: x staging exceeds 48 KiB");
     detail::qw4_head_screen_draft_nvfp4_pass<<<dim3(g), dim3(256), smem, cs>>>(
         st.draft_w_q.view().dev_ptr<const uint8_t>(), st.draft_sb.view().dev_ptr<const uint8_t>(),

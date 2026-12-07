@@ -4158,6 +4158,125 @@ void p13_capture() {
           cudaGetErrorName(wce), ws.message.c_str());
 }
 
+// Regression for ptxas 13.0.88 sm_121a uniform-ULEA bug: hc_fuse across R=1..16 (hitting every template instantiation
+// and power-of-2 row indices a = 1, 2, 4, 8) with varied hc_count / strided y, hc_x, hc_inj vs CPU oracle & 1-row G0.
+void p13_hc_fuse_all_rows() {
+    struct Cfg {
+        uint32_t R, n, k, hc_count;
+    };
+    static const Cfg kCfgs[] = {
+        {1u,  72u,  128u,  4u},
+        {2u,  136u, 256u,  2u},
+        {3u,  256u, 2048u, 5u},
+        {4u,  136u, 128u,  4u},
+        {5u,  72u,  256u,  1u},
+        {7u,  136u, 256u,  8u},
+        {8u,  256u, 2048u, 4u},
+        {9u,  72u,  128u,  2u},
+        {13u, 136u, 256u,  5u},
+        {16u, 256u, 2048u, 8u},
+    };
+    const auto hc_elem_cpu = [](uint16_t xb, float yv, float inj) -> uint16_t {
+        const float t = bf2f(f2bf(mul_rn(yv, inj)));
+        return f2bf(std::fmaf(bf2f(xb), 1.0f, t));
+    };
+    for (const Cfg& c : kCfgs) {
+        const uint32_t xs  = c.k + ((c.R & 1u) != 0u ? 6u : 0u);
+        const uint32_t ys  = c.n + ((c.R & 1u) != 0u ? 5u : 0u);
+        const uint32_t hs  = c.hc_count * c.n + (c.R % 5u) * 2u;
+        const uint32_t is  = c.hc_count + (c.R % 3u);
+        const uint32_t off = 4u * (c.R % 3u);
+        const NvMat    m   = make_nvmat(c.n, c.k, 0u, 0u);
+        const XAct     x   = make_xact(c.k, xs, off);
+
+        const uint64_t hc_elems  = (uint64_t(c.R - 1u) * hs + uint64_t(c.hc_count) * c.n);
+        const uint64_t inj_elems = (uint64_t(c.R - 1u) * is + c.hc_count);
+        const uint64_t y_elems   = (uint64_t(c.R - 1u) * ys + c.n);
+        const std::vector<uint16_t> hc0  = rand_bf16(size_t(hc_elems), -2.0f, 2.0f);
+        const std::vector<uint16_t> injh = rand_bf16(size_t(inj_elems), 0.0f, 2.0f);
+
+        Buf yb   = make_buf(y_elems * 2u);
+        Buf hcx  = upload(hc0);
+        Buf injb = upload(injh);
+        fill(yb, 0x5Au);
+
+        nv::Nvfp4GemvArgs a{};
+        a.x             = x.rows(0u, c.R);
+        a.w             = m.w;
+        a.s_block       = m.sb;
+        a.s_tensor      = m.st;
+        a.y             = yb.view();
+        a.hc_x          = hcx.view();
+        a.hc_inj        = injb.view();
+        a.rows          = c.R;
+        a.n             = c.n;
+        a.k             = c.k;
+        a.x_stride      = xs;
+        a.y_stride      = ys;
+        a.tensor_scale  = m.ts;
+        a.hc_fuse       = true;
+        a.hc_count      = c.hc_count;
+        a.hc_row_stride = hs;
+        a.inj_stride    = is;
+        const Status st = p13_run_gemv(a);
+
+        // CPU oracle against the returned BF16 y + untouched stride padding in hc_x.
+        bool oracle_ok = st.ok() && guards_ok(yb) && guards_ok(hcx) && guards_ok(injb);
+        const uint16_t* got_y  = yb.as<uint16_t>();
+        const uint16_t* got_hc = hcx.as<uint16_t>();
+        for (uint32_t r = 0u; r < c.R && oracle_ok; ++r) {
+            for (uint32_t s = 0u; s < c.hc_count && oracle_ok; ++s) {
+                const float inj = bf2f(injh[size_t(r) * is + s]);
+                for (uint32_t j = 0u; j < c.n; ++j) {
+                    const size_t   xi  = size_t(r) * hs + size_t(s) * c.n + j;
+                    const uint16_t exp = hc_elem_cpu(hc0[xi], bf2f(got_y[size_t(r) * ys + j]), inj);
+                    if (got_hc[xi] != exp) {
+                        oracle_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (r + 1u < c.R) {
+                for (uint32_t j = c.hc_count * c.n; j < hs && oracle_ok; ++j) {
+                    const size_t xi = size_t(r) * hs + j;
+                    if (got_hc[xi] != hc0[xi]) {
+                        oracle_ok = false;
+                    }
+                }
+            }
+        }
+
+        // G0 parity vs R independent 1-row hc_fuse calls.
+        Buf  y1  = make_buf(uint64_t(c.R) * c.n * 2u);
+        Buf  hc1 = upload(hc0);
+        bool g0  = oracle_ok;
+        for (uint32_t r = 0u; r < c.R && g0; ++r) {
+            nv::Nvfp4GemvArgs a1 = a;
+            a1.rows              = 1u;
+            a1.x                 = x.rows(r, 1u);
+            a1.x_stride          = 0u;
+            a1.y                 = y1.at(uint64_t(r) * c.n * 2u, uint64_t(c.n) * 2u);
+            a1.y_stride          = 0u;
+            a1.hc_x              = hc1.at(uint64_t(r) * hs * 2u, uint64_t(c.hc_count) * c.n * 2u);
+            a1.hc_row_stride     = 0u;
+            a1.hc_inj            = injb.at(uint64_t(r) * is * 2u, uint64_t(c.hc_count) * 2u);
+            a1.inj_stride        = 0u;
+            if (!p13_run_gemv(a1).ok()) {
+                g0 = false;
+            }
+        }
+        for (uint32_t r = 0u; r < c.R && g0; ++r) {
+            g0 = same_host(y1.as<uint16_t>() + size_t(r) * c.n, got_y + size_t(r) * ys, size_t(c.n) * 2u) &&
+                 same_host(hc1.as<uint16_t>() + size_t(r) * hs, got_hc + size_t(r) * hs,
+                           size_t(c.hc_count) * c.n * 2u);
+        }
+        check(oracle_ok && g0 && guards_ok(y1) && guards_ok(hc1),
+              "P13 hc_fuse R=%u n=%u k=%u hc_count=%u xs=%u ys=%u hs=%u is=%u: CPU oracle + pad + G0 1-row BITWISE "
+              "(%s)",
+              c.R, c.n, c.k, c.hc_count, xs, ys, hs, is, st.message.c_str());
+    }
+}
+
 void prop_vec16(uint32_t trials) {
     section("P13 v0.9.0 vec16 exact GEMV / MoE + fusion (G0 R=1..16 BITWISE, fused / multi BITWISE == unfused)");
     begin_property(13);
@@ -4178,8 +4297,9 @@ void prop_vec16(uint32_t trials) {
               "unset again=enabled(%d) (never cached)",
               int(e0), int(d1), int(d2), int(e1), int(e2));
     }
-    // (a) G0 R=1..16 + FP64 oracle across every geometry.
+    // (a) G0 R=1..16 + FP64 oracle across every geometry, plus hc_fuse R=1..16 regression.
     p13_gemv_shapes(trials);
+    p13_hc_fuse_all_rows();
     // (b) Non-vec16 weights / x + 2 B / rollback.
     p13_gemv_fallback_rollback();
     // (c) Fused shared-expert SwiGLU.

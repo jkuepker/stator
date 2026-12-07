@@ -113,7 +113,7 @@ void Qwen4MtpOptimizer::apply(const Config& cfg) noexcept {
             break;
     }
     adaptive_ = true;
-    max_k_    = std::min(kDefaultMtpK, cfg_.engine_k); // v0.7: ceiling min(3, engine_k)
+    max_k_    = std::min(kDefaultMtpK, cfg_.engine_k); // v0.9: ceiling min(2, engine_k)
     tracker_.configure(max_k_);
 }
 

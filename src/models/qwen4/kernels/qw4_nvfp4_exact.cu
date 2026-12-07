@@ -977,26 +977,8 @@ __device__ __forceinline__ void qw4n_v16_dq8_scalar(uint32_t wpack, float sb, fl
 }
 #endif
 
-// 32 packed E2M1 (uint4) x 2 E4M3FN block scales (uint16_t, ONE cvt.rn.f16x2.e4m3x2) -> 32 exact FP32 weights.
-__device__ __forceinline__ void qw4n_v16_dequant32(uint4 q, uint16_t s2, float* wf) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    uint32_t hs;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(hs) : "h"(s2)); // low half = low byte (elements 0..15)
-    const uint32_t h_sb0 = (hs & 0x0000FFFFu) | (hs << 16);   // (sb0, sb0)
-    const uint32_t h_sb1 = (hs >> 16) | (hs & 0xFFFF0000u);   // (sb1, sb1)
-    qw4n_v16_dq8_h2(q.x, h_sb0, wf);
-    qw4n_v16_dq8_h2(q.y, h_sb0, wf + 8);
-    qw4n_v16_dq8_h2(q.z, h_sb1, wf + 16);
-    qw4n_v16_dq8_h2(q.w, h_sb1, wf + 24);
-#else
-    const float f_sb0 = qw4_e4m3_to_f32(uint32_t(s2) & 0xFFu);
-    const float f_sb1 = qw4_e4m3_to_f32(uint32_t(s2) >> 8);
-    qw4n_v16_dq8_scalar(q.x, f_sb0, wf);
-    qw4n_v16_dq8_scalar(q.y, f_sb0, wf + 8);
-    qw4n_v16_dq8_scalar(q.z, f_sb1, wf + 16);
-    qw4n_v16_dq8_scalar(q.w, f_sb1, wf + 24);
-#endif
-}
+// ---------------------------------------------------------------------------------------------------------------
+// Activation sources & vec16 dot-product body (R = 1..16 rows-exact)
 
 // One weight matrix row as seen by a lane: chunk c = w[c] (16 B) + sb[c] (2 scale bytes).
 struct Qw4nV16Mat {
@@ -1108,37 +1090,39 @@ __device__ __forceinline__ void qw4n_v16_body(const Qw4nV16Mat (&mats)[NM], cons
         }
 #pragma unroll
         for (uint32_t m = 0u; m < NM; ++m) {
-            float wf[32];
-            qw4n_v16_dequant32(qc[m], sc[m], wf);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+            uint32_t hs;
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(hs) : "h"(sc[m]));
+            const uint32_t sb[2] = {(hs & 0x0000FFFFu) | (hs << 16), (hs >> 16) | (hs & 0xFFFF0000u)};
+#else
+            const float sb[2] = {qw4_e4m3_to_f32(uint32_t(sc[m]) & 0xFFu), qw4_e4m3_to_f32(uint32_t(sc[m]) >> 8)};
+#endif
+            const uint32_t qp[4] = {qc[m].x, qc[m].y, qc[m].z, qc[m].w};
 #pragma unroll
-            for (uint32_t a = 0u; a < NR; ++a) {
-                if (EXACT || a < n_act) { // block-uniform
-                    const uint32_t x16 = (xc.x16 >> a) & 1u;
-                    float          s0  = a0[m][a];
-                    float          s1  = a1[m][a];
-                    float          xf[8];
-                    qw4n_v16_x8<MODE>(xc, ro[a], x16, c, 0u, xf);
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                float wf[8];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+                qw4n_v16_dq8_h2(qp[q], sb[q >> 1], wf);
+#else
+                qw4n_v16_dq8_scalar(qp[q], sb[q >> 1], wf);
+#endif
 #pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j) {
-                        s0 = fmaf(wf[j], xf[j], s0);
+                for (uint32_t a = 0u; a < NR; ++a) {
+                    if (EXACT || a < n_act) { // block-uniform
+                        const uint32_t x16 = (xc.x16 >> a) & 1u;
+                        float          xf[8];
+                        qw4n_v16_x8<MODE>(xc, ro[a], x16, c, q, xf);
+                        float s = (q < 2u) ? a0[m][a] : a1[m][a];
+#pragma unroll
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            s = fmaf(wf[j], xf[j], s);
+                        }
+                        if (q < 2u) {
+                            a0[m][a] = s;
+                        } else {
+                            a1[m][a] = s;
+                        }
                     }
-                    qw4n_v16_x8<MODE>(xc, ro[a], x16, c, 1u, xf);
-#pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j) {
-                        s0 = fmaf(wf[8u + j], xf[j], s0);
-                    }
-                    qw4n_v16_x8<MODE>(xc, ro[a], x16, c, 2u, xf);
-#pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j) {
-                        s1 = fmaf(wf[16u + j], xf[j], s1);
-                    }
-                    qw4n_v16_x8<MODE>(xc, ro[a], x16, c, 3u, xf);
-#pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j) {
-                        s1 = fmaf(wf[24u + j], xf[j], s1);
-                    }
-                    a0[m][a] = s0;
-                    a1[m][a] = s1;
                 }
             }
         }
@@ -1300,24 +1284,6 @@ using Qw4NvxV16P    = ::stator::qwen4::nvfp4::detail::Qw4Nvfp4V16GemvParams;
 using Qw4NvxV16Proj = ::stator::qwen4::nvfp4::detail::Qw4Nvfp4V16Proj;
 using Qw4NvxV16S    = ::stator::qwen4::nvfp4::detail::Qw4Nvfp4V16SwigluParams;
 
-__device__ __forceinline__ void qw4n_v16_store(uint32_t n, uint32_t r, float v, const Qw4NvxV16Proj& pr,
-                                               uint16_t* hc_x, const uint16_t* hc_inj, const Qw4NvxV16P& p) {
-    if (p.out_f32 != 0u) {
-        reinterpret_cast<float*>(pr.y)[uint64_t(r) * pr.y_stride + n] = v;
-        return;
-    }
-    const uint16_t yb = qw4_f2bf(v);
-    reinterpret_cast<uint16_t*>(pr.y)[uint64_t(r) * pr.y_stride + n] = yb;
-    if (p.hc_fuse != 0u) {
-        const float yv = qw4_bf2f(yb);
-        for (uint32_t s = 0u; s < p.hc_count; ++s) {
-            const uint64_t xi  = uint64_t(r) * p.hc_row_stride + uint64_t(s) * pr.n + n;
-            const float    inj = qw4_bf2f(hc_inj[uint64_t(r) * p.inj_stride + s]);
-            hc_x[xi] = qw4_hc_write_elem(hc_x[xi], yv, inj);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_nvfp4_gemv_v16: y_i[r, n] = rA(s_t,i * W_i[n, :] . x[r, :]) for 1..4 partitions sharing x (rows 1..16).
 // Grid: sum_i ceil(n_i / (256 / L_i)) blocks x 256 threads; block b belongs to the partition whose blk_end range holds
@@ -1355,10 +1321,36 @@ __global__ void qw4_nvfp4_gemv_v16(const uint16_t* x, uint16_t* hc_x, const uint
     qw4n_v16_dot<1u, NR, EXACT>(mats, xc, mode, R, li, L, v, s_red);
     if (li == 0u && n < pr.n) {
         const float ts = (pr.s_tensor != nullptr) ? pr.s_tensor[0] : pr.tensor_scale;
+        if (p.out_f32 != 0u) {
 #pragma unroll
-        for (uint32_t a = 0u; a < NR; ++a) {
-            if (EXACT || a < R) {
-                qw4n_v16_store(n, a, __fmul_rn(v[0][a], ts), pr, hc_x, hc_inj, p);
+            for (uint32_t a = 0u; a < NR; ++a) {
+                if (EXACT || a < R) {
+                    reinterpret_cast<float*>(pr.y)[uint64_t(a) * pr.y_stride + n] = __fmul_rn(v[0][a], ts);
+                }
+            }
+        } else {
+#pragma unroll
+            for (uint32_t a = 0u; a < NR; ++a) {
+                if (EXACT || a < R) {
+                    reinterpret_cast<uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n] =
+                        qw4_f2bf(__fmul_rn(v[0][a], ts));
+                }
+            }
+            if (p.hc_fuse != 0u) {
+                // Work around ptxas 13.0.88 sm_121a uniform-ULEA bug: unrolled power-of-2 row offsets on
+                // `hc_inj` emit `UMOV UR_hi, URZ; ULEA UR_lo, ...` without `ULEA.HI.X`, zeroing high 32 bits.
+                const uint16_t* inj_row = hc_inj;
+#pragma unroll 1
+                for (uint32_t a = 0u; a < R; ++a) {
+                    const float yv = qw4_bf2f(reinterpret_cast<const uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n]);
+#pragma unroll 1
+                    for (uint32_t s = 0u; s < p.hc_count; ++s) {
+                        const uint64_t xi  = uint64_t(a) * p.hc_row_stride + uint64_t(s) * pr.n + n;
+                        const float    inj = qw4_bf2f(inj_row[s]);
+                        hc_x[xi]           = qw4_hc_write_elem(hc_x[xi], yv, inj);
+                    }
+                    inj_row += p.inj_stride;
+                }
             }
         }
     }
@@ -1489,9 +1481,11 @@ __device__ __forceinline__ void qw4n_v16_down_rows(const Qw4nV16Mat (&mats)[1], 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// qw4_nvfp4_moe_gate_up_v16 (R = 1..8): h[r, s, n] = rA(rA(silu(g)) * u) for every row r selecting union expert e.
-// Grid: (ceil(I / (256 / L)), R * k) x 256 threads, L = nvfp4_v16_lanes(I, D); n_act-specialized (1, 2, 3, 4, 5..8).
+// qw4_nvfp4_moe_gate_up_v16<MAX_R> (R = 1..8): h[r, s, n] = rA(rA(silu(g)) * u) for every row r selecting union
+// expert e. Templated on MAX_R (1, 2, 3, 4, 8) so R = 1..4 never pay the register footprint of MAX_R = 8.
+// Grid: (ceil(I / (256 / L)), R * k) x 256 threads, L = nvfp4_v16_lanes(I, D).
 // ---------------------------------------------------------------------------------------------------------------
+template <uint32_t MAX_R>
 __global__ void qw4_nvfp4_moe_gate_up_v16(const uint16_t* x, const int32_t* ids, const int32_t* union_ids, const uint32_t* union_count, Qw4NvxPtrs w, uint16_t* h, Qw4NvxExpert p, uint32_t lanes) {
     if (blockIdx.y >= union_count[0]) {
         return; // block-uniform
@@ -1500,10 +1494,10 @@ __global__ void qw4_nvfp4_moe_gate_up_v16(const uint16_t* x, const int32_t* ids,
     if (e < 0 || uint32_t(e) >= p.n_experts) {
         return; // block-uniform
     }
-    const uint32_t R = qw4_minu(p.rows, QW4_MAX_ROWS);
+    const uint32_t R = (MAX_R == 1u) ? 1u : qw4_minu(p.rows, MAX_R);
     const uint32_t K = qw4_minu(p.top_k, 16u);
     __shared__ Qw4nV16Meta meta;
-    __shared__ float       s_red[kQw4V16Warps * 2u * QW4_MAX_ROWS];
+    __shared__ float       s_red[kQw4V16Warps * 2u * MAX_R];
     qw4n_v16_meta(meta, ids, e, R, K, false, p.x_stride);
     const uint32_t n_act = meta.n_act;
     if (n_act == 0u) {
@@ -1515,37 +1509,75 @@ __global__ void qw4_nvfp4_moe_gate_up_v16(const uint16_t* x, const int32_t* ids,
     const uint32_t   n     = blockIdx.x * (kQw4V16Threads / L) + threadIdx.x / L;
     const uint32_t   nc    = qw4_minu(n, p.d_ff - 1u);
     const uint32_t   mode  = qw4n_v16_stage(sx, x, meta.xoff, n_act, p.d_model, L <= 128u);
-    const Qw4nV16X   xc    = qw4n_v16_xsrc<QW4_MAX_ROWS>(sx, x, meta.xoff, n_act, p.d_model);
+    const Qw4nV16X   xc    = qw4n_v16_xsrc<MAX_R>(sx, x, meta.xoff, n_act, p.d_model);
     const uint64_t   row   = uint64_t(e) * p.d_ff + nc;
     const Qw4nV16Mat mats[2] = {qw4n_v16_mat(w.w_gate, w.sb_gate, row, p.d_model),
                                 qw4n_v16_mat(w.w_up, w.sb_up, row, p.d_model)};
     const bool       store = li == 0u && n < p.d_ff;
     const float      stg   = store ? w.st_gate[e] : 0.0f;
     const float      stu   = store ? w.st_up[e] : 0.0f;
-    switch (n_act) { // block-uniform
-        case 1u:
+    if constexpr (MAX_R == 1u) {
+        qw4n_v16_gate_up_rows<1u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
+    } else if constexpr (MAX_R == 2u) {
+        if (n_act == 1u) {
             qw4n_v16_gate_up_rows<1u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
-            break;
-        case 2u:
+        } else {
             qw4n_v16_gate_up_rows<2u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
-            break;
-        case 3u:
-            qw4n_v16_gate_up_rows<3u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
-            break;
-        case 4u:
-            qw4n_v16_gate_up_rows<4u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
-            break;
-        default:
-            qw4n_v16_gate_up_rows<QW4_MAX_ROWS, false>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K,
-                                                       p.d_ff, h);
-            break;
+        }
+    } else if constexpr (MAX_R == 3u) {
+        switch (n_act) { // block-uniform
+            case 1u:
+                qw4n_v16_gate_up_rows<1u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
+                break;
+            case 2u:
+                qw4n_v16_gate_up_rows<2u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
+                break;
+            default:
+                qw4n_v16_gate_up_rows<3u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
+                break;
+        }
+    } else if constexpr (MAX_R == 4u) {
+        switch (n_act) { // block-uniform
+            case 1u:
+                qw4n_v16_gate_up_rows<1u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
+                break;
+            case 2u:
+                qw4n_v16_gate_up_rows<2u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
+                break;
+            case 3u:
+                qw4n_v16_gate_up_rows<3u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
+                break;
+            default:
+                qw4n_v16_gate_up_rows<4u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
+                break;
+        }
+    } else {
+        switch (n_act) { // block-uniform
+            case 1u:
+                qw4n_v16_gate_up_rows<1u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
+                break;
+            case 2u:
+                qw4n_v16_gate_up_rows<2u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
+                break;
+            case 3u:
+                qw4n_v16_gate_up_rows<3u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
+                break;
+            case 4u:
+                qw4n_v16_gate_up_rows<4u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
+                break;
+            default:
+                qw4n_v16_gate_up_rows<MAX_R, false>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, stg, stu, K, p.d_ff, h);
+                break;
+        }
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// qw4_nvfp4_moe_down_v16 (R = 1..8): y[r, s, n] = rA(rA(s_d * Wd_e . h[r, s]) * w[r, s]) for every row selecting e.
+// qw4_nvfp4_moe_down_v16<MAX_R> (R = 1..8): y[r, s, n] = rA(rA(s_d * Wd_e . h[r, s]) * w[r, s]) for every row
+// selecting e. Templated on MAX_R (1, 2, 3, 4, 8) to keep per-row register pressure minimal.
 // Grid: (ceil(D / (256 / L)), R * k) x 256 threads, L = nvfp4_v16_lanes(D, I) (I = 512 -> 16-lane sub-warps).
 // ---------------------------------------------------------------------------------------------------------------
+template <uint32_t MAX_R>
 __global__ void qw4_nvfp4_moe_down_v16(const uint16_t* hsrc, const int32_t* ids, const uint16_t* wts, const int32_t* union_ids, const uint32_t* union_count, Qw4NvxPtrs w, uint16_t* y, Qw4NvxExpert p, uint32_t lanes) {
     if (blockIdx.y >= union_count[0]) {
         return; // block-uniform
@@ -1554,10 +1586,10 @@ __global__ void qw4_nvfp4_moe_down_v16(const uint16_t* hsrc, const int32_t* ids,
     if (e < 0 || uint32_t(e) >= p.n_experts) {
         return; // block-uniform
     }
-    const uint32_t R = qw4_minu(p.rows, QW4_MAX_ROWS);
+    const uint32_t R = (MAX_R == 1u) ? 1u : qw4_minu(p.rows, MAX_R);
     const uint32_t K = qw4_minu(p.top_k, 16u);
     __shared__ Qw4nV16Meta meta;
-    __shared__ float       s_red[kQw4V16Warps * QW4_MAX_ROWS];
+    __shared__ float       s_red[kQw4V16Warps * MAX_R];
     qw4n_v16_meta(meta, ids, e, R, K, true, p.d_ff);
     const uint32_t n_act = meta.n_act;
     if (n_act == 0u) {
@@ -1569,27 +1601,63 @@ __global__ void qw4_nvfp4_moe_down_v16(const uint16_t* hsrc, const int32_t* ids,
     const uint32_t   n     = blockIdx.x * (kQw4V16Threads / L) + threadIdx.x / L;
     const uint32_t   nc    = qw4_minu(n, p.d_model - 1u);
     const uint32_t   mode  = qw4n_v16_stage(sx, hsrc, meta.xoff, n_act, p.d_ff, L <= 128u);
-    const Qw4nV16X   xc    = qw4n_v16_xsrc<QW4_MAX_ROWS>(sx, hsrc, meta.xoff, n_act, p.d_ff);
+    const Qw4nV16X   xc    = qw4n_v16_xsrc<MAX_R>(sx, hsrc, meta.xoff, n_act, p.d_ff);
     const Qw4nV16Mat mats[1] = {qw4n_v16_mat(w.w_down, w.sb_down, uint64_t(e) * p.d_model + nc, p.d_ff)};
     const bool       store = li == 0u && n < p.d_model;
     const float      sdn   = store ? w.st_down[e] : 0.0f;
-    switch (n_act) { // block-uniform
-        case 1u:
+    if constexpr (MAX_R == 1u) {
+        qw4n_v16_down_rows<1u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
+    } else if constexpr (MAX_R == 2u) {
+        if (n_act == 1u) {
             qw4n_v16_down_rows<1u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
-            break;
-        case 2u:
+        } else {
             qw4n_v16_down_rows<2u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
-            break;
-        case 3u:
-            qw4n_v16_down_rows<3u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
-            break;
-        case 4u:
-            qw4n_v16_down_rows<4u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
-            break;
-        default:
-            qw4n_v16_down_rows<QW4_MAX_ROWS, false>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K,
-                                                    p.d_model, wts, y);
-            break;
+        }
+    } else if constexpr (MAX_R == 3u) {
+        switch (n_act) { // block-uniform
+            case 1u:
+                qw4n_v16_down_rows<1u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
+                break;
+            case 2u:
+                qw4n_v16_down_rows<2u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
+                break;
+            default:
+                qw4n_v16_down_rows<3u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
+                break;
+        }
+    } else if constexpr (MAX_R == 4u) {
+        switch (n_act) { // block-uniform
+            case 1u:
+                qw4n_v16_down_rows<1u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
+                break;
+            case 2u:
+                qw4n_v16_down_rows<2u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
+                break;
+            case 3u:
+                qw4n_v16_down_rows<3u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
+                break;
+            default:
+                qw4n_v16_down_rows<4u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
+                break;
+        }
+    } else {
+        switch (n_act) { // block-uniform
+            case 1u:
+                qw4n_v16_down_rows<1u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
+                break;
+            case 2u:
+                qw4n_v16_down_rows<2u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
+                break;
+            case 3u:
+                qw4n_v16_down_rows<3u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
+                break;
+            case 4u:
+                qw4n_v16_down_rows<4u, true>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
+                break;
+            default:
+                qw4n_v16_down_rows<MAX_R, false>(mats, xc, mode, n_act, li, L, s_red, store, n, meta, sdn, K, p.d_model, wts, y);
+                break;
+        }
     }
 }
 
@@ -1686,8 +1754,16 @@ uint32_t gemv16_dyn_smem_cap(cudaStream_t stream) noexcept {
     cap          = arm_opt_in(q4::qw4_nvfp4_swiglu_v16<4u, true>, cap);
     cap          = arm_opt_in(q4::qw4_nvfp4_swiglu_v16<QW4_MAX_ROWS, false>, cap);
     cap          = arm_opt_in(q4::qw4_nvfp4_swiglu_v16<q4::kQw4Nvfp4Gemv16Rows, false>, cap);
-    cap          = arm_opt_in(q4::qw4_nvfp4_moe_gate_up_v16, cap);
-    cap          = arm_opt_in(q4::qw4_nvfp4_moe_down_v16, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_gate_up_v16<1u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_gate_up_v16<2u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_gate_up_v16<3u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_gate_up_v16<4u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_gate_up_v16<QW4_MAX_ROWS>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_down_v16<1u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_down_v16<2u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_down_v16<3u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_down_v16<4u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_down_v16<QW4_MAX_ROWS>, cap);
     if (dev < kMaxCachedDevs) {
         g_gemv16_cap_plus_one[dev].store(cap + 1u, std::memory_order_release);
     }
@@ -1908,8 +1984,29 @@ Status launch_nvfp4_moe_gate_up_v16(void* stream, const Qw4Nvfp4ExpertParams& p,
     const uint32_t cap   = gemv16_dyn_smem_cap(as_stream(stream));
     const size_t   smem  = v16_smem_bytes(R, p.d_model, lanes, cap);
     const dim3     grid(q4::qw4_ceil_div(p.d_ff, kNvfp4V16Threads / lanes), grid_y);
-    q4::qw4_nvfp4_moe_gate_up_v16<<<grid, dim3(kNvfp4V16Threads), smem, as_stream(stream)>>>(
-        x, ids, union_ids, union_count, w, h, p, lanes);
+    cudaStream_t   st = as_stream(stream);
+    switch (R) {
+        case 1u:
+            q4::qw4_nvfp4_moe_gate_up_v16<1u><<<grid, dim3(kNvfp4V16Threads), smem, st>>>(x, ids, union_ids,
+                                                                                           union_count, w, h, p, lanes);
+            break;
+        case 2u:
+            q4::qw4_nvfp4_moe_gate_up_v16<2u><<<grid, dim3(kNvfp4V16Threads), smem, st>>>(x, ids, union_ids,
+                                                                                           union_count, w, h, p, lanes);
+            break;
+        case 3u:
+            q4::qw4_nvfp4_moe_gate_up_v16<3u><<<grid, dim3(kNvfp4V16Threads), smem, st>>>(x, ids, union_ids,
+                                                                                           union_count, w, h, p, lanes);
+            break;
+        case 4u:
+            q4::qw4_nvfp4_moe_gate_up_v16<4u><<<grid, dim3(kNvfp4V16Threads), smem, st>>>(x, ids, union_ids,
+                                                                                           union_count, w, h, p, lanes);
+            break;
+        default:
+            q4::qw4_nvfp4_moe_gate_up_v16<QW4_MAX_ROWS><<<grid, dim3(kNvfp4V16Threads), smem, st>>>(
+                x, ids, union_ids, union_count, w, h, p, lanes);
+            break;
+    }
     return last_launch("qw4_nvfp4_moe_gate_up_v16");
 }
 
@@ -1921,8 +2018,29 @@ Status launch_nvfp4_moe_down_v16(void* stream, const Qw4Nvfp4ExpertParams& p, ui
     const uint32_t cap   = gemv16_dyn_smem_cap(as_stream(stream));
     const size_t   smem  = v16_smem_bytes(R, p.d_ff, lanes, cap);
     const dim3     grid(q4::qw4_ceil_div(p.d_model, kNvfp4V16Threads / lanes), grid_y);
-    q4::qw4_nvfp4_moe_down_v16<<<grid, dim3(kNvfp4V16Threads), smem, as_stream(stream)>>>(
-        h, ids, weights, union_ids, union_count, w, y, p, lanes);
+    cudaStream_t   st = as_stream(stream);
+    switch (R) {
+        case 1u:
+            q4::qw4_nvfp4_moe_down_v16<1u><<<grid, dim3(kNvfp4V16Threads), smem, st>>>(
+                h, ids, weights, union_ids, union_count, w, y, p, lanes);
+            break;
+        case 2u:
+            q4::qw4_nvfp4_moe_down_v16<2u><<<grid, dim3(kNvfp4V16Threads), smem, st>>>(
+                h, ids, weights, union_ids, union_count, w, y, p, lanes);
+            break;
+        case 3u:
+            q4::qw4_nvfp4_moe_down_v16<3u><<<grid, dim3(kNvfp4V16Threads), smem, st>>>(
+                h, ids, weights, union_ids, union_count, w, y, p, lanes);
+            break;
+        case 4u:
+            q4::qw4_nvfp4_moe_down_v16<4u><<<grid, dim3(kNvfp4V16Threads), smem, st>>>(
+                h, ids, weights, union_ids, union_count, w, y, p, lanes);
+            break;
+        default:
+            q4::qw4_nvfp4_moe_down_v16<QW4_MAX_ROWS><<<grid, dim3(kNvfp4V16Threads), smem, st>>>(
+                h, ids, weights, union_ids, union_count, w, y, p, lanes);
+            break;
+    }
     return last_launch("qw4_nvfp4_moe_down_v16");
 }
 

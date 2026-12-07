@@ -628,6 +628,7 @@ struct Qwen4Engine::Impl {
     }
 
     static bool smalln_pair_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_SMALLN_PAIR"); }
+    static bool multi_gemv_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_MULTI_GEMV"); }
     static bool commit_graph_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_COMMIT_GRAPH"); }
     static bool async_commit_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_ASYNC_COMMIT"); }
     static constexpr uint8_t kCommitVerifyStepKind = 4u;
@@ -660,8 +661,17 @@ struct Qwen4Engine::Impl {
                                                     rows, D));
             prequant_x = true;
         }
-        Q4_TRY(gemv(sc.x_in.view(), G.qkv, sc.mixed.view(), rows, C, D, false, false, tc, prequant_x));
-        Q4_TRY(gemv(sc.x_in.view(), G.z, sc.z.view(), rows, Hv * 128u, D, false, false, tc, prequant_x));
+        if (!tc && !prequant_x && multi_gemv_enabled() && nvfp4::vec16_enabled() && G.qkv.is_nvfp4() &&
+            G.z.is_nvfp4() && (D % nvfp4::kNvfp4KAlign) == 0u && (sc.x_in.view().dev_addr % 4u) == 0u) {
+            nvfp4::Nvfp4MultiGemvArgs ma{};
+            ma.x = sc.x_in.view(); ma.rows = rows; ma.k = D;
+            ma.add(G.qkv.w, G.qkv.s_block, G.qkv.s_tensor, sc.mixed.view(), C);
+            ma.add(G.z.w, G.z.s_block, G.z.s_tensor, sc.z.view(), Hv * 128u);
+            Q4_TRY(nvfp4::nvfp4_gemv_multi_exact(*stream, ma));
+        } else {
+            Q4_TRY(gemv(sc.x_in.view(), G.qkv, sc.mixed.view(), rows, C, D, false, false, tc, prequant_x));
+            Q4_TRY(gemv(sc.x_in.view(), G.z, sc.z.view(), rows, Hv * 128u, D, false, false, tc, prequant_x));
+        }
         Q4_TRY(encode_gdn_ba(rows, G, Hv, tc));
         const uint64_t cs = uint64_t(3) * C * 2, ss = uint64_t(Hv) * 128u * 128u * 4u;
         const uint32_t trb = gdn_tape_row_bytes(Hk, Hv);
@@ -723,10 +733,22 @@ struct Qwen4Engine::Impl {
                                                     rows, D));
             prequant_x = true;
         }
-        Q4_TRY(gemv(sc.x_in.view(), A.q, sc.qg.view(), rows, 2u * Hq * hd, D, false, false, tc, prequant_x));
-        Q4_TRY(gemv(sc.x_in.view(), A.k, sc.kk.view(), rows, Hk * hd, D, false, false, tc, prequant_x));
-        Q4_TRY(gemv(sc.x_in.view(), A.v, sc.v.view(), rows, Hk * hd, D, false, false, tc, prequant_x));
-        Q4_TRY(gemv(sc.x_in.view(), A.idx_qk, qkbuf, rows, qk_w, D, false, false, tc, prequant_x));
+        if (!tc && !prequant_x && multi_gemv_enabled() && nvfp4::vec16_enabled() && A.q.is_nvfp4() &&
+            A.k.is_nvfp4() && A.v.is_nvfp4() && A.idx_qk.is_nvfp4() && (D % nvfp4::kNvfp4KAlign) == 0u &&
+            (sc.x_in.view().dev_addr % 4u) == 0u) {
+            nvfp4::Nvfp4MultiGemvArgs ma{};
+            ma.x = sc.x_in.view(); ma.rows = rows; ma.k = D;
+            ma.add(A.q.w, A.q.s_block, A.q.s_tensor, sc.qg.view(), 2u * Hq * hd);
+            ma.add(A.k.w, A.k.s_block, A.k.s_tensor, sc.kk.view(), Hk * hd);
+            ma.add(A.v.w, A.v.s_block, A.v.s_tensor, sc.v.view(), Hk * hd);
+            ma.add(A.idx_qk.w, A.idx_qk.s_block, A.idx_qk.s_tensor, qkbuf, qk_w);
+            Q4_TRY(nvfp4::nvfp4_gemv_multi_exact(*stream, ma));
+        } else {
+            Q4_TRY(gemv(sc.x_in.view(), A.q, sc.qg.view(), rows, 2u * Hq * hd, D, false, false, tc, prequant_x));
+            Q4_TRY(gemv(sc.x_in.view(), A.k, sc.kk.view(), rows, Hk * hd, D, false, false, tc, prequant_x));
+            Q4_TRY(gemv(sc.x_in.view(), A.v, sc.v.view(), rows, Hk * hd, D, false, false, tc, prequant_x));
+            Q4_TRY(gemv(sc.x_in.view(), A.idx_qk, qkbuf, rows, qk_w, D, false, false, tc, prequant_x));
+        }
         RmsNormArgs nq{};
         nq.x = sc.qg.view(); nq.w = A.q_norm; nq.y = sc.q.view(); nq.rows = rows; nq.n_seg = Hq; nq.seg_len = hd;
         nq.x_seg_stride = 2u * hd; nq.x_row_stride = 2u * Hq * hd;
@@ -1458,6 +1480,10 @@ struct Qwen4Engine::Impl {
         const bool use_nvfp4 = greedy && want_logits && head_screen.draft_valid() && nvfp4_draft_head_enabled();
         const bool use_screen = !use_nvfp4 && greedy && want_logits && head_screen.valid() &&
                                 Qwen4CudaGraphRunner::head_screen_enabled();
+        const uint32_t shortlist_raw = use_nvfp4 ? a.shortlist_guard.effective_shortlist_n() : 0u;
+        const uint32_t shortlist_n   = (shortlist_raw > 0u && shortlist_raw + kDraftShortlistTailRows < V)
+                                           ? shortlist_raw
+                                           : 0u;
         const bool use_graph = greedy && Qwen4CudaGraphRunner::graphs_enabled();
         auto record_draft = [&](const Qw4StepCtrl* d_ctrl) -> Status {
             Q4_TRY(encode_mtp_fuse(1, xprev, sc.draft_tok.view(uint64_t(j) * 4u)));
@@ -1473,7 +1499,7 @@ struct Qwen4Engine::Impl {
             Q4_TRY(hc_read(w->mtp.mixer, 0, 1, false, sc.h.view()));
             if (use_nvfp4) {
                 return qw4_head_screen_draft_nvfp4(*stream, head_screen, sc.h.view(),
-                                                   sc.draft_tok.view(uint64_t(j + 1u) * 4u));
+                                                   sc.draft_tok.view(uint64_t(j + 1u) * 4u), shortlist_n);
             }
             if (use_screen) {
                 return qw4_head_screen_candidates(*stream, head_screen, w->lm_head, sc.h.view(),
@@ -1497,7 +1523,10 @@ struct Qwen4Engine::Impl {
             key.rows = static_cast<uint16_t>(j);
             key.batch_bucket = static_cast<uint16_t>(want_logits ? 1u : 0u);
             key.spec_mode = static_cast<uint8_t>(a.state_idx & 0xFFu);
-            key.flags = static_cast<uint8_t>((use_screen ? 1u : 0u) | (use_nvfp4 ? 2u : 0u));
+            const uint8_t sl_bits = shortlist_n == 0u ? 0u
+                                                    : (shortlist_n == 32768u ? 1u
+                                                                             : (shortlist_n == 65536u ? 2u : 3u));
+            key.flags = static_cast<uint8_t>((use_screen ? 1u : 0u) | (use_nvfp4 ? 2u : 0u) | (sl_bits << 2));
             const Qw4StepCtrl* d_ctrl = graph_runner.device_ctrl();
             return graph_runner.run_step(*stream, key, ctrl, [&]() { return record_draft(d_ctrl); });
         }
@@ -1744,7 +1773,7 @@ struct Qwen4Engine::Impl {
         const uint32_t P = static_cast<uint32_t>(a.req.prompt_tokens.size());
         a.prompt_len = P;
         a.m.prompt_tokens = P;
-        a.shortlist_guard.reset(32768u, V, 512u);
+        a.shortlist_guard.reset(draft_shortlist_size(), V, kDraftShortlistTailRows);
         a.seed = a.req.sampling.has_seed ? a.req.sampling.seed
                                          : (uint64_t(std::random_device{}()) << 32) ^ a.req.request_id;
         {

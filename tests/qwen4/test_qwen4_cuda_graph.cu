@@ -601,18 +601,31 @@ void test_head_screen(CudaDevice& dev) {
         }
     }
 
-    // Flat: every row identical => exact ties everywhere, > 64 candidates => full exact fallback, token 0.
+    // Flat at V=2048 (<= kMaxHeadScreenCandidates): exact ties everywhere, verified directly without fallback.
     std::vector<uint16_t> wf(static_cast<size_t>(V) * D);
     for (uint32_t v = 0; v < V; ++v) std::memcpy(wf.data() + static_cast<size_t>(v) * D, w.data(), D * 2);
     {
         HsRun r;
         if (check_ok(hs_run(dev, s, wf, x, V, D, &r), "flat: pipeline ran")) {
-            check(r.token == 0 && r.work.num_cand > 64 && r.work.used_fallback == 1, "flat: > 64 candidates -> exact fallback, lowest id 0 (cand=" + std::to_string(r.work.num_cand) + ")");
+            check(r.token == 0 && r.work.num_cand == V && r.work.used_fallback == 0, "flat: <= 4096 candidates -> direct verify, lowest id 0 (cand=" + std::to_string(r.work.num_cand) + ")");
         }
     }
-    // Random (typical) + adversarial all-zero x.
+    // Random (typical) + adversarial all-zero x at V=2048 (direct verify, used_fallback == 0).
     expect_hs("random", dev, s, w, x, V, D, -1, -1);
-    expect_hs("zero-x", dev, s, w, std::vector<uint16_t>(D, 0), V, D, -1, 1);
+    expect_hs("zero-x", dev, s, w, std::vector<uint16_t>(D, 0), V, D, -1, 0);
+
+    // Full exact fallback when V > kMaxHeadScreenCandidates (Vf = 4232): both flat and all-zero x exceed 4096 candidates.
+    const uint32_t        Vf = kMaxHeadScreenCandidates + 136u;
+    std::vector<uint16_t> w_big(static_cast<size_t>(Vf) * D), wf_big(static_cast<size_t>(Vf) * D);
+    fill_bf16(w_big.data(), w_big.size(), rng, 1.0f);
+    for (uint32_t v = 0; v < Vf; ++v) std::memcpy(wf_big.data() + static_cast<size_t>(v) * D, w_big.data(), D * 2);
+    {
+        HsRun r;
+        if (check_ok(hs_run(dev, s, wf_big, x, Vf, D, &r), "flat-fallback: pipeline ran")) {
+            check(r.token == 0 && r.work.num_cand > kMaxHeadScreenCandidates && r.work.used_fallback == 1, "flat-fallback: > 4096 candidates -> exact fallback, lowest id 0 (cand=" + std::to_string(r.work.num_cand) + ")");
+        }
+    }
+    expect_hs("zero-x-fallback", dev, s, w_big, std::vector<uint16_t>(D, 0), Vf, D, -1, 1);
 
     // Subnormal activations (bf16 bits < 0x0080) and subnormal / mixed weights.
     std::vector<uint16_t> xs(D);
@@ -1135,7 +1148,7 @@ Status build_2tier_hs(CudaDevice& dev, CudaStream& s, const BufferView& lm_head,
 
 void test_head_screen_2tier_nvfp4(CudaDevice& dev) {
     std::printf("\n[v0.8 2-tier NVFP4-first HeadScreen (R=1 & B=1..16)]\n");
-    check(kMaxHeadScreenCandidates == 512u, "kMaxHeadScreenCandidates == 512");
+    check(kMaxHeadScreenCandidates == 4096u, "kMaxHeadScreenCandidates == 4096");
     check(sizeof(Qw4HeadScreenWork) % 16u == 0u && offsetof(Qw4HeadScreenWork, used_tier2) == 64u &&
               offsetof(Qw4HeadScreenWork, tier1_cand_count) == 68u,
           "Qw4HeadScreenWork v0.8 layout");
@@ -1251,27 +1264,27 @@ void test_head_screen_2tier_nvfp4(CudaDevice& dev) {
     // 3. Forced Tier-2 FP8 fallback (used_tier2 == 1, used_fallback == 0), forced full fallback (used_fallback == 1),
     //    and STATOR_NO_V08_NVFP4_HEAD_SCREEN=1 rollback for BOTH R=1 and batched B=1..16!
     {
-        const uint32_t V = 1200, D = 256;
+        const uint32_t V = 4800, D = 256;
         std::vector<uint16_t> w(static_cast<size_t>(V) * D);
         // Row 0: exact 0.80 across all D -> dot(w[0], 1) = 204.8, zero quant error in both NVFP4 and FP8.
         for (uint32_t d = 0; d < D; ++d) w[d] = f2bf(0.80f);
-        // Rows 1..700: per 16-block, bmax = 3.5 -> NVFP4 error on 0.73f is ~0.146/elem (coeff4 * 16 > 35),
+        // Rows 1..4300: per 16-block, bmax = 3.5 -> NVFP4 error on 0.73f is ~0.146/elem (coeff4 * 16 > 35),
         // mean per block = (3.5 - 2.1 + 14 * 0.73) / 16 = 0.72625 -> dot = 185.92 (gap = 18.88).
-        // NVFP4 flags all 701 rows (> 512 -> Tier 2!); FP8 error is ~5 < 18.88 (prunes to <= 512 -> used_fallback=0!).
-        for (uint32_t v = 1; v <= 700; ++v) {
+        // NVFP4 flags all 4301 rows (> 4096 -> Tier 2!); FP8 error is ~5 < 18.88 (prunes to <= 4096 -> used_fallback=0!).
+        for (uint32_t v = 1; v <= 4300; ++v) {
             for (uint32_t d = 0; d < D; ++d) {
                 const uint32_t m = d & 15u;
                 const float    val = (m == 0u) ? 3.5f : (m == 1u ? -2.1f : 0.73f);
                 w[static_cast<size_t>(v) * D + d] = f2bf(val);
             }
         }
-        // Rows 701..V-1: negative -> never candidates on x = +1.
-        for (uint32_t v = 701; v < V; ++v) {
+        // Rows 4301..V-1: negative -> never candidates on x = +1.
+        for (uint32_t v = 4301; v < V; ++v) {
             for (uint32_t d = 0; d < D; ++d) w[static_cast<size_t>(v) * D + d] = f2bf(-1.0f);
         }
-        // Row 1100: [3.0 on d<16, 0 elsewhere] -> wins cleanly on x_t1 = [2.0 on d<16, 0 elsewhere] in Tier 1.
-        for (uint32_t d = 0; d < 16u; ++d) w[static_cast<size_t>(1100) * D + d] = f2bf(3.0f);
-        for (uint32_t d = 16u; d < D; ++d) w[static_cast<size_t>(1100) * D + d] = f2bf(0.0f);
+        // Row 4600: [3.0 on d<16, 0 elsewhere] -> wins cleanly on x_t1 = [2.0 on d<16, 0 elsewhere] in Tier 1.
+        for (uint32_t d = 0; d < 16u; ++d) w[static_cast<size_t>(4600) * D + d] = f2bf(3.0f);
+        for (uint32_t d = 16u; d < D; ++d) w[static_cast<size_t>(4600) * D + d] = f2bf(0.0f);
 
         Buf bw = alloc(dev, static_cast<uint64_t>(V) * D * 2u);
         std::memcpy(bw.host(), w.data(), w.size() * 2u);

@@ -26,7 +26,7 @@
 //      total proposed drafts is strictly smaller). Needs a Qwen4 bundle with mtp.layers.0: $STATOR_QWEN4_FIXTURE_DIR/tiny.stator
 //      (written by tests/qwen4/test_qwen4_forward), else ./qwen4_forward_fixture/tiny.stator, else (with --gpu only)
 //      $STATOR_QWEN4_BUNDLE; SKIPs (exit 0) when none exists (e.g. before test_qwen4_forward has produced the fixture).
-//   (3c also pins the v0.7 default adaptive ceiling kDefaultMtpK = 3 with STATOR_QWEN4_MTP_K / rollback overrides.)
+//   (3c also pins the v0.9 default adaptive ceiling kDefaultMtpK = 2 with STATOR_QWEN4_MTP_K / rollback overrides.)
 //
 // Seed: `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED (0x.. ok); default fixed. Exit: 0 pass, 1 fail, 77 no CUDA
 // device (property 3 still runs first), 2 usage.
@@ -337,11 +337,11 @@ void prop_env_and_optimizer() {
             Qwen4MtpOptimizer o = make_opt(0, true, MtpEnvK::Kind::Unset, 0);
             if (o.enabled() || o.select_k() != 0u || o.use_device_verdict()) t.fail("engine_k=0 must disable");
         }
-        // adaptive default: ceiling min(kDefaultMtpK = 3 (v0.7), engine_k)
-        static_assert(kDefaultMtpK == 3u, "v0.7 kDefaultMtpK must be 3");
+        // adaptive default: ceiling min(kDefaultMtpK = 2 (v0.9), engine_k)
+        static_assert(kDefaultMtpK == 2u, "v0.9 kDefaultMtpK must be 2");
         {
             Qwen4MtpOptimizer o4 = make_opt(4, true, MtpEnvK::Kind::Unset, 0);
-            if (o4.max_k() != 3u || o4.select_k() != 3u) t.fail("v0.7: engine_k=4 adaptive ceiling must be 3");
+            if (o4.max_k() != 2u || o4.select_k() != 2u) t.fail("v0.9: engine_k=4 adaptive ceiling must be 2");
             Qwen4MtpOptimizer f4 = make_opt(7, true, MtpEnvK::Kind::Fixed, 4);
             if (f4.select_k() != 4u) t.fail("v0.7: STATOR_QWEN4_MTP_K=4 must still pin K=4 above the default ceiling");
             Qwen4MtpOptimizer r4 = make_opt(4, false, MtpEnvK::Kind::Unset, 0);
@@ -475,12 +475,12 @@ void prop_env_and_optimizer() {
 }
 
 void prop_draft_shortlist_guard() {
-    section("Property 3d (v0.9): DraftShortlistGuard mid-vocab miss tracking and reset");
+    section("Property 3d (v0.9): DraftShortlistGuard sliding-window mid-vocab miss tracking and reset");
     Tally t;
     {
         DraftShortlistGuard g;
         if (!g.active || g.shortlist_n != 32768u || g.vocab != 248320u || g.tail_rows != 512u ||
-            g.misses != 0u || g.effective_shortlist_n() != 32768u) {
+            g.misses != 0u || g.window_mask != 0u || g.effective_shortlist_n() != 32768u) {
             t.fail("default DraftShortlistGuard state unexpected");
         }
     }
@@ -490,7 +490,7 @@ void prop_draft_shortlist_guard() {
         const uint32_t n     = 8u + g_rng.below(vocab - tail - 10u);
         DraftShortlistGuard g;
         g.reset(n, vocab, tail);
-        if (!g.active || g.misses != 0u || g.effective_shortlist_n() != n) {
+        if (!g.active || g.misses != 0u || g.window_mask != 0u || g.effective_shortlist_n() != n) {
             t.fail("trial %u: reset did not restore active state", trial);
             continue;
         }
@@ -503,29 +503,41 @@ void prop_draft_shortlist_guard() {
             else if (sel == 2u) tok = (i & 1u) ? static_cast<int32_t>(n - 1u) : static_cast<int32_t>(vocab - tail);
             else tok = -1 - static_cast<int32_t>(g_rng.below(100));
             g.observe_miss(tok);
-            if (!g.active || g.misses != 0u || g.effective_shortlist_n() != n) {
+            if (!g.active || g.misses != 0u || g.window_mask != 0u || g.effective_shortlist_n() != n) {
                 t.fail("trial %u: non-mid token %d altered guard (n=%u V=%u tail=%u)", trial, tok, n, vocab, tail);
                 break;
             }
         }
-        // First mid-vocab miss in [n, vocab - tail) keeps active = true.
+        // Sparse mid-vocab misses (5 misses, then flushed out by 16 in-shortlist rejections) keep guard active.
         const uint32_t mid_span = vocab - tail - n;
-        const int32_t  miss0 = static_cast<int32_t>(n + (trial == 0u ? 0u : g_rng.below(mid_span)));
-        g.observe_miss(miss0);
-        if (!g.active || g.misses != 1u || g.effective_shortlist_n() != n) {
-            t.fail("trial %u: single mid miss should keep guard active (misses=%u)", trial, g.misses);
+        for (uint32_t m = 0; m < DraftShortlistGuard::kDisableWindowMisses - 1u; ++m) {
+            const int32_t miss = static_cast<int32_t>(n + (m == 0u && trial == 0u ? 0u : g_rng.below(mid_span)));
+            g.observe_miss(miss);
+            g.observe_miss(0);
+            if (!g.active || g.effective_shortlist_n() != n) {
+                t.fail("trial %u: sparse miss #%u disabled guard prematurely", trial, m + 1u);
+                break;
+            }
         }
-        // Extra in-shortlist / tail tokens after 1 miss do not trigger disable.
-        g.observe_miss(0);
-        g.observe_miss(static_cast<int32_t>(vocab - 1u));
-        if (!g.active || g.misses != 1u) {
-            t.fail("trial %u: in-shortlist/tail token after 1 miss disabled guard", trial);
+        // Flush the 16-entry sliding window with in-shortlist rejections, then send 5 more sparse misses.
+        for (uint32_t i = 0; i < 16u; ++i) {
+            g.observe_miss(static_cast<int32_t>(vocab - 1u));
         }
-        // Second mid-vocab miss flips active = false.
-        const int32_t miss1 = static_cast<int32_t>(n + (trial == 0u ? (mid_span - 1u) : g_rng.below(mid_span)));
-        g.observe_miss(miss1);
-        if (g.active || g.misses != 2u || g.effective_shortlist_n() != 0u) {
-            t.fail("trial %u: second mid miss did not disable guard", trial);
+        if (!g.active || g.window_mask != 0u || g.effective_shortlist_n() != n) {
+            t.fail("trial %u: sliding window did not decay in-shortlist rejections", trial);
+        }
+        // >= kDisableWindowMisses (6) mid-vocab misses inside 16 rejections flips active = false.
+        for (uint32_t m = 0; m < DraftShortlistGuard::kDisableWindowMisses; ++m) {
+            const int32_t miss = static_cast<int32_t>(
+                n + (m + 1u == DraftShortlistGuard::kDisableWindowMisses && trial == 0u ? mid_span - 1u : g_rng.below(mid_span)));
+            g.observe_miss(miss);
+            if ((trial & 1u) != 0u && m + 1u < DraftShortlistGuard::kDisableWindowMisses) {
+                g.observe_miss(0); // interleaved in-shortlist misses within the 16-slot window
+            }
+        }
+        if (g.active || g.effective_shortlist_n() != 0u) {
+            t.fail("trial %u: %u mid misses in 16-slot window did not disable guard", trial,
+                   DraftShortlistGuard::kDisableWindowMisses);
         }
         // Stays disabled on further observations until reset().
         g.observe_miss(0);
@@ -533,7 +545,7 @@ void prop_draft_shortlist_guard() {
             t.fail("trial %u: guard re-enabled without reset", trial);
         }
         g.reset(n, vocab, tail);
-        if (!g.active || g.misses != 0u || g.effective_shortlist_n() != n) {
+        if (!g.active || g.misses != 0u || g.window_mask != 0u || g.effective_shortlist_n() != n) {
             t.fail("trial %u: second reset failed", trial);
         }
     }
@@ -541,15 +553,14 @@ void prop_draft_shortlist_guard() {
     {
         DraftShortlistGuard g;
         g.reset(0u, 1000u, 512u);
-        g.observe_miss(100);
-        g.observe_miss(200);
+        for (uint32_t i = 0; i < 8u; ++i) g.observe_miss(100 + int32_t(i));
         if (!g.active || g.effective_shortlist_n() != 0u) t.fail("n=0 guard mutated");
         g.reset(600u, 1000u, 512u);
-        g.observe_miss(700);
-        g.observe_miss(800);
+        for (uint32_t i = 0; i < 8u; ++i) g.observe_miss(700 + int32_t(i));
         if (!g.active || g.effective_shortlist_n() != 0u) t.fail("n+tail>=vocab guard mutated");
     }
-    chk(t.bad == 0, "DraftShortlistGuard: [0, n) & [V-tail, V) never disable, 2 mid-vocab misses disable, reset restores (%zu bad)",
+    chk(t.bad == 0,
+        "DraftShortlistGuard: [0, n) & [V-tail, V) never disable, sparse misses decay, >=6/16 mid misses disable, reset restores (%zu bad)",
         t.bad);
 }
 
@@ -1677,7 +1688,7 @@ void prop_bf16_gemv_pair() {
         { auto a = base(); a.n0 = 0u; if (K().bf16_gemv_pair(cs, a).ok()) t_val.fail("n0=0 accepted"); }
         { auto a = base(); a.n1 = 513u; if (K().bf16_gemv_pair(cs, a).ok()) t_val.fail("n1=513 accepted"); }
         { auto a = base(); a.k = 512u; if (K().bf16_gemv_pair(cs, a).ok()) t_val.fail("k=512 accepted"); }
-        { auto a = base(); a.k = 1028u; if (K().bf16_gemv_pair(cs, a).ok()) t_val.fail("k%8!=0 accepted"); }
+        { auto a = base(); a.k = 1028u; if (K().bf16_gemv_pair(cs, a).ok()) t_val.fail("k mod 8 != 0 accepted"); }
         {
             auto a = base();
             a.w0 = w.at(2u, w.bytes() - 2u);
@@ -1805,7 +1816,7 @@ void prop_commit_verify_graph_unit() {
 
                 Qw4StepCtrl ctrl = qw4_make_step_ctrl(pos0, kR);
                 ctrl.accepted    = n_commit;
-                GraphKey key{};
+                stator::GraphKey key{};
                 key.step_kind    = 4u;
                 key.rows         = static_cast<uint16_t>(n_commit);
                 key.batch_bucket = static_cast<uint16_t>(kR);
