@@ -585,29 +585,31 @@ __global__ void qw4_head_exact_best(const uint16_t* w, const uint16_t* x, Qw4Hea
     }
 }
 
-// Grid ceil(V / 8) x 256 (8 warps, one row each). Screening mode: warp slot i evaluates candidate i; fallback mode
-// (num_cand > kMaxHeadScreenCandidates, forced, or non-finite T): warp slot i evaluates row i of the full vocabulary.
+// Grid min(ceil(V / 8), 1024) x 256 (8 warps per block, grid-stride; identical structure to
+// qw4_head_exact_verify_batch). Screening mode: warp slots stride over the <= kMaxHeadScreenCandidates candidates;
+// fallback mode (num_cand > kMaxHeadScreenCandidates, forced, or non-finite T): over every row of the full vocabulary.
+// Each row uses the eager qw4c_exact_dot reduction order (0-bit exact vs qw4_bf16_gemv out_f32); each warp keeps a
+// local packed (logit key, ~row) maximum and issues ONE atomicMax (order-independent: max over a total order).
 __global__ void qw4_head_exact_verify(const uint16_t* w, const uint16_t* x, Qw4HeadScreenWork* work, uint32_t vocab, uint32_t dim) {
-    const uint32_t warp = threadIdx.x >> 5;
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t slot = blockIdx.x * 8u + warp;
-    const uint32_t n    = work->num_cand;
-    const bool     full = (work->force_fallback != 0u) || (n > kMaxHeadScreenCandidates);
-    uint32_t       row;
-    if (full) {
-        if (slot >= vocab) {
-            return; // warp-uniform
+    const uint32_t warp  = threadIdx.x >> 5;
+    const uint32_t lane  = threadIdx.x & 31u;
+    const uint32_t n     = work->num_cand;
+    const bool     full  = (work->force_fallback != 0u) || (n > kMaxHeadScreenCandidates);
+    const uint32_t limit = full ? vocab : n;
+
+    unsigned long long best = 0ull;
+    for (uint32_t slot = blockIdx.x * 8u + warp; slot < limit; slot += gridDim.x * 8u) {
+        const uint32_t row = full ? slot : work->cand_ids[slot];
+        const float    v   = qw4c_exact_dot(w + uint64_t(row) * uint64_t(dim), x, dim, lane);
+        if (lane == 0u) {
+            const unsigned long long k = qw4_hs_pack(v, row);
+            if (k > best) {
+                best = k;
+            }
         }
-        row = slot;
-    } else {
-        if (slot >= n) {
-            return; // warp-uniform
-        }
-        row = work->cand_ids[slot];
     }
-    const float v = qw4c_exact_dot(w + uint64_t(row) * uint64_t(dim), x, dim, lane);
-    if (lane == 0u) {
-        atomicMax(&work->best_key, qw4_hs_pack(v, row));
+    if (lane == 0u && best != 0ull) {
+        atomicMax(&work->best_key, best);
     }
 }
 
@@ -907,7 +909,9 @@ Status head_exact_best_launch(void* raw_stream, const uint16_t* lm_head, const u
 
 Status head_exact_verify_launch(void* raw_stream, const uint16_t* lm_head, const uint16_t* x,
                                 Qw4HeadScreenWork* work, uint32_t vocab, uint32_t dim) {
-    qw4_head_exact_verify<<<dim3((vocab + 7u) / 8u), dim3(256), 0, static_cast<cudaStream_t>(raw_stream)>>>(
+    // Capped grid-stride launch: verifying <= kMaxHeadScreenCandidates rows never launches ~31K mostly-empty blocks.
+    const uint32_t g_ver = std::min<uint32_t>((vocab + 7u) / 8u, 1024u);
+    qw4_head_exact_verify<<<dim3(g_ver), dim3(256), 0, static_cast<cudaStream_t>(raw_stream)>>>(
         lm_head, x, work, vocab, dim);
     const cudaError_t e = cudaGetLastError();
     return e == cudaSuccess ? Status::Ok() : cuda_fail(e, "qw4_head_exact_verify");
