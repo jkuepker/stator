@@ -1474,6 +1474,7 @@ def test_nvfp4_dense_bundle_roundtrip_and_passthrough(nvfp4_dense_direct, nvfp4_
         dq = meta["dense_quant"]
         assert dq == meta["quant"]["dense_quant"]
         assert dq["mode"] == "nvfp4_g16" and dq["weight_tier"] == 3
+        assert dq["trunk_dense"] == "nvfp4_g16" and dq["mtp_dense"] == "bf16"
         assert dq["index_qk_proj"] == "fp8_per_row"
         assert dq["hc"] == "nvfp4_g16" and dq["shared_expert"] == "nvfp4_g16"
         assert dq["nvfp4_dense_tensors"] == 43 and dq["fp8_per_row_tensors"] == 1
@@ -1629,6 +1630,8 @@ def test_nvfp4_mtp_bundle_and_flags_preserved(nvfp4, src_stator, tmp_path):
     assert rep["tensors"]["fp8_dense"] == 2 and rep["tensors"]["fp8_dense_mtp"] == 1
     meta = df.read_json_meta(out, h)
     assert meta["dense_quant"]["nvfp4_mtp"] is True
+    assert meta["dense_quant"]["trunk_dense"] == "nvfp4_g16"
+    assert meta["dense_quant"]["mtp_dense"] == "nvfp4_g16"
     assert meta["dense_quant"]["nvfp4_dense_mtp_tensors"] == 15
     assert meta["dense_quant"]["fp8_per_row_mtp_tensors"] == 1
 
@@ -1734,6 +1737,93 @@ def test_double_quant_and_invalid_nvfp4_dense_rejected(nvfp4_fp8d, nvfp4_dense_d
     )
     with pytest.raises(AssertionError, match="K % 16"):
         rq.requant_bundle(bad_k, tmp_path / "bad-k-out.stator", nvfp4_dense=True)
+
+    # 6. Flag-combination validation (F2 / F3): --nvfp4-mtp and --keep-*-fp8 require --nvfp4-dense
+    with pytest.raises(ValueError, match="requires --nvfp4-dense"):
+        rq.requant_bundle(src_stator, tmp_path / "mtp-alone.stator", nvfp4_mtp=True)
+    with pytest.raises(ValueError, match="requires --nvfp4-dense"):
+        rq.requant_bundle(fp8d_path, tmp_path / "mtp-on-tier2.stator", nvfp4_mtp=True)
+    with pytest.raises(ValueError, match="FP8_PerRow|double-quantize"):
+        rq.requant_bundle(fp8d_path, tmp_path / "mtp-dense-on-tier2.stator", nvfp4_dense=True, nvfp4_mtp=True)
+    with pytest.raises(ValueError, match="no-include-mtp"):
+        rq.requant_bundle(src_stator, tmp_path / "mtp-nomtp.stator", include_mtp=False, nvfp4_dense=True, nvfp4_mtp=True)
+    with pytest.raises(ValueError, match="require --nvfp4-dense"):
+        rq.requant_bundle(src_stator, tmp_path / "keep-hc-alone.stator", keep_hc_fp8=True)
+    with pytest.raises(ValueError, match="require --nvfp4-dense"):
+        rq.requant_bundle(src_stator, tmp_path / "keep-sh-alone.stator", keep_shared_fp8=True)
+    with pytest.raises(ValueError, match="cannot combine"):
+        rq.requant_bundle(src_stator, tmp_path / "keep-hc-fp8d.stator", fp8_dense=True, keep_hc_fp8=True)
+    with pytest.raises(ValueError, match="cannot combine"):
+        rq.requant_bundle(src_stator, tmp_path / "keep-sh-fp8d.stator", fp8_dense=True, keep_shared_fp8=True)
+
+
+def test_nvfp4_dense_rejects_nan_inf_and_clamps_subnormal_scale(tmp_path):
+    """Dense 2D NVFP4 rejects NaN/Inf sources cleanly and clamps tiny/subnormal `gs` to >= FLT_MIN (F4)."""
+    flt_min = np.float32(np.finfo(np.float32).tiny)
+
+    # 1. NaN and Inf in F32 dense source fail cleanly (no .part leftover)
+    for bad_val, tag in ((np.nan, "nan"), (np.inf, "inf"), (-np.inf, "ninf")):
+        w = np.ones((16, 32), dtype=np.float32) * 0.25
+        w[9, 7] = bad_val
+        src = tmp_path / f"bad-f32-{tag}.stator"
+        df.write_v2_bundle(
+            src,
+            [df.TensorInput("model.language_model.layers.0.self_attn.q_proj.weight",
+                            df.DTypeId.F32, df.QuantKind.NONE, (16, 32), w.astype("<f4").tobytes())],
+            model_family=df.ModelFamily.QWEN4, tokenizer_kind=df.TokenizerKind.QWEN4_TIKTOKEN, weight_tier=0,
+        )
+        out = tmp_path / f"bad-f32-{tag}-out.stator"
+        with pytest.raises(AssertionError, match="non-finite"):
+            rq.requant_bundle(src, out, nvfp4_dense=True, chunk_bytes=256)
+        assert not out.exists() and not out.with_name(out.name + ".part").exists()
+
+    # 2. E4M3 NaN code in FP8_Block128 dense source fails cleanly
+    codes = np.zeros((128, 128), dtype=np.uint8)
+    codes[3, 17] = 0x7F
+    sinv = np.ones((1, 1), dtype="<f4")
+    src_fp8_nan = tmp_path / "bad-fp8-nan.stator"
+    df.write_v2_bundle(
+        src_fp8_nan,
+        [df.TensorInput("model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+                        df.DTypeId.FP8_E4M3, df.QuantKind.FP8_BLOCK128, (128, 128),
+                        codes.tobytes(), aux=sinv.tobytes(), group_size=128)],
+        model_family=df.ModelFamily.QWEN4, tokenizer_kind=df.TokenizerKind.QWEN4_TIKTOKEN, weight_tier=0,
+    )
+    out_nan = tmp_path / "bad-fp8-nan-out.stator"
+    with pytest.raises(AssertionError, match="NaN"):
+        rq.requant_bundle(src_fp8_nan, out_nan, nvfp4_dense=True, chunk_bytes=CHUNK)
+    assert not out_nan.exists() and not out_nan.with_name(out_nan.name + ".part").exists()
+
+    # 3. Tiny / subnormal non-zero F32 weights (0 < amax < 2688 * FLT_MIN): gs clamped to FLT_MIN (never 0 / subnormal)
+    for mag in (1.0e-44, 1.0e-42, 1.0e-40, 1.0e-36, float(flt_min)):
+        rng = np.random.Generator(np.random.PCG64(int(abs(np.log10(mag)) * 100)))
+        w = (rng.uniform(-1.0, 1.0, size=(20, 32)) * mag).astype(np.float32)
+        w[0, 0] = np.float32(mag)
+        assert float(np.max(np.abs(w))) > 0.0
+        packed, sc, gs = rq.quantize_dense_nvfp4(w)
+        assert gs == flt_min and np.isfinite(gs) and gs >= flt_min
+        assert not np.any((sc & 0x7F) == 0x7F)
+        w_hat = rq.dequantize_expert_nvfp4(packed, sc, gs)
+        assert np.all(np.isfinite(w_hat))
+
+        # Multi-chunk streaming produces bit-identical output and clamped scalar_scale == FLT_MIN
+        src_tiny = tmp_path / f"tiny-{mag:.0e}.stator"
+        nm = "model.language_model.layers.0.self_attn.o_proj.weight"
+        df.write_v2_bundle(
+            src_tiny,
+            [df.TensorInput(nm, df.DTypeId.F32, df.QuantKind.NONE, w.shape, w.astype("<f4").tobytes())],
+            model_family=df.ModelFamily.QWEN4, tokenizer_kind=df.TokenizerKind.QWEN4_TIKTOKEN, weight_tier=0,
+        )
+        out_chunked = tmp_path / f"tiny-{mag:.0e}-chunked.stator"
+        out_oneshot = tmp_path / f"tiny-{mag:.0e}-oneshot.stator"
+        hc, _ = rq.requant_bundle(src_tiny, out_chunked, nvfp4_dense=True, chunk_bytes=256, git_sha=GIT)
+        rq.requant_bundle(src_tiny, out_oneshot, nvfp4_dense=True, chunk_bytes=rq.DEFAULT_CHUNK_BYTES, git_sha=GIT)
+        assert _sha(out_chunked) == _sha(out_oneshot)
+        _, od = _descs(out_chunked)
+        d = od[nm]
+        sc_b, ts_b = rq.unpack_nvfp4_dense_aux(df.read_tensor_payload(out_chunked, hc, d, aux=True), *w.shape)
+        assert ts_b == flt_min and np.float32(d.scalar_scale) == flt_min
+        assert np.array_equal(sc_b, sc)
 
 
 def test_nvfp4_dense_fp8_block128_source_and_peak_ram(tmp_path):

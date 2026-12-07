@@ -246,6 +246,16 @@ def _nan_e4m3(codes: np.ndarray) -> int:
     return int(np.count_nonzero((np.asarray(codes, dtype=np.uint8) & np.uint8(0x7F)) == np.uint8(0x7F)))
 
 
+_F32_TINY = float(np.finfo(np.float32).tiny)  # FLT_MIN (~1.175e-38): prevents subnormal/zero gs
+
+
+def _nvfp4_tensor_scale(amax: float) -> np.float32:
+    """`max(amax / 2688, FLT_MIN)` for non-zero weights (1.0 for all-zero) so `s_tensor` is never subnormal/0."""
+    if amax <= 0.0:
+        return np.float32(1.0)
+    return np.float32(max(amax / dt.NVFP4_OUTER_DEN, _F32_TINY))
+
+
 def _quantize_refined(
     w: np.ndarray, calibrated: bool, *, gs: np.float32 | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.float32]:
@@ -253,7 +263,7 @@ def _quantize_refined(
     n, k = w.shape
     if gs is None:
         amax = float(np.max(np.abs(w)))
-        gs = np.float32(amax / dt.NVFP4_OUTER_DEN if amax > 0.0 else 1.0)
+        gs = _nvfp4_tensor_scale(amax)
     else:
         gs = np.float32(gs)
     blocks = w.reshape(n, k // NVFP4_GROUP, NVFP4_GROUP)
@@ -661,15 +671,21 @@ def plan_requant(
     nvfp4_mtp: bool = False,
 ) -> RequantPlan:
     """Read header + tensor table + JSON (no payload I/O) and plan the NVFP4 output bundle."""
-    if fp8_dense and (nvfp4_dense or nvfp4_mtp):
-        raise ValueError("cannot combine --fp8-dense with --nvfp4-dense / --nvfp4-mtp")
+    if fp8_dense and (nvfp4_dense or nvfp4_mtp or keep_hc_fp8 or keep_shared_fp8):
+        raise ValueError("cannot combine --fp8-dense with --nvfp4-dense / --nvfp4-mtp / --keep-*-fp8")
+    if nvfp4_mtp and not nvfp4_dense:
+        raise ValueError("--nvfp4-mtp requires --nvfp4-dense")
+    if nvfp4_mtp and not include_mtp:
+        raise ValueError("cannot combine --nvfp4-mtp with --no-include-mtp")
+    if (keep_hc_fp8 or keep_shared_fp8) and not nvfp4_dense:
+        raise ValueError("--keep-hc-fp8 / --keep-shared-fp8 require --nvfp4-dense")
     input_path = Path(input_path)
     h = df.read_bundle_header(input_path)
     if not h.is_v2:
         raise ValueError(f"{input_path}: requant_nvfp4 needs a v2 bundle (format_version {h.format_version})")
     if h.family != df.ModelFamily.QWEN4:
         raise ValueError(f"{input_path}: model_family {h.model_family} is not Qwen4")
-    upgrade_dense = bool(fp8_dense or nvfp4_dense or nvfp4_mtp)
+    upgrade_dense = bool(fp8_dense or nvfp4_dense)
     if not upgrade_dense and h.weight_tier in (WEIGHT_TIER_NVFP4_G16, WEIGHT_TIER_NVFP4_FP8D, WEIGHT_TIER_NVFP4_DENSE):
         raise ValueError(f"{input_path}: bundle is already NVFP4 (weight_tier {h.weight_tier})")
     if h.weight_tier == WEIGHT_TIER_NVFP4_DENSE:
@@ -677,11 +693,10 @@ def plan_requant(
     if h.weight_tier == WEIGHT_TIER_NVFP4_FP8D:
         if fp8_dense:
             raise ValueError(f"{input_path}: bundle is already NVFP4 (weight_tier {h.weight_tier})")
-        if nvfp4_dense:
-            raise ValueError(
-                f"{input_path}: refusing to double-quantize already-FP8_PerRow dense bundle "
-                f"(weight_tier {h.weight_tier}) to NVFP4"
-            )
+        raise ValueError(
+            f"{input_path}: refusing to double-quantize already-FP8_PerRow dense bundle "
+            f"(weight_tier {h.weight_tier}) to NVFP4"
+        )
     size = os.path.getsize(input_path)
     if size < h.total_file_bytes:
         raise ValueError(f"{input_path}: truncated ({size} < total_file_bytes {h.total_file_bytes})")
@@ -935,6 +950,8 @@ def build_metadata(plan: RequantPlan, rep: Mapping[str, Any], *, calibrated: boo
             "nvfp4_mtp": bool(plan.nvfp4_mtp),
             "keep_hc_fp8": bool(plan.keep_hc_fp8),
             "keep_shared_fp8": bool(plan.keep_shared_fp8),
+            "trunk_dense": NVFP4_QUANT_TAG if plan.nvfp4_dense else src_dense,
+            "mtp_dense": NVFP4_QUANT_TAG if plan.nvfp4_mtp else (src_dense if plan.include_mtp else None),
             "nvfp4_dense_tensors": rep["tensors"]["nvfp4_dense"],
             "nvfp4_dense_mtp_tensors": rep["tensors"]["nvfp4_dense_mtp"],
             "fp8_per_row_tensors": rep["tensors"]["fp8_dense"],
@@ -1158,7 +1175,7 @@ def _quantize_nvfp4_dense_stream(
                 amax = cmax
             del w
             stats["max_dense_chunk_elems"] = max(stats["max_dense_chunk_elems"], nr * K)
-        gs = np.float32(amax / dt.NVFP4_OUTER_DEN if amax > 0.0 else 1.0)
+        gs = _nvfp4_tensor_scale(amax)
         if not (np.isfinite(gs) and gs > 0.0):
             raise AssertionError(f"{sd.name}: invalid NVFP4 tensor scale {gs!r}")
         for r0 in range(0, N, row_step):
