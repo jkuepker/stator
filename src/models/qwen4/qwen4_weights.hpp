@@ -34,10 +34,17 @@ class BundleMmap; // src/format/bundle_mmap.hpp
 
 namespace stator::qwen4 {
 
+// Dense projection `[N, K]`: BF16 (`quant == None`), FP8_PerRow (`w` U8 E4M3 + F32 `row_scale[N]`) or NVFP4_G16 (`w` packed
+// E2M1 U8 `[N, K / 2]`, `s_block` E4M3 `[N, K / 16]`, `s_tensor` F32 `[1]`). CAUTION: the implicit `BufferView` conversion
+// yields the raw payload `w`; only BF16 weights may be handed to BF16 kernels through it.
 struct DenseWeight {
     BufferView w;
     BufferView row_scale; // valid F32 [N] iff QuantKind::FP8_PerRow
-    bool is_fp8_row() const noexcept { return row_scale.valid(); }
+    BufferView s_block;   // valid U8 E4M3 [N, K / 16] iff QuantKind::NVFP4_G16
+    BufferView s_tensor;  // valid F32 [1] iff QuantKind::NVFP4_G16
+    QuantKind  quant = QuantKind::None;
+    bool is_fp8_row() const noexcept { return quant == QuantKind::FP8_PerRow || row_scale.valid(); }
+    bool is_nvfp4() const noexcept { return quant == QuantKind::NVFP4_G16; }
     operator const BufferView&() const noexcept { return w; }
 };
 
@@ -82,7 +89,8 @@ struct ExpertStack {
 struct MoeWeights {
     BufferView router;             // BF16 [E, D]
     ExpertStack experts;
-    BufferView sh_gate, sh_up, sh_down, sh_gate_scalar;
+    DenseWeight sh_gate, sh_up, sh_down; // shared expert: BF16 / FP8_PerRow / NVFP4_G16 [Is, D] / [Is, D] / [D, Is]
+    BufferView  sh_gate_scalar;
 };
 
 struct LayerWeights {
@@ -96,8 +104,8 @@ struct LayerWeights {
 
 struct MtpWeights {
     bool       present = false;
-    BufferView fc_embedding;       // BF16 [D, D]
-    BufferView fc_hidden;          // BF16 [D, D]
+    DenseWeight fc_embedding;      // BF16 / FP8_PerRow / NVFP4_G16 [D, D]
+    DenseWeight fc_hidden;         // BF16 / FP8_PerRow / NVFP4_G16 [D, D]
     BufferView pre_fc_norm_embedding; // BF16 [D]           (1 + w RMSNorm)
     BufferView pre_fc_norm_hidden;    // BF16 [hc * D]      (ONE global RMS over all hc * D, contract §8.3)
     HcWeights  mixer;              // no inject
@@ -154,6 +162,7 @@ public:
     MtpWeights                mtp;
     bool                      has_nvfp4_experts = false;
     bool                      has_fp8_dense     = false;
+    bool                      has_nvfp4_dense   = false; // any dense / shared-expert / MTP-fc projection is NVFP4_G16
 
     // Register an engine-created buffer for the residency audit (host / device range overlap check vs the PLE slab).
     void track_buffer(const BufferView& buf);

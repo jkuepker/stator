@@ -105,6 +105,7 @@ struct Qwen4Weights::Impl {
     uint32_t zero_copy_layers = 0;
     uint64_t wired_bytes = 0;
     bool     has_fp8_dense = false;
+    bool     has_nvfp4_dense = false;
     Hash256  model_fp{};
     CudaDevice*  device = nullptr;
     CudaStream*  stream = nullptr;
@@ -149,8 +150,8 @@ struct Qwen4Weights::Impl {
                             std::to_string(expect_bytes));
             }
             if (e->desc.aux_bytes != 0) return werr(name + ": unexpected aux bytes on BF16 dense tensor");
-            out->w         = e->data;
-            out->row_scale = BufferView{};
+            *out = DenseWeight{};
+            out->w = e->data;
             wired_bytes += e->desc.byte_length;
             return Status::Ok();
         }
@@ -177,9 +178,56 @@ struct Qwen4Weights::Impl {
             }
             if (!e->aux.valid()) return werr(name + ": FP8_PerRow missing device row_scale aux");
             if ((e->aux.dev_addr % 4u) != 0) return werr(name + ": FP8_PerRow aux device address not 4 B aligned");
+            *out = DenseWeight{};
             out->w         = e->data;
             out->row_scale = e->aux;
+            out->quant     = QuantKind::FP8_PerRow;
             has_fp8_dense  = true;
+            wired_bytes += e->desc.byte_length + e->desc.aux_bytes;
+            return Status::Ok();
+        }
+        if (e->desc.quant_kind == static_cast<uint16_t>(QuantKind::NVFP4_G16)) {
+            // Same byte layout as one expert of a stacked NVFP4 projection (E = 1): data U8 [n, k / 2], aux = E4M3 block
+            // scales [n, k / 16] | zero pad to 16 B | F32 [1] tensor scale. The tensor scale is read by the kernels through
+            // `s_tensor` (a valid view takes precedence over `tensor_scale`), so nothing from `desc.scalar_scale` is used.
+            if (e->desc.dtype != static_cast<uint16_t>(DType::FP4_E2M1_PACKED)) {
+                return werr(name + ": NVFP4_G16 requires FP4_E2M1_PACKED dtype");
+            }
+            if (static_cast<uint32_t>(e->desc.group_size) != nvfp4::kNvfp4GroupSize) {
+                return werr(name + ": NVFP4_G16 requires group_size == 16");
+            }
+            const bool shape2 = e->desc.ndim == 2 && e->desc.shape[0] == n && e->desc.shape[1] == k;
+            const bool shape3 = e->desc.ndim == 3 && e->desc.shape[0] == 1u && e->desc.shape[1] == n && e->desc.shape[2] == k;
+            if (!shape2 && !shape3) {
+                return werr(name + ": NVFP4_G16 shape mismatch vs [" + std::to_string(n) + ", " + std::to_string(k) + "]");
+            }
+            // bind_projection itself needs only K % 16 == 0, but EVERY consumer of a dense NVFP4 weight needs K % 64:
+            // nvfp4_gemv_exact rejects K % 64 != 0 (InvalidArgument at the first decode; its kernel lane mapping covers 64
+            // columns per step) and the W4A8 GEMM declines it. Fail at load instead of at the first token. Qwen4-35B
+            // shapes are all multiples of 64 (K in {D = 2048, hc*D = 8192, hc_lowrank = 256, Is = 512, Hv*128, Hq*hd}).
+            if (k == 0 || n == 0 || (k % nvfp4::kNvfp4KAlign) != 0 || n > 0xFFFFFFFFull || k > 0xFFFFFFFFull) {
+                return werr(name + ": NVFP4_G16 dense requires K % 64 == 0 (nvfp4_gemv_exact contract; got N=" +
+                            std::to_string(n) + ", K=" + std::to_string(k) + ")");
+            }
+            const uint32_t n32 = static_cast<uint32_t>(n), k32 = static_cast<uint32_t>(k);
+            const uint64_t expect_data = nvfp4::Nvfp4ExpertWeights::data_bytes(1u, n32, k32);
+            const uint64_t expect_aux  = nvfp4::Nvfp4ExpertWeights::total_aux_bytes(1u, n32, k32);
+            if (e->desc.byte_length != expect_data) {
+                return werr(name + ": NVFP4_G16 byte length " + std::to_string(e->desc.byte_length) + " != expected " +
+                            std::to_string(expect_data));
+            }
+            if (e->desc.aux_bytes != expect_aux) {
+                return werr(name + ": NVFP4_G16 aux bytes " + std::to_string(e->desc.aux_bytes) + " != expected " +
+                            std::to_string(expect_aux));
+            }
+            if (!e->aux.valid()) return werr(name + ": NVFP4_G16 missing device block/tensor-scale aux");
+            if ((e->aux.dev_addr % 16u) != 0) return werr(name + ": NVFP4_G16 aux device address not 16 B aligned");
+            DenseWeight dw{};
+            QW4W_TRY(nvfp4::Nvfp4ExpertWeights::bind_projection(e->data, e->aux, 1u, n32, k32, &dw.w, &dw.s_block,
+                                                                &dw.s_tensor));
+            dw.quant = QuantKind::NVFP4_G16;
+            *out = dw;
+            has_nvfp4_dense = true;
             wired_bytes += e->desc.byte_length + e->desc.aux_bytes;
             return Status::Ok();
         }
@@ -324,11 +372,19 @@ struct Qwen4Weights::Impl {
         }
         const std::string mp = lp + "mlp.";
         QW4W_TRY(bf16(mp + "gate.weight", E * D, &L->moe.router));
-        QW4W_TRY(bf16(mp + "shared_expert.gate_proj.weight", Is * D, &L->moe.sh_gate));
-        QW4W_TRY(bf16(mp + "shared_expert.up_proj.weight", Is * D, &L->moe.sh_up));
-        QW4W_TRY(bf16(mp + "shared_expert.down_proj.weight", D * Is, &L->moe.sh_down));
+        QW4W_TRY(dense(mp + "shared_expert.gate_proj.weight", Is, D, &L->moe.sh_gate));
+        QW4W_TRY(dense(mp + "shared_expert.up_proj.weight", Is, D, &L->moe.sh_up));
+        QW4W_TRY(dense(mp + "shared_expert.down_proj.weight", D, Is, &L->moe.sh_down));
         QW4W_TRY(bf16(mp + "shared_expert_gate.weight", D, &L->moe.sh_gate_scalar));
-        return stack_experts(mp, c, &L->moe.experts);
+        QW4W_TRY(stack_experts(mp, c, &L->moe.experts));
+        // The non-NVFP4 (FP8_Block128) routed-expert MoE kernels take BF16 shared-expert views only: a quantised shared
+        // expert is supported on the NVFP4 MoE path alone.
+        if (!L->moe.experts.is_nvfp4 &&
+            (L->moe.sh_gate.quant != QuantKind::None || L->moe.sh_up.quant != QuantKind::None ||
+             L->moe.sh_down.quant != QuantKind::None)) {
+            return werr(mp + "shared_expert: quantised (FP8_PerRow / NVFP4_G16) shared-expert weights require NVFP4 routed experts");
+        }
+        return Status::Ok();
     }
 
     // Small device tensor -> host (hash buffers etc.), via the host mapping when present, else a stream readback.
@@ -405,6 +461,7 @@ Status Qwen4Weights::load(CudaDevice& device, CudaStream& stream, const std::str
     }
     w->has_nvfp4_experts = !w->layers.empty() && w->layers[0].moe.experts.is_nvfp4;
     w->has_fp8_dense     = I.has_fp8_dense;
+    w->has_nvfp4_dense   = I.has_nvfp4_dense;
 
     // ---- PLE ----------------------------------------------------------------------------------------------------------
     if (c.ple.present) {
@@ -475,13 +532,14 @@ Status Qwen4Weights::load(CudaDevice& device, CudaStream& stream, const std::str
         MtpWeights& M = w->mtp;
         const uint64_t W = c.hc_width();
         M.present = true;
-        QW4W_TRY(I.bf16("mtp.fc_embedding.weight", D * D, &M.fc_embedding));
-        QW4W_TRY(I.bf16("mtp.fc_hidden.weight", D * D, &M.fc_hidden));
+        QW4W_TRY(I.dense("mtp.fc_embedding.weight", D, D, &M.fc_embedding));
+        QW4W_TRY(I.dense("mtp.fc_hidden.weight", D, D, &M.fc_hidden));
         QW4W_TRY(I.bf16("mtp.pre_fc_norm_embedding.weight", D, &M.pre_fc_norm_embedding));
         QW4W_TRY(I.bf16("mtp.pre_fc_norm_hidden.weight", W, &M.pre_fc_norm_hidden));
         QW4W_TRY(I.hc("mtp.hyper_connection_mixer.", c, /*inject=*/false, &M.mixer));
         QW4W_TRY(I.layer(names::mtp_layer(0), c, /*full=*/true, c.num_full(), &M.layer));
-        w->has_fp8_dense = I.has_fp8_dense;
+        w->has_fp8_dense   = I.has_fp8_dense;
+        w->has_nvfp4_dense = I.has_nvfp4_dense;
     }
 
     QW4W_TRY(stream.synchronize()); // restack copies complete before any kernel reads the stacks

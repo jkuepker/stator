@@ -19,29 +19,46 @@
 //      (tail + committed pool groups), with default and non-default k_stride.
 //   4. (v0.7 C) Deferring the trailing j = K MTP KV-completion row to the full-accept branch: committed MTP tail, committed
 //      MTP pool groups, mtp_krows[0..a-1] and spec_xprev are bit-identical to the eager K + 1 row chain for every a.
+//   5. (v0.8, engine level) `--spec mtp` concurrency >= 2 auto-batch: greedy requests are routed through the batched R = 1
+//      decode instead of serial spec_step. T = 0 token streams must equal `--spec off` exactly at c = 1 and c = 4
+//      (submitted together AND staggered, so request 0 is demoted from spec_step to batched decode mid-flight; the demotion is sticky), with the auto-batch
+//      default AND with STATOR_NO_V08_MTP_AUTO_BATCH=1 (rollback: every request keeps proposing drafts; with auto-batch the
+//      total proposed drafts is strictly smaller). Needs a Qwen4 bundle with mtp.layers.0: $STATOR_QWEN4_FIXTURE_DIR/tiny.stator
+//      (written by tests/qwen4/test_qwen4_forward), else ./qwen4_forward_fixture/tiny.stator, else (with --gpu only)
+//      $STATOR_QWEN4_BUNDLE; SKIPs (exit 0) when none exists (e.g. before test_qwen4_forward has produced the fixture).
 //   (3c also pins the v0.7 default adaptive ceiling kDefaultMtpK = 3 with STATOR_QWEN4_MTP_K / rollback overrides.)
 //
 // Seed: `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED (0x.. ok); default fixed. Exit: 0 pass, 1 fail, 77 no CUDA
 // device (property 3 still runs first), 2 usage.
 
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
+#include "models/qwen4/qwen4_batch_decode.hpp"
+#include "models/qwen4/qwen4_graph.hpp"
 #include "models/qwen4/qwen4_mtp_opt.hpp"
 
+#include "format/bundle_mmap.hpp" // peek_bundle_info
+
 #include "stator/cuda_ctx.hpp"
+#include "stator/engine.hpp"
 #include "stator/kernels.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1145,6 +1162,294 @@ void prop_deferred_tail() {
     chk(t_xprev.bad == 0, "spec_xprev == verify pre-mixer row a-1 (Xprev saved before the deferred row) (%zu bad)", t_xprev.bad);
 }
 
+// =================================================================================================================
+// 5. (v0.8) engine-level: `--spec mtp` concurrency >= 2 auto-batch routing keeps T = 0 token parity
+// =================================================================================================================
+struct Collector {
+    std::mutex              m;
+    std::condition_variable cv;
+    std::vector<int32_t>    toks;
+    stator::FinishReason    fr = stator::FinishReason::None;
+    stator::RequestMetrics  metrics{};
+    bool                    done = false;
+
+    stator::TokenCallback cb() {
+        return [this](const stator::TokenStreamEvent& ev) {
+            std::lock_guard<std::mutex> lk(m);
+            toks.insert(toks.end(), ev.token_ids.begin(), ev.token_ids.end());
+            if (ev.finish_reason != stator::FinishReason::None) {
+                fr      = ev.finish_reason;
+                metrics = ev.metrics;
+                done    = true;
+            }
+            cv.notify_all();
+        };
+    }
+    bool wait_done(int seconds) {
+        std::unique_lock<std::mutex> lk(m);
+        return cv.wait_for(lk, std::chrono::seconds(seconds), [&] { return done; });
+    }
+    // True once >= n tokens were streamed (false on timeout or if the request finished first).
+    bool wait_tokens(size_t n, int seconds) {
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait_for(lk, std::chrono::seconds(seconds), [&] { return toks.size() >= n || done; });
+        return toks.size() >= n;
+    }
+};
+
+// RAII process-env override (nullptr value == unset). Only construct / destroy while NO request is in flight: the engine's
+// worker thread getenv()s concurrently while it steps, so the brief sleep lets an idle worker settle first.
+struct EnvGuard {
+    EnvGuard(const char* name, const char* value) : name_(name) {
+        if (const char* old = std::getenv(name)) {
+            had_ = true;
+            old_ = old;
+        }
+        apply(value);
+    }
+    ~EnvGuard() { apply(had_ ? old_.c_str() : nullptr); }
+    EnvGuard(const EnvGuard&)            = delete;
+    EnvGuard& operator=(const EnvGuard&) = delete;
+
+private:
+    void apply(const char* v) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (v != nullptr) {
+            ::setenv(name_.c_str(), v, 1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+    std::string name_;
+    bool        had_ = false;
+    std::string old_;
+};
+
+struct Wave {
+    std::vector<std::vector<int32_t>> toks;
+    std::vector<uint32_t>             proposed;
+    bool                              finished = true; // every request completed before the timeout
+    bool                              length   = true; // every request finished with FinishReason::Length
+    uint64_t                          proposed_total = 0;
+};
+
+uint64_t g_req_id = 1000;
+
+// Submits `prompts[i]` (greedy, ignore_eos, max_tokens[i]); `stagger`: request 0 first, the rest only after it has streamed
+// 6 tokens (so request 0 is mid-flight in serial spec_step when the concurrency rises).
+Wave run_wave(stator::Engine& e, const std::vector<std::vector<int32_t>>& prompts, const std::vector<uint32_t>& max_toks,
+              bool stagger) {
+    Wave w;
+    const size_t n = prompts.size();
+    std::vector<std::unique_ptr<Collector>> cols;
+    for (size_t i = 0; i < n; ++i) {
+        cols.push_back(std::make_unique<Collector>());
+    }
+    auto submit = [&](size_t i) {
+        stator::GenerationRequest req;
+        req.request_id             = ++g_req_id;
+        req.prompt_tokens          = prompts[i];
+        req.sampling.temperature   = 0.0f;
+        req.sampling.max_tokens    = max_toks[i];
+        req.sampling.ignore_eos    = true;
+        const Status st            = e.submit(std::move(req), cols[i]->cb());
+        if (!st.ok()) {
+            std::printf("    ! submit %zu failed: %s\n", i, st.message.c_str());
+            w.finished = false;
+        }
+    };
+    if (stagger && n > 1) {
+        submit(0);
+        (void)cols[0]->wait_tokens(6, 60);
+        for (size_t i = 1; i < n; ++i) {
+            submit(i);
+        }
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            submit(i);
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const bool ok = cols[i]->wait_done(180);
+        w.finished    = w.finished && ok;
+        std::lock_guard<std::mutex> lk(cols[i]->m);
+        w.length = w.length && cols[i]->fr == stator::FinishReason::Length;
+        w.toks.push_back(cols[i]->toks);
+        w.proposed.push_back(cols[i]->metrics.spec_proposed);
+        w.proposed_total += cols[i]->metrics.spec_proposed;
+    }
+    return w;
+}
+
+bool prefix_equal(const std::vector<int32_t>& got, const std::vector<int32_t>& ref, uint32_t n) {
+    return got.size() == n && ref.size() >= n && std::equal(got.begin(), got.end(), ref.begin());
+}
+
+bool all_match(const Wave& w, const std::vector<std::vector<int32_t>>& ref, const std::vector<uint32_t>& max_toks) {
+    if (!w.finished || !w.length || w.toks.size() != max_toks.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < w.toks.size(); ++i) {
+        if (!prefix_equal(w.toks[i], ref[i], max_toks[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool g_gpu_flag = false; // `--gpu`: also allow the (large) $STATOR_QWEN4_BUNDLE
+
+// Fixture search order: $STATOR_QWEN4_FIXTURE_DIR/tiny.stator, then ./qwen4_forward_fixture/tiny.stator (the default scratch
+// of tests/qwen4/test_qwen4_forward, which shares this test's ctest working directory and reuses the fixture), then -- only
+// with `--gpu`, so a routine ctest never loads a 35B bundle -- $STATOR_QWEN4_BUNDLE.
+bool find_qwen4_bundle(std::string* out) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<fs::path> cands;
+    if (const char* dir = std::getenv("STATOR_QWEN4_FIXTURE_DIR")) {
+        cands.push_back(fs::path(dir) / "tiny.stator");
+    }
+    cands.push_back(fs::current_path(ec) / "qwen4_forward_fixture" / "tiny.stator");
+    if (g_gpu_flag) {
+        if (const char* b = std::getenv("STATOR_QWEN4_BUNDLE")) {
+            cands.push_back(fs::path(b));
+        }
+    }
+    for (const fs::path& p : cands) {
+        if (fs::exists(p, ec)) {
+            *out = p.string();
+            return true;
+        }
+    }
+    return false;
+}
+
+Status open_engine(const std::string& bundle, stator::SpecMode spec, std::unique_ptr<Qwen4Engine>* out) {
+    stator::EngineConfig c;
+    c.model_path          = bundle;
+    c.family              = stator::ModelFamily::Qwen4;
+    c.max_model_len       = 1024;
+    c.max_num_seqs        = 4;
+    c.prefill_chunk       = 64;
+    c.ram_cache_max_bytes = 256ULL << 20;
+    c.enable_prefix_cache = false;
+    c.spec.mode           = spec;
+    c.spec.max_draft_k    = 4;
+    stator::BundleInfo info;
+    Status st = stator::peek_bundle_info(c.model_path, &info);
+    if (!st.ok()) {
+        return st;
+    }
+    st = Qwen4Engine::create(c, info, out);
+    if (!st.ok()) {
+        return st;
+    }
+    return (*out)->start();
+}
+
+void prop_mtp_auto_batch_engine() {
+    section("5. engine: MTP auto-batch (c >= 2) -- T = 0 spec off == spec mtp (c = 1, c = 4, staggered, rollback)");
+    std::string bundle;
+    if (!find_qwen4_bundle(&bundle)) {
+        std::printf("  SKIP: no Qwen4 bundle ($STATOR_QWEN4_FIXTURE_DIR/tiny.stator or $STATOR_QWEN4_BUNDLE)\n");
+        return;
+    }
+    constexpr uint32_t kShort = 24;
+    constexpr uint32_t kLong  = 96;
+    const std::vector<uint32_t> max_toks = {kLong, kShort, kShort, kShort};
+    const std::vector<uint32_t> plens    = {5u, 17u, 48u, 70u};
+    std::vector<std::vector<int32_t>> prompts;
+    std::vector<std::vector<int32_t>> ref(plens.size());
+
+    // ---- spec OFF reference (one engine alive at a time: OOM rules) --------------------------------------------------
+    {
+        std::unique_ptr<Qwen4Engine> off;
+        const Status st = open_engine(bundle, stator::SpecMode::Off, &off);
+        if (!st.ok() || !off) {
+            chk(false, "spec-off engine create/start: %s", st.message.c_str());
+            return;
+        }
+        const uint32_t vocab = off->config().vocab;
+        const int32_t  eos   = off->config().eos_id;
+        for (uint32_t len : plens) {
+            std::vector<int32_t> p(len);
+            for (int32_t& t : p) {
+                do {
+                    t = static_cast<int32_t>(1u + g_rng.below(vocab - 2u));
+                } while (t == eos);
+            }
+            prompts.push_back(std::move(p));
+        }
+        bool ref_ok = true;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            const Wave w = run_wave(*off, {prompts[i]}, {kLong}, false);
+            ref_ok       = ref_ok && w.finished && w.length && w.toks[0].size() == kLong;
+            ref[i]       = w.toks[0];
+        }
+        chk(ref_ok, "spec-off c=1 references: %zu prompts x %u greedy tokens, all finished Length", prompts.size(), kLong);
+        const Wave w4 = run_wave(*off, prompts, max_toks, false);
+        chk(all_match(w4, ref, max_toks), "spec-off c=4 (batched decode) == its own c=1 references, token for token");
+        off->stop();
+    }
+
+    // ---- spec MTP ------------------------------------------------------------------------------------------------------
+    std::unique_ptr<Qwen4Engine> on;
+    {
+        const Status st = open_engine(bundle, stator::SpecMode::Mtp, &on);
+        if (!st.ok() || !on) {
+            std::printf("  SKIP: spec-mtp engine unavailable on this bundle (%s)\n", st.message.c_str());
+            return;
+        }
+    }
+    uint64_t proposed_default  = 0;
+    uint64_t proposed_rollback = 0;
+    {
+        bool     ok1       = true;
+        bool     proposing = true;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            const Wave w = run_wave(*on, {prompts[i]}, {kShort}, false);
+            ok1          = ok1 && all_match(w, {ref[i]}, {kShort});
+            proposing    = proposing && w.proposed[0] > 0;
+        }
+        chk(ok1, "spec-mtp c=1: T=0 tokens == spec off for every prompt");
+        chk(proposing, "spec-mtp c=1 still speculates (serial spec_step, spec_proposed > 0)");
+    }
+    {
+        EnvGuard      unset("STATOR_NO_V08_MTP_AUTO_BATCH", nullptr); // default: auto-batch ON
+        const Wave    tg = run_wave(*on, prompts, max_toks, false);
+        const Wave    st = run_wave(*on, prompts, max_toks, true);
+        chk(all_match(tg, ref, max_toks), "auto-batch default, c=4 together: T=0 tokens == spec off");
+        chk(all_match(st, ref, max_toks),
+            "auto-batch default, c=4 staggered (request 0: spec_step -> sticky demotion -> batched/plain decode): T=0 tokens == spec off");
+        proposed_default = tg.proposed_total + st.proposed_total;
+        // Demotion is per request, never engine-global: a fresh c=1 request after the c=4 waves speculates again.
+        const Wave one = run_wave(*on, {prompts[0]}, {kShort}, false);
+        chk(all_match(one, {ref[0]}, {kShort}) && one.proposed[0] > 0,
+            "auto-batch default: c=1 after c=4 waves still speculates and matches spec off (demotion is per request)");
+    }
+    {
+        EnvGuard      rollback("STATOR_NO_V08_MTP_AUTO_BATCH", "1"); // rollback: serial spec_step at any concurrency
+        const Wave    tg = run_wave(*on, prompts, max_toks, false);
+        const Wave    st = run_wave(*on, prompts, max_toks, true);
+        chk(all_match(tg, ref, max_toks), "STATOR_NO_V08_MTP_AUTO_BATCH=1, c=4 together: T=0 tokens == spec off");
+        chk(all_match(st, ref, max_toks), "STATOR_NO_V08_MTP_AUTO_BATCH=1, c=4 staggered: T=0 tokens == spec off");
+        bool every_spec = true;
+        for (uint32_t pr : tg.proposed) {
+            every_spec = every_spec && pr > 0;
+        }
+        chk(every_spec, "rollback keeps every concurrent request on spec_step (spec_proposed > 0 for all 4)");
+        proposed_rollback = tg.proposed_total + st.proposed_total;
+    }
+    if (Qwen4BatchDecodeRunner::batch_decode_enabled()) {
+        chk(proposed_default < proposed_rollback,
+            "auto-batch routes concurrent greedy requests off spec_step (proposed drafts %" PRIu64 " < rollback %" PRIu64 ")",
+            proposed_default, proposed_rollback);
+    } else {
+        std::printf("  note: STATOR_NO_V03_BATCH_DECODE is set -> batched routing not exercised\n");
+    }
+    on->stop();
+}
+
 bool parse_u64(const char* s, uint64_t* out) {
     if (s == nullptr || s[0] == '\0') {
         return false;
@@ -1180,7 +1485,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "--seed: not an unsigned integer: '%s'\n", a.c_str() + 7);
                 return 2;
             }
-        } else if (a != "--gpu") {
+        } else if (a == "--gpu") {
+            g_gpu_flag = true;
+        } else {
             std::fprintf(stderr, "usage: %s [--seed <u64>]   (or STATOR_PROP_SEED=<u64>)\n", argv[0]);
             return 2;
         }
@@ -1231,6 +1538,7 @@ int main(int argc, char** argv) {
     prop_pos_and_verdict();
     prop_commit_parity();
     prop_deferred_tail();
+    prop_mtp_auto_batch_engine();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");
