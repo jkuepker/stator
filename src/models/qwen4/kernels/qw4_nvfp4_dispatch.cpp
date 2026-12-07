@@ -3,8 +3,7 @@
 // flag, and orchestration of the launchers in qw4_nvfp4_exact.cu / qw4_nvfp4_mma.cu plus the exact Qwen4Kernels
 // dispatchers (bf16_gemv / route / swiglu / union / combine) and the prefill BF16 helpers (cuBLASLt GEMM, bitwise
 // any-rows GEMV replica). See qw4_nvfp4_dispatch.hpp for the contracts. v0.9.0: STATOR_NO_V09_NVFP4_VEC16 rollback,
-// vec16 routing of the exact GEMV / routed experts, nvfp4_gemv_multi_exact and nvfp4_swiglu_gemv_exact. v0.10.0:
-// STATOR_NO_V10_NVFP4_ROOFLINE / STATOR_NO_V10_R1_NOSMEM rollbacks, forwarded to the vec16 launchers as `v10_flags`.
+// vec16 routing of the exact GEMV / routed experts, nvfp4_gemv_multi_exact and nvfp4_swiglu_gemv_exact.
 //
 // Ordering guarantees: every view is validated for the full row count BEFORE the first launch, and the combine
 // (+ fused HcWrite), the only caller-visible write, is always the last launch.
@@ -486,23 +485,6 @@ bool vec16_enabled() noexcept {
     return !env_value_disables(std::getenv(kVec16DisableEnv)); // re-read on every call (tests toggle it at runtime)
 }
 
-bool nvfp4_roofline_enabled() noexcept {
-    // v0.10.0 master rollback; implied by the v0.9.0 vec16 rollback. Re-read on every call (never cached).
-    return vec16_enabled() && !env_value_disables(std::getenv(kV10RooflineDisableEnv));
-}
-
-bool r1_nosmem_enabled() noexcept {
-    // Sub-flag of the roofline: STATOR_NO_V10_NVFP4_ROOFLINE=1 also disables the R = 1 no-SMEM path.
-    return nvfp4_roofline_enabled() && !env_value_disables(std::getenv(kV10R1NoSmemDisableEnv));
-}
-
-uint32_t detail::nvfp4_v10_flags() noexcept {
-    if (!nvfp4_roofline_enabled()) {
-        return 0u;
-    }
-    return detail::kNvfp4V10Roofline | (r1_nosmem_enabled() ? detail::kNvfp4V10R1NoSmem : 0u);
-}
-
 bool hw_fp4_mma_enabled() noexcept {
     // Re-read env on every call (tests toggle it at runtime); opt-in on >= sm_120, explicit disable wins.
     return env_value_disables(std::getenv(kHwFp4MmaEnableEnv)) &&
@@ -641,8 +623,6 @@ Status nvfp4_gemv_exact(CudaStream& s, const Nvfp4GemvArgs& a) {
     void*          st   = s.raw_stream();
     if (vec16_enabled() && v16_weights(a.w, a.s_block)) {
         // v0.9.0 vec16: 16-row launches for every row count (the per-row sequence never depends on the slice size).
-        // v0.10.0 flags (RO / R = 1 no-SMEM) are read once per call and never change a bit.
-        const uint32_t v10 = detail::nvfp4_v10_flags();
         for (uint32_t r0 = 0u; r0 < a.rows; r0 += kNvfp4GemvMaxRows) {
             const uint32_t              rr = min_u32(kNvfp4GemvMaxRows, a.rows - r0);
             detail::Qw4Nvfp4V16GemvParams p{};
@@ -655,7 +635,6 @@ Status nvfp4_gemv_exact(CudaStream& s, const Nvfp4GemvArgs& a) {
             p.hc_count             = a.hc_count;
             p.hc_row_stride        = hs;
             p.inj_stride           = is;
-            p.v10_flags            = v10;
             p.proj[0].w            = a.w.dev_ptr<const uint8_t>();
             p.proj[0].s_block      = a.s_block.dev_ptr<const uint8_t>();
             p.proj[0].s_tensor     = tptr ? a.s_tensor.dev_ptr<const float>() : nullptr;
@@ -725,17 +704,15 @@ Status nvfp4_gemv_multi_exact(CudaStream& s, const Nvfp4MultiGemvArgs& a) {
         }
         return Status::Ok();
     }
-    const uint32_t xs  = or_default(a.x_stride, a.k);
-    const uint32_t v10 = detail::nvfp4_v10_flags();
-    void*          st  = s.raw_stream();
+    const uint32_t xs = or_default(a.x_stride, a.k);
+    void*          st = s.raw_stream();
     for (uint32_t r0 = 0u; r0 < a.rows; r0 += kNvfp4GemvMaxRows) {
         const uint32_t                rr = min_u32(kNvfp4GemvMaxRows, a.rows - r0);
         detail::Qw4Nvfp4V16GemvParams p{};
-        p.n_proj    = a.n_proj;
-        p.k         = a.k;
-        p.rows      = rr;
-        p.x_stride  = xs;
-        p.v10_flags = v10;
+        p.n_proj   = a.n_proj;
+        p.k        = a.k;
+        p.rows     = rr;
+        p.x_stride = xs;
         for (uint32_t i = 0u; i < a.n_proj; ++i) {
             const Nvfp4ProjView& v  = a.proj[i];
             const uint32_t       ys = or_default(v.y_stride, v.n);
@@ -766,7 +743,6 @@ Status nvfp4_swiglu_gemv_exact(CudaStream& s, const Nvfp4SwigluGemvArgs& a) {
     const uint32_t us = or_default(a.u_stride, a.n);
     void*          st = s.raw_stream();
     if (vec16_enabled() && v16_weights(a.w_gate, a.s_gate_block) && v16_weights(a.w_up, a.s_up_block)) {
-        const uint32_t v10 = detail::nvfp4_v10_flags();
         for (uint32_t r0 = 0u; r0 < a.rows; r0 += kNvfp4GemvMaxRows) {
             const uint32_t                  rr = min_u32(kNvfp4GemvMaxRows, a.rows - r0);
             detail::Qw4Nvfp4V16SwigluParams p{};
@@ -788,7 +764,6 @@ Status nvfp4_swiglu_gemv_exact(CudaStream& s, const Nvfp4SwigluGemvArgs& a) {
             p.h_stride = hs;
             p.ts_gate  = a.gate_tensor_scale;
             p.ts_up    = a.up_tensor_scale;
-            p.v10_flags = v10;
             const BufferView xv = a.x.slice(uint64_t(r0) * xs * 2u, span(rr, xs, a.k, 2u));
             QW4N_TRY(detail::launch_nvfp4_swiglu_v16(st, p, xv.dev_ptr<const uint16_t>()));
         }
@@ -817,8 +792,7 @@ Status nvfp4_moe_gate_up_exact(CudaStream& s, const Nvfp4MoeGateUpArgs& a) {
     QW4N_REQUIRE(has(a.ids, P * 4u) && has(a.union_ids, P * 4u) && has(a.union_count, 4u),
                  "nvfp4_moe_gate_up: routing views too small");
     QW4N_REQUIRE(has(a.h, P * a.ew.d_ff * 2u), "nvfp4_moe_gate_up: h view too small");
-    const detail::Qw4Nvfp4ExpertParams p{a.rows,         a.top_k, a.ew.d_model, a.ew.d_ff, xs, a.ew.n_experts,
-                                         detail::nvfp4_v10_flags(), 0u};
+    const detail::Qw4Nvfp4ExpertParams p{a.rows, a.top_k, a.ew.d_model, a.ew.d_ff, xs, a.ew.n_experts, 0u, 0u};
     // v0.9.0 vec16: the choice depends only on the (shared) weight views, never on rows => R = 1 and R = 2..8 agree.
     if (vec16_enabled() && v16_weights(a.ew.w_gate, a.ew.s_gate_block) && v16_weights(a.ew.w_up, a.ew.s_up_block)) {
         return detail::launch_nvfp4_moe_gate_up_v16(
@@ -843,8 +817,7 @@ Status nvfp4_moe_down_exact(CudaStream& s, const Nvfp4MoeDownArgs& a) {
     QW4N_REQUIRE(has(a.ids, P * 4u) && has(a.weights, P * 2u) && has(a.union_ids, P * 4u) && has(a.union_count, 4u),
                  "nvfp4_moe_down: routing views too small");
     QW4N_REQUIRE(has(a.y, P * a.ew.d_model * 2u), "nvfp4_moe_down: y view too small");
-    const detail::Qw4Nvfp4ExpertParams p{a.rows,    a.top_k,        a.ew.d_model, a.ew.d_ff, a.ew.d_ff,
-                                         a.ew.n_experts, detail::nvfp4_v10_flags(), 0u};
+    const detail::Qw4Nvfp4ExpertParams p{a.rows, a.top_k, a.ew.d_model, a.ew.d_ff, a.ew.d_ff, a.ew.n_experts, 0u, 0u};
     if (vec16_enabled() && v16_weights(a.ew.w_down, a.ew.s_down_block)) {
         return detail::launch_nvfp4_moe_down_v16(
             s.raw_stream(), p, a.rows * a.top_k, a.h.dev_ptr<const uint16_t>(), a.ids.dev_ptr<const int32_t>(),

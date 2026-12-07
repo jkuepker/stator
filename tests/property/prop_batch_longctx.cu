@@ -1922,7 +1922,9 @@ bool write_synth_qwen4_bundle(const std::string& path, QuantKind dense_quant, ui
             R"("full_attention_interval":2,"layer_types":["linear_attention","full_attention"],)"
             R"("rope_parameters":{"partial_rotary_factor":0.25,"rope_theta":10000000.0,"mrope_section":[11,11,10]},)"
             R"("eos_token_id":250,"bos_token_id":1,"mtp_num_hidden_layers":)") +
-        (include_mtp ? "1" : "0") + R"(},"mtp":{"included":)" + (include_mtp ? "true" : "false") + R"(}})";
+        (include_mtp ? "1" : "0") +
+        R"(},"tokenizer":{"kind":"qwen4_tiktoken","vocab_size":256},"mtp":{"included":)" +
+        (include_mtp ? "true" : "false") + R"(}})";
 
     StatorHeader hdr{};
     std::memcpy(hdr.magic, kStatorMagic, sizeof(hdr.magic));
@@ -2021,7 +2023,9 @@ EngineWave run_engine_wave(Engine& e, const std::vector<std::vector<int32_t>>& p
 }
 
 bool waves_equal(const EngineWave& a, const EngineWave& b, const std::vector<uint32_t>& max_toks) {
-    if (!a.all_finished || !b.all_finished || a.toks.size() != b.toks.size()) return false;
+    if (!a.all_finished || !b.all_finished || a.toks.size() != max_toks.size() || a.toks.size() != b.toks.size()) {
+        return false;
+    }
     for (size_t i = 0; i < a.toks.size(); ++i) {
         if (a.frs[i] != FinishReason::Length || b.frs[i] != FinishReason::Length) return false;
         if (a.toks[i].size() != max_toks[i] || a.toks[i] != b.toks[i]) return false;
@@ -2209,7 +2213,8 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
                 auto shared_pref = make_prompt(256, rng);
                 auto p0          = shared_pref;
                 auto p1          = shared_pref;
-                auto s0          = make_prompt(67, rng);
+                // Keep s0 < 64 so floor64(256 + |s0|) == 256 and warming with p0 captures a leaf snapshot at 256.
+                auto s0          = make_prompt(23, rng);
                 auto s1          = make_prompt(140, rng);
                 p0.insert(p0.end(), s0.begin(), s0.end());
                 p1.insert(p1.end(), s1.begin(), s1.end());

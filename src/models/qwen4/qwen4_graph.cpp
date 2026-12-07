@@ -1585,9 +1585,9 @@ struct Qwen4Engine::Impl {
         Qwen4SlotState* st = a.st;
         const uint32_t needed_pages = (P_c + R_rows + pt - 1u) / pt;
         if (async_commit_inflight &&
-            (async_tail_inflight || a.kv->full_page_ids.size() < needed_pages || P_c <= a.m.cached_tokens)) {
-            // Sync before ensure_capacity mutates mapped full_page_table_gpu while an in-flight deferred tail row
-            // (or CoW page reallocation) could be reading it.
+            (a.kv->full_page_ids.size() < needed_pages || P_c <= a.m.cached_tokens)) {
+            // Sync before ensure_capacity mutates mapped full_page_table_gpu (allocation / CoW) while in-flight
+            // GPU kernels could be reading it; steady-state full-accept steps keep page tables unchanged.
             Q4_TRY(commit_wait());
         }
         Q4_TRY(mgr->ensure_capacity(*a.kv, P_c + R_rows));
@@ -2326,33 +2326,41 @@ struct Qwen4Engine::Impl {
                 else decoding_reqs.push_back(&a);
             }
 
-            // FCFS prefill chunk: advance the head prefilling request by one chunk so req #0 completes and captures
-            // its prefix-cache snapshot while active slots < 4, allowing subsequent burst requests to hit cache;
-            // meanwhile any already-decoding requests interleave one decode step on every loop iteration.
-            Active* prefill_target = nullptr;
-            uint32_t live_pre = 0;
+            // FCFS prefill chunk budget: advance head prefilling request(s) up to `pre_budget` tokens so req #0
+            // finishes & captures its prefix-cache snapshot while active slots < 4, and bursts of short prompts
+            // (< busy_chunk) pack cleanly without firing extra tiny intermediate decode_batch passes.
+            std::vector<Active*> live_pre;
+            live_pre.reserve(prefilling_reqs.size());
             for (Active* ap : prefilling_reqs) {
                 if (!ap->done && !ap->acquired && ap->req.cancel_flag &&
                     ap->req.cancel_flag->load(std::memory_order_relaxed)) {
                     finish(*ap, FinishReason::Cancelled, {});
                     continue;
                 }
-                if (!ap->done) {
-                    if (prefill_target == nullptr) prefill_target = ap;
-                    ++live_pre;
-                }
+                if (!ap->done) live_pre.push_back(ap);
             }
-            if (prefill_target != nullptr) {
-                uint32_t chunk_rows = R;
+            if (!live_pre.empty()) {
+                uint32_t pre_budget = R;
                 if (!decoding_reqs.empty()) {
                     const uint32_t busy_target =
                         (cfg.busy_chunk >= kResumeGranularity && cfg.busy_chunk < R) ? cfg.busy_chunk : 256u;
-                    chunk_rows = std::clamp<uint32_t>((busy_target / kResumeGranularity) * kResumeGranularity,
+                    pre_budget = std::clamp<uint32_t>((busy_target / kResumeGranularity) * kResumeGranularity,
                                                       kResumeGranularity, R);
-                } else if (live_pre >= 2u) {
-                    chunk_rows = std::clamp<uint32_t>(512u, kResumeGranularity, R);
+                } else if (live_pre.size() >= 2u) {
+                    pre_budget = std::clamp<uint32_t>(512u, kResumeGranularity, R);
                 }
-                prefill_step(*prefill_target, chunk_rows);
+                uint32_t pre_used = 0u;
+                for (Active* ap : live_pre) {
+                    if (ap->done || !ap->prefilling) continue;
+                    const uint32_t done0 = ap->prefill_done;
+                    prefill_step(*ap, pre_budget - pre_used);
+                    if (ap->done || !ap->prefilling) {
+                        pre_used += (ap->prompt_len > done0) ? (ap->prompt_len - done0) : 0u;
+                    } else {
+                        break; // consumed a full prefill chunk (or split at snapshot boundary)
+                    }
+                    if (pre_used >= pre_budget) break;
+                }
             }
 
             if (!decoding_reqs.empty()) {

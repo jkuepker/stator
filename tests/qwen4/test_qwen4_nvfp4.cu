@@ -1266,6 +1266,18 @@ void test_rows_exact() {
 // =================================================================================================================
 void test_moe_mma() {
     section("GPU: nvfp4_moe_mma vs nvfp4_moe_exact_chunked (rel_l2 <= 4e-3, max_abs <= 2e-2; routing bitwise)");
+    // Isolate W4A16 MMA contract from v0.10.0 default W4A8 MoE prefill (tested separately in test_qwen4_prefill_mma).
+    const char* prev_w4a8 = std::getenv("STATOR_NO_V10_MOE_W4A8");
+    const std::string prev_w4a8_str = prev_w4a8 != nullptr ? prev_w4a8 : "";
+    setenv("STATOR_NO_V10_MOE_W4A8", "1", 1);
+    struct EnvRestore {
+        bool had;
+        std::string val;
+        ~EnvRestore() {
+            if (had) setenv("STATOR_NO_V10_MOE_W4A8", val.c_str(), 1);
+            else unsetenv("STATOR_NO_V10_MOE_W4A8");
+        }
+    } env_restore{prev_w4a8 != nullptr, prev_w4a8_str};
     struct Cfg {
         uint32_t              E, topk, D, I, Is;
         Router                mode;

@@ -54,15 +54,6 @@
 //      D = 2048 / I = 512 / I_s = 512 with NVFP4 shared experts: R-row == 1-row BITWISE and fused shared expert ==
 //      unfused BITWISE; cold-cap CUDA Graph capture of every vec16 family (no attribute call, cap un-armed, BITWISE
 //      == uncaptured) and warm capture.
-//   P14 v0.10.0 vec16 roofline (RO = 2 / 4 output rows per lane group, R = 1 no-SMEM activations): flag semantics
-//      (STATOR_NO_V10_NVFP4_ROOFLINE / STATOR_NO_V10_R1_NOSMEM re-read on every call, ROOFLINE => R1 off, V09 => both
-//      off); for every configuration {auto, auto + no-R1, forced RO = 2, forced RO = 4, RO = 4 + no-R1} the outputs
-//      are BITWISE == STATOR_NO_V10_NVFP4_ROOFLINE=1 (v0.9.0 vec16) 1-row calls for R = 1..8 (+16): nvfp4_gemv_exact
-//      on odd / tiny N (n < RO, n % RO != 0) and large odd N (1537 / 1539 / 2051 / 4099: automatic RO = 2 / 4) across
-//      every lane geometry, unaligned x (4 x u32 loads), sentinel-checked tail columns + odd y-stride padding, and the
-//      selected RO / no-SMEM path asserted per launch; hc_fuse; nvfp4_swiglu_gemv_exact; nvfp4_gemv_multi_exact
-//      (mixed geometries, odd N); nvfp4_moe_exact (Qwen4 dims + partial-CTA tails: out / hc_x / h / y_experts / sh_*,
-//      G0 1-row no-SMEM == 8-row); cold / warm CUDA Graph capture of R = 1 no-SMEM and R = 2 / 4 RO > 1 launches.
 //
 // Seed / trials: SplitMix64; `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED, `--trials <u32>` / `--trials=<u32>` /
 // STATOR_PROP_TRIALS. Each property reseeds from (seed, property id), so a failure replays with the printed command.
@@ -1027,6 +1018,18 @@ void prop_fp64_oracle(uint32_t trials) {
 void prop_mma(uint32_t trials) {
     section("P3 nvfp4_moe_mma ~ nvfp4_moe_exact_chunked (bitwise routing + HcWrite)");
     begin_property(3);
+    // Isolate W4A16 MMA contract from v0.10.0 default W4A8 MoE prefill (tested separately in test_qwen4_prefill_mma).
+    const char*         prev_w4a8 = std::getenv("STATOR_NO_V10_MOE_W4A8");
+    const std::string   prev_w4a8_str = prev_w4a8 != nullptr ? prev_w4a8 : "";
+    setenv("STATOR_NO_V10_MOE_W4A8", "1", 1);
+    struct EnvRestoreP3 {
+        bool        had;
+        std::string val;
+        ~EnvRestoreP3() {
+            if (had) setenv("STATOR_NO_V10_MOE_W4A8", val.c_str(), 1);
+            else unsetenv("STATOR_NO_V10_MOE_W4A8");
+        }
+    } env_restore{prev_w4a8 != nullptr, prev_w4a8_str};
     static const uint32_t kE[] = {8, 16, 32, 64, 128, 256};
     for (uint32_t t = 0; t < trials; ++t) {
         const bool     skew = g_rng.below(4u) == 0u;
@@ -1429,9 +1432,11 @@ void prop_adaptive_bm(uint32_t trials) {
             continue;
         }
         Status     e;
+        if (c.bm >= 32u) setenv("STATOR_NO_V10_MOE_W4A8", "1", 1);
         const bool took =
             run_mma(layer_args(m, St, act.xb.view(), o_tc.view(), h_tc.view(), act.injb.view(), c.rows, hc, hf), ws,
                     &e);
+        if (c.bm >= 32u) unsetenv("STATOR_NO_V10_MOE_W4A8");
         if (!check(took && e.ok(), "%s: taken (%s)", nm.c_str(), e.message.c_str())) {
             continue;
         }
@@ -1745,9 +1750,11 @@ void prop_grouped_gemv_and_bm32(uint32_t trials) {
                 run_exact(layer_args(m, Sr, act.xb.view(), o_ref.view(), h_ref.view(), act.injb.view(), c.rows, hc, hf),
                           true);
             Status     e;
+            setenv("STATOR_NO_V10_MOE_W4A8", "1", 1);
             const bool took =
                 run_mma(layer_args(m, St, act.xb.view(), o_tc.view(), h_tc.view(), act.injb.view(), c.rows, hc, hf),
                         ws, &e);
+            unsetenv("STATOR_NO_V10_MOE_W4A8");
             if (!check(es.ok() && took && e.ok(), "%s: taken (%s)", nm.c_str(), e.message.c_str())) {
                 continue;
             }
@@ -2194,8 +2201,10 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
             return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), gl_fast);
         });
         unsetenv(nv::kHwFp4MmaEnableEnv);
+        setenv("STATOR_NO_V10_MOE_W4A8", "1", 1);
         const Status s_bf16 =
             run_frame([&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), make_gl(h_bf16, y_bf16)); });
+        unsetenv("STATOR_NO_V10_MOE_W4A8");
 
         const std::string nm = fmt("P10b[%u] rows=%u E=%u k=%u D=%u I=%u", ri, R, E, topk, D, I);
         if (!check(s_fp4.ok() && s_fast.ok() && s_bf16.ok(), "%s: launch (fp4=%s fast=%s bf16=%s)", nm.c_str(),
@@ -2327,8 +2336,10 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
             const Status s_fp4 = run_frame(
                 [&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), make_gl(h_fp4, y_fp4, preserve_h)); });
             unsetenv(nv::kHwFp4MmaEnableEnv);
+            setenv("STATOR_NO_V10_MOE_W4A8", "1", 1);
             const Status s_bf16 = run_frame(
                 [&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), make_gl(h_bf16, y_bf16, true)); });
+            unsetenv("STATOR_NO_V10_MOE_W4A8");
 
             if (!check(s_fp4.ok() && s_bf16.ok(), "%s: launch (fp4=%s bf16=%s)", nm.c_str(), s_fp4.message.c_str(),
                        s_bf16.message.c_str())) {
@@ -4345,626 +4356,6 @@ void prop_vec16(uint32_t trials) {
     p13_capture();
 }
 
-// =================================================================================================================
-// P14: v0.10.0 vec16 roofline (RO output rows per lane group + R = 1 no-SMEM): 0-bit parity vs
-// STATOR_NO_V10_NVFP4_ROOFLINE=1 (the v0.9.0 vec16 launches) for every configuration
-// =================================================================================================================
-constexpr uint8_t kP14Sent = 0xEEu; // output sentinel: tail columns / stride padding must keep it
-
-// One v0.10.0 configuration: forced RO (0 = automatic nvfp4_v16_pick_ro), STATOR_NO_V10_R1_NOSMEM, master rollback.
-struct P14Cfg {
-    const char* name;
-    uint32_t    force_ro;
-    bool        no_r1;
-    bool        rollback;
-};
-const P14Cfg kP14Cfgs[] = {{"auto", 0u, false, false},
-                           {"auto noR1", 0u, true, false},
-                           {"RO=2", 2u, false, false},
-                           {"RO=4", 4u, false, false},
-                           {"RO=4 noR1", 4u, true, false}};
-const P14Cfg kP14Rollback = {"rollback", 0u, false, true};
-
-// Applies a configuration (env flags + test RO override) for its lifetime; restores the defaults (both v0.10.0 flags
-// unset, automatic RO) on destruction, so every later property runs the production selection.
-struct P14Scope {
-    explicit P14Scope(const P14Cfg& c) {
-        if (c.rollback) {
-            setenv(nv::kV10RooflineDisableEnv, "1", 1);
-        } else {
-            unsetenv(nv::kV10RooflineDisableEnv);
-        }
-        if (c.no_r1) {
-            setenv(nv::kV10R1NoSmemDisableEnv, "1", 1);
-        } else {
-            unsetenv(nv::kV10R1NoSmemDisableEnv);
-        }
-        nv::detail::set_v16_ro_override_for_test(c.force_ro);
-    }
-    ~P14Scope() {
-        unsetenv(nv::kV10RooflineDisableEnv);
-        unsetenv(nv::kV10R1NoSmemDisableEnv);
-        nv::detail::set_v16_ro_override_for_test(0u);
-    }
-    P14Scope(const P14Scope&)            = delete;
-    P14Scope& operator=(const P14Scope&) = delete;
-};
-
-// RO the launcher must pick for `nr` activation rows (MoE: MAX_R), `nm` matrices per output row, partitions `ns`.
-uint32_t p14_expect_ro(const P14Cfg& c, uint32_t nr, uint32_t nm, const std::vector<uint32_t>& ns, uint32_t k,
-                       uint32_t grid_y) {
-    if (c.rollback) {
-        return 1u;
-    }
-    const uint32_t ro_max = nv::detail::nvfp4_v16_ro_max(nr, nm);
-    if (c.force_ro != 0u) {
-        uint32_t ro = 1u;
-        while (ro * 2u <= c.force_ro && ro * 2u <= ro_max) {
-            ro *= 2u;
-        }
-        return ro;
-    }
-    return nv::detail::nvfp4_v16_pick_ro(ns.data(), uint32_t(ns.size()), k, grid_y, ro_max);
-}
-
-// The most recent vec16 launch used RO `ro` and the no-SMEM path iff one activation row and not disabled.
-bool p14_launch_ok(const P14Cfg& c, uint32_t act_rows, uint32_t ro) {
-    const nv::detail::V16LaunchInfo li = nv::detail::v16_last_launch_for_test();
-    const bool                      ns = !c.rollback && !c.no_r1 && act_rows == 1u;
-    return li.ro == ro && li.nosmem == (ns ? 1u : 0u) && (!ns || li.dyn_smem == 0u);
-}
-
-// Whole payload of y == sentinel except rows r < R (stride ys) == ref rows (stride n); canaries intact.
-bool p14_image_ok(const Buf& y, uint32_t R, uint32_t n, uint32_t ys, const uint16_t* ref) {
-    std::vector<uint8_t> exp(size_t(y.bytes), kP14Sent);
-    for (uint32_t r = 0; r < R; ++r) {
-        std::memcpy(exp.data() + size_t(r) * ys * 2u, ref + size_t(r) * n, size_t(n) * 2u);
-    }
-    return same_host(exp.data(), y.as<uint8_t>(), exp.size()) && guards_ok(y);
-}
-
-Buf p14_out(uint32_t R, uint32_t n, uint32_t ys) {
-    Buf b = make_buf((uint64_t(R - 1u) * ys + n) * 2u + 6u); // + trailing slack past the last row
-    fill(b, kP14Sent);
-    return b;
-}
-
-// (a) nvfp4_gemv_exact: R = 1..8, 16 under every configuration == STATOR_NO_V10_NVFP4_ROOFLINE=1 1-row calls BITWISE,
-// with odd y stride (n + 3) and sentinel-checked tail columns / padding; the selected RO / no-SMEM path is asserted.
-void p14_gemv_case(uint32_t n, uint32_t k, uint32_t xpad, uint32_t off) {
-    const NvMat m  = make_nvmat(n, k, 0u, 0u);
-    const XAct  x  = make_xact(k, k + xpad, off);
-    const uint32_t ys = n + 3u;
-    std::vector<uint16_t> ref(size_t(kP13Rows) * n);
-    bool                  ok_ref = true;
-    {
-        P14Scope sc(kP14Rollback);
-        for (uint32_t r = 0; r < kP13Rows; ++r) {
-            Buf y1 = p14_out(1u, n, n);
-            ok_ref = ok_ref && p13_run_gemv(p13_gemv(m, x.rows(r, 1u), y1.view(), 1u, n, k, 0u)).ok() &&
-                     p14_launch_ok(kP14Rollback, 1u, 1u) && guards_ok(y1);
-            std::memcpy(ref.data() + size_t(r) * n, y1.as<uint16_t>(), size_t(n) * 2u);
-        }
-    }
-    check(ok_ref, "P14a n=%u k=%u: rollback 1-row references (RO=1, staged)", n, k);
-    static const uint32_t kRs[] = {1, 2, 3, 4, 5, 6, 7, 8, 16};
-    for (const P14Cfg& c : kP14Cfgs) {
-        P14Scope    sc(c);
-        bool        eq = true, geo = true;
-        uint32_t    bad = 0;
-        std::string ros;
-        for (uint32_t R : kRs) {
-            Buf               y = p14_out(R, n, ys);
-            nv::Nvfp4GemvArgs a = p13_gemv(m, x.rows(0u, R), y.view(), R, n, k, x.xs);
-            a.y_stride          = ys;
-            const Status   st   = p13_run_gemv(a);
-            const uint32_t ero  = p14_expect_ro(c, R, 1u, {n}, k, 1u);
-            const bool     g    = p14_launch_ok(c, R, ero);
-            const bool     e    = st.ok() && p14_image_ok(y, R, n, ys, ref.data());
-            ros += fmt("%u", ero);
-            eq  = eq && e;
-            geo = geo && g;
-            if ((!e || !g) && bad == 0u) {
-                bad = R;
-            }
-        }
-        check(eq && geo,
-              "P14a n=%u k=%u L=%u xs=%u x+%uB [%s] RO(R=1..8,16)=%s: BITWISE == rollback 1-row, tail/pad intact=%d, "
-              "RO/no-SMEM=%d (bad R=%u)",
-              n, k, nv::detail::nvfp4_v16_lanes(n, k), x.xs, off, c.name, ros.c_str(), int(eq), int(geo), bad);
-    }
-}
-
-// (a') out_f32 (FP32 y epilogue of the RO loop): R = 1..8 under every configuration == rollback 1-row FP32 calls
-// BITWISE, odd y stride (n + 1), sentinel-checked tails / padding, RO / no-SMEM asserted.
-void p14_f32_case(uint32_t n, uint32_t k) {
-    const NvMat    m   = make_nvmat(n, k, 0u, 0u);
-    const XAct     x   = make_xact(k, k + 2u, 4u);
-    const uint32_t ys  = n + 1u;
-    const auto     out = [](uint32_t R, uint32_t nn, uint32_t s) {
-        Buf b = make_buf((uint64_t(R - 1u) * s + nn) * 4u + 4u);
-        fill(b, kP14Sent);
-        return b;
-    };
-    std::vector<float> ref(size_t(QW4_MAX_ROWS) * n);
-    bool               ok_ref = true;
-    {
-        P14Scope sc(kP14Rollback);
-        for (uint32_t r = 0; r < QW4_MAX_ROWS; ++r) {
-            Buf               y1 = out(1u, n, n);
-            nv::Nvfp4GemvArgs a  = p13_gemv(m, x.rows(r, 1u), y1.view(), 1u, n, k, 0u);
-            a.out_f32            = true;
-            ok_ref = ok_ref && p13_run_gemv(a).ok() && p14_launch_ok(kP14Rollback, 1u, 1u) && guards_ok(y1);
-            std::memcpy(ref.data() + size_t(r) * n, y1.as<float>(), size_t(n) * 4u);
-        }
-    }
-    check(ok_ref, "P14a' out_f32 n=%u k=%u: rollback 1-row references", n, k);
-    for (const P14Cfg& c : kP14Cfgs) {
-        P14Scope sc(c);
-        bool     eq = true, geo = true;
-        uint32_t bad = 0;
-        for (uint32_t R = 1; R <= QW4_MAX_ROWS; ++R) {
-            Buf               y = out(R, n, ys);
-            nv::Nvfp4GemvArgs a = p13_gemv(m, x.rows(0u, R), y.view(), R, n, k, x.xs);
-            a.y_stride          = ys;
-            a.out_f32           = true;
-            const Status st     = p13_run_gemv(a);
-            const bool   g      = p14_launch_ok(c, R, p14_expect_ro(c, R, 1u, {n}, k, 1u));
-            std::vector<uint8_t> exp(size_t(y.bytes), kP14Sent);
-            for (uint32_t r = 0; r < R; ++r) {
-                std::memcpy(exp.data() + size_t(r) * ys * 4u, ref.data() + size_t(r) * n, size_t(n) * 4u);
-            }
-            const bool e = st.ok() && same_host(exp.data(), y.as<uint8_t>(), exp.size()) && guards_ok(y);
-            eq           = eq && e;
-            geo          = geo && g;
-            if ((!e || !g) && bad == 0u) {
-                bad = R;
-            }
-        }
-        check(eq && geo,
-              "P14a' out_f32 n=%u k=%u L=%u [%s]: R=1..8 BITWISE == rollback 1-row, tail/pad intact=%d, RO/no-SMEM=%d "
-              "(bad R=%u)",
-              n, k, nv::detail::nvfp4_v16_lanes(n, k), c.name, int(eq), int(geo), bad);
-    }
-}
-
-// (b) hc_fuse (y + HcWrite) under every configuration == the rollback call BITWISE (y, hc_x incl. stride padding).
-void p14_hc_case(uint32_t R, uint32_t n, uint32_t k, uint32_t hc_count) {
-    const NvMat    m  = make_nvmat(n, k, 0u, 0u);
-    const XAct     x  = make_xact(k, k + 2u, 4u);
-    const uint32_t ys = n + 1u, hs = hc_count * n + 2u, is = hc_count + 1u;
-    const std::vector<uint16_t> hc0 = rand_bf16(size_t(uint64_t(R - 1u) * hs + uint64_t(hc_count) * n), -2.0f, 2.0f);
-    const Buf                   inj = upload(rand_bf16(size_t(uint64_t(R - 1u) * is + hc_count), 0.0f, 2.0f));
-    const auto run = [&](const P14Cfg& c, Buf& y, Buf& hx) {
-        P14Scope          sc(c);
-        nv::Nvfp4GemvArgs a = p13_gemv(m, x.rows(0u, R), y.view(), R, n, k, x.xs);
-        a.y_stride          = ys;
-        a.hc_fuse           = true;
-        a.hc_x              = hx.view();
-        a.hc_inj            = inj.view();
-        a.hc_count          = hc_count;
-        a.hc_row_stride     = hs;
-        a.inj_stride        = is;
-        const bool ok       = p13_run_gemv(a).ok();
-        return ok && p14_launch_ok(c, R, p14_expect_ro(c, R, 1u, {n}, k, 1u));
-    };
-    Buf        y0 = p14_out(R, n, ys), h0 = upload(hc0);
-    const bool r0 = run(kP14Rollback, y0, h0);
-    bool       eq = r0;
-    for (const P14Cfg& c : kP14Cfgs) {
-        Buf        y = p14_out(R, n, ys), h = upload(hc0);
-        const bool ok = run(c, y, h) && same(y, y0, y.bytes) && same(h, h0, h.bytes) && guards_ok(y) && guards_ok(h);
-        eq            = eq && ok;
-        if (!ok) {
-            std::printf("    P14b mismatch [%s]\n", c.name);
-        }
-    }
-    check(eq && guards_ok(y0) && guards_ok(h0),
-          "P14b hc_fuse R=%u n=%u k=%u hc=%u ys=%u hs=%u is=%u: every config BITWISE == rollback (y + hc_x + pad)", R,
-          n, k, hc_count, ys, hs, is);
-}
-
-// (c) nvfp4_swiglu_gemv_exact (qw4_nvfp4_swiglu_v16): R = 1..8 g / u / h == rollback fused 1-row calls BITWISE.
-void p14_swiglu_case(uint32_t n, uint32_t k, uint32_t xpad, uint32_t off) {
-    const NvMat    g = make_nvmat(n, k, 0u, 0u), u = make_nvmat(n, k, 0u, 0u);
-    const XAct     x  = make_xact(k, k + xpad, off);
-    const uint32_t ys = n + 1u;
-    const auto     sw = [&](uint32_t r0, uint32_t R, uint32_t s, const Buf& bg, const Buf& bu, const Buf& bh) {
-        nv::Nvfp4SwigluGemvArgs a{};
-        a.x                 = x.rows(r0, R);
-        a.w_gate            = g.w;
-        a.s_gate_block      = g.sb;
-        a.s_gate_tensor     = g.st;
-        a.gate_tensor_scale = g.ts;
-        a.w_up              = u.w;
-        a.s_up_block        = u.sb;
-        a.s_up_tensor       = u.st;
-        a.up_tensor_scale   = u.ts;
-        a.g                 = bg.view();
-        a.u                 = bu.view();
-        a.h                 = bh.view();
-        a.rows              = R;
-        a.n                 = n;
-        a.k                 = k;
-        a.x_stride          = R > 1u ? x.xs : 0u;
-        a.g_stride          = s;
-        a.u_stride          = s;
-        a.h_stride          = s;
-        return run_frame([&](CudaStream& cs) { return nv::nvfp4_swiglu_gemv_exact(cs, a); });
-    };
-    std::vector<uint16_t> rg(size_t(QW4_MAX_ROWS) * n), ru(rg.size()), rh(rg.size());
-    bool                  ok_ref = true;
-    {
-        P14Scope sc(kP14Rollback);
-        for (uint32_t r = 0; r < QW4_MAX_ROWS; ++r) {
-            Buf bg = p14_out(1u, n, n), bu = p14_out(1u, n, n), bh = p14_out(1u, n, n);
-            ok_ref = ok_ref && sw(r, 1u, n, bg, bu, bh).ok() && p14_launch_ok(kP14Rollback, 1u, 1u);
-            std::memcpy(rg.data() + size_t(r) * n, bg.as<uint16_t>(), size_t(n) * 2u);
-            std::memcpy(ru.data() + size_t(r) * n, bu.as<uint16_t>(), size_t(n) * 2u);
-            std::memcpy(rh.data() + size_t(r) * n, bh.as<uint16_t>(), size_t(n) * 2u);
-        }
-    }
-    check(ok_ref, "P14c swiglu n=%u k=%u: rollback 1-row references", n, k);
-    for (const P14Cfg& c : kP14Cfgs) {
-        P14Scope    sc(c);
-        bool        eq = true, geo = true;
-        uint32_t    bad = 0;
-        std::string ros;
-        for (uint32_t R = 1; R <= QW4_MAX_ROWS; ++R) {
-            Buf            bg = p14_out(R, n, ys), bu = p14_out(R, n, ys), bh = p14_out(R, n, ys);
-            const Status   st  = sw(0u, R, ys, bg, bu, bh);
-            const uint32_t ero = p14_expect_ro(c, R, 2u, {n}, k, 1u);
-            const bool     gg  = p14_launch_ok(c, R, ero);
-            const bool     e   = st.ok() && p14_image_ok(bg, R, n, ys, rg.data()) &&
-                           p14_image_ok(bu, R, n, ys, ru.data()) && p14_image_ok(bh, R, n, ys, rh.data());
-            ros += fmt("%u", ero);
-            eq  = eq && e;
-            geo = geo && gg;
-            if ((!e || !gg) && bad == 0u) {
-                bad = R;
-            }
-        }
-        check(eq && geo,
-              "P14c swiglu n=%u k=%u L=%u x+%uB [%s] RO(R=1..8)=%s: g/u/h BITWISE == rollback 1-row, tail/pad "
-              "intact=%d, RO/no-SMEM=%d (bad R=%u)",
-              n, k, nv::detail::nvfp4_v16_lanes(n, k), off, c.name, ros.c_str(), int(eq), int(geo), bad);
-    }
-}
-
-// (d) nvfp4_gemv_multi_exact: R = 1..8 every projection == rollback 1-row nvfp4_gemv_exact BITWISE (odd y strides).
-void p14_multi_case(uint32_t k, const std::vector<uint32_t>& ns, uint32_t xpad, uint32_t off) {
-    std::vector<NvMat>    mats;
-    std::vector<uint32_t> ys;
-    std::string           geo_s;
-    for (size_t i = 0; i < ns.size(); ++i) {
-        mats.push_back(make_nvmat(ns[i], k, 0u, 0u));
-        ys.push_back(ns[i] + 1u + uint32_t(i));
-        geo_s += fmt("%u(L%u) ", ns[i], nv::detail::nvfp4_v16_lanes(ns[i], k));
-    }
-    const XAct                         x = make_xact(k, k + xpad, off);
-    std::vector<std::vector<uint16_t>> ref(ns.size());
-    bool                               ok_ref = true;
-    {
-        P14Scope sc(kP14Rollback);
-        for (size_t i = 0; i < ns.size(); ++i) {
-            ref[i].resize(size_t(QW4_MAX_ROWS) * ns[i]);
-            for (uint32_t r = 0; r < QW4_MAX_ROWS; ++r) {
-                Buf y1 = p14_out(1u, ns[i], ns[i]);
-                ok_ref = ok_ref && p13_run_gemv(p13_gemv(mats[i], x.rows(r, 1u), y1.view(), 1u, ns[i], k, 0u)).ok();
-                std::memcpy(ref[i].data() + size_t(r) * ns[i], y1.as<uint16_t>(), size_t(ns[i]) * 2u);
-            }
-        }
-    }
-    check(ok_ref, "P14d multi k=%u [%s]: rollback 1-row references", k, geo_s.c_str());
-    for (const P14Cfg& c : kP14Cfgs) {
-        P14Scope    sc(c);
-        bool        eq = true, geo = true;
-        uint32_t    bad = 0;
-        std::string ros;
-        for (uint32_t R = 1; R <= QW4_MAX_ROWS; ++R) {
-            nv::Nvfp4MultiGemvArgs a{};
-            a.x        = x.rows(0u, R);
-            a.rows     = R;
-            a.k        = k;
-            a.x_stride = x.xs;
-            std::vector<Buf> yb;
-            for (size_t i = 0; i < ns.size(); ++i) {
-                yb.push_back(p14_out(R, ns[i], ys[i]));
-                a.add(mats[i].w, mats[i].sb, mats[i].st, yb[i].view(), ns[i], ys[i], mats[i].ts);
-            }
-            const Status   st  = run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_multi_exact(s, a); });
-            const uint32_t ero = p14_expect_ro(c, R, 1u, ns, k, 1u);
-            const bool     g   = p14_launch_ok(c, R, ero);
-            bool           e   = st.ok();
-            for (size_t i = 0; i < ns.size() && e; ++i) {
-                e = p14_image_ok(yb[i], R, ns[i], ys[i], ref[i].data());
-            }
-            ros += fmt("%u", ero);
-            eq  = eq && e;
-            geo = geo && g;
-            if ((!e || !g) && bad == 0u) {
-                bad = R;
-            }
-        }
-        check(eq && geo,
-              "P14d multi k=%u [%s] [%s] RO(R=1..8)=%s: BITWISE == rollback 1-row gemv, tail/pad intact=%d, "
-              "RO/no-SMEM=%d (bad R=%u)",
-              k, geo_s.c_str(), c.name, ros.c_str(), int(eq), int(geo), bad);
-    }
-}
-
-// (e) nvfp4_moe_exact (fused NVFP4 shared expert + moe_gate_up_v16 + moe_down_v16): R = 1..8 every configuration ==
-// rollback BITWISE (out, hc_x, h, y_experts, sh_g / sh_u / sh_h); G0: default 1-row (no-SMEM) == default 8-row.
-void p14_moe_case(uint32_t E, uint32_t topk, uint32_t D, uint32_t I, uint32_t Is) {
-    const QMoe m  = make_qmoe(E, topk, D, I, Is, Router::Normal);
-    const ShQ  sg = make_shq(QuantKind::NVFP4_G16, Is, D, 2.0f / std::sqrt(float(D)));
-    const ShQ  su = make_shq(QuantKind::NVFP4_G16, Is, D, 2.0f / std::sqrt(float(D)));
-    const ShQ  sd = make_shq(QuantKind::NVFP4_G16, D, Is, 2.0f / std::sqrt(float(Is)));
-    const Act  act = make_act(QW4_MAX_ROWS, D);
-    struct Run {
-        Scr  S;
-        Buf  out, hcx;
-        bool ok = false;
-    };
-    // nvfp4_moe_exact on rows [r0, r0 + R) under configuration c.
-    const auto run = [&](const P14Cfg& c, uint32_t r0, uint32_t R) {
-        P14Scope sc(c);
-        Run      o;
-        o.S   = make_scr(m, R);
-        o.out = make_buf(uint64_t(R) * D * 2u);
-        o.hcx = upload(std::vector<uint16_t>(act.hc0.begin() + std::ptrdiff_t(size_t(r0) * kHc * D),
-                                             act.hc0.begin() + std::ptrdiff_t(size_t(r0 + R) * kHc * D)));
-        nv::Nvfp4MoeLayerArgs a =
-            layer_args(m, o.S, act.xb.at(uint64_t(r0) * D * 2u, uint64_t(R) * D * 2u), o.out.view(), o.hcx.view(),
-                       act.injb.at(uint64_t(r0) * kHc * 2u, uint64_t(R) * kHc * 2u), R, true, false);
-        a.w_sh_gate     = sg.w;
-        a.w_sh_up       = su.w;
-        a.w_sh_down     = sd.w;
-        a.sh_gate_quant = sg.q;
-        a.sh_up_quant   = su.q;
-        a.sh_down_quant = sd.q;
-        a.sh_gate_aux1  = sg.aux1;
-        a.sh_gate_aux2  = sg.aux2;
-        a.sh_up_aux1    = su.aux1;
-        a.sh_up_aux2    = su.aux2;
-        a.sh_down_aux1  = sd.aux1;
-        a.sh_down_aux2  = sd.aux2;
-        o.ok            = run_exact(a, false).ok();
-        // The last vec16 launch of the layer is moe_down_v16 (n = D, k = I, grid_y = R * top_k, MAX_R).
-        const uint32_t max_r = R <= 4u ? R : QW4_MAX_ROWS;
-        o.ok = o.ok && p14_launch_ok(c, max_r, p14_expect_ro(c, max_r, 1u, {D}, I, R * topk));
-        // gate_up launch evidence: re-run moe_gate_up_v16 alone on the layer's routing (n = I, k = D, 2 matrices)
-        // and require its RO / no-SMEM selection plus h BITWISE == the layer's h.
-        if (o.ok) {
-            Buf                    h2 = make_buf(o.S.h.bytes);
-            nv::Nvfp4MoeGateUpArgs gu{};
-            gu.x           = a.x;
-            gu.ids         = o.S.ids.view();
-            gu.union_ids   = o.S.uids.view();
-            gu.union_count = o.S.ucnt.view();
-            gu.h           = h2.view();
-            gu.ew          = m.ew;
-            gu.rows        = R;
-            gu.top_k       = topk;
-            const Status gs = run_frame([&](CudaStream& s) { return nv::nvfp4_moe_gate_up_exact(s, gu); });
-            o.ok = gs.ok() && p14_launch_ok(c, max_r, p14_expect_ro(c, max_r, 2u, {I}, D, R * topk)) &&
-                   same(h2, o.S.h, h2.bytes) && guards_ok(h2);
-            if (!o.ok) {
-                std::printf("    P14e gate_up evidence mismatch [%s] R=%u (%s)\n", c.name, R, gs.message.c_str());
-            }
-        }
-        o.ok = o.ok && guards_ok(o.out) && guards_ok(o.hcx) && scr_guards_ok(o.S);
-        return o;
-    };
-    const auto same_run = [&](const Run& a, const Run& b) {
-        return a.ok && b.ok && same(a.out, b.out, a.out.bytes) && same(a.hcx, b.hcx, a.hcx.bytes) &&
-               same(a.S.h, b.S.h, a.S.h.bytes) && same(a.S.ye, b.S.ye, a.S.ye.bytes) &&
-               same(a.S.shg, b.S.shg, a.S.shg.bytes) && same(a.S.shu, b.S.shu, a.S.shu.bytes) &&
-               same(a.S.shh, b.S.shh, a.S.shh.bytes);
-    };
-    for (uint32_t R = 1; R <= QW4_MAX_ROWS; ++R) {
-        const Run   ref = run(kP14Rollback, 0u, R);
-        bool        eq  = ref.ok;
-        std::string bad;
-        for (const P14Cfg& c : kP14Cfgs) {
-            if (!same_run(run(c, 0u, R), ref)) {
-                eq = false;
-                bad += std::string(c.name) + " ";
-            }
-        }
-        check(eq, "P14e MoE E=%u k=%u D=%u I=%u Is=%u R=%u: every config BITWISE == rollback (out/hc_x/h/y_e/sh_*) %s",
-              E, topk, D, I, Is, R, bad.c_str());
-    }
-    // G0 under the default configuration: 1-row (no-SMEM, RO auto) == rows of the 8-row (staged) run.
-    const Run full = run(kP14Cfgs[0], 0u, QW4_MAX_ROWS);
-    bool      g0   = full.ok;
-    for (uint32_t r = 0; r < QW4_MAX_ROWS && g0; ++r) {
-        const Run one = run(kP14Cfgs[0], r, 1u);
-        g0 = one.ok && same_host(one.out.as<uint8_t>(), full.out.as<uint8_t>() + size_t(r) * D * 2u, size_t(D) * 2u) &&
-             same_host(one.hcx.as<uint8_t>(), full.hcx.as<uint8_t>() + size_t(r) * kHc * D * 2u,
-                       size_t(kHc) * D * 2u) &&
-             same_host(one.S.shh.as<uint8_t>(), full.S.shh.as<uint8_t>() + size_t(r) * Is * 2u, size_t(Is) * 2u);
-    }
-    check(g0, "P14e MoE E=%u k=%u D=%u I=%u Is=%u: G0 default 1-row (no-SMEM) == 8-row BITWISE (out/hc_x/sh_h)", E,
-          topk, D, I, Is);
-}
-
-// (f) CUDA Graph capture (cold cap, then warm) of R = 1 no-SMEM and R = 2 / 4 staged launches (automatic RO: gemv
-// 1539 -> 4 / 2 / 2, gemv 512 -> 2, fused SwiGLU 512 -> 2 / 2 / 1 (R = 4 register cap), QKV multi -> 4 / 2 / 2):
-// BITWISE == uncaptured == rollback.
-void p14_capture() {
-    const uint32_t k = 2048;
-    const NvMat    a1539 = make_nvmat(1539, k, 0u, 0u), a512 = make_nvmat(512, k, 0u, 0u);
-    const NvMat    sg = make_nvmat(512, k, 0u, 0u), su = make_nvmat(512, k, 0u, 0u);
-    const NvMat    q = make_nvmat(4096, k, 0u, 0u), kk = make_nvmat(512, k, 0u, 0u), vv = make_nvmat(512, k, 0u, 0u);
-    const XAct     x = make_xact(k, k + 2u, 4u);
-    struct Outs {
-        Buf y1539, y512, g, u, h, q, k, v;
-    };
-    const auto make_outs = [&](uint32_t R) {
-        Outs o;
-        o.y1539 = make_buf(uint64_t(R) * 1539u * 2u);
-        o.y512  = make_buf(uint64_t(R) * 512u * 2u);
-        o.g     = make_buf(uint64_t(R) * 512u * 2u);
-        o.u     = make_buf(uint64_t(R) * 512u * 2u);
-        o.h     = make_buf(uint64_t(R) * 512u * 2u);
-        o.q     = make_buf(uint64_t(R) * 4096u * 2u);
-        o.k     = make_buf(uint64_t(R) * 512u * 2u);
-        o.v     = make_buf(uint64_t(R) * 512u * 2u);
-        return o;
-    };
-    const auto enc = [&](const Outs& o, uint32_t R) {
-        return [&, po = &o, R](CudaStream& s) {
-            Status e = nv::nvfp4_gemv_exact(s, p13_gemv(a1539, x.rows(0u, R), po->y1539.view(), R, 1539u, k, x.xs));
-            if (e.ok()) {
-                e = nv::nvfp4_gemv_exact(s, p13_gemv(a512, x.rows(0u, R), po->y512.view(), R, 512u, k, x.xs));
-            }
-            if (e.ok()) {
-                nv::Nvfp4SwigluGemvArgs a{};
-                a.x             = x.rows(0u, R);
-                a.w_gate        = sg.w;
-                a.s_gate_block  = sg.sb;
-                a.s_gate_tensor = sg.st;
-                a.w_up          = su.w;
-                a.s_up_block    = su.sb;
-                a.s_up_tensor   = su.st;
-                a.g             = po->g.view();
-                a.u             = po->u.view();
-                a.h             = po->h.view();
-                a.rows          = R;
-                a.n             = 512u;
-                a.k             = k;
-                a.x_stride      = x.xs;
-                e               = nv::nvfp4_swiglu_gemv_exact(s, a);
-            }
-            if (e.ok()) {
-                nv::Nvfp4MultiGemvArgs a{};
-                a.x        = x.rows(0u, R);
-                a.rows     = R;
-                a.k        = k;
-                a.x_stride = x.xs;
-                a.add(q.w, q.sb, q.st, po->q.view(), 4096u, 0u, q.ts);
-                a.add(kk.w, kk.sb, kk.st, po->k.view(), 512u, 0u, kk.ts);
-                a.add(vv.w, vv.sb, vv.st, po->v.view(), 512u, 0u, vv.ts);
-                e = nv::nvfp4_gemv_multi_exact(s, a);
-            }
-            return e;
-        };
-    };
-    const auto all_same = [](const Outs& a, const Outs& b) {
-        return same(a.y1539, b.y1539, a.y1539.bytes) && same(a.y512, b.y512, a.y512.bytes) &&
-               same(a.g, b.g, a.g.bytes) && same(a.u, b.u, a.u.bytes) && same(a.h, b.h, a.h.bytes) &&
-               same(a.q, b.q, a.q.bytes) && same(a.k, b.k, a.k.bytes) && same(a.v, b.v, a.v.bytes);
-    };
-    const auto guards = [](const Outs& a) {
-        return guards_ok(a.y1539) && guards_ok(a.y512) && guards_ok(a.g) && guards_ok(a.u) && guards_ok(a.h) &&
-               guards_ok(a.q) && guards_ok(a.k) && guards_ok(a.v);
-    };
-    for (uint32_t R : {1u, 2u, 4u}) {
-        Outs rb = make_outs(R), cold = make_outs(R), unc = make_outs(R), warm = make_outs(R);
-        Status      rs;
-        {
-            P14Scope sc(kP14Rollback);
-            rs = run_frame(enc(rb, R));
-        }
-        nv::detail::reset_gemv16_smem_cache_for_test();
-        Status      cs, ws;
-        cudaError_t cce = cudaSuccess, wce = cudaSuccess;
-        const bool  cok        = graph_run(enc(cold, R), &cs, &cce);
-        uint32_t    cap        = 0u;
-        const bool  armed_cold = nv::detail::gemv16_smem_cap_cached(&cap);
-        const Status us        = run_frame(enc(unc, R));
-        const bool   armed     = nv::detail::gemv16_smem_cap_cached(&cap);
-        const bool   wok       = graph_run(enc(warm, R), &ws, &wce);
-        check(rs.ok() && cok && !armed_cold && us.ok() && armed && wok && all_same(cold, rb) && all_same(unc, rb) &&
-                  all_same(warm, rb) && guards(rb) && guards(cold) && guards(unc) && guards(warm),
-              "P14f R=%u capture (gemv 1539 / 512, swiglu 512, QKV multi): cold OK=%d (%s, cap un-armed=%d), warm OK=%d "
-              "(%s), cold/uncaptured/warm BITWISE == rollback=%d/%d/%d",
-              R, int(cok), cudaGetErrorName(cce), int(!armed_cold), int(wok), cudaGetErrorName(wce),
-              int(all_same(cold, rb)), int(all_same(unc, rb)), int(all_same(warm, rb)));
-    }
-}
-
-void prop_roofline(uint32_t trials) {
-    section("P14 v0.10.0 vec16 roofline (RO rows / lane group + R = 1 no-SMEM): BITWISE == STATOR_NO_V10 rollback");
-    begin_property(14);
-    // (0) Flags: re-read on every call; ROOFLINE implies no R1 no-SMEM; V09 implies both off.
-    {
-        unsetenv(nv::kV10RooflineDisableEnv);
-        unsetenv(nv::kV10R1NoSmemDisableEnv);
-        p13_rollback(false);
-        const uint32_t both = nv::detail::kNvfp4V10Roofline | nv::detail::kNvfp4V10R1NoSmem;
-        const bool e0 = nv::nvfp4_roofline_enabled() && nv::r1_nosmem_enabled() && nv::detail::nvfp4_v10_flags() == both;
-        setenv(nv::kV10RooflineDisableEnv, "1", 1);
-        const bool d1 = !nv::nvfp4_roofline_enabled() && !nv::r1_nosmem_enabled() && nv::detail::nvfp4_v10_flags() == 0u;
-        setenv(nv::kV10RooflineDisableEnv, "On", 1);
-        const bool d2 = !nv::nvfp4_roofline_enabled() && !nv::r1_nosmem_enabled();
-        setenv(nv::kV10RooflineDisableEnv, "0", 1);
-        const bool e1 = nv::nvfp4_roofline_enabled() && nv::r1_nosmem_enabled();
-        unsetenv(nv::kV10RooflineDisableEnv);
-        setenv(nv::kV10R1NoSmemDisableEnv, "yes", 1);
-        const bool s1 = nv::nvfp4_roofline_enabled() && !nv::r1_nosmem_enabled() &&
-                        nv::detail::nvfp4_v10_flags() == nv::detail::kNvfp4V10Roofline;
-        unsetenv(nv::kV10R1NoSmemDisableEnv);
-        p13_rollback(true);
-        const bool v1 = !nv::vec16_enabled() && !nv::nvfp4_roofline_enabled() && !nv::r1_nosmem_enabled() &&
-                        nv::detail::nvfp4_v10_flags() == 0u;
-        p13_rollback(false);
-        const bool e2 = nv::nvfp4_roofline_enabled() && nv::r1_nosmem_enabled();
-        check(e0 && d1 && d2 && e1 && s1 && v1 && e2,
-              "P14 flags (never cached): unset=on(%d) ROOFLINE=1/On=off+R1 off(%d/%d) ROOFLINE=0=on(%d) R1=yes=RO only(%d) "
-              "V09=1=all off(%d) unset again=on(%d)",
-              int(e0), int(d1), int(d2), int(e1), int(s1), int(v1), int(e2));
-    }
-    // (a) GEMV: tiny odd N with forced RO = 2 / 4 (n < RO, n % RO != 0, every lane geometry: 2 / 8 / 16 lanes, 1 warp,
-    // 2 / 4 / 8 warps), and large odd N where the automatic rule picks RO = 2 / 4; unaligned x (4 x u32 loads).
-    struct G {
-        uint32_t n, k, xpad, off;
-    };
-    static const G kG[] = {{1, 64, 2, 4},     {2, 256, 0, 0},     {3, 512, 6, 8},     {5, 2048, 2, 4},
-                           {7, 192, 0, 0},    {31, 1024, 2, 4},   {33, 4096, 0, 0},   {3, 8192, 2, 4},
-                           {513, 2048, 2, 4}, {1537, 2048, 0, 0}, {1539, 2048, 2, 4}, {2051, 2048, 6, 8},
-                           {4099, 512, 2, 4}, {512, 2048, 0, 0},  {2048, 512, 2, 4},  {257, 8192, 0, 0}};
-    for (const G& c : kG) {
-        p14_gemv_case(c.n, c.k, c.xpad, c.off);
-    }
-    for (uint32_t t = 0; t < trials; ++t) { // named draws: deterministic order for --seed replay
-        const uint32_t n    = g_rng.range(1u, 3000u);
-        const uint32_t k    = 64u * g_rng.range(1u, 64u);
-        const uint32_t xpad = 2u * g_rng.below(4u);
-        const uint32_t off  = 4u * g_rng.below(3u);
-        p14_gemv_case(n, k, xpad, off);
-    }
-    p14_f32_case(3u, 2048u);    // L = 64 (cross-warp s_red), forced RO = 4 tail
-    p14_f32_case(1539u, 2048u); // automatic RO = 4
-    p14_f32_case(7u, 192u);     // 4-lane sub-warps
-    // (b) hc_fuse incl. R = 1 no-SMEM and odd N.
-    p14_hc_case(1u, 7u, 256u, 4u);
-    p14_hc_case(1u, 2051u, 2048u, 1u);
-    p14_hc_case(2u, 33u, 2048u, 2u);
-    p14_hc_case(3u, 1539u, 2048u, 4u);
-    p14_hc_case(4u, 5u, 512u, 3u);
-    p14_hc_case(8u, 513u, 2048u, 4u);
-    // (c) Fused shared-expert SwiGLU.
-    p14_swiglu_case(512u, 2048u, 0u, 0u);
-    p14_swiglu_case(3u, 2048u, 2u, 4u);
-    p14_swiglu_case(33u, 512u, 6u, 8u);
-    p14_swiglu_case(1539u, 2048u, 2u, 4u);
-    p14_swiglu_case(7u, 256u, 0u, 0u);
-    p14_swiglu_case(100u, 4096u, 2u, 4u);
-    // (d) Multi-GEMV: homogeneous + mixed geometries, odd N.
-    p14_multi_case(2048u, {4096u, 512u, 512u}, 0u, 0u);
-    p14_multi_case(2048u, {3u, 1539u, 7u}, 2u, 4u);
-    p14_multi_case(512u, {33u, 5u, 2051u}, 6u, 8u);
-    p14_multi_case(2048u, {2051u, 513u, 1u, 31u}, 2u, 4u);
-    p14_multi_case(8192u, {3u, 640u}, 0u, 0u);
-    // (e) MoE: Qwen4 dims (gate_up L = 64, down L = 16) and a CTA-tail shape (D = 192, I = 320: partial last blocks).
-    p14_moe_case(16u, 8u, 2048u, 512u, 512u);
-    p14_moe_case(8u, 2u, 192u, 320u, 128u);
-    // (f) CUDA Graph capture.
-    p14_capture();
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5024,10 +4415,8 @@ int main(int argc, char** argv) {
     unsetenv(nv::kHwFp4MmaDisableEnv);
     // v0.8.0 rollback flags read by P11 / P12 (dense W4A8 + the fp8row GEMM it feeds) and the v0.9.0 vec16 rollback
     // flag (P13 toggles it itself): cleared for the run, restored.
-    // v0.10.0: the roofline rollback flags (P14 toggles them itself) are cleared for the run as well.
     const char* const                         kV08Envs[] = {nv::kDenseW4A8DisableEnv, f8::kTcDisableEnv,
-                                                            f8::kOuterVecDisableEnv,  nv::kVec16DisableEnv,
-                                                            nv::kV10RooflineDisableEnv, nv::kV10R1NoSmemDisableEnv};
+                                                            f8::kOuterVecDisableEnv, nv::kVec16DisableEnv};
     std::vector<std::pair<bool, std::string>> v08_saved;
     for (const char* name : kV08Envs) {
         const char* pv = std::getenv(name);
@@ -5073,7 +4462,6 @@ int main(int argc, char** argv) {
                 prop_dense_w4a8(g_trials);
                 prop_gemv16_and_shared_moe(g_trials);
                 prop_vec16(g_trials);
-                prop_roofline(g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 f8::release_resources();

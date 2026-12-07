@@ -601,6 +601,7 @@ public:
         }
         std::unique_lock<std::mutex> lock(mu_);
         const uint32_t needed_pages = (target_len + geom_.page_tokens - 1u) / geom_.page_tokens;
+        bool mutated = false;
 
         // Copy-On-Write any shared tail page that will be written at or after slot.seq_len
         if (!slot.full_page_ids.empty()) {
@@ -627,6 +628,7 @@ public:
                 copy_physical_page_locked(pid, cow_pid);
                 decrement_page_ref_locked(pid);
                 slot.full_page_ids[idx] = cow_pid;
+                mutated = true;
             }
         }
 
@@ -641,9 +643,12 @@ public:
             }
             if (!st.ok()) return st;
             slot.full_page_ids.push_back(pid);
+            mutated = true;
         }
 
-        sync_page_table_to_gpu_locked(slot);
+        if (mutated) {
+            sync_page_table_to_gpu_locked(slot);
+        }
         return Status::Ok();
     }
 
