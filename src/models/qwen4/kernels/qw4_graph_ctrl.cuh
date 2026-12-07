@@ -108,6 +108,42 @@ inline bool nvfp4_draft_head_enabled() noexcept { return !qw4_env_flag_set("STAT
 inline bool mtp_defer_tail_row_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V07_MTP_DEFER_TAIL"); }
 // v0.8: 2-tier NVFP4-first lossless HeadScreen (falls back to FP8 HeadScreen when disabled).
 inline bool nvfp4_head_screen_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V08_NVFP4_HEAD_SCREEN"); }
+// v0.9: MTP draft-head vocabulary shortlist (rows [0, N) U [V - kDraftShortlistTailRows, V)). Draft tokens only: every
+// draft is re-checked by the exact trunk verify pass, so target parity (T = 0 spec_off == spec_mtp) is unaffected.
+inline bool draft_shortlist_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_DRAFT_SHORTLIST"); }
+inline constexpr uint32_t kDraftShortlistDefault = 32768u;
+// Always-scanned vocabulary tail: covers Qwen4's special / control tokens at [248044, 248320) (276 rows).
+inline constexpr uint32_t kDraftShortlistTailRows = 512u;
+// Upper clamp for STATOR_QWEN4_DRAFT_SHORTLIST_N (far above any vocabulary; keeps N + kDraftShortlistTailRows
+// overflow-free). Any N with N + kDraftShortlistTailRows >= V degrades to the full-vocabulary scan.
+inline constexpr uint32_t kDraftShortlistMaxN = 1u << 24;
+
+// Shortlist size N for qw4_head_screen_draft_nvfp4 (re-read on EVERY call, never cached):
+//   * STATOR_NO_V09_DRAFT_SHORTLIST set (rollback)      -> 0u (full vocabulary; the rollback flag always wins);
+//   * STATOR_QWEN4_DRAFT_SHORTLIST_N unset / empty      -> kDraftShortlistDefault;
+//   * "0"                                               -> 0u (full vocabulary);
+//   * plain decimal digits                              -> value, clamped to kDraftShortlistMaxN;
+//   * anything else (sign, spaces, hex, trailing junk)  -> ignored (kDraftShortlistDefault).
+inline uint32_t draft_shortlist_size() noexcept {
+    if (!draft_shortlist_enabled()) {
+        return 0u;
+    }
+    const char* v = std::getenv("STATOR_QWEN4_DRAFT_SHORTLIST_N");
+    if (v == nullptr || v[0] == '\0') {
+        return kDraftShortlistDefault;
+    }
+    uint64_t n = 0u;
+    for (const char* p = v; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return kDraftShortlistDefault;
+        }
+        n = n * 10u + static_cast<uint64_t>(*p - '0');
+        if (n > kDraftShortlistMaxN) {
+            n = uint64_t(kDraftShortlistMaxN) + 1u; // saturate: no overflow on arbitrarily long digit strings
+        }
+    }
+    return n > kDraftShortlistMaxN ? kDraftShortlistMaxN : static_cast<uint32_t>(n);
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // 2-Tier NVFP4-First HeadScreen: exact greedy top-1 over lm_head [V, D] BF16 with NVFP4 Tier-1 + conditional FP8 Tier-2.
@@ -119,13 +155,14 @@ inline bool nvfp4_head_screen_enabled() noexcept { return !qw4_env_flag_set("STA
 //   g = 1.01 * (max(D, 32) + 6) * 2^-24,
 // (Cauchy-Schwarz per chunk + gamma_n bounds for both FP32 dot products). T is the exact FP32 logit of the
 // approximate argmax row, so every row whose upper bound is below T is provably not the argmax.
-// Tier 1 (NVFP4, ~286 MB) collects up to kMaxHeadScreenCandidates (512) candidates; if > 512 (or force_fallback),
-// Tier 2 conditionally runs FP8 screening per live slot on the GPU (zero host branch; CUDA-graph capturable).
-// Candidates (<= 512) are re-evaluated with the SAME reduction order as eager qw4_bf16_gemv (out_f32); > 512 after
-// Tier 2 (or non-finite T, or STATOR_NO_V02_HEAD_SCREEN) takes full exact BF16 -> FP32 argmax fallback on the GPU.
+// Tier 1 (NVFP4, ~286 MB) collects up to kMaxHeadScreenCandidates (4096, v0.9) candidates; if > 4096 (or
+// force_fallback), Tier 2 conditionally runs FP8 screening per live slot on the GPU (zero host branch; CUDA-graph
+// capturable). Candidates (<= 4096) are re-evaluated with the SAME reduction order as eager qw4_bf16_gemv (out_f32) by
+// a grid-stride verify (min(ceil(V / 8), 1024) blocks, one atomicMax per warp); > 4096 after Tier 2 (or non-finite
+// T, or STATOR_NO_V02_HEAD_SCREEN) takes the full exact BF16 -> FP32 argmax fallback on the GPU.
 // Ties resolve to the lowest token id.
 // ---------------------------------------------------------------------------------------------------------------
-inline constexpr uint32_t kMaxHeadScreenCandidates = 512;
+inline constexpr uint32_t kMaxHeadScreenCandidates = 4096;
 inline constexpr uint32_t kHeadScreenMaxDim        = 8192;
 inline constexpr uint32_t kMaxHeadScreenBatch      = 16; // == kMaxBatchDecode
 
@@ -153,6 +190,8 @@ static_assert(offsetof(Qw4HeadScreenWork, x_l2_chunk) == 48u, "Qw4HeadScreenWork
 static_assert(offsetof(Qw4HeadScreenWork, used_tier2) == 64u, "Qw4HeadScreenWork::used_tier2 offset");
 static_assert(offsetof(Qw4HeadScreenWork, tier1_cand_count) == 68u, "Qw4HeadScreenWork::tier1_cand_count offset");
 static_assert(offsetof(Qw4HeadScreenWork, cand_ids) == 72u, "Qw4HeadScreenWork::cand_ids offset");
+static_assert(sizeof(Qw4HeadScreenWork) == 72u + 4u * kMaxHeadScreenCandidates + 8u,
+              "Qw4HeadScreenWork size (72 B header + cand_ids + 8 B alignas(16) tail pad)");
 
 struct HeadScreenState {
     uint32_t   vocab = 0;
@@ -199,8 +238,12 @@ Status head_screen_build_draft_nvfp4(CudaDevice& dev, CudaStream& s, const Buffe
                                      uint32_t dim, HeadScreenState* st);
 
 // Enqueue the NVFP4 draft argmax of ONE row: x BF16 [D] -> out_token I32 [1]. Requires st.draft_valid().
+// v0.9 shortlist: when shortlist_n > 0 and shortlist_n + kDraftShortlistTailRows < V, only rows
+// [0, shortlist_n) U [V - kDraftShortlistTailRows, V) are scanned (virtual index -> row map, grid
+// min(ceil(rows / 8), kDraftNvfp4MaxBlocks)); otherwise (shortlist_n == 0 default, or N too large) the full vocabulary.
+// shortlist_n is a record-time host value (frozen into a captured graph); callers typically pass draft_shortlist_size().
 Status qw4_head_screen_draft_nvfp4(CudaStream& s, const HeadScreenState& st, const BufferView& x,
-                                   const BufferView& out_token);
+                                   const BufferView& out_token, uint32_t shortlist_n = 0u);
 
 // Offline startup quantisation of lm_head (BF16 [V, D], 16-byte aligned, D % 16 == 0, D <= kHeadScreenMaxDim).
 // Synchronises `s` before returning.

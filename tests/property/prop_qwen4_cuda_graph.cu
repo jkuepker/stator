@@ -12,11 +12,19 @@
 //      is bit-identical to the eager-order exact logit.
 //   3. PLE context derived on the device from token_history (kQw4CtrlFlagPleFromHistory) == host-written ctx0 / ctx1
 //      for pos0 = 0..kPleMaxN and beyond.
+//   6. v0.9 2-tier HeadScreen with kMaxHeadScreenCandidates == 4096, single-row AND batched (B = 1, 4, 8): plateau
+//      constructions with 600..3500 Tier-1 candidates (used_tier2 == 0, used_fallback == 0) and > 4096 Tier-1
+//      candidates (used_tier2 == 1); token AND logit bits 0-bit identical to the eager BF16 GEMV (out_f32) argmax.
+//   7. v0.9 NVFP4 draft shortlist: qw4_head_screen_draft_nvfp4(..., N) returns the NVFP4 argmax over
+//      [0, N) U [V - 512, V) (planted tail peaks found, peaks in [N, V - 512) ignored, in-shortlist / tail ties -> lowest
+//      id); N == 0 (default argument) and N + 512 >= V scan the full vocabulary.
+//   8. Host-only: draft_shortlist_enabled() / draft_shortlist_size() env parsing edge cases (runs without a GPU).
 //
 // Exit code: 0 = all pass, 1 = failure, 77 = no CUDA device.
 
 #include "prop_runner.hpp"
 
+#include "models/qwen4/qwen4_batch_decode.hpp"
 #include "models/qwen4/qwen4_cuda_graph.hpp"
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
 
@@ -893,32 +901,449 @@ bool prop_attn_vec256(CudaDevice& dev, const stator::prop::Config& cfg) {
     return ok && caps_ok;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Property 6: v0.9 Tier-1 capacity 4096 (single-row + batched B = 1, 4, 8), 0-bit exact vs the eager BF16 GEMV.
+//
+// Construction (all guarantees are exact, independent of quantisation details):
+//   * p1 is non-zero only on EVEN d, p2 only on ODD d (|p| in [0.25, 1)), so p1 . p2 == 0 exactly;
+//   * K1 rows == p1 and K2 rows == p2 (exact duplicates: identical approx, identical exact logit);
+//   * nd1 / nd2 rows are p1 / p2 with ONE support element shrunk in magnitude => w_d x_d strictly smaller for
+//     x = 2^s p (same sign), and FP32 fma / add rounding is monotone, so their exact logit is <= the plateau logit;
+//   * bg rows are uniform in [-0.25, 0.25) (logits ~ ||p||^2 / 4 below the plateau even after the error bound).
+// For x = 2^s p1: the approx argmax row r* is a P1 / D1 row with T = exact(r*) <= plateau logit <= ub(P1 row), so all
+// K1 plateau rows are candidates: K1 <= tier1_cand_count <= K1 + nd1 <= 3464 (Tier 1 resolves, no fallback). For
+// x = 2^s p2: tier1_cand_count >= K2 > 4096 => Tier 2 runs (FP8 cannot prune exact duplicates either, so the full
+// exact fallback may resolve it; only the result's exactness is asserted there).
+// ---------------------------------------------------------------------------------------------------------------------
+static_assert(kMaxHeadScreenCandidates == 4096u, "v0.9 HeadScreen Tier-1 capacity");
+
+struct T4In {
+    uint32_t D = 128, K1 = 600, K2 = 4200, nd1 = 0, nd2 = 0, bg = 64;
+    uint64_t seed = 0;
+};
+
+uint16_t mag_bf16(Rng& rng) { // +-[0.25, 1)
+    const float m = 0.25f + 0.375f * (rng.uni() + 1.0f);
+    return f2bf(rng.below(2) != 0u ? -m : m);
+}
+
+uint16_t shrink_bf16(uint16_t p, float delta) { // |result| < |p|, same sign (|p| >= 0.25 > delta)
+    const float v = bf2f(p);
+    return f2bf(v > 0.0f ? v - delta : v + delta);
+}
+
+void host_top1(const float* l, uint32_t V, uint32_t* tok, float* lg) {
+    uint32_t t = 0;
+    float    b = l[0];
+    for (uint32_t v = 1; v < V; ++v) {
+        if (l[v] > b) {
+            b = l[v];
+            t = v;
+        }
+    }
+    *tok = t;
+    *lg  = b;
+}
+
+bool same_f32_bits(float a, float b) {
+    uint32_t ua = 0, ub = 0;
+    std::memcpy(&ua, &a, 4);
+    std::memcpy(&ub, &b, 4);
+    return ua == ub;
+}
+
+bool prop_head_screen_tier1_4096(CudaDevice& dev, const stator::prop::Config& cfg) {
+    std::unique_ptr<CudaStream> sp;
+    if (!CudaStream::create(dev, &sp).ok()) return false;
+    CudaStream&  s = *sp;
+    Qwen4Kernels k;
+    if (!k.init(dev).ok()) {
+        std::printf("[prop] Qwen4Kernels::init failed\n");
+        return false;
+    }
+    unsetenv("STATOR_NO_V02_HEAD_SCREEN");
+    unsetenv("STATOR_NO_V08_NVFP4_HEAD_SCREEN");
+    constexpr uint32_t kMaxB = 8u;
+    uint32_t           n_tier1 = 0, n_tier2 = 0, min_c1 = UINT32_MAX, max_c1 = 0;
+
+    auto gen = [](stator::prop::Rng& rr) {
+        T4In in;
+        Rng  g(rr.next_u64());
+        static const uint32_t kD[] = {64, 96, 128, 256};
+        in.D    = kD[g.below(4)];
+        in.K1   = 600u + g.below(2801);  // 600 .. 3400
+        in.K2   = 4200u + g.below(901);  // 4200 .. 5100 (> 4096)
+        in.nd1  = g.below(65);           // 0 .. 64
+        in.nd2  = g.below(65);
+        in.bg   = 64u + g.below(513);
+        in.seed = rr.next_u64();
+        return in;
+    };
+    auto prop = [&](const T4In& in, std::string* why) {
+        Rng            rng(in.seed);
+        const uint32_t D = in.D;
+        const uint32_t V = in.K1 + in.nd1 + in.K2 + in.nd2 + in.bg;
+        std::vector<uint16_t> p1(D, 0), p2(D, 0);
+        for (uint32_t d = 0; d < D; ++d) ((d & 1u) == 0u ? p1 : p2)[d] = mag_bf16(rng);
+
+        // Row types: 0 = P1, 1 = D1, 2 = P2, 3 = D2, 4 = background; shuffled over the vocabulary.
+        std::vector<uint8_t> type;
+        type.reserve(V);
+        type.insert(type.end(), in.K1, uint8_t(0));
+        type.insert(type.end(), in.nd1, uint8_t(1));
+        type.insert(type.end(), in.K2, uint8_t(2));
+        type.insert(type.end(), in.nd2, uint8_t(3));
+        type.insert(type.end(), in.bg, uint8_t(4));
+        for (uint32_t i = V - 1u; i > 0u; --i) std::swap(type[i], type[rng.below(i + 1u)]);
+
+        std::vector<uint16_t> w(static_cast<size_t>(V) * D);
+        for (uint32_t v = 0; v < V; ++v) {
+            uint16_t* row = w.data() + static_cast<size_t>(v) * D;
+            switch (type[v]) {
+                case 0: std::memcpy(row, p1.data(), D * 2u); break;
+                case 2: std::memcpy(row, p2.data(), D * 2u); break;
+                case 1:
+                case 3: {
+                    std::memcpy(row, (type[v] == 1 ? p1 : p2).data(), D * 2u);
+                    const uint32_t d = 2u * rng.below(D / 2u) + (type[v] == 1 ? 0u : 1u); // on the support
+                    row[d]           = shrink_bf16(row[d], 0.01f + 0.09f * std::fabs(rng.uni()));
+                    break;
+                }
+                default:
+                    for (uint32_t d = 0; d < D; ++d) row[d] = f2bf(0.25f * rng.uni());
+                    break;
+            }
+        }
+
+        Buf bw     = alloc(dev, static_cast<uint64_t>(V) * D * 2u);
+        Buf bx     = alloc(dev, static_cast<uint64_t>(kMaxB) * D * 2u);
+        Buf ot     = alloc(dev, 4);
+        Buf ol     = alloc(dev, 4);
+        Buf obt    = alloc(dev, static_cast<uint64_t>(kMaxB) * 4u);
+        Buf logits = alloc(dev, static_cast<uint64_t>(kMaxB) * V * 4u);
+        Buf ctrl   = alloc(dev, sizeof(Qw4BatchCtrl));
+        std::memcpy(bw.host(), w.data(), w.size() * 2u);
+
+        HeadScreenState st;
+        Status          r = head_screen_build(dev, s, bw.view(), V, D, &st);
+        if (r.ok()) r = head_screen_build_draft_nvfp4(dev, s, bw.view(), V, D, &st);
+        if (!r.ok()) { *why = "harness build: " + r.message; return false; }
+
+        // x for kind 1 (Tier-1 plateau p1) or kind 2 (> 4096 plateau p2), exact power-of-two scale 2^s.
+        auto make_x = [&](uint32_t kind, uint16_t* dst) {
+            const int                    sc = static_cast<int>(rng.below(7)) - 3;
+            const std::vector<uint16_t>& p  = kind == 1u ? p1 : p2;
+            for (uint32_t d = 0; d < D; ++d) dst[d] = f2bf(std::ldexp(bf2f(p[d]), sc));
+        };
+        auto eager = [&](uint32_t rows) -> Status {
+            Bf16GemvArgs ga{};
+            ga.x       = bx.view();
+            ga.w       = bw.view();
+            ga.y       = logits.view();
+            ga.rows    = rows;
+            ga.n       = V;
+            ga.k       = D;
+            ga.out_f32 = true;
+            TRY_ST(k.bf16_gemv(s, ga));
+            return s.synchronize();
+        };
+        auto check_slot = [&](const char* tag, uint32_t kind, uint32_t tok, float lg, const float* ref_logits,
+                              const Qw4HeadScreenWork& wk) -> bool {
+            uint32_t ref_t = 0;
+            float    ref_l = 0.0f;
+            host_top1(ref_logits, V, &ref_t, &ref_l);
+            const std::string ctx = std::string(tag) + " kind=" + std::to_string(kind) + " tier1_cand=" +
+                                    std::to_string(wk.tier1_cand_count) + " used_tier2=" +
+                                    std::to_string(wk.used_tier2) + " used_fallback=" + std::to_string(wk.used_fallback);
+            if (tok != ref_t || !same_f32_bits(lg, ref_l)) {
+                *why = ctx + ": top-1 " + std::to_string(tok) + " vs eager " + std::to_string(ref_t) + " (logit bits " +
+                       (same_f32_bits(lg, ref_l) ? "equal" : "differ") + ")";
+                return false;
+            }
+            if (kind == 1u) {
+                if (wk.used_tier2 != 0u || wk.used_fallback != 0u || wk.tier1_cand_count < in.K1 ||
+                    wk.tier1_cand_count > 3500u || wk.tier1_cand_count > in.K1 + in.nd1) {
+                    *why = ctx + ": expected Tier-1 resolution with K1=" + std::to_string(in.K1) + " .. K1+nd1=" +
+                           std::to_string(in.K1 + in.nd1) + " candidates";
+                    return false;
+                }
+                ++n_tier1;
+                min_c1 = std::min(min_c1, wk.tier1_cand_count);
+                max_c1 = std::max(max_c1, wk.tier1_cand_count);
+            } else {
+                if (wk.used_tier2 != 1u || wk.tier1_cand_count < in.K2 || wk.tier1_cand_count <= kMaxHeadScreenCandidates) {
+                    *why = ctx + ": expected Tier-2 trigger with >= K2=" + std::to_string(in.K2) + " candidates";
+                    return false;
+                }
+                ++n_tier2;
+            }
+            return true;
+        };
+
+        // Single-row pipeline: both kinds.
+        for (uint32_t kind = 1u; kind <= 2u; ++kind) {
+            make_x(kind, bx.as<uint16_t>());
+            r = qw4_head_screen_candidates(s, st, bw.view(), bx.view(), ot.view(), ol.view());
+            if (r.ok()) r = s.synchronize();
+            Qw4HeadScreenWork wk{};
+            if (r.ok()) r = head_screen_read_work(s, st, &wk);
+            if (r.ok()) r = eager(1u);
+            if (!r.ok()) { *why = "harness R=1: " + r.message; return false; }
+            if (!check_slot("R=1", kind, static_cast<uint32_t>(*ot.as<int32_t>()), *ol.as<float>(),
+                            logits.as<float>(), wk)) {
+                return false;
+            }
+        }
+
+        // Batched pipeline: (B = 1, kind 1), (B = 1, kind 2), B = 4, B = 8 (slot 0 kind 1, slot 1 kind 2, rest random).
+        struct BCase { uint32_t B, kind0; };
+        static const BCase kCases[] = {{1u, 1u}, {1u, 2u}, {4u, 1u}, {8u, 1u}};
+        for (const BCase& bc : kCases) {
+            uint32_t kinds[kMaxB] = {};
+            for (uint32_t b = 0; b < bc.B; ++b) {
+                kinds[b] = (b == 0u) ? bc.kind0 : (b == 1u ? 2u : 1u + rng.below(2));
+                make_x(kinds[b], bx.as<uint16_t>() + static_cast<size_t>(b) * D);
+            }
+            std::memset(ctrl.host(), 0, sizeof(Qw4BatchCtrl));
+            ctrl.as<Qw4BatchCtrl>()->active_count = bc.B;
+            const Qw4BatchCtrl* d_ctrl = ctrl.view().dev_ptr<const Qw4BatchCtrl>();
+            r = qw4_head_screen_batch(s, st, d_ctrl, bw.view(), bx.view(), bc.B, obt.view(0, uint64_t(bc.B) * 4u));
+            if (r.ok()) r = s.synchronize();
+            std::vector<Qw4HeadScreenWork> bwk(bc.B);
+            const uint64_t                 wbytes = uint64_t(bc.B) * sizeof(Qw4HeadScreenWork);
+            if (r.ok()) r = s.copy_d2h_async(bwk.data(), st.batch_work.view(0, wbytes), wbytes);
+            if (r.ok()) r = s.synchronize();
+            if (r.ok()) r = eager(bc.B);
+            if (!r.ok()) { *why = "harness B=" + std::to_string(bc.B) + ": " + r.message; return false; }
+            for (uint32_t b = 0; b < bc.B; ++b) {
+                const std::string tag = "B=" + std::to_string(bc.B) + " slot " + std::to_string(b);
+                if (!check_slot(tag.c_str(), kinds[b], static_cast<uint32_t>(obt.as<int32_t>()[b]),
+                                bwk[b].out_logit, logits.as<float>() + static_cast<size_t>(b) * V, bwk[b])) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    auto show = [](const T4In& in) {
+        return "D=" + std::to_string(in.D) + " K1=" + std::to_string(in.K1) + " K2=" + std::to_string(in.K2) +
+               " nd1=" + std::to_string(in.nd1) + " nd2=" + std::to_string(in.nd2) + " bg=" + std::to_string(in.bg) +
+               " seed=" + stator::prop::hex64(in.seed);
+    };
+    stator::prop::Config c6 = cfg;
+    c6.trials               = std::min<uint32_t>(std::max<uint32_t>(cfg.trials / 25u, 4u), 12u);
+    const bool ok           = stator::prop::check<T4In>(
+        "HeadScreen Tier-1 4096: 600..3500 (Tier 1) / > 4096 (Tier 2) candidates, R=1 + B=1/4/8 == eager GEMV", c6,
+        gen, prop, show);
+    std::printf("[prop] HeadScreen Tier-1 4096: %u Tier-1 slots (candidates %u .. %u), %u Tier-2 slots\n", n_tier1,
+                n_tier1 != 0u ? min_c1 : 0u, max_c1, n_tier2);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Property 7: v0.9 NVFP4 draft shortlist [0, N) U [V - 512, V).
+// x = +-1; planted peak rows w = alpha * sign(x) (constant magnitude per row => NVFP4-exact up to the FP32 row scale,
+// approx logit ~= alpha * D); background rows uniform in [-0.25, 0.25) (|logit| << 2 D). Peaks:
+//   out  (alpha 4)  in [N, V - 512)  -- the global max, OUTSIDE the shortlist;
+//   in   (alpha a)  in [0, N);  tail (alpha b) in [V - 512, V).
+// ---------------------------------------------------------------------------------------------------------------------
+static_assert(kDraftShortlistTailRows == 512u && kDraftShortlistDefault == 32768u, "v0.9 draft shortlist constants");
+static_assert(248320u - kDraftShortlistTailRows <= 248044u, "shortlist tail covers Qwen4 special tokens [248044, 248320)");
+
+struct SlIn {
+    uint32_t V = 1100, D = 64, N = 1, mode = 0, a_in = 0, a_tail = 0;
+    uint64_t seed = 0;
+};
+
+bool prop_draft_shortlist(CudaDevice& dev, const stator::prop::Config& cfg) {
+    std::unique_ptr<CudaStream> sp;
+    if (!CudaStream::create(dev, &sp).ok()) return false;
+    CudaStream& s = *sp;
+    static const float kAlpha[] = {2.0f, 2.5f, 3.0f, 3.5f};
+
+    auto gen = [](stator::prop::Rng& rr) {
+        SlIn in;
+        Rng  g(rr.next_u64());
+        static const uint32_t kD[] = {32, 64, 128, 256};
+        in.D    = kD[g.below(4)];
+        in.V    = 1100u + g.below(4000);
+        in.mode = g.below(4); // 0 distinct peaks, 1 in/tail exact tie, 2 N + 512 >= V (full vocab), 3 tail peak only
+        if (in.mode == 2u) {
+            in.N = in.V - kDraftShortlistTailRows + g.below(600); // >= V - 512: degrades to the full vocabulary
+        } else {
+            const uint32_t span = in.V - kDraftShortlistTailRows - 1u; // N in [1, V - 513]
+            in.N = (g.below(4) == 0u) ? 1u + g.below(4) : 1u + g.below(span);
+        }
+        in.a_in   = g.below(4);
+        in.a_tail = (in.mode == 1u) ? in.a_in : (in.a_in + 1u + g.below(3)) % 4u;
+        in.seed   = rr.next_u64();
+        return in;
+    };
+    auto prop = [&](const SlIn& in, std::string* why) {
+        Rng                   rng(in.seed);
+        const uint32_t        V = in.V, D = in.D, N = in.N;
+        std::vector<uint16_t> x(D), w(static_cast<size_t>(V) * D);
+        std::vector<uint8_t>  neg(D);
+        for (uint32_t d = 0; d < D; ++d) {
+            neg[d] = static_cast<uint8_t>(rng.below(2));
+            x[d]   = neg[d] != 0u ? uint16_t(0xBF80u) : uint16_t(0x3F80u); // -1.0 / +1.0
+        }
+        for (auto& e : w) e = f2bf(0.25f * rng.uni());
+        auto plant = [&](uint32_t row, float a) {
+            for (uint32_t d = 0; d < D; ++d) w[static_cast<size_t>(row) * D + d] = f2bf(neg[d] != 0u ? -a : a);
+        };
+        const uint32_t tail0 = V - kDraftShortlistTailRows;
+        uint32_t       want_sl = 0, want_full = 0;
+        if (in.mode == 2u) {
+            const uint32_t g_row = rng.below(V);
+            plant(g_row, 4.0f);
+            want_sl = want_full = g_row;
+        } else {
+            const uint32_t in_row   = (rng.below(4) == 0u) ? N - 1u : rng.below(N);
+            const uint32_t out_sel  = rng.below(4);
+            const uint32_t out_row  = out_sel == 0u ? N : (out_sel == 1u ? tail0 - 1u : N + rng.below(tail0 - N));
+            const uint32_t tail_sel = rng.below(4);
+            const uint32_t tail_row = tail_sel == 0u ? tail0 : (tail_sel == 1u ? V - 1u : tail0 + rng.below(512));
+            plant(out_row, 4.0f);
+            plant(tail_row, kAlpha[in.a_tail]);
+            if (in.mode == 3u) {
+                want_sl = tail_row;
+            } else {
+                plant(in_row, kAlpha[in.a_in]);
+                // Exact tie (mode 1): identical rows => identical approx logits => lowest REAL id (in_row < tail0).
+                want_sl = (kAlpha[in.a_in] >= kAlpha[in.a_tail]) ? in_row : tail_row;
+            }
+            want_full = out_row;
+        }
+
+        Buf bw = alloc(dev, static_cast<uint64_t>(V) * D * 2u);
+        Buf bx = alloc(dev, static_cast<uint64_t>(D) * 2u);
+        Buf ot = alloc(dev, 4);
+        std::memcpy(bw.host(), w.data(), w.size() * 2u);
+        std::memcpy(bx.host(), x.data(), x.size() * 2u);
+        HeadScreenState st;
+        Status          r = head_screen_build_draft_nvfp4(dev, s, bw.view(), V, D, &st);
+        if (!r.ok()) { *why = "harness build: " + r.message; return false; }
+
+        *ot.as<int32_t>() = -7;
+        r = qw4_head_screen_draft_nvfp4(s, st, bx.view(), ot.view(), N);
+        if (r.ok()) r = s.synchronize();
+        if (!r.ok()) { *why = "harness shortlist: " + r.message; return false; }
+        const int32_t got_sl = *ot.as<int32_t>();
+
+        *ot.as<int32_t>() = -7;
+        r = qw4_head_screen_draft_nvfp4(s, st, bx.view(), ot.view()); // default shortlist_n = 0: full vocabulary
+        if (r.ok()) r = s.synchronize();
+        if (!r.ok()) { *why = "harness full: " + r.message; return false; }
+        const int32_t got_full = *ot.as<int32_t>();
+
+        if (got_sl != static_cast<int32_t>(want_sl)) {
+            *why = "shortlist N=" + std::to_string(N) + ": got " + std::to_string(got_sl) + " want " + std::to_string(want_sl);
+            return false;
+        }
+        if (got_full != static_cast<int32_t>(want_full)) {
+            *why = "full vocab (N=0): got " + std::to_string(got_full) + " want " + std::to_string(want_full);
+            return false;
+        }
+        return true;
+    };
+    auto show = [](const SlIn& in) {
+        return "V=" + std::to_string(in.V) + " D=" + std::to_string(in.D) + " N=" + std::to_string(in.N) + " mode=" +
+               std::to_string(in.mode) + " a_in=" + std::to_string(in.a_in) + " a_tail=" + std::to_string(in.a_tail) +
+               " seed=" + stator::prop::hex64(in.seed);
+    };
+    stator::prop::Config c7 = cfg;
+    c7.trials               = std::min<uint32_t>(std::max<uint32_t>(cfg.trials / 4u, 16u), 48u);
+    return stator::prop::check<SlIn>("NVFP4 draft shortlist argmax over [0, N) U [V - 512, V) (N = 0: full vocab)", c7,
+                                     gen, prop, show);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Property 8 (host only): draft_shortlist_enabled() / draft_shortlist_size() env parsing (re-read on every call).
+// ---------------------------------------------------------------------------------------------------------------------
+bool prop_draft_shortlist_env() {
+    struct Case {
+        const char* no_flag; // STATOR_NO_V09_DRAFT_SHORTLIST (nullptr = unset)
+        const char* n;       // STATOR_QWEN4_DRAFT_SHORTLIST_N (nullptr = unset)
+        bool        enabled;
+        uint32_t    want;
+    };
+    static const Case kCases[] = {
+        {nullptr, nullptr, true, kDraftShortlistDefault},
+        {nullptr, "", true, kDraftShortlistDefault},
+        {nullptr, "0", true, 0u},
+        {nullptr, "1", true, 1u},
+        {nullptr, "1024", true, 1024u},
+        {nullptr, "00042", true, 42u},
+        {nullptr, "248320", true, 248320u},
+        {nullptr, "-5", true, kDraftShortlistDefault},
+        {nullptr, "+5", true, kDraftShortlistDefault},
+        {nullptr, " 5", true, kDraftShortlistDefault},
+        {nullptr, "5 ", true, kDraftShortlistDefault},
+        {nullptr, "12abc", true, kDraftShortlistDefault},
+        {nullptr, "0x10", true, kDraftShortlistDefault},
+        {nullptr, "16777216", true, kDraftShortlistMaxN},
+        {nullptr, "16777217", true, kDraftShortlistMaxN},
+        {nullptr, "99999999999999999999999999999", true, kDraftShortlistMaxN},
+        {"0", "4096", true, 4096u},     // "0" == unset for STATOR_NO_* flags
+        {"", "4096", true, 4096u},      // empty == unset
+        {"1", "4096", false, 0u},       // rollback wins: full vocabulary
+        {"1", nullptr, false, 0u},
+        {"yes", "0", false, 0u},
+    };
+    bool ok = true;
+    for (const Case& c : kCases) {
+        if (c.no_flag != nullptr) setenv("STATOR_NO_V09_DRAFT_SHORTLIST", c.no_flag, 1);
+        else unsetenv("STATOR_NO_V09_DRAFT_SHORTLIST");
+        if (c.n != nullptr) setenv("STATOR_QWEN4_DRAFT_SHORTLIST_N", c.n, 1);
+        else unsetenv("STATOR_QWEN4_DRAFT_SHORTLIST_N");
+        const bool     en = draft_shortlist_enabled();
+        const uint32_t n  = draft_shortlist_size();
+        if (en != c.enabled || n != c.want) {
+            std::printf("  FAIL draft shortlist env: NO=%s N=%s -> enabled=%d size=%u (want enabled=%d size=%u)\n",
+                        c.no_flag != nullptr ? c.no_flag : "(unset)", c.n != nullptr ? c.n : "(unset)", en ? 1 : 0, n,
+                        c.enabled ? 1 : 0, c.want);
+            ok = false;
+        }
+    }
+    unsetenv("STATOR_NO_V09_DRAFT_SHORTLIST");
+    unsetenv("STATOR_QWEN4_DRAFT_SHORTLIST_N");
+    std::printf("[prop] draft_shortlist_enabled() / draft_shortlist_size() env parsing: %zu cases -> %s\n",
+                sizeof(kCases) / sizeof(kCases[0]), ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     const stator::prop::Config cfg = stator::prop::config_from_args(argc, argv, 200);
     stator::prop::print_banner("prop_qwen4_cuda_graph", cfg);
 
+    // Host-only property first: runs (and can fail) even without a GPU.
+    const bool env_ok = prop_draft_shortlist_env();
+
     int               n_dev = 0;
     const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
     if (pe != cudaSuccess || n_dev == 0) {
         std::printf("\nSKIP: no CUDA device (%s, %d devices)\n", pe != cudaSuccess ? cudaGetErrorString(pe) : "cudaSuccess", n_dev);
         (void)cudaGetLastError();
-        return 77;
+        return env_ok ? 77 : 1;
     }
     std::unique_ptr<CudaDevice> dev;
     const Status                st = CudaDevice::create(&dev, 0);
     if (!st.ok() || dev == nullptr) {
         std::printf("\nSKIP: CudaDevice::create failed (%s)\n", st.message.c_str());
         (void)cudaGetLastError();
-        return 77;
+        return env_ok ? 77 : 1;
     }
-    bool ok = true;
+    bool ok = env_ok;
     ok = prop_graph_vs_eager(*dev, cfg) && ok;
     ok = prop_head_screen(*dev, cfg) && ok;
     ok = prop_head_screen_overflow(*dev, cfg) && ok;
     ok = prop_ple_history(*dev, cfg) && ok;
     ok = prop_attn_vec256(*dev, cfg) && ok;
+    ok = prop_head_screen_tier1_4096(*dev, cfg) && ok;
+    ok = prop_draft_shortlist(*dev, cfg) && ok;
     std::printf("\n%s\n", ok ? "ALL PROPERTIES PASS" : "PROPERTY FAILURES");
     return ok ? 0 : 1;
 }
