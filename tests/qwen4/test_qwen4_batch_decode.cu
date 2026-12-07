@@ -1691,6 +1691,182 @@ void test_batch_headscreen_exact_and_graph(CudaDevice& dev) {
           "qw4_head_screen_batch: captured 4 buckets x 2 modes (8 graphs) and replayed remaining trials");
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// 11. v0.11.0 256-thread GDN recurrent parity + STATOR_NO_V11_GDN_FAST=1 dynamic rollback (B = 1..16)
+// ---------------------------------------------------------------------------------------------------------------------
+void test_gdn_v11_fast_and_rollback(CudaDevice& dev) {
+    std::printf("\n[v0.11.0 256T GDN recurrent == eager == replay + STATOR_NO_V11_GDN_FAST=1 rollback (B=1..16)]\n");
+    unsetenv("STATOR_NO_V03_BATCH_DECODE");
+    unsetenv("STATOR_NO_V02_GRAPHS");
+    unsetenv("STATOR_NO_V11_GDN_FAST");
+
+    std::unique_ptr<CudaStream> stream;
+    check_ok(CudaStream::create(dev, &stream), "create stream for GDN v0.11.0 test");
+    Qwen4Kernels k;
+    check_ok(k.init(dev), "k.init");
+    Qwen4BatchDecodeRunner runner;
+    check_ok(runner.init(dev), "runner.init");
+
+    constexpr uint32_t kHv = 4u, kHk = 2u;
+    constexpr uint32_t kQkvW  = (2u * kHk + kHv) * QW4_GDN_DK;
+    constexpr uint32_t kQkvSt = kQkvW + 3u; // odd stride exercises unaligned BF16 pairs
+    constexpr uint32_t kOutW  = kHv * QW4_GDN_DV;
+    constexpr uint32_t kOutSt = kOutW + 1u;
+    constexpr uint64_t kStFloats = uint64_t(kHv) * QW4_GDN_DK * QW4_GDN_DV;
+    constexpr uint64_t kStBytes  = kStFloats * 4u;
+
+    Rng rng(0x1100C0DEULL);
+    Buf qkv   = alloc(dev, uint64_t(kSlots) * kQkvSt * 2u + 8u);
+    Buf beta  = alloc(dev, uint64_t(kSlots) * kHv * 4u);
+    Buf gg    = alloc(dev, uint64_t(kSlots) * kHv * 4u);
+    Buf out_e   = alloc(dev, uint64_t(kSlots) * kOutSt * 2u + 8u);
+    Buf out_b   = alloc(dev, uint64_t(kSlots) * kOutSt * 2u + 8u);
+    Buf out_256 = alloc(dev, uint64_t(kSlots) * kOutSt * 2u + 8u);
+    std::vector<Buf> st_e, st_b, st_init, st_256;
+    for (uint32_t b = 0; b < kSlots; ++b) {
+        st_e.push_back(alloc(dev, kStBytes + 8u));
+        st_b.push_back(alloc(dev, kStBytes + 8u));
+        st_init.push_back(alloc(dev, kStBytes + 8u));
+        st_256.push_back(alloc(dev, kStBytes + 8u));
+    }
+
+    const uint32_t kBs[] = {1u, 2u, 3u, 5u, 8u, 9u, 13u, 16u};
+    uint32_t       mism_256 = 0u, mism_128 = 0u, inactive_bad = 0u, guard_bad = 0u, tol_bad = 0u, run_err = 0u;
+    uint32_t       trials = 0u;
+
+    for (const uint32_t B : kBs) {
+        const uint16_t bk     = Qwen4BatchDecodeRunner::bucket_of(B);
+        const uint64_t st_off = (B == 3u || B == 13u) ? 4u : 0u; // test both 8B-aligned and 4B-unaligned state
+        fill_bf16(qkv.as<uint16_t>(), size_t(kSlots) * kQkvSt, rng, 1.2f);
+        fill_f32(beta.as<float>(), size_t(kSlots) * kHv, rng, 0.05f, 0.95f);
+        fill_f32(gg.as<float>(), size_t(kSlots) * kHv, rng, -2.0f, -0.01f);
+        for (uint32_t b = 0; b < kSlots; ++b) {
+            fill_f32(reinterpret_cast<float*>(st_init[b].host() + st_off), size_t(kStFloats), rng, -0.4f, 0.4f);
+        }
+
+        // Run both fast (256T) and rollback (128T) via runner CUDA Graphs + eager R=1 reference.
+        for (const bool rollback : {false, true}) {
+            if (rollback) setenv("STATOR_NO_V11_GDN_FAST", "1", 1);
+            else unsetenv("STATOR_NO_V11_GDN_FAST");
+
+            for (uint32_t b = 0; b < kSlots; ++b) {
+                std::memcpy(st_e[b].host(), st_init[b].host(), size_t(st_init[b].bytes));
+                std::memcpy(st_b[b].host(), st_init[b].host(), size_t(st_init[b].bytes));
+            }
+            std::memset(out_e.host(), 0x5A, size_t(out_e.bytes));
+            std::memset(out_b.host(), 0x5A, size_t(out_b.bytes));
+
+            Status st = Status::Ok();
+            for (uint32_t b = 0; b < B && st.ok(); ++b) {
+                GdnRecurrentArgs ga{};
+                ga.qkv        = qkv.view(uint64_t(b) * kQkvSt * 2u, uint64_t(kQkvW) * 2u);
+                ga.beta       = beta.view(uint64_t(b) * kHv * 4u, uint64_t(kHv) * 4u);
+                ga.g          = gg.view(uint64_t(b) * kHv * 4u, uint64_t(kHv) * 4u);
+                ga.state_in   = st_e[b].view(st_off, kStBytes);
+                ga.state_out  = st_e[b].view(st_off, kStBytes);
+                ga.out        = out_e.view(uint64_t(b) * kOutSt * 2u, uint64_t(kOutW) * 2u);
+                ga.rows       = 1u;
+                ga.hv         = kHv;
+                ga.hk         = kHk;
+                ga.qkv_stride = kQkvW;
+                ga.write_out  = true;
+                st            = k.gdn_recurrent(*stream, ga);
+            }
+            if (st.ok()) st = stream->synchronize();
+            if (!st.ok()) ++run_err;
+
+            Qw4BatchCtrl ctrl{};
+            ctrl.active_count    = B;
+            ctrl.num_full_layers = 1u;
+            ctrl.step_idx        = ++trials;
+            for (uint32_t b = 0; b < B; ++b) {
+                ctrl.gdn_state[b] = reinterpret_cast<float*>(st_b[b].dev<uint8_t>() + st_off);
+            }
+            const GraphKey key{kBatchDecodeStepKind, 1u, bk, 0u, static_cast<uint8_t>(rollback ? 0x31u : 0x30u)};
+            auto           rec = [&]() -> Status {
+                BatchGdnRecurrentArgs bga{};
+                bga.qkv           = qkv.view();
+                bga.beta          = beta.view();
+                bga.g             = gg.view();
+                bga.out           = out_b.view();
+                bga.batch_bucket  = bk;
+                bga.gdn_layer_idx = 0u;
+                bga.hv            = kHv;
+                bga.hk            = kHk;
+                bga.qkv_stride    = kQkvSt;
+                bga.beta_stride   = kHv;
+                bga.g_stride      = kHv;
+                bga.out_stride    = kOutSt;
+                bga.write_out     = true;
+                return qw4_batch_gdn_recurrent(*stream, runner.device_ctrl(), bga);
+            };
+            st = runner.run_step(*stream, key, ctrl, rec);
+            if (st.ok()) st = stream->synchronize();
+            if (!st.ok()) ++run_err;
+
+            for (uint32_t b = 0; b < B; ++b) {
+                const bool oeq = std::memcmp(out_e.host() + uint64_t(b) * kOutSt * 2u,
+                                             out_b.host() + uint64_t(b) * kOutSt * 2u, size_t(kOutW) * 2u) == 0;
+                const bool seq = std::memcmp(st_e[b].host() + st_off, st_b[b].host() + st_off, size_t(kStBytes)) == 0;
+                if (!oeq || !seq) {
+                    if (rollback) ++mism_128;
+                    else ++mism_256;
+                }
+            }
+            for (uint32_t b = B; b < bk; ++b) {
+                if (std::memcmp(st_b[b].host(), st_init[b].host(), size_t(st_b[b].bytes)) != 0) ++inactive_bad;
+                for (uint32_t i = 0; i < kOutW * 2u; ++i) {
+                    if (out_b.host()[uint64_t(b) * kOutSt * 2u + i] != 0x5A) {
+                        ++inactive_bad;
+                        break;
+                    }
+                }
+            }
+            if (!rollback) {
+                std::memcpy(out_256.host(), out_b.host(), size_t(out_b.bytes));
+                for (uint32_t b = 0; b < B; ++b) {
+                    std::memcpy(st_256[b].host(), st_b[b].host(), size_t(st_b[b].bytes));
+                }
+            } else {
+                for (uint32_t b = 0; b < B; ++b) {
+                    const float* f256 = reinterpret_cast<const float*>(st_256[b].host() + st_off);
+                    const float* f128 = reinterpret_cast<const float*>(st_b[b].host() + st_off);
+                    for (uint64_t i = 0; i < kStFloats; ++i) {
+                        if (std::fabs(f256[i] - f128[i]) > 1e-5f) {
+                            ++tol_bad;
+                            break;
+                        }
+                    }
+                    const uint16_t* o256 = out_256.as<uint16_t>() + uint64_t(b) * kOutSt;
+                    const uint16_t* o128 = out_b.as<uint16_t>() + uint64_t(b) * kOutSt;
+                    auto            bf2f = [](uint16_t h) {
+                        float    f = 0.0f;
+                        uint32_t u = uint32_t(h) << 16;
+                        std::memcpy(&f, &u, 4);
+                        return f;
+                    };
+                    for (uint32_t i = 0; i < kOutW; ++i) {
+                        if (std::fabs(bf2f(o256[i]) - bf2f(o128[i])) > 1e-2f) {
+                            ++tol_bad;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!qkv.guards_ok() || !out_e.guards_ok() || !out_b.guards_ok()) ++guard_bad;
+            for (uint32_t b = 0; b < kSlots; ++b) {
+                if (!st_e[b].guards_ok() || !st_b[b].guards_ok()) ++guard_bad;
+            }
+        }
+    }
+    unsetenv("STATOR_NO_V11_GDN_FAST");
+    check(run_err == 0u, "qw4_batch_gdn_recurrent v0.11.0 trials executed cleanly");
+    check(mism_256 == 0u && mism_128 == 0u,
+          "qw4_batch_gdn_recurrent == R=1 eager (0-bit diff) in both 256T fast and 128T rollback across B=1..16");
+    check(tol_bad == 0u, "256T fast vs 128T rollback within FP32 <= 1e-5 / BF16 <= 1e-2 across B=1..16");
+    check(inactive_bad == 0u && guard_bad == 0u, "inactive slots and 256 B guard bands untouched");
+}
+
 } // namespace
 
 int main() {
@@ -1723,6 +1899,7 @@ int main() {
     test_batch_tc_and_nvfp4_mma_graph(*dev);
     test_bucket16_greedy_sampler_graph(*dev);
     test_batch_headscreen_exact_and_graph(*dev);
+    test_gdn_v11_fast_and_rollback(*dev);
 
     std::printf("\n%d checks, %d failures\n%s\n", g_checks, g_failures, g_failures == 0 ? "ALL PASS" : "FAILED");
     return g_failures == 0 ? 0 : 1;
