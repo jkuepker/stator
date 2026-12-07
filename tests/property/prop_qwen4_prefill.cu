@@ -12,6 +12,9 @@
 //      into [0, s) and [s, R) (pos0 + s) is BITWISE identical to one call (per-row results never depend on the block).
 //   P5 not-taken invariants: rows in [1, 7] or a random "disable" spelling of STATOR_NO_V02_TC_PREFILL => false, error
 //      OK, outputs byte-identical (a random non-disable spelling keeps the path enabled).
+//   P8 qw4_qsa_attn_prefill_tc vs STATOR_NO_V10_QSA_TC=1 across rows in {1, 3, 17, 64, 128, 513, 1024, 2048},
+//      pos0 in {0, 19, 256}, hd in {128, 256}, GQA groupings, partial tail tiles, live env toggle, 0 NaN/Inf,
+//      rel_l2 <= 4e-3, max_abs <= 1e-2, and canary guards.
 //
 // Seed: SplitMix64 (raw bits only, reproducible across standard libraries); `--seed <u64>` / `--seed=<u64>` or
 // STATOR_PROP_SEED. Exit code: 0 = pass, 1 = failure, 77 = no CUDA device, 2 = usage.
@@ -194,6 +197,24 @@ bool tol_bf16(const std::string& what, const uint16_t* got, const uint16_t* ref,
     const double lim = 1e-2 * std::max(1.0, max_ref);
     return check(bad == 0 && max_err <= lim && rel <= 3e-3 && n > 0,
                  "%s: n=%zu max_abs=%.3e (lim %.3e) rel_l2=%.3e nonfinite=%zu", what.c_str(), n, max_err, lim, rel, bad);
+}
+
+bool tol_qsa_tc(const std::string& what, const uint16_t* got, const uint16_t* ref, size_t n) {
+    double max_err = 0.0, num = 0.0, den = 0.0;
+    size_t bad = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double g = bf2f(got[i]), r = bf2f(ref[i]);
+        if (!std::isfinite(g) || !std::isfinite(r)) {
+            ++bad;
+        }
+        max_err = std::max(max_err, std::fabs(g - r));
+        num += (g - r) * (g - r);
+        den += r * r;
+    }
+    const double rel = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    return check(bad == 0 && max_err <= 1e-2 && rel <= 4e-3 && n > 0,
+                 "%s: n=%zu max_abs=%.3e (lim 1.000e-02) rel_l2=%.3e (lim 4.000e-03) nonfinite=%zu", what.c_str(), n,
+                 max_err, rel, bad);
 }
 
 bool tol_f32(const std::string& what, const float* got, const float* ref, size_t n) {
@@ -1022,6 +1043,166 @@ void prop_gdn_chunk_vs_recurrent(uint32_t trials) {
     }
 }
 
+// =================================================================================================================
+// P8: qw4_qsa_attn_prefill_tc vs STATOR_NO_V10_QSA_TC=1 (dense causal prefill)
+// =================================================================================================================
+constexpr const char* kQsaTcDisableEnv = "STATOR_NO_V10_QSA_TC";
+
+Attn make_dense_attn(uint32_t hd, uint32_t H, uint32_t Hk, uint32_t pt, uint32_t pos0, uint32_t rows) {
+    Attn f;
+    f.hd     = hd;
+    f.H      = H;
+    f.Hk     = Hk;
+    f.pt     = pt;
+    f.pos0   = pos0;
+    f.rows   = rows;
+    f.sparse = false;
+    f.budget = 1u;
+    const uint32_t used = (pos0 + rows + pt - 1u) / pt, npages = used + 2u;
+    std::vector<int32_t> perm(npages);
+    for (uint32_t i = 0; i < npages; ++i) {
+        perm[i] = int32_t(i);
+    }
+    for (uint32_t i = npages - 1u; i > 0u; --i) {
+        std::swap(perm[i], perm[g_rng.below(i + 1u)]);
+    }
+    perm.resize(used);
+    f.ptab  = upload(perm);
+    f.kpool = upload(rand_bf16(size_t(npages) * pt * Hk * hd, -1.0f, 1.0f));
+    f.vpool = upload(rand_bf16(size_t(npages) * pt * Hk * hd, -1.0f, 1.0f));
+    f.q     = upload(rand_bf16(size_t(rows) * H * hd, -2.0f, 2.0f));
+    f.qg    = upload(rand_bf16(size_t(rows) * 2u * H * hd, -3.0f, 3.0f));
+    f.sel   = make_buf(uint64_t(rows) * 4u);
+    f.scnt  = make_buf(uint64_t(rows) * 4u);
+    return f;
+}
+
+Qw4AttnParams dense_attn_params(const AttnArgs& a) {
+    Qw4AttnParams p{};
+    p.rows          = a.rows;
+    p.pos0          = a.pos0;
+    p.heads         = a.heads;
+    p.hk            = a.hk;
+    p.head_dim      = a.head_dim;
+    p.page_tokens   = a.page_tokens;
+    p.q_row_stride  = a.q_row_stride;
+    p.q_head_stride = a.q_head_stride;
+    p.g_row_stride  = a.g_row_stride;
+    p.g_head_stride = a.g_head_stride;
+    p.o_row_stride  = a.o_row_stride;
+    p.o_head_stride = a.o_head_stride;
+    p.sparse        = 0u;
+    p.sel_stride    = 0u;
+    p.scale         = a.scale > 0.0f ? a.scale : (1.0f / std::sqrt(static_cast<float>(a.head_dim)));
+    return p;
+}
+
+Status run_qsa_prefill_direct(CudaStream& s, const AttnArgs& a) {
+    const Qw4AttnParams p = dense_attn_params(a);
+    return pf::detail::launch_qsa_attn_prefill(
+        s.raw_stream(), p, a.q.dev_ptr<const uint16_t>(), a.gate.dev_ptr<const uint16_t>(),
+        a.k_pool.dev_ptr<const uint16_t>(), a.v_pool.dev_ptr<const uint16_t>(), a.page_table.dev_ptr<const int32_t>(),
+        nullptr, nullptr, a.out.dev_ptr<uint16_t>());
+}
+
+void prop_qsa_tc(uint32_t extra_trials) {
+    section("P8 qw4_qsa_attn_prefill_tc vs STATOR_NO_V10_QSA_TC=1");
+    static const uint32_t kRows[] = {1u, 3u, 17u, 64u, 128u, 513u, 1024u, 2048u};
+    static const uint32_t kPos0[] = {0u, 19u, 256u};
+    static const uint32_t kHd[]   = {128u, 256u};
+    static const uint32_t kG[]    = {1u, 3u, 4u, 8u, 20u};
+    static const uint32_t kHk[]   = {1u, 2u, 4u};
+    static const uint32_t kPt[]   = {8u, 16u, 32u, 64u};
+
+    // Live env re-read check: toggle STATOR_NO_V10_QSA_TC without restart and verify determinism.
+    {
+        const Attn     f  = make_dense_attn(256u, 16u, 2u, 32u, 19u, 17u);
+        const uint64_t ob = uint64_t(f.rows) * f.H * f.hd * 2u;
+        Buf tc1 = make_buf(ob), tc2 = make_buf(ob), simt1 = make_buf(ob), simt2 = make_buf(ob);
+        unsetenv(kQsaTcDisableEnv);
+        const Status st_tc1 =
+            run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, tc1, 0u, f.rows)); });
+        setenv(kQsaTcDisableEnv, "1", 1);
+        const Status st_s1 =
+            run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, simt1, 0u, f.rows)); });
+        setenv(kQsaTcDisableEnv, "0", 1);
+        const Status st_tc2 =
+            run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, tc2, 0u, f.rows)); });
+        setenv(kQsaTcDisableEnv, "true", 1);
+        const Status st_s2 =
+            run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, simt2, 0u, f.rows)); });
+        unsetenv(kQsaTcDisableEnv);
+        check(st_tc1.ok() && st_tc2.ok() && st_s1.ok() && st_s2.ok() && same(tc1, tc2, ob) &&
+                  same(simt1, simt2, ob) && guards_ok(tc1) && guards_ok(simt1),
+              "P8 env live re-read: toggling STATOR_NO_V10_QSA_TC is deterministic, canaries intact");
+    }
+
+    const uint32_t total = uint32_t(sizeof(kRows) / sizeof(kRows[0])) + extra_trials;
+    for (uint32_t t = 0u; t < total; ++t) {
+        const uint32_t rows = (t < 8u) ? kRows[t] : g_rng.pick(kRows);
+        const uint32_t pos0 = (t < 8u) ? kPos0[t % 3u] : g_rng.pick(kPos0);
+        const uint32_t hd   = (t < 8u) ? kHd[t & 1u] : g_rng.pick(kHd);
+        const uint32_t G    = (t < 8u) ? kG[t % 5u] : g_rng.pick(kG);
+        const uint32_t Hk   = (G == 20u) ? 1u : g_rng.pick(kHk);
+        const uint32_t H    = G * Hk;
+        const uint32_t pt   = g_rng.pick(kPt);
+
+        const Attn        f  = make_dense_attn(hd, H, Hk, pt, pos0, rows);
+        const uint64_t    ob = uint64_t(rows) * H * hd * 2u;
+        const std::string nm = fmt("P8[%u] rows=%u pos0=%u hd=%u H=%u Hk=%u page=%u", t, rows, pos0, hd, H, Hk, pt);
+
+        Buf out_simt = make_buf(ob);
+        Buf out_tc   = make_buf(ob);
+
+        setenv(kQsaTcDisableEnv, "1", 1);
+        const Status st_simt = run_frame([&](CudaStream& s) {
+            if (rows >= pf::kTcMinRows) {
+                Status     e;
+                const bool took = pf::prefill_qsa_attn(s, attn_args(f, out_simt, 0u, rows), &e);
+                return took ? e : Status::Err(stator::ErrorCode::InvalidArgument, "prefill_qsa_attn not taken");
+            }
+            return run_qsa_prefill_direct(s, attn_args(f, out_simt, 0u, rows));
+        });
+        unsetenv(kQsaTcDisableEnv);
+        if (!check(st_simt.ok(), "%s: STATOR_NO_V10_QSA_TC=1 SIMT ok (%s)", nm.c_str(), st_simt.message.c_str())) {
+            continue;
+        }
+
+        const Status st_tc = run_frame([&](CudaStream& s) {
+            if (rows >= pf::kTcMinRows) {
+                Status     e;
+                const bool took = pf::prefill_qsa_attn(s, attn_args(f, out_tc, 0u, rows), &e);
+                return took ? e : Status::Err(stator::ErrorCode::InvalidArgument, "prefill_qsa_attn not taken");
+            }
+            return run_qsa_prefill_direct(s, attn_args(f, out_tc, 0u, rows));
+        });
+        if (!check(st_tc.ok(), "%s: TC ok (%s)", nm.c_str(), st_tc.message.c_str())) {
+            continue;
+        }
+
+        tol_qsa_tc(nm, out_tc.as<uint16_t>(), out_simt.as<uint16_t>(), size_t(rows) * H * hd);
+        check(guards_ok(out_tc) && guards_ok(out_simt), "%s: canaries intact", nm.c_str());
+
+        if (rows >= 17u) {
+            Buf            out_split = make_buf(ob);
+            const uint32_t sp        = g_rng.range(8u, rows - 8u);
+            const Status   st_sp     = run_frame([&](CudaStream& s) {
+                Status     e1, e2;
+                const bool t1 = pf::prefill_qsa_attn(s, attn_args(f, out_split, 0u, sp), &e1);
+                if (!t1 || !e1.ok()) {
+                    return e1.ok() ? Status::Err(stator::ErrorCode::InvalidArgument, "split1 not taken") : e1;
+                }
+                const bool t2 = pf::prefill_qsa_attn(s, attn_args(f, out_split, sp, rows - sp), &e2);
+                return (t2 && e2.ok())
+                           ? Status::Ok()
+                           : (e2.ok() ? Status::Err(stator::ErrorCode::InvalidArgument, "split2 not taken") : e2);
+            });
+            check(st_sp.ok() && same(out_split, out_tc, ob) && guards_ok(out_split),
+                  "%s: split at %u bitwise == single call; canaries intact", nm.c_str(), sp);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1054,11 +1235,15 @@ int main(int argc, char** argv) {
     std::printf("=== stator Qwen4 tensor-core prefill property suite (tests/property/prop_qwen4_prefill) ===\n");
     std::printf("seed = 0x%016" PRIx64 "  (reproduce: --seed 0x%016" PRIx64 " or STATOR_PROP_SEED)\n", seed, seed);
 
-    // CI may export the rollback flag: clear it for the run and restore it at exit.
+    // CI may export the rollback flags: clear them for the run and restore them at exit.
     const char*       prev    = std::getenv(pf::kTcDisableEnv);
     const bool        had_env = prev != nullptr;
     const std::string saved   = had_env ? std::string(prev) : std::string();
     unsetenv(pf::kTcDisableEnv);
+    const char*       prev_qsa    = std::getenv(kQsaTcDisableEnv);
+    const bool        had_qsa_env = prev_qsa != nullptr;
+    const std::string saved_qsa   = had_qsa_env ? std::string(prev_qsa) : std::string();
+    unsetenv(kQsaTcDisableEnv);
 
     // Pure-CPU property: the disable parser accepts exactly the documented spellings.
     {
@@ -1111,6 +1296,7 @@ int main(int argc, char** argv) {
                 prop_not_taken(6);
                 prop_moe_combine(12);
                 prop_gdn_chunk_vs_recurrent(8);
+                prop_qsa_tc(8);
                 pf::release_resources();
                 code = g_failures != 0 ? 1 : 0;
             }
@@ -1121,6 +1307,9 @@ int main(int argc, char** argv) {
     }
     if (had_env) {
         setenv(pf::kTcDisableEnv, saved.c_str(), 1);
+    }
+    if (had_qsa_env) {
+        setenv(kQsaTcDisableEnv, saved_qsa.c_str(), 1);
     }
     print_summary();
     std::printf("%s\n", code == 0 ? "ALL PASS" : (code == 77 ? "SKIP (no CUDA device)" : "FAILED"));

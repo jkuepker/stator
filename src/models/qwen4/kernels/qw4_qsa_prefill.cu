@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 namespace stator::qwen4::detail {
@@ -271,9 +272,324 @@ __global__ void qw4_qsa_attn_prefill(const uint16_t* q, const uint16_t* gate, co
     }
 }
 
+// ===============================================================================================================
+// qw4_qsa_attn_prefill_tc: SM121 warp-level mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 FlashAttention
+// for dense causal prefill (!sparse && head_dim % 16 == 0 && head_dim <= QW4_ATTN_MAX_HEAD_DIM).
+//   * 256 threads (8 warps), Bc = 64 keys/tile, M = 16 query vectors.
+//   * Static SMEM = 48,000 B (46.875 KiB <= 48 KiB default, 0 opt-in SMEM, >= 2 CTAs/SM):
+//       qs[16*256] (8,192 B) + kv_union[64*256] (32,768 B) + s_scores[16*64] (4,096 B) +
+//       ps[16*64] (2,048 B) + kbase[64] (512 B) + kpos[64] (256 B) + l_smem[16] (64 B) + corr_smem[16] (64 B).
+//   * XOR bank-conflict-free swizzling on qs, kv (K and V), s_scores, and ps; ldmatrix.m8n8.x2.trans for V.
+//   * Epilogue == contract §6.3: out = rA(rA(o / l) * rA(sigmoid(gate))). Empty visible set => 0 (never NaN).
+// ===============================================================================================================
+inline constexpr uint32_t kQw4ApTcBc = 64u;
+
+__device__ __forceinline__ uint32_t qw4a_ld32(const uint16_t* p) {
+    return *reinterpret_cast<const uint32_t*>(p);
+}
+
+__device__ __forceinline__ void qw4a_mma_bf16_16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, "
+                 "{%8, %9}, {%0, %1, %2, %3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void qw4a_ldmatrix_x2_trans(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1)
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ void qw4a_load_kv_tile(uint16_t* kv, const uint16_t* pool, const int32_t* kpos,
+                                                  const uint64_t* kbase, uint32_t c8, uint32_t tid,
+                                                  uint32_t warp, uint32_t lane) {
+    if (c8 == 32u) {
+        const uint32_t c = lane;
+        for (uint32_t j = warp; j < kQw4ApTcBc; j += 8u) {
+            const uint4    v4 = (kpos[j] >= 0) ? reinterpret_cast<const uint4*>(pool + kbase[j])[c]
+                                               : make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t sc = (c ^ (j & 7u)) << 3;
+            *reinterpret_cast<uint4*>(&kv[(j << 8) + sc]) = v4;
+        }
+    } else if (c8 == 16u) {
+        const uint32_t j_off = lane >> 4;
+        const uint32_t c     = lane & 15u;
+        for (uint32_t j0 = warp * 2u; j0 < kQw4ApTcBc; j0 += 16u) {
+            const uint32_t j  = j0 + j_off;
+            const uint4    v4 = (kpos[j] >= 0) ? reinterpret_cast<const uint4*>(pool + kbase[j])[c]
+                                               : make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t sc = (c ^ (j & 7u)) << 3;
+            *reinterpret_cast<uint4*>(&kv[(j << 8) + sc]) = v4;
+        }
+    } else {
+        for (uint32_t idx = tid; idx < kQw4ApTcBc * c8; idx += 256u) {
+            const uint32_t j  = idx / c8;
+            const uint32_t c  = idx - j * c8;
+            const uint4    v4 = (kpos[j] >= 0) ? reinterpret_cast<const uint4*>(pool + kbase[j])[c]
+                                               : make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t sc = (c ^ (j & 7u)) << 3;
+            *reinterpret_cast<uint4*>(&kv[(j << 8) + sc]) = v4;
+        }
+    }
+}
+
+__launch_bounds__(256)
+__global__ void qw4_qsa_attn_prefill_tc(const uint16_t* q, const uint16_t* gate, const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table, uint16_t* out, Qw4AttnParams p, Qw4AttnPrefillTile tl) {
+    __shared__ __align__(16) uint16_t qs[kQw4ApVecs * kQw4ApMaxD];     //  8,192 B
+    __shared__ __align__(16) uint16_t kv[kQw4ApTcBc * kQw4ApMaxD];     // 32,768 B (shared K/V union)
+    __shared__ __align__(16) float    s_scores[kQw4ApVecs * kQw4ApTcBc]; //  4,096 B
+    __shared__ __align__(16) uint16_t ps[kQw4ApVecs * kQw4ApTcBc];     //  2,048 B
+    __shared__ __align__(16) uint64_t kbase[kQw4ApTcBc];                //    512 B
+    __shared__ __align__(16) int32_t  kpos[kQw4ApTcBc];                 //    256 B
+    __shared__ __align__(16) float    l_smem[kQw4ApVecs];               //     64 B
+    __shared__ __align__(16) float    corr_smem[kQw4ApVecs];            //     64 B
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t gid  = lane >> 2;
+    const uint32_t tig  = lane & 3u;
+    const uint32_t hd   = p.head_dim;
+
+    const uint32_t kvh  = blockIdx.y / tl.n_hchunks;
+    const uint32_t hch  = blockIdx.y % tl.n_hchunks;
+    const uint32_t hl0  = hch * tl.hg;
+    const uint32_t nh   = qw4_minu(tl.hg, tl.group - hl0);
+    const uint32_t h0   = kvh * tl.group + hl0;
+    const uint32_t r_lo = blockIdx.x * tl.br;
+    if (r_lo >= p.rows || nh == 0u) {
+        return; // block-uniform
+    }
+    const uint32_t nr = qw4_minu(tl.br, p.rows - r_lo);
+    const uint32_t nv = nr * nh; // 1 .. 16
+
+    // ---- query vectors -> swizzled smem (zero-pad v >= nv) ----
+    for (uint32_t idx = tid; idx < kQw4ApVecs * hd; idx += blockDim.x) {
+        const uint32_t v  = idx / hd;
+        const uint32_t d  = idx - v * hd;
+        uint16_t       qv = 0u;
+        if (v < nv) {
+            const uint32_t r = r_lo + v / nh;
+            const uint32_t h = h0 + v % nh;
+            qv               = q[uint64_t(r) * p.q_row_stride + uint64_t(h) * p.q_head_stride + d];
+        }
+        const uint32_t sc = ((d >> 3) ^ (v & 7u)) << 3;
+        qs[(v << 8) + sc + (d & 7u)] = qv;
+    }
+
+    // ---- per-warp softmax state for vectors (warp, warp + 8) ----
+    uint32_t vt[2];
+    bool     vact[2];
+    float    m[2];
+    float    l[2];
+#pragma unroll
+    for (uint32_t vi = 0u; vi < 2u; ++vi) {
+        const uint32_t v = warp + 8u * vi;
+        vact[vi] = v < nv;
+        vt[vi]   = p.pos0 + r_lo + (vact[vi] ? (v / nh) : 0u);
+        m[vi]    = -qw4_inf();
+        l[vi]    = 0.0f;
+    }
+
+    // ---- O accumulators: warp owns N=8 subtiles n_sub = warp + 8*s (s = 0..3) across all 16 query vectors ----
+    float o[4][4];
+#pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            o[s][i] = 0.0f;
+        }
+    }
+
+    const uint32_t n_keys = p.pos0 + r_lo + nr;
+    const uint32_t c8     = hd >> 3;
+    const uint32_t n_subs = c8;
+    const float    sl2    = p.scale * kQw4ApLog2e;
+
+    for (uint32_t j0 = 0u; j0 < n_keys; j0 += kQw4ApTcBc) {
+        __syncthreads(); // previous tile consumed (and qs staged on first trip)
+        if (tid < kQw4ApTcBc) {
+            const uint32_t i   = j0 + tid;
+            const int32_t  pos = (i < n_keys) ? int32_t(i) : -1;
+            kpos[tid]  = pos;
+            kbase[tid] = (pos >= 0) ? qw4a_kv_addr(page_table, uint32_t(pos), p.page_tokens, p.hk, kvh, hd) : 0u;
+        }
+        __syncthreads();
+
+        // Cooperative K load into shared KV buffer.
+        qw4a_load_kv_tile(kv, k_pool, kpos, kbase, c8, tid, warp, lane);
+        __syncthreads();
+
+        // Step A: S[16, 64] = (Q[16, hd] @ K[64, hd]^T) * sl2.
+        {
+            float          acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const uint32_t k_row  = warp * 8u + gid;
+            for (uint32_t k0 = 0u; k0 < hd; k0 += 16u) {
+                const uint32_t c0 = k0 >> 3;
+                const uint32_t c1 = c0 + 1u;
+                uint32_t       a[4];
+                a[0] = qw4a_ld32(&qs[(gid << 8) + ((c0 ^ gid) << 3) + (tig << 1)]);
+                a[1] = qw4a_ld32(&qs[((gid + 8u) << 8) + ((c0 ^ gid) << 3) + (tig << 1)]);
+                a[2] = qw4a_ld32(&qs[(gid << 8) + ((c1 ^ gid) << 3) + (tig << 1)]);
+                a[3] = qw4a_ld32(&qs[((gid + 8u) << 8) + ((c1 ^ gid) << 3) + (tig << 1)]);
+
+                const uint32_t b0 = qw4a_ld32(&kv[(k_row << 8) + ((c0 ^ gid) << 3) + (tig << 1)]);
+                const uint32_t b1 = qw4a_ld32(&kv[(k_row << 8) + ((c1 ^ gid) << 3) + (tig << 1)]);
+                qw4a_mma_bf16_16816(acc, a, b0, b1);
+            }
+            const uint32_t scol = ((warp * 4u + tig) ^ (gid << 2)) << 1;
+            *reinterpret_cast<float2*>(&s_scores[(gid << 6) + scol])        = make_float2(acc[0] * sl2, acc[1] * sl2);
+            *reinterpret_cast<float2*>(&s_scores[((gid + 8u) << 6) + scol]) = make_float2(acc[2] * sl2, acc[3] * sl2);
+        }
+        __syncthreads(); // s_scores ready and K consumed before kv is overwritten with V
+
+        // Cooperative V load into shared KV buffer (disjoint from s_scores / ps / corr_smem).
+        qw4a_load_kv_tile(kv, v_pool, kpos, kbase, c8, tid, warp, lane);
+
+        // Online softmax across 64 keys: warp owns vectors `warp` and `warp + 8`.
+        {
+            const int32_t pos_a = kpos[2u * lane];
+            const int32_t pos_b = kpos[2u * lane + 1u];
+#pragma unroll
+            for (uint32_t vi = 0u; vi < 2u; ++vi) {
+                const uint32_t v     = warp + 8u * vi;
+                const uint32_t pc_sw = (lane >> 2) ^ (v & 7u);
+                if (!vact[vi]) {
+                    if (lane == 0u) {
+                        corr_smem[v] = 1.0f;
+                        l_smem[v]    = 0.0f;
+                    }
+                    *reinterpret_cast<uint32_t*>(&ps[(v << 6) + (pc_sw << 3) + ((lane & 3u) << 1)]) = 0u;
+                    continue; // warp-uniform
+                }
+                const uint32_t scol  = (lane ^ ((v & 7u) << 2)) << 1;
+                const float2   sv    = *reinterpret_cast<const float2*>(&s_scores[(v << 6) + scol]);
+                const bool     vis_a = (pos_a >= 0) && (uint32_t(pos_a) <= vt[vi]);
+                const bool     vis_b = (pos_b >= 0) && (uint32_t(pos_b) <= vt[vi]);
+                const float    sa    = vis_a ? sv.x : -qw4_inf();
+                const float    sb    = vis_b ? sv.y : -qw4_inf();
+
+                const float mt = qw4_warp_max(fmaxf(sa, sb));
+                const float mn = fmaxf(m[vi], mt);
+                float       corr;
+                float       pe_a;
+                float       pe_b;
+                if (mn == -qw4_inf()) {
+                    corr = 1.0f;
+                    pe_a = 0.0f;
+                    pe_b = 0.0f;
+                } else {
+                    corr = (m[vi] == -qw4_inf() || mn == m[vi]) ? 1.0f : exp2f(m[vi] - mn);
+                    pe_a = vis_a ? exp2f(sa - mn) : 0.0f;
+                    pe_b = vis_b ? exp2f(sb - mn) : 0.0f;
+                }
+                if (mt != -qw4_inf()) {
+                    l[vi] = fmaf(l[vi], corr, qw4_warp_sum(pe_a + pe_b));
+                    m[vi] = mn;
+                }
+                if (lane == 0u) {
+                    corr_smem[v] = corr;
+                    l_smem[v]    = l[vi];
+                }
+                const uint32_t p_packed = uint32_t(qw4_f2bf(pe_a)) | (uint32_t(qw4_f2bf(pe_b)) << 16);
+                *reinterpret_cast<uint32_t*>(&ps[(v << 6) + (pc_sw << 3) + ((lane & 3u) << 1)]) = p_packed;
+            }
+        }
+        __syncthreads(); // V, ps, corr_smem, l_smem ready
+
+        // Step B: O[16, hd] = O * corr + P[16, 64] @ V[64, hd].
+        {
+            const float corr0 = corr_smem[gid];
+            const float corr1 = corr_smem[gid + 8u];
+#pragma unroll
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                if (corr0 != 1.0f) {
+                    o[s][0] *= corr0;
+                    o[s][1] *= corr0;
+                }
+                if (corr1 != 1.0f) {
+                    o[s][2] *= corr1;
+                    o[s][3] *= corr1;
+                }
+            }
+            const uint32_t valid_k = qw4_minu(kQw4ApTcBc, n_keys - j0);
+            for (uint32_t k0 = 0u; k0 < valid_k; k0 += 16u) {
+                const uint32_t c0 = k0 >> 3;
+                const uint32_t c1 = c0 + 1u;
+                uint32_t       pa[4];
+                pa[0] = qw4a_ld32(&ps[(gid << 6) + ((c0 ^ gid) << 3) + (tig << 1)]);
+                pa[1] = qw4a_ld32(&ps[((gid + 8u) << 6) + ((c0 ^ gid) << 3) + (tig << 1)]);
+                pa[2] = qw4a_ld32(&ps[(gid << 6) + ((c1 ^ gid) << 3) + (tig << 1)]);
+                pa[3] = qw4a_ld32(&ps[((gid + 8u) << 6) + ((c1 ^ gid) << 3) + (tig << 1)]);
+
+#pragma unroll
+                for (uint32_t s = 0u; s < 4u; ++s) {
+                    const uint32_t n_sub = warp + 8u * s;
+                    if (n_sub < n_subs) {
+                        const uint32_t v_row    = k0 + (lane & 15u);
+                        const uint32_t v_col_sw = (n_sub ^ (v_row & 7u)) << 3;
+                        uint32_t       vb0;
+                        uint32_t       vb1;
+                        qw4a_ldmatrix_x2_trans(vb0, vb1, &kv[(v_row << 8) + v_col_sw]);
+                        qw4a_mma_bf16_16816(o[s], pa, vb0, vb1);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- epilogue: out = rA(rA(o / l) * rA(sigmoid(gate))) ----
+    const uint32_t v0     = gid;
+    const uint32_t v1     = gid + 8u;
+    const float    inv0   = (v0 < nv && l_smem[v0] > 0.0f) ? (1.0f / l_smem[v0]) : 0.0f;
+    const float    inv1   = (v1 < nv && l_smem[v1] > 0.0f) ? (1.0f / l_smem[v1]) : 0.0f;
+    const uint32_t r0_abs = r_lo + v0 / nh;
+    const uint32_t h0_abs = h0 + v0 % nh;
+    const uint32_t r1_abs = r_lo + v1 / nh;
+    const uint32_t h1_abs = h0 + v1 % nh;
+
+#pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const uint32_t n_sub = warp + 8u * s;
+        if (n_sub < n_subs) {
+            const uint32_t d0 = n_sub * 8u + tig * 2u;
+            if (v0 < nv) {
+                const uint64_t goff0 = uint64_t(r0_abs) * p.g_row_stride + uint64_t(h0_abs) * p.g_head_stride + d0;
+                const uint64_t ooff0 = uint64_t(r0_abs) * p.o_row_stride + uint64_t(h0_abs) * p.o_head_stride + d0;
+                const float    ov0   = qw4_rA(o[s][0] * inv0);
+                const float    ov1   = qw4_rA(o[s][1] * inv0);
+                const float    gv0   = qw4_rA(qw4_sigmoid(qw4_bf2f(gate[goff0])));
+                const float    gv1   = qw4_rA(qw4_sigmoid(qw4_bf2f(gate[goff0 + 1u])));
+                out[ooff0]           = qw4_f2bf(ov0 * gv0);
+                out[ooff0 + 1u]      = qw4_f2bf(ov1 * gv1);
+            }
+            if (v1 < nv) {
+                const uint64_t goff1 = uint64_t(r1_abs) * p.g_row_stride + uint64_t(h1_abs) * p.g_head_stride + d0;
+                const uint64_t ooff1 = uint64_t(r1_abs) * p.o_row_stride + uint64_t(h1_abs) * p.o_head_stride + d0;
+                const float    ov2   = qw4_rA(o[s][2] * inv1);
+                const float    ov3   = qw4_rA(o[s][3] * inv1);
+                const float    gv2   = qw4_rA(qw4_sigmoid(qw4_bf2f(gate[goff1])));
+                const float    gv3   = qw4_rA(qw4_sigmoid(qw4_bf2f(gate[goff1 + 1u])));
+                out[ooff1]           = qw4_f2bf(ov2 * gv2);
+                out[ooff1 + 1u]      = qw4_f2bf(ov3 * gv3);
+            }
+        }
+    }
+}
+
 } // namespace stator::qwen4::detail
 
 namespace stator::qwen4::prefill::detail {
+
+namespace {
+
+inline bool qsa_tc_enabled() noexcept {
+    return !::stator::qwen4::prefill::env_value_disables(std::getenv("STATOR_NO_V10_QSA_TC"));
+}
+
+} // namespace
 
 Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint16_t* q, const uint16_t* gate,
                                const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
@@ -285,11 +601,20 @@ Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint1
     tl.n_hchunks = q4::qw4_ceil_div(tl.group, tl.hg);
     tl.br        = p.sparse != 0u ? 1u : (kAttnVecs / tl.hg);
     const dim3 grid(q4::qw4_ceil_div(p.rows, tl.br), p.hk * tl.n_hchunks);
-    q4::qw4_qsa_attn_prefill<<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
-        q, gate, k_pool, v_pool, page_table, sel, sel_count, out, p, tl);
+    const bool use_tc = (p.sparse == 0u) && (p.head_dim >= 16u) && ((p.head_dim % 16u) == 0u) &&
+                        (p.head_dim <= QW4_ATTN_MAX_HEAD_DIM) && qsa_tc_enabled();
+    if (use_tc) {
+        q4::qw4_qsa_attn_prefill_tc<<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
+            q, gate, k_pool, v_pool, page_table, out, p, tl);
+    } else {
+        q4::qw4_qsa_attn_prefill<<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
+            q, gate, k_pool, v_pool, page_table, sel, sel_count, out, p, tl);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("qw4_qsa_attn_prefill: ") + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::CudaError,
+                           std::string(use_tc ? "qw4_qsa_attn_prefill_tc: " : "qw4_qsa_attn_prefill: ") +
+                               cudaGetErrorString(e));
     }
     return Status::Ok();
 }
