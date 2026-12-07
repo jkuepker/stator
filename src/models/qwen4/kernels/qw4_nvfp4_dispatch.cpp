@@ -2,7 +2,8 @@
 // (stator::qwen4::nvfp4). Pure C++20 host translation unit: argument validation, the STATOR_NO_V03_NVFP4_MMA rollback
 // flag, and orchestration of the launchers in qw4_nvfp4_exact.cu / qw4_nvfp4_mma.cu plus the exact Qwen4Kernels
 // dispatchers (bf16_gemv / route / swiglu / union / combine) and the prefill BF16 helpers (cuBLASLt GEMM, bitwise
-// any-rows GEMV replica). See qw4_nvfp4_dispatch.hpp for the contracts.
+// any-rows GEMV replica). See qw4_nvfp4_dispatch.hpp for the contracts. v0.9.0: STATOR_NO_V09_NVFP4_VEC16 rollback,
+// vec16 routing of the exact GEMV / routed experts, nvfp4_gemv_multi_exact and nvfp4_swiglu_gemv_exact.
 //
 // Ordering guarantees: every view is validated for the full row count BEFORE the first launch, and the combine
 // (+ fused HcWrite), the only caller-visible write, is always the last launch.
@@ -45,6 +46,12 @@ inline bool has(const BufferView& v, uint64_t bytes) noexcept {
 
 inline bool aligned(const BufferView& v, uint64_t align) noexcept {
     return (v.dev_addr % align) == 0u;
+}
+
+// v0.9.0 vec16 weight preconditions: 16-byte aligned packed E2M1 rows (k % 64 == 0 keeps every row aligned) and
+// 2-byte aligned E4M3 scale pairs. Shared by every view of the weights => identical for every row count (G0).
+inline bool v16_weights(const BufferView& w, const BufferView& s_block) noexcept {
+    return aligned(w, 16u) && aligned(s_block, 2u);
 }
 
 inline uint32_t or_default(uint32_t v, uint32_t d) noexcept {
@@ -474,6 +481,10 @@ bool dense_w4a8_enabled() noexcept {
     return !env_value_disables(std::getenv(kDenseW4A8DisableEnv)); // re-read on every call
 }
 
+bool vec16_enabled() noexcept {
+    return !env_value_disables(std::getenv(kVec16DisableEnv)); // re-read on every call (tests toggle it at runtime)
+}
+
 bool hw_fp4_mma_enabled() noexcept {
     // Re-read env on every call (tests toggle it at runtime); opt-in on >= sm_120, explicit disable wins.
     return env_value_disables(std::getenv(kHwFp4MmaEnableEnv)) &&
@@ -518,9 +529,13 @@ Status Nvfp4ExpertWeights::bind_stacked(const BufferView& gate_data, const Buffe
 }
 
 // =================================================================================================================
-// Exact GEMV (any rows, 8-row launches)
+// Exact GEMV (any rows, 8-row launches; v0.9.0 vec16: 16-row launches)
 // =================================================================================================================
-Status nvfp4_gemv_exact(CudaStream& s, const Nvfp4GemvArgs& a) {
+namespace {
+
+// Every precondition of nvfp4_gemv_exact (InvalidArgument), shared by the multi / fused entrypoints so that they
+// validate every view before their first launch.
+Status check_gemv(const Nvfp4GemvArgs& a) {
     const uint32_t xs = or_default(a.x_stride, a.k);
     const uint32_t ys = or_default(a.y_stride, a.n);
     const uint32_t hs = or_default(a.hc_row_stride, a.hc_count * a.n);
@@ -533,8 +548,7 @@ Status nvfp4_gemv_exact(CudaStream& s, const Nvfp4GemvArgs& a) {
     QW4N_REQUIRE(has(a.w, Nvfp4ExpertWeights::data_bytes(1u, a.n, a.k)), "nvfp4_gemv: weight view too small");
     QW4N_REQUIRE(has(a.s_block, Nvfp4ExpertWeights::block_scale_bytes(1u, a.n, a.k)),
                  "nvfp4_gemv: block-scale view too small");
-    const bool tptr = a.s_tensor.valid();
-    if (tptr) {
+    if (a.s_tensor.valid()) {
         QW4N_REQUIRE(a.s_tensor.size >= 4u && aligned(a.s_tensor, 4u), "nvfp4_gemv: s_tensor must be F32 [1], aligned");
     }
     QW4N_REQUIRE(has(a.x, span(a.rows, xs, a.k, 2u)), "nvfp4_gemv: x view too small");
@@ -545,7 +559,100 @@ Status nvfp4_gemv_exact(CudaStream& s, const Nvfp4GemvArgs& a) {
         QW4N_REQUIRE(has(a.hc_x, span(a.rows, hs, a.hc_count * a.n, 2u)), "nvfp4_gemv: hc_x view too small");
         QW4N_REQUIRE(has(a.hc_inj, span(a.rows, is, a.hc_count, 2u)), "nvfp4_gemv: hc_inj view too small");
     }
-    void* st = s.raw_stream();
+    return Status::Ok();
+}
+
+// Projection i of a multi-GEMV as a standalone nvfp4_gemv_exact argument set (BF16 output, no HcWrite).
+Nvfp4GemvArgs multi_proj_args(const Nvfp4MultiGemvArgs& a, uint32_t i) noexcept {
+    const Nvfp4ProjView& p = a.proj[i];
+    Nvfp4GemvArgs        g{};
+    g.x            = a.x;
+    g.w            = p.w;
+    g.s_block      = p.s_block;
+    g.s_tensor     = p.s_tensor;
+    g.y            = p.y;
+    g.rows         = a.rows;
+    g.n            = p.n;
+    g.k            = a.k;
+    g.x_stride     = a.x_stride;
+    g.y_stride     = p.y_stride;
+    g.tensor_scale = p.tensor_scale;
+    return g;
+}
+
+// Gate (which == 0) / up (which == 1) projection of a fused SwiGLU as a standalone nvfp4_gemv_exact argument set.
+Nvfp4GemvArgs swiglu_proj_args(const Nvfp4SwigluGemvArgs& a, uint32_t which) noexcept {
+    Nvfp4GemvArgs g{};
+    g.x        = a.x;
+    g.rows     = a.rows;
+    g.n        = a.n;
+    g.k        = a.k;
+    g.x_stride = a.x_stride;
+    if (which == 0u) {
+        g.w            = a.w_gate;
+        g.s_block      = a.s_gate_block;
+        g.s_tensor     = a.s_gate_tensor;
+        g.y            = a.g;
+        g.y_stride     = a.g_stride;
+        g.tensor_scale = a.gate_tensor_scale;
+    } else {
+        g.w            = a.w_up;
+        g.s_block      = a.s_up_block;
+        g.s_tensor     = a.s_up_tensor;
+        g.y            = a.u;
+        g.y_stride     = a.u_stride;
+        g.tensor_scale = a.up_tensor_scale;
+    }
+    return g;
+}
+
+inline const float* tensor_ptr(const BufferView& st) noexcept {
+    return st.valid() ? st.dev_ptr<const float>() : nullptr;
+}
+
+} // namespace
+
+Status nvfp4_gemv_exact(CudaStream& s, const Nvfp4GemvArgs& a) {
+    QW4N_TRY(check_gemv(a));
+    const uint32_t xs   = or_default(a.x_stride, a.k);
+    const uint32_t ys   = or_default(a.y_stride, a.n);
+    const uint32_t hs   = or_default(a.hc_row_stride, a.hc_count * a.n);
+    const uint32_t is   = or_default(a.inj_stride, a.hc_count);
+    const uint32_t yb   = a.out_f32 ? 4u : 2u;
+    const bool     tptr = a.s_tensor.valid();
+    void*          st   = s.raw_stream();
+    if (vec16_enabled() && v16_weights(a.w, a.s_block)) {
+        // v0.9.0 vec16: 16-row launches for every row count (the per-row sequence never depends on the slice size).
+        for (uint32_t r0 = 0u; r0 < a.rows; r0 += kNvfp4GemvMaxRows) {
+            const uint32_t              rr = min_u32(kNvfp4GemvMaxRows, a.rows - r0);
+            detail::Qw4Nvfp4V16GemvParams p{};
+            p.n_proj               = 1u;
+            p.k                    = a.k;
+            p.rows                 = rr;
+            p.x_stride             = xs;
+            p.out_f32              = a.out_f32 ? 1u : 0u;
+            p.hc_fuse              = a.hc_fuse ? 1u : 0u;
+            p.hc_count             = a.hc_count;
+            p.hc_row_stride        = hs;
+            p.inj_stride           = is;
+            p.proj[0].w            = a.w.dev_ptr<const uint8_t>();
+            p.proj[0].s_block      = a.s_block.dev_ptr<const uint8_t>();
+            p.proj[0].s_tensor     = tptr ? a.s_tensor.dev_ptr<const float>() : nullptr;
+            p.proj[0].y            = a.y.slice(uint64_t(r0) * ys * yb, span(rr, ys, a.n, yb)).dev_ptr<void>();
+            p.proj[0].n            = a.n;
+            p.proj[0].y_stride     = ys;
+            p.proj[0].tensor_scale = a.tensor_scale;
+            const BufferView xv    = a.x.slice(uint64_t(r0) * xs * 2u, span(rr, xs, a.k, 2u));
+            uint16_t*        hx    = a.hc_fuse ? a.hc_x.slice(uint64_t(r0) * hs * 2u, span(rr, hs, a.hc_count * a.n, 2u))
+                                                  .dev_ptr<uint16_t>()
+                                            : nullptr;
+            const uint16_t*  hi    = a.hc_fuse ? a.hc_inj.slice(uint64_t(r0) * is * 2u, span(rr, is, a.hc_count, 2u))
+                                                  .dev_ptr<const uint16_t>()
+                                            : nullptr;
+            QW4N_TRY(detail::launch_nvfp4_gemv_v16(st, p, xv.dev_ptr<const uint16_t>(), hx, hi));
+        }
+        return Status::Ok();
+    }
     // rows <= 8: one launch (unchanged); rows > 8: 16-row slices (qw4_nvfp4_gemv<16>), every view advanced by
     // r0 * stride exactly like the 8-row slicing. Rows-exact: the per-row sequence never depends on the slice size.
     const uint32_t step = a.rows > QW4_MAX_ROWS ? kNvfp4GemvMaxRows : QW4_MAX_ROWS;
@@ -581,6 +688,95 @@ Status nvfp4_gemv_exact(CudaStream& s, const Nvfp4GemvArgs& a) {
 }
 
 // =================================================================================================================
+// v0.9.0 multi-GEMV (1..4 projections sharing x) and fused shared-expert gate + up + SwiGLU
+// =================================================================================================================
+Status nvfp4_gemv_multi_exact(CudaStream& s, const Nvfp4MultiGemvArgs& a) {
+    QW4N_REQUIRE(a.n_proj >= 1u && a.n_proj <= kNvfp4MultiMaxProj, "nvfp4_gemv_multi: n_proj must be 1..4");
+    bool fused = vec16_enabled();
+    for (uint32_t i = 0u; i < a.n_proj; ++i) {
+        QW4N_TRY(check_gemv(multi_proj_args(a, i))); // every view of every projection before the first launch
+        fused = fused && v16_weights(a.proj[i].w, a.proj[i].s_block);
+    }
+    if (!fused) {
+        // Rollback / non-vec16 weights: exactly the separate calls (BITWISE == by construction).
+        for (uint32_t i = 0u; i < a.n_proj; ++i) {
+            QW4N_TRY(nvfp4_gemv_exact(s, multi_proj_args(a, i)));
+        }
+        return Status::Ok();
+    }
+    const uint32_t xs = or_default(a.x_stride, a.k);
+    void*          st = s.raw_stream();
+    for (uint32_t r0 = 0u; r0 < a.rows; r0 += kNvfp4GemvMaxRows) {
+        const uint32_t                rr = min_u32(kNvfp4GemvMaxRows, a.rows - r0);
+        detail::Qw4Nvfp4V16GemvParams p{};
+        p.n_proj   = a.n_proj;
+        p.k        = a.k;
+        p.rows     = rr;
+        p.x_stride = xs;
+        for (uint32_t i = 0u; i < a.n_proj; ++i) {
+            const Nvfp4ProjView& v  = a.proj[i];
+            const uint32_t       ys = or_default(v.y_stride, v.n);
+            p.proj[i].w             = v.w.dev_ptr<const uint8_t>();
+            p.proj[i].s_block       = v.s_block.dev_ptr<const uint8_t>();
+            p.proj[i].s_tensor      = tensor_ptr(v.s_tensor);
+            p.proj[i].y             = v.y.slice(uint64_t(r0) * ys * 2u, span(rr, ys, v.n, 2u)).dev_ptr<void>();
+            p.proj[i].n             = v.n;
+            p.proj[i].y_stride      = ys;
+            p.proj[i].tensor_scale  = v.tensor_scale;
+        }
+        const BufferView xv = a.x.slice(uint64_t(r0) * xs * 2u, span(rr, xs, a.k, 2u));
+        QW4N_TRY(detail::launch_nvfp4_gemv_v16(st, p, xv.dev_ptr<const uint16_t>(), nullptr, nullptr));
+    }
+    return Status::Ok();
+}
+
+Status nvfp4_swiglu_gemv_exact(CudaStream& s, const Nvfp4SwigluGemvArgs& a) {
+    const Nvfp4GemvArgs gg = swiglu_proj_args(a, 0u);
+    const Nvfp4GemvArgs gu = swiglu_proj_args(a, 1u);
+    QW4N_TRY(check_gemv(gg));
+    QW4N_TRY(check_gemv(gu));
+    const uint32_t hs = or_default(a.h_stride, a.n);
+    QW4N_REQUIRE(hs >= a.n && has(a.h, span(a.rows, hs, a.n, 2u)) && aligned(a.h, 2u),
+                 "nvfp4_swiglu_gemv: h view too small / misaligned (h_stride >= n)");
+    const uint32_t xs = or_default(a.x_stride, a.k);
+    const uint32_t gs = or_default(a.g_stride, a.n);
+    const uint32_t us = or_default(a.u_stride, a.n);
+    void*          st = s.raw_stream();
+    if (vec16_enabled() && v16_weights(a.w_gate, a.s_gate_block) && v16_weights(a.w_up, a.s_up_block)) {
+        for (uint32_t r0 = 0u; r0 < a.rows; r0 += kNvfp4GemvMaxRows) {
+            const uint32_t                  rr = min_u32(kNvfp4GemvMaxRows, a.rows - r0);
+            detail::Qw4Nvfp4V16SwigluParams p{};
+            p.w_gate   = a.w_gate.dev_ptr<const uint8_t>();
+            p.sb_gate  = a.s_gate_block.dev_ptr<const uint8_t>();
+            p.st_gate  = tensor_ptr(a.s_gate_tensor);
+            p.w_up     = a.w_up.dev_ptr<const uint8_t>();
+            p.sb_up    = a.s_up_block.dev_ptr<const uint8_t>();
+            p.st_up    = tensor_ptr(a.s_up_tensor);
+            p.g        = a.g.slice(uint64_t(r0) * gs * 2u, span(rr, gs, a.n, 2u)).dev_ptr<uint16_t>();
+            p.u        = a.u.slice(uint64_t(r0) * us * 2u, span(rr, us, a.n, 2u)).dev_ptr<uint16_t>();
+            p.h        = a.h.slice(uint64_t(r0) * hs * 2u, span(rr, hs, a.n, 2u)).dev_ptr<uint16_t>();
+            p.n        = a.n;
+            p.k        = a.k;
+            p.rows     = rr;
+            p.x_stride = xs;
+            p.g_stride = gs;
+            p.u_stride = us;
+            p.h_stride = hs;
+            p.ts_gate  = a.gate_tensor_scale;
+            p.ts_up    = a.up_tensor_scale;
+            const BufferView xv = a.x.slice(uint64_t(r0) * xs * 2u, span(rr, xs, a.k, 2u));
+            QW4N_TRY(detail::launch_nvfp4_swiglu_v16(st, p, xv.dev_ptr<const uint16_t>()));
+        }
+        return Status::Ok();
+    }
+    // Rollback / non-vec16 weights: literally the unfused reference sequence.
+    QW4N_TRY(nvfp4_gemv_exact(s, gg));
+    QW4N_TRY(nvfp4_gemv_exact(s, gu));
+    return detail::launch_nvfp4_swiglu_ew(st, a.g.dev_ptr<const uint16_t>(), a.u.dev_ptr<const uint16_t>(),
+                                          a.h.dev_ptr<uint16_t>(), a.rows, a.n, gs, us, hs);
+}
+
+// =================================================================================================================
 // Exact routed experts (R = 1..8)
 // =================================================================================================================
 Status nvfp4_moe_gate_up_exact(CudaStream& s, const Nvfp4MoeGateUpArgs& a) {
@@ -597,6 +793,13 @@ Status nvfp4_moe_gate_up_exact(CudaStream& s, const Nvfp4MoeGateUpArgs& a) {
                  "nvfp4_moe_gate_up: routing views too small");
     QW4N_REQUIRE(has(a.h, P * a.ew.d_ff * 2u), "nvfp4_moe_gate_up: h view too small");
     const detail::Qw4Nvfp4ExpertParams p{a.rows, a.top_k, a.ew.d_model, a.ew.d_ff, xs, a.ew.n_experts, 0u, 0u};
+    // v0.9.0 vec16: the choice depends only on the (shared) weight views, never on rows => R = 1 and R = 2..8 agree.
+    if (vec16_enabled() && v16_weights(a.ew.w_gate, a.ew.s_gate_block) && v16_weights(a.ew.w_up, a.ew.s_up_block)) {
+        return detail::launch_nvfp4_moe_gate_up_v16(
+            s.raw_stream(), p, a.rows * a.top_k, a.x.dev_ptr<const uint16_t>(), a.ids.dev_ptr<const int32_t>(),
+            a.union_ids.dev_ptr<const int32_t>(), a.union_count.dev_ptr<const uint32_t>(), expert_ptrs(a.ew),
+            a.h.dev_ptr<uint16_t>());
+    }
     return detail::launch_nvfp4_moe_gate_up(s.raw_stream(), p, a.rows * a.top_k, a.x.dev_ptr<const uint16_t>(),
                                             a.ids.dev_ptr<const int32_t>(), a.union_ids.dev_ptr<const int32_t>(),
                                             a.union_count.dev_ptr<const uint32_t>(), expert_ptrs(a.ew),
@@ -615,6 +818,12 @@ Status nvfp4_moe_down_exact(CudaStream& s, const Nvfp4MoeDownArgs& a) {
                  "nvfp4_moe_down: routing views too small");
     QW4N_REQUIRE(has(a.y, P * a.ew.d_model * 2u), "nvfp4_moe_down: y view too small");
     const detail::Qw4Nvfp4ExpertParams p{a.rows, a.top_k, a.ew.d_model, a.ew.d_ff, a.ew.d_ff, a.ew.n_experts, 0u, 0u};
+    if (vec16_enabled() && v16_weights(a.ew.w_down, a.ew.s_down_block)) {
+        return detail::launch_nvfp4_moe_down_v16(
+            s.raw_stream(), p, a.rows * a.top_k, a.h.dev_ptr<const uint16_t>(), a.ids.dev_ptr<const int32_t>(),
+            a.weights.dev_ptr<const uint16_t>(), a.union_ids.dev_ptr<const int32_t>(),
+            a.union_count.dev_ptr<const uint32_t>(), expert_ptrs(a.ew), a.y.dev_ptr<uint16_t>());
+    }
     return detail::launch_nvfp4_moe_down(s.raw_stream(), p, a.rows * a.top_k, a.h.dev_ptr<const uint16_t>(),
                                          a.ids.dev_ptr<const int32_t>(), a.weights.dev_ptr<const uint16_t>(),
                                          a.union_ids.dev_ptr<const int32_t>(), a.union_count.dev_ptr<const uint32_t>(),
@@ -632,15 +841,38 @@ Status nvfp4_moe_exact(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayer
     Bf16GemvArgs g{};
     g.x = a.x; g.w = a.w_router; g.y = a.logits; g.rows = a.rows; g.n = E; g.k = D;
     QW4N_TRY(k.bf16_gemv(s, g));
-    QW4N_TRY(run_sh_exact(k, s, sh_proj(a, 0u), a.x, a.sh_g, a.rows));
-    QW4N_TRY(run_sh_exact(k, s, sh_proj(a, 1u), a.x, a.sh_u, a.rows));
+    // v0.9.0: NVFP4_G16 shared gate AND up => one fused gate + up + SwiGLU (writes sh_g / sh_u / sh_h, BITWISE ==
+    // the unfused nvfp4_gemv_exact x 2 + swiglu below; it falls back to exactly that sequence when not fusable).
+    const bool fuse_sh = a.sh_gate_quant == QuantKind::NVFP4_G16 && a.sh_up_quant == QuantKind::NVFP4_G16;
+    if (fuse_sh) {
+        Nvfp4SwigluGemvArgs fs{};
+        fs.x             = a.x;
+        fs.w_gate        = a.w_sh_gate;
+        fs.s_gate_block  = a.sh_gate_aux1;
+        fs.s_gate_tensor = a.sh_gate_aux2;
+        fs.w_up          = a.w_sh_up;
+        fs.s_up_block    = a.sh_up_aux1;
+        fs.s_up_tensor   = a.sh_up_aux2;
+        fs.g             = a.sh_g;
+        fs.u             = a.sh_u;
+        fs.h             = a.sh_h;
+        fs.rows          = a.rows;
+        fs.n             = Is;
+        fs.k             = D;
+        QW4N_TRY(nvfp4_swiglu_gemv_exact(s, fs));
+    } else {
+        QW4N_TRY(run_sh_exact(k, s, sh_proj(a, 0u), a.x, a.sh_g, a.rows));
+        QW4N_TRY(run_sh_exact(k, s, sh_proj(a, 1u), a.x, a.sh_u, a.rows));
+    }
     g.w = a.w_sh_gate_scalar; g.y = a.sh_gate; g.n = 1u;
     QW4N_TRY(k.bf16_gemv(s, g));
 
     const MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, a.rows, E, a.top_k, E};
     QW4N_TRY(k.moe_route(s, ra));
-    const SwigluArgs sw{a.sh_g, a.sh_u, a.sh_h, a.rows, Is, 0u, 0u, 0u};
-    QW4N_TRY(k.swiglu(s, sw));
+    if (!fuse_sh) {
+        const SwigluArgs sw{a.sh_g, a.sh_u, a.sh_h, a.rows, Is, 0u, 0u, 0u};
+        QW4N_TRY(k.swiglu(s, sw));
+    }
 
     const MoeUnionArgs ua{a.ids, a.union_ids, a.union_count, a.rows, a.top_k, E};
     QW4N_TRY(k.moe_union(s, ua));

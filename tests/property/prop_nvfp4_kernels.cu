@@ -43,6 +43,17 @@
 //      nvfp4_moe_mma (rows 1 / 16 / 48) vs per-stage and end-to-end FP64 oracles, tensor-core stage evidence from
 //      scratch, unsupported QuantKind => InvalidArgument, G0 rows-exact (R = 8 vs 1-row BITWISE) with NVFP4 / FP8
 //      shared experts; K % 256 != 0 (scalar dot path) and K = 1984 / 2112 (opt-in SMEM vs __ldg) 16-row slices.
+//   P13 v0.9.0 vec16 exact kernels: STATOR_NO_V09_NVFP4_VEC16 live toggling (never cached); G0 R = 1..16 BITWISE
+//      == 1-row calls + FP64 oracle (<= 2e-2) for Qwen4 dims (256x8192, 8192x256, 512x2048, 2048x512, 8192x2048,
+//      4096x2048, 2048x4096, 640x2048) and every lanes/row geometry (2..16-lane sub-warps, 1 warp, 2 / 4 / 8 warps,
+//      partial final steps, N % rows-per-block != 0, 16B / 4B x rows, x + 4 / 8 B); w + 2 / 4 / 8 B and s_block + 1 B
+//      fall back BITWISE == the rollback output; x + 2 B => InvalidArgument; rollback G0; nvfp4_swiglu_gemv_exact
+//      g / u / h BITWISE == gemv + gemv + swiglu (R = 1..16, sub-warp / 1-warp / multi-warp, unfused fallback,
+//      rollback); nvfp4_gemv_multi_exact BITWISE == separate calls (QKV [4096, 512, 512], 2- / 3- / 4-way mixed
+//      geometries at K = 256 / 512 / 2048 / 4096 / 8192, misaligned projection, rollback); nvfp4_moe_exact at
+//      D = 2048 / I = 512 / I_s = 512 with NVFP4 shared experts: R-row == 1-row BITWISE and fused shared expert ==
+//      unfused BITWISE; cold-cap CUDA Graph capture of every vec16 family (no attribute call, cap un-armed, BITWISE
+//      == uncaptured) and warm capture.
 //
 // Seed / trials: SplitMix64; `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED, `--trials <u32>` / `--trials=<u32>` /
 // STATOR_PROP_TRIALS. Each property reseeds from (seed, property id), so a failure replays with the printed command.
@@ -3611,6 +3622,600 @@ void prop_gemv16_and_shared_moe(uint32_t trials) {
     }
 }
 
+// =================================================================================================================
+// P13: v0.9.0 vec16 exact GEMV / MoE + fusion
+// =================================================================================================================
+constexpr uint32_t kP13Rows = 16; // R = 1..16 (kNvfp4GemvMaxRows)
+
+// One NVFP4_G16 [n, k] matrix (random codes, s_tensor ~ 0.17 / sqrt(k)) with its packed weights placed `w_off` bytes
+// and its aux (block scales | pad | s_tensor) `sb_off` bytes into their buffers (misalignment => legacy fallback).
+// s_tensor is bound only when 4-byte aligned (else passed as the scalar tensor_scale: same value).
+struct NvMat {
+    QProj      q;
+    Buf        wb, ab;
+    BufferView w, sb, st;
+    float      ts = 1.0f;
+};
+
+NvMat make_nvmat(uint32_t n, uint32_t k, uint32_t w_off, uint32_t sb_off) {
+    NvMat m;
+    m.q = random_qproj(1, n, k, 0.17f / std::sqrt(float(k)));
+    std::vector<uint8_t> wv(size_t(w_off) + m.q.data.size(), 0u), av(size_t(sb_off) + m.q.aux.size(), 0u);
+    std::memcpy(wv.data() + w_off, m.q.data.data(), m.q.data.size());
+    std::memcpy(av.data() + sb_off, m.q.aux.data(), m.q.aux.size());
+    m.wb               = upload(wv);
+    m.ab               = upload(av);
+    m.w                = m.wb.at(w_off, m.q.data.size());
+    m.sb               = m.ab.at(sb_off, NvW::block_scale_bytes(1, n, k));
+    const uint64_t sto = uint64_t(sb_off) + NvW::tensor_scale_offset(1, n, k);
+    if ((sto % 4u) == 0u) {
+        m.st = m.ab.at(sto, 4u);
+    }
+    m.ts = m.q.st(0);
+    return m;
+}
+
+// kP13Rows activation rows (BF16 U(-1, 1)) with row stride xs, the first row `off` bytes into the buffer.
+struct XAct {
+    std::vector<uint16_t> h; // [kP13Rows, xs]
+    Buf                   b;
+    uint32_t              xs = 0, k = 0, off = 0;
+    BufferView            rows(uint32_t r0, uint32_t rr) const {
+        return b.at(off + uint64_t(r0) * xs * 2u, (uint64_t(rr - 1u) * xs + k) * 2u);
+    }
+    float at(uint32_t r, uint32_t kk) const { return bf2f(h[size_t(r) * xs + kk]); }
+};
+
+XAct make_xact(uint32_t k, uint32_t xs, uint32_t off) {
+    XAct x;
+    x.xs  = xs;
+    x.k   = k;
+    x.off = off;
+    x.h   = rand_bf16(size_t(kP13Rows) * xs, -1.0f, 1.0f);
+    std::vector<uint16_t> buf(size_t(off / 2u) + x.h.size(), 0u);
+    std::copy(x.h.begin(), x.h.end(), buf.begin() + std::ptrdiff_t(off / 2u));
+    x.b = upload(buf);
+    return x;
+}
+
+nv::Nvfp4GemvArgs p13_gemv(const NvMat& m, const BufferView& x, const BufferView& y, uint32_t rows, uint32_t n,
+                           uint32_t k, uint32_t xs) {
+    nv::Nvfp4GemvArgs a{};
+    a.x            = x;
+    a.w            = m.w;
+    a.s_block      = m.sb;
+    a.s_tensor     = m.st;
+    a.y            = y;
+    a.rows         = rows;
+    a.n            = n;
+    a.k            = k;
+    a.x_stride     = xs;
+    a.tensor_scale = m.ts;
+    return a;
+}
+
+Status p13_run_gemv(const nv::Nvfp4GemvArgs& a) {
+    return run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_exact(s, a); });
+}
+
+// FP64 oracle max_abs of BF16 rows `rows_chk` of y (row stride n) vs w64 . x.
+Err p13_oracle(const NvMat& m, const XAct& x, const uint16_t* y, uint32_t n, uint32_t k,
+               const std::vector<uint32_t>& rows_chk) {
+    std::vector<double> ref(rows_chk.size() * n, 0.0), got(rows_chk.size() * n, 0.0);
+    for (size_t i = 0; i < rows_chk.size(); ++i) {
+        const uint32_t r = rows_chk[i];
+        for (uint32_t j = 0; j < n; ++j) {
+            double acc = 0.0;
+            for (uint32_t kk = 0; kk < k; ++kk) {
+                acc += m.q.w64(0, j, kk) * double(x.at(r, kk));
+            }
+            ref[i * n + j] = acc;
+            got[i * n + j] = double(bf2f(y[size_t(r) * n + j]));
+        }
+    }
+    return measure(ref.size(), [&](size_t i) { return got[i]; }, [&](size_t i) { return ref[i]; });
+}
+
+// R = 1..16 nvfp4_gemv_exact on the first R rows == kP13Rows 1-row calls, BITWISE. Writes the 1-row outputs to `ref`.
+bool p13_gemv_g0(const std::string& nm, const NvMat& m, uint32_t n, uint32_t k, const XAct& x, bool oracle,
+                 std::vector<uint16_t>* ref) {
+    Buf  y1  = make_buf(uint64_t(kP13Rows) * n * 2u);
+    bool ok1 = true;
+    for (uint32_t r = 0; r < kP13Rows; ++r) {
+        ok1 = ok1 && p13_run_gemv(p13_gemv(m, x.rows(r, 1u), y1.at(uint64_t(r) * n * 2u, uint64_t(n) * 2u), 1u, n,
+                                           k, 0u))
+                         .ok();
+    }
+    bool     g0 = true;
+    uint32_t bad = 0;
+    for (uint32_t R = 1; R <= kP13Rows; ++R) {
+        Buf          y  = make_buf(uint64_t(R) * n * 2u);
+        const Status st = p13_run_gemv(p13_gemv(m, x.rows(0u, R), y.view(), R, n, k, x.xs));
+        if (!st.ok() || !same(y, y1, uint64_t(R) * n * 2u) || !guards_ok(y)) {
+            g0  = false;
+            bad = bad == 0u ? R : bad;
+        }
+    }
+    const bool ok = check(ok1 && g0 && guards_ok(y1), "%s: R=1..16 BITWISE == 1-row calls (first failing R=%u)",
+                          nm.c_str(), bad);
+    if (oracle) {
+        tol(nm + " vs FP64 dequant oracle (rows 0, 7, 15)",
+            p13_oracle(m, x, y1.as<uint16_t>(), n, k, {0u, 7u, kP13Rows - 1u}), 2e-2, -1.0);
+    }
+    if (ref != nullptr) {
+        ref->assign(y1.as<uint16_t>(), y1.as<uint16_t>() + size_t(kP13Rows) * n);
+    }
+    return ok;
+}
+
+// Sets / clears the vec16 rollback flag (the caller restores the original value in main()).
+void p13_rollback(bool on) {
+    if (on) {
+        setenv(nv::kVec16DisableEnv, "1", 1);
+    } else {
+        unsetenv(nv::kVec16DisableEnv);
+    }
+}
+
+// (a) every vec16 geometry: Qwen4 dims (sub-warp K = 256 / 512, small-N multi-warp 2 / 8 warps, one warp per row) +
+// small-K sub-warps (2 / 4 / 16 lanes), partial final steps, N not a multiple of rows / block, 16-lane K = 16384.
+void p13_gemv_shapes(uint32_t trials) {
+    struct Shape {
+        uint32_t n, k;
+    };
+    static const Shape kShapes[] = {{256, 8192}, {8192, 256}, {512, 2048}, {2048, 512}, {8192, 2048}, {4096, 2048},
+                                    {2048, 4096}, {640, 2048}, {7, 64},    {136, 192},  {64, 960},   {300, 1984},
+                                    {512, 3072}, {100, 4096}, {33, 16384}, {1, 512},    {9, 1024},   {520, 2048}};
+    const uint32_t      n_shapes = uint32_t(sizeof(kShapes) / sizeof(kShapes[0]));
+    for (uint32_t t = 0; t < n_shapes + trials; ++t) {
+        const bool     fixed = t < n_shapes;
+        const uint32_t n     = fixed ? kShapes[t].n : g_rng.range(1u, 700u);
+        const uint32_t k     = fixed ? kShapes[t].k : 64u * g_rng.range(1u, 72u);
+        // 16B-aligned rows, 4B-aligned rows (x_stride % 8 != 0) and +4 / +8 byte base offsets.
+        const uint32_t xs  = (t % 3u) == 1u ? k + 2u * g_rng.range(1u, 3u) : k + 8u * g_rng.below(2u);
+        const uint32_t off = 4u * (t % 3u);
+        const NvMat    m   = make_nvmat(n, k, 0u, 0u);
+        const XAct     x   = make_xact(k, xs, off);
+        p13_gemv_g0(fmt("P13a[%u] n=%u k=%u lanes=%u xs=%u x+%uB", t, n, k, nv::detail::nvfp4_v16_lanes(n, k), xs, off),
+                    m, n, k, x, true, nullptr);
+    }
+}
+
+// (b) non-vec16 weights (w + 2 / 4 / 8 B, s_block + 1 B) fall back to the legacy kernels: G0 holds, output BITWISE ==
+// the same call with STATOR_NO_V09_NVFP4_VEC16=1, FP64 oracle; x + 2 B => InvalidArgument; rollback G0 + oracle.
+void p13_gemv_fallback_rollback() {
+    struct Mis {
+        uint32_t n, k, w_off, sb_off;
+    };
+    static const Mis kMis[] = {{512, 2048, 2, 0}, {2048, 512, 4, 0}, {8192, 256, 8, 0}, {256, 8192, 0, 1},
+                               {640, 2048, 4, 1}, {136, 192, 8, 0}};
+    for (const Mis& c : kMis) {
+        const NvMat           m = make_nvmat(c.n, c.k, c.w_off, c.sb_off);
+        const XAct            x = make_xact(c.k, c.k + 2u, 0u);
+        const std::string     nm = fmt("P13b n=%u k=%u w+%uB s_block+%uB (legacy fallback)", c.n, c.k, c.w_off, c.sb_off);
+        std::vector<uint16_t> on, off;
+        p13_gemv_g0(nm, m, c.n, c.k, x, true, &on);
+        p13_rollback(true);
+        p13_gemv_g0(nm + " [rollback]", m, c.n, c.k, x, false, &off);
+        p13_rollback(false);
+        check(on == off, "%s: output BITWISE == STATOR_NO_V09_NVFP4_VEC16=1 output (fallback taken)", nm.c_str());
+    }
+    {
+        const NvMat m = make_nvmat(64, 256, 0u, 0u);
+        const XAct  x = make_xact(256, 256, 2u);
+        Buf         y = make_buf(64u * 2u);
+        fill(y, 0xEEu);
+        const Status st = p13_run_gemv(p13_gemv(m, x.rows(0u, 1u), y.view(), 1u, 64u, 256u, 0u));
+        check(!st.ok() && st.code == stator::ErrorCode::InvalidArgument && all_bytes(y, 0xEEu) && guards_ok(y),
+              "P13b x + 2 B (not 4-byte aligned) => InvalidArgument, y untouched (%s)", st.message.c_str());
+    }
+    // Rollback G0 + oracle on vec16-eligible Qwen4 shapes (legacy kernels).
+    static const uint32_t kRb[][2] = {{512, 2048}, {2048, 512}, {8192, 256}, {256, 8192}};
+    p13_rollback(true);
+    for (const auto& c : kRb) {
+        const NvMat m = make_nvmat(c[0], c[1], 0u, 0u);
+        const XAct  x = make_xact(c[1], c[1] + 8u, 4u);
+        p13_gemv_g0(fmt("P13b n=%u k=%u [STATOR_NO_V09_NVFP4_VEC16=1]", c[0], c[1]), m, c[0], c[1], x, true, nullptr);
+    }
+    p13_rollback(false);
+}
+
+// (c) nvfp4_swiglu_gemv_exact == nvfp4_gemv_exact(gate) + nvfp4_gemv_exact(up) + Qwen4Kernels::swiglu BITWISE (g, u, h)
+// for R = 1..16, and fused R-row == fused 1-row (G0). up_w_off != 0 => unfused fallback.
+void p13_swiglu_case(const std::string& nm, uint32_t n, uint32_t k, uint32_t up_w_off, uint32_t xs, uint32_t off) {
+    const NvMat g  = make_nvmat(n, k, 0u, 0u);
+    const NvMat u  = make_nvmat(n, k, up_w_off, 0u);
+    const XAct  x  = make_xact(k, xs, off);
+    const auto  sw = [&](uint32_t r0, uint32_t R, const Buf& bg, const Buf& bu, const Buf& bh) {
+        nv::Nvfp4SwigluGemvArgs a{};
+        a.x                 = x.rows(r0, R);
+        a.w_gate            = g.w;
+        a.s_gate_block      = g.sb;
+        a.s_gate_tensor     = g.st;
+        a.gate_tensor_scale = g.ts;
+        a.w_up              = u.w;
+        a.s_up_block        = u.sb;
+        a.s_up_tensor       = u.st;
+        a.up_tensor_scale   = u.ts;
+        a.g                 = bg.view();
+        a.u                 = bu.view();
+        a.h                 = bh.view();
+        a.rows              = R;
+        a.n                 = n;
+        a.k                 = k;
+        a.x_stride          = R > 1u ? xs : 0u;
+        return run_frame([&](CudaStream& s) { return nv::nvfp4_swiglu_gemv_exact(s, a); });
+    };
+    // Fused 1-row references.
+    std::vector<uint16_t> h1(size_t(kP13Rows) * n);
+    bool                  ok1 = true;
+    for (uint32_t r = 0; r < kP13Rows; ++r) {
+        Buf bg = make_buf(uint64_t(n) * 2u), bu = make_buf(uint64_t(n) * 2u), bh = make_buf(uint64_t(n) * 2u);
+        ok1    = ok1 && sw(r, 1u, bg, bu, bh).ok();
+        std::memcpy(h1.data() + size_t(r) * n, bh.as<uint16_t>(), size_t(n) * 2u);
+    }
+    bool     eq = true, g0 = true;
+    uint32_t bad = 0;
+    for (uint32_t R = 1; R <= kP13Rows; ++R) {
+        const uint64_t bytes = uint64_t(R) * n * 2u;
+        Buf            fg = make_buf(bytes), fu = make_buf(bytes), fh = make_buf(bytes);
+        Buf            rg = make_buf(bytes), ru = make_buf(bytes), rh = make_buf(bytes);
+        const Status   fs = sw(0u, R, fg, fu, fh);
+        const Status   rs = run_frame([&](CudaStream& s) {
+            Status e = nv::nvfp4_gemv_exact(s, p13_gemv(g, x.rows(0u, R), rg.view(), R, n, k, x.xs));
+            if (e.ok()) {
+                e = nv::nvfp4_gemv_exact(s, p13_gemv(u, x.rows(0u, R), ru.view(), R, n, k, x.xs));
+            }
+            if (e.ok()) {
+                SwigluArgs a{};
+                a.g    = rg.view();
+                a.u    = ru.view();
+                a.h    = rh.view();
+                a.rows = R;
+                a.n    = n;
+                e      = K().swiglu(s, a);
+            }
+            return e;
+        });
+        const bool e1 = fs.ok() && rs.ok() && same(fg, rg, bytes) && same(fu, ru, bytes) && same(fh, rh, bytes) &&
+                        guards_ok(fg) && guards_ok(fu) && guards_ok(fh);
+        const bool e2 = fs.ok() && same_host(fh.as<uint16_t>(), h1.data(), size_t(bytes));
+        eq            = eq && e1;
+        g0            = g0 && e2;
+        if ((!e1 || !e2) && bad == 0u) {
+            bad = R;
+        }
+    }
+    check(ok1 && eq && g0,
+          "%s: fused g / u / h BITWISE == nvfp4_gemv_exact x 2 + swiglu (%d) and fused R-row == fused 1-row (%d), "
+          "R=1..16 (first failing R=%u)",
+          nm.c_str(), int(eq), int(g0), bad);
+}
+
+// (d) nvfp4_gemv_multi_exact == separate nvfp4_gemv_exact calls BITWISE for R = 1..16 (homogeneous and mixed
+// geometries in one launch, padded y strides, a non-vec16 projection => separate-call fallback).
+void p13_multi_case(const std::string& nm, uint32_t k, const std::vector<uint32_t>& ns, uint32_t mis_last) {
+    std::vector<NvMat>    mats;
+    std::vector<uint32_t> ys;
+    for (size_t i = 0; i < ns.size(); ++i) {
+        mats.push_back(make_nvmat(ns[i], k, (i + 1u == ns.size()) ? mis_last : 0u, 0u));
+        ys.push_back(ns[i] + ((i & 1u) != 0u ? 8u : 0u));
+    }
+    const XAct x = make_xact(k, k + 8u * g_rng.below(2u), 0u);
+    std::string geo;
+    for (uint32_t v : ns) {
+        geo += fmt("%u(L%u) ", v, nv::detail::nvfp4_v16_lanes(v, k));
+    }
+    bool     eq = true;
+    uint32_t bad = 0;
+    for (uint32_t R = 1; R <= kP13Rows; ++R) {
+        nv::Nvfp4MultiGemvArgs a{};
+        a.x        = x.rows(0u, R);
+        a.rows     = R;
+        a.k        = k;
+        a.x_stride = x.xs;
+        std::vector<Buf> ym, yr;
+        for (size_t i = 0; i < ns.size(); ++i) {
+            ym.push_back(make_buf((uint64_t(R - 1u) * ys[i] + ns[i]) * 2u));
+            yr.push_back(make_buf((uint64_t(R - 1u) * ys[i] + ns[i]) * 2u));
+            a.add(mats[i].w, mats[i].sb, mats[i].st, ym[i].view(), ns[i], ys[i], mats[i].ts);
+        }
+        const Status ms = run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_multi_exact(s, a); });
+        bool         ok = ms.ok();
+        for (size_t i = 0; i < ns.size() && ok; ++i) {
+            nv::Nvfp4GemvArgs g = p13_gemv(mats[i], x.rows(0u, R), yr[i].view(), R, ns[i], k, x.xs);
+            g.y_stride          = ys[i];
+            ok = p13_run_gemv(g).ok() && same(ym[i], yr[i], ym[i].bytes) && guards_ok(ym[i]) && guards_ok(yr[i]);
+        }
+        eq = eq && ok;
+        if (!ok && bad == 0u) {
+            bad = R;
+        }
+    }
+    check(eq, "%s k=%u [%s] w_last+%uB: multi BITWISE == separate nvfp4_gemv_exact, R=1..16 (first failing R=%u)",
+          nm.c_str(), k, geo.c_str(), mis_last, bad);
+}
+
+// (e) nvfp4_moe_exact at Qwen4 expert dims with NVFP4 shared experts (fused shared SwiGLU + vec16 routed experts):
+// R-row == 1-row BITWISE (out, hc_x, sh_h) and sh_g / sh_u / sh_h BITWISE == the unfused shared expert.
+void p13_moe_case(const std::string& nm, uint32_t E, uint32_t topk, uint32_t D, uint32_t I, uint32_t Is, uint32_t R) {
+    const QMoe m  = make_qmoe(E, topk, D, I, Is, Router::Normal);
+    const ShQ  sg = make_shq(QuantKind::NVFP4_G16, Is, D, 2.0f / std::sqrt(float(D)));
+    const ShQ  su = make_shq(QuantKind::NVFP4_G16, Is, D, 2.0f / std::sqrt(float(D)));
+    const ShQ  sd = make_shq(QuantKind::NVFP4_G16, D, Is, 2.0f / std::sqrt(float(Is)));
+    const auto bind_sh = [&](nv::Nvfp4MoeLayerArgs& a) {
+        a.w_sh_gate     = sg.w;
+        a.w_sh_up       = su.w;
+        a.w_sh_down     = sd.w;
+        a.sh_gate_quant = sg.q;
+        a.sh_up_quant   = su.q;
+        a.sh_down_quant = sd.q;
+        a.sh_gate_aux1  = sg.aux1;
+        a.sh_gate_aux2  = sg.aux2;
+        a.sh_up_aux1    = su.aux1;
+        a.sh_up_aux2    = su.aux2;
+        a.sh_down_aux1  = sd.aux1;
+        a.sh_down_aux2  = sd.aux2;
+    };
+    Act act = make_act(R, D);
+    Scr S   = make_scr(m, R);
+    Buf out = make_buf(uint64_t(R) * D * 2u), hcx = upload(act.hc0);
+    nv::Nvfp4MoeLayerArgs a = layer_args(m, S, act.xb.view(), out.view(), hcx.view(), act.injb.view(), R, true, false);
+    bind_sh(a);
+    const Status st = run_exact(a, false);
+    if (!check(st.ok(), "%s R=%u: launch (%s)", nm.c_str(), R, st.message.c_str())) {
+        return;
+    }
+    Scr  S1  = make_scr(m, 1);
+    Buf  out1 = make_buf(uint64_t(R) * D * 2u), hc1 = upload(act.hc0);
+    bool ok1 = true, shh = true;
+    for (uint32_t r = 0; r < R; ++r) {
+        nv::Nvfp4MoeLayerArgs a1 = layer_args(m, S1, act.xb.at(uint64_t(r) * D * 2u, uint64_t(D) * 2u),
+                                              out1.at(uint64_t(r) * D * 2u, uint64_t(D) * 2u),
+                                              hc1.at(uint64_t(r) * kHc * D * 2u, uint64_t(kHc) * D * 2u),
+                                              act.injb.at(uint64_t(r) * kHc * 2u, uint64_t(kHc) * 2u), 1, true, false);
+        bind_sh(a1);
+        ok1 = ok1 && run_exact(a1, false).ok();
+        shh = shh && same_host(S1.shh.as<uint8_t>(), S.shh.as<uint8_t>() + size_t(r) * Is * 2u, size_t(Is) * 2u);
+    }
+    const bool o = same(out1, out, uint64_t(R) * D * 2u), h = same(hc1, hcx, uint64_t(R) * kHc * D * 2u);
+    check(ok1 && o && h && shh && guards_ok(out) && guards_ok(out1) && guards_ok(hcx) && guards_ok(hc1) &&
+              scr_guards_ok(S) && scr_guards_ok(S1),
+          "%s R=%u: R-row == 1-row BITWISE (out=%d hc_x=%d sh_h=%d), canaries intact", nm.c_str(), R, int(o), int(h),
+          int(shh));
+    // Unfused shared expert on the same x.
+    const uint64_t sb = uint64_t(R) * Is * 2u;
+    Buf            G = make_buf(sb), U = make_buf(sb), H = make_buf(sb);
+    const Status   us = run_frame([&](CudaStream& s) {
+        nv::Nvfp4GemvArgs gg{};
+        gg.x        = act.xb.view();
+        gg.w        = sg.w;
+        gg.s_block  = sg.aux1;
+        gg.s_tensor = sg.aux2;
+        gg.y        = G.view();
+        gg.rows     = R;
+        gg.n        = Is;
+        gg.k        = D;
+        Status e    = nv::nvfp4_gemv_exact(s, gg);
+        if (e.ok()) {
+            gg.w        = su.w;
+            gg.s_block  = su.aux1;
+            gg.s_tensor = su.aux2;
+            gg.y        = U.view();
+            e           = nv::nvfp4_gemv_exact(s, gg);
+        }
+        if (e.ok()) {
+            SwigluArgs w{};
+            w.g    = G.view();
+            w.u    = U.view();
+            w.h    = H.view();
+            w.rows = R;
+            w.n    = Is;
+            e      = K().swiglu(s, w);
+        }
+        return e;
+    });
+    const bool eg = same(G, S.shg, sb), eu = same(U, S.shu, sb), eh = same(H, S.shh, sb);
+    check(us.ok() && eg && eu && eh,
+          "%s R=%u: nvfp4_moe_exact fused shared expert BITWISE == unfused gemv + gemv + swiglu (g=%d u=%d h=%d)",
+          nm.c_str(), R, int(eg), int(eu), int(eh));
+}
+
+// (f) Cold / warm CUDA Graph capture of every vec16 kernel family: no attribute call inside a capture (cap stays
+// un-armed, capture succeeds), outputs BITWISE == uncaptured runs; then warm captures (armed opt-in) also BITWISE.
+void p13_capture() {
+    // Fixtures (uncaptured setup: routing for the MoE kernels).
+    const uint32_t k = 2048, Dm = 4096, Im = 512, Rm = QW4_MAX_ROWS;
+    const NvMat    g64 = make_nvmat(64, k, 0u, 0u), sg = make_nvmat(512, k, 0u, 0u), su = make_nvmat(512, k, 0u, 0u);
+    const NvMat    q4096 = make_nvmat(4096, k, 0u, 0u), k512 = make_nvmat(512, k, 0u, 0u), v512 = make_nvmat(512, k, 0u, 0u);
+    const XAct     x  = make_xact(k, k, 0u);
+    const QMoe     mm = make_qmoe(8, 4, Dm, Im, 64, Router::Normal);
+    Act            act = make_act(Rm, Dm);
+    Scr            S   = make_scr(mm, Rm);
+    Buf            out = make_buf(uint64_t(Rm) * Dm * 2u), hcx = upload(act.hc0);
+    const Status   ms  = run_exact(layer_args(mm, S, act.xb.view(), out.view(), hcx.view(), act.injb.view(), Rm, false,
+                                              false),
+                                   false);
+    check(ms.ok(), "P13f MoE capture fixture (routing) (%s)", ms.message.c_str());
+
+    struct Outs {
+        Buf y16, g8, u8, h8, g16, u16, h16, q, kk, v, h, ye;
+    };
+    const auto make_outs = [&]() {
+        Outs o;
+        o.y16 = make_buf(uint64_t(16) * 64u * 2u);
+        o.g8  = make_buf(8u * 512u * 2u);
+        o.u8  = make_buf(8u * 512u * 2u);
+        o.h8  = make_buf(8u * 512u * 2u);
+        o.g16 = make_buf(16u * 512u * 2u);
+        o.u16 = make_buf(16u * 512u * 2u);
+        o.h16 = make_buf(16u * 512u * 2u);
+        o.q   = make_buf(16u * 4096u * 2u);
+        o.kk  = make_buf(16u * 512u * 2u);
+        o.v   = make_buf(16u * 512u * 2u);
+        o.h   = make_buf(S.h.bytes);
+        o.ye  = make_buf(S.ye.bytes);
+        return o;
+    };
+    const auto enc = [&](const Outs& o) {
+        return [&, po = &o](CudaStream& s) {
+            Status e = nv::nvfp4_gemv_exact(s, p13_gemv(g64, x.rows(0u, 16u), po->y16.view(), 16u, 64u, k, x.xs));
+            for (uint32_t R : {8u, 16u}) {
+                if (!e.ok()) {
+                    break;
+                }
+                nv::Nvfp4SwigluGemvArgs a{};
+                a.x = x.rows(0u, R);
+                a.w_gate = sg.w;
+                a.s_gate_block = sg.sb;
+                a.s_gate_tensor = sg.st;
+                a.w_up = su.w;
+                a.s_up_block = su.sb;
+                a.s_up_tensor = su.st;
+                a.g = (R == 8u ? po->g8 : po->g16).view();
+                a.u = (R == 8u ? po->u8 : po->u16).view();
+                a.h = (R == 8u ? po->h8 : po->h16).view();
+                a.rows = R;
+                a.n = 512u;
+                a.k = k;
+                a.x_stride = x.xs;
+                e = nv::nvfp4_swiglu_gemv_exact(s, a);
+            }
+            if (e.ok()) {
+                nv::Nvfp4MultiGemvArgs a{};
+                a.x        = x.rows(0u, 16u);
+                a.rows     = 16u;
+                a.k        = k;
+                a.x_stride = x.xs;
+                a.add(q4096.w, q4096.sb, q4096.st, po->q.view(), 4096u, 0u, q4096.ts);
+                a.add(k512.w, k512.sb, k512.st, po->kk.view(), 512u, 0u, k512.ts);
+                a.add(v512.w, v512.sb, v512.st, po->v.view(), 512u, 0u, v512.ts);
+                e = nv::nvfp4_gemv_multi_exact(s, a);
+            }
+            if (e.ok()) {
+                nv::Nvfp4MoeGateUpArgs gu{};
+                gu.x           = act.xb.view();
+                gu.ids         = S.ids.view();
+                gu.union_ids   = S.uids.view();
+                gu.union_count = S.ucnt.view();
+                gu.h           = po->h.view();
+                gu.ew          = mm.ew;
+                gu.rows        = Rm;
+                gu.top_k       = mm.topk;
+                e              = nv::nvfp4_moe_gate_up_exact(s, gu);
+            }
+            if (e.ok()) {
+                nv::Nvfp4MoeDownArgs dn{};
+                dn.h           = S.h.view(); // the uncaptured fixture's h (== po->h once gate_up matches)
+                dn.ids         = S.ids.view();
+                dn.weights     = S.weights.view();
+                dn.union_ids   = S.uids.view();
+                dn.union_count = S.ucnt.view();
+                dn.y           = po->ye.view();
+                dn.ew          = mm.ew;
+                dn.rows        = Rm;
+                dn.top_k       = mm.topk;
+                e              = nv::nvfp4_moe_down_exact(s, dn);
+            }
+            return e;
+        };
+    };
+    const auto all_same = [&](const Outs& a, const Outs& b) {
+        return same(a.y16, b.y16, a.y16.bytes) && same(a.g8, b.g8, a.g8.bytes) && same(a.u8, b.u8, a.u8.bytes) &&
+               same(a.h8, b.h8, a.h8.bytes) && same(a.g16, b.g16, a.g16.bytes) && same(a.u16, b.u16, a.u16.bytes) &&
+               same(a.h16, b.h16, a.h16.bytes) && same(a.q, b.q, a.q.bytes) && same(a.kk, b.kk, a.kk.bytes) &&
+               same(a.v, b.v, a.v.bytes) && same(a.h, b.h, a.h.bytes) && same(a.ye, b.ye, a.ye.bytes);
+    };
+    const auto guards = [&](const Outs& a) {
+        return guards_ok(a.y16) && guards_ok(a.g8) && guards_ok(a.u8) && guards_ok(a.h8) && guards_ok(a.g16) &&
+               guards_ok(a.u16) && guards_ok(a.h16) && guards_ok(a.q) && guards_ok(a.kk) && guards_ok(a.v) &&
+               guards_ok(a.h) && guards_ok(a.ye);
+    };
+
+    Outs cold = make_outs(), unc = make_outs(), warm = make_outs();
+    nv::detail::reset_gemv16_smem_cache_for_test();
+    Status      cs;
+    cudaError_t cce   = cudaSuccess;
+    const bool  cok   = graph_run(enc(cold), &cs, &cce);
+    uint32_t    cap   = 0u;
+    const bool  armed_cold = nv::detail::gemv16_smem_cap_cached(&cap);
+    const Status us   = run_frame(enc(unc));
+    const bool  armed = nv::detail::gemv16_smem_cap_cached(&cap);
+    Status      ws;
+    cudaError_t wce = cudaSuccess;
+    const bool  wok = graph_run(enc(warm), &ws, &wce);
+    const bool  moe_h = same(unc.h, S.h, S.h.bytes) && same(unc.ye, S.ye, S.ye.bytes);
+    check(cok && !armed_cold && guards(cold),
+          "P13f cold-cap CUDA Graph capture (gemv R=16, fused swiglu R=8 / 16, multi [4096, 512, 512] R=16, MoE "
+          "gate_up / down R=8 D=4096): OK (%s / %s), cap NOT armed inside the capture=%d",
+          cudaGetErrorName(cce), cs.message.c_str(), int(!armed_cold));
+    check(us.ok() && armed && all_same(cold, unc) && moe_h && guards(unc),
+          "P13f uncaptured run arms the shared cap (armed=%d, cap=%u B); cold capture BITWISE == uncaptured=%d, MoE "
+          "h / y_experts BITWISE == nvfp4_moe_exact=%d (%s)",
+          int(armed), cap, int(all_same(cold, unc)), int(moe_h), us.message.c_str());
+    check(wok && all_same(warm, unc) && guards(warm),
+          "P13f warm-cap CUDA Graph capture BITWISE == uncaptured=%d (%s / %s)", int(all_same(warm, unc)),
+          cudaGetErrorName(wce), ws.message.c_str());
+}
+
+void prop_vec16(uint32_t trials) {
+    section("P13 v0.9.0 vec16 exact GEMV / MoE + fusion (G0 R=1..16 BITWISE, fused / multi BITWISE == unfused)");
+    begin_property(13);
+    // (0) Rollback flag: re-read on every call, live toggles.
+    {
+        p13_rollback(false);
+        const bool e0 = nv::vec16_enabled();
+        setenv(nv::kVec16DisableEnv, "1", 1);
+        const bool d1 = !nv::vec16_enabled();
+        setenv(nv::kVec16DisableEnv, "yes", 1);
+        const bool d2 = !nv::vec16_enabled();
+        setenv(nv::kVec16DisableEnv, "0", 1);
+        const bool e1 = nv::vec16_enabled();
+        unsetenv(nv::kVec16DisableEnv);
+        const bool e2 = nv::vec16_enabled();
+        check(e0 && d1 && d2 && e1 && e2,
+              "P13 STATOR_NO_V09_NVFP4_VEC16: unset=enabled(%d) '1'=disabled(%d) 'yes'=disabled(%d) '0'=enabled(%d) "
+              "unset again=enabled(%d) (never cached)",
+              int(e0), int(d1), int(d2), int(e1), int(e2));
+    }
+    // (a) G0 R=1..16 + FP64 oracle across every geometry.
+    p13_gemv_shapes(trials);
+    // (b) Non-vec16 weights / x + 2 B / rollback.
+    p13_gemv_fallback_rollback();
+    // (c) Fused shared-expert SwiGLU.
+    p13_swiglu_case("P13c n=512 k=2048 (small-N 2-warp)", 512, 2048, 0u, 2048u, 0u);
+    p13_swiglu_case("P13c n=2048 k=2048 (1 warp / row)", 2048, 2048, 0u, 2048u + 2u, 4u);
+    p13_swiglu_case("P13c n=64 k=256 (8-lane sub-warp)", 64, 256, 0u, 256u + 8u, 8u);
+    p13_swiglu_case("P13c n=100 k=512 (16-lane sub-warp)", 100, 512, 0u, 512u, 0u);
+    p13_swiglu_case("P13c n=512 k=2048 up w+4B (unfused fallback)", 512, 2048, 4u, 2048u, 0u);
+    p13_rollback(true);
+    p13_swiglu_case("P13c n=512 k=2048 [STATOR_NO_V09_NVFP4_VEC16=1]", 512, 2048, 0u, 2048u + 2u, 0u);
+    p13_rollback(false);
+    // (d) Multi-GEMV: homogeneous + mixed geometries.
+    p13_multi_case("P13d QKV", 2048, {4096, 512, 512}, 0u);
+    p13_multi_case("P13d 2-way", 2048, {512, 512}, 0u);
+    p13_multi_case("P13d 4-way", 2048, {2048, 2048, 512, 640}, 0u);
+    p13_multi_case("P13d 4-way", 2048, {8192, 512, 2048, 640}, 0u);
+    p13_multi_case("P13d 4-way", 8192, {256, 512, 2048, 640}, 0u);
+    p13_multi_case("P13d 3-way", 256, {8192, 512, 64}, 0u);
+    p13_multi_case("P13d 2-way", 512, {2048, 512}, 0u);
+    p13_multi_case("P13d 2-way", 4096, {2048, 100}, 0u);
+    p13_multi_case("P13d 3-way misaligned", 2048, {4096, 512, 512}, 4u);
+    p13_rollback(true);
+    p13_multi_case("P13d QKV [STATOR_NO_V09_NVFP4_VEC16=1]", 2048, {4096, 512, 512}, 0u);
+    p13_rollback(false);
+    // (e) MoE (vec16 gate_up L=64 / down L=16 at Qwen4 dims, fused NVFP4 shared expert).
+    for (uint32_t R : {1u, 3u, 8u}) {
+        p13_moe_case("P13e E=16 k=8 D=2048 I=512 Is=512", 16, 8, 2048, 512, 512, R);
+    }
+    p13_moe_case("P13e E=8 k=2 D=256 I=256 Is=128", 8, 2, 256, 256, 128, 5);
+    p13_rollback(true);
+    p13_moe_case("P13e E=16 k=8 D=2048 I=512 Is=512 [STATOR_NO_V09_NVFP4_VEC16=1]", 16, 8, 2048, 512, 512, 8);
+    p13_rollback(false);
+    // (f) CUDA Graph capture safety.
+    p13_capture();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3668,9 +4273,10 @@ int main(int argc, char** argv) {
     const bool        had_env_hf = prev_hf != nullptr;
     const std::string saved_hf   = had_env_hf ? std::string(prev_hf) : std::string();
     unsetenv(nv::kHwFp4MmaDisableEnv);
-    // v0.8.0 rollback flags read by P11 / P12 (dense W4A8 + the fp8row GEMM it feeds): cleared for the run, restored.
+    // v0.8.0 rollback flags read by P11 / P12 (dense W4A8 + the fp8row GEMM it feeds) and the v0.9.0 vec16 rollback
+    // flag (P13 toggles it itself): cleared for the run, restored.
     const char* const                         kV08Envs[] = {nv::kDenseW4A8DisableEnv, f8::kTcDisableEnv,
-                                                            f8::kOuterVecDisableEnv};
+                                                            f8::kOuterVecDisableEnv, nv::kVec16DisableEnv};
     std::vector<std::pair<bool, std::string>> v08_saved;
     for (const char* name : kV08Envs) {
         const char* pv = std::getenv(name);
@@ -3715,6 +4321,7 @@ int main(int argc, char** argv) {
                 prop_hw_fp4_mma_parity_and_bench(g_trials);
                 prop_dense_w4a8(g_trials);
                 prop_gemv16_and_shared_moe(g_trials);
+                prop_vec16(g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 f8::release_resources();
