@@ -4,10 +4,6 @@
 // Fast-math TU (`*_mma.cu`, CudaBlackwell.cmake: --use_fast_math). The HcWrite element update uses explicit non-.ftz
 // inline PTX (`mul.rn.f32`, `add.rn.f32`) so it stays bitwise consistent with `qw4_hc_write`.
 //
-// v0.10 (rollback: STATOR_NO_V10_FP8_EPILOGUE_VEC=1, re-read per call): 16B-vectorised epilogue
-// (qw4_fp8row_epilogue_bf16x8 / qw4_fp8row_epilogue_f32x4) and 16B quantizer stores on the k > 8192 global path;
-// 0-bit identical to the scalar / 8B paths, which remain the fallback for unaligned pointers / strides.
-//
 // Row-major -> column-major cuBLASLt FP8 TN mapping for raw_f32[rows, N] = x_fp8[rows, K] . W[N, K]^T:
 //   W     row-major [N, K]    (ld K) == col-major [K, N]    (ld K) -> A, transa = CUBLAS_OP_T => op(A) = [N, K]
 //   x_fp8 row-major [rows, K] (ld K) == col-major [K, rows] (ld K) -> B, transb = CUBLAS_OP_N => op(B) = [K, rows]
@@ -80,15 +76,6 @@ Status last_launch(const char* what) {
     return e == cudaSuccess ? Status::Ok() : cuda_status(e, what);
 }
 
-// v0.10 rollback flag: STATOR_NO_V10_FP8_EPILOGUE_VEC=1 restores the scalar qw4_fp8row_epilogue and the <= 8B global
-// stores of the !use_smem qw4_bf16_to_fp8_row path. Re-read on every call (never cached). Outputs are 0-bit identical
-// either way; only the memory-access width changes.
-constexpr const char* kEpilogueVecDisableEnv = "STATOR_NO_V10_FP8_EPILOGUE_VEC";
-
-bool epilogue_vec_enabled() noexcept {
-    return !env_value_disables(std::getenv(kEpilogueVecDisableEnv));
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // Non-ftz IEEE RN primitives (immune to --use_fast_math / --ftz=true).
 // ---------------------------------------------------------------------------------------------------------------
@@ -114,10 +101,6 @@ __device__ __forceinline__ uint16_t qw4f_hc_write_elem(uint16_t x_bits, float y,
 // quantises x[r, k] (stride x_stride) into dense x_fp8[r, k] (stride k) as e4m3(x * (1 / x_scale)).
 // Single DRAM read: when the row is 16B-vector-loadable and k <= 8192 the BF16 row is cached in a 16 KiB SMEM tile
 // (pass 1 absmax + fill, pass 2 reads SMEM). Larger k / unaligned rows fall back to global re-reads (never OOB).
-// Pass-2 global stores: 16B (`uint4`, 16 E4M3 codes / thread iteration) whenever k % 16 == 0 and the dst row is 16B
-// aligned -- always on the SMEM path (v0.7), and on the k > 8192 global re-read path when `wide` (v0.10,
-// !STATOR_NO_V10_FP8_EPILOGUE_VEC). Otherwise 8B (`uint2`) / byte stores. Every code is e4m3(x * inv) on the same
-// value regardless of store width -> 0-bit identical output across all paths.
 // ---------------------------------------------------------------------------------------------------------------
 constexpr uint32_t kQuantSmemVec = 1024u; // uint4 entries -> k <= 8192
 
@@ -132,7 +115,7 @@ __device__ __forceinline__ uint32_t qw4f_quant4(const float* v, float inv) {
 }
 
 __global__ void qw4_bf16_to_fp8_row(const uint16_t* x, uint8_t* x_fp8, float* x_scale, uint32_t k,
-                                    uint32_t x_stride, uint32_t wide) {
+                                    uint32_t x_stride) {
     __shared__ uint4 sx[kQuantSmemVec];
     __shared__ float red[8];
     const uint32_t   r    = blockIdx.x;
@@ -226,19 +209,6 @@ __global__ void qw4_bf16_to_fp8_row(const uint16_t* x, uint8_t* x_fp8, float* x_
                 }
             }
         }
-    } else if (vec_x && wide != 0u && (k & 15u) == 0u && d_al == 0u) {
-        // v0.10: 16B coalesced stores on the global re-read path (k > 8192): 2x 16B BF16 loads -> 1x 16B E4M3 store.
-        const uint4*   x4   = reinterpret_cast<const uint4*>(xr);
-        uint4*         d4   = reinterpret_cast<uint4*>(dst);
-        const uint32_t kv16 = k >> 4;
-        for (uint32_t c = tid; c < kv16; c += 256u) {
-            float a[8];
-            float b[8];
-            q4::qw4_unpack8(__ldg(&x4[2u * c]), a);
-            q4::qw4_unpack8(__ldg(&x4[2u * c + 1u]), b);
-            d4[c] = make_uint4(qw4f_quant4(a, inv), qw4f_quant4(a + 4, inv), qw4f_quant4(b, inv),
-                               qw4f_quant4(b + 4, inv));
-        }
     } else if (vec_x && ((d_al & 7u) == 0u)) {
         const uint4* x4 = reinterpret_cast<const uint4*>(xr);
         uint2*       d2 = reinterpret_cast<uint2*>(dst);
@@ -257,8 +227,7 @@ __global__ void qw4_bf16_to_fp8_row(const uint16_t* x, uint8_t* x_fp8, float* x_
 
 Status launch_quant(cudaStream_t st, const uint16_t* x, uint8_t* x_fp8, float* x_scale, uint32_t rows, uint32_t k,
                     uint32_t x_stride) {
-    const uint32_t wide = epilogue_vec_enabled() ? 1u : 0u;
-    qw4_bf16_to_fp8_row<<<dim3(rows), dim3(256), 0, st>>>(x, x_fp8, x_scale, k, x_stride, wide);
+    qw4_bf16_to_fp8_row<<<dim3(rows), dim3(256), 0, st>>>(x, x_fp8, x_scale, k, x_stride);
     return last_launch("qw4_bf16_to_fp8_row");
 }
 
@@ -303,86 +272,6 @@ __global__ void qw4_fp8row_epilogue(const float* raw_f32, const float* x_scale, 
             }
         }
     }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// v0.10 vectorised qw4_fp8row_epilogue twins (!STATOR_NO_V10_FP8_EPILOGUE_VEC). Same per-element math as the scalar
-// kernel (non-ftz `mul.rn(raw, mul.rn(xs, ws))`, RNE BF16, non-ftz HcWrite) -> 0-bit identical output.
-//
-// qw4_fp8row_epilogue_bf16x8: Grid(ceil((n / 8) / 256), rows) x 256. Thread t owns columns [8t, 8t + 8):
-//   2x float4 raw_f32 + 2x float4 row_scale loads -> 8 BF16 -> 1x 16B uint4 store to y; when hc_fuse, 1x uint4
-//   read-modify-write per stream s on hc_x (mirrors qw4_fp8row_hc_write_bf16).
-//   Preconditions (host-checked): n % 8 == 0, y_stride % 8 == 0, raw_f32 / row_scale / y 16B aligned, and when hc_fuse
-//   hc_row_stride % 8 == 0 and hc_x 16B aligned.
-// ---------------------------------------------------------------------------------------------------------------
-__global__ void qw4_fp8row_epilogue_bf16x8(const float* raw_f32, const float* x_scale, const float* row_scale,
-                                           uint16_t* y, uint16_t* hc_x, const uint16_t* hc_inj,
-                                           Qw4Fp8EpilogueParams p) {
-    const uint32_t r = blockIdx.y;
-    const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (r >= p.rows || t >= (p.n >> 3)) {
-        return;
-    }
-    const uint32_t c0 = t << 3;
-    const float    xs = __ldg(&x_scale[r]);
-    const float4*  rp = reinterpret_cast<const float4*>(raw_f32 + uint64_t(r) * uint64_t(p.n) + c0);
-    const float4*  wp = reinterpret_cast<const float4*>(row_scale + c0);
-    const float4   ra = __ldg(rp);
-    const float4   rb = __ldg(rp + 1);
-    const float4   wa = __ldg(wp);
-    const float4   wb = __ldg(wp + 1);
-    const float    rv[8] = {ra.x, ra.y, ra.z, ra.w, rb.x, rb.y, rb.z, rb.w};
-    const float    wv[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
-    uint32_t       pk[4];
-    float          yv[8];
-#pragma unroll
-    for (uint32_t j = 0u; j < 4u; ++j) {
-        const uint16_t lo = q4::qw4_f2bf(qw4f_mul_rn(rv[2u * j], qw4f_mul_rn(xs, wv[2u * j])));
-        const uint16_t hi = q4::qw4_f2bf(qw4f_mul_rn(rv[2u * j + 1u], qw4f_mul_rn(xs, wv[2u * j + 1u])));
-        pk[j]             = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
-        yv[2u * j]        = q4::qw4_bf2f(lo);
-        yv[2u * j + 1u]   = q4::qw4_bf2f(hi);
-    }
-    *reinterpret_cast<uint4*>(y + uint64_t(r) * uint64_t(p.y_stride) + c0) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
-    if (p.hc_fuse != 0u) {
-#pragma unroll 1
-        for (uint32_t s = 0u; s < p.hc_count; ++s) {
-            const float inj = q4::qw4_bf2f(__ldg(&hc_inj[uint64_t(r) * uint64_t(p.inj_stride) + s]));
-            uint4*      hp  = reinterpret_cast<uint4*>(hc_x + uint64_t(r) * uint64_t(p.hc_row_stride) +
-                                                   uint64_t(s) * uint64_t(p.n) + c0);
-            const uint4 hq   = *hp;
-            uint32_t    w[4] = {hq.x, hq.y, hq.z, hq.w};
-#pragma unroll
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                const uint32_t lo = qw4f_hc_write_elem(static_cast<uint16_t>(w[j] & 0xFFFFu), yv[2u * j], inj);
-                const uint32_t hi = qw4f_hc_write_elem(static_cast<uint16_t>(w[j] >> 16), yv[2u * j + 1u], inj);
-                w[j]              = lo | (hi << 16);
-            }
-            *hp = make_uint4(w[0], w[1], w[2], w[3]);
-        }
-    }
-}
-
-// qw4_fp8row_epilogue_f32x4: Grid(ceil((n / 4) / 256), rows) x 256. Thread t owns columns [4t, 4t + 4): 1x float4
-// raw_f32 + 1x float4 row_scale load -> 1x float4 store to y (F32 output; hc_fuse is rejected for F32 output).
-//   Preconditions (host-checked): n % 4 == 0, y_stride % 4 == 0, raw_f32 / row_scale / y 16B aligned.
-__global__ void qw4_fp8row_epilogue_f32x4(const float* raw_f32, const float* x_scale, const float* row_scale, float* y,
-                                          Qw4Fp8EpilogueParams p) {
-    const uint32_t r = blockIdx.y;
-    const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (r >= p.rows || t >= (p.n >> 2)) {
-        return;
-    }
-    const uint32_t c0 = t << 2;
-    const float    xs = __ldg(&x_scale[r]);
-    const float4   ra = __ldg(reinterpret_cast<const float4*>(raw_f32 + uint64_t(r) * uint64_t(p.n) + c0));
-    const float4   wa = __ldg(reinterpret_cast<const float4*>(row_scale + c0));
-    float4         o;
-    o.x = qw4f_mul_rn(ra.x, qw4f_mul_rn(xs, wa.x));
-    o.y = qw4f_mul_rn(ra.y, qw4f_mul_rn(xs, wa.y));
-    o.z = qw4f_mul_rn(ra.z, qw4f_mul_rn(xs, wa.z));
-    o.w = qw4f_mul_rn(ra.w, qw4f_mul_rn(xs, wa.w));
-    *reinterpret_cast<float4*>(y + uint64_t(r) * uint64_t(p.y_stride) + c0) = o;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -968,30 +857,11 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
     ep.hc_count      = a.hc_count;
     ep.hc_row_stride = hs;
     ep.inj_stride    = is;
-    // v0.10: 16B-vectorised epilogue when every touched row is 16B aligned (else / rollback: scalar, bit-identical).
-    const bool ev     = epilogue_vec_enabled();
-    const bool al16   = ((a.raw_f32.dev_addr | a.row_scale.dev_addr | a.y.dev_addr) % 16u) == 0u;
-    const bool vec_f4 = ev && al16 && a.out_f32 && (a.n % 4u) == 0u && (ys % 4u) == 0u;
-    const bool vec_b8 = ev && al16 && !a.out_f32 && (a.n % 8u) == 0u && (ys % 8u) == 0u &&
-                        (!a.hc_fuse || ((hs % 8u) == 0u && (a.hc_x.dev_addr % 16u) == 0u));
-    if (vec_f4) {
-        qw4_fp8row_epilogue_f32x4<<<dim3(q4::qw4_ceil_div(a.n / 4u, 256u), a.rows), dim3(256), 0, st>>>(
-            a.raw_f32.dev_ptr<const float>(), a.x_scale.dev_ptr<const float>(), a.row_scale.dev_ptr<const float>(),
-            a.y.dev_ptr<float>(), ep);
-        QW4FM_TRY(last_launch("qw4_fp8row_epilogue_f32x4"));
-    } else if (vec_b8) {
-        qw4_fp8row_epilogue_bf16x8<<<dim3(q4::qw4_ceil_div(a.n / 8u, 256u), a.rows), dim3(256), 0, st>>>(
-            a.raw_f32.dev_ptr<const float>(), a.x_scale.dev_ptr<const float>(), a.row_scale.dev_ptr<const float>(),
-            a.y.dev_ptr<uint16_t>(), a.hc_fuse ? a.hc_x.dev_ptr<uint16_t>() : nullptr,
-            a.hc_fuse ? a.hc_inj.dev_ptr<const uint16_t>() : nullptr, ep);
-        QW4FM_TRY(last_launch("qw4_fp8row_epilogue_bf16x8"));
-    } else {
-        qw4_fp8row_epilogue<<<dim3(q4::qw4_ceil_div(a.n, 256u), a.rows), dim3(256), 0, st>>>(
-            a.raw_f32.dev_ptr<const float>(), a.x_scale.dev_ptr<const float>(), a.row_scale.dev_ptr<const float>(),
-            a.y.dev_ptr<void>(), a.hc_fuse ? a.hc_x.dev_ptr<uint16_t>() : nullptr,
-            a.hc_fuse ? a.hc_inj.dev_ptr<const uint16_t>() : nullptr, ep);
-        QW4FM_TRY(last_launch("qw4_fp8row_epilogue"));
-    }
+    qw4_fp8row_epilogue<<<dim3(q4::qw4_ceil_div(a.n, 256u), a.rows), dim3(256), 0, st>>>(
+        a.raw_f32.dev_ptr<const float>(), a.x_scale.dev_ptr<const float>(), a.row_scale.dev_ptr<const float>(),
+        a.y.dev_ptr<void>(), a.hc_fuse ? a.hc_x.dev_ptr<uint16_t>() : nullptr,
+        a.hc_fuse ? a.hc_inj.dev_ptr<const uint16_t>() : nullptr, ep);
+    QW4FM_TRY(last_launch("qw4_fp8row_epilogue"));
     return true;
 }
 
