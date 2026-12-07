@@ -58,6 +58,7 @@ def render_chart(data: dict, out_path: Path):
         "#34D399",  # v0.5.0 mint
         "#F59E0B",  # v0.6.0 amber
         "#F43F5E",  # v0.7.0 rose
+        "#A78BFA",  # v0.8.0 violet
     ]
 
     img = Image.new("RGB", (W, H), BG)
@@ -132,12 +133,14 @@ def render_chart(data: dict, out_path: Path):
         # Legend for phases
         lx = px0 + 22 * S
         ly = panel_y + 50 * S
-        leg_gap = (14 * S) if len(phases) >= 7 else (24 * S)
+        f_leg = load_font(10 * S, mono=True) if len(phases) >= 8 else f_badge
+        leg_gap = (7 * S) if len(phases) >= 8 else ((14 * S) if len(phases) >= 7 else (24 * S))
+        sw_sz = (8 * S) if len(phases) >= 8 else (10 * S)
         for ph_i, ph_name in enumerate(phases):
             col = PHASE_COLORS[ph_i % len(PHASE_COLORS)]
-            draw_rounded_rect(d, [lx, ly + 3 * S, lx + 10 * S, ly + 13 * S], 2 * S, fill=col)
-            d.text((lx + 14 * S, ly), ph_name, font=f_badge, fill=MUTED)
-            lx += int(d.textlength(ph_name, font=f_badge)) + 14 * S + leg_gap
+            draw_rounded_rect(d, [lx, ly + 3 * S, lx + sw_sz, ly + 3 * S + sw_sz], 2 * S, fill=col)
+            d.text((lx + sw_sz + 4 * S, ly), ph_name, font=f_leg, fill=MUTED)
+            lx += int(d.textlength(ph_name, font=f_leg)) + sw_sz + 4 * S + leg_gap
 
         # Find max value for scaling
         max_val = 1.0
@@ -171,7 +174,7 @@ def render_chart(data: dict, out_path: Path):
             vals = row.get("values", [])
             n_bars = max(1, len(vals))
             gap_b = (2 * S) if n_bars >= 7 else ((3 * S) if n_bars >= 6 else ((2 * S) if n_bars >= 5 else (4 * S)))
-            bar_h = min(13 * S, max(5 * S, (row_h - 10 * S) // n_bars - gap_b))
+            bar_h = min(13 * S, max(4 * S, (row_h - 10 * S) // n_bars - gap_b))
             for b_i, val in enumerate(vals):
                 by0 = ry + 6 * S + b_i * (bar_h + gap_b)
                 by1 = by0 + bar_h
@@ -182,7 +185,7 @@ def render_chart(data: dict, out_path: Path):
                 bw = max(6 * S, int((float(val) / max_val) * bar_max_w))
                 col = PHASE_COLORS[b_i % len(PHASE_COLORS)]
                 draw_rounded_rect(d, [bar_x0, by0, bar_x0 + bw, by1], 3 * S, fill=col)
-                v_str = f"{val:,.0f}" if val >= 100 else f"{val:.1f}"
+                v_str = f"{val:,.0f}" if val >= 150 else f"{val:.1f}"
                 d.text((bar_x0 + bw + 8 * S, by0 - 2 * S), v_str, font=f_val if b_i == len(vals) - 1 else f_val_row, fill=TEXT if b_i == len(vals) - 1 else MUTED)
 
     # Footer
