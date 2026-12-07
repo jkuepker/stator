@@ -49,6 +49,20 @@
 //     sequence, so row t of any R-row (R = 1..16) call is BITWISE identical to a 1-row call on row t (G0), and
 //     nvfp4_gemv_multi_exact / nvfp4_swiglu_gemv_exact are BITWISE identical to their unfused nvfp4_gemv_exact calls.
 //     vec16 and the legacy kernels round differently (different, equally accurate summation orders).
+//   * v0.10.0 vec16 roofline (c = 1..4 decode bandwidth; STATOR_NO_V10_NVFP4_ROOFLINE rollback), same kernels:
+//     - RO output rows per L-lane group (detail::nvfp4_v16_pick_ro): the group owns rows n0 .. n0 + RO - 1
+//       (n0 = group * RO; tail rows clamp their weight row to n - 1 and are never stored) and streams the RO * NM
+//       weight rows against ONE register copy of each activation quarter. Every (row, input row) accumulator still
+//       sees exactly the v0.9.0 sequence above (same L, chunks, quarter / fmaf order, acc0 / acc1 split, xor tree /
+//       ascending warp sum), so outputs are BITWISE identical to RO = 1 and to the rollback.
+//     - R = 1 no-SMEM (STATOR_NO_V10_R1_NOSMEM sub-rollback): single-row launches (gemv / swiglu rows == 1, MoE
+//       rows == 1) skip the activation staging entirely (0 dynamic SMEM, no x-offset table, no staging barriers) and
+//       read x through `__ldg` (<= 16 KiB per row: L1 / L2 resident); the MoE routing-meta barrier and the L > 32
+//       cross-warp reduction barrier are kept. Same values, same sequence => BITWISE identical.
+//     - nvfp4_v16_lanes audit (v0.10.0): UNCHANGED. L fixes the chunk striding and the reduction tree, so any change
+//       would break 0-bit parity against STATOR_NO_V10_NVFP4_ROOFLINE=1, and the static_asserts below already pin
+//       every Qwen4 shape (K = 2048: n <= 512 -> 64 lanes, else 32; K = 512 -> 16; K = 256 -> 8; K = 8192 -> 256 /
+//       32). The bandwidth gain comes from RO + R = 1 no-SMEM instead.
 //
 // Rollback flags:
 //   * STATOR_NO_V03_NVFP4_MMA = 1 | true | TRUE | True | yes | YES | Yes | on | ON | On disables the MMA fast path
@@ -59,6 +73,10 @@
 //   * STATOR_NO_V07_HW_FP4_MMA = ... explicitly disables `mxf4nvf4` MMA (takes precedence over opt-in).
 //   * STATOR_NO_V09_NVFP4_VEC16 = ... disables the v0.9.0 vec16 exact kernels (legacy GEMV / MoE kernels, unfused
 //     gemv + gemv + swiglu, separate multi-GEMV launches); re-read on every call (never cached).
+//   * STATOR_NO_V10_NVFP4_ROOFLINE = ... master rollback of every v0.10.0 vec16 optimization (RO = 1, activation
+//     staging for R = 1: exactly the v0.9.0 vec16 launches). Implied by STATOR_NO_V09_NVFP4_VEC16. Re-read per call.
+//   * STATOR_NO_V10_R1_NOSMEM = ... disables ONLY the R = 1 no-SMEM activation path (RO stays on), for A/B
+//     profiling. Implied by STATOR_NO_V10_NVFP4_ROOFLINE / STATOR_NO_V09_NVFP4_VEC16. Re-read per call.
 //
 // nvfp4_moe_mma calling convention (identical to prefill::prefill_moe_layer):
 //
@@ -97,6 +115,8 @@ inline constexpr const char* kGroupedGemvDisableEnv = "STATOR_NO_V06_MOE_GROUPED
 inline constexpr const char* kHwFp4MmaEnableEnv     = "STATOR_V07_HW_FP4_MMA";           // SM121 mxf4nvf4 MMA opt-in
 inline constexpr const char* kHwFp4MmaDisableEnv    = "STATOR_NO_V07_HW_FP4_MMA";        // SM121 mxf4nvf4 MMA disable override
 inline constexpr const char* kVec16DisableEnv       = "STATOR_NO_V09_NVFP4_VEC16";       // v0.9.0 vec16 exact rollback
+inline constexpr const char* kV10RooflineDisableEnv = "STATOR_NO_V10_NVFP4_ROOFLINE";    // v0.10.0 master rollback
+inline constexpr const char* kV10R1NoSmemDisableEnv = "STATOR_NO_V10_R1_NOSMEM";         // v0.10.0 R = 1 no-SMEM only
 inline constexpr uint32_t    kNvfp4MultiMaxProj     = 4;                                 // nvfp4_gemv_multi_exact max projections
 
 // MoE grouped-GEMM / Warp-GEMV tile geometry:
@@ -139,6 +159,14 @@ bool dense_w4a8_enabled() noexcept;
 
 // v0.9.0 vec16 exact GEMV / MoE / fusion enabled? Re-reads STATOR_NO_V09_NVFP4_VEC16 on every call (never cached).
 bool vec16_enabled() noexcept;
+
+// v0.10.0 vec16 roofline (RO rows per lane group + R = 1 no-SMEM) enabled? == vec16_enabled() &&
+// !STATOR_NO_V10_NVFP4_ROOFLINE. Re-read on every call (never cached). false => exact v0.9.0 vec16 launches.
+bool nvfp4_roofline_enabled() noexcept;
+
+// v0.10.0 R = 1 no-SMEM activation path enabled? == nvfp4_roofline_enabled() && !STATOR_NO_V10_R1_NOSMEM.
+// Re-read on every call (never cached).
+bool r1_nosmem_enabled() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Weights
@@ -476,7 +504,15 @@ struct Qw4Nvfp4GemvParams {
     float    tensor_scale;
 };
 
-// qw4_nvfp4_moe_gate_up / qw4_nvfp4_moe_down.
+// v0.10.0 vec16 launch-selection bits (`v10_flags` of the vec16 parameter structs; read on the host only, set by
+// qw4_nvfp4_dispatch.cpp from nvfp4_v10_flags() once per entrypoint call).
+inline constexpr uint32_t kNvfp4V10Roofline = 1u; // RO > 1 rows per lane group allowed
+inline constexpr uint32_t kNvfp4V10R1NoSmem = 2u; // R = 1 no-SMEM activations allowed (only with kNvfp4V10Roofline)
+
+// kNvfp4V10* bits from nvfp4_roofline_enabled() / r1_nosmem_enabled() (re-read on every call).
+uint32_t nvfp4_v10_flags() noexcept;
+
+// qw4_nvfp4_moe_gate_up / qw4_nvfp4_moe_down (legacy + vec16).
 struct Qw4Nvfp4ExpertParams {
     uint32_t rows;
     uint32_t top_k;
@@ -484,7 +520,7 @@ struct Qw4Nvfp4ExpertParams {
     uint32_t d_ff;           // % 64 == 0
     uint32_t x_stride;       // elements between rows of x (gate_up input)
     uint32_t n_experts;
-    uint32_t _pad0;
+    uint32_t v10_flags;      // kNvfp4V10* (vec16 launchers only; the legacy kernels ignore it)
     uint32_t _pad1;
 };
 
@@ -550,6 +586,67 @@ static_assert(nvfp4_v16_lanes(256, 8192) == 256 && nvfp4_v16_lanes(512, 2048) ==
 static_assert(nvfp4_v16_lanes(4096, 2048) == 32 && nvfp4_v16_lanes(512, 1984) == 32, "one warp per row");
 static_assert(nvfp4_v16_lanes(64, 64) == 2 && nvfp4_v16_lanes(64, 192) == 4, "small K");
 
+// ---- v0.10.0 RO (output rows per lane group) selection ------------------------------------------------------------
+// RO never changes a bit (each row keeps its v0.9.0 sequence); it only trades CTAs for weight streams per thread.
+// Register-budget cap (nr = exact input-row count, or MAX_R for the MoE kernels; nm = weight matrices per output row):
+//   nm = 1: nr = 1 -> 4 (8 acc + 8 x floats), nr = 2..4 -> 2 (<= 16 acc + 32 x floats), else 1
+//   nm = 2: nr = 1..2 -> 2 (4 weight streams, <= 16 acc + 16 x floats), else 1
+inline constexpr uint32_t kNvfp4V16RoMax       = 4;
+inline constexpr uint32_t kNvfp4V16RoMinBlocks = 48; // GB10 SM count: never trade away a fully populated grid
+
+inline constexpr uint32_t nvfp4_v16_ro_max(uint32_t nr, uint32_t nm) noexcept {
+    if (nm == 1u) {
+        return nr == 1u ? 4u : (nr <= 4u ? 2u : 1u);
+    }
+    return (nm == 2u && nr <= 2u) ? 2u : 1u;
+}
+
+// Blocks of one partition of n output rows at RO rows per lane group.
+inline constexpr uint64_t nvfp4_v16_blocks(uint32_t n, uint32_t k, uint32_t ro) noexcept {
+    const uint64_t rows = uint64_t(nvfp4_v16_rows_per_block(n, k)) * ro;
+    return (uint64_t(n) + rows - 1u) / rows;
+}
+
+// Largest power-of-two RO <= ro_max whose grid (grid_y x sum of the partitions' blocks) keeps >= kNvfp4V16RoMinBlocks
+// blocks, else 1 (small grids keep every SM busy). Pure host function of the launch shape.
+inline constexpr uint32_t nvfp4_v16_pick_ro(const uint32_t* ns, uint32_t n_proj, uint32_t k, uint32_t grid_y,
+                                            uint32_t ro_max) noexcept {
+    for (uint32_t ro = ro_max; ro > 1u; ro >>= 1) {
+        uint64_t blocks = 0u;
+        for (uint32_t i = 0u; i < n_proj; ++i) {
+            blocks += nvfp4_v16_blocks(ns[i], k, ro);
+        }
+        if (blocks * grid_y >= kNvfp4V16RoMinBlocks) {
+            return ro;
+        }
+    }
+    return 1u;
+}
+
+inline constexpr uint32_t nvfp4_v16_pick_ro(uint32_t n, uint32_t k, uint32_t grid_y, uint32_t ro_max) noexcept {
+    const uint32_t ns[1] = {n};
+    return nvfp4_v16_pick_ro(ns, 1u, k, grid_y, ro_max);
+}
+
+// Qwen4 decode table (R = 1 unless noted; MoE grid_y = R * top_k = 8):
+inline constexpr uint32_t kNvfp4V16QkvNs[3] = {4096u, 512u, 512u};
+static_assert(nvfp4_v16_ro_max(1, 1) == 4 && nvfp4_v16_ro_max(4, 1) == 2 && nvfp4_v16_ro_max(5, 1) == 1 &&
+                  nvfp4_v16_ro_max(2, 2) == 2 && nvfp4_v16_ro_max(3, 2) == 1,
+              "RO register-budget caps");
+static_assert(nvfp4_v16_pick_ro(8192, 2048, 1, 4) == 4 && nvfp4_v16_pick_ro(4096, 2048, 1, 4) == 4 &&
+                  nvfp4_v16_pick_ro(2048, 4096, 1, 4) == 4 && nvfp4_v16_pick_ro(256, 8192, 1, 4) == 4 &&
+                  nvfp4_v16_pick_ro(8192, 256, 1, 4) == 4,
+              "large single GEMVs: RO = 4 (>= 64 blocks)");
+static_assert(nvfp4_v16_pick_ro(512, 2048, 1, 4) == 2 && nvfp4_v16_pick_ro(2048, 512, 1, 4) == 2 &&
+                  nvfp4_v16_pick_ro(640, 2048, 1, 4) == 1,
+              "small-N GEMVs: 64 blocks at RO = 2, 640 x 2048 stays RO = 1 (40 blocks at RO = 2)");
+static_assert(nvfp4_v16_pick_ro(512, 2048, 1, nvfp4_v16_ro_max(1, 2)) == 2, "fused shared-expert SwiGLU: RO = 2");
+static_assert(nvfp4_v16_pick_ro(kNvfp4V16QkvNs, 3, 2048, 1, 4) == 4, "QKV multi-GEMV: RO = 4 (192 blocks)");
+static_assert(nvfp4_v16_pick_ro(512, 2048, 8, nvfp4_v16_ro_max(1, 2)) == 2 &&
+                  nvfp4_v16_pick_ro(2048, 512, 8, nvfp4_v16_ro_max(1, 1)) == 4,
+              "MoE R = 1: gate_up RO = 2, down RO = 4");
+static_assert(nvfp4_v16_pick_ro(8192, 2048, 1, nvfp4_v16_ro_max(4, 1)) == 2, "R = 4 GEMV: RO = 2");
+
 // One partition of qw4_nvfp4_gemv_v16 (passed by value inside Qw4Nvfp4V16GemvParams).
 struct Qw4Nvfp4V16Proj {
     const uint8_t* w            = nullptr; // U8 [n, k / 2] (16-byte aligned)
@@ -576,7 +673,7 @@ struct Qw4Nvfp4V16GemvParams {
     uint32_t        hc_count      = 4;
     uint32_t        hc_row_stride = 0;
     uint32_t        inj_stride    = 0;
-    uint32_t        _pad0         = 0;
+    uint32_t        v10_flags     = 0;     // kNvfp4V10* (host-side launch selection only)
 };
 
 // qw4_nvfp4_swiglu_v16 (layout pinned: passed by value). rows 1..16 per launch.
@@ -600,9 +697,13 @@ struct Qw4Nvfp4V16SwigluParams {
     uint32_t       h_stride = 0;
     float          ts_gate  = 1.0f;
     float          ts_up    = 1.0f;
+    uint32_t       v10_flags = 0;      // kNvfp4V10* (host-side launch selection only)
+    uint32_t       _pad0     = 0;
 };
 
 // Preconditions (validated by qw4_nvfp4_dispatch.cpp): vec16-aligned weights, rows 1..16, k % 64 == 0, x 4B aligned.
+// v0.10.0 (`v10_flags`): RO = nvfp4_v16_pick_ro(.., nvfp4_v16_ro_max(rows, NM)) when kNvfp4V10Roofline (rows <= 4;
+// MoE: MAX_R <= 4), else 1; rows == 1 (MoE: MAX_R == 1) with kNvfp4V10R1NoSmem launches with 0 dynamic SMEM.
 Status launch_nvfp4_gemv_v16(void* stream, const Qw4Nvfp4V16GemvParams& p, const uint16_t* x, uint16_t* hc_x,
                              const uint16_t* hc_inj);
 Status launch_nvfp4_swiglu_v16(void* stream, const Qw4Nvfp4V16SwigluParams& p, const uint16_t* x);
@@ -616,6 +717,17 @@ Status launch_nvfp4_moe_gate_up_v16(void* stream, const Qw4Nvfp4ExpertParams& p,
 Status launch_nvfp4_moe_down_v16(void* stream, const Qw4Nvfp4ExpertParams& p, uint32_t grid_y, const uint16_t* h,
                                  const int32_t* ids, const uint16_t* weights, const int32_t* union_ids,
                                  const uint32_t* union_count, const Nvfp4ExpertPtrs& w, uint16_t* y);
+
+// Test-only (P14): force RO (1 / 2 / 4; 0 = automatic nvfp4_v16_pick_ro) for every later vec16 launch. Still clamped
+// to nvfp4_v16_ro_max of the launch and ignored without kNvfp4V10Roofline (rollback always wins). Process-wide.
+void set_v16_ro_override_for_test(uint32_t ro) noexcept;
+// Test-only: geometry of the most recent vec16 launch (any family) in this process.
+struct V16LaunchInfo {
+    uint32_t ro       = 0; // output rows per lane group
+    uint32_t nosmem   = 0; // 1: R = 1 no-SMEM path
+    uint64_t dyn_smem = 0; // dynamic SMEM bytes requested
+};
+V16LaunchInfo v16_last_launch_for_test() noexcept;
 
 bool device_supports_hw_fp4_mma() noexcept;
 
