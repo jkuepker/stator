@@ -31,11 +31,24 @@
 //      + 0-ULP exactness proof against scalar FP32 oracle for exact E2M1 x UE4M3 inputs.
 //   P10 qw4_nvfp4_moe_mma mxf4nvf4 vs W4A16 BF16 MMA reference across rows={33, 64, 128, 512, 1024, 1088}
 //      (gate_up + down) + STATOR_NO_V07_HW_FP4_MMA=1 rollback + paired A-B-B-A timing speedup benchmark.
+//   P11 v0.8.0 nvfp4_dense_gemm_w4a8 (NVFP4 -> FP8 row dequant + cuBLASLt FP8 GEMM, rows >= 32): dequant scratch
+//      BITWISE == host mirror (no E4M3 NaN codes, all-zero rows -> finite 1e-30 scale), y vs FP64 over the device-
+//      quantized operands (tight) and vs the true FP64 NVFP4 oracle (W4A8 bound), random shapes (2-pass K > 4096) +
+//      Qwen4 [8192, 2048] / [256, 8192] / [512, 2048], out_f32 / BF16, fused HcWrite, s_tensor vs tensor_scale,
+//      prequantized_x sibling sharing, and the decline contract (rows < 32, k % 64, missing / undersized / misaligned
+//      scratch, STATOR_NO_V08_NVFP4_DENSE_W4A8 / STATOR_NO_V06_FP8_DENSE_TC): false, err OK, nothing written.
+//   P12 v0.8.0 16-row exact GEMV slices: rows 9..33 (12 / 13 @ K = 2048 around the 48 KiB default SMEM limit, 16 @
+//      K = 1024 / 2048 / 4096 / 8192) BITWISE == 1-row calls (strided x / y, out_f32, strided HcWrite) + FP64 oracle;
+//      shared-expert QuantKind dispatch (None / FP8_PerRow / NVFP4_G16, mixed) in nvfp4_moe_exact(_chunked) and
+//      nvfp4_moe_mma (rows 1 / 16 / 48) vs per-stage and end-to-end FP64 oracles, tensor-core stage evidence from
+//      scratch, unsupported QuantKind => InvalidArgument, G0 rows-exact (R = 8 vs 1-row BITWISE) with NVFP4 / FP8
+//      shared experts; K % 256 != 0 (scalar dot path) and K = 1984 / 2112 (opt-in SMEM vs __ldg) 16-row slices.
 //
 // Seed / trials: SplitMix64; `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED, `--trials <u32>` / `--trials=<u32>` /
 // STATOR_PROP_TRIALS. Each property reseeds from (seed, property id), so a failure replays with the printed command.
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device (after P0), 2 = usage.
 
+#include "models/qwen4/kernels/qw4_fp8row_dispatch.hpp"
 #include "models/qwen4/kernels/qw4_nvfp4_dispatch.hpp"
 #include "models/qwen4/kernels/qw4_prefill_dispatch.hpp"
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
@@ -55,16 +68,19 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using stator::BufferView;
 using stator::CudaBuffer;
 using stator::CudaDevice;
 using stator::CudaStream;
+using stator::QuantKind;
 using stator::Status;
 using namespace stator::qwen4;
 namespace nv = stator::qwen4::nvfp4;
 namespace pf = stator::qwen4::prefill;
+namespace f8 = stator::qwen4::fp8row;
 
 namespace {
 
@@ -2563,6 +2579,1038 @@ void prop_hw_fp4_mma_parity_and_bench(uint32_t trials) {
     }
 }
 
+// =================================================================================================================
+// v0.8.0 helpers (P11 / P12)
+// =================================================================================================================
+// Host mirror of `cvt.rn.satfinite.e4m3x2.f32`: round-to-nearest-even, |v| >= 448 -> +-448 (0x7E / 0xFE), NaN -> 0x7F.
+uint8_t e4m3_rne_sat(float v) {
+    if (std::isnan(v)) {
+        return 0x7Fu;
+    }
+    const uint32_t sign = std::signbit(v) ? 0x80u : 0x00u;
+    const double   a    = std::fabs(double(v));
+    if (a >= 448.0) {
+        return uint8_t(sign | 0x7Eu);
+    }
+    uint32_t lo = 0u, hi = 126u; // largest code with value <= a
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi + 1u) / 2u;
+        if (double(e4m3_f(mid)) <= a) {
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+    }
+    uint32_t c = lo;
+    if (lo < 126u) {
+        const double d0 = a - double(e4m3_f(lo)), d1 = double(e4m3_f(lo + 1u)) - a;
+        if (d1 < d0 || (d1 == d0 && ((lo + 1u) & 1u) == 0u)) {
+            c = lo + 1u;
+        }
+    }
+    return uint8_t(sign | c);
+}
+
+inline bool e4m3_same(uint8_t a, uint8_t b) { // +0 / -0 compare equal
+    return a == b || ((a & 0x7Fu) == 0u && (b & 0x7Fu) == 0u);
+}
+
+double max_abs_vec(const std::vector<double>& v) {
+    double m = 0.0;
+    for (const double x : v) {
+        if (std::isfinite(x)) {
+            m = std::max(m, std::fabs(x));
+        }
+    }
+    return m;
+}
+
+// Host mirror of qw4_nvfp4_dequant_to_fp8_row for one (E = 1) projection with the applied tensor scale `ts`:
+//   p = e4m3(sb) * e2m1(q) (exact), sc = max(amax / 448, 1e-30), w8 = e4m3_rne_sat(p * (1 / sc)), rs = sc * ts.
+void sim_w4a8_dequant(const QProj& q, float ts, std::vector<uint8_t>* w8, std::vector<float>* rs) {
+    const uint32_t N = q.N, Kd = q.K;
+    w8->assign(size_t(N) * Kd, 0u);
+    rs->assign(N, 0.0f);
+    std::vector<float> p(Kd);
+    for (uint32_t n = 0; n < N; ++n) {
+        const uint8_t* sb   = q.sb_row(0, n);
+        float          amax = 0.0f;
+        for (uint32_t k = 0; k < Kd; ++k) {
+            p[k] = mul_rn(e4m3_f(sb[k / 16u]), e2m1_f(q.code(0, n, k)));
+            amax = std::max(amax, std::fabs(p[k]));
+        }
+        const float sc  = std::max(amax / 448.0f, 1.0e-30f);
+        const float inv = 1.0f / sc;
+        for (uint32_t k = 0; k < Kd; ++k) {
+            (*w8)[size_t(n) * Kd + k] = e4m3_rne_sat(mul_rn(p[k], inv));
+        }
+        (*rs)[n] = mul_rn(sc, ts);
+    }
+}
+
+struct W4A8Scratch {
+    Buf xq, xs, raw, w8, rs;
+};
+
+// Slack bytes after x_fp8 / x_scale / raw_f32 allow deliberately misaligned (still large enough) views.
+W4A8Scratch make_w4a8_scratch(uint32_t rows, uint32_t n, uint32_t k) {
+    W4A8Scratch s;
+    s.xq  = make_buf(uint64_t(rows) * k + 64u);
+    s.xs  = make_buf(uint64_t(rows) * 4u + 64u);
+    s.raw = make_buf(uint64_t(rows) * n * 4u + 64u);
+    s.w8  = make_buf(uint64_t(n) * k);
+    s.rs  = make_buf(uint64_t(n) * 4u);
+    return s;
+}
+
+bool w4a8_scratch_guards(const W4A8Scratch& s) {
+    return guards_ok(s.xq) && guards_ok(s.xs) && guards_ok(s.raw) && guards_ok(s.w8) && guards_ok(s.rs);
+}
+
+void w4a8_bind_scratch(nv::Nvfp4DenseMmaArgs& a, const W4A8Scratch& s, uint32_t rows, uint32_t n, uint32_t k) {
+    a.x_fp8               = s.xq.at(0u, uint64_t(rows) * k);
+    a.x_scale             = s.xs.at(0u, uint64_t(rows) * 4u);
+    a.raw_f32             = s.raw.at(0u, uint64_t(rows) * n * 4u);
+    a.w_fp8_scratch       = s.w8.at(0u, uint64_t(n) * k);
+    a.w_row_scale_scratch = s.rs.at(0u, uint64_t(n) * 4u);
+}
+
+bool run_w4a8(const nv::Nvfp4DenseMmaArgs& a, Status* e) {
+    bool took = false;
+    (void)run_frame([&](CudaStream& s) {
+        took = nv::nvfp4_dense_gemm_w4a8(s, a, e);
+        return Status::Ok();
+    });
+    return took;
+}
+
+// One taken W4A8 GEMM, checked four ways: (1) dequant scratch BITWISE == host mirror (no E4M3 NaN codes, all-zero
+// rows -> finite sc = 1e-30), (2) y vs FP64 over the DEVICE-quantized operands (only FP32 accumulation + output
+// rounding remain), (3) y vs the true FP64 NVFP4 oracle (W4A8 quantization bound), (4) fused HcWrite BITWISE ==
+// qw4_hc_write(y), y stride padding untouched, canaries intact. Large N is column-sampled for the FP64 GEMMs.
+void w4a8_case(const std::string& nm, uint32_t rows, uint32_t n, uint32_t k, uint32_t xs, uint32_t ys, bool f32,
+               bool hc, bool tptr, bool zeros) {
+    QProj                 q = random_qproj(1, n, k, 1.0f);
+    std::vector<uint32_t> zero_rows;
+    if (zeros) {
+        zero_rows.push_back(0u);
+        if (n > 1u) {
+            zero_rows.push_back(n / 2u);
+        }
+        for (const uint32_t zr : zero_rows) {
+            std::fill_n(q.data.begin() + std::ptrdiff_t(size_t(zr) * (k / 2u)), k / 2u, uint8_t(0));
+        }
+    }
+    const float ts_host = g_rng.unif(0.5f, 2.0f);
+    const float ts      = tptr ? q.st(0) : ts_host; // s_tensor (device) wins over tensor_scale (host)
+    Buf         wd = upload(q.data), wa = upload(q.aux);
+
+    nv::Nvfp4DenseMmaArgs a{};
+    BufferView            stv{};
+    const Status          bs = NvW::bind_projection(wd.view(), wa.view(), 1, n, k, &a.w, &a.s_block, &stv);
+    if (!check(bs.ok(), "%s: bind_projection (%s)", nm.c_str(), bs.message.c_str())) {
+        return;
+    }
+    a.s_tensor     = tptr ? stv : BufferView{};
+    a.tensor_scale = ts_host;
+
+    std::vector<uint16_t> xh = rand_bf16(size_t(rows) * xs, -1.0f, 1.0f);
+    const uint32_t        zx = rows > 1u ? 1u : 0u; // all-zero activation row (x_scale = 1e-30 -> y row = 0)
+    if (zeros) {
+        std::fill_n(xh.begin() + std::ptrdiff_t(size_t(zx) * xs), k, uint16_t(0));
+    }
+    Buf            xb     = upload(xh);
+    const uint32_t yb     = f32 ? 4u : 2u;
+    Buf            y      = make_buf((uint64_t(rows - 1u) * ys + n) * yb);
+    fill(y, 0xFFu);
+    std::vector<uint16_t> hc0, inj;
+    Buf                   hcx, ijb;
+    if (hc) {
+        hc0 = rand_bf16(size_t(rows) * kHc * n, -2.0f, 2.0f);
+        inj = rand_bf16(size_t(rows) * kHc, 0.0f, 2.0f);
+        hcx = upload(hc0);
+        ijb = upload(inj);
+    }
+    W4A8Scratch S = make_w4a8_scratch(rows, n, k);
+    a.x           = xb.view();
+    a.y           = y.view();
+    a.rows        = rows;
+    a.n           = n;
+    a.k           = k;
+    a.x_stride    = xs;
+    a.y_stride    = ys;
+    a.out_f32     = f32;
+    if (hc) {
+        a.hc_x     = hcx.view();
+        a.hc_inj   = ijb.view();
+        a.hc_fuse  = true;
+        a.hc_count = kHc;
+    }
+    w4a8_bind_scratch(a, S, rows, n, k);
+    Status     e;
+    const bool took = run_w4a8(a, &e);
+    if (!check(took && e.ok(), "%s: taken (%s)", nm.c_str(), e.message.c_str())) {
+        return;
+    }
+
+    // (1) dequant scratch vs the host mirror.
+    std::vector<uint8_t> w8h;
+    std::vector<float>   rsh;
+    sim_w4a8_dequant(q, ts, &w8h, &rsh);
+    const uint8_t* w8d       = S.w8.as<uint8_t>();
+    const float*   rsd       = S.rs.as<float>();
+    size_t         code_diff = 0, nan_codes = 0;
+    for (size_t i = 0; i < w8h.size(); ++i) {
+        nan_codes += (w8d[i] & 0x7Fu) == 0x7Fu ? 1u : 0u;
+        code_diff += e4m3_same(w8d[i], w8h[i]) ? 0u : 1u;
+    }
+    const bool rs_eq   = same_host(rsd, rsh.data(), size_t(n) * 4u);
+    bool       zero_ok = true;
+    for (const uint32_t zr : zero_rows) {
+        zero_ok = zero_ok && std::isfinite(rsd[zr]) && f_bits(rsd[zr]) == f_bits(mul_rn(1.0e-30f, ts));
+        for (uint32_t kk = 0; kk < k; ++kk) {
+            zero_ok = zero_ok && (w8d[size_t(zr) * k + kk] & 0x7Fu) == 0u;
+        }
+    }
+    check(code_diff == 0 && nan_codes == 0 && rs_eq && zero_ok,
+          "%s: dequant w_fp8 / row_scale BITWISE == host mirror (code diffs=%zu, NaN codes=%zu, row_scale=%d, "
+          "all-zero rows finite=%d)",
+          nm.c_str(), code_diff, nan_codes, int(rs_eq), int(zero_ok));
+
+    // (2) + (3) FP64 oracles (columns sampled when n > 512).
+    std::vector<double> lut(256);
+    for (uint32_t c = 0; c < 256u; ++c) {
+        lut[c] = double(e4m3_f(c));
+    }
+    const uint8_t*      xq    = S.xq.as<uint8_t>();
+    const float*        xsc   = S.xs.as<float>();
+    const uint32_t      nstep = n > 512u ? n / 256u : 1u;
+    std::vector<double> got, sim, tru, wrow(k);
+    bool                zero_y = true;
+    for (uint32_t j = 0; j < n; j += nstep) {
+        const uint8_t* sb = q.sb_row(0, j);
+        for (uint32_t kk = 0; kk < k; ++kk) {
+            wrow[kk] = double(ts) * double(e4m3_f(sb[kk / 16u])) * double(e2m1_f(q.code(0, j, kk)));
+        }
+        const bool zrow = std::find(zero_rows.begin(), zero_rows.end(), j) != zero_rows.end();
+        for (uint32_t r = 0; r < rows; ++r) {
+            const uint8_t*  wq = w8d + size_t(j) * k;
+            const uint8_t*  aq = xq + size_t(r) * k;
+            const uint16_t* xr = xh.data() + size_t(r) * xs;
+            double          s8 = 0.0, st = 0.0;
+            for (uint32_t kk = 0; kk < k; ++kk) {
+                s8 += lut[wq[kk]] * lut[aq[kk]];
+                st += wrow[kk] * double(bf2f(xr[kk]));
+            }
+            sim.push_back(s8 * double(rsd[j]) * double(xsc[r]));
+            tru.push_back(st);
+            const uint64_t yi = uint64_t(r) * ys + j;
+            got.push_back(f32 ? double(y.as<float>()[yi]) : double(bf2f(y.as<uint16_t>()[yi])));
+            if ((zeros && r == zx) || zrow) {
+                zero_y = zero_y && got.back() == 0.0;
+            }
+        }
+    }
+    const double smax = max_abs_vec(sim), tmax = max_abs_vec(tru);
+    tol(nm + " vs FP64(device-quantized operands)",
+        measure(got.size(), [&](size_t i) { return got[i]; }, [&](size_t i) { return sim[i]; }),
+        (f32 ? 5e-3 : 8e-3) * smax + 1e-6, f32 ? 2e-3 : 6e-3);
+    tol(nm + " vs FP64 NVFP4 oracle (W4A8 bound)",
+        measure(got.size(), [&](size_t i) { return got[i]; }, [&](size_t i) { return tru[i]; }), 0.5 * tmax + 1e-6,
+        8e-2);
+
+    // (4) HcWrite / stride padding / canaries.
+    bool pad_ok = true;
+    if (ys > n) {
+        for (uint32_t r = 0; r + 1u < rows; ++r) {
+            const uint8_t* pb = y.as<uint8_t>() + (uint64_t(r) * ys + n) * yb;
+            for (uint64_t b = 0; b < uint64_t(ys - n) * yb; ++b) {
+                pad_ok = pad_ok && pb[b] == 0xFFu;
+            }
+        }
+    }
+    const bool hcw = !hc || hc_write_matches(hc0, y, ijb, hcx, rows, n);
+    check(pad_ok && hcw && zero_y && guards_ok(y) && guards_ok(xb) && w4a8_scratch_guards(S) && (!hc || guards_ok(hcx)),
+          "%s: HcWrite %s=%d, y stride padding untouched=%d, zero weight / activation rows -> y == 0 (%d), canaries "
+          "intact",
+          nm.c_str(), hc ? "BITWISE == qw4_hc_write(y)" : "off", int(hcw), int(pad_ok), int(zero_y));
+}
+
+// =================================================================================================================
+// P11: dense W4A8 (nvfp4_dense_gemm_w4a8)
+// =================================================================================================================
+void prop_dense_w4a8(uint32_t trials) {
+    section("P11 nvfp4_dense_gemm_w4a8 (NVFP4 -> FP8 row dequant + cuBLASLt FP8 GEMM) vs FP64 oracles + decline");
+    begin_property(11);
+    static const char* kOff[] = {"1", "true", "TRUE", "True", "yes", "YES", "Yes", "on", "ON", "On"};
+
+    // (a) Randomized shapes (k / 64 = 65 -> K = 4160 exercises the 2-pass K > 4096 dequant with partial lanes).
+    static const uint32_t kK64[] = {1u, 2u, 3u, 4u, 8u, 16u, 65u};
+    for (uint32_t t = 0; t < trials; ++t) {
+        const uint32_t rows = g_rng.range(32u, 80u), n = 16u * g_rng.range(1u, 24u), k = 64u * g_rng.pick(kK64);
+        const bool     f32 = g_rng.below(3u) == 0u, hc = !f32 && g_rng.below(2u) == 0u;
+        const bool     tptr = g_rng.below(2u) == 0u, zeros = (t == 0u) || g_rng.below(3u) == 0u;
+        const uint32_t xs   = k + (g_rng.below(2u) == 0u ? 0u : 2u * g_rng.range(1u, 8u));
+        const uint32_t ys   = hc ? n : n + (g_rng.below(2u) == 0u ? 0u : g_rng.range(1u, 9u));
+        w4a8_case(fmt("P11a[%u] rows=%u n=%u k=%u xs=%u ys=%u %s hc=%d %s zeros=%d", t, rows, n, k, xs, ys,
+                      f32 ? "F32" : "BF16", int(hc), tptr ? "s_tensor" : "tensor_scale", int(zeros)),
+                  rows, n, k, xs, ys, f32, hc, tptr, zeros);
+    }
+
+    // (b) Qwen4 shapes.
+    w4a8_case("P11b qwen4 [N=8192, K=2048] rows=32 BF16 s_tensor", 32, 8192, 2048, 2048, 8192, false, false, true,
+              false);
+    w4a8_case("P11b qwen4 [N=256, K=8192] rows=48 BF16 hc (2-pass dequant)", 48, 256, 8192, 8192, 256, false, true,
+              true, true);
+    w4a8_case("P11b qwen4 [N=512, K=2048] rows=64 F32 tensor_scale", 64, 512, 2048, 2048, 512, true, false, false,
+              true);
+    w4a8_case("P11b qwen4 [N=512, K=2048] rows=40 BF16 hc tensor_scale", 40, 512, 2048, 2048, 512, false, true, false,
+              false);
+
+    // (c) prequantized_x: a sibling projection reuses the x_fp8 / x_scale written by a successful call on the same x
+    //     (x left unbound) == the same projection re-quantizing x itself; the prequantized call never writes them.
+    {
+        const uint32_t        rows = 48, n = 128, k = 512;
+        const QProj           q1 = random_qproj(1, n, k, 1.0f), q2 = random_qproj(1, n, k, 1.0f);
+        Buf                   w1d = upload(q1.data), w1a = upload(q1.aux), w2d = upload(q2.data), w2a = upload(q2.aux);
+        std::vector<uint16_t> xh = rand_bf16(size_t(rows) * k, -1.0f, 1.0f);
+        Buf                   xb = upload(xh);
+        Buf yA = make_buf(uint64_t(rows) * n * 2u), yB = make_buf(uint64_t(rows) * n * 2u),
+            yC = make_buf(uint64_t(rows) * n * 2u);
+        W4A8Scratch           S = make_w4a8_scratch(rows, n, k);
+        nv::Nvfp4DenseMmaArgs a{};
+        BufferView            st1{}, st2{};
+        const bool bound = NvW::bind_projection(w1d.view(), w1a.view(), 1, n, k, &a.w, &a.s_block, &st1).ok();
+        a.s_tensor       = st1;
+        a.x              = xb.view();
+        a.y              = yA.view();
+        a.rows           = rows;
+        a.n              = n;
+        a.k              = k;
+        w4a8_bind_scratch(a, S, rows, n, k);
+        Status     eA, eB, eC;
+        const bool tA = bound && run_w4a8(a, &eA);
+        const std::vector<uint8_t> xq0(S.xq.as<uint8_t>(), S.xq.as<uint8_t>() + size_t(rows) * k);
+        const std::vector<uint8_t> xs0(S.xs.as<uint8_t>(), S.xs.as<uint8_t>() + size_t(rows) * 4u);
+        nv::Nvfp4DenseMmaArgs      b = a;
+        const bool bound2 = NvW::bind_projection(w2d.view(), w2a.view(), 1, n, k, &b.w, &b.s_block, &st2).ok();
+        b.s_tensor        = st2;
+        b.x               = BufferView{}; // never read when prequantized
+        b.y               = yB.view();
+        b.prequantized_x  = true;
+        const bool tB     = bound2 && run_w4a8(b, &eB);
+        const bool kept   = same_host(S.xq.as<uint8_t>(), xq0.data(), xq0.size()) &&
+                          same_host(S.xs.as<uint8_t>(), xs0.data(), xs0.size());
+        nv::Nvfp4DenseMmaArgs c = b;
+        c.x                     = xb.view();
+        c.y                     = yC.view();
+        c.prequantized_x        = false;
+        const bool tC           = run_w4a8(c, &eC);
+        check(tA && tB && tC && eA.ok() && eB.ok() && eC.ok() && kept && w4a8_scratch_guards(S) && guards_ok(yB) &&
+                  guards_ok(yC),
+              "P11c prequantized_x sibling: taken (A=%d B=%d C=%d), x_fp8 / x_scale untouched by the prequantized "
+              "call=%d, canaries intact",
+              int(tA), int(tB), int(tC), int(kept));
+        const uint16_t* pb = yB.as<uint16_t>();
+        const uint16_t* pc = yC.as<uint16_t>();
+        double          cmax = 0.0;
+        for (size_t i = 0; i < size_t(rows) * n; ++i) {
+            cmax = std::max(cmax, std::fabs(double(bf2f(pc[i]))));
+        }
+        tol("P11c sibling (prequantized_x, x unbound) vs re-quantized x",
+            measure(size_t(rows) * n, [&](size_t i) { return double(bf2f(pb[i])); },
+                    [&](size_t i) { return double(bf2f(pc[i])); }),
+            8e-3 * cmax + 1e-6, 1e-3);
+    }
+
+    // (d) Decline contract: false, err reset to OK, y / hc_x / every scratch byte untouched (no launch at all).
+    {
+        const uint32_t              rows = 48, n = 64, k = 256;
+        const QProj                 q  = random_qproj(1, n, k, 1.0f);
+        Buf                         wd = upload(q.data), wa = upload(q.aux);
+        const std::vector<uint16_t> xh  = rand_bf16(size_t(rows) * k, -1.0f, 1.0f);
+        const std::vector<uint16_t> hc0 = rand_bf16(size_t(rows) * kHc * n, -2.0f, 2.0f);
+        const std::vector<uint16_t> inj = rand_bf16(size_t(rows) * kHc, 0.0f, 2.0f);
+        Buf                         xb = upload(xh), hcx = upload(hc0), ijb = upload(inj);
+        Buf                         y  = make_buf(uint64_t(rows) * n * 2u);
+        W4A8Scratch                 S  = make_w4a8_scratch(rows, n, k);
+        nv::Nvfp4DenseMmaArgs       base{};
+        BufferView                  stv{};
+        const bool bound = NvW::bind_projection(wd.view(), wa.view(), 1, n, k, &base.w, &base.s_block, &stv).ok();
+        base.s_tensor    = stv;
+        base.x           = xb.view();
+        base.y           = y.view();
+        base.hc_x        = hcx.view();
+        base.hc_inj      = ijb.view();
+        base.hc_fuse     = true;
+        base.hc_count    = kHc;
+        base.rows        = rows;
+        base.n           = n;
+        base.k           = k;
+        w4a8_bind_scratch(base, S, rows, n, k);
+        Status     e0;
+        const bool t0 = bound && run_w4a8(base, &e0);
+        check(t0 && e0.ok(), "P11d baseline (rows=%u n=%u k=%u hc) taken (%s)", rows, n, k, e0.message.c_str());
+
+        const auto expect_decline = [&](const std::string& what, const nv::Nvfp4DenseMmaArgs& d, const char* env,
+                                         const char* val) {
+            fill(y, 0xFFu);
+            std::memcpy(hcx.as<uint8_t>(), hc0.data(), hc0.size() * 2u);
+            fill(S.xq, 0xEEu);
+            fill(S.xs, 0xEEu);
+            fill(S.raw, 0xEEu);
+            fill(S.w8, 0xEEu);
+            fill(S.rs, 0xEEu);
+            if (env != nullptr) {
+                setenv(env, val, 1);
+            }
+            Status     e    = Status::Err(stator::ErrorCode::InvalidArgument, "sentinel (must be reset)");
+            const bool took = run_w4a8(d, &e);
+            if (env != nullptr) {
+                unsetenv(env);
+            }
+            const bool untouched = all_bytes(y, 0xFFu) && same_host(hcx.as<uint16_t>(), hc0.data(), hc0.size() * 2u) &&
+                                   all_bytes(S.xq, 0xEEu) && all_bytes(S.xs, 0xEEu) && all_bytes(S.raw, 0xEEu) &&
+                                   all_bytes(S.w8, 0xEEu) && all_bytes(S.rs, 0xEEu);
+            check(!took && e.ok() && untouched && guards_ok(y) && guards_ok(hcx) && w4a8_scratch_guards(S),
+                  "P11d decline [%s]: false, err OK (%s), y / hc_x / all scratch untouched=%d", what.c_str(),
+                  e.message.c_str(), int(untouched));
+        };
+        nv::Nvfp4DenseMmaArgs d = base;
+        d.rows                  = 31;
+        expect_decline("rows=31 < kDenseW4A8MinRows", d, nullptr, nullptr);
+        d      = base;
+        d.rows = 16;
+        expect_decline("rows=16", d, nullptr, nullptr);
+        d      = base;
+        d.rows = 1;
+        expect_decline("rows=1", d, nullptr, nullptr);
+        d   = base;
+        d.k = 80;
+        expect_decline("k=80 (k % 64 != 0)", d, nullptr, nullptr);
+        d   = base;
+        d.n = 56;
+        expect_decline("n=56 (n % 16 != 0)", d, nullptr, nullptr);
+        d       = base;
+        d.x_fp8 = BufferView{};
+        expect_decline("missing x_fp8", d, nullptr, nullptr);
+        d       = base;
+        d.x_fp8 = S.xq.at(8u, uint64_t(rows) * k);
+        expect_decline("x_fp8 not 16-byte aligned", d, nullptr, nullptr);
+        d         = base;
+        d.x_scale = S.xs.at(0u, uint64_t(rows) * 4u - 4u);
+        expect_decline("undersized x_scale", d, nullptr, nullptr);
+        d         = base;
+        d.raw_f32 = BufferView{};
+        expect_decline("missing raw_f32", d, nullptr, nullptr);
+        d         = base;
+        d.raw_f32 = S.raw.at(4u, uint64_t(rows) * n * 4u);
+        expect_decline("raw_f32 not 16-byte aligned", d, nullptr, nullptr);
+        d               = base;
+        d.w_fp8_scratch = S.w8.at(0u, uint64_t(n) * k - 1u);
+        expect_decline("undersized w_fp8_scratch", d, nullptr, nullptr);
+        d                     = base;
+        d.w_row_scale_scratch = BufferView{};
+        expect_decline("missing w_row_scale_scratch", d, nullptr, nullptr);
+        d   = base;
+        d.w = wd.at(0u, uint64_t(n) * k / 2u - 1u);
+        expect_decline("undersized w", d, nullptr, nullptr);
+        d         = base;
+        d.s_block = BufferView{};
+        expect_decline("missing s_block", d, nullptr, nullptr);
+        d   = base;
+        d.y = y.at(0u, uint64_t(rows) * n * 2u - 2u);
+        expect_decline("undersized y", d, nullptr, nullptr);
+        d         = base;
+        d.out_f32 = true;
+        expect_decline("hc_fuse with out_f32", d, nullptr, nullptr);
+        const char* off = g_rng.pick(kOff);
+        expect_decline(fmt("%s=%s", nv::kDenseW4A8DisableEnv, off), base, nv::kDenseW4A8DisableEnv, off);
+        expect_decline(fmt("%s=1", f8::kTcDisableEnv), base, f8::kTcDisableEnv, "1");
+
+        setenv(nv::kDenseW4A8DisableEnv, off, 1);
+        const bool dis = !nv::dense_w4a8_enabled();
+        setenv(nv::kDenseW4A8DisableEnv, "0", 1);
+        const bool en0 = nv::dense_w4a8_enabled();
+        unsetenv(nv::kDenseW4A8DisableEnv);
+        const bool en1 = nv::dense_w4a8_enabled();
+        Status     e1;
+        const bool again = run_w4a8(base, &e1) && e1.ok();
+        check(dis && en0 && en1 && again,
+              "P11d dense_w4a8_enabled() re-reads %s ('%s' -> off=%d, '0' -> on=%d, unset -> on=%d), baseline taken "
+              "again after the runtime rollback=%d",
+              nv::kDenseW4A8DisableEnv, off, int(dis), int(en0), int(en1), int(again));
+    }
+}
+
+// =================================================================================================================
+// P12: 16-row exact GEMV slices + shared-expert QuantKind dispatch
+// =================================================================================================================
+// R-row nvfp4_gemv_exact (16-row slices when rows > 8) vs per-row 1-row calls: BITWISE y (and hc_x) per row, + FP64.
+void gemv16_case(const std::string& nm, uint32_t rows, uint32_t n, uint32_t k, uint32_t xs, uint32_t ys, bool f32,
+                 bool hc, bool strided) {
+    std::vector<float> wo(size_t(n) * k);
+    const float        amp = 1.0f / std::sqrt(float(k));
+    for (auto& v : wo) {
+        v = g_rng.unif(-amp, amp);
+    }
+    const QProj    q       = quantize(wo, 1, n, k);
+    Buf            wd      = upload(q.data), wa = upload(q.aux);
+    const uint32_t yb      = f32 ? 4u : 2u;
+    const uint32_t hc_rs   = strided ? (kHc * n + 8u * g_rng.range(1u, 3u)) : 0u;
+    const uint32_t inj_s   = strided ? (kHc + 2u * g_rng.range(1u, 4u)) : 0u;
+    const uint32_t eff_hcs = hc_rs == 0u ? kHc * n : hc_rs;
+    const uint32_t eff_ijs = inj_s == 0u ? kHc : inj_s;
+    const std::vector<uint16_t> xh  = rand_bf16(size_t(rows) * xs, -1.0f, 1.0f);
+    const std::vector<uint16_t> hc0 = hc ? rand_bf16(size_t(rows) * eff_hcs, -2.0f, 2.0f) : std::vector<uint16_t>{};
+    const std::vector<uint16_t> inj = hc ? rand_bf16(size_t(rows) * eff_ijs, 0.0f, 2.0f) : std::vector<uint16_t>{};
+    const uint64_t              ybytes = (uint64_t(rows - 1u) * ys + n) * yb;
+    Buf xb = upload(xh), y = make_buf(ybytes), y1 = make_buf(ybytes);
+    Buf hcx = hc ? upload(hc0) : Buf{}, hc1 = hc ? upload(hc0) : Buf{}, ijb = hc ? upload(inj) : Buf{};
+
+    nv::Nvfp4GemvArgs g{};
+    const Status      bs = NvW::bind_projection(wd.view(), wa.view(), 1, n, k, &g.w, &g.s_block, &g.s_tensor);
+    g.x                  = xb.view();
+    g.y                  = y.view();
+    g.rows               = rows;
+    g.n                  = n;
+    g.k                  = k;
+    g.x_stride           = xs;
+    g.y_stride           = ys;
+    g.out_f32            = f32;
+    if (hc) {
+        g.hc_x          = hcx.view();
+        g.hc_inj        = ijb.view();
+        g.hc_fuse       = true;
+        g.hc_count      = kHc;
+        g.hc_row_stride = hc_rs;
+        g.inj_stride    = inj_s;
+    }
+    const Status gs = bs.ok() ? run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_exact(s, g); }) : bs;
+    if (!check(gs.ok(), "%s: launch (%s)", nm.c_str(), gs.message.c_str())) {
+        return;
+    }
+    bool ok1 = true;
+    for (uint32_t r = 0; r < rows; ++r) {
+        nv::Nvfp4GemvArgs g1 = g;
+        g1.x                 = xb.at(uint64_t(r) * xs * 2u, uint64_t(k) * 2u);
+        g1.y                 = y1.at(uint64_t(r) * ys * yb, uint64_t(n) * yb);
+        g1.rows              = 1u;
+        g1.x_stride          = 0u;
+        g1.y_stride          = 0u;
+        if (hc) {
+            g1.hc_x          = hc1.at(uint64_t(r) * eff_hcs * 2u, uint64_t(kHc) * n * 2u);
+            g1.hc_inj        = ijb.at(uint64_t(r) * eff_ijs * 2u, uint64_t(kHc) * 2u);
+            g1.hc_row_stride = 0u;
+            g1.inj_stride    = 0u;
+        }
+        ok1 = ok1 && run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_exact(s, g1); }).ok();
+    }
+    bool y_eq = true, hc_eq = true;
+    for (uint32_t r = 0; r < rows; ++r) {
+        y_eq = y_eq && same_host(y1.as<uint8_t>() + uint64_t(r) * ys * yb, y.as<uint8_t>() + uint64_t(r) * ys * yb,
+                                 size_t(n) * yb);
+        if (hc) {
+            hc_eq = hc_eq && same_host(hc1.as<uint16_t>() + size_t(r) * eff_hcs, hcx.as<uint16_t>() + size_t(r) * eff_hcs,
+                                       size_t(kHc) * n * 2u);
+        }
+    }
+    check(ok1 && y_eq && hc_eq && guards_ok(y) && guards_ok(y1) && (!hc || (guards_ok(hcx) && guards_ok(hc1))),
+          "%s: R-row (16-row slices) vs 1-row BITWISE (y=%d hc_x=%d), canaries intact", nm.c_str(), int(y_eq),
+          int(hc_eq));
+    std::vector<double> ref(size_t(rows) * n, 0.0), wrow(k);
+    for (uint32_t j = 0; j < n; ++j) {
+        for (uint32_t kk = 0; kk < k; ++kk) {
+            wrow[kk] = q.w64(0, j, kk);
+        }
+        for (uint32_t r = 0; r < rows; ++r) {
+            double acc = 0.0;
+            for (uint32_t kk = 0; kk < k; ++kk) {
+                acc += wrow[kk] * double(bf2f(xh[size_t(r) * xs + kk]));
+            }
+            ref[size_t(r) * n + j] = acc;
+        }
+    }
+    tol(nm + " vs FP64 dequant oracle",
+        measure(ref.size(),
+                [&](size_t i) {
+                    const uint64_t yi = uint64_t(i / n) * ys + i % n;
+                    return f32 ? double(y.as<float>()[yi]) : double(bf2f(y.as<uint16_t>()[yi]));
+                },
+                [&](size_t i) { return ref[i]; }),
+        2e-2, -1.0);
+}
+
+const char* qk_name(QuantKind q) {
+    switch (q) {
+        case QuantKind::None: return "BF16";
+        case QuantKind::FP8_PerRow: return "FP8_PerRow";
+        case QuantKind::NVFP4_G16: return "NVFP4_G16";
+        default: return "?";
+    }
+}
+
+// One shared-expert projection [n, k] in the requested QuantKind (+ its FP64 dequantized weights for the oracle).
+struct ShQ {
+    QuantKind           q = QuantKind::None;
+    std::vector<double> w64; // [n, k]
+    Buf                 wb, a1b;
+    BufferView          w, aux1, aux2;
+};
+
+ShQ make_shq(QuantKind q, uint32_t n, uint32_t k, float amp) {
+    ShQ s;
+    s.q = q;
+    s.w64.assign(size_t(n) * k, 0.0);
+    std::vector<float> wf(size_t(n) * k);
+    for (auto& v : wf) {
+        v = g_rng.unif(-amp, amp);
+    }
+    if (q == QuantKind::FP8_PerRow) {
+        std::vector<uint8_t> c(wf.size());
+        std::vector<float>   rs(n);
+        for (uint32_t j = 0; j < n; ++j) {
+            float amax = 0.0f;
+            for (uint32_t kk = 0; kk < k; ++kk) {
+                amax = std::max(amax, std::fabs(wf[size_t(j) * k + kk]));
+            }
+            rs[j] = amax > 0.0f ? amax / 448.0f : 1.0f;
+            for (uint32_t kk = 0; kk < k; ++kk) {
+                const size_t i = size_t(j) * k + kk;
+                c[i]           = e4m3_rne_sat(wf[i] / rs[j]);
+                s.w64[i]       = double(rs[j]) * double(e4m3_f(c[i]));
+            }
+        }
+        s.wb   = upload(c);
+        s.a1b  = upload(rs);
+        s.w    = s.wb.view();
+        s.aux1 = s.a1b.view();
+    } else if (q == QuantKind::NVFP4_G16) {
+        const QProj qp = quantize(wf, 1, n, k);
+        s.wb           = upload(qp.data);
+        s.a1b          = upload(qp.aux);
+        const Status st = NvW::bind_projection(s.wb.view(), s.a1b.view(), 1, n, k, &s.w, &s.aux1, &s.aux2);
+        if (!st.ok()) {
+            check(false, "make_shq NVFP4 bind_projection(n=%u k=%u): %s", n, k, st.message.c_str());
+        }
+        for (uint32_t j = 0; j < n; ++j) {
+            for (uint32_t kk = 0; kk < k; ++kk) {
+                s.w64[size_t(j) * k + kk] = qp.w64(0, j, kk);
+            }
+        }
+    } else {
+        std::vector<uint16_t> b(wf.size());
+        for (size_t i = 0; i < wf.size(); ++i) {
+            b[i]     = f2bf(wf[i]);
+            s.w64[i] = double(bf2f(b[i]));
+        }
+        s.wb = upload(b);
+        s.w  = s.wb.view();
+    }
+    return s;
+}
+
+// y[r, j] = sum_k w64[j, k] * x[r, k] (FP64).
+std::vector<double> gemm64(const std::vector<double>& w64, const std::vector<double>& x, uint32_t rows, uint32_t n,
+                           uint32_t k) {
+    std::vector<double> y(size_t(rows) * n, 0.0);
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t j = 0; j < n; ++j) {
+            double acc = 0.0;
+            for (uint32_t kk = 0; kk < k; ++kk) {
+                acc += w64[size_t(j) * k + kk] * x[size_t(r) * k + kk];
+            }
+            y[size_t(r) * n + j] = acc;
+        }
+    }
+    return y;
+}
+
+std::vector<double> bf16_to_f64(const uint16_t* p, size_t n) {
+    std::vector<double> v(n);
+    for (size_t i = 0; i < n; ++i) {
+        v[i] = double(bf2f(p[i]));
+    }
+    return v;
+}
+
+// A stage that the MMA path serves with FP8 tensor cores (activation and/or weight requantization).
+bool stage_tc(QuantKind q, uint32_t rows) {
+    return (q == QuantKind::FP8_PerRow && rows >= f8::kMmaMinRows) ||
+           (q == QuantKind::NVFP4_G16 && rows >= nv::kDenseW4A8MinRows);
+}
+
+void moe_shared_case(const std::string& nm, uint32_t R, QuantKind qg, QuantKind qu, QuantKind qd, bool hc) {
+    const uint32_t E = 16, topk = g_rng.range(1u, 4u);
+    const uint32_t D = g_rng.pick(kDI), I = g_rng.pick(kDI), Is = g_rng.pick(kIs);
+    const QMoe     m  = make_qmoe(E, topk, D, I, Is, Router::Normal);
+    const ShQ      sg = make_shq(qg, Is, D, 2.0f / std::sqrt(float(D)));
+    const ShQ      su = make_shq(qu, Is, D, 2.0f / std::sqrt(float(D)));
+    const ShQ      sd = make_shq(qd, D, Is, 2.0f / std::sqrt(float(Is)));
+    Act            act = make_act(R, D);
+    const std::string base = fmt("%s rows=%u E=%u k=%u D=%u I=%u Is=%u gate=%s up=%s down=%s hc=%d", nm.c_str(), R, E,
+                                 topk, D, I, Is, qk_name(qg), qk_name(qu), qk_name(qd), int(hc));
+
+    // Pure FP64 shared expert (independent of the device).
+    const std::vector<double> xd   = bf16_to_f64(act.x.data(), act.x.size());
+    const std::vector<double> gref = gemm64(sg.w64, xd, R, Is, D), uref = gemm64(su.w64, xd, R, Is, D);
+    std::vector<double>       h64(size_t(R) * Is);
+    for (size_t i = 0; i < h64.size(); ++i) {
+        h64[i] = gref[i] / (1.0 + std::exp(-gref[i])) * uref[i];
+    }
+    const std::vector<double> shref = gemm64(sd.w64, h64, R, D, Is);
+    const uint32_t            mx    = std::max(D, Is);
+
+    const uint32_t n_paths = R > QW4_MAX_ROWS ? 2u : 1u; // 0: exact (chunked when R > 8), 1: nvfp4_moe_mma
+    for (uint32_t path = 0; path < n_paths; ++path) {
+        const bool        mma = path == 1u;
+        const std::string pn  = base + (mma ? " [mma]" : (R > QW4_MAX_ROWS ? " [exact_chunked]" : " [exact]"));
+        Scr               S   = make_scr(m, R);
+        Buf               out = make_buf(uint64_t(R) * D * 2u), hcx = upload(act.hc0);
+        Buf xq = make_buf(uint64_t(R) * mx + 64u), xsc = make_buf(uint64_t(R) * 4u + 64u);
+        Buf raw = make_buf(uint64_t(R) * mx * 4u), w8 = make_buf(uint64_t(Is) * D), wrs = make_buf(uint64_t(mx) * 4u);
+        fill(xsc, 0xEEu);
+        fill(w8, 0xEEu);
+        fill(wrs, 0xEEu);
+        nv::Nvfp4MoeLayerArgs a = layer_args(m, S, act.xb.view(), out.view(), hcx.view(), act.injb.view(), R, hc, false);
+        a.w_sh_gate      = sg.w;
+        a.w_sh_up        = su.w;
+        a.w_sh_down      = sd.w;
+        a.sh_gate_quant  = qg;
+        a.sh_up_quant    = qu;
+        a.sh_down_quant  = qd;
+        a.sh_gate_aux1   = sg.aux1;
+        a.sh_gate_aux2   = sg.aux2;
+        a.sh_up_aux1     = su.aux1;
+        a.sh_up_aux2     = su.aux2;
+        a.sh_down_aux1   = sd.aux1;
+        a.sh_down_aux2   = sd.aux2;
+        a.sh_x_fp8       = xq.view();
+        a.sh_x_scale     = xsc.view();
+        a.sh_raw_f32     = raw.view();
+        a.sh_w_fp8       = w8.view();
+        a.sh_w_row_scale = wrs.view();
+        if (mma) {
+            Buf        ws = make_buf(nv::nvfp4_group_ws_bytes(R, topk, E));
+            Status     e;
+            const bool took = run_mma(a, ws, &e);
+            if (!check(took && e.ok() && guards_ok(ws), "%s: taken (%s)", pn.c_str(), e.message.c_str())) {
+                continue;
+            }
+        } else {
+            const Status st = run_exact(a, R > QW4_MAX_ROWS);
+            if (!check(st.ok(), "%s: launch (%s)", pn.c_str(), st.message.c_str())) {
+                continue;
+            }
+        }
+        const bool tg = mma && stage_tc(qg, R), tu = mma && stage_tc(qu, R), td = mma && stage_tc(qd, R);
+        const auto stage_tol = [&](const std::string& what, const uint16_t* dev, const std::vector<double>& ref,
+                                   QuantKind q, bool tc) {
+            const double lim_rel = !tc ? 5e-3 : (q == QuantKind::NVFP4_G16 ? 7e-2 : 5e-2);
+            const double lim_abs = !tc ? 2e-2 : 0.35 * max_abs_vec(ref) + 1e-6;
+            tol(pn + " " + what + (tc ? " (FP8 tensor cores)" : " (exact / BF16)"),
+                measure(ref.size(), [&](size_t i) { return double(bf2f(dev[i])); }, [&](size_t i) { return ref[i]; }),
+                lim_abs, lim_rel);
+        };
+        // Per-stage oracles: gate / up from x, down from the device's own sh_h.
+        stage_tol("shared gate stage", S.shg.as<uint16_t>(), gref, qg, tg);
+        stage_tol("shared up stage", S.shu.as<uint16_t>(), uref, qu, tu);
+        const std::vector<double> hdev  = bf16_to_f64(S.shh.as<uint16_t>(), size_t(R) * Is);
+        const std::vector<double> dref  = gemm64(sd.w64, hdev, R, D, Is);
+        stage_tol("shared down stage", S.sho.as<uint16_t>(), dref, qd, td);
+
+        // Routed experts in FP64 from the device routing (ids / weights / scalar gate).
+        const int32_t*      ids  = S.ids.as<int32_t>();
+        const uint16_t*     wts  = S.weights.as<uint16_t>();
+        const uint16_t*     gate = S.shgate.as<uint16_t>();
+        const uint16_t*     sho  = S.sho.as<uint16_t>();
+        std::vector<double> routed(size_t(R) * D, 0.0), hh(I);
+        for (uint32_t r = 0; r < R; ++r) {
+            for (uint32_t s = 0; s < topk; ++s) {
+                const int32_t e = ids[r * topk + s];
+                if (e < 0 || uint32_t(e) >= E) {
+                    continue;
+                }
+                const uint32_t eu = uint32_t(e);
+                for (uint32_t j = 0; j < I; ++j) {
+                    double gv = 0.0, uv = 0.0;
+                    for (uint32_t kk = 0; kk < D; ++kk) {
+                        gv += m.g.w64(eu, j, kk) * xd[size_t(r) * D + kk];
+                        uv += m.u.w64(eu, j, kk) * xd[size_t(r) * D + kk];
+                    }
+                    hh[j] = gv / (1.0 + std::exp(-gv)) * uv;
+                }
+                const double wk = double(bf2f(wts[r * topk + s]));
+                for (uint32_t j = 0; j < D; ++j) {
+                    double yv = 0.0;
+                    for (uint32_t ii = 0; ii < I; ++ii) {
+                        yv += m.d.w64(eu, j, ii) * hh[ii];
+                    }
+                    routed[size_t(r) * D + j] += yv * wk;
+                }
+            }
+        }
+        std::vector<double> comb(size_t(R) * D), full(size_t(R) * D);
+        for (uint32_t r = 0; r < R; ++r) {
+            const double sig = 1.0 / (1.0 + std::exp(-double(bf2f(gate[r]))));
+            for (uint32_t j = 0; j < D; ++j) {
+                const size_t i = size_t(r) * D + j;
+                comb[i]        = routed[i] + sig * double(bf2f(sho[i]));
+                full[i]        = routed[i] + sig * shref[i];
+            }
+        }
+        const uint16_t* go = out.as<uint16_t>();
+        tol(pn + " out vs FP64 routed + device shared (combine)",
+            measure(comb.size(), [&](size_t i) { return double(bf2f(go[i])); }, [&](size_t i) { return comb[i]; }),
+            2e-2, -1.0);
+        const bool any_tc = tg || tu || td;
+        tol(pn + " out vs end-to-end FP64 MoE + shared expert",
+            measure(full.size(), [&](size_t i) { return double(bf2f(go[i])); }, [&](size_t i) { return full[i]; }),
+            any_tc ? 0.35 * max_abs_vec(full) + 1e-6 : 3e-2, any_tc ? 0.12 : 1.5e-2);
+
+        // Tensor-core evidence: W4A8 writes sh_w_row_scale, every FP8 GEMM writes sh_x_scale; the exact path and
+        // declined W4A8 calls (rows < 32) write neither.
+        const bool any_w4a8 = mma && ((qg == QuantKind::NVFP4_G16 && R >= nv::kDenseW4A8MinRows) ||
+                                      (qu == QuantKind::NVFP4_G16 && R >= nv::kDenseW4A8MinRows) ||
+                                      (qd == QuantKind::NVFP4_G16 && R >= nv::kDenseW4A8MinRows));
+        const bool wrs_w = !all_bytes(wrs, 0xEEu), w8_w = !all_bytes(w8, 0xEEu), xsc_w = !all_bytes(xsc, 0xEEu);
+        const bool hcw   = hc ? hc_write_matches(act.hc0, out, act.injb, hcx, R, D)
+                              : same_host(hcx.as<uint16_t>(), act.hc0.data(), act.hc0.size() * 2u);
+        check(wrs_w == any_w4a8 && w8_w == any_w4a8 && xsc_w == any_tc && hcw && guards_ok(out) && guards_ok(hcx) &&
+                  scr_guards_ok(S) && guards_ok(xq) && guards_ok(xsc) && guards_ok(raw) && guards_ok(w8) &&
+                  guards_ok(wrs),
+              "%s: W4A8 scratch written=%d (expected %d), FP8 activation scratch written=%d (expected %d), HcWrite "
+              "%s=%d, canaries intact",
+              pn.c_str(), int(wrs_w && w8_w), int(any_w4a8), int(xsc_w), int(any_tc),
+              hc ? "BITWISE == qw4_hc_write(out)" : "untouched", int(hcw));
+    }
+}
+
+// Capture `enc` into a CUDA Graph on the test stream (cudaStreamCaptureModeThreadLocal, like CudaStream::
+// capture_and_launch), instantiate, launch, synchronize, destroy. True iff every step and `enc` succeeded and no CUDA
+// error is pending; `est` = enc's Status, `cerr` = first CUDA error (or the pending one).
+template <typename F> bool graph_run(F&& enc, Status* est, cudaError_t* cerr) {
+    CudaStream&        s     = *g_gpu->stream;
+    const cudaStream_t raw   = static_cast<cudaStream_t>(s.raw_stream());
+    cudaGraph_t        graph = nullptr;
+    cudaGraphExec_t    exec  = nullptr;
+    cudaError_t        ce    = cudaStreamBeginCapture(raw, cudaStreamCaptureModeThreadLocal);
+    if (ce == cudaSuccess) {
+        *est = enc(s);
+        ce   = cudaStreamEndCapture(raw, &graph); // always end the capture
+    }
+    if (ce == cudaSuccess && est->ok() && graph != nullptr) {
+        ce = cudaGraphInstantiate(&exec, graph, 0ULL); // CUDA >= 12: (exec, graph, flags)
+    }
+    if (ce == cudaSuccess && exec != nullptr) {
+        ce = cudaGraphLaunch(exec, raw);
+    }
+    if (ce == cudaSuccess) {
+        ce = cudaStreamSynchronize(raw);
+    }
+    if (exec != nullptr) {
+        (void)cudaGraphExecDestroy(exec);
+    }
+    if (graph != nullptr) {
+        (void)cudaGraphDestroy(graph);
+    }
+    const cudaError_t le = cudaGetLastError();
+    *cerr                = ce != cudaSuccess ? ce : le;
+    return ce == cudaSuccess && le == cudaSuccess && est->ok() && exec != nullptr;
+}
+
+// F1 regression: a 16-row nvfp4_gemv_exact captured into a CUDA Graph while the per-device SMEM cap is COLD (never
+// armed) must not issue cudaFuncSetAttribute inside the capture (cudaErrorStreamCaptureUnsupported), must take the
+// bit-identical __ldg path, and must leave the cap un-armed; a later uncaptured call arms it; a WARM capture (armed
+// cap, opt-in SMEM path) is also BITWISE == 1-row calls.
+void prop_gemv16_graph_capture() {
+    const uint32_t              rows = 16, n = 64, k = 2048;
+    std::vector<float>          wo(size_t(n) * k);
+    const float                 amp = 1.0f / std::sqrt(float(k));
+    for (auto& v : wo) {
+        v = g_rng.unif(-amp, amp);
+    }
+    const QProj                 q  = quantize(wo, 1, n, k);
+    Buf                         wd = upload(q.data), wa = upload(q.aux);
+    const std::vector<uint16_t> xh = rand_bf16(size_t(rows) * k, -1.0f, 1.0f);
+    Buf                         xb = upload(xh);
+    Buf yc = make_buf(uint64_t(rows) * n * 2u), yu = make_buf(uint64_t(rows) * n * 2u),
+        yw = make_buf(uint64_t(rows) * n * 2u), y1 = make_buf(uint64_t(rows) * n * 2u);
+    nv::Nvfp4GemvArgs g{};
+    const bool        bound = NvW::bind_projection(wd.view(), wa.view(), 1, n, k, &g.w, &g.s_block, &g.s_tensor).ok();
+    g.x                     = xb.view();
+    g.rows                  = rows;
+    g.n                     = n;
+    g.k                     = k;
+    const auto gemv_into    = [&](const Buf& y) {
+        nv::Nvfp4GemvArgs a = g;
+        a.y                 = y.view();
+        return [a](CudaStream& s) { return nv::nvfp4_gemv_exact(s, a); };
+    };
+
+    // (1) Cold capture.
+    nv::detail::reset_gemv16_smem_cache_for_test();
+    Status      cs;
+    cudaError_t cce   = cudaSuccess;
+    const bool  cold  = bound && graph_run(gemv_into(yc), &cs, &cce);
+    uint32_t    cap   = 0u;
+    const bool  armed_after_capture = nv::detail::gemv16_smem_cap_cached(&cap);
+
+    // (2) Uncaptured 16-row call arms the cap.
+    const Status us    = run_frame(gemv_into(yu));
+    const bool   armed = nv::detail::gemv16_smem_cap_cached(&cap);
+
+    // (3) Warm capture.
+    Status      ws;
+    cudaError_t wce  = cudaSuccess;
+    const bool  warm = graph_run(gemv_into(yw), &ws, &wce);
+
+    // 1-row references (uncaptured).
+    bool ok1 = true;
+    for (uint32_t r = 0; r < rows; ++r) {
+        nv::Nvfp4GemvArgs g1 = g;
+        g1.x                 = xb.at(uint64_t(r) * k * 2u, uint64_t(k) * 2u);
+        g1.y                 = y1.at(uint64_t(r) * n * 2u, uint64_t(n) * 2u);
+        g1.rows              = 1u;
+        ok1                  = ok1 && run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_exact(s, g1); }).ok();
+    }
+    const uint64_t yb = uint64_t(rows) * n * 2u;
+    const bool     ec = same(yc, y1, yb), eu = same(yu, y1, yb), ew = same(yw, y1, yb);
+    check(cold && !armed_after_capture && ec && guards_ok(yc),
+          "P12 F1 cold-cap CUDA Graph capture rows=16 k=2048: capture/instantiate/launch OK (%s / %s), cap NOT armed "
+          "inside the capture=%d, BITWISE == 1-row=%d",
+          cudaGetErrorName(cce), cs.message.c_str(), int(!armed_after_capture), int(ec));
+    check(us.ok() && armed && eu && ok1 && guards_ok(yu) && guards_ok(y1),
+          "P12 F1 uncaptured rows=16 k=2048 arms the 16-row SMEM cap (armed=%d, cap=%u B), BITWISE == 1-row=%d (%s)",
+          int(armed), cap, int(eu), us.message.c_str());
+    check(warm && ew && guards_ok(yw),
+          "P12 F1 warm-cap CUDA Graph capture rows=16 k=2048 (cap=%u B): capture/instantiate/launch OK (%s / %s), "
+          "BITWISE == 1-row=%d",
+          cap, cudaGetErrorName(wce), ws.message.c_str(), int(ew));
+}
+
+void prop_gemv16_and_shared_moe(uint32_t trials) {
+    section("P12 16-row exact GEMV slices (BITWISE vs R=1) + shared-expert QuantKind dispatch (exact / mma)");
+    begin_property(12);
+    // (0) F1: cold / warm CUDA Graph capture of a 16-row slice (resets the per-device cap cache first, since P1..P11
+    //     already armed it through uncaptured launches).
+    prop_gemv16_graph_capture();
+    // (a) 16-row GEMV slices: explicit SMEM-boundary cases + randomized rows 9..33. K % 256 != 0 (64, 192, 320,
+    //     1984 = 63488 B opt-in SMEM, 2112 = 67584 B -> __ldg) exercises the 64-col scalar dot path of
+    //     qw4_nvfp4_gemv<16>; K % 256 == 0 the vectorized one.
+    struct G16 {
+        uint32_t rows, k;
+    };
+    static const G16      kCases[] = {{12, 2048}, {13, 2048}, {16, 1024}, {16, 2048}, {16, 4096}, {16, 8192},
+                                      {9, 512},   {17, 512},  {24, 2048}, {25, 4096}, {31, 8192}, {33, 2048},
+                                      {16, 64},   {13, 192},  {16, 320},  {16, 1984}, {13, 1984}, {16, 2112}};
+    static const uint32_t kNs[]    = {7u, 64u, 136u};
+    static const uint32_t kKs[]    = {64u, 192u, 256u, 320u, 512u, 1024u, 1984u, 2048u, 2112u, 4096u, 8192u};
+    const uint32_t        n_cases  = uint32_t(sizeof(kCases) / sizeof(kCases[0]));
+    for (uint32_t t = 0; t < n_cases + trials; ++t) {
+        const bool     fixed = t < n_cases;
+        const uint32_t rows  = fixed ? kCases[t].rows : g_rng.range(9u, 33u);
+        const uint32_t k     = fixed ? kCases[t].k : g_rng.pick(kKs);
+        const uint32_t n     = g_rng.pick(kNs);
+        // 16B-aligned (x_stride % 8 == 0) and 4B-aligned (x_stride % 8 != 0) activation rows.
+        const uint32_t xs  = (g_rng.below(2u) == 0u) ? k + 8u * g_rng.below(3u) : k + 2u * g_rng.range(1u, 3u);
+        const uint32_t ys  = n + g_rng.below(5u);
+        const bool     f32 = fixed ? (t % 4u) == 3u : g_rng.below(3u) == 0u;
+        const bool     hc  = !f32 && (fixed ? (t % 2u) == 0u : g_rng.below(2u) == 0u);
+        const bool     str = hc && (fixed ? (t % 4u) == 0u : g_rng.below(2u) == 0u);
+        gemv16_case(fmt("P12a[%u] rows=%u n=%u k=%u xs=%u ys=%u %s hc=%d strided=%d", t, rows, n, k, xs, ys,
+                        f32 ? "F32" : "BF16", int(hc), int(str)),
+                    rows, n, k, xs, ys, f32, hc, str);
+    }
+
+    // (b) Shared-expert QuantKind dispatch: every mix x rows {1, 16, 48} (+ random rows), exact and MMA paths.
+    struct Mix {
+        QuantKind g, u, d;
+    };
+    constexpr QuantKind  BF = QuantKind::None, F8 = QuantKind::FP8_PerRow, N4 = QuantKind::NVFP4_G16;
+    static const Mix     kMix[]  = {{N4, N4, N4}, {F8, F8, F8}, {N4, F8, BF}, {BF, N4, F8}, {F8, BF, N4}, {BF, F8, F8}};
+    static const uint32_t kRows[] = {1u, 16u, 48u};
+    const uint32_t        n_mix   = uint32_t(sizeof(kMix) / sizeof(kMix[0]));
+    for (uint32_t t = 0; t < 3u * n_mix + trials; ++t) {
+        const Mix      mx   = kMix[t % n_mix];
+        const uint32_t rows = t < 3u * n_mix ? kRows[t / n_mix] : g_rng.range(8u, 64u);
+        moe_shared_case(fmt("P12b[%u]", t), rows, mx.g, mx.u, mx.d, g_rng.below(3u) == 0u);
+    }
+
+    // (c) Unsupported shared-expert QuantKind => InvalidArgument (exact) / false + error (mma); nothing written.
+    {
+        const uint32_t R = 16;
+        const QMoe     m = make_qmoe(8, 2, 128, 128, 64, Router::Normal);
+        Act            act = make_act(R, m.D);
+        Scr            S   = make_scr(m, R);
+        Buf            out = make_buf(uint64_t(R) * m.D * 2u), hcx = upload(act.hc0);
+        Buf            ws  = make_buf(nv::nvfp4_group_ws_bytes(R, m.topk, m.E));
+        fill(out, 0xFFu);
+        nv::Nvfp4MoeLayerArgs a = layer_args(m, S, act.xb.view(), out.view(), hcx.view(), act.injb.view(), R, true,
+                                             false);
+        a.sh_up_quant           = QuantKind::MXFP8_G32;
+        const Status es         = run_exact(a, true);
+        Status       em;
+        const bool   took = run_mma(a, ws, &em);
+        check(!es.ok() && es.code == stator::ErrorCode::InvalidArgument && !took && !em.ok() &&
+                  em.code == stator::ErrorCode::InvalidArgument && all_bytes(out, 0xFFu) &&
+                  same_host(hcx.as<uint16_t>(), act.hc0.data(), act.hc0.size() * 2u) && guards_ok(out),
+              "P12c sh_up_quant=MXFP8_G32: exact -> InvalidArgument (%s), mma -> false + InvalidArgument (%s), out / "
+              "hc_x untouched",
+              es.message.c_str(), em.message.c_str());
+    }
+
+    // (d) G0 rows-exact with quantized shared experts: an 8-row nvfp4_moe_exact == eight 1-row calls (BITWISE out,
+    //     hc_x, logits) for gate = NVFP4_G16, up = FP8_PerRow, down = NVFP4_G16.
+    {
+        const uint32_t R  = QW4_MAX_ROWS;
+        const QMoe     m  = make_qmoe(16, 2, 128, 128, 64, Router::Normal);
+        const ShQ      sg = make_shq(N4, m.Is, m.D, 2.0f / std::sqrt(float(m.D)));
+        const ShQ      su = make_shq(F8, m.Is, m.D, 2.0f / std::sqrt(float(m.D)));
+        const ShQ      sd = make_shq(N4, m.D, m.Is, 2.0f / std::sqrt(float(m.Is)));
+        const auto     bind_sh = [&](nv::Nvfp4MoeLayerArgs& a) {
+            a.w_sh_gate     = sg.w;
+            a.w_sh_up       = su.w;
+            a.w_sh_down     = sd.w;
+            a.sh_gate_quant = sg.q;
+            a.sh_up_quant   = su.q;
+            a.sh_down_quant = sd.q;
+            a.sh_gate_aux1  = sg.aux1;
+            a.sh_gate_aux2  = sg.aux2;
+            a.sh_up_aux1    = su.aux1;
+            a.sh_up_aux2    = su.aux2;
+            a.sh_down_aux1  = sd.aux1;
+            a.sh_down_aux2  = sd.aux2;
+        };
+        Act act = make_act(R, m.D);
+        Scr S = make_scr(m, R), S1 = make_scr(m, 1);
+        Buf out = make_buf(uint64_t(R) * m.D * 2u), out1 = make_buf(uint64_t(R) * m.D * 2u);
+        Buf hcx = upload(act.hc0), hc1 = upload(act.hc0);
+        nv::Nvfp4MoeLayerArgs a = layer_args(m, S, act.xb.view(), out.view(), hcx.view(), act.injb.view(), R, true,
+                                             false);
+        bind_sh(a);
+        const Status st  = run_exact(a, false);
+        bool         ok1 = true, lg = true;
+        for (uint32_t r = 0; r < R; ++r) {
+            nv::Nvfp4MoeLayerArgs a1 = layer_args(m, S1, act.xb.at(uint64_t(r) * m.D * 2u, uint64_t(m.D) * 2u),
+                                                  out1.at(uint64_t(r) * m.D * 2u, uint64_t(m.D) * 2u),
+                                                  hc1.at(uint64_t(r) * kHc * m.D * 2u, uint64_t(kHc) * m.D * 2u),
+                                                  act.injb.at(uint64_t(r) * kHc * 2u, uint64_t(kHc) * 2u), 1, true,
+                                                  false);
+            bind_sh(a1);
+            ok1 = ok1 && run_exact(a1, false).ok();
+            lg  = lg && same_host(S1.logits.as<uint8_t>(), S.logits.as<uint8_t>() + size_t(r) * m.E * 2u,
+                                  size_t(m.E) * 2u);
+        }
+        const bool o = same(out1, out, uint64_t(R) * m.D * 2u), h = same(hc1, hcx, uint64_t(R) * kHc * m.D * 2u);
+        check(st.ok() && ok1 && o && h && lg && guards_ok(out) && guards_ok(out1) && guards_ok(hcx) && guards_ok(hc1) &&
+                  scr_guards_ok(S) && scr_guards_ok(S1),
+              "P12d G0 rows-exact, shared gate=NVFP4_G16 up=FP8_PerRow down=NVFP4_G16: R=8 vs 1-row BITWISE (out=%d "
+              "hc_x=%d logits=%d) (%s)",
+              int(o), int(h), int(lg), st.message.c_str());
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2620,6 +3668,15 @@ int main(int argc, char** argv) {
     const bool        had_env_hf = prev_hf != nullptr;
     const std::string saved_hf   = had_env_hf ? std::string(prev_hf) : std::string();
     unsetenv(nv::kHwFp4MmaDisableEnv);
+    // v0.8.0 rollback flags read by P11 / P12 (dense W4A8 + the fp8row GEMM it feeds): cleared for the run, restored.
+    const char* const                         kV08Envs[] = {nv::kDenseW4A8DisableEnv, f8::kTcDisableEnv,
+                                                            f8::kOuterVecDisableEnv};
+    std::vector<std::pair<bool, std::string>> v08_saved;
+    for (const char* name : kV08Envs) {
+        const char* pv = std::getenv(name);
+        v08_saved.emplace_back(pv != nullptr, pv != nullptr ? std::string(pv) : std::string());
+        unsetenv(name);
+    }
 
     prop_quant_cpu(8u * g_trials);
 
@@ -2656,8 +3713,11 @@ int main(int argc, char** argv) {
                 prop_grouped_gemv_and_bm32(g_trials);
                 prop_mxf4nvf4_mma_probe(g_trials);
                 prop_hw_fp4_mma_parity_and_bench(g_trials);
+                prop_dense_w4a8(g_trials);
+                prop_gemv16_and_shared_moe(g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
+                f8::release_resources();
                 code = g_failures != 0 ? 1 : 0;
             }
             gpu.stream.reset();
@@ -2684,6 +3744,13 @@ int main(int argc, char** argv) {
         setenv(nv::kHwFp4MmaDisableEnv, saved_hf.c_str(), 1);
     } else {
         unsetenv(nv::kHwFp4MmaDisableEnv);
+    }
+    for (size_t i = 0; i < v08_saved.size(); ++i) {
+        if (v08_saved[i].first) {
+            setenv(kV08Envs[i], v08_saved[i].second.c_str(), 1);
+        } else {
+            unsetenv(kV08Envs[i]);
+        }
     }
     print_summary();
     if (code == 1) {
