@@ -335,7 +335,12 @@ __global__ void qw4_fp8row_hc_write_bf16(const uint16_t* y, uint16_t* hc_x, cons
 // ---------------------------------------------------------------------------------------------------------------
 // cuBLASLt handle / workspace / FP8 heuristic cache (identical lifecycle to qw4_prefill_mma.cu).
 // ---------------------------------------------------------------------------------------------------------------
-constexpr uint64_t kLtWorkspaceBytes = 8ull << 20;
+constexpr uint64_t kLtWorkspaceBytes    = 8ull << 20;
+constexpr int      kMaxLtHeuristicAlgos = 16;
+
+inline bool fp8_autotune_enabled() noexcept {
+    return !env_value_disables(std::getenv("STATOR_NO_V11_FP8_AUTOTUNE"));
+}
 
 // CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F landed in cuBLAS 12.9.
 #if defined(CUBLAS_VERSION) && (CUBLAS_VERSION >= 120900)
@@ -350,9 +355,11 @@ struct LtWorkspace {
 };
 
 struct LtAlgo {
-    bool                  ok = false;
-    cublasLtMatmulAlgo_t  algo{};
-    uint64_t              ws = 0;
+    bool                 ok         = false;
+    bool                 tuned      = false;
+    bool                 prefer_f32 = false;
+    cublasLtMatmulAlgo_t algo{};
+    uint64_t             ws         = 0;
 };
 
 // Key: (device, ws_bytes, rows, n, k, align_key | mode bit 24 (1 = BF16 OUTER_VEC_32F), ldc)
@@ -435,10 +442,13 @@ struct LtDescs {
     } while (0)
 
 struct LtPrepared {
-    cublasLtHandle_t handle = nullptr;
-    LtWorkspace      ws{};
-    LtAlgo           algo{};
-    bool             ready = false;
+    cublasLtHandle_t                handle  = nullptr;
+    LtWorkspace                     ws{};
+    LtAlgo                          algo{};
+    LtKey                           key{};
+    cublasLtMatmulHeuristicResult_t cands[kMaxLtHeuristicAlgos]{};
+    int                             n_cands = 0;
+    bool                            ready   = false;
 };
 
 // Plan request. vec = false: C = D = raw F32 [rows, n] (ld n). vec = true: C = D = BF16 y (ld ldc) with OUTER_VEC_32F
@@ -464,8 +474,9 @@ uint32_t low_align_128(uint64_t v) noexcept {
     return low >= 128u ? 128u : static_cast<uint32_t>(low);
 }
 
-Status prepare_lt_fp8(cudaStream_t st, const LtReq& q, LtDescs* d, LtPrepared* out) {
-    out->ready = false;
+Status prepare_lt_fp8(cudaStream_t st, const LtReq& q, LtDescs* d, LtPrepared* out, bool autotune) {
+    out->ready   = false;
+    out->n_cands = 0;
     const void*    w      = q.w;
     const void*    x_fp8  = q.x_fp8;
     const uint32_t rows   = q.rows;
@@ -520,7 +531,8 @@ Status prepare_lt_fp8(cudaStream_t st, const LtReq& q, LtDescs* d, LtPrepared* o
     if (al_a < 16u || al_b < 16u || al_c < 16u) {
         return Status::Ok(); // not handled: FP8 tensor cores require >= 16B alignment
     }
-    const uint32_t align_key = al_a | (al_b << 8) | (al_c << 16) | (vec ? (1u << 24) : 0u);
+    const uint32_t align_key =
+        al_a | (al_b << 8) | (al_c << 16) | (vec ? (1u << 24) : 0u) | (autotune ? (1u << 25) : 0u);
 
     QW4F_LT(cublasLtMatmulDescCreate(&d->op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "fp8row_gemm_mma: MatmulDescCreate");
     const cublasOperation_t op_t = CUBLAS_OP_T;
@@ -563,7 +575,8 @@ Status prepare_lt_fp8(cudaStream_t st, const LtReq& q, LtDescs* d, LtPrepared* o
             "fp8row_gemm_mma: layout C");
 
     const LtKey key{dev, out->ws.bytes, rows, n, k, align_key, q.ldc};
-    bool        cached = false;
+    out->key    = key;
+    bool cached = false;
     {
         std::lock_guard<std::mutex> lk(S.mu);
         auto it = S.algos.find(key);
@@ -572,7 +585,8 @@ Status prepare_lt_fp8(cudaStream_t st, const LtReq& q, LtDescs* d, LtPrepared* o
             cached    = true;
         }
     }
-    if (!cached) {
+    const bool need_heuristic = !cached || (autotune && out->algo.ok && !out->algo.tuned && w != nullptr);
+    if (need_heuristic) {
         QW4F_LT(cublasLtMatmulPreferenceCreate(&d->pref), "fp8row_gemm_mma: PreferenceCreate");
         const uint64_t ws_bytes = out->ws.bytes;
         QW4F_LT(cublasLtMatmulPreferenceSetAttribute(d->pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
@@ -590,25 +604,221 @@ Status prepare_lt_fp8(cudaStream_t st, const LtReq& q, LtDescs* d, LtPrepared* o
         QW4F_LT(cublasLtMatmulPreferenceSetAttribute(d->pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &al_c,
                                                      sizeof(al_c)),
                 "fp8row_gemm_mma: MIN_ALIGNMENT_D");
-        cublasLtMatmulHeuristicResult_t res{};
-        int                             n_res = 0;
-        const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(out->handle, d->op, d->a, d->b, d->c, d->c, d->pref, 1,
-                                                                 &res, &n_res);
-        if (hs == CUBLAS_STATUS_SUCCESS && n_res > 0 && res.state == CUBLAS_STATUS_SUCCESS) {
-            out->algo.ok   = true;
-            out->algo.algo = res.algo;
-            out->algo.ws   = static_cast<uint64_t>(res.workspaceSize);
-        } else if (!vec && hs != CUBLAS_STATUS_SUCCESS && hs != CUBLAS_STATUS_NOT_SUPPORTED &&
-                   hs != CUBLAS_STATUS_INVALID_VALUE) { // vec: any heuristic failure => cached negative -> fallback
-            return lt_err(hs, "fp8row_gemm_mma: cublasLtMatmulAlgoGetHeuristic");
+        const int            req_count = autotune ? kMaxLtHeuristicAlgos : 1;
+        const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(out->handle, d->op, d->a, d->b, d->c, d->c, d->pref,
+                                                                 req_count, out->cands, &out->n_cands);
+        if (!cached) {
+            int first_ok  = -1;
+            int valid_cnt = 0;
+            if (hs == CUBLAS_STATUS_SUCCESS && out->n_cands > 0) {
+                for (int i = 0; i < out->n_cands; ++i) {
+                    if (out->cands[i].state == CUBLAS_STATUS_SUCCESS &&
+                        static_cast<uint64_t>(out->cands[i].workspaceSize) <= out->ws.bytes) {
+                        if (first_ok < 0) {
+                            first_ok = i;
+                        }
+                        ++valid_cnt;
+                    }
+                }
+            }
+            if (first_ok >= 0) {
+                out->algo.ok    = true;
+                out->algo.algo  = out->cands[first_ok].algo;
+                out->algo.ws    = static_cast<uint64_t>(out->cands[first_ok].workspaceSize);
+                out->algo.tuned = !autotune || (!vec && valid_cnt <= 1);
+            } else if (!vec && hs != CUBLAS_STATUS_SUCCESS && hs != CUBLAS_STATUS_NOT_SUPPORTED &&
+                       hs != CUBLAS_STATUS_INVALID_VALUE) {
+                return lt_err(hs, "fp8row_gemm_mma: cublasLtMatmulAlgoGetHeuristic");
+            } else {
+                out->algo.ok    = false;
+                out->algo.tuned = true;
+            }
+            std::lock_guard<std::mutex> lk(S.mu);
+            S.algos[key] = out->algo; // cache negative heuristic too so unsupported shapes never re-query
+        } else if (hs != CUBLAS_STATUS_SUCCESS || out->n_cands <= 0) {
+            out->algo.tuned = true;
+            std::lock_guard<std::mutex> lk(S.mu);
+            S.algos[key] = out->algo;
         }
-        std::lock_guard<std::mutex> lk(S.mu);
-        S.algos[key] = out->algo; // cache negative heuristic too so unsupported shapes never re-query
     }
     if (!out->algo.ok || out->algo.ws > out->ws.bytes) {
         return Status::Ok();
     }
     out->ready = true;
+    return Status::Ok();
+}
+
+struct CudaEventPair {
+    cudaEvent_t e0 = nullptr;
+    cudaEvent_t e1 = nullptr;
+    CudaEventPair() = default;
+    CudaEventPair(const CudaEventPair&) = delete;
+    CudaEventPair& operator=(const CudaEventPair&) = delete;
+    ~CudaEventPair() {
+        if (e1 != nullptr) {
+            (void)cudaEventDestroy(e1);
+        }
+        if (e0 != nullptr) {
+            (void)cudaEventDestroy(e0);
+        }
+    }
+    Status init() {
+        cudaError_t ce = cudaEventCreate(&e0);
+        if (ce != cudaSuccess) {
+            return cuda_status(ce, "fp8row_gemm_mma: cudaEventCreate");
+        }
+        ce = cudaEventCreate(&e1);
+        if (ce != cudaSuccess) {
+            return cuda_status(ce, "fp8row_gemm_mma: cudaEventCreate");
+        }
+        return Status::Ok();
+    }
+};
+
+void lock_cached_algo(const LtKey& key, const LtAlgo& algo) {
+    LtState& S = lt_state();
+    std::lock_guard<std::mutex> lk(S.mu);
+    S.algos[key] = algo;
+}
+
+Status autotune_lt_cands(cudaStream_t st, const LtDescs& d, LtPrepared* prep, const void* w_ptr, const void* xf_ptr,
+                         void* out_ptr, float* best_ms_out) {
+    *best_ms_out = 0.0f;
+    if (!prep->ready || prep->n_cands <= 0) {
+        return Status::Ok();
+    }
+    CudaEventPair ev;
+    const Status  is = ev.init();
+    if (!is.ok()) {
+        return is;
+    }
+
+    const float alpha    = 1.0f;
+    const float beta     = 0.0f;
+    int         best_idx = -1;
+    float       best_ms  = 1.0e30f;
+
+    for (int i = 0; i < prep->n_cands; ++i) {
+        if (prep->cands[i].state != CUBLAS_STATUS_SUCCESS ||
+            static_cast<uint64_t>(prep->cands[i].workspaceSize) > prep->ws.bytes) {
+            continue;
+        }
+        const cublasStatus_t ws = cublasLtMatmul(prep->handle, d.op, &alpha, w_ptr, d.a, xf_ptr, d.b, &beta, out_ptr,
+                                                 d.c, out_ptr, d.c, &prep->cands[i].algo, prep->ws.ptr,
+                                                 static_cast<size_t>(prep->ws.bytes), st);
+        if (ws == CUBLAS_STATUS_NOT_SUPPORTED || ws == CUBLAS_STATUS_INVALID_VALUE) {
+            (void)cudaGetLastError();
+            continue;
+        }
+        if (ws != CUBLAS_STATUS_SUCCESS) {
+            return lt_err(ws, "fp8row_gemm_mma: autotune cublasLtMatmul");
+        }
+        const cudaError_t wce = cudaGetLastError();
+        if (wce != cudaSuccess) {
+            return cuda_status(wce, "fp8row_gemm_mma: autotune warmup");
+        }
+
+        cudaError_t ce = cudaEventRecord(ev.e0, st);
+        if (ce != cudaSuccess) {
+            return cuda_status(ce, "fp8row_gemm_mma: cudaEventRecord");
+        }
+        for (int rep = 0; rep < 2; ++rep) {
+            const cublasStatus_t ts = cublasLtMatmul(prep->handle, d.op, &alpha, w_ptr, d.a, xf_ptr, d.b, &beta,
+                                                     out_ptr, d.c, out_ptr, d.c, &prep->cands[i].algo, prep->ws.ptr,
+                                                     static_cast<size_t>(prep->ws.bytes), st);
+            if (ts != CUBLAS_STATUS_SUCCESS) {
+                return lt_err(ts, "fp8row_gemm_mma: autotune timed cublasLtMatmul");
+            }
+        }
+        ce = cudaEventRecord(ev.e1, st);
+        if (ce == cudaSuccess) {
+            ce = cudaEventSynchronize(ev.e1);
+        }
+        float ms = 0.0f;
+        if (ce == cudaSuccess) {
+            ce = cudaEventElapsedTime(&ms, ev.e0, ev.e1);
+        }
+        if (ce != cudaSuccess) {
+            return cuda_status(ce, "fp8row_gemm_mma: autotune event");
+        }
+        if (ms < best_ms) {
+            best_ms  = ms;
+            best_idx = i;
+        }
+    }
+
+    if (best_idx >= 0) {
+        prep->algo.ok    = true;
+        prep->algo.tuned = true;
+        prep->algo.algo  = prep->cands[best_idx].algo;
+        prep->algo.ws    = static_cast<uint64_t>(prep->cands[best_idx].workspaceSize);
+        *best_ms_out     = best_ms;
+    } else {
+        prep->algo.ok    = false;
+        prep->algo.tuned = true;
+        prep->ready      = false;
+    }
+    lock_cached_algo(prep->key, prep->algo);
+    return Status::Ok();
+}
+
+Status time_f32_with_epilogue(cudaStream_t st, const LtDescs& d, const LtPrepared& prep, const void* w_ptr,
+                              const void* xf_ptr, void* rf_ptr, const float* x_scale, const float* row_scale,
+                              void* y_ptr, uint32_t rows, uint32_t n, uint32_t ys, float* ms_out) {
+    *ms_out = 1.0e30f;
+    CudaEventPair ev;
+    const Status  is = ev.init();
+    if (!is.ok()) {
+        return is;
+    }
+    const float          alpha = 1.0f;
+    const float          beta  = 0.0f;
+    Qw4Fp8EpilogueParams ep{};
+    ep.rows     = rows;
+    ep.n        = n;
+    ep.y_stride = ys;
+    ep.out_f32  = 0u;
+    ep.hc_fuse  = 0u;
+    const dim3 grid(q4::qw4_ceil_div(n, 256u), rows);
+
+    auto run_once = [&]() -> Status {
+        const cublasStatus_t ms = cublasLtMatmul(prep.handle, d.op, &alpha, w_ptr, d.a, xf_ptr, d.b, &beta, rf_ptr,
+                                                 d.c, rf_ptr, d.c, &prep.algo.algo, prep.ws.ptr,
+                                                 static_cast<size_t>(prep.ws.bytes), st);
+        if (ms != CUBLAS_STATUS_SUCCESS) {
+            return lt_err(ms, "fp8row_gemm_mma: autotune f32 cublasLtMatmul");
+        }
+        qw4_fp8row_epilogue<<<grid, dim3(256), 0, st>>>(
+            static_cast<const float*>(rf_ptr), x_scale, row_scale, y_ptr, nullptr, nullptr, ep);
+        return last_launch("qw4_fp8row_epilogue (autotune)");
+    };
+
+    Status st_w = run_once();
+    if (!st_w.ok()) {
+        return st_w;
+    }
+    cudaError_t ce = cudaEventRecord(ev.e0, st);
+    if (ce != cudaSuccess) {
+        return cuda_status(ce, "fp8row_gemm_mma: cudaEventRecord");
+    }
+    for (int rep = 0; rep < 2; ++rep) {
+        Status st_t = run_once();
+        if (!st_t.ok()) {
+            return st_t;
+        }
+    }
+    ce = cudaEventRecord(ev.e1, st);
+    if (ce == cudaSuccess) {
+        ce = cudaEventSynchronize(ev.e1);
+    }
+    float ms = 0.0f;
+    if (ce == cudaSuccess) {
+        ce = cudaEventElapsedTime(&ms, ev.e0, ev.e1);
+    }
+    if (ce != cudaSuccess) {
+        return cuda_status(ce, "fp8row_gemm_mma: autotune f32+epi event");
+    }
+    *ms_out = ms;
     return Status::Ok();
 }
 
@@ -658,8 +868,9 @@ bool prewarm_fp8row_gemm(CudaStream& s, uint32_t rows, uint32_t n, uint32_t k, S
         (n % 16u) != 0u) {
         return false;
     }
-    const cudaStream_t st  = as_stream(s.raw_stream());
-    bool               any = false;
+    const cudaStream_t st       = as_stream(s.raw_stream());
+    const bool         autotune = fp8_autotune_enabled();
+    bool               any      = false;
     if (outervec_fp8_enabled()) {
         LtDescs    dv;
         LtPrepared pv;
@@ -669,7 +880,7 @@ bool prewarm_fp8row_gemm(CudaStream& s, uint32_t rows, uint32_t n, uint32_t k, S
         q.k    = k;
         q.ldc  = n;
         q.vec  = true;
-        QW4FM_TRY(prepare_lt_fp8(st, q, &dv, &pv));
+        QW4FM_TRY(prepare_lt_fp8(st, q, &dv, &pv, autotune));
         any = pv.ready;
     }
     {
@@ -680,7 +891,7 @@ bool prewarm_fp8row_gemm(CudaStream& s, uint32_t rows, uint32_t n, uint32_t k, S
         q.n    = n;
         q.k    = k;
         q.ldc  = n;
-        QW4FM_TRY(prepare_lt_fp8(st, q, &dl, &pl));
+        QW4FM_TRY(prepare_lt_fp8(st, q, &dl, &pl, autotune));
         any = any || pl.ready;
     }
     return any;
@@ -742,12 +953,23 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
         return false; // unsupported shape / alignment: clean fallback
     }
 
-    const cudaStream_t st     = as_stream(s.raw_stream());
-    const void*        w_ptr  = a.w.dev_ptr<const void>();
-    void*              xf_ptr = a.x_fp8.dev_ptr<void>();
-    const float        alpha  = 1.0f;
-    const float        beta   = 0.0f;
+    const cudaStream_t st        = as_stream(s.raw_stream());
+    const void*        w_ptr     = a.w.dev_ptr<const void>();
+    void*              xf_ptr    = a.x_fp8.dev_ptr<void>();
+    const float        alpha     = 1.0f;
+    const float        beta      = 0.0f;
     bool               quantized = a.prequantized_x; // Dynamic per-row BF16 -> FP8 quantization (scratch only)
+
+    const bool autotune = fp8_autotune_enabled();
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    {
+        const cudaError_t ce = cudaStreamIsCapturing(st, &cap_st);
+        if (ce != cudaSuccess) {
+            return fail(err, cuda_status(ce, "fp8row_gemm_mma: cudaStreamIsCapturing"));
+        }
+    }
+    const bool can_autotune = autotune && (cap_st == cudaStreamCaptureStatusNone);
+    const bool has_raw_f32  = a.raw_f32.valid() && (a.raw_f32.dev_addr % 16u) == 0u;
 
     // ---- Path A: BF16 OUTER_VEC_32F straight into y (zero raw_f32) ------------------------------------------
     const bool want_vec = !a.out_f32 && outervec_fp8_enabled() && (a.row_scale.dev_addr % 16u) == 0u &&
@@ -766,8 +988,51 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
         q.k       = a.k;
         q.ldc     = ys;
         q.vec     = true;
-        QW4FM_TRY(prepare_lt_fp8(st, q, &dv, &pv));
-        if (pv.ready) {
+        QW4FM_TRY(prepare_lt_fp8(st, q, &dv, &pv, autotune));
+
+        if (pv.ready && !pv.algo.tuned) {
+            if (can_autotune) {
+                if (!quantized) {
+                    QW4FM_TRY(launch_quant(st, a.x.dev_ptr<const uint16_t>(), a.x_fp8.dev_ptr<uint8_t>(),
+                                           a.x_scale.dev_ptr<float>(), a.rows, a.k, xs));
+                    quantized = true;
+                }
+                float best_vec_ms = 0.0f;
+                QW4FM_TRY(autotune_lt_cands(st, dv, &pv, w_ptr, xf_ptr, a.y.dev_ptr<void>(), &best_vec_ms));
+                if (pv.ready && has_raw_f32) {
+                    void*      rf_ptr = a.raw_f32.dev_ptr<void>();
+                    LtDescs    d_f32;
+                    LtPrepared p_f32;
+                    LtReq      qf;
+                    qf.w     = w_ptr;
+                    qf.x_fp8 = xf_ptr;
+                    qf.c     = rf_ptr;
+                    qf.rows  = a.rows;
+                    qf.n     = a.n;
+                    qf.k     = a.k;
+                    qf.ldc   = a.n;
+                    QW4FM_TRY(prepare_lt_fp8(st, qf, &d_f32, &p_f32, autotune));
+                    if (p_f32.ready && !p_f32.algo.tuned) {
+                        float dummy_ms = 0.0f;
+                        QW4FM_TRY(autotune_lt_cands(st, d_f32, &p_f32, w_ptr, xf_ptr, rf_ptr, &dummy_ms));
+                    }
+                    if (p_f32.ready) {
+                        float f32_epi_ms = 0.0f;
+                        QW4FM_TRY(time_f32_with_epilogue(st, d_f32, p_f32, w_ptr, xf_ptr, rf_ptr,
+                                                         a.x_scale.dev_ptr<const float>(),
+                                                         a.row_scale.dev_ptr<const float>(), a.y.dev_ptr<void>(),
+                                                         a.rows, a.n, ys, &f32_epi_ms));
+                        pv.algo.prefer_f32 = (f32_epi_ms < best_vec_ms);
+                        lock_cached_algo(pv.key, pv.algo);
+                    }
+                }
+            } else {
+                pv.algo.tuned = true;
+                lock_cached_algo(pv.key, pv.algo);
+            }
+        }
+
+        if (pv.ready && !(pv.algo.prefer_f32 && has_raw_f32)) {
             if (!quantized) {
                 QW4FM_TRY(launch_quant(st, a.x.dev_ptr<const uint16_t>(), a.x_fp8.dev_ptr<uint8_t>(),
                                        a.x_scale.dev_ptr<float>(), a.rows, a.k, xs));
@@ -807,7 +1072,7 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
     }
 
     // ---- Path B: raw F32 -> scaled epilogue (F32 output / OUTER_VEC disabled or unsupported) ---------------
-    if (!a.raw_f32.valid() || (a.raw_f32.dev_addr % 16u) != 0u) {
+    if (!has_raw_f32) {
         return false; // no usable raw_f32 scratch: clean fallback
     }
     void* rf_ptr = a.raw_f32.dev_ptr<void>();
@@ -823,7 +1088,7 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
         q.n     = a.n;
         q.k     = a.k;
         q.ldc   = a.n;
-        QW4FM_TRY(prepare_lt_fp8(st, q, &d, &prep));
+        QW4FM_TRY(prepare_lt_fp8(st, q, &d, &prep, autotune));
     }
     if (!prep.ready) {
         return false; // no cuBLASLt FP8 algorithm: nothing caller-visible was written
@@ -833,6 +1098,20 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
     if (!quantized) {
         QW4FM_TRY(launch_quant(st, a.x.dev_ptr<const uint16_t>(), a.x_fp8.dev_ptr<uint8_t>(),
                                a.x_scale.dev_ptr<float>(), a.rows, a.k, xs));
+        quantized = true;
+    }
+
+    if (!prep.algo.tuned) {
+        if (can_autotune) {
+            float dummy_ms = 0.0f;
+            QW4FM_TRY(autotune_lt_cands(st, d, &prep, w_ptr, xf_ptr, rf_ptr, &dummy_ms));
+            if (!prep.ready) {
+                return false; // no candidate ran: nothing caller-visible was written
+            }
+        } else {
+            prep.algo.tuned = true;
+            lock_cached_algo(prep.key, prep.algo);
+        }
     }
 
     // 2. Native SM121 cuBLASLt FP8 TN GEMM -> raw_f32 (writes scratch only).

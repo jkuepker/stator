@@ -274,7 +274,8 @@ __global__ void qw4_qsa_attn_prefill(const uint16_t* q, const uint16_t* gate, co
 
 // ===============================================================================================================
 // qw4_qsa_attn_prefill_tc: SM121 warp-level mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 FlashAttention
-// for dense causal prefill (!sparse && head_dim % 16 == 0 && head_dim <= QW4_ATTN_MAX_HEAD_DIM).
+// for dense causal (kSparse=false) and QSA-sparse (kSparse=true, tl.br == 1) prefill
+// (head_dim % 16 == 0 && head_dim <= QW4_ATTN_MAX_HEAD_DIM).
 //   * 256 threads (8 warps), Bc = 64 keys/tile, M = 16 query vectors.
 //   * Static SMEM = 48,000 B (46.875 KiB <= 48 KiB default, 0 opt-in SMEM, >= 2 CTAs/SM):
 //       qs[16*256] (8,192 B) + kv_union[64*256] (32,768 B) + s_scores[16*64] (4,096 B) +
@@ -336,8 +337,9 @@ __device__ __forceinline__ void qw4a_load_kv_tile(uint16_t* kv, const uint16_t* 
     }
 }
 
+template <bool kSparse>
 __launch_bounds__(256)
-__global__ void qw4_qsa_attn_prefill_tc(const uint16_t* q, const uint16_t* gate, const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table, uint16_t* out, Qw4AttnParams p, Qw4AttnPrefillTile tl) {
+__global__ void qw4_qsa_attn_prefill_tc(const uint16_t* q, const uint16_t* gate, const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table, const int32_t* sel, const uint32_t* sel_count, uint16_t* out, Qw4AttnParams p, Qw4AttnPrefillTile tl) {
     __shared__ __align__(16) uint16_t qs[kQw4ApVecs * kQw4ApMaxD];     //  8,192 B
     __shared__ __align__(16) uint16_t kv[kQw4ApTcBc * kQw4ApMaxD];     // 32,768 B (shared K/V union)
     __shared__ __align__(16) float    s_scores[kQw4ApVecs * kQw4ApTcBc]; //  4,096 B
@@ -404,7 +406,31 @@ __global__ void qw4_qsa_attn_prefill_tc(const uint16_t* q, const uint16_t* gate,
         }
     }
 
-    const uint32_t n_keys = p.pos0 + r_lo + nr;
+    uint32_t       n_keys = 0u;
+    uint32_t       nsel4  = 0u;
+    uint32_t       tail0  = 0u;
+    uint32_t       cg     = 0u;
+    const int32_t* selrow = nullptr;
+    if constexpr (kSparse) {
+        const uint32_t t    = p.pos0 + r_lo; // tl.br == 1
+        cg                  = (t + 1u) / QW4_QSA_RATIO;
+        const uint32_t nsel = qw4_minu(sel_count[r_lo], p.sel_stride);
+        selrow              = sel + uint64_t(r_lo) * p.sel_stride;
+        nsel4               = nsel * QW4_QSA_RATIO;
+        tail0               = cg * QW4_QSA_RATIO;
+        n_keys              = nsel4 + (t + 1u - tail0);
+    } else {
+        n_keys = p.pos0 + r_lo + nr;
+    }
+
+    if (tid < kQw4ApVecs) {
+        l_smem[tid]    = 0.0f;
+        corr_smem[tid] = 1.0f;
+    }
+    if (n_keys == 0u) {
+        __syncthreads();
+    }
+
     const uint32_t c8     = hd >> 3;
     const uint32_t n_subs = c8;
     const float    sl2    = p.scale * kQw4ApLog2e;
@@ -413,7 +439,19 @@ __global__ void qw4_qsa_attn_prefill_tc(const uint16_t* q, const uint16_t* gate,
         __syncthreads(); // previous tile consumed (and qs staged on first trip)
         if (tid < kQw4ApTcBc) {
             const uint32_t i   = j0 + tid;
-            const int32_t  pos = (i < n_keys) ? int32_t(i) : -1;
+            int32_t        pos = -1;
+            if (i < n_keys) {
+                if constexpr (!kSparse) {
+                    pos = int32_t(i);
+                } else if (i < nsel4) {
+                    const int32_t g = selrow[i / QW4_QSA_RATIO];
+                    if (g >= 0 && uint32_t(g) < cg) {
+                        pos = g * int32_t(QW4_QSA_RATIO) + int32_t(i % QW4_QSA_RATIO);
+                    }
+                } else {
+                    pos = int32_t(tail0 + (i - nsel4));
+                }
+            }
             kpos[tid]  = pos;
             kbase[tid] = (pos >= 0) ? qw4a_kv_addr(page_table, uint32_t(pos), p.page_tokens, p.hk, kvh, hd) : 0u;
         }
@@ -467,8 +505,8 @@ __global__ void qw4_qsa_attn_prefill_tc(const uint16_t* q, const uint16_t* gate,
                 }
                 const uint32_t scol  = (lane ^ ((v & 7u) << 2)) << 1;
                 const float2   sv    = *reinterpret_cast<const float2*>(&s_scores[(v << 6) + scol]);
-                const bool     vis_a = (pos_a >= 0) && (uint32_t(pos_a) <= vt[vi]);
-                const bool     vis_b = (pos_b >= 0) && (uint32_t(pos_b) <= vt[vi]);
+                const bool     vis_a = (pos_a >= 0) && (kSparse || uint32_t(pos_a) <= vt[vi]);
+                const bool     vis_b = (pos_b >= 0) && (kSparse || uint32_t(pos_b) <= vt[vi]);
                 const float    sa    = vis_a ? sv.x : -qw4_inf();
                 const float    sb    = vis_b ? sv.y : -qw4_inf();
 
@@ -590,6 +628,10 @@ inline bool qsa_tc_enabled() noexcept {
     return !::stator::qwen4::prefill::env_value_disables(std::getenv("STATOR_NO_V10_QSA_TC"));
 }
 
+inline bool qsa_sparse_tc_enabled() noexcept {
+    return !::stator::qwen4::prefill::env_value_disables(std::getenv("STATOR_NO_V11_QSA_SPARSE_TC"));
+}
+
 } // namespace
 
 Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint16_t* q, const uint16_t* gate,
@@ -602,20 +644,25 @@ Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint1
     tl.n_hchunks = q4::qw4_ceil_div(tl.group, tl.hg);
     tl.br        = p.sparse != 0u ? 1u : (kAttnVecs / tl.hg);
     const dim3 grid(q4::qw4_ceil_div(p.rows, tl.br), p.hk * tl.n_hchunks);
-    const bool use_tc = (p.sparse == 0u) && (p.head_dim >= 16u) && ((p.head_dim % 16u) == 0u) &&
-                        (p.head_dim <= QW4_ATTN_MAX_HEAD_DIM) && qsa_tc_enabled();
-    if (use_tc) {
-        q4::qw4_qsa_attn_prefill_tc<<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
-            q, gate, k_pool, v_pool, page_table, out, p, tl);
+    const bool tc_geom = (p.head_dim >= 16u) && ((p.head_dim % 16u) == 0u) && (p.head_dim <= QW4_ATTN_MAX_HEAD_DIM);
+    const bool use_dense_tc  = (p.sparse == 0u) && tc_geom && qsa_tc_enabled();
+    const bool use_sparse_tc = (p.sparse != 0u) && tc_geom && qsa_sparse_tc_enabled();
+    const char* kernel_name  = "qw4_qsa_attn_prefill: ";
+    if (use_dense_tc) {
+        kernel_name = "qw4_qsa_attn_prefill_tc: ";
+        q4::qw4_qsa_attn_prefill_tc<false><<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
+            q, gate, k_pool, v_pool, page_table, nullptr, nullptr, out, p, tl);
+    } else if (use_sparse_tc) {
+        kernel_name = "qw4_qsa_attn_prefill_tc<sparse>: ";
+        q4::qw4_qsa_attn_prefill_tc<true><<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
+            q, gate, k_pool, v_pool, page_table, sel, sel_count, out, p, tl);
     } else {
         q4::qw4_qsa_attn_prefill<<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
             q, gate, k_pool, v_pool, page_table, sel, sel_count, out, p, tl);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError,
-                           std::string(use_tc ? "qw4_qsa_attn_prefill_tc: " : "qw4_qsa_attn_prefill: ") +
-                               cudaGetErrorString(e));
+        return Status::Err(ErrorCode::CudaError, std::string(kernel_name) + cudaGetErrorString(e));
     }
     return Status::Ok();
 }

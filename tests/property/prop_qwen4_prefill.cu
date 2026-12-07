@@ -15,6 +15,9 @@
 //   P8 qw4_qsa_attn_prefill_tc vs STATOR_NO_V10_QSA_TC=1 across rows in {1, 3, 17, 64, 128, 513, 1024, 2048},
 //      pos0 in {0, 19, 256}, hd in {128, 256}, GQA groupings, partial tail tiles, live env toggle, 0 NaN/Inf,
 //      rel_l2 <= 4e-3, max_abs <= 1e-2, and canary guards.
+//   P9 sparse qw4_qsa_attn_prefill_tc vs STATOR_NO_V11_QSA_SPARSE_TC=1 covering n_keys = 0, partial < 64,
+//      multi-tile > 64, hd in {96, 128, 160, 256}, out-of-range/duplicate sel clamping & masking, live env toggle,
+//      row-split invariance, canary guards, and !same(tc, simt) dispatch proof.
 //
 // Seed: SplitMix64 (raw bits only, reproducible across standard libraries); `--seed <u64>` / `--seed=<u64>` or
 // STATOR_PROP_SEED. Exit code: 0 = pass, 1 = failure, 77 = no CUDA device, 2 = usage.
@@ -1100,7 +1103,7 @@ Attn make_dense_attn(uint32_t hd, uint32_t H, uint32_t Hk, uint32_t pt, uint32_t
     return f;
 }
 
-Qw4AttnParams dense_attn_params(const AttnArgs& a) {
+Qw4AttnParams qsa_attn_params(const AttnArgs& a) {
     Qw4AttnParams p{};
     p.rows          = a.rows;
     p.pos0          = a.pos0;
@@ -1114,18 +1117,19 @@ Qw4AttnParams dense_attn_params(const AttnArgs& a) {
     p.g_head_stride = a.g_head_stride;
     p.o_row_stride  = a.o_row_stride;
     p.o_head_stride = a.o_head_stride;
-    p.sparse        = 0u;
-    p.sel_stride    = 0u;
+    p.sparse        = a.sparse ? 1u : 0u;
+    p.sel_stride    = a.sel_stride;
     p.scale         = a.scale > 0.0f ? a.scale : (1.0f / std::sqrt(static_cast<float>(a.head_dim)));
     return p;
 }
 
 Status run_qsa_prefill_direct(CudaStream& s, const AttnArgs& a) {
-    const Qw4AttnParams p = dense_attn_params(a);
+    const Qw4AttnParams p = qsa_attn_params(a);
     return pf::detail::launch_qsa_attn_prefill(
         s.raw_stream(), p, a.q.dev_ptr<const uint16_t>(), a.gate.dev_ptr<const uint16_t>(),
         a.k_pool.dev_ptr<const uint16_t>(), a.v_pool.dev_ptr<const uint16_t>(), a.page_table.dev_ptr<const int32_t>(),
-        nullptr, nullptr, a.out.dev_ptr<uint16_t>());
+        a.sparse ? a.sel.dev_ptr<const int32_t>() : nullptr,
+        a.sparse ? a.sel_count.dev_ptr<const uint32_t>() : nullptr, a.out.dev_ptr<uint16_t>());
 }
 
 void prop_qsa_tc(uint32_t extra_trials) {
@@ -1239,6 +1243,215 @@ void prop_qsa_tc(uint32_t extra_trials) {
           diff_count, total);
 }
 
+// =================================================================================================================
+// P9: sparse qw4_qsa_attn_prefill_tc vs STATOR_NO_V11_QSA_SPARSE_TC=1
+// =================================================================================================================
+constexpr const char* kQsaSparseTcDisableEnv = "STATOR_NO_V11_QSA_SPARSE_TC";
+
+Attn make_sparse_tc_attn(uint32_t hd, uint32_t H, uint32_t Hk, uint32_t pt, uint32_t pos0, uint32_t rows,
+                         uint32_t budget, bool allow_empty_and_dirty) {
+    Attn f;
+    f.hd     = hd;
+    f.H      = H;
+    f.Hk     = Hk;
+    f.pt     = pt;
+    f.pos0   = pos0;
+    f.rows   = rows;
+    f.sparse = true;
+    f.budget = budget;
+    const uint32_t used = (pos0 + rows + pt - 1u) / pt, npages = used + 2u;
+    std::vector<int32_t> perm(npages);
+    for (uint32_t i = 0; i < npages; ++i) {
+        perm[i] = int32_t(i);
+    }
+    for (uint32_t i = npages - 1u; i > 0u; --i) {
+        std::swap(perm[i], perm[g_rng.below(i + 1u)]);
+    }
+    perm.resize(used);
+    f.ptab  = upload(perm);
+    f.kpool = upload(rand_bf16(size_t(npages) * pt * Hk * hd, -1.0f, 1.0f));
+    f.vpool = upload(rand_bf16(size_t(npages) * pt * Hk * hd, -1.0f, 1.0f));
+    f.q     = upload(rand_bf16(size_t(rows) * H * hd, -2.0f, 2.0f));
+    f.qg    = upload(rand_bf16(size_t(rows) * 2u * H * hd, -3.0f, 3.0f));
+    std::vector<int32_t>  sel(size_t(rows) * budget, -1);
+    std::vector<uint32_t> cnt(rows, 0u);
+    for (uint32_t r = 0; r < rows; ++r) {
+        const uint32_t t  = pos0 + r;
+        const uint32_t cg = (t + 1u) / 4u;
+        uint32_t       ns = budget;
+        if (allow_empty_and_dirty && r == 0u && cg > 0u && (t + 1u) == 4u * cg) {
+            cnt[r] = 0u; // forces n_keys == 0u
+            continue;
+        }
+        if (allow_empty_and_dirty && g_rng.below(5u) == 0u) {
+            cnt[r] = budget + g_rng.range(1u, 8u); // tests sel_count > sel_stride clamping
+            ns     = budget;
+        } else {
+            if (ns > 1u && g_rng.below(4u) == 0u) {
+                ns = g_rng.range(1u, ns);
+            }
+            cnt[r] = ns;
+        }
+        for (uint32_t i = 0; i < ns; ++i) {
+            const uint32_t kind = allow_empty_and_dirty ? g_rng.below(8u) : 0u;
+            if (kind == 1u) {
+                sel[size_t(r) * budget + i] = -int32_t(g_rng.range(1u, 7u)); // negative out-of-range
+            } else if (kind == 2u) {
+                sel[size_t(r) * budget + i] = int32_t(cg + g_rng.below(16u)); // >= cg out-of-range
+            } else if (kind == 3u && i > 0u) {
+                sel[size_t(r) * budget + i] = sel[size_t(r) * budget + (i - 1u)]; // duplicate
+            } else if (cg > 0u) {
+                sel[size_t(r) * budget + i] = int32_t(g_rng.below(cg));
+            } else {
+                sel[size_t(r) * budget + i] = -1;
+            }
+        }
+    }
+    f.sel  = upload(sel);
+    f.scnt = upload(cnt);
+    return f;
+}
+
+void prop_qsa_sparse_tc(uint32_t extra_trials) {
+    section("P9 sparse qw4_qsa_attn_prefill_tc vs STATOR_NO_V11_QSA_SPARSE_TC=1");
+    static const uint32_t kRows[]   = {1u, 3u, 8u, 17u, 64u, 128u};
+    static const uint32_t kPos0[]   = {3u, 19u, 128u, 256u};
+    static const uint32_t kHd[]     = {96u, 128u, 160u, 256u};
+    static const uint32_t kG[]      = {1u, 3u, 4u, 8u, 16u, 20u};
+    static const uint32_t kHk[]     = {1u, 2u, 4u};
+    static const uint32_t kPt[]     = {8u, 16u, 32u, 64u};
+    static const uint32_t kBudget[] = {4u, 12u, 15u, 17u, 32u, 48u};
+
+    // 1. Live env re-read check: toggle STATOR_NO_V11_QSA_SPARSE_TC without restart.
+    {
+        const Attn     f  = make_sparse_tc_attn(128u, 16u, 2u, 32u, 256u, 17u, 24u, false);
+        const uint64_t ob = uint64_t(f.rows) * f.H * f.hd * 2u;
+        Buf tc1 = make_buf(ob), tc2 = make_buf(ob), simt1 = make_buf(ob), simt2 = make_buf(ob);
+        std::memset(tc1.as<uint8_t>(), 0xEE, size_t(ob));
+        std::memset(tc2.as<uint8_t>(), 0xEE, size_t(ob));
+        std::memset(simt1.as<uint8_t>(), 0xEE, size_t(ob));
+        std::memset(simt2.as<uint8_t>(), 0xEE, size_t(ob));
+        unsetenv(kQsaSparseTcDisableEnv);
+        const Status st_tc1 =
+            run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, tc1, 0u, f.rows)); });
+        setenv(kQsaSparseTcDisableEnv, "1", 1);
+        const Status st_s1 =
+            run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, simt1, 0u, f.rows)); });
+        setenv(kQsaSparseTcDisableEnv, "0", 1);
+        const Status st_tc2 =
+            run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, tc2, 0u, f.rows)); });
+        setenv(kQsaSparseTcDisableEnv, "true", 1);
+        const Status st_s2 =
+            run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, simt2, 0u, f.rows)); });
+        unsetenv(kQsaSparseTcDisableEnv);
+        check(st_tc1.ok() && st_tc2.ok() && st_s1.ok() && st_s2.ok() && same(tc1, tc2, ob) &&
+                  same(simt1, simt2, ob) && !same(tc1, simt1, ob) && guards_ok(tc1) && guards_ok(simt1),
+              "P9 env live re-read: toggling STATOR_NO_V11_QSA_SPARSE_TC switches TC/SIMT deterministically, canaries intact");
+    }
+
+    // 2. Explicit edge case: n_keys == 0 (pos0=3, sel_count[0]=0), all-masked sel, and sel_count > sel_stride clamping.
+    {
+        const Attn     f  = make_sparse_tc_attn(128u, 16u, 2u, 16u, 3u, 8u, 8u, true);
+        const uint64_t ob = uint64_t(f.rows) * f.H * f.hd * 2u;
+        Buf out_simt = make_buf(ob), out_tc = make_buf(ob);
+        std::memset(out_simt.as<uint8_t>(), 0xEE, size_t(ob));
+        std::memset(out_tc.as<uint8_t>(), 0xEE, size_t(ob));
+
+        setenv(kQsaSparseTcDisableEnv, "1", 1);
+        const Status st_simt =
+            run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, out_simt, 0u, f.rows)); });
+        unsetenv(kQsaSparseTcDisableEnv);
+        const Status st_tc =
+            run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, out_tc, 0u, f.rows)); });
+
+        bool row0_zero = true;
+        for (size_t i = 0; i < size_t(f.H) * f.hd; ++i) {
+            row0_zero = row0_zero && (out_tc.as<uint16_t>()[i] == 0u) && (out_simt.as<uint16_t>()[i] == 0u);
+        }
+        check(st_simt.ok() && st_tc.ok() && row0_zero && guards_ok(out_tc) && guards_ok(out_simt),
+              "P9 n_keys==0 edge case: row 0 zeroes output cleanly (never NaN, overwrote 0xEE), canaries intact");
+        tol_qsa_tc("P9 edge clamping/masking", out_tc.as<uint16_t>(), out_simt.as<uint16_t>(),
+                   size_t(f.rows) * f.H * f.hd);
+    }
+
+    // 3. Randomized sparse TC vs SIMT trials across partial (<64), multi-tile (>64), hd={96,128,160,256}, GQA.
+    uint32_t       diff_count = 0u;
+    const uint32_t total      = 8u + extra_trials;
+    for (uint32_t t = 0u; t < total; ++t) {
+        const uint32_t rows   = (t < 6u) ? kRows[t] : g_rng.pick(kRows);
+        const uint32_t pos0   = (t < 4u) ? kPos0[t] : g_rng.pick(kPos0);
+        const uint32_t hd     = (t < 4u) ? kHd[t] : g_rng.pick(kHd);
+        const uint32_t G      = (t < 6u) ? kG[t] : g_rng.pick(kG);
+        const uint32_t Hk     = (G == 20u) ? 1u : g_rng.pick(kHk);
+        const uint32_t H      = G * Hk;
+        const uint32_t pt     = g_rng.pick(kPt);
+        const uint32_t budget = (t < 6u) ? kBudget[t] : g_rng.pick(kBudget);
+
+        const Attn        f  = make_sparse_tc_attn(hd, H, Hk, pt, pos0, rows, budget, true);
+        const uint64_t    ob = uint64_t(rows) * H * hd * 2u;
+        const std::string nm = fmt("P9[%u] rows=%u pos0=%u hd=%u H=%u Hk=%u page=%u budget=%u", t, rows, pos0, hd, H,
+                                   Hk, pt, budget);
+
+        Buf out_simt = make_buf(ob), out_tc = make_buf(ob);
+        std::memset(out_simt.as<uint8_t>(), 0xEE, size_t(ob));
+        std::memset(out_tc.as<uint8_t>(), 0xEE, size_t(ob));
+
+        setenv(kQsaSparseTcDisableEnv, "1", 1);
+        const Status st_simt = run_frame([&](CudaStream& s) {
+            if (rows >= pf::kTcMinRows) {
+                Status     e;
+                const bool took = pf::prefill_qsa_attn(s, attn_args(f, out_simt, 0u, rows), &e);
+                return took ? e : Status::Err(stator::ErrorCode::InvalidArgument, "prefill_qsa_attn not taken");
+            }
+            return run_qsa_prefill_direct(s, attn_args(f, out_simt, 0u, rows));
+        });
+        unsetenv(kQsaSparseTcDisableEnv);
+        if (!check(st_simt.ok(), "%s: STATOR_NO_V11_QSA_SPARSE_TC=1 SIMT ok (%s)", nm.c_str(),
+                   st_simt.message.c_str())) {
+            continue;
+        }
+
+        const Status st_tc = run_frame([&](CudaStream& s) {
+            if (rows >= pf::kTcMinRows) {
+                Status     e;
+                const bool took = pf::prefill_qsa_attn(s, attn_args(f, out_tc, 0u, rows), &e);
+                return took ? e : Status::Err(stator::ErrorCode::InvalidArgument, "prefill_qsa_attn not taken");
+            }
+            return run_qsa_prefill_direct(s, attn_args(f, out_tc, 0u, rows));
+        });
+        if (!check(st_tc.ok(), "%s: sparse TC ok (%s)", nm.c_str(), st_tc.message.c_str())) {
+            continue;
+        }
+
+        if (!same(out_tc, out_simt, ob)) {
+            ++diff_count;
+        }
+        tol_qsa_tc(nm, out_tc.as<uint16_t>(), out_simt.as<uint16_t>(), size_t(rows) * H * hd);
+        check(guards_ok(out_tc) && guards_ok(out_simt), "%s: canaries intact", nm.c_str());
+
+        if (rows >= 17u) {
+            Buf            out_split = make_buf(ob);
+            std::memset(out_split.as<uint8_t>(), 0xEE, size_t(ob));
+            const uint32_t sp    = g_rng.range(8u, rows - 8u);
+            const Status   st_sp = run_frame([&](CudaStream& s) {
+                Status     e1, e2;
+                const bool t1 = pf::prefill_qsa_attn(s, attn_args(f, out_split, 0u, sp), &e1);
+                if (!t1 || !e1.ok()) {
+                    return e1.ok() ? Status::Err(stator::ErrorCode::InvalidArgument, "split1 not taken") : e1;
+                }
+                const bool t2 = pf::prefill_qsa_attn(s, attn_args(f, out_split, sp, rows - sp), &e2);
+                return (t2 && e2.ok())
+                           ? Status::Ok()
+                           : (e2.ok() ? Status::Err(stator::ErrorCode::InvalidArgument, "split2 not taken") : e2);
+            });
+            check(st_sp.ok() && same(out_split, out_tc, ob) && guards_ok(out_split),
+                  "%s: split at %u bitwise == single call; canaries intact", nm.c_str(), sp);
+        }
+    }
+    check(diff_count > 0u, "P9 dispatch proof: sparse TC and STATOR_NO_V11_QSA_SPARSE_TC=1 differed bitwise in %u/%u trials",
+          diff_count, total);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1280,6 +1493,10 @@ int main(int argc, char** argv) {
     const bool        had_qsa_env = prev_qsa != nullptr;
     const std::string saved_qsa   = had_qsa_env ? std::string(prev_qsa) : std::string();
     unsetenv(kQsaTcDisableEnv);
+    const char*       prev_qsa_sp    = std::getenv(kQsaSparseTcDisableEnv);
+    const bool        had_qsa_sp_env = prev_qsa_sp != nullptr;
+    const std::string saved_qsa_sp   = had_qsa_sp_env ? std::string(prev_qsa_sp) : std::string();
+    unsetenv(kQsaSparseTcDisableEnv);
 
     // Pure-CPU property: the disable parser accepts exactly the documented spellings.
     {
@@ -1333,6 +1550,7 @@ int main(int argc, char** argv) {
                 prop_moe_combine(12);
                 prop_gdn_chunk_vs_recurrent(8);
                 prop_qsa_tc(8);
+                prop_qsa_sparse_tc(10);
                 pf::release_resources();
                 code = g_failures != 0 ? 1 : 0;
             }
@@ -1346,6 +1564,9 @@ int main(int argc, char** argv) {
     }
     if (had_qsa_env) {
         setenv(kQsaTcDisableEnv, saved_qsa.c_str(), 1);
+    }
+    if (had_qsa_sp_env) {
+        setenv(kQsaSparseTcDisableEnv, saved_qsa_sp.c_str(), 1);
     }
     print_summary();
     std::printf("%s\n", code == 0 ? "ALL PASS" : (code == 77 ? "SKIP (no CUDA device)" : "FAILED"));
