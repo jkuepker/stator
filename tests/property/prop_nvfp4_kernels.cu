@@ -4963,8 +4963,12 @@ void prop_v11(uint32_t trials) {
     begin_property(14);
     p14_flags_live();
     p14_local();
+    // v0.12.0: pin STATOR_NO_V12_B16_SINGLE_READ=1 so P14a / P14b keep testing (and graph-capturing) the v0.11.0
+    // slicing path, which is now the single-read rollback (P15 covers the single-read kernels).
+    p14_flag(nv::kB16SingleReadDisableEnv, true);
     p14_b16_gemv();
     p14_capture();
+    p14_flag(nv::kB16SingleReadDisableEnv, false);
     p14_grouped_v16(trials);
     p14_r1_moe();
     p14_w4a8_fast(trials);
@@ -5424,21 +5428,32 @@ void p15_moe_gu_l32() {
             measure(size_t(P) * m.I, [&](size_t i) { return double(bf2f(qa[i])); },
                     [&](size_t i) { return double(bf2f(qb[i])); }),
             2e-2, 4e-3);
-        // G0 with L = 32: the 8-row call and a 3-row call == 1-row calls (rows == 1 direct-slot path) BITWISE.
+        // G0 with L = 32: every R = 2..8 row call == 1-row calls (rows == 1 direct-slot path) BITWISE.
         Scr  S1 = make_scr(m, 1u);
         Buf  o1 = make_buf(uint64_t(Rm) * m.D * 2u), h1 = upload(act.hc0);
         bool ok1 = true;
         for (uint32_t r = 0u; r < Rm; ++r) {
             ok1 = run(S1, o1, h1, r, 1u).ok() && ok1;
         }
-        Scr          S3 = make_scr(m, 3u);
-        Buf          o3 = make_buf(uint64_t(Rm) * m.D * 2u), h3 = upload(act.hc0);
-        const Status s3 = run(S3, o3, h3, 0u, 3u);
-        check(ok1 && s3.ok() && same(o1, oa, uint64_t(Rm) * m.D * 2u) && same(h1, ha, uint64_t(Rm) * kHc * m.D * 2u) &&
-                  same(o3, o1, uint64_t(3u) * m.D * 2u) && same(h3, h1, uint64_t(3u) * kHc * m.D * 2u) &&
-                  guards_ok(o1) && guards_ok(h1) && guards_ok(o3) && guards_ok(h3) && scr_guards_ok(S1) &&
-                  scr_guards_ok(S3),
-              "P15g D=2048 I=512 gate_up L=32: R=8 and R=3 rows (out, hc_x) BITWISE == 1-row calls (G0 / T=0 MTP parity)");
+        bool     g0  = ok1 && same(o1, oa, uint64_t(Rm) * m.D * 2u) && same(h1, ha, uint64_t(Rm) * kHc * m.D * 2u) &&
+                  guards_ok(o1) && guards_ok(h1) && scr_guards_ok(S1);
+        uint32_t bad = g0 ? 0u : Rm;
+        for (uint32_t R = 2u; R < Rm; ++R) {
+            Scr          SR = make_scr(m, R);
+            Buf          oR = make_buf(uint64_t(Rm) * m.D * 2u), hR = upload(act.hc0);
+            const Status sR = run(SR, oR, hR, 0u, R);
+            const bool   ok = sR.ok() && same(oR, o1, uint64_t(R) * m.D * 2u) &&
+                            same(hR, h1, uint64_t(R) * kHc * m.D * 2u) && guards_ok(oR) && guards_ok(hR) &&
+                            scr_guards_ok(SR);
+            if (!ok && bad == 0u) {
+                bad = R;
+            }
+            g0 = g0 && ok;
+        }
+        check(g0,
+              "P15g D=2048 I=512 gate_up L=32: R=2..8 rows (out, hc_x) BITWISE == 1-row calls (G0 / T=0 MTP parity; "
+              "first failing R=%u)",
+              bad);
     }
     {
         const QMoe     m   = make_qmoe(8u, 4u, 256u, 256u, 128u, Router::Normal);

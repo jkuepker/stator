@@ -2000,6 +2000,8 @@ void test_v11_gpu() {
         bool     f32;
     };
     static const G kG[] = {{512u, 2048u, 16u, false}, {2048u, 512u, 11u, true}, {72u, 4096u, 9u, false}};
+    // v0.12.0: pin STATOR_NO_V12_B16_SINGLE_READ=1 so this keeps testing the v0.11.0 slices (the single-read rollback).
+    setenv(nv::kB16SingleReadDisableEnv, "1", 1);
     for (const G& g : kG) {
         const uint32_t yb = g.f32 ? 4u : 2u, xs = g.k + 8u;
         const QProj    q  = random_qproj(prng, 1, g.n, g.k, 0.1f);
@@ -2037,6 +2039,7 @@ void test_v11_gpu() {
                "(%d)",
                g.n, g.k, g.R, g.f32 ? "F32" : "BF16", int(same(ys, yr, bytes)), int(same(ys, y1, bytes)));
     }
+    unsetenv(nv::kB16SingleReadDisableEnv);
 
     // rows == 1 union skip: BITWISE == STATOR_NO_V11_R1_MOE_TUNING=1, union scratch untouched (D = 256: no lane tuning).
     {
@@ -2298,11 +2301,18 @@ void test_v12_gpu() {
         for (uint32_t r = 0u; r < Rm; ++r) {
             ok1 = run(S1, o1, h1, r, 1u).ok() && ok1;
         }
-        report(sa.ok() && sb.ok() && ok1 && same(Sa.ids, Sb.ids, uint64_t(Rm) * m.topk * 4u) &&
+        bool g0 = true;
+        for (uint32_t R = 2u; R < Rm; ++R) {
+            Scr SR = make_scr(m, R);
+            Buf oR = make_buf(uint64_t(Rm) * m.D * 2u), hR = upload(act.hc0);
+            g0     = g0 && run(SR, oR, hR, 0u, R).ok() && same(oR, o1, uint64_t(R) * m.D * 2u) &&
+                 same(hR, h1, uint64_t(R) * kHc * m.D * 2u) && guards_ok(oR) && scr_guards_ok(SR);
+        }
+        report(sa.ok() && sb.ok() && ok1 && g0 && same(Sa.ids, Sb.ids, uint64_t(Rm) * m.topk * 4u) &&
                    same(o1, oa, uint64_t(Rm) * m.D * 2u) && same(h1, ha, uint64_t(Rm) * kHc * m.D * 2u) &&
                    guards_ok(oa) && guards_ok(o1) && scr_guards_ok(Sa) && scr_guards_ok(S1),
-               "nvfp4_moe_exact D=2048 I=512 gate_up L=32: R=8 out / hc_x BITWISE == 1-row calls, routing identical to "
-               "STATOR_NO_V12_MOE_GU_L32=1 (%s / %s)",
+               "nvfp4_moe_exact D=2048 I=512 gate_up L=32: R=2..8 out / hc_x BITWISE == 1-row calls, routing identical "
+               "to STATOR_NO_V12_MOE_GU_L32=1 (%s / %s)",
                sa.message.c_str(), sb.message.c_str());
         const uint16_t* pa = oa.as<uint16_t>();
         const uint16_t* pb = ob.as<uint16_t>();
