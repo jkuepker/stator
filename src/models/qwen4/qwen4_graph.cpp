@@ -499,10 +499,32 @@ struct Qwen4Engine::Impl {
                             allow_tc && rows > 16u));
             }
             Q4_TRY(k.hc_lowrank_act(*stream, a));
+            if (hc_up_fuse_ok(hw.up, rows, allow_tc)) {
+                // v0.11: NVFP4 up GEMV + hc_mix in one launch (no sc.hu round trip), BITWISE == the two calls below.
+                HcUpMixNvfp4Args f{};
+                f.a = sc.ha.view(); f.w_up = hw.up.w; f.s_block = hw.up.s_block; f.s_tensor = hw.up.s_tensor;
+                f.normed = sc.normed.view(); f.x_in = x_in;
+                f.rows = rows; f.d_model = D; f.hc_count = HC; f.rank = mc.hc_lowrank; f.tensor_scale = 1.0f;
+                return k.hc_up_mix_nvfp4(*stream, f);
+            }
             Q4_TRY(gemv(sc.ha.view(), hw.up, sc.hu.view(), rows, W, mc.hc_lowrank, false, false, allow_tc));
             return k.hc_mix(*stream, a);
         }
         return k.hc_read(*stream, a);
+    }
+
+    // v0.11 (rollback STATOR_NO_V11_HC_FUSE=1, re-read per call): fused qw4_hc_up_mix_nvfp4 only where the unfused
+    // gemv(sc.ha, up) would run nvfp4_gemv_exact on its vec16 path (no W4A8: !(allow_tc && rows >= 32); vec16 on;
+    // vec16-aligned weights) with one 32-element chunk per lane (rank in {64, 128, 256, 512}).
+    static_assert(nvfp4::detail::nvfp4_v16_lanes(8192u, 64u) == 2u && nvfp4::detail::nvfp4_v16_lanes(8192u, 128u) == 4u &&
+                      nvfp4::detail::nvfp4_v16_lanes(8192u, 256u) == 8u &&
+                      nvfp4::detail::nvfp4_v16_lanes(8192u, 512u) == 16u,
+                  "qw4_hc_up_mix_nvfp4 assumes nvfp4_v16_lanes(n, rank) == rank / 32 (one chunk per lane)");
+    bool hc_up_fuse_ok(const DenseWeight& up, uint32_t rows, bool allow_tc) const {
+        return up.is_nvfp4() && hc_up_mix_nvfp4_enabled() && nvfp4::vec16_enabled() &&
+               !(allow_tc && rows >= nvfp4::kDenseW4A8MinRows) &&
+               hc_up_mix_nvfp4_shape_ok(rows, D, HC, mc.hc_lowrank) &&
+               (up.w.dev_addr % 16u) == 0u && (up.s_block.dev_addr % 2u) == 0u;
     }
 
     uint32_t slot_index_of(const Qwen4SlotState* st) const noexcept {
@@ -641,6 +663,7 @@ struct Qwen4Engine::Impl {
     static bool commit_graph_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_COMMIT_GRAPH"); }
     static bool async_commit_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_ASYNC_COMMIT"); }
     static bool batch_multi_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V10_BATCH_MULTI"); }
+    static bool attn_multi_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V11_ATTN_MULTI"); }
     static bool interleave_enabled() noexcept {
         return qw4_env_flag_set("STATOR_V10_INTERLEAVE") && !qw4_env_flag_set("STATOR_NO_V10_INTERLEAVE");
     }
@@ -679,6 +702,30 @@ struct Qwen4Engine::Impl {
                 ma.add(sp.wt->w, sp.wt->s_block, sp.wt->s_tensor, sp.y, sp.n);
             }
             return nvfp4::nvfp4_gemv_multi_exact(*stream, ma);
+        }
+        // v0.11 mixed-quant partition (full attention: NVFP4 {q, k, v} + FP8_PerRow idx_qk): the >= 2 NVFP4 siblings
+        // share ONE nvfp4_gemv_multi_exact launch (one x_in read), the rest go through gemv(). Taken only where every
+        // NVFP4 sibling's standalone gemv() would run nvfp4_gemv_exact (no W4A8: !(tc && rows >= 32), no prequant_x),
+        // so each output is BITWISE identical to the per-sibling loop below. Rollback: STATOR_NO_V11_ATTN_MULTI=1.
+        if (allow_nvfp4_multi && !prequant_x && !all_nvfp4 && attn_multi_enabled() && multi_gemv_enabled() &&
+            nvfp4::vec16_enabled() && !(tc && rows >= nvfp4::kDenseW4A8MinRows) &&
+            (D % nvfp4::kNvfp4KAlign) == 0u && (sc.x_in.view().dev_addr % 4u) == 0u) {
+            size_t n_nv = 0;
+            for (const SiblingProj& sp : projs) n_nv += sp.wt->is_nvfp4() ? 1u : 0u;
+            if (n_nv >= 2u && n_nv <= nvfp4::kNvfp4MultiMaxProj) {
+                nvfp4::Nvfp4MultiGemvArgs ma{};
+                ma.x = sc.x_in.view(); ma.rows = rows; ma.k = D;
+                for (const SiblingProj& sp : projs) {
+                    if (sp.wt->is_nvfp4()) ma.add(sp.wt->w, sp.wt->s_block, sp.wt->s_tensor, sp.y, sp.n);
+                }
+                Q4_TRY(nvfp4::nvfp4_gemv_multi_exact(*stream, ma));
+                for (const SiblingProj& sp : projs) {
+                    if (!sp.wt->is_nvfp4()) {
+                        Q4_TRY(gemv(sc.x_in.view(), *sp.wt, sp.y, rows, sp.n, D, false, false, tc, false));
+                    }
+                }
+                return Status::Ok();
+            }
         }
         for (const SiblingProj& sp : projs) {
             Q4_TRY(gemv(sc.x_in.view(), *sp.wt, sp.y, rows, sp.n, D, false, false, tc, prequant_x));

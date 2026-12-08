@@ -22,6 +22,10 @@ namespace detail {
 cudaError_t launch_bf16_gemv_pair(cudaStream_t s, const Qw4GemvPairParams& p, const uint16_t* x, const uint16_t* w0,
                                   const uint16_t* w1, uint16_t* y0, uint16_t* y1);
 
+// qw4_norm_hc_exact.cu (v0.11 fused NVFP4 HC up + mix; declared here because qw4_common.cuh is not this lane's file).
+cudaError_t launch_hc_up_mix_nvfp4(cudaStream_t s, const Qw4HcUpMixParams& p, const uint16_t* a, const uint8_t* w,
+                                   const uint8_t* sb, const float* s_tensor, const uint16_t* nrm, uint16_t* out);
+
 // =================================================================================================================
 // Sampler kernels (contract §9.6 / roadmap §9.10 / AGENTS.md §5)
 //   * Greedy: argmax with the LOWEST token id on exact ties; NaN never wins (+0 == -0 -> lower id).
@@ -793,6 +797,32 @@ Status Qwen4Kernels::hc_mix(CudaStream& s, const HcReadArgs& a) const {
     QW4_CUDA(detail::launch_hc_mix(raw(s), mp, a.normed.dev_ptr<const uint16_t>(), a.u.dev_ptr<const uint16_t>(),
                                    a.x_in.dev_ptr<uint16_t>()),
              "hc_mix");
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::hc_up_mix_nvfp4(CudaStream& s, const HcUpMixNvfp4Args& a) const {
+    QW4_REQUIRE(ready_, "hc_up_mix_nvfp4: kernels not initialised");
+    QW4_REQUIRE(hc_up_mix_nvfp4_shape_ok(a.rows, a.d_model, a.hc_count, a.rank),
+                "hc_up_mix_nvfp4: bad shape (rank 64 | 128 | 256 | 512, hc_count 1..8, rows >= 1)");
+    const uint32_t W = a.hc_count * a.d_model;
+    QW4_REQUIRE(has(a.a, uint64_t(a.rows) * a.rank * 2u) && aligned(a.a, 4u),
+                "hc_up_mix_nvfp4: a view too small or not 4-byte aligned");
+    QW4_REQUIRE(has(a.w_up, uint64_t(W) * (a.rank / 2u)) && aligned(a.w_up, 16u),
+                "hc_up_mix_nvfp4: w_up view too small or not 16-byte aligned");
+    QW4_REQUIRE(has(a.s_block, uint64_t(W) * (a.rank / 16u)) && aligned(a.s_block, 2u),
+                "hc_up_mix_nvfp4: s_block view too small or not 2-byte aligned");
+    if (a.s_tensor.valid()) {
+        QW4_REQUIRE(a.s_tensor.size >= 4u && aligned(a.s_tensor, 4u), "hc_up_mix_nvfp4: s_tensor must be F32 [1]");
+    }
+    QW4_REQUIRE(has(a.normed, uint64_t(a.rows) * W * 2u), "hc_up_mix_nvfp4: normed view too small");
+    QW4_REQUIRE(has(a.x_in, uint64_t(a.rows) * a.d_model * 2u), "hc_up_mix_nvfp4: x_in view too small");
+    QW4_REQUIRE(!overlaps(a.x_in, a.a) && !overlaps(a.x_in, a.normed), "hc_up_mix_nvfp4: x_in aliases a / normed");
+    const Qw4HcUpMixParams p{a.rows, a.d_model, a.hc_count, a.rank, a.rank, W, a.d_model, a.tensor_scale};
+    QW4_CUDA(detail::launch_hc_up_mix_nvfp4(raw(s), p, a.a.dev_ptr<const uint16_t>(), a.w_up.dev_ptr<const uint8_t>(),
+                                            a.s_block.dev_ptr<const uint8_t>(),
+                                            a.s_tensor.valid() ? a.s_tensor.dev_ptr<const float>() : nullptr,
+                                            a.normed.dev_ptr<const uint16_t>(), a.x_in.dev_ptr<uint16_t>()),
+             "hc_up_mix_nvfp4");
     return Status::Ok();
 }
 
