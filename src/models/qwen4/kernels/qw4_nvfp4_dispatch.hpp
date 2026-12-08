@@ -139,6 +139,7 @@ inline constexpr uint32_t    kNvfp4V16SliceRows     = 8;                        
 inline constexpr const char* kB16SingleReadDisableEnv = "STATOR_NO_V12_B16_SINGLE_READ";  // v0.12.0 1-read 9..16 rows
 inline constexpr const char* kMoeGuL32DisableEnv      = "STATOR_NO_V12_MOE_GU_L32";       // v0.12.0 routed gate_up L=32
 inline constexpr const char* kBf16GemvFastDisableEnv  = "STATOR_NO_V12_BF16_GEMV_FAST";   // v0.12.0 BF16 GEMV prefetch
+inline constexpr const char* kDenseFp8CacheDisableEnv = "STATOR_NO_V16_DENSE_FP8_CACHE";  // v0.16.0 startup FP8 dense cache
 
 // MoE grouped-GEMM / Warp-GEMV tile geometry:
 //   rows <= 32:          tile_m = 4  (grouped Warp-GEMV; falls back to BM=16 when STATOR_NO_V06_MOE_GROUPED_GEMV=1)
@@ -191,6 +192,7 @@ bool w4a8_fast_enabled() noexcept;    // !STATOR_NO_V11_W4A8_FAST
 bool b16_single_read_enabled() noexcept; // !STATOR_NO_V12_B16_SINGLE_READ
 bool moe_gu_l32_enabled() noexcept;      // !STATOR_NO_V12_MOE_GU_L32
 bool bf16_gemv_fast_enabled() noexcept;  // !STATOR_NO_V12_BF16_GEMV_FAST
+bool dense_fp8_cache_enabled() noexcept; // !STATOR_NO_V16_DENSE_FP8_CACHE
 
 // ---------------------------------------------------------------------------------------------------------------
 // Weights
@@ -361,6 +363,12 @@ struct Nvfp4DenseMmaArgs {
     bool       out_f32 = false, hc_fuse = false;
     uint32_t   hc_count = 4, hc_row_stride = 0, inj_stride = 0;
     bool       prequantized_x = false;
+    // v0.16 P3b: optional fused hw.up + hc_mix epilogue forwarded to fp8row_gemm_mma.
+    bool       hc_mix_fuse    = false;
+    BufferView hc_mix_normed;
+    BufferView hc_mix_out;
+    uint32_t   hc_mix_d_model = 0;
+    uint32_t   hc_mix_count   = 0;
 };
 
 // Mirror of MoeGateUpArgs: h[r, s, n] = rA(rA(silu(g)) * u), g = rA(st_g * Wg_e . x_r), u = rA(st_u * Wu_e . x_r).
@@ -438,6 +446,10 @@ struct Nvfp4MoeLayerArgs {
     BufferView sh_up_aux1,   sh_up_aux2;
     BufferView sh_down_aux1, sh_down_aux2;
     BufferView sh_x_fp8, sh_x_scale, sh_raw_f32, sh_w_fp8, sh_w_row_scale;
+    // v0.16.0 startup dense FP8 cache (trailing, optional).
+    BufferView sh_gate_fp8_w, sh_gate_fp8_scale;
+    BufferView sh_up_fp8_w,   sh_up_fp8_scale;
+    BufferView sh_down_fp8_w, sh_down_fp8_scale;
 };
 
 // ---------------------------------------------------------------------------------------------------------------

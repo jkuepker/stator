@@ -39,9 +39,13 @@ namespace stator::qwen4 {
 // yields the raw payload `w`; only BF16 weights may be handed to BF16 kernels through it.
 struct DenseWeight {
     BufferView w;
-    BufferView row_scale; // valid F32 [N] iff QuantKind::FP8_PerRow
-    BufferView s_block;   // valid U8 E4M3 [N, K / 16] iff QuantKind::NVFP4_G16
-    BufferView s_tensor;  // valid F32 [1] iff QuantKind::NVFP4_G16
+    BufferView row_scale;     // valid F32 [N] iff QuantKind::FP8_PerRow
+    BufferView s_block;       // valid U8 E4M3 [N, K / 16] iff QuantKind::NVFP4_G16
+    BufferView s_tensor;      // valid F32 [1] iff QuantKind::NVFP4_G16
+    BufferView fp8_w;         // v0.16 startup cache: U8 E4M3 [N, K] (when quant == NVFP4_G16)
+    BufferView fp8_row_scale; // v0.16 startup cache: F32 [N]
+    uint32_t   n_rows = 0;
+    uint32_t   k_cols = 0;
     QuantKind  quant = QuantKind::None;
     bool is_fp8_row() const noexcept { return quant == QuantKind::FP8_PerRow || row_scale.valid(); }
     bool is_nvfp4() const noexcept { return quant == QuantKind::NVFP4_G16; }
@@ -166,6 +170,9 @@ public:
 
     // Register an engine-created buffer for the residency audit (host / device range overlap check vs the PLE slab).
     void track_buffer(const BufferView& buf);
+    // v0.16: populate startup FP8_PerRow cache for static NVFP4 dense projections across trunk layers (OOM-guarded).
+    Status build_dense_fp8_cache(CudaDevice& device, CudaStream& stream);
+    uint64_t dense_fp8_cache_bytes() const noexcept;
     uint64_t       unwired_bytes_overlapping_engine_buffers() const noexcept;
     ResidencyAudit audit() const noexcept;
 

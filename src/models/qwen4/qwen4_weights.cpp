@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -101,6 +103,8 @@ Status ple_gather_rows_cpu(const PleWeights& p, const int32_t* ids, uint32_t row
 struct Qwen4Weights::Impl {
     std::unique_ptr<BundleMmap> bundle;
     std::vector<CudaBuffer>     restacked;   // per-layer expert buffers that could not alias the slab
+    CudaBuffer                  dense_fp8_cache_buf;
+    uint64_t                    dense_fp8_cache_bytes = 0;
     std::vector<std::pair<uintptr_t, uint64_t>> tracked; // [lo, len) ranges (host + device) of engine buffers
     uint32_t zero_copy_layers = 0;
     uint64_t wired_bytes = 0;
@@ -151,7 +155,9 @@ struct Qwen4Weights::Impl {
             }
             if (e->desc.aux_bytes != 0) return werr(name + ": unexpected aux bytes on BF16 dense tensor");
             *out = DenseWeight{};
-            out->w = e->data;
+            out->w      = e->data;
+            out->n_rows = static_cast<uint32_t>(n);
+            out->k_cols = static_cast<uint32_t>(k);
             wired_bytes += e->desc.byte_length;
             return Status::Ok();
         }
@@ -181,6 +187,8 @@ struct Qwen4Weights::Impl {
             *out = DenseWeight{};
             out->w         = e->data;
             out->row_scale = e->aux;
+            out->n_rows    = static_cast<uint32_t>(n);
+            out->k_cols    = static_cast<uint32_t>(k);
             out->quant     = QuantKind::FP8_PerRow;
             has_fp8_dense  = true;
             wired_bytes += e->desc.byte_length + e->desc.aux_bytes;
@@ -225,7 +233,9 @@ struct Qwen4Weights::Impl {
             DenseWeight dw{};
             QW4W_TRY(nvfp4::Nvfp4ExpertWeights::bind_projection(e->data, e->aux, 1u, n32, k32, &dw.w, &dw.s_block,
                                                                 &dw.s_tensor));
-            dw.quant = QuantKind::NVFP4_G16;
+            dw.n_rows = n32;
+            dw.k_cols = k32;
+            dw.quant  = QuantKind::NVFP4_G16;
             *out = dw;
             has_nvfp4_dense = true;
             wired_bytes += e->desc.byte_length + e->desc.aux_bytes;
@@ -407,6 +417,88 @@ uint64_t Qwen4Weights::unwired_bytes() const noexcept { return impl_->bundle ? b
 const Hash256& Qwen4Weights::model_fp() const noexcept { return impl_->model_fp; }
 
 void Qwen4Weights::track_buffer(const BufferView& buf) { impl_->track(buf); }
+uint64_t Qwen4Weights::dense_fp8_cache_bytes() const noexcept { return impl_->dense_fp8_cache_bytes; }
+
+Status Qwen4Weights::build_dense_fp8_cache(CudaDevice& device, CudaStream& stream) {
+    if (impl_->dense_fp8_cache_buf.valid() || nvfp4::env_value_disables(std::getenv(nvfp4::kDenseFp8CacheDisableEnv))) {
+        return Status::Ok();
+    }
+    std::vector<DenseWeight*> targets;
+    auto maybe_add = [&](DenseWeight* dw) {
+        if (dw != nullptr && dw->is_nvfp4() && dw->n_rows >= 16u && dw->k_cols >= nvfp4::kNvfp4KAlign &&
+            (dw->n_rows % 16u) == 0u && (dw->k_cols % nvfp4::kNvfp4KAlign) == 0u &&
+            (dw->w.dev_addr % 16u) == 0u) {
+            targets.push_back(dw);
+        }
+    };
+    for (LayerWeights& L : layers) {
+        maybe_add(&L.attn_hc.down);
+        maybe_add(&L.attn_hc.up);
+        maybe_add(&L.mlp_hc.down);
+        maybe_add(&L.mlp_hc.up);
+        if (L.full) {
+            maybe_add(&L.attn.q);
+            maybe_add(&L.attn.k);
+            maybe_add(&L.attn.v);
+            maybe_add(&L.attn.o);
+        } else {
+            maybe_add(&L.gdn.qkv);
+            maybe_add(&L.gdn.z);
+            maybe_add(&L.gdn.out);
+        }
+        maybe_add(&L.moe.sh_gate);
+        maybe_add(&L.moe.sh_up);
+        maybe_add(&L.moe.sh_down);
+    }
+    if (targets.empty()) {
+        return Status::Ok();
+    }
+    struct Entry {
+        DenseWeight* dw;
+        uint64_t     w_off, w_sz;
+        uint64_t     s_off, s_sz;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(targets.size());
+    uint64_t total = 0;
+    for (DenseWeight* dw : targets) {
+        const uint64_t ws = uint64_t(dw->n_rows) * dw->k_cols;
+        const uint64_t ss = uint64_t(dw->n_rows) * 4u;
+        const uint64_t wo = align_up(total, 256u);
+        const uint64_t so = align_up(wo + ws, 256u);
+        total             = so + ss;
+        entries.push_back({dw, wo, ws, so, ss});
+    }
+    total = align_up(total, 256u);
+    MemInfoSnapshot mi{};
+    QW4W_TRY(OomGuard::read_meminfo(&mi));
+    constexpr uint64_t kHeadroom = 16ULL << 30;
+    if (mi.mem_available_bytes > 0 && mi.mem_available_bytes < total + kHeadroom) {
+        std::fprintf(stderr,
+                     "[qwen4] dense_fp8_cache skipped: avail=%.2f GiB < need %.2f GiB + 16 GiB headroom\n",
+                     double(mi.mem_available_bytes) / double(1ULL << 30), double(total) / double(1ULL << 30));
+        return Status::Ok();
+    }
+    QW4W_TRY(device.alloc_device(total, kPage, &impl_->dense_fp8_cache_buf));
+    impl_->track(impl_->dense_fp8_cache_buf.view());
+    for (const Entry& e : entries) {
+        const BufferView wv = impl_->dense_fp8_cache_buf.view(e.w_off, e.w_sz);
+        const BufferView sv = impl_->dense_fp8_cache_buf.view(e.s_off, e.s_sz);
+        QW4W_TRY(nvfp4::detail::launch_nvfp4_dequant_to_fp8_row(
+            stream.raw_stream(), e.dw->w.dev_ptr<const uint8_t>(), e.dw->s_block.dev_ptr<const uint8_t>(),
+            e.dw->s_tensor.valid() ? e.dw->s_tensor.dev_ptr<const float>() : nullptr, 1.0f, e.dw->n_rows, e.dw->k_cols,
+            wv.dev_ptr<uint8_t>(), sv.dev_ptr<float>()));
+    }
+    QW4W_TRY(stream.synchronize());
+    for (const Entry& e : entries) {
+        e.dw->fp8_w         = impl_->dense_fp8_cache_buf.view(e.w_off, e.w_sz);
+        e.dw->fp8_row_scale = impl_->dense_fp8_cache_buf.view(e.s_off, e.s_sz);
+    }
+    impl_->dense_fp8_cache_bytes = total;
+    std::fprintf(stderr, "[qwen4] dense_fp8_cache enabled: %.1f MiB (%zu tensors)\n",
+                 double(total) / double(1ULL << 20), entries.size());
+    return Status::Ok();
+}
 
 uint64_t Qwen4Weights::unwired_bytes_overlapping_engine_buffers() const noexcept {
     return audit().unwired_bytes_overlapping_engine_buffers;

@@ -2824,6 +2824,22 @@ Status launch_nvfp4_moe_experts_mma(void* stream, const Nvfp4GroupLaunch& m) {
             return s;
         }
     }
+    const uint32_t w4a8_fast = w4a8_fast_enabled() ? 1u : 0u; // STATOR_NO_V11_W4A8_FAST, one read per call
+
+    q4::Qw4Nvfp4MmaParams gp{};
+    gp.top_k     = m.top_k;
+    gp.k_dim     = m.d_model;
+    gp.n_dim     = m.d_ff;
+    gp.a_stride  = m.d_model;
+    gp.w4a8_fast = w4a8_fast;
+
+    q4::Qw4Nvfp4MmaParams dp{};
+    dp.top_k     = m.top_k;
+    dp.k_dim     = m.d_ff;
+    dp.n_dim     = m.d_model;
+    dp.a_stride  = m.d_ff;
+    dp.w4a8_fast = w4a8_fast;
+
     uint32_t bm = nvfp4_moe_tile_m(m.rows);
     if (bm == kNvfp4MoeTileM4 && !grouped_gemv_enabled()) {
         bm = kNvfp4MoeTileM16;
@@ -2845,22 +2861,6 @@ Status launch_nvfp4_moe_experts_mma(void* stream, const Nvfp4GroupLaunch& m) {
             return s;
         }
     }
-
-    const uint32_t w4a8_fast = w4a8_fast_enabled() ? 1u : 0u; // STATOR_NO_V11_W4A8_FAST, one read per call
-
-    q4::Qw4Nvfp4MmaParams gp{};
-    gp.top_k     = m.top_k;
-    gp.k_dim     = m.d_model;
-    gp.n_dim     = m.d_ff;
-    gp.a_stride  = m.d_model;
-    gp.w4a8_fast = w4a8_fast;
-
-    q4::Qw4Nvfp4MmaParams dp{};
-    dp.top_k     = m.top_k;
-    dp.k_dim     = m.d_ff;
-    dp.n_dim     = m.d_model;
-    dp.a_stride  = m.d_ff;
-    dp.w4a8_fast = w4a8_fast;
 
     if (bm == kNvfp4MoeTileM4 && grouped_v16_enabled()) {
         // v0.11.0 vec16 grouped Warp-GEMV (STATOR_NO_V11_GROUPED_V16 rollback below). Lanes / staging depend only on

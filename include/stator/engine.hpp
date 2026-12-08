@@ -91,7 +91,7 @@ struct ServerInfo {
     uint32_t    bundle_format_version = 0;
     uint32_t    max_model_len  = 65536;
     uint32_t    max_num_seqs   = 16;
-    uint32_t    prefill_chunk  = 2048;
+    uint32_t    prefill_chunk  = 4096;
     uint32_t    busy_chunk     = 2048;
     uint32_t    spec_max_k     = 7;
     bool        ssd_cache_on   = false;

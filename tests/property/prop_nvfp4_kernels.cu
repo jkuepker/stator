@@ -5765,6 +5765,126 @@ int main(int argc, char** argv) {
                     moe_shared_case("P16b mixed sh_gate!=sh_up (NVFP4,FP8)", 64u, QuantKind::NVFP4_G16,
                                     QuantKind::FP8_PerRow, QuantKind::None, false);
                 }
+                {
+                    section("P16c v0.16 startup dense FP8 cache (0-bit == W4A8) + gdn_ba BF16 TC (rel<=1e-3)");
+                    for (uint32_t ci = 0u; ci < std::max(1u, g_trials / 2u); ++ci) {
+                        const uint32_t R = 64u, E = 16u, topk = 4u, D = 128u, I = 128u, Is = 64u;
+                        const QMoe     m   = make_qmoe(E, topk, D, I, Is, Router::Normal);
+                        const ShQ      sgq = make_shq(QuantKind::NVFP4_G16, Is, D, 2.0f / std::sqrt(float(D)));
+                        const ShQ      suq = make_shq(QuantKind::NVFP4_G16, Is, D, 2.0f / std::sqrt(float(D)));
+                        const ShQ      sdq = make_shq(QuantKind::NVFP4_G16, D, Is, 2.0f / std::sqrt(float(Is)));
+                        Act            act = make_act(R, D);
+                        Scr            S_c = make_scr(m, R), S_r = make_scr(m, R);
+                        Buf            o_c = make_buf(uint64_t(R) * D * 2u), o_r = make_buf(uint64_t(R) * D * 2u);
+                        Buf            h_c = upload(act.hc0), h_r = upload(act.hc0);
+                        Buf            ws = make_buf(nv::nvfp4_group_ws_bytes(R, topk, E));
+                        const uint32_t mx = std::max(D, Is);
+                        Buf            xq = make_buf(uint64_t(R) * mx + 64u), xsc = make_buf(uint64_t(R) * 4u + 64u);
+                        Buf            raw = make_buf(uint64_t(R) * mx * 4u), w8 = make_buf(uint64_t(Is) * D);
+                        Buf            wrs = make_buf(uint64_t(mx) * 4u);
+                        Buf            wg  = make_buf(uint64_t(Is) * D), wu = make_buf(uint64_t(Is) * D);
+                        Buf            wd  = make_buf(uint64_t(D) * Is);
+                        Buf            sg  = make_buf(uint64_t(Is) * 4u), su = make_buf(uint64_t(Is) * 4u);
+                        Buf            sd  = make_buf(uint64_t(D) * 4u);
+                        const Status   ds  = run_frame([&](CudaStream& s) {
+                            Status st = nv::detail::launch_nvfp4_dequant_to_fp8_row(
+                                s.raw_stream(), sgq.w.dev_ptr<const uint8_t>(),
+                                sgq.aux1.dev_ptr<const uint8_t>(), sgq.aux2.dev_ptr<const float>(), 1.0f, Is, D,
+                                wg.cb.view(kGuard, uint64_t(Is) * D).dev_ptr<uint8_t>(),
+                                sg.cb.view(kGuard, uint64_t(Is) * 4u).dev_ptr<float>());
+                            if (!st.ok()) return st;
+                            st = nv::detail::launch_nvfp4_dequant_to_fp8_row(
+                                s.raw_stream(), suq.w.dev_ptr<const uint8_t>(),
+                                suq.aux1.dev_ptr<const uint8_t>(), suq.aux2.dev_ptr<const float>(), 1.0f, Is, D,
+                                wu.cb.view(kGuard, uint64_t(Is) * D).dev_ptr<uint8_t>(),
+                                su.cb.view(kGuard, uint64_t(Is) * 4u).dev_ptr<float>());
+                            if (!st.ok()) return st;
+                            return nv::detail::launch_nvfp4_dequant_to_fp8_row(
+                                s.raw_stream(), sdq.w.dev_ptr<const uint8_t>(),
+                                sdq.aux1.dev_ptr<const uint8_t>(), sdq.aux2.dev_ptr<const float>(), 1.0f, D, Is,
+                                wd.cb.view(kGuard, uint64_t(D) * Is).dev_ptr<uint8_t>(),
+                                sd.cb.view(kGuard, uint64_t(D) * 4u).dev_ptr<float>());
+                        });
+                        auto bind_sh = [&](nv::Nvfp4MoeLayerArgs& a) {
+                            a.w_sh_gate         = sgq.w;
+                            a.w_sh_up           = suq.w;
+                            a.w_sh_down         = sdq.w;
+                            a.sh_gate_quant     = QuantKind::NVFP4_G16;
+                            a.sh_up_quant       = QuantKind::NVFP4_G16;
+                            a.sh_down_quant     = QuantKind::NVFP4_G16;
+                            a.sh_gate_aux1      = sgq.aux1;
+                            a.sh_gate_aux2      = sgq.aux2;
+                            a.sh_up_aux1        = suq.aux1;
+                            a.sh_up_aux2        = suq.aux2;
+                            a.sh_down_aux1      = sdq.aux1;
+                            a.sh_down_aux2      = sdq.aux2;
+                            a.sh_x_fp8          = xq.view();
+                            a.sh_x_scale        = xsc.view();
+                            a.sh_raw_f32        = raw.view();
+                            a.sh_w_fp8          = w8.view();
+                            a.sh_w_row_scale    = wrs.view();
+                        };
+                        auto arg_c = layer_args(m, S_c, act.xb.view(), o_c.view(), h_c.view(), act.injb.view(), R,
+                                                false, false);
+                        bind_sh(arg_c);
+                        arg_c.sh_gate_fp8_w     = wg.view();
+                        arg_c.sh_gate_fp8_scale = sg.view();
+                        arg_c.sh_up_fp8_w       = wu.view();
+                        arg_c.sh_up_fp8_scale   = su.view();
+                        arg_c.sh_down_fp8_w     = wd.view();
+                        arg_c.sh_down_fp8_scale = sd.view();
+                        auto arg_r = layer_args(m, S_r, act.xb.view(), o_r.view(), h_r.view(), act.injb.view(), R,
+                                                false, false);
+                        bind_sh(arg_r);
+                        Status e1, e2;
+                        unsetenv(nv::kDenseFp8CacheDisableEnv);
+                        const bool tk1 = run_mma(arg_c, ws, &e1);
+                        setenv(nv::kDenseFp8CacheDisableEnv, "1", 1);
+                        const bool tk2 = run_mma(arg_r, ws, &e2);
+                        unsetenv(nv::kDenseFp8CacheDisableEnv);
+                        check(ds.ok() && tk1 && tk2 && e1.ok() && e2.ok() && guards_ok(o_c) && guards_ok(wg) &&
+                                  guards_ok(wd),
+                              "P16c cached FP8 sh (%s / %s)", e1.message.c_str(), e2.message.c_str());
+                        if (ds.ok() && tk1 && tk2 && e1.ok() && e2.ok()) {
+                            size_t diff = 0;
+                            const uint16_t* a16 = o_c.as<uint16_t>();
+                            const uint16_t* b16 = o_r.as<uint16_t>();
+                            for (size_t i = 0; i < size_t(R) * D; ++i) {
+                                diff += (a16[i] != b16[i]);
+                            }
+                            check(diff == 0u,
+                                  "P16c cached FP8 == STATOR_NO_V16_DENSE_FP8_CACHE=1 (0-bit, diff=%zu)", diff);
+                        }
+                    }
+                    // gdn_ba N=32 BF16 TC parity vs exact GEMV
+                    for (uint32_t R : {32u, 64u, 256u}) {
+                        const uint32_t N = 32u, K_dim = 2048u;
+                        std::vector<uint16_t> hx = rand_bf16(size_t(R) * K_dim, -1.0f, 1.0f);
+                        std::vector<uint16_t> hw = rand_bf16(size_t(N) * K_dim, -0.25f, 0.25f);
+                        Buf                   bx = upload(hx), bw = upload(hw);
+                        Buf                   y_tc = make_buf(uint64_t(R) * N * 2u);
+                        Buf                   y_rf = make_buf(uint64_t(R) * N * 2u);
+                        bool                  handled = false;
+                        Status                et;
+                        const Status          st = run_frame([&](CudaStream& s) {
+                            Bf16GemvArgs a{};
+                            a.x = bx.view(); a.w = bw.view(); a.y = y_tc.view(); a.rows = R; a.n = N; a.k = K_dim;
+                            handled = pf::prefill_bf16_gemm(s, a, &et);
+                            a.y     = y_rf.view();
+                            return K().bf16_gemv(s, a);
+                        });
+                        check(st.ok() && et.ok() && handled && guards_ok(y_tc),
+                              "P16c gdn_ba N=32 BF16 TC rows=%u (%s)", R, et.message.c_str());
+                        if (st.ok() && handled) {
+                            const uint16_t* t16 = y_tc.as<uint16_t>();
+                            const uint16_t* r16 = y_rf.as<uint16_t>();
+                            tol(fmt("P16c gdn_ba N=32 rows=%u", R),
+                                measure(size_t(R) * N, [&](size_t i) { return double(bf2f(t16[i])); },
+                                        [&](size_t i) { return double(bf2f(r16[i])); }),
+                                2e-2, 1e-3);
+                        }
+                    }
+                }
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 f8::release_resources();

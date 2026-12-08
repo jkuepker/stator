@@ -221,6 +221,7 @@ struct Qwen4Engine::Impl {
         CudaBuffer X, normed, hd, ha, hu, inj_raw, x_in, inj, y;
         CudaBuffer mixed, conv_out, z, ga, gb, beta, g, gout, gnorm, work;
         CudaBuffer qg, q, kk, kn, v, qk, qk_keep, qi, attn_out, scores, sel, sel_count;
+        CudaBuffer qsa_ug, qsa_um, qsa_uc;
         CudaBuffer m_logits, m_ids, m_w, m_probs, m_union, m_ucount, m_h, m_ye, m_shg, m_shu, m_shh, m_sho, m_shgate,
                    m_group_ws;
         CudaBuffer m_fp8_x, m_fp8_xs, m_fp8_raw;
@@ -344,6 +345,9 @@ struct Qwen4Engine::Impl {
             Q4_TRY(alloc_dev(Rs * uint64_t(Gcap) * 4, &sc.scores));
             Q4_TRY(alloc_dev(Rs * bg * 4, &sc.sel));
             Q4_TRY(alloc_dev(Rs * 4, &sc.sel_count));
+            Q4_TRY(alloc_dev(kQsaRowBlock * (bg + 1u) * 4u, &sc.qsa_ug));
+            Q4_TRY(alloc_dev(kQsaRowBlock * (bg + 1u), &sc.qsa_um));
+            Q4_TRY(alloc_dev(kQsaRowBlock * 4u, &sc.qsa_uc));
         }
         Q4_TRY(alloc_dev(M * E * 2, &sc.m_logits));
         Q4_TRY(alloc_dev(M * K * 4, &sc.m_ids));
@@ -489,12 +493,35 @@ struct Qwen4Engine::Impl {
         // must take the split path whose projections go through gemv(DenseWeight).
         const bool fp8_hc = hw.down.is_fp8_row() || hw.up.is_fp8_row() || hw.down.is_nvfp4() || hw.up.is_nvfp4();
         if (fp8_hc || (allow_tc && rows >= prefill::kTcMinRows && prefill::tc_prefill_enabled())) {
-            RmsNormArgs n{};
-            n.x = a.x; n.w = hw.norm; n.y = sc.normed.view(); n.rows = rows; n.n_seg = HC; n.seg_len = D;
-            n.w_len = W; n.add_one = true; n.eps = a.eps;
-            Q4_TRY(k.rmsnorm(*stream, n));
-            Q4_TRY(gemv(sc.normed.view(), hw.down, sc.hd.view(), rows, mc.hc_lowrank, W, false, false, allow_tc));
-            if (inj) {
+            bool down_preq = false;
+            if (allow_tc && rows >= 32u && fp8row::hc_fuse_enabled() &&
+                (hw.down.is_fp8_row() || (hw.down.is_nvfp4() && nvfp4::dense_w4a8_enabled()))) {
+                fp8row::HcNormQuantInjArgs hnq{};
+                hnq.x        = a.x;
+                hnq.w_norm   = hw.norm;
+                hnq.w_inj    = hw.inject;
+                hnq.normed   = sc.normed.view();
+                hnq.x_fp8    = sc.m_fp8_x.view();
+                hnq.x_scale  = sc.m_fp8_xs.view();
+                hnq.inj_raw  = sc.inj_raw.view();
+                hnq.rows     = rows;
+                hnq.d_model  = D;
+                hnq.hc_count = HC;
+                hnq.eps      = a.eps;
+                hnq.has_inj  = inj;
+                Status he;
+                down_preq = fp8row::hc_norm_quant_inj(*stream, hnq, &he);
+                if (!he.ok()) return he;
+            }
+            if (!down_preq) {
+                RmsNormArgs n{};
+                n.x = a.x; n.w = hw.norm; n.y = sc.normed.view(); n.rows = rows; n.n_seg = HC; n.seg_len = D;
+                n.w_len = W; n.add_one = true; n.eps = a.eps;
+                Q4_TRY(k.rmsnorm(*stream, n));
+            }
+            Q4_TRY(gemv(sc.normed.view(), hw.down, sc.hd.view(), rows, mc.hc_lowrank, W, false, false, allow_tc,
+                        down_preq));
+            if (inj && !down_preq) {
                 Q4_TRY(gemv(sc.normed.view(), hw.inject, sc.inj_raw.view(), rows, HC, W, false, false,
                             allow_tc && rows > 16u));
             }
@@ -506,6 +533,54 @@ struct Qwen4Engine::Impl {
                 f.normed = sc.normed.view(); f.x_in = x_in;
                 f.rows = rows; f.d_model = D; f.hc_count = HC; f.rank = mc.hc_lowrank; f.tensor_scale = 1.0f;
                 return k.hc_up_mix_nvfp4(*stream, f);
+            }
+            if (allow_tc && rows >= 32u && fp8row::hc_fuse_enabled() &&
+                (hw.up.is_fp8_row() || (hw.up.is_nvfp4() && nvfp4::dense_w4a8_enabled()))) {
+                const bool use_cache = hw.up.is_nvfp4() && nvfp4::dense_fp8_cache_enabled() &&
+                                       hw.up.fp8_w.valid() && hw.up.fp8_row_scale.valid() &&
+                                       (mc.hc_lowrank % nvfp4::kNvfp4KAlign) == 0u && (W % 16u) == 0u;
+                if (hw.up.is_fp8_row() || use_cache) {
+                    fp8row::Fp8RowGemvArgs uf{};
+                    uf.x              = sc.ha.view();
+                    uf.w              = use_cache ? hw.up.fp8_w : hw.up.w;
+                    uf.row_scale      = use_cache ? hw.up.fp8_row_scale : hw.up.row_scale;
+                    uf.x_fp8          = sc.m_fp8_x.view();
+                    uf.x_scale        = sc.m_fp8_xs.view();
+                    uf.raw_f32        = sc.m_fp8_raw.view();
+                    uf.rows           = rows;
+                    uf.n              = W;
+                    uf.k              = mc.hc_lowrank;
+                    uf.hc_mix_fuse    = true;
+                    uf.hc_mix_normed  = sc.normed.view();
+                    uf.hc_mix_out     = x_in;
+                    uf.hc_mix_d_model = D;
+                    uf.hc_mix_count   = HC;
+                    Status ue;
+                    if (fp8row::fp8row_gemm_mma(*stream, uf, &ue)) return Status::Ok();
+                    if (!ue.ok()) return ue;
+                } else {
+                    nvfp4::Nvfp4DenseMmaArgs un{};
+                    un.x                   = sc.ha.view();
+                    un.w                   = hw.up.w;
+                    un.s_block             = hw.up.s_block;
+                    un.s_tensor            = hw.up.s_tensor;
+                    un.x_fp8               = sc.m_fp8_x.view();
+                    un.x_scale             = sc.m_fp8_xs.view();
+                    un.raw_f32             = sc.m_fp8_raw.view();
+                    un.w_fp8_scratch       = sc.m_nvfp4_wfp8.view();
+                    un.w_row_scale_scratch = sc.m_nvfp4_wrs.view();
+                    un.rows                = rows;
+                    un.n                   = W;
+                    un.k                   = mc.hc_lowrank;
+                    un.hc_mix_fuse         = true;
+                    un.hc_mix_normed       = sc.normed.view();
+                    un.hc_mix_out          = x_in;
+                    un.hc_mix_d_model      = D;
+                    un.hc_mix_count        = HC;
+                    Status ue;
+                    if (nvfp4::nvfp4_dense_gemm_w4a8(*stream, un, &ue)) return Status::Ok();
+                    if (!ue.ok()) return ue;
+                }
             }
             Q4_TRY(gemv(sc.ha.view(), hw.up, sc.hu.view(), rows, W, mc.hc_lowrank, false, false, allow_tc));
             return k.hc_mix(*stream, a);
@@ -557,8 +632,32 @@ struct Qwen4Engine::Impl {
 
     Status gemv(const BufferView& x, const DenseWeight& wt, const BufferView& y, uint32_t rows, uint32_t n, uint32_t kk,
                 bool hc_fuse = false, bool out_f32 = false, bool allow_tc = false, bool prequantized_x = false) {
+        auto try_fp8row = [&](const BufferView& w_fp8, const BufferView& rs) -> Status {
+            fp8row::Fp8RowGemvArgs a{};
+            a.x = x; a.w = w_fp8; a.row_scale = rs; a.y = y;
+            a.rows = rows; a.n = n; a.k = kk; a.out_f32 = out_f32;
+            a.prequantized_x = prequantized_x;
+            if (hc_fuse) {
+                a.hc_fuse = true; a.hc_x = sc.X.view(); a.hc_inj = sc.inj.view(); a.hc_count = HC;
+            }
+            if (allow_tc && rows >= fp8row::kMmaMinRows) {
+                a.x_fp8   = sc.m_fp8_x.view();
+                a.x_scale = sc.m_fp8_xs.view();
+                a.raw_f32 = sc.m_fp8_raw.view();
+                Status pe;
+                if (fp8row::fp8row_gemm_mma(*stream, a, &pe)) return Status::Ok();
+                if (!pe.ok()) return pe;
+            }
+            return Status::Err(ErrorCode::Unsupported, "fallback");
+        };
         if (wt.is_nvfp4()) {
             if (allow_tc && rows >= nvfp4::kDenseW4A8MinRows) {
+                if (nvfp4::dense_fp8_cache_enabled() && nvfp4::dense_w4a8_enabled() && fp8row::tc_fp8_enabled() &&
+                    wt.fp8_w.valid() && wt.fp8_row_scale.valid() &&
+                    (kk % nvfp4::kNvfp4KAlign) == 0u && (n % 16u) == 0u) {
+                    Status fs = try_fp8row(wt.fp8_w, wt.fp8_row_scale);
+                    if (fs.ok() || fs.code != ErrorCode::Unsupported) return fs;
+                }
                 // W4A8: NVFP4 weights -> FP8 (+ per-row scales), then the cuBLASLt FP8 GEMM. `false` + OK == declined
                 // (env rollback, unsupported shape / alignment, no cuBLASLt plan): nothing was written, fall through to
                 // the IEEE-strict rows-exact GEMV below.
@@ -586,21 +685,13 @@ struct Qwen4Engine::Impl {
         if (!wt.is_fp8_row()) {
             return gemv(x, static_cast<const BufferView&>(wt), y, rows, n, kk, hc_fuse, out_f32, allow_tc);
         }
+        {
+            Status fs = try_fp8row(wt.w, wt.row_scale);
+            if (fs.ok() || fs.code != ErrorCode::Unsupported) return fs;
+        }
         fp8row::Fp8RowGemvArgs a{};
         a.x = x; a.w = wt.w; a.row_scale = wt.row_scale; a.y = y;
         a.rows = rows; a.n = n; a.k = kk; a.out_f32 = out_f32;
-        a.prequantized_x = prequantized_x;
-        if (hc_fuse) {
-            a.hc_fuse = true; a.hc_x = sc.X.view(); a.hc_inj = sc.inj.view(); a.hc_count = HC;
-        }
-        if (allow_tc && rows >= fp8row::kMmaMinRows) {
-            a.x_fp8   = sc.m_fp8_x.view();
-            a.x_scale = sc.m_fp8_xs.view();
-            a.raw_f32 = sc.m_fp8_raw.view();
-            Status pe;
-            if (fp8row::fp8row_gemm_mma(*stream, a, &pe)) return Status::Ok();
-            if (!pe.ok()) return pe;
-        }
         return fp8row::fp8row_gemv_exact(*stream, a);
     }
 
@@ -742,6 +833,21 @@ struct Qwen4Engine::Impl {
                   "commit_verify GraphKey::step_kind must not collide with decode/verify/draft");
 
     Status encode_gdn_ba(uint32_t rows, const GdnWeights& G, uint32_t Hv, bool tc) {
+        if (tc && rows >= 32u && !qw4_env_flag_set("STATOR_NO_V16_GDN_BA_TC") && (Hv % 16u) == 0u &&
+            (D % 16u) == 0u) {
+            Bf16GemvArgs gb{};
+            gb.x = sc.x_in.view(); gb.w = G.b; gb.y = sc.gb.view(); gb.rows = rows; gb.n = Hv; gb.k = D;
+            Bf16GemvArgs ga = gb;
+            ga.w = G.a; ga.y = sc.ga.view();
+            Status eb, ea;
+            const bool hb = prefill::prefill_bf16_gemm(*stream, gb, &eb);
+            if (!eb.ok()) return eb;
+            if (hb) {
+                const bool ha = prefill::prefill_bf16_gemm(*stream, ga, &ea);
+                if (!ea.ok()) return ea;
+                if (ha) return Status::Ok();
+            }
+        }
         if (!tc && smalln_pair_enabled() && rows <= QW4_MAX_ROWS && D >= 1024u && (D % 8u) == 0u &&
             Hv >= 1u && Hv <= 512u && (sc.x_in.view().dev_addr % 16u) == 0u &&
             (G.b.dev_addr % 16u) == 0u && (G.a.dev_addr % 16u) == 0u) {
@@ -889,7 +995,7 @@ struct Qwen4Engine::Impl {
             aa.rows = rows; aa.pos0 = p.pos0; aa.sparse = true;
             Q4_TRY(qw4_attn_decode_ctrl(*stream, d_ctrl, aa));
         } else {
-            const bool ref = p.mode == Mode::Prompt;
+            const bool     ref     = p.mode == Mode::Prompt;
             const uint32_t cg_last = (p.pos0 + rows) / kQsaRatio;
             if (cg_last <= bg) {
                 // Dense regime for every row (cg(t) <= budget groups): plain causal attention.
@@ -905,7 +1011,23 @@ struct Qwen4Engine::Impl {
                     p.decisions->qsa_sel[f].insert(p.decisions->qsa_sel[f].end(), size_t(rows) * bg, -1);
                 }
             } else {
-                for (uint32_t r0 = 0; r0 < rows; r0 += kQsaRowBlock) {
+                const uint32_t dense_end_pos = bg * kQsaRatio;
+                const uint32_t dense_rows =
+                    (p.pos0 < dense_end_pos) ? std::min<uint32_t>(rows, dense_end_pos - p.pos0) : 0u;
+                if (dense_rows > 0u) {
+                    aa.q = sc.q.view(); aa.gate = sc.qg.view(uint64_t(hd) * 2u); aa.out = sc.attn_out.view();
+                    aa.rows = dense_rows; aa.pos0 = p.pos0; aa.sparse = false;
+                    Status pe;
+                    if (!(ref && aa.rows >= prefill::kTcMinRows && prefill::prefill_qsa_attn(*stream, aa, &pe))) {
+                        if (ref && !pe.ok()) return pe;
+                        Q4_TRY(ref ? k.attn_ref(*stream, aa) : k.attn_decode(*stream, aa));
+                    }
+                    if (p.decisions != nullptr && f < p.decisions->qsa_count.size()) {
+                        p.decisions->qsa_count[f].insert(p.decisions->qsa_count[f].end(), dense_rows, UINT32_MAX);
+                        p.decisions->qsa_sel[f].insert(p.decisions->qsa_sel[f].end(), size_t(dense_rows) * bg, -1);
+                    }
+                }
+                for (uint32_t r0 = dense_rows; r0 < rows; r0 += kQsaRowBlock) {
                     const uint32_t n = std::min(kQsaRowBlock, rows - r0);
                     QsaScoreArgs qs{};
                     qs.q = sc.qi.view(uint64_t(r0) * ih * 128u * 2u); qs.pool = st.qsa_keys[f];
@@ -934,8 +1056,10 @@ struct Qwen4Engine::Impl {
                     aa.out = sc.attn_out.view(uint64_t(r0) * Hq * hd * 2u);
                     aa.sel = sc.sel.view(); aa.sel_count = sc.sel_count.view();
                     aa.rows = n; aa.pos0 = p.pos0 + r0; aa.sparse = true;
+                    prefill::QsaUnionScratch usc{sc.qsa_ug.view(), sc.qsa_um.view(), sc.qsa_uc.view()};
                     Status pe;
-                    if (!(ref && aa.rows >= prefill::kTcMinRows && prefill::prefill_qsa_attn(*stream, aa, &pe))) {
+                    if (!(ref && aa.rows >= prefill::kTcMinRows &&
+                          prefill::prefill_qsa_attn(*stream, aa, &pe, &usc))) {
                         if (ref && !pe.ok()) return pe;
                         Q4_TRY(ref ? k.attn_ref(*stream, aa) : k.attn_decode(*stream, aa));
                     }
@@ -985,6 +1109,9 @@ struct Qwen4Engine::Impl {
                 a.sh_gate_aux1 = dense_aux1(Mw.sh_gate); a.sh_gate_aux2 = dense_aux2(Mw.sh_gate);
                 a.sh_up_aux1 = dense_aux1(Mw.sh_up); a.sh_up_aux2 = dense_aux2(Mw.sh_up);
                 a.sh_down_aux1 = dense_aux1(Mw.sh_down); a.sh_down_aux2 = dense_aux2(Mw.sh_down);
+                a.sh_gate_fp8_w = Mw.sh_gate.fp8_w; a.sh_gate_fp8_scale = Mw.sh_gate.fp8_row_scale;
+                a.sh_up_fp8_w   = Mw.sh_up.fp8_w;   a.sh_up_fp8_scale   = Mw.sh_up.fp8_row_scale;
+                a.sh_down_fp8_w = Mw.sh_down.fp8_w; a.sh_down_fp8_scale = Mw.sh_down.fp8_row_scale;
                 a.sh_x_fp8 = sc.m_fp8_x.view(); a.sh_x_scale = sc.m_fp8_xs.view(); a.sh_raw_f32 = sc.m_fp8_raw.view();
                 a.sh_w_fp8 = sc.m_nvfp4_wfp8.view(); a.sh_w_row_scale = sc.m_nvfp4_wrs.view();
                 a.logits = sc.m_logits.view(); a.ids = sc.m_ids.view(); a.weights = sc.m_w.view();
@@ -2573,7 +2700,10 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     if ((I.pt % kResumeGranularity) != 0 && (kResumeGranularity % I.pt) != 0) {
         return Status::Err(ErrorCode::InvalidArgument, "qwen4: kv_page_tokens must align with the 64-token grid");
     }
-    const uint32_t max_pass_rows = qw4_env_flag_set("STATOR_NO_V10_CHUNK2048") ? 1024u : kMaxPassRows;
+    const uint32_t max_pass_rows =
+        qw4_env_flag_set("STATOR_NO_V10_CHUNK2048")
+            ? 1024u
+            : (qw4_env_flag_set("STATOR_NO_V16_CHUNK4096") ? 2048u : kMaxPassRows);
     I.R = std::clamp<uint32_t>((std::min(I.cfg.prefill_chunk, max_pass_rows) / kResumeGranularity) * kResumeGranularity,
                                kResumeGranularity, max_pass_rows);
     I.Gcap = (I.cfg.max_model_len + kQsaRatio - 1u) / kQsaRatio + 1u;
@@ -2619,6 +2749,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
         (nvfp4_head_screen_enabled() || (I.mtp_on && nvfp4_draft_head_enabled()))) {
         Q4_TRY(head_screen_build_draft_nvfp4(*I.dev, *I.stream, I.w->lm_head, I.V, I.D, &I.head_screen));
     }
+    Q4_TRY(I.w->build_dense_fp8_cache(*I.dev, *I.stream));
     if (qw4_env_flag_set("STATOR_NO_V15_L2_PERSIST_OFF") && !I.states.empty()) {
         const BufferView l2_buf = !I.states[0]->gdn_state[0].valid()
                                       ? (I.states[0]->qsa_keys.empty() ? BufferView{} : I.states[0]->qsa_keys[0])

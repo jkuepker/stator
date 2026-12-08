@@ -568,6 +568,222 @@ __global__ void qw4_fp8row_epilogue_bf16_vec8(const uint16_t* raw_bf16, const fl
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// v0.16 P3b: qw4_fp8row_epilogue_hc_mix_vec8
+// Fuses BF16 hw.up epilogue (`raw_bf16[r, s * D + c0..c0+7] * x_scale[r] * row_scale[s * D + c0..c0+7]`) with
+// `qw4_hc_mix_vec8` (`acc = sum_s rA(rA(sigmoid(u)) * normed)`, `out = rA(acc / float(hc_count))`).
+// 128 threads x 8 BF16 cols = 1024 cols/CTA; Grid(ceil((D/8) / 128), rows) x 128.
+// ---------------------------------------------------------------------------------------------------------------
+__device__ __forceinline__ float qw4f_sigmoid_rn(float x) {
+    return __fdiv_rn(1.0f, qw4f_add_rn(1.0f, expf(-x)));
+}
+
+__launch_bounds__(128)
+__global__ void qw4_fp8row_epilogue_hc_mix_vec8(const uint16_t* raw_bf16, const float* x_scale, const float* row_scale,
+                                                const uint16_t* normed, uint16_t* out, uint32_t rows, uint32_t d_model,
+                                                uint32_t hc_count) {
+    const uint32_t t  = blockIdx.x * 128u + threadIdx.x;
+    const uint32_t c0 = t * 8u;
+    const uint32_t r  = blockIdx.y;
+    if (c0 >= d_model || r >= rows) {
+        return;
+    }
+    const uint32_t n_tot = hc_count * d_model;
+    const float    xs    = __ldg(&x_scale[r]);
+    float          acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t s = 0u; s < hc_count; ++s) {
+        const uint32_t col = s * d_model + c0;
+        const uint4    rq  = __ldcs(reinterpret_cast<const uint4*>(raw_bf16 + uint64_t(r) * n_tot + col));
+        const uint4    n4  = __ldcs(reinterpret_cast<const uint4*>(normed + uint64_t(r) * n_tot + col));
+        const float4   w0  = __ldg(reinterpret_cast<const float4*>(row_scale + col));
+        const float4   w1  = __ldg(reinterpret_cast<const float4*>(row_scale + col + 4u));
+        float          rv[8], nf[8];
+        q4::qw4_unpack8(rq, rv);
+        q4::qw4_unpack8(n4, nf);
+        const float ws[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const float u  = q4::qw4_rA(qw4f_mul_rn(rv[j], qw4f_mul_rn(xs, ws[j])));
+            const float m  = q4::qw4_rA(qw4f_sigmoid_rn(u));
+            const float pv = q4::qw4_rA(qw4f_mul_rn(m, nf[j]));
+            acc[j]         = qw4f_add_rn(acc[j], pv);
+        }
+    }
+    const float hc_f = float(hc_count);
+    uint16_t    ob[8];
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        ob[j] = q4::qw4_f2bf(__fdiv_rn(acc[j], hc_f));
+    }
+    const uint4 out4 = make_uint4(uint32_t(ob[0]) | (uint32_t(ob[1]) << 16), uint32_t(ob[2]) | (uint32_t(ob[3]) << 16),
+                                  uint32_t(ob[4]) | (uint32_t(ob[5]) << 16), uint32_t(ob[6]) | (uint32_t(ob[7]) << 16));
+    __stcs(reinterpret_cast<uint4*>(out + uint64_t(r) * d_model + c0), out4);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.16 P3a: qw4_hc_norm_quant_inj<kHasInj>
+// Fuses 4-stream grouped RMSNorm (D=2048, HC=4, W=8192) + FP8 per-row activation quant + hw.inject BF16 GEMV
+// into one Grid(rows) x 256 launch with zero redundant DRAM traffic for sc.normed (1x read of X, 1x read of w_inj).
+// ---------------------------------------------------------------------------------------------------------------
+template <bool kHasInj>
+__launch_bounds__(256)
+__global__ void qw4_hc_norm_quant_inj(const uint16_t* x, const uint16_t* w_norm, const uint16_t* w_inj,
+                                      uint16_t* normed, uint8_t* x_fp8, float* x_scale, uint16_t* inj_raw,
+                                      uint32_t rows, float eps) {
+    constexpr uint32_t kHc = 4u;
+    constexpr uint32_t kD  = 2048u;
+    constexpr uint32_t kW  = kHc * kD;
+    __shared__ uint4 sx_norm[256]; // 4,096 B staging for exact qw4_rmsnorm_vec2048 sum_sq order
+    __shared__ float red[8];
+    __shared__ float red_amax[8];
+    __shared__ float red_inj[kHc][8];
+
+    const uint32_t r    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t sg   = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    if (r >= rows) {
+        return;
+    }
+
+    const uint4* xin4   = reinterpret_cast<const uint4*>(x + uint64_t(r) * kW);
+    const uint4* wn4    = reinterpret_cast<const uint4*>(w_norm);
+    const uint4* winj4  = reinterpret_cast<const uint4*>(w_inj);
+    uint4*       nrm4   = reinterpret_cast<uint4*>(normed + uint64_t(r) * kW);
+    uint2*       xfp8_2 = reinterpret_cast<uint2*>(x_fp8 + uint64_t(r) * kW);
+
+    uint4 nreg[kHc];
+    float amax = 0.0f;
+    float inj_acc[kHc] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint32_t s = 0u; s < kHc; ++s) {
+        const uint32_t off = s * 256u + tid;
+        const uint4    xv4 = __ldcs(xin4 + off);
+        sx_norm[tid]       = xv4;
+        __syncthreads();
+
+        const uint16_t* sx = reinterpret_cast<const uint16_t*>(sx_norm);
+        float           ss = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const float v = q4::qw4_bf2f(sx[tid + i * 256u]);
+            ss            = __fmaf_rn(v, v, ss);
+        }
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            ss = qw4f_add_rn(ss, __shfl_xor_sync(q4::kQw4FullMask, ss, m));
+        }
+        if (lane == 0u) {
+            red[sg] = ss;
+        }
+        __syncthreads();
+        float total = 0.0f;
+        if (sg == 0u) {
+            total = (lane < 8u) ? red[lane] : 0.0f;
+#pragma unroll
+            for (int m = 4; m > 0; m >>= 1) {
+                total = qw4f_add_rn(total, __shfl_xor_sync(q4::kQw4FullMask, total, m));
+            }
+            if (lane == 0u) {
+                red[0] = total;
+            }
+        }
+        __syncthreads();
+        total              = red[0];
+        const float mean   = __fdiv_rn(total, float(kD));
+        const float rs     = rsqrtf(qw4f_add_rn(mean, eps));
+        const uint4 wv4    = __ldg(wn4 + off);
+        float       xf[8], wf[8], nf[8];
+        q4::qw4_unpack8(xv4, xf);
+        q4::qw4_unpack8(wv4, wf);
+        uint16_t nb[8];
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const float g = qw4f_add_rn(1.0f, wf[j]);
+            const uint16_t nbj = q4::qw4_f2bf(qw4f_mul_rn(qw4f_mul_rn(xf[j], rs), g));
+            nb[j]              = nbj;
+            const float nfv    = q4::qw4_bf2f(nbj);
+            nf[j]              = nfv;
+            amax               = fmaxf(amax, fabsf(nfv));
+        }
+        const uint4 nv = make_uint4(uint32_t(nb[0]) | (uint32_t(nb[1]) << 16),
+                                    uint32_t(nb[2]) | (uint32_t(nb[3]) << 16),
+                                    uint32_t(nb[4]) | (uint32_t(nb[5]) << 16),
+                                    uint32_t(nb[6]) | (uint32_t(nb[7]) << 16));
+        __stcs(nrm4 + off, nv);
+        nreg[s] = nv;
+
+        if constexpr (kHasInj) {
+#pragma unroll
+            for (uint32_t k = 0u; k < kHc; ++k) {
+                const uint4 iw = __ldg(winj4 + k * (kW / 8u) + off);
+                float       iwf[8];
+                q4::qw4_unpack8(iw, iwf);
+                float a = inj_acc[k];
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    a = __fmaf_rn(iwf[j], nf[j], a);
+                }
+                inj_acc[k] = a;
+            }
+        }
+    }
+
+    // Block reduce amax across 256 threads
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(q4::kQw4FullMask, amax, off));
+    }
+    if (lane == 0u) {
+        red_amax[sg] = amax;
+    }
+    if constexpr (kHasInj) {
+#pragma unroll
+        for (uint32_t k = 0u; k < kHc; ++k) {
+            float a = inj_acc[k];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                a = qw4f_add_rn(a, __shfl_xor_sync(q4::kQw4FullMask, a, off));
+            }
+            if (lane == 0u) {
+                red_inj[k][sg] = a;
+            }
+        }
+    }
+    __syncthreads();
+
+    float bmax = red_amax[0];
+#pragma unroll
+    for (uint32_t i = 1u; i < 8u; ++i) {
+        bmax = fmaxf(bmax, red_amax[i]);
+    }
+    const float scale = fmaxf(bmax / 448.0f, 1.0e-30f);
+    if (tid == 0u) {
+        x_scale[r] = scale;
+        if constexpr (kHasInj) {
+            uint16_t ob[kHc];
+#pragma unroll
+            for (uint32_t k = 0u; k < kHc; ++k) {
+                float ssum = red_inj[k][0];
+#pragma unroll
+                for (uint32_t w = 1u; w < 8u; ++w) {
+                    ssum = qw4f_add_rn(ssum, red_inj[k][w]);
+                }
+                ob[k] = q4::qw4_f2bf(ssum);
+            }
+            *reinterpret_cast<uint2*>(inj_raw + uint64_t(r) * kHc) =
+                make_uint2(uint32_t(ob[0]) | (uint32_t(ob[1]) << 16), uint32_t(ob[2]) | (uint32_t(ob[3]) << 16));
+        }
+    }
+    const float inv = __frcp_rn(scale);
+#pragma unroll
+    for (uint32_t s = 0u; s < kHc; ++s) {
+        float nf[8];
+        q4::qw4_unpack8(nreg[s], nf);
+        __stcs(xfp8_2 + s * 256u + tid, make_uint2(qw4f_quant4_ptx(nf, inv), qw4f_quant4_ptx(nf + 4, inv)));
+    }
+}
+
 // Scalar fallback (any alignment / n): Grid(ceil(n / 256), rows) x 256.
 __global__ void qw4_fp8row_epilogue_bf16(const uint16_t* raw_bf16, const float* x_scale, const float* row_scale,
                                          uint16_t* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4Fp8EpilogueParams p,
@@ -1219,6 +1435,51 @@ bool fp8_autotune_enabled() noexcept {
     return !env_value_disables(std::getenv(kFp8AutotuneDisableEnv));
 }
 
+bool hc_fuse_enabled() noexcept {
+    return !env_value_disables(std::getenv(kHcFuseDisableEnv));
+}
+
+bool hc_norm_quant_inj(CudaStream& s, const HcNormQuantInjArgs& a, Status* err) {
+    reset(err);
+    if (!hc_fuse_enabled() || !tc_fp8_enabled() || a.rows < 32u || a.rows > 65535u || a.d_model != 2048u ||
+        a.hc_count != 4u) {
+        return false;
+    }
+    const uint64_t W = uint64_t(a.hc_count) * a.d_model;
+    if (!has(a.x, uint64_t(a.rows) * W * 2u) || !has(a.w_norm, W * 2u) ||
+        !has(a.normed, uint64_t(a.rows) * W * 2u) || !has(a.x_fp8, uint64_t(a.rows) * W) ||
+        !has(a.x_scale, uint64_t(a.rows) * 4u)) {
+        return false;
+    }
+    if (a.has_inj && (!has(a.w_inj, uint64_t(a.hc_count) * W * 2u) ||
+                      !has(a.inj_raw, uint64_t(a.rows) * a.hc_count * 2u))) {
+        return false;
+    }
+    if ((a.x.dev_addr % 16u) != 0u || (a.w_norm.dev_addr % 16u) != 0u || (a.normed.dev_addr % 16u) != 0u ||
+        (a.x_fp8.dev_addr % 16u) != 0u || (a.x_scale.dev_addr % 4u) != 0u) {
+        return false;
+    }
+    if (a.has_inj && ((a.w_inj.dev_addr % 16u) != 0u || (a.inj_raw.dev_addr % 8u) != 0u)) {
+        return false;
+    }
+    const cudaStream_t st = as_stream(s.raw_stream());
+    if (a.has_inj) {
+        qw4_hc_norm_quant_inj<true><<<dim3(a.rows), dim3(256), 0, st>>>(
+            a.x.dev_ptr<const uint16_t>(), a.w_norm.dev_ptr<const uint16_t>(), a.w_inj.dev_ptr<const uint16_t>(),
+            a.normed.dev_ptr<uint16_t>(), a.x_fp8.dev_ptr<uint8_t>(), a.x_scale.dev_ptr<float>(),
+            a.inj_raw.dev_ptr<uint16_t>(), a.rows, a.eps);
+    } else {
+        qw4_hc_norm_quant_inj<false><<<dim3(a.rows), dim3(256), 0, st>>>(
+            a.x.dev_ptr<const uint16_t>(), a.w_norm.dev_ptr<const uint16_t>(), nullptr, a.normed.dev_ptr<uint16_t>(),
+            a.x_fp8.dev_ptr<uint8_t>(), a.x_scale.dev_ptr<float>(), nullptr, a.rows, a.eps);
+    }
+    const Status ls = last_launch("qw4_hc_norm_quant_inj");
+    if (!ls.ok()) {
+        return fail(err, ls);
+    }
+    return true;
+}
+
 bool prewarm_fp8row_gemm(CudaStream& s, uint32_t rows, uint32_t n, uint32_t k, Status* err) {
     reset(err);
     if (!tc_fp8_enabled() || rows < kMmaMinRows || rows > 65535u || n == 0u || k == 0u || (k % 16u) != 0u ||
@@ -1304,7 +1565,17 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
     QW4FM_REQUIRE(has(a.w, uint64_t(a.n) * a.k), "fp8row_gemm_mma: weight view too small");
     QW4FM_REQUIRE(has(a.row_scale, uint64_t(a.n) * 4u), "fp8row_gemm_mma: row_scale view too small");
     QW4FM_REQUIRE(a.prequantized_x || has(a.x, span(a.rows, xs, a.k, 2u)), "fp8row_gemm_mma: x view too small");
-    QW4FM_REQUIRE(has(a.y, span(a.rows, ys, a.n, yb)), "fp8row_gemm_mma: y view too small");
+    if (a.hc_mix_fuse) {
+        QW4FM_REQUIRE(!a.out_f32 && !a.hc_fuse, "fp8row_gemm_mma: hc_mix_fuse incompatible with out_f32 / hc_fuse");
+        QW4FM_REQUIRE(a.hc_mix_count > 0u && a.hc_mix_count <= 8u && a.hc_mix_d_model > 0u &&
+                          (a.hc_mix_d_model % 8u) == 0u && a.n == a.hc_mix_count * a.hc_mix_d_model,
+                      "fp8row_gemm_mma: bad hc_mix geometry");
+        QW4FM_REQUIRE(has(a.hc_mix_normed, uint64_t(a.rows) * a.n * 2u) &&
+                          has(a.hc_mix_out, uint64_t(a.rows) * a.hc_mix_d_model * 2u),
+                      "fp8row_gemm_mma: hc_mix_normed / hc_mix_out too small");
+    } else {
+        QW4FM_REQUIRE(has(a.y, span(a.rows, ys, a.n, yb)), "fp8row_gemm_mma: y view too small");
+    }
     if (a.hc_fuse) {
         QW4FM_REQUIRE(a.hc_count > 0u && a.hc_count <= 8u, "fp8row_gemm_mma: hc_count out of range");
         QW4FM_REQUIRE(has(a.hc_x, span(a.rows, hs, a.hc_count * a.n, 2u)), "fp8row_gemm_mma: hc_x view too small");
@@ -1321,7 +1592,9 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
 
     if (a.rows > 65535u || (a.k % 16u) != 0u || (a.n % 16u) != 0u || (!a.prequantized_x && (a.x.dev_addr % 2u) != 0u) ||
         (a.w.dev_addr % 16u) != 0u || (a.x_fp8.dev_addr % 16u) != 0u || (a.row_scale.dev_addr % 4u) != 0u ||
-        (a.x_scale.dev_addr % 4u) != 0u || (a.y.dev_addr % yb) != 0u) {
+        (a.x_scale.dev_addr % 4u) != 0u || (!a.hc_mix_fuse && (a.y.dev_addr % yb) != 0u) ||
+        (a.hc_mix_fuse && ((a.hc_mix_normed.dev_addr % 16u) != 0u || (a.hc_mix_out.dev_addr % 16u) != 0u ||
+                           (a.row_scale.dev_addr % 16u) != 0u || !hc_fuse_enabled()))) {
         return false; // unsupported shape / alignment: clean fallback
     }
 
@@ -1350,8 +1623,11 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
     // "no raw_f32 => false with y untouched" contract when OUTER_VEC is unavailable).
     const bool raw_bf16_live = !a.out_f32 && a.rows >= kRawBf16MinRows && raw_bf16_enabled();
     const bool use_raw_bf16  = raw_bf16_live && has_raw_f32;
-    bool       raw_inplace   = false;
-    if (use_raw_bf16) {
+    if (a.hc_mix_fuse && !use_raw_bf16) {
+        return false; // hc_mix_fuse requires raw BF16 path cleanly before touching anything
+    }
+    bool raw_inplace = false;
+    if (use_raw_bf16 && !a.hc_mix_fuse) {
         // y is D itself only when 16B aligned with ldc = y_stride a multiple of 8 BF16 (16B rows) and disjoint from
         // every buffer the GEMM / quantizer / HcWrite reads, so the raw write can never corrupt an input.
         const uint64_t yd  = a.y.dev_addr;
@@ -1402,7 +1678,7 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
     };
 
     // ---- Path A: BF16 OUTER_VEC_32F straight into y (zero raw_f32) ------------------------------------------
-    const bool want_vec = !a.out_f32 && outervec_fp8_enabled() && (a.row_scale.dev_addr % 16u) == 0u &&
+    const bool want_vec = !a.out_f32 && !a.hc_mix_fuse && outervec_fp8_enabled() && (a.row_scale.dev_addr % 16u) == 0u &&
                           (a.x_scale.dev_addr % 16u) == 0u;
     if (want_vec) {
         LtDescs    dv;
@@ -1537,6 +1813,15 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
                                                      static_cast<size_t>(pb.ws.bytes), st);
             if (bs == CUBLAS_STATUS_SUCCESS) {
                 QW4FM_TRY(last_launch("fp8row_gemm_mma: cublasLtMatmul (raw BF16)"));
+                if (a.hc_mix_fuse) {
+                    qw4_fp8row_epilogue_hc_mix_vec8<<<dim3(q4::qw4_ceil_div(a.hc_mix_d_model / 8u, 128u), a.rows),
+                                                      dim3(128), 0, st>>>(
+                        static_cast<const uint16_t*>(rb_ptr), a.x_scale.dev_ptr<const float>(),
+                        a.row_scale.dev_ptr<const float>(), a.hc_mix_normed.dev_ptr<const uint16_t>(),
+                        a.hc_mix_out.dev_ptr<uint16_t>(), a.rows, a.hc_mix_d_model, a.hc_mix_count);
+                    QW4FM_TRY(last_launch("qw4_fp8row_epilogue_hc_mix_vec8"));
+                    return true;
+                }
                 QW4FM_TRY(launch_fp8row_epilogue_bf16(
                     st, static_cast<const uint16_t*>(rb_ptr), rb_ld, a.x_scale.dev_ptr<const float>(),
                     a.row_scale.dev_ptr<const float>(), a.y.dev_ptr<uint16_t>(),
@@ -1612,6 +1897,9 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
     QW4FM_TRY(last_launch("fp8row_gemm_mma: cublasLtMatmul"));
 
     // 3. Scaled epilogue (+ optional HcWrite): the ONLY caller-visible writes.
+    if (a.hc_mix_fuse) {
+        return not_handled("fp8row_gemm_mma: hc_mix_fuse skipped on F32 fallback");
+    }
     QW4FM_TRY(launch_fp8row_epilogue(st, a.raw_f32.dev_ptr<const float>(), a.x_scale.dev_ptr<const float>(),
                                      a.row_scale.dev_ptr<const float>(), a.y.dev_ptr<void>(),
                                      a.hc_fuse ? a.hc_x.dev_ptr<uint16_t>() : nullptr,
@@ -1683,6 +1971,22 @@ Status fp8row_v14_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels)
     Status   st = Status::Ok();
     probe_local_fp8row(qw4_fp8row_epilogue_bf16_vec8, "qw4_fp8row_epilogue_bf16_vec8", &mx, &n, &st);
     probe_local_fp8row(qw4_fp8row_epilogue_bf16, "qw4_fp8row_epilogue_bf16", &mx, &n, &st);
+    if (max_local != nullptr) {
+        *max_local = mx;
+    }
+    if (n_kernels != nullptr) {
+        *n_kernels = n;
+    }
+    return st;
+}
+
+// v0.16 hc_read dual-fusion kernels: LOCAL: 0 probe.
+Status fp8row_v16_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels) {
+    uint32_t mx = 0u, n = 0u;
+    Status   st = Status::Ok();
+    probe_local_fp8row(qw4_fp8row_epilogue_hc_mix_vec8, "qw4_fp8row_epilogue_hc_mix_vec8", &mx, &n, &st);
+    probe_local_fp8row(qw4_hc_norm_quant_inj<true>, "qw4_hc_norm_quant_inj<true>", &mx, &n, &st);
+    probe_local_fp8row(qw4_hc_norm_quant_inj<false>, "qw4_hc_norm_quant_inj<false>", &mx, &n, &st);
     if (max_local != nullptr) {
         *max_local = mx;
     }

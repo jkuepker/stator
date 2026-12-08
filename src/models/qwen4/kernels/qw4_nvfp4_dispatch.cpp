@@ -371,47 +371,68 @@ Status run_sh_exact(const Qwen4Kernels& k, CudaStream& s, const ShProj& p, const
 }
 
 // MMA-path shared-expert projection. FP8_PerRow: fp8row_gemm_mma (rows >= 16, sh_x_fp8 / sh_x_scale large enough),
-// NVFP4_G16: nvfp4_dense_gemm_w4a8 (rows >= 32), each falling back to its exact GEMV when declined (false + OK).
+// NVFP4_G16: cached fp8_w/fp8_scale (when populated) or nvfp4_dense_gemm_w4a8 (rows >= 32), each falling back to its
+// exact GEMV when declined (false + OK).
 // `x_q` (gate / up only, `share_x`): true once a projection's tensor-core path actually quantized `x` (== a.x) into
 // sh_x_fp8 / sh_x_scale, so a later sibling may pass prequantized_x (only when share_x && a.sh_gate_quant == a.sh_up_quant).
-Status run_sh_mma(void* st, CudaStream& s, const Nvfp4MoeLayerArgs& a, const ShProj& p, const BufferView& x,
-                  const BufferView& y, uint32_t rows, bool share_x, bool* x_q) {
+Status run_sh_mma(void* st, CudaStream& s, const Nvfp4MoeLayerArgs& a, const ShProj& p, uint32_t which,
+                  const BufferView& x, const BufferView& y, uint32_t rows, bool share_x, bool* x_q) {
     const bool preq = share_x && *x_q;
+    auto try_fp8row = [&](const BufferView& fp8_w, const BufferView& fp8_rs) -> Status {
+        fp8row::Fp8RowGemvArgs f{};
+        f.x         = x;
+        f.w         = p.w;
+        f.row_scale = p.aux1;
+        f.y         = y;
+        f.rows      = rows;
+        f.n         = p.n;
+        f.k         = p.k;
+        const bool scratch = has(a.sh_x_fp8, uint64_t(rows) * p.k) && aligned(a.sh_x_fp8, 16u) &&
+                             has(a.sh_x_scale, uint64_t(rows) * 4u) && aligned(a.sh_x_scale, 4u);
+        if (rows >= fp8row::kMmaMinRows && scratch && fp8_w.valid() && fp8_rs.valid()) {
+            fp8row::Fp8RowGemvArgs m = f;
+            m.w                      = fp8_w;
+            m.row_scale              = fp8_rs;
+            m.x_fp8                  = a.sh_x_fp8;
+            m.x_scale                = a.sh_x_scale;
+            m.raw_f32 = has(a.sh_raw_f32, uint64_t(rows) * p.n * 4u) ? a.sh_raw_f32 : BufferView{};
+            m.prequantized_x = preq;
+            Status e;
+            if (fp8row::fp8row_gemm_mma(s, m, &e)) {
+                if (share_x) {
+                    *x_q = true;
+                }
+                return Status::Ok();
+            }
+            if (!e.ok()) {
+                return e;
+            }
+        }
+        return Status::Err(ErrorCode::Unsupported, "fallback");
+    };
     switch (p.q) {
         case QuantKind::None: return gemm_or_exact(st, x, p.k, p.w, y, p.n, rows, p.n, p.k);
         case QuantKind::FP8_PerRow: {
-            fp8row::Fp8RowGemvArgs f{};
-            f.x         = x;
-            f.w         = p.w;
-            f.row_scale = p.aux1;
-            f.y         = y;
-            f.rows      = rows;
-            f.n         = p.n;
-            f.k         = p.k;
-            // fp8row_gemm_mma errors (rather than declines) on VALID but undersized scratch: pre-check it here.
-            const bool scratch = has(a.sh_x_fp8, uint64_t(rows) * p.k) && aligned(a.sh_x_fp8, 16u) &&
-                                 has(a.sh_x_scale, uint64_t(rows) * 4u) && aligned(a.sh_x_scale, 4u);
-            if (rows >= fp8row::kMmaMinRows && scratch) {
-                fp8row::Fp8RowGemvArgs m = f;
-                m.x_fp8                  = a.sh_x_fp8;
-                m.x_scale                = a.sh_x_scale;
-                m.raw_f32 = has(a.sh_raw_f32, uint64_t(rows) * p.n * 4u) ? a.sh_raw_f32 : BufferView{};
-                m.prequantized_x = preq;
-                Status e;
-                if (fp8row::fp8row_gemm_mma(s, m, &e)) {
-                    if (share_x) {
-                        *x_q = true;
-                    }
-                    return Status::Ok();
-                }
-                if (!e.ok()) {
-                    return e;
-                }
+            Status fs = try_fp8row(p.w, p.aux1);
+            if (fs.ok() || fs.code != ErrorCode::Unsupported) {
+                return fs;
             }
+            fp8row::Fp8RowGemvArgs f{};
+            f.x = x; f.w = p.w; f.row_scale = p.aux1; f.y = y; f.rows = rows; f.n = p.n; f.k = p.k;
             return fp8row::fp8row_gemv_exact(s, f);
         }
         case QuantKind::NVFP4_G16: {
             if (rows >= kDenseW4A8MinRows) {
+                if (dense_fp8_cache_enabled() && dense_w4a8_enabled() && fp8row::tc_fp8_enabled()) {
+                    const BufferView cw = (which == 0u) ? a.sh_gate_fp8_w : (which == 1u ? a.sh_up_fp8_w : a.sh_down_fp8_w);
+                    const BufferView cs = (which == 0u) ? a.sh_gate_fp8_scale : (which == 1u ? a.sh_up_fp8_scale : a.sh_down_fp8_scale);
+                    if (cw.valid() && cs.valid() && (p.k % kNvfp4KAlign) == 0u && (p.n % 16u) == 0u) {
+                        Status fs = try_fp8row(cw, cs);
+                        if (fs.ok() || fs.code != ErrorCode::Unsupported) {
+                            return fs;
+                        }
+                    }
+                }
                 Nvfp4DenseMmaArgs d{};
                 d.x                   = x;
                 d.w                   = p.w;
@@ -516,6 +537,10 @@ bool moe_gu_l32_enabled() noexcept {
 
 bool bf16_gemv_fast_enabled() noexcept {
     return !env_value_disables(std::getenv(kBf16GemvFastDisableEnv));
+}
+
+bool dense_fp8_cache_enabled() noexcept {
+    return !env_value_disables(std::getenv(kDenseFp8CacheDisableEnv));
 }
 
 bool hw_fp4_mma_enabled() noexcept {
@@ -1082,8 +1107,8 @@ bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs
         QW4N_MTRY(run_sh_swiglu(s, a, R)); // writes sh_g / sh_u / sh_h
     } else {
         bool x_q = false;
-        QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 0u), a.x, a.sh_g, R, true, &x_q));
-        QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 1u), a.x, a.sh_u, R, a.sh_gate_quant == a.sh_up_quant, &x_q));
+        QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 0u), 0u, a.x, a.sh_g, R, true, &x_q));
+        QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 1u), 1u, a.x, a.sh_u, R, a.sh_gate_quant == a.sh_up_quant, &x_q));
     }
     // 3. Exact routing (any rows): softmax -> top-k (value desc, id asc) -> renormalised BF16 weights.
     const MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, R, E, K, E};
@@ -1094,7 +1119,7 @@ bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs
         QW4N_MTRY(k.swiglu(s, sw));
     }
     bool down_q = false; // never prequantized: x = sh_h, not a.x
-    QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 2u), a.sh_h, a.sh_out, R, false, &down_q));
+    QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 2u), 2u, a.sh_h, a.sh_out, R, false, &down_q));
     // 5. Routed experts: expert-grouped NVFP4 W4A16 MMA GEMMs.
     detail::Nvfp4GroupLaunch m{};
     m.x         = a.x.dev_ptr<const uint16_t>();
@@ -1152,7 +1177,16 @@ bool nvfp4_dense_gemm_w4a8(CudaStream& s, const Nvfp4DenseMmaArgs& a, Status* er
     if (!a.prequantized_x && (!has(a.x, span(a.rows, xs, a.k, 2u)) || !aligned(a.x, 2u))) {
         return false;
     }
-    if (!has(a.y, span(a.rows, ys, a.n, yb)) || !aligned(a.y, yb)) {
+    if (!a.hc_mix_fuse && (!has(a.y, span(a.rows, ys, a.n, yb)) || !aligned(a.y, yb))) {
+        return false;
+    }
+    if (a.hc_mix_fuse && (a.out_f32 || a.hc_fuse || !fp8row::hc_fuse_enabled() || a.hc_mix_count == 0u ||
+                          a.hc_mix_count > 8u || a.hc_mix_d_model == 0u || (a.hc_mix_d_model % 8u) != 0u ||
+                          a.n != a.hc_mix_count * a.hc_mix_d_model ||
+                          !has(a.hc_mix_normed, uint64_t(a.rows) * a.n * 2u) ||
+                          !aligned(a.hc_mix_normed, 16u) ||
+                          !has(a.hc_mix_out, uint64_t(a.rows) * a.hc_mix_d_model * 2u) ||
+                          !aligned(a.hc_mix_out, 16u))) {
         return false;
     }
     if (a.hc_fuse && (a.hc_count == 0u || a.hc_count > 8u || !has(a.hc_x, span(a.rows, hs, a.hc_count * a.n, 2u)) ||
@@ -1210,6 +1244,11 @@ bool nvfp4_dense_gemm_w4a8(CudaStream& s, const Nvfp4DenseMmaArgs& a, Status* er
     f.hc_row_stride  = hs;
     f.inj_stride     = is;
     f.prequantized_x = a.prequantized_x;
+    f.hc_mix_fuse    = a.hc_mix_fuse;
+    f.hc_mix_normed  = a.hc_mix_normed;
+    f.hc_mix_out     = a.hc_mix_out;
+    f.hc_mix_d_model = a.hc_mix_d_model;
+    f.hc_mix_count   = a.hc_mix_count;
     Status fe;
     if (fp8row::fp8row_gemm_mma(s, f, &fe)) {
         return true;

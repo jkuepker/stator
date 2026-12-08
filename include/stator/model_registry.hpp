@@ -22,7 +22,7 @@ struct ModelDefaults {
     uint32_t                 supported_kv_mask   = 0;
     uint32_t                 default_max_model_len = 65536;
     uint32_t                 max_model_len_cap     = 1048576;
-    uint32_t                 default_prefill_chunk = 2048;
+    uint32_t                 default_prefill_chunk = 4096;
     uint32_t                 default_busy_chunk    = 2048;
     uint64_t                 per_slot_wired_state_bytes = 0;
 };

@@ -135,6 +135,10 @@ bool gdn_bf16_tc_enabled() noexcept {
     return !env_value_disables(std::getenv(kGdnBf16DisableEnv)); // re-read on every call
 }
 
+bool qsa_union_enabled() noexcept {
+    return !env_value_disables(std::getenv(kQsaUnionDisableEnv)); // re-read on every call
+}
+
 // =================================================================================================================
 // Dense BF16 GEMM (+ HcWrite)
 // =================================================================================================================
@@ -360,7 +364,7 @@ bool prefill_moe_layer(const Qwen4Kernels& k, CudaStream& s, const MoeLayerArgs&
 // =================================================================================================================
 // Gated (Q)SA attention prefill
 // =================================================================================================================
-bool prefill_qsa_attn(CudaStream& s, const AttnArgs& a, Status* err) {
+bool prefill_qsa_attn(CudaStream& s, const AttnArgs& a, Status* err, const QsaUnionScratch* union_sc) {
     reset(err);
     if (!tc_prefill_enabled() || a.rows < kTcMinRows) {
         return false;
@@ -410,12 +414,36 @@ bool prefill_qsa_attn(CudaStream& s, const AttnArgs& a, Status* err) {
     p.sparse        = a.sparse ? 1u : 0u;
     p.sel_stride    = a.sel_stride;
     p.scale         = a.scale > 0.0f ? a.scale : 1.0f / std::sqrt(static_cast<float>(a.head_dim));
+
+    uint32_t  union_br     = 0u;
+    uint32_t  union_stride = 0u;
+    int32_t*  u_groups     = nullptr;
+    uint8_t*  u_mask       = nullptr;
+    uint32_t* u_count      = nullptr;
+    if (a.sparse && union_sc != nullptr && qsa_union_enabled() && (a.heads / a.hk) == 8u && a.rows >= 2u &&
+        a.sel_stride <= 512u && union_sc->union_groups.valid() && union_sc->union_mask.valid() &&
+        union_sc->union_count.valid() && aligned(union_sc->union_groups, 4u) &&
+        aligned(union_sc->union_count, 4u)) {
+        const uint32_t cand_br = 2u;
+        const uint32_t nblk    = ceil_div(a.rows, cand_br);
+        const uint32_t u_str   = cand_br * (a.sel_stride + 1u);
+        if (nblk <= 65535u && has(union_sc->union_groups, uint64_t(nblk) * u_str * 4u) &&
+            has(union_sc->union_mask, uint64_t(nblk) * u_str) && has(union_sc->union_count, uint64_t(nblk) * 4u)) {
+            union_br     = cand_br;
+            union_stride = u_str;
+            u_groups     = union_sc->union_groups.dev_ptr<int32_t>();
+            u_mask       = union_sc->union_mask.dev_ptr<uint8_t>();
+            u_count      = union_sc->union_count.dev_ptr<uint32_t>();
+        }
+    }
+
     QW4P_TRY(detail::launch_qsa_attn_prefill(s.raw_stream(), p, a.q.dev_ptr<const uint16_t>(),
                                              a.gate.dev_ptr<const uint16_t>(), a.k_pool.dev_ptr<const uint16_t>(),
                                              a.v_pool.dev_ptr<const uint16_t>(), a.page_table.dev_ptr<const int32_t>(),
                                              a.sparse ? a.sel.dev_ptr<const int32_t>() : nullptr,
                                              a.sparse ? a.sel_count.dev_ptr<const uint32_t>() : nullptr,
-                                             a.out.dev_ptr<uint16_t>()));
+                                             a.out.dev_ptr<uint16_t>(), union_br, union_stride, u_groups, u_mask,
+                                             u_count));
     return true;
 }
 

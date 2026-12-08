@@ -56,7 +56,8 @@ inline constexpr uint32_t    kTcMinRows    = 8;                          // fast
 inline constexpr const char* kTcDisableEnv = "STATOR_NO_V02_TC_PREFILL"; // rollback flag
 inline constexpr const char* kQsaScoreTcDisableEnv = "STATOR_NO_V12_QSA_SCORE_TC"; // v0.12.0 QSA score TC rollback
 inline constexpr const char* kGdnChunkTcDisableEnv = "STATOR_NO_V12_GDN_CHUNK_TC"; // v0.12.0 GDN chunk TF32 TC rollback
-inline constexpr const char* kGdnBf16DisableEnv    = "STATOR_NO_V15_GDN_BF16";     // v0.15.0 GDN chunk BF16 TC rollback
+inline constexpr const char* kGdnBf16DisableEnv     = "STATOR_NO_V15_GDN_BF16";     // v0.15.0 GDN chunk BF16 TC rollback
+inline constexpr const char* kQsaUnionDisableEnv    = "STATOR_NO_V16_QSA_UNION";     // v0.16.0 QSA multi-row union sparse rollback
 
 // MoE grouped-GEMM tile geometry (qw4_prefill_fp8b128_moe_mma): BM token-pairs x BN outputs per block.
 inline constexpr uint32_t kMoeTileM = 64;
@@ -80,6 +81,18 @@ bool gdn_chunk_tc_enabled() noexcept;
 
 // v0.15.0 GDN chunk BF16 m16n8k16 TC enabled? Re-reads STATOR_NO_V15_GDN_BF16 on every call (never cached).
 bool gdn_bf16_tc_enabled() noexcept;
+
+// v0.16.0 multi-row union sparse QSA prefill enabled? Re-reads STATOR_NO_V16_QSA_UNION on every call.
+bool qsa_union_enabled() noexcept;
+
+// Optional scratch for multi-row union sparse QSA prefill (`rows >= 2`, `sel_stride <= 512`, `group == 8`).
+// Sized for kQsaRowBlock (64) rows: `union_groups` [n_blks, u_stride] I32, `union_mask` [n_blks, u_stride] U8,
+// `union_count` [n_blks] U32. Missing/undersized scratch falls back cleanly to single-row BR=1.
+struct QsaUnionScratch {
+    BufferView union_groups;
+    BufferView union_mask;
+    BufferView union_count;
+};
 
 // ---------------------------------------------------------------------------------------------------------------
 // Dense BF16 projection (same Bf16GemvArgs contract as Qwen4Kernels::bf16_gemv, any rows >= 8):
@@ -126,7 +139,8 @@ bool prefill_moe_layer(const Qwen4Kernels& k, CudaStream& s, const MoeLayerArgs&
 // out = rA(rA(softmax(q K^T * scale) V) * rA(sigmoid(gate))). head_dim multiple of 32 in [32, 256], heads % hk == 0,
 // k_pool / v_pool 16-byte aligned (else not handled).
 // ---------------------------------------------------------------------------------------------------------------
-bool prefill_qsa_attn(CudaStream& s, const AttnArgs& a, Status* err = nullptr);
+bool prefill_qsa_attn(CudaStream& s, const AttnArgs& a, Status* err = nullptr,
+                      const QsaUnionScratch* union_sc = nullptr);
 
 // ---------------------------------------------------------------------------------------------------------------
 // QSA indexer score prefill (m16n8k16 BF16 Tensor Core) for rows >= 16 and ng >= 16:
@@ -223,10 +237,16 @@ struct MoeGroupLaunch {
 };
 Status launch_prefill_moe_experts(void* stream, const MoeGroupLaunch& m);
 
-// Attention prefill.
+// Attention prefill (+ optional v0.16 union-sparse path when union_br != 0).
 Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint16_t* q, const uint16_t* gate,
                                const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
-                               const int32_t* sel, const uint32_t* sel_count, uint16_t* out);
+                               const int32_t* sel, const uint32_t* sel_count, uint16_t* out,
+                               uint32_t union_br = 0u, uint32_t union_stride = 0u,
+                               int32_t* union_groups = nullptr, uint8_t* union_mask = nullptr,
+                               uint32_t* union_count = nullptr);
+
+// Probe localSizeBytes on v0.16 union-sparse QSA kernels (asserts LOCAL: 0 in property tests).
+Status qsa_prefill_v16_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
 
 // QSA indexer score TC prefill (qw4_qsa_prefill.cu).
 Status launch_qsa_score_tc(void* stream, const Qw4QsaScoreParams& p, const uint16_t* q, const uint16_t* pool,

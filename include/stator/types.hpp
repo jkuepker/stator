@@ -137,7 +137,7 @@ struct EngineConfig {
     uint64_t    kv_budget_bytes        = 0;     // 0 => auto-cap from /proc/meminfo MemAvailable
     uint32_t    max_model_len          = 65536;
     uint32_t    max_num_seqs           = 16;
-    uint32_t    prefill_chunk          = 2048;  // Multiple of 64
+    uint32_t    prefill_chunk          = 4096;  // Multiple of 64
     uint32_t    busy_chunk             = 2048;  // Multiple of 64
     uint32_t    kv_page_tokens         = 256;
     uint32_t    ssd_io_threads         = 4;

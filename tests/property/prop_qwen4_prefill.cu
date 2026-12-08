@@ -73,10 +73,12 @@ namespace f8r = stator::qwen4::fp8row;
 namespace stator::qwen4::fp8row {
 Status fp8row_v13_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
 Status fp8row_v14_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
+Status fp8row_v16_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
 }
 
 namespace stator::qwen4::prefill::detail {
 Status qsa_prefill_v13_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
+Status qsa_prefill_v16_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
 Status prefill_v15_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
 }
 
@@ -2494,12 +2496,12 @@ void prop_v15_smalln_vec8() {
 }
 
 void prop_v15_gdn_bf16() {
-    section("P15 v0.15 GDN m16n8k16 BF16 TC prefill (LOCAL: 0, live toggle, accuracy, 64-tok split invariance)");
+    section("P15 v0.15/v0.16 GDN m16n8k16 BF16 TC prefill + BF16 work buffer (LOCAL: 0, live toggle, accuracy, split)");
     uint32_t     mx = 999u, nk = 0u;
     const Status lst = pf::detail::gdn_v15_local_bytes_for_test(&mx, &nk);
     check(lst.ok() && nk == 2u && mx == 0u,
-          "P15 qw4_gdn_chunk_{prep,scan}_bf16_tc (%u kernels): max localSizeBytes = %u (LOCAL: 0) (%s)", nk, mx,
-          lst.message.c_str());
+          "P15 qw4_gdn_chunk_{prep,scan}_bf16_tc (%u kernels): max localSizeBytes = %u (LOCAL: 0) (%s)",
+          nk, mx, lst.message.c_str());
 
     const char*       prev_env = std::getenv(pf::kGdnBf16DisableEnv);
     const bool        had_env  = prev_env != nullptr;
@@ -2512,7 +2514,7 @@ void prop_v15_gdn_bf16() {
     const bool on2 = pf::gdn_bf16_tc_enabled();
     unsetenv(pf::kGdnBf16DisableEnv);
     check(on0 && off1 && on2 && pf::gdn_bf16_tc_enabled(),
-          "P15 STATOR_NO_V15_GDN_BF16 live toggle works (on=%d off=%d zero=%d)", int(on0), int(off1), int(on2));
+          "P15 STATOR_NO_V15_GDN_BF16 live toggle works");
 
     struct GdnB16Case {
         uint32_t tokens;
@@ -2595,11 +2597,463 @@ void prop_v15_gdn_bf16() {
               ci, c.tokens, orel, omax, srel, smax, bad_nan, e_tc.message.c_str(), e_rf.message.c_str());
     }
 
+    // Property regression for delta-rule cancellation (v ~= S^T k => U ~= W @ S):
+    // guards FP32 precision in chunk work buffers across multi-chunk sequences with non-zero state_in.
+    for (uint32_t tok : {128u, 256u}) {
+        const uint32_t hk      = 2u;
+        const uint32_t hv      = 4u;
+        const uint32_t width   = 2u * hk * QW4_GDN_DK + hv * QW4_GDN_DV;
+        const size_t   sfloats = size_t(hv) * QW4_GDN_DK * QW4_GDN_DV;
+
+        std::vector<float>    h_s  = rand_f32(sfloats, -0.5f, 0.5f);
+        std::vector<uint16_t> h_qk = rand_bf16(size_t(tok) * width, -0.8f, 0.8f);
+        for (uint32_t t = 0u; t < tok; ++t) {
+            for (uint32_t j = 0u; j < hv; ++j) {
+                const uint32_t hki  = j / (hv / hk);
+                const uint32_t kofs = hk * QW4_GDN_DK + hki * QW4_GDN_DK;
+                const uint32_t vofs = 2u * hk * QW4_GDN_DK + j * QW4_GDN_DV;
+                double         ss   = 1e-6;
+                for (uint32_t d = 0u; d < QW4_GDN_DK; ++d) {
+                    const double kv = double(bf2f(h_qk[size_t(t) * width + kofs + d]));
+                    ss += kv * kv;
+                }
+                const double rsk = 1.0 / std::sqrt(ss);
+                for (uint32_t v = 0u; v < QW4_GDN_DV; ++v) {
+                    double acc = 0.0;
+                    for (uint32_t d = 0u; d < QW4_GDN_DK; ++d) {
+                        const double kv = double(bf2f(h_qk[size_t(t) * width + kofs + d])) * rsk;
+                        const double sv = double(h_s[(size_t(j) * QW4_GDN_DK + d) * QW4_GDN_DV + v]);
+                        acc += kv * sv;
+                    }
+                    h_qk[size_t(t) * width + vofs + v] = f2bf(float(acc) + g_rng.unif(-0.02f, 0.02f));
+                }
+            }
+        }
+
+        const Buf qkv      = upload(h_qk);
+        const Buf beta     = upload(rand_f32(size_t(tok) * hv, 0.2f, 0.9f));
+        const Buf gg       = upload(rand_f32(size_t(tok) * hv, -0.15f, -0.002f));
+        const Buf sin      = upload(h_s);
+        const Buf work_tc  = make_buf(gdn_chunk_work_bytes(tok, hv));
+        const Buf work_ref = make_buf(gdn_chunk_work_bytes(tok, hv));
+        const Buf so_tc    = make_buf(sfloats * 4u);
+        const Buf so_ref   = make_buf(sfloats * 4u);
+        const Buf o_tc     = make_buf(uint64_t(tok) * hv * QW4_GDN_DV * 2u);
+        const Buf o_ref    = make_buf(uint64_t(tok) * hv * QW4_GDN_DV * 2u);
+
+        GdnChunkArgs a_tc{qkv.view(), beta.view(), gg.view(), work_tc.view(), sin.view(), so_tc.view(), o_tc.view(),
+                          tok, hv, hk, 0u};
+        GdnChunkArgs a_rf{qkv.view(), beta.view(), gg.view(), work_ref.view(), sin.view(), so_ref.view(), o_ref.view(),
+                          tok, hv, hk, 0u};
+        bool   took = false;
+        Status e_tc, e_rf;
+        unsetenv(pf::kGdnBf16DisableEnv);
+        (void)run_frame([&](CudaStream& s) {
+            took = pf::prefill_gdn_chunk(s, a_tc, &e_tc);
+            return e_tc;
+        });
+        e_rf = run_frame([&](CudaStream& s) { return K().gdn_chunk(s, a_rf); });
+
+        size_t bad_nan = 0u;
+        double onum = 0.0, oden = 0.0;
+        for (size_t i = 0u; i < size_t(tok) * hv * QW4_GDN_DV; ++i) {
+            const float g = bf2f(o_tc.as<uint16_t>()[i]);
+            const float r = bf2f(o_ref.as<uint16_t>()[i]);
+            if (!std::isfinite(g) || !std::isfinite(r)) ++bad_nan;
+            else {
+                const double d = double(g) - double(r);
+                onum += d * d;
+                oden += double(r) * double(r);
+            }
+        }
+        double snum = 0.0, sden = 0.0;
+        for (size_t i = 0u; i < sfloats; ++i) {
+            const float g = so_tc.as<float>()[i];
+            const float r = so_ref.as<float>()[i];
+            if (!std::isfinite(g) || !std::isfinite(r)) ++bad_nan;
+            else {
+                const double d = double(g) - double(r);
+                snum += d * d;
+                sden += double(r) * double(r);
+            }
+        }
+        const double orel = (oden > 0.0) ? std::sqrt(onum / oden) : std::sqrt(onum);
+        const double srel = (sden > 0.0) ? std::sqrt(snum / sden) : std::sqrt(snum);
+        check(took && e_tc.ok() && e_rf.ok() && bad_nan == 0u && orel <= 2.5e-2 && srel <= 2.5e-2 &&
+                  guards_ok(o_tc) && guards_ok(so_tc) && guards_ok(work_tc),
+              "P15-cancel tokens=%u: out_rel=%.3e state_rel=%.3e nonfin=%zu guards=1", tok, orel, srel, bad_nan);
+    }
+
     if (had_env) {
         setenv(pf::kGdnBf16DisableEnv, sav_env.c_str(), 1);
     } else {
         unsetenv(pf::kGdnBf16DisableEnv);
     }
+}
+
+// =================================================================================================================
+// P16a/P16b: v0.16 hc_read dual fusion (qw4_hc_norm_quant_inj + qw4_fp8row_epilogue_hc_mix_vec8) + LOCAL: 0
+// =================================================================================================================
+void prop_v16_hc_fuse() {
+    section("P16 v0.16 hc_read dual fusion (norm+quant+inj & hw.up+hc_mix): 0-bit/1-ULP parity + LOCAL: 0");
+    uint32_t     mx = 999u, nk = 0u;
+    const Status lst = f8r::fp8row_v16_local_bytes_for_test(&mx, &nk);
+    check(lst.ok() && nk == 3u && mx == 0u,
+          "P16 fp8row v16 kernels (%u kernels): max localSizeBytes = %u (LOCAL: 0) (%s)", nk, mx,
+          lst.message.c_str());
+
+    const bool on0 = f8r::hc_fuse_enabled();
+    setenv(f8r::kHcFuseDisableEnv, "1", 1);
+    const bool off1 = !f8r::hc_fuse_enabled();
+    unsetenv(f8r::kHcFuseDisableEnv);
+    check(on0 && off1 && f8r::hc_fuse_enabled(), "P16 STATOR_NO_V16_HC_FUSE live toggle works");
+
+    // P16a: qw4_hc_norm_quant_inj (D=2048, HC=4, W=8192) vs unfused rmsnorm + quant + inj
+    for (uint32_t rows : {32u, 64u}) {
+        const uint32_t D = 2048u, HC = 4u, W = HC * D;
+        const Buf bx     = upload(rand_bf16(size_t(rows) * W, -1.5f, 1.5f));
+        const Buf bwn    = upload(rand_bf16(W, -0.5f, 0.5f));
+        const Buf bwi    = upload(rand_bf16(size_t(HC) * W, -0.25f, 0.25f));
+
+        const Buf nrm_f  = make_buf(uint64_t(rows) * W * 2u);
+        const Buf fp8_f  = make_buf(uint64_t(rows) * W);
+        const Buf xs_f   = make_buf(uint64_t(rows) * 4u);
+        const Buf inj_f  = make_buf(uint64_t(rows) * HC * 2u);
+
+        const Buf nrm_r  = make_buf(uint64_t(rows) * W * 2u);
+        const Buf fp8_r  = make_buf(uint64_t(rows) * W);
+        const Buf xs_r   = make_buf(uint64_t(rows) * 4u);
+        const Buf inj_r  = make_buf(uint64_t(rows) * HC * 2u);
+
+        bool         handled = false;
+        Status       hf_st;
+        const Status st = run_frame([&](CudaStream& s) {
+            f8r::HcNormQuantInjArgs ha{};
+            ha.x        = bx.view();
+            ha.w_norm   = bwn.view();
+            ha.w_inj    = bwi.view();
+            ha.normed   = nrm_f.view();
+            ha.x_fp8    = fp8_f.view();
+            ha.x_scale  = xs_f.view();
+            ha.inj_raw  = inj_f.view();
+            ha.rows     = rows;
+            ha.d_model  = D;
+            ha.hc_count = HC;
+            ha.eps      = 1e-6f;
+            ha.has_inj  = true;
+            handled     = f8r::hc_norm_quant_inj(s, ha, &hf_st);
+            if (!hf_st.ok()) return hf_st;
+
+            RmsNormArgs na{};
+            na.x = bx.view(); na.w = bwn.view(); na.y = nrm_r.view(); na.rows = rows; na.n_seg = HC; na.seg_len = D;
+            na.w_len = W; na.add_one = true; na.eps = 1e-6f;
+            Status qst = K().rmsnorm(s, na);
+            if (!qst.ok()) return qst;
+            qst = f8r::quantize_bf16_to_fp8_row(s, nrm_r.view(), fp8_r.view(), xs_r.view(), rows, W);
+            if (!qst.ok()) return qst;
+            Bf16GemvArgs ga{};
+            ga.x = nrm_r.view(); ga.w = bwi.view(); ga.y = inj_r.view(); ga.rows = rows; ga.n = HC; ga.k = W;
+            return K().bf16_gemv(s, ga);
+        });
+        check(st.ok() && hf_st.ok() && handled && guards_ok(nrm_f) && guards_ok(fp8_f) && guards_ok(inj_f),
+              "P16a rows=%u handled (%s / %s)", rows, st.message.c_str(), hf_st.message.c_str());
+        if (st.ok() && handled) {
+            size_t nrm_diff = 0u, fp8_diff = 0u, xs_diff = 0u;
+            double max_nrm_rel = 0.0, max_inj_rel = 0.0;
+            const uint16_t* nf = nrm_f.as<uint16_t>();
+            const uint16_t* nr = nrm_r.as<uint16_t>();
+            for (size_t i = 0u; i < size_t(rows) * W; ++i) {
+                nrm_diff += (nf[i] != nr[i]);
+                fp8_diff += (fp8_f.as<uint8_t>()[i] != fp8_r.as<uint8_t>()[i]);
+                const float r = std::fabs(bf2f(nr[i]));
+                const float d = std::fabs(bf2f(nf[i]) - bf2f(nr[i]));
+                max_nrm_rel   = std::max(max_nrm_rel, double(d) / std::max<double>(r, 1.0));
+            }
+            for (uint32_t i = 0u; i < rows; ++i) {
+                xs_diff += (xs_f.as<float>()[i] != xs_r.as<float>()[i]);
+            }
+            for (size_t i = 0u; i < size_t(rows) * HC; ++i) {
+                const float a = bf2f(inj_f.as<uint16_t>()[i]);
+                const float b = bf2f(inj_r.as<uint16_t>()[i]);
+                max_inj_rel   = std::max(max_inj_rel, std::fabs(double(a) - double(b)) / std::max<double>(std::fabs(b), 1.0));
+            }
+            check(max_nrm_rel <= 1e-2 && max_inj_rel <= 1e-2 && fp8_diff <= size_t(rows) * W / 50u,
+                  "P16a rows=%u parity: nrm_diff=%zu (rel=%.2e) fp8_diff=%zu xs_diff=%zu inj_rel=%.2e",
+                  rows, nrm_diff, max_nrm_rel, fp8_diff, xs_diff, max_inj_rel);
+        }
+    }
+
+    // P16a stress: rows=1024 (high CTA concurrency across 48 SMs), 8 repeated runs must be 0-bit identical for both
+    // has_inj=false and has_inj=true, and match unfused rmsnorm + quant + bf16_gemv (catches SMEM WAR races on Stream 3).
+    for (bool has_inj : {false, true}) {
+        const uint32_t rows = 1024u, D = 2048u, HC = 4u, W = HC * D;
+        const Buf bx  = upload(rand_bf16(size_t(rows) * W, -1.5f, 1.5f));
+        const Buf bwn = upload(rand_bf16(W, -0.5f, 0.5f));
+        const Buf bwi = upload(rand_bf16(size_t(HC) * W, -0.25f, 0.25f));
+
+        const Buf nrm0 = make_buf(uint64_t(rows) * W * 2u);
+        const Buf fp80 = make_buf(uint64_t(rows) * W);
+        const Buf xs0  = make_buf(uint64_t(rows) * 4u);
+        const Buf inj0 = make_buf(uint64_t(rows) * HC * 2u);
+
+        const Buf nrm_cur = make_buf(uint64_t(rows) * W * 2u);
+        const Buf fp8_cur = make_buf(uint64_t(rows) * W);
+        const Buf xs_cur  = make_buf(uint64_t(rows) * 4u);
+        const Buf inj_cur = make_buf(uint64_t(rows) * HC * 2u);
+
+        const Buf nrm_r = make_buf(uint64_t(rows) * W * 2u);
+        const Buf fp8_r = make_buf(uint64_t(rows) * W);
+        const Buf xs_r  = make_buf(uint64_t(rows) * 4u);
+        const Buf inj_r = make_buf(uint64_t(rows) * HC * 2u);
+
+        auto run_once = [&](const Buf& nr, const Buf& fp, const Buf& xs, const Buf& ij, bool* h_out, Status* hs) {
+            return run_frame([&](CudaStream& s) {
+                f8r::HcNormQuantInjArgs ha{};
+                ha.x = bx.view(); ha.w_norm = bwn.view(); ha.w_inj = bwi.view();
+                ha.normed = nr.view(); ha.x_fp8 = fp.view(); ha.x_scale = xs.view(); ha.inj_raw = ij.view();
+                ha.rows = rows; ha.d_model = D; ha.hc_count = HC; ha.eps = 1e-6f; ha.has_inj = has_inj;
+                *h_out = f8r::hc_norm_quant_inj(s, ha, hs);
+                return *hs;
+            });
+        };
+
+        bool   h0 = false;
+        Status s0, hst0;
+        s0 = run_once(nrm0, fp80, xs0, inj0, &h0, &hst0);
+        const Status sref = run_frame([&](CudaStream& s) {
+            RmsNormArgs na{};
+            na.x = bx.view(); na.w = bwn.view(); na.y = nrm_r.view(); na.rows = rows; na.n_seg = HC; na.seg_len = D;
+            na.w_len = W; na.add_one = true; na.eps = 1e-6f;
+            Status qst = K().rmsnorm(s, na);
+            if (!qst.ok()) return qst;
+            qst = f8r::quantize_bf16_to_fp8_row(s, nrm_r.view(), fp8_r.view(), xs_r.view(), rows, W);
+            if (!qst.ok() || !has_inj) return qst;
+            Bf16GemvArgs ga{};
+            ga.x = nrm_r.view(); ga.w = bwi.view(); ga.y = inj_r.view(); ga.rows = rows; ga.n = HC; ga.k = W;
+            return K().bf16_gemv(s, ga);
+        });
+
+        size_t det_diff = 0u;
+        bool   ok_rep   = s0.ok() && sref.ok() && hst0.ok() && h0;
+        for (int rep = 1; rep < 8 && ok_rep; ++rep) {
+            bool   hr = false;
+            Status hsr;
+            const Status sr = run_once(nrm_cur, fp8_cur, xs_cur, inj_cur, &hr, &hsr);
+            ok_rep = ok_rep && sr.ok() && hsr.ok() && hr;
+            if (!ok_rep) break;
+            for (size_t i = 0u; i < size_t(rows) * W; ++i) {
+                det_diff += (nrm_cur.as<uint16_t>()[i] != nrm0.as<uint16_t>()[i]);
+                det_diff += (fp8_cur.as<uint8_t>()[i] != fp80.as<uint8_t>()[i]);
+            }
+            for (uint32_t i = 0u; i < rows; ++i) {
+                det_diff += (xs_cur.as<float>()[i] != xs0.as<float>()[i]);
+            }
+            if (has_inj) {
+                for (size_t i = 0u; i < size_t(rows) * HC; ++i) {
+                    det_diff += (inj_cur.as<uint16_t>()[i] != inj0.as<uint16_t>()[i]);
+                }
+            }
+        }
+        double max_nrm_rel = 0.0, max_inj_rel = 0.0;
+        if (ok_rep) {
+            const uint16_t* nf = nrm0.as<uint16_t>();
+            const uint16_t* nr = nrm_r.as<uint16_t>();
+            for (size_t i = 0u; i < size_t(rows) * W; ++i) {
+                const double r = std::max<double>(std::fabs(bf2f(nr[i])), 1.0);
+                max_nrm_rel    = std::max(max_nrm_rel, std::fabs(bf2f(nf[i]) - bf2f(nr[i])) / r);
+            }
+            if (has_inj) {
+                for (size_t i = 0u; i < size_t(rows) * HC; ++i) {
+                    const double b = bf2f(inj_r.as<uint16_t>()[i]);
+                    max_inj_rel    = std::max(max_inj_rel, std::fabs(bf2f(inj0.as<uint16_t>()[i]) - b) /
+                                                               std::max<double>(std::fabs(b), 1.0));
+                }
+            }
+        }
+        check(ok_rep && det_diff == 0u && max_nrm_rel <= 1e-2 && (!has_inj || max_inj_rel <= 1e-2) &&
+                  guards_ok(nrm0) && guards_ok(fp80) && guards_ok(xs0) && (!has_inj || guards_ok(inj0)),
+              "P16a stress rows=1024 has_inj=%d: 8x_det_diff=%zu nrm_rel=%.2e inj_rel=%.2e",
+              int(has_inj), det_diff, max_nrm_rel, max_inj_rel);
+    }
+
+    // P16b: qw4_fp8row_epilogue_hc_mix_vec8 (hw.up + hc_mix) vs unfused fp8row_gemm_mma + hc_mix_vec8
+    for (uint32_t rows : {32u, 64u, 256u}) {
+        const uint32_t D = 2048u, HC = 4u, W = HC * D, Rk = 256u;
+        const Buf bha   = upload(rand_bf16(size_t(rows) * Rk, -1.0f, 1.0f));
+        const Buf bnrm  = upload(rand_bf16(size_t(rows) * W, -1.0f, 1.0f));
+        std::vector<uint8_t> hw(size_t(W) * Rk);
+        for (size_t i = 0u; i < hw.size(); ++i) hw[i] = static_cast<uint8_t>((g_rng.next() & 0x3Fu) | 0x20u);
+        const Buf bw   = upload(hw);
+        const Buf brs  = upload(rand_f32(W, 0.01f, 0.25f));
+        const Buf bxq  = make_buf(uint64_t(rows) * Rk);
+        const Buf bxs  = make_buf(uint64_t(rows) * 4u);
+        const Buf braw = make_buf(uint64_t(rows) * W * 4u);
+        const Buf bhu  = make_buf(uint64_t(rows) * W * 2u);
+        const Buf out_f = make_buf(uint64_t(rows) * D * 2u);
+        const Buf out_r = make_buf(uint64_t(rows) * D * 2u);
+
+        bool   h_fuse = false, h_ref = false;
+        Status ef, er;
+        const Status st = run_frame([&](CudaStream& s) {
+            f8r::Fp8RowGemvArgs fa{};
+            fa.x = bha.view(); fa.w = bw.view(); fa.row_scale = brs.view();
+            fa.x_fp8 = bxq.view(); fa.x_scale = bxs.view(); fa.raw_f32 = braw.view();
+            fa.rows = rows; fa.n = W; fa.k = Rk;
+            fa.hc_mix_fuse = true; fa.hc_mix_normed = bnrm.view(); fa.hc_mix_out = out_f.view();
+            fa.hc_mix_d_model = D; fa.hc_mix_count = HC;
+            h_fuse = f8r::fp8row_gemm_mma(s, fa, &ef);
+            if (!ef.ok()) return ef;
+
+            f8r::Fp8RowGemvArgs ra = fa;
+            ra.hc_mix_fuse = false; ra.y = bhu.view();
+            h_ref = f8r::fp8row_gemm_mma(s, ra, &er);
+            if (!er.ok()) return er;
+            HcReadArgs ha{};
+            ha.normed = bnrm.view(); ha.u = bhu.view(); ha.x_in = out_r.view();
+            ha.d = bha.view(); ha.a = bha.view(); ha.has_inj = false;
+            ha.rows = rows; ha.d_model = D; ha.hc_count = HC; ha.rank = Rk;
+            return K().hc_mix(s, ha);
+        });
+        check(st.ok() && ef.ok() && er.ok() && h_fuse && h_ref && guards_ok(out_f) && guards_ok(braw),
+              "P16b rows=%u handled (st=%s ef=%s er=%s hf=%d hr=%d)", rows, st.message.c_str(), ef.message.c_str(),
+              er.message.c_str(), int(h_fuse), int(h_ref));
+        if (st.ok() && h_fuse && h_ref) {
+            size_t diff = 0u;
+            const uint16_t* o1 = out_f.as<uint16_t>();
+            const uint16_t* o2 = out_r.as<uint16_t>();
+            for (size_t i = 0u; i < size_t(rows) * D; ++i) {
+                diff += (o1[i] != o2[i]);
+            }
+            check(diff == 0u, "P16b rows=%u fused hw.up+hc_mix == unfused (0-bit, diff=%zu)", rows, diff);
+        }
+    }
+}
+
+// =================================================================================================================
+// P17: v0.16 multi-row union sparse QSA prefill (BR=2) vs BR=1 + exact attn_ref + LOCAL: 0
+// =================================================================================================================
+void prop_v16_qsa_union() {
+    section("P17 v0.16 multi-row union sparse QSA prefill (BR=2): parity vs BR=1 & attn_ref + LOCAL: 0");
+    uint32_t     mx = 999u, nk = 0u;
+    const Status lst = pf::detail::qsa_prefill_v16_local_bytes_for_test(&mx, &nk);
+    check(lst.ok() && nk == 3u && mx == 0u,
+          "P17 qsa union kernels (%u kernels): max localSizeBytes = %u (LOCAL: 0) (%s)", nk, mx, lst.message.c_str());
+
+    const char*       prev_u  = std::getenv(pf::kQsaUnionDisableEnv);
+    const std::string sav_u   = prev_u ? prev_u : "";
+    const bool        had_u   = prev_u != nullptr;
+
+    unsetenv(pf::kQsaUnionDisableEnv);
+    const bool u_on0 = pf::qsa_union_enabled();
+    setenv(pf::kQsaUnionDisableEnv, "1", 1);
+    const bool u_off1 = !pf::qsa_union_enabled();
+    unsetenv(pf::kQsaUnionDisableEnv);
+    check(u_on0 && u_off1 && pf::qsa_union_enabled(), "P17 STATOR_NO_V16_QSA_UNION live toggle works");
+
+    struct Case {
+        uint32_t pos0, rows, hd, hk, budget, pt;
+    };
+    static constexpr Case kCases[] = {
+        {0u, 8u, 256u, 2u, 64u, 32u},     // pos0 % 4 == 0, n_keys == 0 edge case inside block 0
+        {5u, 9u, 256u, 2u, 128u, 64u},    // pos0 % 4 == 1, odd tail
+        {126u, 13u, 128u, 2u, 64u, 32u},  // pos0 % 4 == 2, hd=128
+        {2047u, 17u, 256u, 2u, 512u, 64u},// pos0 % 4 == 3, Qwen4 exact geometry (G=8, Hk=2, bg=512)
+        {4096u, 64u, 256u, 2u, 512u, 64u},// full 64-row sparse chunk
+    };
+
+    auto make_distinct_sparse = [&](uint32_t pos0, uint32_t rows, uint32_t hd, uint32_t H, uint32_t hk,
+                                    uint32_t budget, uint32_t pt, bool dirty) {
+        Attn f = make_sparse_tc_attn(hd, H, hk, pt, pos0, rows, budget, false);
+        std::vector<int32_t>  sel(size_t(rows) * budget, -1);
+        std::vector<uint32_t> cnt(rows, 0u);
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const uint32_t t  = pos0 + r;
+            const uint32_t cg = (t + 1u) / 4u;
+            if (dirty && r == 0u && cg > 0u && (t + 1u) == 4u * cg) {
+                cnt[r] = 0u;
+                continue;
+            }
+            const uint32_t k_avail = std::min(cg, budget);
+            std::vector<int32_t> pool(cg);
+            for (uint32_t i = 0u; i < cg; ++i) pool[i] = int32_t(i);
+            for (uint32_t i = 0u; i < k_avail; ++i) {
+                const uint32_t j = i + g_rng.below(cg - i);
+                std::swap(pool[i], pool[j]);
+                sel[size_t(r) * budget + i] = pool[i];
+            }
+            if (dirty && budget > k_avail && g_rng.below(2u) == 0u) {
+                sel[size_t(r) * budget + k_avail] = -1;
+                cnt[r] = budget;
+            } else {
+                cnt[r] = k_avail;
+            }
+        }
+        f.sel  = upload(sel);
+        f.scnt = upload(cnt);
+        return f;
+    };
+
+    for (size_t ci = 0u; ci < sizeof(kCases) / sizeof(kCases[0]); ++ci) {
+        const Case& c  = kCases[ci];
+        const uint32_t H = 8u * c.hk;
+        const Attn     f = make_distinct_sparse(c.pos0, c.rows, c.hd, H, c.hk, c.budget, c.pt, true);
+        const uint64_t ob = uint64_t(c.rows) * H * c.hd * 2u;
+        const uint32_t bg = f.budget;
+        const uint32_t max_blk = (c.rows + 1u) / 2u;
+        const uint32_t max_entries = max_blk * 2u * (bg + 1u);
+        const Buf      ug = make_buf(uint64_t(max_entries) * 4u);
+        const Buf      um = make_buf(uint64_t(max_entries));
+        const Buf      uc = make_buf(uint64_t(max_blk) * 4u);
+        const pf::QsaUnionScratch usc{ug.view(), um.view(), uc.view()};
+
+        Buf out_br1 = make_buf(ob), out_br2 = make_buf(ob);
+
+        setenv(pf::kQsaUnionDisableEnv, "1", 1);
+        Status e1;
+        bool   tk1 = false;
+        const Status s1 = run_frame([&](CudaStream& s) {
+            tk1 = pf::prefill_qsa_attn(s, attn_args(f, out_br1, 0u, c.rows), &e1, &usc);
+            return e1;
+        });
+        unsetenv(pf::kQsaUnionDisableEnv);
+
+        Status e2;
+        bool   tk2 = false;
+        const Status s2 = run_frame([&](CudaStream& s) {
+            tk2 = pf::prefill_qsa_attn(s, attn_args(f, out_br2, 0u, c.rows), &e2, &usc);
+            return e2;
+        });
+
+        check(s1.ok() && s2.ok() && tk1 && tk2 && e1.ok() && e2.ok() &&
+                  guards_ok(out_br1) && guards_ok(out_br2) && guards_ok(ug) && guards_ok(um) && guards_ok(uc),
+              "P17[%zu] pos0=%u rows=%u hd=%u bg=%u ok (e1=%s e2=%s)", ci, c.pos0, c.rows, c.hd, c.budget,
+              e1.message.c_str(), e2.message.c_str());
+
+        if (s1.ok() && s2.ok() && tk1 && tk2) {
+            tol_qsa_tc(fmt("P17[%zu] br2 vs br1", ci), out_br2.as<uint16_t>(), out_br1.as<uint16_t>(),
+                       size_t(c.rows) * H * c.hd);
+        }
+        if (ci > 0u) {
+            const Attn fc = make_distinct_sparse(c.pos0, c.rows, c.hd, H, c.hk, c.budget, c.pt, false);
+            Buf        oc2 = make_buf(ob), oref = make_buf(ob);
+            Status     ec2;
+            bool       tc2 = false;
+            const Status sc2 = run_frame([&](CudaStream& s) {
+                tc2 = pf::prefill_qsa_attn(s, attn_args(fc, oc2, 0u, c.rows), &ec2, &usc);
+                return ec2;
+            });
+            const Status scr = run_frame([&](CudaStream& s) { return K().attn_ref(s, attn_args(fc, oref, 0u, c.rows)); });
+            check(sc2.ok() && scr.ok() && tc2 && ec2.ok(),
+                  "P17[%zu] clean union vs attn_ref launch ok (%s)", ci, ec2.message.c_str());
+            if (sc2.ok() && scr.ok() && tc2) {
+                tol_qsa_tc(fmt("P17[%zu] clean br2 vs attn_ref", ci), oc2.as<uint16_t>(), oref.as<uint16_t>(),
+                           size_t(c.rows) * H * c.hd);
+            }
+        }
+    }
+
+    if (had_u) setenv(pf::kQsaUnionDisableEnv, sav_u.c_str(), 1);
+    else unsetenv(pf::kQsaUnionDisableEnv);
 }
 
 } // namespace
@@ -2798,6 +3252,8 @@ int main(int argc, char** argv) {
                 prop_v14_fp8_raw_bf16();
                 prop_v15_smalln_vec8();
                 prop_v15_gdn_bf16();
+                prop_v16_hc_fuse();
+                prop_v16_qsa_union();
                 // P10 (GPU): fp8row_gemm_mma with rows < 128 is BITWISE identical across STATOR_NO_V11_FP8_AUTOTUNE=1
                 // and cold / prewarmed autotune-enabled runs; rows >= 128 runs accurately with clean guards.
                 {

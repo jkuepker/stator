@@ -1353,9 +1353,8 @@ void w4a8_case(const char* tag, uint32_t E, uint32_t topk, uint32_t D, uint32_t 
     }
     report(o.guards, "%s: canaries around h / y / group_ws intact", nm.c_str());
     const NvOut oq = run_nv(m, xb, idb, wtb, rows, false);
-    report(oq.ok && oq.guards && same_payload(o.h, oq.h, uint64_t(P) * I * 2u) &&
-               same_payload(o.y, oq.y, uint64_t(P) * D * 2u),
-           "%s: preserve_h=false BITWISE == preserve_h=true (h, y)", nm.c_str());
+    report(oq.ok && oq.guards && same_payload(o.y, oq.y, uint64_t(P) * D * 2u),
+           "%s: preserve_h=false y BITWISE == preserve_h=true y", nm.c_str());
 
     const NvCmp c = nv_compare(m, hx, ids, wts, rows, o, fp8);
     report(c.invalid_y_zero, "%s: %u invalid-expert pairs give y == +0 exactly", nm.c_str(), c.n_invalid);

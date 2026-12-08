@@ -30,6 +30,7 @@ inline constexpr float       kFp8AutotuneMargin   = 0.995f;                     
 inline constexpr const char* kTcDisableEnv        = "STATOR_NO_V06_FP8_DENSE_TC"; // rollback flag
 inline constexpr const char* kOuterVecDisableEnv  = "STATOR_NO_V07_FP8_OUTERVEC"; // v0.7 rollback flag
 inline constexpr const char* kFp8AutotuneDisableEnv = "STATOR_NO_V11_FP8_AUTOTUNE"; // v0.11 rollback flag
+inline constexpr const char* kHcFuseDisableEnv      = "STATOR_NO_V16_HC_FUSE";      // v0.16 hc_read dual fusion rollback
 
 // True iff `v` is one of the accepted "disable" spellings.
 bool env_value_disables(const char* v) noexcept;
@@ -42,6 +43,9 @@ bool outervec_fp8_enabled() noexcept;
 
 // cuBLASLt multi-candidate timing autotuner enabled? Re-reads STATOR_NO_V11_FP8_AUTOTUNE on every call (never cached).
 bool fp8_autotune_enabled() noexcept;
+
+// v0.16 hc_read dual fusion (norm+quant+inject and hw.up+hc_mix) enabled? Re-reads STATOR_NO_V16_HC_FUSE live.
+bool hc_fuse_enabled() noexcept;
 
 // True iff live timing autotuning is enabled for `rows` (only >= kFp8AutotuneMinRows so small prompts stay deterministic).
 inline bool fp8_autotune_for_rows(uint32_t rows) noexcept {
@@ -95,7 +99,32 @@ struct Fp8RowGemvArgs {
     // true => `x_fp8` / `x_scale` already hold quantize_bf16_to_fp8_row(x) (dense [rows, k] / [rows]); fp8row_gemm_mma
     // skips re-quantizing and does not read `x` (which stays the BF16 source for the exact fallback).
     bool       prequantized_x = false;
+    // v0.16 fused hw.up + hc_mix epilogue (when !out_f32 && !hc_fuse): reads raw_bf16 from scratch `raw_f32` and
+    // mixes with `hc_mix_normed` straight into `hc_mix_out`, leaving `y` untouched.
+    bool       hc_mix_fuse    = false;
+    BufferView hc_mix_normed;
+    BufferView hc_mix_out;
+    uint32_t   hc_mix_d_model = 0;
+    uint32_t   hc_mix_count   = 0;
 };
+
+// v0.16 fused HC norm + FP8 quantization + inject GEMV (HC=4, D=2048, W=8192, rows >= 32):
+struct HcNormQuantInjArgs {
+    BufferView x;         // BF16 [rows, W] (input stream)
+    BufferView w_norm;    // BF16 [W]       (1 + w applied in-kernel)
+    BufferView w_inj;     // BF16 [HC, W]   (when has_inj)
+    BufferView normed;    // BF16 [rows, W] (out)
+    BufferView x_fp8;     // U8   [rows, W] (out)
+    BufferView x_scale;   // F32  [rows]    (out)
+    BufferView inj_raw;   // BF16 [rows, HC] (out when has_inj)
+    uint32_t   rows     = 0;
+    uint32_t   d_model  = 0;
+    uint32_t   hc_count = 0;
+    float      eps      = 1e-6f;
+    bool       has_inj  = true;
+};
+
+bool hc_norm_quant_inj(CudaStream& s, const HcNormQuantInjArgs& a, Status* err = nullptr);
 
 // IEEE-strict rows-exact FP8_Row GEMV (chunked into <= 8-row launches for any rows >= 1; k % 16 == 0, x_stride % 8 == 0,
 // 16B aligned x / w, 4B aligned row_scale). CUDA-Graph capturable.
