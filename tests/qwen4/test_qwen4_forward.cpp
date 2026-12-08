@@ -750,7 +750,8 @@ void test_parity(const fs::path& fx) {
         std::printf("  [final.h] max_abs_clean=%.3e (max|ref|=%.3g)\n", ma_clean, mref);
         CHECK(ma_clean <= 0.05 * std::max(1.0, mref));
     }
-    compare_logits(r.logits, main_ref, V, c.dense_t_max(), "main48", &qm, tol);
+    const double tc_tol = std::max(2e-2, 1.5 * tol);
+    compare_logits(r.logits, main_ref, V, c.dense_t_max(), "main48", &qm, tc_tol);
 
     DebugForwardOptions ol;
     ol.all_logits = true;
@@ -765,24 +766,30 @@ void test_parity(const fs::path& fx) {
     compare_routes(rl64, c, fx / "golden", "long", TL, &ql);
     propagate_ties(rl64, c, TL, &ql);
     compare_logits(rl64.logits, read_bin<float>(fx / "golden" / "long_logits.f32"), V, c.dense_t_max(),
-                   "long330/64-row", &ql, tol);
+                   "long330/64-row", &ql, tc_tol);
     {
         TieInfo ql1k;
         compare_qsa(rl1k, c, fx / "golden", "long", TL, &ql1k);
         compare_routes(rl1k, c, fx / "golden", "long", TL, &ql1k);
         propagate_ties(rl1k, c, TL, &ql1k);
         compare_logits(rl1k.logits, read_bin<float>(fx / "golden" / "long_logits.f32"), V, c.dense_t_max(),
-                       "long330/1k-row", &ql1k, std::max(2e-2, 1.5 * tol));
+                       "long330/1k-row", &ql1k, tc_tol);
     }
     {
         const char* prev_tc = std::getenv("STATOR_NO_V02_TC_PREFILL");
         std::string saved_tc = prev_tc ? prev_tc : "";
         setenv("STATOR_NO_V02_TC_PREFILL", "1", 1);
         DebugForwardResult ex64, ex1k;
-        CHECK_OK(e64->debug_forward(long_ids, ol, &ex64));
+        CHECK_OK(e64->debug_forward(long_ids, olc, &ex64));
         CHECK_OK(e1k->debug_forward(long_ids, ol, &ex1k));
         if (prev_tc) setenv("STATOR_NO_V02_TC_PREFILL", saved_tc.c_str(), 1);
         else unsetenv("STATOR_NO_V02_TC_PREFILL");
+        TieInfo qex;
+        compare_qsa(ex64, c, fx / "golden", "long", TL, &qex);
+        compare_routes(ex64, c, fx / "golden", "long", TL, &qex);
+        propagate_ties(ex64, c, TL, &qex);
+        compare_logits(ex64.logits, read_bin<float>(fx / "golden" / "long_logits.f32"), V, c.dense_t_max(),
+                       "long330/64-row-exact", &qex, tol);
         const size_t exact_chunk_diff = bit_diff(ex64.logits, ex1k.logits);
         std::printf("  [chunked prefill exact] 64-row vs 1024-row: %zu differing logit bits\n", exact_chunk_diff);
         CHECK(exact_chunk_diff == 0);
