@@ -26,8 +26,8 @@
 //       - qw4_fp8row_epilogue_vec8 vs STATOR_NO_V12_FP8_EPI_VEC=1 (0-bit ==, incl. hc_fuse + fallback alignment)
 //       - qw4_moe_combine_vec8 vs STATOR_NO_V12_MOE_COMBINE_VEC=1 (0-bit ==, rows >= 8 & < 8, hf_bitwise & hc_fuse)
 //       - qw4_hc_mix_vec8 vs STATOR_NO_V12_NORM_HC_VEC=1 (0-bit ==, incl. non-pow2 hc_count & fallback)
-//       - qw4_rmsnorm_vec2048_fast<1,2,4> vs STATOR_NO_V12_NORM_HC_VEC=1 (rows >= 32 max_abs <= 1e-4 & 0 nonfinite,
-//         rows <= 16 0-bit == rollback, unaligned fallback 0-bit == rollback)
+//       - qw4_rmsnorm_vec2048<1,2,4,true> (__ldcs/__stcs streaming for rows >= 32) vs STATOR_NO_V12_NORM_HC_VEC=1
+//         (0-bit == rollback across all rows < 32 and >= 32, unaligned fallback, 0 nonfinite)
 //
 // Seed: SplitMix64 (raw bits only, reproducible across standard libraries); `--seed <u64>` / `--seed=<u64>` or
 // STATOR_PROP_SEED. Exit code: 0 = pass, 1 = failure, 77 = no CUDA device, 2 = usage.
@@ -1696,22 +1696,22 @@ void prop_v12_mem_vec() {
         }
     }
 
-    // 4. qw4_rmsnorm_vec2048_fast<1, 2, 4> vs STATOR_NO_V12_NORM_HC_VEC=1.
-    //    rows < 32: 0-bit == rollback. rows >= 32: 0 nonfinite, max_abs <= 1e-4 vs rollback (unaligned: 0-bit ==).
+    // 4. qw4_rmsnorm_vec2048<1, 2, 4, true> (streaming __ldcs/__stcs at rows >= 32) vs STATOR_NO_V12_NORM_HC_VEC=1.
+    //    Must remain 100% 0-bit identical to rollback & scalar across all row counts and alignments.
     {
-        section("P11d qw4_rmsnorm_vec2048_fast vs STATOR_NO_V12_NORM_HC_VEC=1");
+        section("P11d qw4_rmsnorm_vec2048 streaming == STATOR_NO_V12_NORM_HC_VEC=1 (0-bit)");
         struct NormCase {
             uint32_t rows, n_seg, seg_len, x_off;
             bool     add_one, per_seg_w;
         };
         const NormCase cases[] = {
-            {1u, 4u, 2048u, 0u, true, false},     // rows < 32 -> 0-bit ==
-            {16u, 2u, 4096u, 0u, false, true},    // rows == 16 -> 0-bit == (matches test_v11_rmsnorm_vec)
-            {31u, 1u, 8192u, 0u, true, false},    // rows == 31 -> 0-bit ==
-            {32u, 4u, 2048u, 0u, true, false},    // kChunks = 1 fast
-            {64u, 2u, 4096u, 0u, false, true},    // kChunks = 2 fast
-            {48u, 1u, 8192u, 0u, true, false},    // kChunks = 4 fast
-            {33u, 1u, 2048u, 2u, true, false},    // unaligned rows >= 32 -> scalar fallback 0-bit ==
+            {1u, 4u, 2048u, 0u, true, false},     // rows < 32
+            {16u, 2u, 4096u, 0u, false, true},    // rows == 16
+            {31u, 1u, 8192u, 0u, true, false},    // rows == 31
+            {32u, 4u, 2048u, 0u, true, false},    // kChunks = 1 streaming
+            {64u, 2u, 4096u, 0u, false, true},    // kChunks = 2 streaming
+            {48u, 1u, 8192u, 0u, true, false},    // kChunks = 4 streaming
+            {33u, 1u, 2048u, 2u, true, false},    // unaligned rows >= 32 -> scalar fallback
         };
         for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
             const NormCase& c      = cases[ci];
@@ -1764,37 +1764,21 @@ void prop_v12_mem_vec() {
 
             const Status st_fast = run_norm(yf, nullptr);
             const Status st_ref  = run_norm(yr, "1");
-            const bool   expect_bitwise = (c.rows < 32u) || (c.x_off != 0u);
-            if (expect_bitwise) {
-                check(st_fast.ok() && st_ref.ok() && same(yf, yr, y_bytes) && guards_ok(yf) && guards_ok(yr),
-                      "P11d[%zu] rows=%u n_seg=%u L=%u x_off=%u: 0-bit == rollback, canaries intact", ci, c.rows,
-                      c.n_seg, c.seg_len, c.x_off);
-            } else {
-                double max_ref = 0.0, max_err = 0.0, num = 0.0, den = 0.0;
-                size_t nonfin  = 0;
-                for (uint32_t r = 0; r < c.rows; ++r) {
-                    for (uint32_t s = 0; s < c.n_seg; ++s) {
-                        const size_t base = size_t(r) * yrs + size_t(s) * yss;
-                        for (uint32_t e = 0; e < c.seg_len; ++e) {
-                            const double g  = bf2f(yf.as<uint16_t>()[base + e]);
-                            const double rf = bf2f(yr.as<uint16_t>()[base + e]);
-                            if (!std::isfinite(g) || !std::isfinite(rf)) {
-                                ++nonfin;
-                            }
-                            max_ref = std::max(max_ref, std::fabs(rf));
-                            max_err = std::max(max_err, std::fabs(g - rf));
-                            num += (g - rf) * (g - rf);
-                            den += rf * rf;
+            size_t       nonfin  = 0;
+            for (uint32_t r = 0; r < c.rows; ++r) {
+                for (uint32_t s = 0; s < c.n_seg; ++s) {
+                    const size_t base = size_t(r) * yrs + size_t(s) * yss;
+                    for (uint32_t e = 0; e < c.seg_len; ++e) {
+                        if (!std::isfinite(bf2f(yf.as<uint16_t>()[base + e]))) {
+                            ++nonfin;
                         }
                     }
                 }
-                const double rel = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
-                const double lim = 1e-2 * std::max(1.0, max_ref);
-                check(st_fast.ok() && st_ref.ok() && nonfin == 0 && rel <= 1e-4 && max_err <= lim &&
-                          guards_ok(yf) && guards_ok(yr),
-                      "P11d[%zu] rows=%u n_seg=%u L=%u: rel_l2=%.3e (<= 1e-4) max_abs=%.3e (lim %.3e) nonfinite=%zu, canaries intact",
-                      ci, c.rows, c.n_seg, c.seg_len, rel, max_err, lim, nonfin);
             }
+            check(st_fast.ok() && st_ref.ok() && nonfin == 0 && same(yf, yr, y_bytes) && guards_ok(yf) &&
+                      guards_ok(yr),
+                  "P11d[%zu] rows=%u n_seg=%u L=%u x_off=%u: 0-bit == rollback, nonfinite=%zu, canaries intact", ci,
+                  c.rows, c.n_seg, c.seg_len, c.x_off, nonfin);
         }
     }
 }

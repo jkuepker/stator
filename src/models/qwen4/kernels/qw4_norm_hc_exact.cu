@@ -52,6 +52,20 @@ __device__ __forceinline__ uint4 qw4_pack8(const uint16_t* b) {
                       uint32_t(b[6]) | (uint32_t(b[7]) << 16));
 }
 
+__device__ __forceinline__ uint4 qw4_norm_pack8(uint4 xv4, uint4 wv4, float rs, uint32_t add_one) {
+    float xf[8];
+    float wf[8];
+    qw4_unpack8(xv4, xf);
+    qw4_unpack8(wv4, wf);
+    uint16_t ob[8];
+#pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        const float g = (add_one != 0u) ? __fadd_rn(1.0f, wf[e]) : wf[e];
+        ob[e]         = qw4_f2bf(__fmul_rn(__fmul_rn(xf[e], rs), g));
+    }
+    return qw4_pack8(ob);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_rmsnorm. Grid (n_seg, rows) x 256.
 // Single-read register-cached paths for L <= 256 and L <= 4096 preserve exact c = tid, tid + 256, ... fmaf order
@@ -136,7 +150,9 @@ __global__ void qw4_rmsnorm(const uint16_t* x, const uint16_t* w, uint16_t* y, Q
 // across the ITERATIONS of one thread, not across lanes. v0.11 stages all kChunks chunks first (every global load in
 // flight before ONE barrier, instead of 2 * kChunks - 1 barriers); the per-thread fmaf order is unchanged.
 // ---------------------------------------------------------------------------------------------------------------
-template <uint32_t kChunks>
+// v0.12: kStream=true (rows >= 32 && !STATOR_NO_V12_NORM_HC_VEC) uses streaming __ldcs/__stcs so large prefill
+// activations do not thrash L2 while keeping the exact smem_x stride-256 reduction (100% 0-bit identical to scalar).
+template <uint32_t kChunks, bool kStream>
 __global__ void qw4_rmsnorm_vec2048(const uint16_t* x, const uint16_t* w, uint16_t* y, Qw4RmsNormParams p) {
     __shared__ float red[8];
     __shared__ uint4 smem_x[kChunks * 256u];
@@ -153,7 +169,11 @@ __global__ void qw4_rmsnorm_vec2048(const uint16_t* x, const uint16_t* w, uint16
     uint4 xv4[kChunks];
 #pragma unroll
     for (uint32_t ch = 0u; ch < kChunks; ++ch) {
-        xv4[ch] = xin4[ch * 256u + tid];
+        if constexpr (kStream) {
+            xv4[ch] = __ldcs(xin4 + ch * 256u + tid);
+        } else {
+            xv4[ch] = xin4[ch * 256u + tid];
+        }
     }
 #pragma unroll
     for (uint32_t ch = 0u; ch < kChunks; ++ch) {
@@ -174,68 +194,15 @@ __global__ void qw4_rmsnorm_vec2048(const uint16_t* x, const uint16_t* w, uint16
     const uint32_t wsegs = qw4_maxu(p.w_len / L, 1u);
     const uint4*   wseg4 = reinterpret_cast<const uint4*>(w + uint64_t(j % wsegs) * L);
 
-__device__ __forceinline__ uint4 qw4_norm_pack8(uint4 xv4, uint4 wv4, float rs, uint32_t add_one) {
-    float xf[8];
-    float wf[8];
-    qw4_unpack8(xv4, xf);
-    qw4_unpack8(wv4, wf);
-    uint16_t ob[8];
-#pragma unroll
-    for (uint32_t e = 0u; e < 8u; ++e) {
-        const float g = (add_one != 0u) ? __fadd_rn(1.0f, wf[e]) : wf[e];
-        ob[e]         = qw4_f2bf(__fmul_rn(__fmul_rn(xf[e], rs), g));
-    }
-    return qw4_pack8(ob);
-}
-
 #pragma unroll
     for (uint32_t ch = 0u; ch < kChunks; ++ch) {
-        const uint4 wv4       = __ldg(wseg4 + ch * 256u + tid);
-        yot4[ch * 256u + tid] = qw4_norm_pack8(xv4[ch], wv4, rs, p.add_one);
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// v0.12 qw4_rmsnorm_vec2048_fast (rollback: STATOR_NO_V12_NORM_HC_VEC=1). Grid (n_seg, rows) x 256.
-// SMEM-free single-read streaming path for prefill (rows >= 32): uint4 __ldcs into xv4[kChunks], per-thread
-// IEEE-strict fmaf over xv4, qw4_block_sum256, rsqrtf(__fadd_rn(mean, p.eps)), and uint4 __stcs output.
-// ---------------------------------------------------------------------------------------------------------------
-template <uint32_t kChunks>
-__global__ void qw4_rmsnorm_vec2048_fast(const uint16_t* x, const uint16_t* w, uint16_t* y, Qw4RmsNormParams p) {
-    __shared__ float red[8];
-    const uint32_t   j    = blockIdx.x;
-    const uint32_t   r    = blockIdx.y;
-    const uint32_t   tid  = threadIdx.x;
-    const uint32_t   sg   = tid >> 5;
-    const uint32_t   lane = tid & 31u;
-    const uint32_t   L    = kChunks * 2048u;
-    const uint4*     xin4 =
-        reinterpret_cast<const uint4*>(x + uint64_t(r) * p.x_row_stride + uint64_t(j) * p.x_seg_stride);
-    uint4* yot4 = reinterpret_cast<uint4*>(y + uint64_t(r) * p.y_row_stride + uint64_t(j) * p.y_seg_stride);
-
-    uint4 xv4[kChunks];
-    float ss = 0.0f;
-#pragma unroll
-    for (uint32_t ch = 0u; ch < kChunks; ++ch) {
-        const uint4 v4 = __ldcs(xin4 + ch * 256u + tid);
-        xv4[ch]        = v4;
-        float xf[8];
-        qw4_unpack8(v4, xf);
-#pragma unroll
-        for (uint32_t e = 0u; e < 8u; ++e) {
-            ss = fmaf(xf[e], xf[e], ss);
+        const uint4 wv4  = __ldg(wseg4 + ch * 256u + tid);
+        const uint4 out4 = qw4_norm_pack8(xv4[ch], wv4, rs, p.add_one);
+        if constexpr (kStream) {
+            __stcs(yot4 + ch * 256u + tid, out4);
+        } else {
+            yot4[ch * 256u + tid] = out4;
         }
-    }
-    const float    total = qw4_block_sum256(ss, red, sg, lane);
-    const float    mean  = total / float(L);
-    const float    rs    = rsqrtf(__fadd_rn(mean, p.eps));
-    const uint32_t wsegs = qw4_maxu(p.w_len / L, 1u);
-    const uint4*   wseg4 = reinterpret_cast<const uint4*>(w + uint64_t(j % wsegs) * L);
-
-#pragma unroll
-    for (uint32_t ch = 0u; ch < kChunks; ++ch) {
-        const uint4 wv4 = __ldg(wseg4 + ch * 256u + tid);
-        __stcs(yot4 + ch * 256u + tid, qw4_norm_pack8(xv4[ch], wv4, rs, p.add_one));
     }
 }
 
@@ -599,19 +566,19 @@ cudaError_t launch_rmsnorm(cudaStream_t s, const Qw4RmsNormParams& p, const uint
                        ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u) &&
                        ((reinterpret_cast<uintptr_t>(y) & 15u) == 0u) &&
                        (((p.x_row_stride | p.x_seg_stride | p.y_row_stride | p.y_seg_stride) & 7u) == 0u);
-    const bool fast = vec16 && (p.rows >= 32u) && !norm_hc_vec_disabled();
-    if (fast && p.seg_len == 2048u) {
-        qw4_rmsnorm_vec2048_fast<1u><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
-    } else if (fast && p.seg_len == 4096u) {
-        qw4_rmsnorm_vec2048_fast<2u><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
-    } else if (fast && p.seg_len == 8192u) {
-        qw4_rmsnorm_vec2048_fast<4u><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+    const bool stream = vec16 && (p.rows >= 32u) && !norm_hc_vec_disabled();
+    if (stream && p.seg_len == 2048u) {
+        qw4_rmsnorm_vec2048<1u, true><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+    } else if (stream && p.seg_len == 4096u) {
+        qw4_rmsnorm_vec2048<2u, true><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+    } else if (stream && p.seg_len == 8192u) {
+        qw4_rmsnorm_vec2048<4u, true><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
     } else if (vec16 && p.seg_len == 2048u) {
-        qw4_rmsnorm_vec2048<1u><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+        qw4_rmsnorm_vec2048<1u, false><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
     } else if (vec16 && p.seg_len == 4096u) {
-        qw4_rmsnorm_vec2048<2u><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+        qw4_rmsnorm_vec2048<2u, false><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
     } else if (vec16 && p.seg_len == 8192u) {
-        qw4_rmsnorm_vec2048<4u><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+        qw4_rmsnorm_vec2048<4u, false><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
     } else {
         qw4_rmsnorm<<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
     }
