@@ -338,10 +338,6 @@ __global__ void qw4_fp8row_hc_write_bf16(const uint16_t* y, uint16_t* hc_x, cons
 constexpr uint64_t kLtWorkspaceBytes    = 8ull << 20;
 constexpr int      kMaxLtHeuristicAlgos = 16;
 
-inline bool fp8_autotune_enabled() noexcept {
-    return !env_value_disables(std::getenv("STATOR_NO_V11_FP8_AUTOTUNE"));
-}
-
 // CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F landed in cuBLAS 12.9.
 #if defined(CUBLAS_VERSION) && (CUBLAS_VERSION >= 120900)
 #define QW4F_HAVE_OUTER_VEC 1
@@ -693,12 +689,13 @@ Status autotune_lt_cands(cudaStream_t st, const LtDescs& d, LtPrepared* prep, co
         return is;
     }
 
-    const float alpha    = 1.0f;
-    const float beta     = 0.0f;
-    int         best_idx = -1;
-    float       best_ms  = 1.0e30f;
+    const float alpha                           = 1.0f;
+    const float beta                            = 0.0f;
+    float       cand_ms[kMaxLtHeuristicAlgos]   = {};
+    bool        cand_valid[kMaxLtHeuristicAlgos] = {};
+    const int   n_eval                          = prep->n_cands < kMaxLtHeuristicAlgos ? prep->n_cands : kMaxLtHeuristicAlgos;
 
-    for (int i = 0; i < prep->n_cands; ++i) {
+    for (int i = 0; i < n_eval; ++i) {
         if (prep->cands[i].state != CUBLAS_STATUS_SUCCESS ||
             static_cast<uint64_t>(prep->cands[i].workspaceSize) > prep->ws.bytes) {
             continue;
@@ -722,7 +719,7 @@ Status autotune_lt_cands(cudaStream_t st, const LtDescs& d, LtPrepared* prep, co
         if (ce != cudaSuccess) {
             return cuda_status(ce, "fp8row_gemm_mma: cudaEventRecord");
         }
-        for (int rep = 0; rep < 2; ++rep) {
+        for (int rep = 0; rep < 4; ++rep) {
             const cublasStatus_t ts = cublasLtMatmul(prep->handle, d.op, &alpha, w_ptr, d.a, xf_ptr, d.b, &beta,
                                                      out_ptr, d.c, out_ptr, d.c, &prep->cands[i].algo, prep->ws.ptr,
                                                      static_cast<size_t>(prep->ws.bytes), st);
@@ -741,18 +738,17 @@ Status autotune_lt_cands(cudaStream_t st, const LtDescs& d, LtPrepared* prep, co
         if (ce != cudaSuccess) {
             return cuda_status(ce, "fp8row_gemm_mma: autotune event");
         }
-        if (ms < best_ms) {
-            best_ms  = ms;
-            best_idx = i;
-        }
+        cand_ms[i]    = ms;
+        cand_valid[i] = true;
     }
 
+    const int best_idx = fp8_autotune_select_best(cand_ms, cand_valid, n_eval);
     if (best_idx >= 0) {
         prep->algo.ok    = true;
         prep->algo.tuned = true;
         prep->algo.algo  = prep->cands[best_idx].algo;
         prep->algo.ws    = static_cast<uint64_t>(prep->cands[best_idx].workspaceSize);
-        *best_ms_out     = best_ms;
+        *best_ms_out     = cand_ms[best_idx];
     } else {
         prep->algo.ok    = false;
         prep->algo.tuned = true;
@@ -862,6 +858,10 @@ bool outervec_fp8_enabled() noexcept {
     return !env_value_disables(std::getenv(kOuterVecDisableEnv));
 }
 
+bool fp8_autotune_enabled() noexcept {
+    return !env_value_disables(std::getenv(kFp8AutotuneDisableEnv));
+}
+
 bool prewarm_fp8row_gemm(CudaStream& s, uint32_t rows, uint32_t n, uint32_t k, Status* err) {
     reset(err);
     if (!tc_fp8_enabled() || rows < kMmaMinRows || rows > 65535u || n == 0u || k == 0u || (k % 16u) != 0u ||
@@ -869,7 +869,7 @@ bool prewarm_fp8row_gemm(CudaStream& s, uint32_t rows, uint32_t n, uint32_t k, S
         return false;
     }
     const cudaStream_t st       = as_stream(s.raw_stream());
-    const bool         autotune = fp8_autotune_enabled();
+    const bool         autotune = fp8_autotune_for_rows(rows);
     bool               any      = false;
     if (outervec_fp8_enabled()) {
         LtDescs    dv;
@@ -960,7 +960,7 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
     const float        beta      = 0.0f;
     bool               quantized = a.prequantized_x; // Dynamic per-row BF16 -> FP8 quantization (scratch only)
 
-    const bool autotune = fp8_autotune_enabled();
+    const bool autotune = fp8_autotune_for_rows(a.rows);
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     {
         const cudaError_t ce = cudaStreamIsCapturing(st, &cap_st);

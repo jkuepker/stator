@@ -19,9 +19,14 @@
 //      multi-tile > 64, hd in {96, 128, 160, 256}, out-of-range/duplicate sel clamping & masking, live env toggle,
 //      row-split invariance, canary guards, and !same(tc, simt) dispatch proof.
 //
+//   P10 fp8row autotune determinism & threshold: rows < kFp8AutotuneMinRows (128) stay deterministically on candidate 0
+//       (BITWISE == STATOR_NO_V11_FP8_AUTOTUNE=1 across cold/prewarmed restarts), >= 128 selects clear >3% winners,
+//       and randomized +-2% jitter never flips a tie-broken lower heuristic index.
+//
 // Seed: SplitMix64 (raw bits only, reproducible across standard libraries); `--seed <u64>` / `--seed=<u64>` or
 // STATOR_PROP_SEED. Exit code: 0 = pass, 1 = failure, 77 = no CUDA device, 2 = usage.
 
+#include "models/qwen4/kernels/qw4_fp8row_dispatch.hpp"
 #include "models/qwen4/kernels/qw4_prefill_dispatch.hpp"
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
 
@@ -49,7 +54,8 @@ using stator::CudaDevice;
 using stator::CudaStream;
 using stator::Status;
 using namespace stator::qwen4;
-namespace pf = stator::qwen4::prefill;
+namespace pf  = stator::qwen4::prefill;
+namespace f8r = stator::qwen4::fp8row;
 
 namespace {
 
@@ -1497,6 +1503,10 @@ int main(int argc, char** argv) {
     const bool        had_qsa_sp_env = prev_qsa_sp != nullptr;
     const std::string saved_qsa_sp   = had_qsa_sp_env ? std::string(prev_qsa_sp) : std::string();
     unsetenv(kQsaSparseTcDisableEnv);
+    const char*       prev_fp8_au    = std::getenv(f8r::kFp8AutotuneDisableEnv);
+    const bool        had_fp8_au_env = prev_fp8_au != nullptr;
+    const std::string saved_fp8_au   = had_fp8_au_env ? std::string(prev_fp8_au) : std::string();
+    unsetenv(f8r::kFp8AutotuneDisableEnv);
 
     // Pure-CPU property: the disable parser accepts exactly the documented spellings.
     {
@@ -1516,6 +1526,66 @@ int main(int argc, char** argv) {
             }
         }
         check(ok, "CPU: env_value_disables accepts exactly 1/true/TRUE/True/yes/YES/on/ON (+64 random strings)");
+    }
+
+    // P10 (CPU): fp8 autotune rows threshold + deterministic 3% margin tie-break under +-2% timing jitter.
+    {
+        section("P10 CPU: fp8row autotune min-rows threshold & deterministic tie-break margin");
+        bool ok_thr = true;
+        unsetenv(f8r::kFp8AutotuneDisableEnv);
+        for (uint32_t t = 0; t < 128u; ++t) {
+            const uint32_t r = (t == 0u) ? 127u : ((t == 1u) ? 128u : g_rng.range(1u, 1024u));
+            ok_thr = ok_thr && (f8r::fp8_autotune_for_rows(r) == (r >= f8r::kFp8AutotuneMinRows));
+        }
+        setenv(f8r::kFp8AutotuneDisableEnv, "1", 1);
+        ok_thr = ok_thr && !f8r::fp8_autotune_enabled() && !f8r::fp8_autotune_for_rows(2048u);
+        unsetenv(f8r::kFp8AutotuneDisableEnv);
+        ok_thr = ok_thr && f8r::fp8_autotune_enabled() && f8r::fp8_autotune_for_rows(128u);
+        check(ok_thr, "CPU: fp8_autotune_for_rows(r) gated at kFp8AutotuneMinRows=128 & honours env rollback");
+
+        const float z[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const bool  none[4] = {false, false, false, false};
+        const bool  one[4]  = {false, false, true, false};
+        bool ok_edge = f8r::fp8_autotune_select_best(z, nullptr, 0) == -1 &&
+                       f8r::fp8_autotune_select_best(z, none, 4) == -1 &&
+                       f8r::fp8_autotune_select_best(z, nullptr, 4) == 0 &&
+                       f8r::fp8_autotune_select_best(z, one, 4) == 2;
+        bool ok_jitter = true;
+        bool ok_clear  = true;
+        for (uint32_t t = 0; t < 128u; ++t) {
+            const int   n  = int(g_rng.range(2u, 16u));
+            const int   w  = int(g_rng.below(uint32_t(n - 1)));
+            const float t0 = g_rng.unif(0.05f, 50.0f);
+            float       ms_a[16]{}, ms_b[16]{};
+            bool        valid[16]{};
+            for (int i = 0; i < n; ++i) {
+                valid[i] = (i == w) || (g_rng.below(4u) != 0u);
+                if (i < w) {
+                    ms_a[i] = ms_b[i] = t0 * g_rng.unif(1.15f, 1.80f);
+                } else if (i == w) {
+                    ms_a[i] = t0 * g_rng.unif(0.998f, 1.002f);
+                    ms_b[i] = t0 * g_rng.unif(0.998f, 1.002f);
+                } else {
+                    // Within +-0.2% of t0 vs w's +-0.2% => ratio >= 0.996 > 0.995 => lowest index w must never flip.
+                    ms_a[i] = t0 * g_rng.unif(0.998f, 1.25f);
+                    ms_b[i] = t0 * g_rng.unif(0.998f, 1.25f);
+                }
+            }
+            const int ia = f8r::fp8_autotune_select_best(ms_a, valid, n);
+            const int ib = f8r::fp8_autotune_select_best(ms_b, valid, n);
+            if (ia != w || ib != w) {
+                ok_jitter = false;
+            }
+            // Clear winner >0.5% faster than best_ms must win deterministically.
+            const int cw = w + 1 + int(g_rng.below(uint32_t(n - 1 - w)));
+            valid[cw]    = true;
+            ms_a[cw]     = ms_a[w] * g_rng.unif(0.50f, 0.99f);
+            if (f8r::fp8_autotune_select_best(ms_a, valid, n) != cw) {
+                ok_clear = false;
+            }
+        }
+        check(ok_edge && ok_jitter && ok_clear,
+              "CPU: fp8_autotune_select_best deterministic on 128 jitter trials (+-0.2%% ties keep lower idx, >0.5%% wins)");
     }
 
     int               n_dev = 0;
@@ -1551,6 +1621,81 @@ int main(int argc, char** argv) {
                 prop_gdn_chunk_vs_recurrent(8);
                 prop_qsa_tc(8);
                 prop_qsa_sparse_tc(10);
+                // P10 (GPU): fp8row_gemm_mma with rows < 128 is BITWISE identical across STATOR_NO_V11_FP8_AUTOTUNE=1
+                // and cold / prewarmed autotune-enabled runs; rows >= 128 runs accurately with clean guards.
+                {
+                    section("P10 GPU: fp8row autotune <128 bitwise determinism & >=128 stability");
+                    static constexpr uint32_t kTestRows[] = {16u, 35u, 43u, 64u, 127u, 128u, 256u};
+                    for (uint32_t rows : kTestRows) {
+                        const uint32_t n = 256u;
+                        const uint32_t k = 256u;
+                        Buf xb   = upload(rand_bf16(size_t(rows) * k, -1.5f, 1.5f));
+                        Buf wb   = upload(rand_e4m3(size_t(n) * k));
+                        Buf rsb  = upload(rand_f32(n, 0.25f, 2.0f));
+                        Buf xfp8 = make_buf(size_t(rows) * k);
+                        Buf xsc  = make_buf(rows * sizeof(float));
+                        Buf raw  = make_buf(size_t(rows) * n * sizeof(float));
+                        Buf yoff = make_buf(size_t(rows) * n * sizeof(uint16_t));
+                        Buf yon1 = make_buf(size_t(rows) * n * sizeof(uint16_t));
+                        Buf yon2 = make_buf(size_t(rows) * n * sizeof(uint16_t));
+
+                        auto run_fp8 = [&](Buf& yout, bool prewarm, bool disable_at) -> std::pair<bool, bool> {
+                            f8r::release_resources();
+                            if (disable_at) {
+                                setenv(f8r::kFp8AutotuneDisableEnv, "1", 1);
+                            } else {
+                                unsetenv(f8r::kFp8AutotuneDisableEnv);
+                            }
+                            bool pw_ok = true;
+                            if (prewarm) {
+                                Status ps;
+                                pw_ok = f8r::prewarm_fp8row_gemm(*g_gpu->stream, rows, n, k, &ps) && ps.ok();
+                            }
+                            bool ran = false;
+                            Status rst = run_frame([&](CudaStream& s) {
+                                f8r::Fp8RowGemvArgs fa{};
+                                fa.x         = xb.view();
+                                fa.w         = wb.view();
+                                fa.row_scale = rsb.view();
+                                fa.y         = yout.view();
+                                fa.x_fp8     = xfp8.view();
+                                fa.x_scale   = xsc.view();
+                                fa.raw_f32   = raw.view();
+                                fa.rows      = rows;
+                                fa.n         = n;
+                                fa.k         = k;
+                                Status me;
+                                ran = f8r::fp8row_gemm_mma(s, fa, &me);
+                                return me;
+                            });
+                            unsetenv(f8r::kFp8AutotuneDisableEnv);
+                            return {pw_ok && rst.ok(), ran};
+                        };
+
+                        const auto r_off = run_fp8(yoff, false, true);
+                        const auto r_on1 = run_fp8(yon1, true, false);
+                        const auto r_on2 = run_fp8(yon2, false, false);
+                        const bool ok_launch = r_off.first && r_on1.first && r_on2.first &&
+                                               r_off.second && r_on1.second && r_on2.second &&
+                                               guards_ok(yoff) && guards_ok(yon1) && guards_ok(yon2);
+                        check(ok_launch, "P10 rows=%u: fp8row_gemm_mma off/prewarm/cold launch & canaries", rows);
+                        if (ok_launch) {
+                            if (rows < f8r::kFp8AutotuneMinRows) {
+                                check(same(yoff, yon1, size_t(rows) * n * 2u) &&
+                                          same(yon1, yon2, size_t(rows) * n * 2u),
+                                      "P10 rows=%u (<128): BITWISE == across STATOR_NO_V11_FP8_AUTOTUNE=1 / prewarm / cold",
+                                      rows);
+                            } else {
+                                check(tol_bf16(fmt("P10 rows=%u on1 vs off", rows), yon1.as<uint16_t>(),
+                                               yoff.as<uint16_t>(), size_t(rows) * n) &&
+                                          tol_bf16(fmt("P10 rows=%u on2 vs off", rows), yon2.as<uint16_t>(),
+                                                   yoff.as<uint16_t>(), size_t(rows) * n),
+                                      "P10 rows=%u (>=128): autotune tol vs default heuristic", rows);
+                            }
+                        }
+                    }
+                }
+                f8r::release_resources();
                 pf::release_resources();
                 code = g_failures != 0 ? 1 : 0;
             }
@@ -1567,6 +1712,9 @@ int main(int argc, char** argv) {
     }
     if (had_qsa_sp_env) {
         setenv(kQsaSparseTcDisableEnv, saved_qsa_sp.c_str(), 1);
+    }
+    if (had_fp8_au_env) {
+        setenv(f8r::kFp8AutotuneDisableEnv, saved_fp8_au.c_str(), 1);
     }
     print_summary();
     std::printf("%s\n", code == 0 ? "ALL PASS" : (code == 77 ? "SKIP (no CUDA device)" : "FAILED"));

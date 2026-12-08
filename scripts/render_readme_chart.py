@@ -42,7 +42,8 @@ def render_chart(data: dict, out_path: Path):
     S = 2  # 2x supersampling
     phases_cfg = data.get("phases", [data.get("version", "v0.1.0")])
     tall = len(phases_cfg) >= 10
-    W, H = 1280 * S, (760 if tall else 700) * S
+    chart_h = (780 if len(phases_cfg) >= 11 else (760 if tall else 700))
+    W, H = 1280 * S, chart_h * S
 
     # Modern understated editorial dark-slate palette (no neon glows)
     BG = "#0F141B"
@@ -63,6 +64,7 @@ def render_chart(data: dict, out_path: Path):
         "#A78BFA",  # v0.8.0 violet
         "#22D3EE",  # v0.9.0 cyan
         "#FB923C",  # v0.10.0 orange
+        "#4ADE80",  # v0.11.0 green
     ]
 
     img = Image.new("RGB", (W, H), BG)
@@ -116,7 +118,7 @@ def render_chart(data: dict, out_path: Path):
 
     # Two side-by-side panels: Prefill (left) and Decode (right)
     panel_y = 250 * S
-    panel_h = (466 if tall else 406) * S
+    panel_h = (chart_h - 294) * S
     panel_w = (W - 2 * pad - 20 * S) // 2
 
     panels = [
@@ -141,14 +143,16 @@ def render_chart(data: dict, out_path: Path):
         f_leg = load_font((9 if len(phases) >= 9 else 10) * S, mono=True) if len(phases) >= 8 else f_badge
         leg_gap = (12 * S) if tall else ((5 * S) if len(phases) >= 9 else ((7 * S) if len(phases) >= 8 else ((14 * S) if len(phases) >= 7 else (24 * S))))
         sw_sz = (8 * S) if tall else ((7 * S) if len(phases) >= 9 else ((8 * S) if len(phases) >= 8 else (10 * S)))
+        wrap_idx = 6 if len(phases) >= 11 else 5
+        step_x = (88 * S) if len(phases) >= 11 else (104 * S)
         for ph_i, ph_name in enumerate(phases):
-            if tall and ph_i == 5:
+            if tall and ph_i == wrap_idx:
                 lx = lx0
                 ly += 17 * S
             col = PHASE_COLORS[ph_i % len(PHASE_COLORS)]
             draw_rounded_rect(d, [lx, ly + 3 * S, lx + sw_sz, ly + 3 * S + sw_sz], 2 * S, fill=col)
             d.text((lx + sw_sz + 4 * S, ly), ph_name, font=f_leg, fill=MUTED)
-            lx += (104 * S if tall else int(d.textlength(ph_name, font=f_leg)) + sw_sz + 4 * S + leg_gap)
+            lx += (step_x if tall else int(d.textlength(ph_name, font=f_leg)) + sw_sz + 4 * S + leg_gap)
 
         # Find max value for scaling
         max_val = 1.0
@@ -205,7 +209,7 @@ def render_chart(data: dict, out_path: Path):
     d.text((W - pad - fw, H - 32 * S), footer_r, font=f_badge, fill=MUTED)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    final = img.resize((1280, 760 if tall else 700), Image.Resampling.LANCZOS)
+    final = img.resize((1280, chart_h), Image.Resampling.LANCZOS)
     final.save(out_path, format="PNG", optimize=True)
     print(f"Wrote {out_path} ({out_path.stat().st_size} bytes)")
 

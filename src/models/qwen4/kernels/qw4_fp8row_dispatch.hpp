@@ -24,9 +24,12 @@
 
 namespace stator::qwen4::fp8row {
 
-inline constexpr uint32_t    kMmaMinRows   = 16;                           // MMA fast path minimum rows
-inline constexpr const char* kTcDisableEnv = "STATOR_NO_V06_FP8_DENSE_TC"; // rollback flag
-inline constexpr const char* kOuterVecDisableEnv = "STATOR_NO_V07_FP8_OUTERVEC"; // v0.7 rollback flag
+inline constexpr uint32_t    kMmaMinRows          = 16;                           // MMA fast path minimum rows
+inline constexpr uint32_t    kFp8AutotuneMinRows  = 128;                          // v0.11 autotune min rows (< 128 stays on cand 0)
+inline constexpr float       kFp8AutotuneMargin   = 0.995f;                       // 0.5% tie-break margin favoring lower cand idx
+inline constexpr const char* kTcDisableEnv        = "STATOR_NO_V06_FP8_DENSE_TC"; // rollback flag
+inline constexpr const char* kOuterVecDisableEnv  = "STATOR_NO_V07_FP8_OUTERVEC"; // v0.7 rollback flag
+inline constexpr const char* kFp8AutotuneDisableEnv = "STATOR_NO_V11_FP8_AUTOTUNE"; // v0.11 rollback flag
 
 // True iff `v` is one of the accepted "disable" spellings.
 bool env_value_disables(const char* v) noexcept;
@@ -36,6 +39,32 @@ bool tc_fp8_enabled() noexcept;
 
 // cuBLASLt OUTER_VEC_32F BF16-direct GEMM enabled? Re-reads STATOR_NO_V07_FP8_OUTERVEC on every call (never cached).
 bool outervec_fp8_enabled() noexcept;
+
+// cuBLASLt multi-candidate timing autotuner enabled? Re-reads STATOR_NO_V11_FP8_AUTOTUNE on every call (never cached).
+bool fp8_autotune_enabled() noexcept;
+
+// True iff live timing autotuning is enabled for `rows` (only >= kFp8AutotuneMinRows so small prompts stay deterministic).
+inline bool fp8_autotune_for_rows(uint32_t rows) noexcept {
+    return rows >= kFp8AutotuneMinRows && fp8_autotune_enabled();
+}
+
+// Deterministic heuristic-index selector: a higher-index candidate replaces the current best iff its time is strictly
+// better than best_ms * kFp8AutotuneMargin (keeping noise ties on the lowest valid heuristic index).
+inline int fp8_autotune_select_best(const float* cand_ms, const bool* cand_valid, int n_cands) noexcept {
+    int   best_idx = -1;
+    float best_ms  = 0.0f;
+    for (int i = 0; i < n_cands; ++i) {
+        if (cand_valid != nullptr && !cand_valid[i]) {
+            continue;
+        }
+        const float ms = cand_ms[i];
+        if (best_idx < 0 || ms < best_ms * kFp8AutotuneMargin) {
+            best_ms  = ms;
+            best_idx = i;
+        }
+    }
+    return best_idx;
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Dense FP8_Row projection arguments:
