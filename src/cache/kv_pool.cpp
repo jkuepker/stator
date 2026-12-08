@@ -11,7 +11,32 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+
+#if !defined(STATOR_HAS_CUDA)
+#  if defined(__has_include)
+#    if __has_include(<cuda_runtime.h>)
+#      define STATOR_HAS_CUDA 1
+#    endif
+#  endif
+#endif
+#if !defined(STATOR_HAS_CUDA)
+#  define STATOR_HAS_CUDA 0
+#endif
+
+#if STATOR_HAS_CUDA
+#  include <cuda_runtime.h>
+#endif
+
+namespace {
+
+bool kv_device_alloc_enabled() noexcept {
+    const char* v = std::getenv("STATOR_NO_V15_KV_DEVICE");
+    return v == nullptr || v[0] == '\0' || (v[0] == '0' && v[1] == '\0');
+}
+
+} // namespace
 
 // ============================================================================
 // 1. Geometry
@@ -473,9 +498,12 @@ public:
             free_pages_.push_back(static_cast<int32_t>(total_pages_ - 1u - i));
         }
 
-        // Managed unified-memory layer-major pool slab (accessible from both GPU kernels and CPU SSD I/O).
+        // Layer-major KV pool slab: device memory (`cudaMalloc`) by default to avoid managed-memory GPU page faults
+        // during prefill/decode attention; STATOR_NO_V15_KV_DEVICE=1 restores `alloc_managed`.
         const uint64_t slab_bytes = static_cast<uint64_t>(total_pages_) * geom_.page_bytes;
-        Status st = device_.alloc_managed(slab_bytes, kSsdFileAlign, &full_pool_slab_);
+        Status st = kv_device_alloc_enabled()
+                        ? device_.alloc_device(slab_bytes, kSsdFileAlign, &full_pool_slab_)
+                        : device_.alloc_managed(slab_bytes, kSsdFileAlign, &full_pool_slab_);
         if (!st.ok()) return st;
 
         // Per-slot page tables / hot tails are small: allocate them up front (no admission-time stalls).
@@ -1155,7 +1183,8 @@ private:
             bool pinned = false;
             {
                 std::lock_guard<std::mutex> lock(mu_);
-                if (pid >= 0 && static_cast<size_t>(pid) < pages_.size() && full_pool_slab_.host_ptr != nullptr) {
+                if (pid >= 0 && static_cast<size_t>(pid) < pages_.size() &&
+                    (full_pool_slab_.host_ptr != nullptr || full_pool_slab_.dev_addr != 0)) {
                     pages_[pid].ref_count += 1;
                     radix_.add_page_ref(ph);
                     pinned = true;
@@ -1195,15 +1224,28 @@ private:
 
     // Gather physical page `pid` (every layer, every plane) into the contiguous `.ips` payload `dst`.
     void gather_physical_page_to_contiguous(int32_t pid, uint8_t* dst) const noexcept {
-        if (full_pool_slab_.host_ptr == nullptr || dst == nullptr || pid < 0) return;
-        const auto* base = static_cast<const uint8_t*>(full_pool_slab_.host_ptr);
+        if (dst == nullptr || pid < 0) return;
+        const bool has_host = full_pool_slab_.host_ptr != nullptr;
+        if (!has_host && full_pool_slab_.dev_addr == 0) return;
+        const uint8_t* base = has_host
+                                  ? static_cast<const uint8_t*>(full_pool_slab_.host_ptr)
+                                  : reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(full_pool_slab_.dev_addr));
+#if STATOR_HAS_CUDA
+        if (!has_host) (void)cudaSetDevice(device_.caps().device_id);
+#endif
         uint64_t dst_off = 0;
         for (uint32_t l = 0; l < layout_.num_layers; ++l) {
             for (uint32_t p = 0; p < kNumKVPlanes; ++p) {
                 const uint64_t chunk = layout_.plane_page_bytes[p];
                 if (chunk == 0) continue;
-                std::memcpy(dst + dst_off, base + layout_.offset(l, p, static_cast<uint64_t>(pid), total_pages_),
-                            static_cast<size_t>(chunk));
+                const uint8_t* src_p = base + layout_.offset(l, p, static_cast<uint64_t>(pid), total_pages_);
+                if (has_host) {
+                    std::memcpy(dst + dst_off, src_p, static_cast<size_t>(chunk));
+                } else {
+#if STATOR_HAS_CUDA
+                    (void)cudaMemcpy(dst + dst_off, src_p, static_cast<size_t>(chunk), cudaMemcpyDeviceToHost);
+#endif
+                }
                 dst_off += chunk;
             }
         }
@@ -1211,15 +1253,28 @@ private:
 
     // Scatter a contiguous `.ips` payload `src` into physical page `pid` (every layer, every plane).
     void scatter_contiguous_to_physical_page(const uint8_t* src, int32_t pid) noexcept {
-        if (full_pool_slab_.host_ptr == nullptr || src == nullptr || pid < 0) return;
-        auto* base = static_cast<uint8_t*>(full_pool_slab_.host_ptr);
+        if (src == nullptr || pid < 0) return;
+        const bool has_host = full_pool_slab_.host_ptr != nullptr;
+        if (!has_host && full_pool_slab_.dev_addr == 0) return;
+        uint8_t* base = has_host
+                            ? static_cast<uint8_t*>(full_pool_slab_.host_ptr)
+                            : reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(full_pool_slab_.dev_addr));
+#if STATOR_HAS_CUDA
+        if (!has_host) (void)cudaSetDevice(device_.caps().device_id);
+#endif
         uint64_t src_off = 0;
         for (uint32_t l = 0; l < layout_.num_layers; ++l) {
             for (uint32_t p = 0; p < kNumKVPlanes; ++p) {
                 const uint64_t chunk = layout_.plane_page_bytes[p];
                 if (chunk == 0) continue;
-                std::memcpy(base + layout_.offset(l, p, static_cast<uint64_t>(pid), total_pages_), src + src_off,
-                            static_cast<size_t>(chunk));
+                uint8_t* dst_p = base + layout_.offset(l, p, static_cast<uint64_t>(pid), total_pages_);
+                if (has_host) {
+                    std::memcpy(dst_p, src + src_off, static_cast<size_t>(chunk));
+                } else {
+#if STATOR_HAS_CUDA
+                    (void)cudaMemcpy(dst_p, src + src_off, static_cast<size_t>(chunk), cudaMemcpyHostToDevice);
+#endif
+                }
                 src_off += chunk;
             }
         }
@@ -1227,15 +1282,28 @@ private:
 
     // Copy physical page `src_pid` to `dst_pid` across every layer and plane (COW).
     void copy_physical_page_locked(int32_t src_pid, int32_t dst_pid) noexcept {
-        if (full_pool_slab_.host_ptr == nullptr || src_pid == dst_pid || src_pid < 0 || dst_pid < 0) return;
-        auto* base = static_cast<uint8_t*>(full_pool_slab_.host_ptr);
+        if (src_pid == dst_pid || src_pid < 0 || dst_pid < 0) return;
+        const bool has_host = full_pool_slab_.host_ptr != nullptr;
+        if (!has_host && full_pool_slab_.dev_addr == 0) return;
+        uint8_t* base = has_host
+                            ? static_cast<uint8_t*>(full_pool_slab_.host_ptr)
+                            : reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(full_pool_slab_.dev_addr));
+#if STATOR_HAS_CUDA
+        if (!has_host) (void)cudaSetDevice(device_.caps().device_id);
+#endif
         for (uint32_t l = 0; l < layout_.num_layers; ++l) {
             for (uint32_t p = 0; p < kNumKVPlanes; ++p) {
                 const uint64_t chunk = layout_.plane_page_bytes[p];
                 if (chunk == 0) continue;
-                std::memcpy(base + layout_.offset(l, p, static_cast<uint64_t>(dst_pid), total_pages_),
-                            base + layout_.offset(l, p, static_cast<uint64_t>(src_pid), total_pages_),
-                            static_cast<size_t>(chunk));
+                uint8_t* dst_p       = base + layout_.offset(l, p, static_cast<uint64_t>(dst_pid), total_pages_);
+                const uint8_t* src_p = base + layout_.offset(l, p, static_cast<uint64_t>(src_pid), total_pages_);
+                if (has_host) {
+                    std::memcpy(dst_p, src_p, static_cast<size_t>(chunk));
+                } else {
+#if STATOR_HAS_CUDA
+                    (void)cudaMemcpy(dst_p, src_p, static_cast<size_t>(chunk), cudaMemcpyDeviceToDevice);
+#endif
+                }
             }
         }
     }

@@ -56,6 +56,7 @@ inline constexpr uint32_t    kTcMinRows    = 8;                          // fast
 inline constexpr const char* kTcDisableEnv = "STATOR_NO_V02_TC_PREFILL"; // rollback flag
 inline constexpr const char* kQsaScoreTcDisableEnv = "STATOR_NO_V12_QSA_SCORE_TC"; // v0.12.0 QSA score TC rollback
 inline constexpr const char* kGdnChunkTcDisableEnv = "STATOR_NO_V12_GDN_CHUNK_TC"; // v0.12.0 GDN chunk TF32 TC rollback
+inline constexpr const char* kGdnBf16DisableEnv    = "STATOR_NO_V15_GDN_BF16";     // v0.15.0 GDN chunk BF16 TC rollback
 
 // MoE grouped-GEMM tile geometry (qw4_prefill_fp8b128_moe_mma): BM token-pairs x BN outputs per block.
 inline constexpr uint32_t kMoeTileM = 64;
@@ -76,6 +77,9 @@ bool qsa_score_tc_enabled() noexcept;
 
 // v0.12.0 GDN chunk TF32 TC enabled? Re-reads STATOR_NO_V12_GDN_CHUNK_TC on every call (never cached).
 bool gdn_chunk_tc_enabled() noexcept;
+
+// v0.15.0 GDN chunk BF16 m16n8k16 TC enabled? Re-reads STATOR_NO_V15_GDN_BF16 on every call (never cached).
+bool gdn_bf16_tc_enabled() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Dense BF16 projection (same Bf16GemvArgs contract as Qwen4Kernels::bf16_gemv, any rows >= 8):
@@ -228,9 +232,12 @@ Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint1
 Status launch_qsa_score_tc(void* stream, const Qw4QsaScoreParams& p, const uint16_t* q, const uint16_t* pool,
                            float* scores);
 
-// GDN chunk TF32 TC prefill (qw4_gdn_prefill.cu).
+// GDN chunk TF32/BF16 TC prefill (qw4_gdn_prefill.cu).
 Status launch_gdn_chunk_tc(void* stream, const Qw4GdnChunkParams& p, const uint16_t* qkv, const float* beta,
                            const float* g, float* work, const float* state_in, float* state_out, uint16_t* out);
+
+// Probe localSizeBytes on v0.15 GDN BF16 TC kernels (asserts LOCAL: 0 in property tests).
+Status gdn_v15_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
 
 } // namespace detail
 

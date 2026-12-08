@@ -67,6 +67,25 @@ __device__ __forceinline__ uint16_t qw4m_hc_write_elem(uint16_t x_bits, float y,
     return qw4_f2bf(qw4m_add_rn(qw4_bf2f(x_bits), t));
 }
 
+// == qw4m_gemv_store_row: exact scalar store + optional fused HcWrite (lane 0 only).
+__device__ __forceinline__ void qw4m_gemv_store_row(void* y, uint16_t* hc_x, const uint16_t* hc_inj,
+                                                      const Qw4GemvParams& p, uint64_t rr, uint32_t n, float s) {
+    if (p.out_f32 != 0u) {
+        reinterpret_cast<float*>(y)[rr * p.y_stride + n] = s;
+        return;
+    }
+    const uint16_t yb = qw4_f2bf(s);
+    reinterpret_cast<uint16_t*>(y)[rr * p.y_stride + n] = yb;
+    if (p.hc_fuse != 0u) {
+        const float yv = qw4_bf2f(yb);
+        for (uint32_t st = 0u; st < p.hc_count; ++st) {
+            const uint64_t xi  = rr * p.hc_row_stride + uint64_t(st) * p.n + n;
+            const float    inj = qw4_bf2f(hc_inj[rr * p.inj_stride + st]);
+            hc_x[xi]           = qw4m_hc_write_elem(hc_x[xi], yv, inj);
+        }
+    }
+}
+
 // ===============================================================================================================
 // qw4_prefill_gemv_rows: bitwise replica of qw4_bf16_gemv over ANY row count in one launch.
 // Grid (ceil(N / 8), ceil(rows / 8)) x 256: block (bx, by) == the exact kernel's block bx of the 8-row chunk by.
@@ -113,18 +132,131 @@ __global__ void qw4_prefill_gemv_rows(const uint16_t* x, const uint16_t* w, void
             const float    s  = qw4m_warp_sum(acc[r]);
             const uint64_t rr = uint64_t(r0) + r;
             if (lane == 0u) {
-                if (p.out_f32 != 0u) {
-                    reinterpret_cast<float*>(y)[rr * p.y_stride + n] = s;
-                } else {
-                    const uint16_t yb = qw4_f2bf(s);
-                    reinterpret_cast<uint16_t*>(y)[rr * p.y_stride + n] = yb;
-                    if (p.hc_fuse != 0u) {
-                        const float yv = qw4_bf2f(yb);
-                        for (uint32_t st = 0u; st < p.hc_count; ++st) {
-                            const uint64_t xi  = rr * p.hc_row_stride + uint64_t(st) * p.n + n;
-                            const float    inj = qw4_bf2f(hc_inj[rr * p.inj_stride + st]);
-                            hc_x[xi] = qw4m_hc_write_elem(hc_x[xi], yv, inj);
+                qw4m_gemv_store_row(y, hc_x, hc_inj, p, rr, n, s);
+            }
+        }
+    }
+}
+
+// ===============================================================================================================
+// qw4_prefill_gemv_smalln_le8 / qw4_prefill_gemv_smalln_smem<kNPasses> (v0.15):
+//   Vectorized small-N prefill GEMV for N <= 64 that preserves the EXACT IEEE RN FMA sequence of qw4_bf16_gemv
+//   (c = lane, lane+32, ..., j = 0..7, qw4m_warp_sum) => 0-bit diff, LOCAL: 0, while reading x ONCE per CTA!
+//   * le8 (1 <= N <= 8): 8 warps/CTA, 1 row per warp -> 100% warp active, single x load across all N cols.
+//   * smem<1|2> (9 <= N <= 64): 2 rows/CTA x 4 col-warps/row sharing 1 KiB SMEM x tile -> 1x x read + 4-way reuse.
+// ===============================================================================================================
+__launch_bounds__(256)
+__global__ void qw4_prefill_gemv_smalln_le8(const uint16_t* x, const uint16_t* w, void* y, uint16_t* hc_x,
+                                            const uint16_t* hc_inj, Qw4GemvParams p) {
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t rr   = blockIdx.y * 8u + warp;
+    if (rr >= p.rows) {
+        return; // warp-uniform
+    }
+    const uint32_t kv = p.k >> 3;
+    const uint4*   x4 = reinterpret_cast<const uint4*>(x + uint64_t(rr) * uint64_t(p.x_stride));
+    const uint4*   w4 = reinterpret_cast<const uint4*>(w);
+
+    float acc[8];
+#pragma unroll
+    for (uint32_t n = 0u; n < 8u; ++n) {
+        acc[n] = 0.0f;
+    }
+    for (uint32_t c = lane; c < kv; c += 32u) {
+        float xf[8];
+        qw4_unpack8(__ldg(&x4[c]), xf);
+#pragma unroll
+        for (uint32_t n = 0u; n < 8u; ++n) {
+            if (n < p.n) {
+                float wf[8];
+                qw4_unpack8(__ldg(&w4[uint64_t(n) * uint64_t(kv) + c]), wf);
+                float a = acc[n];
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    a = qw4m_fma_rn(wf[j], xf[j], a);
+                }
+                acc[n] = a;
+            }
+        }
+    }
+#pragma unroll
+    for (uint32_t n = 0u; n < 8u; ++n) {
+        if (n < p.n) {
+            const float s = qw4m_warp_sum(acc[n]);
+            if (lane == 0u) {
+                qw4m_gemv_store_row(y, hc_x, hc_inj, p, uint64_t(rr), n, s);
+            }
+        }
+    }
+}
+
+template <uint32_t kNPasses>
+__launch_bounds__(256)
+__global__ void qw4_prefill_gemv_smalln_smem(const uint16_t* x, const uint16_t* w, void* y, uint16_t* hc_x,
+                                             const uint16_t* hc_inj, Qw4GemvParams p) {
+    static_assert(kNPasses == 1u || kNPasses == 2u, "kNPasses must be 1 or 2");
+    __shared__ __align__(16) uint4 smem_x[2u][32u]; // 1,024 B: 2 rows x 32 lanes (256 BF16 elements)
+
+    const uint32_t warp  = threadIdx.x >> 5;
+    const uint32_t lane  = threadIdx.x & 31u;
+    const uint32_t r_loc = warp >> 2;  // 0..1
+    const uint32_t w_col = warp & 3u;  // 0..3 (8 cols per warp = 32 cols per pass)
+    const uint32_t rr    = blockIdx.y * 2u + r_loc;
+    const bool     r_ok  = (rr < p.rows);
+    const uint32_t kv    = p.k >> 3;
+    const uint4*   x4    = r_ok ? reinterpret_cast<const uint4*>(x + uint64_t(rr) * uint64_t(p.x_stride)) : nullptr;
+    const uint4*   w4    = reinterpret_cast<const uint4*>(w);
+
+    float acc[kNPasses][8];
+#pragma unroll
+    for (uint32_t ps = 0u; ps < kNPasses; ++ps) {
+#pragma unroll
+        for (uint32_t sub = 0u; sub < 8u; ++sub) {
+            acc[ps][sub] = 0.0f;
+        }
+    }
+
+    for (uint32_t c0 = 0u; c0 < kv; c0 += 32u) {
+        const uint32_t c = c0 + lane;
+        if (w_col == 0u) {
+            smem_x[r_loc][lane] = (r_ok && c < kv) ? __ldg(&x4[c]) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+        if (r_ok && c < kv) {
+            float xf[8];
+            qw4_unpack8(smem_x[r_loc][lane], xf);
+#pragma unroll
+            for (uint32_t ps = 0u; ps < kNPasses; ++ps) {
+#pragma unroll
+                for (uint32_t sub = 0u; sub < 8u; ++sub) {
+                    const uint32_t n = ps * 32u + w_col * 8u + sub;
+                    if (n < p.n) {
+                        float wf[8];
+                        qw4_unpack8(__ldg(&w4[uint64_t(n) * uint64_t(kv) + c]), wf);
+                        float a = acc[ps][sub];
+#pragma unroll
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            a = qw4m_fma_rn(wf[j], xf[j], a);
                         }
+                        acc[ps][sub] = a;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (r_ok) {
+#pragma unroll
+        for (uint32_t ps = 0u; ps < kNPasses; ++ps) {
+#pragma unroll
+            for (uint32_t sub = 0u; sub < 8u; ++sub) {
+                const uint32_t n = ps * 32u + w_col * 8u + sub;
+                if (n < p.n) {
+                    const float s = qw4m_warp_sum(acc[ps][sub]);
+                    if (lane == 0u) {
+                        qw4m_gemv_store_row(y, hc_x, hc_inj, p, uint64_t(rr), n, s);
                     }
                 }
             }
@@ -715,9 +847,51 @@ Status launch_prefill_hc_write(void* stream, uint16_t* hc_x, const uint16_t* y, 
 
 Status launch_prefill_gemv_rows(void* stream, const Qw4GemvParams& p, const uint16_t* x, const uint16_t* w, void* y,
                                 uint16_t* hc_x, const uint16_t* hc_inj) {
+    if (p.rows >= 32u && p.n >= 1u && p.n <= 64u && (p.k & 7u) == 0u && (p.x_stride & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0u && (reinterpret_cast<uintptr_t>(w) & 15u) == 0u &&
+        !stator::qwen4::prefill::env_value_disables(std::getenv("STATOR_NO_V15_ROUTER_TC"))) {
+        if (p.n <= 8u) {
+            const dim3 grid(1u, q4::qw4_ceil_div(p.rows, 8u));
+            q4::qw4_prefill_gemv_smalln_le8<<<grid, dim3(256), 0, as_stream(stream)>>>(x, w, y, hc_x, hc_inj, p);
+            return last_launch("qw4_prefill_gemv_smalln_le8");
+        }
+        const dim3 grid(1u, q4::qw4_ceil_div(p.rows, 2u));
+        if (p.n <= 32u) {
+            q4::qw4_prefill_gemv_smalln_smem<1u><<<grid, dim3(256), 0, as_stream(stream)>>>(x, w, y, hc_x, hc_inj, p);
+            return last_launch("qw4_prefill_gemv_smalln_smem<1>");
+        }
+        q4::qw4_prefill_gemv_smalln_smem<2u><<<grid, dim3(256), 0, as_stream(stream)>>>(x, w, y, hc_x, hc_inj, p);
+        return last_launch("qw4_prefill_gemv_smalln_smem<2>");
+    }
     const dim3 grid(q4::qw4_ceil_div(p.n, 8u), q4::qw4_ceil_div(p.rows, QW4_MAX_ROWS));
     q4::qw4_prefill_gemv_rows<<<grid, dim3(256), 0, as_stream(stream)>>>(x, w, y, hc_x, hc_inj, p);
     return last_launch("qw4_prefill_gemv_rows");
+}
+
+template <typename F>
+static void probe_local_v15(F* fn, const char* name, uint32_t* mx, uint32_t* n, Status* st) {
+    if (!st->ok()) return;
+    cudaFuncAttributes fa{};
+    const cudaError_t e = cudaFuncGetAttributes(&fa, fn);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        *st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        return;
+    }
+    const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+    *mx = lb > *mx ? lb : *mx;
+    ++*n;
+}
+
+Status prefill_v15_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels) {
+    uint32_t mx = 0u, n = 0u;
+    Status   st = Status::Ok();
+    probe_local_v15(q4::qw4_prefill_gemv_smalln_le8, "qw4_prefill_gemv_smalln_le8", &mx, &n, &st);
+    probe_local_v15(q4::qw4_prefill_gemv_smalln_smem<1u>, "qw4_prefill_gemv_smalln_smem<1>", &mx, &n, &st);
+    probe_local_v15(q4::qw4_prefill_gemv_smalln_smem<2u>, "qw4_prefill_gemv_smalln_smem<2>", &mx, &n, &st);
+    if (max_local != nullptr) *max_local = mx;
+    if (n_kernels != nullptr) *n_kernels = n;
+    return st;
 }
 
 Status launch_prefill_moe_experts(void* stream, const MoeGroupLaunch& m) {

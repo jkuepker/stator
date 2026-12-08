@@ -9,6 +9,7 @@
 
 #include "cache/blake3.hpp"
 #include "cache/cache_internal.hpp"
+#include "cache/kv_pool_views.hpp"
 #include "cache/suffix_automaton.hpp"
 #include "stator/kv_cache.hpp"
 #include "stator/tokenizer.hpp"
@@ -776,6 +777,122 @@ void prop_simdjson_schema_type_arrays_and_canon(PropRng& rng) {
     std::printf("  -> PASS (256 type-array schemas & nested canonicalization verified)\n");
 }
 
+// ----------------------------------------------------------------------------
+// PROP 7: v0.15 device-allocated KV slab (`STATOR_NO_V15_KV_DEVICE`) COW + prefix roundtrip
+// ----------------------------------------------------------------------------
+void prop_kv_device_slab_roundtrip(PropRng& rng) {
+    std::printf("[PROP 7] Device KV slab (`alloc_device` vs `STATOR_NO_V15_KV_DEVICE=1`) COW & page-view parity...\n");
+    std::unique_ptr<CudaDevice> dev;
+    std::unique_ptr<CudaStream> stream;
+    if (!CudaDevice::create(&dev, 0).ok() || !CudaStream::create(*dev, &stream).ok()) {
+        std::printf("  -> SKIP (no CUDA device)\n");
+        return;
+    }
+
+    struct MiniCodec final : public RecurrentStateCodec {
+        ModelFamily family() const noexcept override { return ModelFamily::Qwen4; }
+        uint16_t layout_version() const noexcept override { return 1u; }
+        uint32_t resume_granularity() const noexcept override { return 64u; }
+        uint32_t max_resume_backoff() const noexcept override { return 64u; }
+        uint32_t min_pass_rows() const noexcept override { return 1u; }
+        bool     is_snapshot_boundary(int32_t) const noexcept override { return true; }
+        uint64_t snapshot_bytes(const SequenceKVState&, uint32_t) const noexcept override { return 0u; }
+        Status   capture(const SequenceKVState&, CudaStream&, uint32_t, RecurrentStateSnapshot*) override {
+            return Status::Ok();
+        }
+        Status   restore(SequenceKVState&, CudaStream&, const RecurrentStateSnapshot&, uint32_t) override {
+            return Status::Ok();
+        }
+    } codec;
+
+    KVGeometrySpec gs{};
+    gs.num_full_layers      = 2;
+    gs.num_kv_heads         = 2;
+    gs.head_dim             = 64;
+    gs.index_key_dim        = 0;
+    gs.index_compress_ratio = 0;
+    KVPoolGeometry geom{};
+    PROP_ASSERT(KVPoolGeometry::compute(gs, KVDtype::BF16, 64, &geom).ok(), "KVPoolGeometry::compute failed");
+
+    const char* prev_kv_dev = std::getenv("STATOR_NO_V15_KV_DEVICE");
+    const bool  had_kv_dev  = prev_kv_dev != nullptr;
+    const std::string sav   = had_kv_dev ? std::string(prev_kv_dev) : std::string();
+
+    std::vector<std::vector<uint8_t>> mode_reads(2);
+    for (int mode = 0; mode < 2; ++mode) {
+        if (mode == 0) {
+            unsetenv("STATOR_NO_V15_KV_DEVICE");
+        } else {
+            setenv("STATOR_NO_V15_KV_DEVICE", "1", 1);
+        }
+        EngineConfig cfg{};
+        cfg.max_num_seqs          = 4;
+        cfg.max_model_len         = 256;
+        cfg.kv_page_tokens        = 64;
+        cfg.kv_budget_bytes       = 16ULL * 1024 * 1024;
+        cfg.kv_dtype              = KVDtype::BF16;
+        cfg.enable_prefix_cache   = true;
+        cfg.enable_ring_snapshots = false;
+
+        Hash256 fp = blake3_hash("prop-kv-dev", 11);
+        std::unique_ptr<KVCacheManager> mgr;
+        PROP_ASSERT(KVCacheManager::create(*dev, cfg, geom, &codec, fp, &mgr).ok(), "KVCacheManager::create failed");
+
+        SequenceKVState* s1 = nullptr;
+        PROP_ASSERT(mgr->acquire_slot(1, &s1).ok(), "acquire slot 1");
+        PROP_ASSERT(mgr->ensure_capacity(*s1, 96).ok(), "ensure_capacity s1");
+
+        // Write deterministic pattern into K plane of layer 0 for page 0 & page 1 on GPU.
+        const FullLayerKVViews kv0 = get_full_layer_kv_views(*mgr, *s1, 0);
+        PROP_ASSERT(kv0.kv_cache_k.valid(), "kv_cache_k valid");
+        const uint64_t plane_bytes = static_cast<uint64_t>(gs.num_kv_heads) * 64u * gs.head_dim * 2u;
+        std::vector<uint8_t> pat0(static_cast<size_t>(plane_bytes));
+        for (size_t i = 0; i < pat0.size(); ++i) {
+            pat0[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+        }
+        const uint64_t off_p0 = static_cast<uint64_t>(s1->full_page_ids[0]) * plane_bytes;
+        const uint64_t off_p1 = static_cast<uint64_t>(s1->full_page_ids[1]) * plane_bytes;
+        PROP_ASSERT(stream->copy_h2d_async(kv0.kv_cache_k.slice(off_p0, plane_bytes), pat0.data(), plane_bytes).ok(),
+                    "h2d p0");
+        PROP_ASSERT(stream->copy_h2d_async(kv0.kv_cache_k.slice(off_p1, plane_bytes), pat0.data(), plane_bytes).ok(),
+                    "h2d p1");
+        PROP_ASSERT(stream->synchronize().ok(), "sync after h2d");
+
+        s1->seq_len = 96;
+        std::vector<int32_t> toks(96);
+        for (uint32_t i = 0; i < 96; ++i) toks[i] = static_cast<int32_t>(1000 + i);
+        PROP_ASSERT(mgr->capture_prompt_snapshot(*s1, *stream, toks.data(), 96).ok(), "capture s1");
+
+        // Acquire second slot matching 64 tokens + extra token -> COW copies tail page if shared.
+        SequenceKVState* s2 = nullptr;
+        PROP_ASSERT(mgr->acquire_slot(2, &s2).ok(), "acquire slot 2");
+        PrefixMatch m{};
+        std::vector<int32_t> cont(toks.begin(), toks.begin() + 64);
+        cont.push_back(9999);
+        PROP_ASSERT(mgr->lookup_and_restore(*s2, *stream, cont.data(), static_cast<uint32_t>(cont.size()), &m).ok(),
+                    "restore s2");
+        PROP_ASSERT(m.matched_tokens == 64 && s2->full_page_ids.size() == 1, "matched 64");
+        PROP_ASSERT(mgr->ensure_capacity(*s2, 128).ok(), "ensure_capacity s2");
+
+        // Verify page 0 & page 1 from s1 are intact and readable from GPU/managed slab.
+        const uint64_t off_chk = static_cast<uint64_t>(s1->full_page_ids[0]) * plane_bytes;
+        mode_reads[mode].resize(static_cast<size_t>(plane_bytes));
+        PROP_ASSERT(stream->copy_d2h_async(mode_reads[mode].data(), kv0.kv_cache_k.slice(off_chk, plane_bytes),
+                                           plane_bytes).ok(),
+                    "d2h verify");
+        PROP_ASSERT(stream->synchronize().ok(), "sync after d2h");
+        PROP_ASSERT(mode_reads[mode] == pat0, "kv pool device/managed contents match uploaded pattern");
+        mgr->release_slot(1);
+        mgr->release_slot(2);
+    }
+    if (had_kv_dev) setenv("STATOR_NO_V15_KV_DEVICE", sav.c_str(), 1);
+    else unsetenv("STATOR_NO_V15_KV_DEVICE");
+
+    PROP_ASSERT(mode_reads[0] == mode_reads[1], "alloc_device and alloc_managed modes produce byte-identical KV data");
+    (void)rng;
+    std::printf("  -> PASS (alloc_device vs alloc_managed byte-identical)\n");
+}
+
 } // namespace
 
 int main() {
@@ -790,6 +907,7 @@ int main() {
     prop_wht_and_suffix_automaton(rng);
     prop_ssd_unaligned_zero_padding(rng);
     prop_simdjson_schema_type_arrays_and_canon(rng);
+    prop_kv_device_slab_roundtrip(rng);
 
     if (g_failures == 0) {
         std::printf("=== ALL CACHE & TOKENIZER PROPERTY TESTS PASSED ===\n");

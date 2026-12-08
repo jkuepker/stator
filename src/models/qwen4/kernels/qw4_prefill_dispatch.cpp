@@ -131,6 +131,10 @@ bool gdn_chunk_tc_enabled() noexcept {
     return !env_value_disables(std::getenv(kGdnChunkTcDisableEnv)); // re-read on every call
 }
 
+bool gdn_bf16_tc_enabled() noexcept {
+    return !env_value_disables(std::getenv(kGdnBf16DisableEnv)); // re-read on every call
+}
+
 // =================================================================================================================
 // Dense BF16 GEMM (+ HcWrite)
 // =================================================================================================================

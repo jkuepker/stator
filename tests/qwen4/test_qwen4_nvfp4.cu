@@ -1274,18 +1274,25 @@ void test_rows_exact() {
 // =================================================================================================================
 void test_moe_mma() {
     section("GPU: nvfp4_moe_mma vs nvfp4_moe_exact_chunked (rel_l2 <= 4e-3, max_abs <= 2e-2; routing bitwise)");
-    // Isolate W4A16 MMA contract from v0.10.0 default W4A8 MoE prefill (tested separately in test_qwen4_prefill_mma).
+    // Isolate W4A16 MMA contract from v0.10.0 default W4A8 MoE prefill and v0.15 TC router.
     const char* prev_w4a8 = std::getenv("STATOR_NO_V10_MOE_W4A8");
     const std::string prev_w4a8_str = prev_w4a8 != nullptr ? prev_w4a8 : "";
+    const char* prev_rtc = std::getenv("STATOR_NO_V15_ROUTER_TC");
+    const std::string prev_rtc_str = prev_rtc != nullptr ? prev_rtc : "";
     setenv("STATOR_NO_V10_MOE_W4A8", "1", 1);
+    setenv("STATOR_NO_V15_ROUTER_TC", "1", 1);
     struct EnvRestore {
         bool had;
         std::string val;
+        bool had_rtc;
+        std::string val_rtc;
         ~EnvRestore() {
             if (had) setenv("STATOR_NO_V10_MOE_W4A8", val.c_str(), 1);
             else unsetenv("STATOR_NO_V10_MOE_W4A8");
+            if (had_rtc) setenv("STATOR_NO_V15_ROUTER_TC", val_rtc.c_str(), 1);
+            else unsetenv("STATOR_NO_V15_ROUTER_TC");
         }
-    } env_restore{prev_w4a8 != nullptr, prev_w4a8_str};
+    } env_restore{prev_w4a8 != nullptr, prev_w4a8_str, prev_rtc != nullptr, prev_rtc_str};
     struct Cfg {
         uint32_t              E, topk, D, I, Is;
         Router                mode;
@@ -2090,6 +2097,7 @@ void test_v11_gpu() {
         Buf  o[2] = {make_buf(uint64_t(c.R) * c.D * 2u), make_buf(uint64_t(c.R) * c.D * 2u)};
         Buf  h[2] = {upload(act.hc0), upload(act.hc0)};
         bool took = es.ok();
+        if (c.R > 32u) setenv("STATOR_NO_V15_ROUTER_TC", "1", 1);
         for (uint32_t v = 0u; v < 2u; ++v) {
             Buf ws = make_buf(nv::nvfp4_group_ws_bytes(c.R, c.topk, c.E));
             v11_flag(c.env, v == 1u);
@@ -2100,6 +2108,7 @@ void test_v11_gpu() {
                    e.ok() && guards_ok(ws);
             v11_flag(c.env, false);
         }
+        if (c.R > 32u) unsetenv("STATOR_NO_V15_ROUTER_TC");
         const bool routing = same(S[0].logits, Sr.logits, uint64_t(c.R) * c.E * 2u) &&
                              same(S[1].logits, Sr.logits, uint64_t(c.R) * c.E * 2u) &&
                              same(S[0].ids, Sr.ids, uint64_t(c.R) * c.topk * 4u) &&

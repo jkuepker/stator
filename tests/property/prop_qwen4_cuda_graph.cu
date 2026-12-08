@@ -19,6 +19,8 @@
 //      [0, N) U [V - 512, V) (planted tail peaks found, peaks in [N, V - 512) ignored, in-shortlist / tail ties -> lowest
 //      id); N == 0 (default argument) and N + 512 >= V scan the full vocabulary.
 //   8. Host-only: draft_shortlist_enabled() / draft_shortlist_size() env parsing edge cases (runs without a GPU).
+//   9. v0.15 L2 persistence reset property: configure_l2_persistence sets limit <= max_persist, and
+//      reset_l2_persistence() unconditionally restores cudaLimitPersistingL2CacheSize == 0 across randomized sizes.
 //
 // Exit code: 0 = all pass, 1 = failure, 77 = no CUDA device.
 
@@ -1313,6 +1315,48 @@ bool prop_draft_shortlist_env() {
     return ok;
 }
 
+bool prop_l2_persistence_reset(CudaDevice& dev, const stator::prop::Config& cfg) {
+    std::unique_ptr<CudaStream> stream;
+    if (!CudaStream::create(dev, &stream).ok() || stream == nullptr) {
+        std::printf("[prop] L2 persistence reset: FAIL (CudaStream::create)\n");
+        return false;
+    }
+    int max_persist = 0;
+    (void)cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev.caps().device_id);
+    if (max_persist <= 0) {
+        (void)cudaGetLastError();
+        std::printf("[prop] L2 persistence reset: SKIP (no persisting L2 support)\n");
+        return true;
+    }
+    CudaBuffer buf;
+    if (!dev.alloc_device(4ULL * 1024 * 1024, 256, &buf).ok()) {
+        std::printf("[prop] L2 persistence reset: FAIL (alloc_device)\n");
+        return false;
+    }
+    static const uint64_t kSizes[] = {0ULL, 65536ULL, 1ULL << 20, 18ULL << 20, 64ULL << 20, 1ULL << 40};
+    Rng rng(cfg.seed ^ 0x4C325245534554ULL);
+    const uint32_t trials = std::max<uint32_t>(16u, std::min<uint32_t>(cfg.trials, 64u));
+    bool ok = true;
+    for (uint32_t t = 0; t < trials && ok; ++t) {
+        const uint64_t req_bytes = (t < 6u) ? kSizes[t] : ((1ULL + rng.below(256u)) << 16);
+        uint64_t       applied   = 999u;
+        const Status   cs        = configure_l2_persistence(dev, *stream, buf.view().dev_ptr<void>(), req_bytes, &applied);
+        const Status   rs        = reset_l2_persistence(*stream);
+        size_t         lim       = 12345u;
+        const cudaError_t ge     = cudaDeviceGetLimit(&lim, cudaLimitPersistingL2CacheSize);
+        if (!cs.ok() || !rs.ok() || ge != cudaSuccess || lim != 0u) {
+            std::printf("  FAIL L2 reset trial=%u req=%llu cs=%d rs=%d ge=%d lim=%zu\n", t,
+                        static_cast<unsigned long long>(req_bytes), cs.ok() ? 1 : 0, rs.ok() ? 1 : 0,
+                        static_cast<int>(ge), lim);
+            (void)cudaGetLastError();
+            ok = false;
+        }
+    }
+    std::printf("[prop] L2 persistence reset (cudaLimitPersistingL2CacheSize == 0 after reset): %u trials -> %s\n",
+                trials, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1344,6 +1388,7 @@ int main(int argc, char** argv) {
     ok = prop_attn_vec256(*dev, cfg) && ok;
     ok = prop_head_screen_tier1_4096(*dev, cfg) && ok;
     ok = prop_draft_shortlist(*dev, cfg) && ok;
+    ok = prop_l2_persistence_reset(*dev, cfg) && ok;
     std::printf("\n%s\n", ok ? "ALL PROPERTIES PASS" : "PROPERTY FAILURES");
     return ok ? 0 : 1;
 }

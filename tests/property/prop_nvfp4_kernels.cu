@@ -1036,18 +1036,25 @@ void prop_fp64_oracle(uint32_t trials) {
 void prop_mma(uint32_t trials) {
     section("P3 nvfp4_moe_mma ~ nvfp4_moe_exact_chunked (bitwise routing + HcWrite)");
     begin_property(3);
-    // Isolate W4A16 MMA contract from v0.10.0 default W4A8 MoE prefill (tested separately in test_qwen4_prefill_mma).
+    // Isolate W4A16 MMA contract from v0.10.0 default W4A8 MoE prefill and v0.15 TC router.
     const char*         prev_w4a8 = std::getenv("STATOR_NO_V10_MOE_W4A8");
     const std::string   prev_w4a8_str = prev_w4a8 != nullptr ? prev_w4a8 : "";
+    const char*         prev_rtc = std::getenv("STATOR_NO_V15_ROUTER_TC");
+    const std::string   prev_rtc_str = prev_rtc != nullptr ? prev_rtc : "";
     setenv("STATOR_NO_V10_MOE_W4A8", "1", 1);
+    setenv("STATOR_NO_V15_ROUTER_TC", "1", 1);
     struct EnvRestoreP3 {
         bool        had;
         std::string val;
+        bool        had_rtc;
+        std::string val_rtc;
         ~EnvRestoreP3() {
             if (had) setenv("STATOR_NO_V10_MOE_W4A8", val.c_str(), 1);
             else unsetenv("STATOR_NO_V10_MOE_W4A8");
+            if (had_rtc) setenv("STATOR_NO_V15_ROUTER_TC", val_rtc.c_str(), 1);
+            else unsetenv("STATOR_NO_V15_ROUTER_TC");
         }
-    } env_restore{prev_w4a8 != nullptr, prev_w4a8_str};
+    } env_restore{prev_w4a8 != nullptr, prev_w4a8_str, prev_rtc != nullptr, prev_rtc_str};
     static const uint32_t kE[] = {8, 16, 32, 64, 128, 256};
     for (uint32_t t = 0; t < trials; ++t) {
         const bool     skew = g_rng.below(4u) == 0u;
@@ -1450,11 +1457,17 @@ void prop_adaptive_bm(uint32_t trials) {
             continue;
         }
         Status     e;
-        if (c.bm >= 32u) setenv("STATOR_NO_V10_MOE_W4A8", "1", 1);
+        if (c.bm >= 32u) {
+            setenv("STATOR_NO_V10_MOE_W4A8", "1", 1);
+            setenv("STATOR_NO_V15_ROUTER_TC", "1", 1);
+        }
         const bool took =
             run_mma(layer_args(m, St, act.xb.view(), o_tc.view(), h_tc.view(), act.injb.view(), c.rows, hc, hf), ws,
                     &e);
-        if (c.bm >= 32u) unsetenv("STATOR_NO_V10_MOE_W4A8");
+        if (c.bm >= 32u) {
+            unsetenv("STATOR_NO_V10_MOE_W4A8");
+            unsetenv("STATOR_NO_V15_ROUTER_TC");
+        }
         if (!check(took && e.ok(), "%s: taken (%s)", nm.c_str(), e.message.c_str())) {
             continue;
         }
@@ -1769,10 +1782,12 @@ void prop_grouped_gemv_and_bm32(uint32_t trials) {
                           true);
             Status     e;
             setenv("STATOR_NO_V10_MOE_W4A8", "1", 1);
+            setenv("STATOR_NO_V15_ROUTER_TC", "1", 1);
             const bool took =
                 run_mma(layer_args(m, St, act.xb.view(), o_tc.view(), h_tc.view(), act.injb.view(), c.rows, hc, hf),
                         ws, &e);
             unsetenv("STATOR_NO_V10_MOE_W4A8");
+            unsetenv("STATOR_NO_V15_ROUTER_TC");
             if (!check(es.ok() && took && e.ok(), "%s: taken (%s)", nm.c_str(), e.message.c_str())) {
                 continue;
             }
@@ -4886,17 +4901,28 @@ void p14_w4a8_fast(uint32_t trials) {
     const bool        had_w4a8  = prev_w4a8 != nullptr;
     const std::string sav_w4a8  = had_w4a8 ? std::string(prev_w4a8) : std::string();
     unsetenv("STATOR_NO_V10_MOE_W4A8");
+    const char*       prev_rtc  = std::getenv("STATOR_NO_V15_ROUTER_TC");
+    const bool        had_rtc   = prev_rtc != nullptr;
+    const std::string sav_rtc   = had_rtc ? std::string(prev_rtc) : std::string();
+    setenv("STATOR_NO_V15_ROUTER_TC", "1", 1);
     struct Restore {
         bool        had;
         std::string val;
+        bool        had_r;
+        std::string val_r;
         ~Restore() {
             if (had) {
                 setenv("STATOR_NO_V10_MOE_W4A8", val.c_str(), 1);
             } else {
                 unsetenv("STATOR_NO_V10_MOE_W4A8");
             }
+            if (had_r) {
+                setenv("STATOR_NO_V15_ROUTER_TC", val_r.c_str(), 1);
+            } else {
+                unsetenv("STATOR_NO_V15_ROUTER_TC");
+            }
         }
-    } restore{had_w4a8, sav_w4a8};
+    } restore{had_w4a8, sav_w4a8, had_rtc, sav_rtc};
     for (uint32_t ci = 0u; ci < 3u; ++ci) {
         const C& c = kC[ci];
         if (ci == 2u && trials < 2u) {
@@ -5695,6 +5721,50 @@ int main(int argc, char** argv) {
                 prop_vec16(g_trials);
                 prop_v11(g_trials);
                 prop_v12(g_trials);
+                // P16 v0.15 MoE TC router (STATOR_NO_V15_ROUTER_TC unset vs =1) for R > 32
+                {
+                    section("P16 v0.15 MoE TC router vs exact SIMT router (R > 32, <= 1e-2 BF16 tol)");
+                    const uint32_t kTcR[] = {33u, 64u, 128u, 256u};
+                    const uint32_t kTcE[] = {64u, 128u, 256u};
+                    for (uint32_t ci = 0u; ci < 3u; ++ci) {
+                        const uint32_t R = kTcR[ci % 4u], E = kTcE[ci % 3u], topk = 8u, D = 128u, I = 128u;
+                        const QMoe     m = make_qmoe(E, topk, D, I, 64u, Router::Normal);
+                        Act            act = make_act(R, D);
+                        Scr            S_tc = make_scr(m, R), S_ref = make_scr(m, R);
+                        Buf            o_tc = make_buf(uint64_t(R) * D * 2u), o_ref = make_buf(uint64_t(R) * D * 2u);
+                        Buf            h_tc = upload(act.hc0), h_ref = upload(act.hc0);
+                        Buf            ws = make_buf(nv::nvfp4_group_ws_bytes(R, topk, E));
+                        Status         e1, e2;
+                        unsetenv("STATOR_NO_V15_ROUTER_TC");
+                        const bool tk1 = run_mma(layer_args(m, S_tc, act.xb.view(), o_tc.view(), h_tc.view(),
+                                                            act.injb.view(), R, false, false),
+                                                 ws, &e1);
+                        setenv("STATOR_NO_V15_ROUTER_TC", "1", 1);
+                        const bool tk2 = run_mma(layer_args(m, S_ref, act.xb.view(), o_ref.view(), h_ref.view(),
+                                                            act.injb.view(), R, false, false),
+                                                 ws, &e2);
+                        unsetenv("STATOR_NO_V15_ROUTER_TC");
+                        check(tk1 && tk2 && e1.ok() && e2.ok() && guards_ok(o_tc) && guards_ok(ws),
+                              "P16 router TC rows=%u E=%u: both taken (%s / %s)", R, E, e1.message.c_str(),
+                              e2.message.c_str());
+                        if (tk1 && tk2 && e1.ok() && e2.ok()) {
+                            const uint16_t* lt = S_tc.logits.as<uint16_t>();
+                            const uint16_t* lr = S_ref.logits.as<uint16_t>();
+                            tol(fmt("P16 logits rows=%u E=%u", R, E),
+                                measure(size_t(R) * E, [&](size_t i) { return double(bf2f(lt[i])); },
+                                        [&](size_t i) { return double(bf2f(lr[i])); }),
+                                1e-2, 4e-3);
+                        }
+                    }
+                }
+                // Mixed QuantKind shared-expert gate/up regression (a.sh_gate_quant != a.sh_up_quant)
+                {
+                    section("P16b mixed sh_gate!=sh_up QuantKind regression check");
+                    moe_shared_case("P16b mixed sh_gate!=sh_up (FP8,NVFP4)", 64u, QuantKind::FP8_PerRow,
+                                    QuantKind::NVFP4_G16, QuantKind::None, false);
+                    moe_shared_case("P16b mixed sh_gate!=sh_up (NVFP4,FP8)", 64u, QuantKind::NVFP4_G16,
+                                    QuantKind::FP8_PerRow, QuantKind::None, false);
+                }
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 f8::release_resources();

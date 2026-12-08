@@ -77,6 +77,7 @@ Status fp8row_v14_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels)
 
 namespace stator::qwen4::prefill::detail {
 Status qsa_prefill_v13_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
+Status prefill_v15_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
 }
 
 namespace {
@@ -2443,6 +2444,164 @@ void prop_v14_fp8_raw_bf16() {
     unsetenv(f8r::kOuterVecDisableEnv);
 }
 
+// =================================================================================================================
+// P14: v0.15 small-N vectorized GEMV (qw4_prefill_gemv_smalln_le8 / smalln_smem) 0-bit parity + LOCAL: 0
+// =================================================================================================================
+void prop_v15_smalln_vec8() {
+    section("P14 v0.15 small-N prefill GEMV (N <= 64, rows >= 32): 0-bit parity vs SIMT rollback + LOCAL: 0");
+    struct Case {
+        uint32_t rows, n, k;
+        bool     hc, out_f32;
+    };
+    static const Case kCases[] = {
+        {32u, 1u, 128u, false, false},
+        {33u, 4u, 256u, true, false},
+        {64u, 8u, 192u, false, true},
+        {129u, 16u, 128u, true, false},
+        {65u, 32u, 256u, false, false},
+        {96u, 32u, 128u, false, true},
+        {48u, 64u, 128u, true, false},
+    };
+    for (size_t ci = 0u; ci < sizeof(kCases) / sizeof(kCases[0]); ++ci) {
+        const Case& c = kCases[ci];
+        Proj        p = make_proj(c.rows, c.n, c.k, c.k, c.hc, c.out_f32);
+        const std::string nm = fmt("P14[%zu] rows=%u N=%u K=%u hc=%d f32=%d", ci, c.rows, c.n, c.k, int(c.hc),
+                                   int(c.out_f32));
+        bool took_fast = false, took_ref = false;
+        Status ef, er;
+        unsetenv("STATOR_NO_V15_ROUTER_TC");
+        (void)run_frame([&](CudaStream& s) {
+            took_fast = pf::prefill_bf16_gemv_rows(s, proj_args(p, p.y_tc, p.hc_tc), &ef);
+            return ef;
+        });
+        setenv("STATOR_NO_V15_ROUTER_TC", "1", 1);
+        (void)run_frame([&](CudaStream& s) {
+            took_ref = pf::prefill_bf16_gemv_rows(s, proj_args(p, p.y_ref, p.hc_ref), &er);
+            return er;
+        });
+        unsetenv("STATOR_NO_V15_ROUTER_TC");
+        const uint64_t yb = uint64_t(c.rows) * c.n * (c.out_f32 ? 4u : 2u);
+        const uint64_t hb = c.hc ? uint64_t(c.rows) * kHc * c.n * 2u : 0u;
+        check(took_fast && took_ref && ef.ok() && er.ok() && same(p.y_tc, p.y_ref, yb) &&
+                  (!c.hc || same(p.hc_tc, p.hc_ref, hb)) && guards_ok(p.y_tc) && guards_ok(p.hc_tc),
+              "%s: 0-bit parity + canaries intact (%s / %s)", nm.c_str(), ef.message.c_str(), er.message.c_str());
+    }
+    uint32_t     mx = 999u, nk = 0u;
+    const Status st = pf::detail::prefill_v15_local_bytes_for_test(&mx, &nk);
+    check(st.ok() && nk == 3u && mx == 0u,
+          "P14 qw4_prefill_gemv_smalln_{le8,smem<1>,smem<2>} (%u kernels): max localSizeBytes = %u (LOCAL: 0) (%s)",
+          nk, mx, st.message.c_str());
+}
+
+void prop_v15_gdn_bf16() {
+    section("P15 v0.15 GDN m16n8k16 BF16 TC prefill (LOCAL: 0, live toggle, accuracy, 64-tok split invariance)");
+    uint32_t     mx = 999u, nk = 0u;
+    const Status lst = pf::detail::gdn_v15_local_bytes_for_test(&mx, &nk);
+    check(lst.ok() && nk == 2u && mx == 0u,
+          "P15 qw4_gdn_chunk_{prep,scan}_bf16_tc (%u kernels): max localSizeBytes = %u (LOCAL: 0) (%s)", nk, mx,
+          lst.message.c_str());
+
+    const char*       prev_env = std::getenv(pf::kGdnBf16DisableEnv);
+    const bool        had_env  = prev_env != nullptr;
+    const std::string sav_env  = had_env ? std::string(prev_env) : std::string();
+    unsetenv(pf::kGdnBf16DisableEnv);
+    const bool on0 = pf::gdn_bf16_tc_enabled();
+    setenv(pf::kGdnBf16DisableEnv, "1", 1);
+    const bool off1 = !pf::gdn_bf16_tc_enabled();
+    setenv(pf::kGdnBf16DisableEnv, "0", 1);
+    const bool on2 = pf::gdn_bf16_tc_enabled();
+    unsetenv(pf::kGdnBf16DisableEnv);
+    check(on0 && off1 && on2 && pf::gdn_bf16_tc_enabled(),
+          "P15 STATOR_NO_V15_GDN_BF16 live toggle works (on=%d off=%d zero=%d)", int(on0), int(off1), int(on2));
+
+    struct GdnB16Case {
+        uint32_t tokens;
+        float    g_lo, g_hi;
+    };
+    static constexpr GdnB16Case kCases[] = {
+        {64u, -0.8f, -0.02f},
+        {128u, -3.0f, -0.001f}, // wide decay dynamic range
+        {257u, -1.2f, -0.05f},  // partial final chunk + >4 chunks
+        {1024u, -0.6f, -0.01f}, // 16-chunk long-context accumulation
+    };
+    for (size_t ci = 0u; ci < sizeof(kCases) / sizeof(kCases[0]); ++ci) {
+        const GdnB16Case& c       = kCases[ci];
+        const uint32_t    hk      = 2u;
+        const uint32_t    hv      = 4u;
+        const uint32_t    width   = 2u * hk * QW4_GDN_DK + hv * QW4_GDN_DV;
+        const size_t      sfloats = size_t(hv) * QW4_GDN_DK * QW4_GDN_DV;
+
+        const Buf qkv  = upload(rand_bf16(size_t(c.tokens) * width, -0.8f, 0.8f));
+        const Buf beta = upload(rand_f32(size_t(c.tokens) * hv, 0.05f, 0.95f));
+        const Buf gg   = upload(rand_f32(size_t(c.tokens) * hv, c.g_lo, c.g_hi));
+        const Buf sin  = upload(rand_f32(sfloats, -0.25f, 0.25f));
+
+        const Buf work_tc  = make_buf(gdn_chunk_work_bytes(c.tokens, hv));
+        const Buf work_ref = make_buf(gdn_chunk_work_bytes(c.tokens, hv));
+        const Buf so_tc    = make_buf(sfloats * 4u);
+        const Buf so_ref   = make_buf(sfloats * 4u);
+        const Buf o_tc     = make_buf(uint64_t(c.tokens) * hv * QW4_GDN_DV * 2u);
+        const Buf o_ref    = make_buf(uint64_t(c.tokens) * hv * QW4_GDN_DV * 2u);
+
+        GdnChunkArgs a_tc{qkv.view(), beta.view(), gg.view(), work_tc.view(), sin.view(), so_tc.view(), o_tc.view(),
+                          c.tokens, hv, hk, 0u};
+        GdnChunkArgs a_rf{qkv.view(), beta.view(), gg.view(), work_ref.view(), sin.view(), so_ref.view(), o_ref.view(),
+                          c.tokens, hv, hk, 0u};
+
+        bool   took = false;
+        Status e_tc, e_rf;
+        unsetenv(pf::kGdnBf16DisableEnv);
+        (void)run_frame([&](CudaStream& s) {
+            took = pf::prefill_gdn_chunk(s, a_tc, &e_tc);
+            return e_tc;
+        });
+        e_rf = run_frame([&](CudaStream& s) { return K().gdn_chunk(s, a_rf); });
+
+        size_t bad_nan = 0u;
+        double onum = 0.0, oden = 0.0, omax = 0.0;
+        const size_t n_o = size_t(c.tokens) * hv * QW4_GDN_DV;
+        for (size_t i = 0u; i < n_o; ++i) {
+            const float g = bf2f(o_tc.as<uint16_t>()[i]);
+            const float r = bf2f(o_ref.as<uint16_t>()[i]);
+            if (!std::isfinite(g) || !std::isfinite(r)) {
+                ++bad_nan;
+            } else {
+                const double d = double(g) - double(r);
+                omax           = std::max(omax, std::fabs(d));
+                onum += d * d;
+                oden += double(r) * double(r);
+            }
+        }
+        const double orel = (oden > 0.0) ? std::sqrt(onum / oden) : std::sqrt(onum);
+
+        double snum = 0.0, sden = 0.0, smax = 0.0;
+        for (size_t i = 0u; i < sfloats; ++i) {
+            const float g = so_tc.as<float>()[i];
+            const float r = so_ref.as<float>()[i];
+            if (!std::isfinite(g) || !std::isfinite(r)) {
+                ++bad_nan;
+            } else {
+                const double d = double(g) - double(r);
+                smax           = std::max(smax, std::fabs(d));
+                snum += d * d;
+                sden += double(r) * double(r);
+            }
+        }
+        const double srel = (sden > 0.0) ? std::sqrt(snum / sden) : std::sqrt(snum);
+
+        check(took && e_tc.ok() && e_rf.ok() && bad_nan == 0u && orel <= 2.5e-2 && srel <= 2.5e-2 &&
+                  guards_ok(o_tc) && guards_ok(so_tc) && guards_ok(work_tc),
+              "P15[%zu] tokens=%u: out_rel=%.3e (max=%.3e) state_rel=%.3e (max=%.3e) nonfin=%zu guards=1 (%s / %s)",
+              ci, c.tokens, orel, omax, srel, smax, bad_nan, e_tc.message.c_str(), e_rf.message.c_str());
+    }
+
+    if (had_env) {
+        setenv(pf::kGdnBf16DisableEnv, sav_env.c_str(), 1);
+    } else {
+        unsetenv(pf::kGdnBf16DisableEnv);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2637,6 +2796,8 @@ int main(int argc, char** argv) {
                 prop_v12_mem_vec();
                 prop_v13_fp8_qsa();
                 prop_v14_fp8_raw_bf16();
+                prop_v15_smalln_vec8();
+                prop_v15_gdn_bf16();
                 // P10 (GPU): fp8row_gemm_mma with rows < 128 is BITWISE identical across STATOR_NO_V11_FP8_AUTOTUNE=1
                 // and cold / prewarmed autotune-enabled runs; rows >= 128 runs accurately with clean guards.
                 {

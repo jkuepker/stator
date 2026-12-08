@@ -42,7 +42,7 @@ def render_chart(data: dict, out_path: Path):
     S = 2  # 2x supersampling
     phases_cfg = data.get("phases", [data.get("version", "v0.1.0")])
     tall = len(phases_cfg) >= 10
-    chart_h = (840 if len(phases_cfg) >= 14 else (820 if len(phases_cfg) >= 13 else (800 if len(phases_cfg) >= 12 else (780 if len(phases_cfg) >= 11 else (760 if tall else 700)))))
+    chart_h = (860 if len(phases_cfg) >= 15 else (840 if len(phases_cfg) >= 14 else (820 if len(phases_cfg) >= 13 else (800 if len(phases_cfg) >= 12 else (780 if len(phases_cfg) >= 11 else (760 if tall else 700))))))
     W, H = 1280 * S, chart_h * S
 
     # Modern understated editorial dark-slate palette (no neon glows)
@@ -68,6 +68,7 @@ def render_chart(data: dict, out_path: Path):
         "#FACC15",  # v0.12.0 gold
         "#F472B6",  # v0.13.0 pink
         "#60A5FA",  # v0.14.0 bright blue
+        "#A3E635",  # v0.15.0 electric lime
     ]
 
     img = Image.new("RGB", (W, H), BG)
@@ -143,11 +144,11 @@ def render_chart(data: dict, out_path: Path):
         lx0 = px0 + 22 * S
         lx = lx0
         ly = panel_y + 48 * S
-        f_leg = load_font((9 if len(phases) >= 9 else 10) * S, mono=True) if len(phases) >= 8 else f_badge
+        f_leg = load_font((8 if len(phases) >= 15 else (9 if len(phases) >= 9 else 10)) * S, mono=True) if len(phases) >= 8 else f_badge
         leg_gap = (12 * S) if tall else ((5 * S) if len(phases) >= 9 else ((7 * S) if len(phases) >= 8 else ((14 * S) if len(phases) >= 7 else (24 * S))))
-        sw_sz = (8 * S) if tall else ((7 * S) if len(phases) >= 9 else ((8 * S) if len(phases) >= 8 else (10 * S)))
-        wrap_idx = 7 if len(phases) >= 13 else (6 if len(phases) >= 11 else 5)
-        step_x = (76 * S) if len(phases) >= 14 else ((78 * S) if len(phases) >= 13 else ((88 * S) if len(phases) >= 11 else (104 * S)))
+        sw_sz = (7 * S) if len(phases) >= 15 else ((8 * S) if tall else ((7 * S) if len(phases) >= 9 else ((8 * S) if len(phases) >= 8 else (10 * S))))
+        wrap_idx = 8 if len(phases) >= 15 else (7 if len(phases) >= 13 else (6 if len(phases) >= 11 else 5))
+        step_x = (69 * S) if len(phases) >= 15 else ((76 * S) if len(phases) >= 14 else ((78 * S) if len(phases) >= 13 else ((88 * S) if len(phases) >= 11 else (104 * S))))
         for ph_i, ph_name in enumerate(phases):
             if tall and ph_i == wrap_idx:
                 lx = lx0

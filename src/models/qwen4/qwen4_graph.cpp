@@ -2548,6 +2548,9 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
 
     Q4_TRY(CudaDevice::create(&I.dev, 0));
     Q4_TRY(CudaStream::create(*I.dev, &I.stream));
+    if (!qw4_env_flag_set("STATOR_NO_V15_L2_PERSIST_OFF")) {
+        Q4_TRY(reset_l2_persistence(*I.stream));
+    }
     I.io = make_stream_io(*I.stream);
     Q4_TRY(I.k.init(*I.dev));
 
@@ -2616,7 +2619,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
         (nvfp4_head_screen_enabled() || (I.mtp_on && nvfp4_draft_head_enabled()))) {
         Q4_TRY(head_screen_build_draft_nvfp4(*I.dev, *I.stream, I.w->lm_head, I.V, I.D, &I.head_screen));
     }
-    if (!I.states.empty()) {
+    if (qw4_env_flag_set("STATOR_NO_V15_L2_PERSIST_OFF") && !I.states.empty()) {
         const BufferView l2_buf = !I.states[0]->gdn_state[0].valid()
                                       ? (I.states[0]->qsa_keys.empty() ? BufferView{} : I.states[0]->qsa_keys[0])
                                       : I.states[0]->gdn_state[0];

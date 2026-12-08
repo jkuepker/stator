@@ -1267,6 +1267,10 @@ void prop_gdn_vec_vs_scalar() {
         }
         const uint32_t blk_threads = rollback ? 128u : 256u;
 
+        const char*       prev_bf16 = std::getenv(stator::qwen4::prefill::kGdnBf16DisableEnv);
+        const bool        had_bf16  = prev_bf16 != nullptr;
+        const std::string sav_bf16  = had_bf16 ? std::string(prev_bf16) : std::string();
+        setenv(stator::qwen4::prefill::kGdnBf16DisableEnv, "1", 1); // isolate TF32 <= 2e-3 check below; unset for split invariance
         for (const GdnCase& c : kCases) {
             const uint32_t width   = 2u * c.hk * QW4_GDN_DK + c.hv * QW4_GDN_DV;
             const uint32_t qs      = width + c.qkv_extra_stride;
@@ -3197,6 +3201,10 @@ void prop_v12_tc_prefill() {
             unsetenv("STATOR_NO_V02_TC_PREFILL");
         }
 
+        const char*       prev_bf16 = std::getenv(stator::qwen4::prefill::kGdnBf16DisableEnv);
+        const bool        had_bf16  = prev_bf16 != nullptr;
+        const std::string sav_bf16  = had_bf16 ? std::string(prev_bf16) : std::string();
+        setenv(stator::qwen4::prefill::kGdnBf16DisableEnv, "1", 1); // isolate TF32 <= 2e-3 check below; unset for split invariance
         for (const GdnCase& c : kCases) {
             const uint32_t hk = 2u, hv = 4u;
             const uint32_t width  = 2u * hk * QW4_GDN_DK + hv * QW4_GDN_DV;
@@ -3332,6 +3340,11 @@ void prop_v12_tc_prefill() {
               "(<= 2e-3), disp=%zu nan=%zu guard=%zu%s",
               cases, worst_out_rel, worst_st_rel, bad_disp, bad_nan, bad_guard, first_bad.c_str());
 
+        if (had_bf16) {
+            setenv(stator::qwen4::prefill::kGdnBf16DisableEnv, sav_bf16.c_str(), 1);
+        } else {
+            unsetenv(stator::qwen4::prefill::kGdnBf16DisableEnv);
+        }
         // Chunk-split invariance (interleave vs FIFO parity): splitting at any multiple of 64 MUST be 0-bit identical.
         struct SplitCase {
             uint32_t t1, t2;

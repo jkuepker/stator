@@ -66,7 +66,18 @@ Status set_window(cudaStream_t cs, void* base, uint64_t num_bytes, float hit_rat
 
 Status reset_l2_persistence(CudaStream& stream) {
 #if STATOR_HAS_CUDA
-    return set_window(static_cast<cudaStream_t>(stream.raw_stream()), nullptr, 0, 0.0f, false, nullptr);
+    Status st = set_window(static_cast<cudaStream_t>(stream.raw_stream()), nullptr, 0, 0.0f, false, nullptr);
+    (void)cudaCtxResetPersistingL2Cache();
+    (void)cudaGetLastError();
+    const cudaError_t e = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (!benign_l2_error(e) && st.ok()) {
+            st = Status::Err(ErrorCode::CudaError,
+                             std::string("cudaDeviceSetLimit(PersistingL2CacheSize, 0): ") + cudaGetErrorString(e));
+        }
+    }
+    return st;
 #else
     (void)stream;
     return Status::Ok();

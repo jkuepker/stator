@@ -1,10 +1,20 @@
 # `STATE.md` — `stator`
 
 ## Current Focus
-- **Active Milestone:** Phase 14 (`v0.14.0` — `FP8_RAW_BF16` direct `CUDA_R_16BF` `cuBLASLt` raw output + `qw4_fp8row_epilogue_bf16_vec8`) COMPLETE & VERIFIED on `spark2` (`NVIDIA GB10 / sm_121a`, `121.69 GiB` unified LPDDR5X).
-- **Next Major Phases:** `v0.15.0` targeted decode / MTP / batch push, Multi-Spark `TP=2` over ConnectX-7 RoCE (`spark1,spark2`), and `Inkling2` (`thinkingmachines/Inkling-2-Mini`) bring-up.
+- **Active Milestone:** Phase 15 (`v0.15.0` — Prefill Breakthrough: L2 Persistence Reset + Device KV Pool + Router TC/`smalln_vec8` + BF16 GDN Chunk TC) COMPLETE & VERIFIED on `spark2` (`NVIDIA GB10 / sm_121a`, `121.69 GiB` unified LPDDR5X).
+- **Next Major Phases:** Multi-Spark `TP=2` over ConnectX-7 RoCE (`spark1,spark2`), and `Inkling2` (`thinkingmachines/Inkling-2-Mini`) bring-up.
 
 ## Completed & Key Decisions
+- **`v0.15.0` (`L2_PERSIST_OFF` + `KV_DEVICE` + `ROUTER_TC`/`smalln_vec8` + `GDN_BF16`, `kGdnChunkCallTokens=2048`):**
+  - **Root Causes & Kernels (`qwen4_cuda_graph.cpp`, `qwen4_graph.cpp`, `kv_pool.cpp`, `qw4_nvfp4_dispatch.cpp`, `qw4_prefill_mma.cu`, `qw4_gdn_prefill.cu`, `qw4_prefill_dispatch.*`, `qwen4_constants.hpp`):**
+    1. **`L2_PERSIST_OFF` (`STATOR_NO_V15_L2_PERSIST_OFF=1`):** Reset L2 persisting window and `cudaLimitPersistingL2CacheSize = 0` at startup (`+96.6%` @ 128, `+135.0%` @ 4K prefill, `+15–17%` decode in A-B-B-A `fleetq #17353`).
+    2. **`KV_DEVICE` (`STATOR_NO_V15_KV_DEVICE=1`):** Allocate `full_pool_slab_` via `device_.alloc_device(...)` instead of pinned/managed host memory (`+4.56%` 4K prefill, `+2.0%` decode).
+    3. **`ROUTER_TC` + `smalln_vec8` (`STATOR_NO_V15_ROUTER_TC=1`):** Route `w_router` (`R > 32`) via `lt_gemm_bf16` and vectorize small-N GEMV (`qw4_prefill_gemv_smalln_le8` / `smem<1|2>`, `LOCAL: 0`, `+2.70%` sus / `+2.96%` burst @ 4K).
+    4. **`GDN_BF16` (`STATOR_NO_V15_GDN_BF16=1`) + `kGdnChunkCallTokens=2048`:** `m16n8k16` BF16 TC GDN chunk prep/scan (`~30.5 KiB` SMEM, FP32 state/prefix sums, `LOCAL: 0`) with 2048-token chunking (`+1.62%` @ 4K, `+1.73%` @ 32K).
+    5. **Shared-expert mixed-quant fix (Kept):** Passed `a.sh_gate_quant == a.sh_up_quant` to `run_sh_mma` (`qw4_nvfp4_dispatch.cpp`) + `P16b` regression test (`prop_nvfp4_kernels.cu`).
+  - **Audits, Tests & `KL21` (`spark2` GB10, `2398–2411 MHz`, `43–55 °C`, `11.88–38.56 W`, `earlyoom` active):** `0` warnings (`-DSTATOR_WERROR=ON -j4`), `22/22 ctest` PASS (`#17360`), `0` `TCGEN|UTMA` (`qw4_gdn_prefill`, `qw4_prefill_mma`, `qw4_nvfp4_mma`), `0` `.ftz` on all 4 exact/screen TUs, `LOCAL: 0` / `STACK: 0`, `0` `compute-sanitizer --tool memcheck` errors on all 6 property suites (`prop_qwen4_cuda_graph`, `prop_qwen4_prefill` `509` checks, `prop_cache_tokenizer`, `prop_nvfp4_kernels` `1243` checks, `prop_qwen4_kernels` `90` checks, `prop_batch_longctx`). `KL21` (`#17362`): `short 0.206630` (`82.63%` top1, `10/312` conf_miss, `0` nonfinite) / `long 0.121955` (`81.08%` top1, `4/159` conf_miss, `0` nonfinite). **Live `T=0` `off == mtp` (`thinking=off`): Stage 2 `c=1` `4/4`, Stage 3 (`STATOR_NO_V08_MTP_AUTO_BATCH=1`) `c=1` `4/4` & `c=4` `4/4`.**
+  - **`localeval --spec off` (`bcc9b839`, `80052615`):** `125t` **`604`** (`0.21 s`), `981t` **`2,637`** (`0.37 s`, `5,220` marg), `4,100t` **`3,637`** (`1.13 s`, `4,131` marg, **`+152.4%`**), **`33.9K` `3,421` (`9.90 s` TTFT, `+148.4%`)**, decode `100.1` (`125t`) / `87.8` (`1K`) / `79.8` (`4K`, `80.4` srv) / `121.4` (`32K`), `c=4` `118.7` agg, `c=16` `149.6` agg.
+  - **`localeval --spec mtp` (`d8fffdb5`, `d2165b90`):** `123t` **`560`** (**`128.0`** dec, **`216.5` peak**), `1,001t` **`2,409`** (`4,412` marg, **`112.3`** dec), `4,103t` prefill **`3,480` (`+147.5%`)** / decode **`102.6` (`+20.1%`, `103.4` srv)**, `c=4` `120.0` agg, `c=16` `145.1` agg, **`GSM8K-50 = 0.980` (`49/50`, `0` errors, `140.9` inc. dec, `115.7 s` wall)**.
 - **`v0.1.0` (`3aa80af`):** IEEE-strict eager FP8 MVP (`13/13 ctest`, 0 warnings, `4K prefill 116 tok/s`, `decode 11.5 tok/s`, `c=4 4.5 tok/s`).
 - **`v0.2.0` (`1e24aa2`):** SM121 TC prefill + CUDA Graphs + HeadScreen + `mtp.layers.0` (`18/18 ctest`, `4K prefill 251 tok/s`, `96.0% GSM8K-25`). Diagnosed `977.81 s` NFS PLE bottleneck.
 - **`v0.3.0` (`9b790cd`):** Pre-stacked calibrated NVFP4 + batched CUDA Graphs + `32K` + `--prefault-unwired` (`22/22 ctest`, PLE `0.23–0.36 s`, `4K prefill 335 tok/s`, `decode 29.5 tok/s`, `c=4 24.1 tok/s`, `33.8K 22.9 tok/s`, `92.0% GSM8K-25`).
@@ -36,6 +46,10 @@
   - **`localeval --spec mtp` (`d12a86a3`, `0b7d43c1`):** `4K` prefill **`1,241`** (`+7.4%`), `1K` **`1,073`** (`96.0` dec), `126t` **`100.0` cli (`+5.8%`, `177.1` peak)**, `4K` `77.7` (`91.1` rep3), `c=4` **`73.2` agg (`+13.0%`)**, **`GSM8K-50 = 0.980` (`49/50`, `0` errors, `119.9` inc. dec, `152.3 s` wall)**.!
 
 ## Reverted Losers
+- **`v0.15.0` reverted losers (all 3 pruned after A-B-B-A / `KL21` gates before Step 8):**
+  - `DENSE_FP4` (native `cuBLASLt` `CUDA_R_4F_E2M1` + `VEC16_UE4M3` dense GEMM): Failed `KL21` (`0.267`/`0.157` full, `0.293`/`0.159` `no_qkv`), while `sh_only` was speed-neutral (`<0.5%`). Deleted `qw4_nvfp4_lt_mma.cu` & `prop_qwen4_nvfp4_lt.cu` and removed hooks (kept only the mixed `sh_gate != sh_up` bugfix).
+  - `MOE_FP4` (1-term SM121 `mxf4nvf4` MoE prefill): Failed `KL21` (`0.263`/`0.157` both, `0.262`/`0.139` `GU_ONLY`), regressed `128` (`1,081` vs `1,160`), and only `+1.5%`/`+2.5%` at 4K/32K.
+  - `CHUNK4096` (`kMaxPassRows = 4096` vs `2048`): Speed-neutral (`<1%`: `-0.2%` @ 128, `+0.71%` sus / `+0.37%` burst @ 4K, `+0.32%` @ 32K) at higher scratch memory & chunk latency cost; kept `kGdnChunkCallTokens = 2048` aligned with `kMaxPassRows = 2048`.
 - **`v0.14.0` reverted losers (all 6 reverted before release after initial sweep `#17252` + paired A-B-B-A `#17253` on `spark2`):**
   - `PREFILL_GEMV_TC` (`STATOR_NO_V14_PREFILL_GEMV_TC`, `qw4_prefill_gemv_rows_tiled<8|32>`): `-1.39%` at `128` (`553.5` vs `561.4`), `-0.75%` at `1K` (`1,354.4` vs `1,364.5`), `+0.46%` at `4K` (`1,468.0` vs `1,461.3`), `+0.33%` at `32K` (`1,391.7` vs `1,387.2`).
   - `MOE_COMBINE_PIPE` (`STATOR_NO_V14_MOE_COMBINE_PIPE`, `qw4_moe_combine_vec8_pipe`): `-0.41%` at `c=1` (`77.9` vs `78.2`), noisy `+2.26%` at `c=4` (`110.6` vs `108.2`, where `B2` `[107.0, 110.5]` matched `A`), `+0.18%` at `c=16` (`134.7` vs `134.5`), `-0.38%` on same-trajectory `c=1` MTP (`128.8` vs `129.0`).

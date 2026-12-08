@@ -373,7 +373,7 @@ Status run_sh_exact(const Qwen4Kernels& k, CudaStream& s, const ShProj& p, const
 // MMA-path shared-expert projection. FP8_PerRow: fp8row_gemm_mma (rows >= 16, sh_x_fp8 / sh_x_scale large enough),
 // NVFP4_G16: nvfp4_dense_gemm_w4a8 (rows >= 32), each falling back to its exact GEMV when declined (false + OK).
 // `x_q` (gate / up only, `share_x`): true once a projection's tensor-core path actually quantized `x` (== a.x) into
-// sh_x_fp8 / sh_x_scale, so a later sibling may pass prequantized_x. Never set / read for down (x = sh_h).
+// sh_x_fp8 / sh_x_scale, so a later sibling may pass prequantized_x (only when share_x && a.sh_gate_quant == a.sh_up_quant).
 Status run_sh_mma(void* st, CudaStream& s, const Nvfp4MoeLayerArgs& a, const ShProj& p, const BufferView& x,
                   const BufferView& y, uint32_t rows, bool share_x, bool* x_q) {
     const bool preq = share_x && *x_q;
@@ -1054,14 +1054,23 @@ bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs
     const bool pair_mma  = v11 && pair_router_ok(a, R);
     const bool fuse_mma  = v11 && R <= kNvfp4GemvMaxRows && R < kDenseW4A8MinRows &&
                           a.sh_gate_quant == QuantKind::NVFP4_G16 && a.sh_up_quant == QuantKind::NVFP4_G16;
-    // 1. Router logits + shared-expert scalar gate: bitwise replicas of the exact GEMV (routing == exact path).
+    // 1. Router logits + shared-expert scalar gate: BF16 cuBLASLt Tensor Cores for MoE router when R > 32
+    //    (STATOR_NO_V15_ROUTER_TC rollback; small rows / fallback stay bitwise exact).
     if (pair_mma) {
         QW4N_MTRY(run_pair_router(k, s, a, R));
     } else {
-        QW4N_MTRY(prefill::detail::launch_prefill_gemv_rows(st, gemv_params(R, E, D, D, E),
-                                                            a.x.dev_ptr<const uint16_t>(),
-                                                            a.w_router.dev_ptr<const uint16_t>(),
-                                                            a.logits.dev_ptr<void>(), nullptr, nullptr));
+        bool router_handled = false;
+        if (R > 32u && !prefill::env_value_disables(std::getenv("STATOR_NO_V15_ROUTER_TC"))) {
+            QW4N_MTRY(prefill::detail::lt_gemm_bf16(st, a.x.dev_ptr<const uint16_t>(), D,
+                                                    a.w_router.dev_ptr<const uint16_t>(), a.logits.dev_ptr<void>(), E,
+                                                    R, E, D, /*out_f32=*/false, &router_handled));
+        }
+        if (!router_handled) {
+            QW4N_MTRY(prefill::detail::launch_prefill_gemv_rows(st, gemv_params(R, E, D, D, E),
+                                                                a.x.dev_ptr<const uint16_t>(),
+                                                                a.w_router.dev_ptr<const uint16_t>(),
+                                                                a.logits.dev_ptr<void>(), nullptr, nullptr));
+        }
         QW4N_MTRY(prefill::detail::launch_prefill_gemv_rows(st, gemv_params(R, 1u, D, D, 1u),
                                                             a.x.dev_ptr<const uint16_t>(),
                                                             a.w_sh_gate_scalar.dev_ptr<const uint16_t>(),
@@ -1074,7 +1083,7 @@ bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs
     } else {
         bool x_q = false;
         QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 0u), a.x, a.sh_g, R, true, &x_q));
-        QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 1u), a.x, a.sh_u, R, true, &x_q));
+        QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 1u), a.x, a.sh_u, R, a.sh_gate_quant == a.sh_up_quant, &x_q));
     }
     // 3. Exact routing (any rows): softmax -> top-k (value desc, id asc) -> renormalised BF16 weights.
     const MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, R, E, K, E};
