@@ -23,7 +23,6 @@
 //       (BITWISE == STATOR_NO_V11_FP8_AUTOTUNE=1 across cold/prewarmed restarts), >= 128 selects clear >3% winners,
 //       and randomized +-2% jitter never flips a tie-broken lower heuristic index.
 //   P11 v0.12 memory-bound prefill & batch-decode vectorization:
-//       - qw4_fp8row_epilogue_vec8 vs STATOR_NO_V12_FP8_EPI_VEC=1 (0-bit ==, incl. hc_fuse + fallback alignment)
 //       - qw4_moe_combine_vec8 vs STATOR_NO_V12_MOE_COMBINE_VEC=1 (0-bit ==, rows >= 8 & < 8, hf_bitwise & hc_fuse)
 //       - qw4_hc_mix_vec8 vs STATOR_NO_V12_NORM_HC_VEC=1 (0-bit ==, incl. non-pow2 hc_count & fallback)
 //       - qw4_rmsnorm_vec2048<1,2,4,true> (__ldcs/__stcs streaming for rows >= 32) vs STATOR_NO_V12_NORM_HC_VEC=1
@@ -1467,95 +1466,11 @@ void prop_qsa_sparse_tc(uint32_t extra_trials) {
 // =================================================================================================================
 // P11: v0.12 memory-bound prefill & batch decode vectorization
 // =================================================================================================================
-constexpr const char* kFp8EpiVecDisableEnv    = "STATOR_NO_V12_FP8_EPI_VEC";
 constexpr const char* kMoeCombineVecDisableEnv = "STATOR_NO_V12_MOE_COMBINE_VEC";
 constexpr const char* kNormHcVecDisableEnv     = "STATOR_NO_V12_NORM_HC_VEC";
 
 void prop_v12_mem_vec() {
-    // 1. qw4_fp8row_epilogue_vec8 (Path B) vs STATOR_NO_V12_FP8_EPI_VEC=1 (0-bit identical).
-    {
-        section("P11a qw4_fp8row_epilogue_vec8 == STATOR_NO_V12_FP8_EPI_VEC=1 (0-bit)");
-        struct EpiCase {
-            uint32_t rows, n, k, ys, hs, is, y_off, hc_off;
-            bool     hc_fuse;
-        };
-        const EpiCase cases[] = {
-            {16u, 128u, 128u, 128u, kHc * 128u, kHc, 0u, 0u, false},
-            {17u, 256u, 128u, 264u, kHc * 256u + 8u, kHc + 1u, 0u, 0u, true},
-            {64u, 512u, 256u, 512u, kHc * 512u, kHc, 0u, 0u, true},
-            {128u, 256u, 256u, 256u, kHc * 256u, kHc, 0u, 0u, true},
-            // Unaligned / non-mult-8 fallback cases -> scalar epilogue, still 0-bit identical.
-            {32u, 128u, 128u, 130u, kHc * 128u, kHc, 0u, 0u, false},
-            {32u, 128u, 128u, 128u, kHc * 128u + 2u, kHc, 2u, 2u, true},
-        };
-        setenv(f8r::kOuterVecDisableEnv, "1", 1);
-        setenv(f8r::kFp8AutotuneDisableEnv, "1", 1);
-        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
-            const EpiCase& c   = cases[ci];
-            const Buf      xb  = upload(rand_bf16(size_t(c.rows) * c.k, -1.5f, 1.5f));
-            const Buf      wb  = upload(rand_e4m3(size_t(c.n) * c.k));
-            const Buf      rsb = upload(rand_f32(c.n, 0.25f, 2.0f));
-            const Buf      inj = upload(rand_bf16(size_t(c.rows) * c.is, 0.0f, 2.0f));
-            const std::vector<uint16_t> hx0 = rand_bf16(size_t(c.rows) * c.hs + c.hc_off, -2.0f, 2.0f);
-            const Buf      xfp8 = make_buf(size_t(c.rows) * c.k);
-            const Buf      xsc  = make_buf(c.rows * sizeof(float));
-            const Buf      raw  = make_buf(size_t(c.rows) * c.n * sizeof(float));
-            const uint64_t y_bytes  = uint64_t(c.rows) * c.ys * 2u;
-            const uint64_t hc_bytes = uint64_t(c.rows) * c.hs * 2u;
-            Buf            y_vec    = make_buf(y_bytes + c.y_off);
-            Buf            y_ref    = make_buf(y_bytes + c.y_off);
-            Buf            hc_vec   = upload(hx0);
-            Buf            hc_ref   = upload(hx0);
-
-            auto run_epi = [&](Buf& yout, Buf& hcout, const char* epi_env) -> std::pair<bool, bool> {
-                if (epi_env != nullptr) {
-                    setenv(kFp8EpiVecDisableEnv, epi_env, 1);
-                } else {
-                    unsetenv(kFp8EpiVecDisableEnv);
-                }
-                bool   ran = false;
-                Status me;
-                const Status rst = run_frame([&](CudaStream& s) {
-                    f8r::Fp8RowGemvArgs fa{};
-                    fa.x             = xb.view();
-                    fa.w             = wb.view();
-                    fa.row_scale     = rsb.view();
-                    fa.y             = yout.at(c.y_off, y_bytes);
-                    fa.hc_x          = hcout.at(c.hc_off, hc_bytes);
-                    fa.hc_inj        = inj.view();
-                    fa.x_fp8         = xfp8.view();
-                    fa.x_scale       = xsc.view();
-                    fa.raw_f32       = raw.view();
-                    fa.rows          = c.rows;
-                    fa.n             = c.n;
-                    fa.k             = c.k;
-                    fa.y_stride      = c.ys;
-                    fa.hc_fuse       = c.hc_fuse;
-                    fa.hc_count      = kHc;
-                    fa.hc_row_stride = c.hs;
-                    fa.inj_stride    = c.is;
-                    ran              = f8r::fp8row_gemm_mma(s, fa, &me);
-                    return me;
-                });
-                unsetenv(kFp8EpiVecDisableEnv);
-                return {rst.ok(), ran};
-            };
-
-            const auto r_vec = run_epi(y_vec, hc_vec, nullptr);
-            const auto r_ref = run_epi(y_ref, hc_ref, "1");
-            const bool y_ok  = std::memcmp(y_vec.as<uint8_t>() + c.y_off, y_ref.as<uint8_t>() + c.y_off, size_t(y_bytes)) == 0;
-            const bool h_ok  = !c.hc_fuse ||
-                               std::memcmp(hc_vec.as<uint8_t>() + c.hc_off, hc_ref.as<uint8_t>() + c.hc_off, size_t(hc_bytes)) == 0;
-            check(r_vec.first && r_vec.second && r_ref.first && r_ref.second && y_ok && h_ok &&
-                      guards_ok(y_vec) && guards_ok(y_ref) && guards_ok(hc_vec) && guards_ok(hc_ref),
-                  "P11a[%zu] rows=%u N=%u ys=%u hc=%d off=(%u,%u): vec8 == scalar 0-bit, canaries intact", ci,
-                  c.rows, c.n, c.ys, int(c.hc_fuse), c.y_off, c.hc_off);
-        }
-        unsetenv(f8r::kFp8AutotuneDisableEnv);
-        unsetenv(f8r::kOuterVecDisableEnv);
-    }
-
-    // 2. qw4_moe_combine_vec8 vs STATOR_NO_V12_MOE_COMBINE_VEC=1 (0-bit identical across rows, hf_bitwise, hc_fuse).
+    // 1. qw4_moe_combine_vec8 vs STATOR_NO_V12_MOE_COMBINE_VEC=1 (0-bit identical across rows, hf_bitwise, hc_fuse).
     {
         section("P11b qw4_moe_combine_vec8 == STATOR_NO_V12_MOE_COMBINE_VEC=1 (0-bit)");
         struct CombineCase {
@@ -1837,10 +1752,6 @@ int main(int argc, char** argv) {
     const bool        had_ov_env     = prev_ov != nullptr;
     const std::string saved_ov       = had_ov_env ? std::string(prev_ov) : std::string();
     unsetenv(f8r::kOuterVecDisableEnv);
-    const char*       prev_epi       = std::getenv(kFp8EpiVecDisableEnv);
-    const bool        had_epi_env    = prev_epi != nullptr;
-    const std::string saved_epi      = had_epi_env ? std::string(prev_epi) : std::string();
-    unsetenv(kFp8EpiVecDisableEnv);
     const char*       prev_comb      = std::getenv(kMoeCombineVecDisableEnv);
     const bool        had_comb_env   = prev_comb != nullptr;
     const std::string saved_comb     = had_comb_env ? std::string(prev_comb) : std::string();
@@ -2061,9 +1972,6 @@ int main(int argc, char** argv) {
     }
     if (had_ov_env) {
         setenv(f8r::kOuterVecDisableEnv, saved_ov.c_str(), 1);
-    }
-    if (had_epi_env) {
-        setenv(kFp8EpiVecDisableEnv, saved_epi.c_str(), 1);
     }
     if (had_comb_env) {
         setenv(kMoeCombineVecDisableEnv, saved_comb.c_str(), 1);

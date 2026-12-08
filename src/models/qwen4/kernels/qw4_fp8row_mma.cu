@@ -296,42 +296,6 @@ __global__ void qw4_fp8row_epilogue(const float* raw_f32, const float* x_scale, 
     }
 }
 
-// v0.12 16B-vectorised epilogue (rollback: STATOR_NO_V12_FP8_EPI_VEC=1). Grid(ceil((n / 8) / 256), rows) x 256.
-// Bitwise identical to qw4_fp8row_epilogue via non-ftz qw4f_mul_rn / qw4f_hc_write_elem and q4::qw4_f2bf.
-__global__ void qw4_fp8row_epilogue_vec8(const float* raw_f32, const float* x_scale, const float* row_scale,
-                                         uint16_t* y, uint16_t* hc_x, const uint16_t* hc_inj,
-                                         Qw4Fp8EpilogueParams p) {
-    const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
-    const uint32_t r = blockIdx.y;
-    if (t >= (p.n >> 3) || r >= p.rows) {
-        return;
-    }
-    const float   xs   = __ldg(&x_scale[r]);
-    const float4* raw4 = reinterpret_cast<const float4*>(raw_f32 + uint64_t(r) * uint64_t(p.n) + uint64_t(t) * 8u);
-    const float4* rs4  = reinterpret_cast<const float4*>(row_scale + uint64_t(t) * 8u);
-    const float4  r0   = __ldcs(&raw4[0]);
-    const float4  r1   = __ldcs(&raw4[1]);
-    const float4  w0   = __ldg(&rs4[0]);
-    const float4  w1   = __ldg(&rs4[1]);
-
-    const float rv[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
-    const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
-    uint16_t    yb[8];
-#pragma unroll
-    for (uint32_t j = 0u; j < 8u; ++j) {
-        yb[j] = q4::qw4_f2bf(qw4f_mul_rn(rv[j], qw4f_mul_rn(xs, wv[j])));
-    }
-    const uint4 yq = make_uint4(uint32_t(yb[0]) | (uint32_t(yb[1]) << 16),
-                                uint32_t(yb[2]) | (uint32_t(yb[3]) << 16),
-                                uint32_t(yb[4]) | (uint32_t(yb[5]) << 16),
-                                uint32_t(yb[6]) | (uint32_t(yb[7]) << 16));
-    *reinterpret_cast<uint4*>(y + uint64_t(r) * uint64_t(p.y_stride) + uint64_t(t) * 8u) = yq;
-
-    if (p.hc_fuse != 0u) {
-        qw4f_hc_write_vec8(hc_x, hc_inj, r, t, p.n, p.hc_count, p.hc_row_stride, p.inj_stride, yq);
-    }
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_fp8row_hc_write_bf16: Grid(ceil(chunks / 256), rows) x 256, chunks = n / 8 (vec) or n (scalar).
 // HcWrite X_s <- rA(X_s + rA(y * inj_s)) from the BF16 OUTER_VEC output `y` (non-ftz PTX qw4f_hc_write_elem), 16B
@@ -800,25 +764,9 @@ Status autotune_lt_cands(cudaStream_t st, const LtDescs& d, LtPrepared* prep, co
     return Status::Ok();
 }
 
-bool fp8_epi_vec_disabled() noexcept;
-
 Status launch_fp8row_epilogue(cudaStream_t st, const float* raw_f32, const float* x_scale, const float* row_scale,
                               void* y, uint16_t* hc_x, const uint16_t* hc_inj, const Qw4Fp8EpilogueParams& ep,
                               const char* label) {
-    const uintptr_t raw_addr  = reinterpret_cast<uintptr_t>(raw_f32);
-    const uintptr_t rs_addr   = reinterpret_cast<uintptr_t>(row_scale);
-    const uintptr_t y_addr    = reinterpret_cast<uintptr_t>(y);
-    const uintptr_t hc_x_addr = reinterpret_cast<uintptr_t>(hc_x);
-    const bool      hc_fuse   = (ep.hc_fuse != 0u);
-    const bool      use_vec8  = (ep.out_f32 == 0u) && !fp8_epi_vec_disabled() && (ep.n % 8u == 0u) &&
-                                (ep.y_stride % 8u == 0u) && (!hc_fuse || (ep.hc_row_stride % 8u == 0u)) &&
-                                (raw_addr % 16u == 0u) && (rs_addr % 16u == 0u) && (y_addr % 16u == 0u) &&
-                                (!hc_fuse || (hc_x_addr % 16u == 0u));
-    if (use_vec8) {
-        qw4_fp8row_epilogue_vec8<<<dim3(q4::qw4_ceil_div(ep.n / 8u, 256u), ep.rows), dim3(256), 0, st>>>(
-            raw_f32, x_scale, row_scale, static_cast<uint16_t*>(y), hc_x, hc_inj, ep);
-        return last_launch(label);
-    }
     qw4_fp8row_epilogue<<<dim3(q4::qw4_ceil_div(ep.n, 256u), ep.rows), dim3(256), 0, st>>>(
         raw_f32, x_scale, row_scale, y, hc_x, hc_inj, ep);
     return last_launch(label);
@@ -882,10 +830,6 @@ Status time_f32_with_epilogue(cudaStream_t st, const LtDescs& d, const LtPrepare
 }
 
 #undef QW4F_LT
-
-bool fp8_epi_vec_disabled() noexcept {
-    return env_value_disables(std::getenv("STATOR_NO_V12_FP8_EPI_VEC"));
-}
 
 #define QW4FM_REQUIRE(cond, msg)         \
     do {                                 \
