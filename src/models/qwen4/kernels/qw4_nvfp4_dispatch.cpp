@@ -3,7 +3,9 @@
 // flag, and orchestration of the launchers in qw4_nvfp4_exact.cu / qw4_nvfp4_mma.cu plus the exact Qwen4Kernels
 // dispatchers (bf16_gemv / route / swiglu / union / combine) and the prefill BF16 helpers (cuBLASLt GEMM, bitwise
 // any-rows GEMV replica). See qw4_nvfp4_dispatch.hpp for the contracts. v0.9.0: STATOR_NO_V09_NVFP4_VEC16 rollback,
-// vec16 routing of the exact GEMV / routed experts, nvfp4_gemv_multi_exact and nvfp4_swiglu_gemv_exact.
+// vec16 routing of the exact GEMV / routed experts, nvfp4_gemv_multi_exact and nvfp4_swiglu_gemv_exact. v0.11.0:
+// STATOR_NO_V11_{B16_GEMV, GROUPED_V16, R1_MOE_TUNING, W4A8_FAST} flags, rows == 1 union skip in nvfp4_moe_exact,
+// rows <= 8 pair router / rows <= 16 fused NVFP4 shared SwiGLU in nvfp4_moe_mma (BITWISE == the sequences replaced).
 //
 // Ordering guarantees: every view is validated for the full row count BEFORE the first launch, and the combine
 // (+ fused HcWrite), the only caller-visible write, is always the last launch.
@@ -485,6 +487,23 @@ bool vec16_enabled() noexcept {
     return !env_value_disables(std::getenv(kVec16DisableEnv)); // re-read on every call (tests toggle it at runtime)
 }
 
+// v0.11.0 rollback flags: re-read on every call (tests toggle them at runtime), never cached.
+bool b16_gemv_enabled() noexcept {
+    return !env_value_disables(std::getenv(kB16GemvDisableEnv));
+}
+
+bool grouped_v16_enabled() noexcept {
+    return !env_value_disables(std::getenv(kGroupedV16DisableEnv));
+}
+
+bool r1_moe_tuning_enabled() noexcept {
+    return !env_value_disables(std::getenv(kR1MoeTuningDisableEnv));
+}
+
+bool w4a8_fast_enabled() noexcept {
+    return !env_value_disables(std::getenv(kW4a8FastDisableEnv));
+}
+
 bool hw_fp4_mma_enabled() noexcept {
     // Re-read env on every call (tests toggle it at runtime); opt-in on >= sm_120, explicit disable wins.
     return env_value_disables(std::getenv(kHwFp4MmaEnableEnv)) &&
@@ -830,6 +849,53 @@ Status nvfp4_moe_down_exact(CudaStream& s, const Nvfp4MoeDownArgs& a) {
                                          expert_ptrs(a.ew), a.y.dev_ptr<uint16_t>());
 }
 
+namespace {
+
+// Router + shared scalar gate through ONE bf16_gemv_pair launch (v0.9.0 STATOR_NO_V09_SMALLN_PAIR rollback). The single
+// predicate of nvfp4_moe_exact AND the v0.11.0 nvfp4_moe_mma rows <= 8 shortcut, so both paths always produce the
+// same (BITWISE) router logits / scalar gate for the same rows.
+bool pair_router_ok(const Nvfp4MoeLayerArgs& a, uint32_t rows) noexcept {
+    const uint32_t D = a.experts.d_model, E = a.experts.n_experts;
+    return !env_value_disables(std::getenv("STATOR_NO_V09_SMALLN_PAIR")) && rows >= 1u && rows <= QW4_MAX_ROWS &&
+           D >= 1024u && (D % 8u) == 0u && E >= 1u && E <= 512u && aligned(a.x, 16u) && aligned(a.w_router, 16u) &&
+           aligned(a.w_sh_gate_scalar, 16u);
+}
+
+Status run_pair_router(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs& a, uint32_t rows) {
+    Bf16GemvPairArgs pa{};
+    pa.x    = a.x;
+    pa.w0   = a.w_router;
+    pa.w1   = a.w_sh_gate_scalar;
+    pa.y0   = a.logits;
+    pa.y1   = a.sh_gate;
+    pa.rows = rows;
+    pa.n0   = a.experts.n_experts;
+    pa.n1   = 1u;
+    pa.k    = a.experts.d_model;
+    return k.bf16_gemv_pair(s, pa);
+}
+
+// Fused NVFP4_G16 shared gate + up + SwiGLU (writes sh_g / sh_u / sh_h; BITWISE == nvfp4_gemv_exact x 2 + swiglu).
+Status run_sh_swiglu(CudaStream& s, const Nvfp4MoeLayerArgs& a, uint32_t rows) {
+    Nvfp4SwigluGemvArgs fs{};
+    fs.x             = a.x;
+    fs.w_gate        = a.w_sh_gate;
+    fs.s_gate_block  = a.sh_gate_aux1;
+    fs.s_gate_tensor = a.sh_gate_aux2;
+    fs.w_up          = a.w_sh_up;
+    fs.s_up_block    = a.sh_up_aux1;
+    fs.s_up_tensor   = a.sh_up_aux2;
+    fs.g             = a.sh_g;
+    fs.u             = a.sh_u;
+    fs.h             = a.sh_h;
+    fs.rows          = rows;
+    fs.n             = a.shared_ff;
+    fs.k             = a.experts.d_model;
+    return nvfp4_swiglu_gemv_exact(s, fs);
+}
+
+} // namespace
+
 Status nvfp4_moe_exact(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs& a) {
     QW4N_REQUIRE(a.rows > 0u && a.rows <= QW4_MAX_ROWS, "nvfp4_moe_exact: rows must be 1..8");
     QW4N_REQUIRE(k.ready(), "nvfp4_moe_exact: kernels not initialised");
@@ -838,14 +904,9 @@ Status nvfp4_moe_exact(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayer
     const uint32_t D = ew.d_model, E = ew.n_experts, Is = a.shared_ff;
 
     // Router logits + shared expert gate / up + scalar gate (independent of routing), exactly like moe_layer.
-    const bool pair_router = !env_value_disables(std::getenv("STATOR_NO_V09_SMALLN_PAIR")) && D >= 1024u &&
-                             (D % 8u) == 0u && E >= 1u && E <= 512u && aligned(a.x, 16u) &&
-                             aligned(a.w_router, 16u) && aligned(a.w_sh_gate_scalar, 16u);
+    const bool pair_router = pair_router_ok(a, a.rows);
     if (pair_router) {
-        Bf16GemvPairArgs pa{};
-        pa.x = a.x; pa.w0 = a.w_router; pa.w1 = a.w_sh_gate_scalar; pa.y0 = a.logits; pa.y1 = a.sh_gate;
-        pa.rows = a.rows; pa.n0 = E; pa.n1 = 1u; pa.k = D;
-        QW4N_TRY(k.bf16_gemv_pair(s, pa));
+        QW4N_TRY(run_pair_router(k, s, a, a.rows));
     } else {
         Bf16GemvArgs g{};
         g.x = a.x; g.w = a.w_router; g.y = a.logits; g.rows = a.rows; g.n = E; g.k = D;
@@ -855,21 +916,7 @@ Status nvfp4_moe_exact(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayer
     // the unfused nvfp4_gemv_exact x 2 + swiglu below; it falls back to exactly that sequence when not fusable).
     const bool fuse_sh = a.sh_gate_quant == QuantKind::NVFP4_G16 && a.sh_up_quant == QuantKind::NVFP4_G16;
     if (fuse_sh) {
-        Nvfp4SwigluGemvArgs fs{};
-        fs.x             = a.x;
-        fs.w_gate        = a.w_sh_gate;
-        fs.s_gate_block  = a.sh_gate_aux1;
-        fs.s_gate_tensor = a.sh_gate_aux2;
-        fs.w_up          = a.w_sh_up;
-        fs.s_up_block    = a.sh_up_aux1;
-        fs.s_up_tensor   = a.sh_up_aux2;
-        fs.g             = a.sh_g;
-        fs.u             = a.sh_u;
-        fs.h             = a.sh_h;
-        fs.rows          = a.rows;
-        fs.n             = Is;
-        fs.k             = D;
-        QW4N_TRY(nvfp4_swiglu_gemv_exact(s, fs));
+        QW4N_TRY(run_sh_swiglu(s, a, a.rows));
     } else {
         QW4N_TRY(run_sh_exact(k, s, sh_proj(a, 0u), a.x, a.sh_g, a.rows));
         QW4N_TRY(run_sh_exact(k, s, sh_proj(a, 1u), a.x, a.sh_u, a.rows));
@@ -887,9 +934,32 @@ Status nvfp4_moe_exact(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayer
         QW4N_TRY(k.swiglu(s, sw));
     }
 
-    const MoeUnionArgs ua{a.ids, a.union_ids, a.union_count, a.rows, a.top_k, E};
-    QW4N_TRY(k.moe_union(s, ua));
+    // v0.11.0 rows == 1 (STATOR_NO_V11_R1_MOE_TUNING rollback): moe_route already selected top_k distinct experts for
+    // the single row, so the vec16 routed-expert kernels serve slot y of row 0 directly (block y: expert ids[y]) and
+    // moe_union is skipped (union scratch untouched). Decided ONCE for both projections; only when BOTH take the vec16
+    // kernels (the legacy kernels dereference union_count). Every view was validated by validate_layer above (a
+    // superset of nvfp4_moe_{gate_up,down}_exact's checks for a dense layer). Same rows / slots / sequence: BITWISE ==.
+    const bool r1_direct = a.rows == 1u && r1_moe_tuning_enabled() && vec16_enabled() &&
+                           v16_weights(ew.w_gate, ew.s_gate_block) && v16_weights(ew.w_up, ew.s_up_block) &&
+                           v16_weights(ew.w_down, ew.s_down_block);
+    if (!r1_direct) {
+        const MoeUnionArgs ua{a.ids, a.union_ids, a.union_count, a.rows, a.top_k, E};
+        QW4N_TRY(k.moe_union(s, ua));
+    }
     QW4N_TRY(run_sh_exact(k, s, sh_proj(a, 2u), a.sh_h, a.sh_out, a.rows));
+
+    if (r1_direct) {
+        const detail::Qw4Nvfp4ExpertParams gp{1u, a.top_k, D, ew.d_ff, D, E, 0u, 0u};
+        const detail::Qw4Nvfp4ExpertParams dp{1u, a.top_k, D, ew.d_ff, ew.d_ff, E, 0u, 0u};
+        const detail::Nvfp4ExpertPtrs      wp  = expert_ptrs(ew);
+        const int32_t*                     ids = a.ids.dev_ptr<const int32_t>();
+        QW4N_TRY(detail::launch_nvfp4_moe_gate_up_v16(s.raw_stream(), gp, a.top_k, a.x.dev_ptr<const uint16_t>(), ids,
+                                                      ids, nullptr, wp, a.h.dev_ptr<uint16_t>()));
+        QW4N_TRY(detail::launch_nvfp4_moe_down_v16(s.raw_stream(), dp, a.top_k, a.h.dev_ptr<const uint16_t>(), ids,
+                                                   a.weights.dev_ptr<const uint16_t>(), ids, nullptr, wp,
+                                                   a.y_experts.dev_ptr<uint16_t>()));
+        return k.moe_combine(s, combine_args(a));
+    }
 
     Nvfp4MoeGateUpArgs gu{};
     gu.x = a.x; gu.ids = a.ids; gu.union_ids = a.union_ids; gu.union_count = a.union_count; gu.h = a.h;
@@ -960,24 +1030,46 @@ bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs
     void* st = s.raw_stream();
     detail::prewarm_gemv16_smem(st); // arm the 16-row exact-GEMV SMEM cap while uncaptured (no-op if capturing)
 
+    // v0.11.0 small-row shortcuts (STATOR_NO_V11_GROUPED_V16 rollback; read once per call):
+    //   * rows <= 8: router + scalar gate through bf16_gemv_pair under nvfp4_moe_exact's own predicate
+    //     (pair_router_ok) => logits / sh_gate BITWISE == the exact path (which runs the same launch on these rows).
+    //   * rows <= 16 and NVFP4_G16 shared gate AND up: one nvfp4_swiglu_gemv_exact instead of nvfp4_gemv_exact x 2 +
+    //     swiglu (the W4A8 shared GEMM only starts at kDenseW4A8MinRows = 32 rows, so this replaces exactly that
+    //     sequence: sh_g / sh_u / sh_h BITWISE ==).
+    const bool v11       = grouped_v16_enabled();
+    const bool pair_mma  = v11 && pair_router_ok(a, R);
+    const bool fuse_mma  = v11 && R <= kNvfp4GemvMaxRows && R < kDenseW4A8MinRows &&
+                          a.sh_gate_quant == QuantKind::NVFP4_G16 && a.sh_up_quant == QuantKind::NVFP4_G16;
     // 1. Router logits + shared-expert scalar gate: bitwise replicas of the exact GEMV (routing == exact path).
-    QW4N_MTRY(prefill::detail::launch_prefill_gemv_rows(st, gemv_params(R, E, D, D, E), a.x.dev_ptr<const uint16_t>(),
-                                                        a.w_router.dev_ptr<const uint16_t>(), a.logits.dev_ptr<void>(),
-                                                        nullptr, nullptr));
-    QW4N_MTRY(prefill::detail::launch_prefill_gemv_rows(st, gemv_params(R, 1u, D, D, 1u), a.x.dev_ptr<const uint16_t>(),
-                                                        a.w_sh_gate_scalar.dev_ptr<const uint16_t>(),
-                                                        a.sh_gate.dev_ptr<void>(), nullptr, nullptr));
+    if (pair_mma) {
+        QW4N_MTRY(run_pair_router(k, s, a, R));
+    } else {
+        QW4N_MTRY(prefill::detail::launch_prefill_gemv_rows(st, gemv_params(R, E, D, D, E),
+                                                            a.x.dev_ptr<const uint16_t>(),
+                                                            a.w_router.dev_ptr<const uint16_t>(),
+                                                            a.logits.dev_ptr<void>(), nullptr, nullptr));
+        QW4N_MTRY(prefill::detail::launch_prefill_gemv_rows(st, gemv_params(R, 1u, D, D, 1u),
+                                                            a.x.dev_ptr<const uint16_t>(),
+                                                            a.w_sh_gate_scalar.dev_ptr<const uint16_t>(),
+                                                            a.sh_gate.dev_ptr<void>(), nullptr, nullptr));
+    }
     // 2. Shared expert gate / up projections by QuantKind (tensor cores, one BF16 rounding). up reuses the FP8
     //    activations only if gate's tensor-core path actually quantized a.x into sh_x_fp8 / sh_x_scale.
-    bool x_q = false;
-    QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 0u), a.x, a.sh_g, R, true, &x_q));
-    QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 1u), a.x, a.sh_u, R, true, &x_q));
+    if (fuse_mma) {
+        QW4N_MTRY(run_sh_swiglu(s, a, R)); // writes sh_g / sh_u / sh_h
+    } else {
+        bool x_q = false;
+        QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 0u), a.x, a.sh_g, R, true, &x_q));
+        QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 1u), a.x, a.sh_u, R, true, &x_q));
+    }
     // 3. Exact routing (any rows): softmax -> top-k (value desc, id asc) -> renormalised BF16 weights.
     const MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, R, E, K, E};
     QW4N_MTRY(k.moe_route(s, ra));
     // 4. Shared expert SwiGLU + down projection.
-    const SwigluArgs sw{a.sh_g, a.sh_u, a.sh_h, R, Is, 0u, 0u, 0u};
-    QW4N_MTRY(k.swiglu(s, sw));
+    if (!fuse_mma) {
+        const SwigluArgs sw{a.sh_g, a.sh_u, a.sh_h, R, Is, 0u, 0u, 0u};
+        QW4N_MTRY(k.swiglu(s, sw));
+    }
     bool down_q = false; // never prequantized: x = sh_h, not a.x
     QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 2u), a.sh_h, a.sh_out, R, false, &down_q));
     // 5. Routed experts: expert-grouped NVFP4 W4A16 MMA GEMMs.

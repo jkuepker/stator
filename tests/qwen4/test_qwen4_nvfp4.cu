@@ -21,6 +21,9 @@
 //   * rollback / guards: disable spellings, rows 1 / 7 => false + OK + outputs untouched; invalid arguments rejected
 //     before any launch
 //   * zero-copy `.stator` aux binding: one blob (data | E4M3 + pad16 + F32[E] aux per projection), exact + MMA
+//   * v0.11.0: STATOR_NO_V11_{B16_GEMV, GROUPED_V16, R1_MOE_TUNING, W4A8_FAST} live re-read + geometry helpers (CPU);
+//     LOCAL: 0 of the vec16 / grouped / W4A8 kernels, 9..16-row slices BITWISE == one 16-row launch == 1-row calls,
+//     rows == 1 union skip BITWISE == rollback, grouped vec16 / W4A8 rcp vs rollback vs exact_chunked (GPU)
 //
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device (the CPU section still runs and can fail with 1).
 
@@ -43,6 +46,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace stator;
@@ -1920,6 +1924,199 @@ void test_verify_g0_property() {
     }
 }
 
+// =================================================================================================================
+// v0.11.0: STATOR_NO_V11_{B16_GEMV, GROUPED_V16, R1_MOE_TUNING, W4A8_FAST}
+// =================================================================================================================
+void v11_flag(const char* env, bool disable) {
+    if (disable) {
+        setenv(env, "1", 1);
+    } else {
+        unsetenv(env);
+    }
+}
+
+void test_v11_env_cpu() {
+    section("CPU: v0.11.0 rollback flags (live re-read) + geometry helpers");
+    struct F {
+        const char* env;
+        bool (*fn)();
+    };
+    const F kFlags[] = {{nv::kB16GemvDisableEnv, nv::b16_gemv_enabled},
+                        {nv::kGroupedV16DisableEnv, nv::grouped_v16_enabled},
+                        {nv::kR1MoeTuningDisableEnv, nv::r1_moe_tuning_enabled},
+                        {nv::kW4a8FastDisableEnv, nv::w4a8_fast_enabled}};
+    for (const F& f : kFlags) {
+        bool live = true;
+        for (int cycle = 0; cycle < 3; ++cycle) {
+            unsetenv(f.env);
+            live = live && f.fn();
+            setenv(f.env, "1", 1);
+            live = live && !f.fn();
+            setenv(f.env, "0", 1);
+            live = live && f.fn();
+            setenv(f.env, "on", 1);
+            live = live && !f.fn();
+            setenv(f.env, "", 1);
+            live = live && f.fn();
+            setenv(f.env, "TRUE", 1);
+            live = live && !f.fn();
+        }
+        unsetenv(f.env);
+        live = live && f.fn();
+        report(live, "%s re-read on every call (3 toggle cycles, unset => enabled)", f.env);
+    }
+    namespace d = nv::detail;
+    report(d::nvfp4_v16_moe_down_lanes(2048u, 512u, true) == 8u && d::nvfp4_v16_moe_down_lanes(2048u, 512u, false) == 16u &&
+               d::nvfp4_v16_moe_down_lanes(512u, 512u, true) == 16u &&
+               d::nvfp4_v16_moe_down_lanes(4096u, 2048u, true) == d::nvfp4_v16_lanes(4096u, 2048u) &&
+               d::nvfp4_grouped_v16_lanes(2048u) == 32u && d::nvfp4_grouped_v16_lanes(512u) == 16u &&
+               d::nvfp4_grouped_v16_lanes(64u) == 2u && d::nvfp4_grouped_v16_smem_bytes(2048u) == 16384u &&
+               d::nvfp4_grouped_v16_smem_bytes(4096u) == 0u && nv::kNvfp4V16SliceRows == QW4_MAX_ROWS,
+           "v0.11.0 geometry: routed down lanes 8 (tuned, D=2048 I=512) / 16 (rollback or n < 1024), grouped vec16 "
+           "lanes 32 / 16 / 2 at K = 2048 / 512 / 64, grouped staging <= 16 KiB, 8-row vec16 slices");
+}
+
+void test_v11_gpu() {
+    section("GPU: v0.11.0 B16 slicing / grouped vec16 / rows == 1 MoE / W4A8 fast / LOCAL: 0");
+    Rng prng{0x0B11C0DE2026F00DULL};
+
+    // LOCAL: 0 (runtime evidence; the SASS check is the build's ptxas -v / cuobjdump gate).
+    {
+        uint32_t     mx_e = 0xFFFFFFFFu, n_e = 0u, mx_m = 0xFFFFFFFFu, n_m = 0u;
+        const Status se = nv::detail::nvfp4_exact_v11_local_bytes_for_test(&mx_e, &n_e);
+        const Status sm = nv::detail::nvfp4_mma_v11_local_bytes_for_test(&mx_m, &n_m);
+        report(se.ok() && sm.ok() && n_e == 15u && n_m == 8u && mx_e == 0u && mx_m == 0u,
+               "localSizeBytes == 0: %u exact vec16 kernels (max %u), %u grouped vec16 / W4A8 kernels (max %u) (%s / %s)",
+               n_e, mx_e, n_m, mx_m, se.message.c_str(), sm.message.c_str());
+    }
+
+    // B16: rows 9..16 as 8-row <8, true> slices == one <16, false> launch (STATOR_NO_V11_B16_GEMV=1) == 1-row calls.
+    struct G {
+        uint32_t n, k, R;
+        bool     f32;
+    };
+    static const G kG[] = {{512u, 2048u, 16u, false}, {2048u, 512u, 11u, true}, {72u, 4096u, 9u, false}};
+    for (const G& g : kG) {
+        const uint32_t yb = g.f32 ? 4u : 2u, xs = g.k + 8u;
+        const QProj    q  = random_qproj(prng, 1, g.n, g.k, 0.1f);
+        Buf            wd = upload(q.data), wa = upload(q.aux);
+        BufferView     vw{}, vsb{}, vst{};
+        (void)NvW::bind_projection(wd.view(), wa.view(), 1, g.n, g.k, &vw, &vsb, &vst);
+        Buf        xb = upload(rand_bf16(prng, size_t(g.R) * xs, -1.0f, 1.0f));
+        const auto run = [&](const Buf& y, uint32_t r0, uint32_t rows, uint32_t stride) {
+            nv::Nvfp4GemvArgs a{};
+            a.x        = xb.at(uint64_t(r0) * xs * 2u, (uint64_t(rows - 1u) * xs + g.k) * 2u);
+            a.w        = vw;
+            a.s_block  = vsb;
+            a.s_tensor = vst;
+            a.y        = y.at(uint64_t(r0) * g.n * yb, uint64_t(rows) * g.n * yb);
+            a.rows     = rows;
+            a.n        = g.n;
+            a.k        = g.k;
+            a.x_stride = stride;
+            a.out_f32  = g.f32;
+            return run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_exact(s, a); });
+        };
+        const uint64_t bytes = uint64_t(g.R) * g.n * yb;
+        Buf            ys = make_buf(bytes), yr = make_buf(bytes), y1 = make_buf(bytes);
+        const Status   s1 = run(ys, 0u, g.R, xs);
+        v11_flag(nv::kB16GemvDisableEnv, true);
+        const Status s2 = run(yr, 0u, g.R, xs);
+        v11_flag(nv::kB16GemvDisableEnv, false);
+        bool ok1 = true;
+        for (uint32_t r = 0u; r < g.R; ++r) {
+            ok1 = ok1 && run(y1, r, 1u, 0u).ok();
+        }
+        report(s1.ok() && s2.ok() && ok1 && same(ys, yr, bytes) && same(ys, y1, bytes) && guards_ok(ys) &&
+                   guards_ok(yr) && guards_ok(y1),
+               "nvfp4_gemv_exact n=%u k=%u R=%u %s: 8-row slices BITWISE == STATOR_NO_V11_B16_GEMV=1 (%d) == 1-row calls "
+               "(%d)",
+               g.n, g.k, g.R, g.f32 ? "F32" : "BF16", int(same(ys, yr, bytes)), int(same(ys, y1, bytes)));
+    }
+
+    // rows == 1 union skip: BITWISE == STATOR_NO_V11_R1_MOE_TUNING=1, union scratch untouched (D = 256: no lane tuning).
+    {
+        const QMoe m   = make_qmoe(prng, 8u, 4u, 256u, 256u, 128u, false, Router::Normal);
+        Act        act = make_act(prng, 1u, m.D);
+        Scr        S[2] = {make_scr(m, 1u), make_scr(m, 1u)};
+        Buf        o[2] = {make_buf(uint64_t(m.D) * 2u), make_buf(uint64_t(m.D) * 2u)};
+        Buf        h[2] = {upload(act.hc0), upload(act.hc0)};
+        bool       ok   = true;
+        for (uint32_t v = 0u; v < 2u; ++v) {
+            fill(S[v].uids, 0x5Cu);
+            fill(S[v].ucnt, 0x5Cu);
+            v11_flag(nv::kR1MoeTuningDisableEnv, v == 1u);
+            ok = ok && run_exact(layer_args(m, S[v], act.xb.view(), o[v].view(), h[v].view(), act.injb.view(), 1u, true,
+                                            false),
+                                 false)
+                           .ok();
+            v11_flag(nv::kR1MoeTuningDisableEnv, false);
+        }
+        const bool eq = same(o[0], o[1], uint64_t(m.D) * 2u) && same(h[0], h[1], uint64_t(kHc) * m.D * 2u) &&
+                        same(S[0].h, S[1].h, uint64_t(m.topk) * m.I * 2u) &&
+                        same(S[0].ye, S[1].ye, uint64_t(m.topk) * m.D * 2u);
+        report(ok && eq && all_bytes(S[0].ucnt, 0x5Cu) && all_bytes(S[0].uids, 0x5Cu) && !all_bytes(S[1].ucnt, 0x5Cu) &&
+                   scr_guards_ok(S[0]) && scr_guards_ok(S[1]),
+               "nvfp4_moe_exact R=1: moe_union skipped (union scratch untouched), out / hc_x / h / y_experts BITWISE == "
+               "STATOR_NO_V11_R1_MOE_TUNING=1 (%d)",
+               int(eq));
+    }
+
+    // Grouped vec16 (rows <= 32) and W4A8 fast (rows > 32): both variants vs exact_chunked, routing BITWISE.
+    struct M {
+        uint32_t    R, E, topk, D, I;
+        const char* env;
+        double      rel; // < 0: info only (W4A8 quantisation error)
+    };
+    static const M kM[] = {{16u, 16u, 4u, 512u, 256u, nv::kGroupedV16DisableEnv, 4e-3},
+                           {32u, 32u, 8u, 2112u, 64u, nv::kGroupedV16DisableEnv, 4e-3},
+                           {64u, 16u, 4u, 128u, 128u, nv::kW4a8FastDisableEnv, -1.0}};
+    for (const M& c : kM) {
+        const QMoe        m  = make_qmoe(prng, c.E, c.topk, c.D, c.I, 64u, false, Router::Normal);
+        const std::string nm = fmt("nvfp4_moe_mma rows=%u E=%u k=%u D=%u I=%u [%s]", c.R, c.E, c.topk, c.D, c.I, c.env);
+        Act               act = make_act(prng, c.R, c.D);
+        Scr               Sr  = make_scr(m, c.R);
+        Buf               orf = make_buf(uint64_t(c.R) * c.D * 2u), hrf = upload(act.hc0);
+        const Status      es  = run_exact(
+            layer_args(m, Sr, act.xb.view(), orf.view(), hrf.view(), act.injb.view(), c.R, false, false), true);
+        Scr  S[2] = {make_scr(m, c.R), make_scr(m, c.R)};
+        Buf  o[2] = {make_buf(uint64_t(c.R) * c.D * 2u), make_buf(uint64_t(c.R) * c.D * 2u)};
+        Buf  h[2] = {upload(act.hc0), upload(act.hc0)};
+        bool took = es.ok();
+        for (uint32_t v = 0u; v < 2u; ++v) {
+            Buf ws = make_buf(nv::nvfp4_group_ws_bytes(c.R, c.topk, c.E));
+            v11_flag(c.env, v == 1u);
+            Status e;
+            took = took && run_mma(layer_args(m, S[v], act.xb.view(), o[v].view(), h[v].view(), act.injb.view(), c.R,
+                                              false, false),
+                                   ws.view(), &e) &&
+                   e.ok() && guards_ok(ws);
+            v11_flag(c.env, false);
+        }
+        const bool routing = same(S[0].logits, Sr.logits, uint64_t(c.R) * c.E * 2u) &&
+                             same(S[1].logits, Sr.logits, uint64_t(c.R) * c.E * 2u) &&
+                             same(S[0].ids, Sr.ids, uint64_t(c.R) * c.topk * 4u) &&
+                             same(S[1].ids, Sr.ids, uint64_t(c.R) * c.topk * 4u);
+        if (!report(took && routing && guards_ok(o[0]) && guards_ok(o[1]),
+                    "%s: exact + both variants taken, logits / ids BITWISE, canaries intact", nm.c_str())) {
+            continue;
+        }
+        const uint16_t* a0 = o[0].as<uint16_t>();
+        const uint16_t* a1 = o[1].as<uint16_t>();
+        const uint16_t* rf = orf.as<uint16_t>();
+        const size_t    nn = size_t(c.R) * c.D;
+        tol(nm + " default vs exact_chunked",
+            measure(nn, [&](size_t i) { return double(bf2f(a0[i])); }, [&](size_t i) { return double(bf2f(rf[i])); }),
+            c.rel < 0.0 ? 1.0 : 2e-2, c.rel);
+        tol(nm + " rollback vs exact_chunked",
+            measure(nn, [&](size_t i) { return double(bf2f(a1[i])); }, [&](size_t i) { return double(bf2f(rf[i])); }),
+            c.rel < 0.0 ? 1.0 : 2e-2, c.rel);
+        tol(nm + " default vs rollback",
+            measure(nn, [&](size_t i) { return double(bf2f(a0[i])); }, [&](size_t i) { return double(bf2f(a1[i])); }),
+            2e-2, c.rel < 0.0 ? 1e-3 : 4e-3);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1930,8 +2127,18 @@ int main() {
     const bool        had_env = prev != nullptr;
     const std::string saved   = had_env ? std::string(prev) : std::string();
     unsetenv(nv::kMmaDisableEnv);
+    // v0.11.0 rollback flags: cleared for the run (the v0.11.0 tests toggle them), restored at exit.
+    const char* const                         kV11Envs[] = {nv::kB16GemvDisableEnv, nv::kGroupedV16DisableEnv,
+                                                            nv::kR1MoeTuningDisableEnv, nv::kW4a8FastDisableEnv};
+    std::vector<std::pair<bool, std::string>> v11_saved;
+    for (const char* name : kV11Envs) {
+        const char* pv = std::getenv(name);
+        v11_saved.emplace_back(pv != nullptr, pv != nullptr ? std::string(pv) : std::string());
+        unsetenv(name);
+    }
 
     test_env_cpu();
+    test_v11_env_cpu();
     test_layout_cpu();
     test_bind_cpu();
     test_ws_cpu();
@@ -1971,6 +2178,7 @@ int main() {
                 test_moe_mma();
                 test_rollback_guards();
                 test_stator_blob();
+                test_v11_gpu();
                 pf::release_resources();
                 code = g_failures != 0 ? 1 : 0;
             }
@@ -1983,6 +2191,13 @@ int main() {
         setenv(nv::kMmaDisableEnv, saved.c_str(), 1);
     } else {
         unsetenv(nv::kMmaDisableEnv);
+    }
+    for (size_t i = 0; i < v11_saved.size(); ++i) {
+        if (v11_saved[i].first) {
+            setenv(kV11Envs[i], v11_saved[i].second.c_str(), 1);
+        } else {
+            unsetenv(kV11Envs[i]);
+        }
     }
     print_summary();
     std::printf("%s\n", code == 0 ? "ALL PASS" : (code == 77 ? "SKIP (no CUDA device)" : "FAILED"));

@@ -24,6 +24,12 @@
 // (`__ldcs` uint4 E2M1 + uint16_t E4M3 pair, one cvt.rn.f16x2.e4m3x2), two accumulators (chunk elements 0..15 /
 // 16..31), L = nvfp4_v16_lanes(n, k) lanes per output row, FP32 / BF16 SMEM or `__ldg` activations. Row t of every
 // R-row launch is BITWISE identical to a 1-row launch (the sequence depends only on (n, k, lane)).
+//
+// v0.11.0: (a) 9..16-row GEMV / fused SwiGLU launches run as <= 8-row `<8, true>` passes (32 KiB staging at K = 2048,
+// 16 / 32 FP32 accumulators, no per-row predicates; STATOR_NO_V11_B16_GEMV=1 -> one `<16, false>` launch, same bits);
+// SMEM-mode row offsets are 32-bit `a * rs` (no 64-bit per-row offset registers). (b) rows == 1 routed experts without
+// moe_union (union_count == nullptr: block y = slot y) and L = 8 lanes for the 16-chunk routed down projection at
+// d_model >= 1024 (STATOR_NO_V11_R1_MOE_TUNING=1 -> v0.10.0).
 
 #include "qw4_nvfp4_dispatch.hpp"
 
@@ -1008,12 +1014,13 @@ __device__ __forceinline__ uint32_t qw4n_v16_bf16_slot(uint32_t c, uint32_t j) {
     return c * 4u + (j ^ ((c >> 1) & 3u));
 }
 
-// 8 activations (quarter q = elements 8 q..8 q + 7 of chunk c) of the row at `ro` (MODE-specific offset).
+// 8 activations (quarter q = elements 8 q..8 q + 7 of chunk c) of one row. SMEM modes: the row starts at 32-bit
+// vector index `so` (a * K / 4 float4 | a * K / 8 uint4); global mode: at element offset `go` (64-bit).
 template <uint32_t MODE>
-__device__ __forceinline__ void qw4n_v16_x8(const Qw4nV16X& xc, uint64_t ro, uint32_t x16, uint32_t c, uint32_t q,
-                                            float* xf) {
+__device__ __forceinline__ void qw4n_v16_x8(const Qw4nV16X& xc, uint64_t go, uint32_t so, uint32_t x16, uint32_t c,
+                                            uint32_t q, float* xf) {
     if constexpr (MODE == kQw4V16XF32) {
-        const float4* r  = xc.sf + ro;
+        const float4* r  = xc.sf + so;
         const float4  lo = r[qw4n_v16_f32_slot(c, 2u * q)];
         const float4  hi = r[qw4n_v16_f32_slot(c, 2u * q + 1u)];
         xf[0]            = lo.x;
@@ -1025,9 +1032,9 @@ __device__ __forceinline__ void qw4n_v16_x8(const Qw4nV16X& xc, uint64_t ro, uin
         xf[6]            = hi.z;
         xf[7]            = hi.w;
     } else if constexpr (MODE == kQw4V16XBF16) {
-        qw4_unpack8(xc.su[ro + qw4n_v16_bf16_slot(c, q)], xf);
+        qw4_unpack8(xc.su[so + qw4n_v16_bf16_slot(c, q)], xf);
     } else {
-        const uint16_t* xr = xc.xg + ro + uint64_t(c) * 32u + q * 8u;
+        const uint16_t* xr = xc.xg + go + uint64_t(c) * 32u + q * 8u;
         uint4           xq;
         if (x16 != 0u) {
             xq = __ldg(reinterpret_cast<const uint4*>(xr));
@@ -1045,18 +1052,16 @@ template <uint32_t NM, uint32_t NR, bool EXACT, uint32_t MODE>
 __device__ __forceinline__ void qw4n_v16_body(const Qw4nV16Mat (&mats)[NM], const Qw4nV16X& xc, uint32_t n_act,
                                               uint32_t li, uint32_t L, float (&v)[NM][NR]) {
     const uint32_t nchunks = xc.k >> 5;
-    uint64_t       ro[NR];
+    // v0.11.0: SMEM row a starts at the 32-bit vector index a * rs (folded per use: no 64-bit per-row offsets, which
+    // pinned 2 * NR registers); `go` (64-bit element offsets, arbitrary MoE rows) is only live in the global mode and
+    // is the constant 0 (dead) in the SMEM modes.
+    const uint32_t rs = (MODE == kQw4V16XF32) ? (xc.k >> 2) : (xc.k >> 3);
+    uint64_t       go[NR];
     float          a0[NM][NR];
     float          a1[NM][NR];
 #pragma unroll
     for (uint32_t a = 0u; a < NR; ++a) {
-        if constexpr (MODE == kQw4V16XF32) {
-            ro[a] = uint64_t(a) * (xc.k >> 2);
-        } else if constexpr (MODE == kQw4V16XBF16) {
-            ro[a] = uint64_t(a) * (xc.k >> 3);
-        } else {
-            ro[a] = (EXACT || a < n_act) ? xc.xoff[a] : 0u;
-        }
+        go[a] = (MODE == kQw4V16XGlb && (EXACT || a < n_act)) ? xc.xoff[a] : 0ull;
 #pragma unroll
         for (uint32_t m = 0u; m < NM; ++m) {
             a0[m][a] = 0.0f;
@@ -1111,7 +1116,7 @@ __device__ __forceinline__ void qw4n_v16_body(const Qw4nV16Mat (&mats)[NM], cons
                     if (EXACT || a < n_act) { // block-uniform
                         const uint32_t x16 = (xc.x16 >> a) & 1u;
                         float          xf[8];
-                        qw4n_v16_x8<MODE>(xc, ro[a], x16, c, q, xf);
+                        qw4n_v16_x8<MODE>(xc, go[a], a * rs, x16, c, q, xf);
                         float s = (q < 2u) ? a0[m][a] : a1[m][a];
 #pragma unroll
                         for (uint32_t j = 0u; j < 8u; ++j) {
@@ -1440,6 +1445,44 @@ __device__ __forceinline__ void qw4n_v16_meta(Qw4nV16Meta& meta, const int32_t* 
     __syncthreads();
 }
 
+// v0.11.0 rows == 1 without moe_union (union_count == nullptr): block y serves slot y of row 0 (expert ids[y]).
+// Identical meta to qw4n_v16_meta for that (row, slot) when the row's top_k ids are distinct (moe_route), and
+// duplicate-safe otherwise (every slot is served by its own block). Thread 0 writes, then __syncthreads.
+__device__ __forceinline__ void qw4n_v16_meta_slot(Qw4nV16Meta& meta, uint32_t slot, bool down, uint32_t stride) {
+    if (threadIdx.x == 0u) {
+        meta.act_r[0]    = 0u;
+        meta.act_slot[0] = slot;
+        meta.xoff[0]     = down ? uint64_t(slot) * stride : 0ull; // down: (0 * K + slot) * d_ff; gate_up: 0 * x_stride
+        meta.n_act       = 1u;
+    }
+    __syncthreads();
+}
+
+// Routed-expert block prologue shared by both vec16 MoE kernels: expert of block y (union or, for MAX_R == 1 with
+// union_count == nullptr, slot y directly) + meta. Returns false (block-uniform) when the block has no work.
+template <uint32_t MAX_R>
+__device__ __forceinline__ bool qw4n_v16_expert(Qw4nV16Meta& meta, const int32_t* ids, const int32_t* union_ids,
+                                                const uint32_t* union_count, const Qw4NvxExpert& p, bool down,
+                                                uint32_t stride, int32_t* e_out) {
+    const uint32_t K      = qw4_minu(p.top_k, 16u);
+    const bool     direct = (MAX_R == 1u) && (union_count == nullptr); // compile-time false for MAX_R > 1
+    if (direct ? (blockIdx.y >= K) : (blockIdx.y >= union_count[0])) {
+        return false; // block-uniform
+    }
+    const int32_t e = direct ? ids[blockIdx.y] : union_ids[blockIdx.y];
+    if (e < 0 || uint32_t(e) >= p.n_experts) {
+        return false; // block-uniform
+    }
+    if (direct) {
+        qw4n_v16_meta_slot(meta, blockIdx.y, down, stride);
+    } else {
+        const uint32_t R = (MAX_R == 1u) ? 1u : qw4_minu(p.rows, MAX_R);
+        qw4n_v16_meta(meta, ids, e, R, K, down, stride);
+    }
+    *e_out = e;
+    return meta.n_act != 0u; // block-uniform (meta visible after the __syncthreads above)
+}
+
 template <uint32_t NR, bool EXACT>
 __device__ __forceinline__ void qw4n_v16_gate_up_rows(const Qw4nV16Mat (&mats)[2], const Qw4nV16X& xc, uint32_t mode,
                                                       uint32_t n_act, uint32_t li, uint32_t L, float* red, bool store,
@@ -1487,22 +1530,14 @@ __device__ __forceinline__ void qw4n_v16_down_rows(const Qw4nV16Mat (&mats)[1], 
 // ---------------------------------------------------------------------------------------------------------------
 template <uint32_t MAX_R>
 __global__ void qw4_nvfp4_moe_gate_up_v16(const uint16_t* x, const int32_t* ids, const int32_t* union_ids, const uint32_t* union_count, Qw4NvxPtrs w, uint16_t* h, Qw4NvxExpert p, uint32_t lanes) {
-    if (blockIdx.y >= union_count[0]) {
-        return; // block-uniform
-    }
-    const int32_t e = union_ids[blockIdx.y];
-    if (e < 0 || uint32_t(e) >= p.n_experts) {
-        return; // block-uniform
-    }
-    const uint32_t R = (MAX_R == 1u) ? 1u : qw4_minu(p.rows, MAX_R);
-    const uint32_t K = qw4_minu(p.top_k, 16u);
+    const uint32_t         K = qw4_minu(p.top_k, 16u);
     __shared__ Qw4nV16Meta meta;
     __shared__ float       s_red[kQw4V16Warps * 2u * MAX_R];
-    qw4n_v16_meta(meta, ids, e, R, K, false, p.x_stride);
-    const uint32_t n_act = meta.n_act;
-    if (n_act == 0u) {
+    int32_t                e = -1;
+    if (!qw4n_v16_expert<MAX_R>(meta, ids, union_ids, union_count, p, false, p.x_stride, &e)) {
         return; // block-uniform
     }
+    const uint32_t n_act = meta.n_act;
     extern __shared__ uint4 sx[];
     const uint32_t   L     = lanes;
     const uint32_t   li    = threadIdx.x & (L - 1u);
@@ -1579,22 +1614,14 @@ __global__ void qw4_nvfp4_moe_gate_up_v16(const uint16_t* x, const int32_t* ids,
 // ---------------------------------------------------------------------------------------------------------------
 template <uint32_t MAX_R>
 __global__ void qw4_nvfp4_moe_down_v16(const uint16_t* hsrc, const int32_t* ids, const uint16_t* wts, const int32_t* union_ids, const uint32_t* union_count, Qw4NvxPtrs w, uint16_t* y, Qw4NvxExpert p, uint32_t lanes) {
-    if (blockIdx.y >= union_count[0]) {
-        return; // block-uniform
-    }
-    const int32_t e = union_ids[blockIdx.y];
-    if (e < 0 || uint32_t(e) >= p.n_experts) {
-        return; // block-uniform
-    }
-    const uint32_t R = (MAX_R == 1u) ? 1u : qw4_minu(p.rows, MAX_R);
-    const uint32_t K = qw4_minu(p.top_k, 16u);
+    const uint32_t         K = qw4_minu(p.top_k, 16u);
     __shared__ Qw4nV16Meta meta;
     __shared__ float       s_red[kQw4V16Warps * MAX_R];
-    qw4n_v16_meta(meta, ids, e, R, K, true, p.d_ff);
-    const uint32_t n_act = meta.n_act;
-    if (n_act == 0u) {
+    int32_t                e = -1;
+    if (!qw4n_v16_expert<MAX_R>(meta, ids, union_ids, union_count, p, true, p.d_ff, &e)) {
         return; // block-uniform
     }
+    const uint32_t n_act = meta.n_act;
     extern __shared__ uint4 sx[];
     const uint32_t   L     = lanes;
     const uint32_t   li    = threadIdx.x & (L - 1u);
@@ -1747,12 +1774,14 @@ uint32_t gemv16_dyn_smem_cap(cudaStream_t stream) noexcept {
     cap          = arm_opt_in(q4::qw4_nvfp4_gemv_v16<3u, true>, cap);
     cap          = arm_opt_in(q4::qw4_nvfp4_gemv_v16<4u, true>, cap);
     cap          = arm_opt_in(q4::qw4_nvfp4_gemv_v16<QW4_MAX_ROWS, false>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_gemv_v16<QW4_MAX_ROWS, true>, cap); // v0.11.0 8-row slices
     cap          = arm_opt_in(q4::qw4_nvfp4_gemv_v16<q4::kQw4Nvfp4Gemv16Rows, false>, cap);
     cap          = arm_opt_in(q4::qw4_nvfp4_swiglu_v16<1u, true>, cap);
     cap          = arm_opt_in(q4::qw4_nvfp4_swiglu_v16<2u, true>, cap);
     cap          = arm_opt_in(q4::qw4_nvfp4_swiglu_v16<3u, true>, cap);
     cap          = arm_opt_in(q4::qw4_nvfp4_swiglu_v16<4u, true>, cap);
     cap          = arm_opt_in(q4::qw4_nvfp4_swiglu_v16<QW4_MAX_ROWS, false>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_swiglu_v16<QW4_MAX_ROWS, true>, cap); // v0.11.0 8-row slices
     cap          = arm_opt_in(q4::qw4_nvfp4_swiglu_v16<q4::kQw4Nvfp4Gemv16Rows, false>, cap);
     cap          = arm_opt_in(q4::qw4_nvfp4_moe_gate_up_v16<1u>, cap);
     cap          = arm_opt_in(q4::qw4_nvfp4_moe_gate_up_v16<2u>, cap);
@@ -1908,6 +1937,12 @@ size_t v16_smem_bytes(uint32_t rows, uint32_t k, uint32_t min_lanes, uint32_t ca
 
 } // namespace
 
+// v0.11.0 rows 9..16 => <= 8-row passes (kNvfp4V16SliceRows): slice r0 covers rows [r0, r0 + rr) of x / every y /
+// hc_x / hc_inj (each advanced by r0 * its row stride). Full slices run the zero-predicate `<8, true>` instantiation
+// (16 FP32 accumulators, 8 * K * 2 B staging = 32 KiB at K = 2048 => 2+ blocks / SM instead of 1); the 1..7-row
+// remainder takes the R <= 8 mapping. The per-row sequence never depends on the slice => BITWISE == one 16-row launch.
+static_assert(kNvfp4V16SliceRows == QW4_MAX_ROWS, "vec16 slice must be the 8-row exact instantiation");
+
 Status launch_nvfp4_gemv_v16(void* stream, const Qw4Nvfp4V16GemvParams& p_in, const uint16_t* x, uint16_t* hc_x,
                              const uint16_t* hc_inj) {
     Qw4Nvfp4V16GemvParams p = p_in;
@@ -1923,10 +1958,39 @@ Status launch_nvfp4_gemv_v16(void* stream, const Qw4Nvfp4V16GemvParams& p_in, co
         min_lanes         = lanes < min_lanes ? lanes : min_lanes;
     }
     // Arm (or read) the shared opt-in cap on every launch (capture-safe: cold + capturing => 0, no attribute call).
-    const uint32_t cap  = gemv16_dyn_smem_cap(as_stream(stream));
-    const size_t   smem = v16_smem_bytes(R, p.k, min_lanes, cap);
+    const uint32_t cap = gemv16_dyn_smem_cap(as_stream(stream));
     const dim3     grid(blocks), block(kNvfp4V16Threads);
     cudaStream_t   st = as_stream(stream);
+    if (R > QW4_MAX_ROWS && b16_gemv_enabled()) {
+        const uint32_t yb = (p.out_f32 != 0u) ? 4u : 2u;
+        for (uint32_t r0 = 0u; r0 < R; r0 += kNvfp4V16SliceRows) {
+            const uint32_t        rr = q4::qw4_minu(kNvfp4V16SliceRows, R - r0);
+            Qw4Nvfp4V16GemvParams ps = p;
+            ps.rows                  = rr;
+            for (uint32_t i = 0u; i < ps.n_proj; ++i) {
+                ps.proj[i].y = static_cast<void*>(static_cast<char*>(p.proj[i].y) +
+                                                  uint64_t(r0) * p.proj[i].y_stride * yb);
+            }
+            const uint16_t* xs  = x + uint64_t(r0) * p.x_stride;
+            uint16_t*       hxs = (hc_x != nullptr) ? hc_x + uint64_t(r0) * p.hc_row_stride : nullptr;
+            const uint16_t* his = (hc_inj != nullptr) ? hc_inj + uint64_t(r0) * p.inj_stride : nullptr;
+            const size_t    sm  = v16_smem_bytes(rr, p.k, min_lanes, cap);
+            switch (rr) {
+                case 1u: q4::qw4_nvfp4_gemv_v16<1u, true><<<grid, block, sm, st>>>(xs, hxs, his, ps); break;
+                case 2u: q4::qw4_nvfp4_gemv_v16<2u, true><<<grid, block, sm, st>>>(xs, hxs, his, ps); break;
+                case 3u: q4::qw4_nvfp4_gemv_v16<3u, true><<<grid, block, sm, st>>>(xs, hxs, his, ps); break;
+                case 4u: q4::qw4_nvfp4_gemv_v16<4u, true><<<grid, block, sm, st>>>(xs, hxs, his, ps); break;
+                case 8u: q4::qw4_nvfp4_gemv_v16<QW4_MAX_ROWS, true><<<grid, block, sm, st>>>(xs, hxs, his, ps); break;
+                default: q4::qw4_nvfp4_gemv_v16<QW4_MAX_ROWS, false><<<grid, block, sm, st>>>(xs, hxs, his, ps); break;
+            }
+            const Status s = last_launch("qw4_nvfp4_gemv_v16<8-row slice>");
+            if (!s.ok()) {
+                return s;
+            }
+        }
+        return Status::Ok();
+    }
+    const size_t smem = v16_smem_bytes(R, p.k, min_lanes, cap);
     switch (R) {
         case 1u: q4::qw4_nvfp4_gemv_v16<1u, true><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
         case 2u: q4::qw4_nvfp4_gemv_v16<2u, true><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
@@ -1949,9 +2013,35 @@ Status launch_nvfp4_swiglu_v16(void* stream, const Qw4Nvfp4V16SwigluParams& p_in
     p.rows                    = R;
     p.lanes                   = nvfp4_v16_lanes(p.n, p.k);
     const uint32_t cap        = gemv16_dyn_smem_cap(as_stream(stream));
-    const size_t   smem       = v16_smem_bytes(R, p.k, p.lanes, cap);
     const dim3     grid(q4::qw4_ceil_div(p.n, kNvfp4V16Threads / p.lanes)), block(kNvfp4V16Threads);
     cudaStream_t   st = as_stream(stream);
+    if (R > QW4_MAX_ROWS && b16_gemv_enabled()) {
+        // v0.11.0: same <= 8-row slicing as launch_nvfp4_gemv_v16 (x / g / u / h advanced by r0 * their strides).
+        for (uint32_t r0 = 0u; r0 < R; r0 += kNvfp4V16SliceRows) {
+            const uint32_t          rr = q4::qw4_minu(kNvfp4V16SliceRows, R - r0);
+            Qw4Nvfp4V16SwigluParams ps = p;
+            ps.rows                    = rr;
+            ps.g                       = p.g + uint64_t(r0) * p.g_stride;
+            ps.u                       = p.u + uint64_t(r0) * p.u_stride;
+            ps.h                       = p.h + uint64_t(r0) * p.h_stride;
+            const uint16_t* xs         = x + uint64_t(r0) * p.x_stride;
+            const size_t    sm         = v16_smem_bytes(rr, p.k, p.lanes, cap);
+            switch (rr) {
+                case 1u: q4::qw4_nvfp4_swiglu_v16<1u, true><<<grid, block, sm, st>>>(xs, ps); break;
+                case 2u: q4::qw4_nvfp4_swiglu_v16<2u, true><<<grid, block, sm, st>>>(xs, ps); break;
+                case 3u: q4::qw4_nvfp4_swiglu_v16<3u, true><<<grid, block, sm, st>>>(xs, ps); break;
+                case 4u: q4::qw4_nvfp4_swiglu_v16<4u, true><<<grid, block, sm, st>>>(xs, ps); break;
+                case 8u: q4::qw4_nvfp4_swiglu_v16<QW4_MAX_ROWS, true><<<grid, block, sm, st>>>(xs, ps); break;
+                default: q4::qw4_nvfp4_swiglu_v16<QW4_MAX_ROWS, false><<<grid, block, sm, st>>>(xs, ps); break;
+            }
+            const Status s = last_launch("qw4_nvfp4_swiglu_v16<8-row slice>");
+            if (!s.ok()) {
+                return s;
+            }
+        }
+        return Status::Ok();
+    }
+    const size_t smem = v16_smem_bytes(R, p.k, p.lanes, cap);
     switch (R) {
         case 1u: q4::qw4_nvfp4_swiglu_v16<1u, true><<<grid, block, smem, st>>>(x, p); break;
         case 2u: q4::qw4_nvfp4_swiglu_v16<2u, true><<<grid, block, smem, st>>>(x, p); break;
@@ -2013,7 +2103,9 @@ Status launch_nvfp4_moe_gate_up_v16(void* stream, const Qw4Nvfp4ExpertParams& p,
 Status launch_nvfp4_moe_down_v16(void* stream, const Qw4Nvfp4ExpertParams& p, uint32_t grid_y, const uint16_t* h,
                                  const int32_t* ids, const uint16_t* weights, const int32_t* union_ids,
                                  const uint32_t* union_count, const Nvfp4ExpertPtrs& w, uint16_t* y) {
-    const uint32_t lanes = nvfp4_v16_lanes(p.d_model, p.d_ff);
+    // v0.11.0 (STATOR_NO_V11_R1_MOE_TUNING rollback): 8 lanes for 16-chunk rows with d_model >= 1024 (Qwen4 I = 512),
+    // chosen per launch from (d_model, d_ff, flag) only, never from rows => R-row == 1-row BITWISE still holds.
+    const uint32_t lanes = nvfp4_v16_moe_down_lanes(p.d_model, p.d_ff, r1_moe_tuning_enabled());
     const uint32_t R     = q4::qw4_minu(p.rows, QW4_MAX_ROWS);
     const uint32_t cap   = gemv16_dyn_smem_cap(as_stream(stream));
     const size_t   smem  = v16_smem_bytes(R, p.d_ff, lanes, cap);
@@ -2042,6 +2134,57 @@ Status launch_nvfp4_moe_down_v16(void* stream, const Qw4Nvfp4ExpertParams& p, ui
             break;
     }
     return last_launch("qw4_nvfp4_moe_down_v16");
+}
+
+namespace {
+
+// localSizeBytes of one kernel (max-accumulated into *mx); the first failure is kept in *st.
+template <typename F> void probe_local(F* fn, const char* name, uint32_t* mx, uint32_t* n, Status* st) {
+    if (!st->ok()) {
+        return;
+    }
+    cudaFuncAttributes fa{};
+    const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        *st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        return;
+    }
+    const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+    *mx               = lb > *mx ? lb : *mx;
+    ++*n;
+}
+
+} // namespace
+
+Status nvfp4_exact_v11_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels) {
+    uint32_t mx = 0u, n = 0u;
+    Status   st = Status::Ok();
+    // Every vec16 instantiation (the v0.11.0 ones first: 8-row slices + the rows == 1 direct-slot MoE kernels).
+    probe_local(q4::qw4_nvfp4_gemv_v16<QW4_MAX_ROWS, true>, "qw4_nvfp4_gemv_v16<8, true>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_swiglu_v16<QW4_MAX_ROWS, true>, "qw4_nvfp4_swiglu_v16<8, true>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_moe_gate_up_v16<1u>, "qw4_nvfp4_moe_gate_up_v16<1>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_moe_down_v16<1u>, "qw4_nvfp4_moe_down_v16<1>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_gemv_v16<1u, true>, "qw4_nvfp4_gemv_v16<1, true>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_gemv_v16<2u, true>, "qw4_nvfp4_gemv_v16<2, true>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_gemv_v16<3u, true>, "qw4_nvfp4_gemv_v16<3, true>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_gemv_v16<4u, true>, "qw4_nvfp4_gemv_v16<4, true>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_gemv_v16<QW4_MAX_ROWS, false>, "qw4_nvfp4_gemv_v16<8, false>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_gemv_v16<q4::kQw4Nvfp4Gemv16Rows, false>, "qw4_nvfp4_gemv_v16<16, false>", &mx, &n,
+                &st);
+    probe_local(q4::qw4_nvfp4_swiglu_v16<1u, true>, "qw4_nvfp4_swiglu_v16<1, true>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_swiglu_v16<QW4_MAX_ROWS, false>, "qw4_nvfp4_swiglu_v16<8, false>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_swiglu_v16<q4::kQw4Nvfp4Gemv16Rows, false>, "qw4_nvfp4_swiglu_v16<16, false>", &mx, &n,
+                &st);
+    probe_local(q4::qw4_nvfp4_moe_gate_up_v16<QW4_MAX_ROWS>, "qw4_nvfp4_moe_gate_up_v16<8>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_moe_down_v16<QW4_MAX_ROWS>, "qw4_nvfp4_moe_down_v16<8>", &mx, &n, &st);
+    if (max_local != nullptr) {
+        *max_local = mx;
+    }
+    if (n_kernels != nullptr) {
+        *n_kernels = n;
+    }
+    return st;
 }
 
 } // namespace stator::qwen4::nvfp4::detail
