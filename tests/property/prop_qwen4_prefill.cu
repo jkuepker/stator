@@ -1683,6 +1683,7 @@ void prop_v12_mem_vec() {
                 a.d_model  = c.d_model;
                 a.hc_count = c.hc;
                 a.rank     = rank;
+                a.has_inj  = false;
                 const Status st = run_frame([&](CudaStream& s) { return K().hc_mix(s, a); });
                 unsetenv(kNormHcVecDisableEnv);
                 return st;

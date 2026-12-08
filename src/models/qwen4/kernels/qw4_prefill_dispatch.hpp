@@ -133,10 +133,10 @@ bool prefill_qsa_attn(CudaStream& s, const AttnArgs& a, Status* err = nullptr);
 bool prefill_qsa_score(CudaStream& s, const QsaScoreArgs& a, Status* err = nullptr);
 
 // ---------------------------------------------------------------------------------------------------------------
-// Gated DeltaNet WY/UT chunked prefill (m16n8k8 TF32 Tensor Core) for n_chunks >= 2:
+// Gated DeltaNet WY/UT chunked prefill (m16n8k8 TF32 Tensor Core) for n_chunks >= 1:
 //   Accelerates L/Aqk/U/W/scan GEMMs in TF32 while keeping cumulative gamma and L forward-sub in FP32.
 // Returns false (not handled, nothing written) when disabled by STATOR_NO_V02_TC_PREFILL /
-// STATOR_NO_V12_GDN_CHUNK_TC or when n_chunks < 2.
+// STATOR_NO_V12_GDN_CHUNK_TC or when n_chunks < 1 or n_chunks > 65535.
 // ---------------------------------------------------------------------------------------------------------------
 bool prefill_gdn_chunk(CudaStream& s, const GdnChunkArgs& a, Status* err = nullptr);
 

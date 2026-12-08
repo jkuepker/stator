@@ -445,7 +445,7 @@ bool prefill_qsa_score(CudaStream& s, const QsaScoreArgs& a, Status* err) {
 }
 
 // =================================================================================================================
-// GDN chunk TF32 TC prefill (n_chunks >= 2)
+// GDN chunk TF32 TC prefill (n_chunks >= 1)
 // =================================================================================================================
 bool prefill_gdn_chunk(CudaStream& s, const GdnChunkArgs& a, Status* err) {
     reset(err);
@@ -456,7 +456,7 @@ bool prefill_gdn_chunk(CudaStream& s, const GdnChunkArgs& a, Status* err) {
                  "prefill_gdn_chunk: bad head geometry");
     QW4P_REQUIRE(a.tokens > 0u, "prefill_gdn_chunk: tokens must be > 0");
     const uint32_t nch = ceil_div(a.tokens, QW4_GDN_CHUNK);
-    if (nch < 2u || nch > 65535u) {
+    if (nch < 1u || nch > 65535u) {
         return false;
     }
     const uint32_t width  = 2u * a.hk * QW4_GDN_DK + a.hv * QW4_GDN_DV;

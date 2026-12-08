@@ -3170,7 +3170,8 @@ void prop_v12_tc_prefill() {
         double      worst_out_rel = 0.0, worst_st_rel = 0.0;
         std::string first_bad;
 
-        // Verify n_chunks == 1 returns false, and STATOR_NO_V12_GDN_CHUNK_TC=1 returns false.
+        // Verify n_chunks == 1 IS handled (returns true, 64-token split invariance), and STATOR_NO_V12_GDN_CHUNK_TC=1 /
+        // STATOR_NO_V02_TC_PREFILL=1 return false.
         {
             const uint32_t hk = 2u, hv = 4u, T1 = 64u;
             const uint32_t width  = 2u * hk * QW4_GDN_DK + hv * QW4_GDN_DV;
@@ -3185,7 +3186,15 @@ void prop_v12_tc_prefill() {
             GdnChunkArgs a{q1.view(), b1.view(), g1.view(), w1.view(), si.view(), so.view(), o1.view(), T1, hv, hk, 0u};
             Status err;
             const bool h1 = stator::qwen4::prefill::prefill_gdn_chunk(*g_gpu->stream, a, &err);
-            bad_disp += (h1 || !err.ok()) ? 1u : 0u;
+            bad_disp += (!h1 || !err.ok()) ? 1u : 0u;
+            if (!run_ok("prop_gdn_n1_sync", [](CudaStream&) { return Status::Ok(); })) {
+                return;
+            }
+            setenv("STATOR_NO_V02_TC_PREFILL", "1", 1);
+            Status err_v02;
+            const bool h_v02 = stator::qwen4::prefill::prefill_gdn_chunk(*g_gpu->stream, a, &err_v02);
+            bad_disp += (h_v02 || !err_v02.ok()) ? 1u : 0u;
+            unsetenv("STATOR_NO_V02_TC_PREFILL");
         }
 
         for (const GdnCase& c : kCases) {
@@ -3322,6 +3331,116 @@ void prop_v12_tc_prefill() {
               "qw4_gdn_chunk_tc vs STATOR_NO_V12_GDN_CHUNK_TC=1 across %zu cases: worst out_rel=%.3e, state_rel=%.3e "
               "(<= 2e-3), disp=%zu nan=%zu guard=%zu%s",
               cases, worst_out_rel, worst_st_rel, bad_disp, bad_nan, bad_guard, first_bad.c_str());
+
+        // Chunk-split invariance (interleave vs FIFO parity): splitting at any multiple of 64 MUST be 0-bit identical.
+        struct SplitCase {
+            uint32_t t1, t2;
+        };
+        static constexpr SplitCase kSplits[] = {{256u, 64u}, {128u, 65u}, {64u, 1u}};
+        size_t split_diff = 0u, split_guard = 0u;
+        for (const SplitCase& sp : kSplits) {
+            const uint32_t hk = 2u, hv = 4u;
+            const uint32_t tot    = sp.t1 + sp.t2;
+            const uint32_t width  = 2u * hk * QW4_GDN_DK + hv * QW4_GDN_DV;
+            const uint64_t sbytes = uint64_t(hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
+            const uint64_t obytes = uint64_t(tot) * hv * QW4_GDN_DV * 2u;
+
+            const Buf  qkv    = buf_from(rbf16(size_t(tot) * width, -1.0f, 1.0f));
+            const Buf  beta   = buf_from(rf32(size_t(tot) * hv, 0.05f, 0.95f));
+            const Buf  gg     = buf_from(rf32(size_t(tot) * hv, -1.5f, -0.02f));
+            const auto s_init = rf32(size_t(sbytes / 4u), -0.25f, 0.25f);
+
+            const Buf si_one = make_buf(sbytes + 64u);
+            const Buf si_two = make_buf(sbytes + 64u);
+            std::memcpy(si_one.h(), s_init.data(), size_t(sbytes));
+            std::memcpy(si_two.h(), s_init.data(), size_t(sbytes));
+            const Buf so_one = make_buf(sbytes + 64u);
+            const Buf so_two = make_buf(sbytes + 64u);
+            std::memset(so_one.h(), kSentinel, size_t(so_one.bytes()));
+            std::memset(so_two.h(), kSentinel, size_t(so_two.bytes()));
+            const Buf w_one = make_buf(gdn_chunk_work_bytes(tot, hv) + 64u);
+            const Buf w_two = make_buf(gdn_chunk_work_bytes(std::max(sp.t1, sp.t2), hv) + 64u);
+            const Buf o_one = make_buf(obytes + 64u);
+            const Buf o_two = make_buf(obytes + 64u);
+            std::memset(o_one.h(), kSentinel, size_t(o_one.bytes()));
+            std::memset(o_two.h(), kSentinel, size_t(o_two.bytes()));
+
+            GdnChunkArgs a_one{qkv.view(),
+                               beta.view(),
+                               gg.view(),
+                               w_one.at(0u, gdn_chunk_work_bytes(tot, hv)),
+                               si_one.at(0u, sbytes),
+                               so_one.at(0u, sbytes),
+                               o_one.at(0u, obytes),
+                               tot,
+                               hv,
+                               hk,
+                               width};
+            bool ok_one = false;
+            if (!run_ok("prop_gdn_split_one", [&](CudaStream& cs) {
+                    Status pe;
+                    ok_one = stator::qwen4::prefill::prefill_gdn_chunk(cs, a_one, &pe);
+                    return pe;
+                })) {
+                return;
+            }
+            if (!ok_one) {
+                ++split_diff;
+            }
+
+            const uint64_t o1_bytes = uint64_t(sp.t1) * hv * QW4_GDN_DV * 2u;
+            const uint64_t o2_bytes = uint64_t(sp.t2) * hv * QW4_GDN_DV * 2u;
+            GdnChunkArgs a_p1{qkv.at(0u, uint64_t(sp.t1) * width * 2u),
+                              beta.at(0u, uint64_t(sp.t1) * hv * 4u),
+                              gg.at(0u, uint64_t(sp.t1) * hv * 4u),
+                              w_two.at(0u, gdn_chunk_work_bytes(sp.t1, hv)),
+                              si_two.at(0u, sbytes),
+                              si_two.at(0u, sbytes),
+                              o_two.at(0u, o1_bytes),
+                              sp.t1,
+                              hv,
+                              hk,
+                              width};
+            GdnChunkArgs a_p2{qkv.at(uint64_t(sp.t1) * width * 2u, uint64_t(sp.t2) * width * 2u),
+                              beta.at(uint64_t(sp.t1) * hv * 4u, uint64_t(sp.t2) * hv * 4u),
+                              gg.at(uint64_t(sp.t1) * hv * 4u, uint64_t(sp.t2) * hv * 4u),
+                              w_two.at(0u, gdn_chunk_work_bytes(sp.t2, hv)),
+                              si_two.at(0u, sbytes),
+                              so_two.at(0u, sbytes),
+                              o_two.at(o1_bytes, o2_bytes),
+                              sp.t2,
+                              hv,
+                              hk,
+                              width};
+            bool ok_p1 = false, ok_p2 = false;
+            if (!run_ok("prop_gdn_split_two", [&](CudaStream& cs) {
+                    Status pe;
+                    ok_p1 = stator::qwen4::prefill::prefill_gdn_chunk(cs, a_p1, &pe);
+                    if (!pe.ok()) {
+                        return pe;
+                    }
+                    ok_p2 = stator::qwen4::prefill::prefill_gdn_chunk(cs, a_p2, &pe);
+                    return pe;
+                })) {
+                return;
+            }
+            if (!ok_p1 || !ok_p2) {
+                ++split_diff;
+            }
+            if (std::memcmp(o_one.h(), o_two.h(), size_t(obytes)) != 0 ||
+                std::memcmp(so_one.h(), so_two.h(), size_t(sbytes)) != 0) {
+                ++split_diff;
+            }
+            for (uint32_t i = 0u; i < 64u; ++i) {
+                split_guard += o_one.h()[obytes + i] != kSentinel;
+                split_guard += o_two.h()[obytes + i] != kSentinel;
+                split_guard += so_one.h()[sbytes + i] != kSentinel;
+                split_guard += so_two.h()[sbytes + i] != kSentinel;
+            }
+        }
+        check(split_diff == 0u && split_guard == 0u,
+              "qw4_gdn_chunk_tc 64-token split invariance (320=256+64, 193=128+65, 65=64+1): 0-bit diff=%zu guard=%zu",
+              split_diff, split_guard);
     }
 }
 
