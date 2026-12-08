@@ -787,7 +787,11 @@ struct Qwen4Engine::Impl {
                 ch.qkv = sc.conv_out.view(uint64_t(o) * C * 2); ch.beta = sc.beta.view(uint64_t(o) * Hv * 4);
                 ch.g = sc.g.view(uint64_t(o) * Hv * 4); ch.work = sc.work.view(); ch.state_in = S; ch.state_out = S;
                 ch.out = sc.gout.view(uint64_t(o) * Hv * 128u * 2); ch.tokens = n; ch.hv = Hv; ch.hk = Hk;
-                Q4_TRY(k.gdn_chunk(*stream, ch));
+                Status pe;
+                if (!prefill::prefill_gdn_chunk(*stream, ch, &pe)) {
+                    if (!pe.ok()) return pe;
+                    Q4_TRY(k.gdn_chunk(*stream, ch));
+                }
             }
         } else {
             GdnRecurrentArgs ra{};
@@ -907,7 +911,11 @@ struct Qwen4Engine::Impl {
                     qs.q = sc.qi.view(uint64_t(r0) * ih * 128u * 2u); qs.pool = st.qsa_keys[f];
                     qs.scores = sc.scores.view(); qs.rows = n; qs.pos0 = p.pos0 + r0; qs.n_heads = ih;
                     qs.q_row_stride = ih * 128u; qs.q_head_stride = 128u;
-                    Q4_TRY(k.qsa_score(*stream, qs));
+                    Status qs_pe;
+                    if (!(ref && prefill::prefill_qsa_score(*stream, qs, &qs_pe))) {
+                        if (ref && !qs_pe.ok()) return qs_pe;
+                        Q4_TRY(k.qsa_score(*stream, qs));
+                    }
                     QsaTopkArgs tk{};
                     tk.scores = sc.scores.view(); tk.sel = sc.sel.view(); tk.sel_count = sc.sel_count.view();
                     tk.rows = n; tk.pos0 = p.pos0 + r0; tk.budget_groups = bg; tk.sel_stride = bg;
