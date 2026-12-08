@@ -31,6 +31,7 @@
 
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
 #include "models/qwen4/kernels/qw4_common.cuh"
+#include "models/qwen4/kernels/qw4_prefill_dispatch.hpp"
 
 #include "stator/cuda_ctx.hpp"
 #include "stator/kernels.hpp"
@@ -2993,6 +2994,337 @@ void prop_mode_b() {
     prop_mode_b_qeqp();
 }
 
+// =================================================================================================================
+// v0.12.0 Tensor Core prefill property suite:
+//   - prefill::prefill_qsa_score (m16n8k16 BF16 TC) vs STATOR_NO_V12_QSA_SCORE_TC=1 (K().qsa_score)
+//   - prefill::prefill_gdn_chunk (m16n8k8 TF32 TC) vs STATOR_NO_V12_GDN_CHUNK_TC=1 (K().gdn_chunk)
+// =================================================================================================================
+void prop_v12_tc_prefill() {
+    section("v0.12.0 TC prefill: prefill_qsa_score (rel_l2<=3e-3) & prefill_gdn_chunk (rel_l2<=2e-3) + rollback");
+    unsetenv("STATOR_NO_V02_TC_PREFILL");
+    unsetenv("STATOR_NO_V12_QSA_SCORE_TC");
+    unsetenv("STATOR_NO_V12_GDN_CHUNK_TC");
+
+    // 1. qw4_qsa_score_tc vs STATOR_NO_V12_QSA_SCORE_TC=1
+    {
+        struct QsaCase {
+            uint32_t rows;
+            uint32_t pos0;
+            uint32_t nh;
+            bool     unaligned;
+        };
+        static constexpr QsaCase kCases[] = {
+            {16u, 64u, 4u, false},   // ng = 20 (>= 16), rows = 16
+            {64u, 0u, 4u, false},    // ng = 16, pos0 = 0
+            {64u, 19u, 4u, true},    // ng = 20, pos0 = 19, unaligned + non-default strides
+            {37u, 256u, 4u, true},   // ng = 73 (>= 65), odd rows
+            {256u, 256u, 4u, false}, // ng = 128, pos0 = 256
+            {64u, 1024u, 4u, false}, // ng = 272 (>= 256)
+            {128u, 128u, 6u, true},  // ng = 64, nh = 6
+        };
+        size_t      bad_rel = 0u, bad_inf = 0u, bad_nan = 0u, bad_guard = 0u, bad_disp = 0u, cases = 0u;
+        double      worst_rel = 0.0;
+        std::string first_bad;
+
+        // Check below-threshold fallbacks (< 16 rows or < 16 groups) and dynamic env disable.
+        {
+            const Buf q0  = buf_from(rbf16(size_t(16) * 4u * QW4_QSA_DIM, -1.0f, 1.0f));
+            const Buf p0  = buf_from(rbf16(size_t(20) * QW4_QSA_DIM, -1.0f, 1.0f));
+            const Buf sc0 = make_buf(size_t(16) * 20u * 4u);
+            QsaScoreArgs a{};
+            a.q = q0.view(); a.pool = p0.view(); a.scores = sc0.view();
+            a.rows = 15u; a.pos0 = 64u; a.n_heads = 4u; a.q_head_stride = QW4_QSA_DIM;
+            Status err;
+            const bool h_r15 = stator::qwen4::prefill::prefill_qsa_score(*g_gpu->stream, a, &err);
+            bad_disp += (h_r15 || !err.ok()) ? 1u : 0u;
+
+            a.rows = 16u; a.pos0 = 0u; // ng = 4 < 16
+            const bool h_ng4 = stator::qwen4::prefill::prefill_qsa_score(*g_gpu->stream, a, &err);
+            bad_disp += (h_ng4 || !err.ok()) ? 1u : 0u;
+
+            a.pos0 = 64u; // ng = 20 >= 16
+            setenv("STATOR_NO_V12_QSA_SCORE_TC", "1", 1);
+            const bool h_dis = stator::qwen4::prefill::prefill_qsa_score(*g_gpu->stream, a, &err);
+            bad_disp += (h_dis || !err.ok()) ? 1u : 0u;
+            unsetenv("STATOR_NO_V12_QSA_SCORE_TC");
+        }
+
+        for (const QsaCase& c : kCases) {
+            const uint32_t ng   = (c.pos0 + c.rows) / QW4_QSA_RATIO;
+            const uint32_t qhs  = QW4_QSA_DIM + (c.unaligned ? 2u : 0u);
+            const uint32_t qrs  = c.nh * qhs + (c.unaligned ? 3u : 0u);
+            const uint32_t ss   = ng + (c.unaligned ? 3u : 0u);
+            const uint32_t qoff = c.unaligned ? 2u : 0u;
+            const uint32_t poff = c.unaligned ? 2u : 0u;
+            const uint32_t soff = c.unaligned ? 4u : 0u;
+
+            const Buf qbuf = make_buf(uint64_t(c.rows) * qrs * 2u + qoff + 64u);
+            const auto qv  = rbf16(size_t(c.rows) * qrs, -1.0f, 1.0f);
+            std::memcpy(qbuf.h() + qoff, qv.data(), qv.size() * 2u);
+
+            const Buf pbuf = make_buf(uint64_t(ng) * QW4_QSA_DIM * 2u + poff + 64u);
+            const auto pv  = rbf16(size_t(ng) * QW4_QSA_DIM, -1.0f, 1.0f);
+            std::memcpy(pbuf.h() + poff, pv.data(), pv.size() * 2u);
+
+            const uint64_t sbytes = uint64_t(c.rows) * ss * 4u;
+            const Buf      sc_tc  = make_buf(sbytes + soff + 64u);
+            const Buf      sc_ref = make_buf(sbytes + soff + 64u);
+            std::memset(sc_tc.h(), kSentinel, size_t(sc_tc.bytes()));
+            std::memset(sc_ref.h(), kSentinel, size_t(sc_ref.bytes()));
+
+            QsaScoreArgs a{};
+            a.q             = qbuf.at(qoff, uint64_t(c.rows) * qrs * 2u);
+            a.pool          = pbuf.at(poff, uint64_t(ng) * QW4_QSA_DIM * 2u);
+            a.scores        = sc_tc.at(soff, sbytes);
+            a.rows          = c.rows;
+            a.pos0          = c.pos0;
+            a.n_heads       = c.nh;
+            a.q_row_stride  = qrs;
+            a.q_head_stride = qhs;
+            a.score_stride  = ss;
+
+            // Verify rollback env flag disables prefill_qsa_score without touching sc_tc.
+            setenv("STATOR_NO_V12_QSA_SCORE_TC", "1", 1);
+            Status e_dis;
+            const bool handled_dis = stator::qwen4::prefill::prefill_qsa_score(*g_gpu->stream, a, &e_dis);
+            if (handled_dis || !e_dis.ok()) {
+                ++bad_disp;
+            }
+            unsetenv("STATOR_NO_V12_QSA_SCORE_TC");
+
+            bool handled_tc = false;
+            if (!run_ok("prop_qsa_score_tc", [&](CudaStream& cs) {
+                    Status pe;
+                    handled_tc = stator::qwen4::prefill::prefill_qsa_score(cs, a, &pe);
+                    return pe;
+                })) {
+                return;
+            }
+            if (!handled_tc) {
+                ++bad_disp;
+            }
+
+            QsaScoreArgs ar = a;
+            ar.scores       = sc_ref.at(soff, sbytes);
+            if (!run_ok("prop_qsa_score_ref", [&](CudaStream& cs) { return K().qsa_score(cs, ar); })) {
+                return;
+            }
+
+            ++cases;
+            const float* got = reinterpret_cast<const float*>(sc_tc.h() + soff);
+            const float* ref = reinterpret_cast<const float*>(sc_ref.h() + soff);
+            double       num = 0.0, den = 0.0;
+            for (uint32_t r = 0u; r < c.rows; ++r) {
+                const uint32_t cg = (c.pos0 + r + 1u) / QW4_QSA_RATIO;
+                for (uint32_t g = 0u; g < ng; ++g) {
+                    const float gv = got[size_t(r) * ss + g];
+                    const float rv = ref[size_t(r) * ss + g];
+                    if (g >= cg) {
+                        if (gv != -kInf || rv != -kInf) {
+                            ++bad_inf;
+                        }
+                    } else {
+                        if (!std::isfinite(gv) || !std::isfinite(rv)) {
+                            ++bad_nan;
+                        } else {
+                            const double d = double(gv) - double(rv);
+                            num += d * d;
+                            den += double(rv) * double(rv);
+                        }
+                    }
+                }
+            }
+            const double rel = (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
+            worst_rel        = std::max(worst_rel, rel);
+            if (rel > 3e-3) {
+                ++bad_rel;
+                if (first_bad.empty()) {
+                    first_bad = fmt(" (rows=%u pos0=%u ng=%u rel=%.3e)", c.rows, c.pos0, ng, rel);
+                }
+            }
+            for (uint32_t i = 0u; i < 64u; ++i) {
+                bad_guard += sc_tc.h()[soff + sbytes + i] != kSentinel;
+            }
+        }
+        check(bad_disp == 0u && bad_nan == 0u && bad_inf == 0u && bad_rel == 0u && bad_guard == 0u,
+              "qw4_qsa_score_tc vs STATOR_NO_V12_QSA_SCORE_TC=1 across %zu cases: worst rel_l2=%.3e (<= 3e-3), "
+              "disp=%zu nan=%zu inf=%zu guard=%zu%s",
+              cases, worst_rel, bad_disp, bad_nan, bad_inf, bad_guard, first_bad.c_str());
+    }
+
+    // 2. qw4_gdn_chunk_tc vs STATOR_NO_V12_GDN_CHUNK_TC=1
+    {
+        struct GdnCase {
+            uint32_t tokens;
+            bool     unaligned;
+            bool     alias_state;
+        };
+        static constexpr GdnCase kCases[] = {
+            {128u, false, false}, // n_chunks = 2
+            {129u, true, false},  // n_chunks = 3, partial + unaligned
+            {256u, false, true},  // n_chunks = 4, aliased state_in == state_out
+            {512u, false, false}, // n_chunks = 8
+            {500u, true, true},   // n_chunks = 8, partial + unaligned + alias
+        };
+        size_t      bad_rel = 0u, bad_nan = 0u, bad_guard = 0u, bad_disp = 0u, cases = 0u;
+        double      worst_out_rel = 0.0, worst_st_rel = 0.0;
+        std::string first_bad;
+
+        // Verify n_chunks == 1 returns false, and STATOR_NO_V12_GDN_CHUNK_TC=1 returns false.
+        {
+            const uint32_t hk = 2u, hv = 4u, T1 = 64u;
+            const uint32_t width  = 2u * hk * QW4_GDN_DK + hv * QW4_GDN_DV;
+            const uint64_t sbytes = uint64_t(hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
+            const Buf q1 = make_buf(uint64_t(T1) * width * 2u);
+            const Buf b1 = make_buf(uint64_t(T1) * hv * 4u);
+            const Buf g1 = make_buf(uint64_t(T1) * hv * 4u);
+            const Buf w1 = make_buf(gdn_chunk_work_bytes(T1, hv));
+            const Buf si = make_buf(sbytes);
+            const Buf so = make_buf(sbytes);
+            const Buf o1 = make_buf(uint64_t(T1) * hv * QW4_GDN_DV * 2u);
+            GdnChunkArgs a{q1.view(), b1.view(), g1.view(), w1.view(), si.view(), so.view(), o1.view(), T1, hv, hk, 0u};
+            Status err;
+            const bool h1 = stator::qwen4::prefill::prefill_gdn_chunk(*g_gpu->stream, a, &err);
+            bad_disp += (h1 || !err.ok()) ? 1u : 0u;
+        }
+
+        for (const GdnCase& c : kCases) {
+            const uint32_t hk = 2u, hv = 4u;
+            const uint32_t width  = 2u * hk * QW4_GDN_DK + hv * QW4_GDN_DV;
+            const uint32_t qstr   = width + (c.unaligned ? 3u : 0u);
+            const uint32_t qoff   = c.unaligned ? 2u : 0u;
+            const uint32_t woff   = c.unaligned ? 4u : 0u;
+            const uint32_t soff   = c.unaligned ? 4u : 0u;
+            const uint32_t ooff   = c.unaligned ? 2u : 0u;
+            const uint64_t wbytes = gdn_chunk_work_bytes(c.tokens, hv);
+            const uint64_t sbytes = uint64_t(hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
+            const uint64_t obytes = uint64_t(c.tokens) * hv * QW4_GDN_DV * 2u;
+
+            const Buf qkv = make_buf(uint64_t(c.tokens) * qstr * 2u + qoff + 32u);
+            const auto qh = rbf16(size_t(c.tokens) * qstr, -1.0f, 1.0f);
+            std::memcpy(qkv.h() + qoff, qh.data(), qh.size() * 2u);
+            const Buf beta = buf_from(rf32(size_t(c.tokens) * hv, 0.05f, 0.95f));
+            const Buf gg   = buf_from(rf32(size_t(c.tokens) * hv, -1.5f, -0.02f));
+            const auto s_init = rf32(size_t(sbytes / 4u), -0.25f, 0.25f);
+
+            const Buf si_tc  = make_buf(sbytes + soff + 64u);
+            const Buf si_ref = make_buf(sbytes + soff + 64u);
+            std::memcpy(si_tc.h() + soff, s_init.data(), size_t(sbytes));
+            std::memcpy(si_ref.h() + soff, s_init.data(), size_t(sbytes));
+
+            const Buf so_tc  = c.alias_state ? si_tc : make_buf(sbytes + soff + 64u);
+            const Buf so_ref = c.alias_state ? si_ref : make_buf(sbytes + soff + 64u);
+            if (!c.alias_state) {
+                std::memset(so_tc.h(), kSentinel, size_t(so_tc.bytes()));
+                std::memset(so_ref.h(), kSentinel, size_t(so_ref.bytes()));
+            }
+            const Buf w_tc  = make_buf(wbytes + woff + 64u);
+            const Buf w_ref = make_buf(wbytes + woff + 64u);
+            const Buf o_tc  = make_buf(obytes + ooff + 64u);
+            const Buf o_ref = make_buf(obytes + ooff + 64u);
+            std::memset(o_tc.h(), kSentinel, size_t(o_tc.bytes()));
+            std::memset(o_ref.h(), kSentinel, size_t(o_ref.bytes()));
+
+            GdnChunkArgs a_tc{};
+            a_tc.qkv        = qkv.at(qoff, uint64_t(c.tokens) * qstr * 2u);
+            a_tc.beta       = beta.view();
+            a_tc.g          = gg.view();
+            a_tc.work       = w_tc.at(woff, wbytes);
+            a_tc.state_in   = si_tc.at(soff, sbytes);
+            a_tc.state_out  = so_tc.at(soff, sbytes);
+            a_tc.out        = o_tc.at(ooff, obytes);
+            a_tc.tokens     = c.tokens;
+            a_tc.hv         = hv;
+            a_tc.hk         = hk;
+            a_tc.qkv_stride = qstr;
+
+            setenv("STATOR_NO_V12_GDN_CHUNK_TC", "1", 1);
+            Status e_dis;
+            const bool handled_dis = stator::qwen4::prefill::prefill_gdn_chunk(*g_gpu->stream, a_tc, &e_dis);
+            if (handled_dis || !e_dis.ok()) {
+                ++bad_disp;
+            }
+            unsetenv("STATOR_NO_V12_GDN_CHUNK_TC");
+
+            bool handled_tc = false;
+            if (!run_ok("prop_gdn_chunk_tc", [&](CudaStream& cs) {
+                    Status pe;
+                    handled_tc = stator::qwen4::prefill::prefill_gdn_chunk(cs, a_tc, &pe);
+                    return pe;
+                })) {
+                return;
+            }
+            if (!handled_tc) {
+                ++bad_disp;
+            }
+
+            GdnChunkArgs a_ref = a_tc;
+            a_ref.work         = w_ref.at(woff, wbytes);
+            a_ref.state_in     = si_ref.at(soff, sbytes);
+            a_ref.state_out    = so_ref.at(soff, sbytes);
+            a_ref.out          = o_ref.at(ooff, obytes);
+            if (!run_ok("prop_gdn_chunk_ref", [&](CudaStream& cs) { return K().gdn_chunk(cs, a_ref); })) {
+                return;
+            }
+
+            ++cases;
+            const uint16_t* got_o = reinterpret_cast<const uint16_t*>(o_tc.h() + ooff);
+            const uint16_t* ref_o = reinterpret_cast<const uint16_t*>(o_ref.h() + ooff);
+            const size_t    n_out = size_t(c.tokens) * hv * QW4_GDN_DV;
+            double          onum = 0.0, oden = 0.0;
+            for (size_t i = 0u; i < n_out; ++i) {
+                const float gv = bf2f(got_o[i]);
+                const float rv = bf2f(ref_o[i]);
+                if (!std::isfinite(gv) || !std::isfinite(rv)) {
+                    ++bad_nan;
+                } else {
+                    const double d = double(gv) - double(rv);
+                    onum += d * d;
+                    oden += double(rv) * double(rv);
+                }
+            }
+            const double orel = (oden > 0.0) ? std::sqrt(onum / oden) : std::sqrt(onum);
+            worst_out_rel     = std::max(worst_out_rel, orel);
+
+            const float* got_s = reinterpret_cast<const float*>(so_tc.h() + soff);
+            const float* ref_s = reinterpret_cast<const float*>(so_ref.h() + soff);
+            const size_t n_st  = size_t(sbytes / 4u);
+            double       snum = 0.0, sden = 0.0;
+            for (size_t i = 0u; i < n_st; ++i) {
+                const float gv = got_s[i];
+                const float rv = ref_s[i];
+                if (!std::isfinite(gv) || !std::isfinite(rv)) {
+                    ++bad_nan;
+                } else {
+                    const double d = double(gv) - double(rv);
+                    snum += d * d;
+                    sden += double(rv) * double(rv);
+                }
+            }
+            const double srel = (sden > 0.0) ? std::sqrt(snum / sden) : std::sqrt(snum);
+            worst_st_rel      = std::max(worst_st_rel, srel);
+
+            if (orel > 2e-3 || srel > 2e-3) {
+                ++bad_rel;
+                if (first_bad.empty()) {
+                    first_bad = fmt(" (T=%u unalign=%d alias=%d out_rel=%.3e st_rel=%.3e)", c.tokens, int(c.unaligned),
+                                    int(c.alias_state), orel, srel);
+                }
+            }
+            for (uint32_t i = 0u; i < 64u; ++i) {
+                bad_guard += o_tc.h()[ooff + obytes + i] != kSentinel;
+                if (!c.alias_state) {
+                    bad_guard += so_tc.h()[soff + sbytes + i] != kSentinel;
+                }
+            }
+        }
+        check(bad_disp == 0u && bad_nan == 0u && bad_rel == 0u && bad_guard == 0u,
+              "qw4_gdn_chunk_tc vs STATOR_NO_V12_GDN_CHUNK_TC=1 across %zu cases: worst out_rel=%.3e, state_rel=%.3e "
+              "(<= 2e-3), disp=%zu nan=%zu guard=%zu%s",
+              cases, worst_out_rel, worst_st_rel, bad_disp, bad_nan, bad_guard, first_bad.c_str());
+    }
+}
+
 bool parse_u64(const char* s, uint64_t* out) {
     char*                    end = nullptr;
     const unsigned long long v   = std::strtoull(s, &end, 0);
@@ -3095,6 +3427,7 @@ int main(int argc, char** argv) {
     prop_ple();
     prop_sampling_exact();
     prop_mode_b();
+    prop_v12_tc_prefill();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");

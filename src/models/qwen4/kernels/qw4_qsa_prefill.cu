@@ -618,6 +618,187 @@ __global__ void qw4_qsa_attn_prefill_tc(const uint16_t* q, const uint16_t* gate,
     }
 }
 
+// ===============================================================================================================
+// qw4_qsa_score_tc: SM121 warp-level mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 QSA indexer scorer.
+// Tile: BM = 64 query rows x BN = 64 key groups x K = 128 across h = 0..n_heads-1.
+//   * 256 threads (8 warps); warp w owns N-tile w*8..w*8+7 across all 4 M-tiles (m = 0..3).
+//   * Static SMEM = 32,768 B (32 KiB <= 48 KiB default): ks[64 * 128] (16 KiB, loaded ONCE) + qs[64 * 128] (16 KiB).
+//   * Causal early exit: if g0 >= cg(r_last), skip head loop and write -inf across tile.
+// ===============================================================================================================
+inline constexpr uint32_t kQw4QsTcBm     = 64u;
+inline constexpr uint32_t kQw4QsTcBn     = 64u;
+inline constexpr float    kQw4QsInvSqrtD = 0.08838834764831845f; // 1 / sqrt(128)
+static_assert(QW4_QSA_DIM == 128u, "qw4_qsa_score_tc assumes QW4_QSA_DIM == 128");
+
+__launch_bounds__(256)
+__global__ void qw4_qsa_score_tc(const uint16_t* q, const uint16_t* pool, float* scores, Qw4QsaScoreParams p) {
+    __shared__ __align__(16) uint16_t ks[kQw4QsTcBn * QW4_QSA_DIM]; // 16,384 B (shared across all heads)
+    __shared__ __align__(16) uint16_t qs[kQw4QsTcBm * QW4_QSA_DIM]; // 16,384 B
+
+    const uint32_t g0 = blockIdx.x * kQw4QsTcBn;
+    const uint32_t r0 = blockIdx.y * kQw4QsTcBm;
+    if (r0 >= p.rows || g0 >= p.n_groups) {
+        return; // block-uniform
+    }
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t r_end = qw4_minu(r0 + kQw4QsTcBm, p.rows);
+    const uint32_t g_end = qw4_minu(g0 + kQw4QsTcBn, p.n_groups);
+    const uint32_t cg_last = (p.pos0 + r_end) / QW4_QSA_RATIO; // cg(r_end - 1) == (pos0 + (r_end - 1) + 1) / 4
+    const float    neg_inf = -qw4_inf();
+
+    if (g0 >= cg_last) { // block-uniform causal tile skip
+        const uint32_t ng_tile = g_end - g0;
+        const uint32_t nr_tile = r_end - r0;
+        for (uint32_t idx = tid; idx < nr_tile * ng_tile; idx += 256u) {
+            const uint32_t lr = idx / ng_tile;
+            const uint32_t lg = idx - lr * ng_tile;
+            scores[uint64_t(r0 + lr) * p.score_stride + (g0 + lg)] = neg_inf;
+        }
+        return;
+    }
+
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t gid  = lane >> 2;
+    const uint32_t tig  = lane & 3u;
+
+    // Load K[64, 128] once into XOR-swizzled SMEM (1024 uint4 chunks / 256 threads = 4 iters).
+    const bool pool_al16 = (reinterpret_cast<uintptr_t>(pool) & 15u) == 0u;
+#pragma unroll
+    for (uint32_t it = 0u; it < 4u; ++it) {
+        const uint32_t idx = tid + it * 256u;
+        const uint32_t j   = idx >> 4;
+        const uint32_t c   = idx & 15u;
+        const uint32_t g   = g0 + j;
+        uint4          v4  = make_uint4(0u, 0u, 0u, 0u);
+        if (g < p.n_groups) {
+            const uint16_t* kg = pool + uint64_t(g) * QW4_QSA_DIM + (c << 3);
+            if (pool_al16) {
+                v4 = *reinterpret_cast<const uint4*>(kg);
+            } else {
+                v4 = make_uint4(uint32_t(kg[0]) | (uint32_t(kg[1]) << 16),
+                                uint32_t(kg[2]) | (uint32_t(kg[3]) << 16),
+                                uint32_t(kg[4]) | (uint32_t(kg[5]) << 16),
+                                uint32_t(kg[6]) | (uint32_t(kg[7]) << 16));
+            }
+        }
+        const uint32_t sc = (c ^ (j & 7u)) << 3;
+        *reinterpret_cast<uint4*>(&ks[(j << 7) + sc]) = v4;
+    }
+
+    float tot[4][4];
+#pragma unroll
+    for (uint32_t m = 0u; m < 4u; ++m) {
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            tot[m][i] = 0.0f;
+        }
+    }
+
+    const bool q_al16 = ((reinterpret_cast<uintptr_t>(q) & 15u) == 0u) && ((p.q_row_stride & 7u) == 0u) &&
+                        ((p.q_head_stride & 7u) == 0u);
+
+    for (uint32_t h = 0u; h < p.n_heads; ++h) {
+        if (h > 0u) {
+            __syncthreads(); // previous head's qs consumed
+        }
+#pragma unroll
+        for (uint32_t it = 0u; it < 4u; ++it) {
+            const uint32_t idx = tid + it * 256u;
+            const uint32_t j   = idx >> 4;
+            const uint32_t c   = idx & 15u;
+            const uint32_t r   = r0 + j;
+            uint4          v4  = make_uint4(0u, 0u, 0u, 0u);
+            if (r < p.rows) {
+                const uint16_t* qh = q + uint64_t(r) * p.q_row_stride + uint64_t(h) * p.q_head_stride + (c << 3);
+                if (q_al16) {
+                    v4 = *reinterpret_cast<const uint4*>(qh);
+                } else {
+                    v4 = make_uint4(uint32_t(qh[0]) | (uint32_t(qh[1]) << 16),
+                                    uint32_t(qh[2]) | (uint32_t(qh[3]) << 16),
+                                    uint32_t(qh[4]) | (uint32_t(qh[5]) << 16),
+                                    uint32_t(qh[6]) | (uint32_t(qh[7]) << 16));
+                }
+            }
+            const uint32_t sc = (c ^ (j & 7u)) << 3;
+            *reinterpret_cast<uint4*>(&qs[(j << 7) + sc]) = v4;
+        }
+        __syncthreads();
+
+        float dot[4][4];
+#pragma unroll
+        for (uint32_t m = 0u; m < 4u; ++m) {
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                dot[m][i] = 0.0f;
+            }
+        }
+        for (uint32_t k0 = 0u; k0 < QW4_QSA_DIM; k0 += 16u) {
+            const uint32_t c0    = k0 >> 3;
+            const uint32_t c1    = c0 + 1u;
+            const uint32_t n_row = warp * 8u + gid;
+            const uint32_t b0    = qw4a_ld32(&ks[(n_row << 7) + ((c0 ^ gid) << 3) + (tig << 1)]);
+            const uint32_t b1    = qw4a_ld32(&ks[(n_row << 7) + ((c1 ^ gid) << 3) + (tig << 1)]);
+#pragma unroll
+            for (uint32_t m = 0u; m < 4u; ++m) {
+                const uint32_t m_row = m * 16u + gid;
+                uint32_t       a[4];
+                a[0] = qw4a_ld32(&qs[(m_row << 7) + ((c0 ^ gid) << 3) + (tig << 1)]);
+                a[1] = qw4a_ld32(&qs[((m_row + 8u) << 7) + ((c0 ^ gid) << 3) + (tig << 1)]);
+                a[2] = qw4a_ld32(&qs[(m_row << 7) + ((c1 ^ gid) << 3) + (tig << 1)]);
+                a[3] = qw4a_ld32(&qs[((m_row + 8u) << 7) + ((c1 ^ gid) << 3) + (tig << 1)]);
+                qw4a_mma_bf16_16816(dot[m], a, b0, b1);
+            }
+        }
+#pragma unroll
+        for (uint32_t m = 0u; m < 4u; ++m) {
+            tot[m][0] += fmaxf(dot[m][0], 0.0f);
+            tot[m][1] += fmaxf(dot[m][1], 0.0f);
+            tot[m][2] += fmaxf(dot[m][2], 0.0f);
+            tot[m][3] += fmaxf(dot[m][3], 0.0f);
+        }
+    }
+
+    const uint32_t ga         = g0 + warp * 8u + tig * 2u;
+    const uint32_t gb         = ga + 1u;
+    const bool     scores_al8 = ((reinterpret_cast<uintptr_t>(scores) & 7u) == 0u) && ((p.score_stride & 1u) == 0u);
+    if (ga >= p.n_groups) {
+        return;
+    }
+#pragma unroll
+    for (uint32_t m = 0u; m < 4u; ++m) {
+        const uint32_t ra = r0 + m * 16u + gid;
+        const uint32_t rb = ra + 8u;
+        if (ra < p.rows) {
+            const uint32_t cg_a = (p.pos0 + ra + 1u) / QW4_QSA_RATIO;
+            const float    va0  = (ga < cg_a) ? (tot[m][0] * kQw4QsInvSqrtD) : neg_inf;
+            const float    va1  = (gb < cg_a) ? (tot[m][1] * kQw4QsInvSqrtD) : neg_inf;
+            if (scores_al8 && gb < p.n_groups) {
+                *reinterpret_cast<float2*>(&scores[uint64_t(ra) * p.score_stride + ga]) = make_float2(va0, va1);
+            } else {
+                scores[uint64_t(ra) * p.score_stride + ga] = va0;
+                if (gb < p.n_groups) {
+                    scores[uint64_t(ra) * p.score_stride + gb] = va1;
+                }
+            }
+        }
+        if (rb < p.rows) {
+            const uint32_t cg_b = (p.pos0 + rb + 1u) / QW4_QSA_RATIO;
+            const float    vb0  = (ga < cg_b) ? (tot[m][2] * kQw4QsInvSqrtD) : neg_inf;
+            const float    vb1  = (gb < cg_b) ? (tot[m][3] * kQw4QsInvSqrtD) : neg_inf;
+            if (scores_al8 && gb < p.n_groups) {
+                *reinterpret_cast<float2*>(&scores[uint64_t(rb) * p.score_stride + ga]) = make_float2(vb0, vb1);
+            } else {
+                scores[uint64_t(rb) * p.score_stride + ga] = vb0;
+                if (gb < p.n_groups) {
+                    scores[uint64_t(rb) * p.score_stride + gb] = vb1;
+                }
+            }
+        }
+    }
+}
+
 } // namespace stator::qwen4::detail
 
 namespace stator::qwen4::prefill::detail {
@@ -663,6 +844,19 @@ Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint1
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         return Status::Err(ErrorCode::CudaError, std::string(kernel_name) + cudaGetErrorString(e));
+    }
+    return Status::Ok();
+}
+
+Status launch_qsa_score_tc(void* stream, const Qw4QsaScoreParams& p, const uint16_t* q, const uint16_t* pool,
+                           float* scores) {
+    namespace q4 = ::stator::qwen4::detail;
+    const dim3 grid(q4::qw4_ceil_div(p.n_groups, q4::kQw4QsTcBn),
+                    q4::qw4_ceil_div(p.rows, q4::kQw4QsTcBm));
+    q4::qw4_qsa_score_tc<<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(q, pool, scores, p);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        return Status::Err(ErrorCode::CudaError, std::string("qw4_qsa_score_tc: ") + cudaGetErrorString(e));
     }
     return Status::Ok();
 }
