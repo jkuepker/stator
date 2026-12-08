@@ -22,6 +22,12 @@
 //   P10 fp8row autotune determinism & threshold: rows < kFp8AutotuneMinRows (128) stay deterministically on candidate 0
 //       (BITWISE == STATOR_NO_V11_FP8_AUTOTUNE=1 across cold/prewarmed restarts), >= 128 selects clear >3% winners,
 //       and randomized +-2% jitter never flips a tie-broken lower heuristic index.
+//   P11 v0.12 memory-bound prefill & batch-decode vectorization:
+//       - qw4_fp8row_epilogue_vec8 vs STATOR_NO_V12_FP8_EPI_VEC=1 (0-bit ==, incl. hc_fuse + fallback alignment)
+//       - qw4_moe_combine_vec8 vs STATOR_NO_V12_MOE_COMBINE_VEC=1 (0-bit ==, rows >= 8 & < 8, hf_bitwise & hc_fuse)
+//       - qw4_hc_mix_vec8 vs STATOR_NO_V12_NORM_HC_VEC=1 (0-bit ==, incl. non-pow2 hc_count & fallback)
+//       - qw4_rmsnorm_vec2048<1,2,4,true> (__ldcs/__stcs streaming for rows >= 32) vs STATOR_NO_V12_NORM_HC_VEC=1
+//         (0-bit == rollback across all rows < 32 and >= 32, unaligned fallback, 0 nonfinite)
 //
 // Seed: SplitMix64 (raw bits only, reproducible across standard libraries); `--seed <u64>` / `--seed=<u64>` or
 // STATOR_PROP_SEED. Exit code: 0 = pass, 1 = failure, 77 = no CUDA device, 2 = usage.
@@ -1458,6 +1464,325 @@ void prop_qsa_sparse_tc(uint32_t extra_trials) {
           diff_count, total);
 }
 
+// =================================================================================================================
+// P11: v0.12 memory-bound prefill & batch decode vectorization
+// =================================================================================================================
+constexpr const char* kFp8EpiVecDisableEnv    = "STATOR_NO_V12_FP8_EPI_VEC";
+constexpr const char* kMoeCombineVecDisableEnv = "STATOR_NO_V12_MOE_COMBINE_VEC";
+constexpr const char* kNormHcVecDisableEnv     = "STATOR_NO_V12_NORM_HC_VEC";
+
+void prop_v12_mem_vec() {
+    // 1. qw4_fp8row_epilogue_vec8 (Path B) vs STATOR_NO_V12_FP8_EPI_VEC=1 (0-bit identical).
+    {
+        section("P11a qw4_fp8row_epilogue_vec8 == STATOR_NO_V12_FP8_EPI_VEC=1 (0-bit)");
+        struct EpiCase {
+            uint32_t rows, n, k, ys, hs, is, y_off, hc_off;
+            bool     hc_fuse;
+        };
+        const EpiCase cases[] = {
+            {16u, 128u, 128u, 128u, kHc * 128u, kHc, 0u, 0u, false},
+            {17u, 256u, 128u, 264u, kHc * 256u + 8u, kHc + 1u, 0u, 0u, true},
+            {64u, 512u, 256u, 512u, kHc * 512u, kHc, 0u, 0u, true},
+            {128u, 256u, 256u, 256u, kHc * 256u, kHc, 0u, 0u, true},
+            // Unaligned / non-mult-8 fallback cases -> scalar epilogue, still 0-bit identical.
+            {32u, 128u, 128u, 130u, kHc * 128u, kHc, 0u, 0u, false},
+            {32u, 128u, 128u, 128u, kHc * 128u + 2u, kHc, 2u, 2u, true},
+        };
+        setenv(f8r::kOuterVecDisableEnv, "1", 1);
+        setenv(f8r::kFp8AutotuneDisableEnv, "1", 1);
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const EpiCase& c   = cases[ci];
+            const Buf      xb  = upload(rand_bf16(size_t(c.rows) * c.k, -1.5f, 1.5f));
+            const Buf      wb  = upload(rand_e4m3(size_t(c.n) * c.k));
+            const Buf      rsb = upload(rand_f32(c.n, 0.25f, 2.0f));
+            const Buf      inj = upload(rand_bf16(size_t(c.rows) * c.is, 0.0f, 2.0f));
+            const std::vector<uint16_t> hx0 = rand_bf16(size_t(c.rows) * c.hs + c.hc_off, -2.0f, 2.0f);
+            const Buf      xfp8 = make_buf(size_t(c.rows) * c.k);
+            const Buf      xsc  = make_buf(c.rows * sizeof(float));
+            const Buf      raw  = make_buf(size_t(c.rows) * c.n * sizeof(float));
+            const uint64_t y_bytes  = uint64_t(c.rows) * c.ys * 2u;
+            const uint64_t hc_bytes = uint64_t(c.rows) * c.hs * 2u;
+            Buf            y_vec    = make_buf(y_bytes + c.y_off);
+            Buf            y_ref    = make_buf(y_bytes + c.y_off);
+            Buf            hc_vec   = upload(hx0);
+            Buf            hc_ref   = upload(hx0);
+
+            auto run_epi = [&](Buf& yout, Buf& hcout, const char* epi_env) -> std::pair<bool, bool> {
+                if (epi_env != nullptr) {
+                    setenv(kFp8EpiVecDisableEnv, epi_env, 1);
+                } else {
+                    unsetenv(kFp8EpiVecDisableEnv);
+                }
+                bool   ran = false;
+                Status me;
+                const Status rst = run_frame([&](CudaStream& s) {
+                    f8r::Fp8RowGemvArgs fa{};
+                    fa.x             = xb.view();
+                    fa.w             = wb.view();
+                    fa.row_scale     = rsb.view();
+                    fa.y             = yout.at(c.y_off, y_bytes);
+                    fa.hc_x          = hcout.at(c.hc_off, hc_bytes);
+                    fa.hc_inj        = inj.view();
+                    fa.x_fp8         = xfp8.view();
+                    fa.x_scale       = xsc.view();
+                    fa.raw_f32       = raw.view();
+                    fa.rows          = c.rows;
+                    fa.n             = c.n;
+                    fa.k             = c.k;
+                    fa.y_stride      = c.ys;
+                    fa.hc_fuse       = c.hc_fuse;
+                    fa.hc_count      = kHc;
+                    fa.hc_row_stride = c.hs;
+                    fa.inj_stride    = c.is;
+                    ran              = f8r::fp8row_gemm_mma(s, fa, &me);
+                    return me;
+                });
+                unsetenv(kFp8EpiVecDisableEnv);
+                return {rst.ok(), ran};
+            };
+
+            const auto r_vec = run_epi(y_vec, hc_vec, nullptr);
+            const auto r_ref = run_epi(y_ref, hc_ref, "1");
+            const bool y_ok  = std::memcmp(y_vec.as<uint8_t>() + c.y_off, y_ref.as<uint8_t>() + c.y_off, size_t(y_bytes)) == 0;
+            const bool h_ok  = !c.hc_fuse ||
+                               std::memcmp(hc_vec.as<uint8_t>() + c.hc_off, hc_ref.as<uint8_t>() + c.hc_off, size_t(hc_bytes)) == 0;
+            check(r_vec.first && r_vec.second && r_ref.first && r_ref.second && y_ok && h_ok &&
+                      guards_ok(y_vec) && guards_ok(y_ref) && guards_ok(hc_vec) && guards_ok(hc_ref),
+                  "P11a[%zu] rows=%u N=%u ys=%u hc=%d off=(%u,%u): vec8 == scalar 0-bit, canaries intact", ci,
+                  c.rows, c.n, c.ys, int(c.hc_fuse), c.y_off, c.hc_off);
+        }
+        unsetenv(f8r::kFp8AutotuneDisableEnv);
+        unsetenv(f8r::kOuterVecDisableEnv);
+    }
+
+    // 2. qw4_moe_combine_vec8 vs STATOR_NO_V12_MOE_COMBINE_VEC=1 (0-bit identical across rows, hf_bitwise, hc_fuse).
+    {
+        section("P11b qw4_moe_combine_vec8 == STATOR_NO_V12_MOE_COMBINE_VEC=1 (0-bit)");
+        struct CombineCase {
+            uint32_t rows, top_k, d_model, out_off;
+            bool     has_shared, hf_bitwise, hc_fuse;
+        };
+        const CombineCase cases[] = {
+            {1u, 8u, 2048u, 0u, true, true, true},     // rows < 8 -> scalar
+            {7u, 4u, 256u, 0u, true, false, true},     // rows < 8 -> scalar
+            {8u, 8u, 256u, 0u, true, false, false},    // rows == 8 vec8
+            {9u, 8u, 512u, 0u, true, true, false},     // hf_bitwise = 1
+            {33u, 8u, 2048u, 0u, true, false, true},   // hf_bitwise = 0, hc_fuse = 1
+            {64u, 8u, 2048u, 0u, true, true, true},    // hf_bitwise = 1, hc_fuse = 1
+            {17u, 1u, 128u, 0u, false, false, true},   // has_shared = 0
+            {16u, 4u, 132u, 0u, true, true, true},     // non-mult-8 fallback
+            {16u, 4u, 128u, 2u, true, false, true},    // 2B-misaligned out fallback
+        };
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const CombineCase& c          = cases[ci];
+            const uint32_t     mult8_pad  = ((c.d_model & 7u) == 0u) ? 8u : 2u;
+            const uint32_t     sh_stride  = c.d_model + mult8_pad;
+            const uint32_t     out_stride = c.d_model + mult8_pad;
+            const uint32_t     hc_rstride = kHc * c.d_model + mult8_pad;
+            const uint32_t     gt_stride  = 2u;
+            const uint32_t     inj_stride = kHc + 1u;
+
+            std::vector<int32_t> ids_h(size_t(c.rows) * c.top_k);
+            for (size_t i = 0; i < ids_h.size(); ++i) {
+                ids_h[i] = int32_t(g_rng.below(256u));
+            }
+            const std::vector<uint16_t> hx0  = rand_bf16(size_t(c.rows) * hc_rstride, -2.0f, 2.0f);
+            const Buf                   yd   = upload(rand_bf16(size_t(c.rows) * c.top_k * c.d_model, -1.5f, 1.5f));
+            const Buf                   idsd = upload(ids_h);
+            const Buf                   shd  = upload(rand_bf16(size_t(c.rows) * sh_stride, -1.5f, 1.5f));
+            const Buf                   gtd  = upload(rand_bf16(size_t(c.rows) * gt_stride, -3.0f, 3.0f));
+            const Buf                   injd = upload(rand_bf16(size_t(c.rows) * inj_stride, 0.0f, 2.0f));
+            const uint64_t              ob   = uint64_t(c.rows) * out_stride * 2u;
+            const uint64_t              hb   = uint64_t(c.rows) * hc_rstride * 2u;
+            Buf                         o_vec = make_buf(ob + c.out_off), o_ref = make_buf(ob + c.out_off);
+            Buf                         h_vec = upload(hx0), h_ref = upload(hx0);
+
+            auto run_comb = [&](Buf& od, Buf& hd, const char* env_val) -> Status {
+                if (env_val != nullptr) {
+                    setenv(kMoeCombineVecDisableEnv, env_val, 1);
+                } else {
+                    unsetenv(kMoeCombineVecDisableEnv);
+                }
+                MoeCombineArgs a{};
+                a.y_experts     = yd.view();
+                a.ids           = idsd.view();
+                a.shared        = shd.view();
+                a.shared_gate   = gtd.view();
+                a.out           = od.at(c.out_off, ob);
+                a.hc_x          = hd.view();
+                a.hc_inj        = injd.view();
+                a.rows          = c.rows;
+                a.top_k         = c.top_k;
+                a.d_model       = c.d_model;
+                a.has_shared    = c.has_shared;
+                a.shared_stride = sh_stride;
+                a.gate_stride   = gt_stride;
+                a.out_stride    = out_stride;
+                a.hf_bitwise    = c.hf_bitwise;
+                a.hc_fuse       = c.hc_fuse;
+                a.hc_count      = kHc;
+                a.hc_row_stride = hc_rstride;
+                a.inj_stride    = inj_stride;
+                const Status st = run_frame([&](CudaStream& s) { return K().moe_combine(s, a); });
+                unsetenv(kMoeCombineVecDisableEnv);
+                return st;
+            };
+
+            const Status st_vec = run_comb(o_vec, h_vec, nullptr);
+            const Status st_ref = run_comb(o_ref, h_ref, "1");
+            const bool   o_ok   = std::memcmp(o_vec.as<uint8_t>() + c.out_off, o_ref.as<uint8_t>() + c.out_off, size_t(ob)) == 0;
+            const bool   h_ok   = same(h_vec, h_ref, hb);
+            check(st_vec.ok() && st_ref.ok() && o_ok && h_ok && guards_ok(o_vec) && guards_ok(o_ref) &&
+                      guards_ok(h_vec) && guards_ok(h_ref),
+                  "P11b[%zu] rows=%u top_k=%u D=%u sh=%d hf=%d hc=%d off=%u: 0-bit == rollback, canaries intact", ci,
+                  c.rows, c.top_k, c.d_model, int(c.has_shared), int(c.hf_bitwise), int(c.hc_fuse), c.out_off);
+        }
+    }
+
+    // 3. qw4_hc_mix_vec8 vs STATOR_NO_V12_NORM_HC_VEC=1 (0-bit identical).
+    {
+        section("P11c qw4_hc_mix_vec8 == STATOR_NO_V12_NORM_HC_VEC=1 (0-bit)");
+        struct HcMixCase {
+            uint32_t rows, d_model, hc, u_off;
+        };
+        const HcMixCase cases[] = {
+            {1u, 2048u, 4u, 0u},
+            {8u, 2048u, 4u, 0u},
+            {33u, 2048u, 4u, 0u},
+            {16u, 256u, 3u, 0u},    // non-power-of-2 hc_count division
+            {16u, 128u, 8u, 0u},    // hc_count = 8
+            {16u, 132u, 4u, 0u},    // non-mult-8 fallback
+            {16u, 128u, 4u, 2u},    // 2B-misaligned u fallback
+        };
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const HcMixCase& c     = cases[ci];
+            const uint32_t   rank  = 64u;
+            const uint32_t   W     = c.hc * c.d_model;
+            const uint64_t   wb    = uint64_t(c.rows) * W * 2u;
+            const uint64_t   ob    = uint64_t(c.rows) * c.d_model * 2u;
+            const Buf        nrm   = upload(rand_bf16(size_t(c.rows) * W, -2.0f, 2.0f));
+            const Buf        u_buf = upload(rand_bf16(size_t(c.rows) * W + c.u_off, -3.0f, 3.0f));
+            const Buf        ad    = make_buf(uint64_t(c.rows) * rank * 2u);
+            const Buf        dd    = make_buf(uint64_t(c.rows) * rank * 2u);
+            Buf              x_vec = make_buf(ob);
+            Buf              x_ref = make_buf(ob);
+
+            auto run_mix = [&](Buf& xout, const char* env_val) -> Status {
+                if (env_val != nullptr) {
+                    setenv(kNormHcVecDisableEnv, env_val, 1);
+                } else {
+                    unsetenv(kNormHcVecDisableEnv);
+                }
+                HcReadArgs a{};
+                a.x_in     = xout.view();
+                a.normed   = nrm.view();
+                a.a        = ad.view();
+                a.d        = dd.view();
+                a.u        = u_buf.at(c.u_off, wb);
+                a.rows     = c.rows;
+                a.d_model  = c.d_model;
+                a.hc_count = c.hc;
+                a.rank     = rank;
+                const Status st = run_frame([&](CudaStream& s) { return K().hc_mix(s, a); });
+                unsetenv(kNormHcVecDisableEnv);
+                return st;
+            };
+
+            const Status st_vec = run_mix(x_vec, nullptr);
+            const Status st_ref = run_mix(x_ref, "1");
+            check(st_vec.ok() && st_ref.ok() && same(x_vec, x_ref, ob) && guards_ok(x_vec) && guards_ok(x_ref),
+                  "P11c[%zu] rows=%u D=%u hc=%u u_off=%u: 0-bit == rollback, canaries intact", ci, c.rows, c.d_model,
+                  c.hc, c.u_off);
+        }
+    }
+
+    // 4. qw4_rmsnorm_vec2048<1, 2, 4, true> (streaming __ldcs/__stcs at rows >= 32) vs STATOR_NO_V12_NORM_HC_VEC=1.
+    //    Must remain 100% 0-bit identical to rollback & scalar across all row counts and alignments.
+    {
+        section("P11d qw4_rmsnorm_vec2048 streaming == STATOR_NO_V12_NORM_HC_VEC=1 (0-bit)");
+        struct NormCase {
+            uint32_t rows, n_seg, seg_len, x_off;
+            bool     add_one, per_seg_w;
+        };
+        const NormCase cases[] = {
+            {1u, 4u, 2048u, 0u, true, false},     // rows < 32
+            {16u, 2u, 4096u, 0u, false, true},    // rows == 16
+            {31u, 1u, 8192u, 0u, true, false},    // rows == 31
+            {32u, 4u, 2048u, 0u, true, false},    // kChunks = 1 streaming
+            {64u, 2u, 4096u, 0u, false, true},    // kChunks = 2 streaming
+            {48u, 1u, 8192u, 0u, true, false},    // kChunks = 4 streaming
+            {33u, 1u, 2048u, 2u, true, false},    // unaligned rows >= 32 -> scalar fallback
+        };
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const NormCase& c      = cases[ci];
+            const uint32_t  xss    = c.seg_len;
+            const uint32_t  yss    = c.seg_len;
+            const uint32_t  xrs    = c.n_seg * xss + 8u;
+            const uint32_t  yrs    = c.n_seg * yss + 8u;
+            const uint32_t  w_len  = c.per_seg_w ? (c.n_seg * c.seg_len) : c.seg_len;
+            const uint64_t  x_bytes = (uint64_t(c.rows - 1u) * xrs + uint64_t(c.n_seg) * xss) * 2u;
+            const uint64_t  y_bytes = (uint64_t(c.rows - 1u) * yrs + uint64_t(c.n_seg) * yss) * 2u;
+
+            std::vector<uint16_t> xh = rand_bf16(size_t(x_bytes / 2u) + c.x_off, -3.0f, 3.0f);
+            // Include varied row magnitudes (zero row, small row, large row) for numeric robustness.
+            for (uint32_t r = 0; r < c.rows; ++r) {
+                const float sc = (r % 5u == 1u) ? 0.0f : (r % 5u == 2u) ? 1e-3f : (r % 5u == 3u) ? 25.0f : 1.0f;
+                const size_t base = size_t(c.x_off / 2u) + size_t(r) * xrs;
+                for (uint32_t k = 0; k < c.n_seg * c.seg_len; ++k) {
+                    xh[base + k] = f2bf(bf2f(xh[base + k]) * sc);
+                }
+            }
+            const Buf xd = upload(xh);
+            const Buf wd = upload(rand_bf16(w_len, -0.5f, 0.5f));
+            Buf       yf = make_buf(y_bytes);
+            Buf       yr = make_buf(y_bytes);
+
+            auto run_norm = [&](Buf& yout, const char* env_val) -> Status {
+                if (env_val != nullptr) {
+                    setenv(kNormHcVecDisableEnv, env_val, 1);
+                } else {
+                    unsetenv(kNormHcVecDisableEnv);
+                }
+                RmsNormArgs a{};
+                a.x            = xd.at(c.x_off, x_bytes);
+                a.w            = wd.view();
+                a.y            = yout.view();
+                a.rows         = c.rows;
+                a.n_seg        = c.n_seg;
+                a.seg_len      = c.seg_len;
+                a.x_row_stride = xrs;
+                a.x_seg_stride = xss;
+                a.y_row_stride = yrs;
+                a.y_seg_stride = yss;
+                a.w_len        = w_len;
+                a.add_one      = c.add_one;
+                a.eps          = kRmsEps;
+                const Status st = run_frame([&](CudaStream& s) { return K().rmsnorm(s, a); });
+                unsetenv(kNormHcVecDisableEnv);
+                return st;
+            };
+
+            const Status st_fast = run_norm(yf, nullptr);
+            const Status st_ref  = run_norm(yr, "1");
+            size_t       nonfin  = 0;
+            for (uint32_t r = 0; r < c.rows; ++r) {
+                for (uint32_t s = 0; s < c.n_seg; ++s) {
+                    const size_t base = size_t(r) * yrs + size_t(s) * yss;
+                    for (uint32_t e = 0; e < c.seg_len; ++e) {
+                        if (!std::isfinite(bf2f(yf.as<uint16_t>()[base + e]))) {
+                            ++nonfin;
+                        }
+                    }
+                }
+            }
+            check(st_fast.ok() && st_ref.ok() && nonfin == 0 && same(yf, yr, y_bytes) && guards_ok(yf) &&
+                      guards_ok(yr),
+                  "P11d[%zu] rows=%u n_seg=%u L=%u x_off=%u: 0-bit == rollback, nonfinite=%zu, canaries intact", ci,
+                  c.rows, c.n_seg, c.seg_len, c.x_off, nonfin);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1507,6 +1832,22 @@ int main(int argc, char** argv) {
     const bool        had_fp8_au_env = prev_fp8_au != nullptr;
     const std::string saved_fp8_au   = had_fp8_au_env ? std::string(prev_fp8_au) : std::string();
     unsetenv(f8r::kFp8AutotuneDisableEnv);
+    const char*       prev_ov        = std::getenv(f8r::kOuterVecDisableEnv);
+    const bool        had_ov_env     = prev_ov != nullptr;
+    const std::string saved_ov       = had_ov_env ? std::string(prev_ov) : std::string();
+    unsetenv(f8r::kOuterVecDisableEnv);
+    const char*       prev_epi       = std::getenv(kFp8EpiVecDisableEnv);
+    const bool        had_epi_env    = prev_epi != nullptr;
+    const std::string saved_epi      = had_epi_env ? std::string(prev_epi) : std::string();
+    unsetenv(kFp8EpiVecDisableEnv);
+    const char*       prev_comb      = std::getenv(kMoeCombineVecDisableEnv);
+    const bool        had_comb_env   = prev_comb != nullptr;
+    const std::string saved_comb     = had_comb_env ? std::string(prev_comb) : std::string();
+    unsetenv(kMoeCombineVecDisableEnv);
+    const char*       prev_nhc       = std::getenv(kNormHcVecDisableEnv);
+    const bool        had_nhc_env    = prev_nhc != nullptr;
+    const std::string saved_nhc      = had_nhc_env ? std::string(prev_nhc) : std::string();
+    unsetenv(kNormHcVecDisableEnv);
 
     // Pure-CPU property: the disable parser accepts exactly the documented spellings.
     {
@@ -1621,6 +1962,7 @@ int main(int argc, char** argv) {
                 prop_gdn_chunk_vs_recurrent(8);
                 prop_qsa_tc(8);
                 prop_qsa_sparse_tc(10);
+                prop_v12_mem_vec();
                 // P10 (GPU): fp8row_gemm_mma with rows < 128 is BITWISE identical across STATOR_NO_V11_FP8_AUTOTUNE=1
                 // and cold / prewarmed autotune-enabled runs; rows >= 128 runs accurately with clean guards.
                 {
@@ -1715,6 +2057,18 @@ int main(int argc, char** argv) {
     }
     if (had_fp8_au_env) {
         setenv(f8r::kFp8AutotuneDisableEnv, saved_fp8_au.c_str(), 1);
+    }
+    if (had_ov_env) {
+        setenv(f8r::kOuterVecDisableEnv, saved_ov.c_str(), 1);
+    }
+    if (had_epi_env) {
+        setenv(kFp8EpiVecDisableEnv, saved_epi.c_str(), 1);
+    }
+    if (had_comb_env) {
+        setenv(kMoeCombineVecDisableEnv, saved_comb.c_str(), 1);
+    }
+    if (had_nhc_env) {
+        setenv(kNormHcVecDisableEnv, saved_nhc.c_str(), 1);
     }
     print_summary();
     std::printf("%s\n", code == 0 ? "ALL PASS" : (code == 77 ? "SKIP (no CUDA device)" : "FAILED"));

@@ -22,15 +22,48 @@
 
 #include <cuda_fp16.h>
 
+#include <cstdlib>
 #include <cstring>
 
 namespace stator::qwen4::detail {
+
+namespace {
+
+inline bool norm_hc_vec_disabled() noexcept {
+    const char* v = std::getenv("STATOR_NO_V12_NORM_HC_VEC");
+    if (v == nullptr) {
+        return false;
+    }
+    static constexpr const char* kDisable[] = {"1", "true", "TRUE", "True", "yes", "YES", "Yes", "on", "ON", "On"};
+    for (const char* s : kDisable) {
+        if (std::strcmp(v, s) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
 
 __device__ __forceinline__ uint4 qw4_pack8(const uint16_t* b) {
     return make_uint4(uint32_t(b[0]) | (uint32_t(b[1]) << 16),
                       uint32_t(b[2]) | (uint32_t(b[3]) << 16),
                       uint32_t(b[4]) | (uint32_t(b[5]) << 16),
                       uint32_t(b[6]) | (uint32_t(b[7]) << 16));
+}
+
+__device__ __forceinline__ uint4 qw4_norm_pack8(uint4 xv4, uint4 wv4, float rs, uint32_t add_one) {
+    float xf[8];
+    float wf[8];
+    qw4_unpack8(xv4, xf);
+    qw4_unpack8(wv4, wf);
+    uint16_t ob[8];
+#pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        const float g = (add_one != 0u) ? __fadd_rn(1.0f, wf[e]) : wf[e];
+        ob[e]         = qw4_f2bf(__fmul_rn(__fmul_rn(xf[e], rs), g));
+    }
+    return qw4_pack8(ob);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -117,7 +150,9 @@ __global__ void qw4_rmsnorm(const uint16_t* x, const uint16_t* w, uint16_t* y, Q
 // across the ITERATIONS of one thread, not across lanes. v0.11 stages all kChunks chunks first (every global load in
 // flight before ONE barrier, instead of 2 * kChunks - 1 barriers); the per-thread fmaf order is unchanged.
 // ---------------------------------------------------------------------------------------------------------------
-template <uint32_t kChunks>
+// v0.12: kStream=true (rows >= 32 && !STATOR_NO_V12_NORM_HC_VEC) uses streaming __ldcs/__stcs so large prefill
+// activations do not thrash L2 while keeping the exact smem_x stride-256 reduction (100% 0-bit identical to scalar).
+template <uint32_t kChunks, bool kStream>
 __global__ void qw4_rmsnorm_vec2048(const uint16_t* x, const uint16_t* w, uint16_t* y, Qw4RmsNormParams p) {
     __shared__ float red[8];
     __shared__ uint4 smem_x[kChunks * 256u];
@@ -134,7 +169,11 @@ __global__ void qw4_rmsnorm_vec2048(const uint16_t* x, const uint16_t* w, uint16
     uint4 xv4[kChunks];
 #pragma unroll
     for (uint32_t ch = 0u; ch < kChunks; ++ch) {
-        xv4[ch] = xin4[ch * 256u + tid];
+        if constexpr (kStream) {
+            xv4[ch] = __ldcs(xin4 + ch * 256u + tid);
+        } else {
+            xv4[ch] = xin4[ch * 256u + tid];
+        }
     }
 #pragma unroll
     for (uint32_t ch = 0u; ch < kChunks; ++ch) {
@@ -157,18 +196,13 @@ __global__ void qw4_rmsnorm_vec2048(const uint16_t* x, const uint16_t* w, uint16
 
 #pragma unroll
     for (uint32_t ch = 0u; ch < kChunks; ++ch) {
-        const uint4 wv4 = __ldg(wseg4 + ch * 256u + tid);
-        float       xf[8];
-        float       wf[8];
-        qw4_unpack8(xv4[ch], xf);
-        qw4_unpack8(wv4, wf);
-        uint16_t ob[8];
-#pragma unroll
-        for (uint32_t e = 0u; e < 8u; ++e) {
-            const float g = (p.add_one != 0u) ? __fadd_rn(1.0f, wf[e]) : wf[e];
-            ob[e]         = qw4_f2bf(__fmul_rn(__fmul_rn(xf[e], rs), g));
+        const uint4 wv4  = __ldg(wseg4 + ch * 256u + tid);
+        const uint4 out4 = qw4_norm_pack8(xv4[ch], wv4, rs, p.add_one);
+        if constexpr (kStream) {
+            __stcs(yot4 + ch * 256u + tid, out4);
+        } else {
+            yot4[ch * 256u + tid] = out4;
         }
-        yot4[ch * 256u + tid] = qw4_pack8(ob);
     }
 }
 
@@ -236,6 +270,42 @@ __global__ void qw4_hc_mix(const uint16_t* nrm, const uint16_t* u, uint16_t* out
         acc = __fadd_rn(acc, pv);
     }
     out[uint64_t(r) * p.out_stride + c] = qw4_f2bf(acc / float(p.hc_count));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.12 qw4_hc_mix_vec8 (rollback: STATOR_NO_V12_NORM_HC_VEC=1). Grid (ceil((D / 8) / 256), rows) x 256.
+// 16B vectorised loads/stores over 8 contiguous columns per stream; 0-bit identical to qw4_hc_mix.
+// ---------------------------------------------------------------------------------------------------------------
+__global__ void qw4_hc_mix_vec8(const uint16_t* nrm, const uint16_t* u, uint16_t* out, Qw4HcMixParams p) {
+    const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t r = blockIdx.y;
+    if (t >= (p.d_model >> 3) || r >= p.rows) {
+        return;
+    }
+    const uint32_t c8     = t * 8u;
+    float          acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t s = 0u; s < p.hc_count; ++s) {
+        const uint64_t o  = uint64_t(s) * p.d_model + c8;
+        const uint4    u4 = *reinterpret_cast<const uint4*>(u + uint64_t(r) * p.u_row_stride + o);
+        const uint4    n4 = *reinterpret_cast<const uint4*>(nrm + uint64_t(r) * p.n_row_stride + o);
+        float          uf[8];
+        float          nf[8];
+        qw4_unpack8(u4, uf);
+        qw4_unpack8(n4, nf);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const float m  = qw4_rA(qw4_sigmoid(uf[j]));
+            const float pv = qw4_rA(__fmul_rn(m, nf[j]));
+            acc[j]         = __fadd_rn(acc[j], pv);
+        }
+    }
+    const float hc_f = float(p.hc_count);
+    uint16_t    ob[8];
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        ob[j] = qw4_f2bf(acc[j] / hc_f);
+    }
+    *reinterpret_cast<uint4*>(out + uint64_t(r) * p.out_stride + c8) = qw4_pack8(ob);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -496,12 +566,19 @@ cudaError_t launch_rmsnorm(cudaStream_t s, const Qw4RmsNormParams& p, const uint
                        ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u) &&
                        ((reinterpret_cast<uintptr_t>(y) & 15u) == 0u) &&
                        (((p.x_row_stride | p.x_seg_stride | p.y_row_stride | p.y_seg_stride) & 7u) == 0u);
-    if (vec16 && p.seg_len == 2048u) {
-        qw4_rmsnorm_vec2048<1u><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+    const bool stream = vec16 && (p.rows >= 32u) && !norm_hc_vec_disabled();
+    if (stream && p.seg_len == 2048u) {
+        qw4_rmsnorm_vec2048<1u, true><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+    } else if (stream && p.seg_len == 4096u) {
+        qw4_rmsnorm_vec2048<2u, true><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+    } else if (stream && p.seg_len == 8192u) {
+        qw4_rmsnorm_vec2048<4u, true><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+    } else if (vec16 && p.seg_len == 2048u) {
+        qw4_rmsnorm_vec2048<1u, false><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
     } else if (vec16 && p.seg_len == 4096u) {
-        qw4_rmsnorm_vec2048<2u><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+        qw4_rmsnorm_vec2048<2u, false><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
     } else if (vec16 && p.seg_len == 8192u) {
-        qw4_rmsnorm_vec2048<4u><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
+        qw4_rmsnorm_vec2048<4u, false><<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
     } else {
         qw4_rmsnorm<<<dim3(p.n_seg, p.rows), dim3(256), 0, s>>>(x, w, y, p);
     }
@@ -523,6 +600,15 @@ cudaError_t launch_hc_lowrank_act(cudaStream_t s, const Qw4HcActParams& p, const
 
 cudaError_t launch_hc_mix(cudaStream_t s, const Qw4HcMixParams& p, const uint16_t* nrm, const uint16_t* u,
                           uint16_t* out) {
+    const bool use_vec8 = !norm_hc_vec_disabled() && (p.d_model % 8u == 0u) && (p.n_row_stride % 8u == 0u) &&
+                          (p.u_row_stride % 8u == 0u) && (p.out_stride % 8u == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(nrm) & 15u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(u) & 15u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+    if (use_vec8) {
+        qw4_hc_mix_vec8<<<dim3(qw4_ceil_div(p.d_model / 8u, 256u), p.rows), dim3(256), 0, s>>>(nrm, u, out, p);
+        return cudaGetLastError();
+    }
     qw4_hc_mix<<<dim3(qw4_ceil_div(p.d_model, 256u), p.rows), dim3(256), 0, s>>>(nrm, u, out, p);
     return cudaGetLastError();
 }
