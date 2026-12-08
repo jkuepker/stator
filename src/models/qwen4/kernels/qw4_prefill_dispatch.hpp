@@ -54,6 +54,8 @@ namespace stator::qwen4::prefill {
 
 inline constexpr uint32_t    kTcMinRows    = 8;                          // fast path only for rows >= 8
 inline constexpr const char* kTcDisableEnv = "STATOR_NO_V02_TC_PREFILL"; // rollback flag
+inline constexpr const char* kQsaScoreTcDisableEnv = "STATOR_NO_V12_QSA_SCORE_TC"; // v0.12.0 QSA score TC rollback
+inline constexpr const char* kGdnChunkTcDisableEnv = "STATOR_NO_V12_GDN_CHUNK_TC"; // v0.12.0 GDN chunk TF32 TC rollback
 
 // MoE grouped-GEMM tile geometry (qw4_prefill_fp8b128_moe_mma): BM token-pairs x BN outputs per block.
 inline constexpr uint32_t kMoeTileM = 64;
@@ -68,6 +70,12 @@ bool env_value_disables(const char* v) noexcept;
 
 // Fast path enabled? Re-reads STATOR_NO_V02_TC_PREFILL on every call (no static caching).
 bool tc_prefill_enabled() noexcept;
+
+// v0.12.0 QSA score TC enabled? Re-reads STATOR_NO_V12_QSA_SCORE_TC on every call (never cached).
+bool qsa_score_tc_enabled() noexcept;
+
+// v0.12.0 GDN chunk TF32 TC enabled? Re-reads STATOR_NO_V12_GDN_CHUNK_TC on every call (never cached).
+bool gdn_chunk_tc_enabled() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Dense BF16 projection (same Bf16GemvArgs contract as Qwen4Kernels::bf16_gemv, any rows >= 8):
@@ -115,6 +123,22 @@ bool prefill_moe_layer(const Qwen4Kernels& k, CudaStream& s, const MoeLayerArgs&
 // k_pool / v_pool 16-byte aligned (else not handled).
 // ---------------------------------------------------------------------------------------------------------------
 bool prefill_qsa_attn(CudaStream& s, const AttnArgs& a, Status* err = nullptr);
+
+// ---------------------------------------------------------------------------------------------------------------
+// QSA indexer score prefill (m16n8k16 BF16 Tensor Core) for rows >= 16 and ng >= 16:
+//   score[r, g] = sum_{h < n_heads} ReLU(q[r, h] . pool[g]) / sqrt(128) for g < (pos0 + r + 1) / 4, else -inf.
+// Returns false (not handled, nothing written) when disabled by STATOR_NO_V02_TC_PREFILL /
+// STATOR_NO_V12_QSA_SCORE_TC or when rows < 16 or ng < 16.
+// ---------------------------------------------------------------------------------------------------------------
+bool prefill_qsa_score(CudaStream& s, const QsaScoreArgs& a, Status* err = nullptr);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Gated DeltaNet WY/UT chunked prefill (m16n8k8 TF32 Tensor Core) for n_chunks >= 2:
+//   Accelerates L/Aqk/U/W/scan GEMMs in TF32 while keeping cumulative gamma and L forward-sub in FP32.
+// Returns false (not handled, nothing written) when disabled by STATOR_NO_V02_TC_PREFILL /
+// STATOR_NO_V12_GDN_CHUNK_TC or when n_chunks < 2.
+// ---------------------------------------------------------------------------------------------------------------
+bool prefill_gdn_chunk(CudaStream& s, const GdnChunkArgs& a, Status* err = nullptr);
 
 // Frees the cached cuBLASLt handles / workspaces (optional; call at engine shutdown before the CUDA context dies).
 void release_resources() noexcept;
@@ -199,6 +223,14 @@ Status launch_prefill_moe_experts(void* stream, const MoeGroupLaunch& m);
 Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint16_t* q, const uint16_t* gate,
                                const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
                                const int32_t* sel, const uint32_t* sel_count, uint16_t* out);
+
+// QSA indexer score TC prefill (qw4_qsa_prefill.cu).
+Status launch_qsa_score_tc(void* stream, const Qw4QsaScoreParams& p, const uint16_t* q, const uint16_t* pool,
+                           float* scores);
+
+// GDN chunk TF32 TC prefill (qw4_gdn_prefill.cu).
+Status launch_gdn_chunk_tc(void* stream, const Qw4GdnChunkParams& p, const uint16_t* qkv, const float* beta,
+                           const float* g, float* work, const float* state_in, float* state_out, uint16_t* out);
 
 } // namespace detail
 

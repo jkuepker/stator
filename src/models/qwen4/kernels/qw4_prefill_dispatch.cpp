@@ -45,6 +45,14 @@ inline bool aligned(const BufferView& v, uint64_t align) noexcept {
     return (v.dev_addr % align) == 0u;
 }
 
+inline bool overlaps(const BufferView& a, const BufferView& b) noexcept {
+    return a.dev_addr < b.dev_addr + b.size && b.dev_addr < a.dev_addr + a.size;
+}
+
+inline uint32_t ceil_div(uint32_t a, uint32_t b) noexcept {
+    return (a + b - 1u) / b;
+}
+
 inline uint32_t or_default(uint32_t v, uint32_t d) noexcept {
     return v != 0u ? v : d;
 }
@@ -113,6 +121,14 @@ bool env_value_disables(const char* v) noexcept {
 
 bool tc_prefill_enabled() noexcept {
     return !env_value_disables(std::getenv(kTcDisableEnv)); // re-read on every call (tests toggle it at runtime)
+}
+
+bool qsa_score_tc_enabled() noexcept {
+    return !env_value_disables(std::getenv(kQsaScoreTcDisableEnv)); // re-read on every call
+}
+
+bool gdn_chunk_tc_enabled() noexcept {
+    return !env_value_disables(std::getenv(kGdnChunkTcDisableEnv)); // re-read on every call
 }
 
 // =================================================================================================================
@@ -396,6 +412,70 @@ bool prefill_qsa_attn(CudaStream& s, const AttnArgs& a, Status* err) {
                                              a.sparse ? a.sel.dev_ptr<const int32_t>() : nullptr,
                                              a.sparse ? a.sel_count.dev_ptr<const uint32_t>() : nullptr,
                                              a.out.dev_ptr<uint16_t>()));
+    return true;
+}
+
+// =================================================================================================================
+// QSA indexer score TC prefill (m16n8k16 BF16 Tensor Core)
+// =================================================================================================================
+bool prefill_qsa_score(CudaStream& s, const QsaScoreArgs& a, Status* err) {
+    reset(err);
+    if (!tc_prefill_enabled() || !qsa_score_tc_enabled() || a.rows < 16u) {
+        return false;
+    }
+    QW4P_REQUIRE(a.n_heads > 0u, "prefill_qsa_score: bad n_heads");
+    const uint32_t ng = (a.pos0 + a.rows) / QW4_QSA_RATIO;
+    if (ng < 16u) {
+        return false;
+    }
+    const uint32_t qrs = or_default(a.q_row_stride, a.n_heads * a.q_head_stride);
+    const uint32_t ss  = or_default(a.score_stride, ng);
+    QW4P_REQUIRE(ss >= ng, "prefill_qsa_score: score_stride smaller than cg");
+    QW4P_REQUIRE(has(a.q, span(a.rows, qrs, 0u, 2u) + span(a.n_heads, a.q_head_stride, QW4_QSA_DIM, 2u)),
+                 "prefill_qsa_score: q view too small");
+    QW4P_REQUIRE(has(a.pool, uint64_t(ng) * QW4_QSA_DIM * 2u), "prefill_qsa_score: pool view too small");
+    QW4P_REQUIRE(has(a.scores, span(a.rows, ss, ng, 4u)), "prefill_qsa_score: scores view too small");
+    if (ceil_div(a.rows, 64u) > 65535u) {
+        return false; // grid.y limit
+    }
+    const Qw4QsaScoreParams p{a.rows, a.pos0, a.n_heads, qrs, a.q_head_stride, ss, ng, 0u};
+    QW4P_TRY(detail::launch_qsa_score_tc(s.raw_stream(), p, a.q.dev_ptr<const uint16_t>(),
+                                         a.pool.dev_ptr<const uint16_t>(), a.scores.dev_ptr<float>()));
+    return true;
+}
+
+// =================================================================================================================
+// GDN chunk TF32 TC prefill (n_chunks >= 2)
+// =================================================================================================================
+bool prefill_gdn_chunk(CudaStream& s, const GdnChunkArgs& a, Status* err) {
+    reset(err);
+    if (!tc_prefill_enabled() || !gdn_chunk_tc_enabled()) {
+        return false;
+    }
+    QW4P_REQUIRE(a.hv > 0u && a.hk > 0u && a.hv >= a.hk && (a.hv % a.hk) == 0u && a.hv <= 65535u,
+                 "prefill_gdn_chunk: bad head geometry");
+    QW4P_REQUIRE(a.tokens > 0u, "prefill_gdn_chunk: tokens must be > 0");
+    const uint32_t nch = ceil_div(a.tokens, QW4_GDN_CHUNK);
+    if (nch < 2u || nch > 65535u) {
+        return false;
+    }
+    const uint32_t width  = 2u * a.hk * QW4_GDN_DK + a.hv * QW4_GDN_DV;
+    const uint32_t qs     = or_default(a.qkv_stride, width);
+    const uint64_t sbytes = uint64_t(a.hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
+    QW4P_REQUIRE(qs >= width, "prefill_gdn_chunk: qkv_stride smaller than width");
+    QW4P_REQUIRE(has(a.qkv, span(a.tokens, qs, width, 2u)), "prefill_gdn_chunk: qkv view too small");
+    QW4P_REQUIRE(has(a.beta, uint64_t(a.tokens) * a.hv * 4u) && has(a.g, uint64_t(a.tokens) * a.hv * 4u),
+                 "prefill_gdn_chunk: gate views too small");
+    QW4P_REQUIRE(has(a.work, gdn_chunk_work_bytes(a.tokens, a.hv)), "prefill_gdn_chunk: work view too small");
+    QW4P_REQUIRE(has(a.state_in, sbytes) && has(a.state_out, sbytes), "prefill_gdn_chunk: state views too small");
+    QW4P_REQUIRE(a.state_in.dev_addr == a.state_out.dev_addr || !overlaps(a.state_in, a.state_out),
+                 "prefill_gdn_chunk: state_out must equal or not overlap state_in");
+    QW4P_REQUIRE(has(a.out, uint64_t(a.tokens) * a.hv * QW4_GDN_DV * 2u), "prefill_gdn_chunk: out view too small");
+    const Qw4GdnChunkParams p{a.tokens, nch, a.hv, a.hk, qs, 0u, 0u, 0u};
+    QW4P_TRY(detail::launch_gdn_chunk_tc(s.raw_stream(), p, a.qkv.dev_ptr<const uint16_t>(),
+                                         a.beta.dev_ptr<const float>(), a.g.dev_ptr<const float>(),
+                                         a.work.dev_ptr<float>(), a.state_in.dev_ptr<const float>(),
+                                         a.state_out.dev_ptr<float>(), a.out.dev_ptr<uint16_t>()));
     return true;
 }
 
