@@ -54,6 +54,14 @@
 //      D = 2048 / I = 512 / I_s = 512 with NVFP4 shared experts: R-row == 1-row BITWISE and fused shared expert ==
 //      unfused BITWISE; cold-cap CUDA Graph capture of every vec16 family (no attribute call, cap un-armed, BITWISE
 //      == uncaptured) and warm capture.
+//   P14 v0.11.0: every STATOR_NO_V11_* flag re-read live; LOCAL: 0 (cudaFuncAttributes::localSizeBytes) of every vec16
+//      exact kernel and the grouped vec16 / W4A8 MMA kernels; R = 9..16 8-row slicing BITWISE ==
+//      STATOR_NO_V11_B16_GEMV=1 (gemv BF16 / F32 / hc_fuse with padded strides, multi QKV, fused swiglu) and its cold /
+//      warm CUDA Graph capture (gemv R=16, swiglu R=16, multi [4096, 512, 512] R=16); nvfp4_moe_mma rows 8..32 with the
+//      grouped vec16 GEMV + small-row shared shortcuts vs STATOR_NO_V11_GROUPED_V16=1 (P7 tolerance vs exact_chunked,
+//      routing / sh_gate BITWISE, fused shared sh_g / sh_u / sh_h BITWISE); rows == 1 union skip BITWISE ==
+//      STATOR_NO_V11_R1_MOE_TUNING=1 (union scratch untouched) and 8-lane routed down at D = 2048 / I = 512 (tolerance +
+//      G0); W4A8 rcp scaling vs STATOR_NO_V11_W4A8_FAST=1.
 //
 // Seed / trials: SplitMix64; `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED, `--trials <u32>` / `--trials=<u32>` /
 // STATOR_PROP_TRIALS. Each property reseeds from (seed, property id), so a failure replays with the printed command.
@@ -4356,6 +4364,601 @@ void prop_vec16(uint32_t trials) {
     p13_capture();
 }
 
+// =================================================================================================================
+// P14: v0.11.0 (B16 slicing, grouped vec16 + MMA small-row shortcuts, rows == 1 MoE tuning, W4A8 fast, LOCAL: 0)
+// =================================================================================================================
+// Sets ("1") / clears a v0.11.0 rollback flag (main() restores the caller's original values).
+void p14_flag(const char* env, bool disable) {
+    if (disable) {
+        setenv(env, "1", 1);
+    } else {
+        unsetenv(env);
+    }
+}
+
+// (0) Every v0.11.0 flag is re-read on every call (live toggles, accepted spellings), never cached.
+void p14_flags_live() {
+    struct F {
+        const char* env;
+        bool (*fn)();
+    };
+    const F kFlags[] = {{nv::kB16GemvDisableEnv, nv::b16_gemv_enabled},
+                        {nv::kGroupedV16DisableEnv, nv::grouped_v16_enabled},
+                        {nv::kR1MoeTuningDisableEnv, nv::r1_moe_tuning_enabled},
+                        {nv::kW4a8FastDisableEnv, nv::w4a8_fast_enabled}};
+    for (const F& f : kFlags) {
+        unsetenv(f.env);
+        const bool e0  = f.fn();
+        bool       off = true, on = true;
+        for (const char* v : {"1", "true", "TRUE", "yes", "on", "ON"}) {
+            setenv(f.env, v, 1);
+            off = off && !f.fn();
+        }
+        for (const char* v : {"0", "", "false", "off", "no"}) {
+            setenv(f.env, v, 1);
+            on = on && f.fn();
+        }
+        unsetenv(f.env);
+        const bool e1 = f.fn();
+        check(e0 && off && on && e1,
+              "P14 %s: unset=enabled(%d) 1/true/TRUE/yes/on/ON=disabled(%d) 0/''/false/off/no=enabled(%d) unset "
+              "again=enabled(%d) (re-read on every call)",
+              f.env, int(e0), int(off), int(on), int(e1));
+    }
+    check(nv::detail::nvfp4_v16_moe_down_lanes(2048u, 512u, true) == 8u &&
+              nv::detail::nvfp4_v16_moe_down_lanes(2048u, 512u, false) == 16u &&
+              nv::detail::nvfp4_v16_moe_down_lanes(256u, 256u, true) == nv::detail::nvfp4_v16_lanes(256u, 256u) &&
+              nv::detail::nvfp4_grouped_v16_lanes(2048u) == 32u && nv::detail::nvfp4_grouped_v16_lanes(512u) == 16u &&
+              nv::detail::nvfp4_grouped_v16_smem_bytes(2048u) == 16384u &&
+              nv::detail::nvfp4_grouped_v16_smem_bytes(2112u) == 0u,
+          "P14 geometry: routed down lanes (2048, 512) = 8 tuned / 16 rollback, grouped vec16 lanes 32 @ K=2048 / 16 @ "
+          "K=512, grouped staging 16 KiB @ K=2048 / 0 (__ldg) @ K=2112");
+}
+
+// (a) B16 slicing: R = 9..16 sliced `<8, true>` passes BITWISE == STATOR_NO_V11_B16_GEMV=1 (one `<16, false>` launch)
+// for nvfp4_gemv_exact (BF16 + F32 out, strided x / y), fused HcWrite (strided y / hc_x / hc_inj), multi-GEMV and the
+// fused shared-expert SwiGLU (all R-row outputs; G0 vs 1-row calls is P13a / P13c / P13d with slicing on).
+void p14_b16_gemv() {
+    struct Shape {
+        uint32_t n, k;
+    };
+    static const Shape kS[] = {{64, 2048},  {512, 2048}, {4096, 2048}, {2048, 4096},
+                               {8192, 256}, {2048, 512}, {256, 8192},  {136, 192}};
+    for (const Shape& c : kS) {
+        const NvMat    m  = make_nvmat(c.n, c.k, 0u, 0u);
+        const XAct     x  = make_xact(c.k, c.k + 8u, 4u);
+        const uint32_t ys = c.n + 3u;
+        bool           eq = true;
+        uint32_t       bad = 0;
+        for (uint32_t R = QW4_MAX_ROWS + 1u; R <= kP13Rows; ++R) {
+            for (const bool f32 : {false, true}) {
+                const uint32_t eb    = f32 ? 4u : 2u;
+                const uint64_t bytes = (uint64_t(R - 1u) * ys + c.n) * eb;
+                Buf            ya = make_buf(bytes), yb = make_buf(bytes);
+                fill(ya, 0x3Cu);
+                fill(yb, 0x3Cu);
+                nv::Nvfp4GemvArgs a = p13_gemv(m, x.rows(0u, R), ya.view(), R, c.n, c.k, x.xs);
+                a.y_stride          = ys;
+                a.out_f32           = f32;
+                const Status s1     = p13_run_gemv(a);
+                a.y                 = yb.view();
+                p14_flag(nv::kB16GemvDisableEnv, true);
+                const Status s2 = p13_run_gemv(a);
+                p14_flag(nv::kB16GemvDisableEnv, false);
+                const bool ok = s1.ok() && s2.ok() && same(ya, yb, bytes) && guards_ok(ya) && guards_ok(yb);
+                eq            = eq && ok;
+                if (!ok && bad == 0u) {
+                    bad = R;
+                }
+            }
+        }
+        check(eq,
+              "P14a n=%u k=%u lanes=%u: R=9..16 sliced (<8, true> passes) BITWISE == STATOR_NO_V11_B16_GEMV=1 (one "
+              "<16, false> launch), BF16 + F32 out, y_stride=%u (first failing R=%u)",
+              c.n, c.k, nv::detail::nvfp4_v16_lanes(c.n, c.k), ys, bad);
+    }
+    // Fused HcWrite with every stride padded (row offsets of y / hc_x / hc_inj per slice).
+    for (const uint32_t R : {9u, 13u, 16u}) {
+        const uint32_t n = 136u, k = 256u, hcn = 5u, xs = k + 6u, ys = n + 5u, hs = hcn * n + 4u, is = hcn + 2u;
+        const NvMat    m = make_nvmat(n, k, 0u, 0u);
+        const XAct     x = make_xact(k, xs, 4u);
+        const uint64_t hc_elems  = uint64_t(R - 1u) * hs + uint64_t(hcn) * n;
+        const uint64_t inj_elems = uint64_t(R - 1u) * is + hcn;
+        const uint64_t y_elems   = uint64_t(R - 1u) * ys + n;
+        const std::vector<uint16_t> hc0  = rand_bf16(size_t(hc_elems), -2.0f, 2.0f);
+        const std::vector<uint16_t> injh = rand_bf16(size_t(inj_elems), 0.0f, 2.0f);
+        Buf inj = upload(injh), ha = upload(hc0), hb = upload(hc0);
+        Buf ya = make_buf(y_elems * 2u), yb = make_buf(y_elems * 2u);
+        fill(ya, 0x5Au);
+        fill(yb, 0x5Au);
+        nv::Nvfp4GemvArgs a = p13_gemv(m, x.rows(0u, R), ya.view(), R, n, k, xs);
+        a.y_stride          = ys;
+        a.hc_x              = ha.view();
+        a.hc_inj            = inj.view();
+        a.hc_fuse           = true;
+        a.hc_count          = hcn;
+        a.hc_row_stride     = hs;
+        a.inj_stride        = is;
+        const Status s1     = p13_run_gemv(a);
+        a.y                 = yb.view();
+        a.hc_x              = hb.view();
+        p14_flag(nv::kB16GemvDisableEnv, true);
+        const Status s2 = p13_run_gemv(a);
+        p14_flag(nv::kB16GemvDisableEnv, false);
+        check(s1.ok() && s2.ok() && same(ya, yb, y_elems * 2u) && same(ha, hb, hc_elems * 2u) && guards_ok(ya) &&
+                  guards_ok(yb) && guards_ok(ha) && guards_ok(hb) && guards_ok(inj),
+              "P14a hc_fuse R=%u n=%u k=%u hc_count=%u ys=%u hs=%u is=%u: sliced y / hc_x BITWISE == "
+              "STATOR_NO_V11_B16_GEMV=1 (%s / %s)",
+              R, n, k, hcn, ys, hs, is, s1.message.c_str(), s2.message.c_str());
+    }
+    // Multi-GEMV (QKV mixed geometry, padded y strides).
+    {
+        const uint32_t              k  = 2048u;
+        const std::vector<uint32_t> ns = {4096u, 512u, 512u};
+        std::vector<NvMat>          mats;
+        for (uint32_t v : ns) {
+            mats.push_back(make_nvmat(v, k, 0u, 0u));
+        }
+        const XAct x  = make_xact(k, k + 8u, 0u);
+        bool       eq = true;
+        uint32_t   bad = 0;
+        for (uint32_t R = QW4_MAX_ROWS + 1u; R <= kP13Rows; ++R) {
+            std::vector<Buf> yon, yoff;
+            const auto       run = [&](std::vector<Buf>& ys) {
+                nv::Nvfp4MultiGemvArgs a{};
+                a.x        = x.rows(0u, R);
+                a.rows     = R;
+                a.k        = k;
+                a.x_stride = x.xs;
+                for (size_t i = 0; i < ns.size(); ++i) {
+                    const uint32_t s = ns[i] + ((i & 1u) != 0u ? 8u : 0u);
+                    ys.push_back(make_buf((uint64_t(R - 1u) * s + ns[i]) * 2u));
+                    a.add(mats[i].w, mats[i].sb, mats[i].st, ys[i].view(), ns[i], s, mats[i].ts);
+                }
+                return run_frame([&](CudaStream& st) { return nv::nvfp4_gemv_multi_exact(st, a); });
+            };
+            const Status s1 = run(yon);
+            p14_flag(nv::kB16GemvDisableEnv, true);
+            const Status s2 = run(yoff);
+            p14_flag(nv::kB16GemvDisableEnv, false);
+            bool ok = s1.ok() && s2.ok();
+            for (size_t i = 0; i < ns.size() && ok; ++i) {
+                ok = same(yon[i], yoff[i], yon[i].bytes) && guards_ok(yon[i]) && guards_ok(yoff[i]);
+            }
+            eq = eq && ok;
+            if (!ok && bad == 0u) {
+                bad = R;
+            }
+        }
+        check(eq, "P14a multi QKV [4096, 512, 512] k=2048: R=9..16 sliced BITWISE == STATOR_NO_V11_B16_GEMV=1 (first "
+                  "failing R=%u)",
+              bad);
+    }
+    // Fused shared-expert SwiGLU (g / u / h).
+    for (const auto& c : {std::pair<uint32_t, uint32_t>{512u, 2048u}, std::pair<uint32_t, uint32_t>{100u, 512u}}) {
+        const uint32_t n = c.first, k = c.second;
+        const NvMat    g = make_nvmat(n, k, 0u, 0u), u = make_nvmat(n, k, 0u, 0u);
+        const XAct     x  = make_xact(k, k + 2u, 4u);
+        bool           eq = true;
+        uint32_t       bad = 0;
+        for (uint32_t R = QW4_MAX_ROWS + 1u; R <= kP13Rows; ++R) {
+            const uint64_t bytes = uint64_t(R) * n * 2u;
+            Buf            g1 = make_buf(bytes), u1 = make_buf(bytes), h1 = make_buf(bytes);
+            Buf            g2 = make_buf(bytes), u2 = make_buf(bytes), h2 = make_buf(bytes);
+            const auto     sw = [&](const Buf& bg, const Buf& bu, const Buf& bh) {
+                nv::Nvfp4SwigluGemvArgs a{};
+                a.x                 = x.rows(0u, R);
+                a.w_gate            = g.w;
+                a.s_gate_block      = g.sb;
+                a.s_gate_tensor     = g.st;
+                a.gate_tensor_scale = g.ts;
+                a.w_up              = u.w;
+                a.s_up_block        = u.sb;
+                a.s_up_tensor       = u.st;
+                a.up_tensor_scale   = u.ts;
+                a.g                 = bg.view();
+                a.u                 = bu.view();
+                a.h                 = bh.view();
+                a.rows              = R;
+                a.n                 = n;
+                a.k                 = k;
+                a.x_stride          = x.xs;
+                return run_frame([&](CudaStream& s) { return nv::nvfp4_swiglu_gemv_exact(s, a); });
+            };
+            const Status s1 = sw(g1, u1, h1);
+            p14_flag(nv::kB16GemvDisableEnv, true);
+            const Status s2 = sw(g2, u2, h2);
+            p14_flag(nv::kB16GemvDisableEnv, false);
+            const bool ok = s1.ok() && s2.ok() && same(g1, g2, bytes) && same(u1, u2, bytes) && same(h1, h2, bytes) &&
+                            guards_ok(g1) && guards_ok(u1) && guards_ok(h1);
+            eq = eq && ok;
+            if (!ok && bad == 0u) {
+                bad = R;
+            }
+        }
+        check(eq, "P14a fused swiglu n=%u k=%u: R=9..16 sliced g / u / h BITWISE == STATOR_NO_V11_B16_GEMV=1 (first "
+                  "failing R=%u)",
+              n, k, bad);
+    }
+}
+
+// (b) P13f-style CUDA Graph capture of the 16-row families with slicing ON: cold cap (no attribute call inside the
+// capture, cap stays un-armed) and warm cap, both BITWISE == an uncaptured STATOR_NO_V11_B16_GEMV=1 run (one 16-row
+// launch); plus a warm capture of the rollback path itself.
+void p14_capture() {
+    const uint32_t k  = 2048u;
+    const NvMat    q  = make_nvmat(4096u, k, 0u, 0u), kk = make_nvmat(512u, k, 0u, 0u), vv = make_nvmat(512u, k, 0u, 0u);
+    const NvMat    sg = make_nvmat(512u, k, 0u, 0u), su = make_nvmat(512u, k, 0u, 0u);
+    const XAct     x  = make_xact(k, k, 0u);
+    struct Outs {
+        Buf y, g, u, h, mq, mk, mv;
+    };
+    const auto make_outs = [&]() {
+        Outs o;
+        o.y  = make_buf(16u * 4096u * 2u);
+        o.g  = make_buf(16u * 512u * 2u);
+        o.u  = make_buf(16u * 512u * 2u);
+        o.h  = make_buf(16u * 512u * 2u);
+        o.mq = make_buf(16u * 4096u * 2u);
+        o.mk = make_buf(16u * 512u * 2u);
+        o.mv = make_buf(16u * 512u * 2u);
+        return o;
+    };
+    const auto enc = [&](const Outs& o) {
+        return [&, po = &o](CudaStream& s) {
+            Status e = nv::nvfp4_gemv_exact(s, p13_gemv(q, x.rows(0u, 16u), po->y.view(), 16u, 4096u, k, x.xs));
+            if (e.ok()) {
+                nv::Nvfp4SwigluGemvArgs a{};
+                a.x             = x.rows(0u, 16u);
+                a.w_gate        = sg.w;
+                a.s_gate_block  = sg.sb;
+                a.s_gate_tensor = sg.st;
+                a.w_up          = su.w;
+                a.s_up_block    = su.sb;
+                a.s_up_tensor   = su.st;
+                a.g             = po->g.view();
+                a.u             = po->u.view();
+                a.h             = po->h.view();
+                a.rows          = 16u;
+                a.n             = 512u;
+                a.k             = k;
+                a.x_stride      = x.xs;
+                e               = nv::nvfp4_swiglu_gemv_exact(s, a);
+            }
+            if (e.ok()) {
+                nv::Nvfp4MultiGemvArgs a{};
+                a.x        = x.rows(0u, 16u);
+                a.rows     = 16u;
+                a.k        = k;
+                a.x_stride = x.xs;
+                a.add(q.w, q.sb, q.st, po->mq.view(), 4096u, 0u, q.ts);
+                a.add(kk.w, kk.sb, kk.st, po->mk.view(), 512u, 0u, kk.ts);
+                a.add(vv.w, vv.sb, vv.st, po->mv.view(), 512u, 0u, vv.ts);
+                e = nv::nvfp4_gemv_multi_exact(s, a);
+            }
+            return e;
+        };
+    };
+    const auto all_same = [&](const Outs& a, const Outs& b) {
+        return same(a.y, b.y, a.y.bytes) && same(a.g, b.g, a.g.bytes) && same(a.u, b.u, a.u.bytes) &&
+               same(a.h, b.h, a.h.bytes) && same(a.mq, b.mq, a.mq.bytes) && same(a.mk, b.mk, a.mk.bytes) &&
+               same(a.mv, b.mv, a.mv.bytes);
+    };
+    const auto guards = [&](const Outs& a) {
+        return guards_ok(a.y) && guards_ok(a.g) && guards_ok(a.u) && guards_ok(a.h) && guards_ok(a.mq) &&
+               guards_ok(a.mk) && guards_ok(a.mv);
+    };
+    Outs cold = make_outs(), ref = make_outs(), warm = make_outs(), warm_rb = make_outs();
+    p14_flag(nv::kB16GemvDisableEnv, false);
+    nv::detail::reset_gemv16_smem_cache_for_test();
+    Status      cs, ws, rs;
+    cudaError_t cce = cudaSuccess, wce = cudaSuccess, rce = cudaSuccess;
+    const bool  cok        = graph_run(enc(cold), &cs, &cce);
+    uint32_t    cap        = 0u;
+    const bool  armed_cold = nv::detail::gemv16_smem_cap_cached(&cap);
+    p14_flag(nv::kB16GemvDisableEnv, true);
+    const Status us    = run_frame(enc(ref)); // uncaptured one-launch 16-row reference (arms the cap)
+    const bool   armed = nv::detail::gemv16_smem_cap_cached(&cap);
+    p14_flag(nv::kB16GemvDisableEnv, false);
+    const bool wok = graph_run(enc(warm), &ws, &wce);
+    p14_flag(nv::kB16GemvDisableEnv, true);
+    const bool rok = graph_run(enc(warm_rb), &rs, &rce);
+    p14_flag(nv::kB16GemvDisableEnv, false);
+    check(cok && !armed_cold && us.ok() && armed && all_same(cold, ref) && guards(cold) && guards(ref),
+          "P14b cold-cap CUDA Graph capture with 8-row slicing (gemv R=16 n=4096, fused swiglu R=16, multi [4096, 512, "
+          "512] R=16): OK (%s / %s), cap NOT armed inside=%d, BITWISE == uncaptured STATOR_NO_V11_B16_GEMV=1 run=%d "
+          "(armed after=%d, cap=%u B)",
+          cudaGetErrorName(cce), cs.message.c_str(), int(!armed_cold), int(all_same(cold, ref)), int(armed), cap);
+    check(wok && rok && all_same(warm, ref) && all_same(warm_rb, ref) && guards(warm) && guards(warm_rb),
+          "P14b warm-cap captures (slicing on=%d, STATOR_NO_V11_B16_GEMV=1=%d) BITWISE == uncaptured reference (%s / "
+          "%s)",
+          int(all_same(warm, ref)), int(all_same(warm_rb, ref)), cudaGetErrorName(wce), cudaGetErrorName(rce));
+}
+
+// (c) nvfp4_moe_mma rows <= 32 (tile_m = 4): vec16 grouped Warp-GEMV + small-row shared-expert shortcuts vs
+// STATOR_NO_V11_GROUPED_V16=1, both vs nvfp4_moe_exact_chunked (P7 tolerance, routing BITWISE, HcWrite BITWISE);
+// fused NVFP4 shared expert (rows <= 16) sh_g / sh_u / sh_h BITWISE == the rollback's gemv + gemv + swiglu.
+void p14_grouped_v16(uint32_t trials) {
+    struct C {
+        uint32_t R, E, topk, D, I, Is;
+        bool     nvsh;
+    };
+    static const C kC[] = {
+        {8u, 16u, 8u, 2048u, 512u, 512u, true},  // Qwen4 dims: pair router + fused shared (R = 8), L = 32 / 16
+        {16u, 16u, 8u, 2048u, 512u, 512u, true}, // fused shared (R = 16, sliced swiglu), 2 tiles / hot expert
+        {12u, 8u, 2u, 2112u, 64u, 64u, false},   // gate_up K = 2112 > 2048 (__ldg), down K = 64 (L = 2)
+        {24u, 16u, 4u, 128u, 192u, 64u, true},   // gate_up L = 4, down K = 192 (L = 4, 6 chunks: uneven lanes)
+        {32u, 32u, 8u, 64u, 64u, 64u, false},    // L = 2 both, 8 pairs / row group
+        {9u, 8u, 4u, 512u, 256u, 128u, true},    // gate_up L = 16, down L = 8
+    };
+    const uint32_t n_cases = uint32_t(sizeof(kC) / sizeof(kC[0]));
+    for (uint32_t ci = 0u; ci < n_cases + trials; ++ci) {
+        C c{};
+        if (ci < n_cases) {
+            c = kC[ci];
+        } else {
+            c = {g_rng.range(8u, 32u), 16u, g_rng.range(1u, 8u), g_rng.pick(kDI), g_rng.pick(kDI), g_rng.pick(kIs),
+                 g_rng.below(2u) == 0u};
+        }
+        const QMoe m   = make_qmoe(c.E, c.topk, c.D, c.I, c.Is, ci == 4u ? Router::Zero : Router::Normal);
+        const ShQ  sgq = make_shq(c.nvsh ? QuantKind::NVFP4_G16 : QuantKind::None, c.Is, c.D, 2.0f / std::sqrt(float(c.D)));
+        const ShQ  suq = make_shq(c.nvsh ? QuantKind::NVFP4_G16 : QuantKind::None, c.Is, c.D, 2.0f / std::sqrt(float(c.D)));
+        const auto bind = [&](nv::Nvfp4MoeLayerArgs& a) {
+            if (c.nvsh) {
+                a.w_sh_gate     = sgq.w;
+                a.w_sh_up       = suq.w;
+                a.sh_gate_quant = sgq.q;
+                a.sh_up_quant   = suq.q;
+                a.sh_gate_aux1  = sgq.aux1;
+                a.sh_gate_aux2  = sgq.aux2;
+                a.sh_up_aux1    = suq.aux1;
+                a.sh_up_aux2    = suq.aux2;
+            }
+        };
+        const std::string nm = fmt("P14c[%u] rows=%u E=%u k=%u D=%u I=%u Is=%u shared=%s", ci, c.R, c.E, c.topk, c.D,
+                                   c.I, c.Is, c.nvsh ? "nvfp4" : "bf16");
+        Act act   = make_act(c.R, c.D);
+        Scr Sr    = make_scr(m, c.R);
+        Buf o_ref = make_buf(uint64_t(c.R) * c.D * 2u), h_ref = upload(act.hc0);
+        nv::Nvfp4MoeLayerArgs ar =
+            layer_args(m, Sr, act.xb.view(), o_ref.view(), h_ref.view(), act.injb.view(), c.R, true, false);
+        bind(ar);
+        const Status es = run_exact(ar, true);
+        if (!check(es.ok(), "%s: exact_chunked reference (%s)", nm.c_str(), es.message.c_str())) {
+            continue;
+        }
+        Scr S[2] = {make_scr(m, c.R), make_scr(m, c.R)};
+        Buf o[2] = {make_buf(uint64_t(c.R) * c.D * 2u), make_buf(uint64_t(c.R) * c.D * 2u)};
+        Buf h[2] = {upload(act.hc0), upload(act.hc0)};
+        for (uint32_t v = 0u; v < 2u; ++v) { // 0: v0.11.0 default, 1: STATOR_NO_V11_GROUPED_V16=1
+            const char* pn = v == 0u ? "vec16" : "rollback";
+            Buf         ws = make_buf(nv::nvfp4_group_ws_bytes(c.R, c.topk, c.E));
+            nv::Nvfp4MoeLayerArgs a =
+                layer_args(m, S[v], act.xb.view(), o[v].view(), h[v].view(), act.injb.view(), c.R, true, false);
+            bind(a);
+            p14_flag(nv::kGroupedV16DisableEnv, v == 1u);
+            Status     e;
+            const bool took = run_mma(a, ws, &e);
+            p14_flag(nv::kGroupedV16DisableEnv, false);
+            if (!check(took && e.ok(), "%s [%s]: nvfp4_moe_mma taken (%s)", nm.c_str(), pn, e.message.c_str())) {
+                continue;
+            }
+            const uint16_t* ga = o[v].as<uint16_t>();
+            const uint16_t* gb = o_ref.as<uint16_t>();
+            tol(nm + " [" + pn + "] out vs exact_chunked",
+                measure(size_t(c.R) * c.D, [&](size_t i) { return double(bf2f(ga[i])); },
+                        [&](size_t i) { return double(bf2f(gb[i])); }),
+                2e-2, 4e-3);
+            const bool lg  = same(S[v].logits, Sr.logits, uint64_t(c.R) * c.E * 2u);
+            const bool ids = same(S[v].ids, Sr.ids, uint64_t(c.R) * c.topk * 4u);
+            const bool wt  = same(S[v].weights, Sr.weights, uint64_t(c.R) * c.topk * 2u);
+            const bool sg  = same(S[v].shgate, Sr.shgate, uint64_t(c.R) * 2u);
+            const bool hcw = hc_write_matches(act.hc0, o[v], act.injb, h[v], c.R, c.D);
+            check(lg && ids && wt && sg && hcw && guards_ok(o[v]) && guards_ok(h[v]) && guards_ok(ws) &&
+                      scr_guards_ok(S[v]),
+                  "%s [%s]: logits=%d ids=%d weights=%d sh_gate=%d BITWISE == exact, HcWrite=%d, canaries intact",
+                  nm.c_str(), pn, int(lg), int(ids), int(wt), int(sg), int(hcw));
+        }
+        const uint64_t sb = uint64_t(c.R) * c.Is * 2u;
+        const bool     shb = same(S[0].shg, S[1].shg, sb) && same(S[0].shu, S[1].shu, sb) && same(S[0].shh, S[1].shh, sb);
+        if (c.nvsh) { // BF16 shared experts run the identical (cuBLASLt) sequence either way: nothing to prove
+            check(shb, "%s: sh_g / sh_u / sh_h BITWISE between vec16 (%s) and STATOR_NO_V11_GROUPED_V16=1", nm.c_str(),
+                  c.R <= nv::kNvfp4GemvMaxRows ? "fused nvfp4_swiglu_gemv_exact" : "same sequence");
+        }
+        const uint16_t* a0 = o[0].as<uint16_t>();
+        const uint16_t* a1 = o[1].as<uint16_t>();
+        tol(nm + " out vec16 vs rollback", measure(size_t(c.R) * c.D, [&](size_t i) { return double(bf2f(a0[i])); },
+                                                   [&](size_t i) { return double(bf2f(a1[i])); }),
+            2e-2, 4e-3);
+    }
+}
+
+// (d) rows == 1 MoE tuning. D = 256 (routed-down lane tuning inactive): STATOR_NO_V11_R1_MOE_TUNING on vs off BITWISE
+// (out, hc_x, h, y_experts) with the union scratch untouched when on and written when off; legacy kernels
+// (STATOR_NO_V09_NVFP4_VEC16=1) keep moe_union. Qwen4 D = 2048 / I = 512 (8-lane down): on vs off within tolerance and
+// G0 (R = 1..4 rows BITWISE == 1-row calls) with the tuning on.
+void p14_r1_moe() {
+    const auto r1_case = [&](const QMoe& m, bool vec16_off, const char* tag) {
+        Act  act = make_act(1u, m.D);
+        Scr  S[2] = {make_scr(m, 1u), make_scr(m, 1u)};
+        Buf  o[2] = {make_buf(uint64_t(m.D) * 2u), make_buf(uint64_t(m.D) * 2u)};
+        Buf  h[2] = {upload(act.hc0), upload(act.hc0)};
+        bool ok[2] = {false, false};
+        if (vec16_off) {
+            setenv(nv::kVec16DisableEnv, "1", 1);
+        }
+        for (uint32_t v = 0u; v < 2u; ++v) { // 0: tuning on, 1: STATOR_NO_V11_R1_MOE_TUNING=1
+            fill(S[v].uids, 0x5Cu);
+            fill(S[v].ucnt, 0x5Cu);
+            p14_flag(nv::kR1MoeTuningDisableEnv, v == 1u);
+            ok[v] = run_exact(layer_args(m, S[v], act.xb.view(), o[v].view(), h[v].view(), act.injb.view(), 1u, true,
+                                         false),
+                              false)
+                        .ok();
+            p14_flag(nv::kR1MoeTuningDisableEnv, false);
+        }
+        if (vec16_off) {
+            unsetenv(nv::kVec16DisableEnv);
+        }
+        const uint64_t P   = m.topk;
+        const bool     eq  = same(o[0], o[1], uint64_t(m.D) * 2u) && same(h[0], h[1], uint64_t(kHc) * m.D * 2u) &&
+                        same(S[0].h, S[1].h, P * m.I * 2u) && same(S[0].ye, S[1].ye, P * m.D * 2u);
+        const bool skip_on  = all_bytes(S[0].uids, 0x5Cu) && all_bytes(S[0].ucnt, 0x5Cu);
+        const bool used_off = !all_bytes(S[1].ucnt, 0x5Cu);
+        const bool exp_skip = !vec16_off; // the skip needs the vec16 routed-expert kernels
+        check(ok[0] && ok[1] && eq && (skip_on == exp_skip) && used_off && scr_guards_ok(S[0]) && scr_guards_ok(S[1]) &&
+                  guards_ok(o[0]) && guards_ok(h[0]),
+              "P14d R=1 %s E=%u k=%u D=%u I=%u: tuning on BITWISE == STATOR_NO_V11_R1_MOE_TUNING=1 (out / hc_x / h / "
+              "y_experts=%d), union scratch untouched when on=%d (expected %d), written when off=%d",
+              tag, m.E, m.topk, m.D, m.I, int(eq), int(skip_on), int(exp_skip), int(used_off));
+    };
+    for (const uint32_t topk : {1u, 2u, 4u}) {
+        const QMoe m = make_qmoe(8u, topk, 256u, 256u, 128u, Router::Normal);
+        r1_case(m, false, "D=256 (down L tuning inactive)");
+    }
+    {
+        const QMoe m = make_qmoe(8u, 4u, 256u, 128u, 64u, Router::Zero);
+        r1_case(m, false, "skewed router");
+        r1_case(m, true, "[STATOR_NO_V09_NVFP4_VEC16=1, legacy kernels keep moe_union]");
+    }
+    // Qwen4 dims: down lanes 8 (tuned) vs 16 (rollback): equally accurate, different reduction tree.
+    {
+        const QMoe m  = make_qmoe(16u, 8u, 2048u, 512u, 512u, Router::Normal);
+        const uint32_t Rm = 4u;
+        Act        act = make_act(Rm, m.D);
+        Scr        Sa = make_scr(m, Rm), Sb = make_scr(m, Rm);
+        Buf        oa = make_buf(uint64_t(Rm) * m.D * 2u), ob = make_buf(uint64_t(Rm) * m.D * 2u);
+        Buf        ha = upload(act.hc0), hb = upload(act.hc0);
+        const Status sa =
+            run_exact(layer_args(m, Sa, act.xb.view(), oa.view(), ha.view(), act.injb.view(), Rm, true, false), false);
+        p14_flag(nv::kR1MoeTuningDisableEnv, true);
+        const Status sb =
+            run_exact(layer_args(m, Sb, act.xb.view(), ob.view(), hb.view(), act.injb.view(), Rm, true, false), false);
+        p14_flag(nv::kR1MoeTuningDisableEnv, false);
+        const uint16_t* pa = oa.as<uint16_t>();
+        const uint16_t* pb = ob.as<uint16_t>();
+        check(sa.ok() && sb.ok() && same(Sa.ids, Sb.ids, uint64_t(Rm) * m.topk * 4u),
+              "P14d D=2048 I=512 R=%u: launches OK, routing identical (%s / %s)", Rm, sa.message.c_str(),
+              sb.message.c_str());
+        tol("P14d D=2048 I=512 R=4 out: 8-lane down (tuned) vs 16-lane down (STATOR_NO_V11_R1_MOE_TUNING=1)",
+            measure(size_t(Rm) * m.D, [&](size_t i) { return double(bf2f(pa[i])); },
+                    [&](size_t i) { return double(bf2f(pb[i])); }),
+            2e-2, 4e-3);
+        // G0 with the tuning on: every row of the 4-row call == its 1-row call (direct-slot path) BITWISE.
+        Scr  S1  = make_scr(m, 1u);
+        Buf  o1  = make_buf(uint64_t(Rm) * m.D * 2u), h1 = upload(act.hc0);
+        bool ok1 = true;
+        for (uint32_t r = 0; r < Rm; ++r) {
+            ok1 = ok1 && run_exact(layer_args(m, S1, act.xb.at(uint64_t(r) * m.D * 2u, uint64_t(m.D) * 2u),
+                                              o1.at(uint64_t(r) * m.D * 2u, uint64_t(m.D) * 2u),
+                                              h1.at(uint64_t(r) * kHc * m.D * 2u, uint64_t(kHc) * m.D * 2u),
+                                              act.injb.at(uint64_t(r) * kHc * 2u, uint64_t(kHc) * 2u), 1u, true, false),
+                                   false)
+                             .ok();
+        }
+        check(ok1 && same(o1, oa, uint64_t(Rm) * m.D * 2u) && same(h1, ha, uint64_t(Rm) * kHc * m.D * 2u) &&
+                  guards_ok(o1) && guards_ok(h1) && scr_guards_ok(S1),
+              "P14d D=2048 I=512: G0 with tuning on (rows == 1 direct slots + 8-lane down): R=4 rows BITWISE == four "
+              "1-row calls (out, hc_x)");
+    }
+}
+
+// (e) W4A8 MoE MMA (rows > 32, STATOR_NO_V10_MOE_W4A8 unset): rcp scaling (default) vs STATOR_NO_V11_W4A8_FAST=1
+// fdiv scaling: near-identical (only rare 1-ulp E4M3 rounding flips), both W4A8-accurate vs exact_chunked (info),
+// routing BITWISE.
+void p14_w4a8_fast(uint32_t trials) {
+    struct C {
+        uint32_t R, E, topk, D, I;
+    };
+    static const C kC[] = {{64u, 16u, 4u, 128u, 128u}, {200u, 32u, 8u, 256u, 192u}, {1056u, 8u, 2u, 128u, 64u}};
+    const char*       prev_w4a8 = std::getenv("STATOR_NO_V10_MOE_W4A8"); // W4A8 must be ON here; restored below
+    const bool        had_w4a8  = prev_w4a8 != nullptr;
+    const std::string sav_w4a8  = had_w4a8 ? std::string(prev_w4a8) : std::string();
+    unsetenv("STATOR_NO_V10_MOE_W4A8");
+    struct Restore {
+        bool        had;
+        std::string val;
+        ~Restore() {
+            if (had) {
+                setenv("STATOR_NO_V10_MOE_W4A8", val.c_str(), 1);
+            } else {
+                unsetenv("STATOR_NO_V10_MOE_W4A8");
+            }
+        }
+    } restore{had_w4a8, sav_w4a8};
+    for (uint32_t ci = 0u; ci < 3u; ++ci) {
+        const C& c = kC[ci];
+        if (ci == 2u && trials < 2u) {
+            continue;
+        }
+        const QMoe        m  = make_qmoe(c.E, c.topk, c.D, c.I, 64u, Router::Normal);
+        const std::string nm = fmt("P14e W4A8 rows=%u (bm=%u) E=%u k=%u D=%u I=%u", c.R, nv::nvfp4_moe_tile_m(c.R),
+                                   c.E, c.topk, c.D, c.I);
+        Act act   = make_act(c.R, c.D);
+        Scr Sr    = make_scr(m, c.R);
+        Buf o_ref = make_buf(uint64_t(c.R) * c.D * 2u), h_ref = upload(act.hc0);
+        const Status es =
+            run_exact(layer_args(m, Sr, act.xb.view(), o_ref.view(), h_ref.view(), act.injb.view(), c.R, false, false),
+                      true);
+        Scr  S[2] = {make_scr(m, c.R), make_scr(m, c.R)};
+        Buf  o[2] = {make_buf(uint64_t(c.R) * c.D * 2u), make_buf(uint64_t(c.R) * c.D * 2u)};
+        Buf  h[2] = {upload(act.hc0), upload(act.hc0)};
+        bool took[2] = {false, false};
+        for (uint32_t v = 0u; v < 2u; ++v) { // 0: rcp (default), 1: STATOR_NO_V11_W4A8_FAST=1 (fdiv)
+            Buf ws = make_buf(nv::nvfp4_group_ws_bytes(c.R, c.topk, c.E));
+            p14_flag(nv::kW4a8FastDisableEnv, v == 1u);
+            Status e;
+            took[v] = run_mma(layer_args(m, S[v], act.xb.view(), o[v].view(), h[v].view(), act.injb.view(), c.R, false,
+                                         false),
+                              ws, &e) &&
+                      e.ok() && guards_ok(ws);
+            p14_flag(nv::kW4a8FastDisableEnv, false);
+        }
+        if (!check(es.ok() && took[0] && took[1] && same(S[0].ids, Sr.ids, uint64_t(c.R) * c.topk * 4u) &&
+                       same(S[1].ids, Sr.ids, uint64_t(c.R) * c.topk * 4u) && guards_ok(o[0]) && guards_ok(o[1]),
+                   "%s: exact reference + both W4A8 variants taken, routing BITWISE, canaries intact", nm.c_str())) {
+            continue;
+        }
+        const uint16_t* a0 = o[0].as<uint16_t>();
+        const uint16_t* a1 = o[1].as<uint16_t>();
+        const uint16_t* rf = o_ref.as<uint16_t>();
+        const size_t    nn = size_t(c.R) * c.D;
+        tol(nm + " out: rcp scaling vs STATOR_NO_V11_W4A8_FAST=1 (fdiv)",
+            measure(nn, [&](size_t i) { return double(bf2f(a0[i])); }, [&](size_t i) { return double(bf2f(a1[i])); }),
+            2e-2, 1e-3);
+        tol(nm + " out (rcp) vs exact_chunked [W4A8 quantisation error: sanity bound, rel_l2 info]",
+            measure(nn, [&](size_t i) { return double(bf2f(a0[i])); }, [&](size_t i) { return double(bf2f(rf[i])); }),
+            1.0, -1.0);
+    }
+}
+
+// (f) `LOCAL: 0` runtime evidence: every vec16 exact instantiation (incl. the v0.11.0 <8, true> slices and the
+// rows == 1 direct-slot MoE kernels) and the v0.11.0 grouped / W4A8 MMA kernels have localSizeBytes == 0.
+void p14_local() {
+    uint32_t     mx_e = 0xFFFFFFFFu, n_e = 0u, mx_m = 0xFFFFFFFFu, n_m = 0u;
+    const Status se = nv::detail::nvfp4_exact_v11_local_bytes_for_test(&mx_e, &n_e);
+    const Status sm = nv::detail::nvfp4_mma_v11_local_bytes_for_test(&mx_m, &n_m);
+    check(se.ok() && n_e == 15u && mx_e == 0u,
+          "P14f qw4_nvfp4_exact.cu vec16 kernels (%u inspected): max localSizeBytes = %u (LOCAL: 0) (%s)", n_e, mx_e,
+          se.message.c_str());
+    check(sm.ok() && n_m == 8u && mx_m == 0u,
+          "P14f qw4_nvfp4_mma.cu grouped vec16 / W4A8 / grouped v0.10 kernels (%u inspected): max localSizeBytes = %u "
+          "(LOCAL: 0) (%s)",
+          n_m, mx_m, sm.message.c_str());
+}
+
+void prop_v11(uint32_t trials) {
+    section("P14 v0.11.0 B16 slicing / grouped vec16 / rows == 1 MoE tuning / W4A8 fast / LOCAL: 0");
+    begin_property(14);
+    p14_flags_live();
+    p14_local();
+    p14_b16_gemv();
+    p14_capture();
+    p14_grouped_v16(trials);
+    p14_r1_moe();
+    p14_w4a8_fast(trials);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4415,8 +5018,11 @@ int main(int argc, char** argv) {
     unsetenv(nv::kHwFp4MmaDisableEnv);
     // v0.8.0 rollback flags read by P11 / P12 (dense W4A8 + the fp8row GEMM it feeds) and the v0.9.0 vec16 rollback
     // flag (P13 toggles it itself): cleared for the run, restored.
-    const char* const                         kV08Envs[] = {nv::kDenseW4A8DisableEnv, f8::kTcDisableEnv,
-                                                            f8::kOuterVecDisableEnv, nv::kVec16DisableEnv};
+    // v0.11.0 flags (P14 toggles them itself) likewise.
+    const char* const                         kV08Envs[] = {nv::kDenseW4A8DisableEnv,  f8::kTcDisableEnv,
+                                                            f8::kOuterVecDisableEnv,   nv::kVec16DisableEnv,
+                                                            nv::kB16GemvDisableEnv,    nv::kGroupedV16DisableEnv,
+                                                            nv::kR1MoeTuningDisableEnv, nv::kW4a8FastDisableEnv};
     std::vector<std::pair<bool, std::string>> v08_saved;
     for (const char* name : kV08Envs) {
         const char* pv = std::getenv(name);
@@ -4462,6 +5068,7 @@ int main(int argc, char** argv) {
                 prop_dense_w4a8(g_trials);
                 prop_gemv16_and_shared_moe(g_trials);
                 prop_vec16(g_trials);
+                prop_v11(g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 f8::release_resources();

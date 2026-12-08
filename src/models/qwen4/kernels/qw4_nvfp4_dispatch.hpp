@@ -21,6 +21,9 @@
 //   * qw4_nvfp4_mma.cu (fast-math TU, prefill / batched R >= 8): expert-grouped W4A16 GEMMs:
 //     - rows <= 32: grouped Warp-GEMV (`qw4_nvfp4_moe_grouped_gemv`, tile_m = 4, 256 threads / 8 warps/block,
 //       zero B SMEM staging, SMEM activation cache for K <= 2048). Rollback: STATOR_NO_V06_MOE_GROUPED_GEMV=1 -> bm16.
+//       v0.11.0 default: `qw4_nvfp4_moe_grouped_gemv_v16` (16-byte `__ldcs` E2M1 + 2-byte E4M3 pair per 32-element
+//       chunk, cvt.rn.f16x2.{e2m1x2,e4m3x2} + mul.rn.f16x2 dequant, nvfp4_grouped_v16_lanes(K) lanes per output row,
+//       swizzled dynamic BF16 activation SMEM <= 16 KiB). Rollback: STATOR_NO_V11_GROUPED_V16=1 -> the kernel above.
 //     - rows > 32: on sm_120+ when `STATOR_V07_HW_FP4_MMA=1` (`hw_fp4_mma_enabled()`, opt-in), native hardware
 //       block-scaled FP4 Tensor Core MMA
 //       `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3`
@@ -59,6 +62,21 @@
 //   * STATOR_NO_V07_HW_FP4_MMA = ... explicitly disables `mxf4nvf4` MMA (takes precedence over opt-in).
 //   * STATOR_NO_V09_NVFP4_VEC16 = ... disables the v0.9.0 vec16 exact kernels (legacy GEMV / MoE kernels, unfused
 //     gemv + gemv + swiglu, separate multi-GEMV launches); re-read on every call (never cached).
+//   v0.11.0 (all re-read on every call, never cached; each restores the exact v0.10.0 behaviour when set):
+//   * STATOR_NO_V11_B16_GEMV = ... disables the 9..16-row vec16 slicing: launch_nvfp4_gemv_v16 /
+//     launch_nvfp4_swiglu_v16 run 9..16 rows as ONE `<16, false>` launch instead of <= 8-row `<8, true>` passes
+//     (32 KiB staging at K = 2048 instead of 64 KiB). Output BITWISE identical either way (rows-exact sequence).
+//   * STATOR_NO_V11_GROUPED_V16 = ... disables (a) the vec16 grouped Warp-GEMV `qw4_nvfp4_moe_grouped_gemv_v16`
+//     (rows <= 32 tile_m = 4 path of nvfp4_moe_mma; else the v0.6 / v0.10 `qw4_nvfp4_moe_grouped_gemv`), and (b) the
+//     nvfp4_moe_mma small-row shared-expert shortcuts: rows <= 16 with NVFP4_G16 shared gate AND up => ONE
+//     nvfp4_swiglu_gemv_exact (BITWISE == the gemv + gemv + swiglu it replaces), rows <= 8 => router + shared scalar
+//     gate via bf16_gemv_pair under exactly the nvfp4_moe_exact predicate (logits BITWISE == the exact path).
+//   * STATOR_NO_V11_R1_MOE_TUNING = ... disables (a) the rows == 1 union skip of nvfp4_moe_exact (vec16 routed experts
+//     index the top_k selected slots directly; BITWISE identical) and (b) L = 8 (instead of 16) lanes per output row
+//     for the vec16 routed-expert DOWN projection when d_ff / 32 == 16 and d_model >= 1024 (applied for EVERY row
+//     count, so G0 holds; a different, equally accurate reduction tree than L = 16).
+//   * STATOR_NO_V11_W4A8_FAST = ... W4A8 MoE MMA B quantisation uses rel_q = mul.rn(fdiv.rn(s_q, smax), 64)
+//     (v0.10.0) instead of rel_q = mul.rn(s_q, mul.rn(rcp.rn(smax), 64)) (no per-half division).
 //
 // nvfp4_moe_mma calling convention (identical to prefill::prefill_moe_layer):
 //
@@ -98,6 +116,11 @@ inline constexpr const char* kHwFp4MmaEnableEnv     = "STATOR_V07_HW_FP4_MMA";  
 inline constexpr const char* kHwFp4MmaDisableEnv    = "STATOR_NO_V07_HW_FP4_MMA";        // SM121 mxf4nvf4 MMA disable override
 inline constexpr const char* kVec16DisableEnv       = "STATOR_NO_V09_NVFP4_VEC16";       // v0.9.0 vec16 exact rollback
 inline constexpr uint32_t    kNvfp4MultiMaxProj     = 4;                                 // nvfp4_gemv_multi_exact max projections
+inline constexpr const char* kB16GemvDisableEnv     = "STATOR_NO_V11_B16_GEMV";          // v0.11.0 9..16-row slicing
+inline constexpr const char* kGroupedV16DisableEnv  = "STATOR_NO_V11_GROUPED_V16";       // v0.11.0 grouped vec16 + MMA sh
+inline constexpr const char* kR1MoeTuningDisableEnv = "STATOR_NO_V11_R1_MOE_TUNING";     // v0.11.0 union skip + down L=8
+inline constexpr const char* kW4a8FastDisableEnv    = "STATOR_NO_V11_W4A8_FAST";         // v0.11.0 W4A8 rcp scaling
+inline constexpr uint32_t    kNvfp4V16SliceRows     = 8;                                 // v0.11.0 rows per vec16 pass
 
 // MoE grouped-GEMM / Warp-GEMV tile geometry:
 //   rows <= 32:          tile_m = 4  (grouped Warp-GEMV; falls back to BM=16 when STATOR_NO_V06_MOE_GROUPED_GEMV=1)
@@ -139,6 +162,12 @@ bool dense_w4a8_enabled() noexcept;
 
 // v0.9.0 vec16 exact GEMV / MoE / fusion enabled? Re-reads STATOR_NO_V09_NVFP4_VEC16 on every call (never cached).
 bool vec16_enabled() noexcept;
+
+// v0.11.0 rollback flags (see the header comment). Each re-reads its environment variable on every call.
+bool b16_gemv_enabled() noexcept;     // !STATOR_NO_V11_B16_GEMV
+bool grouped_v16_enabled() noexcept;  // !STATOR_NO_V11_GROUPED_V16
+bool r1_moe_tuning_enabled() noexcept; // !STATOR_NO_V11_R1_MOE_TUNING
+bool w4a8_fast_enabled() noexcept;    // !STATOR_NO_V11_W4A8_FAST
 
 // ---------------------------------------------------------------------------------------------------------------
 // Weights
@@ -550,6 +579,43 @@ static_assert(nvfp4_v16_lanes(256, 8192) == 256 && nvfp4_v16_lanes(512, 2048) ==
 static_assert(nvfp4_v16_lanes(4096, 2048) == 32 && nvfp4_v16_lanes(512, 1984) == 32, "one warp per row");
 static_assert(nvfp4_v16_lanes(64, 64) == 2 && nvfp4_v16_lanes(64, 192) == 4, "small K");
 
+// v0.11.0 lanes per output row of the vec16 routed-expert DOWN projection (n = d_model, k = d_ff). `tuned`
+// (= r1_moe_tuning_enabled(), host-read per launch, never per row count => rows-exact): 16 chunks (k = 512) and
+// n >= 1024 => 8 lanes (two chunks per lane: the second `__ldcs` overlaps the first chunk's FMAs), else
+// nvfp4_v16_lanes(n, k). Only the routed-expert down launcher uses it (the shared-expert GEMV keeps nvfp4_v16_lanes).
+inline constexpr uint32_t nvfp4_v16_moe_down_lanes(uint32_t n, uint32_t k, bool tuned) noexcept {
+    const uint32_t l = nvfp4_v16_lanes(n, k);
+    return (tuned && (k / kNvfp4V16Chunk) == 16u && n >= 1024u && l == 16u) ? 8u : l;
+}
+
+static_assert(nvfp4_v16_moe_down_lanes(2048, 512, true) == 8 && nvfp4_v16_moe_down_lanes(2048, 512, false) == 16,
+              "Qwen4 routed down (D = 2048, I = 512): 8 lanes tuned, 16 lanes rollback");
+static_assert(nvfp4_v16_moe_down_lanes(512, 512, true) == 16 && nvfp4_v16_moe_down_lanes(256, 256, true) == 8 &&
+                  nvfp4_v16_moe_down_lanes(4096, 2048, true) == 32,
+              "down tuning only for 16-chunk rows with n >= 1024");
+
+// v0.11.0 lanes per output row of qw4_nvfp4_moe_grouped_gemv_v16 (k = reduction dim): the largest power of two
+// <= min(32, k / 32) (k % 64 == 0 => >= 2). 256 / L output rows per block.
+inline constexpr uint32_t nvfp4_grouped_v16_lanes(uint32_t k) noexcept {
+    const uint32_t chunks = k / kNvfp4V16Chunk;
+    uint32_t       l      = 1u;
+    while (l < 32u && l * 2u <= chunks) {
+        l *= 2u;
+    }
+    return l;
+}
+
+static_assert(nvfp4_grouped_v16_lanes(2048) == 32 && nvfp4_grouped_v16_lanes(512) == 16 &&
+                  nvfp4_grouped_v16_lanes(192) == 4 && nvfp4_grouped_v16_lanes(64) == 2,
+              "grouped vec16 lanes");
+
+// v0.11.0 grouped vec16 activation staging: 4 gathered rows x k BF16 (swizzled) when k <= 2048 (<= 16 KiB), else 0
+// (`__ldg`); the device side compares the need against `%dynamic_smem_size`.
+inline constexpr uint32_t kNvfp4GroupedV16MaxK = 2048;
+inline constexpr uint32_t nvfp4_grouped_v16_smem_bytes(uint32_t k) noexcept {
+    return (k > 0u && k <= kNvfp4GroupedV16MaxK) ? 4u * k * 2u : 0u;
+}
+
 // One partition of qw4_nvfp4_gemv_v16 (passed by value inside Qw4Nvfp4V16GemvParams).
 struct Qw4Nvfp4V16Proj {
     const uint8_t* w            = nullptr; // U8 [n, k / 2] (16-byte aligned)
@@ -603,6 +669,8 @@ struct Qw4Nvfp4V16SwigluParams {
 };
 
 // Preconditions (validated by qw4_nvfp4_dispatch.cpp): vec16-aligned weights, rows 1..16, k % 64 == 0, x 4B aligned.
+// v0.11.0: rows 9..16 run as <= 8-row `<8, true>` passes (x / y / hc_x / hc_inj advanced by r0 * their row strides)
+// unless STATOR_NO_V11_B16_GEMV (one `<16, false>` launch). Same bits either way.
 Status launch_nvfp4_gemv_v16(void* stream, const Qw4Nvfp4V16GemvParams& p, const uint16_t* x, uint16_t* hc_x,
                              const uint16_t* hc_inj);
 Status launch_nvfp4_swiglu_v16(void* stream, const Qw4Nvfp4V16SwigluParams& p, const uint16_t* x);
@@ -610,12 +678,21 @@ Status launch_nvfp4_swiglu_v16(void* stream, const Qw4Nvfp4V16SwigluParams& p, c
 Status launch_nvfp4_swiglu_ew(void* stream, const uint16_t* g, const uint16_t* u, uint16_t* h, uint32_t rows,
                               uint32_t n, uint32_t g_stride, uint32_t u_stride, uint32_t h_stride);
 // vec16 routed experts (rows 1..8, same arguments as the legacy launchers; vec16-aligned expert weights).
+// v0.11.0: when p.rows == 1, `union_count` may be nullptr: block y then serves slot y of row 0 directly
+// (expert ids[y], no moe_union); grid_y must be top_k. BITWISE identical to the union path.
 Status launch_nvfp4_moe_gate_up_v16(void* stream, const Qw4Nvfp4ExpertParams& p, uint32_t grid_y, const uint16_t* x,
                                     const int32_t* ids, const int32_t* union_ids, const uint32_t* union_count,
                                     const Nvfp4ExpertPtrs& w, uint16_t* h);
 Status launch_nvfp4_moe_down_v16(void* stream, const Qw4Nvfp4ExpertParams& p, uint32_t grid_y, const uint16_t* h,
                                  const int32_t* ids, const uint16_t* weights, const int32_t* union_ids,
                                  const uint32_t* union_count, const Nvfp4ExpertPtrs& w, uint16_t* y);
+
+// Test-only (v0.11.0 `LOCAL: 0` runtime evidence): the largest cudaFuncAttributes::localSizeBytes over the v0.11.0
+// kernel instantiations of qw4_nvfp4_exact.cu (`qw4_nvfp4_gemv_v16<8, true>`, `qw4_nvfp4_swiglu_v16<8, true>`,
+// `qw4_nvfp4_moe_{gate_up,down}_v16<1>`) / qw4_nvfp4_mma.cu (`qw4_nvfp4_moe_grouped_gemv_v16<true|false>`,
+// `qw4_nvfp4_moe_mma_w4a8_bm{32,64}<true|false>`), and how many were inspected. CudaError on an attribute failure.
+Status nvfp4_exact_v11_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
+Status nvfp4_mma_v11_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
 
 bool device_supports_hw_fp4_mma() noexcept;
 
