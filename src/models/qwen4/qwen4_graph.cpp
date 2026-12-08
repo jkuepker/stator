@@ -664,6 +664,9 @@ struct Qwen4Engine::Impl {
     static bool async_commit_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_ASYNC_COMMIT"); }
     static bool batch_multi_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V10_BATCH_MULTI"); }
     static bool attn_multi_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V11_ATTN_MULTI"); }
+    // v0.12: lossless HeadScreen for the greedy first token of a prompt (final Prompt pass, Head::Last, 1 row) instead of
+    // the full BF16 lm_head GEMV + sampler. Read per pass (Prompt passes are never graph-captured).
+    static bool prompt_head_screen_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V12_PROMPT_HEADSCREEN"); }
     static bool interleave_enabled() noexcept {
         return qw4_env_flag_set("STATOR_V10_INTERLEAVE") && !qw4_env_flag_set("STATOR_NO_V10_INTERLEAVE");
     }
@@ -1214,8 +1217,14 @@ struct Qwen4Engine::Impl {
         const bool can_graph = (p.mode == Mode::Decode || p.mode == Mode::Verify) && p.rows <= kRowsPerStepMax &&
                                !p.collect && p.decisions == nullptr && Qwen4CudaGraphRunner::graphs_enabled() &&
                                (p.mode == Mode::Verify || (p.rows == 1u && p.head == Head::Last && greedy_pick));
-        const bool use_screen = (p.mode == Mode::Decode && p.rows == 1u && p.head == Head::Last && !p.need_logits &&
-                                 greedy_pick && head_screen.valid() && Qwen4CudaGraphRunner::head_screen_enabled());
+        // Head::Last reads exactly ONE mixer row (hr == 1 for any p.rows), so a greedy Prompt pass that does not need the
+        // [1, V] logits (serving prefill only: KL21 / debug_forward / prompt_logprobs keep need_logits = true or use
+        // Head::All) takes the same lossless HeadScreen -> sc.am_ids[0] as an R = 1 decode step. T > 0 (greedy_pick
+        // false) and logit_bias (host_bias) keep the exact logits + sampler path.
+        const bool use_screen = p.head == Head::Last && !p.need_logits && greedy_pick && !host_bias &&
+                                ((p.mode == Mode::Decode && p.rows == 1u) ||
+                                 (p.mode == Mode::Prompt && prompt_head_screen_enabled())) &&
+                                head_screen.valid() && Qwen4CudaGraphRunner::head_screen_enabled();
         // v0.7 (A). Verify passes get sp == nullptr, so `greedy_pick` is always true there: the caller's
         // `need_logits = false` (greedy spec step) is what licenses skipping the [R, V] logits (Mode B keeps them).
         const bool verify_logits_head = p.mode == Mode::Verify && p.head == Head::Logits && mtp_on;
@@ -1369,12 +1378,15 @@ struct Qwen4Engine::Impl {
 
     // One trunk prefill chunk starting at *pos_io (<= max_rows <= R) on the 64-token grid, split at floor64(P) for
     // the prefix-cache snapshot capture. Advances *pos_io to the end of the chunk.
+    // `need_logits = false` (serving prefill only; v0.12): the final Head::Last pass may pick a greedy first token with
+    // the lossless HeadScreen and leave sc.logits unwritten. Callers that read sc.logits after prefill keep the default.
     template <class OnRows>
     Status prefill_one_pass(SequenceKVState* kv, Qwen4SlotState* st, const int32_t* ids, uint32_t P, uint32_t* pos_io,
                             uint32_t max_rows, bool capture, bool all_rows, bool collect, const SamplingParams* sp,
                             uint64_t seed, int32_t* tok, OnRows&& on_rows,
                             std::vector<std::vector<uint16_t>>* dumps = nullptr,
-                            std::vector<uint16_t>* final_h = nullptr, DebugForwardResult* decisions = nullptr) {
+                            std::vector<uint16_t>* final_h = nullptr, DebugForwardResult* decisions = nullptr,
+                            bool need_logits = true) {
         uint32_t pos = *pos_io;
         if (pos >= P) return Status::Ok();
         const uint32_t ns = (P / kResumeGranularity) * kResumeGranularity;
@@ -1401,6 +1413,7 @@ struct Qwen4Engine::Impl {
                                   size_t((p.rows - 1u) % kLogitRowBlock) * V);
             }
         } else if (last) {
+            p.need_logits = need_logits; // all_rows / collect callers never reach here with need_logits == false
             Q4_TRY(pass_and_pick(p, sp, seed, tok));
         } else {
             Q4_TRY(run_pass(p, nullptr, 0, nullptr));
@@ -1916,10 +1929,13 @@ struct Qwen4Engine::Impl {
         const uint32_t chunk =
             std::clamp<uint32_t>((max_rows / kResumeGranularity) * kResumeGranularity, kResumeGranularity, R);
         int32_t tok = 0;
+        // Serving prefill only consumes the picked token (never sc.logits): need_logits = false lets a greedy,
+        // bias-free final pass use the lossless HeadScreen (v0.12; rollback STATOR_NO_V12_PROMPT_HEADSCREEN=1).
         const Status st = prefill_one_pass(
             a.kv, a.st, a.req.prompt_tokens.data(), a.prompt_len, &a.prefill_done, chunk,
             /*capture=*/true, /*all_rows=*/false, /*collect=*/false, &a.req.sampling, a.seed, &tok,
-            [](uint32_t, uint32_t, const float*) {});
+            [](uint32_t, uint32_t, const float*) {}, /*dumps=*/nullptr, /*final_h=*/nullptr, /*decisions=*/nullptr,
+            /*need_logits=*/false);
         if (!st.ok()) {
             finish(a, FinishReason::Error, {}, st.message);
             return;

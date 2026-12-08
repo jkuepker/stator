@@ -22,7 +22,9 @@
 
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
 #include "models/qwen4/kernels/qw4_fp8row_dispatch.hpp"
+#include "models/qwen4/kernels/qw4_graph_ctrl.cuh"
 #include "models/qwen4/kernels/qw4_nvfp4_dispatch.hpp"
+#include "models/qwen4/qwen4_batch_decode.hpp"
 
 #include "stator/cuda_ctx.hpp"
 
@@ -4273,6 +4275,434 @@ void test_fp8row_v07_outervec_and_r24() {
 }
 
 // =========================================================================================================
+// v0.12 HeadScreen: fast Tier-1 NVFP4 pass1 (c = 1 + buckets 2/4/8/16) vs STATOR_NO_V12_HEADSCREEN_FAST=1, and the
+// STATOR_NO_V12_PROMPT_HEADSCREEN rollback flag grammar.
+// =========================================================================================================
+constexpr const char* kV12HsFastEnv   = "STATOR_NO_V12_HEADSCREEN_FAST";
+constexpr const char* kV12PromptHsEnv = "STATOR_NO_V12_PROMPT_HEADSCREEN";
+
+// RAII env override (value == nullptr => unset) restoring the previous value (an early return never leaks the flag).
+struct EnvOverride {
+    std::string name;
+    std::string prev;
+    bool        had = false;
+    EnvOverride(const char* n, const char* value) : name(n) {
+        if (const char* p = std::getenv(n)) {
+            prev = p;
+            had  = true;
+        }
+        if (value != nullptr) setenv(n, value, 1);
+        else unsetenv(n);
+    }
+    ~EnvOverride() {
+        if (had) setenv(name.c_str(), prev.c_str(), 1);
+        else unsetenv(name.c_str());
+    }
+    EnvOverride(const EnvOverride&) = delete;
+    EnvOverride& operator=(const EnvOverride&) = delete;
+};
+
+// Both v0.12 rollback flags use the shared qw4_env_flag_set grammar (the HeadScreen launchers and the engine's
+// prompt_head_screen_enabled() wrap exactly this), re-read on every call: unset / "" / "0" => feature ON; anything else
+// => rollback.
+void test_v12_headscreen_env_cpu() {
+    std::printf("\n== v0.12 rollback flags (STATOR_NO_V12_HEADSCREEN_FAST / STATOR_NO_V12_PROMPT_HEADSCREEN) ==\n");
+    struct Case {
+        const char* value;
+        bool        set;
+    };
+    const Case cases[] = {{nullptr, false}, {"", false},   {"0", false}, {"1", true},
+                          {"true", true},   {"00", true}, {" ", true},  {nullptr, false}};
+    for (const char* name : {kV12HsFastEnv, kV12PromptHsEnv}) {
+        const bool start = qw4_env_flag_set(name);
+        size_t     bad   = 0;
+        for (const Case& c : cases) {
+            EnvOverride ov(name, c.value);
+            bad += (qw4_env_flag_set(name) != c.set) ? 1u : 0u;
+        }
+        bad += (qw4_env_flag_set(name) != start) ? 1u : 0u; // the previous value is restored
+        report(bad == 0, "%s: unset/''/'0' => enabled, '1'/'true'/'00'/' ' => rollback, re-read per call, restored "
+                         "(%zu bad)", name, bad);
+    }
+}
+
+inline double e2m1_to_double(uint32_t n) {
+    static const double kMag[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    const double        v       = kMag[n & 7u];
+    return (n & 8u) != 0u ? -v : v;
+}
+
+inline uint16_t rand_bf16_subnormal() { return uint16_t((irand(0, 1) << 15) | irand(1, 127)); }
+
+// Captures `rec` on the suite stream (cudaStreamCaptureModeGlobal: any unsafe CUDA call inside invalidates it) and
+// instantiates it. Returns nullptr (error text in *err, non-sticky error cleared) when recording / capture / instantiate
+// fails.
+template <typename F> cudaGraphExec_t capture_exec(F&& rec, std::string* err) {
+    CudaStream&        s  = *g_gpu->stream;
+    const cudaStream_t rs = static_cast<cudaStream_t>(s.raw_stream());
+    if (cudaStreamBeginCapture(rs, cudaStreamCaptureModeGlobal) != cudaSuccess) {
+        *err = cudaGetErrorString(cudaGetLastError());
+        return nullptr;
+    }
+    const Status      st = rec(s);
+    cudaGraph_t       g  = nullptr;
+    const cudaError_t ee = cudaStreamEndCapture(rs, &g);
+    cudaGraphExec_t   ge = nullptr;
+    if (st.ok() && ee == cudaSuccess && g != nullptr && cudaGraphInstantiate(&ge, g, 0ULL) != cudaSuccess) {
+        ge = nullptr;
+    }
+    if (g != nullptr) (void)cudaGraphDestroy(g);
+    if (ge == nullptr) {
+        *err = !st.ok() ? st.message : std::string(cudaGetErrorString(ee != cudaSuccess ? ee : cudaGetLastError()));
+        (void)cudaGetLastError();
+    }
+    return ge;
+}
+
+// Launches `ge` on the suite stream and waits; false on any launch / execution error.
+bool graph_replay(cudaGraphExec_t ge) {
+    CudaStream&       s  = *g_gpu->stream;
+    const cudaError_t le = cudaGraphLaunch(ge, static_cast<cudaStream_t>(s.raw_stream()));
+    const Status      st = s.synchronize();
+    const cudaError_t ce = cudaGetLastError();
+    return le == cudaSuccess && st.ok() && ce == cudaSuccess;
+}
+
+// Per-path tallies, index 0 = v0.12 fast, 1 = STATOR_NO_V12_HEADSCREEN_FAST=1 rollback.
+struct HsV12Tally {
+    size_t trials[2]   = {};
+    size_t bad_tok[2]  = {};
+    size_t canary[2]   = {};
+    size_t sentinel[2] = {};
+    size_t bad_tol[2]  = {};
+    size_t inactive[2] = {};
+    size_t tier1[2]    = {}; // slots resolved by Tier 1 (no Tier 2, no full fallback)
+    size_t pruned[2]   = {}; // Tier-1 slots that kept < V / 4 candidates (the screen actually pruned)
+    size_t subn[2]     = {}; // subnormal-x rows whose twin approx is far above tolerance (non-.ftz proof)
+};
+
+// Exact top-1 lossless contract of the fast Tier-1 NVFP4 pass1 (pass1 -> candidates_nvfp4 -> exact BF16 pass2):
+//   * qw4_head_screen_candidates (c = 1) and qw4_head_screen_batch (live B of bucket: 1/1 2/2 3/4 4/4 5/8 8/8 11/16
+//     16/16) return the argmax of the eager qw4_bf16_gemv FP32 logits (lowest id on ties) with the fast pass ON and with
+//     STATOR_NO_V12_HEADSCREEN_FAST=1, eager calls re-reading the flag each time;
+//   * every live approx[b, v] is written (0xFF sentinel) and within the FP32 summation bound of a CPU FP64 twin of the
+//     NVFP4 dequantisation (s_row * e2m1 * e4m3); inactive approx rows / token slots and 4 canary slots are untouched;
+//   * subnormal BF16 x (every element) still reaches approx (a .ftz flush would give exactly 0 and fail the twin);
+//   * edge values: -0, zero x rows (all-tie overflow of the 4-chunk bound), 2^66-scaled x, an all-zero and an all-
+//     subnormal lm_head row, exact duplicate rows 7 / V/2 / V-1 (ties -> 7);
+//   * shapes: D = 2048 (bucket 16 => 64 KiB opt-in BF16 staging), D = 160 (D % 64 != 0, 5 chunks/row), D = 8192
+//     (bucket 4 = 64 KiB opt-in, buckets 8 / 16 => __ldg fallback); V < 4096 and V % 8 != 0.
+void test_v12_headscreen_fast() {
+    std::printf("\n== v0.12 HeadScreen fast Tier-1 NVFP4 pass1 (c = 1, buckets 2/4/8/16) vs rollback ==\n");
+    EnvOverride hs_on("STATOR_NO_V02_HEAD_SCREEN", nullptr);
+    EnvOverride nv_on("STATOR_NO_V08_NVFP4_HEAD_SCREEN", nullptr);
+    CudaDevice& dev = *g_gpu->dev;
+
+    struct Shape {
+        uint32_t V, D;
+    };
+    const Shape        shapes[]   = {{1537u, 2048u}, {613u, 160u}, {389u, 8192u}};
+    const uint32_t     kLive[][2] = {{1u, 1u}, {2u, 2u}, {3u, 4u}, {4u, 4u}, {5u, 8u}, {8u, 8u}, {11u, 16u}, {16u, 16u}};
+    constexpr uint32_t kRows      = kMaxHeadScreenBatch;
+    constexpr uint32_t kKinds     = 4u;
+    constexpr uint32_t kTokSlots  = kRows + 4u;
+    constexpr int32_t  kCanary    = -777;
+
+    for (const Shape& sh : shapes) {
+        const uint32_t V = sh.V, D = sh.D;
+        const float    ws = 1.7f / std::sqrt(float(D));
+        std::vector<uint16_t> w = rand_bf16(size_t(V) * D, -ws, ws);
+        std::fill_n(w.begin() + size_t(1) * D, D, uint16_t(0));
+        for (uint32_t d = 0; d < D; ++d) w[size_t(2) * D + d] = rand_bf16_subnormal();
+        std::copy_n(w.begin() + size_t(7) * D, D, w.begin() + size_t(V / 2u) * D);
+        std::copy_n(w.begin() + size_t(7) * D, D, w.begin() + size_t(V - 1u) * D);
+        Buf bw = make_buf_from(w);
+
+        HeadScreenState hs;
+        REQUIRE_OK(run_frame([&](CudaStream& s) { return head_screen_build(dev, s, bw.view(), V, D, &hs); }));
+        REQUIRE_OK(run_frame([&](CudaStream& s) { return head_screen_build_draft_nvfp4(dev, s, bw.view(), V, D, &hs); }));
+        if (!report(hs.valid() && hs.draft_valid() && hs.draft_vocab == V && hs.draft_dim == D,
+                    "V=%u D=%u: FP8 + NVFP4 HeadScreen built (draft_valid)", V, D)) {
+            return;
+        }
+
+        // CPU FP64 twin of the NVFP4 dequantisation: W_hat[v, d] / s_row[v] = e2m1(code) * e4m3(sb[v, d / 16]) (exact).
+        std::vector<uint8_t> q(size_t(V) * D / 2u), sbv(size_t(V) * D / 16u);
+        std::vector<float>   srow(V);
+        REQUIRE_OK(run_frame([&](CudaStream& s) {
+            TRY_ST(s.copy_d2h_async(q.data(), hs.draft_w_q.view(), q.size()));
+            TRY_ST(s.copy_d2h_async(sbv.data(), hs.draft_sb.view(), sbv.size()));
+            return s.copy_d2h_async(srow.data(), hs.draft_s_row.view(), uint64_t(V) * 4u);
+        }));
+        std::vector<double> wdec(size_t(V) * D);
+        for (uint32_t v = 0; v < V; ++v) {
+            for (uint32_t d = 0; d < D; ++d) {
+                const size_t  e    = size_t(v) * D + d;
+                const uint8_t byte = q[e / 2u];
+                const uint32_t nib = (d & 1u) != 0u ? uint32_t(byte >> 4) : uint32_t(byte & 0xFu);
+                wdec[e] = e2m1_to_double(nib) * e4m3_to_double(sbv[size_t(v) * (D / 16u) + d / 16u]);
+            }
+        }
+        // gamma bound of any FP32 summation tree of depth <= D + 8 (v0.12: D / 2 + 7; v0.9: <= D + 6), plus subnormal
+        // absolute rounding of the final s_row multiply.
+        const double gam = 2.0 * (double(std::max(D, 32u)) + 8.0) * std::ldexp(1.0, -24);
+
+        Buf bctrl = make_buf(sizeof(Qw4BatchCtrl));
+        Buf btok  = make_buf(uint64_t(kTokSlots) * 4u);
+        std::vector<Qw4HeadScreenWork> wk(kRows);
+        HsV12Tally c1, bt;
+        size_t     ref_sentinel = 0;
+        // The flag must really switch kernels: the 2-accumulator tree rounds differently, so on random data (kind 0)
+        // the fast and rollback approx arrays differ bitwise somewhere (identical tokens alone could not tell).
+        size_t      flag_diff_c1 = 0, flag_diff_bt = 0;
+        size_t      cap_runs = 0, cap_bad = 0;
+        std::string cap_err;
+
+        for (uint32_t kind = 0; kind < kKinds; ++kind) {
+            // 0: uniform +-1; 1: even rows = lm_head row 7 (ties 7 / V/2 / V-1, sharp max => pruning), odd rows random;
+            // 2: every element a BF16 subnormal; 3: rows % 3 == 0 zero, == 1 scaled by 2^66, == 2 random with -0 /
+            //    subnormal sprinkles.
+            std::vector<uint16_t> x(size_t(kRows) * D);
+            for (uint32_t b = 0; b < kRows; ++b) {
+                for (uint32_t d = 0; d < D; ++d) {
+                    uint16_t v = 0;
+                    if (kind == 0u) {
+                        v = f2bf(urand(-1.0f, 1.0f));
+                    } else if (kind == 1u) {
+                        v = (b % 2u == 0u) ? w[size_t(7) * D + d] : f2bf(urand(-1.0f, 1.0f));
+                    } else if (kind == 2u) {
+                        v = rand_bf16_subnormal();
+                    } else if (b % 3u == 0u) {
+                        v = 0;
+                    } else if (b % 3u == 1u) {
+                        v = f2bf(std::ldexp(urand(-1.0f, 1.0f), 66));
+                    } else {
+                        v = (d % 7u == 0u) ? rand_bf16_subnormal()
+                                           : (d % 11u == 0u ? uint16_t(0x8000u) : f2bf(urand(-1.0f, 1.0f)));
+                    }
+                    x[size_t(b) * D + d] = v;
+                }
+            }
+            Buf bx   = make_buf_from(x);
+            Buf blog = make_buf(uint64_t(kRows) * V * 4u);
+            fill_sentinel(blog);
+            REQUIRE_OK(run_frame([&](CudaStream& s) {
+                for (uint32_t b = 0; b < kRows; ++b) {
+                    Bf16GemvArgs a;
+                    a.x = bx.at(uint64_t(b) * D * 2u, uint64_t(D) * 2u); a.w = bw.view();
+                    a.y = blog.at(uint64_t(b) * V * 4u, uint64_t(V) * 4u); a.rows = 1; a.n = V; a.k = D;
+                    a.out_f32 = true;
+                    TRY_ST(K().bf16_gemv(s, a));
+                }
+                return Status::Ok();
+            }));
+            ref_sentinel += count_sentinel_u32(blog.as<uint32_t>(), size_t(kRows) * V);
+            std::vector<int32_t> ref(kRows, 0);
+            for (uint32_t b = 0; b < kRows; ++b) {
+                const float* l    = blog.as<float>() + size_t(b) * V;
+                uint32_t     best = 0;
+                for (uint32_t v = 1; v < V; ++v) {
+                    if (l[v] > l[best]) best = v; // strict: lowest id on ties
+                }
+                ref[b] = int32_t(best);
+            }
+            std::vector<double> aref(size_t(kRows) * V), tolv(size_t(kRows) * V);
+            {
+                std::vector<double> xd(D);
+                for (uint32_t b = 0; b < kRows; ++b) {
+                    for (uint32_t d = 0; d < D; ++d) xd[d] = bf2f(x[size_t(b) * D + d]);
+                    for (uint32_t v = 0; v < V; ++v) {
+                        const double* wr = wdec.data() + size_t(v) * D;
+                        double        s = 0.0, sa = 0.0;
+                        for (uint32_t d = 0; d < D; ++d) {
+                            const double t = wr[d] * xd[d];
+                            s += t;
+                            sa += std::fabs(t);
+                        }
+                        const double sr         = double(srow[v]);
+                        aref[size_t(b) * V + v] = sr * s;
+                        tolv[size_t(b) * V + v] = gam * std::fabs(sr) * sa + 1e-44;
+                    }
+                }
+            }
+            // Checks approx row `b` (host copy `ap`, V floats) of a slot that stayed on Tier 1.
+            auto check_approx = [&](HsV12Tally& t, uint32_t m, const float* ap, uint32_t b) {
+                for (uint32_t v = 0; v < V; ++v) {
+                    uint32_t bits;
+                    std::memcpy(&bits, &ap[v], 4);
+                    const double r = aref[size_t(b) * V + v], tl = tolv[size_t(b) * V + v];
+                    if (bits == 0xFFFFFFFFu) {
+                        ++t.sentinel[m];
+                    } else if (!(std::fabs(double(ap[v]) - r) <= tl)) {
+                        ++t.bad_tol[m];
+                    } else if (kind == 2u && std::fabs(r) > 2.0 * tl) {
+                        ++t.subn[m]; // passed although a .ftz flush (approx == 0) would have failed the bound
+                    }
+                }
+            };
+            auto tally_work = [&](HsV12Tally& t, uint32_t m, const Qw4HeadScreenWork& wkb) {
+                if (wkb.used_fallback == 0u && wkb.used_tier2 == 0u) {
+                    ++t.tier1[m];
+                    if (wkb.tier1_cand_count < V / 4u) ++t.pruned[m];
+                }
+            };
+
+            std::vector<float> c1_ap_fast, bt_ap_fast; // kind 0: fast-path approx of c = 1 row 0 / batch 16 of 16
+            for (uint32_t m = 0; m < 2u; ++m) {
+                EnvOverride fast_ov(kV12HsFastEnv, m == 0u ? nullptr : "1");
+                // ---- c = 1: qw4_head_screen_candidates over every x row ----
+                std::vector<float> ap(V);
+                for (uint32_t b = 0; b < kRows; ++b) {
+                    for (uint32_t i = 0; i < kTokSlots; ++i) btok.as<int32_t>()[i] = kCanary;
+                    REQUIRE_OK(run_frame([&](CudaStream& s) {
+                        TRY_ST(s.memset_async(hs.approx.view(), 0xFF, uint64_t(V) * 4u));
+                        TRY_ST(qw4_head_screen_candidates(s, hs, bw.view(), bx.at(uint64_t(b) * D * 2u, uint64_t(D) * 2u),
+                                                          btok.at(0, 4u)));
+                        TRY_ST(s.copy_d2h_async(ap.data(), hs.approx.view(), uint64_t(V) * 4u));
+                        return s.copy_d2h_async(wk.data(), hs.work.view(), sizeof(Qw4HeadScreenWork));
+                    }));
+                    ++c1.trials[m];
+                    const int32_t* t = btok.as<int32_t>();
+                    if (t[0] != ref[b] || wk[0].out_token != ref[b]) ++c1.bad_tok[m];
+                    for (uint32_t i = 1; i < kTokSlots; ++i) c1.canary[m] += (t[i] != kCanary) ? 1u : 0u;
+                    tally_work(c1, m, wk[0]);
+                    if (wk[0].used_tier2 == 0u) check_approx(c1, m, ap.data(), b);
+                    if (kind == 0u && b == 0u) {
+                        if (m == 0u) c1_ap_fast = ap;
+                        else if (std::memcmp(c1_ap_fast.data(), ap.data(), size_t(V) * 4u) != 0) ++flag_diff_c1;
+                    }
+                }
+                // ---- batched: qw4_head_screen_batch, live B of batch_bucket ----
+                std::vector<float> bap(size_t(kRows) * V);
+                for (const auto& lb : kLive) {
+                    const uint32_t B = lb[0], bucket = lb[1];
+                    bctrl.as<Qw4BatchCtrl>()->active_count = B;
+                    for (uint32_t i = 0; i < kTokSlots; ++i) btok.as<int32_t>()[i] = kCanary;
+                    REQUIRE_OK(run_frame([&](CudaStream& s) {
+                        TRY_ST(s.memset_async(hs.batch_approx.view(), 0xFF, uint64_t(kRows) * V * 4u));
+                        TRY_ST(qw4_head_screen_batch(s, hs, bctrl.view().dev_ptr<const Qw4BatchCtrl>(), bw.view(),
+                                                     bx.at(0, uint64_t(bucket) * D * 2u), bucket,
+                                                     btok.at(0, uint64_t(bucket) * 4u)));
+                        TRY_ST(s.copy_d2h_async(bap.data(), hs.batch_approx.view(), uint64_t(kRows) * V * 4u));
+                        return s.copy_d2h_async(wk.data(), hs.batch_work.view(), uint64_t(B) * sizeof(Qw4HeadScreenWork));
+                    }));
+                    ++bt.trials[m];
+                    const int32_t* t = btok.as<int32_t>();
+                    for (uint32_t b = 0; b < kTokSlots; ++b) {
+                        if (b < B) {
+                            if (t[b] != ref[b] || wk[b].out_token != ref[b]) ++bt.bad_tok[m];
+                        } else {
+                            bt.canary[m] += (t[b] != kCanary) ? 1u : 0u; // inactive slots + canaries
+                        }
+                    }
+                    for (uint32_t b = 0; b < kRows; ++b) {
+                        const float* ab = bap.data() + size_t(b) * V;
+                        if (b < B) {
+                            tally_work(bt, m, wk[b]);
+                            if (wk[b].used_tier2 == 0u) check_approx(bt, m, ab, b);
+                        } else {
+                            bt.inactive[m] += count_sentinel_u32(reinterpret_cast<const uint32_t*>(ab), V) != V ? 1u : 0u;
+                        }
+                    }
+                    if (kind == 0u && B == kRows) {
+                        if (m == 0u) bt_ap_fast = bap;
+                        else if (std::memcmp(bt_ap_fast.data(), bap.data(), bap.size() * 4u) != 0) ++flag_diff_bt;
+                    }
+                }
+            }
+
+            if (kind == 1u) {
+                // Warm CUDA-graph capture of the FAST path (head_screen_build_draft_nvfp4 already armed the opt-in cap
+                // and the occupancy cache in-process, so recording performs lookups only; a cold capture is not
+                // exercised here). Global capture mode invalidates the graph on any unsafe CUDA call; replays must
+                // accept the recorded dynamic SMEM (bucket 16 at D = 2048 / bucket 4..16 at D = 8192 => opt-in or
+                // __ldg) and re-read x / ctrl from device memory (new x row, partial active_count, no re-capture).
+                EnvOverride fast_on(kV12HsFastEnv, nullptr);
+                {
+                    Buf             bxg = make_buf(uint64_t(D) * 2u);
+                    cudaGraphExec_t ge  = capture_exec(
+                        [&](CudaStream& s) {
+                            return qw4_head_screen_candidates(s, hs, bw.view(), bxg.view(), btok.at(0, 4u));
+                        },
+                        &cap_err);
+                    ++cap_runs;
+                    if (ge == nullptr) {
+                        ++cap_bad;
+                    } else {
+                        for (uint32_t r = 0; r < 2u; ++r) {
+                            std::memcpy(bxg.as<uint16_t>(), x.data() + size_t(r) * D, size_t(D) * 2u);
+                            btok.as<int32_t>()[0] = kCanary;
+                            if (!graph_replay(ge) || btok.as<int32_t>()[0] != ref[r]) ++cap_bad;
+                        }
+                        (void)cudaGraphExecDestroy(ge);
+                    }
+                }
+                for (const uint32_t bucket : {8u, 16u}) {
+                    cudaGraphExec_t ge = capture_exec(
+                        [&](CudaStream& s) {
+                            return qw4_head_screen_batch(s, hs, bctrl.view().dev_ptr<const Qw4BatchCtrl>(), bw.view(),
+                                                         bx.at(0, uint64_t(bucket) * D * 2u), bucket,
+                                                         btok.at(0, uint64_t(bucket) * 4u));
+                        },
+                        &cap_err);
+                    ++cap_runs;
+                    if (ge == nullptr) {
+                        ++cap_bad;
+                        continue;
+                    }
+                    for (const uint32_t B : {bucket, 5u}) {
+                        bctrl.as<Qw4BatchCtrl>()->active_count = B;
+                        for (uint32_t i = 0; i < kTokSlots; ++i) btok.as<int32_t>()[i] = kCanary;
+                        if (!graph_replay(ge)) {
+                            ++cap_bad;
+                            continue;
+                        }
+                        const int32_t* t = btok.as<int32_t>();
+                        for (uint32_t b = 0; b < kTokSlots; ++b) {
+                            if (t[b] != (b < B ? ref[b] : kCanary)) ++cap_bad;
+                        }
+                    }
+                    (void)cudaGraphExecDestroy(ge);
+                }
+            }
+        }
+
+        auto both = [](const size_t (&a)[2]) { return a[0] + a[1]; };
+        report(ref_sentinel == 0 && both(c1.bad_tok) == 0 && both(c1.canary) == 0,
+               "V=%u D=%u c=1: token == eager BF16 argmax, fast %zu/%zu + rollback %zu/%zu trials, %zu canary hits, "
+               "%zu ref sentinels",
+               V, D, c1.trials[0] - c1.bad_tok[0], c1.trials[0], c1.trials[1] - c1.bad_tok[1], c1.trials[1],
+               both(c1.canary), ref_sentinel);
+        report(both(c1.sentinel) == 0 && both(c1.bad_tol) == 0,
+               "V=%u D=%u c=1: approx[v] written + within FP32 bound of the NVFP4 FP64 twin (fast %zu/%zu bad/sentinel, "
+               "rollback %zu/%zu)",
+               V, D, c1.bad_tol[0], c1.sentinel[0], c1.bad_tol[1], c1.sentinel[1]);
+        report(both(bt.bad_tok) == 0 && both(bt.canary) == 0,
+               "V=%u D=%u batch (B/bucket 1/1..16/16): tokens == eager BF16 argmax, fast %zu + rollback %zu bad over "
+               "%zu + %zu calls, %zu inactive/canary slot hits",
+               V, D, bt.bad_tok[0], bt.bad_tok[1], bt.trials[0], bt.trials[1], both(bt.canary));
+        report(both(bt.sentinel) == 0 && both(bt.bad_tol) == 0 && both(bt.inactive) == 0,
+               "V=%u D=%u batch: live approx rows written + within twin bound (fast %zu/%zu, rollback %zu/%zu "
+               "bad/sentinel), inactive approx rows untouched (%zu touched)",
+               V, D, bt.bad_tol[0], bt.sentinel[0], bt.bad_tol[1], bt.sentinel[1], both(bt.inactive));
+        const bool nonvac = c1.tier1[0] > 0 && c1.tier1[1] > 0 && bt.tier1[0] > 0 && bt.tier1[1] > 0 &&
+                            c1.pruned[0] > 0 && c1.pruned[1] > 0 && bt.pruned[0] > 0 && bt.pruned[1] > 0 &&
+                            c1.subn[0] > 0 && c1.subn[1] > 0 && bt.subn[0] > 0 && bt.subn[1] > 0 &&
+                            flag_diff_c1 > 0 && flag_diff_bt > 0;
+        report(nonvac,
+               "V=%u D=%u non-vacuous: Tier-1 resolved c1 %zu/%zu bt %zu/%zu, pruned (< V/4 cand) c1 %zu/%zu bt "
+               "%zu/%zu, non-.ftz subnormal-x approx hits c1 %zu/%zu bt %zu/%zu (fast/rollback), flag switches the "
+               "kernel (approx bits differ: c1 %zu, bt %zu)",
+               V, D, c1.tier1[0], c1.tier1[1], bt.tier1[0], bt.tier1[1], c1.pruned[0], c1.pruned[1], bt.pruned[0],
+               bt.pruned[1], c1.subn[0], c1.subn[1], bt.subn[0], bt.subn[1], flag_diff_c1, flag_diff_bt);
+        report(cap_runs == 3 && cap_bad == 0,
+               "V=%u D=%u warm CUDA-graph capture (fast): c=1 + buckets 8/16 recorded (global mode) and replayed with "
+               "new x / active_count 5 == eager argmax, inactive slots untouched (%zu captures, %zu bad%s%s)",
+               V, D, cap_runs, cap_bad, cap_err.empty() ? "" : "; ", cap_err.c_str());
+    }
+}
+
+// =========================================================================================================
 // Test table (same order and filter names as the Metal .mm). `cpu` parts run before the device probe; `mm` is
 // the number of checks the Metal suite performs for that test (cpu + gpu parts; parity is printed at the end).
 // =========================================================================================================
@@ -4313,6 +4743,7 @@ const TestEntry kTests[] = {
     {"fp8row_v07", "test_fp8row_v07_outervec_and_r24", nullptr, test_fp8row_v07_outervec_and_r24, 73},
     {"rmsnorm_vec_v11", "test_v11_rmsnorm_vec", nullptr, test_v11_rmsnorm_vec, 3},
     {"hc_up_mix_v11", "test_v11_hc_up_mix", nullptr, test_v11_hc_up_mix, 9},
+    {"headscreen_v12", "test_v12_headscreen_fast", test_v12_headscreen_env_cpu, test_v12_headscreen_fast, 23},
 };
 constexpr size_t kNumTests = sizeof(kTests) / sizeof(kTests[0]);
 
