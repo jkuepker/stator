@@ -23,7 +23,28 @@
 
 #include "qw4_common.cuh"
 
+#include <cstdlib>
+#include <cstring>
+
 namespace stator::qwen4::detail {
+
+namespace {
+
+inline bool moe_combine_vec_disabled() noexcept {
+    const char* v = std::getenv("STATOR_NO_V12_MOE_COMBINE_VEC");
+    if (v == nullptr) {
+        return false;
+    }
+    static constexpr const char* kDisable[] = {"1", "true", "TRUE", "True", "yes", "YES", "Yes", "on", "ON", "On"};
+    for (const char* s : kDisable) {
+        if (std::strcmp(v, s) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
 
 // One warp: FP8 block-128 dot products of weight row `wrow` (K bytes) against up to 8 BF16 rows.
 // Row r participates iff bit r of `mask` is set (mask is warp-uniform). x rows are at `x + xoff[r]`.
@@ -369,6 +390,26 @@ __global__ void qw4_swiglu(const uint16_t* g, const uint16_t* u, uint16_t* h, Qw
     h[uint64_t(r) * p.h_stride + i] = qw4_f2bf(__fmul_rn(qw4_rA(qw4_silu(gv)), uv));
 }
 
+__device__ __forceinline__ void qw4m_combine_setup(const int32_t* ids, const uint16_t* gate, uint32_t r, uint32_t K,
+                                                   const Qw4MoeCombineParams& p, uint32_t* s_ord, int32_t* s_key,
+                                                   float* s_sig) {
+    if (threadIdx.x == 0u) {
+        for (uint32_t s = 0u; s < K; ++s) {
+            const int32_t e = ids[uint64_t(r) * K + s];
+            uint32_t      j = s;
+            while (j > 0u && s_key[j - 1u] > e) {
+                s_key[j] = s_key[j - 1u];
+                s_ord[j] = s_ord[j - 1u];
+                --j;
+            }
+            s_key[j] = e;
+            s_ord[j] = s;
+        }
+        *s_sig = (p.has_shared != 0u) ? qw4_rA(qw4_sigmoid(qw4_bf2f(gate[uint64_t(r) * p.gate_stride]))) : 0.0f;
+    }
+    __syncthreads();
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_moe_combine. Grid: (ceil(D / 256), R) x 256.
 // ---------------------------------------------------------------------------------------------------------------
@@ -383,22 +424,7 @@ __global__ void qw4_moe_combine(const uint16_t* y, const int32_t* ids, const uin
     __shared__ uint32_t s_ord[16];
     __shared__ int32_t  s_key[16];
     __shared__ float    s_sig;
-
-    if (threadIdx.x == 0u) {
-        for (uint32_t s = 0u; s < K; ++s) {
-            const int32_t e = ids[uint64_t(r) * K + s];
-            uint32_t      j = s;
-            while (j > 0u && s_key[j - 1u] > e) {
-                s_key[j] = s_key[j - 1u];
-                s_ord[j] = s_ord[j - 1u];
-                --j;
-            }
-            s_key[j] = e;
-            s_ord[j] = s;
-        }
-        s_sig = (p.has_shared != 0u) ? qw4_rA(qw4_sigmoid(qw4_bf2f(gate[uint64_t(r) * p.gate_stride]))) : 0.0f;
-    }
-    __syncthreads();
+    qw4m_combine_setup(ids, gate, r, K, p, s_ord, s_key, &s_sig);
 
     const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= p.d_model) {
@@ -432,6 +458,95 @@ __global__ void qw4_moe_combine(const uint16_t* y, const int32_t* ids, const uin
         for (uint32_t st = 0u; st < p.hc_count; ++st) {
             const uint64_t xi = uint64_t(r) * p.hc_row_stride + uint64_t(st) * p.d_model + d;
             hc_x[xi] = qw4_hc_write_elem(hc_x[xi], ov, qw4_bf2f(hc_inj[uint64_t(r) * p.inj_stride + st]));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.12 qw4_moe_combine_vec8 (rollback: STATOR_NO_V12_MOE_COMBINE_VEC=1). Grid: (ceil((D / 8) / 256), R) x 256.
+// 16B vectorised loads/stores over 8 contiguous columns; 0-bit identical to qw4_moe_combine.
+// ---------------------------------------------------------------------------------------------------------------
+__global__ void qw4_moe_combine_vec8(const uint16_t* y, const int32_t* ids, const uint16_t* sh, const uint16_t* gate,
+                                     uint16_t* out, uint16_t* hc_x, const uint16_t* hc_inj, Qw4MoeCombineParams p) {
+    const uint32_t r = blockIdx.y;
+    if (r >= p.rows) {
+        return; // block-uniform
+    }
+    const uint32_t K = qw4_minu(p.top_k, 16u);
+
+    __shared__ uint32_t s_ord[16];
+    __shared__ int32_t  s_key[16];
+    __shared__ float    s_sig;
+    qw4m_combine_setup(ids, gate, r, K, p, s_ord, s_key, &s_sig);
+
+    const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (p.d_model >> 3)) {
+        return;
+    }
+    const uint32_t d8 = t * 8u;
+
+    float shv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (p.has_shared != 0u) {
+        const uint4 sh4 = *reinterpret_cast<const uint4*>(sh + uint64_t(r) * p.shared_stride + d8);
+        float       shf[8];
+        qw4_unpack8(sh4, shf);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            shv[j] = qw4_rA(__fmul_rn(s_sig, shf[j]));
+        }
+    }
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (p.hf_bitwise != 0u) {
+        for (uint32_t i = 0u; i < K; ++i) {
+            const uint4 y4 = *reinterpret_cast<const uint4*>(y + (uint64_t(r) * K + s_ord[i]) * p.d_model + d8);
+            float       yf[8];
+            qw4_unpack8(y4, yf);
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                acc[j] = qw4_rA(__fadd_rn(acc[j], yf[j]));
+            }
+        }
+    } else {
+        for (uint32_t i = 0u; i < K; ++i) {
+            const uint4 y4 = *reinterpret_cast<const uint4*>(y + (uint64_t(r) * K + s_ord[i]) * p.d_model + d8);
+            float       yf[8];
+            qw4_unpack8(y4, yf);
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                acc[j] = __fadd_rn(acc[j], yf[j]);
+            }
+        }
+    }
+
+    uint16_t ob[8];
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        ob[j] = qw4_f2bf(__fadd_rn(acc[j], shv[j]));
+    }
+    const uint4 out4 = make_uint4(uint32_t(ob[0]) | (uint32_t(ob[1]) << 16),
+                                  uint32_t(ob[2]) | (uint32_t(ob[3]) << 16),
+                                  uint32_t(ob[4]) | (uint32_t(ob[5]) << 16),
+                                  uint32_t(ob[6]) | (uint32_t(ob[7]) << 16));
+    *reinterpret_cast<uint4*>(out + uint64_t(r) * p.out_stride + d8) = out4;
+
+    if (p.hc_fuse != 0u) {
+        float ov[8];
+        qw4_unpack8(out4, ov);
+#pragma unroll 1
+        for (uint32_t st = 0u; st < p.hc_count; ++st) {
+            const float  inj = qw4_bf2f(hc_inj[uint64_t(r) * p.inj_stride + st]);
+            uint4* const hp =
+                reinterpret_cast<uint4*>(hc_x + uint64_t(r) * p.hc_row_stride + uint64_t(st) * p.d_model + d8);
+            const uint4 hq   = *hp;
+            uint32_t    w[4] = {hq.x, hq.y, hq.z, hq.w};
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t lo = qw4_hc_write_elem(static_cast<uint16_t>(w[j] & 0xFFFFu), ov[2u * j], inj);
+                const uint32_t hi = qw4_hc_write_elem(static_cast<uint16_t>(w[j] >> 16), ov[2u * j + 1u], inj);
+                w[j]              = lo | (hi << 16);
+            }
+            *hp = make_uint4(w[0], w[1], w[2], w[3]);
         }
     }
 }
@@ -482,6 +597,19 @@ cudaError_t launch_swiglu(cudaStream_t s, const Qw4SwigluParams& p, const uint16
 cudaError_t launch_moe_combine(cudaStream_t s, const Qw4MoeCombineParams& p, const uint16_t* y, const int32_t* ids,
                                const uint16_t* sh, const uint16_t* gate, uint16_t* out, uint16_t* hc_x,
                                const uint16_t* hc_inj) {
+    const bool has_shared = (p.has_shared != 0u);
+    const bool hc_fuse    = (p.hc_fuse != 0u);
+    const bool use_vec8 =
+        (p.rows >= 8u) && !moe_combine_vec_disabled() && (p.d_model % 8u == 0u) && (p.out_stride % 8u == 0u) &&
+        (p.shared_stride % 8u == 0u) && ((reinterpret_cast<uintptr_t>(y) & 15u) == 0u) &&
+        (!has_shared || ((reinterpret_cast<uintptr_t>(sh) & 15u) == 0u)) &&
+        ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) &&
+        (!hc_fuse || ((p.hc_row_stride % 8u == 0u) && ((reinterpret_cast<uintptr_t>(hc_x) & 15u) == 0u)));
+    if (use_vec8) {
+        qw4_moe_combine_vec8<<<dim3(qw4_ceil_div(p.d_model / 8u, 256u), p.rows), dim3(256), 0, s>>>(
+            y, ids, sh, gate, out, hc_x, hc_inj, p);
+        return cudaGetLastError();
+    }
     qw4_moe_combine<<<dim3(qw4_ceil_div(p.d_model, 256u), p.rows), dim3(256), 0, s>>>(y, ids, sh, gate, out, hc_x,
                                                                                      hc_inj, p);
     return cudaGetLastError();
