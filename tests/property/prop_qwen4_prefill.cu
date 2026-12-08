@@ -27,6 +27,14 @@
 //       - qw4_hc_mix_vec8 vs STATOR_NO_V12_NORM_HC_VEC=1 (0-bit ==, incl. non-pow2 hc_count & fallback)
 //       - qw4_rmsnorm_vec2048<1,2,4,true> (__ldcs/__stcs streaming for rows >= 32) vs STATOR_NO_V12_NORM_HC_VEC=1
 //         (0-bit == rollback across all rows < 32 and >= 32, unaligned fallback, 0 nonfinite)
+//   P12 v0.13 FP8 quant reg cache / epilogue vec4 / QSA cp.async (0-bit == rollback) and LOCAL: 0.
+//   P13 v0.14 FP8_RAW_BF16 (CUDA_R_16BF cuBLASLt raw D for BF16 outputs with rows >= 32):
+//       a. vs STATOR_NO_V14_FP8_RAW_BF16=1 raw_f32 (<= 2 BF16 ULP or rel <= 0.008, 0 nonfinite) over rows {32,64,256},
+//          N {128,2048,4096,8192}, K {1024,2048}, hc_fuse {0,1}, in-place y (dense / padded y_stride) vs scratch D
+//          (y_stride % 8 != 0, non-16B y, y aliasing x); path proofs: y == host epilogue of the BF16 (scratch) or F32
+//          (rollback) raw bit-exact, raw_f32 sentinel intact for in-place, hc_x == host HcWrite(y) bit-exact.
+//       b. live env re-read, rows < 32 / out_f32 0-bit == rollback, no-raw_f32 clean fallback, prewarm.
+//       c. LOCAL: 0 for qw4_fp8row_epilogue_bf16_vec8 / qw4_fp8row_epilogue_bf16.
 //
 // Seed: SplitMix64 (raw bits only, reproducible across standard libraries); `--seed <u64>` / `--seed=<u64>` or
 // STATOR_PROP_SEED. Exit code: 0 = pass, 1 = failure, 77 = no CUDA device, 2 = usage.
@@ -64,6 +72,7 @@ namespace f8r = stator::qwen4::fp8row;
 
 namespace stator::qwen4::fp8row {
 Status fp8row_v13_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
+Status fp8row_v14_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
 }
 
 namespace stator::qwen4::prefill::detail {
@@ -1479,6 +1488,7 @@ constexpr const char* kNormHcVecDisableEnv     = "STATOR_NO_V12_NORM_HC_VEC";
 constexpr const char* kFp8QuantRegDisableEnv   = "STATOR_NO_V13_FP8_QUANT_REG";
 constexpr const char* kFp8EpiVec4DisableEnv    = "STATOR_NO_V13_FP8_EPI_VEC4";
 constexpr const char* kQsaAsyncDisableEnv      = "STATOR_NO_V13_QSA_ASYNC";
+constexpr const char* kFp8RawBf16DisableEnv    = "STATOR_NO_V14_FP8_RAW_BF16";
 
 void prop_v12_mem_vec() {
     // 1. qw4_moe_combine_vec8 vs STATOR_NO_V12_MOE_COMBINE_VEC=1 (0-bit identical across rows, hf_bitwise, hc_fuse).
@@ -1806,6 +1816,7 @@ void prop_v13_fp8_qsa() {
         section("P12b qw4_fp8row_epilogue_vec4 == STATOR_NO_V13_FP8_EPI_VEC4=1 (0-bit)");
         setenv(f8r::kOuterVecDisableEnv, "1", 1);
         setenv(f8r::kFp8AutotuneDisableEnv, "1", 1);
+        setenv(kFp8RawBf16DisableEnv, "1", 1); // pin the F32 raw path: rows >= 32 BF16 cases would take raw-BF16
 
         struct EpiCase {
             uint32_t rows, n, k, y_pad, hc_pad, y_off, rs_off, hx_off;
@@ -1901,6 +1912,7 @@ void prop_v13_fp8_qsa() {
 
         unsetenv(f8r::kOuterVecDisableEnv);
         unsetenv(f8r::kFp8AutotuneDisableEnv);
+        unsetenv(kFp8RawBf16DisableEnv);
     }
 
     // 3. P12c: qw4_qsa_attn_prefill_tc cp.async vs STATOR_NO_V13_QSA_ASYNC=1 + non-16B fallback.
@@ -2036,6 +2048,401 @@ void prop_v13_fp8_qsa() {
     }
 }
 
+// =================================================================================================================
+// P13: v0.14 FP8_RAW_BF16 (CUDA_R_16BF cuBLASLt raw D + qw4_fp8row_epilogue_bf16{,_vec8})
+// =================================================================================================================
+constexpr uint8_t kRawSentinel = 0x5Au;
+
+int32_t bf16_ord(uint16_t b) {
+    return (b & 0x8000u) != 0u ? -int32_t(b & 0x7FFFu) : int32_t(b & 0x7FFFu);
+}
+
+uint32_t bf16_ulp_dist(uint16_t a, uint16_t b) {
+    const int32_t d = bf16_ord(a) - bf16_ord(b);
+    return uint32_t(d < 0 ? -d : d);
+}
+
+// Host twin of the device epilogue: rA(raw * (xs * ws)) with single-rounded (fma-based, contraction-proof) products.
+inline uint16_t host_epi(float raw, float xs, float ws) {
+    return f2bf(mul_rn(raw, mul_rn(xs, ws)));
+}
+
+// # of y[r, c] (stride ys) != host_epi(raw[r * n + c], xs[r], rs[c]); raw = dense F32 or BF16 [rows, n] scratch.
+size_t epi_mismatches(const uint16_t* y, uint32_t ys, const Buf& raw, bool raw_bf16, const float* xs, const float* rs,
+                      uint32_t rows, uint32_t n) {
+    size_t bad = 0;
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = 0; c < n; ++c) {
+            const size_t i  = size_t(r) * n + c;
+            const float  rv = raw_bf16 ? bf2f(raw.as<uint16_t>()[i]) : raw.as<float>()[i];
+            bad += (y[size_t(r) * ys + c] != host_epi(rv, xs[r], rs[c])) ? 1u : 0u;
+        }
+    }
+    return bad;
+}
+
+// # of hc_x elements != host HcWrite(hx0, y): X_s <- rA(X_s + rA(y * inj_s)) (bit-exact twin of qw4f_hc_write_elem).
+size_t hc_mismatches(const uint16_t* hc_got, const std::vector<uint16_t>& hx0, const uint16_t* y, uint32_t ys,
+                     const uint16_t* inj, uint32_t rows, uint32_t n, uint32_t hs) {
+    size_t bad = 0;
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t s = 0; s < kHc; ++s) {
+            const float ij = bf2f(inj[size_t(r) * kHc + s]);
+            for (uint32_t c = 0; c < n; ++c) {
+                const size_t   xi  = size_t(r) * hs + size_t(s) * n + c;
+                const float    yv  = bf2f(y[size_t(r) * ys + c]);
+                const uint16_t ref = f2bf(bf2f(hx0[xi]) + rA(mul_rn(yv, ij)));
+                bad += (hc_got[xi] != ref) ? 1u : 0u;
+            }
+        }
+    }
+    return bad;
+}
+
+bool raw_intact(const Buf& raw, uint64_t bytes) {
+    const uint8_t* p = raw.as<uint8_t>();
+    for (uint64_t i = 0; i < bytes; ++i) {
+        if (p[i] != kRawSentinel) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct Bf16Cmp {
+    size_t   n = 0, bad = 0, nonfinite = 0;
+    uint32_t max_ulp = 0;
+    double   max_rel = 0.0;
+};
+
+// got (raw-BF16) vs ref (raw_f32 rollback), both [rows, ys]: an element passes iff <= 2 BF16 ULP or rel <= 0.008, with
+// rel measured against max(|ref|, 1e-3 * max|ref|) so accumulation-order noise on near-cancelled outputs never fails.
+Bf16Cmp cmp_bf16(const uint16_t* got, const uint16_t* ref, uint32_t rows, uint32_t n, uint32_t ys) {
+    Bf16Cmp o;
+    double  max_ref = 0.0;
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = 0; c < n; ++c) {
+            const double v = std::fabs(double(bf2f(ref[size_t(r) * ys + c])));
+            max_ref        = std::isfinite(v) ? std::max(max_ref, v) : max_ref;
+        }
+    }
+    const double floor_abs = std::max(1e-3 * max_ref, 1e-30);
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = 0; c < n; ++c) {
+            const uint16_t g  = got[size_t(r) * ys + c];
+            const uint16_t rf = ref[size_t(r) * ys + c];
+            const double   gd = bf2f(g), rd = bf2f(rf);
+            ++o.n;
+            if (!std::isfinite(gd) || !std::isfinite(rd)) {
+                ++o.nonfinite;
+                continue;
+            }
+            const uint32_t ulp = bf16_ulp_dist(g, rf);
+            const double   rel = std::fabs(gd - rd) / std::max(std::fabs(rd), floor_abs);
+            o.max_ulp          = std::max(o.max_ulp, ulp);
+            o.max_rel          = std::max(o.max_rel, rel);
+            if (ulp > 2u && rel > 0.008) {
+                ++o.bad;
+            }
+        }
+    }
+    return o;
+}
+
+struct MmaRun {
+    Status st;
+    bool   ran = false;
+};
+
+// One fp8row_gemm_mma frame with STATOR_NO_V14_FP8_RAW_BF16 = rbf_env (nullptr => unset), restored to unset after.
+MmaRun run_fp8_mma(const f8r::Fp8RowGemvArgs& fa, const char* rbf_env) {
+    if (rbf_env != nullptr) {
+        setenv(kFp8RawBf16DisableEnv, rbf_env, 1);
+    } else {
+        unsetenv(kFp8RawBf16DisableEnv);
+    }
+    MmaRun o;
+    Status me;
+    o.st = run_frame([&](CudaStream& s) {
+        o.ran = f8r::fp8row_gemm_mma(s, fa, &me);
+        return me;
+    });
+    unsetenv(kFp8RawBf16DisableEnv);
+    return o;
+}
+
+void prop_v14_fp8_raw_bf16() {
+    // OUTER_VEC off: every BF16 call takes the raw path (raw-BF16 when enabled & rows >= 32, else raw F32).
+    setenv(f8r::kOuterVecDisableEnv, "1", 1);
+
+    // 1. P13a: raw-BF16 vs STATOR_NO_V14_FP8_RAW_BF16=1 raw_f32 + per-path bit-exact proofs.
+    {
+        section("P13a FP8_RAW_BF16 vs STATOR_NO_V14_FP8_RAW_BF16=1 raw_f32 (<= 2 BF16 ULP | rel <= 0.008, 0 nonfinite)");
+        enum Layout : uint32_t { kInPlace = 0u, kInPlacePad, kScratchPad, kScratchOff, kAliasX, kRsOff };
+        static const char* const kLayoutName[] = {"inplace",      "inplace_ys+8", "scratch_ys+4",
+                                                  "scratch_y+8B", "scratch_y=x",  "inplace_rs+4B"};
+        struct Case {
+            uint32_t rows, n, k;
+            bool     hc;
+            uint32_t layout, hc_pad;
+        };
+        static const uint32_t kRows[] = {32u, 64u, 256u};
+        static const uint32_t kN[]    = {128u, 2048u, 4096u, 8192u};
+        static const uint32_t kK[]    = {1024u, 2048u};
+        std::vector<Case>     cases;
+        for (uint32_t t = 0u; t < 12u; ++t) { // every (rows, N) pair once; each layout with hc 0 and 1
+            Case c{};
+            c.rows   = kRows[t % 3u];
+            c.n      = kN[t / 3u];
+            c.k      = g_rng.pick(kK);
+            c.hc     = (((t / 4u) + t) & 1u) != 0u;
+            c.layout = t % 4u;
+            c.hc_pad = (c.hc && g_rng.below(2u) != 0u) ? 8u : 0u;
+            cases.push_back(c);
+        }
+        cases.push_back({64u, 2048u, 2048u, true, kAliasX, 0u});     // y aliases x -> out-of-place vec8 (__ldcs/__stcs)
+        cases.push_back({32u, 4096u, 1024u, true, kRsOff, 0u});      // non-16B row_scale -> in-place scalar epilogue
+        cases.push_back({64u, 2048u, 1024u, true, kInPlacePad, 4u}); // hc_row_stride % 8 != 0 -> in-place scalar
+
+        for (size_t ci = 0u; ci < cases.size(); ++ci) {
+            const Case&    c        = cases[ci];
+            const bool     alias_x  = c.layout == kAliasX; // constructed with n == k so y [rows, n] == x [rows, k]
+            const uint32_t ys       = c.layout == kInPlacePad ? c.n + 8u : (c.layout == kScratchPad ? c.n + 4u : c.n);
+            const uint32_t y_off    = c.layout == kScratchOff ? 8u : 0u;
+            const uint32_t rs_off   = c.layout == kRsOff ? 4u : 0u;
+            const bool     inplace  = c.layout == kInPlace || c.layout == kInPlacePad || c.layout == kRsOff;
+            const uint32_t hs       = kHc * c.n + c.hc_pad;
+            const uint64_t y_bytes  = (uint64_t(c.rows - 1u) * ys + c.n) * 2u;
+            const uint64_t rs_bytes = uint64_t(c.n) * 4u;
+            const uint64_t hx_bytes = (uint64_t(c.rows - 1u) * hs + uint64_t(kHc) * c.n) * 2u;
+            const uint64_t rawb     = uint64_t(c.rows) * c.n * 4u;
+
+            const std::vector<uint16_t> xh = rand_bf16(size_t(c.rows) * c.k, -2.0f, 2.0f);
+            Buf       x_on = upload(xh), x_off = upload(xh); // y == x for kAliasX: each run starts from pristine x
+            const Buf wb   = upload(rand_e4m3(size_t(c.n) * c.k));
+            Buf       rsb  = make_buf(rs_bytes + rs_off);
+            {
+                const std::vector<float> rsv = rand_f32(c.n, 0.1f, 2.5f);
+                std::memcpy(rsb.as<uint8_t>() + rs_off, rsv.data(), size_t(rs_bytes));
+            }
+            const float* rs_h = reinterpret_cast<const float*>(rsb.as<uint8_t>() + rs_off);
+            const std::vector<uint16_t> injv = rand_bf16(size_t(c.rows) * kHc, 0.0f, 2.0f);
+            const Buf inb  = upload(injv);
+            const Buf xfp8 = make_buf(uint64_t(c.rows) * c.k);
+            const Buf xsc  = make_buf(uint64_t(c.rows) * 4u);
+            Buf       raw  = make_buf(rawb);
+            const std::vector<uint16_t> hx0 = rand_bf16(size_t(hx_bytes / 2u), -2.0f, 2.0f);
+            Buf hx_on = upload(hx0), hx_off = upload(hx0);
+            Buf yb_on = make_buf(y_bytes + y_off), yb_off = make_buf(y_bytes + y_off);
+
+            auto args = [&](Buf& yb, Buf& xb, Buf& hxb) {
+                f8r::Fp8RowGemvArgs fa{};
+                fa.x             = xb.view();
+                fa.w             = wb.view();
+                fa.row_scale     = rsb.at(rs_off, rs_bytes);
+                fa.y             = alias_x ? xb.view() : yb.at(y_off, y_bytes);
+                fa.x_fp8         = xfp8.view();
+                fa.x_scale       = xsc.view();
+                fa.raw_f32       = raw.view();
+                fa.rows          = c.rows;
+                fa.n             = c.n;
+                fa.k             = c.k;
+                fa.y_stride      = ys;
+                fa.hc_fuse       = c.hc;
+                fa.hc_count      = kHc;
+                fa.hc_row_stride = hs;
+                if (c.hc) {
+                    fa.hc_x   = hxb.view();
+                    fa.hc_inj = inb.view();
+                }
+                return fa;
+            };
+            auto y_host = [&](const Buf& yb, const Buf& xb) {
+                return alias_x ? xb.as<uint16_t>() : reinterpret_cast<const uint16_t*>(yb.as<uint8_t>() + y_off);
+            };
+
+            // Flag unset: raw-BF16. In place => raw_f32 untouched; scratch => y == host epilogue of the BF16 raw.
+            std::memset(raw.as<uint8_t>(), kRawSentinel, size_t(rawb));
+            const MmaRun    r_on      = run_fp8_mma(args(yb_on, x_on, hx_on), nullptr);
+            const uint16_t* y_on      = y_host(yb_on, x_on);
+            const bool      untouched = raw_intact(raw, rawb);
+            const size_t    epi_on    = untouched ? 0u
+                                                  : epi_mismatches(y_on, ys, raw, true, xsc.as<float>(), rs_h, c.rows, c.n);
+            const size_t    hc_on     = c.hc ? hc_mismatches(hx_on.as<uint16_t>(), hx0, y_on, ys, injv.data(), c.rows,
+                                                             c.n, hs)
+                                             : 0u;
+            const bool      guard_on  = guards_ok(raw);
+
+            // Flag = 1: exact raw_f32 fallback => y == host epilogue of the F32 raw bit-exact.
+            std::memset(raw.as<uint8_t>(), kRawSentinel, size_t(rawb));
+            const MmaRun    r_off   = run_fp8_mma(args(yb_off, x_off, hx_off), "1");
+            const uint16_t* y_offh  = y_host(yb_off, x_off);
+            const size_t    epi_off = epi_mismatches(y_offh, ys, raw, false, xsc.as<float>(), rs_h, c.rows, c.n);
+            const size_t    hc_off  = c.hc ? hc_mismatches(hx_off.as<uint16_t>(), hx0, y_offh, ys, injv.data(), c.rows,
+                                                           c.n, hs)
+                                           : 0u;
+
+            const std::string tag = fmt("P13a[%zu] %s rows=%u N=%u K=%u hc=%d ys=%u hs=%u", ci, kLayoutName[c.layout],
+                                        c.rows, c.n, c.k, int(c.hc), ys, hs);
+            const bool ran_ok = r_on.st.ok() && r_off.st.ok() && r_on.ran && r_off.ran;
+            check(ran_ok && guard_on && guards_ok(raw) && guards_ok(yb_on) && guards_ok(yb_off) && guards_ok(x_on) &&
+                      guards_ok(x_off) && guards_ok(hx_on) && guards_ok(hx_off),
+                  "%s: both handled, errors OK, canaries intact (%s | %s)", tag.c_str(), r_on.st.message.c_str(),
+                  r_off.st.message.c_str());
+            if (!ran_ok) {
+                continue;
+            }
+            check(untouched == inplace && epi_on == 0u && hc_on == 0u,
+                  "%s: raw-BF16 %s path proof (raw_f32 untouched=%d, y vs host BF16-raw epilogue %zu diffs, hc %zu diffs)",
+                  tag.c_str(), inplace ? "in-place" : "scratch", int(untouched), epi_on, hc_on);
+            check(!raw_intact(raw, rawb) && epi_off == 0u && hc_off == 0u,
+                  "%s: rollback == host F32-raw epilogue bit-exact (%zu diffs, hc %zu diffs)", tag.c_str(), epi_off,
+                  hc_off);
+            const Bf16Cmp cm = cmp_bf16(y_on, y_offh, c.rows, c.n, ys);
+            check(cm.bad == 0u && cm.nonfinite == 0u && cm.n == size_t(c.rows) * c.n,
+                  "%s: vs raw_f32 max %u ULP, max rel %.3e, %zu > tol, nonfinite=%zu", tag.c_str(), cm.max_ulp,
+                  cm.max_rel, cm.bad, cm.nonfinite);
+        }
+    }
+
+    // 2. P13b: live env re-read, gates (rows < 32, out_f32), no-raw_f32 clean fallback, prewarm.
+    {
+        section("P13b FP8_RAW_BF16 live env, rows < 32 / out_f32 0-bit == rollback, no-raw_f32 fallback, prewarm");
+        struct Simple {
+            uint32_t rows = 0, n = 0, k = 0;
+            Buf      x, w, rs, xf, xs, raw;
+        };
+        auto make_simple = [](uint32_t rows, uint32_t n, uint32_t k) {
+            Simple sm;
+            sm.rows = rows;
+            sm.n    = n;
+            sm.k    = k;
+            sm.x    = upload(rand_bf16(size_t(rows) * k, -2.0f, 2.0f));
+            sm.w    = upload(rand_e4m3(size_t(n) * k));
+            sm.rs   = upload(rand_f32(n, 0.1f, 2.5f));
+            sm.xf   = make_buf(uint64_t(rows) * k);
+            sm.xs   = make_buf(uint64_t(rows) * 4u);
+            sm.raw  = make_buf(uint64_t(rows) * n * 4u);
+            return sm;
+        };
+        auto simple_args = [](const Simple& sm, const Buf& y, bool out_f32, bool with_raw) {
+            f8r::Fp8RowGemvArgs fa{};
+            fa.x         = sm.x.view();
+            fa.w         = sm.w.view();
+            fa.row_scale = sm.rs.view();
+            fa.y         = y.view();
+            fa.x_fp8     = sm.xf.view();
+            fa.x_scale   = sm.xs.view();
+            if (with_raw) {
+                fa.raw_f32 = sm.raw.view();
+            }
+            fa.rows    = sm.rows;
+            fa.n       = sm.n;
+            fa.k       = sm.k;
+            fa.out_f32 = out_f32;
+            return fa;
+        };
+
+        // (1) Live re-read: unset / "1" / "0" / "true" / unset. Raw-BF16 runs are in place (raw_f32 untouched) and
+        //     0-bit identical to each other; rollback runs write raw_f32 and equal its host F32 epilogue bit-exact.
+        {
+            const Simple   sm    = make_simple(64u, 2048u, 1024u);
+            const uint64_t yb    = uint64_t(sm.rows) * sm.n * 2u;
+            const uint64_t rawb  = uint64_t(sm.rows) * sm.n * 4u;
+            const char*    env[] = {nullptr, "1", "0", "true", nullptr};
+            const bool     dis[] = {false, true, false, true, false};
+            std::vector<Buf> ys;
+            ys.reserve(5u);
+            bool             ok = true;
+            for (size_t i = 0u; i < 5u; ++i) {
+                ys.push_back(make_buf(yb));
+                std::memset(sm.raw.as<uint8_t>(), kRawSentinel, size_t(rawb));
+                const MmaRun rr        = run_fp8_mma(simple_args(sm, ys.back(), false, true), env[i]);
+                const bool   untouched = raw_intact(sm.raw, rawb);
+                ok = ok && rr.st.ok() && rr.ran && guards_ok(ys.back()) && untouched == !dis[i];
+                if (dis[i]) {
+                    ok = ok && epi_mismatches(ys.back().as<uint16_t>(), sm.n, sm.raw, false, sm.xs.as<float>(),
+                                              sm.rs.as<float>(), sm.rows, sm.n) == 0u;
+                }
+            }
+            ok = ok && same(ys[0], ys[2], yb) && same(ys[0], ys[4], yb) && same(ys[1], ys[3], yb);
+            check(ok, "P13b env live re-read: STATOR_NO_V14_FP8_RAW_BF16 unset/1/0/true/unset routes per call "
+                      "(raw-BF16 runs 0-bit ==, rollback runs == host F32 epilogue)");
+        }
+
+        // (2) Gates: rows < 32 (BF16) and out_f32 (rows >= 32) are 0-bit identical to the rollback (raw F32 path).
+        {
+            struct Gate {
+                uint32_t rows, n, k;
+                bool     out_f32;
+            };
+            const Gate gates[] = {{16u, 2048u, 1024u, false}, {31u, 4096u, 2048u, false}, {64u, 2048u, 1024u, true},
+                                  {256u, 128u, 2048u, true}};
+            for (const Gate& g : gates) {
+                const Simple   sm   = make_simple(g.rows, g.n, g.k);
+                const uint64_t yb   = uint64_t(g.rows) * g.n * (g.out_f32 ? 4u : 2u);
+                Buf            y_a  = make_buf(yb), y_b = make_buf(yb);
+                const MmaRun   ra   = run_fp8_mma(simple_args(sm, y_a, g.out_f32, true), nullptr);
+                const MmaRun   rb   = run_fp8_mma(simple_args(sm, y_b, g.out_f32, true), "1");
+                check(ra.st.ok() && rb.st.ok() && ra.ran && rb.ran && same(y_a, y_b, yb) && guards_ok(y_a) &&
+                          guards_ok(y_b),
+                      "P13b gate rows=%u N=%u K=%u out_f32=%d: raw-BF16 not taken, 0-bit == rollback", g.rows, g.n, g.k,
+                      int(g.out_f32));
+            }
+        }
+
+        // (3) No raw_f32 scratch (OUTER_VEC off): still false + Ok() with y untouched, flag on or off.
+        {
+            const Simple   sm = make_simple(64u, 2048u, 1024u);
+            const uint64_t yb = uint64_t(sm.rows) * sm.n * 2u;
+            bool           ok = true;
+            for (const char* e : {static_cast<const char*>(nullptr), "1"}) {
+                Buf y = make_buf(yb);
+                std::memset(y.as<uint8_t>(), 0xEE, size_t(yb));
+                const MmaRun rr        = run_fp8_mma(simple_args(sm, y, false, false), e);
+                bool         untouched = true;
+                for (uint64_t i = 0u; i < yb; ++i) {
+                    untouched = untouched && y.as<uint8_t>()[i] == 0xEEu;
+                }
+                ok = ok && rr.st.ok() && !rr.ran && untouched && guards_ok(y);
+            }
+            check(ok, "P13b no raw_f32 scratch: fp8row_gemm_mma false + Ok(), y untouched (flag unset & =1)");
+        }
+
+        // (4) Prewarm (BF16 OUTER_VEC tag + raw-BF16 plan) never errors with the flag unset or =1.
+        {
+            bool ok = true;
+            for (const char* e : {static_cast<const char*>(nullptr), "1"}) {
+                if (e != nullptr) {
+                    setenv(kFp8RawBf16DisableEnv, e, 1);
+                } else {
+                    unsetenv(kFp8RawBf16DisableEnv);
+                }
+                unsetenv(f8r::kOuterVecDisableEnv);
+                Status ps64, ps256;
+                (void)f8r::prewarm_fp8row_gemm(*g_gpu->stream, 64u, 2048u, 1024u, &ps64);
+                (void)f8r::prewarm_fp8row_gemm(*g_gpu->stream, 256u, 4096u, 2048u, &ps256);
+                ok = ok && ps64.ok() && ps256.ok();
+                setenv(f8r::kOuterVecDisableEnv, "1", 1);
+                unsetenv(kFp8RawBf16DisableEnv);
+            }
+            check(ok, "P13b prewarm_fp8row_gemm (rows 64 / 256) OK with STATOR_NO_V14_FP8_RAW_BF16 unset & =1");
+        }
+    }
+
+    // 3. P13c: LOCAL: 0 for the v0.14 epilogue kernels.
+    {
+        section("P13c v0.14 FP8_RAW_BF16 epilogue kernels LOCAL: 0");
+        uint32_t     mx = 999u, nk = 0u;
+        const Status st = f8r::fp8row_v14_local_bytes_for_test(&mx, &nk);
+        check(st.ok() && nk == 2u && mx == 0u,
+              "P13c qw4_fp8row_epilogue_bf16{_vec8,} (%u kernels): max localSizeBytes = %u (LOCAL: 0) (%s)", nk, mx,
+              st.message.c_str());
+    }
+
+    unsetenv(f8r::kOuterVecDisableEnv);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2109,6 +2516,10 @@ int main(int argc, char** argv) {
     const bool        had_qasync_env = prev_qasync != nullptr;
     const std::string saved_qasync   = had_qasync_env ? std::string(prev_qasync) : std::string();
     unsetenv(kQsaAsyncDisableEnv);
+    const char*       prev_rbf       = std::getenv(kFp8RawBf16DisableEnv);
+    const bool        had_rbf_env    = prev_rbf != nullptr;
+    const std::string saved_rbf      = had_rbf_env ? std::string(prev_rbf) : std::string();
+    unsetenv(kFp8RawBf16DisableEnv);
 
     // Pure-CPU property: the disable parser accepts exactly the documented spellings.
     {
@@ -2225,10 +2636,14 @@ int main(int argc, char** argv) {
                 prop_qsa_sparse_tc(10);
                 prop_v12_mem_vec();
                 prop_v13_fp8_qsa();
+                prop_v14_fp8_raw_bf16();
                 // P10 (GPU): fp8row_gemm_mma with rows < 128 is BITWISE identical across STATOR_NO_V11_FP8_AUTOTUNE=1
                 // and cold / prewarmed autotune-enabled runs; rows >= 128 runs accurately with clean guards.
                 {
                     section("P10 GPU: fp8row autotune <128 bitwise determinism & >=128 stability");
+                    // P10 is about autotune determinism: pin the single-rounded raw F32 alternative (the v0.14
+                    // raw-BF16 alternative is covered by P13a).
+                    setenv(kFp8RawBf16DisableEnv, "1", 1);
                     static constexpr uint32_t kTestRows[] = {16u, 35u, 43u, 64u, 127u, 128u, 256u};
                     for (uint32_t rows : kTestRows) {
                         const uint32_t n = 256u;
@@ -2298,6 +2713,7 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
+                    unsetenv(kFp8RawBf16DisableEnv);
                 }
                 f8r::release_resources();
                 pf::release_resources();
@@ -2337,6 +2753,9 @@ int main(int argc, char** argv) {
     }
     if (had_qasync_env) {
         setenv(kQsaAsyncDisableEnv, saved_qasync.c_str(), 1);
+    }
+    if (had_rbf_env) {
+        setenv(kFp8RawBf16DisableEnv, saved_rbf.c_str(), 1);
     }
     print_summary();
     std::printf("%s\n", code == 0 ? "ALL PASS" : (code == 77 ? "SKIP (no CUDA device)" : "FAILED"));

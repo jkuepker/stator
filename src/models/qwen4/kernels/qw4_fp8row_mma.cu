@@ -8,6 +8,14 @@
 //   W     row-major [N, K]    (ld K) == col-major [K, N]    (ld K) -> A, transa = CUBLAS_OP_T => op(A) = [N, K]
 //   x_fp8 row-major [rows, K] (ld K) == col-major [K, rows] (ld K) -> B, transb = CUBLAS_OP_N => op(B) = [K, rows]
 //   raw   row-major [rows, N] (ld N) == col-major [N, rows] (ld N) -> C = D, m = N, n = rows, k = K.
+//
+// v0.14 FP8_RAW_BF16 (rollback STATOR_NO_V14_FP8_RAW_BF16=1, re-read live on every call): for BF16 output with
+// rows >= 32 the raw path asks cuBLASLt for a CUDA_R_16BF D (sm_121a microbench 191.8 vs 130.1 TFLOPS, half the
+// epilogue bytes). D is `y` itself (ldc = y_stride, scaled in place by qw4_fp8row_epilogue_bf16_vec8) when y is 16B
+// aligned, y_stride % 8 == 0 and y overlaps no GEMM operand / quant source / HcWrite buffer; otherwise D is the
+// raw_f32 scratch reinterpreted as BF16 [rows, N] (ldc = N). The epilogue is y = rA(bf16(raw) * (x_scale * row_scale))
+// (non-ftz mul.rn), i.e. one extra BF16 rounding of the raw accumulator vs the F32 path (<= ~1 BF16 ULP). F32 output,
+// rows < 32 or the rollback flag keep the raw_f32 path bit-for-bit unchanged.
 
 #include "qw4_fp8row_dispatch.hpp"
 
@@ -65,6 +73,23 @@ inline uint32_t or_default(uint32_t v, uint32_t d) noexcept {
 
 inline uint64_t span(uint32_t rows, uint32_t stride, uint32_t width, uint32_t elem) noexcept {
     return rows == 0u ? 0u : (uint64_t(rows - 1u) * stride + width) * elem;
+}
+
+// v0.14 FP8_RAW_BF16: CUDA_R_16BF cuBLASLt D for BF16 outputs with rows >= kRawBf16MinRows.
+constexpr const char* kRawBf16DisableEnv = "STATOR_NO_V14_FP8_RAW_BF16";
+constexpr uint32_t    kRawBf16MinRows    = 32u;
+
+// Re-read live on every call (never cached) so the rollback flag can be toggled at runtime.
+inline bool raw_bf16_enabled() noexcept {
+    return !env_value_disables(std::getenv(kRawBf16DisableEnv));
+}
+
+// True iff the byte ranges [a, a + a_bytes) and [b, b + b_bytes) intersect (empty / null ranges never overlap).
+inline bool ranges_overlap(uint64_t a, uint64_t a_bytes, uint64_t b, uint64_t b_bytes) noexcept {
+    if (a == 0u || b == 0u || a_bytes == 0u || b_bytes == 0u) {
+        return false;
+    }
+    return a < b + b_bytes && b < a + a_bytes;
 }
 
 Status cuda_status(cudaError_t e, const char* what) {
@@ -497,6 +522,78 @@ __global__ void qw4_fp8row_epilogue_vec4(const float* raw_f32, const float* x_sc
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// v0.14 FP8_RAW_BF16 epilogues: raw_bf16[r, c] (ld raw_ld, CUDA_R_16BF cuBLASLt D) -> y[r, c] =
+// rA(bf2f(raw) * (x_scale[r] * row_scale[c])) with the same non-ftz mul.rn order as qw4_fp8row_epilogue, + HcWrite.
+// raw_bf16 may alias y exactly (in-place: raw_ld == y_stride, each thread reads its own columns before writing them).
+// ---------------------------------------------------------------------------------------------------------------
+
+// 128 threads x 8 BF16 cols = 1024 cols/CTA; Grid(ceil(n / 1024), rows). Requires n % 8 == 0, 16B-aligned raw / y /
+// row_scale, raw_ld % 8 == 0, y_stride % 8 == 0 (and hc_x 16B-aligned, hc_row_stride % 8 == 0 when hc_fuse).
+// Out-of-place: streaming __ldcs / __stcs. In-place (inplace != 0): plain 16B load / store so y stays L2-resident
+// for the HcWrite / next consumer.
+__launch_bounds__(128)
+__global__ void qw4_fp8row_epilogue_bf16_vec8(const uint16_t* raw_bf16, const float* x_scale, const float* row_scale,
+                                              uint16_t* y, uint16_t* hc_x, const uint16_t* hc_inj,
+                                              Qw4Fp8EpilogueParams p, uint32_t raw_ld, uint32_t inplace) {
+    const uint32_t t  = blockIdx.x * 128u + threadIdx.x;
+    const uint32_t c0 = t * 8u;
+    const uint32_t r  = blockIdx.y;
+    if (c0 >= p.n || r >= p.rows) {
+        return;
+    }
+    const uint4* rp = reinterpret_cast<const uint4*>(raw_bf16 + uint64_t(r) * uint64_t(raw_ld) + c0);
+    uint4*       yp = reinterpret_cast<uint4*>(y + uint64_t(r) * uint64_t(p.y_stride) + c0);
+    const uint4  rq = (inplace != 0u) ? *rp : __ldcs(rp);
+    const float  xs = __ldg(&x_scale[r]);
+    const float4 w0 = __ldg(reinterpret_cast<const float4*>(row_scale + c0));
+    const float4 w1 = __ldg(reinterpret_cast<const float4*>(row_scale + c0 + 4u));
+    float        rv[8];
+    q4::qw4_unpack8(rq, rv);
+    const float ws[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+    uint32_t    o[4];
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        const uint32_t lo = q4::qw4_f2bf(qw4f_mul_rn(rv[2u * j], qw4f_mul_rn(xs, ws[2u * j])));
+        const uint32_t hi = q4::qw4_f2bf(qw4f_mul_rn(rv[2u * j + 1u], qw4f_mul_rn(xs, ws[2u * j + 1u])));
+        o[j]              = lo | (hi << 16);
+    }
+    const uint4 yq = make_uint4(o[0], o[1], o[2], o[3]);
+    if (inplace != 0u) {
+        *yp = yq;
+    } else {
+        __stcs(yp, yq);
+    }
+    if (p.hc_fuse != 0u) {
+        qw4f_hc_write_vec8(hc_x, hc_inj, r, t, p.n, p.hc_count, p.hc_row_stride, p.inj_stride, yq);
+    }
+}
+
+// Scalar fallback (any alignment / n): Grid(ceil(n / 256), rows) x 256.
+__global__ void qw4_fp8row_epilogue_bf16(const uint16_t* raw_bf16, const float* x_scale, const float* row_scale,
+                                         uint16_t* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4Fp8EpilogueParams p,
+                                         uint32_t raw_ld) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t r = blockIdx.y;
+    if (c >= p.n || r >= p.rows) {
+        return;
+    }
+    const float    xs  = __ldg(&x_scale[r]);
+    const float    ws  = __ldg(&row_scale[c]);
+    const float    raw = q4::qw4_bf2f(raw_bf16[uint64_t(r) * uint64_t(raw_ld) + c]);
+    const uint16_t yb  = q4::qw4_f2bf(qw4f_mul_rn(raw, qw4f_mul_rn(xs, ws)));
+    y[uint64_t(r) * uint64_t(p.y_stride) + c] = yb;
+    if (p.hc_fuse != 0u) {
+        const float yv = q4::qw4_bf2f(yb);
+#pragma unroll 1
+        for (uint32_t s = 0u; s < p.hc_count; ++s) {
+            const uint64_t xi  = uint64_t(r) * uint64_t(p.hc_row_stride) + uint64_t(s) * uint64_t(p.n) + c;
+            const float    inj = q4::qw4_bf2f(__ldg(&hc_inj[uint64_t(r) * uint64_t(p.inj_stride) + s]));
+            hc_x[xi]           = qw4f_hc_write_elem(hc_x[xi], yv, inj);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // qw4_fp8row_hc_write_bf16: Grid(ceil(chunks / 256), rows) x 256, chunks = n / 8 (vec) or n (scalar).
 // HcWrite X_s <- rA(X_s + rA(y * inj_s)) from the BF16 OUTER_VEC output `y` (non-ftz PTX qw4f_hc_write_elem), 16B
 // vectorised over 8 consecutive columns when y / hc_x are 16B-aligned and the strides are multiples of 8.
@@ -559,12 +656,14 @@ struct LtWorkspace {
 struct LtAlgo {
     bool                 ok         = false;
     bool                 tuned      = false;
-    bool                 prefer_f32 = false;
+    bool                 prefer_f32 = false; // OUTER_VEC entries: raw (F32 or, with bit 26, BF16) + epilogue is faster
     cublasLtMatmulAlgo_t algo{};
     uint64_t             ws         = 0;
 };
 
-// Key: (device, ws_bytes, rows, n, k, align_key | mode bit 24 (1 = BF16 OUTER_VEC_32F), ldc)
+// Key: (device, ws_bytes, rows, n, k, align_key, ldc). align_key = al_a | al_b << 8 | al_c << 16 | bit 24 (BF16
+// OUTER_VEC_32F) | bit 25 (autotune) | bit 26 (v0.14 raw_bf16: CUDA_R_16BF raw D, or for OUTER_VEC entries "the
+// prefer_f32 alternative is the raw-BF16 path") so CUDA_R_16BF and CUDA_R_32F algos / decisions never collide.
 using LtKey = std::tuple<int, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
 
 struct LtState {
@@ -653,8 +752,10 @@ struct LtPrepared {
     bool                            ready   = false;
 };
 
-// Plan request. vec = false: C = D = raw F32 [rows, n] (ld n). vec = true: C = D = BF16 y (ld ldc) with OUTER_VEC_32F
-// scaling (A scale = row_scale [n], B scale = x_scale [rows]); scale pointers may be null while prewarming.
+// Plan request. vec = false: C = D = raw F32 [rows, n] (ld n), or with raw_bf16 a raw CUDA_R_16BF D (ld ldc: y_stride
+// in place, n in scratch). vec = true: C = D = BF16 y (ld ldc) with OUTER_VEC_32F scaling (A scale = row_scale [n],
+// B scale = x_scale [rows]); scale pointers may be null while prewarming. For vec requests raw_bf16 only tags the key
+// (the cached prefer_f32 decision was made against the raw-BF16 alternative).
 struct LtReq {
     const void* w        = nullptr;
     const void* x_fp8    = nullptr;
@@ -666,6 +767,7 @@ struct LtReq {
     uint32_t    k        = 0;
     uint32_t    ldc      = 0;
     bool        vec      = false;
+    bool        raw_bf16 = false;
 };
 
 uint32_t low_align_128(uint64_t v) noexcept {
@@ -685,6 +787,8 @@ Status prepare_lt_fp8(cudaStream_t st, const LtReq& q, LtDescs* d, LtPrepared* o
     const uint32_t n      = q.n;
     const uint32_t k      = q.k;
     const bool     vec    = q.vec;
+    // D element type CUDA_R_16BF; BF16-D heuristic errors degrade to "not handled" (caller falls back to raw F32).
+    const bool     d_bf16 = vec || q.raw_bf16;
 #if !QW4F_HAVE_OUTER_VEC
     if (vec) {
         return Status::Ok(); // toolkit predates OUTER_VEC_32F: not handled -> raw_f32 fallback
@@ -727,14 +831,14 @@ Status prepare_lt_fp8(cudaStream_t st, const LtReq& q, LtDescs* d, LtPrepared* o
     const uint32_t al_a = w != nullptr ? ptr_align_128(w) : 128u;
     const uint32_t al_b = x_fp8 != nullptr ? ptr_align_128(x_fp8) : 128u;
     // C / D alignment = pointer alignment AND leading-dimension byte alignment (BF16 y rows may be padded).
-    const uint32_t ebytes = vec ? 2u : 4u;
+    const uint32_t ebytes = d_bf16 ? 2u : 4u;
     uint32_t       al_c   = q.c != nullptr ? ptr_align_128(q.c) : 128u;
     al_c                  = std::min(al_c, low_align_128(uint64_t(q.ldc) * ebytes));
     if (al_a < 16u || al_b < 16u || al_c < 16u) {
         return Status::Ok(); // not handled: FP8 tensor cores require >= 16B alignment
     }
-    const uint32_t align_key =
-        al_a | (al_b << 8) | (al_c << 16) | (vec ? (1u << 24) : 0u) | (autotune ? (1u << 25) : 0u);
+    const uint32_t align_key = al_a | (al_b << 8) | (al_c << 16) | (vec ? (1u << 24) : 0u) |
+                               (autotune ? (1u << 25) : 0u) | (q.raw_bf16 ? (1u << 26) : 0u);
 
     QW4F_LT(cublasLtMatmulDescCreate(&d->op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "fp8row_gemm_mma: MatmulDescCreate");
     const cublasOperation_t op_t = CUBLAS_OP_T;
@@ -773,7 +877,7 @@ Status prepare_lt_fp8(cudaStream_t st, const LtReq& q, LtDescs* d, LtPrepared* o
 #endif
     QW4F_LT(cublasLtMatrixLayoutCreate(&d->a, CUDA_R_8F_E4M3, k, n, int64_t(k)), "fp8row_gemm_mma: layout A");
     QW4F_LT(cublasLtMatrixLayoutCreate(&d->b, CUDA_R_8F_E4M3, k, rows, int64_t(k)), "fp8row_gemm_mma: layout B");
-    QW4F_LT(cublasLtMatrixLayoutCreate(&d->c, vec ? CUDA_R_16BF : CUDA_R_32F, n, rows, int64_t(q.ldc)),
+    QW4F_LT(cublasLtMatrixLayoutCreate(&d->c, d_bf16 ? CUDA_R_16BF : CUDA_R_32F, n, rows, int64_t(q.ldc)),
             "fp8row_gemm_mma: layout C");
 
     const LtKey key{dev, out->ws.bytes, rows, n, k, align_key, q.ldc};
@@ -828,7 +932,7 @@ Status prepare_lt_fp8(cudaStream_t st, const LtReq& q, LtDescs* d, LtPrepared* o
                 out->algo.algo  = out->cands[first_ok].algo;
                 out->algo.ws    = static_cast<uint64_t>(out->cands[first_ok].workspaceSize);
                 out->algo.tuned = !autotune || (!vec && valid_cnt <= 1);
-            } else if (!vec && hs != CUBLAS_STATUS_SUCCESS && hs != CUBLAS_STATUS_NOT_SUPPORTED &&
+            } else if (!d_bf16 && hs != CUBLAS_STATUS_SUCCESS && hs != CUBLAS_STATUS_NOT_SUPPORTED &&
                        hs != CUBLAS_STATUS_INVALID_VALUE) {
                 return lt_err(hs, "fp8row_gemm_mma: cublasLtMatmulAlgoGetHeuristic");
             } else {
@@ -985,9 +1089,32 @@ Status launch_fp8row_epilogue(cudaStream_t st, const float* raw_f32, const float
     return last_launch(label);
 }
 
-Status time_f32_with_epilogue(cudaStream_t st, const LtDescs& d, const LtPrepared& prep, const void* w_ptr,
-                              const void* xf_ptr, void* rf_ptr, const float* x_scale, const float* row_scale,
-                              void* y_ptr, uint32_t rows, uint32_t n, uint32_t ys, float* ms_out) {
+// v0.14 FP8_RAW_BF16 epilogue dispatch: vec8 when every 16B / stride-of-8 precondition holds, else scalar.
+// raw_bf16 == y (with raw_ld == y_stride) selects the in-place (L2-resident, non-streaming) vec8 variant.
+Status launch_fp8row_epilogue_bf16(cudaStream_t st, const uint16_t* raw_bf16, uint32_t raw_ld, const float* x_scale,
+                                   const float* row_scale, uint16_t* y, uint16_t* hc_x, const uint16_t* hc_inj,
+                                   const Qw4Fp8EpilogueParams& ep, const char* label) {
+    const auto al16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
+    const bool inplace = static_cast<const void*>(raw_bf16) == static_cast<const void*>(y) && raw_ld == ep.y_stride;
+    const bool hc_ok   = (ep.hc_fuse == 0u) || (((ep.hc_row_stride & 7u) == 0u) && al16(hc_x));
+    const bool vec8_ok = (ep.n & 7u) == 0u && (raw_ld & 7u) == 0u && (ep.y_stride & 7u) == 0u && al16(raw_bf16) &&
+                         al16(y) && al16(row_scale) && hc_ok;
+    if (vec8_ok) {
+        qw4_fp8row_epilogue_bf16_vec8<<<dim3(q4::qw4_ceil_div(ep.n, 1024u), ep.rows), dim3(128), 0, st>>>(
+            raw_bf16, x_scale, row_scale, y, hc_x, hc_inj, ep, raw_ld, inplace ? 1u : 0u);
+        return last_launch(label);
+    }
+    qw4_fp8row_epilogue_bf16<<<dim3(q4::qw4_ceil_div(ep.n, 256u), ep.rows), dim3(256), 0, st>>>(
+        raw_bf16, x_scale, row_scale, y, hc_x, hc_inj, ep, raw_ld);
+    return last_launch(label);
+}
+
+// Times (raw GEMM -> scaled epilogue) x 2 after one warm-up. raw_bf16 = false: CUDA_R_32F raw in rf_ptr (ld n) +
+// qw4_fp8row_epilogue*; raw_bf16 = true: CUDA_R_16BF raw in rf_ptr (ld raw_ld; may be y itself) + the BF16 epilogue.
+Status time_raw_with_epilogue(cudaStream_t st, const LtDescs& d, const LtPrepared& prep, const void* w_ptr,
+                              const void* xf_ptr, void* rf_ptr, bool raw_bf16, uint32_t raw_ld, const float* x_scale,
+                              const float* row_scale, void* y_ptr, uint32_t rows, uint32_t n, uint32_t ys,
+                              float* ms_out) {
     *ms_out = 1.0e30f;
     CudaEventPair ev;
     const Status  is = ev.init();
@@ -1007,7 +1134,13 @@ Status time_f32_with_epilogue(cudaStream_t st, const LtDescs& d, const LtPrepare
                                                  d.c, rf_ptr, d.c, &prep.algo.algo, prep.ws.ptr,
                                                  static_cast<size_t>(prep.ws.bytes), st);
         if (ms != CUBLAS_STATUS_SUCCESS) {
-            return lt_err(ms, "fp8row_gemm_mma: autotune f32 cublasLtMatmul");
+            return lt_err(ms, raw_bf16 ? "fp8row_gemm_mma: autotune raw-bf16 cublasLtMatmul"
+                                       : "fp8row_gemm_mma: autotune f32 cublasLtMatmul");
+        }
+        if (raw_bf16) {
+            return launch_fp8row_epilogue_bf16(st, static_cast<const uint16_t*>(rf_ptr), raw_ld, x_scale, row_scale,
+                                               static_cast<uint16_t*>(y_ptr), nullptr, nullptr, ep,
+                                               "qw4_fp8row_epilogue_bf16 (autotune)");
         }
         return launch_fp8row_epilogue(st, static_cast<const float*>(rf_ptr), x_scale, row_scale, y_ptr, nullptr,
                                       nullptr, ep, "qw4_fp8row_epilogue (autotune)");
@@ -1036,7 +1169,7 @@ Status time_f32_with_epilogue(cudaStream_t st, const LtDescs& d, const LtPrepare
         ce = cudaEventElapsedTime(&ms, ev.e0, ev.e1);
     }
     if (ce != cudaSuccess) {
-        return cuda_status(ce, "fp8row_gemm_mma: autotune f32+epi event");
+        return cuda_status(ce, "fp8row_gemm_mma: autotune raw+epi event");
     }
     *ms_out = ms;
     return Status::Ok();
@@ -1094,18 +1227,33 @@ bool prewarm_fp8row_gemm(CudaStream& s, uint32_t rows, uint32_t n, uint32_t k, S
     }
     const cudaStream_t st       = as_stream(s.raw_stream());
     const bool         autotune = fp8_autotune_for_rows(rows);
+    // BF16-output callers with rows >= 32 take the v0.14 raw-BF16 path (live env read, same gate as fp8row_gemm_mma).
+    const bool         raw_bf16 = rows >= kRawBf16MinRows && raw_bf16_enabled();
     bool               any      = false;
     if (outervec_fp8_enabled()) {
         LtDescs    dv;
         LtPrepared pv;
         LtReq      q;
-        q.rows = rows;
-        q.n    = n;
-        q.k    = k;
-        q.ldc  = n;
-        q.vec  = true;
+        q.rows     = rows;
+        q.n        = n;
+        q.k        = k;
+        q.ldc      = n;
+        q.vec      = true;
+        q.raw_bf16 = raw_bf16;
         QW4FM_TRY(prepare_lt_fp8(st, q, &dv, &pv, autotune));
         any = pv.ready;
+    }
+    if (raw_bf16) {
+        LtDescs    db;
+        LtPrepared pb;
+        LtReq      q;
+        q.rows     = rows;
+        q.n        = n;
+        q.k        = k;
+        q.ldc      = n;
+        q.raw_bf16 = true;
+        QW4FM_TRY(prepare_lt_fp8(st, q, &db, &pb, autotune));
+        any = any || pb.ready;
     }
     {
         LtDescs    dl;
@@ -1194,6 +1342,64 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
     }
     const bool can_autotune = autotune && (cap_st == cudaStreamCaptureStatusNone);
     const bool has_raw_f32  = a.raw_f32.valid() && (a.raw_f32.dev_addr % 16u) == 0u;
+    void* const rf_ptr      = has_raw_f32 ? a.raw_f32.dev_ptr<void>() : nullptr;
+
+    // ---- v0.14 FP8_RAW_BF16 routing (STATOR_NO_V14_FP8_RAW_BF16 re-read live, once per call) -------------------
+    // raw_bf16_live tags the OUTER_VEC key (its prefer_f32 decision is made against the raw-BF16 alternative);
+    // use_raw_bf16 additionally needs the raw_f32 scratch (scratch D + the F32 fallback, and it keeps the
+    // "no raw_f32 => false with y untouched" contract when OUTER_VEC is unavailable).
+    const bool raw_bf16_live = !a.out_f32 && a.rows >= kRawBf16MinRows && raw_bf16_enabled();
+    const bool use_raw_bf16  = raw_bf16_live && has_raw_f32;
+    bool       raw_inplace   = false;
+    if (use_raw_bf16) {
+        // y is D itself only when 16B aligned with ldc = y_stride a multiple of 8 BF16 (16B rows) and disjoint from
+        // every buffer the GEMM / quantizer / HcWrite reads, so the raw write can never corrupt an input.
+        const uint64_t yd  = a.y.dev_addr;
+        const uint64_t ybt = span(a.rows, ys, a.n, 2u);
+        raw_inplace = (yd % 16u) == 0u && (ys & 7u) == 0u &&
+                      !ranges_overlap(yd, ybt, a.w.dev_addr, uint64_t(a.n) * a.k) &&
+                      !ranges_overlap(yd, ybt, a.x_fp8.dev_addr, uint64_t(a.rows) * a.k) &&
+                      !ranges_overlap(yd, ybt, a.x_scale.dev_addr, uint64_t(a.rows) * 4u) &&
+                      !ranges_overlap(yd, ybt, a.row_scale.dev_addr, uint64_t(a.n) * 4u) &&
+                      (a.prequantized_x || !ranges_overlap(yd, ybt, a.x.dev_addr, span(a.rows, xs, a.k, 2u))) &&
+                      (!a.hc_fuse ||
+                       (!ranges_overlap(yd, ybt, a.hc_x.dev_addr, span(a.rows, hs, a.hc_count * a.n, 2u)) &&
+                        !ranges_overlap(yd, ybt, a.hc_inj.dev_addr, span(a.rows, is, a.hc_count, 2u))));
+    }
+    void* const    rb_ptr = use_raw_bf16 ? (raw_inplace ? a.y.dev_ptr<void>() : rf_ptr) : nullptr;
+    const uint32_t rb_ld  = raw_inplace ? ys : a.n; // scratch: dense BF16 [rows, n] inside raw_f32
+    auto raw_req = [&](bool bf16) {
+        LtReq q;
+        q.w        = w_ptr;
+        q.x_fp8    = xf_ptr;
+        q.c        = bf16 ? rb_ptr : rf_ptr;
+        q.rows     = a.rows;
+        q.n        = a.n;
+        q.k        = a.k;
+        q.ldc      = bf16 ? rb_ld : a.n;
+        q.raw_bf16 = bf16;
+        return q;
+    };
+    // Prepares (+ autotunes) the raw GEMM of one kind and times raw GEMM + epilogue into y (OUTER_VEC autotune only).
+    auto time_raw_alt = [&](bool bf16, bool* timed, float* ms) -> Status {
+        *timed = false;
+        LtDescs     dr;
+        LtPrepared  pr;
+        const LtReq qr  = raw_req(bf16);
+        void* const dst = bf16 ? rb_ptr : rf_ptr;
+        Status      s0  = prepare_lt_fp8(st, qr, &dr, &pr, autotune);
+        if (s0.ok() && pr.ready && !pr.algo.tuned) {
+            float dummy_ms = 0.0f;
+            s0             = autotune_lt_cands(st, dr, &pr, w_ptr, xf_ptr, dst, &dummy_ms);
+        }
+        if (!s0.ok() || !pr.ready) {
+            return s0;
+        }
+        s0     = time_raw_with_epilogue(st, dr, pr, w_ptr, xf_ptr, dst, bf16, qr.ldc, a.x_scale.dev_ptr<const float>(),
+                                        a.row_scale.dev_ptr<const float>(), a.y.dev_ptr<void>(), a.rows, a.n, ys, ms);
+        *timed = s0.ok();
+        return s0;
+    };
 
     // ---- Path A: BF16 OUTER_VEC_32F straight into y (zero raw_f32) ------------------------------------------
     const bool want_vec = !a.out_f32 && outervec_fp8_enabled() && (a.row_scale.dev_addr % 16u) == 0u &&
@@ -1202,16 +1408,17 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
         LtDescs    dv;
         LtPrepared pv;
         LtReq      q;
-        q.w       = w_ptr;
-        q.x_fp8   = xf_ptr;
-        q.c       = a.y.dev_ptr<const void>();
-        q.a_scale = a.row_scale.dev_ptr<const void>();
-        q.b_scale = a.x_scale.dev_ptr<const void>();
-        q.rows    = a.rows;
-        q.n       = a.n;
-        q.k       = a.k;
-        q.ldc     = ys;
-        q.vec     = true;
+        q.w        = w_ptr;
+        q.x_fp8    = xf_ptr;
+        q.c        = a.y.dev_ptr<const void>();
+        q.a_scale  = a.row_scale.dev_ptr<const void>();
+        q.b_scale  = a.x_scale.dev_ptr<const void>();
+        q.rows     = a.rows;
+        q.n        = a.n;
+        q.k        = a.k;
+        q.ldc      = ys;
+        q.vec      = true;
+        q.raw_bf16 = raw_bf16_live;
         QW4FM_TRY(prepare_lt_fp8(st, q, &dv, &pv, autotune));
 
         if (pv.ready && !pv.algo.tuned) {
@@ -1224,29 +1431,18 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
                 float best_vec_ms = 0.0f;
                 QW4FM_TRY(autotune_lt_cands(st, dv, &pv, w_ptr, xf_ptr, a.y.dev_ptr<void>(), &best_vec_ms));
                 if (pv.ready && has_raw_f32) {
-                    void*      rf_ptr = a.raw_f32.dev_ptr<void>();
-                    LtDescs    d_f32;
-                    LtPrepared p_f32;
-                    LtReq      qf;
-                    qf.w     = w_ptr;
-                    qf.x_fp8 = xf_ptr;
-                    qf.c     = rf_ptr;
-                    qf.rows  = a.rows;
-                    qf.n     = a.n;
-                    qf.k     = a.k;
-                    qf.ldc   = a.n;
-                    QW4FM_TRY(prepare_lt_fp8(st, qf, &d_f32, &p_f32, autotune));
-                    if (p_f32.ready && !p_f32.algo.tuned) {
-                        float dummy_ms = 0.0f;
-                        QW4FM_TRY(autotune_lt_cands(st, d_f32, &p_f32, w_ptr, xf_ptr, rf_ptr, &dummy_ms));
+                    // Alternative = the raw path Path B would take: raw-BF16 (v0.14) if eligible and supported,
+                    // else raw F32 (+ epilogue).
+                    bool  timed      = false;
+                    float raw_epi_ms = 0.0f;
+                    if (use_raw_bf16) {
+                        QW4FM_TRY(time_raw_alt(true, &timed, &raw_epi_ms));
                     }
-                    if (p_f32.ready) {
-                        float f32_epi_ms = 0.0f;
-                        QW4FM_TRY(time_f32_with_epilogue(st, d_f32, p_f32, w_ptr, xf_ptr, rf_ptr,
-                                                         a.x_scale.dev_ptr<const float>(),
-                                                         a.row_scale.dev_ptr<const float>(), a.y.dev_ptr<void>(),
-                                                         a.rows, a.n, ys, &f32_epi_ms));
-                        pv.algo.prefer_f32 = (f32_epi_ms < best_vec_ms);
+                    if (!timed) {
+                        QW4FM_TRY(time_raw_alt(false, &timed, &raw_epi_ms));
+                    }
+                    if (timed) {
+                        pv.algo.prefer_f32 = (raw_epi_ms < best_vec_ms);
                         lock_cached_algo(pv.key, pv.algo);
                     }
                 }
@@ -1295,12 +1491,77 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
         }
     }
 
-    // ---- Path B: raw F32 -> scaled epilogue (F32 output / OUTER_VEC disabled or unsupported) ---------------
     if (!has_raw_f32) {
         return false; // no usable raw_f32 scratch: clean fallback
     }
-    void* rf_ptr = a.raw_f32.dev_ptr<void>();
 
+    // Scaled-epilogue parameters shared by Path B (raw BF16) and Path C (raw F32).
+    Qw4Fp8EpilogueParams ep{};
+    ep.rows          = a.rows;
+    ep.n             = a.n;
+    ep.y_stride      = ys;
+    ep.out_f32       = a.out_f32 ? 1u : 0u;
+    ep.hc_fuse       = a.hc_fuse ? 1u : 0u;
+    ep.hc_count      = a.hc_count;
+    ep.hc_row_stride = hs;
+    ep.inj_stride    = is;
+
+    // ---- Path B (v0.14 FP8_RAW_BF16): raw CUDA_R_16BF (in y or raw_f32 scratch) -> BF16 epilogue -------------
+    // y_dirty: an in-place raw-BF16 GEMM already wrote y, so from here on the call must not report "not handled".
+    bool y_dirty = false;
+    if (use_raw_bf16) {
+        LtDescs     db;
+        LtPrepared  pb;
+        const LtReq qb = raw_req(true);
+        QW4FM_TRY(prepare_lt_fp8(st, qb, &db, &pb, autotune));
+        if (pb.ready) {
+            if (!quantized) {
+                QW4FM_TRY(launch_quant(st, a.x.dev_ptr<const uint16_t>(), a.x_fp8.dev_ptr<uint8_t>(),
+                                       a.x_scale.dev_ptr<float>(), a.rows, a.k, xs));
+                quantized = true;
+            }
+            if (!pb.algo.tuned) {
+                if (can_autotune) {
+                    float dummy_ms = 0.0f;
+                    QW4FM_TRY(autotune_lt_cands(st, db, &pb, w_ptr, xf_ptr, rb_ptr, &dummy_ms));
+                    y_dirty = raw_inplace && pb.ready; // >= 1 candidate ran into y iff one was selected
+                } else {
+                    pb.algo.tuned = true;
+                    lock_cached_algo(pb.key, pb.algo);
+                }
+            }
+        }
+        if (pb.ready) {
+            const cublasStatus_t bs = cublasLtMatmul(pb.handle, db.op, &alpha, w_ptr, db.a, xf_ptr, db.b, &beta, rb_ptr,
+                                                     db.c, rb_ptr, db.c, &pb.algo.algo, pb.ws.ptr,
+                                                     static_cast<size_t>(pb.ws.bytes), st);
+            if (bs == CUBLAS_STATUS_SUCCESS) {
+                QW4FM_TRY(last_launch("fp8row_gemm_mma: cublasLtMatmul (raw BF16)"));
+                QW4FM_TRY(launch_fp8row_epilogue_bf16(
+                    st, static_cast<const uint16_t*>(rb_ptr), rb_ld, a.x_scale.dev_ptr<const float>(),
+                    a.row_scale.dev_ptr<const float>(), a.y.dev_ptr<uint16_t>(),
+                    a.hc_fuse ? a.hc_x.dev_ptr<uint16_t>() : nullptr,
+                    a.hc_fuse ? a.hc_inj.dev_ptr<const uint16_t>() : nullptr, ep, "qw4_fp8row_epilogue_bf16"));
+                return true;
+            }
+            if (bs != CUBLAS_STATUS_NOT_SUPPORTED && bs != CUBLAS_STATUS_INVALID_VALUE) {
+                return fail(err, lt_err(bs, "fp8row_gemm_mma: cublasLtMatmul (raw BF16)"));
+            }
+            // Rejected before launch: cache the negative result and fall through to the raw F32 path.
+            (void)cudaGetLastError();
+            pb.algo.ok    = false;
+            pb.algo.tuned = true;
+            lock_cached_algo(pb.key, pb.algo);
+        }
+    }
+    auto not_handled = [&](const char* what) -> bool {
+        if (y_dirty) {
+            return fail(err, Status::Err(ErrorCode::CudaError, what));
+        }
+        return false; // nothing caller-visible was written
+    };
+
+    // ---- Path C: raw F32 -> scaled epilogue (F32 output / OUTER_VEC + raw BF16 disabled or unsupported) -------
     LtDescs    d;
     LtPrepared prep;
     {
@@ -1315,7 +1576,7 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
         QW4FM_TRY(prepare_lt_fp8(st, q, &d, &prep, autotune));
     }
     if (!prep.ready) {
-        return false; // no cuBLASLt FP8 algorithm: nothing caller-visible was written
+        return not_handled("fp8row_gemm_mma: raw BF16 wrote y but no raw F32 algorithm"); // else nothing written
     }
 
     // 1. Dynamic per-row BF16 -> FP8 E4M3 activation quantization (writes scratch only; skipped if done / prequantized).
@@ -1330,7 +1591,7 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
             float dummy_ms = 0.0f;
             QW4FM_TRY(autotune_lt_cands(st, d, &prep, w_ptr, xf_ptr, rf_ptr, &dummy_ms));
             if (!prep.ready) {
-                return false; // no candidate ran: nothing caller-visible was written
+                return not_handled("fp8row_gemm_mma: raw BF16 wrote y but no raw F32 candidate ran");
             }
         } else {
             prep.algo.tuned = true;
@@ -1343,7 +1604,7 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
                                                 rf_ptr, d.c, &prep.algo.algo, prep.ws.ptr,
                                                 static_cast<size_t>(prep.ws.bytes), st);
     if (ms == CUBLAS_STATUS_NOT_SUPPORTED) {
-        return false; // nothing caller-visible was written
+        return not_handled("fp8row_gemm_mma: raw BF16 wrote y but raw F32 cublasLtMatmul NOT_SUPPORTED");
     }
     if (ms != CUBLAS_STATUS_SUCCESS) {
         return fail(err, lt_err(ms, "fp8row_gemm_mma: cublasLtMatmul"));
@@ -1351,15 +1612,6 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
     QW4FM_TRY(last_launch("fp8row_gemm_mma: cublasLtMatmul"));
 
     // 3. Scaled epilogue (+ optional HcWrite): the ONLY caller-visible writes.
-    Qw4Fp8EpilogueParams ep{};
-    ep.rows          = a.rows;
-    ep.n             = a.n;
-    ep.y_stride      = ys;
-    ep.out_f32       = a.out_f32 ? 1u : 0u;
-    ep.hc_fuse       = a.hc_fuse ? 1u : 0u;
-    ep.hc_count      = a.hc_count;
-    ep.hc_row_stride = hs;
-    ep.inj_stride    = is;
     QW4FM_TRY(launch_fp8row_epilogue(st, a.raw_f32.dev_ptr<const float>(), a.x_scale.dev_ptr<const float>(),
                                      a.row_scale.dev_ptr<const float>(), a.y.dev_ptr<void>(),
                                      a.hc_fuse ? a.hc_x.dev_ptr<uint16_t>() : nullptr,
@@ -1416,6 +1668,21 @@ Status fp8row_v13_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels)
     probe_local_fp8row(qw4_fp8row_epilogue, "qw4_fp8row_epilogue", &mx, &n, &st);
     probe_local_fp8row(qw4_fp8row_epilogue_vec4, "qw4_fp8row_epilogue_vec4", &mx, &n, &st);
     probe_local_fp8row(qw4_fp8row_hc_write_bf16, "qw4_fp8row_hc_write_bf16", &mx, &n, &st);
+    if (max_local != nullptr) {
+        *max_local = mx;
+    }
+    if (n_kernels != nullptr) {
+        *n_kernels = n;
+    }
+    return st;
+}
+
+// v0.14 FP8_RAW_BF16 epilogue kernels (qw4_fp8row_epilogue_bf16_vec8 + scalar qw4_fp8row_epilogue_bf16): LOCAL: 0 probe.
+Status fp8row_v14_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels) {
+    uint32_t mx = 0u, n = 0u;
+    Status   st = Status::Ok();
+    probe_local_fp8row(qw4_fp8row_epilogue_bf16_vec8, "qw4_fp8row_epilogue_bf16_vec8", &mx, &n, &st);
+    probe_local_fp8row(qw4_fp8row_epilogue_bf16, "qw4_fp8row_epilogue_bf16", &mx, &n, &st);
     if (max_local != nullptr) {
         *max_local = mx;
     }

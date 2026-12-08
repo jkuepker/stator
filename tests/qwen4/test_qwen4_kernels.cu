@@ -3418,9 +3418,9 @@ void test_fp8row_parity() {
                           sh.rows, sh.N, sh.Kd);
             check_tol(nm, bf16_to_d(y_mma.as<uint16_t>(), size_t(sh.rows) * sh.N),
                       bf16_to_d(y_ref.as<uint16_t>(), size_t(sh.rows) * sh.N), Tol{8e-2, 4e-2});
-            // v0.7: the BF16 output comes from the cuBLASLt OUTER_VEC_32F direct path while the F32 output uses the
-            // raw_f32 path, so they may differ by <= 1 BF16 ULP (scale-application order); exact == is asserted under
-            // STATOR_NO_V07_FP8_OUTERVEC=1 in test_fp8row_v07_outervec_and_r24.
+            // v0.14.0 (FP8_RAW_BF16): for rows >= 32, cuBLASLt writes raw CUDA_R_16BF before the CUDA epilogue
+            // applies per-row/per-col scales and HC fusion, vs raw_f32 on the F32 path (rel_l2 ~2.8e-3, <= 2 BF16 ULP).
+            // Exact BF16 parity under OUTER_VEC_32F is checked under STATOR_NO_V07_FP8_OUTERVEC=1.
             size_t mism = 0;
             int    max_ulp = 0;
             for (size_t i = 0; i < size_t(sh.rows) * sh.N; ++i) {
@@ -3437,8 +3437,8 @@ void test_fp8row_parity() {
             std::vector<double> d_f32r(size_t(sh.rows) * sh.N);
             for (size_t i = 0; i < d_f32r.size(); ++i) d_f32r[i] = rA(y_f32.as<float>()[i]);
             const TolResult twin = measure_tol(bf16_to_d(y_mma.as<uint16_t>(), size_t(sh.rows) * sh.N), d_f32r,
-                                               Tol{1e-2, 2e-3});
-            report(twin.ok && hc_ok,
+                                               Tol{1e-2, 4e-3});
+            report(twin.ok && max_ulp <= 4 && hc_ok,
                    "fp8row_gemm_mma rows=%u N=%u K=%u: BF16 ~ rA(F32) (rel_l2 %.1e, %zu diffs, max %d ULP) & hc_fuse == unfused (%s)",
                    sh.rows, sh.N, sh.Kd, twin.rel, mism, max_ulp, hc_ok ? "exact" : "DIFF");
         }
