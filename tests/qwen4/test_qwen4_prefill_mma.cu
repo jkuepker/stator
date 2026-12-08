@@ -1457,9 +1457,11 @@ void gg_case(uint32_t E, uint32_t topk, uint32_t D, uint32_t I, uint32_t rows) {
 
 void test_nvfp4_grouped_gemv_v10() {
     section("v0.10.0 NVFP4 grouped Warp-GEMV (rows <= 32) register prefetch: bitwise == v0.6 loop");
+    setenv("STATOR_NO_V11_GROUPED_V16", "1", 1);
     gg_case(32, 8, 576, 512, 16); // gate_up: 2 full 256-col chunks + 64-col tail; down: 2 chunks
     gg_case(16, 4, 2304, 256, 32); // k_dim > 2048: __ldg activation path (no SMEM cache), 9 chunks
     gg_case(8, 2, 256, 64, 9);     // down k_dim = 64: zero full chunks (tail only)
+    unsetenv("STATOR_NO_V11_GROUPED_V16");
 }
 
 void cpu_v10_env_flags() {
