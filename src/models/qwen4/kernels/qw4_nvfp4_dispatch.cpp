@@ -504,6 +504,20 @@ bool w4a8_fast_enabled() noexcept {
     return !env_value_disables(std::getenv(kW4a8FastDisableEnv));
 }
 
+// v0.12.0 rollback flags: re-read on every call (tests toggle them at runtime; CUDA Graph captures read them on the
+// host at capture time), never cached in a static.
+bool b16_single_read_enabled() noexcept {
+    return !env_value_disables(std::getenv(kB16SingleReadDisableEnv));
+}
+
+bool moe_gu_l32_enabled() noexcept {
+    return !env_value_disables(std::getenv(kMoeGuL32DisableEnv));
+}
+
+bool bf16_gemv_fast_enabled() noexcept {
+    return !env_value_disables(std::getenv(kBf16GemvFastDisableEnv));
+}
+
 bool hw_fp4_mma_enabled() noexcept {
     // Re-read env on every call (tests toggle it at runtime); opt-in on >= sm_120, explicit disable wins.
     return env_value_disables(std::getenv(kHwFp4MmaEnableEnv)) &&

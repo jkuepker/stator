@@ -24,6 +24,10 @@
 //   * v0.11.0: STATOR_NO_V11_{B16_GEMV, GROUPED_V16, R1_MOE_TUNING, W4A8_FAST} live re-read + geometry helpers (CPU);
 //     LOCAL: 0 of the vec16 / grouped / W4A8 kernels, 9..16-row slices BITWISE == one 16-row launch == 1-row calls,
 //     rows == 1 union skip BITWISE == rollback, grouped vec16 / W4A8 rcp vs rollback vs exact_chunked (GPU)
+//   * v0.12.0: STATOR_NO_V12_{B16_SINGLE_READ, MOE_GU_L32, BF16_GEMV_FAST} live re-read + geometry (CPU); LOCAL: 0 of
+//     the single-read b16 / qw4_bf16_gemv_fast kernels, single-read 9..16-row GEMV (L = 16 / 32 / 64, partial tile,
+//     L = 128 fallback) and fused SwiGLU BITWISE == rollback == 1-row calls, routed gate_up L = 32 G0 + tolerance vs
+//     L = 64, bf16_gemv [8192, 1024] fast path R = 1..8 BITWISE == rollback == 1-row calls (GPU)
 //
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device (the CPU section still runs and can fail with 1).
 
@@ -1996,6 +2000,8 @@ void test_v11_gpu() {
         bool     f32;
     };
     static const G kG[] = {{512u, 2048u, 16u, false}, {2048u, 512u, 11u, true}, {72u, 4096u, 9u, false}};
+    // v0.12.0: pin STATOR_NO_V12_B16_SINGLE_READ=1 so this keeps testing the v0.11.0 slices (the single-read rollback).
+    setenv(nv::kB16SingleReadDisableEnv, "1", 1);
     for (const G& g : kG) {
         const uint32_t yb = g.f32 ? 4u : 2u, xs = g.k + 8u;
         const QProj    q  = random_qproj(prng, 1, g.n, g.k, 0.1f);
@@ -2033,6 +2039,7 @@ void test_v11_gpu() {
                "(%d)",
                g.n, g.k, g.R, g.f32 ? "F32" : "BF16", int(same(ys, yr, bytes)), int(same(ys, y1, bytes)));
     }
+    unsetenv(nv::kB16SingleReadDisableEnv);
 
     // rows == 1 union skip: BITWISE == STATOR_NO_V11_R1_MOE_TUNING=1, union scratch untouched (D = 256: no lane tuning).
     {
@@ -2117,6 +2124,246 @@ void test_v11_gpu() {
     }
 }
 
+// =================================================================================================================
+// v0.12.0: STATOR_NO_V12_{B16_SINGLE_READ, MOE_GU_L32, BF16_GEMV_FAST}
+// =================================================================================================================
+void test_v12_env_cpu() {
+    section("CPU: v0.12.0 rollback flags (live re-read) + geometry helpers");
+    struct F {
+        const char* env;
+        bool (*fn)();
+    };
+    const F kFlags[] = {{nv::kB16SingleReadDisableEnv, nv::b16_single_read_enabled},
+                        {nv::kMoeGuL32DisableEnv, nv::moe_gu_l32_enabled},
+                        {nv::kBf16GemvFastDisableEnv, nv::bf16_gemv_fast_enabled}};
+    for (const F& f : kFlags) {
+        bool live = true;
+        for (int cycle = 0; cycle < 3; ++cycle) {
+            unsetenv(f.env);
+            live = live && f.fn();
+            setenv(f.env, "1", 1);
+            live = live && !f.fn();
+            setenv(f.env, "0", 1);
+            live = live && f.fn();
+            setenv(f.env, "on", 1);
+            live = live && !f.fn();
+            setenv(f.env, "", 1);
+            live = live && f.fn();
+            setenv(f.env, "TRUE", 1);
+            live = live && !f.fn();
+        }
+        unsetenv(f.env);
+        live = live && f.fn();
+        report(live, "%s re-read on every call (3 toggle cycles, unset => enabled)", f.env);
+    }
+    namespace d = nv::detail;
+    report(d::nvfp4_v16_moe_gate_up_lanes(512u, 2048u, true) == 32u &&
+               d::nvfp4_v16_moe_gate_up_lanes(512u, 2048u, false) == 64u &&
+               d::nvfp4_v16_moe_gate_up_lanes(256u, 256u, true) == d::nvfp4_v16_lanes(256u, 256u) &&
+               d::nvfp4_v16_moe_gate_up_lanes(512u, 4096u, true) == d::nvfp4_v16_lanes(512u, 4096u) &&
+               d::nvfp4_b16_single_read_lanes_ok(32u) && d::nvfp4_b16_single_read_lanes_ok(64u) &&
+               !d::nvfp4_b16_single_read_lanes_ok(128u) && d::kNvfp4B16SmemBytes == 32768u,
+           "v0.12.0 geometry: routed gate_up lanes 32 (tuned, D=2048 I=512) / 64 (rollback), unchanged elsewhere; "
+           "single read for L <= 64; 32 KiB b16 staging");
+}
+
+void test_v12_gpu() {
+    section("GPU: v0.12.0 single-read 9..16 rows / routed gate_up L = 32 / BF16 GEMV fast / LOCAL: 0");
+    Rng prng{0x0B12C0DE2026F00DULL};
+
+    {
+        uint32_t     mx_e = 0xFFFFFFFFu, n_e = 0u, mx_b = 0xFFFFFFFFu, n_b = 0u;
+        const Status se = nv::detail::nvfp4_exact_v12_local_bytes_for_test(&mx_e, &n_e);
+        const Status sb = nv::detail::bf16_gemv_v12_local_bytes_for_test(&mx_b, &n_b);
+        report(se.ok() && sb.ok() && n_e == 4u && n_b == 4u && mx_e == 0u && mx_b == 0u,
+               "localSizeBytes == 0: %u single-read b16 kernels (max %u), %u qw4_bf16_gemv_fast kernels (max %u) (%s / "
+               "%s)",
+               n_e, mx_e, n_b, mx_b, se.message.c_str(), sb.message.c_str());
+    }
+
+    // Single read: rows 9..16 BITWISE == STATOR_NO_V12_B16_SINGLE_READ=1 (v0.11.0 slices) == 1-row calls.
+    struct G {
+        uint32_t n, k, R;
+        bool     f32;
+    };
+    static const G kG[] = {{4096u, 2048u, 16u, false}, // L = 32, EXACT <16, true>
+                           {512u, 2048u, 11u, true},   // L = 64 halves
+                           {2048u, 512u, 13u, false},  // L = 16
+                           {300u, 1984u, 9u, true},    // L = 32, partial tile
+                           {100u, 4096u, 12u, false}}; // L = 128: v0.11.0 fallback
+    for (const G& g : kG) {
+        const uint32_t yb = g.f32 ? 4u : 2u, xs = g.k + 2u;
+        const QProj    q  = random_qproj(prng, 1, g.n, g.k, 0.1f);
+        Buf            wd = upload(q.data), wa = upload(q.aux);
+        BufferView     vw{}, vsb{}, vst{};
+        (void)NvW::bind_projection(wd.view(), wa.view(), 1, g.n, g.k, &vw, &vsb, &vst);
+        Buf        xb  = upload(rand_bf16(prng, size_t(g.R) * xs, -1.0f, 1.0f));
+        const auto run = [&](const Buf& y, uint32_t r0, uint32_t rows, uint32_t stride) {
+            nv::Nvfp4GemvArgs a{};
+            a.x        = xb.at(uint64_t(r0) * xs * 2u, (uint64_t(rows - 1u) * xs + g.k) * 2u);
+            a.w        = vw;
+            a.s_block  = vsb;
+            a.s_tensor = vst;
+            a.y        = y.at(uint64_t(r0) * g.n * yb, uint64_t(rows) * g.n * yb);
+            a.rows     = rows;
+            a.n        = g.n;
+            a.k        = g.k;
+            a.x_stride = stride;
+            a.out_f32  = g.f32;
+            return run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_exact(s, a); });
+        };
+        const uint64_t bytes = uint64_t(g.R) * g.n * yb;
+        Buf            ys = make_buf(bytes), yr = make_buf(bytes), y1 = make_buf(bytes);
+        const Status   s1 = run(ys, 0u, g.R, xs);
+        setenv(nv::kB16SingleReadDisableEnv, "1", 1);
+        const Status s2 = run(yr, 0u, g.R, xs);
+        unsetenv(nv::kB16SingleReadDisableEnv);
+        bool ok1 = true;
+        for (uint32_t r = 0u; r < g.R; ++r) {
+            ok1 = ok1 && run(y1, r, 1u, 0u).ok();
+        }
+        report(s1.ok() && s2.ok() && ok1 && same(ys, yr, bytes) && same(ys, y1, bytes) && guards_ok(ys) &&
+                   guards_ok(yr) && guards_ok(y1),
+               "nvfp4_gemv_exact n=%u k=%u L=%u R=%u %s: single read BITWISE == STATOR_NO_V12_B16_SINGLE_READ=1 (%d) == "
+               "1-row calls (%d)",
+               g.n, g.k, nv::detail::nvfp4_v16_lanes(g.n, g.k), g.R, g.f32 ? "F32" : "BF16", int(same(ys, yr, bytes)),
+               int(same(ys, y1, bytes)));
+    }
+
+    // Fused shared-expert SwiGLU (L = 64 at I_s = 512 / D = 2048): g / u / h BITWISE == rollback == 1-row calls.
+    for (const uint32_t R : {10u, 16u}) {
+        const uint32_t n = 512u, k = 2048u;
+        const QProj    qg = random_qproj(prng, 1, n, k, 0.1f), qu = random_qproj(prng, 1, n, k, 0.1f);
+        Buf            gd = upload(qg.data), ga = upload(qg.aux), ud = upload(qu.data), ua = upload(qu.aux);
+        BufferView     gw{}, gsb{}, gst{}, uw{}, usb{}, ust{};
+        (void)NvW::bind_projection(gd.view(), ga.view(), 1, n, k, &gw, &gsb, &gst);
+        (void)NvW::bind_projection(ud.view(), ua.view(), 1, n, k, &uw, &usb, &ust);
+        Buf        xb = upload(rand_bf16(prng, size_t(R) * k, -1.0f, 1.0f));
+        const auto sw = [&](const Buf& bg, const Buf& bu, const Buf& bh, uint32_t r0, uint32_t rows) {
+            const uint64_t          o = uint64_t(r0) * n * 2u, len = uint64_t(rows) * n * 2u;
+            nv::Nvfp4SwigluGemvArgs a{};
+            a.x             = xb.at(uint64_t(r0) * k * 2u, uint64_t(rows) * k * 2u);
+            a.w_gate        = gw;
+            a.s_gate_block  = gsb;
+            a.s_gate_tensor = gst;
+            a.w_up          = uw;
+            a.s_up_block    = usb;
+            a.s_up_tensor   = ust;
+            a.g             = bg.at(o, len);
+            a.u             = bu.at(o, len);
+            a.h             = bh.at(o, len);
+            a.rows          = rows;
+            a.n             = n;
+            a.k             = k;
+            return run_frame([&](CudaStream& s) { return nv::nvfp4_swiglu_gemv_exact(s, a); });
+        };
+        const uint64_t bytes = uint64_t(R) * n * 2u;
+        Buf            g0 = make_buf(bytes), u0 = make_buf(bytes), h0 = make_buf(bytes);
+        Buf            g1 = make_buf(bytes), u1 = make_buf(bytes), h1 = make_buf(bytes);
+        Buf            g2 = make_buf(bytes), u2 = make_buf(bytes), h2 = make_buf(bytes);
+        bool           ok = sw(g0, u0, h0, 0u, R).ok();
+        setenv(nv::kB16SingleReadDisableEnv, "1", 1);
+        ok = sw(g1, u1, h1, 0u, R).ok() && ok;
+        unsetenv(nv::kB16SingleReadDisableEnv);
+        for (uint32_t r = 0u; r < R; ++r) {
+            ok = sw(g2, u2, h2, r, 1u).ok() && ok;
+        }
+        const bool rb = same(g0, g1, bytes) && same(u0, u1, bytes) && same(h0, h1, bytes);
+        const bool g0r = same(g0, g2, bytes) && same(u0, u2, bytes) && same(h0, h2, bytes);
+        report(ok && rb && g0r && guards_ok(g0) && guards_ok(u0) && guards_ok(h0),
+               "nvfp4_swiglu_gemv_exact n=512 k=2048 (L=64) R=%u: single read g / u / h BITWISE == "
+               "STATOR_NO_V12_B16_SINGLE_READ=1 (%d) == 1-row calls (%d)",
+               R, int(rb), int(g0r));
+    }
+
+    // Routed gate_up L = 32 at D = 2048 / I = 512: R = 8 BITWISE == 1-row calls; tolerance vs L = 64 rollback.
+    {
+        const QMoe     m   = make_qmoe(prng, 16u, 8u, 2048u, 512u, 512u, false, Router::Normal);
+        const uint32_t Rm  = QW4_MAX_ROWS;
+        Act            act = make_act(prng, Rm, m.D);
+        const auto     run = [&](Scr& S, const Buf& o, const Buf& h, uint32_t r0, uint32_t rows) {
+            return run_exact(layer_args(m, S, act.xb.at(uint64_t(r0) * m.D * 2u, uint64_t(rows) * m.D * 2u),
+                                        o.at(uint64_t(r0) * m.D * 2u, uint64_t(rows) * m.D * 2u),
+                                        h.at(uint64_t(r0) * kHc * m.D * 2u, uint64_t(rows) * kHc * m.D * 2u),
+                                        act.injb.at(uint64_t(r0) * kHc * 2u, uint64_t(rows) * kHc * 2u), rows, true,
+                                        false),
+                             false);
+        };
+        Scr          Sa = make_scr(m, Rm), Sb = make_scr(m, Rm), S1 = make_scr(m, 1u);
+        Buf          oa = make_buf(uint64_t(Rm) * m.D * 2u), ob = make_buf(uint64_t(Rm) * m.D * 2u);
+        Buf          o1 = make_buf(uint64_t(Rm) * m.D * 2u);
+        Buf          ha = upload(act.hc0), hb = upload(act.hc0), h1 = upload(act.hc0);
+        const Status sa = run(Sa, oa, ha, 0u, Rm);
+        setenv(nv::kMoeGuL32DisableEnv, "1", 1);
+        const Status sb = run(Sb, ob, hb, 0u, Rm);
+        unsetenv(nv::kMoeGuL32DisableEnv);
+        bool ok1 = true;
+        for (uint32_t r = 0u; r < Rm; ++r) {
+            ok1 = run(S1, o1, h1, r, 1u).ok() && ok1;
+        }
+        bool g0 = true;
+        for (uint32_t R = 2u; R < Rm; ++R) {
+            Scr SR = make_scr(m, R);
+            Buf oR = make_buf(uint64_t(Rm) * m.D * 2u), hR = upload(act.hc0);
+            g0     = g0 && run(SR, oR, hR, 0u, R).ok() && same(oR, o1, uint64_t(R) * m.D * 2u) &&
+                 same(hR, h1, uint64_t(R) * kHc * m.D * 2u) && guards_ok(oR) && scr_guards_ok(SR);
+        }
+        report(sa.ok() && sb.ok() && ok1 && g0 && same(Sa.ids, Sb.ids, uint64_t(Rm) * m.topk * 4u) &&
+                   same(o1, oa, uint64_t(Rm) * m.D * 2u) && same(h1, ha, uint64_t(Rm) * kHc * m.D * 2u) &&
+                   guards_ok(oa) && guards_ok(o1) && scr_guards_ok(Sa) && scr_guards_ok(S1),
+               "nvfp4_moe_exact D=2048 I=512 gate_up L=32: R=2..8 out / hc_x BITWISE == 1-row calls, routing identical "
+               "to STATOR_NO_V12_MOE_GU_L32=1 (%s / %s)",
+               sa.message.c_str(), sb.message.c_str());
+        const uint16_t* pa = oa.as<uint16_t>();
+        const uint16_t* pb = ob.as<uint16_t>();
+        tol("nvfp4_moe_exact D=2048 I=512 R=8 out: gate_up L=32 vs L=64 (STATOR_NO_V12_MOE_GU_L32=1)",
+            measure(size_t(Rm) * m.D, [&](size_t i) { return double(bf2f(pa[i])); },
+                    [&](size_t i) { return double(bf2f(pb[i])); }),
+            2e-2, 4e-3);
+    }
+
+    // BF16 GEMV fast path at the P.key / P.value shape [8192, 1024]: R = 1..8 BITWISE == rollback == 1-row calls.
+    {
+        const uint32_t n = 8192u, k = 1024u;
+        Buf            xb = upload(rand_bf16(prng, size_t(QW4_MAX_ROWS) * k, -1.0f, 1.0f));
+        Buf            wb = upload(rand_bf16(prng, size_t(n) * k, -0.06f, 0.06f));
+        const auto     run = [&](const Buf& y, uint32_t r0, uint32_t rows) {
+            Bf16GemvArgs a{};
+            a.x    = xb.at(uint64_t(r0) * k * 2u, uint64_t(rows) * k * 2u);
+            a.w    = wb.view();
+            a.y    = y.at(uint64_t(r0) * n * 2u, uint64_t(rows) * n * 2u);
+            a.rows = rows;
+            a.n    = n;
+            a.k    = k;
+            return run_frame([&](CudaStream& s) { return K().bf16_gemv(s, a); });
+        };
+        const uint64_t all = uint64_t(QW4_MAX_ROWS) * n * 2u;
+        Buf            y1  = make_buf(all);
+        bool           ok  = true;
+        for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+            ok = run(y1, r, 1u).ok() && ok;
+        }
+        uint32_t bad = 0u;
+        for (uint32_t R = 1u; R <= QW4_MAX_ROWS; ++R) {
+            const uint64_t bytes = uint64_t(R) * n * 2u;
+            Buf            ya = make_buf(bytes), yr = make_buf(bytes);
+            bool           okR = run(ya, 0u, R).ok();
+            setenv(nv::kBf16GemvFastDisableEnv, "1", 1);
+            okR = run(yr, 0u, R).ok() && okR;
+            unsetenv(nv::kBf16GemvFastDisableEnv);
+            okR = okR && same(ya, yr, bytes) && same(ya, y1, bytes) && guards_ok(ya) && guards_ok(yr);
+            if (!okR && bad == 0u) {
+                bad = R;
+            }
+            ok = ok && okR;
+        }
+        report(ok && guards_ok(y1),
+               "bf16_gemv [8192, 1024] fast path: R=1..8 BITWISE == STATOR_NO_V12_BF16_GEMV_FAST=1 == 1-row calls "
+               "(first failing R=%u)",
+               bad);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2128,8 +2375,11 @@ int main() {
     const std::string saved   = had_env ? std::string(prev) : std::string();
     unsetenv(nv::kMmaDisableEnv);
     // v0.11.0 rollback flags: cleared for the run (the v0.11.0 tests toggle them), restored at exit.
-    const char* const                         kV11Envs[] = {nv::kB16GemvDisableEnv, nv::kGroupedV16DisableEnv,
-                                                            nv::kR1MoeTuningDisableEnv, nv::kW4a8FastDisableEnv};
+    // v0.12.0 flags likewise.
+    const char* const                         kV11Envs[] = {nv::kB16GemvDisableEnv,       nv::kGroupedV16DisableEnv,
+                                                            nv::kR1MoeTuningDisableEnv,   nv::kW4a8FastDisableEnv,
+                                                            nv::kB16SingleReadDisableEnv, nv::kMoeGuL32DisableEnv,
+                                                            nv::kBf16GemvFastDisableEnv};
     std::vector<std::pair<bool, std::string>> v11_saved;
     for (const char* name : kV11Envs) {
         const char* pv = std::getenv(name);
@@ -2139,6 +2389,7 @@ int main() {
 
     test_env_cpu();
     test_v11_env_cpu();
+    test_v12_env_cpu();
     test_layout_cpu();
     test_bind_cpu();
     test_ws_cpu();
@@ -2179,6 +2430,7 @@ int main() {
                 test_rollback_guards();
                 test_stator_blob();
                 test_v11_gpu();
+                test_v12_gpu();
                 pf::release_resources();
                 code = g_failures != 0 ? 1 : 0;
             }

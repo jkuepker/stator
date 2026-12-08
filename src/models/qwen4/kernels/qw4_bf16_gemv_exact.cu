@@ -21,10 +21,28 @@
 //     unroll, cooperative SMEM activation caching `sx` up to 32 KiB for R = 2..8 and 8 KiB for R = 1).
 // x / W rows are read as uint4 (8 BF16) via __ldg; the dispatcher guarantees 16-byte alignment (K % 8 == 0,
 // x_stride % 8 == 0, 16 B base addresses).
+//
+// v0.12.0 (`qw4_bf16_gemv_fast<R>`, STATOR_NO_V12_BF16_GEMV_FAST=1 rollback -> `qw4_bf16_gemv_r1` /
+// `qw4_bf16_gemv<R>`): the non-small-N branch (e.g. P.key / P.value [8192, 1024]) streams each warp's weight row with
+// `__ldcs` in groups of kQw4Bf16FastDepth = 4 chunks per lane (c, c + 32, c + 64, c + 96), the first group issued BEFORE
+// the activation staging barrier and the next group while the current one is consumed (K = 1024: the whole 2 KiB row
+// is in flight at once). Same warp -> row and lane -> chunk mapping, same ascending fmaf chain per row, same xor tree
+// => BITWISE identical to the rollback kernels and R = 1 == R = 2..8 (G0), fused HcWrite unchanged.
+
+#include "qw4_nvfp4_dispatch.hpp"
 
 #include "qw4_common.cuh"
 
+#include <cuda_runtime.h>
+
+#include <string>
+
 namespace stator::qwen4::detail {
+
+// Re-read on every launch (std::getenv per call via bf16_gemv_fast_enabled, never cached).
+inline bool bf16_gemv_fast_disabled() noexcept {
+    return !::stator::qwen4::nvfp4::bf16_gemv_fast_enabled();
+}
 
 inline constexpr uint32_t kQw4Bf16SmemMaxVec = 2048u; // 32 KiB (<= 48 KiB default dynamic SMEM limit)
 
@@ -409,6 +427,117 @@ __global__ void qw4_bf16_gemv_r1(const uint16_t* x, const uint16_t* w, void* y, 
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// v0.12.0 qw4_bf16_gemv_fast<MAX_R> (R = 1..MAX_R): one warp per output feature n (8 per block), lane l owns chunks
+// c = l, l + 32, ... (ascending) exactly like qw4_bf16_gemv_r1 / qw4_bf16_gemv. Dynamic SMEM: R * K * 2 bytes of
+// activations when qw4_bf16_smem_vecs(R, K) > 0 (<= 32 KiB), else 0 (`__ldg`, same values).
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kQw4Bf16FastDepth = 4u; // weight chunks per lane in flight per group
+
+// Chunks c0 + 32 i (i < kQw4Bf16FastDepth, c0 + 32 i < kv) of a weight row (others zeroed, never consumed).
+__device__ __forceinline__ void qw4_bf16_fast_load(const uint4* w4, uint32_t c0, uint32_t kv,
+                                                   uint4 (&wq)[kQw4Bf16FastDepth]) {
+#pragma unroll
+    for (uint32_t i = 0u; i < kQw4Bf16FastDepth; ++i) {
+        const uint32_t c = c0 + 32u * i;
+        if (c < kv) {
+            wq[i] = __ldcs(&w4[c]);
+        } else {
+            wq[i] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+}
+
+template <uint32_t MAX_R>
+__global__ void qw4_bf16_gemv_fast(const uint16_t* x, const uint16_t* w, void* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4GemvParams p) {
+    extern __shared__ uint4 sx[];
+
+    const uint32_t R    = (MAX_R == 1u) ? 1u : qw4_minu(p.rows, MAX_R);
+    const uint32_t kv   = p.k >> 3;
+    const uint32_t sg   = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n    = blockIdx.x * 8u + sg;
+    const bool     live = n < p.n; // warp-uniform
+    const uint4*   w4   = reinterpret_cast<const uint4*>(w) + uint64_t(live ? n : 0u) * uint64_t(kv);
+
+    // First weight group in flight while the activations are staged (dead warps load nothing).
+    uint4 wn[kQw4Bf16FastDepth];
+    qw4_bf16_fast_load(w4, lane, live ? kv : 0u, wn);
+
+    const bool use_smem = qw4_bf16_smem_vecs(R, p.k) > 0u; // == the launcher's dynamic SMEM size test
+    if (use_smem) {
+        for (uint32_t r = 0u; r < R; ++r) {
+            const uint4* x4  = reinterpret_cast<const uint4*>(x + uint64_t(r) * uint64_t(p.x_stride));
+            uint4*       dst = sx + r * kv;
+            for (uint32_t i = threadIdx.x; i < kv; i += 256u) {
+                dst[i] = __ldg(&x4[i]);
+            }
+        }
+        __syncthreads();
+    }
+    if (!live) {
+        return; // warp-uniform, after the only barrier
+    }
+
+    float acc[MAX_R];
+#pragma unroll
+    for (uint32_t r = 0u; r < MAX_R; ++r) {
+        acc[r] = 0.0f;
+    }
+    constexpr uint32_t kGroup = 32u * kQw4Bf16FastDepth;
+    for (uint32_t c0 = lane; c0 < kv; c0 += kGroup) {
+        uint4 wc[kQw4Bf16FastDepth];
+#pragma unroll
+        for (uint32_t i = 0u; i < kQw4Bf16FastDepth; ++i) {
+            wc[i] = wn[i];
+        }
+        if (c0 + kGroup < kv) {
+            qw4_bf16_fast_load(w4, c0 + kGroup, kv, wn); // next group in flight while this one is consumed
+        }
+#pragma unroll
+        for (uint32_t i = 0u; i < kQw4Bf16FastDepth; ++i) {
+            const uint32_t c = c0 + 32u * i;
+            if (c < kv) {
+                float wf[8];
+                qw4_unpack8(wc[i], wf);
+#pragma unroll
+                for (uint32_t r = 0u; r < MAX_R; ++r) {
+                    if (r < R) {
+                        const uint4 xq =
+                            use_smem ? sx[r * kv + c]
+                                     : __ldg(reinterpret_cast<const uint4*>(x + uint64_t(r) * uint64_t(p.x_stride)) + c);
+                        acc[r] = qw4_bf16_dot8_wf(wf, xq, acc[r]);
+                    }
+                }
+            }
+        }
+    }
+
+    if constexpr (MAX_R == 1u) {
+        const float sum = qw4_warp_sum(acc[0]);
+        if (lane == 0u) {
+            qw4_bf16_gemv_store(n, 0u, sum, y, hc_x, hc_inj, p);
+        }
+    } else {
+        __shared__ float ep_sums[8][MAX_R];
+#pragma unroll
+        for (uint32_t r = 0u; r < MAX_R; ++r) {
+            if (r < R) { // warp-uniform
+                const float s = qw4_warp_sum(acc[r]);
+                if (lane == 0u) {
+                    ep_sums[sg][r] = s;
+                }
+            }
+        }
+        if (lane == 0u) {
+#pragma unroll 1
+            for (uint32_t r = 0u; r < R; ++r) {
+                qw4_bf16_gemv_store(n, r, ep_sums[sg][r], y, hc_x, hc_inj, p);
+            }
+        }
+    }
+}
+
 cudaError_t launch_bf16_gemv(cudaStream_t s, const Qw4GemvParams& p, const uint16_t* x, const uint16_t* w, void* y,
                              uint16_t* hc_x, const uint16_t* hc_inj) {
     const uint32_t R = qw4_minu(p.rows, QW4_MAX_ROWS);
@@ -424,7 +553,19 @@ cudaError_t launch_bf16_gemv(cudaStream_t s, const Qw4GemvParams& p, const uint1
         }
     } else {
         const dim3 grid(qw4_ceil_div(p.n, 8u));
-        if (R == 1u) {
+        if (!bf16_gemv_fast_disabled()) {
+            // v0.12.0: <= 32 KiB dynamic SMEM (never an opt-in / attribute call: CUDA Graph capture safe).
+            const size_t smem_bytes = size_t(qw4_bf16_smem_vecs(R, p.k)) * sizeof(uint4);
+            if (R == 1u) {
+                qw4_bf16_gemv_fast<1u><<<grid, dim3(256), smem_bytes, s>>>(x, w, y, hc_x, hc_inj, p);
+            } else if (R <= 2u) {
+                qw4_bf16_gemv_fast<2u><<<grid, dim3(256), smem_bytes, s>>>(x, w, y, hc_x, hc_inj, p);
+            } else if (R <= 4u) {
+                qw4_bf16_gemv_fast<4u><<<grid, dim3(256), smem_bytes, s>>>(x, w, y, hc_x, hc_inj, p);
+            } else {
+                qw4_bf16_gemv_fast<QW4_MAX_ROWS><<<grid, dim3(256), smem_bytes, s>>>(x, w, y, hc_x, hc_inj, p);
+            }
+        } else if (R == 1u) {
             qw4_bf16_gemv_r1<<<grid, dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
         } else {
             const size_t smem_bytes = size_t(qw4_bf16_smem_vecs(R, p.k)) * sizeof(uint4);
@@ -457,3 +598,44 @@ cudaError_t launch_bf16_gemv_pair(cudaStream_t s, const Qw4GemvPairParams& p, co
 }
 
 } // namespace stator::qwen4::detail
+
+namespace stator::qwen4::nvfp4::detail {
+
+namespace {
+
+template <typename F> void probe_local_bf16(F* fn, const char* name, uint32_t* mx, uint32_t* n, Status* st) {
+    if (!st->ok()) {
+        return;
+    }
+    cudaFuncAttributes fa{};
+    const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        *st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        return;
+    }
+    const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+    *mx               = lb > *mx ? lb : *mx;
+    ++*n;
+}
+
+} // namespace
+
+Status bf16_gemv_v12_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels) {
+    namespace q4 = ::stator::qwen4::detail;
+    uint32_t mx = 0u, n = 0u;
+    Status   st = Status::Ok();
+    probe_local_bf16(q4::qw4_bf16_gemv_fast<1u>, "qw4_bf16_gemv_fast<1>", &mx, &n, &st);
+    probe_local_bf16(q4::qw4_bf16_gemv_fast<2u>, "qw4_bf16_gemv_fast<2>", &mx, &n, &st);
+    probe_local_bf16(q4::qw4_bf16_gemv_fast<4u>, "qw4_bf16_gemv_fast<4>", &mx, &n, &st);
+    probe_local_bf16(q4::qw4_bf16_gemv_fast<QW4_MAX_ROWS>, "qw4_bf16_gemv_fast<8>", &mx, &n, &st);
+    if (max_local != nullptr) {
+        *max_local = mx;
+    }
+    if (n_kernels != nullptr) {
+        *n_kernels = n;
+    }
+    return st;
+}
+
+} // namespace stator::qwen4::nvfp4::detail
