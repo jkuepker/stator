@@ -33,6 +33,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -205,6 +206,18 @@ struct Qw4HcMixParams {
     uint32_t out_stride;
     uint32_t _pad0;
     uint32_t _pad1;
+};
+
+// v0.11 qw4_hc_up_mix_nvfp4: u = rA(s_t * W_up . a) (NVFP4_G16 vec16 per-lane sequence) fused with qw4_hc_mix.
+struct Qw4HcUpMixParams {
+    uint32_t rows;
+    uint32_t d_model;
+    uint32_t hc_count;       // 1..8
+    uint32_t rank;           // K of W_up: 64 | 128 | 256 | 512 (exactly one 32-element chunk per lane)
+    uint32_t a_row_stride;   // elements between rows of a (even)
+    uint32_t n_row_stride;   // elements between rows of normed
+    uint32_t out_stride;     // elements between rows of x_in
+    float    tensor_scale;   // used when s_tensor == nullptr
 };
 
 // qw4_hc_write: X_s <- rA(X_s + rA(y * inj_s))
@@ -489,6 +502,7 @@ static_assert(sizeof(Qw4RmsNormParams) == 48, "Qw4RmsNormParams layout");
 static_assert(sizeof(Qw4GatedNormParams) == 32, "Qw4GatedNormParams layout");
 static_assert(sizeof(Qw4HcActParams) == 32, "Qw4HcActParams layout");
 static_assert(sizeof(Qw4HcMixParams) == 32, "Qw4HcMixParams layout");
+static_assert(sizeof(Qw4HcUpMixParams) == 32, "Qw4HcUpMixParams layout");
 static_assert(sizeof(Qw4HcWriteParams) == 32, "Qw4HcWriteParams layout");
 static_assert(sizeof(Qw4EmbedParams) == 32, "Qw4EmbedParams layout");
 static_assert(sizeof(Qw4RopeParams) == 48, "Qw4RopeParams layout");
@@ -875,6 +889,46 @@ struct HcReadArgs {
     bool       has_inj  = true;
 };
 
+// v0.11 fused HcRead tail for an NVFP4_G16 `up` projection (rollback: STATOR_NO_V11_HC_FUSE=1, re-read per call):
+//   x_in = qw4_hc_mix(normed, u),  u = nvfp4_gemv_exact(a, up)   WITHOUT the [rows, hc * D] `u` round trip.
+// Bitwise contract: x_in is BITWISE identical to nvfp4_gemv_exact(up) on its v0.9.0 vec16 path (vec16_enabled(), w 16 B
+// and s_block 2 B aligned) followed by Qwen4Kernels::hc_mix, for every row count. For rank in {64, 128, 256, 512}
+// nvfp4_v16_lanes(hc * D, rank) == rank / 32, i.e. every lane owns exactly ONE 32-element chunk: u_n = rA(s_t *
+// xor_tree_L(acc0 + acc1)), acc0 / acc1 = fmaf chains over chunk elements 0..15 / 16..31 (same E2M1 / E4M3 dequant),
+// then M_s = rA(sigmoid(u_s)), P_s = rA(M_s * N_s), x_in = rA((P_0 + .. + P_{hc-1}) / hc) (FP32, ascending s).
+// The caller (qwen4_graph.cpp hc_read) only selects it where the unfused `up` GEMV would take that vec16 exact path.
+struct HcUpMixNvfp4Args {
+    BufferView a;          // BF16 [rows, rank] (dense; 4-byte aligned)
+    BufferView w_up;       // U8 [hc * D, rank / 2] packed E2M1 (16-byte aligned)
+    BufferView s_block;    // U8 [hc * D, rank / 16] E4M3 block scales (2-byte aligned)
+    BufferView s_tensor;   // F32 [1] (optional; invalid => tensor_scale)
+    BufferView normed;     // BF16 [rows, hc * D]
+    BufferView x_in;       // out BF16 [rows, D] (must not alias a / normed)
+    uint32_t   rows         = 1;
+    uint32_t   d_model      = 2048;
+    uint32_t   hc_count     = 4;
+    uint32_t   rank         = 64;
+    float      tensor_scale = 1.0f;
+};
+
+inline constexpr const char* kHcUpMixDisableEnv = "STATOR_NO_V11_HC_FUSE";
+inline constexpr uint32_t    kHcUpMixRowsPerBlock = 4u;   // rows per block (grid.y = ceil(rows / 4))
+inline constexpr uint32_t    kHcUpMixThreads      = 64u;  // threads per block (64 / (rank / 32) columns per block)
+
+// Shapes qw4_hc_up_mix_nvfp4 supports: rank in {64, 128, 256, 512}, hc_count 1..8, rows >= 1 (grid.y <= 65535).
+inline constexpr bool hc_up_mix_nvfp4_shape_ok(uint32_t rows, uint32_t d_model, uint32_t hc_count,
+                                               uint32_t rank) noexcept {
+    return rows >= 1u && (rows + kHcUpMixRowsPerBlock - 1u) / kHcUpMixRowsPerBlock <= 65535u && d_model >= 1u &&
+           hc_count >= 1u && hc_count <= 8u && (rank == 64u || rank == 128u || rank == 256u || rank == 512u) &&
+           uint64_t(hc_count) * d_model <= 0xFFFFFFFFull;
+}
+
+// STATOR_NO_V11_HC_FUSE unset / "" / "0" => fused path allowed. Re-read on EVERY call (never cached).
+inline bool hc_up_mix_nvfp4_enabled() noexcept {
+    const char* v = std::getenv(kHcUpMixDisableEnv);
+    return !(v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0'));
+}
+
 struct HcWriteArgs {
     BufferView x;          // BF16 [rows, x_row_stride] in/out
     BufferView y;          // BF16 [rows, y_stride]
@@ -1221,6 +1275,7 @@ public:
     Status hc_read(CudaStream& s, const HcReadArgs& a) const;
     Status hc_lowrank_act(CudaStream& s, const HcReadArgs& a) const;
     Status hc_mix(CudaStream& s, const HcReadArgs& a) const;
+    Status hc_up_mix_nvfp4(CudaStream& s, const HcUpMixNvfp4Args& a) const; // v0.11 (see HcUpMixNvfp4Args)
     Status hc_write(CudaStream& s, const HcWriteArgs& a) const;
     Status embed_hc_init(CudaStream& s, const EmbedArgs& a) const;
     Status rope64(CudaStream& s, const RopeArgs& a) const;

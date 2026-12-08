@@ -3604,6 +3604,222 @@ void test_fp8row_parity() {
     f8::release_resources();
 }
 
+// v0.11 (1/2): qw4_rmsnorm_vec2048<kChunks = 1, 2, 4> == scalar qw4_rmsnorm, 0-bit, randomized R = 1, 2, 3, 4, 8, 16.
+// Both run through the public dispatcher: x 16-byte aligned => vec2048, x at +2 B (not 16-byte aligned) => scalar
+// qw4_rmsnorm (its L <= 4096 register path for 2048 / 4096, the generic two-pass loop for 8192).
+void test_v11_rmsnorm_vec() {
+    std::printf("\n== v0.11 qw4_rmsnorm_vec2048<1, 2, 4> == scalar qw4_rmsnorm (0-bit, R = 1..16) ==\n");
+    std::mt19937_64 rng(0x56313152534E4DULL);
+    auto rbf = [&](size_t n, float lo, float hi) {
+        std::uniform_real_distribution<float> d(lo, hi);
+        std::vector<uint16_t> v(n);
+        for (auto& x : v) x = f2bf(d(rng));
+        return v;
+    };
+    struct VCase { uint32_t n_seg, seg_len; };
+    const VCase cases[] = {{4, 2048}, {2, 4096}, {1, 8192}}; // kChunks = 1, 2, 4 (grouped hc_norm-style weights)
+    const uint32_t Rs[] = {1, 2, 3, 4, 8, 16};
+    const uint32_t w_len = 8192;
+    for (const VCase& vc : cases) {
+        const uint32_t row = vc.n_seg * vc.seg_len;
+        size_t bad = 0, sent = 0, runs = 0;
+        for (uint32_t R : Rs) {
+            auto x = rbf(size_t(R) * row, -3.0f, 3.0f);
+            for (uint32_t r = 0; r < R; ++r) { // per-row magnitude spread incl. an all-zero row
+                const float sc = (r % 4 == 1) ? 0.0f : (r % 4 == 2) ? 1e-3f : (r % 4 == 3) ? 37.0f : 1.0f;
+                for (uint32_t c = 0; c < row; ++c) {
+                    uint16_t& v = x[size_t(r) * row + c];
+                    v = f2bf(bf2f(v) * sc);
+                }
+            }
+            auto w = rbf(w_len, -0.5f, 0.5f);
+            std::vector<uint16_t> xs(x.size() + 1, 0);
+            std::copy(x.begin(), x.end(), xs.begin() + 1);
+            Buf bw = make_buf_from(w), bxv = make_buf_from(x), bxs = make_buf_from(xs);
+            Buf yv = make_buf(size_t(R) * row * 2), ys = make_buf(size_t(R) * row * 2);
+            fill_sentinel(yv);
+            fill_sentinel(ys);
+            REQUIRE_OK(run_frame([&](CudaStream& s) {
+                RmsNormArgs a{};
+                a.x = bxv.view(); a.w = bw.view(); a.y = yv.view(); a.rows = R; a.n_seg = vc.n_seg;
+                a.seg_len = vc.seg_len; a.w_len = w_len;
+                TRY_ST(K().rmsnorm(s, a)); // 16-byte aligned => qw4_rmsnorm_vec2048<seg_len / 2048>
+                a.x = bxs.from(2); a.y = ys.view();
+                return K().rmsnorm(s, a); // x at +2 B => scalar qw4_rmsnorm
+            }));
+            ++runs;
+            const size_t n = size_t(R) * row;
+            sent += count_sentinel_u16(yv.as<uint16_t>(), n) + count_sentinel_u16(ys.as<uint16_t>(), n);
+            bad += !same_bytes(yv.as<uint16_t>(), ys.as<uint16_t>(), n * 2);
+        }
+        report(bad == 0 && sent == 0,
+               "qw4_rmsnorm_vec2048<%u> (%u x %u) == scalar qw4_rmsnorm bitwise, R = {1,2,3,4,8,16}: %zu/%zu bad, "
+               "%zu sentinels",
+               vc.seg_len / 2048u, vc.n_seg, vc.seg_len, bad, runs, sent);
+    }
+}
+
+// RAII env override (STATOR_NO_V11_HC_FUSE=1) restoring the previous value (an early return never leaks the flag).
+struct HcFuseRollback {
+    std::string prev;
+    bool        had = false;
+    explicit HcFuseRollback(const char* value) {
+        if (const char* p = std::getenv(kHcUpMixDisableEnv)) {
+            prev = p;
+            had  = true;
+        }
+        setenv(kHcUpMixDisableEnv, value, 1);
+    }
+    ~HcFuseRollback() {
+        if (had) setenv(kHcUpMixDisableEnv, prev.c_str(), 1);
+        else unsetenv(kHcUpMixDisableEnv);
+    }
+    HcFuseRollback(const HcFuseRollback&) = delete;
+    HcFuseRollback& operator=(const HcFuseRollback&) = delete;
+};
+
+// v0.11 (2/2): fused qw4_hc_up_mix_nvfp4 == nvfp4_gemv_exact(up -> u) + Qwen4Kernels::hc_mix(normed, u), 0-bit over
+// every x_in element, randomized R = 1, 2, 3, 4, 8, 16, 31, with a canary row before and after x_in; -0 E2M1 nibbles,
+// signed / subnormal / zero E4M3 block scales, s_tensor and tensor_scale, column tails, hc_count 1 / 3 / 4 / 8,
+// rank 64 / 128 / 256 / 512. Plus the STATOR_NO_V11_HC_FUSE predicate and shape / argument validation.
+void test_v11_hc_up_mix() {
+    std::printf("\n== v0.11 qw4_hc_up_mix_nvfp4 == nvfp4_gemv_exact(up) + hc_mix (0-bit, canaries, R = 1..31) ==\n");
+    namespace nv = stator::qwen4::nvfp4;
+    {
+        const bool start = hc_up_mix_nvfp4_enabled();
+        bool off = true, zero_on = false;
+        {
+            HcFuseRollback rb("1");
+            off = !hc_up_mix_nvfp4_enabled();
+        }
+        {
+            HcFuseRollback rb("0");
+            zero_on = hc_up_mix_nvfp4_enabled();
+        }
+        report(off && zero_on && hc_up_mix_nvfp4_enabled() == start,
+               "STATOR_NO_V11_HC_FUSE: \"1\" disables, \"0\" enables, restored after scope (re-read per call)");
+    }
+    report(hc_up_mix_nvfp4_shape_ok(16, 2048, 4, 64) && hc_up_mix_nvfp4_shape_ok(31, 2048, 8, 512) &&
+               !hc_up_mix_nvfp4_shape_ok(0, 2048, 4, 64) && !hc_up_mix_nvfp4_shape_ok(8, 2048, 9, 64) &&
+               !hc_up_mix_nvfp4_shape_ok(8, 2048, 4, 192) && !hc_up_mix_nvfp4_shape_ok(8, 2048, 4, 1024) &&
+               nv::detail::nvfp4_v16_lanes(8192, 64) == 2u && nv::detail::nvfp4_v16_lanes(400, 128) == 4u &&
+               nv::detail::nvfp4_v16_lanes(288, 256) == 8u && nv::detail::nvfp4_v16_lanes(320, 512) == 16u,
+           "hc_up_mix_nvfp4_shape_ok gates + nvfp4_v16_lanes(n, rank) == rank / 32 (one chunk per lane)");
+    if (!nv::vec16_enabled()) {
+        skip("STATOR_NO_V09_NVFP4_VEC16 is set: the fused kernel's bitwise reference is the vec16 exact GEMV");
+        return;
+    }
+    std::mt19937_64 rng(0x5631315F4843ULL);
+    auto rbf = [&](size_t n, float lo, float hi) {
+        std::uniform_real_distribution<float> d(lo, hi);
+        std::vector<uint16_t> v(n);
+        for (auto& x : v) x = f2bf(d(rng));
+        return v;
+    };
+    auto rbytes = [&](size_t n) {
+        std::vector<uint8_t> v(n);
+        std::uniform_int_distribution<int> d(0, 255);
+        for (auto& b : v) b = uint8_t(d(rng));
+        return v;
+    };
+    auto re4m3_finite = [&](size_t n) {
+        std::vector<uint8_t> v(n);
+        std::uniform_int_distribution<int> s(0, 1), e(0, 14), m(0, 7);
+        for (auto& b : v) b = uint8_t((s(rng) << 7) | (e(rng) << 3) | m(rng));
+        return v;
+    };
+    struct UCase { uint32_t D, hc, rank; bool st; const char* tag; };
+    const UCase cases[] = {
+        {2048, 4, 64,  true,  "Qwen4 HC D=2048 hc=4 rank=64, s_tensor"},
+        {2048, 4, 64,  false, "D=2048 hc=4 rank=64, tensor_scale"},
+        {200,  4, 128, true,  "D=200 (tail group) hc=4 rank=128"},
+        {96,   3, 256, true,  "D=96 hc=3 (kHc=8 guard) rank=256"},
+        {40,   8, 512, false, "D=40 (tail) hc=8 rank=512"},
+        {64,   1, 64,  true,  "D=64 hc=1 rank=64"},
+    };
+    const uint32_t Rs[] = {1, 2, 3, 4, 8, 16, 31};
+    for (const UCase& uc : cases) {
+        const uint32_t Wn = uc.hc * uc.D, Kr = uc.rank;
+        auto w = rbytes(size_t(Wn) * (Kr / 2u));
+        for (size_t i = 0; i < std::min<size_t>(w.size(), 512); i += 4) w[i] = uint8_t((i & 4) ? 0x88u : 0x08u); // -0
+        auto sb = re4m3_finite(size_t(Wn) * (Kr / 16u));
+        if (sb.size() >= 8) { // -0, signed subnormal, subnormal, negative, max, +0, negative-min-normal scales
+            sb[0] = 0x80; sb[1] = 0x81; sb[2] = 0x01; sb[3] = 0x87;
+            sb[4] = 0xFE; sb[5] = 0x7E; sb[6] = 0x00; sb[7] = 0x88;
+        }
+        const std::vector<float> stv = {0.0625f};
+        Buf bw = make_buf_from(w), bsb = make_buf_from(sb), bst = make_buf_from(stv);
+        size_t bad = 0, canary = 0, sent = 0, runs = 0;
+        for (uint32_t R : Rs) {
+            auto av = rbf(size_t(R) * Kr, -0.5f, 3.0f); // silu(.)-like activations incl. -0 / +0
+            av[0] = 0x8000u;
+            if (av.size() > 1) av[1] = 0x0000u;
+            const auto nrm = rbf(size_t(R) * Wn, -4.0f, 4.0f);
+            Buf ba = make_buf_from(av), bn = make_buf_from(nrm), bu = make_buf(size_t(R) * Wn * 2);
+            Buf xr = make_buf(size_t(R + 2) * uc.D * 2), xf = make_buf(size_t(R + 2) * uc.D * 2);
+            fill_sentinel(bu);
+            fill_sentinel(xr);
+            fill_sentinel(xf);
+            const uint64_t   row_b = uint64_t(uc.D) * 2u;
+            const BufferView xr_v  = xr.at(row_b, uint64_t(R) * row_b);
+            const BufferView xf_v  = xf.at(row_b, uint64_t(R) * row_b);
+            REQUIRE_OK(run_frame([&](CudaStream& s) {
+                nv::Nvfp4GemvArgs g;
+                g.x = ba.view(); g.w = bw.view(); g.s_block = bsb.view();
+                if (uc.st) g.s_tensor = bst.view();
+                g.tensor_scale = 0.75f;
+                g.y = bu.view(); g.rows = R; g.n = Wn; g.k = Kr;
+                TRY_ST(nv::nvfp4_gemv_exact(s, g)); // reference: vec16 exact GEMV (u written)
+                HcReadArgs h{};
+                h.normed = bn.view(); h.u = bu.view(); h.x_in = xr_v; h.a = ba.view(); h.d = ba.view();
+                h.rows = R; h.d_model = uc.D; h.hc_count = uc.hc; h.rank = Kr; h.has_inj = false;
+                TRY_ST(K().hc_mix(s, h));
+                HcUpMixNvfp4Args f{};
+                f.a = ba.view(); f.w_up = bw.view(); f.s_block = bsb.view();
+                if (uc.st) f.s_tensor = bst.view();
+                f.tensor_scale = 0.75f;
+                f.normed = bn.view(); f.x_in = xf_v;
+                f.rows = R; f.d_model = uc.D; f.hc_count = uc.hc; f.rank = Kr;
+                return K().hc_up_mix_nvfp4(s, f);
+            }));
+            ++runs;
+            const uint16_t* pr   = xr.as<uint16_t>();
+            const uint16_t* pf   = xf.as<uint16_t>();
+            const size_t    body = size_t(R) * uc.D;
+            canary += (size_t(uc.D) - count_sentinel_u16(pf, uc.D)) +
+                      (size_t(uc.D) - count_sentinel_u16(pf + size_t(R + 1) * uc.D, uc.D)) +
+                      (size_t(uc.D) - count_sentinel_u16(pr, uc.D)) +
+                      (size_t(uc.D) - count_sentinel_u16(pr + size_t(R + 1) * uc.D, uc.D));
+            sent += count_sentinel_u16(pr + uc.D, body) + count_sentinel_u16(pf + uc.D, body);
+            if (!same_bytes(pr + uc.D, pf + uc.D, body * 2)) {
+                ++bad;
+                const BitCmp bc = cmp_bf16(pf + uc.D, pr + uc.D, body);
+                std::printf("    [mismatch] %s R=%u: %zu/%zu elements, max %d BF16 ULP\n", uc.tag, R, bc.mism, body,
+                            bc.max_ulp);
+            }
+        }
+        report(bad == 0 && canary == 0 && sent == 0,
+               "%s: fused == gemv + hc_mix bitwise, R = {1,2,3,4,8,16,31}: %zu/%zu bad, %zu canary hits, "
+               "%zu sentinels",
+               uc.tag, bad, runs, canary, sent);
+    }
+    // Argument validation: unsupported rank / misaligned w_up => InvalidArgument before any launch.
+    {
+        std::vector<uint8_t> wz(size_t(4) * 64 * 96 + 16, 0), sz(size_t(4) * 64 * 12 + 16, 0);
+        std::vector<uint16_t> az(size_t(2) * 192, 0), nz(size_t(2) * 4 * 64, 0);
+        Buf bw = make_buf_from(wz), bsb = make_buf_from(sz), ba = make_buf_from(az), bn = make_buf_from(nz);
+        Buf bx = make_buf(size_t(2) * 64 * 2);
+        HcUpMixNvfp4Args f{};
+        f.a = ba.view(); f.w_up = bw.view(); f.s_block = bsb.view(); f.normed = bn.view(); f.x_in = bx.view();
+        f.rows = 2; f.d_model = 64; f.hc_count = 4; f.rank = 192;
+        const Status s_rank = run_frame([&](CudaStream& s) { return K().hc_up_mix_nvfp4(s, f); });
+        f.rank = 64; f.w_up = bw.from(8);
+        const Status s_align = run_frame([&](CudaStream& s) { return K().hc_up_mix_nvfp4(s, f); });
+        report(s_rank.code == ErrorCode::InvalidArgument && s_align.code == ErrorCode::InvalidArgument,
+               "hc_up_mix_nvfp4 rejects rank 192 / 8-byte-aligned w_up with InvalidArgument");
+    }
+}
+
 // RAII env override (STATOR_NO_V07_FP8_OUTERVEC=1) so an early REQUIRE_OK return never leaks the rollback flag.
 struct OuterVecRollback {
     OuterVecRollback() { setenv(stator::qwen4::fp8row::kOuterVecDisableEnv, "1", 1); }
@@ -4095,6 +4311,8 @@ const TestEntry kTests[] = {
     {"r1_parity", "test_r1_parity", nullptr, test_r1_parity, 3},
     {"fp8row_parity", "test_fp8row_parity", nullptr, test_fp8row_parity, 34},
     {"fp8row_v07", "test_fp8row_v07_outervec_and_r24", nullptr, test_fp8row_v07_outervec_and_r24, 73},
+    {"rmsnorm_vec_v11", "test_v11_rmsnorm_vec", nullptr, test_v11_rmsnorm_vec, 3},
+    {"hc_up_mix_v11", "test_v11_hc_up_mix", nullptr, test_v11_hc_up_mix, 9},
 };
 constexpr size_t kNumTests = sizeof(kTests) / sizeof(kTests[0]);
 
