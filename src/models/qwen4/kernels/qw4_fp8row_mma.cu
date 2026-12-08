@@ -114,6 +114,22 @@ __device__ __forceinline__ uint32_t qw4f_quant4(const float* v, float inv) {
     return o;
 }
 
+__device__ __forceinline__ uint32_t qw4f_quant4_ptx(const float* v, float inv) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const float f0 = v[0] * inv;
+    const float f1 = v[1] * inv;
+    const float f2 = v[2] * inv;
+    const float f3 = v[3] * inv;
+    uint16_t    lo = 0u;
+    uint16_t    hi = 0u;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(lo) : "f"(f0), "f"(f1));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(hi) : "f"(f2), "f"(f3));
+    return uint32_t(lo) | (uint32_t(hi) << 16);
+#else
+    return qw4f_quant4(v, inv);
+#endif
+}
+
 __global__ void qw4_bf16_to_fp8_row(const uint16_t* x, uint8_t* x_fp8, float* x_scale, uint32_t k,
                                     uint32_t x_stride) {
     __shared__ uint4 sx[kQuantSmemVec];
@@ -225,8 +241,143 @@ __global__ void qw4_bf16_to_fp8_row(const uint16_t* x, uint8_t* x_fp8, float* x_
     }
 }
 
+// Register-cached activation quantizer (0 B data SMEM, only 32 B reduction SMEM) for 16B-aligned rows with
+// k % 8 == 0 and k <= 8192. Each of the 256 threads caches at most 4 uint4s in registers via __ldcs, reduces amax,
+// and writes E4M3 via hardware cvt.rn.satfinite.e4m3x2.f32 + __stcs.
+__launch_bounds__(256)
+__global__ void qw4_bf16_to_fp8_row_reg(const uint16_t* x, uint8_t* x_fp8, float* x_scale, uint32_t k,
+                                        uint32_t x_stride) {
+    __shared__ float red[8];
+    const uint32_t   r    = blockIdx.x;
+    const uint32_t   tid  = threadIdx.x;
+    const uint32_t   sg   = tid >> 5;
+    const uint32_t   lane = tid & 31u;
+    const uint16_t*  xr   = x + uint64_t(r) * uint64_t(x_stride);
+    uint8_t*         dst  = x_fp8 + uint64_t(r) * uint64_t(k);
+
+    const uint4*   x4        = reinterpret_cast<const uint4*>(xr);
+    const uint32_t kv8       = k >> 3;
+    const uint32_t d_al      = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dst) & 15u);
+    const bool     vec16_out = ((k & 15u) == 0u) && (d_al == 0u);
+
+    uint4 regs[4] = {};
+    float amax    = 0.0f;
+    if (vec16_out) {
+        const uint32_t kv16 = k >> 4;
+#pragma unroll
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            const uint32_t c16 = tid + 256u * i;
+            if (c16 < kv16) {
+                const uint4 v0      = __ldcs(&x4[2u * c16]);
+                const uint4 v1      = __ldcs(&x4[2u * c16 + 1u]);
+                regs[2u * i]        = v0;
+                regs[2u * i + 1u]   = v1;
+                float xf[8];
+                q4::qw4_unpack8(v0, xf);
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    amax = fmaxf(amax, fabsf(xf[j]));
+                }
+                q4::qw4_unpack8(v1, xf);
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    amax = fmaxf(amax, fabsf(xf[j]));
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t c = tid + 256u * i;
+            if (c < kv8) {
+                const uint4 v = __ldcs(&x4[c]);
+                regs[i]       = v;
+                float xf[8];
+                q4::qw4_unpack8(v, xf);
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    amax = fmaxf(amax, fabsf(xf[j]));
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(q4::kQw4FullMask, amax, off));
+    }
+    if (lane == 0u) {
+        red[sg] = amax;
+    }
+    __syncthreads();
+
+    float bmax = red[0];
+#pragma unroll
+    for (uint32_t i = 1u; i < 8u; ++i) {
+        bmax = fmaxf(bmax, red[i]);
+    }
+    const float scale = fmaxf(bmax / 448.0f, 1.0e-30f);
+    if (tid == 0u) {
+        x_scale[r] = scale;
+    }
+
+    const float inv = __frcp_rn(scale);
+    if (vec16_out) {
+        uint4*         d4   = reinterpret_cast<uint4*>(dst);
+        const uint32_t kv16 = k >> 4;
+#pragma unroll
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            const uint32_t c16 = tid + 256u * i;
+            if (c16 < kv16) {
+                float a[8];
+                float b[8];
+                q4::qw4_unpack8(regs[2u * i], a);
+                q4::qw4_unpack8(regs[2u * i + 1u], b);
+                __stcs(&d4[c16], make_uint4(qw4f_quant4_ptx(a, inv), qw4f_quant4_ptx(a + 4, inv),
+                                            qw4f_quant4_ptx(b, inv), qw4f_quant4_ptx(b + 4, inv)));
+            }
+        }
+    } else if ((d_al & 7u) == 0u) {
+        uint2* d2 = reinterpret_cast<uint2*>(dst);
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t c = tid + 256u * i;
+            if (c < kv8) {
+                float a[8];
+                q4::qw4_unpack8(regs[i], a);
+                __stcs(&d2[c], make_uint2(qw4f_quant4_ptx(a, inv), qw4f_quant4_ptx(a + 4, inv)));
+            }
+        }
+    } else {
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t c = tid + 256u * i;
+            if (c < kv8) {
+                float a[8];
+                q4::qw4_unpack8(regs[i], a);
+                const uint32_t q0  = qw4f_quant4_ptx(a, inv);
+                const uint32_t q1  = qw4f_quant4_ptx(a + 4, inv);
+                dst[8u * c + 0u]   = static_cast<uint8_t>(q0 & 0xFFu);
+                dst[8u * c + 1u]   = static_cast<uint8_t>((q0 >> 8) & 0xFFu);
+                dst[8u * c + 2u]   = static_cast<uint8_t>((q0 >> 16) & 0xFFu);
+                dst[8u * c + 3u]   = static_cast<uint8_t>((q0 >> 24) & 0xFFu);
+                dst[8u * c + 4u]   = static_cast<uint8_t>(q1 & 0xFFu);
+                dst[8u * c + 5u]   = static_cast<uint8_t>((q1 >> 8) & 0xFFu);
+                dst[8u * c + 6u]   = static_cast<uint8_t>((q1 >> 16) & 0xFFu);
+                dst[8u * c + 7u]   = static_cast<uint8_t>((q1 >> 24) & 0xFFu);
+            }
+        }
+    }
+}
+
 Status launch_quant(cudaStream_t st, const uint16_t* x, uint8_t* x_fp8, float* x_scale, uint32_t rows, uint32_t k,
                     uint32_t x_stride) {
+    const bool reg_en   = !env_value_disables(std::getenv("STATOR_NO_V13_FP8_QUANT_REG"));
+    const bool row_al16 = ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) && (rows == 1u || (x_stride & 7u) == 0u);
+    if (reg_en && row_al16 && (k & 7u) == 0u && k <= 8192u) {
+        qw4_bf16_to_fp8_row_reg<<<dim3(rows), dim3(256), 0, st>>>(x, x_fp8, x_scale, k, x_stride);
+        return last_launch("qw4_bf16_to_fp8_row_reg");
+    }
     qw4_bf16_to_fp8_row<<<dim3(rows), dim3(256), 0, st>>>(x, x_fp8, x_scale, k, x_stride);
     return last_launch("qw4_bf16_to_fp8_row");
 }
@@ -291,6 +442,55 @@ __global__ void qw4_fp8row_epilogue(const float* raw_f32, const float* x_scale, 
                 const uint64_t xi  = uint64_t(r) * uint64_t(p.hc_row_stride) + uint64_t(s) * uint64_t(p.n) + c;
                 const float    inj = q4::qw4_bf2f(__ldg(&hc_inj[uint64_t(r) * uint64_t(p.inj_stride) + s]));
                 hc_x[xi] = qw4f_hc_write_elem(hc_x[xi], yv, inj);
+            }
+        }
+    }
+}
+
+// 128 threads/block x 4 cols/thread = 512 cols/CTA: high SM occupancy across N=2048..8192 while streaming
+// 16B raw_f32 reads (__ldcs) and 16B/8B y writes (__stcs) with non-.ftz rounding (0-bit == qw4_fp8row_epilogue).
+__launch_bounds__(128)
+__global__ void qw4_fp8row_epilogue_vec4(const float* raw_f32, const float* x_scale, const float* row_scale, void* y,
+                                         uint16_t* hc_x, const uint16_t* hc_inj, Qw4Fp8EpilogueParams p) {
+    const uint32_t c0 = (blockIdx.x * 128u + threadIdx.x) * 4u;
+    const uint32_t r  = blockIdx.y;
+    if (c0 >= p.n || r >= p.rows) {
+        return;
+    }
+    const float  xs  = __ldg(&x_scale[r]);
+    const float4 ws  = __ldg(reinterpret_cast<const float4*>(row_scale + c0));
+    const float4 raw = __ldcs(reinterpret_cast<const float4*>(raw_f32 + uint64_t(r) * uint64_t(p.n) + c0));
+    const float  v0  = qw4f_mul_rn(raw.x, qw4f_mul_rn(xs, ws.x));
+    const float  v1  = qw4f_mul_rn(raw.y, qw4f_mul_rn(xs, ws.y));
+    const float  v2  = qw4f_mul_rn(raw.z, qw4f_mul_rn(xs, ws.z));
+    const float  v3  = qw4f_mul_rn(raw.w, qw4f_mul_rn(xs, ws.w));
+    if (p.out_f32 != 0u) {
+        __stcs(reinterpret_cast<float4*>(reinterpret_cast<float*>(y) + uint64_t(r) * uint64_t(p.y_stride) + c0),
+               make_float4(v0, v1, v2, v3));
+    } else {
+        const uint16_t b0 = q4::qw4_f2bf(v0);
+        const uint16_t b1 = q4::qw4_f2bf(v1);
+        const uint16_t b2 = q4::qw4_f2bf(v2);
+        const uint16_t b3 = q4::qw4_f2bf(v3);
+        const uint2    y2 = make_uint2(uint32_t(b0) | (uint32_t(b1) << 16), uint32_t(b2) | (uint32_t(b3) << 16));
+        __stcs(reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(y) + uint64_t(r) * uint64_t(p.y_stride) + c0),
+               y2);
+        if (p.hc_fuse != 0u) {
+            const float yv0 = q4::qw4_bf2f(b0);
+            const float yv1 = q4::qw4_bf2f(b1);
+            const float yv2 = q4::qw4_bf2f(b2);
+            const float yv3 = q4::qw4_bf2f(b3);
+#pragma unroll 1
+            for (uint32_t s = 0u; s < p.hc_count; ++s) {
+                const float    inj = q4::qw4_bf2f(__ldg(&hc_inj[uint64_t(r) * uint64_t(p.inj_stride) + s]));
+                uint2*         hp  = reinterpret_cast<uint2*>(hc_x + uint64_t(r) * uint64_t(p.hc_row_stride) +
+                                                       uint64_t(s) * uint64_t(p.n) + c0);
+                const uint2    hq  = *hp;
+                const uint32_t h0  = qw4f_hc_write_elem(static_cast<uint16_t>(hq.x & 0xFFFFu), yv0, inj);
+                const uint32_t h1  = qw4f_hc_write_elem(static_cast<uint16_t>(hq.x >> 16), yv1, inj);
+                const uint32_t h2  = qw4f_hc_write_elem(static_cast<uint16_t>(hq.y & 0xFFFFu), yv2, inj);
+                const uint32_t h3  = qw4f_hc_write_elem(static_cast<uint16_t>(hq.y >> 16), yv3, inj);
+                *hp                = make_uint2(h0 | (h1 << 16), h2 | (h3 << 16));
             }
         }
     }
@@ -767,6 +967,19 @@ Status autotune_lt_cands(cudaStream_t st, const LtDescs& d, LtPrepared* prep, co
 Status launch_fp8row_epilogue(cudaStream_t st, const float* raw_f32, const float* x_scale, const float* row_scale,
                               void* y, uint16_t* hc_x, const uint16_t* hc_inj, const Qw4Fp8EpilogueParams& ep,
                               const char* label) {
+    const bool      vec4_en = !env_value_disables(std::getenv("STATOR_NO_V13_FP8_EPI_VEC4"));
+    const uintptr_t y_req   = (ep.out_f32 != 0u) ? 15u : 7u;
+    const bool      hc_ok   = (ep.hc_fuse == 0u) ||
+                              (((ep.hc_row_stride & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(hc_x) & 7u) == 0u));
+    const bool      vec4_ok = vec4_en && (ep.n & 3u) == 0u && (ep.y_stride & 3u) == 0u &&
+                              ((reinterpret_cast<uintptr_t>(raw_f32) & 15u) == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(row_scale) & 15u) == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(y) & y_req) == 0u) && hc_ok;
+    if (vec4_ok) {
+        qw4_fp8row_epilogue_vec4<<<dim3(q4::qw4_ceil_div(ep.n, 512u), ep.rows), dim3(128), 0, st>>>(
+            raw_f32, x_scale, row_scale, y, hc_x, hc_inj, ep);
+        return last_launch(label);
+    }
     qw4_fp8row_epilogue<<<dim3(q4::qw4_ceil_div(ep.n, 256u), ep.rows), dim3(256), 0, st>>>(
         raw_f32, x_scale, row_scale, y, hc_x, hc_inj, ep);
     return last_launch(label);
@@ -1177,6 +1390,39 @@ void release_resources() noexcept {
     S.handles.clear();
     S.algos.clear();
     (void)cudaGetLastError();
+}
+
+template <typename F> void probe_local_fp8row(F* fn, const char* name, uint32_t* mx, uint32_t* n, Status* st) {
+    if (!st->ok()) {
+        return;
+    }
+    cudaFuncAttributes fa{};
+    const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        *st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        return;
+    }
+    const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+    *mx               = lb > *mx ? lb : *mx;
+    ++*n;
+}
+
+Status fp8row_v13_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels) {
+    uint32_t mx = 0u, n = 0u;
+    Status   st = Status::Ok();
+    probe_local_fp8row(qw4_bf16_to_fp8_row, "qw4_bf16_to_fp8_row", &mx, &n, &st);
+    probe_local_fp8row(qw4_bf16_to_fp8_row_reg, "qw4_bf16_to_fp8_row_reg", &mx, &n, &st);
+    probe_local_fp8row(qw4_fp8row_epilogue, "qw4_fp8row_epilogue", &mx, &n, &st);
+    probe_local_fp8row(qw4_fp8row_epilogue_vec4, "qw4_fp8row_epilogue_vec4", &mx, &n, &st);
+    probe_local_fp8row(qw4_fp8row_hc_write_bf16, "qw4_fp8row_hc_write_bf16", &mx, &n, &st);
+    if (max_local != nullptr) {
+        *max_local = mx;
+    }
+    if (n_kernels != nullptr) {
+        *n_kernels = n;
+    }
+    return st;
 }
 
 #undef QW4FM_REQUIRE

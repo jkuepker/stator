@@ -22,6 +22,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace stator::qwen4::detail {
@@ -604,6 +606,133 @@ __global__ void qw4_batch_gdn_recurrent_f4(const uint16_t* qkv, const float* bet
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// qw4_batch_gdn_recurrent_f4_occ (v0.13.0). Grid (1, Hv, batch_bucket) x 512 (16 warps = 2 V-halves x 8 K-warps,
+// kK = 16, 2 V-cols float2 per thread => 32 FP32 state regs/thread instead of f4's 64, REG <= 64, 2 CTAs/SM =
+// 1024 resident threads/SM, ~5.02 KiB SMEM, LOCAL: 0, STACK: 0). Preserves exact qw4_gdn_recurrent<8> & f4
+// kK=16 fmaf + 8-way __fadd_rn binary tree order => 0-bit identical output and state.
+// ---------------------------------------------------------------------------------------------------------------
+__launch_bounds__(512, 2)
+__global__ void qw4_batch_gdn_recurrent_f4_occ(const uint16_t* qkv, const float* beta, const float* g, uint16_t* out,
+                                               const Qw4BatchCtrl* ctrl, Qw4GdnParams p, uint32_t beta_stride,
+                                               uint32_t g_stride, uint32_t out_stride, uint32_t layer) {
+    static_assert(QW4_GDN_DK == 128u && QW4_GDN_DV == 128u, "qw4_batch_gdn_recurrent_f4_occ assumes DK == DV == 128");
+    constexpr uint32_t kK = QW4_GDN_DK / 8u; // 16
+    __shared__ float tg_k[QW4_GDN_DK];
+    __shared__ float tg_q[QW4_GDN_DK];
+    __shared__ float tg_red[4];
+    __shared__ float tg_part[2][8][64];
+
+    const uint32_t b = blockIdx.z;
+    if (b >= ctrl->active_count) {
+        return; // block-uniform, before any barrier
+    }
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t sgi   = tid >> 5;   // 0..15
+    const uint32_t lane  = tid & 31u;  // 0..31
+    const uint32_t slice = sgi >> 3;   // 0 (V 0..63) | 1 (V 64..127)
+    const uint32_t kgrp  = sgi & 7u;   // 0..7 K-group (identical to qw4_gdn_recurrent<8>)
+    const uint32_t j     = blockIdx.y;
+    const uint32_t grp   = qw4_maxu(p.hv / p.hk, 1u);
+    const uint32_t hk    = j / grp;
+    const uint32_t v0    = slice * 64u + lane * 2u;
+    const uint32_t kb    = kgrp * kK;
+    float*         state = ctrl->gdn_state[b] + uint64_t(layer) * uint64_t(p.hv) * QW4_GDN_DK * QW4_GDN_DV;
+    const uint64_t sbase = uint64_t(j) * QW4_GDN_DK * QW4_GDN_DV;
+    const bool     s_al8 = (reinterpret_cast<uintptr_t>(state) & 7u) == 0u;
+
+    float S0[kK];
+    float S1[kK];
+    if (s_al8) {
+#pragma unroll
+        for (uint32_t i = 0u; i < kK; ++i) {
+            const float2 sv =
+                __ldcs(reinterpret_cast<const float2*>(state + sbase + uint64_t(kb + i) * QW4_GDN_DV + v0));
+            S0[i] = sv.x;
+            S1[i] = sv.y;
+        }
+    } else {
+#pragma unroll
+        for (uint32_t i = 0u; i < kK; ++i) {
+            const uint64_t off = sbase + uint64_t(kb + i) * QW4_GDN_DV + v0;
+            S0[i] = __ldcs(&state[off]);
+            S1[i] = __ldcs(&state[off + 1u]);
+        }
+    }
+
+    const uint16_t* row   = qkv + uint64_t(b) * p.qkv_stride;
+    const uint16_t  kbits = (tid < QW4_GDN_DK) ? row[p.hk * QW4_GDN_DK + hk * QW4_GDN_DK + tid] : 0u;
+    const uint16_t  qbits = (tid < QW4_GDN_DK) ? row[hk * QW4_GDN_DK + tid] : 0u;
+    const uint16_t* vptr  = row + 2u * p.hk * QW4_GDN_DK + j * QW4_GDN_DV + v0;
+    uint16_t        vbits0;
+    uint16_t        vbits1;
+    if ((reinterpret_cast<uintptr_t>(vptr) & 3u) == 0u) {
+        const uint32_t vp = *reinterpret_cast<const uint32_t*>(vptr);
+        vbits0 = uint16_t(vp & 0xFFFFu);
+        vbits1 = uint16_t(vp >> 16);
+    } else {
+        vbits0 = vptr[0];
+        vbits1 = vptr[1];
+    }
+    qw4b_gdn_load_k<8u>(qw4_bf2f(kbits), tg_k, tg_red, tid, sgi, lane);
+    qw4b_gdn_load_q<8u>(qw4_bf2f(qbits), tg_q, tg_red, tid, sgi, lane);
+    __syncthreads();
+
+    const float bt    = beta[uint64_t(b) * beta_stride + j];
+    const float gt    = g[uint64_t(b) * g_stride + j];
+    const float decay = expf(gt);
+    qw4b_gdn_update2<8u>(S0, S1, tg_k, kb, qw4_bf2f(vbits0), qw4_bf2f(vbits1), bt, decay, tg_part[slice], kgrp, lane);
+
+    if (p.write_out != 0u) { // block-uniform
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0u; i < kK; ++i) {
+            const float qh = tg_q[kb + i];
+            acc0 = fmaf(S0[i], qh, acc0);
+            acc1 = fmaf(S1[i], qh, acc1);
+        }
+        tg_part[slice][kgrp][lane]       = acc0;
+        tg_part[slice][kgrp][32u + lane] = acc1;
+        __syncthreads();
+        if (kgrp == 0u) {
+            const float p01_0 = __fadd_rn(tg_part[slice][0][lane], tg_part[slice][1][lane]);
+            const float p23_0 = __fadd_rn(tg_part[slice][2][lane], tg_part[slice][3][lane]);
+            const float p45_0 = __fadd_rn(tg_part[slice][4][lane], tg_part[slice][5][lane]);
+            const float p67_0 = __fadd_rn(tg_part[slice][6][lane], tg_part[slice][7][lane]);
+            const float o0    = __fadd_rn(__fadd_rn(p01_0, p23_0), __fadd_rn(p45_0, p67_0));
+            const float p01_1 = __fadd_rn(tg_part[slice][0][32u + lane], tg_part[slice][1][32u + lane]);
+            const float p23_1 = __fadd_rn(tg_part[slice][2][32u + lane], tg_part[slice][3][32u + lane]);
+            const float p45_1 = __fadd_rn(tg_part[slice][4][32u + lane], tg_part[slice][5][32u + lane]);
+            const float p67_1 = __fadd_rn(tg_part[slice][6][32u + lane], tg_part[slice][7][32u + lane]);
+            const float o1    = __fadd_rn(__fadd_rn(p01_1, p23_1), __fadd_rn(p45_1, p67_1));
+            const uint16_t b0  = qw4_f2bf(o0);
+            const uint16_t b1  = qw4_f2bf(o1);
+            uint16_t*      dst = out + uint64_t(b) * out_stride + uint64_t(j) * QW4_GDN_DV + v0;
+            if ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0u) {
+                *reinterpret_cast<uint32_t*>(dst) = uint32_t(b0) | (uint32_t(b1) << 16);
+            } else {
+                dst[0] = b0;
+                dst[1] = b1;
+            }
+        }
+    }
+    if (s_al8) {
+#pragma unroll
+        for (uint32_t i = 0u; i < kK; ++i) {
+            __stcs(reinterpret_cast<float2*>(state + sbase + uint64_t(kb + i) * QW4_GDN_DV + v0),
+                   make_float2(S0[i], S1[i]));
+        }
+    } else {
+#pragma unroll
+        for (uint32_t i = 0u; i < kK; ++i) {
+            const uint64_t off = sbase + uint64_t(kb + i) * QW4_GDN_DV + v0;
+            __stcs(&state[off], S0[i]);
+            __stcs(&state[off + 1u], S1[i]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // qw4_batch_rope64. Grid (heads, batch_bucket) x 64. Text-only positions: T == H == W == pos[b].
 // ---------------------------------------------------------------------------------------------------------------
 __global__ void qw4_batch_rope64(const uint16_t* x, const float* inv_freq, uint16_t* y, const Qw4BatchCtrl* ctrl, Qw4RopeParams p) {
@@ -1078,6 +1207,37 @@ Status finish(const char* name) {
 
 cudaStream_t raw_of(CudaStream& s) { return static_cast<cudaStream_t>(s.raw_stream()); }
 
+bool env_value_disables(const char* v) noexcept {
+    if (v == nullptr) {
+        return false;
+    }
+    static constexpr const char* kDisable[] = {"1", "true", "TRUE", "True", "yes", "YES", "Yes", "on", "ON", "On"};
+    for (const char* s : kDisable) {
+        if (std::strcmp(v, s) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename F>
+void probe_local_bytes(F* fn, uint32_t* mx, uint32_t* cnt, Status* first_err) {
+    cudaFuncAttributes fa{};
+    const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
+    if (e != cudaSuccess) {
+        if (first_err->ok()) {
+            *first_err = cuda_fail(e, "cudaFuncGetAttributes");
+        }
+        (void)cudaGetLastError();
+        return;
+    }
+    const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+    if (lb > *mx) {
+        *mx = lb;
+    }
+    ++(*cnt);
+}
+
 } // namespace
 
 Status qw4_batch_ple_conv(CudaStream& s, const Qw4BatchCtrl* ctrl, const BatchPleConvArgs& a) {
@@ -1132,6 +1292,10 @@ Status qw4_batch_gdn_recurrent(CudaStream& s, const Qw4BatchCtrl* ctrl, const Ba
         detail::qw4_batch_gdn_recurrent<4u><<<dim3(2u, a.hv, B), dim3(128), 0, raw_of(s)>>>(
             a.qkv.dev_ptr<const uint16_t>(), a.beta.dev_ptr<const float>(), a.g.dev_ptr<const float>(),
             a.write_out ? a.out.dev_ptr<uint16_t>() : nullptr, ctrl, p, bs, gs, os, a.gdn_layer_idx);
+    } else if (!env_value_disables(std::getenv("STATOR_NO_V13_BATCH_GDN_OCC"))) {
+        detail::qw4_batch_gdn_recurrent_f4_occ<<<dim3(1u, a.hv, B), dim3(512), 0, raw_of(s)>>>(
+            a.qkv.dev_ptr<const uint16_t>(), a.beta.dev_ptr<const float>(), a.g.dev_ptr<const float>(),
+            a.write_out ? a.out.dev_ptr<uint16_t>() : nullptr, ctrl, p, bs, gs, os, a.gdn_layer_idx);
     } else if (B >= 4u && !qw4_batch_env_flag_set("STATOR_NO_V12_BATCH_GDN_F4")) {
         detail::qw4_batch_gdn_recurrent_f4<<<dim3(1u, a.hv, B), dim3(256), 0, raw_of(s)>>>(
             a.qkv.dev_ptr<const uint16_t>(), a.beta.dev_ptr<const float>(), a.g.dev_ptr<const float>(),
@@ -1142,6 +1306,23 @@ Status qw4_batch_gdn_recurrent(CudaStream& s, const Qw4BatchCtrl* ctrl, const Ba
             a.write_out ? a.out.dev_ptr<uint16_t>() : nullptr, ctrl, p, bs, gs, os, a.gdn_layer_idx);
     }
     return finish("qw4_batch_gdn_recurrent");
+}
+
+// Test-only probe (v0.13.0 `LOCAL: 0` runtime check for batch GDN kernels).
+Status qw4_batch_gdn_v13_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels) {
+    if (max_local == nullptr || n_kernels == nullptr) {
+        return bad("qw4_batch_gdn_v13_local_bytes_for_test: null output");
+    }
+    uint32_t mx  = 0u;
+    uint32_t cnt = 0u;
+    Status   err = Status::Ok();
+    probe_local_bytes(detail::qw4_batch_gdn_recurrent_f4_occ, &mx, &cnt, &err);
+    probe_local_bytes(detail::qw4_batch_gdn_recurrent_f4, &mx, &cnt, &err);
+    probe_local_bytes(detail::qw4_batch_gdn_recurrent<8u>, &mx, &cnt, &err);
+    probe_local_bytes(detail::qw4_batch_gdn_recurrent<4u>, &mx, &cnt, &err);
+    *max_local = mx;
+    *n_kernels = cnt;
+    return err;
 }
 
 Status qw4_batch_rope64(CudaStream& s, const Qw4BatchCtrl* ctrl, const BatchRopeArgs& a) {

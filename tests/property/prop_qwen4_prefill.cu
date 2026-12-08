@@ -62,6 +62,14 @@ using namespace stator::qwen4;
 namespace pf  = stator::qwen4::prefill;
 namespace f8r = stator::qwen4::fp8row;
 
+namespace stator::qwen4::fp8row {
+Status fp8row_v13_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
+}
+
+namespace stator::qwen4::prefill::detail {
+Status qsa_prefill_v13_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
+}
+
 namespace {
 
 constexpr uint64_t kDefaultSeed = 0x5EED0F57A70B2026ULL;
@@ -1468,6 +1476,9 @@ void prop_qsa_sparse_tc(uint32_t extra_trials) {
 // =================================================================================================================
 constexpr const char* kMoeCombineVecDisableEnv = "STATOR_NO_V12_MOE_COMBINE_VEC";
 constexpr const char* kNormHcVecDisableEnv     = "STATOR_NO_V12_NORM_HC_VEC";
+constexpr const char* kFp8QuantRegDisableEnv   = "STATOR_NO_V13_FP8_QUANT_REG";
+constexpr const char* kFp8EpiVec4DisableEnv    = "STATOR_NO_V13_FP8_EPI_VEC4";
+constexpr const char* kQsaAsyncDisableEnv      = "STATOR_NO_V13_QSA_ASYNC";
 
 void prop_v12_mem_vec() {
     // 1. qw4_moe_combine_vec8 vs STATOR_NO_V12_MOE_COMBINE_VEC=1 (0-bit identical across rows, hf_bitwise, hc_fuse).
@@ -1699,6 +1710,332 @@ void prop_v12_mem_vec() {
     }
 }
 
+// =================================================================================================================
+// P12: v0.13.0 FP8 quant reg cache, FP8 epilogue vec4, QSA cp.async prefill, and LOCAL: 0
+// =================================================================================================================
+void prop_v13_fp8_qsa() {
+    // 1. P12a: qw4_bf16_to_fp8_row_reg vs STATOR_NO_V13_FP8_QUANT_REG=1 (0-bit identical).
+    {
+        section("P12a qw4_bf16_to_fp8_row_reg == STATOR_NO_V13_FP8_QUANT_REG=1 (0-bit)");
+        {
+            const uint32_t rows = 17u, k = 2048u;
+            const Buf      xb = upload(rand_bf16(size_t(rows) * k, -3.0f, 3.0f));
+            Buf f1 = make_buf(size_t(rows) * k), f2 = make_buf(size_t(rows) * k);
+            Buf r1 = make_buf(size_t(rows) * k), r2 = make_buf(size_t(rows) * k);
+            Buf s1 = make_buf(size_t(rows) * 4u), s2 = make_buf(size_t(rows) * 4u);
+            Buf sr1 = make_buf(size_t(rows) * 4u), sr2 = make_buf(size_t(rows) * 4u);
+            unsetenv(kFp8QuantRegDisableEnv);
+            const Status e1 = run_frame([&](CudaStream& s) {
+                return f8r::quantize_bf16_to_fp8_row(s, xb.view(), f1.view(), s1.view(), rows, k);
+            });
+            setenv(kFp8QuantRegDisableEnv, "1", 1);
+            const Status er1 = run_frame([&](CudaStream& s) {
+                return f8r::quantize_bf16_to_fp8_row(s, xb.view(), r1.view(), sr1.view(), rows, k);
+            });
+            setenv(kFp8QuantRegDisableEnv, "0", 1);
+            const Status e2 = run_frame([&](CudaStream& s) {
+                return f8r::quantize_bf16_to_fp8_row(s, xb.view(), f2.view(), s2.view(), rows, k);
+            });
+            setenv(kFp8QuantRegDisableEnv, "true", 1);
+            const Status er2 = run_frame([&](CudaStream& s) {
+                return f8r::quantize_bf16_to_fp8_row(s, xb.view(), r2.view(), sr2.view(), rows, k);
+            });
+            unsetenv(kFp8QuantRegDisableEnv);
+            check(e1.ok() && e2.ok() && er1.ok() && er2.ok() && same(f1, f2, size_t(rows) * k) &&
+                      same(r1, r2, size_t(rows) * k) && same(f1, r1, size_t(rows) * k) &&
+                      same(s1, sr1, size_t(rows) * 4u) && guards_ok(f1) && guards_ok(r1),
+                  "P12a env live re-read: STATOR_NO_V13_FP8_QUANT_REG toggle deterministic & 0-bit identical");
+        }
+
+        static const uint32_t kCols[] = {64u, 72u, 128u, 256u, 512u, 1024u, 2048u, 3072u, 4096u, 6144u, 8192u, 10240u};
+        for (uint32_t t = 0u; t < 16u; ++t) {
+            const uint32_t k        = (t < 12u) ? kCols[t] : g_rng.range(8u, 1024u) * 8u;
+            const uint32_t rows     = (t == 0u) ? 1u : rand_rows(1u, 64u);
+            const uint32_t x_off    = (t == 13u) ? 2u : 0u;
+            const uint32_t x_pad    = (t == 14u) ? 4u : ((t & 1u) != 0u ? 8u : 0u);
+            const uint32_t x_stride = k + x_pad;
+            const uint32_t dst_off  = (t == 15u) ? 1u : ((t == 1u) ? 8u : 0u);
+
+            std::vector<uint16_t> xh = rand_bf16(size_t(rows) * x_stride + x_off / 2u, -4.0f, 4.0f);
+            for (uint32_t r = 0u; r < rows; ++r) {
+                const size_t row_base = x_off / 2u + size_t(r) * x_stride;
+                if (r % 5u == 1u) {
+                    for (uint32_t c = 0u; c < k; ++c) {
+                        xh[row_base + c] = (c & 1u) ? 0x8000u : 0x0000u; // -0 / +0 row
+                    }
+                } else if (r % 5u == 2u) {
+                    for (uint32_t c = 0u; c < k; ++c) {
+                        xh[row_base + c] = f2bf(bf2f(xh[row_base + c]) * 1e-3f);
+                    }
+                } else if (r % 5u == 3u) {
+                    for (uint32_t c = 0u; c < k; ++c) {
+                        xh[row_base + c] = f2bf(bf2f(xh[row_base + c]) * 128.0f);
+                    }
+                }
+            }
+            const Buf      xd    = upload(xh);
+            const uint64_t x_sz  = (uint64_t(rows - 1u) * x_stride + k) * 2u;
+            const uint64_t fp_sz = uint64_t(rows) * k;
+            const uint64_t sc_sz = uint64_t(rows) * 4u;
+            Buf fp_on = make_buf(fp_sz + dst_off), fp_off = make_buf(fp_sz + dst_off);
+            Buf sc_on = make_buf(sc_sz), sc_off = make_buf(sc_sz);
+
+            unsetenv(kFp8QuantRegDisableEnv);
+            const Status st_on = run_frame([&](CudaStream& s) {
+                return f8r::quantize_bf16_to_fp8_row(s, xd.at(x_off, x_sz), fp_on.at(dst_off, fp_sz), sc_on.view(),
+                                                     rows, k, x_stride);
+            });
+            setenv(kFp8QuantRegDisableEnv, "1", 1);
+            const Status st_off = run_frame([&](CudaStream& s) {
+                return f8r::quantize_bf16_to_fp8_row(s, xd.at(x_off, x_sz), fp_off.at(dst_off, fp_sz), sc_off.view(),
+                                                     rows, k, x_stride);
+            });
+            unsetenv(kFp8QuantRegDisableEnv);
+
+            const bool fp_ok = std::memcmp(fp_on.as<uint8_t>() + dst_off, fp_off.as<uint8_t>() + dst_off, size_t(fp_sz)) == 0;
+            const bool sc_ok = same(sc_on, sc_off, sc_sz);
+            check(st_on.ok() && st_off.ok() && fp_ok && sc_ok && guards_ok(fp_on) && guards_ok(fp_off) &&
+                      guards_ok(sc_on) && guards_ok(sc_off),
+                  "P12a[%u] rows=%u K=%u xs=%u x_off=%u dst_off=%u: 0-bit == rollback, canaries intact", t, rows, k,
+                  x_stride, x_off, dst_off);
+        }
+    }
+
+    // 2. P12b: qw4_fp8row_epilogue_vec4 vs STATOR_NO_V13_FP8_EPI_VEC4=1 (0-bit identical).
+    {
+        section("P12b qw4_fp8row_epilogue_vec4 == STATOR_NO_V13_FP8_EPI_VEC4=1 (0-bit)");
+        setenv(f8r::kOuterVecDisableEnv, "1", 1);
+        setenv(f8r::kFp8AutotuneDisableEnv, "1", 1);
+
+        struct EpiCase {
+            uint32_t rows, n, k, y_pad, hc_pad, y_off, rs_off, hx_off;
+            bool     out_f32, hc_fuse;
+        };
+        const EpiCase cases[] = {
+            {16u, 256u, 64u, 0u, 0u, 0u, 0u, 0u, false, false},
+            {17u, 512u, 64u, 0u, 0u, 0u, 0u, 0u, false, true},
+            {33u, 1024u, 128u, 4u, 4u, 0u, 0u, 0u, false, true},
+            {16u, 2048u, 64u, 0u, 0u, 0u, 0u, 0u, false, true},
+            {16u, 4096u, 64u, 0u, 0u, 0u, 0u, 0u, true, false},
+            {16u, 8192u, 64u, 0u, 0u, 0u, 0u, 0u, false, false},
+            {16u, 8192u, 64u, 0u, 0u, 0u, 0u, 0u, true, false},
+            {16u, 256u, 64u, 2u, 0u, 0u, 0u, 0u, false, false}, // y_stride % 4 != 0 fallback
+            {16u, 256u, 64u, 0u, 0u, 2u, 0u, 0u, false, true},  // non-8B y fallback
+            {16u, 256u, 64u, 0u, 0u, 0u, 4u, 0u, false, false}, // non-16B row_scale fallback
+            {16u, 256u, 64u, 0u, 2u, 0u, 0u, 2u, false, true},  // non-8B hc_x / hc_stride % 4 != 0 fallback
+            {16u, 256u, 64u, 0u, 0u, 8u, 0u, 0u, true, false},  // non-16B out_f32 fallback
+        };
+        for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const EpiCase& c         = cases[ci];
+            const uint32_t ys        = c.n + c.y_pad;
+            const uint32_t hs        = kHc * c.n + c.hc_pad;
+            const uint32_t yb        = c.out_f32 ? 4u : 2u;
+            const uint64_t y_bytes   = (uint64_t(c.rows - 1u) * ys + c.n) * yb;
+            const uint64_t rs_bytes  = uint64_t(c.n) * 4u;
+            const uint64_t hx_bytes  = (uint64_t(c.rows - 1u) * hs + kHc * c.n) * 2u;
+
+            const Buf xb   = upload(rand_bf16(size_t(c.rows) * c.k, -2.0f, 2.0f));
+            const Buf wb   = upload(rand_e4m3(size_t(c.n) * c.k));
+            Buf       rsb  = make_buf(rs_bytes + c.rs_off);
+            {
+                const std::vector<float> rsv = rand_f32(c.n, 0.1f, 2.5f);
+                std::memcpy(rsb.as<uint8_t>() + c.rs_off, rsv.data(), size_t(rs_bytes));
+            }
+            const Buf inb  = upload(rand_bf16(size_t(c.rows) * kHc, 0.0f, 2.0f));
+            const Buf xfp8 = make_buf(uint64_t(c.rows) * c.k);
+            const Buf xsc  = make_buf(uint64_t(c.rows) * 4u);
+            const Buf raw  = make_buf(uint64_t(c.rows) * c.n * 4u);
+
+            const std::vector<uint16_t> hx0 = rand_bf16(size_t(hx_bytes / 2u), -2.0f, 2.0f);
+            Buf y_on = make_buf(y_bytes + c.y_off), y_off = make_buf(y_bytes + c.y_off);
+            Buf hx_on = make_buf(hx_bytes + c.hx_off), hx_off = make_buf(hx_bytes + c.hx_off);
+            std::memcpy(hx_on.as<uint8_t>() + c.hx_off, hx0.data(), size_t(hx_bytes));
+            std::memcpy(hx_off.as<uint8_t>() + c.hx_off, hx0.data(), size_t(hx_bytes));
+
+            auto run_epi = [&](Buf& yd, Buf& hxd, const char* env_val, bool* ran_out) -> Status {
+                if (env_val != nullptr) {
+                    setenv(kFp8EpiVec4DisableEnv, env_val, 1);
+                } else {
+                    unsetenv(kFp8EpiVec4DisableEnv);
+                }
+                f8r::Fp8RowGemvArgs fa{};
+                fa.x             = xb.view();
+                fa.w             = wb.view();
+                fa.row_scale     = rsb.at(c.rs_off, rs_bytes);
+                fa.y             = yd.at(c.y_off, y_bytes);
+                fa.x_fp8         = xfp8.view();
+                fa.x_scale       = xsc.view();
+                fa.raw_f32       = raw.view();
+                fa.rows          = c.rows;
+                fa.n             = c.n;
+                fa.k             = c.k;
+                fa.y_stride      = ys;
+                fa.out_f32       = c.out_f32;
+                fa.hc_fuse       = c.hc_fuse;
+                fa.hc_count      = kHc;
+                fa.hc_row_stride = hs;
+                if (c.hc_fuse) {
+                    fa.hc_x   = hxd.at(c.hx_off, hx_bytes);
+                    fa.hc_inj = inb.view();
+                }
+                Status me;
+                const Status st = run_frame([&](CudaStream& s) {
+                    *ran_out = f8r::fp8row_gemm_mma(s, fa, &me);
+                    return me;
+                });
+                unsetenv(kFp8EpiVec4DisableEnv);
+                return st;
+            };
+
+            bool ran_on = false, ran_off = false;
+            const Status st_on  = run_epi(y_on, hx_on, nullptr, &ran_on);
+            const Status st_off = run_epi(y_off, hx_off, "1", &ran_off);
+            const bool   y_ok   = std::memcmp(y_on.as<uint8_t>() + c.y_off, y_off.as<uint8_t>() + c.y_off, size_t(y_bytes)) == 0;
+            const bool   hx_ok  = !c.hc_fuse ||
+                                  (std::memcmp(hx_on.as<uint8_t>() + c.hx_off, hx_off.as<uint8_t>() + c.hx_off, size_t(hx_bytes)) == 0);
+            check(st_on.ok() && st_off.ok() && ran_on && ran_off && y_ok && hx_ok && guards_ok(y_on) &&
+                      guards_ok(y_off) && guards_ok(hx_on) && guards_ok(hx_off),
+                  "P12b[%zu] rows=%u N=%u f32=%d hc=%d y_off=%u rs_off=%u hx_off=%u: 0-bit == rollback, canaries intact",
+                  ci, c.rows, c.n, int(c.out_f32), int(c.hc_fuse), c.y_off, c.rs_off, c.hx_off);
+        }
+
+        unsetenv(f8r::kOuterVecDisableEnv);
+        unsetenv(f8r::kFp8AutotuneDisableEnv);
+    }
+
+    // 3. P12c: qw4_qsa_attn_prefill_tc cp.async vs STATOR_NO_V13_QSA_ASYNC=1 + non-16B fallback.
+    {
+        section("P12c qw4_qsa_attn_prefill_tc cp.async vs STATOR_NO_V13_QSA_ASYNC=1 (+ non-16B fallback)");
+        // Live env toggle check (sparse hd=256)
+        {
+            const Attn     f  = make_sparse_tc_attn(256u, 16u, 2u, 32u, 256u, 17u, 24u, true);
+            const uint64_t ob = uint64_t(f.rows) * f.H * f.hd * 2u;
+            Buf a1 = make_buf(ob), a2 = make_buf(ob), s1 = make_buf(ob), s2 = make_buf(ob);
+            unsetenv(kQsaAsyncDisableEnv);
+            const Status e1 = run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, a1, 0u, f.rows)); });
+            setenv(kQsaAsyncDisableEnv, "1", 1);
+            const Status es1 = run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, s1, 0u, f.rows)); });
+            setenv(kQsaAsyncDisableEnv, "0", 1);
+            const Status e2 = run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, a2, 0u, f.rows)); });
+            setenv(kQsaAsyncDisableEnv, "true", 1);
+            const Status es2 = run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, attn_args(f, s2, 0u, f.rows)); });
+            unsetenv(kQsaAsyncDisableEnv);
+            check(e1.ok() && e2.ok() && es1.ok() && es2.ok() && same(a1, a2, ob) && same(s1, s2, ob) &&
+                      same(a1, s1, ob) && guards_ok(a1) && guards_ok(s1),
+                  "P12c env live re-read: toggling STATOR_NO_V13_QSA_ASYNC deterministic & 0-bit identical");
+        }
+
+        static const uint32_t kHd[]   = {128u, 256u};
+        static const uint32_t kRows[] = {8u, 17u, 64u, 128u};
+        static const uint32_t kPos0[] = {0u, 3u, 19u, 256u};
+        static const uint32_t kG[]    = {1u, 4u, 8u, 20u};
+        static const uint32_t kHk[]   = {1u, 2u, 4u};
+        for (uint32_t t = 0u; t < 12u; ++t) {
+            const bool     sparse = (t & 1u) != 0u;
+            const uint32_t hd     = kHd[(t >> 1) & 1u];
+            const uint32_t rows   = kRows[t % 4u];
+            const uint32_t pos0   = kPos0[(t + (sparse ? 1u : 0u)) % 4u];
+            const uint32_t G      = kG[t % 4u];
+            const uint32_t Hk     = (G == 20u) ? 1u : kHk[t % 3u];
+            const uint32_t H      = G * Hk;
+            const uint32_t pt     = (t & 2u) != 0u ? 32u : 16u;
+            const uint32_t budget = 12u + (t % 3u) * 16u;
+
+            const Attn        f  = sparse ? make_sparse_tc_attn(hd, H, Hk, pt, pos0, rows, budget, true)
+                                          : make_dense_attn(hd, H, Hk, pt, pos0, rows);
+            const uint64_t    ob = uint64_t(rows) * H * hd * 2u;
+            const std::string nm = fmt("P12c[%u] %s hd=%u rows=%u pos0=%u H=%u Hk=%u", t, sparse ? "sparse" : "dense",
+                                       hd, rows, pos0, H, Hk);
+            Buf out_on = make_buf(ob), out_off = make_buf(ob), out_simt = make_buf(ob);
+            unsetenv(kQsaAsyncDisableEnv);
+            const Status st_on = run_frame([&](CudaStream& s) {
+                Status e;
+                const bool took = pf::prefill_qsa_attn(s, attn_args(f, out_on, 0u, rows), &e);
+                return took ? e : Status::Err(stator::ErrorCode::InvalidArgument, "async not taken");
+            });
+            setenv(kQsaAsyncDisableEnv, "1", 1);
+            const Status st_off = run_frame([&](CudaStream& s) {
+                Status e;
+                const bool took = pf::prefill_qsa_attn(s, attn_args(f, out_off, 0u, rows), &e);
+                return took ? e : Status::Err(stator::ErrorCode::InvalidArgument, "sync not taken");
+            });
+            unsetenv(kQsaAsyncDisableEnv);
+
+            const char* simt_env = sparse ? kQsaSparseTcDisableEnv : kQsaTcDisableEnv;
+            setenv(simt_env, "1", 1);
+            const Status st_simt = run_frame([&](CudaStream& s) {
+                Status e;
+                const bool took = pf::prefill_qsa_attn(s, attn_args(f, out_simt, 0u, rows), &e);
+                return took ? e : Status::Err(stator::ErrorCode::InvalidArgument, "simt not taken");
+            });
+            unsetenv(simt_env);
+
+            check(st_on.ok() && st_off.ok() && st_simt.ok() && same(out_on, out_off, ob) && guards_ok(out_on) &&
+                      guards_ok(out_off),
+                  "%s: cp.async 0-bit == sync rollback, canaries intact", nm.c_str());
+            tol_qsa_tc(nm + " vs SIMT", out_on.as<uint16_t>(), out_simt.as<uint16_t>(), size_t(rows) * H * hd);
+        }
+
+        // Non-16B fallback path: prefill_qsa_attn returns false (out untouched); direct launch falls back safely.
+        for (uint32_t fi = 0u; fi < 4u; ++fi) {
+            const bool     sparse = (fi & 1u) != 0u;
+            const uint32_t hd     = (fi < 2u) ? 128u : 256u;
+            const uint32_t k_off  = (fi == 0u || fi == 3u) ? 2u : 0u;
+            const uint32_t v_off  = (fi == 1u || fi == 2u) ? 8u : 0u;
+            const Attn     f      = sparse ? make_sparse_tc_attn(hd, 8u, 2u, 16u, 19u, 17u, 8u, false)
+                                           : make_dense_attn(hd, 8u, 2u, 16u, 19u, 17u);
+            Buf kp_mis = make_buf(f.kpool.bytes + k_off), vp_mis = make_buf(f.vpool.bytes + v_off);
+            std::memcpy(kp_mis.as<uint8_t>() + k_off, f.kpool.as<uint8_t>(), size_t(f.kpool.bytes));
+            std::memcpy(vp_mis.as<uint8_t>() + v_off, f.vpool.as<uint8_t>(), size_t(f.vpool.bytes));
+
+            AttnArgs ma  = attn_args(f, f.q, 0u, f.rows); // out replaced below
+            ma.k_pool    = kp_mis.at(k_off, f.kpool.bytes);
+            ma.v_pool    = vp_mis.at(v_off, f.vpool.bytes);
+            const uint64_t ob = uint64_t(f.rows) * f.H * hd * 2u;
+            Buf out_nt = make_buf(ob), out_dir = make_buf(ob), out_ref = make_buf(ob);
+            std::memset(out_nt.as<uint8_t>(), 0xEE, size_t(ob));
+
+            ma.out      = out_nt.view();
+            bool   took = true;
+            Status ent;
+            (void)run_frame([&](CudaStream& s) {
+                took = pf::prefill_qsa_attn(s, ma, &ent);
+                return Status::Ok();
+            });
+            bool untouched = true;
+            for (uint64_t i = 0u; i < ob; ++i) {
+                untouched = untouched && (out_nt.as<uint8_t>()[i] == 0xEEu);
+            }
+            check(!took && ent.ok() && untouched && guards_ok(out_nt),
+                  "P12c fallback[%u] %s hd=%u k_off=%u v_off=%u: prefill_qsa_attn false, out untouched", fi,
+                  sparse ? "sparse" : "dense", hd, k_off, v_off);
+
+            ma.out = out_dir.view();
+            const Status st_dir = run_frame([&](CudaStream& s) { return run_qsa_prefill_direct(s, ma); });
+            ma.out = out_ref.view();
+            const Status st_ref = run_frame([&](CudaStream& s) { return K().attn_ref(s, ma); });
+            check(st_dir.ok() && st_ref.ok() && guards_ok(out_dir),
+                  "P12c fallback[%u] direct non-16B launch ok (%s)", fi, st_dir.message.c_str());
+            tol_qsa_tc(fmt("P12c fallback[%u] direct vs attn_ref", fi), out_dir.as<uint16_t>(), out_ref.as<uint16_t>(),
+                       size_t(f.rows) * f.H * hd);
+        }
+    }
+
+    // 4. P12d: LOCAL: 0 runtime check (cudaFuncAttributes::localSizeBytes == 0).
+    {
+        section("P12d v0.13.0 fp8row & qsa_prefill kernels LOCAL: 0");
+        uint32_t     mx_f = 999u, n_f = 0u, mx_q = 999u, n_q = 0u;
+        const Status st_f = f8r::fp8row_v13_local_bytes_for_test(&mx_f, &n_f);
+        const Status st_q = pf::detail::qsa_prefill_v13_local_bytes_for_test(&mx_q, &n_q);
+        check(st_f.ok() && n_f == 5u && mx_f == 0u,
+              "P12d qw4_fp8row_mma.cu (%u kernels): max localSizeBytes = %u (LOCAL: 0) (%s)", n_f, mx_f,
+              st_f.message.c_str());
+        check(st_q.ok() && n_q == 6u && mx_q == 0u,
+              "P12d qw4_qsa_prefill.cu (%u kernels): max localSizeBytes = %u (LOCAL: 0) (%s)", n_q, mx_q,
+              st_q.message.c_str());
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1760,6 +2097,18 @@ int main(int argc, char** argv) {
     const bool        had_nhc_env    = prev_nhc != nullptr;
     const std::string saved_nhc      = had_nhc_env ? std::string(prev_nhc) : std::string();
     unsetenv(kNormHcVecDisableEnv);
+    const char*       prev_f8q       = std::getenv(kFp8QuantRegDisableEnv);
+    const bool        had_f8q_env    = prev_f8q != nullptr;
+    const std::string saved_f8q      = had_f8q_env ? std::string(prev_f8q) : std::string();
+    unsetenv(kFp8QuantRegDisableEnv);
+    const char*       prev_f8e       = std::getenv(kFp8EpiVec4DisableEnv);
+    const bool        had_f8e_env    = prev_f8e != nullptr;
+    const std::string saved_f8e      = had_f8e_env ? std::string(prev_f8e) : std::string();
+    unsetenv(kFp8EpiVec4DisableEnv);
+    const char*       prev_qasync    = std::getenv(kQsaAsyncDisableEnv);
+    const bool        had_qasync_env = prev_qasync != nullptr;
+    const std::string saved_qasync   = had_qasync_env ? std::string(prev_qasync) : std::string();
+    unsetenv(kQsaAsyncDisableEnv);
 
     // Pure-CPU property: the disable parser accepts exactly the documented spellings.
     {
@@ -1875,6 +2224,7 @@ int main(int argc, char** argv) {
                 prop_qsa_tc(8);
                 prop_qsa_sparse_tc(10);
                 prop_v12_mem_vec();
+                prop_v13_fp8_qsa();
                 // P10 (GPU): fp8row_gemm_mma with rows < 128 is BITWISE identical across STATOR_NO_V11_FP8_AUTOTUNE=1
                 // and cold / prewarmed autotune-enabled runs; rows >= 128 runs accurately with clean guards.
                 {
@@ -1978,6 +2328,15 @@ int main(int argc, char** argv) {
     }
     if (had_nhc_env) {
         setenv(kNormHcVecDisableEnv, saved_nhc.c_str(), 1);
+    }
+    if (had_f8q_env) {
+        setenv(kFp8QuantRegDisableEnv, saved_f8q.c_str(), 1);
+    }
+    if (had_f8e_env) {
+        setenv(kFp8EpiVec4DisableEnv, saved_f8e.c_str(), 1);
+    }
+    if (had_qasync_env) {
+        setenv(kQsaAsyncDisableEnv, saved_qasync.c_str(), 1);
     }
     print_summary();
     std::printf("%s\n", code == 0 ? "ALL PASS" : (code == 77 ? "SKIP (no CUDA device)" : "FAILED"));

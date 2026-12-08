@@ -304,13 +304,50 @@ __device__ __forceinline__ void qw4a_ldmatrix_x2_trans(uint32_t& r0, uint32_t& r
                  : "r"(addr));
 }
 
+__device__ __forceinline__ uint4 qw4a_ld_kv16(const uint16_t* p, bool al16) {
+    if (al16) {
+        return *reinterpret_cast<const uint4*>(p);
+    }
+    return make_uint4(uint32_t(p[0]) | (uint32_t(p[1]) << 16), uint32_t(p[2]) | (uint32_t(p[3]) << 16),
+                      uint32_t(p[4]) | (uint32_t(p[5]) << 16), uint32_t(p[6]) | (uint32_t(p[7]) << 16));
+}
+
+__device__ __forceinline__ void qw4a_cp_async_cg_l2_128(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    const uint64_t gaddr = static_cast<uint64_t>(__cvta_generic_to_global(gmem_ptr));
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n"
+                 :: "r"(saddr), "l"(gaddr), "r"(src_bytes)
+                 : "memory");
+#else
+    if (src_bytes == 16) {
+        *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+    } else {
+        *reinterpret_cast<uint4*>(smem_ptr) = make_uint4(0u, 0u, 0u, 0u);
+    }
+#endif
+}
+
+__device__ __forceinline__ void qw4a_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void qw4a_cp_async_wait0() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+}
+
 __device__ __forceinline__ void qw4a_load_kv_tile(uint16_t* kv, const uint16_t* pool, const int32_t* kpos,
                                                   const uint64_t* kbase, uint32_t c8, uint32_t tid,
                                                   uint32_t warp, uint32_t lane) {
+    const bool al16 = (reinterpret_cast<uintptr_t>(pool) & 15u) == 0u;
     if (c8 == 32u) {
         const uint32_t c = lane;
         for (uint32_t j = warp; j < kQw4ApTcBc; j += 8u) {
-            const uint4    v4 = (kpos[j] >= 0) ? reinterpret_cast<const uint4*>(pool + kbase[j])[c]
+            const uint4    v4 = (kpos[j] >= 0) ? qw4a_ld_kv16(pool + kbase[j] + (c << 3), al16)
                                                : make_uint4(0u, 0u, 0u, 0u);
             const uint32_t sc = (c ^ (j & 7u)) << 3;
             *reinterpret_cast<uint4*>(&kv[(j << 8) + sc]) = v4;
@@ -320,7 +357,7 @@ __device__ __forceinline__ void qw4a_load_kv_tile(uint16_t* kv, const uint16_t* 
         const uint32_t c     = lane & 15u;
         for (uint32_t j0 = warp * 2u; j0 < kQw4ApTcBc; j0 += 16u) {
             const uint32_t j  = j0 + j_off;
-            const uint4    v4 = (kpos[j] >= 0) ? reinterpret_cast<const uint4*>(pool + kbase[j])[c]
+            const uint4    v4 = (kpos[j] >= 0) ? qw4a_ld_kv16(pool + kbase[j] + (c << 3), al16)
                                                : make_uint4(0u, 0u, 0u, 0u);
             const uint32_t sc = (c ^ (j & 7u)) << 3;
             *reinterpret_cast<uint4*>(&kv[(j << 8) + sc]) = v4;
@@ -329,7 +366,7 @@ __device__ __forceinline__ void qw4a_load_kv_tile(uint16_t* kv, const uint16_t* 
         for (uint32_t idx = tid; idx < kQw4ApTcBc * c8; idx += 256u) {
             const uint32_t j  = idx / c8;
             const uint32_t c  = idx - j * c8;
-            const uint4    v4 = (kpos[j] >= 0) ? reinterpret_cast<const uint4*>(pool + kbase[j])[c]
+            const uint4    v4 = (kpos[j] >= 0) ? qw4a_ld_kv16(pool + kbase[j] + (c << 3), al16)
                                                : make_uint4(0u, 0u, 0u, 0u);
             const uint32_t sc = (c ^ (j & 7u)) << 3;
             *reinterpret_cast<uint4*>(&kv[(j << 8) + sc]) = v4;
@@ -337,7 +374,43 @@ __device__ __forceinline__ void qw4a_load_kv_tile(uint16_t* kv, const uint16_t* 
     }
 }
 
-template <bool kSparse>
+__device__ __forceinline__ void qw4a_load_kv_tile_async(uint16_t* kv, const uint16_t* pool, const int32_t* kpos,
+                                                        const uint64_t* kbase, uint32_t c8, uint32_t tid,
+                                                        uint32_t warp, uint32_t lane) {
+    if (c8 == 32u) {
+        const uint32_t c = lane;
+        for (uint32_t j = warp; j < kQw4ApTcBc; j += 8u) {
+            const bool        valid = (kpos[j] >= 0);
+            const void* const gptr  = valid ? static_cast<const void*>(pool + kbase[j] + (c << 3))
+                                            : static_cast<const void*>(pool);
+            const uint32_t    sc    = (c ^ (j & 7u)) << 3;
+            qw4a_cp_async_cg_l2_128(&kv[(j << 8) + sc], gptr, valid ? 16 : 0);
+        }
+    } else if (c8 == 16u) {
+        const uint32_t j_off = lane >> 4;
+        const uint32_t c     = lane & 15u;
+        for (uint32_t j0 = warp * 2u; j0 < kQw4ApTcBc; j0 += 16u) {
+            const uint32_t    j     = j0 + j_off;
+            const bool        valid = (kpos[j] >= 0);
+            const void* const gptr  = valid ? static_cast<const void*>(pool + kbase[j] + (c << 3))
+                                            : static_cast<const void*>(pool);
+            const uint32_t    sc    = (c ^ (j & 7u)) << 3;
+            qw4a_cp_async_cg_l2_128(&kv[(j << 8) + sc], gptr, valid ? 16 : 0);
+        }
+    } else {
+        for (uint32_t idx = tid; idx < kQw4ApTcBc * c8; idx += 256u) {
+            const uint32_t    j     = idx / c8;
+            const uint32_t    c     = idx - j * c8;
+            const bool        valid = (kpos[j] >= 0);
+            const void* const gptr  = valid ? static_cast<const void*>(pool + kbase[j] + (c << 3))
+                                            : static_cast<const void*>(pool);
+            const uint32_t    sc    = (c ^ (j & 7u)) << 3;
+            qw4a_cp_async_cg_l2_128(&kv[(j << 8) + sc], gptr, valid ? 16 : 0);
+        }
+    }
+}
+
+template <bool kSparse, bool kUseAsync>
 __launch_bounds__(256)
 __global__ void qw4_qsa_attn_prefill_tc(const uint16_t* q, const uint16_t* gate, const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table, const int32_t* sel, const uint32_t* sel_count, uint16_t* out, Qw4AttnParams p, Qw4AttnPrefillTile tl) {
     __shared__ __align__(16) uint16_t qs[kQw4ApVecs * kQw4ApMaxD];     //  8,192 B
@@ -348,6 +421,9 @@ __global__ void qw4_qsa_attn_prefill_tc(const uint16_t* q, const uint16_t* gate,
     __shared__ __align__(16) int32_t  kpos[kQw4ApTcBc];                 //    256 B
     __shared__ __align__(16) float    l_smem[kQw4ApVecs];               //     64 B
     __shared__ __align__(16) float    corr_smem[kQw4ApVecs];            //     64 B
+    static_assert(sizeof(qs) + sizeof(kv) + sizeof(s_scores) + sizeof(ps) + sizeof(kbase) + sizeof(kpos) +
+                          sizeof(l_smem) + sizeof(corr_smem) <= 48000u,
+                  "qw4_qsa_attn_prefill_tc static SMEM must fit within 48,000 B (0 opt-in, >=2 CTAs/SM)");
 
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -458,7 +534,13 @@ __global__ void qw4_qsa_attn_prefill_tc(const uint16_t* q, const uint16_t* gate,
         __syncthreads();
 
         // Cooperative K load into shared KV buffer.
-        qw4a_load_kv_tile(kv, k_pool, kpos, kbase, c8, tid, warp, lane);
+        if constexpr (kUseAsync) {
+            qw4a_load_kv_tile_async(kv, k_pool, kpos, kbase, c8, tid, warp, lane);
+            qw4a_cp_async_commit();
+            qw4a_cp_async_wait0();
+        } else {
+            qw4a_load_kv_tile(kv, k_pool, kpos, kbase, c8, tid, warp, lane);
+        }
         __syncthreads();
 
         // Step A: S[16, 64] = (Q[16, hd] @ K[64, hd]^T) * sl2.
@@ -484,8 +566,13 @@ __global__ void qw4_qsa_attn_prefill_tc(const uint16_t* q, const uint16_t* gate,
         }
         __syncthreads(); // s_scores ready and K consumed before kv is overwritten with V
 
-        // Cooperative V load into shared KV buffer (disjoint from s_scores / ps / corr_smem).
-        qw4a_load_kv_tile(kv, v_pool, kpos, kbase, c8, tid, warp, lane);
+        // Cooperative V load into shared KV buffer (with kUseAsync, gather overlaps online softmax below).
+        if constexpr (kUseAsync) {
+            qw4a_load_kv_tile_async(kv, v_pool, kpos, kbase, c8, tid, warp, lane);
+            qw4a_cp_async_commit();
+        } else {
+            qw4a_load_kv_tile(kv, v_pool, kpos, kbase, c8, tid, warp, lane);
+        }
 
         // Online softmax across 64 keys: warp owns vectors `warp` and `warp + 8`.
         {
@@ -535,6 +622,9 @@ __global__ void qw4_qsa_attn_prefill_tc(const uint16_t* q, const uint16_t* gate,
                 const uint32_t p_packed = uint32_t(qw4_f2bf(pe_a)) | (uint32_t(qw4_f2bf(pe_b)) << 16);
                 *reinterpret_cast<uint32_t*>(&ps[(v << 6) + (pc_sw << 3) + ((lane & 3u) << 1)]) = p_packed;
             }
+        }
+        if constexpr (kUseAsync) {
+            qw4a_cp_async_wait0();
         }
         __syncthreads(); // V, ps, corr_smem, l_smem ready
 
@@ -813,6 +903,26 @@ inline bool qsa_sparse_tc_enabled() noexcept {
     return !::stator::qwen4::prefill::env_value_disables(std::getenv("STATOR_NO_V11_QSA_SPARSE_TC"));
 }
 
+inline bool qsa_async_enabled() noexcept {
+    return !::stator::qwen4::prefill::env_value_disables(std::getenv("STATOR_NO_V13_QSA_ASYNC"));
+}
+
+template <typename F> void probe_local_qsa(F* fn, const char* name, uint32_t* mx, uint32_t* n, Status* st) {
+    if (!st->ok()) {
+        return;
+    }
+    cudaFuncAttributes fa{};
+    const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        *st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        return;
+    }
+    const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+    *mx               = lb > *mx ? lb : *mx;
+    ++*n;
+}
+
 } // namespace
 
 Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint16_t* q, const uint16_t* gate,
@@ -828,15 +938,31 @@ Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint1
     const bool tc_geom = (p.head_dim >= 16u) && ((p.head_dim % 16u) == 0u) && (p.head_dim <= QW4_ATTN_MAX_HEAD_DIM);
     const bool use_dense_tc  = (p.sparse == 0u) && tc_geom && qsa_tc_enabled();
     const bool use_sparse_tc = (p.sparse != 0u) && tc_geom && qsa_sparse_tc_enabled();
-    const char* kernel_name  = "qw4_qsa_attn_prefill: ";
+    const bool use_async =
+        qsa_async_enabled() &&
+        (((reinterpret_cast<uintptr_t>(k_pool) | reinterpret_cast<uintptr_t>(v_pool)) & 15u) == 0u) &&
+        ((p.head_dim & 7u) == 0u);
+    const char* kernel_name = "qw4_qsa_attn_prefill: ";
     if (use_dense_tc) {
-        kernel_name = "qw4_qsa_attn_prefill_tc: ";
-        q4::qw4_qsa_attn_prefill_tc<false><<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
-            q, gate, k_pool, v_pool, page_table, nullptr, nullptr, out, p, tl);
+        if (use_async) {
+            kernel_name = "qw4_qsa_attn_prefill_tc<dense, async>: ";
+            q4::qw4_qsa_attn_prefill_tc<false, true><<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
+                q, gate, k_pool, v_pool, page_table, nullptr, nullptr, out, p, tl);
+        } else {
+            kernel_name = "qw4_qsa_attn_prefill_tc<dense, sync>: ";
+            q4::qw4_qsa_attn_prefill_tc<false, false><<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
+                q, gate, k_pool, v_pool, page_table, nullptr, nullptr, out, p, tl);
+        }
     } else if (use_sparse_tc) {
-        kernel_name = "qw4_qsa_attn_prefill_tc<sparse>: ";
-        q4::qw4_qsa_attn_prefill_tc<true><<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
-            q, gate, k_pool, v_pool, page_table, sel, sel_count, out, p, tl);
+        if (use_async) {
+            kernel_name = "qw4_qsa_attn_prefill_tc<sparse, async>: ";
+            q4::qw4_qsa_attn_prefill_tc<true, true><<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
+                q, gate, k_pool, v_pool, page_table, sel, sel_count, out, p, tl);
+        } else {
+            kernel_name = "qw4_qsa_attn_prefill_tc<sparse, sync>: ";
+            q4::qw4_qsa_attn_prefill_tc<true, false><<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
+                q, gate, k_pool, v_pool, page_table, sel, sel_count, out, p, tl);
+        }
     } else {
         q4::qw4_qsa_attn_prefill<<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
             q, gate, k_pool, v_pool, page_table, sel, sel_count, out, p, tl);
@@ -846,6 +972,25 @@ Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint1
         return Status::Err(ErrorCode::CudaError, std::string(kernel_name) + cudaGetErrorString(e));
     }
     return Status::Ok();
+}
+
+Status qsa_prefill_v13_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels) {
+    namespace q4 = ::stator::qwen4::detail;
+    uint32_t mx = 0u, n = 0u;
+    Status   st = Status::Ok();
+    probe_local_qsa(q4::qw4_qsa_attn_prefill, "qw4_qsa_attn_prefill", &mx, &n, &st);
+    probe_local_qsa(q4::qw4_qsa_attn_prefill_tc<false, false>, "qw4_qsa_attn_prefill_tc<false, false>", &mx, &n, &st);
+    probe_local_qsa(q4::qw4_qsa_attn_prefill_tc<false, true>, "qw4_qsa_attn_prefill_tc<false, true>", &mx, &n, &st);
+    probe_local_qsa(q4::qw4_qsa_attn_prefill_tc<true, false>, "qw4_qsa_attn_prefill_tc<true, false>", &mx, &n, &st);
+    probe_local_qsa(q4::qw4_qsa_attn_prefill_tc<true, true>, "qw4_qsa_attn_prefill_tc<true, true>", &mx, &n, &st);
+    probe_local_qsa(q4::qw4_qsa_score_tc, "qw4_qsa_score_tc", &mx, &n, &st);
+    if (max_local != nullptr) {
+        *max_local = mx;
+    }
+    if (n_kernels != nullptr) {
+        *n_kernels = n;
+    }
+    return st;
 }
 
 Status launch_qsa_score_tc(void* stream, const Qw4QsaScoreParams& p, const uint16_t* q, const uint16_t* pool,
