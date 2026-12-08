@@ -42,7 +42,7 @@ def render_chart(data: dict, out_path: Path):
     S = 2  # 2x supersampling
     phases_cfg = data.get("phases", [data.get("version", "v0.1.0")])
     tall = len(phases_cfg) >= 10
-    chart_h = (780 if len(phases_cfg) >= 11 else (760 if tall else 700))
+    chart_h = (800 if len(phases_cfg) >= 12 else (780 if len(phases_cfg) >= 11 else (760 if tall else 700)))
     W, H = 1280 * S, chart_h * S
 
     # Modern understated editorial dark-slate palette (no neon glows)
@@ -65,6 +65,7 @@ def render_chart(data: dict, out_path: Path):
         "#22D3EE",  # v0.9.0 cyan
         "#FB923C",  # v0.10.0 orange
         "#4ADE80",  # v0.11.0 green
+        "#FACC15",  # v0.12.0 gold
     ]
 
     img = Image.new("RGB", (W, H), BG)
