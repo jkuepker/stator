@@ -29,6 +29,11 @@
 // summation tree => the coeff4 bound still holds), stage x as swizzled BF16 in SMEM for EVERY bucket (bucket 16 at
 // D = 2048 via a 64 KiB opt-in armed on an uncaptured stream; refused / cold-capture / too large => __ldg), and clamp
 // the persistent grid to the co-resident block budget.
+//
+// v0.17 (rollback STATOR_NO_V17_HS_B16=1, read per launcher call): batch buckets 9..16 run the 512-thread
+// qw4_head_screen_pass1_nvfp4_b16_v17 (16 warps/SM on ONE staged 64 KiB x copy instead of 8; zero per-slot predicates
+// when active_count == 16), approx bitwise == the v0.12 kernel; every batched launcher call prewarms the opt-in cap /
+// occupancy cache once per (device, D) on its first uncaptured call so a captured bucket-16 graph never freezes __ldg.
 
 #include "qw4_common.cuh"
 #include "qw4_graph_ctrl.cuh"
@@ -1613,6 +1618,171 @@ __global__ void qw4_head_screen_pass1_nvfp4_batch_v12(const Qw4BatchCtrl* ctrl, 
     }
 }
 
+// ===================================================================================================================
+// v0.17 bucket-16 Tier-1 screening (rollback STATOR_NO_V17_HS_B16=1 => qw4_head_screen_pass1_nvfp4_batch_v12<16>)
+// ===================================================================================================================
+//
+// qw4_head_screen_pass1_nvfp4_b16_v17. Grid min(ceil(V / 16), 192, resident blocks) x 512, dynamic SMEM
+// batch_bucket * D * 2 bytes (ALWAYS staged: the host only selects this kernel when the staged plan is launchable, else
+// it keeps the v0.12 256-thread kernel). At bucket 16 / D = 2048 the 64 KiB x copy allowed only ONE 256-thread block
+// (8 warps) per SM; 512 threads put 16 warps (__launch_bounds__(512, 1) => <= 128 registers / thread) on the SAME
+// single x buffer. Rows are still warp-per-row, grid-stride (row0 = block * 16 + warp, step = grid * 16); each row runs
+// EXACTLY hs_nvfp4_batch_v12_rows' sequence (same SMEM BF16 words at hs_x16_slot, same hs_nvfp4_dequant8_q weights,
+// same acc0 (quarters 0..1) / acc1 (quarters 2..3) hs_fma chains in ascending chunk order, same hs_add + hs_warp_sum +
+// hs_mul), so approx[b * V + row] is BITWISE that of the 256-thread kernel (which warp / block owns a row never enters
+// the arithmetic) and the per-slot approx_best_key (atomicMax of packed keys: order-independent) is identical.
+// active_count == 16 (block-uniform, read on the device => correct under CUDA-graph replay with any active_count)
+// takes the kExact instantiation: zero per-slot predicates, 16 independent FMA chain pairs per weight quarter.
+// Explicit non-.ftz PTX arithmetic + integer ops only (the file is fast-math by the *_screen.cu rule).
+inline constexpr uint32_t kHsB16V17Warps   = 16u;
+inline constexpr uint32_t kHsB16V17Threads = kHsB16V17Warps * 32u;
+inline constexpr uint32_t kHsB16V17Bucket  = 16u;
+
+template <bool kExact>
+__device__ __forceinline__ void hs_nvfp4_b16_v17_rows(const uint8_t* wq, const uint8_t* sb, const float* s_row,
+                                                      const uint4* xs, float* approx,
+                                                      unsigned long long (*warp_best)[kHsB16V17Bucket], uint32_t B,
+                                                      uint32_t vocab, uint32_t dim, uint32_t warp, uint32_t lane) {
+    constexpr uint32_t kB        = kHsB16V17Bucket;
+    const uint32_t     nx4       = dim >> 3; // uint4 (8 BF16) units per staged x row
+    const uint32_t     nchunk    = dim >> 5;
+    const uint64_t     q_stride  = uint64_t(dim >> 1);
+    const uint64_t     sb_stride = uint64_t(dim >> 4);
+    const uint32_t     row_step  = gridDim.x * kHsB16V17Warps;
+    const uint32_t     row0      = blockIdx.x * kHsB16V17Warps + warp;
+
+    uint4    qn = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t sn = 0u;
+    if (row0 < vocab && lane < nchunk) {
+        qn = __ldcs(reinterpret_cast<const uint4*>(wq + uint64_t(row0) * q_stride) + lane);
+        sn = __ldcs(reinterpret_cast<const uint16_t*>(sb + uint64_t(row0) * sb_stride) + lane);
+    }
+
+    for (uint32_t row = row0; row < vocab; row += row_step) {
+        const uint32_t  row_next = row + row_step;
+        const uint4*    wr       = reinterpret_cast<const uint4*>(wq + uint64_t(row) * q_stride);
+        const uint16_t* sr       = reinterpret_cast<const uint16_t*>(sb + uint64_t(row) * sb_stride);
+        float           acc0[kB];
+        float           acc1[kB];
+#pragma unroll
+        for (uint32_t b = 0u; b < kB; ++b) {
+            acc0[b] = 0.0f;
+            acc1[b] = 0.0f;
+        }
+        for (uint32_t c = lane; c < nchunk; c += 32u) {
+            const uint4    q  = qn;
+            const uint32_t s2 = sn;
+            const uint32_t cn = c + 32u;
+            if (cn < nchunk) {
+                qn = __ldcs(&wr[cn]);
+                sn = __ldcs(&sr[cn]);
+            } else if (row_next < vocab) {
+                qn = __ldcs(reinterpret_cast<const uint4*>(wq + uint64_t(row_next) * q_stride) + lane);
+                sn = __ldcs(reinterpret_cast<const uint16_t*>(sb + uint64_t(row_next) * sb_stride) + lane);
+            }
+            uint32_t h_sb0, h_sb1;
+            hs_nvfp4_dequant_scales(s2, h_sb0, h_sb1);
+            const uint32_t qp[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+            for (uint32_t qtr = 0u; qtr < 4u; ++qtr) {
+                float wf[8];
+                hs_nvfp4_dequant8_q(qp[qtr], (qtr < 2u) ? h_sb0 : h_sb1, wf);
+                uint32_t si = hs_x16_slot(c, qtr); // 32-bit SMEM unit index of slot b (advanced by nx4 per slot)
+#pragma unroll
+                for (uint32_t b = 0u; b < kB; ++b) {
+                    if (kExact || b < B) { // kExact: compile-time true (no predicate); else block-uniform
+                        float xf[8];
+                        qw4_unpack8(xs[si], xf);
+                        float a = (qtr < 2u) ? acc0[b] : acc1[b]; // compile-time indices (fully unrolled)
+#pragma unroll
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            a = hs_fma(wf[j], xf[j], a);
+                        }
+                        if (qtr < 2u) {
+                            acc0[b] = a;
+                        } else {
+                            acc1[b] = a;
+                        }
+                    }
+                    si += nx4;
+                }
+            }
+        }
+        const float rscale = __ldg(&s_row[row]);
+#pragma unroll
+        for (uint32_t b = 0u; b < kB; ++b) {
+            if (kExact || b < B) {
+                const float sum = hs_warp_sum(hs_add(acc0[b], acc1[b]));
+                if (lane == 0u) {
+                    const float              a        = hs_mul(rscale, sum);
+                    approx[uint64_t(b) * vocab + row] = a;
+                    const unsigned long long k        = qw4_hs_pack(a, row);
+                    if (k > warp_best[warp][b]) {
+                        warp_best[warp][b] = k;
+                    }
+                }
+            }
+        }
+    }
+}
+
+__launch_bounds__(512, 1)
+__global__ void qw4_head_screen_pass1_nvfp4_b16_v17(const Qw4BatchCtrl* ctrl, const uint8_t* wq, const uint8_t* sb,
+                                                    const float* s_row, const uint16_t* x, float* approx,
+                                                    Qw4HeadScreenWork* work_arr, uint32_t batch_bucket, uint32_t vocab,
+                                                    uint32_t dim) {
+    static_assert(kHsB16V17Threads == 512u, "launch bounds below assume 512 threads");
+    extern __shared__ float hs_draft_xs[];
+    __shared__ unsigned long long warp_best[kHsB16V17Warps][kHsB16V17Bucket];
+    const uint32_t B = qw4_minu(ctrl->active_count, qw4_minu(batch_bucket, kHsB16V17Bucket));
+    if (B == 0u) {
+        return; // block-uniform, before any barrier
+    }
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    // Stage x[0..B-1] once per block (host: dynamic SMEM == batch_bucket * D * 2 >= B * D * 2), same swizzle as v0.12.
+    const uint32_t nx4 = dim >> 3;
+    const uint4*   x4  = reinterpret_cast<const uint4*>(x);
+    uint4*         xs  = reinterpret_cast<uint4*>(hs_draft_xs);
+    for (uint32_t b = 0u; b < B; ++b) {
+        const uint4* xr = x4 + uint64_t(b) * nx4;
+        uint4*       sr = xs + b * nx4;
+        for (uint32_t u = tid; u < nx4; u += kHsB16V17Threads) {
+            sr[hs_x16_slot(u >> 2, u & 3u)] = __ldg(&xr[u]);
+        }
+    }
+    if (lane == 0u) {
+#pragma unroll
+        for (uint32_t b = 0u; b < kHsB16V17Bucket; ++b) {
+            warp_best[warp][b] = 0ull;
+        }
+    }
+    __syncthreads(); // x staging + warp_best init visible to every warp
+
+    if (B == kHsB16V17Bucket) { // block-uniform
+        hs_nvfp4_b16_v17_rows<true>(wq, sb, s_row, xs, approx, warp_best, B, vocab, dim, warp, lane);
+    } else {
+        hs_nvfp4_b16_v17_rows<false>(wq, sb, s_row, xs, approx, warp_best, B, vocab, dim, warp, lane);
+    }
+
+    __syncthreads();
+    if (tid < B) {
+        unsigned long long best = warp_best[0][tid];
+#pragma unroll
+        for (uint32_t w = 1u; w < kHsB16V17Warps; ++w) {
+            const unsigned long long k = warp_best[w][tid];
+            if (k > best) {
+                best = k;
+            }
+        }
+        if (best != 0ull) {
+            atomicMax(&work_arr[tid].approx_best_key, best);
+        }
+    }
+}
+
 // qw4_head_screen_draft_nvfp4_pass. Grid min(ceil(n_rows / 8), kDraftNvfp4MaxBlocks) x 256, dynamic SMEM
 // D floats (swizzled float4 layout: conflict-free LDS.128 across a warp). Warp per row (grid-stride); lane handles
 // one 32-element chunk (one uint4 of codes + 2 block-scale bytes, streamed via __ldcs, quarter-decoded by
@@ -1778,12 +1948,16 @@ inline cudaStream_t hs_raw(CudaStream& s) noexcept { return static_cast<cudaStre
 // flag). STATOR_NO_V12_HEADSCREEN_FAST=1 restores the v0.8/v0.9 pass1_nvfp4{,_batch} kernels and launch geometry.
 inline bool hs_env_flag_set(const char* name) noexcept { return qw4_env_flag_set(name); }
 inline bool hs_v12_fast_enabled() noexcept { return !hs_env_flag_set("STATOR_NO_V12_HEADSCREEN_FAST"); }
+// v0.17 (read on EVERY launcher call via std::getenv, never cached): STATOR_NO_V17_HS_B16=1 restores the v0.12 256-thread
+// bucket-16 Tier-1 kernel and drops the dispatch-time prewarm.
+inline bool hs_v17_b16_enabled() noexcept { return !hs_env_flag_set("STATOR_NO_V17_HS_B16"); }
 
 constexpr uint32_t kHsXsOptIn       = 65536u;      // 16 rows * 2048 cols * 2 B (BF16 x staging, bucket 16)
 constexpr uint64_t kHsDefaultSmem   = 48u * 1024u; // static + dynamic SMEM available without any opt-in
 constexpr int      kHsMaxCachedDevs = 16;
 constexpr uint32_t kHsVarC1         = 1u;   // occupancy-cache variant: qw4_head_screen_pass1_nvfp4_v12
 constexpr uint32_t kHsVarBatchBase  = 100u; // + kBucket: qw4_head_screen_pass1_nvfp4_batch_v12<kBucket>
+constexpr uint32_t kHsVarB16V17     = 200u; // qw4_head_screen_pass1_nvfp4_b16_v17 (512 threads)
 
 std::atomic<uint32_t> g_hs_xs_cap_plus_one[kHsMaxCachedDevs]{}; // 0 = not armed, else accepted cap + 1
 
@@ -1825,7 +1999,7 @@ template <typename F> uint32_t hs_arm_opt_in(F* fn, uint32_t cap) noexcept {
 }
 
 // Accepted dynamic-SMEM cap (bytes) shared by every qw4_head_screen_pass1_nvfp4_batch_v12<kBucket> on the current
-// device (minimum over the 4 instantiations). Armed once per device on an UNCAPTURED stream (head_screen_build_draft_nvfp4
+// device (minimum over the 4 instantiations + the v0.17 512-thread bucket-16 kernel). Armed once per device on an UNCAPTURED stream (head_screen_build_draft_nvfp4
 // prewarm, or the first uncaptured launch); afterwards a lock-free atomic load after cudaGetDevice (capture-safe). A
 // cold call on a capturing stream returns 0 WITHOUT caching (=> default-SMEM staging or the __ldg path).
 uint32_t hs_xs_dyn_cap(cudaStream_t stream) noexcept {
@@ -1847,13 +2021,15 @@ uint32_t hs_xs_dyn_cap(cudaStream_t stream) noexcept {
     cap          = hs_arm_opt_in(detail::qw4_head_screen_pass1_nvfp4_batch_v12<4u>, cap);
     cap          = hs_arm_opt_in(detail::qw4_head_screen_pass1_nvfp4_batch_v12<8u>, cap);
     cap          = hs_arm_opt_in(detail::qw4_head_screen_pass1_nvfp4_batch_v12<16u>, cap);
+    cap          = hs_arm_opt_in(detail::qw4_head_screen_pass1_nvfp4_b16_v17, cap); // v0.17: same 64 KiB opt-in
     if (dev < kHsMaxCachedDevs) {
         g_hs_xs_cap_plus_one[dev].store(cap + 1u, std::memory_order_release);
     }
     return cap;
 }
 
-// Co-resident block budget (blocks/SM x SMs at 256 threads, `smem` dynamic bytes) per (device, variant, smem).
+// Co-resident block budget (blocks/SM x SMs at `threads` threads (256; v0.17 bucket-16 kernel: 512), `smem` dynamic
+// bytes) per (device, variant, smem); every variant id has exactly one block size.
 // Returns -1 when unknown (query failed, or cold on a capturing stream: no queries during capture, nothing cached),
 // 0 when the configuration cannot be resident at all, else the budget. Sizing a persistent grid-stride grid to the
 // budget avoids a partial second wave (e.g. bucket 16 with 64 KiB staging fits 1 block/SM, not the v0.9 4).
@@ -1868,7 +2044,8 @@ std::mutex         g_hs_occ_mu;
 HsOccEntry         g_hs_occ[kHsOccSlots]{};
 uint32_t           g_hs_occ_n = 0u;
 
-template <typename F> int64_t hs_resident_blocks(F* fn, uint32_t variant, uint32_t smem, cudaStream_t stream) noexcept {
+template <typename F>
+int64_t hs_resident_blocks(F* fn, uint32_t variant, uint32_t smem, cudaStream_t stream, int threads = 256) noexcept {
     int dev = -1;
     if (!hs_current_device(&dev)) {
         return -1;
@@ -1886,7 +2063,7 @@ template <typename F> int64_t hs_resident_blocks(F* fn, uint32_t variant, uint32
         return -1;
     }
     int per_sm = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, fn, 256, static_cast<size_t>(smem)) != cudaSuccess) {
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, fn, threads, static_cast<size_t>(smem)) != cudaSuccess) {
         (void)cudaGetLastError();
         return -1;
     }
@@ -1957,9 +2134,34 @@ void hs_launch_nvfp4_batch_v12(cudaStream_t cs, const Qw4BatchCtrl* d_ctrl, cons
         d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D, p.xs_bytes);
 }
 
+// v0.17 launch plan of qw4_head_screen_pass1_nvfp4_b16_v17 (batch_bucket 9..16, 512 threads). The kernel ALWAYS stages
+// x, so the plan is either staged (xs_bytes = batch_bucket * D * 2 within the default budget or the accepted opt-in
+// cap, and the 512-thread configuration can be resident) or xs_bytes = 0 => the caller keeps the v0.12 256-thread
+// kernel (bit-identical approx). Legacy grid min(ceil(V / 16), 192), clamped to the co-resident budget (1 block/SM).
+HsBatchPlan hs_plan_nvfp4_b16_v17(cudaStream_t cs, uint32_t batch_bucket, uint32_t V, uint32_t D) noexcept {
+    auto* const    fn       = detail::qw4_head_screen_pass1_nvfp4_b16_v17;
+    const uint32_t legacy   = std::min<uint32_t>((V + detail::kHsB16V17Warps - 1u) / detail::kHsB16V17Warps, 192u);
+    const uint64_t need     = uint64_t(batch_bucket) * D * 2u;
+    const uint64_t static_b = uint64_t(detail::kHsB16V17Warps) * detail::kHsB16V17Bucket * sizeof(unsigned long long);
+    HsBatchPlan    p;
+    p.xs_bytes = 0u;
+    p.grid     = legacy;
+    if (need == 0u || (need + static_b > kHsDefaultSmem && need > uint64_t(hs_xs_dyn_cap(cs)))) {
+        return p; // refused / cold capture / D too large => v0.12 kernel
+    }
+    const uint32_t xs = static_cast<uint32_t>(need);
+    const int64_t  r  = hs_resident_blocks(fn, kHsVarB16V17, xs, cs, static_cast<int>(detail::kHsB16V17Threads));
+    if (r == 0) {
+        return p; // cannot be resident at 512 threads => v0.12 kernel
+    }
+    p.xs_bytes = xs; // known budget, or unknown (cap validated => launchable)
+    p.grid     = hs_fit_grid(legacy, r);
+    return p;
+}
+
 // Startup prewarm on an UNCAPTURED stream: arms the opt-in cap and fills the occupancy cache for the c = 1 pass and
-// every batch_bucket 1..16 at this (V, D), so later CUDA-graph captures only perform cache lookups. Pure performance:
-// any failure here just leaves the lazy / legacy paths in place.
+// every batch_bucket 1..16 at this (V, D) (v0.17: + the 512-thread bucket-16 kernel for 9..16), so later CUDA-graph
+// captures only perform cache lookups. Pure performance: any failure here just leaves the lazy / legacy paths in place.
 void hs_v12_prewarm(cudaStream_t cs, uint32_t V, uint32_t D) noexcept {
     (void)hs_xs_dyn_cap(cs);
     (void)hs_c1_v12_grid(cs, V, D);
@@ -1972,8 +2174,30 @@ void hs_v12_prewarm(cudaStream_t cs, uint32_t V, uint32_t D) noexcept {
             (void)hs_plan_nvfp4_batch_v12<8u>(cs, bb, V, D);
         } else {
             (void)hs_plan_nvfp4_batch_v12<16u>(cs, bb, V, D);
+            (void)hs_plan_nvfp4_b16_v17(cs, bb, V, D);
         }
     }
+}
+
+// v0.17 dispatch-time prewarm: the build-time prewarm (head_screen_build_draft_nvfp4) may have run on another device,
+// before a cache reset, or never armed the v0.17 kernel; a bucket-16 plan made cold on a capturing stream would freeze
+// the __ldg path into the graph. Every batched launcher call therefore re-runs hs_v12_prewarm once per (device, D) on
+// the first UNCAPTURED call (afterwards: cudaGetDevice + one atomic load, capture-safe). Cold + capturing => no-op.
+std::atomic<uint32_t> g_hs_v17_prewarm_d_plus_one[kHsMaxCachedDevs]{};
+
+void hs_v17_dispatch_prewarm(cudaStream_t cs, uint32_t V, uint32_t D) noexcept {
+    int dev = -1;
+    if (!hs_current_device(&dev) || dev >= kHsMaxCachedDevs) {
+        return;
+    }
+    if (g_hs_v17_prewarm_d_plus_one[dev].load(std::memory_order_acquire) == D + 1u) {
+        return;
+    }
+    if (!hs_stream_uncaptured(cs)) {
+        return;
+    }
+    hs_v12_prewarm(cs, V, D);
+    g_hs_v17_prewarm_d_plus_one[dev].store(D + 1u, std::memory_order_release);
 }
 
 } // namespace
@@ -2166,6 +2390,20 @@ Status qw4_head_screen_batch(CudaStream& s, const HeadScreenState& st, const Qw4
                 hs_launch_nvfp4_batch_v12<4u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D);
             } else if (batch_bucket <= 8u) {
                 hs_launch_nvfp4_batch_v12<8u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D);
+            } else if (hs_v17_b16_enabled()) {
+                // v0.17: 512-thread bucket-16 kernel on the shared staged x (bit-identical approx); the v0.12 kernel
+                // whenever the staged 512-thread plan is not launchable.
+                hs_v17_dispatch_prewarm(cs, V, D);
+                const HsBatchPlan p17 = hs_plan_nvfp4_b16_v17(cs, batch_bucket, V, D);
+                if (p17.xs_bytes != 0u) {
+                    detail::qw4_head_screen_pass1_nvfp4_b16_v17<<<dim3(p17.grid), dim3(detail::kHsB16V17Threads),
+                                                                  p17.xs_bytes, cs>>>(d_ctrl, nwq, nsb, nsr, xp, approx,
+                                                                                      work_arr, batch_bucket, V, D);
+                    e = cudaGetLastError();
+                    if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_pass1_nvfp4_b16_v17");
+                } else {
+                    hs_launch_nvfp4_batch_v12<16u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D);
+                }
             } else {
                 hs_launch_nvfp4_batch_v12<16u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D);
             }
@@ -2359,6 +2597,27 @@ Status head_screen_read_work(CudaStream& s, const HeadScreenState& st, Qw4HeadSc
     Status r = s.copy_d2h_async(out, st.work.view(0, sizeof(Qw4HeadScreenWork)), sizeof(Qw4HeadScreenWork));
     if (!r.ok()) return r;
     return s.synchronize();
+}
+
+// Test-only (v0.17 `LOCAL: 0` / register-budget runtime evidence, declared by the property test that uses it):
+// cudaFuncAttributes of qw4_head_screen_pass1_nvfp4_b16_v17 (localSizeBytes, numRegs, maxThreadsPerBlock).
+Status head_screen_v17_b16_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t* max_threads) {
+    cudaFuncAttributes fa{};
+    const cudaError_t  e = cudaFuncGetAttributes(&fa, detail::qw4_head_screen_pass1_nvfp4_b16_v17);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        return hs_cuda_fail(e, "cudaFuncGetAttributes(qw4_head_screen_pass1_nvfp4_b16_v17)");
+    }
+    if (local_bytes != nullptr) {
+        *local_bytes = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+    }
+    if (num_regs != nullptr) {
+        *num_regs = fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u;
+    }
+    if (max_threads != nullptr) {
+        *max_threads = fa.maxThreadsPerBlock > 0 ? static_cast<uint32_t>(fa.maxThreadsPerBlock) : 0u;
+    }
+    return Status::Ok();
 }
 
 } // namespace stator::qwen4
