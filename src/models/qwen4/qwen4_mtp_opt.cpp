@@ -44,6 +44,66 @@ void AcceptanceTracker::observe(uint32_t accepted_drafts, uint32_t proposed) noe
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// v0.17 AdaptiveK3Tracker
+// ---------------------------------------------------------------------------------------------------------------
+void AdaptiveK3Tracker::configure(uint32_t ceiling) noexcept {
+    ceiling_ = ceiling == 0u ? 0u : std::min(ceiling, kMaxK3);
+    reset();
+}
+
+void AdaptiveK3Tracker::reset() noexcept {
+    k_        = std::min(kBaseK, ceiling_);
+    p_        = kInitQ16;
+    n_        = 0;
+    switches_ = 0;
+}
+
+void AdaptiveK3Tracker::observe(uint32_t accepted_drafts, uint32_t drafted) noexcept {
+    if (ceiling_ == 0u || drafted == 0u) {
+        return;
+    }
+    const uint32_t acc = std::min(accepted_drafts, drafted);
+    // Truncating division toward zero: p stays inside [0, kOne], hit never lowers it, miss never raises it.
+    for (uint32_t i = 0; i < acc; ++i) {
+        p_ += (kOne - p_) / (int32_t{1} << kAlphaShift);
+    }
+    if (acc < drafted) {
+        p_ += (0 - p_) / (int32_t{1} << kAlphaShift);
+    }
+    const uint32_t obs = acc + (acc < drafted ? 1u : 0u);
+    n_                 = (n_ > 0x7FFFFFFFu - obs) ? 0x7FFFFFFFu : n_ + obs;
+
+    uint32_t nk = k_;
+    if (k_ == 2u && ceiling_ >= 3u && n_ >= kMinObs && p_ >= kPromoteQ16) {
+        nk = 3u;
+    } else if (k_ == 3u && p_ <= kDemoteQ16) {
+        nk = 2u;
+    } else if (k_ == 2u && n_ >= kMinObs && p_ <= kLowDemoteQ16) {
+        nk = 1u;
+    } else if (k_ == 1u && ceiling_ >= 2u && p_ >= kLowPromoteQ16) {
+        nk = 2u;
+    }
+    if (nk != k_) {
+        k_ = nk;
+        ++switches_;
+    }
+}
+
+namespace {
+
+// Same semantics as qw4_env_flag_set: set, non-empty and not exactly "0" => rollback.
+bool v17_env_flag_set(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+
+} // namespace
+
+bool mtp_adapt_k3_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V17_MTP_ADAPT_K3"); }
+bool hc_up_mix_v2_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V17_HC_UP_V2"); }
+bool gdn_conv_gates_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V17_GDN_CONV_GATES"); }
+
+// ---------------------------------------------------------------------------------------------------------------
 // Environment parsing (pure) + reader
 // ---------------------------------------------------------------------------------------------------------------
 MtpEnvK parse_mtp_k_env(const char* value) noexcept {
@@ -80,6 +140,7 @@ Qwen4MtpOptimizer::Config Qwen4MtpOptimizer::config_from_environment(uint32_t en
     c.engine_k = std::min(engine_k, kMaxMtpK);
     c.v02      = !parse_no_v02_mtp_env(std::getenv("STATOR_NO_V02_MTP"));
     c.env      = parse_mtp_k_env(std::getenv("STATOR_QWEN4_MTP_K"));
+    c.adapt_k3 = mtp_adapt_k3_enabled();
     return c;
 }
 
@@ -93,6 +154,7 @@ void Qwen4MtpOptimizer::apply(const Config& cfg) noexcept {
     fixed_k_        = 0;
     max_k_          = 0;
     tracker_.configure(0);
+    k3_.configure(0);
     if (cfg_.engine_k == 0u) {
         return; // no MTP head in this engine
     }
@@ -115,19 +177,22 @@ void Qwen4MtpOptimizer::apply(const Config& cfg) noexcept {
     adaptive_ = true;
     max_k_    = std::min(kDefaultMtpK, cfg_.engine_k); // v0.9: ceiling min(2, engine_k)
     tracker_.configure(max_k_);
+    // v0.17: K3 ceiling min(3, engine_k) (always configured in adaptive mode so set_adapt_k3 can flip it live).
+    k3_.configure(std::min(AdaptiveK3Tracker::kMaxK3, cfg_.engine_k));
 }
 
 uint32_t Qwen4MtpOptimizer::select_k(uint32_t cap) const noexcept {
     if (max_k_ == 0u || cap == 0u) {
         return 0u;
     }
-    const uint32_t base = adaptive_ ? tracker_.current_k() : fixed_k_;
+    const uint32_t base = !adaptive_ ? fixed_k_ : (adapt_k3_active() ? k3_.current_k() : tracker_.current_k());
     return std::min({base, cap, kMaxMtpK});
 }
 
 void Qwen4MtpOptimizer::observe(uint32_t accepted_drafts, uint32_t ran_k) noexcept {
     if (adaptive_) {
         tracker_.observe(accepted_drafts, ran_k);
+        k3_.observe(accepted_drafts, ran_k);
     }
 }
 

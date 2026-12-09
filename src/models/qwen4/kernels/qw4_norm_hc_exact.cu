@@ -20,10 +20,13 @@
 
 #include "qw4_common.cuh"
 
+#include "models/qwen4/qwen4_mtp_opt.hpp" // v0.17 hc_up_mix_v2 dispatcher declaration
+
 #include <cuda_fp16.h>
 
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace stator::qwen4::detail {
 
@@ -494,6 +497,162 @@ __global__ void qw4_hc_up_mix_nvfp4(const uint16_t* a, const uint8_t* w, const u
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// v0.17 qw4_hc_up_mix_v2 (rollback: STATOR_NO_V17_HC_UP_V2=1, gated by the caller). c = 1 decode / verify HcRead tail:
+//   (1) qw4_hc_lowrank_act folded in: the block stages a_e = rA(silu(rA(d_e / hc))) (exact qw4_hc_lowrank_act element
+//       math, BF16-rounded, then widened to FP32 exactly as v1 widens the BF16 `a` it reads) straight from `d`; the
+//       x == 0 block of every grid.y slice mirrors those BF16 `a` rows to `a_out` (optional) and, iff has_inj, writes
+//       inj_s = 2 * rA(sigmoid(rA(raw_s / hc))) for its rows (has_inj == 0 never touches `inj`).
+//   (2) (column, stream) parallel: one L = rank / 32 lane group per (column c, stream s) instead of per column, so the
+//       grid has hc x more lane groups (one stream's packed weights per lane instead of kHc). Each group runs the v1
+//       per-stream sequence verbatim (same chunk, same dequant, same fmaf order, same L-lane xor tree, same u rounding,
+//       M_s = rA(sigmoid(u_s)), P_s = rA(M_s * N_s)); P_s lands in SMEM and ONE thread per (row, column) forms
+//       acc = 0 + P_0 + .. + P_{hc-1} (__fadd_rn, ascending s), x_in = rA(acc / float(hc)) => BITWISE == v1.
+//   (3) N_s for every row of the slice is loaded into registers BEFORE the staging barrier (latency hidden behind the
+//       activation staging); every per-row register array is indexed by compile-time constants (rows loop unrolled
+//       x kHcUpMixRowsPerBlock with block-uniform guards) => LOCAL: 0.
+// Block: kHcUpMixV2Threads threads = G = 128 / L lane groups = (G / kHc) columns x kHc stream slots (slots >= hc are
+// dummies that still join every shuffle and never store). Grid (ceil(D / (G / kHc)), ceil(rows / 4)).
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kHcUpMixV2Threads   = 128u;
+inline constexpr uint32_t kHcUpMixV2MaxGroups = kHcUpMixV2Threads / 2u; // L >= 2 (rank >= 64)
+
+template <uint32_t kHc>
+__global__ void __launch_bounds__(kHcUpMixV2Threads)
+    qw4_hc_up_mix_v2(const uint16_t* d, const uint16_t* inj_raw, uint16_t* inj, uint16_t* a_out, const uint8_t* w,
+                     const uint8_t* sb, const float* s_tensor, const uint16_t* nrm, uint16_t* out, Qw4HcUpMixParams p,
+                     Qw4HcActParams ap) {
+    extern __shared__ float4 qw4h_sa[]; // [nr][rank / 4] FP32, swizzled float4 slots (same layout as v1)
+    __shared__ float qw4h_sp[kHcUpMixRowsPerBlock * kHcUpMixV2MaxGroups]; // P_s per (row, lane group)
+    const uint32_t tid = threadIdx.x;
+    const uint32_t K   = p.rank;
+    const uint32_t nf4 = K >> 2;
+    const uint32_t r0  = blockIdx.y * kHcUpMixRowsPerBlock;
+    const uint32_t nr  = qw4_minu(kHcUpMixRowsPerBlock, p.rows - r0); // block-uniform, >= 1
+    const uint32_t hc  = p.hc_count;
+
+    const uint32_t L    = K >> 5;                  // lanes per (column, stream) group
+    const uint32_t G    = kHcUpMixV2Threads / L;   // lane groups per block
+    const uint32_t cpb  = G / kHc;                 // columns per block (>= 1: L <= 16, kHc <= 8)
+    const uint32_t li   = tid & (L - 1u);
+    const uint32_t g    = tid / L;
+    const uint32_t slot = g / cpb;                 // stream slot 0..kHc-1
+    const uint32_t ci   = g - slot * cpb;
+    const uint32_t col  = blockIdx.x * cpb + ci;
+    const uint32_t c    = qw4_minu(col, p.d_model - 1u); // tail groups recompute the last column (never stored)
+    const uint32_t s    = qw4_minu(slot, hc - 1u);       // dummy slots recompute the last stream (never stored)
+    const bool     lead = li == 0u && slot < hc && col < p.d_model;
+    const float    ts   = (s_tensor != nullptr) ? s_tensor[0] : p.tensor_scale;
+
+    // Weight chunk + block scales of (s, c) first (in flight across the staging barrier); same loads as v1.
+    const uint64_t n  = uint64_t(s) * p.d_model + c;
+    const uint4    wq = __ldg(reinterpret_cast<const uint4*>(w + n * (K >> 1)) + li);
+    const uint16_t s2 = __ldg(reinterpret_cast<const uint16_t*>(sb + n * (K >> 4)) + li);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint32_t hs;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(hs) : "h"(s2));
+    const uint32_t sbv0 = (hs & 0x0000FFFFu) | (hs << 16);
+    const uint32_t sbv1 = (hs >> 16) | (hs & 0xFFFF0000u);
+#else
+    const float sbv0 = qw4_e4m3_to_f32(uint32_t(s2) & 0xFFu);
+    const float sbv1 = qw4_e4m3_to_f32(uint32_t(s2) >> 8);
+#endif
+
+    // N_s rows of this slice into registers before the barrier (lead lanes only; constant indices).
+    float nv[kHcUpMixRowsPerBlock];
+#pragma unroll
+    for (uint32_t r = 0u; r < kHcUpMixRowsPerBlock; ++r) {
+        nv[r] = 0.0f;
+        if (lead && r < nr) {
+            nv[r] = qw4_bf2f(nrm[uint64_t(r0 + r) * p.n_row_stride + uint64_t(s) * p.d_model + c]);
+        }
+    }
+
+    // qw4_hc_lowrank_act (a part) staged as FP32 of the BF16-rounded activation.
+    const float hcf    = float(ap.hc_count);
+    const bool  mirror = blockIdx.x == 0u && a_out != nullptr;
+    float*      sa1    = reinterpret_cast<float*>(qw4h_sa);
+    for (uint32_t i = tid; i < nr * K; i += kHcUpMixV2Threads) {
+        const uint32_t r  = i / K;
+        const uint32_t e  = i - r * K;
+        const float    dv = qw4_bf2f(__ldg(d + uint64_t(r0 + r) * ap.d_stride + e));
+        const float    dq = qw4_rA(dv / hcf);
+        const uint16_t ab = qw4_f2bf(qw4_silu(dq));
+        const uint32_t f  = e >> 2;
+        sa1[(r * nf4 + qw4h_f32_slot(f >> 3, f & 7u)) * 4u + (e & 3u)] = qw4_bf2f(ab);
+        if (mirror) {
+            a_out[uint64_t(r0 + r) * ap.a_stride + e] = ab;
+        }
+    }
+    // qw4_hc_lowrank_act (inj part), x == 0 block of each row slice.
+    if (blockIdx.x == 0u && ap.has_inj != 0u && inj != nullptr) {
+        for (uint32_t i = tid; i < nr * ap.hc_count; i += kHcUpMixV2Threads) {
+            const uint32_t r   = i / ap.hc_count;
+            const uint32_t j   = i - r * ap.hc_count;
+            const float    raw = qw4_bf2f(inj_raw[uint64_t(r0 + r) * ap.inj_in_stride + j]);
+            const float    q   = qw4_rA(raw / hcf);
+            inj[uint64_t(r0 + r) * ap.inj_out_stride + j] = qw4_f2bf(__fmul_rn(2.0f, qw4_rA(qw4_sigmoid(q))));
+        }
+    }
+    __syncthreads();
+
+    const uint32_t qp[4] = {wq.x, wq.y, wq.z, wq.w};
+#pragma unroll
+    for (uint32_t r = 0u; r < kHcUpMixRowsPerBlock; ++r) {
+        if (r < nr) { // block-uniform: every lane joins the shuffles below
+            const float4* xr = qw4h_sa + r * nf4;
+            float         a0 = 0.0f;
+            float         a1 = 0.0f;
+#pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                float wf[8];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+                qw4h_dq8_h2(qp[q], (q >> 1) == 0u ? sbv0 : sbv1, wf);
+#else
+                qw4h_dq8_scalar(qp[q], (q >> 1) == 0u ? sbv0 : sbv1, wf);
+#endif
+                const float4 lo    = xr[qw4h_f32_slot(li, 2u * q)];
+                const float4 hi    = xr[qw4h_f32_slot(li, 2u * q + 1u)];
+                const float  xf[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+                float        t     = (q < 2u) ? a0 : a1;
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    t = fmaf(wf[j], xf[j], t);
+                }
+                if (q < 2u) {
+                    a0 = t;
+                } else {
+                    a1 = t;
+                }
+            }
+            float v = __fadd_rn(a0, a1);
+            for (uint32_t off = L >> 1; off != 0u; off >>= 1) {
+                v = __fadd_rn(v, __shfl_xor_sync(kQw4FullMask, v, off));
+            }
+            const uint16_t u = qw4_f2bf(__fmul_rn(v, ts));
+            if (lead) {
+                const float m = qw4_rA(qw4_sigmoid(qw4_bf2f(u)));
+                qw4h_sp[r * kHcUpMixV2MaxGroups + g] = qw4_rA(__fmul_rn(m, nv[r]));
+            }
+        }
+    }
+    __syncthreads();
+
+    // Ascending-s combine, one thread per (row, column) of the block.
+    for (uint32_t i = tid; i < nr * cpb; i += kHcUpMixV2Threads) {
+        const uint32_t r  = i / cpb;
+        const uint32_t cc = i - r * cpb;
+        const uint32_t oc = blockIdx.x * cpb + cc;
+        if (oc < p.d_model) {
+            float acc = 0.0f;
+            for (uint32_t ss = 0u; ss < hc; ++ss) {
+                acc = __fadd_rn(acc, qw4h_sp[r * kHcUpMixV2MaxGroups + ss * cpb + cc]);
+            }
+            out[uint64_t(r0 + r) * p.out_stride + oc] = qw4_f2bf(acc / float(hc));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // qw4_hc_write. Grid (ceil(D / 256), rows) x 256.
 // ---------------------------------------------------------------------------------------------------------------
 __global__ void qw4_hc_write(uint16_t* hx, const uint16_t* y, const uint16_t* inj, Qw4HcWriteParams p) {
@@ -629,6 +788,29 @@ cudaError_t launch_hc_up_mix_nvfp4(cudaStream_t s, const Qw4HcUpMixParams& p, co
     return cudaGetLastError();
 }
 
+// v0.17. Preconditions (validated by stator::qwen4::hc_up_mix_v2): hc_up_mix_nvfp4_shape_ok, w 16-byte aligned, sb
+// 2-byte aligned, ap.{rows, rank, hc_count} == p.{rows, rank, hc_count}. Dynamic SMEM <= 8 KiB (no opt-in attribute:
+// CUDA-Graph-capture safe).
+cudaError_t launch_hc_up_mix_v2(cudaStream_t s, const Qw4HcUpMixParams& p, const Qw4HcActParams& ap,
+                                const uint16_t* d, const uint16_t* inj_raw, uint16_t* inj, uint16_t* a_out,
+                                const uint8_t* w, const uint8_t* sb, const float* s_tensor, const uint16_t* nrm,
+                                uint16_t* out) {
+    const uint32_t L    = p.rank >> 5;
+    const uint32_t G    = kHcUpMixV2Threads / L;
+    const uint32_t kHc  = (p.hc_count == 4u) ? 4u : 8u;
+    const uint32_t cpb  = G / kHc;
+    const dim3     grid(qw4_ceil_div(p.d_model, cpb), qw4_ceil_div(p.rows, kHcUpMixRowsPerBlock));
+    const size_t   smem = size_t(qw4_minu(p.rows, kHcUpMixRowsPerBlock)) * p.rank * sizeof(float);
+    if (kHc == 4u) {
+        qw4_hc_up_mix_v2<4u><<<grid, dim3(kHcUpMixV2Threads), smem, s>>>(d, inj_raw, inj, a_out, w, sb, s_tensor, nrm,
+                                                                         out, p, ap);
+    } else {
+        qw4_hc_up_mix_v2<8u><<<grid, dim3(kHcUpMixV2Threads), smem, s>>>(d, inj_raw, inj, a_out, w, sb, s_tensor, nrm,
+                                                                         out, p, ap);
+    }
+    return cudaGetLastError();
+}
+
 cudaError_t launch_hc_write(cudaStream_t s, const Qw4HcWriteParams& p, uint16_t* x, const uint16_t* y,
                             const uint16_t* inj) {
     qw4_hc_write<<<dim3(qw4_ceil_div(p.d_model, 256u), p.rows), dim3(256), 0, s>>>(x, y, inj, p);
@@ -648,3 +830,93 @@ cudaError_t launch_rope64(cudaStream_t s, const Qw4RopeParams& p, const uint16_t
 }
 
 } // namespace stator::qwen4::detail
+
+// ===============================================================================================================
+// v0.17 Status dispatchers (declared in qwen4_mtp_opt.hpp)
+// ===============================================================================================================
+namespace stator::qwen4 {
+
+namespace {
+
+Status hcv2_bad(const char* msg) { return Status::Err(ErrorCode::InvalidArgument, std::string("hc_up_mix_v2: ") + msg); }
+
+bool hcv2_has(const BufferView& v, uint64_t bytes) noexcept { return v.valid() && v.size >= bytes; }
+
+bool hcv2_aligned(const BufferView& v, uint64_t a) noexcept { return (v.dev_addr % a) == 0u; }
+
+bool hcv2_overlaps(const BufferView& a, const BufferView& b) noexcept {
+    return a.dev_addr < b.dev_addr + b.size && b.dev_addr < a.dev_addr + a.size;
+}
+
+} // namespace
+
+Status hc_up_mix_v2(CudaStream& s, const HcReadArgs& act, const HcUpMixNvfp4Args& up) {
+    if (!hc_up_mix_nvfp4_shape_ok(up.rows, up.d_model, up.hc_count, up.rank)) {
+        return hcv2_bad("bad shape (rank 64 | 128 | 256 | 512, hc_count 1..8, rows >= 1)");
+    }
+    if (act.rows != up.rows || act.rank != up.rank || act.hc_count != up.hc_count) {
+        return hcv2_bad("act / up rows, rank or hc_count differ");
+    }
+    const uint32_t W = up.hc_count * up.d_model;
+    if (!hcv2_has(act.d, uint64_t(up.rows) * up.rank * 2u)) {
+        return hcv2_bad("d view too small");
+    }
+    if (act.a.valid() && (!hcv2_has(act.a, uint64_t(up.rows) * up.rank * 2u) || hcv2_overlaps(act.a, act.d))) {
+        return hcv2_bad("a mirror view too small or aliases d");
+    }
+    if (act.has_inj && (!hcv2_has(act.inj_raw, uint64_t(up.rows) * up.hc_count * 2u) ||
+                        !hcv2_has(act.inj, uint64_t(up.rows) * up.hc_count * 2u))) {
+        return hcv2_bad("inj_raw / inj view too small");
+    }
+    if (!hcv2_has(up.w_up, uint64_t(W) * (up.rank / 2u)) || !hcv2_aligned(up.w_up, 16u)) {
+        return hcv2_bad("w_up view too small or not 16-byte aligned");
+    }
+    if (!hcv2_has(up.s_block, uint64_t(W) * (up.rank / 16u)) || !hcv2_aligned(up.s_block, 2u)) {
+        return hcv2_bad("s_block view too small or not 2-byte aligned");
+    }
+    if (up.s_tensor.valid() && (up.s_tensor.size < 4u || !hcv2_aligned(up.s_tensor, 4u))) {
+        return hcv2_bad("s_tensor must be F32 [1]");
+    }
+    if (!hcv2_has(up.normed, uint64_t(up.rows) * W * 2u) || !hcv2_has(up.x_in, uint64_t(up.rows) * up.d_model * 2u)) {
+        return hcv2_bad("normed / x_in view too small");
+    }
+    if (hcv2_overlaps(up.x_in, act.d) || hcv2_overlaps(up.x_in, up.normed)) {
+        return hcv2_bad("x_in aliases d / normed");
+    }
+    // Exactly the params Qwen4Kernels::hc_lowrank_act / hc_up_mix_nvfp4 build.
+    const Qw4HcActParams   ap{up.rows, up.rank, up.hc_count, up.rank, up.rank, up.hc_count, up.hc_count,
+                            act.has_inj ? 1u : 0u};
+    const Qw4HcUpMixParams p{up.rows, up.d_model, up.hc_count, up.rank, up.rank, W, up.d_model, up.tensor_scale};
+    const cudaError_t      e = detail::launch_hc_up_mix_v2(
+        static_cast<cudaStream_t>(s.raw_stream()), p, ap, act.d.dev_ptr<const uint16_t>(),
+        act.has_inj ? act.inj_raw.dev_ptr<const uint16_t>() : nullptr, act.has_inj ? act.inj.dev_ptr<uint16_t>() : nullptr,
+        act.a.valid() ? act.a.dev_ptr<uint16_t>() : nullptr, up.w_up.dev_ptr<const uint8_t>(),
+        up.s_block.dev_ptr<const uint8_t>(), up.s_tensor.valid() ? up.s_tensor.dev_ptr<const float>() : nullptr,
+        up.normed.dev_ptr<const uint16_t>(), up.x_in.dev_ptr<uint16_t>());
+    if (e != cudaSuccess) {
+        return Status::Err(ErrorCode::CudaError, std::string("hc_up_mix_v2: ") + cudaGetErrorString(e));
+    }
+    return Status::Ok();
+}
+
+Status hc_up_mix_v2_max_local_bytes(uint32_t* out) {
+    if (out == nullptr) {
+        return hcv2_bad("null out");
+    }
+    uint32_t           mx = 0;
+    cudaFuncAttributes fa{};
+    for (int i = 0; i < 2; ++i) {
+        const cudaError_t e = (i == 0) ? cudaFuncGetAttributes(&fa, detail::qw4_hc_up_mix_v2<4u>)
+                                       : cudaFuncGetAttributes(&fa, detail::qw4_hc_up_mix_v2<8u>);
+        if (e != cudaSuccess) {
+            (void)cudaGetLastError();
+            return Status::Err(ErrorCode::CudaError, std::string("hc_up_mix_v2 attrs: ") + cudaGetErrorString(e));
+        }
+        const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+        mx                = lb > mx ? lb : mx;
+    }
+    *out = mx;
+    return Status::Ok();
+}
+
+} // namespace stator::qwen4

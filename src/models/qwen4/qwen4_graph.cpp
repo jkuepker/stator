@@ -483,6 +483,7 @@ struct Qwen4Engine::Impl {
 
     Status hc_read(const HcWeights& hw, uint64_t row0, uint32_t rows, bool inj, const BufferView& x_in,
                    bool allow_tc = false) {
+        if (hc_up_v2_ok(hw.up, rows, allow_tc)) return hc_read_up_v2(hw, row0, rows, inj, x_in, allow_tc); // v0.17
         HcReadArgs a{};
         a.x = sc.X.view(row0 * W * 2);
         a.w_norm = hw.norm; a.w_down = hw.down; a.w_up = hw.up; a.w_inj = hw.inject;
@@ -600,6 +601,37 @@ struct Qwen4Engine::Impl {
                !(allow_tc && rows >= nvfp4::kDenseW4A8MinRows) &&
                hc_up_mix_nvfp4_shape_ok(rows, D, HC, mc.hc_lowrank) &&
                (up.w.dev_addr % 16u) == 0u && (up.s_block.dev_addr % 2u) == 0u;
+    }
+
+    // v0.17 (rollback STATOR_NO_V17_HC_UP_V2=1, re-read per call): c = 1 decode / verify (rows <= 4) HcRead whose
+    // qw4_hc_lowrank_act is folded into the (column, stream)-parallel qw4_hc_up_mix_v2 (-1 launch per HcRead). Only
+    // where hc_read would take its split path with down_preq == false and the v0.11 fused tail (an NVFP4 `up` always
+    // selects the split path; down_preq needs rows >= 32). Also taken by batched decode buckets of <= 4 rows.
+    bool hc_up_v2_ok(const DenseWeight& up, uint32_t rows, bool allow_tc) const {
+        return rows <= kHcUpMixRowsPerBlock && hc_up_mix_v2_enabled() && hc_up_fuse_ok(up, rows, allow_tc);
+    }
+
+    // Bitwise == hc_read's split path for the same arguments: rmsnorm -> gemv(down) [-> gemv(inject)] ->
+    // hc_lowrank_act -> hc_up_mix_nvfp4, with the last two replaced by ONE hc_up_mix_v2 launch.
+    Status hc_read_up_v2(const HcWeights& hw, uint64_t row0, uint32_t rows, bool inj, const BufferView& x_in,
+                         bool allow_tc) {
+        RmsNormArgs n{};
+        n.x = sc.X.view(row0 * W * 2); n.w = hw.norm; n.y = sc.normed.view(); n.rows = rows; n.n_seg = HC;
+        n.seg_len = D; n.w_len = W; n.add_one = true; n.eps = HcReadArgs{}.eps;
+        Q4_TRY(k.rmsnorm(*stream, n));
+        Q4_TRY(gemv(sc.normed.view(), hw.down, sc.hd.view(), rows, mc.hc_lowrank, W, false, false, allow_tc, false));
+        if (inj) {
+            Q4_TRY(gemv(sc.normed.view(), hw.inject, sc.inj_raw.view(), rows, HC, W, false, false,
+                        allow_tc && rows > 16u));
+        }
+        HcReadArgs a{};
+        a.d = sc.hd.view(); a.a = sc.ha.view(); a.inj_raw = sc.inj_raw.view(); a.inj = sc.inj.view();
+        a.rows = rows; a.d_model = D; a.hc_count = HC; a.rank = mc.hc_lowrank; a.has_inj = inj;
+        HcUpMixNvfp4Args f{};
+        f.w_up = hw.up.w; f.s_block = hw.up.s_block; f.s_tensor = hw.up.s_tensor;
+        f.normed = sc.normed.view(); f.x_in = x_in;
+        f.rows = rows; f.d_model = D; f.hc_count = HC; f.rank = mc.hc_lowrank; f.tensor_scale = 1.0f;
+        return hc_up_mix_v2(*stream, a, f);
     }
 
     uint32_t slot_index_of(const Qwen4SlotState* st) const noexcept {
@@ -880,11 +912,16 @@ struct Qwen4Engine::Impl {
         if (verify && rows > 1) {
             ca.write_tape = true; ca.tape = tape; ca.tape_row_bytes = trb; ca.tape_mixed_off = gdn_tape_mixed_off(Hk, Hv);
         }
-        Q4_TRY(k.gdn_conv(*stream, ca));
         GdnGatesArgs gg{};
         gg.a = sc.ga.view(); gg.b = sc.gb.view(); gg.a_log = G.a_log; gg.dt_bias = G.dt_bias;
         gg.beta = sc.beta.view(); gg.g = sc.g.view(); gg.rows = rows; gg.hv = Hv;
-        Q4_TRY(k.gdn_gates(*stream, gg));
+        if (rows <= QW4_MAX_ROWS && gdn_conv_gates_enabled()) {
+            // v0.17 (rollback STATOR_NO_V17_GDN_CONV_GATES=1, re-read per call): conv + gates in one launch, bitwise.
+            Q4_TRY(gdn_conv_gates(*stream, ca, gg));
+        } else {
+            Q4_TRY(k.gdn_conv(*stream, ca));
+            Q4_TRY(k.gdn_gates(*stream, gg));
+        }
         const BufferView S = st.gdn_state[st.gdn_cur].slice(L.sub * ss, ss);
         if (p.mode == Mode::Prompt) {
             for (uint32_t o = 0; o < rows; o += kGdnChunkCallTokens) {
@@ -1776,6 +1813,7 @@ struct Qwen4Engine::Impl {
         // A step emits at most K + 1 tokens: never draft past the remaining token budget (max_tokens == 0 => unlimited).
         const uint32_t budget = remaining_tokens(a);
         const uint32_t cap = std::min({room, kMaxSpecDraft, budget > 0u ? budget - 1u : 0u});
+        mtp_opt.set_adapt_k3(mtp_adapt_k3_enabled()); // v0.17 adaptive K 2 -> 3 (STATOR_NO_V17_MTP_ADAPT_K3, live)
         const uint32_t K = mtp_opt.is_v02_enabled() ? mtp_opt.select_k(cap) : std::min(spec_k, cap);
         if (K == 0) return Status::Err(ErrorCode::ContextOverflow, "qwen4: no room for a speculative step");
         const uint32_t R_rows = K + 1u;
