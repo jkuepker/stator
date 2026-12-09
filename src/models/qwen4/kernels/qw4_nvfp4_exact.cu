@@ -35,6 +35,12 @@
 // qw4_nvfp4_swiglu_v16_b16: chunk-tiled <= 32 KiB BF16 staging, L <= 64; STATOR_NO_V12_B16_SINGLE_READ=1 -> v0.11.0
 // passes, same bits). (b) routed gate_up at I = 512 / D = 2048 uses 32 lanes instead of 64 (two chunks per lane, no
 // cross-warp reduction; STATOR_NO_V12_MOE_GU_L32=1 -> 64 lanes). Rows-exact either way.
+//
+// v0.17.0 (flags re-read via std::getenv on every launcher call): (a) STATOR_NO_V17_B16_SINGLE_L128=1 rollback: 9..16-row
+// GEMV projections with L = nvfp4_v16_lanes(n, k) in {128, 256} also take the single-read qw4_nvfp4_gemv_v16_b16 (row
+// groups of 4 (L = 128) / 2 (L = 256) rows x L chunks = 32 KiB) instead of two v0.11.0 `<8, true>` weight passes.
+// (b) STATOR_NO_V17_B16_N2=1 rollback: the single-read GEMV computes 2 weight rows per row group (one activation LDS +
+// unpack feeds both). L and every per-(n, row) fmaf sequence are unchanged => row t BITWISE == a 1-row launch.
 
 #include "qw4_nvfp4_dispatch.hpp"
 
@@ -45,6 +51,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -1462,72 +1469,184 @@ __device__ __forceinline__ void qw4n_b16_stage(uint4* tile, const uint16_t* x, u
     __syncthreads();
 }
 
-// One weight chunk (wq, ws) applied to rows [A0, A1) staged at tile position cc (row a at uint4 (a - A0) * rv):
-// q = 0..3, rows ascending, fmaf j = 0..7 -- exactly qw4n_v16_body's per-row sequence. The launcher guarantees
+// NB (1 | 2) weight chunks (wq[m], ws[m]: the same chunk index of NB different weight rows) applied to activation rows
+// [A0, A1) staged at tile position cc (row a at uint4 (a - A0) * rv): q = 0..3, rows ascending, fmaf j = 0..7 into
+// a0[m][a] (q < 2) / a1[m][a] (q >= 2) -- for every (m, a) exactly qw4n_v16_body's per-row sequence. v0.17 N-blocking
+// (NB = 2) shares ONE tile LDS.128 + BF16 unpack per activation row between both weight rows; the per-(m, a) fmaf
+// chain is untouched, so every (weight row, activation row) result is bitwise that of NB = 1. The launcher guarantees
 // R >= 9, so rows 0..8 carry no predicate; rows a >= R are skipped (EXACT: none).
-template <uint32_t A0, uint32_t A1, uint32_t NR, bool EXACT>
-__device__ __forceinline__ void qw4n_b16_chunk(const uint4* tile, uint32_t rv, uint32_t cc, uint4 wq, uint16_t ws,
-                                               uint32_t R, float (&a0)[NR], float (&a1)[NR]) {
+template <uint32_t A0, uint32_t A1, uint32_t NB, uint32_t NR, bool EXACT>
+__device__ __forceinline__ void qw4n_b16_chunk(const uint4* tile, uint32_t rv, uint32_t cc, const uint4 (&wq)[NB],
+                                               const uint16_t (&ws)[NB], uint32_t R, float (&a0)[NB][NR],
+                                               float (&a1)[NB][NR]) {
     static_assert(A0 < A1 && A1 <= NR, "b16 row range");
+    static_assert(NB == 1u || NB == 2u, "b16 N-blocking is 1 or 2 weight rows");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    uint32_t hs;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(hs) : "h"(ws));
-    const uint32_t sb[2] = {(hs & 0x0000FFFFu) | (hs << 16), (hs >> 16) | (hs & 0xFFFF0000u)};
+    uint32_t sb[NB][2];
+#pragma unroll
+    for (uint32_t m = 0u; m < NB; ++m) {
+        uint32_t hs;
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(hs) : "h"(ws[m]));
+        sb[m][0] = (hs & 0x0000FFFFu) | (hs << 16);
+        sb[m][1] = (hs >> 16) | (hs & 0xFFFF0000u);
+    }
 #else
-    const float sb[2] = {qw4_e4m3_to_f32(uint32_t(ws) & 0xFFu), qw4_e4m3_to_f32(uint32_t(ws) >> 8)};
+    float sb[NB][2];
+#pragma unroll
+    for (uint32_t m = 0u; m < NB; ++m) {
+        sb[m][0] = qw4_e4m3_to_f32(uint32_t(ws[m]) & 0xFFu);
+        sb[m][1] = qw4_e4m3_to_f32(uint32_t(ws[m]) >> 8);
+    }
 #endif
-    const uint32_t qp[4] = {wq.x, wq.y, wq.z, wq.w};
 #pragma unroll
     for (uint32_t q = 0u; q < 4u; ++q) {
-        float wf[8];
+        float wf[NB][8];
+#pragma unroll
+        for (uint32_t m = 0u; m < NB; ++m) {
+            const uint32_t qp = (q == 0u) ? wq[m].x : (q == 1u) ? wq[m].y : (q == 2u) ? wq[m].z : wq[m].w;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-        qw4n_v16_dq8_h2(qp[q], sb[q >> 1], wf);
+            qw4n_v16_dq8_h2(qp, sb[m][q >> 1], wf[m]);
 #else
-        qw4n_v16_dq8_scalar(qp[q], sb[q >> 1], wf);
+            qw4n_v16_dq8_scalar(qp, sb[m][q >> 1], wf[m]);
 #endif
+        }
         const uint32_t slot = qw4n_v16_bf16_slot(cc, q);
 #pragma unroll
         for (uint32_t a = A0; a < A1; ++a) {
             if (EXACT || a <= QW4_MAX_ROWS || a < R) { // block-uniform
                 float xf[8];
                 qw4_unpack8(tile[(a - A0) * rv + slot], xf);
-                float s = (q < 2u) ? a0[a] : a1[a];
 #pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    s = fmaf(wf[j], xf[j], s);
-                }
-                if (q < 2u) {
-                    a0[a] = s;
-                } else {
-                    a1[a] = s;
+                for (uint32_t m = 0u; m < NB; ++m) {
+                    float s = (q < 2u) ? a0[m][a] : a1[m][a];
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        s = fmaf(wf[m][j], xf[j], s);
+                    }
+                    if (q < 2u) {
+                        a0[m][a] = s;
+                    } else {
+                        a1[m][a] = s;
+                    }
                 }
             }
         }
     }
 }
 
-// Single-read dot of one weight row against R (9..16) activation rows, then the L-lane reduction (every lane of the
-// row group ends with the row totals in v[0][a]). MUST be called by every thread (staging / reduction barriers);
-// `tile` = >= 32 KiB dynamic SMEM, `red` = __shared__ float[kQw4V16Warps * NR]. Ends after a barrier that follows the
-// last tile read, so the caller may restage `tile` immediately.
-template <uint32_t NR, bool EXACT>
-__device__ __forceinline__ void qw4n_b16_dot(const Qw4nV16Mat& mat, const uint16_t* x, uint32_t xs, uint32_t k,
-                                             uint32_t R, uint32_t li, uint32_t L, uint4* tile, float (&v)[1][NR],
-                                             float* red) {
-    const uint32_t nchunks = k >> 5;
-    float          a0[NR];
-    float          a1[NR];
-#pragma unroll
-    for (uint32_t a = 0u; a < NR; ++a) {
-        a0[a] = 0.0f;
-        a1[a] = 0.0f;
+// v0.17 wide-group staging (L = KL in {128, 256} lanes, one chunk per lane per KL-chunk block): rows [r0, r0 + nr) x
+// chunks [c0, c0 + tc) of x as swizzled BF16, tile row i at uint4 i * RV (RV = 4 KL = 512 | 1024 > 256 threads, so each
+// thread strides over the nr * RV units). Same slot layout / load-width rule as qw4n_b16_stage. Ends with
+// __syncthreads.
+template <uint32_t RV>
+__device__ __forceinline__ void qw4n_b16_stage_wide(uint4* tile, const uint16_t* x, uint32_t xs, uint32_t r0,
+                                                    uint32_t nr, uint32_t c0, uint32_t tc) {
+    static_assert(RV >= kQw4V16Threads && (RV & (RV - 1u)) == 0u, "wide staging: RV is a power of two >= 256");
+    const uint32_t total = nr * RV;
+    for (uint32_t i = threadIdx.x; i < total; i += kQw4V16Threads) {
+        const uint32_t a  = i / RV;
+        const uint32_t u  = i & (RV - 1u);
+        const uint32_t cc = u >> 2;
+        const uint32_t q  = u & 3u;
+        if (cc < tc) {
+            const uint16_t* xp = x + uint64_t(r0 + a) * xs + ((c0 + cc) * 32u + q * 8u);
+            uint4           xq;
+            if ((reinterpret_cast<uintptr_t>(xp) & 15u) == 0u) {
+                xq = __ldg(reinterpret_cast<const uint4*>(xp));
+            } else {
+                const uint32_t* x32 = reinterpret_cast<const uint32_t*>(xp); // rows are 4-byte aligned
+                xq = make_uint4(__ldg(&x32[0]), __ldg(&x32[1]), __ldg(&x32[2]), __ldg(&x32[3]));
+            }
+            tile[a * RV + qw4n_v16_bf16_slot(cc, q)] = xq;
+        }
     }
-    // The lane's first chunk is in flight while the first tile is staged.
-    uint4    qn = make_uint4(0u, 0u, 0u, 0u);
-    uint16_t sn = 0u;
-    if (li < nchunks) {
-        qn = __ldcs(mat.w + li);
-        sn = __ldcs(mat.sb + li);
+    __syncthreads();
+}
+
+// Rows per wide staging group: KL chunks x 64 B per row => kQw4V16NoOptInMax / (64 KL) rows (L = 128: 4-row quarters,
+// L = 256: 2-row eighths), always exactly 32 KiB (no opt-in).
+template <uint32_t KL> inline constexpr uint32_t kQw4B16WideRows = kQw4V16NoOptInMax / (64u * KL);
+static_assert(kQw4B16WideRows<128u> == 4u && kQw4B16WideRows<256u> == 2u, "b16 wide row groups");
+
+// Row groups [A0, A0 + G), [A0 + G, ...) of one KL-chunk block (compile-time recursion => compile-time row indices).
+// A group entirely >= R (block-uniform) is skipped: no staging, no barrier.
+template <uint32_t KL, uint32_t A0, uint32_t NB, uint32_t NR, bool EXACT>
+__device__ __forceinline__ void qw4n_b16_wide_groups(uint4* tile, const uint16_t* x, uint32_t xs, uint32_t R,
+                                                     uint32_t c0, uint32_t tc, bool has, uint32_t li,
+                                                     const uint4 (&qc)[NB], const uint16_t (&sc)[NB],
+                                                     float (&a0)[NB][NR], float (&a1)[NB][NR]) {
+    if constexpr (A0 < NR) {
+        constexpr uint32_t G  = kQw4B16WideRows<KL>;
+        constexpr uint32_t RV = 4u * KL;
+        constexpr uint32_t A1 = (A0 + G < NR) ? (A0 + G) : NR;
+        if (EXACT || A0 < R) { // block-uniform
+            qw4n_b16_stage_wide<RV>(tile, x, xs, A0, qw4_minu(A1 - A0, R - A0), c0, tc);
+            if (has) {
+                qw4n_b16_chunk<A0, A1, NB, NR, EXACT>(tile, RV, li, qc, sc, R, a0, a1);
+            }
+            __syncthreads(); // every tile read done before the next group overwrites it
+        }
+        qw4n_b16_wide_groups<KL, A0 + G, NB, NR, EXACT>(tile, x, xs, R, c0, tc, has, li, qc, sc, a0, a1);
+    }
+}
+
+// v0.17 L = KL (128 | 256) single read: lane li owns chunk c0 + li of every KL-chunk block (ascending c0 => the same
+// ascending chunk order as qw4n_v16_body); the lane's chunk(s) stay in registers while the R rows are staged and
+// consumed group by group. qn / sn: the lanes' first chunks (already in flight).
+template <uint32_t KL, uint32_t NB, uint32_t NR, bool EXACT>
+__device__ __forceinline__ void qw4n_b16_wide(const Qw4nV16Mat (&mats)[NB], const uint16_t* x, uint32_t xs,
+                                              uint32_t nchunks, uint32_t R, uint32_t li, uint4* tile, uint4 (&qn)[NB],
+                                              uint16_t (&sn)[NB], float (&a0)[NB][NR], float (&a1)[NB][NR]) {
+    for (uint32_t c0 = 0u; c0 < nchunks; c0 += KL) {
+        const uint32_t tc  = qw4_minu(KL, nchunks - c0);
+        const bool     has = li < tc;
+        const uint32_t cn  = c0 + li + KL;
+        uint4          qc[NB];
+        uint16_t       sc[NB];
+#pragma unroll
+        for (uint32_t m = 0u; m < NB; ++m) {
+            qc[m] = qn[m];
+            sc[m] = sn[m];
+            if (cn < nchunks) {
+                qn[m] = __ldcs(mats[m].w + cn);
+                sn[m] = __ldcs(mats[m].sb + cn);
+            }
+        }
+        qw4n_b16_wide_groups<KL, 0u, NB, NR, EXACT>(tile, x, xs, R, c0, tc, has, li, qc, sc, a0, a1);
+    }
+}
+
+// Single-read dot of NB weight rows against R (9..16) activation rows, then the L-lane reduction (every lane of the
+// row group ends with the row totals in v[m][a]). MUST be called by every thread (staging / reduction barriers);
+// `tile` = >= 32 KiB dynamic SMEM, `red` = __shared__ float[kQw4V16Warps * NB * NR]. Ends after a barrier that follows
+// the last tile read, so the caller may restage `tile` immediately. L <= 32: 32-chunk tiles; L == 64: 8-row halves;
+// WIDE (v0.17) && L in {128, 256}: kQw4B16WideRows row groups (launcher-guaranteed lane counts).
+template <uint32_t NB, uint32_t NR, bool EXACT, bool WIDE>
+__device__ __forceinline__ void qw4n_b16_dot_nb(const Qw4nV16Mat (&mats)[NB], const uint16_t* x, uint32_t xs,
+                                                uint32_t k, uint32_t R, uint32_t li, uint32_t L, uint4* tile,
+                                                float (&v)[NB][NR], float* red) {
+    const uint32_t nchunks = k >> 5;
+    float          a0[NB][NR];
+    float          a1[NB][NR];
+#pragma unroll
+    for (uint32_t m = 0u; m < NB; ++m) {
+#pragma unroll
+        for (uint32_t a = 0u; a < NR; ++a) {
+            a0[m][a] = 0.0f;
+            a1[m][a] = 0.0f;
+        }
+    }
+    // The lane's first chunk(s) are in flight while the first tile is staged.
+    uint4    qn[NB];
+    uint16_t sn[NB];
+#pragma unroll
+    for (uint32_t m = 0u; m < NB; ++m) {
+        qn[m] = make_uint4(0u, 0u, 0u, 0u);
+        sn[m] = 0u;
+        if (li < nchunks) {
+            qn[m] = __ldcs(mats[m].w + li);
+            sn[m] = __ldcs(mats[m].sb + li);
+        }
     }
     if (L <= 32u) { // block-uniform
         constexpr uint32_t rv = 4u * kQw4B16TileChunks;
@@ -1535,48 +1654,76 @@ __device__ __forceinline__ void qw4n_b16_dot(const Qw4nV16Mat& mat, const uint16
             const uint32_t ce = c0 + qw4_minu(kQw4B16TileChunks, nchunks - c0);
             qw4n_b16_stage(tile, x, xs, 0u, R, c0, ce - c0, rv);
             for (uint32_t c = c0 + li; c < ce; c += L) {
-                const uint4    qc = qn;
-                const uint16_t sc = sn;
                 const uint32_t cn = c + L; // next chunk of this lane (possibly in the next tile)
-                if (cn < nchunks) {
-                    qn = __ldcs(mat.w + cn);
-                    sn = __ldcs(mat.sb + cn);
+                uint4          qc[NB];
+                uint16_t       sc[NB];
+#pragma unroll
+                for (uint32_t m = 0u; m < NB; ++m) {
+                    qc[m] = qn[m];
+                    sc[m] = sn[m];
+                    if (cn < nchunks) {
+                        qn[m] = __ldcs(mats[m].w + cn);
+                        sn[m] = __ldcs(mats[m].sb + cn);
+                    }
                 }
-                qw4n_b16_chunk<0u, NR, NR, EXACT>(tile, rv, c - c0, qc, sc, R, a0, a1);
+                qw4n_b16_chunk<0u, NR, NB, NR, EXACT>(tile, rv, c - c0, qc, sc, R, a0, a1);
             }
             __syncthreads(); // every tile read done before the next stage overwrites it
         }
-    } else { // L == 64 (launcher-guaranteed): one chunk per lane per 64-chunk block, rows in two 8-row halves
+    } else if (!WIDE || L == 64u) { // L == 64: one chunk per lane per 64-chunk block, rows in two 8-row halves
         constexpr uint32_t kL  = 64u;
         constexpr uint32_t rv  = 4u * kL;
         const uint32_t     nr1 = R > kQw4B16HalfRows ? R - kQw4B16HalfRows : 0u; // rows of the second half
         for (uint32_t c0 = 0u; c0 < nchunks; c0 += kL) {
             const uint32_t tc  = qw4_minu(kL, nchunks - c0);
             const bool     has = li < tc;
-            const uint4    qc  = qn;
-            const uint16_t sc  = sn;
             const uint32_t cn  = c0 + li + kL;
-            if (cn < nchunks) {
-                qn = __ldcs(mat.w + cn);
-                sn = __ldcs(mat.sb + cn);
+            uint4          qc[NB];
+            uint16_t       sc[NB];
+#pragma unroll
+            for (uint32_t m = 0u; m < NB; ++m) {
+                qc[m] = qn[m];
+                sc[m] = sn[m];
+                if (cn < nchunks) {
+                    qn[m] = __ldcs(mats[m].w + cn);
+                    sn[m] = __ldcs(mats[m].sb + cn);
+                }
             }
             qw4n_b16_stage(tile, x, xs, 0u, kQw4B16HalfRows, c0, tc, rv);
             if (has) {
-                qw4n_b16_chunk<0u, kQw4B16HalfRows, NR, EXACT>(tile, rv, li, qc, sc, R, a0, a1);
+                qw4n_b16_chunk<0u, kQw4B16HalfRows, NB, NR, EXACT>(tile, rv, li, qc, sc, R, a0, a1);
             }
             __syncthreads();
             qw4n_b16_stage(tile, x, xs, kQw4B16HalfRows, nr1, c0, tc, rv);
             if (has) {
-                qw4n_b16_chunk<kQw4B16HalfRows, NR, NR, EXACT>(tile, rv, li, qc, sc, R, a0, a1);
+                qw4n_b16_chunk<kQw4B16HalfRows, NR, NB, NR, EXACT>(tile, rv, li, qc, sc, R, a0, a1);
             }
             __syncthreads();
         }
+    } else if constexpr (WIDE) {
+        if (L == 128u) { // block-uniform
+            qw4n_b16_wide<128u, NB, NR, EXACT>(mats, x, xs, nchunks, R, li, tile, qn, sn, a0, a1);
+        } else { // L == 256
+            qw4n_b16_wide<256u, NB, NR, EXACT>(mats, x, xs, nchunks, R, li, tile, qn, sn, a0, a1);
+        }
     }
 #pragma unroll
-    for (uint32_t a = 0u; a < NR; ++a) {
-        v[0][a] = __fadd_rn(a0[a], a1[a]);
+    for (uint32_t m = 0u; m < NB; ++m) {
+#pragma unroll
+        for (uint32_t a = 0u; a < NR; ++a) {
+            v[m][a] = __fadd_rn(a0[m][a], a1[m][a]);
+        }
     }
-    qw4n_v16_reduce<1u, NR, EXACT>(v, R, L, red);
+    qw4n_v16_reduce<NB, NR, EXACT>(v, R, L, red);
+}
+
+// v0.12.0 single-row form (fused SwiGLU gate / up dots): NB = 1, L <= 64 only (no wide branch compiled in).
+template <uint32_t NR, bool EXACT>
+__device__ __forceinline__ void qw4n_b16_dot(const Qw4nV16Mat& mat, const uint16_t* x, uint32_t xs, uint32_t k,
+                                             uint32_t R, uint32_t li, uint32_t L, uint4* tile, float (&v)[1][NR],
+                                             float* red) {
+    const Qw4nV16Mat mats[1] = {mat};
+    qw4n_b16_dot_nb<1u, NR, EXACT, false>(mats, x, xs, k, R, li, L, tile, v, red);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1584,10 +1731,17 @@ __device__ __forceinline__ void qw4n_b16_dot(const Qw4nV16Mat& mat, const uint16
 // Same grid / partitions / epilogue as qw4_nvfp4_gemv_v16 (projections with L <= 64 only; the launcher splits the
 // others off), kNvfp4B16SmemBytes (32 KiB) dynamic SMEM, no opt-in.
 // ---------------------------------------------------------------------------------------------------------------
-template <uint32_t NR, bool EXACT>
+//
+// v0.17 NB = 2 (STATOR_NO_V17_B16_N2=1 rollback -> NB = 1): every L-lane row group computes TWO weight rows
+// n_m = blk * (2 G) + m G + g (G = 256 / L row groups per block, g = group, m = 0..1), sharing each staged activation
+// LDS + unpack; the host sizes the partition blocks as ceil(n / (2 G)). Tail rows n_m >= n recompute row n - 1 (never
+// stored, never out of bounds). The per-(n_m, row) sequence and reduction are NB = 1's => bitwise identical.
+// v0.17 WIDE: L in {128, 256} groups (STATOR_NO_V17_B16_SINGLE_L128=1 rollback: the launcher keeps them on v0.11.0).
+template <uint32_t NR, bool EXACT, uint32_t NB = 1u>
 __global__ void qw4_nvfp4_gemv_v16_b16(const uint16_t* x, uint16_t* hc_x, const uint16_t* hc_inj, Qw4NvxV16P p) {
+    static_assert(NB == 1u || NB == 2u, "b16 N-blocking is 1 or 2 weight rows");
     extern __shared__ uint4 sx[];
-    __shared__ float        s_red[kQw4V16Warps * NR];
+    __shared__ float        s_red[kQw4V16Warps * NB * NR];
 
     Qw4NvxV16Proj pr   = p.proj[0];
     uint32_t      blk0 = 0u;
@@ -1598,44 +1752,58 @@ __global__ void qw4_nvfp4_gemv_v16_b16(const uint16_t* x, uint16_t* hc_x, const 
             pr   = p.proj[i];
         }
     }
-    const uint32_t   R   = EXACT ? NR : qw4_minu(p.rows, NR);
-    const uint32_t   L   = pr.lanes;
-    const uint32_t   li  = threadIdx.x & (L - 1u);
-    const uint32_t   n   = (blockIdx.x - blk0) * (kQw4V16Threads / L) + threadIdx.x / L;
-    const uint32_t   nc  = qw4_minu(n, pr.n - 1u); // tail groups recompute the last row (never stored)
-    const Qw4nV16Mat mat = qw4n_v16_mat(pr.w, pr.s_block, nc, p.k);
-    float            v[1][NR];
-    qw4n_b16_dot<NR, EXACT>(mat, x, p.x_stride, p.k, R, li, L, sx, v, s_red);
-    if (li == 0u && n < pr.n) {
-        const float ts = (pr.s_tensor != nullptr) ? pr.s_tensor[0] : pr.tensor_scale;
-        if (p.out_f32 != 0u) {
+    const uint32_t R  = EXACT ? NR : qw4_minu(p.rows, NR);
+    const uint32_t L  = pr.lanes;
+    const uint32_t li = threadIdx.x & (L - 1u);
+    const uint32_t G  = kQw4V16Threads / L; // row groups per block
+    const uint32_t n0 = (blockIdx.x - blk0) * (G * NB) + threadIdx.x / L;
+    Qw4nV16Mat     mats[NB];
 #pragma unroll
-            for (uint32_t a = 0u; a < NR; ++a) {
-                if (EXACT || a < R) {
-                    reinterpret_cast<float*>(pr.y)[uint64_t(a) * pr.y_stride + n] = __fmul_rn(v[0][a], ts);
-                }
-            }
-        } else {
+    for (uint32_t m = 0u; m < NB; ++m) {
+        const uint32_t nc = qw4_minu(n0 + m * G, pr.n - 1u); // tail rows recompute the last row (never stored)
+        mats[m]           = qw4n_v16_mat(pr.w, pr.s_block, nc, p.k);
+    }
+    float v[NB][NR];
+    qw4n_b16_dot_nb<NB, NR, EXACT, true>(mats, x, p.x_stride, p.k, R, li, L, sx, v, s_red);
+    if (li != 0u) {
+        return; // after the last barrier (qw4n_v16_reduce / final tile barrier)
+    }
+    const float ts = (pr.s_tensor != nullptr) ? pr.s_tensor[0] : pr.tensor_scale;
 #pragma unroll
-            for (uint32_t a = 0u; a < NR; ++a) {
-                if (EXACT || a < R) {
-                    reinterpret_cast<uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n] =
-                        qw4_f2bf(__fmul_rn(v[0][a], ts));
-                }
-            }
-            if (p.hc_fuse != 0u) {
-                // ptxas 13.0.88 sm_121a uniform-ULEA workaround (see qw4_nvfp4_gemv_v16): rolled row loop, y read back.
-                const uint16_t* inj_row = hc_inj;
-#pragma unroll 1
-                for (uint32_t a = 0u; a < R; ++a) {
-                    const float yv = qw4_bf2f(reinterpret_cast<const uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n]);
-#pragma unroll 1
-                    for (uint32_t s = 0u; s < p.hc_count; ++s) {
-                        const uint64_t xi  = uint64_t(a) * p.hc_row_stride + uint64_t(s) * pr.n + n;
-                        const float    inj = qw4_bf2f(inj_row[s]);
-                        hc_x[xi]           = qw4_hc_write_elem(hc_x[xi], yv, inj);
+    for (uint32_t m = 0u; m < NB; ++m) {
+        const uint32_t n = n0 + m * G;
+        if (n < pr.n) {
+            if (p.out_f32 != 0u) {
+#pragma unroll
+                for (uint32_t a = 0u; a < NR; ++a) {
+                    if (EXACT || a < R) {
+                        reinterpret_cast<float*>(pr.y)[uint64_t(a) * pr.y_stride + n] = __fmul_rn(v[m][a], ts);
                     }
-                    inj_row += p.inj_stride;
+                }
+            } else {
+#pragma unroll
+                for (uint32_t a = 0u; a < NR; ++a) {
+                    if (EXACT || a < R) {
+                        reinterpret_cast<uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n] =
+                            qw4_f2bf(__fmul_rn(v[m][a], ts));
+                    }
+                }
+                if (p.hc_fuse != 0u) {
+                    // ptxas 13.0.88 sm_121a uniform-ULEA workaround (see qw4_nvfp4_gemv_v16): rolled row loop, y read
+                    // back.
+                    const uint16_t* inj_row = hc_inj;
+#pragma unroll 1
+                    for (uint32_t a = 0u; a < R; ++a) {
+                        const float yv =
+                            qw4_bf2f(reinterpret_cast<const uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n]);
+#pragma unroll 1
+                        for (uint32_t s = 0u; s < p.hc_count; ++s) {
+                            const uint64_t xi  = uint64_t(a) * p.hc_row_stride + uint64_t(s) * pr.n + n;
+                            const float    inj = qw4_bf2f(inj_row[s]);
+                            hc_x[xi]           = qw4_hc_write_elem(hc_x[xi], yv, inj);
+                        }
+                        inj_row += p.inj_stride;
+                    }
                 }
             }
         }
@@ -2303,6 +2471,48 @@ Status launch_gemv_v16_v11(cudaStream_t st, Qw4Nvfp4V16GemvParams p, const uint1
 
 static_assert(kNvfp4B16SmemBytes == q4::kQw4V16NoOptInMax, "b16 staging is the no-opt-in 32 KiB");
 
+// v0.17.0 rollback flags: std::getenv re-read on EVERY launcher call (tests toggle them at runtime; CUDA Graph captures
+// freeze the host decision at capture time), never cached. Same disable spellings as the dispatch flags.
+bool v17_env_disables(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr) {
+        return false;
+    }
+    static constexpr const char* kDisable[] = {"1", "true", "TRUE", "True", "yes", "YES", "Yes", "on", "ON", "On"};
+    for (const char* s : kDisable) {
+        if (std::strcmp(v, s) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool v17_b16_single_l128_enabled() noexcept {
+    return !v17_env_disables("STATOR_NO_V17_B16_SINGLE_L128");
+}
+
+bool v17_b16_n2_enabled() noexcept {
+    return !v17_env_disables("STATOR_NO_V17_B16_N2");
+}
+
+// Single-read lane counts: v0.12.0 L <= 64, + v0.17.0 L in {128, 256} (wide row groups) unless rolled back.
+bool v17_b16_lanes_ok(uint32_t lanes, bool wide) noexcept {
+    return nvfp4_b16_single_read_lanes_ok(lanes) || (wide && (lanes == 128u || lanes == 256u));
+}
+
+// v16_assign_blocks for the single-read GEMV with nb (1 | 2) weight rows per row group: ceil(n_i / (nb * 256 / L_i))
+// blocks per partition (nb == 1 => exactly v16_assign_blocks).
+uint32_t b16_assign_blocks(Qw4Nvfp4V16GemvParams& p, uint32_t nb) noexcept {
+    uint32_t blocks = 0u;
+    for (uint32_t i = 0u; i < p.n_proj; ++i) {
+        const uint32_t lanes = nvfp4_v16_lanes(p.proj[i].n, p.k);
+        p.proj[i].lanes      = lanes;
+        blocks += q4::qw4_ceil_div(p.proj[i].n, nb * (kNvfp4V16Threads / lanes));
+        p.proj[i].blk_end = blocks;
+    }
+    return blocks;
+}
+
 } // namespace
 
 // v0.12.0 (STATOR_NO_V12_B16_SINGLE_READ rollback): rows 9..16 => projections with L <= 64 run ONE single-weight-read
@@ -2318,23 +2528,33 @@ Status launch_nvfp4_gemv_v16(void* stream, const Qw4Nvfp4V16GemvParams& p_in, co
     const uint32_t cap = gemv16_dyn_smem_cap(as_stream(stream));
     cudaStream_t   st  = as_stream(stream);
     if (R > QW4_MAX_ROWS && b16_single_read_enabled()) {
-        Qw4Nvfp4V16GemvParams ps = p; // single-read partitions (L <= 64)
-        Qw4Nvfp4V16GemvParams pr = p; // the rest (v0.11.0)
+        // v0.17.0: L in {128, 256} joins the single read (STATOR_NO_V17_B16_SINGLE_L128), 2 weight rows per row group
+        // (STATOR_NO_V17_B16_N2). Both flags read here, per call.
+        const bool            wide = v17_b16_single_l128_enabled();
+        const uint32_t        nb   = v17_b16_n2_enabled() ? 2u : 1u;
+        Qw4Nvfp4V16GemvParams ps   = p; // single-read partitions (L <= 64, + L in {128, 256} when wide)
+        Qw4Nvfp4V16GemvParams pr   = p; // the rest (v0.11.0)
         ps.n_proj = 0u;
         pr.n_proj = 0u;
         for (uint32_t i = 0u; i < p.n_proj; ++i) {
-            Qw4Nvfp4V16GemvParams& d = nvfp4_b16_single_read_lanes_ok(nvfp4_v16_lanes(p.proj[i].n, p.k)) ? ps : pr;
+            Qw4Nvfp4V16GemvParams& d = v17_b16_lanes_ok(nvfp4_v16_lanes(p.proj[i].n, p.k), wide) ? ps : pr;
             d.proj[d.n_proj++]       = p.proj[i];
         }
         if (ps.n_proj != 0u) {
-            uint32_t       min_lanes = kNvfp4V16Threads;
-            const uint32_t blocks    = v16_assign_blocks(ps, &min_lanes);
+            const uint32_t blocks = b16_assign_blocks(ps, nb);
             const dim3     grid(blocks), block(kNvfp4V16Threads);
             const size_t   sm = kNvfp4B16SmemBytes;
-            if (R == q4::kQw4Nvfp4Gemv16Rows) {
-                q4::qw4_nvfp4_gemv_v16_b16<q4::kQw4Nvfp4Gemv16Rows, true><<<grid, block, sm, st>>>(x, hc_x, hc_inj, ps);
+            constexpr uint32_t kR16 = q4::kQw4Nvfp4Gemv16Rows;
+            if (nb == 2u) {
+                if (R == kR16) {
+                    q4::qw4_nvfp4_gemv_v16_b16<kR16, true, 2u><<<grid, block, sm, st>>>(x, hc_x, hc_inj, ps);
+                } else {
+                    q4::qw4_nvfp4_gemv_v16_b16<kR16, false, 2u><<<grid, block, sm, st>>>(x, hc_x, hc_inj, ps);
+                }
+            } else if (R == kR16) {
+                q4::qw4_nvfp4_gemv_v16_b16<kR16, true><<<grid, block, sm, st>>>(x, hc_x, hc_inj, ps);
             } else {
-                q4::qw4_nvfp4_gemv_v16_b16<q4::kQw4Nvfp4Gemv16Rows, false><<<grid, block, sm, st>>>(x, hc_x, hc_inj, ps);
+                q4::qw4_nvfp4_gemv_v16_b16<kR16, false><<<grid, block, sm, st>>>(x, hc_x, hc_inj, ps);
             }
             const Status s = last_launch("qw4_nvfp4_gemv_v16_b16");
             if (!s.ok() || pr.n_proj == 0u) {
@@ -2549,6 +2769,28 @@ Status nvfp4_exact_v12_local_bytes_for_test(uint32_t* max_local, uint32_t* n_ker
                 &n, &st);
     probe_local(q4::qw4_nvfp4_swiglu_v16_b16<q4::kQw4Nvfp4Gemv16Rows, false>, "qw4_nvfp4_swiglu_v16_b16<16, false>",
                 &mx, &n, &st);
+    if (max_local != nullptr) {
+        *max_local = mx;
+    }
+    if (n_kernels != nullptr) {
+        *n_kernels = n;
+    }
+    return st;
+}
+
+// Test-only (v0.17.0 `LOCAL: 0` runtime evidence; declared by the property test that uses it): max localSizeBytes over
+// qw4_nvfp4_gemv_v16_b16<16, true|false, 1|2> (now with the wide L = 128 / 256 branch) and
+// qw4_nvfp4_swiglu_v16_b16<16, true|false>, and how many were inspected (6).
+Status nvfp4_exact_v17_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels) {
+    uint32_t           mx = 0u, n = 0u;
+    Status             st = Status::Ok();
+    constexpr uint32_t kR = q4::kQw4Nvfp4Gemv16Rows;
+    probe_local(q4::qw4_nvfp4_gemv_v16_b16<kR, true, 2u>, "qw4_nvfp4_gemv_v16_b16<16, true, 2>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_gemv_v16_b16<kR, false, 2u>, "qw4_nvfp4_gemv_v16_b16<16, false, 2>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_gemv_v16_b16<kR, true, 1u>, "qw4_nvfp4_gemv_v16_b16<16, true, 1>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_gemv_v16_b16<kR, false, 1u>, "qw4_nvfp4_gemv_v16_b16<16, false, 1>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_swiglu_v16_b16<kR, true>, "qw4_nvfp4_swiglu_v16_b16<16, true>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_swiglu_v16_b16<kR, false>, "qw4_nvfp4_swiglu_v16_b16<16, false>", &mx, &n, &st);
     if (max_local != nullptr) {
         *max_local = mx;
     }

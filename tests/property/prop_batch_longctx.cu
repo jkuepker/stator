@@ -21,6 +21,7 @@
 
 #include "format/bundle_mmap.hpp"
 #include "models/qwen4/kernels/qw4_graph_ctrl.cuh"
+#include "models/qwen4/kernels/qw4_nvfp4_dispatch.hpp"
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
 #include "models/qwen4/qwen4_batch_decode.hpp"
 #include "models/qwen4/qwen4_constants.hpp"
@@ -54,6 +55,14 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+// v0.17 test-only hooks (defined in qw4_head_screen.cu / qw4_nvfp4_exact.cu; declared only here, no public header change).
+namespace stator::qwen4 {
+Status head_screen_v17_b16_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t* max_threads);
+} // namespace stator::qwen4
+namespace stator::qwen4::nvfp4::detail {
+Status nvfp4_exact_v17_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
+} // namespace stator::qwen4::nvfp4::detail
 
 using namespace stator;
 using namespace stator::qwen4;
@@ -2407,6 +2416,396 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
     return all_ok;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// P17 (v0.17): bucket-16 batch kernels vs their rollbacks / 1-row references (all comparisons BITWISE)
+//   P17a HeadScreen B=16 (STATOR_NO_V17_HS_B16 unset vs =1): approx / out_token / out_logit for active_count 9..16 (eager
+//        + graph replays that change active_count under a frozen capture), adversarial ties + subnormals.
+//   P17b B=16 single-read GEMV (L128 + N2 rollbacks): every row t of an R = 9..16 call == the 1-row qw4_nvfp4_gemv_v16.
+//   P17c localSizeBytes == 0 (spill-free) for the v0.17 kernels via the test-only hooks.
+// ---------------------------------------------------------------------------------------------------------------------
+uint32_t f32_bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+
+struct HsB16In {
+    uint32_t V, D;
+    uint64_t seed;
+};
+
+struct HsB16Res {
+    uint32_t              A = 0;
+    int32_t               tok[kMaxBatchDecode]   = {};
+    uint32_t              logit[kMaxBatchDecode] = {}; // bits
+    std::vector<uint32_t> approx;                      // [A, V] bits
+};
+
+bool prop_v17_headscreen_b16(CudaDevice& dev, const stator::prop::Config& cfg) {
+    auto gen = [](stator::prop::Rng& r) {
+        static constexpr uint32_t kV[] = {4099u, 6001u, 8205u};
+        static constexpr uint32_t kD[] = {256u, 512u, 2048u};
+        HsB16In                   in;
+        in.V    = kV[r.below(3)];
+        in.D    = kD[r.below(3)];
+        in.seed = r.next_u64();
+        return in;
+    };
+    auto show = [](const HsB16In& in) {
+        return "V=" + std::to_string(in.V) + " D=" + std::to_string(in.D) + " seed=" + stator::prop::hex64(in.seed);
+    };
+    static uint32_t trial_ctr = 0; // unique GraphKey per trial
+    auto prop = [&](const HsB16In& in, std::string* why) {
+        constexpr uint32_t          kB = kMaxBatchDecode; // 16
+        const uint32_t              V = in.V, D = in.D;
+        Rng                         rng(in.seed);
+        std::unique_ptr<CudaStream> sp;
+        if (!CudaStream::create(dev, &sp).ok()) { *why = "stream create"; return false; }
+        CudaStream& s    = *sp;
+        Buf         bw   = alloc(dev, uint64_t(V) * D * 2u);
+        Buf         bx   = alloc(dev, uint64_t(kB) * D * 2u);
+        Buf         ot   = alloc(dev, 4);
+        Buf         ol   = alloc(dev, 4);
+        Buf         obt  = alloc(dev, uint64_t(kB) * 4u);
+        Buf         ctrl = alloc(dev, sizeof(Qw4BatchCtrl));
+
+        // Weights: random normal rows + adversarial rows (exact duplicates = exact ties, subnormal-heavy rows).
+        uint16_t* w = bw.as<uint16_t>();
+        fill_bf16(w, size_t(V) * D, rng, 1.0f);
+        auto sub = [&](uint16_t* row, uint32_t pct) {
+            for (uint32_t d = 0; d < D; ++d) {
+                if (rng.below(100) < pct) row[d] = static_cast<uint16_t>((rng.below(2) << 15) | (1u + rng.below(127)));
+            }
+        };
+        const uint32_t dup_src = rng.below(V);
+        const uint32_t dups[]  = {V - 1u, V / 2u, 17u, 5u, 3u};
+        for (uint32_t j = 0; j < 40u; ++j) sub(w + size_t(rng.below(V)) * D, 60u + rng.below(41));
+        for (uint32_t id : dups) {
+            if (id != dup_src) std::memcpy(w + size_t(id) * D, w + size_t(dup_src) * D, size_t(D) * 2u);
+        }
+
+        // x per slot: 0 random, 1 == tie row (duplicates win, lowest id), 2 subnormal mix, 3 all zero (every logit 0),
+        // 4 sparse-normal + subnormal.
+        auto make_x = [&]() {
+            for (uint32_t b = 0; b < kB; ++b) {
+                uint16_t*      x = bx.as<uint16_t>() + size_t(b) * D;
+                const uint32_t kind = rng.below(5);
+                if (kind == 0) {
+                    fill_bf16(x, D, rng, 2.0f);
+                } else if (kind == 1) {
+                    std::memcpy(x, w + size_t(dup_src) * D, size_t(D) * 2u);
+                } else if (kind == 2) {
+                    fill_bf16(x, D, rng, 1.0f);
+                    sub(x, 80u);
+                } else if (kind == 3) {
+                    std::memset(x, 0, size_t(D) * 2u);
+                } else {
+                    std::memset(x, 0, size_t(D) * 2u);
+                    for (uint32_t d = 0; d < D; ++d) if (rng.below(8) == 0) x[d] = f2bf(rng.uni());
+                    sub(x, 50u);
+                }
+            }
+        };
+        make_x();
+
+        HeadScreenState st;
+        Status          r = head_screen_build(dev, s, bw.view(), V, D, &st);
+        if (r.ok()) r = head_screen_build_draft_nvfp4(dev, s, bw.view(), V, D, &st);
+        if (!r.ok()) { *why = "harness build: " + r.message; return false; }
+
+        const Qw4BatchCtrl* d_ctrl = ctrl.view().dev_ptr<const Qw4BatchCtrl>();
+        auto set_active = [&](uint32_t A) {
+            std::memset(ctrl.host(), 0, sizeof(Qw4BatchCtrl));
+            ctrl.as<Qw4BatchCtrl>()->active_count = A;
+        };
+        constexpr int32_t kCanary = 0x5A5A5A5A;
+        auto read_res = [&](uint32_t A, HsB16Res* out) -> Status {
+            out->A = A;
+            std::vector<Qw4HeadScreenWork> wk(A);
+            const uint64_t                 wb = uint64_t(A) * sizeof(Qw4HeadScreenWork);
+            TRY_ST(s.copy_d2h_async(wk.data(), st.batch_work.view(0, wb), wb));
+            out->approx.assign(size_t(A) * V, 0u);
+            TRY_ST(s.copy_d2h_async(out->approx.data(), st.batch_approx.view(0, uint64_t(A) * V * 4u), uint64_t(A) * V * 4u));
+            TRY_ST(s.synchronize());
+            for (uint32_t b = 0; b < A; ++b) {
+                out->tok[b]   = obt.as<int32_t>()[b];
+                out->logit[b] = f32_bits(wk[b].out_logit);
+            }
+            return Status::Ok();
+        };
+        auto reset_out = [&]() { for (uint32_t b = 0; b < kB; ++b) obt.as<int32_t>()[b] = kCanary; };
+        auto run_eager = [&](uint32_t A, HsB16Res* out) -> Status {
+            set_active(A);
+            reset_out();
+            TRY_ST(qw4_head_screen_batch(s, st, d_ctrl, bw.view(), bx.view(), kB, obt.view()));
+            TRY_ST(s.synchronize());
+            return read_res(A, out);
+        };
+        auto cmp = [&](const HsB16Res& a, const HsB16Res& b, const char* tag, std::string* w2) -> bool {
+            for (uint32_t i = 0; i < a.A; ++i) {
+                if (a.tok[i] != b.tok[i] || a.logit[i] != b.logit[i]) {
+                    *w2 = std::string(tag) + ": A=" + std::to_string(a.A) + " slot " + std::to_string(i) + " token " +
+                          std::to_string(a.tok[i]) + " vs " + std::to_string(b.tok[i]) + " logit bits " +
+                          (a.logit[i] == b.logit[i] ? "equal" : "differ");
+                    return false;
+                }
+            }
+            if (a.approx != b.approx) {
+                size_t j = 0;
+                while (j < a.approx.size() && a.approx[j] == b.approx[j]) ++j;
+                *w2 = std::string(tag) + ": A=" + std::to_string(a.A) + " approx bits differ at row " +
+                      std::to_string(j / V) + " col " + std::to_string(j % V);
+                return false;
+            }
+            return true;
+        };
+        auto canaries_ok = [&](uint32_t A) {
+            for (uint32_t b = A; b < kB; ++b) if (obt.as<int32_t>()[b] != kCanary) return false;
+            return true;
+        };
+        // Single-row exact HeadScreen (lossless top-1 reference for token / logit).
+        auto single = [&](uint32_t b, int32_t* tok, uint32_t* lg) -> Status {
+            TRY_ST(qw4_head_screen_candidates(s, st, bw.view(), bx.view(uint64_t(b) * D * 2u, uint64_t(D) * 2u), ot.view(),
+                                              ol.view()));
+            TRY_ST(s.synchronize());
+            *tok = *ot.as<int32_t>();
+            *lg  = f32_bits(*ol.as<float>());
+            return Status::Ok();
+        };
+
+        // ---- eager: ON vs OFF for active_count 9..16 ----
+        for (uint32_t A : {16u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 12u}) {
+            HsB16Res on, off;
+            { EnvGuard g("STATOR_NO_V17_HS_B16", nullptr); r = run_eager(A, &on); }
+            if (!r.ok()) { *why = "eager ON: " + r.message; return false; }
+            if (!canaries_ok(A)) { *why = "ON wrote out_tokens[b >= active_count], A=" + std::to_string(A); return false; }
+            { EnvGuard g("STATOR_NO_V17_HS_B16", "1"); r = run_eager(A, &off); }
+            if (!r.ok()) { *why = "eager OFF: " + r.message; return false; }
+            if (!canaries_ok(A)) { *why = "OFF wrote out_tokens[b >= active_count], A=" + std::to_string(A); return false; }
+            if (!cmp(on, off, "eager ON vs OFF", why)) return false;
+            for (uint32_t b = 0; b < A; b += 3u) { // spot-check vs the single-row lossless pipeline
+                int32_t  t1 = 0;
+                uint32_t l1 = 0;
+                r           = single(b, &t1, &l1);
+                if (!r.ok()) { *why = "single: " + r.message; return false; }
+                if (t1 != on.tok[b] || l1 != on.logit[b]) {
+                    *why = "ON != single-row HeadScreen, A=" + std::to_string(A) + " slot " + std::to_string(b);
+                    return false;
+                }
+            }
+            if (A == 12u) make_x(); // the second A=12 runs on fresh activations
+        }
+
+        // ---- graph: capture ONCE at active_count = 16 (env frozen at record time), replay with changing active_count ----
+        GraphKey kon{}, koff{};
+        kon.step_kind = koff.step_kind = 2u;
+        kon.batch_bucket = koff.batch_bucket = 16u;
+        kon.spec_mode = koff.spec_mode = 0x17u;
+        kon.rows = koff.rows = static_cast<uint16_t>(1u + (trial_ctr++ & 0x7FFu));
+        kon.flags            = 1u;
+        koff.flags           = 2u;
+        auto record = [&]() -> Status { return qw4_head_screen_batch(s, st, d_ctrl, bw.view(), bx.view(), kB, obt.view()); };
+        set_active(16u);
+        reset_out();
+        { EnvGuard g("STATOR_NO_V17_HS_B16", nullptr); r = s.capture_and_launch(kon, record); }
+        if (r.ok()) r = s.synchronize();
+        if (r.ok()) {
+            reset_out();
+            EnvGuard g("STATOR_NO_V17_HS_B16", "1");
+            r = s.capture_and_launch(koff, record);
+        }
+        if (r.ok()) r = s.synchronize();
+        if (!r.ok()) { *why = "graph capture: " + r.message; return false; }
+        static constexpr uint32_t kSeq[] = {16, 9, 13, 16, 10, 15, 11, 12, 14, 9, 16};
+        for (uint32_t A : kSeq) {
+            make_x();
+            HsB16Res ref, gon, goff;
+            { EnvGuard g("STATOR_NO_V17_HS_B16", "1"); r = run_eager(A, &ref); }
+            if (!r.ok()) { *why = "graph ref: " + r.message; return false; }
+            set_active(A);
+            reset_out();
+            r = s.launch_graph(kon);
+            if (r.ok()) r = s.synchronize();
+            if (r.ok()) r = read_res(A, &gon);
+            if (!r.ok()) { *why = "graph ON replay: " + r.message; return false; }
+            if (!canaries_ok(A)) { *why = "graph ON replay wrote past active_count, A=" + std::to_string(A); return false; }
+            set_active(A);
+            reset_out();
+            r = s.launch_graph(koff);
+            if (r.ok()) r = s.synchronize();
+            if (r.ok()) r = read_res(A, &goff);
+            if (!r.ok()) { *why = "graph OFF replay: " + r.message; return false; }
+            if (!cmp(gon, ref, "graph-ON replay vs eager OFF", why)) return false;
+            if (!cmp(goff, ref, "graph-OFF replay vs eager OFF", why)) return false;
+        }
+        if (!bw.guards_ok() || !bx.guards_ok() || !obt.guards_ok()) { *why = "guard band corrupted"; return false; }
+        return true;
+    };
+    stator::prop::Config c = cfg;
+    c.trials               = std::min<uint32_t>(std::max<uint32_t>(cfg.trials / 8u, 3u), 8u);
+    return stator::prop::check<HsB16In>(
+        "P17 HeadScreen B=16 (STATOR_NO_V17_HS_B16 off/on): approx + top-1 bitwise, active_count 9..16, graph replays, "
+        "ties + subnormals",
+        c, gen, prop, show);
+}
+
+struct GemvB16In {
+    uint32_t R, n, k;
+    bool     unaligned_x, hc_fuse, out_f32;
+    uint64_t seed;
+};
+
+bool prop_v17_gemv_b16(CudaDevice& dev, const stator::prop::Config& cfg) {
+    auto gen = [](stator::prop::Rng& r) {
+        static constexpr uint32_t kN[]   = {1u, 3u, 7u, 15u, 33u, 63u, 65u, 127u, 129u, 255u, 257u, 511u, 513u, 1023u, 2049u};
+        static constexpr uint32_t kNEv[] = {64u, 128u, 512u, 2048u};
+        static constexpr uint32_t kK[]   = {512u, 2048u, 4096u};
+        GemvB16In                 in;
+        in.R           = 9u + static_cast<uint32_t>(r.below(8));
+        in.n           = r.chance(1, 4) ? kNEv[r.below(4)] : kN[r.below(15)];
+        in.k           = kK[r.below(3)];
+        in.unaligned_x = r.chance(1, 2);
+        in.out_f32     = r.chance(1, 2);
+        in.hc_fuse     = !in.out_f32 && r.chance(1, 2);
+        in.seed        = r.next_u64();
+        return in;
+    };
+    auto show = [](const GemvB16In& in) {
+        return "R=" + std::to_string(in.R) + " n=" + std::to_string(in.n) + " k=" + std::to_string(in.k) +
+               " unaligned_x=" + std::to_string(in.unaligned_x) + " hc_fuse=" + std::to_string(in.hc_fuse) +
+               " out_f32=" + std::to_string(in.out_f32) + " seed=" + stator::prop::hex64(in.seed);
+    };
+    auto prop = [&](const GemvB16In& in, std::string* why) {
+        std::unique_ptr<CudaStream> sp;
+        if (!CudaStream::create(dev, &sp).ok()) { *why = "stream create"; return false; }
+        CudaStream&    s    = *sp;
+        Rng            rng(in.seed);
+        const uint32_t R = in.R, n = in.n, k = in.k, hc = 4u;
+        const uint32_t xs   = in.unaligned_x ? k + 2u : k;
+        const uint64_t xoff = in.unaligned_x ? 4u : 0u; // 4-byte aligned, NOT 16-byte aligned
+        const uint32_t ys   = n + 2u;                   // padded row stride (pad must stay untouched)
+        const uint32_t yb   = in.out_f32 ? 4u : 2u;
+        const uint32_t hs   = hc * n;
+
+        Buf w   = alloc(dev, uint64_t(n) * (k / 2u));
+        Buf sb  = alloc(dev, uint64_t(n) * (k / 16u));
+        Buf stn = alloc(dev, 4);
+        Buf x   = alloc(dev, uint64_t(R) * xs * 2u + 8u);
+        Buf yr  = alloc(dev, uint64_t(R) * ys * yb); // R-row result
+        Buf y1  = alloc(dev, uint64_t(R) * ys * yb); // 1-row references
+        Buf hx0 = alloc(dev, uint64_t(R) * hs * 2u); // initial hc_x
+        Buf hxr = alloc(dev, uint64_t(R) * hs * 2u);
+        Buf hx1 = alloc(dev, uint64_t(R) * hs * 2u);
+        Buf inj = alloc(dev, uint64_t(R) * hc * 2u);
+
+        for (uint64_t i = 0; i < w.bytes; ++i) w.host()[i] = static_cast<uint8_t>(rng.below(256));
+        for (uint64_t i = 0; i < sb.bytes; ++i) {
+            sb.host()[i] = static_cast<uint8_t>((rng.below(2) << 7) | ((4u + rng.below(8)) << 3) | rng.below(8)); // finite E4M3
+        }
+        *stn.as<float>() = 0.5f + rng.uni() * 0.25f;
+        uint16_t* xp     = reinterpret_cast<uint16_t*>(x.host() + xoff);
+        fill_bf16(xp, size_t(R) * xs, rng, 2.0f);
+        for (uint32_t t = 0; t < R; ++t) if (rng.below(8) == 0) std::memset(xp + size_t(t) * xs, 0, size_t(k) * 2u);
+        fill_bf16(hx0.as<uint16_t>(), size_t(R) * hs, rng, 2.0f);
+        fill_bf16(inj.as<uint16_t>(), size_t(R) * hc, rng, 1.0f);
+
+        auto base = [&](uint32_t rows, const Buf& y, const Buf& hx, uint32_t first) {
+            stator::qwen4::nvfp4::Nvfp4GemvArgs a{};
+            a.x        = x.view(xoff + uint64_t(first) * xs * 2u, (uint64_t(rows - 1u) * xs + k) * 2u);
+            a.w        = w.view();
+            a.s_block  = sb.view();
+            a.s_tensor = stn.view();
+            a.y        = y.view(uint64_t(first) * ys * yb, uint64_t(rows) * ys * yb);
+            a.rows     = rows;
+            a.n        = n;
+            a.k        = k;
+            a.x_stride = xs;
+            a.y_stride = ys;
+            a.out_f32  = in.out_f32;
+            a.hc_fuse  = in.hc_fuse;
+            if (in.hc_fuse) {
+                a.hc_count      = hc;
+                a.hc_row_stride = hs;
+                a.hc_x          = hx.view(uint64_t(first) * hs * 2u, uint64_t(rows) * hs * 2u);
+                a.hc_inj        = inj.view(uint64_t(first) * hc * 2u, uint64_t(rows) * hc * 2u);
+                a.inj_stride    = hc;
+            }
+            return a;
+        };
+        // 1-row reference (default env): qw4_nvfp4_gemv_v16 once per row.
+        std::memset(y1.host(), 0x5A, size_t(y1.bytes));
+        std::memcpy(hx1.host(), hx0.host(), size_t(hx0.bytes));
+        {
+            EnvGuard g1("STATOR_NO_V17_B16_SINGLE_L128", nullptr);
+            EnvGuard g2("STATOR_NO_V17_B16_N2", nullptr);
+            for (uint32_t t = 0; t < R; ++t) {
+                Status r = stator::qwen4::nvfp4::nvfp4_gemv_exact(s, base(1u, y1, hx1, t));
+                if (!r.ok()) { *why = "1-row ref: " + r.message; return false; }
+            }
+            Status r = s.synchronize();
+            if (!r.ok()) { *why = "1-row ref sync: " + r.message; return false; }
+        }
+        for (uint32_t c = 0; c < 4u; ++c) { // 0: default, 1: SINGLE_L128 rollback, 2: N2 rollback, 3: both
+            EnvGuard g1("STATOR_NO_V17_B16_SINGLE_L128", (c & 1u) ? "1" : nullptr);
+            EnvGuard g2("STATOR_NO_V17_B16_N2", (c & 2u) ? "1" : nullptr);
+            std::memset(yr.host(), 0x5A, size_t(yr.bytes));
+            std::memcpy(hxr.host(), hx0.host(), size_t(hx0.bytes));
+            Status r = stator::qwen4::nvfp4::nvfp4_gemv_exact(s, base(R, yr, hxr, 0u));
+            if (r.ok()) r = s.synchronize();
+            if (!r.ok()) { *why = "R-row: " + r.message; return false; }
+            for (uint32_t t = 0; t < R; ++t) {
+                const uint64_t rb = uint64_t(ys) * yb;
+                if (std::memcmp(yr.host() + t * rb, y1.host() + t * rb, size_t(rb)) != 0) {
+                    *why = "env combo " + std::to_string(c) + " (L128_rollback=" + std::to_string(c & 1u) + " N2_rollback=" +
+                           std::to_string((c >> 1) & 1u) + "): row t=" + std::to_string(t) +
+                           " y != 1-row qw4_nvfp4_gemv_v16 (incl. pad)";
+                    return false;
+                }
+                if (in.hc_fuse && std::memcmp(hxr.host() + uint64_t(t) * hs * 2u, hx1.host() + uint64_t(t) * hs * 2u,
+                                              size_t(hs) * 2u) != 0) {
+                    *why = "env combo " + std::to_string(c) + ": row t=" + std::to_string(t) + " hc_x != 1-row";
+                    return false;
+                }
+            }
+        }
+        if (!w.guards_ok() || !sb.guards_ok() || !x.guards_ok() || !yr.guards_ok() || !y1.guards_ok() || !hxr.guards_ok() ||
+            !hx1.guards_ok()) {
+            *why = "guard band corrupted";
+            return false;
+        }
+        return true;
+    };
+    return stator::prop::check<GemvB16In>(
+        "P17 NVFP4 B=16 single-read GEMV (L128 / N2 rollbacks): every row t == 1-row qw4_nvfp4_gemv_v16, R=9..16", cfg, gen,
+        prop, show);
+}
+
+bool prop_v17_local_bytes() {
+    uint32_t lb = 0xFFFFFFFFu, regs = 0, mt = 0;
+    Status   r  = head_screen_v17_b16_attrs_for_test(&lb, &regs, &mt);
+    bool     ok = true;
+    if (!r.ok()) {
+        std::printf("  FAIL head_screen_v17_b16_attrs_for_test: %s\n", r.message.c_str());
+        ok = false;
+    } else {
+        std::printf("  HeadScreen b16_v17: localSizeBytes=%u numRegs=%u maxThreads=%u\n", lb, regs, mt);
+        if (lb != 0u) { std::printf("  FAIL HeadScreen b16_v17 localSizeBytes=%u (expected 0)\n", lb); ok = false; }
+        if (mt == 0u) { std::printf("  FAIL maxThreadsPerBlock == 0\n"); ok = false; }
+    }
+    uint32_t ml = 0xFFFFFFFFu, nk = 0;
+    r = stator::qwen4::nvfp4::detail::nvfp4_exact_v17_local_bytes_for_test(&ml, &nk);
+    if (!r.ok()) {
+        std::printf("  FAIL nvfp4_exact_v17_local_bytes_for_test: %s\n", r.message.c_str());
+        ok = false;
+    } else {
+        std::printf("  NVFP4 exact v17 kernels: n_kernels=%u max localSizeBytes=%u\n", nk, ml);
+        if (ml != 0u) { std::printf("  FAIL nvfp4 exact v17 max localSizeBytes=%u (expected 0)\n", ml); ok = false; }
+        if (nk == 0u) { std::printf("  FAIL nvfp4 exact v17 hook inspected 0 kernels\n"); ok = false; }
+    }
+    std::printf("%s P17 localSizeBytes == 0 (spill-free v0.17 kernels)\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2447,6 +2846,9 @@ int main(int argc, char** argv) {
     ok = prop_vec_kv_append_prefill(*dev, cfg) && ok;
     ok = prop_rmsnorm_vec_single_read(*dev, cfg) && ok;
     ok = prop_v10_interleave_and_batch(cfg) && ok;
+    ok = prop_v17_local_bytes() && ok;
+    ok = prop_v17_gemv_b16(*dev, cfg) && ok;
+    ok = prop_v17_headscreen_b16(*dev, cfg) && ok;
     std::printf("\n%s\n", ok ? "ALL PROPERTIES PASS" : "PROPERTY FAILURES");
     return ok ? 0 : 1;
 }
