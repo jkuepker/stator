@@ -29,7 +29,10 @@
 
 #include "qw4_common.cuh"
 
+#include "models/qwen4/qwen4_mtp_opt.hpp" // v0.17 gdn_conv_gates dispatcher declaration
+
 #include <cstdlib>
+#include <string>
 
 namespace stator::qwen4::detail {
 
@@ -53,14 +56,13 @@ __device__ __forceinline__ uint32_t qw4_tape_b_off(uint32_t hk, uint32_t hv) { r
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_gdn_conv. state_out must not alias state_in. Grid (ceil(C / 256), R) x 256. Any R (prefill uses it too).
 // ---------------------------------------------------------------------------------------------------------------
-__global__ void qw4_gdn_conv(const uint16_t* mixed, const uint16_t* state_in, const uint16_t* w, uint16_t* y, uint16_t* state_out, uint8_t* tape, Qw4GdnConvParams p) {
-    const uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
-    const uint32_t r  = blockIdx.y;
-    const uint32_t C  = p.channels;
-    if (ch >= C || r >= p.rows) {
-        return;
-    }
-    float acc = 0.0f;
+// Per-(channel, row) body shared by qw4_gdn_conv and the v0.17 fused qw4_gdn_conv_gates (one device code => bitwise
+// identical). Caller guarantees ch < C && r < p.rows.
+__device__ __forceinline__ void qw4_gdn_conv_elem(const uint16_t* mixed, const uint16_t* state_in, const uint16_t* w,
+                                                  uint16_t* y, uint16_t* state_out, uint8_t* tape,
+                                                  const Qw4GdnConvParams& p, uint32_t ch, uint32_t r) {
+    const uint32_t C   = p.channels;
+    float          acc = 0.0f;
 #pragma unroll
     for (uint32_t j = 0u; j < QW4_GDN_CONV_K; ++j) {
         const int32_t src = int32_t(r) - 3 + int32_t(j);
@@ -81,6 +83,15 @@ __global__ void qw4_gdn_conv(const uint16_t* mixed, const uint16_t* state_in, co
         uint16_t* t = reinterpret_cast<uint16_t*>(tape + uint64_t(r) * p.tape_row_bytes + p.tape_mixed_off);
         t[ch] = mixed[uint64_t(r) * p.x_stride + ch];
     }
+}
+
+__global__ void qw4_gdn_conv(const uint16_t* mixed, const uint16_t* state_in, const uint16_t* w, uint16_t* y, uint16_t* state_out, uint8_t* tape, Qw4GdnConvParams p) {
+    const uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t r  = blockIdx.y;
+    if (ch >= p.channels || r >= p.rows) {
+        return;
+    }
+    qw4_gdn_conv_elem(mixed, state_in, w, y, state_out, tape, p, ch, r);
 }
 
 // Row-tiled shift-register conv for rows >= 16: loads w[0..3] once per channel and slides a 3-element window.
@@ -173,17 +184,52 @@ __global__ void qw4_ring_commit(const uint16_t* old_state, const uint8_t* rows, 
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_gdn_gates. Grid (ceil(Hv / 32), R) x 32.
 // ---------------------------------------------------------------------------------------------------------------
+// Per-(head, row) body shared by qw4_gdn_gates and the v0.17 fused qw4_gdn_conv_gates. Caller: j < hv && r < rows.
+__device__ __forceinline__ void qw4_gdn_gates_elem(const uint16_t* a, const uint16_t* b, const uint16_t* a_log,
+                                                   const uint16_t* dt_bias, float* beta, float* g,
+                                                   const Qw4GdnGatesParams& p, uint32_t j, uint32_t r) {
+    const float bv = qw4_bf2f(b[uint64_t(r) * p.b_stride + j]);
+    beta[uint64_t(r) * p.hv + j] = qw4_rA(qw4_sigmoid(bv));
+    const float av = qw4_bf2f(a[uint64_t(r) * p.a_stride + j]);
+    const float u  = __fadd_rn(av, qw4_bf2f(dt_bias[j]));
+    g[uint64_t(r) * p.hv + j] = __fmul_rn(-expf(qw4_bf2f(a_log[j])), qw4_softplus(u));
+}
+
 __global__ void qw4_gdn_gates(const uint16_t* a, const uint16_t* b, const uint16_t* a_log, const uint16_t* dt_bias, float* beta, float* g, Qw4GdnGatesParams p) {
     const uint32_t j = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t r = blockIdx.y;
     if (j >= p.hv || r >= p.rows) {
         return;
     }
-    const float bv = qw4_bf2f(b[uint64_t(r) * p.b_stride + j]);
-    beta[uint64_t(r) * p.hv + j] = qw4_rA(qw4_sigmoid(bv));
-    const float av = qw4_bf2f(a[uint64_t(r) * p.a_stride + j]);
-    const float u  = __fadd_rn(av, qw4_bf2f(dt_bias[j]));
-    g[uint64_t(r) * p.hv + j] = __fmul_rn(-expf(qw4_bf2f(a_log[j])), qw4_softplus(u));
+    qw4_gdn_gates_elem(a, b, a_log, dt_bias, beta, g, p, j, r);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.17 qw4_gdn_conv_gates (rollback: STATOR_NO_V17_GDN_CONV_GATES=1, gated by the caller): qw4_gdn_conv (non-tiled,
+// rows <= QW4_MAX_ROWS) + qw4_gdn_gates in ONE launch (-1 CUDA Graph node per GDN layer per step). Blocks
+// x < n_conv run the qw4_gdn_conv_elem body for channel x * 256 + tid, blocks x >= n_conv the qw4_gdn_gates_elem body
+// for head (x - n_conv) * 256 + tid; no barriers, no shared state => bitwise == the two separate launches.
+// Grid (n_conv + ceil(hv / 256), rows) x 256.
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kQw4ConvGatesThreads = 256u;
+
+__global__ void __launch_bounds__(kQw4ConvGatesThreads)
+    qw4_gdn_conv_gates(const uint16_t* mixed, const uint16_t* state_in, const uint16_t* w, uint16_t* y,
+                       uint16_t* state_out, uint8_t* tape, const uint16_t* a, const uint16_t* b, const uint16_t* a_log,
+                       const uint16_t* dt_bias, float* beta, float* g, Qw4GdnConvParams cp, Qw4GdnGatesParams gp,
+                       uint32_t n_conv) {
+    const uint32_t r = blockIdx.y;
+    if (blockIdx.x < n_conv) {
+        const uint32_t ch = blockIdx.x * kQw4ConvGatesThreads + threadIdx.x;
+        if (ch < cp.channels && r < cp.rows) {
+            qw4_gdn_conv_elem(mixed, state_in, w, y, state_out, tape, cp, ch, r);
+        }
+    } else {
+        const uint32_t j = (blockIdx.x - n_conv) * kQw4ConvGatesThreads + threadIdx.x;
+        if (j < gp.hv && r < gp.rows) {
+            qw4_gdn_gates_elem(a, b, a_log, dt_bias, beta, g, gp, j, r);
+        }
+    }
 }
 
 // Shared 2-column state update (decode, verify and replay run exactly this code):
@@ -1066,6 +1112,18 @@ cudaError_t launch_gdn_gates(cudaStream_t s, const Qw4GdnGatesParams& p, const u
     return cudaGetLastError();
 }
 
+// v0.17. Preconditions (validated by stator::qwen4::gdn_conv_gates): cp.rows == gp.rows in [1, QW4_MAX_ROWS].
+cudaError_t launch_gdn_conv_gates(cudaStream_t s, const Qw4GdnConvParams& cp, const Qw4GdnGatesParams& gp,
+                                  const uint16_t* mixed, const uint16_t* state_in, const uint16_t* w, uint16_t* y,
+                                  uint16_t* state_out, uint8_t* tape, const uint16_t* a, const uint16_t* b,
+                                  const uint16_t* a_log, const uint16_t* dt_bias, float* beta, float* g) {
+    const uint32_t n_conv  = qw4_ceil_div(cp.channels, kQw4ConvGatesThreads);
+    const uint32_t n_gates = qw4_ceil_div(gp.hv, kQw4ConvGatesThreads);
+    qw4_gdn_conv_gates<<<dim3(n_conv + n_gates, cp.rows), dim3(kQw4ConvGatesThreads), 0, s>>>(
+        mixed, state_in, w, y, state_out, tape, a, b, a_log, dt_bias, beta, g, cp, gp, n_conv);
+    return cudaGetLastError();
+}
+
 cudaError_t launch_gdn_recurrent(cudaStream_t s, const Qw4GdnParams& p, const uint16_t* qkv, const float* beta,
                                  const float* g, const float* state_in, float* state_out, uint16_t* out,
                                  uint8_t* tape) {
@@ -1108,3 +1166,92 @@ cudaError_t launch_gdn_chunk(cudaStream_t s, const Qw4GdnChunkParams& p, const u
 }
 
 } // namespace stator::qwen4::detail
+
+// ===============================================================================================================
+// v0.17 Status dispatchers (declared in qwen4_mtp_opt.hpp)
+// ===============================================================================================================
+namespace stator::qwen4 {
+
+namespace {
+
+Status gcg_bad(const char* msg) {
+    return Status::Err(ErrorCode::InvalidArgument, std::string("gdn_conv_gates: ") + msg);
+}
+
+bool gcg_has(const BufferView& v, uint64_t bytes) noexcept { return v.valid() && v.size >= bytes; }
+
+bool gcg_overlaps(const BufferView& a, const BufferView& b) noexcept {
+    return a.dev_addr < b.dev_addr + b.size && b.dev_addr < a.dev_addr + a.size;
+}
+
+// Bytes of a [rows, stride] tensor whose last row is `width` elements of `elem` bytes.
+uint64_t gcg_span(uint32_t rows, uint32_t stride, uint32_t width, uint32_t elem) {
+    return (uint64_t(rows - 1u) * stride + width) * elem;
+}
+
+} // namespace
+
+// Same validation as Qwen4Kernels::gdn_conv + Qwen4Kernels::gdn_gates, plus rows <= QW4_MAX_ROWS (non-tiled path).
+Status gdn_conv_gates(CudaStream& s, const GdnConvArgs& c, const GdnGatesArgs& g) {
+    const uint32_t C  = c.channels;
+    const uint32_t xs = c.x_stride != 0u ? c.x_stride : C;
+    const uint32_t ys = c.y_stride != 0u ? c.y_stride : C;
+    if (c.rows == 0u || C == 0u || g.hv == 0u || c.rows != g.rows || c.rows > QW4_MAX_ROWS) {
+        return gcg_bad("bad shape (rows 1..8, conv rows == gates rows)");
+    }
+    if (!gcg_has(c.mixed, gcg_span(c.rows, xs, C, 2u)) || !gcg_has(c.y, gcg_span(c.rows, ys, C, 2u))) {
+        return gcg_bad("x / y too small");
+    }
+    if (!gcg_has(c.state_in, uint64_t(3) * C * 2u) || !gcg_has(c.state_out, uint64_t(3) * C * 2u) ||
+        !gcg_has(c.w, uint64_t(C) * 8u)) {
+        return gcg_bad("state / weight view too small");
+    }
+    if (gcg_overlaps(c.state_in, c.state_out)) {
+        return gcg_bad("state_out must not alias state_in");
+    }
+    if (c.write_tape) {
+        if (c.tape_row_bytes < c.tape_mixed_off + C * 2u || (c.tape_row_bytes % 2u) != 0u ||
+            (c.tape_mixed_off % 2u) != 0u) {
+            return gcg_bad("tape row too small or offsets odd");
+        }
+        if (c.rows >= 2u && !gcg_has(c.tape, uint64_t(c.rows - 1u) * c.tape_row_bytes)) {
+            return gcg_bad("tape too small");
+        }
+    }
+    const uint32_t as = g.a_stride != 0u ? g.a_stride : g.hv;
+    const uint32_t bs = g.b_stride != 0u ? g.b_stride : g.hv;
+    if (!gcg_has(g.a, gcg_span(g.rows, as, g.hv, 2u)) || !gcg_has(g.b, gcg_span(g.rows, bs, g.hv, 2u)) ||
+        !gcg_has(g.a_log, uint64_t(g.hv) * 2u) || !gcg_has(g.dt_bias, uint64_t(g.hv) * 2u) ||
+        !gcg_has(g.beta, uint64_t(g.rows) * g.hv * 4u) || !gcg_has(g.g, uint64_t(g.rows) * g.hv * 4u)) {
+        return gcg_bad("gates view too small");
+    }
+    // Exactly the params the two Qwen4Kernels wrappers build.
+    const Qw4GdnConvParams  cp{c.rows, C, xs, ys, c.write_tape ? 1u : 0u, c.tape_row_bytes, c.tape_mixed_off, 0u};
+    const Qw4GdnGatesParams gp{g.rows, g.hv, as, bs};
+    const cudaError_t       e = detail::launch_gdn_conv_gates(
+        static_cast<cudaStream_t>(s.raw_stream()), cp, gp, c.mixed.dev_ptr<const uint16_t>(),
+        c.state_in.dev_ptr<const uint16_t>(), c.w.dev_ptr<const uint16_t>(), c.y.dev_ptr<uint16_t>(),
+        c.state_out.dev_ptr<uint16_t>(), (c.write_tape && c.rows > 1u) ? c.tape.dev_ptr<uint8_t>() : nullptr,
+        g.a.dev_ptr<const uint16_t>(), g.b.dev_ptr<const uint16_t>(), g.a_log.dev_ptr<const uint16_t>(),
+        g.dt_bias.dev_ptr<const uint16_t>(), g.beta.dev_ptr<float>(), g.g.dev_ptr<float>());
+    if (e != cudaSuccess) {
+        return Status::Err(ErrorCode::CudaError, std::string("gdn_conv_gates: ") + cudaGetErrorString(e));
+    }
+    return Status::Ok();
+}
+
+Status gdn_conv_gates_max_local_bytes(uint32_t* out) {
+    if (out == nullptr) {
+        return gcg_bad("null out");
+    }
+    cudaFuncAttributes fa{};
+    const cudaError_t  e = cudaFuncGetAttributes(&fa, detail::qw4_gdn_conv_gates);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        return Status::Err(ErrorCode::CudaError, std::string("gdn_conv_gates attrs: ") + cudaGetErrorString(e));
+    }
+    *out = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+    return Status::Ok();
+}
+
+} // namespace stator::qwen4

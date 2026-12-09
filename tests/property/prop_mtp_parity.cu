@@ -565,6 +565,193 @@ void prop_draft_shortlist_guard() {
 }
 
 // =================================================================================================================
+// Property 3e (v0.17, pure CPU): adaptive K = 2 -> 3 (AdaptiveK3Tracker inside Qwen4MtpOptimizer) + v0.17 env toggles
+// =================================================================================================================
+MtpOptimizerConfig k3_cfg(uint32_t engine_k, bool adapt_k3) {
+    MtpOptimizerConfig c;
+    c.engine_k = engine_k;
+    c.v02      = true;
+    c.env.kind = MtpEnvK::Kind::Unset;
+    c.adapt_k3 = adapt_k3;
+    return c;
+}
+
+// One draft step at stationary per-position acceptance p: accepted = leading run of Bernoulli(p) hits, capped at k.
+uint32_t draw_accepted(SplitMix64& rng, double p, uint32_t k) {
+    uint32_t acc = 0;
+    while (acc < k && rng.unit() < p) {
+        ++acc;
+    }
+    return acc;
+}
+
+void prop_adaptive_k3() {
+    section("Property 3e (v0.17): adaptive K = 2 -> 3 per-position p_ema hysteresis, caps, reset, env toggles");
+    // Own stream (seeded from g_seed) so the simulation is independent of how much of g_rng 3a-3d consumed.
+    SplitMix64 rng;
+    rng.s = g_seed ^ 0xA3E7C0FFEE170003ULL;
+    {
+        Tally t_sw, t_settle, t_bounds;
+        const double ps[3] = {0.60, 0.78, 0.87};
+        uint32_t     worst[3] = {0u, 0u, 0u};
+        for (uint32_t pi = 0; pi < 3u; ++pi) {
+            const double p = ps[pi];
+            for (uint32_t trial = 0; trial < 3u; ++trial) {
+                Qwen4MtpOptimizer o(k3_cfg(7u, true));
+                if (!o.adapt_k3_active() || o.select_k() != 2u || o.max_k() != 3u) {
+                    t_bounds.fail("p=%.2f: initial K=%u max_k=%u (want 2 / 3)", p, o.select_k(), o.max_k());
+                }
+                uint32_t prev = o.select_k();
+                uint32_t sw   = 0;
+                for (uint32_t step = 0; step < 1000u; ++step) {
+                    const uint32_t k = o.select_k(kMaxMtpK);
+                    if (k != prev) ++sw;
+                    prev = k;
+                    if (k < 1u || k > 3u) {
+                        t_bounds.fail("p=%.2f trial %u step %u: K=%u outside [1, 3]", p, trial, step, k);
+                        break;
+                    }
+                    o.observe(draw_accepted(rng, p, k), k);
+                }
+                const uint32_t fin = o.select_k(kMaxMtpK);
+                if (fin != prev) ++sw;
+                worst[pi] = std::max(worst[pi], sw);
+                if (sw > 2u || sw != o.k3_tracker().switches()) {
+                    t_sw.fail("p=%.2f trial %u: %u K switches in 1000 steps (tracker %u, want <= 2)", p, trial, sw,
+                              o.k3_tracker().switches());
+                }
+                if ((pi == 0u && fin != 2u) || (pi == 2u && fin != 3u)) {
+                    t_settle.fail("p=%.2f trial %u: settled at K=%u (p_ema %.4f)", p, trial, fin,
+                                  double(o.k3_tracker().p_ema_q16()) / 65536.0);
+                }
+            }
+        }
+        chk(t_sw.bad == 0, "K3 hysteresis: <= 2 switches / 1000 steps at p = 0.60 / 0.78 / 0.87 (worst %u / %u / %u) (%zu bad)",
+            worst[0], worst[1], worst[2], t_sw.bad);
+        chk(t_settle.bad == 0, "K3 hysteresis settles at K=2 for p=0.60 and K=3 for p=0.87 (%zu bad)", t_settle.bad);
+        chk(t_bounds.bad == 0, "K3 controller starts at K=2 with max_k 3 and stays in [1, 3] (%zu bad)", t_bounds.bad);
+    }
+    {
+        Tally t;
+        // Per-position estimator: (1 of 2) and (1 of 3) are the same observation (hit + miss); (2 of 2) has no miss.
+        AdaptiveK3Tracker a(3u), b(3u), c(3u);
+        a.observe(1u, 2u);
+        b.observe(1u, 3u);
+        c.observe(2u, 2u);
+        if (!(a == b) || a.n_pos_obs() != 2u || c.n_pos_obs() != 2u || !(c.p_ema_q16() > a.p_ema_q16())) {
+            t.fail("per-position observation: a=%d/%u b=%d/%u c=%d/%u", a.p_ema_q16(), a.n_pos_obs(), b.p_ema_q16(),
+                   b.n_pos_obs(), c.p_ema_q16(), c.n_pos_obs());
+        }
+        AdaptiveK3Tracker z(3u);
+        z.observe(5u, 0u); // drafted == 0 ignored
+        if (!(z == AdaptiveK3Tracker(3u))) t.fail("drafted == 0 must be ignored");
+        // No promotion before kMinObs observations, even at 100% acceptance.
+        AdaptiveK3Tracker m(3u);
+        for (uint32_t i = 0; i < 7u; ++i) m.observe(2u, 2u); // 14 observations
+        if (m.current_k() != 2u) t.fail("promoted before kMinObs (n=%u)", m.n_pos_obs());
+        // Sustained 100% => 3, then sustained 0% => 3 -> 2 -> 1, then recovery to 2 -> 3.
+        Qwen4MtpOptimizer o(k3_cfg(7u, true));
+        for (uint32_t i = 0; i < 400u; ++i) o.observe(o.select_k(), o.select_k());
+        if (o.select_k() != 3u) t.fail("100%% acceptance: K=%u (want 3)", o.select_k());
+        if (o.select_k(2u) != 2u || o.select_k(1u) != 1u || o.select_k(0u) != 0u) t.fail("cap handling at K=3");
+        for (uint32_t i = 0; i < 2000u; ++i) o.observe(0u, o.select_k());
+        if (o.select_k() != 1u) t.fail("0%% acceptance: K=%u (want 1)", o.select_k());
+        for (uint32_t i = 0; i < 2000u; ++i) o.observe(o.select_k(), o.select_k());
+        if (o.select_k() != 3u) t.fail("recovery: K=%u (want 3)", o.select_k());
+        // reset(): K = 2, fresh K3 state (and the v0.9 tracker reset too).
+        o.reset();
+        if (o.select_k() != 2u || !(o.k3_tracker() == AdaptiveK3Tracker(3u)) || o.tracker().steps() != 0u) {
+            t.fail("reset: K=%u", o.select_k());
+        }
+        // Live rollback: the v0.9 tracker (ceiling 2) takes over without a reset; re-enabling restores K3.
+        for (uint32_t i = 0; i < 400u; ++i) o.observe(o.select_k(), o.select_k());
+        o.set_adapt_k3(false);
+        if (o.adapt_k3_active() || o.select_k() != 2u || o.max_k() != 2u) t.fail("set_adapt_k3(false): K=%u", o.select_k());
+        o.set_adapt_k3(true);
+        if (!o.adapt_k3_active() || o.select_k() != 3u) t.fail("set_adapt_k3(true): K=%u", o.select_k());
+        // Ceiling min(3, engine_k): engine_k = 2 never drafts 3, engine_k = 1 stays at 1.
+        for (uint32_t ek = 1u; ek <= 2u; ++ek) {
+            Qwen4MtpOptimizer e(k3_cfg(ek, true));
+            for (uint32_t i = 0; i < 400u; ++i) e.observe(e.select_k(), e.select_k());
+            if (e.select_k() != ek || e.max_k() != ek) t.fail("engine_k=%u: K=%u max_k=%u", ek, e.select_k(), e.max_k());
+            e.reset();
+            if (e.select_k() != ek) t.fail("engine_k=%u: reset K=%u", ek, e.select_k());
+        }
+        // Fixed env depth / v0.1 rollback ignore the K3 controller.
+        {
+            MtpOptimizerConfig f = k3_cfg(7u, true);
+            f.env.kind           = MtpEnvK::Kind::Fixed;
+            f.env.k              = 5u;
+            Qwen4MtpOptimizer fo(f);
+            for (uint32_t i = 0; i < 100u; ++i) fo.observe(0u, fo.select_k());
+            if (fo.adapt_k3_active() || fo.select_k() != 5u) t.fail("fixed K=5 with adapt_k3: K=%u", fo.select_k());
+            MtpOptimizerConfig r = k3_cfg(4u, true);
+            r.v02                = false;
+            Qwen4MtpOptimizer ro(r);
+            if (ro.adapt_k3_active() || ro.select_k() != 4u) t.fail("v0.1 rollback with adapt_k3: K=%u", ro.select_k());
+        }
+        chk(t.bad == 0, "K3: per-position observations, kMinObs gate, 1 <-> 2 <-> 3 transitions, caps, reset, live toggle, ceilings (%zu bad)",
+            t.bad);
+    }
+    {
+        // v0.17 rollback env readers: unset / "0" => enabled, "1" => disabled; config_from_environment picks it up.
+        Tally       t;
+        const char* names[3] = {"STATOR_NO_V17_MTP_ADAPT_K3", "STATOR_NO_V17_HC_UP_V2", "STATOR_NO_V17_GDN_CONV_GATES"};
+        bool (*const fns[3])() noexcept = {mtp_adapt_k3_enabled, hc_up_mix_v2_enabled, gdn_conv_gates_enabled};
+        for (uint32_t i = 0; i < 3u; ++i) {
+            const char*       old = std::getenv(names[i]);
+            const bool        had = old != nullptr;
+            const std::string sv  = had ? old : "";
+            ::unsetenv(names[i]);
+            if (!fns[i]()) t.fail("%s unset => must be enabled", names[i]);
+            ::setenv(names[i], "0", 1);
+            if (!fns[i]()) t.fail("%s=0 => must be enabled", names[i]);
+            ::setenv(names[i], "1", 1);
+            if (fns[i]()) t.fail("%s=1 => must be disabled", names[i]);
+            if (i == 0u) {
+                Qwen4MtpOptimizer o(Qwen4MtpOptimizer::config_from_environment(7));
+                if (o.adapt_k3_active() || o.max_k() != kDefaultMtpK) t.fail("config_from_environment with rollback");
+                ::unsetenv(names[i]);
+                Qwen4MtpOptimizer o2(Qwen4MtpOptimizer::config_from_environment(7));
+                if (!o2.adapt_k3_active() || o2.select_k() != 2u || o2.max_k() != 3u) t.fail("config_from_environment default");
+            }
+            if (had) ::setenv(names[i], sv.c_str(), 1); else ::unsetenv(names[i]);
+        }
+        chk(t.bad == 0, "STATOR_NO_V17_{MTP_ADAPT_K3,HC_UP_V2,GDN_CONV_GATES} re-read live via std::getenv (%zu bad)", t.bad);
+    }
+}
+
+// v0.17 rollback: STATOR_NO_V17_MTP_ADAPT_K3=1 => the v0.9 controller (ceiling 2) runs, K = 3 promotion never happens.
+void prop_adapt_k3_rollback() {
+    section("Property P17_c1.3b (v0.17): STATOR_NO_V17_MTP_ADAPT_K3=1 disables K=3 promotion cleanly");
+    const char*       old = std::getenv("STATOR_NO_V17_MTP_ADAPT_K3");
+    const bool        had = old != nullptr;
+    const std::string sv  = had ? old : "";
+    Tally             t;
+    ::setenv("STATOR_NO_V17_MTP_ADAPT_K3", "1", 1);
+    {
+        SplitMix64 rng;
+        rng.s              = g_seed ^ 0xA3E7C0FFEE170004ULL;
+        const double ps[3] = {0.60, 0.78, 0.87};
+        for (uint32_t pi = 0; pi < 3u; ++pi) {
+            Qwen4MtpOptimizer o(Qwen4MtpOptimizer::config_from_environment(7));
+            if (o.adapt_k3_active() || o.max_k() != kDefaultMtpK) t.fail("p=%.2f: K3 active under rollback", ps[pi]);
+            uint32_t prev = o.select_k(), sw = 0;
+            for (uint32_t step = 0; step < 1000u; ++step) {
+                const uint32_t k = o.select_k(kMaxMtpK);
+                if (k != prev) ++sw;
+                prev = k;
+                if (k > kDefaultMtpK || k < 1u) t.fail("p=%.2f step %u: K=%u (rollback ceiling %u)", ps[pi], step, k, kDefaultMtpK);
+                o.observe(draw_accepted(rng, ps[pi], k), k);
+            }
+            if (sw > 2u) t.fail("p=%.2f: %u switches under rollback", ps[pi], sw);
+        }
+    }
+    if (had) ::setenv("STATOR_NO_V17_MTP_ADAPT_K3", sv.c_str(), 1); else ::unsetenv("STATOR_NO_V17_MTP_ADAPT_K3");
+    chk(t.bad == 0, "rollback keeps K <= 2 for p = 0.60 / 0.78 / 0.87 over 1000 steps (%zu bad)", t.bad);
+}
+
+// =================================================================================================================
 // GPU harness
 // =================================================================================================================
 struct Gpu {
@@ -1878,6 +2065,227 @@ bool parse_u64(const char* s, uint64_t* out) {
     return true;
 }
 
+// =================================================================================================================
+// Property P17_c1 (v0.17 GPU): hc_up_mix_v2 / gdn_conv_gates bitwise parity vs the unfused baselines, LOCAL: 0
+// =================================================================================================================
+uint16_t edge_bf16() {
+    switch (g_rng.below(8)) {
+    case 0: return 0x0000u;                                             // +0
+    case 1: return 0x8000u;                                             // -0
+    case 2: return static_cast<uint16_t>(1u + g_rng.below(0x7Fu));      // +subnormal
+    case 3: return static_cast<uint16_t>(0x8001u + g_rng.below(0x7Fu)); // -subnormal
+    case 4: return 0x0080u;                                             // smallest normal
+    case 5: return f2bf(uni(-64.0f, 64.0f));
+    default: return f2bf(uni(-4.0f, 4.0f));
+    }
+}
+
+std::vector<uint16_t> edge_bf16_vec(size_t n, uint32_t edge_pct) {
+    std::vector<uint16_t> v(n);
+    for (uint16_t& x : v) x = (g_rng.below(100) < edge_pct) ? edge_bf16() : f2bf(uni(-3.0f, 3.0f));
+    return v;
+}
+
+// Packed E2M1 (regime != 0 boosts the -0 nibble 0x8 and +0); E4M3 scales: finite only, regime 2 adds +-0 / subnormals.
+void fill_nvfp4(std::vector<uint8_t>& w, std::vector<uint8_t>& sb, uint32_t regime) {
+    for (uint8_t& b : w) {
+        uint32_t lo = g_rng.below(16), hi = g_rng.below(16);
+        if (regime != 0u) {
+            if (g_rng.below(4) == 0) lo = 0x8u;
+            if (g_rng.below(4) == 0) hi = 0x8u;
+            if (g_rng.below(8) == 0) lo = 0x0u;
+        }
+        b = static_cast<uint8_t>(lo | (hi << 4));
+    }
+    for (uint8_t& b : sb) {
+        uint32_t v = g_rng.below(256);
+        if (regime == 2u && g_rng.below(3) == 0) v = (g_rng.below(2) ? 0x80u : 0u) | g_rng.below(8);
+        if ((v & 0x7Fu) == 0x7Fu) v &= 0xFEu;                                         // never NaN
+        if (regime != 2u && (v & 0x78u) > 0x50u) v = (v & 0x80u) | 0x30u | (v & 7u); // keep magnitudes sane
+        b = static_cast<uint8_t>(v);
+    }
+}
+
+void prop_hc_up_mix_v2_once(uint32_t rows, uint32_t hc, uint32_t rank, uint32_t D, bool use_st, bool has_inj,
+                            uint32_t regime, Tally& t_x, Tally& t_inj, Tally& t_a) {
+    const uint32_t W    = hc * D;
+    const uint32_t epct = regime == 2u ? 40u : 5u;
+    const Buf      d    = buf_from(edge_bf16_vec(size_t(rows) * rank, epct));
+    const Buf      raw  = buf_from(edge_bf16_vec(size_t(rows) * hc, epct));
+    const Buf      nrm  = buf_from(edge_bf16_vec(size_t(rows) * W, epct));
+    std::vector<uint8_t> wv(size_t(W) * (rank / 2u)), sv(size_t(W) * (rank / 16u));
+    fill_nvfp4(wv, sv, regime);
+    const Buf w  = buf_from(wv);
+    const Buf sb = buf_from(sv);
+    float     ts_val = uni(0.05f, 2.0f);
+    if (regime == 2u) ts_val = g_rng.below(2) ? 1.0e-40f : -0.0f; // denormal / -0 tensor scale
+    const Buf st = buf_from(std::vector<float>{ts_val});
+
+    const uint64_t a_bytes = uint64_t(rows) * rank * 2u, inj_bytes = uint64_t(rows) * hc * 2u, x_bytes = uint64_t(rows) * D * 2u;
+    // baseline (STATOR_NO_V17_HC_UP_V2=1 path): qw4_hc_lowrank_act + qw4_hc_up_mix_nvfp4
+    const Buf a_b = make_buf(a_bytes), inj_b = make_buf(inj_bytes), u_b = make_buf(uint64_t(rows) * W * 2u), x_b = make_buf(x_bytes);
+    // v2 with the BF16 `a` mirror, and without it
+    const Buf a_v = make_buf(a_bytes), inj_v = make_buf(inj_bytes), x_v = make_buf(x_bytes);
+    const Buf x_n = make_buf(x_bytes), inj_n = make_buf(inj_bytes);
+    for (const Buf* b : {&a_b, &inj_b, &x_b, &a_v, &inj_v, &x_v, &x_n, &inj_n}) {
+        std::memset(b->h(), kSentinel, size_t(b->bytes()));
+    }
+
+    auto mk_act = [&](const Buf& a, const Buf& inj, const Buf& x, bool with_a) {
+        HcReadArgs h{};
+        h.d = d.view(); h.inj_raw = raw.view(); h.inj = inj.view(); h.u = u_b.view(); h.x_in = x.view();
+        if (with_a) h.a = a.view();
+        h.rows = rows; h.d_model = D; h.hc_count = hc; h.rank = rank; h.has_inj = has_inj;
+        return h;
+    };
+    auto mk_up = [&](const Buf& a, const Buf& x) {
+        HcUpMixNvfp4Args u{};
+        u.a = a.view(); u.w_up = w.view(); u.s_block = sb.view();
+        if (use_st) u.s_tensor = st.view();
+        u.normed = nrm.view(); u.x_in = x.view(); u.rows = rows; u.d_model = D; u.hc_count = hc; u.rank = rank;
+        u.tensor_scale = use_st ? 123.0f : ts_val; // s_tensor must win when valid
+        return u;
+    };
+    if (!run_ok("hc_lowrank_act + hc_up_mix_nvfp4 (baseline)", [&](CudaStream& cs) {
+            PROP_TRY(K().hc_lowrank_act(cs, mk_act(a_b, inj_b, x_b, true)));
+            return K().hc_up_mix_nvfp4(cs, mk_up(a_b, x_b));
+        })) {
+        return;
+    }
+    if (!run_ok("hc_up_mix_v2 (a mirror)", [&](CudaStream& cs) {
+            return hc_up_mix_v2(cs, mk_act(a_v, inj_v, x_v, true), mk_up(a_v, x_v));
+        })) {
+        return;
+    }
+    if (!run_ok("hc_up_mix_v2 (no mirror)", [&](CudaStream& cs) {
+            return hc_up_mix_v2(cs, mk_act(a_v, inj_n, x_n, false), mk_up(a_v, x_n));
+        })) {
+        return;
+    }
+    const char* tag = use_st ? "s_tensor" : "scalar";
+    if (std::memcmp(x_b.h(), x_v.h(), size_t(x_bytes)) != 0) {
+        t_x.fail("rows=%u hc=%u rank=%u D=%u %s regime=%u: x_in differs (mirror)", rows, hc, rank, D, tag, regime);
+    }
+    if (std::memcmp(x_b.h(), x_n.h(), size_t(x_bytes)) != 0) {
+        t_x.fail("rows=%u hc=%u rank=%u D=%u %s regime=%u: x_in differs (no mirror)", rows, hc, rank, D, tag, regime);
+    }
+    if (has_inj) {
+        if (std::memcmp(inj_b.h(), inj_v.h(), size_t(inj_bytes)) != 0 || std::memcmp(inj_b.h(), inj_n.h(), size_t(inj_bytes)) != 0) {
+            t_inj.fail("rows=%u hc=%u rank=%u D=%u regime=%u: inj differs", rows, hc, rank, D, regime);
+        }
+    } else {
+        for (size_t i = 0; i < size_t(inj_bytes); ++i) {
+            if (inj_v.h()[i] != kSentinel || inj_n.h()[i] != kSentinel) {
+                t_inj.fail("has_inj=0 but inj touched (rows=%u hc=%u)", rows, hc);
+                break;
+            }
+        }
+    }
+    if (std::memcmp(a_b.h(), a_v.h(), size_t(a_bytes)) != 0) {
+        t_a.fail("rows=%u hc=%u rank=%u regime=%u: `a` mirror differs", rows, hc, rank, regime);
+    }
+    ++t_x.seen;
+}
+
+void prop_gdn_conv_gates_once(uint32_t rows, uint32_t C, uint32_t hv, bool tape, bool strided, Tally& t) {
+    const uint32_t xs = strided ? C + 8u : C, ys = strided ? C + 16u : C, as = strided ? hv + 4u : hv,
+                   bs = strided ? hv + 6u : hv;
+    const uint32_t moff = 16u, trb = moff + C * 2u + (strided ? 8u : 0u);
+    const Buf mixed = buf_from(edge_bf16_vec(size_t(rows) * xs, 5u)), st_in = buf_from(edge_bf16_vec(size_t(3) * C, 5u));
+    const Buf w     = buf_from(edge_bf16_vec(size_t(C) * 4u, 5u));
+    const Buf a = buf_from(edge_bf16_vec(size_t(rows) * as, 5u)), b = buf_from(edge_bf16_vec(size_t(rows) * bs, 5u));
+    const Buf alog = buf_from(edge_bf16_vec(hv, 5u)), dtb = buf_from(edge_bf16_vec(hv, 5u));
+    struct Out {
+        Buf y, so, tp, beta, g;
+    };
+    auto mk = [&]() {
+        Out o;
+        o.y    = make_buf(uint64_t(rows) * ys * 2u);
+        o.so   = make_buf(uint64_t(3) * C * 2u);
+        o.tp   = make_buf(uint64_t(std::max(rows, 2u) - 1u) * trb);
+        o.beta = make_buf(uint64_t(rows) * hv * 4u);
+        o.g    = make_buf(uint64_t(rows) * hv * 4u);
+        for (Buf* x : {&o.y, &o.so, &o.tp, &o.beta, &o.g}) std::memset(x->h(), kSentinel, size_t(x->bytes()));
+        return o;
+    };
+    Out  ref = mk(), fus = mk();
+    auto cargs = [&](Out& o) {
+        GdnConvArgs c{};
+        c.mixed = mixed.view(); c.state_in = st_in.view(); c.w = w.view(); c.y = o.y.view(); c.state_out = o.so.view();
+        c.tape = o.tp.view(); c.rows = rows; c.channels = C; c.x_stride = strided ? xs : 0u; c.y_stride = strided ? ys : 0u;
+        c.write_tape = tape; c.tape_row_bytes = tape ? trb : 0u; c.tape_mixed_off = tape ? moff : 0u;
+        return c;
+    };
+    auto gargs = [&](Out& o) {
+        GdnGatesArgs g{};
+        g.a = a.view(); g.b = b.view(); g.a_log = alog.view(); g.dt_bias = dtb.view(); g.beta = o.beta.view();
+        g.g = o.g.view(); g.rows = rows; g.hv = hv; g.a_stride = strided ? as : 0u; g.b_stride = strided ? bs : 0u;
+        return g;
+    };
+    if (!run_ok("gdn_conv + gdn_gates (baseline)", [&](CudaStream& cs) {
+            PROP_TRY(K().gdn_conv(cs, cargs(ref)));
+            return K().gdn_gates(cs, gargs(ref));
+        })) {
+        return;
+    }
+    if (!run_ok("gdn_conv_gates", [&](CudaStream& cs) { return gdn_conv_gates(cs, cargs(fus), gargs(fus)); })) {
+        return;
+    }
+    const bool eq = same_bytes(ref.y, fus.y, ref.y.bytes()) && same_bytes(ref.so, fus.so, ref.so.bytes()) &&
+                    same_bytes(ref.tp, fus.tp, ref.tp.bytes()) && same_bytes(ref.beta, fus.beta, ref.beta.bytes()) &&
+                    same_bytes(ref.g, fus.g, ref.g.bytes());
+    if (!eq) {
+        t.fail("rows=%u C=%u hv=%u tape=%d strided=%d: fused != separate (y/state/tape/beta/g)", rows, C, hv, int(tape),
+               int(strided));
+    }
+    ++t.seen;
+}
+
+void prop_p17_c1_gpu() {
+    section("Property P17_c1.1 (v0.17 GPU): hc_up_mix_v2 == qw4_hc_lowrank_act + qw4_hc_up_mix_nvfp4 (x_in, inj, a) bitwise");
+    {
+        Tally          t_x, t_inj, t_a;
+        const uint32_t rows_l[5] = {1, 3, 4, 5, 9}, hc_l[2] = {4, 8}, rank_l[4] = {64, 128, 256, 512};
+        const uint32_t D_l[4]    = {64, 37, 130, 2049}; // aligned, odd tail, tail vs columns-per-block, large
+        for (uint32_t rows : rows_l) {
+            for (uint32_t hc : hc_l) {
+                for (uint32_t rank : rank_l) {
+                    for (uint32_t ri = 0; ri < 4u; ++ri) {
+                        const uint32_t D = D_l[(ri + rank / 64u + hc + rows) % 4u];
+                        // ri: 0 scalar scale, 1 s_tensor, 2 scalar + E2M1 -0 boost, 3 edge regime (denormal scale, subnormal E4M3, no inj)
+                        prop_hc_up_mix_v2_once(rows, hc, rank, D, (ri & 1u) != 0u, ri != 3u, ri == 3u ? 2u : (ri & 1u), t_x,
+                                               t_inj, t_a);
+                    }
+                }
+            }
+        }
+        chk(t_x.bad == 0, "hc_up_mix_v2 x_in bitwise == baseline over %zu shapes (s_tensor / scalar / edge regimes) (%zu bad)", t_x.seen, t_x.bad);
+        chk(t_inj.bad == 0, "hc_up_mix_v2 inj bitwise == baseline; has_inj=0 never touches inj (%zu bad)", t_inj.bad);
+        chk(t_a.bad == 0, "hc_up_mix_v2 BF16 `a` mirror bitwise == qw4_hc_lowrank_act (%zu bad)", t_a.bad);
+    }
+    section("Property P17_c1.2 (v0.17 GPU): gdn_conv_gates == gdn_conv + gdn_gates bitwise, rows 1..4");
+    {
+        Tally          t;
+        const uint32_t C_l[3] = {8192, 300, 6144 + 37}, hv_l[3] = {32, 48, 7};
+        for (uint32_t rows = 1; rows <= 4u; ++rows) {
+            for (uint32_t ci = 0; ci < 3u; ++ci) {
+                for (uint32_t v = 0; v < 4u; ++v) {
+                    prop_gdn_conv_gates_once(rows, C_l[ci], hv_l[(ci + v) % 3u], (v & 1u) != 0u, v >= 2u, t);
+                }
+            }
+        }
+        chk(t.bad == 0, "gdn_conv_gates y / conv state / tape / beta / g bitwise == separate launches over %zu cases (%zu bad)", t.seen, t.bad);
+    }
+    section("Property P17_c1.4 (v0.17 GPU): localSizeBytes == 0");
+    {
+        uint32_t     hl = 99u, gl = 99u;
+        const Status s1 = hc_up_mix_v2_max_local_bytes(&hl);
+        const Status s2 = gdn_conv_gates_max_local_bytes(&gl);
+        chk(s1.ok() && hl == 0u, "hc_up_mix_v2 localSizeBytes == 0 (got %u, %s)", hl, s1.message.c_str());
+        chk(s2.ok() && gl == 0u, "gdn_conv_gates localSizeBytes == 0 (got %u, %s)", gl, s2.message.c_str());
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1917,8 +2325,10 @@ int main(int argc, char** argv) {
     prop_tracker_monotone();
     prop_env_and_optimizer();
     prop_draft_shortlist_guard();
+    prop_adaptive_k3();
+    prop_adapt_k3_rollback();
 
-    int               n_dev = 0;
+    int              n_dev = 0;
     const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
     if (pe != cudaSuccess || n_dev == 0) {
         std::printf("\nSKIP: no CUDA device (%s, %d devices) -- GPU properties not run\n",
@@ -1953,6 +2363,7 @@ int main(int argc, char** argv) {
 
     prop_pos_and_verdict();
     prop_commit_parity();
+    prop_p17_c1_gpu();
     prop_deferred_tail();
     prop_bf16_gemv_pair();
     prop_commit_verify_graph_unit();
