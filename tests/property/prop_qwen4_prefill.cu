@@ -3227,10 +3227,8 @@ void prop_v17_qsa() {
               "P17_qsa ref[%u] rows=%u pos0=%u bg=%u pt=%u %s: launch ok (%s %s)", ci, rows, pos0, bg, pt,
               empty ? "EMPTY" : "", e1.message.c_str(), e2.message.c_str());
         if (s1.ok() && s2.ok() && t1 && t2) {
-            tol(fmt("P17_qsa ref[%u] pipe vs br1", ci),
-                measure(size_t(ob / 2u), [&](size_t i) { return double(bf2f(o_un.as<uint16_t>()[i])); },
-                        [&](size_t i) { return double(bf2f(o_ref.as<uint16_t>()[i])); }),
-                1e-2, 4e-3);
+            tol_qsa_tc(fmt("P17_qsa ref[%u] pipe vs br1", ci), o_un.as<uint16_t>(), o_ref.as<uint16_t>(),
+                       size_t(ob / 2u));
         }
         if (empty && s1.ok()) {
             const uint16_t* o  = o_un.as<uint16_t>();
