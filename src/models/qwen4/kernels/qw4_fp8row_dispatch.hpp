@@ -16,6 +16,8 @@
 //   STATOR_NO_V06_FP8_DENSE_TC = 1 | true | TRUE | True | yes | YES | Yes | on | ON | On disables the MMA fast path.
 //   STATOR_NO_V07_FP8_OUTERVEC = (same spellings) disables the zero-raw_f32 cuBLASLt OUTER_VEC_32F BF16-direct GEMM
 //   (v0.7) and restores the v0.6 raw_f32 -> qw4_fp8row_epilogue path.
+//   STATOR_NO_V17_FP8_COLD_TUNE restores the v0.11 L2-hot autotune (req_count 1 when not autotuning, untimed `tuned`
+//   lock while capturing, summed back-to-back reps). STATOR_NO_V17_HC_DROP_NORMED keeps writing the BF16 HC normed.
 
 #include "stator/cuda_ctx.hpp"
 #include "stator/types.hpp"
@@ -31,6 +33,11 @@ inline constexpr const char* kTcDisableEnv        = "STATOR_NO_V06_FP8_DENSE_TC"
 inline constexpr const char* kOuterVecDisableEnv  = "STATOR_NO_V07_FP8_OUTERVEC"; // v0.7 rollback flag
 inline constexpr const char* kFp8AutotuneDisableEnv = "STATOR_NO_V11_FP8_AUTOTUNE"; // v0.11 rollback flag
 inline constexpr const char* kHcFuseDisableEnv      = "STATOR_NO_V16_HC_FUSE";      // v0.16 hc_read dual fusion rollback
+inline constexpr const char* kFp8ColdTuneDisableEnv = "STATOR_NO_V17_FP8_COLD_TUNE"; // v0.17 cold-L2 autotune rollback
+inline constexpr const char* kHcDropNormedDisableEnv = "STATOR_NO_V17_HC_DROP_NORMED"; // v0.17 drop sc.normed rollback
+inline constexpr const char* kFp8TuneLogEnv         = "STATOR_FP8_TUNE_LOG";         // 1 => one stderr line per tuned plan
+inline constexpr uint64_t    kFp8ColdScrubBytes     = 32ull << 20; // v0.17 L2 scrub between timed reps (> GB10 L2)
+inline constexpr uint64_t    kFp8PrewarmTuneMaxBytes = 512ull << 20; // v0.17 temp-buffer cap for real-buffer prewarm tune
 
 // True iff `v` is one of the accepted "disable" spellings.
 bool env_value_disables(const char* v) noexcept;
@@ -46,6 +53,22 @@ bool fp8_autotune_enabled() noexcept;
 
 // v0.16 hc_read dual fusion (norm+quant+inject and hw.up+hc_mix) enabled? Re-reads STATOR_NO_V16_HC_FUSE live.
 bool hc_fuse_enabled() noexcept;
+
+// v0.17 cold-L2 autotune (16 heuristic candidates, 32 MiB L2 scrub between timed reps, no untimed `tuned` lock during
+// CUDA Graph capture, real-buffer prewarm tune). Re-reads STATOR_NO_V17_FP8_COLD_TUNE live.
+bool fp8_cold_tune_enabled() noexcept;
+
+// v0.17 HC_DROP_NORMED (hc_norm_quant_inj writes per-(row, stream) rs instead of the BF16 normed tensor; the hc_mix
+// epilogue recomputes normed bitwise). Re-reads STATOR_NO_V17_HC_DROP_NORMED live.
+bool hc_drop_normed_enabled() noexcept;
+
+// v0.17 STATOR_FP8_TUNE_LOG (re-read live): unset / "0" / "false" / any non-truthy spelling => off; "1" / "true" /
+// "yes" / "on" (same spellings as env_value_disables) => one stderr line per autotuned plan.
+bool fp8_tune_log_enabled() noexcept;
+
+// v0.17 LOCAL: 0 probe over the HC_DROP_NORMED kernels (qw4_fp8row_epilogue_hc_mix_vec8<true>,
+// qw4_hc_norm_quant_inj<{true,false}, true>, qw4_hc_normed_from_rs). Test-only.
+Status fp8row_v17_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
 
 // True iff live timing autotuning is enabled for `rows` (only >= kFp8AutotuneMinRows so small prompts stay deterministic).
 inline bool fp8_autotune_for_rows(uint32_t rows) noexcept {
@@ -106,6 +129,13 @@ struct Fp8RowGemvArgs {
     BufferView hc_mix_out;
     uint32_t   hc_mix_d_model = 0;
     uint32_t   hc_mix_count   = 0;
+    // v0.17 HC_DROP_NORMED (hc_mix_fuse only): normed is NOT read; the epilogue recomputes it bitwise as
+    // f2bf(mul_rn(mul_rn(x, rs[r, s]), add_rn(1, w_norm))) from hc_mix_x BF16 [rows, n] (dense, 16B aligned),
+    // hc_mix_rs F32 [rows, hc_mix_count] and hc_mix_w_norm BF16 [n] (16B aligned). `hc_mix_normed` is ignored.
+    bool       hc_mix_from_rs = false;
+    BufferView hc_mix_x;
+    BufferView hc_mix_rs;
+    BufferView hc_mix_w_norm;
 };
 
 // v0.16 fused HC norm + FP8 quantization + inject GEMV (HC=4, D=2048, W=8192, rows >= 32):
@@ -122,9 +152,28 @@ struct HcNormQuantInjArgs {
     uint32_t   hc_count = 0;
     float      eps      = 1e-6f;
     bool       has_inj  = true;
+    // v0.17 HC_DROP_NORMED: true => `normed` is neither required nor written; rs F32 [rows, HC] (4B aligned) receives
+    // the per-(row, stream) rsqrt factor instead (x_fp8 / x_scale / inj_raw stay bitwise identical).
+    bool       drop_normed = false;
+    BufferView rs;        // F32 [rows, HC] (out when drop_normed)
 };
 
 bool hc_norm_quant_inj(CudaStream& s, const HcNormQuantInjArgs& a, Status* err = nullptr);
+
+// v0.17 HC_DROP_NORMED fallback: materialises normed[r, c] = f2bf(mul_rn(mul_rn(x[r, c], rs[r, c / D]), add_rn(1,
+// w_norm[c]))) bitwise identical to what hc_norm_quant_inj(drop_normed = false) writes. x / w_norm / normed 16B aligned
+// and dense ([rows, HC * D]); D % 8 == 0, 1 <= HC <= 8. One kernel on `s`; CUDA-Graph capturable.
+struct HcNormedFromRsArgs {
+    BufferView x;        // BF16 [rows, W]
+    BufferView w_norm;   // BF16 [W]
+    BufferView rs;       // F32  [rows, HC]
+    BufferView normed;   // BF16 [rows, W] (out)
+    uint32_t   rows     = 0;
+    uint32_t   d_model  = 0;
+    uint32_t   hc_count = 0;
+};
+
+Status hc_normed_from_rs(CudaStream& s, const HcNormedFromRsArgs& a);
 
 // IEEE-strict rows-exact FP8_Row GEMV (chunked into <= 8-row launches for any rows >= 1; k % 16 == 0, x_stride % 8 == 0,
 // 16B aligned x / w, 4B aligned row_scale). CUDA-Graph capturable.
@@ -148,8 +197,11 @@ Status quantize_bf16_to_fp8_row(CudaStream& s, const BufferView& x, const Buffer
                                 uint32_t rows, uint32_t k, uint32_t x_stride = 0);
 
 // Pre-allocates the per-stream cuBLASLt workspace + caches the FP8 heuristic algorithm BEFORE CUDA Graph capture.
-// Enqueues nothing on `s` and touches no caller tensors; prewarms BOTH the BF16 OUTER_VEC and the F32 raw plans and
-// returns true when at least one cuBLASLt plan is usable.
+// Touches no caller tensors; prewarms BOTH the BF16 OUTER_VEC and the F32 raw plans and returns true when at least one
+// cuBLASLt plan is usable. v0.17 (cold tune on, rows >= kFp8AutotuneMinRows, autotune on, `s` not capturing, temp
+// footprint <= kFp8PrewarmTuneMaxBytes): additionally cold-L2 autotunes every plan of the shape on temporary device
+// buffers (enqueued on `s`, synchronised and freed before returning) so the first real pass never tunes. Otherwise
+// enqueues nothing on `s`.
 bool prewarm_fp8row_gemm(CudaStream& s, uint32_t rows, uint32_t n, uint32_t k, Status* err = nullptr);
 
 // Frees cached cuBLASLt handles / workspaces (call at engine shutdown before the CUDA context dies).
