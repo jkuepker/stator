@@ -193,6 +193,7 @@ struct Qwen4Engine::Impl {
     uint32_t R    = 0;      // pass rows (multiple of 64)
     uint32_t pt   = 0;      // page tokens
     uint32_t Gcap = 0;      // QSA group capacity
+    uint32_t qsa_rows = kQsaRowBlock; // v0.17: QSA prefill scratch rows (score/topk/union block cap, >= kQsaRowBlock)
     uint32_t V = 0, D = 0, W = 0, HC = 0;
     uint64_t scratch_bytes = 0;
     bool     mtp_on = false;            // SpecMode::Mtp requested AND the bundle carries mtp.layers.0
@@ -221,7 +222,7 @@ struct Qwen4Engine::Impl {
         CudaBuffer X, normed, hd, ha, hu, inj_raw, x_in, inj, y;
         CudaBuffer mixed, conv_out, z, ga, gb, beta, g, gout, gnorm, work;
         CudaBuffer qg, q, kk, kn, v, qk, qk_keep, qi, attn_out, scores, sel, sel_count;
-        CudaBuffer qsa_ug, qsa_um, qsa_uc;
+        CudaBuffer qsa_ug, qsa_um, qsa_uc, qsa_ub;
         CudaBuffer m_logits, m_ids, m_w, m_probs, m_union, m_ucount, m_h, m_ye, m_shg, m_shu, m_shh, m_sho, m_shgate,
                    m_group_ws;
         CudaBuffer m_fp8_x, m_fp8_xs, m_fp8_raw;
@@ -342,12 +343,22 @@ struct Qwen4Engine::Impl {
             Q4_TRY(alloc_dev(uint64_t(mc.num_full()) * kRowsPerStepMax * qk_w * 2, &sc.qk_keep));
             Q4_TRY(alloc_dev(r * ih * 128 * 2, &sc.qi));
             Q4_TRY(alloc_dev(r * Hq * hd * 2, &sc.attn_out));
-            Q4_TRY(alloc_dev(Rs * uint64_t(Gcap) * 4, &sc.scores));
-            Q4_TRY(alloc_dev(Rs * bg * 4, &sc.sel));
-            Q4_TRY(alloc_dev(Rs * 4, &sc.sel_count));
-            Q4_TRY(alloc_dev(kQsaRowBlock * (bg + 1u) * 4u, &sc.qsa_ug));
-            Q4_TRY(alloc_dev(kQsaRowBlock * (bg + 1u), &sc.qsa_um));
-            Q4_TRY(alloc_dev(kQsaRowBlock * 4u, &sc.qsa_uc));
+            // v0.17: QSA sparse prefill row block kQsaPrefillRowBlock (512), clamped to the pass rows and halved
+            // (kept a multiple of kQsaRowBlock, hence even: BR=2 pairs never straddle blocks) until the [rows, Gcap]
+            // F32 scores scratch fits kQsaPrefillScoreBudget (e.g. 512 rows @ 32K ctx = 16 MiB; 128K ctx -> 256 rows).
+            uint64_t Rq = std::max<uint64_t>(kQsaRowBlock, std::min<uint64_t>(r, kQsaPrefillRowBlock));
+            while (Rq > kQsaRowBlock && Rq * uint64_t(Gcap) * 4u > kQsaPrefillScoreBudget) {
+                Rq = std::max<uint64_t>(kQsaRowBlock, (Rq / 2u / kQsaRowBlock) * kQsaRowBlock);
+            }
+            qsa_rows = static_cast<uint32_t>(Rq);
+            Rq       = std::max<uint64_t>(Rq, Rs);
+            Q4_TRY(alloc_dev(Rq * uint64_t(Gcap) * 4, &sc.scores));
+            Q4_TRY(alloc_dev(Rq * bg * 4, &sc.sel));
+            Q4_TRY(alloc_dev(Rq * 4, &sc.sel_count));
+            Q4_TRY(alloc_dev(Rq * (bg + 1u) * 4u, &sc.qsa_ug));
+            Q4_TRY(alloc_dev(Rq * (bg + 1u), &sc.qsa_um));
+            Q4_TRY(alloc_dev(Rq * 4u, &sc.qsa_uc));
+            Q4_TRY(alloc_dev(Rq * (bg + 1u) * 8u, &sc.qsa_ub));
         }
         Q4_TRY(alloc_dev(M * E * 2, &sc.m_logits));
         Q4_TRY(alloc_dev(M * K * 4, &sc.m_ids));
@@ -1027,8 +1038,10 @@ struct Qwen4Engine::Impl {
                         p.decisions->qsa_sel[f].insert(p.decisions->qsa_sel[f].end(), size_t(dense_rows) * bg, -1);
                     }
                 }
-                for (uint32_t r0 = dense_rows; r0 < rows; r0 += kQsaRowBlock) {
-                    const uint32_t n = std::min(kQsaRowBlock, rows - r0);
+                // v0.17: 512-row QSA blocks (qsa_rows: scratch-capped); STATOR_NO_V17_QSA_ROW512=1 -> 64 (live).
+                const uint32_t row_block = prefill::qsa_row512_enabled() ? qsa_rows : kQsaRowBlock;
+                for (uint32_t r0 = dense_rows; r0 < rows; r0 += row_block) {
+                    const uint32_t n = std::min(row_block, rows - r0);
                     QsaScoreArgs qs{};
                     qs.q = sc.qi.view(uint64_t(r0) * ih * 128u * 2u); qs.pool = st.qsa_keys[f];
                     qs.scores = sc.scores.view(); qs.rows = n; qs.pos0 = p.pos0 + r0; qs.n_heads = ih;
@@ -1056,7 +1069,8 @@ struct Qwen4Engine::Impl {
                     aa.out = sc.attn_out.view(uint64_t(r0) * Hq * hd * 2u);
                     aa.sel = sc.sel.view(); aa.sel_count = sc.sel_count.view();
                     aa.rows = n; aa.pos0 = p.pos0 + r0; aa.sparse = true;
-                    prefill::QsaUnionScratch usc{sc.qsa_ug.view(), sc.qsa_um.view(), sc.qsa_uc.view()};
+                    prefill::QsaUnionScratch usc{sc.qsa_ug.view(), sc.qsa_um.view(), sc.qsa_uc.view(),
+                                                 sc.qsa_ub.view()};
                     Status pe;
                     if (!(ref && aa.rows >= prefill::kTcMinRows &&
                           prefill::prefill_qsa_attn(*stream, aa, &pe, &usc))) {
