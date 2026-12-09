@@ -3457,6 +3457,344 @@ void prop_v12_tc_prefill() {
     }
 }
 
+// =================================================================================================================
+// P17_gdn: v0.17.0 GDN_BF16WA (BF16 W/Aqk work slabs) + GDN_TRI (blocked triangular solve) + local-memory probe
+// =================================================================================================================
+} // namespace
+
+// Test-only hook defined in qw4_gdn_prefill.cu (declared locally: headers are intentionally untouched).
+namespace stator::qwen4::prefill::detail {
+Status gdn_v17_tri_probe_for_test(void* stream, const float* lo, float* t_out, uint32_t n_mats, bool blocked);
+} // namespace stator::qwen4::prefill::detail
+
+namespace {
+
+// RAII save/restore of one environment variable (restores "unset" as unset).
+class EnvSave {
+public:
+    explicit EnvSave(const char* n) : name_(n) {
+        const char* v = std::getenv(n);
+        had_          = v != nullptr;
+        if (had_) {
+            val_ = v;
+        }
+    }
+    ~EnvSave() {
+        if (had_) {
+            setenv(name_.c_str(), val_.c_str(), 1);
+        } else {
+            unsetenv(name_.c_str());
+        }
+    }
+    EnvSave(const EnvSave&)            = delete;
+    EnvSave& operator=(const EnvSave&) = delete;
+
+private:
+    std::string name_;
+    std::string val_;
+    bool        had_ = false;
+};
+
+void p17_set_flag(const char* n, bool disable) {
+    if (disable) {
+        setenv(n, "1", 1);
+    } else {
+        unsetenv(n);
+    }
+}
+
+struct P17Case {
+    uint32_t tokens;
+    uint32_t hk;
+    uint32_t hv;
+    bool     unaligned;
+};
+
+struct P17Run {
+    std::vector<uint16_t> out;
+    std::vector<float>    st;
+    std::vector<float>    work_f;  // raw work slab words (reinterpret as u16 pairs when BF16WA)
+};
+
+constexpr const char* kP17WaEnv  = "STATOR_NO_V17_GDN_BF16WA";
+constexpr const char* kP17TriEnv = "STATOR_NO_V17_GDN_TRI";
+
+bool p17_run(const P17Case& c, const Buf& qkv, uint32_t qoff, uint32_t qstr, const Buf& beta, const Buf& gg,
+             const std::vector<float>& s_init, bool wa_off, bool tri_off, P17Run* r) {
+    const uint32_t woff   = c.unaligned ? 4u : 0u;
+    const uint32_t soff   = c.unaligned ? 4u : 0u;
+    const uint32_t ooff   = c.unaligned ? 2u : 0u;
+    const uint64_t wbytes = gdn_chunk_work_bytes(c.tokens, c.hv);
+    const uint64_t sbytes = uint64_t(c.hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
+    const uint64_t obytes = uint64_t(c.tokens) * c.hv * QW4_GDN_DV * 2u;
+
+    const Buf si = make_buf(sbytes + soff + 64u);
+    const Buf so = make_buf(sbytes + soff + 64u);
+    const Buf w  = make_buf(wbytes + woff + 64u);
+    const Buf o  = make_buf(obytes + ooff + 64u);
+    std::memcpy(si.h() + soff, s_init.data(), size_t(sbytes));
+    std::memset(so.h(), kSentinel, size_t(so.bytes()));
+    std::memset(o.h(), kSentinel, size_t(o.bytes()));
+
+    GdnChunkArgs a{};
+    a.qkv        = qkv.at(qoff, uint64_t(c.tokens) * qstr * 2u);
+    a.beta       = beta.view();
+    a.g          = gg.view();
+    a.work       = w.at(woff, wbytes);
+    a.state_in   = si.at(soff, sbytes);
+    a.state_out  = so.at(soff, sbytes);
+    a.out        = o.at(ooff, obytes);
+    a.tokens     = c.tokens;
+    a.hv         = c.hv;
+    a.hk         = c.hk;
+    a.qkv_stride = qstr;
+
+    p17_set_flag(kP17WaEnv, wa_off);
+    p17_set_flag(kP17TriEnv, tri_off);
+    bool handled = false;
+    if (!run_ok("prop_p17_gdn", [&](CudaStream& cs) {
+            Status pe;
+            handled = stator::qwen4::prefill::prefill_gdn_chunk(cs, a, &pe);
+            return pe;
+        })) {
+        return false;
+    }
+    if (!handled) {
+        check(false, "P17_gdn[T=%u hk=%u hv=%u]: prefill_gdn_chunk did not handle the case", c.tokens, c.hk, c.hv);
+        return false;
+    }
+    const uint16_t* po = reinterpret_cast<const uint16_t*>(o.h() + ooff);
+    r->out.assign(po, po + size_t(obytes / 2u));
+    const float* ps = reinterpret_cast<const float*>(so.h() + soff);
+    r->st.assign(ps, ps + size_t(sbytes / 4u));
+    const float* pw = reinterpret_cast<const float*>(w.h() + woff);
+    r->work_f.assign(pw, pw + size_t(wbytes / 4u));
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        if (o.h()[ooff + obytes + i] != kSentinel || so.h()[soff + sbytes + i] != kSentinel) {
+            check(false, "P17_gdn[T=%u hk=%u hv=%u]: output guard bytes clobbered", c.tokens, c.hk, c.hv);
+            return false;
+        }
+    }
+    return true;
+}
+
+double p17_norm_rel(const float* got, const float* ref, size_t n) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0u; i < n; ++i) {
+        const double d = double(got[i]) - double(ref[i]);
+        num += d * d;
+        den += double(ref[i]) * double(ref[i]);
+    }
+    return den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+}
+
+void p17_bf16wa() {
+    static constexpr uint32_t kTokens[] = {1u, 63u, 64u, 65u, 4097u};
+    static constexpr uint32_t kGeom[][2] = {{2u, 2u}, {2u, 4u}, {1u, 4u}, {2u, 8u}}; // {hk, hv}: hv/hk = 1, 2, 4, 4
+    size_t cases = 0u, bad_bits = 0u, bad_work = 0u, bad_tri = 0u;
+    double worst_tri = 0.0;
+    std::string first_bad;
+
+    for (const uint32_t tokens : kTokens) {
+        for (const auto& gm : kGeom) {
+            for (const bool unal : {false, true}) {
+                if (tokens == 4097u && gm[1] == 8u && unal) {
+                    continue; // keep the largest shape aligned-only (runtime)
+                }
+                const P17Case c{tokens, gm[0], gm[1], unal};
+                const uint32_t width = 2u * c.hk * QW4_GDN_DK + c.hv * QW4_GDN_DV;
+                const uint32_t qstr  = width + (unal ? 3u : 0u);
+                const uint32_t qoff  = unal ? 2u : 0u;
+                const Buf      qkv   = make_buf(uint64_t(tokens) * qstr * 2u + qoff + 32u);
+                const auto     qh    = rbf16(size_t(tokens) * qstr, -1.0f, 1.0f);
+                std::memcpy(qkv.h() + qoff, qh.data(), qh.size() * 2u);
+                const Buf  beta   = buf_from(rf32(size_t(tokens) * c.hv, 0.05f, 0.95f));
+                const Buf  gg     = buf_from(rf32(size_t(tokens) * c.hv, -1.5f, -0.02f));
+                const auto s_init = rf32(size_t(c.hv) * QW4_GDN_DK * QW4_GDN_DV, -0.25f, 0.25f);
+
+                P17Run base, wa, tri_off;
+                if (!p17_run(c, qkv, qoff, qstr, beta, gg, s_init, /*wa_off=*/true, /*tri_off=*/false, &base) ||
+                    !p17_run(c, qkv, qoff, qstr, beta, gg, s_init, false, false, &wa) ||
+                    !p17_run(c, qkv, qoff, qstr, beta, gg, s_init, false, true, &tri_off)) {
+                    return;
+                }
+                ++cases;
+                // (1) BF16WA on vs off (same TRI setting): out and state_out bitwise identical.
+                const bool same = base.out.size() == wa.out.size() &&
+                                  std::memcmp(base.out.data(), wa.out.data(), base.out.size() * 2u) == 0 &&
+                                  std::memcmp(base.st.data(), wa.st.data(), base.st.size() * 4u) == 0;
+                if (!same) {
+                    ++bad_bits;
+                }
+                // (2) prep work slabs: FP32-only regions bitwise; W / Aqk == RNE BF16 of the FP32 baseline.
+                const size_t nslab = size_t(base.work_f.size() / QW4_GDN_WORK_FLOATS);
+                bool         wok   = nslab * QW4_GDN_WORK_FLOATS == base.work_f.size();
+                for (size_t s = 0u; wok && s < nslab; ++s) {
+                    const float* b = base.work_f.data() + s * QW4_GDN_WORK_FLOATS;
+                    const float* w = wa.work_f.data() + s * QW4_GDN_WORK_FLOATS;
+                    if (std::memcmp(b + QW4_GDN_WORK_KHAT, w + QW4_GDN_WORK_KHAT,
+                                    (QW4_GDN_WORK_W - QW4_GDN_WORK_KHAT) * 4u) != 0 ||
+                        std::memcmp(b + QW4_GDN_WORK_GAMMA, w + QW4_GDN_WORK_GAMMA,
+                                    (QW4_GDN_WORK_FLOATS - QW4_GDN_WORK_GAMMA) * 4u) != 0) {
+                        wok = false;
+                        break;
+                    }
+                    const uint16_t* w16 = reinterpret_cast<const uint16_t*>(w + QW4_GDN_WORK_W);
+                    for (uint32_t i = 0u; i < 8192u; ++i) {
+                        if (w16[i] != f2bf(b[QW4_GDN_WORK_W + i])) {
+                            wok = false;
+                            break;
+                        }
+                    }
+                    const uint16_t* a16 = reinterpret_cast<const uint16_t*>(w + QW4_GDN_WORK_AQK);
+                    for (uint32_t i = 0u; wok && i < 4096u; ++i) {
+                        if (a16[i] != f2bf(b[QW4_GDN_WORK_AQK + i])) {
+                            wok = false;
+                        }
+                    }
+                }
+                if (!wok) {
+                    ++bad_work;
+                }
+                // (3) TRI blocked vs serial end-to-end (FP32 reassociation only): normwise agreement.
+                const double o_rel = [&] {
+                    std::vector<float> a(wa.out.size()), b(wa.out.size());
+                    for (size_t i = 0u; i < a.size(); ++i) {
+                        a[i] = bf2f(wa.out[i]);
+                        b[i] = bf2f(tri_off.out[i]);
+                    }
+                    return p17_norm_rel(a.data(), b.data(), a.size());
+                }();
+                const double s_rel = p17_norm_rel(wa.st.data(), tri_off.st.data(), wa.st.size());
+                worst_tri          = std::max(worst_tri, std::max(o_rel, s_rel));
+                if (!(o_rel <= 1e-2 && s_rel <= 1e-2)) {
+                    ++bad_tri;
+                }
+                if ((!same || !wok || bad_tri != 0u) && first_bad.empty()) {
+                    first_bad = fmt(" (first: T=%u hk=%u hv=%u unal=%d)", tokens, c.hk, c.hv, int(unal));
+                }
+            }
+        }
+    }
+    check(bad_bits == 0u, "GDN_BF16WA: out + state_out bitwise identical vs STATOR_NO_V17_GDN_BF16WA=1 over %zu cases "
+                          "(T={1,63,64,65,4097}, hv/hk={1,2,4}, aligned+unaligned) diffs=%zu%s",
+          cases, bad_bits, first_bad.c_str());
+    check(bad_work == 0u, "GDN_BF16WA: prep khat/qhat/U/gamma bitwise equal, W/Aqk == RNE-BF16(baseline FP32) diffs=%zu",
+          bad_work);
+    check(bad_tri == 0u, "GDN_TRI: blocked vs serial end-to-end normwise rel (out,state) <= 1e-2, worst=%.3e", worst_tri);
+}
+
+void p17_tri() {
+    constexpr uint32_t kMats = 12u;
+    constexpr size_t   kN2   = size_t(QW4_GDN_CHUNK) * QW4_GDN_CHUNK;
+    static constexpr double kSpan[] = {0.0, 0.05, 1.0, 5.0, 12.0, 20.0}; // total gamma drop over the chunk (gamma in [-20, 0])
+
+    const Buf lo = make_buf(uint64_t(kMats) * kN2 * 4u);
+    std::vector<std::vector<double>> ref(kMats, std::vector<double>(kN2, 0.0));
+    float* lof = lo.as<float>();
+    for (uint32_t m = 0u; m < kMats; ++m) {
+        double gam[QW4_GDN_CHUNK];
+        double wts[QW4_GDN_CHUNK];
+        double sum = 0.0;
+        gam[0]     = 0.0;
+        wts[0]     = 0.0;
+        for (uint32_t i = 1u; i < QW4_GDN_CHUNK; ++i) {
+            wts[i] = 0.05 + g_rng.unit();
+            sum += wts[i];
+        }
+        double acc = 0.0;
+        for (uint32_t i = 1u; i < QW4_GDN_CHUNK; ++i) {
+            acc += wts[i];
+            gam[i] = -kSpan[m % 6u] * acc / sum;
+        }
+        for (uint32_t i = 0u; i < QW4_GDN_CHUNK; ++i) {
+            const double beta = g_rng.unit();
+            for (uint32_t j = 0u; j < QW4_GDN_CHUNK; ++j) {
+                float v = 7.0f; // junk on/above the diagonal: the probe must mask it
+                if (j < i) {
+                    v = float(beta * std::exp(gam[i] - gam[j]) * (2.0 * g_rng.unit() - 1.0));
+                }
+                lof[size_t(m) * kN2 + size_t(i) * QW4_GDN_CHUNK + j] = v;
+            }
+        }
+        // FP64 reference: T[i][j] = delta_ij + sum_{k=j}^{i-1} Lo[i][k] T[k][j]
+        std::vector<double>& t = ref[m];
+        for (uint32_t i = 0u; i < QW4_GDN_CHUNK; ++i) {
+            t[size_t(i) * QW4_GDN_CHUNK + i] = 1.0;
+            for (uint32_t j = 0u; j < i; ++j) {
+                double s = 0.0;
+                for (uint32_t k = j; k < i; ++k) {
+                    s += double(lof[size_t(m) * kN2 + size_t(i) * QW4_GDN_CHUNK + k]) * t[size_t(k) * QW4_GDN_CHUNK + j];
+                }
+                t[size_t(i) * QW4_GDN_CHUNK + j] = s;
+            }
+        }
+    }
+
+    double err[2]   = {0.0, 0.0}; // [0] serial baseline, [1] blocked
+    size_t bad_tri  = 0u;
+    for (int blocked = 0; blocked < 2; ++blocked) {
+        const Buf t = make_buf(uint64_t(kMats) * kN2 * 4u);
+        std::memset(t.h(), kSentinel, size_t(t.bytes()));
+        if (!run_ok("prop_p17_tri_probe", [&](CudaStream& cs) {
+                return stator::qwen4::prefill::detail::gdn_v17_tri_probe_for_test(
+                    cs.raw_stream(), lo.view().dev_ptr<const float>(), t.view().dev_ptr<float>(), kMats,
+                    blocked != 0);
+            })) {
+            return;
+        }
+        const float* tf = t.as<const float>();
+        for (uint32_t m = 0u; m < kMats; ++m) {
+            for (uint32_t i = 0u; i < QW4_GDN_CHUNK; ++i) {
+                double rowmax = 0.0;
+                for (uint32_t j = 0u; j <= i; ++j) {
+                    rowmax = std::max(rowmax, std::fabs(ref[m][size_t(i) * QW4_GDN_CHUNK + j]));
+                }
+                for (uint32_t j = 0u; j < QW4_GDN_CHUNK; ++j) {
+                    const float  got = tf[size_t(m) * kN2 + size_t(i) * QW4_GDN_CHUNK + j];
+                    const double r   = ref[m][size_t(i) * QW4_GDN_CHUNK + j];
+                    if (!std::isfinite(got) || (j > i && got != 0.0f)) {
+                        ++bad_tri; // NaN/Inf or non-zero strictly-upper entry
+                        continue;
+                    }
+                    // relative error with a floor of 1e-3 * row max (tiny entries are cancellation-dominated)
+                    const double rel = std::fabs(double(got) - r) / std::max(std::fabs(r), 1e-3 * rowmax);
+                    err[blocked]     = std::max(err[blocked], rel);
+                }
+            }
+        }
+    }
+    // 2x baseline + 4 FP32 ulps of slack so an (almost) exact baseline cannot make the ratio degenerate.
+    const double bound = 2.0 * err[0] + 4.0 * double(std::numeric_limits<float>::epsilon());
+    check(bad_tri == 0u && err[1] <= bound,
+          "GDN_TRI: T=(I-Lo)^-1 vs FP64 (gamma in [-20,0], beta in [0,1], %u mats): max rel err blocked=%.3e <= 2x serial "
+          "baseline=%.3e (+slack -> %.3e), bad(non-finite/upper)=%zu",
+          kMats, err[1], err[0], bound, bad_tri);
+}
+
+void p17_local_bytes() {
+    uint32_t     mx = 0xFFFFFFFFu, n = 0u;
+    const Status st = stator::qwen4::prefill::detail::gdn_v15_local_bytes_for_test(&mx, &n);
+    check(st.ok() && mx == 0u && n >= 6u,
+          "GDN v17 BF16 TC kernels (prep<WA,TRI> x4, scan<WA> x2, tri probe x2): localSizeBytes == 0 (max=%u, kernels=%u)%s%s",
+          mx, n, st.ok() ? "" : " ", st.ok() ? "" : st.message.c_str());
+}
+
+void prop_p17_gdn() {
+    section("P17_gdn: v0.17.0 GDN_BF16WA bitwise parity, GDN_TRI vs FP64, localSizeBytes == 0");
+    const EnvSave sv_wa(kP17WaEnv);
+    const EnvSave sv_tri(kP17TriEnv);
+    const EnvSave sv_bf16(stator::qwen4::prefill::kGdnBf16DisableEnv);
+    const EnvSave sv_tc(stator::qwen4::prefill::kGdnChunkTcDisableEnv);
+    const EnvSave sv_v02(stator::qwen4::prefill::kTcDisableEnv);
+    unsetenv(stator::qwen4::prefill::kGdnBf16DisableEnv); // BF16 path must be active
+    unsetenv(stator::qwen4::prefill::kGdnChunkTcDisableEnv);
+    unsetenv(stator::qwen4::prefill::kTcDisableEnv);
+    p17_local_bytes();
+    p17_tri();
+    p17_bf16wa();
+}
+
 bool parse_u64(const char* s, uint64_t* out) {
     char*                    end = nullptr;
     const unsigned long long v   = std::strtoull(s, &end, 0);
@@ -3560,6 +3898,7 @@ int main(int argc, char** argv) {
     prop_sampling_exact();
     prop_mode_b();
     prop_v12_tc_prefill();
+    prop_p17_gdn();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");
