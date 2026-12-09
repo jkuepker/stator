@@ -121,61 +121,7 @@ private:
     uint64_t steps_ = 0;
 };
 
-// ---------------------------------------------------------------------------------------------------------------
-// v0.17 adaptive K = 2 -> 3 controller (rollback: STATOR_NO_V17_MTP_ADAPT_K3=1, re-read every spec step).
-// Tracks the PER-POSITION draft acceptance probability p (a draft at position j is accepted with probability p given
-// that positions 0..j-1 were accepted): each accepted draft is one Bernoulli observation hit = 1, and the first
-// rejection (accepted < drafted) is one observation miss = 0; positions after the first rejection are unobserved.
-// This estimator is independent of the depth that ran (unlike accepted / drafted, which oscillates with K).
-// Q16 integer EWMA with weight 2^-kAlphaShift (= 1/512, deterministic, no floating point), hysteresis:
-//   K = 2 -> 3 iff n_pos_obs >= kMinObs && p_ema >= 0.82;  K = 3 -> 2 iff p_ema <= 0.74;
-//   K = 2 -> 1 iff n_pos_obs >= kMinObs && p_ema <= 0.30;  K = 1 -> 2 iff p_ema >= 0.40   (collapse guard).
-// K never exceeds the ceiling min(3, engine depth); the engine additionally clamps to the per-step `cap`
-// (K = 3 => 4 verify rows == kHcUpMixRowsPerBlock).
-// ---------------------------------------------------------------------------------------------------------------
-class AdaptiveK3Tracker {
-public:
-    static constexpr int32_t  kOne           = 1 << 16;
-    static constexpr int32_t  kInitQ16       = 52429; // 0.80 (between the 2 <-> 3 thresholds)
-    static constexpr int32_t  kPromoteQ16    = 53740; // ceil(0.82 * 2^16): K 2 -> 3 at p_ema >= 0.82
-    static constexpr int32_t  kDemoteQ16     = 48496; // floor(0.74 * 2^16): K 3 -> 2 at p_ema <= 0.74
-    static constexpr int32_t  kLowDemoteQ16  = 19660; // floor(0.30 * 2^16): K 2 -> 1 at p_ema <= 0.30
-    static constexpr int32_t  kLowPromoteQ16 = 26215; // ceil(0.40 * 2^16): K 1 -> 2 at p_ema >= 0.40
-    static constexpr int32_t  kAlphaShift    = 9;     // EWMA weight 1/512
-    static constexpr uint32_t kMinObs        = 16u;
-    static constexpr uint32_t kMaxK3         = 3u;
-    static constexpr uint32_t kBaseK         = 2u;
-
-    AdaptiveK3Tracker() noexcept { configure(0); }
-    explicit AdaptiveK3Tracker(uint32_t ceiling) noexcept { configure(ceiling); }
-
-    // ceiling == 0 disables (current_k() == 0); else clamped to [1, kMaxK3]. State is reset.
-    void configure(uint32_t ceiling) noexcept;
-    // K = min(2, ceiling), p_ema = kInitQ16, n_pos_obs = 0, switches = 0.
-    void reset() noexcept;
-    // One finished step: `accepted_drafts` of `drafted` (the K that actually ran). drafted == 0 is ignored.
-    void observe(uint32_t accepted_drafts, uint32_t drafted) noexcept;
-
-    uint32_t current_k() const noexcept { return k_; }
-    uint32_t ceiling() const noexcept { return ceiling_; }
-    int32_t  p_ema_q16() const noexcept { return p_; }
-    uint32_t n_pos_obs() const noexcept { return n_; }
-    uint32_t switches() const noexcept { return switches_; }
-
-    bool operator==(const AdaptiveK3Tracker& o) const noexcept {
-        return ceiling_ == o.ceiling_ && k_ == o.k_ && p_ == o.p_ && n_ == o.n_ && switches_ == o.switches_;
-    }
-
-private:
-    uint32_t ceiling_  = 0;
-    uint32_t k_        = 0;
-    int32_t  p_        = kInitQ16;
-    uint32_t n_        = 0;
-    uint32_t switches_ = 0;
-};
-
-// v0.17 rollback toggles (std::getenv on EVERY call, never cached; set & != "0" => rollback).
-bool mtp_adapt_k3_enabled() noexcept;   // !STATOR_NO_V17_MTP_ADAPT_K3
+// v0.17 rollback toggle (std::getenv on EVERY call, never cached; set & != "0" => rollback).
 bool hc_up_mix_v2_enabled() noexcept;   // !STATOR_NO_V17_HC_UP_V2
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -208,10 +154,6 @@ struct MtpOptimizerConfig {
     uint32_t engine_k = 0;      // v0.1.0 configured depth (spec.max_draft_k clamped); 0 => no MTP in this engine
     bool     v02      = true;   // false => STATOR_NO_V02_MTP rollback
     MtpEnvK  env{};             // STATOR_QWEN4_MTP_K
-    // v0.17: adaptive K = 2 -> 3 (AdaptiveK3Tracker) for the adaptive (env-unset) mode. Default false keeps the exact
-    // v0.9 behaviour for hand-built configs; config_from_environment sets it from !STATOR_NO_V17_MTP_ADAPT_K3, and
-    // the engine re-reads that flag every step via set_adapt_k3().
-    bool     adapt_k3 = false;
 };
 
 class Qwen4MtpOptimizer {
@@ -237,27 +179,17 @@ public:
     // True iff the engine should use the device chain-prep / device verdict path (v0.2 on and MTP enabled).
     bool use_device_verdict() const noexcept { return cfg_.v02 && enabled(); }
     const MtpEnvK& env_k_override() const noexcept { return cfg_.env; }
-    // Largest depth select_k() can return: the v0.17 K3 ceiling when that controller is active, else v0.9 max_k.
-    uint32_t max_k() const noexcept { return adapt_k3_active() ? k3_.ceiling() : max_k_; }
+    // Largest depth select_k() can return.
+    uint32_t max_k() const noexcept { return max_k_; }
     const AcceptanceTracker& tracker() const noexcept { return tracker_; }
-    const AdaptiveK3Tracker& k3_tracker() const noexcept { return k3_; }
-
-    // v0.17: true iff the adaptive mode runs the K = 2 -> 3 controller (adaptive && adapt_k3 flag).
-    bool adapt_k3_active() const noexcept { return adaptive_ && cfg_.adapt_k3; }
-    // Live toggle (engine: set_adapt_k3(mtp_adapt_k3_enabled()) before every select_k). Both trackers observe every
-    // step regardless, so flipping the flag mid-request switches controllers cleanly without a reset.
-    void set_adapt_k3(bool on) noexcept { cfg_.adapt_k3 = on; }
 
     // Depth for the next step: 0 when disabled, else min(base depth, cap) clamped to >= 1 when cap >= 1.
     // `cap` is the room / token-budget limit the engine already computes (0 => no room => returns 0).
     uint32_t select_k(uint32_t cap = kMaxMtpK) const noexcept;
     // Feed one step's outcome: `ran_k` is the depth that actually ran (after room/budget clamping).
     void observe(uint32_t accepted_drafts, uint32_t ran_k) noexcept;
-    // Slot reset / new request (both controllers back to their initial state; K3 restarts at K = min(2, ceiling)).
-    void reset() noexcept {
-        tracker_.reset();
-        k3_.reset();
-    }
+    // Slot reset / new request.
+    void reset() noexcept { tracker_.reset(); }
 
     // accepted_drafts (0..K) <-> committed_rows (1..K+1)
     static constexpr uint32_t committed_rows_of(uint32_t accepted_drafts) noexcept { return accepted_drafts + 1u; }
@@ -288,7 +220,6 @@ public:
 private:
     Config            cfg_{};
     AcceptanceTracker tracker_{};
-    AdaptiveK3Tracker k3_{};
     uint32_t          max_k_    = 0;
     uint32_t          fixed_k_  = 0;
     bool              adaptive_ = false;

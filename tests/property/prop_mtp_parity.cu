@@ -565,189 +565,23 @@ void prop_draft_shortlist_guard() {
 }
 
 // =================================================================================================================
-// Property 3e (v0.17, pure CPU): adaptive K = 2 -> 3 (AdaptiveK3Tracker inside Qwen4MtpOptimizer) + v0.17 env toggles
+// Property 3e (v0.17, pure CPU): live env toggle for STATOR_NO_V17_HC_UP_V2
 // =================================================================================================================
-MtpOptimizerConfig k3_cfg(uint32_t engine_k, bool adapt_k3) {
-    MtpOptimizerConfig c;
-    c.engine_k = engine_k;
-    c.v02      = true;
-    c.env.kind = MtpEnvK::Kind::Unset;
-    c.adapt_k3 = adapt_k3;
-    return c;
-}
-
-// One draft step at stationary per-position acceptance p: accepted = leading run of Bernoulli(p) hits, capped at k.
-uint32_t draw_accepted(SplitMix64& rng, double p, uint32_t k) {
-    uint32_t acc = 0;
-    while (acc < k && rng.unit() < p) {
-        ++acc;
-    }
-    return acc;
-}
-
-void prop_adaptive_k3() {
-    section("Property 3e (v0.17): adaptive K = 2 -> 3 per-position p_ema hysteresis, caps, reset, env toggles");
-    // Own stream (seeded from g_seed) so the simulation is independent of how much of g_rng 3a-3d consumed.
-    SplitMix64 rng;
-    rng.s = g_seed ^ 0xA3E7C0FFEE170003ULL;
-    {
-        Tally t_sw, t_settle, t_bounds;
-        const double ps[3] = {0.60, 0.78, 0.87};
-        uint32_t     worst[3] = {0u, 0u, 0u};
-        for (uint32_t pi = 0; pi < 3u; ++pi) {
-            const double p = ps[pi];
-            for (uint32_t trial = 0; trial < 3u; ++trial) {
-                Qwen4MtpOptimizer o(k3_cfg(7u, true));
-                if (!o.adapt_k3_active() || o.select_k() != 2u || o.max_k() != 3u) {
-                    t_bounds.fail("p=%.2f: initial K=%u max_k=%u (want 2 / 3)", p, o.select_k(), o.max_k());
-                }
-                uint32_t prev = o.select_k();
-                uint32_t sw   = 0;
-                for (uint32_t step = 0; step < 1000u; ++step) {
-                    const uint32_t k = o.select_k(kMaxMtpK);
-                    if (k != prev) ++sw;
-                    prev = k;
-                    if (k < 1u || k > 3u) {
-                        t_bounds.fail("p=%.2f trial %u step %u: K=%u outside [1, 3]", p, trial, step, k);
-                        break;
-                    }
-                    o.observe(draw_accepted(rng, p, k), k);
-                }
-                const uint32_t fin = o.select_k(kMaxMtpK);
-                if (fin != prev) ++sw;
-                worst[pi] = std::max(worst[pi], sw);
-                if (sw > 2u || sw != o.k3_tracker().switches()) {
-                    t_sw.fail("p=%.2f trial %u: %u K switches in 1000 steps (tracker %u, want <= 2)", p, trial, sw,
-                              o.k3_tracker().switches());
-                }
-                if ((pi == 0u && fin != 2u) || (pi == 2u && fin != 3u)) {
-                    t_settle.fail("p=%.2f trial %u: settled at K=%u (p_ema %.4f)", p, trial, fin,
-                                  double(o.k3_tracker().p_ema_q16()) / 65536.0);
-                }
-            }
-        }
-        chk(t_sw.bad == 0, "K3 hysteresis: <= 2 switches / 1000 steps at p = 0.60 / 0.78 / 0.87 (worst %u / %u / %u) (%zu bad)",
-            worst[0], worst[1], worst[2], t_sw.bad);
-        chk(t_settle.bad == 0, "K3 hysteresis settles at K=2 for p=0.60 and K=3 for p=0.87 (%zu bad)", t_settle.bad);
-        chk(t_bounds.bad == 0, "K3 controller starts at K=2 with max_k 3 and stays in [1, 3] (%zu bad)", t_bounds.bad);
-    }
-    {
-        Tally t;
-        // Per-position estimator: (1 of 2) and (1 of 3) are the same observation (hit + miss); (2 of 2) has no miss.
-        AdaptiveK3Tracker a(3u), b(3u), c(3u);
-        a.observe(1u, 2u);
-        b.observe(1u, 3u);
-        c.observe(2u, 2u);
-        if (!(a == b) || a.n_pos_obs() != 2u || c.n_pos_obs() != 2u || !(c.p_ema_q16() > a.p_ema_q16())) {
-            t.fail("per-position observation: a=%d/%u b=%d/%u c=%d/%u", a.p_ema_q16(), a.n_pos_obs(), b.p_ema_q16(),
-                   b.n_pos_obs(), c.p_ema_q16(), c.n_pos_obs());
-        }
-        AdaptiveK3Tracker z(3u);
-        z.observe(5u, 0u); // drafted == 0 ignored
-        if (!(z == AdaptiveK3Tracker(3u))) t.fail("drafted == 0 must be ignored");
-        // No promotion before kMinObs observations, even at 100% acceptance.
-        AdaptiveK3Tracker m(3u);
-        for (uint32_t i = 0; i < 7u; ++i) m.observe(2u, 2u); // 14 observations
-        if (m.current_k() != 2u) t.fail("promoted before kMinObs (n=%u)", m.n_pos_obs());
-        // Sustained 100% => 3, then sustained 0% => 3 -> 2 -> 1, then recovery to 2 -> 3.
-        Qwen4MtpOptimizer o(k3_cfg(7u, true));
-        for (uint32_t i = 0; i < 400u; ++i) o.observe(o.select_k(), o.select_k());
-        if (o.select_k() != 3u) t.fail("100%% acceptance: K=%u (want 3)", o.select_k());
-        if (o.select_k(2u) != 2u || o.select_k(1u) != 1u || o.select_k(0u) != 0u) t.fail("cap handling at K=3");
-        for (uint32_t i = 0; i < 2000u; ++i) o.observe(0u, o.select_k());
-        if (o.select_k() != 1u) t.fail("0%% acceptance: K=%u (want 1)", o.select_k());
-        for (uint32_t i = 0; i < 2000u; ++i) o.observe(o.select_k(), o.select_k());
-        if (o.select_k() != 3u) t.fail("recovery: K=%u (want 3)", o.select_k());
-        // reset(): K = 2, fresh K3 state (and the v0.9 tracker reset too).
-        o.reset();
-        if (o.select_k() != 2u || !(o.k3_tracker() == AdaptiveK3Tracker(3u)) || o.tracker().steps() != 0u) {
-            t.fail("reset: K=%u", o.select_k());
-        }
-        // Live rollback: the v0.9 tracker (ceiling 2) takes over without a reset; re-enabling restores K3.
-        for (uint32_t i = 0; i < 400u; ++i) o.observe(o.select_k(), o.select_k());
-        o.set_adapt_k3(false);
-        if (o.adapt_k3_active() || o.select_k() != 2u || o.max_k() != 2u) t.fail("set_adapt_k3(false): K=%u", o.select_k());
-        o.set_adapt_k3(true);
-        if (!o.adapt_k3_active() || o.select_k() != 3u) t.fail("set_adapt_k3(true): K=%u", o.select_k());
-        // Ceiling min(3, engine_k): engine_k = 2 never drafts 3, engine_k = 1 stays at 1.
-        for (uint32_t ek = 1u; ek <= 2u; ++ek) {
-            Qwen4MtpOptimizer e(k3_cfg(ek, true));
-            for (uint32_t i = 0; i < 400u; ++i) e.observe(e.select_k(), e.select_k());
-            if (e.select_k() != ek || e.max_k() != ek) t.fail("engine_k=%u: K=%u max_k=%u", ek, e.select_k(), e.max_k());
-            e.reset();
-            if (e.select_k() != ek) t.fail("engine_k=%u: reset K=%u", ek, e.select_k());
-        }
-        // Fixed env depth / v0.1 rollback ignore the K3 controller.
-        {
-            MtpOptimizerConfig f = k3_cfg(7u, true);
-            f.env.kind           = MtpEnvK::Kind::Fixed;
-            f.env.k              = 5u;
-            Qwen4MtpOptimizer fo(f);
-            for (uint32_t i = 0; i < 100u; ++i) fo.observe(0u, fo.select_k());
-            if (fo.adapt_k3_active() || fo.select_k() != 5u) t.fail("fixed K=5 with adapt_k3: K=%u", fo.select_k());
-            MtpOptimizerConfig r = k3_cfg(4u, true);
-            r.v02                = false;
-            Qwen4MtpOptimizer ro(r);
-            if (ro.adapt_k3_active() || ro.select_k() != 4u) t.fail("v0.1 rollback with adapt_k3: K=%u", ro.select_k());
-        }
-        chk(t.bad == 0, "K3: per-position observations, kMinObs gate, 1 <-> 2 <-> 3 transitions, caps, reset, live toggle, ceilings (%zu bad)",
-            t.bad);
-    }
-    {
-        // v0.17 rollback env readers: unset / "0" => enabled, "1" => disabled; config_from_environment picks it up.
-        Tally       t;
-        const char* names[2] = {"STATOR_NO_V17_MTP_ADAPT_K3", "STATOR_NO_V17_HC_UP_V2"};
-        bool (*const fns[2])() noexcept = {mtp_adapt_k3_enabled, hc_up_mix_v2_enabled};
-        for (uint32_t i = 0; i < 2u; ++i) {
-            const char*       old = std::getenv(names[i]);
-            const bool        had = old != nullptr;
-            const std::string sv  = had ? old : "";
-            ::unsetenv(names[i]);
-            if (!fns[i]()) t.fail("%s unset => must be enabled", names[i]);
-            ::setenv(names[i], "0", 1);
-            if (!fns[i]()) t.fail("%s=0 => must be enabled", names[i]);
-            ::setenv(names[i], "1", 1);
-            if (fns[i]()) t.fail("%s=1 => must be disabled", names[i]);
-            if (i == 0u) {
-                Qwen4MtpOptimizer o(Qwen4MtpOptimizer::config_from_environment(7));
-                if (o.adapt_k3_active() || o.max_k() != kDefaultMtpK) t.fail("config_from_environment with rollback");
-                ::unsetenv(names[i]);
-                Qwen4MtpOptimizer o2(Qwen4MtpOptimizer::config_from_environment(7));
-                if (!o2.adapt_k3_active() || o2.select_k() != 2u || o2.max_k() != 3u) t.fail("config_from_environment default");
-            }
-            if (had) ::setenv(names[i], sv.c_str(), 1); else ::unsetenv(names[i]);
-        }
-        chk(t.bad == 0, "STATOR_NO_V17_{MTP_ADAPT_K3,HC_UP_V2} re-read live via std::getenv (%zu bad)", t.bad);
-    }
-}
-
-// v0.17 rollback: STATOR_NO_V17_MTP_ADAPT_K3=1 => the v0.9 controller (ceiling 2) runs, K = 3 promotion never happens.
-void prop_adapt_k3_rollback() {
-    section("Property P17_c1.3b (v0.17): STATOR_NO_V17_MTP_ADAPT_K3=1 disables K=3 promotion cleanly");
-    const char*       old = std::getenv("STATOR_NO_V17_MTP_ADAPT_K3");
-    const bool        had = old != nullptr;
-    const std::string sv  = had ? old : "";
+void prop_hc_up_v2_env() {
+    section("Property 3e (v0.17): STATOR_NO_V17_HC_UP_V2 live env toggle");
     Tally             t;
-    ::setenv("STATOR_NO_V17_MTP_ADAPT_K3", "1", 1);
-    {
-        SplitMix64 rng;
-        rng.s              = g_seed ^ 0xA3E7C0FFEE170004ULL;
-        const double ps[3] = {0.60, 0.78, 0.87};
-        for (uint32_t pi = 0; pi < 3u; ++pi) {
-            Qwen4MtpOptimizer o(Qwen4MtpOptimizer::config_from_environment(7));
-            if (o.adapt_k3_active() || o.max_k() != kDefaultMtpK) t.fail("p=%.2f: K3 active under rollback", ps[pi]);
-            uint32_t prev = o.select_k();
-            for (uint32_t step = 0; step < 1000u; ++step) {
-                const uint32_t k = o.select_k(kMaxMtpK);
-                (void)prev;
-                prev = k;
-                if (k > kDefaultMtpK || k < 1u) t.fail("p=%.2f step %u: K=%u (rollback ceiling %u)", ps[pi], step, k, kDefaultMtpK);
-                o.observe(draw_accepted(rng, ps[pi], k), k);
-            }
-        }
-    }
-    if (had) ::setenv("STATOR_NO_V17_MTP_ADAPT_K3", sv.c_str(), 1); else ::unsetenv("STATOR_NO_V17_MTP_ADAPT_K3");
-    chk(t.bad == 0, "rollback keeps K <= 2 for p = 0.60 / 0.78 / 0.87 over 1000 steps (%zu bad)", t.bad);
+    const char*       name = "STATOR_NO_V17_HC_UP_V2";
+    const char*       old  = std::getenv(name);
+    const bool        had  = old != nullptr;
+    const std::string sv   = had ? old : "";
+    ::unsetenv(name);
+    if (!hc_up_mix_v2_enabled()) t.fail("%s unset => must be enabled", name);
+    ::setenv(name, "0", 1);
+    if (!hc_up_mix_v2_enabled()) t.fail("%s=0 => must be enabled", name);
+    ::setenv(name, "1", 1);
+    if (hc_up_mix_v2_enabled()) t.fail("%s=1 => must be disabled", name);
+    if (had) ::setenv(name, sv.c_str(), 1); else ::unsetenv(name);
+    chk(t.bad == 0, "STATOR_NO_V17_HC_UP_V2 re-read live via std::getenv (%zu bad)", t.bad);
 }
 
 // =================================================================================================================
@@ -2255,8 +2089,7 @@ int main(int argc, char** argv) {
     prop_tracker_monotone();
     prop_env_and_optimizer();
     prop_draft_shortlist_guard();
-    prop_adaptive_k3();
-    prop_adapt_k3_rollback();
+    prop_hc_up_v2_env();
 
     int              n_dev = 0;
     const cudaError_t pe    = cudaGetDeviceCount(&n_dev);

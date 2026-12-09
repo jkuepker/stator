@@ -1894,7 +1894,6 @@ struct Qwen4Engine::Impl {
         // A step emits at most K + 1 tokens: never draft past the remaining token budget (max_tokens == 0 => unlimited).
         const uint32_t budget = remaining_tokens(a);
         const uint32_t cap = std::min({room, kMaxSpecDraft, budget > 0u ? budget - 1u : 0u});
-        mtp_opt.set_adapt_k3(mtp_adapt_k3_enabled()); // v0.17 adaptive K 2 -> 3 (STATOR_NO_V17_MTP_ADAPT_K3, live)
         const uint32_t K = mtp_opt.is_v02_enabled() ? mtp_opt.select_k(cap) : std::min(spec_k, cap);
         if (K == 0) return Status::Err(ErrorCode::ContextOverflow, "qwen4: no room for a speculative step");
         const uint32_t R_rows = K + 1u;
