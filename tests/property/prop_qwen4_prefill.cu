@@ -42,6 +42,7 @@
 #include "models/qwen4/kernels/qw4_fp8row_dispatch.hpp"
 #include "models/qwen4/kernels/qw4_prefill_dispatch.hpp"
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
+#include "models/qwen4/qwen4_constants.hpp"
 
 #include "stator/cuda_ctx.hpp"
 
