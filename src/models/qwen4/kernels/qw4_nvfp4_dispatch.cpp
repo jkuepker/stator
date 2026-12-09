@@ -543,6 +543,16 @@ bool dense_fp8_cache_enabled() noexcept {
     return !env_value_disables(std::getenv(kDenseFp8CacheDisableEnv));
 }
 
+// v0.17.0 MoE W4A8 BM = 64 prefill rollback flags (read by launch_nvfp4_moe_experts_mma's W4A8 dispatch on every
+// launch; CUDA Graph captures read them on the host at capture time), never cached in a static.
+bool moe_down_ares_enabled() noexcept {
+    return !env_value_disables(std::getenv(kMoeDownAresDisableEnv));
+}
+
+bool moe_raw_ring_enabled() noexcept {
+    return !env_value_disables(std::getenv(kMoeRawRingDisableEnv));
+}
+
 bool hw_fp4_mma_enabled() noexcept {
     // Re-read env on every call (tests toggle it at runtime); opt-in on >= sm_120, explicit disable wins.
     return env_value_disables(std::getenv(kHwFp4MmaEnableEnv)) &&

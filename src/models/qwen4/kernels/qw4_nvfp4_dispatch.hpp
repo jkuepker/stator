@@ -92,6 +92,14 @@
 //   * STATOR_NO_V12_BF16_GEMV_FAST = ... Qwen4Kernels::bf16_gemv (non-small-N branch) runs the v0.3 `qw4_bf16_gemv_r1` /
 //     `qw4_bf16_gemv<R>` kernels instead of `qw4_bf16_gemv_fast<R>` (4-deep `__ldcs` 16-byte weight prefetch issued
 //     before the activation staging). Identical lane -> chunk mapping and fmaf order => BITWISE identical.
+//   v0.17.0 MoE W4A8 BM = 64 prefill (rows > 1024; all re-read on every launch via std::getenv, never cached; output
+//   BITWISE identical in every combination: same per-(row, 64-k) quantisation and k accumulation order):
+//   * STATOR_NO_V17_MOE_DOWN_ARES = ... the down projection with d_ff == 512 runs one BN = 128 N-block per CTA
+//     (`qw4_nvfp4_moe_mma_w4a8_bm64<down>` / the raw ring below) instead of `qw4_nvfp4_moe_mma_w4a8_down_ares_bm64`
+//     (E4M3 A tile resident in 32 KiB XOR-swizzled SMEM, 4 N-blocks per CTA, B prefetch across N-blocks).
+//   * STATOR_NO_V17_MOE_RAW_RING = ... gate_up (and down when DOWN_ARES is off or d_ff != 512) keep the v0.10.0
+//     1-tile register prefetch of the raw B operand instead of `qw4_nvfp4_moe_mma_w4a8_ring_bm64` (3-stage cp.async
+//     ring of raw NVFP4 nibbles + block scales, 13.5 KiB). The ring also needs 4-byte aligned block scales.
 //
 // nvfp4_moe_mma calling convention (identical to prefill::prefill_moe_layer):
 //
@@ -140,6 +148,8 @@ inline constexpr const char* kB16SingleReadDisableEnv = "STATOR_NO_V12_B16_SINGL
 inline constexpr const char* kMoeGuL32DisableEnv      = "STATOR_NO_V12_MOE_GU_L32";       // v0.12.0 routed gate_up L=32
 inline constexpr const char* kBf16GemvFastDisableEnv  = "STATOR_NO_V12_BF16_GEMV_FAST";   // v0.12.0 BF16 GEMV prefetch
 inline constexpr const char* kDenseFp8CacheDisableEnv = "STATOR_NO_V16_DENSE_FP8_CACHE";  // v0.16.0 startup FP8 dense cache
+inline constexpr const char* kMoeDownAresDisableEnv   = "STATOR_NO_V17_MOE_DOWN_ARES";    // v0.17.0 W4A8 down A-resident
+inline constexpr const char* kMoeRawRingDisableEnv    = "STATOR_NO_V17_MOE_RAW_RING";     // v0.17.0 W4A8 raw B cp.async ring
 
 // MoE grouped-GEMM / Warp-GEMV tile geometry:
 //   rows <= 32:          tile_m = 4  (grouped Warp-GEMV; falls back to BM=16 when STATOR_NO_V06_MOE_GROUPED_GEMV=1)
@@ -193,6 +203,10 @@ bool b16_single_read_enabled() noexcept; // !STATOR_NO_V12_B16_SINGLE_READ
 bool moe_gu_l32_enabled() noexcept;      // !STATOR_NO_V12_MOE_GU_L32
 bool bf16_gemv_fast_enabled() noexcept;  // !STATOR_NO_V12_BF16_GEMV_FAST
 bool dense_fp8_cache_enabled() noexcept; // !STATOR_NO_V16_DENSE_FP8_CACHE
+
+// v0.17.0 rollback flags (see the header comment). Each re-reads its environment variable on every call.
+bool moe_down_ares_enabled() noexcept; // !STATOR_NO_V17_MOE_DOWN_ARES
+bool moe_raw_ring_enabled() noexcept;  // !STATOR_NO_V17_MOE_RAW_RING
 
 // ---------------------------------------------------------------------------------------------------------------
 // Weights
@@ -830,6 +844,26 @@ struct Nvfp4GroupLaunch {
     bool            preserve_h = true; // when false, `h` may be quantized in-place for down projection
 };
 Status launch_nvfp4_moe_experts_mma(void* stream, const Nvfp4GroupLaunch& m);
+
+// v0.17.0 W4A8 BM = 64 projection variants (selected per launch by the STATOR_NO_V17_MOE_* flags).
+inline constexpr uint32_t kNvfp4W4a8Baseline = 0; // v0.10.0 `qw4_nvfp4_moe_mma_w4a8_bm64` (register prefetch)
+inline constexpr uint32_t kNvfp4W4a8RawRing  = 1; // `qw4_nvfp4_moe_mma_w4a8_ring_bm64` (raw cp.async B ring)
+inline constexpr uint32_t kNvfp4W4a8DownAres = 2; // `qw4_nvfp4_moe_mma_w4a8_down_ares_bm64` (down, k == 512 only)
+
+// Test-only: ONE expert-grouped W4A8 BM = 64 projection with an explicit variant (env flags ignored, except
+// STATOR_NO_V11_W4A8_FAST which is read exactly as launch_nvfp4_moe_experts_mma does): memset + count (zeroes the
+// m.y rows [P, d_model] of invalid expert ids) + scan (BM = 64 for ANY rows) + scatter + the projection.
+//   gate_up: A = m.x [rows, d_model] -> m.h [P, d_ff] (w_gate / w_up);  down: A = m.h [P, d_ff] -> m.y [P, d_model].
+// n_group = N-blocks per CTA of kNvfp4W4a8DownAres (0 => default 4). Unsupported without FP8 MMA (sm_89+);
+// InvalidArgument for k % 64 != 0, n % 8 != 0, empty shapes, DownAres with gate_up or k != 512, RawRing with block
+// scales not 4-byte aligned. m.ws: nvfp4_group_ws_bytes(rows, top_k, n_experts).
+Status launch_nvfp4_moe_w4a8_bm64_for_test(void* stream, const Nvfp4GroupLaunch& m, bool gate_up, uint32_t variant,
+                                           uint32_t n_group);
+
+// Test-only (v0.17.0 `LOCAL: 0` + occupancy evidence): max cudaFuncAttributes::localSizeBytes over
+// `qw4_nvfp4_moe_mma_w4a8_ring_bm64<true|false>` + `qw4_nvfp4_moe_mma_w4a8_down_ares_bm64` (3 kernels), and the
+// minimum cudaOccupancyMaxActiveBlocksPerMultiprocessor at 256 threads / 0 dynamic SMEM over the same kernels.
+Status nvfp4_mma_v17_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels, uint32_t* min_blocks_per_sm);
 
 // Diagnostic / property-test probe for SM121 hardware FP4/FP8 dequant vs scalar reference:
 // `wpacks` is 16B-aligned uint4[n_pairs] (32 packed E2M1 nibbles each), `sb_pairs` is uint16_t[n_pairs] (2 E4M3FN

@@ -5608,6 +5608,489 @@ void prop_v12(uint32_t trials) {
     p15_bf16_fast(trials);
 }
 
+// =================================================================================================================
+// P17 v0.17.0 MoE W4A8 BM = 64 prefill: the A-resident down kernel (STATOR_NO_V17_MOE_DOWN_ARES) and the raw
+// cp.async B ring (STATOR_NO_V17_MOE_RAW_RING) are BITWISE identical to the v0.10.0 qw4_nvfp4_moe_mma_w4a8_bm64.
+// =================================================================================================================
+
+// Saves an environment variable and restores it (or unsets it) on scope exit.
+class P17Env {
+public:
+    explicit P17Env(const char* name) : name_(name) {
+        const char* v = std::getenv(name);
+        had_          = v != nullptr;
+        if (had_) {
+            val_ = v;
+        }
+    }
+    ~P17Env() {
+        if (had_) {
+            setenv(name_, val_.c_str(), 1);
+        } else {
+            unsetenv(name_);
+        }
+    }
+    P17Env(const P17Env&)            = delete;
+    P17Env& operator=(const P17Env&) = delete;
+
+private:
+    const char* name_;
+    bool        had_ = false;
+    std::string val_;
+};
+
+void p17_flag(const char* name, bool disable) {
+    if (disable) {
+        setenv(name, "1", 1);
+    } else {
+        unsetenv(name);
+    }
+}
+
+constexpr uint32_t kP17Bulk = 0xFFFFFFFFu; // p17_counts entry: this expert absorbs the remaining pairs (7 of 8)
+
+// One stacked NVFP4 projection [E, N, K] on the device; ~1/8 of the rows get one all-zero block-scale k-tile
+// (smax == 0 conversion path).
+struct P17Proj {
+    QProj q;
+    Buf   data, aux;
+};
+
+P17Proj p17_proj(uint32_t E, uint32_t N, uint32_t K) {
+    P17Proj r;
+    r.q = random_qproj(E, N, K, 0.17f / std::sqrt(float(K)));
+    for (uint32_t e = 0u; e < E; ++e) {
+        for (uint32_t n = 0u; n < N; ++n) {
+            if (g_rng.below(8u) == 0u) {
+                const uint32_t t = g_rng.below(K / 64u);
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    r.q.aux[size_t((uint64_t(e) * N + n) * (K / 16u) + t * 4u + j)] = 0u;
+                }
+            }
+        }
+    }
+    r.data = upload(r.q.data);
+    r.aux  = upload(r.q.aux);
+    return r;
+}
+
+const uint8_t* p17_w(const P17Proj& p) {
+    return p.data.view().dev_ptr<const uint8_t>();
+}
+const uint8_t* p17_sb(const P17Proj& p) {
+    return p.aux.view().dev_ptr<const uint8_t>();
+}
+const float* p17_st(const P17Proj& p) {
+    return reinterpret_cast<const float*>(p.aux.view().dev_ptr<const uint8_t>() +
+                                          NvW::tensor_scale_offset(p.q.E, p.q.N, p.q.K));
+}
+
+// Per-expert pair counts. pattern 0: {0, 1, 63, 64, 65, 127, 128, 129} cycled over the experts; 1: highly uneven (one
+// hot expert, a few tiny ones, the rest empty); 2: uniform random 0..150. bulk: one expert = kP17Bulk.
+std::vector<uint32_t> p17_counts(uint32_t pattern, uint32_t E, bool bulk) {
+    static const uint32_t kEdge[8] = {0u, 1u, 63u, 64u, 65u, 127u, 128u, 129u};
+    std::vector<uint32_t> c(E, 0u);
+    if (pattern == 0u) {
+        for (uint32_t e = 0u; e < E; ++e) {
+            c[e] = kEdge[e % 8u];
+        }
+        if (bulk) {
+            c[E - 1u] = kP17Bulk;
+        }
+    } else if (pattern == 1u) {
+        const uint32_t hot = g_rng.below(E);
+        c[hot]             = bulk ? kP17Bulk : 600u + g_rng.below(200u);
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            const uint32_t e = g_rng.below(E);
+            if (e != hot) {
+                c[e] = (i == 0u) ? 1u : (i == 1u ? 2u : 66u);
+            }
+        }
+    } else {
+        for (uint32_t e = 0u; e < E; ++e) {
+            c[e] = g_rng.below(151u);
+        }
+        if (bulk) {
+            c[g_rng.below(E)] = kP17Bulk;
+        }
+    }
+    return c;
+}
+
+uint32_t p17_sum(const std::vector<uint32_t>& c) {
+    uint32_t s = 0u;
+    for (const uint32_t v : c) {
+        s += (v == kP17Bulk) ? 0u : v;
+    }
+    return s;
+}
+
+// counts[e] pairs on expert e; the remaining pairs of P go to the bulk expert (7 of 8) or get an invalid id
+// (-1, E, E + 7); shuffled.
+std::vector<int32_t> p17_ids(const std::vector<uint32_t>& counts, uint32_t E, uint32_t P) {
+    std::vector<int32_t> ids;
+    ids.reserve(P);
+    uint32_t bulk_e = kP17Bulk;
+    for (uint32_t e = 0u; e < uint32_t(counts.size()); ++e) {
+        if (counts[e] == kP17Bulk) {
+            bulk_e = e;
+            continue;
+        }
+        for (uint32_t i = 0u; i < counts[e]; ++i) {
+            ids.push_back(int32_t(e));
+        }
+    }
+    for (uint32_t i = 0u; ids.size() < P; ++i) {
+        if (bulk_e != kP17Bulk && (i % 8u) != 0u) {
+            ids.push_back(int32_t(bulk_e));
+        } else {
+            const uint32_t s = i % 3u;
+            ids.push_back(s == 0u ? -1 : int32_t(E + (s == 1u ? 0u : 7u)));
+        }
+    }
+    for (size_t k = ids.size(); k > 1u; --k) {
+        std::swap(ids[k - 1u], ids[g_rng.below(uint32_t(k))]);
+    }
+    return ids;
+}
+
+// BF16 activations [n_rows, K] in [-2, 2]; ~1/4 of the rows are special: all-zero, one +Inf, one NaN, one -Inf, or
+// one near-FLT_MAX value.
+std::vector<uint16_t> p17_act(uint32_t n_rows, uint32_t K) {
+    std::vector<uint16_t> a = rand_bf16(size_t(n_rows) * K, -2.0f, 2.0f);
+    for (uint32_t r = 0u; r < n_rows; ++r) {
+        uint16_t* const row = a.data() + size_t(r) * K;
+        const uint32_t  k   = g_rng.below(K);
+        switch (g_rng.below(20u)) {
+            case 0: std::fill(row, row + K, uint16_t(0)); break;
+            case 1: row[k] = 0x7F80u; break; // +Inf
+            case 2: row[k] = 0x7FC0u; break; // NaN
+            case 3: row[k] = 0xFF80u; break; // -Inf
+            case 4: row[k] = 0x7F7Fu; break; // 3.39e38 (finite)
+            default: break;
+        }
+    }
+    return a;
+}
+
+bool p17_invalid_rows_zero(const std::vector<int32_t>& ids, uint32_t E, const Buf& y, uint32_t D) {
+    const uint16_t* yg = y.as<uint16_t>();
+    for (size_t pi = 0; pi < ids.size(); ++pi) {
+        if (ids[pi] >= 0 && uint32_t(ids[pi]) < E) {
+            continue;
+        }
+        for (uint32_t d = 0u; d < D; ++d) {
+            if (yg[pi * D + d] != 0u) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Every row of a valid pair fully written (no 0xCCCC canary left).
+bool p17_valid_rows_written(const std::vector<int32_t>& ids, uint32_t E, const Buf& out, uint32_t n) {
+    const uint16_t* og = out.as<uint16_t>();
+    for (size_t pi = 0; pi < ids.size(); ++pi) {
+        if (ids[pi] < 0 || uint32_t(ids[pi]) >= E) {
+            continue;
+        }
+        for (uint32_t j = 0u; j < n; ++j) {
+            if (og[pi * n + j] == 0xCCCCu) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void p17_flags_live() {
+    P17Env g0(nv::kMoeDownAresDisableEnv), g1(nv::kMoeRawRingDisableEnv);
+    static const char* kOn[]  = {"1", "true", "TRUE", "yes", "on", "On"};
+    static const char* kOff[] = {"0", "false", "no", ""};
+    bool               ok     = true;
+    unsetenv(nv::kMoeDownAresDisableEnv);
+    unsetenv(nv::kMoeRawRingDisableEnv);
+    ok = ok && nv::moe_down_ares_enabled() && nv::moe_raw_ring_enabled();
+    for (const char* v : kOn) {
+        setenv(nv::kMoeDownAresDisableEnv, v, 1);
+        ok = ok && !nv::moe_down_ares_enabled() && nv::moe_raw_ring_enabled();
+        unsetenv(nv::kMoeDownAresDisableEnv);
+        setenv(nv::kMoeRawRingDisableEnv, v, 1);
+        ok = ok && nv::moe_down_ares_enabled() && !nv::moe_raw_ring_enabled();
+        unsetenv(nv::kMoeRawRingDisableEnv);
+    }
+    for (const char* v : kOff) {
+        setenv(nv::kMoeDownAresDisableEnv, v, 1);
+        setenv(nv::kMoeRawRingDisableEnv, v, 1);
+        ok = ok && nv::moe_down_ares_enabled() && nv::moe_raw_ring_enabled();
+    }
+    unsetenv(nv::kMoeDownAresDisableEnv);
+    unsetenv(nv::kMoeRawRingDisableEnv);
+    ok = ok && nv::moe_down_ares_enabled() && nv::moe_raw_ring_enabled();
+    check(ok, "P17a STATOR_NO_V17_MOE_DOWN_ARES / STATOR_NO_V17_MOE_RAW_RING re-read live on every call");
+}
+
+void p17_local() {
+    uint32_t     mx = 0xFFFFFFFFu, n = 0u, mn = 0u;
+    const Status st = nv::detail::nvfp4_mma_v17_local_bytes_for_test(&mx, &n, &mn);
+    check(st.ok() && n == 3u && mx == 0u,
+          "P17b ring_bm64<gate_up|down> + down_ares_bm64 (%u inspected): max localSizeBytes = %u (LOCAL: 0) (%s)", n,
+          mx, st.message.c_str());
+    check(st.ok() && mn >= 2u, "P17b same kernels: min resident 256-thread blocks / SM = %u (>= 2) (%s)", mn,
+          st.message.c_str());
+}
+
+struct P17Case {
+    bool     gate_up;
+    uint32_t K, N, E, topk, pattern;
+};
+
+struct P17Out {
+    Status       st;
+    Buf          h, y;
+};
+
+// Direct variant parity through launch_nvfp4_moe_w4a8_bm64_for_test (BM = 64 for any rows). Returns false when FP8
+// MMA is unsupported (skip).
+bool p17_direct_case(const P17Case& c, const std::string& nm) {
+    const std::vector<uint32_t> counts = p17_counts(c.pattern, c.E, false);
+    const uint32_t              rows   = (p17_sum(counts) + 9u + c.topk - 1u) / c.topk; // >= 9 invalid pairs
+    const uint32_t              P      = rows * c.topk;
+    const std::vector<int32_t>  ids    = p17_ids(counts, c.E, P);
+    const uint32_t              D      = c.gate_up ? c.K : c.N; // d_model
+    const uint32_t              I      = c.gate_up ? c.N : c.K; // d_ff
+    const uint32_t              a_rows = c.gate_up ? rows : P;
+    const P17Proj               w0     = p17_proj(c.E, c.N, c.K);
+    const P17Proj               w1     = c.gate_up ? p17_proj(c.E, c.N, c.K) : P17Proj{};
+    const std::vector<uint16_t> act    = p17_act(a_rows, c.K);
+    std::vector<uint16_t>       wts(P);
+    for (auto& v : wts) {
+        v = f2bf(g_rng.unif(0.1f, 0.5f));
+    }
+    const Buf xb  = c.gate_up ? upload(act) : make_buf(16u);
+    const Buf idb = upload(ids);
+    const Buf wtb = upload(wts);
+    const Buf ws  = make_buf(nv::nvfp4_group_ws_bytes(rows, c.topk, c.E));
+
+    auto run = [&](uint32_t variant, uint32_t n_group) {
+        P17Out o;
+        o.h = make_buf(uint64_t(P) * I * 2u);
+        o.y = make_buf(uint64_t(P) * D * 2u);
+        if (c.gate_up) {
+            fill(o.h, 0xCCu);
+        } else {
+            std::memcpy(o.h.as<uint8_t>(), act.data(), act.size() * sizeof(uint16_t)); // A of the down GEMM
+        }
+        fill(o.y, 0xCCu);
+        nv::detail::Nvfp4GroupLaunch gl{};
+        gl.x         = xb.view().dev_ptr<const uint16_t>();
+        gl.ids       = idb.view().dev_ptr<const int32_t>();
+        gl.weights   = wtb.view().dev_ptr<const uint16_t>();
+        gl.w.w_gate  = p17_w(w0);
+        gl.w.sb_gate = p17_sb(w0);
+        gl.w.st_gate = p17_st(w0);
+        if (c.gate_up) {
+            gl.w.w_up  = p17_w(w1);
+            gl.w.sb_up = p17_sb(w1);
+            gl.w.st_up = p17_st(w1);
+        }
+        gl.w.w_down    = p17_w(w0);
+        gl.w.sb_down   = p17_sb(w0);
+        gl.w.st_down   = p17_st(w0);
+        gl.h           = o.h.view().dev_ptr<uint16_t>();
+        gl.y           = o.y.view().dev_ptr<uint16_t>();
+        gl.ws          = ws.view().dev_ptr<void>();
+        gl.rows        = rows;
+        gl.top_k       = c.topk;
+        gl.n_experts   = c.E;
+        gl.d_model     = D;
+        gl.d_ff        = I;
+        o.st           = run_frame([&](CudaStream& s) {
+            return nv::detail::launch_nvfp4_moe_w4a8_bm64_for_test(s.raw_stream(), gl, c.gate_up, variant, n_group);
+        });
+        return o;
+    };
+
+    const P17Out base = run(nv::detail::kNvfp4W4a8Baseline, 0u);
+    if (base.st.code == stator::ErrorCode::Unsupported) {
+        std::printf("  [SKIP] %s: %s\n", nm.c_str(), base.st.message.c_str());
+        return false;
+    }
+    const uint64_t out_bytes = c.gate_up ? uint64_t(P) * I * 2u : uint64_t(P) * D * 2u;
+    const Buf&     base_out  = c.gate_up ? base.h : base.y;
+    check(base.st.ok() && guards_ok(base.h) && guards_ok(base.y) && guards_ok(ws) &&
+              p17_invalid_rows_zero(ids, c.E, base.y, D) &&
+              p17_valid_rows_written(ids, c.E, base_out, c.gate_up ? I : D),
+          "%s baseline: launched (%s), invalid-id y rows exact 0x0000, valid rows fully written, canaries intact",
+          nm.c_str(), base.st.message.c_str());
+    if (!base.st.ok()) {
+        return true;
+    }
+
+    struct V {
+        uint32_t    variant, n_group;
+        const char* name;
+    };
+    std::vector<V> vs = {{nv::detail::kNvfp4W4a8RawRing, 0u, "raw-ring"}};
+    if (!c.gate_up && c.K == 512u) {
+        vs.push_back({nv::detail::kNvfp4W4a8DownAres, 0u, "down-ares g=4 (default)"});
+        vs.push_back({nv::detail::kNvfp4W4a8DownAres, 1u, "down-ares g=1"});
+        vs.push_back({nv::detail::kNvfp4W4a8DownAres, 3u, "down-ares g=3"});
+        vs.push_back({nv::detail::kNvfp4W4a8DownAres, 7u, "down-ares g=7"});
+    }
+    for (const V& v : vs) {
+        const P17Out o = run(v.variant, v.n_group);
+        const Buf&   ov = c.gate_up ? o.h : o.y;
+        check(o.st.ok() && same(ov, base_out, out_bytes) && same(o.y, base.y, uint64_t(P) * D * 2u) &&
+                  guards_ok(o.h) && guards_ok(o.y),
+              "%s %s: %s + y_experts BITWISE == baseline, canaries intact (%s)", nm.c_str(), v.name,
+              c.gate_up ? "h" : "y", o.st.message.c_str());
+    }
+    if (c.gate_up || c.K != 512u) {
+        const P17Out o = run(nv::detail::kNvfp4W4a8DownAres, 0u);
+        check(o.st.code == stator::ErrorCode::InvalidArgument && all_bytes(o.y, 0xCCu),
+              "%s down-ares declined (gate_up or K != 512): InvalidArgument before any launch", nm.c_str());
+    }
+    return true;
+}
+
+void p17_direct(uint32_t trials) {
+    P17Env g_fast(nv::kW4a8FastDisableEnv);
+    // down K = 512 (A-resident): N-block tails (n % 128 != 0, n % 8 == 0), N < 512, ceil(N / 128) not a multiple of
+    // the N-group; down K = 2048 (ring only); gate_up (BN = 64) K in {512, 2048} with N tails.
+    static const P17Case kCases[] = {
+        {false, 512u, 2048u, 8u, 2u, 0u},  {false, 512u, 1160u, 8u, 3u, 1u}, {false, 512u, 136u, 8u, 1u, 0u},
+        {false, 512u, 8u, 8u, 2u, 2u},     {false, 512u, 520u, 12u, 4u, 1u}, {false, 512u, 392u, 8u, 2u, 0u},
+        {false, 2048u, 1160u, 8u, 2u, 0u}, {false, 2048u, 200u, 8u, 2u, 1u}, {true, 512u, 512u, 8u, 2u, 0u},
+        {true, 512u, 200u, 8u, 3u, 1u},    {true, 2048u, 72u, 8u, 2u, 0u},   {true, 2048u, 1000u, 8u, 2u, 2u},
+    };
+    std::vector<P17Case> cases(std::begin(kCases), std::end(kCases));
+    for (uint32_t t = 0u; t < std::min(trials, 4u); ++t) {
+        const bool gu = g_rng.below(2u) == 0u;
+        cases.push_back({gu, g_rng.below(2u) == 0u ? 512u : 2048u, 8u * g_rng.range(1u, 160u), g_rng.range(4u, 16u),
+                         g_rng.range(1u, 4u), g_rng.below(3u)});
+    }
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const P17Case& c    = cases[i];
+        const bool     slow = (i % 2u) == 1u; // odd cases: STATOR_NO_V11_W4A8_FAST=1 (fdiv B scaling branch)
+        p17_flag(nv::kW4a8FastDisableEnv, slow);
+        const std::string nm = fmt("P17c[%zu] %s K=%u N=%u E=%u top_k=%u routing=%u %s", i,
+                                   c.gate_up ? "gate_up" : "down", c.K, c.N, c.E, c.topk, c.pattern,
+                                   slow ? "fdiv" : "rcp");
+        if (!p17_direct_case(c, nm)) {
+            return;
+        }
+    }
+}
+
+// End-to-end launch_nvfp4_moe_experts_mma (rows > 1024 => BM = 64) under every STATOR_NO_V17_* combination:
+// h and y_experts BITWISE == both flags set (v0.10.0 kernels).
+void p17_e2e() {
+    P17Env g_ar(nv::kMoeDownAresDisableEnv), g_rr(nv::kMoeRawRingDisableEnv), g_fast(nv::kW4a8FastDisableEnv);
+    P17Env g_w8("STATOR_NO_V10_MOE_W4A8");
+    unsetenv("STATOR_NO_V10_MOE_W4A8");
+    struct E2E {
+        uint32_t E, topk, rows, D, I, pattern;
+        bool     misalign_down; // down block scales only 2-byte aligned => ring declined (v0.10 kernel)
+        bool     slow;          // STATOR_NO_V11_W4A8_FAST=1
+    };
+    static const E2E kE2E[] = {
+        {8u, 2u, 1040u, 1216u, 512u, 0u, false, false}, // down: A-resident, 10 N-blocks (10 % 4 != 0)
+        {8u, 2u, 1040u, 1216u, 512u, 1u, false, true},  // same, fdiv B scaling
+        {8u, 2u, 1030u, 576u, 2048u, 1u, false, false}, // down K = 2048: ring
+        {6u, 3u, 1100u, 576u, 2048u, 2u, true, false},  // down ring declined (2-byte aligned scales)
+    };
+    for (size_t ci = 0; ci < std::size(kE2E); ++ci) {
+        const E2E&                  c      = kE2E[ci];
+        const QMoe                  m      = make_qmoe(c.E, c.topk, c.D, c.I, 64u, Router::Normal);
+        const uint32_t              P      = c.rows * c.topk;
+        const std::vector<uint32_t> counts = p17_counts(c.pattern, c.E, true);
+        if (p17_sum(counts) + 9u > P) {
+            check(false, "P17d[%zu] fixture: counts exceed P", ci);
+            continue;
+        }
+        const std::vector<int32_t> ids = p17_ids(counts, c.E, P);
+        std::vector<uint16_t>      wts(P);
+        for (auto& v : wts) {
+            v = f2bf(g_rng.unif(0.1f, 0.5f));
+        }
+        const Buf xb  = upload(p17_act(c.rows, c.D));
+        const Buf idb = upload(ids);
+        const Buf wtb = upload(wts);
+        const Buf ws  = make_buf(nv::nvfp4_group_ws_bytes(c.rows, c.topk, c.E));
+        const Buf sbd = make_buf(m.d.aux.size() + 4u); // down block scales at a 2-byte (not 4-byte) aligned address
+        std::memcpy(sbd.as<uint8_t>() + 2u, m.d.aux.data(), m.d.aux.size());
+        p17_flag(nv::kW4a8FastDisableEnv, c.slow);
+
+        auto run = [&](bool no_ares, bool no_ring, Buf& h, Buf& y) {
+            p17_flag(nv::kMoeDownAresDisableEnv, no_ares);
+            p17_flag(nv::kMoeRawRingDisableEnv, no_ring);
+            h = make_buf(uint64_t(P) * c.I * 2u);
+            y = make_buf(uint64_t(P) * c.D * 2u);
+            fill(h, 0xCCu);
+            fill(y, 0xCCu);
+            nv::detail::Nvfp4GroupLaunch gl{};
+            gl.x         = xb.view().dev_ptr<const uint16_t>();
+            gl.ids       = idb.view().dev_ptr<const int32_t>();
+            gl.weights   = wtb.view().dev_ptr<const uint16_t>();
+            gl.w.w_gate  = m.ew.w_gate.dev_ptr<const uint8_t>();
+            gl.w.sb_gate = m.ew.s_gate_block.dev_ptr<const uint8_t>();
+            gl.w.st_gate = m.ew.s_gate_tensor.dev_ptr<const float>();
+            gl.w.w_up    = m.ew.w_up.dev_ptr<const uint8_t>();
+            gl.w.sb_up   = m.ew.s_up_block.dev_ptr<const uint8_t>();
+            gl.w.st_up   = m.ew.s_up_tensor.dev_ptr<const float>();
+            gl.w.w_down  = m.ew.w_down.dev_ptr<const uint8_t>();
+            gl.w.sb_down = c.misalign_down ? sbd.view().dev_ptr<const uint8_t>() + 2u
+                                           : m.ew.s_down_block.dev_ptr<const uint8_t>();
+            gl.w.st_down = m.ew.s_down_tensor.dev_ptr<const float>();
+            gl.h         = h.view().dev_ptr<uint16_t>();
+            gl.y         = y.view().dev_ptr<uint16_t>();
+            gl.ws        = ws.view().dev_ptr<void>();
+            gl.rows      = c.rows;
+            gl.top_k     = c.topk;
+            gl.n_experts = c.E;
+            gl.d_model   = c.D;
+            gl.d_ff      = c.I;
+            const Status st = run_frame(
+                [&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), gl); });
+            p17_flag(nv::kMoeDownAresDisableEnv, false);
+            p17_flag(nv::kMoeRawRingDisableEnv, false);
+            return st;
+        };
+        const std::string nm = fmt("P17d[%zu] rows=%u top_k=%u E=%u D=%u I=%u routing=%u%s%s", ci, c.rows, c.topk, c.E,
+                                   c.D, c.I, c.pattern, c.misalign_down ? " sb_down%4=2" : "",
+                                   c.slow ? " fdiv" : " rcp");
+        Buf          hb, yb;
+        const Status sb = run(true, true, hb, yb);
+        check(sb.ok() && guards_ok(hb) && guards_ok(yb) && guards_ok(ws) && p17_invalid_rows_zero(ids, c.E, yb, c.D) &&
+                  p17_valid_rows_written(ids, c.E, yb, c.D),
+              "%s both flags set (v0.10.0): launched (%s), invalid-id y rows 0x0000, valid rows written", nm.c_str(),
+              sb.message.c_str());
+        if (!sb.ok()) {
+            continue;
+        }
+        static const bool kCombo[3][2] = {{false, false}, {true, false}, {false, true}};
+        for (const auto& cb : kCombo) {
+            Buf          h, y;
+            const Status s = run(cb[0], cb[1], h, y);
+            check(s.ok() && same(h, hb, uint64_t(P) * c.I * 2u) && same(y, yb, uint64_t(P) * c.D * 2u) &&
+                      guards_ok(h) && guards_ok(y),
+                  "%s DOWN_ARES %s / RAW_RING %s: h + y_experts BITWISE == v0.10.0 (%s)", nm.c_str(),
+                  cb[0] ? "off" : "on", cb[1] ? "off" : "on", s.message.c_str());
+        }
+    }
+}
+
+void P17_moe_w4a8(uint32_t trials) {
+    section("P17 v0.17.0 MoE W4A8 BM=64: A-resident down / raw cp.async B ring BITWISE == v0.10.0 + LOCAL: 0");
+    begin_property(17);
+    p17_flags_live();
+    p17_local();
+    p17_direct(trials);
+    p17_e2e();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5885,6 +6368,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                P17_moe_w4a8(g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 f8::release_resources();
