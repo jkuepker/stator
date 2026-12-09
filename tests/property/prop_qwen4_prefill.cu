@@ -3110,8 +3110,10 @@ void prop_v17_qsa() {
     static constexpr uint32_t kPts[]     = {16u, 32u, 64u, 256u};
     static constexpr uint32_t kBudgets[] = {16u, 64u, 128u, 512u};
 
-    // 1. ROW512 block-size invariance: one big call (512-row block) vs 64-row blocks (ROW512=1), bitwise.
+    // 1. ROW512 block-size invariance: one big call (512-row block) vs 64-row blocks (ROW512=1).
     // The r0 loop lives in qwen4_graph.cpp; blocks are even multiples of 64 so BR=2 pairs never straddle them.
+    // v0.16 qw4_qsa_build_union emits union groups via atomicAdd compaction (non-deterministic reduction order), so
+    // BR=2 union is verified within tol_qsa_tc and BR=1 (STATOR_NO_V16_QSA_UNION=1) is verified 0-bit identical.
     for (uint32_t ci = 0u; ci < 10u; ++ci) {
         const uint32_t hd = 256u, hk = 2u, H = 16u;
         const uint32_t rows = ci == 0u ? 1024u : (ci == 1u ? pf::kTcMinRows : g_rng.range(pf::kTcMinRows, 1024u));
@@ -3121,15 +3123,18 @@ void prop_v17_qsa() {
         const Attn     f    = make_sparse_tc_attn(hd, H, hk, pt, pos0, rows, bg, true); // -1/oob/dup/partial/empty
         const uint64_t ob   = uint64_t(rows) * H * hd * 2u;
         Buf            o_big = make_buf(ob), o_blk = make_buf(ob);
+        Buf            o_big_b1 = make_buf(ob), o_blk_b1 = make_buf(ob);
         QsaScratch     scr(rows, bg);
-        Status         e1, e2;
-        bool           t1 = false, t2 = true;
+        Status         e1, e2, e3, e4;
+        bool           t1 = false, t2 = true, t3 = false, t4 = true;
         const Status   s1 = run_frame([&](CudaStream& s) {
+            unsetenv(pf::kQsaUnionDisableEnv);
             unsetenv(pf::kQsaRow512DisableEnv);
             t1 = pf::prefill_qsa_attn(s, attn_args(f, o_big, 0u, rows), &e1, &scr.view);
             return e1;
         });
         const Status s2 = run_frame([&](CudaStream& s) {
+            unsetenv(pf::kQsaUnionDisableEnv);
             setenv(pf::kQsaRow512DisableEnv, "1", 1);
             Status e;
             for (uint32_t r0 = 0u; r0 < rows; r0 += kQsaRowBlock) {
@@ -3143,14 +3148,42 @@ void prop_v17_qsa() {
             e2 = e;
             return e;
         });
-        // A trailing sub-threshold block (0 < rows % 64 < kTcMinRows) declines TC in prefill_qsa_attn: skip 0-bit compare there.
+        const Status s3 = run_frame([&](CudaStream& s) {
+            setenv(pf::kQsaUnionDisableEnv, "1", 1);
+            unsetenv(pf::kQsaRow512DisableEnv);
+            t3 = pf::prefill_qsa_attn(s, attn_args(f, o_big_b1, 0u, rows), &e3, &scr.view);
+            unsetenv(pf::kQsaUnionDisableEnv);
+            return e3;
+        });
+        const Status s4 = run_frame([&](CudaStream& s) {
+            setenv(pf::kQsaUnionDisableEnv, "1", 1);
+            setenv(pf::kQsaRow512DisableEnv, "1", 1);
+            Status e;
+            for (uint32_t r0 = 0u; r0 < rows; r0 += kQsaRowBlock) {
+                const uint32_t n = std::min(kQsaRowBlock, rows - r0);
+                t4 = pf::prefill_qsa_attn(s, attn_args(f, o_blk_b1, r0, n), &e, &scr.view) && t4;
+                if (!e.ok()) {
+                    break;
+                }
+            }
+            unsetenv(pf::kQsaRow512DisableEnv);
+            unsetenv(pf::kQsaUnionDisableEnv);
+            e4 = e;
+            return e;
+        });
+        // A trailing sub-threshold block (0 < rows % 64 < kTcMinRows) declines TC in prefill_qsa_attn: skip compare there.
         const uint32_t tail_blk = rows % kQsaRowBlock;
         const bool     lone_row = (tail_blk != 0u) && (tail_blk < pf::kTcMinRows);
-        check(s1.ok() && s2.ok() && t1 && (t2 || lone_row) && guards_ok(o_big) && guards_ok(o_blk) && scr.guards(),
-              "P17_qsa ROW512[%u] rows=%u pos0=%u bg=%u pt=%u launches ok (%s %s)", ci, rows, pos0, bg, pt,
-              e1.message.c_str(), e2.message.c_str());
+        check(s1.ok() && s2.ok() && s3.ok() && s4.ok() && t1 && (t2 || lone_row) && t3 && (t4 || lone_row) &&
+                  guards_ok(o_big) && guards_ok(o_blk) && guards_ok(o_big_b1) && guards_ok(o_blk_b1) && scr.guards(),
+              "P17_qsa ROW512[%u] rows=%u pos0=%u bg=%u pt=%u launches ok (%s %s %s %s)", ci, rows, pos0, bg, pt,
+              e1.message.c_str(), e2.message.c_str(), e3.message.c_str(), e4.message.c_str());
         if (s1.ok() && s2.ok() && t1 && t2 && !lone_row) {
-            check(same(o_big, o_blk, ob), "P17_qsa ROW512[%u] 512-row block == 64-row blocks (0-bit)", ci);
+            tol_qsa_tc(fmt("P17_qsa ROW512[%u] union 512 vs 64", ci), o_big.as<uint16_t>(), o_blk.as<uint16_t>(),
+                       size_t(ob / 2u));
+        }
+        if (s3.ok() && s4.ok() && t3 && t4 && !lone_row) {
+            check(same(o_big_b1, o_blk_b1, ob), "P17_qsa ROW512[%u] br1 512-row block == 64-row blocks (0-bit)", ci);
         }
     }
 
