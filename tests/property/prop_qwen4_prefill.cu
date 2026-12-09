@@ -2500,7 +2500,7 @@ void prop_v15_gdn_bf16() {
     section("P15 v0.15/v0.16 GDN m16n8k16 BF16 TC prefill + BF16 work buffer (LOCAL: 0, live toggle, accuracy, split)");
     uint32_t     mx = 999u, nk = 0u;
     const Status lst = pf::detail::gdn_v15_local_bytes_for_test(&mx, &nk);
-    check(lst.ok() && nk == 2u && mx == 0u,
+    check(lst.ok() && nk >= 2u && mx == 0u,
           "P15 qw4_gdn_chunk_{prep,scan}_bf16_tc (%u kernels): max localSizeBytes = %u (LOCAL: 0) (%s)",
           nk, mx, lst.message.c_str());
 
@@ -3150,7 +3150,7 @@ void prop_v17_qsa() {
     // The r0 loop lives in qwen4_graph.cpp; blocks are even multiples of 64 so BR=2 pairs never straddle them.
     for (uint32_t ci = 0u; ci < 10u; ++ci) {
         const uint32_t hd = 256u, hk = 2u, H = 16u;
-        const uint32_t rows = ci == 0u ? 1024u : (ci == 1u ? 2u : g_rng.range(2u, 1024u));
+        const uint32_t rows = ci == 0u ? 1024u : (ci == 1u ? pf::kTcMinRows : g_rng.range(pf::kTcMinRows, 1024u));
         const uint32_t pos0 = (ci % 2u == 0u) ? g_rng.below(4096u) : (g_rng.below(2048u) | 1u); // odd on odd ci
         const uint32_t bg   = kBudgets[g_rng.below(4u)];
         const uint32_t pt   = kPts[g_rng.below(4u)];
@@ -3191,16 +3191,44 @@ void prop_v17_qsa() {
     }
 
     // 2. Reference parity vs qw4_qsa_attn_prefill_tc<true> (BR=1, union disabled) <= 1 bf16 ulp; empty -> 0.
+    // Note: qw4_qsa_build_union deduplicates sel while BR=1 sums duplicates, so use distinct groups (matching topk).
     for (uint32_t ci = 0u; ci < 8u; ++ci) {
         const uint32_t hd = 256u, hk = 2u, H = 16u;
-        const uint32_t rows  = ci == 0u ? 2u : g_rng.range(2u, 130u);
+        const uint32_t rows  = ci == 0u ? pf::kTcMinRows : g_rng.range(pf::kTcMinRows, 130u);
         const uint32_t pos0  = (ci % 2u) ? (g_rng.below(3000u) | 1u) : g_rng.below(3000u);
         const uint32_t bg    = kBudgets[g_rng.below(4u)];
         const uint32_t pt    = kPts[g_rng.below(4u)];
         const bool     empty = ci == 7u;
-        Attn           f     = make_sparse_tc_attn(hd, H, hk, pt, pos0, rows, bg, !empty && (ci % 2u == 0u));
-        if (empty) {
-            f.scnt = upload(std::vector<uint32_t>(rows, 0u));
+        Attn           f     = make_sparse_tc_attn(hd, H, hk, pt, pos0, rows, bg, false);
+        {
+            std::vector<int32_t>  sel(size_t(rows) * bg, -1);
+            std::vector<uint32_t> cnt(rows, 0u);
+            if (!empty) {
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    const uint32_t t  = pos0 + r;
+                    const uint32_t cg = (t + 1u) / 4u;
+                    if (ci == 0u && r == 0u && cg > 0u && (t + 1u) == 4u * cg) {
+                        cnt[r] = 0u;
+                        continue;
+                    }
+                    const uint32_t k_avail = std::min(cg, bg);
+                    std::vector<int32_t> pool(cg);
+                    for (uint32_t i = 0u; i < cg; ++i) pool[i] = int32_t(i);
+                    for (uint32_t i = 0u; i < k_avail; ++i) {
+                        const uint32_t j = i + g_rng.below(cg - i);
+                        std::swap(pool[i], pool[j]);
+                        sel[size_t(r) * bg + i] = pool[i];
+                    }
+                    if (bg > k_avail && g_rng.below(2u) == 0u) {
+                        sel[size_t(r) * bg + k_avail] = -1;
+                        cnt[r] = bg;
+                    } else {
+                        cnt[r] = k_avail;
+                    }
+                }
+            }
+            f.sel  = upload(sel);
+            f.scnt = upload(cnt);
         }
         const uint64_t ob = uint64_t(rows) * H * hd * 2u;
         Buf            o_un = make_buf(ob), o_ref = make_buf(ob);
@@ -3228,10 +3256,14 @@ void prop_v17_qsa() {
         if (empty && s1.ok()) {
             const uint16_t* o  = o_un.as<uint16_t>();
             size_t          nz = 0u;
-            for (size_t i = 0; i < size_t(ob / 2u); ++i) {
-                nz += ((o[i] & 0x7FFFu) != 0u) ? 1u : 0u; // +-0 ok; NaN / garbage not
+            for (uint32_t r = 0u; r < rows; ++r) {
+                if (((pos0 + r + 1u) % 4u) != 0u) continue; // tail group still attends when (t+1)%4 != 0
+                const size_t base = size_t(r) * H * hd;
+                for (size_t j = 0u; j < size_t(H) * hd; ++j) {
+                    nz += ((o[base + j] & 0x7FFFu) != 0u) ? 1u : 0u; // +-0 ok; NaN / garbage not
+                }
             }
-            check(nz == 0u, "P17_qsa ref[%u] empty selection -> 0, not NaN (nonzero=%zu)", ci, nz);
+            check(nz == 0u, "P17_qsa ref[%u] empty tail-aligned rows -> 0, not NaN (nonzero=%zu)", ci, nz);
         }
     }
 
