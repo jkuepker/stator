@@ -213,8 +213,8 @@ __global__ void qw4_gdn_gates(const uint16_t* a, const uint16_t* b, const uint16
 // ---------------------------------------------------------------------------------------------------------------
 inline constexpr uint32_t kQw4ConvGatesThreads = 256u;
 
-__global__ void __launch_bounds__(kQw4ConvGatesThreads)
-    qw4_gdn_conv_gates(const uint16_t* mixed, const uint16_t* state_in, const uint16_t* w, uint16_t* y,
+__launch_bounds__(kQw4ConvGatesThreads)
+__global__ void qw4_gdn_conv_gates(const uint16_t* mixed, const uint16_t* state_in, const uint16_t* w, uint16_t* y,
                        uint16_t* state_out, uint8_t* tape, const uint16_t* a, const uint16_t* b, const uint16_t* a_log,
                        const uint16_t* dt_bias, float* beta, float* g, Qw4GdnConvParams cp, Qw4GdnGatesParams gp,
                        uint32_t n_conv) {

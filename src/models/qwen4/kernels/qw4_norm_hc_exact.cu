@@ -517,8 +517,8 @@ inline constexpr uint32_t kHcUpMixV2Threads   = 128u;
 inline constexpr uint32_t kHcUpMixV2MaxGroups = kHcUpMixV2Threads / 2u; // L >= 2 (rank >= 64)
 
 template <uint32_t kHc>
-__global__ void __launch_bounds__(kHcUpMixV2Threads)
-    qw4_hc_up_mix_v2(const uint16_t* d, const uint16_t* inj_raw, uint16_t* inj, uint16_t* a_out, const uint8_t* w,
+__launch_bounds__(kHcUpMixV2Threads)
+__global__ void qw4_hc_up_mix_v2(const uint16_t* d, const uint16_t* inj_raw, uint16_t* inj, uint16_t* a_out, const uint8_t* w,
                      const uint8_t* sb, const float* s_tensor, const uint16_t* nrm, uint16_t* out, Qw4HcUpMixParams p,
                      Qw4HcActParams ap) {
     extern __shared__ float4 qw4h_sa[]; // [nr][rank / 4] FP32, swizzled float4 slots (same layout as v1)
