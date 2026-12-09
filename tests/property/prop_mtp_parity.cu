@@ -696,9 +696,9 @@ void prop_adaptive_k3() {
     {
         // v0.17 rollback env readers: unset / "0" => enabled, "1" => disabled; config_from_environment picks it up.
         Tally       t;
-        const char* names[3] = {"STATOR_NO_V17_MTP_ADAPT_K3", "STATOR_NO_V17_HC_UP_V2", "STATOR_NO_V17_GDN_CONV_GATES"};
-        bool (*const fns[3])() noexcept = {mtp_adapt_k3_enabled, hc_up_mix_v2_enabled, gdn_conv_gates_enabled};
-        for (uint32_t i = 0; i < 3u; ++i) {
+        const char* names[2] = {"STATOR_NO_V17_MTP_ADAPT_K3", "STATOR_NO_V17_HC_UP_V2"};
+        bool (*const fns[2])() noexcept = {mtp_adapt_k3_enabled, hc_up_mix_v2_enabled};
+        for (uint32_t i = 0; i < 2u; ++i) {
             const char*       old = std::getenv(names[i]);
             const bool        had = old != nullptr;
             const std::string sv  = had ? old : "";
@@ -717,7 +717,7 @@ void prop_adaptive_k3() {
             }
             if (had) ::setenv(names[i], sv.c_str(), 1); else ::unsetenv(names[i]);
         }
-        chk(t.bad == 0, "STATOR_NO_V17_{MTP_ADAPT_K3,HC_UP_V2,GDN_CONV_GATES} re-read live via std::getenv (%zu bad)", t.bad);
+        chk(t.bad == 0, "STATOR_NO_V17_{MTP_ADAPT_K3,HC_UP_V2} re-read live via std::getenv (%zu bad)", t.bad);
     }
 }
 
@@ -2065,7 +2065,7 @@ bool parse_u64(const char* s, uint64_t* out) {
 }
 
 // =================================================================================================================
-// Property P17_c1 (v0.17 GPU): hc_up_mix_v2 / gdn_conv_gates bitwise parity vs the unfused baselines, LOCAL: 0
+// Property P17_c1 (v0.17 GPU): hc_up_mix_v2 bitwise parity vs the unfused baseline, LOCAL: 0
 // =================================================================================================================
 uint16_t edge_bf16() {
     switch (g_rng.below(8)) {
@@ -2186,60 +2186,6 @@ void prop_hc_up_mix_v2_once(uint32_t rows, uint32_t hc, uint32_t rank, uint32_t 
     ++t_x.seen;
 }
 
-void prop_gdn_conv_gates_once(uint32_t rows, uint32_t C, uint32_t hv, bool tape, bool strided, Tally& t) {
-    const uint32_t xs = strided ? C + 8u : C, ys = strided ? C + 16u : C, as = strided ? hv + 4u : hv,
-                   bs = strided ? hv + 6u : hv;
-    const uint32_t moff = 16u, trb = moff + C * 2u + (strided ? 8u : 0u);
-    const Buf mixed = buf_from(edge_bf16_vec(size_t(rows) * xs, 5u)), st_in = buf_from(edge_bf16_vec(size_t(3) * C, 5u));
-    const Buf w     = buf_from(edge_bf16_vec(size_t(C) * 4u, 5u));
-    const Buf a = buf_from(edge_bf16_vec(size_t(rows) * as, 5u)), b = buf_from(edge_bf16_vec(size_t(rows) * bs, 5u));
-    const Buf alog = buf_from(edge_bf16_vec(hv, 5u)), dtb = buf_from(edge_bf16_vec(hv, 5u));
-    struct Out {
-        Buf y, so, tp, beta, g;
-    };
-    auto mk = [&]() {
-        Out o;
-        o.y    = make_buf(uint64_t(rows) * ys * 2u);
-        o.so   = make_buf(uint64_t(3) * C * 2u);
-        o.tp   = make_buf(uint64_t(std::max(rows, 2u) - 1u) * trb);
-        o.beta = make_buf(uint64_t(rows) * hv * 4u);
-        o.g    = make_buf(uint64_t(rows) * hv * 4u);
-        for (Buf* x : {&o.y, &o.so, &o.tp, &o.beta, &o.g}) std::memset(x->h(), kSentinel, size_t(x->bytes()));
-        return o;
-    };
-    Out  ref = mk(), fus = mk();
-    auto cargs = [&](Out& o) {
-        GdnConvArgs c{};
-        c.mixed = mixed.view(); c.state_in = st_in.view(); c.w = w.view(); c.y = o.y.view(); c.state_out = o.so.view();
-        c.tape = o.tp.view(); c.rows = rows; c.channels = C; c.x_stride = strided ? xs : 0u; c.y_stride = strided ? ys : 0u;
-        c.write_tape = tape; c.tape_row_bytes = tape ? trb : 0u; c.tape_mixed_off = tape ? moff : 0u;
-        return c;
-    };
-    auto gargs = [&](Out& o) {
-        GdnGatesArgs g{};
-        g.a = a.view(); g.b = b.view(); g.a_log = alog.view(); g.dt_bias = dtb.view(); g.beta = o.beta.view();
-        g.g = o.g.view(); g.rows = rows; g.hv = hv; g.a_stride = strided ? as : 0u; g.b_stride = strided ? bs : 0u;
-        return g;
-    };
-    if (!run_ok("gdn_conv + gdn_gates (baseline)", [&](CudaStream& cs) {
-            PROP_TRY(K().gdn_conv(cs, cargs(ref)));
-            return K().gdn_gates(cs, gargs(ref));
-        })) {
-        return;
-    }
-    if (!run_ok("gdn_conv_gates", [&](CudaStream& cs) { return gdn_conv_gates(cs, cargs(fus), gargs(fus)); })) {
-        return;
-    }
-    const bool eq = same_bytes(ref.y, fus.y, ref.y.bytes()) && same_bytes(ref.so, fus.so, ref.so.bytes()) &&
-                    same_bytes(ref.tp, fus.tp, ref.tp.bytes()) && same_bytes(ref.beta, fus.beta, ref.beta.bytes()) &&
-                    same_bytes(ref.g, fus.g, ref.g.bytes());
-    if (!eq) {
-        t.fail("rows=%u C=%u hv=%u tape=%d strided=%d: fused != separate (y/state/tape/beta/g)", rows, C, hv, int(tape),
-               int(strided));
-    }
-    ++t.seen;
-}
-
 void prop_p17_c1_gpu() {
     section("Property P17_c1.1 (v0.17 GPU): hc_up_mix_v2 == qw4_hc_lowrank_act + qw4_hc_up_mix_nvfp4 (x_in, inj, a) bitwise");
     {
@@ -2262,26 +2208,11 @@ void prop_p17_c1_gpu() {
         chk(t_inj.bad == 0, "hc_up_mix_v2 inj bitwise == baseline; has_inj=0 never touches inj (%zu bad)", t_inj.bad);
         chk(t_a.bad == 0, "hc_up_mix_v2 BF16 `a` mirror bitwise == qw4_hc_lowrank_act (%zu bad)", t_a.bad);
     }
-    section("Property P17_c1.2 (v0.17 GPU): gdn_conv_gates == gdn_conv + gdn_gates bitwise, rows 1..4");
-    {
-        Tally          t;
-        const uint32_t C_l[3] = {8192, 300, 6144 + 37}, hv_l[3] = {32, 48, 7};
-        for (uint32_t rows = 1; rows <= 4u; ++rows) {
-            for (uint32_t ci = 0; ci < 3u; ++ci) {
-                for (uint32_t v = 0; v < 4u; ++v) {
-                    prop_gdn_conv_gates_once(rows, C_l[ci], hv_l[(ci + v) % 3u], (v & 1u) != 0u, v >= 2u, t);
-                }
-            }
-        }
-        chk(t.bad == 0, "gdn_conv_gates y / conv state / tape / beta / g bitwise == separate launches over %zu cases (%zu bad)", t.seen, t.bad);
-    }
     section("Property P17_c1.4 (v0.17 GPU): localSizeBytes == 0");
     {
-        uint32_t     hl = 99u, gl = 99u;
+        uint32_t     hl = 99u;
         const Status s1 = hc_up_mix_v2_max_local_bytes(&hl);
-        const Status s2 = gdn_conv_gates_max_local_bytes(&gl);
         chk(s1.ok() && hl == 0u, "hc_up_mix_v2 localSizeBytes == 0 (got %u, %s)", hl, s1.message.c_str());
-        chk(s2.ok() && gl == 0u, "gdn_conv_gates localSizeBytes == 0 (got %u, %s)", gl, s2.message.c_str());
     }
 }
 

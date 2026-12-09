@@ -60,7 +60,6 @@ inline constexpr const char* kGdnBf16DisableEnv     = "STATOR_NO_V15_GDN_BF16"; 
 inline constexpr const char* kQsaUnionDisableEnv    = "STATOR_NO_V16_QSA_UNION";     // v0.16.0 QSA multi-row union sparse rollback
 inline constexpr const char* kQsaTailFastDisableEnv = "STATOR_NO_V17_QSA_TAIL_FAST"; // v0.17.0 qw4_qsa_tail_commit last-4 rollback
 inline constexpr const char* kQsaRow512DisableEnv   = "STATOR_NO_V17_QSA_ROW512";    // v0.17.0 512-row QSA prefill block rollback
-inline constexpr const char* kQsaPipeDisableEnv     = "STATOR_NO_V17_QSA_PIPE";      // v0.17.0 sorted union + pipelined BR=2 rollback
 
 // MoE grouped-GEMM tile geometry (qw4_prefill_fp8b128_moe_mma): BM token-pairs x BN outputs per block.
 inline constexpr uint32_t kMoeTileM = 64;
@@ -96,22 +95,14 @@ bool qsa_tail_fast_enabled() noexcept;
 // Re-reads STATOR_NO_V17_QSA_ROW512 on every call (never cached).
 bool qsa_row512_enabled() noexcept;
 
-// v0.17.0 sorted (deterministic, sequential KV) union + precomputed paged KV bases + double-buffered tile indices in
-// the BR=2 union sparse kernel? Re-reads STATOR_NO_V17_QSA_PIPE on every call (never cached). Disabled => the exact
-// v0.16 build_union / sparse_union_br2 kernels.
-bool qsa_pipe_enabled() noexcept;
-
 // Optional scratch for multi-row union sparse QSA prefill (`rows >= 2`, `sel_stride <= 512`, `group == 8`).
 // For R rows: `union_groups` [ceil(R/2), 2 (sel_stride + 1)] I32, `union_mask` same shape U8, `union_count`
-// [ceil(R/2)] U32, and (v0.17, optional) `union_base` same shape as union_groups but U64 (8-byte aligned): the paged
-// KV element offset of (4 g, kvh = 0) per union group, used when page_tokens % 4 == 0. Missing/undersized
-// groups/mask/count fall back cleanly to single-row BR=1; a missing/undersized `union_base` only disables the
-// precomputed addressing (per-key page-table lookups instead, same results).
+// [ceil(R/2)] U32. Missing/undersized
+// groups/mask/count fall back cleanly to single-row BR=1.
 struct QsaUnionScratch {
     BufferView union_groups;
     BufferView union_mask;
     BufferView union_count;
-    BufferView union_base;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -258,35 +249,15 @@ struct MoeGroupLaunch {
 Status launch_prefill_moe_experts(void* stream, const MoeGroupLaunch& m);
 
 // Attention prefill (+ optional v0.16 union-sparse path when union_br != 0).
-// v0.17: union_pipe != 0 selects the sorted union (qw4_qsa_build_union_sorted) + pipelined
-// qw4_qsa_attn_prefill_sparse_union_br2_pipe; union_base (nullable, only valid when page_tokens % 4 == 0) receives
-// the precomputed paged KV base per union group. union_pipe == 0 => byte-identical v0.16 kernels.
 Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint16_t* q, const uint16_t* gate,
                                const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
                                const int32_t* sel, const uint32_t* sel_count, uint16_t* out,
                                uint32_t union_br = 0u, uint32_t union_stride = 0u,
                                int32_t* union_groups = nullptr, uint8_t* union_mask = nullptr,
-                               uint32_t* union_count = nullptr, uint64_t* union_base = nullptr,
-                               uint32_t union_pipe = 0u);
+                               uint32_t* union_count = nullptr);
 
 // Probe localSizeBytes on v0.16 union-sparse QSA kernels (asserts LOCAL: 0 in property tests).
 Status qsa_prefill_v16_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
-
-// Probe localSizeBytes on the v0.17 sorted-union / pipelined BR=2 kernels (asserts LOCAL: 0 in property tests).
-Status qsa_prefill_v17_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
-
-// Minimum cudaOccupancyMaxActiveBlocksPerMultiprocessor (256 threads, static SMEM only) over both
-// qw4_qsa_attn_prefill_sparse_union_br2_pipe instantiations (property tests assert >= 2 blocks / SM).
-Status qsa_prefill_v17_occupancy_for_test(int* min_blocks_per_sm);
-
-// Device-side exactness check of the precomputed union bases: for every block b < n_blks, entry i < union_count[b],
-// o < 4, kvh < hk: union_base[b, i] + (o * hk + kvh) * head_dim == qw4a_kv_addr(page_table, 4 g + o, ...) with
-// g = union_groups[b, i] (positions past `max_pos` are skipped: never read). Counts mismatches into *d_mismatches
-// (device U32, caller-zeroed). Enqueued on `stream` (no synchronisation).
-Status qsa_union_base_check_for_test(void* stream, const int32_t* union_groups, const uint64_t* union_base,
-                                     const uint32_t* union_count, const int32_t* page_table, uint32_t n_blks,
-                                     uint32_t u_stride, uint32_t page_tokens, uint32_t hk, uint32_t head_dim,
-                                     uint32_t max_pos, uint32_t* d_mismatches);
 
 // QSA indexer score TC prefill (qw4_qsa_prefill.cu).
 Status launch_qsa_score_tc(void* stream, const Qw4QsaScoreParams& p, const uint16_t* q, const uint16_t* pool,

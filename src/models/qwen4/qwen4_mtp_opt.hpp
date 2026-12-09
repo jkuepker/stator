@@ -177,27 +177,20 @@ private:
 // v0.17 rollback toggles (std::getenv on EVERY call, never cached; set & != "0" => rollback).
 bool mtp_adapt_k3_enabled() noexcept;   // !STATOR_NO_V17_MTP_ADAPT_K3
 bool hc_up_mix_v2_enabled() noexcept;   // !STATOR_NO_V17_HC_UP_V2
-bool gdn_conv_gates_enabled() noexcept; // !STATOR_NO_V17_GDN_CONV_GATES
 
 // ---------------------------------------------------------------------------------------------------------------
 // v0.17 c = 1 decode fusions (declared here so qwen4_graph.cpp / tests need no new kernels-lane header symbols).
 // ---------------------------------------------------------------------------------------------------------------
 struct HcReadArgs;
 struct HcUpMixNvfp4Args;
-struct GdnConvArgs;
-struct GdnGatesArgs;
 
 // kernels/qw4_norm_hc_exact.cu: qw4_hc_lowrank_act (from act.d / act.inj_raw; writes act.inj when act.has_inj and
 // mirrors act.a when valid) folded into a (column, stream)-parallel qw4_hc_up_mix_nvfp4 (up.a is ignored). BITWISE
 // identical to Qwen4Kernels::hc_lowrank_act(act) + Qwen4Kernels::hc_up_mix_nvfp4(up) for every row count; the graph
 // uses it for rows <= kHcUpMixRowsPerBlock. act.{rows, rank, hc_count} must equal up.{rows, rank, hc_count}.
 Status hc_up_mix_v2(CudaStream& s, const HcReadArgs& act, const HcUpMixNvfp4Args& up);
-// kernels/qw4_gdn_exact.cu: qw4_gdn_conv + qw4_gdn_gates in ONE launch (rows <= QW4_MAX_ROWS, non-tiled conv path),
-// BITWISE identical to Qwen4Kernels::gdn_conv(c) followed by Qwen4Kernels::gdn_gates(g).
-Status gdn_conv_gates(CudaStream& s, const GdnConvArgs& c, const GdnGatesArgs& g);
 // Test-only LOCAL: 0 evidence: max cudaFuncAttributes::localSizeBytes over the v0.17 kernels of each TU.
 Status hc_up_mix_v2_max_local_bytes(uint32_t* out);
-Status gdn_conv_gates_max_local_bytes(uint32_t* out);
 
 // Result of parsing STATOR_QWEN4_MTP_K.
 struct MtpEnvK {

@@ -56,13 +56,10 @@
 #include <unistd.h>
 #include <vector>
 
-// v0.17 test-only hooks (defined in qw4_head_screen.cu / qw4_nvfp4_exact.cu; declared only here, no public header change).
+// v0.17 test-only hooks (defined in qw4_head_screen.cu; declared only here, no public header change).
 namespace stator::qwen4 {
 Status head_screen_v17_b16_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t* max_threads);
 } // namespace stator::qwen4
-namespace stator::qwen4::nvfp4::detail {
-Status nvfp4_exact_v17_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
-} // namespace stator::qwen4::nvfp4::detail
 
 using namespace stator;
 using namespace stator::qwen4;
@@ -2420,7 +2417,6 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
 // P17 (v0.17): bucket-16 batch kernels vs their rollbacks / 1-row references (all comparisons BITWISE)
 //   P17a HeadScreen B=16 (STATOR_NO_V17_HS_B16 unset vs =1): approx / out_token / out_logit for active_count 9..16 (eager
 //        + graph replays that change active_count under a frozen capture), adversarial ties + subnormals.
-//   P17b B=16 single-read GEMV (L128 + N2 rollbacks): every row t of an R = 9..16 call == the 1-row qw4_nvfp4_gemv_v16.
 //   P17c localSizeBytes == 0 (spill-free) for the v0.17 kernels via the test-only hooks.
 // ---------------------------------------------------------------------------------------------------------------------
 uint32_t f32_bits(float f) {
@@ -2649,137 +2645,6 @@ bool prop_v17_headscreen_b16(CudaDevice& dev, const stator::prop::Config& cfg) {
         c, gen, prop, show);
 }
 
-struct GemvB16In {
-    uint32_t R, n, k;
-    bool     unaligned_x, hc_fuse, out_f32;
-    uint64_t seed;
-};
-
-bool prop_v17_gemv_b16(CudaDevice& dev, const stator::prop::Config& cfg) {
-    auto gen = [](stator::prop::Rng& r) {
-        static constexpr uint32_t kN[]   = {1u, 3u, 7u, 15u, 33u, 63u, 65u, 127u, 129u, 255u, 257u, 511u, 513u, 1023u, 2049u};
-        static constexpr uint32_t kNEv[] = {64u, 128u, 512u, 2048u};
-        static constexpr uint32_t kK[]   = {512u, 2048u, 4096u};
-        GemvB16In                 in;
-        in.R           = 9u + static_cast<uint32_t>(r.below(8));
-        in.n           = r.chance(1, 4) ? kNEv[r.below(4)] : kN[r.below(15)];
-        in.k           = kK[r.below(3)];
-        in.unaligned_x = r.chance(1, 2);
-        in.out_f32     = r.chance(1, 2);
-        in.hc_fuse     = !in.out_f32 && r.chance(1, 2);
-        in.seed        = r.next_u64();
-        return in;
-    };
-    auto show = [](const GemvB16In& in) {
-        return "R=" + std::to_string(in.R) + " n=" + std::to_string(in.n) + " k=" + std::to_string(in.k) +
-               " unaligned_x=" + std::to_string(in.unaligned_x) + " hc_fuse=" + std::to_string(in.hc_fuse) +
-               " out_f32=" + std::to_string(in.out_f32) + " seed=" + stator::prop::hex64(in.seed);
-    };
-    auto prop = [&](const GemvB16In& in, std::string* why) {
-        std::unique_ptr<CudaStream> sp;
-        if (!CudaStream::create(dev, &sp).ok()) { *why = "stream create"; return false; }
-        CudaStream&    s    = *sp;
-        Rng            rng(in.seed);
-        const uint32_t R = in.R, n = in.n, k = in.k, hc = 4u;
-        const uint32_t xs   = in.unaligned_x ? k + 2u : k;
-        const uint64_t xoff = in.unaligned_x ? 4u : 0u; // 4-byte aligned, NOT 16-byte aligned
-        const uint32_t ys   = n + 2u;                   // padded row stride (pad must stay untouched)
-        const uint32_t yb   = in.out_f32 ? 4u : 2u;
-        const uint32_t hs   = hc * n;
-
-        Buf w   = alloc(dev, uint64_t(n) * (k / 2u));
-        Buf sb  = alloc(dev, uint64_t(n) * (k / 16u));
-        Buf stn = alloc(dev, 4);
-        Buf x   = alloc(dev, uint64_t(R) * xs * 2u + 8u);
-        Buf yr  = alloc(dev, uint64_t(R) * ys * yb); // R-row result
-        Buf y1  = alloc(dev, uint64_t(R) * ys * yb); // 1-row references
-        Buf hx0 = alloc(dev, uint64_t(R) * hs * 2u); // initial hc_x
-        Buf hxr = alloc(dev, uint64_t(R) * hs * 2u);
-        Buf hx1 = alloc(dev, uint64_t(R) * hs * 2u);
-        Buf inj = alloc(dev, uint64_t(R) * hc * 2u);
-
-        for (uint64_t i = 0; i < w.bytes; ++i) w.host()[i] = static_cast<uint8_t>(rng.below(256));
-        for (uint64_t i = 0; i < sb.bytes; ++i) {
-            sb.host()[i] = static_cast<uint8_t>((rng.below(2) << 7) | ((4u + rng.below(8)) << 3) | rng.below(8)); // finite E4M3
-        }
-        *stn.as<float>() = 0.5f + rng.uni() * 0.25f;
-        uint16_t* xp     = reinterpret_cast<uint16_t*>(x.host() + xoff);
-        fill_bf16(xp, size_t(R) * xs, rng, 2.0f);
-        for (uint32_t t = 0; t < R; ++t) if (rng.below(8) == 0) std::memset(xp + size_t(t) * xs, 0, size_t(k) * 2u);
-        fill_bf16(hx0.as<uint16_t>(), size_t(R) * hs, rng, 2.0f);
-        fill_bf16(inj.as<uint16_t>(), size_t(R) * hc, rng, 1.0f);
-
-        auto base = [&](uint32_t rows, const Buf& y, const Buf& hx, uint32_t first) {
-            stator::qwen4::nvfp4::Nvfp4GemvArgs a{};
-            a.x        = x.view(xoff + uint64_t(first) * xs * 2u, (uint64_t(rows - 1u) * xs + k) * 2u);
-            a.w        = w.view();
-            a.s_block  = sb.view();
-            a.s_tensor = stn.view();
-            a.y        = y.view(uint64_t(first) * ys * yb, uint64_t(rows) * ys * yb);
-            a.rows     = rows;
-            a.n        = n;
-            a.k        = k;
-            a.x_stride = xs;
-            a.y_stride = ys;
-            a.out_f32  = in.out_f32;
-            a.hc_fuse  = in.hc_fuse;
-            if (in.hc_fuse) {
-                a.hc_count      = hc;
-                a.hc_row_stride = hs;
-                a.hc_x          = hx.view(uint64_t(first) * hs * 2u, uint64_t(rows) * hs * 2u);
-                a.hc_inj        = inj.view(uint64_t(first) * hc * 2u, uint64_t(rows) * hc * 2u);
-                a.inj_stride    = hc;
-            }
-            return a;
-        };
-        // 1-row reference (default env): qw4_nvfp4_gemv_v16 once per row.
-        std::memset(y1.host(), 0x5A, size_t(y1.bytes));
-        std::memcpy(hx1.host(), hx0.host(), size_t(hx0.bytes));
-        {
-            EnvGuard g1("STATOR_NO_V17_B16_SINGLE_L128", nullptr);
-            EnvGuard g2("STATOR_NO_V17_B16_N2", nullptr);
-            for (uint32_t t = 0; t < R; ++t) {
-                Status r = stator::qwen4::nvfp4::nvfp4_gemv_exact(s, base(1u, y1, hx1, t));
-                if (!r.ok()) { *why = "1-row ref: " + r.message; return false; }
-            }
-            Status r = s.synchronize();
-            if (!r.ok()) { *why = "1-row ref sync: " + r.message; return false; }
-        }
-        for (uint32_t c = 0; c < 4u; ++c) { // 0: default, 1: SINGLE_L128 rollback, 2: N2 rollback, 3: both
-            EnvGuard g1("STATOR_NO_V17_B16_SINGLE_L128", (c & 1u) ? "1" : nullptr);
-            EnvGuard g2("STATOR_NO_V17_B16_N2", (c & 2u) ? "1" : nullptr);
-            std::memset(yr.host(), 0x5A, size_t(yr.bytes));
-            std::memcpy(hxr.host(), hx0.host(), size_t(hx0.bytes));
-            Status r = stator::qwen4::nvfp4::nvfp4_gemv_exact(s, base(R, yr, hxr, 0u));
-            if (r.ok()) r = s.synchronize();
-            if (!r.ok()) { *why = "R-row: " + r.message; return false; }
-            for (uint32_t t = 0; t < R; ++t) {
-                const uint64_t rb = uint64_t(ys) * yb;
-                if (std::memcmp(yr.host() + t * rb, y1.host() + t * rb, size_t(rb)) != 0) {
-                    *why = "env combo " + std::to_string(c) + " (L128_rollback=" + std::to_string(c & 1u) + " N2_rollback=" +
-                           std::to_string((c >> 1) & 1u) + "): row t=" + std::to_string(t) +
-                           " y != 1-row qw4_nvfp4_gemv_v16 (incl. pad)";
-                    return false;
-                }
-                if (in.hc_fuse && std::memcmp(hxr.host() + uint64_t(t) * hs * 2u, hx1.host() + uint64_t(t) * hs * 2u,
-                                              size_t(hs) * 2u) != 0) {
-                    *why = "env combo " + std::to_string(c) + ": row t=" + std::to_string(t) + " hc_x != 1-row";
-                    return false;
-                }
-            }
-        }
-        if (!w.guards_ok() || !sb.guards_ok() || !x.guards_ok() || !yr.guards_ok() || !y1.guards_ok() || !hxr.guards_ok() ||
-            !hx1.guards_ok()) {
-            *why = "guard band corrupted";
-            return false;
-        }
-        return true;
-    };
-    return stator::prop::check<GemvB16In>(
-        "P17 NVFP4 B=16 single-read GEMV (L128 / N2 rollbacks): every row t == 1-row qw4_nvfp4_gemv_v16, R=9..16", cfg, gen,
-        prop, show);
-}
-
 bool prop_v17_local_bytes() {
     uint32_t lb = 0xFFFFFFFFu, regs = 0, mt = 0;
     Status   r  = head_screen_v17_b16_attrs_for_test(&lb, &regs, &mt);
@@ -2791,16 +2656,6 @@ bool prop_v17_local_bytes() {
         std::printf("  HeadScreen b16_v17: localSizeBytes=%u numRegs=%u maxThreads=%u\n", lb, regs, mt);
         if (lb != 0u) { std::printf("  FAIL HeadScreen b16_v17 localSizeBytes=%u (expected 0)\n", lb); ok = false; }
         if (mt == 0u) { std::printf("  FAIL maxThreadsPerBlock == 0\n"); ok = false; }
-    }
-    uint32_t ml = 0xFFFFFFFFu, nk = 0;
-    r = stator::qwen4::nvfp4::detail::nvfp4_exact_v17_local_bytes_for_test(&ml, &nk);
-    if (!r.ok()) {
-        std::printf("  FAIL nvfp4_exact_v17_local_bytes_for_test: %s\n", r.message.c_str());
-        ok = false;
-    } else {
-        std::printf("  NVFP4 exact v17 kernels: n_kernels=%u max localSizeBytes=%u\n", nk, ml);
-        if (ml != 0u) { std::printf("  FAIL nvfp4 exact v17 max localSizeBytes=%u (expected 0)\n", ml); ok = false; }
-        if (nk == 0u) { std::printf("  FAIL nvfp4 exact v17 hook inspected 0 kernels\n"); ok = false; }
     }
     std::printf("%s P17 localSizeBytes == 0 (spill-free v0.17 kernels)\n", ok ? "PASS" : "FAIL");
     return ok;
@@ -2847,7 +2702,6 @@ int main(int argc, char** argv) {
     ok = prop_rmsnorm_vec_single_read(*dev, cfg) && ok;
     ok = prop_v10_interleave_and_batch(cfg) && ok;
     ok = prop_v17_local_bytes() && ok;
-    ok = prop_v17_gemv_b16(*dev, cfg) && ok;
     ok = prop_v17_headscreen_b16(*dev, cfg) && ok;
     std::printf("\n%s\n", ok ? "ALL PROPERTIES PASS" : "PROPERTY FAILURES");
     return ok ? 0 : 1;

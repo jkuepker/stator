@@ -101,7 +101,6 @@ bool v17_env_flag_set(const char* name) noexcept {
 
 bool mtp_adapt_k3_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V17_MTP_ADAPT_K3"); }
 bool hc_up_mix_v2_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V17_HC_UP_V2"); }
-bool gdn_conv_gates_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V17_GDN_CONV_GATES"); }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Environment parsing (pure) + reader

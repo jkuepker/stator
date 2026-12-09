@@ -3005,8 +3005,7 @@ void prop_v16_qsa_union() {
         const Buf      ug = make_buf(uint64_t(max_entries) * 4u);
         const Buf      um = make_buf(uint64_t(max_entries));
         const Buf      uc = make_buf(uint64_t(max_blk) * 4u);
-        const Buf      ub = make_buf(uint64_t(max_entries) * 8u);
-        const pf::QsaUnionScratch usc{ug.view(), um.view(), uc.view(), ub.view()};
+        const pf::QsaUnionScratch usc{ug.view(), um.view(), uc.view()};
 
         Buf out_br1 = make_buf(ob), out_br2 = make_buf(ob);
 
@@ -3059,7 +3058,7 @@ void prop_v16_qsa_union() {
 }
 
 // =================================================================================================================
-// P17_qsa: v0.17 QSA (ROW512 block invariance, PIPE parity/determinism/exact bases, TAIL_FAST) + LOCAL: 0
+// P17_qsa: v0.17 QSA (ROW512 block invariance, TAIL_FAST)
 // =================================================================================================================
 struct EnvGuard {
     const char* name;
@@ -3078,47 +3077,34 @@ struct EnvGuard {
 struct QsaScratch {
     uint32_t            n_blks;
     uint32_t            u_stride;
-    Buf                 ug, um, uc, ub;
+    Buf                 ug, um, uc;
     pf::QsaUnionScratch view;
     QsaScratch(uint32_t rows, uint32_t bg)
         : n_blks((rows + 1u) / 2u), u_stride(2u * (bg + 1u)),
           ug(make_buf(uint64_t(n_blks) * u_stride * 4u)), um(make_buf(uint64_t(n_blks) * u_stride)),
-          uc(make_buf(uint64_t(n_blks) * 4u)), ub(make_buf(uint64_t(n_blks) * u_stride * 8u)),
-          view{ug.view(), um.view(), uc.view(), ub.view()} {}
-    bool guards() const { return guards_ok(ug) && guards_ok(um) && guards_ok(uc) && guards_ok(ub); }
+          uc(make_buf(uint64_t(n_blks) * 4u)),
+          view{ug.view(), um.view(), uc.view()} {}
+    bool guards() const { return guards_ok(ug) && guards_ok(um) && guards_ok(uc); }
 };
 
 void prop_v17_qsa() {
-    section("P17_qsa v0.17 QSA: ROW512 invariance, PIPE parity/determinism/exact bases, TAIL_FAST, LOCAL: 0");
-    EnvGuard g_row(pf::kQsaRow512DisableEnv), g_pipe(pf::kQsaPipeDisableEnv), g_tail(pf::kQsaTailFastDisableEnv),
-        g_un(pf::kQsaUnionDisableEnv);
+    section("P17_qsa v0.17 QSA: ROW512 invariance, TAIL_FAST");
+    EnvGuard g_row(pf::kQsaRow512DisableEnv), g_tail(pf::kQsaTailFastDisableEnv), g_un(pf::kQsaUnionDisableEnv);
     unsetenv(pf::kQsaRow512DisableEnv);
-    unsetenv(pf::kQsaPipeDisableEnv);
     unsetenv(pf::kQsaTailFastDisableEnv);
     unsetenv(pf::kQsaUnionDisableEnv);
 
-    // 5. LOCAL: 0 + occupancy + live flag re-read.
+    // 5. Live flag re-read.
     {
-        uint32_t     mx = 999u, nk = 0u;
-        const Status lst = pf::detail::qsa_prefill_v17_local_bytes_for_test(&mx, &nk);
-        check(lst.ok() && nk == 3u && mx == 0u,
-              "P17_qsa qw4_qsa_build_union_sorted / qw4_qsa_attn_prefill_sparse_union_br2_pipe (%u kernels): max "
-              "localSizeBytes = %u (LOCAL: 0) (%s)",
-              nk, mx, lst.message.c_str());
-        int          mb  = 0;
-        const Status ost = pf::detail::qsa_prefill_v17_occupancy_for_test(&mb);
-        check(ost.ok() && mb >= 2, "P17_qsa pipe kernel occupancy %d blocks/SM >= 2 (%s)", mb, ost.message.c_str());
-
-        bool ok = pf::qsa_row512_enabled() && pf::qsa_pipe_enabled() && pf::qsa_tail_fast_enabled();
-        const char* names[3] = {pf::kQsaRow512DisableEnv, pf::kQsaPipeDisableEnv, pf::kQsaTailFastDisableEnv};
+        bool ok = pf::qsa_row512_enabled() && pf::qsa_tail_fast_enabled();
+        const char* names[2] = {pf::kQsaRow512DisableEnv, pf::kQsaTailFastDisableEnv};
         for (const char* n : names) {
             setenv(n, "1", 1);
-            const int off = int(!pf::qsa_row512_enabled()) + int(!pf::qsa_pipe_enabled()) +
-                            int(!pf::qsa_tail_fast_enabled());
+            const int off = int(!pf::qsa_row512_enabled()) + int(!pf::qsa_tail_fast_enabled());
             unsetenv(n);
-            ok = ok && off == 1 && pf::qsa_row512_enabled() && pf::qsa_pipe_enabled() && pf::qsa_tail_fast_enabled();
+            ok = ok && off == 1 && pf::qsa_row512_enabled() && pf::qsa_tail_fast_enabled();
         }
-        check(ok, "P17_qsa STATOR_NO_V17_QSA_{ROW512,PIPE,TAIL_FAST} live re-read (each flag toggles independently)");
+        check(ok, "P17_qsa STATOR_NO_V17_QSA_{ROW512,TAIL_FAST} live re-read (each flag toggles independently)");
     }
 
     static constexpr uint32_t kPts[]     = {16u, 32u, 64u, 256u};
@@ -3227,7 +3213,7 @@ void prop_v17_qsa() {
               "P17_qsa ref[%u] rows=%u pos0=%u bg=%u pt=%u %s: launch ok (%s %s)", ci, rows, pos0, bg, pt,
               empty ? "EMPTY" : "", e1.message.c_str(), e2.message.c_str());
         if (s1.ok() && s2.ok() && t1 && t2) {
-            tol_qsa_tc(fmt("P17_qsa ref[%u] pipe vs br1", ci), o_un.as<uint16_t>(), o_ref.as<uint16_t>(),
+            tol_qsa_tc(fmt("P17_qsa ref[%u] union vs br1", ci), o_un.as<uint16_t>(), o_ref.as<uint16_t>(),
                        size_t(ob / 2u));
         }
         if (empty && s1.ok()) {
@@ -3244,50 +3230,7 @@ void prop_v17_qsa() {
         }
     }
 
-    // 3. Sorted-union determinism + exact precomputed addresses across page_tokens {16, 64, 256}.
-    for (const uint32_t pt : {16u, 64u, 256u}) {
-        for (uint32_t rep = 0u; rep < 3u; ++rep) {
-            const uint32_t hd = 256u, hk = 2u, H = 16u;
-            const uint32_t rows = g_rng.range(pf::kTcMinRows, 200u);
-            const uint32_t pos0 = (rep == 1u) ? (g_rng.below(4000u) | 1u) : g_rng.below(4000u);
-            const uint32_t bg   = kBudgets[g_rng.below(4u)];
-            const Attn     f    = make_sparse_tc_attn(hd, H, hk, pt, pos0, rows, bg, true);
-            const uint64_t ob   = uint64_t(rows) * H * hd * 2u;
-            QsaScratch     scr(rows, bg);
-            Buf            oa = make_buf(ob), obb = make_buf(ob), cnt = make_buf(4u);
-            Status         ea, eb;
-            bool           ta = false, tb = false;
-            const Status   sa = run_frame([&](CudaStream& s) {
-                ta = pf::prefill_qsa_attn(s, attn_args(f, oa, 0u, rows), &ea, &scr.view);
-                return ea;
-            });
-            std::vector<uint8_t> ug_snap(uint64_t(scr.n_blks) * scr.u_stride * 4u), uc_snap(uint64_t(scr.n_blks) * 4u);
-            std::memcpy(ug_snap.data(), scr.ug.as<uint8_t>(), ug_snap.size());
-            std::memcpy(uc_snap.data(), scr.uc.as<uint8_t>(), uc_snap.size());
-            // Device-side exactness of union_base vs qw4a_kv_addr on the first run's scratch.
-            const Status sc = run_frame([&](CudaStream& s) {
-                return pf::detail::qsa_union_base_check_for_test(
-                    s.raw_stream(), scr.ug.view().dev_ptr<const int32_t>(), scr.ub.view().dev_ptr<const uint64_t>(),
-                    scr.uc.view().dev_ptr<const uint32_t>(), f.ptab.view().dev_ptr<const int32_t>(), scr.n_blks,
-                    scr.u_stride, pt, hk, hd, pos0 + rows - 1u, cnt.view().dev_ptr<uint32_t>());
-            });
-            const uint32_t mism = cnt.as<uint32_t>()[0];
-            const Status   sb   = run_frame([&](CudaStream& s) {
-                tb = pf::prefill_qsa_attn(s, attn_args(f, obb, 0u, rows), &eb, &scr.view);
-                return eb;
-            });
-            const bool det = sa.ok() && sb.ok() && ta && tb && same(oa, obb, ob) &&
-                             std::memcmp(ug_snap.data(), scr.ug.as<uint8_t>(), ug_snap.size()) == 0 &&
-                             std::memcmp(uc_snap.data(), scr.uc.as<uint8_t>(), uc_snap.size()) == 0;
-            check(det && guards_ok(oa) && guards_ok(obb) && scr.guards(),
-                  "P17_qsa det pt=%u rep=%u rows=%u pos0=%u bg=%u: 2 runs bitwise (out, union_groups, union_count)", pt,
-                  rep, rows, pos0, bg);
-            check(sc.ok() && mism == 0u, "P17_qsa union_base == qw4a_kv_addr pt=%u rep=%u (mismatches=%u) (%s)", pt,
-                  rep, mism, sc.message.c_str());
-        }
-    }
-
-    // 4. tail_commit bitwise parity TAIL_FAST=1 (full loop) vs ON, pos0 in [0, 8), accepted incl. 4096.
+    // 3. tail_commit bitwise parity TAIL_FAST=1 (full loop) vs ON, pos0 in [0, 8), accepted incl. 4096.
     {
         static constexpr uint32_t   kAcc[] = {1u, 2u, 3u, 4u, 5u, 63u, 4096u};
         const std::vector<uint16_t> kv     = rand_bf16(size_t(4096u) * 128u, -2.0f, 2.0f);

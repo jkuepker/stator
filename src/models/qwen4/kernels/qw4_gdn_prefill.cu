@@ -123,7 +123,7 @@ __device__ __forceinline__ void qw4gp_stage_bf16_tile64(uint16_t (*dst)[72u], co
 // Lower-triangular solve T = (I - Lo)^{-1} (Lo strictly lower, FP32). `tg_T` must hold the identity on entry and
 // `Lo` must be fully written; both are block-shared. Called by all 256 threads (contains __syncthreads()).
 // ---------------------------------------------------------------------------------------------------------------
-// Baseline (STATOR_NO_V17_GDN_TRI=1): single-warp rows 1..31, then 32 block-wide serial rows (bitwise v0.16.0).
+// Single-warp rows 1..31, then 32 block-wide serial rows (bitwise v0.16.0).
 __device__ __forceinline__ void qw4gp_tri_solve_serial(const float (*Lo)[QW4_GDN_CHUNK], float (*tg_T)[68u],
                                                        uint32_t tid) {
     const uint32_t warp = tid >> 5;
@@ -150,80 +150,6 @@ __device__ __forceinline__ void qw4gp_tri_solve_serial(const float (*Lo)[QW4_GDN
                 nv = fmaf(Lo[i][m], tg_T[m][tid], nv);
             }
             tg_T[i][tid] = nv;
-        }
-        __syncthreads();
-    }
-}
-
-// v0.17.0 GDN_TRI: (a) 4 warps invert the 4 diagonal 16 x 16 blocks in parallel (lane < 16 owns one column; columns
-// are independent so no intra-warp sync), (b) blocked FP32 off-diagonal forward substitution by sub-diagonal d=1..3:
-//   R_IJ = sum_{K=J}^{I-1} Lo_IK T_KJ   (element-parallel, written in place into the zero T_IJ block)
-//   T_IJ = T_II R_IJ                    (element-parallel; read -> __syncthreads -> write)
-// 10 __syncthreads instead of 33 + a 31-step serial warp phase. All accumulation is FP32 fmaf.
-__device__ __forceinline__ void qw4gp_tri_solve_blocked(const float (*Lo)[QW4_GDN_CHUNK], float (*tg_T)[68u],
-                                                        uint32_t tid) {
-    const uint32_t warp = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    if (warp < 4u && lane < 16u) {
-        const uint32_t b0 = warp * 16u;
-        const uint32_t jc = b0 + lane;
-        for (uint32_t i = lane + 1u; i < 16u; ++i) {
-            const uint32_t ir = b0 + i;
-            float          nv = Lo[ir][jc];
-#pragma unroll 4
-            for (uint32_t m = jc + 1u; m < ir; ++m) {
-                nv = fmaf(Lo[ir][m], tg_T[m][jc], nv);
-            }
-            tg_T[ir][jc] = nv;
-        }
-    }
-    __syncthreads();
-
-    const uint32_t r  = (tid >> 4) & 15u;
-    const uint32_t cc = tid & 15u;
-    for (uint32_t d = 1u; d < 4u; ++d) {
-        const uint32_t nblk = 4u - d;
-        // (1) R_IJ into the (zero) T_IJ block. Reads only T blocks on sub-diagonals < d.
-#pragma unroll
-        for (uint32_t k = 0u; k < 3u; ++k) {
-            if (k < nblk) {
-                const uint32_t J   = k;
-                const uint32_t I   = k + d;
-                const uint32_t row = I * 16u + r;
-                const uint32_t col = J * 16u + cc;
-                float          acc = 0.0f;
-                for (uint32_t kb = J; kb < I; ++kb) {
-#pragma unroll 4
-                    for (uint32_t m = 0u; m < 16u; ++m) {
-                        acc = fmaf(Lo[row][kb * 16u + m], tg_T[kb * 16u + m][col], acc);
-                    }
-                }
-                tg_T[row][col] = acc;
-            }
-        }
-        __syncthreads();
-        // (2) T_IJ = T_II R_IJ (unit diagonal): v = R[r][c] + sum_{m<r} T_II[r][m] R[m][c].
-        float v[3];
-#pragma unroll
-        for (uint32_t k = 0u; k < 3u; ++k) {
-            v[k] = 0.0f;
-            if (k < nblk) {
-                const uint32_t I   = k + d;
-                const uint32_t b0  = I * 16u;
-                const uint32_t col = k * 16u + cc;
-                float          acc = tg_T[b0 + r][col];
-                for (uint32_t m = 0u; m < r; ++m) {
-                    acc = fmaf(tg_T[b0 + r][b0 + m], tg_T[b0 + m][col], acc);
-                }
-                v[k] = acc;
-            }
-        }
-        __syncthreads();
-#pragma unroll
-        for (uint32_t k = 0u; k < 3u; ++k) {
-            if (k < nblk) {
-                tg_T[(k + d) * 16u + r][k * 16u + cc] = v[k];
-            }
         }
         __syncthreads();
     }
@@ -958,9 +884,8 @@ __global__ void qw4_gdn_chunk_scan_tc(const float* work, const float* state_in, 
 //     BF16 (the exact qw4gp_f2bf2 RNE rounding scan applied on load -> out / state bitwise identical) in the LOWER
 //     half of their FP32 work slabs (byte offsets unchanged, work size unchanged); scan stages them with cp.async
 //     (double-buffered W k-tiles; Aqk overlapped with the qhat GEMM; next chunk's W tile 0 with the khat S-update).
-//   * kTri (GDN_TRI, rollback STATOR_NO_V17_GDN_TRI=1): qw4gp_tri_solve_blocked instead of qw4gp_tri_solve_serial.
 // ===============================================================================================================
-template <bool kBf16Wa, bool kTri>
+template <bool kBf16Wa>
 __launch_bounds__(256)
 __global__ void qw4_gdn_chunk_prep_bf16_tc(const uint16_t* qkv, const float* beta, const float* g, float* work,
                                            Qw4GdnChunkParams p) {
@@ -1192,11 +1117,7 @@ __global__ void qw4_gdn_chunk_prep_bf16_tc(const uint16_t* qkv, const float* bet
     __syncthreads();
 
     // 4. FP32 lower-triangular solve: T = (I - L)^{-1}.
-    if constexpr (kTri) {
-        qw4gp_tri_solve_blocked(smem.L_old, tg_L, tid);
-    } else {
-        qw4gp_tri_solve_serial(smem.L_old, tg_L, tid);
-    }
+    qw4gp_tri_solve_serial(smem.L_old, tg_L, tid);
 
     // 5. m16n8k16 BF16 Tensor Core U = T * (beta V) and W = T * (beta e^gamma khat) across 2 x 64-col slices.
     const bool     qkv_v_aligned8 = qkv_aligned8 && ((vofs & 3u) == 0u);
@@ -1312,33 +1233,6 @@ __global__ void qw4_gdn_chunk_prep_bf16_tc(const uint16_t* qkv, const float* bet
             }
         }
         __syncthreads();
-    }
-}
-
-// v0.17.0 GDN_TRI test probe: one 64 x 64 strictly-lower Lo per block -> T = (I - Lo)^{-1} via the SAME device solve
-// functions chunk_prep uses (kTri selects blocked vs serial). Grid (n_mats) x 256.
-template <bool kTri>
-__launch_bounds__(256)
-__global__ void qw4_gdn_tri_probe(const float* lo, float* t_out) {
-    __shared__ __align__(16) float tg_L[QW4_GDN_CHUNK][68u];
-    __shared__ __align__(16) float tg_lo[QW4_GDN_CHUNK][QW4_GDN_CHUNK];
-    const uint32_t tid = threadIdx.x;
-    const uint64_t mb  = uint64_t(blockIdx.x) * QW4_GDN_CHUNK * QW4_GDN_CHUNK;
-    for (uint32_t e = tid; e < QW4_GDN_CHUNK * QW4_GDN_CHUNK; e += 256u) {
-        const uint32_t r = e >> 6;
-        const uint32_t c = e & 63u;
-        tg_lo[r][c]      = (c < r) ? lo[mb + e] : 0.0f;
-        tg_L[r][c]       = (c == r) ? 1.0f : 0.0f;
-    }
-    __syncthreads();
-    if constexpr (kTri) {
-        qw4gp_tri_solve_blocked(tg_lo, tg_L, tid);
-    } else {
-        qw4gp_tri_solve_serial(tg_lo, tg_L, tid);
-    }
-    __syncthreads();
-    for (uint32_t e = tid; e < QW4_GDN_CHUNK * QW4_GDN_CHUNK; e += 256u) {
-        t_out[mb + e] = tg_L[e >> 6][e & 63u];
     }
 }
 
@@ -1724,20 +1618,13 @@ namespace stator::qwen4::prefill::detail {
 static bool gdn_v17_bf16wa_enabled() noexcept {
     return !env_value_disables(std::getenv("STATOR_NO_V17_GDN_BF16WA"));
 }
-static bool gdn_v17_tri_enabled() noexcept {
-    return !env_value_disables(std::getenv("STATOR_NO_V17_GDN_TRI"));
-}
 
 template <bool kWa>
 static Status launch_gdn_bf16_pair(cudaStream_t cs, const Qw4GdnChunkParams& p, const uint16_t* qkv, const float* beta,
                                    const float* g, float* work, const float* state_in, float* state_out,
-                                   uint16_t* out, bool tri) {
+                                   uint16_t* out) {
     namespace q4 = ::stator::qwen4::detail;
-    if (tri) {
-        q4::qw4_gdn_chunk_prep_bf16_tc<kWa, true><<<dim3(p.n_chunks, p.hv), dim3(256), 0, cs>>>(qkv, beta, g, work, p);
-    } else {
-        q4::qw4_gdn_chunk_prep_bf16_tc<kWa, false><<<dim3(p.n_chunks, p.hv), dim3(256), 0, cs>>>(qkv, beta, g, work, p);
-    }
+    q4::qw4_gdn_chunk_prep_bf16_tc<kWa><<<dim3(p.n_chunks, p.hv), dim3(256), 0, cs>>>(qkv, beta, g, work, p);
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         return Status::Err(ErrorCode::CudaError, std::string("qw4_gdn_chunk_prep_bf16_tc: ") + cudaGetErrorString(e));
@@ -1755,10 +1642,9 @@ Status launch_gdn_chunk_tc(void* stream, const Qw4GdnChunkParams& p, const uint1
     namespace q4    = ::stator::qwen4::detail;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     if (gdn_bf16_tc_enabled()) {
-        const bool tri = gdn_v17_tri_enabled();
         return gdn_v17_bf16wa_enabled()
-                   ? launch_gdn_bf16_pair<true>(cs, p, qkv, beta, g, work, state_in, state_out, out, tri)
-                   : launch_gdn_bf16_pair<false>(cs, p, qkv, beta, g, work, state_in, state_out, out, tri);
+                   ? launch_gdn_bf16_pair<true>(cs, p, qkv, beta, g, work, state_in, state_out, out)
+                   : launch_gdn_bf16_pair<false>(cs, p, qkv, beta, g, work, state_in, state_out, out);
     }
     q4::qw4_gdn_chunk_prep_tc<<<dim3(p.n_chunks, p.hv), dim3(256), 0, cs>>>(qkv, beta, g, work, p);
     cudaError_t e = cudaGetLastError();
@@ -1788,34 +1674,13 @@ Status gdn_v15_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels) {
         ++n;
         return Status::Ok();
     };
-    Status st = probe(q4::qw4_gdn_chunk_prep_bf16_tc<false, false>, "prep<0,0>");
-    if (st.ok()) st = probe(q4::qw4_gdn_chunk_prep_bf16_tc<false, true>, "prep<0,1>");
-    if (st.ok()) st = probe(q4::qw4_gdn_chunk_prep_bf16_tc<true, false>, "prep<1,0>");
-    if (st.ok()) st = probe(q4::qw4_gdn_chunk_prep_bf16_tc<true, true>, "prep<1,1>");
+    Status st = probe(q4::qw4_gdn_chunk_prep_bf16_tc<false>, "prep<0>");
+    if (st.ok()) st = probe(q4::qw4_gdn_chunk_prep_bf16_tc<true>, "prep<1>");
     if (st.ok()) st = probe(q4::qw4_gdn_chunk_scan_bf16_tc<false>, "scan<0>");
     if (st.ok()) st = probe(q4::qw4_gdn_chunk_scan_bf16_tc<true>, "scan<1>");
-    if (st.ok()) st = probe(q4::qw4_gdn_tri_probe<false>, "tri_probe<0>");
-    if (st.ok()) st = probe(q4::qw4_gdn_tri_probe<true>, "tri_probe<1>");
     if (max_local != nullptr) *max_local = mx;
     if (n_kernels != nullptr) *n_kernels = n;
     return st;
-}
-
-// v0.17.0 GDN_TRI test hook (declared locally by the property test): `lo` = n_mats 64 x 64 FP32 matrices (strict lower
-// triangle used), `t_out` = n_mats x 64 x 64 FP32 T = (I - Lo)^-1 via the blocked (blocked=true) or serial solve.
-Status gdn_v17_tri_probe_for_test(void* stream, const float* lo, float* t_out, uint32_t n_mats, bool blocked) {
-    namespace q4    = ::stator::qwen4::detail;
-    cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    if (blocked) {
-        q4::qw4_gdn_tri_probe<true><<<dim3(n_mats), dim3(256), 0, cs>>>(lo, t_out);
-    } else {
-        q4::qw4_gdn_tri_probe<false><<<dim3(n_mats), dim3(256), 0, cs>>>(lo, t_out);
-    }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("qw4_gdn_tri_probe: ") + cudaGetErrorString(e));
-    }
-    return Status::Ok();
 }
 
 } // namespace stator::qwen4::prefill::detail
