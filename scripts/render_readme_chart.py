@@ -42,7 +42,7 @@ def render_chart(data: dict, out_path: Path):
     S = 2  # 2x supersampling
     phases_cfg = data.get("phases", [data.get("version", "v0.1.0")])
     tall = len(phases_cfg) >= 10
-    chart_h = (880 if len(phases_cfg) >= 16 else (860 if len(phases_cfg) >= 15 else (840 if len(phases_cfg) >= 14 else (820 if len(phases_cfg) >= 13 else (800 if len(phases_cfg) >= 12 else (780 if len(phases_cfg) >= 11 else (760 if tall else 700)))))))
+    chart_h = (940 if len(phases_cfg) >= 17 else (880 if len(phases_cfg) >= 16 else (860 if len(phases_cfg) >= 15 else (840 if len(phases_cfg) >= 14 else (820 if len(phases_cfg) >= 13 else (800 if len(phases_cfg) >= 12 else (780 if len(phases_cfg) >= 11 else (760 if tall else 700))))))))
     W, H = 1280 * S, chart_h * S
 
     # Modern understated editorial dark-slate palette (no neon glows)
@@ -70,6 +70,7 @@ def render_chart(data: dict, out_path: Path):
         "#60A5FA",  # v0.14.0 bright blue
         "#A3E635",  # v0.15.0 electric lime
         "#E879F9",  # v0.16.0 fuchsia
+        "#FF7A59",  # v0.17.0 coral
     ]
 
     img = Image.new("RGB", (W, H), BG)
@@ -148,12 +149,13 @@ def render_chart(data: dict, out_path: Path):
         f_leg = load_font((8 if len(phases) >= 15 else (9 if len(phases) >= 9 else 10)) * S, mono=True) if len(phases) >= 8 else f_badge
         leg_gap = (12 * S) if tall else ((5 * S) if len(phases) >= 9 else ((7 * S) if len(phases) >= 8 else ((14 * S) if len(phases) >= 7 else (24 * S))))
         sw_sz = (7 * S) if len(phases) >= 15 else ((8 * S) if tall else ((7 * S) if len(phases) >= 9 else ((8 * S) if len(phases) >= 8 else (10 * S))))
-        wrap_idx = 8 if len(phases) >= 15 else (7 if len(phases) >= 13 else (6 if len(phases) >= 11 else 5))
-        step_x = (66 * S) if len(phases) >= 16 else ((69 * S) if len(phases) >= 15 else ((76 * S) if len(phases) >= 14 else ((78 * S) if len(phases) >= 13 else ((88 * S) if len(phases) >= 11 else (104 * S)))))
+        three_rows = len(phases) >= 17
+        wrap_idx = 6 if three_rows else (8 if len(phases) >= 15 else (7 if len(phases) >= 13 else (6 if len(phases) >= 11 else 5)))
+        step_x = (88 * S) if three_rows else ((66 * S) if len(phases) >= 16 else ((69 * S) if len(phases) >= 15 else ((76 * S) if len(phases) >= 14 else ((78 * S) if len(phases) >= 13 else ((88 * S) if len(phases) >= 11 else (104 * S))))))
         for ph_i, ph_name in enumerate(phases):
-            if tall and ph_i == wrap_idx:
+            if tall and (ph_i == wrap_idx or (three_rows and ph_i == 2 * wrap_idx)):
                 lx = lx0
-                ly += 17 * S
+                ly += 16 * S
             col = PHASE_COLORS[ph_i % len(PHASE_COLORS)]
             draw_rounded_rect(d, [lx, ly + 3 * S, lx + sw_sz, ly + 3 * S + sw_sz], 2 * S, fill=col)
             d.text((lx + sw_sz + 4 * S, ly), ph_name, font=f_leg, fill=MUTED)
@@ -167,7 +169,7 @@ def render_chart(data: dict, out_path: Path):
                     max_val = float(v)
         max_val *= 1.15
 
-        chart_top = panel_y + (92 if tall else 78) * S
+        chart_top = panel_y + (106 if len(phases) >= 17 else (92 if tall else 78)) * S
         chart_bottom = panel_y + panel_h - 18 * S
         n_rows = max(1, len(series))
         row_h = (chart_bottom - chart_top) // n_rows
