@@ -122,6 +122,13 @@ inline constexpr uint32_t kMaxDecodeBatch       = 16;   // B <= 16 concurrent de
 inline constexpr uint32_t kMaxPassRows          = 4096; // activation scratch rows per prefill pass (multiple of 64)
 inline constexpr uint32_t kGdnChunkCallTokens   = 2048; // gdn_chunk tokens per dispatch (bounds the work scratch)
 inline constexpr uint32_t kQsaRowBlock          = 64;   // QSA score/topk/sparse-attention query rows per block
+// v0.17: QSA sparse PROMPT-prefill row block (score / topk / union sparse attention per step of the r0 loop). The
+// scratch (scores [rows, Gcap] F32 dominates) is halved down to kQsaRowBlock until it fits kQsaPrefillScoreBudget, so
+// long max_model_len configs never pay more than the budget. Rollback: STATOR_NO_V17_QSA_ROW512=1 -> kQsaRowBlock.
+inline constexpr uint32_t kQsaPrefillRowBlock    = 512;
+inline constexpr uint64_t kQsaPrefillScoreBudget = 64ULL * 1024ULL * 1024ULL; // max bytes of the prefill scores scratch
+static_assert(kQsaPrefillRowBlock % kQsaRowBlock == 0u && (kQsaRowBlock % 2u) == 0u,
+              "QSA prefill row blocks must be even multiples of kQsaRowBlock (BR=2 union pairs never straddle blocks)");
 inline constexpr uint32_t kLogitRowBlock        = 64;   // lm_head rows per frame for prompt_logprobs
 inline constexpr uint32_t kMoeRowBlock          = 8;    // moe_layer composite row cap
 inline constexpr uint32_t kPleStagingBuffers    = 2;    // double-buffered PLE staging ring (pinned host -> device)

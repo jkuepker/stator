@@ -3004,7 +3004,8 @@ void prop_v16_qsa_union() {
         const Buf      ug = make_buf(uint64_t(max_entries) * 4u);
         const Buf      um = make_buf(uint64_t(max_entries));
         const Buf      uc = make_buf(uint64_t(max_blk) * 4u);
-        const pf::QsaUnionScratch usc{ug.view(), um.view(), uc.view()};
+        const Buf      ub = make_buf(uint64_t(max_entries) * 8u);
+        const pf::QsaUnionScratch usc{ug.view(), um.view(), uc.view(), ub.view()};
 
         Buf out_br1 = make_buf(ob), out_br2 = make_buf(ob);
 
@@ -3054,6 +3055,271 @@ void prop_v16_qsa_union() {
 
     if (had_u) setenv(pf::kQsaUnionDisableEnv, sav_u.c_str(), 1);
     else unsetenv(pf::kQsaUnionDisableEnv);
+}
+
+// =================================================================================================================
+// P17_qsa: v0.17 QSA (ROW512 block invariance, PIPE parity/determinism/exact bases, TAIL_FAST) + LOCAL: 0
+// =================================================================================================================
+int64_t bf16_ordered(uint16_t v) {
+    return (v & 0x8000u) ? -int64_t(v & 0x7FFFu) : int64_t(v);
+}
+
+bool within_ulp(const uint16_t* a, const uint16_t* b, size_t n, int64_t max_ulp, size_t* n_bad, int64_t* worst) {
+    *n_bad = 0u;
+    *worst = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(bf2f(a[i])) || !std::isfinite(bf2f(b[i]))) {
+            ++*n_bad;
+            continue;
+        }
+        const int64_t d = bf16_ordered(a[i]) > bf16_ordered(b[i]) ? bf16_ordered(a[i]) - bf16_ordered(b[i])
+                                                                  : bf16_ordered(b[i]) - bf16_ordered(a[i]);
+        *worst          = std::max(*worst, d);
+        if (d > max_ulp) {
+            ++*n_bad;
+        }
+    }
+    return *n_bad == 0u;
+}
+
+struct EnvGuard {
+    const char* name;
+    bool        had;
+    std::string saved;
+    explicit EnvGuard(const char* n) : name(n), had(std::getenv(n) != nullptr), saved(had ? std::getenv(n) : "") {}
+    ~EnvGuard() {
+        if (had) {
+            setenv(name, saved.c_str(), 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+};
+
+struct QsaScratch {
+    uint32_t            n_blks;
+    uint32_t            u_stride;
+    Buf                 ug, um, uc, ub;
+    pf::QsaUnionScratch view;
+    QsaScratch(uint32_t rows, uint32_t bg)
+        : n_blks((rows + 1u) / 2u), u_stride(2u * (bg + 1u)),
+          ug(make_buf(uint64_t(n_blks) * u_stride * 4u)), um(make_buf(uint64_t(n_blks) * u_stride)),
+          uc(make_buf(uint64_t(n_blks) * 4u)), ub(make_buf(uint64_t(n_blks) * u_stride * 8u)),
+          view{ug.view(), um.view(), uc.view(), ub.view()} {}
+    bool guards() const { return guards_ok(ug) && guards_ok(um) && guards_ok(uc) && guards_ok(ub); }
+};
+
+void prop_v17_qsa() {
+    section("P17_qsa v0.17 QSA: ROW512 invariance, PIPE parity/determinism/exact bases, TAIL_FAST, LOCAL: 0");
+    EnvGuard g_row(pf::kQsaRow512DisableEnv), g_pipe(pf::kQsaPipeDisableEnv), g_tail(pf::kQsaTailFastDisableEnv),
+        g_un(pf::kQsaUnionDisableEnv);
+    unsetenv(pf::kQsaRow512DisableEnv);
+    unsetenv(pf::kQsaPipeDisableEnv);
+    unsetenv(pf::kQsaTailFastDisableEnv);
+    unsetenv(pf::kQsaUnionDisableEnv);
+
+    // 5. LOCAL: 0 + occupancy + live flag re-read.
+    {
+        uint32_t     mx = 999u, nk = 0u;
+        const Status lst = pf::detail::qsa_prefill_v17_local_bytes_for_test(&mx, &nk);
+        check(lst.ok() && nk == 3u && mx == 0u,
+              "P17_qsa qw4_qsa_build_union_sorted / qw4_qsa_attn_prefill_sparse_union_br2_pipe (%u kernels): max "
+              "localSizeBytes = %u (LOCAL: 0) (%s)",
+              nk, mx, lst.message.c_str());
+        int          mb  = 0;
+        const Status ost = pf::detail::qsa_prefill_v17_occupancy_for_test(&mb);
+        check(ost.ok() && mb >= 2, "P17_qsa pipe kernel occupancy %d blocks/SM >= 2 (%s)", mb, ost.message.c_str());
+
+        bool ok = pf::qsa_row512_enabled() && pf::qsa_pipe_enabled() && pf::qsa_tail_fast_enabled();
+        const char* names[3] = {pf::kQsaRow512DisableEnv, pf::kQsaPipeDisableEnv, pf::kQsaTailFastDisableEnv};
+        for (const char* n : names) {
+            setenv(n, "1", 1);
+            const int off = int(!pf::qsa_row512_enabled()) + int(!pf::qsa_pipe_enabled()) +
+                            int(!pf::qsa_tail_fast_enabled());
+            unsetenv(n);
+            ok = ok && off == 1 && pf::qsa_row512_enabled() && pf::qsa_pipe_enabled() && pf::qsa_tail_fast_enabled();
+        }
+        check(ok, "P17_qsa STATOR_NO_V17_QSA_{ROW512,PIPE,TAIL_FAST} live re-read (each flag toggles independently)");
+    }
+
+    static constexpr uint32_t kPts[]     = {16u, 32u, 64u, 256u};
+    static constexpr uint32_t kBudgets[] = {16u, 64u, 128u, 512u};
+
+    // 1. ROW512 block-size invariance: one big call (512-row block) vs 64-row blocks (ROW512=1), bitwise.
+    // The r0 loop lives in qwen4_graph.cpp; blocks are even multiples of 64 so BR=2 pairs never straddle them.
+    for (uint32_t ci = 0u; ci < 10u; ++ci) {
+        const uint32_t hd = 256u, hk = 2u, H = 16u;
+        const uint32_t rows = ci == 0u ? 1024u : (ci == 1u ? 2u : g_rng.range(2u, 1024u));
+        const uint32_t pos0 = (ci % 2u == 0u) ? g_rng.below(4096u) : (g_rng.below(2048u) | 1u); // odd on odd ci
+        const uint32_t bg   = kBudgets[g_rng.below(4u)];
+        const uint32_t pt   = kPts[g_rng.below(4u)];
+        const Attn     f    = make_sparse_tc_attn(hd, H, hk, pt, pos0, rows, bg, true); // -1/oob/dup/partial/empty
+        const uint64_t ob   = uint64_t(rows) * H * hd * 2u;
+        Buf            o_big = make_buf(ob), o_blk = make_buf(ob);
+        QsaScratch     scr(rows, bg);
+        Status         e1, e2;
+        bool           t1 = false, t2 = true;
+        const Status   s1 = run_frame([&](CudaStream& s) {
+            unsetenv(pf::kQsaRow512DisableEnv);
+            t1 = pf::prefill_qsa_attn(s, attn_args(f, o_big, 0u, rows), &e1, &scr.view);
+            return e1;
+        });
+        const Status s2 = run_frame([&](CudaStream& s) {
+            setenv(pf::kQsaRow512DisableEnv, "1", 1);
+            Status e;
+            for (uint32_t r0 = 0u; r0 < rows; r0 += kQsaRowBlock) {
+                const uint32_t n = std::min(kQsaRowBlock, rows - r0);
+                t2 = pf::prefill_qsa_attn(s, attn_args(f, o_blk, r0, n), &e, &scr.view) && t2;
+                if (!e.ok()) {
+                    break;
+                }
+            }
+            unsetenv(pf::kQsaRow512DisableEnv);
+            e2 = e;
+            return e;
+        });
+        // A trailing 1-row block (rows % 64 == 1) legitimately takes the non-union BR=1 path (union needs
+        // rows >= 2): not bitwise comparable, skip the compare for that shape only.
+        const bool lone_row = (rows % kQsaRowBlock) == 1u;
+        check(s1.ok() && s2.ok() && t1 && t2 && guards_ok(o_big) && guards_ok(o_blk) && scr.guards(),
+              "P17_qsa ROW512[%u] rows=%u pos0=%u bg=%u pt=%u launches ok (%s %s)", ci, rows, pos0, bg, pt,
+              e1.message.c_str(), e2.message.c_str());
+        if (s1.ok() && s2.ok() && t1 && t2 && !lone_row) {
+            check(same(o_big, o_blk, ob), "P17_qsa ROW512[%u] 512-row block == 64-row blocks (0-bit)", ci);
+        }
+    }
+
+    // 2. Reference parity vs qw4_qsa_attn_prefill_tc<true> (BR=1, union disabled) <= 1 bf16 ulp; empty -> 0.
+    for (uint32_t ci = 0u; ci < 8u; ++ci) {
+        const uint32_t hd = 256u, hk = 2u, H = 16u;
+        const uint32_t rows  = ci == 0u ? 2u : g_rng.range(2u, 130u);
+        const uint32_t pos0  = (ci % 2u) ? (g_rng.below(3000u) | 1u) : g_rng.below(3000u);
+        const uint32_t bg    = kBudgets[g_rng.below(4u)];
+        const uint32_t pt    = kPts[g_rng.below(4u)];
+        const bool     empty = ci == 7u;
+        Attn           f     = make_sparse_tc_attn(hd, H, hk, pt, pos0, rows, bg, !empty && (ci % 2u == 0u));
+        if (empty) {
+            f.scnt = upload(std::vector<uint32_t>(rows, 0u));
+        }
+        const uint64_t ob = uint64_t(rows) * H * hd * 2u;
+        Buf            o_un = make_buf(ob), o_ref = make_buf(ob);
+        QsaScratch     scr(rows, bg);
+        Status         e1, e2;
+        bool           t1 = false, t2 = false;
+        const Status   s1 = run_frame([&](CudaStream& s) {
+            t1 = pf::prefill_qsa_attn(s, attn_args(f, o_un, 0u, rows), &e1, &scr.view);
+            return e1;
+        });
+        setenv(pf::kQsaUnionDisableEnv, "1", 1);
+        const Status s2 = run_frame([&](CudaStream& s) {
+            t2 = pf::prefill_qsa_attn(s, attn_args(f, o_ref, 0u, rows), &e2, &scr.view);
+            return e2;
+        });
+        unsetenv(pf::kQsaUnionDisableEnv);
+        size_t     bad   = 0u;
+        int64_t    worst = 0;
+        const bool ok    = s1.ok() && s2.ok() && t1 && t2 &&
+                        within_ulp(o_un.as<uint16_t>(), o_ref.as<uint16_t>(), size_t(ob / 2u), 1, &bad, &worst);
+        check(ok && guards_ok(o_un) && scr.guards(),
+              "P17_qsa ref[%u] rows=%u pos0=%u bg=%u pt=%u %s: sparse_union_br2 vs qsa_attn_prefill_tc<true> <= 1 ulp "
+              "(worst=%lld bad=%zu)",
+              ci, rows, pos0, bg, pt, empty ? "EMPTY" : "", static_cast<long long>(worst), bad);
+        if (empty && s1.ok()) {
+            const uint16_t* o  = o_un.as<uint16_t>();
+            size_t          nz = 0u;
+            for (size_t i = 0; i < size_t(ob / 2u); ++i) {
+                nz += ((o[i] & 0x7FFFu) != 0u) ? 1u : 0u; // +-0 ok; NaN / garbage not
+            }
+            check(nz == 0u, "P17_qsa ref[%u] empty selection -> 0, not NaN (nonzero=%zu)", ci, nz);
+        }
+    }
+
+    // 3. Sorted-union determinism + exact precomputed addresses across page_tokens {16, 64, 256}.
+    for (const uint32_t pt : {16u, 64u, 256u}) {
+        for (uint32_t rep = 0u; rep < 3u; ++rep) {
+            const uint32_t hd = 256u, hk = 2u, H = 16u;
+            const uint32_t rows = g_rng.range(2u, 200u);
+            const uint32_t pos0 = (rep == 1u) ? (g_rng.below(4000u) | 1u) : g_rng.below(4000u);
+            const uint32_t bg   = kBudgets[g_rng.below(4u)];
+            const Attn     f    = make_sparse_tc_attn(hd, H, hk, pt, pos0, rows, bg, true);
+            const uint64_t ob   = uint64_t(rows) * H * hd * 2u;
+            QsaScratch     scr(rows, bg);
+            Buf            oa = make_buf(ob), obb = make_buf(ob), cnt = make_buf(4u);
+            Status         ea, eb;
+            bool           ta = false, tb = false;
+            const Status   sa = run_frame([&](CudaStream& s) {
+                ta = pf::prefill_qsa_attn(s, attn_args(f, oa, 0u, rows), &ea, &scr.view);
+                return ea;
+            });
+            std::vector<uint8_t> ug_snap(uint64_t(scr.n_blks) * scr.u_stride * 4u), uc_snap(uint64_t(scr.n_blks) * 4u);
+            std::memcpy(ug_snap.data(), scr.ug.as<uint8_t>(), ug_snap.size());
+            std::memcpy(uc_snap.data(), scr.uc.as<uint8_t>(), uc_snap.size());
+            // Device-side exactness of union_base vs qw4a_kv_addr on the first run's scratch.
+            const Status sc = run_frame([&](CudaStream& s) {
+                return pf::detail::qsa_union_base_check_for_test(
+                    s.raw_stream(), scr.ug.view().dev_ptr<const int32_t>(), scr.ub.view().dev_ptr<const uint64_t>(),
+                    scr.uc.view().dev_ptr<const uint32_t>(), f.ptab.view().dev_ptr<const int32_t>(), scr.n_blks,
+                    scr.u_stride, pt, hk, hd, pos0 + rows - 1u, cnt.view().dev_ptr<uint32_t>());
+            });
+            const uint32_t mism = cnt.as<uint32_t>()[0];
+            const Status   sb   = run_frame([&](CudaStream& s) {
+                tb = pf::prefill_qsa_attn(s, attn_args(f, obb, 0u, rows), &eb, &scr.view);
+                return eb;
+            });
+            const bool det = sa.ok() && sb.ok() && ta && tb && same(oa, obb, ob) &&
+                             std::memcmp(ug_snap.data(), scr.ug.as<uint8_t>(), ug_snap.size()) == 0 &&
+                             std::memcmp(uc_snap.data(), scr.uc.as<uint8_t>(), uc_snap.size()) == 0;
+            check(det && guards_ok(oa) && guards_ok(obb) && scr.guards(),
+                  "P17_qsa det pt=%u rep=%u rows=%u pos0=%u bg=%u: 2 runs bitwise (out, union_groups, union_count)", pt,
+                  rep, rows, pos0, bg);
+            check(sc.ok() && mism == 0u, "P17_qsa union_base == qw4a_kv_addr pt=%u rep=%u (mismatches=%u) (%s)", pt,
+                  rep, mism, sc.message.c_str());
+        }
+    }
+
+    // 4. tail_commit bitwise parity TAIL_FAST=1 (full loop) vs ON, pos0 in [0, 8), accepted incl. 4096.
+    {
+        static constexpr uint32_t   kAcc[] = {1u, 2u, 3u, 4u, 5u, 63u, 4096u};
+        const std::vector<uint16_t> kv     = rand_bf16(size_t(4096u) * 128u, -2.0f, 2.0f);
+        const std::vector<uint16_t> t0     = rand_bf16(size_t(4u) * 128u, -2.0f, 2.0f);
+        const Buf                   kr     = upload(kv);
+        bool                        ok     = true;
+        size_t                      n      = 0u;
+        for (uint32_t pos0 = 0u; pos0 < 8u; ++pos0) {
+            for (const uint32_t acc : kAcc) {
+                const Buf t_on = upload(t0), t_off = upload(t0);
+                auto      launch = [&](const Buf& t) {
+                    return run_frame([&](CudaStream& s) {
+                        QsaTailCommitArgs a{};
+                        a.k_rows   = kr.view();
+                        a.tail     = t.view();
+                        a.pos0     = pos0;
+                        a.accepted = acc;
+                        return K().qsa_tail_commit(s, a);
+                    });
+                };
+                unsetenv(pf::kQsaTailFastDisableEnv);
+                const Status s_on = launch(t_on);
+                setenv(pf::kQsaTailFastDisableEnv, "1", 1);
+                const Status s_off = launch(t_off);
+                unsetenv(pf::kQsaTailFastDisableEnv);
+                std::vector<uint16_t> want(t0); // host oracle: last writer per ring slot
+                for (uint32_t i = 0; i < acc; ++i) {
+                    std::memcpy(want.data() + size_t((pos0 + i) % 4u) * 128u, kv.data() + size_t(i) * 128u, 256u);
+                }
+                const bool good = s_on.ok() && s_off.ok() && same(t_on, t_off, 4u * 128u * 2u) &&
+                                  std::memcmp(t_on.as<uint8_t>(), want.data(), want.size() * 2u) == 0 &&
+                                  guards_ok(t_on) && guards_ok(t_off);
+                ok = ok && good;
+                ++n;
+                if (!good) {
+                    check(false, "P17_qsa tail_commit pos0=%u accepted=%u: FAST != full loop / oracle", pos0, acc);
+                }
+            }
+        }
+        check(ok, "P17_qsa tail_commit TAIL_FAST ON == STATOR_NO_V17_QSA_TAIL_FAST=1 == host oracle (0-bit, %zu cases)",
+              n);
+    }
 }
 
 } // namespace
@@ -3254,6 +3520,7 @@ int main(int argc, char** argv) {
                 prop_v15_gdn_bf16();
                 prop_v16_hc_fuse();
                 prop_v16_qsa_union();
+                prop_v17_qsa();
                 // P10 (GPU): fp8row_gemm_mma with rows < 128 is BITWISE identical across STATOR_NO_V11_FP8_AUTOTUNE=1
                 // and cold / prewarmed autotune-enabled runs; rows >= 128 runs accurately with clean guards.
                 {

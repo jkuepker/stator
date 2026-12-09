@@ -19,6 +19,7 @@
 //   reference (prefill / parity), any number of rows.
 
 #include "qw4_common.cuh"
+#include "qw4_prefill_dispatch.hpp" // prefill::qsa_tail_fast_enabled() (host-only env rollback flag)
 
 namespace stator::qwen4::detail {
 
@@ -66,10 +67,15 @@ __global__ void qw4_qsa_compress(const uint16_t* k_rows, const uint16_t* tail, c
 
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_qsa_tail_commit. Grid 1 x 128.
+// v0.17 (p._pad0 != 0, set by launch_qsa_tail_commit unless STATOR_NO_V17_QSA_TAIL_FAST=1): row i lands in ring slot
+// (pos0 + i) % 4 and a later row overwrites an earlier one, so only the last min(accepted, 4) rows survive -- they
+// cover 4 distinct slots. Starting at accepted - 4 is therefore BITWISE identical (pure 16-bit copies, no float math)
+// and turns a 4096-row prompt chunk's 4096 serial dependent stores into 4.
 // ---------------------------------------------------------------------------------------------------------------
 __global__ void qw4_qsa_tail_commit(const uint16_t* k_rows, uint16_t* tail, Qw4QsaTailParams p) {
     const uint32_t tid = threadIdx.x;
-    for (uint32_t i = 0u; i < p.accepted; ++i) {
+    const uint32_t i0  = (p._pad0 != 0u && p.accepted > QW4_QSA_RATIO) ? (p.accepted - QW4_QSA_RATIO) : 0u;
+    for (uint32_t i = i0; i < p.accepted; ++i) {
         const uint32_t pos = p.pos0 + i;
         tail[(pos % QW4_QSA_RATIO) * QW4_QSA_DIM + tid] = k_rows[uint64_t(i) * p.k_stride + tid];
     }
@@ -485,7 +491,10 @@ cudaError_t launch_qsa_compress(cudaStream_t s, const Qw4QsaCompressParams& p, u
 
 cudaError_t launch_qsa_tail_commit(cudaStream_t s, const Qw4QsaTailParams& p, const uint16_t* k_rows,
                                    uint16_t* tail) {
-    qw4_qsa_tail_commit<<<dim3(1), dim3(QW4_QSA_DIM), 0, s>>>(k_rows, tail, p);
+    // v0.17 fast path flag (live env re-read per launch; STATOR_NO_V17_QSA_TAIL_FAST=1 restores the full loop).
+    Qw4QsaTailParams pk = p;
+    pk._pad0            = ::stator::qwen4::prefill::qsa_tail_fast_enabled() ? 1u : 0u;
+    qw4_qsa_tail_commit<<<dim3(1), dim3(QW4_QSA_DIM), 0, s>>>(k_rows, tail, pk);
     return cudaGetLastError();
 }
 

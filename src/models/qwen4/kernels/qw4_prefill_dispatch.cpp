@@ -139,6 +139,18 @@ bool qsa_union_enabled() noexcept {
     return !env_value_disables(std::getenv(kQsaUnionDisableEnv)); // re-read on every call
 }
 
+bool qsa_tail_fast_enabled() noexcept {
+    return !env_value_disables(std::getenv(kQsaTailFastDisableEnv)); // re-read on every launch
+}
+
+bool qsa_row512_enabled() noexcept {
+    return !env_value_disables(std::getenv(kQsaRow512DisableEnv)); // re-read on every call
+}
+
+bool qsa_pipe_enabled() noexcept {
+    return !env_value_disables(std::getenv(kQsaPipeDisableEnv)); // re-read on every call
+}
+
 // =================================================================================================================
 // Dense BF16 GEMM (+ HcWrite)
 // =================================================================================================================
@@ -420,6 +432,8 @@ bool prefill_qsa_attn(CudaStream& s, const AttnArgs& a, Status* err, const QsaUn
     int32_t*  u_groups     = nullptr;
     uint8_t*  u_mask       = nullptr;
     uint32_t* u_count      = nullptr;
+    uint64_t* u_base       = nullptr;
+    uint32_t  u_pipe       = 0u;
     if (a.sparse && union_sc != nullptr && qsa_union_enabled() && (a.heads / a.hk) == 8u && a.rows >= 2u &&
         a.sel_stride <= 512u && union_sc->union_groups.valid() && union_sc->union_mask.valid() &&
         union_sc->union_count.valid() && aligned(union_sc->union_groups, 4u) &&
@@ -434,6 +448,13 @@ bool prefill_qsa_attn(CudaStream& s, const AttnArgs& a, Status* err, const QsaUn
             u_groups     = union_sc->union_groups.dev_ptr<int32_t>();
             u_mask       = union_sc->union_mask.dev_ptr<uint8_t>();
             u_count      = union_sc->union_count.dev_ptr<uint32_t>();
+            // v0.17 (STATOR_NO_V17_QSA_PIPE): sorted union + pipelined kernel. Precomputed KV bases need every
+            // 4-token group inside one page (page_tokens % 4 == 0) and a large enough 8-byte aligned buffer.
+            u_pipe = qsa_pipe_enabled() ? 1u : 0u;
+            if (u_pipe != 0u && (a.page_tokens % 4u) == 0u && union_sc->union_base.valid() &&
+                aligned(union_sc->union_base, 8u) && has(union_sc->union_base, uint64_t(nblk) * u_str * 8u)) {
+                u_base = union_sc->union_base.dev_ptr<uint64_t>();
+            }
         }
     }
 
@@ -443,7 +464,7 @@ bool prefill_qsa_attn(CudaStream& s, const AttnArgs& a, Status* err, const QsaUn
                                              a.sparse ? a.sel.dev_ptr<const int32_t>() : nullptr,
                                              a.sparse ? a.sel_count.dev_ptr<const uint32_t>() : nullptr,
                                              a.out.dev_ptr<uint16_t>(), union_br, union_stride, u_groups, u_mask,
-                                             u_count));
+                                             u_count, u_base, u_pipe));
     return true;
 }
 
