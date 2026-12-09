@@ -4702,6 +4702,243 @@ void test_v12_headscreen_fast() {
     }
 }
 
+// RAII env override: saves the current value of `name`, sets it (nullptr = unset) and restores it on scope exit, so an
+// early return never leaks a rollback flag into later tests.
+struct EnvRestore {
+    const char* name;
+    std::string prev;
+    bool        had = false;
+    explicit EnvRestore(const char* n) : name(n) {
+        if (const char* p = std::getenv(n)) {
+            prev = p;
+            had  = true;
+        }
+    }
+    void set(const char* value) const {
+        if (value != nullptr) setenv(name, value, 1);
+        else unsetenv(name);
+    }
+    ~EnvRestore() {
+        if (had) setenv(name, prev.c_str(), 1);
+        else unsetenv(name);
+    }
+    EnvRestore(const EnvRestore&) = delete;
+    EnvRestore& operator=(const EnvRestore&) = delete;
+};
+
+// v0.17 (1/3): HC_DROP_NORMED. hc_norm_quant_inj(drop_normed = STATOR_NO_V17_HC_DROP_NORMED unset) + hc_normed_from_rs
+// must be bitwise identical to the v0.16 path (env = 1): normed, x_fp8, x_scale, inj_raw. D = 2048, HC = 4 (the only
+// geometry the fused kernel handles), rows in {32, 33, 4096, 4097}; random / zero / subnormal / +-65504 inputs.
+void test_v17_hc_drop_normed() {
+    std::printf("\n== v0.17 HC_DROP_NORMED: drop_normed + hc_normed_from_rs == v0.16 normed path (0-bit) ==\n");
+    namespace f8 = stator::qwen4::fp8row;
+    EnvRestore e_drop(f8::kHcDropNormedDisableEnv), e_fuse(f8::kHcFuseDisableEnv);
+    e_fuse.set(nullptr);
+    e_drop.set(nullptr);
+    const bool on_default = f8::hc_drop_normed_enabled();
+    e_drop.set("1");
+    const bool off_with_flag = !f8::hc_drop_normed_enabled();
+    e_drop.set("0");
+    const bool on_with_zero = f8::hc_drop_normed_enabled();
+    e_drop.set(nullptr);
+    report(on_default && off_with_flag && on_with_zero && f8::hc_drop_normed_enabled(),
+           "STATOR_NO_V17_HC_DROP_NORMED live toggle (unset on, =1 off, =0 on)");
+
+    constexpr uint32_t D = 2048u, HC = 4u, W = HC * D;
+    struct HcOut {
+        Buf normed, fp8, xs, inj, rs;
+    };
+    auto subnormal = [](size_t n) {
+        std::vector<uint16_t> v(n);
+        for (auto& e : v) e = uint16_t(uint32_t(irand(1, 0x7F)) | (irand(0, 1) ? 0x8000u : 0u));
+        return v;
+    };
+    auto extremes = [](size_t n) {
+        std::vector<uint16_t> v(n);
+        for (auto& e : v) {
+            const int pick = irand(0, 3);
+            e = pick == 0 ? f2bf(65504.0f) : pick == 1 ? f2bf(-65504.0f) : f2bf(urand(-3.0f, 3.0f));
+        }
+        return v;
+    };
+    struct Kind { const char* tag; int id; };
+    const Kind kinds[] = {{"random", 0}, {"zeros", 1}, {"subnormal", 2}, {"+-65504", 3}};
+    const uint32_t row_list[] = {32u, 33u, 4096u, 4097u};
+
+    for (const uint32_t rows : row_list) {
+        for (const Kind& kd : kinds) {
+            if (rows >= 4096u && (kd.id == 1 || kd.id == 2)) continue; // keep the large-shape runtime bounded
+            for (const bool has_inj : {true, false}) {
+                if (!has_inj && kd.id != 0) continue;
+                const size_t n = size_t(rows) * W;
+                std::vector<uint16_t> hx, hwn;
+                switch (kd.id) {
+                case 1: hx.assign(n, 0); hwn = rand_bf16(W, -0.5f, 0.5f); break;
+                case 2: hx = subnormal(n); hwn = subnormal(W); break;
+                case 3: hx = extremes(n); hwn = extremes(W); break;
+                default: hx = rand_bf16(n, -1.5f, 1.5f); hwn = rand_bf16(W, -0.5f, 0.5f); break;
+                }
+                const Buf bx = make_buf_from(hx), bwn = make_buf_from(hwn);
+                const Buf bwi = make_buf_from(rand_bf16(size_t(HC) * W, -0.25f, 0.25f));
+                HcOut ref{make_buf(uint64_t(n) * 2u), make_buf(n), make_buf(uint64_t(rows) * 4u),
+                          make_buf(uint64_t(rows) * HC * 2u), make_buf(uint64_t(rows) * HC * 4u)};
+                HcOut drp{make_buf(uint64_t(n) * 2u), make_buf(n), make_buf(uint64_t(rows) * 4u),
+                          make_buf(uint64_t(rows) * HC * 2u), make_buf(uint64_t(rows) * HC * 4u)};
+                fill_sentinel(ref.normed);
+                fill_sentinel(drp.normed);
+                fill_sentinel(ref.rs);
+                bool   h_ref = false, h_drp = false, drop_ref = true, drop_new = false;
+                Status s_ref, s_drp;
+                auto launch = [&](const char* env_value, HcOut& o, bool* handled, bool* drop_used, Status* hs) {
+                    e_drop.set(env_value);
+                    const bool drop = f8::hc_drop_normed_enabled();
+                    *drop_used      = drop;
+                    return run_frame([&](CudaStream& s) {
+                        f8::HcNormQuantInjArgs ha{};
+                        ha.x = bx.view(); ha.w_norm = bwn.view(); ha.w_inj = bwi.view();
+                        ha.x_fp8 = o.fp8.view(); ha.x_scale = o.xs.view(); ha.inj_raw = o.inj.view();
+                        ha.rows = rows; ha.d_model = D; ha.hc_count = HC; ha.eps = 1e-6f; ha.has_inj = has_inj;
+                        ha.drop_normed = drop;
+                        if (drop) ha.rs = o.rs.view();
+                        else ha.normed = o.normed.view();
+                        *handled = f8::hc_norm_quant_inj(s, ha, hs);
+                        if (!hs->ok() || !*handled || !drop) return *hs;
+                        f8::HcNormedFromRsArgs fa{};
+                        fa.x = bx.view(); fa.w_norm = bwn.view(); fa.rs = o.rs.view(); fa.normed = o.normed.view();
+                        fa.rows = rows; fa.d_model = D; fa.hc_count = HC;
+                        return f8::hc_normed_from_rs(s, fa);
+                    });
+                };
+                const Status r0 = launch("1", ref, &h_ref, &drop_ref, &s_ref);
+                const Status r1 = launch(nullptr, drp, &h_drp, &drop_new, &s_drp);
+                e_drop.set(nullptr);
+                if (!h_ref && !h_drp && r0.ok() && r1.ok()) {
+                    skip("HC_DROP_NORMED rows=%u %s inj=%d: hc_norm_quant_inj not handled (no FP8 TC path)", rows,
+                         kd.tag, has_inj ? 1 : 0);
+                    continue;
+                }
+                const bool ran = r0.ok() && r1.ok() && h_ref && h_drp && !drop_ref && drop_new;
+                bool n_ok = false, f_ok = false, x_ok = false, i_ok = false;
+                if (ran) {
+                    n_ok = same_bytes(ref.normed.as<uint16_t>(), drp.normed.as<uint16_t>(), n * 2u);
+                    f_ok = same_bytes(ref.fp8.as<uint8_t>(), drp.fp8.as<uint8_t>(), n);
+                    x_ok = same_bytes(ref.xs.as<float>(), drp.xs.as<float>(), size_t(rows) * 4u);
+                    i_ok = !has_inj || same_bytes(ref.inj.as<uint16_t>(), drp.inj.as<uint16_t>(),
+                                                  size_t(rows) * HC * 2u);
+                }
+                report(ran && n_ok && f_ok && x_ok && i_ok,
+                       "HC_DROP_NORMED rows=%u %s inj=%d: normed %s, x_fp8 %s, x_scale %s, inj_raw %s (%s%s)", rows,
+                       kd.tag, has_inj ? 1 : 0, n_ok ? "==" : "DIFF", f_ok ? "==" : "DIFF", x_ok ? "==" : "DIFF",
+                       i_ok ? "==" : "DIFF", r0.message.c_str(), r1.message.c_str());
+            }
+        }
+    }
+    // Argument validation: drop_normed without an rs view must be declined, not launched.
+    {
+        const uint32_t rows = 32u;
+        const Buf bx  = make_buf_from(rand_bf16(size_t(rows) * W, -1.0f, 1.0f));
+        const Buf bwn = make_buf_from(rand_bf16(W, -0.5f, 0.5f));
+        const Buf fp8 = make_buf(size_t(rows) * W), xs = make_buf(rows * 4u);
+        bool   handled = true;
+        Status hs;
+        REQUIRE_OK(run_frame([&](CudaStream& s) {
+            f8::HcNormQuantInjArgs ha{};
+            ha.x = bx.view(); ha.w_norm = bwn.view(); ha.x_fp8 = fp8.view(); ha.x_scale = xs.view();
+            ha.rows = rows; ha.d_model = D; ha.hc_count = HC; ha.has_inj = false; ha.drop_normed = true;
+            handled = f8::hc_norm_quant_inj(s, ha, &hs);
+            return Status::Ok();
+        }));
+        report(!handled, "HC_DROP_NORMED drop_normed without rs view is declined (handled=%d)", handled ? 1 : 0);
+    }
+}
+
+// v0.17 (2/3): FP8_COLD_TUNE. prewarm_fp8row_gemm (cold-L2 real-buffer tune) must run clean, the rollback flag toggles
+// fp8_cold_tune_enabled() live, and fp8row_gemm_mma after cold tune matches the exact reference and the v0.11 path.
+void test_v17_fp8_cold_tune() {
+    std::printf("\n== v0.17 FP8_COLD_TUNE: prewarm runs clean, live toggle, gemm_mma parity vs baseline ==\n");
+    namespace f8 = stator::qwen4::fp8row;
+    EnvRestore e_cold(f8::kFp8ColdTuneDisableEnv);
+    e_cold.set(nullptr);
+    const bool on_default = f8::fp8_cold_tune_enabled();
+    e_cold.set("1");
+    const bool off_with_flag = !f8::fp8_cold_tune_enabled();
+    e_cold.set("0");
+    const bool on_with_zero = f8::fp8_cold_tune_enabled();
+    e_cold.set(nullptr);
+    report(on_default && off_with_flag && on_with_zero && f8::fp8_cold_tune_enabled(),
+           "STATOR_NO_V17_FP8_COLD_TUNE live toggle (unset on, =1 off, =0 on)");
+
+    struct Shape { uint32_t rows, N, Kd; };
+    const Shape shapes[] = {{16, 256, 2048}, {192, 768, 2048}, {256, 512, 2048}};
+    for (const Shape& sh : shapes) {
+        const size_t ny = size_t(sh.rows) * sh.N;
+        std::vector<uint8_t> w(size_t(sh.N) * sh.Kd);
+        for (auto& b : w) b = rand_e4m3(9);
+        const Buf bw = make_buf_from(w), brs = make_buf_from(rand_f32(sh.N, -0.2f, 0.2f));
+        const Buf bx = make_buf_from(rand_bf16(size_t(sh.rows) * sh.Kd, -1.5f, 1.5f));
+        const Buf xf = make_buf(size_t(sh.rows) * sh.Kd), xs = make_buf(size_t(sh.rows) * 4u);
+        const Buf rf = make_buf(ny * 4u);
+        const Buf y_cold = make_buf(ny * 2u), y_base = make_buf(ny * 2u), y_ref = make_buf(ny * 2u);
+        fill_sentinel(y_cold);
+        fill_sentinel(y_base);
+        auto run_mma = [&](const char* env_value, const Buf& y, bool* warmed, bool* handled, Status* ws,
+                           Status* ms) {
+            e_cold.set(env_value);
+            return run_frame([&](CudaStream& s) {
+                *warmed = f8::prewarm_fp8row_gemm(s, sh.rows, sh.N, sh.Kd, ws);
+                if (!ws->ok()) return *ws;
+                f8::Fp8RowGemvArgs a;
+                a.x = bx.view(); a.w = bw.view(); a.row_scale = brs.view(); a.y = y.view();
+                a.x_fp8 = xf.view(); a.x_scale = xs.view(); a.raw_f32 = rf.view();
+                a.rows = sh.rows; a.n = sh.N; a.k = sh.Kd;
+                *handled = f8::fp8row_gemm_mma(s, a, ms);
+                return *ms;
+            });
+        };
+        bool   w_c = false, h_c = false, w_b = false, h_b = false;
+        Status ws_c, ms_c, ws_b, ms_b;
+        const Status st_c = run_mma(nullptr, y_cold, &w_c, &h_c, &ws_c, &ms_c); // cold tune ON (default)
+        const Status st_b = run_mma("1", y_base, &w_b, &h_b, &ws_b, &ms_b);     // v0.11 baseline
+        e_cold.set(nullptr);
+        const Status st_r = run_frame([&](CudaStream& s) {
+            f8::Fp8RowGemvArgs ar;
+            ar.x = bx.view(); ar.w = bw.view(); ar.row_scale = brs.view(); ar.y = y_ref.view();
+            ar.rows = sh.rows; ar.n = sh.N; ar.k = sh.Kd;
+            return f8::fp8row_gemv_exact(s, ar);
+        });
+        report(st_c.ok() && st_b.ok() && st_r.ok() && ws_c.ok() && ws_b.ok() && w_c && w_b && h_c && h_b &&
+                   count_sentinel_u16(y_cold.as<uint16_t>(), ny) == 0 &&
+                   count_sentinel_u16(y_base.as<uint16_t>(), ny) == 0,
+               "prewarm + gemm_mma rows=%u N=%u K=%u clean for cold-tune on/off (warm %d/%d handled %d/%d; %s%s)",
+               sh.rows, sh.N, sh.Kd, w_c ? 1 : 0, w_b ? 1 : 0, h_c ? 1 : 0, h_b ? 1 : 0, st_c.message.c_str(),
+               st_b.message.c_str());
+        if (!(st_c.ok() && st_b.ok() && st_r.ok() && h_c && h_b)) continue;
+        char nm[160];
+        std::snprintf(nm, sizeof nm, "fp8row_gemm_mma after cold tune rows=%u N=%u K=%u vs exact", sh.rows, sh.N,
+                      sh.Kd);
+        check_tol(nm, bf16_to_d(y_cold.as<uint16_t>(), ny), bf16_to_d(y_ref.as<uint16_t>(), ny), Tol{8e-2, 4e-2});
+        std::snprintf(nm, sizeof nm, "fp8row_gemm_mma cold-tune vs v0.11 baseline rows=%u N=%u K=%u", sh.rows, sh.N,
+                      sh.Kd);
+        check_tol(nm, bf16_to_d(y_cold.as<uint16_t>(), ny), bf16_to_d(y_base.as<uint16_t>(), ny), Tol{1e-2, 4e-3});
+    }
+}
+
+// v0.17 (3/3): the HC_DROP_NORMED kernels (hc_mix epilogue<from_rs>, hc_norm_quant_inj<*, drop>, hc_normed_from_rs)
+// spill nothing: localSizeBytes == 0 for all 4 kernels.
+void test_v17_local_bytes() {
+    std::printf("\n== v0.17 HC_DROP_NORMED kernels: LOCAL: 0 (localSizeBytes via fp8row_v17_local_bytes_for_test) ==\n");
+    uint32_t     mx = 999u, nk = 0u;
+    const Status st = stator::qwen4::fp8row::fp8row_v17_local_bytes_for_test(&mx, &nk);
+    report(st.ok() && nk == 4u && mx == 0u, "fp8row v17 kernels (%u kernels): max localSizeBytes = %u (%s)", nk, mx,
+           st.message.c_str());
+}
+
+void test_v17_all() {
+    test_v17_local_bytes();
+    test_v17_hc_drop_normed();
+    test_v17_fp8_cold_tune();
+}
+
 // =========================================================================================================
 // Test table (same order and filter names as the Metal .mm). `cpu` parts run before the device probe; `mm` is
 // the number of checks the Metal suite performs for that test (cpu + gpu parts; parity is printed at the end).
@@ -4744,6 +4981,7 @@ const TestEntry kTests[] = {
     {"rmsnorm_vec_v11", "test_v11_rmsnorm_vec", nullptr, test_v11_rmsnorm_vec, 3},
     {"hc_up_mix_v11", "test_v11_hc_up_mix", nullptr, test_v11_hc_up_mix, 9},
     {"headscreen_v12", "test_v12_headscreen_fast", test_v12_headscreen_env_cpu, test_v12_headscreen_fast, 23},
+    {"fp8row_v17", "test_v17_all", nullptr, test_v17_all, 0},
 };
 constexpr size_t kNumTests = sizeof(kTests) / sizeof(kTests[0]);
 

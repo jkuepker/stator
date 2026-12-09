@@ -219,6 +219,7 @@ struct Qwen4Engine::Impl {
         CudaBuffer ids, pos, mtp_ids, mtp_pos, draft_tok, mb_tok, feedback;                 // host
         CudaBuffer logits, am_ids, am_vals, draft_logits, draft_probs, ple_host[kPleStagingBuffers];  // host
         CudaBuffer X, normed, hd, ha, hu, inj_raw, x_in, inj, y;
+        CudaBuffer hc_rs; // v0.17 HC_DROP_NORMED: F32 [R, HC] per-(row, stream) rsqrt factor (replaces sc.normed traffic)
         CudaBuffer mixed, conv_out, z, ga, gb, beta, g, gout, gnorm, work;
         CudaBuffer qg, q, kk, kn, v, qk, qk_keep, qi, attn_out, scores, sel, sel_count;
         CudaBuffer qsa_ug, qsa_um, qsa_uc;
@@ -313,6 +314,7 @@ struct Qwen4Engine::Impl {
         Q4_TRY(alloc_host(3 * r * 4, &sc.pos));
         Q4_TRY(alloc_dev(r * W * 2, &sc.X));
         Q4_TRY(alloc_dev(r * W * 2, &sc.normed));
+        Q4_TRY(alloc_dev(r * HC * 4, &sc.hc_rs));
         Q4_TRY(alloc_dev(r * rank * 2, &sc.hd));
         Q4_TRY(alloc_dev(r * rank * 2, &sc.ha));
         Q4_TRY(alloc_dev(r * W * 2, &sc.hu));
@@ -494,6 +496,22 @@ struct Qwen4Engine::Impl {
         const bool fp8_hc = hw.down.is_fp8_row() || hw.up.is_fp8_row() || hw.down.is_nvfp4() || hw.up.is_nvfp4();
         if (fp8_hc || (allow_tc && rows >= prefill::kTcMinRows && prefill::tc_prefill_enabled())) {
             bool down_preq = false;
+            // v0.17 HC_DROP_NORMED (STATOR_NO_V17_HC_DROP_NORMED, read ONCE per hc_read so both fused kernels agree):
+            // hc_norm_quant_inj writes sc.hc_rs [rows, HC] instead of sc.normed, and `normed_valid` tracks whether
+            // sc.normed holds this call's normed. Every BF16-normed reader below first calls ensure_normed(), which
+            // materialises it bitwise (hc_normed_from_rs) on demand; the fp8row hw.up + hc_mix epilogue recomputes it.
+            const bool drop_normed = allow_tc && rows >= 32u && fp8row::hc_drop_normed_enabled() &&
+                                     sc.hc_rs.valid() && sc.hc_rs.size >= uint64_t(rows) * HC * 4u;
+            bool       normed_valid = true;
+            auto       ensure_normed = [&]() -> Status {
+                if (normed_valid) return Status::Ok();
+                fp8row::HcNormedFromRsArgs m{};
+                m.x = a.x; m.w_norm = hw.norm; m.rs = sc.hc_rs.view(); m.normed = sc.normed.view();
+                m.rows = rows; m.d_model = D; m.hc_count = HC;
+                Q4_TRY(fp8row::hc_normed_from_rs(*stream, m));
+                normed_valid = true;
+                return Status::Ok();
+            };
             if (allow_tc && rows >= 32u && fp8row::hc_fuse_enabled() &&
                 (hw.down.is_fp8_row() || (hw.down.is_nvfp4() && nvfp4::dense_w4a8_enabled()))) {
                 fp8row::HcNormQuantInjArgs hnq{};
@@ -509,9 +527,12 @@ struct Qwen4Engine::Impl {
                 hnq.hc_count = HC;
                 hnq.eps      = a.eps;
                 hnq.has_inj  = inj;
+                hnq.drop_normed = drop_normed;
+                hnq.rs          = sc.hc_rs.view();
                 Status he;
                 down_preq = fp8row::hc_norm_quant_inj(*stream, hnq, &he);
                 if (!he.ok()) return he;
+                normed_valid = !(down_preq && drop_normed);
             }
             if (!down_preq) {
                 RmsNormArgs n{};
@@ -519,14 +540,23 @@ struct Qwen4Engine::Impl {
                 n.w_len = W; n.add_one = true; n.eps = a.eps;
                 Q4_TRY(k.rmsnorm(*stream, n));
             }
-            Q4_TRY(gemv(sc.normed.view(), hw.down, sc.hd.view(), rows, mc.hc_lowrank, W, false, false, allow_tc,
-                        down_preq));
+            bool down_done = false;
+            if (!normed_valid) {
+                // Tensor-core paths only (prequantised x_fp8 / x_scale; never read BF16 normed). Declined => materialise.
+                Q4_TRY(hc_down_prequant_tc(hw.down, rows, &down_done));
+                if (!down_done) Q4_TRY(ensure_normed());
+            }
+            if (!down_done) {
+                Q4_TRY(gemv(sc.normed.view(), hw.down, sc.hd.view(), rows, mc.hc_lowrank, W, false, false, allow_tc,
+                            down_preq));
+            }
             if (inj && !down_preq) {
                 Q4_TRY(gemv(sc.normed.view(), hw.inject, sc.inj_raw.view(), rows, HC, W, false, false,
                             allow_tc && rows > 16u));
             }
             Q4_TRY(k.hc_lowrank_act(*stream, a));
             if (hc_up_fuse_ok(hw.up, rows, allow_tc)) {
+                Q4_TRY(ensure_normed());
                 // v0.11: NVFP4 up GEMV + hc_mix in one launch (no sc.hu round trip), BITWISE == the two calls below.
                 HcUpMixNvfp4Args f{};
                 f.a = sc.ha.view(); f.w_up = hw.up.w; f.s_block = hw.up.s_block; f.s_tensor = hw.up.s_tensor;
@@ -555,10 +585,18 @@ struct Qwen4Engine::Impl {
                     uf.hc_mix_out     = x_in;
                     uf.hc_mix_d_model = D;
                     uf.hc_mix_count   = HC;
+                    if (!normed_valid) {
+                        // v0.17 HC_DROP_NORMED: the epilogue recomputes normed bitwise from x + rs + w_norm.
+                        uf.hc_mix_from_rs = true;
+                        uf.hc_mix_x       = a.x;
+                        uf.hc_mix_rs      = sc.hc_rs.view();
+                        uf.hc_mix_w_norm  = hw.norm;
+                    }
                     Status ue;
                     if (fp8row::fp8row_gemm_mma(*stream, uf, &ue)) return Status::Ok();
                     if (!ue.ok()) return ue;
                 } else {
+                    Q4_TRY(ensure_normed()); // the NVFP4 W4A8 hc_mix epilogue reads the BF16 normed
                     nvfp4::Nvfp4DenseMmaArgs un{};
                     un.x                   = sc.ha.view();
                     un.w                   = hw.up.w;
@@ -582,10 +620,46 @@ struct Qwen4Engine::Impl {
                     if (!ue.ok()) return ue;
                 }
             }
+            Q4_TRY(ensure_normed()); // unfused hc_mix reads the BF16 normed
             Q4_TRY(gemv(sc.ha.view(), hw.up, sc.hu.view(), rows, W, mc.hc_lowrank, false, false, allow_tc));
             return k.hc_mix(*stream, a);
         }
         return k.hc_read(*stream, a);
+    }
+
+    // v0.17 HC_DROP_NORMED: hw.down [rank, W] on the tensor-core paths ONLY, from the x_fp8 / x_scale that
+    // hc_norm_quant_inj just wrote (prequantized_x: BF16 x is never read). *handled = false with OK means declined
+    // with nothing written; the caller then materialises sc.normed and takes the regular gemv.
+    Status hc_down_prequant_tc(const DenseWeight& wt, uint32_t rows, bool* handled) {
+        *handled = false;
+        const uint32_t n = mc.hc_lowrank, kk = W;
+        auto try_fp8 = [&](const BufferView& w_fp8, const BufferView& rs) -> Status {
+            fp8row::Fp8RowGemvArgs fa{};
+            fa.w = w_fp8; fa.row_scale = rs; fa.y = sc.hd.view();
+            fa.rows = rows; fa.n = n; fa.k = kk; fa.prequantized_x = true;
+            fa.x_fp8 = sc.m_fp8_x.view(); fa.x_scale = sc.m_fp8_xs.view(); fa.raw_f32 = sc.m_fp8_raw.view();
+            Status pe;
+            *handled = fp8row::fp8row_gemm_mma(*stream, fa, &pe);
+            return pe;
+        };
+        if (wt.is_fp8_row()) {
+            return rows >= fp8row::kMmaMinRows ? try_fp8(wt.w, wt.row_scale) : Status::Ok();
+        }
+        if (!wt.is_nvfp4() || rows < nvfp4::kDenseW4A8MinRows || !nvfp4::dense_w4a8_enabled()) return Status::Ok();
+        if (nvfp4::dense_fp8_cache_enabled() && fp8row::tc_fp8_enabled() && wt.fp8_w.valid() &&
+            wt.fp8_row_scale.valid() && (kk % nvfp4::kNvfp4KAlign) == 0u && (n % 16u) == 0u) {
+            Q4_TRY(try_fp8(wt.fp8_w, wt.fp8_row_scale));
+            if (*handled) return Status::Ok();
+        }
+        nvfp4::Nvfp4DenseMmaArgs na{};
+        na.x = sc.normed.view(); // size / shape metadata only: prequantized_x => `x` is not read
+        na.w = wt.w; na.s_block = wt.s_block; na.s_tensor = wt.s_tensor; na.y = sc.hd.view();
+        na.x_fp8 = sc.m_fp8_x.view(); na.x_scale = sc.m_fp8_xs.view(); na.raw_f32 = sc.m_fp8_raw.view();
+        na.w_fp8_scratch = sc.m_nvfp4_wfp8.view(); na.w_row_scale_scratch = sc.m_nvfp4_wrs.view();
+        na.rows = rows; na.n = n; na.k = kk; na.tensor_scale = 1.0f; na.prequantized_x = true;
+        Status pe;
+        *handled = nvfp4::nvfp4_dense_gemm_w4a8(*stream, na, &pe);
+        return pe;
     }
 
     // v0.11 (rollback STATOR_NO_V11_HC_FUSE=1, re-read per call): fused qw4_hc_up_mix_nvfp4 only where the unfused
