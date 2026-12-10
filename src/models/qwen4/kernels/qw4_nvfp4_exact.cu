@@ -2435,13 +2435,14 @@ __device__ __forceinline__ void qw4n_v18_meta(Qw4nV16Meta& meta, const int32_t* 
 }
 
 // Exactly NR active rows: activation offsets read from the block's __shared__ meta.xoff[a] at each use (never held in
-// registers across the pass loop), V2 dot, gate_up epilogue (== qw4n_v16_gate_up_rows).
+// registers across the pass loop), V2 dot, gate_up epilogue (== qw4n_v16_gate_up_rows). The epilogue-only values
+// (tensor scales from the block's __shared__ s_st, output row n0 / stride G) are materialized AFTER the dot, by the
+// storing lanes only, so they hold no registers across the pass loop.
 template <uint32_t N, uint32_t NR>
 __device__ __forceinline__ void qw4n_v18_gate_up_rows(const Qw4nV18Mat (&mats)[2][N], const uint4* sx,
                                                       const uint16_t* x, const Qw4nV16Meta& meta, uint32_t mode,
                                                       uint32_t k, uint32_t li, uint32_t L, Qw4nV18Pipe<2u, N>& pf,
-                                                      uint32_t n0, uint32_t G, float stg, float stu, uint32_t K,
-                                                      uint32_t d_ff, uint16_t* h) {
+                                                      const float (&s_st)[2], uint32_t K, uint32_t d_ff, uint16_t* h) {
     const Qw4nV18XoffSmem xof{meta.xoff};
     const Qw4nV16X        xc = qw4n_v18_xsrc<NR>(sx, x, xof, k);
     float                 v[2][N][NR];
@@ -2449,6 +2450,10 @@ __device__ __forceinline__ void qw4n_v18_gate_up_rows(const Qw4nV18Mat (&mats)[2
     if (li != 0u) {
         return; // only group lane 0 holds the row totals
     }
+    const float    stg = s_st[0];
+    const float    stu = s_st[1];
+    const uint32_t G   = kQw4V16Threads / L;
+    const uint32_t n0  = blockIdx.x * (N * G) + threadIdx.x / L; // == the kernel's n0 (same expression)
 #pragma unroll
     for (uint32_t j = 0u; j < N; ++j) {
         const uint32_t n = n0 + j * G;
@@ -2508,6 +2513,7 @@ __global__ void qw4_nvfp4_moe_gate_up_v18(const uint16_t* x, const int32_t* ids,
     constexpr uint32_t N = (MAX_R <= 1u) ? ::stator::qwen4::nvfp4::detail::kNvfp4V18GateUpNSmall
                                          : ::stator::qwen4::nvfp4::detail::kNvfp4V18GateUpNLarge;
     __shared__ Qw4nV16Meta  meta;
+    __shared__ float        s_st[2]; // st_gate[e], st_up[e] (read by the storing lanes in the epilogue only)
     extern __shared__ uint4 sx[];
     const uint32_t          K = qw4_minu(p.top_k, 16u);
     int32_t                 e = -1;
@@ -2515,21 +2521,25 @@ __global__ void qw4_nvfp4_moe_gate_up_v18(const uint16_t* x, const int32_t* ids,
         return; // block-uniform
     }
     const uint32_t L  = lanes; // 2..32
-    const uint32_t G  = kQw4V16Threads / L;
     const uint32_t li = threadIdx.x & (L - 1u);
-    const uint32_t n0 = blockIdx.x * (N * G) + threadIdx.x / L;
     Qw4nV18Mat     mats[2][N];
+    {
+        const uint32_t G  = kQw4V16Threads / L;
+        const uint32_t n0 = blockIdx.x * (N * G) + threadIdx.x / L; // recomputed by the epilogue (not kept live)
 #pragma unroll
-    for (uint32_t j = 0u; j < N; ++j) {
-        const uint64_t row = uint64_t(e) * p.d_ff + qw4_minu(n0 + j * G, p.d_ff - 1u);
-        mats[0][j]         = qw4n_v18_mat(w.w_gate, w.sb_gate, row, p.d_model);
-        mats[1][j]         = qw4n_v18_mat(w.w_up, w.sb_up, row, p.d_model);
+        for (uint32_t j = 0u; j < N; ++j) {
+            const uint64_t row = uint64_t(e) * p.d_ff + qw4_minu(n0 + j * G, p.d_ff - 1u);
+            mats[0][j]         = qw4n_v18_mat(w.w_gate, w.sb_gate, row, p.d_model);
+            mats[1][j]         = qw4n_v18_mat(w.w_up, w.sb_up, row, p.d_model);
+        }
     }
     Qw4nV18Pipe<2u, N> pf;
     qw4n_v18_prefetch<2u, N>(mats, li, p.d_model >> 5, pf); // in flight across the meta + staging barriers
-    const bool  st_lane = li == 0u;
-    const float stg     = st_lane ? w.st_gate[e] : 0.0f;
-    const float stu     = st_lane ? w.st_up[e] : 0.0f;
+    if (threadIdx.x == 0u) {
+        // Published by the __syncthreads() inside qw4n_v18_meta below (no extra barrier).
+        s_st[0] = w.st_gate[e];
+        s_st[1] = w.st_up[e];
+    }
     qw4n_v18_meta<MAX_R>(meta, ids, e, union_count, p, K, false, p.x_stride);
     const uint32_t n_act = meta.n_act;
     if (n_act == 0u) {
@@ -2537,38 +2547,38 @@ __global__ void qw4_nvfp4_moe_gate_up_v18(const uint16_t* x, const int32_t* ids,
     }
     const uint32_t mode = qw4n_v16_stage(sx, x, meta.xoff, n_act, p.d_model, true);
     if constexpr (MAX_R == 1u) {
-        qw4n_v18_gate_up_rows<N, 1u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+        qw4n_v18_gate_up_rows<N, 1u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, s_st, K, p.d_ff, h);
     } else if constexpr (MAX_R == 2u) {
         if (n_act == 1u) {
-            qw4n_v18_gate_up_rows<N, 1u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+            qw4n_v18_gate_up_rows<N, 1u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, s_st, K, p.d_ff, h);
         } else {
-            qw4n_v18_gate_up_rows<N, 2u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+            qw4n_v18_gate_up_rows<N, 2u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, s_st, K, p.d_ff, h);
         }
     } else if constexpr (MAX_R == 3u) {
         switch (n_act) { // block-uniform
             case 1u:
-                qw4n_v18_gate_up_rows<N, 1u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+                qw4n_v18_gate_up_rows<N, 1u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, s_st, K, p.d_ff, h);
                 break;
             case 2u:
-                qw4n_v18_gate_up_rows<N, 2u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+                qw4n_v18_gate_up_rows<N, 2u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, s_st, K, p.d_ff, h);
                 break;
             default:
-                qw4n_v18_gate_up_rows<N, 3u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+                qw4n_v18_gate_up_rows<N, 3u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, s_st, K, p.d_ff, h);
                 break;
         }
     } else {
         switch (n_act) { // block-uniform
             case 1u:
-                qw4n_v18_gate_up_rows<N, 1u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+                qw4n_v18_gate_up_rows<N, 1u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, s_st, K, p.d_ff, h);
                 break;
             case 2u:
-                qw4n_v18_gate_up_rows<N, 2u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+                qw4n_v18_gate_up_rows<N, 2u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, s_st, K, p.d_ff, h);
                 break;
             case 3u:
-                qw4n_v18_gate_up_rows<N, 3u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+                qw4n_v18_gate_up_rows<N, 3u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, s_st, K, p.d_ff, h);
                 break;
             default:
-                qw4n_v18_gate_up_rows<N, 4u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+                qw4n_v18_gate_up_rows<N, 4u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, s_st, K, p.d_ff, h);
                 break;
         }
     }
