@@ -1,42 +1,39 @@
 # `stator` — Working State
 
-**Updated:** 2026-12-10 (v0.18.0 shipped on `spark2` GB10)
+**Updated:** 2026-12-10 (`v0.19.0` shipped on `spark2` GB10)
 
 ## Current Focus
-- **`v0.18.0` shipped & verified** on `main` (tag `v0.18.0`): 9 `c=1` decode & MTP optimizations kept behind live `STATOR_NO_V18_*` rollback flags, 3 losing/regressive candidates (`HEAD_2BIT`, `MOE_COMBINE_DECODE`, `SUFFIX_CASCADE`) pruned cleanly via paired `A-B-B-A` + live `localeval` + `GSM8K-50`.
-- **Headline `v0.18.0` live `localeval` (`spark2` GB10, `thinking=off`, `--spec off` / `--spec mtp`):**
-  - **Decode (`c=1` `--spec mtp`):** `124t` **`126.0 tok/s`** (`126.9` srv, **`+15.6%`** srv, `198.2` peak), `1K` **`123.7 tok/s`** (`183.6` peak), `4K` **`116.2 tok/s`** (`117.1` srv, **`+8.1%`**, `174.8` peak), `32K` (`33,891t`) **`115.0 tok/s`** (`108.8` srv, `177.2` peak).
-  - **Decode (`c=1` `--spec off`):** `126t` **`103.7 tok/s`** (`93.1` srv, `151.9` peak), `1K` `91.0` (`91.7` srv), `4K` **`86.6 tok/s`** (`87.4` srv, **`+8.3%`**), `32K` (`33,866t`) **`87.8 tok/s`** (`84.7` srv, **`+11.1%` cli / `+6.5%` srv**).
-  - **Prefill (`--spec off`):** `126t` `677 tok/s` (`0.19 s`), `1K` `2,591 tok/s` (`0.39 s`, `4,363` marg), `4K` **`4,942 tok/s`** (`5,019` srv, `0.83 s`, **`7,004` marg**), `32K` **`4,759 tok/s`** (`7.12 s` TTFT).
-  - **Batch (`--spec off`):** `c=4` **`127.7 tok/s`**, `c=16` `160.3 tok/s` (raw `stator-bench` `c=16`: `198.0–198.4` vs `195.5`).
-  - **Accuracy & Parity:** **`GSM8K-50` = `0.980` (`49/50`, `98.3 s` wall, `159.2` inc. dec — `-4.6 s` & `+9.7 tok/s` vs `v0.17.0`, `0` errors, `72.7%` accept `9,365/12,874`)**; **`KL21` `short 0.207363` (`0.232107` autotuned `tool_use`) / `long 0.118485–0.123325`** (`0` nonfinite); **`T=0` `off == mtp` `Stage 2 c=1` `4/4` & `Stage 3` (`STATOR_NO_V08_MTP_AUTO_BATCH=1`) `c=1` `4/4` & `c=4` `4/4` vs `off c=1`**.
+- **`v0.19.0` shipped & verified** on `main` (tag `v0.19.0`): 5 optimizations kept behind live `STATOR_NO_V19_*` rollback flags (`c=1` speculative `R=5/6` `v18` exact kernels, confidence-adaptive `K<=5`, fast top-2 draft head, plus prefill `CHUNK8192` and `0`-bit exact `FP8_EPILOGUE_V2`), while 3 tested alternatives (`NF3_G32`, `QSA_UNION_BR4`, `MOE_FP4_MMA` `kTerms=2`/`kTerms=3`) were cleanly pruned by paired `A-B-B-A` + `KL21` gates.
+- **Headline `v0.19.0` live `localeval` & raw `stator-bench` (`spark2` GB10, `thinking=off`):**
+  - **Decode (`c=1` `--spec mtp`):** `124t` **`169.6 tok/s`** (`+34.6%` vs `v0.18` `126.0`, `261.2` peak / `281.8` max), `1K` **`133.6 tok/s`** (`+8.0%`, `172.6` peak), `4K` `113.8 tok/s` (`470.4` max peak), `32K` (`33,915t`) `113.8 tok/s` (`236.3` rep1, `381.0` max peak).
+  - **Raw `stator-bench` `c=1` MTP (`4,096` ctx, `gen=256`):** **`231.8 / 239.9 tok/s`** (`eff=5.15–5.31`, **`+12.5%`** vs `v0.18` `207.3 / 213.3`); fixed `K=4` **`+20.8%`** (`196.0 / 212.8` vs `161.5 / 176.2`), fixed `K=5` **`+35.1%`** (`230.7 / 221.9` vs `170.8 / 166.3`).
+  - **Decode (`c=1` `--spec off`):** `126t` `92.1 tok/s` (`92.9` srv), `1K` `89.8 tok/s` (`90.5` srv), `4K` `85.8 tok/s` (`86.5` srv), `32K` (`33,892t`) `83.4 tok/s` (`83.9` srv).
+  - **Prefill (`--spec off`):** `126t` `686 tok/s` (`0.18 s`), `1K` **`3,010 tok/s`** (`+16.2%`, `0.33 s`, `5,853` marg), `4K` `4,629 tok/s` (`4,988` rep3; raw `stator-bench` **`5,153–5,187 tok/s`** vs `5,108–5,132`), `32K` (`33,892t`) **`4,811 tok/s`** (`4,863` max, `7.04 s` TTFT; raw `stator-bench` **`4,849–4,931 tok/s`**).
+  - **Batch (`--spec off` / `--spec mtp`):** `c=4` **`129.4`** / **`125.4 tok/s`** (`+1.3%` / `+4.8%`), `c=16` `159.1` / `154.2 tok/s`.
+  - **Accuracy & Parity:** **`GSM8K-50` = `0.980` (`49/50`, `99.0 s` wall, `158.2` inc. dec, `0` errors)**; **`KL21` `short 0.207363` / `long 0.118485`** (`0` nonfinite); **Live `T=0` HTTP `off == mtp`: `4/4`**.
 
-## Completed & Key Decisions (`v0.18.0`)
-- **Kept Optimizations (`9`, each behind live `STATOR_NO_V18_*=1` rollback):**
-  1. `QSA_SCORE_MULTI` (`STATOR_NO_V18_QSA_SCORE_MULTI`): `qw4_qsa_score_multi_ctrl` 32-group SMEM tile scored across `R` rows (`REG:53 STACK:0`; `+3.8%` `off 4096`).
-  2. `QSA_ATTN_V2` (`STATOR_NO_V18_QSA_ATTN_V2`): `qw4_attn_decode_ctrl_v2` `H_cta=2` GQA + 2-stage `cp.async.cg` SMEM ring (`STACK:0`; `+2.5%` `off 4096`; combined QSA wins `+6.7%` `off 4096` and `+15–17 tok/s` `mtp 4096`).
-  3. `NVFP4_GEMV_V2` (`STATOR_NO_V18_NVFP4_GEMV_V2`): `qw4_nvfp4_gemv_v18<1..4>` (`__shfl_down_sync` `L<=32`, 4B scale superpass, `REG:95..128 STACK:0 LOCAL:0`).
-  4. `MOE_EXACT_V2` (`STATOR_NO_V18_MOE_EXACT_V2`): `qw4_nvfp4_moe_{gate_up,down}_v18<1..4>` (`REG:92..128 STACK:0 LOCAL:0`; combined with `NVFP4_GEMV_V2` gives `+2.8–7.0 tok/s` in `mtp` `211.9` vs `204.9`).
-  5. `MTP_ADAPT_K3` (`STATOR_NO_V18_MTP_ADAPT_K3`): Per-request `AdaptiveK3Tracker` (`K=2<->3` per-request Q16 EWMA isolated across concurrency; verified `0.980` GSM8K-50 & `0` cross-request drift in `prop_mtp_parity --gpu` `== 11 ==`).
-  6. `MTP_CHAIN_GRAPH` (`STATOR_NO_V18_MTP_CHAIN_GRAPH`): `encode_mtp_chain_graph` + `qw4_mtp_chain_ctrl` (`REG:40 STACK:0`) single-graph draft chain for `K=1..7`.
-  7. `HC_UP_V3` (`STATOR_NO_V18_HC_UP_V3`): `uint4` staging on Po2 `rank >= 8` in `qw4_hc_up_mix_v2` (`STACK:0`).
-  8. `GDN_REC_V2` (`STATOR_NO_V18_GDN_REC_V2`): Fused `khat`/`qhat` L2 reductions in `qw4_gdn_recurrent<8, true>` (`REG:64 STACK:0`).
-  9. `BF16_GEMV_V2` (`STATOR_NO_V18_BF16_GEMV_V2`): `kParRed` parallel reduction across `qw4_bf16_gemv_{smalln,pair}` (`REG:37..56 STACK:0`; combined GDN/HC/BF16 wins `+2.1–3.3 tok/s` `mtp` and `+2.7` `c=16`).
-- **Verification & Telemetry (`spark2` GB10, `fleetq #17872/#17888/#17932`):**
-  - Build (`-DSTATOR_WERROR=ON`, `-j4`, CUDA `13.0.88`): `0` warnings; `./scripts/check_kernel_prefixes.sh`: OK; `0 TCGEN|UTMA`, `0 .ftz`, `STACK:0`/`LOCAL:0` on all kept `v0.18` kernels.
-  - `ctest`: `22/22 PASS` (`85.65 s` post-prune). Real-bundle `prop_mtp_parity --gpu`: `== 11 ==` all `20/20 PASS` (`== 5 ==` has 4 pre-existing `spec-off c=4` batch-vs-`c=1` diffs reproduced identically with all `v0.18` flags `=1`).
-  - `compute-sanitizer`: `memcheck` `0` errors across all 5 property suites (`prop_nvfp4_kernels` `trials=1` `1,017/1,017`) + `test_qwen4_kernels` (`decode_tail_v18`, `fp8row_parity`) + `test_qwen4_nvfp4`; `racecheck` `0` hazards across `prop_mtp_parity` (`45/45` final), `prop_qwen4_prefill` (`592/592`), `prop_qwen4_kernels` (`103/103`), `prop_batch_longctx`, `test_qwen4_nvfp4` (`323/323`), and `test_qwen4_kernels decode_tail_v18` (`24/24`).
-  - Telemetry: `earlyoom` active, `MemAvailable = 36–38 GiB` during `stator-serve` (`--kv-budget-gb 14`), `2398–2405 MHz`, `47–64 °C`, `13.74–16.05 W`.
-  - `localeval` `unanimis` runs: `51b7b414` (`off`), `fed7d45f` (`off-32k`), `79820bc0` (`mtp-final`), `103eb797` (`mtp-32k-final`), `edccb783` (`mtp-gsm8k50-final`).
-- **Prior Baseline:** `v0.17.0` (`85819c1`).
+## Completed & Key Decisions (`v0.19.0`)
+- **Kept Optimizations (`5`, each behind live `STATOR_NO_V19_*=1` rollback):**
+  1. `R56_V18_EXACT` (`STATOR_NO_V19_R56_V18_EXACT`): Extended `qw4_nvfp4_gemv_v18<5|6>` and fused `qw4_nvfp4_moe_{gate_up,down}_v18<5|6>` (`__shared__` base/epilogue metadata + half-quarter `dq4` eliminating all stack spills: `REG:127–128 STACK:0 LOCAL:0`) so `K=4,5` (`R=5,6`) verify never falls back to `v16<8>`.
+  2. `MTP_CONF_DEPTH` (`STATOR_NO_V19_MTP_CONF_DEPTH`): Per-request confidence-adaptive `AdaptiveConfMtpController` (`qwen4_mtp_opt.{hpp,cpp}`) scaling speculative depth dynamically up to `K <= 5` (`R <= 6`) based on draft runner-up probability margin & accept rate.
+  3. `MTP_DRAFT_FAST` (`STATOR_NO_V19_MTP_DRAFT_FAST`): Fit-grid top-2 margin head (`qw4_head_screen.cu`) + streamlined single-graph MTP chain (`qwen4_graph.cpp`).
+  4. `CHUNK8192` (`STATOR_NO_V19_CHUNK8192`): Doubled `kMaxPassRows` from `4096` to `8192` (`qwen4_constants.hpp`, `qwen4_backend.cpp`, `qwen4_graph.cpp`, `main_bench.cpp`), halving `32K` weight reloads from `8 -> 4` passes at `~1 GiB` extra scratch (`79 GiB` raw / `36 GiB` live free).
+  5. `FP8_EPILOGUE_V2` (`STATOR_NO_V19_FP8_EPILOGUE_V2`): `0`-bit exact specialized `hc_count==4` epilogue (`qw4_fp8row_mma.cu`) and `qw4_moe_combine_vec8_v2` (`qw4_fp8b128_moe_exact.cu`, `REG:80 STACK:0 LOCAL:0`), verified bit-identical to v0.18 in `prop_nvfp4_kernels` P20d/P20e.
+- **Verification & Telemetry (`spark2` GB10):**
+  - Build (`-DSTATOR_WERROR=ON`, `-j4`, CUDA `13.0.88`): `0` warnings; `./scripts/check_kernel_prefixes.sh`: OK.
+  - `ctest`: `22/22 PASS` post-merge (`100%`). Real-bundle `prop_mtp_parity --gpu`: `18/18` `== 14 ==` (`v0.19`) checks and `20/20` `== 11 ==` (`v0.18`) checks pass (`114/118` total; same 4 pre-existing `== 5 ==` `--spec off c=4` batch diffs from `v0.18.0`).
+  - `compute-sanitizer`: `memcheck` `0` errors across `prop_mtp_parity` (`68/68`), `prop_nvfp4_kernels --trials 1` (`1,332/1,332`), `prop_qwen4_prefill`, and `prop_batch_longctx`; `racecheck` `0` hazards across `prop_mtp_parity`, `prop_nvfp4_kernels --trials 1` (Phase 1 `1,096/1,096`), `prop_qwen4_prefill` (`695/695`), `test_qwen4_prefill_mma`, `test_qwen4_kernels`, and `test_qwen4_nvfp4`.
+  - Telemetry: `earlyoom` active, `MemAvailable = 36 GiB` (`stator-serve` `--kv-budget-gb 14`) / `79 GiB` (`stator-bench`), `2398–2405 MHz`, `45–62 °C`, `12.2–38.7 W`.
+  - `localeval` `unanimis` runs: `8713d06e` (`v19-final-off`), `3db9aaec` (`v19-final-mtp`), `7bbe2da5` (`v19-final-mtp-gsm8k50`).
+- **Prior Baseline:** `v0.18.0` (`6e74db6`).
 
-## Reverted Losers (`v0.18.0`)
-| Candidate | Result in Paired A-B-B-A / Live Eval | Disposition |
+## Rejected / Reverted Experiments (`v0.19.0`)
+| Candidate | Result in Paired A-B-B-A / Quality Gate | Disposition |
 |---|---|---|
-| `HEAD_2BIT` | Slowed `off 128` (`89.9` vs `91.8`), `off 4096` (`81.15` vs `85.6`, `-4.5 tok/s`), `mtp 4096` (`189` vs `211`), drifted `KL21 short` (`0.2331` vs `0.2074`), +`149 MB` | Pruned (`2bc3eb7`) |
-| `MOE_COMBINE_DECODE` | Slower across `off 4096` (`85.6` vs `85.9`), `mtp 128` (`142.4/160.2` vs `160.7`), and `c=16` (`194.7` vs `198.2`) | Pruned (`2bc3eb7`) |
-| `SUFFIX_CASCADE` | Only `23.0%` live acceptance (`257/1118`) and slower `GSM8K-50` (`154.4` vs `159.9`) & `4K` (`185.5` vs `192.5`) | Pruned (`5b5f446`) |
+| `NF3_G32` (`3.25 bpw` 3-bit expert quant) | `KL21 short` drifted `+44%` (`0.2994` vs `0.2074`), decode slower than `NVFP4_G16` (`81.2–84.1` vs `86.7–86.8` off; `194.1–206.1` vs `207.3–213.3` mtp) because scalar 3-bit funnel-shift unpack loses to `SM121` hardware `cvt.rn.f16x2.e2m1x2` + `uint4` loads | Rejected & removed (worktree + temp bundle) |
+| `QSA_UNION_BR4` (`4`-row sparse union QSA prefill) | `racecheck`-clean (`695/695`), flat at 4K (`5,054–5,103` vs `5,075–5,092`), **`-5.8%` slower at 32K** (`4,546–4,581` vs `4,821–4,859 tok/s` for `BR=2`) due to larger union key sets, halved `TcBc=32` tile, and `REG:120/121` (vs `BR=2` `REG:68/85`) | Pruned (worktree removed) |
+| `MOE_FP4_MMA` (`kTerms=2` / `kTerms=3` `cp.async.cg` default-ON) | `kTerms=2` + `FP8_EPILOGUE_V2` hit `5,151–5,174` (4K) / `4,872–4,919` (32K) but **`KL21 short = 0.228714`** failed `<= 0.215` gate; `kTerms=3` passed `KL21` (`0.2041`) but was flat/slower than `W4A8 + EPILOGUE_V2` (`5,101–5,115` vs `5,138–5,154`; `4,839–4,841` vs `4,851–4,867`) | Pruned from `qw4_nvfp4_*` before merge |
 
 ## Next Steps
-- Investigate why batched `--spec off c=4` diverges from `c=1` on real 35B weights (`prop_mtp_parity --gpu` `== 5 ==`) and close the `c=4`/`c=16` HTTP vs raw gap (`160.3` vs `198.2`).
-- Evaluate `DP=2` / `TP=2` ConnectX-7 RoCE scaling across `spark1` + `spark2`.
+- **Remaining Prefill Headroom (`32K` ~`4.8K–4.9K` vs `213 TFLOPS` FP8 / `273 GB/s` DRAM):** Attack `GDN` prefill (`14.9%` of 32K `nsys`: `chunk_prep_bf16_tc` + `chunk_scan_bf16_tc`) and `hc_norm_quant_inj` + `bf16_to_fp8_row_reg` fusion (`5.1%`).
+- **Remaining `c=1` Headroom:** Investigate why `c=1` MTP acceptance on high-entropy prompts limits `localeval` 1K–32K (`114–134 tok/s`) vs structured code/reasoning (`231–240 tok/s` raw, `470 tok/s` burst), plus fix the pre-existing `spec-off c=4` batch-vs-`c=1` divergence (`prop_mtp_parity --gpu` `== 5 ==`) and scale across 2× DGX Spark (`TP=2` / `DP=2` over ConnectX-7 RoCE).
