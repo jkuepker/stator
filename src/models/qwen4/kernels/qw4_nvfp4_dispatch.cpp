@@ -6,6 +6,8 @@
 // vec16 routing of the exact GEMV / routed experts, nvfp4_gemv_multi_exact and nvfp4_swiglu_gemv_exact. v0.11.0:
 // STATOR_NO_V11_{B16_GEMV, GROUPED_V16, R1_MOE_TUNING, W4A8_FAST} flags, rows == 1 union skip in nvfp4_moe_exact,
 // rows <= 8 pair router / rows <= 16 fused NVFP4 shared SwiGLU in nvfp4_moe_mma (BITWISE == the sequences replaced).
+// v0.18.0: STATOR_NO_V18_{NVFP4_GEMV_V2, MOE_EXACT_V2} flags (nvfp4_gemv_v2_enabled / moe_exact_v2_enabled), consumed by
+// the vec16 launchers in qw4_nvfp4_exact.cu for rows 1..4 (V2 kernels, BITWISE == the rollback).
 //
 // Ordering guarantees: every view is validated for the full row count BEFORE the first launch, and the combine
 // (+ fused HcWrite), the only caller-visible write, is always the last launch.
@@ -551,6 +553,25 @@ bool moe_down_ares_enabled() noexcept {
 
 bool moe_raw_ring_enabled() noexcept {
     return !env_value_disables(std::getenv(kMoeRawRingDisableEnv));
+}
+
+// v0.18.0 vec16 V2 exact decode / verify rollback flags (read by launch_nvfp4_gemv_v16 / launch_nvfp4_moe_*_v16 on
+// every launch; CUDA Graph captures read them on the host at capture time), never cached in a static. Either value
+// yields BITWISE identical outputs (same per-row sequence), so toggling them can never break G0 / T = 0 spec parity.
+// Spelling (v0.18.0 flags ONLY, unlike env_value_disables' allowlist): set && != "0" disables, i.e. unset or "0"
+// keeps V2, any other value ("1", "yes", "false", "" ...) selects the rollback.
+namespace {
+bool v18_env_disables(const char* v) noexcept {
+    return v != nullptr && std::strcmp(v, "0") != 0;
+}
+} // namespace
+
+bool nvfp4_gemv_v2_enabled() noexcept {
+    return !v18_env_disables(std::getenv(kNvfp4GemvV2DisableEnv));
+}
+
+bool moe_exact_v2_enabled() noexcept {
+    return !v18_env_disables(std::getenv(kMoeExactV2DisableEnv));
 }
 
 bool hw_fp4_mma_enabled() noexcept {

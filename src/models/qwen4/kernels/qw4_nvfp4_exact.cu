@@ -1975,6 +1975,633 @@ __global__ void qw4_nvfp4_moe_down_v16(const uint16_t* hsrc, const int32_t* ids,
     }
 }
 
+// ===============================================================================================================
+// v0.18.0 vec16 V2 exact engine (qw4_nvfp4_gemv_v18<R>, qw4_nvfp4_moe_{gate_up,down}_v18<R>, R = 1..4, L <= 32;
+// STATOR_NO_V18_NVFP4_GEMV_V2 / STATOR_NO_V18_MOE_EXACT_V2 rollback -> the v0.9.0 kernels above, BITWISE identical).
+//
+// Per-row arithmetic == qw4n_v16_body + qw4n_v16_reduce (L <= 32) exactly: lane slot li of an L-lane group owns chunks
+// c = li + p L (pass p ascending); acc0 = fmaf(w[j], x[j], acc0) over chunk elements 0..15, acc1 over 16..31;
+// v = __fadd_rn(acc0, acc1); L-lane tree with partner offsets L/2..1. Weights are the identical exact FP16 products
+// (same cvt.rn.f16x2.{e2m1x2,e4m3x2} + mul.rn.f16x2 on the same bytes), activations the identical exact BF16 -> FP32
+// widenings (any staging mode). No intermediate value is ever rounded to BF16 before the contract's epilogue.
+// What changes (load schedule / work split only):
+//   (a) N output rows per lane group (rows n0 + j G, G = 256 / L, j < N): every activation quarter is loaded once per
+//       lane and applied to all NM * N (matrix, row) pairs.
+//   (b) Qw4nV18Pipe: the pass-0 weight chunk and superpass-0 scale word of every (matrix, row) are issued BEFORE the
+//       routing-meta / staging barriers; afterwards one chunk (next pass) and one scale word (next superpass) per
+//       (matrix, row) stay in flight.
+//   (c) block scales: scale word i (4 bytes, `__ldcs`) = E4M3 pairs of chunks 2 i (low half) and 2 i + 1 (high half).
+//       Superpass sp = passes 2 sp, 2 sp + 1; lane li loads word sp L + li; pass p reads its pair from group lane
+//       ((p & 1) L + li) / 2, halfword li & 1 (width-L `__shfl_sync`). The pass loop runs ceil(K / 32 / L) times for
+//       EVERY lane (group- and warp-uniform: L is block-uniform) and `c < nchunks` only predicates the FMAs, so every
+//       shuffle is converged. Needs a 4-byte aligned s_block (host-checked; k % 64 == 0 keeps every row aligned).
+//   (d) reduction: `__shfl_down_sync` partner li + off. For li < off, li ^ off == li + off, so by induction over
+//       off = L/2..1 the value at group lane li == 0 is BITWISE the v0.9.0 xor-butterfly total (same operands, same
+//       operand order). Other lanes hold partial sums: ONLY li == 0 may read the result (it is the only storing lane).
+//   (e) GEMV: row offsets a * x_stride in registers (no `s_xoff` table / barrier), no `s_red` array.
+// ===============================================================================================================
+
+// One weight row as seen by a V2 lane: chunk c = w[c] (16 B); scale word i = s_block bytes 4 i..4 i + 3.
+struct Qw4nV18Mat {
+    const uint4*    w;
+    const uint32_t* sb;
+};
+
+__device__ __forceinline__ Qw4nV18Mat qw4n_v18_mat(const uint8_t* w, const uint8_t* sb, uint64_t row, uint32_t k) {
+    Qw4nV18Mat m;
+    m.w  = reinterpret_cast<const uint4*>(w + row * (k >> 1));      // 16-byte aligned (k % 64 == 0, w 16B aligned)
+    m.sb = reinterpret_cast<const uint32_t*>(sb + row * (k >> 4)); // 4-byte aligned (k / 16 % 4 == 0, host-checked base)
+    return m;
+}
+
+// In-flight loads of every (matrix m, row j): the next pass's weight chunk and the next superpass's scale word.
+template <uint32_t NM, uint32_t N>
+struct Qw4nV18Pipe {
+    uint4    q[NM][N];
+    uint32_t s[NM][N];
+};
+
+// Issues pass 0 (chunk li) and superpass 0 (scale word li) of every (matrix, row). Called before any barrier.
+template <uint32_t NM, uint32_t N>
+__device__ __forceinline__ void qw4n_v18_prefetch(const Qw4nV18Mat (&mats)[NM][N], uint32_t li, uint32_t nchunks,
+                                                  Qw4nV18Pipe<NM, N>& pf) {
+#pragma unroll
+    for (uint32_t m = 0u; m < NM; ++m) {
+#pragma unroll
+        for (uint32_t j = 0u; j < N; ++j) {
+            pf.q[m][j] = (li < nchunks) ? __ldcs(mats[m][j].w + li) : make_uint4(0u, 0u, 0u, 0u);
+            pf.s[m][j] = (2u * li < nchunks) ? __ldcs(mats[m][j].sb + li) : 0u;
+        }
+    }
+}
+
+// qw4n_v16_stage for exactly NR rows at register offsets xo[a] (GEMV: a * x_stride): same mode selection (from the
+// launch's %dynamic_smem_size), same staged values / swizzle, unrolled rows (no dynamic indexing of xo).
+template <uint32_t NR>
+__device__ __forceinline__ uint32_t qw4n_v18_stage(uint4* smem, const uint16_t* x, const uint64_t (&xo)[NR],
+                                                   uint32_t k) {
+    const uint64_t dyn  = qw4n_dynamic_smem_bytes();
+    const uint64_t need = uint64_t(NR) * k * 2u; // BF16 bytes
+    if (need > dyn) {
+        return kQw4V16XGlb;
+    }
+    if (2u * need <= dyn) {
+        float4*        d4  = reinterpret_cast<float4*>(smem);
+        const uint32_t nf4 = k >> 2; // float4 per row
+#pragma unroll
+        for (uint32_t a = 0u; a < NR; ++a) {
+            const uint32_t* x32 = reinterpret_cast<const uint32_t*>(x + xo[a]);
+            float4*         dr  = d4 + a * nf4;
+            for (uint32_t i = threadIdx.x; i < nf4; i += blockDim.x) {
+                const uint32_t lo = __ldg(&x32[2u * i]);
+                const uint32_t hi = __ldg(&x32[2u * i + 1u]);
+                dr[qw4n_v16_f32_slot(i >> 3, i & 7u)] =
+                    make_float4(__uint_as_float(lo << 16), __uint_as_float(lo & 0xFFFF0000u),
+                                __uint_as_float(hi << 16), __uint_as_float(hi & 0xFFFF0000u));
+            }
+        }
+        __syncthreads();
+        return kQw4V16XF32;
+    }
+    const uint32_t nu4 = k >> 3; // uint4 per row
+#pragma unroll
+    for (uint32_t a = 0u; a < NR; ++a) {
+        const uint16_t* xr  = x + xo[a];
+        uint4*          dr  = smem + a * nu4;
+        const bool      x16 = (reinterpret_cast<uintptr_t>(xr) & 15u) == 0u;
+        for (uint32_t i = threadIdx.x; i < nu4; i += blockDim.x) {
+            uint4 xq;
+            if (x16) {
+                xq = __ldg(reinterpret_cast<const uint4*>(xr) + i);
+            } else {
+                const uint32_t* x32 = reinterpret_cast<const uint32_t*>(xr) + uint64_t(i) * 4u;
+                xq = make_uint4(__ldg(&x32[0]), __ldg(&x32[1]), __ldg(&x32[2]), __ldg(&x32[3]));
+            }
+            dr[qw4n_v16_bf16_slot(i >> 2, i & 3u)] = xq;
+        }
+    }
+    __syncthreads();
+    return kQw4V16XBF16;
+}
+
+// Activation source of NR rows at register offsets xo[a] (the body reads xo directly; xc.xoff is unused).
+template <uint32_t NR>
+__device__ __forceinline__ Qw4nV16X qw4n_v18_xsrc(const uint4* smem, const uint16_t* x, const uint64_t (&xo)[NR],
+                                                  uint32_t k) {
+    Qw4nV16X xc;
+    xc.sf   = reinterpret_cast<const float4*>(smem);
+    xc.su   = smem;
+    xc.xg   = x;
+    xc.xoff = nullptr;
+    xc.k    = k;
+    xc.x16  = 0u;
+#pragma unroll
+    for (uint32_t a = 0u; a < NR; ++a) {
+        if ((reinterpret_cast<uintptr_t>(x + xo[a]) & 15u) == 0u) {
+            xc.x16 |= 1u << a;
+        }
+    }
+    return xc;
+}
+
+// Per-lane partial sums v[m][j][a] = acc0 + acc1 of NM matrices x N rows against NR activation rows (see (a)-(c)).
+template <uint32_t NM, uint32_t N, uint32_t NR, uint32_t MODE>
+__device__ __forceinline__ void qw4n_v18_body(const Qw4nV18Mat (&mats)[NM][N], const Qw4nV16X& xc,
+                                              const uint64_t (&xo)[NR], uint32_t li, uint32_t L,
+                                              Qw4nV18Pipe<NM, N>& pf, float (&v)[NM][N][NR]) {
+    const uint32_t nchunks = xc.k >> 5;
+    const uint32_t npass   = (nchunks + L - 1u) / L; // identical for every lane of the warp
+    const uint32_t rs      = (MODE == kQw4V16XF32) ? (xc.k >> 2) : (xc.k >> 3);
+    const uint32_t hw_sh   = (li & 1u) << 4;         // halfword of the scale word holding this lane's pair (c & 1)
+    uint64_t       go[NR];
+    float          a0[NM][N][NR];
+    float          a1[NM][N][NR];
+    uint32_t       sw[NM][N];
+#pragma unroll
+    for (uint32_t a = 0u; a < NR; ++a) {
+        go[a] = (MODE == kQw4V16XGlb) ? xo[a] : 0ull;
+#pragma unroll
+        for (uint32_t m = 0u; m < NM; ++m) {
+#pragma unroll
+            for (uint32_t j = 0u; j < N; ++j) {
+                a0[m][j][a] = 0.0f;
+                a1[m][j][a] = 0.0f;
+            }
+        }
+    }
+#pragma unroll
+    for (uint32_t m = 0u; m < NM; ++m) {
+#pragma unroll
+        for (uint32_t j = 0u; j < N; ++j) {
+            sw[m][j] = 0u;
+        }
+    }
+    for (uint32_t p = 0u; p < npass; ++p) {
+        const uint32_t c    = p * L + li;
+        const uint32_t cn   = c + L;
+        const bool     even = (p & 1u) == 0u;
+        const uint32_t si   = ((p >> 1) + 1u) * L + li; // this lane's scale word of the NEXT superpass
+        uint4          qc[NM][N];
+#pragma unroll
+        for (uint32_t m = 0u; m < NM; ++m) {
+#pragma unroll
+            for (uint32_t j = 0u; j < N; ++j) {
+                if (even) { // superpass start: consume the prefetched word, prefetch the next superpass's
+                    sw[m][j]   = pf.s[m][j];
+                    pf.s[m][j] = (2u * si < nchunks) ? __ldcs(mats[m][j].sb + si) : 0u;
+                }
+                qc[m][j] = pf.q[m][j];
+                if (cn < nchunks) {
+                    pf.q[m][j] = __ldcs(mats[m][j].w + cn);
+                }
+            }
+        }
+        // E4M3 pair of chunk c (low byte: elements 0..15, high byte: 16..31) -> the two dequant scale operands
+        // (== qw4n_v16_body). Executed by every lane (converged shuffles), also past the row end.
+        const int src = int((p & 1u) * (L >> 1) + (li >> 1));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        uint32_t sbv[NM][N][2];
+#else
+        float sbv[NM][N][2];
+#endif
+#pragma unroll
+        for (uint32_t m = 0u; m < NM; ++m) {
+#pragma unroll
+            for (uint32_t j = 0u; j < N; ++j) {
+                const uint32_t word = __shfl_sync(kQw4FullMask, sw[m][j], src, int(L));
+                const uint16_t s16  = static_cast<uint16_t>(word >> hw_sh);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+                uint32_t hs;
+                asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(hs) : "h"(s16));
+                sbv[m][j][0] = (hs & 0x0000FFFFu) | (hs << 16);
+                sbv[m][j][1] = (hs >> 16) | (hs & 0xFFFF0000u);
+#else
+                sbv[m][j][0] = qw4_e4m3_to_f32(uint32_t(s16) & 0xFFu);
+                sbv[m][j][1] = qw4_e4m3_to_f32(uint32_t(s16) >> 8);
+#endif
+            }
+        }
+        if (c < nchunks) {
+#pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                float xf[NR][8];
+#pragma unroll
+                for (uint32_t a = 0u; a < NR; ++a) { // one activation load per (quarter, row) for all NM * N rows
+                    qw4n_v16_x8<MODE>(xc, go[a], a * rs, (xc.x16 >> a) & 1u, c, q, xf[a]);
+                }
+#pragma unroll
+                for (uint32_t m = 0u; m < NM; ++m) {
+#pragma unroll
+                    for (uint32_t j = 0u; j < N; ++j) {
+                        const uint32_t qw = (q == 0u)   ? qc[m][j].x
+                                            : (q == 1u) ? qc[m][j].y
+                                            : (q == 2u) ? qc[m][j].z
+                                                        : qc[m][j].w;
+                        float          wf[8];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+                        qw4n_v16_dq8_h2(qw, sbv[m][j][q >> 1], wf);
+#else
+                        qw4n_v16_dq8_scalar(qw, sbv[m][j][q >> 1], wf);
+#endif
+#pragma unroll
+                        for (uint32_t a = 0u; a < NR; ++a) {
+                            float s = (q < 2u) ? a0[m][j][a] : a1[m][j][a];
+#pragma unroll
+                            for (uint32_t e = 0u; e < 8u; ++e) {
+                                s = fmaf(wf[e], xf[a][e], s);
+                            }
+                            if (q < 2u) {
+                                a0[m][j][a] = s;
+                            } else {
+                                a1[m][j][a] = s;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (uint32_t m = 0u; m < NM; ++m) {
+#pragma unroll
+        for (uint32_t j = 0u; j < N; ++j) {
+#pragma unroll
+            for (uint32_t a = 0u; a < NR; ++a) {
+                v[m][j][a] = __fadd_rn(a0[m][j][a], a1[m][j][a]);
+            }
+        }
+    }
+}
+
+// L-lane tree (L <= 32, block-uniform), partner offsets L/2..1 via __shfl_down_sync, executed by all 32 lanes. The
+// result is valid (and BITWISE == qw4n_v16_reduce) at group lane li == 0 ONLY; other lanes hold partial sums.
+template <uint32_t NM, uint32_t N, uint32_t NR>
+__device__ __forceinline__ void qw4n_v18_reduce(float (&v)[NM][N][NR], uint32_t L) {
+#pragma unroll
+    for (uint32_t m = 0u; m < NM; ++m) {
+#pragma unroll
+        for (uint32_t j = 0u; j < N; ++j) {
+#pragma unroll
+            for (uint32_t a = 0u; a < NR; ++a) {
+                float s = v[m][j][a];
+                for (uint32_t off = L >> 1; off != 0u; off >>= 1) {
+                    s = __fadd_rn(s, __shfl_down_sync(kQw4FullMask, s, off));
+                }
+                v[m][j][a] = s;
+            }
+        }
+    }
+}
+
+// Body for the block's activation mode + reduction.
+template <uint32_t NM, uint32_t N, uint32_t NR>
+__device__ __forceinline__ void qw4n_v18_dot(const Qw4nV18Mat (&mats)[NM][N], const Qw4nV16X& xc,
+                                             const uint64_t (&xo)[NR], uint32_t mode, uint32_t li, uint32_t L,
+                                             Qw4nV18Pipe<NM, N>& pf, float (&v)[NM][N][NR]) {
+    if (mode == kQw4V16XF32) {
+        qw4n_v18_body<NM, N, NR, kQw4V16XF32>(mats, xc, xo, li, L, pf, v);
+    } else if (mode == kQw4V16XBF16) {
+        qw4n_v18_body<NM, N, NR, kQw4V16XBF16>(mats, xc, xo, li, L, pf, v);
+    } else {
+        qw4n_v18_body<NM, N, NR, kQw4V16XGlb>(mats, xc, xo, li, L, pf, v);
+    }
+    qw4n_v18_reduce<NM, N, NR>(v, L);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// qw4_nvfp4_gemv_v18<NR> (rows == NR, 1..4): y_i[r, n] = rA(s_t,i * W_i[n, :] . x[r, :]) for 1..4 partitions sharing x
+// (every partition V2-eligible, launcher-checked). Block b of partition i: rows n0 + j G (j < kNvfp4V18GemvN),
+// n0 = (b - blk0) * N * G + threadIdx.x / L. Epilogue (incl. the fused HcWrite) == qw4_nvfp4_gemv_v16.
+// ---------------------------------------------------------------------------------------------------------------
+template <uint32_t NR>
+__launch_bounds__(kQw4V16Threads, 2)
+__global__ void qw4_nvfp4_gemv_v18(const uint16_t* x, uint16_t* hc_x, const uint16_t* hc_inj, Qw4NvxV16P p) {
+    static_assert(NR >= 1u && NR <= ::stator::qwen4::nvfp4::detail::kNvfp4V18MaxRows, "V2 GEMV serves rows 1..4");
+    constexpr uint32_t N = ::stator::qwen4::nvfp4::detail::kNvfp4V18GemvN;
+    extern __shared__ uint4 sx[];
+
+    Qw4NvxV16Proj pr   = p.proj[0];
+    uint32_t      blk0 = 0u;
+#pragma unroll
+    for (uint32_t i = 1u; i < ::stator::qwen4::nvfp4::kNvfp4MultiMaxProj; ++i) {
+        if (i < p.n_proj && blockIdx.x >= p.proj[i - 1u].blk_end) { // block-uniform
+            blk0 = p.proj[i - 1u].blk_end;
+            pr   = p.proj[i];
+        }
+    }
+    const uint32_t L  = pr.lanes; // 2..32
+    const uint32_t G  = kQw4V16Threads / L;
+    const uint32_t li = threadIdx.x & (L - 1u);
+    const uint32_t n0 = (blockIdx.x - blk0) * (N * G) + threadIdx.x / L;
+    Qw4nV18Mat     mats[1][N];
+#pragma unroll
+    for (uint32_t j = 0u; j < N; ++j) {
+        // tail rows recompute the last row (never stored)
+        mats[0][j] = qw4n_v18_mat(pr.w, pr.s_block, qw4_minu(n0 + j * G, pr.n - 1u), p.k);
+    }
+    Qw4nV18Pipe<1u, N> pf;
+    qw4n_v18_prefetch<1u, N>(mats, li, p.k >> 5, pf); // in flight across the staging barrier
+    uint64_t xo[NR];
+#pragma unroll
+    for (uint32_t a = 0u; a < NR; ++a) {
+        xo[a] = uint64_t(a) * p.x_stride;
+    }
+    const uint32_t mode = qw4n_v18_stage<NR>(sx, x, xo, p.k);
+    const Qw4nV16X xc   = qw4n_v18_xsrc<NR>(sx, x, xo, p.k);
+    float          v[1][N][NR];
+    qw4n_v18_dot<1u, N, NR>(mats, xc, xo, mode, li, L, pf, v);
+    if (li != 0u) {
+        return; // only group lane 0 holds the row totals
+    }
+    const float ts = (pr.s_tensor != nullptr) ? pr.s_tensor[0] : pr.tensor_scale;
+#pragma unroll
+    for (uint32_t j = 0u; j < N; ++j) {
+        const uint32_t n = n0 + j * G;
+        if (n >= pr.n) {
+            continue;
+        }
+        if (p.out_f32 != 0u) {
+#pragma unroll
+            for (uint32_t a = 0u; a < NR; ++a) {
+                reinterpret_cast<float*>(pr.y)[uint64_t(a) * pr.y_stride + n] = __fmul_rn(v[0][j][a], ts);
+            }
+        } else {
+#pragma unroll
+            for (uint32_t a = 0u; a < NR; ++a) {
+                reinterpret_cast<uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n] = qw4_f2bf(__fmul_rn(v[0][j][a], ts));
+            }
+            if (p.hc_fuse != 0u) {
+                // Same ptxas 13.0.88 sm_121a uniform-ULEA workaround as qw4_nvfp4_gemv_v16 (rolled row loop, walked
+                // hc_inj row pointer): unrolled power-of-2 row offsets on `hc_inj` lose the high 32 address bits.
+                const uint16_t* inj_row = hc_inj;
+#pragma unroll 1
+                for (uint32_t a = 0u; a < NR; ++a) {
+                    const float yv = qw4_bf2f(reinterpret_cast<const uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n]);
+#pragma unroll 1
+                    for (uint32_t s = 0u; s < p.hc_count; ++s) {
+                        const uint64_t xi  = uint64_t(a) * p.hc_row_stride + uint64_t(s) * pr.n + n;
+                        const float    inj = qw4_bf2f(inj_row[s]);
+                        hc_x[xi]           = qw4_hc_write_elem(hc_x[xi], yv, inj);
+                    }
+                    inj_row += p.inj_stride;
+                }
+            }
+        }
+    }
+}
+
+// V2 routed-expert prologue, part 1: expert of block y (union or, for MAX_R == 1 with union_count == nullptr, slot y
+// directly) -- the same predicate / values as qw4n_v16_expert, WITHOUT the meta barrier (the caller issues its weight
+// prefetch first). Returns false (block-uniform) when the block has no work.
+template <uint32_t MAX_R>
+__device__ __forceinline__ bool qw4n_v18_expert(const int32_t* ids, const int32_t* union_ids,
+                                                const uint32_t* union_count, const Qw4NvxExpert& p, uint32_t K,
+                                                int32_t* e_out) {
+    const bool direct = (MAX_R == 1u) && (union_count == nullptr); // compile-time false for MAX_R > 1
+    if (direct ? (blockIdx.y >= K) : (blockIdx.y >= union_count[0])) {
+        return false; // block-uniform
+    }
+    const int32_t e = direct ? ids[blockIdx.y] : union_ids[blockIdx.y];
+    if (e < 0 || uint32_t(e) >= p.n_experts) {
+        return false; // block-uniform
+    }
+    *e_out = e;
+    return true;
+}
+
+// Part 2: the meta of qw4n_v16_expert (thread 0 writes, then __syncthreads).
+template <uint32_t MAX_R>
+__device__ __forceinline__ void qw4n_v18_meta(Qw4nV16Meta& meta, const int32_t* ids, int32_t e,
+                                              const uint32_t* union_count, const Qw4NvxExpert& p, uint32_t K, bool down,
+                                              uint32_t stride) {
+    if ((MAX_R == 1u) && (union_count == nullptr)) {
+        qw4n_v16_meta_slot(meta, blockIdx.y, down, stride);
+    } else {
+        const uint32_t R = (MAX_R == 1u) ? 1u : qw4_minu(p.rows, MAX_R);
+        qw4n_v16_meta(meta, ids, e, R, K, down, stride);
+    }
+}
+
+// Exactly NR active rows: activation offsets meta.xoff[a] copied to registers (unrolled), V2 dot, gate_up epilogue
+// (== qw4n_v16_gate_up_rows).
+template <uint32_t N, uint32_t NR>
+__device__ __forceinline__ void qw4n_v18_gate_up_rows(const Qw4nV18Mat (&mats)[2][N], const uint4* sx,
+                                                      const uint16_t* x, const Qw4nV16Meta& meta, uint32_t mode,
+                                                      uint32_t k, uint32_t li, uint32_t L, Qw4nV18Pipe<2u, N>& pf,
+                                                      uint32_t n0, uint32_t G, float stg, float stu, uint32_t K,
+                                                      uint32_t d_ff, uint16_t* h) {
+    uint64_t xo[NR];
+#pragma unroll
+    for (uint32_t a = 0u; a < NR; ++a) {
+        xo[a] = meta.xoff[a];
+    }
+    const Qw4nV16X xc = qw4n_v18_xsrc<NR>(sx, x, xo, k);
+    float          v[2][N][NR];
+    qw4n_v18_dot<2u, N, NR>(mats, xc, xo, mode, li, L, pf, v);
+    if (li != 0u) {
+        return; // only group lane 0 holds the row totals
+    }
+#pragma unroll
+    for (uint32_t j = 0u; j < N; ++j) {
+        const uint32_t n = n0 + j * G;
+        if (n >= d_ff) {
+            continue;
+        }
+#pragma unroll
+        for (uint32_t a = 0u; a < NR; ++a) {
+            const float g  = qw4_rA(__fmul_rn(v[0][j][a], stg));
+            const float u  = qw4_rA(__fmul_rn(v[1][j][a], stu));
+            const float hv = __fmul_rn(qw4_rA(qw4_silu(g)), u);
+            h[(uint64_t(meta.act_r[a]) * K + meta.act_slot[a]) * d_ff + n] = qw4_f2bf(hv);
+        }
+    }
+}
+
+// Down projection analogue (== qw4n_v16_down_rows epilogue).
+template <uint32_t N, uint32_t NR>
+__device__ __forceinline__ void qw4n_v18_down_rows(const Qw4nV18Mat (&mats)[1][N], const uint4* sx,
+                                                   const uint16_t* hsrc, const Qw4nV16Meta& meta, uint32_t mode,
+                                                   uint32_t k, uint32_t li, uint32_t L, Qw4nV18Pipe<1u, N>& pf,
+                                                   uint32_t n0, uint32_t G, float sdn, uint32_t K, uint32_t d_model,
+                                                   const uint16_t* wts, uint16_t* y) {
+    uint64_t xo[NR];
+#pragma unroll
+    for (uint32_t a = 0u; a < NR; ++a) {
+        xo[a] = meta.xoff[a];
+    }
+    const Qw4nV16X xc = qw4n_v18_xsrc<NR>(sx, hsrc, xo, k);
+    float          v[1][N][NR];
+    qw4n_v18_dot<1u, N, NR>(mats, xc, xo, mode, li, L, pf, v);
+    if (li != 0u) {
+        return; // only group lane 0 holds the row totals
+    }
+#pragma unroll
+    for (uint32_t j = 0u; j < N; ++j) {
+        const uint32_t n = n0 + j * G;
+        if (n >= d_model) {
+            continue;
+        }
+#pragma unroll
+        for (uint32_t a = 0u; a < NR; ++a) {
+            const uint64_t p_idx = uint64_t(meta.act_r[a]) * K + meta.act_slot[a];
+            const float    wk    = qw4_bf2f(wts[p_idx]);
+            const float    d     = qw4_rA(__fmul_rn(v[0][j][a], sdn));
+            y[p_idx * d_model + n] = qw4_f2bf(__fmul_rn(d, wk));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// qw4_nvfp4_moe_gate_up_v18<MAX_R> (R = 1..4, L = lanes <= 32): == qw4_nvfp4_moe_gate_up_v16<MAX_R> BITWISE.
+// Grid: (ceil(I / ((256 / L) * N)), R * k | k) x 256 threads, N = kNvfp4V18GateUpN{Small (R <= 2) | Large (R = 3, 4)}.
+// Order: expert id -> weight / scale prefetch (2 matrices x N rows) -> tensor scales -> meta barrier -> staging.
+// ---------------------------------------------------------------------------------------------------------------
+template <uint32_t MAX_R>
+__launch_bounds__(kQw4V16Threads, 2)
+__global__ void qw4_nvfp4_moe_gate_up_v18(const uint16_t* x, const int32_t* ids, const int32_t* union_ids, const uint32_t* union_count, Qw4NvxPtrs w, uint16_t* h, Qw4NvxExpert p, uint32_t lanes) {
+    static_assert(MAX_R >= 1u && MAX_R <= ::stator::qwen4::nvfp4::detail::kNvfp4V18MaxRows, "V2 MoE: rows 1..4");
+    constexpr uint32_t N = (MAX_R <= 2u) ? ::stator::qwen4::nvfp4::detail::kNvfp4V18GateUpNSmall
+                                         : ::stator::qwen4::nvfp4::detail::kNvfp4V18GateUpNLarge;
+    __shared__ Qw4nV16Meta  meta;
+    extern __shared__ uint4 sx[];
+    const uint32_t          K = qw4_minu(p.top_k, 16u);
+    int32_t                 e = -1;
+    if (!qw4n_v18_expert<MAX_R>(ids, union_ids, union_count, p, K, &e)) {
+        return; // block-uniform
+    }
+    const uint32_t L  = lanes; // 2..32
+    const uint32_t G  = kQw4V16Threads / L;
+    const uint32_t li = threadIdx.x & (L - 1u);
+    const uint32_t n0 = blockIdx.x * (N * G) + threadIdx.x / L;
+    Qw4nV18Mat     mats[2][N];
+#pragma unroll
+    for (uint32_t j = 0u; j < N; ++j) {
+        const uint64_t row = uint64_t(e) * p.d_ff + qw4_minu(n0 + j * G, p.d_ff - 1u);
+        mats[0][j]         = qw4n_v18_mat(w.w_gate, w.sb_gate, row, p.d_model);
+        mats[1][j]         = qw4n_v18_mat(w.w_up, w.sb_up, row, p.d_model);
+    }
+    Qw4nV18Pipe<2u, N> pf;
+    qw4n_v18_prefetch<2u, N>(mats, li, p.d_model >> 5, pf); // in flight across the meta + staging barriers
+    const bool  st_lane = li == 0u;
+    const float stg     = st_lane ? w.st_gate[e] : 0.0f;
+    const float stu     = st_lane ? w.st_up[e] : 0.0f;
+    qw4n_v18_meta<MAX_R>(meta, ids, e, union_count, p, K, false, p.x_stride);
+    const uint32_t n_act = meta.n_act;
+    if (n_act == 0u) {
+        return; // block-uniform (meta visible after the barrier)
+    }
+    const uint32_t mode = qw4n_v16_stage(sx, x, meta.xoff, n_act, p.d_model, true);
+    if constexpr (MAX_R == 1u) {
+        qw4n_v18_gate_up_rows<N, 1u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+    } else if constexpr (MAX_R == 2u) {
+        if (n_act == 1u) {
+            qw4n_v18_gate_up_rows<N, 1u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+        } else {
+            qw4n_v18_gate_up_rows<N, 2u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+        }
+    } else if constexpr (MAX_R == 3u) {
+        switch (n_act) { // block-uniform
+            case 1u:
+                qw4n_v18_gate_up_rows<N, 1u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+                break;
+            case 2u:
+                qw4n_v18_gate_up_rows<N, 2u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+                break;
+            default:
+                qw4n_v18_gate_up_rows<N, 3u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+                break;
+        }
+    } else {
+        switch (n_act) { // block-uniform
+            case 1u:
+                qw4n_v18_gate_up_rows<N, 1u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+                break;
+            case 2u:
+                qw4n_v18_gate_up_rows<N, 2u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+                break;
+            case 3u:
+                qw4n_v18_gate_up_rows<N, 3u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+                break;
+            default:
+                qw4n_v18_gate_up_rows<N, 4u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, n0, G, stg, stu, K, p.d_ff, h);
+                break;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// qw4_nvfp4_moe_down_v18<MAX_R> (R = 1..4, L = lanes <= 32): == qw4_nvfp4_moe_down_v16<MAX_R> BITWISE.
+// Grid: (ceil(D / ((256 / L) * kNvfp4V18DownN)), R * k | k) x 256 threads (Qwen4 D = 2048, L = 8: 64 rows / block).
+// ---------------------------------------------------------------------------------------------------------------
+template <uint32_t MAX_R>
+__launch_bounds__(kQw4V16Threads, 2)
+__global__ void qw4_nvfp4_moe_down_v18(const uint16_t* hsrc, const int32_t* ids, const uint16_t* wts, const int32_t* union_ids, const uint32_t* union_count, Qw4NvxPtrs w, uint16_t* y, Qw4NvxExpert p, uint32_t lanes) {
+    static_assert(MAX_R >= 1u && MAX_R <= ::stator::qwen4::nvfp4::detail::kNvfp4V18MaxRows, "V2 MoE: rows 1..4");
+    constexpr uint32_t N = ::stator::qwen4::nvfp4::detail::kNvfp4V18DownN;
+    __shared__ Qw4nV16Meta  meta;
+    extern __shared__ uint4 sx[];
+    const uint32_t          K = qw4_minu(p.top_k, 16u);
+    int32_t                 e = -1;
+    if (!qw4n_v18_expert<MAX_R>(ids, union_ids, union_count, p, K, &e)) {
+        return; // block-uniform
+    }
+    const uint32_t L  = lanes; // 2..32
+    const uint32_t G  = kQw4V16Threads / L;
+    const uint32_t li = threadIdx.x & (L - 1u);
+    const uint32_t n0 = blockIdx.x * (N * G) + threadIdx.x / L;
+    Qw4nV18Mat     mats[1][N];
+#pragma unroll
+    for (uint32_t j = 0u; j < N; ++j) {
+        const uint64_t row = uint64_t(e) * p.d_model + qw4_minu(n0 + j * G, p.d_model - 1u);
+        mats[0][j]         = qw4n_v18_mat(w.w_down, w.sb_down, row, p.d_ff);
+    }
+    Qw4nV18Pipe<1u, N> pf;
+    qw4n_v18_prefetch<1u, N>(mats, li, p.d_ff >> 5, pf); // in flight across the meta + staging barriers
+    const float sdn = (li == 0u) ? w.st_down[e] : 0.0f;
+    qw4n_v18_meta<MAX_R>(meta, ids, e, union_count, p, K, true, p.d_ff);
+    const uint32_t n_act = meta.n_act;
+    if (n_act == 0u) {
+        return; // block-uniform (meta visible after the barrier)
+    }
+    const uint32_t mode = qw4n_v16_stage(sx, hsrc, meta.xoff, n_act, p.d_ff, true);
+    if constexpr (MAX_R == 1u) {
+        qw4n_v18_down_rows<N, 1u>(mats, sx, hsrc, meta, mode, p.d_ff, li, L, pf, n0, G, sdn, K, p.d_model, wts, y);
+    } else if constexpr (MAX_R == 2u) {
+        if (n_act == 1u) {
+            qw4n_v18_down_rows<N, 1u>(mats, sx, hsrc, meta, mode, p.d_ff, li, L, pf, n0, G, sdn, K, p.d_model, wts, y);
+        } else {
+            qw4n_v18_down_rows<N, 2u>(mats, sx, hsrc, meta, mode, p.d_ff, li, L, pf, n0, G, sdn, K, p.d_model, wts, y);
+        }
+    } else if constexpr (MAX_R == 3u) {
+        switch (n_act) { // block-uniform
+            case 1u:
+                qw4n_v18_down_rows<N, 1u>(mats, sx, hsrc, meta, mode, p.d_ff, li, L, pf, n0, G, sdn, K, p.d_model, wts, y);
+                break;
+            case 2u:
+                qw4n_v18_down_rows<N, 2u>(mats, sx, hsrc, meta, mode, p.d_ff, li, L, pf, n0, G, sdn, K, p.d_model, wts, y);
+                break;
+            default:
+                qw4n_v18_down_rows<N, 3u>(mats, sx, hsrc, meta, mode, p.d_ff, li, L, pf, n0, G, sdn, K, p.d_model, wts, y);
+                break;
+        }
+    } else {
+        switch (n_act) { // block-uniform
+            case 1u:
+                qw4n_v18_down_rows<N, 1u>(mats, sx, hsrc, meta, mode, p.d_ff, li, L, pf, n0, G, sdn, K, p.d_model, wts, y);
+                break;
+            case 2u:
+                qw4n_v18_down_rows<N, 2u>(mats, sx, hsrc, meta, mode, p.d_ff, li, L, pf, n0, G, sdn, K, p.d_model, wts, y);
+                break;
+            case 3u:
+                qw4n_v18_down_rows<N, 3u>(mats, sx, hsrc, meta, mode, p.d_ff, li, L, pf, n0, G, sdn, K, p.d_model, wts, y);
+                break;
+            default:
+                qw4n_v18_down_rows<N, 4u>(mats, sx, hsrc, meta, mode, p.d_ff, li, L, pf, n0, G, sdn, K, p.d_model, wts, y);
+                break;
+        }
+    }
+}
+
 } // namespace stator::qwen4::detail
 
 // ===============================================================================================================
@@ -2080,6 +2707,19 @@ uint32_t gemv16_dyn_smem_cap(cudaStream_t stream) noexcept {
     cap          = arm_opt_in(q4::qw4_nvfp4_moe_down_v16<3u>, cap);
     cap          = arm_opt_in(q4::qw4_nvfp4_moe_down_v16<4u>, cap);
     cap          = arm_opt_in(q4::qw4_nvfp4_moe_down_v16<QW4_MAX_ROWS>, cap);
+    // v0.18.0 V2 kernels (same staging sizes as the v0.9.0 kernels they replace for rows 1..4).
+    cap          = arm_opt_in(q4::qw4_nvfp4_gemv_v18<1u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_gemv_v18<2u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_gemv_v18<3u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_gemv_v18<4u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_gate_up_v18<1u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_gate_up_v18<2u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_gate_up_v18<3u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_gate_up_v18<4u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_down_v18<1u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_down_v18<2u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_down_v18<3u>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_moe_down_v18<4u>, cap);
     if (dev < kMaxCachedDevs) {
         g_gemv16_cap_plus_one[dev].store(cap + 1u, std::memory_order_release);
     }
@@ -2222,6 +2862,14 @@ size_t v16_smem_bytes(uint32_t rows, uint32_t k, uint32_t min_lanes, uint32_t ca
     return 0u;
 }
 
+// v0.18.0 V2 block-scale words are 4-byte loads: the s_block base must be 4-byte aligned (every row offset n * k / 16
+// is a multiple of 4 because k % 64 == 0). Else the v0.9.0 kernel (2-byte scale-pair loads) serves the launch.
+inline bool v18_scales_ok(const void* s_block) noexcept {
+    return (reinterpret_cast<uintptr_t>(s_block) & 3u) == 0u;
+}
+
+static_assert(kNvfp4V18MaxRows <= QW4_MAX_ROWS && kNvfp4V18MaxLanes == 32u, "V2 geometry");
+
 } // namespace
 
 // v0.11.0 rows 9..16 => <= 8-row passes (kNvfp4V16SliceRows): slice r0 covers rows [r0, r0 + rr) of x / every y /
@@ -2301,6 +2949,29 @@ Status launch_gemv_v16_v11(cudaStream_t st, Qw4Nvfp4V16GemvParams p, const uint1
     return last_launch("qw4_nvfp4_gemv_v16");
 }
 
+// v0.18.0 V2 GEMV launch of p (rows 1..4, every partition nvfp4_v18_lanes_ok + v18_scales_ok): partition i covers
+// ceil(n_i / ((256 / L_i) * kNvfp4V18GemvN)) blocks. Same dynamic SMEM sizing (=> same staging mode) as v0.9.0.
+Status launch_gemv_v18(cudaStream_t st, Qw4Nvfp4V16GemvParams p, const uint16_t* x, uint16_t* hc_x,
+                       const uint16_t* hc_inj, uint32_t cap) {
+    uint32_t blocks = 0u, min_lanes = kNvfp4V16Threads;
+    for (uint32_t i = 0u; i < p.n_proj; ++i) {
+        const uint32_t lanes = nvfp4_v16_lanes(p.proj[i].n, p.k);
+        p.proj[i].lanes      = lanes;
+        blocks += q4::qw4_ceil_div(p.proj[i].n, nvfp4_v18_rows_per_block(lanes, kNvfp4V18GemvN));
+        p.proj[i].blk_end = blocks;
+        min_lanes         = lanes < min_lanes ? lanes : min_lanes;
+    }
+    const size_t smem = v16_smem_bytes(p.rows, p.k, min_lanes, cap);
+    const dim3   grid(blocks), block(kNvfp4V16Threads);
+    switch (p.rows) {
+        case 1u: q4::qw4_nvfp4_gemv_v18<1u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
+        case 2u: q4::qw4_nvfp4_gemv_v18<2u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
+        case 3u: q4::qw4_nvfp4_gemv_v18<3u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
+        default: q4::qw4_nvfp4_gemv_v18<4u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
+    }
+    return last_launch("qw4_nvfp4_gemv_v18");
+}
+
 static_assert(kNvfp4B16SmemBytes == q4::kQw4V16NoOptInMax, "b16 staging is the no-opt-in 32 KiB");
 
 } // namespace
@@ -2317,6 +2988,28 @@ Status launch_nvfp4_gemv_v16(void* stream, const Qw4Nvfp4V16GemvParams& p_in, co
     // Arm (or read) the shared opt-in cap on every launch (capture-safe: cold + capturing => 0, no attribute call).
     const uint32_t cap = gemv16_dyn_smem_cap(as_stream(stream));
     cudaStream_t   st  = as_stream(stream);
+    if (R <= kNvfp4V18MaxRows && nvfp4_gemv_v2_enabled()) {
+        // v0.18.0 (STATOR_NO_V18_NVFP4_GEMV_V2 rollback, re-read on every launch): V2-eligible partitions (L <= 32,
+        // 4-byte aligned block scales) in ONE qw4_nvfp4_gemv_v18 launch, the rest (e.g. L = 64 k / v projections) in
+        // the v0.9.0 launch. Per-partition sequences are unchanged => BITWISE either way (and hc_fuse has n_proj == 1).
+        Qw4Nvfp4V16GemvParams pv = p; // V2 partitions
+        Qw4Nvfp4V16GemvParams pr = p; // the rest
+        pv.n_proj                = 0u;
+        pr.n_proj                = 0u;
+        for (uint32_t i = 0u; i < p.n_proj; ++i) {
+            const bool v2 =
+                nvfp4_v18_lanes_ok(nvfp4_v16_lanes(p.proj[i].n, p.k)) && v18_scales_ok(p.proj[i].s_block);
+            Qw4Nvfp4V16GemvParams& d = v2 ? pv : pr;
+            d.proj[d.n_proj++]       = p.proj[i];
+        }
+        if (pv.n_proj != 0u) {
+            const Status s = launch_gemv_v18(st, pv, x, hc_x, hc_inj, cap);
+            if (!s.ok() || pr.n_proj == 0u) {
+                return s;
+            }
+        }
+        return launch_gemv_v16_v11(st, pr, x, hc_x, hc_inj, cap);
+    }
     if (R > QW4_MAX_ROWS && b16_single_read_enabled()) {
         Qw4Nvfp4V16GemvParams ps = p; // single-read partitions (L <= 64)
         Qw4Nvfp4V16GemvParams pr = p; // the rest (v0.11.0)
@@ -2424,8 +3117,30 @@ Status launch_nvfp4_moe_gate_up_v16(void* stream, const Qw4Nvfp4ExpertParams& p,
     const uint32_t R     = q4::qw4_minu(p.rows, QW4_MAX_ROWS);
     const uint32_t cap   = gemv16_dyn_smem_cap(as_stream(stream));
     const size_t   smem  = v16_smem_bytes(R, p.d_model, lanes, cap);
-    const dim3     grid(q4::qw4_ceil_div(p.d_ff, kNvfp4V16Threads / lanes), grid_y);
     cudaStream_t   st = as_stream(stream);
+    if (R <= kNvfp4V18MaxRows && moe_exact_v2_enabled() && nvfp4_v18_lanes_ok(lanes) && v18_scales_ok(w.sb_gate) &&
+        v18_scales_ok(w.sb_up)) {
+        // v0.18.0 (STATOR_NO_V18_MOE_EXACT_V2 rollback, re-read on every launch): V2 kernel, same lanes / staging /
+        // per-row sequence => BITWISE == the v0.9.0 kernel below for every R (and the rows == 1 direct-slot mode).
+        const dim3 g2(q4::qw4_ceil_div(p.d_ff, nvfp4_v18_rows_per_block(lanes, nvfp4_v18_gate_up_n(R))), grid_y);
+        const dim3 b2(kNvfp4V16Threads);
+        switch (R) {
+            case 1u:
+                q4::qw4_nvfp4_moe_gate_up_v18<1u><<<g2, b2, smem, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
+                break;
+            case 2u:
+                q4::qw4_nvfp4_moe_gate_up_v18<2u><<<g2, b2, smem, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
+                break;
+            case 3u:
+                q4::qw4_nvfp4_moe_gate_up_v18<3u><<<g2, b2, smem, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
+                break;
+            default:
+                q4::qw4_nvfp4_moe_gate_up_v18<4u><<<g2, b2, smem, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
+                break;
+        }
+        return last_launch("qw4_nvfp4_moe_gate_up_v18");
+    }
+    const dim3     grid(q4::qw4_ceil_div(p.d_ff, kNvfp4V16Threads / lanes), grid_y);
     switch (R) {
         case 1u:
             q4::qw4_nvfp4_moe_gate_up_v16<1u><<<grid, dim3(kNvfp4V16Threads), smem, st>>>(x, ids, union_ids,
@@ -2460,8 +3175,33 @@ Status launch_nvfp4_moe_down_v16(void* stream, const Qw4Nvfp4ExpertParams& p, ui
     const uint32_t R     = q4::qw4_minu(p.rows, QW4_MAX_ROWS);
     const uint32_t cap   = gemv16_dyn_smem_cap(as_stream(stream));
     const size_t   smem  = v16_smem_bytes(R, p.d_ff, lanes, cap);
-    const dim3     grid(q4::qw4_ceil_div(p.d_model, kNvfp4V16Threads / lanes), grid_y);
-    cudaStream_t   st = as_stream(stream);
+    cudaStream_t   st    = as_stream(stream);
+    if (R <= kNvfp4V18MaxRows && moe_exact_v2_enabled() && nvfp4_v18_lanes_ok(lanes) && v18_scales_ok(w.sb_down)) {
+        // v0.18.0 (STATOR_NO_V18_MOE_EXACT_V2 rollback, re-read on every launch): V2 kernel, same lanes / staging /
+        // per-row sequence => BITWISE == the v0.9.0 kernel below for every R (and the rows == 1 direct-slot mode).
+        const dim3 g2(q4::qw4_ceil_div(p.d_model, nvfp4_v18_rows_per_block(lanes, kNvfp4V18DownN)), grid_y);
+        const dim3 b2(kNvfp4V16Threads);
+        switch (R) {
+            case 1u:
+                q4::qw4_nvfp4_moe_down_v18<1u><<<g2, b2, smem, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
+                                                                     lanes);
+                break;
+            case 2u:
+                q4::qw4_nvfp4_moe_down_v18<2u><<<g2, b2, smem, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
+                                                                     lanes);
+                break;
+            case 3u:
+                q4::qw4_nvfp4_moe_down_v18<3u><<<g2, b2, smem, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
+                                                                     lanes);
+                break;
+            default:
+                q4::qw4_nvfp4_moe_down_v18<4u><<<g2, b2, smem, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
+                                                                     lanes);
+                break;
+        }
+        return last_launch("qw4_nvfp4_moe_down_v18");
+    }
+    const dim3 grid(q4::qw4_ceil_div(p.d_model, kNvfp4V16Threads / lanes), grid_y);
     switch (R) {
         case 1u:
             q4::qw4_nvfp4_moe_down_v16<1u><<<grid, dim3(kNvfp4V16Threads), smem, st>>>(
@@ -2551,6 +3291,56 @@ Status nvfp4_exact_v12_local_bytes_for_test(uint32_t* max_local, uint32_t* n_ker
                 &mx, &n, &st);
     if (max_local != nullptr) {
         *max_local = mx;
+    }
+    if (n_kernels != nullptr) {
+        *n_kernels = n;
+    }
+    return st;
+}
+
+namespace {
+
+// probe_local + the kernel's numRegs (max-accumulated into *mr).
+template <typename F> void probe_local_regs(F* fn, const char* name, uint32_t* mx, uint32_t* mr, uint32_t* n, Status* st) {
+    if (!st->ok()) {
+        return;
+    }
+    cudaFuncAttributes fa{};
+    const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        *st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        return;
+    }
+    const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+    const uint32_t rg = fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u;
+    *mx               = lb > *mx ? lb : *mx;
+    *mr               = rg > *mr ? rg : *mr;
+    ++*n;
+}
+
+} // namespace
+
+Status nvfp4_exact_v18_local_bytes_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* n_kernels) {
+    uint32_t mx = 0u, mr = 0u, n = 0u;
+    Status   st = Status::Ok();
+    probe_local_regs(q4::qw4_nvfp4_gemv_v18<1u>, "qw4_nvfp4_gemv_v18<1>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_gemv_v18<2u>, "qw4_nvfp4_gemv_v18<2>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_gemv_v18<3u>, "qw4_nvfp4_gemv_v18<3>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_gemv_v18<4u>, "qw4_nvfp4_gemv_v18<4>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_moe_gate_up_v18<1u>, "qw4_nvfp4_moe_gate_up_v18<1>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_moe_gate_up_v18<2u>, "qw4_nvfp4_moe_gate_up_v18<2>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_moe_gate_up_v18<3u>, "qw4_nvfp4_moe_gate_up_v18<3>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_moe_gate_up_v18<4u>, "qw4_nvfp4_moe_gate_up_v18<4>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_moe_down_v18<1u>, "qw4_nvfp4_moe_down_v18<1>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_moe_down_v18<2u>, "qw4_nvfp4_moe_down_v18<2>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_moe_down_v18<3u>, "qw4_nvfp4_moe_down_v18<3>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_moe_down_v18<4u>, "qw4_nvfp4_moe_down_v18<4>", &mx, &mr, &n, &st);
+    if (max_local != nullptr) {
+        *max_local = mx;
+    }
+    if (max_regs != nullptr) {
+        *max_regs = mr;
     }
     if (n_kernels != nullptr) {
         *n_kernels = n;
