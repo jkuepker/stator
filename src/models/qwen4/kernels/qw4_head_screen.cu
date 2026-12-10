@@ -1908,18 +1908,18 @@ __device__ __forceinline__ void hs2_pass0_rows(const uint8_t* q2, const uint8_t*
                 qn = __ldcs(reinterpret_cast<const uint4*>(q2 + uint64_t(row_next) * q_stride) + lane);
                 sn = __ldcs(reinterpret_cast<const uint16_t*>(sb2 + uint64_t(row_next) * sb_stride) + lane);
             }
-            // Register-lean form (no STACK frame at kB = 2): 8 decoded codes live at a time (not 16), per-slot partials
-            // in compile-time-indexed scalars. Per slot b the arithmetic is unchanged: for each 16-code word w,
-            // s = fma chain over elements 0..15 in order from 0; group g = add.rn(s_{2g}, s_{2g+1}); then the h-scaled
-            // fma into acc_g. Every array index below is a compile-time constant (all loops fully unrolled).
+            // Register-lean form (no STACK frame at kB = 2 / 4): 8 decoded codes live at a time (not 16), ONE per-slot
+            // group partial sg[b] reused for both 32-groups, each folded into its accumulator as soon as it is complete
+            // (acc0 at wi == 1, acc1 at wi == 3). Per slot b the arithmetic is unchanged: for each 16-code word w,
+            // s = fma chain over elements 0..15 in order from 0; group g = add.rn(s_{2g}, s_{2g+1}); then
+            // acc_g = fma.rn(h_g, group g, acc_g) -- acc0 / acc1 are independent chains, so folding early keeps every
+            // chain's operation order (0-bit identical). Every array index is a compile-time constant (fully unrolled).
             float h0, h1;
             hs2_scales(s2, h0, h1);
-            float sg0[kB]; // 32-group 0 of this chunk: add.rn(S_word0, S_word1)
-            float sg1[kB]; // 32-group 1: add.rn(S_word2, S_word3)
+            float sg[kB]; // current 32-group: add.rn(S_word{2g}, S_word{2g+1})
 #pragma unroll
             for (uint32_t b = 0u; b < kB; ++b) {
-                sg0[b] = 0.0f; // overwritten at wi == 0 for every live slot (no numerical effect)
-                sg1[b] = 0.0f;
+                sg[b] = 0.0f; // overwritten at wi == 0 / 2 for every live slot (no numerical effect)
             }
 #pragma unroll
             for (uint32_t wi = 0u; wi < 4u; ++wi) {
@@ -1953,23 +1953,17 @@ __device__ __forceinline__ void hs2_pass0_rows(const uint8_t* q2, const uint8_t*
 #pragma unroll
                 for (uint32_t b = 0u; b < kB; ++b) {
                     if (b < B) {
-                        if (wi == 0u) {
-                            sg0[b] = sw[b];
-                        } else if (wi == 1u) {
-                            sg0[b] = hs_add(sg0[b], sw[b]);
-                        } else if (wi == 2u) {
-                            sg1[b] = sw[b];
+                        if ((wi & 1u) == 0u) {
+                            sg[b] = sw[b];
                         } else {
-                            sg1[b] = hs_add(sg1[b], sw[b]);
+                            sg[b] = hs_add(sg[b], sw[b]);
+                            if (wi == 1u) {
+                                acc0[b] = hs_fma(h0, sg[b], acc0[b]);
+                            } else {
+                                acc1[b] = hs_fma(h1, sg[b], acc1[b]);
+                            }
                         }
                     }
-                }
-            }
-#pragma unroll
-            for (uint32_t b = 0u; b < kB; ++b) {
-                if (b < B) {
-                    acc0[b] = hs_fma(h0, sg0[b], acc0[b]);
-                    acc1[b] = hs_fma(h1, sg1[b], acc1[b]);
                 }
             }
         }
