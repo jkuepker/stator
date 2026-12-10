@@ -574,6 +574,12 @@ bool moe_exact_v2_enabled() noexcept {
     return !v18_env_disables(std::getenv(kMoeExactV2DisableEnv));
 }
 
+// v0.19.0 rows 5..6 on the V2 / zero-predicate exact kernels (read by launch_nvfp4_{gemv,swiglu,moe_*}_v16 on every
+// launch; same spelling as the v0.18.0 flags). BITWISE neutral like the v0.18.0 flags.
+bool r56_v18_exact_enabled() noexcept {
+    return !v18_env_disables(std::getenv(kR56V18ExactDisableEnv));
+}
+
 bool hw_fp4_mma_enabled() noexcept {
     // Re-read env on every call (tests toggle it at runtime); opt-in on >= sm_120, explicit disable wins.
     return env_value_disables(std::getenv(kHwFp4MmaEnableEnv)) &&

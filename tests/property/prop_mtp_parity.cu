@@ -56,6 +56,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -1435,7 +1436,8 @@ bool find_qwen4_bundle(std::string* out) {
     return false;
 }
 
-Status open_engine(const std::string& bundle, stator::SpecMode spec, std::unique_ptr<Qwen4Engine>* out) {
+Status open_engine(const std::string& bundle, stator::SpecMode spec, std::unique_ptr<Qwen4Engine>* out,
+                   uint32_t max_draft_k = 4) {
     stator::EngineConfig c;
     c.model_path          = bundle;
     c.family              = stator::ModelFamily::Qwen4;
@@ -1445,7 +1447,7 @@ Status open_engine(const std::string& bundle, stator::SpecMode spec, std::unique
     c.ram_cache_max_bytes = 256ULL << 20;
     c.enable_prefix_cache = false;
     c.spec.mode           = spec;
-    c.spec.max_draft_k    = 4;
+    c.spec.max_draft_k    = max_draft_k;
     stator::BundleInfo info;
     Status st = stator::peek_bundle_info(c.model_path, &info);
     if (!st.ok()) {
@@ -1884,6 +1886,465 @@ void prop_v18_engine() {
             "K3 + c=4 staggered serial spec_step: T=0 tokens == spec off (no cross-request K inheritance)");
         EnvGuard k3r("STATOR_NO_V18_MTP_ADAPT_K3", "1");
         chk(all_eq("K3 rollback"), "STATOR_NO_V18_MTP_ADAPT_K3=1 (v0.9 tracker): T=0 tokens == spec off");
+    }
+    on->stop();
+}
+
+// =================================================================================================================
+// 12. (v0.19, pure CPU) margin sanitizer, AdaptiveConfKTracker, optimizer integration, env toggles, graph-key bits
+// =================================================================================================================
+void prop_v19_margin_sanitizer() {
+    section("12a. v0.19 mtp_margin_milli / mtp_step_margin_milli: sanitized, saturated, monotone");
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    bool        ok  = true;
+    ok = ok && mtp_margin_milli(nan) == 0u && mtp_margin_milli(-nan) == 0u && mtp_margin_milli(-inf) == 0u &&
+         mtp_margin_milli(-1.0f) == 0u && mtp_margin_milli(0.0f) == 0u && mtp_margin_milli(-0.0f) == 0u &&
+         mtp_margin_milli(1e-30f) == 0u && mtp_margin_milli(std::numeric_limits<float>::denorm_min()) == 0u;
+    ok = ok && mtp_margin_milli(inf) == kMarginCapMilli && mtp_margin_milli(1e30f) == kMarginCapMilli &&
+         mtp_margin_milli(16.0f) == kMarginCapMilli && mtp_margin_milli(std::numeric_limits<float>::max()) == kMarginCapMilli;
+    ok = ok && mtp_margin_milli(0.5f) == 500u && mtp_margin_milli(1.0f) == 1000u && mtp_margin_milli(2.0f) == 2000u &&
+         mtp_margin_milli(0.0015f) == 1u && mtp_margin_milli(15.99f) < kMarginCapMilli;
+    chk(ok, "specials: NaN / -inf / <= 0 / tiny -> 0, +inf / >= 16 / FLT_MAX -> cap %u, exact values truncate", kMarginCapMilli);
+    bool mono = true;
+    for (uint32_t i = 0; i < 20000; ++i) {
+        const float a = uni(-4.0f, 24.0f), b = uni(-4.0f, 24.0f);
+        const uint32_t ma = mtp_margin_milli(a), mb = mtp_margin_milli(b);
+        mono = mono && ma <= kMarginCapMilli && mb <= kMarginCapMilli && (a <= b ? ma <= mb : mb <= ma);
+    }
+    chk(mono, "20000 random pairs: monotone non-decreasing and <= cap");
+    const float m3[3]   = {3.0f, 2.5f, 7.0f};
+    const float mnan[3] = {3.0f, nan, 7.0f};
+    const float minf[2] = {inf, inf};
+    chk(mtp_step_margin_milli(nullptr, 3u) == 0u && mtp_step_margin_milli(m3, 0u) == 0u &&
+            mtp_step_margin_milli(m3, 3u) == 2500u && mtp_step_margin_milli(m3, 1u) == 3000u &&
+            mtp_step_margin_milli(mnan, 3u) == 0u && mtp_step_margin_milli(minf, 2u) == kMarginCapMilli,
+        "step margin = min over j < K (null / K = 0 -> 0; a NaN draft margin -> 0; all +inf -> cap)");
+}
+
+void prop_v19_conf_tracker() {
+    section("12b. v0.19 AdaptiveConfKTracker: bounds, rapid 2->3->4->5, confidence-gated depth, prompt demotion, hysteresis");
+    using CT = AdaptiveConfKTracker;
+    Tally t;
+    for (uint32_t trial = 0; trial < 400; ++trial) {
+        const uint32_t ceil_in = g_rng.below(9); // 0 (disabled) .. 8 (clamps to 5)
+        const uint32_t eff     = ceil_in == 0u ? 0u : std::min(ceil_in, kMaxAdaptiveK);
+        CT             a(ceil_in), b(ceil_in);
+        const uint32_t k0 = eff == 0u ? 0u : std::min(CT::kBaseK, eff);
+        if (a.ceiling() != eff || a.current_k() != k0 || a.p_ema_q16() != CT::kInitQ16 || a.margin_ema_milli() != 0u ||
+            a.streak() != 0u || a.hold() != 0u || a.n_obs() != 0u) {
+            t.fail("trial %u: init ceiling=%u k=%u (want %u, %u)", trial, a.ceiling(), a.current_k(), eff, k0);
+        }
+        const CT       fresh       = a;
+        const uint32_t bias        = 50u + g_rng.below(51);
+        const uint32_t mode        = g_rng.below(3); // 0: margins never valid, 1: always valid, 2: random validity
+        int64_t        last_demote = -1000000;
+        for (uint32_t s = 0; s < 160; ++s) {
+            const uint32_t ran = 1u + g_rng.below(kMaxAdaptiveK);
+            uint32_t       acc = 0;
+            while (acc < ran && g_rng.below(100) < bias) ++acc;
+            const bool     valid = mode == 1u || (mode == 2u && g_rng.below(2) == 0u);
+            const uint32_t mm    = g_rng.below(4) == 0u ? g_rng.below(kMarginCapMilli + 4000u) : 1500u + g_rng.below(3000u);
+            const CT       pre   = a;
+            a.observe(acc, ran, mm, valid);
+            b.observe(acc, ran, mm, valid);
+            const uint32_t kb = pre.current_k(), ka = a.current_k();
+            if (eff == 0u) {
+                if (ka != 0u || !(a == pre)) t.fail("trial %u: disabled tracker changed state", trial);
+                continue;
+            }
+            if (ka < 1u || ka > eff) t.fail("trial %u: K %u out of [1, %u]", trial, ka, eff);
+            if (ka > kb + 1u || kb > ka + 1u) t.fail("trial %u: K jumped %u -> %u (one level per step)", trial, kb, ka);
+            if (a.p_ema_q16() < 0 || a.p_ema_q16() > CT::kOne) t.fail("trial %u: p out of range", trial);
+            if (a.margin_ema_milli() > kMarginCapMilli) t.fail("trial %u: m out of range", trial);
+            if (a.margin_obs() == 0u && ka > 3u) t.fail("trial %u: K = %u > 3 without any valid margin", trial, ka);
+            if (ka > kb && ka >= 4u && !(valid && acc == ran && ran == kb && mm >= CT::kStrongMilli)) {
+                t.fail("trial %u: promoted %u -> %u without a full-accept strongly confident step", trial, kb, ka);
+            }
+            if (ka < kb) {
+                last_demote = s;
+                if (a.hold() != CT::kHoldSteps) t.fail("trial %u: demotion did not arm the hold (%u)", trial, a.hold());
+            }
+            if (ka > kb && kb >= 2u && int64_t(s) - last_demote < int64_t(CT::kHoldSteps)) {
+                t.fail("trial %u: re-promotion %u -> %u only %lld steps after a demotion (thrash)", trial, kb, ka,
+                       static_cast<long long>(int64_t(s) - last_demote));
+            }
+            // One-step monotonicity from the identical pre-state: fewer accepted drafts / a smaller margin never
+            // yields a LARGER K.
+            CT lo_acc = pre;
+            lo_acc.observe(g_rng.below(acc + 1u), ran, mm, valid);
+            CT lo_m = pre;
+            lo_m.observe(acc, ran, g_rng.below(mm + 1u), valid);
+            if (lo_acc.current_k() > ka || lo_m.current_k() > ka) {
+                t.fail("trial %u: not monotone (K %u vs lower-acc %u / lower-margin %u)", trial, ka, lo_acc.current_k(),
+                       lo_m.current_k());
+            }
+        }
+        if (!(a == b)) t.fail("trial %u: identical histories diverged (non-deterministic)", trial);
+        a.reset();
+        a.configure(ceil_in);
+        if (!(a == fresh)) t.fail("trial %u: reset()/configure() does not restore the exact initial state", trial);
+    }
+    chk(t.bad == 0, "400 random trackers x 160 steps: bounds / single-level moves / margin gate / hold / monotone / "
+                    "determinism / reset (%zu failures)", t.bad);
+
+    // Rapid promotion under full acceptance + strong margins: 2 -> 3 -> 4 -> 5 in a handful of steps.
+    CT       fast(kMaxAdaptiveK);
+    uint32_t steps_to_5 = 0;
+    bool     path_ok    = true;
+    for (uint32_t s = 0; s < 64 && fast.current_k() < kMaxAdaptiveK; ++s) {
+        const uint32_t kb = fast.current_k();
+        fast.observe(kb, kb, 3000u, true);
+        path_ok = path_ok && (fast.current_k() == kb || fast.current_k() == kb + 1u);
+        ++steps_to_5;
+    }
+    chk(fast.current_k() == kMaxAdaptiveK && path_ok && steps_to_5 <= 12u,
+        "full accept + 3.0-logit margins: K climbs 2 -> 3 -> 4 -> 5 one level at a time in %u steps (<= 12)", steps_to_5);
+    // Ceiling respected.
+    CT cap4(4u);
+    for (uint32_t s = 0; s < 64; ++s) cap4.observe(cap4.current_k(), cap4.current_k(), 5000u, true);
+    chk(cap4.current_k() == 4u, "ceiling 4 (engine depth 4): sustained perfect steps stop at K = 4 (k=%u)", cap4.current_k());
+    // No margin evidence => never above 3 (the v0.18 regime).
+    CT blind(kMaxAdaptiveK);
+    uint32_t blind_max = 0;
+    for (uint32_t s = 0; s < 200; ++s) {
+        blind.observe(blind.current_k(), blind.current_k(), 9000u, false);
+        blind_max = std::max(blind_max, blind.current_k());
+    }
+    chk(blind.current_k() == 3u && blind_max == 3u, "100%% acceptance without valid margins: K stays at 3 (max %u)", blind_max);
+    // Weak-but-not-low margins (between kWeakMilli and kStrongMilli): no promotion beyond 3.
+    CT mid(kMaxAdaptiveK);
+    for (uint32_t s = 0; s < 200; ++s) mid.observe(mid.current_k(), mid.current_k(), 1500u, true);
+    chk(mid.current_k() == 3u, "100%% acceptance with 1.5-logit margins: K stays at 3 (k=%u)", mid.current_k());
+    // Prompt demotion at K = 5: early rejection (accepted + 2 <= drafted) steps down at once; a late rejection does not.
+    CT late = fast;
+    late.observe(4u, 5u, 3000u, true);
+    CT early = fast;
+    early.observe(2u, 5u, 3000u, true);
+    chk(late.current_k() == 5u && early.current_k() == 4u && early.hold() == CT::kHoldSteps,
+        "K = 5: late rejection (4 of 5) keeps K = 5 (k=%u); early rejection (2 of 5) -> K = 4 with hold %u (k=%u)",
+        late.current_k(), early.hold(), early.current_k());
+    // Confidence collapse at K = 5 with full acceptance: the margin EWMA falls below kWeakMilli -> step down.
+    CT weak = fast;
+    uint32_t weak_steps = 0;
+    while (weak.current_k() == kMaxAdaptiveK && weak_steps < 32u) {
+        weak.observe(5u, 5u, 0u, true);
+        ++weak_steps;
+    }
+    chk(weak.current_k() == 4u && weak_steps <= 4u, "K = 5, margins collapse to 0: demoted to 4 after %u steps (<= 4)",
+        weak_steps);
+    // Hysteresis: right after a demotion 5 -> 4, perfect steps cannot re-promote before the hold expires.
+    CT       hy    = early;
+    uint32_t stay  = 0;
+    while (hy.current_k() == 4u && stay < 64u) {
+        hy.observe(4u, 4u, 3000u, true);
+        ++stay;
+    }
+    chk(hy.current_k() == 5u && stay >= CT::kHoldSteps, "after 5 -> 4, re-promotion only after %u >= %u perfect steps",
+        stay, CT::kHoldSteps);
+    // Acceptance collapse walks all the way down 5 -> 4 -> 3 -> 2 -> 1.
+    CT down = fast;
+    uint32_t prev = down.current_k(), down_steps = 0;
+    bool     single = true;
+    while (down.current_k() > 1u && down_steps < 400u) {
+        down.observe(0u, down.current_k(), 3000u, true);
+        single = single && (prev - down.current_k()) <= 1u;
+        prev   = down.current_k();
+        ++down_steps;
+    }
+    chk(down.current_k() == 1u && single, "0%% acceptance: 5 -> 4 -> 3 -> 2 -> 1 one level per step (%u steps)", down_steps);
+    // Per-request isolation.
+    CT newcomer(kMaxAdaptiveK);
+    chk(newcomer.current_k() == 2u && newcomer.n_obs() == 0u && newcomer.margin_obs() == 0u,
+        "a newly admitted request starts at K = 2 regardless of other promoted requests (k=%u)", newcomer.current_k());
+
+    // Optimizer integration: conf_ceiling / select_k_conf honour STATOR_QWEN4_MTP_K pins / 0 and the v0.2 rollback.
+    const Qwen4MtpOptimizer adapt7 = make_opt(7u, true, MtpEnvK::Kind::Unset, 0u);
+    const Qwen4MtpOptimizer adapt4 = make_opt(4u, true, MtpEnvK::Kind::Invalid, 0u);
+    const Qwen4MtpOptimizer pinned = make_opt(7u, true, MtpEnvK::Kind::Fixed, 6u);
+    const Qwen4MtpOptimizer off    = make_opt(7u, true, MtpEnvK::Kind::Disabled, 0u);
+    const Qwen4MtpOptimizer legacy = make_opt(7u, false, MtpEnvK::Kind::Unset, 0u);
+    bool sel = adapt7.conf_ceiling() == 5u && adapt4.conf_ceiling() == 4u && pinned.conf_ceiling() == 0u &&
+               off.conf_ceiling() == 0u && legacy.conf_ceiling() == 0u;
+    CT t7(adapt7.conf_ceiling());
+    for (uint32_t s = 0; s < 64; ++s) t7.observe(t7.current_k(), t7.current_k(), 4000u, true);
+    for (uint32_t cap = 0; cap <= kMaxMtpK; ++cap) {
+        sel = sel && adapt7.select_k_conf(cap, t7) == std::min(5u, cap);
+        sel = sel && pinned.select_k_conf(cap, t7) == pinned.select_k(cap) && pinned.select_k(cap) == std::min(6u, cap);
+        sel = sel && off.select_k_conf(cap, t7) == 0u && legacy.select_k_conf(cap, t7) == legacy.select_k(cap);
+        sel = sel && adapt7.select_k_conf(cap, CT(0u)) == adapt7.select_k(cap);
+    }
+    chk(sel && t7.current_k() == 5u,
+        "select_k_conf: adaptive -> min(K, 5, cap); MTP_K=6 pin / MTP_K=0 / STATOR_NO_V02_MTP / disabled tracker -> "
+        "select_k (ceil %u/%u/%u/%u/%u)",
+        adapt7.conf_ceiling(), adapt4.conf_ceiling(), pinned.conf_ceiling(), off.conf_ceiling(), legacy.conf_ceiling());
+}
+
+void prop_v19_env() {
+    section("12c. v0.19 rollback toggles are live std::getenv reads; draft graph-key bits are disjoint");
+    bool ok = true;
+    {
+        EnvGuard c("STATOR_NO_V19_MTP_CONF_DEPTH", nullptr);
+        EnvGuard f("STATOR_NO_V19_MTP_DRAFT_FAST", nullptr);
+        ok = ok && mtp_conf_depth_v19_enabled() && mtp_draft_fast_v19_enabled();
+        EnvGuard c1("STATOR_NO_V19_MTP_CONF_DEPTH", "1");
+        ok = ok && !mtp_conf_depth_v19_enabled() && mtp_draft_fast_v19_enabled();
+        EnvGuard f1("STATOR_NO_V19_MTP_DRAFT_FAST", "yes");
+        ok = ok && !mtp_conf_depth_v19_enabled() && !mtp_draft_fast_v19_enabled();
+        EnvGuard c0("STATOR_NO_V19_MTP_CONF_DEPTH", "0");
+        EnvGuard f0("STATOR_NO_V19_MTP_DRAFT_FAST", "");
+        ok = ok && mtp_conf_depth_v19_enabled() && mtp_draft_fast_v19_enabled();
+    }
+    chk(ok, "STATOR_NO_V19_{MTP_CONF_DEPTH,MTP_DRAFT_FAST}: unset / 0 / empty => on, 1 / yes => rollback (per call)");
+    const uint32_t bits[3] = {kMtpDraftFlagMargin, kMtpDraftFlagFitGrid, kMtpDraftFlagFoldTail};
+    bool disjoint = true;
+    for (uint32_t i = 0; i < 3; ++i) {
+        disjoint = disjoint && (bits[i] & 0x0Fu) == 0u && bits[i] != 0u && (bits[i] & (bits[i] - 1u)) == 0u;
+        for (uint32_t j = i + 1u; j < 3; ++j) disjoint = disjoint && (bits[i] & bits[j]) == 0u;
+    }
+    chk(disjoint, "v0.19 draft GraphKey bits (margin / fit grid / fold tail) are single bits disjoint from the v0.9 "
+                  "screen / nvfp4 / shortlist bits 0..3 and from each other");
+    chk(kMaxAdaptiveK + 1u <= stator::kMaxTokensPerStep && kMaxAdaptiveK == 5u, "kMaxAdaptiveK = %u => verify R <= 6 <= %u",
+        kMaxAdaptiveK, stator::kMaxTokensPerStep);
+}
+
+// =================================================================================================================
+// 13. (v0.19, GPU) NVFP4 draft head top-2: token BITWISE unchanged by out_margin / fit grid; margin == the planted gap
+// =================================================================================================================
+// x = +-1; planted rows w = alpha * sign(x) (constant magnitude per row => NVFP4-exact up to the FP32 row scale, approx
+// logit = alpha * D * (1 + O(1e-7))); background rows U(-0.25, 0.25) (|logit| << the peaks).
+struct DraftHead {
+    HeadScreenState st;
+    Buf             x;
+    uint32_t        V = 0, D = 0;
+};
+
+bool build_draft_head(uint32_t V, uint32_t D, const std::vector<std::pair<uint32_t, float>>& peaks, DraftHead* h) {
+    std::vector<uint16_t> w(size_t(V) * D), x(D);
+    std::vector<uint8_t>  neg(D);
+    for (uint32_t d = 0; d < D; ++d) {
+        neg[d] = static_cast<uint8_t>(g_rng.below(2));
+        x[d]   = neg[d] != 0u ? uint16_t(0xBF80u) : uint16_t(0x3F80u);
+    }
+    for (auto& e : w) e = f2bf(uni(-0.25f, 0.25f));
+    for (const auto& pk : peaks) {
+        for (uint32_t d = 0; d < D; ++d) w[size_t(pk.first) * D + d] = f2bf(neg[d] != 0u ? -pk.second : pk.second);
+    }
+    Buf bw = buf_from(w);
+    h->x   = buf_from(x);
+    h->V   = V;
+    h->D   = D;
+    const Status r = frame([&](CudaStream& s) { return head_screen_build_draft_nvfp4(*g_gpu->dev, s, bw.view(), V, D, &h->st); });
+    if (!r.ok()) {
+        chk(false, "head_screen_build_draft_nvfp4 V=%u D=%u: %s", V, D, r.message.c_str());
+        return false;
+    }
+    return true;
+}
+
+// One draft-head call; returns the token and (when want_margin) the margin.
+bool run_draft_head(const DraftHead& h, uint32_t shortlist_n, bool want_margin, bool fit, int32_t* tok, float* margin) {
+    Buf ot = make_buf(16), om = make_buf(16);
+    *ot.as<int32_t>() = -7;
+    *om.as<float>()   = -12345.0f;
+    const Status r    = frame([&](CudaStream& s) {
+        return qw4_head_screen_draft_nvfp4(s, h.st, h.x.view(), ot.at(0, 4), shortlist_n,
+                                           want_margin ? om.at(0, 4) : BufferView{}, fit);
+    });
+    if (!r.ok()) {
+        chk(false, "qw4_head_screen_draft_nvfp4 V=%u D=%u: %s", h.V, h.D, r.message.c_str());
+        return false;
+    }
+    *tok    = *ot.as<int32_t>();
+    *margin = *om.as<float>();
+    return want_margin || *margin == -12345.0f; // without out_margin nothing may be written there
+}
+
+void prop_v19_draft_margin_gpu() {
+    section("13. v0.19 NVFP4 draft head top-2 margin (+ MTP_DRAFT_FAST fit grid): exact top-1, distinct-row runner-up");
+    Tally t;
+    static const uint32_t kD[] = {64u, 128u, 256u, 2048u};
+    static const uint32_t kV[] = {5u, 8u, 9u, 300u, 4100u, 9000u};
+    for (uint32_t trial = 0; trial < 36; ++trial) {
+        const uint32_t D  = kD[trial % 4u];
+        const uint32_t V  = kV[(trial / 4u) % 6u];
+        const uint32_t r1 = g_rng.below(V);
+        uint32_t       r2 = g_rng.below(V);
+        if (r2 == r1) r2 = (r1 + 1u) % V;
+        // Same-warp / same-block runner-ups (exercise the in-warp push-down and the block merge) on some trials.
+        if ((trial & 3u) == 1u && V > 16u) r2 = (r1 + 1u) % V;
+        const float a1 = 3.0f + 0.5f * float(g_rng.below(4)), a2 = a1 - 0.5f - 0.5f * float(g_rng.below(3));
+        DraftHead   h;
+        if (!build_draft_head(V, D, {{r1, a1}, {r2, a2}}, &h)) return;
+        // Plant the runner-up in r1's warp lane for the legacy grid too (row r1 + 8 * grid).
+        int32_t tok0 = 0, tok1 = 0, tok2 = 0;
+        float   m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, dummy = 0.0f;
+        bool    ok = run_draft_head(h, 0u, false, false, &tok0, &dummy) && run_draft_head(h, 0u, true, false, &tok1, &m1) &&
+                  run_draft_head(h, 0u, true, true, &tok2, &m2) && run_draft_head(h, 0u, false, true, &tok0, &m0);
+        const float want = (a1 - a2) * float(D);
+        if (!ok || tok0 != int32_t(r1) || tok1 != int32_t(r1) || tok2 != int32_t(r1)) {
+            t.fail("V=%u D=%u: token %d / %d / %d (want %u)", V, D, tok0, tok1, tok2, r1);
+        }
+        if (!(std::fabs(m1 - want) <= 1e-4f * a1 * float(D))) {
+            t.fail("V=%u D=%u r1=%u r2=%u: margin %.6f want %.6f", V, D, r1, r2, double(m1), double(want));
+        }
+        if (fbits(m1) != fbits(m2)) t.fail("V=%u D=%u: margin legacy grid %.9g != fit grid %.9g", V, D, double(m1), double(m2));
+    }
+    chk(t.bad == 0, "36 planted (V, D) cases: token BITWISE == top-1-only call (legacy and fit grid), margin == "
+                    "(a1 - a2) D within 1e-4 relative, margin BITWISE identical across grids (%zu failures)", t.bad);
+
+    // Exact tie (identical rows) => margin == 0 exactly, lowest id; third distinct peak never the runner-up.
+    {
+        DraftHead h;
+        const uint32_t V = 3000u, D = 256u;
+        if (!build_draft_head(V, D, {{2500u, 4.0f}, {700u, 4.0f}, {10u, 3.0f}}, &h)) return;
+        int32_t tok = 0;
+        float   m   = 1.0f;
+        const bool ok = run_draft_head(h, 0u, true, true, &tok, &m);
+        chk(ok && tok == 700 && m == 0.0f, "exact tie rows 700 / 2500: token 700 (lowest id), margin 0 exactly (got %d, %g)",
+            tok, double(m));
+    }
+    // Single row (V = 1) => no runner-up => +inf; then the host sanitizer saturates it.
+    {
+        DraftHead h;
+        if (!build_draft_head(1u, 64u, {{0u, 2.0f}}, &h)) return;
+        int32_t tok = -1;
+        float   m   = 0.0f;
+        const bool ok = run_draft_head(h, 0u, true, false, &tok, &m);
+        chk(ok && tok == 0 && std::isinf(m) && m > 0.0f && mtp_margin_milli(m) == kMarginCapMilli,
+            "V = 1: token 0, margin +inf (no runner-up) -> sanitized to the cap (got %d, %g)", tok, double(m));
+    }
+    // Shortlist [0, N) U [V - 512, V): the margin is over the scanned rows only (a bigger out-of-shortlist peak is ignored).
+    {
+        DraftHead h;
+        const uint32_t V = 4000u, D = 128u, N = 1000u;
+        if (!build_draft_head(V, D, {{2000u, 6.0f}, {V - 3u, 4.0f}, {17u, 3.0f}}, &h)) return;
+        int32_t ts = 0, tf = 0;
+        float   ms = 0.0f, mf = 0.0f;
+        const bool ok = run_draft_head(h, N, true, true, &ts, &ms) && run_draft_head(h, 0u, true, true, &tf, &mf);
+        chk(ok && ts == int32_t(V - 3u) && std::fabs(ms - 1.0f * float(D)) <= 1e-4f * 4.0f * float(D) && tf == 2000 &&
+                std::fabs(mf - 2.0f * float(D)) <= 1e-4f * 6.0f * float(D),
+            "shortlist N=%u: token %d margin %.4f (want %u, %u); full vocab: token %d margin %.4f (want 2000, %u)", N, ts,
+            double(ms), V - 3u, D, tf, double(mf), 2u * D);
+    }
+    // Fit grid: never larger than the legacy grid, never 0; invalid margin views are rejected without launching.
+    {
+        DraftHead h;
+        if (!build_draft_head(40000u, 128u, {{5u, 3.0f}}, &h)) return;
+        uint32_t gl = 0, gf = 0, gf2 = 0;
+        const bool ok = qw4_head_screen_draft_grid_for_test(h.st, *g_gpu->stream, 0u, false, false, &gl).ok() &&
+                        qw4_head_screen_draft_grid_for_test(h.st, *g_gpu->stream, 0u, false, true, &gf).ok() &&
+                        qw4_head_screen_draft_grid_for_test(h.st, *g_gpu->stream, 0u, true, true, &gf2).ok();
+        chk(ok && gl == kDraftNvfp4MaxBlocks && gf >= 1u && gf <= gl && gf2 >= 1u && gf2 <= gl,
+            "V=40000: legacy grid %u (== %u), fit grid top-1 %u / top-2 %u (1 .. legacy, co-resident budget)", gl,
+            kDraftNvfp4MaxBlocks, gf, gf2);
+        Buf  ot = make_buf(16), om = make_buf(16);
+        const Status bad = qw4_head_screen_draft_nvfp4(*g_gpu->stream, h.st, h.x.view(), ot.at(0, 4), 0u, om.at(0, 2), false);
+        const Status mis = qw4_head_screen_draft_nvfp4(*g_gpu->stream, h.st, h.x.view(), ot.at(0, 4), 0u, om.at(2, 4), false);
+        chk(!bad.ok() && !mis.ok(), "out_margin views of 2 bytes / 2-byte aligned are rejected");
+    }
+}
+
+// =================================================================================================================
+// 14. (v0.19, engine level) T = 0: K = 4, 5 (R = 5, 6 verify on the v0.19 V2 kernels), the confidence controller, the
+//     fit-grid draft head / folded tail copy and every v0.19 rollback reproduce `--spec off`; G0 R = 5, 6 at every
+//     P_c % kQsaRatio phase.
+// =================================================================================================================
+void prop_v19_engine() {
+    section("14. v0.19 engine: K = 4/5, confidence controller, draft fast path -- T = 0 spec mtp == spec off");
+    std::string bundle;
+    if (!find_qwen4_bundle(&bundle)) {
+        std::printf("  SKIP: no Qwen4 bundle ($STATOR_QWEN4_FIXTURE_DIR/tiny.stator or $STATOR_QWEN4_BUNDLE)\n");
+        return;
+    }
+    constexpr uint32_t                kToks = 48;
+    std::vector<std::vector<int32_t>> prompts, ref;
+    {
+        std::unique_ptr<Qwen4Engine> off;
+        const Status                 st = open_engine(bundle, stator::SpecMode::Off, &off);
+        if (!st.ok() || !off) {
+            chk(false, "spec-off engine create/start: %s", st.message.c_str());
+            return;
+        }
+        const uint32_t vocab = off->config().vocab;
+        const int32_t  eos   = off->config().eos_id;
+        for (uint32_t len : {9u, 30u, 61u}) prompts.push_back(v18_prompt(len, vocab, eos, false));
+        for (uint32_t len : {44u, 90u}) prompts.push_back(v18_prompt(len, vocab, eos, true));
+        for (const auto& p : prompts) ref.push_back(run_wave(*off, {p}, {kToks}, false).toks[0]);
+        off->stop();
+    }
+    std::unique_ptr<Qwen4Engine> on;
+    {
+        const Status st = open_engine(bundle, stator::SpecMode::Mtp, &on, /*max_draft_k=*/7u);
+        if (!st.ok() || !on) {
+            std::printf("  SKIP: spec-mtp engine unavailable on this bundle (%s)\n", st.message.c_str());
+            return;
+        }
+    }
+    for (const char* r56 : {static_cast<const char*>(nullptr), "1"}) {
+        EnvGuard rb("STATOR_NO_V19_R56_V18_EXACT", r56);
+        bool     g0 = true;
+        for (uint32_t phase = 0; phase < 4u; ++phase) {
+            for (uint32_t r : {5u, 6u}) {
+                DebugForwardOptions o;
+                o.greedy_tokens = 4u + phase;
+                o.verify_rows   = r;
+                DebugForwardResult res;
+                const Status       ds   = on->debug_forward(prompts[2], o, &res);
+                const bool         same = ds.ok() && !res.verify_logits.empty() &&
+                                  res.verify_logits.size() == res.decode_logits.size() &&
+                                  std::memcmp(res.verify_logits.data(), res.decode_logits.data(),
+                                              res.verify_logits.size() * sizeof(float)) == 0;
+                if (!same) std::printf("    ! G0 R=%u phase %u: %s\n", r, phase, ds.ok() ? "verify != decode" : ds.message.c_str());
+                g0 = g0 && same;
+            }
+        }
+        chk(g0, "G0 (STATOR_NO_V19_R56_V18_EXACT %s): R = 5, 6 verify logits == R = 1 decode logits bitwise at P_c %% 4 = 0..3",
+            r56 ? "=1" : "unset");
+    }
+    auto all_eq = [&](const char* tag) {
+        bool ok = true;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            const Wave w = run_wave(*on, {prompts[i]}, {kToks}, false);
+            const bool m = all_match(w, {ref[i]}, {kToks});
+            if (!m) std::printf("    ! %s: prompt %zu diverged from spec off\n", tag, i);
+            ok = ok && m;
+        }
+        return ok;
+    };
+    for (const char* cyc : {"5", "4", "45", "54321", "15"}) {
+        for (const char* fast : {static_cast<const char*>(nullptr), "1"}) {
+            EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", cyc);
+            EnvGuard df("STATOR_NO_V19_MTP_DRAFT_FAST", fast);
+            char     tag[96];
+            std::snprintf(tag, sizeof(tag), "K-cycle %s, draft fast %s", cyc, fast ? "off" : "on");
+            chk(all_eq(tag), "%s: T=0 tokens == spec off for every prompt", tag);
+        }
+    }
+    {
+        EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", "5");
+        EnvGuard rb("STATOR_NO_V19_R56_V18_EXACT", "1");
+        chk(all_eq("K=5 R56 rollback"), "K-cycle 5 + STATOR_NO_V19_R56_V18_EXACT=1 (v16<8> verify): T=0 tokens == spec off");
+    }
+    {
+        EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", "5");
+        EnvGuard cg("STATOR_NO_V18_MTP_CHAIN_GRAPH", "1");
+        chk(all_eq("K=5 per-step drafts"), "K-cycle 5 + per-step draft graphs (margins per step): T=0 tokens == spec off");
+    }
+    EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", nullptr);
+    chk(all_eq("confidence controller"), "v0.19 per-request confidence controller (default, ceiling 5): T=0 == spec off");
+    {
+        EnvGuard ab("STATOR_NO_V08_MTP_AUTO_BATCH", "1");
+        const Wave w4 = run_wave(*on, {prompts[0], prompts[1], prompts[2], prompts[3]}, {kToks, kToks, kToks, kToks}, true);
+        chk(all_match(w4, {ref[0], ref[1], ref[2], ref[3]}, {kToks, kToks, kToks, kToks}),
+            "confidence controller + c=4 staggered serial spec_step: T=0 tokens == spec off");
+    }
+    {
+        EnvGuard cd("STATOR_NO_V19_MTP_CONF_DEPTH", "1");
+        chk(all_eq("conf rollback"), "STATOR_NO_V19_MTP_CONF_DEPTH=1 (v0.18 K3 controller): T=0 tokens == spec off");
+        EnvGuard df("STATOR_NO_V19_MTP_DRAFT_FAST", "1");
+        EnvGuard rb("STATOR_NO_V19_R56_V18_EXACT", "1");
+        chk(all_eq("all v0.19 rollbacks"), "all three v0.19 rollbacks: T=0 tokens == spec off");
     }
     on->stop();
 }
@@ -2375,6 +2836,9 @@ int main(int argc, char** argv) {
     prop_v18_k3_tracker();
     prop_v18_policy();
     prop_v18_env();
+    prop_v19_margin_sanitizer();
+    prop_v19_conf_tracker();
+    prop_v19_env();
 
     int              n_dev = 0;
     const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
@@ -2418,6 +2882,8 @@ int main(int argc, char** argv) {
     prop_mtp_auto_batch_engine();
     prop_v18_chain_ctrl_gpu();
     prop_v18_engine();
+    prop_v19_draft_margin_gpu();
+    prop_v19_engine();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");

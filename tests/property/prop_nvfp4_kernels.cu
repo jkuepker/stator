@@ -81,6 +81,13 @@
 //      nvfp4_moe_exact (gate_up / down at Qwen4 and small / partial-block dims, skewed routing => n_act = R, rows == 1
 //      direct slots, gate_up L = 64 under STATOR_NO_V12_MOE_GU_L32=1) + direct nvfp4_moe_{gate_up,down}_exact calls on
 //      strided / +4 B activations BITWISE == the layer's h / y_experts.
+//   P19 v0.19.0 rows 5..6 (c = 1 MTP verify at K = 4, 5): qw4_nvfp4_gemv_v18<5|6>, qw4_nvfp4_moe_{gate_up,down}_v18<5|6>
+//      (N = 1, x-outer) and qw4_nvfp4_{gemv,swiglu}_v16<5|6, true>: STATOR_NO_V19_R56_V18_EXACT re-read live and
+//      independent of the v0.18.0 flags; LOCAL: 0 (10 kernels) + numRegs <= 128 (6 V2 kernels); R = 1..6 G0 and
+//      0-bit parity vs BOTH the v0.19.0 rollback (`<8, false>`) and the v0.18.0 rollbacks, for nvfp4_gemv_exact in every
+//      staging regime (FP32 / BF16 / opt-in BF16 at k = 4096 [armed cap >= 48 KiB checked] / global at k >= 6144),
+//      fused HcWrite, multi-GEMV (V2 + v0.9.0 split incl. L = 64 rest partitions), fused SwiGLU and nvfp4_moe_exact
+//      (incl. n_act = R and tied routing, direct gate_up / down calls).
 //
 // Seed / trials: SplitMix64; `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED, `--trials <u32>` / `--trials=<u32>` /
 // STATOR_PROP_TRIALS. Each property reseeds from (seed, property id), so a failure replays with the printed command.
@@ -6156,9 +6163,11 @@ Status p18_gemv_run(const NvMat& m, const XAct& x, const P18Gemv& c, uint32_t r0
     return p13_run_gemv(a);
 }
 
-// R = 1..4: V2 R-row == STATOR_NO_V18_NVFP4_GEMV_V2=1 R-row (whole y incl. padding) and row t == the V2 1-row call on
-// row t, BITWISE. Returns whether the shape is V2-eligible (L in 2..32 and 4-byte aligned s_block).
-bool p18_gemv_case(const std::string& tag, const P18Gemv& c) {
+// R = 1..max_rows: V2 R-row == `rb_env`=1 R-row (whole y incl. padding) and row t == the V2 1-row call on row t,
+// BITWISE ("V2" = every V2 / v0.19 flag unset). Returns whether the shape is V2-eligible (L in 2..32 and 4-byte aligned
+// s_block). P18: (4, STATOR_NO_V18_NVFP4_GEMV_V2); P19: (6, STATOR_NO_V19_R56_V18_EXACT | STATOR_NO_V18_NVFP4_GEMV_V2).
+bool p18_gemv_case(const std::string& tag, const P18Gemv& c, uint32_t max_rows = kP18Rows,
+                   const char* rb_env = nv::kNvfp4GemvV2DisableEnv) {
     const uint32_t L     = nv::detail::nvfp4_v16_lanes(c.n, c.k);
     const bool     elig  = nv::detail::nvfp4_v18_lanes_ok(L) && (c.sb_off % 4u) == 0u;
     const NvMat    m     = make_nvmat(c.n, c.k, 0u, c.sb_off);
@@ -6166,9 +6175,10 @@ bool p18_gemv_case(const std::string& tag, const P18Gemv& c) {
     const uint64_t esz   = c.f32 ? 4u : 2u;
     const uint64_t rowb  = uint64_t(c.n) * esz;
     p17_flag(nv::kNvfp4GemvV2DisableEnv, false);
+    p17_flag(nv::kR56V18ExactDisableEnv, false);
     std::vector<Buf> y1;
     bool             ok1 = true;
-    for (uint32_t t = 0u; t < kP18Rows; ++t) {
+    for (uint32_t t = 0u; t < max_rows; ++t) {
         y1.push_back(make_buf(rowb));
         ok1 = p18_gemv_run(m, x, c, t, 1u, y1.back()).ok() && ok1;
     }
@@ -6176,14 +6186,14 @@ bool p18_gemv_case(const std::string& tag, const P18Gemv& c) {
         ok1 = ok1 && guards_ok(b);
     }
     uint32_t bad_g0 = 0u, bad_rb = 0u;
-    for (uint32_t R = 1u; R <= kP18Rows; ++R) {
+    for (uint32_t R = 1u; R <= max_rows; ++R) {
         const uint64_t bytes = (uint64_t(R - 1u) * c.ys + c.n) * esz;
         Buf            yv = make_buf(bytes), yr = make_buf(bytes);
-        p17_flag(nv::kNvfp4GemvV2DisableEnv, false);
+        p17_flag(rb_env, false);
         const Status sv = p18_gemv_run(m, x, c, 0u, R, yv);
-        p17_flag(nv::kNvfp4GemvV2DisableEnv, true);
+        p17_flag(rb_env, true);
         const Status sr = p18_gemv_run(m, x, c, 0u, R, yr);
-        p17_flag(nv::kNvfp4GemvV2DisableEnv, false);
+        p17_flag(rb_env, false);
         bool g0 = ok1 && sv.ok();
         for (uint32_t t = 0u; t < R && g0; ++t) {
             g0 = same_host(yv.as<uint8_t>() + uint64_t(t) * c.ys * esz, y1[t].as<uint8_t>(), size_t(rowb));
@@ -6197,9 +6207,10 @@ bool p18_gemv_case(const std::string& tag, const P18Gemv& c) {
         }
     }
     check(bad_g0 == 0u && bad_rb == 0u,
-          "%s n=%u k=%u L=%u V2-eligible=%d xs=%u x+%uB ys=%u s_block+%uB %s: R=1..4 row t == 1-row (G0; first bad "
-          "R=%u), V2 == STATOR_NO_V18_NVFP4_GEMV_V2=1 BITWISE (first bad R=%u)",
-          tag.c_str(), c.n, c.k, L, int(elig), c.xs, c.off, c.ys, c.sb_off, c.f32 ? "F32" : "BF16", bad_g0, bad_rb);
+          "%s n=%u k=%u L=%u V2-eligible=%d xs=%u x+%uB ys=%u s_block+%uB %s: R=1..%u row t == 1-row (G0; first bad "
+          "R=%u), V2 == %s=1 BITWISE (first bad R=%u)",
+          tag.c_str(), c.n, c.k, L, int(elig), c.xs, c.off, c.ys, c.sb_off, c.f32 ? "F32" : "BF16", max_rows, bad_g0,
+          rb_env, bad_rb);
     return elig;
 }
 
@@ -6240,12 +6251,15 @@ void p18_gemv(uint32_t trials) {
 }
 
 // (c') fused HcWrite (rolled row loop of qw4_nvfp4_gemv_v18): y + hc_x V2 == rollback BITWISE for R = 1..4.
-void p18_gemv_hc(uint32_t n, uint32_t k, uint32_t hc_count) {
+void p18_gemv_hc(uint32_t n, uint32_t k, uint32_t hc_count, uint32_t max_rows = kP18Rows,
+                 const char* rb_env = nv::kNvfp4GemvV2DisableEnv) {
     const NvMat    m   = make_nvmat(n, k, 0u, 0u);
     const uint32_t xs  = k + 6u, ys = n + 3u, hs = hc_count * n + 2u, is = hc_count + 1u;
     const XAct     x   = make_xact(k, xs, 4u);
     uint32_t       bad = 0u;
-    for (uint32_t R = 1u; R <= kP18Rows; ++R) {
+    p17_flag(nv::kNvfp4GemvV2DisableEnv, false);
+    p17_flag(nv::kR56V18ExactDisableEnv, false);
+    for (uint32_t R = 1u; R <= max_rows; ++R) {
         const uint64_t              hc_elems = uint64_t(R - 1u) * hs + uint64_t(hc_count) * n;
         const uint64_t              y_elems  = uint64_t(R - 1u) * ys + n;
         const std::vector<uint16_t> hc0      = rand_bf16(size_t(hc_elems), -2.0f, 2.0f);
@@ -6262,9 +6276,9 @@ void p18_gemv_hc(uint32_t n, uint32_t k, uint32_t hc_count) {
             a.hc_count          = hc_count;
             a.hc_row_stride     = hs;
             a.inj_stride        = is;
-            p17_flag(nv::kNvfp4GemvV2DisableEnv, v == 1u);
+            p17_flag(rb_env, v == 1u);
             ok = p13_run_gemv(a).ok() && ok;
-            p17_flag(nv::kNvfp4GemvV2DisableEnv, false);
+            p17_flag(rb_env, false);
         }
         ok = ok && same(y[0], y[1], y_elems * 2u) && same(h[0], h[1], hc_elems * 2u) && guards_ok(y[0]) &&
              guards_ok(y[1]) && guards_ok(h[0]) && guards_ok(h[1]) && guards_ok(injb);
@@ -6273,14 +6287,17 @@ void p18_gemv_hc(uint32_t n, uint32_t k, uint32_t hc_count) {
         }
     }
     check(bad == 0u,
-          "P18c hc_fuse n=%u k=%u L=%u hc_count=%u xs=%u ys=%u hs=%u is=%u: y / hc_x V2 == STATOR_NO_V18_NVFP4_GEMV_V2=1 "
-          "BITWISE, R=1..4 (first bad R=%u)",
-          n, k, nv::detail::nvfp4_v16_lanes(n, k), hc_count, xs, ys, hs, is, bad);
+          "P18c/P19 hc_fuse n=%u k=%u L=%u hc_count=%u xs=%u ys=%u hs=%u is=%u: y / hc_x V2 == %s=1 BITWISE, R=1..%u "
+          "(first bad R=%u)",
+          n, k, nv::detail::nvfp4_v16_lanes(n, k), hc_count, xs, ys, hs, is, rb_env, max_rows, bad);
 }
 
 // (d) nvfp4_gemv_multi_exact: V2-eligible + rollback partitions (L = 64, s_block + 2 B) split into two launches.
 // Multi (V2) == multi (rollback) == separate nvfp4_gemv_exact calls, BITWISE, R = 1..4.
-void p18_multi_case(const std::string& nm, uint32_t k, const std::vector<uint32_t>& ns, uint32_t sb_off_last) {
+void p18_multi_case(const std::string& nm, uint32_t k, const std::vector<uint32_t>& ns, uint32_t sb_off_last,
+                    uint32_t max_rows = kP18Rows, const char* rb_env = nv::kNvfp4GemvV2DisableEnv) {
+    p17_flag(nv::kNvfp4GemvV2DisableEnv, false);
+    p17_flag(nv::kR56V18ExactDisableEnv, false);
     std::vector<NvMat>    mats;
     std::vector<uint32_t> ys;
     std::string           geo;
@@ -6291,7 +6308,7 @@ void p18_multi_case(const std::string& nm, uint32_t k, const std::vector<uint32_
     }
     const XAct x   = make_xact(k, k + 2u, 4u);
     uint32_t   bad = 0u;
-    for (uint32_t R = 1u; R <= kP18Rows; ++R) {
+    for (uint32_t R = 1u; R <= max_rows; ++R) {
         std::vector<Buf> yv, yr, ysep;
         for (size_t i = 0; i < ns.size(); ++i) {
             const uint64_t b = (uint64_t(R - 1u) * ys[i] + ns[i]) * 2u;
@@ -6309,9 +6326,9 @@ void p18_multi_case(const std::string& nm, uint32_t k, const std::vector<uint32_
             for (size_t i = 0; i < ns.size(); ++i) {
                 a.add(mats[i].w, mats[i].sb, mats[i].st, (v == 0u ? yv[i] : yr[i]).view(), ns[i], ys[i], mats[i].ts);
             }
-            p17_flag(nv::kNvfp4GemvV2DisableEnv, v == 1u);
+            p17_flag(rb_env, v == 1u);
             ok = run_frame([&](CudaStream& s) { return nv::nvfp4_gemv_multi_exact(s, a); }).ok() && ok;
-            p17_flag(nv::kNvfp4GemvV2DisableEnv, false);
+            p17_flag(rb_env, false);
         }
         for (size_t i = 0; i < ns.size(); ++i) {
             nv::Nvfp4GemvArgs g = p13_gemv(mats[i], x.rows(0u, R), ysep[i].view(), R, ns[i], k, x.xs);
@@ -6324,24 +6341,26 @@ void p18_multi_case(const std::string& nm, uint32_t k, const std::vector<uint32_
         }
     }
     check(bad == 0u,
-          "%s k=%u [%s] s_block_last+%uB: multi V2 == STATOR_NO_V18_NVFP4_GEMV_V2=1 == separate calls BITWISE, R=1..4 "
-          "(first bad R=%u)",
-          nm.c_str(), k, geo.c_str(), sb_off_last, bad);
+          "%s k=%u [%s] s_block_last+%uB: multi V2 == %s=1 == separate calls BITWISE, R=1..%u (first bad R=%u)",
+          nm.c_str(), k, geo.c_str(), sb_off_last, rb_env, max_rows, bad);
 }
 
 // (e) nvfp4_moe_exact R = 1..4: V2 == STATOR_NO_V18_MOE_EXACT_V2=1 (out, hc_x, routing, h, y_experts) and G0 (R-row ==
 // 1-row calls; rows == 1 => direct-slot V2 launches with union_count == nullptr). Then direct nvfp4_moe_gate_up_exact
 // on a strided (D + 2), +4 B copy of x and nvfp4_moe_down_exact on a +4 B copy of h (non-16B activation rows) with a
 // host-built union, V2 and rollback: BITWISE == the layer's h / y_experts. Returns whether gate_up or down is V2-eligible.
-bool p18_moe_case(const std::string& nm, uint32_t E, uint32_t topk, uint32_t D, uint32_t I, Router mode, bool gu_l64) {
+bool p18_moe_case(const std::string& nm, uint32_t E, uint32_t topk, uint32_t D, uint32_t I, Router mode, bool gu_l64,
+                  uint32_t max_rows = kP18Rows, const char* rb_env = nv::kMoeExactV2DisableEnv) {
     const QMoe     m  = make_qmoe(E, topk, D, I, 64u, mode);
     const uint32_t Lg = nv::detail::nvfp4_v16_moe_gate_up_lanes(I, D, !gu_l64);
     const uint32_t Ld = nv::detail::nvfp4_v16_moe_down_lanes(D, I, true);
     const bool     eg = nv::detail::nvfp4_v18_lanes_ok(Lg), ed = nv::detail::nvfp4_v18_lanes_ok(Ld);
-    const std::string tag = fmt("%s E=%u k=%u D=%u I=%u %s gate_up L=%u (V2=%d) down L=%u (V2=%d)%s", nm.c_str(), E,
-                                topk, D, I, router_name(mode), Lg, int(eg), Ld, int(ed),
-                                gu_l64 ? " [STATOR_NO_V12_MOE_GU_L32=1]" : "");
-    Act        act = make_act(kP18Rows, D);
+    const std::string tag = fmt("%s E=%u k=%u D=%u I=%u %s gate_up L=%u (V2=%d) down L=%u (V2=%d)%s [rb %s]", nm.c_str(),
+                                E, topk, D, I, router_name(mode), Lg, int(eg), Ld, int(ed),
+                                gu_l64 ? " [STATOR_NO_V12_MOE_GU_L32=1]" : "", rb_env);
+    p17_flag(nv::kMoeExactV2DisableEnv, false);
+    p17_flag(nv::kR56V18ExactDisableEnv, false);
+    Act        act = make_act(max_rows, D);
     const auto run = [&](Scr& S, const Buf& o, const Buf& h, uint32_t r0, uint32_t rows) {
         return run_exact(layer_args(m, S, act.xb.at(uint64_t(r0) * D * 2u, uint64_t(rows) * D * 2u),
                                     o.at(uint64_t(r0) * D * 2u, uint64_t(rows) * D * 2u),
@@ -6350,29 +6369,28 @@ bool p18_moe_case(const std::string& nm, uint32_t E, uint32_t topk, uint32_t D, 
                          false);
     };
     p17_flag(nv::kMoeGuL32DisableEnv, gu_l64);
-    p17_flag(nv::kMoeExactV2DisableEnv, false);
     // 1-row references (V2): out / hc_x rows + per-row h / y_experts slots.
     const uint64_t       hrow = uint64_t(topk) * I * 2u, yrow = uint64_t(topk) * D * 2u;
-    std::vector<uint8_t> h1(size_t(hrow * kP18Rows)), ye1(size_t(yrow * kP18Rows));
+    std::vector<uint8_t> h1(size_t(hrow * max_rows)), ye1(size_t(yrow * max_rows));
     Scr                  S1  = make_scr(m, 1u);
-    Buf                  o1  = make_buf(uint64_t(kP18Rows) * D * 2u), hc1 = upload(act.hc0);
+    Buf                  o1  = make_buf(uint64_t(max_rows) * D * 2u), hc1 = upload(act.hc0);
     bool                 ok1 = true;
-    for (uint32_t t = 0u; t < kP18Rows; ++t) {
+    for (uint32_t t = 0u; t < max_rows; ++t) {
         ok1 = run(S1, o1, hc1, t, 1u).ok() && ok1;
         std::memcpy(h1.data() + t * hrow, S1.h.as<uint8_t>(), size_t(hrow));
         std::memcpy(ye1.data() + t * yrow, S1.ye.as<uint8_t>(), size_t(yrow));
     }
     ok1 = ok1 && guards_ok(o1) && guards_ok(hc1) && scr_guards_ok(S1);
     uint32_t bad_rb = 0u, bad_g0 = 0u, bad_dir = 0u;
-    for (uint32_t R = 1u; R <= kP18Rows; ++R) {
+    for (uint32_t R = 1u; R <= max_rows; ++R) {
         const uint64_t P  = uint64_t(R) * topk;
         Scr            Sv = make_scr(m, R), Sr = make_scr(m, R);
         Buf            ov = make_buf(uint64_t(R) * D * 2u), orb = make_buf(uint64_t(R) * D * 2u);
         Buf            hv = upload(act.hc0), hr = upload(act.hc0);
         const Status   sv = run(Sv, ov, hv, 0u, R);
-        p17_flag(nv::kMoeExactV2DisableEnv, true);
+        p17_flag(rb_env, true);
         const Status sr = run(Sr, orb, hr, 0u, R);
-        p17_flag(nv::kMoeExactV2DisableEnv, false);
+        p17_flag(rb_env, false);
         const bool rb = sv.ok() && sr.ok() && same(ov, orb, uint64_t(R) * D * 2u) &&
                         same(hv, hr, uint64_t(R) * kHc * D * 2u) && same(Sv.ids, Sr.ids, P * 4u) &&
                         same(Sv.weights, Sr.weights, P * 2u) && same(Sv.h, Sr.h, P * I * 2u) &&
@@ -6406,7 +6424,7 @@ bool p18_moe_case(const std::string& nm, uint32_t E, uint32_t topk, uint32_t D, 
         bool      dir = sv.ok();
         for (uint32_t v = 0u; v < 2u; ++v) {
             Buf hd = make_buf(P * I * 2u), yd = make_buf(P * D * 2u);
-            p17_flag(nv::kMoeExactV2DisableEnv, v == 1u);
+            p17_flag(rb_env, v == 1u);
             const Status sd = run_frame([&](CudaStream& s) {
                 nv::Nvfp4MoeGateUpArgs gu{};
                 gu.x           = xb.at(4u, (uint64_t(R - 1u) * xs + D) * 2u);
@@ -6434,7 +6452,7 @@ bool p18_moe_case(const std::string& nm, uint32_t E, uint32_t topk, uint32_t D, 
                 }
                 return e;
             });
-            p17_flag(nv::kMoeExactV2DisableEnv, false);
+            p17_flag(rb_env, false);
             dir = dir && sd.ok() && same(hd, Sv.h, P * I * 2u) && same(yd, Sv.ye, P * D * 2u) && guards_ok(hd) &&
                   guards_ok(yd) && guards_ok(xb) && guards_ok(hb);
         }
@@ -6449,11 +6467,10 @@ bool p18_moe_case(const std::string& nm, uint32_t E, uint32_t topk, uint32_t D, 
         }
     }
     p17_flag(nv::kMoeGuL32DisableEnv, false);
-    check(bad_rb == 0u, "%s: R=1..4 out / hc_x / ids / weights / h / y_experts V2 == STATOR_NO_V18_MOE_EXACT_V2=1 BITWISE "
-                        "(first bad R=%u)",
-          tag.c_str(), bad_rb);
-    check(bad_g0 == 0u, "%s: R=1..4 rows (out, hc_x, h, y_experts) == 1-row calls BITWISE (G0; first bad R=%u)",
-          tag.c_str(), bad_g0);
+    check(bad_rb == 0u, "%s: R=1..%u out / hc_x / ids / weights / h / y_experts V2 == %s=1 BITWISE (first bad R=%u)",
+          tag.c_str(), max_rows, rb_env, bad_rb);
+    check(bad_g0 == 0u, "%s: R=1..%u rows (out, hc_x, h, y_experts) == 1-row calls BITWISE (G0; first bad R=%u)",
+          tag.c_str(), max_rows, bad_g0);
     check(bad_dir == 0u,
           "%s: direct gate_up (x_stride=%u, x+4B) / down (h+4B), V2 and rollback, == layer h / y_experts BITWISE "
           "(first bad R=%u)",
@@ -6488,6 +6505,218 @@ void prop_v18(uint32_t trials) {
     p18_multi_case("P18d sub-warp", 512u, {2048u, 100u, 7u}, 0u);
     p18_multi_case("P18d sub-warp", 256u, {8192u, 64u}, 2u);
     p18_moe();
+}
+
+// =================================================================================================================
+// P19 v0.19.0 rows 5..6 on the V2 kernels (qw4_nvfp4_gemv_v18<5 | 6>, qw4_nvfp4_moe_{gate_up,down}_v18<5 | 6>) and the
+// zero-predicate vec16 kernels (qw4_nvfp4_{gemv,swiglu}_v16<5 | 6, true>): BITWISE == the v0.9.0 `<8, false>` rollback
+// (STATOR_NO_V19_R56_V18_EXACT=1) == STATOR_NO_V18_* rollbacks, G0 rows-exact R = 1..6, every staging regime (FP32 /
+// BF16 / opt-in BF16 / global __ldg), LOCAL: 0 and <= 128 registers.
+// =================================================================================================================
+constexpr uint32_t kP19Rows = nv::detail::kNvfp4V19MaxRows; // R = 1..6
+static_assert(kP19Rows == 6u && kP19Rows > kP18Rows, "P19 covers rows 5..6 beyond the v0.18.0 range");
+
+// (a) STATOR_NO_V19_R56_V18_EXACT re-read on every call, v0.18.0 spelling, independent of the v0.18.0 flags.
+void p19_flags_live() {
+    P17Env             g0(nv::kR56V18ExactDisableEnv), g1(nv::kNvfp4GemvV2DisableEnv), g2(nv::kMoeExactV2DisableEnv);
+    static const char* kDisable[] = {"1", "yes", "false", "", "true", "2"};
+    bool               ok         = true;
+    unsetenv(nv::kR56V18ExactDisableEnv);
+    unsetenv(nv::kNvfp4GemvV2DisableEnv);
+    unsetenv(nv::kMoeExactV2DisableEnv);
+    ok = ok && nv::r56_v18_exact_enabled();
+    for (const char* v : kDisable) {
+        setenv(nv::kR56V18ExactDisableEnv, v, 1);
+        ok = ok && !nv::r56_v18_exact_enabled() && nv::nvfp4_gemv_v2_enabled() && nv::moe_exact_v2_enabled();
+        unsetenv(nv::kR56V18ExactDisableEnv);
+        ok = ok && nv::r56_v18_exact_enabled();
+        setenv(nv::kNvfp4GemvV2DisableEnv, v, 1);
+        setenv(nv::kMoeExactV2DisableEnv, v, 1);
+        ok = ok && nv::r56_v18_exact_enabled(); // independent of the v0.18.0 flags
+        unsetenv(nv::kNvfp4GemvV2DisableEnv);
+        unsetenv(nv::kMoeExactV2DisableEnv);
+    }
+    setenv(nv::kR56V18ExactDisableEnv, "0", 1);
+    ok = ok && nv::r56_v18_exact_enabled();
+    unsetenv(nv::kR56V18ExactDisableEnv);
+    ok = ok && nv::r56_v18_exact_enabled();
+    check(ok, "P19a STATOR_NO_V19_R56_V18_EXACT re-read live, independent of the v0.18.0 flags, unset / '0' => rows 5..6 "
+              "on V2, '1' / 'yes' / 'false' / '' / 'true' / '2' => rollback");
+    // Host geometry == kernel constants (the static_asserts in the header pin the same; this is the runtime echo).
+    const bool geo = nv::detail::nvfp4_v18_max_rows(true) == 6u && nv::detail::nvfp4_v18_max_rows(false) == 4u &&
+                     nv::detail::nvfp4_v18_gemv_n(5u) == 1u && nv::detail::nvfp4_v18_gemv_n(6u) == 1u &&
+                     nv::detail::nvfp4_v18_gemv_n(4u) == nv::detail::kNvfp4V18GemvN &&
+                     nv::detail::nvfp4_v18_gate_up_n(6u) == 1u && nv::detail::nvfp4_v18_down_n(6u) == 1u;
+    check(geo, "P19a V2 rows 5..6 geometry: max rows 6 (4 on rollback), GEMV / gate_up / down N = 1");
+}
+
+// (b) LOCAL: 0 on all 10 rows-5..6 kernels, <= 128 registers on the 6 V2 (__launch_bounds__(256, 2)) kernels.
+void p19_local() {
+    uint32_t     mx = 0xFFFFFFFFu, mr = 0u, n = 0u;
+    const Status st = nv::detail::nvfp4_exact_v19_local_bytes_for_test(&mx, &mr, &n);
+    check(st.ok() && n == 10u && mx == 0u,
+          "P19b gemv_v18 / moe_gate_up_v18 / moe_down_v18 <5|6> + gemv_v16 / swiglu_v16 <5|6, true> (%u inspected): max "
+          "localSizeBytes = %u (LOCAL: 0, no dynamically indexed local arrays) (%s)",
+          n, mx, st.message.c_str());
+    check(st.ok() && n == 10u && mr > 0u && mr <= 128u,
+          "P19b V2 <5|6> kernels: max numRegs = %u (<= 128, __launch_bounds__(256, 2)) (%s)", mr, st.message.c_str());
+}
+
+// (c) GEMV R = 1..6 against BOTH rollbacks (the v0.19.0 flag => `<8, false>` / `<R, true>` at R = 5, 6; the v0.18.0 flag
+// => the whole v0.9.0 path incl. `<5|6, true>`), covering FP32 (R * k * 4 <= 32 KiB), BF16, opt-in BF16 (> 32 KiB,
+// <= cap: R = 5, 6 at k = 4096 is 40 / 48 KiB) and global (R * k * 2 > 64 KiB: k = 6144, 8192) staging.
+void p19_gemv(uint32_t trials) {
+    static const P18Gemv kFixed[] = {
+        {4096u, 2048u, 2048u, 0u, 0u, 4096u, false}, // Qwen4 q/o-like, L = 32, BF16 staging (20 / 24 KiB)
+        {512u, 2048u, 2050u, 4u, 0u, 515u, false},   // L = 32, x + 4 B, strided
+        {640u, 4096u, 4096u, 0u, 0u, 643u, true},    // opt-in staging 40 / 48 KiB, F32 out
+        {2048u, 4096u, 4104u, 8u, 0u, 2048u, false}, // opt-in staging, x + 8 B
+        {300u, 6144u, 6146u, 4u, 0u, 300u, false},   // R = 5, 6: 60 / 72 KiB > 64 KiB opt-in => global __ldg (R = 5 BF16)
+        {96u, 8192u, 8192u, 0u, 0u, 97u, true},      // global
+        {1024u, 1024u, 1024u, 0u, 0u, 1024u, false}, // FP32 staging (R * k * 4 = 20 / 24 KiB)
+        {17u, 64u, 66u, 4u, 0u, 17u, false},         // L = 2, tiny
+        {255u, 128u, 128u, 0u, 0u, 258u, false},     // L = 4, partial block
+        {33u, 1088u, 1096u, 8u, 0u, 33u, true},      // partial passes
+        {1000u, 2048u, 2050u, 4u, 2u, 1003u, false}, // s_block + 2 B => non-V2: zero-predicate <5|6, true> vs <8, false>
+        {48u, 4096u, 4096u, 0u, 0u, 48u, false},     // L = 64 => non-V2 partition
+    };
+    uint32_t n_elig = 0u, n_cases = 0u;
+    for (const P18Gemv& c : kFixed) {
+        n_elig += p18_gemv_case(fmt("P19c[%u]", n_cases), c, kP19Rows, nv::kR56V18ExactDisableEnv) ? 1u : 0u;
+        (void)p18_gemv_case(fmt("P19c[%u]/v18", n_cases), c, kP19Rows, nv::kNvfp4GemvV2DisableEnv);
+        ++n_cases;
+    }
+    for (uint32_t t = 0u; t < trials; ++t) {
+        P18Gemv c{};
+        c.n      = g_rng.range(1u, 700u);
+        c.k      = 64u * g_rng.range(1u, 112u); // up to 7168: every staging regime at R = 5, 6
+        c.xs     = (t % 3u) == 0u ? c.k : ((t % 3u) == 1u ? c.k + 2u * g_rng.range(1u, 3u) : c.k + 8u);
+        c.off    = 4u * g_rng.below(3u);
+        c.sb_off = (t % 5u) == 4u ? 2u : 0u;
+        c.ys     = c.n + g_rng.below(4u);
+        c.f32    = g_rng.below(2u) == 0u;
+        n_elig += p18_gemv_case(fmt("P19c random[%u]", t), c, kP19Rows, nv::kR56V18ExactDisableEnv) ? 1u : 0u;
+        ++n_cases;
+    }
+    check(n_elig >= 8u, "P19c %u of %u GEMV cases V2-eligible (>= 8: the R = 5, 6 parity checks are not vacuous)",
+          n_elig, n_cases);
+    // The opt-in BF16 regime is only exercised if the armed cap admits R = 6 x k = 4096 (48 KiB) staging.
+    uint32_t cap = 0u;
+    check(nv::detail::gemv16_smem_cap_cached(&cap) && cap >= 6u * 4096u * 2u,
+          "P19c armed opt-in cap = %u B >= 48 KiB (R = 6, k = 4096 stages BF16 in SMEM on the V2 <6> kernel)", cap);
+}
+
+// (d) Fused SwiGLU GEMV R = 1..6: g / u / h with the v0.19.0 flag on (`<5|6, true>`) == off (`<8, false>`), BITWISE,
+// and R-row h == 1-row h (G0).
+void p19_swiglu_case(const std::string& nm, uint32_t n, uint32_t k, uint32_t xs, uint32_t off) {
+    const NvMat g  = make_nvmat(n, k, 0u, 0u);
+    const NvMat u  = make_nvmat(n, k, 0u, 0u);
+    const XAct  x  = make_xact(k, xs, off);
+    const auto  sw = [&](uint32_t r0, uint32_t R, const Buf& bg, const Buf& bu, const Buf& bh) {
+        nv::Nvfp4SwigluGemvArgs a{};
+        a.x                 = x.rows(r0, R);
+        a.w_gate            = g.w;
+        a.s_gate_block      = g.sb;
+        a.s_gate_tensor     = g.st;
+        a.gate_tensor_scale = g.ts;
+        a.w_up              = u.w;
+        a.s_up_block        = u.sb;
+        a.s_up_tensor       = u.st;
+        a.up_tensor_scale   = u.ts;
+        a.g                 = bg.view();
+        a.u                 = bu.view();
+        a.h                 = bh.view();
+        a.rows              = R;
+        a.n                 = n;
+        a.k                 = k;
+        a.x_stride          = R > 1u ? xs : 0u;
+        return run_frame([&](CudaStream& s) { return nv::nvfp4_swiglu_gemv_exact(s, a); });
+    };
+    p17_flag(nv::kR56V18ExactDisableEnv, false);
+    std::vector<uint16_t> h1(size_t(kP19Rows) * n);
+    bool                  ok1 = true;
+    for (uint32_t r = 0; r < kP19Rows; ++r) {
+        Buf bg = make_buf(uint64_t(n) * 2u), bu = make_buf(uint64_t(n) * 2u), bh = make_buf(uint64_t(n) * 2u);
+        ok1    = ok1 && sw(r, 1u, bg, bu, bh).ok() && guards_ok(bh);
+        std::memcpy(h1.data() + size_t(r) * n, bh.as<uint16_t>(), size_t(n) * 2u);
+    }
+    uint32_t bad = 0u;
+    for (uint32_t R = 1u; R <= kP19Rows; ++R) {
+        const uint64_t bytes = uint64_t(R) * n * 2u;
+        Buf            vg = make_buf(bytes), vu = make_buf(bytes), vh = make_buf(bytes);
+        Buf            rg = make_buf(bytes), ru = make_buf(bytes), rh = make_buf(bytes);
+        const Status   sv = sw(0u, R, vg, vu, vh);
+        p17_flag(nv::kR56V18ExactDisableEnv, true);
+        const Status sr = sw(0u, R, rg, ru, rh);
+        p17_flag(nv::kR56V18ExactDisableEnv, false);
+        const bool ok = ok1 && sv.ok() && sr.ok() && same(vg, rg, bytes) && same(vu, ru, bytes) && same(vh, rh, bytes) &&
+                        same_host(vh.as<uint16_t>(), h1.data(), size_t(bytes)) && guards_ok(vg) && guards_ok(vu) &&
+                        guards_ok(vh) && guards_ok(rg) && guards_ok(ru) && guards_ok(rh);
+        if (!ok && bad == 0u) {
+            bad = R;
+        }
+    }
+    check(bad == 0u,
+          "%s n=%u k=%u L=%u xs=%u x+%uB: fused SwiGLU g / u / h <R, true> == STATOR_NO_V19_R56_V18_EXACT=1 <8, false> "
+          "BITWISE and R-row == 1-row (G0), R=1..6 (first bad R=%u)",
+          nm.c_str(), n, k, nv::detail::nvfp4_v16_lanes(n, k), xs, off, bad);
+}
+
+void p19_moe() {
+    uint32_t n_elig = 0u;
+    // Rows 5..6 vs the v0.19.0 rollback (v16<8>) AND vs the v0.18.0 rollback (v16<8> for every R).
+    for (const char* rb : {nv::kR56V18ExactDisableEnv, nv::kMoeExactV2DisableEnv}) {
+        n_elig += p18_moe_case("P19e Qwen4", 16u, 8u, 2048u, 512u, Router::Normal, false, kP19Rows, rb) ? 1u : 0u;
+        n_elig += p18_moe_case("P19e Qwen4 (n_act = R)", 16u, 8u, 2048u, 512u, Router::Zero, false, kP19Rows, rb)
+                      ? 1u
+                      : 0u;
+        n_elig += p18_moe_case("P19e Qwen4 (tied)", 16u, 8u, 2048u, 512u, Router::Tied, false, kP19Rows, rb) ? 1u : 0u;
+    }
+    n_elig += p18_moe_case("P19e small", 8u, 4u, 256u, 256u, Router::Normal, false, kP19Rows,
+                           nv::kR56V18ExactDisableEnv)
+                  ? 1u
+                  : 0u;
+    n_elig += p18_moe_case("P19e partial block", 4u, 4u, 128u, 192u, Router::Zero, false, kP19Rows,
+                           nv::kR56V18ExactDisableEnv)
+                  ? 1u
+                  : 0u;
+    n_elig += p18_moe_case("P19e L=2 partial block", 6u, 3u, 64u, 320u, Router::Zero, false, kP19Rows,
+                           nv::kR56V18ExactDisableEnv)
+                  ? 1u
+                  : 0u;
+    n_elig += p18_moe_case("P19e I=1024", 8u, 4u, 2048u, 1024u, Router::Normal, false, kP19Rows,
+                           nv::kR56V18ExactDisableEnv)
+                  ? 1u
+                  : 0u;
+    n_elig += p18_moe_case("P19e Qwen4 gate_up L=64", 16u, 8u, 2048u, 512u, Router::Normal, true, kP19Rows,
+                           nv::kR56V18ExactDisableEnv)
+                  ? 1u
+                  : 0u;
+    check(n_elig >= 9u, "P19e %u of 11 MoE cases have a V2-eligible projection (parity checks not vacuous)", n_elig);
+}
+
+void prop_v19(uint32_t trials) {
+    section("P19 v0.19.0 V2 / zero-predicate exact kernels R=5..6 (0-bit == <8, false> rollback, G0 R=1..6, LOCAL: 0)");
+    begin_property(19);
+    p19_flags_live();
+    p19_local();
+    p19_gemv(trials);
+    p18_gemv_hc(72u, 128u, 4u, kP19Rows, nv::kR56V18ExactDisableEnv);
+    p18_gemv_hc(256u, 2048u, 5u, kP19Rows, nv::kR56V18ExactDisableEnv);
+    p18_gemv_hc(4096u, 2048u, 3u, kP19Rows, nv::kR56V18ExactDisableEnv);
+    p18_gemv_hc(512u, 4096u, 4u, kP19Rows, nv::kR56V18ExactDisableEnv); // opt-in staging + fused HcWrite
+    p18_multi_case("P19d QKV", 2048u, {4096u, 512u, 512u}, 0u, kP19Rows, nv::kR56V18ExactDisableEnv);
+    p18_multi_case("P19d mixed", 2048u, {4096u, 640u, 512u, 2048u}, 2u, kP19Rows, nv::kR56V18ExactDisableEnv);
+    p18_multi_case("P19d mixed/v18", 2048u, {4096u, 640u, 512u, 2048u}, 2u, kP19Rows, nv::kNvfp4GemvV2DisableEnv);
+    p18_multi_case("P19d sub-warp", 512u, {2048u, 100u, 7u}, 0u, kP19Rows, nv::kR56V18ExactDisableEnv);
+    p18_multi_case("P19d L=64 rest", 4096u, {2048u, 48u}, 0u, kP19Rows, nv::kR56V18ExactDisableEnv);
+    p19_swiglu_case("P19f Qwen4 shared", 512u, 2048u, 2048u, 0u);
+    p19_swiglu_case("P19f strided", 384u, 1024u, 1030u, 4u);
+    p19_swiglu_case("P19f opt-in", 256u, 4096u, 4096u, 0u);
+    p19_swiglu_case("P19f global", 64u, 8192u, 8200u, 8u);
+    p19_swiglu_case("P19f L=2", 40u, 64u, 66u, 4u);
+    p19_moe();
+    p17_flag(nv::kR56V18ExactDisableEnv, false);
 }
 
 } // namespace
@@ -6770,6 +6999,7 @@ int main(int argc, char** argv) {
                 }
                 P17_moe_w4a8(g_trials);
                 prop_v18(g_trials);
+                prop_v19(g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 f8::release_resources();

@@ -210,7 +210,8 @@ struct HeadScreenState {
     CudaBuffer draft_sb;         // u8     [V, D / 16] E4M3 block scales (one per 16 consecutive elements)
     CudaBuffer draft_s_row;      // f32    [V]         per-row global scale
     CudaBuffer draft_row_coeff4; // float4 [V]         4-chunk FP64 error-bound coefficients (rounded up)
-    CudaBuffer draft_partial;    // u64    [kDraftNvfp4MaxBlocks] per-block packed (logit key, ~row) maxima
+    CudaBuffer draft_partial;    // u64    [kDraftNvfp4PartialSlots]: [0, kDraftNvfp4MaxBlocks) per-block packed
+                                 //        (logit key, ~row) maxima, [kDraftNvfp4MaxBlocks, 2x) v0.19 runner-ups
     bool valid() const noexcept {
         return vocab != 0 && dim != 0 && w_fp8.valid() && work.valid() && batch_approx.valid() && batch_work.valid();
     }
@@ -230,7 +231,8 @@ struct HeadScreenState {
 //   -> 1-block final argmax into out_token[0]. Zero host branches / syncs: CUDA-graph capturable. Ties / NaN follow the
 //   HeadScreen key order (largest logit, then lowest id; NaN ranks as -inf).
 // ---------------------------------------------------------------------------------------------------------------
-inline constexpr uint32_t kDraftNvfp4MaxBlocks = 768;
+inline constexpr uint32_t kDraftNvfp4MaxBlocks    = 768;
+inline constexpr uint32_t kDraftNvfp4PartialSlots = 2u * kDraftNvfp4MaxBlocks; // v0.19: top-1 + runner-up per block
 
 // Requires vocab > 0, dim % 32 == 0, dim <= kHeadScreenMaxDim, lm_head BF16 [V, D] 16-byte aligned. Allocates
 // ~V * D * 0.5625 + 4 V bytes into `st` (the FP8 screen members are untouched). Synchronises `s` before returning.
@@ -242,8 +244,19 @@ Status head_screen_build_draft_nvfp4(CudaDevice& dev, CudaStream& s, const Buffe
 // [0, shortlist_n) U [V - kDraftShortlistTailRows, V) are scanned (virtual index -> row map, grid
 // min(ceil(rows / 8), kDraftNvfp4MaxBlocks)); otherwise (shortlist_n == 0 default, or N too large) the full vocabulary.
 // shortlist_n is a record-time host value (frozen into a captured graph); callers typically pass draft_shortlist_size().
+// v0.19 MTP_CONF_DEPTH: `out_margin` (optional F32 [1], device-addressable, 4-byte aligned; BufferView{} => the v0.18
+//   top-1 kernels, nothing else written) additionally receives logit(top-1) - logit(best DISTINCT-row runner-up) of
+//   the same scan (>= 0 for finite logits; +inf when only one row was scanned; NaN possible for non-finite logits).
+//   out_token is BITWISE identical with or without it.
+// v0.19 MTP_DRAFT_FAST: `fit_grid` clamps the persistent pass grid to the co-resident budget (cached at build-time
+//   prewarm; legacy grid when unknown). Token and margin are BITWISE independent of fit_grid.
+// Both are record-time host values (frozen into a captured graph: callers fold them into the graph key).
 Status qw4_head_screen_draft_nvfp4(CudaStream& s, const HeadScreenState& st, const BufferView& x,
-                                   const BufferView& out_token, uint32_t shortlist_n = 0u);
+                                   const BufferView& out_token, uint32_t shortlist_n = 0u,
+                                   const BufferView& out_margin = BufferView{}, bool fit_grid = false);
+// Test-only: the pass grid qw4_head_screen_draft_nvfp4 would launch for (shortlist_n, top2, fit_grid) on `s`.
+Status qw4_head_screen_draft_grid_for_test(const HeadScreenState& st, CudaStream& s, uint32_t shortlist_n, bool top2,
+                                           bool fit_grid, uint32_t* grid);
 
 // Offline startup quantisation of lm_head (BF16 [V, D], 16-byte aligned, D % 16 == 0, D <= kHeadScreenMaxDim).
 // Synchronises `s` before returning.

@@ -126,6 +126,14 @@
 //       `__shfl_sync` instead of one 2-byte load per pass (needs 4-byte aligned s_block; else the rollback kernel).
 //   Eligibility (host, per launch): rows <= 4, nvfp4_v18_lanes_ok(L) (2 <= L <= 32) and 4-byte aligned block scales;
 //   multi-GEMV partitions that are not eligible (e.g. L = 64 k / v projections) run in a second, v0.9.0 launch.
+//   v0.19.0 rows 5..6 (c = 1 MTP verify at K = 4, 5; same spelling as the v0.18.0 flags, re-read on EVERY launch):
+//   * STATOR_NO_V19_R56_V18_EXACT = ... rows 5..6 keep the v0.9.0 `<8, false>` kernels (`qw4_nvfp4_gemv_v16<8, false>`,
+//     `qw4_nvfp4_swiglu_v16<8, false>`, `qw4_nvfp4_moe_{gate_up,down}_v16<8>`) instead of the V2 kernels
+//     `qw4_nvfp4_gemv_v18<5 | 6>` (N = 1, x-outer), `qw4_nvfp4_moe_{gate_up,down}_v18<5 | 6>` (N = 1, x-outer) and the
+//     zero-predicate `qw4_nvfp4_{gemv,swiglu}_v16<5 | 6, true>` (non-V2 partitions / dense SwiGLU). The V2 rows 5..6
+//     kernels additionally require the matching v0.18.0 flag to be on. Per-row sequences are unchanged (x-outer feeds
+//     every (matrix, row, activation row) chain the identical fmaf sequence; `<R, true>` == `<8, false>` restricted to
+//     R active rows), so the flag is BITWISE neutral for every R, and G0 / T = 0 spec parity hold either way.
 //
 // nvfp4_moe_mma calling convention (identical to prefill::prefill_moe_layer):
 //
@@ -178,6 +186,7 @@ inline constexpr const char* kMoeDownAresDisableEnv   = "STATOR_NO_V17_MOE_DOWN_
 inline constexpr const char* kMoeRawRingDisableEnv    = "STATOR_NO_V17_MOE_RAW_RING";     // v0.17.0 W4A8 raw B cp.async ring
 inline constexpr const char* kNvfp4GemvV2DisableEnv   = "STATOR_NO_V18_NVFP4_GEMV_V2";    // v0.18.0 V2 exact GEMV R<=4
 inline constexpr const char* kMoeExactV2DisableEnv    = "STATOR_NO_V18_MOE_EXACT_V2";     // v0.18.0 V2 routed experts R<=4
+inline constexpr const char* kR56V18ExactDisableEnv   = "STATOR_NO_V19_R56_V18_EXACT";    // v0.19.0 V2 / exact-R rows 5..6
 
 // MoE grouped-GEMM / Warp-GEMV tile geometry:
 //   rows <= 32:          tile_m = 4  (grouped Warp-GEMV; falls back to BM=16 when STATOR_NO_V06_MOE_GROUPED_GEMV=1)
@@ -240,6 +249,8 @@ bool moe_raw_ring_enabled() noexcept;  // !STATOR_NO_V17_MOE_RAW_RING
 // disables.
 bool nvfp4_gemv_v2_enabled() noexcept; // !STATOR_NO_V18_NVFP4_GEMV_V2
 bool moe_exact_v2_enabled() noexcept;  // !STATOR_NO_V18_MOE_EXACT_V2
+// v0.19.0 rollback flag (same spelling as the v0.18.0 flags: set && != "0" disables; re-read on every call).
+bool r56_v18_exact_enabled() noexcept; // !STATOR_NO_V19_R56_V18_EXACT
 
 // ---------------------------------------------------------------------------------------------------------------
 // Weights
@@ -734,6 +745,35 @@ static_assert(nvfp4_v18_rows_per_block(32, kNvfp4V18GemvN) == 16 &&
                   nvfp4_v18_gate_up_n(2) == 1 && nvfp4_v18_down_n(4) == 1,
               "V2 block geometry (Qwen4: GEMV L = 32 -> 16 rows / block, routed down L = 8 -> 64 | 32 rows / block)");
 
+// v0.19.0 (STATOR_NO_V19_R56_V18_EXACT rollback): the V2 kernels also serve rows 5..6 (c = 1 MTP verify at K = 4, 5),
+// so R = 5, 6 never take the v0.9.0 `<8, false>` kernels. Register budget (__launch_bounds__(256, 2) => <= 128):
+// every rows-5..6 instantiation runs N = 1 output row per lane group and the activation-outer (x-outer) loop order,
+// so the live set is NM * 8 dequantized weights + 8 activations + 2 * NM * R accumulators (gate_up<6>: 16 + 8 + 24)
+// instead of R * 8 activations (all accumulator / pipe arrays are indexed by unrolled compile-time constants only).
+// Rows 1..4 keep the v0.18.0 constants / loop orders (identical codegen). Rows 7..8 keep the v0.9.0 kernels.
+inline constexpr uint32_t kNvfp4V19MaxRows     = 6; // V2 serves rows 1..6 when STATOR_NO_V19_R56_V18_EXACT is unset
+inline constexpr uint32_t kNvfp4V19GemvNLarge  = 1; // qw4_nvfp4_gemv_v18<5 | 6>
+static_assert(kNvfp4V19MaxRows > kNvfp4V18MaxRows && kNvfp4V19MaxRows <= 8u, "v0.19.0 V2 rows 5..6 within QW4_MAX_ROWS");
+
+// Rows served by the V2 kernels for a given state of the v0.19.0 flag.
+inline constexpr uint32_t nvfp4_v18_max_rows(bool r56) noexcept {
+    return r56 ? kNvfp4V19MaxRows : kNvfp4V18MaxRows;
+}
+
+// GEMV output rows per lane group (the kernel selects the same constant with the same predicate NR <= 4).
+inline constexpr uint32_t nvfp4_v18_gemv_n(uint32_t rows) noexcept {
+    return rows <= kNvfp4V18MaxRows ? kNvfp4V18GemvN : kNvfp4V19GemvNLarge;
+}
+
+static_assert(nvfp4_v18_gemv_n(4) == kNvfp4V18GemvN && nvfp4_v18_gemv_n(5) == 1 && nvfp4_v18_gemv_n(6) == 1 &&
+                  nvfp4_v18_gate_up_n(5) == 1 && nvfp4_v18_gate_up_n(6) == 1 && nvfp4_v18_down_n(5) == 1 &&
+                  nvfp4_v18_down_n(6) == 1 && nvfp4_v18_max_rows(false) == 4 && nvfp4_v18_max_rows(true) == 6,
+              "v0.19.0 V2 rows 5..6 geometry: N = 1 everywhere (GEMV L = 32 -> 8 rows / block)");
+static_assert(nvfp4_v18_rows_per_block(32, nvfp4_v18_gemv_n(6)) == 8 &&
+                  nvfp4_v18_rows_per_block(8, nvfp4_v18_down_n(6)) == 32 &&
+                  nvfp4_v18_rows_per_block(32, nvfp4_v18_gate_up_n(5)) == 8,
+              "v0.19.0 V2 rows 5..6 rows per block");
+
 // v0.12.0 single-weight-read 9..16-row vec16 kernels: lanes L <= 32 stage R rows x 32 chunks (R * 2 KiB), L = 64
 // stages 8-row halves x 64 chunks (32 KiB). L >= 128 is not handled (v0.11.0 path). Always <= 32 KiB: no opt-in.
 inline constexpr uint32_t kNvfp4B16SmemBytes = 32768;
@@ -849,6 +889,10 @@ Status bf16_gemv_v12_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kerne
 // qw4_nvfp4_moe_gate_up_v18<1..4> + qw4_nvfp4_moe_down_v18<1..4> (12 kernels): max localSizeBytes, max numRegs and how
 // many were inspected. CudaError on an attribute failure.
 Status nvfp4_exact_v18_local_bytes_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* n_kernels);
+// Test-only (v0.19.0 `LOCAL: 0` + `REG <= 128` runtime evidence for rows 5..6): max localSizeBytes over
+// qw4_nvfp4_gemv_v18<5 | 6> + qw4_nvfp4_moe_{gate_up,down}_v18<5 | 6> + qw4_nvfp4_{gemv,swiglu}_v16<5 | 6, true>
+// (10 kernels), max numRegs over the 6 V2 (__launch_bounds__(256, 2)) kernels only, and how many were inspected.
+Status nvfp4_exact_v19_local_bytes_for_test(uint32_t* max_local, uint32_t* max_regs_v2, uint32_t* n_kernels);
 
 bool device_supports_hw_fp4_mma() noexcept;
 

@@ -189,6 +189,113 @@ private:
 bool mtp_adapt_k3_v18_enabled() noexcept;   // !STATOR_NO_V18_MTP_ADAPT_K3
 bool mtp_chain_graph_v18_enabled() noexcept; // !STATOR_NO_V18_MTP_CHAIN_GRAPH
 
+// ---------------------------------------------------------------------------------------------------------------
+// v0.19 per-request confidence-gated adaptive depth K = 1..5 (rollback: STATOR_NO_V19_MTP_CONF_DEPTH=1, re-read every
+// step => the v0.18 AdaptiveK3Tracker, K <= 3). Lives in the engine's per-request `Active` next to the K3 tracker
+// (same isolation guarantees: a pure function of the request's OWN completed-step history).
+//
+// Inputs of one COMPLETED step (never the current step's verify targets; the K of step s + 1 depends only on steps
+// 0..s, so T = 0 output stays K-invariant via rows-exact verify, and Mode B's per-step law is unchanged):
+//   * accepted / drafted (drafted = the K that actually ran);
+//   * margin_milli = min over that step's drafts j < K of the NVFP4 draft head's top-1 minus best distinct-row
+//     runner-up logit (qw4_head_screen_draft_nvfp4 out_margin), as saturated integer milli-logits (mtp_margin_milli),
+//     plus margin_valid (false whenever no margin was produced: screen / exact draft heads, T > 0, rollback flag).
+//
+// State (integer / Q16 only, truncating division, no floating point):
+//   p   per-position acceptance EWMA (weight 2^-kAlphaShift = 1/16; same hit / first-miss estimator as K3),
+//   n   observed steps (min-obs gate kMinObs, in steps),
+//   m   margin EWMA in milli-logits (weight 2^-kMarginShift = 1/4; valid steps only),
+//   streak  consecutive valid steps at the CURRENT K with full accept AND step margin >= kStrongMilli,
+//   hold    cooldown steps after a demotion during which no promotion happens (anti-thrash).
+// Controller (demotions are checked first, one level per step):
+//   K >= 4 -> K - 1  iff p <= kDemoteQ16[K]  or  accepted + 2 <= drafted (early rejection)  or  (m_obs > 0 && m < kWeakMilli)
+//   K = 3 -> 2       iff p <= 0.74;   K = 2 -> 1 iff n >= kMinObs && p <= 0.30
+//   K = 1 -> 2       iff p >= 0.40
+//   K = 2 -> 3       iff hold == 0 && p >= 0.82 && (n >= kMinObs || streak >= kPromoteStreak)
+//   K = 3, 4 -> K + 1 iff hold == 0 && streak >= kPromoteStreak && p >= kPromoteQ16[K] && m >= kStrongMilli
+// i.e. depth beyond 3 REQUIRES positive draft-confidence evidence; without valid margins the controller never leaves
+// 1..3. A demotion sets hold = kHoldSteps and clears streak; a promotion clears streak. K <= ceiling (<= kMaxAdaptiveK);
+// the engine additionally clamps to the per-step `cap`. One-step monotone: from identical state, more accepted drafts
+// or a larger margin never yields a smaller K (pinned by prop_mtp_parity).
+// Thresholds are untuned first guesses (A-B-B-A on spark2 pending); every one is a named constant below.
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kMaxAdaptiveK = 5u; // R = K + 1 <= 6: the v0.19 V2 exact verify kernels (rows 1..6)
+static_assert(kMaxAdaptiveK + 1u <= kMaxTokensPerStep && kMaxAdaptiveK <= kMaxMtpK, "adaptive depth bounded by R <= 8");
+
+// Saturated, sanitized integer milli-logit margin: NaN / -inf / <= 0 -> 0, >= kMarginCapMilli / 1000 (incl. +inf) ->
+// kMarginCapMilli, else trunc(m * 1000). Pure and deterministic (the only floating point on the host side of v0.19).
+inline constexpr uint32_t kMarginCapMilli = 16000u;
+uint32_t mtp_margin_milli(float margin) noexcept;
+// min over j < k of mtp_margin_milli(margins[j]) (0 when k == 0 or margins == nullptr).
+uint32_t mtp_step_margin_milli(const float* margins, uint32_t k) noexcept;
+
+class AdaptiveConfKTracker {
+public:
+    static constexpr int32_t  kOne           = 1 << 16;
+    static constexpr int32_t  kInitQ16       = 52429; // 0.80 (== AdaptiveK3Tracker::kInitQ16)
+    static constexpr int32_t  kAlphaShift    = 4;     // p EWMA weight 1/16
+    static constexpr int32_t  kMarginShift   = 2;     // m EWMA weight 1/4
+    static constexpr uint32_t kMinObs        = 4u;    // observed steps before the acceptance-only 2 <-> 3 / 2 -> 1 moves
+    static constexpr uint32_t kBaseK         = 2u;
+    static constexpr uint32_t kPromoteStreak = 2u;
+    static constexpr uint32_t kHoldSteps     = 8u;
+    static constexpr uint32_t kStrongMilli   = 2000u; // 2.0 logits top-1 vs runner-up (~7.4x odds)
+    static constexpr uint32_t kWeakMilli     = 1000u; // 1.0 logit
+    static constexpr int32_t  kLowPromoteQ16 = 26215; // ceil(0.40 * 2^16): 1 -> 2
+    static constexpr int32_t  kLowDemoteQ16  = 19660; // floor(0.30 * 2^16): 2 -> 1
+    // Promotion thresholds K -> K + 1 (index K = 2..4) and demotion thresholds K -> K - 1 (index K = 3..5).
+    static constexpr int32_t kPromoteQ16[kMaxAdaptiveK + 1u] = {0, 0, 53740, 57672, 59638, 0}; // 0.82 0.88 0.91 (ceil)
+    static constexpr int32_t kDemoteQ16[kMaxAdaptiveK + 1u]  = {0, 0, 0, 48496, 53739, 56360}; // 0.74 0.82 0.86 (floor)
+
+    AdaptiveConfKTracker() noexcept { configure(0); }
+    explicit AdaptiveConfKTracker(uint32_t ceiling) noexcept { configure(ceiling); }
+
+    // ceiling == 0 disables (current_k() == 0); else clamped to [1, kMaxAdaptiveK]. State is reset.
+    void configure(uint32_t ceiling) noexcept;
+    // K = min(kBaseK, ceiling), p = kInitQ16, m = 0, n = m_obs = streak = hold = switches = 0.
+    void reset() noexcept;
+    // One finished MTP step (see the class comment). drafted == 0 is ignored; accepted is clamped to drafted;
+    // margin_milli is clamped to kMarginCapMilli and ignored unless margin_valid.
+    void observe(uint32_t accepted_drafts, uint32_t drafted, uint32_t margin_milli, bool margin_valid) noexcept;
+
+    uint32_t current_k() const noexcept { return k_; }
+    uint32_t ceiling() const noexcept { return ceiling_; }
+    int32_t  p_ema_q16() const noexcept { return p_; }
+    uint32_t margin_ema_milli() const noexcept { return m_; }
+    uint32_t n_obs() const noexcept { return n_; }
+    uint32_t margin_obs() const noexcept { return m_obs_; }
+    uint32_t streak() const noexcept { return streak_; }
+    uint32_t hold() const noexcept { return hold_; }
+    uint32_t switches() const noexcept { return switches_; }
+
+    bool operator==(const AdaptiveConfKTracker& o) const noexcept {
+        return ceiling_ == o.ceiling_ && k_ == o.k_ && p_ == o.p_ && m_ == o.m_ && n_ == o.n_ && m_obs_ == o.m_obs_ &&
+               streak_ == o.streak_ && hold_ == o.hold_ && switches_ == o.switches_;
+    }
+
+private:
+    uint32_t ceiling_  = 0;
+    uint32_t k_        = 0;
+    int32_t  p_        = kInitQ16;
+    uint32_t m_        = 0;
+    uint32_t n_        = 0;
+    uint32_t m_obs_    = 0;
+    uint32_t streak_   = 0;
+    uint32_t hold_     = 0;
+    uint32_t switches_ = 0;
+};
+
+// v0.19 rollback toggles (std::getenv on EVERY call, never cached; set, non-empty & != "0" => rollback).
+bool mtp_conf_depth_v19_enabled() noexcept; // !STATOR_NO_V19_MTP_CONF_DEPTH
+bool mtp_draft_fast_v19_enabled() noexcept; // !STATOR_NO_V19_MTP_DRAFT_FAST
+
+// v0.19 draft-graph key bits (GraphKey::flags of the per-step draft graphs and the chain graph; bits 0..3 are the
+// v0.9 screen / nvfp4 / shortlist encoding). Each bit changes what a captured graph contains, so a live flag flip
+// records a new graph instead of replaying a stale one.
+inline constexpr uint8_t kMtpDraftFlagMargin   = 1u << 4; // NVFP4 draft head writes sc.draft_margin[j]
+inline constexpr uint8_t kMtpDraftFlagFitGrid  = 1u << 5; // NVFP4 draft pass on the co-resident-fit grid
+inline constexpr uint8_t kMtpDraftFlagFoldTail = 1u << 6; // chain graph only: mtp_tail_work refresh inside the graph
+
 // v0.18 test hook (NOT a tuning knob): STATOR_TEST_V18_MTP_K_CYCLE = "1324" forces the MTP depth of spec step s to
 // digit[s % len] (each digit 1..7, at most kMtpKCycleMax digits), still clamped to the per-step cap. Lets one engine
 // exercise K = 1 <-> 2 <-> 3 <-> 4 switching inside a single request (STATOR_QWEN4_MTP_K is read once at create).
@@ -291,6 +398,14 @@ public:
     // v0.18: select_k with the per-request K3 controller replacing the v0.9 tracker in adaptive mode (identical to
     // select_k(cap) whenever k3.ceiling() == 0 or the optimizer is not adaptive).
     uint32_t select_k_k3(uint32_t cap, const AdaptiveK3Tracker& k3) const noexcept;
+    // v0.19: ceiling of a per-request AdaptiveConfKTracker: min(kMaxAdaptiveK, engine depth) in the adaptive mode, 0
+    // otherwise (STATOR_QWEN4_MTP_K = 1..7 / 0 and STATOR_NO_V02_MTP fall through exactly like k3_ceiling()).
+    uint32_t conf_ceiling() const noexcept {
+        return adaptive_ ? (cfg_.engine_k < kMaxAdaptiveK ? cfg_.engine_k : kMaxAdaptiveK) : 0u;
+    }
+    // v0.19: select_k with the per-request confidence controller (identical to select_k(cap) whenever
+    // t.ceiling() == 0 or the optimizer is not adaptive).
+    uint32_t select_k_conf(uint32_t cap, const AdaptiveConfKTracker& t) const noexcept;
     // Feed one step's outcome: `ran_k` is the depth that actually ran (after room/budget clamping).
     void observe(uint32_t accepted_drafts, uint32_t ran_k) noexcept;
     // Slot reset / new request.

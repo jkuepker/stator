@@ -237,6 +237,9 @@ struct Qwen4Engine::Impl {
         CudaBuffer mtp_e, mtp_en, mtp_ehat, mtp_n, mtp_ones, mtp_yprime[2], mtp_krows, mtp_tail_work, mtp_verdict;
         // v0.18: single-graph draft chain's per-step device ctrl block (kMtpChainBlockBytes).
         CudaBuffer mtp_chain_ctrl;
+        // v0.19 MTP_CONF_DEPTH: F32 [kMaxSpecDraft] pinned zero-copy; entry j = NVFP4 draft-head margin of draft
+        // d_{j+1} (top-1 minus best distinct-row runner-up logit), read on the host after the step's sync.
+        CudaBuffer draft_margin;
     } sc;
     uint32_t ple_stage = 0;
     std::vector<FullLayerKVViews> kvv;   // per KV plane (full layers [+ MTP]), refreshed per pass (no allocation)
@@ -270,6 +273,8 @@ struct Qwen4Engine::Impl {
         // v0.18: per-request K = 2 <-> 3 controller (configured fresh when decode starts; never shared across requests)
         // and the MTP spec-step counter (STATOR_TEST_V18_MTP_K_CYCLE index).
         AdaptiveK3Tracker   k3;
+        // v0.19: per-request confidence-gated K = 1..5 controller (rollback STATOR_NO_V19_MTP_CONF_DEPTH => k3).
+        AdaptiveConfKTracker confk;
         uint64_t            mtp_steps = 0;
     };
     struct Pending {
@@ -465,6 +470,8 @@ struct Qwen4Engine::Impl {
             Q4_TRY(alloc_dev(uint64_t(kQsaRatio) * kQsaDim * 2, &sc.mtp_tail_work));
             Q4_TRY(alloc_host(uint64_t(kMaxMtpK + 2u) * 4u, &sc.mtp_verdict));
             Q4_TRY(alloc_dev(kMtpChainBlockBytes, &sc.mtp_chain_ctrl));
+            Q4_TRY(alloc_host(uint64_t(kMaxSpecDraft) * sizeof(float), &sc.draft_margin));
+            std::memset(sc.draft_margin.host_ptr, 0, size_t(kMaxSpecDraft) * sizeof(float));
             // `mtp_ones` = BF16 1.0 for every (row, stream): HcWrite(X, y, ones) == rA(X + rA(y * 1)) == rA(X + y).
             std::vector<uint16_t> ones(size_t(R) * HC, 0x3F80u);
             Q4_TRY(stream->copy_h2d_async(sc.mtp_ones.view(), ones.data(), ones.size() * 2u));
@@ -1835,6 +1842,8 @@ struct Qwen4Engine::Impl {
     struct DraftPlan {
         bool     use_nvfp4   = false;
         bool     use_screen  = false;
+        bool     want_margin = false; // v0.19 MTP_CONF_DEPTH: NVFP4 draft head also writes sc.draft_margin[j]
+        bool     fit_grid    = false; // v0.19 MTP_DRAFT_FAST: NVFP4 draft pass on the co-resident-fit grid
         uint32_t shortlist_n = 0;
         uint8_t  flags       = 0;
     };
@@ -1845,12 +1854,18 @@ struct Qwen4Engine::Impl {
         dp.use_nvfp4  = greedy && want_logits && head_screen.draft_valid() && nvfp4_draft_head_enabled();
         dp.use_screen = !dp.use_nvfp4 && greedy && want_logits && head_screen.valid() &&
                         Qwen4CudaGraphRunner::head_screen_enabled();
+        // v0.19 (both live flags, read ONCE per step here and frozen into the graph key bits): margins are pure
+        // side outputs and the fit grid is BITWISE neutral, so the draft tokens are identical either way.
+        dp.want_margin = dp.use_nvfp4 && sc.draft_margin.valid() && mtp_conf_depth_v19_enabled();
+        dp.fit_grid    = dp.use_nvfp4 && mtp_draft_fast_v19_enabled();
         const uint32_t shortlist_raw = dp.use_nvfp4 ? a.shortlist_guard.effective_shortlist_n() : 0u;
         dp.shortlist_n = (shortlist_raw > 0u && shortlist_raw + kDraftShortlistTailRows < V) ? shortlist_raw : 0u;
         const uint8_t sl_bits = dp.shortlist_n == 0u ? 0u
                                                      : (dp.shortlist_n == 32768u ? 1u
                                                                                  : (dp.shortlist_n == 65536u ? 2u : 3u));
-        dp.flags = static_cast<uint8_t>((dp.use_screen ? 1u : 0u) | (dp.use_nvfp4 ? 2u : 0u) | (sl_bits << 2));
+        dp.flags = static_cast<uint8_t>((dp.use_screen ? 1u : 0u) | (dp.use_nvfp4 ? 2u : 0u) | (sl_bits << 2) |
+                                        (dp.want_margin ? kMtpDraftFlagMargin : 0u) |
+                                        (dp.fit_grid ? kMtpDraftFlagFitGrid : 0u));
         return dp;
     }
 
@@ -1869,8 +1884,13 @@ struct Qwen4Engine::Impl {
         if (!want_logits) return Status::Ok();
         Q4_TRY(hc_read(w->mtp.mixer, 0, 1, false, sc.h.view()));
         if (dp.use_nvfp4) {
+            // v0.19: margin of draft d_{j+1} -> sc.draft_margin[j] (j < K <= kMaxSpecDraft); BufferView{} => v0.18 kernels.
+            const BufferView margin = (dp.want_margin && j < kMaxSpecDraft)
+                                          ? sc.draft_margin.view(uint64_t(j) * sizeof(float), sizeof(float))
+                                          : BufferView{};
             return qw4_head_screen_draft_nvfp4(*stream, head_screen, sc.h.view(),
-                                               sc.draft_tok.view(uint64_t(j + 1u) * 4u), dp.shortlist_n);
+                                               sc.draft_tok.view(uint64_t(j + 1u) * 4u), dp.shortlist_n, margin,
+                                               dp.fit_grid);
         }
         if (dp.use_screen) {
             return qw4_head_screen_candidates(*stream, head_screen, w->lm_head, sc.h.view(),
@@ -1887,12 +1907,14 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
-    Status encode_mtp_draft_step(Active& a, uint32_t j, uint32_t P_c, const SamplingParams& sp, bool want_logits) {
+    // `dp` == draft_plan(a, greedy, want_logits), computed ONCE per spec step by the caller (v0.19: the margin /
+    // fit-grid flags of every row of a step, and the host's margin-validity decision, come from the same env read).
+    Status encode_mtp_draft_step(Active& a, uint32_t j, uint32_t P_c, const SamplingParams& sp, bool want_logits,
+                                 const DraftPlan& dp) {
         Qwen4SlotState* st = a.st;
         const uint32_t pos_row = P_c + j;
         const BufferView xprev = j == 0 ? st->spec_xprev : sc.mtp_yprime[(j - 1u) & 1u].view();
         const bool greedy = sp.temperature <= 0.0f;
-        const DraftPlan dp = draft_plan(a, greedy, want_logits);
         const bool use_graph = greedy && Qwen4CudaGraphRunner::graphs_enabled();
         if (use_graph) {
             Qw4StepCtrl ctrl = qw4_make_step_ctrl(pos_row, 1u, mc.budget_groups());
@@ -1916,13 +1938,23 @@ struct Qwen4Engine::Impl {
     // base ctrl (P_c, page table, anchor) into per-step ctrls on device; each row then records exactly the kernels /
     // arguments of its per-step draft graph with an identical ctrl => bitwise-identical draft tokens and MTP state.
     // *done = false (nothing enqueued) when not applicable; the caller then runs the per-step path.
-    Status encode_mtp_chain_graph(Active& a, uint32_t K, uint32_t P_c, int32_t anchor, bool* done) {
+    // v0.19 MTP_DRAFT_FAST (`fold_tail`): the per-step mtp_tail_work <- qsa_tail[num_full] refresh (a separate stream
+    // memcpy ahead of the graph launch in v0.18) is recorded as the graph's FIRST node instead (same source / size /
+    // destination: like spec_xprev, the slot's qsa_tail is a per-slot buffer and spec_mode = slot keys the graph), so
+    // the chain is one launch. Without fold_tail the copy is enqueued right before the launch (the v0.18 order).
+    // On *done == false NOTHING (not even the tail copy) was enqueued.
+    Status encode_mtp_chain_graph(Active& a, uint32_t K, uint32_t P_c, int32_t anchor, const DraftPlan& dp,
+                                  bool fold_tail, bool* done) {
         *done = false;
         if (K == 0u || K > kMaxMtpK || !mtp_chain_graph_v18_enabled() || !Qwen4CudaGraphRunner::graphs_enabled() ||
             !mtp_opt.use_device_verdict() || !sc.mtp_chain_ctrl.valid() || a.state_idx >= 256u) {
             return Status::Ok();
         }
-        const DraftPlan dp = draft_plan(a, /*greedy=*/true, /*want_logits=*/true);
+        const uint64_t   tail_bytes = uint64_t(kQsaRatio) * kQsaDim * 2;
+        const BufferView tail_src   = a.st->qsa_tail.slice(uint64_t(mc.num_full()) * tail_bytes, tail_bytes);
+        if (!fold_tail) {
+            Q4_TRY(stream->copy_d2d_async(sc.mtp_tail_work.view(), tail_src, tail_bytes));
+        }
         const uint32_t bg = mc.budget_groups();
         Qw4StepCtrl ctrl = qw4_make_step_ctrl(P_c, 1u, bg);
         ctrl.page_table = a.kv->full_page_table_gpu.dev_ptr<const int32_t>();
@@ -1932,10 +1964,13 @@ struct Qwen4Engine::Impl {
         key.rows = static_cast<uint16_t>(K);
         key.batch_bucket = 1u;
         key.spec_mode = static_cast<uint8_t>(a.state_idx & 0xFFu);
-        key.flags = dp.flags;
+        key.flags = static_cast<uint8_t>(dp.flags | (fold_tail ? kMtpDraftFlagFoldTail : 0u));
         const Qw4StepCtrl* base = graph_runner.device_ctrl();
         const auto* chain = sc.mtp_chain_ctrl.view().dev_ptr<const Qw4StepCtrl>();
         Q4_TRY(graph_runner.run_step(*stream, key, ctrl, [&]() -> Status {
+            if (fold_tail) {
+                Q4_TRY(stream->copy_d2d_async(sc.mtp_tail_work.view(), tail_src, tail_bytes));
+            }
             Q4_TRY(dispatch_mtp_chain_ctrl(*stream, base, sc.mtp_chain_ctrl.view(), sc.mtp_pos.view(),
                                            sc.draft_tok.view(), K, bg));
             for (uint32_t j = 0; j < K; ++j) {
@@ -1951,15 +1986,18 @@ struct Qwen4Engine::Impl {
                       kMtpChainStepKind > 2u,
                   "MTP chain GraphKey::step_kind must not collide with decode/verify/draft/batch/commit");
 
-    // v0.18 MTP depth of the next spec step: test hook > fixed v0.1 depth > per-request K3 controller (live rollback
-    // STATOR_NO_V18_MTP_ADAPT_K3=1 => the engine-global v0.9 tracker). STATOR_QWEN4_MTP_K pins via select_k_k3 too
-    // (k3_ceiling() == 0 outside the adaptive mode).
+    // MTP depth of the next spec step (precedence, all live env reads): STATOR_TEST_V18_MTP_K_CYCLE test hook > fixed
+    // v0.1 depth (STATOR_NO_V02_MTP) > STATOR_NO_V18_MTP_ADAPT_K3=1 (engine-global v0.9 tracker) >
+    // STATOR_NO_V19_MTP_CONF_DEPTH=1 (v0.18 per-request K3 controller, K <= 3) > v0.19 per-request confidence
+    // controller (K <= 5). STATOR_QWEN4_MTP_K = 1..7 / 0 pins / disables through select_k_conf / select_k_k3 too
+    // (conf_ceiling() == k3_ceiling() == 0 outside the adaptive mode => select_k).
     uint32_t select_spec_k(const Active& a, uint32_t cap) const {
         const MtpKCycle cyc = parse_mtp_k_cycle(std::getenv("STATOR_TEST_V18_MTP_K_CYCLE"));
         if (cyc.len != 0u) return std::min(cyc.at(a.mtp_steps), cap);
         if (!mtp_opt.is_v02_enabled()) return std::min(spec_k, cap);
-        if (mtp_adapt_k3_v18_enabled()) return mtp_opt.select_k_k3(cap, a.k3);
-        return mtp_opt.select_k(cap);
+        if (!mtp_adapt_k3_v18_enabled()) return mtp_opt.select_k(cap);
+        if (mtp_conf_depth_v19_enabled()) return mtp_opt.select_k_conf(cap, a.confk);
+        return mtp_opt.select_k_k3(cap, a.k3);
     }
 
     // Returns the tokens emitted by one speculative step (accepted drafts + bonus) through *emitted.
@@ -1989,14 +2027,22 @@ struct Qwen4Engine::Impl {
         // ---- 1. MTP draft chain -------------------------------------------------------------------------------
         auto* dtok = static_cast<int32_t*>(sc.draft_tok.host_ptr);
         const uint64_t tail_bytes = uint64_t(kQsaRatio) * kQsaDim * 2;
-        Q4_TRY(stream->copy_d2d_async(sc.mtp_tail_work.view(), st->qsa_tail.slice(uint64_t(mc.num_full()) * tail_bytes, tail_bytes),
-                                      tail_bytes));
+        // ONE draft plan for every logit row of this step (chain graph, per-step graphs, host margin validity).
+        const DraftPlan dp_rows = draft_plan(a, greedy, /*want_logits=*/true);
+        const DraftPlan dp_tail = draft_plan(a, greedy, /*want_logits=*/false);
         // v0.7 (C): the trailing j = K KV-completion row (want_logits = false) is only needed when all K drafts are
         // accepted; it is deferred to the full-accept branch below (rollback STATOR_NO_V07_MTP_DEFER_TAIL=1).
         const bool defer_tail = mtp_defer_tail_row_enabled();
         bool chain_done = false;
         if (greedy && defer_tail) {
-            Q4_TRY(encode_mtp_chain_graph(a, K, P_c, anchor, &chain_done)); // v0.18 single-graph chain
+            // v0.18 single-graph chain (enqueues the mtp_tail_work refresh itself: before the launch, or v0.19
+            // MTP_DRAFT_FAST inside the graph).
+            Q4_TRY(encode_mtp_chain_graph(a, K, P_c, anchor, dp_rows, mtp_draft_fast_v19_enabled(), &chain_done));
+        }
+        if (!chain_done) {
+            Q4_TRY(stream->copy_d2d_async(sc.mtp_tail_work.view(),
+                                          st->qsa_tail.slice(uint64_t(mc.num_full()) * tail_bytes, tail_bytes),
+                                          tail_bytes));
         }
         if (chain_done) {
             // prepare_chain + rows 0..K-1 ran inside the chain graph.
@@ -2015,7 +2061,7 @@ struct Qwen4Engine::Impl {
         }
         const uint32_t chain_rows = chain_done ? 0u : (defer_tail ? K : K + 1u);
         for (uint32_t j = 0; j < chain_rows; ++j) {
-            Q4_TRY(encode_mtp_draft_step(a, j, P_c, sp, /*want_logits=*/j < K));
+            Q4_TRY(encode_mtp_draft_step(a, j, P_c, sp, /*want_logits=*/j < K, j < K ? dp_rows : dp_tail));
             if (!greedy && j < K) {
                 // T > 0: sample d_{j+1} from q = filtered softmax(draft logits) on the host (needs the logits now).
                 Q4_TRY(commit_wait());
@@ -2089,6 +2135,15 @@ struct Qwen4Engine::Impl {
         }
         if (mtp_opt.use_device_verdict()) mtp_opt.observe(accepted, K);
         if (mtp_adapt_k3_v18_enabled()) a.k3.observe(accepted, K); // per-request K3 controller (MTP steps only)
+        {
+            // v0.19: margins of THIS (completed, synchronized) step's drafts d_1..d_K only -- written by this step's
+            // NVFP4 draft heads iff dp_rows.want_margin (entries >= K may hold an older, deeper step's values and are
+            // never read). They only steer the NEXT step's K (T = 0 output is K-invariant: rows-exact verify).
+            const bool     mvalid = greedy && dp_rows.want_margin && K <= kMaxSpecDraft;
+            const uint32_t mmil   = mvalid ? mtp_step_margin_milli(static_cast<const float*>(sc.draft_margin.host_ptr), K)
+                                           : 0u;
+            a.confk.observe(accepted, K, mmil, mvalid);
+        }
         a.mtp_steps += 1;
         if (greedy && accepted < K && !emitted->empty()) {
             a.shortlist_guard.observe_miss(emitted->back());
@@ -2102,7 +2157,7 @@ struct Qwen4Engine::Impl {
         if (defer_tail && accepted == K) {
             Q4_TRY(stream->copy_d2d_async(st->spec_xprev, sc.X.view(uint64_t(K) * W * 2u), uint64_t(W) * 2u));
             xprev_saved = true;
-            Q4_TRY(encode_mtp_draft_step(a, K, P_c, sp, /*want_logits=*/false));
+            Q4_TRY(encode_mtp_draft_step(a, K, P_c, sp, /*want_logits=*/false, dp_tail));
         }
 
         // ---- 4. commit: rows [anchor, d_1..d_accepted] are now part of the sequence ---------------------------------
@@ -2291,6 +2346,7 @@ struct Qwen4Engine::Impl {
         if (!other_decoding) mtp_opt.reset();
         // v0.18: per-request K3 controller, fresh for every request regardless of concurrency / admission order.
         a.k3.configure(mtp_opt.k3_ceiling());
+        a.confk.configure(mtp_opt.conf_ceiling()); // v0.19: likewise fresh per request
         a.mtp_steps = 0;
         a.m.prompt_ms = ms_since(a.t0);
         a.t_dec = Clock::now();

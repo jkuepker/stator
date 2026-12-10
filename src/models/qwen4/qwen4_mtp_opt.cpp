@@ -104,6 +104,113 @@ void AdaptiveK3Tracker::observe(uint32_t accepted_drafts, uint32_t drafted) noex
 bool mtp_adapt_k3_v18_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V18_MTP_ADAPT_K3"); }
 bool mtp_chain_graph_v18_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V18_MTP_CHAIN_GRAPH"); }
 
+// ---------------------------------------------------------------------------------------------------------------
+// v0.19 AdaptiveConfKTracker (per request) + margin sanitizer
+// ---------------------------------------------------------------------------------------------------------------
+bool mtp_conf_depth_v19_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V19_MTP_CONF_DEPTH"); }
+bool mtp_draft_fast_v19_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V19_MTP_DRAFT_FAST"); }
+
+uint32_t mtp_margin_milli(float margin) noexcept {
+    // `!(margin > 0)` also catches NaN. The cap comparison precedes the multiply, so +inf / huge values never reach
+    // the float -> integer conversion (no UB) and every converted value is in (0, kMarginCapMilli).
+    if (!(margin > 0.0f)) {
+        return 0u;
+    }
+    constexpr float kCap = static_cast<float>(kMarginCapMilli) / 1000.0f;
+    if (margin >= kCap) {
+        return kMarginCapMilli;
+    }
+    const uint32_t v = static_cast<uint32_t>(margin * 1000.0f);
+    return v < kMarginCapMilli ? v : kMarginCapMilli;
+}
+
+uint32_t mtp_step_margin_milli(const float* margins, uint32_t k) noexcept {
+    if (margins == nullptr || k == 0u) {
+        return 0u;
+    }
+    uint32_t mn = kMarginCapMilli;
+    for (uint32_t j = 0; j < k; ++j) {
+        mn = std::min(mn, mtp_margin_milli(margins[j]));
+    }
+    return mn;
+}
+
+void AdaptiveConfKTracker::configure(uint32_t ceiling) noexcept {
+    ceiling_ = ceiling == 0u ? 0u : std::min(ceiling, kMaxAdaptiveK);
+    reset();
+}
+
+void AdaptiveConfKTracker::reset() noexcept {
+    k_        = std::min(kBaseK, ceiling_);
+    p_        = kInitQ16;
+    m_        = 0;
+    n_        = 0;
+    m_obs_    = 0;
+    streak_   = 0;
+    hold_     = 0;
+    switches_ = 0;
+}
+
+void AdaptiveConfKTracker::observe(uint32_t accepted_drafts, uint32_t drafted, uint32_t margin_milli,
+                                   bool margin_valid) noexcept {
+    if (ceiling_ == 0u || drafted == 0u) {
+        return;
+    }
+    const uint32_t acc = std::min(accepted_drafts, drafted);
+    // p: same per-position hit / first-miss estimator as AdaptiveK3Tracker (truncating division keeps p in
+    // [0, kOne]; a hit never lowers it, a miss never raises it; x -> x - trunc(x / 16) is monotone).
+    for (uint32_t i = 0; i < acc; ++i) {
+        p_ += (kOne - p_) / (int32_t{1} << kAlphaShift);
+    }
+    if (acc < drafted) {
+        p_ += (0 - p_) / (int32_t{1} << kAlphaShift);
+    }
+    // n counts observed STEPS (independent of `accepted`, unlike the K3 per-position count): this keeps the min-obs
+    // gates out of the one-step monotonicity argument (fewer accepted drafts never yields a larger K).
+    n_ = (n_ == 0xFFFFFFFFu) ? n_ : n_ + 1u;
+
+    // m: integer EWMA over valid steps (both operands in [0, kMarginCapMilli] => no overflow, stays in range).
+    const uint32_t mm = std::min(margin_milli, kMarginCapMilli);
+    if (margin_valid) {
+        const int32_t cur = static_cast<int32_t>(m_);
+        m_                = static_cast<uint32_t>(cur + (static_cast<int32_t>(mm) - cur) / (int32_t{1} << kMarginShift));
+        m_obs_            = (m_obs_ == 0xFFFFFFFFu) ? m_obs_ : m_obs_ + 1u;
+    }
+    // streak: consecutive valid, fully accepted, strongly confident steps at the current depth.
+    const bool strong_full = margin_valid && acc == drafted && drafted == k_ && mm >= kStrongMilli;
+    streak_                = strong_full ? (streak_ == 0xFFFFFFFFu ? streak_ : streak_ + 1u) : 0u;
+    if (hold_ > 0u) {
+        --hold_;
+    }
+
+    uint32_t nk = k_;
+    // ---- demotions (one level) ----
+    if (k_ >= 4u && (p_ <= kDemoteQ16[k_] || acc + 2u <= drafted || (m_obs_ > 0u && m_ < kWeakMilli))) {
+        nk = k_ - 1u;
+    } else if (k_ == 3u && p_ <= kDemoteQ16[3]) {
+        nk = 2u;
+    } else if (k_ == 2u && n_ >= kMinObs && p_ <= kLowDemoteQ16) {
+        nk = 1u;
+    // ---- promotions (one level, never above the ceiling) ----
+    } else if (k_ == 1u && ceiling_ >= 2u && p_ >= kLowPromoteQ16) {
+        nk = 2u;
+    } else if (k_ == 2u && ceiling_ >= 3u && hold_ == 0u && p_ >= kPromoteQ16[2] &&
+               (n_ >= kMinObs || streak_ >= kPromoteStreak)) {
+        nk = 3u;
+    } else if (k_ >= 3u && k_ < ceiling_ && hold_ == 0u && streak_ >= kPromoteStreak && p_ >= kPromoteQ16[k_] &&
+               m_ >= kStrongMilli) {
+        nk = k_ + 1u;
+    }
+    if (nk != k_) {
+        if (nk < k_) {
+            hold_ = kHoldSteps;
+        }
+        k_      = nk;
+        streak_ = 0;
+        ++switches_;
+    }
+}
+
 MtpKCycle parse_mtp_k_cycle(const char* value) noexcept {
     MtpKCycle c;
     if (value == nullptr || value[0] == '\0') {
@@ -211,6 +318,16 @@ uint32_t Qwen4MtpOptimizer::select_k_k3(uint32_t cap, const AdaptiveK3Tracker& k
         return 0u;
     }
     return std::min({k3.current_k(), k3_ceiling(), cap, kMaxMtpK});
+}
+
+uint32_t Qwen4MtpOptimizer::select_k_conf(uint32_t cap, const AdaptiveConfKTracker& t) const noexcept {
+    if (!adaptive_ || t.ceiling() == 0u || t.current_k() == 0u) {
+        return select_k(cap);
+    }
+    if (max_k_ == 0u || cap == 0u) {
+        return 0u;
+    }
+    return std::min({t.current_k(), conf_ceiling(), cap, kMaxMtpK});
 }
 
 void Qwen4MtpOptimizer::observe(uint32_t accepted_drafts, uint32_t ran_k) noexcept {
