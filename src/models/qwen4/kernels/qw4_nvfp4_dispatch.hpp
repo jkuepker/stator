@@ -116,9 +116,9 @@
 //   No bf16 intermediate is introduced: activations are BF16 -> FP32 exact widenings, weights are exact FP16 -> FP32
 //   products, and the only BF16 roundings are the contract's epilogue ones (identical code). Hence row t of an R-row
 //   call == the 1-row call (G0) and V2 == rollback, bit for bit. What V2 changes (sm_121a, IEEE-strict, no .ftz):
-//     - N = nvfp4_v18_*_n output rows per lane group (GEMV / down: 2; gate_up: 2 for R <= 2, 1 for R = 3, 4 so the
-//       kernels stay <= 128 registers): each activation quarter is read ONCE per lane and applied to every (matrix,
-//       row), i.e. half (GEMV / down) or a quarter (gate_up, R <= 2) of the v0.9.0 activation reads; half the blocks.
+//     - N = nvfp4_v18_*_n output rows per lane group (GEMV: 2; down: 2 for R <= 2, 1 for R = 3, 4; gate_up: 2 for
+//       R = 1, 1 for R = 2..4, so every kernel stays <= 128 registers with LOCAL: 0): each activation quarter is read
+//       ONCE per lane and applied to every (matrix, row); with N = 2 half the v0.9.0 activation reads / blocks.
 //     - the first weight chunk + block-scale word of every (matrix, row) is issued BEFORE the routing-meta / staging
 //       barriers (register prefetch stays in flight across bar.sync), so the DRAM latency overlaps the block prologue.
 //     - GEMV: no `s_xoff` SMEM table + __syncthreads (row offsets a * x_stride live in registers), no `s_red` array.
@@ -699,18 +699,26 @@ static_assert(nvfp4_v16_moe_gate_up_lanes(256, 256, true) == 8 && nvfp4_v16_moe_
 inline constexpr uint32_t kNvfp4V18MaxRows      = 4; // V2 serves rows 1..4 (rows 5..16 keep the v0.9 - v0.12 kernels)
 inline constexpr uint32_t kNvfp4V18MaxLanes     = 32;
 inline constexpr uint32_t kNvfp4V18GemvN        = 2; // qw4_nvfp4_gemv_v18
-inline constexpr uint32_t kNvfp4V18DownN        = 2; // qw4_nvfp4_moe_down_v18
-inline constexpr uint32_t kNvfp4V18GateUpNSmall = 2; // qw4_nvfp4_moe_gate_up_v18<1 | 2>
-inline constexpr uint32_t kNvfp4V18GateUpNLarge = 1; // qw4_nvfp4_moe_gate_up_v18<3 | 4> (2 x 4 matrix-rows would exceed
-                                                     // the 128-register budget of __launch_bounds__(256, 2))
+// N = 1 wherever N = 2 spilled to the local stack under the 128-register budget of __launch_bounds__(256, 2)
+// (ptxas 13.0.88 sm_121a: gate_up_v18<2> STACK:16, down_v18<3> STACK:8, down_v18<4> STACK:24).
+inline constexpr uint32_t kNvfp4V18DownNSmall   = 2; // qw4_nvfp4_moe_down_v18<1 | 2>
+inline constexpr uint32_t kNvfp4V18DownNLarge   = 1; // qw4_nvfp4_moe_down_v18<3 | 4>
+inline constexpr uint32_t kNvfp4V18GateUpNSmall = 2; // qw4_nvfp4_moe_gate_up_v18<1>
+inline constexpr uint32_t kNvfp4V18GateUpNLarge = 1; // qw4_nvfp4_moe_gate_up_v18<2 | 3 | 4>
 
 // V2 needs L even (two chunks per block-scale word) and L <= 32 (warp-shuffle-only reduction).
 inline constexpr bool nvfp4_v18_lanes_ok(uint32_t lanes) noexcept {
     return lanes >= 2u && lanes <= kNvfp4V18MaxLanes && (lanes & (lanes - 1u)) == 0u;
 }
 
+// Host grid sizing; the kernels select the same constants with the same predicates (MAX_R <= 1 / <= 2), and the
+// static_asserts in qw4_nvfp4_exact.cu pin the two together.
 inline constexpr uint32_t nvfp4_v18_gate_up_n(uint32_t rows) noexcept {
-    return rows <= 2u ? kNvfp4V18GateUpNSmall : kNvfp4V18GateUpNLarge;
+    return rows <= 1u ? kNvfp4V18GateUpNSmall : kNvfp4V18GateUpNLarge;
+}
+
+inline constexpr uint32_t nvfp4_v18_down_n(uint32_t rows) noexcept {
+    return rows <= 2u ? kNvfp4V18DownNSmall : kNvfp4V18DownNLarge;
 }
 
 inline constexpr uint32_t nvfp4_v18_rows_per_block(uint32_t lanes, uint32_t n_per_group) noexcept {
@@ -720,9 +728,11 @@ inline constexpr uint32_t nvfp4_v18_rows_per_block(uint32_t lanes, uint32_t n_pe
 static_assert(nvfp4_v18_lanes_ok(2) && nvfp4_v18_lanes_ok(8) && nvfp4_v18_lanes_ok(32) && !nvfp4_v18_lanes_ok(1) &&
                   !nvfp4_v18_lanes_ok(64) && !nvfp4_v18_lanes_ok(256),
               "V2: 2..32 lanes per output row");
-static_assert(nvfp4_v18_rows_per_block(32, kNvfp4V18GemvN) == 16 && nvfp4_v18_rows_per_block(8, kNvfp4V18DownN) == 64 &&
-                  nvfp4_v18_gate_up_n(2) == 2 && nvfp4_v18_gate_up_n(3) == 1,
-              "V2 block geometry (Qwen4: GEMV L = 32 -> 16 rows / block, routed down L = 8 -> 64 rows / block)");
+static_assert(nvfp4_v18_rows_per_block(32, kNvfp4V18GemvN) == 16 &&
+                  nvfp4_v18_rows_per_block(8, nvfp4_v18_down_n(2)) == 64 &&
+                  nvfp4_v18_rows_per_block(8, nvfp4_v18_down_n(3)) == 32 && nvfp4_v18_gate_up_n(1) == 2 &&
+                  nvfp4_v18_gate_up_n(2) == 1 && nvfp4_v18_down_n(4) == 1,
+              "V2 block geometry (Qwen4: GEMV L = 32 -> 16 rows / block, routed down L = 8 -> 64 | 32 rows / block)");
 
 // v0.12.0 single-weight-read 9..16-row vec16 kernels: lanes L <= 32 stage R rows x 32 chunks (R * 2 KiB), L = 64
 // stages 8-row halves x 64 chunks (32 KiB). L >= 128 is not handled (v0.11.0 path). Always <= 32 KiB: no opt-in.
