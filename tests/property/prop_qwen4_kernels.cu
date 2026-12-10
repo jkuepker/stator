@@ -3870,10 +3870,11 @@ struct P18AttnGeom {
 
 void p18_attn() {
     static constexpr P18AttnGeom kGeom[] = {
-        {16u, 2u, 16u, 0u, 0u},  // H/Hk = 8 (v2), small pages: many page boundaries
+        {16u, 2u, 16u, 0u, 0u},  // Qwen4 geometry, H/Hk = 8 (v2), small pages: many page boundaries
         {8u, 2u, 256u, 8u, 0u},  // H/Hk = 4 (v2), padded strides
-        {4u, 1u, 64u, 0u, 0u},   // single KV head
-        {8u, 4u, 16u, 0u, 0u},   // H/Hk = 2: v2 gate off -> vec256 both ways
+        {4u, 1u, 64u, 0u, 0u},   // single KV head (v2)
+        {8u, 4u, 16u, 0u, 0u},   // H/Hk = 2 (v2): every CTA's head pair is exactly one KV group
+        {4u, 4u, 16u, 0u, 0u},   // H/Hk = 1: v2 gate off -> vec256 both ways
         {8u, 2u, 16u, 0u, 2u},   // misaligned pools -> scalar kernel both ways
     };
     static constexpr uint32_t kPos0[] = {0u, 1u, 13u, 253u, 1020u, 4093u, 5003u};
@@ -3881,12 +3882,6 @@ void p18_attn() {
     constexpr uint32_t        kBudget = 64u;
     size_t cases = 0u, bad_parity = 0u, bad_rows = 0u, bad_guard = 0u, bad_nan = 0u, bad_path = 0u;
     std::string first_bad;
-
-    int dev = 0, cl = 0;
-    const bool cluster_ok = cudaGetDevice(&dev) == cudaSuccess &&
-                            cudaDeviceGetAttribute(&cl, cudaDevAttrClusterLaunch, dev) == cudaSuccess && cl != 0;
-    (void)cudaGetLastError();
-    check(cluster_ok, "attn_decode_ctrl v18: device supports thread block cluster launch (v2 eligible on GB10)");
 
     for (const P18AttnGeom& gm : kGeom) {
         for (const uint32_t pos0 : kPos0) {
@@ -3976,9 +3971,8 @@ void p18_attn() {
                                 [&](CudaStream& cs) { return qw4_attn_decode_ctrl(cs, p18_dev_ctrl(ctrl), a); })) {
                         return false;
                     }
-                    // Path selection: v2 runs iff enabled (live getenv) and eligible ((H / Hk) % 4 == 0, 16 B pools,
-                    // cluster launch support).
-                    const bool     elig   = (gm.heads / gm.hk) % 4u == 0u && gm.kvoff == 0u && cluster_ok;
+                    // Path selection: v2 runs iff enabled (live getenv) and eligible ((H / Hk) % 2 == 0, 16 B pools).
+                    const bool     elig   = (gm.heads / gm.hk) % 2u == 0u && gm.kvoff == 0u;
                     const uint64_t expect = (!rollback && elig) ? 1u : 0u;
                     if (p18_counts()[1] - before != expect) {
                         ++bad_path;
@@ -4048,7 +4042,7 @@ void p18_attn() {
     check(bad_guard == 0u && bad_nan == 0u, "attn_decode_ctrl v18: guard canaries intact (%zu), outputs finite (%zu)",
           bad_guard, bad_nan);
     check(bad_path == 0u, "attn_decode_ctrl v18: v2 kernel launched iff enabled (live STATOR_NO_V18_QSA_ATTN_V2) and "
-                          "eligible ((H/Hk) %% 4 == 0, 16 B pools, clusters) mismatches=%zu", bad_path);
+                          "eligible ((H/Hk) %% 2 == 0, 16 B pools) mismatches=%zu", bad_path);
 }
 
 void p18_local_bytes() {

@@ -10,7 +10,7 @@
 //   * score: ceil(score_stride / 256) x rows (score_stride = capture-time column capacity), threads >= cg exit;
 //   * all ctrl-dependent no-ops (sparse == 0, 0 completing groups, 0 accepted rows) are device-side early exits.
 //   * v0.18: score multi-row tiles (min(ceil(score_stride / 32), 512) x (32, rows), grid-stride over tiles < n_groups)
-//     and attention v2 (8-CTA clusters, (8 * H / 4, rows) x 256) -- capture-time dims as well; both bitwise equal to
+//     and attention v2 (GQA head pairs, (H / 2, rows) x 512, no clusters) -- capture-time dims as well; both 0-bit ==
 //     their rollback kernels (STATOR_NO_V18_QSA_SCORE_MULTI=1 / STATOR_NO_V18_QSA_ATTN_V2=1, read per launch).
 //
 // This TU also hosts the STRICT exact stages of the FP8 HeadScreen (exact dot of the threshold row, candidate
@@ -626,35 +626,37 @@ __global__ void qw4_attn_decode_ctrl_vec256(const uint16_t* q, const uint16_t* g
 // memory-level parallelism, ~1 us / position), and the 8 query heads sharing a KV head re-gather the same K/V rows
 // and re-derive the same indices in 8 different CTAs (8x L2 traffic, H x R CTAs only).
 //
-// v2 keeps the vec256 math BIT FOR BIT and only changes where data comes from:
-//   * CTA = (head group of 4 query heads sharing one KV head, 2 of the 16 streams, row r); 8 CTAs form a thread block
-//     cluster (8, 1, 1) covering all 16 streams of (head group, r). Grid (8 * H / 4, rows) x 256, warp w: local stream
-//     ls = w >> 2 (global stream sg = 2 * cluster_rank + ls), head hh = w & 3.
-//   * 2-stage cp.async ring: per round each stream prefetches its next 8 positions' K and V rows (16 KB per stage) into
-//     SMEM; each position's sel / page-table lookup is done ONCE per CTA (one loader warp), the K/V row is fetched ONCE
-//     for the 4 heads (4x less L2 traffic, 4x fewer index walks), and round k + 1 is in flight while round k computes.
-//   * per warp, round k: the 8 dots (independent of the softmax state) first, then the online-softmax recurrence in
-//     ascending position order -- the exact per-position op sequence of vec256 warp sg (same lane -> dims ownership,
-//     same fmaf chain, same qw4_warp_sum tree, same exp2f / fmaf / __fmul_rn updates).
-//   * the fixed-order 16-stream combine (s = 0..15, identical expressions) reads the (m, l, o) partials of the 8 CTAs
-//     through distributed shared memory; CTA rank c combines head c >> 1, dims [(c & 1) * 128, +128).
+// v2 keeps the vec256 math BIT FOR BIT and only changes where data comes from. Plain single-CTA launch: no thread
+// block clusters, no DSMEM (SM120 / SM121 GB10 safe), static SMEM only.
+//   * CTA = (pair of query heads h0 = 2 * blockIdx.x, h0 + 1 sharing one KV head, row r). Grid (H / 2, rows) x 512:
+//     the same 16 warps / streams sg as vec256 (stream sg owns visible indices i == sg mod 16), each warp now serving
+//     BOTH heads: one sel / page-table walk and one K/V row fetch per position for 2 heads (half the L2 traffic and
+//     index work), 8 * R CTAs on Qwen4 (H = 16, Hk = 2), <= 128 regs/thread at 512 threads.
+//   * per-warp 2-stage cp.async.cg ring (one K|V row per stage, 32 KB static SMEM total): position k + 1 is in flight
+//     while position k computes, and the address chain (sel -> page table) of position k + 2 is resolved one step
+//     earlier still. Each lane only ever reads the 16 B chunks it copied itself, so cp.async.wait_group (per thread) is
+//     the only synchronisation the loop needs.
+//   * per (warp, head): the exact per-position op sequence of vec256 warp sg (same lane -> dims ownership, same fmaf
+//     chain, same qw4_warp_sum tree, same exp2f / fmaf / __fmul_rn updates, ascending positions); the two heads are
+//     independent register chains.
+//   * after the loop the ring is reused (union) for the [2][16][256] o partials; the fixed-order 16-stream combine
+//     (s = 0..15, identical expressions) runs with one thread per (head, dim).
 // => 0-bit identical to vec256 for every (r, h), and row r depends only on (pos0 + r, sel row r, q row r): G0
-// rows-exact for R = 1..8. Requires head_dim == 256, (H / Hk) % 4 == 0, 16 B aligned q / k_pool / v_pool and cluster
-// launch support (launcher gate; otherwise vec256). Early exit only on r >= ctrl->rows (cluster-uniform: the cluster
-// spans blockIdx.x only), before any barrier.
+// rows-exact for R = 1..8. Requires head_dim == 256, (H / Hk) % 2 == 0 and 16 B aligned q / k_pool / v_pool (launcher
+// gate; otherwise vec256). Early exit only on r >= ctrl->rows (block-uniform), before any barrier.
 // ---------------------------------------------------------------------------------------------------------------
-inline constexpr uint32_t kQw4cV2Streams = 16u;  // == vec256 warps (stream sg owns visible indices i == sg mod 16)
-inline constexpr uint32_t kQw4cV2Cluster = 8u;   // CTAs per cluster (2 streams each)
-inline constexpr uint32_t kQw4cV2SPerCta = kQw4cV2Streams / kQw4cV2Cluster; // 2
-inline constexpr uint32_t kQw4cV2Heads   = 4u;   // query heads per CTA (all share one KV head)
-inline constexpr uint32_t kQw4cV2P       = 8u;   // positions per stream per pipeline round
-inline constexpr uint32_t kQw4cV2Threads = 32u * kQw4cV2SPerCta * kQw4cV2Heads; // 256
+inline constexpr uint32_t kQw4cV2Streams = 16u;  // == vec256 warps
+inline constexpr uint32_t kQw4cV2Heads   = 2u;   // query heads per CTA (share one KV head)
+inline constexpr uint32_t kQw4cV2Threads = 32u * kQw4cV2Streams; // 512
 inline constexpr uint32_t kQw4cV2Hd      = 256u;
-// One SMEM ring stage: [stream ls][position j][K | V][256 BF16].
-inline constexpr uint32_t kQw4cV2Stage   = kQw4cV2SPerCta * kQw4cV2P * 2u * kQw4cV2Hd; // BF16 elements (16 KB)
-static_assert(kQw4cV2P % kQw4cV2Heads == 0u, "each loader warp prefetches a whole number of positions per round");
-static_assert(kQw4cV2Cluster * (kQw4cV2Hd / 2u) == kQw4cV2Heads * kQw4cV2Hd, "combine: 8 CTAs x 128 dims = 4 heads");
-static_assert(kQw4cV2Threads == 256u, "qw4_attn_decode_ctrl_v2 launch bounds");
+static_assert(kQw4cV2Heads * kQw4cV2Hd == kQw4cV2Threads, "combine: one thread per (head, dim)");
+
+// Ring [stage][warp][K | V][256 BF16] (32 KB) during the loop; o partials [head][stream][dim] (32 KB) afterwards.
+union alignas(16) Qw4cV2Smem {
+    uint16_t ring[2][kQw4cV2Streams][2u * kQw4cV2Hd];
+    float    o[kQw4cV2Heads][kQw4cV2Streams][kQw4cV2Hd];
+};
+static_assert(sizeof(Qw4cV2Smem) == 32768u, "qw4_attn_decode_ctrl_v2: 32 KB static SMEM ring / combine union");
 
 __device__ __forceinline__ uint32_t qw4c_smem_u32(const void* ptr) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
@@ -687,203 +689,144 @@ __device__ __forceinline__ void qw4c_cp_async_wait0() {
 #endif
 }
 
-// Cluster primitives (sm_90+; the launcher never selects v2 on devices without cluster launch support).
-__device__ __forceinline__ uint32_t qw4c_cluster_rank() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    uint32_t r = 0u;
-    asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(r));
-    return r;
-#else
-    return 0u;
-#endif
+// Element offset (incl. the lane's 16 B chunk) of visible index i's K / V row of KV head kvh.
+__device__ __forceinline__ uint64_t qw4c_v2_addr(const Qw4cVisible& vis, uint32_t i, const int32_t* page_table,
+                                                 const Qw4AttnParams& p, uint32_t kvh, uint32_t lane) {
+    return qw4c_kv_addr(page_table, qw4c_visible_pos(vis, i), p.page_tokens, p.hk, kvh, kQw4cV2Hd) + lane * 8u;
 }
 
-__device__ __forceinline__ void qw4c_cluster_sync() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;\n" ::: "memory");
-#else
-    __syncthreads();
-#endif
-}
-
-// Load an FP32 from CTA `rank`'s copy of the local SMEM address `saddr` (distributed shared memory).
-__device__ __forceinline__ float qw4c_dsmem_ld(uint32_t saddr, uint32_t rank) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    uint32_t ra = 0u;
-    float    v  = 0.0f;
-    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(ra) : "r"(saddr), "r"(rank));
-    asm volatile("ld.shared::cluster.f32 %0, [%1];\n" : "=f"(v) : "r"(ra) : "memory");
-    return v;
-#else
-    (void)saddr;
-    (void)rank;
-    return 0.0f; // unreachable: v2 is only launched on cluster-capable (sm_90+) devices
-#endif
-}
-
-// Prefetch round k of local stream ls into ring stage `st`: warp hh loads positions j = hh, hh + 4 (K and V rows,
-// one 16 B chunk per lane each). Positions past the stream's end are skipped (their SMEM slots are never read).
-__device__ __forceinline__ void qw4c_v2_issue(uint16_t* ring, uint32_t st, uint32_t ls, uint32_t hh, uint32_t lane,
-                                              uint32_t k, uint32_t sg, const Qw4cVisible& vis,
-                                              const int32_t* page_table, const Qw4AttnParams& p, uint32_t kvh,
-                                              const uint16_t* k_pool, const uint16_t* v_pool) {
-#pragma unroll
-    for (uint32_t jj = 0u; jj < kQw4cV2P / kQw4cV2Heads; ++jj) {
-        const uint32_t j = hh + kQw4cV2Heads * jj;
-        const uint32_t i = (k * kQw4cV2P + j) * kQw4cV2Streams + sg;
-        if (i < vis.nvis) { // warp-uniform
-            const uint32_t pos = qw4c_visible_pos(vis, i);
-            const uint64_t a   = qw4c_kv_addr(page_table, pos, p.page_tokens, p.hk, kvh, kQw4cV2Hd) + lane * 8u;
-            uint16_t*      dst = ring + uint64_t(st) * kQw4cV2Stage + ((ls * kQw4cV2P + j) * 2u) * kQw4cV2Hd + lane * 8u;
-            qw4c_cp_async16(dst, k_pool + a);
-            qw4c_cp_async16(dst + kQw4cV2Hd, v_pool + a);
-        }
-    }
+// Async copy of the lane's 16 B K and V chunks into its ring slot (slot: K at +0, V at +256 BF16).
+__device__ __forceinline__ void qw4c_v2_issue(uint16_t* slot, const uint16_t* k_pool, const uint16_t* v_pool,
+                                              uint64_t a) {
+    qw4c_cp_async16(slot, k_pool + a);
+    qw4c_cp_async16(slot + kQw4cV2Hd, v_pool + a);
 }
 
 __launch_bounds__(kQw4cV2Threads)
 __global__ void qw4_attn_decode_ctrl_v2(const uint16_t* q, const uint16_t* gate, const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table_arg, const int32_t* sel, const uint32_t* sel_count, uint16_t* out, const Qw4StepCtrl* ctrl, Qw4AttnParams p) {
-    __shared__ __align__(16) uint16_t ring[2u * kQw4cV2Stage];                       // 32 KB (2 stages)
-    __shared__ __align__(16) float    part_o[kQw4cV2SPerCta][kQw4cV2Heads][kQw4cV2Hd]; // 8 KB
-    __shared__ float                  part_m[kQw4cV2SPerCta][kQw4cV2Heads];
-    __shared__ float                  part_l[kQw4cV2SPerCta][kQw4cV2Heads];
+    __shared__ Qw4cV2Smem sm;                                  // 32 KB: ring, then o partials
+    __shared__ float      tg_m[kQw4cV2Heads][kQw4cV2Streams];
+    __shared__ float      tg_l[kQw4cV2Heads][kQw4cV2Streams];
 
     const uint32_t r = blockIdx.y;
     if (r >= ctrl->rows) {
-        return; // cluster-uniform (the cluster spans blockIdx.x only), before any barrier
+        return; // block-uniform, before any barrier
     }
     p.rows   = ctrl->rows;
     p.pos0   = ctrl->pos0;
     p.sparse = ctrl->sparse;
     const int32_t* page_table = (ctrl->page_table != nullptr) ? ctrl->page_table : page_table_arg;
 
-    const uint32_t  tid   = threadIdx.x;
-    const uint32_t  w     = tid >> 5;
-    const uint32_t  lane  = tid & 31u;
-    const uint32_t  ls    = w / kQw4cV2Heads;
-    const uint32_t  hh    = w % kQw4cV2Heads;
-    const uint32_t  crank = qw4c_cluster_rank();
-    const uint32_t  hgrp  = blockIdx.x / kQw4cV2Cluster;
-    const uint32_t  sg    = crank * kQw4cV2SPerCta + ls; // == vec256 warp index
-    const uint32_t  h     = hgrp * kQw4cV2Heads + hh;
-    const uint32_t  t     = p.pos0 + r;
-    const uint32_t  kvh   = h / qw4_maxu(p.heads / p.hk, 1u); // same for the CTA's 4 heads ((H / Hk) % 4 == 0)
-    const uint16_t* qr    = q + uint64_t(r) * p.q_row_stride + uint64_t(h) * p.q_head_stride;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t sg   = tid >> 5; // == vec256 warp / stream index
+    const uint32_t lane = tid & 31u;
+    const uint32_t h0   = blockIdx.x * kQw4cV2Heads;
+    const uint32_t t    = p.pos0 + r;
+    const uint32_t kvh  = h0 / qw4_maxu(p.heads / p.hk, 1u); // == kvh of h0 + 1 ((H / Hk) % 2 == 0)
 
-    float qf[8];
-    float o[8];
-    qw4_unpack8(__ldg(reinterpret_cast<const uint4*>(qr + lane * 8u)), qf);
+    float qf[kQw4cV2Heads][8];
+    float o[kQw4cV2Heads][8];
+    float m[kQw4cV2Heads];
+    float l[kQw4cV2Heads];
 #pragma unroll
-    for (uint32_t e = 0u; e < 8u; ++e) {
-        o[e] = 0.0f;
+    for (uint32_t hh = 0u; hh < kQw4cV2Heads; ++hh) {
+        const uint16_t* qr = q + uint64_t(r) * p.q_row_stride + uint64_t(h0 + hh) * p.q_head_stride;
+        qw4_unpack8(__ldg(reinterpret_cast<const uint4*>(qr + lane * 8u)), qf[hh]);
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            o[hh][e] = 0.0f;
+        }
+        m[hh] = -qw4_inf();
+        l[hh] = 0.0f;
     }
     const float       sl2 = __fmul_rn(p.scale, kQw4cLog2e);
     const Qw4cVisible vis = qw4c_visible(p, sel, sel_count, r, t);
 
-    // Rounds: block-uniform, sized by the CTA's first (longest) stream.
-    const uint32_t sg0     = crank * kQw4cV2SPerCta;
-    const uint32_t cnt0    = (vis.nvis > sg0) ? ((vis.nvis - 1u - sg0) / kQw4cV2Streams + 1u) : 0u;
-    const uint32_t nrounds = (cnt0 + kQw4cV2P - 1u) / kQw4cV2P;
+    // Stream sg visits i = sg + 16 k, k = 0 .. cnt - 1 (warp-uniform), exactly the vec256 warp sg sequence.
+    const uint32_t cnt   = (vis.nvis > sg) ? ((vis.nvis - 1u - sg) / kQw4cV2Streams + 1u) : 0u;
+    uint16_t*      slot0 = &sm.ring[0][sg][lane * 8u];
+    uint16_t*      slot1 = &sm.ring[1][sg][lane * 8u];
 
-    if (nrounds > 0u) {
-        qw4c_v2_issue(ring, 0u, ls, hh, lane, 0u, sg, vis, page_table, p, kvh, k_pool, v_pool);
+    if (cnt > 0u) {
+        qw4c_v2_issue(slot0, k_pool, v_pool, qw4c_v2_addr(vis, sg, page_table, p, kvh, lane));
     }
     qw4c_cp_async_commit();
+    uint64_t a_next = (cnt > 1u) ? qw4c_v2_addr(vis, sg + kQw4cV2Streams, page_table, p, kvh, lane) : 0u;
 
-    float m = -qw4_inf();
-    float l = 0.0f;
-    for (uint32_t k = 0u; k < nrounds; ++k) { // block-uniform
-        if (k + 1u < nrounds) {
-            qw4c_v2_issue(ring, (k + 1u) & 1u, ls, hh, lane, k + 1u, sg, vis, page_table, p, kvh, k_pool, v_pool);
+    for (uint32_t k = 0u; k < cnt; ++k) { // warp-uniform
+        if (k + 1u < cnt) {
+            qw4c_v2_issue(((k + 1u) & 1u) != 0u ? slot1 : slot0, k_pool, v_pool, a_next);
         }
-        qw4c_cp_async_commit(); // possibly empty group: keeps wait_group 1 == "round k landed"
-        qw4c_cp_async_wait1();
-        __syncthreads();
+        qw4c_cp_async_commit(); // possibly empty group: keeps wait_group 1 == "position k landed"
+        if (k + 2u < cnt) {     // resolve the sel -> page-table chain one step ahead of its copy
+            a_next = qw4c_v2_addr(vis, sg + (k + 2u) * kQw4cV2Streams, page_table, p, kvh, lane);
+        }
+        qw4c_cp_async_wait1(); // this lane's own chunks of position k are in SMEM (no cross-lane reads)
 
-        const uint16_t* sb = ring + uint64_t(k & 1u) * kQw4cV2Stage + (ls * kQw4cV2P) * 2u * kQw4cV2Hd + lane * 8u;
-        const uint32_t  i0 = k * kQw4cV2P * kQw4cV2Streams + sg;
-        float           s2[kQw4cV2P];
+        const uint16_t* sb = ((k & 1u) != 0u) ? slot1 : slot0;
+        float           kf[8];
+        float           vf[8];
+        qw4_unpack8(*reinterpret_cast<const uint4*>(sb), kf);
+        qw4_unpack8(*reinterpret_cast<const uint4*>(sb + kQw4cV2Hd), vf);
 #pragma unroll
-        for (uint32_t j = 0u; j < kQw4cV2P; ++j) {
-            s2[j] = 0.0f;
-            if (i0 + j * kQw4cV2Streams < vis.nvis) { // warp-uniform
-                float kf[8];
-                qw4_unpack8(*reinterpret_cast<const uint4*>(sb + j * 2u * kQw4cV2Hd), kf);
-                float acc = 0.0f;
+        for (uint32_t hh = 0u; hh < kQw4cV2Heads; ++hh) {
+            float acc = 0.0f;
 #pragma unroll
-                for (uint32_t e = 0u; e < 8u; ++e) {
-                    acc = fmaf(qf[e], kf[e], acc);
-                }
-                s2[j] = __fmul_rn(qw4_warp_sum(acc), sl2);
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                acc = fmaf(qf[hh][e], kf[e], acc);
             }
-        }
+            const float s2   = __fmul_rn(qw4_warp_sum(acc), sl2);
+            const float mn   = fmaxf(m[hh], s2);
+            const float corr = exp2f(__fsub_rn(m[hh], mn));
+            const float pe   = exp2f(__fsub_rn(s2, mn));
+            l[hh] = fmaf(l[hh], corr, pe);
 #pragma unroll
-        for (uint32_t j = 0u; j < kQw4cV2P; ++j) {
-            if (i0 + j * kQw4cV2Streams < vis.nvis) { // warp-uniform; ascending positions == vec256 order
-                float vf[8];
-                qw4_unpack8(*reinterpret_cast<const uint4*>(sb + j * 2u * kQw4cV2Hd + kQw4cV2Hd), vf);
-                const float mn   = fmaxf(m, s2[j]);
-                const float corr = exp2f(__fsub_rn(m, mn));
-                const float pe   = exp2f(__fsub_rn(s2[j], mn));
-                l = fmaf(l, corr, pe);
-#pragma unroll
-                for (uint32_t e = 0u; e < 8u; ++e) {
-                    o[e] = fmaf(pe, vf[e], __fmul_rn(o[e], corr));
-                }
-                m = mn;
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                o[hh][e] = fmaf(pe, vf[e], __fmul_rn(o[hh][e], corr));
             }
+            m[hh] = mn;
         }
-        __syncthreads(); // stage (k & 1) fully consumed before round k + 2 overwrites it
+        // The slot read above is only overwritten by this same lane's copy issued in iteration k + 1; the warp-level
+        // barrier (memory-ordering) makes that write-after-read formally ordered at negligible cost.
+        __syncwarp();
     }
     qw4c_cp_async_wait0();
+    __syncthreads(); // every warp is done with the ring before it is reused for the o partials
 
-    if (lane == 0u) {
-        part_m[ls][hh] = m;
-        part_l[ls][hh] = l;
-    }
 #pragma unroll
-    for (uint32_t e = 0u; e < 8u; ++e) {
-        part_o[ls][hh][lane * 8u + e] = o[e];
+    for (uint32_t hh = 0u; hh < kQw4cV2Heads; ++hh) {
+        if (lane == 0u) {
+            tg_m[hh][sg] = m[hh];
+            tg_l[hh][sg] = l[hh];
+        }
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            sm.o[hh][sg][lane * 8u + e] = o[hh][e];
+        }
     }
-    qw4c_cluster_sync(); // all 16 streams' partials visible cluster-wide
+    __syncthreads();
 
-    if (tid < kQw4cV2Hd / 2u) {
-        const uint32_t hc  = crank >> 1;
-        const uint32_t d   = (crank & 1u) * (kQw4cV2Hd / 2u) + tid;
-        const uint32_t a_m = qw4c_smem_u32(&part_m[0][hc]);
-        const uint32_t a_l = qw4c_smem_u32(&part_l[0][hc]);
-        const uint32_t a_o = qw4c_smem_u32(&part_o[0][hc][d]);
-        float          tm[kQw4cV2Streams];
-        float          tl[kQw4cV2Streams];
-        float          to[kQw4cV2Streams];
+    // Combine: thread (hh, d) == vec256 thread d of head h0 + hh, same s = 0..15 order and expressions.
+    const uint32_t hh = tid / kQw4cV2Hd;
+    const uint32_t d  = tid % kQw4cV2Hd;
+    const uint32_t h  = h0 + hh;
+    float          M  = tg_m[hh][0];
 #pragma unroll
-        for (uint32_t s = 0u; s < kQw4cV2Streams; ++s) {
-            const uint32_t rk  = s / kQw4cV2SPerCta;
-            const uint32_t lsr = s % kQw4cV2SPerCta;
-            tm[s] = qw4c_dsmem_ld(a_m + lsr * kQw4cV2Heads * 4u, rk);
-            tl[s] = qw4c_dsmem_ld(a_l + lsr * kQw4cV2Heads * 4u, rk);
-            to[s] = qw4c_dsmem_ld(a_o + lsr * kQw4cV2Heads * kQw4cV2Hd * 4u, rk);
-        }
-        float M = tm[0];
-#pragma unroll
-        for (uint32_t s = 1u; s < kQw4cV2Streams; ++s) {
-            M = fmaxf(M, tm[s]);
-        }
-        float L = 0.0f;
-        float O = 0.0f;
-#pragma unroll
-        for (uint32_t s = 0u; s < kQw4cV2Streams; ++s) {
-            const float f = (tm[s] == -qw4_inf()) ? 0.0f : exp2f(__fsub_rn(tm[s], M));
-            L = fmaf(tl[s], f, L);
-            O = fmaf(to[s], f, O);
-        }
-        const uint32_t ho = hgrp * kQw4cV2Heads + hc;
-        const float    ov = qw4_rA(O / L);
-        const float    gv =
-            qw4_rA(qw4_sigmoid(qw4_bf2f(gate[uint64_t(r) * p.g_row_stride + uint64_t(ho) * p.g_head_stride + d])));
-        out[uint64_t(r) * p.o_row_stride + uint64_t(ho) * p.o_head_stride + d] = qw4_f2bf(__fmul_rn(ov, gv));
+    for (uint32_t s = 1u; s < kQw4cV2Streams; ++s) {
+        M = fmaxf(M, tg_m[hh][s]);
     }
-    qw4c_cluster_sync(); // no CTA exits while its partials may still be read remotely
+    float L = 0.0f;
+    float O = 0.0f;
+#pragma unroll
+    for (uint32_t s = 0u; s < kQw4cV2Streams; ++s) {
+        const float f = (tg_m[hh][s] == -qw4_inf()) ? 0.0f : exp2f(__fsub_rn(tg_m[hh][s], M));
+        L = fmaf(tg_l[hh][s], f, L);
+        O = fmaf(sm.o[hh][s][d], f, O);
+    }
+    const float ov = qw4_rA(O / L);
+    const float gv =
+        qw4_rA(qw4_sigmoid(qw4_bf2f(gate[uint64_t(r) * p.g_row_stride + uint64_t(h) * p.g_head_stride + d])));
+    out[uint64_t(r) * p.o_row_stride + uint64_t(h) * p.o_head_stride + d] = qw4_f2bf(__fmul_rn(ov, gv));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1081,25 +1024,6 @@ inline bool attn_v2_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V18
 std::atomic<uint64_t> g_v18_score_multi_launches{0u};
 std::atomic<uint64_t> g_v18_attn_v2_launches{0u};
 
-// Thread block cluster launch support of the current device (hardware property: cached once per process; only
-// cudaGetDevice / cudaDeviceGetAttribute, both safe while a stream is being captured).
-bool cluster_launch_supported() noexcept {
-    static const bool ok = []() noexcept {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        int v = 0;
-        if (cudaDeviceGetAttribute(&v, cudaDevAttrClusterLaunch, dev) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        return v != 0;
-    }();
-    return ok;
-}
-
 } // namespace
 
 Status qw4_rope64_ctrl(CudaStream& s, const Qw4StepCtrl* ctrl, const RopeArgs& a) {
@@ -1278,31 +1202,15 @@ Status qw4_attn_decode_ctrl(CudaStream& s, const Qw4StepCtrl* ctrl, const AttnAr
     p.scale         = a.scale > 0.0f ? a.scale : 1.0f / std::sqrt(static_cast<float>(a.head_dim));
     const bool vec256 = (a.head_dim == 256u) && ((a.q.dev_addr & 15u) == 0u) && ((qrs & 7u) == 0u) &&
                         ((qhs & 7u) == 0u) && ((a.k_pool.dev_addr & 15u) == 0u) && ((a.v_pool.dev_addr & 15u) == 0u);
-    // v0.18 clustered cp.async v2 (bitwise == vec256); STATOR_NO_V18_QSA_ATTN_V2=1 => vec256.
-    const bool v2 = vec256 && ((a.heads / a.hk) % detail::kQw4cV2Heads) == 0u && attn_v2_enabled() &&
-                    cluster_launch_supported();
+    // v0.18 GQA-pair cp.async v2 (bitwise == vec256; plain single-CTA launch, no clusters / DSMEM);
+    // STATOR_NO_V18_QSA_ATTN_V2=1 => vec256.
+    const bool v2 = vec256 && ((a.heads / a.hk) % detail::kQw4cV2Heads) == 0u && attn_v2_enabled();
     if (v2) {
-        cudaLaunchAttribute attr[1];
-        attr[0].id               = cudaLaunchAttributeClusterDimension;
-        attr[0].val.clusterDim.x = detail::kQw4cV2Cluster;
-        attr[0].val.clusterDim.y = 1u;
-        attr[0].val.clusterDim.z = 1u;
-        cudaLaunchConfig_t cfg{};
-        cfg.gridDim          = dim3(detail::kQw4cV2Cluster * (a.heads / detail::kQw4cV2Heads), a.rows);
-        cfg.blockDim         = dim3(detail::kQw4cV2Threads);
-        cfg.dynamicSmemBytes = 0;
-        cfg.stream           = raw_of(s);
-        cfg.attrs            = attr;
-        cfg.numAttrs         = 1;
-        const cudaError_t le = cudaLaunchKernelEx(
-            &cfg, detail::qw4_attn_decode_ctrl_v2, a.q.dev_ptr<const uint16_t>(), a.gate.dev_ptr<const uint16_t>(),
-            a.k_pool.dev_ptr<const uint16_t>(), a.v_pool.dev_ptr<const uint16_t>(),
-            a.page_table.valid() ? a.page_table.dev_ptr<const int32_t>() : nullptr, a.sel.dev_ptr<const int32_t>(),
-            a.sel_count.dev_ptr<const uint32_t>(), a.out.dev_ptr<uint16_t>(), ctrl, p);
-        if (le != cudaSuccess) {
-            (void)cudaGetLastError();
-            return cuda_fail(le, "qw4_attn_decode_ctrl_v2");
-        }
+        detail::qw4_attn_decode_ctrl_v2<<<dim3(a.heads / detail::kQw4cV2Heads, a.rows), dim3(detail::kQw4cV2Threads),
+                                          0, raw_of(s)>>>(
+            a.q.dev_ptr<const uint16_t>(), a.gate.dev_ptr<const uint16_t>(), a.k_pool.dev_ptr<const uint16_t>(),
+            a.v_pool.dev_ptr<const uint16_t>(), a.page_table.valid() ? a.page_table.dev_ptr<const int32_t>() : nullptr,
+            a.sel.dev_ptr<const int32_t>(), a.sel_count.dev_ptr<const uint32_t>(), a.out.dev_ptr<uint16_t>(), ctrl, p);
         g_v18_attn_v2_launches.fetch_add(1u, std::memory_order_relaxed);
     } else if (vec256) {
         detail::qw4_attn_decode_ctrl_vec256<<<dim3(a.heads, a.rows), dim3(512), 0, raw_of(s)>>>(
