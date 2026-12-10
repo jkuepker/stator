@@ -6719,6 +6719,365 @@ void prop_v19(uint32_t trials) {
     p17_flag(nv::kR56V18ExactDisableEnv, false);
 }
 
+// =================================================================================================================
+// P20: v0.19.0 FP8 epilogue V2 & MoE combine V2 (bitwise == STATOR_NO_V19_FP8_EPILOGUE_V2=1 rollback)
+// =================================================================================================================
+inline constexpr const char* kFp8EpilogueV2DisableEnv = "STATOR_NO_V19_FP8_EPILOGUE_V2";
+
+bool p20_finite_bf16(const uint16_t* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if ((p[i] & 0x7F80u) == 0x7F80u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+size_t p20_bit_diffs(const uint16_t* a, const uint16_t* b, size_t n) {
+    size_t d = 0;
+    for (size_t i = 0; i < n; ++i) {
+        d += (a[i] != b[i]) ? 1u : 0u;
+    }
+    return d;
+}
+
+// ---- (d) FP8 epilogue V2 ------------------------------------------------------------------------------------------
+struct P20Epi {
+    uint32_t rows, n, k, y_pad, hc_count, hc_pad, inj_pad;
+    bool     hc_fuse;
+};
+
+std::vector<uint8_t> p20_fp8_weights(size_t n) {
+    std::vector<uint8_t> w(n);
+    for (auto& b : w) { // finite E4M3 only (exponent field <= 11: |w| <= 30, never the 0x7F / 0xFF NaN codes)
+        b = uint8_t((g_rng.below(2u) << 7) | (g_rng.below(12u) << 3) | g_rng.below(8u));
+    }
+    return w;
+}
+
+uint32_t p20_epi_case(const std::string& nm, const P20Epi& c) {
+    const uint32_t ys = c.n + c.y_pad, hs = c.hc_count * c.n + c.hc_pad, is = c.hc_count + c.inj_pad;
+    const std::vector<uint8_t>  hw  = p20_fp8_weights(size_t(c.n) * c.k);
+    std::vector<float>          hrs(c.n);
+    for (auto& v : hrs) {
+        v = g_rng.unif(0.005f, 0.05f);
+    }
+    const std::vector<uint16_t> hx  = rand_bf16(size_t(c.rows) * c.k, -1.0f, 1.0f);
+    const std::vector<uint16_t> hhc = rand_bf16(size_t(c.rows) * hs, -2.0f, 2.0f);
+    const std::vector<uint16_t> hij = rand_bf16(size_t(c.rows) * is, 0.0f, 2.0f);
+    const Buf wb = upload(hw), rsb = upload(hrs), xb = upload(hx), ijb = upload(hij);
+    Buf       y[2], hcx[2], xf[2], xsc[2], raw[2];
+    bool      took[2] = {false, false};
+    Status    err[2];
+    for (uint32_t v = 0u; v < 2u; ++v) {
+        p17_flag(kFp8EpilogueV2DisableEnv, v == 1u);
+        y[v]   = make_buf(uint64_t(c.rows) * ys * 2u);
+        hcx[v] = c.hc_fuse ? upload(hhc) : make_buf(16u);
+        xf[v]  = make_buf(uint64_t(c.rows) * c.k);
+        xsc[v] = make_buf(uint64_t(c.rows) * 4u);
+        raw[v] = make_buf(uint64_t(c.rows) * c.n * 4u);
+        f8::Fp8RowGemvArgs a{};
+        a.x             = xb.view();
+        a.w             = wb.view();
+        a.row_scale     = rsb.view();
+        a.y             = y[v].view();
+        a.hc_x          = hcx[v].view();
+        a.hc_inj        = ijb.view();
+        a.x_fp8         = xf[v].view();
+        a.x_scale       = xsc[v].view();
+        a.raw_f32       = raw[v].view();
+        a.rows          = c.rows;
+        a.n             = c.n;
+        a.k             = c.k;
+        a.y_stride      = ys;
+        a.hc_fuse       = c.hc_fuse;
+        a.hc_count      = c.hc_count;
+        a.hc_row_stride = hs;
+        a.inj_stride    = is;
+        (void)run_frame([&](CudaStream& s) {
+            took[v] = f8::fp8row_gemm_mma(s, a, &err[v]);
+            return Status::Ok();
+        });
+    }
+    p17_flag(kFp8EpilogueV2DisableEnv, false);
+    if (!check(took[0] && took[1] && err[0].ok() && err[1].ok(), "%s: fp8row_gemm_mma taken (%s / %s)", nm.c_str(),
+               err[0].message.c_str(), err[1].message.c_str())) {
+        return 0u;
+    }
+    size_t dy = 0;
+    bool   fin = true;
+    for (uint32_t r = 0u; r < c.rows; ++r) {
+        const uint16_t* a = y[0].as<uint16_t>() + size_t(r) * ys;
+        const uint16_t* b = y[1].as<uint16_t>() + size_t(r) * ys;
+        dy += p20_bit_diffs(a, b, c.n);
+        fin = fin && p20_finite_bf16(b, c.n);
+    }
+    const size_t dh = c.hc_fuse ? p20_bit_diffs(hcx[0].as<uint16_t>(), hcx[1].as<uint16_t>(), size_t(c.rows) * hs) : 0u;
+    check(dy == 0u && dh == 0u && fin,
+          "%s: FP8 epilogue V2 == STATOR_NO_V19_FP8_EPILOGUE_V2=1 (0-bit y diffs=%zu hc_x diffs=%zu, rollback finite=%d)",
+          nm.c_str(), dy, dh, int(fin));
+    check(guards_ok(y[0]) && guards_ok(y[1]) && guards_ok(hcx[0]) && guards_ok(hcx[1]) && guards_ok(xf[0]) &&
+              guards_ok(xf[1]) && guards_ok(raw[0]) && guards_ok(raw[1]),
+          "%s: canaries intact", nm.c_str());
+    return 1u;
+}
+
+uint32_t p20_mix_case(const std::string& nm, uint32_t rows, uint32_t d_model, uint32_t hc_count, uint32_t k,
+                      bool from_rs) {
+    const uint32_t n = hc_count * d_model;
+    const std::vector<uint8_t>  hw = p20_fp8_weights(size_t(n) * k);
+    std::vector<float>          hrs(n);
+    for (auto& v : hrs) {
+        v = g_rng.unif(0.005f, 0.05f);
+    }
+    std::vector<float> hrsf(size_t(rows) * hc_count);
+    for (auto& v : hrsf) {
+        v = g_rng.unif(0.1f, 2.0f);
+    }
+    const Buf wb = upload(hw), rsb = upload(hrs), xb = upload(rand_bf16(size_t(rows) * k, -1.0f, 1.0f));
+    const Buf nb = upload(rand_bf16(size_t(rows) * n, -2.0f, 2.0f)), wnb = upload(rand_bf16(n, -0.5f, 0.5f));
+    const Buf rfb = upload(hrsf);
+    Buf       out[2], xf[2], xsc[2], raw[2];
+    bool      took[2] = {false, false};
+    Status    err[2];
+    for (uint32_t v = 0u; v < 2u; ++v) {
+        p17_flag(kFp8EpilogueV2DisableEnv, v == 1u);
+        out[v] = make_buf(uint64_t(rows) * d_model * 2u);
+        xf[v]  = make_buf(uint64_t(rows) * k);
+        xsc[v] = make_buf(uint64_t(rows) * 4u);
+        raw[v] = make_buf(uint64_t(rows) * n * 4u);
+        f8::Fp8RowGemvArgs a{};
+        a.x              = xb.view();
+        a.w              = wb.view();
+        a.row_scale      = rsb.view();
+        a.x_fp8          = xf[v].view();
+        a.x_scale        = xsc[v].view();
+        a.raw_f32        = raw[v].view();
+        a.rows           = rows;
+        a.n              = n;
+        a.k              = k;
+        a.hc_mix_fuse    = true;
+        a.hc_mix_out     = out[v].view();
+        a.hc_mix_d_model = d_model;
+        a.hc_mix_count   = hc_count;
+        a.hc_mix_from_rs = from_rs;
+        a.hc_mix_normed  = nb.view(); // ignored when from_rs
+        a.hc_mix_x       = nb.view();
+        a.hc_mix_rs      = rfb.view();
+        a.hc_mix_w_norm  = wnb.view();
+        (void)run_frame([&](CudaStream& s) {
+            took[v] = f8::fp8row_gemm_mma(s, a, &err[v]);
+            return Status::Ok();
+        });
+    }
+    p17_flag(kFp8EpilogueV2DisableEnv, false);
+    if (!check(took[0] && took[1] && err[0].ok() && err[1].ok(), "%s: fp8row_gemm_mma hc_mix taken (%s / %s)",
+               nm.c_str(), err[0].message.c_str(), err[1].message.c_str())) {
+        return 0u;
+    }
+    const size_t no = size_t(rows) * d_model;
+    const size_t d  = p20_bit_diffs(out[0].as<uint16_t>(), out[1].as<uint16_t>(), no);
+    check(d == 0u && p20_finite_bf16(out[1].as<uint16_t>(), no),
+          "%s: hc_mix V2 == STATOR_NO_V19_FP8_EPILOGUE_V2=1 (0-bit, diffs=%zu)", nm.c_str(), d);
+    check(guards_ok(out[0]) && guards_ok(out[1]) && guards_ok(raw[0]) && guards_ok(raw[1]),
+          "%s: canaries intact", nm.c_str());
+    return 1u;
+}
+
+void p20_fp8_epilogue(uint32_t trials) {
+    // Standard epilogue only runs on the raw-BF16 route: OUTER_VEC off (it writes y directly), autotune off (two
+    // calls must pick the same cuBLASLt algorithm), rows >= 32 (kRawBf16MinRows), raw_f32 scratch provided.
+    setenv(f8::kOuterVecDisableEnv, "1", 1);
+    setenv(f8::kFp8AutotuneDisableEnv, "1", 1);
+    unsetenv(f8::kHcFuseDisableEnv);
+    unsetenv("STATOR_NO_V14_FP8_RAW_BF16");
+    unsetenv(f8::kTcDisableEnv);
+    uint32_t n_took = 0u;
+    static const P20Epi kEpi[] = {
+        {64u, 2048u, 256u, 0u, 4u, 0u, 0u, false},    // dense, exactly one 2048-column CTA span
+        {33u, 2064u, 128u, 8u, 4u, 0u, 0u, false},    // n not a multiple of 2048 + padded y
+        {48u, 512u, 256u, 16u, 4u, 8u, 4u, true},     // hc_count == 4 (V2 kHc = 4) with padded y / hc_x / hc_inj
+        {40u, 1024u, 128u, 0u, 3u, 0u, 0u, true},     // hc_count != 4 => v0.14 kernel under both settings
+        {32u, 4112u, 256u, 8u, 4u, 16u, 0u, true},    // multi-CTA n, hc_count == 4
+        {130u, 2048u, 128u, 0u, 4u, 0u, 0u, true},    // rows >= 128 (autotune would be on without the env)
+        {72u, 272u, 64u, 0u, 4u, 8u, 4u, true},       // sub-CTA n (one partial vector span, n % 16 == 0)
+    };
+    for (uint32_t i = 0u; i < sizeof(kEpi) / sizeof(kEpi[0]); ++i) {
+        const P20Epi& c = kEpi[i];
+        n_took += p20_epi_case(fmt("P20d[%u] rows=%u n=%u k=%u hc=%d/%u ypad=%u", i, c.rows, c.n, c.k, int(c.hc_fuse),
+                                   c.hc_count, c.y_pad),
+                               c);
+    }
+    for (uint32_t t = 0u; t < trials; ++t) {
+        P20Epi c;
+        c.rows     = g_rng.range(32u, 140u);
+        c.n        = 8u * 2u * g_rng.range(4u, 330u);
+        c.k        = 16u * g_rng.range(2u, 24u);
+        c.y_pad    = 8u * g_rng.below(3u);
+        c.hc_fuse  = g_rng.below(3u) != 0u;
+        c.hc_count = (g_rng.below(4u) == 0u) ? g_rng.range(1u, 8u) : 4u;
+        c.hc_pad   = 8u * g_rng.below(3u);
+        c.inj_pad  = g_rng.below(4u);
+        n_took += p20_epi_case(fmt("P20d[r%u] rows=%u n=%u k=%u hc=%d/%u", t, c.rows, c.n, c.k, int(c.hc_fuse),
+                                   c.hc_count),
+                               c);
+    }
+    uint32_t n_mix = 0u;
+    n_mix += p20_mix_case("P20d mix hc=4 normed", 64u, 512u, 4u, 128u, false);
+    n_mix += p20_mix_case("P20d mix hc=4 from_rs", 64u, 512u, 4u, 128u, true);
+    n_mix += p20_mix_case("P20d mix hc=4 normed rows=33 d=2056", 33u, 2056u, 4u, 64u, false);
+    n_mix += p20_mix_case("P20d mix hc=4 from_rs rows=130 d=2048", 130u, 2048u, 4u, 64u, true);
+    n_mix += p20_mix_case("P20d mix hc=3 normed (v0.16 kernel under both)", 40u, 256u, 3u, 128u, false);
+    n_mix += p20_mix_case("P20d mix hc=3 from_rs (v0.16 kernel under both)", 40u, 256u, 3u, 128u, true);
+    for (uint32_t t = 0u; t < trials; ++t) {
+        const uint32_t rows = g_rng.range(32u, 100u);
+        const uint32_t d    = 16u * g_rng.range(2u, 80u);
+        const uint32_t k    = 16u * g_rng.range(2u, 16u);
+        const bool     frs  = g_rng.below(2u) == 0u;
+        n_mix += p20_mix_case(fmt("P20d mix[r%u]", t), rows, d, 4u, k, frs);
+    }
+    check(n_took >= 7u && n_mix >= 6u, "P20d fp8row_gemm_mma took the epilogue route in %u / %u (std / hc_mix) cases "
+                                       "(parity checks not vacuous)",
+          n_took, n_mix);
+}
+
+// ---- (e) MoE combine V2 -------------------------------------------------------------------------------------------
+bool p20_combine_case(const std::string& nm, uint32_t rows, uint32_t top_k, uint32_t d, uint32_t out_pad,
+                      uint32_t sh_pad, uint32_t gate_stride, bool has_shared, bool hf, bool hc_fuse, uint32_t hc_count,
+                      uint32_t hc_pad, uint32_t inj_pad, uint32_t id_range) {
+    const uint32_t os = d + out_pad, ss = d + sh_pad, hs = hc_count * d + hc_pad, is = hc_count + inj_pad;
+    std::vector<int32_t> ids(size_t(rows) * top_k);
+    for (auto& v : ids) {
+        v = int32_t(g_rng.below(id_range)); // id_range < top_k => deliberate ties (stable-order check)
+    }
+    const std::vector<uint16_t> hy  = rand_bf16(size_t(rows) * top_k * d, -2.0f, 2.0f);
+    const std::vector<uint16_t> hsh = rand_bf16(size_t(rows) * ss, -2.0f, 2.0f);
+    const std::vector<uint16_t> hgt = rand_bf16(size_t(rows) * gate_stride, -3.0f, 3.0f);
+    const std::vector<uint16_t> hhc = rand_bf16(size_t(rows) * hs, -2.0f, 2.0f);
+    const std::vector<uint16_t> hij = rand_bf16(size_t(rows) * is, 0.0f, 2.0f);
+    const Buf yb = upload(hy), idb = upload(ids), shb = upload(hsh), gtb = upload(hgt), ijb = upload(hij);
+    Buf       out[2], hcx[2];
+    Status    st[2];
+    for (uint32_t v = 0u; v < 2u; ++v) {
+        p17_flag(kFp8EpilogueV2DisableEnv, v == 1u);
+        out[v] = make_buf(uint64_t(rows) * os * 2u);
+        hcx[v] = hc_fuse ? upload(hhc) : make_buf(16u);
+        MoeCombineArgs a{};
+        a.y_experts = yb.view();
+        a.ids       = idb.view();
+        if (has_shared) {
+            a.shared      = shb.view();
+            a.shared_gate = gtb.view();
+        }
+        a.out           = out[v].view();
+        a.rows          = rows;
+        a.top_k         = top_k;
+        a.d_model       = d;
+        a.shared_stride = ss;
+        a.gate_stride   = gate_stride;
+        a.out_stride    = os;
+        a.has_shared    = has_shared;
+        a.hf_bitwise    = hf;
+        a.hc_fuse       = hc_fuse;
+        if (hc_fuse) {
+            a.hc_x          = hcx[v].view();
+            a.hc_inj        = ijb.view();
+            a.hc_count      = hc_count;
+            a.hc_row_stride = hs;
+            a.inj_stride    = is;
+        }
+        st[v] = run_frame([&](CudaStream& s) { return K().moe_combine(s, a); });
+    }
+    p17_flag(kFp8EpilogueV2DisableEnv, false);
+    if (!check(st[0].ok() && st[1].ok(), "%s: moe_combine (%s / %s)", nm.c_str(), st[0].message.c_str(),
+               st[1].message.c_str())) {
+        return false;
+    }
+    size_t dout = 0;
+    bool   fin  = true;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        dout += p20_bit_diffs(out[0].as<uint16_t>() + size_t(r) * os, out[1].as<uint16_t>() + size_t(r) * os, d);
+        fin = fin && p20_finite_bf16(out[1].as<uint16_t>() + size_t(r) * os, d);
+    }
+    const size_t dhc = hc_fuse ? p20_bit_diffs(hcx[0].as<uint16_t>(), hcx[1].as<uint16_t>(), size_t(rows) * hs) : 0u;
+    check(dout == 0u && dhc == 0u && fin,
+          "%s: combine V2 == STATOR_NO_V19_FP8_EPILOGUE_V2=1 (IEEE _rn 0-bit: out diffs=%zu hc_x diffs=%zu, finite=%d)",
+          nm.c_str(), dout, dhc, int(fin));
+    check(guards_ok(out[0]) && guards_ok(out[1]) && guards_ok(hcx[0]) && guards_ok(hcx[1]), "%s: canaries intact",
+          nm.c_str());
+    return true;
+}
+
+void p20_combine(uint32_t trials) {
+    unsetenv("STATOR_NO_V12_MOE_COMBINE_VEC"); // V2 sits inside the v0.12 vec8 route (rows >= 8, d % 8, 16 B aligned)
+    uint32_t n_ok = 0u;
+    // Every hf_bitwise x hc_fuse x has_shared combination, cycling tie-heavy shapes.
+    static const uint32_t kRows[] = {8u, 33u, 64u, 17u, 128u, 9u, 40u, 64u};
+    static const uint32_t kTopK[] = {8u, 16u, 9u, 1u, 8u, 3u, 16u, 2u};
+    static const uint32_t kD[]    = {2048u, 520u, 256u, 2048u, 64u, 1032u, 512u, 8u};
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const bool     hf = (i & 1u) != 0u, hc = (i & 2u) != 0u, sh = (i & 4u) != 0u;
+        const uint32_t k  = kTopK[i];
+        n_ok += p20_combine_case(fmt("P20e[%u] rows=%u k=%u d=%u hf=%d hc=%d sh=%d", i, kRows[i], k, kD[i], int(hf),
+                                     int(hc), int(sh)),
+                                 kRows[i], k, kD[i], (i % 3u) * 8u, (i % 2u) * 8u, 1u + (i % 3u), sh, hf, hc, 4u,
+                                 hc ? 8u * (i % 2u) : 0u, i % 3u, std::max(1u, k / 2u))
+                    ? 1u
+                    : 0u;
+    }
+    // hc_count 1..8: <= 4 hoists the hc_x loads above the out store (spans disjoint), 5..8 reads them after.
+    for (uint32_t hcc = 1u; hcc <= 8u; ++hcc) {
+        n_ok += p20_combine_case(fmt("P20e hc_count=%u", hcc), 32u, 8u, 512u, 0u, 0u, 1u, true, (hcc & 1u) != 0u, true,
+                                 hcc, 8u * (hcc % 3u), hcc % 2u, 3u)
+                    ? 1u
+                    : 0u;
+    }
+    for (uint32_t t = 0u; t < trials; ++t) {
+        // Draw in statement order (function-argument evaluation order is unspecified).
+        const uint32_t k        = g_rng.range(1u, 16u);
+        const uint32_t rows     = g_rng.range(8u, 90u);
+        const uint32_t d        = 8u * g_rng.range(1u, 300u);
+        const uint32_t out_pad  = 8u * g_rng.below(3u);
+        const uint32_t sh_pad   = 8u * g_rng.below(3u);
+        const uint32_t gate_str = g_rng.range(1u, 4u);
+        const bool     has_sh   = g_rng.below(4u) != 0u;
+        const bool     hf       = g_rng.below(2u) == 0u;
+        const bool     hc       = g_rng.below(3u) != 0u;
+        const uint32_t hcc      = g_rng.range(1u, 8u);
+        const uint32_t hc_pad   = 8u * g_rng.below(3u);
+        const uint32_t inj_pad  = g_rng.below(4u);
+        const uint32_t id_range = (g_rng.below(2u) == 0u) ? std::max(1u, k / 2u) : 64u;
+        n_ok += p20_combine_case(fmt("P20e[r%u]", t), rows, k, d, out_pad, sh_pad, gate_str, has_sh, hf, hc, hcc,
+                                 hc_pad, inj_pad, id_range)
+                    ? 1u
+                    : 0u;
+    }
+    check(n_ok >= 16u, "P20e %u combine launches (V2 route requires rows >= 8, d %% 8 == 0, 16 B aligned)", n_ok);
+}
+
+void prop_v19_prefill(uint32_t trials) {
+    section("P20 v0.19.0 FP8 epilogue V2 & MoE combine V2");
+    begin_property(20);
+    const P17Env g_epi(kFp8EpilogueV2DisableEnv), g_ov(f8::kOuterVecDisableEnv), g_at(f8::kFp8AutotuneDisableEnv),
+        g_hf(f8::kHcFuseDisableEnv), g_tc(f8::kTcDisableEnv), g_raw("STATOR_NO_V14_FP8_RAW_BF16"),
+        g_cv("STATOR_NO_V12_MOE_COMBINE_VEC");
+
+    int dev = 0, maj = 0, min = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        maj = 0;
+        min = 0;
+    }
+    if (maj < 12) {
+        std::printf("  [SKIP] P20 requires sm_120+ (found sm_%d%d)\n", maj, min);
+        return;
+    }
+    p20_fp8_epilogue(trials);
+    p20_combine(trials);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -6785,7 +7144,8 @@ int main(int argc, char** argv) {
                                                             nv::kR1MoeTuningDisableEnv, nv::kW4a8FastDisableEnv,
                                                             nv::kB16SingleReadDisableEnv, nv::kMoeGuL32DisableEnv,
                                                             nv::kBf16GemvFastDisableEnv,
-                                                            nv::kNvfp4GemvV2DisableEnv, nv::kMoeExactV2DisableEnv};
+                                                            nv::kNvfp4GemvV2DisableEnv, nv::kMoeExactV2DisableEnv,
+                                                            kFp8EpilogueV2DisableEnv};
     std::vector<std::pair<bool, std::string>> v08_saved;
     for (const char* name : kV08Envs) {
         const char* pv = std::getenv(name);
@@ -7000,6 +7360,7 @@ int main(int argc, char** argv) {
                 P17_moe_w4a8(g_trials);
                 prop_v18(g_trials);
                 prop_v19(g_trials);
+                prop_v19_prefill(g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 f8::release_resources();

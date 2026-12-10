@@ -1655,9 +1655,9 @@ bool prop_rmsnorm_vec_single_read(CudaDevice& dev, const stator::prop::Config& c
 //   P9  interleaved chunked prefill-decode parity across c = 1, 2, 4, 8 vs default FIFO
 //   P10 mid-prefill cancellation safety + prefix-cache reuse parity
 //   P11 decode_batch sibling multi-GEMV / prequant parity vs STATOR_NO_V10_BATCH_MULTI=1 (NVFP4 + FP8_PerRow c=16)
-//   P12 kMaxPassRows=2048 parity vs STATOR_NO_V10_CHUNK2048=1 + backend defaults check
+//   P12 kMaxPassRows=8192 parity vs STATOR_NO_V19_CHUNK8192=1 / STATOR_NO_V16_CHUNK4096=1 / V10 + backend defaults
 // ---------------------------------------------------------------------------------------------------------------------
-static_assert(kMaxPassRows == 4096, "kMaxPassRows must be 4096");
+static_assert(kMaxPassRows == 8192, "kMaxPassRows must be 8192");
 
 struct EnvGuard {
     EnvGuard(const char* name, const char* value) : name_(name) {
@@ -1963,11 +1963,12 @@ bool write_synth_qwen4_bundle(const std::string& path, QuantKind dense_quant, ui
 }
 
 Status open_synth_engine(const std::string& bundle, uint32_t prefill_chunk, bool prefix_cache,
-                         std::unique_ptr<Qwen4Engine>* out, SpecMode spec_mode = SpecMode::Off) {
+                         std::unique_ptr<Qwen4Engine>* out, SpecMode spec_mode = SpecMode::Off,
+                         uint32_t max_model_len = 4096) {
     EngineConfig cfg;
     cfg.model_path          = bundle;
     cfg.family              = ModelFamily::Qwen4;
-    cfg.max_model_len       = 4096;
+    cfg.max_model_len       = max_model_len;
     cfg.max_num_seqs        = 16;
     cfg.prefill_chunk       = prefill_chunk;
     cfg.busy_chunk          = 256;
@@ -2069,29 +2070,37 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
         }
     };
 
-    // ---- 1. kMaxPassRows=4096 defaults & engine parity vs STATOR_NO_V16_CHUNK4096 / STATOR_NO_V10_CHUNK2048 -----
+    // ---- 1. kMaxPassRows=8192 defaults & engine parity vs STATOR_NO_V19_CHUNK8192 / _CHUNK4096 / _CHUNK2048 ------
     {
         BundleInfo info;
         const Status ps = peek_bundle_info(nvfp4_guard.path, &info);
         const ModelBackend* bk = ModelRegistry::find(ModelFamily::Qwen4);
-        ModelDefaults d_on{}, d_2k{}, d_off{};
+        ModelDefaults d_8k{}, d_4k{}, d_2k{}, d_off{};
         {
             EnvGuard g1("STATOR_NO_V10_CHUNK2048", nullptr);
             EnvGuard g2("STATOR_NO_V16_CHUNK4096", nullptr);
-            if (ps.ok() && bk != nullptr) (void)bk->defaults(info, &d_on);
+            EnvGuard g3("STATOR_NO_V19_CHUNK8192", nullptr);
+            if (ps.ok() && bk != nullptr) (void)bk->defaults(info, &d_8k);
+        }
+        {
+            EnvGuard g1("STATOR_NO_V10_CHUNK2048", nullptr);
+            EnvGuard g2("STATOR_NO_V16_CHUNK4096", nullptr);
+            EnvGuard g3("STATOR_NO_V19_CHUNK8192", "1");
+            if (ps.ok() && bk != nullptr) (void)bk->defaults(info, &d_4k);
         }
         {
             EnvGuard g1("STATOR_NO_V10_CHUNK2048", nullptr);
             EnvGuard g2("STATOR_NO_V16_CHUNK4096", "1");
+            EnvGuard g3("STATOR_NO_V19_CHUNK8192", nullptr);
             if (ps.ok() && bk != nullptr) (void)bk->defaults(info, &d_2k);
         }
         {
             EnvGuard g1("STATOR_NO_V10_CHUNK2048", "1");
             if (ps.ok() && bk != nullptr) (void)bk->defaults(info, &d_off);
         }
-        check_cond(d_on.default_prefill_chunk == 4096u && d_2k.default_prefill_chunk == 2048u &&
-                       d_off.default_prefill_chunk == 1024u,
-                   "v1.6 defaults: default_prefill_chunk == 4096 (no-4k == 2048, no-2k == 1024)");
+        check_cond(d_8k.default_prefill_chunk == 8192u && d_4k.default_prefill_chunk == 4096u &&
+                       d_2k.default_prefill_chunk == 2048u && d_off.default_prefill_chunk == 1024u,
+                   "v1.9 defaults: default_prefill_chunk == 8192 (no-8k == 4096, no-4k == 2048, no-2k == 1024)");
 
         Rng rng(0xBADC0FFEULL);
         const std::vector<std::vector<int32_t>> p_chunk = {
@@ -2100,18 +2109,34 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
             make_prompt(300, rng),
             make_prompt(65, rng),
         };
+        const std::vector<int32_t> p_4500 = make_prompt(4500, rng);
         const std::vector<uint32_t> mt_c1 = {16};
         const std::vector<uint32_t> mt_c4 = {16, 16, 16, 16};
-        EngineWave w4096_1, w2048_1, w2048_4, w1024_1, w1024_4;
-        uint32_t   pr_4k = 0, pr_on = 0, pr_off = 0;
+        EngineWave w8192_1, w8192_long, w4096_1, w4096_long, w2048_1, w2048_4, w1024_1, w1024_4;
+        uint32_t   pr_8k = 0, pr_4k = 0, pr_on = 0, pr_off = 0;
         {
             EnvGuard g1("STATOR_NO_V10_CHUNK2048", nullptr);
             EnvGuard g2("STATOR_NO_V16_CHUNK4096", nullptr);
+            EnvGuard g3("STATOR_NO_V19_CHUNK8192", nullptr);
             std::unique_ptr<Qwen4Engine> e;
-            const Status st = open_synth_engine(nvfp4_guard.path, 4096, false, &e);
+            const Status st = open_synth_engine(nvfp4_guard.path, 8192, false, &e, SpecMode::Off, 8192);
             if (st.ok() && e) {
-                pr_4k   = e->memory_report().pass_rows;
-                w4096_1 = run_engine_wave(*e, {p_chunk[1]}, mt_c1);
+                pr_8k      = e->memory_report().pass_rows;
+                w8192_1    = run_engine_wave(*e, {p_chunk[1]}, mt_c1);
+                w8192_long = run_engine_wave(*e, {p_4500}, mt_c1);
+                e->stop();
+            }
+        }
+        {
+            EnvGuard g1("STATOR_NO_V10_CHUNK2048", nullptr);
+            EnvGuard g2("STATOR_NO_V16_CHUNK4096", nullptr);
+            EnvGuard g3("STATOR_NO_V19_CHUNK8192", "1");
+            std::unique_ptr<Qwen4Engine> e;
+            const Status st = open_synth_engine(nvfp4_guard.path, 8192, false, &e, SpecMode::Off, 8192);
+            if (st.ok() && e) {
+                pr_4k      = e->memory_report().pass_rows;
+                w4096_1    = run_engine_wave(*e, {p_chunk[1]}, mt_c1);
+                w4096_long = run_engine_wave(*e, {p_4500}, mt_c1);
                 e->stop();
             }
         }
@@ -2137,11 +2162,12 @@ bool prop_v10_interleave_and_batch(const stator::prop::Config& cfg) {
                 e->stop();
             }
         }
-        check_cond(pr_4k == 4096u && pr_on == 2048u && pr_off == 1024u,
-                   "v1.6 chunk4096: engine pass_rows == 4096 vs STATOR_NO_V16_CHUNK4096=1 -> 2048 vs V10 -> 1024");
-        check_cond(waves_equal(w4096_1, w2048_1, mt_c1) && waves_equal(w2048_1, w1024_1, mt_c1) &&
+        check_cond(pr_8k == 8192u && pr_4k == 4096u && pr_on == 2048u && pr_off == 1024u,
+                   "v1.9 chunk8192: engine pass_rows == 8192 vs STATOR_NO_V19_CHUNK8192=1 -> 4096 vs V16 -> 2048 vs V10 -> 1024");
+        check_cond(waves_equal(w8192_long, w4096_long, mt_c1) && waves_equal(w8192_1, w4096_1, mt_c1) &&
+                       waves_equal(w4096_1, w2048_1, mt_c1) && waves_equal(w2048_1, w1024_1, mt_c1) &&
                        waves_equal(w2048_4, w1024_4, mt_c4),
-                   "v1.6 chunk4096: T=0 token parity across 4096 / 2048 / 1024");
+                   "v1.9 chunk8192: T=0 token parity across 8192 (1-pass vs 2-pass 4500t) / 4096 / 2048 / 1024");
     }
 
     // ---- 2. Interleaved prefill-decode parity (c = 1, 2, 4, 8), cancellation safety, prefix cache & batch multi ----

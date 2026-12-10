@@ -44,6 +44,13 @@ inline bool moe_combine_vec_disabled() noexcept {
     return false;
 }
 
+// v0.19.0 combine V2 (qw4_moe_combine_vec8_v2): shares the FP8 epilogue V2 flag STATOR_NO_V19_FP8_EPILOGUE_V2 (v0.18.0
+// spelling: set && != "0" disables => qw4_moe_combine_vec8). Re-read on every launch; BITWISE neutral.
+inline bool moe_combine_v2_enabled() noexcept {
+    const char* v = std::getenv("STATOR_NO_V19_FP8_EPILOGUE_V2");
+    return v == nullptr || std::strcmp(v, "0") == 0;
+}
+
 } // namespace
 
 // One warp: FP8 block-128 dot products of weight row `wrow` (K bytes) against up to 8 BF16 rows.
@@ -551,6 +558,135 @@ __global__ void qw4_moe_combine_vec8(const uint16_t* y, const int32_t* ids, cons
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// v0.19.0 qw4_moe_combine_vec8_v2 (rollback: STATOR_NO_V19_FP8_EPILOGUE_V2, then STATOR_NO_V12_MOE_COMBINE_VEC applies).
+// Same grid / thread -> 8-column mapping and the SAME per-element op sequence as qw4_moe_combine_vec8 (0-bit identical):
+//   * slot order: lanes s < K compute in parallel the position of slot s in the stable ascending-expert-id order,
+//     pos(s) = #{j : id_j < id_s} + #{j < s : id_j == id_s}, which is exactly where qw4m_combine_setup's stable
+//     insertion sort places s (thread 0's O(K^2) serial global-load loop is gone); warp 1 lane 0 computes s_sig
+//     concurrently with the identical expression.
+//   * the shared-expert vector and (hc_count <= 4, hc_x span not overlapping out: host-checked) the hc_x vectors are
+//     loaded BEFORE the setup barrier; the K expert rows are loaded 8 at a time (streaming __ldcs) before they are
+//     accumulated in the identical ascending order with the identical (hf_bitwise ? rA(acc + y) : acc + y) chain.
+// ---------------------------------------------------------------------------------------------------------------
+__global__ void qw4_moe_combine_vec8_v2(const uint16_t* y, const int32_t* ids, const uint16_t* sh, const uint16_t* gate,
+                                        uint16_t* out, uint16_t* hc_x, const uint16_t* hc_inj, Qw4MoeCombineParams p,
+                                        uint32_t hc_pre) {
+    const uint32_t r = blockIdx.y;
+    if (r >= p.rows) {
+        return; // block-uniform
+    }
+    const uint32_t K = qw4_minu(p.top_k, 16u);
+
+    __shared__ uint32_t s_ord[16];
+    __shared__ float    s_sig;
+    if (threadIdx.x < K) {
+        const uint32_t s  = threadIdx.x;
+        const int32_t  es = ids[uint64_t(r) * K + s];
+        uint32_t       pos = 0u;
+        for (uint32_t j = 0u; j < K; ++j) {
+            const int32_t ej = ids[uint64_t(r) * K + j];
+            pos += (ej < es || (ej == es && j < s)) ? 1u : 0u;
+        }
+        s_ord[pos] = s;
+    }
+    if (threadIdx.x == 32u) {
+        s_sig = (p.has_shared != 0u) ? qw4_rA(qw4_sigmoid(qw4_bf2f(gate[uint64_t(r) * p.gate_stride]))) : 0.0f;
+    }
+
+    const uint32_t t   = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool     act = t < (p.d_model >> 3);
+    const uint32_t d8  = t * 8u;
+    uint4          sh4 = make_uint4(0u, 0u, 0u, 0u);
+    if (act && p.has_shared != 0u) {
+        sh4 = *reinterpret_cast<const uint4*>(sh + uint64_t(r) * p.shared_stride + d8);
+    }
+    uint4 hq[4] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u),
+                   make_uint4(0u, 0u, 0u, 0u)};
+    if (act && hc_pre != 0u) {
+#pragma unroll
+        for (uint32_t st = 0u; st < 4u; ++st) {
+            if (st < p.hc_count) {
+                hq[st] = *reinterpret_cast<const uint4*>(hc_x + uint64_t(r) * p.hc_row_stride +
+                                                         uint64_t(st) * p.d_model + d8);
+            }
+        }
+    }
+    __syncthreads();
+    if (!act) {
+        return;
+    }
+
+    float shv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (p.has_shared != 0u) {
+        float shf[8];
+        qw4_unpack8(sh4, shf);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            shv[j] = qw4_rA(__fmul_rn(s_sig, shf[j]));
+        }
+    }
+
+    float      acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const bool hfb    = (p.hf_bitwise != 0u);
+    for (uint32_t i0 = 0u; i0 < K; i0 += 8u) {
+        uint4 y4[8];
+#pragma unroll
+        for (uint32_t u = 0u; u < 8u; ++u) {
+            y4[u] = (i0 + u < K)
+                        ? __ldcs(reinterpret_cast<const uint4*>(y + (uint64_t(r) * K + s_ord[i0 + u]) * p.d_model + d8))
+                        : make_uint4(0u, 0u, 0u, 0u);
+        }
+#pragma unroll
+        for (uint32_t u = 0u; u < 8u; ++u) {
+            if (i0 + u < K) {
+                float yf[8];
+                qw4_unpack8(y4[u], yf);
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    acc[j] = hfb ? qw4_rA(__fadd_rn(acc[j], yf[j])) : __fadd_rn(acc[j], yf[j]);
+                }
+            }
+        }
+    }
+
+    uint16_t ob[8];
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        ob[j] = qw4_f2bf(__fadd_rn(acc[j], shv[j]));
+    }
+    const uint4 out4 = make_uint4(uint32_t(ob[0]) | (uint32_t(ob[1]) << 16),
+                                  uint32_t(ob[2]) | (uint32_t(ob[3]) << 16),
+                                  uint32_t(ob[4]) | (uint32_t(ob[5]) << 16),
+                                  uint32_t(ob[6]) | (uint32_t(ob[7]) << 16));
+    *reinterpret_cast<uint4*>(out + uint64_t(r) * p.out_stride + d8) = out4;
+
+    if (p.hc_fuse != 0u) {
+        float ov[8];
+        qw4_unpack8(out4, ov);
+#pragma unroll 1
+        for (uint32_t st = 0u; st < p.hc_count; ++st) {
+            const float  inj = qw4_bf2f(hc_inj[uint64_t(r) * p.inj_stride + st]);
+            uint4* const hp =
+                reinterpret_cast<uint4*>(hc_x + uint64_t(r) * p.hc_row_stride + uint64_t(st) * p.d_model + d8);
+            uint4 hv;
+            if (hc_pre != 0u) {
+                hv = (st == 0u) ? hq[0] : (st == 1u) ? hq[1] : (st == 2u) ? hq[2] : hq[3];
+            } else {
+                hv = *hp;
+            }
+            uint32_t w[4] = {hv.x, hv.y, hv.z, hv.w};
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t lo = qw4_hc_write_elem(static_cast<uint16_t>(w[j] & 0xFFFFu), ov[2u * j], inj);
+                const uint32_t hi = qw4_hc_write_elem(static_cast<uint16_t>(w[j] >> 16), ov[2u * j + 1u], inj);
+                w[j]              = lo | (hi << 16);
+            }
+            *hp = make_uint4(w[0], w[1], w[2], w[3]);
+        }
+    }
+}
+
 // ===============================================================================================================
 // Host launchers
 // ===============================================================================================================
@@ -606,6 +742,21 @@ cudaError_t launch_moe_combine(cudaStream_t s, const Qw4MoeCombineParams& p, con
         ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) &&
         (!hc_fuse || ((p.hc_row_stride % 8u == 0u) && ((reinterpret_cast<uintptr_t>(hc_x) & 15u) == 0u)));
     if (use_vec8) {
+        if (moe_combine_v2_enabled()) {
+            // hc_x vectors may be loaded before `out` is stored only when the two spans are disjoint.
+            uint32_t hc_pre = 0u;
+            if (hc_fuse && p.hc_count <= 4u && p.rows != 0u) {
+                const uintptr_t o0 = reinterpret_cast<uintptr_t>(out);
+                const uintptr_t o1 = o0 + (uint64_t(p.rows - 1u) * p.out_stride + p.d_model) * 2u;
+                const uintptr_t h0 = reinterpret_cast<uintptr_t>(hc_x);
+                const uintptr_t h1 =
+                    h0 + (uint64_t(p.rows - 1u) * p.hc_row_stride + uint64_t(p.hc_count) * p.d_model) * 2u;
+                hc_pre = (o1 <= h0 || h1 <= o0) ? 1u : 0u;
+            }
+            qw4_moe_combine_vec8_v2<<<dim3(qw4_ceil_div(p.d_model / 8u, 256u), p.rows), dim3(256), 0, s>>>(
+                y, ids, sh, gate, out, hc_x, hc_inj, p, hc_pre);
+            return cudaGetLastError();
+        }
         qw4_moe_combine_vec8<<<dim3(qw4_ceil_div(p.d_model / 8u, 256u), p.rows), dim3(256), 0, s>>>(
             y, ids, sh, gate, out, hc_x, hc_inj, p);
         return cudaGetLastError();

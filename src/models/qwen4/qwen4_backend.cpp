@@ -78,7 +78,9 @@ public:
         d.default_prefill_chunk =
             qw4_env_flag_set("STATOR_NO_V10_CHUNK2048")
                 ? 1024u
-                : (qw4_env_flag_set("STATOR_NO_V16_CHUNK4096") ? 2048u : kMaxPassRows); // multiple of 64
+                : (qw4_env_flag_set("STATOR_NO_V16_CHUNK4096")
+                       ? 2048u
+                       : (qw4_env_flag_set("STATOR_NO_V19_CHUNK8192") ? 4096u : kMaxPassRows)); // multiple of 64
         d.default_busy_chunk = 256;
         d.per_slot_wired_state_bytes = kLegacyPerSlotWiredBudget;
         *out = std::move(d);

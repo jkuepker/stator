@@ -2966,7 +2966,9 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     const uint32_t max_pass_rows =
         qw4_env_flag_set("STATOR_NO_V10_CHUNK2048")
             ? 1024u
-            : (qw4_env_flag_set("STATOR_NO_V16_CHUNK4096") ? 2048u : kMaxPassRows);
+            : (qw4_env_flag_set("STATOR_NO_V16_CHUNK4096")
+                   ? 2048u
+                   : (qw4_env_flag_set("STATOR_NO_V19_CHUNK8192") ? 4096u : kMaxPassRows));
     I.R = std::clamp<uint32_t>((std::min(I.cfg.prefill_chunk, max_pass_rows) / kResumeGranularity) * kResumeGranularity,
                                kResumeGranularity, max_pass_rows);
     I.Gcap = (I.cfg.max_model_len + kQsaRatio - 1u) / kQsaRatio + 1u;

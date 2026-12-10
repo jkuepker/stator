@@ -15,6 +15,7 @@
 #include "stator/cuda_ctx.hpp"
 #include "stator/engine.hpp"
 #include "stator/format.hpp"
+#include "stator/model_registry.hpp"
 #include "stator/types.hpp"
 
 #include <algorithm>
@@ -253,6 +254,7 @@ struct BenchCli {
     std::string           json_out;
     double                mem_gib = 1.0;         // microbench copy buffer
     uint32_t              iters = 20;            // microbench timed iterations
+    bool                  explicit_prefill_chunk = false;
 };
 
 void print_usage() {
@@ -308,6 +310,7 @@ BenchCli parse_cli(int argc, char** argv) {
                 std::min<uint32_t>(static_cast<uint32_t>(std::stoul(need(i, "--spec-k"))), kMaxTokensPerStep - 1u);
         } else if (a == "--prefill-chunk") {
             c.engine_cfg.prefill_chunk = static_cast<uint32_t>(std::stoul(need(i, "--prefill-chunk")));
+            c.explicit_prefill_chunk = true;
         } else if (a == "--busy-chunk") {
             c.engine_cfg.busy_chunk = static_cast<uint32_t>(std::stoul(need(i, "--busy-chunk")));
         } else if (a == "--max-model-len") {
@@ -1023,6 +1026,18 @@ int main(int argc, char** argv) {
             return 2;
         }
         if (cli.mode == "info") return run_info_mode(cli.engine_cfg.model_path);
+
+        if (!cli.explicit_prefill_chunk) {
+            const ModelBackend* backend = nullptr;
+            BundleInfo          binfo;
+            if (ModelRegistry::resolve(cli.engine_cfg.model_path, cli.engine_cfg.family, &backend, &binfo).ok() &&
+                backend != nullptr) {
+                ModelDefaults defaults;
+                if (backend->defaults(binfo, &defaults).ok()) {
+                    cli.engine_cfg.prefill_chunk = defaults.default_prefill_chunk;
+                }
+            }
+        }
 
         // Context must hold the largest synthetic prompt plus the generated tokens.
         if (cli.mode == "speed") {
