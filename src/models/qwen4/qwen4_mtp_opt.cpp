@@ -56,6 +56,73 @@ bool v17_env_flag_set(const char* name) noexcept {
 bool hc_up_mix_v2_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V17_HC_UP_V2"); }
 
 // ---------------------------------------------------------------------------------------------------------------
+// v0.18 AdaptiveK3Tracker (per request)
+// ---------------------------------------------------------------------------------------------------------------
+void AdaptiveK3Tracker::configure(uint32_t ceiling) noexcept {
+    ceiling_ = ceiling == 0u ? 0u : std::min(ceiling, kMaxK3);
+    reset();
+}
+
+void AdaptiveK3Tracker::reset() noexcept {
+    k_        = std::min(kBaseK, ceiling_);
+    p_        = kInitQ16;
+    n_        = 0;
+    switches_ = 0;
+}
+
+void AdaptiveK3Tracker::observe(uint32_t accepted_drafts, uint32_t drafted) noexcept {
+    if (ceiling_ == 0u || drafted == 0u) {
+        return;
+    }
+    const uint32_t acc = std::min(accepted_drafts, drafted);
+    // Truncating division toward zero: p stays inside [0, kOne]; a hit never lowers it, a miss never raises it.
+    for (uint32_t i = 0; i < acc; ++i) {
+        p_ += (kOne - p_) / (int32_t{1} << kAlphaShift);
+    }
+    if (acc < drafted) {
+        p_ += (0 - p_) / (int32_t{1} << kAlphaShift);
+    }
+    const uint32_t obs = acc + (acc < drafted ? 1u : 0u);
+    n_                 = (n_ > 0x7FFFFFFFu - obs) ? 0x7FFFFFFFu : n_ + obs;
+
+    uint32_t nk = k_;
+    if (k_ == 2u && ceiling_ >= 3u && n_ >= kMinObs && p_ >= kPromoteQ16) {
+        nk = 3u;
+    } else if (k_ == 3u && p_ <= kDemoteQ16) {
+        nk = 2u;
+    } else if (k_ == 2u && n_ >= kMinObs && p_ <= kLowDemoteQ16) {
+        nk = 1u;
+    } else if (k_ == 1u && ceiling_ >= 2u && p_ >= kLowPromoteQ16) {
+        nk = 2u;
+    }
+    if (nk != k_) {
+        k_ = nk;
+        ++switches_;
+    }
+}
+
+bool mtp_adapt_k3_v18_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V18_MTP_ADAPT_K3"); }
+bool suffix_cascade_v18_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V18_SUFFIX_CASCADE"); }
+bool mtp_chain_graph_v18_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V18_MTP_CHAIN_GRAPH"); }
+
+MtpKCycle parse_mtp_k_cycle(const char* value) noexcept {
+    MtpKCycle c;
+    if (value == nullptr || value[0] == '\0') {
+        return c;
+    }
+    uint32_t n = 0;
+    for (size_t i = 0; value[i] != '\0'; ++i) {
+        const char ch = value[i];
+        if (n >= kMtpKCycleMax || ch < '1' || ch > '9' || static_cast<uint32_t>(ch - '0') > kMaxMtpK) {
+            return MtpKCycle{};
+        }
+        c.k[n++] = static_cast<uint8_t>(ch - '0');
+    }
+    c.len = n;
+    return c;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Environment parsing (pure) + reader
 // ---------------------------------------------------------------------------------------------------------------
 MtpEnvK parse_mtp_k_env(const char* value) noexcept {
@@ -135,6 +202,16 @@ uint32_t Qwen4MtpOptimizer::select_k(uint32_t cap) const noexcept {
     }
     const uint32_t base = adaptive_ ? tracker_.current_k() : fixed_k_;
     return std::min({base, cap, kMaxMtpK});
+}
+
+uint32_t Qwen4MtpOptimizer::select_k_k3(uint32_t cap, const AdaptiveK3Tracker& k3) const noexcept {
+    if (!adaptive_ || k3.ceiling() == 0u || k3.current_k() == 0u) {
+        return select_k(cap);
+    }
+    if (max_k_ == 0u || cap == 0u) {
+        return 0u;
+    }
+    return std::min({k3.current_k(), k3_ceiling(), cap, kMaxMtpK});
 }
 
 void Qwen4MtpOptimizer::observe(uint32_t accepted_drafts, uint32_t ran_k) noexcept {
