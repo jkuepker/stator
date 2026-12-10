@@ -6,6 +6,9 @@
 //
 //   qw4_mtp_write_pos        mtp_pos[j * 3 + ax] = P_c + j,  j = 0..K, ax = 0..2     (exactly 3 * (K + 1) int32 written)
 //   qw4_mtp_chain_prep       the same + draft_tok[0] = anchor
+//   qw4_mtp_chain_ctrl       v0.18 single-graph draft chain: ctrl[j] = *base with pos0 = base.pos0 + j, rows = 1,
+//                            accepted = 1, sparse = ((pos0 + j + 1) / 4 > budget_groups) for j = 0..K, plus the
+//                            qw4_mtp_chain_prep writes (P_c = base.pos0, anchor = bits of base.reserved0).
 //   qw4_mtp_verdict_greedy   m = length of the leading run trunk[t] == draft[t + 1] (t < K), then
 //                            verdict[0] = m, verdict[1 + t] = trunk[t] (t <= m), verdict[m + 2 .. K + 1] = -1.
 //                            Reads trunk[0..K] and draft[1..K]; writes exactly verdict[0 .. K + 1] (never >= K + 2).
@@ -14,6 +17,7 @@
 // value or through an int32 device scalar (so a captured graph does not bake the position in).
 
 #include "qw4_common.cuh"
+#include "qw4_graph_ctrl.cuh"
 
 #include "models/qwen4/qwen4_mtp_opt.hpp"
 
@@ -57,6 +61,32 @@ __global__ void qw4_mtp_chain_prep(int32_t* mtp_pos, int32_t* draft_tok, const i
     qw4_mtp_store_pos(mtp_pos, threadIdx.x, p.k, p_c);
     if (threadIdx.x == 0u) {
         draft_tok[0] = (anchor_dev != nullptr) ? *anchor_dev : p.anchor;
+    }
+}
+
+struct Qw4MtpChainCtrlParams {
+    uint32_t k;
+    uint32_t budget_groups;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+__global__ void qw4_mtp_chain_ctrl(const Qw4StepCtrl* base, Qw4StepCtrl* chain, int32_t* mtp_pos, int32_t* draft_tok,
+                                   Qw4MtpChainCtrlParams p) {
+    const uint32_t lane = threadIdx.x;
+    const uint32_t p_c  = base->pos0;
+    qw4_mtp_store_pos(mtp_pos, lane, p.k, static_cast<int32_t>(p_c));
+    if (lane <= p.k) {
+        Qw4StepCtrl c = *base;
+        c.pos0        = p_c + lane;
+        c.rows        = 1u;
+        c.accepted    = 1u;
+        // == qw4_step_is_sparse(p_c + lane, 1, budget_groups) (the per-step draft graph's host-built ctrl)
+        c.sparse      = ((p_c + lane + 1u) / kQsaRatio) > p.budget_groups ? 1u : 0u;
+        chain[lane]   = c;
+    }
+    if (lane == 0u) {
+        draft_tok[0] = static_cast<int32_t>(base->reserved0);
     }
 }
 
@@ -151,6 +181,31 @@ Status dispatch_mtp_chain_prep(CudaStream& stream, const BufferView& mtp_pos, co
         anchor_dev.valid() ? anchor_dev.dev_ptr<const int32_t>() : nullptr, p);
     const cudaError_t ce = cudaGetLastError();
     return ce == cudaSuccess ? Status::Ok() : mtp_cuda(ce, "mtp_chain_prep");
+}
+
+Status dispatch_mtp_chain_ctrl(CudaStream& stream, const void* base_ctrl, const BufferView& chain_ctrl,
+                               const BufferView& mtp_pos, const BufferView& draft_tok, uint32_t k,
+                               uint32_t budget_groups) {
+    static_assert(sizeof(Qw4StepCtrl) == kMtpChainCtrlBytes, "chain ctrl stride must equal sizeof(Qw4StepCtrl)");
+    if (k == 0u || k > kMaxMtpK) {
+        return mtp_bad("mtp_chain_ctrl: K must be in 1..kMaxMtpK");
+    }
+    if (base_ctrl == nullptr || (reinterpret_cast<uintptr_t>(base_ctrl) % alignof(Qw4StepCtrl)) != 0u) {
+        return mtp_bad("mtp_chain_ctrl: base ctrl null / misaligned");
+    }
+    if (!chain_ctrl.valid() || chain_ctrl.size < uint64_t(k + 1u) * kMtpChainCtrlBytes ||
+        (chain_ctrl.dev_addr % alignof(Qw4StepCtrl)) != 0u) {
+        return mtp_bad("mtp_chain_ctrl: chain ctrl view too small / misaligned");
+    }
+    if (!mtp_has(mtp_pos, uint64_t(mtp_pos_ints(k)) * 4u) || !mtp_has(draft_tok, 4u)) {
+        return mtp_bad("mtp_chain_ctrl: mtp_pos / draft_tok view too small / misaligned");
+    }
+    const detail::Qw4MtpChainCtrlParams p{k, budget_groups, 0u, 0u};
+    detail::qw4_mtp_chain_ctrl<<<dim3(1), dim3(detail::kQw4MtpThreads), 0, mtp_raw(stream)>>>(
+        static_cast<const Qw4StepCtrl*>(base_ctrl), chain_ctrl.dev_ptr<Qw4StepCtrl>(), mtp_pos.dev_ptr<int32_t>(),
+        draft_tok.dev_ptr<int32_t>(), p);
+    const cudaError_t ce = cudaGetLastError();
+    return ce == cudaSuccess ? Status::Ok() : mtp_cuda(ce, "mtp_chain_ctrl");
 }
 
 Status dispatch_mtp_verdict_greedy(CudaStream& stream, const BufferView& trunk_greedy, const BufferView& draft_tok,

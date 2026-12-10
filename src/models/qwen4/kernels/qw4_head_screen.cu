@@ -34,6 +34,11 @@
 // qw4_head_screen_pass1_nvfp4_b16_v17 (16 warps/SM on ONE staged 64 KiB x copy instead of 8; zero per-slot predicates
 // when active_count == 16), approx bitwise == the v0.12 kernel; every batched launcher call prewarms the opt-in cap /
 // occupancy cache once per (device, D) on its first uncaptured call so a captured bucket-16 graph never freezes __ldg.
+//
+// v0.18 (rollback STATOR_NO_V18_HEAD_2BIT=1, read per launcher call): for c = 1 and batch buckets <= 4, Tier 1 starts
+// with a 2-bit coarse pass (~0.29 B / weight incl. scales + bounds, ~149 MB at V = 248320, D = 2048), an exact threshold T2, and a provable
+// prune (approx2 + coeff2 . ||x_c|| < T2); the NVFP4 pass then runs on the survivors only (bitwise the v0.12 approx for
+// those rows; full scan when the survivor list overflows). See the v0.18 section for the bound and the 0-bit argument.
 
 #include "qw4_common.cuh"
 #include "qw4_graph_ctrl.cuh"
@@ -1783,6 +1788,584 @@ __global__ void qw4_head_screen_pass1_nvfp4_b16_v17(const Qw4BatchCtrl* ctrl, co
     }
 }
 
+// ===================================================================================================================
+// v0.18 lossless 2-bit coarse pre-screen (rollback STATOR_NO_V18_HEAD_2BIT=1, read per launcher call)
+// ===================================================================================================================
+//
+// Quantisation (startup, qw4_head_screen_quant_2bit_v18): W2[v, d] = s2[v] * h[v, g] * c[v, d], g = d / 32,
+// h = e4m3_satfinite(alpha * bmax_g / (3 * s2)) (alpha = 1 - k / 16, k = 0..7, minimal FP64 L2 error), c = 2q - 3 in
+// {-3, -1, 1, 3}, s2 = max(amax_row / 1344, 1e-30). coeff2[v, c] = nextafter_up(1.002 (||E_c|| (1 + g) + 2 g ||W_c||)),
+// E = W - W2 accumulated EXACTLY in FP64 (c * e4m3 * s2 fits 30 bits), per 4-chunk of 16-blocks (hs_blk_chunk, the
+// x_l2_chunk partition), g = 1.01 (max(D, 32) + 6) 2^-24: the NVFP4 coeff4 formula.
+//
+// approx2 (qw4_head_screen_pass0_2bit_v18): per 64-element lane chunk, each 16-code word w feeds its own non-.ftz
+// fma.rn chain S_w = sum c_e x_e (c_e built EXACTLY: f = 2^22 + q from bits, fma.rn(f, 2, -(2^23 + 3)) = 2q - 3), the
+// two words of a 32-group are joined by add.rn, then acc_{0|1} = fma.rn(h_g, S_g, acc) (exact product inside the fma),
+// acc0 + acc1, 5-level hs_warp_sum, mul.rn by s2. Every rounding sits on a path of depth <= 16 + 1 + D / 2048 + 1 + 1 +
+// 5 + 1 <= D + 6 (D >= 64), so |approx2 - W2 . x| <= gamma_{D+6} sum |W2_d x_d| <= g sum_c ||W2_c|| ||x_c|| and with
+// ||W2_c|| <= ||W_c|| + ||E_c|| the same Cauchy-Schwarz argument as coeff4 gives
+//   |exact_fp32(v) - approx2(v)| <= sum_c coeff2[v, c] ||x_c||  (+ gradual-underflow slack, below).
+// Underflow: every subnormal rounding adds <= 2^-150 absolutely; inner-chain errors are scaled by h <= 448, then all
+// by s2 => uf(v) = 1.01 * s2 * (480 D + 128) * 2^-150 is added to the bound (matters only for huge-weight rows).
+//
+// Select (qw4_head_screen_select_2bit_v18) after T2 = exact FP32 logit of the 2-bit argmax row (the eager
+// qw4_head_exact_best): row v survives for slot b iff any screening quantity is non-finite, v == approx_row, or
+// !(ub < T2) with ub = approx2 + err + uf + 1e-6 |ub| + 1e-30 (FP64), or err >= 2 g 2^126 (its exact FP32 dot could
+// overflow mid-sum, where the bound says nothing). A pruned row has exact(v) <= ub < T2 <= max
+// exact logit: STRICTLY below a real row, so it can neither be the argmax nor tie with it (ties -> lowest id are
+// therefore untouched). Pruned rows (no live slot keeps them) get approx[b, v] = -FLT_MAX in every live slot: the
+// unchanged candidates_nvfp4 test then rejects them whenever T is finite (and admits them otherwise: conservative).
+// Survivors are appended (warp-aggregated atomics, order irrelevant) to a list of capacity hs2_cap; slots whose T2
+// was non-finite were already forced to the full exact fallback by qw4_head_exact_best and keep no rows.
+//
+// Survivor NVFP4 pass (qw4_head_screen_pass1_nvfp4_surv_v18<kB>): the exact hs_nvfp4_batch_v12_rows<kB, true>
+// arithmetic (same BF16 SMEM words at hs_x16_slot, same dequant, same acc0 / acc1 fma.rn chains, same hs_add +
+// hs_warp_sum + hs_mul) on the survivor rows only, so every survivor's approx is BITWISE the v0.12 approx; the per-slot
+// approx_best_key (reset by select) restarts from survivors. count > hs2_cap => the list is ignored and every row is
+// scanned (bitwise the v0.12 Tier-1 state). From there on the v0.17 pipeline runs unchanged (exact T, candidates_nvfp4,
+// Tier 2 FP8, exact verify, finalize), and the exact verify is the sole producer of out_token / out_logit: the result
+// is the exact argmax whenever every row that can be it is a candidate, which the two bounds above guarantee.
+// Explicit non-.ftz PTX arithmetic + integer ops + FP64 only (the file is fast-math by the *_screen.cu rule).
+
+// Swizzled SMEM slot (uint4 = 8 BF16) of unit u (0..7) of 64-element chunk k inside one staged x row: within any
+// quarter-warp LDS.128 phase (8 consecutive chunks k0 .. k0 + 7, k0 % 8 == 0) the 16-byte bank group u ^ (k & 7) is a
+// bijection; staging stores permute within one 128-byte chunk. Row bases (b * D / 8, D % 64 == 0) keep the phase.
+__device__ __forceinline__ uint32_t hs2_x16_slot(uint32_t k, uint32_t u) {
+    return (k << 3) | (u ^ (k & 7u));
+}
+
+// Live slots: c = 1 (ctrl == nullptr) => 1, else min(active_count, batch_bucket, kmax) (block-uniform).
+__device__ __forceinline__ uint32_t hs2_live(const Qw4BatchCtrl* ctrl, uint32_t batch_bucket, uint32_t kmax) {
+    return ctrl == nullptr ? 1u : qw4_minu(ctrl->active_count, qw4_minu(batch_bucket, kmax));
+}
+
+// Two E4M3 group scales (low byte: first 32-group of the chunk) -> exact FP32 (non-.ftz cvt; E4M3 is a normal FP16).
+__device__ __forceinline__ void hs2_scales(uint32_t s2, float& s0, float& s1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    const unsigned short sb2 = static_cast<unsigned short>(s2 & 0xFFFFu);
+    asm("{\n"
+        "  .reg .b16 slo, shi;\n"
+        "  .reg .b32 hs;\n"
+        "  cvt.rn.f16x2.e4m3x2 hs, %2;\n"
+        "  mov.b32 {slo, shi}, hs;\n"
+        "  cvt.f32.f16 %0, slo;\n"
+        "  cvt.f32.f16 %1, shi;\n"
+        "}\n"
+        : "=f"(s0), "=f"(s1)
+        : "h"(sb2));
+#else
+    s0 = qw4_e4m3_to_f32(s2 & 0xFFu);
+    s1 = qw4_e4m3_to_f32((s2 >> 8) & 0xFFu);
+#endif
+}
+
+// 2-bit code e (0..15) of word w -> 2q - 3 in {-3, -1, 1, 3}, EXACT under any math flags: 0x4A800000 | (q << 1) is
+// 2^22 + q (ulp(2^22) = 0.5) and fma.rn(2^22 + q, 2, -(2^23 + 3)) = 2q - 3 (exact operands, exactly representable).
+__device__ __forceinline__ float hs2_code(uint32_t w, uint32_t e) {
+    const uint32_t q2 = ((w >> (2u * e)) << 1) & 6u;
+    return hs_fma(__uint_as_float(0x4A800000u | q2), 2.0f, -8388611.0f);
+}
+
+// Row loop of qw4_head_screen_pass0_2bit_v18 (warp per vocabulary row, grid-stride, next-row chunk prefetch).
+template <uint32_t kB>
+__device__ __forceinline__ void hs2_pass0_rows(const uint8_t* q2, const uint8_t* sb2, const float* s_row2,
+                                               const uint4* xs, float* approx,
+                                               unsigned long long (*warp_best)[kB], uint32_t B, uint32_t vocab,
+                                               uint32_t dim, uint32_t warp, uint32_t lane) {
+    const uint32_t nx4       = dim >> 3; // uint4 (8 BF16) units per staged x row (multiple of 8: D % 64 == 0)
+    const uint32_t nk        = dim >> 6; // 64-element chunks per row
+    const uint64_t q_stride  = uint64_t(dim >> 2);
+    const uint64_t sb_stride = uint64_t(dim >> 5);
+    const uint32_t row_step  = gridDim.x * 8u;
+    const uint32_t row0      = blockIdx.x * 8u + warp;
+
+    uint4    qn = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t sn = 0u;
+    if (row0 < vocab && lane < nk) {
+        qn = __ldcs(reinterpret_cast<const uint4*>(q2 + uint64_t(row0) * q_stride) + lane);
+        sn = __ldcs(reinterpret_cast<const uint16_t*>(sb2 + uint64_t(row0) * sb_stride) + lane);
+    }
+
+    for (uint32_t row = row0; row < vocab; row += row_step) {
+        const uint32_t  row_next = row + row_step;
+        const uint4*    wr       = reinterpret_cast<const uint4*>(q2 + uint64_t(row) * q_stride);
+        const uint16_t* sr       = reinterpret_cast<const uint16_t*>(sb2 + uint64_t(row) * sb_stride);
+        float           acc0[kB]; // first 32-group of every chunk
+        float           acc1[kB]; // second 32-group of every chunk
+#pragma unroll
+        for (uint32_t b = 0u; b < kB; ++b) {
+            acc0[b] = 0.0f;
+            acc1[b] = 0.0f;
+        }
+        for (uint32_t k = lane; k < nk; k += 32u) {
+            const uint4    q  = qn;
+            const uint32_t s2 = sn;
+            const uint32_t kn = k + 32u;
+            if (kn < nk) {
+                qn = __ldcs(&wr[kn]);
+                sn = __ldcs(&sr[kn]);
+            } else if (row_next < vocab) {
+                qn = __ldcs(reinterpret_cast<const uint4*>(q2 + uint64_t(row_next) * q_stride) + lane);
+                sn = __ldcs(reinterpret_cast<const uint16_t*>(sb2 + uint64_t(row_next) * sb_stride) + lane);
+            }
+            float h0, h1;
+            hs2_scales(s2, h0, h1);
+            const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+            float          sg[kB][2];
+#pragma unroll
+            for (uint32_t b = 0u; b < kB; ++b) {
+                sg[b][0] = 0.0f;
+                sg[b][1] = 0.0f;
+            }
+#pragma unroll
+            for (uint32_t wi = 0u; wi < 4u; ++wi) {
+                float cf[16];
+#pragma unroll
+                for (uint32_t e = 0u; e < 16u; ++e) {
+                    cf[e] = hs2_code(qw[wi], e);
+                }
+#pragma unroll
+                for (uint32_t b = 0u; b < kB; ++b) {
+                    if (b < B) {
+                        float xf[8];
+                        float s = 0.0f;
+                        qw4_unpack8(xs[b * nx4 + hs2_x16_slot(k, 2u * wi)], xf);
+#pragma unroll
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            s = hs_fma(cf[j], xf[j], s);
+                        }
+                        qw4_unpack8(xs[b * nx4 + hs2_x16_slot(k, 2u * wi + 1u)], xf);
+#pragma unroll
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            s = hs_fma(cf[8u + j], xf[j], s);
+                        }
+                        if ((wi & 1u) == 0u) {
+                            sg[b][wi >> 1] = s;
+                        } else {
+                            sg[b][wi >> 1] = hs_add(sg[b][wi >> 1], s);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (uint32_t b = 0u; b < kB; ++b) {
+                if (b < B) {
+                    acc0[b] = hs_fma(h0, sg[b][0], acc0[b]);
+                    acc1[b] = hs_fma(h1, sg[b][1], acc1[b]);
+                }
+            }
+        }
+        const float rscale = __ldg(&s_row2[row]);
+#pragma unroll
+        for (uint32_t b = 0u; b < kB; ++b) {
+            if (b < B) {
+                const float sum = hs_warp_sum(hs_add(acc0[b], acc1[b]));
+                if (lane == 0u) {
+                    const float              a        = hs_mul(rscale, sum);
+                    approx[uint64_t(b) * vocab + row] = a;
+                    const unsigned long long key      = qw4_hs_pack(a, row);
+                    if (key > warp_best[warp][b]) {
+                        warp_best[warp][b] = key;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// qw4_head_screen_pass0_2bit_v18<kB>. Grid min(ceil(V / 8), 288, resident blocks) x 256, dynamic SMEM kB * D * 2 bytes
+// (BF16 x staged once per block at hs2_x16_slot). ctrl == nullptr => c = 1 (one slot, work_arr = the single work
+// block). Writes approx[b, v] = approx2 for every live slot / row and atomicMax'es approx_best_key; block 0 resets the
+// survivor count consumed by the later select launch.
+template <uint32_t kB>
+__launch_bounds__(256)
+__global__ void qw4_head_screen_pass0_2bit_v18(const Qw4BatchCtrl* ctrl, const uint8_t* q2, const uint8_t* sb2,
+                                               const float* s_row2, const uint16_t* x, float* approx,
+                                               Qw4HeadScreenWork* work_arr, uint32_t* list, uint32_t batch_bucket,
+                                               uint32_t vocab, uint32_t dim) {
+    static_assert(kB >= 1u && kB <= kHs2MaxBatch, "kB must be in 1..kHs2MaxBatch");
+    extern __shared__ float hs_draft_xs[];
+    __shared__ unsigned long long warp_best[8][kB];
+    const uint32_t B = hs2_live(ctrl, batch_bucket, kB);
+    if (B == 0u) {
+        return; // block-uniform, before any barrier (select / survivor launches see B == 0 as well)
+    }
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    if (blockIdx.x == 0u && tid == 0u) {
+        list[0] = 0u; // survivor count (stream-ordered before qw4_head_screen_select_2bit_v18)
+    }
+
+    const uint32_t nx4 = dim >> 3;
+    const uint4*   x4  = reinterpret_cast<const uint4*>(x);
+    uint4*         xs  = reinterpret_cast<uint4*>(hs_draft_xs);
+    for (uint32_t b = 0u; b < B; ++b) {
+        const uint4* xr = x4 + uint64_t(b) * nx4;
+        uint4*       sr = xs + b * nx4;
+        for (uint32_t u = tid; u < nx4; u += 256u) {
+            sr[hs2_x16_slot(u >> 3, u & 7u)] = __ldg(&xr[u]);
+        }
+    }
+    if (lane == 0u) {
+#pragma unroll
+        for (uint32_t b = 0u; b < kB; ++b) {
+            warp_best[warp][b] = 0ull;
+        }
+    }
+    __syncthreads();
+
+    hs2_pass0_rows<kB>(q2, sb2, s_row2, xs, approx, warp_best, B, vocab, dim, warp, lane);
+
+    __syncthreads();
+    if (tid < B) {
+        unsigned long long best = warp_best[0][tid];
+#pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) {
+            const unsigned long long k = warp_best[w][tid];
+            if (k > best) {
+                best = k;
+            }
+        }
+        if (best != 0ull) {
+            atomicMax(&work_arr[tid].approx_best_key, best);
+        }
+    }
+}
+
+// qw4_head_screen_select_2bit_v18. Grid ceil(V / 256) x 256 (runs after qw4_head_exact_best{,_batch} set T2 /
+// approx_row). Union survivor test over live slots, warp-aggregated append (ids beyond `cap` are dropped but still
+// counted => the survivor pass falls back to the full scan), -FLT_MAX for pruned rows, approx_best_key reset.
+__launch_bounds__(256)
+__global__ void qw4_head_screen_select_2bit_v18(const Qw4BatchCtrl* ctrl, float* approx, const float4* coeff2,
+                                                const float* s_row2, Qw4HeadScreenWork* work_arr, uint32_t* list,
+                                                uint32_t cap, uint32_t batch_bucket, uint32_t vocab, uint32_t dim) {
+    const uint32_t B = hs2_live(ctrl, batch_bucket, kHs2MaxBatch);
+    if (B == 0u) {
+        return; // block-uniform
+    }
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    if (blockIdx.x == 0u && tid < B) {
+        // Nothing in this launch reads approx_best_key (T2 / approx_row were consumed by qw4_head_exact_best); the
+        // survivor pass re-maximises it over the survivors only.
+        work_arr[tid].approx_best_key = 0ull;
+    }
+    const uint32_t v    = blockIdx.x * 256u + tid;
+    bool           keep = false;
+    if (v < vocab) {
+        const float4 c  = __ldg(&coeff2[v]);
+        const double uf = hs_f2d(__ldg(&s_row2[v])) * (480.0 * double(dim) + 128.0) * 0x1p-150 * 1.01;
+        // Overflow guard: coeff2 >= 2.004 g ||W_c|| => S = sum_c ||W_c|| ||x_c|| < err / (2 g). err < 2 g 2^126 =>
+        // every partial sum of the exact FP32 dot (and of approx2) stays < 2^127: exact_fp32(v) is finite and the bound
+        // holds. Otherwise (a row whose exact dot could overflow mid-sum) the row is kept unconditionally.
+        const double ovf = 2.0 * (1.01 * (double(dim < 32u ? 32u : dim) + 6.0) * 0x1p-24) * 0x1p126;
+        for (uint32_t b = 0u; b < B; ++b) {
+            const Qw4HeadScreenWork* w = &work_arr[b];
+            if (w->force_fallback != 0u) {
+                continue; // slot already on the full exact fallback (forced, or non-finite T2): needs no rows
+            }
+            const float a  = approx[uint64_t(b) * vocab + v];
+            const float x0 = w->x_l2_chunk[0];
+            const float x1 = w->x_l2_chunk[1];
+            const float x2 = w->x_l2_chunk[2];
+            const float x3 = w->x_l2_chunk[3];
+            bool k = hs_nonfinite(a) || hs_nonfinite(c.x) || hs_nonfinite(c.y) || hs_nonfinite(c.z) ||
+                     hs_nonfinite(c.w) || hs_nonfinite(x0) || hs_nonfinite(x1) || hs_nonfinite(x2) ||
+                     hs_nonfinite(x3) || !(uf <= 1.0e300) || v == w->approx_row;
+            if (!k) {
+                const double err = hs_f2d(c.x) * hs_f2d(x0) + hs_f2d(c.y) * hs_f2d(x1) +
+                                   hs_f2d(c.z) * hs_f2d(x2) + hs_f2d(c.w) * hs_f2d(x3);
+                double ub = hs_f2d(a) + err + uf;
+                ub        = ub + (fabs(ub) * 1.0e-6 + 1.0e-30);
+                k         = !(ub < hs_f2d(w->threshold)) || !(err < ovf); // NaN threshold => survivor
+            }
+            keep = keep || k;
+        }
+    }
+    const uint32_t m = __ballot_sync(kQw4FullMask, keep);
+    if (m != 0u) { // warp-uniform
+        uint32_t base = 0u;
+        if (lane == 0u) {
+            base = atomicAdd(&list[0], static_cast<uint32_t>(__popc(m)));
+        }
+        base = __shfl_sync(kQw4FullMask, base, 0);
+        if (keep) {
+            const uint32_t idx = base + static_cast<uint32_t>(__popc(m & ((1u << lane) - 1u)));
+            if (idx < cap) {
+                list[kHs2ListHeader + idx] = v;
+            }
+        }
+    }
+    if (v < vocab && !keep) {
+        for (uint32_t b = 0u; b < B; ++b) {
+            approx[uint64_t(b) * vocab + v] = __uint_as_float(0xFF7FFFFFu); // -FLT_MAX: rejected by candidates_nvfp4
+        }
+    }
+}
+
+// qw4_head_screen_pass1_nvfp4_surv_v18<kB>. Grid min(ceil(V / 8), 288, resident blocks) x 256, dynamic SMEM
+// kB * D * 2 bytes. Rows: list[kHs2ListHeader + i] for i < count (count <= cap), else every row (full scan). Blocks
+// whose first slot is beyond the row count exit before staging (block-uniform), so a short list costs a few blocks.
+template <uint32_t kB>
+__launch_bounds__(256)
+__global__ void qw4_head_screen_pass1_nvfp4_surv_v18(const Qw4BatchCtrl* ctrl, const uint8_t* wq, const uint8_t* sb,
+                                                     const float* s_row, const uint16_t* x, float* approx,
+                                                     Qw4HeadScreenWork* work_arr, const uint32_t* list, uint32_t cap,
+                                                     uint32_t batch_bucket, uint32_t vocab, uint32_t dim) {
+    static_assert(kB >= 1u && kB <= kHs2MaxBatch, "kB must be in 1..kHs2MaxBatch");
+    extern __shared__ float hs_draft_xs[];
+    __shared__ unsigned long long warp_best[8][kB];
+    const uint32_t B = hs2_live(ctrl, batch_bucket, kB);
+    if (B == 0u) {
+        return; // block-uniform
+    }
+    const uint32_t n     = list[0];
+    const bool     full  = n > cap;
+    const uint32_t limit = full ? vocab : n;
+    if (blockIdx.x * 8u >= limit) {
+        return; // block-uniform: no row for any warp of this block
+    }
+    const uint32_t  tid      = threadIdx.x;
+    const uint32_t  warp     = tid >> 5;
+    const uint32_t  lane     = tid & 31u;
+    const uint32_t* ids      = list + kHs2ListHeader;
+
+    const uint32_t nx4 = dim >> 3;
+    const uint4*   x4  = reinterpret_cast<const uint4*>(x);
+    uint4*         xs  = reinterpret_cast<uint4*>(hs_draft_xs);
+    for (uint32_t b = 0u; b < B; ++b) {
+        const uint4* xr = x4 + uint64_t(b) * nx4;
+        uint4*       sr = xs + b * nx4;
+        for (uint32_t u = tid; u < nx4; u += 256u) {
+            sr[hs_x16_slot(u >> 2, u & 3u)] = __ldg(&xr[u]); // the v0.12 batch staging layout
+        }
+    }
+    if (lane == 0u) {
+#pragma unroll
+        for (uint32_t b = 0u; b < kB; ++b) {
+            warp_best[warp][b] = 0ull;
+        }
+    }
+    __syncthreads();
+
+    // ---- hs_nvfp4_batch_v12_rows<kB, true> arithmetic over the mapped rows ----
+    const uint32_t nchunk    = dim >> 5;
+    const uint64_t q_stride  = uint64_t(dim >> 1);
+    const uint64_t sb_stride = uint64_t(dim >> 4);
+    const uint32_t idx_step  = gridDim.x * 8u;
+    const uint32_t idx0      = blockIdx.x * 8u + warp;
+
+    uint32_t row = 0u;
+    uint4    qn  = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t sn  = 0u;
+    if (idx0 < limit) {
+        row = full ? idx0 : __ldg(&ids[idx0]);
+        if (lane < nchunk) {
+            qn = __ldcs(reinterpret_cast<const uint4*>(wq + uint64_t(row) * q_stride) + lane);
+            sn = __ldcs(reinterpret_cast<const uint16_t*>(sb + uint64_t(row) * sb_stride) + lane);
+        }
+    }
+
+    for (uint32_t idx = idx0; idx < limit; idx += idx_step) {
+        const uint32_t  idx_next = idx + idx_step;
+        const bool      has_next = idx_next < limit;
+        const uint32_t  row_next = has_next ? (full ? idx_next : __ldg(&ids[idx_next])) : 0u;
+        const uint4*    wr       = reinterpret_cast<const uint4*>(wq + uint64_t(row) * q_stride);
+        const uint16_t* sr       = reinterpret_cast<const uint16_t*>(sb + uint64_t(row) * sb_stride);
+        float           acc0[kB];
+        float           acc1[kB];
+#pragma unroll
+        for (uint32_t b = 0u; b < kB; ++b) {
+            acc0[b] = 0.0f;
+            acc1[b] = 0.0f;
+        }
+        for (uint32_t c = lane; c < nchunk; c += 32u) {
+            const uint4    q  = qn;
+            const uint32_t s2 = sn;
+            const uint32_t cn = c + 32u;
+            if (cn < nchunk) {
+                qn = __ldcs(&wr[cn]);
+                sn = __ldcs(&sr[cn]);
+            } else if (has_next) {
+                qn = __ldcs(reinterpret_cast<const uint4*>(wq + uint64_t(row_next) * q_stride) + lane);
+                sn = __ldcs(reinterpret_cast<const uint16_t*>(sb + uint64_t(row_next) * sb_stride) + lane);
+            }
+            uint32_t h_sb0, h_sb1;
+            hs_nvfp4_dequant_scales(s2, h_sb0, h_sb1);
+            const uint32_t qp[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+            for (uint32_t qtr = 0u; qtr < 4u; ++qtr) {
+                float wf[8];
+                hs_nvfp4_dequant8_q(qp[qtr], (qtr < 2u) ? h_sb0 : h_sb1, wf);
+#pragma unroll
+                for (uint32_t b = 0u; b < kB; ++b) {
+                    if (b < B) {
+                        float xf[8];
+                        qw4_unpack8(xs[b * nx4 + hs_x16_slot(c, qtr)], xf);
+                        float a = (qtr < 2u) ? acc0[b] : acc1[b]; // compile-time indices (fully unrolled)
+#pragma unroll
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            a = hs_fma(wf[j], xf[j], a);
+                        }
+                        if (qtr < 2u) {
+                            acc0[b] = a;
+                        } else {
+                            acc1[b] = a;
+                        }
+                    }
+                }
+            }
+        }
+        const float rscale = __ldg(&s_row[row]);
+#pragma unroll
+        for (uint32_t b = 0u; b < kB; ++b) {
+            if (b < B) {
+                const float sum = hs_warp_sum(hs_add(acc0[b], acc1[b]));
+                if (lane == 0u) {
+                    const float              a        = hs_mul(rscale, sum);
+                    approx[uint64_t(b) * vocab + row] = a;
+                    const unsigned long long key      = qw4_hs_pack(a, row);
+                    if (key > warp_best[warp][b]) {
+                        warp_best[warp][b] = key;
+                    }
+                }
+            }
+        }
+        row = row_next;
+    }
+
+    __syncthreads();
+    if (tid < B) {
+        unsigned long long best = warp_best[0][tid];
+#pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) {
+            const unsigned long long k = warp_best[w][tid];
+            if (k > best) {
+                best = k;
+            }
+        }
+        if (best != 0ull) {
+            atomicMax(&work_arr[tid].approx_best_key, best);
+        }
+    }
+}
+
+// qw4_head_screen_quant_2bit_v18. Grid V x 256: one block per lm_head row (startup only), one 32-group per thread
+// iteration. 8 candidate group scales alpha * bmax / 3 (alpha = 1 - k / 16), the minimal FP64 L2 error wins; codes are
+// the nearest of {-3, -1, 1, 3} * h. coeff2 as documented above (FP64, rounded up).
+__global__ void qw4_head_screen_quant_2bit_v18(const uint16_t* w, uint8_t* q2, uint8_t* sb2, float* s_row2,
+                                               float4* coeff_out, uint32_t dim) {
+    __shared__ float  red_f[8];
+    __shared__ double red_d[8];
+    const uint32_t    row = blockIdx.x;
+    const uint32_t    tid = threadIdx.x;
+    const uint16_t*   wr  = w + uint64_t(row) * dim;
+
+    float amax = 0.0f;
+    for (uint32_t d = tid; d < dim; d += 256u) {
+        amax = hs_fmax_nonneg(amax, hs_abs(qw4_bf2f(wr[d])));
+    }
+    amax = hs_block_max(amax, red_f);
+    // amax / (3 * 448): every group scale h / s2 <= bmax / (3 s2) <= 448 fits E4M3 (satfinite guards the rounding
+    // edge); tiny / zero rows get a harmless positive scale (h rounds to 0 => W2 = 0, E = W: still a valid bound).
+    const float  srow  = hs_fmax_nonneg(hs_d2f_rn(hs_f2d(amax) / 1344.0), 1.0e-30f);
+    const double dsrow = hs_f2d(srow);
+
+    const uint32_t ngrp  = dim >> 5;
+    const uint32_t nblk  = dim >> 4;
+    double         se[4] = {0.0, 0.0, 0.0, 0.0};
+    double         sw[4] = {0.0, 0.0, 0.0, 0.0};
+
+    for (uint32_t g = tid; g < ngrp; g += 256u) {
+        const uint16_t* wg = wr + uint64_t(g) * 32u;
+        float           wv[32];
+        float           bmax = 0.0f;
+#pragma unroll
+        for (uint32_t e = 0u; e < 32u; ++e) {
+            wv[e] = qw4_bf2f(wg[e]);
+            bmax  = hs_fmax_nonneg(bmax, hs_abs(wv[e]));
+        }
+        const double dbmax     = hs_f2d(bmax);
+        double       best_err  = 0.0;
+        uint32_t     best_code = 0u;
+        uint32_t     best_lo   = 0xAAAAAAAAu; // q = 2 (c = +1) everywhere: W2 = 0 when h == 0
+        uint32_t     best_hi   = 0xAAAAAAAAu;
+        for (uint32_t kc = 0u; kc < 8u; ++kc) {
+            const double             alpha = 1.0 - double(kc) * 0.0625;
+            const __nv_fp8_storage_t code =
+                __nv_cvt_float_to_fp8(hs_d2f_rn(alpha * dbmax / (3.0 * dsrow)), __NV_SATFINITE, __NV_E4M3);
+            const double h   = hs_f2d(qw4_e4m3_to_f32(static_cast<uint32_t>(code))) * dsrow; // exact (<= 28 bits)
+            uint32_t     lo  = 0xAAAAAAAAu;
+            uint32_t     hi  = 0xAAAAAAAAu;
+            double       err = 0.0;
+            if (h > 0.0) {
+                const double inv = 1.0 / h;
+                lo = 0u;
+                hi = 0u;
+#pragma unroll
+                for (uint32_t e = 0u; e < 32u; ++e) {
+                    const double   t  = hs_f2d(wv[e]) * inv;
+                    const uint32_t q  = t < -2.0 ? 0u : (t < 0.0 ? 1u : (t < 2.0 ? 2u : 3u));
+                    const double   de = hs_f2d(wv[e]) - double(int32_t(2u * q) - 3) * h;
+                    err += de * de;
+                    if (e < 16u) {
+                        lo |= q << (2u * e);
+                    } else {
+                        hi |= q << (2u * (e - 16u));
+                    }
+                }
+            } else {
+#pragma unroll
+                for (uint32_t e = 0u; e < 32u; ++e) {
+                    err += hs_f2d(wv[e]) * hs_f2d(wv[e]);
+                }
+            }
+            if (kc == 0u || err < best_err) {
+                best_err  = err;
+                best_code = static_cast<uint32_t>(code);
+                best_lo   = lo;
+                best_hi   = hi;
+            }
+        }
+        reinterpret_cast<uint2*>(q2 + uint64_t(row) * (dim >> 2))[g] = make_uint2(best_lo, best_hi);
+        sb2[uint64_t(row) * ngrp + g]                                = static_cast<uint8_t>(best_code);
+
+        // Exact FP64 residual of the stored codes (c * e4m3 * s2 is exact; one FP64 rounding in the difference).
+        const double h = hs_f2d(qw4_e4m3_to_f32(best_code)) * dsrow;
+#pragma unroll
+        for (uint32_t e = 0u; e < 32u; ++e) {
+            const uint32_t q     = ((e < 16u ? best_lo : best_hi) >> (2u * (e & 15u))) & 3u;
+            const double   wd    = hs_f2d(wv[e]);
+            const double   de    = wd - double(int32_t(2u * q) - 3) * h;
+            const uint32_t chunk = hs_blk_chunk((g * 32u + e) >> 4, nblk);
+            se[chunk] += de * de;
+            sw[chunk] += wd * wd;
+        }
+    }
+
+#pragma unroll
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        se[c] = hs_block_sum(se[c], red_d);
+        sw[c] = hs_block_sum(sw[c], red_d);
+    }
+
+    if (tid == 0u) {
+        const double eff_d = static_cast<double>(dim < 32u ? 32u : dim);
+        const double gam   = 1.01 * (eff_d + 6.0) * (1.0 / 16777216.0);
+        float        c_out[4];
+#pragma unroll
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            const double e2  = sqrt(se[c]);
+            const double w2  = sqrt(sw[c]);
+            const double val = 1.002 * (e2 * (1.0 + gam) + 2.0 * gam * w2);
+            c_out[c]         = hs_nextafter_up(hs_d2f_ru(val));
+        }
+        s_row2[row]    = srow;
+        coeff_out[row] = make_float4(c_out[0], c_out[1], c_out[2], c_out[3]);
+    }
+}
+
 // qw4_head_screen_draft_nvfp4_pass. Grid min(ceil(n_rows / 8), kDraftNvfp4MaxBlocks) x 256, dynamic SMEM
 // D floats (swizzled float4 layout: conflict-free LDS.128 across a warp). Warp per row (grid-stride); lane handles
 // one 32-element chunk (one uint4 of codes + 2 block-scale bytes, streamed via __ldcs, quarter-decoded by
@@ -1958,6 +2541,8 @@ constexpr int      kHsMaxCachedDevs = 16;
 constexpr uint32_t kHsVarC1         = 1u;   // occupancy-cache variant: qw4_head_screen_pass1_nvfp4_v12
 constexpr uint32_t kHsVarBatchBase  = 100u; // + kBucket: qw4_head_screen_pass1_nvfp4_batch_v12<kBucket>
 constexpr uint32_t kHsVarB16V17     = 200u; // qw4_head_screen_pass1_nvfp4_b16_v17 (512 threads)
+constexpr uint32_t kHsVar2BitBase   = 300u; // + kB: qw4_head_screen_pass0_2bit_v18<kB>
+constexpr uint32_t kHsVarSurvBase   = 310u; // + kB: qw4_head_screen_pass1_nvfp4_surv_v18<kB>
 
 std::atomic<uint32_t> g_hs_xs_cap_plus_one[kHsMaxCachedDevs]{}; // 0 = not armed, else accepted cap + 1
 
@@ -2159,12 +2744,127 @@ HsBatchPlan hs_plan_nvfp4_b16_v17(cudaStream_t cs, uint32_t batch_bucket, uint32
     return p;
 }
 
+// ---- v0.18 2-bit coarse pre-screen ----------------------------------------------------------------------------------
+// Dynamic SMEM of both v0.18 passes: kB staged BF16 x rows (always within the default 48 KiB budget: hs2_usable).
+template <uint32_t kB> constexpr uint64_t hs2_smem_bytes(uint32_t D) noexcept { return uint64_t(kB) * D * 2u; }
+template <uint32_t kB> constexpr uint64_t hs2_static_bytes() noexcept {
+    return uint64_t(8u) * kB * sizeof(unsigned long long);
+}
+
+// Persistent grids: min(ceil(V / 8), 288), clamped to the co-resident budget (cache lookups once prewarmed).
+template <uint32_t kB> uint32_t hs2_pass0_grid(cudaStream_t cs, uint32_t V, uint32_t D) noexcept {
+    const uint32_t legacy = std::min<uint32_t>((V + 7u) / 8u, 288u);
+    return hs_fit_grid(legacy, hs_resident_blocks(detail::qw4_head_screen_pass0_2bit_v18<kB>, kHsVar2BitBase + kB,
+                                                  static_cast<uint32_t>(hs2_smem_bytes<kB>(D)), cs));
+}
+template <uint32_t kB> uint32_t hs2_surv_grid(cudaStream_t cs, uint32_t V, uint32_t D) noexcept {
+    const uint32_t legacy = std::min<uint32_t>((V + 7u) / 8u, 288u);
+    return hs_fit_grid(legacy, hs_resident_blocks(detail::qw4_head_screen_pass1_nvfp4_surv_v18<kB>,
+                                                  kHsVarSurvBase + kB, static_cast<uint32_t>(hs2_smem_bytes<kB>(D)),
+                                                  cs));
+}
+
+void hs_v18_prewarm(cudaStream_t cs, uint32_t V, uint32_t D) noexcept {
+    if ((D % 64u) != 0u || D == 0u || V < kHs2MinVocab) {
+        return; // never built for this shape (see head_screen_build)
+    }
+    (void)hs2_pass0_grid<1u>(cs, V, D);
+    (void)hs2_surv_grid<1u>(cs, V, D);
+    if (hs2_smem_bytes<2u>(D) + hs2_static_bytes<2u>() <= kHsDefaultSmem) {
+        (void)hs2_pass0_grid<2u>(cs, V, D);
+        (void)hs2_surv_grid<2u>(cs, V, D);
+    }
+    if (hs2_smem_bytes<4u>(D) + hs2_static_bytes<4u>() <= kHsDefaultSmem) {
+        (void)hs2_pass0_grid<4u>(cs, V, D);
+        (void)hs2_surv_grid<4u>(cs, V, D);
+    }
+}
+
+// Record-time gate (env re-read on EVERY launcher call): 2-bit screen built for this (V, D), the v0.12 fast Tier-1
+// arithmetic active (the survivor pass reproduces it bitwise; STATOR_NO_V12_HEADSCREEN_FAST=1 keeps the pure v0.8 path),
+// and kB staged x rows fit the default dynamic SMEM budget (no opt-in needed: capture-safe).
+template <uint32_t kB> bool hs2_usable(const HeadScreenState& st, uint32_t V, uint32_t D) noexcept {
+    return head_2bit_screen_enabled() && hs_v12_fast_enabled() && st.hs2_valid() &&
+           st.hs2_vocab == V && st.hs2_dim == D && hs2_smem_bytes<kB>(D) + hs2_static_bytes<kB>() <= kHsDefaultSmem;
+}
+
+// Enqueue the v0.18 front end of Tier 1 (replaces the NVFP4 pass1 launch): pass0 (2-bit) -> exact T2 -> select ->
+// NVFP4 survivor pass. d_ctrl == nullptr => c = 1 (work_arr = the single work block, batch_bucket = 1).
+template <uint32_t kB>
+Status hs2_launch(CudaStream& s, const HeadScreenState& st, const Qw4BatchCtrl* d_ctrl, const uint16_t* w,
+                  const uint16_t* xp, float* approx, Qw4HeadScreenWork* work_arr, const CudaBuffer& list_buf,
+                  uint32_t batch_bucket, uint32_t V, uint32_t D) {
+    const cudaStream_t cs   = hs_raw(s);
+    const size_t       smem = static_cast<size_t>(hs2_smem_bytes<kB>(D));
+    uint32_t* const    list = list_buf.view().dev_ptr<uint32_t>();
+
+    detail::qw4_head_screen_pass0_2bit_v18<kB><<<dim3(hs2_pass0_grid<kB>(cs, V, D)), dim3(256), smem, cs>>>(
+        d_ctrl, st.hs2_q.view().dev_ptr<const uint8_t>(), st.hs2_sb.view().dev_ptr<const uint8_t>(),
+        st.hs2_s_row.view().dev_ptr<const float>(), xp, approx, work_arr, list, batch_bucket, V, D);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_pass0_2bit_v18");
+
+    Status r = d_ctrl == nullptr
+                   ? detail::head_exact_best_launch(s.raw_stream(), w, xp, work_arr, D, 0u)
+                   : detail::head_exact_best_batch_launch(s.raw_stream(), d_ctrl, w, xp, work_arr, batch_bucket, D, 0u);
+    if (!r.ok()) return r;
+
+    detail::qw4_head_screen_select_2bit_v18<<<dim3((V + 255u) / 256u), dim3(256), 0, cs>>>(
+        d_ctrl, approx, st.hs2_coeff4.view().dev_ptr<const float4>(), st.hs2_s_row.view().dev_ptr<const float>(),
+        work_arr, list, st.hs2_cap, batch_bucket, V, D);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_select_2bit_v18");
+
+    detail::qw4_head_screen_pass1_nvfp4_surv_v18<kB><<<dim3(hs2_surv_grid<kB>(cs, V, D)), dim3(256), smem, cs>>>(
+        d_ctrl, st.draft_w_q.view().dev_ptr<const uint8_t>(), st.draft_sb.view().dev_ptr<const uint8_t>(),
+        st.draft_s_row.view().dev_ptr<const float>(), xp, approx, work_arr, list, st.hs2_cap, batch_bucket, V, D);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_pass1_nvfp4_surv_v18");
+    return Status::Ok();
+}
+
+// Startup build of the 2-bit screen into `st` (already holding vocab / dim). Eligibility (V, D, footprint) is checked
+// by the caller. Allocation failure => hs2 members stay empty (hs2_valid() false, the v0.17 path runs) and Ok is
+// returned; a kernel launch failure is reported. Does NOT synchronise (head_screen_build does).
+Status hs2_build(CudaDevice& dev, CudaStream& s, const BufferView& lm_head, uint32_t V, uint32_t D,
+                 HeadScreenState* st) {
+    const uint32_t cap = head_screen_2bit_cap(V);
+    CudaBuffer     q2, sb2, srow, coeff, list, list_b;
+    const uint64_t list_bytes = (uint64_t(kHs2ListHeader) + cap) * 4u;
+    if (!dev.alloc_device(uint64_t(V) * (D / 4u), 256, &q2).ok() ||
+        !dev.alloc_device(uint64_t(V) * (D / 32u), 256, &sb2).ok() ||
+        !dev.alloc_device(uint64_t(V) * 4u, 256, &srow).ok() || !dev.alloc_device(uint64_t(V) * 16u, 256, &coeff).ok() ||
+        !dev.alloc_device(list_bytes, 256, &list).ok() || !dev.alloc_device(list_bytes, 256, &list_b).ok()) {
+        (void)cudaGetLastError();
+        return Status::Ok(); // optional accelerator: keep the v0.17 path
+    }
+    Status r = s.memset_async(list.view(), 0, list_bytes);
+    if (r.ok()) r = s.memset_async(list_b.view(), 0, list_bytes);
+    if (!r.ok()) return r;
+    detail::qw4_head_screen_quant_2bit_v18<<<dim3(V), dim3(256), 0, hs_raw(s)>>>(
+        lm_head.dev_ptr<const uint16_t>(), q2.view().dev_ptr<uint8_t>(), sb2.view().dev_ptr<uint8_t>(),
+        srow.view().dev_ptr<float>(), coeff.view().dev_ptr<float4>(), D);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_quant_2bit_v18");
+    st->hs2_q          = std::move(q2);
+    st->hs2_sb         = std::move(sb2);
+    st->hs2_s_row      = std::move(srow);
+    st->hs2_coeff4     = std::move(coeff);
+    st->hs2_list       = std::move(list);
+    st->hs2_list_batch = std::move(list_b);
+    st->hs2_cap        = cap;
+    st->hs2_vocab      = V;
+    st->hs2_dim        = D;
+    return Status::Ok();
+}
+
 // Startup prewarm on an UNCAPTURED stream: arms the opt-in cap and fills the occupancy cache for the c = 1 pass and
 // every batch_bucket 1..16 at this (V, D) (v0.17: + the 512-thread bucket-16 kernel for 9..16), so later CUDA-graph
 // captures only perform cache lookups. Pure performance: any failure here just leaves the lazy / legacy paths in place.
 void hs_v12_prewarm(cudaStream_t cs, uint32_t V, uint32_t D) noexcept {
     (void)hs_xs_dyn_cap(cs);
     (void)hs_c1_v12_grid(cs, V, D);
+    hs_v18_prewarm(cs, V, D); // v0.18 2-bit pass0 / survivor pass grids (c = 1, buckets 2 / 4)
     for (uint32_t bb = 1u; bb <= kMaxHeadScreenBatch; ++bb) {
         if (bb <= 2u) {
             (void)hs_plan_nvfp4_batch_v12<2u>(cs, bb, V, D);
@@ -2232,6 +2932,11 @@ Status head_screen_build(CudaDevice& dev, CudaStream& s, const BufferView& lm_he
         st.row_coeff.view().dev_ptr<float>(), dim);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_quant");
+    // v0.18: 2-bit coarse pre-screen (built regardless of STATOR_NO_V18_HEAD_2BIT so the rollback stays a live toggle).
+    if (vocab >= kHs2MinVocab && (dim % 64u) == 0u && head_screen_2bit_bytes(vocab, dim) <= kHs2MaxBytes) {
+        r = hs2_build(dev, s, lm_head, vocab, dim, &st);
+        if (!r.ok()) return r;
+    }
     r = s.synchronize();
     if (!r.ok()) return r;
     *out = std::move(st);
@@ -2272,7 +2977,11 @@ Status qw4_head_screen_candidates(CudaStream& s, const HeadScreenState& st, cons
         float* const approx = st.approx.view().dev_ptr<float>();
 
         // Tier 1: NVFP4 pass + exact threshold + 4-chunk exact candidate collection.
-        if (hs_v12_fast_enabled()) {
+        if (hs2_usable<1u>(st, V, D)) {
+            // v0.18: 2-bit pass0 -> exact T2 -> select -> NVFP4 pass on the survivors (full scan on overflow).
+            Status r2 = hs2_launch<1u>(s, st, nullptr, w, xp, approx, work, st.hs2_list, 1u, V, D);
+            if (!r2.ok()) return r2;
+        } else if (hs_v12_fast_enabled()) {
             // v0.12: 2-accumulator ILP, grid clamped to the co-resident block budget.
             detail::qw4_head_screen_pass1_nvfp4_v12<<<dim3(hs_c1_v12_grid(cs, V, D)), dim3(256), smem, cs>>>(
                 st.draft_w_q.view().dev_ptr<const uint8_t>(), st.draft_sb.view().dev_ptr<const uint8_t>(),
@@ -2381,7 +3090,15 @@ Status qw4_head_screen_batch(CudaStream& s, const HeadScreenState& st, const Qw4
         const uint8_t* nwq = st.draft_w_q.view().dev_ptr<const uint8_t>();
         const uint8_t* nsb = st.draft_sb.view().dev_ptr<const uint8_t>();
         const float*   nsr = st.draft_s_row.view().dev_ptr<const float>();
-        if (hs_v12_fast_enabled()) {
+        if (batch_bucket <= 2u && hs2_usable<2u>(st, V, D)) {
+            // v0.18: 2-bit pass0 -> exact T2 per slot -> union select -> NVFP4 pass on the survivors (R = 2 verify).
+            Status r2 = hs2_launch<2u>(s, st, d_ctrl, w, xp, approx, work_arr, st.hs2_list_batch, batch_bucket, V, D);
+            if (!r2.ok()) return r2;
+        } else if (batch_bucket > 2u && batch_bucket <= kHs2MaxBatch && hs2_usable<4u>(st, V, D)) {
+            // v0.18: same pipeline for buckets 3..4 (R = 3..4 verify).
+            Status r2 = hs2_launch<4u>(s, st, d_ctrl, w, xp, approx, work_arr, st.hs2_list_batch, batch_bucket, V, D);
+            if (!r2.ok()) return r2;
+        } else if (hs_v12_fast_enabled()) {
             // v0.12: BF16 x staging for EVERY bucket (default SMEM, 64 KiB opt-in, or __ldg; see hs_plan_nvfp4_batch_v12),
             // 2-accumulator ILP, grid clamped to the co-resident block budget.
             if (batch_bucket <= 2u) {
@@ -2616,6 +3333,40 @@ Status head_screen_v17_b16_attrs_for_test(uint32_t* local_bytes, uint32_t* num_r
     }
     if (max_threads != nullptr) {
         *max_threads = fa.maxThreadsPerBlock > 0 ? static_cast<uint32_t>(fa.maxThreadsPerBlock) : 0u;
+    }
+    return Status::Ok();
+}
+
+// Test-only (v0.18 `LOCAL: 0` runtime evidence, declared by the property test that uses it): the maximum
+// localSizeBytes / numRegs over every v0.18 kernel instantiation (pass0 <1|2|4>, select, survivor <1|2|4>, quant).
+Status head_screen_v18_2bit_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs) {
+    uint64_t lmax = 0u;
+    uint32_t rmax = 0u;
+    auto     one  = [&](auto* fn, const char* name) -> Status {
+        cudaFuncAttributes fa{};
+        const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
+        if (e != cudaSuccess) {
+            (void)cudaGetLastError();
+            return hs_cuda_fail(e, name);
+        }
+        lmax = std::max<uint64_t>(lmax, static_cast<uint64_t>(fa.localSizeBytes));
+        rmax = std::max<uint32_t>(rmax, fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u);
+        return Status::Ok();
+    };
+    Status r = one(detail::qw4_head_screen_pass0_2bit_v18<1u>, "pass0_2bit_v18<1>");
+    if (r.ok()) r = one(detail::qw4_head_screen_pass0_2bit_v18<2u>, "pass0_2bit_v18<2>");
+    if (r.ok()) r = one(detail::qw4_head_screen_pass0_2bit_v18<4u>, "pass0_2bit_v18<4>");
+    if (r.ok()) r = one(detail::qw4_head_screen_select_2bit_v18, "select_2bit_v18");
+    if (r.ok()) r = one(detail::qw4_head_screen_pass1_nvfp4_surv_v18<1u>, "surv_v18<1>");
+    if (r.ok()) r = one(detail::qw4_head_screen_pass1_nvfp4_surv_v18<2u>, "surv_v18<2>");
+    if (r.ok()) r = one(detail::qw4_head_screen_pass1_nvfp4_surv_v18<4u>, "surv_v18<4>");
+    if (r.ok()) r = one(detail::qw4_head_screen_quant_2bit_v18, "quant_2bit_v18");
+    if (!r.ok()) return r;
+    if (max_local_bytes != nullptr) {
+        *max_local_bytes = lmax > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(lmax);
+    }
+    if (max_regs != nullptr) {
+        *max_regs = rmax;
     }
     return Status::Ok();
 }

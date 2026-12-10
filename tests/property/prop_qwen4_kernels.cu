@@ -31,6 +31,7 @@
 
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
 #include "models/qwen4/kernels/qw4_common.cuh"
+#include "models/qwen4/kernels/qw4_graph_ctrl.cuh"
 #include "models/qwen4/kernels/qw4_prefill_dispatch.hpp"
 
 #include "stator/cuda_ctx.hpp"
@@ -64,6 +65,12 @@ using stator::Status;
 using namespace stator::qwen4;
 
 namespace q4d = stator::qwen4::detail;
+
+// Test-only hook defined in src/models/qwen4/kernels/qw4_decode_graph.cu (v0.18 kernels' cudaFuncGetAttributes).
+namespace stator::qwen4::detail {
+cudaError_t qw4_v18_func_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t cap, uint32_t* n);
+void        qw4_v18_launch_counts_for_test(uint64_t* score_multi, uint64_t* attn_v2);
+} // namespace stator::qwen4::detail
 
 namespace {
 
@@ -3668,6 +3675,395 @@ void prop_p17_gdn() {
     p17_bf16wa();
 }
 
+// =================================================================================================================
+// P18_qsa: v0.18 qw4_qsa_score_multi_ctrl + qw4_attn_decode_ctrl_v2 (graph `_ctrl` launchers) -- 0-bit parity vs the
+// rollback kernels, G0 rows-exact R = 1..8, exact host oracle for the scores, guards, localSizeBytes == 0.
+// =================================================================================================================
+constexpr const char* kP18ScoreEnv = "STATOR_NO_V18_QSA_SCORE_MULTI";
+constexpr const char* kP18AttnEnv  = "STATOR_NO_V18_QSA_ATTN_V2";
+constexpr uint32_t    kP18Guard    = 256u; // canary bytes after every output region
+
+Buf p18_ctrl_buf(uint32_t pos0, uint32_t rows, uint32_t sparse) {
+    Qw4StepCtrl c = qw4_make_step_ctrl(pos0, rows);
+    c.sparse      = sparse;
+    c.accepted    = rows;
+    Buf b         = make_buf(sizeof(Qw4StepCtrl));
+    std::memcpy(b.h(), &c, sizeof(c));
+    return b;
+}
+
+const Qw4StepCtrl* p18_dev_ctrl(const Buf& b) {
+    return reinterpret_cast<const Qw4StepCtrl*>(static_cast<uintptr_t>(b.cb.dev_addr));
+}
+
+// Host launch counters of the v0.18 kernels: {score_multi, attn_v2}.
+std::array<uint64_t, 2> p18_counts() {
+    std::array<uint64_t, 2> c{};
+    q4d::qw4_v18_launch_counts_for_test(&c[0], &c[1]);
+    return c;
+}
+
+// ---- score -------------------------------------------------------------------------------------------------------
+struct P18ScoreCase {
+    uint32_t pos0;
+    uint32_t nh;
+    uint32_t extra;  // score_stride = (pos0 + 8) / 4 + extra
+    uint32_t qpad;   // q row-stride padding (elements)
+    uint32_t poff;   // pool byte offset (16: aligned, 2: misaligned => rollback gate)
+};
+
+// Exact host oracle of qw4_qsa_score_ctrl (same fmaf chain, ascending heads, __fadd_rn, IEEE division).
+float p18_score_ref(const uint16_t* q, uint32_t qrs, uint32_t nh, const uint16_t* pool, uint32_t r, uint32_t g,
+                    uint32_t pos0) {
+    const uint32_t cg = (pos0 + r + 1u) / QW4_QSA_RATIO;
+    if (g >= cg) {
+        return -kInf;
+    }
+    float tot = 0.0f;
+    for (uint32_t h = 0u; h < nh; ++h) {
+        float dot = 0.0f;
+        for (uint32_t d = 0u; d < QW4_QSA_DIM; ++d) {
+            dot = std::fmaf(bf2f(q[size_t(r) * qrs + h * QW4_QSA_DIM + d]), bf2f(pool[size_t(g) * QW4_QSA_DIM + d]), dot);
+        }
+        tot = tot + std::fmax(dot, 0.0f);
+    }
+    return tot / 11.313708498984761f;
+}
+
+void p18_score() {
+    static constexpr P18ScoreCase kCases[] = {
+        {0u, 4u, 0u, 0u, 16u},     {3u, 4u, 1u, 0u, 16u},     {5u, 1u, 37u, 8u, 16u},   {29u, 2u, 3u, 0u, 16u},
+        {127u, 4u, 0u, 0u, 16u},   {1021u, 3u, 31u, 8u, 16u}, {4093u, 4u, 0u, 0u, 16u}, {4100u, 4u, 33u, 8u, 16u},
+        {8190u, 4u, 5u, 0u, 16u},  {70001u, 4u, 9u, 0u, 16u}, {517u, 4u, 2u, 0u, 2u},   {517u, 5u, 2u, 0u, 16u},
+    };
+    size_t cases = 0u, bad_parity = 0u, bad_rows = 0u, bad_oracle = 0u, bad_guard = 0u, bad_dense = 0u, bad_path = 0u;
+    std::string first_bad;
+    for (const P18ScoreCase& c : kCases) {
+        const uint32_t stride = (c.pos0 + kR) / QW4_QSA_RATIO + c.extra;
+        const uint32_t qrs    = c.nh * QW4_QSA_DIM + c.qpad;
+        const auto     qh     = rbf16(size_t(kR) * qrs, -1.0f, 1.0f);
+        const auto     ph     = rbf16(size_t(stride) * QW4_QSA_DIM, -1.0f, 1.0f);
+        const Buf      q      = buf_from(qh);
+        const Buf      pool   = make_buf(uint64_t(stride) * QW4_QSA_DIM * 2u + c.poff);
+        std::memcpy(pool.h() + c.poff, ph.data(), ph.size() * 2u);
+        const uint64_t sbytes = uint64_t(kR) * stride * 4u;
+        const Buf      sc     = make_buf(sbytes + kP18Guard);
+
+        // run(R, sparse, rollback) -> full score-buffer image (sentinel-initialised, incl. guard).
+        auto run = [&](uint32_t R, uint32_t sparse, bool rollback, std::vector<uint8_t>* img) -> bool {
+            const Buf ctrl = p18_ctrl_buf(c.pos0, R, sparse);
+            std::memset(sc.h(), kSentinel, size_t(sc.bytes()));
+            QsaScoreArgs a{};
+            a.q             = q.view();
+            a.pool          = pool.at(c.poff, uint64_t(stride) * QW4_QSA_DIM * 2u);
+            a.scores        = sc.at(0u, sbytes);
+            a.rows          = R;
+            a.pos0          = c.pos0;
+            a.n_heads       = c.nh;
+            a.q_row_stride  = qrs;
+            a.q_head_stride = QW4_QSA_DIM;
+            a.score_stride  = stride;
+            p17_set_flag(kP18ScoreEnv, rollback);
+            const uint64_t before = p18_counts()[0];
+            if (!run_ok("prop_p18_score", [&](CudaStream& cs) { return qw4_qsa_score_ctrl(cs, p18_dev_ctrl(ctrl), a); })) {
+                return false;
+            }
+            // Path selection: the multi kernel runs iff enabled (live getenv) and eligible (nh <= 4, 16 B pool).
+            const uint64_t expect = (!rollback && c.nh <= 4u && c.poff % 16u == 0u) ? 1u : 0u;
+            if (p18_counts()[0] - before != expect) {
+                ++bad_path;
+            }
+            *img = image(sc);
+            return true;
+        };
+
+        std::vector<uint8_t> ref8, img_m, img_r;
+        if (!run(kR, 1u, true, &ref8)) {
+            return;
+        }
+        ++cases;
+        bool ok_case = true;
+        // (1) exact host oracle on the R = 8 rollback image (also pins the v0.2 kernel itself).
+        const float*    r8 = reinterpret_cast<const float*>(ref8.data());
+        const uint32_t  ng8 = (c.pos0 + kR) / QW4_QSA_RATIO;
+        const uint16_t* pp  = ph.data();
+        for (uint32_t r = 0u; r < kR && ok_case; ++r) {
+            for (uint32_t g = 0u; g < ng8; ++g) {
+                if (fbits(r8[size_t(r) * stride + g]) != fbits(p18_score_ref(qh.data(), qrs, c.nh, pp, r, g, c.pos0))) {
+                    ++bad_oracle;
+                    ok_case = false;
+                    break;
+                }
+            }
+        }
+        for (uint32_t R = 1u; R <= kR; ++R) {
+            if (!run(R, 1u, false, &img_m) || !run(R, 1u, true, &img_r)) {
+                return;
+            }
+            // (2) multi == rollback: whole image (write set + bits + untouched sentinel + guard).
+            if (img_m != img_r) {
+                ++bad_parity;
+                ok_case = false;
+            }
+            // (3) G0 rows-exact vs R = 8: row r < R equal on g < n_groups(R); sentinel elsewhere; rows >= R untouched.
+            const uint32_t ngR = (c.pos0 + R) / QW4_QSA_RATIO;
+            const float*   fm  = reinterpret_cast<const float*>(img_m.data());
+            bool           rok = true;
+            for (uint32_t r = 0u; r < kR && rok; ++r) {
+                for (uint32_t g = 0u; g < stride; ++g) {
+                    const size_t   k   = size_t(r) * stride + g;
+                    const uint32_t got = fbits(fm[k]);
+                    if (r < R && g < ngR) {
+                        rok = got == fbits(r8[k]);
+                    } else {
+                        uint32_t sent = 0u;
+                        std::memset(&sent, kSentinel, 4u);
+                        rok = got == sent;
+                    }
+                    if (!rok) {
+                        break;
+                    }
+                }
+            }
+            if (!rok) {
+                ++bad_rows;
+                ok_case = false;
+            }
+            if (!std::all_of(img_m.begin() + std::ptrdiff_t(sbytes), img_m.end(), [](uint8_t b) { return b == kSentinel; })) {
+                ++bad_guard;
+                ok_case = false;
+            }
+        }
+        // (4) dense regime (ctrl->sparse == 0): both kernels are no-ops.
+        if (!run(kR, 0u, false, &img_m) || !run(kR, 0u, true, &img_r)) {
+            return;
+        }
+        if (img_m != sentinel_image(sc) || img_r != img_m) {
+            ++bad_dense;
+            ok_case = false;
+        }
+        if (!ok_case && first_bad.empty()) {
+            first_bad = fmt(" (first: pos0=%u nh=%u stride=%u poff=%u)", c.pos0, c.nh, stride, c.poff);
+        }
+    }
+    check(bad_parity == 0u, "qsa_score_ctrl v18 multi-row == STATOR_NO_V18_QSA_SCORE_MULTI=1 bitwise (full image) over "
+                            "%zu cases x R=1..8 (pos0 0..70001, nh 1..5, partial tiles, misaligned-pool gate) diffs=%zu%s",
+          cases, bad_parity, first_bad.c_str());
+    check(bad_rows == 0u, "qsa_score_ctrl v18: G0 rows-exact R=1..8 vs R=8, rows >= R / cols >= n_groups(R) untouched "
+                          "diffs=%zu", bad_rows);
+    check(bad_oracle == 0u, "qsa_score_ctrl: R=8 scores == exact host oracle (fmaf chain, -inf causal clamp) diffs=%zu",
+          bad_oracle);
+    check(bad_guard == 0u && bad_dense == 0u, "qsa_score_ctrl v18: guard canaries intact (%zu), dense regime no-op (%zu)",
+          bad_guard, bad_dense);
+    check(bad_path == 0u, "qsa_score_ctrl v18: multi kernel launched iff enabled (live STATOR_NO_V18_QSA_SCORE_MULTI) "
+                          "and eligible (nh <= 4, 16 B pool) mismatches=%zu", bad_path);
+}
+
+// ---- attention ---------------------------------------------------------------------------------------------------
+struct P18AttnGeom {
+    uint32_t heads;
+    uint32_t hk;
+    uint32_t page_tokens;
+    uint32_t qpad;  // q / gate / out row-stride padding (elements, multiple of 8 keeps the vec256 / v2 gate)
+    uint32_t kvoff; // k_pool / v_pool byte offset (0: aligned; 2: misaligned => scalar-kernel gate)
+};
+
+void p18_attn() {
+    static constexpr P18AttnGeom kGeom[] = {
+        {16u, 2u, 16u, 0u, 0u},  // Qwen4 geometry, H/Hk = 8 (v2), small pages: many page boundaries
+        {8u, 2u, 256u, 8u, 0u},  // H/Hk = 4 (v2), padded strides
+        {4u, 1u, 64u, 0u, 0u},   // single KV head (v2)
+        {8u, 4u, 16u, 0u, 0u},   // H/Hk = 2 (v2): every CTA's head pair is exactly one KV group
+        {4u, 4u, 16u, 0u, 0u},   // H/Hk = 1: v2 gate off -> vec256 both ways
+        {8u, 2u, 16u, 0u, 2u},   // misaligned pools -> scalar kernel both ways
+    };
+    static constexpr uint32_t kPos0[] = {0u, 1u, 13u, 253u, 1020u, 4093u, 5003u};
+    constexpr uint32_t        kHd     = 256u;
+    constexpr uint32_t        kBudget = 64u;
+    size_t cases = 0u, bad_parity = 0u, bad_rows = 0u, bad_guard = 0u, bad_nan = 0u, bad_path = 0u;
+    std::string first_bad;
+
+    for (const P18AttnGeom& gm : kGeom) {
+        for (const uint32_t pos0 : kPos0) {
+            for (const uint32_t sparse : {0u, 1u}) {
+                const uint32_t ctx = pos0 + kR;
+                if (sparse != 0u && ctx / QW4_QSA_RATIO <= kBudget) {
+                    continue; // sparse regime needs more complete groups than the budget
+                }
+                if (gm.kvoff != 0u && pos0 > 1100u) {
+                    continue; // scalar fallback: keep the runtime bounded
+                }
+                const uint32_t pages = (ctx + gm.page_tokens - 1u) / gm.page_tokens;
+                const uint32_t qhs   = kHd;
+                const uint32_t qrs   = gm.heads * kHd + gm.qpad;
+                const uint64_t kvel  = uint64_t(pages) * gm.page_tokens * gm.hk * kHd;
+
+                // Random page permutation (non-identity => page-table indirection exercised).
+                std::vector<int32_t> pt(pages);
+                for (uint32_t i = 0u; i < pages; ++i) {
+                    pt[i] = int32_t(i);
+                }
+                for (uint32_t i = pages; i > 1u; --i) {
+                    std::swap(pt[i - 1u], pt[g_rng.below(i)]);
+                }
+                const Buf  ptb = buf_from(pt);
+                const auto kh  = rbf16(size_t(kvel), -1.0f, 1.0f);
+                const auto vh  = rbf16(size_t(kvel), -1.0f, 1.0f);
+                const Buf  kp  = make_buf(kvel * 2u + gm.kvoff);
+                const Buf  vp  = make_buf(kvel * 2u + gm.kvoff);
+                std::memcpy(kp.h() + gm.kvoff, kh.data(), kh.size() * 2u);
+                std::memcpy(vp.h() + gm.kvoff, vh.data(), vh.size() * 2u);
+                const Buf q    = buf_from(rbf16(size_t(kR) * qrs, -2.0f, 2.0f));
+                const Buf gate = buf_from(rbf16(size_t(kR) * qrs, -3.0f, 3.0f));
+
+                // Top-k selection per row: distinct complete groups < cg(t) in random order (budget-capped).
+                std::vector<int32_t>  sel(size_t(kR) * kBudget, 0);
+                std::vector<uint32_t> selc(kR, 0u);
+                for (uint32_t r = 0u; r < kR; ++r) {
+                    const uint32_t       cg = (pos0 + r + 1u) / QW4_QSA_RATIO;
+                    std::vector<int32_t> all(cg);
+                    for (uint32_t g = 0u; g < cg; ++g) {
+                        all[g] = int32_t(g);
+                    }
+                    for (uint32_t i = cg; i > 1u; --i) {
+                        std::swap(all[i - 1u], all[g_rng.below(i)]);
+                    }
+                    selc[r] = std::min(cg, kBudget - g_rng.below(4u)); // partial budgets too
+                    for (uint32_t i = 0u; i < selc[r]; ++i) {
+                        sel[size_t(r) * kBudget + i] = all[i];
+                    }
+                }
+                const Buf selb  = buf_from(sel);
+                const Buf selcb = buf_from(selc);
+
+                const uint64_t obytes = uint64_t(kR) * qrs * 2u;
+                const Buf      out    = make_buf(obytes + kP18Guard);
+
+                auto run = [&](uint32_t R, bool rollback, std::vector<uint8_t>* img) -> bool {
+                    const Buf ctrl = p18_ctrl_buf(pos0, R, sparse);
+                    std::memset(out.h(), kSentinel, size_t(out.bytes()));
+                    AttnArgs a{};
+                    a.q             = q.view();
+                    a.gate          = gate.view();
+                    a.k_pool        = kp.at(gm.kvoff, kvel * 2u);
+                    a.v_pool        = vp.at(gm.kvoff, kvel * 2u);
+                    a.page_table    = ptb.view();
+                    a.sel           = selb.view();
+                    a.sel_count     = selcb.view();
+                    a.out           = out.at(0u, obytes);
+                    a.rows          = R;
+                    a.pos0          = pos0;
+                    a.heads         = gm.heads;
+                    a.hk            = gm.hk;
+                    a.head_dim      = kHd;
+                    a.page_tokens   = gm.page_tokens;
+                    a.q_row_stride  = qrs;
+                    a.q_head_stride = qhs;
+                    a.g_row_stride  = qrs;
+                    a.g_head_stride = qhs;
+                    a.o_row_stride  = qrs;
+                    a.o_head_stride = qhs;
+                    a.sparse        = sparse != 0u;
+                    a.sel_stride    = kBudget;
+                    p17_set_flag(kP18AttnEnv, rollback);
+                    const uint64_t before = p18_counts()[1];
+                    if (!run_ok("prop_p18_attn",
+                                [&](CudaStream& cs) { return qw4_attn_decode_ctrl(cs, p18_dev_ctrl(ctrl), a); })) {
+                        return false;
+                    }
+                    // Path selection: v2 runs iff enabled (live getenv) and eligible ((H / Hk) % 2 == 0, 16 B pools).
+                    const bool     elig   = (gm.heads / gm.hk) % 2u == 0u && gm.kvoff == 0u;
+                    const uint64_t expect = (!rollback && elig) ? 1u : 0u;
+                    if (p18_counts()[1] - before != expect) {
+                        ++bad_path;
+                    }
+                    *img = image(out);
+                    return true;
+                };
+
+                std::vector<uint8_t> ref8, img_v, img_r;
+                if (!run(kR, true, &ref8)) {
+                    return;
+                }
+                ++cases;
+                bool ok_case = true;
+                // Sanity: every written element is finite (no NaN from an empty / mis-gathered stream).
+                const uint16_t* o8 = reinterpret_cast<const uint16_t*>(ref8.data());
+                for (uint32_t r = 0u; r < kR && ok_case; ++r) {
+                    for (uint32_t e = 0u; e < gm.heads * kHd; ++e) {
+                        if (bf_isnan(o8[size_t(r) * qrs + e]) || (o8[size_t(r) * qrs + e] & 0x7F80u) == 0x7F80u) {
+                            ++bad_nan;
+                            ok_case = false;
+                            break;
+                        }
+                    }
+                }
+                for (uint32_t R = 1u; R <= kR; ++R) {
+                    if (!run(R, false, &img_v) || !run(R, true, &img_r)) {
+                        return;
+                    }
+                    if (img_v != img_r) { // (1) v2 == vec256 (or the shared fallback): full image incl. guard
+                        ++bad_parity;
+                        ok_case = false;
+                    }
+                    // (2) G0 rows-exact: rows r < R == R = 8 rows; rows >= R and the pad lanes never written.
+                    bool rok = true;
+                    for (uint32_t r = 0u; r < kR && rok; ++r) {
+                        const size_t off = size_t(r) * qrs * 2u;
+                        if (r < R) {
+                            rok = std::memcmp(img_v.data() + off, ref8.data() + off, size_t(gm.heads) * kHd * 2u) == 0;
+                        }
+                        for (size_t b = (r < R ? size_t(gm.heads) * kHd * 2u : 0u); rok && b < size_t(qrs) * 2u; ++b) {
+                            rok = img_v[off + b] == kSentinel;
+                        }
+                    }
+                    if (!rok) {
+                        ++bad_rows;
+                        ok_case = false;
+                    }
+                    if (!std::all_of(img_v.begin() + std::ptrdiff_t(obytes), img_v.end(),
+                                     [](uint8_t b) { return b == kSentinel; })) {
+                        ++bad_guard;
+                        ok_case = false;
+                    }
+                }
+                if (!ok_case && first_bad.empty()) {
+                    first_bad = fmt(" (first: H=%u Hk=%u pt=%u pos0=%u sparse=%u kvoff=%u)", gm.heads, gm.hk,
+                                    gm.page_tokens, pos0, sparse, gm.kvoff);
+                }
+            }
+        }
+    }
+    check(bad_parity == 0u, "attn_decode_ctrl v18 v2 == STATOR_NO_V18_QSA_ATTN_V2=1 bitwise (full image) over %zu cases "
+                            "x R=1..8 (dense + top-k sparse, ctx to 5011, page 16/64/256, H/Hk 1..8, gates) diffs=%zu%s",
+          cases, bad_parity, first_bad.c_str());
+    check(bad_rows == 0u, "attn_decode_ctrl v18: G0 rows-exact R=1..8 vs R=8, rows >= R / pad lanes untouched diffs=%zu",
+          bad_rows);
+    check(bad_guard == 0u && bad_nan == 0u, "attn_decode_ctrl v18: guard canaries intact (%zu), outputs finite (%zu)",
+          bad_guard, bad_nan);
+    check(bad_path == 0u, "attn_decode_ctrl v18: v2 kernel launched iff enabled (live STATOR_NO_V18_QSA_ATTN_V2) and "
+                          "eligible ((H/Hk) %% 2 == 0, 16 B pools) mismatches=%zu", bad_path);
+}
+
+void p18_local_bytes() {
+    uint32_t          lb[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    uint32_t          nr[2] = {0u, 0u};
+    uint32_t          n     = 0u;
+    const cudaError_t e     = q4d::qw4_v18_func_attrs_for_test(lb, nr, 2u, &n);
+    check(e == cudaSuccess && n == 2u && lb[0] == 0u && lb[1] == 0u,
+          "v18 kernels localSizeBytes == 0: qw4_qsa_score_multi_ctrl=%u (regs %u), qw4_attn_decode_ctrl_v2=%u (regs %u)%s%s",
+          lb[0], nr[0], lb[1], nr[1], e == cudaSuccess ? "" : " ", e == cudaSuccess ? "" : cudaGetErrorString(e));
+}
+
+void prop_p18_qsa() {
+    section("P18_qsa: v0.18 QSA score multi-row + attention v2 (bitwise vs rollback, rows-exact, localSizeBytes == 0)");
+    const EnvSave sv_score(kP18ScoreEnv);
+    const EnvSave sv_attn(kP18AttnEnv);
+    p18_local_bytes();
+    p18_score();
+    p18_attn();
+}
+
 bool parse_u64(const char* s, uint64_t* out) {
     char*                    end = nullptr;
     const unsigned long long v   = std::strtoull(s, &end, 0);
@@ -3772,6 +4168,7 @@ int main(int argc, char** argv) {
     prop_mode_b();
     prop_v12_tc_prefill();
     prop_p17_gdn();
+    prop_p18_qsa();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");

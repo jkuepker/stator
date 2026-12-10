@@ -1607,6 +1607,329 @@ void prop_mtp_auto_batch_engine() {
 }
 
 // =================================================================================================================
+// 9. (v0.18, pure CPU) per-request AdaptiveK3Tracker, K-cycle test hook, suffix cascade policy, chain ctrl derivation
+// =================================================================================================================
+void prop_v18_k3_tracker() {
+    section("9a. v0.18 AdaptiveK3Tracker: bounds, start K, min-obs gate, determinism, reset, per-request isolation");
+    Tally t;
+    for (uint32_t trial = 0; trial < 300; ++trial) {
+        const uint32_t ceil_in = g_rng.below(6); // 0 (disabled) .. 5 (clamps to 3)
+        const uint32_t eff     = ceil_in == 0u ? 0u : std::min(ceil_in, AdaptiveK3Tracker::kMaxK3);
+        AdaptiveK3Tracker a(ceil_in);
+        AdaptiveK3Tracker b(ceil_in);
+        const uint32_t k0 = eff == 0u ? 0u : std::min(AdaptiveK3Tracker::kBaseK, eff);
+        if (a.ceiling() != eff || a.current_k() != k0 || a.p_ema_q16() != AdaptiveK3Tracker::kInitQ16) {
+            t.fail("trial %u: init ceiling=%u k=%u (want %u, %u)", trial, a.ceiling(), a.current_k(), eff, k0);
+        }
+        const AdaptiveK3Tracker fresh = a;
+        const uint32_t bias = g_rng.below(101);
+        for (uint32_t s = 0; s < 120; ++s) {
+            const uint32_t ran = 1u + g_rng.below(4u);
+            uint32_t acc = 0;
+            while (acc < ran && g_rng.below(100) < bias) ++acc;
+            const uint32_t n_before = a.n_obs();
+            const uint32_t k_before = a.current_k();
+            a.observe(acc, ran);
+            b.observe(acc, ran);
+            if (eff != 0u && (a.current_k() < 1u || a.current_k() > eff)) t.fail("trial %u: K %u out of [1, %u]", trial, a.current_k(), eff);
+            if (a.p_ema_q16() < 0 || a.p_ema_q16() > AdaptiveK3Tracker::kOne) t.fail("trial %u: p out of range", trial);
+            if (k_before == 2u && a.current_k() == 3u && n_before + acc + 1u < AdaptiveK3Tracker::kMinObs) {
+                t.fail("trial %u: promoted to K = 3 before kMinObs observations", trial);
+            }
+        }
+        if (!(a == b)) t.fail("trial %u: identical histories diverged (non-deterministic)", trial);
+        a.reset();
+        a.configure(ceil_in);
+        if (!(a == fresh)) t.fail("trial %u: reset()/configure() does not restore the exact initial state", trial);
+    }
+    // Per-request isolation (the v0.17 engine-global tracker bug): a request that starts while another request has
+    // been promoted to K = 3 must start at K = 2 itself.
+    AdaptiveK3Tracker hot(3u);
+    for (uint32_t s = 0; s < 64; ++s) hot.observe(3u, 3u);
+    AdaptiveK3Tracker newcomer(3u);
+    chk(hot.current_k() == 3u, "sustained 100%% acceptance promotes a request to K = 3 (k=%u)", hot.current_k());
+    chk(newcomer.current_k() == 2u && newcomer.n_obs() == 0u,
+        "a newly admitted request starts at K = 2 regardless of a concurrently promoted request (k=%u)", newcomer.current_k());
+    AdaptiveK3Tracker cold(3u);
+    for (uint32_t s = 0; s < 200; ++s) cold.observe(0u, 2u);
+    chk(cold.current_k() == 1u, "sustained 0%% acceptance demotes to K = 1 (k=%u)", cold.current_k());
+    chk(t.bad == 0, "300 random trackers: bounds / gate / determinism / reset (%zu failures)", t.bad);
+
+    // Optimizer integration: k3_ceiling + select_k_k3 honour STATOR_QWEN4_MTP_K pins and the v0.2 rollback.
+    const Qwen4MtpOptimizer adapt = make_opt(4u, true, MtpEnvK::Kind::Unset, 0u);
+    const Qwen4MtpOptimizer pinned = make_opt(4u, true, MtpEnvK::Kind::Fixed, 4u);
+    const Qwen4MtpOptimizer legacy = make_opt(4u, false, MtpEnvK::Kind::Unset, 0u);
+    AdaptiveK3Tracker k3(adapt.k3_ceiling());
+    for (uint32_t s = 0; s < 64; ++s) k3.observe(3u, 3u);
+    bool cap_ok = true;
+    for (uint32_t cap = 0; cap <= kMaxMtpK; ++cap) {
+        cap_ok = cap_ok && adapt.select_k_k3(cap, k3) == std::min(3u, cap);
+        cap_ok = cap_ok && pinned.select_k_k3(cap, k3) == pinned.select_k(cap);
+        cap_ok = cap_ok && legacy.select_k_k3(cap, k3) == legacy.select_k(cap);
+    }
+    chk(adapt.k3_ceiling() == 3u && pinned.k3_ceiling() == 0u && legacy.k3_ceiling() == 0u && cap_ok,
+        "select_k_k3: adaptive -> min(K3, cap); STATOR_QWEN4_MTP_K pin / STATOR_NO_V02_MTP -> select_k (ceil %u/%u/%u)",
+        adapt.k3_ceiling(), pinned.k3_ceiling(), legacy.k3_ceiling());
+}
+
+void prop_v18_policy() {
+    section("9b. v0.18 K-cycle hook parser, suffix cascade policy, MTP catch-up plan, chain ctrl sparse derivation");
+    {
+        const MtpKCycle c = parse_mtp_k_cycle("1234");
+        bool ok = c.len == 4u && c.at(0) == 1u && c.at(1) == 2u && c.at(2) == 3u && c.at(3) == 4u && c.at(4) == 1u;
+        ok = ok && parse_mtp_k_cycle(nullptr).len == 0u && parse_mtp_k_cycle("").len == 0u;
+        ok = ok && parse_mtp_k_cycle("120").len == 0u && parse_mtp_k_cycle("18").len == 0u &&
+             parse_mtp_k_cycle("2x").len == 0u && parse_mtp_k_cycle("12345671234567123").len == 0u;
+        ok = ok && parse_mtp_k_cycle("7").len == 1u && parse_mtp_k_cycle("7").at(99) == 7u;
+        chk(ok, "parse_mtp_k_cycle: digits 1..7 cycle; null / empty / 0 / 8 / non-digit / > 16 digits => inactive");
+    }
+    {
+        bool ok = true;
+        for (uint32_t cap = 0; cap <= 12u; ++cap) {
+            ok = ok && suffix_request_cap(cap) == std::min(cap, kMaxSpecDraft);
+            for (uint32_t prop = 0; prop <= 12u; ++prop) {
+                const uint32_t k = suffix_draft_k(prop, cap);
+                const bool want_use = prop >= kSuffixMinDraft && prop <= std::min(cap, kMaxSpecDraft);
+                ok = ok && k == (want_use ? prop : 0u) && k + 1u <= kRowsPerStepMax;
+            }
+        }
+        chk(ok, "suffix_draft_k: uses >= %u proposed tokens only, never past min(cap, kMaxSpecDraft) (R <= %u)",
+            kSuffixMinDraft, kRowsPerStepMax);
+    }
+    {
+        bool ok = true;
+        for (uint32_t rows = 1; rows <= kRowsPerStepMax; ++rows) {
+            const uint32_t p_c = g_rng.below(1u << 20);
+            const MtpCatchupPlan pl = mtp_catchup_plan(p_c, rows);
+            ok = ok && pl.rows == rows && pl.pos0 == p_c && pl.xprev_rows == rows - 1u && pl.new_xprev == rows - 1u;
+        }
+        chk(ok, "mtp_catchup_plan: m + 1 MTP rows at P_c.., verify rows 0..m-1 as Xprev, row m becomes spec_xprev");
+    }
+    {
+        bool ok = true;
+        for (uint32_t trial = 0; trial < 4000; ++trial) {
+            const uint32_t p_c = g_rng.below(1u << 16);
+            const uint32_t bg  = g_rng.below(2048u);
+            for (uint32_t j = 0; j <= kMaxMtpK; ++j) {
+                ok = ok && (mtp_chain_step_sparse(p_c, j, bg) != 0u) == qw4_step_is_sparse(p_c + j, 1u, bg);
+                const Qw4StepCtrl c = qw4_make_step_ctrl(p_c + j, 1u, bg);
+                ok = ok && c.sparse == mtp_chain_step_sparse(p_c, j, bg) && c.rows == 1u && c.accepted == 1u;
+            }
+        }
+        chk(ok, "chain ctrl derivation == qw4_make_step_ctrl(P_c + j, 1, budget_groups) for every j = 0..%u", kMaxMtpK);
+    }
+}
+
+void prop_v18_env() {
+    section("9c. v0.18 rollback toggles are live std::getenv reads");
+    bool ok = true;
+    {
+        EnvGuard a("STATOR_NO_V18_MTP_ADAPT_K3", nullptr);
+        EnvGuard b("STATOR_NO_V18_SUFFIX_CASCADE", nullptr);
+        EnvGuard c("STATOR_NO_V18_MTP_CHAIN_GRAPH", nullptr);
+        ok = ok && mtp_adapt_k3_v18_enabled() && suffix_cascade_v18_enabled() && mtp_chain_graph_v18_enabled();
+        EnvGuard a1("STATOR_NO_V18_MTP_ADAPT_K3", "1");
+        EnvGuard b1("STATOR_NO_V18_SUFFIX_CASCADE", "1");
+        EnvGuard c1("STATOR_NO_V18_MTP_CHAIN_GRAPH", "1");
+        ok = ok && !mtp_adapt_k3_v18_enabled() && !suffix_cascade_v18_enabled() && !mtp_chain_graph_v18_enabled();
+        EnvGuard a0("STATOR_NO_V18_MTP_ADAPT_K3", "0");
+        ok = ok && mtp_adapt_k3_v18_enabled();
+    }
+    chk(ok, "STATOR_NO_V18_{MTP_ADAPT_K3,SUFFIX_CASCADE,MTP_CHAIN_GRAPH}: unset/0 => on, 1 => rollback (re-read per call)");
+}
+
+// =================================================================================================================
+// 10. (v0.18, GPU) qw4_mtp_chain_ctrl: per-step ctrls / mtp_pos / draft_tok[0] vs a host oracle, canary guarded
+// =================================================================================================================
+void prop_v18_chain_ctrl_gpu() {
+    section("10. v0.18 qw4_mtp_chain_ctrl == host qw4_make_step_ctrl(P_c + j, 1) per step, exact mtp_pos / anchor");
+    Tally t;
+    const uint32_t stride = kMtpChainCtrlBytes;
+    for (uint32_t trial = 0; trial < 64; ++trial) {
+        const uint32_t k   = 1u + g_rng.below(kMaxMtpK);
+        const uint32_t p_c = trial < 8u ? (trial * 4u + (trial & 3u)) : g_rng.below(1u << 24);
+        const uint32_t bg  = g_rng.below(512u);
+        const int32_t  anc = static_cast<int32_t>(g_rng.below(1u << 30));
+        Buf base = make_buf(stride);
+        Buf chain = make_buf(uint64_t(kMaxMtpK + 2u) * stride);
+        std::memset(chain.h(), kSentinel, size_t(chain.bytes()));
+        Qw4StepCtrl bc = qw4_make_step_ctrl(p_c, 1u, bg);
+        bc.page_table = reinterpret_cast<const int32_t*>(uintptr_t(0x1000u) + trial * 64u);
+        bc.reserved0  = static_cast<uint32_t>(anc);
+        bc.step_idx   = trial;
+        std::memcpy(base.h(), &bc, sizeof(bc));
+        Guarded pos = make_guarded(mtp_pos_ints(kMaxMtpK), false);
+        Guarded dt  = make_guarded(kMaxMtpK + 1u, false);
+        if (!run_ok("mtp_chain_ctrl", [&](CudaStream& s) {
+                return dispatch_mtp_chain_ctrl(s, base.view().dev_ptr<const void>(), chain.at(0, uint64_t(k + 1u) * stride),
+                                               pos.view(), dt.view(), k, bg);
+            })) {
+            return;
+        }
+        for (uint32_t j = 0; j <= k; ++j) {
+            Qw4StepCtrl want = bc;
+            const Qw4StepCtrl h = qw4_make_step_ctrl(p_c + j, 1u, bg);
+            want.pos0 = h.pos0; want.rows = h.rows; want.sparse = h.sparse; want.accepted = h.accepted;
+            // Field bytes only: the alignas(64) tail padding is not guaranteed to be copied by a struct assignment.
+            constexpr size_t kFieldBytes = offsetof(Qw4StepCtrl, reserved2) + sizeof(uint64_t);
+            if (std::memcmp(chain.h() + uint64_t(j) * stride, &want, kFieldBytes) != 0) {
+                t.fail("K=%u P_c=%u bg=%u: chain ctrl[%u] != host ctrl", k, p_c, bg, j);
+            }
+        }
+        for (uint32_t b = (k + 1u) * stride; b < chain.bytes(); ++b) {
+            if (chain.h()[b] != kSentinel) {
+                t.fail("K=%u: write past chain ctrl[%u]", k, k);
+                break;
+            }
+        }
+        for (uint32_t i = 0; i < mtp_pos_ints(kMaxMtpK); ++i) {
+            const int32_t want = i < mtp_pos_ints(k) ? static_cast<int32_t>(p_c + i / 3u) : kCanary;
+            if (pos.data()[i] != want) {
+                t.fail("K=%u: mtp_pos[%u]=%d want %d", k, i, pos.data()[i], want);
+                break;
+            }
+        }
+        if (dt.data()[0] != anc || dt.data()[1] != kCanary || !dt.guards_ok() || !pos.guards_ok()) {
+            t.fail("K=%u: draft_tok[0]=%d (want %d) / draft_tok[1] or guards clobbered", k, dt.data()[0], anc);
+        }
+    }
+    chk(t.bad == 0, "64 random (K, P_c, budget_groups, anchor): chain ctrls / mtp_pos / anchor exact (%zu failures)", t.bad);
+    chk(!dispatch_mtp_chain_ctrl(*g_gpu->stream, nullptr, BufferView{}, BufferView{}, BufferView{}, 1u, 0u).ok() &&
+            !dispatch_mtp_chain_ctrl(*g_gpu->stream, nullptr, BufferView{}, BufferView{}, BufferView{}, kMaxMtpK + 1u, 0u).ok(),
+        "dispatch_mtp_chain_ctrl rejects null base / K > kMaxMtpK without launching");
+}
+
+// =================================================================================================================
+// 11. (v0.18, engine level) T = 0: dynamic K = 1/2/3/4 (incl. switching mid-request), the per-request K3 controller,
+//     the suffix cascade (+ MTP catch-up) and the single-graph draft chain all reproduce `--spec off` token for token;
+//     G0 R = 4 verify rows-exact at every P_c % kQsaRatio phase. Same bundle discovery / SKIP rules as property 5.
+// =================================================================================================================
+std::vector<int32_t> v18_prompt(uint32_t len, uint32_t vocab, int32_t eos, bool repetitive) {
+    std::vector<int32_t> p(len);
+    const uint32_t period = 11u;
+    for (uint32_t i = 0; i < len; ++i) {
+        if (repetitive && i >= period) {
+            p[i] = p[i - period];
+            continue;
+        }
+        do {
+            p[i] = static_cast<int32_t>(1u + g_rng.below(vocab - 2u));
+        } while (p[i] == eos);
+    }
+    return p;
+}
+
+void prop_v18_engine() {
+    section("11. v0.18 engine: dynamic K / K3 / suffix cascade / chain graph -- T = 0 spec mtp == spec off");
+    std::string bundle;
+    if (!find_qwen4_bundle(&bundle)) {
+        std::printf("  SKIP: no Qwen4 bundle ($STATOR_QWEN4_FIXTURE_DIR/tiny.stator or $STATOR_QWEN4_BUNDLE)\n");
+        return;
+    }
+    constexpr uint32_t kToks = 48;
+    std::vector<std::vector<int32_t>> prompts;
+    std::vector<std::vector<int32_t>> ref;
+    {
+        std::unique_ptr<Qwen4Engine> off;
+        const Status st = open_engine(bundle, stator::SpecMode::Off, &off);
+        if (!st.ok() || !off) {
+            chk(false, "spec-off engine create/start: %s", st.message.c_str());
+            return;
+        }
+        const uint32_t vocab = off->config().vocab;
+        const int32_t  eos   = off->config().eos_id;
+        for (uint32_t len : {9u, 23u, 64u}) prompts.push_back(v18_prompt(len, vocab, eos, false));
+        for (uint32_t len : {44u, 77u}) prompts.push_back(v18_prompt(len, vocab, eos, true));
+        for (const auto& p : prompts) {
+            const Wave w = run_wave(*off, {p}, {kToks}, false);
+            ref.push_back(w.toks[0]);
+        }
+        off->stop();
+    }
+    std::unique_ptr<Qwen4Engine> on;
+    {
+        const Status st = open_engine(bundle, stator::SpecMode::Mtp, &on);
+        if (!st.ok() || !on) {
+            std::printf("  SKIP: spec-mtp engine unavailable on this bundle (%s)\n", st.message.c_str());
+            return;
+        }
+    }
+    {
+        // G0: R = 4 (== kQsaRatio) verify rows vs R = 1 decode logits, bitwise, at every P_c % 4 phase (+ R = 2,3,5,8):
+        // K-invariance of T = 0 output requires exactly this for every R = K + 1 the controller / suffix cascade picks.
+        bool g0 = true;
+        for (uint32_t phase = 0; phase < 4u; ++phase) {
+            for (uint32_t r : {4u, 2u, 3u, 5u, 8u}) {
+                if (r != 4u && phase != 0u) continue;
+                DebugForwardOptions o;
+                o.greedy_tokens = 4u + phase;
+                o.verify_rows   = r;
+                DebugForwardResult res;
+                const Status ds = on->debug_forward(prompts[2], o, &res);
+                const bool same = ds.ok() && !res.verify_logits.empty() &&
+                                  res.verify_logits.size() == res.decode_logits.size() &&
+                                  std::memcmp(res.verify_logits.data(), res.decode_logits.data(),
+                                              res.verify_logits.size() * sizeof(float)) == 0;
+                if (!same) {
+                    std::printf("    ! G0 R=%u phase %u: %s\n", r, phase, ds.ok() ? "verify != decode" : ds.message.c_str());
+                }
+                g0 = g0 && same;
+            }
+        }
+        chk(g0, "G0: R-row verify logits == R = 1 decode logits bitwise (R = 4 at P_c %% 4 = 0..3; R = 2,3,5,8)");
+    }
+    auto all_eq = [&](const char* tag) {
+        bool ok = true;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            const Wave w = run_wave(*on, {prompts[i]}, {kToks}, false);
+            const bool m = all_match(w, {ref[i]}, {kToks});
+            if (!m) std::printf("    ! %s: prompt %zu diverged from spec off\n", tag, i);
+            ok = ok && m;
+        }
+        return ok;
+    };
+    {
+        EnvGuard no_suffix("STATOR_NO_V18_SUFFIX_CASCADE", "1");
+        for (const char* cyc : {"1", "2", "3", "4", "1234", "3142", "43"}) {
+            for (const char* chain : {static_cast<const char*>(nullptr), "1"}) {
+                EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", cyc);
+                EnvGuard cg("STATOR_NO_V18_MTP_CHAIN_GRAPH", chain);
+                char tag[96];
+                std::snprintf(tag, sizeof(tag), "K-cycle %s, chain graph %s", cyc, chain ? "off" : "on");
+                chk(all_eq(tag), "%s: T=0 tokens == spec off for every prompt", tag);
+            }
+        }
+        EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", nullptr);
+        EnvGuard k3a("STATOR_NO_V18_MTP_ADAPT_K3", nullptr);
+        chk(all_eq("per-request K3"), "per-request K3 controller (default): T=0 tokens == spec off");
+        // Concurrency: a staggered c = 4 wave on serial spec_step (no auto-batch) -- K3 state is per request.
+        EnvGuard ab("STATOR_NO_V08_MTP_AUTO_BATCH", "1");
+        const Wave w4 = run_wave(*on, {prompts[0], prompts[1], prompts[2], prompts[3]}, {kToks, kToks, kToks, kToks}, true);
+        chk(all_match(w4, {ref[0], ref[1], ref[2], ref[3]}, {kToks, kToks, kToks, kToks}),
+            "K3 + c=4 staggered serial spec_step: T=0 tokens == spec off (no cross-request K inheritance)");
+        EnvGuard k3r("STATOR_NO_V18_MTP_ADAPT_K3", "1");
+        chk(all_eq("K3 rollback"), "STATOR_NO_V18_MTP_ADAPT_K3=1 (v0.9 tracker): T=0 tokens == spec off");
+    }
+    {
+        EnvGuard suffix_on("STATOR_NO_V18_SUFFIX_CASCADE", nullptr);
+        const uint64_t d0 = on->metrics_snapshot().suffix_draft_tokens_tot;
+        bool ok = true;
+        for (const char* cyc : {static_cast<const char*>(nullptr), "3", "14"}) {
+            EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", cyc);
+            ok = ok && all_eq(cyc ? cyc : "suffix cascade + K3");
+        }
+        const uint64_t d1 = on->metrics_snapshot().suffix_draft_tokens_tot;
+        chk(ok, "suffix cascade (+ MTP catch-up, interleaved with MTP K = 1..4 steps): T=0 tokens == spec off");
+        if (d1 > d0) {
+            chk(true, "suffix cascade exercised: %" PRIu64 " suffix draft tokens verified", d1 - d0);
+        } else {
+            std::printf("  note: the automaton proposed no confident run on this fixture -> suffix path not exercised\n");
+        }
+    }
+    on->stop();
+}
+
+// =================================================================================================================
 // 6. (v0.9) bf16_gemv_pair 0-bit parity vs 2 separate bf16_gemv calls (R = 1..8, canary guards)
 // =================================================================================================================
 void prop_bf16_gemv_pair() {
@@ -2090,6 +2413,9 @@ int main(int argc, char** argv) {
     prop_env_and_optimizer();
     prop_draft_shortlist_guard();
     prop_hc_up_v2_env();
+    prop_v18_k3_tracker();
+    prop_v18_policy();
+    prop_v18_env();
 
     int              n_dev = 0;
     const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
@@ -2131,6 +2457,8 @@ int main(int argc, char** argv) {
     prop_bf16_gemv_pair();
     prop_commit_verify_graph_unit();
     prop_mtp_auto_batch_engine();
+    prop_v18_chain_ctrl_gpu();
+    prop_v18_engine();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");

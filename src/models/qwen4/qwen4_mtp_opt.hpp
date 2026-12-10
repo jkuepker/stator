@@ -125,6 +125,135 @@ private:
 bool hc_up_mix_v2_enabled() noexcept;   // !STATOR_NO_V17_HC_UP_V2
 
 // ---------------------------------------------------------------------------------------------------------------
+// v0.18 per-request adaptive K = 2 <-> 3 controller (rollback: STATOR_NO_V18_MTP_ADAPT_K3=1, re-read every step).
+//
+// Lives in the engine's per-request `Active` (NOT the engine-global optimizer): v0.17's engine-global K3 tracker
+// was only reset when no other request was decoding, so a request admitted while another one decoded INHERITED a
+// promoted K = 3 from its first step on (that is how gsm8k-00010 ran R = 4 verify passes within 8 tokens, which a
+// fresh 1/512 EWMA starting at 0.80 cannot reach). Per-request state makes every request's K sequence a pure function
+// of its own acceptance history, independent of concurrency / admission order.
+//
+// NOTE: the controller only decides how many drafts to propose. T = 0 output is K-invariant iff every verify row
+// count R = K + 1 is rows-exact against R = 1 decode; prop_mtp_parity pins that per R (incl. R = 4 == kQsaRatio at
+// every P_c % 4 phase) through the G0 rows-exact hook.
+//
+// Estimator: PER-POSITION acceptance probability p (draft j accepted given 0..j-1 accepted): each accepted draft is
+// one hit, the first rejection (accepted < drafted) one miss; positions after the first rejection are unobserved.
+// Q16 integer EWMA, weight 2^-kAlphaShift (1/64), deterministic, truncating division (no floating point):
+//   K = 2 -> 3 iff n_obs >= kMinObs && p >= 0.82;   K = 3 -> 2 iff p <= 0.74;
+//   K = 2 -> 1 iff n_obs >= kMinObs && p <= 0.30;   K = 1 -> 2 iff p >= 0.40.
+// K never exceeds ceiling = min(3, engine depth); the engine additionally clamps to the per-step `cap`.
+// ---------------------------------------------------------------------------------------------------------------
+class AdaptiveK3Tracker {
+public:
+    static constexpr int32_t  kOne           = 1 << 16;
+    static constexpr int32_t  kInitQ16       = 52429; // 0.80 (between the 2 <-> 3 thresholds)
+    static constexpr int32_t  kPromoteQ16    = 53740; // ceil(0.82 * 2^16)
+    static constexpr int32_t  kDemoteQ16     = 48496; // floor(0.74 * 2^16)
+    static constexpr int32_t  kLowDemoteQ16  = 19660; // floor(0.30 * 2^16)
+    static constexpr int32_t  kLowPromoteQ16 = 26215; // ceil(0.40 * 2^16)
+    static constexpr int32_t  kAlphaShift    = 6;     // EWMA weight 1/64 (~25 steps of memory at K = 2)
+    static constexpr uint32_t kMinObs        = 16u;
+    static constexpr uint32_t kMaxK3         = 3u;
+    static constexpr uint32_t kBaseK         = 2u;
+
+    AdaptiveK3Tracker() noexcept { configure(0); }
+    explicit AdaptiveK3Tracker(uint32_t ceiling) noexcept { configure(ceiling); }
+
+    // ceiling == 0 disables (current_k() == 0); else clamped to [1, kMaxK3]. State is reset.
+    void configure(uint32_t ceiling) noexcept;
+    // K = min(kBaseK, ceiling), p = kInitQ16, n_obs = 0, switches = 0.
+    void reset() noexcept;
+    // One finished MTP step: `accepted_drafts` of `drafted` (the K that actually ran). drafted == 0 is ignored.
+    void observe(uint32_t accepted_drafts, uint32_t drafted) noexcept;
+
+    uint32_t current_k() const noexcept { return k_; }
+    uint32_t ceiling() const noexcept { return ceiling_; }
+    int32_t  p_ema_q16() const noexcept { return p_; }
+    uint32_t n_obs() const noexcept { return n_; }
+    uint32_t switches() const noexcept { return switches_; }
+
+    bool operator==(const AdaptiveK3Tracker& o) const noexcept {
+        return ceiling_ == o.ceiling_ && k_ == o.k_ && p_ == o.p_ && n_ == o.n_ && switches_ == o.switches_;
+    }
+
+private:
+    uint32_t ceiling_  = 0;
+    uint32_t k_        = 0;
+    int32_t  p_        = kInitQ16;
+    uint32_t n_        = 0;
+    uint32_t switches_ = 0;
+};
+
+// v0.18 rollback toggles (std::getenv on EVERY call, never cached; set, non-empty & != "0" => rollback).
+bool mtp_adapt_k3_v18_enabled() noexcept;   // !STATOR_NO_V18_MTP_ADAPT_K3
+bool suffix_cascade_v18_enabled() noexcept; // !STATOR_NO_V18_SUFFIX_CASCADE
+bool mtp_chain_graph_v18_enabled() noexcept; // !STATOR_NO_V18_MTP_CHAIN_GRAPH
+
+// v0.18 test hook (NOT a tuning knob): STATOR_TEST_V18_MTP_K_CYCLE = "1324" forces the MTP depth of spec step s to
+// digit[s % len] (each digit 1..7, at most kMtpKCycleMax digits), still clamped to the per-step cap. Lets one engine
+// exercise K = 1 <-> 2 <-> 3 <-> 4 switching inside a single request (STATOR_QWEN4_MTP_K is read once at create).
+inline constexpr uint32_t kMtpKCycleMax = 16u;
+struct MtpKCycle {
+    uint32_t len = 0;                 // 0 => unset / invalid (hook inactive)
+    uint8_t  k[kMtpKCycleMax] = {};
+    // Depth for spec step `step` (0 when inactive).
+    uint32_t at(uint64_t step) const noexcept { return len == 0u ? 0u : k[step % len]; }
+};
+// Pure parser: nullptr / "" / any non-digit / digit 0 or > kMaxMtpK / longer than kMtpKCycleMax => len = 0.
+MtpKCycle parse_mtp_k_cycle(const char* value) noexcept;
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.18 Stage-0 suffix-automaton cascade policy (pure; qwen4_graph.cpp::spec_step).
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kSuffixMinDraft = 3u; // fewer confident tokens => fall through to the MTP draft chain
+// Max tokens to request from the automaton this step: min(cap, kMaxSpecDraft) (R = k + 1 <= kRowsPerStepMax).
+constexpr uint32_t suffix_request_cap(uint32_t cap) noexcept { return cap < kMaxSpecDraft ? cap : kMaxSpecDraft; }
+// Drafts actually used: `proposed` (already <= request cap) when >= kSuffixMinDraft, else 0 (MTP fallback).
+constexpr uint32_t suffix_draft_k(uint32_t proposed, uint32_t cap) noexcept {
+    return (proposed >= kSuffixMinDraft && proposed <= suffix_request_cap(cap)) ? proposed : 0u;
+}
+static_assert(kMaxSpecDraft + 1u <= kRowsPerStepMax, "suffix verify rows must fit the R <= 8 verify buffers");
+
+// MTP-plane catch-up after a suffix step that committed `committed_rows` = m + 1 trunk rows at P_c .. P_c + m.
+// The MTP row at position q pairs Xprev(q) with token(q) (prefill convention): q = P_c pairs the OLD spec_xprev with the
+// anchor; q = P_c + i (i >= 1) pairs verify row i - 1 (pre-mixer) with draft d_i (== the committed token). The new
+// spec_xprev is verify row m. Pure description so the property suite can pin the mapping.
+struct MtpCatchupPlan {
+    uint32_t rows       = 0; // MTP rows to encode (== committed_rows)
+    uint32_t pos0       = 0; // first MTP position (== P_c)
+    uint32_t xprev_rows = 0; // verify rows copied behind the old spec_xprev (== rows - 1)
+    uint32_t new_xprev  = 0; // verify row that becomes spec_xprev (== rows - 1)
+};
+constexpr MtpCatchupPlan mtp_catchup_plan(uint32_t p_c, uint32_t committed_rows) noexcept {
+    MtpCatchupPlan pl{};
+    pl.rows       = committed_rows;
+    pl.pos0       = p_c;
+    pl.xprev_rows = committed_rows > 0u ? committed_rows - 1u : 0u;
+    pl.new_xprev  = committed_rows > 0u ? committed_rows - 1u : 0u;
+    return pl;
+}
+
+// v0.18 single-graph MTP draft chain: the graph runner's ONE base Qw4StepCtrl (pos0 = P_c, rows = 1, page table,
+// reserved0 = anchor bits) is expanded ON DEVICE, inside the captured graph, into one Qw4StepCtrl per chain step
+// (pos0 = P_c + j, rows = 1, accepted = 1, sparse = qw4_step_is_sparse(P_c + j, 1, budget_groups)) == exactly the
+// ctrl the per-step draft graph j uploads, plus mtp_pos[0 .. K] and draft_tok[0] = anchor (qw4_mtp_chain_prep).
+inline constexpr uint32_t kMtpChainCtrlBytes  = 128u;                                // == sizeof(Qw4StepCtrl)
+inline constexpr uint32_t kMtpChainBlockBytes = (kMaxMtpK + 1u) * kMtpChainCtrlBytes; // ctrl[0 .. kMaxMtpK]
+// Host mirror of the device per-step derivation (pure; pinned by prop_mtp_parity).
+constexpr uint32_t mtp_chain_step_sparse(uint32_t p_c, uint32_t j, uint32_t budget_groups) noexcept {
+    return ((p_c + j + 1u) / kQsaRatio) > budget_groups ? 1u : 0u;
+}
+// Expands base_ctrl (device Qw4StepCtrl*) into chain_ctrl[0 .. k] (device, kMtpChainBlockBytes) + mtp_pos + draft_tok[0].
+// <<<1, 32>>>, integer only, capturable. k in 1..kMaxMtpK.
+Status dispatch_mtp_chain_ctrl(CudaStream& stream, const void* base_ctrl, const BufferView& chain_ctrl,
+                               const BufferView& mtp_pos, const BufferView& draft_tok, uint32_t k,
+                               uint32_t budget_groups);
+// GraphKey of the chain graph: step_kind kMtpChainStepKind, rows = K, batch_bucket = 1, spec_mode = slot,
+// flags = use_screen | use_nvfp4 << 1 | shortlist_bits << 2 (same encoding as the per-step draft graphs).
+inline constexpr uint8_t kMtpChainStepKind = 5u; // 0 decode, 1 verify, 2 draft, 3 batch decode, 4 commit_verify
+
+// ---------------------------------------------------------------------------------------------------------------
 // v0.17 c = 1 decode fusions (declared here so qwen4_graph.cpp / tests need no new kernels-lane header symbols).
 // ---------------------------------------------------------------------------------------------------------------
 struct HcReadArgs;
@@ -186,6 +315,14 @@ public:
     // Depth for the next step: 0 when disabled, else min(base depth, cap) clamped to >= 1 when cap >= 1.
     // `cap` is the room / token-budget limit the engine already computes (0 => no room => returns 0).
     uint32_t select_k(uint32_t cap = kMaxMtpK) const noexcept;
+    // v0.18: ceiling of a per-request AdaptiveK3Tracker: min(3, engine depth) in the adaptive (env-unset / invalid,
+    // v0.2-on) mode, 0 otherwise (STATOR_QWEN4_MTP_K = 1..7 / 0 and the STATOR_NO_V02_MTP rollback are honoured).
+    uint32_t k3_ceiling() const noexcept {
+        return adaptive_ ? (cfg_.engine_k < AdaptiveK3Tracker::kMaxK3 ? cfg_.engine_k : AdaptiveK3Tracker::kMaxK3) : 0u;
+    }
+    // v0.18: select_k with the per-request K3 controller replacing the v0.9 tracker in adaptive mode (identical to
+    // select_k(cap) whenever k3.ceiling() == 0 or the optimizer is not adaptive).
+    uint32_t select_k_k3(uint32_t cap, const AdaptiveK3Tracker& k3) const noexcept;
     // Feed one step's outcome: `ran_k` is the depth that actually ran (after room/budget clamping).
     void observe(uint32_t accepted_drafts, uint32_t ran_k) noexcept;
     // Slot reset / new request.
