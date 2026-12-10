@@ -831,7 +831,8 @@ cudaError_t launch_hc_up_mix_nvfp4(cudaStream_t s, const Qw4HcUpMixParams& p, co
 // rollback flag clear, rank % 8 == 0, d 16-byte aligned with d_stride % 8 == 0, a_out (if any) 16-byte aligned with
 // a_stride % 8 == 0.
 bool qw4_v18_hc_up_vec_selected(uint32_t rank, uint32_t d_stride, uint32_t a_stride, const void* d, const void* a_out) {
-    return !hc_up_v3_disabled() && ((rank & 7u) == 0u) && ((d_stride & 7u) == 0u) &&
+    // rank >= 8 and a power of two: the kernel indexes with n8 = rank / 8 via shift / mask.
+    return !hc_up_v3_disabled() && (rank >= 8u) && ((rank & (rank - 1u)) == 0u) && ((d_stride & 7u) == 0u) &&
            ((reinterpret_cast<uintptr_t>(d) & 15u) == 0u) &&
            (a_out == nullptr || (((a_stride & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(a_out) & 15u) == 0u)));
 }

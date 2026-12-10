@@ -5085,6 +5085,15 @@ void test_v18_moe_combine_decode() {
 void test_v18_hc_up_v3() {
     std::printf("\n== v0.18 qw4_hc_up_mix_v2<kVec> == v0.17 staging (STATOR_NO_V18_HC_UP_V3=1), 0-bit ==\n");
     EnvRestore e("STATOR_NO_V18_HC_UP_V3");
+    {
+        // Guard self-enforcement: the vector staging needs rank / 8 to be a power of two (shift / mask indexing).
+        alignas(16) static uint16_t dummy[16];
+        e.set(nullptr);
+        report(!stator::qwen4::detail::qw4_v18_hc_up_vec_selected(24u, 24u, 24u, dummy, nullptr) &&
+                   !stator::qwen4::detail::qw4_v18_hc_up_vec_selected(0u, 8u, 8u, dummy, nullptr) &&
+                   stator::qwen4::detail::qw4_v18_hc_up_vec_selected(64u, 64u, 64u, dummy, nullptr),
+               "qw4_v18_hc_up_vec_selected rejects non-power-of-two rank (24) and rank 0, accepts 64");
+    }
     struct Case {
         uint32_t D, hc, rank;
         bool     inj, mirror, st;
@@ -5237,6 +5246,12 @@ void test_v18_gdn_rec_v2() {
         report(bad == 0 && sent == 0, "%s: out + FP32 state_out + tape bitwise vs rollback, R = 1..8: %zu/%zu bad, "
                "%zu sentinels", vr.tag, bad, runs, sent);
     }
+    report(live_toggle_ok("STATOR_NO_V18_GDN_REC_V2", stator::qwen4::detail::qw4_v18_gdn_rec_v2_selected),
+           "qw4_v18_gdn_rec_v2_selected follows STATOR_NO_V18_GDN_REC_V2 live (unset / 0 / empty => on, 1 => off)");
+    e_fast.set("1"); // v0.11 fast path off => the fused kWarps == 8 kernel must not be selected
+    report(!stator::qwen4::detail::qw4_v18_gdn_rec_v2_selected(),
+           "qw4_v18_gdn_rec_v2_selected is false when STATOR_NO_V11_GDN_FAST=1");
+    e_fast.set(nullptr);
     uint32_t          lb = 999u;
     const cudaError_t ce = stator::qwen4::detail::qw4_v18_gdn_recurrent_local_bytes(&lb);
     report(ce == cudaSuccess && lb == 0u, "qw4_gdn_recurrent<8, fused>: localSizeBytes = %u (%s)", lb,
@@ -5333,6 +5348,8 @@ void test_v18_bf16_gemv_v2() {
                "N=%u K=%u: smalln (bf16 / f32 / hc_fuse) + pair bitwise vs rollback, R = 1..8: %zu smalln + %zu pair bad "
                "of %zu, %zu sentinels", N, Kd, bad_s, bad_p, runs, sent);
     }
+    report(live_toggle_ok("STATOR_NO_V18_BF16_GEMV_V2", stator::qwen4::detail::qw4_v18_bf16_gemv_par_selected),
+           "qw4_v18_bf16_gemv_par_selected follows STATOR_NO_V18_BF16_GEMV_V2 live (unset / 0 / empty => on, 1 => off)");
     uint32_t          mx = 999u, nk = 0u;
     const cudaError_t ce = stator::qwen4::detail::qw4_v18_bf16_gemv_local_bytes(&mx, &nk);
     report(ce == cudaSuccess && nk == 6u && mx == 0u, "bf16 gemv v0.18 kernels (%u): max localSizeBytes = %u (%s)", nk,
