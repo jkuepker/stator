@@ -1908,41 +1908,59 @@ __device__ __forceinline__ void hs2_pass0_rows(const uint8_t* q2, const uint8_t*
                 qn = __ldcs(reinterpret_cast<const uint4*>(q2 + uint64_t(row_next) * q_stride) + lane);
                 sn = __ldcs(reinterpret_cast<const uint16_t*>(sb2 + uint64_t(row_next) * sb_stride) + lane);
             }
+            // Register-lean form (no STACK frame at kB = 2): 8 decoded codes live at a time (not 16), per-slot partials
+            // in compile-time-indexed scalars. Per slot b the arithmetic is unchanged: for each 16-code word w,
+            // s = fma chain over elements 0..15 in order from 0; group g = add.rn(s_{2g}, s_{2g+1}); then the h-scaled
+            // fma into acc_g. Every array index below is a compile-time constant (all loops fully unrolled).
             float h0, h1;
             hs2_scales(s2, h0, h1);
-            const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
-            float          sg[kB][2];
+            float sg0[kB]; // 32-group 0 of this chunk: add.rn(S_word0, S_word1)
+            float sg1[kB]; // 32-group 1: add.rn(S_word2, S_word3)
 #pragma unroll
             for (uint32_t b = 0u; b < kB; ++b) {
-                sg[b][0] = 0.0f;
-                sg[b][1] = 0.0f;
+                sg0[b] = 0.0f; // overwritten at wi == 0 for every live slot (no numerical effect)
+                sg1[b] = 0.0f;
             }
 #pragma unroll
             for (uint32_t wi = 0u; wi < 4u; ++wi) {
-                float cf[16];
+                const uint32_t qwrd = wi == 0u ? q.x : (wi == 1u ? q.y : (wi == 2u ? q.z : q.w));
+                float          sw[kB];
 #pragma unroll
-                for (uint32_t e = 0u; e < 16u; ++e) {
-                    cf[e] = hs2_code(qw[wi], e);
+                for (uint32_t b = 0u; b < kB; ++b) {
+                    sw[b] = 0.0f;
+                }
+#pragma unroll
+                for (uint32_t hf = 0u; hf < 2u; ++hf) {
+                    float cf[8];
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        cf[j] = hs2_code(qwrd, 8u * hf + j);
+                    }
+#pragma unroll
+                    for (uint32_t b = 0u; b < kB; ++b) {
+                        if (b < B) {
+                            float xf[8];
+                            qw4_unpack8(xs[b * nx4 + hs2_x16_slot(k, 2u * wi + hf)], xf);
+                            float s = sw[b];
+#pragma unroll
+                            for (uint32_t j = 0u; j < 8u; ++j) {
+                                s = hs_fma(cf[j], xf[j], s);
+                            }
+                            sw[b] = s;
+                        }
+                    }
                 }
 #pragma unroll
                 for (uint32_t b = 0u; b < kB; ++b) {
                     if (b < B) {
-                        float xf[8];
-                        float s = 0.0f;
-                        qw4_unpack8(xs[b * nx4 + hs2_x16_slot(k, 2u * wi)], xf);
-#pragma unroll
-                        for (uint32_t j = 0u; j < 8u; ++j) {
-                            s = hs_fma(cf[j], xf[j], s);
-                        }
-                        qw4_unpack8(xs[b * nx4 + hs2_x16_slot(k, 2u * wi + 1u)], xf);
-#pragma unroll
-                        for (uint32_t j = 0u; j < 8u; ++j) {
-                            s = hs_fma(cf[8u + j], xf[j], s);
-                        }
-                        if ((wi & 1u) == 0u) {
-                            sg[b][wi >> 1] = s;
+                        if (wi == 0u) {
+                            sg0[b] = sw[b];
+                        } else if (wi == 1u) {
+                            sg0[b] = hs_add(sg0[b], sw[b]);
+                        } else if (wi == 2u) {
+                            sg1[b] = sw[b];
                         } else {
-                            sg[b][wi >> 1] = hs_add(sg[b][wi >> 1], s);
+                            sg1[b] = hs_add(sg1[b], sw[b]);
                         }
                     }
                 }
@@ -1950,8 +1968,8 @@ __device__ __forceinline__ void hs2_pass0_rows(const uint8_t* q2, const uint8_t*
 #pragma unroll
             for (uint32_t b = 0u; b < kB; ++b) {
                 if (b < B) {
-                    acc0[b] = hs_fma(h0, sg[b][0], acc0[b]);
-                    acc1[b] = hs_fma(h1, sg[b][1], acc1[b]);
+                    acc0[b] = hs_fma(h0, sg0[b], acc0[b]);
+                    acc1[b] = hs_fma(h1, sg1[b], acc1[b]);
                 }
             }
         }
@@ -2332,15 +2350,25 @@ __global__ void qw4_head_screen_quant_2bit_v18(const uint16_t* w, uint8_t* q2, u
         sb2[uint64_t(row) * ngrp + g]                                = static_cast<uint8_t>(best_code);
 
         // Exact FP64 residual of the stored codes (c * e4m3 * s2 is exact; one FP64 rounding in the difference).
-        const double h = hs_f2d(qw4_e4m3_to_f32(best_code)) * dsrow;
+        // se / sw are only ever indexed by compile-time constants (predicated per-chunk updates) so they stay in
+        // registers (a runtime-indexed se[chunk] forces the 8 doubles into a 64-byte local stack frame). Each se[c] /
+        // sw[c] receives exactly the same sequence of FP64 adds as a direct se[chunk] += ... (bitwise-identical coeff2).
+        const double   h      = hs_f2d(qw4_e4m3_to_f32(best_code)) * dsrow;
+        const uint32_t ch_lo  = hs_blk_chunk(2u * g, nblk);      // 16-block of elements 0..15 of this 32-group
+        const uint32_t ch_hi  = hs_blk_chunk(2u * g + 1u, nblk); // 16-block of elements 16..31
 #pragma unroll
         for (uint32_t e = 0u; e < 32u; ++e) {
             const uint32_t q     = ((e < 16u ? best_lo : best_hi) >> (2u * (e & 15u))) & 3u;
             const double   wd    = hs_f2d(wv[e]);
             const double   de    = wd - double(int32_t(2u * q) - 3) * h;
-            const uint32_t chunk = hs_blk_chunk((g * 32u + e) >> 4, nblk);
-            se[chunk] += de * de;
-            sw[chunk] += wd * wd;
+            const uint32_t chunk = e < 16u ? ch_lo : ch_hi;
+#pragma unroll
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                if (c == chunk) {
+                    se[c] += de * de;
+                    sw[c] += wd * wd;
+                }
+            }
         }
     }
 
