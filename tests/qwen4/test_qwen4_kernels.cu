@@ -25,6 +25,7 @@
 #include "models/qwen4/kernels/qw4_graph_ctrl.cuh"
 #include "models/qwen4/kernels/qw4_nvfp4_dispatch.hpp"
 #include "models/qwen4/qwen4_batch_decode.hpp"
+#include "models/qwen4/qwen4_mtp_opt.hpp" // hc_up_mix_v2 / hc_up_mix_v2_max_local_bytes
 
 #include "stator/cuda_ctx.hpp"
 
@@ -49,6 +50,22 @@
 
 using namespace stator;
 using namespace stator::qwen4;
+
+// v0.18 LOCAL: 0 probes. Without -rdc only the defining TU can name a __global__ symbol, so each owned .cu exports a
+// tiny host hook that returns cudaFuncAttributes::localSizeBytes of its v0.18 kernels.
+namespace stator::qwen4::detail {
+cudaError_t qw4_v18_moe_combine_dec8_local_bytes(uint32_t* local_bytes);        // qwen4_kernels.cu
+cudaError_t qw4_v18_gdn_recurrent_local_bytes(uint32_t* local_bytes);           // qw4_gdn_exact.cu
+cudaError_t qw4_v18_bf16_gemv_local_bytes(uint32_t* max_local, uint32_t* n_kernels); // qw4_bf16_gemv_exact.cu
+// The exact dispatch predicates the launchers call (so the tests assert the guards, not only that two launches agree).
+bool qw4_v18_moe_combine_dec8_selected(uint32_t rows, uint32_t top_k, uint32_t d_model, uint32_t out_stride,
+                                       uint32_t shared_stride, bool has_shared, bool hc_fuse, uint32_t hc_row_stride,
+                                       const void* y, const void* sh, const void* out, const void* hc_x); // qwen4_kernels.cu
+bool qw4_v18_hc_up_vec_selected(uint32_t rank, uint32_t d_stride, uint32_t a_stride, const void* d,
+                                const void* a_out);                                                      // qw4_norm_hc_exact.cu
+bool qw4_v18_gdn_rec_v2_selected();                                                                      // qw4_gdn_exact.cu
+bool qw4_v18_bf16_gemv_par_selected();                                                                   // qw4_bf16_gemv_exact.cu
+} // namespace stator::qwen4::detail
 
 namespace {
 
@@ -4940,6 +4957,396 @@ void test_v17_all() {
 }
 
 // =========================================================================================================
+// v0.18: 0-bit parity of the four decode-tail speedups against their live rollback flags. Every kernel pair is run
+// twice on identical inputs: STATOR_NO_V18_<X>=1 (the untouched v0.17 kernel) and the flag unset (v0.18 kernel); the
+// flag is re-read by std::getenv on every dispatch, so toggling setenv / unsetenv between the two launches selects
+// the kernel. Outputs are pre-filled with the 0xFF sentinel and compared over the WHOLE buffer (memcmp), so a stray
+// or missing store shows up as a diff. Misaligned (+2 B / +4 B) pointer cases exercise the clean fallbacks.
+// =========================================================================================================
+Buf make_buf_at(const void* src, size_t bytes, size_t off) {
+    Buf b = make_buf(bytes + off + 32);
+    std::memcpy(static_cast<uint8_t*>(b.cb.host_ptr) + off, src, bytes);
+    return b;
+}
+
+const uint16_t* u16_at(const Buf& b, size_t off_bytes) {
+    return reinterpret_cast<const uint16_t*>(b.as<uint8_t>() + off_bytes);
+}
+
+const void* dev_ptr_of(const BufferView& v) { return reinterpret_cast<const void*>(static_cast<uintptr_t>(v.dev_addr)); }
+
+// Live-toggle check of a `selected()` predicate that depends only on its rollback env var (unset / "0" => on,
+// "1" => off), restoring the previous value afterwards. Guards against a vacuous parity test (both launches old).
+bool live_toggle_ok(const char* env_name, bool (*selected)()) {
+    EnvRestore er(env_name);
+    er.set(nullptr);
+    const bool on_unset = selected();
+    er.set("1");
+    const bool off_one = !selected();
+    er.set("0");
+    const bool on_zero = selected();
+    er.set("");
+    const bool on_empty = selected();
+    er.set(nullptr);
+    return on_unset && off_one && on_zero && on_empty && selected();
+}
+
+void test_v18_moe_combine_decode() {
+    std::printf("\n== v0.18 qw4_moe_combine_dec8 == qw4_moe_combine (STATOR_NO_V18_MOE_COMBINE_DECODE=1), R = 1..8, 0-bit ==\n");
+    EnvRestore e("STATOR_NO_V18_MOE_COMBINE_DECODE");
+    // Pin the reference to the ORIGINAL scalar qw4_moe_combine: without this the rollback run of an aligned R = 8 call
+    // would take the v0.12 qw4_moe_combine_vec8 kernel instead (dec8 ignores this flag, so the v0.18 run is unaffected).
+    EnvRestore e12("STATOR_NO_V12_MOE_COMBINE_VEC");
+    e12.set("1");
+    const uint32_t Ds[] = {2048u, 256u, 200u}; // 200 % 8 != 0 => fallback to the scalar kernel
+    const uint32_t Ks[] = {1u, 2u, 3u, 5u, 8u, 9u, 16u}; // top_k 9 / 16 => fallback (dec8 holds <= 8 experts)
+    constexpr uint32_t HC = 4u;
+    for (const uint32_t D : Ds) {
+        size_t bad = 0, runs = 0, sent = 0, guard_bad = 0, dec8_runs = 0;
+        for (uint32_t R = 1; R <= 8; ++R) {
+            for (uint32_t flags = 0; flags < 8; ++flags) {
+                const bool shared = (flags & 1u) != 0u, hf = (flags & 2u) != 0u, hcf = (flags & 4u) != 0u;
+                const uint32_t Kt = Ks[irand(0, 6)];
+                for (const uint32_t off : {0u, 2u}) { // +2 B: y / out misaligned => fallback
+                    if (off != 0u && !(D == 2048u && (R == 1u || R == 4u || R == 8u))) continue;
+                    auto yv = rand_bf16(size_t(R) * Kt * D, -4.0f, 4.0f);
+                    yv[0] = 0x8000u; // -0
+                    if (yv.size() > 3) {
+                        yv[1] = f2bf(60000.0f);
+                        yv[2] = f2bf(-60000.0f);
+                        yv[3] = 0x0001u; // subnormal
+                    }
+                    std::vector<int32_t> ids(size_t(R) * Kt);
+                    for (uint32_t r = 0; r < R; ++r) {
+                        std::vector<int32_t> perm(256);
+                        std::iota(perm.begin(), perm.end(), 0);
+                        std::shuffle(perm.begin(), perm.end(), g_rng);
+                        for (uint32_t k = 0; k < Kt; ++k) ids[size_t(r) * Kt + k] = perm[k];
+                    }
+                    const auto shv = rand_bf16(size_t(R) * D, -2.0f, 2.0f);
+                    const auto gt  = rand_bf16(R, -3.0f, 3.0f);
+                    const auto hx0 = rand_bf16(size_t(R) * HC * D, -2.0f, 2.0f);
+                    const auto inj = rand_bf16(size_t(R) * HC, 0.0f, 2.0f);
+                    const Buf by = make_buf_at(yv.data(), yv.size() * 2u, off);
+                    const Buf bi = make_buf_from(ids), bs = make_buf_from(shv), bg = make_buf_from(gt),
+                              bj = make_buf_from(inj);
+                    const size_t obytes = size_t(R) * D * 2u + off + 32u;
+                    Buf          bo[2]  = {make_buf(obytes), make_buf(obytes)};
+                    Buf          bh[2]  = {make_buf_from(hx0), make_buf_from(hx0)};
+                    bool         ran_ok = true;
+                    for (int v = 0; v < 2; ++v) {
+                        e.set(v == 0 ? "1" : nullptr); // v == 0: rollback (original kernel); v == 1: v0.18 dispatch
+                        {   // the guard itself: dec8 iff flag clear && D % 8 == 0 && top_k <= 8 && aligned (off == 0)
+                            const bool sel  = stator::qwen4::detail::qw4_v18_moe_combine_dec8_selected(
+                                R, Kt, D, D, D, shared, hcf, HC * D, dev_ptr_of(by.from(off)), dev_ptr_of(bs.view()),
+                                dev_ptr_of(bo[v].from(off)), dev_ptr_of(bh[v].view()));
+                            const bool want = (v == 1) && (D % 8u == 0u) && (Kt <= 8u) && (off == 0u);
+                            guard_bad += (sel != want);
+                            dec8_runs += (v == 1 && sel);
+                        }
+                        fill_sentinel(bo[v]);
+                        const Status st = run_frame([&](CudaStream& s) {
+                            MoeCombineArgs a;
+                            a.y_experts = by.from(off); a.ids = bi.view(); a.shared = bs.view();
+                            a.shared_gate = bg.view(); a.out = bo[v].from(off); a.hc_x = bh[v].view();
+                            a.hc_inj = bj.view();
+                            a.rows = R; a.top_k = Kt; a.d_model = D; a.has_shared = shared; a.hf_bitwise = hf;
+                            a.hc_fuse = hcf; a.hc_count = HC;
+                            return K().moe_combine(s, a);
+                        });
+                        if (!st.ok()) {
+                            ran_ok = false;
+                            std::printf("    [error] moe_combine D=%u R=%u K=%u: %s\n", D, R, Kt, st.message.c_str());
+                        }
+                    }
+                    e.set(nullptr);
+                    ++runs;
+                    sent += count_sentinel_u16(u16_at(bo[1], off), size_t(R) * D);
+                    const bool same = ran_ok && same_bytes(bo[0].as<uint8_t>(), bo[1].as<uint8_t>(), obytes) &&
+                                      same_bytes(bh[0].as<uint8_t>(), bh[1].as<uint8_t>(), size_t(R) * HC * D * 2u);
+                    if (!same) {
+                        ++bad;
+                        std::printf("    [mismatch] D=%u R=%u top_k=%u shared=%d hf=%d hc_fuse=%d off=%u\n", D, R, Kt,
+                                    shared, hf, hcf, off);
+                    }
+                }
+            }
+        }
+        report(bad == 0 && sent == 0 && guard_bad == 0 && (D % 8u != 0u || dec8_runs > 0),
+               "D=%u: dec8 (flag unset) == original scalar kernel (=1) bitwise over out + hc_x: %zu/%zu bad, %zu "
+               "sentinels; dispatch guard wrong in %zu launches, dec8 actually taken in %zu runs", D, bad, runs, sent,
+               guard_bad, dec8_runs);
+    }
+    uint32_t           lb = 999u;
+    const cudaError_t  ce = stator::qwen4::detail::qw4_v18_moe_combine_dec8_local_bytes(&lb);
+    report(ce == cudaSuccess && lb == 0u, "qw4_moe_combine_dec8: localSizeBytes = %u (%s)", lb, cudaGetErrorString(ce));
+}
+
+void test_v18_hc_up_v3() {
+    std::printf("\n== v0.18 qw4_hc_up_mix_v2<kVec> == v0.17 staging (STATOR_NO_V18_HC_UP_V3=1), 0-bit ==\n");
+    EnvRestore e("STATOR_NO_V18_HC_UP_V3");
+    struct Case {
+        uint32_t D, hc, rank;
+        bool     inj, mirror, st;
+        uint32_t d_off, a_off; // byte offsets of d / a_out (2 => 16-byte misaligned => scalar fallback)
+        const char* tag;
+    };
+    const Case cases[] = {
+        {2048, 4, 64,  true,  true,  true,  0,  0, "D=2048 hc=4 rank=64 mirror inj"},
+        {2048, 4, 128, true,  true,  false, 0,  0, "D=2048 hc=4 rank=128 mirror inj tensor_scale"},
+        {2048, 4, 256, true,  true,  true,  0,  0, "D=2048 hc=4 rank=256 mirror inj"},
+        {2048, 4, 512, true,  true,  true,  16, 0, "D=2048 hc=4 rank=512 d+16B"},
+        {2048, 8, 256, false, true,  true,  0,  0, "D=2048 hc=8 rank=256 mirror no-inj"},
+        {2048, 4, 128, true,  false, true,  0,  0, "D=2048 hc=4 rank=128 no-mirror"},
+        {200,  3, 128, true,  true,  true,  0,  0, "D=200 (tail) hc=3 rank=128"},
+        {40,   8, 512, true,  true,  false, 0,  0, "D=40 (tail) hc=8 rank=512"},
+        {2048, 4, 256, true,  true,  true,  2,  0, "D=2048 hc=4 rank=256 d+2B (fallback)"},
+        {2048, 4, 256, true,  true,  true,  0,  2, "D=2048 hc=4 rank=256 a_out+2B (fallback)"},
+    };
+    const uint32_t Rs[] = {1, 2, 3, 4, 5, 8};
+    std::mt19937_64 rng(0x5631385F4843ULL);
+    for (const Case& c : cases) {
+        const uint32_t Wn = c.hc * c.D, Kr = c.rank;
+        std::vector<uint8_t> w(size_t(Wn) * (Kr / 2u)), sb(size_t(Wn) * (Kr / 16u));
+        {
+            std::uniform_int_distribution<int> d8(0, 255), s(0, 1), ex(0, 14), m(0, 7);
+            for (auto& b : w) b = uint8_t(d8(rng));
+            for (auto& b : sb) b = uint8_t((s(rng) << 7) | (ex(rng) << 3) | m(rng)); // finite E4M3
+        }
+        const std::vector<float> stv = {0.0625f};
+        const Buf bw = make_buf_from(w), bsb = make_buf_from(sb), bst = make_buf_from(stv);
+        size_t bad = 0, runs = 0, sent = 0, guard_bad = 0;
+        for (const uint32_t R : Rs) {
+            auto dv = rand_bf16(size_t(R) * Kr, -6.0f, 6.0f);
+            dv[0] = 0x8000u; // -0
+            dv[1] = f2bf(30.0f);
+            dv[2] = f2bf(-30.0f); // silu underflow tail
+            const auto raw = rand_bf16(size_t(R) * c.hc, -3.0f, 3.0f);
+            const auto nrm = rand_bf16(size_t(R) * Wn, -4.0f, 4.0f);
+            const Buf  bd = make_buf_at(dv.data(), dv.size() * 2u, c.d_off), br = make_buf_from(raw),
+                       bn = make_buf_from(nrm);
+            const size_t abytes = size_t(R) * Kr * 2u + c.a_off + 32u;
+            Buf          bx[2]  = {make_buf(size_t(R) * c.D * 2u), make_buf(size_t(R) * c.D * 2u)};
+            Buf          bj[2]  = {make_buf(size_t(R) * c.hc * 2u), make_buf(size_t(R) * c.hc * 2u)};
+            Buf          ba[2]  = {make_buf(abytes), make_buf(abytes)};
+            bool         ran_ok = true;
+            for (int v = 0; v < 2; ++v) {
+                e.set(v == 0 ? "1" : nullptr);
+                {   // the guard itself: vector staging iff flag clear && d 16-byte aligned && (no mirror || a_out aligned)
+                    const bool sel  = stator::qwen4::detail::qw4_v18_hc_up_vec_selected(
+                        Kr, Kr, Kr, dev_ptr_of(bd.from(c.d_off)), c.mirror ? dev_ptr_of(ba[v].from(c.a_off)) : nullptr);
+                    const bool want = (v == 1) && (c.d_off % 16u == 0u) && (!c.mirror || c.a_off % 16u == 0u);
+                    guard_bad += (sel != want);
+                }
+                fill_sentinel(bx[v]);
+                fill_sentinel(bj[v]);
+                fill_sentinel(ba[v]);
+                const Status st = run_frame([&](CudaStream& s) {
+                    HcReadArgs act{};
+                    act.d = bd.from(c.d_off); act.rows = R; act.rank = Kr; act.hc_count = c.hc; act.has_inj = c.inj;
+                    if (c.mirror) act.a = ba[v].from(c.a_off);
+                    if (c.inj) { act.inj_raw = br.view(); act.inj = bj[v].view(); }
+                    HcUpMixNvfp4Args up{};
+                    up.w_up = bw.view(); up.s_block = bsb.view();
+                    if (c.st) up.s_tensor = bst.view();
+                    up.tensor_scale = 0.75f;
+                    up.normed = bn.view(); up.x_in = bx[v].view();
+                    up.rows = R; up.d_model = c.D; up.hc_count = c.hc; up.rank = Kr;
+                    return stator::qwen4::hc_up_mix_v2(s, act, up);
+                });
+                if (!st.ok()) {
+                    ran_ok = false;
+                    std::printf("    [error] hc_up_mix_v2 %s R=%u: %s\n", c.tag, R, st.message.c_str());
+                }
+            }
+            e.set(nullptr);
+            ++runs;
+            sent += count_sentinel_u16(bx[1].as<uint16_t>(), size_t(R) * c.D);
+            const bool same = ran_ok && same_bytes(bx[0].as<uint8_t>(), bx[1].as<uint8_t>(), size_t(R) * c.D * 2u) &&
+                              same_bytes(ba[0].as<uint8_t>(), ba[1].as<uint8_t>(), abytes) &&
+                              same_bytes(bj[0].as<uint8_t>(), bj[1].as<uint8_t>(), size_t(R) * c.hc * 2u);
+            if (!same) {
+                ++bad;
+                std::printf("    [mismatch] %s R=%u\n", c.tag, R);
+            }
+        }
+        report(bad == 0 && sent == 0 && guard_bad == 0,
+               "%s: x_in + a mirror + inj bitwise vs rollback, R = {1,2,3,4,5,8}: %zu/%zu bad, %zu sentinels; "
+               "vec-staging guard wrong in %zu launches", c.tag, bad, runs, sent, guard_bad);
+    }
+    uint32_t     mx = 999u;
+    const Status st = stator::qwen4::hc_up_mix_v2_max_local_bytes(&mx);
+    report(st.ok() && mx == 0u, "qw4_hc_up_mix_v2 <4|8> x <scalar|vec> staging: max localSizeBytes = %u (%s)", mx,
+           st.message.c_str());
+}
+
+void test_v18_gdn_rec_v2() {
+    std::printf("\n== v0.18 qw4_gdn_recurrent<8, fused> == qw4_gdn_recurrent<8> (STATOR_NO_V18_GDN_REC_V2=1), 0-bit ==\n");
+    EnvRestore e("STATOR_NO_V18_GDN_REC_V2"), e_fast("STATOR_NO_V11_GDN_FAST");
+    e_fast.set(nullptr); // the fused kernel is a kWarps == 8 variant: keep the v0.11 fast path selected
+    const uint32_t Hv = kHv, Hk = kHk, TR = gdn_tape_row_bytes(Hk, Hv);
+    const size_t   SN = size_t(Hv) * kDk * kDk;
+    struct Var { bool write_out; uint32_t q_off, s_off; const char* tag; };
+    const Var vars[] = {
+        {true, 0, 0, "out+tape aligned"}, {false, 0, 0, "state+tape only"}, {true, 2, 4, "qkv+2B / state+4B (fallbacks)"},
+    };
+    for (const Var& vr : vars) {
+        size_t bad = 0, runs = 0, sent = 0;
+        for (uint32_t R = 1; R <= 8; ++R) {
+            const GdnInputs in = make_gdn_inputs(R, Hv, Hk, true);
+            std::vector<float> S0(SN);
+            for (auto& x : S0) x = urand(-0.1f, 0.1f);
+            const bool tape_on = R > 1;
+            const Buf  bq = make_buf_at(in.qkv.data(), in.qkv.size() * 2u, vr.q_off), bb = make_buf_from(in.beta),
+                       bg = make_buf_from(in.g), bs0 = make_buf_at(S0.data(), SN * 4u, vr.s_off);
+            const size_t sbytes = SN * 4u + vr.s_off + 32u, obytes = size_t(R) * Hv * kDk * 2u,
+                         tbytes = size_t(std::max<uint32_t>(R - 1u, 1u)) * TR;
+            Buf bso[2] = {make_buf(sbytes), make_buf(sbytes)}, bo[2] = {make_buf(obytes), make_buf(obytes)},
+                bt[2] = {make_buf(tbytes), make_buf(tbytes)};
+            bool ran_ok = true;
+            for (int v = 0; v < 2; ++v) {
+                e.set(v == 0 ? "1" : nullptr);
+                fill_sentinel(bso[v]);
+                fill_sentinel(bo[v]);
+                fill_sentinel(bt[v]);
+                const Status st = run_frame([&](CudaStream& s) {
+                    GdnRecurrentArgs a;
+                    a.qkv = bq.from(vr.q_off); a.beta = bb.view(); a.g = bg.view(); a.state_in = bs0.from(vr.s_off);
+                    a.state_out = bso[v].from(vr.s_off); a.out = bo[v].view(); a.tape = bt[v].view();
+                    a.rows = R; a.hv = Hv; a.hk = Hk; a.write_out = vr.write_out; a.write_tape = tape_on;
+                    a.tape_row_bytes = TR;
+                    return K().gdn_recurrent(s, a);
+                });
+                if (!st.ok()) {
+                    ran_ok = false;
+                    std::printf("    [error] gdn_recurrent R=%u: %s\n", R, st.message.c_str());
+                }
+            }
+            e.set(nullptr);
+            ++runs;
+            if (vr.write_out) sent += count_sentinel_u16(bo[1].as<uint16_t>(), size_t(R) * Hv * kDk);
+            sent += count_sentinel_u32(reinterpret_cast<const uint32_t*>(bso[1].as<uint8_t>() + vr.s_off), SN);
+            const bool same = ran_ok && same_bytes(bso[0].as<uint8_t>(), bso[1].as<uint8_t>(), sbytes) &&
+                              same_bytes(bo[0].as<uint8_t>(), bo[1].as<uint8_t>(), obytes) &&
+                              same_bytes(bt[0].as<uint8_t>(), bt[1].as<uint8_t>(), tbytes);
+            if (!same) {
+                ++bad;
+                std::printf("    [mismatch] %s R=%u\n", vr.tag, R);
+            }
+        }
+        report(bad == 0 && sent == 0, "%s: out + FP32 state_out + tape bitwise vs rollback, R = 1..8: %zu/%zu bad, "
+               "%zu sentinels", vr.tag, bad, runs, sent);
+    }
+    uint32_t          lb = 999u;
+    const cudaError_t ce = stator::qwen4::detail::qw4_v18_gdn_recurrent_local_bytes(&lb);
+    report(ce == cudaSuccess && lb == 0u, "qw4_gdn_recurrent<8, fused>: localSizeBytes = %u (%s)", lb,
+           cudaGetErrorString(ce));
+}
+
+void test_v18_bf16_gemv_v2() {
+    std::printf("\n== v0.18 qw4_bf16_gemv_smalln / _pair <MAX_R, parallel epilogue> == rollback (STATOR_NO_V18_BF16_GEMV_V2=1), 0-bit ==\n");
+    EnvRestore e("STATOR_NO_V18_BF16_GEMV_V2");
+    const uint32_t shapes[][2] = {{64, 2048}, {512, 1024}, {8, 4096}, {257, 1544}}; // {n, k}; n <= 512, k >= 1024
+    constexpr uint32_t HC = 4u;
+    for (const auto& sh : shapes) {
+        const uint32_t N = sh[0], Kd = sh[1];
+        const float    ws = 1.7f / std::sqrt(float(Kd));
+        const auto     w0 = rand_bf16(size_t(N) * Kd, -ws, ws);
+        const uint32_t N1 = N / 2u + 1u;
+        const auto     w1 = rand_bf16(size_t(N1) * Kd, -ws, ws);
+        const auto     xv = rand_bf16(size_t(8) * Kd, -2.0f, 2.0f);
+        const Buf      bw0 = make_buf_from(w0), bw1 = make_buf_from(w1);
+        size_t bad_s = 0, bad_p = 0, runs = 0, sent = 0;
+        for (uint32_t R = 1; R <= 8; ++R) {
+            const uint32_t xoff = (R == 3u) ? 16u : 0u; // 16-byte aligned but not 256-byte aligned
+            const Buf      bx   = make_buf_at(xv.data(), size_t(R) * Kd * 2u, xoff);
+            const auto     hx0  = rand_bf16(size_t(R) * HC * N, -2.0f, 2.0f);
+            const auto     inj  = rand_bf16(size_t(R) * HC, 0.0f, 2.0f);
+            const Buf      bj   = make_buf_from(inj);
+            // smalln: 0 = BF16, 1 = F32, 2 = BF16 + fused HcWrite.
+            for (uint32_t mode = 0; mode < 3u; ++mode) {
+                const size_t ybytes = size_t(R) * N * (mode == 1u ? 4u : 2u);
+                Buf          by[2]  = {make_buf(ybytes), make_buf(ybytes)};
+                Buf          bh[2]  = {make_buf_from(hx0), make_buf_from(hx0)};
+                bool         ran_ok = true;
+                for (int v = 0; v < 2; ++v) {
+                    e.set(v == 0 ? "1" : nullptr);
+                    fill_sentinel(by[v]);
+                    const Status st = run_frame([&](CudaStream& s) {
+                        Bf16GemvArgs a;
+                        a.x = bx.from(xoff); a.w = bw0.view(); a.y = by[v].view(); a.rows = R; a.n = N; a.k = Kd;
+                        a.out_f32 = (mode == 1u);
+                        if (mode == 2u) {
+                            a.hc_fuse = true; a.hc_count = HC; a.hc_x = bh[v].view(); a.hc_inj = bj.view();
+                        }
+                        return K().bf16_gemv(s, a);
+                    });
+                    if (!st.ok()) {
+                        ran_ok = false;
+                        std::printf("    [error] bf16_gemv N=%u K=%u R=%u: %s\n", N, Kd, R, st.message.c_str());
+                    }
+                }
+                e.set(nullptr);
+                ++runs;
+                sent += (mode == 1u) ? count_sentinel_u32(by[1].as<uint32_t>(), size_t(R) * N)
+                                     : count_sentinel_u16(by[1].as<uint16_t>(), size_t(R) * N);
+                const bool same = ran_ok && same_bytes(by[0].as<uint8_t>(), by[1].as<uint8_t>(), ybytes) &&
+                                  same_bytes(bh[0].as<uint8_t>(), bh[1].as<uint8_t>(), size_t(R) * HC * N * 2u);
+                if (!same) {
+                    ++bad_s;
+                    std::printf("    [mismatch] smalln N=%u K=%u R=%u mode=%u\n", N, Kd, R, mode);
+                }
+            }
+            // pair (y0 = W0 . x, y1 = W1 . x), BF16 only.
+            {
+                const size_t y0b = size_t(R) * N * 2u, y1b = size_t(R) * N1 * 2u;
+                Buf          b0[2] = {make_buf(y0b), make_buf(y0b)}, b1[2] = {make_buf(y1b), make_buf(y1b)};
+                bool         ran_ok = true;
+                for (int v = 0; v < 2; ++v) {
+                    e.set(v == 0 ? "1" : nullptr);
+                    fill_sentinel(b0[v]);
+                    fill_sentinel(b1[v]);
+                    const Status st = run_frame([&](CudaStream& s) {
+                        Bf16GemvPairArgs a;
+                        a.x = bx.from(xoff); a.w0 = bw0.view(); a.w1 = bw1.view(); a.y0 = b0[v].view();
+                        a.y1 = b1[v].view(); a.rows = R; a.n0 = N; a.n1 = N1; a.k = Kd;
+                        return K().bf16_gemv_pair(s, a);
+                    });
+                    if (!st.ok()) {
+                        ran_ok = false;
+                        std::printf("    [error] bf16_gemv_pair N=%u K=%u R=%u: %s\n", N, Kd, R, st.message.c_str());
+                    }
+                }
+                e.set(nullptr);
+                ++runs;
+                sent += count_sentinel_u16(b0[1].as<uint16_t>(), size_t(R) * N) +
+                        count_sentinel_u16(b1[1].as<uint16_t>(), size_t(R) * N1);
+                const bool same = ran_ok && same_bytes(b0[0].as<uint8_t>(), b0[1].as<uint8_t>(), y0b) &&
+                                  same_bytes(b1[0].as<uint8_t>(), b1[1].as<uint8_t>(), y1b);
+                if (!same) {
+                    ++bad_p;
+                    std::printf("    [mismatch] pair N=%u K=%u R=%u\n", N, Kd, R);
+                }
+            }
+        }
+        report(bad_s == 0 && bad_p == 0 && sent == 0,
+               "N=%u K=%u: smalln (bf16 / f32 / hc_fuse) + pair bitwise vs rollback, R = 1..8: %zu smalln + %zu pair bad "
+               "of %zu, %zu sentinels", N, Kd, bad_s, bad_p, runs, sent);
+    }
+    uint32_t          mx = 999u, nk = 0u;
+    const cudaError_t ce = stator::qwen4::detail::qw4_v18_bf16_gemv_local_bytes(&mx, &nk);
+    report(ce == cudaSuccess && nk == 6u && mx == 0u, "bf16 gemv v0.18 kernels (%u): max localSizeBytes = %u (%s)", nk,
+           mx, cudaGetErrorString(ce));
+}
+
+void test_v18_all() {
+    test_v18_moe_combine_decode();
+    test_v18_hc_up_v3();
+    test_v18_gdn_rec_v2();
+    test_v18_bf16_gemv_v2();
+}
+
+// =========================================================================================================
 // Test table (same order and filter names as the Metal .mm). `cpu` parts run before the device probe; `mm` is
 // the number of checks the Metal suite performs for that test (cpu + gpu parts; parity is printed at the end).
 // =========================================================================================================
@@ -4982,6 +5389,7 @@ const TestEntry kTests[] = {
     {"hc_up_mix_v11", "test_v11_hc_up_mix", nullptr, test_v11_hc_up_mix, 9},
     {"headscreen_v12", "test_v12_headscreen_fast", test_v12_headscreen_env_cpu, test_v12_headscreen_fast, 23},
     {"fp8row_v17", "test_v17_all", nullptr, test_v17_all, 0},
+    {"decode_tail_v18", "test_v18_all", nullptr, test_v18_all, 0},
 };
 constexpr size_t kNumTests = sizeof(kTests) / sizeof(kTests[0]);
 

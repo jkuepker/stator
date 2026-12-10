@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -308,6 +309,192 @@ __global__ void qw4_philox_fill(uint4* out, Qw4PhiloxParams p) {
         return;
     }
     out[i] = qw4_philox4x32_10(make_uint4(p.ctr_x0 + i, p.ctr_y, p.ctr_z, p.ctr_w), make_uint2(p.key_lo, p.key_hi));
+}
+
+// =================================================================================================================
+// v0.18 qw4_moe_combine_dec8 (rollback: STATOR_NO_V18_MOE_COMBINE_DECODE=1 -> detail::launch_moe_combine unchanged).
+// Decode / verify combine for rows R = 1..8 and top_k <= 8 (the v0.12 vec8 kernel only engages for rows >= 8, so R = 1..7
+// ran the unvectorised scalar kernel). Grid (ceil((D / 8) / 256), R) x 256. One thread owns 8 contiguous columns:
+// every routed-expert 16-byte slice (<= 8) and the shared-expert slice are issued up front (compile-time-unrolled i < 8
+// with a block-uniform i < K guard => register arrays only, LOCAL: 0), then accumulated in exactly the original order:
+//   acc = 0; for i in ascending expert-id slots: acc = fadd_rn(acc, y_i) [hf_bitwise: acc = rA(fadd_rn(acc, y_i))]
+//   shv = rA(fmul_rn(sigma_s, sh));  out = rA(fadd_rn(acc, shv));  hc_fuse: X_s <- qw4_hc_write_elem(X_s, out, inj_s)
+// followed by ONE 16-byte coalesced store of `out` (and one 16-byte read-modify-write per HC stream). Bitwise ==
+// qw4_moe_combine (qw4_fp8b128_moe_exact.cu): same slot order (ascending expert id, insertion sort by id), same FP32
+// add order, same BF16 rounding. The setup below is a verbatim copy of qw4m_combine_setup (that TU's helper is
+// file-local).
+// =================================================================================================================
+inline constexpr uint32_t kQw4CombineDecMaxK = 8u;
+
+__device__ __forceinline__ void qw4_combine_dec_setup(const int32_t* ids, const uint16_t* gate, uint32_t r, uint32_t K,
+                                                      const Qw4MoeCombineParams& p, uint32_t* s_ord, int32_t* s_key,
+                                                      float* s_sig) {
+    if (threadIdx.x == 0u) {
+        for (uint32_t s = 0u; s < K; ++s) {
+            const int32_t e = ids[uint64_t(r) * K + s];
+            uint32_t      j = s;
+            while (j > 0u && s_key[j - 1u] > e) {
+                s_key[j] = s_key[j - 1u];
+                s_ord[j] = s_ord[j - 1u];
+                --j;
+            }
+            s_key[j] = e;
+            s_ord[j] = s;
+        }
+        *s_sig = (p.has_shared != 0u) ? qw4_rA(qw4_sigmoid(qw4_bf2f(gate[uint64_t(r) * p.gate_stride]))) : 0.0f;
+    }
+    __syncthreads();
+}
+
+__global__ void qw4_moe_combine_dec8(const uint16_t* y, const int32_t* ids, const uint16_t* sh, const uint16_t* gate,
+                                     uint16_t* out, uint16_t* hc_x, const uint16_t* hc_inj, Qw4MoeCombineParams p) {
+    const uint32_t r = blockIdx.y;
+    if (r >= p.rows) {
+        return; // block-uniform
+    }
+    const uint32_t K = qw4_minu(p.top_k, kQw4CombineDecMaxK); // launcher guarantees top_k <= 8
+
+    __shared__ uint32_t s_ord[16];
+    __shared__ int32_t  s_key[16];
+    __shared__ float    s_sig;
+    qw4_combine_dec_setup(ids, gate, r, K, p, s_ord, s_key, &s_sig);
+
+    const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (p.d_model >> 3)) {
+        return;
+    }
+    const uint32_t d8 = t * 8u;
+
+    uint4 y4[kQw4CombineDecMaxK];
+#pragma unroll
+    for (uint32_t i = 0u; i < kQw4CombineDecMaxK; ++i) {
+        y4[i] = make_uint4(0u, 0u, 0u, 0u);
+        if (i < K) {
+            y4[i] = *reinterpret_cast<const uint4*>(y + (uint64_t(r) * K + s_ord[i]) * p.d_model + d8);
+        }
+    }
+    uint4 sh4 = make_uint4(0u, 0u, 0u, 0u);
+    if (p.has_shared != 0u) {
+        sh4 = *reinterpret_cast<const uint4*>(sh + uint64_t(r) * p.shared_stride + d8);
+    }
+
+    float shv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (p.has_shared != 0u) {
+        float shf[8];
+        qw4_unpack8(sh4, shf);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            shv[j] = qw4_rA(__fmul_rn(s_sig, shf[j]));
+        }
+    }
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (p.hf_bitwise != 0u) {
+#pragma unroll
+        for (uint32_t i = 0u; i < kQw4CombineDecMaxK; ++i) {
+            if (i < K) {
+                float yf[8];
+                qw4_unpack8(y4[i], yf);
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    acc[j] = qw4_rA(__fadd_rn(acc[j], yf[j]));
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (uint32_t i = 0u; i < kQw4CombineDecMaxK; ++i) {
+            if (i < K) {
+                float yf[8];
+                qw4_unpack8(y4[i], yf);
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    acc[j] = __fadd_rn(acc[j], yf[j]);
+                }
+            }
+        }
+    }
+
+    uint16_t ob[8];
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        ob[j] = qw4_f2bf(__fadd_rn(acc[j], shv[j]));
+    }
+    const uint4 out4 = make_uint4(uint32_t(ob[0]) | (uint32_t(ob[1]) << 16), uint32_t(ob[2]) | (uint32_t(ob[3]) << 16),
+                                  uint32_t(ob[4]) | (uint32_t(ob[5]) << 16), uint32_t(ob[6]) | (uint32_t(ob[7]) << 16));
+    *reinterpret_cast<uint4*>(out + uint64_t(r) * p.out_stride + d8) = out4;
+
+    if (p.hc_fuse != 0u) {
+        float ov[8];
+        qw4_unpack8(out4, ov);
+#pragma unroll 1
+        for (uint32_t st = 0u; st < p.hc_count; ++st) {
+            const float inj = qw4_bf2f(hc_inj[uint64_t(r) * p.inj_stride + st]);
+            uint4* const hp =
+                reinterpret_cast<uint4*>(hc_x + uint64_t(r) * p.hc_row_stride + uint64_t(st) * p.d_model + d8);
+            const uint4 hq   = *hp;
+            uint32_t    w[4] = {hq.x, hq.y, hq.z, hq.w};
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t lo = qw4_hc_write_elem(static_cast<uint16_t>(w[j] & 0xFFFFu), ov[2u * j], inj);
+                const uint32_t hi = qw4_hc_write_elem(static_cast<uint16_t>(w[j] >> 16), ov[2u * j + 1u], inj);
+                w[j]              = lo | (hi << 16);
+            }
+            *hp = make_uint4(w[0], w[1], w[2], w[3]);
+        }
+    }
+}
+
+namespace {
+
+// v0.18 rollback toggles: re-read on every call (never cached); set, non-empty and != "0" disables.
+inline bool v18_flag_disabled(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+} // namespace
+
+// The single predicate that picks qw4_moe_combine_dec8 (exported so the test can assert the guard itself, not only
+// that two launches agree): live rollback flag, rows 1..8, top_k 1..8, D / strides % 8 == 0, 16-byte aligned y / out /
+// (sh) / (hc_x) pointers.
+bool qw4_v18_moe_combine_dec8_selected(uint32_t rows, uint32_t top_k, uint32_t d_model, uint32_t out_stride,
+                                       uint32_t shared_stride, bool has_shared, bool hc_fuse, uint32_t hc_row_stride,
+                                       const void* y, const void* sh, const void* out, const void* hc_x) {
+    return !v18_flag_disabled("STATOR_NO_V18_MOE_COMBINE_DECODE") && (rows >= 1u) && (rows <= 8u) && (top_k >= 1u) &&
+           (top_k <= kQw4CombineDecMaxK) && (d_model % 8u == 0u) && (out_stride % 8u == 0u) &&
+           (shared_stride % 8u == 0u) && ((reinterpret_cast<uintptr_t>(y) & 15u) == 0u) &&
+           (!has_shared || ((reinterpret_cast<uintptr_t>(sh) & 15u) == 0u)) &&
+           ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) &&
+           (!hc_fuse || ((hc_row_stride % 8u == 0u) && ((reinterpret_cast<uintptr_t>(hc_x) & 15u) == 0u)));
+}
+
+// Dispatch used by Qwen4Kernels::moe_combine: the decode kernel when every precondition holds, else the unchanged
+// detail::launch_moe_combine (scalar / v0.12 vec8).
+cudaError_t launch_moe_combine_v18(cudaStream_t s, const Qw4MoeCombineParams& p, const uint16_t* y, const int32_t* ids,
+                                   const uint16_t* sh, const uint16_t* gate, uint16_t* out, uint16_t* hc_x,
+                                   const uint16_t* hc_inj) {
+    const bool use_dec8 = qw4_v18_moe_combine_dec8_selected(p.rows, p.top_k, p.d_model, p.out_stride, p.shared_stride,
+                                                            p.has_shared != 0u, p.hc_fuse != 0u, p.hc_row_stride, y,
+                                                            sh, out, hc_x);
+    if (use_dec8) {
+        qw4_moe_combine_dec8<<<dim3(qw4_ceil_div(p.d_model / 8u, 256u), p.rows), dim3(256), 0, s>>>(y, ids, sh, gate, out,
+                                                                                                    hc_x, hc_inj, p);
+        return cudaGetLastError();
+    }
+    return launch_moe_combine(s, p, y, ids, sh, gate, out, hc_x, hc_inj);
+}
+
+// Test hook (src/models/qwen4/kernels is the only TU that can name the kernel symbol without -rdc).
+cudaError_t qw4_v18_moe_combine_dec8_local_bytes(uint32_t* out) {
+    cudaFuncAttributes fa{};
+    const cudaError_t  e = cudaFuncGetAttributes(&fa, qw4_moe_combine_dec8);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        return e;
+    }
+    *out = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+    return cudaSuccess;
 }
 
 } // namespace detail
@@ -667,7 +854,7 @@ Status Qwen4Kernels::moe_combine(CudaStream& s, const MoeCombineArgs& a) const {
     p.hc_count      = a.hc_count;
     p.hc_row_stride = hs;
     p.inj_stride    = is;
-    QW4_CUDA(detail::launch_moe_combine(raw(s), p, a.y_experts.dev_ptr<const uint16_t>(), a.ids.dev_ptr<const int32_t>(),
+    QW4_CUDA(detail::launch_moe_combine_v18(raw(s), p, a.y_experts.dev_ptr<const uint16_t>(), a.ids.dev_ptr<const int32_t>(),
                                         a.has_shared ? a.shared.dev_ptr<const uint16_t>() : nullptr,
                                         a.has_shared ? a.shared_gate.dev_ptr<const uint16_t>() : nullptr,
                                         a.out.dev_ptr<uint16_t>(), a.hc_fuse ? a.hc_x.dev_ptr<uint16_t>() : nullptr,

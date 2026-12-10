@@ -44,6 +44,13 @@ inline bool qw4_gdn_fast_disabled() noexcept {
     return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
 }
 
+// v0.18 rollback (re-read per launcher call, never cached): STATOR_NO_V18_GDN_REC_V2 set, non-empty and != "0" runs the
+// untouched qw4_gdn_recurrent<8> (separate khat / qhat reductions).
+inline bool qw4_gdn_rec_v2_disabled() noexcept {
+    const char* v = std::getenv("STATOR_NO_V18_GDN_REC_V2");
+    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+
 __device__ __forceinline__ uint32_t qw4_tape_v_off(uint32_t hk) { return hk * QW4_GDN_DK * 2u; }
 __device__ __forceinline__ uint32_t qw4_tape_g_off(uint32_t hk, uint32_t hv) {
     return qw4_tape_v_off(hk) + hv * QW4_GDN_DV * 2u;
@@ -337,19 +344,48 @@ __device__ __forceinline__ void qw4_gdn_load_q(float qraw, float* qhat, float* r
     }
 }
 
+// v0.18 fused khat / qhat (kFused = true of qw4_gdn_recurrent<8>, rollback STATOR_NO_V18_GDN_REC_V2=1): the baseline
+// qw4_gdn_load_k + qw4_gdn_load_q run two independent 128-element L2 reductions, each costing 2 block barriers (4 per
+// row). Here warps 0..3 (the only ones holding elements; warps 4..7 skip the dead warp_sum work, warp-uniform) form BOTH
+// per-warp qw4_warp_sum partials, publish them in red[0..3] (k) / red[4..7] (q), and ONE barrier later every element
+// thread forms ss_k = ((r0 + r1) + r2) + r3, ss_q = ((r4 + r5) + r6) + r7 (the exact baseline add order) and writes
+// khat / qhat with the exact baseline expressions. red is rewritten only after the >= 3 barriers of qw4_gdn_update2 /
+// the row tail, so the baseline's trailing "red reuse" barrier is not needed. Saves 3 barriers per row, bit-identical.
+__device__ __forceinline__ void qw4_gdn_load_kq_fused8(float kraw, float qraw, float* khat, float* qhat, float* red,
+                                                       uint32_t tid, uint32_t sgi, uint32_t lane) {
+    if (sgi < 4u) {
+        const float sk = qw4_warp_sum(__fmul_rn(kraw, kraw));
+        const float sq = qw4_warp_sum(__fmul_rn(qraw, qraw));
+        if (lane == 0u) {
+            red[sgi]       = sk;
+            red[4u + sgi]  = sq;
+        }
+    }
+    __syncthreads();
+    if (tid < QW4_GDN_DK) {
+        const float ssk = __fadd_rn(__fadd_rn(__fadd_rn(red[0], red[1]), red[2]), red[3]);
+        const float ssq = __fadd_rn(__fadd_rn(__fadd_rn(red[4], red[5]), red[6]), red[7]);
+        khat[tid]       = __fmul_rn(kraw, rsqrtf(__fadd_rn(ssk, kQw4L2Eps)));
+        qhat[tid]       = __fmul_rn(__fmul_rn(qraw, rsqrtf(__fadd_rn(ssq, kQw4L2Eps))), kQw4QScale);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_gdn_recurrent. Grid (2, Hv) x (kWarps * 32). Each thread owns 2 adjacent V columns (v0, v0 + 1) across
 // 128/kWarps K rows (64 V-cols per warp = 256-byte coalesced float2 streaming __ldcs / __stcs transactions).
+// kFused (kWarps == 8 only): v0.18 fused khat / qhat normalisation (see qw4_gdn_load_kq_fused8); state / output / tape
+// are bitwise identical to kFused = false.
 // ---------------------------------------------------------------------------------------------------------------
-template <uint32_t kWarps>
+template <uint32_t kWarps, bool kFused = false>
 __launch_bounds__(kWarps * 32u, kWarps == 8u ? 4 : 1)
 __global__ void qw4_gdn_recurrent(const uint16_t* qkv, const float* beta, const float* g, const float* state_in, float* state_out, uint16_t* out, uint8_t* tape, Qw4GdnParams p) {
     static_assert(QW4_GDN_DK == 128u && QW4_GDN_DV == 128u, "qw4_gdn_recurrent assumes DK == DV == 128");
     static_assert(kWarps == 4u || kWarps == 8u, "kWarps must be 4 or 8");
+    static_assert(!kFused || kWarps == 8u, "kFused is only defined for kWarps == 8");
     constexpr uint32_t kK = QW4_GDN_DK / kWarps;
     __shared__ float tg_k[QW4_GDN_DK];
     __shared__ float tg_q[QW4_GDN_DK];
-    __shared__ float tg_red[4];
+    __shared__ float tg_red[kFused ? 8 : 4];
     __shared__ float tg_part[kWarps][64];
 
     const uint32_t tid   = threadIdx.x;
@@ -375,8 +411,12 @@ __global__ void qw4_gdn_recurrent(const uint16_t* qkv, const float* beta, const 
         uint16_t        vbits0;
         uint16_t        vbits1;
         qw4_gdn_load_bf16_pair(row + 2u * p.hk * QW4_GDN_DK + j * QW4_GDN_DV + v0, vbits0, vbits1);
-        qw4_gdn_load_k<kWarps>(qw4_bf2f(kbits), tg_k, tg_red, tid, sgi, lane);
-        qw4_gdn_load_q<kWarps>(qw4_bf2f(qbits), tg_q, tg_red, tid, sgi, lane);
+        if constexpr (kFused) {
+            qw4_gdn_load_kq_fused8(qw4_bf2f(kbits), qw4_bf2f(qbits), tg_k, tg_q, tg_red, tid, sgi, lane);
+        } else {
+            qw4_gdn_load_k<kWarps>(qw4_bf2f(kbits), tg_k, tg_red, tid, sgi, lane);
+            qw4_gdn_load_q<kWarps>(qw4_bf2f(qbits), tg_q, tg_red, tid, sgi, lane);
+        }
         __syncthreads();
 
         const float bt = beta[uint64_t(r) * p.hv + j];
@@ -1066,15 +1106,33 @@ cudaError_t launch_gdn_gates(cudaStream_t s, const Qw4GdnGatesParams& p, const u
     return cudaGetLastError();
 }
 
+// The single predicate that picks the fused qw4_gdn_recurrent<8, true> (exported so the test can assert the live
+// toggle): the v0.11 fast path (kWarps == 8) is active and STATOR_NO_V18_GDN_REC_V2 is clear.
+bool qw4_v18_gdn_rec_v2_selected() { return !qw4_gdn_fast_disabled() && !qw4_gdn_rec_v2_disabled(); }
+
 cudaError_t launch_gdn_recurrent(cudaStream_t s, const Qw4GdnParams& p, const uint16_t* qkv, const float* beta,
                                  const float* g, const float* state_in, float* state_out, uint16_t* out,
                                  uint8_t* tape) {
-    if (qw4_gdn_fast_disabled()) {
+    if (qw4_v18_gdn_rec_v2_selected()) {
+        qw4_gdn_recurrent<8u, true><<<dim3(2, p.hv), dim3(256), 0, s>>>(qkv, beta, g, state_in, state_out, out, tape, p);
+    } else if (qw4_gdn_fast_disabled()) {
         qw4_gdn_recurrent<4u><<<dim3(2, p.hv), dim3(128), 0, s>>>(qkv, beta, g, state_in, state_out, out, tape, p);
     } else {
         qw4_gdn_recurrent<8u><<<dim3(2, p.hv), dim3(256), 0, s>>>(qkv, beta, g, state_in, state_out, out, tape, p);
     }
     return cudaGetLastError();
+}
+
+// Test hook (no -rdc: only this TU can name the kernel symbol): localSizeBytes of the v0.18 fused recurrent kernel.
+cudaError_t qw4_v18_gdn_recurrent_local_bytes(uint32_t* local_bytes) {
+    cudaFuncAttributes fa{};
+    const cudaError_t  e = cudaFuncGetAttributes(&fa, qw4_gdn_recurrent<8u, true>);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        return e;
+    }
+    *local_bytes = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+    return cudaSuccess;
 }
 
 cudaError_t launch_gdn_replay(cudaStream_t s, const Qw4GdnParams& p, const uint8_t* tape, const float* state_in,

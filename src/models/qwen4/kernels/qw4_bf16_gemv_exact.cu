@@ -35,6 +35,8 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace stator::qwen4::detail {
@@ -42,6 +44,12 @@ namespace stator::qwen4::detail {
 // Re-read on every launch (std::getenv per call via bf16_gemv_fast_enabled, never cached).
 inline bool bf16_gemv_fast_disabled() noexcept {
     return !::stator::qwen4::nvfp4::bf16_gemv_fast_enabled();
+}
+
+// v0.18 rollback (re-read on every launch, never cached): STATOR_NO_V18_BF16_GEMV_V2 set, non-empty and != "0".
+inline bool bf16_gemv_v2_disabled() noexcept {
+    const char* v = std::getenv("STATOR_NO_V18_BF16_GEMV_V2");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
 inline constexpr uint32_t kQw4Bf16SmemMaxVec = 2048u; // 32 KiB (<= 48 KiB default dynamic SMEM limit)
@@ -86,7 +94,12 @@ __device__ __forceinline__ void qw4_bf16_gemv_store(uint32_t n, uint32_t r, floa
     }
 }
 
-template <uint32_t MAX_R>
+// v0.18 (kParRed = true, rollback STATOR_NO_V18_BF16_GEMV_V2=1 -> kParRed = false): the cross-warp epilogue of the
+// small-N / pair GEMV used ONE thread (warp 0 lane 0) to run, for every row r in sequence, the 7 dependent adds
+// ws[0][r] + ws[1][r] + .. + ws[7][r] and the (optionally HcWrite-fused) store. With kParRed, lane r < R of warp 0 does
+// exactly that sequence for row r, so the R rows' tails overlap instead of serialising (R = 3..8 verify steps).
+// Per-row arithmetic is untouched (same warp_sum tree, same ascending w = 0..7 order, same store) => BITWISE identical.
+template <uint32_t MAX_R, bool kParRed = false>
 __device__ __forceinline__ void qw4_bf16_gemv_smalln_impl(const uint16_t* x, const uint16_t* w, void* y,
                                                           uint16_t* hc_x, const uint16_t* hc_inj,
                                                           const Qw4GemvParams& p, uint32_t n, float (*ws)[MAX_R]) {
@@ -146,20 +159,31 @@ __device__ __forceinline__ void qw4_bf16_gemv_smalln_impl(const uint16_t* x, con
     }
     __syncthreads();
 
-    if (sg == 0u && lane == 0u) {
-#pragma unroll 1
-        for (uint32_t r = 0u; r < R; ++r) {
-            float s = ws[0][r];
+    if constexpr (kParRed) {
+        if (sg == 0u && lane < R) {
+            float s = ws[0][lane];
 #pragma unroll
             for (uint32_t widx = 1u; widx < 8u; ++widx) {
-                s = __fadd_rn(s, ws[widx][r]);
+                s = __fadd_rn(s, ws[widx][lane]);
             }
-            qw4_bf16_gemv_store(n, r, s, y, hc_x, hc_inj, p);
+            qw4_bf16_gemv_store(n, lane, s, y, hc_x, hc_inj, p);
+        }
+    } else {
+        if (sg == 0u && lane == 0u) {
+#pragma unroll 1
+            for (uint32_t r = 0u; r < R; ++r) {
+                float s = ws[0][r];
+#pragma unroll
+                for (uint32_t widx = 1u; widx < 8u; ++widx) {
+                    s = __fadd_rn(s, ws[widx][r]);
+                }
+                qw4_bf16_gemv_store(n, r, s, y, hc_x, hc_inj, p);
+            }
         }
     }
 }
 
-template <uint32_t MAX_R>
+template <uint32_t MAX_R, bool kParRed = false>
 __global__ void qw4_bf16_gemv_smalln(const uint16_t* x, const uint16_t* w, void* y, uint16_t* hc_x, const uint16_t* hc_inj, Qw4GemvParams p) {
     __shared__ float ws[8][MAX_R];
 
@@ -167,10 +191,10 @@ __global__ void qw4_bf16_gemv_smalln(const uint16_t* x, const uint16_t* w, void*
     if (n >= p.n) {
         return; // block-uniform
     }
-    qw4_bf16_gemv_smalln_impl<MAX_R>(x, w, y, hc_x, hc_inj, p, n, ws);
+    qw4_bf16_gemv_smalln_impl<MAX_R, kParRed>(x, w, y, hc_x, hc_inj, p, n, ws);
 }
 
-template <uint32_t MAX_R>
+template <uint32_t MAX_R, bool kParRed = false>
 __global__ void qw4_bf16_gemv_pair(const uint16_t* x, const uint16_t* w0, const uint16_t* w1, uint16_t* y0, uint16_t* y1, Qw4GemvPairParams pair) {
     __shared__ float ws[8][MAX_R];
 
@@ -186,7 +210,7 @@ __global__ void qw4_bf16_gemv_pair(const uint16_t* x, const uint16_t* w0, const 
     p.rows     = pair.rows;
     p.x_stride = pair.x_stride;
     p.y_stride = is_w1 ? pair.y1_stride : pair.y0_stride;
-    qw4_bf16_gemv_smalln_impl<MAX_R>(x, is_w1 ? w1 : w0, is_w1 ? y1 : y0, nullptr, nullptr, p, n, ws);
+    qw4_bf16_gemv_smalln_impl<MAX_R, kParRed>(x, is_w1 ? w1 : w0, is_w1 ? y1 : y0, nullptr, nullptr, p, n, ws);
 }
 
 template <uint32_t MAX_R>
@@ -538,16 +562,30 @@ __global__ void qw4_bf16_gemv_fast(const uint16_t* x, const uint16_t* w, void* y
     }
 }
 
+// The single predicate that picks the parallel-epilogue small-N / pair kernels (exported for the live-toggle test).
+bool qw4_v18_bf16_gemv_par_selected() { return !bf16_gemv_v2_disabled(); }
+
 cudaError_t launch_bf16_gemv(cudaStream_t s, const Qw4GemvParams& p, const uint16_t* x, const uint16_t* w, void* y,
                              uint16_t* hc_x, const uint16_t* hc_inj) {
     const uint32_t R = qw4_minu(p.rows, QW4_MAX_ROWS);
     if (p.n <= 512u && p.k >= 1024u) {
+        const bool par = qw4_v18_bf16_gemv_par_selected(); // v0.18 parallel cross-warp epilogue (0-bit identical)
         if (R == 1u) {
             qw4_bf16_gemv_smalln_r1<<<dim3(p.n), dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
         } else if (R <= 2u) {
-            qw4_bf16_gemv_smalln<2u><<<dim3(p.n), dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
+            if (par) {
+                qw4_bf16_gemv_smalln<2u, true><<<dim3(p.n), dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
+            } else {
+                qw4_bf16_gemv_smalln<2u><<<dim3(p.n), dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
+            }
         } else if (R <= 4u) {
-            qw4_bf16_gemv_smalln<4u><<<dim3(p.n), dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
+            if (par) {
+                qw4_bf16_gemv_smalln<4u, true><<<dim3(p.n), dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
+            } else {
+                qw4_bf16_gemv_smalln<4u><<<dim3(p.n), dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
+            }
+        } else if (par) {
+            qw4_bf16_gemv_smalln<QW4_MAX_ROWS, true><<<dim3(p.n), dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
         } else {
             qw4_bf16_gemv_smalln<QW4_MAX_ROWS><<<dim3(p.n), dim3(256), 0, s>>>(x, w, y, hc_x, hc_inj, p);
         }
@@ -585,16 +623,66 @@ cudaError_t launch_bf16_gemv_pair(cudaStream_t s, const Qw4GemvPairParams& p, co
                                   const uint16_t* w1, uint16_t* y0, uint16_t* y1) {
     const uint32_t R = qw4_minu(p.rows, QW4_MAX_ROWS);
     const dim3     grid(p.n0 + p.n1);
+    const bool     par = qw4_v18_bf16_gemv_par_selected(); // v0.18 parallel cross-warp epilogue (0-bit identical)
     if (R == 1u) {
         qw4_bf16_gemv_pair_r1<<<grid, dim3(256), 0, s>>>(x, w0, w1, y0, y1, p);
     } else if (R <= 2u) {
-        qw4_bf16_gemv_pair<2u><<<grid, dim3(256), 0, s>>>(x, w0, w1, y0, y1, p);
+        if (par) {
+            qw4_bf16_gemv_pair<2u, true><<<grid, dim3(256), 0, s>>>(x, w0, w1, y0, y1, p);
+        } else {
+            qw4_bf16_gemv_pair<2u><<<grid, dim3(256), 0, s>>>(x, w0, w1, y0, y1, p);
+        }
     } else if (R <= 4u) {
-        qw4_bf16_gemv_pair<4u><<<grid, dim3(256), 0, s>>>(x, w0, w1, y0, y1, p);
+        if (par) {
+            qw4_bf16_gemv_pair<4u, true><<<grid, dim3(256), 0, s>>>(x, w0, w1, y0, y1, p);
+        } else {
+            qw4_bf16_gemv_pair<4u><<<grid, dim3(256), 0, s>>>(x, w0, w1, y0, y1, p);
+        }
+    } else if (par) {
+        qw4_bf16_gemv_pair<QW4_MAX_ROWS, true><<<grid, dim3(256), 0, s>>>(x, w0, w1, y0, y1, p);
     } else {
         qw4_bf16_gemv_pair<QW4_MAX_ROWS><<<grid, dim3(256), 0, s>>>(x, w0, w1, y0, y1, p);
     }
     return cudaGetLastError();
+}
+
+// Test hook (no -rdc: only this TU can name the kernel symbols): max localSizeBytes over every v0.18 variant.
+cudaError_t qw4_v18_bf16_gemv_local_bytes(uint32_t* max_local, uint32_t* n_kernels) {
+    uint32_t           mx = 0u;
+    uint32_t           n  = 0u;
+    cudaFuncAttributes fa{};
+    const auto         probe = [&](auto* fn) -> cudaError_t {
+        const cudaError_t e = cudaFuncGetAttributes(&fa, fn);
+        if (e != cudaSuccess) {
+            (void)cudaGetLastError();
+            return e;
+        }
+        const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+        mx                = lb > mx ? lb : mx;
+        ++n;
+        return cudaSuccess;
+    };
+    cudaError_t e = probe(qw4_bf16_gemv_smalln<2u, true>);
+    if (e == cudaSuccess) {
+        e = probe(qw4_bf16_gemv_smalln<4u, true>);
+    }
+    if (e == cudaSuccess) {
+        e = probe(qw4_bf16_gemv_smalln<QW4_MAX_ROWS, true>);
+    }
+    if (e == cudaSuccess) {
+        e = probe(qw4_bf16_gemv_pair<2u, true>);
+    }
+    if (e == cudaSuccess) {
+        e = probe(qw4_bf16_gemv_pair<4u, true>);
+    }
+    if (e == cudaSuccess) {
+        e = probe(qw4_bf16_gemv_pair<QW4_MAX_ROWS, true>);
+    }
+    if (e == cudaSuccess) {
+        *max_local = mx;
+        *n_kernels = n;
+    }
+    return e;
 }
 
 } // namespace stator::qwen4::detail

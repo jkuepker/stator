@@ -46,6 +46,12 @@ inline bool norm_hc_vec_disabled() noexcept {
     return false;
 }
 
+// v0.18 rollback (re-read on every launcher call, never cached): STATOR_NO_V18_HC_UP_V3 set, non-empty and != "0".
+inline bool hc_up_v3_disabled() noexcept {
+    const char* v = std::getenv("STATOR_NO_V18_HC_UP_V3");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
 } // namespace
 
 __device__ __forceinline__ uint4 qw4_pack8(const uint16_t* b) {
@@ -516,7 +522,14 @@ __global__ void qw4_hc_up_mix_nvfp4(const uint16_t* a, const uint8_t* w, const u
 inline constexpr uint32_t kHcUpMixV2Threads   = 128u;
 inline constexpr uint32_t kHcUpMixV2MaxGroups = kHcUpMixV2Threads / 2u; // L >= 2 (rank >= 64)
 
-template <uint32_t kHc>
+// v0.18 (kVec = true, rollback STATOR_NO_V18_HC_UP_V3=1 -> kVec = false, the untouched v0.17 staging): the activation
+// staging loop runs one 16-byte `d` load per 8 BF16 (power-of-two rank => shift / mask instead of an integer divide),
+// computes the identical per-element math (qw4_rA(d / hc) -> qw4_silu -> qw4_f2bf, same IEEE division / expf) with 8
+// independent chains in flight, stores the widened FP32 as two swizzled float4 slots and mirrors `a_out` with one
+// 16-byte store. Only the staging memory-op shape changes; the FMA chain, xor tree and stream sum are shared => BITWISE ==
+// kVec = false. Host guard: rank % 8 == 0, d 16-byte aligned with d_stride % 8 == 0, a_out (if any) 16-byte aligned with
+// a_stride % 8 == 0.
+template <uint32_t kHc, bool kVec = false>
 __launch_bounds__(kHcUpMixV2Threads)
 __global__ void qw4_hc_up_mix_v2(const uint16_t* d, const uint16_t* inj_raw, uint16_t* inj, uint16_t* a_out, const uint8_t* w,
                      const uint8_t* sb, const float* s_tensor, const uint16_t* nrm, uint16_t* out, Qw4HcUpMixParams p,
@@ -570,17 +583,43 @@ __global__ void qw4_hc_up_mix_v2(const uint16_t* d, const uint16_t* inj_raw, uin
     // qw4_hc_lowrank_act (a part) staged as FP32 of the BF16-rounded activation.
     const float hcf    = float(ap.hc_count);
     const bool  mirror = blockIdx.x == 0u && a_out != nullptr;
-    float*      sa1    = reinterpret_cast<float*>(qw4h_sa);
-    for (uint32_t i = tid; i < nr * K; i += kHcUpMixV2Threads) {
-        const uint32_t r  = i / K;
-        const uint32_t e  = i - r * K;
-        const float    dv = qw4_bf2f(__ldg(d + uint64_t(r0 + r) * ap.d_stride + e));
-        const float    dq = qw4_rA(dv / hcf);
-        const uint16_t ab = qw4_f2bf(qw4_silu(dq));
-        const uint32_t f  = e >> 2;
-        sa1[(r * nf4 + qw4h_f32_slot(f >> 3, f & 7u)) * 4u + (e & 3u)] = qw4_bf2f(ab);
-        if (mirror) {
-            a_out[uint64_t(r0 + r) * ap.a_stride + e] = ab;
+    if constexpr (kVec) {
+        const uint32_t n8  = K >> 3;                       // power of two (rank 64 | 128 | 256 | 512)
+        const uint32_t n8s = uint32_t(__ffs(int(n8))) - 1u; // log2(n8)
+        for (uint32_t i = tid; i < nr * n8; i += kHcUpMixV2Threads) {
+            const uint32_t r   = i >> n8s;
+            const uint32_t e8  = i & (n8 - 1u);
+            const uint4    dq4 = __ldg(reinterpret_cast<const uint4*>(d + uint64_t(r0 + r) * ap.d_stride) + e8);
+            float          df[8];
+            qw4_unpack8(dq4, df);
+            uint16_t ab[8];
+            float    af[8];
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const float dq = qw4_rA(df[j] / hcf);
+                ab[j]          = qw4_f2bf(qw4_silu(dq));
+                af[j]          = qw4_bf2f(ab[j]);
+            }
+            const uint32_t f0 = e8 * 2u; // float4 index of elements 8 * e8 .. 8 * e8 + 3; f0 + 1 holds the upper four
+            qw4h_sa[r * nf4 + qw4h_f32_slot(f0 >> 3, f0 & 7u)]                = make_float4(af[0], af[1], af[2], af[3]);
+            qw4h_sa[r * nf4 + qw4h_f32_slot((f0 + 1u) >> 3, (f0 + 1u) & 7u)] = make_float4(af[4], af[5], af[6], af[7]);
+            if (mirror) {
+                *(reinterpret_cast<uint4*>(a_out + uint64_t(r0 + r) * ap.a_stride) + e8) = qw4_pack8(ab);
+            }
+        }
+    } else {
+        float* sa1 = reinterpret_cast<float*>(qw4h_sa);
+        for (uint32_t i = tid; i < nr * K; i += kHcUpMixV2Threads) {
+            const uint32_t r  = i / K;
+            const uint32_t e  = i - r * K;
+            const float    dv = qw4_bf2f(__ldg(d + uint64_t(r0 + r) * ap.d_stride + e));
+            const float    dq = qw4_rA(dv / hcf);
+            const uint16_t ab = qw4_f2bf(qw4_silu(dq));
+            const uint32_t f  = e >> 2;
+            sa1[(r * nf4 + qw4h_f32_slot(f >> 3, f & 7u)) * 4u + (e & 3u)] = qw4_bf2f(ab);
+            if (mirror) {
+                a_out[uint64_t(r0 + r) * ap.a_stride + e] = ab;
+            }
         }
     }
     // qw4_hc_lowrank_act (inj part), x == 0 block of each row slice.
@@ -788,6 +827,15 @@ cudaError_t launch_hc_up_mix_nvfp4(cudaStream_t s, const Qw4HcUpMixParams& p, co
     return cudaGetLastError();
 }
 
+// The single predicate that picks the vectorised staging (exported so the test can assert the guard itself): live
+// rollback flag clear, rank % 8 == 0, d 16-byte aligned with d_stride % 8 == 0, a_out (if any) 16-byte aligned with
+// a_stride % 8 == 0.
+bool qw4_v18_hc_up_vec_selected(uint32_t rank, uint32_t d_stride, uint32_t a_stride, const void* d, const void* a_out) {
+    return !hc_up_v3_disabled() && ((rank & 7u) == 0u) && ((d_stride & 7u) == 0u) &&
+           ((reinterpret_cast<uintptr_t>(d) & 15u) == 0u) &&
+           (a_out == nullptr || (((a_stride & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(a_out) & 15u) == 0u)));
+}
+
 // v0.17. Preconditions (validated by stator::qwen4::hc_up_mix_v2): hc_up_mix_nvfp4_shape_ok, w 16-byte aligned, sb
 // 2-byte aligned, ap.{rows, rank, hc_count} == p.{rows, rank, hc_count}. Dynamic SMEM <= 8 KiB (no opt-in attribute:
 // CUDA-Graph-capture safe).
@@ -801,7 +849,17 @@ cudaError_t launch_hc_up_mix_v2(cudaStream_t s, const Qw4HcUpMixParams& p, const
     const uint32_t cpb  = G / kHc;
     const dim3     grid(qw4_ceil_div(p.d_model, cpb), qw4_ceil_div(p.rows, kHcUpMixRowsPerBlock));
     const size_t   smem = size_t(qw4_minu(p.rows, kHcUpMixRowsPerBlock)) * p.rank * sizeof(float);
-    if (kHc == 4u) {
+    // v0.18 vectorised staging (rollback STATOR_NO_V18_HC_UP_V3=1; 0-bit identical, falls back when unaligned).
+    const bool vec = qw4_v18_hc_up_vec_selected(p.rank, ap.d_stride, ap.a_stride, d, a_out);
+    if (vec) {
+        if (kHc == 4u) {
+            qw4_hc_up_mix_v2<4u, true><<<grid, dim3(kHcUpMixV2Threads), smem, s>>>(d, inj_raw, inj, a_out, w, sb,
+                                                                                   s_tensor, nrm, out, p, ap);
+        } else {
+            qw4_hc_up_mix_v2<8u, true><<<grid, dim3(kHcUpMixV2Threads), smem, s>>>(d, inj_raw, inj, a_out, w, sb,
+                                                                                   s_tensor, nrm, out, p, ap);
+        }
+    } else if (kHc == 4u) {
         qw4_hc_up_mix_v2<4u><<<grid, dim3(kHcUpMixV2Threads), smem, s>>>(d, inj_raw, inj, a_out, w, sb, s_tensor, nrm,
                                                                          out, p, ap);
     } else {
@@ -905,9 +963,11 @@ Status hc_up_mix_v2_max_local_bytes(uint32_t* out) {
     }
     uint32_t           mx = 0;
     cudaFuncAttributes fa{};
-    for (int i = 0; i < 2; ++i) {
-        const cudaError_t e = (i == 0) ? cudaFuncGetAttributes(&fa, detail::qw4_hc_up_mix_v2<4u>)
-                                       : cudaFuncGetAttributes(&fa, detail::qw4_hc_up_mix_v2<8u>);
+    for (int i = 0; i < 4; ++i) { // v0.17 scalar staging <4>/<8>, v0.18 vector staging <4,true>/<8,true>
+        const cudaError_t e = (i == 0)   ? cudaFuncGetAttributes(&fa, detail::qw4_hc_up_mix_v2<4u>)
+                              : (i == 1) ? cudaFuncGetAttributes(&fa, detail::qw4_hc_up_mix_v2<8u>)
+                              : (i == 2) ? cudaFuncGetAttributes(&fa, detail::qw4_hc_up_mix_v2<4u, true>)
+                                         : cudaFuncGetAttributes(&fa, detail::qw4_hc_up_mix_v2<8u, true>);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
             return Status::Err(ErrorCode::CudaError, std::string("hc_up_mix_v2 attrs: ") + cudaGetErrorString(e));
