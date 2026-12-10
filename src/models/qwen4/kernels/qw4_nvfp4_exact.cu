@@ -2035,11 +2035,23 @@ __device__ __forceinline__ void qw4n_v18_prefetch(const Qw4nV18Mat (&mats)[NM][N
     }
 }
 
-// qw4n_v16_stage for exactly NR rows at register offsets xo[a] (GEMV: a * x_stride): same mode selection (from the
-// launch's %dynamic_smem_size), same staged values / swizzle, unrolled rows (no dynamic indexing of xo).
-template <uint32_t NR>
-__device__ __forceinline__ uint32_t qw4n_v18_stage(uint4* smem, const uint16_t* x, const uint64_t (&xo)[NR],
-                                                   uint32_t k) {
+// V2 activation row offsets (elements from x), evaluated at each use instead of held in NR 64-bit registers across
+// the pass loop (only the __ldg activation mode reads them inside the loop):
+//   GEMV: a * x_stride (one 32-bit register); routed experts: the block's __shared__ Qw4nV16Meta::xoff[a] (SMEM load).
+struct Qw4nV18XoffStride {
+    uint32_t                                    stride;
+    __device__ __forceinline__ uint64_t operator()(uint32_t a) const { return uint64_t(a) * stride; }
+};
+
+struct Qw4nV18XoffSmem {
+    const uint64_t*                             xoff; // == &meta.xoff[0] (__shared__, written before the meta barrier)
+    __device__ __forceinline__ uint64_t operator()(uint32_t a) const { return xoff[a]; }
+};
+
+// qw4n_v16_stage for exactly NR rows at offsets xof(a) (GEMV: a * x_stride): same mode selection (from the launch's
+// %dynamic_smem_size), same staged values / swizzle, unrolled rows.
+template <uint32_t NR, typename XOF>
+__device__ __forceinline__ uint32_t qw4n_v18_stage(uint4* smem, const uint16_t* x, const XOF& xof, uint32_t k) {
     const uint64_t dyn  = qw4n_dynamic_smem_bytes();
     const uint64_t need = uint64_t(NR) * k * 2u; // BF16 bytes
     if (need > dyn) {
@@ -2050,7 +2062,7 @@ __device__ __forceinline__ uint32_t qw4n_v18_stage(uint4* smem, const uint16_t* 
         const uint32_t nf4 = k >> 2; // float4 per row
 #pragma unroll
         for (uint32_t a = 0u; a < NR; ++a) {
-            const uint32_t* x32 = reinterpret_cast<const uint32_t*>(x + xo[a]);
+            const uint32_t* x32 = reinterpret_cast<const uint32_t*>(x + xof(a));
             float4*         dr  = d4 + a * nf4;
             for (uint32_t i = threadIdx.x; i < nf4; i += blockDim.x) {
                 const uint32_t lo = __ldg(&x32[2u * i]);
@@ -2066,7 +2078,7 @@ __device__ __forceinline__ uint32_t qw4n_v18_stage(uint4* smem, const uint16_t* 
     const uint32_t nu4 = k >> 3; // uint4 per row
 #pragma unroll
     for (uint32_t a = 0u; a < NR; ++a) {
-        const uint16_t* xr  = x + xo[a];
+        const uint16_t* xr  = x + xof(a);
         uint4*          dr  = smem + a * nu4;
         const bool      x16 = (reinterpret_cast<uintptr_t>(xr) & 15u) == 0u;
         for (uint32_t i = threadIdx.x; i < nu4; i += blockDim.x) {
@@ -2084,10 +2096,9 @@ __device__ __forceinline__ uint32_t qw4n_v18_stage(uint4* smem, const uint16_t* 
     return kQw4V16XBF16;
 }
 
-// Activation source of NR rows at register offsets xo[a] (the body reads xo directly; xc.xoff is unused).
-template <uint32_t NR>
-__device__ __forceinline__ Qw4nV16X qw4n_v18_xsrc(const uint4* smem, const uint16_t* x, const uint64_t (&xo)[NR],
-                                                  uint32_t k) {
+// Activation source of NR rows at offsets xof(a) (the body evaluates xof itself; xc.xoff is unused).
+template <uint32_t NR, typename XOF>
+__device__ __forceinline__ Qw4nV16X qw4n_v18_xsrc(const uint4* smem, const uint16_t* x, const XOF& xof, uint32_t k) {
     Qw4nV16X xc;
     xc.sf   = reinterpret_cast<const float4*>(smem);
     xc.su   = smem;
@@ -2097,7 +2108,7 @@ __device__ __forceinline__ Qw4nV16X qw4n_v18_xsrc(const uint4* smem, const uint1
     xc.x16  = 0u;
 #pragma unroll
     for (uint32_t a = 0u; a < NR; ++a) {
-        if ((reinterpret_cast<uintptr_t>(x + xo[a]) & 15u) == 0u) {
+        if ((reinterpret_cast<uintptr_t>(x + xof(a)) & 15u) == 0u) {
             xc.x16 |= 1u << a;
         }
     }
@@ -2113,21 +2124,21 @@ __device__ __forceinline__ uint32_t qw4n_v18_word(const uint4& w, uint32_t q) {
 // XO selects the loop order inside a quarter (register pressure only, identical per-chain fmaf sequence): false =
 // weight-outer (NR activation octets live, the v0.18.0 default), true = activation-outer (NM * N weight octets live;
 // used by the routed-expert kernels when NM * N < NR, which kept gate_up_v18<3> / down_v18<3 | 4> off the stack).
-template <uint32_t NM, uint32_t N, uint32_t NR, uint32_t MODE, bool XO>
-__device__ __forceinline__ void qw4n_v18_body(const Qw4nV18Mat (&mats)[NM][N], const Qw4nV16X& xc,
-                                              const uint64_t (&xo)[NR], uint32_t li, uint32_t L,
-                                              Qw4nV18Pipe<NM, N>& pf, float (&v)[NM][N][NR]) {
+// Activation row offsets: xof(a) is evaluated at each __ldg activation load (kQw4V16XGlb only); the SMEM-staged modes
+// address row a at a * rs inside the staging buffer and never read xof (no 64-bit offsets live across the loop).
+template <uint32_t NM, uint32_t N, uint32_t NR, uint32_t MODE, bool XO, typename XOF>
+__device__ __forceinline__ void qw4n_v18_body(const Qw4nV18Mat (&mats)[NM][N], const Qw4nV16X& xc, const XOF& xof,
+                                              uint32_t li, uint32_t L, Qw4nV18Pipe<NM, N>& pf,
+                                              float (&v)[NM][N][NR]) {
     const uint32_t nchunks = xc.k >> 5;
     const uint32_t npass   = (nchunks + L - 1u) / L; // identical for every lane of the warp
     const uint32_t rs      = (MODE == kQw4V16XF32) ? (xc.k >> 2) : (xc.k >> 3);
     const uint32_t hw_sh   = (li & 1u) << 4;         // halfword of the scale word holding this lane's pair (c & 1)
-    uint64_t       go[NR];
     float          a0[NM][N][NR];
     float          a1[NM][N][NR];
     uint32_t       sw[NM][N];
 #pragma unroll
     for (uint32_t a = 0u; a < NR; ++a) {
-        go[a] = (MODE == kQw4V16XGlb) ? xo[a] : 0ull;
 #pragma unroll
         for (uint32_t m = 0u; m < NM; ++m) {
 #pragma unroll
@@ -2211,7 +2222,8 @@ __device__ __forceinline__ void qw4n_v18_body(const Qw4nV18Mat (&mats)[NM][N], c
 #pragma unroll
                     for (uint32_t a = 0u; a < NR; ++a) {
                         float xf[8];
-                        qw4n_v16_x8<MODE>(xc, go[a], a * rs, (xc.x16 >> a) & 1u, c, q, xf);
+                        qw4n_v16_x8<MODE>(xc, (MODE == kQw4V16XGlb) ? xof(a) : 0ull, a * rs, (xc.x16 >> a) & 1u, c,
+                                          q, xf);
 #pragma unroll
                         for (uint32_t m = 0u; m < NM; ++m) {
 #pragma unroll
@@ -2233,7 +2245,8 @@ __device__ __forceinline__ void qw4n_v18_body(const Qw4nV18Mat (&mats)[NM][N], c
                     float xf[NR][8];
 #pragma unroll
                     for (uint32_t a = 0u; a < NR; ++a) { // one activation load per (quarter, row) for all NM * N rows
-                        qw4n_v16_x8<MODE>(xc, go[a], a * rs, (xc.x16 >> a) & 1u, c, q, xf[a]);
+                        qw4n_v16_x8<MODE>(xc, (MODE == kQw4V16XGlb) ? xof(a) : 0ull, a * rs, (xc.x16 >> a) & 1u, c,
+                                          q, xf[a]);
                     }
 #pragma unroll
                     for (uint32_t m = 0u; m < NM; ++m) {
@@ -2297,16 +2310,16 @@ __device__ __forceinline__ void qw4n_v18_reduce(float (&v)[NM][N][NR], uint32_t 
 }
 
 // Body for the block's activation mode + reduction.
-template <uint32_t NM, uint32_t N, uint32_t NR, bool XO>
-__device__ __forceinline__ void qw4n_v18_dot(const Qw4nV18Mat (&mats)[NM][N], const Qw4nV16X& xc,
-                                             const uint64_t (&xo)[NR], uint32_t mode, uint32_t li, uint32_t L,
-                                             Qw4nV18Pipe<NM, N>& pf, float (&v)[NM][N][NR]) {
+template <uint32_t NM, uint32_t N, uint32_t NR, bool XO, typename XOF>
+__device__ __forceinline__ void qw4n_v18_dot(const Qw4nV18Mat (&mats)[NM][N], const Qw4nV16X& xc, const XOF& xof,
+                                             uint32_t mode, uint32_t li, uint32_t L, Qw4nV18Pipe<NM, N>& pf,
+                                             float (&v)[NM][N][NR]) {
     if (mode == kQw4V16XF32) {
-        qw4n_v18_body<NM, N, NR, kQw4V16XF32, XO>(mats, xc, xo, li, L, pf, v);
+        qw4n_v18_body<NM, N, NR, kQw4V16XF32, XO>(mats, xc, xof, li, L, pf, v);
     } else if (mode == kQw4V16XBF16) {
-        qw4n_v18_body<NM, N, NR, kQw4V16XBF16, XO>(mats, xc, xo, li, L, pf, v);
+        qw4n_v18_body<NM, N, NR, kQw4V16XBF16, XO>(mats, xc, xof, li, L, pf, v);
     } else {
-        qw4n_v18_body<NM, N, NR, kQw4V16XGlb, XO>(mats, xc, xo, li, L, pf, v);
+        qw4n_v18_body<NM, N, NR, kQw4V16XGlb, XO>(mats, xc, xof, li, L, pf, v);
     }
     qw4n_v18_reduce<NM, N, NR>(v, L);
 }
@@ -2344,15 +2357,11 @@ __global__ void qw4_nvfp4_gemv_v18(const uint16_t* x, uint16_t* hc_x, const uint
     }
     Qw4nV18Pipe<1u, N> pf;
     qw4n_v18_prefetch<1u, N>(mats, li, p.k >> 5, pf); // in flight across the staging barrier
-    uint64_t xo[NR];
-#pragma unroll
-    for (uint32_t a = 0u; a < NR; ++a) {
-        xo[a] = uint64_t(a) * p.x_stride;
-    }
-    const uint32_t mode = qw4n_v18_stage<NR>(sx, x, xo, p.k);
-    const Qw4nV16X xc   = qw4n_v18_xsrc<NR>(sx, x, xo, p.k);
-    float          v[1][N][NR];
-    qw4n_v18_dot<1u, N, NR, false>(mats, xc, xo, mode, li, L, pf, v);
+    const Qw4nV18XoffStride xof{p.x_stride}; // row a at a * x_stride (recomputed per use, no NR-entry array)
+    const uint32_t          mode = qw4n_v18_stage<NR>(sx, x, xof, p.k);
+    const Qw4nV16X          xc   = qw4n_v18_xsrc<NR>(sx, x, xof, p.k);
+    float                   v[1][N][NR];
+    qw4n_v18_dot<1u, N, NR, false>(mats, xc, xof, mode, li, L, pf, v);
     if (li != 0u) {
         return; // only group lane 0 holds the row totals
     }
@@ -2425,22 +2434,18 @@ __device__ __forceinline__ void qw4n_v18_meta(Qw4nV16Meta& meta, const int32_t* 
     }
 }
 
-// Exactly NR active rows: activation offsets meta.xoff[a] copied to registers (unrolled), V2 dot, gate_up epilogue
-// (== qw4n_v16_gate_up_rows).
+// Exactly NR active rows: activation offsets read from the block's __shared__ meta.xoff[a] at each use (never held in
+// registers across the pass loop), V2 dot, gate_up epilogue (== qw4n_v16_gate_up_rows).
 template <uint32_t N, uint32_t NR>
 __device__ __forceinline__ void qw4n_v18_gate_up_rows(const Qw4nV18Mat (&mats)[2][N], const uint4* sx,
                                                       const uint16_t* x, const Qw4nV16Meta& meta, uint32_t mode,
                                                       uint32_t k, uint32_t li, uint32_t L, Qw4nV18Pipe<2u, N>& pf,
                                                       uint32_t n0, uint32_t G, float stg, float stu, uint32_t K,
                                                       uint32_t d_ff, uint16_t* h) {
-    uint64_t xo[NR];
-#pragma unroll
-    for (uint32_t a = 0u; a < NR; ++a) {
-        xo[a] = meta.xoff[a];
-    }
-    const Qw4nV16X xc = qw4n_v18_xsrc<NR>(sx, x, xo, k);
-    float          v[2][N][NR];
-    qw4n_v18_dot<2u, N, NR, (2u * N < NR)>(mats, xc, xo, mode, li, L, pf, v); // x-outer when N == 1, NR >= 3
+    const Qw4nV18XoffSmem xof{meta.xoff};
+    const Qw4nV16X        xc = qw4n_v18_xsrc<NR>(sx, x, xof, k);
+    float                 v[2][N][NR];
+    qw4n_v18_dot<2u, N, NR, (2u * N < NR)>(mats, xc, xof, mode, li, L, pf, v); // x-outer when N == 1, NR >= 3
     if (li != 0u) {
         return; // only group lane 0 holds the row totals
     }
@@ -2467,14 +2472,10 @@ __device__ __forceinline__ void qw4n_v18_down_rows(const Qw4nV18Mat (&mats)[1][N
                                                    uint32_t k, uint32_t li, uint32_t L, Qw4nV18Pipe<1u, N>& pf,
                                                    uint32_t n0, uint32_t G, float sdn, uint32_t K, uint32_t d_model,
                                                    const uint16_t* wts, uint16_t* y) {
-    uint64_t xo[NR];
-#pragma unroll
-    for (uint32_t a = 0u; a < NR; ++a) {
-        xo[a] = meta.xoff[a];
-    }
-    const Qw4nV16X xc = qw4n_v18_xsrc<NR>(sx, hsrc, xo, k);
-    float          v[1][N][NR];
-    qw4n_v18_dot<1u, N, NR, (N < NR)>(mats, xc, xo, mode, li, L, pf, v); // x-outer when N == 1, NR >= 2
+    const Qw4nV18XoffSmem xof{meta.xoff}; // __shared__ meta.xoff, read at each use
+    const Qw4nV16X        xc = qw4n_v18_xsrc<NR>(sx, hsrc, xof, k);
+    float                 v[1][N][NR];
+    qw4n_v18_dot<1u, N, NR, (N < NR)>(mats, xc, xof, mode, li, L, pf, v); // x-outer when N == 1, NR >= 2
     if (li != 0u) {
         return; // only group lane 0 holds the row totals
     }
