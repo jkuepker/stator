@@ -1673,7 +1673,7 @@ void prop_v18_k3_tracker() {
 }
 
 void prop_v18_policy() {
-    section("9b. v0.18 K-cycle hook parser, suffix cascade policy, MTP catch-up plan, chain ctrl sparse derivation");
+    section("9b. v0.18 K-cycle hook parser, chain ctrl sparse derivation");
     {
         const MtpKCycle c = parse_mtp_k_cycle("1234");
         bool ok = c.len == 4u && c.at(0) == 1u && c.at(1) == 2u && c.at(2) == 3u && c.at(3) == 4u && c.at(4) == 1u;
@@ -1682,28 +1682,6 @@ void prop_v18_policy() {
              parse_mtp_k_cycle("2x").len == 0u && parse_mtp_k_cycle("12345671234567123").len == 0u;
         ok = ok && parse_mtp_k_cycle("7").len == 1u && parse_mtp_k_cycle("7").at(99) == 7u;
         chk(ok, "parse_mtp_k_cycle: digits 1..7 cycle; null / empty / 0 / 8 / non-digit / > 16 digits => inactive");
-    }
-    {
-        bool ok = true;
-        for (uint32_t cap = 0; cap <= 12u; ++cap) {
-            ok = ok && suffix_request_cap(cap) == std::min(cap, kMaxSpecDraft);
-            for (uint32_t prop = 0; prop <= 12u; ++prop) {
-                const uint32_t k = suffix_draft_k(prop, cap);
-                const bool want_use = prop >= kSuffixMinDraft && prop <= std::min(cap, kMaxSpecDraft);
-                ok = ok && k == (want_use ? prop : 0u) && k + 1u <= kRowsPerStepMax;
-            }
-        }
-        chk(ok, "suffix_draft_k: uses >= %u proposed tokens only, never past min(cap, kMaxSpecDraft) (R <= %u)",
-            kSuffixMinDraft, kRowsPerStepMax);
-    }
-    {
-        bool ok = true;
-        for (uint32_t rows = 1; rows <= kRowsPerStepMax; ++rows) {
-            const uint32_t p_c = g_rng.below(1u << 20);
-            const MtpCatchupPlan pl = mtp_catchup_plan(p_c, rows);
-            ok = ok && pl.rows == rows && pl.pos0 == p_c && pl.xprev_rows == rows - 1u && pl.new_xprev == rows - 1u;
-        }
-        chk(ok, "mtp_catchup_plan: m + 1 MTP rows at P_c.., verify rows 0..m-1 as Xprev, row m becomes spec_xprev");
     }
     {
         bool ok = true;
@@ -1725,17 +1703,15 @@ void prop_v18_env() {
     bool ok = true;
     {
         EnvGuard a("STATOR_NO_V18_MTP_ADAPT_K3", nullptr);
-        EnvGuard b("STATOR_NO_V18_SUFFIX_CASCADE", nullptr);
         EnvGuard c("STATOR_NO_V18_MTP_CHAIN_GRAPH", nullptr);
-        ok = ok && mtp_adapt_k3_v18_enabled() && suffix_cascade_v18_enabled() && mtp_chain_graph_v18_enabled();
+        ok = ok && mtp_adapt_k3_v18_enabled() && mtp_chain_graph_v18_enabled();
         EnvGuard a1("STATOR_NO_V18_MTP_ADAPT_K3", "1");
-        EnvGuard b1("STATOR_NO_V18_SUFFIX_CASCADE", "1");
         EnvGuard c1("STATOR_NO_V18_MTP_CHAIN_GRAPH", "1");
-        ok = ok && !mtp_adapt_k3_v18_enabled() && !suffix_cascade_v18_enabled() && !mtp_chain_graph_v18_enabled();
+        ok = ok && !mtp_adapt_k3_v18_enabled() && !mtp_chain_graph_v18_enabled();
         EnvGuard a0("STATOR_NO_V18_MTP_ADAPT_K3", "0");
         ok = ok && mtp_adapt_k3_v18_enabled();
     }
-    chk(ok, "STATOR_NO_V18_{MTP_ADAPT_K3,SUFFIX_CASCADE,MTP_CHAIN_GRAPH}: unset/0 => on, 1 => rollback (re-read per call)");
+    chk(ok, "STATOR_NO_V18_{MTP_ADAPT_K3,MTP_CHAIN_GRAPH}: unset/0 => on, 1 => rollback (re-read per call)");
 }
 
 // =================================================================================================================
@@ -1820,7 +1796,7 @@ std::vector<int32_t> v18_prompt(uint32_t len, uint32_t vocab, int32_t eos, bool 
 }
 
 void prop_v18_engine() {
-    section("11. v0.18 engine: dynamic K / K3 / suffix cascade / chain graph -- T = 0 spec mtp == spec off");
+    section("11. v0.18 engine: dynamic K / K3 / chain graph -- T = 0 spec mtp == spec off");
     std::string bundle;
     if (!find_qwen4_bundle(&bundle)) {
         std::printf("  SKIP: no Qwen4 bundle ($STATOR_QWEN4_FIXTURE_DIR/tiny.stator or $STATOR_QWEN4_BUNDLE)\n");
@@ -1889,7 +1865,6 @@ void prop_v18_engine() {
         return ok;
     };
     {
-        EnvGuard no_suffix("STATOR_NO_V18_SUFFIX_CASCADE", "1");
         for (const char* cyc : {"1", "2", "3", "4", "1234", "3142", "43"}) {
             for (const char* chain : {static_cast<const char*>(nullptr), "1"}) {
                 EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", cyc);
@@ -1909,22 +1884,6 @@ void prop_v18_engine() {
             "K3 + c=4 staggered serial spec_step: T=0 tokens == spec off (no cross-request K inheritance)");
         EnvGuard k3r("STATOR_NO_V18_MTP_ADAPT_K3", "1");
         chk(all_eq("K3 rollback"), "STATOR_NO_V18_MTP_ADAPT_K3=1 (v0.9 tracker): T=0 tokens == spec off");
-    }
-    {
-        EnvGuard suffix_on("STATOR_NO_V18_SUFFIX_CASCADE", nullptr);
-        const uint64_t d0 = on->metrics_snapshot().suffix_draft_tokens_tot;
-        bool ok = true;
-        for (const char* cyc : {static_cast<const char*>(nullptr), "3", "14"}) {
-            EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", cyc);
-            ok = ok && all_eq(cyc ? cyc : "suffix cascade + K3");
-        }
-        const uint64_t d1 = on->metrics_snapshot().suffix_draft_tokens_tot;
-        chk(ok, "suffix cascade (+ MTP catch-up, interleaved with MTP K = 1..4 steps): T=0 tokens == spec off");
-        if (d1 > d0) {
-            chk(true, "suffix cascade exercised: %" PRIu64 " suffix draft tokens verified", d1 - d0);
-        } else {
-            std::printf("  note: the automaton proposed no confident run on this fixture -> suffix path not exercised\n");
-        }
     }
     on->stop();
 }

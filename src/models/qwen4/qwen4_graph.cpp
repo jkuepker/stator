@@ -19,7 +19,6 @@
 #include "kernels/qwen4_kernels.hpp" // Bf16GemvArgs, HcReadArgs, MoeLayerArgs, ... + qw4_* dispatchers (kernels lane)
 
 #include "cache/kv_pool_views.hpp"
-#include "cache/suffix_automaton.hpp"
 #include "format/hash.hpp"
 
 #include "stator/cuda_ctx.hpp"
@@ -236,9 +235,8 @@ struct Qwen4Engine::Impl {
         CudaBuffer dump;  // lazily allocated: [L, R, W] BF16 (collect_layers)
         // MTP
         CudaBuffer mtp_e, mtp_en, mtp_ehat, mtp_n, mtp_ones, mtp_yprime[2], mtp_krows, mtp_tail_work, mtp_verdict;
-        // v0.18: suffix-cascade catch-up Xprev rows (verify rows 0..m saved before the MTP rows reuse sc.X) and the
-        // single-graph draft chain's per-step device ctrl block (kMtpChainBlockBytes).
-        CudaBuffer mtp_suffix_x, mtp_chain_ctrl;
+        // v0.18: single-graph draft chain's per-step device ctrl block (kMtpChainBlockBytes).
+        CudaBuffer mtp_chain_ctrl;
     } sc;
     uint32_t ple_stage = 0;
     std::vector<FullLayerKVViews> kvv;   // per KV plane (full layers [+ MTP]), refreshed per pass (no allocation)
@@ -270,12 +268,9 @@ struct Qwen4Engine::Impl {
         bool                mtp_eligible = true;
         DraftShortlistGuard shortlist_guard;
         // v0.18: per-request K = 2 <-> 3 controller (configured fresh when decode starts; never shared across requests)
-        // and the MTP spec-step counter (STATOR_TEST_V18_MTP_K_CYCLE index). Suffix steps touch neither.
+        // and the MTP spec-step counter (STATOR_TEST_V18_MTP_K_CYCLE index).
         AdaptiveK3Tracker   k3;
         uint64_t            mtp_steps = 0;
-        // v0.18 Stage-0 suffix automaton over prompt + emitted tokens (null when MTP is off). Lives in the per-request
-        // Active, so slot reuse / reset can never leak another request's history into it.
-        std::unique_ptr<SuffixAutomaton> sam;
     };
     struct Pending {
         GenerationRequest req;
@@ -469,7 +464,6 @@ struct Qwen4Engine::Impl {
             Q4_TRY(alloc_dev(uint64_t(kRowsPerStepMax) * 128 * 2, &sc.mtp_krows));
             Q4_TRY(alloc_dev(uint64_t(kQsaRatio) * kQsaDim * 2, &sc.mtp_tail_work));
             Q4_TRY(alloc_host(uint64_t(kMaxMtpK + 2u) * 4u, &sc.mtp_verdict));
-            Q4_TRY(alloc_dev(uint64_t(kRowsPerStepMax) * W * 2, &sc.mtp_suffix_x));
             Q4_TRY(alloc_dev(kMtpChainBlockBytes, &sc.mtp_chain_ctrl));
             // `mtp_ones` = BF16 1.0 for every (row, stream): HcWrite(X, y, ones) == rA(X + rA(y * 1)) == rA(X + y).
             std::vector<uint16_t> ones(size_t(R) * HC, 0x3F80u);
@@ -1893,17 +1887,13 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
-    // `xprev_override` (v0.18 suffix catch-up rows): explicit Xprev source, always recorded EAGERLY (never through a
-    // draft graph whose recorded Xprev address is mtp_yprime / spec_xprev; the eager path reads mtp_pos[j] / pos0).
-    Status encode_mtp_draft_step(Active& a, uint32_t j, uint32_t P_c, const SamplingParams& sp, bool want_logits,
-                                 const BufferView* xprev_override = nullptr) {
+    Status encode_mtp_draft_step(Active& a, uint32_t j, uint32_t P_c, const SamplingParams& sp, bool want_logits) {
         Qwen4SlotState* st = a.st;
         const uint32_t pos_row = P_c + j;
-        const BufferView xprev = xprev_override != nullptr ? *xprev_override
-                                 : (j == 0 ? st->spec_xprev : sc.mtp_yprime[(j - 1u) & 1u].view());
+        const BufferView xprev = j == 0 ? st->spec_xprev : sc.mtp_yprime[(j - 1u) & 1u].view();
         const bool greedy = sp.temperature <= 0.0f;
         const DraftPlan dp = draft_plan(a, greedy, want_logits);
-        const bool use_graph = greedy && xprev_override == nullptr && Qwen4CudaGraphRunner::graphs_enabled();
+        const bool use_graph = greedy && Qwen4CudaGraphRunner::graphs_enabled();
         if (use_graph) {
             Qw4StepCtrl ctrl = qw4_make_step_ctrl(pos_row, 1u, mc.budget_groups());
             ctrl.page_table = a.kv->full_page_table_gpu.dev_ptr<const int32_t>();
@@ -1972,86 +1962,6 @@ struct Qwen4Engine::Impl {
         return mtp_opt.select_k(cap);
     }
 
-    // v0.18 Stage-0 suffix cascade (greedy only; rollback STATOR_NO_V18_SUFFIX_CASCADE=1, re-read per step).
-    // When the automaton proposes k >= kSuffixMinDraft tokens: no MTP draft chain, ONE trunk verify pass of R = k + 1
-    // rows, then the m + 1 committed rows are replayed through the MTP layer (catch-up, mtp_catchup_plan) so the MTP KV
-    // plane, MTP QSA tail and spec_xprev are exactly what the next MTP step expects. T = 0 output is the trunk's greedy
-    // target sequence either way. *handled = false (nothing enqueued) => the caller runs the regular MTP step.
-    Status suffix_step(Active& a, uint32_t cap, std::vector<int32_t>* emitted, bool* handled) {
-        *handled = false;
-        if (!a.sam || cap < kSuffixMinDraft) return Status::Ok();
-        int32_t prop[kMaxSpecDraft] = {};
-        const uint32_t n = a.sam->propose(prop, suffix_request_cap(cap));
-        const uint32_t k = suffix_draft_k(n, cap);
-        if (k == 0u) return Status::Ok();
-        for (uint32_t i = 0; i < k; ++i) {
-            if (prop[i] < 0 || static_cast<uint32_t>(prop[i]) >= V) return Status::Ok();
-        }
-        *handled = true;
-        Qwen4SlotState* st = a.st;
-        const uint32_t P_c = a.kv->seq_len;
-        const int32_t anchor = a.toks.back();
-        const uint32_t R_rows = k + 1u;
-        // Host writes to the zero-copy draft_tok / mtp_pos below: no in-flight commit / deferred tail may read them.
-        Q4_TRY(sync_async_commit());
-        Q4_TRY(mgr->ensure_capacity(*a.kv, P_c + R_rows));
-        for (uint32_t f = 0; f < kvv.size(); ++f) kvv[f] = get_full_layer_kv_views(*mgr, *a.kv, f);
-        auto* dtok = static_cast<int32_t*>(sc.draft_tok.host_ptr);
-        auto* mpos = static_cast<int32_t*>(sc.mtp_pos.host_ptr);
-        dtok[0] = anchor;
-        for (uint32_t i = 0; i < k; ++i) dtok[i + 1u] = prop[i];
-        for (uint32_t j = 0; j < R_rows; ++j) {
-            for (uint32_t ax = 0; ax < 3; ++ax) mpos[uint64_t(j) * 3u + ax] = static_cast<int32_t>(P_c + j);
-        }
-        const uint64_t tail_bytes = uint64_t(kQsaRatio) * kQsaDim * 2;
-        Q4_TRY(stream->copy_d2d_async(sc.mtp_tail_work.view(),
-                                      st->qsa_tail.slice(uint64_t(mc.num_full()) * tail_bytes, tail_bytes), tail_bytes));
-
-        // Trunk verify [anchor, s_1..s_k] (same strict rows-exact pass as an MTP step of K = k).
-        Q4_TRY(mgr->open_verify(*a.kv, R_rows));
-        PassReq p{};
-        p.kv = a.kv; p.st = st; p.ids = dtok; p.ids_view = sc.draft_tok.view();
-        p.pos0 = P_c; p.rows = R_rows; p.mode = Mode::Verify; p.head = Head::Logits;
-        VerifyOut vo{};
-        p.need_logits = false;
-        p.fuse_verdict = false;
-        p.verify_out = &vo;
-        Q4_TRY(run_pass(p, nullptr, 0, nullptr));
-        if (!vo.targets) {
-            SamplingParams g;
-            const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), R_rows, g, 0, 0);
-            Q4_TRY(st_dispatch_sample_greedy(*stream, q));
-            Q4_TRY(commit_wait());
-        }
-        const auto* mb = static_cast<const int32_t*>(sc.mb_tok.host_ptr);
-        uint32_t m = 0;
-        while (m < k && dtok[m + 1u] == mb[m]) ++m;
-        emitted->clear();
-        for (uint32_t i = 0; i < m; ++i) emitted->push_back(dtok[i + 1u]);
-        emitted->push_back(mb[m]);
-
-        // MTP catch-up: rows q = P_c + i (i = 0..m) pair Xprev(q - 1) with token(q): i = 0 the old spec_xprev,
-        // i >= 1 verify row i - 1. Verify rows 0..m are saved first (the MTP rows reuse sc.X); spec_xprev is replaced by
-        // verify row m only after row 0 consumed the old one. The rows write mtp_krows[0..m] for commit_verify's MTP tail.
-        const MtpCatchupPlan plan = mtp_catchup_plan(P_c, m + 1u);
-        Q4_TRY(stream->copy_d2d_async(sc.mtp_suffix_x.view(), sc.X.view(), uint64_t(plan.rows) * W * 2u));
-        const SamplingParams& sp = a.req.sampling;
-        for (uint32_t i = 0; i < plan.rows; ++i) {
-            const BufferView xp = i == 0 ? st->spec_xprev : sc.mtp_suffix_x.view(uint64_t(i - 1u) * W * 2u, uint64_t(W) * 2u);
-            Q4_TRY(encode_mtp_draft_step(a, i, plan.pos0, sp, /*want_logits=*/false, &xp));
-        }
-        Q4_TRY(stream->copy_d2d_async(st->spec_xprev, sc.mtp_suffix_x.view(uint64_t(plan.new_xprev) * W * 2u),
-                                      uint64_t(W) * 2u));
-        Q4_TRY(commit_verify(a.kv, st, R_rows, m + 1u, P_c, dtok, /*xprev_saved=*/true));
-        a.sam->record_outcome(k, m);
-        {
-            std::lock_guard<std::mutex> lk(state_mu);
-            metrics.suffix_draft_tokens_tot += k;
-            metrics.suffix_accepted_tot += m;
-        }
-        return Status::Ok();
-    }
-
     // Returns the tokens emitted by one speculative step (accepted drafts + bonus) through *emitted.
     Status spec_step(Active& a, std::vector<int32_t>* emitted) {
         const SamplingParams& sp = a.req.sampling;
@@ -2062,11 +1972,6 @@ struct Qwen4Engine::Impl {
         // A step emits at most K + 1 tokens: never draft past the remaining token budget (max_tokens == 0 => unlimited).
         const uint32_t budget = remaining_tokens(a);
         const uint32_t cap = std::min({room, kMaxSpecDraft, budget > 0u ? budget - 1u : 0u});
-        if (greedy && suffix_cascade_v18_enabled()) {
-            bool handled = false;
-            Q4_TRY(suffix_step(a, cap, emitted, &handled));
-            if (handled) return Status::Ok();
-        }
         const uint32_t K = select_spec_k(a, cap);
         if (K == 0) return Status::Err(ErrorCode::ContextOverflow, "qwen4: no room for a speculative step");
         const uint32_t R_rows = K + 1u;
@@ -2275,7 +2180,6 @@ struct Qwen4Engine::Impl {
     bool emit(Active& a, int32_t tok) {
         a.toks.push_back(tok);
         a.gen += 1;
-        if (a.sam) a.sam->ingest(&tok, 1);
         {
             std::lock_guard<std::mutex> lk(state_mu);
             metrics.generation_tokens_total += 1;
@@ -2391,18 +2295,6 @@ struct Qwen4Engine::Impl {
         a.m.prompt_ms = ms_since(a.t0);
         a.t_dec = Clock::now();
         a.toks = a.req.prompt_tokens;
-        if (mtp_on) {
-            // v0.18 Stage-0 suffix automaton (always maintained so STATOR_NO_V18_SUFFIX_CASCADE stays a live toggle);
-            // proposals stop strictly before EOS / im_end / request stop ids.
-            std::vector<int32_t> stops = a.req.sampling.stop_token_ids;
-            stops.push_back(mc.eos_id);
-            if (mc.im_end_id >= 0) stops.push_back(mc.im_end_id);
-            const SpecConfig& sc_cfg = cfg.spec;
-            a.sam = cache::create_suffix_automaton(sc_cfg.suffix_min_ngram, sc_cfg.suffix_confident_match,
-                                                   sc_cfg.suffix_max_k, sc_cfg.suffix_cooldown_steps,
-                                                   std::move(stops));
-            if (a.sam) a.sam->ingest(a.toks.data(), a.toks.size());
-        }
         a.toks.reserve(size_t(a.prompt_len) + std::min<uint32_t>(a.req.sampling.max_tokens, cfg.max_model_len) + 1u);
         emit(a, tok);
     }

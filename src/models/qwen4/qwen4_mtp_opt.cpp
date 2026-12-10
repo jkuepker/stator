@@ -102,7 +102,6 @@ void AdaptiveK3Tracker::observe(uint32_t accepted_drafts, uint32_t drafted) noex
 }
 
 bool mtp_adapt_k3_v18_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V18_MTP_ADAPT_K3"); }
-bool suffix_cascade_v18_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V18_SUFFIX_CASCADE"); }
 bool mtp_chain_graph_v18_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V18_MTP_CHAIN_GRAPH"); }
 
 MtpKCycle parse_mtp_k_cycle(const char* value) noexcept {

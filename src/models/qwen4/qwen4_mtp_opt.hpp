@@ -187,7 +187,6 @@ private:
 
 // v0.18 rollback toggles (std::getenv on EVERY call, never cached; set, non-empty & != "0" => rollback).
 bool mtp_adapt_k3_v18_enabled() noexcept;   // !STATOR_NO_V18_MTP_ADAPT_K3
-bool suffix_cascade_v18_enabled() noexcept; // !STATOR_NO_V18_SUFFIX_CASCADE
 bool mtp_chain_graph_v18_enabled() noexcept; // !STATOR_NO_V18_MTP_CHAIN_GRAPH
 
 // v0.18 test hook (NOT a tuning knob): STATOR_TEST_V18_MTP_K_CYCLE = "1324" forces the MTP depth of spec step s to
@@ -202,37 +201,6 @@ struct MtpKCycle {
 };
 // Pure parser: nullptr / "" / any non-digit / digit 0 or > kMaxMtpK / longer than kMtpKCycleMax => len = 0.
 MtpKCycle parse_mtp_k_cycle(const char* value) noexcept;
-
-// ---------------------------------------------------------------------------------------------------------------
-// v0.18 Stage-0 suffix-automaton cascade policy (pure; qwen4_graph.cpp::spec_step).
-// ---------------------------------------------------------------------------------------------------------------
-inline constexpr uint32_t kSuffixMinDraft = 3u; // fewer confident tokens => fall through to the MTP draft chain
-// Max tokens to request from the automaton this step: min(cap, kMaxSpecDraft) (R = k + 1 <= kRowsPerStepMax).
-constexpr uint32_t suffix_request_cap(uint32_t cap) noexcept { return cap < kMaxSpecDraft ? cap : kMaxSpecDraft; }
-// Drafts actually used: `proposed` (already <= request cap) when >= kSuffixMinDraft, else 0 (MTP fallback).
-constexpr uint32_t suffix_draft_k(uint32_t proposed, uint32_t cap) noexcept {
-    return (proposed >= kSuffixMinDraft && proposed <= suffix_request_cap(cap)) ? proposed : 0u;
-}
-static_assert(kMaxSpecDraft + 1u <= kRowsPerStepMax, "suffix verify rows must fit the R <= 8 verify buffers");
-
-// MTP-plane catch-up after a suffix step that committed `committed_rows` = m + 1 trunk rows at P_c .. P_c + m.
-// The MTP row at position q pairs Xprev(q) with token(q) (prefill convention): q = P_c pairs the OLD spec_xprev with the
-// anchor; q = P_c + i (i >= 1) pairs verify row i - 1 (pre-mixer) with draft d_i (== the committed token). The new
-// spec_xprev is verify row m. Pure description so the property suite can pin the mapping.
-struct MtpCatchupPlan {
-    uint32_t rows       = 0; // MTP rows to encode (== committed_rows)
-    uint32_t pos0       = 0; // first MTP position (== P_c)
-    uint32_t xprev_rows = 0; // verify rows copied behind the old spec_xprev (== rows - 1)
-    uint32_t new_xprev  = 0; // verify row that becomes spec_xprev (== rows - 1)
-};
-constexpr MtpCatchupPlan mtp_catchup_plan(uint32_t p_c, uint32_t committed_rows) noexcept {
-    MtpCatchupPlan pl{};
-    pl.rows       = committed_rows;
-    pl.pos0       = p_c;
-    pl.xprev_rows = committed_rows > 0u ? committed_rows - 1u : 0u;
-    pl.new_xprev  = committed_rows > 0u ? committed_rows - 1u : 0u;
-    return pl;
-}
 
 // v0.18 single-graph MTP draft chain: the graph runner's ONE base Qw4StepCtrl (pos0 = P_c, rows = 1, page table,
 // reserved0 = anchor bits) is expanded ON DEVICE, inside the captured graph, into one Qw4StepCtrl per chain step
