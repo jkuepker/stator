@@ -108,6 +108,9 @@ inline bool nvfp4_draft_head_enabled() noexcept { return !qw4_env_flag_set("STAT
 inline bool mtp_defer_tail_row_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V07_MTP_DEFER_TAIL"); }
 // v0.8: 2-tier NVFP4-first lossless HeadScreen (falls back to FP8 HeadScreen when disabled).
 inline bool nvfp4_head_screen_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V08_NVFP4_HEAD_SCREEN"); }
+// v0.18: lossless 2-bit coarse pre-screen in front of the Tier-1 NVFP4 pass (c = 1 and batch buckets <= 4). Read on
+// every launcher call (record time for captured graphs), like every other HeadScreen flag.
+inline bool head_2bit_screen_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V18_HEAD_2BIT"); }
 // v0.9: MTP draft-head vocabulary shortlist (rows [0, N) U [V - kDraftShortlistTailRows, V)). Draft tokens only: every
 // draft is re-checked by the exact trunk verify pass, so target parity (T = 0 spec_off == spec_mtp) is unaffected.
 inline bool draft_shortlist_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_DRAFT_SHORTLIST"); }
@@ -193,6 +196,38 @@ static_assert(offsetof(Qw4HeadScreenWork, cand_ids) == 72u, "Qw4HeadScreenWork::
 static_assert(sizeof(Qw4HeadScreenWork) == 72u + 4u * kMaxHeadScreenCandidates + 8u,
               "Qw4HeadScreenWork size (72 B header + cand_ids + 8 B alignas(16) tail pad)");
 
+// ---------------------------------------------------------------------------------------------------------------
+// v0.18 2-bit coarse pre-screen (rollback STATOR_NO_V18_HEAD_2BIT=1; see qw4_head_screen.cu for the proof sketch).
+//   W2[v, d] = s_row2[v] * e4m3(sb2[v, d / 32]) * (2 q - 3),  q in 0..3 (2 bits / weight, 32-element groups),
+//   coeff2[v, c] bounds |exact_fp32(v) - approx2(v)| per 4-chunk exactly like the NVFP4 coeff4.
+// Pipeline (c = 1, or batch buckets <= 4; zero host branches => CUDA-graph capturable):
+//   pass0 (2-bit, ~0.29 B / weight) -> exact T2 = exact logit of the 2-bit argmax row -> select: rows with
+//   approx2 + coeff2 . ||x_c|| + underflow slack < T2 are provably NOT the argmax (strictly below a real exact logit)
+//   and get approx = -FLT_MAX; survivors (union over live slots) are compacted into a list -> NVFP4 pass1 on the
+//   survivors only (bitwise == the v0.12 approx for those rows) -> the UNCHANGED exact T / candidates / Tier 2 /
+//   exact verify. More than `hs2_cap` survivors => the survivor pass scans the full vocabulary (== v0.12 Tier 1).
+// Built by head_screen_build() only when V >= kHs2MinVocab (the extra launches do not pay off on small vocabularies),
+// D % 64 == 0 and the footprint stays <= kHs2MaxBytes; otherwise hs2_valid() is false and the v0.17 path runs.
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kHs2MinVocab      = 16384u;
+inline constexpr uint32_t kHs2MaxSurvivors  = 131072u;
+inline constexpr uint32_t kHs2MaxBatch      = 4u;  // batch buckets 2 / 4 (R = 2..4 verify); larger buckets keep v0.17
+inline constexpr uint32_t kHs2ListHeader    = 4u;  // u32 [count, pad, pad, pad] then survivor ids
+inline constexpr uint64_t kHs2MaxBytes      = 200ull * 1000ull * 1000ull;
+
+// Survivor-list capacity: more than half of the vocabulary surviving makes the compacted pass no cheaper than a scan.
+constexpr uint32_t head_screen_2bit_cap(uint32_t vocab) noexcept {
+    return (vocab / 2u) < kHs2MaxSurvivors ? (vocab / 2u) : kHs2MaxSurvivors;
+}
+// Device bytes of the v0.18 2-bit screen: codes [V, D/4] + E4M3 group scales [V, D/32] + s_row2 f32 [V] + coeff2
+// float4 [V] + two survivor lists (c = 1 and batched).
+constexpr uint64_t head_screen_2bit_bytes(uint32_t vocab, uint32_t dim) noexcept {
+    return uint64_t(vocab) * (uint64_t(dim / 4u) + uint64_t(dim / 32u) + 4u + 16u) +
+           2u * 4u * (uint64_t(kHs2ListHeader) + head_screen_2bit_cap(vocab));
+}
+// Qwen4 lm_head geometry (V = 248320, D = 2048): ~149 MB.
+static_assert(head_screen_2bit_bytes(248320u, 2048u) < kHs2MaxBytes, "v0.18 2-bit screen must stay below 200 MB");
+
 struct HeadScreenState {
     uint32_t   vocab = 0;
     uint32_t   dim   = 0;
@@ -211,12 +246,26 @@ struct HeadScreenState {
     CudaBuffer draft_s_row;      // f32    [V]         per-row global scale
     CudaBuffer draft_row_coeff4; // float4 [V]         4-chunk FP64 error-bound coefficients (rounded up)
     CudaBuffer draft_partial;    // u64    [kDraftNvfp4MaxBlocks] per-block packed (logit key, ~row) maxima
+    // v0.18 2-bit coarse pre-screen (built by head_screen_build when eligible; see kHs2MinVocab).
+    uint32_t   hs2_vocab = 0;
+    uint32_t   hs2_dim   = 0;
+    uint32_t   hs2_cap   = 0;     // survivor-list capacity (head_screen_2bit_cap(V))
+    CudaBuffer hs2_q;             // u8     [V, D / 4]  2-bit codes, element e of a 64-chunk: word e / 16, bits 2 (e % 16)
+    CudaBuffer hs2_sb;            // u8     [V, D / 32] E4M3 group scales (one per 32 consecutive elements)
+    CudaBuffer hs2_s_row;         // f32    [V]         per-row global scale
+    CudaBuffer hs2_coeff4;        // float4 [V]         4-chunk FP64 error-bound coefficients (rounded up)
+    CudaBuffer hs2_list;          // u32    [kHs2ListHeader + hs2_cap] c = 1 survivor count + ids
+    CudaBuffer hs2_list_batch;    // u32    [kHs2ListHeader + hs2_cap] batched (union over live slots)
     bool valid() const noexcept {
         return vocab != 0 && dim != 0 && w_fp8.valid() && work.valid() && batch_approx.valid() && batch_work.valid();
     }
     bool draft_valid() const noexcept {
         return draft_vocab != 0 && draft_dim != 0 && draft_w_q.valid() && draft_sb.valid() && draft_s_row.valid() &&
                draft_row_coeff4.valid() && draft_partial.valid();
+    }
+    bool hs2_valid() const noexcept {
+        return hs2_vocab != 0 && hs2_dim != 0 && hs2_cap != 0 && hs2_q.valid() && hs2_sb.valid() &&
+               hs2_s_row.valid() && hs2_coeff4.valid() && hs2_list.valid() && hs2_list_batch.valid();
     }
 };
 
@@ -246,7 +295,8 @@ Status qw4_head_screen_draft_nvfp4(CudaStream& s, const HeadScreenState& st, con
                                    const BufferView& out_token, uint32_t shortlist_n = 0u);
 
 // Offline startup quantisation of lm_head (BF16 [V, D], 16-byte aligned, D % 16 == 0, D <= kHeadScreenMaxDim).
-// Synchronises `s` before returning.
+// v0.18: also builds the 2-bit coarse screen (hs2_*) when V >= kHs2MinVocab, D % 64 == 0 and the footprint is
+// <= kHs2MaxBytes (an allocation failure there only leaves hs2_valid() false). Synchronises `s` before returning.
 Status head_screen_build(CudaDevice& dev, CudaStream& s, const BufferView& lm_head, uint32_t vocab, uint32_t dim,
                          HeadScreenState* out);
 
