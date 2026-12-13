@@ -2945,6 +2945,140 @@ __device__ __forceinline__ void qw4n_v20_gate_up_any(uint32_t n_act, uint32_t ro
 __shared__ uint64_t qw4n_v20_gemv_y;     // selected partition's y
 __shared__ uint32_t qw4n_v20_gemv_ep[4]; // {n, y_stride, blk0, float bits of ts}
 
+// kQw4V16XGlb row bases x + a * x_stride (a < NR), published by thread 0 before staging (fenced by the staging /
+// kQw4V16XGlb barrier) and re-read (volatile LDS) per access: x_stride is loop-invariant and a a constant, so the
+// in-register form let ptxas hoist NR 64-bit row pointers (2 NR registers) across the pass loop (the routed kernels
+// read xoff[a] from __shared__ and never could). kQw4V16XGlb only (R * k * 2 > dynamic SMEM), off the hot path.
+__shared__ uint64_t qw4n_v20_gemv_xrow[::stator::qwen4::nvfp4::detail::kNvfp4V20MaxRows];
+
+// == qw4n_v19_x4<MODE>(xc, MODE == kQw4V16XGlb ? xof(a) : 0, a * rs, (xc.x16 >> a) & 1u, c, q, h, xf) (same loads,
+// same values): each mode derives only its own operands at the use site (SMEM modes: a * rs from xc.k, never x16 /
+// xof; kQw4V16XGlb: row base qw4n_v20_gemv_xrow[a] == xc.xg + xof(a) and its 16-byte alignment == bit a of xc.x16
+// (qw4n_v18_xsrc's test on the same address), never rs / xof / x16) => the same addresses, load widths and values.
+template <uint32_t MODE>
+__device__ __forceinline__ void qw4n_v20_x4(const Qw4nV16X& xc, const Qw4nV18XoffStride& xof, uint32_t a, uint32_t c,
+                                            uint32_t q, uint32_t h, float* xf) {
+    if constexpr (MODE == kQw4V16XF32) {
+        qw4n_v19_x4<MODE>(xc, 0ull, a * (xc.k >> 2), 0u, c, q, h, xf);
+    } else if constexpr (MODE == kQw4V16XBF16) {
+        qw4n_v19_x4<MODE>(xc, 0ull, a * (xc.k >> 3), 0u, c, q, h, xf);
+    } else {
+        const uint64_t  base = static_cast<const volatile uint64_t*>(qw4n_v20_gemv_xrow)[a];
+        const uint16_t* xr   = reinterpret_cast<const uint16_t*>(base) + uint64_t(c) * 32u + q * 8u + h * 4u;
+        uint2           xq;
+        if ((base & 15u) == 0u) { // 16-byte aligned row => 8-byte aligned half
+            xq = __ldg(reinterpret_cast<const uint2*>(xr));
+        } else {
+            const uint32_t* x32 = reinterpret_cast<const uint32_t*>(xr); // rows are 4-byte aligned
+            xq = make_uint2(__ldg(&x32[0]), __ldg(&x32[1]));
+        }
+        qw4_unpack4(xq, xf);
+    }
+}
+
+// qw4n_v19_body<1, NR, MODE, 0, Qw4nV18XoffStride> for the rows-7..8 GEMV ONLY (the routed v0.19 / v0.20 kernels keep
+// qw4n_v19_body): same loads, same shuffles, same per-(row, q, h) fmaf chains into a0 (q < 2) / a1 (q >= 2), same
+// final __fadd_rn => BITWISE == qw4n_v19_body. Loop-invariant shift scalars (k >> 5, the mode's row stride, the
+// scale-halfword shift) are formed at their use sites instead of as named locals held across the pass loop.
+template <uint32_t NR, uint32_t MODE>
+__device__ __forceinline__ void qw4n_v20_gemv_body(uint32_t row, const Qw4nV16X& xc, const Qw4nV18XoffStride& xof,
+                                                   uint32_t li, uint32_t L, Qw4nV18Pipe<1u, 1u>& pf,
+                                                   float (&v)[1][1][NR]) {
+    const uint32_t k     = xc.k;
+    const uint32_t npass = ((k >> 5) + L - 1u) / L; // identical for every lane of the warp
+    float          a0[NR];
+    float          a1[NR];
+#pragma unroll
+    for (uint32_t a = 0u; a < NR; ++a) {
+        a0[a] = 0.0f;
+        a1[a] = 0.0f;
+    }
+    uint32_t sw = 0u;
+    for (uint32_t p = 0u; p < npass; ++p) {
+        const uint32_t c = p * L + li;
+        uint4          qc;
+        {
+            const uint32_t si = ((p >> 1) + 1u) * L + li; // this lane's scale word of the NEXT superpass
+            if ((p & 1u) == 0u) { // superpass start: consume the prefetched word, prefetch the next superpass's
+                sw         = pf.s[0][0];
+                pf.s[0][0] = (2u * si < (k >> 5)) ? __ldcs(qw4n_v19_sb(0u, row, k) + si) : 0u;
+            }
+            qc = pf.q[0][0];
+            if (c + L < (k >> 5)) {
+                pf.q[0][0] = __ldcs(qw4n_v19_w(0u, row, k) + (c + L));
+            }
+        }
+        // == qw4n_v19_body: executed by every lane (converged shuffles), also past the row end.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        uint32_t hs;
+        {
+            const uint32_t word = __shfl_sync(kQw4FullMask, sw, int((p & 1u) * (L >> 1) + (li >> 1)), int(L));
+            const uint16_t s16  = static_cast<uint16_t>(word >> ((li & 1u) << 4));
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(hs) : "h"(s16));
+        }
+#else
+        const uint16_t s16 = static_cast<uint16_t>(
+            __shfl_sync(kQw4FullMask, sw, int((p & 1u) * (L >> 1) + (li >> 1)), int(L)) >> ((li & 1u) << 4));
+#endif
+        if (c < (k >> 5)) {
+#pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+                const uint32_t sb_q = (q < 2u) ? ((hs & 0x0000FFFFu) | (hs << 16)) : ((hs >> 16) | (hs & 0xFFFF0000u));
+                const uint32_t wq   = qw4n_v19_scrub(qw4n_v18_word(qc, q));
+#else
+                const float    sb_q =
+                    qw4_e4m3_to_f32((q < 2u) ? (uint32_t(s16) & 0xFFu) : (uint32_t(s16) >> 8));
+                const uint32_t wq = qw4n_v18_word(qc, q);
+#endif
+#pragma unroll
+                for (uint32_t h = 0u; h < 2u; ++h) {
+                    float wf[4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+                    qw4n_v19_dq4_h2(wq, h, sb_q, wf);
+#else
+                    qw4n_v19_dq4_scalar(wq, h, sb_q, wf);
+#endif
+#pragma unroll
+                    for (uint32_t a = 0u; a < NR; ++a) {
+                        float xf[4];
+                        qw4n_v20_x4<MODE>(xc, xof, a, c, q, h, xf);
+                        float s = (q < 2u) ? a0[a] : a1[a];
+#pragma unroll
+                        for (uint32_t e = 0u; e < 4u; ++e) {
+                            s = fmaf(wf[e], xf[e], s);
+                        }
+                        if (q < 2u) {
+                            a0[a] = s;
+                        } else {
+                            a1[a] = s;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (uint32_t a = 0u; a < NR; ++a) {
+        v[0][0][a] = __fadd_rn(a0[a], a1[a]);
+    }
+}
+
+// == qw4n_v19_dot<1, NR, 0> with qw4n_v20_gemv_body (same mode dispatch, same qw4n_v18_reduce).
+template <uint32_t NR>
+__device__ __forceinline__ void qw4n_v20_gemv_dot(uint32_t row, const Qw4nV16X& xc, const Qw4nV18XoffStride& xof,
+                                                  uint32_t mode, uint32_t li, uint32_t L, Qw4nV18Pipe<1u, 1u>& pf,
+                                                  float (&v)[1][1][NR]) {
+    if (mode == kQw4V16XF32) {
+        qw4n_v20_gemv_body<NR, kQw4V16XF32>(row, xc, xof, li, L, pf, v);
+    } else if (mode == kQw4V16XBF16) {
+        qw4n_v20_gemv_body<NR, kQw4V16XBF16>(row, xc, xof, li, L, pf, v);
+    } else {
+        qw4n_v20_gemv_body<NR, kQw4V16XGlb>(row, xc, xof, li, L, pf, v);
+    }
+    qw4n_v18_reduce<1u, 1u, NR>(v, L);
+}
+
 template <uint32_t NR>
 __device__ __forceinline__ void qw4n_v20_gemv_rows(uint4* sx, const uint16_t* x, uint16_t* hc_x,
                                                    const uint16_t* hc_inj, const Qw4NvxV16P& p) {
@@ -2975,6 +3109,10 @@ __device__ __forceinline__ void qw4n_v20_gemv_rows(uint4* sx, const uint16_t* x,
         qw4n_v20_gemv_ep[1]  = pr.y_stride;
         qw4n_v20_gemv_ep[2]  = blk0;
         qw4n_v20_gemv_ep[3]  = __float_as_uint((pr.s_tensor != nullptr) ? pr.s_tensor[0] : pr.tensor_scale);
+#pragma unroll
+        for (uint32_t a = 0u; a < NR; ++a) { // == xc.xg + xof(a) (kQw4V16XGlb row bases)
+            qw4n_v20_gemv_xrow[a] = reinterpret_cast<uint64_t>(x + uint64_t(a) * p.x_stride);
+        }
     }
     const Qw4nV18XoffStride xof{p.x_stride}; // row a at a * x_stride (kQw4V16XGlb only)
     const uint32_t          mode = qw4n_v18_stage<NR>(sx, x, xof, p.k);
@@ -2983,7 +3121,7 @@ __device__ __forceinline__ void qw4n_v20_gemv_rows(uint4* sx, const uint16_t* x,
     }
     const Qw4nV16X xc = qw4n_v18_xsrc<NR>(sx, x, xof, p.k);
     float          v[1][1][NR];
-    qw4n_v19_dot<1u, NR>(row, xc, xof, mode, li, L, pf, v);
+    qw4n_v20_gemv_dot<NR>(row, xc, xof, mode, li, L, pf, v);
     if (li != 0u) {
         return; // only group lane 0 holds the row totals
     }
