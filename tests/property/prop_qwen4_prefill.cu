@@ -4080,6 +4080,7 @@ void prop_v20_qsa_br2_v2() {
         {77u, 31u, 96u, 16u, 48u, P22Sel::Topk, 0u},
         {0u, 64u, 32u, 16u, 16u, P22Sel::Overlap, 0u},
         {1000u, 40u, 224u, 256u, 300u, P22Sel::Dirty, 0u},
+        // [14..15] also regression-test the V1 tail-group page_table OOB when page_tokens % 4 != 0 (AGENTS.md §1.6).
         {41u, 24u, 256u, 6u, 64u, P22Sel::Topk, 0u},    // page_tokens % 4 != 0 => V1 fallback
         {100u, 20u, 128u, 10u, 64u, P22Sel::Dirty, 0u}, // page_tokens % 4 != 0 => V1 fallback
     };

@@ -915,6 +915,9 @@ __global__ void qw4_qsa_attn_prefill_sparse_union_br2(const uint16_t* q, const u
             } else if ((tid & 3u) == 0u) {
                 kmask[tid >> 2] = 0u;
             }
+            // Tail-group keys past t_max (invisible to both rows) may lie beyond the last page_table entry when
+            // page_tokens % 4 != 0: mask them before qw4a_kv_addr (P22c[14..15] regression).
+            if (pos > int32_t(p.pos0 + r_lo + nr - 1u)) pos = -1;
             kpos[tid]  = pos;
             kbase[tid] = (pos >= 0) ? qw4a_kv_addr(page_table, uint32_t(pos), p.page_tokens, p.hk, kvh, hd) : 0u;
         }
