@@ -3623,6 +3623,581 @@ void prop_v20_engine() {
 
 } // namespace
 
+// v0.21 Wave 2 HEAD_VERIFY_V2 test-only hooks (defined in src/models/qwen4/kernels/qw4_head_screen.cu).
+namespace stator::qwen4 {
+Status head_screen_v20_verify_attrs_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
+                                             uint32_t* n_kernels);
+Status head_screen_pass1_batch_for_test(CudaStream& s, const HeadScreenState& st, const Qw4BatchCtrl* d_ctrl,
+                                        const BufferView& x, uint32_t batch_bucket, uint32_t* kernel);
+Status head_screen_v20_plan_for_test(CudaStream& s, const HeadScreenState& st, uint32_t batch_bucket,
+                                     uint32_t* eligible, uint32_t* grid);
+} // namespace stator::qwen4
+
+namespace {
+
+// =================================================================================================================
+// 19. (GPU) v0.21 Wave 2 MULTI_V18: wide (L = 64..256) partitions of nvfp4_gemv_multi_exact / nvfp4_gemv_exact on
+//     qw4_nvfp4_gemv_multi_v18<R> (fused rows 1..6, split rows 7..8) BITWISE == STATOR_NO_V20_GEMV_MULTI_V18=1, G0.
+// =================================================================================================================
+constexpr const char* kW2HeadEnv = "STATOR_NO_V20_HEAD_VERIFY_V2";
+
+struct W2Sib {
+    uint32_t n;
+    uint32_t ypad; // y_stride = n + ypad
+    bool     mis;  // s_block view 2-byte (not 4-byte) aligned => V2 partitions keep the v0.9.0 kernel
+};
+
+struct W2Proj {
+    Buf      w, sb, st;
+    float    ts     = 1.0f;
+    bool     st_ptr = false;
+    bool     mis    = false;
+    uint32_t n = 0, ys = 0;
+};
+
+W2Proj w2_make_proj(const W2Sib& s, uint32_t k) {
+    W2Proj p;
+    p.n   = s.n;
+    p.ys  = s.n + s.ypad;
+    p.mis = s.mis;
+    p.w   = buf_from(v20_bytes(uint64_t(s.n) * (k / 2u), false));
+    p.sb  = buf_from(v20_bytes(uint64_t(s.n) * (k / 16u) + 4u, true)); // + room for the 2-byte misalignment
+    switch (g_rng.below(8)) { // edge tensor scales: 0, negative, tiny (subnormal products), regular
+        case 0: p.ts = 0.0f; break;
+        case 1: p.ts = -1.25f; break;
+        case 2: p.ts = 1.0e-30f; break;
+        default: p.ts = uni(0.03f, 2.0f); break;
+    }
+    p.st_ptr = g_rng.below(2) == 0u;
+    p.st     = buf_from(std::vector<float>{p.ts});
+    return p;
+}
+
+BufferView w2_sb_view(const W2Proj& p, uint32_t k) {
+    return p.sb.at(p.mis ? 2u : 0u, uint64_t(p.n) * (k / 16u));
+}
+
+Status w2_multi(const std::vector<W2Proj>& ps, const Buf& x, uint32_t xs, uint32_t k, uint32_t r0, uint32_t R,
+                const std::vector<Buf>& ys) {
+    nv20::Nvfp4MultiGemvArgs a{};
+    a.x        = x.at(uint64_t(r0) * xs * 2u, (uint64_t(R - 1u) * xs + k) * 2u);
+    a.rows     = R;
+    a.k        = k;
+    a.x_stride = xs;
+    for (size_t i = 0; i < ps.size(); ++i) {
+        const W2Proj& p = ps[i];
+        (void)a.add(p.w.at(0, uint64_t(p.n) * (k / 2u)), w2_sb_view(p, k), p.st_ptr ? p.st.at(0, 4u) : BufferView{},
+                    ys[i].at(0, (uint64_t(R - 1u) * p.ys + p.n) * 2u), p.n, p.ys, p.ts);
+    }
+    return frame([&](CudaStream& s) { return nv20::nvfp4_gemv_multi_exact(s, a); });
+}
+
+// Route launch_nvfp4_gemv_v16 takes for these partitions under the LIVE environment (+ the multi_v18 dynamic SMEM).
+uint32_t w2_route(const std::vector<W2Proj>& ps, uint32_t k, uint32_t R, uint32_t* smem) {
+    nv20::detail::Qw4Nvfp4V16GemvParams p{};
+    p.n_proj   = static_cast<uint32_t>(ps.size());
+    p.k        = k;
+    p.rows     = R;
+    p.x_stride = k;
+    for (size_t i = 0; i < ps.size(); ++i) {
+        p.proj[i].w       = ps[i].w.at(0, 16u).dev_ptr<const uint8_t>();
+        p.proj[i].s_block = w2_sb_view(ps[i], k).dev_ptr<const uint8_t>();
+        p.proj[i].n       = ps[i].n;
+    }
+    uint32_t     route = 99u;
+    const Status st    = nv20::detail::nvfp4_gemv_multi_v18_route_for_test(p, &route, smem);
+    return st.ok() ? route : 98u;
+}
+
+// One sibling set: R = 1..8, flag unset vs STATOR_NO_V20_GEMV_MULTI_V18=1 (whole y images equal), every row of every
+// sibling == the R = 1 call on that row (G0), and the live route == the header predicate (fused / split counted).
+void w2_multi_case(uint32_t k, uint32_t xpad, const std::vector<W2Sib>& sibs, Tally& t, uint32_t* n_fused,
+                   uint32_t* n_split) {
+    const char*         env = nv20::kGemvMultiV18DisableEnv;
+    const uint32_t      xs  = k + xpad;
+    std::vector<W2Proj> ps;
+    uint32_t            n_wide = 0u, n_mis = 0u;
+    for (const W2Sib& s : sibs) {
+        ps.push_back(w2_make_proj(s, k));
+        const uint32_t L = nv20::detail::nvfp4_v16_lanes(s.n, k);
+        if (nv20::detail::nvfp4_multi_v18_wide_lanes(L)) {
+            ++n_wide;
+        } else if (s.mis) {
+            ++n_mis;
+        }
+    }
+    const Buf x = buf_from(v20_acts(uint64_t(QW4_MAX_ROWS) * xs));
+    auto      make_ys = [&](uint32_t R) {
+        std::vector<Buf> ys;
+        for (const W2Proj& p : ps) ys.push_back(make_buf((uint64_t(R - 1u) * p.ys + p.n) * 2u));
+        return ys;
+    };
+    v20_flag(env, false);
+    std::vector<std::vector<std::vector<uint8_t>>> ref(QW4_MAX_ROWS); // [row][sibling] = R = 1 output row
+    for (uint32_t r = 0; r < QW4_MAX_ROWS; ++r) {
+        const std::vector<Buf> ys = make_ys(1u);
+        const Status           st = w2_multi(ps, x, xs, k, r, 1u, ys);
+        if (!st.ok()) {
+            t.fail("k=%u: R = 1 row %u: %s", k, r, st.message.c_str());
+            return;
+        }
+        for (size_t i = 0; i < ps.size(); ++i) ref[r].emplace_back(ys[i].h(), ys[i].h() + uint64_t(ps[i].n) * 2u);
+    }
+    for (uint32_t R = 1u; R <= QW4_MAX_ROWS; ++R) {
+        std::vector<std::vector<uint8_t>> on_img;
+        for (uint32_t off = 0; off < 2u; ++off) {
+            v20_flag(env, off == 1u);
+            uint32_t       smem  = 0u;
+            const uint32_t route = w2_route(ps, k, R, &smem);
+            const uint32_t want  = nv20::detail::nvfp4_multi_v18_route(R, n_wide, n_mis, off == 0u);
+            if (route != want || smem > nv20::detail::kNvfp4V20DynSmemMax) {
+                t.fail("k=%u R=%u flag %s: route %u (want %u), multi_v18 dyn SMEM %u", k, R, off ? "=1" : "unset", route,
+                       want, smem);
+            }
+            if (off == 0u) {
+                *n_fused += route == nv20::detail::kNvfp4MultiV18RouteFused ? 1u : 0u;
+                *n_split += route == nv20::detail::kNvfp4MultiV18RouteSplit ? 1u : 0u;
+            }
+            const std::vector<Buf> ys = make_ys(R);
+            const Status           st = w2_multi(ps, x, xs, k, 0u, R, ys);
+            v20_flag(env, false);
+            if (!st.ok()) {
+                t.fail("k=%u R=%u flag %s: %s", k, R, off ? "=1" : "unset", st.message.c_str());
+                continue;
+            }
+            for (size_t i = 0; i < ps.size(); ++i) {
+                for (uint32_t r = 0; r < R; ++r) {
+                    if (std::memcmp(ys[i].h() + uint64_t(r) * ps[i].ys * 2u, ref[r][i].data(), ref[r][i].size()) != 0) {
+                        t.fail("k=%u sib %zu (n=%u L=%u%s) R=%u flag %s: row %u != R = 1 (G0)", k, i, ps[i].n,
+                               nv20::detail::nvfp4_v16_lanes(ps[i].n, k), ps[i].mis ? " mis" : "", R,
+                               off ? "=1" : "unset", r);
+                        break;
+                    }
+                }
+                if (off == 0u) {
+                    on_img.push_back(image(ys[i]));
+                } else if (i < on_img.size() && on_img[i] != image(ys[i])) {
+                    t.fail("k=%u sib %zu (n=%u) R=%u: MULTI_V18 != STATOR_NO_V20_GEMV_MULTI_V18=1 (whole y)", k, i,
+                           ps[i].n, R);
+                }
+            }
+        }
+    }
+    ++t.seen;
+}
+
+// Single projection (nvfp4_gemv_exact => launch_nvfp4_gemv_v16 n_proj == 1) with the fused HcWrite or F32 output:
+// y and hc_x of R = 1..8 == the R = 1 rows, flag unset == =1 (whole y / hc_x images).
+void w2_hc_case(uint32_t n, uint32_t k, bool f32, Tally& t) {
+    const char*    env = nv20::kGemvMultiV18DisableEnv;
+    const bool     hc  = !f32;
+    const uint32_t hcn = 1u + g_rng.below(4), hs = hcn * n + g_rng.below(3), is = hcn + g_rng.below(3);
+    const uint32_t xs = k + 2u * g_rng.below(3), ys = n + g_rng.below(3);
+    const uint64_t esz = f32 ? 4u : 2u;
+    const W2Proj   p   = w2_make_proj(W2Sib{n, 0u, false}, k);
+    const Buf      x   = buf_from(v20_acts(uint64_t(QW4_MAX_ROWS) * xs));
+    const std::vector<uint16_t> hx0 = v20_acts(uint64_t(QW4_MAX_ROWS) * hs);
+    const Buf                   inj = buf_from(v20_acts(uint64_t(QW4_MAX_ROWS) * is));
+    // Returns (y image, hc_x image of the call's rows); hc_x starts from hx0 every call (read-modify-write).
+    auto run = [&](uint32_t r0, uint32_t R, std::vector<uint8_t>* yi, std::vector<uint8_t>* hi) {
+        const Buf           y  = make_buf((uint64_t(R - 1u) * ys + n) * esz);
+        const Buf           hx = buf_from(hx0);
+        nv20::Nvfp4GemvArgs a{};
+        a.x             = x.at(uint64_t(r0) * xs * 2u, (uint64_t(R - 1u) * xs + k) * 2u);
+        a.w             = p.w.at(0, uint64_t(n) * (k / 2u));
+        a.s_block       = w2_sb_view(p, k);
+        a.s_tensor      = p.st_ptr ? p.st.at(0, 4u) : BufferView{};
+        a.tensor_scale  = p.ts;
+        a.y             = y.at(0, (uint64_t(R - 1u) * ys + n) * esz);
+        a.rows          = R;
+        a.n             = n;
+        a.k             = k;
+        a.x_stride      = xs;
+        a.y_stride      = ys;
+        a.out_f32       = f32;
+        a.hc_fuse       = hc;
+        a.hc_count      = hcn;
+        a.hc_row_stride = hs;
+        a.inj_stride    = is;
+        if (hc) {
+            a.hc_x   = hx.at(uint64_t(r0) * hs * 2u, (uint64_t(R - 1u) * hs + uint64_t(hcn) * n) * 2u);
+            a.hc_inj = inj.at(uint64_t(r0) * is * 2u, (uint64_t(R - 1u) * is + hcn) * 2u);
+        }
+        const Status st = frame([&](CudaStream& s) { return nv20::nvfp4_gemv_exact(s, a); });
+        *yi             = image(y);
+        hi->assign(hx.h() + uint64_t(r0) * hs * 2u, hx.h() + (uint64_t(r0 + R - 1u) * hs + uint64_t(hcn) * n) * 2u);
+        return st;
+    };
+    v20_flag(env, false);
+    std::vector<std::vector<uint8_t>> ry(QW4_MAX_ROWS), rh(QW4_MAX_ROWS);
+    for (uint32_t r = 0; r < QW4_MAX_ROWS; ++r) {
+        const Status st = run(r, 1u, &ry[r], &rh[r]);
+        if (!st.ok()) {
+            t.fail("hc n=%u k=%u R = 1 row %u: %s", n, k, r, st.message.c_str());
+            return;
+        }
+    }
+    for (uint32_t R = 1u; R <= QW4_MAX_ROWS; ++R) {
+        std::vector<uint8_t> on_y, on_h;
+        for (uint32_t off = 0; off < 2u; ++off) {
+            std::vector<uint8_t> yi, hi;
+            v20_flag(env, off == 1u);
+            const Status st = run(0u, R, &yi, &hi);
+            v20_flag(env, false);
+            if (!st.ok()) {
+                t.fail("hc n=%u k=%u R=%u flag %s: %s", n, k, R, off ? "=1" : "unset", st.message.c_str());
+                continue;
+            }
+            for (uint32_t r = 0; r < R; ++r) {
+                const bool y_ok = std::memcmp(yi.data() + uint64_t(r) * ys * esz, ry[r].data(), size_t(n * esz)) == 0;
+                const bool h_ok = !hc || std::memcmp(hi.data() + uint64_t(r) * hs * 2u, rh[r].data(),
+                                                     size_t(uint64_t(hcn) * n * 2u)) == 0;
+                if (!y_ok || !h_ok) {
+                    t.fail("%s n=%u k=%u (L=%u) R=%u flag %s: row %u %s != R = 1 (G0)", f32 ? "F32" : "hc_fuse", n, k,
+                           nv20::detail::nvfp4_v16_lanes(n, k), R, off ? "=1" : "unset", r, y_ok ? "hc_x" : "y");
+                    break;
+                }
+            }
+            if (off == 0u) {
+                on_y = yi;
+                on_h = hi;
+            } else if (on_y != yi || on_h != hi) {
+                t.fail("%s n=%u k=%u R=%u: MULTI_V18 != STATOR_NO_V20_GEMV_MULTI_V18=1 (y / hc_x)", f32 ? "F32" : "hc",
+                       n, k, R);
+            }
+        }
+    }
+    ++t.seen;
+}
+
+void prop_w2_gemv_multi_v18() {
+    section("19. v0.21 Wave 2 MULTI_V18: wide-partition V2 GEMV (fused / split) == STATOR_NO_V20_GEMV_MULTI_V18=1, G0");
+    const char* env = nv20::kGemvMultiV18DisableEnv;
+    {
+        uint32_t     ml = 99u, mr = 999u, ms = 99999u, nk = 0u;
+        const Status ls = nv20::detail::nvfp4_exact_multi_v18_attrs_for_test(&ml, &mr, &ms, &nk);
+        chk(ls.ok() && ml == 0u && mr <= 128u && nk == 8u && ms + nv20::detail::kNvfp4V20DynSmemMax <= 49152u,
+            "qw4_nvfp4_gemv_multi_v18<1..8>: LOCAL %u B (== 0), REG %u (<= 128), static SMEM %u B + dynamic <= %u B "
+            "(<= 49152), %u kernels (== 8) %s", ml, mr, ms, nv20::detail::kNvfp4V20DynSmemMax, nk, ls.message.c_str());
+    }
+    {
+        // Live toggle (no static caching): =1 -> unset -> "0" -> =1 on the Qwen4 attention siblings at R = 3.
+        std::vector<W2Proj> ps;
+        for (uint32_t n : {8192u, 512u, 512u}) ps.push_back(w2_make_proj(W2Sib{n, 0u, false}, 2048u));
+        uint32_t r[4] = {9u, 9u, 9u, 9u}, sm = 0u;
+        ::setenv(env, "1", 1);
+        r[0] = w2_route(ps, 2048u, 3u, &sm);
+        ::unsetenv(env);
+        r[1] = w2_route(ps, 2048u, 3u, &sm);
+        ::setenv(env, "0", 1);
+        r[2] = w2_route(ps, 2048u, 3u, &sm);
+        ::setenv(env, "1", 1);
+        r[3] = w2_route(ps, 2048u, 3u, &sm);
+        ::unsetenv(env);
+        const uint32_t r7 = w2_route(ps, 2048u, 7u, &sm);
+        chk(r[0] == nv20::detail::kNvfp4MultiV18RouteLegacy && r[1] == nv20::detail::kNvfp4MultiV18RouteFused &&
+                r[2] == nv20::detail::kNvfp4MultiV18RouteFused && r[3] == nv20::detail::kNvfp4MultiV18RouteLegacy &&
+                r7 == nv20::detail::kNvfp4MultiV18RouteSplit,
+            "live env toggle (Qwen4 q/k/v, k = 2048): =1 -> legacy %u, unset -> fused %u, \"0\" -> fused %u, =1 -> legacy "
+            "%u; R = 7 unset -> split %u", r[0], r[1], r[2], r[3], r7);
+    }
+    // Sibling sets: Qwen4 full-attention q / k / v (+ an idx-like 4th), gate / up (both wide), tails (n = 500, 17),
+    // L = 64 at k = 3072 (two passes, the second partial), L = 128 at k = 4096, L = 256 at k = 8192, misaligned V2
+    // partitions (split route), and a no-wide set (legacy route).
+    struct Set {
+        uint32_t           k, xpad;
+        std::vector<W2Sib> sibs;
+    };
+    const std::vector<Set> sets = {
+        {2048u, 0u, {{8192u, 0u, false}, {512u, 0u, false}, {512u, 0u, false}}},
+        {2048u, 6u, {{4096u, 3u, false}, {512u, 0u, false}, {500u, 1u, false}, {17u, 2u, false}}},
+        {2048u, 0u, {{512u, 0u, false}, {512u, 0u, false}}},
+        {3072u, 2u, {{1024u, 0u, false}, {64u, 5u, false}}},
+        {4096u, 0u, {{2000u, 0u, false}, {300u, 1u, false}}},
+        {8192u, 4u, {{256u, 0u, false}, {33u, 0u, false}}},
+        {2048u, 0u, {{600u, 2u, true}, {512u, 0u, false}, {1u, 0u, false}}},
+        {1024u, 2u, {{2048u, 0u, false}, {1024u, 1u, false}}},
+    };
+    Tally    tm;
+    uint32_t n_fused = 0u, n_split = 0u, n_sets = 0u;
+    for (const Set& s : sets) {
+        w2_multi_case(s.k, s.xpad, s.sibs, tm, &n_fused, &n_split);
+        ++n_sets;
+    }
+    for (uint32_t trial = 0; trial < 6u; ++trial) { // random sibling counts / shapes (k = 2048 / 3072 / 4096)
+        const uint32_t     k = 1024u * (2u + g_rng.below(3));
+        std::vector<W2Sib> sibs;
+        const uint32_t     ns = 1u + g_rng.below(4);
+        for (uint32_t i = 0; i < ns; ++i) {
+            const bool wide = g_rng.below(2) == 0u;
+            sibs.push_back(W2Sib{wide ? 1u + g_rng.below(512) : 513u + g_rng.below(1500), g_rng.below(3),
+                                 !wide && g_rng.below(6) == 0u});
+        }
+        w2_multi_case(k, 2u * g_rng.below(4), sibs, tm, &n_fused, &n_split);
+        ++n_sets;
+    }
+    chk(tm.bad == 0 && tm.seen == size_t(n_sets) && n_fused >= 30u && n_split >= 10u,
+        "nvfp4_gemv_multi_exact: %u sibling sets x R = 1..8 (%u fused, %u split launches): every sibling row == R = 1 "
+        "BITWISE (G0), MULTI_V18 == STATOR_NO_V20_GEMV_MULTI_V18=1, routes == the header predicate (%zu failures)",
+        n_sets, n_fused, n_split, tm.bad);
+    // Single projection: fused HcWrite (hc_count 1..4, padded strides) and F32 output on wide / narrow shapes.
+    Tally th;
+    struct Hc {
+        uint32_t n, k;
+        bool     f32;
+    };
+    static const Hc kHc[] = {{512u, 2048u, false}, {17u, 2048u, false}, {300u, 4096u, false}, {64u, 3072u, false},
+                             {512u, 2048u, true},  {100u, 8192u, true}, {640u, 2048u, false}};
+    for (const Hc& c : kHc) w2_hc_case(c.n, c.k, c.f32, th);
+    chk(th.bad == 0 && th.seen == sizeof(kHc) / sizeof(kHc[0]),
+        "nvfp4_gemv_exact hc_fuse / F32: R = 1..8 y + hc_x rows == R = 1 BITWISE, MULTI_V18 == rollback (%zu failures)",
+        th.bad);
+    ::unsetenv(env);
+}
+
+// =================================================================================================================
+// 20. (GPU) v0.21 Wave 2 HEAD_VERIFY_V2: qw4_head_screen_pass1_nvfp4_batch_v20<R> approx [B, V] + approx_best_key
+//     BITWISE == STATOR_NO_V20_HEAD_VERIFY_V2=1 (batch_v12) for R = 1..8, G0, full verify-head tokens equal.
+// =================================================================================================================
+struct W2Head {
+    HeadScreenState st;
+    Buf             lm;
+    uint32_t        V = 0, D = 0;
+};
+
+// lm_head rows: mostly U(-0.5, 0.5); every 17th row an edge row (all zero => zero block / row scales, BF16
+// subnormals, large +-3e4, all negative, sparse +-1 with zero blocks).
+bool w2_build_head(uint32_t V, uint32_t D, W2Head* h) {
+    std::vector<uint16_t> w(size_t(V) * D);
+    for (uint32_t v = 0; v < V; ++v) {
+        const uint32_t kind = (v % 17u == 3u) ? g_rng.below(5) : 5u;
+        for (uint32_t d = 0; d < D; ++d) {
+            uint16_t e = 0;
+            switch (kind) {
+                case 0: e = 0x0000u; break;
+                case 1: e = static_cast<uint16_t>((g_rng.below(2) ? 0x8000u : 0u) | (1u + g_rng.below(0x7Fu))); break;
+                case 2: e = f2bf(uni(-3.0e4f, 3.0e4f)); break;
+                case 3: e = f2bf(-uni(0.01f, 1.0f)); break;
+                case 4: e = (d % 37u == 0u) ? (g_rng.below(2) ? uint16_t(0x3F80u) : uint16_t(0xBF80u)) : uint16_t(0u); break;
+                default: e = f2bf(uni(-0.5f, 0.5f)); break;
+            }
+            w[size_t(v) * D + d] = e;
+        }
+    }
+    h->lm = buf_from(w);
+    h->V  = V;
+    h->D  = D;
+    const Status r = frame([&](CudaStream& s) {
+        PROP_TRY(head_screen_build(*g_gpu->dev, s, h->lm.view(), V, D, &h->st));
+        return head_screen_build_draft_nvfp4(*g_gpu->dev, s, h->lm.view(), V, D, &h->st);
+    });
+    if (!r.ok()) {
+        chk(false, "head_screen_build(+draft) V=%u D=%u: %s", V, D, r.message.c_str());
+        return false;
+    }
+    return true;
+}
+
+// One Tier-1 batched pass (exactly qw4_head_screen_batch's dispatch, live flags). approx rows are canary-filled first.
+bool w2_pass1(const W2Head& h, const Buf& ctrl, const Buf& x, uint64_t xoff, uint32_t bucket, uint32_t* kernel,
+              std::vector<uint8_t>* approx, std::vector<unsigned long long>* keys) {
+    const uint64_t ab = uint64_t(bucket) * h.V * 4u;
+    const Status st = frame([&](CudaStream& s) {
+        // Canary on the SAME stream (ordered before the pass whatever the stream's blocking flags).
+        if (cudaMemsetAsync(h.st.batch_approx.view().dev_ptr<void>(), 0xA5, size_t(ab),
+                            static_cast<cudaStream_t>(s.raw_stream())) != cudaSuccess) {
+            return Status::Err(ErrorCode::CudaError, "cudaMemsetAsync(batch_approx canary)");
+        }
+        return head_screen_pass1_batch_for_test(s, h.st, ctrl.view().dev_ptr<const Qw4BatchCtrl>(),
+                                                x.at(xoff, uint64_t(bucket) * h.D * 2u), bucket, kernel);
+    });
+    if (!st.ok()) {
+        std::printf("    ! head_screen_pass1_batch_for_test V=%u D=%u bucket %u: %s\n", h.V, h.D, bucket,
+                    st.message.c_str());
+        return false;
+    }
+    approx->resize(size_t(ab));
+    std::vector<Qw4HeadScreenWork> wk(bucket);
+    const bool ok = cudaMemcpy(approx->data(), h.st.batch_approx.view().dev_ptr<const void>(), size_t(ab),
+                               cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(wk.data(), h.st.batch_work.view().dev_ptr<const void>(),
+                               size_t(bucket) * sizeof(Qw4HeadScreenWork), cudaMemcpyDeviceToHost) == cudaSuccess;
+    keys->clear();
+    for (const Qw4HeadScreenWork& w : wk) keys->push_back(w.approx_best_key);
+    return ok;
+}
+
+void w2_head_case(uint32_t V, uint32_t D, Tally& t, uint32_t* n_v20) {
+    W2Head h;
+    if (!w2_build_head(V, D, &h)) {
+        t.fail("V=%u D=%u: head build failed", V, D);
+        return;
+    }
+    const bool  elig = D <= 2048u;
+    const Buf   x    = buf_from(v20_acts(uint64_t(QW4_MAX_ROWS) * D));
+    const Buf   ctrl = make_buf(sizeof(Qw4BatchCtrl));
+    Qw4BatchCtrl* c  = ctrl.as<Qw4BatchCtrl>();
+    // G0 references: bucket 1 on x row b (flag unset).
+    std::vector<std::vector<uint8_t>>      ra(QW4_MAX_ROWS);
+    std::vector<unsigned long long>        rk(QW4_MAX_ROWS);
+    v20_flag(kW2HeadEnv, false);
+    for (uint32_t b = 0; b < QW4_MAX_ROWS; ++b) {
+        c->active_count = 1u;
+        uint32_t                        kern = 0u;
+        std::vector<unsigned long long> keys;
+        if (!w2_pass1(h, ctrl, x, uint64_t(b) * D * 2u, 1u, &kern, &ra[b], &keys) || kern != (elig ? 20u : 12u)) {
+            t.fail("V=%u D=%u: bucket 1 row %u failed / kernel %u", V, D, b, kern);
+            return;
+        }
+        rk[b] = keys[0];
+    }
+    for (uint32_t R = 1u; R <= QW4_MAX_ROWS; ++R) {
+        for (uint32_t live : {R, R > 2u ? R - 1u : R}) { // active_count == bucket, and one dead tail slot
+            c->active_count = live;
+            std::vector<uint8_t>            a_on, a_off;
+            std::vector<unsigned long long> k_on, k_off;
+            uint32_t                        kon = 0u, koff = 0u;
+            v20_flag(kW2HeadEnv, false);
+            const bool ok_on = w2_pass1(h, ctrl, x, 0u, R, &kon, &a_on, &k_on);
+            v20_flag(kW2HeadEnv, true);
+            const bool ok_off = w2_pass1(h, ctrl, x, 0u, R, &koff, &a_off, &k_off);
+            v20_flag(kW2HeadEnv, false);
+            if (!ok_on || !ok_off || kon != (elig ? 20u : 12u) || koff != 12u) {
+                t.fail("V=%u D=%u R=%u live %u: pass failed / kernels %u (on) %u (off)", V, D, R, live, kon, koff);
+                continue;
+            }
+            *n_v20 += kon == 20u ? 1u : 0u;
+            if (a_on != a_off) {
+                t.fail("V=%u D=%u R=%u live %u: approx batch_v20 != batch_v12", V, D, R, live);
+            }
+            for (uint32_t b = 0; b < live; ++b) {
+                if (k_on[b] != k_off[b]) {
+                    t.fail("V=%u D=%u R=%u live %u: approx_best_key[%u] %llx != %llx", V, D, R, live, b, k_on[b],
+                           k_off[b]);
+                }
+                if (std::memcmp(a_on.data() + uint64_t(b) * V * 4u, ra[b].data(), size_t(V) * 4u) != 0 ||
+                    k_on[b] != rk[b]) {
+                    t.fail("V=%u D=%u R=%u live %u: slot %u approx / key != bucket 1 on row %u (G0)", V, D, R, live, b,
+                           b);
+                }
+            }
+        }
+    }
+    // Full lossless verify head (Tier 1 + exact + candidates + Tier 2 + finalize): tokens / Tier-1 candidate counts on
+    // == off, and slot b of bucket R == bucket 1 on row b.
+    auto full = [&](bool off, uint32_t R, uint64_t xoff, std::vector<int32_t>* tok, std::vector<uint32_t>* cand) {
+        c->active_count = R;
+        const Buf ot    = make_buf(uint64_t(R) * 4u);
+        v20_flag(kW2HeadEnv, off);
+        const Status st = frame([&](CudaStream& s) {
+            return qw4_head_screen_batch(s, h.st, ctrl.view().dev_ptr<const Qw4BatchCtrl>(), h.lm.view(),
+                                         x.at(xoff, uint64_t(R) * D * 2u), R, ot.at(0, uint64_t(R) * 4u));
+        });
+        v20_flag(kW2HeadEnv, false);
+        std::vector<Qw4HeadScreenWork> wk(R);
+        const bool ok = st.ok() && cudaMemcpy(wk.data(), h.st.batch_work.view().dev_ptr<const void>(),
+                                              size_t(R) * sizeof(Qw4HeadScreenWork), cudaMemcpyDeviceToHost) == cudaSuccess;
+        tok->assign(ot.as<int32_t>(), ot.as<int32_t>() + R);
+        cand->clear();
+        for (const Qw4HeadScreenWork& w : wk) cand->push_back(w.tier1_cand_count);
+        return ok;
+    };
+    std::vector<int32_t> t1(QW4_MAX_ROWS);
+    for (uint32_t b = 0; b < QW4_MAX_ROWS; ++b) {
+        std::vector<int32_t>  tk;
+        std::vector<uint32_t> cd;
+        if (!full(false, 1u, uint64_t(b) * D * 2u, &tk, &cd)) {
+            t.fail("V=%u D=%u: full verify head bucket 1 row %u failed", V, D, b);
+            return;
+        }
+        t1[b] = tk[0];
+    }
+    for (uint32_t R : {2u, 3u, 4u, 6u, 8u}) {
+        std::vector<int32_t>  tk_on, tk_off;
+        std::vector<uint32_t> cd_on, cd_off;
+        if (!full(false, R, 0u, &tk_on, &cd_on) || !full(true, R, 0u, &tk_off, &cd_off)) {
+            t.fail("V=%u D=%u R=%u: full verify head failed", V, D, R);
+            continue;
+        }
+        if (tk_on != tk_off || cd_on != cd_off) {
+            t.fail("V=%u D=%u R=%u: verify-head tokens / Tier-1 candidate counts differ (HEAD_VERIFY_V2 on vs off)", V,
+                   D, R);
+        }
+        for (uint32_t b = 0; b < R; ++b) {
+            if (tk_on[b] != t1[b] || tk_on[b] < 0 || uint32_t(tk_on[b]) >= V) {
+                t.fail("V=%u D=%u R=%u: token[%u] %d != bucket 1 on row %u (%d)", V, D, R, b, tk_on[b], b, t1[b]);
+            }
+        }
+    }
+    // Eligibility / grid of the plan (flag-independent) for buckets 1..8, never for bucket 9.
+    uint32_t e9 = 7u, g9 = 7u;
+    bool     plan_ok = head_screen_v20_plan_for_test(*g_gpu->stream, h.st, 9u, &e9, &g9).ok() && e9 == 0u;
+    for (uint32_t R = 1u; R <= QW4_MAX_ROWS; ++R) {
+        uint32_t e = 7u, g = 0u;
+        plan_ok  = plan_ok && head_screen_v20_plan_for_test(*g_gpu->stream, h.st, R, &e, &g).ok() &&
+                   e == (elig ? 1u : 0u) && (!elig || (g >= 1u && g <= (V + 7u) / 8u));
+    }
+    if (!plan_ok) {
+        t.fail("V=%u D=%u: batch_v20 plan eligibility / grid unexpected", V, D);
+    }
+    ++t.seen;
+}
+
+void prop_w2_head_verify_v2() {
+    section("20. v0.21 Wave 2 HEAD_VERIFY_V2: batch_v20<R> Tier-1 approx / best key == batch_v12 BITWISE, G0, tokens");
+    {
+        uint32_t     ml = 99u, mr = 999u, ms = 99999u, nk = 0u;
+        const Status ls = head_screen_v20_verify_attrs_for_test(&ml, &mr, &ms, &nk);
+        chk(ls.ok() && ml == 0u && mr <= 128u && nk == 8u && ms + 8u * 2048u * 2u <= 49152u,
+            "qw4_head_screen_pass1_nvfp4_batch_v20<1..8>: LOCAL %u B (== 0), REG %u (<= 128), static SMEM %u B + "
+            "R * D * 2 <= 32 KiB (<= 49152), %u kernels (== 8) %s", ml, mr, ms, nk, ls.message.c_str());
+    }
+    {
+        // Live toggle (no static caching): =1 -> unset -> "0" -> =1 => batch_v12 / v20 / v20 / batch_v12 at R = 4.
+        W2Head h;
+        if (w2_build_head(300u, 256u, &h)) {
+            const Buf ctrl = make_buf(sizeof(Qw4BatchCtrl));
+            ctrl.as<Qw4BatchCtrl>()->active_count = 4u;
+            const Buf                       x = buf_from(v20_acts(uint64_t(4u) * 256u));
+            uint32_t                        k[4] = {0u, 0u, 0u, 0u};
+            std::vector<uint8_t>            a[4];
+            std::vector<unsigned long long> ks[4];
+            const char*                     vals[4] = {"1", nullptr, "0", "1"};
+            bool                            ok      = true;
+            for (uint32_t i = 0; i < 4u; ++i) {
+                if (vals[i] != nullptr) {
+                    ::setenv(kW2HeadEnv, vals[i], 1);
+                } else {
+                    ::unsetenv(kW2HeadEnv);
+                }
+                ok = w2_pass1(h, ctrl, x, 0u, 4u, &k[i], &a[i], &ks[i]) && ok;
+            }
+            ::unsetenv(kW2HeadEnv);
+            chk(ok && k[0] == 12u && k[1] == 20u && k[2] == 20u && k[3] == 12u && a[0] == a[1] && a[1] == a[2] &&
+                    a[2] == a[3] && ks[0] == ks[1] && ks[1] == ks[3],
+                "live env toggle: =1 -> kernel %u, unset -> %u, \"0\" -> %u, =1 -> %u (12 / 20 / 20 / 12), approx and "
+                "best keys identical across all four", k[0], k[1], k[2], k[3]);
+        }
+    }
+    // D = 2048 (Qwen4, odd V tail), 1024, 256 (grid-stride over 40k rows), 96 / 64 (3 / 2 chunks: lanes without a second
+    // or any chunk), and D = 4096 (> kHsV20MaxDim => batch_v12 both ways).
+    struct Shape {
+        uint32_t V, D;
+    };
+    static const Shape kShapes[] = {{3001u, 2048u}, {1000u, 1024u}, {40000u, 256u},
+                                    {257u, 96u},    {77u, 64u},     {500u, 4096u}};
+    Tally    t;
+    uint32_t n_v20 = 0u;
+    for (const Shape& s : kShapes) w2_head_case(s.V, s.D, t, &n_v20);
+    chk(t.bad == 0 && t.seen == sizeof(kShapes) / sizeof(kShapes[0]) && n_v20 >= 70u,
+        "%zu heads x R = 1..8 (+ a dead tail slot): approx [B, V] + approx_best_key BITWISE == STATOR_NO_V20_HEAD_VERIFY_V2=1 "
+        "(%u batch_v20 launches), slot b == bucket 1 on row b (G0), full verify-head tokens / Tier-1 counts on == off "
+        "(%zu failures)", sizeof(kShapes) / sizeof(kShapes[0]), n_v20, t.bad);
+    ::unsetenv(kW2HeadEnv);
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
     uint64_t seed = kDefaultSeed;
     if (const char* env = std::getenv("STATOR_PROP_SEED")) {
@@ -3716,6 +4291,8 @@ int main(int argc, char** argv) {
     prop_v19_engine();
     prop_v20_draft_v2_gpu();
     prop_v20_r78_g0();
+    prop_w2_gemv_multi_v18();
+    prop_w2_head_verify_v2();
     prop_v20_engine();
 
     print_summary();

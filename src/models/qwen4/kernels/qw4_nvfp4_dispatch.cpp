@@ -587,6 +587,12 @@ bool r78_v18_exact_enabled() noexcept {
     return !v18_env_disables(std::getenv(kR78V18ExactDisableEnv));
 }
 
+// v0.21 Wave 2 MULTI_V18: wide (L > 32) partitions of rows-1..8 V2 GEMV launches on qw4_nvfp4_gemv_multi_v18 (read by
+// launch_nvfp4_gemv_v16 on every launch, never cached; same spelling as the v0.18.0 flags). BITWISE neutral.
+bool gemv_multi_v18_enabled() noexcept {
+    return !v18_env_disables(std::getenv(kGemvMultiV18DisableEnv));
+}
+
 bool hw_fp4_mma_enabled() noexcept {
     // Re-read env on every call (tests toggle it at runtime); opt-in on >= sm_120, explicit disable wins.
     return env_value_disables(std::getenv(kHwFp4MmaEnableEnv)) &&

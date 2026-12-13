@@ -3385,6 +3385,191 @@ __global__ void qw4_nvfp4_moe_down_v18(const uint16_t* hsrc, const int32_t* ids,
     }
 }
 
+// ===============================================================================================================
+// v0.21 Wave 2 MULTI_V18 (STATOR_NO_V20_GEMV_MULTI_V18 rollback => the v0.18.0 - v0.20 split: qw4_nvfp4_gemv_v18<R> for
+// the L <= 32 partitions + a second, staging qw4_nvfp4_gemv_v16<R, true> launch for the wide L = 64..256 partitions).
+//
+// qw4_nvfp4_gemv_multi_v18<NR> (rows == NR, 1..8, partitions sharing x; block -> partition via blk_end exactly like
+// qw4_nvfp4_gemv_v16 / _v18). Per block (block-uniform branch on the partition's L):
+//   * L <= 32 (rows 1..kNvfp4MultiV18FusedMaxRows only; the launcher never passes such a partition for rows 7..8):
+//     qw4n_v21_gemv_v18_rows<NR> == the qw4_nvfp4_gemv_v18<NR> (NR <= 6) body verbatim (N = nvfp4_v18_gemv_n(NR) rows
+//     per lane group, prefetch across the staging barrier, same staging mode selection from %dynamic_smem_size, same
+//     epilogue) => BITWISE == qw4_nvfp4_gemv_v18<NR> == qw4_nvfp4_gemv_v16<NR, true>.
+//   * L = 64..256: qw4n_v21_gemv_glb_rows<NR> == qw4_nvfp4_gemv_v16<NR, true> in its kQw4V16XGlb mode, i.e. the SAME
+//     qw4n_v16_body<1, NR, true, kQw4V16XGlb> + qw4n_v16_reduce<1, NR, true> (L > 32: qw4_warp_sum, ascending per-warp
+//     SMEM sum) + the same epilogue (incl. F32 output and the fused HcWrite with the ptxas ULEA workaround). The
+//     v0.9.0 launch staged R * k activations per block for only 256 / L output rows (a block of 4 L = 64 rows staged
+//     24 KiB at R = 3, k = 2048 before its single weight chunk per lane); the __ldg mode reads the identical BF16 words
+//     (exact BF16 -> FP32 widening), so the per-row sequence and every output bit are unchanged.
+// __launch_bounds__(256, 2) => <= 128 registers; every register array is indexed by unrolled compile-time constants.
+// Static SMEM: s_xoff[NR] + s_red[8 NR] (<= 320 B); dynamic SMEM (V2 branch staging) <= kNvfp4V20DynSmemMax.
+// ===============================================================================================================
+
+// == qw4_nvfp4_gemv_v18<NR> for NR <= kNvfp4V19MaxRows (rows 1..6), copied verbatim so the v0.18.0 / v0.19.0 kernel
+// itself stays untouched. Must be called with a partition of L <= 32 lanes (block-uniform).
+template <uint32_t NR>
+__device__ __forceinline__ void qw4n_v21_gemv_v18_rows(uint4* sx, const uint16_t* x, uint16_t* hc_x,
+                                                       const uint16_t* hc_inj, const Qw4NvxV16P& p) {
+    static_assert(NR >= 1u && NR <= ::stator::qwen4::nvfp4::detail::kNvfp4V19MaxRows, "V2 copy serves rows 1..6");
+    constexpr bool     kR56 = NR > ::stator::qwen4::nvfp4::detail::kNvfp4V18MaxRows;
+    // == nvfp4_v18_gemv_n(NR) (host function: the device code reads only the constants).
+    constexpr uint32_t N    = kR56 ? ::stator::qwen4::nvfp4::detail::kNvfp4V19GemvNLarge
+                                   : ::stator::qwen4::nvfp4::detail::kNvfp4V18GemvN;
+    Qw4NvxV16Proj      pr   = p.proj[0];
+    uint32_t           blk0 = 0u;
+#pragma unroll
+    for (uint32_t i = 1u; i < ::stator::qwen4::nvfp4::kNvfp4MultiMaxProj; ++i) {
+        if (i < p.n_proj && blockIdx.x >= p.proj[i - 1u].blk_end) { // block-uniform
+            blk0 = p.proj[i - 1u].blk_end;
+            pr   = p.proj[i];
+        }
+    }
+    const uint32_t L  = pr.lanes; // 2..32
+    const uint32_t G  = kQw4V16Threads / L;
+    const uint32_t li = threadIdx.x & (L - 1u);
+    const uint32_t n0 = (blockIdx.x - blk0) * (N * G) + threadIdx.x / L;
+    Qw4nV18Mat     mats[1][N];
+#pragma unroll
+    for (uint32_t j = 0u; j < N; ++j) {
+        // tail rows recompute the last row (never stored)
+        mats[0][j] = qw4n_v18_mat(pr.w, pr.s_block, qw4_minu(n0 + j * G, pr.n - 1u), p.k);
+    }
+    Qw4nV18Pipe<1u, N> pf;
+    qw4n_v18_prefetch<1u, N>(mats, li, p.k >> 5, pf); // in flight across the staging barrier
+    const Qw4nV18XoffStride xof{p.x_stride}; // row a at a * x_stride (recomputed per use, no NR-entry array)
+    const uint32_t          mode = qw4n_v18_stage<NR>(sx, x, xof, p.k);
+    const Qw4nV16X          xc   = qw4n_v18_xsrc<NR>(sx, x, xof, p.k);
+    float                   v[1][N][NR];
+    qw4n_v18_dot<1u, N, NR, kR56>(mats, xc, xof, mode, li, L, pf, v); // x-outer only for rows 5..6
+    if (li != 0u) {
+        return; // only group lane 0 holds the row totals
+    }
+    const float ts = (pr.s_tensor != nullptr) ? pr.s_tensor[0] : pr.tensor_scale;
+#pragma unroll
+    for (uint32_t j = 0u; j < N; ++j) {
+        const uint32_t n = n0 + j * G;
+        if (n >= pr.n) {
+            continue;
+        }
+        if (p.out_f32 != 0u) {
+#pragma unroll
+            for (uint32_t a = 0u; a < NR; ++a) {
+                reinterpret_cast<float*>(pr.y)[uint64_t(a) * pr.y_stride + n] = __fmul_rn(v[0][j][a], ts);
+            }
+        } else {
+#pragma unroll
+            for (uint32_t a = 0u; a < NR; ++a) {
+                reinterpret_cast<uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n] = qw4_f2bf(__fmul_rn(v[0][j][a], ts));
+            }
+            if (p.hc_fuse != 0u) {
+                // Same ptxas 13.0.88 sm_121a uniform-ULEA workaround as qw4_nvfp4_gemv_v16 (rolled row loop, walked
+                // hc_inj row pointer): unrolled power-of-2 row offsets on `hc_inj` lose the high 32 address bits.
+                const uint16_t* inj_row = hc_inj;
+#pragma unroll 1
+                for (uint32_t a = 0u; a < NR; ++a) {
+                    const float yv = qw4_bf2f(reinterpret_cast<const uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n]);
+#pragma unroll 1
+                    for (uint32_t s = 0u; s < p.hc_count; ++s) {
+                        const uint64_t xi  = uint64_t(a) * p.hc_row_stride + uint64_t(s) * pr.n + n;
+                        const float    inj = qw4_bf2f(inj_row[s]);
+                        hc_x[xi]           = qw4_hc_write_elem(hc_x[xi], yv, inj);
+                    }
+                    inj_row += p.inj_stride;
+                }
+            }
+        }
+    }
+}
+
+// == qw4_nvfp4_gemv_v16<NR, true> with activations read from global memory (kQw4V16XGlb, no staging): the same
+// partition selection, s_xoff table + barrier, row mapping (256 / L rows per block, tail groups recompute the last row),
+// body, reduction and epilogue. Valid for ANY L = 2..256 (BITWISE == v16 for every L); the launcher uses it for the
+// wide L = 64..256 partitions only. MUST be reached by every thread of the block (qw4n_v16_reduce barriers for L > 32).
+template <uint32_t NR>
+__device__ __forceinline__ void qw4n_v21_gemv_glb_rows(const uint16_t* x, uint16_t* hc_x, const uint16_t* hc_inj,
+                                                       const Qw4NvxV16P& p, uint64_t* s_xoff, float* s_red) {
+    Qw4NvxV16Proj pr   = p.proj[0];
+    uint32_t      blk0 = 0u;
+#pragma unroll
+    for (uint32_t i = 1u; i < ::stator::qwen4::nvfp4::kNvfp4MultiMaxProj; ++i) {
+        if (i < p.n_proj && blockIdx.x >= p.proj[i - 1u].blk_end) { // block-uniform
+            blk0 = p.proj[i - 1u].blk_end;
+            pr   = p.proj[i];
+        }
+    }
+    if (threadIdx.x < NR) {
+        s_xoff[threadIdx.x] = uint64_t(threadIdx.x) * p.x_stride;
+    }
+    __syncthreads();
+
+    const uint32_t   L       = pr.lanes;
+    const uint32_t   li      = threadIdx.x & (L - 1u);
+    const uint32_t   n       = (blockIdx.x - blk0) * (kQw4V16Threads / L) + threadIdx.x / L;
+    const uint32_t   nc      = qw4_minu(n, pr.n - 1u); // tail groups recompute the last row (never stored)
+    const Qw4nV16X   xc      = qw4n_v16_xsrc<NR>(nullptr, x, s_xoff, NR, p.k); // SMEM views unused (__ldg mode)
+    const Qw4nV16Mat mats[1] = {qw4n_v16_mat(pr.w, pr.s_block, nc, p.k)};
+    float            v[1][NR];
+    qw4n_v16_body<1u, NR, true, kQw4V16XGlb>(mats, xc, NR, li, L, v);
+    qw4n_v16_reduce<1u, NR, true>(v, NR, L, s_red);
+    if (li == 0u && n < pr.n) {
+        const float ts = (pr.s_tensor != nullptr) ? pr.s_tensor[0] : pr.tensor_scale;
+        if (p.out_f32 != 0u) {
+#pragma unroll
+            for (uint32_t a = 0u; a < NR; ++a) {
+                reinterpret_cast<float*>(pr.y)[uint64_t(a) * pr.y_stride + n] = __fmul_rn(v[0][a], ts);
+            }
+        } else {
+#pragma unroll
+            for (uint32_t a = 0u; a < NR; ++a) {
+                reinterpret_cast<uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n] = qw4_f2bf(__fmul_rn(v[0][a], ts));
+            }
+            if (p.hc_fuse != 0u) {
+                // Same ptxas 13.0.88 sm_121a uniform-ULEA workaround as qw4_nvfp4_gemv_v16.
+                const uint16_t* inj_row = hc_inj;
+#pragma unroll 1
+                for (uint32_t a = 0u; a < NR; ++a) {
+                    const float yv = qw4_bf2f(reinterpret_cast<const uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n]);
+#pragma unroll 1
+                    for (uint32_t s = 0u; s < p.hc_count; ++s) {
+                        const uint64_t xi  = uint64_t(a) * p.hc_row_stride + uint64_t(s) * pr.n + n;
+                        const float    inj = qw4_bf2f(inj_row[s]);
+                        hc_x[xi]           = qw4_hc_write_elem(hc_x[xi], yv, inj);
+                    }
+                    inj_row += p.inj_stride;
+                }
+            }
+        }
+    }
+}
+
+template <uint32_t NR>
+__launch_bounds__(kQw4V16Threads, 2)
+__global__ void qw4_nvfp4_gemv_multi_v18(const uint16_t* x, uint16_t* hc_x, const uint16_t* hc_inj, Qw4NvxV16P p) {
+    static_assert(NR >= 1u && NR <= ::stator::qwen4::nvfp4::detail::kNvfp4V20MaxRows, "multi_v18 serves rows 1..8");
+    static_assert(::stator::qwen4::nvfp4::detail::kNvfp4MultiV18FusedMaxRows <=
+                      ::stator::qwen4::nvfp4::detail::kNvfp4V19MaxRows,
+                  "the fused V2 branch is the rows 1..6 qw4_nvfp4_gemv_v18 body");
+    extern __shared__ uint4 sx[];
+    __shared__ uint64_t     s_xoff[NR];
+    __shared__ float        s_red[kQw4V16Warps * NR];
+    if constexpr (NR <= ::stator::qwen4::nvfp4::detail::kNvfp4MultiV18FusedMaxRows) {
+        uint32_t L = p.proj[0].lanes;
+#pragma unroll
+        for (uint32_t i = 1u; i < ::stator::qwen4::nvfp4::kNvfp4MultiMaxProj; ++i) {
+            if (i < p.n_proj && blockIdx.x >= p.proj[i - 1u].blk_end) { // block-uniform
+                L = p.proj[i].lanes;
+            }
+        }
+        if (L <= ::stator::qwen4::nvfp4::detail::kNvfp4V18MaxLanes) { // block-uniform
+            qw4n_v21_gemv_v18_rows<NR>(sx, x, hc_x, hc_inj, p);
+            return;
+        }
+    } else {
+        (void)sx; // rows 7..8: wide partitions only (no activation staging)
+    }
+    qw4n_v21_gemv_glb_rows<NR>(x, hc_x, hc_inj, p, s_xoff, s_red);
+}
+
 } // namespace stator::qwen4::detail
 
 // ===============================================================================================================
@@ -3850,6 +4035,102 @@ Status launch_gemv_v18(cudaStream_t st, Qw4Nvfp4V16GemvParams p, const uint16_t*
     return last_launch("qw4_nvfp4_gemv_v18");
 }
 
+// ---- v0.21 Wave 2 MULTI_V18 -------------------------------------------------------------------------------------
+static_assert(kNvfp4MultiV18FusedMaxRows <= kNvfp4V19MaxRows && kNvfp4V20MaxRows == QW4_MAX_ROWS,
+              "multi_v18: fused V2 branch == qw4_nvfp4_gemv_v18<1..6> body, rows 1..8");
+static_assert(kNvfp4V20DynSmemMax + uint32_t(sizeof(uint64_t) + q4::kQw4V16Warps * sizeof(float)) * QW4_MAX_ROWS <=
+                  49152u,
+              "multi_v18: dynamic staging + static s_xoff / s_red within 48 KiB (no opt-in)");
+
+// Partition classes of a rows-1..8 V2-live launch: V2 (L <= 32, 4-byte aligned scales), wide (L = 64..256) and the
+// misaligned rest (L <= 32 with 2-byte aligned scales: v0.9.0 kernel). Order within each class is preserved.
+struct MultiV18Plan {
+    Qw4Nvfp4V16GemvParams pv{};    // V2 partitions
+    Qw4Nvfp4V16GemvParams pw{};    // wide partitions
+    Qw4Nvfp4V16GemvParams pn{};    // misaligned V2-lane partitions
+    uint32_t              route = kNvfp4MultiV18RouteLegacy;
+};
+
+// `p`: rows / n_proj already clamped by launch_nvfp4_gemv_v16. Reads STATOR_NO_V20_GEMV_MULTI_V18 (live).
+MultiV18Plan multi_v18_plan(const Qw4Nvfp4V16GemvParams& p) noexcept {
+    MultiV18Plan mp;
+    mp.pv        = p;
+    mp.pw        = p;
+    mp.pn        = p;
+    mp.pv.n_proj = 0u;
+    mp.pw.n_proj = 0u;
+    mp.pn.n_proj = 0u;
+    for (uint32_t i = 0u; i < p.n_proj; ++i) {
+        const uint32_t         lanes = nvfp4_v16_lanes(p.proj[i].n, p.k);
+        Qw4Nvfp4V16GemvParams& d     = nvfp4_multi_v18_wide_lanes(lanes) ? mp.pw
+                                       : (nvfp4_v18_lanes_ok(lanes) && v18_scales_ok(p.proj[i].s_block)) ? mp.pv
+                                                                                                         : mp.pn;
+        d.proj[d.n_proj++] = p.proj[i];
+    }
+    mp.route = nvfp4_multi_v18_route(p.rows, mp.pw.n_proj, mp.pn.n_proj, gemv_multi_v18_enabled());
+    return mp;
+}
+
+// Grid of qw4_nvfp4_gemv_multi_v18 over p's partitions (sets lanes / blk_end) and its dynamic SMEM: the V2 partitions
+// stage exactly like launch_gemv_v18 (v16_smem_bytes over their smallest L) but never above kNvfp4V20DynSmemMax (no
+// opt-in: a larger R * k * 2 reads activations via __ldg, the same values); wide-only launches stage nothing.
+uint32_t multi_v18_assign(Qw4Nvfp4V16GemvParams& p, uint32_t cap, size_t* smem) noexcept {
+    uint32_t blocks = 0u, min_v2 = kNvfp4V16Threads;
+    for (uint32_t i = 0u; i < p.n_proj; ++i) {
+        const uint32_t lanes = nvfp4_v16_lanes(p.proj[i].n, p.k);
+        p.proj[i].lanes      = lanes;
+        blocks += q4::qw4_ceil_div(p.proj[i].n, nvfp4_multi_v18_rows_per_block(lanes, p.rows));
+        p.proj[i].blk_end = blocks;
+        if (nvfp4_v18_lanes_ok(lanes) && lanes < min_v2) {
+            min_v2 = lanes;
+        }
+    }
+    const uint32_t cap48 = cap < kNvfp4V20DynSmemMax ? cap : kNvfp4V20DynSmemMax;
+    *smem = nvfp4_v18_lanes_ok(min_v2) ? v16_smem_bytes(p.rows, p.k, min_v2, cap48) : size_t(0);
+    if (*smem > size_t(kNvfp4V20DynSmemMax)) { // v16_smem_bytes' no-opt-in FP32 / BF16 tiers are <= 32 KiB
+        *smem = 0u;
+    }
+    return blocks;
+}
+
+Status launch_gemv_multi_v18(cudaStream_t st, Qw4Nvfp4V16GemvParams p, const uint16_t* x, uint16_t* hc_x,
+                             const uint16_t* hc_inj, uint32_t cap) {
+    size_t         smem   = 0u;
+    const uint32_t blocks = multi_v18_assign(p, cap, &smem);
+    const dim3     grid(blocks), block(kNvfp4V16Threads);
+    switch (p.rows) {
+        case 1u: q4::qw4_nvfp4_gemv_multi_v18<1u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
+        case 2u: q4::qw4_nvfp4_gemv_multi_v18<2u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
+        case 3u: q4::qw4_nvfp4_gemv_multi_v18<3u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
+        case 4u: q4::qw4_nvfp4_gemv_multi_v18<4u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
+        case 5u: q4::qw4_nvfp4_gemv_multi_v18<5u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
+        case 6u: q4::qw4_nvfp4_gemv_multi_v18<6u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
+        case 7u: q4::qw4_nvfp4_gemv_multi_v18<7u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
+        default: q4::qw4_nvfp4_gemv_multi_v18<8u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
+    }
+    return last_launch("qw4_nvfp4_gemv_multi_v18");
+}
+
+// Runs a non-legacy plan: Fused => ONE launch over every partition of `p` (original order); Split => the unchanged
+// qw4_nvfp4_gemv_v18 launch (V2 partitions) + qw4_nvfp4_gemv_multi_v18 (wide) + the v0.9.0 launch (misaligned).
+Status launch_multi_v18_plan(cudaStream_t st, const Qw4Nvfp4V16GemvParams& p, const MultiV18Plan& mp,
+                             const uint16_t* x, uint16_t* hc_x, const uint16_t* hc_inj, uint32_t cap) {
+    if (mp.route == kNvfp4MultiV18RouteFused) {
+        return launch_gemv_multi_v18(st, p, x, hc_x, hc_inj, cap);
+    }
+    if (mp.pv.n_proj != 0u) {
+        const Status s = launch_gemv_v18(st, mp.pv, x, hc_x, hc_inj, nvfp4_v2_smem_cap(p.rows, cap));
+        if (!s.ok()) {
+            return s;
+        }
+    }
+    const Status s = launch_gemv_multi_v18(st, mp.pw, x, hc_x, hc_inj, cap);
+    if (!s.ok() || mp.pn.n_proj == 0u) {
+        return s;
+    }
+    return launch_gemv_v16_v11(st, mp.pn, x, hc_x, hc_inj, cap);
+}
+
 static_assert(kNvfp4B16SmemBytes == q4::kQw4V16NoOptInMax, "b16 staging is the no-opt-in 32 KiB");
 
 } // namespace
@@ -3869,6 +4150,15 @@ Status launch_nvfp4_gemv_v16(void* stream, const Qw4Nvfp4V16GemvParams& p_in, co
     // v0.19.0 / v0.20: rows 5..6 / 7..8 join the V2 launch unless STATOR_NO_V19_R56_V18_EXACT /
     // STATOR_NO_V20_R78_V18_EXACT (each re-read on every launch, each owning its rows only).
     if (v2_rows_live(R) && nvfp4_gemv_v2_enabled()) {
+        // v0.21 Wave 2 MULTI_V18 (STATOR_NO_V20_GEMV_MULTI_V18 rollback, re-read on every launch): launches with a
+        // wide (L = 64..256) partition run qw4_nvfp4_gemv_multi_v18 (fused rows 1..6 / split rows 7..8); BITWISE ==
+        // the v0.20 sequence below, which stays the path for the flag set or no wide partition.
+        {
+            const MultiV18Plan mp = multi_v18_plan(p);
+            if (mp.route != kNvfp4MultiV18RouteLegacy) {
+                return launch_multi_v18_plan(st, p, mp, x, hc_x, hc_inj, cap);
+            }
+        }
         // v0.18.0 (STATOR_NO_V18_NVFP4_GEMV_V2 rollback, re-read on every launch): V2-eligible partitions (L <= 32,
         // 4-byte aligned block scales) in ONE qw4_nvfp4_gemv_v18 launch, the rest (e.g. L = 64 k / v projections) in
         // the v0.9.0 launch. Per-partition sequences are unchanged => BITWISE either way (and hc_fuse has n_proj == 1).
@@ -4358,6 +4648,86 @@ Status nvfp4_exact_v20_local_bytes_for_test(uint32_t* max_local, uint32_t* max_r
         *n_kernels = n;
     }
     return st;
+}
+
+namespace {
+
+// probe_local_regs + the kernel's static sharedSizeBytes (max-accumulated into *ms).
+template <typename F>
+void probe_local_regs_smem(F* fn, const char* name, uint32_t* mx, uint32_t* mr, uint32_t* ms, uint32_t* n, Status* st) {
+    if (!st->ok()) {
+        return;
+    }
+    cudaFuncAttributes fa{};
+    const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        *st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        return;
+    }
+    const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+    const uint32_t rg = fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u;
+    const uint32_t sm = fa.sharedSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.sharedSizeBytes);
+    *mx               = lb > *mx ? lb : *mx;
+    *mr               = rg > *mr ? rg : *mr;
+    *ms               = sm > *ms ? sm : *ms;
+    ++*n;
+}
+
+} // namespace
+
+Status nvfp4_exact_multi_v18_attrs_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
+                                            uint32_t* n_kernels) {
+    uint32_t mx = 0u, mr = 0u, ms = 0u, n = 0u;
+    Status   st = Status::Ok();
+    probe_local_regs_smem(q4::qw4_nvfp4_gemv_multi_v18<1u>, "qw4_nvfp4_gemv_multi_v18<1>", &mx, &mr, &ms, &n, &st);
+    probe_local_regs_smem(q4::qw4_nvfp4_gemv_multi_v18<2u>, "qw4_nvfp4_gemv_multi_v18<2>", &mx, &mr, &ms, &n, &st);
+    probe_local_regs_smem(q4::qw4_nvfp4_gemv_multi_v18<3u>, "qw4_nvfp4_gemv_multi_v18<3>", &mx, &mr, &ms, &n, &st);
+    probe_local_regs_smem(q4::qw4_nvfp4_gemv_multi_v18<4u>, "qw4_nvfp4_gemv_multi_v18<4>", &mx, &mr, &ms, &n, &st);
+    probe_local_regs_smem(q4::qw4_nvfp4_gemv_multi_v18<5u>, "qw4_nvfp4_gemv_multi_v18<5>", &mx, &mr, &ms, &n, &st);
+    probe_local_regs_smem(q4::qw4_nvfp4_gemv_multi_v18<6u>, "qw4_nvfp4_gemv_multi_v18<6>", &mx, &mr, &ms, &n, &st);
+    probe_local_regs_smem(q4::qw4_nvfp4_gemv_multi_v18<7u>, "qw4_nvfp4_gemv_multi_v18<7>", &mx, &mr, &ms, &n, &st);
+    probe_local_regs_smem(q4::qw4_nvfp4_gemv_multi_v18<8u>, "qw4_nvfp4_gemv_multi_v18<8>", &mx, &mr, &ms, &n, &st);
+    if (max_local != nullptr) {
+        *max_local = mx;
+    }
+    if (max_regs != nullptr) {
+        *max_regs = mr;
+    }
+    if (max_static_smem != nullptr) {
+        *max_static_smem = ms;
+    }
+    if (n_kernels != nullptr) {
+        *n_kernels = n;
+    }
+    return st;
+}
+
+Status nvfp4_gemv_multi_v18_route_for_test(const Qw4Nvfp4V16GemvParams& p_in, uint32_t* route, uint32_t* multi_smem) {
+    if (route == nullptr) {
+        return Status::Err(ErrorCode::InvalidArgument, "nvfp4_gemv_multi_v18_route_for_test: null route");
+    }
+    // Same clamps / flag reads / predicates as launch_nvfp4_gemv_v16 (no CUDA call: the dynamic SMEM uses the armed
+    // opt-in cap only through min(cap, kNvfp4V20DynSmemMax), and every Qwen4 shape stages within the no-opt-in 32 KiB).
+    Qw4Nvfp4V16GemvParams p = p_in;
+    p.rows                  = q4::qw4_minu(p.rows, kNvfp4GemvMaxRows);
+    p.n_proj                = q4::qw4_minu(p.n_proj, kNvfp4MultiMaxProj);
+    *route                  = kNvfp4MultiV18RouteLegacy;
+    uint32_t smem32         = 0u;
+    if (v2_rows_live(p.rows) && nvfp4_gemv_v2_enabled()) {
+        const MultiV18Plan mp = multi_v18_plan(p);
+        *route                = mp.route;
+        if (mp.route != kNvfp4MultiV18RouteLegacy) {
+            Qw4Nvfp4V16GemvParams pl = mp.route == kNvfp4MultiV18RouteFused ? p : mp.pw;
+            size_t                sm = 0u;
+            (void)multi_v18_assign(pl, kNvfp4V20DynSmemMax, &sm);
+            smem32 = static_cast<uint32_t>(sm);
+        }
+    }
+    if (multi_smem != nullptr) {
+        *multi_smem = smem32;
+    }
+    return Status::Ok();
 }
 
 } // namespace stator::qwen4::nvfp4::detail

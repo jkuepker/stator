@@ -1619,6 +1619,196 @@ __global__ void qw4_head_screen_pass1_nvfp4_batch_v12(const Qw4BatchCtrl* ctrl, 
 }
 
 // ===================================================================================================================
+// v0.21 Wave 2 HEAD_VERIFY_V2 (rollback STATOR_NO_V20_HEAD_VERIFY_V2=1 => qw4_head_screen_pass1_nvfp4_batch_v12<2|4|8>)
+// ===================================================================================================================
+//
+// qw4_head_screen_pass1_nvfp4_batch_v20<kR>: the batched verify Tier-1 NVFP4 screen (k = D = 2048 -> V = 248,320 at
+// R = batch_bucket = kR = 1..8; ~286 MB of codes + block scales per call, i.e. a DRAM-streaming kernel already at
+// ~88% of the 273 GB/s peak in v12). Writes EXACTLY what batch_v12 writes -- approx[b * V + row] for b < B, row < V and
+// atomicMax(&work_arr[b].approx_best_key, max_row qw4_hs_pack(approx, row)) -- with the SAME per-(row, b) arithmetic:
+// warp per vocabulary row, lane `lane` owns chunks lane, lane + 32 (D <= kHsV20MaxDim => at most 2 per lane, in that
+// order), hs_nvfp4_dequant_scales + hs_nvfp4_dequant8_q weights, the SAME staged BF16 x words (hs_x16_slot), explicit
+// non-.ftz hs_fma chains (quarters 0..1 -> acc0, 2..3 -> acc1), hs_add(acc0, acc1), the 5-level xor hs_warp_sum and
+// hs_mul(s_row, sum). approx is therefore BITWISE == batch_v12 (and G0: row b of a kR-row call == the 1-row call on x
+// row b); approx_best_key is an exact integer max, independent of the row -> warp mapping and of the grid.
+// What changes (memory-level parallelism / overheads only):
+//   (a) whole-row software pipeline: BOTH chunks (2 x 16 B codes + 2 x 2 B scales per lane) of the warp's NEXT row are
+//       issued before the current row's FMAs (batch_v12 keeps one chunk in flight), and row 0's chunks are issued
+//       before the x staging barrier;
+//   (b) exact-R instantiations (no accumulator registers / predicates for bucket rows that can never be live: R = 3 no
+//       longer runs bucket 4, R = 5..7 no longer bucket 8);
+//   (c) persistent grid = the co-resident block budget (queried once per (device, kR, D) on an uncaptured stream;
+//       batch_v12 additionally capped it at 192 / 288 blocks); cold + capturing => the batch_v12 legacy grid.
+// Always stages x (kR * D * 2 <= 32 KiB + 512 B static, no opt-in); otherwise the launcher keeps batch_v12.
+// __launch_bounds__(256, 2) => <= 128 registers; every register array is indexed by unrolled compile-time constants.
+inline constexpr uint32_t kHsV20MaxR   = 8u;
+inline constexpr uint32_t kHsV20MaxDim = 2048u; // <= 2 chunks per lane (32 lanes x 2 x 32 elements)
+
+// One 32-element chunk c of the warp's current row for every live batch row b < B: == one iteration of the
+// hs_nvfp4_batch_v12_rows<kBucket, true> chunk loop (same scale decode, quarter dequant, SMEM words, hs_fma order).
+template <uint32_t kR>
+__device__ __forceinline__ void hs_v20_chunk(const uint4& q, uint32_t s2, uint32_t c, const uint4* xs, uint32_t nx4,
+                                             uint32_t B, float (&acc0)[kR], float (&acc1)[kR]) {
+    uint32_t h_sb0, h_sb1;
+    hs_nvfp4_dequant_scales(s2, h_sb0, h_sb1);
+    const uint32_t qp[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+    for (uint32_t qtr = 0u; qtr < 4u; ++qtr) {
+        float wf[8];
+        hs_nvfp4_dequant8_q(qp[qtr], (qtr < 2u) ? h_sb0 : h_sb1, wf);
+#pragma unroll
+        for (uint32_t b = 0u; b < kR; ++b) {
+            if (b < B) { // block-uniform
+                float xf[8];
+                qw4_unpack8(xs[b * nx4 + hs_x16_slot(c, qtr)], xf); // swizzled SMEM unit (== batch_v12 kXs)
+                float a = (qtr < 2u) ? acc0[b] : acc1[b];           // compile-time indices (fully unrolled)
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    a = hs_fma(wf[j], xf[j], a);
+                }
+                if (qtr < 2u) {
+                    acc0[b] = a;
+                } else {
+                    acc1[b] = a;
+                }
+            }
+        }
+    }
+}
+
+template <uint32_t kR>
+__launch_bounds__(256, 2)
+__global__ void qw4_head_screen_pass1_nvfp4_batch_v20(const Qw4BatchCtrl* ctrl, const uint8_t* wq, const uint8_t* sb,
+                                                      const float* s_row, const uint16_t* x, float* approx,
+                                                      Qw4HeadScreenWork* work_arr, uint32_t batch_bucket,
+                                                      uint32_t vocab, uint32_t dim) {
+    static_assert(kR >= 1u && kR <= kHsV20MaxR, "kR must be in 1..8");
+    extern __shared__ float hs_draft_xs[];
+    __shared__ unsigned long long warp_best[8][kR];
+    const uint32_t B = qw4_minu(ctrl->active_count, qw4_minu(batch_bucket, kR));
+    if (B == 0u) {
+        return; // block-uniform, before any barrier
+    }
+    const uint32_t tid       = threadIdx.x;
+    const uint32_t warp      = tid >> 5;
+    const uint32_t lane      = tid & 31u;
+    const uint32_t nx4       = dim >> 3; // uint4 (8 BF16) units per x row
+    const uint32_t nchunk    = dim >> 5; // <= 64 (host-checked D <= kHsV20MaxDim)
+    const uint64_t q_stride  = uint64_t(dim >> 1);
+    const uint64_t sb_stride = uint64_t(dim >> 4);
+    const uint32_t row_step  = gridDim.x * 8u;
+    const uint32_t row0      = blockIdx.x * 8u + warp;
+    const bool     has0      = lane < nchunk;       // chunk lane       (first iteration of batch_v12's chunk loop)
+    const bool     has1      = lane + 32u < nchunk; // chunk lane + 32  (second iteration)
+
+    // (a) row 0's chunks in flight across the staging barrier.
+    uint4    q0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4    q1 = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t s0 = 0u;
+    uint32_t s1 = 0u;
+    if (row0 < vocab) {
+        const uint4*    wr = reinterpret_cast<const uint4*>(wq + uint64_t(row0) * q_stride);
+        const uint16_t* sr = reinterpret_cast<const uint16_t*>(sb + uint64_t(row0) * sb_stride);
+        if (has0) {
+            q0 = __ldcs(wr + lane);
+            s0 = __ldcs(sr + lane);
+        }
+        if (has1) {
+            q1 = __ldcs(wr + lane + 32u);
+            s1 = __ldcs(sr + lane + 32u);
+        }
+    }
+
+    // x[0..B-1] staged once per block as raw BF16 units in the hs_x16_slot layout (== batch_v12's staging).
+    const uint4* x4 = reinterpret_cast<const uint4*>(x);
+    uint4*       xs = reinterpret_cast<uint4*>(hs_draft_xs);
+    for (uint32_t b = 0u; b < B; ++b) {
+        const uint4* xr = x4 + uint64_t(b) * nx4;
+        uint4*       sr = xs + b * nx4;
+        for (uint32_t u = tid; u < nx4; u += 256u) {
+            sr[hs_x16_slot(u >> 2, u & 3u)] = __ldg(&xr[u]);
+        }
+    }
+    if (lane == 0u) {
+#pragma unroll
+        for (uint32_t b = 0u; b < kR; ++b) {
+            if (b < B) {
+                warp_best[warp][b] = 0ull;
+            }
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t row = row0; row < vocab; row += row_step) {
+        const uint32_t row_next = row + row_step;
+        // (a) the next row's chunks, issued before this row's FMAs.
+        uint4    n0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4    n1 = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t t0 = 0u;
+        uint32_t t1 = 0u;
+        if (row_next < vocab) {
+            const uint4*    wr = reinterpret_cast<const uint4*>(wq + uint64_t(row_next) * q_stride);
+            const uint16_t* sr = reinterpret_cast<const uint16_t*>(sb + uint64_t(row_next) * sb_stride);
+            if (has0) {
+                n0 = __ldcs(wr + lane);
+                t0 = __ldcs(sr + lane);
+            }
+            if (has1) {
+                n1 = __ldcs(wr + lane + 32u);
+                t1 = __ldcs(sr + lane + 32u);
+            }
+        }
+        float acc0[kR];
+        float acc1[kR];
+#pragma unroll
+        for (uint32_t b = 0u; b < kR; ++b) {
+            acc0[b] = 0.0f;
+            acc1[b] = 0.0f;
+        }
+        if (has0) {
+            hs_v20_chunk<kR>(q0, s0, lane, xs, nx4, B, acc0, acc1);
+        }
+        if (has1) {
+            hs_v20_chunk<kR>(q1, s1, lane + 32u, xs, nx4, B, acc0, acc1);
+        }
+        const float rscale = __ldg(&s_row[row]);
+#pragma unroll
+        for (uint32_t b = 0u; b < kR; ++b) {
+            if (b < B) { // block-uniform: all 32 lanes join every shuffle
+                const float sum = hs_warp_sum(hs_add(acc0[b], acc1[b]));
+                if (lane == 0u) {
+                    const float              a        = hs_mul(rscale, sum);
+                    approx[uint64_t(b) * vocab + row] = a;
+                    const unsigned long long k        = qw4_hs_pack(a, row);
+                    if (k > warp_best[warp][b]) {
+                        warp_best[warp][b] = k;
+                    }
+                }
+            }
+        }
+        q0 = n0;
+        q1 = n1;
+        s0 = t0;
+        s1 = t1;
+    }
+
+    __syncthreads();
+    if (tid < B) {
+        unsigned long long best = warp_best[0][tid];
+#pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) {
+            const unsigned long long k = warp_best[w][tid];
+            if (k > best) {
+                best = k;
+            }
+        }
+        if (best != 0ull) {
+            atomicMax(&work_arr[tid].approx_best_key, best);
+        }
+    }
+}
+
+// ===================================================================================================================
 // v0.17 bucket-16 Tier-1 screening (rollback STATOR_NO_V17_HS_B16=1 => qw4_head_screen_pass1_nvfp4_batch_v12<16>)
 // ===================================================================================================================
 //
@@ -2089,6 +2279,10 @@ inline bool hs_v12_fast_enabled() noexcept { return !hs_env_flag_set("STATOR_NO_
 // v0.17 (read on EVERY launcher call via std::getenv, never cached): STATOR_NO_V17_HS_B16=1 restores the v0.12 256-thread
 // bucket-16 Tier-1 kernel and drops the dispatch-time prewarm.
 inline bool hs_v17_b16_enabled() noexcept { return !hs_env_flag_set("STATOR_NO_V17_HS_B16"); }
+// v0.21 Wave 2 (read on EVERY launcher call via std::getenv, never cached; frozen into a captured graph at record time
+// like every other HeadScreen flag): STATOR_NO_V20_HEAD_VERIFY_V2=1 restores the v0.12 batch_v12<2|4|8> Tier-1 kernel
+// for batch buckets 1..8 (approx / approx_best_key BITWISE identical either way).
+inline bool hs_v20_head_verify_enabled() noexcept { return !hs_env_flag_set("STATOR_NO_V20_HEAD_VERIFY_V2"); }
 
 constexpr uint32_t kHsXsOptIn       = 65536u;      // 16 rows * 2048 cols * 2 B (BF16 x staging, bucket 16)
 constexpr uint64_t kHsDefaultSmem   = 48u * 1024u; // static + dynamic SMEM available without any opt-in
@@ -2104,6 +2298,10 @@ static_assert(kHsVarDraftTop1 > kHsVarB16V17 && kHsVarDraftTop1 > kHsVarBatchBas
                   kHsVarDraftTop2 != kHsVarDraftTop1 && kHsVarDraftFusedTop1 > kHsVarDraftTop2 &&
                   kHsVarDraftFusedTop2 > kHsVarDraftFusedTop1,
               "occupancy-cache variant ids must not collide");
+constexpr uint32_t kHsVarBatchV20Base = 400u; // v0.21: + kR: qw4_head_screen_pass1_nvfp4_batch_v20<kR>
+static_assert(kHsVarBatchV20Base > kHsVarDraftFusedTop2 && kHsVarBatchV20Base + detail::kHsV20MaxR < 1000u &&
+                  detail::kHsV20MaxR <= kMaxHeadScreenBatch,
+              "v0.21 occupancy-cache variant ids must not collide");
 
 std::atomic<uint32_t> g_hs_xs_cap_plus_one[kHsMaxCachedDevs]{}; // 0 = not armed, else accepted cap + 1
 
@@ -2307,6 +2505,85 @@ void hs_launch_nvfp4_batch_v12(cudaStream_t cs, const Qw4BatchCtrl* d_ctrl, cons
         d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D, p.xs_bytes);
 }
 
+// v0.21 launch plan of qw4_head_screen_pass1_nvfp4_batch_v20<kR> (batch_bucket == kR): eligible iff D % 32 == 0,
+// D <= kHsV20MaxDim and the ALWAYS-staged kR * D * 2 bytes + static warp_best fit the default 48 KiB (no opt-in, so a
+// cold capture can never freeze an __ldg fallback into a graph) and the configuration can be resident. xs_bytes == 0
+// => not eligible (the caller keeps batch_v12). Grid: min(ceil(V / 8), co-resident budget) when the budget is known
+// (cached per (device, kR, D) by the uncaptured build-time prewarm), else the batch_v12 legacy grid.
+template <uint32_t kR>
+HsBatchPlan hs_plan_nvfp4_batch_v20(cudaStream_t cs, uint32_t V, uint32_t D) noexcept {
+    HsBatchPlan    p;
+    const uint64_t need     = uint64_t(kR) * D * 2u;
+    const uint64_t static_b = uint64_t(8u) * kR * sizeof(unsigned long long);
+    p.xs_bytes              = 0u;
+    p.grid                  = 0u;
+    if (V == 0u || D == 0u || (D % 32u) != 0u || D > detail::kHsV20MaxDim || need + static_b > kHsDefaultSmem) {
+        return p;
+    }
+    const int64_t r = hs_resident_blocks(detail::qw4_head_screen_pass1_nvfp4_batch_v20<kR>, kHsVarBatchV20Base + kR,
+                                         static_cast<uint32_t>(need), cs);
+    if (r == 0) {
+        return p; // cannot be resident => batch_v12
+    }
+    const uint32_t all    = (V + 7u) / 8u;
+    const uint32_t legacy = std::min<uint32_t>(all, (kR <= 2u) ? 288u : 192u);
+    p.xs_bytes            = static_cast<uint32_t>(need);
+    p.grid                = (r > 0) ? static_cast<uint32_t>(std::min<int64_t>(r, static_cast<int64_t>(all))) : legacy;
+    return p;
+}
+
+template <uint32_t kR>
+bool hs_try_launch_nvfp4_batch_v20(cudaStream_t cs, const Qw4BatchCtrl* d_ctrl, const uint8_t* nwq, const uint8_t* nsb,
+                                   const float* nsr, const uint16_t* xp, float* approx, Qw4HeadScreenWork* work_arr,
+                                   uint32_t V, uint32_t D) noexcept {
+    const HsBatchPlan p = hs_plan_nvfp4_batch_v20<kR>(cs, V, D);
+    if (p.xs_bytes == 0u) {
+        return false;
+    }
+    detail::qw4_head_screen_pass1_nvfp4_batch_v20<kR><<<dim3(p.grid), dim3(256), p.xs_bytes, cs>>>(
+        d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, kR, V, D);
+    return true;
+}
+
+// v0.21: true when batch_bucket (1..8) was launched on qw4_head_screen_pass1_nvfp4_batch_v20<batch_bucket> (launch
+// errors are left to the caller's cudaGetLastError), false => nothing launched (the caller keeps batch_v12).
+bool hs_launch_nvfp4_batch_v20(cudaStream_t cs, const Qw4BatchCtrl* d_ctrl, const uint8_t* nwq, const uint8_t* nsb,
+                               const float* nsr, const uint16_t* xp, float* approx, Qw4HeadScreenWork* work_arr,
+                               uint32_t batch_bucket, uint32_t V, uint32_t D) noexcept {
+    switch (batch_bucket) {
+        case 1u: return hs_try_launch_nvfp4_batch_v20<1u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, V, D);
+        case 2u: return hs_try_launch_nvfp4_batch_v20<2u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, V, D);
+        case 3u: return hs_try_launch_nvfp4_batch_v20<3u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, V, D);
+        case 4u: return hs_try_launch_nvfp4_batch_v20<4u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, V, D);
+        case 5u: return hs_try_launch_nvfp4_batch_v20<5u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, V, D);
+        case 6u: return hs_try_launch_nvfp4_batch_v20<6u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, V, D);
+        case 7u: return hs_try_launch_nvfp4_batch_v20<7u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, V, D);
+        case 8u: return hs_try_launch_nvfp4_batch_v20<8u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, V, D);
+        default: return false;
+    }
+}
+
+// v0.21: whether batch_bucket would take batch_v20 (eligibility only; the flag is read by the caller) + its grid.
+bool hs_v20_plan_for(cudaStream_t cs, uint32_t batch_bucket, uint32_t V, uint32_t D, uint32_t* grid) noexcept {
+    HsBatchPlan p;
+    p.xs_bytes = 0u;
+    switch (batch_bucket) {
+        case 1u: p = hs_plan_nvfp4_batch_v20<1u>(cs, V, D); break;
+        case 2u: p = hs_plan_nvfp4_batch_v20<2u>(cs, V, D); break;
+        case 3u: p = hs_plan_nvfp4_batch_v20<3u>(cs, V, D); break;
+        case 4u: p = hs_plan_nvfp4_batch_v20<4u>(cs, V, D); break;
+        case 5u: p = hs_plan_nvfp4_batch_v20<5u>(cs, V, D); break;
+        case 6u: p = hs_plan_nvfp4_batch_v20<6u>(cs, V, D); break;
+        case 7u: p = hs_plan_nvfp4_batch_v20<7u>(cs, V, D); break;
+        case 8u: p = hs_plan_nvfp4_batch_v20<8u>(cs, V, D); break;
+        default: break;
+    }
+    if (grid != nullptr) {
+        *grid = p.xs_bytes != 0u ? p.grid : 0u;
+    }
+    return p.xs_bytes != 0u;
+}
+
 // v0.17 launch plan of qw4_head_screen_pass1_nvfp4_b16_v17 (batch_bucket 9..16, 512 threads). The kernel ALWAYS stages
 // x, so the plan is either staged (xs_bytes = batch_bucket * D * 2 within the default budget or the accepted opt-in
 // cap, and the 512-thread configuration can be resident) or xs_bytes = 0 => the caller keeps the v0.12 256-thread
@@ -2345,6 +2622,8 @@ void hs_v12_prewarm(cudaStream_t cs, uint32_t V, uint32_t D) noexcept {
     (void)hs_draft_grid(cs, V, D, false, true, true);
     (void)hs_draft_grid(cs, V, D, true, true, true);
     for (uint32_t bb = 1u; bb <= kMaxHeadScreenBatch; ++bb) {
+        // v0.21 HEAD_VERIFY_V2: the exact-R batch_v20<bb> budgets (bb 1..8; independent of the flag's state).
+        (void)hs_v20_plan_for(cs, bb, V, D, nullptr);
         if (bb <= 2u) {
             (void)hs_plan_nvfp4_batch_v12<2u>(cs, bb, V, D);
         } else if (bb <= 4u) {
@@ -2377,6 +2656,85 @@ void hs_v17_dispatch_prewarm(cudaStream_t cs, uint32_t V, uint32_t D) noexcept {
     }
     hs_v12_prewarm(cs, V, D);
     g_hs_v17_prewarm_d_plus_one[dev].store(D + 1u, std::memory_order_release);
+}
+
+// Tier-1 batched NVFP4 screening pass of qw4_head_screen_batch (writes approx [B, V] + work_arr[b].approx_best_key;
+// every flag read here, per call). *kernel: 20 = batch_v20 (v0.21), 17 = b16_v17, 12 = batch_v12, 9 = v0.8/v0.9.
+Status hs_tier1_nvfp4_batch(cudaStream_t cs, const HeadScreenState& st, const Qw4BatchCtrl* d_ctrl,
+                            const uint16_t* xp, float* approx, Qw4HeadScreenWork* work_arr, uint32_t batch_bucket,
+                            uint32_t V, uint32_t D, uint32_t* kernel) {
+    const uint8_t* nwq = st.draft_w_q.view().dev_ptr<const uint8_t>();
+    const uint8_t* nsb = st.draft_sb.view().dev_ptr<const uint8_t>();
+    const float*   nsr = st.draft_s_row.view().dev_ptr<const float>();
+    cudaError_t    e   = cudaSuccess;
+    if (hs_v12_fast_enabled()) {
+        // v0.21 HEAD_VERIFY_V2 (STATOR_NO_V20_HEAD_VERIFY_V2 rollback): exact-R batch_v20 for buckets 1..8 when eligible.
+        if (batch_bucket <= detail::kHsV20MaxR && hs_v20_head_verify_enabled() &&
+            hs_launch_nvfp4_batch_v20(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D)) {
+            *kernel = 20u;
+            e       = cudaGetLastError();
+            if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_pass1_nvfp4_batch_v20");
+            return Status::Ok();
+        }
+        // v0.12: BF16 x staging for EVERY bucket (default SMEM, 64 KiB opt-in, or __ldg; see hs_plan_nvfp4_batch_v12),
+        // 2-accumulator ILP, grid clamped to the co-resident block budget.
+        *kernel = 12u;
+        if (batch_bucket <= 2u) {
+            hs_launch_nvfp4_batch_v12<2u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D);
+        } else if (batch_bucket <= 4u) {
+            hs_launch_nvfp4_batch_v12<4u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D);
+        } else if (batch_bucket <= 8u) {
+            hs_launch_nvfp4_batch_v12<8u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D);
+        } else if (hs_v17_b16_enabled()) {
+            // v0.17: 512-thread bucket-16 kernel on the shared staged x (bit-identical approx); the v0.12 kernel
+            // whenever the staged 512-thread plan is not launchable.
+            hs_v17_dispatch_prewarm(cs, V, D);
+            const HsBatchPlan p17 = hs_plan_nvfp4_b16_v17(cs, batch_bucket, V, D);
+            if (p17.xs_bytes != 0u) {
+                *kernel = 17u;
+                detail::qw4_head_screen_pass1_nvfp4_b16_v17<<<dim3(p17.grid), dim3(detail::kHsB16V17Threads),
+                                                              p17.xs_bytes, cs>>>(d_ctrl, nwq, nsb, nsr, xp, approx,
+                                                                                  work_arr, batch_bucket, V, D);
+                e = cudaGetLastError();
+                if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_pass1_nvfp4_b16_v17");
+            } else {
+                hs_launch_nvfp4_batch_v12<16u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D);
+            }
+        } else {
+            hs_launch_nvfp4_batch_v12<16u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D);
+        }
+        e = cudaGetLastError();
+        if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_pass1_nvfp4_batch_v12");
+        return Status::Ok();
+    }
+    // Buckets <= 4: stage x[0..bucket-1] in swizzled dynamic SMEM when it fits the default 48 KiB budget
+    // alongside the static warp_best[8][4] table (sized on the capture-time bucket >= any live active_count).
+    *kernel              = 9u;
+    const uint32_t g1_nv = std::min<uint32_t>((V + 7u) / 8u, (batch_bucket <= 2u) ? 288u : 192u);
+    uint32_t       xs_bytes = 0u;
+    if (batch_bucket <= 4u) {
+        const uint64_t need     = uint64_t(batch_bucket) * D * sizeof(float);
+        const uint64_t static_b = uint64_t(8u) * 4u * sizeof(unsigned long long);
+        if (need + static_b <= 48u * 1024u) {
+            xs_bytes = static_cast<uint32_t>(need);
+        }
+    }
+    if (batch_bucket <= 2u) {
+        detail::qw4_head_screen_pass1_nvfp4_batch<2u><<<dim3(g1_nv), dim3(256), xs_bytes, cs>>>(
+            d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D, xs_bytes);
+    } else if (batch_bucket <= 4u) {
+        detail::qw4_head_screen_pass1_nvfp4_batch<4u><<<dim3(g1_nv), dim3(256), xs_bytes, cs>>>(
+            d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D, xs_bytes);
+    } else if (batch_bucket <= 8u) {
+        detail::qw4_head_screen_pass1_nvfp4_batch<8u><<<dim3(g1_nv), dim3(256), 0, cs>>>(
+            d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D, 0u);
+    } else {
+        detail::qw4_head_screen_pass1_nvfp4_batch<16u><<<dim3(g1_nv), dim3(256), 0, cs>>>(
+            d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D, 0u);
+    }
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_pass1_nvfp4_batch");
+    return Status::Ok();
 }
 
 } // namespace
@@ -2552,71 +2910,15 @@ Status qw4_head_screen_batch(CudaStream& s, const HeadScreenState& st, const Qw4
     if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_prep_batch");
 
     if (use_nvfp4) {
-        const uint32_t g1_nv  = std::min<uint32_t>((V + 7u) / 8u, (batch_bucket <= 2u) ? 288u : 192u);
         const uint32_t g1     = std::min<uint32_t>((V + 7u) / 8u, 4096u);
         float* const   approx = st.batch_approx.view().dev_ptr<float>();
 
         // Tier 1: NVFP4 pass + exact threshold + 4-chunk exact candidate collection.
-        const uint8_t* nwq = st.draft_w_q.view().dev_ptr<const uint8_t>();
-        const uint8_t* nsb = st.draft_sb.view().dev_ptr<const uint8_t>();
-        const float*   nsr = st.draft_s_row.view().dev_ptr<const float>();
-        if (hs_v12_fast_enabled()) {
-            // v0.12: BF16 x staging for EVERY bucket (default SMEM, 64 KiB opt-in, or __ldg; see hs_plan_nvfp4_batch_v12),
-            // 2-accumulator ILP, grid clamped to the co-resident block budget.
-            if (batch_bucket <= 2u) {
-                hs_launch_nvfp4_batch_v12<2u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D);
-            } else if (batch_bucket <= 4u) {
-                hs_launch_nvfp4_batch_v12<4u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D);
-            } else if (batch_bucket <= 8u) {
-                hs_launch_nvfp4_batch_v12<8u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D);
-            } else if (hs_v17_b16_enabled()) {
-                // v0.17: 512-thread bucket-16 kernel on the shared staged x (bit-identical approx); the v0.12 kernel
-                // whenever the staged 512-thread plan is not launchable.
-                hs_v17_dispatch_prewarm(cs, V, D);
-                const HsBatchPlan p17 = hs_plan_nvfp4_b16_v17(cs, batch_bucket, V, D);
-                if (p17.xs_bytes != 0u) {
-                    detail::qw4_head_screen_pass1_nvfp4_b16_v17<<<dim3(p17.grid), dim3(detail::kHsB16V17Threads),
-                                                                  p17.xs_bytes, cs>>>(d_ctrl, nwq, nsb, nsr, xp, approx,
-                                                                                      work_arr, batch_bucket, V, D);
-                    e = cudaGetLastError();
-                    if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_pass1_nvfp4_b16_v17");
-                } else {
-                    hs_launch_nvfp4_batch_v12<16u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D);
-                }
-            } else {
-                hs_launch_nvfp4_batch_v12<16u>(cs, d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D);
-            }
-            e = cudaGetLastError();
-            if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_pass1_nvfp4_batch_v12");
-        } else {
-            // Buckets <= 4: stage x[0..bucket-1] in swizzled dynamic SMEM when it fits the default 48 KiB budget
-            // alongside the static warp_best[8][4] table (sized on the capture-time bucket >= any live active_count).
-            uint32_t xs_bytes = 0u;
-            if (batch_bucket <= 4u) {
-                const uint64_t need     = uint64_t(batch_bucket) * D * sizeof(float);
-                const uint64_t static_b = uint64_t(8u) * 4u * sizeof(unsigned long long);
-                if (need + static_b <= 48u * 1024u) {
-                    xs_bytes = static_cast<uint32_t>(need);
-                }
-            }
-            if (batch_bucket <= 2u) {
-                detail::qw4_head_screen_pass1_nvfp4_batch<2u><<<dim3(g1_nv), dim3(256), xs_bytes, cs>>>(
-                    d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D, xs_bytes);
-            } else if (batch_bucket <= 4u) {
-                detail::qw4_head_screen_pass1_nvfp4_batch<4u><<<dim3(g1_nv), dim3(256), xs_bytes, cs>>>(
-                    d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D, xs_bytes);
-            } else if (batch_bucket <= 8u) {
-                detail::qw4_head_screen_pass1_nvfp4_batch<8u><<<dim3(g1_nv), dim3(256), 0, cs>>>(
-                    d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D, 0u);
-            } else {
-                detail::qw4_head_screen_pass1_nvfp4_batch<16u><<<dim3(g1_nv), dim3(256), 0, cs>>>(
-                    d_ctrl, nwq, nsb, nsr, xp, approx, work_arr, batch_bucket, V, D, 0u);
-            }
-            e = cudaGetLastError();
-            if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_pass1_nvfp4_batch");
-        }
+        uint32_t t1_kernel = 0u;
+        Status   r = hs_tier1_nvfp4_batch(cs, st, d_ctrl, xp, approx, work_arr, batch_bucket, V, D, &t1_kernel);
+        if (!r.ok()) return r;
 
-        Status r = detail::head_exact_best_batch_launch(s.raw_stream(), d_ctrl, w, xp, work_arr, batch_bucket, D, 0u);
+        r = detail::head_exact_best_batch_launch(s.raw_stream(), d_ctrl, w, xp, work_arr, batch_bucket, D, 0u);
         if (!r.ok()) return r;
 
         detail::qw4_head_screen_candidates_nvfp4_batch<<<dim3((V + 255u) / 256u, batch_bucket), dim3(256), 0, cs>>>(
@@ -2850,6 +3152,100 @@ Status head_screen_v17_b16_attrs_for_test(uint32_t* local_bytes, uint32_t* num_r
     if (max_threads != nullptr) {
         *max_threads = fa.maxThreadsPerBlock > 0 ? static_cast<uint32_t>(fa.maxThreadsPerBlock) : 0u;
     }
+    return Status::Ok();
+}
+
+// ---- v0.21 Wave 2 HEAD_VERIFY_V2 test-only hooks (declared by the property test that uses them) -----------------
+namespace {
+
+template <typename F>
+void hs_probe_attrs(F* fn, const char* name, uint32_t* ml, uint32_t* mr, uint32_t* ms, uint32_t* n, Status* st) {
+    if (!st->ok()) {
+        return;
+    }
+    cudaFuncAttributes fa{};
+    const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        *st = hs_cuda_fail(e, name);
+        return;
+    }
+    const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+    const uint32_t rg = fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u;
+    const uint32_t sm = fa.sharedSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.sharedSizeBytes);
+    *ml               = lb > *ml ? lb : *ml;
+    *mr               = rg > *mr ? rg : *mr;
+    *ms               = sm > *ms ? sm : *ms;
+    ++*n;
+}
+
+} // namespace
+
+// cudaFuncAttributes of qw4_head_screen_pass1_nvfp4_batch_v20<1..8> (8 kernels): max localSizeBytes, max numRegs, max
+// static sharedSizeBytes and how many were inspected.
+Status head_screen_v20_verify_attrs_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
+                                             uint32_t* n_kernels) {
+    uint32_t ml = 0u, mr = 0u, ms = 0u, n = 0u;
+    Status   st = Status::Ok();
+    hs_probe_attrs(detail::qw4_head_screen_pass1_nvfp4_batch_v20<1u>, "batch_v20<1>", &ml, &mr, &ms, &n, &st);
+    hs_probe_attrs(detail::qw4_head_screen_pass1_nvfp4_batch_v20<2u>, "batch_v20<2>", &ml, &mr, &ms, &n, &st);
+    hs_probe_attrs(detail::qw4_head_screen_pass1_nvfp4_batch_v20<3u>, "batch_v20<3>", &ml, &mr, &ms, &n, &st);
+    hs_probe_attrs(detail::qw4_head_screen_pass1_nvfp4_batch_v20<4u>, "batch_v20<4>", &ml, &mr, &ms, &n, &st);
+    hs_probe_attrs(detail::qw4_head_screen_pass1_nvfp4_batch_v20<5u>, "batch_v20<5>", &ml, &mr, &ms, &n, &st);
+    hs_probe_attrs(detail::qw4_head_screen_pass1_nvfp4_batch_v20<6u>, "batch_v20<6>", &ml, &mr, &ms, &n, &st);
+    hs_probe_attrs(detail::qw4_head_screen_pass1_nvfp4_batch_v20<7u>, "batch_v20<7>", &ml, &mr, &ms, &n, &st);
+    hs_probe_attrs(detail::qw4_head_screen_pass1_nvfp4_batch_v20<8u>, "batch_v20<8>", &ml, &mr, &ms, &n, &st);
+    if (max_local != nullptr) {
+        *max_local = ml;
+    }
+    if (max_regs != nullptr) {
+        *max_regs = mr;
+    }
+    if (max_static_smem != nullptr) {
+        *max_static_smem = ms;
+    }
+    if (n_kernels != nullptr) {
+        *n_kernels = n;
+    }
+    return st;
+}
+
+// Exactly the batched Tier-1 pass of qw4_head_screen_batch (prep_batch resets the live work slots, then the SAME
+// hs_tier1_nvfp4_batch dispatch with the LIVE flags): writes st.batch_approx [B, V] and batch_work[b].approx_best_key
+// only (no exact / candidate / Tier-2 stage). *kernel: 20 = batch_v20, 17 = b16_v17, 12 = batch_v12, 9 = v0.8/v0.9.
+// Requires the NVFP4 head (head_screen_build + head_screen_build_draft_nvfp4 at the same V / D).
+Status head_screen_pass1_batch_for_test(CudaStream& s, const HeadScreenState& st, const Qw4BatchCtrl* d_ctrl,
+                                        const BufferView& x, uint32_t batch_bucket, uint32_t* kernel) {
+    if (kernel == nullptr || d_ctrl == nullptr || !st.valid() || !st.draft_valid() || st.draft_vocab != st.vocab ||
+        st.draft_dim != st.dim) {
+        return hs_bad("head_screen_pass1_batch_for_test: bad arguments / NVFP4 head not built");
+    }
+    if (batch_bucket == 0u || batch_bucket > kMaxHeadScreenBatch) {
+        return hs_bad("head_screen_pass1_batch_for_test: batch_bucket must be in 1..16");
+    }
+    const uint32_t V = st.vocab;
+    const uint32_t D = st.dim;
+    if (!x.valid() || x.size < uint64_t(batch_bucket) * D * 2u || (x.dev_addr % 16u) != 0u) {
+        return hs_bad("head_screen_pass1_batch_for_test: x view too small / not 16-byte aligned");
+    }
+    const cudaStream_t cs       = hs_raw(s);
+    Qw4HeadScreenWork* work_arr = st.batch_work.view().dev_ptr<Qw4HeadScreenWork>();
+    const uint16_t*    xp       = x.dev_ptr<const uint16_t>();
+    detail::qw4_head_screen_prep_batch<<<dim3(batch_bucket), dim3(256), 0, cs>>>(d_ctrl, work_arr, xp, batch_bucket, D,
+                                                                                 0u);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_prep_batch");
+    return hs_tier1_nvfp4_batch(cs, st, d_ctrl, xp, st.batch_approx.view().dev_ptr<float>(), work_arr, batch_bucket, V,
+                                D, kernel);
+}
+
+// Eligibility (1) and grid of batch_v20<batch_bucket> at the state's (V, D) on `s` (the flag is NOT read here).
+Status head_screen_v20_plan_for_test(CudaStream& s, const HeadScreenState& st, uint32_t batch_bucket,
+                                     uint32_t* eligible, uint32_t* grid) {
+    if (eligible == nullptr || st.vocab == 0u || st.dim == 0u) {
+        return hs_bad("head_screen_v20_plan_for_test: bad arguments");
+    }
+    *eligible = hs_v20_plan_for(hs_raw(s), batch_bucket, st.vocab, st.dim, grid) ? 1u : 0u;
     return Status::Ok();
 }
 
