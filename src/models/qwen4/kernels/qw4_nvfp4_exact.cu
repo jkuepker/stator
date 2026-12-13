@@ -1978,6 +1978,8 @@ __global__ void qw4_nvfp4_moe_down_v16(const uint16_t* hsrc, const int32_t* ids,
 // ===============================================================================================================
 // v0.18.0 vec16 V2 exact engine (qw4_nvfp4_gemv_v18<R>, qw4_nvfp4_moe_{gate_up,down}_v18<R>, R = 1..4, L <= 32;
 // STATOR_NO_V18_NVFP4_GEMV_V2 / STATOR_NO_V18_MOE_EXACT_V2 rollback -> the v0.9.0 kernels above, BITWISE identical).
+// v0.19.0 extends it to R = 5, 6 (STATOR_NO_V19_R56_V18_EXACT), v0.20 to R = 7, 8 (STATOR_NO_V20_R78_V18_EXACT): both
+// reuse the N = 1 x-outer GEMV body and the v0.19.0 half-quarter routed-expert engine below unchanged.
 //
 // Per-row arithmetic == qw4n_v16_body + qw4n_v16_reduce (L <= 32) exactly: lane slot li of an L-lane group owns chunks
 // c = li + p L (pass p ascending); acc0 = fmaf(w[j], x[j], acc0) over chunk elements 0..15, acc1 over 16..31;
@@ -2332,10 +2334,12 @@ __device__ __forceinline__ void qw4n_v18_dot(const Qw4nV18Mat (&mats)[NM][N], co
 // v0.19.0 rows 5..6 (STATOR_NO_V19_R56_V18_EXACT rollback): N = kNvfp4V19GemvNLarge (1) and the activation-outer loop
 // order (8 dequantized weights + one 8-element activation octet live instead of R octets: no spill at R = 6), BITWISE
 // == the weight-outer order (see qw4n_v18_body). Rows 1..4 keep N = kNvfp4V18GemvN, weight-outer (v0.18.0 codegen).
+// v0.20 rows 7..8 (STATOR_NO_V20_R78_V18_EXACT rollback): the identical rows-5..6 codegen path (kR56 == NR > 4): N = 1,
+// x-outer, live set 8 weights + 8 activations + 2 NR (<= 16) accumulators + the 1 x 1 prefetch pipe (no spill).
 template <uint32_t NR>
 __launch_bounds__(kQw4V16Threads, 2)
 __global__ void qw4_nvfp4_gemv_v18(const uint16_t* x, uint16_t* hc_x, const uint16_t* hc_inj, Qw4NvxV16P p) {
-    static_assert(NR >= 1u && NR <= ::stator::qwen4::nvfp4::detail::kNvfp4V19MaxRows, "V2 GEMV serves rows 1..6");
+    static_assert(NR >= 1u && NR <= ::stator::qwen4::nvfp4::detail::kNvfp4V20MaxRows, "V2 GEMV serves rows 1..8");
     constexpr bool     kR56 = NR > ::stator::qwen4::nvfp4::detail::kNvfp4V18MaxRows;
     // == nvfp4_v18_gemv_n(NR) (host function: the device code reads only the constants).
     constexpr uint32_t N    = kR56 ? ::stator::qwen4::nvfp4::detail::kNvfp4V19GemvNLarge
@@ -2367,7 +2371,7 @@ __global__ void qw4_nvfp4_gemv_v18(const uint16_t* x, uint16_t* hc_x, const uint
     const uint32_t          mode = qw4n_v18_stage<NR>(sx, x, xof, p.k);
     const Qw4nV16X          xc   = qw4n_v18_xsrc<NR>(sx, x, xof, p.k);
     float                   v[1][N][NR];
-    qw4n_v18_dot<1u, N, NR, kR56>(mats, xc, xof, mode, li, L, pf, v); // x-outer only for rows 5..6
+    qw4n_v18_dot<1u, N, NR, kR56>(mats, xc, xof, mode, li, L, pf, v); // x-outer only for rows 5..8
     if (li != 0u) {
         return; // only group lane 0 holds the row totals
     }
@@ -2832,13 +2836,15 @@ __device__ __forceinline__ void qw4n_v19_down_any(uint32_t n_act, uint32_t row, 
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_nvfp4_moe_gate_up_v18<MAX_R> (R = 1..4, L = lanes <= 32): == qw4_nvfp4_moe_gate_up_v16<MAX_R> BITWISE.
 // v0.19.0: also MAX_R = 5, 6 (N = 1, x-outer; == qw4_nvfp4_moe_gate_up_v16<8> restricted to R rows, BITWISE).
+// v0.20: also MAX_R = 7, 8 (same v0.19.0 half-quarter engine: 2 x NR <= 16 + 16 accumulators, 4 + 4 dequant /
+// activation floats, weight bases in __shared__ qw4n_v19_mbase, epilogue metadata in __shared__ => STACK:0 / LOCAL:0).
 // Grid: (ceil(I / ((256 / L) * N)), R * k | k) x 256 threads, N = nvfp4_v18_gate_up_n(MAX_R) (2 for R = 1, else 1).
 // Order: expert id -> weight / scale prefetch (2 matrices x N rows) -> tensor scales -> meta barrier -> staging.
 // ---------------------------------------------------------------------------------------------------------------
 template <uint32_t MAX_R>
 __launch_bounds__(kQw4V16Threads, 2)
 __global__ void qw4_nvfp4_moe_gate_up_v18(const uint16_t* x, const int32_t* ids, const int32_t* union_ids, const uint32_t* union_count, Qw4NvxPtrs w, uint16_t* h, Qw4NvxExpert p, uint32_t lanes) {
-    static_assert(MAX_R >= 1u && MAX_R <= ::stator::qwen4::nvfp4::detail::kNvfp4V19MaxRows, "V2 MoE: rows 1..6");
+    static_assert(MAX_R >= 1u && MAX_R <= ::stator::qwen4::nvfp4::detail::kNvfp4V20MaxRows, "V2 MoE: rows 1..8");
     // == nvfp4_v18_gate_up_n(MAX_R) (host function: the device code reads only the constants).
     constexpr uint32_t N = (MAX_R <= 1u) ? ::stator::qwen4::nvfp4::detail::kNvfp4V18GateUpNSmall
                                          : ::stator::qwen4::nvfp4::detail::kNvfp4V18GateUpNLarge;
@@ -2926,8 +2932,8 @@ __global__ void qw4_nvfp4_moe_gate_up_v18(const uint16_t* x, const int32_t* ids,
                 qw4n_v18_gate_up_rows<N, 4u>(mats, sx, x, meta, mode, p.d_model, li, L, pf, s_st, K, p.d_ff, h);
                 break;
         }
-    } else { // v0.19.0 MAX_R = 5, 6 (n_act in 1..MAX_R: meta counts rows < min(p.rows, MAX_R)), N == 1
-        static_assert(N == 1u, "v0.19.0 rows 5..6: N == 1");
+    } else { // v0.19.0 MAX_R = 5, 6 / v0.20 MAX_R = 7, 8 (n_act in 1..MAX_R: meta counts rows < min(p.rows, MAX_R))
+        static_assert(N == 1u, "v0.19.0 / v0.20 rows 5..8: N == 1");
         // Expert-local row of mats[*][0] (the 64-bit `mats` die after the prefetch; the loop uses qw4n_v19_mbase).
         const uint32_t row = qw4_minu(blockIdx.x * (kQw4V16Threads / L) + threadIdx.x / L, p.d_ff - 1u);
         qw4n_v19_gate_up_any<1u, MAX_R>(n_act, row, sx, x, meta, mode, p.d_model, li, L, pf, s_st, K, p.d_ff, h);
@@ -2936,13 +2942,14 @@ __global__ void qw4_nvfp4_moe_gate_up_v18(const uint16_t* x, const int32_t* ids,
 
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_nvfp4_moe_down_v18<MAX_R> (R = 1..4, L = lanes <= 32): == qw4_nvfp4_moe_down_v16<MAX_R> BITWISE.
+// v0.19.0 / v0.20: also MAX_R = 5..8 (v0.19.0 half-quarter engine, N = 1; == qw4_nvfp4_moe_down_v16<8> on R rows).
 // Grid: (ceil(D / ((256 / L) * N)), R * k | k) x 256 threads, N = nvfp4_v18_down_n(MAX_R) (2 for R <= 2, else 1;
 // Qwen4 D = 2048, L = 8: 64 | 32 rows / block).
 // ---------------------------------------------------------------------------------------------------------------
 template <uint32_t MAX_R>
 __launch_bounds__(kQw4V16Threads, 2)
 __global__ void qw4_nvfp4_moe_down_v18(const uint16_t* hsrc, const int32_t* ids, const uint16_t* wts, const int32_t* union_ids, const uint32_t* union_count, Qw4NvxPtrs w, uint16_t* y, Qw4NvxExpert p, uint32_t lanes) {
-    static_assert(MAX_R >= 1u && MAX_R <= ::stator::qwen4::nvfp4::detail::kNvfp4V19MaxRows, "V2 MoE: rows 1..6");
+    static_assert(MAX_R >= 1u && MAX_R <= ::stator::qwen4::nvfp4::detail::kNvfp4V20MaxRows, "V2 MoE: rows 1..8");
     // == nvfp4_v18_down_n(MAX_R) (host function: the device code reads only the constants).
     constexpr uint32_t N = (MAX_R <= 2u) ? ::stator::qwen4::nvfp4::detail::kNvfp4V18DownNSmall
                                          : ::stator::qwen4::nvfp4::detail::kNvfp4V18DownNLarge;
@@ -3018,8 +3025,8 @@ __global__ void qw4_nvfp4_moe_down_v18(const uint16_t* hsrc, const int32_t* ids,
                 qw4n_v18_down_rows<N, 4u>(mats, sx, hsrc, meta, mode, p.d_ff, li, L, pf, n0, G, sdn, K, p.d_model, wts, y);
                 break;
         }
-    } else { // v0.19.0 MAX_R = 5, 6 (n_act in 1..MAX_R), N == 1
-        static_assert(N == 1u, "v0.19.0 rows 5..6: N == 1");
+    } else { // v0.19.0 MAX_R = 5, 6 / v0.20 MAX_R = 7, 8 (n_act in 1..MAX_R), N == 1
+        static_assert(N == 1u, "v0.19.0 / v0.20 rows 5..8: N == 1");
         (void)sdn; // epilogue reads qw4n_v19_sdn (the register copy is dead => its load is eliminated)
         // Expert-local row of mats[0][0] (the 64-bit `mats` die after the prefetch; the loop uses qw4n_v19_mbase).
         const uint32_t row = qw4_minu(n0, p.d_model - 1u);
@@ -3157,6 +3164,10 @@ uint32_t gemv16_dyn_smem_cap(cudaStream_t stream) noexcept {
     cap          = arm_opt_in(q4::qw4_nvfp4_gemv_v16<6u, true>, cap);
     cap          = arm_opt_in(q4::qw4_nvfp4_swiglu_v16<5u, true>, cap);
     cap          = arm_opt_in(q4::qw4_nvfp4_swiglu_v16<6u, true>, cap);
+    // v0.20 rows 7..8 zero-predicate vec16 (<8, true> is armed above). The V2 qw4_nvfp4_*_v18<7 | 8> kernels need no
+    // opt-in: their launchers clamp dynamic staging to kNvfp4V20DynSmemMax (static + dynamic <= 48 KiB).
+    cap          = arm_opt_in(q4::qw4_nvfp4_gemv_v16<7u, true>, cap);
+    cap          = arm_opt_in(q4::qw4_nvfp4_swiglu_v16<7u, true>, cap);
     if (dev < kMaxCachedDevs) {
         g_gemv16_cap_plus_one[dev].store(cap + 1u, std::memory_order_release);
     }
@@ -3305,6 +3316,12 @@ inline bool v18_scales_ok(const void* s_block) noexcept {
     return (reinterpret_cast<uintptr_t>(s_block) & 3u) == 0u;
 }
 
+// Rows served by the V2 kernels for the live v0.19.0 / v0.20 flags (re-read on every launch): 1..4 always, 5..6 unless
+// STATOR_NO_V19_R56_V18_EXACT, 7..8 unless STATOR_NO_V20_R78_V18_EXACT; never rows > 8.
+inline bool v2_rows_live(uint32_t rows) noexcept {
+    return nvfp4_v2_rows_ok(rows, r56_v18_exact_enabled(), r78_v18_exact_enabled());
+}
+
 static_assert(kNvfp4V18MaxRows <= QW4_MAX_ROWS && kNvfp4V18MaxLanes == 32u, "V2 geometry");
 // Grid sizing (host functions) == the kernels' constexpr N selection (MAX_R <= 1 / MAX_R <= 2 on the constants).
 static_assert(nvfp4_v18_gate_up_n(1u) == kNvfp4V18GateUpNSmall && nvfp4_v18_gate_up_n(2u) == kNvfp4V18GateUpNLarge &&
@@ -3317,6 +3334,11 @@ static_assert(kNvfp4V19MaxRows <= QW4_MAX_ROWS && nvfp4_v18_gate_up_n(5u) == kNv
                   nvfp4_v18_down_n(6u) == kNvfp4V18DownNLarge && kNvfp4V18GateUpNLarge == 1u &&
                   kNvfp4V18DownNLarge == 1u,
               "v0.19.0 V2 rows 5..6: host grid N == kernel N == 1");
+// v0.20 rows 7..8: same predicates => N = 1.
+static_assert(kNvfp4V20MaxRows == QW4_MAX_ROWS && nvfp4_v18_gate_up_n(7u) == kNvfp4V18GateUpNLarge &&
+                  nvfp4_v18_gate_up_n(8u) == kNvfp4V18GateUpNLarge && nvfp4_v18_down_n(7u) == kNvfp4V18DownNLarge &&
+                  nvfp4_v18_down_n(8u) == kNvfp4V18DownNLarge,
+              "v0.20 V2 rows 7..8: host grid N == kernel N == 1");
 
 } // namespace
 
@@ -3352,6 +3374,7 @@ Status launch_gemv_v16_v11(cudaStream_t st, Qw4Nvfp4V16GemvParams p, const uint1
     const uint32_t blocks    = v16_assign_blocks(p, &min_lanes);
     const dim3     grid(blocks), block(kNvfp4V16Threads);
     const bool     r56       = r56_v18_exact_enabled(); // v0.19.0: rows 5..6 => zero-predicate <R, true>
+    const bool     r78       = r78_v18_exact_enabled(); // v0.20: rows 7..8 => zero-predicate <R, true>
     if (R > QW4_MAX_ROWS && b16_gemv_enabled()) {
         const uint32_t yb = (p.out_f32 != 0u) ? 4u : 2u;
         for (uint32_t r0 = 0u; r0 < R; r0 += kNvfp4V16SliceRows) {
@@ -3415,6 +3438,20 @@ Status launch_gemv_v16_v11(cudaStream_t st, Qw4Nvfp4V16GemvParams p, const uint1
                 q4::qw4_nvfp4_gemv_v16<QW4_MAX_ROWS, false><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p);
             }
             break;
+        case 7u: // v0.20: zero-predicate <7, true> unless STATOR_NO_V20_R78_V18_EXACT (== <8, false> on 7 rows)
+            if (r78) {
+                q4::qw4_nvfp4_gemv_v16<7u, true><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p);
+            } else {
+                q4::qw4_nvfp4_gemv_v16<QW4_MAX_ROWS, false><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p);
+            }
+            break;
+        case 8u: // v0.20: zero-predicate <8, true> (the v0.11.0 slice kernel) unless STATOR_NO_V20_R78_V18_EXACT
+            if (r78) {
+                q4::qw4_nvfp4_gemv_v16<QW4_MAX_ROWS, true><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p);
+            } else {
+                q4::qw4_nvfp4_gemv_v16<QW4_MAX_ROWS, false><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p);
+            }
+            break;
         default:
             if (R <= QW4_MAX_ROWS) {
                 q4::qw4_nvfp4_gemv_v16<QW4_MAX_ROWS, false><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p);
@@ -3432,6 +3469,10 @@ Status launch_gemv_v16_v11(cudaStream_t st, Qw4Nvfp4V16GemvParams p, const uint1
 static_assert(nvfp4_v18_gemv_n(1u) == kNvfp4V18GemvN && nvfp4_v18_gemv_n(kNvfp4V18MaxRows) == kNvfp4V18GemvN &&
                   nvfp4_v18_gemv_n(5u) == kNvfp4V19GemvNLarge && nvfp4_v18_gemv_n(kNvfp4V19MaxRows) == kNvfp4V19GemvNLarge,
               "V2 GEMV host grid N == kernel N (NR > kNvfp4V18MaxRows => kNvfp4V19GemvNLarge)");
+// v0.20: rows 7..8 too (caller-checked STATOR_NO_V20_R78_V18_EXACT), N = 1 (the kernel's kR56 predicate is NR > 4).
+static_assert(nvfp4_v18_gemv_n(7u) == kNvfp4V19GemvNLarge && nvfp4_v18_gemv_n(kNvfp4V20MaxRows) == kNvfp4V19GemvNLarge &&
+                  kNvfp4V20MaxRows == QW4_MAX_ROWS,
+              "v0.20 V2 GEMV rows 7..8: host grid N == kernel N == 1");
 Status launch_gemv_v18(cudaStream_t st, Qw4Nvfp4V16GemvParams p, const uint16_t* x, uint16_t* hc_x,
                        const uint16_t* hc_inj, uint32_t cap) {
     uint32_t       blocks = 0u, min_lanes = kNvfp4V16Threads;
@@ -3451,7 +3492,9 @@ Status launch_gemv_v18(cudaStream_t st, Qw4Nvfp4V16GemvParams p, const uint16_t*
         case 3u: q4::qw4_nvfp4_gemv_v18<3u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
         case 4u: q4::qw4_nvfp4_gemv_v18<4u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
         case 5u: q4::qw4_nvfp4_gemv_v18<5u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
-        default: q4::qw4_nvfp4_gemv_v18<6u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
+        case 6u: q4::qw4_nvfp4_gemv_v18<6u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
+        case 7u: q4::qw4_nvfp4_gemv_v18<7u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
+        default: q4::qw4_nvfp4_gemv_v18<8u><<<grid, block, smem, st>>>(x, hc_x, hc_inj, p); break;
     }
     return last_launch("qw4_nvfp4_gemv_v18");
 }
@@ -3472,9 +3515,9 @@ Status launch_nvfp4_gemv_v16(void* stream, const Qw4Nvfp4V16GemvParams& p_in, co
     // Arm (or read) the shared opt-in cap on every launch (capture-safe: cold + capturing => 0, no attribute call).
     const uint32_t cap = gemv16_dyn_smem_cap(as_stream(stream));
     cudaStream_t   st  = as_stream(stream);
-    // v0.19.0: rows 5..6 join the V2 launch unless STATOR_NO_V19_R56_V18_EXACT (re-read on every launch).
-    const uint32_t v2_max = (R > kNvfp4V18MaxRows) ? nvfp4_v18_max_rows(r56_v18_exact_enabled()) : kNvfp4V18MaxRows;
-    if (R <= v2_max && nvfp4_gemv_v2_enabled()) {
+    // v0.19.0 / v0.20: rows 5..6 / 7..8 join the V2 launch unless STATOR_NO_V19_R56_V18_EXACT /
+    // STATOR_NO_V20_R78_V18_EXACT (each re-read on every launch, each owning its rows only).
+    if (v2_rows_live(R) && nvfp4_gemv_v2_enabled()) {
         // v0.18.0 (STATOR_NO_V18_NVFP4_GEMV_V2 rollback, re-read on every launch): V2-eligible partitions (L <= 32,
         // 4-byte aligned block scales) in ONE qw4_nvfp4_gemv_v18 launch, the rest (e.g. L = 64 k / v projections) in
         // the v0.9.0 launch. Per-partition sequences are unchanged => BITWISE either way (and hc_fuse has n_proj == 1).
@@ -3489,7 +3532,8 @@ Status launch_nvfp4_gemv_v16(void* stream, const Qw4Nvfp4V16GemvParams& p_in, co
             d.proj[d.n_proj++]       = p.proj[i];
         }
         if (pv.n_proj != 0u) {
-            const Status s = launch_gemv_v18(st, pv, x, hc_x, hc_inj, cap);
+            // v0.20: rows 7..8 stage at most kNvfp4V20DynSmemMax (else global activations, same bits).
+            const Status s = launch_gemv_v18(st, pv, x, hc_x, hc_inj, nvfp4_v2_smem_cap(R, cap));
             if (!s.ok() || pr.n_proj == 0u) {
                 return s;
             }
@@ -3604,6 +3648,20 @@ Status launch_nvfp4_swiglu_v16(void* stream, const Qw4Nvfp4V16SwigluParams& p_in
                 q4::qw4_nvfp4_swiglu_v16<QW4_MAX_ROWS, false><<<grid, block, smem, st>>>(x, p);
             }
             break;
+        case 7u: // v0.20: zero-predicate <7, true> unless STATOR_NO_V20_R78_V18_EXACT (== <8, false> on 7 rows)
+            if (r78_v18_exact_enabled()) {
+                q4::qw4_nvfp4_swiglu_v16<7u, true><<<grid, block, smem, st>>>(x, p);
+            } else {
+                q4::qw4_nvfp4_swiglu_v16<QW4_MAX_ROWS, false><<<grid, block, smem, st>>>(x, p);
+            }
+            break;
+        case 8u: // v0.20: zero-predicate <8, true> (the v0.11.0 slice kernel) unless STATOR_NO_V20_R78_V18_EXACT
+            if (r78_v18_exact_enabled()) {
+                q4::qw4_nvfp4_swiglu_v16<QW4_MAX_ROWS, true><<<grid, block, smem, st>>>(x, p);
+            } else {
+                q4::qw4_nvfp4_swiglu_v16<QW4_MAX_ROWS, false><<<grid, block, smem, st>>>(x, p);
+            }
+            break;
         default:
             if (R <= QW4_MAX_ROWS) {
                 q4::qw4_nvfp4_swiglu_v16<QW4_MAX_ROWS, false><<<grid, block, smem, st>>>(x, p);
@@ -3633,32 +3691,40 @@ Status launch_nvfp4_moe_gate_up_v16(void* stream, const Qw4Nvfp4ExpertParams& p,
     const uint32_t cap   = gemv16_dyn_smem_cap(as_stream(stream));
     const size_t   smem  = v16_smem_bytes(R, p.d_model, lanes, cap);
     cudaStream_t   st = as_stream(stream);
-    // v0.19.0: rows 5..6 join the V2 kernel unless STATOR_NO_V19_R56_V18_EXACT (re-read on every launch).
-    const uint32_t v2_max = (R > kNvfp4V18MaxRows) ? nvfp4_v18_max_rows(r56_v18_exact_enabled()) : kNvfp4V18MaxRows;
-    if (R <= v2_max && moe_exact_v2_enabled() && nvfp4_v18_lanes_ok(lanes) && v18_scales_ok(w.sb_gate) &&
+    // v0.19.0 / v0.20: rows 5..6 / 7..8 join the V2 kernel unless STATOR_NO_V19_R56_V18_EXACT /
+    // STATOR_NO_V20_R78_V18_EXACT (re-read on every launch).
+    if (v2_rows_live(R) && moe_exact_v2_enabled() && nvfp4_v18_lanes_ok(lanes) && v18_scales_ok(w.sb_gate) &&
         v18_scales_ok(w.sb_up)) {
         // v0.18.0 (STATOR_NO_V18_MOE_EXACT_V2 rollback, re-read on every launch): V2 kernel, same lanes / staging /
         // per-row sequence => BITWISE == the v0.9.0 kernel below for every R (and the rows == 1 direct-slot mode).
         const dim3 g2(q4::qw4_ceil_div(p.d_ff, nvfp4_v18_rows_per_block(lanes, nvfp4_v18_gate_up_n(R))), grid_y);
         const dim3 b2(kNvfp4V16Threads);
+        // v0.20: rows 7..8 stage at most kNvfp4V20DynSmemMax (else global activations, same bits); rows 1..6 == smem.
+        const size_t smem_v2 = v16_smem_bytes(R, p.d_model, lanes, nvfp4_v2_smem_cap(R, cap));
         switch (R) {
             case 1u:
-                q4::qw4_nvfp4_moe_gate_up_v18<1u><<<g2, b2, smem, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
+                q4::qw4_nvfp4_moe_gate_up_v18<1u><<<g2, b2, smem_v2, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
                 break;
             case 2u:
-                q4::qw4_nvfp4_moe_gate_up_v18<2u><<<g2, b2, smem, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
+                q4::qw4_nvfp4_moe_gate_up_v18<2u><<<g2, b2, smem_v2, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
                 break;
             case 3u:
-                q4::qw4_nvfp4_moe_gate_up_v18<3u><<<g2, b2, smem, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
+                q4::qw4_nvfp4_moe_gate_up_v18<3u><<<g2, b2, smem_v2, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
                 break;
             case 4u:
-                q4::qw4_nvfp4_moe_gate_up_v18<4u><<<g2, b2, smem, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
+                q4::qw4_nvfp4_moe_gate_up_v18<4u><<<g2, b2, smem_v2, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
                 break;
             case 5u:
-                q4::qw4_nvfp4_moe_gate_up_v18<5u><<<g2, b2, smem, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
+                q4::qw4_nvfp4_moe_gate_up_v18<5u><<<g2, b2, smem_v2, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
+                break;
+            case 6u:
+                q4::qw4_nvfp4_moe_gate_up_v18<6u><<<g2, b2, smem_v2, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
+                break;
+            case 7u:
+                q4::qw4_nvfp4_moe_gate_up_v18<7u><<<g2, b2, smem_v2, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
                 break;
             default:
-                q4::qw4_nvfp4_moe_gate_up_v18<6u><<<g2, b2, smem, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
+                q4::qw4_nvfp4_moe_gate_up_v18<8u><<<g2, b2, smem_v2, st>>>(x, ids, union_ids, union_count, w, h, p, lanes);
                 break;
         }
         return last_launch("qw4_nvfp4_moe_gate_up_v18");
@@ -3699,36 +3765,46 @@ Status launch_nvfp4_moe_down_v16(void* stream, const Qw4Nvfp4ExpertParams& p, ui
     const uint32_t cap   = gemv16_dyn_smem_cap(as_stream(stream));
     const size_t   smem  = v16_smem_bytes(R, p.d_ff, lanes, cap);
     cudaStream_t   st    = as_stream(stream);
-    // v0.19.0: rows 5..6 join the V2 kernel unless STATOR_NO_V19_R56_V18_EXACT (re-read on every launch).
-    const uint32_t v2_max = (R > kNvfp4V18MaxRows) ? nvfp4_v18_max_rows(r56_v18_exact_enabled()) : kNvfp4V18MaxRows;
-    if (R <= v2_max && moe_exact_v2_enabled() && nvfp4_v18_lanes_ok(lanes) && v18_scales_ok(w.sb_down)) {
+    // v0.19.0 / v0.20: rows 5..6 / 7..8 join the V2 kernel unless STATOR_NO_V19_R56_V18_EXACT /
+    // STATOR_NO_V20_R78_V18_EXACT (re-read on every launch).
+    if (v2_rows_live(R) && moe_exact_v2_enabled() && nvfp4_v18_lanes_ok(lanes) && v18_scales_ok(w.sb_down)) {
         // v0.18.0 (STATOR_NO_V18_MOE_EXACT_V2 rollback, re-read on every launch): V2 kernel, same lanes / staging /
         // per-row sequence => BITWISE == the v0.9.0 kernel below for every R (and the rows == 1 direct-slot mode).
         const dim3 g2(q4::qw4_ceil_div(p.d_model, nvfp4_v18_rows_per_block(lanes, nvfp4_v18_down_n(R))), grid_y);
         const dim3 b2(kNvfp4V16Threads);
+        // v0.20: rows 7..8 stage at most kNvfp4V20DynSmemMax (else global activations, same bits); rows 1..6 == smem.
+        const size_t smem_v2 = v16_smem_bytes(R, p.d_ff, lanes, nvfp4_v2_smem_cap(R, cap));
         switch (R) {
             case 1u:
-                q4::qw4_nvfp4_moe_down_v18<1u><<<g2, b2, smem, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
+                q4::qw4_nvfp4_moe_down_v18<1u><<<g2, b2, smem_v2, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
                                                                      lanes);
                 break;
             case 2u:
-                q4::qw4_nvfp4_moe_down_v18<2u><<<g2, b2, smem, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
+                q4::qw4_nvfp4_moe_down_v18<2u><<<g2, b2, smem_v2, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
                                                                      lanes);
                 break;
             case 3u:
-                q4::qw4_nvfp4_moe_down_v18<3u><<<g2, b2, smem, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
+                q4::qw4_nvfp4_moe_down_v18<3u><<<g2, b2, smem_v2, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
                                                                      lanes);
                 break;
             case 4u:
-                q4::qw4_nvfp4_moe_down_v18<4u><<<g2, b2, smem, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
+                q4::qw4_nvfp4_moe_down_v18<4u><<<g2, b2, smem_v2, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
                                                                      lanes);
                 break;
             case 5u:
-                q4::qw4_nvfp4_moe_down_v18<5u><<<g2, b2, smem, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
+                q4::qw4_nvfp4_moe_down_v18<5u><<<g2, b2, smem_v2, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
+                                                                     lanes);
+                break;
+            case 6u:
+                q4::qw4_nvfp4_moe_down_v18<6u><<<g2, b2, smem_v2, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
+                                                                     lanes);
+                break;
+            case 7u:
+                q4::qw4_nvfp4_moe_down_v18<7u><<<g2, b2, smem_v2, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
                                                                      lanes);
                 break;
             default:
-                q4::qw4_nvfp4_moe_down_v18<6u><<<g2, b2, smem, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
+                q4::qw4_nvfp4_moe_down_v18<8u><<<g2, b2, smem_v2, st>>>(h, ids, weights, union_ids, union_count, w, y, p,
                                                                      lanes);
                 break;
         }
@@ -3896,6 +3972,31 @@ Status nvfp4_exact_v19_local_bytes_for_test(uint32_t* max_local, uint32_t* max_r
     probe_local(q4::qw4_nvfp4_gemv_v16<6u, true>, "qw4_nvfp4_gemv_v16<6, true>", &mx, &n, &st);
     probe_local(q4::qw4_nvfp4_swiglu_v16<5u, true>, "qw4_nvfp4_swiglu_v16<5, true>", &mx, &n, &st);
     probe_local(q4::qw4_nvfp4_swiglu_v16<6u, true>, "qw4_nvfp4_swiglu_v16<6, true>", &mx, &n, &st);
+    if (max_local != nullptr) {
+        *max_local = mx;
+    }
+    if (max_regs_v2 != nullptr) {
+        *max_regs_v2 = mr;
+    }
+    if (n_kernels != nullptr) {
+        *n_kernels = n;
+    }
+    return st;
+}
+
+Status nvfp4_exact_v20_local_bytes_for_test(uint32_t* max_local, uint32_t* max_regs_v2, uint32_t* n_kernels) {
+    uint32_t mx = 0u, mr = 0u, n = 0u;
+    Status   st = Status::Ok();
+    // V2 (__launch_bounds__(256, 2)): LOCAL and numRegs.
+    probe_local_regs(q4::qw4_nvfp4_gemv_v18<7u>, "qw4_nvfp4_gemv_v18<7>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_gemv_v18<8u>, "qw4_nvfp4_gemv_v18<8>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_moe_gate_up_v18<7u>, "qw4_nvfp4_moe_gate_up_v18<7>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_moe_gate_up_v18<8u>, "qw4_nvfp4_moe_gate_up_v18<8>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_moe_down_v18<7u>, "qw4_nvfp4_moe_down_v18<7>", &mx, &mr, &n, &st);
+    probe_local_regs(q4::qw4_nvfp4_moe_down_v18<8u>, "qw4_nvfp4_moe_down_v18<8>", &mx, &mr, &n, &st);
+    // Zero-predicate vec16 (no launch bounds): LOCAL only (<8, true> is covered by the v0.11.0 probe).
+    probe_local(q4::qw4_nvfp4_gemv_v16<7u, true>, "qw4_nvfp4_gemv_v16<7, true>", &mx, &n, &st);
+    probe_local(q4::qw4_nvfp4_swiglu_v16<7u, true>, "qw4_nvfp4_swiglu_v16<7, true>", &mx, &n, &st);
     if (max_local != nullptr) {
         *max_local = mx;
     }

@@ -1844,6 +1844,7 @@ struct Qwen4Engine::Impl {
         bool     use_screen  = false;
         bool     want_margin = false; // v0.19 MTP_CONF_DEPTH: NVFP4 draft head also writes sc.draft_margin[j]
         bool     fit_grid    = false; // v0.19 MTP_DRAFT_FAST: NVFP4 draft pass on the co-resident-fit grid
+        bool     fused_head  = false; // v0.20 MTP_DRAFT_V2: NVFP4 draft head as ONE launch (pass + fused final)
         uint32_t shortlist_n = 0;
         uint8_t  flags       = 0;
     };
@@ -1858,6 +1859,9 @@ struct Qwen4Engine::Impl {
         // side outputs and the fit grid is BITWISE neutral, so the draft tokens are identical either way.
         dp.want_margin = dp.use_nvfp4 && sc.draft_margin.valid() && mtp_conf_depth_v19_enabled();
         dp.fit_grid    = dp.use_nvfp4 && mtp_draft_fast_v19_enabled();
+        // v0.20 (live flag, read ONCE per step here and frozen into the graph key bit): the fused single-launch head
+        // writes BITWISE the same token / margin, so the draft chain is identical either way.
+        dp.fused_head  = dp.use_nvfp4 && mtp_draft_v2_v20_enabled();
         const uint32_t shortlist_raw = dp.use_nvfp4 ? a.shortlist_guard.effective_shortlist_n() : 0u;
         dp.shortlist_n = (shortlist_raw > 0u && shortlist_raw + kDraftShortlistTailRows < V) ? shortlist_raw : 0u;
         const uint8_t sl_bits = dp.shortlist_n == 0u ? 0u
@@ -1865,7 +1869,8 @@ struct Qwen4Engine::Impl {
                                                                                  : (dp.shortlist_n == 65536u ? 2u : 3u));
         dp.flags = static_cast<uint8_t>((dp.use_screen ? 1u : 0u) | (dp.use_nvfp4 ? 2u : 0u) | (sl_bits << 2) |
                                         (dp.want_margin ? kMtpDraftFlagMargin : 0u) |
-                                        (dp.fit_grid ? kMtpDraftFlagFitGrid : 0u));
+                                        (dp.fit_grid ? kMtpDraftFlagFitGrid : 0u) |
+                                        (dp.fused_head ? kMtpDraftFlagFusedHead : 0u));
         return dp;
     }
 
@@ -1890,7 +1895,7 @@ struct Qwen4Engine::Impl {
                                           : BufferView{};
             return qw4_head_screen_draft_nvfp4(*stream, head_screen, sc.h.view(),
                                                sc.draft_tok.view(uint64_t(j + 1u) * 4u), dp.shortlist_n, margin,
-                                               dp.fit_grid);
+                                               dp.fit_grid, dp.fused_head);
         }
         if (dp.use_screen) {
             return qw4_head_screen_candidates(*stream, head_screen, w->lm_head, sc.h.view(),
@@ -1988,9 +1993,12 @@ struct Qwen4Engine::Impl {
 
     // MTP depth of the next spec step (precedence, all live env reads): STATOR_TEST_V18_MTP_K_CYCLE test hook > fixed
     // v0.1 depth (STATOR_NO_V02_MTP) > STATOR_NO_V18_MTP_ADAPT_K3=1 (engine-global v0.9 tracker) >
-    // STATOR_NO_V19_MTP_CONF_DEPTH=1 (v0.18 per-request K3 controller, K <= 3) > v0.19 per-request confidence
-    // controller (K <= 5). STATOR_QWEN4_MTP_K = 1..7 / 0 pins / disables through select_k_conf / select_k_k3 too
-    // (conf_ceiling() == k3_ceiling() == 0 outside the adaptive mode => select_k).
+    // STATOR_NO_V19_MTP_CONF_DEPTH=1 (v0.18 per-request K3 controller, K <= 3) > v0.19 / v0.20 per-request confidence
+    // controller (K <= 7; K <= 5 under STATOR_NO_V20_MTP_K7=1, read live by conf_ceiling()). STATOR_QWEN4_MTP_K =
+    // 1..7 / 0 pins / disables through select_k_conf / select_k_k3 too (conf_ceiling() == k3_ceiling() == 0 outside
+    // the adaptive mode => select_k). Every K <= kMaxSpecDraft = 7 fits the step buffers (draft_tok / mb_tok
+    // kRowsPerStepMax + 1, mtp_pos 3 r, verdict kMaxMtpK + 2, chain ctrl kMaxMtpK + 1, draft_margin kMaxSpecDraft) and
+    // the verify graphs key on R = K + 1 <= kRowsPerStepMax.
     uint32_t select_spec_k(const Active& a, uint32_t cap) const {
         const MtpKCycle cyc = parse_mtp_k_cycle(std::getenv("STATOR_TEST_V18_MTP_K_CYCLE"));
         if (cyc.len != 0u) return std::min(cyc.at(a.mtp_steps), cap);

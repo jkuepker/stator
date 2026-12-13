@@ -218,9 +218,25 @@ bool mtp_chain_graph_v18_enabled() noexcept; // !STATOR_NO_V18_MTP_CHAIN_GRAPH
 // the engine additionally clamps to the per-step `cap`. One-step monotone: from identical state, more accepted drafts
 // or a larger margin never yields a smaller K (pinned by prop_mtp_parity).
 // Thresholds are untuned first guesses (A-B-B-A on spark2 pending); every one is a named constant below.
+//
+// v0.20 MTP_CONF_K7 (rollback: STATOR_NO_V20_MTP_K7=1, re-read live by Qwen4MtpOptimizer::conf_ceiling()): the ceiling
+// rises from kMaxAdaptiveK = 5 to kMaxAdaptiveKV20 = 7 (verify R = K + 1 <= 8, the v0.20 V2 exact rows 7..8). Depth
+// 6 and 7 need much stronger, SUSTAINED evidence than 4 / 5, so medium-confidence text never pays for R = 7, 8 verify:
+//   deep    consecutive valid steps at the CURRENT K with full accept AND step margin >= kDeepMilli (8.0 logits)
+//   K = 5, 6 -> K + 1  iff hold == 0 && deep >= kDeepPromoteStreak && p >= kPromoteQ16[K] (0.92 / 0.94) &&
+//                      m >= kDeepMilli
+//   K = 6, 7 -> K - 1  iff any rejection (accepted < drafted)  or  no valid margin  or  step margin < kDeepWeakMilli
+//                      or  p <= kDemoteQ16[K] (0.88 / 0.90)  (checked before every other rule)
+// The K <= 5 rules above are untouched (the v0.19 3 -> 4 / 4 -> 5 promotion is restricted to K < kMaxAdaptiveK, which
+// is exactly v0.19's `K < ceiling` whenever the ceiling is <= 5), so with the rollback (ceiling <= 5) the K sequence is
+// BITWISE the v0.19 one; `deep` never influences a decision at K <= 4 and only gates 5 -> 6.
 // ---------------------------------------------------------------------------------------------------------------
 inline constexpr uint32_t kMaxAdaptiveK = 5u; // R = K + 1 <= 6: the v0.19 V2 exact verify kernels (rows 1..6)
 static_assert(kMaxAdaptiveK + 1u <= kMaxTokensPerStep && kMaxAdaptiveK <= kMaxMtpK, "adaptive depth bounded by R <= 8");
+inline constexpr uint32_t kMaxAdaptiveKV20 = 7u; // v0.20: R = K + 1 <= 8 (the v0.20 V2 exact verify rows 7..8)
+static_assert(kMaxAdaptiveKV20 > kMaxAdaptiveK && kMaxAdaptiveKV20 + 1u <= kMaxTokensPerStep &&
+                  kMaxAdaptiveKV20 <= kMaxMtpK,
+              "v0.20 adaptive depth bounded by R <= kMaxTokensPerStep");
 
 // Saturated, sanitized integer milli-logit margin: NaN / -inf / <= 0 -> 0, >= kMarginCapMilli / 1000 (incl. +inf) ->
 // kMarginCapMilli, else trunc(m * 1000). Pure and deterministic (the only floating point on the host side of v0.19).
@@ -243,16 +259,26 @@ public:
     static constexpr uint32_t kWeakMilli     = 1000u; // 1.0 logit
     static constexpr int32_t  kLowPromoteQ16 = 26215; // ceil(0.40 * 2^16): 1 -> 2
     static constexpr int32_t  kLowDemoteQ16  = 19660; // floor(0.30 * 2^16): 2 -> 1
-    // Promotion thresholds K -> K + 1 (index K = 2..4) and demotion thresholds K -> K - 1 (index K = 3..5).
-    static constexpr int32_t kPromoteQ16[kMaxAdaptiveK + 1u] = {0, 0, 53740, 57672, 59638, 0}; // 0.82 0.88 0.91 (ceil)
-    static constexpr int32_t kDemoteQ16[kMaxAdaptiveK + 1u]  = {0, 0, 0, 48496, 53739, 56360}; // 0.74 0.82 0.86 (floor)
+    // Promotion thresholds K -> K + 1 (index K = 2..6) and demotion thresholds K -> K - 1 (index K = 3..7). Every
+    // entry a rule can read is an explicit, non-zero threshold (0 entries are never read: index 0 / 1 / 7 promote,
+    // 0 / 1 / 2 demote). Indices <= 5 are the v0.19 values; 5 -> 6 / 6 -> 7 promotion and 6 / 7 demotion are v0.20.
+    static constexpr int32_t kPromoteQ16[kMaxAdaptiveKV20 + 1u] = {0,     0,     53740, 57672,
+                                                                   59638, 60294, 61604, 0}; // 0.82 .88 .91 .92 .94 (ceil)
+    static constexpr int32_t kDemoteQ16[kMaxAdaptiveKV20 + 1u]  = {0,     0,     0,     48496,
+                                                                   53739, 56360, 57671, 58982}; // .74 .82 .86 .88 .90 (floor)
+    // v0.20 deep-depth gate (K = 6, 7; see the class comment above).
+    static constexpr uint32_t kDeepMinK          = kMaxAdaptiveK + 1u; // 6: first depth behind the deep gate
+    static constexpr uint32_t kDeepMilli         = 8000u;              // 8.0 logits top-1 vs runner-up (~3000x odds)
+    static constexpr uint32_t kDeepWeakMilli     = 4000u;              // 4.0 logits: below => leave K >= 6 at once
+    static constexpr uint32_t kDeepPromoteStreak = 3u;
 
     AdaptiveConfKTracker() noexcept { configure(0); }
     explicit AdaptiveConfKTracker(uint32_t ceiling) noexcept { configure(ceiling); }
 
-    // ceiling == 0 disables (current_k() == 0); else clamped to [1, kMaxAdaptiveK]. State is reset.
+    // ceiling == 0 disables (current_k() == 0); else clamped to [1, kMaxAdaptiveKV20]. State is reset.
+    // (Qwen4MtpOptimizer::conf_ceiling() passes <= kMaxAdaptiveK under STATOR_NO_V20_MTP_K7 => the v0.19 controller.)
     void configure(uint32_t ceiling) noexcept;
-    // K = min(kBaseK, ceiling), p = kInitQ16, m = 0, n = m_obs = streak = hold = switches = 0.
+    // K = min(kBaseK, ceiling), p = kInitQ16, m = 0, n = m_obs = streak = deep = hold = switches = 0.
     void reset() noexcept;
     // One finished MTP step (see the class comment). drafted == 0 is ignored; accepted is clamped to drafted;
     // margin_milli is clamped to kMarginCapMilli and ignored unless margin_valid.
@@ -265,12 +291,13 @@ public:
     uint32_t n_obs() const noexcept { return n_; }
     uint32_t margin_obs() const noexcept { return m_obs_; }
     uint32_t streak() const noexcept { return streak_; }
+    uint32_t deep_streak() const noexcept { return deep_; }
     uint32_t hold() const noexcept { return hold_; }
     uint32_t switches() const noexcept { return switches_; }
 
     bool operator==(const AdaptiveConfKTracker& o) const noexcept {
         return ceiling_ == o.ceiling_ && k_ == o.k_ && p_ == o.p_ && m_ == o.m_ && n_ == o.n_ && m_obs_ == o.m_obs_ &&
-               streak_ == o.streak_ && hold_ == o.hold_ && switches_ == o.switches_;
+               streak_ == o.streak_ && deep_ == o.deep_ && hold_ == o.hold_ && switches_ == o.switches_;
     }
 
 private:
@@ -281,6 +308,7 @@ private:
     uint32_t n_        = 0;
     uint32_t m_obs_    = 0;
     uint32_t streak_   = 0;
+    uint32_t deep_     = 0; // v0.20 deep streak (margin >= kDeepMilli full accepts at the current K)
     uint32_t hold_     = 0;
     uint32_t switches_ = 0;
 };
@@ -288,6 +316,9 @@ private:
 // v0.19 rollback toggles (std::getenv on EVERY call, never cached; set, non-empty & != "0" => rollback).
 bool mtp_conf_depth_v19_enabled() noexcept; // !STATOR_NO_V19_MTP_CONF_DEPTH
 bool mtp_draft_fast_v19_enabled() noexcept; // !STATOR_NO_V19_MTP_DRAFT_FAST
+// v0.20 rollback toggles (same spelling and live-read contract as the v0.19 toggles).
+bool mtp_k7_v20_enabled() noexcept;       // !STATOR_NO_V20_MTP_K7: adaptive ceiling 7 (else 5, the v0.19 controller)
+bool mtp_draft_v2_v20_enabled() noexcept; // !STATOR_NO_V20_MTP_DRAFT_V2: single-launch NVFP4 draft head (fused final)
 
 // v0.19 draft-graph key bits (GraphKey::flags of the per-step draft graphs and the chain graph; bits 0..3 are the
 // v0.9 screen / nvfp4 / shortlist encoding). Each bit changes what a captured graph contains, so a live flag flip
@@ -295,6 +326,11 @@ bool mtp_draft_fast_v19_enabled() noexcept; // !STATOR_NO_V19_MTP_DRAFT_FAST
 inline constexpr uint8_t kMtpDraftFlagMargin   = 1u << 4; // NVFP4 draft head writes sc.draft_margin[j]
 inline constexpr uint8_t kMtpDraftFlagFitGrid  = 1u << 5; // NVFP4 draft pass on the co-resident-fit grid
 inline constexpr uint8_t kMtpDraftFlagFoldTail = 1u << 6; // chain graph only: mtp_tail_work refresh inside the graph
+// v0.20 MTP_DRAFT_V2: the NVFP4 draft head runs as ONE launch (pass + last-block-done final reduction) instead of
+// pass + 1-block final kernel (the last free GraphKey::flags bit; tokens / margins are BITWISE identical either way).
+inline constexpr uint8_t kMtpDraftFlagFusedHead = 1u << 7;
+static_assert((kMtpDraftFlagFusedHead & (kMtpDraftFlagMargin | kMtpDraftFlagFitGrid | kMtpDraftFlagFoldTail | 0x0Fu)) == 0u,
+              "v0.20 draft graph-key bit must be disjoint from the v0.9 / v0.19 bits");
 
 // v0.18 test hook (NOT a tuning knob): STATOR_TEST_V18_MTP_K_CYCLE = "1324" forces the MTP depth of spec step s to
 // digit[s % len] (each digit 1..7, at most kMtpKCycleMax digits), still clamped to the per-step cap. Lets one engine
@@ -400,8 +436,11 @@ public:
     uint32_t select_k_k3(uint32_t cap, const AdaptiveK3Tracker& k3) const noexcept;
     // v0.19: ceiling of a per-request AdaptiveConfKTracker: min(kMaxAdaptiveK, engine depth) in the adaptive mode, 0
     // otherwise (STATOR_QWEN4_MTP_K = 1..7 / 0 and STATOR_NO_V02_MTP fall through exactly like k3_ceiling()).
+    // v0.20: min(kMaxAdaptiveKV20, engine depth) unless STATOR_NO_V20_MTP_K7 (live std::getenv on every call, so
+    // select_k_conf caps a running request at K <= 5 as soon as the flag is set). Pins / the K-cycle hook are not capped.
     uint32_t conf_ceiling() const noexcept {
-        return adaptive_ ? (cfg_.engine_k < kMaxAdaptiveK ? cfg_.engine_k : kMaxAdaptiveK) : 0u;
+        const uint32_t mx = mtp_k7_v20_enabled() ? kMaxAdaptiveKV20 : kMaxAdaptiveK;
+        return adaptive_ ? (cfg_.engine_k < mx ? cfg_.engine_k : mx) : 0u;
     }
     // v0.19: select_k with the per-request confidence controller (identical to select_k(cap) whenever
     // t.ceiling() == 0 or the optimizer is not adaptive).

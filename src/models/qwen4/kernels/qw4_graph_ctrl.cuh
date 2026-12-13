@@ -210,8 +210,9 @@ struct HeadScreenState {
     CudaBuffer draft_sb;         // u8     [V, D / 16] E4M3 block scales (one per 16 consecutive elements)
     CudaBuffer draft_s_row;      // f32    [V]         per-row global scale
     CudaBuffer draft_row_coeff4; // float4 [V]         4-chunk FP64 error-bound coefficients (rounded up)
-    CudaBuffer draft_partial;    // u64    [kDraftNvfp4PartialSlots]: [0, kDraftNvfp4MaxBlocks) per-block packed
-                                 //        (logit key, ~row) maxima, [kDraftNvfp4MaxBlocks, 2x) v0.19 runner-ups
+    CudaBuffer draft_partial;    // u64    [kDraftNvfp4PartialSlots + 1]: [0, kDraftNvfp4MaxBlocks) per-block packed
+                                 //        (logit key, ~row) maxima, [kDraftNvfp4MaxBlocks, 2x) v0.19 runner-ups,
+                                 //        [kDraftNvfp4DoneSlot] v0.20 fused-head done-ticket counter (u32, low half)
     bool valid() const noexcept {
         return vocab != 0 && dim != 0 && w_fp8.valid() && work.valid() && batch_approx.valid() && batch_work.valid();
     }
@@ -233,6 +234,10 @@ struct HeadScreenState {
 // ---------------------------------------------------------------------------------------------------------------
 inline constexpr uint32_t kDraftNvfp4MaxBlocks    = 768;
 inline constexpr uint32_t kDraftNvfp4PartialSlots = 2u * kDraftNvfp4MaxBlocks; // v0.19: top-1 + runner-up per block
+// v0.20 MTP_DRAFT_V2: one extra u64 slot after the partial keys holds the fused head's u32 done-ticket counter (zeroed at
+// build time, reset to 0 by the last block of every fused launch). draft_partial is allocated with this many bytes.
+inline constexpr uint32_t kDraftNvfp4DoneSlot     = kDraftNvfp4PartialSlots;
+inline constexpr uint64_t kDraftNvfp4PartialBytes = uint64_t(kDraftNvfp4PartialSlots + 1u) * 8u;
 
 // Requires vocab > 0, dim % 32 == 0, dim <= kHeadScreenMaxDim, lm_head BF16 [V, D] 16-byte aligned. Allocates
 // ~V * D * 0.5625 + 4 V bytes into `st` (the FP8 screen members are untouched). Synchronises `s` before returning.
@@ -250,13 +255,18 @@ Status head_screen_build_draft_nvfp4(CudaDevice& dev, CudaStream& s, const Buffe
 //   out_token is BITWISE identical with or without it.
 // v0.19 MTP_DRAFT_FAST: `fit_grid` clamps the persistent pass grid to the co-resident budget (cached at build-time
 //   prewarm; legacy grid when unknown). Token and margin are BITWISE independent of fit_grid.
-// Both are record-time host values (frozen into a captured graph: callers fold them into the graph key).
+// v0.20 MTP_DRAFT_V2: `fused` runs pass + final reduction as ONE launch (qw4_head_screen_draft_nvfp4_fused: the last
+//   block to finish reduces every block's partial keys; self-resetting done-ticket in draft_partial's tail slot).
+//   Token and margin are BITWISE identical to fused = false; falls back to the two-kernel path when draft_partial
+//   predates the tail slot (size < kDraftNvfp4PartialBytes).
+// All three are record-time host values (frozen into a captured graph: callers fold them into the graph key).
 Status qw4_head_screen_draft_nvfp4(CudaStream& s, const HeadScreenState& st, const BufferView& x,
                                    const BufferView& out_token, uint32_t shortlist_n = 0u,
-                                   const BufferView& out_margin = BufferView{}, bool fit_grid = false);
-// Test-only: the pass grid qw4_head_screen_draft_nvfp4 would launch for (shortlist_n, top2, fit_grid) on `s`.
+                                   const BufferView& out_margin = BufferView{}, bool fit_grid = false,
+                                   bool fused = false);
+// Test-only: the pass grid qw4_head_screen_draft_nvfp4 would launch for (shortlist_n, top2, fit_grid, fused) on `s`.
 Status qw4_head_screen_draft_grid_for_test(const HeadScreenState& st, CudaStream& s, uint32_t shortlist_n, bool top2,
-                                           bool fit_grid, uint32_t* grid);
+                                           bool fit_grid, uint32_t* grid, bool fused = false);
 
 // Offline startup quantisation of lm_head (BF16 [V, D], 16-byte aligned, D % 16 == 0, D <= kHeadScreenMaxDim).
 // Synchronises `s` before returning.

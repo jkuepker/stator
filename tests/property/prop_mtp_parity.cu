@@ -31,6 +31,7 @@
 // Seed: `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED (0x.. ok); default fixed. Exit: 0 pass, 1 fail, 77 no CUDA
 // device (property 3 still runs first), 2 usage.
 
+#include "models/qwen4/kernels/qw4_nvfp4_dispatch.hpp" // v0.20 R78_V18_EXACT GEMV / routed-expert entrypoints + flag
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
 #include "models/qwen4/qwen4_batch_decode.hpp"
 #include "models/qwen4/qwen4_cuda_graph.hpp"
@@ -1927,8 +1928,8 @@ void prop_v19_conf_tracker() {
     using CT = AdaptiveConfKTracker;
     Tally t;
     for (uint32_t trial = 0; trial < 400; ++trial) {
-        const uint32_t ceil_in = g_rng.below(9); // 0 (disabled) .. 8 (clamps to 5)
-        const uint32_t eff     = ceil_in == 0u ? 0u : std::min(ceil_in, kMaxAdaptiveK);
+        const uint32_t ceil_in = g_rng.below(9); // 0 (disabled) .. 8 (v0.20: clamps to 7)
+        const uint32_t eff     = ceil_in == 0u ? 0u : std::min(ceil_in, kMaxAdaptiveKV20);
         CT             a(ceil_in), b(ceil_in);
         const uint32_t k0 = eff == 0u ? 0u : std::min(CT::kBaseK, eff);
         if (a.ceiling() != eff || a.current_k() != k0 || a.p_ema_q16() != CT::kInitQ16 || a.margin_ema_milli() != 0u ||
@@ -1940,11 +1941,15 @@ void prop_v19_conf_tracker() {
         const uint32_t mode        = g_rng.below(3); // 0: margins never valid, 1: always valid, 2: random validity
         int64_t        last_demote = -1000000;
         for (uint32_t s = 0; s < 160; ++s) {
-            const uint32_t ran = 1u + g_rng.below(kMaxAdaptiveK);
+            // v0.20: drafted up to 7, and 1 in 4 steps carry a deep (>= 8.0 logit) margin so K = 6, 7 are reachable.
+            const uint32_t ran = (s & 1u) == 0u ? std::max(1u, a.current_k()) : 1u + g_rng.below(kMaxAdaptiveKV20);
             uint32_t       acc = 0;
             while (acc < ran && g_rng.below(100) < bias) ++acc;
             const bool     valid = mode == 1u || (mode == 2u && g_rng.below(2) == 0u);
-            const uint32_t mm    = g_rng.below(4) == 0u ? g_rng.below(kMarginCapMilli + 4000u) : 1500u + g_rng.below(3000u);
+            const uint32_t r4    = g_rng.below(4);
+            const uint32_t mm    = r4 == 0u   ? g_rng.below(kMarginCapMilli + 4000u)
+                                   : r4 == 1u ? 8000u + g_rng.below(8000u)
+                                              : 1500u + g_rng.below(3000u);
             const CT       pre   = a;
             a.observe(acc, ran, mm, valid);
             b.observe(acc, ran, mm, valid);
@@ -1960,6 +1965,14 @@ void prop_v19_conf_tracker() {
             if (a.margin_obs() == 0u && ka > 3u) t.fail("trial %u: K = %u > 3 without any valid margin", trial, ka);
             if (ka > kb && ka >= 4u && !(valid && acc == ran && ran == kb && mm >= CT::kStrongMilli)) {
                 t.fail("trial %u: promoted %u -> %u without a full-accept strongly confident step", trial, kb, ka);
+            }
+            if (ka > kb && ka >= CT::kDeepMinK &&
+                !(valid && acc == ran && ran == kb && mm >= CT::kDeepMilli && pre.deep_streak() + 1u >= CT::kDeepPromoteStreak)) {
+                t.fail("trial %u: v0.20 promoted %u -> %u without %u consecutive deep (>= %u milli) full accepts", trial, kb,
+                       ka, CT::kDeepPromoteStreak, CT::kDeepMilli);
+            }
+            if (kb >= CT::kDeepMinK && ka >= kb && (acc < ran || !valid || mm < CT::kDeepWeakMilli)) {
+                t.fail("trial %u: v0.20 K = %u not demoted after a rejection / missing / low margin", trial, kb);
             }
             if (ka < kb) {
                 last_demote = s;
@@ -2059,6 +2072,8 @@ void prop_v19_conf_tracker() {
         "a newly admitted request starts at K = 2 regardless of other promoted requests (k=%u)", newcomer.current_k());
 
     // Optimizer integration: conf_ceiling / select_k_conf honour STATOR_QWEN4_MTP_K pins / 0 and the v0.2 rollback.
+    // (v0.19 semantics: ceiling 5 == the v0.20 STATOR_NO_V20_MTP_K7 rollback; the v0.20 ceiling 7 is pinned in 15b.)
+    EnvGuard                k7_rb("STATOR_NO_V20_MTP_K7", "1");
     const Qwen4MtpOptimizer adapt7 = make_opt(7u, true, MtpEnvK::Kind::Unset, 0u);
     const Qwen4MtpOptimizer adapt4 = make_opt(4u, true, MtpEnvK::Kind::Invalid, 0u);
     const Qwen4MtpOptimizer pinned = make_opt(7u, true, MtpEnvK::Kind::Fixed, 6u);
@@ -2142,14 +2157,15 @@ bool build_draft_head(uint32_t V, uint32_t D, const std::vector<std::pair<uint32
     return true;
 }
 
-// One draft-head call; returns the token and (when want_margin) the margin.
-bool run_draft_head(const DraftHead& h, uint32_t shortlist_n, bool want_margin, bool fit, int32_t* tok, float* margin) {
+// One draft-head call; returns the token and (when want_margin) the margin. v0.20: `fused` = MTP_DRAFT_V2 single launch.
+bool run_draft_head(const DraftHead& h, uint32_t shortlist_n, bool want_margin, bool fit, int32_t* tok, float* margin,
+                    bool fused = false) {
     Buf ot = make_buf(16), om = make_buf(16);
     *ot.as<int32_t>() = -7;
     *om.as<float>()   = -12345.0f;
     const Status r    = frame([&](CudaStream& s) {
         return qw4_head_screen_draft_nvfp4(s, h.st, h.x.view(), ot.at(0, 4), shortlist_n,
-                                           want_margin ? om.at(0, 4) : BufferView{}, fit);
+                                           want_margin ? om.at(0, 4) : BufferView{}, fit, fused);
     });
     if (!r.ok()) {
         chk(false, "qw4_head_screen_draft_nvfp4 V=%u D=%u: %s", h.V, h.D, r.message.c_str());
@@ -2332,6 +2348,7 @@ void prop_v19_engine() {
         chk(all_eq("K=5 per-step drafts"), "K-cycle 5 + per-step draft graphs (margins per step): T=0 tokens == spec off");
     }
     EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", nullptr);
+    EnvGuard k7("STATOR_NO_V20_MTP_K7", "1"); // the v0.19 ceiling 5 (v0.20's ceiling 7 is covered by property 18)
     chk(all_eq("confidence controller"), "v0.19 per-request confidence controller (default, ceiling 5): T=0 == spec off");
     {
         EnvGuard ab("STATOR_NO_V08_MTP_AUTO_BATCH", "1");
@@ -2793,6 +2810,817 @@ void prop_p17_c1_gpu() {
     }
 }
 
+// =================================================================================================================
+// v0.20 (R78_V18_EXACT / MTP_CONF_K7 / MTP_DRAFT_V2)
+// =================================================================================================================
+namespace nv20 = ::stator::qwen4::nvfp4;
+
+// 15. (pure CPU) the three v0.20 rollback toggles are live, independent std::getenv reads; fused-head GraphKey bit;
+//     per-R V2 eligibility (each flag owns its rows); rows 7..8 SMEM budget; depth bound R = K + 1 <= 8.
+void prop_v20_env() {
+    section("15. v0.20 rollback toggles (MTP_K7 / MTP_DRAFT_V2 / R78_V18_EXACT) are live; fused-head key bit; V2 rows");
+    bool ok = true;
+    {
+        EnvGuard k("STATOR_NO_V20_MTP_K7", nullptr);
+        EnvGuard d("STATOR_NO_V20_MTP_DRAFT_V2", nullptr);
+        EnvGuard r(nv20::kR78V18ExactDisableEnv, nullptr);
+        ok = ok && mtp_k7_v20_enabled() && mtp_draft_v2_v20_enabled() && nv20::r78_v18_exact_enabled();
+        EnvGuard k1("STATOR_NO_V20_MTP_K7", "1");
+        ok = ok && !mtp_k7_v20_enabled() && mtp_draft_v2_v20_enabled() && nv20::r78_v18_exact_enabled();
+        EnvGuard d1("STATOR_NO_V20_MTP_DRAFT_V2", "yes");
+        ok = ok && !mtp_k7_v20_enabled() && !mtp_draft_v2_v20_enabled() && nv20::r78_v18_exact_enabled();
+        EnvGuard r1(nv20::kR78V18ExactDisableEnv, "1");
+        ok = ok && !mtp_k7_v20_enabled() && !mtp_draft_v2_v20_enabled() && !nv20::r78_v18_exact_enabled();
+        EnvGuard k0("STATOR_NO_V20_MTP_K7", "0");
+        EnvGuard d0("STATOR_NO_V20_MTP_DRAFT_V2", "0");
+        EnvGuard r0(nv20::kR78V18ExactDisableEnv, "0");
+        ok = ok && mtp_k7_v20_enabled() && mtp_draft_v2_v20_enabled() && nv20::r78_v18_exact_enabled();
+    }
+    chk(ok, "STATOR_NO_V20_{MTP_K7,MTP_DRAFT_V2,R78_V18_EXACT}: unset / 0 => on, 1 / yes => rollback, independent, per call");
+    const uint32_t fh     = kMtpDraftFlagFusedHead;
+    const uint32_t old[4] = {kMtpDraftFlagMargin, kMtpDraftFlagFitGrid, kMtpDraftFlagFoldTail, 0x0Fu};
+    bool           disj   = fh != 0u && (fh & (fh - 1u)) == 0u;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        disj = disj && (old[i] & fh) == 0u;
+    }
+    chk(disj, "v0.20 fused-head GraphKey bit 0x%02X: one bit, disjoint from the v0.9 bits 0..3 and the v0.19 margin / fit / "
+              "fold-tail bits", fh);
+    bool rows_ok = true;
+    for (uint32_t R = 0; R <= 9u; ++R) {
+        for (uint32_t m = 0; m < 4u; ++m) {
+            const bool r56  = (m & 1u) != 0u;
+            const bool r78  = (m & 2u) != 0u;
+            const bool want = R >= 1u && (R <= 4u || (R <= 6u && r56) || (R >= 7u && R <= 8u && r78));
+            rows_ok         = rows_ok && nv20::detail::nvfp4_v2_rows_ok(R, r56, r78) == want;
+        }
+        const uint32_t c64 = nv20::detail::nvfp4_v2_smem_cap(R, 65536u);
+        rows_ok = rows_ok && (R <= 6u ? c64 == 65536u : c64 + 2048u <= 49152u) &&
+                  nv20::detail::nvfp4_v2_smem_cap(R, 30000u) == 30000u;
+    }
+    chk(rows_ok && kMaxAdaptiveKV20 == 7u && kMaxAdaptiveKV20 + 1u <= stator::kMaxTokensPerStep &&
+            kMaxAdaptiveKV20 <= kMaxMtpK,
+        "V2 rows 1..4 always, 5..6 iff R56, 7..8 iff R78 (each flag owns its rows, never R = 0 / 9); rows 7..8 staging + "
+        "static SMEM <= 49152 B (rows 1..6 cap untouched); adaptive K <= %u => verify R <= %u",
+        kMaxAdaptiveKV20, stator::kMaxTokensPerStep);
+}
+
+// The v0.19 confidence controller (pre-v0.20 AdaptiveConfKTracker::observe, rule for rule) as the reference for the
+// STATOR_NO_V20_MTP_K7 / normal-entropy BITWISE checks. Ceiling clamped to kMaxAdaptiveK = 5 like v0.19's configure().
+struct V19ConfRef {
+    using CT = AdaptiveConfKTracker;
+    uint32_t ceiling = 0, k = 0, n = 0, m = 0, m_obs = 0, streak = 0, hold = 0;
+    int32_t  p       = CT::kInitQ16;
+
+    explicit V19ConfRef(uint32_t c) {
+        ceiling = c == 0u ? 0u : std::min(c, kMaxAdaptiveK);
+        k       = std::min(CT::kBaseK, ceiling);
+    }
+    void observe(uint32_t accepted, uint32_t drafted, uint32_t margin_milli, bool valid) {
+        if (ceiling == 0u || drafted == 0u) {
+            return;
+        }
+        const uint32_t acc = std::min(accepted, drafted);
+        for (uint32_t i = 0; i < acc; ++i) {
+            p += (CT::kOne - p) / (int32_t{1} << CT::kAlphaShift);
+        }
+        if (acc < drafted) {
+            p += (0 - p) / (int32_t{1} << CT::kAlphaShift);
+        }
+        n                 = n == 0xFFFFFFFFu ? n : n + 1u;
+        const uint32_t mm = std::min(margin_milli, kMarginCapMilli);
+        if (valid) {
+            const int32_t cur = static_cast<int32_t>(m);
+            m     = static_cast<uint32_t>(cur + (static_cast<int32_t>(mm) - cur) / (int32_t{1} << CT::kMarginShift));
+            m_obs = m_obs == 0xFFFFFFFFu ? m_obs : m_obs + 1u;
+        }
+        const bool strong_full = valid && acc == drafted && drafted == k && mm >= CT::kStrongMilli;
+        streak                 = strong_full ? (streak == 0xFFFFFFFFu ? streak : streak + 1u) : 0u;
+        if (hold > 0u) {
+            --hold;
+        }
+        uint32_t nk = k;
+        if (k >= 4u && (p <= CT::kDemoteQ16[k] || acc + 2u <= drafted || (m_obs > 0u && m < CT::kWeakMilli))) {
+            nk = k - 1u;
+        } else if (k == 3u && p <= CT::kDemoteQ16[3]) {
+            nk = 2u;
+        } else if (k == 2u && n >= CT::kMinObs && p <= CT::kLowDemoteQ16) {
+            nk = 1u;
+        } else if (k == 1u && ceiling >= 2u && p >= CT::kLowPromoteQ16) {
+            nk = 2u;
+        } else if (k == 2u && ceiling >= 3u && hold == 0u && p >= CT::kPromoteQ16[2] &&
+                   (n >= CT::kMinObs || streak >= CT::kPromoteStreak)) {
+            nk = 3u;
+        } else if (k >= 3u && k < ceiling && hold == 0u && streak >= CT::kPromoteStreak && p >= CT::kPromoteQ16[k] &&
+                   m >= CT::kStrongMilli) {
+            nk = k + 1u;
+        }
+        if (nk != k) {
+            if (nk < k) {
+                hold = CT::kHoldSteps;
+            }
+            k      = nk;
+            streak = 0;
+        }
+    }
+};
+
+bool v20_eq_ref(const AdaptiveConfKTracker& a, const V19ConfRef& r) {
+    return a.current_k() == r.k && a.p_ema_q16() == r.p && a.margin_ema_milli() == r.m && a.n_obs() == r.n &&
+           a.margin_obs() == r.m_obs && a.streak() == r.streak && a.hold() == r.hold;
+}
+
+// One random step (same generator shape as property 12b); `deep_ok` = false keeps every margin < kDeepMilli.
+void v20_rand_step(uint32_t cur_k, uint32_t s, uint32_t bias, uint32_t mode, bool deep_ok, uint32_t* acc, uint32_t* ran,
+                   uint32_t* mm, bool* valid) {
+    *ran = (s & 1u) == 0u ? std::max(1u, cur_k) : 1u + g_rng.below(kMaxAdaptiveKV20);
+    *acc = 0;
+    while (*acc < *ran && g_rng.below(100) < bias) {
+        ++*acc;
+    }
+    *valid = mode == 1u || (mode == 2u && g_rng.below(2) == 0u);
+    if (deep_ok) {
+        const uint32_t r4 = g_rng.below(4);
+        *mm = r4 == 0u ? g_rng.below(kMarginCapMilli + 4000u) : (r4 == 1u ? 8000u + g_rng.below(8000u) : 1500u + g_rng.below(3000u));
+    } else {
+        *mm = g_rng.below(AdaptiveConfKTracker::kDeepMilli); // < 8.0 logits: never a deep step
+    }
+}
+
+// 15b. (pure CPU) v0.20 MTP_CONF_K7 controller: ceiling 7; K = 6, 7 only after kDeepPromoteStreak consecutive deep
+//      (>= kDeepMilli) full accepts; instant demotion from K >= 6 on a rejection / missing / weak margin; normal-entropy
+//      histories and the STATOR_NO_V20_MTP_K7 rollback are BITWISE the v0.19 controller.
+void prop_v20_conf_tracker() {
+    section("15b. v0.20 MTP_CONF_K7: ceiling 7, deep-margin streak gates K = 6, 7, instant deep demotion, K7 rollback");
+    using CT = AdaptiveConfKTracker;
+    EnvGuard                k7("STATOR_NO_V20_MTP_K7", nullptr);
+    const Qwen4MtpOptimizer adapt7 = make_opt(7u, true, MtpEnvK::Kind::Unset, 0u);
+    const Qwen4MtpOptimizer adapt6 = make_opt(6u, true, MtpEnvK::Kind::Unset, 0u);
+    const Qwen4MtpOptimizer adapt4 = make_opt(4u, true, MtpEnvK::Kind::Invalid, 0u);
+    const Qwen4MtpOptimizer pinned = make_opt(7u, true, MtpEnvK::Kind::Fixed, 6u);
+    chk(adapt7.conf_ceiling() == 7u && adapt6.conf_ceiling() == 6u && adapt4.conf_ceiling() == 4u &&
+            pinned.conf_ceiling() == 0u && CT(adapt7.conf_ceiling()).ceiling() == 7u && CT(8u).ceiling() == 7u &&
+            CT(7u).current_k() == CT::kBaseK,
+        "default ceiling = min(7, engine depth) (%u / %u / %u), MTP_K pin -> 0; tracker clamps to 7 and starts at K = 2",
+        adapt7.conf_ceiling(), adapt6.conf_ceiling(), adapt4.conf_ceiling());
+
+    // (a) Normal entropy (no step margin >= 8.0 logits), ceiling 1..8: K <= 5 and the whole state is the v0.19 one.
+    {
+        Tally t;
+        for (uint32_t trial = 0; trial < 300; ++trial) {
+            const uint32_t ceil_in = 1u + g_rng.below(8);
+            const uint32_t bias    = 50u + g_rng.below(51);
+            const uint32_t mode    = g_rng.below(3);
+            CT             a(ceil_in);
+            V19ConfRef     ref(ceil_in);
+            for (uint32_t s = 0; s < 160; ++s) {
+                uint32_t acc = 0, ran = 0, mm = 0;
+                bool     valid = false;
+                v20_rand_step(a.current_k(), s, bias, mode, false, &acc, &ran, &mm, &valid);
+                a.observe(acc, ran, mm, valid);
+                ref.observe(acc, ran, mm, valid);
+                if (a.current_k() > kMaxAdaptiveK || a.deep_streak() != 0u || !v20_eq_ref(a, ref)) {
+                    t.fail("trial %u step %u (ceiling %u): K %u deep %u vs v0.19 K %u (state %s)", trial, s, ceil_in,
+                           a.current_k(), a.deep_streak(), ref.k, v20_eq_ref(a, ref) ? "equal" : "DIFFERS");
+                    break;
+                }
+            }
+        }
+        chk(t.bad == 0, "300 random histories (ceiling 1..8) with every margin < 8.0 logits: K <= 5, deep streak 0, and "
+                        "K / p / m / n / m_obs / streak / hold BITWISE == the v0.19 controller (%zu failures)", t.bad);
+    }
+    CT       norm(adapt7.conf_ceiling());
+    uint32_t norm_max = 0;
+    for (uint32_t s = 0; s < 300; ++s) {
+        norm.observe(norm.current_k(), norm.current_k(), CT::kStrongMilli + g_rng.below(CT::kDeepMilli - CT::kStrongMilli),
+                     true);
+        norm_max = std::max(norm_max, norm.current_k());
+    }
+    chk(norm_max == kMaxAdaptiveK && norm.current_k() == kMaxAdaptiveK,
+        "300 full-accept steps at strong-but-not-deep margins [2.0, 8.0) logits: K reaches 5 and never exceeds 5 (max %u)",
+        norm_max);
+    // Deep margins with one rejection per step, and deep streaks interrupted every third step: never above 5.
+    CT       rej(7u), intr(7u);
+    uint32_t rej_max = 0, intr_max = 0;
+    for (uint32_t s = 0; s < 300; ++s) {
+        const uint32_t kr = rej.current_k();
+        rej.observe(kr - 1u, kr, 12000u, true);
+        rej_max        = std::max(rej_max, rej.current_k());
+        const uint32_t ki = intr.current_k();
+        intr.observe(ki, ki, (s % 3u) == 2u ? 3000u : 12000u, true);
+        intr_max = std::max(intr_max, intr.current_k());
+    }
+    chk(rej_max <= kMaxAdaptiveK && intr_max == kMaxAdaptiveK,
+        "12.0-logit margins with one rejected draft per step: K <= 5 (max %u); deep streaks of 2 broken by a 3.0-logit "
+        "step: K stops at 5 (max %u)", rej_max, intr_max);
+
+    // (b) Sustained deep confidence: 2 -> ... -> 5 -> 6 -> 7, one level per step, >= kDeepPromoteStreak steps at 5 and 6.
+    CT       deep(adapt7.conf_ceiling());
+    uint32_t steps = 0, at5 = 0, at6 = 0;
+    bool     path = true;
+    for (; steps < 128u && deep.current_k() < kMaxAdaptiveKV20; ++steps) {
+        const uint32_t kb = deep.current_k();
+        if (kb == 5u) {
+            ++at5;
+        }
+        if (kb == 6u) {
+            ++at6;
+        }
+        const CT pre = deep;
+        deep.observe(kb, kb, 12000u, true);
+        const uint32_t ka = deep.current_k();
+        path              = path && (ka == kb || ka == kb + 1u);
+        if (ka > kb && ka >= CT::kDeepMinK && pre.deep_streak() + 1u < CT::kDeepPromoteStreak) {
+            path = false;
+        }
+    }
+    chk(deep.current_k() == 7u && path && at5 >= CT::kDeepPromoteStreak && at6 >= CT::kDeepPromoteStreak && steps <= 40u,
+        "full accept + 12.0-logit margins: K climbs to 7 one level at a time in %u steps (<= 40), %u steps at K = 5 and %u "
+        "at K = 6 (>= %u consecutive deep steps each)", steps, at5, at6, CT::kDeepPromoteStreak);
+    CT top = deep;
+    for (uint32_t s = 0; s < 64; ++s) {
+        top.observe(7u, 7u, kMarginCapMilli, true);
+    }
+    CT stay = deep;
+    stay.observe(7u, 7u, CT::kDeepWeakMilli, true);
+    chk(top.current_k() == 7u && stay.current_k() == 7u,
+        "K = 7 is the ceiling (64 perfect steps stay at 7); a full accept at exactly kDeepWeakMilli keeps K = 7");
+
+    // (c) Instant demotion from K >= 6 (one level, arms the hold, clears the deep streak).
+    CT d_rej = deep, d_low = deep, d_inv = deep;
+    d_rej.observe(6u, 7u, 12000u, true);
+    d_low.observe(7u, 7u, CT::kDeepWeakMilli - 1u, true);
+    d_inv.observe(7u, 7u, 12000u, false);
+    bool dem = true;
+    for (const CT* c : {&d_rej, &d_low, &d_inv}) {
+        dem = dem && c->current_k() == 6u && c->hold() == CT::kHoldSteps && c->deep_streak() == 0u && c->streak() == 0u;
+    }
+    CT d6_rej = d_rej, d6_low = d_rej, d6_inv = d_rej;
+    d6_rej.observe(5u, 6u, 12000u, true);
+    d6_low.observe(6u, 6u, CT::kDeepWeakMilli - 1u, true);
+    d6_inv.observe(6u, 6u, 12000u, false);
+    dem = dem && d6_rej.current_k() == 5u && d6_low.current_k() == 5u && d6_inv.current_k() == 5u;
+    chk(dem, "K = 7 -> 6 and K = 6 -> 5 at once on one rejected draft / a < 4.0-logit margin / no valid margin (hold %u, "
+             "deep streak cleared)", CT::kHoldSteps);
+    // Hysteresis: after 7 -> 6, perfect deep steps cannot re-promote before the hold expires.
+    CT       hy = d_rej;
+    uint32_t hy_steps = 0;
+    while (hy.current_k() == 6u && hy_steps < 64u) {
+        hy.observe(6u, 6u, 12000u, true);
+        ++hy_steps;
+    }
+    chk(hy.current_k() == 7u && hy_steps >= CT::kHoldSteps,
+        "after 7 -> 6, re-promotion to 7 only after %u >= %u perfect deep steps", hy_steps, CT::kHoldSteps);
+
+    // (d) Rollback STATOR_NO_V20_MTP_K7=1 (live): ceiling back to 5, a running K = 7 request is capped at once, and every
+    //     history (deep margins included) is BITWISE the v0.19 controller.
+    {
+        EnvGuard                rb("STATOR_NO_V20_MTP_K7", "1");
+        const Qwen4MtpOptimizer r7   = make_opt(7u, true, MtpEnvK::Kind::Unset, 0u);
+        bool                    live = adapt7.conf_ceiling() == 5u && r7.conf_ceiling() == 5u &&
+                    adapt6.conf_ceiling() == 5u && adapt4.conf_ceiling() == 4u;
+        for (uint32_t cap = 0; cap <= kMaxMtpK; ++cap) {
+            live = live && adapt7.select_k_conf(cap, deep) == std::min(5u, cap);
+        }
+        CT       capped(r7.conf_ceiling());
+        uint32_t cap_max = 0;
+        for (uint32_t s = 0; s < 200; ++s) {
+            capped.observe(capped.current_k(), capped.current_k(), 12000u, true);
+            cap_max = std::max(cap_max, capped.current_k());
+        }
+        chk(live && capped.ceiling() == 5u && cap_max == 5u,
+            "STATOR_NO_V20_MTP_K7=1: conf_ceiling() 5 / 5 / 4 (live), a request already at K = 7 gets select_k_conf <= "
+            "min(5, cap) for every cap, sustained 12.0-logit perfect steps stop at K = 5 (max %u)", cap_max);
+        Tally t;
+        for (uint32_t trial = 0; trial < 300; ++trial) {
+            const uint32_t ceil_in = std::min(1u + g_rng.below(8), r7.conf_ceiling());
+            const uint32_t bias    = 50u + g_rng.below(51);
+            const uint32_t mode    = g_rng.below(3);
+            CT             a(ceil_in);
+            V19ConfRef     ref(ceil_in);
+            for (uint32_t s = 0; s < 160; ++s) {
+                uint32_t acc = 0, ran = 0, mm = 0;
+                bool     valid = false;
+                v20_rand_step(a.current_k(), s, bias, mode, true, &acc, &ran, &mm, &valid);
+                a.observe(acc, ran, mm, valid);
+                ref.observe(acc, ran, mm, valid);
+                if (!v20_eq_ref(a, ref)) {
+                    t.fail("rollback trial %u step %u (ceiling %u): K %u vs v0.19 K %u", trial, s, ceil_in, a.current_k(),
+                           ref.k);
+                    break;
+                }
+            }
+        }
+        chk(t.bad == 0, "rollback ceilings (<= 5) x 300 random histories incl. deep margins: BITWISE == the v0.19 "
+                        "controller step for step (%zu failures)", t.bad);
+    }
+    bool back = adapt7.conf_ceiling() == 7u;
+    for (uint32_t cap = 0; cap <= kMaxMtpK; ++cap) {
+        back = back && adapt7.select_k_conf(cap, deep) == std::min(7u, cap);
+    }
+    chk(back, "flag cleared again: conf_ceiling() == 7 and the K = 7 request gets select_k_conf == min(7, cap)");
+}
+
+// ---- 17. (GPU) G0 R = 7, 8 on the v0.20 V2 / zero-predicate exact kernels ----------------------------------------
+// Live per-launch rollback toggle (the launchers re-read it on every call: no EnvGuard settle delay needed).
+void v20_flag(const char* name, bool on) {
+    if (on) {
+        ::setenv(name, "1", 1);
+    } else {
+        ::unsetenv(name);
+    }
+}
+
+// BF16 activation: mostly U(-2, 2), 1 / 16 edge values (+-0, subnormals, min normal, +-65536, +-1).
+uint16_t v20_bf16() {
+    static const uint16_t kEdge[10] = {0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x0080u,
+                                       0x8080u, 0x4780u, 0xC780u, 0x3F80u, 0xBF80u};
+    return g_rng.below(16) == 0u ? kEdge[g_rng.below(10)] : f2bf(uni(-2.0f, 2.0f));
+}
+
+// E4M3 block scale: 2^-3 .. ~2^3 (1 / 8 negative), 1 / 32 edges (+-0, subnormals, 448, -448); never NaN 0x7F / 0xFF.
+uint8_t v20_e4m3() {
+    static const uint8_t kEdge[7] = {0x00u, 0x80u, 0x01u, 0x07u, 0x08u, 0x7Eu, 0xFEu};
+    if (g_rng.below(32) == 0u) {
+        return kEdge[g_rng.below(7)];
+    }
+    const uint8_t b = static_cast<uint8_t>(0x20u + g_rng.below(0x30u));
+    return g_rng.below(8) == 0u ? static_cast<uint8_t>(b | 0x80u) : b;
+}
+
+std::vector<uint8_t> v20_bytes(uint64_t n, bool scales) {
+    std::vector<uint8_t> v(size_t(n));
+    for (uint8_t& b : v) {
+        b = scales ? v20_e4m3() : static_cast<uint8_t>(g_rng.u32()); // any E2M1 nibble (incl. code 8 = -0)
+    }
+    return v;
+}
+
+std::vector<uint16_t> v20_acts(uint64_t n) {
+    std::vector<uint16_t> v(size_t(n));
+    for (uint16_t& e : v) {
+        e = v20_bf16();
+    }
+    return v;
+}
+
+struct V20Gemv {
+    uint32_t n, k, xs, ys;
+    bool     f32, st_ptr;
+};
+
+// Dense G0: rows r of an R = 7 / 8 nvfp4_gemv_exact call == the R = 1 call on x row r, BITWISE, with
+// STATOR_NO_V20_R78_V18_EXACT unset (V2 / <R, true>) and = 1 (<8, false>), and the two R-row outputs identical.
+// Returns whether the shape is V2-eligible (L <= 32; s_block 4-byte aligned by construction).
+bool v20_gemv_case(const V20Gemv& c, Tally& t) {
+    const uint32_t L    = nv20::detail::nvfp4_v16_lanes(c.n, c.k);
+    const bool     elig = nv20::detail::nvfp4_v18_lanes_ok(L);
+    const Buf      w    = buf_from(v20_bytes(uint64_t(c.n) * (c.k / 2u), false));
+    const Buf      sb   = buf_from(v20_bytes(uint64_t(c.n) * (c.k / 16u), true));
+    const Buf      x    = buf_from(v20_acts(uint64_t(QW4_MAX_ROWS) * c.xs));
+    const float    ts   = uni(0.03f, 2.0f);
+    const Buf      stn  = buf_from(std::vector<float>{ts});
+    const uint64_t esz  = c.f32 ? 4u : 2u;
+    const uint64_t rowb = uint64_t(c.n) * esz;
+    auto run = [&](uint32_t r0, uint32_t R, const Buf& y) {
+        nv20::Nvfp4GemvArgs a;
+        a.x            = x.at(uint64_t(r0) * c.xs * 2u, (uint64_t(R - 1u) * c.xs + c.k) * 2u);
+        a.w            = w.at(0, uint64_t(c.n) * (c.k / 2u));
+        a.s_block      = sb.at(0, uint64_t(c.n) * (c.k / 16u));
+        a.s_tensor     = c.st_ptr ? stn.at(0, 4u) : BufferView{};
+        a.tensor_scale = ts;
+        a.y            = y.at(0, (uint64_t(R - 1u) * c.ys + c.n) * esz);
+        a.rows         = R;
+        a.n            = c.n;
+        a.k            = c.k;
+        a.x_stride     = c.xs;
+        a.y_stride     = c.ys;
+        a.out_f32      = c.f32;
+        return frame([&](CudaStream& s) { return nv20::nvfp4_gemv_exact(s, a); });
+    };
+    v20_flag(nv20::kR78V18ExactDisableEnv, false);
+    std::vector<std::vector<uint8_t>> y1;
+    for (uint32_t r = 0; r < QW4_MAX_ROWS; ++r) {
+        const Buf    y  = make_buf(rowb);
+        const Status st = run(r, 1u, y);
+        if (!st.ok()) {
+            t.fail("n=%u k=%u: R = 1 row %u: %s", c.n, c.k, r, st.message.c_str());
+            return elig;
+        }
+        y1.emplace_back(y.h(), y.h() + rowb);
+    }
+    for (uint32_t R : {7u, 8u}) {
+        const uint64_t       bytes = (uint64_t(R - 1u) * c.ys + c.n) * esz;
+        std::vector<uint8_t> on_img;
+        for (uint32_t off = 0; off < 2u; ++off) {
+            const Buf y = make_buf(bytes);
+            v20_flag(nv20::kR78V18ExactDisableEnv, off == 1u);
+            const Status st = run(0u, R, y);
+            v20_flag(nv20::kR78V18ExactDisableEnv, false);
+            if (!st.ok()) {
+                t.fail("n=%u k=%u R=%u (R78 %s): %s", c.n, c.k, R, off ? "off" : "on", st.message.c_str());
+                continue;
+            }
+            for (uint32_t r = 0; r < R; ++r) {
+                if (std::memcmp(y.h() + uint64_t(r) * c.ys * esz, y1[r].data(), size_t(rowb)) != 0) {
+                    t.fail("n=%u k=%u L=%u xs=%u ys=%u %s R=%u (R78 %s): row %u != R = 1 (G0)", c.n, c.k, L, c.xs, c.ys,
+                           c.f32 ? "F32" : "BF16", R, off ? "off" : "on", r);
+                    break;
+                }
+            }
+            if (off == 0u) {
+                on_img = image(y);
+            } else if (on_img.size() != size_t(y.bytes()) || std::memcmp(on_img.data(), y.h(), on_img.size()) != 0) {
+                t.fail("n=%u k=%u R=%u: R78 on != STATOR_NO_V20_R78_V18_EXACT=1 (whole y)", c.n, c.k, R);
+            }
+        }
+    }
+    ++t.seen;
+    return elig;
+}
+
+// Routed-expert G0: gate_up h[r] and down y[r] of R = 7 / 8 calls == the R = 1 calls on row r (own ids / weights /
+// union), BITWISE, R78 on and off, on == off. `hot` routes every row into topk + 1 experts (heavy cross-row sharing).
+bool v20_moe_case(uint32_t E, uint32_t topk, uint32_t D, uint32_t I, uint32_t xs, bool hot, Tally& t) {
+    const uint32_t Lg   = nv20::detail::nvfp4_v16_moe_gate_up_lanes(I, D, true);
+    const uint32_t Ld   = nv20::detail::nvfp4_v16_moe_down_lanes(D, I, true);
+    const bool     elig = nv20::detail::nvfp4_v18_lanes_ok(Lg) || nv20::detail::nvfp4_v18_lanes_ok(Ld);
+    const uint64_t gq = uint64_t(E) * I * (D / 2u), gs = uint64_t(E) * I * (D / 16u);
+    const uint64_t dq = uint64_t(E) * D * (I / 2u), ds = uint64_t(E) * D * (I / 16u);
+    const Buf      wg = buf_from(v20_bytes(gq, false)), sg = buf_from(v20_bytes(gs, true));
+    const Buf      wu = buf_from(v20_bytes(gq, false)), su = buf_from(v20_bytes(gs, true));
+    const Buf      wd = buf_from(v20_bytes(dq, false)), sd = buf_from(v20_bytes(ds, true));
+    const Buf      tg = buf_from(rf32(E, 0.03f, 2.0f)), tu = buf_from(rf32(E, 0.03f, 2.0f));
+    const Buf      td = buf_from(rf32(E, 0.03f, 2.0f));
+    nv20::Nvfp4ExpertWeights ew;
+    ew.w_gate        = wg.at(0, gq);
+    ew.s_gate_block  = sg.at(0, gs);
+    ew.s_gate_tensor = tg.at(0, uint64_t(E) * 4u);
+    ew.w_up          = wu.at(0, gq);
+    ew.s_up_block    = su.at(0, gs);
+    ew.s_up_tensor   = tu.at(0, uint64_t(E) * 4u);
+    ew.w_down        = wd.at(0, dq);
+    ew.s_down_block  = sd.at(0, ds);
+    ew.s_down_tensor = td.at(0, uint64_t(E) * 4u);
+    ew.n_experts     = E;
+    ew.d_model       = D;
+    ew.d_ff          = I;
+    // Router output: topk distinct experts per row (from topk + 1 experts when hot), BF16 weights in (0, 1).
+    std::vector<int32_t>  ids(size_t(QW4_MAX_ROWS) * topk);
+    std::vector<uint16_t> wts(size_t(QW4_MAX_ROWS) * topk);
+    for (uint32_t r = 0; r < QW4_MAX_ROWS; ++r) {
+        const uint32_t pool = hot ? std::min(E, topk + 1u) : E;
+        for (uint32_t s = 0; s < topk; ++s) {
+            const auto b = ids.begin() + std::ptrdiff_t(size_t(r) * topk);
+            int32_t    e = 0;
+            do {
+                e = static_cast<int32_t>(g_rng.below(pool));
+            } while (std::find(b, b + std::ptrdiff_t(s), e) != b + std::ptrdiff_t(s));
+            ids[size_t(r) * topk + s] = e;
+            wts[size_t(r) * topk + s] = f2bf(uni(0.01f, 1.0f));
+        }
+    }
+    const Buf      x    = buf_from(v20_acts(uint64_t(QW4_MAX_ROWS) * xs));
+    const Buf      hsrc = buf_from(v20_acts(uint64_t(QW4_MAX_ROWS) * topk * I));
+    const uint64_t hrow = uint64_t(topk) * I * 2u, yrow = uint64_t(topk) * D * 2u;
+    // Rows [r0, r0 + R): fresh ids / weights / union buffers (host union, first-appearance order, -1 padded).
+    auto call = [&](bool gate_up, uint32_t r0, uint32_t R, const Buf& out) {
+        const size_t         b0 = size_t(r0) * topk, b1 = size_t(r0 + R) * topk;
+        std::vector<int32_t> uni_ids;
+        for (size_t i = b0; i < b1; ++i) {
+            if (std::find(uni_ids.begin(), uni_ids.end(), ids[i]) == uni_ids.end()) {
+                uni_ids.push_back(ids[i]);
+            }
+        }
+        const std::vector<uint32_t> cnt = {static_cast<uint32_t>(uni_ids.size())};
+        uni_ids.resize(b1 - b0, -1);
+        const Buf idb = buf_from(std::vector<int32_t>(ids.begin() + std::ptrdiff_t(b0), ids.begin() + std::ptrdiff_t(b1)));
+        const Buf wb  = buf_from(std::vector<uint16_t>(wts.begin() + std::ptrdiff_t(b0), wts.begin() + std::ptrdiff_t(b1)));
+        const Buf ub  = buf_from(uni_ids), cb = buf_from(cnt);
+        const uint64_t P = uint64_t(R) * topk;
+        return frame([&](CudaStream& s) {
+            if (gate_up) {
+                nv20::Nvfp4MoeGateUpArgs a;
+                a.x           = x.at(uint64_t(r0) * xs * 2u, (uint64_t(R - 1u) * xs + D) * 2u);
+                a.ids         = idb.at(0, P * 4u);
+                a.union_ids   = ub.at(0, P * 4u);
+                a.union_count = cb.at(0, 4u);
+                a.h           = out.at(0, P * I * 2u);
+                a.ew          = ew;
+                a.rows        = R;
+                a.top_k       = topk;
+                a.x_stride    = xs;
+                return nv20::nvfp4_moe_gate_up_exact(s, a);
+            }
+            nv20::Nvfp4MoeDownArgs a;
+            a.h           = hsrc.at(uint64_t(r0) * hrow, P * I * 2u);
+            a.ids         = idb.at(0, P * 4u);
+            a.weights     = wb.at(0, P * 2u);
+            a.union_ids   = ub.at(0, P * 4u);
+            a.union_count = cb.at(0, 4u);
+            a.y           = out.at(0, P * D * 2u);
+            a.ew          = ew;
+            a.rows        = R;
+            a.top_k       = topk;
+            return nv20::nvfp4_moe_down_exact(s, a);
+        });
+    };
+    v20_flag(nv20::kR78V18ExactDisableEnv, false);
+    for (uint32_t op = 0; op < 2u; ++op) {
+        const bool     gu  = op == 0u;
+        const uint64_t row = gu ? hrow : yrow;
+        const char*    nm  = gu ? "gate_up" : "down";
+        std::vector<std::vector<uint8_t>> ref;
+        for (uint32_t r = 0; r < QW4_MAX_ROWS; ++r) {
+            const Buf    o  = make_buf(row);
+            const Status st = call(gu, r, 1u, o);
+            if (!st.ok()) {
+                t.fail("E=%u k=%u D=%u I=%u %s R = 1 row %u: %s", E, topk, D, I, nm, r, st.message.c_str());
+                return elig;
+            }
+            ref.emplace_back(o.h(), o.h() + row);
+        }
+        for (uint32_t R : {7u, 8u}) {
+            std::vector<uint8_t> on_img;
+            for (uint32_t off = 0; off < 2u; ++off) {
+                const Buf o = make_buf(uint64_t(R) * row);
+                v20_flag(nv20::kR78V18ExactDisableEnv, off == 1u);
+                const Status st = call(gu, 0u, R, o);
+                v20_flag(nv20::kR78V18ExactDisableEnv, false);
+                if (!st.ok()) {
+                    t.fail("E=%u k=%u D=%u I=%u %s R=%u (R78 %s): %s", E, topk, D, I, nm, R, off ? "off" : "on",
+                           st.message.c_str());
+                    continue;
+                }
+                for (uint32_t r = 0; r < R; ++r) {
+                    if (std::memcmp(o.h() + uint64_t(r) * row, ref[r].data(), size_t(row)) != 0) {
+                        t.fail("E=%u k=%u D=%u I=%u xs=%u%s %s (L %u / %u) R=%u (R78 %s): row %u != R = 1 (G0)", E, topk, D,
+                               I, xs, hot ? " hot" : "", nm, Lg, Ld, R, off ? "off" : "on", r);
+                        break;
+                    }
+                }
+                if (off == 0u) {
+                    on_img = image(o);
+                } else if (on_img.size() != size_t(o.bytes()) || std::memcmp(on_img.data(), o.h(), on_img.size()) != 0) {
+                    t.fail("E=%u k=%u D=%u I=%u %s R=%u: R78 on != STATOR_NO_V20_R78_V18_EXACT=1", E, topk, D, I, nm, R);
+                }
+            }
+        }
+    }
+    ++t.seen;
+    return elig;
+}
+
+void prop_v20_r78_g0() {
+    section("17. v0.20 R78_V18_EXACT: G0 R = 7, 8 == R = 1 BITWISE (dense GEMV + routed gate_up / down), flag on == off");
+    {
+        uint32_t     ml = 99u, mr = 999u, nk = 0u;
+        const Status ls = nv20::detail::nvfp4_exact_v20_local_bytes_for_test(&ml, &mr, &nk);
+        chk(ls.ok() && ml == 0u && mr <= 128u && nk == 8u,
+            "qw4_nvfp4_{gemv,moe_gate_up,moe_down}_v18<7|8> + {gemv,swiglu}_v16<7, true>: LOCAL %u B (== 0), V2 REG %u "
+            "(<= 128), %u kernels (== 8) %s", ml, mr, nk, ls.message.c_str());
+    }
+    // Dense: Qwen4 shapes, L = 2..256, odd n / tails, strided x / y, F32 out, s_tensor ptr vs scalar, and k = 3072 / 4096
+    // / 16384 (rows 7..8 staging above kNvfp4V20DynSmemMax => global activations vs the R = 1 F32 / BF16 staging).
+    static const V20Gemv kFixed[] = {
+        {4096u, 2048u, 2048u, 4096u, false, true}, {2048u, 512u, 514u, 2051u, false, false},
+        {8192u, 256u, 264u, 8192u, false, true},   {640u, 2048u, 2050u, 643u, true, false},
+        {17u, 64u, 66u, 17u, false, true},         {255u, 128u, 128u, 258u, false, false},
+        {33u, 1024u, 1030u, 33u, true, true},      {1u, 512u, 514u, 1u, false, false},
+        {512u, 2048u, 2048u, 512u, false, true},   {4096u, 4096u, 4096u, 4099u, false, false},
+        {2048u, 3072u, 3080u, 2050u, true, true},  {520u, 16384u, 16386u, 520u, false, true},
+        {77u, 1600u, 1602u, 77u, true, false},     {600u, 4096u, 4104u, 600u, false, true},
+    };
+    Tally    td;
+    uint32_t n_elig = 0, n_cases = 0;
+    for (const V20Gemv& c : kFixed) {
+        n_elig += v20_gemv_case(c, td) ? 1u : 0u;
+        ++n_cases;
+    }
+    for (uint32_t trial = 0; trial < 24u; ++trial) {
+        V20Gemv c{};
+        c.n      = 1u + g_rng.below(700);
+        c.k      = 64u * (1u + g_rng.below(64));
+        c.xs     = c.k + 2u * g_rng.below(5);
+        c.ys     = c.n + g_rng.below(4);
+        c.f32    = g_rng.below(2) == 0u;
+        c.st_ptr = g_rng.below(2) == 0u;
+        n_elig += v20_gemv_case(c, td) ? 1u : 0u;
+        ++n_cases;
+    }
+    chk(td.bad == 0 && td.seen == size_t(n_cases) && n_elig >= 8u,
+        "dense nvfp4_gemv_exact: %u shapes (%u V2-eligible, >= 8), R = 7, 8 rows == R = 1 BITWISE with R78 on and "
+        "STATOR_NO_V20_R78_V18_EXACT=1, on == off (%zu failures)", n_cases, n_elig, td.bad);
+    // Routed experts: Qwen4 (E 16 / k 8 / D 2048 / I 512), small / partial-block / L = 2 shapes, I = 1024, hot routing
+    // (all rows share topk + 1 experts), strided x, and L = 32 gate_up at D = 3072 / 4096 + L = 32 down at I = 4096
+    // (rows 7..8 staging at / above kNvfp4V20DynSmemMax => BF16 staging / global activations vs R = 1 F32 staging).
+    struct MoeShape {
+        uint32_t E, topk, D, I, xpad;
+        bool     hot;
+    };
+    static const MoeShape kMoe[] = {
+        {16u, 8u, 2048u, 512u, 0u, false}, {16u, 8u, 2048u, 512u, 2u, true}, {8u, 4u, 256u, 256u, 0u, false},
+        {4u, 4u, 128u, 192u, 4u, true},    {6u, 3u, 64u, 320u, 0u, false},   {8u, 4u, 2048u, 1024u, 8u, false},
+        {8u, 2u, 3072u, 576u, 2u, false},  {8u, 4u, 4096u, 640u, 0u, true},  {4u, 2u, 1024u, 4096u, 2u, false},
+    };
+    Tally    tm;
+    uint32_t m_elig = 0, m_cases = 0;
+    for (const MoeShape& s : kMoe) {
+        m_elig += v20_moe_case(s.E, s.topk, s.D, s.I, s.D + s.xpad, s.hot, tm) ? 1u : 0u;
+        ++m_cases;
+    }
+    chk(tm.bad == 0 && tm.seen == size_t(m_cases) && m_elig >= 4u,
+        "routed experts: %u shapes (%u V2-eligible, >= 4), gate_up h + down y rows of R = 7, 8 == R = 1 BITWISE with R78 "
+        "on and off, on == off (%zu failures)", m_cases, m_elig, tm.bad);
+    v20_flag(nv20::kR78V18ExactDisableEnv, false);
+}
+
+// ---- 16. (GPU) MTP_DRAFT_V2 fused single-launch draft head == pass + final ----------------------------------------
+bool v20_done_slot_zero(const DraftHead& h) {
+    uint32_t                  done = 0xFFFFFFFFu;
+    const unsigned long long* p    = h.st.draft_partial.view().dev_ptr<const unsigned long long>();
+    const cudaError_t         e    = cudaMemcpy(&done, p + kDraftNvfp4DoneSlot, sizeof(done), cudaMemcpyDeviceToHost);
+    return e == cudaSuccess && done == 0u;
+}
+
+void prop_v20_draft_v2_gpu() {
+    section("16. v0.20 MTP_DRAFT_V2: fused single-launch NVFP4 draft head token / top-2 margin BITWISE == pass + final");
+    Tally                 t;
+    static const uint32_t kD[] = {64u, 128u, 256u, 2048u};
+    static const uint32_t kV[] = {1u, 5u, 9u, 300u, 4100u, 40000u};
+    for (uint32_t trial = 0; trial < 36u; ++trial) {
+        const uint32_t V = kV[(trial / 4u) % 6u];
+        const uint32_t D = V >= 40000u ? 128u : kD[trial % 4u];
+        // 0..3 planted peaks (exact ties on some trials); peak-free heads exercise near-tie random top-1 / top-2.
+        std::vector<std::pair<uint32_t, float>> peaks;
+        const uint32_t                          np = g_rng.below(4);
+        for (uint32_t i = 0; i < np; ++i) {
+            const float a = (i == 1u && (trial & 1u) != 0u && !peaks.empty()) ? peaks[0].second
+                                                                               : 2.0f + 0.5f * float(g_rng.below(6));
+            peaks.emplace_back(g_rng.below(V), a);
+        }
+        DraftHead h;
+        if (!build_draft_head(V, D, peaks, &h)) {
+            return;
+        }
+        const uint32_t sl = (V >= 4100u && (trial & 2u) != 0u) ? V / 4u : 0u;
+        for (uint32_t m = 0; m < 4u; ++m) {
+            const bool want_margin = (m & 1u) != 0u, fit = (m & 2u) != 0u;
+            int32_t    t0 = -1, t1 = -2;
+            float      m0 = 0.0f, m1 = 1.0f;
+            const bool ok = run_draft_head(h, sl, want_margin, fit, &t0, &m0, false) &&
+                            run_draft_head(h, sl, want_margin, fit, &t1, &m1, true);
+            if (!ok || t0 != t1 || (want_margin && fbits(m0) != fbits(m1))) {
+                t.fail("V=%u D=%u shortlist=%u margin=%d fit=%d: fused token %d margin %.9g vs pass+final %d %.9g", V, D, sl,
+                       int(want_margin), int(fit), t1, double(m1), t0, double(m0));
+            }
+        }
+        // Back-to-back fused launches (the self-resetting done ticket): same token / margin every time, ticket 0 after.
+        int32_t tr[3] = {-1, -1, -1};
+        float   mr[3] = {0.0f, 0.0f, 0.0f};
+        bool    rep   = true;
+        for (uint32_t i = 0; i < 3u; ++i) {
+            rep = rep && run_draft_head(h, sl, true, (i & 1u) != 0u, &tr[i], &mr[i], true);
+        }
+        if (!rep || tr[0] != tr[1] || tr[1] != tr[2] || tr[0] < 0 || fbits(mr[0]) != fbits(mr[1]) ||
+            fbits(mr[1]) != fbits(mr[2]) || !v20_done_slot_zero(h)) {
+            t.fail("V=%u D=%u: repeated fused launches %d / %d / %d (done ticket not reset?)", V, D, tr[0], tr[1], tr[2]);
+        }
+        ++t.seen;
+    }
+    chk(t.bad == 0, "36 heads (V 1..40000, D 64..2048, 0..3 planted peaks incl. exact ties, shortlist on / off) x "
+                    "{top-1, top-2} x {legacy, fit grid}: fused == pass + final BITWISE; 3 back-to-back fused launches "
+                    "agree and leave the done ticket at 0 (%zu failures)", t.bad);
+    {
+        DraftHead h;
+        if (!build_draft_head(40000u, 128u, {{5u, 3.0f}}, &h)) {
+            return;
+        }
+        uint32_t   gl = 0, glf = 0, gf1 = 0, gf2 = 0;
+        CudaStream& s = *g_gpu->stream;
+        const bool ok = qw4_head_screen_draft_grid_for_test(h.st, s, 0u, true, false, &gl, false).ok() &&
+                        qw4_head_screen_draft_grid_for_test(h.st, s, 0u, true, false, &glf, true).ok() &&
+                        qw4_head_screen_draft_grid_for_test(h.st, s, 0u, false, true, &gf1, true).ok() &&
+                        qw4_head_screen_draft_grid_for_test(h.st, s, 0u, true, true, &gf2, true).ok();
+        chk(ok && gl == kDraftNvfp4MaxBlocks && glf == gl && gf1 >= 1u && gf1 <= gl && gf2 >= 1u && gf2 <= gl &&
+                h.st.draft_partial.size >= kDraftNvfp4PartialBytes,
+            "fused grid: legacy %u (== unfused %u == %u), fit top-1 %u / top-2 %u in [1, legacy]; draft_partial holds the "
+            "done-ticket slot (%u keys + 1)", glf, gl, kDraftNvfp4MaxBlocks, gf1, gf2, kDraftNvfp4PartialSlots);
+    }
+}
+
+// ---- 18. (engine) T = 0: K = 6, 7 (R = 7, 8 verify), the K <= 7 confidence controller, MTP_DRAFT_V2, every v0.20
+//          rollback reproduce `--spec off`; G0 R = 7, 8 at every P_c % kQsaRatio phase. -------------------------------
+void prop_v20_engine() {
+    section("18. v0.20 engine: K = 6/7, MTP_CONF_K7 controller, MTP_DRAFT_V2 -- T = 0 spec mtp == spec off");
+    std::string bundle;
+    if (!find_qwen4_bundle(&bundle)) {
+        std::printf("  SKIP: no Qwen4 bundle ($STATOR_QWEN4_FIXTURE_DIR/tiny.stator or $STATOR_QWEN4_BUNDLE)\n");
+        return;
+    }
+    constexpr uint32_t                kToks = 48;
+    std::vector<std::vector<int32_t>> prompts, ref;
+    {
+        std::unique_ptr<Qwen4Engine> off;
+        const Status                 st = open_engine(bundle, stator::SpecMode::Off, &off);
+        if (!st.ok() || !off) {
+            chk(false, "spec-off engine create/start: %s", st.message.c_str());
+            return;
+        }
+        const uint32_t vocab = off->config().vocab;
+        const int32_t  eos   = off->config().eos_id;
+        for (uint32_t len : {9u, 30u, 61u}) prompts.push_back(v18_prompt(len, vocab, eos, false));
+        for (uint32_t len : {44u, 90u}) prompts.push_back(v18_prompt(len, vocab, eos, true));
+        for (const auto& p : prompts) ref.push_back(run_wave(*off, {p}, {kToks}, false).toks[0]);
+        off->stop();
+    }
+    std::unique_ptr<Qwen4Engine> on;
+    {
+        const Status st = open_engine(bundle, stator::SpecMode::Mtp, &on, /*max_draft_k=*/7u);
+        if (!st.ok() || !on) {
+            std::printf("  SKIP: spec-mtp engine unavailable on this bundle (%s)\n", st.message.c_str());
+            return;
+        }
+    }
+    for (const char* r78 : {static_cast<const char*>(nullptr), "1"}) {
+        EnvGuard rb(nv20::kR78V18ExactDisableEnv, r78);
+        bool     g0 = true;
+        for (uint32_t phase = 0; phase < 4u; ++phase) {
+            for (uint32_t r : {7u, 8u}) {
+                DebugForwardOptions o;
+                o.greedy_tokens = 4u + phase;
+                o.verify_rows   = r;
+                DebugForwardResult res;
+                const Status       ds   = on->debug_forward(prompts[2], o, &res);
+                const bool         same = ds.ok() && !res.verify_logits.empty() &&
+                                  res.verify_logits.size() == res.decode_logits.size() &&
+                                  std::memcmp(res.verify_logits.data(), res.decode_logits.data(),
+                                              res.verify_logits.size() * sizeof(float)) == 0;
+                if (!same) std::printf("    ! G0 R=%u phase %u: %s\n", r, phase, ds.ok() ? "verify != decode" : ds.message.c_str());
+                g0 = g0 && same;
+            }
+        }
+        chk(g0, "G0 (STATOR_NO_V20_R78_V18_EXACT %s): R = 7, 8 verify logits == R = 1 decode logits bitwise at P_c %% 4 = 0..3",
+            r78 ? "=1" : "unset");
+    }
+    auto all_eq = [&](const char* tag) {
+        bool ok = true;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            const Wave w = run_wave(*on, {prompts[i]}, {kToks}, false);
+            const bool m = all_match(w, {ref[i]}, {kToks});
+            if (!m) std::printf("    ! %s: prompt %zu diverged from spec off\n", tag, i);
+            ok = ok && m;
+        }
+        return ok;
+    };
+    for (const char* cyc : {"7", "6", "67", "7654321", "17"}) {
+        for (const char* dv2 : {static_cast<const char*>(nullptr), "1"}) {
+            EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", cyc);
+            EnvGuard dv("STATOR_NO_V20_MTP_DRAFT_V2", dv2);
+            char     tag[96];
+            std::snprintf(tag, sizeof(tag), "K-cycle %s, draft V2 %s", cyc, dv2 ? "off" : "on");
+            chk(all_eq(tag), "%s: T=0 tokens == spec off for every prompt", tag);
+        }
+    }
+    {
+        EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", "7");
+        EnvGuard rb(nv20::kR78V18ExactDisableEnv, "1");
+        chk(all_eq("K=7 R78 rollback"), "K-cycle 7 + STATOR_NO_V20_R78_V18_EXACT=1 (v16<8> verify): T=0 tokens == spec off");
+    }
+    for (const char* dv2 : {static_cast<const char*>(nullptr), "1"}) {
+        EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", "7");
+        EnvGuard cg("STATOR_NO_V18_MTP_CHAIN_GRAPH", "1");
+        EnvGuard dv("STATOR_NO_V20_MTP_DRAFT_V2", dv2);
+        chk(all_eq("K=7 per-step drafts"), "K-cycle 7 + per-step draft graphs, draft V2 %s: T=0 tokens == spec off",
+            dv2 ? "off" : "on");
+    }
+    {
+        EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", "67");
+        EnvGuard df("STATOR_NO_V19_MTP_DRAFT_FAST", "1");
+        chk(all_eq("K=6/7 fused legacy grid"), "K-cycle 67 + fused draft head on the legacy grid: T=0 tokens == spec off");
+    }
+    EnvGuard kc0("STATOR_TEST_V18_MTP_K_CYCLE", nullptr);
+    EnvGuard k70("STATOR_NO_V20_MTP_K7", nullptr);
+    chk(all_eq("K7 confidence controller"), "v0.20 per-request confidence controller (default, ceiling 7): T=0 == spec off");
+    {
+        EnvGuard   ab("STATOR_NO_V08_MTP_AUTO_BATCH", "1");
+        const Wave w4 = run_wave(*on, {prompts[0], prompts[1], prompts[2], prompts[3]}, {kToks, kToks, kToks, kToks}, true);
+        chk(all_match(w4, {ref[0], ref[1], ref[2], ref[3]}, {kToks, kToks, kToks, kToks}),
+            "ceiling-7 controller + c=4 staggered serial spec_step: T=0 tokens == spec off");
+    }
+    {
+        EnvGuard dv("STATOR_NO_V20_MTP_DRAFT_V2", "1");
+        chk(all_eq("draft V2 rollback"), "STATOR_NO_V20_MTP_DRAFT_V2=1 (pass + final draft head): T=0 tokens == spec off");
+    }
+    {
+        EnvGuard k7("STATOR_NO_V20_MTP_K7", "1");
+        chk(all_eq("K7 rollback"), "STATOR_NO_V20_MTP_K7=1 (v0.19 ceiling 5): T=0 tokens == spec off");
+        EnvGuard dv("STATOR_NO_V20_MTP_DRAFT_V2", "1");
+        EnvGuard rb(nv20::kR78V18ExactDisableEnv, "1");
+        chk(all_eq("all v0.20 rollbacks"), "all three v0.20 rollbacks: T=0 tokens == spec off");
+    }
+    on->stop();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2839,6 +3667,8 @@ int main(int argc, char** argv) {
     prop_v19_margin_sanitizer();
     prop_v19_conf_tracker();
     prop_v19_env();
+    prop_v20_env();
+    prop_v20_conf_tracker();
 
     int              n_dev = 0;
     const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
@@ -2884,6 +3714,9 @@ int main(int argc, char** argv) {
     prop_v18_engine();
     prop_v19_draft_margin_gpu();
     prop_v19_engine();
+    prop_v20_draft_v2_gpu();
+    prop_v20_r78_g0();
+    prop_v20_engine();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");

@@ -7,7 +7,8 @@
 // STATOR_NO_V11_{B16_GEMV, GROUPED_V16, R1_MOE_TUNING, W4A8_FAST} flags, rows == 1 union skip in nvfp4_moe_exact,
 // rows <= 8 pair router / rows <= 16 fused NVFP4 shared SwiGLU in nvfp4_moe_mma (BITWISE == the sequences replaced).
 // v0.18.0: STATOR_NO_V18_{NVFP4_GEMV_V2, MOE_EXACT_V2} flags (nvfp4_gemv_v2_enabled / moe_exact_v2_enabled), consumed by
-// the vec16 launchers in qw4_nvfp4_exact.cu for rows 1..4 (V2 kernels, BITWISE == the rollback).
+// the vec16 launchers in qw4_nvfp4_exact.cu for rows 1..4 (V2 kernels, BITWISE == the rollback). v0.19.0 / v0.20:
+// STATOR_NO_V19_R56_V18_EXACT (rows 5..6) / STATOR_NO_V20_R78_V18_EXACT (rows 7..8), same spelling and contract.
 //
 // Ordering guarantees: every view is validated for the full row count BEFORE the first launch, and the combine
 // (+ fused HcWrite), the only caller-visible write, is always the last launch.
@@ -578,6 +579,12 @@ bool moe_exact_v2_enabled() noexcept {
 // launch; same spelling as the v0.18.0 flags). BITWISE neutral like the v0.18.0 flags.
 bool r56_v18_exact_enabled() noexcept {
     return !v18_env_disables(std::getenv(kR56V18ExactDisableEnv));
+}
+
+// v0.20 rows 7..8 on the V2 / zero-predicate exact kernels (read by launch_nvfp4_{gemv,swiglu,moe_*}_v16 on every
+// launch; same spelling as the v0.18.0 flags). BITWISE neutral like the v0.18.0 / v0.19.0 flags.
+bool r78_v18_exact_enabled() noexcept {
+    return !v18_env_disables(std::getenv(kR78V18ExactDisableEnv));
 }
 
 bool hw_fp4_mma_enabled() noexcept {

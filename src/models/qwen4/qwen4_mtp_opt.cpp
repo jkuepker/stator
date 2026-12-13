@@ -109,6 +109,8 @@ bool mtp_chain_graph_v18_enabled() noexcept { return !v17_env_flag_set("STATOR_N
 // ---------------------------------------------------------------------------------------------------------------
 bool mtp_conf_depth_v19_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V19_MTP_CONF_DEPTH"); }
 bool mtp_draft_fast_v19_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V19_MTP_DRAFT_FAST"); }
+bool mtp_k7_v20_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V20_MTP_K7"); }
+bool mtp_draft_v2_v20_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V20_MTP_DRAFT_V2"); }
 
 uint32_t mtp_margin_milli(float margin) noexcept {
     // `!(margin > 0)` also catches NaN. The cap comparison precedes the multiply, so +inf / huge values never reach
@@ -136,7 +138,7 @@ uint32_t mtp_step_margin_milli(const float* margins, uint32_t k) noexcept {
 }
 
 void AdaptiveConfKTracker::configure(uint32_t ceiling) noexcept {
-    ceiling_ = ceiling == 0u ? 0u : std::min(ceiling, kMaxAdaptiveK);
+    ceiling_ = ceiling == 0u ? 0u : std::min(ceiling, kMaxAdaptiveKV20);
     reset();
 }
 
@@ -147,6 +149,7 @@ void AdaptiveConfKTracker::reset() noexcept {
     n_        = 0;
     m_obs_    = 0;
     streak_   = 0;
+    deep_     = 0;
     hold_     = 0;
     switches_ = 0;
 }
@@ -179,13 +182,20 @@ void AdaptiveConfKTracker::observe(uint32_t accepted_drafts, uint32_t drafted, u
     // streak: consecutive valid, fully accepted, strongly confident steps at the current depth.
     const bool strong_full = margin_valid && acc == drafted && drafted == k_ && mm >= kStrongMilli;
     streak_                = strong_full ? (streak_ == 0xFFFFFFFFu ? streak_ : streak_ + 1u) : 0u;
+    // v0.20 deep streak: the same steps, with the much stronger kDeepMilli margin (only gates K = 5 -> 6 -> 7).
+    const bool deep_full = strong_full && mm >= kDeepMilli;
+    deep_                = deep_full ? (deep_ == 0xFFFFFFFFu ? deep_ : deep_ + 1u) : 0u;
     if (hold_ > 0u) {
         --hold_;
     }
 
     uint32_t nk = k_;
     // ---- demotions (one level) ----
-    if (k_ >= 4u && (p_ <= kDemoteQ16[k_] || acc + 2u <= drafted || (m_obs_ > 0u && m_ < kWeakMilli))) {
+    if (k_ >= kDeepMinK &&
+        (acc < drafted || !margin_valid || mm < kDeepWeakMilli || p_ <= kDemoteQ16[k_])) {
+        // v0.20 K = 6, 7: leave at once on any rejection or missing / low confidence (deep verify rows are costly).
+        nk = k_ - 1u;
+    } else if (k_ >= 4u && (p_ <= kDemoteQ16[k_] || acc + 2u <= drafted || (m_obs_ > 0u && m_ < kWeakMilli))) {
         nk = k_ - 1u;
     } else if (k_ == 3u && p_ <= kDemoteQ16[3]) {
         nk = 2u;
@@ -197,8 +207,13 @@ void AdaptiveConfKTracker::observe(uint32_t accepted_drafts, uint32_t drafted, u
     } else if (k_ == 2u && ceiling_ >= 3u && hold_ == 0u && p_ >= kPromoteQ16[2] &&
                (n_ >= kMinObs || streak_ >= kPromoteStreak)) {
         nk = 3u;
-    } else if (k_ >= 3u && k_ < ceiling_ && hold_ == 0u && streak_ >= kPromoteStreak && p_ >= kPromoteQ16[k_] &&
-               m_ >= kStrongMilli) {
+    } else if (k_ >= 3u && k_ < kMaxAdaptiveK && k_ < ceiling_ && hold_ == 0u && streak_ >= kPromoteStreak &&
+               p_ >= kPromoteQ16[k_] && m_ >= kStrongMilli) {
+        // v0.19 3 -> 4 -> 5 (k_ < kMaxAdaptiveK == v0.19's k_ < ceiling_ whenever the ceiling is <= 5).
+        nk = k_ + 1u;
+    } else if (k_ >= kMaxAdaptiveK && k_ < ceiling_ && hold_ == 0u && deep_ >= kDeepPromoteStreak &&
+               p_ >= kPromoteQ16[k_] && m_ >= kDeepMilli) {
+        // v0.20 5 -> 6 -> 7: sustained, very confident full accepts only (ceiling > 5 => STATOR_NO_V20_MTP_K7 unset).
         nk = k_ + 1u;
     }
     if (nk != k_) {
@@ -207,6 +222,7 @@ void AdaptiveConfKTracker::observe(uint32_t accepted_drafts, uint32_t drafted, u
         }
         k_      = nk;
         streak_ = 0;
+        deep_   = 0;
         ++switches_;
     }
 }
