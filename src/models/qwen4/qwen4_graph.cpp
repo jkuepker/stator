@@ -762,8 +762,12 @@ struct Qwen4Engine::Impl {
         return k.bf16_gemv(*stream, g);
     }
 
+    // y_discard (v0.20 HC_EPI_V2, hc_fuse only): the caller never reads `y` afterwards (Prompt sc.y), so the FP8
+    // tensor-core HcWrite epilogue may skip the dead y store (honoured only on that path while
+    // STATOR_NO_V20_HC_EPI_V2 is unset; every other path still writes y).
     Status gemv(const BufferView& x, const DenseWeight& wt, const BufferView& y, uint32_t rows, uint32_t n, uint32_t kk,
-                bool hc_fuse = false, bool out_f32 = false, bool allow_tc = false, bool prequantized_x = false) {
+                bool hc_fuse = false, bool out_f32 = false, bool allow_tc = false, bool prequantized_x = false,
+                bool y_discard = false) {
         auto try_fp8row = [&](const BufferView& w_fp8, const BufferView& rs) -> Status {
             fp8row::Fp8RowGemvArgs a{};
             a.x = x; a.w = w_fp8; a.row_scale = rs; a.y = y;
@@ -771,6 +775,7 @@ struct Qwen4Engine::Impl {
             a.prequantized_x = prequantized_x;
             if (hc_fuse) {
                 a.hc_fuse = true; a.hc_x = sc.X.view(); a.hc_inj = sc.inj.view(); a.hc_count = HC;
+                a.y_discard = y_discard;
             }
             if (allow_tc && rows >= fp8row::kMmaMinRows) {
                 a.x_fp8   = sc.m_fp8_x.view();
@@ -1054,7 +1059,9 @@ struct Qwen4Engine::Impl {
         if (!norm_done) {
             Q4_TRY(k.rmsnorm_gated(*stream, gn));
         }
-        return gemv(sc.gnorm.view(), G.out, sc.y.view(), rows, D, Hv * 128u, /*hc_fuse=*/true, false, tc);
+        // sc.y is never read after this HcWrite projection: Prompt (tc) lets the FP8 epilogue drop its store (v0.20).
+        return gemv(sc.gnorm.view(), G.out, sc.y.view(), rows, D, Hv * 128u, /*hc_fuse=*/true, false, tc,
+                    /*prequantized_x=*/false, /*y_discard=*/tc);
     }
 
     Status encode_attn(const PassReq& p, const LayerWeights& L, const Qw4StepCtrl* d_ctrl = nullptr) {
@@ -1208,7 +1215,9 @@ struct Qwen4Engine::Impl {
                 }
             }
         }
-        return gemv(sc.attn_out.view(), A.o, sc.y.view(), rows, D, Hq * hd, /*hc_fuse=*/true, false, tc);
+        // sc.y is never read after this HcWrite projection: Prompt (tc) lets the FP8 epilogue drop its store (v0.20).
+        return gemv(sc.attn_out.view(), A.o, sc.y.view(), rows, D, Hq * hd, /*hc_fuse=*/true, false, tc,
+                    /*prequantized_x=*/false, /*y_discard=*/tc);
     }
 
     // Quantisation companions of a shared-expert projection for Nvfp4MoeLayerArgs: aux1 = FP8 row_scale | NVFP4 s_block,

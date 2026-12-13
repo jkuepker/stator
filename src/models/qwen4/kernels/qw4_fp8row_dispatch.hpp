@@ -18,6 +18,8 @@
 //   (v0.7) and restores the v0.6 raw_f32 -> qw4_fp8row_epilogue path.
 //   STATOR_NO_V17_FP8_COLD_TUNE restores the v0.11 L2-hot autotune (req_count 1 when not autotuning, untimed `tuned`
 //   lock while capturing, summed back-to-back reps). STATOR_NO_V17_HC_DROP_NORMED keeps writing the BF16 HC normed.
+//   STATOR_NO_V20_HC_EPI_V2 (set, non-empty and not starting with '0' disables; re-read live) restores the v0.19
+//   prefill kernels: qw4_bf16_to_fp8_row_reg, qw4_hc_norm_quant_inj, qw4_fp8row_epilogue_bf16_vec8_v2 (+ y store).
 
 #include "stator/cuda_ctx.hpp"
 #include "stator/types.hpp"
@@ -36,6 +38,7 @@ inline constexpr const char* kHcFuseDisableEnv      = "STATOR_NO_V16_HC_FUSE";  
 inline constexpr const char* kFp8ColdTuneDisableEnv = "STATOR_NO_V17_FP8_COLD_TUNE"; // v0.17 cold-L2 autotune rollback
 inline constexpr const char* kHcDropNormedDisableEnv = "STATOR_NO_V17_HC_DROP_NORMED"; // v0.17 drop sc.normed rollback
 inline constexpr const char* kFp8TuneLogEnv         = "STATOR_FP8_TUNE_LOG";         // 1 => one stderr line per tuned plan
+inline constexpr const char* kHcEpiV2DisableEnv     = "STATOR_NO_V20_HC_EPI_V2";     // v0.20 prefill HC / epilogue V2 rollback
 inline constexpr uint64_t    kFp8ColdScrubBytes     = 32ull << 20; // v0.17 L2 scrub between timed reps (> GB10 L2)
 inline constexpr uint64_t    kFp8PrewarmTuneMaxBytes = 512ull << 20; // v0.17 temp-buffer cap for real-buffer prewarm tune
 
@@ -69,6 +72,20 @@ bool fp8_tune_log_enabled() noexcept;
 // v0.17 LOCAL: 0 probe over the HC_DROP_NORMED kernels (qw4_fp8row_epilogue_hc_mix_vec8<true>,
 // qw4_hc_norm_quant_inj<{true,false}, true>, qw4_hc_normed_from_rs). Test-only.
 Status fp8row_v17_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
+
+// v0.20 HC_EPI_V2 enabled? STATOR_NO_V20_HC_EPI_V2 set && v[0] != '\0' && v[0] != '0' disables. Re-read live on every
+// call (never cached); each dispatcher entry reads it ONCE so every kernel of one call takes the same branch.
+// Bitwise neutral: x_fp8 / x_scale / normed / rs / inj_raw / y / hc_x are identical either way (y only when stored).
+bool hc_epi_v2_enabled() noexcept;
+
+// v0.20 cudaFuncGetAttributes probe over every v0.20 kernel (qw4_fp8row_epilogue_bf16_v20 x3,
+// qw4_hc_norm_quant_inj_v20 x4, qw4_bf16_to_fp8_row_v20 x3, qw4_fp8row_epilogue_hc_mix_v20 x2 = 12). Writes up to
+// `cap` per-kernel localSizeBytes / numRegs (either array may be null) and the kernel count into *n. Test-only.
+Status fp8row_v20_func_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t cap, uint32_t* n);
+
+// v0.20 host launch counters (successful enqueues; test-only path-selection probe): BF16 epilogue v20, norm-quant-inj
+// v20, activation quantizer v20, hw.up + hc_mix epilogue v20. Any pointer may be null.
+void fp8row_v20_launch_counts_for_test(uint64_t* epi, uint64_t* hnq, uint64_t* quant, uint64_t* mix);
 
 // True iff live timing autotuning is enabled for `rows` (only >= kFp8AutotuneMinRows so small prompts stay deterministic).
 inline bool fp8_autotune_for_rows(uint32_t rows) noexcept {
@@ -136,6 +153,11 @@ struct Fp8RowGemvArgs {
     BufferView hc_mix_x;
     BufferView hc_mix_rs;
     BufferView hc_mix_w_norm;
+    // v0.20 HC_EPI_V2 (hc_fuse && !out_f32 only; honoured only while hc_epi_v2_enabled()): true => the caller never
+    // reads `y` after this call (Prompt sc.y), so the raw-BF16 HcWrite epilogue skips the dead BF16 y store. `y` must
+    // still be a valid [rows, y_stride] view (it may receive the in-place cuBLASLt raw D) and its contents afterwards
+    // are UNSPECIFIED; hc_x is bitwise identical either way. Ignored by fp8row_gemv_exact (always writes y).
+    bool       y_discard      = false;
 };
 
 // v0.16 fused HC norm + FP8 quantization + inject GEMV (HC=4, D=2048, W=8192, rows >= 32):
@@ -192,7 +214,8 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err = nullp
 // Per-row dynamic BF16 -> FP8 E4M3 activation quantizer used by fp8row_gemm_mma: x_scale[r] = max(amax_r / 448, 1e-30),
 // x_fp8[r, :] = e4m3_satfinite(x[r, :] * (1 / x_scale[r])). x_fp8 is dense [rows, k], x_scale F32 [rows]; x_stride 0 => k.
 // Any k >= 1 is accepted (x 2B-aligned, x_scale 4B-aligned); k <= 8192 reads x from DRAM once (SMEM row cache).
-// Enqueues one kernel on `s`; CUDA-Graph capturable.
+// v0.20 (rows >= kMmaMinRows, 16B rows, k % 8 == 0, k <= 8192): register-cached warp-group-per-row kernel (bitwise
+// identical). Enqueues one kernel on `s`; CUDA-Graph capturable.
 Status quantize_bf16_to_fp8_row(CudaStream& s, const BufferView& x, const BufferView& x_fp8, const BufferView& x_scale,
                                 uint32_t rows, uint32_t k, uint32_t x_stride = 0);
 

@@ -31,6 +31,7 @@
 
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
 #include "models/qwen4/kernels/qw4_common.cuh"
+#include "models/qwen4/kernels/qw4_fp8row_dispatch.hpp"
 #include "models/qwen4/kernels/qw4_graph_ctrl.cuh"
 #include "models/qwen4/kernels/qw4_prefill_dispatch.hpp"
 
@@ -3576,6 +3577,10 @@ bool p17_run(const P17Case& c, const Buf& qkv, uint32_t qoff, uint32_t qstr, con
 }
 
 void p17_bf16wa() {
+    // Pin the v0.17 GDN prefill path: this property inspects GDN_BF16WA's FP32 khat/qhat/U `work` intermediates
+    // (as p17_e2e in prop_nvfp4_kernels.cu). EnvSave also restores the flag on the early-return path.
+    const EnvSave sv_gdn_v20("STATOR_NO_V20_GDN_PREFILL_V2");
+    p17_set_flag("STATOR_NO_V20_GDN_PREFILL_V2", true);
     static constexpr uint32_t kTokens[] = {1u, 63u, 64u, 65u, 4097u};
     static constexpr uint32_t kGeom[][2] = {{2u, 2u}, {2u, 4u}, {1u, 4u}, {2u, 8u}}; // {hk, hv}: hv/hk = 1, 2, 4, 4
     size_t cases = 0u, bad_bits = 0u, bad_work = 0u;
@@ -3652,6 +3657,7 @@ void p17_bf16wa() {
           cases, bad_bits, first_bad.c_str());
     check(bad_work == 0u, "GDN_BF16WA: prep khat/qhat/U/gamma bitwise equal, W/Aqk == RNE-BF16(baseline FP32) diffs=%zu",
           bad_work);
+    p17_set_flag("STATOR_NO_V20_GDN_PREFILL_V2", false);
 }
 
 void p17_local_bytes() {
@@ -4064,6 +4070,628 @@ void prop_p18_qsa() {
     p18_attn();
 }
 
+// =================================================================================================================
+// P20_hc_epi: v0.20.0 HC_EPI_V2 prefill kernels (qw4_bf16_to_fp8_row_v20, qw4_hc_norm_quant_inj_v20,
+// qw4_fp8row_epilogue_bf16_v20 incl. the y-less hc_fuse epilogue) -- full-image 0-bit parity vs
+// STATOR_NO_V20_HC_EPI_V2=1 (switched live, no restart), path selection via launch counters, Prompt sc.y
+// independence (poisoned y, discarded y), edge values (+-0, subnormals, FP8 / BF16 max, +-Inf, NaN), misaligned /
+// non-multiple widths, localSizeBytes == 0 && numRegs <= 128 on every v0.20 kernel.
+// =================================================================================================================
+namespace f8r = stator::qwen4::fp8row;
+
+constexpr uint32_t kP20Guard  = 256u;    // sentinel canary bytes after every output region
+constexpr uint16_t kP20Poison = 0x7FFFu; // BF16 NaN pre-filling the discarded y
+
+// Finite BF16 edge codes: +-0, +-min / +-max subnormal, 448 (E4M3 max), -464, 1.0, +-BF16 max.
+constexpr uint16_t kP20Finite[] = {0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x007Fu, 0x807Fu,
+                                   0x43E0u, 0xC3E8u, 0x3F80u, 0x7F7Fu, 0xFF7Fu};
+// Non-finite BF16 codes: +-Inf and NaNs (quiet, all-ones payload, negative, minimal payload).
+constexpr uint16_t kP20NonFinite[] = {0x7F80u, 0xFF80u, 0x7FC0u, 0x7FFFu, 0xFFC1u, 0x7F81u};
+
+template <size_t N>
+uint16_t p20_pick(const uint16_t (&codes)[N]) {
+    return codes[g_rng.below(uint32_t(N))];
+}
+
+// {epilogue v20, norm-quant-inj v20, quantizer v20, hc_mix epilogue v20} host launch counters.
+using P20Counts = std::array<uint64_t, 4>;
+
+P20Counts p20_counts() {
+    P20Counts c{};
+    f8r::fp8row_v20_launch_counts_for_test(&c[0], &c[1], &c[2], &c[3]);
+    return c;
+}
+
+// Row-structured edge injection into the first `len` columns of every row of a BF16 [rows, stride] matrix:
+//   r % 8 == 1: all +-0             r % 8 == 2: all +-subnormal         r % 8 == 3 / 7: ~1/16 finite edge codes
+//   r % 8 == 5: one +-Inf / NaN (nonfinite only)                          r % 8 == 6: one BF16 max
+void p20_edge_rows(std::vector<uint16_t>& v, uint32_t rows, uint32_t len, uint32_t stride, bool nonfinite) {
+    for (uint32_t r = 0u; r < rows; ++r) {
+        uint16_t* p = v.data() + size_t(r) * stride;
+        switch (r % 8u) {
+        case 1u:
+            for (uint32_t c = 0u; c < len; ++c) {
+                p[c] = uint16_t(g_rng.below(2u) != 0u ? 0x8000u : 0x0000u);
+            }
+            break;
+        case 2u:
+            for (uint32_t c = 0u; c < len; ++c) {
+                p[c] = uint16_t((g_rng.below(2u) << 15) | (1u + g_rng.below(0x7Fu)));
+            }
+            break;
+        case 3u:
+        case 7u:
+            for (uint32_t c = 0u; c < len; ++c) {
+                if (g_rng.below(16u) == 0u) {
+                    p[c] = p20_pick(kP20Finite);
+                }
+            }
+            break;
+        case 5u:
+            if (nonfinite) {
+                p[g_rng.below(len)] = p20_pick(kP20NonFinite);
+            }
+            break;
+        case 6u:
+            p[g_rng.below(len)] = uint16_t(g_rng.below(2u) != 0u ? 0x7F7Fu : 0xFF7Fu);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+bool p20_all_sentinel(const std::vector<uint8_t>& img, size_t from) {
+    return std::all_of(img.begin() + std::ptrdiff_t(from), img.end(), [](uint8_t b) { return b == kSentinel; });
+}
+
+// ---- live toggle ---------------------------------------------------------------------------------------------------
+void p20_toggle() {
+    struct T {
+        const char* v;
+        bool        enabled;
+    };
+    static constexpr T kT[] = {{nullptr, true}, {"1", false},  {"0", true},   {"", true},
+                               {"true", false}, {"00", true},  {"yes", false}, {nullptr, true}};
+    size_t bad = 0u;
+    for (const T& t : kT) {
+        if (t.v == nullptr) {
+            unsetenv(f8r::kHcEpiV2DisableEnv);
+        } else {
+            setenv(f8r::kHcEpiV2DisableEnv, t.v, 1);
+        }
+        if (f8r::hc_epi_v2_enabled() != t.enabled) {
+            ++bad;
+        }
+    }
+    check(bad == 0u, "STATOR_NO_V20_HC_EPI_V2 re-read live (unset/1/0/\"\"/true/00/yes/unset: set && v[0] != 0 && "
+                     "v[0] != '0' disables) mismatches=%zu", bad);
+}
+
+// ---- cudaFuncGetAttributes -------------------------------------------------------------------------------------
+void p20_attrs() {
+    constexpr uint32_t kCap = 16u;
+    uint32_t           lb[kCap], nr[kCap];
+    std::fill(lb, lb + kCap, 0xFFFFFFFFu);
+    std::fill(nr, nr + kCap, 0xFFFFFFFFu);
+    uint32_t     n  = 0u;
+    const Status st = f8r::fp8row_v20_func_attrs_for_test(lb, nr, kCap, &n);
+    uint32_t     mx_l = 0u, mx_r = 0u, bad = 0u;
+    for (uint32_t i = 0u; i < std::min(n, kCap); ++i) {
+        mx_l = std::max(mx_l, lb[i]);
+        mx_r = std::max(mx_r, nr[i]);
+        bad += (lb[i] != 0u || nr[i] == 0u || nr[i] > 128u) ? 1u : 0u;
+    }
+    check(st.ok() && n == 12u && bad == 0u,
+          "v20 kernels (epilogue_bf16_v20 x3, hc_norm_quant_inj_v20 x4, bf16_to_fp8_row_v20 x3, hc_mix_v20 x2 = %u): "
+          "localSizeBytes == 0 (max %u) && numRegs <= 128 (max %u), violations=%u%s%s",
+          n, mx_l, mx_r, bad, st.ok() ? "" : " ", st.ok() ? "" : st.message.c_str());
+}
+
+// ---- quantize_bf16_to_fp8_row ------------------------------------------------------------------------------------
+struct P20QuantLay {
+    uint32_t xpad; // x_stride = k + xpad (elements)
+    uint32_t xoff; // x byte offset (2 => misaligned rows => non-reg rollback kernel both ways)
+    uint32_t qoff; // x_fp8 byte offset (1 => byte stores, 4 => 4B-aligned byte stores, 8 => 8B stores)
+};
+
+void p20_quant() {
+    static constexpr uint32_t    kRows[] = {8u, 16u, 17u, 31u, 64u, 129u, 256u};
+    static constexpr uint32_t    kK[]    = {8u,    64u,   136u, 2048u, 2056u, 4096u, 4104u,
+                                            6144u, 8192u, 17u,  63u,   255u,  2051u, 8200u};
+    static constexpr P20QuantLay kLay[]  = {{0u, 0u, 0u}, {8u, 0u, 8u}, {3u, 0u, 1u}, {0u, 2u, 4u}, {16u, 0u, 1u}};
+    size_t      cases = 0u, v20_cases = 0u, bad_bits = 0u, bad_path = 0u, bad_written = 0u;
+    std::string first_bad;
+    for (const uint32_t rows : kRows) {
+        for (const uint32_t k : kK) {
+            for (const P20QuantLay& lay : kLay) {
+                const uint32_t xs = k + lay.xpad;
+                auto           xh = rbf16(size_t(rows) * xs, -3.0f, 3.0f);
+                p20_edge_rows(xh, rows, k, xs, true);
+                const uint64_t xbytes = uint64_t(rows) * xs * 2u;
+                const uint64_t qbytes = uint64_t(rows) * k;
+                const Buf      bx     = make_buf(xbytes + lay.xoff);
+                std::memcpy(bx.h() + lay.xoff, xh.data(), xh.size() * 2u);
+                const Buf bq = make_buf(qbytes + lay.qoff + kP20Guard);
+                const Buf bs = make_buf(uint64_t(rows) * 4u + kP20Guard);
+
+                auto run = [&](bool rollback, std::vector<uint8_t>* iq, std::vector<uint8_t>* is,
+                               uint64_t* launched) -> bool {
+                    std::memset(bq.h(), kSentinel, size_t(bq.bytes()));
+                    std::memset(bs.h(), kSentinel, size_t(bs.bytes()));
+                    p17_set_flag(f8r::kHcEpiV2DisableEnv, rollback);
+                    const uint64_t before = p20_counts()[2];
+                    if (!run_ok("prop_p20_quant", [&](CudaStream& cs) {
+                            return f8r::quantize_bf16_to_fp8_row(cs, bx.at(lay.xoff, xbytes), bq.at(lay.qoff, qbytes),
+                                                                 bs.at(0u, uint64_t(rows) * 4u), rows, k, xs);
+                        })) {
+                        return false;
+                    }
+                    *launched = p20_counts()[2] - before;
+                    *iq       = image(bq);
+                    *is       = image(bs);
+                    return true;
+                };
+                std::vector<uint8_t> q0, s0, q1, s1;
+                uint64_t             l0 = 0u, l1 = 0u;
+                if (!run(true, &q0, &s0, &l0) || !run(false, &q1, &s1, &l1)) {
+                    return;
+                }
+                ++cases;
+                // v20 iff rows >= 16, 16B rows (x 16B aligned, x_stride % 8 == 0), k % 8 == 0, k <= 8192.
+                const bool elig = rows >= 16u && (k % 8u) == 0u && k <= 8192u && (lay.xoff % 16u) == 0u &&
+                                  (xs % 8u) == 0u;
+                v20_cases += elig ? 1u : 0u;
+                if (l0 != 0u || l1 != (elig ? 1u : 0u)) {
+                    ++bad_path;
+                }
+                // Row 0 is plain random data: its scale must have been written (not the sentinel).
+                if (p20_all_sentinel(std::vector<uint8_t>(s0.begin(), s0.begin() + 4), 0u)) {
+                    ++bad_written;
+                }
+                const bool same = q0 == q1 && s0 == s1 && p20_all_sentinel(q1, size_t(qbytes) + lay.qoff) &&
+                                  p20_all_sentinel(s1, size_t(rows) * 4u);
+                if (!same) {
+                    ++bad_bits;
+                    if (first_bad.empty()) {
+                        first_bad = fmt(" (first: rows=%u k=%u xpad=%u xoff=%u qoff=%u)", rows, k, lay.xpad, lay.xoff,
+                                        lay.qoff);
+                    }
+                }
+            }
+        }
+    }
+    check(bad_bits == 0u && bad_written == 0u,
+          "bf16_to_fp8_row_v20 == STATOR_NO_V20_HC_EPI_V2=1 bitwise (x_fp8 + x_scale full images incl. guards) over "
+          "%zu cases (rows 8..256, k 8..8200 incl. 17/63/255/2051, padded / odd strides, misaligned x / x_fp8, "
+          "+-0 / subnormal / FP8 & BF16 max / +-Inf / NaN rows) diffs=%zu unwritten=%zu%s",
+          cases, bad_bits, bad_written, first_bad.c_str());
+    check(bad_path == 0u && v20_cases > 0u,
+          "bf16_to_fp8_row_v20 launched iff enabled (live) and eligible (rows >= 16, 16B rows, k %% 8 == 0, k <= 8192): "
+          "%zu eligible cases, mismatches=%zu", v20_cases, bad_path);
+}
+
+// ---- hc_norm_quant_inj -----------------------------------------------------------------------------------------
+void p20_hnq() {
+    constexpr uint32_t        D = 2048u, HC = 4u, W = HC * D;
+    static constexpr uint32_t kRows[] = {16u, 31u, 32u, 33u, 64u, 129u, 256u};
+    auto                      wnh     = rbf16(W, -0.5f, 0.5f);
+    wnh[0] = 0xBF80u; // -1 => (1 + w) = +0
+    wnh[1] = 0x8000u; // -0
+    wnh[5] = 0x0001u; // subnormal
+    const Buf bwn = buf_from(wnh);
+    const Buf bwi = buf_from(rbf16(size_t(HC) * W, -0.25f, 0.25f));
+    size_t      cases = 0u, bad_bits = 0u, bad_path = 0u, bad_handled = 0u;
+    std::string first_bad;
+    for (const uint32_t rows : kRows) {
+        auto xh = rbf16(size_t(rows) * W, -2.0f, 2.0f);
+        p20_edge_rows(xh, rows, W, W, true);
+        const Buf      bx     = buf_from(xh);
+        const uint64_t nbytes = uint64_t(rows) * W * 2u;
+        const Buf      bn     = make_buf(nbytes + kP20Guard);
+        const Buf      brs    = make_buf(uint64_t(rows) * HC * 4u + kP20Guard);
+        const Buf      bq     = make_buf(uint64_t(rows) * W + kP20Guard);
+        const Buf      bs     = make_buf(uint64_t(rows) * 4u + kP20Guard);
+        const Buf      bi     = make_buf(uint64_t(rows) * HC * 2u + kP20Guard);
+        for (const bool has_inj : {false, true}) {
+            for (const bool drop : {false, true}) {
+                struct Img {
+                    std::vector<uint8_t> n, rs, q, s, i;
+                    bool                 handled  = false;
+                    uint64_t             launched = 0u;
+                };
+                auto run = [&](bool rollback, Img* im) -> bool {
+                    for (const Buf* b : {&bn, &brs, &bq, &bs, &bi}) {
+                        std::memset(b->h(), kSentinel, size_t(b->bytes()));
+                    }
+                    p17_set_flag(f8r::kHcEpiV2DisableEnv, rollback);
+                    const uint64_t before = p20_counts()[1];
+                    if (!run_ok("prop_p20_hnq", [&](CudaStream& cs) {
+                            f8r::HcNormQuantInjArgs a{};
+                            a.x           = bx.view();
+                            a.w_norm      = bwn.view();
+                            a.w_inj       = bwi.view();
+                            a.normed      = bn.at(0u, nbytes);
+                            a.x_fp8       = bq.at(0u, uint64_t(rows) * W);
+                            a.x_scale     = bs.at(0u, uint64_t(rows) * 4u);
+                            a.inj_raw     = bi.at(0u, uint64_t(rows) * HC * 2u);
+                            a.rows        = rows;
+                            a.d_model     = D;
+                            a.hc_count    = HC;
+                            a.eps         = 1e-6f;
+                            a.has_inj     = has_inj;
+                            a.drop_normed = drop;
+                            a.rs          = brs.at(0u, uint64_t(rows) * HC * 4u);
+                            Status he;
+                            im->handled = f8r::hc_norm_quant_inj(cs, a, &he);
+                            return he;
+                        })) {
+                        return false;
+                    }
+                    im->launched = p20_counts()[1] - before;
+                    im->n        = image(bn);
+                    im->rs       = image(brs);
+                    im->q        = image(bq);
+                    im->s        = image(bs);
+                    im->i        = image(bi);
+                    return true;
+                };
+                Img a0, a1;
+                if (!run(true, &a0) || !run(false, &a1)) {
+                    return;
+                }
+                ++cases;
+                const bool expect = rows >= 32u; // hc_norm_quant_inj declines rows < 32 (both ways)
+                if (a0.handled != expect || a1.handled != expect ||
+                    (expect && p20_all_sentinel(std::vector<uint8_t>(a0.s.begin(), a0.s.begin() + 4), 0u))) {
+                    ++bad_handled;
+                }
+                if (a0.launched != 0u || a1.launched != (expect ? 1u : 0u)) {
+                    ++bad_path;
+                }
+                const bool same = a0.n == a1.n && a0.rs == a1.rs && a0.q == a1.q && a0.s == a1.s && a0.i == a1.i &&
+                                  p20_all_sentinel(a1.n, size_t(nbytes)) &&
+                                  p20_all_sentinel(a1.q, size_t(rows) * W) && p20_all_sentinel(a1.s, size_t(rows) * 4u);
+                if (!same) {
+                    ++bad_bits;
+                    if (first_bad.empty()) {
+                        first_bad = fmt(" (first: rows=%u has_inj=%d drop=%d)", rows, int(has_inj), int(drop));
+                    }
+                }
+            }
+        }
+    }
+    check(bad_bits == 0u,
+          "hc_norm_quant_inj_v20 == STATOR_NO_V20_HC_EPI_V2=1 bitwise (normed | rs, x_fp8, x_scale, inj_raw full "
+          "images) over %zu cases (rows 16..256, has_inj x drop_normed, +-0 / subnormal / BF16 max / +-Inf / NaN rows, "
+          "w_norm = -1 / -0 / subnormal) diffs=%zu%s",
+          cases, bad_bits, first_bad.c_str());
+    check(bad_handled == 0u && bad_path == 0u,
+          "hc_norm_quant_inj_v20: handled iff rows >= 32 both ways, v20 launched iff enabled (live) "
+          "handled-mismatches=%zu path-mismatches=%zu", bad_handled, bad_path);
+}
+
+// ---- fp8row_gemm_mma epilogue (BF16 raw path, Path B) -------------------------------------------------------------
+struct P20GemmGeom {
+    uint32_t n;
+    uint32_t k;
+    bool     hc;   // hc_fuse (HC = 4 HcWrite)
+    uint32_t ypad; // y_stride = n + ypad
+};
+
+void p20_gemm() {
+    constexpr uint32_t           HC      = 4u;
+    static constexpr P20GemmGeom kGeom[] = {
+        {2048u, 4096u, true, 0u},  // Qwen4 attention o_proj (Hq * hd -> D) + HcWrite
+        {2048u, 2048u, true, 8u},  // HcWrite, padded y stride
+        {2064u, 256u, true, 0u},   // HcWrite, partial 2048-col CTA span
+        {4096u, 2048u, false, 0u}, // projection without HcWrite
+        {6144u, 2048u, false, 8u}, // wide projection, padded y stride
+        {2064u, 256u, false, 0u},  // partial CTA span
+        {2056u, 2048u, true, 0u},  // n % 16 != 0 => declined both ways, nothing written
+    };
+    static constexpr uint32_t kRows[] = {16u, 17u, 31u, 32u, 64u, 129u, 256u};
+    size_t      cases = 0u, bad_bits = 0u, bad_indep = 0u, bad_path = 0u, bad_handled = 0u, bad_elide = 0u;
+    size_t      v20_epi = 0u;
+    std::string first_bad;
+    for (const P20GemmGeom& g : kGeom) {
+        for (const uint32_t rows : kRows) {
+            const uint32_t n = g.n, k = g.k, ys = n + g.ypad;
+            const bool     expect_handled = (n % 16u) == 0u && (k % 16u) == 0u;
+            auto           xh             = rbf16(size_t(rows) * k, -1.0f, 1.0f);
+            p20_edge_rows(xh, rows, k, k, false);
+            const Buf bx  = buf_from(xh);
+            const Buf bw  = buf_from(re4m3(size_t(n) * k));
+            auto      rsh = rf32(n, 0.01f, 0.25f);
+            rsh[0]        = 0.0f;
+            rsh[3]        = 1.0e-40f; // subnormal row_scale (non-ftz mul.rn keeps it)
+            rsh[9]        = 3.0e4f;
+            const Buf      brs   = buf_from(rsh);
+            const uint64_t hcn   = uint64_t(HC) * n;
+            auto           hch   = rbf16(size_t(rows) * hcn, -4.0f, 4.0f);
+            p20_edge_rows(hch, rows, uint32_t(hcn), uint32_t(hcn), true);
+            auto injh = rbf16(size_t(rows) * HC, -1.0f, 1.0f);
+            injh[0]   = 0x8000u; // -0
+            injh[1]   = 0x0000u; // +0
+            injh[6]   = 0x4780u; // 65536
+            const Buf      binj   = buf_from(injh);
+            const uint64_t hbytes = uint64_t(rows) * hcn * 2u;
+            const Buf      bhc    = make_buf(hbytes + kP20Guard);
+            const uint64_t ybytes = uint64_t(rows) * ys * 2u;
+            const Buf      by     = make_buf(ybytes + kP20Guard);
+            const Buf      bxq    = make_buf(uint64_t(rows) * k + kP20Guard);
+            const Buf      bxs    = make_buf(uint64_t(rows) * 4u + kP20Guard);
+            const Buf      braw   = make_buf(uint64_t(rows) * n * 4u);
+
+            struct Img {
+                std::vector<uint8_t> y, hc, xq, xs;
+                bool                 handled = false;
+                P20Counts            d{};
+            };
+            auto run = [&](bool rollback, bool y_discard, bool poison_y, Img* im) -> bool {
+                std::memset(by.h(), kSentinel, size_t(by.bytes()));
+                if (poison_y) {
+                    uint16_t* yp = by.as<uint16_t>();
+                    for (uint64_t i = 0u; i < ybytes / 2u; ++i) {
+                        yp[i] = kP20Poison;
+                    }
+                }
+                std::memset(bhc.h(), kSentinel, size_t(bhc.bytes()));
+                std::memcpy(bhc.h(), hch.data(), size_t(hbytes));
+                std::memset(bxq.h(), kSentinel, size_t(bxq.bytes()));
+                std::memset(bxs.h(), kSentinel, size_t(bxs.bytes()));
+                p17_set_flag(f8r::kHcEpiV2DisableEnv, rollback);
+                const P20Counts before = p20_counts();
+                if (!run_ok("prop_p20_gemm", [&](CudaStream& cs) {
+                        f8r::Fp8RowGemvArgs a{};
+                        a.x         = bx.view();
+                        a.w         = bw.view();
+                        a.row_scale = brs.view();
+                        a.y         = by.at(0u, ybytes);
+                        a.x_fp8     = bxq.at(0u, uint64_t(rows) * k);
+                        a.x_scale   = bxs.at(0u, uint64_t(rows) * 4u);
+                        a.raw_f32   = braw.view();
+                        a.rows      = rows;
+                        a.n         = n;
+                        a.k         = k;
+                        a.y_stride  = ys;
+                        if (g.hc) {
+                            a.hc_fuse  = true;
+                            a.hc_x     = bhc.at(0u, hbytes);
+                            a.hc_inj   = binj.view();
+                            a.hc_count = HC;
+                        }
+                        a.y_discard = y_discard; // ignored unless hc_fuse && v20 && BF16 raw V2 epilogue
+                        Status pe;
+                        im->handled = f8r::fp8row_gemm_mma(cs, a, &pe);
+                        return pe;
+                    })) {
+                    return false;
+                }
+                const P20Counts after = p20_counts();
+                for (size_t i = 0u; i < after.size(); ++i) {
+                    im->d[i] = after[i] - before[i];
+                }
+                im->y  = image(by);
+                im->hc = image(bhc);
+                im->xq = image(bxq);
+                im->xs = image(bxs);
+                return true;
+            };
+
+            Img ia, ib, ic;
+            // A: rollback (v0.19 kernels; y_discard must be ignored => y written). B: v20, y kept. C: v20, y discarded
+            // and pre-poisoned with BF16 NaN (Prompt sc.y): hc_x must not depend on y's prior contents.
+            if (!run(true, true, false, &ia) || !run(false, false, false, &ib) || !run(false, true, true, &ic)) {
+                return;
+            }
+            ++cases;
+            bool ok_case = true;
+            if (ia.handled != expect_handled || ib.handled != expect_handled || ic.handled != expect_handled) {
+                ++bad_handled;
+                ok_case = false;
+            }
+            const bool     raw_v2  = expect_handled && rows >= 32u; // raw-BF16 path (Path B) + vec8 V2 / v20 epilogue
+            const uint64_t e_quant = expect_handled ? 1u : 0u;
+            const uint64_t e_epi   = raw_v2 ? 1u : 0u;
+            v20_epi += raw_v2 ? 1u : 0u;
+            if (ia.d != P20Counts{} || ib.d[0] != e_epi || ib.d[1] != 0u || ib.d[2] != e_quant || ib.d[3] != 0u ||
+                ic.d != ib.d) {
+                ++bad_path;
+                ok_case = false;
+            }
+            // (1) v20 (y kept) == rollback: y, hc_x, x_fp8, x_scale full images (incl. guards / untouched pads).
+            if (ia.y != ib.y || ia.hc != ib.hc || ia.xq != ib.xq || ia.xs != ib.xs) {
+                ++bad_bits;
+                ok_case = false;
+            }
+            // (2) sc.y independence: discarded + poisoned y => hc_x / x_fp8 / x_scale still == rollback, y guard intact,
+            //     and without hc_fuse y_discard is ignored (every row's n columns == rollback, pads keep the poison).
+            bool indep = ia.hc == ic.hc && ia.xq == ic.xq && ia.xs == ic.xs && p20_all_sentinel(ic.y, size_t(ybytes));
+            if (!g.hc) {
+                for (uint32_t r = 0u; r < rows && indep; ++r) {
+                    const size_t o = size_t(r) * ys * 2u;
+                    indep          = std::memcmp(ic.y.data() + o, ia.y.data() + o, size_t(n) * 2u) == 0;
+                    for (uint32_t c = n; c < ys && indep; ++c) {
+                        uint16_t v = 0u;
+                        std::memcpy(&v, ic.y.data() + o + size_t(c) * 2u, 2u);
+                        indep = v == kP20Poison;
+                    }
+                }
+            }
+            if (!indep) {
+                ++bad_indep;
+                ok_case = false;
+            }
+            // (3) the y store really is elided on the v20 hc_fuse path (y keeps the in-place raw D, != scaled y).
+            if (g.hc && raw_v2 && ic.y == ia.y) {
+                ++bad_elide;
+                ok_case = false;
+            }
+            if (!ok_case && first_bad.empty()) {
+                first_bad = fmt(" (first: n=%u k=%u hc=%d ypad=%u rows=%u)", n, k, int(g.hc), g.ypad, rows);
+            }
+        }
+    }
+    check(bad_bits == 0u && bad_handled == 0u,
+          "fp8row_gemm_mma v20 (quant_v20 + epilogue_bf16_v20) == STATOR_NO_V20_HC_EPI_V2=1 bitwise: y, hc_x, x_fp8, "
+          "x_scale full images over %zu cases (rows 16..256, n 2048/2064/4096/6144, HcWrite +-Inf/NaN/subnormal hc_x, "
+          "+-0 inj, padded y, n %% 16 != 0 declined) diffs=%zu handled-mismatches=%zu%s",
+          cases, bad_bits, bad_handled, first_bad.c_str());
+    check(bad_indep == 0u && bad_elide == 0u,
+          "Prompt sc.y independence: hc_fuse + y_discard + NaN-poisoned y => hc_x / x_fp8 / x_scale == rollback, y guard "
+          "intact, y_discard ignored without hc_fuse, y store elided on the v20 path: indep-diffs=%zu elide-misses=%zu",
+          bad_indep, bad_elide);
+    check(bad_path == 0u && v20_epi > 0u,
+          "fp8row_gemm_mma v20 path selection (live toggle; epilogue_v20 iff rows >= 32 raw-BF16 V2, quant_v20 iff "
+          "handled; rollback launches none): %zu v20-epilogue cases, mismatches=%zu", v20_epi, bad_path);
+}
+
+// ---- fp8row_gemm_mma hw.up + hc_mix epilogue (hc_mix_fuse, HC = 4) -------------------------------------------------
+void p20_mix() {
+    constexpr uint32_t        HC = 4u, Rk = 256u;
+    static constexpr uint32_t kD[]    = {2048u, 1032u}; // Qwen4 D; 129 col-vectors => partial 128-thread CTA
+    static constexpr uint32_t kRows[] = {16u, 31u, 32u, 33u, 64u, 129u, 256u};
+    size_t      cases = 0u, bad_bits = 0u, bad_path = 0u, bad_handled = 0u, v20_cases = 0u;
+    std::string first_bad;
+    for (const uint32_t D : kD) {
+        const uint32_t W   = HC * D;
+        const Buf      bw  = buf_from(re4m3(size_t(W) * Rk));
+        auto           rsh = rf32(W, 0.01f, 0.25f);
+        rsh[0]             = 0.0f;
+        rsh[3]             = 1.0e-40f;
+        rsh[9]             = 3.0e4f;
+        const Buf brs      = buf_from(rsh);
+        auto      wnh      = rbf16(W, -0.5f, 0.5f);
+        wnh[0]             = 0xBF80u; // -1 => (1 + w) = +0
+        wnh[2]             = 0x8000u;
+        const Buf bwn      = buf_from(wnh);
+        for (const uint32_t rows : kRows) {
+            auto ah = rbf16(size_t(rows) * Rk, -1.0f, 1.0f);
+            p20_edge_rows(ah, rows, Rk, Rk, false);
+            const Buf bha = buf_from(ah);
+            auto      xh  = rbf16(size_t(rows) * W, -2.0f, 2.0f);
+            p20_edge_rows(xh, rows, W, W, true);
+            const Buf bhx  = buf_from(xh);
+            const Buf bnrm = buf_from(xh); // the kFromRs = false variant reads it as `normed`
+            auto      rh   = rf32(size_t(rows) * HC, 0.05f, 4.0f);
+            rh[1]          = 0.0f;
+            rh[2]          = kInf;
+            const Buf      bhr    = buf_from(rh);
+            const uint64_t obytes = uint64_t(rows) * D * 2u;
+            const Buf      bo     = make_buf(obytes + kP20Guard);
+            const Buf      bxq    = make_buf(uint64_t(rows) * Rk + kP20Guard);
+            const Buf      bxs    = make_buf(uint64_t(rows) * 4u + kP20Guard);
+            const Buf      braw   = make_buf(uint64_t(rows) * W * 4u);
+            for (const bool from_rs : {true, false}) {
+                struct Img {
+                    std::vector<uint8_t> o, xq, xs;
+                    bool                 handled = false;
+                    P20Counts            d{};
+                };
+                auto run = [&](bool rollback, Img* im) -> bool {
+                    for (const Buf* b : {&bo, &bxq, &bxs}) {
+                        std::memset(b->h(), kSentinel, size_t(b->bytes()));
+                    }
+                    p17_set_flag(f8r::kHcEpiV2DisableEnv, rollback);
+                    const P20Counts before = p20_counts();
+                    if (!run_ok("prop_p20_mix", [&](CudaStream& cs) {
+                            f8r::Fp8RowGemvArgs a{};
+                            a.x              = bha.view();
+                            a.w              = bw.view();
+                            a.row_scale      = brs.view();
+                            a.x_fp8          = bxq.at(0u, uint64_t(rows) * Rk);
+                            a.x_scale        = bxs.at(0u, uint64_t(rows) * 4u);
+                            a.raw_f32        = braw.view();
+                            a.rows           = rows;
+                            a.n              = W;
+                            a.k              = Rk;
+                            a.hc_mix_fuse    = true;
+                            a.hc_mix_normed  = bnrm.view();
+                            a.hc_mix_out     = bo.at(0u, obytes);
+                            a.hc_mix_d_model = D;
+                            a.hc_mix_count   = HC;
+                            if (from_rs) {
+                                a.hc_mix_from_rs = true;
+                                a.hc_mix_x       = bhx.view();
+                                a.hc_mix_rs      = bhr.view();
+                                a.hc_mix_w_norm  = bwn.view();
+                            }
+                            Status pe;
+                            im->handled = f8r::fp8row_gemm_mma(cs, a, &pe);
+                            return pe;
+                        })) {
+                        return false;
+                    }
+                    const P20Counts after = p20_counts();
+                    for (size_t i = 0u; i < after.size(); ++i) {
+                        im->d[i] = after[i] - before[i];
+                    }
+                    im->o  = image(bo);
+                    im->xq = image(bxq);
+                    im->xs = image(bxs);
+                    return true;
+                };
+                Img i0, i1;
+                if (!run(true, &i0) || !run(false, &i1)) {
+                    return;
+                }
+                ++cases;
+                const bool expect = rows >= 32u; // hc_mix_fuse needs the raw-BF16 path (rows >= 32)
+                v20_cases += expect ? 1u : 0u;
+                if (i0.handled != expect || i1.handled != expect ||
+                    (expect && p20_all_sentinel(std::vector<uint8_t>(i0.o.begin(), i0.o.begin() + 2), 0u))) {
+                    ++bad_handled;
+                }
+                const P20Counts e1{0u, 0u, expect ? 1u : 0u, expect ? 1u : 0u};
+                if (i0.d != P20Counts{} || i1.d != e1) {
+                    ++bad_path;
+                }
+                if (i0.o != i1.o || i0.xq != i1.xq || i0.xs != i1.xs || !p20_all_sentinel(i1.o, size_t(obytes))) {
+                    ++bad_bits;
+                    if (first_bad.empty()) {
+                        first_bad = fmt(" (first: D=%u rows=%u from_rs=%d)", D, rows, int(from_rs));
+                    }
+                }
+            }
+        }
+    }
+    check(bad_bits == 0u,
+          "hc_mix_v20 (hw.up + hc_mix epilogue) == STATOR_NO_V20_HC_EPI_V2=1 bitwise (x_in out, x_fp8, x_scale full "
+          "images) over %zu cases (D 2048 / 1032, rows 16..256, from_rs + normed, +-Inf/NaN/subnormal x, rs 0 / Inf, "
+          "w_norm -1 / -0, row_scale 0 / subnormal) diffs=%zu%s",
+          cases, bad_bits, first_bad.c_str());
+    check(bad_handled == 0u && bad_path == 0u && v20_cases > 0u,
+          "hc_mix_v20: handled iff rows >= 32 both ways, v20 launched iff enabled (live), rollback launches none: "
+          "handled-mismatches=%zu path-mismatches=%zu", bad_handled, bad_path);
+}
+
+void prop_p20_hc_epi() {
+    section("P20_hc_epi: v0.20 HC_EPI_V2 prefill quant / norm-quant-inj / FP8 epilogue (0-bit vs rollback, live "
+            "toggle, sc.y independence, localSizeBytes == 0, numRegs <= 128)");
+    const EnvSave sv_v20(f8r::kHcEpiV2DisableEnv);
+    const EnvSave sv_tc(f8r::kTcDisableEnv);
+    const EnvSave sv_hcf(f8r::kHcFuseDisableEnv);
+    const EnvSave sv_ov(f8r::kOuterVecDisableEnv);
+    const EnvSave sv_at(f8r::kFp8AutotuneDisableEnv);
+    const EnvSave sv_rb("STATOR_NO_V14_FP8_RAW_BF16");
+    const EnvSave sv_e2("STATOR_NO_V19_FP8_EPILOGUE_V2");
+    const EnvSave sv_qr("STATOR_NO_V13_FP8_QUANT_REG");
+    unsetenv(f8r::kTcDisableEnv);
+    unsetenv(f8r::kHcFuseDisableEnv);
+    unsetenv("STATOR_NO_V14_FP8_RAW_BF16");
+    unsetenv("STATOR_NO_V19_FP8_EPILOGUE_V2");
+    unsetenv("STATOR_NO_V13_FP8_QUANT_REG");
+    setenv(f8r::kOuterVecDisableEnv, "1", 1);    // force the raw-BF16 Path B (the v20 epilogue's home)
+    setenv(f8r::kFp8AutotuneDisableEnv, "1", 1); // deterministic heuristic cuBLASLt algo across runs
+    p20_toggle();
+    p20_attrs();
+    p20_quant();
+    p20_hnq();
+    p20_gemm();
+    p20_mix();
+}
+
 bool parse_u64(const char* s, uint64_t* out) {
     char*                    end = nullptr;
     const unsigned long long v   = std::strtoull(s, &end, 0);
@@ -4169,6 +4797,7 @@ int main(int argc, char** argv) {
     prop_v12_tc_prefill();
     prop_p17_gdn();
     prop_p18_qsa();
+    prop_p20_hc_epi();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");
