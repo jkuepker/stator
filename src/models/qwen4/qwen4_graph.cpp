@@ -1045,7 +1045,15 @@ struct Qwen4Engine::Impl {
         GatedNormArgs gn{};
         gn.x = sc.gout.view(); gn.z = sc.z.view(); gn.w = G.norm; gn.y = sc.gnorm.view(); gn.rows = rows;
         gn.heads = Hv; gn.dim = 128;
-        Q4_TRY(k.rmsnorm_gated(*stream, gn));
+        bool norm_done = false;
+        if (tc && rows >= 16u) {
+            Status pe;
+            norm_done = prefill::prefill_rmsnorm_gated(*stream, gn, &pe);
+            if (!norm_done && !pe.ok()) return pe;
+        }
+        if (!norm_done) {
+            Q4_TRY(k.rmsnorm_gated(*stream, gn));
+        }
         return gemv(sc.gnorm.view(), G.out, sc.y.view(), rows, D, Hv * 128u, /*hc_fuse=*/true, false, tc);
     }
 
