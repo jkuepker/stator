@@ -2334,78 +2334,88 @@ __device__ __forceinline__ void qw4n_v18_dot(const Qw4nV18Mat (&mats)[NM][N], co
 // v0.19.0 rows 5..6 (STATOR_NO_V19_R56_V18_EXACT rollback): N = kNvfp4V19GemvNLarge (1) and the activation-outer loop
 // order (8 dequantized weights + one 8-element activation octet live instead of R octets: no spill at R = 6), BITWISE
 // == the weight-outer order (see qw4n_v18_body). Rows 1..4 keep N = kNvfp4V18GemvN, weight-outer (v0.18.0 codegen).
-// v0.20 rows 7..8 (STATOR_NO_V20_R78_V18_EXACT rollback): the identical rows-5..6 codegen path (kR56 == NR > 4): N = 1,
-// x-outer, live set 8 weights + 8 activations + 2 NR (<= 16) accumulators + the 1 x 1 prefetch pipe (no spill).
+// v0.20 rows 7..8 (STATOR_NO_V20_R78_V18_EXACT rollback): qw4n_v20_gemv_rows (below): the v0.19.0 half-quarter body
+// (N = 1, 4 + 4 dequant / activation floats, weight bases + epilogue values in __shared__, nothing of the selected
+// partition held across the pass loop) => STACK:0 / LOCAL:0. BITWISE == the rows-5..6 x-outer path.
+template <uint32_t NR>
+__device__ __forceinline__ void qw4n_v20_gemv_rows(uint4* sx, const uint16_t* x, uint16_t* hc_x,
+                                                   const uint16_t* hc_inj, const Qw4NvxV16P& p);
+
 template <uint32_t NR>
 __launch_bounds__(kQw4V16Threads, 2)
 __global__ void qw4_nvfp4_gemv_v18(const uint16_t* x, uint16_t* hc_x, const uint16_t* hc_inj, Qw4NvxV16P p) {
     static_assert(NR >= 1u && NR <= ::stator::qwen4::nvfp4::detail::kNvfp4V20MaxRows, "V2 GEMV serves rows 1..8");
-    constexpr bool     kR56 = NR > ::stator::qwen4::nvfp4::detail::kNvfp4V18MaxRows;
-    // == nvfp4_v18_gemv_n(NR) (host function: the device code reads only the constants).
-    constexpr uint32_t N    = kR56 ? ::stator::qwen4::nvfp4::detail::kNvfp4V19GemvNLarge
-                                   : ::stator::qwen4::nvfp4::detail::kNvfp4V18GemvN;
     extern __shared__ uint4 sx[];
-
-    Qw4NvxV16Proj pr   = p.proj[0];
-    uint32_t      blk0 = 0u;
+    if constexpr (NR > ::stator::qwen4::nvfp4::detail::kNvfp4V19MaxRows) {
+        qw4n_v20_gemv_rows<NR>(sx, x, hc_x, hc_inj, p); // rows 7..8
+    } else { // rows 1..6 (v0.18.0 / v0.19.0 codegen, unchanged)
+        constexpr bool     kR56 = NR > ::stator::qwen4::nvfp4::detail::kNvfp4V18MaxRows;
+        // == nvfp4_v18_gemv_n(NR) (host function: the device code reads only the constants).
+        constexpr uint32_t N    = kR56 ? ::stator::qwen4::nvfp4::detail::kNvfp4V19GemvNLarge
+                                       : ::stator::qwen4::nvfp4::detail::kNvfp4V18GemvN;
+        Qw4NvxV16Proj      pr   = p.proj[0];
+        uint32_t           blk0 = 0u;
 #pragma unroll
-    for (uint32_t i = 1u; i < ::stator::qwen4::nvfp4::kNvfp4MultiMaxProj; ++i) {
-        if (i < p.n_proj && blockIdx.x >= p.proj[i - 1u].blk_end) { // block-uniform
-            blk0 = p.proj[i - 1u].blk_end;
-            pr   = p.proj[i];
-        }
-    }
-    const uint32_t L  = pr.lanes; // 2..32
-    const uint32_t G  = kQw4V16Threads / L;
-    const uint32_t li = threadIdx.x & (L - 1u);
-    const uint32_t n0 = (blockIdx.x - blk0) * (N * G) + threadIdx.x / L;
-    Qw4nV18Mat     mats[1][N];
-#pragma unroll
-    for (uint32_t j = 0u; j < N; ++j) {
-        // tail rows recompute the last row (never stored)
-        mats[0][j] = qw4n_v18_mat(pr.w, pr.s_block, qw4_minu(n0 + j * G, pr.n - 1u), p.k);
-    }
-    Qw4nV18Pipe<1u, N> pf;
-    qw4n_v18_prefetch<1u, N>(mats, li, p.k >> 5, pf); // in flight across the staging barrier
-    const Qw4nV18XoffStride xof{p.x_stride}; // row a at a * x_stride (recomputed per use, no NR-entry array)
-    const uint32_t          mode = qw4n_v18_stage<NR>(sx, x, xof, p.k);
-    const Qw4nV16X          xc   = qw4n_v18_xsrc<NR>(sx, x, xof, p.k);
-    float                   v[1][N][NR];
-    qw4n_v18_dot<1u, N, NR, kR56>(mats, xc, xof, mode, li, L, pf, v); // x-outer only for rows 5..8
-    if (li != 0u) {
-        return; // only group lane 0 holds the row totals
-    }
-    const float ts = (pr.s_tensor != nullptr) ? pr.s_tensor[0] : pr.tensor_scale;
-#pragma unroll
-    for (uint32_t j = 0u; j < N; ++j) {
-        const uint32_t n = n0 + j * G;
-        if (n >= pr.n) {
-            continue;
-        }
-        if (p.out_f32 != 0u) {
-#pragma unroll
-            for (uint32_t a = 0u; a < NR; ++a) {
-                reinterpret_cast<float*>(pr.y)[uint64_t(a) * pr.y_stride + n] = __fmul_rn(v[0][j][a], ts);
+        for (uint32_t i = 1u; i < ::stator::qwen4::nvfp4::kNvfp4MultiMaxProj; ++i) {
+            if (i < p.n_proj && blockIdx.x >= p.proj[i - 1u].blk_end) { // block-uniform
+                blk0 = p.proj[i - 1u].blk_end;
+                pr   = p.proj[i];
             }
-        } else {
+        }
+        const uint32_t L  = pr.lanes; // 2..32
+        const uint32_t G  = kQw4V16Threads / L;
+        const uint32_t li = threadIdx.x & (L - 1u);
+        const uint32_t n0 = (blockIdx.x - blk0) * (N * G) + threadIdx.x / L;
+        Qw4nV18Mat     mats[1][N];
 #pragma unroll
-            for (uint32_t a = 0u; a < NR; ++a) {
-                reinterpret_cast<uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n] = qw4_f2bf(__fmul_rn(v[0][j][a], ts));
+        for (uint32_t j = 0u; j < N; ++j) {
+            // tail rows recompute the last row (never stored)
+            mats[0][j] = qw4n_v18_mat(pr.w, pr.s_block, qw4_minu(n0 + j * G, pr.n - 1u), p.k);
+        }
+        Qw4nV18Pipe<1u, N> pf;
+        qw4n_v18_prefetch<1u, N>(mats, li, p.k >> 5, pf); // in flight across the staging barrier
+        const Qw4nV18XoffStride xof{p.x_stride}; // row a at a * x_stride (recomputed per use, no NR-entry array)
+        const uint32_t          mode = qw4n_v18_stage<NR>(sx, x, xof, p.k);
+        const Qw4nV16X          xc   = qw4n_v18_xsrc<NR>(sx, x, xof, p.k);
+        float                   v[1][N][NR];
+        qw4n_v18_dot<1u, N, NR, kR56>(mats, xc, xof, mode, li, L, pf, v); // x-outer only for rows 5..6
+        if (li != 0u) {
+            return; // only group lane 0 holds the row totals
+        }
+        const float ts = (pr.s_tensor != nullptr) ? pr.s_tensor[0] : pr.tensor_scale;
+#pragma unroll
+        for (uint32_t j = 0u; j < N; ++j) {
+            const uint32_t n = n0 + j * G;
+            if (n >= pr.n) {
+                continue;
             }
-            if (p.hc_fuse != 0u) {
-                // Same ptxas 13.0.88 sm_121a uniform-ULEA workaround as qw4_nvfp4_gemv_v16 (rolled row loop, walked
-                // hc_inj row pointer): unrolled power-of-2 row offsets on `hc_inj` lose the high 32 address bits.
-                const uint16_t* inj_row = hc_inj;
-#pragma unroll 1
+            if (p.out_f32 != 0u) {
+#pragma unroll
                 for (uint32_t a = 0u; a < NR; ++a) {
-                    const float yv = qw4_bf2f(reinterpret_cast<const uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n]);
+                    reinterpret_cast<float*>(pr.y)[uint64_t(a) * pr.y_stride + n] = __fmul_rn(v[0][j][a], ts);
+                }
+            } else {
+#pragma unroll
+                for (uint32_t a = 0u; a < NR; ++a) {
+                    reinterpret_cast<uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n] =
+                        qw4_f2bf(__fmul_rn(v[0][j][a], ts));
+                }
+                if (p.hc_fuse != 0u) {
+                    // Same ptxas 13.0.88 sm_121a uniform-ULEA workaround as qw4_nvfp4_gemv_v16 (rolled row loop,
+                    // walked hc_inj row pointer): unrolled power-of-2 row offsets on `hc_inj` lose the high 32 bits.
+                    const uint16_t* inj_row = hc_inj;
 #pragma unroll 1
-                    for (uint32_t s = 0u; s < p.hc_count; ++s) {
-                        const uint64_t xi  = uint64_t(a) * p.hc_row_stride + uint64_t(s) * pr.n + n;
-                        const float    inj = qw4_bf2f(inj_row[s]);
-                        hc_x[xi]           = qw4_hc_write_elem(hc_x[xi], yv, inj);
+                    for (uint32_t a = 0u; a < NR; ++a) {
+                        const float yv =
+                            qw4_bf2f(reinterpret_cast<const uint16_t*>(pr.y)[uint64_t(a) * pr.y_stride + n]);
+#pragma unroll 1
+                        for (uint32_t s = 0u; s < p.hc_count; ++s) {
+                            const uint64_t xi  = uint64_t(a) * p.hc_row_stride + uint64_t(s) * pr.n + n;
+                            const float    inj = qw4_bf2f(inj_row[s]);
+                            hc_x[xi]           = qw4_hc_write_elem(hc_x[xi], yv, inj);
+                        }
+                        inj_row += p.inj_stride;
                     }
-                    inj_row += p.inj_stride;
                 }
             }
         }
@@ -2511,8 +2521,9 @@ __device__ __forceinline__ void qw4n_v18_down_rows(const Qw4nV18Mat (&mats)[1][N
 }
 
 // ===============================================================================================================
-// v0.19.0 rows 5..6 routed-expert engine (qw4_nvfp4_moe_{gate_up,down}_v18<5 | 6> ONLY; the MAX_R <= 4 kernels and
-// qw4_nvfp4_gemv_v18<*> never reach this code). Same lanes / pass schedule / prefetch pipe / scale shuffles /
+// v0.19.0 rows 5..6 routed-expert engine (qw4_nvfp4_moe_{gate_up,down}_v18<5..8>, and since v0.20 also
+// qw4_nvfp4_gemv_v18<7 | 8>; the MAX_R <= 4 kernels and gemv_v18<1..6> never reach this code). Same lanes / pass
+// schedule / prefetch pipe / scale shuffles /
 // reduction as qw4n_v18_body + qw4n_v18_reduce with N = 1; register-pressure changes only (STACK:0 / LOCAL:0 under
 // __launch_bounds__(256, 2), i.e. <= 128 registers):
 //   (a) weight row pointers are NOT held across the pass loop: thread 0 publishes the expert's per-matrix byte bases
@@ -2617,8 +2628,11 @@ __device__ __forceinline__ void qw4n_v19_x4(const Qw4nV16X& xc, uint64_t go, uin
 }
 
 // qw4n_v18_body<NM, 1, NR, MODE, *> with (a) + (b): v[m][0][a] = acc0 + acc1 (BITWISE identical per lane).
-template <uint32_t NM, uint32_t NR, uint32_t MODE>
-__device__ __forceinline__ void qw4n_v19_body(uint32_t row, const Qw4nV16X& xc, const uint64_t* xoff, uint32_t li,
+// v0.20: M0 = first published matrix (body matrix m reads qw4n_v19_mbase[2 (M0 + m) ..]; the rows-7..8 gate_up runs
+// gate (M0 = 0) then up (M0 = 1) as two NM = 1 bodies), xof = activation row offsets (== qw4n_v18_body's XOF: routed
+// experts Qw4nV18XoffSmem == meta.xoff[a], GEMV Qw4nV18XoffStride == a * x_stride), read in kQw4V16XGlb mode only.
+template <uint32_t NM, uint32_t NR, uint32_t MODE, uint32_t M0 = 0u, typename XOF>
+__device__ __forceinline__ void qw4n_v19_body(uint32_t row, const Qw4nV16X& xc, const XOF& xof, uint32_t li,
                                               uint32_t L, Qw4nV18Pipe<NM, 1u>& pf, float (&v)[NM][1][NR]) {
     const uint32_t k       = xc.k;
     const uint32_t nchunks = k >> 5;
@@ -2647,11 +2661,11 @@ __device__ __forceinline__ void qw4n_v19_body(uint32_t row, const Qw4nV16X& xc, 
         for (uint32_t m = 0u; m < NM; ++m) {
             if (even) { // superpass start: consume the prefetched word, prefetch the next superpass's
                 sw[m]      = pf.s[m][0];
-                pf.s[m][0] = (2u * si < nchunks) ? __ldcs(qw4n_v19_sb(m, row, k) + si) : 0u;
+                pf.s[m][0] = (2u * si < nchunks) ? __ldcs(qw4n_v19_sb(M0 + m, row, k) + si) : 0u;
             }
             qc[m] = pf.q[m][0];
             if (cn < nchunks) {
-                pf.q[m][0] = __ldcs(qw4n_v19_w(m, row, k) + cn);
+                pf.q[m][0] = __ldcs(qw4n_v19_w(M0 + m, row, k) + cn);
             }
         }
         // == qw4n_v18_body: executed by every lane (converged shuffles), also past the row end.
@@ -2700,7 +2714,7 @@ __device__ __forceinline__ void qw4n_v19_body(uint32_t row, const Qw4nV16X& xc, 
 #pragma unroll
                         for (uint32_t a = 0u; a < NR; ++a) {
                             float xf[4];
-                            qw4n_v19_x4<MODE>(xc, (MODE == kQw4V16XGlb) ? xoff[a] : 0ull, a * rs, (xc.x16 >> a) & 1u,
+                            qw4n_v19_x4<MODE>(xc, (MODE == kQw4V16XGlb) ? xof(a) : 0ull, a * rs, (xc.x16 >> a) & 1u,
                                               c, q, h, xf);
                             float s = (q < 2u) ? a0[m][a] : a1[m][a];
 #pragma unroll
@@ -2728,16 +2742,16 @@ __device__ __forceinline__ void qw4n_v19_body(uint32_t row, const Qw4nV16X& xc, 
 }
 
 // Body for the block's activation mode + the v0.18.0 reduction (== qw4n_v18_dot with N = 1).
-template <uint32_t NM, uint32_t NR>
-__device__ __forceinline__ void qw4n_v19_dot(uint32_t row, const Qw4nV16X& xc, const uint64_t* xoff, uint32_t mode,
+template <uint32_t NM, uint32_t NR, uint32_t M0 = 0u, typename XOF>
+__device__ __forceinline__ void qw4n_v19_dot(uint32_t row, const Qw4nV16X& xc, const XOF& xof, uint32_t mode,
                                              uint32_t li, uint32_t L, Qw4nV18Pipe<NM, 1u>& pf,
                                              float (&v)[NM][1][NR]) {
     if (mode == kQw4V16XF32) {
-        qw4n_v19_body<NM, NR, kQw4V16XF32>(row, xc, xoff, li, L, pf, v);
+        qw4n_v19_body<NM, NR, kQw4V16XF32, M0>(row, xc, xof, li, L, pf, v);
     } else if (mode == kQw4V16XBF16) {
-        qw4n_v19_body<NM, NR, kQw4V16XBF16>(row, xc, xoff, li, L, pf, v);
+        qw4n_v19_body<NM, NR, kQw4V16XBF16, M0>(row, xc, xof, li, L, pf, v);
     } else {
-        qw4n_v19_body<NM, NR, kQw4V16XGlb>(row, xc, xoff, li, L, pf, v);
+        qw4n_v19_body<NM, NR, kQw4V16XGlb, M0>(row, xc, xof, li, L, pf, v);
     }
     qw4n_v18_reduce<NM, 1u, NR>(v, L);
 }
@@ -2748,9 +2762,10 @@ __device__ __forceinline__ void qw4n_v19_gate_up_rows(uint32_t row, const uint4*
                                                       const Qw4nV16Meta& meta, uint32_t mode, uint32_t k, uint32_t li,
                                                       uint32_t L, Qw4nV18Pipe<2u, 1u>& pf, const float (&s_st)[2],
                                                       uint32_t K, uint32_t d_ff, uint16_t* h) {
-    const Qw4nV16X xc = qw4n_v18_xsrc<NR>(sx, x, Qw4nV18XoffSmem{meta.xoff}, k);
-    float          v[2][1][NR];
-    qw4n_v19_dot<2u, NR>(row, xc, meta.xoff, mode, li, L, pf, v);
+    const Qw4nV18XoffSmem xof{meta.xoff};
+    const Qw4nV16X        xc = qw4n_v18_xsrc<NR>(sx, x, xof, k);
+    float                 v[2][1][NR];
+    qw4n_v19_dot<2u, NR>(row, xc, xof, mode, li, L, pf, v);
     if (li != 0u) {
         return; // only group lane 0 holds the row totals
     }
@@ -2779,9 +2794,10 @@ __device__ __forceinline__ void qw4n_v19_down_rows(uint32_t row, const uint4* sx
                                                    const Qw4nV16Meta& meta, uint32_t mode, uint32_t k, uint32_t li,
                                                    uint32_t L, Qw4nV18Pipe<1u, 1u>& pf, uint32_t K, uint32_t d_model,
                                                    const uint16_t* wts, uint16_t* y) {
-    const Qw4nV16X xc = qw4n_v18_xsrc<NR>(sx, hsrc, Qw4nV18XoffSmem{meta.xoff}, k);
-    float          v[1][1][NR];
-    qw4n_v19_dot<1u, NR>(row, xc, meta.xoff, mode, li, L, pf, v);
+    const Qw4nV18XoffSmem xof{meta.xoff};
+    const Qw4nV16X        xc = qw4n_v18_xsrc<NR>(sx, hsrc, xof, k);
+    float                 v[1][1][NR];
+    qw4n_v19_dot<1u, NR>(row, xc, xof, mode, li, L, pf, v);
     if (li != 0u) {
         return; // only group lane 0 holds the row totals
     }
@@ -2833,11 +2849,189 @@ __device__ __forceinline__ void qw4n_v19_down_any(uint32_t n_act, uint32_t row, 
     }
 }
 
+// ===============================================================================================================
+// v0.20 rows 7..8 routed gate_up (qw4_nvfp4_moe_gate_up_v18<7 | 8> ONLY; MAX_R <= 6 kernels never reach this code).
+// gate and up run as two SEQUENTIAL NM = 1 half-quarter dots (the down_v18<7 | 8> body, M0 = 0 then M0 = 1) instead
+// of one NM = 2 dot: live across each pass loop 2 NR accumulators + the 1-matrix pipe (pf / qc / sw / hs) instead
+// of 4 NR + the 2-matrix pipe (NR = 8: 27 fewer live registers => STACK:0 / LOCAL:0 at <= 128). Every (matrix, row)
+// chain keeps its fmaf sequence and its L-lane reduction (the matrix interleave was schedule only) => BITWISE ==
+// qw4n_v19_gate_up_rows. Same activation reads, same weight / scale loads (up's pass 0 issued after the gate dot
+// with the qw4n_v18_prefetch predicates), no extra barrier.
+// The gate value is NOT held in registers across the up dot: rA(silu(rA(g * st_gate))) is a BF16 value by definition
+// (qw4_rA == qw4_bf2f o qw4_f2bf), so the storing lane writes b = qw4_f2bf(silu(rA(g * st_gate))) into its own h
+// element and re-reads it after the up dot (volatile: never forwarded into a register across the loop); qw4_bf2f(b)
+// is BITWISE the in-register qw4_rA(qw4_silu(g)) (incl. NaN / inf / -0). Each h element has exactly one writer
+// (the expert's row owner), read back by the same thread (program order).
+// ===============================================================================================================
+template <uint32_t NR>
+__device__ __forceinline__ void qw4n_v20_gate_up_rows(uint32_t row, const uint4* sx, const uint16_t* x,
+                                                      const Qw4nV16Meta& meta, uint32_t mode, uint32_t k, uint32_t li,
+                                                      uint32_t L, Qw4nV18Pipe<1u, 1u>& pf, const float (&s_st)[2]) {
+    const Qw4nV18XoffSmem xof{meta.xoff};
+    const Qw4nV16X        xc = qw4n_v18_xsrc<NR>(sx, x, xof, k);
+    {
+        float vg[1][1][NR];
+        qw4n_v19_dot<1u, NR, 0u>(row, xc, xof, mode, li, L, pf, vg); // gate (pass 0 prefetched by the kernel)
+        if (li == 0u) { // only group lane 0 holds the row totals
+            const uint32_t n      = blockIdx.x * (kQw4V16Threads / L) + threadIdx.x / L; // == the kernel's n0 (N = 1)
+            const uint32_t K_ep   = static_cast<const volatile uint32_t*>(qw4n_v19_kdff)[0];
+            const uint32_t dff_ep = static_cast<const volatile uint32_t*>(qw4n_v19_kdff)[1];
+            if (n < dff_ep) {
+                uint16_t* const h_ep =
+                    reinterpret_cast<uint16_t*>(static_cast<const volatile uint64_t*>(&qw4n_v19_h_ptr)[0]);
+                const volatile float* ss  = s_st;
+                const float           stg = ss[0];
+#pragma unroll
+                for (uint32_t a = 0u; a < NR; ++a) {
+                    const float g = qw4_rA(__fmul_rn(vg[0][0][a], stg));
+                    h_ep[(uint64_t(meta.act_r[a]) * K_ep + meta.act_slot[a]) * dff_ep + n] = qw4_f2bf(qw4_silu(g));
+                }
+            }
+        }
+    }
+    // up: pass-0 chunk li / superpass-0 scale word li (== qw4n_v18_prefetch for matrix 1).
+    const uint32_t nchunks = k >> 5;
+    pf.q[0][0] = (li < nchunks) ? __ldcs(qw4n_v19_w(1u, row, k) + li) : make_uint4(0u, 0u, 0u, 0u);
+    pf.s[0][0] = (2u * li < nchunks) ? __ldcs(qw4n_v19_sb(1u, row, k) + li) : 0u;
+    float vu[1][1][NR];
+    qw4n_v19_dot<1u, NR, 1u>(row, xc, xof, mode, li, L, pf, vu);
+    if (li != 0u) {
+        return; // only group lane 0 holds the row totals
+    }
+    const uint32_t n      = blockIdx.x * (kQw4V16Threads / L) + threadIdx.x / L; // == the kernel's n0 (N = 1)
+    const uint32_t K_ep   = static_cast<const volatile uint32_t*>(qw4n_v19_kdff)[0];
+    const uint32_t dff_ep = static_cast<const volatile uint32_t*>(qw4n_v19_kdff)[1];
+    if (n >= dff_ep) {
+        return;
+    }
+    uint16_t* const          h_ep = reinterpret_cast<uint16_t*>(static_cast<const volatile uint64_t*>(&qw4n_v19_h_ptr)[0]);
+    const volatile uint16_t* h_rd = h_ep;
+    const volatile float*    ss   = s_st;
+    const float              stu  = ss[1];
+#pragma unroll
+    for (uint32_t a = 0u; a < NR; ++a) {
+        const uint64_t i  = (uint64_t(meta.act_r[a]) * K_ep + meta.act_slot[a]) * dff_ep + n;
+        const float    gs = qw4_bf2f(static_cast<uint16_t>(h_rd[i])); // == qw4_rA(qw4_silu(g)) BITWISE
+        const float    u  = qw4_rA(__fmul_rn(vu[0][0][a], stu));
+        h_ep[i]           = qw4_f2bf(__fmul_rn(gs, u));
+    }
+}
+
+template <uint32_t NR, uint32_t MAX_R>
+__device__ __forceinline__ void qw4n_v20_gate_up_any(uint32_t n_act, uint32_t row, const uint4* sx, const uint16_t* x,
+                                                     const Qw4nV16Meta& meta, uint32_t mode, uint32_t k, uint32_t li,
+                                                     uint32_t L, Qw4nV18Pipe<1u, 1u>& pf, const float (&s_st)[2]) {
+    if constexpr (NR >= MAX_R) {
+        qw4n_v20_gate_up_rows<MAX_R>(row, sx, x, meta, mode, k, li, L, pf, s_st);
+    } else {
+        if (n_act == NR) { // block-uniform
+            qw4n_v20_gate_up_rows<NR>(row, sx, x, meta, mode, k, li, L, pf, s_st);
+        } else {
+            qw4n_v20_gate_up_any<NR + 1u, MAX_R>(n_act, row, sx, x, meta, mode, k, li, L, pf, s_st);
+        }
+    }
+}
+
+// ===============================================================================================================
+// v0.20 rows 7..8 GEMV (qw4_nvfp4_gemv_v18<7 | 8> ONLY): the v0.19.0 half-quarter body (NM = 1, M0 = 0) instead of
+// qw4n_v18_body<1, 1, NR, *, x-outer>: 4 + 4 dequant / activation floats instead of 8 + 8, no 64-bit row pointers
+// (selected partition's {w, s_block} in __shared__ qw4n_v19_mbase, row = min(n0, n - 1) => the SAME addresses as
+// qw4n_v18_mat), and no field of the selected partition live across the pass loop: thread 0 publishes {y, n,
+// y_stride, blk0, ts} (ts == s_tensor ? s_tensor[0] : tensor_scale, the same value the storing lanes read) before
+// staging; the storing lanes re-read them (volatile) after the dot. Published by the staging barrier (SMEM modes) or
+// one block-uniform barrier (kQw4V16XGlb: qw4n_v18_stage returns without one). Activation offsets a * x_stride
+// (Qw4nV18XoffStride, kQw4V16XGlb only). Per lane / reduction / epilogue BITWISE == the rows 5..6 x-outer path.
+// ===============================================================================================================
+__shared__ uint64_t qw4n_v20_gemv_y;     // selected partition's y
+__shared__ uint32_t qw4n_v20_gemv_ep[4]; // {n, y_stride, blk0, float bits of ts}
+
+template <uint32_t NR>
+__device__ __forceinline__ void qw4n_v20_gemv_rows(uint4* sx, const uint16_t* x, uint16_t* hc_x,
+                                                   const uint16_t* hc_inj, const Qw4NvxV16P& p) {
+    static_assert(::stator::qwen4::nvfp4::detail::kNvfp4V19GemvNLarge == 1u, "rows 7..8 GEMV: N == 1 (host grid)");
+    Qw4NvxV16Proj pr   = p.proj[0];
+    uint32_t      blk0 = 0u;
+#pragma unroll
+    for (uint32_t i = 1u; i < ::stator::qwen4::nvfp4::kNvfp4MultiMaxProj; ++i) {
+        if (i < p.n_proj && blockIdx.x >= p.proj[i - 1u].blk_end) { // block-uniform
+            blk0 = p.proj[i - 1u].blk_end;
+            pr   = p.proj[i];
+        }
+    }
+    const uint32_t L   = pr.lanes; // 2..32
+    const uint32_t li  = threadIdx.x & (L - 1u);
+    // N = 1: n0 == (blockIdx.x - blk0) * G + threadIdx.x / L; tail rows recompute the last row (never stored).
+    const uint32_t row = qw4_minu((blockIdx.x - blk0) * (kQw4V16Threads / L) + threadIdx.x / L, pr.n - 1u);
+    Qw4nV18Pipe<1u, 1u> pf;
+    {
+        const Qw4nV18Mat mats[1][1] = {{qw4n_v18_mat(pr.w, pr.s_block, row, p.k)}};
+        qw4n_v18_prefetch<1u, 1u>(mats, li, p.k >> 5, pf); // in flight across the staging barrier
+    }
+    if (threadIdx.x == 0u) {
+        qw4n_v19_mbase[0]    = reinterpret_cast<uint64_t>(pr.w);
+        qw4n_v19_mbase[1]    = reinterpret_cast<uint64_t>(pr.s_block);
+        qw4n_v20_gemv_y      = reinterpret_cast<uint64_t>(pr.y);
+        qw4n_v20_gemv_ep[0]  = pr.n;
+        qw4n_v20_gemv_ep[1]  = pr.y_stride;
+        qw4n_v20_gemv_ep[2]  = blk0;
+        qw4n_v20_gemv_ep[3]  = __float_as_uint((pr.s_tensor != nullptr) ? pr.s_tensor[0] : pr.tensor_scale);
+    }
+    const Qw4nV18XoffStride xof{p.x_stride}; // row a at a * x_stride (kQw4V16XGlb only)
+    const uint32_t          mode = qw4n_v18_stage<NR>(sx, x, xof, p.k);
+    if (mode == kQw4V16XGlb) { // block-uniform; the SMEM modes are published by the staging barrier
+        __syncthreads();
+    }
+    const Qw4nV16X xc = qw4n_v18_xsrc<NR>(sx, x, xof, p.k);
+    float          v[1][1][NR];
+    qw4n_v19_dot<1u, NR>(row, xc, xof, mode, li, L, pf, v);
+    if (li != 0u) {
+        return; // only group lane 0 holds the row totals
+    }
+    const volatile uint32_t* ep  = qw4n_v20_gemv_ep;
+    const uint32_t           pn  = ep[0];
+    const uint32_t           b0  = ep[2];
+    const uint32_t           n   = (blockIdx.x - b0) * (kQw4V16Threads / L) + threadIdx.x / L;
+    if (n >= pn) {
+        return;
+    }
+    const uint64_t ys = ep[1];
+    const float    ts = __uint_as_float(ep[3]);
+    void* const    y  = reinterpret_cast<void*>(static_cast<const volatile uint64_t*>(&qw4n_v20_gemv_y)[0]);
+    if (p.out_f32 != 0u) {
+#pragma unroll
+        for (uint32_t a = 0u; a < NR; ++a) {
+            reinterpret_cast<float*>(y)[uint64_t(a) * ys + n] = __fmul_rn(v[0][0][a], ts);
+        }
+    } else {
+#pragma unroll
+        for (uint32_t a = 0u; a < NR; ++a) {
+            reinterpret_cast<uint16_t*>(y)[uint64_t(a) * ys + n] = qw4_f2bf(__fmul_rn(v[0][0][a], ts));
+        }
+        if (p.hc_fuse != 0u) {
+            // Same ptxas 13.0.88 sm_121a uniform-ULEA workaround as qw4_nvfp4_gemv_v16 (rolled row loop, walked
+            // hc_inj row pointer): unrolled power-of-2 row offsets on `hc_inj` lose the high 32 address bits.
+            const uint16_t* inj_row = hc_inj;
+#pragma unroll 1
+            for (uint32_t a = 0u; a < NR; ++a) {
+                const float yv = qw4_bf2f(reinterpret_cast<const uint16_t*>(y)[uint64_t(a) * ys + n]);
+#pragma unroll 1
+                for (uint32_t s = 0u; s < p.hc_count; ++s) {
+                    const uint64_t xi  = uint64_t(a) * p.hc_row_stride + uint64_t(s) * pn + n;
+                    const float    inj = qw4_bf2f(inj_row[s]);
+                    hc_x[xi]           = qw4_hc_write_elem(hc_x[xi], yv, inj);
+                }
+                inj_row += p.inj_stride;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_nvfp4_moe_gate_up_v18<MAX_R> (R = 1..4, L = lanes <= 32): == qw4_nvfp4_moe_gate_up_v16<MAX_R> BITWISE.
 // v0.19.0: also MAX_R = 5, 6 (N = 1, x-outer; == qw4_nvfp4_moe_gate_up_v16<8> restricted to R rows, BITWISE).
-// v0.20: also MAX_R = 7, 8 (same v0.19.0 half-quarter engine: 2 x NR <= 16 + 16 accumulators, 4 + 4 dequant /
-// activation floats, weight bases in __shared__ qw4n_v19_mbase, epilogue metadata in __shared__ => STACK:0 / LOCAL:0).
+// v0.20: also MAX_R = 7, 8 (same v0.19.0 half-quarter engine, gate then up as two sequential NM = 1 dots
+// (qw4n_v20_gate_up_rows: 2 NR accumulators + a 1-matrix pipe live, == down_v18<7 | 8>), weight bases in __shared__
+// qw4n_v19_mbase, epilogue metadata in __shared__, gate value stashed exactly in h => STACK:0 / LOCAL:0).
 // Grid: (ceil(I / ((256 / L) * N)), R * k | k) x 256 threads, N = nvfp4_v18_gate_up_n(MAX_R) (2 for R = 1, else 1).
 // Order: expert id -> weight / scale prefetch (2 matrices x N rows) -> tensor scales -> meta barrier -> staging.
 // ---------------------------------------------------------------------------------------------------------------
@@ -2856,9 +3050,13 @@ __global__ void qw4_nvfp4_moe_gate_up_v18(const uint16_t* x, const int32_t* ids,
     if (!qw4n_v18_expert<MAX_R>(ids, union_ids, union_count, p, K, &e)) {
         return; // block-uniform
     }
-    const uint32_t L  = lanes; // 2..32
-    const uint32_t li = threadIdx.x & (L - 1u);
-    Qw4nV18Mat     mats[2][N];
+    // v0.20 rows 7..8: gate / up as two sequential NM = 1 dots (qw4n_v20_gate_up_rows) => only the gate matrix's
+    // pass 0 is prefetched across the barriers (up's is issued after the gate dot).
+    constexpr bool     kSplit = MAX_R > ::stator::qwen4::nvfp4::detail::kNvfp4V19MaxRows;
+    constexpr uint32_t NPF    = kSplit ? 1u : 2u;
+    const uint32_t     L      = lanes; // 2..32
+    const uint32_t     li     = threadIdx.x & (L - 1u);
+    Qw4nV18Mat         mats[NPF][N];
     {
         const uint32_t G  = kQw4V16Threads / L;
         const uint32_t n0 = blockIdx.x * (N * G) + threadIdx.x / L; // recomputed by the epilogue (not kept live)
@@ -2866,11 +3064,13 @@ __global__ void qw4_nvfp4_moe_gate_up_v18(const uint16_t* x, const int32_t* ids,
         for (uint32_t j = 0u; j < N; ++j) {
             const uint64_t row = uint64_t(e) * p.d_ff + qw4_minu(n0 + j * G, p.d_ff - 1u);
             mats[0][j]         = qw4n_v18_mat(w.w_gate, w.sb_gate, row, p.d_model);
-            mats[1][j]         = qw4n_v18_mat(w.w_up, w.sb_up, row, p.d_model);
+            if constexpr (!kSplit) {
+                mats[NPF - 1u][j] = qw4n_v18_mat(w.w_up, w.sb_up, row, p.d_model);
+            }
         }
     }
-    Qw4nV18Pipe<2u, N> pf;
-    qw4n_v18_prefetch<2u, N>(mats, li, p.d_model >> 5, pf); // in flight across the meta + staging barriers
+    Qw4nV18Pipe<NPF, N> pf;
+    qw4n_v18_prefetch<NPF, N>(mats, li, p.d_model >> 5, pf); // in flight across the meta + staging barriers
     if (threadIdx.x == 0u) {
         // Published by the __syncthreads() inside qw4n_v18_meta below (no extra barrier).
         s_st[0] = w.st_gate[e];
@@ -2936,7 +3136,11 @@ __global__ void qw4_nvfp4_moe_gate_up_v18(const uint16_t* x, const int32_t* ids,
         static_assert(N == 1u, "v0.19.0 / v0.20 rows 5..8: N == 1");
         // Expert-local row of mats[*][0] (the 64-bit `mats` die after the prefetch; the loop uses qw4n_v19_mbase).
         const uint32_t row = qw4_minu(blockIdx.x * (kQw4V16Threads / L) + threadIdx.x / L, p.d_ff - 1u);
-        qw4n_v19_gate_up_any<1u, MAX_R>(n_act, row, sx, x, meta, mode, p.d_model, li, L, pf, s_st, K, p.d_ff, h);
+        if constexpr (kSplit) { // v0.20 rows 7..8: K / d_ff / h read from qw4n_v19_kdff / qw4n_v19_h_ptr
+            qw4n_v20_gate_up_any<1u, MAX_R>(n_act, row, sx, x, meta, mode, p.d_model, li, L, pf, s_st);
+        } else {
+            qw4n_v19_gate_up_any<1u, MAX_R>(n_act, row, sx, x, meta, mode, p.d_model, li, L, pf, s_st, K, p.d_ff, h);
+        }
     }
 }
 

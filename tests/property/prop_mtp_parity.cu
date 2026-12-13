@@ -3148,7 +3148,7 @@ uint8_t v20_e4m3() {
 }
 
 std::vector<uint8_t> v20_bytes(uint64_t n, bool scales) {
-    std::vector<uint8_t> v(size_t(n));
+    std::vector<uint8_t> v(static_cast<size_t>(n));
     for (uint8_t& b : v) {
         b = scales ? v20_e4m3() : static_cast<uint8_t>(g_rng.u32()); // any E2M1 nibble (incl. code 8 = -0)
     }
@@ -3156,7 +3156,7 @@ std::vector<uint8_t> v20_bytes(uint64_t n, bool scales) {
 }
 
 std::vector<uint16_t> v20_acts(uint64_t n) {
-    std::vector<uint16_t> v(size_t(n));
+    std::vector<uint16_t> v(static_cast<size_t>(n));
     for (uint16_t& e : v) {
         e = v20_bf16();
     }
