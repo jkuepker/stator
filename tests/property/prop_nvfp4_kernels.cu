@@ -124,16 +124,16 @@ using stator::QuantKind;
 using stator::Status;
 using namespace stator::qwen4;
 
-// v0.20.0 BM = 128 W4A8 MoE hooks defined in qw4_nvfp4_mma.cu (not exported by qw4_nvfp4_dispatch.hpp; same pattern as
+// v0.20.0 MoE W4A8 V2 hooks defined in qw4_nvfp4_mma.cu (not exported by qw4_nvfp4_dispatch.hpp; same pattern as
 // tests/qwen4/test_qwen4_prefill_mma.cu for the v0.10.0 probes).
 namespace stator::qwen4::nvfp4::detail {
-bool   moe_bm128_enabled() noexcept;
-bool   device_supports_fp8_mma() noexcept;
-Status   launch_nvfp4_moe_w4a8_bm128_for_test(void* stream, const Nvfp4GroupLaunch& m, void* scratch,
-                                              uint64_t scratch_bytes);
-uint64_t nvfp4_moe_bm128_scratch_bytes(uint32_t rows, uint32_t d_model) noexcept;
-uint64_t nvfp4_moe_bm128_launches_for_test() noexcept;
-Status nvfp4_mma_v20_bm128_probe_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
+bool     moe_w4a8_v2_enabled() noexcept;
+bool     device_supports_fp8_mma() noexcept;
+Status   launch_nvfp4_moe_w4a8_v2_for_test(void* stream, const Nvfp4GroupLaunch& m, void* scratch,
+                                           uint64_t scratch_bytes);
+uint64_t nvfp4_moe_w4a8_v2_scratch_bytes(uint32_t rows, uint32_t d_model) noexcept;
+uint64_t nvfp4_moe_w4a8_v2_launches_for_test() noexcept;
+Status nvfp4_mma_v20_w4a8_v2_probe_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
                                           uint32_t* min_blocks_per_sm, uint32_t* n_kernels);
 } // namespace stator::qwen4::nvfp4::detail
 namespace nv = stator::qwen4::nvfp4;
@@ -6019,10 +6019,10 @@ void p17_e2e() {
     P17Env g_ar(nv::kMoeDownAresDisableEnv), g_rr(nv::kMoeRawRingDisableEnv), g_fast(nv::kW4a8FastDisableEnv);
     P17Env g_w8("STATOR_NO_V10_MOE_W4A8");
     unsetenv("STATOR_NO_V10_MOE_W4A8");
-    // v0.20.0: pin the BM = 64 kernels (BM = 128 is default-on for rows > 1024 and would otherwise take every
-    // combination below, comparing BM = 128 with itself); P21 covers BM = 128 vs this path end to end.
-    P17Env g_b128("STATOR_NO_V20_MOE_BM128");
-    setenv("STATOR_NO_V20_MOE_BM128", "1", 1);
+    // v0.20.0: pin the v0.17.0 kernels (W4A8 V2 is default-on for rows > 1024 and would otherwise replace ring_bm64
+    // gate_up in every combination below); P21 covers V2 vs this path end to end.
+    P17Env g_v2("STATOR_NO_V20_MOE_W4A8_V2");
+    setenv("STATOR_NO_V20_MOE_W4A8_V2", "1", 1);
     struct E2E {
         uint32_t E, topk, rows, D, I, pattern;
         bool     misalign_down; // down block scales only 2-byte aligned => ring declined (v0.10 kernel)
@@ -7096,11 +7096,11 @@ void prop_v19_prefill(uint32_t trials) {
 }
 
 // =================================================================================================================
-// P21 v0.20.0 MoE W4A8 BM = 128 (qw4_nvfp4_moe_mma_w4a8_bm128<gate_up | down>, rollback STATOR_NO_V20_MOE_BM128=1):
-// BITWISE == the BM = 64 W4A8 kernels, FP64-accurate within the W4A8 contract, tile list exact and within the
-// workspace bound, LOCAL: 0 / <= 128 registers / <= 48 KiB static SMEM / 2 blocks per SM.
+// P21 v0.20.0 MoE W4A8 V2 (qw4_nvfp4_w4a8_quant_rows + qw4_nvfp4_moe_mma_w4a8_ring_bm64_v2 gate_up, down_ares
+// n_group 8; rollback STATOR_NO_V20_MOE_W4A8_V2=1): BITWISE == the v0.17.0 W4A8 kernels, FP64-accurate within the
+// W4A8 contract, tile list exact, staging confined to y, LOCAL: 0 / <= 128 registers / <= 48 KiB SMEM / 2 blocks / SM.
 // =================================================================================================================
-constexpr const char* kP21Env = "STATOR_NO_V20_MOE_BM128";
+constexpr const char* kP21Env = "STATOR_NO_V20_MOE_W4A8_V2";
 
 // Per-expert pair counts. pattern 0: {0, 1, 63, 64, 65, 127, 128, 129, 192, 255, 256, 300} cycled (random phase);
 // 1: heavily skewed (one hot expert with 301..800 pairs, a few tiny ones 1 / 65 / 129, the rest empty).
@@ -7160,14 +7160,6 @@ std::vector<uint32_t> p21_valid_counts(const std::vector<int32_t>& ids, uint32_t
     return c;
 }
 
-uint32_t p21_tile_count(const std::vector<uint32_t>& c, uint32_t tm) {
-    uint32_t t = 0u;
-    for (const uint32_t v : c) {
-        t += (v + tm - 1u) / tm;
-    }
-    return t;
-}
-
 // The scanned tile list in `ws` (filled with 0xCD before the launch) is exactly {(e, m0): m0 = 0, tm, ... < c_e} in
 // ascending order, n_tiles <= max_tiles, and every descriptor slot past n_tiles still holds the fill.
 bool p21_tiles_ok(const Buf& ws, uint32_t rows, uint32_t topk, uint32_t E, const std::vector<uint32_t>& c,
@@ -7202,24 +7194,25 @@ void p21_flags_live() {
     static const char* kOff[] = {"1", "yes", "true", "on", "", "false", "no", "2"}; // v0.18.0 spelling: != "0"
     bool               ok     = true;
     unsetenv(kP21Env);
-    ok = ok && nv::detail::moe_bm128_enabled();
+    ok = ok && nv::detail::moe_w4a8_v2_enabled();
     setenv(kP21Env, "0", 1);
-    ok = ok && nv::detail::moe_bm128_enabled();
+    ok = ok && nv::detail::moe_w4a8_v2_enabled();
     for (const char* v : kOff) {
         setenv(kP21Env, v, 1);
-        ok = ok && !nv::detail::moe_bm128_enabled();
+        ok = ok && !nv::detail::moe_w4a8_v2_enabled();
     }
     unsetenv(kP21Env);
-    ok = ok && nv::detail::moe_bm128_enabled();
-    check(ok, "P21a STATOR_NO_V20_MOE_BM128 re-read live on every call (unset / '0' -> BM=128, any other value -> BM=64)");
+    ok = ok && nv::detail::moe_w4a8_v2_enabled();
+    check(ok, "P21a STATOR_NO_V20_MOE_W4A8_V2 re-read live on every call (unset / '0' -> V2, any other value -> V1)");
 }
 
 void p21_probe() {
     uint32_t     ml = 0xFFFFFFFFu, mr = 0xFFFFFFFFu, ms = 0xFFFFFFFFu, mb = 0u, n = 0u;
-    const Status st = nv::detail::nvfp4_mma_v20_bm128_probe_for_test(&ml, &mr, &ms, &mb, &n);
-    check(st.ok() && n == 2u && ml == 0u,
-          "P21b bm128 gate_up GEMM + quant_rows (%u inspected): max localSizeBytes = %u (STACK: 0, LOCAL: 0) (%s)", n,
-          ml, st.message.c_str());
+    const Status st = nv::detail::nvfp4_mma_v20_w4a8_v2_probe_for_test(&ml, &mr, &ms, &mb, &n);
+    check(st.ok() && n == 3u && ml == 0u,
+          "P21b ring_bm64_v2 + quant_rows + down_ares_bm64 (%u inspected): max localSizeBytes = %u (STACK: 0, LOCAL: 0) "
+          "(%s)",
+          n, ml, st.message.c_str());
     check(st.ok() && mr > 0u && mr <= 128u, "P21b same kernels: max numRegs = %u (<= 128, __launch_bounds__(256, 2)) (%s)",
           mr, st.message.c_str());
     check(st.ok() && ms <= 49152u, "P21b same kernels: max static SMEM = %u B (<= 49152, no opt-in) (%s)", ms,
@@ -7238,8 +7231,8 @@ struct P21Run {
     Buf    h, y, ws, scr;
 };
 
-// Direct BM = 128 vs BM = 64 gate_up (launch_nvfp4_moe_w4a8_{bm128,bm64}_for_test, any rows; the BM = 128 hook stages
-// the E4M3 x in its own guarded scratch). false => FP8 MMA unsupported.
+// Direct V2 vs V1 gate_up (launch_nvfp4_moe_w4a8_v2_for_test vs launch_nvfp4_moe_w4a8_bm64_for_test(RawRing ==
+// ring_bm64), any rows; the V2 hook stages the E4M3 x in its own guarded scratch). false => FP8 MMA unsupported.
 bool p21_direct_case(const P21Case& c, const std::string& nm) {
     uint32_t                    rows   = c.rows;
     const std::vector<int32_t>  ids    = p21_ids(c.pattern, c.E, c.topk, false, &rows);
@@ -7258,9 +7251,9 @@ bool p21_direct_case(const P21Case& c, const std::string& nm) {
     const Buf      idb       = upload(ids);
     const Buf      wtb       = upload(wts);
     const uint64_t ws_bytes  = nv::nvfp4_group_ws_bytes(rows, c.topk, c.E);
-    const uint64_t scr_bytes = nv::detail::nvfp4_moe_bm128_scratch_bytes(rows, D);
+    const uint64_t scr_bytes = nv::detail::nvfp4_moe_w4a8_v2_scratch_bytes(rows, D);
 
-    auto run = [&](bool bm128) {
+    auto run = [&](bool v2) {
         P21Run o;
         o.ws  = make_buf(ws_bytes);
         o.h   = make_buf(uint64_t(P) * I * 2u);
@@ -7288,10 +7281,10 @@ bool p21_direct_case(const P21Case& c, const std::string& nm) {
         gl.d_model   = D;
         gl.d_ff      = I;
         o.st         = run_frame([&](CudaStream& s) {
-            return bm128 ? nv::detail::launch_nvfp4_moe_w4a8_bm128_for_test(s.raw_stream(), gl,
-                                                                                    o.scr.view().dev_ptr<void>(), scr_bytes)
-                                 : nv::detail::launch_nvfp4_moe_w4a8_bm64_for_test(s.raw_stream(), gl, true,
-                                                                                   nv::detail::kNvfp4W4a8Baseline, 0u);
+            return v2 ? nv::detail::launch_nvfp4_moe_w4a8_v2_for_test(s.raw_stream(), gl, o.scr.view().dev_ptr<void>(),
+                                                                      scr_bytes)
+                      : nv::detail::launch_nvfp4_moe_w4a8_bm64_for_test(s.raw_stream(), gl, true,
+                                                                        nv::detail::kNvfp4W4a8RawRing, 0u);
         });
         return o;
     };
@@ -7303,7 +7296,7 @@ bool p21_direct_case(const P21Case& c, const std::string& nm) {
     }
     check(base.st.ok() && guards_ok(base.h) && guards_ok(base.y) && guards_ok(base.ws) &&
               p21_tiles_ok(base.ws, rows, c.topk, c.E, counts, 64u),
-          "%s BM=64 baseline: launched (%s), 64-row tile list exact, canaries intact", nm.c_str(),
+          "%s V1 ring_bm64: launched (%s), 64-row tile list exact, canaries intact", nm.c_str(),
           base.st.message.c_str());
     if (!base.st.ok()) {
         return true;
@@ -7314,16 +7307,13 @@ bool p21_direct_case(const P21Case& c, const std::string& nm) {
     const uint64_t out_bytes = uint64_t(P) * c.N * 2u;
     check(o.st.ok() && guards_ok(o.h) && guards_ok(o.y) && guards_ok(o.ws) && guards_ok(o.scr) &&
               p17_invalid_rows_zero(ids, c.E, o.y, D) && p17_valid_rows_written(ids, c.E, ov, c.N),
-          "%s BM=128: launched (%s), invalid-id y rows 0x0000, valid h rows fully written, h / y / ws / x-staging "
-          "canaries intact",
-          nm.c_str(), o.st.message.c_str());
-    check(o.st.ok() && p21_tiles_ok(o.ws, rows, c.topk, c.E, counts, 128u),
-          "%s BM=128 tile list: n_tiles == sum ceil(c_e / 128) == %u (BM=64: %u) <= max_tiles %u, m0 %% 128 == 0, no "
-          "descriptor past n_tiles",
-          nm.c_str(), p21_tile_count(counts, 128u), p21_tile_count(counts, 64u),
-          nv::detail::nvfp4_ws_layout(rows, c.topk, c.E).max_tiles);
+          "%s V2: launched (%s), invalid-id y rows 0x0000, valid h rows fully written, h / y / ws / x-staging "
+          "canaries intact, 64-row tile list exact (max_tiles %u)",
+          nm.c_str(), o.st.message.c_str(), nv::detail::nvfp4_ws_layout(rows, c.topk, c.E).max_tiles);
+    check(o.st.ok() && p21_tiles_ok(o.ws, rows, c.topk, c.E, counts, 64u), "%s V2 tile list == tile_m 64, no "
+          "descriptor past n_tiles", nm.c_str());
     check(o.st.ok() && same(ov, base_out, out_bytes) && same(o.y, base.y, uint64_t(P) * D * 2u),
-          "%s BM=128 h + y_experts BITWISE == BM=64", nm.c_str());
+          "%s V2 h + y_experts BITWISE == V1 ring_bm64", nm.c_str());
 
     if (c.ref && o.st.ok()) {
         const size_t        nw = size_t(c.E) * c.N * c.K;
@@ -7360,7 +7350,7 @@ bool p21_direct_case(const P21Case& c, const std::string& nm) {
                 mx = std::max(mx, std::fabs(r));
             }
         }
-        tol(nm + " BM=128 vs FP64 reference (W4A8 quantisation error)",
+        tol(nm + " V2 vs FP64 reference (W4A8 quantisation error)",
             measure(got.size(), [&](size_t i) { return got[i]; }, [&](size_t i) { return ref[i]; }), 0.25 * mx + 1e-6,
             0.12);
     }
@@ -7399,12 +7389,72 @@ void p21_direct(uint32_t trials) {
     p17_flag(nv::kW4a8FastDisableEnv, false);
 }
 
-// End-to-end launch_nvfp4_moe_experts_mma (rows > 1024 => BM = 64 tiles selected): STATOR_NO_V20_MOE_BM128 unset / "0"
-// (x staged as E4M3 in y + BM = 128 gate_up over a tile_m = 128 list, then the tile_m = 64 re-scan + the v0.17.0 down)
-// h + y_experts BITWISE == "1" / "yes" (v0.17.0 BM = 64 kernels, incl. the A-resident down at K = 512): proves the
-// staging never leaks into y (invalid-pair rows re-zeroed, valid rows rewritten by down) and the re-scan leaves the
-// exact 64-row list. The BM = 128 path is taken (host launch counter) exactly when expected: declined for 2-byte
-// aligned gate block scales and under STATOR_NO_V10_MOE_W4A8=1.
+// V2 down: down_ares_bm64 with n_group 8 (kQw4AresNGroupV2) y BITWISE == n_group 4 (V1 default) == the v0.10.0
+// baseline, for N-block counts 16 (2 full groups), 10 (8 + 2 tail), 2 and 1 (< 8: one partial group).
+void p21_down_g8() {
+    struct C {
+        uint32_t N, E, topk, pattern;
+    };
+    static const C kC[] = {{2048u, 8u, 2u, 0u}, {1216u, 12u, 2u, 1u}, {136u, 8u, 3u, 0u}, {8u, 8u, 2u, 1u}};
+    for (size_t ci = 0; ci < std::size(kC); ++ci) {
+        const C&                    c    = kC[ci];
+        constexpr uint32_t          K    = 512u; // d_ff (A-resident K)
+        uint32_t                    rows = 0u;
+        const std::vector<int32_t>  ids  = p21_ids(c.pattern, c.E, c.topk, false, &rows);
+        const uint32_t              P    = rows * c.topk;
+        const P17Proj               w0   = p17_proj(c.E, c.N, K);
+        const std::vector<uint16_t> act  = p17_act(P, K);
+        std::vector<uint16_t>       wts(P);
+        for (auto& v : wts) {
+            v = f2bf(g_rng.unif(0.1f, 0.5f));
+        }
+        const Buf idb = upload(ids);
+        const Buf wtb = upload(wts);
+        const Buf xb  = make_buf(16u);
+        auto      run = [&](uint32_t variant, uint32_t g, Buf& y) {
+            Buf h  = upload(act); // A of the down GEMM
+            Buf ws = make_buf(nv::nvfp4_group_ws_bytes(rows, c.topk, c.E));
+            y      = make_buf(uint64_t(P) * c.N * 2u);
+            fill(y, 0xCCu);
+            nv::detail::Nvfp4GroupLaunch gl{};
+            gl.x         = xb.view().dev_ptr<const uint16_t>();
+            gl.ids       = idb.view().dev_ptr<const int32_t>();
+            gl.weights   = wtb.view().dev_ptr<const uint16_t>();
+            gl.w.w_down  = p17_w(w0);
+            gl.w.sb_down = p17_sb(w0);
+            gl.w.st_down = p17_st(w0);
+            gl.h         = h.view().dev_ptr<uint16_t>();
+            gl.y         = y.view().dev_ptr<uint16_t>();
+            gl.ws        = ws.view().dev_ptr<void>();
+            gl.rows      = rows;
+            gl.top_k     = c.topk;
+            gl.n_experts = c.E;
+            gl.d_model   = c.N;
+            gl.d_ff      = K;
+            const Status st = run_frame([&](CudaStream& s) {
+                return nv::detail::launch_nvfp4_moe_w4a8_bm64_for_test(s.raw_stream(), gl, false, variant, g);
+            });
+            return st.ok() && guards_ok(h) && guards_ok(ws) && guards_ok(y);
+        };
+        Buf        yb, y4, y8;
+        const bool ok_b = run(nv::detail::kNvfp4W4a8Baseline, 0u, yb);
+        const bool ok_4 = run(nv::detail::kNvfp4W4a8DownAres, 4u, y4);
+        const bool ok_8 = run(nv::detail::kNvfp4W4a8DownAres, 8u, y8);
+        const uint64_t yn = uint64_t(P) * c.N * 2u;
+        check(ok_b && ok_4 && ok_8 && same(y8, yb, yn) && same(y4, yb, yn) &&
+                  p17_invalid_rows_zero(ids, c.E, y8, c.N) && p17_valid_rows_written(ids, c.E, y8, c.N),
+              "P21c down_ares n_group 8 [%zu] N=%u (%u N-blocks) E=%u top_k=%u rows=%u routing=%u: y BITWISE == "
+              "n_group 4 == baseline, canaries intact",
+              ci, c.N, (c.N + 127u) / 128u, c.E, c.topk, rows, c.pattern);
+    }
+}
+
+// End-to-end launch_nvfp4_moe_experts_mma (rows > 1024 => BM = 64 tiles): STATOR_NO_V20_MOE_W4A8_V2 unset / "0" (x
+// staged as E4M3 in y + ring_bm64_v2 gate_up, down_ares n_group 8) h + y_experts BITWISE == "1" / "yes" (v0.17.0
+// ring_bm64 + down_ares n_group 4): proves the staging never leaks into y (invalid-pair rows re-zeroed over the
+// clobbered prefix, valid rows rewritten by down) and the single scan's tile list is exact. The V2 gate_up is taken
+// (host launch counter) exactly when expected: declined for 2-byte aligned gate block scales and under
+// STATOR_NO_V10_MOE_W4A8=1.
 void p21_e2e() {
     if (!nv::detail::device_supports_fp8_mma()) {
         std::printf("  [SKIP] P21d: FP8 MMA (sm_89+) unsupported\n");
@@ -7418,7 +7468,7 @@ void p21_e2e() {
     unsetenv(nv::kHwFp4MmaEnableEnv);
     struct E2E {
         uint32_t E, topk, rows, D, I, pattern;
-        bool     misalign_gate; // gate block scales only 2-byte aligned => BM = 128 declined
+        bool     misalign_gate; // gate block scales only 2-byte aligned => V2 gate_up declined
         bool     slow;          // STATOR_NO_V11_W4A8_FAST=1
     };
     static const E2E kE2E[] = {
@@ -7427,7 +7477,7 @@ void p21_e2e() {
         {8u, 2u, 1030u, 576u, 2048u, 2u, false, false}, // uniform, down K = 2048, I = 2048 (64 bands)
         {6u, 3u, 1100u, 576u, 512u, 3u, false, false},  // one hot expert (~3100 pairs); band tails: P21c
         {6u, 1u, 1100u, 576u, 512u, 2u, false, false},  // top_k = 1 (smallest y staging margin)
-        {6u, 3u, 1100u, 576u, 512u, 2u, true, false},   // BM = 128 declined (scale alignment)
+        {6u, 3u, 1100u, 576u, 512u, 2u, true, false},   // V2 gate_up declined (scale alignment); down still g = 8
     };
     for (size_t ci = 0; ci < std::size(kE2E); ++ci) {
         const E2E&                  c      = kE2E[ci];
@@ -7447,11 +7497,11 @@ void p21_e2e() {
         std::memcpy(sbg.as<uint8_t>() + 2u, m.g.aux.data(), m.g.aux.size());
         p17_flag(nv::kW4a8FastDisableEnv, c.slow);
 
-        // env: STATOR_NO_V20_MOE_BM128 value (nullptr = unset); no_w8: STATOR_NO_V10_MOE_W4A8=1. `taken`: BM = 128
+        // env: STATOR_NO_V20_MOE_W4A8_V2 value (nullptr = unset); no_w8: STATOR_NO_V10_MOE_W4A8=1. `taken`: V2
         // gate_up launches of the call (host counter delta).
         uint64_t taken = 0u;
         auto     run   = [&](const char* env, bool no_w8, Buf& h, Buf& y, Buf& ws) {
-            const uint64_t c0 = nv::detail::nvfp4_moe_bm128_launches_for_test();
+            const uint64_t c0 = nv::detail::nvfp4_moe_w4a8_v2_launches_for_test();
             if (env != nullptr) {
                 setenv(kP21Env, env, 1);
             } else {
@@ -7490,7 +7540,7 @@ void p21_e2e() {
                 [&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), gl); });
             unsetenv(kP21Env);
             p17_flag("STATOR_NO_V10_MOE_W4A8", false);
-            taken = nv::detail::nvfp4_moe_bm128_launches_for_test() - c0;
+            taken = nv::detail::nvfp4_moe_w4a8_v2_launches_for_test() - c0;
             return st;
         };
         const std::string nm = fmt("P21d[%zu] rows=%u top_k=%u E=%u D=%u I=%u routing=%u%s%s", ci, rows, c.topk, c.E,
@@ -7501,7 +7551,7 @@ void p21_e2e() {
         check(sb.ok() && taken == 0u && guards_ok(hb) && guards_ok(yb) && guards_ok(wsb) &&
                   p17_invalid_rows_zero(ids, c.E, yb, c.D) && p17_valid_rows_written(ids, c.E, yb, c.D) &&
                   p21_tiles_ok(wsb, rows, c.topk, c.E, counts, 64u),
-              "%s STATOR_NO_V20_MOE_BM128=1 (BM=64): launched (%s), BM=128 not taken, tile_m 64, invalid-id y rows "
+              "%s STATOR_NO_V20_MOE_W4A8_V2=1 (V1): launched (%s), V2 not taken, tile_m 64, invalid-id y rows "
               "0x0000, valid rows written",
               nm.c_str(), sb.message.c_str());
         if (!sb.ok()) {
@@ -7519,8 +7569,8 @@ void p21_e2e() {
             check(s.ok() && taken == v.taken && same(h, hb, uint64_t(P) * c.I * 2u) &&
                       same(y, yb, uint64_t(P) * c.D * 2u) && guards_ok(h) && guards_ok(y) && guards_ok(ws) &&
                       p21_tiles_ok(ws, rows, c.topk, c.E, counts, 64u),
-                  "%s STATOR_NO_V20_MOE_BM128=%s: BM=128 gate_up taken %u (expect %u), h + y_experts BITWISE == "
-                  "BM=64, final tile list == tile_m 64 (re-scan), canaries intact (%s)",
+                  "%s STATOR_NO_V20_MOE_W4A8_V2=%s: V2 gate_up taken %u (expect %u), h + y_experts BITWISE == "
+                  "V1, tile list == tile_m 64, canaries intact (%s)",
                   nm.c_str(), v.env != nullptr ? v.env : "<unset>", unsigned(taken), unsigned(v.taken),
                   s.message.c_str());
         }
@@ -7528,14 +7578,14 @@ void p21_e2e() {
         const Status s = run(nullptr, true, h, y, ws);
         check(s.ok() && taken == 0u && guards_ok(h) && guards_ok(y) && guards_ok(ws) &&
                   p17_valid_rows_written(ids, c.E, y, c.D) && p21_tiles_ok(ws, rows, c.topk, c.E, counts, 64u),
-              "%s STATOR_NO_V10_MOE_W4A8=1: BM=128 declined (W4A16 path), launched (%s)", nm.c_str(),
+              "%s STATOR_NO_V10_MOE_W4A8=1: V2 gate_up declined (W4A16 path), launched (%s)", nm.c_str(),
               s.message.c_str());
     }
 }
 
 // x placed INSIDE y (all ids valid, so the count kernel zeroes nothing): the E4M3 x staging area at align16(y) would
-// overlap x, so BM = 128 must be declined (launch counter unchanged) with h + y_experts BITWISE == the
-// STATOR_NO_V20_MOE_BM128=1 run.
+// overlap x, so the V2 gate_up must be declined (launch counter unchanged; down still runs n_group 8) with h +
+// y_experts BITWISE == the STATOR_NO_V20_MOE_W4A8_V2=1 run.
 void p21_alias_decline() {
     if (!nv::detail::device_supports_fp8_mma()) {
         return;
@@ -7557,7 +7607,7 @@ void p21_alias_decline() {
     const Buf                   wtb = upload(wts);
     uint64_t                    taken = 0u;
     auto run = [&](const char* env, Buf& h, Buf& y, Buf& ws) {
-        const uint64_t c0 = nv::detail::nvfp4_moe_bm128_launches_for_test();
+        const uint64_t c0 = nv::detail::nvfp4_moe_w4a8_v2_launches_for_test();
         if (env != nullptr) {
             setenv(kP21Env, env, 1);
         } else {
@@ -7593,7 +7643,7 @@ void p21_alias_decline() {
         const Status st = run_frame(
             [&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), gl); });
         unsetenv(kP21Env);
-        taken = nv::detail::nvfp4_moe_bm128_launches_for_test() - c0;
+        taken = nv::detail::nvfp4_moe_w4a8_v2_launches_for_test() - c0;
         return st;
     };
     Buf          hb, yb, wsb, h, y, ws;
@@ -7601,17 +7651,19 @@ void p21_alias_decline() {
     const Status s  = run(nullptr, h, y, ws);
     check(sb.ok() && s.ok() && taken == 0u && same(h, hb, uint64_t(P) * I * 2u) &&
               same(y, yb, uint64_t(P) * D * 2u) && guards_ok(h) && guards_ok(y) && guards_ok(ws),
-          "P21e x inside y (staging would alias x): BM=128 declined (taken %u), h + y_experts BITWISE == BM=64 (%s / %s)",
+          "P21e x inside y (staging would alias x): V2 gate_up declined (taken %u), h + y_experts BITWISE == V1 (%s / "
+          "%s)",
           unsigned(taken), sb.message.c_str(), s.message.c_str());
 }
 
-void prop_v20_bm128(uint32_t trials) {
-    section("P21 v0.20.0 MoE W4A8 BM=128 gate_up (staged E4M3 x) + BM=64 down: BITWISE == BM=64, FP64-accurate, LOCAL: 0");
+void prop_v20_w4a8_v2(uint32_t trials) {
+    section("P21 v0.20.0 MoE W4A8 V2 (staged E4M3 x + ring_bm64_v2, down_ares n_group 8): BITWISE == V1, LOCAL: 0");
     begin_property(21);
     P17Env g_fast(nv::kW4a8FastDisableEnv);
     p21_flags_live();
     p21_probe();
     p21_direct(trials);
+    p21_down_g8();
     p21_e2e();
     p21_alias_decline();
 }
@@ -7899,7 +7951,7 @@ int main(int argc, char** argv) {
                 prop_v18(g_trials);
                 prop_v19(g_trials);
                 prop_v19_prefill(g_trials);
-                prop_v20_bm128(g_trials);
+                prop_v20_w4a8_v2(g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 f8::release_resources();
