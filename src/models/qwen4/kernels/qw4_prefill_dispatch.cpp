@@ -147,6 +147,10 @@ bool qsa_row512_enabled() noexcept {
     return !env_value_disables(std::getenv(kQsaRow512DisableEnv)); // re-read on every call
 }
 
+bool gdn_prefill_v2_enabled() noexcept {
+    return !env_value_disables(std::getenv(kGdnPrefillV2DisableEnv)); // re-read on every call (tests toggle it live)
+}
+
 // =================================================================================================================
 // Dense BF16 GEMM (+ HcWrite)
 // =================================================================================================================
@@ -516,6 +520,35 @@ bool prefill_gdn_chunk(CudaStream& s, const GdnChunkArgs& a, Status* err) {
                                          a.beta.dev_ptr<const float>(), a.g.dev_ptr<const float>(),
                                          a.work.dev_ptr<float>(), a.state_in.dev_ptr<const float>(),
                                          a.state_out.dev_ptr<float>(), a.out.dev_ptr<uint16_t>()));
+    return true;
+}
+
+// =================================================================================================================
+// v0.20.0 GDN RMSNormGated prefill (bitwise == Qwen4Kernels::rmsnorm_gated)
+// =================================================================================================================
+bool prefill_rmsnorm_gated(CudaStream& s, const GatedNormArgs& a, Status* err) {
+    reset(err);
+    if (!tc_prefill_enabled() || !gdn_prefill_v2_enabled()) {
+        return false;
+    }
+    QW4P_REQUIRE(a.rows > 0u && a.heads > 0u && a.dim > 0u && (a.dim % 32u) == 0u,
+                 "prefill_rmsnorm_gated: bad shape");
+    const uint32_t width = a.heads * a.dim;
+    const uint32_t xs    = or_default(a.x_row_stride, width);
+    const uint32_t zs    = or_default(a.z_row_stride, width);
+    const uint32_t ys    = or_default(a.y_row_stride, width);
+    QW4P_REQUIRE(has(a.x, span(a.rows, xs, width, 2u)) && has(a.z, span(a.rows, zs, width, 2u)) &&
+                     has(a.y, span(a.rows, ys, width, 2u)) && has(a.w, uint64_t(a.dim) * 2u),
+                 "prefill_rmsnorm_gated: view too small");
+    if (a.dim != 128u || a.rows > 65535u || !aligned(a.x, 16u) ||
+        !aligned(a.z, 16u) || !aligned(a.y, 16u) || !aligned(a.w, 16u) || (xs % 8u) != 0u || (zs % 8u) != 0u ||
+        (ys % 8u) != 0u) {
+        return false; // 16 B row IO impossible / unsupported dim: not handled (exact dispatcher is bitwise the same)
+    }
+    const Qw4GatedNormParams p{a.rows, a.heads, a.dim, xs, zs, ys, a.eps, 0u};
+    QW4P_TRY(detail::launch_gdn_rmsnorm_gated_v20(s.raw_stream(), p, a.x.dev_ptr<const uint16_t>(),
+                                                  a.z.dev_ptr<const uint16_t>(), a.w.dev_ptr<const uint16_t>(),
+                                                  a.y.dev_ptr<uint16_t>()));
     return true;
 }
 

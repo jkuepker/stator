@@ -4,6 +4,10 @@
 // Uses warp-level `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` via `cvt.rna.tf32.f32` (Ampere..Blackwell
 // SM121; NO `tcgen05` / TMEM). Cumulative gamma and lower-triangular forward substitution `T = (I - L)^{-1}` stay in
 // FP32. State `S` is carried in FP32 across chunks in `qw4_gdn_chunk_scan_tc`.
+//
+// v0.20.0 (rollback STATOR_NO_V20_GDN_PREFILL_V2=1): `qw4_gdn_chunk_prep_v20` / `qw4_gdn_chunk_scan_v20` — fully
+// BF16-packed work slab (scan-ready K' / Q', U, W, Aqk), ldmatrix operands, barrier-free column-parallel solve, and a
+// cp.async.cg double-buffered scan with register-resident FP32 state (see the v0.20 section below).
 
 #include "qw4_prefill_dispatch.hpp"
 
@@ -97,6 +101,63 @@ __device__ __forceinline__ void qw4gp_cp_async_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;\n" ::"n"(kN) : "memory");
 #endif
+}
+
+// v0.20.0 ldmatrix helpers (SM75+ `ldmatrix.sync.aligned.m8n8.x4[.trans].shared.b16`; NO tcgen05 / TMEM). Lane l
+// supplies the 16 B-aligned row address of row (l & 7) of 8 x 8 matrix (l >> 3); register i receives matrix i in the
+// m16n8k16 fragment layout (non-trans: row l / 4, cols 2 (l % 4) + {0, 1}; trans: rows 2 (l % 4) + {0, 1}, col l / 4;
+// the lower 16 bits always hold the lower column / row index, exactly like qw4gp_f2bf2 / qw4gp_u16p packing).
+__device__ __forceinline__ void qw4gp_ldsm_x4(uint32_t* r, const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a)
+                 : "memory");
+#else
+    (void)smem_ptr;
+    r[0] = 0u;
+    r[1] = 0u;
+    r[2] = 0u;
+    r[3] = 0u;
+#endif
+}
+
+__device__ __forceinline__ void qw4gp_ldsm_x4_trans(uint32_t* r, const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a)
+                 : "memory");
+#else
+    (void)smem_ptr;
+    r[0] = 0u;
+    r[1] = 0u;
+    r[2] = 0u;
+    r[3] = 0u;
+#endif
+}
+
+// v0.20.0: L2 prefetch hint (no data returned, no completion tracking; purely a latency hint).
+__device__ __forceinline__ void qw4gp_prefetch_l2(const void* gptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("prefetch.global.L2 [%0];\n" ::"l"(static_cast<uint64_t>(__cvta_generic_to_global(gptr))));
+#else
+    (void)gptr;
+#endif
+}
+
+// Single-element RNE BF16 with the exact qw4gp_f2bf2 rounding (low half of the packed pair).
+__device__ __forceinline__ uint16_t qw4gp_f2bf1(float x) {
+    return static_cast<uint16_t>(qw4gp_f2bf2(x, 0.0f) & 0xFFFFu);
+}
+
+// v0.20.0: element offset of (row, 16 B chunk `ck`) in an unpadded 64 x 64 BF16 tile (128 B rows) whose 16 B chunks are
+// XOR-swizzled by (row & 7): 8 consecutive rows of one logical chunk hit 8 distinct bank groups (ldmatrix
+// conflict-free, normal or .trans) without padding.
+__device__ __forceinline__ uint32_t qw4gp_swz64(uint32_t row, uint32_t ck) {
+    return row * 64u + (((ck ^ row) & 7u) << 3);
 }
 
 // v0.17.0 GDN_BF16WA: stage one 64 x 64 BF16 tile (row stride `src_stride` u16) from the work buffer into a
@@ -1610,6 +1671,718 @@ __global__ void qw4_gdn_chunk_scan_bf16_tc(const float* work, const float* state
     }
 }
 
+// ===============================================================================================================
+// v0.20.0 GDN prefill V2 (rollback STATOR_NO_V20_GDN_PREFILL_V2=1 -> the v0.17 *_bf16_tc pair above).
+//
+// Fully BF16-packed `work` slab (byte offsets / QW4_GDN_WORK_FLOATS unchanged, so gdn_chunk_work_bytes() and every
+// caller allocation stay valid). Each operand lives in the LOWER half of its FP32 sub-slab as packed RNE BF16:
+//   KHAT : K'[t][d] = bf16(khat[t][d] * exp(gamma_63 - gamma_t))  [64][128]  (scan-ready S-update operand)
+//   QHAT : Q'[t][d] = bf16(qhat[t][d] * exp(gamma_t))             [64][128]  (scan-ready output operand)
+//   U    : bf16(U) [64][128]  (kPackU; FP32 [64][128] when !kPackU)
+//   W    : bf16(W) [64][128];  AQK: bf16(Aqk) [64][64];  GAMMA: FP32 cumulative gamma [64]
+// K' / Q' / W / Aqk carry exactly the RNE BF16 values the v0.17 scan formed on load (same expf / __fmul_rn operands),
+// so with kPackU == false the V2 pair is BITWISE identical (out + state) to qw4_gdn_chunk_{prep,scan}_bf16_tc<true>;
+// kPackU == true (production) only adds the BF16 rounding of U before V_new = U - W S.
+// Alignment invariants: QW4_GDN_WORK_FLOATS * 4 = 147,712 B and every sub-slab offset are multiples of 16 B, and every
+// BF16 row stride is 256 B (KHAT / QHAT / U / W) or 128 B (AQK), so for a 16 B-aligned `work` (enforced by the
+// launcher; else the v0.17 path runs) every slab / sub-slab / row base is 16 B aligned for ANY chunk count, head and
+// tail length. The prep writes every element of every lower-half operand (tail rows t >= tokens included), so the
+// scan never reads uninitialised (or NaN-poisoned) work bytes.
+// ===============================================================================================================
+
+// Prep, grid (n_chunks, Hv) x 256 (8 warps). Static SMEM 45,056 B (<= 48 KiB; 2 blocks / SM like v0.17).
+//   1. Every warp forms the FP32 Hillis-Steele gamma prefix of all 64 tokens itself (bitwise == v0.15) -> no barrier.
+//   2. k / q L2 norms per row (warp per row): BF16 khat / qhat -> SMEM (full K = 128), scan-ready K' / Q' -> work,
+//      rsqrt(|k|^2 + eps) / beta e^gamma per row -> SMEM.
+//   3. khat khat^T and qhat khat^T (m16n8k16, ldmatrix operands) over K = 128 in ONE pass (v0.17: 2 K-tiles + 4 barriers
+//      + an FP32 global re-read of khat / qhat).
+//   4. Masked L (FP32, [64][72] bank-conflict-free float2 stores) + BF16 Aqk.
+//   5. Barrier-free column-parallel forward substitution: thread j owns column j of T = (I - L)^{-1} (column j only
+//      depends on column j), same fmaf order as v0.16 (v0.16: 33 block barriers), and writes BF16 T directly.
+//   6. U = T (beta V), W = T (beta e^gamma khat) (m16n8k16, ldmatrix / ldmatrix.trans), khat re-formed bitwise from the
+//      raw k row and the SMEM rsqrt (16 B qkv loads; V rows were L2-prefetched at kernel start).
+// 7 block barriers total (v0.17: 44).
+template <bool kPackU>
+__launch_bounds__(256, 2)
+__global__ void qw4_gdn_chunk_prep_v20(const uint16_t* qkv, const float* beta, const float* g, float* work,
+                                       Qw4GdnChunkParams p) {
+    static_assert(QW4_GDN_CHUNK == 64u && QW4_GDN_DK == 128u && QW4_GDN_DV == 128u,
+                  "qw4_gdn_chunk_prep_v20 assumes C=64, DK=DV=128");
+    static_assert((QW4_GDN_WORK_FLOATS % 4u) == 0u && (QW4_GDN_WORK_KHAT % 4u) == 0u && (QW4_GDN_WORK_QHAT % 4u) == 0u &&
+                      (QW4_GDN_WORK_U % 4u) == 0u && (QW4_GDN_WORK_W % 4u) == 0u && (QW4_GDN_WORK_AQK % 4u) == 0u &&
+                      (QW4_GDN_WORK_GAMMA % 4u) == 0u,
+                  "v0.20 work slab / sub-slab offsets must stay 16-byte multiples");
+
+    __shared__ __align__(16) union {
+        struct {
+            uint16_t khat[QW4_GDN_CHUNK][136u]; // 17,408 B (BF16 khat, full K; 272 B rows: ldmatrix conflict-free)
+            uint16_t qhat[QW4_GDN_CHUNK][136u]; // 17,408 B
+        } kq;
+        struct {
+            float T[QW4_GDN_CHUNK][QW4_GDN_CHUNK]; // 16,384 B (FP32 T, column-private during the solve)
+            float L[QW4_GDN_CHUNK][72u];           // 18,432 B (FP32 strictly-lower L; 288 B rows)
+        } sv;
+        struct {
+            uint16_t vb[QW4_GDN_CHUNK][72u];  // 9,216 B (BF16 beta V, [t][d] 64-col tile)
+            uint16_t kbv[QW4_GDN_CHUNK][72u]; // 9,216 B (BF16 beta e^gamma khat)
+        } uw;
+    } sm;                                                  // 34,816 B
+    __shared__ __align__(16) uint16_t tg_tb[QW4_GDN_CHUNK][72u]; // 9,216 B (BF16 T, MMA A operand)
+    __shared__ float                  tg_gamma[QW4_GDN_CHUNK];   // 256 B
+    __shared__ float                  tg_beta[QW4_GDN_CHUNK];    // 256 B
+    __shared__ float                  tg_beg[QW4_GDN_CHUNK];     // 256 B
+    __shared__ float                  tg_rsk[QW4_GDN_CHUNK];     // 256 B
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t gid  = lane >> 2;
+    const uint32_t tig  = lane & 3u;
+    const uint32_t q8   = lane >> 3; // ldmatrix: matrix supplied by this lane
+    const uint32_t r8   = lane & 7u; // ldmatrix: row supplied by this lane
+    const uint32_t c    = blockIdx.x;
+    const uint32_t j    = blockIdx.y;
+    const uint32_t hk   = j / qw4_maxu(p.hv / p.hk, 1u);
+    const uint32_t C    = QW4_GDN_CHUNK;
+    const uint32_t t0   = c * C;
+
+    float*         wk   = work + (uint64_t(c) * p.hv + j) * QW4_GDN_WORK_FLOATS;
+    uint16_t*      K16  = reinterpret_cast<uint16_t*>(wk + QW4_GDN_WORK_KHAT);
+    uint16_t*      Q16  = reinterpret_cast<uint16_t*>(wk + QW4_GDN_WORK_QHAT);
+    float*         U    = wk + QW4_GDN_WORK_U;
+    uint16_t*      W16  = reinterpret_cast<uint16_t*>(wk + QW4_GDN_WORK_W);
+    uint16_t*      A16  = reinterpret_cast<uint16_t*>(wk + QW4_GDN_WORK_AQK);
+    float*         gam  = wk + QW4_GDN_WORK_GAMMA;
+    const uint32_t kofs = p.hk * QW4_GDN_DK + hk * QW4_GDN_DK;
+    const uint32_t qofs = hk * QW4_GDN_DK;
+    const uint32_t vofs = 2u * p.hk * QW4_GDN_DK + j * QW4_GDN_DV;
+    const bool     qkv_aligned8  = ((reinterpret_cast<uintptr_t>(qkv) & 7u) == 0u) && ((p.qkv_stride & 3u) == 0u);
+    const bool     qkv_aligned16 = ((reinterpret_cast<uintptr_t>(qkv) & 15u) == 0u) && ((p.qkv_stride & 7u) == 0u);
+
+    // 0. Warm L2 with this block's V rows (first touched in phase 6).
+    if (tid < 2u * C) {
+        const uint32_t t = t0 + (tid >> 1);
+        if (t < p.tokens) {
+            qw4gp_prefetch_l2(qkv + uint64_t(t) * p.qkv_stride + vofs + (tid & 1u) * 64u);
+        }
+    }
+
+    // 1. Per-warp FP32 Hillis-Steele prefix (low / high 32 tokens; high += low total, bitwise == v0.15) + beta.
+    float glo = 0.0f, ghi = 0.0f, blo = 0.0f, bhi = 0.0f;
+    {
+        const uint32_t ta = t0 + lane;
+        const uint32_t tb = ta + 32u;
+        if (ta < p.tokens) {
+            glo = g[uint64_t(ta) * p.hv + j];
+            blo = beta[uint64_t(ta) * p.hv + j];
+        }
+        if (tb < p.tokens) {
+            ghi = g[uint64_t(tb) * p.hv + j];
+            bhi = beta[uint64_t(tb) * p.hv + j];
+        }
+    }
+#pragma unroll
+    for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+        const float ol = __shfl_up_sync(0xffffffffu, glo, off);
+        const float oh = __shfl_up_sync(0xffffffffu, ghi, off);
+        if (lane >= off) {
+            glo = __fadd_rn(glo, ol);
+            ghi = __fadd_rn(ghi, oh);
+        }
+    }
+    ghi               = __fadd_rn(ghi, __shfl_sync(0xffffffffu, glo, 31));
+    const float glast = __shfl_sync(0xffffffffu, ghi, 31);
+    if (warp == 0u) {
+        tg_gamma[lane]       = glo;
+        tg_gamma[32u + lane] = ghi;
+        tg_beta[lane]        = blo;
+        tg_beta[32u + lane]  = bhi;
+        gam[lane]            = glo;
+        gam[32u + lane]      = ghi;
+    }
+
+    // 2. k / q L2 norm per row (warp per row, 4 dims per lane): BF16 khat / qhat -> SMEM, K' / Q' -> work.
+    for (uint32_t i = warp; i < C; i += 8u) {
+        const uint32_t t  = t0 + i;
+        const float    gi = __shfl_sync(0xffffffffu, (i < 32u) ? glo : ghi, i & 31u); // i is warp-uniform
+        const float    bi = __shfl_sync(0xffffffffu, (i < 32u) ? blo : bhi, i & 31u);
+        float          k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
+        float          q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+        float          rsk = 0.0f;
+        if (t < p.tokens) {
+            const uint16_t* rowp = qkv + uint64_t(t) * p.qkv_stride;
+            float           kf[4];
+            float           qf[4];
+            if (qkv_aligned8) {
+                qw4_unpack4(*reinterpret_cast<const uint2*>(rowp + kofs + lane * 4u), kf);
+                qw4_unpack4(*reinterpret_cast<const uint2*>(rowp + qofs + lane * 4u), qf);
+            } else {
+                for (uint32_t z = 0u; z < 4u; ++z) {
+                    kf[z] = qw4_bf2f(rowp[kofs + lane * 4u + z]);
+                    qf[z] = qw4_bf2f(rowp[qofs + lane * 4u + z]);
+                }
+            }
+            const float ssk = qw4_warp_sum(
+                fmaf(kf[3], kf[3], fmaf(kf[2], kf[2], fmaf(kf[1], kf[1], fmaf(kf[0], kf[0], 0.0f)))));
+            const float ssq = qw4_warp_sum(
+                fmaf(qf[3], qf[3], fmaf(qf[2], qf[2], fmaf(qf[1], qf[1], fmaf(qf[0], qf[0], 0.0f)))));
+            rsk             = rsqrtf(__fadd_rn(ssk, kQw4GpL2Eps));
+            const float rsq = rsqrtf(__fadd_rn(ssq, kQw4GpL2Eps));
+            k0              = __fmul_rn(kf[0], rsk);
+            k1              = __fmul_rn(kf[1], rsk);
+            k2              = __fmul_rn(kf[2], rsk);
+            k3              = __fmul_rn(kf[3], rsk);
+            q0              = __fmul_rn(__fmul_rn(qf[0], rsq), kQw4GpQScale);
+            q1              = __fmul_rn(__fmul_rn(qf[1], rsq), kQw4GpQScale);
+            q2              = __fmul_rn(__fmul_rn(qf[2], rsq), kQw4GpQScale);
+            q3              = __fmul_rn(__fmul_rn(qf[3], rsq), kQw4GpQScale);
+        }
+        const float qd = expf(gi);                   // == v0.17 scan tg_qdec
+        const float kd = expf(__fsub_rn(glast, gi)); // == v0.17 scan tg_kdec
+        *reinterpret_cast<uint2*>(&sm.kq.khat[i][lane * 4u]) =
+            make_uint2(qw4gp_f2bf2(k0, k1), qw4gp_f2bf2(k2, k3));
+        *reinterpret_cast<uint2*>(&sm.kq.qhat[i][lane * 4u]) =
+            make_uint2(qw4gp_f2bf2(q0, q1), qw4gp_f2bf2(q2, q3));
+        *reinterpret_cast<uint2*>(K16 + i * QW4_GDN_DK + lane * 4u) =
+            make_uint2(qw4gp_f2bf2(__fmul_rn(k0, kd), __fmul_rn(k1, kd)),
+                       qw4gp_f2bf2(__fmul_rn(k2, kd), __fmul_rn(k3, kd)));
+        *reinterpret_cast<uint2*>(Q16 + i * QW4_GDN_DK + lane * 4u) =
+            make_uint2(qw4gp_f2bf2(__fmul_rn(q0, qd), __fmul_rn(q1, qd)),
+                       qw4gp_f2bf2(__fmul_rn(q2, qd), __fmul_rn(q3, qd)));
+        if (lane == 0u) {
+            tg_rsk[i] = rsk;
+            tg_beg[i] = __fmul_rn(bi, qd); // == v0.17 tg_beta_exp_gamma
+        }
+    }
+    __syncthreads(); // (1) kq / tg_* complete
+
+    // 3. khat khat^T and qhat khat^T over the full K = 128 (warp: 8 cols x 64 rows).
+    float dk[4][4];
+    float dq[4][4];
+#pragma unroll
+    for (uint32_t m = 0u; m < 4u; ++m) {
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            dk[m][i] = 0.0f;
+            dq[m][i] = 0.0f;
+        }
+    }
+    {
+        const uint32_t n_row = warp * 8u + r8;
+#pragma unroll 2
+        for (uint32_t k0 = 0u; k0 < QW4_GDN_DK; k0 += 32u) {
+            uint32_t bb[4]; // {b0, b1} of k-step k0, {b0, b1} of k-step k0 + 16
+            qw4gp_ldsm_x4(bb, &sm.kq.khat[n_row][k0 + q8 * 8u]);
+#pragma unroll
+            for (uint32_t s2 = 0u; s2 < 2u; ++s2) {
+                const uint32_t acol = k0 + s2 * 16u + (q8 >> 1) * 8u;
+#pragma unroll
+                for (uint32_t m = 0u; m < 4u; ++m) {
+                    const uint32_t arow = m * 16u + r8 + (q8 & 1u) * 8u;
+                    uint32_t       ak[4];
+                    uint32_t       aq[4];
+                    qw4gp_ldsm_x4(ak, &sm.kq.khat[arow][acol]);
+                    qw4gp_mma_bf16_16816(dk[m], ak, bb[s2 * 2u], bb[s2 * 2u + 1u]);
+                    qw4gp_ldsm_x4(aq, &sm.kq.qhat[arow][acol]);
+                    qw4gp_mma_bf16_16816(dq[m], aq, bb[s2 * 2u], bb[s2 * 2u + 1u]);
+                }
+            }
+        }
+    }
+    __syncthreads(); // (2) kq dead -> sv.L / sv.T may overwrite it
+
+    // 4. Causal mask + exp(gamma_i - gamma_j) + beta -> FP32 L (strictly lower) and BF16 Aqk.
+    {
+        const uint32_t ca  = warp * 8u + tig * 2u;
+        const uint32_t cb  = ca + 1u;
+        const float    gca = tg_gamma[ca];
+        const float    gcb = tg_gamma[cb];
+#pragma unroll
+        for (uint32_t m = 0u; m < 4u; ++m) {
+#pragma unroll
+            for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                const uint32_t r   = m * 16u + gid + sub * 8u;
+                const float    gr  = tg_gamma[r];
+                const float    br  = tg_beta[r];
+                float          lva = 0.0f, ava = 0.0f;
+                float          lvb = 0.0f, avb = 0.0f;
+                if (ca <= r) {
+                    const float dec = expf(__fsub_rn(gr, gca));
+                    ava             = __fmul_rn(dq[m][sub * 2u + 0u], dec);
+                    if (ca < r) {
+                        lva = -__fmul_rn(__fmul_rn(dk[m][sub * 2u + 0u], br), dec);
+                    }
+                }
+                if (cb <= r) {
+                    const float dec = expf(__fsub_rn(gr, gcb));
+                    avb             = __fmul_rn(dq[m][sub * 2u + 1u], dec);
+                    if (cb < r) {
+                        lvb = -__fmul_rn(__fmul_rn(dk[m][sub * 2u + 1u], br), dec);
+                    }
+                }
+                *reinterpret_cast<float2*>(&sm.sv.L[r][ca])                = make_float2(lva, lvb);
+                *reinterpret_cast<uint32_t*>(A16 + r * C + ca)             = qw4gp_f2bf2(ava, avb);
+            }
+        }
+    }
+    __syncthreads(); // (3) L complete
+
+    // 5. T = (I - L)^{-1}: thread j < 64 solves column j top-down; T[m][j] (m > j) is only ever produced and consumed by
+    //    thread j, so no barrier is needed until the end (fmaf order identical to qw4gp_tri_solve_serial).
+    if (tid < C) {
+        const uint32_t jc = tid;
+        for (uint32_t i = 0u; i < C; ++i) {
+            if (jc < i) {
+                float nv = sm.sv.L[i][jc];
+#pragma unroll 4
+                for (uint32_t m = jc + 1u; m < i; ++m) {
+                    nv = fmaf(sm.sv.L[i][m], sm.sv.T[m][jc], nv);
+                }
+                sm.sv.T[i][jc] = nv;
+                tg_tb[i][jc]   = qw4gp_f2bf1(nv);
+            } else {
+                tg_tb[i][jc] = (i == jc) ? uint16_t(0x3F80u) : uint16_t(0u); // BF16 1.0 diagonal, 0 above
+            }
+        }
+    }
+    __syncthreads(); // (4) tg_tb complete; sv dead -> uw may overwrite it
+
+    // 6. U = T (beta V), W = T (beta e^gamma khat) over 2 x 64-col slices (warp: 16 rows x 32 cols).
+    const uint32_t w_m   = warp >> 1;
+    const uint32_t w_n   = (warp & 1u) * 32u;
+    const uint32_t k_end = (w_m + 1u) * 16u; // T is lower-triangular
+    for (uint32_t d0 = 0u; d0 < QW4_GDN_DK; d0 += 64u) {
+        if (d0 != 0u) {
+            __syncthreads(); // (6) WAR: previous slice's ldmatrix reads of uw
+        }
+#pragma unroll
+        for (uint32_t p2 = 0u; p2 < 2u; ++p2) {
+            const uint32_t e   = tid + p2 * 256u;
+            const uint32_t row = e >> 3;
+            const uint32_t c8  = (e & 7u) * 8u;
+            const uint32_t t   = t0 + row;
+            uint4          vb4 = make_uint4(0u, 0u, 0u, 0u);
+            uint4          kb4 = make_uint4(0u, 0u, 0u, 0u);
+            if (t < p.tokens) {
+                const uint16_t* rowp = qkv + uint64_t(t) * p.qkv_stride + d0 + c8;
+                float           vf[8];
+                float           kf[8];
+                if (qkv_aligned16) {
+                    qw4_unpack8(*reinterpret_cast<const uint4*>(rowp + vofs), vf);
+                    qw4_unpack8(*reinterpret_cast<const uint4*>(rowp + kofs), kf);
+                } else if (qkv_aligned8) {
+                    qw4_unpack4(*reinterpret_cast<const uint2*>(rowp + vofs), vf);
+                    qw4_unpack4(*reinterpret_cast<const uint2*>(rowp + vofs + 4u), vf + 4);
+                    qw4_unpack4(*reinterpret_cast<const uint2*>(rowp + kofs), kf);
+                    qw4_unpack4(*reinterpret_cast<const uint2*>(rowp + kofs + 4u), kf + 4);
+                } else {
+#pragma unroll
+                    for (uint32_t z = 0u; z < 8u; ++z) {
+                        vf[z] = qw4_bf2f(rowp[vofs + z]);
+                        kf[z] = qw4_bf2f(rowp[kofs + z]);
+                    }
+                }
+                const float bt = tg_beta[row];
+                const float rs = tg_rsk[row];
+                const float bg = tg_beg[row];
+                float       kb[8];
+#pragma unroll
+                for (uint32_t z = 0u; z < 8u; ++z) {
+                    kb[z] = __fmul_rn(__fmul_rn(kf[z], rs), bg); // khat bitwise == phase 2, then * beta e^gamma
+                }
+                vb4 = make_uint4(qw4gp_f2bf2(__fmul_rn(vf[0], bt), __fmul_rn(vf[1], bt)),
+                                 qw4gp_f2bf2(__fmul_rn(vf[2], bt), __fmul_rn(vf[3], bt)),
+                                 qw4gp_f2bf2(__fmul_rn(vf[4], bt), __fmul_rn(vf[5], bt)),
+                                 qw4gp_f2bf2(__fmul_rn(vf[6], bt), __fmul_rn(vf[7], bt)));
+                kb4 = make_uint4(qw4gp_f2bf2(kb[0], kb[1]), qw4gp_f2bf2(kb[2], kb[3]), qw4gp_f2bf2(kb[4], kb[5]),
+                                 qw4gp_f2bf2(kb[6], kb[7]));
+            }
+            *reinterpret_cast<uint4*>(&sm.uw.vb[row][c8])  = vb4;
+            *reinterpret_cast<uint4*>(&sm.uw.kbv[row][c8]) = kb4;
+        }
+        __syncthreads(); // (5) / (7) uw slice complete
+
+        float u_acc[4][4];
+        float w_acc[4][4];
+#pragma unroll
+        for (uint32_t ns = 0u; ns < 4u; ++ns) {
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                u_acc[ns][i] = 0.0f;
+                w_acc[ns][i] = 0.0f;
+            }
+        }
+        for (uint32_t k0 = 0u; k0 < k_end; k0 += 16u) {
+            uint32_t at[4];
+            qw4gp_ldsm_x4(at, &tg_tb[w_m * 16u + r8 + (q8 & 1u) * 8u][k0 + (q8 >> 1) * 8u]);
+            const uint32_t brow = k0 + r8 + (q8 & 1u) * 8u;
+            uint32_t       bv[4][2];
+            uint32_t       bk[4][2];
+#pragma unroll
+            for (uint32_t np = 0u; np < 2u; ++np) {
+                const uint32_t bcol = w_n + np * 16u + (q8 >> 1) * 8u;
+                uint32_t       r4[4];
+                qw4gp_ldsm_x4_trans(r4, &sm.uw.vb[brow][bcol]);
+                bv[np * 2u][0]      = r4[0];
+                bv[np * 2u][1]      = r4[1];
+                bv[np * 2u + 1u][0] = r4[2];
+                bv[np * 2u + 1u][1] = r4[3];
+                qw4gp_ldsm_x4_trans(r4, &sm.uw.kbv[brow][bcol]);
+                bk[np * 2u][0]      = r4[0];
+                bk[np * 2u][1]      = r4[1];
+                bk[np * 2u + 1u][0] = r4[2];
+                bk[np * 2u + 1u][1] = r4[3];
+            }
+#pragma unroll
+            for (uint32_t ns = 0u; ns < 4u; ++ns) {
+                qw4gp_mma_bf16_16816(u_acc[ns], at, bv[ns][0], bv[ns][1]);
+                qw4gp_mma_bf16_16816(w_acc[ns], at, bk[ns][0], bk[ns][1]);
+            }
+        }
+
+        const uint32_t ra = w_m * 16u + gid;
+        const uint32_t rb = ra + 8u;
+#pragma unroll
+        for (uint32_t ns = 0u; ns < 4u; ++ns) {
+            const uint32_t col_a = d0 + w_n + ns * 8u + tig * 2u;
+            if constexpr (kPackU) {
+                uint16_t* U16 = reinterpret_cast<uint16_t*>(U);
+                *reinterpret_cast<uint32_t*>(U16 + ra * QW4_GDN_DV + col_a) = qw4gp_f2bf2(u_acc[ns][0], u_acc[ns][1]);
+                *reinterpret_cast<uint32_t*>(U16 + rb * QW4_GDN_DV + col_a) = qw4gp_f2bf2(u_acc[ns][2], u_acc[ns][3]);
+            } else {
+                *reinterpret_cast<float2*>(&U[ra * QW4_GDN_DV + col_a]) = make_float2(u_acc[ns][0], u_acc[ns][1]);
+                *reinterpret_cast<float2*>(&U[rb * QW4_GDN_DV + col_a]) = make_float2(u_acc[ns][2], u_acc[ns][3]);
+            }
+            *reinterpret_cast<uint32_t*>(W16 + ra * QW4_GDN_DK + col_a) = qw4gp_f2bf2(w_acc[ns][0], w_acc[ns][1]);
+            *reinterpret_cast<uint32_t*>(W16 + rb * QW4_GDN_DK + col_a) = qw4gp_f2bf2(w_acc[ns][2], w_acc[ns][3]);
+        }
+    }
+}
+
+// Scan tile schedule per chunk (7 x [64][64] BF16 tiles, 8 KiB each, global tile g = 7 ch + i uses ring[g & 1]):
+//   i = 0, 1: W[:, 64 i ..]        (V_new = U - W S)
+//   i = 2, 3: Q'[:, 64 (i - 2) ..] (O  = Q' S ...)
+//   i = 4   : Aqk                  (O += Aqk V_new)
+//   i = 5, 6: K'[:, 64 (i - 5) ..] (S <- e^{gamma_63} S + K'^T V_new, rows 64 (i - 5) ..)
+__device__ __forceinline__ void qw4gp_v20_issue_tile(uint16_t* dst, const float* work, uint32_t hv, uint32_t j,
+                                                     uint32_t ch, uint32_t i, uint32_t tid) {
+    const uint16_t* wk16 = reinterpret_cast<const uint16_t*>(work + (uint64_t(ch) * hv + j) * QW4_GDN_WORK_FLOATS);
+    const uint16_t* src;
+    uint32_t        stride = QW4_GDN_DK;
+    if (i < 2u) {
+        src = wk16 + 2u * QW4_GDN_WORK_W + i * 64u;
+    } else if (i < 4u) {
+        src = wk16 + 2u * QW4_GDN_WORK_QHAT + (i - 2u) * 64u;
+    } else if (i == 4u) {
+        src    = wk16 + 2u * QW4_GDN_WORK_AQK;
+        stride = QW4_GDN_CHUNK;
+    } else {
+        src = wk16 + 2u * QW4_GDN_WORK_KHAT + (i - 5u) * 64u;
+    }
+#pragma unroll
+    for (uint32_t p4 = 0u; p4 < 4u; ++p4) {
+        const uint32_t e   = tid + p4 * 128u;
+        const uint32_t row = e >> 3;
+        const uint32_t ck  = e & 7u;
+        qw4gp_cp_async16(dst + qw4gp_swz64(row, ck), src + row * stride + ck * 8u);
+    }
+}
+
+// One pipeline step: tile g has landed for every thread and every warp finished tile g - 1 (one barrier), then the
+// async copy of tile g + 1 (if any) is issued into the buffer tile g - 1 used, overlapping tile g's MMAs.
+__device__ __forceinline__ void qw4gp_v20_step(uint16_t (*ring)[QW4_GDN_CHUNK * 64u], const float* work, uint32_t hv,
+                                               uint32_t j, bool has_next, uint32_t next_ch, uint32_t next_i,
+                                               uint32_t tid) {
+    qw4gp_cp_async_wait<0>();
+    __syncthreads();
+    if (has_next) {
+        qw4gp_v20_issue_tile(ring[(next_ch + next_i) & 1u], work, hv, j, next_ch, next_i, tid);
+    }
+    qw4gp_cp_async_commit();
+}
+
+// acc[ns] += A(rows m0 .. m0 + 15 of a swizzled ring tile, k = 0 .. k_end) * B(rows kb .. kb + k_end of a [k][40]
+// BF16 SMEM matrix, 32 cols). Same k order as the v0.17 scan GEMMs.
+__device__ __forceinline__ void qw4gp_v20_mma_a_tile(float (&acc)[4][4], const uint16_t* tile,
+                                                     const uint16_t (*bm)[40u], uint32_t kb, uint32_t k_end,
+                                                     uint32_t m0, uint32_t lane) {
+    const uint32_t q8   = lane >> 3;
+    const uint32_t r8   = lane & 7u;
+    const uint32_t arow = m0 + r8 + (q8 & 1u) * 8u;
+#pragma unroll 4
+    for (uint32_t k0 = 0u; k0 < k_end; k0 += 16u) {
+        uint32_t a[4];
+        qw4gp_ldsm_x4(a, tile + qw4gp_swz64(arow, (k0 >> 3) + (q8 >> 1)));
+        uint32_t       b[4][2];
+        const uint32_t brow = kb + k0 + r8 + (q8 & 1u) * 8u;
+#pragma unroll
+        for (uint32_t np = 0u; np < 2u; ++np) {
+            uint32_t r4[4];
+            qw4gp_ldsm_x4_trans(r4, &bm[brow][np * 16u + (q8 >> 1) * 8u]);
+            b[np * 2u][0]      = r4[0];
+            b[np * 2u][1]      = r4[1];
+            b[np * 2u + 1u][0] = r4[2];
+            b[np * 2u + 1u][1] = r4[3];
+        }
+#pragma unroll
+        for (uint32_t ns = 0u; ns < 4u; ++ns) {
+            qw4gp_mma_bf16_16816(acc[ns], a, b[ns][0], b[ns][1]);
+        }
+    }
+}
+
+// acc[ns] += K'^T(rows d = m0 .. m0 + 15 of the [t][d] ring tile, via ldmatrix.trans) * V_new([t][v]), t = 0 .. 63.
+__device__ __forceinline__ void qw4gp_v20_mma_kt_tile(float (&acc)[4][4], const uint16_t* tile,
+                                                      const uint16_t (*vn)[40u], uint32_t m0, uint32_t lane) {
+    const uint32_t q8 = lane >> 3;
+    const uint32_t r8 = lane & 7u;
+#pragma unroll
+    for (uint32_t k0 = 0u; k0 < QW4_GDN_CHUNK; k0 += 16u) {
+        uint32_t       a[4];
+        const uint32_t trow = k0 + r8 + (q8 >> 1) * 8u;
+        qw4gp_ldsm_x4_trans(a, tile + qw4gp_swz64(trow, (m0 >> 3) + (q8 & 1u)));
+        uint32_t       b[4][2];
+        const uint32_t brow = k0 + r8 + (q8 & 1u) * 8u;
+#pragma unroll
+        for (uint32_t np = 0u; np < 2u; ++np) {
+            uint32_t r4[4];
+            qw4gp_ldsm_x4_trans(r4, &vn[brow][np * 16u + (q8 >> 1) * 8u]);
+            b[np * 2u][0]      = r4[0];
+            b[np * 2u][1]      = r4[1];
+            b[np * 2u + 1u][0] = r4[2];
+            b[np * 2u + 1u][1] = r4[3];
+        }
+#pragma unroll
+        for (uint32_t ns = 0u; ns < 4u; ++ns) {
+            qw4gp_mma_bf16_16816(acc[ns], a, b[ns][0], b[ns][1]);
+        }
+    }
+}
+
+__device__ __forceinline__ void qw4gp_zero44(float (&acc)[4][4]) {
+#pragma unroll
+    for (uint32_t ns = 0u; ns < 4u; ++ns) {
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            acc[ns][i] = 0.0f;
+        }
+    }
+}
+
+// Scan, grid (4, Hv) x 128 (4 warps). Static SMEM 31,744 B (<= 33 KiB keeps 3 blocks / SM => all 4 x 32 blocks of a
+// Qwen4 layer co-resident on 48 SMs, like v0.17's 31,232 B).
+//   * FP32 recurrent state S[128][32] lives in REGISTERS in the m16n8 accumulator layout (32 floats / thread): warp w
+//     owns rows {h * 64 + 16 w + gid (+ 8)}, cols {8 ns + 2 tig (+ 1)} — exactly the S-update output fragment. A BF16
+//     copy tg_sb (the RNE values the v0.17 scan formed per k-step) feeds W S / Q' S through ldmatrix.trans.
+//   * cp.async.cg 16 B double-buffered ring of swizzled 64 x 64 BF16 tiles: tile g + 1 (crossing chunk boundaries)
+//     streams in while tile g's MMAs run; ONE block barrier per tile (7 per chunk; v0.17: ~16).
+//   * U (this slice's 32 cols) is prefetched into registers at chunk start and consumed after W S.
+template <bool kPackU>
+__launch_bounds__(128, 4)
+__global__ void qw4_gdn_chunk_scan_v20(const float* work, const float* state_in, float* state_out, uint16_t* out,
+                                       Qw4GdnChunkParams p) {
+    static_assert(QW4_GDN_CHUNK == 64u && QW4_GDN_DK == 128u && QW4_GDN_DV == 128u,
+                  "qw4_gdn_chunk_scan_v20 assumes C=64, DK=DV=128");
+
+    __shared__ __align__(16) uint16_t tg_ring[2][QW4_GDN_CHUNK * 64u]; // 16,384 B (swizzled BF16 tiles)
+    __shared__ __align__(16) uint16_t tg_sb[QW4_GDN_DK][40u];           // 10,240 B (BF16 S [d][v]; 80 B rows)
+    __shared__ __align__(16) uint16_t tg_vn[QW4_GDN_CHUNK][40u];        //  5,120 B (BF16 V_new [t][v])
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t warp   = tid >> 5;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t gid    = lane >> 2;
+    const uint32_t tig    = lane & 3u;
+    const uint32_t j      = blockIdx.y;
+    const uint32_t v_base = blockIdx.x * 32u;
+    const uint32_t C      = QW4_GDN_CHUNK;
+    const uint64_t sbase  = uint64_t(j) * QW4_GDN_DK * QW4_GDN_DV;
+    const uint32_t m0     = warp * 16u;
+    const uint32_t ra     = m0 + gid;
+    const uint32_t rb     = ra + 8u;
+
+    const bool sin_aligned8  = (reinterpret_cast<uintptr_t>(state_in) & 7u) == 0u;
+    const bool sout_aligned8 = (reinterpret_cast<uintptr_t>(state_out) & 7u) == 0u;
+    const bool out_aligned4  = (reinterpret_cast<uintptr_t>(out) & 3u) == 0u;
+
+    // Prologue: stream tile 0 while the state loads.
+    if (p.n_chunks > 0u) {
+        qw4gp_v20_issue_tile(tg_ring[0], work, p.hv, j, 0u, 0u, tid);
+    }
+    qw4gp_cp_async_commit();
+
+    float s[2][4][4];
+#pragma unroll
+    for (uint32_t h = 0u; h < 2u; ++h) {
+#pragma unroll
+        for (uint32_t ns = 0u; ns < 4u; ++ns) {
+            const uint32_t col = v_base + ns * 8u + tig * 2u;
+            const float*   pa  = state_in + sbase + uint64_t(h * 64u + ra) * QW4_GDN_DV + col;
+            const float*   pb  = pa + 8u * QW4_GDN_DV;
+            if (sin_aligned8) {
+                const float2 va = *reinterpret_cast<const float2*>(pa);
+                const float2 vb = *reinterpret_cast<const float2*>(pb);
+                s[h][ns][0]     = va.x;
+                s[h][ns][1]     = va.y;
+                s[h][ns][2]     = vb.x;
+                s[h][ns][3]     = vb.y;
+            } else {
+                s[h][ns][0] = pa[0];
+                s[h][ns][1] = pa[1];
+                s[h][ns][2] = pb[0];
+                s[h][ns][3] = pb[1];
+            }
+            *reinterpret_cast<uint32_t*>(&tg_sb[h * 64u + ra][ns * 8u + tig * 2u]) =
+                qw4gp_f2bf2(s[h][ns][0], s[h][ns][1]);
+            *reinterpret_cast<uint32_t*>(&tg_sb[h * 64u + rb][ns * 8u + tig * 2u]) =
+                qw4gp_f2bf2(s[h][ns][2], s[h][ns][3]);
+        }
+    }
+
+    float acc[4][4];
+    for (uint32_t ch = 0u; ch < p.n_chunks; ++ch) {
+        const float* wk    = work + (uint64_t(ch) * p.hv + j) * QW4_GDN_WORK_FLOATS;
+        const float  glast = wk[QW4_GDN_WORK_GAMMA + C - 1u];
+        // U prefetch: ur[ns] = {row ra pair, row rb pair} (packed BF16) or {ra.x, ra.y, rb.x, rb.y} (FP32 bits).
+        uint32_t ur[4][4];
+#pragma unroll
+        for (uint32_t ns = 0u; ns < 4u; ++ns) {
+            const uint32_t col = v_base + ns * 8u + tig * 2u;
+            if constexpr (kPackU) {
+                const uint16_t* U16 = reinterpret_cast<const uint16_t*>(wk + QW4_GDN_WORK_U);
+                ur[ns][0]           = *reinterpret_cast<const uint32_t*>(U16 + ra * QW4_GDN_DV + col);
+                ur[ns][1]           = *reinterpret_cast<const uint32_t*>(U16 + rb * QW4_GDN_DV + col);
+                ur[ns][2]           = 0u;
+                ur[ns][3]           = 0u;
+            } else {
+                const float* Uf = wk + QW4_GDN_WORK_U;
+                const float2 ua = *reinterpret_cast<const float2*>(Uf + ra * QW4_GDN_DV + col);
+                const float2 ub = *reinterpret_cast<const float2*>(Uf + rb * QW4_GDN_DV + col);
+                ur[ns][0]       = __float_as_uint(ua.x);
+                ur[ns][1]       = __float_as_uint(ua.y);
+                ur[ns][2]       = __float_as_uint(ub.x);
+                ur[ns][3]       = __float_as_uint(ub.y);
+            }
+        }
+
+        // ---- 1. V_new = U - W S  (tiles 0, 1)
+        qw4gp_zero44(acc);
+        qw4gp_v20_step(tg_ring, work, p.hv, j, true, ch, 1u, tid);
+        qw4gp_v20_mma_a_tile(acc, tg_ring[ch & 1u], tg_sb, 0u, 64u, m0, lane);
+        qw4gp_v20_step(tg_ring, work, p.hv, j, true, ch, 2u, tid);
+        qw4gp_v20_mma_a_tile(acc, tg_ring[(ch + 1u) & 1u], tg_sb, 64u, 64u, m0, lane);
+#pragma unroll
+        for (uint32_t ns = 0u; ns < 4u; ++ns) {
+            const uint32_t ca = ns * 8u + tig * 2u;
+            float          uax, uay, ubx, uby;
+            if constexpr (kPackU) {
+                uax = __uint_as_float(ur[ns][0] << 16);
+                uay = __uint_as_float(ur[ns][0] & 0xFFFF0000u);
+                ubx = __uint_as_float(ur[ns][1] << 16);
+                uby = __uint_as_float(ur[ns][1] & 0xFFFF0000u);
+            } else {
+                uax = __uint_as_float(ur[ns][0]);
+                uay = __uint_as_float(ur[ns][1]);
+                ubx = __uint_as_float(ur[ns][2]);
+                uby = __uint_as_float(ur[ns][3]);
+            }
+            *reinterpret_cast<uint32_t*>(&tg_vn[ra][ca]) =
+                qw4gp_u16p(qw4_f2bf(__fsub_rn(uax, acc[ns][0])), qw4_f2bf(__fsub_rn(uay, acc[ns][1])));
+            *reinterpret_cast<uint32_t*>(&tg_vn[rb][ca]) =
+                qw4gp_u16p(qw4_f2bf(__fsub_rn(ubx, acc[ns][2])), qw4_f2bf(__fsub_rn(uby, acc[ns][3])));
+        }
+
+        // ---- 2. O = Q' S + Aqk V_new  (tiles 2, 3, 4); tg_vn is published by the tile-2..4 barriers.
+        qw4gp_zero44(acc);
+        qw4gp_v20_step(tg_ring, work, p.hv, j, true, ch, 3u, tid);
+        qw4gp_v20_mma_a_tile(acc, tg_ring[ch & 1u], tg_sb, 0u, 64u, m0, lane);
+        qw4gp_v20_step(tg_ring, work, p.hv, j, true, ch, 4u, tid);
+        qw4gp_v20_mma_a_tile(acc, tg_ring[(ch + 1u) & 1u], tg_sb, 64u, 64u, m0, lane);
+        qw4gp_v20_step(tg_ring, work, p.hv, j, true, ch, 5u, tid);
+        qw4gp_v20_mma_a_tile(acc, tg_ring[ch & 1u], tg_vn, 0u, (warp + 1u) * 16u, m0, lane); // Aqk lower-triangular
+        {
+            const uint32_t ta = ch * C + ra;
+            const uint32_t tb = ch * C + rb;
+#pragma unroll
+            for (uint32_t ns = 0u; ns < 4u; ++ns) {
+                const uint32_t ca = ns * 8u + tig * 2u;
+                if (ta < p.tokens) {
+                    uint16_t*      dst = out + (uint64_t(ta) * p.hv + j) * QW4_GDN_DV + v_base + ca;
+                    const uint16_t b0  = qw4_f2bf(acc[ns][0]);
+                    const uint16_t b1  = qw4_f2bf(acc[ns][1]);
+                    if (out_aligned4) {
+                        *reinterpret_cast<uint32_t*>(dst) = uint32_t(b0) | (uint32_t(b1) << 16);
+                    } else {
+                        dst[0] = b0;
+                        dst[1] = b1;
+                    }
+                }
+                if (tb < p.tokens) {
+                    uint16_t*      dst = out + (uint64_t(tb) * p.hv + j) * QW4_GDN_DV + v_base + ca;
+                    const uint16_t b0  = qw4_f2bf(acc[ns][2]);
+                    const uint16_t b1  = qw4_f2bf(acc[ns][3]);
+                    if (out_aligned4) {
+                        *reinterpret_cast<uint32_t*>(dst) = uint32_t(b0) | (uint32_t(b1) << 16);
+                    } else {
+                        dst[0] = b0;
+                        dst[1] = b1;
+                    }
+                }
+            }
+        }
+
+        // ---- 3. S <- e^{gamma_63} S + K'^T V_new  (tiles 5, 6); tg_sb rows are rewritten for the next chunk (all
+        //         reads of tg_sb in this chunk finished before the tile-4 barrier).
+        const float sdec = expf(glast);
+        qw4gp_zero44(acc);
+        qw4gp_v20_step(tg_ring, work, p.hv, j, true, ch, 6u, tid);
+        qw4gp_v20_mma_kt_tile(acc, tg_ring[(ch + 1u) & 1u], tg_vn, m0, lane);
+#pragma unroll
+        for (uint32_t ns = 0u; ns < 4u; ++ns) {
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                s[0][ns][i] = __fadd_rn(__fmul_rn(s[0][ns][i], sdec), acc[ns][i]);
+            }
+            *reinterpret_cast<uint32_t*>(&tg_sb[ra][ns * 8u + tig * 2u]) = qw4gp_f2bf2(s[0][ns][0], s[0][ns][1]);
+            *reinterpret_cast<uint32_t*>(&tg_sb[rb][ns * 8u + tig * 2u]) = qw4gp_f2bf2(s[0][ns][2], s[0][ns][3]);
+        }
+        qw4gp_zero44(acc);
+        qw4gp_v20_step(tg_ring, work, p.hv, j, ch + 1u < p.n_chunks, ch + 1u, 0u, tid);
+        qw4gp_v20_mma_kt_tile(acc, tg_ring[ch & 1u], tg_vn, m0, lane);
+#pragma unroll
+        for (uint32_t ns = 0u; ns < 4u; ++ns) {
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                s[1][ns][i] = __fadd_rn(__fmul_rn(s[1][ns][i], sdec), acc[ns][i]);
+            }
+            *reinterpret_cast<uint32_t*>(&tg_sb[64u + ra][ns * 8u + tig * 2u]) =
+                qw4gp_f2bf2(s[1][ns][0], s[1][ns][1]);
+            *reinterpret_cast<uint32_t*>(&tg_sb[64u + rb][ns * 8u + tig * 2u]) =
+                qw4gp_f2bf2(s[1][ns][2], s[1][ns][3]);
+        }
+    }
+    qw4gp_cp_async_wait<0>(); // only empty groups can remain; keep the async-copy state clean at exit
+
+#pragma unroll
+    for (uint32_t h = 0u; h < 2u; ++h) {
+#pragma unroll
+        for (uint32_t ns = 0u; ns < 4u; ++ns) {
+            const uint32_t col = v_base + ns * 8u + tig * 2u;
+            float*         pa  = state_out + sbase + uint64_t(h * 64u + ra) * QW4_GDN_DV + col;
+            float*         pb  = pa + 8u * QW4_GDN_DV;
+            if (sout_aligned8) {
+                *reinterpret_cast<float2*>(pa) = make_float2(s[h][ns][0], s[h][ns][1]);
+                *reinterpret_cast<float2*>(pb) = make_float2(s[h][ns][2], s[h][ns][3]);
+            } else {
+                pa[0] = s[h][ns][0];
+                pa[1] = s[h][ns][1];
+                pb[0] = s[h][ns][2];
+                pb[1] = s[h][ns][3];
+            }
+        }
+    }
+}
+
 } // namespace stator::qwen4::detail
 
 namespace stator::qwen4::prefill::detail {
@@ -1637,11 +2410,37 @@ static Status launch_gdn_bf16_pair(cudaStream_t cs, const Qw4GdnChunkParams& p, 
     return Status::Ok();
 }
 
+// v0.20.0 V2 pair (prep and scan share one kPackU so the U slab layout always agrees).
+template <bool kPackU>
+static Status launch_gdn_v20_pair(cudaStream_t cs, const Qw4GdnChunkParams& p, const uint16_t* qkv, const float* beta,
+                                  const float* g, float* work, const float* state_in, float* state_out,
+                                  uint16_t* out) {
+    namespace q4 = ::stator::qwen4::detail;
+    q4::qw4_gdn_chunk_prep_v20<kPackU><<<dim3(p.n_chunks, p.hv), dim3(256), 0, cs>>>(qkv, beta, g, work, p);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        return Status::Err(ErrorCode::CudaError, std::string("qw4_gdn_chunk_prep_v20: ") + cudaGetErrorString(e));
+    }
+    q4::qw4_gdn_chunk_scan_v20<kPackU><<<dim3(4u, p.hv), dim3(128), 0, cs>>>(work, state_in, state_out, out, p);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        return Status::Err(ErrorCode::CudaError, std::string("qw4_gdn_chunk_scan_v20: ") + cudaGetErrorString(e));
+    }
+    return Status::Ok();
+}
+
+static bool gdn_v20_work_ok(const float* work) noexcept {
+    return (reinterpret_cast<uintptr_t>(work) & 15u) == 0u; // cp.async.cg 16 B + uint2 / uint4 work IO
+}
+
 Status launch_gdn_chunk_tc(void* stream, const Qw4GdnChunkParams& p, const uint16_t* qkv, const float* beta,
                            const float* g, float* work, const float* state_in, float* state_out, uint16_t* out) {
     namespace q4    = ::stator::qwen4::detail;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     if (gdn_bf16_tc_enabled()) {
+        if (gdn_prefill_v2_enabled() && gdn_v20_work_ok(work)) { // live STATOR_NO_V20_GDN_PREFILL_V2 rollback
+            return launch_gdn_v20_pair<true>(cs, p, qkv, beta, g, work, state_in, state_out, out);
+        }
         return gdn_v17_bf16wa_enabled()
                    ? launch_gdn_bf16_pair<true>(cs, p, qkv, beta, g, work, state_in, state_out, out)
                    : launch_gdn_bf16_pair<false>(cs, p, qkv, beta, g, work, state_in, state_out, out);
@@ -1680,6 +2479,62 @@ Status gdn_v15_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels) {
     if (st.ok()) st = probe(q4::qw4_gdn_chunk_scan_bf16_tc<true>, "scan<1>");
     if (max_local != nullptr) *max_local = mx;
     if (n_kernels != nullptr) *n_kernels = n;
+    return st;
+}
+
+Status launch_gdn_chunk_v20_for_test(void* stream, const Qw4GdnChunkParams& p, const uint16_t* qkv, const float* beta,
+                                     const float* g, float* work, const float* state_in, float* state_out,
+                                     uint16_t* out, bool pack_u) {
+    if (!gdn_v20_work_ok(work)) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_gdn_chunk_v20_for_test: work must be 16-byte aligned");
+    }
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    return pack_u ? launch_gdn_v20_pair<true>(cs, p, qkv, beta, g, work, state_in, state_out, out)
+                  : launch_gdn_v20_pair<false>(cs, p, qkv, beta, g, work, state_in, state_out, out);
+}
+
+Status gdn_v20_attrs_for_test(GdnV20Attrs* out) {
+    namespace q4 = ::stator::qwen4::detail;
+    GdnV20Attrs a{};
+    a.scan_blocks = 0xFFFFFFFFu;
+    a.prep_blocks = 0xFFFFFFFFu;
+    auto probe    = [&](auto* fn, const char* name, int threads, bool is_scan) -> Status {
+        cudaFuncAttributes fa{};
+        cudaError_t        e = cudaFuncGetAttributes(&fa, fn);
+        if (e != cudaSuccess) {
+            (void)cudaGetLastError();
+            return Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        }
+        int nb = 0;
+        e      = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fn, threads, 0);
+        if (e != cudaSuccess) {
+            (void)cudaGetLastError();
+            return Status::Err(ErrorCode::CudaError, std::string(name) + " occupancy: " + cudaGetErrorString(e));
+        }
+        const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+        const uint32_t sb = fa.sharedSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.sharedSizeBytes);
+        const uint32_t rg = fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u;
+        const uint32_t bl = nb > 0 ? static_cast<uint32_t>(nb) : 0u;
+        a.max_local       = lb > a.max_local ? lb : a.max_local;
+        a.max_regs        = rg > a.max_regs ? rg : a.max_regs;
+        a.max_smem        = sb > a.max_smem ? sb : a.max_smem;
+        if (is_scan) {
+            a.scan_smem   = sb > a.scan_smem ? sb : a.scan_smem;
+            a.scan_blocks = bl < a.scan_blocks ? bl : a.scan_blocks;
+        } else {
+            a.prep_smem   = sb > a.prep_smem ? sb : a.prep_smem;
+            a.prep_blocks = bl < a.prep_blocks ? bl : a.prep_blocks;
+        }
+        ++a.n_kernels;
+        return Status::Ok();
+    };
+    Status st = probe(q4::qw4_gdn_chunk_prep_v20<true>, "qw4_gdn_chunk_prep_v20<1>", 256, false);
+    if (st.ok()) st = probe(q4::qw4_gdn_chunk_prep_v20<false>, "qw4_gdn_chunk_prep_v20<0>", 256, false);
+    if (st.ok()) st = probe(q4::qw4_gdn_chunk_scan_v20<true>, "qw4_gdn_chunk_scan_v20<1>", 128, true);
+    if (st.ok()) st = probe(q4::qw4_gdn_chunk_scan_v20<false>, "qw4_gdn_chunk_scan_v20<0>", 128, true);
+    if (a.scan_blocks == 0xFFFFFFFFu) a.scan_blocks = 0u;
+    if (a.prep_blocks == 0xFFFFFFFFu) a.prep_blocks = 0u;
+    if (out != nullptr) *out = a;
     return st;
 }
 

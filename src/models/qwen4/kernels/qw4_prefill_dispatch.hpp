@@ -60,6 +60,7 @@ inline constexpr const char* kGdnBf16DisableEnv     = "STATOR_NO_V15_GDN_BF16"; 
 inline constexpr const char* kQsaUnionDisableEnv    = "STATOR_NO_V16_QSA_UNION";     // v0.16.0 QSA multi-row union sparse rollback
 inline constexpr const char* kQsaTailFastDisableEnv = "STATOR_NO_V17_QSA_TAIL_FAST"; // v0.17.0 qw4_qsa_tail_commit last-4 rollback
 inline constexpr const char* kQsaRow512DisableEnv   = "STATOR_NO_V17_QSA_ROW512";    // v0.17.0 512-row QSA prefill block rollback
+inline constexpr const char* kGdnPrefillV2DisableEnv = "STATOR_NO_V20_GDN_PREFILL_V2"; // v0.20.0 GDN prefill V2 rollback
 
 // MoE grouped-GEMM tile geometry (qw4_prefill_fp8b128_moe_mma): BM token-pairs x BN outputs per block.
 inline constexpr uint32_t kMoeTileM = 64;
@@ -94,6 +95,14 @@ bool qsa_tail_fast_enabled() noexcept;
 // v0.17.0 QSA sparse prefill steps the r0 loop by kQsaPrefillRowBlock (512) rows instead of kQsaRowBlock (64)?
 // Re-reads STATOR_NO_V17_QSA_ROW512 on every call (never cached).
 bool qsa_row512_enabled() noexcept;
+
+// v0.20.0 GDN prefill V2 enabled? Re-reads STATOR_NO_V20_GDN_PREFILL_V2 on every call (never cached), so tests can
+// toggle it live with setenv / unsetenv in one process. Gates, all at launch time:
+//   * qw4_gdn_chunk_{prep,scan}_v20 (BF16 tensor-core chunk prep / scan with a fully BF16-packed `work` slab and a
+//     cp.async.cg double-buffered scan) inside prefill_gdn_chunk (V1 = the v0.17 qw4_gdn_chunk_*_bf16_tc pair);
+//   * qw4_gdn_conv_tiled_v20 (8 channels / thread, 16 B IO; 0-bit == qw4_gdn_conv_tiled) inside Qwen4Kernels::gdn_conv;
+//   * prefill_rmsnorm_gated (qw4_gdn_rmsnorm_gated_v20; 0-bit == Qwen4Kernels::rmsnorm_gated).
+bool gdn_prefill_v2_enabled() noexcept;
 
 // Optional scratch for multi-row union sparse QSA prefill (`rows >= 2`, `sel_stride <= 512`, `group == 8`).
 // For R rows: `union_groups` [ceil(R/2), 2 (sel_stride + 1)] I32, `union_mask` same shape U8, `union_count`
@@ -168,6 +177,15 @@ bool prefill_qsa_score(CudaStream& s, const QsaScoreArgs& a, Status* err = nullp
 // STATOR_NO_V12_GDN_CHUNK_TC or when n_chunks < 1 or n_chunks > 65535.
 // ---------------------------------------------------------------------------------------------------------------
 bool prefill_gdn_chunk(CudaStream& s, const GdnChunkArgs& a, Status* err = nullptr);
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.20.0 GDN RMSNormGated prefill (same GatedNormArgs contract as Qwen4Kernels::rmsnorm_gated): 8 (row, head) warps
+// per 256-thread block, 16 B x / z / y IO staged through shared memory so every lane keeps the exact baseline element
+// ownership (c = lane + 32 k), fmaf chain and xor-tree => output BITWISE identical to Qwen4Kernels::rmsnorm_gated.
+// Returns false (not handled, nothing written) when disabled by STATOR_NO_V02_TC_PREFILL / STATOR_NO_V20_GDN_PREFILL_V2,
+// or when dim != 128, rows > 65535, any of x / z / y / w is not 16-byte aligned or a row stride is not a multiple of 8.
+// ---------------------------------------------------------------------------------------------------------------
+bool prefill_rmsnorm_gated(CudaStream& s, const GatedNormArgs& a, Status* err = nullptr);
 
 // Frees the cached cuBLASLt handles / workspaces (optional; call at engine shutdown before the CUDA context dies).
 void release_resources() noexcept;
@@ -269,6 +287,42 @@ Status launch_gdn_chunk_tc(void* stream, const Qw4GdnChunkParams& p, const uint1
 
 // Probe localSizeBytes on v0.15 GDN BF16 TC kernels (asserts LOCAL: 0 in property tests).
 Status gdn_v15_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
+
+// v0.20.0 GDN prefill V2 (qw4_gdn_prefill.cu). Test hook: launches the qw4_gdn_chunk_{prep,scan}_v20 pair directly
+// (ignores every env flag) with `pack_u` selecting BF16 (production) or FP32 U. With pack_u == false the V2 pair is
+// BITWISE identical (out + state) to the V1 qw4_gdn_chunk_{prep,scan}_bf16_tc<true> pair. `work` must be 16-byte
+// aligned (InvalidArgument otherwise).
+Status launch_gdn_chunk_v20_for_test(void* stream, const Qw4GdnChunkParams& p, const uint16_t* qkv, const float* beta,
+                                     const float* g, float* work, const float* state_in, float* state_out,
+                                     uint16_t* out, bool pack_u);
+
+// Kernel attributes of every v0.20 GDN prefill V2 kernel (prep / scan x pack_u): max localSizeBytes, max numRegs,
+// max static SMEM bytes, scan / prep resident blocks per SM (cudaOccupancyMaxActiveBlocksPerMultiprocessor, min over
+// instantiations), and the number of kernels probed.
+struct GdnV20Attrs {
+    uint32_t max_local     = 0;
+    uint32_t max_regs      = 0;
+    uint32_t max_smem      = 0;
+    uint32_t scan_smem     = 0;
+    uint32_t prep_smem     = 0;
+    uint32_t scan_blocks   = 0;
+    uint32_t prep_blocks   = 0;
+    uint32_t n_kernels     = 0;
+};
+Status gdn_v20_attrs_for_test(GdnV20Attrs* out);
+
+// v0.20.0 RMSNormGated V2 launcher (qw4_gdn_exact.cu; arguments validated by prefill_rmsnorm_gated).
+Status launch_gdn_rmsnorm_gated_v20(void* stream, const Qw4GatedNormParams& p, const uint16_t* x, const uint16_t* z,
+                                    const uint16_t* w, uint16_t* y);
+
+// The single predicate Qwen4Kernels::gdn_conv uses to pick qw4_gdn_conv_tiled_v20 (qw4_gdn_exact.cu): rows >= 16, no
+// tape, channels / x_stride / y_stride multiples of 8, every pointer 16 B aligned, STATOR_NO_V11_GDN_FAST clear and
+// STATOR_NO_V20_GDN_PREFILL_V2 clear (re-read per call). Exported so tests can prove which kernel ran.
+bool gdn_conv_v20_eligible(const Qw4GdnConvParams& p, const void* mixed, const void* state_in, const void* w,
+                           const void* y, const void* state_out) noexcept;
+
+// localSizeBytes / numRegs of qw4_gdn_conv_tiled_v20 + qw4_gdn_rmsnorm_gated_v20 (qw4_gdn_exact.cu).
+Status gdn_exact_v20_attrs_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* n_kernels);
 
 } // namespace detail
 

@@ -35,6 +35,14 @@
 //          (rollback) raw bit-exact, raw_f32 sentinel intact for in-place, hc_x == host HcWrite(y) bit-exact.
 //       b. live env re-read, rows < 32 / out_f32 0-bit == rollback, no-raw_f32 clean fallback, prewarm.
 //       c. LOCAL: 0 for qw4_fp8row_epilogue_bf16_vec8 / qw4_fp8row_epilogue_bf16.
+//   P20 v0.20 GDN prefill V2 (STATOR_NO_V20_GDN_PREFILL_V2, live toggle):
+//       a. qw4_gdn_chunk_{prep,scan}_v20 / conv / rmsnorm V2 kernels: LOCAL 0, REG <= 128, SMEM <= 48 KiB, occupancy.
+//       c. chunk prep + scan for T in {1,7,31,63,64,65,127,128,129,192,255,256,320,513}, GQA / no-GQA, padded and odd
+//          qkv strides, non-zero S0, NaN-poisoned work: V2 (FP32 U) BITWISE == V1; V1 / V2 vs FP64 reference
+//          (rel <= 2.5e-2), V2 vs V1 (rel <= 1e-2); finite active work, untouched upper slab halves, canaries,
+//          in-place state, 64-split invariance, 4 B-aligned work -> V1 fallback.
+//       d. qw4_gdn_conv_tiled_v20 0-bit == qw4_gdn_conv_tiled (+ exported eligibility proof, fallback shapes).
+//       e. prefill_rmsnorm_gated 0-bit == Qwen4Kernels::rmsnorm_gated; unsupported shapes not handled, y untouched.
 //
 // Seed: SplitMix64 (raw bits only, reproducible across standard libraries); `--seed <u64>` / `--seed=<u64>` or
 // STATOR_PROP_SEED. Exit code: 0 = pass, 1 = failure, 77 = no CUDA device, 2 = usage.
@@ -3308,6 +3316,431 @@ void prop_v17_qsa() {
     }
 }
 
+// =================================================================================================================
+// P20: v0.20 GDN prefill V2 (STATOR_NO_V20_GDN_PREFILL_V2): BF16-packed work slab + cp.async scan (accuracy, V2 with
+// FP32 U BITWISE == V1, NaN-poisoned work, canaries, in-place / split / misaligned-work fallback), and 0-bit
+// qw4_gdn_conv_tiled_v20 / qw4_gdn_rmsnorm_gated_v20 parity with the exact baselines.
+// =================================================================================================================
+constexpr uint32_t kNanBits = 0x7FC00000u;
+
+void fill_nan(const Buf& b) {
+    for (uint64_t i = 0; i + 4u <= b.bytes; i += 4u) {
+        std::memcpy(b.as<uint8_t>() + i, &kNanBits, 4);
+    }
+}
+
+void fill_bytes(const Buf& b, uint8_t v) {
+    std::memset(b.as<uint8_t>(), v, size_t(b.bytes));
+}
+
+struct RelErr {
+    double rel = 0.0, max_abs = 0.0;
+    size_t nonfin = 0;
+};
+
+template <typename F> RelErr rel_err(size_t n, F&& got, const std::vector<double>& ref) {
+    RelErr e;
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double gv = got(i);
+        if (!std::isfinite(gv)) {
+            ++e.nonfin;
+            continue;
+        }
+        const double d = gv - ref[i];
+        num += d * d;
+        den += ref[i] * ref[i];
+        e.max_abs = std::max(e.max_abs, std::fabs(d));
+    }
+    e.rel = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    return e;
+}
+
+// FP64 sequential Gated DeltaNet reference (contract §4): S <- e^g S; delta = (v - S^T khat) beta; S += khat (x) delta;
+// o = S^T qhat. qkv BF16 [T, qs], beta / g [T, hv], S [hv, 128, 128].
+void gdn_ref_host(const std::vector<uint16_t>& qkv, uint32_t qs, const std::vector<float>& beta,
+                  const std::vector<float>& g, const std::vector<float>& s0, uint32_t T, uint32_t hv, uint32_t hk,
+                  std::vector<double>& o, std::vector<double>& s) {
+    const uint32_t D = 128u;
+    s.assign(s0.begin(), s0.end());
+    o.assign(size_t(T) * hv * D, 0.0);
+    std::vector<double> kh(D), qh(D), kv(D), dl(D);
+    for (uint32_t j = 0; j < hv; ++j) {
+        const uint32_t hki  = j / std::max(hv / hk, 1u);
+        const uint32_t kofs = hk * D + hki * D, qofs = hki * D, vofs = 2u * hk * D + j * D;
+        double*        S    = &s[size_t(j) * D * D];
+        for (uint32_t t = 0; t < T; ++t) {
+            const uint16_t* row = &qkv[size_t(t) * qs];
+            double          kss = 0.0, qss = 0.0;
+            for (uint32_t d = 0; d < D; ++d) {
+                kh[d] = bf2f(row[kofs + d]);
+                qh[d] = bf2f(row[qofs + d]);
+                kss += kh[d] * kh[d];
+                qss += qh[d] * qh[d];
+            }
+            const double rk = 1.0 / std::sqrt(kss + 1e-6), rq = 1.0 / std::sqrt(qss + 1e-6) * 0.08838834764831845;
+            for (uint32_t d = 0; d < D; ++d) {
+                kh[d] *= rk;
+                qh[d] *= rq;
+            }
+            const double dec = std::exp(double(g[size_t(t) * hv + j]));
+            const double b   = double(beta[size_t(t) * hv + j]);
+            std::fill(kv.begin(), kv.end(), 0.0);
+            for (uint32_t d = 0; d < D; ++d) {
+                for (uint32_t v = 0; v < D; ++v) {
+                    S[d * D + v] *= dec;
+                    kv[v] += S[d * D + v] * kh[d];
+                }
+            }
+            for (uint32_t v = 0; v < D; ++v) {
+                dl[v] = (double(bf2f(row[vofs + v])) - kv[v]) * b;
+            }
+            double* orow = &o[(size_t(t) * hv + j) * D];
+            for (uint32_t d = 0; d < D; ++d) {
+                for (uint32_t v = 0; v < D; ++v) {
+                    S[d * D + v] += kh[d] * dl[v];
+                    orow[v] += S[d * D + v] * qh[d];
+                }
+            }
+        }
+    }
+}
+
+void prop_v20_gdn_prefill_v2() {
+    section("P20 v0.20 GDN prefill V2 (STATOR_NO_V20_GDN_PREFILL_V2): BF16 work + cp.async scan, conv / rmsnorm 0-bit");
+    EnvGuard g_v2(pf::kGdnPrefillV2DisableEnv), g_b16(pf::kGdnBf16DisableEnv), g_wa("STATOR_NO_V17_GDN_BF16WA"),
+        g_fast("STATOR_NO_V11_GDN_FAST"), g_tc(pf::kTcDisableEnv), g_ch(pf::kGdnChunkTcDisableEnv);
+    for (const char* n : {pf::kGdnPrefillV2DisableEnv, pf::kGdnBf16DisableEnv, "STATOR_NO_V17_GDN_BF16WA",
+                          "STATOR_NO_V11_GDN_FAST", pf::kTcDisableEnv, pf::kGdnChunkTcDisableEnv}) {
+        unsetenv(n);
+    }
+
+    // P20a: kernel attributes (LOCAL: 0, REG <= 128, static SMEM <= 48 KiB, scan 3 blocks / SM, prep 2 blocks / SM).
+    {
+        pf::detail::GdnV20Attrs at{};
+        const Status            st = pf::detail::gdn_v20_attrs_for_test(&at);
+        check(st.ok() && at.n_kernels == 4u && at.max_local == 0u && at.max_regs <= 128u && at.max_smem <= 49152u &&
+                  at.scan_blocks >= 3u && at.prep_blocks >= 2u,
+              "P20a qw4_gdn_chunk_{prep,scan}_v20 x2: LOCAL=%u REG=%u SMEM prep=%u scan=%u blocks/SM prep=%u scan=%u (%s)",
+              at.max_local, at.max_regs, at.prep_smem, at.scan_smem, at.prep_blocks, at.scan_blocks,
+              st.message.c_str());
+        uint32_t     ml = 999u, mr = 999u, nk = 0u;
+        const Status se = pf::detail::gdn_exact_v20_attrs_for_test(&ml, &mr, &nk);
+        check(se.ok() && nk == 2u && ml == 0u && mr <= 128u,
+              "P20a qw4_gdn_conv_tiled_v20 / qw4_gdn_rmsnorm_gated_v20: LOCAL=%u REG=%u (%s)", ml, mr,
+              se.message.c_str());
+    }
+
+    // P20b: live env toggle (re-read on every call).
+    {
+        const bool on0 = pf::gdn_prefill_v2_enabled();
+        setenv(pf::kGdnPrefillV2DisableEnv, "1", 1);
+        const bool off1 = !pf::gdn_prefill_v2_enabled();
+        setenv(pf::kGdnPrefillV2DisableEnv, "0", 1);
+        const bool on2 = pf::gdn_prefill_v2_enabled();
+        setenv(pf::kGdnPrefillV2DisableEnv, "true", 1);
+        const bool off3 = !pf::gdn_prefill_v2_enabled();
+        unsetenv(pf::kGdnPrefillV2DisableEnv);
+        check(on0 && off1 && on2 && off3 && pf::gdn_prefill_v2_enabled(),
+              "P20b STATOR_NO_V20_GDN_PREFILL_V2 live toggle (unset/0 = V2, 1/true = V1)");
+    }
+
+    // P20c: full chunk prep + scan pipeline, V1 (env=1) vs V2 (env=0) vs V2 with FP32 U (test hook) vs FP64 reference.
+    static constexpr uint32_t kT[] = {1u, 7u, 31u, 63u, 64u, 65u, 127u, 128u, 129u, 192u, 255u, 256u, 320u, 513u};
+    for (size_t ti = 0; ti < sizeof(kT) / sizeof(kT[0]); ++ti) {
+        const uint32_t T      = kT[ti];
+        const uint32_t hv     = 4u;
+        const uint32_t hk     = (ti % 3u == 2u) ? 4u : 2u;
+        const uint32_t width  = 2u * hk * QW4_GDN_DK + hv * QW4_GDN_DV;
+        const uint32_t pad    = (ti % 4u == 1u) ? 8u : ((ti % 4u == 3u) ? 3u : 0u); // 3: odd stride -> scalar qkv path
+        const uint32_t qs     = width + pad;
+        const uint32_t nch    = (T + QW4_GDN_CHUNK - 1u) / QW4_GDN_CHUNK;
+        const size_t   sf     = size_t(hv) * QW4_GDN_DK * QW4_GDN_DV;
+        const uint64_t wbytes = gdn_chunk_work_bytes(T, hv);
+        const uint64_t obytes = uint64_t(T) * hv * QW4_GDN_DV * 2u;
+
+        const std::vector<uint16_t> h_qkv  = rand_bf16(size_t(T) * qs, -0.8f, 0.8f);
+        const std::vector<float>    h_beta = rand_f32(size_t(T) * hv, 0.05f, 0.95f);
+        const std::vector<float>    h_g    = rand_f32(size_t(T) * hv, -1.0f, -0.01f);
+        const std::vector<float>    h_s0   = rand_f32(sf, -0.25f, 0.25f);
+        const Buf qkv = upload(h_qkv), beta = upload(h_beta), gg = upload(h_g), sin = upload(h_s0);
+        const Buf w1 = make_buf(wbytes), w2 = make_buf(wbytes), w3 = make_buf(wbytes);
+        const Buf o1 = make_buf(obytes), o2 = make_buf(obytes), o3 = make_buf(obytes);
+        const Buf s1 = make_buf(sf * 4u), s2 = make_buf(sf * 4u), s3 = make_buf(sf * 4u);
+        fill_nan(w1);
+        fill_nan(w2);
+        fill_nan(w3);
+        auto args = [&](const Buf& w, const Buf& so, const Buf& o) {
+            return GdnChunkArgs{qkv.view(), beta.view(), gg.view(), w.view(), sin.view(), so.view(), o.view(),
+                                T, hv, hk, qs};
+        };
+        auto run_chunk = [&](const GdnChunkArgs& a, bool* took) {
+            Status e;
+            (void)run_frame([&](CudaStream& s) {
+                *took = pf::prefill_gdn_chunk(s, a, &e);
+                return e;
+            });
+            return e;
+        };
+        bool took1 = false, took2 = false;
+        setenv(pf::kGdnPrefillV2DisableEnv, "1", 1);
+        const Status e1 = run_chunk(args(w1, s1, o1), &took1);
+        setenv(pf::kGdnPrefillV2DisableEnv, "0", 1);
+        const Status e2 = run_chunk(args(w2, s2, o2), &took2);
+        unsetenv(pf::kGdnPrefillV2DisableEnv);
+        const Qw4GdnChunkParams p{T, nch, hv, hk, qs, 0u, 0u, 0u};
+        const Status e3 = run_frame([&](CudaStream& s) {
+            return pf::detail::launch_gdn_chunk_v20_for_test(
+                s.raw_stream(), p, qkv.view().dev_ptr<const uint16_t>(), beta.view().dev_ptr<const float>(),
+                gg.view().dev_ptr<const float>(), w3.view().dev_ptr<float>(), sin.view().dev_ptr<const float>(),
+                s3.view().dev_ptr<float>(), o3.view().dev_ptr<uint16_t>(), false);
+        });
+
+        const bool guards = guards_ok(w1) && guards_ok(w2) && guards_ok(w3) && guards_ok(o1) && guards_ok(o2) &&
+                            guards_ok(o3) && guards_ok(s1) && guards_ok(s2) && guards_ok(s3) && guards_ok(sin) &&
+                            guards_ok(qkv);
+        const bool sin_kept = std::memcmp(sin.as<float>(), h_s0.data(), sf * 4u) == 0;
+        check(took1 && took2 && e1.ok() && e2.ok() && e3.ok() && guards && sin_kept,
+              "P20c T=%u hk=%u qs=%u: V1/V2/V2(fp32 U) launched, canaries intact, state_in untouched (%s|%s|%s)", T,
+              hk, qs, e1.message.c_str(), e2.message.c_str(), e3.message.c_str());
+        check(same(o3, o1, obytes) && same(s3, s1, sf * 4u),
+              "P20c T=%u: V2 with FP32 U is BITWISE == V1 (out + S_final; prep/scan restructure is exact)", T);
+
+        // V2 work: every active (lower-half BF16) operand finite even though work was NaN-poisoned; upper halves of
+        // the K' / Q' slabs keep the poison (packing proof, no stray writes).
+        size_t bad_w = 0, kept = 0, expect_kept = 0;
+        for (uint32_t c = 0; c < nch; ++c) {
+            for (uint32_t j = 0; j < hv; ++j) {
+                const uint8_t* slab = w2.as<uint8_t>() + (size_t(c) * hv + j) * QW4_GDN_WORK_FLOATS * 4u;
+                auto chk16 = [&](uint32_t off_f, uint32_t n16) {
+                    for (uint32_t i = 0; i < n16; ++i) {
+                        uint16_t v;
+                        std::memcpy(&v, slab + size_t(off_f) * 4u + size_t(i) * 2u, 2);
+                        bad_w += ((v & 0x7F80u) == 0x7F80u) ? 1u : 0u;
+                    }
+                };
+                chk16(QW4_GDN_WORK_KHAT, 8192u);
+                chk16(QW4_GDN_WORK_QHAT, 8192u);
+                chk16(QW4_GDN_WORK_U, 8192u);
+                chk16(QW4_GDN_WORK_W, 8192u);
+                chk16(QW4_GDN_WORK_AQK, 4096u);
+                for (uint32_t i = 0; i < QW4_GDN_CHUNK; ++i) {
+                    float f;
+                    std::memcpy(&f, slab + size_t(QW4_GDN_WORK_GAMMA + i) * 4u, 4);
+                    bad_w += std::isfinite(f) ? 0u : 1u;
+                }
+                for (uint32_t base : {uint32_t(QW4_GDN_WORK_KHAT), uint32_t(QW4_GDN_WORK_QHAT)}) {
+                    for (uint32_t i = 4096u; i < 8192u; ++i) {
+                        uint32_t u;
+                        std::memcpy(&u, slab + size_t(base + i) * 4u, 4);
+                        kept += (u == kNanBits) ? 1u : 0u;
+                        ++expect_kept;
+                    }
+                }
+            }
+        }
+        check(bad_w == 0u && kept == expect_kept,
+              "P20c T=%u: V2 work active BF16 regions finite (bad=%zu), upper halves untouched (%zu/%zu)", T, bad_w,
+              kept, expect_kept);
+
+        std::vector<double> ref_o, ref_s;
+        gdn_ref_host(h_qkv, qs, h_beta, h_g, h_s0, T, hv, hk, ref_o, ref_s);
+        const size_t   no  = size_t(T) * hv * QW4_GDN_DV;
+        const uint16_t* q1 = o1.as<uint16_t>();
+        const uint16_t* q2 = o2.as<uint16_t>();
+        const RelErr eo1 = rel_err(no, [&](size_t i) { return double(bf2f(q1[i])); }, ref_o);
+        const RelErr eo2 = rel_err(no, [&](size_t i) { return double(bf2f(q2[i])); }, ref_o);
+        const RelErr es1 = rel_err(sf, [&](size_t i) { return double(s1.as<float>()[i]); }, ref_s);
+        const RelErr es2 = rel_err(sf, [&](size_t i) { return double(s2.as<float>()[i]); }, ref_s);
+        std::vector<double> v1o(no), v1s(sf);
+        for (size_t i = 0; i < no; ++i) v1o[i] = bf2f(q1[i]);
+        for (size_t i = 0; i < sf; ++i) v1s[i] = s1.as<float>()[i];
+        const RelErr d_o = rel_err(no, [&](size_t i) { return double(bf2f(q2[i])); }, v1o);
+        const RelErr d_s = rel_err(sf, [&](size_t i) { return double(s2.as<float>()[i]); }, v1s);
+        check(eo1.nonfin + eo2.nonfin + es1.nonfin + es2.nonfin == 0u && eo2.rel <= 2.5e-2 && es2.rel <= 2.5e-2 &&
+                  eo1.rel <= 2.5e-2 && es1.rel <= 2.5e-2 && d_o.rel <= 1e-2 && d_s.rel <= 1e-2,
+              "P20c T=%u: vs FP64 ref out V1=%.2e V2=%.2e, S V1=%.2e V2=%.2e; V2-V1 out=%.2e S=%.2e (max %.2e)", T,
+              eo1.rel, eo2.rel, es1.rel, es2.rel, d_o.rel, d_s.rel, d_o.max_abs);
+
+        // In-place state (state_out == state_in) is bitwise the out-of-place V2 result.
+        if (T == 127u || T == 513u) {
+            const Buf sip = upload(h_s0), oip = make_buf(obytes), wip = make_buf(wbytes);
+            fill_nan(wip);
+            GdnChunkArgs a = args(wip, sip, oip);
+            a.state_in     = sip.view();
+            bool         took = false;
+            const Status e    = run_chunk(a, &took);
+            check(took && e.ok() && same(oip, o2, obytes) && same(sip, s2, sf * 4u) && guards_ok(sip) &&
+                      guards_ok(oip) && guards_ok(wip),
+                  "P20c T=%u: V2 in-place state_in == state_out BITWISE == out-of-place", T);
+        }
+        // Split at a 64-multiple: two V2 calls carrying FP32 state are bitwise one call.
+        if (T == 320u || T == 513u) {
+            const uint32_t t1 = 128u, t2 = T - t1;
+            const Buf      sp = upload(h_s0), osp = make_buf(obytes), wsp = make_buf(gdn_chunk_work_bytes(T, hv));
+            fill_nan(wsp);
+            auto part = [&](uint32_t r0, uint32_t rows) {
+                GdnChunkArgs a{};
+                a.qkv        = qkv.at(uint64_t(r0) * qs * 2u, (uint64_t(rows - 1u) * qs + width) * 2u);
+                a.beta       = beta.at(uint64_t(r0) * hv * 4u, uint64_t(rows) * hv * 4u);
+                a.g          = gg.at(uint64_t(r0) * hv * 4u, uint64_t(rows) * hv * 4u);
+                a.work       = wsp.at(0u, gdn_chunk_work_bytes(rows, hv));
+                a.state_in   = sp.view();
+                a.state_out  = sp.view();
+                a.out        = osp.at(uint64_t(r0) * hv * QW4_GDN_DV * 2u, uint64_t(rows) * hv * QW4_GDN_DV * 2u);
+                a.tokens     = rows;
+                a.hv         = hv;
+                a.hk         = hk;
+                a.qkv_stride = qs;
+                return a;
+            };
+            bool         ta = false, tb = false;
+            const Status ea = run_chunk(part(0u, t1), &ta);
+            const Status eb = run_chunk(part(t1, t2), &tb);
+            check(ta && tb && ea.ok() && eb.ok() && same(osp, o2, obytes) && same(sp, s2, sf * 4u) &&
+                      guards_ok(osp) && guards_ok(sp) && guards_ok(wsp),
+                  "P20c T=%u: V2 split [0,%u)+[%u,%u) BITWISE == one call", T, t1, t1, T);
+        }
+        // Misaligned (4 B, not 16 B) work: V2 cleanly falls back to V1 (bitwise == env=1 result); the hook refuses it.
+        if (T == 129u) {
+            const Buf wmis = make_buf(wbytes + 16u), omis = make_buf(obytes), smis = make_buf(sf * 4u);
+            fill_nan(wmis);
+            GdnChunkArgs a = args(wmis, smis, omis);
+            a.work         = wmis.at(4u, wbytes);
+            bool         took = false;
+            const Status e    = run_chunk(a, &took);
+            const Status eh   = run_frame([&](CudaStream& s) {
+                return pf::detail::launch_gdn_chunk_v20_for_test(
+                    s.raw_stream(), p, qkv.view().dev_ptr<const uint16_t>(), beta.view().dev_ptr<const float>(),
+                    gg.view().dev_ptr<const float>(), a.work.dev_ptr<float>(), sin.view().dev_ptr<const float>(),
+                    smis.view().dev_ptr<float>(), omis.view().dev_ptr<uint16_t>(), true);
+            });
+            check(took && e.ok() && !eh.ok() && same(omis, o1, obytes) && same(smis, s1, sf * 4u) &&
+                      guards_ok(wmis) && guards_ok(omis),
+                  "P20c T=%u: 4 B-aligned work -> V1 fallback BITWISE == env=1; test hook rejects it", T);
+        }
+    }
+
+    // P20d: qw4_gdn_conv_tiled_v20 0-bit == qw4_gdn_conv_tiled (env=1) incl. fallback shapes.
+    struct ConvCase {
+        uint32_t rows, C, xpad, ypad, off, smode;
+    };
+    static constexpr ConvCase kConv[] = {
+        {16u, 1024u, 0u, 0u, 0u, 0u},  {17u, 8192u, 0u, 0u, 0u, 1u},  {31u, 136u, 8u, 16u, 0u, 2u},
+        {33u, 1000u, 0u, 8u, 0u, 0u},  {64u, 2048u, 8u, 0u, 0u, 1u},  {100u, 1024u, 0u, 0u, 0u, 2u},
+        {257u, 8192u, 0u, 0u, 0u, 0u}, {600u, 1024u, 8u, 8u, 0u, 1u}, {65u, 1001u, 0u, 0u, 0u, 0u}, // C % 8 != 0
+        {40u, 1024u, 3u, 0u, 0u, 2u},  {48u, 1024u, 0u, 0u, 2u, 0u},  {15u, 1024u, 0u, 0u, 0u, 1u}, // xs%8 / misaligned / R<16
+    };
+    for (const ConvCase& cc : kConv) {
+        const uint32_t xs = cc.C + cc.xpad, ys = cc.C + cc.ypad;
+        const Buf      mixed = upload(rand_bf16(size_t(cc.rows) * xs + 8u, -4.0f, 4.0f));
+        std::vector<uint16_t> h_st =
+            cc.smode == 0u ? rand_bf16(size_t(3) * cc.C, -2.0f, 2.0f) : std::vector<uint16_t>(size_t(3) * cc.C, 0u);
+        if (cc.smode == 2u) {
+            for (size_t i = 0; i < h_st.size(); ++i) h_st[i] = f2bf((i % 3u == 0u) ? 60.0f : -60.0f); // silu saturation
+        }
+        const Buf st_in = upload(h_st), wv = upload(rand_bf16(size_t(cc.C) * 4u, -1.0f, 1.0f));
+        const uint64_t yb = uint64_t(cc.rows) * ys * 2u, sb = uint64_t(3) * cc.C * 2u;
+        const Buf y1 = make_buf(yb), y2 = make_buf(yb), so1 = make_buf(sb), so2 = make_buf(sb);
+        fill_bytes(y1, 0xEEu);
+        fill_bytes(y2, 0xEEu);
+        auto cargs = [&](const Buf& y, const Buf& so) {
+            GdnConvArgs a{};
+            a.mixed     = mixed.at(cc.off, (uint64_t(cc.rows - 1u) * xs + cc.C) * 2u);
+            a.state_in  = st_in.view();
+            a.w         = wv.view();
+            a.y         = y.view();
+            a.state_out = so.view();
+            a.rows      = cc.rows;
+            a.channels  = cc.C;
+            a.x_stride  = xs;
+            a.y_stride  = ys;
+            return a;
+        };
+        const GdnConvArgs      a2 = cargs(y2, so2);
+        const Qw4GdnConvParams cp{cc.rows, cc.C, xs, ys, 0u, 0u, 0u, 0u};
+        auto elig = [&]() {
+            return pf::detail::gdn_conv_v20_eligible(cp, a2.mixed.dev_ptr<const uint16_t>(),
+                                                     a2.state_in.dev_ptr<const uint16_t>(),
+                                                     a2.w.dev_ptr<const uint16_t>(), a2.y.dev_ptr<const uint16_t>(),
+                                                     a2.state_out.dev_ptr<const uint16_t>());
+        };
+        const bool want = cc.rows >= 16u && (cc.C % 8u) == 0u && (xs % 8u) == 0u && (ys % 8u) == 0u && cc.off == 0u;
+        setenv(pf::kGdnPrefillV2DisableEnv, "1", 1);
+        const bool   elig_off = elig();
+        const Status e1       = run_frame([&](CudaStream& s) { return K().gdn_conv(s, cargs(y1, so1)); });
+        unsetenv(pf::kGdnPrefillV2DisableEnv);
+        const bool   elig_on = elig();
+        const Status e2      = run_frame([&](CudaStream& s) { return K().gdn_conv(s, a2); });
+        check(e1.ok() && e2.ok() && !elig_off && elig_on == want && same(y1, y2, yb) && same(so1, so2, sb) &&
+                  guards_ok(y1) && guards_ok(y2) && guards_ok(so1) && guards_ok(so2) && guards_ok(mixed),
+              "P20d conv rows=%u C=%u xs=%u ys=%u off=%u state=%u: V2 %s, y + state_out 0-bit == V1", cc.rows, cc.C,
+              xs, ys, cc.off, cc.smode, want ? "taken" : "fallback");
+    }
+
+    // P20e: prefill_rmsnorm_gated (qw4_gdn_rmsnorm_gated_v20) 0-bit == Qwen4Kernels::rmsnorm_gated; not-taken cases
+    // leave y untouched.
+    struct NormCase {
+        uint32_t rows, heads, xpad, zpad, ypad, dim, off;
+    };
+    static constexpr NormCase kNorm[] = {
+        {1u, 32u, 0u, 0u, 0u, 128u, 0u},  {7u, 5u, 0u, 0u, 0u, 128u, 0u},   {8u, 9u, 8u, 16u, 24u, 128u, 0u},
+        {33u, 32u, 64u, 0u, 8u, 128u, 0u}, {300u, 32u, 0u, 0u, 0u, 128u, 0u}, {17u, 3u, 0u, 0u, 0u, 128u, 2u},
+        {9u, 4u, 3u, 0u, 0u, 128u, 0u},   {12u, 4u, 0u, 0u, 0u, 64u, 0u},
+    };
+    for (const NormCase& nc : kNorm) {
+        const uint32_t wd = nc.heads * nc.dim;
+        const uint32_t xs = wd + nc.xpad, zs = wd + nc.zpad, ys = wd + nc.ypad;
+        std::vector<uint16_t> hx = rand_bf16(size_t(nc.rows) * xs + 8u, -3.0f, 3.0f);
+        for (uint32_t c = 0; c < wd && nc.rows > 1u; ++c) hx[size_t(xs) + c] = 0u; // an all-zero row (rs = rsqrt(eps))
+        const Buf x = upload(hx), z = upload(rand_bf16(size_t(nc.rows) * zs + 8u, -12.0f, 12.0f));
+        const Buf w = upload(rand_bf16(nc.dim, -2.0f, 2.0f));
+        const uint64_t yb = (uint64_t(nc.rows - 1u) * ys + wd) * 2u;
+        const Buf      yr = make_buf(yb), yv = make_buf(yb);
+        fill_bytes(yr, 0xEEu);
+        fill_bytes(yv, 0xEEu);
+        auto nargs = [&](const Buf& y) {
+            GatedNormArgs a{};
+            a.x            = x.at(nc.off, (uint64_t(nc.rows - 1u) * xs + wd) * 2u);
+            a.z            = z.view();
+            a.w            = w.view();
+            a.y            = y.view();
+            a.rows         = nc.rows;
+            a.heads        = nc.heads;
+            a.dim          = nc.dim;
+            a.x_row_stride = xs;
+            a.z_row_stride = zs;
+            a.y_row_stride = ys;
+            return a;
+        };
+        const bool   want = nc.dim == 128u && nc.off == 0u && (xs % 8u) == 0u && (zs % 8u) == 0u && (ys % 8u) == 0u;
+        const Status er   = run_frame([&](CudaStream& s) { return K().rmsnorm_gated(s, nargs(yr)); });
+        bool         took_off = true, took = false;
+        Status       eo, ev;
+        setenv(pf::kGdnPrefillV2DisableEnv, "1", 1);
+        (void)run_frame([&](CudaStream& s) {
+            took_off = pf::prefill_rmsnorm_gated(s, nargs(yv), &eo);
+            return eo;
+        });
+        unsetenv(pf::kGdnPrefillV2DisableEnv);
+        const bool untouched_off = std::all_of(yv.as<uint8_t>(), yv.as<uint8_t>() + yb, [](uint8_t b) { return b == 0xEEu; });
+        (void)run_frame([&](CudaStream& s) {
+            took = pf::prefill_rmsnorm_gated(s, nargs(yv), &ev);
+            return ev;
+        });
+        bool ok_out;
+        if (want) {
+            ok_out = took && same(yr, yv, yb);
+        } else {
+            ok_out = !took && std::all_of(yv.as<uint8_t>(), yv.as<uint8_t>() + yb, [](uint8_t b) { return b == 0xEEu; });
+        }
+        check(er.ok() && eo.ok() && ev.ok() && !took_off && untouched_off && ok_out && guards_ok(yr) && guards_ok(yv) &&
+                  guards_ok(x),
+              "P20e rmsnorm_gated rows=%u heads=%u dim=%u xs=%u zs=%u ys=%u off=%u: %s", nc.rows, nc.heads, nc.dim,
+              xs, zs, ys, nc.off, want ? "V2 taken, y 0-bit == exact" : "not handled, y untouched");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3507,6 +3940,7 @@ int main(int argc, char** argv) {
                 prop_v16_hc_fuse();
                 prop_v16_qsa_union();
                 prop_v17_qsa();
+                prop_v20_gdn_prefill_v2();
                 // P10 (GPU): fp8row_gemm_mma with rows < 128 is BITWISE identical across STATOR_NO_V11_FP8_AUTOTUNE=1
                 // and cold / prewarmed autotune-enabled runs; rows >= 128 runs accurately with clean guards.
                 {
