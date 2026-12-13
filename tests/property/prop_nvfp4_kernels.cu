@@ -123,6 +123,16 @@ using stator::CudaStream;
 using stator::QuantKind;
 using stator::Status;
 using namespace stator::qwen4;
+
+// v0.20.0 BM = 128 W4A8 MoE hooks defined in qw4_nvfp4_mma.cu (not exported by qw4_nvfp4_dispatch.hpp; same pattern as
+// tests/qwen4/test_qwen4_prefill_mma.cu for the v0.10.0 probes).
+namespace stator::qwen4::nvfp4::detail {
+bool   moe_bm128_enabled() noexcept;
+bool   device_supports_fp8_mma() noexcept;
+Status launch_nvfp4_moe_w4a8_bm128_for_test(void* stream, const Nvfp4GroupLaunch& m, bool gate_up);
+Status nvfp4_mma_v20_bm128_probe_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
+                                          uint32_t* min_blocks_per_sm, uint32_t* n_kernels);
+} // namespace stator::qwen4::nvfp4::detail
 namespace nv = stator::qwen4::nvfp4;
 namespace pf = stator::qwen4::prefill;
 namespace f8 = stator::qwen4::fp8row;
@@ -6006,6 +6016,10 @@ void p17_e2e() {
     P17Env g_ar(nv::kMoeDownAresDisableEnv), g_rr(nv::kMoeRawRingDisableEnv), g_fast(nv::kW4a8FastDisableEnv);
     P17Env g_w8("STATOR_NO_V10_MOE_W4A8");
     unsetenv("STATOR_NO_V10_MOE_W4A8");
+    // v0.20.0: pin the BM = 64 kernels (BM = 128 is default-on for rows > 1024 and would otherwise take every
+    // combination below, comparing BM = 128 with itself); P21 covers BM = 128 vs this path end to end.
+    P17Env g_b128("STATOR_NO_V20_MOE_BM128");
+    setenv("STATOR_NO_V20_MOE_BM128", "1", 1);
     struct E2E {
         uint32_t E, topk, rows, D, I, pattern;
         bool     misalign_down; // down block scales only 2-byte aligned => ring declined (v0.10 kernel)
@@ -7078,6 +7092,455 @@ void prop_v19_prefill(uint32_t trials) {
     p20_combine(trials);
 }
 
+// =================================================================================================================
+// P21 v0.20.0 MoE W4A8 BM = 128 (qw4_nvfp4_moe_mma_w4a8_bm128<gate_up | down>, rollback STATOR_NO_V20_MOE_BM128=1):
+// BITWISE == the BM = 64 W4A8 kernels, FP64-accurate within the W4A8 contract, tile list exact and within the
+// workspace bound, LOCAL: 0 / <= 128 registers / <= 48 KiB static SMEM / 2 blocks per SM.
+// =================================================================================================================
+constexpr const char* kP21Env = "STATOR_NO_V20_MOE_BM128";
+
+// Per-expert pair counts. pattern 0: {0, 1, 63, 64, 65, 127, 128, 129, 192, 255, 256, 300} cycled (random phase);
+// 1: heavily skewed (one hot expert with 301..800 pairs, a few tiny ones 1 / 65 / 129, the rest empty).
+std::vector<uint32_t> p21_counts(uint32_t pattern, uint32_t E) {
+    static const uint32_t kEdge[12] = {0u, 1u, 63u, 64u, 65u, 127u, 128u, 129u, 192u, 255u, 256u, 300u};
+    static const uint32_t kTiny[3]  = {1u, 65u, 129u};
+    std::vector<uint32_t> c(E, 0u);
+    if (pattern == 0u) {
+        const uint32_t sh = g_rng.below(12u);
+        for (uint32_t e = 0u; e < E; ++e) {
+            c[e] = kEdge[(e + sh) % 12u];
+        }
+    } else {
+        const uint32_t hot = g_rng.below(E);
+        c[hot]             = 301u + g_rng.below(500u);
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            const uint32_t e = g_rng.below(E);
+            if (e != hot) {
+                c[e] = kTiny[i];
+            }
+        }
+    }
+    return c;
+}
+
+// Routing ids. patterns 0 / 1: p21_counts, the remaining pairs go to a bulk expert (7 of 8, when `bulk`) or get an
+// invalid id; *rows = max(*rows, rows needed). 2: uniform random experts; 3: one hot expert (2 / 3: *rows rows,
+// ~1 / 16 invalid ids).
+std::vector<int32_t> p21_ids(uint32_t pattern, uint32_t E, uint32_t topk, bool bulk, uint32_t* rows) {
+    if (pattern <= 1u) {
+        std::vector<uint32_t> c = p21_counts(pattern, E);
+        if (bulk) {
+            c[g_rng.below(E)] = kP17Bulk;
+        }
+        *rows = std::max(*rows, (p17_sum(c) + 9u + topk - 1u) / topk);
+        return p17_ids(c, E, *rows * topk);
+    }
+    const int32_t        hot = int32_t(g_rng.below(E));
+    std::vector<int32_t> ids(size_t(*rows) * topk);
+    for (auto& v : ids) {
+        if (g_rng.below(16u) == 0u) {
+            v = (g_rng.below(2u) == 0u) ? -1 : int32_t(E);
+        } else {
+            v = (pattern == 2u) ? int32_t(g_rng.below(E)) : hot;
+        }
+    }
+    return ids;
+}
+
+std::vector<uint32_t> p21_valid_counts(const std::vector<int32_t>& ids, uint32_t E) {
+    std::vector<uint32_t> c(E, 0u);
+    for (const int32_t v : ids) {
+        if (v >= 0 && uint32_t(v) < E) {
+            ++c[uint32_t(v)];
+        }
+    }
+    return c;
+}
+
+uint32_t p21_tile_count(const std::vector<uint32_t>& c, uint32_t tm) {
+    uint32_t t = 0u;
+    for (const uint32_t v : c) {
+        t += (v + tm - 1u) / tm;
+    }
+    return t;
+}
+
+// The scanned tile list in `ws` (filled with 0xCD before the launch) is exactly {(e, m0): m0 = 0, tm, ... < c_e} in
+// ascending order, n_tiles <= max_tiles, and every descriptor slot past n_tiles still holds the fill.
+bool p21_tiles_ok(const Buf& ws, uint32_t rows, uint32_t topk, uint32_t E, const std::vector<uint32_t>& c,
+                  uint32_t tm) {
+    const nv::detail::Nvfp4WsLayout L = nv::detail::nvfp4_ws_layout(rows, topk, E);
+    const uint32_t*                 w = ws.as<uint32_t>();
+    const uint32_t                  n = w[L.n_tiles];
+    if (n > L.max_tiles) {
+        return false;
+    }
+    uint32_t t = 0u;
+    for (uint32_t e = 0u; e < E; ++e) {
+        for (uint32_t m0 = 0u; m0 < c[e]; m0 += tm, ++t) {
+            if (t >= n || w[L.tile_e + t] != e || w[L.tile_m0 + t] != m0) {
+                return false;
+            }
+        }
+    }
+    if (t != n) {
+        return false;
+    }
+    for (uint32_t i = n; i < L.max_tiles; ++i) {
+        if (w[L.tile_e + i] != 0xCDCDCDCDu || w[L.tile_m0 + i] != 0xCDCDCDCDu) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void p21_flags_live() {
+    P17Env             g(kP21Env);
+    static const char* kOff[] = {"1", "yes", "true", "on", "", "false", "no", "2"}; // v0.18.0 spelling: != "0"
+    bool               ok     = true;
+    unsetenv(kP21Env);
+    ok = ok && nv::detail::moe_bm128_enabled();
+    setenv(kP21Env, "0", 1);
+    ok = ok && nv::detail::moe_bm128_enabled();
+    for (const char* v : kOff) {
+        setenv(kP21Env, v, 1);
+        ok = ok && !nv::detail::moe_bm128_enabled();
+    }
+    unsetenv(kP21Env);
+    ok = ok && nv::detail::moe_bm128_enabled();
+    check(ok, "P21a STATOR_NO_V20_MOE_BM128 re-read live on every call (unset / '0' -> BM=128, any other value -> BM=64)");
+}
+
+void p21_probe() {
+    uint32_t     ml = 0xFFFFFFFFu, mr = 0xFFFFFFFFu, ms = 0xFFFFFFFFu, mb = 0u, n = 0u;
+    const Status st = nv::detail::nvfp4_mma_v20_bm128_probe_for_test(&ml, &mr, &ms, &mb, &n);
+    check(st.ok() && n == 2u && ml == 0u, "P21b bm128<gate_up|down> (%u inspected): max localSizeBytes = %u (LOCAL: 0) (%s)",
+          n, ml, st.message.c_str());
+    check(st.ok() && mr > 0u && mr <= 128u, "P21b same kernels: max numRegs = %u (<= 128, __launch_bounds__(256, 2)) (%s)",
+          mr, st.message.c_str());
+    check(st.ok() && ms <= 49152u, "P21b same kernels: max static SMEM = %u B (<= 49152, no opt-in) (%s)", ms,
+          st.message.c_str());
+    check(st.ok() && mb >= 2u, "P21b same kernels: min resident 256-thread blocks / SM = %u (>= 2) (%s)", mb,
+          st.message.c_str());
+}
+
+struct P21Case {
+    bool     gate_up;
+    uint32_t K, N, E, topk, rows, pattern; // rows: 0 => derived from the counts (patterns 0 / 1)
+    bool     ref;                          // FP64 reference check (finite activations)
+};
+
+struct P21Run {
+    Status st;
+    Buf    h, y, ws;
+};
+
+// Direct BM = 128 vs BM = 64 (launch_nvfp4_moe_w4a8_{bm128,bm64}_for_test, any rows). false => FP8 MMA unsupported.
+bool p21_direct_case(const P21Case& c, const std::string& nm) {
+    uint32_t                    rows   = c.rows;
+    const std::vector<int32_t>  ids    = p21_ids(c.pattern, c.E, c.topk, false, &rows);
+    const uint32_t              P      = rows * c.topk;
+    const std::vector<uint32_t> counts = p21_valid_counts(ids, c.E);
+    const uint32_t              D      = c.gate_up ? c.K : c.N; // d_model
+    const uint32_t              I      = c.gate_up ? c.N : c.K; // d_ff
+    const uint32_t              a_rows = c.gate_up ? rows : P;
+    const P17Proj               w0     = p17_proj(c.E, c.N, c.K);
+    const P17Proj               w1     = c.gate_up ? p17_proj(c.E, c.N, c.K) : P17Proj{};
+    const std::vector<uint16_t> act    = c.ref ? rand_bf16(size_t(a_rows) * c.K, -2.0f, 2.0f) : p17_act(a_rows, c.K);
+    std::vector<uint16_t>       wts(P);
+    for (auto& v : wts) {
+        v = f2bf(g_rng.unif(0.1f, 0.5f));
+    }
+    const Buf      xb       = c.gate_up ? upload(act) : make_buf(16u);
+    const Buf      idb      = upload(ids);
+    const Buf      wtb      = upload(wts);
+    const uint64_t ws_bytes = nv::nvfp4_group_ws_bytes(rows, c.topk, c.E);
+
+    auto run = [&](bool bm128) {
+        P21Run o;
+        o.ws = make_buf(ws_bytes);
+        o.h  = make_buf(uint64_t(P) * I * 2u);
+        o.y  = make_buf(uint64_t(P) * D * 2u);
+        fill(o.ws, 0xCDu);
+        if (c.gate_up) {
+            fill(o.h, 0xCCu);
+        } else {
+            std::memcpy(o.h.as<uint8_t>(), act.data(), act.size() * sizeof(uint16_t)); // A of the down GEMM
+        }
+        fill(o.y, 0xCCu);
+        nv::detail::Nvfp4GroupLaunch gl{};
+        gl.x         = xb.view().dev_ptr<const uint16_t>();
+        gl.ids       = idb.view().dev_ptr<const int32_t>();
+        gl.weights   = wtb.view().dev_ptr<const uint16_t>();
+        gl.w.w_gate  = p17_w(w0);
+        gl.w.sb_gate = p17_sb(w0);
+        gl.w.st_gate = p17_st(w0);
+        if (c.gate_up) {
+            gl.w.w_up  = p17_w(w1);
+            gl.w.sb_up = p17_sb(w1);
+            gl.w.st_up = p17_st(w1);
+        }
+        gl.w.w_down  = p17_w(w0);
+        gl.w.sb_down = p17_sb(w0);
+        gl.w.st_down = p17_st(w0);
+        gl.h         = o.h.view().dev_ptr<uint16_t>();
+        gl.y         = o.y.view().dev_ptr<uint16_t>();
+        gl.ws        = o.ws.view().dev_ptr<void>();
+        gl.rows      = rows;
+        gl.top_k     = c.topk;
+        gl.n_experts = c.E;
+        gl.d_model   = D;
+        gl.d_ff      = I;
+        o.st         = run_frame([&](CudaStream& s) {
+            return bm128 ? nv::detail::launch_nvfp4_moe_w4a8_bm128_for_test(s.raw_stream(), gl, c.gate_up)
+                                 : nv::detail::launch_nvfp4_moe_w4a8_bm64_for_test(s.raw_stream(), gl, c.gate_up,
+                                                                                   nv::detail::kNvfp4W4a8Baseline, 0u);
+        });
+        return o;
+    };
+
+    const P21Run base = run(false);
+    if (base.st.code == stator::ErrorCode::Unsupported) {
+        std::printf("  [SKIP] %s: %s\n", nm.c_str(), base.st.message.c_str());
+        return false;
+    }
+    check(base.st.ok() && guards_ok(base.h) && guards_ok(base.y) && guards_ok(base.ws) &&
+              p21_tiles_ok(base.ws, rows, c.topk, c.E, counts, 64u),
+          "%s BM=64 baseline: launched (%s), 64-row tile list exact, canaries intact", nm.c_str(),
+          base.st.message.c_str());
+    if (!base.st.ok()) {
+        return true;
+    }
+    const P21Run   o         = run(true);
+    const Buf&     base_out  = c.gate_up ? base.h : base.y;
+    const Buf&     ov        = c.gate_up ? o.h : o.y;
+    const uint64_t out_bytes = uint64_t(P) * c.N * 2u;
+    check(o.st.ok() && guards_ok(o.h) && guards_ok(o.y) && guards_ok(o.ws) && p17_invalid_rows_zero(ids, c.E, o.y, D) &&
+              p17_valid_rows_written(ids, c.E, ov, c.N),
+          "%s BM=128: launched (%s), invalid-id y rows 0x0000, valid rows fully written, h / y / ws canaries intact",
+          nm.c_str(), o.st.message.c_str());
+    check(o.st.ok() && p21_tiles_ok(o.ws, rows, c.topk, c.E, counts, 128u),
+          "%s BM=128 tile list: n_tiles == sum ceil(c_e / 128) == %u (BM=64: %u) <= max_tiles %u, m0 %% 128 == 0, no "
+          "descriptor past n_tiles",
+          nm.c_str(), p21_tile_count(counts, 128u), p21_tile_count(counts, 64u),
+          nv::detail::nvfp4_ws_layout(rows, c.topk, c.E).max_tiles);
+    check(o.st.ok() && same(ov, base_out, out_bytes) && same(o.y, base.y, uint64_t(P) * D * 2u),
+          "%s BM=128 %s + y_experts BITWISE == BM=64", nm.c_str(), c.gate_up ? "h" : "y");
+
+    if (c.ref && o.st.ok()) {
+        const size_t        nw = size_t(c.E) * c.N * c.K;
+        std::vector<double> g64(nw), u64(c.gate_up ? nw : 0u);
+        for (uint32_t e = 0u; e < c.E; ++e) {
+            for (uint32_t n = 0u; n < c.N; ++n) {
+                for (uint32_t k = 0u; k < c.K; ++k) {
+                    const size_t i = (size_t(e) * c.N + n) * c.K + k;
+                    g64[i]         = w0.q.w64(e, n, k);
+                    if (c.gate_up) {
+                        u64[i] = w1.q.w64(e, n, k);
+                    }
+                }
+            }
+        }
+        const uint16_t*     og = ov.as<uint16_t>();
+        std::vector<double> got, ref;
+        double              mx = 0.0;
+        for (uint32_t pi = 0u; pi < P; ++pi) {
+            const int32_t e = ids[pi];
+            if (e < 0 || uint32_t(e) >= c.E) {
+                continue;
+            }
+            const uint16_t* a = act.data() + size_t(c.gate_up ? pi / c.topk : pi) * c.K;
+            for (uint32_t n = 0u; n < c.N; ++n) {
+                const size_t wb = (size_t(e) * c.N + n) * c.K;
+                double       s0 = 0.0, s1 = 0.0;
+                for (uint32_t k = 0u; k < c.K; ++k) {
+                    const double av = double(bf2f(a[k]));
+                    s0 += av * g64[wb + k];
+                    if (c.gate_up) {
+                        s1 += av * u64[wb + k];
+                    }
+                }
+                const double r = c.gate_up ? s0 / (1.0 + std::exp(-s0)) * s1 : s0 * double(bf2f(wts[pi]));
+                got.push_back(double(bf2f(og[size_t(pi) * c.N + n])));
+                ref.push_back(r);
+                mx = std::max(mx, std::fabs(r));
+            }
+        }
+        tol(nm + " BM=128 vs FP64 reference (W4A8 quantisation error)",
+            measure(got.size(), [&](size_t i) { return got[i]; }, [&](size_t i) { return ref[i]; }), 0.25 * mx + 1e-6,
+            0.12);
+    }
+    return true;
+}
+
+void p21_direct(uint32_t trials) {
+    // gate_up / down; per-expert counts 0..300+ (edge + skewed), M = 1, 17, 64, 128, 256, 512 (uniform), one hot
+    // expert, E = 1, N tails (n % 64 / n % 128 != 0), K = 64 (one k-tile) .. 2048.
+    static const P21Case kCases[] = {
+        {true, 512u, 256u, 12u, 2u, 0u, 0u, true},    {false, 512u, 384u, 12u, 2u, 0u, 0u, true},
+        {true, 2048u, 136u, 8u, 4u, 0u, 1u, false},   {false, 2048u, 200u, 8u, 2u, 0u, 1u, false},
+        {false, 512u, 1160u, 8u, 3u, 0u, 1u, false},  {true, 512u, 72u, 16u, 8u, 1u, 2u, true},
+        {false, 512u, 128u, 16u, 8u, 17u, 2u, false}, {true, 512u, 256u, 16u, 8u, 64u, 2u, false},
+        {true, 512u, 192u, 8u, 8u, 128u, 2u, true},   {false, 512u, 256u, 8u, 4u, 256u, 2u, true},
+        {true, 1024u, 128u, 4u, 2u, 512u, 2u, false}, {false, 512u, 64u, 4u, 2u, 512u, 3u, false},
+        {true, 512u, 64u, 1u, 1u, 300u, 3u, false},   {false, 64u, 8u, 4u, 2u, 200u, 3u, true},
+    };
+    std::vector<P21Case> cases(std::begin(kCases), std::end(kCases));
+    for (uint32_t t = 0u; t < std::min(trials, 4u); ++t) {
+        const uint32_t pat = g_rng.below(4u);
+        cases.push_back({g_rng.below(2u) == 0u, g_rng.below(2u) == 0u ? 512u : 2048u, 8u * g_rng.range(1u, 100u),
+                         g_rng.range(1u, 16u), g_rng.range(1u, 8u), pat >= 2u ? g_rng.range(1u, 600u) : 0u, pat,
+                         false});
+    }
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const P21Case& c    = cases[i];
+        const bool     slow = (i % 2u) == 1u; // odd cases: STATOR_NO_V11_W4A8_FAST=1 (fdiv B scaling branch)
+        p17_flag(nv::kW4a8FastDisableEnv, slow);
+        const std::string nm = fmt("P21c[%zu] %s K=%u N=%u E=%u top_k=%u rows=%u routing=%u %s", i,
+                                   c.gate_up ? "gate_up" : "down", c.K, c.N, c.E, c.topk, c.rows, c.pattern,
+                                   slow ? "fdiv" : "rcp");
+        if (!p21_direct_case(c, nm)) {
+            return;
+        }
+    }
+    p17_flag(nv::kW4a8FastDisableEnv, false);
+}
+
+// End-to-end launch_nvfp4_moe_experts_mma (rows > 1024 => BM = 64 tiles selected): STATOR_NO_V20_MOE_BM128 unset / "0"
+// (BM = 128 for gate_up AND down, tile_m = 128 list) h + y_experts BITWISE == "1" / "yes" (v0.17.0 BM = 64 kernels,
+// incl. the A-resident down at K = 512); the BM = 128 dispatch is declined (tile_m = 64) for 2-byte aligned block
+// scales and under STATOR_NO_V10_MOE_W4A8=1.
+void p21_e2e() {
+    if (!nv::detail::device_supports_fp8_mma()) {
+        std::printf("  [SKIP] P21d: FP8 MMA (sm_89+) unsupported\n");
+        return;
+    }
+    P17Env g_b(kP21Env), g_w8("STATOR_NO_V10_MOE_W4A8"), g_ar(nv::kMoeDownAresDisableEnv),
+        g_rr(nv::kMoeRawRingDisableEnv), g_fast(nv::kW4a8FastDisableEnv), g_hf(nv::kHwFp4MmaEnableEnv);
+    unsetenv("STATOR_NO_V10_MOE_W4A8");
+    unsetenv(nv::kMoeDownAresDisableEnv);
+    unsetenv(nv::kMoeRawRingDisableEnv);
+    unsetenv(nv::kHwFp4MmaEnableEnv);
+    struct E2E {
+        uint32_t E, topk, rows, D, I, pattern;
+        bool     misalign_down; // down block scales only 2-byte aligned => BM = 128 declined for the whole call
+        bool     slow;          // STATOR_NO_V11_W4A8_FAST=1
+    };
+    static const E2E kE2E[] = {
+        {8u, 2u, 1040u, 1216u, 512u, 0u, false, false}, // edge counts + bulk, down K = 512 (BM=64: A-resident)
+        {8u, 2u, 1040u, 1216u, 512u, 1u, false, true},  // skewed, fdiv B scaling
+        {8u, 2u, 1030u, 576u, 2048u, 2u, false, false}, // uniform, down K = 2048
+        {6u, 3u, 1100u, 576u, 512u, 3u, false, false},  // one hot expert (~3100 pairs)
+        {6u, 3u, 1100u, 576u, 512u, 2u, true, false},   // BM = 128 declined (scale alignment)
+    };
+    for (size_t ci = 0; ci < std::size(kE2E); ++ci) {
+        const E2E&                  c      = kE2E[ci];
+        const QMoe                  m      = make_qmoe(c.E, c.topk, c.D, c.I, 64u, Router::Normal);
+        uint32_t                    rows   = c.rows;
+        const std::vector<int32_t>  ids    = p21_ids(c.pattern, c.E, c.topk, true, &rows);
+        const uint32_t              P      = rows * c.topk;
+        const std::vector<uint32_t> counts = p21_valid_counts(ids, c.E);
+        std::vector<uint16_t>       wts(P);
+        for (auto& v : wts) {
+            v = f2bf(g_rng.unif(0.1f, 0.5f));
+        }
+        const Buf xb  = upload(p17_act(rows, c.D));
+        const Buf idb = upload(ids);
+        const Buf wtb = upload(wts);
+        const Buf sbd = make_buf(m.d.aux.size() + 4u); // down block scales at a 2-byte (not 4-byte) aligned address
+        std::memcpy(sbd.as<uint8_t>() + 2u, m.d.aux.data(), m.d.aux.size());
+        p17_flag(nv::kW4a8FastDisableEnv, c.slow);
+
+        // env: STATOR_NO_V20_MOE_BM128 value (nullptr = unset); no_w8: STATOR_NO_V10_MOE_W4A8=1.
+        auto run = [&](const char* env, bool no_w8, Buf& h, Buf& y, Buf& ws) {
+            if (env != nullptr) {
+                setenv(kP21Env, env, 1);
+            } else {
+                unsetenv(kP21Env);
+            }
+            p17_flag("STATOR_NO_V10_MOE_W4A8", no_w8);
+            h  = make_buf(uint64_t(P) * c.I * 2u);
+            y  = make_buf(uint64_t(P) * c.D * 2u);
+            ws = make_buf(nv::nvfp4_group_ws_bytes(rows, c.topk, c.E));
+            fill(h, 0xCCu);
+            fill(y, 0xCCu);
+            fill(ws, 0xCDu);
+            nv::detail::Nvfp4GroupLaunch gl{};
+            gl.x         = xb.view().dev_ptr<const uint16_t>();
+            gl.ids       = idb.view().dev_ptr<const int32_t>();
+            gl.weights   = wtb.view().dev_ptr<const uint16_t>();
+            gl.w.w_gate  = m.ew.w_gate.dev_ptr<const uint8_t>();
+            gl.w.sb_gate = m.ew.s_gate_block.dev_ptr<const uint8_t>();
+            gl.w.st_gate = m.ew.s_gate_tensor.dev_ptr<const float>();
+            gl.w.w_up    = m.ew.w_up.dev_ptr<const uint8_t>();
+            gl.w.sb_up   = m.ew.s_up_block.dev_ptr<const uint8_t>();
+            gl.w.st_up   = m.ew.s_up_tensor.dev_ptr<const float>();
+            gl.w.w_down  = m.ew.w_down.dev_ptr<const uint8_t>();
+            gl.w.sb_down = c.misalign_down ? sbd.view().dev_ptr<const uint8_t>() + 2u
+                                           : m.ew.s_down_block.dev_ptr<const uint8_t>();
+            gl.w.st_down = m.ew.s_down_tensor.dev_ptr<const float>();
+            gl.h         = h.view().dev_ptr<uint16_t>();
+            gl.y         = y.view().dev_ptr<uint16_t>();
+            gl.ws        = ws.view().dev_ptr<void>();
+            gl.rows      = rows;
+            gl.top_k     = c.topk;
+            gl.n_experts = c.E;
+            gl.d_model   = c.D;
+            gl.d_ff      = c.I;
+            const Status st = run_frame(
+                [&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), gl); });
+            unsetenv(kP21Env);
+            p17_flag("STATOR_NO_V10_MOE_W4A8", false);
+            return st;
+        };
+        const std::string nm = fmt("P21d[%zu] rows=%u top_k=%u E=%u D=%u I=%u routing=%u%s%s", ci, rows, c.topk, c.E,
+                                   c.D, c.I, c.pattern, c.misalign_down ? " sb_down%4=2" : "",
+                                   c.slow ? " fdiv" : " rcp");
+        Buf          hb, yb, wsb;
+        const Status sb = run("1", false, hb, yb, wsb);
+        check(sb.ok() && guards_ok(hb) && guards_ok(yb) && guards_ok(wsb) && p17_invalid_rows_zero(ids, c.E, yb, c.D) &&
+                  p17_valid_rows_written(ids, c.E, yb, c.D) && p21_tiles_ok(wsb, rows, c.topk, c.E, counts, 64u),
+              "%s STATOR_NO_V20_MOE_BM128=1 (BM=64): launched (%s), tile_m 64, invalid-id y rows 0x0000, valid rows "
+              "written",
+              nm.c_str(), sb.message.c_str());
+        if (!sb.ok()) {
+            continue;
+        }
+        const uint32_t tm_on = c.misalign_down ? 64u : 128u;
+        struct V {
+            const char* env;
+            uint32_t    tm;
+        };
+        const V vs[] = {{nullptr, tm_on}, {"0", tm_on}, {"yes", 64u}};
+        for (const V& v : vs) {
+            Buf          h, y, ws;
+            const Status s = run(v.env, false, h, y, ws);
+            check(s.ok() && same(h, hb, uint64_t(P) * c.I * 2u) && same(y, yb, uint64_t(P) * c.D * 2u) &&
+                      guards_ok(h) && guards_ok(y) && guards_ok(ws) &&
+                      p21_tiles_ok(ws, rows, c.topk, c.E, counts, v.tm),
+                  "%s STATOR_NO_V20_MOE_BM128=%s: tile_m %u, h + y_experts BITWISE == BM=64, canaries intact (%s)",
+                  nm.c_str(), v.env != nullptr ? (v.env[0] != '\0' ? v.env : "''") : "<unset>", v.tm,
+                  s.message.c_str());
+        }
+        Buf          h, y, ws;
+        const Status s = run(nullptr, true, h, y, ws);
+        check(s.ok() && guards_ok(h) && guards_ok(y) && guards_ok(ws) && p17_valid_rows_written(ids, c.E, y, c.D) &&
+                  p21_tiles_ok(ws, rows, c.topk, c.E, counts, 64u),
+              "%s STATOR_NO_V10_MOE_W4A8=1: BM=128 declined (tile_m 64, W4A16 path), launched (%s)", nm.c_str(),
+              s.message.c_str());
+    }
+}
+
+void prop_v20_bm128(uint32_t trials) {
+    section("P21 v0.20.0 MoE W4A8 BM=128 gate_up + down: BITWISE == BM=64, FP64-accurate, tile list in ws bound, LOCAL: 0");
+    begin_property(21);
+    P17Env g_fast(nv::kW4a8FastDisableEnv);
+    p21_flags_live();
+    p21_probe();
+    p21_direct(trials);
+    p21_e2e();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -7361,6 +7824,7 @@ int main(int argc, char** argv) {
                 prop_v18(g_trials);
                 prop_v19(g_trials);
                 prop_v19_prefill(g_trials);
+                prop_v20_bm128(g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 f8::release_resources();
