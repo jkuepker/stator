@@ -151,8 +151,8 @@ bool gdn_prefill_v2_enabled() noexcept {
     return !env_value_disables(std::getenv(kGdnPrefillV2DisableEnv)); // re-read on every call (tests toggle it live)
 }
 
-bool qsa_br2_v2_enabled() noexcept {
-    return !env_value_disables(std::getenv(kQsaBr2V2DisableEnv)); // re-read on every call (tests toggle it live)
+bool qsa_topk_v2_enabled() noexcept {
+    return !env_value_disables(std::getenv(kQsaTopkV2DisableEnv)); // re-read on every call (tests toggle it live)
 }
 
 // =================================================================================================================
@@ -453,16 +453,13 @@ bool prefill_qsa_attn(CudaStream& s, const AttnArgs& a, Status* err, const QsaUn
         }
     }
 
-    // v0.20.0 QSA BR2 V2: per-group KV bases need all 4 tokens of a group in one page (page_tokens % 4 == 0).
-    const bool qsa_v20 = union_br == 2u && (a.page_tokens % QW4_QSA_RATIO) == 0u && qsa_br2_v2_enabled();
-
     QW4P_TRY(detail::launch_qsa_attn_prefill(s.raw_stream(), p, a.q.dev_ptr<const uint16_t>(),
                                              a.gate.dev_ptr<const uint16_t>(), a.k_pool.dev_ptr<const uint16_t>(),
                                              a.v_pool.dev_ptr<const uint16_t>(), a.page_table.dev_ptr<const int32_t>(),
                                              a.sparse ? a.sel.dev_ptr<const int32_t>() : nullptr,
                                              a.sparse ? a.sel_count.dev_ptr<const uint32_t>() : nullptr,
                                              a.out.dev_ptr<uint16_t>(), union_br, union_stride, u_groups, u_mask,
-                                             u_count, qsa_v20));
+                                             u_count));
     return true;
 }
 
@@ -471,7 +468,7 @@ bool prefill_qsa_attn(CudaStream& s, const AttnArgs& a, Status* err, const QsaUn
 // =================================================================================================================
 bool prefill_qsa_topk(CudaStream& s, const QsaTopkArgs& a, Status* err) {
     reset(err);
-    if (!tc_prefill_enabled() || !qsa_br2_v2_enabled()) {
+    if (!tc_prefill_enabled() || !qsa_topk_v2_enabled()) {
         return false;
     }
     // Validation mirrors Qwen4Kernels::qsa_topk exactly (same defaults, same view checks).
