@@ -3637,7 +3637,7 @@ namespace {
 
 // =================================================================================================================
 // 19. (GPU) v0.21 Wave 2 MULTI_V18: wide (L = 64..256) partitions of nvfp4_gemv_multi_exact / nvfp4_gemv_exact on
-//     qw4_nvfp4_gemv_multi_v18<R> (fused rows 1..6, split rows 7..8) BITWISE == STATOR_NO_V20_GEMV_MULTI_V18=1, G0.
+//     qw4_nvfp4_gemv_multi_v18<R> (fused rows 1..4, split rows 5..8) BITWISE == STATOR_NO_V20_GEMV_MULTI_V18=1, G0.
 // =================================================================================================================
 constexpr const char* kW2HeadEnv = "STATOR_NO_V20_HEAD_VERIFY_V2";
 
@@ -3894,12 +3894,17 @@ void prop_w2_gemv_multi_v18() {
         ::setenv(env, "1", 1);
         r[3] = w2_route(ps, 2048u, 3u, &sm);
         ::unsetenv(env);
-        const uint32_t r7 = w2_route(ps, 2048u, 7u, &sm);
+        // Rows 1..4 fused, rows 5..8 split (spark2 #350: the fused rows 5..8 kernels spilled under (256, 2)).
+        bool per_r = true;
+        for (uint32_t R = 1u; R <= QW4_MAX_ROWS; ++R) {
+            const uint32_t want = R <= 4u ? nv20::detail::kNvfp4MultiV18RouteFused : nv20::detail::kNvfp4MultiV18RouteSplit;
+            per_r = per_r && w2_route(ps, 2048u, R, &sm) == want;
+        }
         chk(r[0] == nv20::detail::kNvfp4MultiV18RouteLegacy && r[1] == nv20::detail::kNvfp4MultiV18RouteFused &&
                 r[2] == nv20::detail::kNvfp4MultiV18RouteFused && r[3] == nv20::detail::kNvfp4MultiV18RouteLegacy &&
-                r7 == nv20::detail::kNvfp4MultiV18RouteSplit,
+                per_r && nv20::detail::kNvfp4MultiV18FusedMaxRows == 4u,
             "live env toggle (Qwen4 q/k/v, k = 2048): =1 -> legacy %u, unset -> fused %u, \"0\" -> fused %u, =1 -> legacy "
-            "%u; R = 7 unset -> split %u", r[0], r[1], r[2], r[3], r7);
+            "%u; unset: R = 1..4 fused, R = 5..8 split (%s)", r[0], r[1], r[2], r[3], per_r ? "ok" : "MISMATCH");
     }
     // Sibling sets: Qwen4 full-attention q / k / v (+ an idx-like 4th), gate / up (both wide), tails (n = 500, 17),
     // L = 64 at k = 3072 (two passes, the second partial), L = 128 at k = 4096, L = 256 at k = 8192, misaligned V2
@@ -3936,7 +3941,7 @@ void prop_w2_gemv_multi_v18() {
         w2_multi_case(k, 2u * g_rng.below(4), sibs, tm, &n_fused, &n_split);
         ++n_sets;
     }
-    chk(tm.bad == 0 && tm.seen == size_t(n_sets) && n_fused >= 30u && n_split >= 10u,
+    chk(tm.bad == 0 && tm.seen == size_t(n_sets) && n_fused >= 20u && n_split >= 28u,
         "nvfp4_gemv_multi_exact: %u sibling sets x R = 1..8 (%u fused, %u split launches): every sibling row == R = 1 "
         "BITWISE (G0), MULTI_V18 == STATOR_NO_V20_GEMV_MULTI_V18=1, routes == the header predicate (%zu failures)",
         n_sets, n_fused, n_split, tm.bad);

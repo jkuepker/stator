@@ -150,17 +150,19 @@
 //     staging v0.9.0 `qw4_nvfp4_gemv_v16<R, true>` launch for the wide (L = 64 / 128 / 256: n <= 512 at k >= 2048,
 //     e.g. the Qwen4 full-attention k / v projections, n = 512 at D = 2048) partitions. With the flag unset, every
 //     launch that has at least one wide partition runs `qw4_nvfp4_gemv_multi_v18<R>` instead:
-//       - rows 1..6 (no 2-byte-aligned L <= 32 partition): ONE launch over the union of all partitions' blocks
+//       - rows 1..4 (no 2-byte-aligned L <= 32 partition): ONE launch over the union of all partitions' blocks
 //         (kNvfp4MultiV18RouteFused); a block of an L <= 32 partition runs a verbatim copy of the qw4_nvfp4_gemv_v18<R>
-//         body, a block of a wide partition the v0.9.0 vec16 body + reduction in the __ldg activation mode;
-//       - rows 7..8 (or a 2-byte-aligned L <= 32 partition present): the UNCHANGED qw4_nvfp4_gemv_v18<R> launch for the
-//         V2 partitions + `qw4_nvfp4_gemv_multi_v18<R>` for the wide ones (+ the v0.9.0 launch for the misaligned rest)
-//         (kNvfp4MultiV18RouteSplit). Rows 7..8 never inline the STACK:0-fragile qw4n_v20_gemv_rows body (0ded7c0)
-//         next to a second engine: ptxas allocates registers per kernel.
+//         body, a block of a wide partition the half-quarter __ldg wide body (below);
+//       - rows 5..8 (or a 2-byte-aligned L <= 32 partition present): the UNCHANGED qw4_nvfp4_gemv_v18<R> launch for the
+//         V2 partitions + a wide-only `qw4_nvfp4_gemv_multi_v18<R>` launch (+ the v0.9.0 launch for the misaligned rest)
+//         (kNvfp4MultiV18RouteSplit). spark2 (#350 / #351): fusing the rows 5..6 x-outer V2 body (or the v0.9.0 body's
+//         NR 64-bit row offsets at rows 7..8) next to the wide engine spilled 8..48 B under __launch_bounds__(256, 2).
 //     Wide partitions never stage activations (the v0.9.0 launch staged R * k for only 256 / L output rows per block,
 //     e.g. 24 KiB at R = 3 / k = 2048 for 4 rows) and keep every per-row value: lane li of an L-lane group owns chunks
-//     li, li + L, ... (ascending), acc0 / acc1 fmaf chains over chunk elements 0..15 / 16..31, v = __fadd_rn(acc0,
-//     acc1), qw4_warp_sum, ascending per-warp __shared__ sum, y = rA(s_t * v) (+ the unchanged HcWrite / F32 epilogue).
+//     li, li + L, ... (ascending), acc0 / acc1 fmaf chains over chunk elements 0..15 / 16..31 (half-quarter order: 4
+//     dequantized weights + 4 activations at a time, the same ascending per-chain sequence), v = __fadd_rn(acc0, acc1),
+//     qw4_warp_sum, ascending per-warp __shared__ sum, y = rA(s_t * v) (+ the unchanged HcWrite / F32 epilogue); row
+//     bases and the epilogue metadata live in __shared__ (nothing of the partition held across the chunk loop).
 //     Dynamic SMEM <= kNvfp4V20DynSmemMax (static + dynamic <= 48 KiB, never an opt-in). BITWISE identical to the
 //     rollback for every R, so G0 (row r of an R-row call == the 1-row call) and T = 0 spec parity hold either way.
 //
@@ -849,7 +851,7 @@ static_assert(nvfp4_v2_rows_ok(4, false, false) && !nvfp4_v2_rows_ok(5, false, t
 // serves "wide" partitions (L = nvfp4_v16_lanes(n, k) in 64..256: 256 / L output rows per block, N = 1, __ldg
 // activations) and, for rows 1..kNvfp4MultiV18FusedMaxRows only, also the V2 (L <= 32) partitions of the same launch
 // (nvfp4_v18_rows_per_block(L, nvfp4_v18_gemv_n(R)) rows per block, the qw4_nvfp4_gemv_v18<R> body).
-inline constexpr uint32_t kNvfp4MultiV18FusedMaxRows = kNvfp4V19MaxRows; // rows 7..8: split launches (see header)
+inline constexpr uint32_t kNvfp4MultiV18FusedMaxRows = kNvfp4V18MaxRows; // rows 5..8: split launches (see header)
 inline constexpr uint32_t kNvfp4MultiV18RouteLegacy  = 0u; // v0.20 launch sequence (flag set / no wide partition)
 inline constexpr uint32_t kNvfp4MultiV18RouteFused   = 1u; // ONE qw4_nvfp4_gemv_multi_v18<R> launch
 inline constexpr uint32_t kNvfp4MultiV18RouteSplit   = 2u; // v18<R> (V2) + multi_v18<R> (wide) [+ v16 (misaligned)]
@@ -886,14 +888,16 @@ static_assert(nvfp4_multi_v18_rows_per_block(64, 3) == 4 && nvfp4_multi_v18_rows
                   nvfp4_multi_v18_rows_per_block(8, 1) == 64,
               "v0.21 multi_v18 block geometry");
 static_assert(nvfp4_multi_v18_route(3, 2, 0, true) == kNvfp4MultiV18RouteFused &&
-                  nvfp4_multi_v18_route(6, 1, 0, true) == kNvfp4MultiV18RouteFused &&
+                  nvfp4_multi_v18_route(4, 1, 0, true) == kNvfp4MultiV18RouteFused &&
+                  nvfp4_multi_v18_route(5, 1, 0, true) == kNvfp4MultiV18RouteSplit &&
+                  nvfp4_multi_v18_route(6, 1, 0, true) == kNvfp4MultiV18RouteSplit &&
                   nvfp4_multi_v18_route(7, 1, 0, true) == kNvfp4MultiV18RouteSplit &&
                   nvfp4_multi_v18_route(3, 1, 1, true) == kNvfp4MultiV18RouteSplit &&
                   nvfp4_multi_v18_route(3, 0, 0, true) == kNvfp4MultiV18RouteLegacy &&
                   nvfp4_multi_v18_route(3, 2, 0, false) == kNvfp4MultiV18RouteLegacy &&
                   nvfp4_multi_v18_route(9, 2, 0, true) == kNvfp4MultiV18RouteLegacy &&
-                  kNvfp4MultiV18FusedMaxRows == 6u,
-              "v0.21 multi_v18 routes: fused rows 1..6, split rows 7..8 / misaligned V2 partitions, legacy otherwise");
+                  kNvfp4MultiV18FusedMaxRows == 4u,
+              "v0.21 multi_v18 routes: fused rows 1..4, split rows 5..8 / misaligned V2 partitions, legacy otherwise");
 
 // v0.12.0 single-weight-read 9..16-row vec16 kernels: lanes L <= 32 stage R rows x 32 chunks (R * 2 KiB), L = 64
 // stages 8-row halves x 64 chunks (32 KiB). L >= 128 is not handled (v0.11.0 path). Always <= 32 KiB: no opt-in.
