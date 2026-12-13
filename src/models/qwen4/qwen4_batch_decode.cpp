@@ -2,9 +2,29 @@
 
 #include "models/qwen4/qwen4_batch_decode.hpp"
 
+#include <atomic>
 #include <cstring>
 
 namespace stator::qwen4 {
+
+namespace {
+// -1: not read yet, 0: STATOR_NO_V20_BATCH_DECODE_V2 set (rollback), 1: V2 kernels enabled.
+std::atomic<int> g_v20_batch_v2_state{-1};
+} // namespace
+
+void qw4_batch_decode_v2_refresh_env() noexcept {
+    g_v20_batch_v2_state.store(qw4_batch_env_flag_set("STATOR_NO_V20_BATCH_DECODE_V2") ? 0 : 1,
+                               std::memory_order_relaxed);
+}
+
+bool qw4_batch_decode_v2_enabled() noexcept {
+    int s = g_v20_batch_v2_state.load(std::memory_order_relaxed);
+    if (s < 0) {
+        qw4_batch_decode_v2_refresh_env();
+        s = g_v20_batch_v2_state.load(std::memory_order_relaxed);
+    }
+    return s == 1;
+}
 
 bool Qwen4BatchDecodeRunner::batch_decode_enabled() noexcept {
     return !qw4_batch_env_flag_set("STATOR_NO_V03_BATCH_DECODE");
@@ -46,6 +66,7 @@ Status Qwen4BatchDecodeRunner::init(CudaDevice& device) {
     eager_steps_     = 0;
     rollback_steps_  = 0;
     inited_          = true;
+    qw4_batch_decode_v2_refresh_env();
     return Status::Ok();
 }
 
@@ -95,6 +116,10 @@ Status Qwen4BatchDecodeRunner::run_step(CudaStream& stream, const GraphKey& key,
     if (ctrl.active_count < 1u || ctrl.active_count > key.batch_bucket) {
         return Status::Err(ErrorCode::InvalidArgument, "run_step: ctrl.active_count must be in 1..key.batch_bucket");
     }
+
+    // v0.20: one getenv per step (outside capture) refreshes the cached STATOR_NO_V20_BATCH_DECODE_V2 flag that the
+    // launchers read; both settings are bitwise identical, so a graph captured under either one stays valid.
+    qw4_batch_decode_v2_refresh_env();
 
     Status st;
     if (!batch_decode_enabled()) { // rollback: never captures or replays

@@ -11,6 +11,16 @@
 //       block, poisoned positions) and the 256 B guard bands around every buffer stay bit-identical.
 //   P4  STATOR_NO_V03_BATCH_DECODE toggled randomly per step: rollback keeps 0-bit parity, never captures, and the
 //       cached graphs resume replaying (no recapture) as soon as the variable is cleared.
+//   P20 (v0.20) batched decode vs the c = 1 GRAPH decode kernels (qw4_*_ctrl, rows = 1, the engine's real c = 1 path):
+//       a) attention + QSA score / top-k at real geometry (head_dim 256, hq 16 / 4 / 6, hk 2; plus the generic
+//          head_dim 128 path), B = 1..16 alternating within one trial, dense / sparse / long positions, 0-bit, with
+//          STATOR_NO_V20_BATCH_DECODE_V2 and STATOR_NO_V18_QSA_ATTN_V2 toggled per step (launch counters prove the
+//          path switched) -- regression for the spec-off c = 4 / alternating c = 1 <-> c = 2 / c = 4 divergence
+//          (8- vs 16-stream head_dim-256 attention);
+//       b) LOCAL 0 / REG <= 128 for the v0.20 kernels;
+//       c) engine level (synthetic head_dim-256 bundle): spec-off c = 4, c = 3 and alternating c = 1 <-> c = 2 / c = 4
+//          greedy tokens == each request's own c = 1 run (V20 on and off), and spec-mtp alternating c = 1 MTP <->
+//          c = 2 / c = 4 == spec-off c = 1.
 //
 // Harness: see tests/qwen4/test_qwen4_batch_decode.cu (same fixture; every slot owns one private KV write page, all
 // other virtual pages alias read-only history pages, so 128K contexts cost ~35 MB of KV).
@@ -2687,6 +2697,414 @@ bool prop_v17_local_bytes() {
     return ok;
 }
 
+// =====================================================================================================================
+// v0.20 -- batch decode (c >= 2) vs the c = 1 GRAPH decode kernels, and STATOR_NO_V20_BATCH_DECODE_V2 ON vs OFF.
+//
+// Regression for the spec-off c = 4 / alternating c = 1 <-> c = 2 / c = 4 divergence (prop_mtp_parity section 5): the
+// batched head_dim-256 attention ran 8 position streams while the c = 1 graph decode kernel qw4_attn_decode_ctrl
+// (vec256 / v18 v2) runs 16, so outputs differed bitwise whenever a sequence saw > 8 positions. P1 above compares the
+// batch kernels against the EAGER kernels at head_dim 64 and could not see it; the properties below use the engine's
+// real oracle (qw4_*_ctrl with a per-slot Qw4StepCtrl, rows = 1) at real attention geometry.
+// =====================================================================================================================
+void set_env_flag(const char* name, bool set) {
+    if (set) {
+        ::setenv(name, "1", 1);
+    } else {
+        ::unsetenv(name);
+    }
+}
+
+struct V20Geo {
+    uint32_t hq, hk, hd;
+    const char* name;
+};
+
+constexpr uint32_t kV20PT     = 64;    // KV page tokens
+constexpr uint32_t kV20Ctx    = 4096;  // max context per slot
+constexpr uint32_t kV20Pages  = kV20Ctx / kV20PT;
+constexpr uint32_t kV20Pool   = 160;   // physical KV pages (shared by all slots; page tables alias randomly)
+constexpr uint32_t kV20Gcap   = kV20Ctx / 4 + 1;
+constexpr uint32_t kV20Budget = 64;    // budget groups: sparse once (pos + 1) / 4 > 64
+constexpr uint32_t kV20IH     = 4;     // indexer heads
+
+struct V20Fix {
+    CudaDevice&                 dev;
+    V20Geo                      g;
+    Buf                         kpool, vpool, pts, keys, q, qg, qi;
+    Buf                         sc_r, sel_r, cnt_r, out_r; // c = 1 reference (per-slot rows)
+    Buf                         sc_b, sel_b, cnt_b, out_b; // batched
+    Buf                         sctrl, bctrl;
+    std::unique_ptr<CudaStream> stream;
+
+    V20Fix(CudaDevice& d, V20Geo geo, uint64_t seed) : dev(d), g(geo) {
+        Status st = CudaStream::create(dev, &stream);
+        if (!st.ok()) { std::fprintf(stderr, "stream: %s\n", st.message.c_str()); std::exit(1); }
+        const uint64_t page_bytes = uint64_t(kV20PT) * g.hk * g.hd * 2u;
+        kpool = alloc(dev, page_bytes * kV20Pool);
+        vpool = alloc(dev, page_bytes * kV20Pool);
+        pts   = alloc(dev, uint64_t(kSlots) * kV20Pages * 4u);
+        keys  = alloc(dev, uint64_t(kSlots) * (uint64_t(kV20Gcap) * kQD + 8u) * 2u); // +16 B per slot: misaligned pools
+        q     = alloc(dev, uint64_t(kSlots) * g.hq * g.hd * 2u);
+        qg    = alloc(dev, uint64_t(kSlots) * 2u * g.hq * g.hd * 2u);
+        qi    = alloc(dev, uint64_t(kSlots) * kV20IH * kQD * 2u);
+        for (Buf* b : {&sc_r, &sc_b}) *b = alloc(dev, uint64_t(kSlots) * kV20Gcap * 4u);
+        for (Buf* b : {&sel_r, &sel_b}) *b = alloc(dev, uint64_t(kSlots) * kV20Budget * 4u);
+        for (Buf* b : {&cnt_r, &cnt_b}) *b = alloc(dev, uint64_t(kSlots) * 4u);
+        for (Buf* b : {&out_r, &out_b}) *b = alloc(dev, uint64_t(kSlots) * g.hq * g.hd * 2u);
+        sctrl = alloc(dev, uint64_t(kSlots) * sizeof(Qw4StepCtrl));
+        bctrl = alloc(dev, sizeof(Qw4BatchCtrl));
+        Rng rng(seed);
+        fill_bf16(kpool.as<uint16_t>(), static_cast<size_t>(kpool.bytes / 2), rng, 1.0f);
+        fill_bf16(vpool.as<uint16_t>(), static_cast<size_t>(vpool.bytes / 2), rng, 1.0f);
+        fill_bf16(keys.as<uint16_t>(), static_cast<size_t>(keys.bytes / 2), rng, 1.0f);
+    }
+    uint64_t key_off_elems(uint32_t b) const { // slots with b % 3 == 2 get an 8 B (not 16 B) aligned key pool
+        return uint64_t(b) * (uint64_t(kV20Gcap) * kQD + 8u) + ((b % 3u) == 2u ? 4u : 0u);
+    }
+    bool guards_ok() const {
+        bool ok = true;
+        for (const Buf* b : {&kpool, &vpool, &pts, &keys, &q, &qg, &qi, &sc_r, &sel_r, &cnt_r, &out_r, &sc_b, &sel_b,
+                             &cnt_b, &out_b, &sctrl, &bctrl}) {
+            ok = b->guards_ok() && ok;
+        }
+        return ok;
+    }
+};
+
+struct V20Step {
+    uint32_t                     B = 1;
+    std::array<uint32_t, kSlots> pos{};
+    bool                         v20_off = false; // STATOR_NO_V20_BATCH_DECODE_V2=1
+    bool                         v18_off = false; // STATOR_NO_V18_QSA_ATTN_V2=1 (c = 1 reference picks vec256)
+};
+
+struct V20In {
+    uint32_t             geo = 0;
+    std::vector<V20Step> steps; // alternating batch sizes / env settings
+    uint64_t             seed = 0;
+};
+
+// One step: c = 1 reference per slot (ctrl kernels, rows = 1) vs ONE batched launch sequence; 0-bit compare.
+bool v20_run_step(V20Fix& F, Rng& rng, const V20Step& t, std::string* why) {
+    CudaStream& s  = *F.stream;
+    Status      st = s.synchronize();
+    if (!st.ok()) { *why = "pre-sync: " + st.message; return false; }
+    set_env_flag("STATOR_NO_V20_BATCH_DECODE_V2", t.v20_off);
+    set_env_flag("STATOR_NO_V18_QSA_ATTN_V2", t.v18_off);
+    qw4_batch_decode_v2_refresh_env();
+    if (qw4_batch_decode_v2_enabled() == t.v20_off) { *why = "cached V20 flag did not follow the env"; return false; }
+
+    const uint32_t hq = F.g.hq, hk = F.g.hk, hd = F.g.hd;
+    fill_bf16(F.q.as<uint16_t>(), static_cast<size_t>(F.q.bytes / 2), rng, 1.0f);
+    fill_bf16(F.qg.as<uint16_t>(), static_cast<size_t>(F.qg.bytes / 2), rng, 2.0f);
+    fill_bf16(F.qi.as<uint16_t>(), static_cast<size_t>(F.qi.bytes / 2), rng, 1.0f);
+    for (const Buf* b : {&F.sc_r, &F.sel_r, &F.cnt_r, &F.out_r, &F.sc_b, &F.sel_b, &F.cnt_b, &F.out_b}) {
+        std::memset(b->host(), 0x5A, static_cast<size_t>(b->bytes));
+    }
+    int32_t* pt = F.pts.as<int32_t>();
+    for (uint32_t i = 0; i < kSlots * kV20Pages; ++i) pt[i] = static_cast<int32_t>(rng.below(kV20Pool));
+
+    Qw4BatchCtrl bc{};
+    bc.active_count    = t.B;
+    bc.num_full_layers = 1;
+    for (uint32_t b = 0; b < kSlots; ++b) {
+        if (b >= t.B) {
+            bc.pos[b]    = 0xFFFFFFFFu; // poisoned: any dereference of an inactive slot would fault / differ
+            bc.sparse[b] = 1u;
+            continue;
+        }
+        const int32_t* pt_dev = F.pts.dev<const int32_t>() + uint64_t(b) * kV20Pages;
+        Qw4StepCtrl    c      = qw4_make_step_ctrl(t.pos[b], 1u, kV20Budget);
+        c.page_table          = pt_dev;
+        std::memcpy(F.sctrl.host() + uint64_t(b) * sizeof(Qw4StepCtrl), &c, sizeof(c));
+        bc.pos[b]          = t.pos[b];
+        bc.sparse[b]       = qw4_batch_slot_is_sparse(t.pos[b], kV20Budget) ? 1u : 0u;
+        bc.page_table[b]   = pt_dev;
+        bc.qsa_keys[b][0]  = F.keys.dev<uint16_t>() + F.key_off_elems(b);
+        if ((bc.sparse[b] != 0u) != (c.sparse != 0u)) { *why = "regime predicates disagree"; return false; }
+    }
+    std::memcpy(F.bctrl.host(), &bc, sizeof(bc));
+
+    const uint64_t qrow = uint64_t(hq) * hd * 2u, qgrow = 2u * qrow, qirow = uint64_t(kV20IH) * kQD * 2u;
+    // ---- c = 1 reference: exactly what decode_one's captured graph runs (encode_attn with d_ctrl) ----------------
+    for (uint32_t b = 0; b < t.B; ++b) {
+        const Qw4StepCtrl* dc = reinterpret_cast<const Qw4StepCtrl*>(F.sctrl.dev<uint8_t>() + uint64_t(b) * sizeof(Qw4StepCtrl));
+        const BufferView keys_b = F.keys.view(F.key_off_elems(b) * 2u, uint64_t(kV20Gcap) * kQD * 2u);
+        const BufferView sel_b  = F.sel_r.view(uint64_t(b) * kV20Budget * 4u, kV20Budget * 4u);
+        const BufferView cnt_b  = F.cnt_r.view(uint64_t(b) * 4u, 4u);
+        const BufferView sc_b   = F.sc_r.view(uint64_t(b) * kV20Gcap * 4u, kV20Gcap * 4u);
+        QsaScoreArgs qs{};
+        qs.q = F.qi.view(b * qirow, qirow); qs.pool = keys_b; qs.scores = sc_b; qs.rows = 1; qs.pos0 = t.pos[b];
+        qs.n_heads = kV20IH; qs.q_row_stride = kV20IH * kQD; qs.q_head_stride = kQD; qs.score_stride = kV20Gcap;
+        st = qw4_qsa_score_ctrl(s, dc, qs);
+        QsaTopkArgs tk{};
+        tk.scores = sc_b; tk.sel = sel_b; tk.sel_count = cnt_b; tk.rows = 1; tk.pos0 = t.pos[b];
+        tk.budget_groups = kV20Budget; tk.score_stride = kV20Gcap; tk.sel_stride = kV20Budget;
+        if (st.ok()) st = qw4_qsa_topk_ctrl(s, dc, tk);
+        AttnArgs aa{};
+        aa.q = F.q.view(b * qrow, qrow); aa.gate = F.qg.view(b * qgrow + uint64_t(hd) * 2u, qgrow - uint64_t(hd) * 2u);
+        aa.out = F.out_r.view(b * qrow, qrow); aa.k_pool = F.kpool.view(); aa.v_pool = F.vpool.view();
+        aa.page_table = F.pts.view(uint64_t(b) * kV20Pages * 4u, kV20Pages * 4u); aa.sel = sel_b; aa.sel_count = cnt_b;
+        aa.rows = 1; aa.pos0 = t.pos[b]; aa.heads = hq; aa.hk = hk; aa.head_dim = hd; aa.page_tokens = kV20PT;
+        aa.q_row_stride = hq * hd; aa.q_head_stride = hd; aa.g_row_stride = 2u * hq * hd; aa.g_head_stride = 2u * hd;
+        aa.o_row_stride = hq * hd; aa.o_head_stride = hd; aa.sel_stride = kV20Budget; aa.sparse = true;
+        if (st.ok()) st = qw4_attn_decode_ctrl(s, dc, aa);
+        if (!st.ok()) { *why = "c=1 ref: " + st.message; return false; }
+    }
+    // ---- batched: one launch per kernel for the whole bucket ------------------------------------------------------
+    const uint32_t             bk  = Qwen4BatchDecodeRunner::bucket_of(t.B);
+    const Qw4BatchCtrl*        dbc = F.bctrl.dev<const Qw4BatchCtrl>();
+    const Qw4BatchV20Counters  c0  = qw4_batch_v20_counters_for_test();
+    BatchQsaScoreArgs bs{};
+    bs.q = F.qi.view(); bs.scores = F.sc_b.view(); bs.batch_bucket = bk; bs.full_layer_idx = 0; bs.n_heads = kV20IH;
+    bs.q_row_stride = kV20IH * kQD; bs.q_head_stride = kQD; bs.score_stride = kV20Gcap;
+    st = qw4_batch_qsa_score(s, dbc, bs);
+    BatchQsaTopkArgs bt{};
+    bt.scores = F.sc_b.view(); bt.sel = F.sel_b.view(); bt.sel_count = F.cnt_b.view(); bt.batch_bucket = bk;
+    bt.budget_groups = kV20Budget; bt.score_stride = kV20Gcap; bt.sel_stride = kV20Budget;
+    if (st.ok()) st = qw4_batch_qsa_topk(s, dbc, bt);
+    BatchAttnDecodeArgs ba{};
+    ba.q = F.q.view(); ba.gate = F.qg.view(uint64_t(hd) * 2u); ba.out = F.out_b.view(); ba.k_pool = F.kpool.view();
+    ba.v_pool = F.vpool.view(); ba.sel = F.sel_b.view(); ba.sel_count = F.cnt_b.view(); ba.batch_bucket = bk;
+    ba.heads = hq; ba.hk = hk; ba.head_dim = hd; ba.page_tokens = kV20PT; ba.q_row_stride = hq * hd;
+    ba.q_head_stride = hd; ba.g_row_stride = 2u * hq * hd; ba.g_head_stride = 2u * hd; ba.o_row_stride = hq * hd;
+    ba.o_head_stride = hd; ba.sel_stride = kV20Budget;
+    if (st.ok()) st = qw4_batch_attn_decode(s, dbc, ba);
+    if (st.ok()) st = s.synchronize();
+    if (!st.ok()) { *why = "batched: " + st.message; return false; }
+
+    // ---- path observability: the live toggle switched the kernels -------------------------------------------------
+    const Qw4BatchV20Counters c1 = qw4_batch_v20_counters_for_test();
+    const bool vec_geo = hd == 256u && ((hq / hk) % 2u) == 0u;
+    if (t.v20_off) {
+        if (c1.attn_v2 != c0.attn_v2 || c1.score_v2 != c0.score_v2 || c1.score_v1 != c0.score_v1 + 1u) {
+            *why = "STATOR_NO_V20_BATCH_DECODE_V2=1 still launched a v0.20 kernel"; return false;
+        }
+    } else if (c1.score_v2 != c0.score_v2 + 1u || (vec_geo && c1.attn_v2 != c0.attn_v2 + 1u)) {
+        *why = "v0.20 kernels did not run with the rollback clear"; return false;
+    }
+    if (hd == 256u && !vec_geo && c1.attn_vec256 != c0.attn_vec256 + 1u) {
+        *why = "odd GQA group: expected the 16-stream vec256 kernel"; return false;
+    }
+
+    // ---- 0-bit compare: every active slot == its c = 1 reference; inactive rows untouched -------------------------
+    for (uint32_t b = 0; b < kSlots; ++b) {
+        const bool active = b < t.B;
+        if (std::memcmp(F.out_r.host() + b * qrow, F.out_b.host() + b * qrow, static_cast<size_t>(qrow)) != 0) {
+            if (active) {
+                *why = std::string(F.g.name) + ": attn_out slot " + std::to_string(b) + " pos " + std::to_string(t.pos[b]) +
+                       " B=" + std::to_string(t.B) + " differs from the c=1 graph kernel";
+                return false;
+            }
+            for (uint64_t i = 0; i < qrow; ++i) {
+                if (F.out_b.host()[b * qrow + i] != 0x5A) { *why = "inactive attn_out row " + std::to_string(b) + " written"; return false; }
+            }
+        }
+        if (!active || !qw4_batch_slot_is_sparse(t.pos[b], kV20Budget)) continue;
+        const uint32_t cg = (t.pos[b] + 1u) / 4u;
+        if (std::memcmp(F.sc_r.host() + uint64_t(b) * kV20Gcap * 4u, F.sc_b.host() + uint64_t(b) * kV20Gcap * 4u, size_t(cg) * 4u) != 0) {
+            *why = "qsa scores slot " + std::to_string(b) + " differ"; return false;
+        }
+        const uint32_t nr = F.cnt_r.as<uint32_t>()[b], nb = F.cnt_b.as<uint32_t>()[b];
+        if (nr != nb || nr > kV20Budget ||
+            std::memcmp(F.sel_r.host() + uint64_t(b) * kV20Budget * 4u, F.sel_b.host() + uint64_t(b) * kV20Budget * 4u, size_t(nr) * 4u) != 0) {
+            *why = "qsa selection slot " + std::to_string(b) + " differs"; return false;
+        }
+    }
+    if (!F.guards_ok()) { *why = "guard band corrupted"; return false; }
+    return true;
+}
+
+uint32_t v20_draw_pos(stator::prop::Rng& r) {
+    switch (r.below(6)) {
+        case 0: return static_cast<uint32_t>(r.below(17));                                     // nvis <= 17
+        case 1: return 17u + static_cast<uint32_t>(r.below(240));                              // dense, nvis > 16
+        case 2: return kV20Budget * 4u - 4u + static_cast<uint32_t>(r.below(12));             // dense -> sparse edge
+        case 3: return kV20PT * (1u + static_cast<uint32_t>(r.below(kV20Pages - 1u))) - static_cast<uint32_t>(r.below(2));
+        case 4: return static_cast<uint32_t>(r.below(1000)) * 4u + 3u;                          // group completion
+        default: return kV20Ctx - 1u - static_cast<uint32_t>(r.below(64));                     // long, sparse
+    }
+}
+
+bool prop_v20_batch_vs_c1(CudaDevice& dev, const stator::prop::Config& cfg) {
+    static const V20Geo kGeos[] = {
+        {16, 2, 256, "Qwen4 hq16/hk2/hd256 (v2 pair)"},
+        {4, 2, 256, "synth hq4/hk2/hd256 (v2 pair)"},
+        {6, 2, 256, "hq6/hk2/hd256 (odd GQA group: vec256 only)"},
+        {8, 2, 128, "hq8/hk2/hd128 (generic 8-warp)"},
+    };
+    std::vector<std::unique_ptr<V20Fix>> fixes;
+    for (uint32_t i = 0; i < 4; ++i) fixes.push_back(std::make_unique<V20Fix>(dev, kGeos[i], 0xC0DE2000ULL + i));
+    const char* old_v20 = std::getenv("STATOR_NO_V20_BATCH_DECODE_V2");
+    const char* old_v18 = std::getenv("STATOR_NO_V18_QSA_ATTN_V2");
+    const std::string sv20 = old_v20 ? old_v20 : "", sv18 = old_v18 ? old_v18 : "";
+    const bool had20 = old_v20 != nullptr, had18 = old_v18 != nullptr;
+
+    auto gen = [](stator::prop::Rng& r) {
+        static const uint32_t kBs[] = {1, 2, 4, 8, 16, 3, 5, 7, 12, 15};
+        V20In in;
+        in.geo = static_cast<uint32_t>(r.below(4));
+        const uint32_t n = 2u + static_cast<uint32_t>(r.below(4)); // 2..5 alternating steps
+        for (uint32_t i = 0; i < n; ++i) {
+            V20Step s;
+            s.B       = (i % 2u == 0u) ? kBs[r.below(10)] : (r.chance(1, 2) ? 1u : kBs[r.below(10)]); // c=1 <-> c>=2
+            s.v20_off = r.chance(1, 2);
+            s.v18_off = r.chance(1, 3);
+            for (uint32_t b = 0; b < kSlots; ++b) s.pos[b] = v20_draw_pos(r);
+            in.steps.push_back(s);
+        }
+        in.seed = r.next_u64();
+        return in;
+    };
+    auto show = [](const V20In& in) {
+        std::string s = "geo=" + std::to_string(in.geo) + " steps=[";
+        for (const V20Step& t : in.steps) {
+            s += "{B=" + std::to_string(t.B) + " v20_off=" + std::to_string(t.v20_off) + " v18_off=" + std::to_string(t.v18_off) + " pos=";
+            for (uint32_t b = 0; b < t.B; ++b) s += (b ? "," : "") + std::to_string(t.pos[b]);
+            s += "}";
+        }
+        return s + "] seed=" + stator::prop::hex64(in.seed);
+    };
+    auto prop = [&](const V20In& in, std::string* why) {
+        Rng rng(in.seed);
+        for (const V20Step& t : in.steps) {
+            if (!v20_run_step(*fixes[in.geo], rng, t, why)) return false;
+        }
+        return true;
+    };
+    stator::prop::Config c = cfg;
+    c.trials               = std::max<uint32_t>(cfg.trials, 24u);
+    const bool ok = stator::prop::check<V20In>(
+        "P20a batch attention / QSA score+topk == c=1 graph kernels (qw4_*_ctrl), 0-bit, B=1..16 alternating, "
+        "dense+sparse, V20 on/off x V18 on/off, 4 geometries", c, gen, prop, show);
+    if (had20) ::setenv("STATOR_NO_V20_BATCH_DECODE_V2", sv20.c_str(), 1); else ::unsetenv("STATOR_NO_V20_BATCH_DECODE_V2");
+    if (had18) ::setenv("STATOR_NO_V18_QSA_ATTN_V2", sv18.c_str(), 1); else ::unsetenv("STATOR_NO_V18_QSA_ATTN_V2");
+    qw4_batch_decode_v2_refresh_env();
+    return ok;
+}
+
+bool prop_v20_func_attrs() {
+    uint32_t     lb = 0xFFFFFFFFu, regs = 0, n = 0;
+    const Status st = qw4_batch_v20_func_attrs_for_test(&lb, &regs, &n);
+    const bool   ok = st.ok() && n == 3u && lb == 0u && regs > 0u && regs <= 128u;
+    std::printf("%s P20b v0.20 batch kernels (attn vec256-16, attn v2, score v2): kernels=%u max localSizeBytes=%u "
+                "max numRegs=%u (LOCAL 0, REG <= 128)%s%s\n",
+                ok ? "PASS" : "FAIL", n, lb, regs, st.ok() ? "" : " err=", st.ok() ? "" : st.message.c_str());
+    return ok;
+}
+
+// Engine level on the synthetic v2 bundle (head_dim 256, hq 4 / hk 2 -> the v2 / vec256 paths, QSA budget 16 groups ->
+// sparse past 64 positions): spec off c = 4 / c = 3 together and alternating c = 1 <-> c = 2 / c = 4 waves must be
+// token-for-token identical to each request's own c = 1 greedy run, with STATOR_NO_V20_BATCH_DECODE_V2 clear and set;
+// with spec mtp, alternating c = 1 MTP <-> c = 2 / c = 4 batch decode must match the spec-off c = 1 references.
+bool prefix_matches(const EngineWave& w, const std::vector<std::vector<int32_t>>& ref, const std::vector<uint32_t>& mts) {
+    if (!w.all_finished || w.toks.size() != mts.size()) return false;
+    for (size_t i = 0; i < mts.size(); ++i) {
+        if (w.frs[i] != FinishReason::Length || w.toks[i].size() != mts[i] || ref[i].size() < mts[i]) return false;
+        if (!std::equal(w.toks[i].begin(), w.toks[i].end(), ref[i].begin())) return false;
+    }
+    return true;
+}
+
+bool prop_v20_engine_c1_vs_batch(const stator::prop::Config& cfg) {
+    const std::string path =
+        "prop_batch_longctx_v20_" + std::to_string(static_cast<unsigned long>(::getpid())) + "_mtp.stator";
+    TempFileGuard guard{path};
+    if (!write_synth_qwen4_bundle(guard.path, QuantKind::NVFP4_G16, 0xA11CE020ULL, /*include_mtp=*/true)) {
+        std::printf("FAIL P20c: could not write the synthetic Qwen4 bundle\n");
+        return false;
+    }
+    bool all_ok = true;
+    auto check_cond = [&](bool cond, const char* msg) {
+        std::printf("%s %s\n", cond ? "[PASS]" : "[FAIL]", msg);
+        all_ok = all_ok && cond;
+    };
+    Rng                               rng(cfg.seed ^ 0x5EED20ULL);
+    static constexpr uint32_t         kLens[] = {5, 17, 48, 70, 3, 29, 66, 90, 131, 9, 40, 77, 120, 200, 23, 61};
+    std::vector<std::vector<int32_t>> prompts;
+    for (uint32_t len : kLens) prompts.push_back(make_prompt(len, rng));
+    constexpr uint32_t                kLong = 40, kShort = 24;
+    std::vector<std::vector<int32_t>> ref(prompts.size());
+
+    using Idx = std::vector<size_t>;
+    auto sub = [&](const Idx& idx, std::vector<std::vector<int32_t>>* ps,
+                   std::vector<std::vector<int32_t>>* rs, std::vector<uint32_t>* mts, uint32_t first_mt) {
+        for (size_t i : idx) {
+            ps->push_back(prompts[i]);
+            rs->push_back(ref[i]);
+            mts->push_back(mts->empty() ? first_mt : kShort);
+        }
+    };
+    {
+        std::unique_ptr<Qwen4Engine> e;
+        const Status st = open_synth_engine(guard.path, 64, false, &e, SpecMode::Off, 1024);
+        check_cond(st.ok() && e != nullptr, "P20c open spec-off synth Qwen4Engine (MTP bundle)");
+        if (!st.ok() || !e) return false;
+        bool ref_ok = true;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            wait_engine_idle(*e);
+            const EngineWave w = run_engine_wave(*e, {prompts[i]}, {kLong});
+            ref_ok = ref_ok && w.all_finished && w.frs[0] == FinishReason::Length && w.toks[0].size() == kLong;
+            ref[i] = w.toks[0];
+        }
+        check_cond(ref_ok, "P20c spec-off c=1 references (16 prompts x 40 greedy tokens)");
+        for (const bool v20_off : {false, true}) {
+            EnvGuard g("STATOR_NO_V20_BATCH_DECODE_V2", v20_off ? "1" : nullptr);
+            bool     ok = true;
+            {   // c = 4 together (prompt lengths 5 / 17 / 48 / 70: dense, nvis > 16, sparse crossings)
+                std::vector<std::vector<int32_t>> ps, rs;
+                std::vector<uint32_t>             mts;
+                sub({0, 1, 2, 3}, &ps, &rs, &mts, kLong);
+                wait_engine_idle(*e);
+                ok = ok && prefix_matches(run_engine_wave(*e, ps, mts), rs, mts);
+            }
+            {   // alternating c = 1 <-> c = 2 <-> c = 1 <-> c = 4
+                const std::vector<Idx> waves = {Idx{0}, Idx{0, 1}, Idx{2}, Idx{4, 5, 6, 7}, Idx{3}, Idx{8, 9}};
+                for (const Idx& idx : waves) {
+                    std::vector<std::vector<int32_t>> ps, rs;
+                    std::vector<uint32_t>             mts;
+                    sub(idx, &ps, &rs, &mts, kShort);
+                    wait_engine_idle(*e);
+                    ok = ok && prefix_matches(run_engine_wave(*e, ps, mts), rs, mts);
+                }
+            }
+            {   // c = 3 (bucket 4 with an inactive padded slot) on the longer prompts (sparse QSA regime)
+                // NOTE: buckets >= 8 intentionally route the shared GEMMs / MoE through the tensor-core prefill paths
+                // (prefill::kTcMinRows = 8, NOT rows-exact by contract), so c >= 5 is not asserted bitwise against c = 1.
+                std::vector<std::vector<int32_t>> ps, rs;
+                std::vector<uint32_t>             mts;
+                sub({13, 8, 12}, &ps, &rs, &mts, kLong);
+                wait_engine_idle(*e);
+                ok = ok && prefix_matches(run_engine_wave(*e, ps, mts), rs, mts);
+            }
+            check_cond(ok, v20_off ? "P20c STATOR_NO_V20_BATCH_DECODE_V2=1: spec-off c=4 / alternating c=1<->c=2/c=4 / c=3 "
+                                     "== own c=1 references"
+                                   : "P20c V20 default: spec-off c=4 / alternating c=1<->c=2/c=4 / c=3 == own c=1 references");
+        }
+        e->stop();
+    }
+    {
+        std::unique_ptr<Qwen4Engine> e;
+        const Status st = open_synth_engine(guard.path, 64, false, &e, SpecMode::Mtp, 1024);
+        if (!st.ok() || !e) {
+            std::printf("  SKIP P20c spec-mtp leg: engine unavailable (%s)\n", st.message.c_str());
+            return all_ok;
+        }
+        bool ok = true;
+        const std::vector<Idx> waves = {Idx{0}, Idx{0, 1}, Idx{0}, Idx{0, 1, 2, 3}, Idx{3}, Idx{12, 13}};
+        for (const Idx& idx : waves) {
+            std::vector<std::vector<int32_t>> ps, rs;
+            std::vector<uint32_t>             mts;
+            sub(idx, &ps, &rs, &mts, kShort);
+            wait_engine_idle(*e);
+            ok = ok && prefix_matches(run_engine_wave(*e, ps, mts), rs, mts);
+        }
+        check_cond(ok, "P20c spec mtp: alternating c=1 MTP <-> c=2/c=4 batch decode == spec-off c=1 references");
+        e->stop();
+    }
+    return all_ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2729,6 +3147,9 @@ int main(int argc, char** argv) {
     ok = prop_v10_interleave_and_batch(cfg) && ok;
     ok = prop_v17_local_bytes() && ok;
     ok = prop_v17_headscreen_b16(*dev, cfg) && ok;
+    ok = prop_v20_func_attrs() && ok;
+    ok = prop_v20_batch_vs_c1(*dev, cfg) && ok;
+    ok = prop_v20_engine_c1_vs_batch(cfg) && ok;
     std::printf("\n%s\n", ok ? "ALL PROPERTIES PASS" : "PROPERTY FAILURES");
     return ok ? 0 : 1;
 }

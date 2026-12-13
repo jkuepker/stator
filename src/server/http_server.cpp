@@ -6,6 +6,9 @@
 //   - Zero-buffering chunked SSE writes: each `data: {...}\n\n` flushes in a single `send()`.
 //   - Instant client-disconnect detection propagates `cancel_flag->store(true)` to the engine.
 //   - `poll` accept loop + self-pipe wake for deterministic <1 ms shutdown on Linux and macOS.
+//   - v0.20 fast path (rollback `STATOR_NO_V20_HTTP_FAST=1`): SO_KEEPALIVE + Linux `TCP_QUICKACK` re-armed after
+//     every request read (no 40 ms delayed-ACK on keep-alive request bytes); constant SSE header blocks (no per-request
+//     formatting; identical bytes in both modes).
 
 #include "server_internal.hpp"
 
@@ -15,6 +18,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <netdb.h>
@@ -29,6 +33,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <list>
 #include <mutex>
 #include <string>
@@ -59,7 +64,18 @@ const char* http_reason_phrase(int status) noexcept {
     }
 }
 
-void set_socket_low_latency(int fd) noexcept {
+// Linux only: ACK the client's request bytes immediately instead of arming the 40 ms delayed-ACK timer (the kernel
+// clears TCP_QUICKACK again after a while, so it is re-armed after every request read). No-op elsewhere (macOS).
+void quick_ack(int fd) noexcept {
+#ifdef TCP_QUICKACK
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#else
+    (void)fd;
+#endif
+}
+
+void set_socket_low_latency(int fd, bool v20_fast) noexcept {
     // Clear O_NONBLOCK if inherited from listen_fd so large blocking HTTP responses
     // (e.g. >320 KB prompt_logprobs) never truncate on EAGAIN.
     int flags = ::fcntl(fd, F_GETFL, 0);
@@ -71,6 +87,40 @@ void set_socket_low_latency(int fd) noexcept {
 #ifdef SO_NOSIGPIPE
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+    if (v20_fast) {
+        // Long-lived keep-alive benchmark sockets: detect dead peers (their cancel_flag then frees the slot).
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+        quick_ack(fd);
+    }
+}
+
+// Byte-identical to the fmt::format of the v0.1 header template for each Connection value (no per-request format).
+constexpr char kSseHeaderKeepAlive[] =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: text/event-stream; charset=utf-8\r\n"
+    "Cache-Control: no-cache\r\n"
+    "X-Accel-Buffering: no\r\n"
+    "Transfer-Encoding: chunked\r\n"
+    "Connection: keep-alive\r\n"
+    "Access-Control-Allow-Origin: *\r\n"
+    "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+    "\r\n";
+constexpr char kSseHeaderClose[] =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: text/event-stream; charset=utf-8\r\n"
+    "Cache-Control: no-cache\r\n"
+    "X-Accel-Buffering: no\r\n"
+    "Transfer-Encoding: chunked\r\n"
+    "Connection: close\r\n"
+    "Access-Control-Allow-Origin: *\r\n"
+    "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+    "\r\n";
+
+std::string_view sse_header(bool keep_alive) noexcept {
+    return keep_alive ? std::string_view(kSseHeaderKeepAlive, sizeof(kSseHeaderKeepAlive) - 1u)
+                      : std::string_view(kSseHeaderClose, sizeof(kSseHeaderClose) - 1u);
 }
 
 std::string to_lower_ascii(std::string_view sv) {
@@ -145,6 +195,8 @@ struct ParserContext {
     bool        message_done    = false;
     bool        body_too_large  = false;
     size_t      max_body_bytes  = 64u * 1024u * 1024u;
+    int         fd              = -1;    // client socket (interim `100 Continue` responses)
+    bool        v20_fast        = false; // STATOR_NO_V20_HTTP_FAST clear
 
     void flush_header() {
         if (!cur_header_field.empty()) {
@@ -208,6 +260,15 @@ int cb_on_headers_complete(llhttp_t* p) {
         ctx->req.query = ctx->raw_url.substr(qpos + 1);
     }
     ctx->req.keep_alive = (llhttp_should_keep_alive(p) != 0);
+    // v0.20: answer `Expect: 100-continue` (curl and some HTTP clients send it for larger POST bodies and then hold
+    // the body back for up to 1 s waiting for this interim response). Never sent for oversize bodies (413 follows).
+    if (ctx->v20_fast && ctx->fd >= 0 && p->content_length > 0 && p->content_length <= ctx->max_body_bytes) {
+        const auto it = ctx->req.headers.find("expect");
+        if (it != ctx->req.headers.end() && to_lower_ascii(it->second) == "100-continue") {
+            static constexpr char k100[] = "HTTP/1.1 100 Continue\r\n\r\n";
+            (void)send_all_raw(ctx->fd, k100, sizeof(k100) - 1u);
+        }
+    }
     if (p->content_length > 0 && p->content_length <= ctx->max_body_bytes) {
         // Reserve exact body + 64B slack so llhttp body append has 0 reallocs and simdjson can parse zero-copy.
         ctx->req.body.reserve(static_cast<size_t>(p->content_length) + 64u);
@@ -233,6 +294,26 @@ int cb_on_message_complete(llhttp_t* p) {
 
 } // namespace
 
+bool http_v20_fast_enabled() noexcept {
+    const char* v = std::getenv("STATOR_NO_V20_HTTP_FAST");
+    return !(v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0'));
+}
+
+namespace {
+std::atomic<uint32_t> g_http_reading_reqs{0};
+std::atomic<int64_t>  g_http_last_activity_ns{0};
+
+void note_http_activity() noexcept {
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    g_http_last_activity_ns.store(now, std::memory_order_release);
+}
+} // namespace
+
+uint32_t http_reading_requests() noexcept { return g_http_reading_reqs.load(std::memory_order_acquire); }
+int64_t  http_last_activity_ns() noexcept { return g_http_last_activity_ns.load(std::memory_order_acquire); }
+
 // ============================================================================
 // SseWriter Implementation
 // ============================================================================
@@ -256,18 +337,7 @@ bool SseWriter::begin_sse() {
     if (headers_sent_.load(std::memory_order_relaxed)) {
         return !disconnected_.load(std::memory_order_relaxed);
     }
-    std::string hdr = fmt::format(
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/event-stream; charset=utf-8\r\n"
-        "Cache-Control: no-cache\r\n"
-        "X-Accel-Buffering: no\r\n"
-        "Transfer-Encoding: chunked\r\n"
-        "Connection: {}\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        "\r\n",
-        keep_alive_ ? "keep-alive" : "close");
+    const std::string_view hdr = sse_header(keep_alive_);
     headers_sent_.store(true, std::memory_order_release);
     return send_all_locked(hdr.data(), hdr.size());
 }
@@ -276,6 +346,18 @@ void SseWriter::append_sse_chunk(std::string_view json_payload, std::string* out
     const size_t body_len = 6u + json_payload.size() + 2u; // "data: " + payload + "\n\n"
     fmt::format_to(std::back_inserter(*out_wire), "{:x}\r\ndata: ", body_len);
     out_wire->append(json_payload);
+    out_wire->append("\n\n\r\n");
+}
+
+void SseWriter::append_sse_chunk3(std::string_view head, std::string_view mid, std::string_view tail,
+                                  std::string* out_wire) {
+    const size_t payload  = head.size() + mid.size() + tail.size();
+    const size_t body_len = 6u + payload + 2u; // "data: " + payload + "\n\n"
+    out_wire->reserve(out_wire->size() + payload + 24u);
+    fmt::format_to(std::back_inserter(*out_wire), "{:x}\r\ndata: ", body_len);
+    out_wire->append(head);
+    out_wire->append(mid);
+    out_wire->append(tail);
     out_wire->append("\n\n\r\n");
 }
 
@@ -298,18 +380,7 @@ bool SseWriter::write_raw_chunks(std::string_view raw_chunked_wire, bool marks_f
         return false;
     }
     if (!headers_sent_.load(std::memory_order_relaxed)) {
-        std::string hdr = fmt::format(
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/event-stream; charset=utf-8\r\n"
-            "Cache-Control: no-cache\r\n"
-            "X-Accel-Buffering: no\r\n"
-            "Transfer-Encoding: chunked\r\n"
-            "Connection: {}\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "\r\n",
-            keep_alive_ ? "keep-alive" : "close");
+        const std::string_view hdr = sse_header(keep_alive_);
         headers_sent_.store(true, std::memory_order_release);
         if (!send_all_locked(hdr.data(), hdr.size())) return false;
     }
@@ -517,6 +588,7 @@ struct HttpServer::Impl {
                 return;
             }
             if (pfds[0].revents & POLLIN) {
+                const bool v20_fast = http_v20_fast_enabled(); // once per accept burst, never per token
                 std::vector<int> pending_cfds;
                 pending_cfds.reserve(16);
                 while (!stopping.load(std::memory_order_acquire)) {
@@ -528,7 +600,8 @@ struct HttpServer::Impl {
                         if (errno == EINTR) continue;
                         break;
                     }
-                    set_socket_low_latency(cfd);
+                    set_socket_low_latency(cfd, v20_fast);
+                    if (v20_fast) note_http_activity(); // a request is on its way: refresh the admission quiet window
 
                     if (active_conns.load(std::memory_order_relaxed) >= cfg.max_connections) {
                         reap_finished_conns();
@@ -606,14 +679,21 @@ struct HttpServer::Impl {
         llhttp_t parser;
         ParserContext pctx;
 
+        const bool v20_fast = http_v20_fast_enabled(); // once per connection
         bool keep_alive = true;
         while (keep_alive && !stopping.load(std::memory_order_acquire)) {
             pctx.reset(cfg.max_body_bytes);
+            pctx.fd       = fd;
+            pctx.v20_fast = v20_fast;
             llhttp_init(&parser, HTTP_REQUEST, &settings);
             parser.data = &pctx;
 
             bool parse_error = false;
             bool eof = false;
+            // v0.20: this connection is counted in g_http_reading_reqs from the first byte of a new request until the
+            // request is fully parsed (or the read fails). An idle keep-alive socket blocked in wait_readable() for
+            // its NEXT request is never counted, so it can never hold back burst admission.
+            bool reading = false;
 
             while (!pctx.message_done && !stopping.load(std::memory_order_acquire)) {
                 const char* parse_ptr = nullptr;
@@ -642,8 +722,14 @@ struct HttpServer::Impl {
                         eof = true;
                         break;
                     }
+                    if (v20_fast) quick_ack(fd); // re-arm (Linux clears it); no-op on macOS
                     parse_ptr = tmp.data();
                     parse_len = static_cast<size_t>(n);
+                }
+                if (v20_fast && !reading) {
+                    reading = true;
+                    g_http_reading_reqs.fetch_add(1u, std::memory_order_acq_rel);
+                    note_http_activity();
                 }
 
                 llhttp_errno_t err = llhttp_execute(&parser, parse_ptr, parse_len);
@@ -666,6 +752,10 @@ struct HttpServer::Impl {
                     parse_error = true;
                     break;
                 }
+            }
+            if (reading) { // parsed (handler not entered yet), EOF, error or stop: no longer arriving
+                g_http_reading_reqs.fetch_sub(1u, std::memory_order_acq_rel);
+                reading = false;
             }
 
             if (eof || stopping.load(std::memory_order_acquire)) break;

@@ -73,6 +73,11 @@ public:
     // Append one HTTP/1.1 chunked SSE frame (`<hex>\r\ndata: <json_payload>\n\n\r\n`) to `*out_wire`.
     static void append_sse_chunk(std::string_view json_payload, std::string* out_wire);
 
+    // v0.20: same wire bytes as append_sse_chunk(head + mid + tail) without materialising the concatenated payload
+    // (the streaming hot path appends a prebuilt per-request JSON prefix, the escaped delta and a constant suffix).
+    static void append_sse_chunk3(std::string_view head, std::string_view mid, std::string_view tail,
+                                  std::string* out_wire);
+
     // Append `data: [DONE]\n\n` chunk + terminal zero-length chunk (`e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n`).
     static void append_done_chunk(std::string* out_wire);
 
@@ -97,6 +102,21 @@ private:
     std::atomic<bool>                  disconnected_{false};
     mutable std::mutex                 write_mu_;
 };
+
+// v0.20 HTTP streaming fast path (default ON; rollback STATOR_NO_V20_HTTP_FAST set, non-empty and not "0"). Read once
+// per connection / request (never per token). Wire bytes are identical in both modes; the fast path only changes
+// socket options (SO_KEEPALIVE, Linux TCP_QUICKACK), wake-ups (the engine callback notifies only a SLEEPING stream
+// consumer), per-token formatting (prebuilt per-request JSON prefixes, no intermediate payload copy) and coalescing
+// (chunks of tokens that are already queued are drained into the same single send()).
+bool http_v20_fast_enabled() noexcept;
+
+// v0.20 burst-admission signals published by HttpServer (process-wide; maintained only on the fast path):
+//   * http_reading_requests(): connections that have received bytes of a NEW request that is not fully parsed yet
+//     (idle keep-alive sockets blocked waiting for their next request are NOT counted);
+//   * http_last_activity_ns(): steady_clock nanoseconds (time_since_epoch) of the latest accept() or first-bytes-of-
+//     request event, so the admission quiet window also covers requests still in flight on the wire.
+uint32_t http_reading_requests() noexcept;
+int64_t  http_last_activity_ns() noexcept;
 
 // Handler invoked for each parsed HTTP request on its connection thread.
 // If the handler streams via `writer`, it sets `*handled_via_writer = true`;

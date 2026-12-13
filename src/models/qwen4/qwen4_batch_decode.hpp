@@ -10,9 +10,10 @@
 //     sequences flip dense <-> sparse, or as the live batch size changes inside a bucket.
 //   * qw4_batch_* launchers: grids are sized for the capture-time `batch_bucket`; blocks with b >= active_count
 //     return block-uniformly before any barrier and never touch slot b's pointers or rows.
-//   * Qwen4BatchDecodeRunner: ctrl staging ring + capture/replay. Env rollbacks are read on EVERY call (never
-//     cached): STATOR_NO_V03_BATCH_DECODE=1 (eager / caller-supplied sequential fallback), and the v0.2
-//     STATOR_NO_V02_GRAPHS=1 (eager steps).
+//   * Qwen4BatchDecodeRunner: ctrl staging ring + capture/replay. Env rollbacks are read on EVERY run_step call
+//     (never cached across steps): STATOR_NO_V03_BATCH_DECODE=1 (eager / caller-supplied sequential fallback), the
+//     v0.2 STATOR_NO_V02_GRAPHS=1 (eager steps), and the v0.20 STATOR_NO_V20_BATCH_DECODE_V2=1 (re-read once per
+//     step into a cached flag the launchers consult, so kernel launches never call getenv).
 
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
 
@@ -238,6 +239,28 @@ Status qw4_batch_qsa_tail_commit(CudaStream& s, const Qw4BatchCtrl* ctrl, const 
 Status qw4_batch_qsa_score(CudaStream& s, const Qw4BatchCtrl* ctrl, const BatchQsaScoreArgs& a);
 Status qw4_batch_qsa_topk(CudaStream& s, const Qw4BatchCtrl* ctrl, const BatchQsaTopkArgs& a);
 Status qw4_batch_attn_decode(CudaStream& s, const Qw4BatchCtrl* ctrl, const BatchAttnDecodeArgs& a);
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.20 batch-decode V2 kernels (qw4_batch_attn_decode_v2, qw4_batch_qsa_score_v2), 0-bit identical to the v0.3 /
+// vec256 kernels. Rollback STATOR_NO_V20_BATCH_DECODE_V2 (set, non-empty, not "0"). The value is CACHED (zero getenv
+// per kernel launch): it is (re)read by qw4_batch_decode_v2_refresh_env(), which Qwen4BatchDecodeRunner::init and
+// every run_step call (once per step, outside capture) invoke, so toggling the variable takes effect at the next
+// step. Tests driving the launchers directly call qw4_batch_decode_v2_refresh_env() after setenv / unsetenv.
+// Defined in qwen4_batch_decode.cpp.
+// ---------------------------------------------------------------------------------------------------------------
+bool qw4_batch_decode_v2_enabled() noexcept;
+void qw4_batch_decode_v2_refresh_env() noexcept;
+
+// Host-side launch counters of the attention / score paths (test observability; defined in qw4_batch_decode.cu).
+struct Qw4BatchV20Counters {
+    uint64_t attn_v2     = 0; // qw4_batch_attn_decode_v2
+    uint64_t attn_vec256 = 0; // qw4_batch_attn_decode_vec256 (16 streams)
+    uint64_t score_v2    = 0; // qw4_batch_qsa_score_v2
+    uint64_t score_v1    = 0; // qw4_batch_qsa_score
+};
+Qw4BatchV20Counters qw4_batch_v20_counters_for_test() noexcept;
+// cudaFuncGetAttributes (max localSizeBytes / numRegs) over {attn_vec256, attn_v2, score_v2} (STACK / LOCAL / REG gate).
+Status qw4_batch_v20_func_attrs_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* n_kernels);
 
 // ---------------------------------------------------------------------------------------------------------------
 // Runner

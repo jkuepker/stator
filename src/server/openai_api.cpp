@@ -933,13 +933,18 @@ struct OpenAiApiHandler::BurstScopeGuard {
         const uint32_t open_conns = self->active_conns_fn_ ? self->active_conns_fn_() : 0u;
         const uint32_t act_now = self->active_generations_.load(std::memory_order_acquire);
         const uint32_t tok_now = self->tokenizing_requests_.load(std::memory_order_acquire);
+        // v0.20 (rollback STATOR_NO_V20_HTTP_FAST=1 => v0.14 timings: 550 us quiet / 2.5 ms deadline, no reader
+        // tracking). http_reading_requests() is maintained only on the fast path (0 otherwise).
+        const bool     v20 = http_v20_fast_enabled();
+        const uint32_t rd_now = v20 ? http_reading_requests() : 0u;
 
         // Zero-latency fast path for solo c=1 requests.
-        if (open_conns <= 1u && act_now <= 1u && tok_now == 0u) {
+        if (open_conns <= 1u && act_now <= 1u && tok_now == 0u && rd_now == 0u) {
             std::unique_lock<std::mutex> lk(self->admit_mu_);
             if (self->coalesced_queue_.empty() &&
                 self->active_generations_.load(std::memory_order_acquire) <= 1u &&
                 self->tokenizing_requests_.load(std::memory_order_acquire) == 0u &&
+                (!v20 || http_reading_requests() == 0u) &&
                 (!self->active_conns_fn_ || self->active_conns_fn_() <= 1u)) {
                 lk.unlock();
                 return self->engine_.submit(std::move(req), std::move(cb));
@@ -953,22 +958,40 @@ struct OpenAiApiHandler::BurstScopeGuard {
         self->coalesced_queue_.push_back(&item);
         self->admit_cv_.notify_all();
 
-        const auto deadline = entry_tp + std::chrono::microseconds(2500);
+        // v0.20 wave timing. localeval's single-threaded asyncio client needs ~0.4-1 ms per request to frame and send a
+        // 16-request wave, and each request is then read / parsed / tokenized on its own connection thread, so the
+        // v0.14 550 us quiet window / 2.5 ms unconditional deadline split one client wave into 2+ engine waves (partial
+        // prefill, then a second prefill interrupting decode, then a half-concurrency tail). Fast path:
+        //   * flush in 0 us as soon as the wave is complete (nobody tokenizing / mid-read and cur_act >= target);
+        //   * otherwise wait for a 3.5 ms quiet window measured from the LATEST arrival signal (BurstScopeGuard entry /
+        //     submit, or http_server accept() / first request bytes), never while a request is mid-read or
+        //     mid-tokenization;
+        //   * soft deadline 1.5 ms per expected wave member (<= 24 ms at c = 16), only honoured once nobody is
+        //     mid-read / mid-tokenization; hard cap 30 ms regardless.
+        // Idle keep-alive sockets (blocked waiting for their next request) are not "reading", so one request over 16
+        // idle keep-alive sockets waits only the 3.5 ms quiet window, never the deadline.
+        const int64_t quiet_need_us = v20 ? 3500 : 550;
+        const auto    hard_cap      = entry_tp + std::chrono::microseconds(v20 ? 30000 : 2500);
         while (!item.submitted) {
             const uint32_t cur_open = self->active_conns_fn_ ? self->active_conns_fn_() : 0u;
             const uint32_t target_wave = std::min<uint32_t>(std::max<uint32_t>(cur_open, 2u), 16u);
             const uint32_t cur_tok = self->tokenizing_requests_.load(std::memory_order_acquire);
             const uint32_t cur_act = self->active_generations_.load(std::memory_order_acquire);
+            const uint32_t cur_rd = v20 ? http_reading_requests() : 0u;
             const auto now = Clock::now();
             const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        now.time_since_epoch())
                                        .count();
-            const int64_t last_ns = self->last_arrival_ns_.load(std::memory_order_acquire);
+            int64_t last_ns = self->last_arrival_ns_.load(std::memory_order_acquire);
+            if (v20) last_ns = std::max<int64_t>(last_ns, http_last_activity_ns());
             const int64_t quiet_us = (now_ns > last_ns) ? ((now_ns - last_ns) / 1000) : 0;
+            const bool    busy = (cur_tok != 0u) || (cur_rd != 0u);
 
-            const bool wave_ready = (cur_tok == 0u) && (cur_act >= target_wave);
-            const bool quiet_ready = (cur_tok == 0u) && (quiet_us >= 550);
-            const bool timed_out = (now >= deadline);
+            const bool wave_ready = !busy && (cur_act >= target_wave);
+            const bool quiet_ready = !busy && (quiet_us >= quiet_need_us);
+            const auto soft_deadline =
+                entry_tp + std::chrono::microseconds(v20 ? std::min<int64_t>(1500 * int64_t(target_wave), 24000) : 2500);
+            const bool timed_out = v20 ? ((now >= soft_deadline && !busy) || now >= hard_cap) : (now >= hard_cap);
 
             if (wave_ready || quiet_ready || timed_out) {
                 std::vector<CoalescedSubmitItem*> batch;
@@ -1115,6 +1138,8 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
         std::vector<int32_t>    pending_tokens;
         bool                    engine_finished = false;
         bool                    done = false;
+        bool                    notify_always = true;     // v0.20 fast path: false => wake only a sleeping consumer
+        bool                    consumer_waiting = false; // HTTP thread blocked in cv.wait (guarded by mu)
         bool                    role_emitted = false;
         bool                    first_token_seen = false;
         bool                    had_tool_calls = false;
@@ -1148,6 +1173,8 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
     };
 
     auto state = std::make_shared<SharedState>(make_parser(starts_in_reasoning), std::move(stop_strings));
+    const bool v20_fast = http_v20_fast_enabled(); // once per request
+    state->notify_always = !v20_fast;
 
     // v0.15.0: Pre-format constant SSE chunk prefix once per request & reuse scratch payload/text buffers
     // to eliminate ~256+ per-chunk JSON escapes & heap allocations along the streaming hot path.
@@ -1169,10 +1196,31 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
     std::string sse_payload;
     if (stream) sse_payload.reserve(512u);
 
-    auto append_sse_text_delta = [&state, &build_chunk_prefix, &sse_payload](DeltaChannel ch,
-                                                                             std::string_view text,
-                                                                             std::string* out_wire) {
+    // v0.20: full per-channel delta prefixes (taken once the role was emitted) + constant suffix, and a reusable
+    // escape scratch, so a text delta is ONE escape + appends straight into the wire buffer (identical bytes).
+    std::string v20_content_prefix;
+    std::string v20_reasoning_prefix;
+    std::string v20_esc;
+    if (stream && v20_fast) {
+        v20_content_prefix = prebuilt_chunk_prefix;
+        v20_content_prefix.append(",\"choices\":[{\"index\":0,\"delta\":{\"content\":");
+        v20_reasoning_prefix = prebuilt_chunk_prefix;
+        v20_reasoning_prefix.append(",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":");
+        v20_esc.reserve(256u);
+    }
+    static constexpr std::string_view kV20DeltaSuffix = "},\"finish_reason\":null}]}";
+
+    auto append_sse_text_delta = [&state, &build_chunk_prefix, &sse_payload, v20_fast, &v20_content_prefix,
+                                  &v20_reasoning_prefix, &v20_esc](DeltaChannel ch, std::string_view text,
+                                                                   std::string* out_wire) {
         if (text.empty()) return;
+        if (v20_fast && state->role_emitted) {
+            v20_esc.clear();
+            detail::append_json_string(text, &v20_esc);
+            SseWriter::append_sse_chunk3(ch == DeltaChannel::Reasoning ? v20_reasoning_prefix : v20_content_prefix,
+                                         v20_esc, kV20DeltaSuffix, out_wire);
+            return;
+        }
         sse_payload.clear();
         build_chunk_prefix(&sse_payload);
         sse_payload.append(",\"choices\":[{\"index\":0,\"delta\":{");
@@ -1219,6 +1267,7 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
     // Ultra-lightweight (<300 ns) Engine callback: queues raw token IDs and wakes the dedicated
     // HTTP connection thread so JSON serialization and socket send() syscalls NEVER block the GPU!
     TokenCallback cb = [state](const TokenStreamEvent& ev) {
+        bool wake = true;
         {
             std::lock_guard<std::mutex> lock(state->mu);
             if (state->engine_finished) return;
@@ -1238,8 +1287,11 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
                 state->error_message = ev.error_message;
                 state->engine_finished = true;
             }
+            // v0.20: a consumer that is not blocked re-checks the queue under `mu` before it sleeps, so the engine
+            // worker skips the wake-up (no futex / no scheduler kick on the GPU-feeding thread at c = 16).
+            wake = state->notify_always || state->consumer_waiting;
         }
-        state->cv.notify_one();
+        if (wake) state->cv.notify_one();
     };
 
     Status submit_st = burst_guard.submit_coalesced(gen_req, cb);
@@ -1253,6 +1305,16 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
         writer->begin_sse();
         *handled_via_writer = true;
     }
+
+    // v0.20: chunks produced while more tokens were already queued are coalesced into the same send() (bounded, so a
+    // fast producer can never starve the socket); when the queue is empty the batch is flushed immediately.
+    constexpr uint32_t kV20MaxCoalesceRounds = 8u;
+    constexpr size_t   kV20MaxCoalesceBytes  = 32u * 1024u;
+    uint32_t           coalesce_rounds       = 0u;
+    auto more_queued = [&state]() {
+        std::lock_guard<std::mutex> lock(state->mu);
+        return !state->pending_tokens.empty() || state->engine_finished;
+    };
 
     // Dedicated HTTP thread loop: drains token batches, runs ReasoningStreamParser + StopSequenceFilter,
     // and flushes coalesced SSE chunks in a single send() syscall per wakeup overlapped with GPU execution.
@@ -1269,14 +1331,22 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
         bool is_finished = false;
         {
             std::unique_lock<std::mutex> lock(state->mu);
-            state->cv.wait(lock, [&]() {
-                return !state->pending_tokens.empty() || state->engine_finished;
-            });
+            if (v20_fast) {
+                while (state->pending_tokens.empty() && !state->engine_finished) {
+                    state->consumer_waiting = true;
+                    state->cv.wait(lock);
+                    state->consumer_waiting = false;
+                }
+            } else {
+                state->cv.wait(lock, [&]() {
+                    return !state->pending_tokens.empty() || state->engine_finished;
+                });
+            }
             batch_tokens.swap(state->pending_tokens);
             is_finished = state->engine_finished && state->pending_tokens.empty();
         }
 
-        wire_batch.clear();
+        if (coalesce_rounds == 0u) wire_batch.clear(); // else: keep the not-yet-sent chunks of the previous round(s)
         deltas.clear();
         for (int32_t tid : batch_tokens) {
             state->tokens_seen++;
@@ -1402,7 +1472,15 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
             state->done = true;
             break;
         } else if (stream && !wire_batch.empty()) {
+            if (v20_fast && coalesce_rounds < kV20MaxCoalesceRounds && wire_batch.size() < kV20MaxCoalesceBytes &&
+                more_queued()) {
+                ++coalesce_rounds; // already-queued tokens join this send()
+                continue;
+            }
             writer->write_raw_chunks(wire_batch, /*marks_finished=*/false);
+            coalesce_rounds = 0u;
+        } else {
+            coalesce_rounds = 0u;
         }
     }
 
@@ -1724,6 +1802,8 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
         std::vector<int32_t>    pending_tokens;
         bool                    engine_finished = false;
         bool                    done = false;
+        bool                    notify_always = true;     // v0.20 fast path: false => wake only a sleeping consumer
+        bool                    consumer_waiting = false; // HTTP thread blocked in cv.wait (guarded by mu)
         bool                    first_token_seen = false;
         uint32_t                tokens_seen = 0;
         FinishReason            finish_reason = FinishReason::None;
@@ -1746,8 +1826,11 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
 
     auto state = std::make_shared<CmplState>(std::move(stop_strings));
     auto cancel_flag = gen_req.cancel_flag;
+    const bool v20_fast = http_v20_fast_enabled(); // once per request
+    state->notify_always = !v20_fast;
 
     TokenCallback cb = [state](const TokenStreamEvent& ev) {
+        bool wake = true;
         {
             std::lock_guard<std::mutex> lock(state->mu);
             if (state->engine_finished) return;
@@ -1767,8 +1850,9 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
                 state->error_message = ev.error_message;
                 state->engine_finished = true;
             }
+            wake = state->notify_always || state->consumer_waiting; // v0.20: wake only a sleeping consumer
         }
-        state->cv.notify_one();
+        if (wake) state->cv.notify_one();
     };
 
     Status submit_st = burst_guard.submit_coalesced(gen_req, cb);
@@ -1787,18 +1871,52 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
     std::string wire_batch;
     if (stream) wire_batch.reserve(1024);
 
+    // v0.20: prebuilt text-chunk prefix / constant suffix + reusable escape scratch (identical bytes), and bounded
+    // coalescing of chunks whose tokens were already queued into one send() (decode granularity is unchanged: every
+    // drained batch is still decoded on its own).
+    std::string v20_text_prefix;
+    std::string v20_esc;
+    if (stream && v20_fast) {
+        v20_text_prefix.append("{\"id\":");
+        detail::append_json_string(cmpl_id, &v20_text_prefix);
+        v20_text_prefix.append(",\"object\":\"text_completion\",\"created\":");
+        v20_text_prefix.append(std::to_string(created_ts));
+        v20_text_prefix.append(",\"model\":");
+        detail::append_json_string(info.model_id, &v20_text_prefix);
+        v20_text_prefix.append(",\"system_fingerprint\":");
+        detail::append_json_string(info.system_fingerprint, &v20_text_prefix);
+        v20_text_prefix.append(",\"choices\":[{\"index\":0,\"text\":");
+        v20_esc.reserve(256u);
+    }
+    static constexpr std::string_view kV20TextSuffix = ",\"logprobs\":null,\"finish_reason\":null}]}";
+    constexpr uint32_t kV20MaxCoalesceRounds = 8u;
+    constexpr size_t   kV20MaxCoalesceBytes  = 32u * 1024u;
+    uint32_t           coalesce_rounds       = 0u;
+    auto more_queued = [&state]() {
+        std::lock_guard<std::mutex> lock(state->mu);
+        return !state->pending_tokens.empty() || state->engine_finished;
+    };
+
     while (true) {
         bool is_finished = false;
         {
             std::unique_lock<std::mutex> lock(state->mu);
-            state->cv.wait(lock, [&]() {
-                return !state->pending_tokens.empty() || state->engine_finished;
-            });
+            if (v20_fast) {
+                while (state->pending_tokens.empty() && !state->engine_finished) {
+                    state->consumer_waiting = true;
+                    state->cv.wait(lock);
+                    state->consumer_waiting = false;
+                }
+            } else {
+                state->cv.wait(lock, [&]() {
+                    return !state->pending_tokens.empty() || state->engine_finished;
+                });
+            }
             batch_tokens.swap(state->pending_tokens);
             is_finished = state->engine_finished && state->pending_tokens.empty();
         }
 
-        wire_batch.clear();
+        if (coalesce_rounds == 0u) wire_batch.clear(); // else: keep the not-yet-sent chunks of the previous round(s)
         std::string piece;
         if (!batch_tokens.empty()) {
             state->tokens_seen += static_cast<uint32_t>(batch_tokens.size());
@@ -1808,12 +1926,16 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
         }
 
         if (!piece.empty()) {
-            std::string emit = state->stop_filter.active() ? state->stop_filter.push(piece) : piece;
+            std::string emit = state->stop_filter.active() ? state->stop_filter.push(piece) : std::move(piece);
             if (state->stop_filter.hit && cancel_flag) {
                 cancel_flag->store(true, std::memory_order_release);
             }
             if (!emit.empty()) {
-                if (stream) {
+                if (stream && v20_fast) {
+                    v20_esc.clear();
+                    detail::append_json_string(emit, &v20_esc);
+                    SseWriter::append_sse_chunk3(v20_text_prefix, v20_esc, kV20TextSuffix, &wire_batch);
+                } else if (stream) {
                     std::string chunk;
                     chunk.append("{\"id\":");
                     detail::append_json_string(cmpl_id, &chunk);
@@ -1895,7 +2017,15 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
             state->done = true;
             break;
         } else if (stream && !wire_batch.empty()) {
+            if (v20_fast && coalesce_rounds < kV20MaxCoalesceRounds && wire_batch.size() < kV20MaxCoalesceBytes &&
+                more_queued()) {
+                ++coalesce_rounds; // already-queued tokens join this send()
+                continue;
+            }
             writer->write_raw_chunks(wire_batch, /*marks_finished=*/false);
+            coalesce_rounds = 0u;
+        } else {
+            coalesce_rounds = 0u;
         }
     }
 

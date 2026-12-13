@@ -15,11 +15,22 @@
 //
 // CUDA_SEPARABLE_COMPILATION is OFF: no cross-TU device calls; device helpers copied from the eager TUs carry the
 // `qw4b_` prefix. Host launchers are shared through qwen4_batch_decode.hpp.
+//
+// Parity reference: the batched kernels must match the c = 1 decode path the engine actually runs. For attention that
+// is the GRAPH decode kernel family qw4_attn_decode_ctrl{,_vec256,_v2} (qw4_decode_graph.cu): 16 position streams for
+// head_dim 256 (see qw4_batch_attn_decode_vec256 for the v0.20 parity fix), 8 warps otherwise.
+//
+// v0.20 (rollback STATOR_NO_V20_BATCH_DECODE_V2=1, cached by qw4_batch_decode_v2_enabled(), refreshed once per
+// Qwen4BatchDecodeRunner::run_step / init -- never a getenv per launch): qw4_batch_attn_decode_v2 (GQA-pair cp.async
+// ring) and qw4_batch_qsa_score_v2 (SMEM-tiled uint4). Both are 0-bit identical to their v0.3 / vec256 twins, so a
+// graph captured under either setting replays exactly the bits of the other (no GraphKey bit needed).
 
 #include "qw4_common.cuh"
 
 #include "models/qwen4/qwen4_batch_decode.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -1081,14 +1092,26 @@ __global__ void qw4_batch_attn_decode(const uint16_t* q, const uint16_t* gate, c
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// qw4_batch_attn_decode_vec256. Grid (H, batch_bucket) x 256.
+// qw4_batch_attn_decode_vec256. Grid (H, batch_bucket) x 512 (16 warps / position streams).
 // Used when head_dim == 256 and q / k_pool / v_pool are 16B aligned: each lane owns 8 contiguous dims [lane*8..+7]
 // and loads q, k_pool, v_pool via uint4 (512 B coalesced per warp).
+//
+// v0.20 parity fix (spec-off c=4 / alternating c=1 <-> c=2/c=4 divergence): this kernel MUST be the token-for-token
+// twin of the c = 1 graph decode kernel qw4_attn_decode_ctrl_vec256 (qw4_decode_graph.cu; its v0.18 v2 variant is
+// bitwise identical to it), which walks the visible set with 16 interleaved streams (i = sg + 16 k) and combines
+// 16 partials. Up to v0.19 this batch kernel ran 8 streams (i = sg + 8 k) with an 8-way combine, so whenever a
+// sequence saw > 8 visible positions its online-softmax partition, and therefore its rounding, differed from the
+// c = 1 path: greedy tokens drifted between c = 1 and c >= 2 once both paths fed the same sequence (spec off c = 4,
+// alternating c = 1 MTP <-> c = 2 / c = 4). The generic (head_dim != 256) 8-warp qw4_batch_attn_decode already
+// matched qw4_attn_decode_ctrl and is unchanged.
 // ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kQw4bAttnStreams = 16u; // == qw4_attn_decode_ctrl_vec256 / _v2 warps
+
+__launch_bounds__(512)
 __global__ void qw4_batch_attn_decode_vec256(const uint16_t* q, const uint16_t* gate, const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* sel, const uint32_t* sel_count, uint16_t* out, const Qw4BatchCtrl* ctrl, Qw4AttnParams p) {
-    __shared__ float tg_m[8];
-    __shared__ float tg_l[8];
-    __shared__ float tg_o[8][QW4_ATTN_MAX_HEAD_DIM];
+    __shared__ float tg_m[kQw4bAttnStreams];
+    __shared__ float tg_l[kQw4bAttnStreams];
+    __shared__ float tg_o[kQw4bAttnStreams][QW4_ATTN_MAX_HEAD_DIM];
 
     const uint32_t b = blockIdx.y;
     if (b >= ctrl->active_count) {
@@ -1116,7 +1139,7 @@ __global__ void qw4_batch_attn_decode_vec256(const uint16_t* q, const uint16_t* 
 
     float m = -qw4_inf();
     float l = 0.0f;
-    for (uint32_t i = sg; i < vis.nvis; i += 8u) { // warp-uniform
+    for (uint32_t i = sg; i < vis.nvis; i += kQw4bAttnStreams) { // warp-uniform
         const uint32_t pos = qw4b_visible_pos(vis, i);
         const uint64_t a   = qw4b_kv_addr(page_table, pos, p.page_tokens, p.hk, kvh, 256u);
         const uint4    kv  = __ldg(reinterpret_cast<const uint4*>(k_pool + a + lane * 8u));
@@ -1151,24 +1174,320 @@ __global__ void qw4_batch_attn_decode_vec256(const uint16_t* q, const uint16_t* 
     }
     __syncthreads();
 
-    const uint32_t d = tid;
-    float M = tg_m[0];
+    if (tid < 256u) {
+        const uint32_t d = tid;
+        float M = tg_m[0];
 #pragma unroll
-    for (uint32_t s = 1u; s < 8u; ++s) {
-        M = fmaxf(M, tg_m[s]);
+        for (uint32_t s = 1u; s < kQw4bAttnStreams; ++s) {
+            M = fmaxf(M, tg_m[s]);
+        }
+        float L = 0.0f;
+        float O = 0.0f;
+#pragma unroll
+        for (uint32_t s = 0u; s < kQw4bAttnStreams; ++s) {
+            const float f = (tg_m[s] == -qw4_inf()) ? 0.0f : exp2f(__fsub_rn(tg_m[s], M));
+            L = fmaf(tg_l[s], f, L);
+            O = fmaf(tg_o[s][d], f, O);
+        }
+        const float ov = qw4_rA(O / L);
+        const float gv =
+            qw4_rA(qw4_sigmoid(qw4_bf2f(gate[uint64_t(b) * p.g_row_stride + uint64_t(h) * p.g_head_stride + d])));
+        out[uint64_t(b) * p.o_row_stride + uint64_t(h) * p.o_head_stride + d] = qw4_f2bf(__fmul_rn(ov, gv));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// qw4_batch_attn_decode_v2 (v0.20, rollback STATOR_NO_V20_BATCH_DECODE_V2=1 => qw4_batch_attn_decode_vec256 above).
+// Batched twin of qw4_attn_decode_ctrl_v2 (qw4_decode_graph.cu, v0.18): CTA = (pair of query heads h0 = 2 *
+// blockIdx.x, h0 + 1 sharing one KV head, sequence b). Grid (H / 2, batch_bucket) x 512. Same 16 streams / lane ->
+// dims ownership / fmaf chain / qw4_warp_sum tree / exp2f updates as qw4_batch_attn_decode_vec256 warp sg, ascending
+// positions per stream, the two heads as independent register chains; one sel -> page-table walk and one K | V row
+// fetch per position serves both heads (half the L2 KV traffic and index work of vec256 at c = 4 .. 16), and a
+// per-warp 2-stage cp.async.cg ring keeps position k + 1 in flight while k computes (address chain of k + 2 resolved
+// one step earlier). The ring is reused (union) for the [2][16][256] o partials and the fixed-order 16-stream
+// combine runs with one thread per (head, dim) with identical expressions => 0-bit identical to vec256 (and so to
+// the c = 1 graph path) for every (b, h). Requires head_dim == 256, (H / Hk) % 2 == 0, 16 B aligned q / k_pool /
+// v_pool (launcher gate). Early exit only on b >= active_count (block-uniform, before any barrier).
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kQw4bV2Heads   = 2u;                         // query heads per CTA (share one KV head)
+inline constexpr uint32_t kQw4bV2Threads = 32u * kQw4bAttnStreams;     // 512
+inline constexpr uint32_t kQw4bV2Hd      = 256u;
+static_assert(kQw4bV2Heads * kQw4bV2Hd == kQw4bV2Threads, "combine: one thread per (head, dim)");
+
+// Ring [stage][warp][K | V][256 BF16] (32 KB) during the loop; o partials [head][stream][dim] (32 KB) afterwards.
+union alignas(16) Qw4bV2Smem {
+    uint16_t ring[2][kQw4bAttnStreams][2u * kQw4bV2Hd];
+    float    o[kQw4bV2Heads][kQw4bAttnStreams][kQw4bV2Hd];
+};
+static_assert(sizeof(Qw4bV2Smem) == 32768u, "qw4_batch_attn_decode_v2: 32 KB static SMEM ring / combine union");
+
+__device__ __forceinline__ void qw4b_cp_async16(void* smem_ptr, const void* gmem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    const uint64_t gaddr = static_cast<uint64_t>(__cvta_generic_to_global(gmem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(saddr), "l"(gaddr) : "memory");
+#else
+    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+#endif
+}
+
+__device__ __forceinline__ void qw4b_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void qw4b_cp_async_wait1() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void qw4b_cp_async_wait0() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+}
+
+// Element offset (incl. the lane's 16 B chunk) of visible index i's K / V row of KV head kvh.
+__device__ __forceinline__ uint64_t qw4b_v2_addr(const Qw4bVisible& vis, uint32_t i, const int32_t* page_table,
+                                                 uint32_t page_tokens, uint32_t hk, uint32_t kvh, uint32_t lane) {
+    return qw4b_kv_addr(page_table, qw4b_visible_pos(vis, i), page_tokens, hk, kvh, kQw4bV2Hd) + lane * 8u;
+}
+
+// Async copy of the lane's 16 B K and V chunks into its ring slot (slot: K at +0, V at +256 BF16).
+__device__ __forceinline__ void qw4b_v2_issue(uint16_t* slot, const uint16_t* k_pool, const uint16_t* v_pool,
+                                              uint64_t a) {
+    qw4b_cp_async16(slot, k_pool + a);
+    qw4b_cp_async16(slot + kQw4bV2Hd, v_pool + a);
+}
+
+__launch_bounds__(kQw4bV2Threads)
+__global__ void qw4_batch_attn_decode_v2(const uint16_t* q, const uint16_t* gate, const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* sel, const uint32_t* sel_count, uint16_t* out, const Qw4BatchCtrl* ctrl, Qw4AttnParams p) {
+    __shared__ Qw4bV2Smem sm;                                  // 32 KB: ring, then o partials
+    __shared__ float      tg_m[kQw4bV2Heads][kQw4bAttnStreams];
+    __shared__ float      tg_l[kQw4bV2Heads][kQw4bAttnStreams];
+
+    const uint32_t b = blockIdx.y;
+    if (b >= ctrl->active_count) {
+        return; // block-uniform, before any barrier
+    }
+    const int32_t* page_table = ctrl->page_table[b];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t sg   = tid >> 5; // == vec256 warp / stream index
+    const uint32_t lane = tid & 31u;
+    const uint32_t h0   = blockIdx.x * kQw4bV2Heads;
+    const uint32_t t    = ctrl->pos[b];
+    const uint32_t kvh  = h0 / qw4_maxu(p.heads / p.hk, 1u); // == kvh of h0 + 1 ((H / Hk) % 2 == 0)
+
+    float qf[kQw4bV2Heads][8];
+    float o[kQw4bV2Heads][8];
+    float m[kQw4bV2Heads];
+    float l[kQw4bV2Heads];
+#pragma unroll
+    for (uint32_t hh = 0u; hh < kQw4bV2Heads; ++hh) {
+        const uint16_t* qr = q + uint64_t(b) * p.q_row_stride + uint64_t(h0 + hh) * p.q_head_stride;
+        qw4_unpack8(__ldg(reinterpret_cast<const uint4*>(qr + lane * 8u)), qf[hh]);
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            o[hh][e] = 0.0f;
+        }
+        m[hh] = -qw4_inf();
+        l[hh] = 0.0f;
+    }
+    const float       sl2 = __fmul_rn(p.scale, kQw4bLog2e);
+    const Qw4bVisible vis = qw4b_visible(ctrl->sparse[b], p.sel_stride, sel, sel_count, b, t);
+
+    // Stream sg visits i = sg + 16 k, k = 0 .. cnt - 1 (warp-uniform), exactly the vec256 warp sg sequence.
+    const uint32_t cnt   = (vis.nvis > sg) ? ((vis.nvis - 1u - sg) / kQw4bAttnStreams + 1u) : 0u;
+    uint16_t*      slot0 = &sm.ring[0][sg][lane * 8u];
+    uint16_t*      slot1 = &sm.ring[1][sg][lane * 8u];
+
+    if (cnt > 0u) {
+        qw4b_v2_issue(slot0, k_pool, v_pool, qw4b_v2_addr(vis, sg, page_table, p.page_tokens, p.hk, kvh, lane));
+    }
+    qw4b_cp_async_commit();
+    uint64_t a_next =
+        (cnt > 1u) ? qw4b_v2_addr(vis, sg + kQw4bAttnStreams, page_table, p.page_tokens, p.hk, kvh, lane) : 0u;
+
+    for (uint32_t k = 0u; k < cnt; ++k) { // warp-uniform
+        if (k + 1u < cnt) {
+            qw4b_v2_issue(((k + 1u) & 1u) != 0u ? slot1 : slot0, k_pool, v_pool, a_next);
+        }
+        qw4b_cp_async_commit(); // possibly empty group: keeps wait_group 1 == "position k landed"
+        if (k + 2u < cnt) {     // resolve the sel -> page-table chain one step ahead of its copy
+            a_next = qw4b_v2_addr(vis, sg + (k + 2u) * kQw4bAttnStreams, page_table, p.page_tokens, p.hk, kvh, lane);
+        }
+        qw4b_cp_async_wait1(); // this lane's own chunks of position k are in SMEM (no cross-lane reads)
+
+        const uint16_t* sb = ((k & 1u) != 0u) ? slot1 : slot0;
+        float           kf[8];
+        float           vf[8];
+        qw4_unpack8(*reinterpret_cast<const uint4*>(sb), kf);
+        qw4_unpack8(*reinterpret_cast<const uint4*>(sb + kQw4bV2Hd), vf);
+#pragma unroll
+        for (uint32_t hh = 0u; hh < kQw4bV2Heads; ++hh) {
+            float acc = 0.0f;
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                acc = fmaf(qf[hh][e], kf[e], acc);
+            }
+            const float s2   = __fmul_rn(qw4_warp_sum(acc), sl2);
+            const float mn   = fmaxf(m[hh], s2);
+            const float corr = exp2f(__fsub_rn(m[hh], mn));
+            const float pe   = exp2f(__fsub_rn(s2, mn));
+            l[hh] = fmaf(l[hh], corr, pe);
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                o[hh][e] = fmaf(pe, vf[e], __fmul_rn(o[hh][e], corr));
+            }
+            m[hh] = mn;
+        }
+        // The slot read above is only overwritten by this same lane's copy issued in iteration k + 1; the warp-level
+        // barrier (memory-ordering) makes that write-after-read formally ordered at negligible cost.
+        __syncwarp();
+    }
+    qw4b_cp_async_wait0();
+    __syncthreads(); // every warp is done with the ring before it is reused for the o partials
+
+#pragma unroll
+    for (uint32_t hh = 0u; hh < kQw4bV2Heads; ++hh) {
+        if (lane == 0u) {
+            tg_m[hh][sg] = m[hh];
+            tg_l[hh][sg] = l[hh];
+        }
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            sm.o[hh][sg][lane * 8u + e] = o[hh][e];
+        }
+    }
+    __syncthreads();
+
+    // Combine: thread (hh, d) == vec256 thread d of head h0 + hh, same s = 0..15 order and expressions.
+    const uint32_t hh = tid / kQw4bV2Hd;
+    const uint32_t d  = tid % kQw4bV2Hd;
+    const uint32_t h  = h0 + hh;
+    float          M  = tg_m[hh][0];
+#pragma unroll
+    for (uint32_t s = 1u; s < kQw4bAttnStreams; ++s) {
+        M = fmaxf(M, tg_m[hh][s]);
     }
     float L = 0.0f;
     float O = 0.0f;
 #pragma unroll
-    for (uint32_t s = 0u; s < 8u; ++s) {
-        const float f = (tg_m[s] == -qw4_inf()) ? 0.0f : exp2f(__fsub_rn(tg_m[s], M));
-        L = fmaf(tg_l[s], f, L);
-        O = fmaf(tg_o[s][d], f, O);
+    for (uint32_t s = 0u; s < kQw4bAttnStreams; ++s) {
+        const float f = (tg_m[hh][s] == -qw4_inf()) ? 0.0f : exp2f(__fsub_rn(tg_m[hh][s], M));
+        L = fmaf(tg_l[hh][s], f, L);
+        O = fmaf(sm.o[hh][s][d], f, O);
     }
     const float ov = qw4_rA(O / L);
     const float gv =
         qw4_rA(qw4_sigmoid(qw4_bf2f(gate[uint64_t(b) * p.g_row_stride + uint64_t(h) * p.g_head_stride + d])));
     out[uint64_t(b) * p.o_row_stride + uint64_t(h) * p.o_head_stride + d] = qw4_f2bf(__fmul_rn(ov, gv));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// qw4_batch_qsa_score_v2 (v0.20, rollback STATOR_NO_V20_BATCH_DECODE_V2=1 => qw4_batch_qsa_score above).
+// Grid (min(ceil(score_stride / 128), 128), batch_bucket) x 128; grid-stride over 128-group tiles of sequence b.
+// The q row of b (n_heads <= 4 heads x 128) is staged ONCE per CTA as FP32 in SMEM, and each 128-group x 256 B key
+// tile is loaded with coalesced uint4 loads into padded SMEM (272 B rows: conflict-free 16 B reads), instead of 128
+// strided scalar BF16 loads per (thread, head) in qw4_batch_qsa_score. Exactness: per (b, g) each head's dot is the
+// SAME sequential fmaf chain over d = 0..127 (heads as independent chains), ReLU-sums are __fadd_rn'ed in ascending h
+// and divided by sqrt(128) exactly as in qw4_batch_qsa_score => 0-bit identical scores and the identical write set
+// (g < cg(pos[b]) and g < score_stride only). Dense sequences and b >= active_count exit block-uniformly before any
+// barrier; a pool pointer that is not 16 B aligned falls back (block-uniform) to the scalar loads.
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kQw4bScoreTile     = 128u;              // groups per tile == blockDim.x
+inline constexpr uint32_t kQw4bScoreMaxHeads = 4u;
+inline constexpr uint32_t kQw4bScoreKPad     = QW4_QSA_DIM + 8u;  // 136 BF16 = 272 B SMEM row
+inline constexpr uint32_t kQw4bScoreMaxGrid  = 128u;              // grid-stride cap per sequence
+
+__launch_bounds__(kQw4bScoreTile)
+__global__ void qw4_batch_qsa_score_v2(const uint16_t* q, float* scores, const Qw4BatchCtrl* ctrl, Qw4QsaScoreParams p, uint32_t layer) {
+    __shared__ __align__(16) float    sq[kQw4bScoreMaxHeads][QW4_QSA_DIM];       // 2 KB
+    __shared__ __align__(16) uint16_t sk[kQw4bScoreTile][kQw4bScoreKPad];        // 34 KB
+
+    const uint32_t b = blockIdx.y;
+    if (b >= ctrl->active_count || ctrl->sparse[b] == 0u) {
+        return; // block-uniform, before any barrier
+    }
+    const uint32_t n_groups = (ctrl->pos[b] + 1u) / QW4_QSA_RATIO;
+    const uint32_t g_lim    = qw4_minu(n_groups, p.score_stride);
+    if (blockIdx.x * kQw4bScoreTile >= g_lim) {
+        return; // block-uniform: no tile of this CTA is live
+    }
+    const uint32_t  tid  = threadIdx.x;
+    const uint32_t  nh   = p.n_heads; // 1 .. 4 (launcher gate)
+    const uint16_t* pool = ctrl->qsa_keys[b][layer];
+    const bool      al16 = (reinterpret_cast<uintptr_t>(pool) & 15u) == 0u; // block-uniform
+
+    for (uint32_t idx = tid; idx < nh * QW4_QSA_DIM; idx += kQw4bScoreTile) {
+        const uint32_t hh = idx / QW4_QSA_DIM;
+        const uint32_t d  = idx - hh * QW4_QSA_DIM;
+        sq[hh][d] = qw4_bf2f(q[uint64_t(b) * p.q_row_stride + uint64_t(hh) * p.q_head_stride + d]);
+    }
+
+    for (uint32_t g0 = blockIdx.x * kQw4bScoreTile; g0 < g_lim; g0 += gridDim.x * kQw4bScoreTile) { // block-uniform
+        __syncthreads(); // q staged (first tile) / previous tile fully consumed
+        if (al16) {
+            const uint4* pool4 = reinterpret_cast<const uint4*>(pool);
+            for (uint32_t idx = tid; idx < kQw4bScoreTile * (QW4_QSA_DIM / 8u); idx += kQw4bScoreTile) {
+                const uint32_t gi = idx / (QW4_QSA_DIM / 8u);
+                const uint32_t c  = idx % (QW4_QSA_DIM / 8u);
+                const uint32_t g  = g0 + gi;
+                if (g < g_lim) {
+                    *reinterpret_cast<uint4*>(&sk[gi][c * 8u]) = __ldg(pool4 + uint64_t(g) * (QW4_QSA_DIM / 8u) + c);
+                }
+            }
+        } else {
+            for (uint32_t idx = tid; idx < kQw4bScoreTile * QW4_QSA_DIM; idx += kQw4bScoreTile) {
+                const uint32_t gi = idx / QW4_QSA_DIM;
+                const uint32_t d  = idx % QW4_QSA_DIM;
+                const uint32_t g  = g0 + gi;
+                if (g < g_lim) {
+                    sk[gi][d] = pool[uint64_t(g) * QW4_QSA_DIM + d];
+                }
+            }
+        }
+        __syncthreads();
+        const uint32_t g = g0 + tid;
+        if (g < g_lim) {
+            float dot[kQw4bScoreMaxHeads];
+#pragma unroll
+            for (uint32_t hh = 0u; hh < kQw4bScoreMaxHeads; ++hh) {
+                dot[hh] = 0.0f;
+            }
+#pragma unroll 2
+            for (uint32_t c = 0u; c < QW4_QSA_DIM / 8u; ++c) {
+                float kf[8];
+                qw4_unpack8(*reinterpret_cast<const uint4*>(&sk[tid][c * 8u]), kf);
+#pragma unroll
+                for (uint32_t hh = 0u; hh < kQw4bScoreMaxHeads; ++hh) {
+                    if (hh < nh) {
+                        const float4 qa = *reinterpret_cast<const float4*>(&sq[hh][c * 8u]);
+                        const float4 qb = *reinterpret_cast<const float4*>(&sq[hh][c * 8u + 4u]);
+                        dot[hh] = fmaf(qa.x, kf[0], dot[hh]);
+                        dot[hh] = fmaf(qa.y, kf[1], dot[hh]);
+                        dot[hh] = fmaf(qa.z, kf[2], dot[hh]);
+                        dot[hh] = fmaf(qa.w, kf[3], dot[hh]);
+                        dot[hh] = fmaf(qb.x, kf[4], dot[hh]);
+                        dot[hh] = fmaf(qb.y, kf[5], dot[hh]);
+                        dot[hh] = fmaf(qb.z, kf[6], dot[hh]);
+                        dot[hh] = fmaf(qb.w, kf[7], dot[hh]);
+                    }
+                }
+            }
+            float tot = 0.0f;
+#pragma unroll
+            for (uint32_t hh = 0u; hh < kQw4bScoreMaxHeads; ++hh) {
+                if (hh < nh) {
+                    tot = __fadd_rn(tot, fmaxf(dot[hh], 0.0f));
+                }
+            }
+            scores[uint64_t(b) * p.score_stride + g] = tot / kQw4bSqrtQsaDim;
+        }
+    }
 }
 
 } // namespace stator::qwen4::detail
@@ -1238,7 +1557,61 @@ void probe_local_bytes(F* fn, uint32_t* mx, uint32_t* cnt, Status* first_err) {
     ++(*cnt);
 }
 
+// v0.20 LOCAL / REG probe (max over kernels; first error kept).
+template <typename F>
+void probe_attrs(F* fn, uint32_t* mx_local, uint32_t* mx_regs, uint32_t* cnt, Status* first_err) {
+    cudaFuncAttributes fa{};
+    const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
+    if (e != cudaSuccess) {
+        if (first_err->ok()) {
+            *first_err = cuda_fail(e, "cudaFuncGetAttributes");
+        }
+        (void)cudaGetLastError();
+        return;
+    }
+    const uint32_t lb   = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+    const uint32_t regs = fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u;
+    if (lb > *mx_local) {
+        *mx_local = lb;
+    }
+    if (regs > *mx_regs) {
+        *mx_regs = regs;
+    }
+    ++(*cnt);
+}
+
+// v0.20 host-side launch counters (test observability only: prove which path ran and that the live rollback switches
+// it; relaxed, never read on the hot path).
+std::atomic<uint64_t> g_v20_attn_v2_launches{0u};
+std::atomic<uint64_t> g_v20_attn_vec256_launches{0u};
+std::atomic<uint64_t> g_v20_score_v2_launches{0u};
+std::atomic<uint64_t> g_v20_score_v1_launches{0u};
+
 } // namespace
+
+Qw4BatchV20Counters qw4_batch_v20_counters_for_test() noexcept {
+    Qw4BatchV20Counters c{};
+    c.attn_v2     = g_v20_attn_v2_launches.load(std::memory_order_relaxed);
+    c.attn_vec256 = g_v20_attn_vec256_launches.load(std::memory_order_relaxed);
+    c.score_v2    = g_v20_score_v2_launches.load(std::memory_order_relaxed);
+    c.score_v1    = g_v20_score_v1_launches.load(std::memory_order_relaxed);
+    return c;
+}
+
+// Test-only probe: cudaFuncGetAttributes of the v0.20 batch kernels {attn_vec256 (16-stream), attn_v2, score_v2}.
+Status qw4_batch_v20_func_attrs_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* n_kernels) {
+    if (max_local == nullptr || max_regs == nullptr || n_kernels == nullptr) {
+        return bad("qw4_batch_v20_func_attrs_for_test: null output");
+    }
+    *max_local = 0u;
+    *max_regs  = 0u;
+    *n_kernels = 0u;
+    Status err = Status::Ok();
+    probe_attrs(detail::qw4_batch_attn_decode_vec256, max_local, max_regs, n_kernels, &err);
+    probe_attrs(detail::qw4_batch_attn_decode_v2, max_local, max_regs, n_kernels, &err);
+    probe_attrs(detail::qw4_batch_qsa_score_v2, max_local, max_regs, n_kernels, &err);
+    return err;
+}
 
 Status qw4_batch_ple_conv(CudaStream& s, const Qw4BatchCtrl* ctrl, const BatchPleConvArgs& a) {
     if (!bucket_ok(ctrl, a.batch_bucket)) return bad("ple_conv: bad ctrl / batch_bucket");
@@ -1408,8 +1781,18 @@ Status qw4_batch_qsa_score(CudaStream& s, const Qw4BatchCtrl* ctrl, const BatchQ
         return bad("qsa_score: view too small");
     }
     const Qw4QsaScoreParams p{1u, 0u, a.n_heads, qrs, a.q_head_stride, a.score_stride, 0u, 0u};
-    detail::qw4_batch_qsa_score<<<dim3(detail::qw4_ceil_div(a.score_stride, 256u), B), dim3(256), 0, raw_of(s)>>>(
-        a.q.dev_ptr<const uint16_t>(), a.scores.dev_ptr<float>(), ctrl, p, a.full_layer_idx);
+    // v0.20 SMEM-tiled uint4 kernel (0-bit identical, same write set); STATOR_NO_V20_BATCH_DECODE_V2=1 => v0.3 kernel.
+    if (qw4_batch_decode_v2_enabled() && a.n_heads <= detail::kQw4bScoreMaxHeads) {
+        const uint32_t tiles = detail::qw4_ceil_div(a.score_stride, detail::kQw4bScoreTile);
+        detail::qw4_batch_qsa_score_v2<<<dim3(std::min(tiles, detail::kQw4bScoreMaxGrid), B),
+                                         dim3(detail::kQw4bScoreTile), 0, raw_of(s)>>>(
+            a.q.dev_ptr<const uint16_t>(), a.scores.dev_ptr<float>(), ctrl, p, a.full_layer_idx);
+        g_v20_score_v2_launches.fetch_add(1u, std::memory_order_relaxed);
+    } else {
+        detail::qw4_batch_qsa_score<<<dim3(detail::qw4_ceil_div(a.score_stride, 256u), B), dim3(256), 0, raw_of(s)>>>(
+            a.q.dev_ptr<const uint16_t>(), a.scores.dev_ptr<float>(), ctrl, p, a.full_layer_idx);
+        g_v20_score_v1_launches.fetch_add(1u, std::memory_order_relaxed);
+    }
     return finish("qw4_batch_qsa_score");
 }
 
@@ -1464,13 +1847,26 @@ Status qw4_batch_attn_decode(CudaStream& s, const Qw4BatchCtrl* ctrl, const Batc
     p.o_head_stride = ohs;
     p.sel_stride    = a.sel_stride;
     p.scale         = a.scale > 0.0f ? a.scale : 1.0f / std::sqrt(static_cast<float>(a.head_dim));
+    // Same vec256 gate as qw4_attn_decode_ctrl (c = 1 graph decode), so a sequence takes the bitwise-equivalent
+    // kernel family on both paths: 16-stream vec256 / v2 for head_dim 256 + 16 B alignment, else the 8-warp kernel.
     const bool vec256 = (a.head_dim == 256u) && ((a.q.dev_addr & 15u) == 0u) && ((qrs & 7u) == 0u) &&
                         ((qhs & 7u) == 0u) && ((a.k_pool.dev_addr & 15u) == 0u) && ((a.v_pool.dev_addr & 15u) == 0u);
-    if (vec256) {
-        detail::qw4_batch_attn_decode_vec256<<<dim3(a.heads, B), dim3(256), 0, raw_of(s)>>>(
+    // v0.20 GQA-pair cp.async kernel (bitwise == vec256); STATOR_NO_V20_BATCH_DECODE_V2=1 => vec256.
+    const bool v2 = vec256 && ((a.heads / a.hk) % detail::kQw4bV2Heads) == 0u && qw4_batch_decode_v2_enabled();
+    if (v2) {
+        detail::qw4_batch_attn_decode_v2<<<dim3(a.heads / detail::kQw4bV2Heads, B), dim3(detail::kQw4bV2Threads), 0,
+                                           raw_of(s)>>>(
             a.q.dev_ptr<const uint16_t>(), a.gate.dev_ptr<const uint16_t>(), a.k_pool.dev_ptr<const uint16_t>(),
             a.v_pool.dev_ptr<const uint16_t>(), a.sel.dev_ptr<const int32_t>(), a.sel_count.dev_ptr<const uint32_t>(),
             a.out.dev_ptr<uint16_t>(), ctrl, p);
+        g_v20_attn_v2_launches.fetch_add(1u, std::memory_order_relaxed);
+    } else if (vec256) {
+        detail::qw4_batch_attn_decode_vec256<<<dim3(a.heads, B), dim3(32u * detail::kQw4bAttnStreams), 0,
+                                               raw_of(s)>>>(
+            a.q.dev_ptr<const uint16_t>(), a.gate.dev_ptr<const uint16_t>(), a.k_pool.dev_ptr<const uint16_t>(),
+            a.v_pool.dev_ptr<const uint16_t>(), a.sel.dev_ptr<const int32_t>(), a.sel_count.dev_ptr<const uint32_t>(),
+            a.out.dev_ptr<uint16_t>(), ctrl, p);
+        g_v20_attn_vec256_launches.fetch_add(1u, std::memory_order_relaxed);
     } else {
         detail::qw4_batch_attn_decode<<<dim3(a.heads, B), dim3(256), 0, raw_of(s)>>>(
             a.q.dev_ptr<const uint16_t>(), a.gate.dev_ptr<const uint16_t>(), a.k_pool.dev_ptr<const uint16_t>(),
