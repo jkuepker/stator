@@ -18,11 +18,13 @@
 // rows < 32 or the rollback flag keep the raw_f32 path bit-for-bit unchanged.
 //
 // v0.20.0 HC_EPI_V2 (rollback STATOR_NO_V20_HC_EPI_V2, re-read live; prefill rows >= 16 tensor-core paths only):
-// qw4_bf16_to_fp8_row_v20 (warp-group per row), qw4_hc_norm_quant_inj_v20 (all 4 streams hoisted, 4 vs 13 barriers),
-// qw4_fp8row_epilogue_bf16_v20 (row-blocked row_scale reuse + optional dead-y-store elision for hc_fuse with
-// Fp8RowGemvArgs::y_discard), qw4_fp8row_epilogue_hc_mix_v20 (row-blocked row_scale / w_norm reuse). All live in this fast-math TU on purpose: they reuse the baseline kernels' exact
-// per-element sequences (rsqrtf, `/ 448.0f`, qw4f_* inline-PTX mul.rn / add.rn, qw4f_quant4_ptx), so every output
-// is BITWISE identical to the v0.19 kernels; an IEEE-strict TU would change x_scale / rs.
+// qw4_bf16_to_fp8_row_v20 (warp-group per row, k <= 4096, <= 48 regs), qw4_hc_norm_quant_inj_v20 (all 4 streams
+// hoisted, 4 vs 13 barriers, <= 80 regs), qw4_fp8row_epilogue_bf16_v20 (hc_fuse + Fp8RowGemvArgs::y_discard: V2<4>
+// minus the dead y store, <= 80 regs), qw4_fp8row_epilogue_hc_mix_v20 (just-in-time L2 constants, <= 80 regs vs
+// V2's 96). Every v20 kernel is one row per CTA with a launch-bounds register cap (no row blocking: v0.20.0's
+// row-blocked variants doubled registers and lost occupancy). All live in this fast-math TU on purpose: they reuse
+// the baseline kernels' exact per-element sequences (rsqrtf, `/ 448.0f`, qw4f_* inline-PTX mul.rn / add.rn,
+// qw4f_quant4_ptx), so every output is BITWISE identical to the v0.19 kernels; an IEEE-strict TU would change x_scale / rs.
 
 #include "qw4_fp8row_dispatch.hpp"
 
@@ -456,19 +458,23 @@ __global__ void qw4_bf16_to_fp8_row_reg(const uint16_t* x, uint8_t* x_fp8, float
 
 // ---------------------------------------------------------------------------------------------------------------
 // v0.20.0 HC_EPI_V2: qw4_bf16_to_fp8_row_v20<kG> -- register-cached activation quantizer with kG warps per row
-// (kG = 1: k <= 2048, kG = 2: k <= 4096, kG = 4: k <= 8192), 256 threads = 8 / kG rows per CTA.
-// qw4_bf16_to_fp8_row_reg runs ONE 256-thread CTA per row: at k = 2048 its vec16 path leaves threads 128..255 idle,
-// and every row pays a __syncthreads + 8-way SMEM reduction. v20 keeps every lane busy (lane li of a row group owns
-// 8-element chunks c = li + 32 * kG * i, i < 8: per-warp 512 B coalesced 16B loads, 256 B coalesced 8B stores), x is
-// read from DRAM exactly once (<= 8 uint4 / lane in registers, __ldcs), kG = 1 needs no CTA barrier at all.
+// (kG = 1: k <= 1024, kG = 2: k <= 2048, kG = 4: k <= 4096), 256 threads = 8 / kG rows per CTA; k > 4096 stays on
+// qw4_bf16_to_fp8_row_reg (whose 256 threads are all busy there).
+// qw4_bf16_to_fp8_row_reg runs ONE 256-thread CTA per row: at k = 2048 its vec16 path leaves threads 128..255 idle
+// (k = 256: 240 of 256 idle), and every row pays a __syncthreads + 8-way SMEM reduction. v20 keeps the lanes busy
+// (lane li of a row group owns 8-element chunks c = li + 32 * kG * i, i < 4: per-warp 512 B coalesced 16B loads,
+// 256 B coalesced 8B stores), x is read from DRAM exactly once (<= 4 uint4 = 16 data regs / lane, the same as _reg's
+// 40-reg budget, __ldcs), kG = 1 needs no CTA barrier at all. __launch_bounds__(256, 5) caps it at 48 regs =>
+// >= 5 CTAs / SM (v0.20.0's 8-chunk variant measured 82..84 regs / 3 CTAs).
 // BITWISE == qw4_bf16_to_fp8_row_reg: amax = fmaxf over fabsf (NaN-dropping, -0 free => order independent), then the
 // identical `fmaxf(amax / 448.0f, 1e-30f)`, `__frcp_rn` and per-element qw4f_quant4_ptx of the same fast-math TU.
-// Requirements (host-checked, same as _reg): 16B-aligned rows (x_stride % 8 == 0), k % 8 == 0, k <= 2048 * kG.
+// Requirements (host-checked, same as _reg): 16B-aligned rows (x_stride % 8 == 0), k % 8 == 0, k <= 1024 * kG.
 // ---------------------------------------------------------------------------------------------------------------
-constexpr uint32_t kV20QuantChunks = 8u; // 8-element uint4 chunks cached per lane
+constexpr uint32_t kV20QuantChunks = 4u;    // 8-element uint4 chunks cached per lane
+constexpr uint32_t kV20QuantMaxK   = 4096u; // larger k => qw4_bf16_to_fp8_row_reg
 
 template <uint32_t kG>
-__launch_bounds__(256, 2)
+__launch_bounds__(256, 5)
 __global__ void qw4_bf16_to_fp8_row_v20(const uint16_t* x, uint8_t* x_fp8, float* x_scale, uint32_t rows, uint32_t k,
                                         uint32_t x_stride) {
     static_assert(kG == 1u || kG == 2u || kG == 4u, "v20 quant: kG must be 1, 2 or 4 warps per row");
@@ -564,10 +570,10 @@ __global__ void qw4_bf16_to_fp8_row_v20(const uint16_t* x, uint8_t* x_fp8, float
 
 Status launch_quant_v20(cudaStream_t st, const uint16_t* x, uint8_t* x_fp8, float* x_scale, uint32_t rows, uint32_t k,
                         uint32_t x_stride) {
-    if (k <= 2048u) {
+    if (k <= 1024u) {
         qw4_bf16_to_fp8_row_v20<1u><<<dim3(q4::qw4_ceil_div(rows, 8u)), dim3(256), 0, st>>>(x, x_fp8, x_scale, rows, k,
                                                                                             x_stride);
-    } else if (k <= 4096u) {
+    } else if (k <= 2048u) {
         qw4_bf16_to_fp8_row_v20<2u><<<dim3(q4::qw4_ceil_div(rows, 4u)), dim3(256), 0, st>>>(x, x_fp8, x_scale, rows, k,
                                                                                             x_stride);
     } else {
@@ -583,7 +589,7 @@ Status launch_quant(cudaStream_t st, const uint16_t* x, uint8_t* x_fp8, float* x
     const bool reg_en   = !env_value_disables(std::getenv("STATOR_NO_V13_FP8_QUANT_REG"));
     const bool row_al16 = ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) && (rows == 1u || (x_stride & 7u) == 0u);
     if (reg_en && row_al16 && (k & 7u) == 0u && k <= 8192u) {
-        if (v20 && rows >= kMmaMinRows) {
+        if (v20 && rows >= kMmaMinRows && k <= kV20QuantMaxK) {
             return launch_quant_v20(st, x, x_fp8, x_scale, rows, k, x_stride);
         }
         qw4_bf16_to_fp8_row_reg<<<dim3(rows), dim3(256), 0, st>>>(x, x_fp8, x_scale, k, x_stride);
@@ -1015,21 +1021,17 @@ __global__ void qw4_fp8row_epilogue_hc_mix_vec8_v2(const uint16_t* raw_bf16, con
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// v0.20.0 HC_EPI_V2: qw4_fp8row_epilogue_bf16_v20<kHc, kStoreY> (rollback STATOR_NO_V20_HC_EPI_V2 => the V2 kernel).
-// The V2 BF16 epilogue with every CTA owning kRpc consecutive rows of one 2048-col span:
-//   * the 2 x 8 F32 row_scale values of a thread are loaded ONCE per CTA and reused for kRpc rows (V2 re-reads 8 KiB
-//     of F32 row_scale from L2 for every 4 KiB BF16 row at n = 2048, i.e. 2/3 of its load bytes);
-//   * kHc = 0 issues all kRpc x 2 raw 16B loads (+ kRpc x_scale) before any math (2x the bytes in flight of V2);
-//   * kStoreY = false (hc_fuse with a caller-discarded y, i.e. Prompt sc.y which no kernel ever reads) drops the dead
-//     BF16 y store: -rows * n * 2 DRAM write bytes per call (128 MiB per o_proj / out_proj at 32K rows).
-// Per element the op sequence is the V2 one verbatim (f2bf(mul.rn(raw, mul.rn(xs, ws))); HcWrite through
-// qw4f_hc_write_elem in ascending s, hc_x loaded before the y store, host-checked disjoint), so y (when stored) and
-// hc_x are BITWISE identical to qw4_fp8row_epilogue_bf16_vec8_v2. Same preconditions as V2 (n % 8 == 0, 16B raw / y /
-// row_scale / hc_x, raw_ld / y_stride / hc_row_stride % 8 == 0, kHc = 4 <=> hc_count == 4).
-// Grid(ceil(n / 2048), ceil(rows / kRpc)) x 128; __launch_bounds__(128, 4) caps registers at 128.
+// v0.20.0 HC_EPI_V2: qw4_fp8row_epilogue_bf16_v20 (rollback STATOR_NO_V20_HC_EPI_V2 => vec8_v2<4> + y store).
+// hc_fuse (hc_count == 4) BF16 epilogue for a caller-DISCARDED y (Fp8RowGemvArgs::y_discard; Prompt sc.y, which no
+// kernel ever reads): exactly the V2<4> one-row-per-CTA structure (2 x 16B vectors per thread, every raw / row_scale /
+// hc_x / hc_inj load issued before any math) minus the dead BF16 y store => -rows * n * 2 DRAM write bytes per call
+// (128 MiB per o_proj / out_proj at 32K rows, ~5 GiB per 32K prefill) at no occupancy cost (one fewer live address /
+// store; __launch_bounds__(128, 6) caps it at 80 regs => >= 6 CTAs / SM). No HcWrite or y-kept cases run the
+// unchanged V2 kernels (v0.20.0 measured row-blocked variants: 36 -> 70 / 72 -> 114 regs, an occupancy loss).
+// Per element the op sequence is V2's verbatim (f2bf(mul.rn(raw, mul.rn(xs, ws))) -> HcWrite through
+// qw4f_hc_write_elem in ascending s), so hc_x is BITWISE identical. Same preconditions as V2<4> (n % 8 == 0, 16B
+// raw / row_scale / hc_x, raw_ld / hc_row_stride % 8 == 0, hc_x disjoint from y / raw). Grid(ceil(n / 2048), rows).
 // ---------------------------------------------------------------------------------------------------------------
-constexpr uint32_t kV20EpiRowsNoHc = 4u; // rows per CTA, kHc = 0
-constexpr uint32_t kV20EpiRowsHc   = 2u; // rows per CTA, kHc = 4
 
 // y8 = f2bf(mul.rn(raw, mul.rn(xs, ws[j]))) for 8 packed BF16 raw values: the exact V2 element sequence.
 __device__ __forceinline__ uint4 qw4f_epi_scale8(uint4 rq, float xs, const float* ws) {
@@ -1045,176 +1047,105 @@ __device__ __forceinline__ uint4 qw4f_epi_scale8(uint4 rq, float xs, const float
     return make_uint4(o[0], o[1], o[2], o[3]);
 }
 
-template <uint32_t kHc, bool kStoreY>
-__launch_bounds__(128, 4)
+__launch_bounds__(128, 6)
 __global__ void qw4_fp8row_epilogue_bf16_v20(const uint16_t* raw_bf16, const float* x_scale, const float* row_scale,
-                                             uint16_t* y, uint16_t* hc_x, const uint16_t* hc_inj,
-                                             Qw4Fp8EpilogueParams p, uint32_t raw_ld, uint32_t inplace) {
-    static_assert(kHc == 0u || kHc == 4u, "v20 BF16 epilogue: kHc must be 0 (no HcWrite) or 4");
-    static_assert(kStoreY || kHc != 0u, "v20 BF16 epilogue: dropping the y store requires the HcWrite");
-    constexpr uint32_t kV   = 2u;
-    constexpr uint32_t kRpc = (kHc == 0u) ? kV20EpiRowsNoHc : kV20EpiRowsHc;
-    const uint32_t     r0   = blockIdx.y * kRpc;
-    if (r0 >= p.rows) {
+                                             const uint16_t* hc_inj, uint16_t* hc_x, Qw4Fp8EpilogueParams p,
+                                             uint32_t raw_ld, uint32_t inplace) {
+    constexpr uint32_t kV  = 2u;
+    constexpr uint32_t kHc = 4u;
+    const uint32_t     r   = blockIdx.y;
+    if (r >= p.rows) {
         return; // block-uniform
     }
-    const uint32_t nr = q4::qw4_minu(kRpc, p.rows - r0);
-    uint32_t       c0[kV];
-    bool           ok[kV];
-    float          ws[kV][8];
+    const float xs = __ldg(&x_scale[r]);
+    uint32_t    c0[kV];
+    bool        ok[kV];
+    uint4       rq[kV];
+    float4      w0[kV], w1[kV];
 #pragma unroll
     for (uint32_t v = 0u; v < kV; ++v) {
-        c0[v]     = (blockIdx.x * (128u * kV) + v * 128u + threadIdx.x) * 8u;
-        ok[v]     = c0[v] < p.n;
-        float4 w0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 w1 = w0;
+        c0[v] = (blockIdx.x * (128u * kV) + v * 128u + threadIdx.x) * 8u;
+        ok[v] = c0[v] < p.n;
+        rq[v] = make_uint4(0u, 0u, 0u, 0u);
+        w0[v] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        w1[v] = w0[v];
         if (ok[v]) {
-            w0 = __ldg(reinterpret_cast<const float4*>(row_scale + c0[v]));
-            w1 = __ldg(reinterpret_cast<const float4*>(row_scale + c0[v] + 4u));
+            const uint4* rp = reinterpret_cast<const uint4*>(raw_bf16 + uint64_t(r) * uint64_t(raw_ld) + c0[v]);
+            rq[v]           = (inplace != 0u) ? *rp : __ldcs(rp);
+            w0[v]           = __ldg(reinterpret_cast<const float4*>(row_scale + c0[v]));
+            w1[v]           = __ldg(reinterpret_cast<const float4*>(row_scale + c0[v] + 4u));
         }
-        ws[v][0] = w0.x;
-        ws[v][1] = w0.y;
-        ws[v][2] = w0.z;
-        ws[v][3] = w0.w;
-        ws[v][4] = w1.x;
-        ws[v][5] = w1.y;
-        ws[v][6] = w1.z;
-        ws[v][7] = w1.w;
     }
-
-    if constexpr (kHc == 0u) {
-        (void)hc_x;
-        (void)hc_inj;
-        float xs[kRpc];
-        uint4 rq[kRpc][kV];
+    float inj[kHc];
 #pragma unroll
-        for (uint32_t i = 0u; i < kRpc; ++i) {
-            const bool live = i < nr;
-            xs[i]           = live ? __ldg(&x_scale[r0 + i]) : 0.0f;
+    for (uint32_t s = 0u; s < kHc; ++s) {
+        inj[s] = q4::qw4_bf2f(__ldg(&hc_inj[uint64_t(r) * p.inj_stride + s]));
+    }
+    uint4 hq[kV][kHc];
 #pragma unroll
-            for (uint32_t v = 0u; v < kV; ++v) {
-                rq[i][v] = make_uint4(0u, 0u, 0u, 0u);
-                if (live && ok[v]) {
-                    const uint4* rp = reinterpret_cast<const uint4*>(raw_bf16 + uint64_t(r0 + i) * raw_ld + c0[v]);
-                    rq[i][v]        = (inplace != 0u) ? *rp : __ldcs(rp);
-                }
-            }
+    for (uint32_t v = 0u; v < kV; ++v) {
+#pragma unroll
+        for (uint32_t s = 0u; s < kHc; ++s) {
+            hq[v][s] = ok[v] ? *reinterpret_cast<const uint4*>(hc_x + uint64_t(r) * p.hc_row_stride +
+                                                               uint64_t(s) * p.n + c0[v])
+                             : make_uint4(0u, 0u, 0u, 0u);
         }
+    }
 #pragma unroll
-        for (uint32_t i = 0u; i < kRpc; ++i) {
-#pragma unroll
-            for (uint32_t v = 0u; v < kV; ++v) {
-                if (i < nr && ok[v]) {
-                    const uint4 yq = qw4f_epi_scale8(rq[i][v], xs[i], ws[v]);
-                    uint4*      yp = reinterpret_cast<uint4*>(y + uint64_t(r0 + i) * p.y_stride + c0[v]);
-                    if (inplace != 0u) {
-                        *yp = yq;
-                    } else {
-                        __stcs(yp, yq);
-                    }
-                }
-            }
+    for (uint32_t v = 0u; v < kV; ++v) {
+        if (!ok[v]) {
+            continue;
         }
-    } else {
-#pragma unroll 1
-        for (uint32_t i = 0u; i < nr; ++i) {
-            const uint32_t r  = r0 + i;
-            const float    xs = __ldg(&x_scale[r]);
-            uint4          rq[kV];
-            uint4          hq[kV][kHc];
-            float          inj[kHc];
+        const float ws[8] = {w0[v].x, w0[v].y, w0[v].z, w0[v].w, w1[v].x, w1[v].y, w1[v].z, w1[v].w};
+        float       yv[8];
+        q4::qw4_unpack8(qw4f_epi_scale8(rq[v], xs, ws), yv); // == bf2f(y) of V2; the y store itself is elided
 #pragma unroll
-            for (uint32_t v = 0u; v < kV; ++v) {
-                rq[v] = make_uint4(0u, 0u, 0u, 0u);
-                if (ok[v]) {
-                    const uint4* rp = reinterpret_cast<const uint4*>(raw_bf16 + uint64_t(r) * raw_ld + c0[v]);
-                    rq[v]           = (inplace != 0u) ? *rp : __ldcs(rp);
-                }
+        for (uint32_t s = 0u; s < kHc; ++s) {
+            uint32_t w[4] = {hq[v][s].x, hq[v][s].y, hq[v][s].z, hq[v][s].w};
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t lo = qw4f_hc_write_elem(static_cast<uint16_t>(w[j] & 0xFFFFu), yv[2u * j], inj[s]);
+                const uint32_t hi = qw4f_hc_write_elem(static_cast<uint16_t>(w[j] >> 16), yv[2u * j + 1u], inj[s]);
+                w[j]              = lo | (hi << 16);
             }
-#pragma unroll
-            for (uint32_t s = 0u; s < kHc; ++s) {
-                inj[s] = q4::qw4_bf2f(__ldg(&hc_inj[uint64_t(r) * p.inj_stride + s]));
-            }
-#pragma unroll
-            for (uint32_t v = 0u; v < kV; ++v) {
-#pragma unroll
-                for (uint32_t s = 0u; s < kHc; ++s) {
-                    hq[v][s] = ok[v] ? *reinterpret_cast<const uint4*>(hc_x + uint64_t(r) * p.hc_row_stride +
-                                                                       uint64_t(s) * p.n + c0[v])
-                                     : make_uint4(0u, 0u, 0u, 0u);
-                }
-            }
-#pragma unroll
-            for (uint32_t v = 0u; v < kV; ++v) {
-                if (!ok[v]) {
-                    continue;
-                }
-                const uint4 yq = qw4f_epi_scale8(rq[v], xs, ws[v]);
-                if constexpr (kStoreY) {
-                    uint4* yp = reinterpret_cast<uint4*>(y + uint64_t(r) * p.y_stride + c0[v]);
-                    if (inplace != 0u) {
-                        *yp = yq;
-                    } else {
-                        __stcs(yp, yq);
-                    }
-                }
-                float yv[8];
-                q4::qw4_unpack8(yq, yv);
-#pragma unroll
-                for (uint32_t s = 0u; s < kHc; ++s) {
-                    uint32_t w[4] = {hq[v][s].x, hq[v][s].y, hq[v][s].z, hq[v][s].w};
-#pragma unroll
-                    for (uint32_t j = 0u; j < 4u; ++j) {
-                        const uint32_t lo = qw4f_hc_write_elem(static_cast<uint16_t>(w[j] & 0xFFFFu), yv[2u * j], inj[s]);
-                        const uint32_t hi = qw4f_hc_write_elem(static_cast<uint16_t>(w[j] >> 16), yv[2u * j + 1u], inj[s]);
-                        w[j]              = lo | (hi << 16);
-                    }
-                    *reinterpret_cast<uint4*>(hc_x + uint64_t(r) * p.hc_row_stride + uint64_t(s) * p.n + c0[v]) =
-                        make_uint4(w[0], w[1], w[2], w[3]);
-                }
-            }
+            *reinterpret_cast<uint4*>(hc_x + uint64_t(r) * p.hc_row_stride + uint64_t(s) * p.n + c0[v]) =
+                make_uint4(w[0], w[1], w[2], w[3]);
         }
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // v0.20.0 HC_EPI_V2: qw4_fp8row_epilogue_hc_mix_v20<kFromRs> (rollback STATOR_NO_V20_HC_EPI_V2 => the V2 kernel).
-// hw.up + hc_mix epilogue with every CTA owning kV20MixRows consecutive rows of one 1024-col span: the 4 streams'
-// F32 row_scale (4 x 2 float4 = 128 B / thread) and, for kFromRs, the 4 w_norm uint4s (64 B / thread) are loaded ONCE
-// per CTA instead of once per row (V2 re-reads 48 KiB of L2-resident constants per 36 KiB DRAM row: 8192 x F32
-// row_scale + 8192 x BF16 w_norm). Per row all 4 streams' raw / hx (or normed) / rs loads are issued before the first
-// sigmoid exactly like V2, and the per-element sequence u = rA(mul.rn(raw, mul.rn(xs, ws))), m = rA(sigmoid_rn(u)),
-// normed recompute via qw4f_hc_normed_elem, acc = add.rn(acc, rA(mul.rn(m, normed))) in ascending s, out =
-// f2bf(div.rn(acc, 4)) is V2's verbatim => out is BITWISE identical. hc_count == 4 only.
-// Grid(ceil((D / 8) / 128), ceil(rows / kV20MixRows)) x 128; __launch_bounds__(128, 4) caps registers at 128.
+// Register-lean hw.up + hc_mix epilogue (same grid / 128-thread CTA / 8 cols per thread as V2). V2 holds every
+// stream's raw, hx (or normed), 2 x float4 row_scale and w_norm in registers at once (~84 load regs -> 96 regs ->
+// 5 CTAs / SM). v20 keeps only the DRAM streams in flight up front (4 x raw + 4 x hx / normed uint4 = 32 regs + 4 rs)
+// and fetches the L2-resident row_scale / w_norm of stream s right before consuming it; elements are extracted from
+// the packed words one at a time (no 8-float unpack arrays). __launch_bounds__(128, 6) caps it at 80 regs (~67 live
+// estimated) => 6 CTAs / SM (+20% resident warps over V2). Per element the sequence u = rA(mul.rn(raw, mul.rn(xs,
+// ws))), m = rA(sigmoid_rn(u)), normed via qw4f_hc_normed_elem, acc = add.rn(acc, rA(mul.rn(m, normed))) in
+// ascending s, out = f2bf(div.rn(acc, 4)) is V2's verbatim => out is BITWISE identical. hc_count == 4 only.
+// Grid(ceil((D / 8) / 128), rows) x 128.
 // ---------------------------------------------------------------------------------------------------------------
-constexpr uint32_t kV20MixRows = 2u;
+
+// Element j (compile-time after unrolling) of 8 BF16 packed in a uint4, exactly as qw4_unpack8 decodes it.
+__device__ __forceinline__ float qw4f_bf16_at(uint4 q, uint32_t j) {
+    const uint32_t w = (j < 2u) ? q.x : (j < 4u) ? q.y : (j < 6u) ? q.z : q.w;
+    return ((j & 1u) != 0u) ? __uint_as_float(w & 0xFFFF0000u) : __uint_as_float(w << 16);
+}
 
 template <bool kFromRs>
-__launch_bounds__(128, 4)
+__launch_bounds__(128, 6)
 __global__ void qw4_fp8row_epilogue_hc_mix_v20(const uint16_t* raw_bf16, const float* x_scale, const float* row_scale,
                                                const uint16_t* normed, uint16_t* out, uint32_t rows, uint32_t d_model,
                                                const uint16_t* hx, const float* hrs, const uint16_t* hwn) {
     constexpr uint32_t kHc = 4u;
     const uint32_t     t   = blockIdx.x * 128u + threadIdx.x;
     const uint32_t     c0  = t * 8u;
-    const uint32_t     r0  = blockIdx.y * kV20MixRows;
-    if (c0 >= d_model || r0 >= rows) {
+    const uint32_t     r   = blockIdx.y;
+    if (c0 >= d_model || r >= rows) {
         return;
     }
-    const uint32_t nr    = q4::qw4_minu(kV20MixRows, rows - r0);
     const uint32_t n_tot = kHc * d_model;
-    float4         w0[kHc], w1[kHc];
-    [[maybe_unused]] uint4 wn4[kHc];
-#pragma unroll
-    for (uint32_t s = 0u; s < kHc; ++s) {
-        const uint32_t col = s * d_model + c0;
-        w0[s]              = __ldg(reinterpret_cast<const float4*>(row_scale + col));
-        w1[s]              = __ldg(reinterpret_cast<const float4*>(row_scale + col + 4u));
-        if constexpr (kFromRs) {
-            wn4[s] = __ldg(reinterpret_cast<const uint4*>(hwn + col));
-        }
-    }
     if constexpr (kFromRs) {
         (void)normed;
     } else {
@@ -1222,58 +1153,55 @@ __global__ void qw4_fp8row_epilogue_hc_mix_v20(const uint16_t* raw_bf16, const f
         (void)hrs;
         (void)hwn;
     }
-#pragma unroll 1
-    for (uint32_t i = 0u; i < nr; ++i) {
-        const uint32_t r  = r0 + i;
-        const float    xs = __ldg(&x_scale[r]);
-        uint4          rq[kHc], q4v[kHc];
-        [[maybe_unused]] float rsv[kHc];
+    // DRAM streams of all 4 HC streams in flight before any math (V2's latency hiding, 32 + 4 regs).
+    uint4 rq[kHc], q4v[kHc];
+    [[maybe_unused]] float rsv[kHc];
 #pragma unroll
-        for (uint32_t s = 0u; s < kHc; ++s) {
-            const uint32_t col = s * d_model + c0;
-            rq[s]              = __ldcs(reinterpret_cast<const uint4*>(raw_bf16 + uint64_t(r) * n_tot + col));
-            if constexpr (kFromRs) {
-                q4v[s] = __ldcs(reinterpret_cast<const uint4*>(hx + uint64_t(r) * n_tot + col));
-                rsv[s] = __ldg(&hrs[uint64_t(r) * kHc + s]);
-            } else {
-                q4v[s] = __ldcs(reinterpret_cast<const uint4*>(normed + uint64_t(r) * n_tot + col));
-            }
+    for (uint32_t s = 0u; s < kHc; ++s) {
+        const uint32_t col = s * d_model + c0;
+        rq[s]              = __ldcs(reinterpret_cast<const uint4*>(raw_bf16 + uint64_t(r) * n_tot + col));
+        if constexpr (kFromRs) {
+            q4v[s] = __ldcs(reinterpret_cast<const uint4*>(hx + uint64_t(r) * n_tot + col));
+            rsv[s] = __ldg(&hrs[uint64_t(r) * kHc + s]);
+        } else {
+            q4v[s] = __ldcs(reinterpret_cast<const uint4*>(normed + uint64_t(r) * n_tot + col));
         }
-        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+    const float xs     = __ldg(&x_scale[r]);
+    float       acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-        for (uint32_t s = 0u; s < kHc; ++s) {
-            float rv[8], nf[8];
-            q4::qw4_unpack8(rq[s], rv);
-            if constexpr (kFromRs) {
-                float xf[8], wf[8];
-                q4::qw4_unpack8(q4v[s], xf);
-                q4::qw4_unpack8(wn4[s], wf);
-#pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    nf[j] = q4::qw4_bf2f(qw4f_hc_normed_elem(xf[j], rsv[s], wf[j]));
-                }
-            } else {
-                q4::qw4_unpack8(q4v[s], nf);
-            }
-            const float ws[8] = {w0[s].x, w0[s].y, w0[s].z, w0[s].w, w1[s].x, w1[s].y, w1[s].z, w1[s].w};
-#pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                const float u  = q4::qw4_rA(qw4f_mul_rn(rv[j], qw4f_mul_rn(xs, ws[j])));
-                const float m  = q4::qw4_rA(qw4f_sigmoid_rn(u));
-                const float pv = q4::qw4_rA(qw4f_mul_rn(m, nf[j]));
-                acc[j]         = qw4f_add_rn(acc[j], pv);
-            }
+    for (uint32_t s = 0u; s < kHc; ++s) {
+        const uint32_t col = s * d_model + c0;
+        // L2-resident per-column constants of stream s, fetched just-in-time (short live ranges).
+        const float4 w0    = __ldg(reinterpret_cast<const float4*>(row_scale + col));
+        const float4 w1    = __ldg(reinterpret_cast<const float4*>(row_scale + col + 4u));
+        const float  ws[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+        [[maybe_unused]] uint4 wn = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (kFromRs) {
+            wn = __ldg(reinterpret_cast<const uint4*>(hwn + col));
         }
-        const float hc_f = float(kHc);
-        uint16_t    ob[8];
 #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
-            ob[j] = q4::qw4_f2bf(__fdiv_rn(acc[j], hc_f));
+            float nf;
+            if constexpr (kFromRs) {
+                nf = q4::qw4_bf2f(qw4f_hc_normed_elem(qw4f_bf16_at(q4v[s], j), rsv[s], qw4f_bf16_at(wn, j)));
+            } else {
+                nf = qw4f_bf16_at(q4v[s], j);
+            }
+            const float u  = q4::qw4_rA(qw4f_mul_rn(qw4f_bf16_at(rq[s], j), qw4f_mul_rn(xs, ws[j])));
+            const float m  = q4::qw4_rA(qw4f_sigmoid_rn(u));
+            const float pv = q4::qw4_rA(qw4f_mul_rn(m, nf));
+            acc[j]         = qw4f_add_rn(acc[j], pv);
         }
-        const uint4 out4 = make_uint4(uint32_t(ob[0]) | (uint32_t(ob[1]) << 16), uint32_t(ob[2]) | (uint32_t(ob[3]) << 16),
-                                      uint32_t(ob[4]) | (uint32_t(ob[5]) << 16), uint32_t(ob[6]) | (uint32_t(ob[7]) << 16));
-        __stcs(reinterpret_cast<uint4*>(out + uint64_t(r) * d_model + c0), out4);
     }
+    const float hc_f = float(kHc);
+    uint32_t    o[4];
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        o[j] = uint32_t(q4::qw4_f2bf(__fdiv_rn(acc[2u * j], hc_f))) |
+               (uint32_t(q4::qw4_f2bf(__fdiv_rn(acc[2u * j + 1u], hc_f))) << 16);
+    }
+    __stcs(reinterpret_cast<uint4*>(out + uint64_t(r) * d_model + c0), make_uint4(o[0], o[1], o[2], o[3]));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1456,7 +1384,7 @@ __global__ void qw4_hc_norm_quant_inj(const uint16_t* x, const uint16_t* w_norm,
 // v0.20.0 HC_EPI_V2: qw4_hc_norm_quant_inj_v20<kHasInj, kDropNormed> (rollback STATOR_NO_V20_HC_EPI_V2 => v0.16/17).
 // The v0.16 kernel walks the 4 streams serially: per stream ONE 16B x load -> SMEM -> 3 __syncthreads (sum-of-squares,
 // warp-0 combine, broadcast), i.e. 4 dependent DRAM round trips + 13 CTA barriers per row (incl. the final amax one).
-// v20 issues all 4 streams' x loads (+ the 4 w_norm loads) up front, stages the whole 16 KiB row in SMEM once and
+// v20 issues all 4 streams' x loads up front, stages the whole 16 KiB row in SMEM once and
 // needs 4 barriers per row (3 below + the unchanged final amax / inject one):
 //   (1) staged -> every thread forms the 4 per-stream partial sums of squares (exact v0.16 transposed index
 //       sx[s][tid + 256 * i], ascending i, __fmaf_rn) and runs the 4 xor 16..1 add.rn butterflies;
@@ -1466,10 +1394,11 @@ __global__ void qw4_hc_norm_quant_inj(const uint16_t* x, const uint16_t* w_norm,
 //       thread's own 8 elements back from SMEM, then the unchanged amax / inject reductions and FP8 quantization.
 // x is read from DRAM exactly once; normed / rs / x_fp8 / x_scale / inj_raw are BITWISE identical to
 // qw4_hc_norm_quant_inj (same fast-math TU, same rsqrtf / __fdiv_rn / qw4f_* / qw4f_quant4_ptx sequences).
-// Grid(rows) x 256, 16 KiB + 0.3 KiB static SMEM; __launch_bounds__(256, 2) caps registers at 128.
+// Grid(rows) x 256, 16 KiB + 0.3 KiB static SMEM. w_norm is fetched per stream from L2 (not hoisted: -16 live regs);
+// __launch_bounds__(256, 3) caps it at 80 regs => 3 CTAs / SM (61,440 regs, 52 KiB SMEM).
 // ---------------------------------------------------------------------------------------------------------------
 template <bool kHasInj, bool kDropNormed>
-__launch_bounds__(256, 2)
+__launch_bounds__(256, 3)
 __global__ void qw4_hc_norm_quant_inj_v20(const uint16_t* x, const uint16_t* w_norm, const uint16_t* w_inj,
                                           uint16_t* normed, uint8_t* x_fp8, float* x_scale, uint16_t* inj_raw,
                                           uint32_t rows, float eps, float* rs_out) {
@@ -1495,17 +1424,12 @@ __global__ void qw4_hc_norm_quant_inj_v20(const uint16_t* x, const uint16_t* w_n
     const uint4* winj4  = reinterpret_cast<const uint4*>(w_inj);
     uint2*       xfp8_2 = reinterpret_cast<uint2*>(x_fp8 + uint64_t(r) * kW);
 
-    // ---- all DRAM loads of the row in flight at once ---------------------------------------------------------
-    uint4 wv[kHc];
+    // ---- all DRAM loads of the row in flight at once (w_norm is L2-resident: loaded per stream below) ---------
     {
         uint4 xv[kHc];
 #pragma unroll
         for (uint32_t s = 0u; s < kHc; ++s) {
             xv[s] = __ldcs(xin4 + s * 256u + tid);
-        }
-#pragma unroll
-        for (uint32_t s = 0u; s < kHc; ++s) {
-            wv[s] = __ldg(wn4 + s * 256u + tid);
         }
 #pragma unroll
         for (uint32_t s = 0u; s < kHc; ++s) {
@@ -1571,7 +1495,7 @@ __global__ void qw4_hc_norm_quant_inj_v20(const uint16_t* x, const uint16_t* w_n
         }
         float xf[8], wf[8], nf[8];
         q4::qw4_unpack8(sx_all[s][tid], xf);
-        q4::qw4_unpack8(wv[s], wf);
+        q4::qw4_unpack8(__ldg(wn4 + off), wf);
         uint16_t nb[8];
 #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
@@ -2352,8 +2276,8 @@ Status launch_fp8row_epilogue(cudaStream_t st, const float* raw_f32, const float
 
 // v0.14 FP8_RAW_BF16 epilogue dispatch: vec8 when every 16B / stride-of-8 precondition holds, else scalar.
 // raw_bf16 == y (with raw_ld == y_stride) selects the in-place (L2-resident, non-streaming) vec8 variant.
-// v0.20 (v20 = hc_epi_v2_enabled() read once by the caller): the V2 cases run qw4_fp8row_epilogue_bf16_v20; y_discard
-// (hc_fuse only) additionally drops the y store. Every other case (incl. y_discard on a non-V2 path) writes y as before.
+// v0.20 (v20 = hc_epi_v2_enabled() read once by the caller): hc_fuse + y_discard on the V2<4> path runs
+// qw4_fp8row_epilogue_bf16_v20 (no y store). Every other case (incl. y_discard on a non-V2 path) writes y as before.
 Status launch_fp8row_epilogue_bf16(cudaStream_t st, const uint16_t* raw_bf16, uint32_t raw_ld, const float* x_scale,
                                    const float* row_scale, uint16_t* y, uint16_t* hc_x, const uint16_t* hc_inj,
                                    const Qw4Fp8EpilogueParams& ep, const char* label, bool v20 = false,
@@ -2376,25 +2300,12 @@ Status launch_fp8row_epilogue_bf16(cudaStream_t st, const uint16_t* raw_bf16, ui
             const bool hc4_ok = ep.hc_fuse != 0u && ep.hc_count == 4u &&
                                 !byte_ranges_overlap(hc_x, hc_bytes, y, y_bytes) &&
                                 !byte_ranges_overlap(hc_x, hc_bytes, raw_bf16, r_bytes);
-            if (v20) {
-                const uint32_t gx = q4::qw4_ceil_div(ep.n, 2048u);
-                if (ep.hc_fuse == 0u) {
-                    qw4_fp8row_epilogue_bf16_v20<0u, true>
-                        <<<dim3(gx, q4::qw4_ceil_div(ep.rows, kV20EpiRowsNoHc)), dim3(128), 0, st>>>(
-                            raw_bf16, x_scale, row_scale, y, hc_x, hc_inj, ep, raw_ld, inplace ? 1u : 0u);
-                    return counted_launch(g_v20_epi_launches, label);
-                }
-                if (hc4_ok) {
-                    const dim3 grid_hc(gx, q4::qw4_ceil_div(ep.rows, kV20EpiRowsHc));
-                    if (y_discard) {
-                        qw4_fp8row_epilogue_bf16_v20<4u, false><<<grid_hc, dim3(128), 0, st>>>(
-                            raw_bf16, x_scale, row_scale, y, hc_x, hc_inj, ep, raw_ld, inplace ? 1u : 0u);
-                    } else {
-                        qw4_fp8row_epilogue_bf16_v20<4u, true><<<grid_hc, dim3(128), 0, st>>>(
-                            raw_bf16, x_scale, row_scale, y, hc_x, hc_inj, ep, raw_ld, inplace ? 1u : 0u);
-                    }
-                    return counted_launch(g_v20_epi_launches, label);
-                }
+            // v0.20 HC_EPI_V2: only the hc_fuse + discarded-y case changes kernel (V2<4> minus the dead y store);
+            // no-HcWrite (V2<0>, 36 regs) and y-kept HcWrite (V2<4>, 72 regs) stay on the high-occupancy V2 kernels.
+            if (v20 && y_discard && hc4_ok) {
+                qw4_fp8row_epilogue_bf16_v20<<<grid_v2, dim3(128), 0, st>>>(raw_bf16, x_scale, row_scale, hc_inj, hc_x,
+                                                                            ep, raw_ld, inplace ? 1u : 0u);
+                return counted_launch(g_v20_epi_launches, label);
             }
             if (ep.hc_fuse == 0u) {
                 qw4_fp8row_epilogue_bf16_vec8_v2<0u><<<grid_v2, dim3(128), 0, st>>>(
@@ -3077,9 +2988,8 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
                     // v0.19.0 V2 (hc_count == 4: all four streams' loads hoisted; BITWISE == the v0.16 kernel).
                     const bool mix_v2 = a.hc_mix_count == 4u && fp8_epilogue_v2_enabled();
                     if (mix_v2 && v20) {
-                        // v0.20 HC_EPI_V2: row-blocked constants (BITWISE == the V2 kernel below).
-                        const dim3 vgrid(q4::qw4_ceil_div(a.hc_mix_d_model / 8u, 128u),
-                                         q4::qw4_ceil_div(a.rows, kV20MixRows));
+                        // v0.20 HC_EPI_V2: register-lean (<= 80 regs, 6 CTAs / SM), BITWISE == the V2 kernel below.
+                        const dim3 vgrid(q4::qw4_ceil_div(a.hc_mix_d_model / 8u, 128u), a.rows);
                         if (a.hc_mix_from_rs) {
                             qw4_fp8row_epilogue_hc_mix_v20<true><<<vgrid, dim3(128), 0, st>>>(
                                 static_cast<const uint16_t*>(rb_ptr), a.x_scale.dev_ptr<const float>(),
@@ -3355,12 +3265,10 @@ void probe_attrs_fp8row(F* fn, const char* name, uint32_t* lb, uint32_t* nr, uin
 Status fp8row_v20_func_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t cap, uint32_t* n) {
     uint32_t cnt = 0u;
     Status   st  = Status::Ok();
-    probe_attrs_fp8row(qw4_fp8row_epilogue_bf16_v20<0u, true>, "qw4_fp8row_epilogue_bf16_v20<0, y>", local_bytes,
-                       num_regs, cap, &cnt, &st);
-    probe_attrs_fp8row(qw4_fp8row_epilogue_bf16_v20<4u, true>, "qw4_fp8row_epilogue_bf16_v20<4, y>", local_bytes,
-                       num_regs, cap, &cnt, &st);
-    probe_attrs_fp8row(qw4_fp8row_epilogue_bf16_v20<4u, false>, "qw4_fp8row_epilogue_bf16_v20<4, no y>", local_bytes,
-                       num_regs, cap, &cnt, &st);
+    // Order is part of the test contract (prop_p20_hc_epi per-kernel register caps): [0] epilogue,
+    // [1..4] norm-quant-inj, [5..7] quantizer kG = 1 / 2 / 4, [8..9] hc_mix.
+    probe_attrs_fp8row(qw4_fp8row_epilogue_bf16_v20, "qw4_fp8row_epilogue_bf16_v20", local_bytes, num_regs, cap, &cnt,
+                       &st);
     probe_attrs_fp8row(qw4_hc_norm_quant_inj_v20<true, true>, "qw4_hc_norm_quant_inj_v20<inj, drop>", local_bytes,
                        num_regs, cap, &cnt, &st);
     probe_attrs_fp8row(qw4_hc_norm_quant_inj_v20<true, false>, "qw4_hc_norm_quant_inj_v20<inj>", local_bytes, num_regs,

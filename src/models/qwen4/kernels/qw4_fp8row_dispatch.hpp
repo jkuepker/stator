@@ -78,9 +78,11 @@ Status fp8row_v17_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels)
 // Bitwise neutral: x_fp8 / x_scale / normed / rs / inj_raw / y / hc_x are identical either way (y only when stored).
 bool hc_epi_v2_enabled() noexcept;
 
-// v0.20 cudaFuncGetAttributes probe over every v0.20 kernel (qw4_fp8row_epilogue_bf16_v20 x3,
-// qw4_hc_norm_quant_inj_v20 x4, qw4_bf16_to_fp8_row_v20 x3, qw4_fp8row_epilogue_hc_mix_v20 x2 = 12). Writes up to
-// `cap` per-kernel localSizeBytes / numRegs (either array may be null) and the kernel count into *n. Test-only.
+// v0.20 cudaFuncGetAttributes probe over every v0.20 kernel, in this order: [0] qw4_fp8row_epilogue_bf16_v20
+// (launch bounds (128, 6) => <= 80 regs), [1..4] qw4_hc_norm_quant_inj_v20 <inj,drop> <inj> <drop> <> ((256, 3) =>
+// <= 80), [5..7] qw4_bf16_to_fp8_row_v20<1, 2, 4> ((256, 5) => <= 48), [8..9] qw4_fp8row_epilogue_hc_mix_v20
+// <from_rs> <normed> ((128, 6) => <= 80) = 10 kernels. Writes up to `cap` per-kernel localSizeBytes / numRegs
+// (either array may be null) and the kernel count into *n. Test-only.
 Status fp8row_v20_func_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t cap, uint32_t* n);
 
 // v0.20 host launch counters (successful enqueues; test-only path-selection probe): BF16 epilogue v20, norm-quant-inj
@@ -153,10 +155,10 @@ struct Fp8RowGemvArgs {
     BufferView hc_mix_x;
     BufferView hc_mix_rs;
     BufferView hc_mix_w_norm;
-    // v0.20 HC_EPI_V2 (hc_fuse && !out_f32 only; honoured only while hc_epi_v2_enabled()): true => the caller never
-    // reads `y` after this call (Prompt sc.y), so the raw-BF16 HcWrite epilogue skips the dead BF16 y store. `y` must
-    // still be a valid [rows, y_stride] view (it may receive the in-place cuBLASLt raw D) and its contents afterwards
-    // are UNSPECIFIED; hc_x is bitwise identical either way. Ignored by fp8row_gemv_exact (always writes y).
+    // v0.20 HC_EPI_V2 (hc_fuse && hc_count == 4 && !out_f32 only; honoured only while hc_epi_v2_enabled()): true =>
+    // the caller never reads `y` after this call (Prompt sc.y), so the raw-BF16 HcWrite epilogue skips the dead BF16
+    // y store. `y` must still be a valid [rows, y_stride] view (it may receive the in-place cuBLASLt raw D) and its
+    // contents afterwards are UNSPECIFIED; hc_x is bitwise identical either way. Ignored by fp8row_gemv_exact.
     bool       y_discard      = false;
 };
 
@@ -214,7 +216,7 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err = nullp
 // Per-row dynamic BF16 -> FP8 E4M3 activation quantizer used by fp8row_gemm_mma: x_scale[r] = max(amax_r / 448, 1e-30),
 // x_fp8[r, :] = e4m3_satfinite(x[r, :] * (1 / x_scale[r])). x_fp8 is dense [rows, k], x_scale F32 [rows]; x_stride 0 => k.
 // Any k >= 1 is accepted (x 2B-aligned, x_scale 4B-aligned); k <= 8192 reads x from DRAM once (SMEM row cache).
-// v0.20 (rows >= kMmaMinRows, 16B rows, k % 8 == 0, k <= 8192): register-cached warp-group-per-row kernel (bitwise
+// v0.20 (rows >= kMmaMinRows, 16B rows, k % 8 == 0, k <= 4096): register-cached warp-group-per-row kernel (bitwise
 // identical). Enqueues one kernel on `s`; CUDA-Graph capturable.
 Status quantize_bf16_to_fp8_row(CudaStream& s, const BufferView& x, const BufferView& x_fp8, const BufferView& x_scale,
                                 uint32_t rows, uint32_t k, uint32_t x_stride = 0);

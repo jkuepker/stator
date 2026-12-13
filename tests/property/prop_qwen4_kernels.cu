@@ -4176,16 +4176,22 @@ void p20_attrs() {
     std::fill(nr, nr + kCap, 0xFFFFFFFFu);
     uint32_t     n  = 0u;
     const Status st = f8r::fp8row_v20_func_attrs_for_test(lb, nr, kCap, &n);
-    uint32_t     mx_l = 0u, mx_r = 0u, bad = 0u;
+    // Per-kernel register caps = the launch-bounds occupancy targets (probe order: [0] epilogue_bf16_v20 (128, 6),
+    // [1..4] hc_norm_quant_inj_v20 (256, 3), [5..7] bf16_to_fp8_row_v20 (256, 5), [8..9] hc_mix_v20 (128, 6)).
+    static constexpr uint32_t kRegCap[] = {80u, 80u, 80u, 80u, 80u, 48u, 48u, 48u, 80u, 80u};
+    constexpr uint32_t        kExpect   = uint32_t(std::size(kRegCap));
+    uint32_t                  mx_l = 0u, bad = 0u;
+    std::string               regs;
     for (uint32_t i = 0u; i < std::min(n, kCap); ++i) {
         mx_l = std::max(mx_l, lb[i]);
-        mx_r = std::max(mx_r, nr[i]);
-        bad += (lb[i] != 0u || nr[i] == 0u || nr[i] > 128u) ? 1u : 0u;
+        const uint32_t cap = i < kExpect ? kRegCap[i] : 0u;
+        bad += (lb[i] != 0u || nr[i] == 0u || nr[i] > cap || nr[i] > 128u) ? 1u : 0u;
+        regs += fmt("%s%u/%u", i == 0u ? "" : " ", nr[i], cap);
     }
-    check(st.ok() && n == 12u && bad == 0u,
-          "v20 kernels (epilogue_bf16_v20 x3, hc_norm_quant_inj_v20 x4, bf16_to_fp8_row_v20 x3, hc_mix_v20 x2 = %u): "
-          "localSizeBytes == 0 (max %u) && numRegs <= 128 (max %u), violations=%u%s%s",
-          n, mx_l, mx_r, bad, st.ok() ? "" : " ", st.ok() ? "" : st.message.c_str());
+    check(st.ok() && n == kExpect && bad == 0u,
+          "v20 kernels (epilogue_bf16_v20, hc_norm_quant_inj_v20 x4, bf16_to_fp8_row_v20 x3, hc_mix_v20 x2 = %u): "
+          "localSizeBytes == 0 (max %u) && numRegs <= launch-bounds cap (regs/cap: %s), violations=%u%s%s",
+          n, mx_l, regs.c_str(), bad, st.ok() ? "" : " ", st.ok() ? "" : st.message.c_str());
 }
 
 // ---- quantize_bf16_to_fp8_row ------------------------------------------------------------------------------------
@@ -4197,8 +4203,9 @@ struct P20QuantLay {
 
 void p20_quant() {
     static constexpr uint32_t    kRows[] = {8u, 16u, 17u, 31u, 64u, 129u, 256u};
-    static constexpr uint32_t    kK[]    = {8u,    64u,   136u, 2048u, 2056u, 4096u, 4104u,
-                                            6144u, 8192u, 17u,  63u,   255u,  2051u, 8200u};
+    // kG boundaries: 1024 | 1032 (kG 1 -> 2), 2048 | 2056 (2 -> 4), 4096 | 4104 (v20 -> _reg).
+    static constexpr uint32_t    kK[]    = {8u,    64u,   136u,  256u, 1024u, 1032u, 2048u, 2056u, 4096u,
+                                            4104u, 6144u, 8192u, 17u,  63u,   255u,  2051u, 8200u};
     static constexpr P20QuantLay kLay[]  = {{0u, 0u, 0u}, {8u, 0u, 8u}, {3u, 0u, 1u}, {0u, 2u, 4u}, {16u, 0u, 1u}};
     size_t      cases = 0u, v20_cases = 0u, bad_bits = 0u, bad_path = 0u, bad_written = 0u;
     std::string first_bad;
@@ -4238,8 +4245,9 @@ void p20_quant() {
                     return;
                 }
                 ++cases;
-                // v20 iff rows >= 16, 16B rows (x 16B aligned, x_stride % 8 == 0), k % 8 == 0, k <= 8192.
-                const bool elig = rows >= 16u && (k % 8u) == 0u && k <= 8192u && (lay.xoff % 16u) == 0u &&
+                // v20 iff rows >= 16, 16B rows (x 16B aligned, x_stride % 8 == 0), k % 8 == 0, k <= 4096 (larger k
+                // stays on qw4_bf16_to_fp8_row_reg).
+                const bool elig = rows >= 16u && (k % 8u) == 0u && k <= 4096u && (lay.xoff % 16u) == 0u &&
                                   (xs % 8u) == 0u;
                 v20_cases += elig ? 1u : 0u;
                 if (l0 != 0u || l1 != (elig ? 1u : 0u)) {
@@ -4267,7 +4275,7 @@ void p20_quant() {
           "+-0 / subnormal / FP8 & BF16 max / +-Inf / NaN rows) diffs=%zu unwritten=%zu%s",
           cases, bad_bits, bad_written, first_bad.c_str());
     check(bad_path == 0u && v20_cases > 0u,
-          "bf16_to_fp8_row_v20 launched iff enabled (live) and eligible (rows >= 16, 16B rows, k %% 8 == 0, k <= 8192): "
+          "bf16_to_fp8_row_v20 launched iff enabled (live) and eligible (rows >= 16, 16B rows, k %% 8 == 0, k <= 4096): "
           "%zu eligible cases, mismatches=%zu", v20_cases, bad_path);
 }
 
@@ -4491,12 +4499,13 @@ void p20_gemm() {
                 ++bad_handled;
                 ok_case = false;
             }
-            const bool     raw_v2  = expect_handled && rows >= 32u; // raw-BF16 path (Path B) + vec8 V2 / v20 epilogue
-            const uint64_t e_quant = expect_handled ? 1u : 0u;
-            const uint64_t e_epi   = raw_v2 ? 1u : 0u;
-            v20_epi += raw_v2 ? 1u : 0u;
-            if (ia.d != P20Counts{} || ib.d[0] != e_epi || ib.d[1] != 0u || ib.d[2] != e_quant || ib.d[3] != 0u ||
-                ic.d != ib.d) {
+            const bool     raw_v2  = expect_handled && rows >= 32u; // raw-BF16 path (Path B) + vec8 V2 epilogue
+            const uint64_t e_quant = expect_handled ? 1u : 0u;      // every kGeom k is <= 4096
+            // epilogue_bf16_v20 only replaces V2<4> for hc_fuse + y_discard (run C); y-kept (B) / no-HcWrite stay on V2.
+            const uint64_t e_epi_c = (g.hc && raw_v2) ? 1u : 0u;
+            v20_epi += e_epi_c;
+            if (ia.d != P20Counts{} || ib.d != P20Counts{0u, 0u, e_quant, 0u} ||
+                ic.d != P20Counts{e_epi_c, 0u, e_quant, 0u}) {
                 ++bad_path;
                 ok_case = false;
             }
@@ -4543,8 +4552,9 @@ void p20_gemm() {
           "intact, y_discard ignored without hc_fuse, y store elided on the v20 path: indep-diffs=%zu elide-misses=%zu",
           bad_indep, bad_elide);
     check(bad_path == 0u && v20_epi > 0u,
-          "fp8row_gemm_mma v20 path selection (live toggle; epilogue_v20 iff rows >= 32 raw-BF16 V2, quant_v20 iff "
-          "handled; rollback launches none): %zu v20-epilogue cases, mismatches=%zu", v20_epi, bad_path);
+          "fp8row_gemm_mma v20 path selection (live toggle; epilogue_v20 iff hc_fuse + y_discard on the rows >= 32 "
+          "raw-BF16 V2<4> path, quant_v20 iff handled; rollback launches none): %zu v20-epilogue cases, mismatches=%zu",
+          v20_epi, bad_path);
 }
 
 // ---- fp8row_gemm_mma hw.up + hc_mix epilogue (hc_mix_fuse, HC = 4) -------------------------------------------------
