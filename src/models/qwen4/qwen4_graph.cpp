@@ -1190,7 +1190,11 @@ struct Qwen4Engine::Impl {
                     QsaTopkArgs tk{};
                     tk.scores = sc.scores.view(); tk.sel = sc.sel.view(); tk.sel_count = sc.sel_count.view();
                     tk.rows = n; tk.pos0 = p.pos0 + r0; tk.budget_groups = bg; tk.sel_stride = bg;
-                    Q4_TRY(k.qsa_topk(*stream, tk));
+                    Status tk_pe;
+                    if (!(ref && prefill::prefill_qsa_topk(*stream, tk, &tk_pe))) {
+                        if (ref && !tk_pe.ok()) return tk_pe;
+                        Q4_TRY(k.qsa_topk(*stream, tk));
+                    }
                     if (p.decisions != nullptr && f < p.decisions->qsa_count.size()) {
                         std::vector<uint32_t> cnt(n);
                         std::vector<int32_t>  sel(size_t(n) * bg);

@@ -159,98 +159,8 @@ __global__ void qw4_gdn_conv_tiled(const uint16_t* mixed, const uint16_t* state_
 
 // ---------------------------------------------------------------------------------------------------------------
 // v0.20.0 GDN prefill V2 (rollback STATOR_NO_V20_GDN_PREFILL_V2=1; IEEE-strict like the rest of this TU).
+// (qw4_gdn_conv_tiled_v20 pruned back to V1 qw4_gdn_conv_tiled after -11% measured 32K regression.)
 // ---------------------------------------------------------------------------------------------------------------
-inline constexpr uint32_t kQw4ConvV20Rows    = 32u;  // rows per block (more blocks for mid-size prompts)
-inline constexpr uint32_t kQw4ConvV20Threads = 128u; // 8 channels per thread -> 1024 channels per block
-
-__device__ __forceinline__ uint32_t qw4_gdn_u4_word(const uint4& v, uint32_t h) {
-    return h == 0u ? v.x : (h == 1u ? v.y : (h == 2u ? v.z : v.w));
-}
-
-// BF16 lane `e` (0 = low, 1 = high) of a packed word, exactly qw4_bf2f of that uint16_t.
-__device__ __forceinline__ float qw4_gdn_bf_half(uint32_t wd, uint32_t e) {
-    return e == 0u ? __uint_as_float(wd << 16) : __uint_as_float(wd & 0xFFFF0000u);
-}
-
-// qw4_gdn_conv_tiled_v20: 8 consecutive channels per thread with 16 B (uint4) row loads / stores and a 2-row register
-// prefetch (the v0.11 tiled kernel keeps one 2 B load in flight per thread). Per channel the arithmetic is the
-// v0.11 expression verbatim: acc = fmaf(w0, x[t-3], 0); fmaf(w1, x[t-2]); fmaf(w2, x[t-1]); fmaf(w3, x[t]);
-// y = rA(silu(rA(acc)))  => 0-bit identical to qw4_gdn_conv_tiled / qw4_gdn_conv. Requires (checked by the launcher):
-// channels, x_stride, y_stride multiples of 8; mixed / state_in / w / y / state_out 16 B aligned; no tape.
-// Grid (ceil(C / 1024), ceil(rows / 32)) x 128.
-__launch_bounds__(kQw4ConvV20Threads)
-__global__ void qw4_gdn_conv_tiled_v20(const uint16_t* mixed, const uint16_t* state_in, const uint16_t* w,
-                                       uint16_t* y, uint16_t* state_out, Qw4GdnConvParams p) {
-    const uint32_t ch0 = (blockIdx.x * blockDim.x + threadIdx.x) * 8u;
-    const uint32_t C   = p.channels;
-    if (ch0 >= C) {
-        return;
-    }
-    const uint32_t r0 = blockIdx.y * kQw4ConvV20Rows;
-    if (r0 >= p.rows) {
-        return;
-    }
-    const uint32_t r1 = qw4_minu(r0 + kQw4ConvV20Rows, p.rows);
-
-    // w[ch][0..3] for ch0 .. ch0 + 7: 32 BF16 = 4 x uint4 (word 2i + {0, 1} of uint4 i -> channel 2i / 2i + 1).
-    float      wt[8][4];
-    const uint4* w4 = reinterpret_cast<const uint4*>(w + uint64_t(ch0) * 4u);
-#pragma unroll
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        float f[8];
-        qw4_unpack8(__ldg(w4 + i), f);
-#pragma unroll
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            wt[2u * i][k]      = f[k];
-            wt[2u * i + 1u][k] = f[4u + k];
-        }
-    }
-
-    auto ld = [&](int32_t src) -> uint4 {
-        return (src >= 0) ? *reinterpret_cast<const uint4*>(mixed + uint64_t(src) * p.x_stride + ch0)
-                          : *reinterpret_cast<const uint4*>(state_in + uint64_t(3 + src) * C + ch0);
-    };
-    uint4 b3  = ld(int32_t(r0) - 3);
-    uint4 b2  = ld(int32_t(r0) - 2);
-    uint4 b1  = ld(int32_t(r0) - 1);
-    uint4 cur = ld(int32_t(r0));
-    uint4 n1  = (r0 + 1u < r1) ? ld(int32_t(r0) + 1) : cur;
-
-    for (uint32_t r = r0; r < r1; ++r) {
-        const uint4 n2 = (r + 2u < r1) ? ld(int32_t(r) + 2) : n1; // 2-row prefetch
-        uint32_t    o[4];
-#pragma unroll
-        for (uint32_t h = 0u; h < 4u; ++h) {
-            const uint32_t x3 = qw4_gdn_u4_word(b3, h);
-            const uint32_t x2 = qw4_gdn_u4_word(b2, h);
-            const uint32_t x1 = qw4_gdn_u4_word(b1, h);
-            const uint32_t x0 = qw4_gdn_u4_word(cur, h);
-            uint32_t       pk = 0u;
-#pragma unroll
-            for (uint32_t e = 0u; e < 2u; ++e) {
-                const uint32_t cw  = 2u * h + e; // compile-time after unrolling (wt stays in registers)
-                float          acc = fmaf(wt[cw][0], qw4_gdn_bf_half(x3, e), 0.0f);
-                acc                = fmaf(wt[cw][1], qw4_gdn_bf_half(x2, e), acc);
-                acc                = fmaf(wt[cw][2], qw4_gdn_bf_half(x1, e), acc);
-                acc                = fmaf(wt[cw][3], qw4_gdn_bf_half(x0, e), acc);
-                pk |= uint32_t(qw4_f2bf(qw4_silu(qw4_rA(acc)))) << (16u * e);
-            }
-            o[h] = pk;
-        }
-        *reinterpret_cast<uint4*>(y + uint64_t(r) * p.y_stride + ch0) = make_uint4(o[0], o[1], o[2], o[3]);
-        b3  = b2;
-        b2  = b1;
-        b1  = cur;
-        cur = n1;
-        n1  = n2;
-    }
-    if (r1 == p.rows) {
-        // p.rows >= 16 >= 3: the window holds the last 3 pre-conv rows mixed[rows-3 .. rows-1].
-        *reinterpret_cast<uint4*>(state_out + uint64_t(0u) * C + ch0) = b3;
-        *reinterpret_cast<uint4*>(state_out + uint64_t(1u) * C + ch0) = b2;
-        *reinterpret_cast<uint4*>(state_out + uint64_t(2u) * C + ch0) = b1;
-    }
-}
 
 // qw4_gdn_rmsnorm_gated_v20: RMSNormGated (plain w, sigmoid gate, 3 BF16 roundings) for dim == 128, 8 (row, head)
 // warps per 256-thread block (v0.2 qw4_rmsnorm_gated: one 32-thread block per (row, head) and 2 B strided loads).
@@ -1239,11 +1149,7 @@ __global__ void qw4_gdn_chunk_scan(const float* work, const float* state_in, flo
 cudaError_t launch_gdn_conv(cudaStream_t s, const Qw4GdnConvParams& p, const uint16_t* mixed,
                             const uint16_t* state_in, const uint16_t* w, uint16_t* y, uint16_t* state_out,
                             uint8_t* tape) {
-    if (::stator::qwen4::prefill::detail::gdn_conv_v20_eligible(p, mixed, state_in, w, y, state_out)) {
-        qw4_gdn_conv_tiled_v20<<<dim3(qw4_ceil_div(p.channels / 8u, kQw4ConvV20Threads),
-                                      qw4_ceil_div(p.rows, kQw4ConvV20Rows)),
-                                 dim3(kQw4ConvV20Threads), 0, s>>>(mixed, state_in, w, y, state_out, p);
-    } else if (p.rows >= kQw4ConvFastMinRows && !qw4_gdn_fast_disabled()) {
+    if (p.rows >= kQw4ConvFastMinRows && !qw4_gdn_fast_disabled()) {
         qw4_gdn_conv_tiled<<<dim3(qw4_ceil_div(p.channels, 256u), qw4_ceil_div(p.rows, kQw4ConvTileRows)),
                              dim3(256), 0, s>>>(mixed, state_in, w, y, state_out, tape, p);
     } else {
@@ -1328,16 +1234,6 @@ cudaError_t launch_gdn_chunk(cudaStream_t s, const Qw4GdnChunkParams& p, const u
 
 namespace stator::qwen4::prefill::detail {
 
-bool gdn_conv_v20_eligible(const Qw4GdnConvParams& p, const void* mixed, const void* state_in, const void* w,
-                           const void* y, const void* state_out) noexcept {
-    namespace q4   = ::stator::qwen4::detail;
-    const auto a16 = [](const void* ptr) { return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u; };
-    return p.rows >= q4::kQw4ConvFastMinRows && p.write_tape == 0u && (p.channels % 8u) == 0u &&
-           (p.x_stride % 8u) == 0u && (p.y_stride % 8u) == 0u && a16(mixed) && a16(state_in) && a16(w) && a16(y) &&
-           a16(state_out) && q4::qw4_ceil_div(p.rows, q4::kQw4ConvV20Rows) <= 65535u &&
-           !q4::qw4_gdn_fast_disabled() && gdn_prefill_v2_enabled(); // live env re-read (never cached)
-}
-
 Status launch_gdn_rmsnorm_gated_v20(void* stream, const Qw4GatedNormParams& p, const uint16_t* x, const uint16_t* z,
                                     const uint16_t* w, uint16_t* y) {
     namespace q4 = ::stator::qwen4::detail;
@@ -1367,8 +1263,7 @@ Status gdn_exact_v20_attrs_for_test(uint32_t* max_local, uint32_t* max_regs, uin
         ++n;
         return Status::Ok();
     };
-    Status st = probe(q4::qw4_gdn_conv_tiled_v20, "qw4_gdn_conv_tiled_v20");
-    if (st.ok()) st = probe(q4::qw4_gdn_rmsnorm_gated_v20, "qw4_gdn_rmsnorm_gated_v20");
+    Status st = probe(q4::qw4_gdn_rmsnorm_gated_v20, "qw4_gdn_rmsnorm_gated_v20");
     if (max_local != nullptr) *max_local = mx;
     if (max_regs != nullptr) *max_regs = mr;
     if (n_kernels != nullptr) *n_kernels = n;

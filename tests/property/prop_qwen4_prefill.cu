@@ -36,12 +36,11 @@
 //       b. live env re-read, rows < 32 / out_f32 0-bit == rollback, no-raw_f32 clean fallback, prewarm.
 //       c. LOCAL: 0 for qw4_fp8row_epilogue_bf16_vec8 / qw4_fp8row_epilogue_bf16.
 //   P20 v0.20 GDN prefill V2 (STATOR_NO_V20_GDN_PREFILL_V2, live toggle):
-//       a. qw4_gdn_chunk_{prep,scan}_v20 / conv / rmsnorm V2 kernels: LOCAL 0, REG <= 128, SMEM <= 48 KiB, occupancy.
+//       a. qw4_gdn_chunk_{prep,scan}_v20 / rmsnorm V2 kernels: LOCAL 0, REG <= 128, SMEM <= 48 KiB, occupancy.
 //       c. chunk prep + scan for T in {1,7,31,63,64,65,127,128,129,192,255,256,320,513}, GQA / no-GQA, padded and odd
 //          qkv strides, non-zero S0, NaN-poisoned work: V2 (FP32 U) BITWISE == V1; V1 / V2 vs FP64 reference
 //          (rel <= 2.5e-2), V2 vs V1 (rel <= 1e-2); finite active work, untouched upper slab halves, canaries,
 //          in-place state, 64-split invariance, 4 B-aligned work -> V1 fallback.
-//       d. qw4_gdn_conv_tiled_v20 0-bit == qw4_gdn_conv_tiled (+ exported eligibility proof, fallback shapes).
 //       e. prefill_rmsnorm_gated 0-bit == Qwen4Kernels::rmsnorm_gated; unsupported shapes not handled, y untouched.
 //   P22 v0.20 QSA top-k V2 (STATOR_NO_V20_QSA_TOPK_V2, live toggle) + V1 union tail page_table OOB regression:
 //       a. live env re-read; prefill_qsa_topk not handled (false, err OK, outputs untouched) when disabled by either
@@ -3327,7 +3326,7 @@ void prop_v17_qsa() {
 // =================================================================================================================
 // P20: v0.20 GDN prefill V2 (STATOR_NO_V20_GDN_PREFILL_V2): BF16-packed work slab + cp.async scan (accuracy, V2 with
 // FP32 U BITWISE == V1, NaN-poisoned work, canaries, in-place / split / misaligned-work fallback), and 0-bit
-// qw4_gdn_conv_tiled_v20 / qw4_gdn_rmsnorm_gated_v20 parity with the exact baselines.
+// qw4_gdn_rmsnorm_gated_v20 parity with the exact baseline.
 // =================================================================================================================
 constexpr uint32_t kNanBits = 0x7FC00000u;
 
@@ -3434,8 +3433,8 @@ void prop_v20_gdn_prefill_v2() {
               st.message.c_str());
         uint32_t     ml = 999u, mr = 999u, nk = 0u;
         const Status se = pf::detail::gdn_exact_v20_attrs_for_test(&ml, &mr, &nk);
-        check(se.ok() && nk == 2u && ml == 0u && mr <= 128u,
-              "P20a qw4_gdn_conv_tiled_v20 / qw4_gdn_rmsnorm_gated_v20: LOCAL=%u REG=%u (%s)", ml, mr,
+        check(se.ok() && nk == 1u && ml == 0u && mr <= 128u,
+              "P20a qw4_gdn_rmsnorm_gated_v20: LOCAL=%u REG=%u (%s)", ml, mr,
               se.message.c_str());
     }
 
@@ -3627,63 +3626,6 @@ void prop_v20_gdn_prefill_v2() {
                       guards_ok(wmis) && guards_ok(omis),
                   "P20c T=%u: 4 B-aligned work -> V1 fallback BITWISE == env=1; test hook rejects it", T);
         }
-    }
-
-    // P20d: qw4_gdn_conv_tiled_v20 0-bit == qw4_gdn_conv_tiled (env=1) incl. fallback shapes.
-    struct ConvCase {
-        uint32_t rows, C, xpad, ypad, off, smode;
-    };
-    static constexpr ConvCase kConv[] = {
-        {16u, 1024u, 0u, 0u, 0u, 0u},  {17u, 8192u, 0u, 0u, 0u, 1u},  {31u, 136u, 8u, 16u, 0u, 2u},
-        {33u, 1000u, 0u, 8u, 0u, 0u},  {64u, 2048u, 8u, 0u, 0u, 1u},  {100u, 1024u, 0u, 0u, 0u, 2u},
-        {257u, 8192u, 0u, 0u, 0u, 0u}, {600u, 1024u, 8u, 8u, 0u, 1u}, {65u, 1001u, 0u, 0u, 0u, 0u}, // C % 8 != 0
-        {40u, 1024u, 3u, 0u, 0u, 2u},  {48u, 1024u, 0u, 0u, 2u, 0u},  {15u, 1024u, 0u, 0u, 0u, 1u}, // xs%8 / misaligned / R<16
-    };
-    for (const ConvCase& cc : kConv) {
-        const uint32_t xs = cc.C + cc.xpad, ys = cc.C + cc.ypad;
-        const Buf      mixed = upload(rand_bf16(size_t(cc.rows) * xs + 8u, -4.0f, 4.0f));
-        std::vector<uint16_t> h_st =
-            cc.smode == 0u ? rand_bf16(size_t(3) * cc.C, -2.0f, 2.0f) : std::vector<uint16_t>(size_t(3) * cc.C, 0u);
-        if (cc.smode == 2u) {
-            for (size_t i = 0; i < h_st.size(); ++i) h_st[i] = f2bf((i % 3u == 0u) ? 60.0f : -60.0f); // silu saturation
-        }
-        const Buf st_in = upload(h_st), wv = upload(rand_bf16(size_t(cc.C) * 4u, -1.0f, 1.0f));
-        const uint64_t yb = uint64_t(cc.rows) * ys * 2u, sb = uint64_t(3) * cc.C * 2u;
-        const Buf y1 = make_buf(yb), y2 = make_buf(yb), so1 = make_buf(sb), so2 = make_buf(sb);
-        fill_bytes(y1, 0xEEu);
-        fill_bytes(y2, 0xEEu);
-        auto cargs = [&](const Buf& y, const Buf& so) {
-            GdnConvArgs a{};
-            a.mixed     = mixed.at(cc.off, (uint64_t(cc.rows - 1u) * xs + cc.C) * 2u);
-            a.state_in  = st_in.view();
-            a.w         = wv.view();
-            a.y         = y.view();
-            a.state_out = so.view();
-            a.rows      = cc.rows;
-            a.channels  = cc.C;
-            a.x_stride  = xs;
-            a.y_stride  = ys;
-            return a;
-        };
-        const GdnConvArgs      a2 = cargs(y2, so2);
-        const Qw4GdnConvParams cp{cc.rows, cc.C, xs, ys, 0u, 0u, 0u, 0u};
-        auto elig = [&]() {
-            return pf::detail::gdn_conv_v20_eligible(cp, a2.mixed.dev_ptr<const uint16_t>(),
-                                                     a2.state_in.dev_ptr<const uint16_t>(),
-                                                     a2.w.dev_ptr<const uint16_t>(), a2.y.dev_ptr<const uint16_t>(),
-                                                     a2.state_out.dev_ptr<const uint16_t>());
-        };
-        const bool want = cc.rows >= 16u && (cc.C % 8u) == 0u && (xs % 8u) == 0u && (ys % 8u) == 0u && cc.off == 0u;
-        setenv(pf::kGdnPrefillV2DisableEnv, "1", 1);
-        const bool   elig_off = elig();
-        const Status e1       = run_frame([&](CudaStream& s) { return K().gdn_conv(s, cargs(y1, so1)); });
-        unsetenv(pf::kGdnPrefillV2DisableEnv);
-        const bool   elig_on = elig();
-        const Status e2      = run_frame([&](CudaStream& s) { return K().gdn_conv(s, a2); });
-        check(e1.ok() && e2.ok() && !elig_off && elig_on == want && same(y1, y2, yb) && same(so1, so2, sb) &&
-                  guards_ok(y1) && guards_ok(y2) && guards_ok(so1) && guards_ok(so2) && guards_ok(mixed),
-              "P20d conv rows=%u C=%u xs=%u ys=%u off=%u state=%u: V2 %s, y + state_out 0-bit == V1", cc.rows, cc.C,
-              xs, ys, cc.off, cc.smode, want ? "taken" : "fallback");
     }
 
     // P20e: prefill_rmsnorm_gated (qw4_gdn_rmsnorm_gated_v20) 0-bit == Qwen4Kernels::rmsnorm_gated; not-taken cases

@@ -101,7 +101,6 @@ bool qsa_row512_enabled() noexcept;
 // toggle it live with setenv / unsetenv in one process. Gates, all at launch time:
 //   * qw4_gdn_chunk_{prep,scan}_v20 (BF16 tensor-core chunk prep / scan with a fully BF16-packed `work` slab and a
 //     cp.async.cg double-buffered scan) inside prefill_gdn_chunk (V1 = the v0.17 qw4_gdn_chunk_*_bf16_tc pair);
-//   * qw4_gdn_conv_tiled_v20 (8 channels / thread, 16 B IO; 0-bit == qw4_gdn_conv_tiled) inside Qwen4Kernels::gdn_conv;
 //   * prefill_rmsnorm_gated (qw4_gdn_rmsnorm_gated_v20; 0-bit == Qwen4Kernels::rmsnorm_gated).
 bool gdn_prefill_v2_enabled() noexcept;
 
@@ -350,13 +349,7 @@ Status gdn_v20_attrs_for_test(GdnV20Attrs* out);
 Status launch_gdn_rmsnorm_gated_v20(void* stream, const Qw4GatedNormParams& p, const uint16_t* x, const uint16_t* z,
                                     const uint16_t* w, uint16_t* y);
 
-// The single predicate Qwen4Kernels::gdn_conv uses to pick qw4_gdn_conv_tiled_v20 (qw4_gdn_exact.cu): rows >= 16, no
-// tape, channels / x_stride / y_stride multiples of 8, every pointer 16 B aligned, STATOR_NO_V11_GDN_FAST clear and
-// STATOR_NO_V20_GDN_PREFILL_V2 clear (re-read per call). Exported so tests can prove which kernel ran.
-bool gdn_conv_v20_eligible(const Qw4GdnConvParams& p, const void* mixed, const void* state_in, const void* w,
-                           const void* y, const void* state_out) noexcept;
-
-// localSizeBytes / numRegs of qw4_gdn_conv_tiled_v20 + qw4_gdn_rmsnorm_gated_v20 (qw4_gdn_exact.cu).
+// localSizeBytes / numRegs of qw4_gdn_rmsnorm_gated_v20 (qw4_gdn_exact.cu).
 Status gdn_exact_v20_attrs_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* n_kernels);
 
 } // namespace detail
