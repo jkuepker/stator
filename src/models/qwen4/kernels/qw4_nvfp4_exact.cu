@@ -3109,9 +3109,11 @@ __device__ __forceinline__ void qw4n_v20_gemv_rows(uint4* sx, const uint16_t* x,
         qw4n_v20_gemv_ep[1]  = pr.y_stride;
         qw4n_v20_gemv_ep[2]  = blk0;
         qw4n_v20_gemv_ep[3]  = __float_as_uint((pr.s_tensor != nullptr) ? pr.s_tensor[0] : pr.tensor_scale);
+        if constexpr (NR == 7u) { // qw4n_v20_gemv_dot only (see below)
 #pragma unroll
-        for (uint32_t a = 0u; a < NR; ++a) { // == xc.xg + xof(a) (kQw4V16XGlb row bases)
-            qw4n_v20_gemv_xrow[a] = reinterpret_cast<uint64_t>(x + uint64_t(a) * p.x_stride);
+            for (uint32_t a = 0u; a < NR; ++a) { // == xc.xg + xof(a) (kQw4V16XGlb row bases)
+                qw4n_v20_gemv_xrow[a] = reinterpret_cast<uint64_t>(x + uint64_t(a) * p.x_stride);
+            }
         }
     }
     const Qw4nV18XoffStride xof{p.x_stride}; // row a at a * x_stride (kQw4V16XGlb only)
@@ -3121,7 +3123,14 @@ __device__ __forceinline__ void qw4n_v20_gemv_rows(uint4* sx, const uint16_t* x,
     }
     const Qw4nV16X xc = qw4n_v18_xsrc<NR>(sx, x, xof, p.k);
     float          v[1][1][NR];
-    qw4n_v20_gemv_dot<NR>(row, xc, xof, mode, li, L, pf, v);
+    // Per-NR engine (spark2 cuobjdump, both BITWISE == the rows-5..6 x-outer path): NR = 7 is STACK:0 only with
+    // qw4n_v20_gemv_dot (+ qw4n_v20_gemv_xrow); NR = 8 is STACK:0 only with qw4n_v19_dot (6a9ebfd codegen, no
+    // qw4n_v20_gemv_xrow reference: the v20 engine tips it to STACK:16).
+    if constexpr (NR == 7u) {
+        qw4n_v20_gemv_dot<NR>(row, xc, xof, mode, li, L, pf, v);
+    } else {
+        qw4n_v19_dot<1u, NR>(row, xc, xof, mode, li, L, pf, v);
+    }
     if (li != 0u) {
         return; // only group lane 0 holds the row totals
     }
