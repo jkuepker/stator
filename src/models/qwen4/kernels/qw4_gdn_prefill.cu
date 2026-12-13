@@ -2239,35 +2239,30 @@ __global__ void qw4_gdn_chunk_scan_v20(const float* work, const float* state_in,
         }
     }
 
+    // v0.20.0 register budget (128 threads, __launch_bounds__(128, 4) => <= 128 regs): only s[32] + acc[16] + MMA
+    // fragments live across the tile loop. U is NOT held in registers across the W S MMAs (that cost 8 / 16 live regs
+    // and spilled 8 / 48 B): kPackU streams it by cp.async into tg_vn, !kPackU (test-only) loads it at point of use;
+    // the chunk's work base pointer and gamma_63 are re-derived where needed.
     float acc[4][4];
     for (uint32_t ch = 0u; ch < p.n_chunks; ++ch) {
-        const float* wk    = work + (uint64_t(ch) * p.hv + j) * QW4_GDN_WORK_FLOATS;
-        const float  glast = wk[QW4_GDN_WORK_GAMMA + C - 1u];
-        // U prefetch: ur[ns] = {row ra pair, row rb pair} (packed BF16) or {ra.x, ra.y, rb.x, rb.y} (FP32 bits).
-        uint32_t ur[4][4];
-#pragma unroll
-        for (uint32_t ns = 0u; ns < 4u; ++ns) {
-            const uint32_t col = v_base + ns * 8u + tig * 2u;
-            if constexpr (kPackU) {
-                const uint16_t* U16 = reinterpret_cast<const uint16_t*>(wk + QW4_GDN_WORK_U);
-                ur[ns][0]           = *reinterpret_cast<const uint32_t*>(U16 + ra * QW4_GDN_DV + col);
-                ur[ns][1]           = *reinterpret_cast<const uint32_t*>(U16 + rb * QW4_GDN_DV + col);
-                ur[ns][2]           = 0u;
-                ur[ns][3]           = 0u;
-            } else {
-                const float* Uf = wk + QW4_GDN_WORK_U;
-                const float2 ua = *reinterpret_cast<const float2*>(Uf + ra * QW4_GDN_DV + col);
-                const float2 ub = *reinterpret_cast<const float2*>(Uf + rb * QW4_GDN_DV + col);
-                ur[ns][0]       = __float_as_uint(ua.x);
-                ur[ns][1]       = __float_as_uint(ua.y);
-                ur[ns][2]       = __float_as_uint(ub.x);
-                ur[ns][3]       = __float_as_uint(ub.y);
-            }
-        }
-
         // ---- 1. V_new = U - W S  (tiles 0, 1)
         qw4gp_zero44(acc);
         qw4gp_v20_step(tg_ring, work, p.hv, j, true, ch, 1u, tid);
+        if constexpr (kPackU) {
+            // BF16 U slice [64][32] -> tg_vn[t][0..31] (free: the barrier just passed retired the previous chunk's
+            // V_new reads). Its own group, drained by the wait_group 0 + barrier of the tile-1 step; each thread later
+            // reads exactly the 32-bit words it overwrites with V_new, so the in-place reuse is race-free.
+            const float*    Uf  = work + (uint64_t(ch) * p.hv + j) * QW4_GDN_WORK_FLOATS + QW4_GDN_WORK_U;
+            const uint16_t* U16 = reinterpret_cast<const uint16_t*>(Uf) + v_base;
+#pragma unroll
+            for (uint32_t p2 = 0u; p2 < 2u; ++p2) {
+                const uint32_t e   = tid + p2 * 128u;
+                const uint32_t row = e >> 2;
+                const uint32_t ck  = e & 3u;
+                qw4gp_cp_async16(&tg_vn[row][ck * 8u], U16 + row * QW4_GDN_DV + ck * 8u);
+            }
+            qw4gp_cp_async_commit();
+        }
         qw4gp_v20_mma_a_tile(acc, tg_ring[ch & 1u], tg_sb, 0u, 64u, m0, lane);
         qw4gp_v20_step(tg_ring, work, p.hv, j, true, ch, 2u, tid);
         qw4gp_v20_mma_a_tile(acc, tg_ring[(ch + 1u) & 1u], tg_sb, 64u, 64u, m0, lane);
@@ -2276,15 +2271,21 @@ __global__ void qw4_gdn_chunk_scan_v20(const float* work, const float* state_in,
             const uint32_t ca = ns * 8u + tig * 2u;
             float          uax, uay, ubx, uby;
             if constexpr (kPackU) {
-                uax = __uint_as_float(ur[ns][0] << 16);
-                uay = __uint_as_float(ur[ns][0] & 0xFFFF0000u);
-                ubx = __uint_as_float(ur[ns][1] << 16);
-                uby = __uint_as_float(ur[ns][1] & 0xFFFF0000u);
+                const uint32_t ua = *reinterpret_cast<const uint32_t*>(&tg_vn[ra][ca]);
+                const uint32_t ub = *reinterpret_cast<const uint32_t*>(&tg_vn[rb][ca]);
+                uax               = __uint_as_float(ua << 16);
+                uay               = __uint_as_float(ua & 0xFFFF0000u);
+                ubx               = __uint_as_float(ub << 16);
+                uby               = __uint_as_float(ub & 0xFFFF0000u);
             } else {
-                uax = __uint_as_float(ur[ns][0]);
-                uay = __uint_as_float(ur[ns][1]);
-                ubx = __uint_as_float(ur[ns][2]);
-                uby = __uint_as_float(ur[ns][3]);
+                const float* Uf =
+                    work + (uint64_t(ch) * p.hv + j) * QW4_GDN_WORK_FLOATS + QW4_GDN_WORK_U + v_base + ca;
+                const float2 ua = *reinterpret_cast<const float2*>(Uf + ra * QW4_GDN_DV);
+                const float2 ub = *reinterpret_cast<const float2*>(Uf + rb * QW4_GDN_DV);
+                uax             = ua.x;
+                uay             = ua.y;
+                ubx             = ub.x;
+                uby             = ub.y;
             }
             *reinterpret_cast<uint32_t*>(&tg_vn[ra][ca]) =
                 qw4gp_u16p(qw4_f2bf(__fsub_rn(uax, acc[ns][0])), qw4_f2bf(__fsub_rn(uay, acc[ns][1])));
@@ -2300,6 +2301,8 @@ __global__ void qw4_gdn_chunk_scan_v20(const float* work, const float* state_in,
         qw4gp_v20_mma_a_tile(acc, tg_ring[(ch + 1u) & 1u], tg_sb, 64u, 64u, m0, lane);
         qw4gp_v20_step(tg_ring, work, p.hv, j, true, ch, 5u, tid);
         qw4gp_v20_mma_a_tile(acc, tg_ring[ch & 1u], tg_vn, 0u, (warp + 1u) * 16u, m0, lane); // Aqk lower-triangular
+        // gamma_63 load issued here so its latency overlaps the output stores (1 live reg, not one across the chunk).
+        const float glast = work[(uint64_t(ch) * p.hv + j) * QW4_GDN_WORK_FLOATS + QW4_GDN_WORK_GAMMA + C - 1u];
         {
             const uint32_t ta = ch * C + ra;
             const uint32_t tb = ch * C + rb;
