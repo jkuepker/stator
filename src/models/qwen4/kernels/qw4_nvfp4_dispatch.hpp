@@ -143,28 +143,6 @@
 //     neutral for every R; G0 / T = 0 spec parity hold either way. The V2 rows 7..8 kernels stage at most
 //     kNvfp4V20DynSmemMax (46 KiB) of activations (static + dynamic SMEM <= 48 KiB, no opt-in); larger R * k * 2 read
 //     activations from global memory (kQw4V16XGlb: the same values, so the same bits).
-//   v0.21 Wave 2 MULTI_V18 (c = 1 `--spec mtp` decode / verify; same spelling as the v0.18.0 flags: set && != "0"
-//   disables, re-read via std::getenv on EVERY launch, never cached):
-//   * STATOR_NO_V20_GEMV_MULTI_V18 = ... launch_nvfp4_gemv_v16 (nvfp4_gemv_exact / nvfp4_gemv_multi_exact, rows 1..8,
-//     V2 rows live) keeps the v0.18.0 - v0.20 split: V2 partitions (L <= 32) in qw4_nvfp4_gemv_v18<R> plus a SECOND,
-//     staging v0.9.0 `qw4_nvfp4_gemv_v16<R, true>` launch for the wide (L = 64 / 128 / 256: n <= 512 at k >= 2048,
-//     e.g. the Qwen4 full-attention k / v projections, n = 512 at D = 2048) partitions. With the flag unset, every
-//     launch that has at least one wide partition runs `qw4_nvfp4_gemv_multi_v18<R>` instead:
-//       - rows 1..4 (no 2-byte-aligned L <= 32 partition): ONE launch over the union of all partitions' blocks
-//         (kNvfp4MultiV18RouteFused); a block of an L <= 32 partition runs a verbatim copy of the qw4_nvfp4_gemv_v18<R>
-//         body, a block of a wide partition the half-quarter __ldg wide body (below);
-//       - rows 5..8 (or a 2-byte-aligned L <= 32 partition present): the UNCHANGED qw4_nvfp4_gemv_v18<R> launch for the
-//         V2 partitions + a wide-only `qw4_nvfp4_gemv_multi_v18<R>` launch (+ the v0.9.0 launch for the misaligned rest)
-//         (kNvfp4MultiV18RouteSplit). spark2 (#350 / #351): fusing the rows 5..6 x-outer V2 body (or the v0.9.0 body's
-//         NR 64-bit row offsets at rows 7..8) next to the wide engine spilled 8..48 B under __launch_bounds__(256, 2).
-//     Wide partitions never stage activations (the v0.9.0 launch staged R * k for only 256 / L output rows per block,
-//     e.g. 24 KiB at R = 3 / k = 2048 for 4 rows) and keep every per-row value: lane li of an L-lane group owns chunks
-//     li, li + L, ... (ascending), acc0 / acc1 fmaf chains over chunk elements 0..15 / 16..31 (half-quarter order: 4
-//     dequantized weights + 4 activations at a time, the same ascending per-chain sequence), v = __fadd_rn(acc0, acc1),
-//     qw4_warp_sum, ascending per-warp __shared__ sum, y = rA(s_t * v) (+ the unchanged HcWrite / F32 epilogue); row
-//     bases and the epilogue metadata live in __shared__ (nothing of the partition held across the chunk loop).
-//     Dynamic SMEM <= kNvfp4V20DynSmemMax (static + dynamic <= 48 KiB, never an opt-in). BITWISE identical to the
-//     rollback for every R, so G0 (row r of an R-row call == the 1-row call) and T = 0 spec parity hold either way.
 //
 // nvfp4_moe_mma calling convention (identical to prefill::prefill_moe_layer):
 //
@@ -219,7 +197,6 @@ inline constexpr const char* kNvfp4GemvV2DisableEnv   = "STATOR_NO_V18_NVFP4_GEM
 inline constexpr const char* kMoeExactV2DisableEnv    = "STATOR_NO_V18_MOE_EXACT_V2";     // v0.18.0 V2 routed experts R<=4
 inline constexpr const char* kR56V18ExactDisableEnv   = "STATOR_NO_V19_R56_V18_EXACT";    // v0.19.0 V2 / exact-R rows 5..6
 inline constexpr const char* kR78V18ExactDisableEnv   = "STATOR_NO_V20_R78_V18_EXACT";    // v0.20 V2 / exact-R rows 7..8
-inline constexpr const char* kGemvMultiV18DisableEnv  = "STATOR_NO_V20_GEMV_MULTI_V18";   // v0.21 wide-partition V2 GEMV
 
 // MoE grouped-GEMM / Warp-GEMV tile geometry:
 //   rows <= 32:          tile_m = 4  (grouped Warp-GEMV; falls back to BM=16 when STATOR_NO_V06_MOE_GROUPED_GEMV=1)
@@ -286,8 +263,6 @@ bool moe_exact_v2_enabled() noexcept;  // !STATOR_NO_V18_MOE_EXACT_V2
 bool r56_v18_exact_enabled() noexcept; // !STATOR_NO_V19_R56_V18_EXACT
 // v0.20 rollback flag (same spelling as the v0.18.0 flags: set && != "0" disables; re-read on every call).
 bool r78_v18_exact_enabled() noexcept; // !STATOR_NO_V20_R78_V18_EXACT
-// v0.21 Wave 2 rollback flag (same spelling as the v0.18.0 flags: set && != "0" disables; re-read on every call).
-bool gemv_multi_v18_enabled() noexcept; // !STATOR_NO_V20_GEMV_MULTI_V18
 
 // ---------------------------------------------------------------------------------------------------------------
 // Weights
@@ -847,58 +822,6 @@ static_assert(nvfp4_v2_rows_ok(4, false, false) && !nvfp4_v2_rows_ok(5, false, t
                   !nvfp4_v2_rows_ok(0, true, true),
               "v0.20 per-R V2 eligibility: each rollback flag owns exactly its rows");
 
-// v0.21 Wave 2 MULTI_V18 (STATOR_NO_V20_GEMV_MULTI_V18 rollback; see the header comment). `qw4_nvfp4_gemv_multi_v18<R>`
-// serves "wide" partitions (L = nvfp4_v16_lanes(n, k) in 64..256: 256 / L output rows per block, N = 1, __ldg
-// activations) and, for rows 1..kNvfp4MultiV18FusedMaxRows only, also the V2 (L <= 32) partitions of the same launch
-// (nvfp4_v18_rows_per_block(L, nvfp4_v18_gemv_n(R)) rows per block, the qw4_nvfp4_gemv_v18<R> body).
-inline constexpr uint32_t kNvfp4MultiV18FusedMaxRows = kNvfp4V18MaxRows; // rows 5..8: split launches (see header)
-inline constexpr uint32_t kNvfp4MultiV18RouteLegacy  = 0u; // v0.20 launch sequence (flag set / no wide partition)
-inline constexpr uint32_t kNvfp4MultiV18RouteFused   = 1u; // ONE qw4_nvfp4_gemv_multi_v18<R> launch
-inline constexpr uint32_t kNvfp4MultiV18RouteSplit   = 2u; // v18<R> (V2) + multi_v18<R> (wide) [+ v16 (misaligned)]
-
-// Wide partition: more than one warp per output row (never produced for k < 2048; nvfp4_v16_lanes <= 256).
-inline constexpr bool nvfp4_multi_v18_wide_lanes(uint32_t lanes) noexcept {
-    return lanes > kNvfp4V18MaxLanes && lanes <= kNvfp4V16Threads && (lanes & (lanes - 1u)) == 0u;
-}
-
-// Output rows per qw4_nvfp4_gemv_multi_v18<rows> block of a partition with `lanes` lanes per row (== the kernel's
-// per-branch n0 mapping: V2 branch N = nvfp4_v18_gemv_n(rows) rows per lane group, wide branch N = 1).
-inline constexpr uint32_t nvfp4_multi_v18_rows_per_block(uint32_t lanes, uint32_t rows) noexcept {
-    return nvfp4_v18_lanes_ok(lanes) ? nvfp4_v18_rows_per_block(lanes, nvfp4_v18_gemv_n(rows)) : kNvfp4V16Threads / lanes;
-}
-
-// Launch route of one rows-1..8 V2-live GEMV launch: n_wide wide partitions, n_misaligned L <= 32 partitions whose
-// block scales are not 4-byte aligned (they keep the v0.9.0 kernel), `enabled` = gemv_multi_v18_enabled().
-inline constexpr uint32_t nvfp4_multi_v18_route(uint32_t rows, uint32_t n_wide, uint32_t n_misaligned,
-                                                bool enabled) noexcept {
-    if (!enabled || n_wide == 0u || rows == 0u || rows > kNvfp4V20MaxRows) {
-        return kNvfp4MultiV18RouteLegacy;
-    }
-    return (rows <= kNvfp4MultiV18FusedMaxRows && n_misaligned == 0u) ? kNvfp4MultiV18RouteFused
-                                                                       : kNvfp4MultiV18RouteSplit;
-}
-
-static_assert(nvfp4_multi_v18_wide_lanes(64) && nvfp4_multi_v18_wide_lanes(256) && !nvfp4_multi_v18_wide_lanes(32) &&
-                  !nvfp4_multi_v18_wide_lanes(2) && !nvfp4_multi_v18_wide_lanes(512) &&
-                  nvfp4_multi_v18_wide_lanes(nvfp4_v16_lanes(512, 2048)) &&
-                  !nvfp4_multi_v18_wide_lanes(nvfp4_v16_lanes(8192, 2048)),
-              "v0.21 wide partitions: L = 64..256 (Qwen4 full-attention k / v: n = 512 at D = 2048 => L = 64)");
-static_assert(nvfp4_multi_v18_rows_per_block(64, 3) == 4 && nvfp4_multi_v18_rows_per_block(256, 8) == 1 &&
-                  nvfp4_multi_v18_rows_per_block(32, 3) == 16 && nvfp4_multi_v18_rows_per_block(32, 6) == 8 &&
-                  nvfp4_multi_v18_rows_per_block(8, 1) == 64,
-              "v0.21 multi_v18 block geometry");
-static_assert(nvfp4_multi_v18_route(3, 2, 0, true) == kNvfp4MultiV18RouteFused &&
-                  nvfp4_multi_v18_route(4, 1, 0, true) == kNvfp4MultiV18RouteFused &&
-                  nvfp4_multi_v18_route(5, 1, 0, true) == kNvfp4MultiV18RouteSplit &&
-                  nvfp4_multi_v18_route(6, 1, 0, true) == kNvfp4MultiV18RouteSplit &&
-                  nvfp4_multi_v18_route(7, 1, 0, true) == kNvfp4MultiV18RouteSplit &&
-                  nvfp4_multi_v18_route(3, 1, 1, true) == kNvfp4MultiV18RouteSplit &&
-                  nvfp4_multi_v18_route(3, 0, 0, true) == kNvfp4MultiV18RouteLegacy &&
-                  nvfp4_multi_v18_route(3, 2, 0, false) == kNvfp4MultiV18RouteLegacy &&
-                  nvfp4_multi_v18_route(9, 2, 0, true) == kNvfp4MultiV18RouteLegacy &&
-                  kNvfp4MultiV18FusedMaxRows == 4u,
-              "v0.21 multi_v18 routes: fused rows 1..4, split rows 5..8 / misaligned V2 partitions, legacy otherwise");
-
 // v0.12.0 single-weight-read 9..16-row vec16 kernels: lanes L <= 32 stage R rows x 32 chunks (R * 2 KiB), L = 64
 // stages 8-row halves x 64 chunks (32 KiB). L >= 128 is not handled (v0.11.0 path). Always <= 32 KiB: no opt-in.
 inline constexpr uint32_t kNvfp4B16SmemBytes = 32768;
@@ -1022,15 +945,6 @@ Status nvfp4_exact_v19_local_bytes_for_test(uint32_t* max_local, uint32_t* max_r
 // qw4_nvfp4_gemv_v18<7 | 8> + qw4_nvfp4_moe_{gate_up,down}_v18<7 | 8> + qw4_nvfp4_{gemv,swiglu}_v16<7, true>
 // (8 kernels), max numRegs over the 6 V2 (__launch_bounds__(256, 2)) kernels only, and how many were inspected.
 Status nvfp4_exact_v20_local_bytes_for_test(uint32_t* max_local, uint32_t* max_regs_v2, uint32_t* n_kernels);
-// Test-only (v0.21 MULTI_V18 `LOCAL: 0` + `REG <= 128` + SMEM runtime evidence): cudaFuncAttributes of
-// qw4_nvfp4_gemv_multi_v18<1..8> (8 kernels): max localSizeBytes, max numRegs, max sharedSizeBytes (static) and how many
-// were inspected. CudaError on an attribute failure.
-Status nvfp4_exact_multi_v18_attrs_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
-                                            uint32_t* n_kernels);
-// Test-only (v0.21): the kNvfp4MultiV18Route* launch_nvfp4_gemv_v16 takes for `p` under the LIVE environment
-// (STATOR_NO_V20_GEMV_MULTI_V18 and every flag the launcher reads) and the dynamic SMEM bytes of the
-// qw4_nvfp4_gemv_multi_v18 launch (0 when that kernel is not launched). Host-only, launches nothing.
-Status nvfp4_gemv_multi_v18_route_for_test(const Qw4Nvfp4V16GemvParams& p, uint32_t* route, uint32_t* multi_smem);
 
 bool device_supports_hw_fp4_mma() noexcept;
 
