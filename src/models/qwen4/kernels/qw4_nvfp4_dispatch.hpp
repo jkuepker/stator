@@ -143,6 +143,28 @@
 //     neutral for every R; G0 / T = 0 spec parity hold either way. The V2 rows 7..8 kernels stage at most
 //     kNvfp4V20DynSmemMax (46 KiB) of activations (static + dynamic SMEM <= 48 KiB, no opt-in); larger R * k * 2 read
 //     activations from global memory (kQw4V16XGlb: the same values, so the same bits).
+//   v0.22.0 native sm_121a mxf4nvf4 MoE (rows > 1024; both flags re-read via std::getenv on EVERY launch, never
+//   cached in a static; NOT bitwise neutral: a different, more accurate activation quantisation than W4A8):
+//   * STATOR_NO_V22_MXF4_MOE (v0.18.0 spelling: set && != "0" disables, i.e. unset / "0" => V22; "1", "yes", "true",
+//     "on", "", "false", "2" ... => rollback) = ... launch_nvfp4_moe_experts_mma keeps the v0.20.0 W4A8 V2 path
+//     (ring_bm64_v2 + down_ares_bm64, or whatever the v0.10 / v0.17 / v0.20 flags select) instead of the V22 path:
+//       (A1) `qw4_nvfp4_mxf4_quant_rows_v22<T>` quantises x [rows, D] ONCE per token row into T residual terms of
+//            packed E2M1 + UE4M3 block-16 scales + one FP32 power-of-2 row scale (staged at align16(y), like V2);
+//       (B1) `qw4_nvfp4_moe_mma_fp4_ring_bm64_v22<gate_up, T>`: BM = 64, 2 (M) x 4 (N) warps, 3-stage cp.async ring of
+//            the pre-quantised A + the RAW NVFP4_G16 weights (zero weight conversion), one barrier per k-tile, native
+//            `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` (block scales applied in hardware),
+//            SwiGLU epilogue -> h [P, I];
+//       (A2) the same quantiser on h [P, I] IN PLACE (row p's record stays inside row p's own 2 * I bytes);
+//       (B2) T <= 2: `qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<T>` (64 x 512 quantised A tile resident in SMEM across
+//            n_group = 8 BN = 128 N-blocks, cp.async B ring crossing N-block boundaries, one barrier per k-tile);
+//            T == 3: `qw4_nvfp4_moe_mma_fp4_ring_bm64_v22<down, 3>`. Weighted epilogue -> y [P, D].
+//     Eligibility (else the W4A8 path runs exactly as in v0.21.0): flag unset, !hw_fp4_mma_enabled(), W4A8 MoE
+//     enabled (STATOR_NO_V10_MOE_W4A8 unset), sm_120+, BM = 64 tiles (rows > 1024), d_ff == 512, d_model % 64 == 0,
+//     preserve_h == false (nvfp4_moe_mma always passes false), 16-byte aligned weights / h, 4-byte aligned gate / up /
+//     down block scales, and the x staging area fits in y disjoint from x and h.
+//   * STATOR_V22_MXF4_TERMS = "1" | "2" | "3" selects T (activation residual terms; MMAs per k-tile = T). Exactly the
+//     single characters '1', '2', '3' select 1 / 2 / 3; unset, empty or ANY other value ("0", "4", "12", " 1", "x")
+//     selects the default 2.
 //
 // nvfp4_moe_mma calling convention (identical to prefill::prefill_moe_layer):
 //
@@ -197,6 +219,10 @@ inline constexpr const char* kNvfp4GemvV2DisableEnv   = "STATOR_NO_V18_NVFP4_GEM
 inline constexpr const char* kMoeExactV2DisableEnv    = "STATOR_NO_V18_MOE_EXACT_V2";     // v0.18.0 V2 routed experts R<=4
 inline constexpr const char* kR56V18ExactDisableEnv   = "STATOR_NO_V19_R56_V18_EXACT";    // v0.19.0 V2 / exact-R rows 5..6
 inline constexpr const char* kR78V18ExactDisableEnv   = "STATOR_NO_V20_R78_V18_EXACT";    // v0.20 V2 / exact-R rows 7..8
+inline constexpr const char* kV22Mxf4MoeDisableEnv    = "STATOR_NO_V22_MXF4_MOE";         // v0.22 mxf4nvf4 MoE rollback
+inline constexpr const char* kV22Mxf4TermsEnv         = "STATOR_V22_MXF4_TERMS";          // v0.22 activation terms 1..3
+inline constexpr uint32_t    kV22Mxf4DefaultTerms     = 2;
+inline constexpr uint32_t    kV22Mxf4MaxTerms         = 3;
 
 // MoE grouped-GEMM / Warp-GEMV tile geometry:
 //   rows <= 32:          tile_m = 4  (grouped Warp-GEMV; falls back to BM=16 when STATOR_NO_V06_MOE_GROUPED_GEMV=1)
@@ -263,6 +289,12 @@ bool moe_exact_v2_enabled() noexcept;  // !STATOR_NO_V18_MOE_EXACT_V2
 bool r56_v18_exact_enabled() noexcept; // !STATOR_NO_V19_R56_V18_EXACT
 // v0.20 rollback flag (same spelling as the v0.18.0 flags: set && != "0" disables; re-read on every call).
 bool r78_v18_exact_enabled() noexcept; // !STATOR_NO_V20_R78_V18_EXACT
+// v0.22.0 native mxf4nvf4 MoE (see the header comment). Both re-read their environment variable on EVERY call (never
+// cached in a static). v22_mxf4_moe_enabled: STATOR_NO_V22_MXF4_MOE unset or "0" => true; any other value (including
+// "" / "false" / "no") => false. v22_mxf4_terms: STATOR_V22_MXF4_TERMS exactly "1" / "2" / "3" => 1 / 2 / 3, anything
+// else (unset, "", "0", "4", "12", ...) => kV22Mxf4DefaultTerms (2).
+bool     v22_mxf4_moe_enabled() noexcept;
+uint32_t v22_mxf4_terms() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Weights
@@ -1011,6 +1043,7 @@ struct Nvfp4GroupLaunch {
     uint16_t*       h         = nullptr; // BF16 [P, I]
     // BF16 [P, D]. MUST NOT alias `x`: when rows > 32, top_k >= 2, and `hw_fp4_mma_enabled()`, `launch_nvfp4_moe_experts_mma`
     // temporarily stages pre-quantized `x` activations inside `[y, y + rows * D * 2 + rows * 4 + 15]` before `down` writes `y`.
+    // (v0.20 W4A8 V2 / v0.22 V22 stage x inside y too, only when the staging area is checked disjoint from x and h.)
     uint16_t*       y         = nullptr;
     void*           ws        = nullptr; // nvfp4_group_ws_bytes()
     uint32_t        rows      = 0;
@@ -1018,7 +1051,7 @@ struct Nvfp4GroupLaunch {
     uint32_t        n_experts = 0;
     uint32_t        d_model    = 0;
     uint32_t        d_ff       = 0;
-    bool            preserve_h = true; // when false, `h` may be quantized in-place for down projection
+    bool            preserve_h = true; // when false, `h` may be quantized in-place for down projection (V22 needs false)
 };
 Status launch_nvfp4_moe_experts_mma(void* stream, const Nvfp4GroupLaunch& m);
 
@@ -1041,6 +1074,54 @@ Status launch_nvfp4_moe_w4a8_bm64_for_test(void* stream, const Nvfp4GroupLaunch&
 // `qw4_nvfp4_moe_mma_w4a8_ring_bm64<true|false>` + `qw4_nvfp4_moe_mma_w4a8_down_ares_bm64` (3 kernels), and the
 // minimum cudaOccupancyMaxActiveBlocksPerMultiprocessor at 256 threads / 0 dynamic SMEM over the same kernels.
 Status nvfp4_mma_v17_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels, uint32_t* min_blocks_per_sm);
+
+// v0.22.0 mxf4nvf4 MoE pre-quantised activation record (T = terms in 1..3, K % 64 == 0, nk = K / 64). Per row:
+//   aq: nk * T * 32 bytes   [kt][t][32 B] packed E2M1 (element k of the k-tile in nibble k & 1 of byte k / 2, the
+//                           NVFP4_G16 weight nibble order), 16-byte aligned per (kt, t)
+//   as: nk * T * 4 bytes    [kt][t] UE4M3 block-16 scales of the 4 blocks of the k-tile (block j in byte j)
+//   sr: 4 bytes             FP32 power-of-2 row scale (qNaN for a non-finite row, 0 for an all-zero row)
+// Planar staging (x in y, test scratch): aq [rows][nk*T*32] | as [rows][nk*T*4] | sr [rows]. In place (h, row p's
+// record inside row p's own 2 * K bytes): aq at p * 2K, as at p * 2K + nk*T*32, sr at p * 2K + nk*T*36.
+inline constexpr uint64_t nvfp4_v22_mxf4_row_bytes(uint32_t k_dim, uint32_t terms) noexcept {
+    return (uint64_t(k_dim) / kNvfp4MoeTileK) * terms * 36u + 4u;
+}
+inline constexpr uint64_t nvfp4_moe_v22_mxf4_scratch_bytes(uint32_t rows, uint32_t k_dim, uint32_t terms) noexcept {
+    return uint64_t(rows) * nvfp4_v22_mxf4_row_bytes(k_dim, terms);
+}
+// Byte-fit proofs: in place at the Qwen4 I = 512 for every T (868 <= 1024 B / row at T = 3), and the planar x staging
+// inside y [P, D] BF16 for every T and top_k >= 1 at Qwen4 D = 2048 (3460 + 15 <= 4096 B / row) and the smallest D.
+static_assert(nvfp4_v22_mxf4_row_bytes(512u, 3u) == 868u && nvfp4_v22_mxf4_row_bytes(512u, 3u) <= 512u * 2u,
+              "v0.22 in-place h record fits row p's own 2 * I bytes at I = 512 for T <= 3");
+static_assert(nvfp4_v22_mxf4_row_bytes(2048u, 3u) == 3460u && nvfp4_v22_mxf4_row_bytes(2048u, 3u) + 15u <= 2048u * 2u,
+              "v0.22 planar x staging fits y even at top_k = 1, T = 3, D = 2048");
+static_assert(nvfp4_v22_mxf4_row_bytes(64u, 3u) <= 64u * 2u, "v0.22 record <= 2 K bytes for every K % 64 == 0");
+
+// v0.22.0 down variants of launch_nvfp4_moe_v22_mxf4_for_test.
+inline constexpr uint32_t kNvfp4V22DownRing    = 0; // h -> planar scratch, ring_bm64_v22<down, T> (any K % 64 == 0)
+inline constexpr uint32_t kNvfp4V22DownAres    = 1; // h -> planar scratch, down_ares_bm64_v22<T> (K == 512, T <= 2)
+inline constexpr uint32_t kNvfp4V22DownInPlace = 2; // h quantised IN PLACE (m.h clobbered), then the production kernel
+                                                    // (down_ares for K == 512 && T <= 2, else ring); no scratch used
+
+// Test-only (v0.22.0): ONE expert-grouped V22 projection for ANY rows with an explicit `terms` (1..3; env flags
+// ignored): memset + count (zeroes the m.y rows of invalid expert ids) + scan (tile_m = 64) + scatter + the projection.
+//   gate_up: x [rows, d_model] -> planar record in `scratch` -> ring_bm64_v22<gate_up> -> m.h [P, d_ff].
+//   down:    m.h [P, d_ff] -> `down_variant` (kNvfp4V22Down*) -> m.y [P, d_model].
+// scratch: 16-byte aligned, >= nvfp4_moe_v22_mxf4_scratch_bytes(gate_up ? rows : P, K, terms) (ignored by
+// kNvfp4V22DownInPlace). Unsupported below sm_120; InvalidArgument for K % 64 != 0, N % 8 != 0, empty shapes, terms
+// outside 1..3, misaligned weights / scales / h, a bad scratch, or a down_variant the shape does not allow.
+Status launch_nvfp4_moe_v22_mxf4_for_test(void* stream, const Nvfp4GroupLaunch& m, bool gate_up, uint32_t terms,
+                                          uint32_t down_variant, void* scratch, uint64_t scratch_bytes);
+// Test-only: quantise `rows` BF16 rows [rows, k_dim] into a planar record at `out` (16-byte aligned, >=
+// nvfp4_moe_v22_mxf4_scratch_bytes(rows, k_dim, terms)) with qw4_nvfp4_mxf4_quant_rows_v22<terms>.
+Status launch_nvfp4_mxf4_quant_v22_for_test(void* stream, const uint16_t* x, uint32_t rows, uint32_t k_dim,
+                                            uint32_t terms, void* out);
+// Host counter of launch_nvfp4_moe_experts_mma calls that took the V22 path (test evidence; never reset).
+uint64_t nvfp4_moe_v22_mxf4_launches_for_test() noexcept;
+// Test-only (v0.22.0 `STACK: 0 / LOCAL: 0`, <= 128 registers, <= 48 KiB static SMEM, >= 2 blocks / SM evidence) over
+// every V22 kernel instantiation (quant_rows_v22<1..3>, ring_bm64_v22<gate_up | down, 1..3>, down_ares_bm64_v22<1, 2>):
+// max localSizeBytes, max numRegs, max static SMEM, min cudaOccupancyMaxActiveBlocksPerMultiprocessor at 256 threads.
+Status nvfp4_mma_v22_mxf4_probe_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
+                                         uint32_t* min_blocks_per_sm, uint32_t* n_kernels);
 
 // Diagnostic / property-test probe for SM121 hardware FP4/FP8 dequant vs scalar reference:
 // `wpacks` is 16B-aligned uint4[n_pairs] (32 packed E2M1 nibbles each), `sb_pairs` is uint16_t[n_pairs] (2 E4M3FN

@@ -588,6 +588,23 @@ bool r78_v18_exact_enabled() noexcept {
     return !v18_env_disables(std::getenv(kR78V18ExactDisableEnv));
 }
 
+// v0.22.0 native mxf4nvf4 MoE (read by launch_nvfp4_moe_experts_mma once per launch; CUDA Graph captures read it on
+// the host at capture time), never cached in a static. Same spelling as the v0.18.0 flags: unset or "0" keeps V22,
+// any other value ("1", "yes", "true", "on", "", "false", "2" ...) selects the W4A8 rollback. NOT bitwise neutral.
+bool v22_mxf4_moe_enabled() noexcept {
+    return !v18_env_disables(std::getenv(kV22Mxf4MoeDisableEnv));
+}
+
+// v0.22.0 activation residual terms: exactly "1" / "2" / "3" select 1 / 2 / 3; unset, "" or any other value (e.g.
+// "0", "4", "12", " 1") selects kV22Mxf4DefaultTerms. Re-read on every call, never cached.
+uint32_t v22_mxf4_terms() noexcept {
+    const char* v = std::getenv(kV22Mxf4TermsEnv);
+    if (v != nullptr && v[0] >= '1' && v[0] <= '3' && v[1] == '\0') {
+        return static_cast<uint32_t>(v[0] - '0');
+    }
+    return kV22Mxf4DefaultTerms;
+}
+
 bool hw_fp4_mma_enabled() noexcept {
     // Re-read env on every call (tests toggle it at runtime); opt-in on >= sm_120, explicit disable wins.
     return env_value_disables(std::getenv(kHwFp4MmaEnableEnv)) &&

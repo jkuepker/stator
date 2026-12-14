@@ -37,6 +37,12 @@
 // v0.20.0 MoE W4A8 V2 (rows > 1024, default on): x pre-quantised to E4M3 once per token row (`qw4_nvfp4_w4a8_quant_rows`,
 // staged in y) + `qw4_nvfp4_moe_mma_w4a8_ring_bm64_v2` gate_up (ring_bm64 geometry, cp.async E4M3 A, one barrier per
 // k-tile); down_ares n_group 8. BITWISE == v0.17.0. Rollback: STATOR_NO_V20_MOE_W4A8_V2=1 (v0.18.0 spelling).
+// v0.22.0 native mxf4nvf4 MoE (rows > 1024, d_ff == 512, preserve_h == false, sm_120+, default on): A quantised ONCE
+// per projection into T (STATOR_V22_MXF4_TERMS, default 2) residual E2M1 + UE4M3 terms + an FP32 row scale
+// (`qw4_nvfp4_mxf4_quant_rows_v22`; x staged in y, h in place), raw NVFP4_G16 weights cp.async'd straight into the
+// m16n8k64 B operand (zero weight conversion, block scales applied by the tensor core), gate_up
+// `qw4_nvfp4_moe_mma_fp4_ring_bm64_v22`, down `qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22` (n_group 8). Rollback:
+// STATOR_NO_V22_MXF4_MOE=1 (v0.18.0 spelling) -> the W4A8 path above. Not bitwise neutral (more accurate than W4A8).
 
 #include "qw4_nvfp4_dispatch.hpp"
 
@@ -3496,6 +3502,662 @@ __global__ void qw4_nvfp4_moe_mma_w4a8_ring_bm64_v2(const uint8_t* xq, const flo
 #endif
 }
 
+// ===============================================================================================================
+// v0.22.0 native sm_121a mxf4nvf4 MoE (rollback STATOR_NO_V22_MXF4_MOE=1 -> the W4A8 path).
+//   (A) qw4_nvfp4_mxf4_quant_rows_v22<T>: one warp per row. Row scale s_row = 2^ceil(log2(rmax / 1024)) (power of 2:
+//       exact rcp; qNaN for a non-finite row, whose elements are then quantised as 0; 0 for an all-zero row). Each lane
+//       owns one 16-element block per pass (lanes 4j..4j+3 = the 4 blocks of k-tile j); for t = 0..T-1 the block's
+//       residual r (r_0 = x / s_row) is coded as s_t = ue4m3_ceil(max|r_t| / 6) (normal UE4M3, >= 2^-6) and
+//       q_t = cvt.rn.satfinite.e2m1(r_t / s_t) (|r_t| / s_t <= 6: the whole E2M1 range, no clipping), r_{t+1} =
+//       r_t - q_t s_t (exact FMA). x / s_row ~= sum_t s_t q_t. K <= 512: single pass with the block held in registers
+//       (required for the in-place h record: every lane reads row p before __syncwarp, then writes inside row p's own
+//       2 K bytes); K > 512: max pass + re-read pass (out of place only).
+//   (B) MMA: acc[row, n] = sum_{k-tiles, t} mxf4nvf4(q_t, s_t ; raw W nibbles, raw W block scales): ONE FP32 product
+//       acc * (s_row * s_tensor[e]) in the epilogue (same epilogue roundings as the W4A16 / v0.7 FP4 kernels). The
+//       raw weight rows (32 B / k-tile) and their 4 block-scale bytes ARE the m16n8k64 B operand: cp.async'd unchanged
+//       (the hardware decodes the -0 nibble 0x8 as 0, P9d).
+//   SMEM operand rows (32 B = 8 words / k-tile) swizzle their two 16-byte halves by bit 2 of the row
+//   (qw4nm_mxf4_q_word): the 8 rows gid x 4 words tig of an m16 / n8 fragment load hit 32 distinct banks, no padding.
+//   The resident down A tile (64 rows x 8 k-tiles = 16 chunks of 16 B per row) swizzles chunk ^ (row & 7).
+//   ring_bm64_v22<gate_up | down, T>: BM = 64, 2 (M) x 4 (N) warps, BN = 64 per band (gate_up: gate + up) or 128
+//     (down), 32 FP32 accumulators / thread, 3-slot cp.async ring of A (T terms) + raw B, ONE barrier per k-tile:
+//     iteration kt: wait_group<1> (groups 0..kt landed) + barrier (publishes slot kt % 3, retires the MMAs of kt - 1 on
+//     slot (kt + 2) % 3) -> cp.async k-tile kt + 2 into slot (kt + 2) % 3 -> commit (always, possibly empty) -> MMAs on
+//     slot kt % 3. Static SMEM 21,248 / 28,160 / 35,072 B for T = 1 / 2 / 3.
+//   down_ares_bm64_v22<T in {1, 2}> (K == 512): the CTA's 64 x 512 A tile (T terms) cp.async'd ONCE into resident
+//     SMEM, then n_group (8) BN = 128 N-blocks x 8 k-tiles = one continuous step sequence over a kS-slot raw B ring
+//     (kS = 3 for T = 1, 2 for T = 2), one barrier per step (same slot argument as above with kS - 1 steps in flight),
+//     epilogue at every 8th step. Static SMEM 32,768 / 46,592 B.
+// ===============================================================================================================
+
+// Pre-quantised A rows (see nvfp4_moe_v22_mxf4_scratch_bytes): row r's packed E2M1 at q + r * q_stride, its UE4M3
+// scale words at s + r * s_stride, its FP32 row scale at r + r * r_stride (planar or in place: only the bases /
+// strides differ).
+struct Qw4Mxf4Rows {
+    uint8_t* q;
+    uint8_t* s;
+    uint8_t* r;
+    uint32_t q_stride;
+    uint32_t s_stride;
+    uint32_t r_stride;
+};
+
+inline constexpr uint32_t kQw4V22RingS  = 3u; // ring_bm64_v22 slots (A + B)
+inline constexpr uint32_t kQw4V22NGroup = 8u; // down_ares_bm64_v22 BN = 128 N-blocks per CTA
+template <uint32_t kTerms> inline constexpr uint32_t kQw4V22AresS = (kTerms == 1u) ? 3u : 2u; // raw B ring slots
+template <uint32_t kTerms>
+inline constexpr uint32_t kQw4V22RingSmem = 64u * 4u + 64u * 4u +                            // spair, s_row
+                                            kQw4V22RingS * kTerms * 64u * 32u +             // sa_q (T terms)
+                                            kQw4V22RingS * kTerms * 64u * 4u +              // sa_s
+                                            kQw4V22RingS * 128u * 32u + kQw4V22RingS * 128u * 4u; // sb_q, sb_s
+template <uint32_t kTerms>
+inline constexpr uint32_t kQw4V22AresSmem = 64u * 4u + 64u * 4u +                            // spair, s_row
+                                            kTerms * 64u * 512u / 2u +                      // resident E2M1 A
+                                            kTerms * 8u * 64u * 4u +                        // resident A scales
+                                            kQw4V22AresS<kTerms> * (128u * 32u + 128u * 4u); // raw B ring
+static_assert(kQw4V22RingSmem<1> == 21248u && kQw4V22RingSmem<2> == 28160u && kQw4V22RingSmem<3> == 35072u,
+              "ring_bm64_v22 static SMEM layout");
+static_assert(kQw4V22AresSmem<1> == 32768u && kQw4V22AresSmem<2> == 46592u, "down_ares_bm64_v22 static SMEM layout");
+static_assert(kQw4V22RingSmem<3> + 1024u <= 49152u && kQw4V22AresSmem<2> + 1024u <= 49152u,
+              "every V22 kernel: <= 48 KiB static SMEM incl. the 1 KiB per-CTA reserve (no opt-in, 2 blocks / SM)");
+static_assert(kQw4AresK == 512u && kQw4AresKT == 8u, "down_ares_bm64_v22: resident K = 512 = 8 k-tiles");
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// Word of 16-byte half `half` (0: k 0..31, 1: k 32..63) of 32-byte E2M1 row r in a one-k-tile operand (8 words / row).
+__device__ __forceinline__ uint32_t qw4nm_mxf4_q_word(uint32_t r, uint32_t half) {
+    return r * 8u + ((half ^ ((r >> 2) & 1u)) << 2);
+}
+
+// Word of 16-byte chunk c (= 2 kt + half, 0..15) of row r in the resident down A tile (64 words / row).
+__device__ __forceinline__ uint32_t qw4nm_mxf4_ares_word(uint32_t r, uint32_t c) {
+    return r * 64u + ((c ^ (r & 7u)) << 2);
+}
+
+// T residual E2M1 terms of one 16-element block xs[0..15] (finite, already divided by s_row; consumed): q[t][0 | 1] =
+// elements 0..7 | 8..15, sc[t] = UE4M3 code (0 for an all-zero residual). No shuffles inside.
+template <uint32_t kTerms>
+__device__ __forceinline__ void qw4nm_v22_quant_block(float (&xs)[16], uint32_t (&q)[kTerms][2],
+                                                      uint32_t (&sc)[kTerms]) {
+#pragma unroll
+    for (uint32_t t = 0u; t < kTerms; ++t) {
+        float am = 0.0f;
+#pragma unroll
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            am = fmaxf(am, fabsf(xs[j]));
+        }
+        const uint32_t c      = qw4nm_ue4m3_ceil(am * (1.0f / 6.0f));
+        const float    s_blk  = qw4nm_ue4m3_to_f32(c);
+        const float    inv_sb = (s_blk > 0.0f) ? __frcp_rn(s_blk) : 0.0f;
+        const bool     do_res = (t + 1u < kTerms);
+        q[t][0]               = qw4nm_quant8_e2m1(&xs[0], inv_sb, s_blk, do_res);
+        q[t][1]               = qw4nm_quant8_e2m1(&xs[8], inv_sb, s_blk, do_res);
+        sc[t]                 = c;
+    }
+}
+
+// Epilogue of one (mt, nt) accumulator pair for row slot lr (identical roundings to qw4_nvfp4_moe_mma_fp4_impl).
+template <bool kGateUp>
+__device__ __forceinline__ uint32_t qw4nm_v22_epi_pair(const float* acc_g, const float* acc_u, uint32_t hf,
+                                                       float scale0, float scale1, float wk) {
+    uint32_t o[2];
+#pragma unroll
+    for (uint32_t j = 0u; j < 2u; ++j) {
+        if constexpr (kGateUp) {
+            const float g = qw4_rA(qw4nm_mul_rn(acc_g[hf * 2u + j], scale0));
+            const float u = qw4_rA(qw4nm_mul_rn(acc_u[hf * 2u + j], scale1));
+            o[j]          = qw4_f2bf(qw4nm_mul_rn(qw4_rA(qw4_silu(g)), u));
+        } else {
+            const float d = qw4_rA(qw4nm_mul_rn(acc_g[hf * 2u + j], scale0));
+            o[j]          = qw4_f2bf(qw4nm_mul_rn(d, wk));
+        }
+    }
+    return o[0] | (o[1] << 16);
+}
+#endif
+
+// x [rows, k_dim] BF16 (16-byte aligned rows, k_dim % 64 == 0) -> T-term record rows `out`. One warp per row, 8 rows
+// per 256-thread block. Every lane of a warp runs every pass (shuffles), inactive blocks quantise zeros.
+template <uint32_t kTerms>
+__launch_bounds__(256, 2)
+__global__ void qw4_nvfp4_mxf4_quant_rows_v22(const uint16_t* x, uint32_t rows, uint32_t k_dim, Qw4Mxf4Rows out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    static_assert(kTerms >= 1u && kTerms <= 3u, "1..3 terms");
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row  = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (row >= rows) {
+        return; // warp-uniform; no block-level barrier below
+    }
+    const uint32_t  nblk = k_dim >> 4; // multiple of 4
+    const bool      one  = (nblk <= 32u);
+    const uint16_t* rowp = x + uint64_t(row) * k_dim;
+
+    // Pass 1: row max (non-finite -> +Inf). Plain loads: the in-place caller writes this row below.
+    float xf[16];
+#pragma unroll
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        xf[j] = 0.0f;
+    }
+    float am = 0.0f;
+    for (uint32_t b0 = 0u; b0 < nblk; b0 += 32u) {
+        const uint32_t blk = b0 + lane;
+        if (blk < nblk) {
+            const uint4 v0 = *reinterpret_cast<const uint4*>(rowp + blk * 16u);
+            const uint4 v1 = *reinterpret_cast<const uint4*>(rowp + blk * 16u + 8u);
+            qw4_unpack8(v0, &xf[0]);
+            qw4_unpack8(v1, &xf[8]);
+#pragma unroll
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                am = qw4nm_abs_merge(am, xf[j]);
+            }
+        }
+    }
+    const float rmax      = qw4_warp_max(am);
+    const float row_scale = qw4nm_pow2_ceil_div1024(rmax);
+    const float inv_row   = (isfinite(row_scale) && row_scale > 0.0f) ? __frcp_rn(row_scale) : 0.0f;
+    __syncwarp(); // single pass (in place): every lane's reads of the row precede every lane's writes
+
+    uint8_t* const qrow = out.q + uint64_t(row) * out.q_stride;
+    uint8_t* const srow = out.s + uint64_t(row) * out.s_stride;
+    if (lane == 0u) {
+        *reinterpret_cast<float*>(out.r + uint64_t(row) * out.r_stride) = row_scale;
+    }
+    // Pass 2 (blk % 4 == lane % 4: lanes 4j..4j+3 hold the 4 blocks of one k-tile, all active or all inactive).
+    const uint32_t sub = lane & 3u;
+    for (uint32_t b0 = 0u; b0 < nblk; b0 += 32u) {
+        const uint32_t blk = b0 + lane;
+        const bool     act = (blk < nblk);
+        if (!one && act) {
+            const uint4 v0 = *reinterpret_cast<const uint4*>(rowp + blk * 16u);
+            const uint4 v1 = *reinterpret_cast<const uint4*>(rowp + blk * 16u + 8u);
+            qw4_unpack8(v0, &xf[0]);
+            qw4_unpack8(v1, &xf[8]);
+        }
+        const bool live = act && (inv_row > 0.0f);
+        float      xs[16];
+#pragma unroll
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            xs[j] = live ? qw4nm_mul_rn(xf[j], inv_row) : 0.0f;
+        }
+        uint32_t q[kTerms][2];
+        uint32_t sc[kTerms];
+        qw4nm_v22_quant_block<kTerms>(xs, q, sc);
+        const uint32_t kt = blk >> 2;
+#pragma unroll
+        for (uint32_t t = 0u; t < kTerms; ++t) {
+            uint32_t w = (sc[t] & 0xFFu) << (8u * sub);
+            w |= __shfl_xor_sync(0xffffffffu, w, 1);
+            w |= __shfl_xor_sync(0xffffffffu, w, 2);
+            if (act) {
+                const uint32_t rec = kt * kTerms + t;
+                *reinterpret_cast<uint2*>(qrow + rec * 32u + sub * 8u) = make_uint2(q[t][0], q[t][1]);
+                if (sub == 0u) {
+                    *reinterpret_cast<uint32_t*>(srow + rec * 4u) = w;
+                }
+            }
+        }
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap(); // unreachable: the host dispatch is gated on device_supports_hw_fp4_mma() (sm_120+)
+#endif
+}
+
+// Expert-grouped BM = 64 mxf4nvf4 GEMM over pre-quantised A rows `a` (gate_up: row pair / top_k -> out = h [P, n_dim]
+// with SwiGLU; down: row pair -> out = y [P, n_dim] weighted). Tile list: the tile_m = 64 scan. Needs n_dim % 8 == 0,
+// k_dim % 64 == 0, 16-byte aligned weight rows and 4-byte aligned block-scale rows (host-gated).
+template <bool kGateUp, uint32_t kTerms>
+__launch_bounds__(256, 2)
+__global__ void qw4_nvfp4_moe_mma_fp4_ring_bm64_v22(Qw4Mxf4Rows a, const uint8_t* w0, const uint8_t* sb0,
+                                                    const float* st0, const uint8_t* w1, const uint8_t* sb1,
+                                                    const float* st1, const uint32_t* offsets,
+                                                    const uint32_t* n_tiles, const uint32_t* tile_e,
+                                                    const uint32_t* tile_m0, const uint32_t* perm, const uint16_t* wts,
+                                                    uint16_t* out, Qw4Nvfp4MmaParams p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    static_assert(kTerms >= 1u && kTerms <= 3u, "1..3 terms");
+    constexpr uint32_t BM       = 64u;
+    constexpr uint32_t NB       = kGateUp ? 2u : 1u;
+    constexpr uint32_t BN       = kGateUp ? 64u : 128u;
+    constexpr uint32_t kMT      = 2u;
+    constexpr uint32_t kNT      = BN / 32u; // n8 subtiles per warp and band
+    constexpr uint32_t kS       = kQw4V22RingS;
+    constexpr uint32_t kAChunks = BM * kTerms * 2u; // 16-byte A chunks per k-tile
+    constexpr uint32_t kAIter   = (kAChunks + 255u) / 256u;
+    static_assert(NB * BN == 128u, "raw B: one 16-byte half row per thread (256 threads)");
+    static_assert(NB * kMT * kNT * 4u == 32u, "32 FP32 accumulators per thread");
+
+    const uint32_t tile = blockIdx.y;
+    if (tile >= n_tiles[0]) {
+        return; // block-uniform
+    }
+
+    __shared__ uint32_t               spair[BM];
+    __shared__ float                  s_row[BM];
+    __shared__ __align__(16) uint32_t sa_q[kS][kTerms * BM * 8u]; // [t][row] 32-byte E2M1 rows (swizzled halves)
+    __shared__ __align__(16) uint32_t sa_s[kS][kTerms * BM];      // [t][row] UE4M3 scale words
+    __shared__ __align__(16) uint32_t sb_q[kS][NB * BN * 8u];     // raw B rows ([band][BN rows], swizzled halves)
+    __shared__ __align__(16) uint32_t sb_s[kS][NB * BN];          // raw B block-scale words
+    static_assert(sizeof(spair) + sizeof(s_row) + sizeof(sa_q) + sizeof(sa_s) + sizeof(sb_q) + sizeof(sb_s) ==
+                      kQw4V22RingSmem<kTerms>,
+                  "kQw4V22RingSmem == the declared static SMEM");
+
+    const uint32_t e     = tile_e[tile];
+    const uint32_t m0    = tile_m0[tile]; // multiple of 64, < cnt
+    const uint32_t g0    = offsets[e];
+    const uint32_t cnt   = offsets[e + 1u] - g0;
+    const uint32_t n0    = blockIdx.x * BN;
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t wm    = warp & 1u;
+    const uint32_t wn    = warp >> 1;
+    const uint32_t gid   = lane >> 2;
+    const uint32_t tig   = lane & 3u;
+    const bool     w_act = (m0 + wm * 32u) < cnt; // warp-uniform: its 32 rows hold >= 1 tile row
+
+    if (tid < BM) {
+        const uint32_t lp = (m0 + tid < cnt) ? perm[g0 + m0 + tid] : kQw4NvNoPair;
+        spair[tid]        = lp;
+        float sr          = 0.0f;
+        if (lp != kQw4NvNoPair) {
+            const uint32_t r = kGateUp ? (lp / p.top_k) : lp;
+            sr               = *reinterpret_cast<const float*>(a.r + uint64_t(r) * a.r_stride);
+        }
+        s_row[tid] = sr;
+    }
+    __syncthreads();
+
+    // A copies: chunk idx -> (row idx / 2T, record chunk c = idx % 2T = 2 t + half); padding rows copy 0 bytes (zero
+    // fill: q = 0 and scale 0 contribute exact zeros; never stored by the epilogue).
+    const uint8_t* a_src[kAIter];
+    uint32_t       a_dst[kAIter];
+    uint32_t       a_bytes[kAIter];
+    bool           a_in[kAIter];
+#pragma unroll
+    for (uint32_t i = 0u; i < kAIter; ++i) {
+        const uint32_t idx = tid + i * 256u;
+        a_in[i]            = (idx < kAChunks);
+        const uint32_t row = a_in[i] ? idx / (2u * kTerms) : 0u;
+        const uint32_t c   = idx % (2u * kTerms);
+        const uint32_t lp  = spair[row];
+        const bool     ok  = a_in[i] && (lp != kQw4NvNoPair);
+        const uint32_t ar  = ok ? (kGateUp ? (lp / p.top_k) : lp) : 0u;
+        a_src[i]           = a.q + uint64_t(ar) * a.q_stride + c * 16u;
+        a_dst[i]           = (c >> 1) * (BM * 8u) + qw4nm_mxf4_q_word(row, c & 1u);
+        a_bytes[i]         = ok ? 16u : 0u;
+    }
+    const bool           s_in    = (tid < BM * kTerms);
+    const uint32_t       s_r     = s_in ? tid / kTerms : 0u;
+    const uint32_t       s_t     = tid % kTerms;
+    const uint32_t       s_lp    = spair[s_r];
+    const bool           s_ok    = s_in && (s_lp != kQw4NvNoPair);
+    const uint32_t       s_ar    = s_ok ? (kGateUp ? (s_lp / p.top_k) : s_lp) : 0u;
+    const uint8_t* const s_src   = a.s + uint64_t(s_ar) * a.s_stride + s_t * 4u;
+    const uint32_t       s_dst   = s_t * BM + s_r;
+    const uint32_t       s_bytes = s_ok ? 4u : 0u;
+
+    // Raw B: thread -> B row srow = tid / 2 ([band][BN]), 16-byte half bhalf; the even half also copies the row's
+    // 4 block-scale bytes. Columns past n_dim copy 0 bytes (zero fill; never stored).
+    const uint32_t       srow    = tid >> 1;
+    const uint32_t       bhalf   = tid & 1u;
+    const uint32_t       band    = srow / BN;
+    const uint32_t       bcol    = n0 + (srow % BN);
+    const bool           b_in    = (bcol < p.n_dim);
+    const uint64_t       bidx    = b_in ? (uint64_t(e) * p.n_dim + bcol) : 0ull;
+    const uint8_t* const b_w     = (band != 0u ? w1 : w0) + bidx * uint64_t(p.k_dim >> 1) + bhalf * 16u;
+    const uint8_t* const b_s     = (band != 0u ? sb1 : sb0) + bidx * uint64_t(p.k_dim >> 4);
+    const uint32_t       b_dst   = qw4nm_mxf4_q_word(srow, bhalf);
+    const uint32_t       bw_size = b_in ? 16u : 0u;
+    const uint32_t       bs_size = b_in ? 4u : 0u;
+
+    auto issue = [&](uint32_t kt, uint32_t slot) {
+#pragma unroll
+        for (uint32_t i = 0u; i < kAIter; ++i) {
+            if (a_in[i]) {
+                qw4nm_cp_async16(&sa_q[slot][a_dst[i]], a_src[i] + kt * (kTerms * 32u), a_bytes[i]);
+            }
+        }
+        if (s_in) {
+            qw4nm_cp_async4(&sa_s[slot][s_dst], s_src + kt * (kTerms * 4u), s_bytes);
+        }
+        qw4nm_cp_async16(&sb_q[slot][b_dst], b_w + kt * 32u, bw_size);
+        if (bhalf == 0u) {
+            qw4nm_cp_async4(&sb_s[slot][srow], b_s + kt * 4u, bs_size);
+        }
+    };
+
+    float acc[NB][kMT][kNT][4];
+#pragma unroll
+    for (uint32_t b = 0u; b < NB; ++b) {
+#pragma unroll
+        for (uint32_t mt = 0u; mt < kMT; ++mt) {
+#pragma unroll
+            for (uint32_t nt = 0u; nt < kNT; ++nt) {
+#pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    acc[b][mt][nt][i] = 0.0f;
+                }
+            }
+        }
+    }
+
+    // Prologue: k-tiles 0 and 1 in flight (commits are never skipped: uniform group counting).
+    const uint32_t nk = p.k_dim / kQw4NvBK;
+    issue(0u, 0u);
+    qw4nm_cp_async_commit();
+    if (nk > 1u) {
+        issue(1u, 1u);
+    }
+    qw4nm_cp_async_commit();
+
+    uint32_t rd = 0u; // slot of k-tile kt       == kt % 3
+    uint32_t wr = 2u; // slot of k-tile kt + 2   == (kt + 2) % 3 == (kt - 1) % 3
+#pragma unroll 1
+    for (uint32_t kt = 0u; kt < nk; ++kt) {
+        qw4nm_cp_async_wait<1>(); // groups 0..kt complete (2 + kt committed so far)
+        __syncthreads();          // publish slot rd; retire every warp's MMAs of kt - 1 (slot wr)
+        if (kt + 2u < nk) {
+            issue(kt + 2u, wr);
+        }
+        qw4nm_cp_async_commit();
+        if (w_act) {
+            const uint32_t* const qa = sa_q[rd];
+            const uint32_t* const qs = sa_s[rd];
+            const uint32_t* const qb = sb_q[rd];
+            const uint32_t* const bs = sb_s[rd];
+            uint32_t              bf[NB][kNT][2];
+            uint32_t              sbr[NB][kNT];
+#pragma unroll
+            for (uint32_t b = 0u; b < NB; ++b) {
+#pragma unroll
+                for (uint32_t nt = 0u; nt < kNT; ++nt) {
+                    const uint32_t c = b * BN + wn * (kNT * 8u) + nt * 8u + gid;
+                    bf[b][nt][0]     = qb[qw4nm_mxf4_q_word(c, 0u) + tig];
+                    bf[b][nt][1]     = qb[qw4nm_mxf4_q_word(c, 1u) + tig];
+                    sbr[b][nt]       = bs[c];
+                }
+            }
+#pragma unroll
+            for (uint32_t mt = 0u; mt < kMT; ++mt) {
+                const uint32_t r = wm * (kMT * 16u) + mt * 16u + gid;
+#pragma unroll
+                for (uint32_t t = 0u; t < kTerms; ++t) {
+                    const uint32_t* const qt = qa + t * (BM * 8u);
+                    uint32_t              af[4];
+                    af[0]               = qt[qw4nm_mxf4_q_word(r, 0u) + tig];
+                    af[1]               = qt[qw4nm_mxf4_q_word(r + 8u, 0u) + tig];
+                    af[2]               = qt[qw4nm_mxf4_q_word(r, 1u) + tig];
+                    af[3]               = qt[qw4nm_mxf4_q_word(r + 8u, 1u) + tig];
+                    const uint32_t sa_r = qs[t * BM + r + (tig & 1u) * 8u];
+#pragma unroll
+                    for (uint32_t b = 0u; b < NB; ++b) {
+#pragma unroll
+                        for (uint32_t nt = 0u; nt < kNT; ++nt) {
+                            qw4nm_mma_mxf4_16864(acc[b][mt][nt], af, bf[b][nt], acc[b][mt][nt], sa_r, sbr[b][nt]);
+                        }
+                    }
+                }
+            }
+        }
+        rd = (rd + 1u == kS) ? 0u : rd + 1u;
+        wr = (wr + 1u == kS) ? 0u : wr + 1u;
+    }
+    qw4nm_cp_async_wait<0>(); // every remaining group is empty; nothing may be in flight at exit
+
+    // Epilogue: accumulator half hf covers local row gid + 8 hf, columns 2 tig, 2 tig + 1 of each n8 subtile.
+    const float                  sv0    = __ldg(&st0[e]);
+    [[maybe_unused]] const float sv1    = kGateUp ? __ldg(&st1[e]) : sv0;
+    const uint32_t               n_base = n0 + wn * (kNT * 8u) + tig * 2u;
+#pragma unroll
+    for (uint32_t mt = 0u; mt < kMT; ++mt) {
+#pragma unroll
+        for (uint32_t hf = 0u; hf < 2u; ++hf) {
+            const uint32_t lr   = wm * (kMT * 16u) + mt * 16u + gid + hf * 8u;
+            const uint32_t pair = spair[lr];
+            if (pair == kQw4NvNoPair) {
+                continue;
+            }
+            const float     sa_r    = s_row[lr];
+            const float     scale0  = qw4nm_mul_rn(sa_r, sv0);
+            const float     scale1  = kGateUp ? qw4nm_mul_rn(sa_r, sv1) : scale0;
+            const float     wk      = kGateUp ? 0.0f : qw4_bf2f(__ldg(&wts[pair]));
+            uint16_t* const out_row = out + uint64_t(pair) * p.n_dim + n_base;
+#pragma unroll
+            for (uint32_t nt = 0u; nt < kNT; ++nt) {
+                if (n_base + nt * 8u >= p.n_dim) {
+                    continue;
+                }
+                *reinterpret_cast<uint32_t*>(out_row + nt * 8u) = qw4nm_v22_epi_pair<kGateUp>(
+                    acc[0][mt][nt], acc[NB - 1u][mt][nt], hf, scale0, scale1, wk);
+            }
+        }
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap(); // unreachable: the host dispatch is gated on device_supports_hw_fp4_mma() (sm_120+)
+#endif
+}
+
+// Down projection only (out = y [P, n_dim], A = pre-quantised h rows, K = 512, host-gated): block x serves the
+// N-blocks [x * n_group, min(x * n_group + n_group, ceil(n_dim / 128))). Tile list: the tile_m = 64 scan.
+template <uint32_t kTerms>
+__launch_bounds__(256, 2)
+__global__ void qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22(Qw4Mxf4Rows a, const uint8_t* w0, const uint8_t* sb0,
+                                                         const float* st0, const uint32_t* offsets,
+                                                         const uint32_t* n_tiles, const uint32_t* tile_e,
+                                                         const uint32_t* tile_m0, const uint32_t* perm,
+                                                         const uint16_t* wts, uint16_t* out, Qw4Nvfp4MmaParams p,
+                                                         uint32_t n_group) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    static_assert(kTerms == 1u || kTerms == 2u, "resident A: T <= 2 fits 48 KiB static SMEM");
+    constexpr uint32_t BM       = 64u;
+    constexpr uint32_t BN       = 128u;
+    constexpr uint32_t KT       = kQw4AresKT; // 8 k-tiles of the resident K = 512
+    constexpr uint32_t kMT      = 2u;
+    constexpr uint32_t kNT      = 4u;
+    constexpr uint32_t kS       = kQw4V22AresS<kTerms>;
+    constexpr uint32_t kAChunks = BM * KT * kTerms * 2u; // 16-byte resident A chunks
+    constexpr uint32_t kAWords  = BM * KT * kTerms;      // resident A scale words
+    static_assert(kAChunks % 256u == 0u && kAWords % 256u == 0u, "whole copy rounds per thread");
+    static_assert(kS == 2u || kS == 3u, "kS - 1 raw B steps in flight");
+
+    const uint32_t tile = blockIdx.y;
+    if (tile >= n_tiles[0]) {
+        return; // block-uniform
+    }
+    const uint32_t nblk = (p.n_dim + BN - 1u) / BN;
+    const uint32_t nb0  = blockIdx.x * n_group;
+    if (nb0 >= nblk) {
+        return; // block-uniform (host grid: never)
+    }
+    const uint32_t n_local = (nblk - nb0 < n_group) ? (nblk - nb0) : n_group;
+
+    __shared__ uint32_t               spair[BM];
+    __shared__ float                  s_row[BM];
+    __shared__ __align__(16) uint32_t sa_q[kTerms * BM * 64u]; // [t][row][16 swizzled chunks]
+    __shared__ __align__(16) uint32_t sa_s[kTerms * KT * BM];  // [t][kt][row]
+    __shared__ __align__(16) uint32_t sb_q[kS][BN * 8u];
+    __shared__ __align__(16) uint32_t sb_s[kS][BN];
+    static_assert(sizeof(spair) + sizeof(s_row) + sizeof(sa_q) + sizeof(sa_s) + sizeof(sb_q) + sizeof(sb_s) ==
+                      kQw4V22AresSmem<kTerms>,
+                  "kQw4V22AresSmem == the declared static SMEM");
+
+    const uint32_t e     = tile_e[tile];
+    const uint32_t m0    = tile_m0[tile];
+    const uint32_t g0    = offsets[e];
+    const uint32_t cnt   = offsets[e + 1u] - g0;
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t wm    = warp & 1u;
+    const uint32_t wn    = warp >> 1;
+    const uint32_t gid   = lane >> 2;
+    const uint32_t tig   = lane & 3u;
+    const bool     w_act = (m0 + wm * 32u) < cnt;
+
+    if (tid < BM) {
+        const uint32_t lp = (m0 + tid < cnt) ? perm[g0 + m0 + tid] : kQw4NvNoPair;
+        spair[tid]        = lp;
+        s_row[tid] = (lp != kQw4NvNoPair) ? *reinterpret_cast<const float*>(a.r + uint64_t(lp) * a.r_stride) : 0.0f;
+    }
+    __syncthreads();
+
+    // Resident A (commit group 0, with raw B step 0): chunk idx -> row idx / 16T, record chunk j = idx % 16T
+    // (= (kt T + t) 2 + half: the record's byte offset is j * 16); scale word idx -> row idx / 8T, w = kt T + t.
+    auto issue_a = [&]() {
+#pragma unroll
+        for (uint32_t i = 0u; i < kAChunks / 256u; ++i) {
+            const uint32_t idx  = tid + i * 256u;
+            const uint32_t row  = idx / (16u * kTerms);
+            const uint32_t j    = idx % (16u * kTerms);
+            const uint32_t kt   = j / (2u * kTerms);
+            const uint32_t t    = (j >> 1) % kTerms;
+            const uint32_t half = j & 1u;
+            const uint32_t lp   = spair[row];
+            const bool     ok   = (lp != kQw4NvNoPair);
+            const uint8_t* src  = a.q + uint64_t(ok ? lp : 0u) * a.q_stride + j * 16u;
+            qw4nm_cp_async16(&sa_q[t * (BM * 64u) + qw4nm_mxf4_ares_word(row, kt * 2u + half)], src, ok ? 16u : 0u);
+        }
+#pragma unroll
+        for (uint32_t i = 0u; i < kAWords / 256u; ++i) {
+            const uint32_t idx = tid + i * 256u;
+            const uint32_t row = idx / (KT * kTerms);
+            const uint32_t w   = idx % (KT * kTerms);
+            const uint32_t kt  = w / kTerms;
+            const uint32_t t   = w % kTerms;
+            const uint32_t lp  = spair[row];
+            const bool     ok  = (lp != kQw4NvNoPair);
+            const uint8_t* src = a.s + uint64_t(ok ? lp : 0u) * a.s_stride + w * 4u;
+            qw4nm_cp_async4(&sa_s[t * (KT * BM) + kt * BM + row], src, ok ? 4u : 0u);
+        }
+    };
+
+    // Raw B step s = (local N-block s / 8, k-tile s % 8): thread -> B row tid / 2, 16-byte half tid % 2.
+    const uint32_t srow  = tid >> 1;
+    const uint32_t bhalf = tid & 1u;
+    const uint32_t b_dst = qw4nm_mxf4_q_word(srow, bhalf);
+    auto           issue_b = [&](uint32_t s, uint32_t slot) {
+        const uint32_t nb   = nb0 + (s >> 3);
+        const uint32_t kt   = s & 7u;
+        const uint32_t col  = nb * BN + srow;
+        const bool     b_in = (col < p.n_dim);
+        const uint64_t bidx = b_in ? (uint64_t(e) * p.n_dim + col) : 0ull;
+        qw4nm_cp_async16(&sb_q[slot][b_dst], w0 + bidx * uint64_t(kQw4AresK >> 1) + kt * 32u + bhalf * 16u,
+                         b_in ? 16u : 0u);
+        if (bhalf == 0u) {
+            qw4nm_cp_async4(&sb_s[slot][srow], sb0 + bidx * uint64_t(kQw4AresK >> 4) + kt * 4u, b_in ? 4u : 0u);
+        }
+    };
+
+    float acc[kMT][kNT][4];
+#pragma unroll
+    for (uint32_t mt = 0u; mt < kMT; ++mt) {
+#pragma unroll
+        for (uint32_t nt = 0u; nt < kNT; ++nt) {
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                acc[mt][nt][i] = 0.0f;
+            }
+        }
+    }
+
+    // Prologue: group 0 = {resident A, B step 0}, then groups {B step 1} .. {B step kS - 2} (never skipped).
+    const uint32_t total = n_local * KT;
+    issue_a();
+    issue_b(0u, 0u);
+    qw4nm_cp_async_commit();
+#pragma unroll
+    for (uint32_t s = 1u; s + 1u < kS; ++s) {
+        if (s < total) {
+            issue_b(s, s);
+        }
+        qw4nm_cp_async_commit();
+    }
+
+    const float sv0 = __ldg(&st0[e]);
+    uint32_t    rd  = 0u;      // slot of step s         == s % kS
+    uint32_t    wr  = kS - 1u; // slot of step s + kS - 1 == (s - 1) % kS
+#pragma unroll 1
+    for (uint32_t s = 0u; s < total; ++s) {
+        qw4nm_cp_async_wait<int(kS) - 2>(); // groups 0..s complete (kS - 1 + s committed so far)
+        __syncthreads();                    // publish slot rd (+ resident A at s = 0); retire the MMAs of s - 1
+        if (s + kS - 1u < total) {
+            issue_b(s + kS - 1u, wr);
+        }
+        qw4nm_cp_async_commit();
+        const uint32_t kt = s & 7u;
+        if (w_act) {
+            uint32_t bf[kNT][2];
+            uint32_t sbr[kNT];
+#pragma unroll
+            for (uint32_t nt = 0u; nt < kNT; ++nt) {
+                const uint32_t c = wn * (kNT * 8u) + nt * 8u + gid;
+                bf[nt][0]        = sb_q[rd][qw4nm_mxf4_q_word(c, 0u) + tig];
+                bf[nt][1]        = sb_q[rd][qw4nm_mxf4_q_word(c, 1u) + tig];
+                sbr[nt]          = sb_s[rd][c];
+            }
+#pragma unroll
+            for (uint32_t mt = 0u; mt < kMT; ++mt) {
+                const uint32_t r = wm * (kMT * 16u) + mt * 16u + gid;
+#pragma unroll
+                for (uint32_t t = 0u; t < kTerms; ++t) {
+                    const uint32_t* const qt = sa_q + t * (BM * 64u);
+                    uint32_t              af[4];
+                    af[0]               = qt[qw4nm_mxf4_ares_word(r, kt * 2u) + tig];
+                    af[1]               = qt[qw4nm_mxf4_ares_word(r + 8u, kt * 2u) + tig];
+                    af[2]               = qt[qw4nm_mxf4_ares_word(r, kt * 2u + 1u) + tig];
+                    af[3]               = qt[qw4nm_mxf4_ares_word(r + 8u, kt * 2u + 1u) + tig];
+                    const uint32_t sa_r = sa_s[t * (KT * BM) + kt * BM + r + (tig & 1u) * 8u];
+#pragma unroll
+                    for (uint32_t nt = 0u; nt < kNT; ++nt) {
+                        qw4nm_mma_mxf4_16864(acc[mt][nt], af, bf[nt], acc[mt][nt], sa_r, sbr[nt]);
+                    }
+                }
+            }
+        }
+        if (kt == KT - 1u) {
+            // Epilogue of local N-block s / 8 (global stores only: no SMEM hazard), then restart the accumulators.
+            const uint32_t n_base = (nb0 + (s >> 3)) * BN + wn * (kNT * 8u) + tig * 2u;
+#pragma unroll
+            for (uint32_t mt = 0u; mt < kMT; ++mt) {
+#pragma unroll
+                for (uint32_t hf = 0u; hf < 2u; ++hf) {
+                    const uint32_t lr   = wm * (kMT * 16u) + mt * 16u + gid + hf * 8u;
+                    const uint32_t pair = spair[lr];
+                    if (pair == kQw4NvNoPair) {
+                        continue;
+                    }
+                    const float     scale0  = qw4nm_mul_rn(s_row[lr], sv0);
+                    const float     wk      = qw4_bf2f(__ldg(&wts[pair]));
+                    uint16_t* const out_row = out + uint64_t(pair) * p.n_dim + n_base;
+#pragma unroll
+                    for (uint32_t nt = 0u; nt < kNT; ++nt) {
+                        if (n_base + nt * 8u >= p.n_dim) {
+                            continue;
+                        }
+                        *reinterpret_cast<uint32_t*>(out_row + nt * 8u) =
+                            qw4nm_v22_epi_pair<false>(acc[mt][nt], acc[mt][nt], hf, scale0, scale0, wk);
+                    }
+                }
+            }
+#pragma unroll
+            for (uint32_t mt = 0u; mt < kMT; ++mt) {
+#pragma unroll
+                for (uint32_t nt = 0u; nt < kNT; ++nt) {
+#pragma unroll
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        acc[mt][nt][i] = 0.0f;
+                    }
+                }
+            }
+        }
+        rd = (rd + 1u == kS) ? 0u : rd + 1u;
+        wr = (wr + 1u == kS) ? 0u : wr + 1u;
+    }
+    qw4nm_cp_async_wait<0>(); // every remaining group is empty; nothing may be in flight at exit
+#elif defined(__CUDA_ARCH__)
+    __trap(); // unreachable: the host dispatch is gated on device_supports_hw_fp4_mma() (sm_120+)
+#endif
+}
+
 } // namespace stator::qwen4::detail
 
 // ===============================================================================================================
@@ -3699,6 +4361,189 @@ Status launch_w4a8_gu_v2(cudaStream_t st, uint32_t grid_tiles, const Nvfp4GroupL
     return last_launch("qw4_nvfp4_moe_mma_w4a8_ring_bm64_v2");
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// v0.22.0 native mxf4nvf4 MoE host helpers.
+// ---------------------------------------------------------------------------------------------------------------
+std::atomic<uint64_t> g_v22_mxf4_launches{0};
+
+// Planar record rows at `base` (16-byte aligned): aq [rows][nk T 32] | as [rows][nk T 4] | sr [rows].
+q4::Qw4Mxf4Rows v22_planar_rows(void* base, uint32_t rows, uint32_t k_dim, uint32_t terms) noexcept {
+    uint8_t* const  b  = static_cast<uint8_t*>(base);
+    const uint64_t  nk = k_dim / kNvfp4MoeTileK;
+    q4::Qw4Mxf4Rows d{};
+    d.q        = b;
+    d.q_stride = static_cast<uint32_t>(nk * terms * 32u);
+    d.s        = b + uint64_t(rows) * d.q_stride;
+    d.s_stride = static_cast<uint32_t>(nk * terms * 4u);
+    d.r        = d.s + uint64_t(rows) * d.s_stride;
+    d.r_stride = 4u;
+    return d;
+}
+
+// In-place record rows of h [P, k_dim] BF16: row p's record inside row p's own 2 k_dim bytes.
+q4::Qw4Mxf4Rows v22_inplace_rows(uint16_t* h, uint32_t k_dim, uint32_t terms) noexcept {
+    uint8_t* const  b  = reinterpret_cast<uint8_t*>(h);
+    const uint64_t  nk = k_dim / kNvfp4MoeTileK;
+    q4::Qw4Mxf4Rows d{};
+    d.q        = b;
+    d.s        = b + nk * terms * 32u;
+    d.r        = b + nk * terms * 36u;
+    d.q_stride = k_dim * 2u;
+    d.s_stride = k_dim * 2u;
+    d.r_stride = k_dim * 2u;
+    return d;
+}
+
+Status launch_v22_quant(cudaStream_t st, uint32_t terms, const uint16_t* x, uint32_t rows, uint32_t k_dim,
+                        const q4::Qw4Mxf4Rows& out) {
+    if (rows == 0u) {
+        return Status::Ok();
+    }
+    const dim3 grid(q4::qw4_ceil_div(rows, 8u));
+    if (terms == 1u) {
+        q4::qw4_nvfp4_mxf4_quant_rows_v22<1u><<<grid, dim3(256), 0, st>>>(x, rows, k_dim, out);
+    } else if (terms == 2u) {
+        q4::qw4_nvfp4_mxf4_quant_rows_v22<2u><<<grid, dim3(256), 0, st>>>(x, rows, k_dim, out);
+    } else {
+        q4::qw4_nvfp4_mxf4_quant_rows_v22<3u><<<grid, dim3(256), 0, st>>>(x, rows, k_dim, out);
+    }
+    return last_launch("qw4_nvfp4_mxf4_quant_rows_v22");
+}
+
+// ring_bm64_v22: gate_up (A = staged x rows, B = gate / up, out = m.h) or down (A = h rows, B = down, out = m.y).
+template <bool kGateUp>
+Status launch_v22_ring(cudaStream_t st, uint32_t terms, uint32_t grid_tiles, const q4::Qw4Mxf4Rows& a,
+                       const Nvfp4GroupLaunch& m, const uint32_t* wsw, const Nvfp4WsLayout& L,
+                       const q4::Qw4Nvfp4MmaParams& p) {
+    const dim3           grid(q4::qw4_ceil_div(p.n_dim, kGateUp ? 64u : 128u), grid_tiles);
+    const uint8_t* const w0  = kGateUp ? m.w.w_gate : m.w.w_down;
+    const uint8_t* const sb0 = kGateUp ? m.w.sb_gate : m.w.sb_down;
+    const float* const   st0 = kGateUp ? m.w.st_gate : m.w.st_down;
+    const uint8_t* const w1  = kGateUp ? m.w.w_up : nullptr;
+    const uint8_t* const sb1 = kGateUp ? m.w.sb_up : nullptr;
+    const float* const   st1 = kGateUp ? m.w.st_up : nullptr;
+    uint16_t* const      out = kGateUp ? m.h : m.y;
+    if (terms == 1u) {
+        q4::qw4_nvfp4_moe_mma_fp4_ring_bm64_v22<kGateUp, 1u><<<grid, dim3(256), 0, st>>>(
+            a, w0, sb0, st0, w1, sb1, st1, wsw + L.offsets, wsw + L.n_tiles, wsw + L.tile_e, wsw + L.tile_m0,
+            wsw + L.perm, m.weights, out, p);
+    } else if (terms == 2u) {
+        q4::qw4_nvfp4_moe_mma_fp4_ring_bm64_v22<kGateUp, 2u><<<grid, dim3(256), 0, st>>>(
+            a, w0, sb0, st0, w1, sb1, st1, wsw + L.offsets, wsw + L.n_tiles, wsw + L.tile_e, wsw + L.tile_m0,
+            wsw + L.perm, m.weights, out, p);
+    } else {
+        q4::qw4_nvfp4_moe_mma_fp4_ring_bm64_v22<kGateUp, 3u><<<grid, dim3(256), 0, st>>>(
+            a, w0, sb0, st0, w1, sb1, st1, wsw + L.offsets, wsw + L.n_tiles, wsw + L.tile_e, wsw + L.tile_m0,
+            wsw + L.perm, m.weights, out, p);
+    }
+    return last_launch(kGateUp ? "qw4_nvfp4_moe_mma_fp4_ring_bm64_v22<gate_up>"
+                               : "qw4_nvfp4_moe_mma_fp4_ring_bm64_v22<down>");
+}
+
+// down_ares_bm64_v22 (terms 1 | 2, p.k_dim == 512), n_group = kQw4V22NGroup N-blocks per CTA.
+Status launch_v22_ares(cudaStream_t st, uint32_t terms, uint32_t grid_tiles, const q4::Qw4Mxf4Rows& a,
+                       const Nvfp4GroupLaunch& m, const uint32_t* wsw, const Nvfp4WsLayout& L,
+                       const q4::Qw4Nvfp4MmaParams& p) {
+    const uint32_t nblk = q4::qw4_ceil_div(p.n_dim, 128u);
+    const dim3     grid(q4::qw4_ceil_div(nblk, q4::kQw4V22NGroup), grid_tiles);
+    if (terms == 1u) {
+        q4::qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<1u><<<grid, dim3(256), 0, st>>>(
+            a, m.w.w_down, m.w.sb_down, m.w.st_down, wsw + L.offsets, wsw + L.n_tiles, wsw + L.tile_e,
+            wsw + L.tile_m0, wsw + L.perm, m.weights, m.y, p, q4::kQw4V22NGroup);
+    } else {
+        q4::qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<2u><<<grid, dim3(256), 0, st>>>(
+            a, m.w.w_down, m.w.sb_down, m.w.st_down, wsw + L.offsets, wsw + L.n_tiles, wsw + L.tile_e,
+            wsw + L.tile_m0, wsw + L.perm, m.weights, m.y, p, q4::kQw4V22NGroup);
+    }
+    return last_launch("qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22");
+}
+
+bool v22_aligned(const void* ptr, uintptr_t a) noexcept {
+    return ptr != nullptr && (reinterpret_cast<uintptr_t>(ptr) & (a - 1u)) == 0u;
+}
+
+// Weight-side preconditions of the V22 kernels: 16-byte aligned packed rows (cp.async16), 4-byte aligned block-scale
+// rows (cp.async4; rows are k / 16 bytes, a multiple of 4 as k % 64 == 0).
+bool v22_weights_ok(const Nvfp4GroupLaunch& m, bool gate_up, bool down) noexcept {
+    return (!gate_up || (v22_aligned(m.w.w_gate, 16u) && v22_aligned(m.w.w_up, 16u) &&
+                         v22_aligned(m.w.sb_gate, 4u) && v22_aligned(m.w.sb_up, 4u) && m.w.st_gate != nullptr &&
+                         m.w.st_up != nullptr)) &&
+           (!down || (v22_aligned(m.w.w_down, 16u) && v22_aligned(m.w.sb_down, 4u) && m.w.st_down != nullptr));
+}
+
+// v0.22.0 V22 for one launch_nvfp4_moe_experts_mma call (`on` = v22_mxf4_moe_enabled(), `terms` = v22_mxf4_terms(),
+// both read once by the caller). Requires: BM = 64 tiles, W4A8 dispatchable for gate_up (w4a8_moe_dispatch_ok:
+// !hw_fp4, !STATOR_NO_V10_MOE_W4A8, k % 64 == 0, n % 8 == 0), sm_120+, d_ff == 512, d_model % 8 == 0 (down n),
+// preserve_h == false (h is quantised in place), 16-byte aligned x / h / weights, 4-byte aligned block scales, the
+// planar x record at align16(y) inside y and disjoint from x and h, and h disjoint from x and y.
+bool v22_mxf4_ok(bool on, uint32_t terms, uint32_t bm, const q4::Qw4Nvfp4MmaParams& gp,
+                 const q4::Qw4Nvfp4MmaParams& dp, const Nvfp4GroupLaunch& m, uint64_t P64) noexcept {
+    if (!on || terms < 1u || terms > kV22Mxf4MaxTerms || bm != kNvfp4MoeTileM || m.preserve_h ||
+        m.d_ff != q4::kQw4AresK || (dp.n_dim % 8u) != 0u || !w4a8_moe_dispatch_ok(gp) ||
+        !device_supports_hw_fp4_mma() || !v22_weights_ok(m, true, true) || !v22_aligned(m.x, 16u) ||
+        !v22_aligned(m.h, 16u) || m.y == nullptr || m.weights == nullptr) {
+        return false;
+    }
+    const uintptr_t x0 = reinterpret_cast<uintptr_t>(m.x);
+    const uintptr_t h0 = reinterpret_cast<uintptr_t>(m.h);
+    const uintptr_t y0 = reinterpret_cast<uintptr_t>(m.y);
+    const uintptr_t ya = (y0 + 15u) & ~uintptr_t(15u);
+    const uint64_t  xb = uint64_t(m.rows) * m.d_model * sizeof(uint16_t);
+    const uint64_t  hb = P64 * m.d_ff * sizeof(uint16_t);
+    const uint64_t  yb = P64 * m.d_model * sizeof(uint16_t);
+    const uint64_t  sb = nvfp4_moe_v22_mxf4_scratch_bytes(m.rows, m.d_model, terms);
+    return (ya - y0) + sb <= yb && qw4nm_disjoint(ya, sb, x0, xb) && qw4nm_disjoint(ya, sb, h0, hb) &&
+           qw4nm_disjoint(h0, hb, x0, xb) && qw4nm_disjoint(h0, hb, y0, yb);
+}
+
+// The whole V22 MoE (preconditions: v22_mxf4_ok; the scan / scatter already ran with tile_m = 64).
+Status launch_v22_moe(cudaStream_t st, uint32_t terms, uint32_t grid_tiles, const Nvfp4GroupLaunch& m,
+                      const uint32_t* wsw, const Nvfp4WsLayout& L, const q4::Qw4Nvfp4MmaParams& gp,
+                      const q4::Qw4Nvfp4MmaParams& dp) {
+    const uint64_t  P64 = uint64_t(m.rows) * m.top_k;
+    const uintptr_t y0  = reinterpret_cast<uintptr_t>(m.y);
+    const uintptr_t ya  = (y0 + 15u) & ~uintptr_t(15u);
+    // (A1) x -> planar record at align16(y); (B1) gate_up -> h.
+    const q4::Qw4Mxf4Rows xa = v22_planar_rows(reinterpret_cast<void*>(ya), m.rows, m.d_model, terms);
+    {
+        const Status s = launch_v22_quant(st, terms, m.x, m.rows, m.d_model, xa);
+        if (!s.ok()) {
+            return s;
+        }
+    }
+    {
+        const Status s = launch_v22_ring<true>(st, terms, grid_tiles, xa, m, wsw, L, gp);
+        if (!s.ok()) {
+            return s;
+        }
+    }
+    // (A2) h -> in-place records; (B2) down -> y.
+    const q4::Qw4Mxf4Rows ha = v22_inplace_rows(m.h, m.d_ff, terms);
+    {
+        const Status s = launch_v22_quant(st, terms, m.h, static_cast<uint32_t>(P64), m.d_ff, ha);
+        if (!s.ok()) {
+            return s;
+        }
+    }
+    {
+        const Status s = (terms <= 2u) ? launch_v22_ares(st, terms, grid_tiles, ha, m, wsw, L, dp)
+                                       : launch_v22_ring<false>(st, terms, grid_tiles, ha, m, wsw, L, dp);
+        if (!s.ok()) {
+            return s;
+        }
+    }
+    g_v22_mxf4_launches.fetch_add(1u, std::memory_order_relaxed);
+    // The x staging clobbered y rows [0, n_clob) only: down rewrote every valid pair's row; re-zero the invalid-id rows
+    // among them (the count kernel zeroed them before the staging) — identical to the W4A8 V2 cleanup.
+    const uint64_t clob   = (ya - y0) + nvfp4_moe_v22_mxf4_scratch_bytes(m.rows, m.d_model, terms);
+    const uint64_t row_b  = uint64_t(m.d_model) * sizeof(uint16_t);
+    const uint64_t n_clob = (clob + row_b - 1u) / row_b;
+    const uint32_t nz     = n_clob < P64 ? static_cast<uint32_t>(n_clob) : static_cast<uint32_t>(P64);
+    q4::qw4_nvfp4_moe_zero_invalid_y<<<dim3(q4::qw4_ceil_div(nz, 256u)), dim3(256), 0, st>>>(m.ids, nz, m.n_experts,
+                                                                                            m.y, m.d_model);
+    return last_launch("qw4_nvfp4_moe_zero_invalid_y");
+}
+
 // Expert grouping for the test hooks (== launch_nvfp4_moe_experts_mma): memset(counts + cursor) + count (zeroes the
 // m.y rows of invalid expert ids) + scan with `tile_m` + scatter.
 Status group_pairs_for_test(cudaStream_t st, const Nvfp4GroupLaunch& m, uint32_t P, uint32_t tile_m,
@@ -3825,6 +4670,10 @@ Status launch_nvfp4_moe_experts_mma(void* stream, const Nvfp4GroupLaunch& m) {
     // v0.20.0 W4A8 V2: STATOR_NO_V20_MOE_W4A8_V2 read ONCE per call (gate_up staging + down n_group decided together).
     const bool     v2         = moe_w4a8_v2_enabled();
     const bool     use_v2_gu  = w4a8_v2_gate_up_ok(v2, bm, gp, m, P64);
+    // v0.22.0 V22: STATOR_NO_V22_MXF4_MOE + STATOR_V22_MXF4_TERMS read ONCE per call (never cached); when eligible it
+    // replaces both projections (else everything below runs exactly as in v0.21.0).
+    const uint32_t v22_terms  = v22_mxf4_terms();
+    const bool     use_v22    = v22_mxf4_ok(v22_mxf4_moe_enabled(), v22_terms, bm, gp, dp, m, P64);
     const uint32_t down_g     = v2 ? q4::kQw4AresNGroupV2 : 0u;
     const uint32_t grid_tiles = static_cast<uint32_t>(nvfp4_tile_bound(P64, m.n_experts, bm));
     q4::qw4_nvfp4_moe_scan<<<dim3(1), dim3(32), 0, st>>>(wsw + L.counts, m.n_experts, bm, wsw + L.offsets,
@@ -3842,6 +4691,10 @@ Status launch_nvfp4_moe_experts_mma(void* stream, const Nvfp4GroupLaunch& m) {
         if (!s.ok()) {
             return s;
         }
+    }
+
+    if (use_v22) {
+        return launch_v22_moe(st, v22_terms, grid_tiles, m, wsw, L, gp, dp);
     }
 
     if (use_v2_gu) {
@@ -4272,6 +5125,147 @@ Status nvfp4_mma_v20_w4a8_v2_probe_for_test(uint32_t* max_local, uint32_t* max_r
     probe_occupancy_mma(q4::qw4_nvfp4_moe_mma_w4a8_down_ares_bm64, "occupancy down_ares_bm64", &mn, &st);
     probe_occupancy_mma(q4::qw4_nvfp4_moe_mma_w4a8_ring_bm64_v2, "occupancy ring_bm64_v2", &mn, &st);
     probe_occupancy_mma(q4::qw4_nvfp4_w4a8_quant_rows, "occupancy quant_rows", &mn, &st);
+    if (max_local != nullptr) {
+        *max_local = mx;
+    }
+    if (max_regs != nullptr) {
+        *max_regs = mr;
+    }
+    if (max_static_smem != nullptr) {
+        *max_static_smem = ms;
+    }
+    if (min_blocks_per_sm != nullptr) {
+        *min_blocks_per_sm = st.ok() ? mn : 0u;
+    }
+    if (n_kernels != nullptr) {
+        *n_kernels = n;
+    }
+    return st;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.22.0 test hooks (declared in qw4_nvfp4_dispatch.hpp).
+// ---------------------------------------------------------------------------------------------------------------
+uint64_t nvfp4_moe_v22_mxf4_launches_for_test() noexcept {
+    return g_v22_mxf4_launches.load(std::memory_order_relaxed);
+}
+
+Status launch_nvfp4_mxf4_quant_v22_for_test(void* stream, const uint16_t* x, uint32_t rows, uint32_t k_dim,
+                                            uint32_t terms, void* out) {
+    if (!device_supports_hw_fp4_mma()) {
+        return Status::Err(ErrorCode::Unsupported, "launch_nvfp4_mxf4_quant_v22_for_test: needs sm_120+");
+    }
+    if (rows == 0u || k_dim == 0u || (k_dim % kNvfp4MoeTileK) != 0u || terms < 1u || terms > kV22Mxf4MaxTerms ||
+        !v22_aligned(x, 16u) || !v22_aligned(out, 16u)) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_nvfp4_mxf4_quant_v22_for_test: bad shape / alignment");
+    }
+    return launch_v22_quant(as_stream(stream), terms, x, rows, k_dim, v22_planar_rows(out, rows, k_dim, terms));
+}
+
+// Test-only (v0.22.0): one V22 projection for ANY rows (see qw4_nvfp4_dispatch.hpp). Every precondition is checked
+// BEFORE the first launch (InvalidArgument / Unsupported => nothing written).
+Status launch_nvfp4_moe_v22_mxf4_for_test(void* stream, const Nvfp4GroupLaunch& m, bool gate_up, uint32_t terms,
+                                          uint32_t down_variant, void* scratch, uint64_t scratch_bytes) {
+    if (!device_supports_hw_fp4_mma()) {
+        return Status::Err(ErrorCode::Unsupported, "launch_nvfp4_moe_v22_mxf4_for_test: needs sm_120+");
+    }
+    const uint32_t k        = gate_up ? m.d_model : m.d_ff;
+    const uint32_t n        = gate_up ? m.d_ff : m.d_model;
+    const uint64_t P64      = uint64_t(m.rows) * m.top_k;
+    const bool     shape_ok = k != 0u && (k % kNvfp4MoeTileK) == 0u && n != 0u && (n % 8u) == 0u && m.rows != 0u &&
+                          m.top_k != 0u && m.n_experts != 0u && P64 <= 0xFFFFFFFFull && m.ws != nullptr &&
+                          terms >= 1u && terms <= kV22Mxf4MaxTerms && m.ids != nullptr && m.y != nullptr &&
+                          (gate_up || m.weights != nullptr);
+    const bool     var_ok   = gate_up || down_variant == kNvfp4V22DownRing || down_variant == kNvfp4V22DownInPlace ||
+                        (down_variant == kNvfp4V22DownAres && k == q4::kQw4AresK && terms <= 2u);
+    const bool     align_ok = v22_weights_ok(m, gate_up, !gate_up) && v22_aligned(m.h, 16u) &&
+                          (!gate_up || v22_aligned(m.x, 16u));
+    const bool     need_scr = gate_up || down_variant != kNvfp4V22DownInPlace;
+    const uint64_t scr_need = nvfp4_moe_v22_mxf4_scratch_bytes(gate_up ? m.rows : static_cast<uint32_t>(P64), k, terms);
+    const bool     scr_ok   = !need_scr || (v22_aligned(scratch, 16u) && scratch_bytes >= scr_need);
+    if (!shape_ok || !var_ok || !align_ok || !scr_ok) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "launch_nvfp4_moe_v22_mxf4_for_test: bad shape / terms / variant / alignment / scratch");
+    }
+    const cudaStream_t  st  = as_stream(stream);
+    const Nvfp4WsLayout L   = nvfp4_ws_layout(m.rows, m.top_k, m.n_experts);
+    const uint32_t      P   = static_cast<uint32_t>(P64);
+    uint32_t*           wsw = static_cast<uint32_t*>(m.ws);
+    {
+        const Status s = group_pairs_for_test(st, m, P, kNvfp4MoeTileM, L, wsw, "launch_nvfp4_moe_v22_mxf4_for_test");
+        if (!s.ok()) {
+            return s;
+        }
+    }
+    const uint32_t        grid_tiles = static_cast<uint32_t>(nvfp4_tile_bound(P64, m.n_experts, kNvfp4MoeTileM));
+    q4::Qw4Nvfp4MmaParams p{};
+    p.top_k     = m.top_k;
+    p.k_dim     = k;
+    p.n_dim     = n;
+    p.a_stride  = k;
+    p.w4a8_fast = 0u; // unused by the V22 kernels
+    if (gate_up) {
+        const q4::Qw4Mxf4Rows xa = v22_planar_rows(scratch, m.rows, k, terms);
+        const Status          s  = launch_v22_quant(st, terms, m.x, m.rows, k, xa);
+        if (!s.ok()) {
+            return s;
+        }
+        return launch_v22_ring<true>(st, terms, grid_tiles, xa, m, wsw, L, p);
+    }
+    const bool            in_place = (down_variant == kNvfp4V22DownInPlace);
+    const q4::Qw4Mxf4Rows ha = in_place ? v22_inplace_rows(m.h, k, terms) : v22_planar_rows(scratch, P, k, terms);
+    {
+        const Status s = launch_v22_quant(st, terms, m.h, P, k, ha);
+        if (!s.ok()) {
+            return s;
+        }
+    }
+    const bool ares = (down_variant == kNvfp4V22DownAres) ||
+                      (in_place && k == q4::kQw4AresK && terms <= 2u); // == the production choice in place
+    return ares ? launch_v22_ares(st, terms, grid_tiles, ha, m, wsw, L, p)
+                : launch_v22_ring<false>(st, terms, grid_tiles, ha, m, wsw, L, p);
+}
+
+namespace {
+
+// All three probes of one kernel (first failure kept in *st).
+template <typename F>
+void probe_v22_mma(F* fn, const char* name, uint32_t* mx, uint32_t* n, uint32_t* mr, uint32_t* ms, uint32_t* mn,
+                   Status* st) {
+    probe_local_mma(fn, name, mx, n, st);
+    probe_regs_smem_mma(fn, name, mr, ms, st);
+    probe_occupancy_mma(fn, name, mn, st);
+}
+
+} // namespace
+
+// Test-only (v0.22.0): STACK / LOCAL / registers / static SMEM / occupancy of every V22 kernel instantiation.
+Status nvfp4_mma_v22_mxf4_probe_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
+                                         uint32_t* min_blocks_per_sm, uint32_t* n_kernels) {
+    uint32_t mx = 0u, n = 0u, mr = 0u, ms = 0u, mn = 0xFFFFFFFFu;
+    Status   st = Status::Ok();
+    probe_v22_mma(q4::qw4_nvfp4_mxf4_quant_rows_v22<1u>, "qw4_nvfp4_mxf4_quant_rows_v22<1>", &mx, &n, &mr, &ms, &mn,
+                  &st);
+    probe_v22_mma(q4::qw4_nvfp4_mxf4_quant_rows_v22<2u>, "qw4_nvfp4_mxf4_quant_rows_v22<2>", &mx, &n, &mr, &ms, &mn,
+                  &st);
+    probe_v22_mma(q4::qw4_nvfp4_mxf4_quant_rows_v22<3u>, "qw4_nvfp4_mxf4_quant_rows_v22<3>", &mx, &n, &mr, &ms, &mn,
+                  &st);
+    probe_v22_mma(q4::qw4_nvfp4_moe_mma_fp4_ring_bm64_v22<true, 1u>, "ring_bm64_v22<gate_up, 1>", &mx, &n, &mr, &ms,
+                  &mn, &st);
+    probe_v22_mma(q4::qw4_nvfp4_moe_mma_fp4_ring_bm64_v22<true, 2u>, "ring_bm64_v22<gate_up, 2>", &mx, &n, &mr, &ms,
+                  &mn, &st);
+    probe_v22_mma(q4::qw4_nvfp4_moe_mma_fp4_ring_bm64_v22<true, 3u>, "ring_bm64_v22<gate_up, 3>", &mx, &n, &mr, &ms,
+                  &mn, &st);
+    probe_v22_mma(q4::qw4_nvfp4_moe_mma_fp4_ring_bm64_v22<false, 1u>, "ring_bm64_v22<down, 1>", &mx, &n, &mr, &ms,
+                  &mn, &st);
+    probe_v22_mma(q4::qw4_nvfp4_moe_mma_fp4_ring_bm64_v22<false, 2u>, "ring_bm64_v22<down, 2>", &mx, &n, &mr, &ms,
+                  &mn, &st);
+    probe_v22_mma(q4::qw4_nvfp4_moe_mma_fp4_ring_bm64_v22<false, 3u>, "ring_bm64_v22<down, 3>", &mx, &n, &mr, &ms,
+                  &mn, &st);
+    probe_v22_mma(q4::qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<1u>, "down_ares_bm64_v22<1>", &mx, &n, &mr, &ms, &mn,
+                  &st);
+    probe_v22_mma(q4::qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<2u>, "down_ares_bm64_v22<2>", &mx, &n, &mr, &ms, &mn,
+                  &st);
     if (max_local != nullptr) {
         *max_local = mx;
     }

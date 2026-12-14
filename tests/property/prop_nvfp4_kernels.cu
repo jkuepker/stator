@@ -88,6 +88,11 @@
 //      staging regime (FP32 / BF16 / opt-in BF16 at k = 4096 [armed cap >= 48 KiB checked] / global at k >= 6144),
 //      fused HcWrite, multi-GEMV (V2 + v0.9.0 split incl. L = 64 rest partitions), fused SwiGLU and nvfp4_moe_exact
 //      (incl. n_act = R and tied routing, direct gate_up / down calls).
+//   P23 v0.22.0 native mxf4nvf4 MoE: STATOR_NO_V22_MXF4_MOE / STATOR_V22_MXF4_TERMS live + byte-fit proofs (CPU);
+//      STACK / LOCAL 0, <= 128 regs, <= 48 KiB static SMEM, >= 2 blocks / SM over all 11 V22 kernels; quantiser record
+//      reconstruction bound (|x / s_row - sum s_t q_t| <= s_last, NaN rows); direct gate_up / down T = 1..3 accuracy vs
+//      FP64 (monotone in T), DownRing == DownInPlace == DownAres BITWISE, Inf / NaN rows not poisoning others; end to
+//      end rows > 1024: V22 taken (+ terms toggle), rollback / preserve_h BITWISE == W4A8 V2, declines, nvfp4_moe_mma.
 //
 // Seed / trials: SplitMix64; `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED, `--trials <u32>` / `--trials=<u32>` /
 // STATOR_PROP_TRIALS. Each property reseeds from (seed, property id), so a failure replays with the printed command.
@@ -6024,6 +6029,9 @@ void p17_e2e() {
     // gate_up in every combination below); P21 covers V2 vs this path end to end.
     P17Env g_v2("STATOR_NO_V20_MOE_W4A8_V2");
     setenv("STATOR_NO_V20_MOE_W4A8_V2", "1", 1);
+    // v0.22.0: pin W4A8 (V22 is default-on for rows > 1024 / I = 512 and is not bitwise W4A8); P23 covers V22.
+    P17Env g_v22(nv::kV22Mxf4MoeDisableEnv);
+    setenv(nv::kV22Mxf4MoeDisableEnv, "1", 1);
     struct E2E {
         uint32_t E, topk, rows, D, I, pattern;
         bool     misalign_down; // down block scales only 2-byte aligned => ring declined (v0.10 kernel)
@@ -7463,6 +7471,8 @@ void p21_e2e() {
     }
     P17Env g_b(kP21Env), g_w8("STATOR_NO_V10_MOE_W4A8"), g_ar(nv::kMoeDownAresDisableEnv),
         g_rr(nv::kMoeRawRingDisableEnv), g_fast(nv::kW4a8FastDisableEnv), g_hf(nv::kHwFp4MmaEnableEnv);
+    P17Env g_v22(nv::kV22Mxf4MoeDisableEnv); // v0.22.0: pin W4A8 V1 / V2 (P23 covers V22)
+    setenv(nv::kV22Mxf4MoeDisableEnv, "1", 1);
     unsetenv("STATOR_NO_V10_MOE_W4A8");
     unsetenv(nv::kMoeDownAresDisableEnv);
     unsetenv(nv::kMoeRawRingDisableEnv);
@@ -7592,6 +7602,8 @@ void p21_alias_decline() {
         return;
     }
     P17Env g_b(kP21Env), g_w8("STATOR_NO_V10_MOE_W4A8"), g_hf(nv::kHwFp4MmaEnableEnv);
+    P17Env g_v22(nv::kV22Mxf4MoeDisableEnv); // v0.22.0: pin W4A8 V1 / V2 (P23 covers V22)
+    setenv(nv::kV22Mxf4MoeDisableEnv, "1", 1);
     unsetenv("STATOR_NO_V10_MOE_W4A8");
     unsetenv(nv::kHwFp4MmaEnableEnv);
     constexpr uint32_t    E = 8u, topk = 2u, rows = 1040u, D = 576u, I = 512u, P = rows * topk;
@@ -7867,6 +7879,711 @@ void prop_v21_moe_comb(uint32_t trials) {
     p22_combine(trials);
 }
 
+// =================================================================================================================
+// P23 v0.22.0 native mxf4nvf4 MoE (1x A pre-quantisation into T residual E2M1 + UE4M3 terms, raw NVFP4_G16 weights,
+// ring_bm64_v22 / down_ares_bm64_v22). Not bitwise W4A8: accuracy vs FP64 / W4A16, 0-bit parity between the V22
+// variants (planar vs in-place records, ring vs A-resident down), STATOR_NO_V22_MXF4_MOE=1 0-bit == W4A8 V2.
+// =================================================================================================================
+
+bool p23_bf_nan(uint16_t v) {
+    return (v & 0x7F80u) == 0x7F80u && (v & 0x007Fu) != 0u;
+}
+bool p23_bf_finite(uint16_t v) {
+    return (v & 0x7F80u) != 0x7F80u;
+}
+
+// P23a (CPU): live env flags (never cached) + byte-fit proofs of the planar x record in y and the in-place h record.
+void prop_v22_cpu() {
+    section("P23a v0.22.0 STATOR_NO_V22_MXF4_MOE / STATOR_V22_MXF4_TERMS live + V22 scratch byte fit (CPU)");
+    begin_property(23);
+    P17Env             g0(nv::kV22Mxf4MoeDisableEnv), g1(nv::kV22Mxf4TermsEnv);
+    static const char* kOff[] = {"1", "yes", "true", "on", "", "false", "2"};
+    bool               ok     = true;
+    unsetenv(nv::kV22Mxf4MoeDisableEnv);
+    ok = ok && nv::v22_mxf4_moe_enabled();
+    setenv(nv::kV22Mxf4MoeDisableEnv, "0", 1);
+    ok = ok && nv::v22_mxf4_moe_enabled();
+    for (const char* v : kOff) {
+        setenv(nv::kV22Mxf4MoeDisableEnv, v, 1);
+        ok = ok && !nv::v22_mxf4_moe_enabled();
+    }
+    unsetenv(nv::kV22Mxf4MoeDisableEnv);
+    ok = ok && nv::v22_mxf4_moe_enabled();
+    check(ok, "P23a STATOR_NO_V22_MXF4_MOE re-read live (unset / '0' -> V22; '1' 'yes' 'true' 'on' '' 'false' '2' -> "
+              "rollback)");
+
+    struct TV {
+        const char* v;
+        uint32_t    t;
+    };
+    static const TV kTv[] = {{nullptr, 2u}, {"", 2u},   {"0", 2u},  {"1", 1u},  {"2", 2u}, {"3", 3u},
+                             {"4", 2u},     {"12", 2u}, {" 1", 2u}, {"1 ", 2u}, {"x", 2u}, {"3", 3u}};
+    bool okt = true;
+    for (const TV& tv : kTv) {
+        if (tv.v != nullptr) {
+            setenv(nv::kV22Mxf4TermsEnv, tv.v, 1);
+        } else {
+            unsetenv(nv::kV22Mxf4TermsEnv);
+        }
+        okt = okt && nv::v22_mxf4_terms() == tv.t;
+    }
+    unsetenv(nv::kV22Mxf4TermsEnv);
+    okt = okt && nv::v22_mxf4_terms() == nv::kV22Mxf4DefaultTerms && nv::kV22Mxf4DefaultTerms == 2u;
+    check(okt, "P23a STATOR_V22_MXF4_TERMS re-read live ('1' / '2' / '3' -> 1 / 2 / 3; unset '' '0' '4' '12' ' 1' "
+               "'1 ' 'x' -> 2)");
+
+    bool fit = nv::detail::nvfp4_v22_mxf4_row_bytes(512u, 1u) == 292u &&
+               nv::detail::nvfp4_v22_mxf4_row_bytes(512u, 2u) == 580u &&
+               nv::detail::nvfp4_v22_mxf4_row_bytes(512u, 3u) == 868u;
+    for (uint32_t T = 1u; T <= 3u; ++T) {
+        fit = fit && nv::detail::nvfp4_v22_mxf4_row_bytes(512u, T) <= 512u * 2u; // in-place h, I = 512
+        for (const uint32_t topk : {1u, 2u, 8u}) {
+            for (const uint32_t D : {64u, 576u, 1216u, 2048u}) {
+                for (const uint32_t R : {1025u, 4096u, 33915u}) {
+                    fit = fit && nv::detail::nvfp4_moe_v22_mxf4_scratch_bytes(R, D, T) + 15u <=
+                                     uint64_t(R) * topk * D * 2u; // planar x in y_experts [P, D] (+ align16 slack)
+                }
+            }
+        }
+    }
+    check(fit, "P23a byte fit: in-place h record 292 / 580 / 868 B <= 1024 B per I = 512 row (T = 1 / 2 / 3); planar "
+               "x record + 15 B <= y_experts for top_k in {1, 2, 8}, D in {64 .. 2048}, rows up to 33915");
+}
+
+void p23_probe() {
+    uint32_t     ml = 0xFFFFFFFFu, mr = 0xFFFFFFFFu, ms = 0xFFFFFFFFu, mb = 0u, n = 0u;
+    const Status st = nv::detail::nvfp4_mma_v22_mxf4_probe_for_test(&ml, &mr, &ms, &mb, &n);
+    check(st.ok() && n == 11u && ml == 0u,
+          "P23b quant_rows_v22<1..3> + ring_bm64_v22<gate_up|down, 1..3> + down_ares_bm64_v22<1, 2> (%u inspected): "
+          "max localSizeBytes = %u (STACK: 0, LOCAL: 0) (%s)",
+          n, ml, st.message.c_str());
+    check(st.ok() && mr > 0u && mr <= 128u, "P23b same kernels: max numRegs = %u (<= 128) (%s)", mr,
+          st.message.c_str());
+    check(st.ok() && ms <= 49152u, "P23b same kernels: max static SMEM = %u B (<= 49152, no opt-in) (%s)", ms,
+          st.message.c_str());
+    check(st.ok() && mb >= 2u, "P23b same kernels: min resident 256-thread blocks / SM = %u (>= 2) (%s)", mb,
+          st.message.c_str());
+}
+
+// P23c quantiser record: per element |x / s_row - sum_t s_t q_t| <= s_{T-1} (half the widest E2M1 step) for every
+// finite row, s_row a power of 2 with rmax / s_row in (512, 1024], UE4M3 scales normal or 0, non-finite rows: s_row
+// NaN and all-zero codes.
+void p23_quant_case(uint32_t rows, uint32_t K) {
+    std::vector<uint16_t> act = rand_bf16(size_t(rows) * K, -2.0f, 2.0f);
+    std::vector<uint8_t>  bad(rows, 0u);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        uint16_t* const row = act.data() + size_t(r) * K;
+        switch (r % 8u) {
+            case 1: std::fill(row, row + K, uint16_t(0)); break;
+            case 2: std::fill(row, row + K, uint16_t(0x8000u)); break; // -0.0
+            case 3: row[g_rng.below(K)] = f2bf(300.0f); break;         // outlier
+            case 4:
+                for (uint32_t k = 0u; k < K; ++k) {
+                    row[k] = f2bf(bf2f(row[k]) * (k < 16u ? 1.0f : 1e-6f)); // tiny blocks (UE4M3 floor 2^-6)
+                }
+                break;
+            case 5: {
+                static const uint16_t kNf[3] = {0x7F80u, 0xFF80u, 0x7FC0u}; // +Inf, -Inf, qNaN
+                row[g_rng.below(K)]          = g_rng.pick(kNf);
+                bad[r]                       = 1u;
+                break;
+            }
+            default: break;
+        }
+    }
+    const Buf xb = upload(act);
+    for (uint32_t T = 1u; T <= 3u; ++T) {
+        const Buf    out = make_buf(nv::detail::nvfp4_moe_v22_mxf4_scratch_bytes(rows, K, T));
+        const Status st  = run_frame([&](CudaStream& s) {
+            return nv::detail::launch_nvfp4_mxf4_quant_v22_for_test(s.raw_stream(), xb.as<uint16_t>(), rows, K, T,
+                                                                    out.as<void>());
+        });
+        if (st.code == stator::ErrorCode::Unsupported) {
+            std::printf("  [SKIP] P23c quant: %s\n", st.message.c_str());
+            return;
+        }
+        const uint32_t nk  = K / 64u;
+        const uint8_t* q   = out.as<uint8_t>();
+        const uint8_t* sc  = q + size_t(rows) * nk * T * 32u;
+        const float*   srw = reinterpret_cast<const float*>(sc + size_t(rows) * nk * T * 4u);
+        bool           ok  = st.ok() && guards_ok(out);
+        double         worst = 0.0; // max |err| / bound over finite rows
+        for (uint32_t r = 0u; r < rows && ok; ++r) {
+            const float s_row = srw[r];
+            double      rmax  = 0.0;
+            for (uint32_t k = 0u; k < K; ++k) {
+                rmax = std::max(rmax, std::fabs(double(bf2f(act[size_t(r) * K + k]))));
+            }
+            if (bad[r] != 0u) {
+                ok = ok && std::isnan(s_row);
+                for (uint32_t i = 0u; i < nk * T * 32u; ++i) {
+                    ok = ok && (q[size_t(r) * nk * T * 32u + i] & 0x77u) == 0u;
+                }
+                continue;
+            }
+            if (rmax == 0.0) {
+                ok = ok && s_row == 0.0f;
+                continue;
+            }
+            int          ex    = 0;
+            const bool   pow2  = std::frexp(double(s_row), &ex) == 0.5; // mantissa exactly 0.5 <=> power of 2
+            const double ratio = rmax / double(s_row);
+            ok                 = ok && pow2 && ratio > 512.0 && ratio <= 1024.0;
+            for (uint32_t kt = 0u; kt < nk; ++kt) {
+                for (uint32_t b = 0u; b < 4u; ++b) {
+                    double rec[16] = {};
+                    double s_last  = 0.0;
+                    for (uint32_t t = 0u; t < T; ++t) {
+                        const uint8_t  code = sc[(size_t(r) * nk + kt) * T * 4u + t * 4u + b];
+                        const double   sv   = double(e4m3_f(code));
+                        const uint8_t* qb   = q + (size_t(r) * nk + kt) * T * 32u + t * 32u + b * 8u;
+                        ok                  = ok && (code == 0u || (code >= 8u && code <= 126u));
+                        for (uint32_t j = 0u; j < 16u; ++j) {
+                            const uint32_t nib = (j & 1u) != 0u ? uint32_t(qb[j / 2u] >> 4) : uint32_t(qb[j / 2u] & 0xFu);
+                            rec[j] += sv * double(e2m1_f(nib));
+                        }
+                        s_last = sv;
+                    }
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        const double xv  = double(bf2f(act[size_t(r) * K + kt * 64u + b * 16u + j])) / double(s_row);
+                        const double err = std::fabs(xv - rec[j]);
+                        // + FP32 residual / scale rounding slack (one ulp-scale term per element)
+                        const double bnd = s_last * 1.0001 + 1e-6 * std::fabs(xv) + 1e-30;
+                        worst            = std::max(worst, err / bnd);
+                    }
+                }
+            }
+        }
+        check(ok && worst <= 1.0,
+              "P23c quant_rows_v22<%u> rows=%u K=%u: s_row power of 2 (rmax / s_row in (512, 1024]), UE4M3 codes "
+              "normal / 0, non-finite rows -> NaN s_row + zero codes, |x / s_row - sum s_t q_t| <= s_last (worst "
+              "%.3f), canaries intact (%s)",
+              T, rows, K, worst, st.message.c_str());
+    }
+}
+
+// Direct gate_up (any rows, BM = 64 tile list): accuracy vs FP64 for T = 1 / 2 / 3 (monotone), non-finite rows
+// propagate NaN to their own h rows only (finite rows BITWISE == a run with those rows zeroed), invalid-id y rows
+// 0x0000, valid h rows written, canaries intact. false => sm_120+ unsupported (skip).
+bool p23_gate_up_case(const std::string& nm, uint32_t K, uint32_t N, uint32_t topk, const std::vector<uint32_t>& counts,
+                      bool special) {
+    const uint32_t             E    = uint32_t(counts.size());
+    const uint32_t             rows = (p17_sum(counts) + 9u + topk - 1u) / topk;
+    const uint32_t             P    = rows * topk;
+    const std::vector<int32_t> ids  = p17_ids(counts, E, P);
+    const P17Proj              w0   = p17_proj(E, N, K);
+    const P17Proj              w1   = p17_proj(E, N, K);
+    std::vector<uint16_t>      act  = rand_bf16(size_t(rows) * K, -2.0f, 2.0f);
+    std::vector<uint8_t>       bad(rows, 0u);
+    if (special && rows >= 7u) {
+        uint16_t* const a = act.data();
+        std::fill(a, a + K, uint16_t(0));                       // row 0: +0
+        std::fill(a + K, a + 2u * K, uint16_t(0x8000u));        // row 1: -0
+        a[2u * K + g_rng.below(K)] = f2bf(200.0f);              // row 2: ~100x outlier
+        for (uint32_t k = 0u; k < K; ++k) {
+            a[3u * K + k] = f2bf(bf2f(a[3u * K + k]) * 1e-4f); // row 3: tiny
+        }
+        a[4u * K + g_rng.below(K)] = 0x7F80u; // +Inf
+        a[5u * K + g_rng.below(K)] = 0xFF80u; // -Inf
+        a[6u * K + g_rng.below(K)] = 0x7FC0u; // qNaN
+        bad[4] = bad[5] = bad[6] = 1u;
+    }
+    const std::vector<uint16_t> wts(P, f2bf(0.25f));
+    const Buf                   xb  = upload(act);
+    const Buf                   idb = upload(ids);
+    const Buf                   wtb = upload(wts);
+
+    auto run = [&](uint32_t T, const Buf& x) {
+        P21Run o;
+        o.h   = make_buf(uint64_t(P) * N * 2u);
+        o.y   = make_buf(uint64_t(P) * K * 2u);
+        o.ws  = make_buf(nv::nvfp4_group_ws_bytes(rows, topk, E));
+        o.scr = make_buf(nv::detail::nvfp4_moe_v22_mxf4_scratch_bytes(rows, K, T));
+        fill(o.h, 0xCCu);
+        fill(o.y, 0xCCu);
+        nv::detail::Nvfp4GroupLaunch gl{};
+        gl.x         = x.view().dev_ptr<const uint16_t>();
+        gl.ids       = idb.view().dev_ptr<const int32_t>();
+        gl.weights   = wtb.view().dev_ptr<const uint16_t>();
+        gl.w.w_gate  = p17_w(w0);
+        gl.w.sb_gate = p17_sb(w0);
+        gl.w.st_gate = p17_st(w0);
+        gl.w.w_up    = p17_w(w1);
+        gl.w.sb_up   = p17_sb(w1);
+        gl.w.st_up   = p17_st(w1);
+        gl.h         = o.h.view().dev_ptr<uint16_t>();
+        gl.y         = o.y.view().dev_ptr<uint16_t>();
+        gl.ws        = o.ws.view().dev_ptr<void>();
+        gl.rows      = rows;
+        gl.top_k     = topk;
+        gl.n_experts = E;
+        gl.d_model   = K;
+        gl.d_ff      = N;
+        o.st         = run_frame([&](CudaStream& s) {
+            return nv::detail::launch_nvfp4_moe_v22_mxf4_for_test(s.raw_stream(), gl, true, T, 0u,
+                                                                  o.scr.view().dev_ptr<void>(), o.scr.bytes);
+        });
+        return o;
+    };
+
+    // FP64 reference (finite rows only): h = silu(x . Wg) * (x . Wu).
+    std::vector<float> g32(size_t(E) * N * K), u32(size_t(E) * N * K), a32(act.size());
+    for (uint32_t e = 0u; e < E; ++e) {
+        for (uint32_t n = 0u; n < N; ++n) {
+            for (uint32_t k = 0u; k < K; ++k) {
+                const size_t i = (size_t(e) * N + n) * K + k;
+                g32[i]         = float(w0.q.w64(e, n, k));
+                u32[i]         = float(w1.q.w64(e, n, k));
+            }
+        }
+    }
+    for (size_t i = 0; i < act.size(); ++i) {
+        a32[i] = bf2f(act[i]);
+    }
+    std::vector<double> ref(size_t(P) * N, 0.0);
+    double              mx = 0.0;
+    for (uint32_t pi = 0u; pi < P; ++pi) {
+        const int32_t e = ids[pi];
+        if (e < 0 || uint32_t(e) >= E || bad[pi / topk] != 0u) {
+            continue;
+        }
+        const float* a = a32.data() + size_t(pi / topk) * K;
+        for (uint32_t n = 0u; n < N; ++n) {
+            const float* g = g32.data() + (size_t(e) * N + n) * K;
+            const float* u = u32.data() + (size_t(e) * N + n) * K;
+            double       s0 = 0.0, s1 = 0.0;
+            for (uint32_t k = 0u; k < K; ++k) {
+                s0 += double(a[k]) * double(g[k]);
+                s1 += double(a[k]) * double(u[k]);
+            }
+            const double r              = s0 / (1.0 + std::exp(-s0)) * s1;
+            ref[size_t(pi) * N + n] = r;
+            mx                          = std::max(mx, std::fabs(r));
+        }
+    }
+
+    static const double kRel[3] = {0.25, 3e-2, 8e-3};
+    static const double kMax[3] = {0.6, 0.2, 0.06};
+    double              rel[3]  = {0.0, 0.0, 0.0};
+    Buf                 h2;
+    for (uint32_t T = 1u; T <= 3u; ++T) {
+        const P21Run o = run(T, xb);
+        if (o.st.code == stator::ErrorCode::Unsupported) {
+            std::printf("  [SKIP] %s: %s\n", nm.c_str(), o.st.message.c_str());
+            return false;
+        }
+        bool prop = true;
+        std::vector<double> got, want;
+        const uint16_t*     hg = o.h.as<uint16_t>();
+        for (uint32_t pi = 0u; pi < P && o.st.ok(); ++pi) {
+            const int32_t e = ids[pi];
+            if (e < 0 || uint32_t(e) >= E) {
+                continue;
+            }
+            const bool nf = bad[pi / topk] != 0u;
+            for (uint32_t n = 0u; n < N; ++n) {
+                const uint16_t v = hg[size_t(pi) * N + n];
+                prop             = prop && (nf ? p23_bf_nan(v) : p23_bf_finite(v));
+                if (!nf) {
+                    got.push_back(double(bf2f(v)));
+                    want.push_back(ref[size_t(pi) * N + n]);
+                }
+            }
+        }
+        check(o.st.ok() && prop && guards_ok(o.h) && guards_ok(o.y) && guards_ok(o.ws) && guards_ok(o.scr) &&
+                  p17_invalid_rows_zero(ids, E, o.y, K) && p17_valid_rows_written(ids, E, o.h, N),
+              "%s T=%u: launched (%s), non-finite x rows -> NaN h rows only, finite rows finite, invalid-id y rows "
+              "0x0000, valid h rows written, canaries intact",
+              nm.c_str(), T, o.st.message.c_str());
+        const Err er = measure(got.size(), [&](size_t i) { return got[i]; }, [&](size_t i) { return want[i]; });
+        rel[T - 1u]  = er.rel_l2;
+        tol(fmt("%s T=%u h vs FP64 W4A16", nm.c_str(), T), er, kMax[T - 1u] * mx + 1e-6, kRel[T - 1u]);
+        if (T == 2u) {
+            h2 = o.h;
+        }
+    }
+    check(rel[2] <= rel[1] && rel[1] <= rel[0], "%s accuracy monotone in T: rel_l2 T3 %.3e <= T2 %.3e <= T1 %.3e",
+          nm.c_str(), rel[2], rel[1], rel[0]);
+    if (special) {
+        std::vector<uint16_t> clean = act;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            if (bad[r] != 0u) {
+                std::fill(clean.begin() + std::ptrdiff_t(size_t(r) * K), clean.begin() + std::ptrdiff_t(size_t(r + 1u) * K),
+                          uint16_t(0));
+            }
+        }
+        const Buf    xc = upload(clean);
+        const P21Run oc = run(2u, xc);
+        bool         eq = oc.st.ok();
+        for (uint32_t pi = 0u; pi < P && eq; ++pi) {
+            const int32_t e = ids[pi];
+            if (e >= 0 && uint32_t(e) < E && bad[pi / topk] == 0u) {
+                eq = same_host(h2.as<uint16_t>() + size_t(pi) * N, oc.h.as<uint16_t>() + size_t(pi) * N, size_t(N) * 2u);
+            }
+        }
+        check(eq, "%s T=2: Inf / NaN rows do not poison other rows (finite rows BITWISE == run with them zeroed)",
+              nm.c_str());
+    }
+    return true;
+}
+
+// Direct down (K = 512): DownRing (planar) == DownInPlace (in-place h) == DownAres (T <= 2) BITWISE; planar variants
+// leave h intact; DownAres at T = 3 declined (InvalidArgument, y untouched); accuracy vs FP64 (monotone in T).
+bool p23_down_case(const std::string& nm, uint32_t N, uint32_t topk, const std::vector<uint32_t>& counts) {
+    constexpr uint32_t          K    = 512u;
+    const uint32_t              E    = uint32_t(counts.size());
+    const uint32_t              rows = (p17_sum(counts) + 9u + topk - 1u) / topk;
+    const uint32_t              P    = rows * topk;
+    const std::vector<int32_t>  ids  = p17_ids(counts, E, P);
+    const P17Proj               w0   = p17_proj(E, N, K);
+    const std::vector<uint16_t> act  = rand_bf16(size_t(P) * K, -2.0f, 2.0f);
+    std::vector<uint16_t>       wts(P);
+    for (auto& v : wts) {
+        v = f2bf(g_rng.unif(0.1f, 0.5f));
+    }
+    const Buf idb = upload(ids);
+    const Buf wtb = upload(wts);
+
+    auto run = [&](uint32_t T, uint32_t variant) {
+        P21Run o;
+        o.h   = upload(act); // A of the down GEMM
+        o.y   = make_buf(uint64_t(P) * N * 2u);
+        o.ws  = make_buf(nv::nvfp4_group_ws_bytes(rows, topk, E));
+        o.scr = make_buf(nv::detail::nvfp4_moe_v22_mxf4_scratch_bytes(P, K, T));
+        fill(o.y, 0xCCu);
+        nv::detail::Nvfp4GroupLaunch gl{};
+        gl.ids       = idb.view().dev_ptr<const int32_t>();
+        gl.weights   = wtb.view().dev_ptr<const uint16_t>();
+        gl.w.w_down  = p17_w(w0);
+        gl.w.sb_down = p17_sb(w0);
+        gl.w.st_down = p17_st(w0);
+        gl.h         = o.h.view().dev_ptr<uint16_t>();
+        gl.y         = o.y.view().dev_ptr<uint16_t>();
+        gl.ws        = o.ws.view().dev_ptr<void>();
+        gl.rows      = rows;
+        gl.top_k     = topk;
+        gl.n_experts = E;
+        gl.d_model   = N;
+        gl.d_ff      = K;
+        o.st         = run_frame([&](CudaStream& s) {
+            return nv::detail::launch_nvfp4_moe_v22_mxf4_for_test(s.raw_stream(), gl, false, T, variant,
+                                                                  o.scr.view().dev_ptr<void>(), o.scr.bytes);
+        });
+        return o;
+    };
+
+    std::vector<double> ref(size_t(P) * N, 0.0);
+    double              mx = 0.0;
+    {
+        std::vector<float> w32(size_t(E) * N * K);
+        for (uint32_t e = 0u; e < E; ++e) {
+            for (uint32_t n = 0u; n < N; ++n) {
+                for (uint32_t k = 0u; k < K; ++k) {
+                    w32[(size_t(e) * N + n) * K + k] = float(w0.q.w64(e, n, k));
+                }
+            }
+        }
+        for (uint32_t pi = 0u; pi < P; ++pi) {
+            const int32_t e = ids[pi];
+            if (e < 0 || uint32_t(e) >= E) {
+                continue;
+            }
+            const double wk = double(bf2f(wts[pi]));
+            for (uint32_t n = 0u; n < N; ++n) {
+                const float* w = w32.data() + (size_t(e) * N + n) * K;
+                double       s = 0.0;
+                for (uint32_t k = 0u; k < K; ++k) {
+                    s += double(bf2f(act[size_t(pi) * K + k])) * double(w[k]);
+                }
+                ref[size_t(pi) * N + n] = s * wk;
+                mx                      = std::max(mx, std::fabs(s * wk));
+            }
+        }
+    }
+
+    static const double kRel[3] = {0.25, 3e-2, 8e-3};
+    static const double kMax[3] = {0.6, 0.2, 0.06};
+    double              rel[3]  = {0.0, 0.0, 0.0};
+    const uint64_t      yn      = uint64_t(P) * N * 2u;
+    for (uint32_t T = 1u; T <= 3u; ++T) {
+        const P21Run ring = run(T, nv::detail::kNvfp4V22DownRing);
+        if (ring.st.code == stator::ErrorCode::Unsupported) {
+            std::printf("  [SKIP] %s: %s\n", nm.c_str(), ring.st.message.c_str());
+            return false;
+        }
+        const P21Run inpl = run(T, nv::detail::kNvfp4V22DownInPlace);
+        check(ring.st.ok() && inpl.st.ok() && guards_ok(ring.y) && guards_ok(ring.h) && guards_ok(ring.scr) &&
+                  guards_ok(ring.ws) && guards_ok(inpl.y) && guards_ok(inpl.h) &&
+                  same_host(ring.h.as<uint16_t>(), act.data(), act.size() * 2u) &&
+                  p17_invalid_rows_zero(ids, E, ring.y, N) && p17_valid_rows_written(ids, E, ring.y, N) &&
+                  same(inpl.y, ring.y, yn),
+              "%s T=%u: DownInPlace y BITWISE == DownRing (planar, h intact), invalid-id y rows 0x0000, valid rows "
+              "written, canaries intact (%s / %s)",
+              nm.c_str(), T, ring.st.message.c_str(), inpl.st.message.c_str());
+        const P21Run ares = run(T, nv::detail::kNvfp4V22DownAres);
+        if (T <= 2u) {
+            check(ares.st.ok() && same(ares.y, ring.y, yn) && guards_ok(ares.y) && guards_ok(ares.scr),
+                  "%s T=%u: DownAres (n_group 8, resident A) y BITWISE == DownRing (%s)", nm.c_str(), T,
+                  ares.st.message.c_str());
+        } else {
+            check(ares.st.code == stator::ErrorCode::InvalidArgument && all_bytes(ares.y, 0xCCu),
+                  "%s T=3: DownAres declined (InvalidArgument before any launch, y untouched)", nm.c_str());
+        }
+        std::vector<double> got, want;
+        const uint16_t*     yg = ring.y.as<uint16_t>();
+        for (uint32_t pi = 0u; pi < P; ++pi) {
+            const int32_t e = ids[pi];
+            if (e < 0 || uint32_t(e) >= E) {
+                continue;
+            }
+            for (uint32_t n = 0u; n < N; ++n) {
+                got.push_back(double(bf2f(yg[size_t(pi) * N + n])));
+                want.push_back(ref[size_t(pi) * N + n]);
+            }
+        }
+        const Err er = measure(got.size(), [&](size_t i) { return got[i]; }, [&](size_t i) { return want[i]; });
+        rel[T - 1u]  = er.rel_l2;
+        tol(fmt("%s T=%u y vs FP64 W4A16", nm.c_str(), T), er, kMax[T - 1u] * mx + 1e-6, kRel[T - 1u]);
+    }
+    check(rel[2] <= rel[1] && rel[1] <= rel[0], "%s accuracy monotone in T: rel_l2 T3 %.3e <= T2 %.3e <= T1 %.3e",
+          nm.c_str(), rel[2], rel[1], rel[0]);
+    return true;
+}
+
+void p23_direct() {
+    if (!nv::detail::device_supports_hw_fp4_mma()) {
+        std::printf("  [SKIP] P23c: mxf4nvf4 (sm_120+) unsupported\n");
+        return;
+    }
+    p23_quant_case(37u, 2048u);
+    p23_quant_case(64u, 512u);
+    p23_quant_case(9u, 64u);
+    // gate_up: Qwen4 D = 2048 / I = 512 with edge expert counts {0, 1, 63, 64, 65, 129, 300} (+ special rows),
+    // partial N tiles (72, 136), K = 64 / 512, one hot expert.
+    const std::vector<uint32_t> kEdge = {0u, 1u, 63u, 64u, 65u, 129u, 300u, 0u};
+    if (!p23_gate_up_case("P23c gate_up D=2048 I=512 edge counts", 2048u, 512u, 8u, kEdge, true)) {
+        return;
+    }
+    p23_gate_up_case("P23c gate_up K=512 N=72 edge counts", 512u, 72u, 2u, kEdge, true);
+    p23_gate_up_case("P23c gate_up K=64 N=136 hot expert", 64u, 136u, 4u, {0u, 400u, 3u, 0u}, false);
+    // down (K = 512): N = 2048 (16 N-blocks = 2 full groups), 1216 (10: 8 + 2 tail), 136 (2), 72 (1, partial).
+    p23_down_case("P23c down N=2048 edge counts", 2048u, 2u, {0u, 1u, 63u, 64u, 65u, 129u, 300u, 2u});
+    p23_down_case("P23c down N=1216 hot expert", 1216u, 3u, {500u, 1u, 0u, 66u});
+    p23_down_case("P23c down N=136", 136u, 2u, {64u, 65u, 1u, 127u});
+    p23_down_case("P23c down N=72", 72u, 1u, {129u, 0u, 3u});
+}
+
+// P23d end to end (rows > 1024, I = 512): launch_nvfp4_moe_experts_mma + nvfp4_moe_mma.
+void p23_e2e() {
+    if (!nv::detail::device_supports_hw_fp4_mma()) {
+        std::printf("  [SKIP] P23d: mxf4nvf4 (sm_120+) unsupported\n");
+        return;
+    }
+    P17Env g_v22(nv::kV22Mxf4MoeDisableEnv), g_t(nv::kV22Mxf4TermsEnv), g_v2(kP21Env), g_w8("STATOR_NO_V10_MOE_W4A8"),
+        g_hf(nv::kHwFp4MmaEnableEnv), g_ar(nv::kMoeDownAresDisableEnv), g_rr(nv::kMoeRawRingDisableEnv);
+    unsetenv(nv::kV22Mxf4MoeDisableEnv);
+    unsetenv(nv::kV22Mxf4TermsEnv);
+    unsetenv(kP21Env);
+    unsetenv("STATOR_NO_V10_MOE_W4A8");
+    unsetenv(nv::kHwFp4MmaEnableEnv);
+    unsetenv(nv::kMoeDownAresDisableEnv);
+    unsetenv(nv::kMoeRawRingDisableEnv);
+
+    constexpr uint32_t   E = 8u, topk = 2u, D = 1216u, I = 512u;
+    uint32_t             rows = 1040u;
+    const QMoe           m    = make_qmoe(E, topk, D, I, 64u, Router::Normal);
+    const QMoe           m2   = make_qmoe(E, topk, D, 256u, 64u, Router::Normal); // I != 512: declined
+    std::vector<int32_t> ids  = p21_ids(2u, E, topk, false, &rows);
+    const uint32_t       P    = rows * topk;
+    std::vector<uint16_t> wts(P);
+    for (auto& v : wts) {
+        v = f2bf(g_rng.unif(0.1f, 0.5f));
+    }
+    const std::vector<uint16_t> act = rand_bf16(size_t(rows) * D, -2.0f, 2.0f);
+    const Buf                   xb  = upload(act);
+    const Buf                   idb = upload(ids);
+    const Buf                   wtb = upload(wts);
+    const Buf                   sbd = make_buf(m.d.aux.size() + 4u); // down block scales 2-byte (not 4) aligned
+    std::memcpy(sbd.as<uint8_t>() + 2u, m.d.aux.data(), m.d.aux.size());
+
+    struct Out {
+        Status   st;
+        Buf      h, y, ws;
+        uint64_t v22 = 0u, v2 = 0u;
+    };
+    // terms: STATOR_V22_MXF4_TERMS (nullptr = unset); off: STATOR_NO_V22_MXF4_MOE value (nullptr = unset).
+    auto run = [&](const QMoe& mm, const char* terms, const char* off, bool preserve_h, bool no_w8,
+                   const uint8_t* sb_down, bool x_in_y) {
+        Out o;
+        if (terms != nullptr) {
+            setenv(nv::kV22Mxf4TermsEnv, terms, 1);
+        } else {
+            unsetenv(nv::kV22Mxf4TermsEnv);
+        }
+        if (off != nullptr) {
+            setenv(nv::kV22Mxf4MoeDisableEnv, off, 1);
+        } else {
+            unsetenv(nv::kV22Mxf4MoeDisableEnv);
+        }
+        p17_flag("STATOR_NO_V10_MOE_W4A8", no_w8);
+        o.h  = make_buf(uint64_t(P) * mm.I * 2u);
+        o.y  = make_buf(uint64_t(P) * D * 2u);
+        o.ws = make_buf(nv::nvfp4_group_ws_bytes(rows, topk, E));
+        fill(o.h, 0xCCu);
+        fill(o.y, 0xCCu);
+        if (x_in_y) {
+            std::memcpy(o.y.as<uint16_t>() + 512u, act.data(), act.size() * 2u);
+        }
+        nv::detail::Nvfp4GroupLaunch gl{};
+        gl.x          = x_in_y ? o.y.view().dev_ptr<const uint16_t>() + 512u : xb.view().dev_ptr<const uint16_t>();
+        gl.ids        = idb.view().dev_ptr<const int32_t>();
+        gl.weights    = wtb.view().dev_ptr<const uint16_t>();
+        gl.w.w_gate   = mm.ew.w_gate.dev_ptr<const uint8_t>();
+        gl.w.sb_gate  = mm.ew.s_gate_block.dev_ptr<const uint8_t>();
+        gl.w.st_gate  = mm.ew.s_gate_tensor.dev_ptr<const float>();
+        gl.w.w_up     = mm.ew.w_up.dev_ptr<const uint8_t>();
+        gl.w.sb_up    = mm.ew.s_up_block.dev_ptr<const uint8_t>();
+        gl.w.st_up    = mm.ew.s_up_tensor.dev_ptr<const float>();
+        gl.w.w_down   = mm.ew.w_down.dev_ptr<const uint8_t>();
+        gl.w.sb_down  = sb_down != nullptr ? sb_down : mm.ew.s_down_block.dev_ptr<const uint8_t>();
+        gl.w.st_down  = mm.ew.s_down_tensor.dev_ptr<const float>();
+        gl.h          = o.h.view().dev_ptr<uint16_t>();
+        gl.y          = o.y.view().dev_ptr<uint16_t>();
+        gl.ws         = o.ws.view().dev_ptr<void>();
+        gl.rows       = rows;
+        gl.top_k      = topk;
+        gl.n_experts  = E;
+        gl.d_model    = D;
+        gl.d_ff       = mm.I;
+        gl.preserve_h = preserve_h;
+        const uint64_t c22 = nv::detail::nvfp4_moe_v22_mxf4_launches_for_test();
+        const uint64_t c2  = nv::detail::nvfp4_moe_w4a8_v2_launches_for_test();
+        o.st = run_frame([&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), gl); });
+        o.v22 = nv::detail::nvfp4_moe_v22_mxf4_launches_for_test() - c22;
+        o.v2  = nv::detail::nvfp4_moe_w4a8_v2_launches_for_test() - c2;
+        unsetenv(nv::kV22Mxf4TermsEnv);
+        unsetenv(nv::kV22Mxf4MoeDisableEnv);
+        p17_flag("STATOR_NO_V10_MOE_W4A8", false);
+        return o;
+    };
+    auto y_err = [&](const Buf& got, const Buf& want) {
+        std::vector<double> g, w;
+        for (uint32_t pi = 0u; pi < P; ++pi) {
+            if (ids[pi] < 0 || uint32_t(ids[pi]) >= E) {
+                continue;
+            }
+            for (uint32_t d = 0u; d < D; ++d) {
+                g.push_back(double(bf2f(got.as<uint16_t>()[size_t(pi) * D + d])));
+                w.push_back(double(bf2f(want.as<uint16_t>()[size_t(pi) * D + d])));
+            }
+        }
+        return measure(g.size(), [&](size_t i) { return g[i]; }, [&](size_t i) { return w[i]; });
+    };
+    const uint64_t yn = uint64_t(P) * D * 2u;
+    const uint64_t hn = uint64_t(P) * I * 2u;
+    const std::string nm = fmt("P23d rows=%u top_k=%u E=%u D=%u I=%u", rows, topk, E, D, I);
+
+    // W4A16 reference (STATOR_NO_V10_MOE_W4A8=1: neither W4A8 nor V22) and the W4A8 V2 rollback.
+    const Out ref = run(m, nullptr, nullptr, false, true, nullptr, false);
+    const Out off = run(m, nullptr, "1", false, false, nullptr, false);
+    check(ref.st.ok() && ref.v22 == 0u && ref.v2 == 0u && off.st.ok() && off.v22 == 0u && off.v2 == 1u &&
+              guards_ok(off.h) && guards_ok(off.y) && p17_invalid_rows_zero(ids, E, off.y, D),
+          "%s W4A16 ref (v22 +%u, v2 +%u) / STATOR_NO_V22_MXF4_MOE=1 -> W4A8 V2 (v22 +%u, v2 +%u) (%s / %s)",
+          nm.c_str(), unsigned(ref.v22), unsigned(ref.v2), unsigned(off.v22), unsigned(off.v2),
+          ref.st.message.c_str(), off.st.message.c_str());
+    {
+        const Out yes = run(m, nullptr, "yes", false, false, nullptr, false);
+        const Out ph  = run(m, nullptr, nullptr, true, false, nullptr, false); // preserve_h: V22 declined
+        check(yes.st.ok() && yes.v22 == 0u && yes.v2 == 1u && same(yes.h, off.h, hn) && same(yes.y, off.y, yn) &&
+                  ph.st.ok() && ph.v22 == 0u && ph.v2 == 1u && same(ph.h, off.h, hn) && same(ph.y, off.y, yn),
+              "%s STATOR_NO_V22_MXF4_MOE=yes and preserve_h=true (V22 declined): h + y_experts BITWISE == W4A8 V2 "
+              "(%s / %s)",
+              nm.c_str(), yes.st.message.c_str(), ph.st.message.c_str());
+    }
+    const Err e_w8 = y_err(off.y, ref.y);
+
+    static const char* kTerms[3] = {"1", "2", "3"};
+    static const double kRel[3]  = {0.25, 3e-2, 1e-2};
+    double              rel[3]   = {0.0, 0.0, 0.0};
+    Buf                 yt[3];
+    for (uint32_t t = 0u; t < 3u; ++t) {
+        const Out o = run(m, kTerms[t], nullptr, false, false, nullptr, false);
+        check(o.st.ok() && o.v22 == 1u && o.v2 == 0u && guards_ok(o.h) && guards_ok(o.y) && guards_ok(o.ws) &&
+                  p17_invalid_rows_zero(ids, E, o.y, D) && p17_valid_rows_written(ids, E, o.y, D),
+              "%s STATOR_V22_MXF4_TERMS=%s: V22 taken (v22 +%u, v2 +%u), invalid-id y rows 0x0000 (staging cleaned), "
+              "valid rows written, canaries intact (%s)",
+              nm.c_str(), kTerms[t], unsigned(o.v22), unsigned(o.v2), o.st.message.c_str());
+        const Err er = y_err(o.y, ref.y);
+        rel[t]       = er.rel_l2;
+        tol(fmt("%s T=%s y_experts vs W4A16 MMA", nm.c_str(), kTerms[t]), er, 1e30, kRel[t]);
+        yt[t] = o.y;
+    }
+    {
+        const Out d0 = run(m, nullptr, "0", false, false, nullptr, false); // "0" == unset == default T = 2
+        check(d0.st.ok() && d0.v22 == 1u && same(d0.y, yt[1], yn) && !same(yt[0], yt[1], yn) &&
+                  !same(yt[1], yt[2], yn),
+              "%s STATOR_NO_V22_MXF4_MOE=0 / terms unset == T=2 BITWISE (deterministic); T=1 / 2 / 3 outputs differ",
+              nm.c_str());
+    }
+    check(rel[2] <= rel[1] && rel[1] <= rel[0] && rel[1] <= e_w8.rel_l2,
+          "%s y vs W4A16: T3 %.3e <= T2 %.3e <= T1 %.3e, and T2 <= W4A8 V2 %.3e", nm.c_str(), rel[2], rel[1], rel[0],
+          e_w8.rel_l2);
+
+    // Declines (V22 +0, launch still OK).
+    {
+        const Out a = run(m, nullptr, nullptr, false, false, sbd.view().dev_ptr<const uint8_t>() + 2u, false);
+        const Out b = run(m2, nullptr, nullptr, false, false, nullptr, false);
+        const Out c = run(m, nullptr, nullptr, false, false, nullptr, true);
+        check(a.st.ok() && a.v22 == 0u && b.st.ok() && b.v22 == 0u && c.st.ok() && c.v22 == 0u && guards_ok(c.y),
+              "%s V22 declined for sb_down %% 4 == 2 (+%u), I = 256 (+%u), x inside y (+%u) (%s / %s / %s)",
+              nm.c_str(), unsigned(a.v22), unsigned(b.v22), unsigned(c.v22), a.st.message.c_str(),
+              b.st.message.c_str(), c.st.message.c_str());
+    }
+
+    // Full layer: nvfp4_moe_mma (preserve_h = false) at rows > 1024 takes V22 and stays close to the exact path.
+    {
+        constexpr uint32_t D3 = 576u, R3 = 1040u;
+        const QMoe         m3 = make_qmoe(E, topk, D3, I, 64u, Router::Normal);
+        Act                a3 = make_act(R3, D3);
+        Scr                S1 = make_scr(m3, R3), S2 = make_scr(m3, R3);
+        Buf                o1 = make_buf(uint64_t(R3) * D3 * 2u), o2 = make_buf(uint64_t(R3) * D3 * 2u);
+        Buf                ws = make_buf(nv::nvfp4_group_ws_bytes(R3, topk, E));
+        Status             e1;
+        const uint64_t     c22  = nv::detail::nvfp4_moe_v22_mxf4_launches_for_test();
+        const bool         took = run_mma(layer_args(m3, S1, a3.xb.view(), o1.view(), o1.view(), a3.injb.view(), R3,
+                                                     false, false),
+                                          ws, &e1);
+        const uint64_t     taken = nv::detail::nvfp4_moe_v22_mxf4_launches_for_test() - c22;
+        const Status       e2 = run_exact(layer_args(m3, S2, a3.xb.view(), o2.view(), o2.view(), a3.injb.view(), R3,
+                                                     false, false),
+                                          true);
+        check(took && e1.ok() && e2.ok() && taken == 1u && guards_ok(o1) && guards_ok(ws) && scr_guards_ok(S1),
+              "P23d nvfp4_moe_mma rows=%u D=%u I=%u: taken, V22 launches +%u, canaries intact (%s / %s)", R3, D3, I,
+              unsigned(taken), e1.message.c_str(), e2.message.c_str());
+        if (took && e1.ok() && e2.ok()) {
+            const uint16_t* g = o1.as<uint16_t>();
+            const uint16_t* r = o2.as<uint16_t>();
+            double          mx = 0.0;
+            for (size_t i = 0; i < size_t(R3) * D3; ++i) {
+                mx = std::max(mx, std::fabs(double(bf2f(r[i]))));
+            }
+            tol("P23d nvfp4_moe_mma (V22, T=2) out vs nvfp4_moe_exact_chunked",
+                measure(size_t(R3) * D3, [&](size_t i) { return double(bf2f(g[i])); },
+                        [&](size_t i) { return double(bf2f(r[i])); }),
+                0.25 * mx + 1e-3, 3e-2);
+        }
+    }
+}
+
+void prop_v22_mxf4_moe(uint32_t trials) {
+    section("P23 v0.22.0 native mxf4nvf4 MoE (1x pre-quant + ring_bm64_v22 / down_ares_bm64_v22)");
+    begin_property(23);
+    (void)trials;
+    p23_probe();
+    p23_direct();
+    p23_e2e();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -7934,7 +8651,8 @@ int main(int argc, char** argv) {
                                                             nv::kB16SingleReadDisableEnv, nv::kMoeGuL32DisableEnv,
                                                             nv::kBf16GemvFastDisableEnv,
                                                             nv::kNvfp4GemvV2DisableEnv, nv::kMoeExactV2DisableEnv,
-                                                            kFp8EpilogueV2DisableEnv,   kMoeCombineFastDisableEnv};
+                                                            kFp8EpilogueV2DisableEnv,   kMoeCombineFastDisableEnv,
+                                                            nv::kV22Mxf4MoeDisableEnv,  nv::kV22Mxf4TermsEnv};
     std::vector<std::pair<bool, std::string>> v08_saved;
     for (const char* name : kV08Envs) {
         const char* pv = std::getenv(name);
@@ -7943,6 +8661,7 @@ int main(int argc, char** argv) {
     }
 
     prop_quant_cpu(8u * g_trials);
+    prop_v22_cpu(); // P23a: env flags + byte-fit proofs (no GPU needed)
 
     int               n_dev = 0;
     const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
@@ -8152,6 +8871,7 @@ int main(int argc, char** argv) {
                 prop_v19_prefill(g_trials);
                 prop_v20_w4a8_v2(g_trials);
                 prop_v21_moe_comb(g_trials);
+                prop_v22_mxf4_moe(g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 f8::release_resources();
