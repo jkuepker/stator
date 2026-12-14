@@ -34,10 +34,12 @@
 #include "models/qwen4/kernels/qw4_fp8row_dispatch.hpp"
 #include "models/qwen4/kernels/qw4_graph_ctrl.cuh"
 #include "models/qwen4/kernels/qw4_prefill_dispatch.hpp"
+#include "models/qwen4/qwen4_mtp_opt.hpp"
 
 #include "stator/cuda_ctx.hpp"
 #include "stator/kernels.hpp"
 
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -4702,6 +4704,834 @@ void prop_p20_hc_epi() {
     p20_mix();
 }
 
+// =================================================================================================================
+// P21_c1_gdn_fuse: v0.21 c=1 hc_up_mix_v21 + GDN recurrent/norm + prefill GDN norm/FP8-quant
+// =================================================================================================================
+// IEEE-strict reference FP8 E4M3 row quantizer (matches qw4_gdn_rmsnorm_gated_fp8_v21's exact IEEE scale + PTX
+// cvt.rn.satfinite.e4m3x2.f32 quantization on a BF16 [rows, y_stride] matrix).
+__global__ void prop_v21_quant_ieee_ref(const uint16_t* y, uint8_t* x_fp8, float* x_scale, uint32_t width,
+                                        uint32_t y_stride) {
+    __shared__ float red[8];
+    const uint32_t   r    = blockIdx.x;
+    const uint32_t   tid  = threadIdx.x;
+    const uint32_t   sg   = tid >> 5;
+    const uint32_t   lane = tid & 31u;
+    const uint16_t*  yr   = y + uint64_t(r) * y_stride;
+    float            amax = 0.0f;
+    for (uint32_t c = tid; c < width; c += 256u) {
+        amax = fmaxf(amax, fabsf(q4d::qw4_bf2f(yr[c])));
+    }
+    amax = q4d::qw4_warp_max(amax);
+    if (lane == 0u) {
+        red[sg] = amax;
+    }
+    __syncthreads();
+    float bmax = red[0];
+#pragma unroll
+    for (uint32_t i = 1u; i < 8u; ++i) {
+        bmax = fmaxf(bmax, red[i]);
+    }
+    const float scale = fmaxf(bmax / 448.0f, 1.0e-30f);
+    if (tid == 0u) {
+        x_scale[r] = scale;
+    }
+    const float inv = __frcp_rn(scale);
+    uint8_t*    dst = x_fp8 + uint64_t(r) * width;
+    for (uint32_t c = tid * 2u; c + 1u < width; c += 512u) {
+        const float f0 = __fmul_rn(q4d::qw4_bf2f(yr[c]), inv);
+        const float f1 = __fmul_rn(q4d::qw4_bf2f(yr[c + 1u]), inv);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+        uint16_t lo = 0u;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(lo) : "f"(f0), "f"(f1));
+        dst[c]      = static_cast<uint8_t>(lo & 0xFFu);
+        dst[c + 1u] = static_cast<uint8_t>(lo >> 8);
+#else
+        dst[c]      = static_cast<uint8_t>(__nv_cvt_float_to_fp8(f0, __NV_SATFINITE, __NV_E4M3));
+        dst[c + 1u] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(f1, __NV_SATFINITE, __NV_E4M3));
+#endif
+    }
+}
+
+void p21_toggles() {
+    struct T {
+        const char* v;
+        bool        enabled;
+    };
+    static constexpr T kT[] = {{nullptr, true}, {"1", false},  {"0", true},   {"", true},
+                               {"true", false}, {"00", true},  {"yes", false}, {nullptr, true}};
+    auto test_env = [&](const char* name, bool (*fn)() noexcept) -> size_t {
+        size_t bad = 0u;
+        for (const T& t : kT) {
+            if (t.v == nullptr) {
+                unsetenv(name);
+            } else {
+                setenv(name, t.v, 1);
+            }
+            if (fn() != t.enabled) {
+                ++bad;
+            }
+        }
+        return bad;
+    };
+    const size_t b0 = test_env(f8r::kC1HcFuseDisableEnv, f8r::c1_hc_fuse_v21_enabled);
+    const size_t b1 = test_env(f8r::kGdnRecNormDisableEnv, f8r::gdn_rec_norm_v21_enabled);
+    const size_t b2 = test_env(f8r::kGdnNormQuantDisableEnv, f8r::gdn_norm_quant_v21_enabled);
+    check(b0 == 0u && b1 == 0u && b2 == 0u,
+          "v21 live toggles (STATOR_NO_V21_C1_HC_FUSE / GDN_REC_NORM / GDN_NORM_QUANT re-read live, never cached): "
+          "mismatches=%zu/%zu/%zu",
+          b0, b1, b2);
+}
+
+void p21_attrs() {
+    constexpr uint32_t kCap = 16u;
+    uint32_t           lb[kCap], nr[kCap];
+    {
+        std::fill(lb, lb + kCap, 0xFFFFFFFFu);
+        std::fill(nr, nr + kCap, 0xFFFFFFFFu);
+        uint32_t     n  = 0u;
+        const Status st = f8r::c1_hc_fuse_v21_func_attrs_for_test(lb, nr, kCap, &n);
+        uint32_t     mx_l = 0u, bad = 0u;
+        std::string  regs;
+        for (uint32_t i = 0u; i < std::min(n, kCap); ++i) {
+            mx_l = std::max(mx_l, lb[i]);
+            bad += (lb[i] != 0u || nr[i] == 0u || nr[i] > 128u) ? 1u : 0u;
+            regs += fmt("%s%u", i == 0u ? "" : " ", nr[i]);
+        }
+        check(st.ok() && n == 12u && bad == 0u,
+              "qw4_hc_up_mix_v21 (<4|8> x <1|4|8> x <act|a> = %u kernels): localSizeBytes == 0 (max %u) && "
+              "numRegs <= 128 (regs: %s), violations=%u%s%s",
+              n, mx_l, regs.c_str(), bad, st.ok() ? "" : " ", st.ok() ? "" : st.message.c_str());
+    }
+    {
+        std::fill(lb, lb + kCap, 0xFFFFFFFFu);
+        std::fill(nr, nr + kCap, 0xFFFFFFFFu);
+        uint32_t     n  = 0u;
+        const Status st = f8r::gdn_v21_func_attrs_for_test(lb, nr, kCap, &n);
+        uint32_t     mx_l = 0u, bad = 0u;
+        std::string  regs;
+        for (uint32_t i = 0u; i < std::min(n, kCap); ++i) {
+            mx_l = std::max(mx_l, lb[i]);
+            bad += (lb[i] != 0u || nr[i] == 0u || nr[i] > 128u) ? 1u : 0u;
+            regs += fmt("%s%u", i == 0u ? "" : " ", nr[i]);
+        }
+        check(st.ok() && n == 6u && bad == 0u,
+              "qw4_gdn_v21 (rec_norm x2 + rmsnorm_gated_fp8 x4 = %u kernels): localSizeBytes == 0 (max %u) && "
+              "numRegs <= 128 (regs: %s), violations=%u%s%s",
+              n, mx_l, regs.c_str(), bad, st.ok() ? "" : " ", st.ok() ? "" : st.message.c_str());
+    }
+}
+
+void p21_hc_up_mix() {
+    struct Case {
+        uint32_t D, hc, rank;
+        bool     inj, mirror, use_st;
+        uint32_t d_off, a_off, n_off, o_off;
+    };
+    static constexpr Case kCases[] = {
+        {2048u, 4u, 256u, true,  true,  true,  0u, 0u, 0u, 0u}, // Qwen4 prod
+        {2048u, 4u, 256u, true,  false, false, 0u, 0u, 0u, 0u}, // Qwen4 prod no-mirror scalar scale
+        {2048u, 4u, 64u,  true,  true,  true,  0u, 0u, 0u, 0u},
+        {2048u, 4u, 128u, false, true,  true,  0u, 0u, 0u, 0u}, // has_inj=false
+        {2048u, 4u, 512u, true,  true,  true,  0u, 0u, 0u, 0u},
+        {1u,    4u, 256u, true,  true,  true,  0u, 0u, 0u, 0u}, // D=1 tail
+        {13u,   3u, 128u, true,  true,  false, 0u, 0u, 0u, 0u}, // non-pow2 hc=3, non-mult D=13
+        {37u,   5u, 64u,  true,  true,  true,  0u, 0u, 0u, 0u}, // non-pow2 hc=5, non-mult D=37
+        {200u,  8u, 512u, false, false, false, 0u, 0u, 0u, 0u}, // hc=8, rank=512 (cpb=4 < 8)
+        {1032u, 4u, 256u, true,  true,  true,  2u, 2u, 2u, 2u}, // misaligned d / a_out / nrm / x_in (+2B)
+    };
+    static constexpr uint32_t kRows[] = {1u, 2u, 3u, 4u, 5u, 8u, 11u};
+    size_t                    cases = 0u, bad_bits = 0u, bad_path = 0u, bad_guard = 0u;
+    std::string               first_bad;
+    for (const Case& c : kCases) {
+        const uint32_t       W = c.hc * c.D;
+        std::vector<uint8_t> wh(size_t(W) * (c.rank / 2u));
+        for (uint8_t& b : wh) {
+            b = static_cast<uint8_t>(g_rng.below(256u));
+        }
+        std::vector<uint8_t> sbh = re4m3(size_t(W) * (c.rank / 16u));
+        const std::vector<float> stv = {0.125f};
+        const Buf bw = buf_from(wh), bsb = buf_from(sbh), bst = buf_from(stv);
+        for (const uint32_t R : kRows) {
+            auto dh = rbf16(size_t(R) * c.rank, -6.0f, 6.0f);
+            p20_edge_rows(dh, R, c.rank, c.rank, true);
+            if (c.rank >= 4u) {
+                dh[0] = 0x8000u; // -0
+                dh[1] = 0x7FC0u; // qNaN
+                dh[2] = 0x7F80u; // +Inf
+                dh[3] = 0xFF80u; // -Inf
+            }
+            auto rh = rbf16(size_t(R) * c.hc, -4.0f, 4.0f);
+            p20_edge_rows(rh, R, c.hc, c.hc, true);
+            auto nh = rbf16(size_t(R) * W, -3.0f, 3.0f);
+            p20_edge_rows(nh, R, W, W, true);
+
+            const uint64_t dbytes = uint64_t(R) * c.rank * 2u;
+            const uint64_t nbytes = uint64_t(R) * W * 2u;
+            const uint64_t obytes = uint64_t(R) * c.D * 2u;
+            const uint64_t ibytes = uint64_t(R) * c.hc * 2u;
+            const Buf      bd     = make_buf(dbytes + c.d_off);
+            std::memcpy(bd.h() + c.d_off, dh.data(), size_t(dbytes));
+            const Buf bn = make_buf(nbytes + c.n_off);
+            std::memcpy(bn.h() + c.n_off, nh.data(), size_t(nbytes));
+            const Buf br  = buf_from(rh);
+            const Buf bo  = make_buf(obytes + c.o_off + kP20Guard);
+            const Buf ba  = make_buf(dbytes + c.a_off + kP20Guard);
+            const Buf bi  = make_buf(ibytes + kP20Guard);
+
+            struct Img {
+                std::vector<uint8_t> o, a, inj;
+                uint64_t             launched = 0u;
+            };
+            auto run = [&](bool rollback, Img* im) -> bool {
+                std::memset(bo.h(), kSentinel, size_t(bo.bytes()));
+                std::memset(ba.h(), kSentinel, size_t(ba.bytes()));
+                std::memset(bi.h(), kSentinel, size_t(bi.bytes()));
+                p17_set_flag(f8r::kC1HcFuseDisableEnv, rollback);
+                const uint64_t before = f8r::c1_hc_fuse_v21_launches_for_test();
+                if (!run_ok("prop_p21_hc_up_mix", [&](CudaStream& cs) {
+                        HcReadArgs act{};
+                        act.d        = bd.at(c.d_off, dbytes);
+                        act.rows     = R;
+                        act.d_model  = c.D;
+                        act.hc_count = c.hc;
+                        act.rank     = c.rank;
+                        act.has_inj  = c.inj;
+                        if (c.mirror) {
+                            act.a = ba.at(c.a_off, dbytes);
+                        }
+                        if (c.inj) {
+                            act.inj_raw = br.view();
+                            act.inj     = bi.at(0u, ibytes);
+                        }
+                        HcUpMixNvfp4Args up{};
+                        up.w_up         = bw.view();
+                        up.s_block      = bsb.view();
+                        up.tensor_scale = 0.75f;
+                        if (c.use_st) {
+                            up.s_tensor = bst.view();
+                        }
+                        up.normed   = bn.at(c.n_off, nbytes);
+                        up.x_in     = bo.at(c.o_off, obytes);
+                        up.rows     = R;
+                        up.d_model  = c.D;
+                        up.hc_count = c.hc;
+                        up.rank     = c.rank;
+                        return hc_up_mix_v2(cs, act, up);
+                    })) {
+                    return false;
+                }
+                im->launched = f8r::c1_hc_fuse_v21_launches_for_test() - before;
+                im->o        = image(bo);
+                im->a        = image(ba);
+                im->inj      = image(bi);
+                return true;
+            };
+            Img i0, i1;
+            if (!run(true, &i0) || !run(false, &i1)) {
+                return;
+            }
+            ++cases;
+            if (i0.launched != 0u || i1.launched != 1u) {
+                ++bad_path;
+            }
+            const bool g_ok = p20_all_sentinel(i1.o, size_t(obytes) + c.o_off) &&
+                              (c.mirror ? p20_all_sentinel(i1.a, size_t(dbytes) + c.a_off)
+                                        : p20_all_sentinel(i1.a, 0u)) &&
+                              (c.inj ? p20_all_sentinel(i1.inj, size_t(ibytes)) : p20_all_sentinel(i1.inj, 0u));
+            if (!g_ok) {
+                ++bad_guard;
+            }
+            if (i0.o != i1.o || i0.a != i1.a || i0.inj != i1.inj) {
+                ++bad_bits;
+                if (first_bad.empty()) {
+                    first_bad = fmt(" (first: D=%u hc=%u rank=%u R=%u)", c.D, c.hc, c.rank, R);
+                }
+            }
+
+            // Also verify K().hc_up_mix_nvfp4 (kFuseAct == false; covers R = 5..8 at 4K MTP!) 0-bit vs rollback.
+            if (c.d_off % 4u == 0u) {
+                auto run_nv = [&](bool rollback, std::vector<uint8_t>* out_img, uint64_t* launched) -> bool {
+                    std::memset(bo.h(), kSentinel, size_t(bo.bytes()));
+                    p17_set_flag(f8r::kC1HcFuseDisableEnv, rollback);
+                    const uint64_t before = f8r::c1_hc_fuse_v21_launches_for_test();
+                    if (!run_ok("prop_p21_hc_up_mix_nvfp4", [&](CudaStream& cs) {
+                            HcUpMixNvfp4Args up{};
+                            up.a            = bd.at(c.d_off, dbytes);
+                            up.w_up         = bw.view();
+                            up.s_block      = bsb.view();
+                            up.tensor_scale = 0.75f;
+                            if (c.use_st) {
+                                up.s_tensor = bst.view();
+                            }
+                            up.normed   = bn.at(c.n_off, nbytes);
+                            up.x_in     = bo.at(c.o_off, obytes);
+                            up.rows     = R;
+                            up.d_model  = c.D;
+                            up.hc_count = c.hc;
+                            up.rank     = c.rank;
+                            return K().hc_up_mix_nvfp4(cs, up);
+                        })) {
+                        return false;
+                    }
+                    *launched = f8r::c1_hc_fuse_v21_launches_for_test() - before;
+                    *out_img  = image(bo);
+                    return true;
+                };
+                std::vector<uint8_t> nv0, nv1;
+                uint64_t             nl0 = 0u, nl1 = 0u;
+                if (!run_nv(true, &nv0, &nl0) || !run_nv(false, &nv1, &nl1)) {
+                    return;
+                }
+                ++cases;
+                if (nl0 != 0u || nl1 != 1u) {
+                    ++bad_path;
+                }
+                if (!p20_all_sentinel(nv1, size_t(obytes) + c.o_off)) {
+                    ++bad_guard;
+                }
+                if (nv0 != nv1) {
+                    ++bad_bits;
+                    if (first_bad.empty()) {
+                        first_bad = fmt(" (first nvfp4: D=%u hc=%u rank=%u R=%u)", c.D, c.hc, c.rank, R);
+                    }
+                }
+            }
+        }
+    }
+    p17_set_flag(f8r::kC1HcFuseDisableEnv, false);
+    check(bad_bits == 0u && bad_guard == 0u,
+          "qw4_hc_up_mix_v21 == STATOR_NO_V21_C1_HC_FUSE=1 bitwise (x_in, a mirror, inj + guards) over %zu cases "
+          "(D 1..2048, hc 3/4/5/8, rank 64..512, R 1..11, misaligned +2B, +-0/subnormal/+-Inf/NaN): diffs=%zu "
+          "guard_bad=%zu%s",
+          cases, bad_bits, bad_guard, first_bad.c_str());
+    check(bad_path == 0u && cases > 0u,
+          "qw4_hc_up_mix_v21 path selection (live STATOR_NO_V21_C1_HC_FUSE toggle; rollback launches 0): mismatches=%zu",
+          bad_path);
+}
+
+void p21_gdn_rec_norm() {
+    struct Case {
+        uint32_t hk, hv;
+        uint32_t qpad, zpad, ypad;
+        uint32_t zoff, woff, yoff, soff;
+    };
+    static constexpr Case kCases[] = {
+        {16u, 32u, 0u,  0u,  0u,  0u, 0u, 0u, 0u}, // Qwen4 prod aligned
+        {2u,  4u,  8u,  8u,  8u,  0u, 0u, 0u, 0u}, // padded aligned strides
+        {1u,  3u,  3u,  5u,  7u,  2u, 2u, 2u, 4u}, // non-pow2 hv=3 + odd strides + misaligned +2B/+4B
+    };
+    static constexpr uint32_t kRows[] = {1u, 2u, 3u, 4u, 5u, 8u};
+    size_t                    cases = 0u, bad_bits = 0u, bad_replay = 0u, bad_path = 0u, bad_guard = 0u;
+    std::string               first_bad;
+    for (const Case& c : kCases) {
+        const uint32_t qkv_w  = 2u * c.hk * QW4_GDN_DK + c.hv * QW4_GDN_DV;
+        const uint32_t out_w  = c.hv * QW4_GDN_DV;
+        const uint32_t qs     = qkv_w + c.qpad;
+        const uint32_t zs     = out_w + c.zpad;
+        const uint32_t ys     = out_w + c.ypad;
+        const uint32_t trb    = gdn_tape_row_bytes(c.hk, c.hv);
+        const uint64_t sbytes = uint64_t(c.hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
+
+        auto      wh = rbf16(QW4_GDN_DV, -1.5f, 1.5f);
+        wh[0]        = 0x8000u;
+        wh[1]        = 0x0001u;
+        const Buf bw = make_buf(uint64_t(QW4_GDN_DV) * 2u + c.woff);
+        std::memcpy(bw.h() + c.woff, wh.data(), size_t(QW4_GDN_DV) * 2u);
+
+        auto      sh_in = rf32(size_t(c.hv) * QW4_GDN_DK * QW4_GDN_DV, -0.5f, 0.5f);
+        const Buf bsin  = make_buf(sbytes + c.soff);
+        std::memcpy(bsin.h() + c.soff, sh_in.data(), size_t(sbytes));
+
+        for (const uint32_t R : kRows) {
+            auto qh = rbf16(size_t(R) * qs, -1.5f, 1.5f);
+            p20_edge_rows(qh, R, qkv_w, qs, false);
+            if (R >= 4u) {
+                // Inject non-finite / extreme edge into row 3 head 0 to verify exact IEEE propagation.
+                qh[size_t(3u) * qs + 0u] = 0x8000u;
+                qh[size_t(3u) * qs + 1u] = 0x0001u;
+            }
+            auto zh = rbf16(size_t(R) * zs, -3.0f, 3.0f);
+            p20_edge_rows(zh, R, out_w, zs, true);
+            auto bh = rf32(size_t(R) * c.hv, 0.0f, 1.0f);
+            auto gh = rf32(size_t(R) * c.hv, -4.0f, 0.0f);
+            bh[0]   = 0.0f;
+            gh[0]   = 0.0f;
+
+            const uint64_t qbytes = uint64_t(R) * qs * 2u;
+            const uint64_t zbytes = uint64_t(R) * zs * 2u;
+            const uint64_t ybytes = uint64_t(R) * ys * 2u;
+            const uint64_t rbytes = uint64_t(R) * out_w * 2u;
+            const uint64_t tbytes = R > 1u ? uint64_t(R - 1u) * trb : 16u;
+
+            const Buf bq = buf_from(qh);
+            const Buf bb = buf_from(bh);
+            const Buf bg = buf_from(gh);
+            const Buf bz = make_buf(zbytes + c.zoff);
+            std::memcpy(bz.h() + c.zoff, zh.data(), size_t(zbytes));
+
+            const Buf bs_ref = make_buf(sbytes + c.soff + kP20Guard);
+            const Buf br_ref = make_buf(rbytes + kP20Guard);
+            const Buf by_ref = make_buf(ybytes + c.yoff + kP20Guard);
+            const Buf bt_ref = make_buf(tbytes + kP20Guard);
+
+            const Buf bs_f = make_buf(sbytes + c.soff + kP20Guard);
+            const Buf br_f = make_buf(rbytes + kP20Guard);
+            const Buf by_f = make_buf(ybytes + c.yoff + kP20Guard);
+            const Buf bt_f = make_buf(tbytes + kP20Guard);
+
+            for (const bool wt : {false, true}) {
+                for (const bool wraw : {false, true}) {
+                    for (const bool alias_s : {false, true}) {
+                        if (alias_s && (wt || wraw)) {
+                            continue; // test in-place alias cleanly once per (c, R)
+                        }
+                        p17_set_flag("STATOR_NO_V11_GDN_FAST", false);
+                        p17_set_flag(f8r::kGdnRecNormDisableEnv, false);
+
+                        for (const Buf* b : {&bs_ref, &br_ref, &by_ref, &bt_ref, &bs_f, &br_f, &by_f, &bt_f}) {
+                            std::memset(b->h(), kSentinel, size_t(b->bytes()));
+                        }
+                        if (alias_s) {
+                            std::memcpy(bs_ref.h() + c.soff, sh_in.data(), size_t(sbytes));
+                            std::memcpy(bs_f.h() + c.soff, sh_in.data(), size_t(sbytes));
+                        }
+
+                        // Reference: sequential gdn_recurrent + rmsnorm_gated.
+                        if (!run_ok("prop_p21_gdn_rec_ref", [&](CudaStream& cs) {
+                                GdnRecurrentArgs ra{};
+                                ra.qkv            = bq.at(0u, qbytes);
+                                ra.beta           = bb.view();
+                                ra.g              = bg.view();
+                                ra.state_in       = alias_s ? bs_ref.at(c.soff, sbytes) : bsin.at(c.soff, sbytes);
+                                ra.state_out      = bs_ref.at(c.soff, sbytes);
+                                ra.out            = br_ref.at(0u, rbytes);
+                                ra.rows           = R;
+                                ra.hv             = c.hv;
+                                ra.hk             = c.hk;
+                                ra.qkv_stride     = qs;
+                                ra.write_out      = true;
+                                ra.write_tape     = wt;
+                                ra.tape           = wt ? bt_ref.at(0u, tbytes) : BufferView{};
+                                ra.tape_row_bytes = trb;
+                                Status st         = K().gdn_recurrent(cs, ra);
+                                if (!st.ok()) return st;
+                                GatedNormArgs gn{};
+                                gn.x            = br_ref.at(0u, rbytes);
+                                gn.z            = bz.at(c.zoff, zbytes);
+                                gn.w            = bw.at(c.woff, uint64_t(QW4_GDN_DV) * 2u);
+                                gn.y            = by_ref.at(c.yoff, ybytes);
+                                gn.rows         = R;
+                                gn.heads        = c.hv;
+                                gn.dim          = QW4_GDN_DV;
+                                gn.x_row_stride = out_w;
+                                gn.z_row_stride = zs;
+                                gn.y_row_stride = ys;
+                                return K().rmsnorm_gated(cs, gn);
+                            })) {
+                            return;
+                        }
+
+                        // Fused v21 kernel.
+                        uint64_t c0 = 0u, c1 = 0u;
+                        f8r::gdn_v21_launch_counts_for_test(&c0, nullptr);
+                        bool handled = false;
+                        if (!run_ok("prop_p21_gdn_rec_fused", [&](CudaStream& cs) {
+                                f8r::GdnRecurrentNormArgs fa{};
+                                fa.qkv            = bq.at(0u, qbytes);
+                                fa.beta           = bb.view();
+                                fa.g              = bg.view();
+                                fa.state_in       = alias_s ? bs_f.at(c.soff, sbytes) : bsin.at(c.soff, sbytes);
+                                fa.state_out      = bs_f.at(c.soff, sbytes);
+                                fa.z              = bz.at(c.zoff, zbytes);
+                                fa.norm_w         = bw.at(c.woff, uint64_t(QW4_GDN_DV) * 2u);
+                                fa.norm_out       = by_f.at(c.yoff, ybytes);
+                                fa.raw_out        = wraw ? br_f.at(0u, rbytes) : BufferView{};
+                                fa.tape           = wt ? bt_f.at(0u, tbytes) : BufferView{};
+                                fa.rows           = R;
+                                fa.hv             = c.hv;
+                                fa.hk             = c.hk;
+                                fa.qkv_stride     = qs;
+                                fa.z_row_stride   = zs;
+                                fa.y_row_stride   = ys;
+                                fa.write_raw_out  = wraw;
+                                fa.write_tape     = wt;
+                                fa.tape_row_bytes = trb;
+                                Status pe;
+                                handled = f8r::gdn_recurrent_norm_v21(cs, fa, &pe);
+                                return pe;
+                            })) {
+                            return;
+                        }
+                        f8r::gdn_v21_launch_counts_for_test(&c1, nullptr);
+                        ++cases;
+                        if (!handled || (c1 - c0) != 1u) {
+                            ++bad_path;
+                        }
+                        const auto s0 = image(bs_ref), s1 = image(bs_f);
+                        const auto y0 = image(by_ref), y1 = image(by_f);
+                        const auto r0 = image(br_ref), r1 = image(br_f);
+                        const auto t0 = image(bt_ref), t1 = image(bt_f);
+                        const bool g_ok = p20_all_sentinel(s1, size_t(sbytes) + c.soff) &&
+                                          p20_all_sentinel(y1, size_t(ybytes) + c.yoff) &&
+                                          (wraw ? p20_all_sentinel(r1, size_t(rbytes)) : p20_all_sentinel(r1, 0u)) &&
+                                          ((wt && R > 1u) ? p20_all_sentinel(t1, size_t(tbytes))
+                                                          : p20_all_sentinel(t1, 0u));
+                        if (!g_ok) {
+                            ++bad_guard;
+                        }
+                        const bool same =
+                            (s0 == s1) && (y0 == y1) && (!wraw || r0 == r1) && (!(wt && R > 1u) || t0 == t1);
+                        if (!same) {
+                            ++bad_bits;
+                            if (first_bad.empty()) {
+                                first_bad = fmt(" (first: hk=%u hv=%u R=%u wt=%d wraw=%d alias=%d)", c.hk, c.hv, R,
+                                                int(wt), int(wraw), int(alias_s));
+                            }
+                        }
+
+                        // Verify G1 replay parity directly on tape produced by gdn_recurrent_norm_v21!
+                        if (wt && !wraw && !alias_s && R == 8u) {
+                            const Buf bs_rep = make_buf(sbytes + c.soff);
+                            const Buf bs_dir = make_buf(sbytes + c.soff);
+                            for (const uint32_t acc : {1u, 3u, 7u}) {
+                                if (!run_ok("prop_p21_gdn_rec_replay", [&](CudaStream& cs) {
+                                        GdnReplayArgs rp{};
+                                        rp.tape           = bt_f.at(0u, tbytes);
+                                        rp.state_in       = bsin.at(c.soff, sbytes);
+                                        rp.state_out      = bs_rep.at(c.soff, sbytes);
+                                        rp.accepted       = acc;
+                                        rp.hv             = c.hv;
+                                        rp.hk             = c.hk;
+                                        rp.tape_row_bytes = trb;
+                                        Status st         = K().gdn_replay(cs, rp);
+                                        if (!st.ok()) return st;
+                                        f8r::GdnRecurrentNormArgs fa{};
+                                        fa.qkv          = bq.at(0u, qbytes);
+                                        fa.beta         = bb.view();
+                                        fa.g            = bg.view();
+                                        fa.state_in     = bsin.at(c.soff, sbytes);
+                                        fa.state_out    = bs_dir.at(c.soff, sbytes);
+                                        fa.z            = bz.at(c.zoff, zbytes);
+                                        fa.norm_w       = bw.at(c.woff, uint64_t(QW4_GDN_DV) * 2u);
+                                        fa.norm_out     = by_f.at(c.yoff, ybytes);
+                                        fa.rows         = acc;
+                                        fa.hv           = c.hv;
+                                        fa.hk           = c.hk;
+                                        fa.qkv_stride   = qs;
+                                        fa.z_row_stride = zs;
+                                        fa.y_row_stride = ys;
+                                        Status pe;
+                                        if (!f8r::gdn_recurrent_norm_v21(cs, fa, &pe)) {
+                                            return pe.ok() ? Status::Err(ErrorCode::InternalError, "not handled") : pe;
+                                        }
+                                        return pe;
+                                    })) {
+                                    return;
+                                }
+                                if (std::memcmp(bs_rep.h() + c.soff, bs_dir.h() + c.soff, size_t(sbytes)) != 0) {
+                                    ++bad_replay;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Verify live rollback via STATOR_NO_V21_GDN_REC_NORM=1 AND STATOR_NO_V11_GDN_FAST=1 (nothing written).
+            if (R == 2u) {
+                for (const char* flag : {f8r::kGdnRecNormDisableEnv, "STATOR_NO_V11_GDN_FAST"}) {
+                    std::memset(bs_f.h(), kSentinel, size_t(bs_f.bytes()));
+                    std::memset(by_f.h(), kSentinel, size_t(by_f.bytes()));
+                    p17_set_flag(flag, true);
+                    uint64_t c0 = 0u, c1 = 0u;
+                    f8r::gdn_v21_launch_counts_for_test(&c0, nullptr);
+                    bool handled = true;
+                    if (!run_ok("prop_p21_gdn_rec_rb", [&](CudaStream& cs) {
+                            f8r::GdnRecurrentNormArgs fa{};
+                            fa.qkv          = bq.at(0u, qbytes);
+                            fa.beta         = bb.view();
+                            fa.g            = bg.view();
+                            fa.state_in     = bsin.at(c.soff, sbytes);
+                            fa.state_out    = bs_f.at(c.soff, sbytes);
+                            fa.z            = bz.at(c.zoff, zbytes);
+                            fa.norm_w       = bw.at(c.woff, uint64_t(QW4_GDN_DV) * 2u);
+                            fa.norm_out     = by_f.at(c.yoff, ybytes);
+                            fa.rows         = R;
+                            fa.hv           = c.hv;
+                            fa.hk           = c.hk;
+                            fa.qkv_stride   = qs;
+                            fa.z_row_stride = zs;
+                            fa.y_row_stride = ys;
+                            Status pe;
+                            handled = f8r::gdn_recurrent_norm_v21(cs, fa, &pe);
+                            return pe;
+                        })) {
+                        return;
+                    }
+                    f8r::gdn_v21_launch_counts_for_test(&c1, nullptr);
+                    p17_set_flag(flag, false);
+                    if (handled || c1 != c0 || !p20_all_sentinel(image(bs_f), 0u) ||
+                        !p20_all_sentinel(image(by_f), 0u)) {
+                        ++bad_path;
+                    }
+                }
+            }
+        }
+    }
+    check(bad_bits == 0u && bad_guard == 0u && bad_replay == 0u,
+          "qw4_gdn_recurrent_norm_v21 == gdn_recurrent + rmsnorm_gated bitwise (state, norm_out, tape, raw_out + "
+          "guards + G1 replay parity) over %zu cases (hk/hv 1/3..16/32, R 1..8, alias, misaligned +2B/+4B, edges): "
+          "diffs=%zu guard_bad=%zu replay_bad=%zu%s",
+          cases, bad_bits, bad_guard, bad_replay, first_bad.c_str());
+    check(bad_path == 0u && cases > 0u,
+          "qw4_gdn_recurrent_norm_v21 path selection (enabled launches 1; STATOR_NO_V21_GDN_REC_NORM=1 and "
+          "STATOR_NO_V11_GDN_FAST=1 return false & touch nothing): mismatches=%zu",
+          bad_path);
+}
+
+void p21_gdn_norm_quant() {
+    static constexpr uint32_t kHeads[] = {1u, 7u, 8u, 16u, 31u, 32u, 33u, 48u, 64u};
+    static constexpr uint32_t kRows[]  = {16u, 17u, 31u, 32u, 64u, 129u};
+    static constexpr uint32_t kQOffs[] = {0u, 1u, 2u, 4u, 8u};
+    size_t                    cases = 0u, bad_bits = 0u, bad_discard = 0u, bad_path = 0u, bad_guard = 0u, bad_f8 = 0u;
+    std::string               first_bad;
+
+    auto      wh = rbf16(QW4_GDN_DV, -1.5f, 1.5f);
+    wh[0]        = 0x8000u;
+    wh[1]        = 0x0001u;
+    const Buf bw = buf_from(wh);
+
+    for (size_t hi = 0u; hi < std::size(kHeads); ++hi) {
+        const uint32_t H = kHeads[hi];
+        const uint32_t W = H * QW4_GDN_DV;
+        for (size_t ri = 0u; ri < std::size(kRows); ++ri) {
+            const uint32_t R    = kRows[ri];
+            const uint32_t pad  = ((hi + ri) & 1u) != 0u ? 8u : 0u;
+            const uint32_t qoff = kQOffs[(hi + ri) % std::size(kQOffs)];
+            const uint32_t xs   = W + pad;
+            const uint32_t zs   = W + pad;
+            const uint32_t ys   = W + pad;
+
+            auto xh = rbf16(size_t(R) * xs, -3.0f, 3.0f);
+            auto zh = rbf16(size_t(R) * zs, -3.0f, 3.0f);
+            p20_edge_rows(xh, R, W, xs, true);
+            p20_edge_rows(zh, R, W, zs, true);
+
+            const uint64_t xbytes = uint64_t(R) * xs * 2u;
+            const uint64_t zbytes = uint64_t(R) * zs * 2u;
+            const uint64_t ybytes = uint64_t(R) * ys * 2u;
+            const uint64_t qbytes = uint64_t(R) * W;
+            const uint64_t sbytes = uint64_t(R) * 4u;
+
+            const Buf bx     = buf_from(xh);
+            const Buf bz     = buf_from(zh);
+            const Buf by_ref = make_buf(ybytes + kP20Guard);
+            const Buf bq_ref = make_buf(qbytes + kP20Guard);
+            const Buf bs_ref = make_buf(sbytes + kP20Guard);
+            const Buf bq_f8  = make_buf(qbytes);
+            const Buf bs_f8  = make_buf(sbytes);
+
+            const Buf by_f   = make_buf(ybytes + kP20Guard);
+            const Buf bq_f   = make_buf(qbytes + qoff + kP20Guard);
+            const Buf bs_f   = make_buf(sbytes + kP20Guard);
+            const Buf bq_d   = make_buf(qbytes + qoff + kP20Guard);
+            const Buf bs_d   = make_buf(sbytes + kP20Guard);
+            const Buf by_poi = make_buf(ybytes + kP20Guard);
+
+            for (const Buf* b : {&by_ref, &bq_ref, &bs_ref, &by_f, &bq_f, &bs_f, &bq_d, &bs_d}) {
+                std::memset(b->h(), kSentinel, size_t(b->bytes()));
+            }
+            for (size_t i = 0u; i < size_t(by_poi.bytes()) / 2u; ++i) {
+                by_poi.as<uint16_t>()[i] = kP20Poison;
+            }
+            const auto poi_before = image(by_poi);
+
+            p17_set_flag(f8r::kGdnNormQuantDisableEnv, false);
+
+            // Reference: exact rmsnorm_gated + IEEE-strict FP8 quantizer (+ cross-check vs fp8row::quantize).
+            if (!run_ok("prop_p21_nq_ref", [&](CudaStream& cs) {
+                    GatedNormArgs gn{};
+                    gn.x            = bx.at(0u, xbytes);
+                    gn.z            = bz.at(0u, zbytes);
+                    gn.w            = bw.view();
+                    gn.y            = by_ref.at(0u, ybytes);
+                    gn.rows         = R;
+                    gn.heads        = H;
+                    gn.dim          = QW4_GDN_DV;
+                    gn.x_row_stride = xs;
+                    gn.z_row_stride = zs;
+                    gn.y_row_stride = ys;
+                    Status st       = K().rmsnorm_gated(cs, gn);
+                    if (!st.ok()) return st;
+                    prop_v21_quant_ieee_ref<<<dim3(R), dim3(256), 0, static_cast<cudaStream_t>(cs.raw_stream())>>>(
+                        by_ref.view().dev_ptr<const uint16_t>(), bq_ref.view().dev_ptr<uint8_t>(),
+                        bs_ref.view().dev_ptr<float>(), W, ys);
+                    const cudaError_t e = cudaGetLastError();
+                    if (e != cudaSuccess) {
+                        return Status::Err(ErrorCode::CudaError, cudaGetErrorString(e));
+                    }
+                    return f8r::quantize_bf16_to_fp8_row(cs, by_ref.at(0u, ybytes), bq_f8.view(), bs_f8.view(), R, W,
+                                                         ys);
+                })) {
+                return;
+            }
+
+            // Fused v21: y_discard = false and y_discard = true (with poisoned y).
+            uint64_t nq0 = 0u, nq1 = 0u;
+            f8r::gdn_v21_launch_counts_for_test(nullptr, &nq0);
+            bool h_keep = false, h_disc = false;
+            if (!run_ok("prop_p21_nq_fused", [&](CudaStream& cs) {
+                    f8r::GdnNormQuantArgs a{};
+                    a.x            = bx.at(0u, xbytes);
+                    a.z            = bz.at(0u, zbytes);
+                    a.w            = bw.view();
+                    a.y            = by_f.at(0u, ybytes);
+                    a.x_fp8        = bq_f.at(qoff, qbytes);
+                    a.x_scale      = bs_f.at(0u, sbytes);
+                    a.rows         = R;
+                    a.heads        = H;
+                    a.dim          = QW4_GDN_DV;
+                    a.x_row_stride = xs;
+                    a.z_row_stride = zs;
+                    a.y_row_stride = ys;
+                    a.y_discard    = false;
+                    Status pe;
+                    h_keep = f8r::gdn_rmsnorm_gated_fp8_v21(cs, a, &pe);
+                    if (!pe.ok()) return pe;
+
+                    a.y         = by_poi.at(0u, ybytes); // poisoned, must NEVER be touched
+                    a.x_fp8     = bq_d.at(qoff, qbytes);
+                    a.x_scale   = bs_d.at(0u, sbytes);
+                    a.y_discard = true;
+                    h_disc      = f8r::gdn_rmsnorm_gated_fp8_v21(cs, a, &pe);
+                    return pe;
+                })) {
+                return;
+            }
+            f8r::gdn_v21_launch_counts_for_test(nullptr, &nq1);
+            ++cases;
+            if (!h_keep || !h_disc || (nq1 - nq0) != 2u) {
+                ++bad_path;
+            }
+            const auto yref_img = image(by_ref), yf_img = image(by_f);
+            const auto qf_img = image(bq_f), sf_img = image(bs_f);
+            const auto qd_img = image(bq_d), sd_img = image(bs_d);
+            const bool g_ok = p20_all_sentinel(yf_img, size_t(ybytes)) &&
+                              p20_all_sentinel(qf_img, size_t(qbytes) + qoff) && p20_all_sentinel(sf_img, size_t(sbytes)) &&
+                              p20_all_sentinel(qd_img, size_t(qbytes) + qoff) && p20_all_sentinel(sd_img, size_t(sbytes));
+            if (!g_ok) {
+                ++bad_guard;
+            }
+            const bool same_y = (yref_img == yf_img);
+            const bool same_q = (std::memcmp(bq_ref.h(), bq_f.h() + qoff, size_t(qbytes)) == 0);
+            const bool same_s = (std::memcmp(bs_ref.h(), bs_f.h(), size_t(sbytes)) == 0);
+            if (!same_y || !same_q || !same_s) {
+                ++bad_bits;
+                if (first_bad.empty()) {
+                    first_bad = fmt(" (first: H=%u R=%u pad=%u qoff=%u y=%d q=%d s=%d)", H, R, pad, qoff, int(same_y),
+                                    int(same_q), int(same_s));
+                }
+            }
+            // y_discard == true must produce 0-bit identical x_fp8/x_scale and leave poisoned y untouched.
+            if (qf_img != qd_img || sf_img != sd_img || image(by_poi) != poi_before) {
+                ++bad_discard;
+            }
+            // Cross-check x_scale against fast-math fp8row::quantize_bf16_to_fp8_row (<= 2 ULP for div.approx vs IEEE).
+            const float* sc_v21 = bs_f.as<float>();
+            const float* sc_f8  = bs_f8.as<float>();
+            for (uint32_t r = 0u; r < R; ++r) {
+                uint32_t u0, u1;
+                std::memcpy(&u0, &sc_v21[r], 4u);
+                std::memcpy(&u1, &sc_f8[r], 4u);
+                const uint32_t diff = u0 > u1 ? (u0 - u1) : (u1 - u0);
+                if (std::isnan(sc_v21[r]) != std::isnan(sc_f8[r]) || diff > 2u) {
+                    ++bad_f8;
+                }
+            }
+        }
+    }
+
+    // Eligibility / fallback / rollback checks (must return false + Ok and touch nothing).
+    {
+        const uint32_t R = 16u, H = 32u, W = H * QW4_GDN_DV;
+        const Buf      bx = make_buf(uint64_t(R) * W * 2u + 16u);
+        const Buf      bz = make_buf(uint64_t(R) * W * 2u + 16u);
+        const Buf      by = make_buf(uint64_t(R) * W * 2u + 16u);
+        const Buf      bq = make_buf(uint64_t(R) * W + 16u);
+        const Buf      bs = make_buf(uint64_t(R) * 4u + 16u);
+        auto           try_inelig = [&](uint32_t rows, uint32_t heads, uint32_t dim, uint64_t xoff, bool rb) {
+            std::memset(by.h(), kSentinel, size_t(by.bytes()));
+            std::memset(bq.h(), kSentinel, size_t(bq.bytes()));
+            std::memset(bs.h(), kSentinel, size_t(bs.bytes()));
+            p17_set_flag(f8r::kGdnNormQuantDisableEnv, rb);
+            uint64_t c0 = 0u, c1 = 0u;
+            f8r::gdn_v21_launch_counts_for_test(nullptr, &c0);
+            bool handled = true;
+            if (!run_ok("prop_p21_nq_inelig", [&](CudaStream& cs) {
+                    f8r::GdnNormQuantArgs a{};
+                    a.x       = bx.at(xoff, uint64_t(rows) * W * 2u);
+                    a.z       = bz.at(0u, uint64_t(rows) * W * 2u);
+                    a.w       = bw.view();
+                    a.y       = by.at(0u, uint64_t(rows) * W * 2u);
+                    a.x_fp8   = bq.at(0u, uint64_t(rows) * W);
+                    a.x_scale = bs.at(0u, uint64_t(rows) * 4u);
+                    a.rows    = rows;
+                    a.heads   = heads;
+                    a.dim     = dim;
+                    Status pe;
+                    handled = f8r::gdn_rmsnorm_gated_fp8_v21(cs, a, &pe);
+                    return pe;
+                })) {
+                ++bad_path;
+                return;
+            }
+            f8r::gdn_v21_launch_counts_for_test(nullptr, &c1);
+            if (handled || c1 != c0 || !p20_all_sentinel(image(by), 0u) || !p20_all_sentinel(image(bq), 0u) ||
+                !p20_all_sentinel(image(bs), 0u)) {
+                ++bad_path;
+            }
+        };
+        try_inelig(8u, 32u, 128u, 0u, false);  // rows < 16
+        try_inelig(16u, 32u, 64u, 0u, false);  // dim != 128
+        try_inelig(16u, 65u, 128u, 0u, false); // heads > 64
+        try_inelig(16u, 32u, 128u, 2u, false); // misaligned x (+2B)
+        try_inelig(16u, 32u, 128u, 0u, true);  // STATOR_NO_V21_GDN_NORM_QUANT=1
+        p17_set_flag(f8r::kGdnNormQuantDisableEnv, false);
+    }
+
+    check(bad_bits == 0u && bad_discard == 0u && bad_guard == 0u && bad_f8 == 0u,
+          "qw4_gdn_rmsnorm_gated_fp8_v21 == rmsnorm_gated + IEEE FP8 quant bitwise (y, x_fp8, x_scale, y_discard "
+          "independence + poisoned y untouched + guards, <=2 ULP vs fast-math quantize) over %zu cases (H 1..64, "
+          "R 16..129, qoff 0..8, padded strides, edges): diffs=%zu discard_bad=%zu guard_bad=%zu f8_bad=%zu%s",
+          cases, bad_bits, bad_discard, bad_guard, bad_f8, first_bad.c_str());
+    check(bad_path == 0u && cases > 0u,
+          "qw4_gdn_rmsnorm_gated_fp8_v21 path selection & fallback (rows<16, dim!=128, heads>64, misaligned, "
+          "STATOR_NO_V21_GDN_NORM_QUANT=1 return false & touch nothing): mismatches=%zu",
+          bad_path);
+}
+
+void prop_p21_c1_gdn_fuse() {
+    section("P21_c1_gdn_fuse: v0.21 qw4_hc_up_mix_v21 + qw4_gdn_recurrent_norm_v21 + qw4_gdn_rmsnorm_gated_fp8_v21 "
+            "(live toggles, LOCAL==0, REG<=128, 0-bit parity, y_discard, tape/replay, alignments, edges, canaries)");
+    const EnvSave sv_hc(f8r::kC1HcFuseDisableEnv);
+    const EnvSave sv_rn(f8r::kGdnRecNormDisableEnv);
+    const EnvSave sv_nq(f8r::kGdnNormQuantDisableEnv);
+    const EnvSave sv_fast("STATOR_NO_V11_GDN_FAST");
+    const EnvSave sv_v18g("STATOR_NO_V18_GDN_REC_V2");
+    const EnvSave sv_v18h("STATOR_NO_V18_HC_UP_V3");
+    unsetenv(f8r::kC1HcFuseDisableEnv);
+    unsetenv(f8r::kGdnRecNormDisableEnv);
+    unsetenv(f8r::kGdnNormQuantDisableEnv);
+    unsetenv("STATOR_NO_V11_GDN_FAST");
+    unsetenv("STATOR_NO_V18_GDN_REC_V2");
+    unsetenv("STATOR_NO_V18_HC_UP_V3");
+    p21_toggles();
+    p21_attrs();
+    p21_hc_up_mix();
+    p21_gdn_rec_norm();
+    p21_gdn_norm_quant();
+}
+
 bool parse_u64(const char* s, uint64_t* out) {
     char*                    end = nullptr;
     const unsigned long long v   = std::strtoull(s, &end, 0);
@@ -4808,6 +5638,7 @@ int main(int argc, char** argv) {
     prop_p17_gdn();
     prop_p18_qsa();
     prop_p20_hc_epi();
+    prop_p21_c1_gdn_fuse();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");

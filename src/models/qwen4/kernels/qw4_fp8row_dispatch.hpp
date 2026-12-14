@@ -20,6 +20,9 @@
 //   lock while capturing, summed back-to-back reps). STATOR_NO_V17_HC_DROP_NORMED keeps writing the BF16 HC normed.
 //   STATOR_NO_V20_HC_EPI_V2 (set, non-empty and not starting with '0' disables; re-read live) restores the v0.19
 //   prefill kernels: qw4_bf16_to_fp8_row_reg, qw4_hc_norm_quant_inj, qw4_fp8row_epilogue_bf16_vec8_v2 (+ y store).
+//   STATOR_NO_V21_C1_HC_FUSE (same spelling; re-read live) disables qw4_hc_up_mix_v21 and restores qw4_hc_up_mix_v2.
+//   STATOR_NO_V21_GDN_REC_NORM (same spelling; re-read live) disables fused qw4_gdn_recurrent_norm_v21.
+//   STATOR_NO_V21_GDN_NORM_QUANT (same spelling; re-read live) disables fused prefill qw4_gdn_rmsnorm_gated_fp8_v21.
 
 #include "stator/cuda_ctx.hpp"
 #include "stator/types.hpp"
@@ -38,7 +41,10 @@ inline constexpr const char* kHcFuseDisableEnv      = "STATOR_NO_V16_HC_FUSE";  
 inline constexpr const char* kFp8ColdTuneDisableEnv = "STATOR_NO_V17_FP8_COLD_TUNE"; // v0.17 cold-L2 autotune rollback
 inline constexpr const char* kHcDropNormedDisableEnv = "STATOR_NO_V17_HC_DROP_NORMED"; // v0.17 drop sc.normed rollback
 inline constexpr const char* kFp8TuneLogEnv         = "STATOR_FP8_TUNE_LOG";         // 1 => one stderr line per tuned plan
-inline constexpr const char* kHcEpiV2DisableEnv     = "STATOR_NO_V20_HC_EPI_V2";     // v0.20 prefill HC / epilogue V2 rollback
+inline constexpr const char* kHcEpiV2DisableEnv      = "STATOR_NO_V20_HC_EPI_V2";      // v0.20 prefill HC / epilogue V2 rollback
+inline constexpr const char* kC1HcFuseDisableEnv     = "STATOR_NO_V21_C1_HC_FUSE";     // v0.21 c=1 hc_up_mix_v21 rollback
+inline constexpr const char* kGdnRecNormDisableEnv   = "STATOR_NO_V21_GDN_REC_NORM";   // v0.21 GDN rec+norm fusion rollback
+inline constexpr const char* kGdnNormQuantDisableEnv = "STATOR_NO_V21_GDN_NORM_QUANT"; // v0.21 GDN prefill norm+FP8 quant rollback
 inline constexpr uint64_t    kFp8ColdScrubBytes     = 32ull << 20; // v0.17 L2 scrub between timed reps (> GB10 L2)
 inline constexpr uint64_t    kFp8PrewarmTuneMaxBytes = 512ull << 20; // v0.17 temp-buffer cap for real-buffer prewarm tune
 
@@ -231,5 +237,84 @@ bool prewarm_fp8row_gemm(CudaStream& s, uint32_t rows, uint32_t n, uint32_t k, S
 
 // Frees cached cuBLASLt handles / workspaces (call at engine shutdown before the CUDA context dies).
 void release_resources() noexcept;
+
+// ===============================================================================================================
+// v0.21.0 c = 1 HC fusion + GDN recurrent/norm & prefill norm/FP8-quant fusions (IEEE-strict TUs:
+// qw4_norm_hc_exact.cu and qw4_gdn_exact.cu). All rollback flags are re-read live via std::getenv (never cached):
+// set, non-empty, and not starting with '0' disables.
+// ===============================================================================================================
+
+// v0.21 c=1 hc_up_mix_v21 enabled? Re-reads STATOR_NO_V21_C1_HC_FUSE live (0-bit identical to qw4_hc_up_mix_v2).
+bool c1_hc_fuse_v21_enabled() noexcept;
+
+// v0.21 GDN recurrent + RMSNormGated fusion enabled? Re-reads STATOR_NO_V21_GDN_REC_NORM live (0-bit identical to
+// 8-warp Qwen4Kernels::gdn_recurrent + Qwen4Kernels::rmsnorm_gated).
+bool gdn_rec_norm_v21_enabled() noexcept;
+
+// v0.21 prefill GDN RMSNormGated + FP8 E4M3 row quant enabled? Re-reads STATOR_NO_V21_GDN_NORM_QUANT live.
+bool gdn_norm_quant_v21_enabled() noexcept;
+
+// v0.21 fused GDN recurrent (8-warp) + RMSNormGated (plain w, sigmoid gate, 3 BF16 roundings, dim == 128) for c = 1
+// decode / verify: eliminates sc.gout DRAM round-trip and 30 qw4_rmsnorm_gated launches/step.
+// Returns false with err OK (nothing written) when disabled by STATOR_NO_V21_GDN_REC_NORM or STATOR_NO_V11_GDN_FAST.
+// CUDA-Graph capturable.
+struct GdnRecurrentNormArgs {
+    BufferView qkv;            // BF16 [rows, qkv_stride] post-conv (q | k | v)
+    BufferView beta;           // F32  [rows, hv]
+    BufferView g;              // F32  [rows, hv]
+    BufferView state_in;       // F32  [hv, 128, 128]
+    BufferView state_out;      // F32  [hv, 128, 128] (may equal state_in; partial overlap rejected)
+    BufferView z;              // BF16 [rows, z_row_stride] gate input for RMSNormGated
+    BufferView norm_w;         // BF16 [128]                weight for RMSNormGated (plain w)
+    BufferView norm_out;       // BF16 [rows, y_row_stride] RMSNormGated output (sc.gnorm)
+    BufferView raw_out;        // BF16 [rows, hv, 128]      optional raw recurrent output (only when write_raw_out)
+    BufferView tape;           // U8   [rows - 1, tape_row_bytes] (only when write_tape && rows > 1)
+    uint32_t   rows           = 1;
+    uint32_t   hv             = 32;
+    uint32_t   hk             = 16;
+    uint32_t   qkv_stride     = 0;     // 0 => 2*hk*128 + hv*128
+    uint32_t   z_row_stride   = 0;     // 0 => hv * 128
+    uint32_t   y_row_stride   = 0;     // 0 => hv * 128
+    float      norm_eps       = 1e-6f;
+    bool       write_raw_out  = false; // false => skip sc.gout DRAM write completely
+    bool       write_tape     = false;
+    uint32_t   tape_row_bytes = 0;     // 0 => gdn_tape_row_bytes(hk, hv)
+};
+
+bool gdn_recurrent_norm_v21(CudaStream& s, const GdnRecurrentNormArgs& a, Status* err = nullptr);
+
+// v0.21 fused prefill (rows >= 16) GDN RMSNormGated (dim == 128) + per-row FP8 E4M3 activation quantizer:
+// computes 0-bit exact qw4_gdn_rmsnorm_gated_v20 and immediately emits dense x_fp8 [rows, heads * 128] +
+// x_scale [rows] = max(amax / 448.0f, 1e-30f) (IEEE-strict) so G.out can pass prequantized_x = true.
+// When y_discard == true, `y` is neither required nor written (saves ~15.4 GiB DRAM across 30 layers at 32K).
+// Returns false with err OK (nothing written) when disabled by STATOR_NO_V21_GDN_NORM_QUANT, rows < kMmaMinRows,
+// dim != 128, heads > 64, or unaligned x / z / w / y (when !y_discard). CUDA-Graph capturable.
+struct GdnNormQuantArgs {
+    BufferView x;             // BF16 [rows, x_row_stride] (16B aligned, x_row_stride % 8 == 0)
+    BufferView z;             // BF16 [rows, z_row_stride] (16B aligned, z_row_stride % 8 == 0)
+    BufferView w;             // BF16 [128]                (16B aligned)
+    BufferView y;             // BF16 [rows, y_row_stride] (ignored when y_discard; else 16B aligned, stride % 8 == 0)
+    BufferView x_fp8;         // U8   [rows, heads * 128]  (dense output, any alignment)
+    BufferView x_scale;       // F32  [rows]               (4B aligned)
+    uint32_t   rows         = 0;
+    uint32_t   heads        = 32;
+    uint32_t   dim          = 128;
+    uint32_t   x_row_stride = 0; // 0 => heads * dim
+    uint32_t   z_row_stride = 0; // 0 => heads * dim
+    uint32_t   y_row_stride = 0; // 0 => heads * dim
+    float      eps          = 1e-6f;
+    bool       y_discard    = false;
+};
+
+bool gdn_rmsnorm_gated_fp8_v21(CudaStream& s, const GdnNormQuantArgs& a, Status* err = nullptr);
+
+// v0.21 test-only cudaFuncGetAttributes & launch-counter probes (defined in qw4_norm_hc_exact.cu / qw4_gdn_exact.cu):
+//   * c1_hc_fuse_v21_func_attrs_for_test: 12 kernels (qw4_hc_up_mix_v21<{4,8}, {1,4,8}, {true,false}>).
+//   * gdn_v21_func_attrs_for_test: 6 kernels (qw4_gdn_recurrent_norm_v21<{false,true}>,
+//     qw4_gdn_rmsnorm_gated_fp8_v21<{4,8}, {false,true}>).
+Status   c1_hc_fuse_v21_func_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t cap, uint32_t* n);
+uint64_t c1_hc_fuse_v21_launches_for_test() noexcept;
+Status   gdn_v21_func_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t cap, uint32_t* n);
+void     gdn_v21_launch_counts_for_test(uint64_t* rec_norm, uint64_t* norm_quant);
 
 } // namespace stator::qwen4::fp8row

@@ -19,11 +19,13 @@
 // All reductions: per-thread fmaf chains over a fixed stride + fixed xor tree + fixed warp order.
 
 #include "qw4_common.cuh"
+#include "qw4_fp8row_dispatch.hpp"
 
 #include "models/qwen4/qwen4_mtp_opt.hpp" // v0.17 hc_up_mix_v2 dispatcher declaration
 
 #include <cuda_fp16.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -51,6 +53,15 @@ inline bool hc_up_v3_disabled() noexcept {
     const char* v = std::getenv("STATOR_NO_V18_HC_UP_V3");
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
+
+// v0.21 rollback (re-read on every launcher call, never cached): STATOR_NO_V21_C1_HC_FUSE set, non-empty and not
+// starting with '0'.
+inline bool c1_hc_fuse_v21_disabled() noexcept {
+    const char* v = std::getenv(fp8row::kC1HcFuseDisableEnv);
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+std::atomic<uint64_t> g_v21_hc_up_mix_launches{0u};
 
 } // namespace
 
@@ -692,6 +703,251 @@ __global__ void qw4_hc_up_mix_v2(const uint16_t* d, const uint16_t* inj_raw, uin
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// v0.21 qw4_hc_up_mix_v21 (rollback: STATOR_NO_V21_C1_HC_FUSE=1 -> qw4_hc_up_mix_v2). IEEE-strict, 0-bit identical
+// to qw4_hc_up_mix_v2 / qw4_hc_up_mix_nvfp4 + qw4_hc_lowrank_act:
+//   (1) 256 threads x kHcUpMixV21Tiles (2) tiles per CTA => 4x fewer CTAs (128 vs 512 at D = 2048, K = 256, HC = 4),
+//       eliminating 4x redundant silu(d / hc) work and saturating all 256 threads during activation staging (1 silu
+//       per thread per row at K = 256 instead of 8 serial silus on 32 threads with 96 idle).
+//   (2) Coalesced 16-byte uint4 staging of `nrm` into dynamic SMEM (with bounds-safe scalar fallback for unaligned or
+//       tail blocks), removing the scattered 2-byte lead-lane global loads and per-row register pressure.
+//   (3) Inverted (quarter q outer, row r inner) weight-decode reuse: each 8-element E2M1 quarter is decoded ONCE per
+//       weight tile and reused across all nr rows (kMaxR in {1, 4, 8} => rows <= 8 read W_up once in a single grid.y
+//       slice), while keeping the exact per-row fmaf chain, L-lane xor butterfly, u rounding, M_s, P_s, and ascending-s
+//       sum order => 0-bit identical.
+//   (4) Exact power-of-two hc_count division replaced with IEEE-identical __fmul_rn(., 1/hc) (2^-k exact in IEEE 754;
+//       non-power-of-two hc_count keeps IEEE FP32 division).
+// Dynamic SMEM <= 17,920 B across all valid shapes (K <= 512, kMaxR <= 8, HC <= 8): CUDA-Graph capture safe.
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kHcUpMixV21Threads = 256u;
+inline constexpr uint32_t kHcUpMixV21Tiles   = 2u;
+
+template <uint32_t kHc, uint32_t kMaxR, bool kFuseAct = true>
+__launch_bounds__(kHcUpMixV21Threads, kMaxR <= 4u ? 3 : 2)
+__global__ void qw4_hc_up_mix_v21(const uint16_t* d, const uint16_t* inj_raw, uint16_t* inj, uint16_t* a_out,
+                                  const uint8_t* w, const uint8_t* sb, const float* s_tensor, const uint16_t* nrm,
+                                  uint16_t* out, Qw4HcUpMixParams p, Qw4HcActParams ap) {
+    static_assert(kHc == 4u || kHc == 8u, "qw4_hc_up_mix_v21: kHc must be 4 or 8");
+    static_assert(kMaxR == 1u || kMaxR == 4u || kMaxR == 8u, "qw4_hc_up_mix_v21: kMaxR must be 1, 4 or 8");
+    extern __shared__ uint8_t qw4h_v21_smem[];
+
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t K        = p.rank;
+    const uint32_t nf4      = K >> 2;
+    const uint32_t r0       = blockIdx.y * kMaxR;
+    const uint32_t nr       = qw4_minu(kMaxR, p.rows - r0); // block-uniform, 1..kMaxR
+    const uint32_t hc       = p.hc_count;
+    const uint32_t L        = K >> 5;                       // 2 | 4 | 8 | 16 (power of 2)
+    const uint32_t lshift   = uint32_t(__ffs(int(L))) - 1u;
+    const uint32_t G        = kHcUpMixV21Threads >> lshift; // 128 | 64 | 32 | 16 (power of 2)
+    const uint32_t cpb_step = G / kHc;                      // >= 2 (power of 2)
+    const uint32_t cshift   = uint32_t(__ffs(int(cpb_step))) - 1u;
+    const uint32_t cpb      = kHcUpMixV21Tiles * cpb_step;  // power of 2
+    const uint32_t cpbshift = cshift + 1u;
+    const uint32_t li       = tid & (L - 1u);
+    const uint32_t g        = tid >> lshift;
+    const uint32_t slot     = g >> cshift;                  // 0 .. kHc - 1
+    const uint32_t ci       = g & (cpb_step - 1u);
+    const uint32_t col0     = blockIdx.x * cpb;
+    const uint32_t s        = qw4_minu(slot, hc - 1u);
+    const float    ts       = (s_tensor != nullptr) ? s_tensor[0] : p.tensor_scale;
+
+    // Dynamic SMEM slices (all >= 128B aligned because K >= 64 and G >= 16).
+    const size_t sa_bytes = size_t(nr) * K * sizeof(float);
+    const size_t sp_bytes = size_t(nr) * (kHcUpMixV21Tiles * G) * sizeof(float);
+    float4*      sa       = reinterpret_cast<float4*>(qw4h_v21_smem);
+    float*       sp       = reinterpret_cast<float*>(qw4h_v21_smem + sa_bytes);
+    uint16_t*    s_nrm    = reinterpret_cast<uint16_t*>(qw4h_v21_smem + sa_bytes + sp_bytes);
+
+    // Issue both weight tiles up front so DRAM weight loads overlap with nrm + silu staging.
+    uint4 wq[kHcUpMixV21Tiles];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint32_t sbv[kHcUpMixV21Tiles][2];
+#else
+    float sbv[kHcUpMixV21Tiles][2];
+#endif
+#pragma unroll
+    for (uint32_t t = 0u; t < kHcUpMixV21Tiles; ++t) {
+        const uint32_t col_t = col0 + t * cpb_step + ci;
+        const uint32_t c_t   = qw4_minu(col_t, p.d_model - 1u);
+        const uint64_t n_t   = uint64_t(s) * p.d_model + c_t;
+        wq[t]                = __ldg(reinterpret_cast<const uint4*>(w + n_t * (K >> 1)) + li);
+        const uint16_t s2    = __ldg(reinterpret_cast<const uint16_t*>(sb + n_t * (K >> 4)) + li);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        uint32_t hs;
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(hs) : "h"(s2));
+        sbv[t][0] = (hs & 0x0000FFFFu) | (hs << 16);
+        sbv[t][1] = (hs >> 16) | (hs & 0xFFFF0000u);
+#else
+        sbv[t][0] = qw4_e4m3_to_f32(uint32_t(s2) & 0xFFu);
+        sbv[t][1] = qw4_e4m3_to_f32(uint32_t(s2) >> 8);
+#endif
+    }
+
+    // Coalesced 16B uint4 staging of nrm[r0..r0+nr-1, 0..hc-1, col0..col0+cpb-1] into SMEM (scalar fallback for
+    // unaligned / partial tail blocks).
+    const bool nrm_vec16 = ((reinterpret_cast<uintptr_t>(nrm) & 15u) == 0u) && ((p.n_row_stride & 7u) == 0u) &&
+                           ((p.d_model & 7u) == 0u) && ((cpb & 7u) == 0u) && (col0 + cpb <= p.d_model);
+    if (nrm_vec16) {
+        const uint32_t cpb8      = cpb >> 3;
+        const uint32_t cpb8shift = cpbshift - 3u;
+        const uint32_t tot8      = nr * hc * cpb8;
+        for (uint32_t i = tid; i < tot8; i += kHcUpMixV21Threads) {
+            const uint32_t q    = i >> cpb8shift;
+            const uint32_t v8   = i & (cpb8 - 1u);
+            const uint32_t r    = (kHc == 4u) ? (q >> 2) : (q / hc);
+            const uint32_t ss   = (kHc == 4u) ? (q & 3u) : (q - r * hc);
+            const uint64_t goff = uint64_t(r0 + r) * p.n_row_stride + uint64_t(ss) * p.d_model + col0 + v8 * 8u;
+            *reinterpret_cast<uint4*>(&s_nrm[(r * hc + ss) * cpb + v8 * 8u]) =
+                __ldg(reinterpret_cast<const uint4*>(nrm + goff));
+        }
+    } else {
+        const uint32_t tot = nr * hc * cpb;
+        for (uint32_t i = tid; i < tot; i += kHcUpMixV21Threads) {
+            const uint32_t q  = i >> cpbshift;
+            const uint32_t cc = i & (cpb - 1u);
+            const uint32_t r  = (kHc == 4u) ? (q >> 2) : (q / hc);
+            const uint32_t ss = (kHc == 4u) ? (q & 3u) : (q - r * hc);
+            const uint32_t oc = col0 + cc;
+            s_nrm[(r * hc + ss) * cpb + cc] =
+                (oc < p.d_model) ? __ldg(nrm + uint64_t(r0 + r) * p.n_row_stride + uint64_t(ss) * p.d_model + oc)
+                                 : uint16_t(0u);
+        }
+    }
+
+    // Activation staging: kFuseAct == true computes qw4_hc_lowrank_act from `d` (+ optional a_out mirror & inj);
+    // kFuseAct == false loads pre-computed BF16 `a` (passed via `d`) into the identical swizzled float4 slots.
+    const float    hcf     = float(hc);
+    const bool     hc_pow2 = (hc & (hc - 1u)) == 0u;
+    const float    inv_hc  = 1.0f / hcf; // exact 2^-k when hc_pow2 (hc_count in {1, 2, 4, 8})
+    const uint32_t kshift  = uint32_t(__ffs(int(K))) - 1u;
+    if constexpr (kFuseAct) {
+        const bool mirror = blockIdx.x == 0u && a_out != nullptr;
+        float*     sa1    = reinterpret_cast<float*>(sa);
+        for (uint32_t i = tid; i < nr * K; i += kHcUpMixV21Threads) {
+            const uint32_t r  = i >> kshift;
+            const uint32_t e  = i & (K - 1u);
+            const float    dv = qw4_bf2f(__ldg(d + uint64_t(r0 + r) * ap.d_stride + e));
+            const float    dq = hc_pow2 ? qw4_rA(__fmul_rn(dv, inv_hc)) : qw4_rA(dv / hcf);
+            const uint16_t ab = qw4_f2bf(qw4_silu(dq));
+            const uint32_t f  = e >> 2;
+            sa1[(r * nf4 + qw4h_f32_slot(f >> 3, f & 7u)) * 4u + (e & 3u)] = qw4_bf2f(ab);
+            if (mirror) {
+                a_out[uint64_t(r0 + r) * ap.a_stride + e] = ab;
+            }
+        }
+        // qw4_hc_lowrank_act (inj part), x == 0 block of each row slice.
+        if (blockIdx.x == 0u && ap.has_inj != 0u && inj != nullptr) {
+            for (uint32_t i = tid; i < nr * ap.hc_count; i += kHcUpMixV21Threads) {
+                const uint32_t r   = (kHc == 4u) ? (i >> 2) : (i / ap.hc_count);
+                const uint32_t j   = (kHc == 4u) ? (i & 3u) : (i - r * ap.hc_count);
+                const float    raw = qw4_bf2f(inj_raw[uint64_t(r0 + r) * ap.inj_in_stride + j]);
+                const float    q   = hc_pow2 ? qw4_rA(__fmul_rn(raw, inv_hc)) : qw4_rA(raw / hcf);
+                inj[uint64_t(r0 + r) * ap.inj_out_stride + j] = qw4_f2bf(__fmul_rn(2.0f, qw4_rA(qw4_sigmoid(q))));
+            }
+        }
+    } else {
+        (void)inj_raw;
+        (void)inj;
+        (void)a_out;
+        (void)ap;
+        const uint32_t nf4shift = kshift - 2u;
+        for (uint32_t i = tid; i < nr * nf4; i += kHcUpMixV21Threads) {
+            const uint32_t  r   = i >> nf4shift;
+            const uint32_t  f   = i & (nf4 - 1u);
+            const uint32_t* a32 = reinterpret_cast<const uint32_t*>(d + uint64_t(r0 + r) * p.a_row_stride) + 2u * f;
+            const uint32_t  lo  = __ldg(a32);
+            const uint32_t  hi  = __ldg(a32 + 1u);
+            sa[r * nf4 + qw4h_f32_slot(f >> 3, f & 7u)] =
+                make_float4(__uint_as_float(lo << 16), __uint_as_float(lo & 0xFFFF0000u), __uint_as_float(hi << 16),
+                            __uint_as_float(hi & 0xFFFF0000u));
+        }
+    }
+    __syncthreads();
+
+    // Weight-decode-reused GEMV + sigmoid + P_s into SMEM across both tiles (exact per-row fmaf & xor order).
+#pragma unroll
+    for (uint32_t t = 0u; t < kHcUpMixV21Tiles; ++t) {
+        const uint32_t qp[4] = {wq[t].x, wq[t].y, wq[t].z, wq[t].w};
+        float          a0[kMaxR];
+        float          a1[kMaxR];
+#pragma unroll
+        for (uint32_t r = 0u; r < kMaxR; ++r) {
+            a0[r] = 0.0f;
+            a1[r] = 0.0f;
+        }
+#pragma unroll
+        for (uint32_t q = 0u; q < 4u; ++q) {
+            float wf[8];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+            qw4h_dq8_h2(qp[q], (q >> 1) == 0u ? sbv[t][0] : sbv[t][1], wf);
+#else
+            qw4h_dq8_scalar(qp[q], (q >> 1) == 0u ? sbv[t][0] : sbv[t][1], wf);
+#endif
+            const uint32_t s_lo = qw4h_f32_slot(li, 2u * q);
+            const uint32_t s_hi = qw4h_f32_slot(li, 2u * q + 1u);
+#pragma unroll
+            for (uint32_t r = 0u; r < kMaxR; ++r) {
+                if (r < nr) { // block-uniform
+                    const float4 lo  = sa[r * nf4 + s_lo];
+                    const float4 hi  = sa[r * nf4 + s_hi];
+                    float        acc = (q < 2u) ? a0[r] : a1[r];
+                    acc              = fmaf(wf[0], lo.x, acc);
+                    acc              = fmaf(wf[1], lo.y, acc);
+                    acc              = fmaf(wf[2], lo.z, acc);
+                    acc              = fmaf(wf[3], lo.w, acc);
+                    acc              = fmaf(wf[4], hi.x, acc);
+                    acc              = fmaf(wf[5], hi.y, acc);
+                    acc              = fmaf(wf[6], hi.z, acc);
+                    acc              = fmaf(wf[7], hi.w, acc);
+                    if (q < 2u) {
+                        a0[r] = acc;
+                    } else {
+                        a1[r] = acc;
+                    }
+                }
+            }
+        }
+        const uint32_t cc_t   = t * cpb_step + ci;
+        const uint32_t col_t  = col0 + cc_t;
+        const bool     lead_t = (li == 0u) && (slot < hc) && (col_t < p.d_model);
+#pragma unroll
+        for (uint32_t r = 0u; r < kMaxR; ++r) {
+            if (r < nr) { // block-uniform: every lane joins the shuffles below
+                float v = __fadd_rn(a0[r], a1[r]);
+                for (uint32_t off = L >> 1; off != 0u; off >>= 1) {
+                    v = __fadd_rn(v, __shfl_xor_sync(kQw4FullMask, v, off));
+                }
+                const uint16_t u = qw4_f2bf(__fmul_rn(v, ts));
+                if (lead_t) {
+                    const float m  = qw4_rA(qw4_sigmoid(qw4_bf2f(u)));
+                    const float nv = qw4_bf2f(s_nrm[(r * hc + s) * cpb + cc_t]);
+                    sp[r * (kHcUpMixV21Tiles * G) + t * G + g] = qw4_rA(__fmul_rn(m, nv));
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Ascending-s combine, one thread per (row, column) of the block (coalesced stores).
+    for (uint32_t i = tid; i < nr * cpb; i += kHcUpMixV21Threads) {
+        const uint32_t r  = i >> cpbshift;
+        const uint32_t cc = i & (cpb - 1u);
+        const uint32_t oc = col0 + cc;
+        if (oc < p.d_model) {
+            const uint32_t t_idx = cc >> cshift;
+            const uint32_t ci_l  = cc & (cpb_step - 1u);
+            const float*   sp_rt = sp + r * (kHcUpMixV21Tiles * G) + t_idx * G;
+            float          acc   = 0.0f;
+            for (uint32_t ss = 0u; ss < hc; ++ss) {
+                acc = __fadd_rn(acc, sp_rt[ss * cpb_step + ci_l]);
+            }
+            const float avg = hc_pow2 ? __fmul_rn(acc, inv_hc) : (acc / float(hc));
+            out[uint64_t(r0 + r) * p.out_stride + oc] = qw4_f2bf(avg);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // qw4_hc_write. Grid (ceil(D / 256), rows) x 256.
 // ---------------------------------------------------------------------------------------------------------------
 __global__ void qw4_hc_write(uint16_t* hx, const uint16_t* y, const uint16_t* inj, Qw4HcWriteParams p) {
@@ -812,13 +1068,55 @@ cudaError_t launch_hc_mix(cudaStream_t s, const Qw4HcMixParams& p, const uint16_
 }
 
 // Preconditions (validated by Qwen4Kernels::hc_up_mix_nvfp4): hc_up_mix_nvfp4_shape_ok, a 4-byte aligned with an even
-// row stride, w 16-byte aligned, sb 2-byte aligned. Dynamic SMEM <= 4 * 512 * 4 B = 8 KiB (no opt-in attribute, so
-// the launch is CUDA-Graph-capture safe).
+// row stride, w 16-byte aligned, sb 2-byte aligned. Dynamic SMEM <= 18 KiB (no opt-in attribute, so the launch is
+// CUDA-Graph-capture safe). v0.21 (rollback STATOR_NO_V21_C1_HC_FUSE=1): dispatches qw4_hc_up_mix_v21<kHc, kMaxR, false>
+// so R = 5..8 (`c=1 --spec mtp` at 4K) read W_up ONCE (grid.y = 1) with weight-decode reuse & coalesced uint4 nrm.
 cudaError_t launch_hc_up_mix_nvfp4(cudaStream_t s, const Qw4HcUpMixParams& p, const uint16_t* a, const uint8_t* w,
                                    const uint8_t* sb, const float* s_tensor, const uint16_t* nrm, uint16_t* out) {
-    const uint32_t L    = p.rank >> 5;
-    const dim3     grid(qw4_ceil_div(p.d_model, kHcUpMixThreads / L), qw4_ceil_div(p.rows, kHcUpMixRowsPerBlock));
-    const size_t   smem = size_t(qw4_minu(p.rows, kHcUpMixRowsPerBlock)) * p.rank * sizeof(float);
+    const uint32_t L   = p.rank >> 5;
+    const uint32_t kHc = (p.hc_count == 4u) ? 4u : 8u;
+    if (!c1_hc_fuse_v21_disabled()) {
+        const uint32_t       G        = kHcUpMixV21Threads / L;
+        const uint32_t       cpb_step = G / kHc;
+        const uint32_t       cpb      = kHcUpMixV21Tiles * cpb_step;
+        const uint32_t       max_r    = (p.rows == 1u) ? 1u : (p.rows <= 4u ? 4u : 8u);
+        const uint32_t       nr_max   = qw4_minu(p.rows, max_r);
+        const dim3           grid(qw4_ceil_div(p.d_model, cpb), qw4_ceil_div(p.rows, max_r));
+        const size_t         smem = size_t(nr_max) * p.rank * sizeof(float) +
+                            size_t(nr_max) * (kHcUpMixV21Tiles * G) * sizeof(float) +
+                            size_t(nr_max) * p.hc_count * cpb * sizeof(uint16_t);
+        const Qw4HcActParams ap{};
+        if (kHc == 4u) {
+            if (max_r == 1u) {
+                qw4_hc_up_mix_v21<4u, 1u, false><<<grid, dim3(kHcUpMixV21Threads), smem, s>>>(
+                    a, nullptr, nullptr, nullptr, w, sb, s_tensor, nrm, out, p, ap);
+            } else if (max_r == 4u) {
+                qw4_hc_up_mix_v21<4u, 4u, false><<<grid, dim3(kHcUpMixV21Threads), smem, s>>>(
+                    a, nullptr, nullptr, nullptr, w, sb, s_tensor, nrm, out, p, ap);
+            } else {
+                qw4_hc_up_mix_v21<4u, 8u, false><<<grid, dim3(kHcUpMixV21Threads), smem, s>>>(
+                    a, nullptr, nullptr, nullptr, w, sb, s_tensor, nrm, out, p, ap);
+            }
+        } else {
+            if (max_r == 1u) {
+                qw4_hc_up_mix_v21<8u, 1u, false><<<grid, dim3(kHcUpMixV21Threads), smem, s>>>(
+                    a, nullptr, nullptr, nullptr, w, sb, s_tensor, nrm, out, p, ap);
+            } else if (max_r == 4u) {
+                qw4_hc_up_mix_v21<8u, 4u, false><<<grid, dim3(kHcUpMixV21Threads), smem, s>>>(
+                    a, nullptr, nullptr, nullptr, w, sb, s_tensor, nrm, out, p, ap);
+            } else {
+                qw4_hc_up_mix_v21<8u, 8u, false><<<grid, dim3(kHcUpMixV21Threads), smem, s>>>(
+                    a, nullptr, nullptr, nullptr, w, sb, s_tensor, nrm, out, p, ap);
+            }
+        }
+        const cudaError_t err = cudaGetLastError();
+        if (err == cudaSuccess) {
+            g_v21_hc_up_mix_launches.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return err;
+    }
+    const dim3   grid(qw4_ceil_div(p.d_model, kHcUpMixThreads / L), qw4_ceil_div(p.rows, kHcUpMixRowsPerBlock));
+    const size_t smem = size_t(qw4_minu(p.rows, kHcUpMixRowsPerBlock)) * p.rank * sizeof(float);
     if (p.hc_count == 4u) {
         qw4_hc_up_mix_nvfp4<4u><<<grid, dim3(kHcUpMixThreads), smem, s>>>(a, w, sb, s_tensor, nrm, out, p);
     } else {
@@ -837,16 +1135,55 @@ bool qw4_v18_hc_up_vec_selected(uint32_t rank, uint32_t d_stride, uint32_t a_str
            (a_out == nullptr || (((a_stride & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(a_out) & 15u) == 0u)));
 }
 
-// v0.17. Preconditions (validated by stator::qwen4::hc_up_mix_v2): hc_up_mix_nvfp4_shape_ok, w 16-byte aligned, sb
-// 2-byte aligned, ap.{rows, rank, hc_count} == p.{rows, rank, hc_count}. Dynamic SMEM <= 8 KiB (no opt-in attribute:
-// CUDA-Graph-capture safe).
+// v0.17 / v0.21. Preconditions (validated by stator::qwen4::hc_up_mix_v2): hc_up_mix_nvfp4_shape_ok, w 16-byte aligned,
+// sb 2-byte aligned, ap.{rows, rank, hc_count} == p.{rows, rank, hc_count}. Dynamic SMEM <= 18 KiB (no opt-in
+// attribute: CUDA-Graph-capture safe).
 cudaError_t launch_hc_up_mix_v2(cudaStream_t s, const Qw4HcUpMixParams& p, const Qw4HcActParams& ap,
                                 const uint16_t* d, const uint16_t* inj_raw, uint16_t* inj, uint16_t* a_out,
                                 const uint8_t* w, const uint8_t* sb, const float* s_tensor, const uint16_t* nrm,
                                 uint16_t* out) {
-    const uint32_t L    = p.rank >> 5;
+    const uint32_t L   = p.rank >> 5;
+    const uint32_t kHc = (p.hc_count == 4u) ? 4u : 8u;
+    if (!c1_hc_fuse_v21_disabled()) {
+        const uint32_t G        = kHcUpMixV21Threads / L;
+        const uint32_t cpb_step = G / kHc;
+        const uint32_t cpb      = kHcUpMixV21Tiles * cpb_step;
+        const uint32_t max_r    = (p.rows == 1u) ? 1u : (p.rows <= 4u ? 4u : 8u);
+        const uint32_t nr_max   = qw4_minu(p.rows, max_r);
+        const dim3     grid(qw4_ceil_div(p.d_model, cpb), qw4_ceil_div(p.rows, max_r));
+        const size_t   smem = size_t(nr_max) * p.rank * sizeof(float) +
+                            size_t(nr_max) * (kHcUpMixV21Tiles * G) * sizeof(float) +
+                            size_t(nr_max) * p.hc_count * cpb * sizeof(uint16_t);
+        if (kHc == 4u) {
+            if (max_r == 1u) {
+                qw4_hc_up_mix_v21<4u, 1u><<<grid, dim3(kHcUpMixV21Threads), smem, s>>>(
+                    d, inj_raw, inj, a_out, w, sb, s_tensor, nrm, out, p, ap);
+            } else if (max_r == 4u) {
+                qw4_hc_up_mix_v21<4u, 4u><<<grid, dim3(kHcUpMixV21Threads), smem, s>>>(
+                    d, inj_raw, inj, a_out, w, sb, s_tensor, nrm, out, p, ap);
+            } else {
+                qw4_hc_up_mix_v21<4u, 8u><<<grid, dim3(kHcUpMixV21Threads), smem, s>>>(
+                    d, inj_raw, inj, a_out, w, sb, s_tensor, nrm, out, p, ap);
+            }
+        } else {
+            if (max_r == 1u) {
+                qw4_hc_up_mix_v21<8u, 1u><<<grid, dim3(kHcUpMixV21Threads), smem, s>>>(
+                    d, inj_raw, inj, a_out, w, sb, s_tensor, nrm, out, p, ap);
+            } else if (max_r == 4u) {
+                qw4_hc_up_mix_v21<8u, 4u><<<grid, dim3(kHcUpMixV21Threads), smem, s>>>(
+                    d, inj_raw, inj, a_out, w, sb, s_tensor, nrm, out, p, ap);
+            } else {
+                qw4_hc_up_mix_v21<8u, 8u><<<grid, dim3(kHcUpMixV21Threads), smem, s>>>(
+                    d, inj_raw, inj, a_out, w, sb, s_tensor, nrm, out, p, ap);
+            }
+        }
+        const cudaError_t err = cudaGetLastError();
+        if (err == cudaSuccess) {
+            g_v21_hc_up_mix_launches.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return err;
+    }
     const uint32_t G    = kHcUpMixV2Threads / L;
-    const uint32_t kHc  = (p.hc_count == 4u) ? 4u : 8u;
     const uint32_t cpb  = G / kHc;
     const dim3     grid(qw4_ceil_div(p.d_model, cpb), qw4_ceil_div(p.rows, kHcUpMixRowsPerBlock));
     const size_t   smem = size_t(qw4_minu(p.rows, kHcUpMixRowsPerBlock)) * p.rank * sizeof(float);
@@ -979,5 +1316,54 @@ Status hc_up_mix_v2_max_local_bytes(uint32_t* out) {
     *out = mx;
     return Status::Ok();
 }
+
+namespace fp8row {
+
+bool c1_hc_fuse_v21_enabled() noexcept { return !detail::c1_hc_fuse_v21_disabled(); }
+
+uint64_t c1_hc_fuse_v21_launches_for_test() noexcept {
+    return detail::g_v21_hc_up_mix_launches.load(std::memory_order_relaxed);
+}
+
+Status c1_hc_fuse_v21_func_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t cap, uint32_t* n) {
+    uint32_t idx   = 0u;
+    auto     probe = [&](auto* fn, const char* name) -> Status {
+        cudaFuncAttributes fa{};
+        const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
+        if (e != cudaSuccess) {
+            (void)cudaGetLastError();
+            return Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        }
+        if (idx < cap) {
+            if (local_bytes != nullptr) {
+                local_bytes[idx] =
+                    fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+            }
+            if (num_regs != nullptr) {
+                num_regs[idx] = fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u;
+            }
+        }
+        ++idx;
+        return Status::Ok();
+    };
+    Status st = probe(detail::qw4_hc_up_mix_v21<4u, 1u, true>, "qw4_hc_up_mix_v21<4,1,act>");
+    if (st.ok()) st = probe(detail::qw4_hc_up_mix_v21<4u, 4u, true>, "qw4_hc_up_mix_v21<4,4,act>");
+    if (st.ok()) st = probe(detail::qw4_hc_up_mix_v21<4u, 8u, true>, "qw4_hc_up_mix_v21<4,8,act>");
+    if (st.ok()) st = probe(detail::qw4_hc_up_mix_v21<8u, 1u, true>, "qw4_hc_up_mix_v21<8,1,act>");
+    if (st.ok()) st = probe(detail::qw4_hc_up_mix_v21<8u, 4u, true>, "qw4_hc_up_mix_v21<8,4,act>");
+    if (st.ok()) st = probe(detail::qw4_hc_up_mix_v21<8u, 8u, true>, "qw4_hc_up_mix_v21<8,8,act>");
+    if (st.ok()) st = probe(detail::qw4_hc_up_mix_v21<4u, 1u, false>, "qw4_hc_up_mix_v21<4,1,a>");
+    if (st.ok()) st = probe(detail::qw4_hc_up_mix_v21<4u, 4u, false>, "qw4_hc_up_mix_v21<4,4,a>");
+    if (st.ok()) st = probe(detail::qw4_hc_up_mix_v21<4u, 8u, false>, "qw4_hc_up_mix_v21<4,8,a>");
+    if (st.ok()) st = probe(detail::qw4_hc_up_mix_v21<8u, 1u, false>, "qw4_hc_up_mix_v21<8,1,a>");
+    if (st.ok()) st = probe(detail::qw4_hc_up_mix_v21<8u, 4u, false>, "qw4_hc_up_mix_v21<8,4,a>");
+    if (st.ok()) st = probe(detail::qw4_hc_up_mix_v21<8u, 8u, false>, "qw4_hc_up_mix_v21<8,8,a>");
+    if (n != nullptr) {
+        *n = idx;
+    }
+    return st;
+}
+
+} // namespace fp8row
 
 } // namespace stator::qwen4

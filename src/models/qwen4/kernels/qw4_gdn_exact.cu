@@ -28,8 +28,12 @@
 //   k BF16 [Hk*128] @ 0 | v BF16 [Hv*128] @ Hk*256 | g F32 [Hv] | beta F32 [Hv] | mixed_qkv BF16 [conv_dim]
 
 #include "qw4_common.cuh"
+#include "qw4_fp8row_dispatch.hpp"
 #include "qw4_prefill_dispatch.hpp"
 
+#include <cuda_fp8.h>
+
+#include <atomic>
 #include <cstdlib>
 #include <string>
 
@@ -52,6 +56,20 @@ inline bool qw4_gdn_rec_v2_disabled() noexcept {
     const char* v = std::getenv("STATOR_NO_V18_GDN_REC_V2");
     return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
 }
+
+// v0.21 rollbacks (re-read per call, never cached): set, non-empty and not starting with '0' disables.
+inline bool qw4_gdn_rec_norm_v21_disabled() noexcept {
+    const char* v = std::getenv(fp8row::kGdnRecNormDisableEnv);
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+inline bool qw4_gdn_norm_quant_v21_disabled() noexcept {
+    const char* v = std::getenv(fp8row::kGdnNormQuantDisableEnv);
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+std::atomic<uint64_t> g_v21_gdn_rec_norm_launches{0u};
+std::atomic<uint64_t> g_v21_gdn_norm_quant_launches{0u};
 
 __device__ __forceinline__ uint32_t qw4_tape_v_off(uint32_t hk) { return hk * QW4_GDN_DK * 2u; }
 __device__ __forceinline__ uint32_t qw4_tape_g_off(uint32_t hk, uint32_t hv) {
@@ -217,6 +235,148 @@ __global__ void qw4_gdn_rmsnorm_gated_v20(const uint16_t* x, const uint16_t* z, 
     if (half == 0u) {
         *reinterpret_cast<uint4*>(y + uint64_t(r) * p.y_row_stride + uint64_t(h) * 128u + l16 * 8u) =
             *reinterpret_cast<const uint4*>(&s_xz[warp][0][l16 * 8u]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.21 qw4_gdn_rmsnorm_gated_fp8_v21 (rollback STATOR_NO_V21_GDN_NORM_QUANT=1; IEEE-strict).
+// Single 256-thread (8-warp) CTA per row: each warp processes heads h = warp + 8 * iter (iter < kMaxIter),
+// computing the EXACT qw4_gdn_rmsnorm_gated_v20 output (0-bit identical), optionally writing `y` (elided when
+// kYDiscard == true), caching 4 contiguous BF16 outputs per lane in registers (`uint2 y_reg[kMaxIter]`), reducing
+// the full-row absmax across all 8 warps in SMEM (only 2 __syncthreads() per CTA), and emitting coalesced E4M3
+// `x_fp8` + `x_scale[r] = max(bmax / 448.0f, 1e-30f)`. Static SMEM = 4,384 B; LOCAL: 0; REG <= 128.
+// ---------------------------------------------------------------------------------------------------------------
+__device__ __forceinline__ uint32_t qw4_gdn_quant4_e4m3(const float* v, float inv) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const float f0 = __fmul_rn(v[0], inv);
+    const float f1 = __fmul_rn(v[1], inv);
+    const float f2 = __fmul_rn(v[2], inv);
+    const float f3 = __fmul_rn(v[3], inv);
+    uint16_t    lo = 0u;
+    uint16_t    hi = 0u;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(lo) : "f"(f0), "f"(f1));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(hi) : "f"(f2), "f"(f3));
+    return uint32_t(lo) | (uint32_t(hi) << 16);
+#else
+    uint32_t o = 0u;
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        o |= (static_cast<uint32_t>(__nv_cvt_float_to_fp8(__fmul_rn(v[j], inv), __NV_SATFINITE, __NV_E4M3)) & 0xFFu)
+             << (8u * j);
+    }
+    return o;
+#endif
+}
+
+template <uint32_t kMaxIter, bool kYDiscard>
+__launch_bounds__(256, kMaxIter == 4u ? 4 : 3)
+__global__ void qw4_gdn_rmsnorm_gated_fp8_v21(const uint16_t* x, const uint16_t* z, const uint16_t* w, uint16_t* y,
+                                              uint8_t* x_fp8, float* x_scale, Qw4GatedNormParams p) {
+    static_assert(kMaxIter == 4u || kMaxIter == 8u, "qw4_gdn_rmsnorm_gated_fp8_v21: kMaxIter must be 4 or 8");
+    __shared__ __align__(16) uint16_t s_w[128];
+    __shared__ __align__(16) uint16_t s_xz[8][2][128];
+    __shared__ float                  s_amax[8];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t half = lane >> 4;
+    const uint32_t l16  = lane & 15u;
+    const uint32_t r    = blockIdx.x;
+
+    if (tid < 16u) {
+        *reinterpret_cast<uint4*>(&s_w[tid * 8u]) = __ldg(reinterpret_cast<const uint4*>(w) + tid);
+    }
+    __syncthreads();
+
+    const uint16_t* x_row = x + uint64_t(r) * p.x_row_stride;
+    const uint16_t* z_row = z + uint64_t(r) * p.z_row_stride;
+    [[maybe_unused]] uint16_t* y_row = nullptr;
+    if constexpr (!kYDiscard) {
+        y_row = y + uint64_t(r) * p.y_row_stride;
+    } else {
+        (void)y;
+    }
+
+    uint2 y_reg[kMaxIter];
+    float amax = 0.0f;
+
+#pragma unroll
+    for (uint32_t iter = 0u; iter < kMaxIter; ++iter) {
+        y_reg[iter]      = make_uint2(0u, 0u);
+        const uint32_t h = warp + 8u * iter;
+        if (h < p.heads) { // warp-uniform
+            const uint16_t* src = (half == 0u) ? x_row : z_row;
+            *reinterpret_cast<uint4*>(&s_xz[warp][half][l16 * 8u]) =
+                __ldcs(reinterpret_cast<const uint4*>(src + uint64_t(h) * 128u + l16 * 8u));
+            __syncwarp();
+
+            float xv[4];
+            float ss = 0.0f;
+#pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                xv[k] = qw4_bf2f(s_xz[warp][0][lane + 32u * k]);
+                ss    = fmaf(xv[k], xv[k], ss);
+            }
+            ss             = qw4_warp_sum(ss);
+            const float rs = rsqrtf(__fadd_rn(ss / float(p.dim), p.eps));
+#pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t c  = lane + 32u * k;
+                const float    n  = qw4_rA(__fmul_rn(xv[k], rs));
+                const float    m  = qw4_rA(__fmul_rn(qw4_bf2f(s_w[c]), n));
+                const uint16_t yb = qw4_f2bf(__fmul_rn(m, qw4_sigmoid(qw4_bf2f(s_xz[warp][1][c]))));
+                s_xz[warp][0][c]  = yb;
+                amax              = fmaxf(amax, fabsf(qw4_bf2f(yb)));
+            }
+            __syncwarp();
+            if constexpr (!kYDiscard) {
+                if (half == 0u) {
+                    __stcs(reinterpret_cast<uint4*>(y_row + uint64_t(h) * 128u + l16 * 8u),
+                           *reinterpret_cast<const uint4*>(&s_xz[warp][0][l16 * 8u]));
+                }
+            }
+            y_reg[iter] = *reinterpret_cast<const uint2*>(&s_xz[warp][0][lane * 4u]);
+            __syncwarp(); // ensure y_reg load & optional y store complete before next iter writes s_xz[warp][0]
+        }
+    }
+
+    amax = qw4_warp_max(amax);
+    if (lane == 0u) {
+        s_amax[warp] = amax;
+    }
+    __syncthreads();
+
+    float bmax = s_amax[0];
+#pragma unroll
+    for (uint32_t i = 1u; i < 8u; ++i) {
+        bmax = fmaxf(bmax, s_amax[i]);
+    }
+    const float scale = fmaxf(bmax / 448.0f, 1.0e-30f);
+    if (tid == 0u) {
+        x_scale[r] = scale;
+    }
+    const float inv     = __frcp_rn(scale);
+    uint8_t*    dst_row = x_fp8 + uint64_t(r) * uint64_t(p.heads) * 128u;
+    const bool  al4     = (reinterpret_cast<uintptr_t>(dst_row) & 3u) == 0u;
+
+#pragma unroll
+    for (uint32_t iter = 0u; iter < kMaxIter; ++iter) {
+        const uint32_t h = warp + 8u * iter;
+        if (h < p.heads) {
+            float vf[4];
+            qw4_unpack4(y_reg[iter], vf);
+            const uint32_t q4 = qw4_gdn_quant4_e4m3(vf, inv);
+            uint8_t*       dh = dst_row + uint64_t(h) * 128u + lane * 4u;
+            if (al4) {
+                __stcs(reinterpret_cast<uint32_t*>(dh), q4);
+            } else {
+                dh[0] = static_cast<uint8_t>(q4 & 0xFFu);
+                dh[1] = static_cast<uint8_t>((q4 >> 8) & 0xFFu);
+                dh[2] = static_cast<uint8_t>((q4 >> 16) & 0xFFu);
+                dh[3] = static_cast<uint8_t>((q4 >> 24) & 0xFFu);
+            }
+        }
     }
 }
 
@@ -549,6 +709,248 @@ __global__ void qw4_gdn_recurrent(const uint16_t* qkv, const float* beta, const 
         }
     }
     qw4_gdn_store_state2<kWarps>(state_out, sbase, kb, v0, S0, S1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.21 qw4_gdn_recurrent_norm_v21 (rollback STATOR_NO_V21_GDN_REC_NORM=1; IEEE-strict).
+// Grid (1, Hv) x 512 (16 warps = both 64-col V slices of head j in one CTA). Eliminates the sc.gout DRAM round-trip
+// and the standalone qw4_rmsnorm_gated launch across all 30 GDN layers while preserving 0-bit identity to
+// qw4_gdn_recurrent<8, true> + qw4_rmsnorm_gated (state_out, tape, norm_out, and optional raw_out):
+//   * Each slice (warps 0..7 and 8..15) keeps the EXACT S0[16], S1[16] ownership, fmaf chain, and 8-way pairwise
+//     reduction order of qw4_gdn_recurrent<8, true> (and qw4_gdn_replay<8>), so G1 T=0 replay parity stays 0-bit.
+//   * khat / qhat are computed ONCE per head (shared by both slices); z is double-buffered in SMEM (`tg_z[2][128]`)
+//     and overlapped with the state update; warp 0 runs the exact qw4_rmsnorm_gated sequence on `tg_out[0..127]`.
+//   * Static SMEM = 10,272 B; __launch_bounds__(512, 1) => LOCAL: 0, REG <= 128.
+// ---------------------------------------------------------------------------------------------------------------
+struct Qw4GdnRecNormV21Params {
+    uint32_t rows;
+    uint32_t hv;
+    uint32_t hk;
+    uint32_t qkv_stride;
+    uint32_t z_row_stride;
+    uint32_t y_row_stride;
+    uint32_t write_tape;
+    uint32_t tape_row_bytes;
+    float    norm_eps;
+    uint32_t _pad0;
+};
+
+template <bool kWriteRawOut>
+__launch_bounds__(512, 1)
+__global__ void qw4_gdn_recurrent_norm_v21(const uint16_t* qkv, const float* beta, const float* g,
+                                           const float* state_in, float* state_out, const uint16_t* z,
+                                           const uint16_t* norm_w, uint16_t* norm_out, uint16_t* raw_out, uint8_t* tape,
+                                           Qw4GdnRecNormV21Params p) {
+    static_assert(QW4_GDN_DK == 128u && QW4_GDN_DV == 128u, "qw4_gdn_recurrent_norm_v21 assumes DK == DV == 128");
+    constexpr uint32_t kK = QW4_GDN_DK / 8u; // 16
+
+    __shared__ float                  tg_k[QW4_GDN_DK];
+    __shared__ float                  tg_q[QW4_GDN_DK];
+    __shared__ float                  tg_red[8];
+    __shared__ float                  tg_part[2][8][64];
+    __shared__ float                  tg_part_o[2][8][64];
+    __shared__ __align__(16) uint16_t tg_w[QW4_GDN_DV];
+    __shared__ __align__(16) uint16_t tg_out[QW4_GDN_DV];
+    __shared__ __align__(16) uint16_t tg_z[2][QW4_GDN_DV];
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t sgi   = tid >> 5;           // 0..15
+    const uint32_t lane  = tid & 31u;          // 0..31
+    const uint32_t slice = sgi >> 3;           // 0..1
+    const uint32_t ws    = sgi & 7u;           // 0..7 within slice
+    const uint32_t j     = blockIdx.y;
+    const uint32_t grp   = qw4_maxu(p.hv / p.hk, 1u);
+    const uint32_t hk    = j / grp;
+    const uint32_t v0    = slice * 64u + lane * 2u;
+    const uint32_t kb    = ws * kK;
+    const uint64_t sbase = uint64_t(j) * QW4_GDN_DK * QW4_GDN_DV;
+
+    // Preload norm_w[0..127] once (visible to warp 0 after row 0's Barrier A..E).
+    if ((reinterpret_cast<uintptr_t>(norm_w) & 15u) == 0u) {
+        if (tid < 16u) {
+            *reinterpret_cast<uint4*>(&tg_w[tid * 8u]) = __ldg(reinterpret_cast<const uint4*>(norm_w) + tid);
+        }
+    } else {
+        if (tid < QW4_GDN_DV) {
+            tg_w[tid] = __ldg(norm_w + tid);
+        }
+    }
+
+    float S0[kK];
+    float S1[kK];
+    qw4_gdn_load_state2<8u>(state_in, sbase, kb, v0, S0, S1);
+
+    const bool     z_vec16 = ((reinterpret_cast<uintptr_t>(z) & 15u) == 0u) && ((p.z_row_stride & 7u) == 0u);
+    const bool     y_vec16 = ((reinterpret_cast<uintptr_t>(norm_out) & 15u) == 0u) && ((p.y_row_stride & 7u) == 0u);
+    const uint32_t R       = p.rows;
+
+    if constexpr (!kWriteRawOut) {
+        (void)raw_out;
+    }
+
+    for (uint32_t r = 0u; r < R; ++r) {
+        const uint16_t* row = qkv + uint64_t(r) * p.qkv_stride;
+
+        // Step 1: warps 0..3 form khat/qhat L2 partials; warp 4 (or warps 4..7) stage z[r, j, :] into tg_z[r & 1].
+        float kraw = 0.0f;
+        float qraw = 0.0f;
+        if (sgi < 4u) {
+            kraw = qw4_bf2f(row[p.hk * QW4_GDN_DK + hk * QW4_GDN_DK + tid]);
+            qraw = qw4_bf2f(row[hk * QW4_GDN_DK + tid]);
+            const float sk = qw4_warp_sum(__fmul_rn(kraw, kraw));
+            const float sq = qw4_warp_sum(__fmul_rn(qraw, qraw));
+            if (lane == 0u) {
+                tg_red[sgi]      = sk;
+                tg_red[4u + sgi] = sq;
+            }
+        } else {
+            const uint16_t* zr_g = z + uint64_t(r) * p.z_row_stride + uint64_t(j) * QW4_GDN_DV;
+            if (z_vec16) {
+                if (sgi == 4u && lane < 16u) {
+                    *reinterpret_cast<uint4*>(&tg_z[r & 1u][lane * 8u]) =
+                        *reinterpret_cast<const uint4*>(zr_g + lane * 8u);
+                }
+            } else if (sgi < 8u) {
+                tg_z[r & 1u][tid - 128u] = zr_g[tid - 128u];
+            }
+        }
+        uint16_t vbits0;
+        uint16_t vbits1;
+        qw4_gdn_load_bf16_pair(row + 2u * p.hk * QW4_GDN_DK + j * QW4_GDN_DV + v0, vbits0, vbits1);
+        __syncthreads(); // Barrier A: tg_red ready
+
+        if (tid < QW4_GDN_DK) {
+            const float ssk = __fadd_rn(__fadd_rn(__fadd_rn(tg_red[0], tg_red[1]), tg_red[2]), tg_red[3]);
+            const float ssq = __fadd_rn(__fadd_rn(__fadd_rn(tg_red[4], tg_red[5]), tg_red[6]), tg_red[7]);
+            tg_k[tid]       = __fmul_rn(kraw, rsqrtf(__fadd_rn(ssk, kQw4L2Eps)));
+            tg_q[tid]       = __fmul_rn(__fmul_rn(qraw, rsqrtf(__fadd_rn(ssq, kQw4L2Eps))), kQw4QScale);
+        }
+        __syncthreads(); // Barrier B: tg_k, tg_q, tg_z[r & 1] ready
+
+        // Step 2: S <- e^g S; kv = S^T khat (exact 8-warp pairwise tree of qw4_gdn_update2<8>).
+        const float bt    = beta[uint64_t(r) * p.hv + j];
+        const float gt    = g[uint64_t(r) * p.hv + j];
+        const float decay = expf(gt);
+        float       acc0  = 0.0f;
+        float       acc1  = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0u; i < kK; ++i) {
+            const float kh = tg_k[kb + i];
+            S0[i]          = __fmul_rn(S0[i], decay);
+            S1[i]          = __fmul_rn(S1[i], decay);
+            acc0           = fmaf(S0[i], kh, acc0);
+            acc1           = fmaf(S1[i], kh, acc1);
+        }
+        tg_part[slice][ws][lane]       = acc0;
+        tg_part[slice][ws][32u + lane] = acc1;
+        __syncthreads(); // Barrier C: tg_part ready
+
+        const float p01_0 = __fadd_rn(tg_part[slice][0][lane], tg_part[slice][1][lane]);
+        const float p23_0 = __fadd_rn(tg_part[slice][2][lane], tg_part[slice][3][lane]);
+        const float p45_0 = __fadd_rn(tg_part[slice][4][lane], tg_part[slice][5][lane]);
+        const float p67_0 = __fadd_rn(tg_part[slice][6][lane], tg_part[slice][7][lane]);
+        const float kv0   = __fadd_rn(__fadd_rn(p01_0, p23_0), __fadd_rn(p45_0, p67_0));
+        const float p01_1 = __fadd_rn(tg_part[slice][0][32u + lane], tg_part[slice][1][32u + lane]);
+        const float p23_1 = __fadd_rn(tg_part[slice][2][32u + lane], tg_part[slice][3][32u + lane]);
+        const float p45_1 = __fadd_rn(tg_part[slice][4][32u + lane], tg_part[slice][5][32u + lane]);
+        const float p67_1 = __fadd_rn(tg_part[slice][6][32u + lane], tg_part[slice][7][32u + lane]);
+        const float kv1   = __fadd_rn(__fadd_rn(p01_1, p23_1), __fadd_rn(p45_1, p67_1));
+
+        // Step 3: S <- S + khat (x) delta, fused with o = S^T qhat accumulation into tg_part_o.
+        const float delta0 = __fmul_rn(__fsub_rn(qw4_bf2f(vbits0), kv0), bt);
+        const float delta1 = __fmul_rn(__fsub_rn(qw4_bf2f(vbits1), kv1), bt);
+        float       o_acc0 = 0.0f;
+        float       o_acc1 = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0u; i < kK; ++i) {
+            const float kh = tg_k[kb + i];
+            const float qh = tg_q[kb + i];
+            S0[i]          = fmaf(kh, delta0, S0[i]);
+            S1[i]          = fmaf(kh, delta1, S1[i]);
+            o_acc0         = fmaf(S0[i], qh, o_acc0);
+            o_acc1         = fmaf(S1[i], qh, o_acc1);
+        }
+        tg_part_o[slice][ws][lane]       = o_acc0;
+        tg_part_o[slice][ws][32u + lane] = o_acc1;
+        __syncthreads(); // Barrier D: tg_part_o ready (tg_k, tg_q, tg_part dead for row r)
+
+        // Step 4: warps 0 & 8 reduce o into tg_out[0..127] (+ optional raw_out & tape).
+        if (ws == 0u) {
+            const float o01_0 = __fadd_rn(tg_part_o[slice][0][lane], tg_part_o[slice][1][lane]);
+            const float o23_0 = __fadd_rn(tg_part_o[slice][2][lane], tg_part_o[slice][3][lane]);
+            const float o45_0 = __fadd_rn(tg_part_o[slice][4][lane], tg_part_o[slice][5][lane]);
+            const float o67_0 = __fadd_rn(tg_part_o[slice][6][lane], tg_part_o[slice][7][lane]);
+            const float o0    = __fadd_rn(__fadd_rn(o01_0, o23_0), __fadd_rn(o45_0, o67_0));
+            const float o01_1 = __fadd_rn(tg_part_o[slice][0][32u + lane], tg_part_o[slice][1][32u + lane]);
+            const float o23_1 = __fadd_rn(tg_part_o[slice][2][32u + lane], tg_part_o[slice][3][32u + lane]);
+            const float o45_1 = __fadd_rn(tg_part_o[slice][4][32u + lane], tg_part_o[slice][5][32u + lane]);
+            const float o67_1 = __fadd_rn(tg_part_o[slice][6][32u + lane], tg_part_o[slice][7][32u + lane]);
+            const float o1    = __fadd_rn(__fadd_rn(o01_1, o23_1), __fadd_rn(o45_1, o67_1));
+
+            const uint16_t ob0 = qw4_f2bf(o0);
+            const uint16_t ob1 = qw4_f2bf(o1);
+            tg_out[v0]         = ob0;
+            tg_out[v0 + 1u]    = ob1;
+            if constexpr (kWriteRawOut) {
+                uint16_t* dst = raw_out + (uint64_t(r) * p.hv + j) * QW4_GDN_DV + v0;
+                qw4_gdn_store_bf16_pair(dst, ob0, ob1);
+            }
+            if (p.write_tape != 0u && r + 1u < R) {
+                uint8_t*  trow = tape + uint64_t(r) * p.tape_row_bytes;
+                uint16_t* tv   = reinterpret_cast<uint16_t*>(trow + qw4_tape_v_off(p.hk)) + j * QW4_GDN_DV + v0;
+                qw4_gdn_store_bf16_pair(tv, vbits0, vbits1);
+                if ((j % grp) == 0u) {
+                    uint16_t k0;
+                    uint16_t k1;
+                    qw4_gdn_load_bf16_pair(row + p.hk * QW4_GDN_DK + hk * QW4_GDN_DK + v0, k0, k1);
+                    uint16_t* tk = reinterpret_cast<uint16_t*>(trow) + hk * QW4_GDN_DK + v0;
+                    qw4_gdn_store_bf16_pair(tk, k0, k1);
+                }
+            }
+        }
+        if (p.write_tape != 0u && r + 1u < R && tid == 0u) {
+            uint8_t* trow = tape + uint64_t(r) * p.tape_row_bytes;
+            reinterpret_cast<float*>(trow + qw4_tape_g_off(p.hk, p.hv))[j] = gt;
+            reinterpret_cast<float*>(trow + qw4_tape_b_off(p.hk, p.hv))[j] = bt;
+        }
+        __syncthreads(); // Barrier E: tg_out[0..127] ready (tg_part_o dead for row r)
+
+        // Step 5: warp 0 runs exact qw4_rmsnorm_gated on tg_out[0..127] using tg_w & tg_z[r & 1].
+        // On R == 1 (or final row), warps 1..15 immediately overlap state_out DRAM stores while warp 0 finishes norm.
+        if (sgi == 0u) {
+            float xv[4];
+            float ss = 0.0f;
+#pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                xv[k] = qw4_bf2f(tg_out[lane + 32u * k]);
+                ss    = fmaf(xv[k], xv[k], ss);
+            }
+            ss                   = qw4_warp_sum(ss);
+            const float     rs   = rsqrtf(__fadd_rn(ss / float(QW4_GDN_DV), p.norm_eps));
+            const uint16_t* zr_s = tg_z[r & 1u];
+#pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t c = lane + 32u * k;
+                const float    n = qw4_rA(__fmul_rn(xv[k], rs));
+                const float    m = qw4_rA(__fmul_rn(qw4_bf2f(tg_w[c]), n));
+                tg_out[c]        = qw4_f2bf(__fmul_rn(m, qw4_sigmoid(qw4_bf2f(zr_s[c]))));
+            }
+            __syncwarp();
+            uint16_t* yr = norm_out + uint64_t(r) * p.y_row_stride + uint64_t(j) * QW4_GDN_DV;
+            if (y_vec16) {
+                if (lane < 16u) {
+                    *reinterpret_cast<uint4*>(yr + lane * 8u) = *reinterpret_cast<const uint4*>(&tg_out[lane * 8u]);
+                }
+            } else {
+#pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t c = lane + 32u * k;
+                    yr[c]            = tg_out[c];
+                }
+            }
+        }
+    }
+    qw4_gdn_store_state2<8u>(state_out, sbase, kb, v0, S0, S1);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1271,3 +1673,268 @@ Status gdn_exact_v20_attrs_for_test(uint32_t* max_local, uint32_t* max_regs, uin
 }
 
 } // namespace stator::qwen4::prefill::detail
+
+// ===============================================================================================================
+// v0.21 GDN fused dispatchers & test hooks (declared in qw4_fp8row_dispatch.hpp)
+// ===============================================================================================================
+namespace stator::qwen4::fp8row {
+
+namespace {
+
+namespace q4d = ::stator::qwen4::detail;
+
+inline bool v21_fail(Status* err, Status st) {
+    if (err != nullptr) {
+        *err = std::move(st);
+    }
+    return false;
+}
+
+inline void v21_reset(Status* err) {
+    if (err != nullptr) {
+        *err = Status::Ok();
+    }
+}
+
+inline bool v21_has(const BufferView& v, uint64_t bytes) noexcept { return v.valid() && v.size >= bytes; }
+
+inline bool v21_aligned(const BufferView& v, uint64_t a) noexcept { return (v.dev_addr % a) == 0u; }
+
+inline uint32_t v21_or_default(uint32_t v, uint32_t d) noexcept { return v != 0u ? v : d; }
+
+inline uint64_t v21_span(uint32_t rows, uint32_t stride, uint32_t width, uint32_t elem) noexcept {
+    return rows == 0u ? 0u : (uint64_t(rows - 1u) * stride + width) * elem;
+}
+
+inline bool v21_overlaps(const BufferView& a, const BufferView& b) noexcept {
+    if (!a.valid() || !b.valid() || a.size == 0u || b.size == 0u) {
+        return false;
+    }
+    return a.dev_addr < b.dev_addr + b.size && b.dev_addr < a.dev_addr + a.size;
+}
+
+} // namespace
+
+bool gdn_rec_norm_v21_enabled() noexcept { return !q4d::qw4_gdn_rec_norm_v21_disabled(); }
+
+bool gdn_norm_quant_v21_enabled() noexcept { return !q4d::qw4_gdn_norm_quant_v21_disabled(); }
+
+bool gdn_recurrent_norm_v21(CudaStream& s, const GdnRecurrentNormArgs& a, Status* err) {
+    v21_reset(err);
+    // Rollback (live) or 4-warp GDN fast rollback (keeps replay 0-bit identical when STATOR_NO_V11_GDN_FAST=1).
+    if (!gdn_rec_norm_v21_enabled() || q4d::qw4_gdn_fast_disabled()) {
+        return false;
+    }
+    if (a.hv == 0u || a.hk == 0u || a.hv < a.hk || (a.hv % a.hk) != 0u || a.hv > 65535u) {
+        return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: invalid hv / hk"));
+    }
+    if (a.rows == 0u) {
+        return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: rows must be > 0"));
+    }
+    const uint32_t qkv_w  = 2u * a.hk * QW4_GDN_DK + a.hv * QW4_GDN_DV;
+    const uint32_t out_w  = a.hv * QW4_GDN_DV;
+    const uint32_t qs     = v21_or_default(a.qkv_stride, qkv_w);
+    const uint32_t zs     = v21_or_default(a.z_row_stride, out_w);
+    const uint32_t ys     = v21_or_default(a.y_row_stride, out_w);
+    const uint32_t trb    = v21_or_default(a.tape_row_bytes, gdn_tape_row_bytes(a.hk, a.hv));
+    const uint64_t sbytes = uint64_t(a.hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
+    if (qs < qkv_w || zs < out_w || ys < out_w) {
+        return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: stride smaller than width"));
+    }
+    if (!v21_has(a.qkv, v21_span(a.rows, qs, qkv_w, 2u)) || !v21_aligned(a.qkv, 2u)) {
+        return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: qkv view invalid"));
+    }
+    if (!v21_has(a.beta, uint64_t(a.rows) * a.hv * 4u) || !v21_aligned(a.beta, 4u) ||
+        !v21_has(a.g, uint64_t(a.rows) * a.hv * 4u) || !v21_aligned(a.g, 4u)) {
+        return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: beta/g view invalid"));
+    }
+    if (!v21_has(a.state_in, sbytes) || !v21_aligned(a.state_in, 4u) || !v21_has(a.state_out, sbytes) ||
+        !v21_aligned(a.state_out, 4u)) {
+        return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: state view invalid"));
+    }
+    if (a.state_in.dev_addr != a.state_out.dev_addr && v21_overlaps(a.state_in, a.state_out)) {
+        return v21_fail(
+            err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: state_out partially overlaps state_in"));
+    }
+    if (!v21_has(a.z, v21_span(a.rows, zs, out_w, 2u)) || !v21_aligned(a.z, 2u) ||
+        !v21_has(a.norm_w, uint64_t(QW4_GDN_DV) * 2u) || !v21_aligned(a.norm_w, 2u) ||
+        !v21_has(a.norm_out, v21_span(a.rows, ys, out_w, 2u)) || !v21_aligned(a.norm_out, 2u)) {
+        return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: z/norm_w/norm_out invalid"));
+    }
+    if (v21_overlaps(a.norm_out, a.qkv) || v21_overlaps(a.norm_out, a.z) || v21_overlaps(a.norm_out, a.norm_w) ||
+        v21_overlaps(a.norm_out, a.state_in) || v21_overlaps(a.norm_out, a.state_out)) {
+        return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: norm_out aliases input/state"));
+    }
+    if (v21_overlaps(a.state_out, a.qkv) || v21_overlaps(a.state_out, a.z) || v21_overlaps(a.state_out, a.norm_w)) {
+        return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: state_out aliases input"));
+    }
+    if (a.write_raw_out) {
+        if (!v21_has(a.raw_out, uint64_t(a.rows) * out_w * 2u) || !v21_aligned(a.raw_out, 2u)) {
+            return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: raw_out view invalid"));
+        }
+        if (v21_overlaps(a.raw_out, a.norm_out) || v21_overlaps(a.raw_out, a.qkv) || v21_overlaps(a.raw_out, a.z) ||
+            v21_overlaps(a.raw_out, a.state_in) || v21_overlaps(a.raw_out, a.state_out)) {
+            return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: raw_out aliases buffer"));
+        }
+    }
+    const bool tape_on = a.write_tape && a.rows > 1u;
+    if (a.write_tape) {
+        if (a.rows > QW4_MAX_ROWS) {
+            return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: tape requires rows <= 8"));
+        }
+        if (trb < gdn_tape_mixed_off(a.hk, a.hv) || (trb % 4u) != 0u || !v21_aligned(a.tape, 4u)) {
+            return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: tape alignment/row invalid"));
+        }
+        if (tape_on && !v21_has(a.tape, uint64_t(a.rows - 1u) * trb)) {
+            return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: tape view too small"));
+        }
+        if (tape_on && (v21_overlaps(a.tape, a.norm_out) || v21_overlaps(a.tape, a.state_in) ||
+                        v21_overlaps(a.tape, a.state_out) ||
+                        (a.write_raw_out && v21_overlaps(a.tape, a.raw_out)))) {
+            return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: tape aliases output/state"));
+        }
+    }
+    const q4d::Qw4GdnRecNormV21Params p{a.rows, a.hv, a.hk, qs, zs, ys, tape_on ? 1u : 0u, trb, a.norm_eps, 0u};
+    cudaStream_t                      st = static_cast<cudaStream_t>(s.raw_stream());
+    if (a.write_raw_out) {
+        q4d::qw4_gdn_recurrent_norm_v21<true><<<dim3(1, a.hv), dim3(512), 0, st>>>(
+            a.qkv.dev_ptr<const uint16_t>(), a.beta.dev_ptr<const float>(), a.g.dev_ptr<const float>(),
+            a.state_in.dev_ptr<const float>(), a.state_out.dev_ptr<float>(), a.z.dev_ptr<const uint16_t>(),
+            a.norm_w.dev_ptr<const uint16_t>(), a.norm_out.dev_ptr<uint16_t>(), a.raw_out.dev_ptr<uint16_t>(),
+            tape_on ? a.tape.dev_ptr<uint8_t>() : nullptr, p);
+    } else {
+        q4d::qw4_gdn_recurrent_norm_v21<false><<<dim3(1, a.hv), dim3(512), 0, st>>>(
+            a.qkv.dev_ptr<const uint16_t>(), a.beta.dev_ptr<const float>(), a.g.dev_ptr<const float>(),
+            a.state_in.dev_ptr<const float>(), a.state_out.dev_ptr<float>(), a.z.dev_ptr<const uint16_t>(),
+            a.norm_w.dev_ptr<const uint16_t>(), a.norm_out.dev_ptr<uint16_t>(), nullptr,
+            tape_on ? a.tape.dev_ptr<uint8_t>() : nullptr, p);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        return v21_fail(err,
+                        Status::Err(ErrorCode::CudaError,
+                                    std::string("qw4_gdn_recurrent_norm_v21: ") + cudaGetErrorString(e)));
+    }
+    q4d::g_v21_gdn_rec_norm_launches.fetch_add(1u, std::memory_order_relaxed);
+    return true;
+}
+
+bool gdn_rmsnorm_gated_fp8_v21(CudaStream& s, const GdnNormQuantArgs& a, Status* err) {
+    v21_reset(err);
+    if (a.rows == 0u || a.heads == 0u || a.dim == 0u) {
+        return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_rmsnorm_gated_fp8_v21: empty shape"));
+    }
+    if (!gdn_norm_quant_v21_enabled() || a.rows < kMmaMinRows || a.dim != QW4_GDN_DV || a.heads > 64u) {
+        return false;
+    }
+    const uint32_t width = a.heads * a.dim;
+    const uint32_t xs    = v21_or_default(a.x_row_stride, width);
+    const uint32_t zs    = v21_or_default(a.z_row_stride, width);
+    const uint32_t ys    = v21_or_default(a.y_row_stride, width);
+    if (xs < width || zs < width || (!a.y_discard && ys < width)) {
+        return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_rmsnorm_gated_fp8_v21: stride smaller than width"));
+    }
+    if (!v21_aligned(a.x, 16u) || !v21_aligned(a.z, 16u) || !v21_aligned(a.w, 16u) || (xs & 7u) != 0u ||
+        (zs & 7u) != 0u || (!a.y_discard && (!v21_aligned(a.y, 16u) || (ys & 7u) != 0u))) {
+        return false; // unaligned -> caller falls back cleanly
+    }
+    if (!v21_has(a.x, v21_span(a.rows, xs, width, 2u)) || !v21_has(a.z, v21_span(a.rows, zs, width, 2u)) ||
+        !v21_has(a.w, uint64_t(a.dim) * 2u)) {
+        return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_rmsnorm_gated_fp8_v21: x/z/w view too small"));
+    }
+    if (!a.y_discard && !v21_has(a.y, v21_span(a.rows, ys, width, 2u))) {
+        return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_rmsnorm_gated_fp8_v21: y view too small"));
+    }
+    if (!v21_has(a.x_fp8, uint64_t(a.rows) * width) || !v21_has(a.x_scale, uint64_t(a.rows) * 4u) ||
+        !v21_aligned(a.x_scale, 4u)) {
+        return v21_fail(err,
+                        Status::Err(ErrorCode::InvalidArgument, "gdn_rmsnorm_gated_fp8_v21: x_fp8/x_scale invalid"));
+    }
+    if (v21_overlaps(a.x_fp8, a.x) || v21_overlaps(a.x_fp8, a.z) || v21_overlaps(a.x_fp8, a.w) ||
+        v21_overlaps(a.x_scale, a.x) || v21_overlaps(a.x_scale, a.z) || v21_overlaps(a.x_scale, a.w) ||
+        v21_overlaps(a.x_fp8, a.x_scale)) {
+        return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_rmsnorm_gated_fp8_v21: output aliases input"));
+    }
+    if (!a.y_discard && (v21_overlaps(a.y, a.x) || v21_overlaps(a.y, a.z) || v21_overlaps(a.y, a.w) ||
+                         v21_overlaps(a.y, a.x_fp8) || v21_overlaps(a.y, a.x_scale))) {
+        return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_rmsnorm_gated_fp8_v21: y aliases buffer"));
+    }
+
+    const Qw4GatedNormParams p{a.rows, a.heads, a.dim, xs, zs, ys, a.eps, 0u};
+    cudaStream_t             st = static_cast<cudaStream_t>(s.raw_stream());
+    const uint16_t*          xp = a.x.dev_ptr<const uint16_t>();
+    const uint16_t*          zp = a.z.dev_ptr<const uint16_t>();
+    const uint16_t*          wp = a.w.dev_ptr<const uint16_t>();
+    uint16_t*                yp = a.y_discard ? nullptr : a.y.dev_ptr<uint16_t>();
+    uint8_t*                 qp = a.x_fp8.dev_ptr<uint8_t>();
+    float*                   sp = a.x_scale.dev_ptr<float>();
+    if (a.heads <= 32u) {
+        if (a.y_discard) {
+            q4d::qw4_gdn_rmsnorm_gated_fp8_v21<4u, true><<<dim3(a.rows), dim3(256), 0, st>>>(xp, zp, wp, nullptr, qp,
+                                                                                              sp, p);
+        } else {
+            q4d::qw4_gdn_rmsnorm_gated_fp8_v21<4u, false><<<dim3(a.rows), dim3(256), 0, st>>>(xp, zp, wp, yp, qp, sp,
+                                                                                               p);
+        }
+    } else {
+        if (a.y_discard) {
+            q4d::qw4_gdn_rmsnorm_gated_fp8_v21<8u, true><<<dim3(a.rows), dim3(256), 0, st>>>(xp, zp, wp, nullptr, qp,
+                                                                                              sp, p);
+        } else {
+            q4d::qw4_gdn_rmsnorm_gated_fp8_v21<8u, false><<<dim3(a.rows), dim3(256), 0, st>>>(xp, zp, wp, yp, qp, sp,
+                                                                                               p);
+        }
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        return v21_fail(err,
+                        Status::Err(ErrorCode::CudaError,
+                                    std::string("qw4_gdn_rmsnorm_gated_fp8_v21: ") + cudaGetErrorString(e)));
+    }
+    q4d::g_v21_gdn_norm_quant_launches.fetch_add(1u, std::memory_order_relaxed);
+    return true;
+}
+
+Status gdn_v21_func_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t cap, uint32_t* n) {
+    uint32_t idx   = 0u;
+    auto     probe = [&](auto* fn, const char* name) -> Status {
+        cudaFuncAttributes fa{};
+        const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
+        if (e != cudaSuccess) {
+            (void)cudaGetLastError();
+            return Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        }
+        if (idx < cap) {
+            if (local_bytes != nullptr) {
+                local_bytes[idx] =
+                    fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+            }
+            if (num_regs != nullptr) {
+                num_regs[idx] = fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u;
+            }
+        }
+        ++idx;
+        return Status::Ok();
+    };
+    Status st = probe(q4d::qw4_gdn_recurrent_norm_v21<false>, "qw4_gdn_recurrent_norm_v21<false>");
+    if (st.ok()) st = probe(q4d::qw4_gdn_recurrent_norm_v21<true>, "qw4_gdn_recurrent_norm_v21<true>");
+    if (st.ok()) st = probe(q4d::qw4_gdn_rmsnorm_gated_fp8_v21<4u, false>, "qw4_gdn_rmsnorm_gated_fp8_v21<4,false>");
+    if (st.ok()) st = probe(q4d::qw4_gdn_rmsnorm_gated_fp8_v21<4u, true>, "qw4_gdn_rmsnorm_gated_fp8_v21<4,true>");
+    if (st.ok()) st = probe(q4d::qw4_gdn_rmsnorm_gated_fp8_v21<8u, false>, "qw4_gdn_rmsnorm_gated_fp8_v21<8,false>");
+    if (st.ok()) st = probe(q4d::qw4_gdn_rmsnorm_gated_fp8_v21<8u, true>, "qw4_gdn_rmsnorm_gated_fp8_v21<8,true>");
+    if (n != nullptr) {
+        *n = idx;
+    }
+    return st;
+}
+
+void gdn_v21_launch_counts_for_test(uint64_t* rec_norm, uint64_t* norm_quant) {
+    if (rec_norm != nullptr) {
+        *rec_norm = q4d::g_v21_gdn_rec_norm_launches.load(std::memory_order_relaxed);
+    }
+    if (norm_quant != nullptr) {
+        *norm_quant = q4d::g_v21_gdn_norm_quant_launches.load(std::memory_order_relaxed);
+    }
+}
+
+} // namespace stator::qwen4::fp8row
