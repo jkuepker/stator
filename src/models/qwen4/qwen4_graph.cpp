@@ -177,6 +177,8 @@ using Kern = Qwen4Kernels;
 // runs that took the K/V/QSA-only body vs the full encode_layer fallback (STATOR_NO_V22_MTP_PREFILL_KV_ONLY=1).
 std::atomic<uint64_t> g_v22_mtp_prefill_kv_only_calls{0};
 std::atomic<uint64_t> g_v22_mtp_prefill_full_calls{0};
+std::atomic<uint64_t> g_v22_prompt_lookup_steps{0};
+std::atomic<uint64_t> g_v22_prompt_lookup_catchup_rows{0};
 
 // Test-only engine -> Impl registry (Qwen4Engine::impl_ is private; the *_for_test hooks below look engines up here).
 // Registered in Qwen4Engine::Qwen4Engine, removed in ~Qwen4Engine.
@@ -232,6 +234,12 @@ struct Qwen4Engine::Impl {
     std::unique_ptr<Qwen4StateCodec>  codec;   // must outlive mgr (declared first => destroyed last)
     std::unique_ptr<KVCacheManager>   mgr;
     std::vector<std::unique_ptr<Qwen4SlotState>> states;
+    struct SlotLookup {
+        PromptLookupDrafter  drafter;
+        MtpLookupSyncTracker sync;
+        CudaBuffer           xprev_ring; // [kDefaultMtpCatchupCap, W] BF16 device ring for lazy MTP catch-up
+    };
+    std::vector<SlotLookup> slot_lookup; // one per slot when mtp_on (pre-allocated in create())
     std::vector<uint32_t> free_states;   // indices into `states` not bound to a live slot (exec_mu)
     uint32_t R    = 0;      // pass rows (multiple of 64)
     uint32_t pt   = 0;      // page tokens
@@ -1908,7 +1916,7 @@ struct Qwen4Engine::Impl {
     // `xprev_saved`: the caller already enqueued the st->spec_xprev copy of verify row n_commit - 1 (v0.7 (C): it must be
     // taken BEFORE the deferred j = K MTP row, which reuses sc.X).
     Status commit_verify(SequenceKVState* kv, Qwen4SlotState* st, uint32_t R_rows, uint32_t n_commit, uint32_t P_c,
-                         const int32_t* committed_ids, bool xprev_saved = false) {
+                         const int32_t* committed_ids, bool xprev_saved = false, bool skip_mtp_qsa_tail = false) {
         const bool partial = n_commit < R_rows;
         const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim();
         const uint64_t cs = uint64_t(3) * C * 2, ss = uint64_t(Hv) * 128u * 128u * 4u;
@@ -1951,7 +1959,7 @@ struct Qwen4Engine::Impl {
                 tc.accepted = n_commit; tc.k_stride = qk_w;
                 Q4_TRY(d_ctrl ? qw4_qsa_tail_commit_ctrl(*stream, d_ctrl, tc) : k.qsa_tail_commit(*stream, tc));
             }
-            {
+            if (!skip_mtp_qsa_tail) {
                 QsaTailCommitArgs tc{};
                 tc.k_rows = sc.mtp_krows.view(); tc.tail = st->qsa_tail.slice(uint64_t(mc.num_full()) * tail_bytes, tail_bytes);
                 tc.pos0 = P_c; tc.accepted = n_commit; tc.k_stride = kQsaDim;
@@ -1979,7 +1987,7 @@ struct Qwen4Engine::Impl {
             key.rows = static_cast<uint16_t>(n_commit);
             key.batch_bucket = static_cast<uint16_t>(R_rows);
             key.spec_mode = static_cast<uint8_t>(slot_idx & 0xFFu);
-            key.flags = static_cast<uint8_t>(cur_flags | (xprev_saved ? 8u : 0u));
+            key.flags = static_cast<uint8_t>(cur_flags | (xprev_saved ? 8u : 0u) | (skip_mtp_qsa_tail ? 16u : 0u));
             const Qw4StepCtrl* d_ctrl = graph_runner.device_ctrl();
             Q4_TRY(graph_runner.run_step(*stream, key, ctrl, [&]() { return record_commit(d_ctrl); }));
         } else {
@@ -2182,20 +2190,166 @@ struct Qwen4Engine::Impl {
         return mtp_opt.select_k_k3(cap, a.k3);
     }
 
+    // v0.22: replay any trunk positions skipped during prompt-lookup steps through mtp.layers.0 so its KV cache
+    // and QSA tail catch up before a GPU MTP draft chain runs (uses encode_mtp_fuse + encode_mtp_layer_kv_only).
+    Status flush_mtp_catchup(Active& a, SlotLookup& sl) {
+        const uint32_t row_bytes = W * 2u;
+        const uint32_t cap = sl.sync.capacity();
+        const uint32_t max_chunk = std::min<uint32_t>(R, cap);
+        while (sl.sync.needs_catchup()) {
+            MtpCatchupSpan span{};
+            const uint32_t m = sl.sync.consume_mtp_catchup(max_chunk, &span);
+            if (m == 0u) break;
+            Q4_TRY(sync_async_commit());
+            Q4_TRY(mgr->ensure_capacity(*a.kv, std::min(span.end_pos, cfg.max_model_len)));
+            for (uint32_t f = 0; f < kvv.size(); ++f) kvv[f] = get_full_layer_kv_views(*mgr, *a.kv, f);
+            const uint32_t slot0 = span.xprev_slots[0];
+            const uint32_t n1 = std::min<uint32_t>(m, cap - slot0);
+            Q4_TRY(stream->copy_d2d_async(sc.normed.view(), sl.xprev_ring.view(uint64_t(slot0) * row_bytes),
+                                          uint64_t(n1) * row_bytes));
+            if (n1 < m) {
+                const uint32_t n2 = m - n1;
+                Q4_TRY(stream->copy_d2d_async(sc.normed.view(uint64_t(n1) * row_bytes), sl.xprev_ring.view(),
+                                              uint64_t(n2) * row_bytes));
+            }
+            auto* ids = static_cast<int32_t*>(sc.mtp_ids.host_ptr);
+            auto* pos = static_cast<int32_t*>(sc.mtp_pos.host_ptr);
+            for (uint32_t r = 0; r < m; ++r) {
+                ids[r] = span.tokens[r];
+                for (uint32_t ax = 0; ax < 3u; ++ax) {
+                    pos[size_t(ax) * R + r] = static_cast<int32_t>(span.start_pos + r);
+                }
+            }
+            Q4_TRY(encode_mtp_fuse(m, sc.normed.view(), sc.mtp_ids.view()));
+            PassReq mp{};
+            mp.kv = a.kv; mp.st = a.st; mp.pos0 = span.start_pos; mp.rows = m; mp.mode = Mode::Prompt; mp.head = Head::None;
+            mp.pos = sc.mtp_pos.view(); mp.pos_stride = R; mp.collect = false;
+            if (mtp_prefill_kv_only_enabled() && w->mtp.layer.full) {
+                Q4_TRY(encode_mtp_layer_kv_only(mp, w->mtp.layer));
+            } else {
+                Q4_TRY(encode_layer(mp, w->mtp.layer));
+            }
+            g_v22_prompt_lookup_catchup_rows.fetch_add(m, std::memory_order_relaxed);
+            Q4_TRY(commit_wait());
+        }
+        return Status::Ok();
+    }
+
     // Returns the tokens emitted by one speculative step (accepted drafts + bonus) through *emitted.
     Status spec_step(Active& a, std::vector<int32_t>* emitted) {
         const SamplingParams& sp = a.req.sampling;
-        const bool greedy = sp.temperature <= 0.0f;
+        const bool greedy = sp.temperature <= 0.0f && sp.logit_bias.empty();
         const uint32_t P_c = a.kv->seq_len;
         const int32_t anchor = a.toks.back();
         const uint32_t room = cfg.max_model_len > P_c + 1u ? cfg.max_model_len - P_c - 1u : 0u;
         // A step emits at most K + 1 tokens: never draft past the remaining token budget (max_tokens == 0 => unlimited).
         const uint32_t budget = remaining_tokens(a);
         const uint32_t cap = std::min({room, kMaxSpecDraft, budget > 0u ? budget - 1u : 0u});
+        if (cap == 0u) return Status::Err(ErrorCode::ContextOverflow, "qwen4: no room for a speculative step");
+        Qwen4SlotState* st = a.st;
+        const bool has_sl = (a.state_idx < slot_lookup.size());
+        auto* dtok = static_cast<int32_t*>(sc.draft_tok.host_ptr);
+
+        // ---- 0. v0.22 prompt-lookup speculative branch (zero GPU draft cost when suffix matches) -------------------
+        const bool k_test_hook = parse_mtp_k_cycle(std::getenv("STATOR_TEST_V18_MTP_K_CYCLE")).len != 0u ||
+                                 parse_mtp_k_cycle(std::getenv("STATOR_TEST_V21_CONF_TRUNC_K")).len != 0u;
+        int32_t  lu_toks[kMaxSpecDraft]{};
+        uint32_t K_lu = 0u;
+        if (greedy && has_sl && !k_test_hook && mtp_opt.enabled()) {
+            SlotLookup& sl = slot_lookup[a.state_idx];
+            if (sl.sync.can_use_mtp()) {
+                (void)sl.drafter.propose(cap, lu_toks, &K_lu);
+            }
+            if (K_lu > 0u) {
+                const uint32_t R_lu = K_lu + 1u;
+                if (sl.sync.remaining_capacity() < R_lu) {
+                    Q4_TRY(flush_mtp_catchup(a, sl));
+                }
+                Q4_TRY(sync_async_commit());
+                Q4_TRY(mgr->ensure_capacity(*a.kv, P_c + R_lu));
+                for (uint32_t f = 0; f < kvv.size(); ++f) kvv[f] = get_full_layer_kv_views(*mgr, *a.kv, f);
+                dtok[0] = anchor;
+                for (uint32_t j = 0; j < K_lu; ++j) dtok[j + 1u] = lu_toks[j];
+
+                Q4_TRY(mgr->open_verify(*a.kv, R_lu));
+                PassReq p{};
+                p.kv = a.kv; p.st = st; p.ids = dtok; p.ids_view = sc.draft_tok.view();
+                p.pos0 = P_c; p.rows = R_lu; p.mode = Mode::Verify; p.head = Head::Logits;
+                VerifyOut vo{};
+                p.need_logits  = false;
+                p.fuse_verdict = mtp_opt.use_device_verdict();
+                p.verify_out   = &vo;
+                Q4_TRY(run_pass(p, nullptr, 0, nullptr));
+
+                auto* mb = static_cast<int32_t*>(sc.mb_tok.host_ptr);
+                uint32_t accepted = 0u;
+                emitted->clear();
+                if (mtp_opt.use_device_verdict()) {
+                    if (!vo.verdict) {
+                        if (!vo.targets) {
+                            const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), R_lu, sp, 0, 0);
+                            Q4_TRY(st_dispatch_sample_greedy(*stream, q));
+                        }
+                        Q4_TRY(dispatch_mtp_verdict_greedy(*stream, sc.mb_tok.view(), sc.draft_tok.view(), sc.mtp_verdict.view(), K_lu));
+                        Q4_TRY(commit_wait());
+                    }
+                    MtpVerdict mv{};
+                    Q4_TRY(Qwen4MtpOptimizer::decode_verdict(static_cast<const int32_t*>(sc.mtp_verdict.host_ptr), K_lu, &mv));
+                    accepted = mv.accepted_drafts;
+                    emitted->assign(mv.tokens, mv.tokens + mv.emitted_count);
+                } else {
+                    if (!vo.targets) {
+                        const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), R_lu, sp, 0, 0);
+                        Q4_TRY(st_dispatch_sample_greedy(*stream, q));
+                        Q4_TRY(commit_wait());
+                    }
+                    while (accepted < K_lu && dtok[accepted + 1u] == mb[accepted]) ++accepted;
+                    for (uint32_t i = 0; i < accepted; ++i) emitted->push_back(dtok[i + 1u]);
+                    emitted->push_back(mb[accepted]);
+                }
+
+                const uint32_t n_commit = accepted + 1u;
+                const uint32_t row_bytes = W * 2u;
+                if (st->spec_xprev.valid() && sl.sync.can_use_mtp()) {
+                    const uint32_t xp_cap = sl.sync.capacity();
+                    const uint32_t slot0 = sl.sync.xprev_slot(P_c);
+                    Q4_TRY(stream->copy_d2d_async(sl.xprev_ring.view(uint64_t(slot0) * row_bytes), st->spec_xprev, row_bytes));
+                    if (n_commit > 1u) {
+                        const uint32_t tail_n = n_commit - 1u;
+                        const uint32_t slot1 = sl.sync.xprev_slot(P_c + 1u);
+                        const uint32_t c1 = std::min<uint32_t>(tail_n, xp_cap - slot1);
+                        Q4_TRY(stream->copy_d2d_async(sl.xprev_ring.view(uint64_t(slot1) * row_bytes), sc.X.view(),
+                                                      uint64_t(c1) * row_bytes));
+                        if (c1 < tail_n) {
+                            Q4_TRY(stream->copy_d2d_async(sl.xprev_ring.view(), sc.X.view(uint64_t(c1) * row_bytes),
+                                                          uint64_t(tail_n - c1) * row_bytes));
+                        }
+                    }
+                    (void)sl.sync.record_committed_tokens(P_c, dtok, n_commit);
+                }
+                Q4_TRY(commit_verify(a.kv, st, R_lu, n_commit, P_c, dtok, /*xprev_saved=*/false,
+                                     /*skip_mtp_qsa_tail=*/true));
+                sl.drafter.append_tokens(emitted->data(), static_cast<uint32_t>(emitted->size()));
+                {
+                    std::lock_guard<std::mutex> lk(state_mu);
+                    metrics.spec_draft_tokens_total += K_lu;
+                    metrics.spec_accepted_total += accepted;
+                    metrics.spec_drafts_total += 1;
+                }
+                a.m.spec_proposed += K_lu;
+                a.m.spec_accepted += accepted;
+                a.m.spec_steps += 1;
+                g_v22_prompt_lookup_steps.fetch_add(1u, std::memory_order_relaxed);
+                return Status::Ok();
+            }
+        }
+        if (has_sl && slot_lookup[a.state_idx].sync.needs_catchup()) {
+            Q4_TRY(flush_mtp_catchup(a, slot_lookup[a.state_idx]));
+        }
+
         const uint32_t K_draft = select_spec_k(a, cap);
         if (K_draft == 0) return Status::Err(ErrorCode::ContextOverflow, "qwen4: no room for a speculative step");
         const uint32_t R_draft = K_draft + 1u;
-        Qwen4SlotState* st = a.st;
         const uint32_t needed_pages = (P_c + R_draft + pt - 1u) / pt;
         if (async_commit_inflight &&
             (a.kv->full_page_ids.size() < needed_pages || P_c <= a.m.cached_tokens)) {
@@ -2207,7 +2361,6 @@ struct Qwen4Engine::Impl {
         for (uint32_t f = 0; f < kvv.size(); ++f) kvv[f] = get_full_layer_kv_views(*mgr, *a.kv, f);
 
         // ---- 1. MTP draft chain -------------------------------------------------------------------------------
-        auto* dtok = static_cast<int32_t*>(sc.draft_tok.host_ptr);
         const uint64_t tail_bytes = uint64_t(kQsaRatio) * kQsaDim * 2;
         // ONE draft plan for every logit row of this step (chain graph, per-step graphs, host margin validity).
         const DraftPlan dp_rows = draft_plan(a, greedy, /*want_logits=*/true);
@@ -2360,6 +2513,11 @@ struct Qwen4Engine::Impl {
 
         // ---- 4. commit: rows [anchor, d_1..d_accepted] are now part of the sequence ---------------------------------
         Q4_TRY(commit_verify(a.kv, st, R_verify, accepted + 1u, P_c, dtok, xprev_saved));
+        if (has_sl) {
+            SlotLookup& sl = slot_lookup[a.state_idx];
+            if (sl.sync.can_use_mtp()) (void)sl.sync.record_mtp_synced_step(P_c, accepted + 1u);
+            sl.drafter.append_tokens(emitted->data(), static_cast<uint32_t>(emitted->size()));
+        }
         {
             std::lock_guard<std::mutex> lk(state_mu);
             metrics.spec_draft_tokens_total += K_draft;
@@ -2546,6 +2704,13 @@ struct Qwen4Engine::Impl {
         a.k3.configure(mtp_opt.k3_ceiling());
         a.confk.configure(mtp_opt.conf_ceiling()); // v0.19: likewise fresh per request
         a.mtp_steps = 0;
+        if (mtp_on && a.state_idx < slot_lookup.size()) {
+            SlotLookup& sl = slot_lookup[a.state_idx];
+            sl.drafter.reset(cfg.max_model_len);
+            sl.drafter.seed_prompt(a.req.prompt_tokens.data(), a.prompt_len);
+            sl.drafter.append_tokens(&tok, 1u);
+            sl.sync.reset(a.prompt_len);
+        }
         a.m.prompt_ms = ms_since(a.t0);
         a.t_dec = Clock::now();
         a.toks = a.req.prompt_tokens;
@@ -3198,6 +3363,14 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
         I.states.push_back(std::move(s));
     }
     for (uint32_t i = nslots; i-- > 0;) I.free_states.push_back(i); // slot 0 is handed out first
+    if (I.mtp_on) {
+        I.slot_lookup.resize(nslots);
+        for (uint32_t i = 0; i < nslots; ++i) {
+            I.slot_lookup[i].drafter.init();
+            I.slot_lookup[i].sync.init(kDefaultMtpCatchupCap);
+            Q4_TRY(I.alloc_dev(uint64_t(kDefaultMtpCatchupCap) * I.W * 2u, &I.slot_lookup[i].xprev_ring));
+        }
+    }
     Q4_TRY(I.init_scratch());
     Q4_TRY(I.graph_runner.init(*I.dev));
     Q4_TRY(I.batch_runner.init(*I.dev));
@@ -3471,6 +3644,21 @@ EngineMemoryReport Qwen4Engine::memory_report() const noexcept {
 void qw4_v22_mtp_prefill_counts_for_test(uint64_t* kv_only_calls, uint64_t* full_calls) noexcept {
     if (kv_only_calls != nullptr) *kv_only_calls = g_v22_mtp_prefill_kv_only_calls.load(std::memory_order_relaxed);
     if (full_calls != nullptr) *full_calls = g_v22_mtp_prefill_full_calls.load(std::memory_order_relaxed);
+}
+
+void qw4_v22_prompt_lookup_counts_for_test(uint64_t* lookup_steps, uint64_t* catchup_rows, bool reset) noexcept {
+    if (reset) {
+        if (lookup_steps != nullptr) *lookup_steps = g_v22_prompt_lookup_steps.exchange(0u, std::memory_order_relaxed);
+        else g_v22_prompt_lookup_steps.store(0u, std::memory_order_relaxed);
+        if (catchup_rows != nullptr) {
+            *catchup_rows = g_v22_prompt_lookup_catchup_rows.exchange(0u, std::memory_order_relaxed);
+        } else {
+            g_v22_prompt_lookup_catchup_rows.store(0u, std::memory_order_relaxed);
+        }
+        return;
+    }
+    if (lookup_steps != nullptr) *lookup_steps = g_v22_prompt_lookup_steps.load(std::memory_order_relaxed);
+    if (catchup_rows != nullptr) *catchup_rows = g_v22_prompt_lookup_catchup_rows.load(std::memory_order_relaxed);
 }
 
 // Byte images of every piece of MTP state a cold prompt prefill leaves behind (the test declares an identical struct).

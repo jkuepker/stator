@@ -5201,6 +5201,84 @@ void prop_v22_prompt_lookup() {
     }
 }
 
+namespace stator::qwen4 {
+void qw4_v22_prompt_lookup_counts_for_test(uint64_t* lookup_steps, uint64_t* catchup_rows, bool reset = false) noexcept;
+} // namespace stator::qwen4
+
+namespace {
+
+// 22b. (GPU, Qwen4 bundle) E2E PromptLookup + MtpLookupSyncTracker engine integration:
+//   * Verifies T = 0 tokens with SpecMode::Mtp (prompt lookup ON) == STATOR_NO_V22_PROMPT_LOOKUP=1 == SpecMode::Off
+//     on both standard prompts and repetitive/copy prompts (forcing lookup steps and Lookup <-> MTP catch-up).
+void prop_v22_prompt_lookup_engine() {
+    section("22b. v0.22 PROMPT_LOOKUP engine: T = 0 tokens default == STATOR_NO_V22_PROMPT_LOOKUP=1 == --spec off");
+    std::string bundle;
+    if (!find_qwen4_bundle(&bundle)) {
+        std::printf("  SKIP: no Qwen4 bundle ($STATOR_QWEN4_FIXTURE_DIR/tiny.stator or $STATOR_QWEN4_BUNDLE)\n");
+        return;
+    }
+    constexpr uint32_t kToks = 48u;
+    std::vector<std::vector<int32_t>> prompts;
+    std::vector<std::vector<int32_t>> ref_off;
+    {
+        std::unique_ptr<Qwen4Engine> off;
+        const Status                 st = open_engine(bundle, stator::SpecMode::Off, &off);
+        if (!st.ok() || !off) {
+            chk(false, "spec-off engine create/start: %s", st.message.c_str());
+            return;
+        }
+        const uint32_t vocab = off->config().vocab;
+        const int32_t  eos   = off->config().eos_id;
+        prompts.push_back(v18_prompt(36u, vocab, eos, false));
+        prompts.push_back(v18_prompt(75u, vocab, eos, true));
+        // Build a copy/edit prompt ending with a repeated 5-gram span that appeared earlier in the prompt.
+        std::vector<int32_t> copy_p = v18_prompt(64u, vocab, eos, false);
+        for (uint32_t i = 0; i < 5u; ++i) {
+            copy_p.push_back(copy_p[12u + i]);
+        }
+        prompts.push_back(std::move(copy_p));
+        for (const auto& p : prompts) ref_off.push_back(run_wave(*off, {p}, {kToks}, false).toks[0]);
+        off->stop();
+    }
+
+    EnvGuard                     lu0("STATOR_NO_V22_PROMPT_LOOKUP", nullptr);
+    EnvGuard                     mg0("STATOR_V22_LOOKUP_MIN_GRAM", nullptr);
+    std::unique_ptr<Qwen4Engine> mtp;
+    {
+        const Status st = open_engine(bundle, stator::SpecMode::Mtp, &mtp, /*max_draft_k=*/7u);
+        if (!st.ok() || !mtp) {
+            std::printf("  SKIP: spec-mtp engine unavailable on this bundle (%s)\n", st.message.c_str());
+            return;
+        }
+    }
+    qw4_v22_prompt_lookup_counts_for_test(nullptr, nullptr, /*reset=*/true);
+    bool eq_on = true;
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        const Wave w = run_wave(*mtp, {prompts[i]}, {kToks}, false);
+        if (!all_match(w, {ref_off[i]}, {kToks})) eq_on = false;
+    }
+    uint64_t lu_steps = 0u, catch_rows = 0u;
+    qw4_v22_prompt_lookup_counts_for_test(&lu_steps, &catch_rows, /*reset=*/true);
+    chk(eq_on && lu_steps > 0u,
+        "PromptLookup ON: T=0 tokens == --spec off across %zu prompts (non-vacuous lookup_steps=%" PRIu64
+        ", catchup_rows=%" PRIu64 ")", prompts.size(), lu_steps, catch_rows);
+
+    {
+        EnvGuard lu1("STATOR_NO_V22_PROMPT_LOOKUP", "1");
+        bool eq_rb = true;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            const Wave w = run_wave(*mtp, {prompts[i]}, {kToks}, false);
+            if (!all_match(w, {ref_off[i]}, {kToks})) eq_rb = false;
+        }
+        uint64_t rb_steps = 0u, rb_catch = 0u;
+        qw4_v22_prompt_lookup_counts_for_test(&rb_steps, &rb_catch, /*reset=*/true);
+        chk(eq_rb && rb_steps == 0u && rb_catch == 0u,
+            "STATOR_NO_V22_PROMPT_LOOKUP=1 (live): T=0 tokens == --spec off and 0 lookup steps (%" PRIu64 "/%" PRIu64 ")",
+            rb_steps, rb_catch);
+    }
+    mtp->stop();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5303,6 +5381,7 @@ int main(int argc, char** argv) {
     prop_v21_engine();
     prop_v21_head_r1();
     prop_v21_head_r1_engine();
+    prop_v22_prompt_lookup_engine();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");
