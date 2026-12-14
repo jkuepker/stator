@@ -4227,6 +4227,242 @@ void prop_v21_engine() {
 
 } // namespace
 
+// v0.21 HEAD_R1_V2 test-only hooks (defined in src/models/qwen4/kernels/qw4_head_screen.cu).
+namespace stator::qwen4 {
+Status head_screen_v21_r1_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t* static_smem);
+Status head_screen_pass1_c1_for_test(CudaStream& s, const HeadScreenState& st, const BufferView& x, uint32_t* kernel);
+Status head_screen_v21_r1_plan_for_test(CudaStream& s, const HeadScreenState& st, uint32_t* eligible, uint32_t* grid);
+} // namespace stator::qwen4
+
+namespace {
+
+constexpr const char* kV21HeadEnv = "STATOR_NO_V21_HEAD_R1_V2";
+
+// lm_head as w2_build_head, plus exact ties: every 23rd row (v % 23 == 7) repeats row v - 1.
+bool v21_build_head(uint32_t V, uint32_t D, W2Head* h) {
+    std::vector<uint16_t> w(size_t(V) * D);
+    for (uint32_t v = 0; v < V; ++v) {
+        uint16_t* row = w.data() + size_t(v) * D;
+        if (v % 23u == 7u) {
+            std::memcpy(row, row - D, size_t(D) * 2u);
+            continue;
+        }
+        const uint32_t kind = (v % 17u == 3u) ? g_rng.below(5) : 5u;
+        for (uint32_t d = 0; d < D; ++d) {
+            uint16_t e = 0;
+            switch (kind) {
+                case 0: e = 0x0000u; break;
+                case 1: e = static_cast<uint16_t>((g_rng.below(2) ? 0x8000u : 0u) | (1u + g_rng.below(0x7Fu))); break;
+                case 2: e = f2bf(uni(-3.0e4f, 3.0e4f)); break;
+                case 3: e = f2bf(-uni(0.01f, 1.0f)); break;
+                case 4: e = (d % 37u == 0u) ? (g_rng.below(2) ? uint16_t(0x3F80u) : uint16_t(0xBF80u)) : uint16_t(0u); break;
+                default: e = f2bf(uni(-0.5f, 0.5f)); break;
+            }
+            row[d] = e;
+        }
+    }
+    h->lm = buf_from(w);
+    h->V  = V;
+    h->D  = D;
+    const Status r = frame([&](CudaStream& s) {
+        PROP_TRY(head_screen_build(*g_gpu->dev, s, h->lm.view(), V, D, &h->st));
+        return head_screen_build_draft_nvfp4(*g_gpu->dev, s, h->lm.view(), V, D, &h->st);
+    });
+    if (!r.ok()) {
+        std::printf("    ! head_screen_build(+draft) V=%u D=%u: %s\n", V, D, r.message.c_str());
+        return false;
+    }
+    return true;
+}
+
+// One c = 1 Tier-1 pass (exactly qw4_head_screen_candidates' dispatch, live flags) on a canary-filled st.approx.
+bool v21_head_pass1(const W2Head& h, const Buf& x, uint32_t* kernel, std::vector<uint8_t>* approx,
+                    unsigned long long* key) {
+    const Status st = frame([&](CudaStream& s) {
+        if (cudaMemsetAsync(h.st.approx.view().dev_ptr<void>(), 0xA5, size_t(h.V) * 4u,
+                            static_cast<cudaStream_t>(s.raw_stream())) != cudaSuccess) {
+            return Status::Err(ErrorCode::CudaError, "cudaMemsetAsync(approx canary)");
+        }
+        return head_screen_pass1_c1_for_test(s, h.st, x.at(0, uint64_t(h.D) * 2u), kernel);
+    });
+    if (!st.ok()) {
+        std::printf("    ! head_screen_pass1_c1_for_test V=%u D=%u: %s\n", h.V, h.D, st.message.c_str());
+        return false;
+    }
+    approx->resize(size_t(h.V) * 4u);
+    Qw4HeadScreenWork wk{};
+    const bool ok = cudaMemcpy(approx->data(), h.st.approx.view().dev_ptr<const void>(), approx->size(),
+                               cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    head_screen_read_work(*g_gpu->stream, h.st, &wk).ok();
+    *key = wk.approx_best_key;
+    return ok;
+}
+
+// Full lossless c = 1 head (Tier 1 + exact + candidates + Tier 2): token, logit bits, Tier-1 candidate count.
+bool v21_head_full(const W2Head& h, const Buf& x, int32_t* tok, uint32_t* logit_bits, uint32_t* cand) {
+    const Buf    ot = make_buf(4u), ol = make_buf(4u);
+    const Status st = frame([&](CudaStream& s) {
+        return qw4_head_screen_candidates(s, h.st, h.lm.view(), x.at(0, uint64_t(h.D) * 2u), ot.at(0, 4u),
+                                          ol.at(0, 4u));
+    });
+    Qw4HeadScreenWork wk{};
+    const bool        ok = st.ok() && head_screen_read_work(*g_gpu->stream, h.st, &wk).ok();
+    *tok                 = *ot.as<int32_t>();
+    std::memcpy(logit_bits, ol.h(), 4u);
+    *cand = wk.tier1_cand_count;
+    return ok;
+}
+
+void v21_head_case(uint32_t V, uint32_t D, Tally& t, uint32_t* n_v21) {
+    W2Head h;
+    if (!v21_build_head(V, D, &h)) {
+        t.fail("V=%u D=%u: head build failed", V, D);
+        return;
+    }
+    const bool elig = (D % 64u) == 0u && D <= 2048u;
+    {
+        uint32_t e = 7u, g = 0u;
+        if (!head_screen_v21_r1_plan_for_test(*g_gpu->stream, h.st, &e, &g).ok() || e != (elig ? 1u : 0u) ||
+            (elig && (g < 1u || g > (V + 7u) / 8u))) {
+            t.fail("V=%u D=%u: v21 plan eligibility %u / grid %u unexpected", V, D, e, g);
+        }
+    }
+    for (uint32_t trial = 0; trial < 3u; ++trial) {
+        // Random, edge-heavy (+-0 / subnormals / +-64), and all-zero activations.
+        const std::vector<uint16_t> xv = trial == 0u ? v20_acts(D)
+                                         : trial == 1u ? edge_bf16_vec(D, 50u)
+                                                       : std::vector<uint16_t>(D, uint16_t(0u));
+        const Buf                   x  = buf_from(xv);
+        std::vector<uint8_t>        a[2];
+        unsigned long long          key[2] = {0ull, 0ull};
+        uint32_t                    kern[2] = {0u, 0u};
+        int32_t                     tok[2] = {-1, -1};
+        uint32_t                    lb[2] = {0u, 0u}, cd[2] = {0u, 0u};
+        bool                        ok = true;
+        for (uint32_t off = 0; off < 2u; ++off) {
+            v20_flag(kV21HeadEnv, off == 1u);
+            ok = v21_head_pass1(h, x, &kern[off], &a[off], &key[off]) && ok;
+            ok = v21_head_full(h, x, &tok[off], &lb[off], &cd[off]) && ok;
+            v20_flag(kV21HeadEnv, false);
+        }
+        if (!ok || kern[0] != (elig ? 21u : 12u) || kern[1] != 12u) {
+            t.fail("V=%u D=%u trial %u: pass failed / kernels %u (on) %u (off)", V, D, trial, kern[0], kern[1]);
+            continue;
+        }
+        *n_v21 += kern[0] == 21u ? 1u : 0u;
+        if (a[0] != a[1] || key[0] != key[1]) {
+            t.fail("V=%u D=%u trial %u: approx / approx_best_key (%llx vs %llx) v21 != v12", V, D, trial, key[0],
+                   key[1]);
+        }
+        if (tok[0] != tok[1] || lb[0] != lb[1] || cd[0] != cd[1] || tok[0] < 0 || uint32_t(tok[0]) >= V) {
+            t.fail("V=%u D=%u trial %u: token %d / %d, logit %08x / %08x, Tier-1 candidates %u / %u (on / off)", V, D,
+                   trial, tok[0], tok[1], lb[0], lb[1], cd[0], cd[1]);
+        }
+    }
+    ++t.seen;
+}
+
+// 21c. (GPU) HEAD_R1_V2: attributes, live toggle, approx / best key / token BITWISE == v12 (full Qwen4 vocab + edges).
+void prop_v21_head_r1() {
+    section("21c. v0.21 HEAD_R1_V2: qw4_head_screen_pass1_nvfp4_v21 approx / best key / token == v12 BITWISE");
+    {
+        uint32_t     lb = 99u, rg = 999u, sm = 99999u;
+        const Status ls = head_screen_v21_r1_attrs_for_test(&lb, &rg, &sm);
+        chk(ls.ok() && lb == 0u && rg <= 128u && sm + 2048u * 4u <= 49152u,
+            "qw4_head_screen_pass1_nvfp4_v21: LOCAL %u B (== 0), REG %u (<= 128), static SMEM %u B + D * 4 <= 48 KiB %s",
+            lb, rg, sm, ls.message.c_str());
+    }
+    {
+        // Live toggle (no static caching): =1 -> unset -> "0" -> =1 => v12 / v21 / v21 / v12, identical approx / keys.
+        W2Head h;
+        if (v21_build_head(300u, 256u, &h)) {
+            const Buf                x       = buf_from(v20_acts(256u));
+            uint32_t                 k[4]    = {0u, 0u, 0u, 0u};
+            std::vector<uint8_t>     a[4];
+            unsigned long long       ks[4]   = {0ull, 0ull, 0ull, 0ull};
+            const char*              vals[4] = {"1", nullptr, "0", "1"};
+            bool                     ok      = true;
+            for (uint32_t i = 0; i < 4u; ++i) {
+                if (vals[i] != nullptr) {
+                    ::setenv(kV21HeadEnv, vals[i], 1);
+                } else {
+                    ::unsetenv(kV21HeadEnv);
+                }
+                ok = v21_head_pass1(h, x, &k[i], &a[i], &ks[i]) && ok;
+            }
+            ::unsetenv(kV21HeadEnv);
+            chk(ok && k[0] == 12u && k[1] == 21u && k[2] == 21u && k[3] == 12u && a[0] == a[1] && a[1] == a[2] &&
+                    a[2] == a[3] && ks[0] == ks[1] && ks[1] == ks[2] && ks[2] == ks[3],
+                "live env toggle: =1 -> kernel %u, unset -> %u, \"0\" -> %u, =1 -> %u (12 / 21 / 21 / 12), approx and "
+                "best keys identical across all four", k[0], k[1], k[2], k[3]);
+        } else {
+            chk(false, "live env toggle: head build failed");
+        }
+    }
+    // Full Qwen4 head (V = 248320, D = 2048: ~1.75 GiB incl. FP8 / NVFP4 copies, freed at the end of its case), odd V
+    // tails, V = 1, D = 1024 / 256 / 64 (1 chunk per lane / lanes without chunks), and ineligible D = 96 (D % 64 != 0)
+    // / 4096 (> 2048) => v12 both ways.
+    struct Shape {
+        uint32_t V, D;
+    };
+    static const Shape kShapes[] = {{248320u, 2048u}, {3001u, 2048u}, {1u, 2048u}, {1000u, 1024u},
+                                    {40000u, 256u},   {77u, 64u},     {257u, 96u}, {500u, 4096u}};
+    Tally    t;
+    uint32_t n_v21 = 0u;
+    for (const Shape& s : kShapes) v21_head_case(s.V, s.D, t, &n_v21);
+    chk(t.bad == 0 && t.seen == sizeof(kShapes) / sizeof(kShapes[0]) && n_v21 == 18u,
+        "%zu heads x 3 activations: approx [V] + approx_best_key BITWISE == STATOR_NO_V21_HEAD_R1_V2=1 (%u v21 launches, "
+        "== 18), full c = 1 head token / logit / Tier-1 count on == off (%zu failures)",
+        sizeof(kShapes) / sizeof(kShapes[0]), n_v21, t.bad);
+    ::unsetenv(kV21HeadEnv);
+}
+
+// 21d. (GPU, Qwen4 bundle) T = 0 tokens: --spec off with HEAD_R1_V2 default == =1, and --spec mtp with =1 == --spec off.
+void prop_v21_head_r1_engine() {
+    section("21d. v0.21 HEAD_R1_V2 engine: T = 0 tokens default == STATOR_NO_V21_HEAD_R1_V2=1 (spec off / mtp)");
+    std::string bundle;
+    if (!find_qwen4_bundle(&bundle)) {
+        std::printf("  SKIP: no Qwen4 bundle ($STATOR_QWEN4_FIXTURE_DIR/tiny.stator or $STATOR_QWEN4_BUNDLE)\n");
+        return;
+    }
+    constexpr uint32_t                kToks = 40;
+    std::vector<std::vector<int32_t>> prompts;
+    std::vector<std::vector<int32_t>> ref[2];
+    for (uint32_t pass = 0; pass < 2u; ++pass) {
+        EnvGuard                     hg(kV21HeadEnv, pass == 1u ? "1" : nullptr);
+        std::unique_ptr<Qwen4Engine> off;
+        const Status                 st = open_engine(bundle, stator::SpecMode::Off, &off);
+        if (!st.ok() || !off) {
+            chk(false, "spec-off engine create/start (pass %u): %s", pass, st.message.c_str());
+            return;
+        }
+        if (prompts.empty()) {
+            const uint32_t vocab = off->config().vocab;
+            const int32_t  eos   = off->config().eos_id;
+            for (uint32_t len : {9u, 40u, 77u}) prompts.push_back(v18_prompt(len, vocab, eos, false));
+        }
+        for (const auto& p : prompts) ref[pass].push_back(run_wave(*off, {p}, {kToks}, false).toks[0]);
+        off->stop();
+    }
+    chk(ref[0] == ref[1], "--spec off: T=0 tokens with v0.21 HEAD_R1_V2 == STATOR_NO_V21_HEAD_R1_V2=1 (%zu prompts)",
+        prompts.size());
+    EnvGuard                     hg(kV21HeadEnv, "1");
+    std::unique_ptr<Qwen4Engine> mtp;
+    const Status                 st = open_engine(bundle, stator::SpecMode::Mtp, &mtp);
+    if (!st.ok() || !mtp) {
+        std::printf("  SKIP: spec-mtp engine unavailable on this bundle (%s)\n", st.message.c_str());
+        return;
+    }
+    bool ok = true;
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        ok = all_match(run_wave(*mtp, {prompts[i]}, {kToks}, false), {ref[0][i]}, {kToks}) && ok;
+    }
+    chk(ok, "--spec mtp with STATOR_NO_V21_HEAD_R1_V2=1: T=0 tokens == --spec off default");
+    mtp->stop();
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
     uint64_t seed = kDefaultSeed;
     if (const char* env = std::getenv("STATOR_PROP_SEED")) {
@@ -4324,6 +4560,8 @@ int main(int argc, char** argv) {
     prop_w2_head_verify_v2();
     prop_v20_engine();
     prop_v21_engine();
+    prop_v21_head_r1();
+    prop_v21_head_r1_engine();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");

@@ -377,6 +377,7 @@ bool prefill_moe_layer(const Qwen4Kernels& k, CudaStream& s, const MoeLayerArgs&
     cb.hf_bitwise  = a.hf_bitwise;
     cb.hc_fuse     = a.hc_fuse;
     cb.hc_count    = a.hc_count;
+    cb.y_discard   = a.y_discard;
     QW4P_TRY(k.moe_combine(s, cb));
     return true;
 }

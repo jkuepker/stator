@@ -128,6 +128,7 @@ using namespace stator::qwen4;
 // tests/qwen4/test_qwen4_prefill_mma.cu for the v0.10.0 probes).
 namespace stator::qwen4::nvfp4::detail {
 bool     moe_w4a8_v2_enabled() noexcept;
+bool     moe_ares16_enabled() noexcept;
 bool     device_supports_fp8_mma() noexcept;
 Status   launch_nvfp4_moe_w4a8_v2_for_test(void* stream, const Nvfp4GroupLaunch& m, void* scratch,
                                            uint64_t scratch_bytes);
@@ -7668,6 +7669,204 @@ void prop_v20_w4a8_v2(uint32_t trials) {
     p21_alias_decline();
 }
 
+// =================================================================================================================
+// P22 v0.21.0 zero-atomic fast MoE combine (`qw4_moe_combine_vec8_v21`, y_discard, STATOR_NO_V21_MOE_COMB_FAST=1):
+// 0-bit parity, STACK:0 LOCAL:0, REG <= 128.
+// =================================================================================================================
+
+void p22_flags_live() {
+    P17Env             g_comb(kMoeCombineFastDisableEnv);
+    static const char* kOff[] = {"1", "yes", "true", "on", "", "false", "no", "2"};
+    bool               ok_c   = true;
+    unsetenv(kMoeCombineFastDisableEnv);
+    ok_c = ok_c && moe_combine_fast_enabled();
+    setenv(kMoeCombineFastDisableEnv, "0", 1);
+    ok_c = ok_c && moe_combine_fast_enabled();
+    for (const char* v : kOff) {
+        setenv(kMoeCombineFastDisableEnv, v, 1);
+        ok_c = ok_c && !moe_combine_fast_enabled();
+    }
+    unsetenv(kMoeCombineFastDisableEnv);
+    ok_c = ok_c && moe_combine_fast_enabled();
+    check(ok_c, "P22a %s re-read live on every call (unset / '0' -> v21, any other value -> v2)",
+          kMoeCombineFastDisableEnv);
+}
+
+void p22_probe() {
+    uint32_t     lb = 0xFFFFFFFFu, rg = 0xFFFFFFFFu, sm = 0xFFFFFFFFu, blk = 0u;
+    const Status st = moe_combine_v21_probe_for_test(&lb, &rg, &sm, &blk);
+    check(st.ok() && lb == 0u,
+          "P22b qw4_moe_combine_vec8_v21: localSizeBytes = %u (STACK: 0, LOCAL: 0) (%s)", lb, st.message.c_str());
+    check(st.ok() && rg > 0u && rg <= 128u, "P22b qw4_moe_combine_vec8_v21: numRegs = %u (<= 128) (%s)", rg,
+          st.message.c_str());
+    check(st.ok() && sm <= 49152u, "P22b qw4_moe_combine_vec8_v21: static SMEM = %u B (<= 49152) (%s)", sm,
+          st.message.c_str());
+    check(st.ok() && blk >= 2u, "P22b qw4_moe_combine_vec8_v21: active 256-thread blocks / SM = %u (>= 2) (%s)", blk,
+          st.message.c_str());
+}
+
+void p22_combine_case(const std::string& nm, uint32_t rows, uint32_t top_k, uint32_t d, uint32_t out_pad,
+                      uint32_t sh_pad, uint32_t gate_stride, bool has_shared, bool hf, bool hc_fuse,
+                      uint32_t hc_count, uint32_t hc_pad, uint32_t inj_pad, uint32_t id_range, bool neg_ids,
+                      bool zero_y, bool overlap_hc) {
+    const uint32_t os = d + out_pad, ss = d + sh_pad, hs = hc_count * d + hc_pad, is = hc_count + inj_pad;
+    std::vector<int32_t> ids(size_t(rows) * top_k);
+    for (auto& v : ids) {
+        const int32_t base = int32_t(g_rng.below(id_range));
+        v                  = neg_ids ? (base - int32_t(id_range / 2u)) : base;
+    }
+    std::vector<uint16_t> hy = rand_bf16(size_t(rows) * top_k * d, -2.0f, 2.0f);
+    if (zero_y) {
+        // Zero alternating expert rows and leave some rows all-zero to test zero-weight / -0.0 handling.
+        for (uint32_t r = 0u; r < rows; ++r) {
+            if ((r & 1u) != 0u) {
+                std::fill_n(hy.begin() + std::ptrdiff_t(size_t(r) * top_k * d), size_t(top_k) * d, uint16_t(0u));
+            } else {
+                std::fill_n(hy.begin() + std::ptrdiff_t(size_t(r) * top_k * d), d, uint16_t(0x8000u)); // -0.0
+            }
+        }
+    }
+    const std::vector<uint16_t> hsh = rand_bf16(size_t(rows) * ss, -2.0f, 2.0f);
+    const std::vector<uint16_t> hgt = rand_bf16(size_t(rows) * gate_stride, -3.0f, 3.0f);
+    const std::vector<uint16_t> hhc = rand_bf16(size_t(rows) * hs, -2.0f, 2.0f);
+    const std::vector<uint16_t> hij = rand_bf16(size_t(rows) * is, 0.0f, 2.0f);
+    const Buf yb = upload(hy), idb = upload(ids), shb = upload(hsh), gtb = upload(hgt), ijb = upload(hij);
+
+    // Mode 0: v21 (default), Mode 1: v2 (STATOR_NO_V21_MOE_COMB_FAST=1), Mode 2: scalar (STATOR_NO_V12_MOE_COMBINE_VEC=1)
+    // Mode 3: v21 with y_discard = true, Mode 4: v2 with y_discard = true (when hc_fuse).
+    const uint32_t n_modes = (hc_fuse && !overlap_hc) ? 5u : 3u;
+    Buf            out[5], hcx[5];
+    Status         st[5];
+    for (uint32_t m = 0u; m < n_modes; ++m) {
+        p17_flag(kMoeCombineFastDisableEnv, m == 1u || m == 4u);
+        p17_flag("STATOR_NO_V12_MOE_COMBINE_VEC", m == 2u);
+        if (overlap_hc) {
+            // Deliberately place `out` inside the first stream of `hc_x` to exercise `hc_pre == 0` fallback.
+            hcx[m] = upload(hhc);
+            out[m] = make_buf(16u);
+        } else {
+            out[m] = make_buf(uint64_t(rows) * os * 2u);
+            fill(out[m], 0xA5u);
+            hcx[m] = hc_fuse ? upload(hhc) : make_buf(16u);
+        }
+        MoeCombineArgs a{};
+        a.y_experts = yb.view();
+        a.ids       = idb.view();
+        if (has_shared) {
+            a.shared      = shb.view();
+            a.shared_gate = gtb.view();
+        }
+        a.out           = overlap_hc ? hcx[m].view() : out[m].view();
+        a.rows          = rows;
+        a.top_k         = top_k;
+        a.d_model       = d;
+        a.shared_stride = ss;
+        a.gate_stride   = gate_stride;
+        a.out_stride    = overlap_hc ? hs : os;
+        a.has_shared    = has_shared;
+        a.hf_bitwise    = hf;
+        a.hc_fuse       = hc_fuse;
+        a.y_discard     = (m == 3u || m == 4u) || (!hc_fuse && (rows & 1u) != 0u);
+        if (hc_fuse) {
+            a.hc_x          = hcx[m].view();
+            a.hc_inj        = ijb.view();
+            a.hc_count      = hc_count;
+            a.hc_row_stride = hs;
+            a.inj_stride    = is;
+        }
+        st[m] = run_frame([&](CudaStream& s) { return K().moe_combine(s, a); });
+    }
+    p17_flag(kMoeCombineFastDisableEnv, false);
+    p17_flag("STATOR_NO_V12_MOE_COMBINE_VEC", false);
+
+    bool all_ok = true;
+    for (uint32_t m = 0u; m < n_modes; ++m) {
+        all_ok = all_ok && st[m].ok() && guards_ok(out[m]) && guards_ok(hcx[m]);
+    }
+    if (!check(all_ok, "%s: all modes launched cleanly with canaries intact", nm.c_str())) {
+        return;
+    }
+
+    size_t d_v2 = 0u, d_sc = 0u;
+    bool   fin = true;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        if (!overlap_hc) {
+            d_v2 += p20_bit_diffs(out[0].as<uint16_t>() + size_t(r) * os, out[1].as<uint16_t>() + size_t(r) * os, d);
+            d_sc += p20_bit_diffs(out[0].as<uint16_t>() + size_t(r) * os, out[2].as<uint16_t>() + size_t(r) * os, d);
+            fin  = fin && p20_finite_bf16(out[0].as<uint16_t>() + size_t(r) * os, d);
+        }
+    }
+    const size_t dh_v2 = hc_fuse ? p20_bit_diffs(hcx[0].as<uint16_t>(), hcx[1].as<uint16_t>(), size_t(rows) * hs) : 0u;
+    const size_t dh_sc = hc_fuse ? p20_bit_diffs(hcx[0].as<uint16_t>(), hcx[2].as<uint16_t>(), size_t(rows) * hs) : 0u;
+    check(d_v2 == 0u && d_sc == 0u && dh_v2 == 0u && dh_sc == 0u && fin,
+          "%s: v21 == v2 == scalar 0-bit (out diffs v2=%zu sc=%zu, hc diffs v2=%zu sc=%zu, fin=%d)", nm.c_str(), d_v2,
+          d_sc, dh_v2, dh_sc, int(fin));
+
+    if (n_modes == 5u) {
+        const bool   out_untouched = all_bytes(out[3], 0xA5u);
+        const size_t dh_disc_v21 =
+            p20_bit_diffs(hcx[0].as<uint16_t>(), hcx[3].as<uint16_t>(), size_t(rows) * hs);
+        const size_t dh_disc_v2 =
+            p20_bit_diffs(hcx[0].as<uint16_t>(), hcx[4].as<uint16_t>(), size_t(rows) * hs);
+        size_t d_disc_v2_out = 0u;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            d_disc_v2_out +=
+                p20_bit_diffs(out[0].as<uint16_t>() + size_t(r) * os, out[4].as<uint16_t>() + size_t(r) * os, d);
+        }
+        check(out_untouched && dh_disc_v21 == 0u && dh_disc_v2 == 0u && d_disc_v2_out == 0u,
+              "%s: y_discard=true (v21 out untouched=%d, hc_x diffs=%zu; rollback v2 out diffs=%zu hc_x diffs=%zu)",
+              nm.c_str(), int(out_untouched), dh_disc_v21, d_disc_v2_out, dh_disc_v2);
+    }
+}
+
+void p22_combine(uint32_t trials) {
+    P17Env g_epi(kFp8EpilogueV2DisableEnv), g_comb(kMoeCombineFastDisableEnv),
+        g_vec("STATOR_NO_V12_MOE_COMBINE_VEC");
+    unsetenv(kFp8EpilogueV2DisableEnv);
+    unsetenv(kMoeCombineFastDisableEnv);
+    unsetenv("STATOR_NO_V12_MOE_COMBINE_VEC");
+
+    // Deterministic edge matrix: Qwen4 D=2048 K=8 HC=4, negative/tied ids, zero expert rows, non-4 HC, overlap out/hc_x.
+    p22_combine_case("P22c Qwen4-prefill D=2048 K=8 HC=4", 64u, 8u, 2048u, 0u, 0u, 1u, true, false, true, 4u, 0u, 0u,
+                     4u, false, false, false);
+    p22_combine_case("P22c zero-y + -0.0 + neg ids", 33u, 8u, 2048u, 8u, 8u, 2u, false, false, true, 4u, 8u, 1u, 3u,
+                     true, true, false);
+    p22_combine_case("P22c overlap out/hc_x (hc_pre=0)", 17u, 8u, 512u, 0u, 0u, 1u, true, true, true, 4u, 0u, 0u, 4u,
+                     false, false, true);
+    p22_combine_case("P22c K=16 HC=8 D=520", 25u, 16u, 520u, 8u, 8u, 3u, true, true, true, 8u, 8u, 2u, 6u, true, false,
+                     false);
+    p22_combine_case("P22c K=1 no_hc y_discard ignored", 19u, 1u, 128u, 0u, 0u, 1u, false, false, false, 4u, 0u, 0u,
+                     2u, false, true, false);
+
+    for (uint32_t t = 0u; t < trials; ++t) {
+        const uint32_t rows     = g_rng.range(8u, 128u);
+        const uint32_t k        = (g_rng.below(2u) == 0u) ? 8u : g_rng.range(1u, 16u);
+        const uint32_t d        = 8u * g_rng.range(1u, 260u);
+        const uint32_t out_pad  = 8u * g_rng.below(3u);
+        const uint32_t sh_pad   = 8u * g_rng.below(3u);
+        const uint32_t gate_str = g_rng.range(1u, 4u);
+        const bool     has_sh   = g_rng.below(4u) != 0u;
+        const bool     hf       = g_rng.below(2u) == 0u;
+        const bool     hc       = g_rng.below(4u) != 0u;
+        const uint32_t hcc      = (g_rng.below(2u) == 0u) ? 4u : g_rng.range(1u, 8u);
+        const uint32_t hc_pad   = 8u * g_rng.below(3u);
+        const uint32_t inj_pad  = g_rng.below(4u);
+        const uint32_t id_range = (g_rng.below(2u) == 0u) ? std::max(1u, k / 2u) : 64u;
+        const bool     neg_ids  = g_rng.below(3u) == 0u;
+        const bool     zero_y   = g_rng.below(4u) == 0u;
+        p22_combine_case(fmt("P22c[r%u] R=%u K=%u D=%u HC=%u", t, rows, k, d, hcc), rows, k, d, out_pad, sh_pad,
+                         gate_str, has_sh, hf, hc, hcc, hc_pad, inj_pad, id_range, neg_ids, zero_y, false);
+    }
+}
+
+void prop_v21_moe_comb(uint32_t trials) {
+    section("P22 v0.21.0 fast zero-atomic MoE combine (vec8_v21 + y_discard)");
+    begin_property(22);
+    p22_flags_live();
+    p22_probe();
+    p22_combine(trials);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -7735,7 +7934,7 @@ int main(int argc, char** argv) {
                                                             nv::kB16SingleReadDisableEnv, nv::kMoeGuL32DisableEnv,
                                                             nv::kBf16GemvFastDisableEnv,
                                                             nv::kNvfp4GemvV2DisableEnv, nv::kMoeExactV2DisableEnv,
-                                                            kFp8EpilogueV2DisableEnv};
+                                                            kFp8EpilogueV2DisableEnv,   kMoeCombineFastDisableEnv};
     std::vector<std::pair<bool, std::string>> v08_saved;
     for (const char* name : kV08Envs) {
         const char* pv = std::getenv(name);
@@ -7952,6 +8151,7 @@ int main(int argc, char** argv) {
                 prop_v19(g_trials);
                 prop_v19_prefill(g_trials);
                 prop_v20_w4a8_v2(g_trials);
+                prop_v21_moe_comb(g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 f8::release_resources();

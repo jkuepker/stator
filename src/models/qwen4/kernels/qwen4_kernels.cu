@@ -26,6 +26,11 @@ cudaError_t launch_bf16_gemv_pair(cudaStream_t s, const Qw4GemvPairParams& p, co
 cudaError_t launch_hc_up_mix_nvfp4(cudaStream_t s, const Qw4HcUpMixParams& p, const uint16_t* a, const uint8_t* w,
                                    const uint8_t* sb, const float* s_tensor, const uint16_t* nrm, uint16_t* out);
 
+// qw4_fp8b128_moe_exact.cu (v0.21.0 fast MoE combine + y_discard; declared here like launch_hc_up_mix_nvfp4).
+cudaError_t launch_moe_combine_v21(cudaStream_t s, const Qw4MoeCombineParams& p, const uint16_t* y,
+                                   const int32_t* ids, const uint16_t* sh, const uint16_t* gate, uint16_t* out,
+                                   uint16_t* hc_x, const uint16_t* hc_inj, bool discard);
+
 // =================================================================================================================
 // Sampler kernels (contract §9.6 / roadmap §9.10 / AGENTS.md §5)
 //   * Greedy: argmax with the LOWEST token id on exact ties; NaN never wins (+0 == -0 -> lower id).
@@ -667,11 +672,13 @@ Status Qwen4Kernels::moe_combine(CudaStream& s, const MoeCombineArgs& a) const {
     p.hc_count      = a.hc_count;
     p.hc_row_stride = hs;
     p.inj_stride    = is;
-    QW4_CUDA(detail::launch_moe_combine(raw(s), p, a.y_experts.dev_ptr<const uint16_t>(), a.ids.dev_ptr<const int32_t>(),
-                                        a.has_shared ? a.shared.dev_ptr<const uint16_t>() : nullptr,
-                                        a.has_shared ? a.shared_gate.dev_ptr<const uint16_t>() : nullptr,
-                                        a.out.dev_ptr<uint16_t>(), a.hc_fuse ? a.hc_x.dev_ptr<uint16_t>() : nullptr,
-                                        a.hc_fuse ? a.hc_inj.dev_ptr<const uint16_t>() : nullptr),
+    QW4_CUDA(detail::launch_moe_combine_v21(raw(s), p, a.y_experts.dev_ptr<const uint16_t>(),
+                                            a.ids.dev_ptr<const int32_t>(),
+                                            a.has_shared ? a.shared.dev_ptr<const uint16_t>() : nullptr,
+                                            a.has_shared ? a.shared_gate.dev_ptr<const uint16_t>() : nullptr,
+                                            a.out.dev_ptr<uint16_t>(), a.hc_fuse ? a.hc_x.dev_ptr<uint16_t>() : nullptr,
+                                            a.hc_fuse ? a.hc_inj.dev_ptr<const uint16_t>() : nullptr,
+                                            a.y_discard && a.hc_fuse),
              "moe_combine");
     return Status::Ok();
 }
@@ -717,7 +724,7 @@ Status Qwen4Kernels::moe_layer(CudaStream& s, const MoeLayerArgs& a) const {
     cb.y_experts = a.y_experts; cb.ids = a.ids; cb.shared = a.sh_out; cb.shared_gate = a.sh_gate; cb.out = a.out;
     cb.hc_x = a.hc_x; cb.hc_inj = a.hc_inj; cb.rows = a.rows; cb.top_k = a.top_k; cb.d_model = D;
     cb.gate_stride = 1; cb.has_shared = true; cb.hf_bitwise = a.hf_bitwise; cb.hc_fuse = a.hc_fuse;
-    cb.hc_count = a.hc_count;
+    cb.hc_count = a.hc_count; cb.y_discard = a.y_discard;
     return moe_combine(s, cb);
 }
 

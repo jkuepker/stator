@@ -328,6 +328,7 @@ MoeCombineArgs combine_args(const Nvfp4MoeLayerArgs& a) noexcept {
     cb.hf_bitwise  = a.hf_bitwise;
     cb.hc_fuse     = a.hc_fuse;
     cb.hc_count    = a.hc_count;
+    cb.y_discard   = a.y_discard;
     return cb;
 }
 

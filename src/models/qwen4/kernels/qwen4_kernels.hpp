@@ -805,6 +805,11 @@ struct MoeCombineArgs {
     uint32_t   hc_count      = 4;
     uint32_t   hc_row_stride = 0;
     uint32_t   inj_stride    = 0;
+    // v0.21.0 (defaults keep every existing caller BITWISE unchanged):
+    //  * y_discard: hc_fuse only — when true, the caller never reads `out` again (Prompt sc.y after fused HcWrite),
+    //    so qw4_moe_combine_vec8_v21 skips the dead `out` store while STATOR_NO_V21_MOE_COMB_FAST is unset/"0".
+    //    hc_x is BITWISE identical either way. Ignored without hc_fuse.
+    bool       y_discard     = false;
 };
 
 // Full sparse-MoE block for <= 8 rows: router GEMV -> route -> union -> experts -> shared expert -> combine.
@@ -840,6 +845,7 @@ struct MoeLayerArgs {
     bool       hf_bitwise = false;
     bool       hc_fuse    = false;
     uint32_t   hc_count   = 4;
+    bool       y_discard  = false;
 };
 
 struct RmsNormArgs {
@@ -1317,5 +1323,16 @@ private:
 };
 
 static_assert(std::is_final_v<Qwen4Kernels>, "Qwen4Kernels must be final (AGENTS.md §3.1)");
+
+// v0.21.0 fast MoE combine rollback flag (STATOR_NO_V21_MOE_COMB_FAST: set && != "0" disables => falls back to
+// qw4_moe_combine_vec8_v2 and always stores `out`). Re-read on EVERY call, never cached (CUDA Graph captures read it
+// on the host at capture time).
+inline constexpr const char* kMoeCombineFastDisableEnv = "STATOR_NO_V21_MOE_COMB_FAST";
+bool moe_combine_fast_enabled() noexcept;
+
+// Test-only (v0.21.0): cudaFuncAttributes of qw4_moe_combine_vec8_v21 (localSizeBytes, numRegs, static SMEM,
+// max active blocks/SM at 256 threads).
+Status moe_combine_v21_probe_for_test(uint32_t* local_bytes, uint32_t* regs, uint32_t* static_smem,
+                                      uint32_t* blocks_per_sm = nullptr);
 
 } // namespace stator::qwen4

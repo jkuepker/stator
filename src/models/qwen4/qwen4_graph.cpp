@@ -1281,6 +1281,7 @@ struct Qwen4Engine::Impl {
 
     Status encode_moe(const PassReq& p, const LayerWeights& L, uint32_t layer_idx) {
         const MoeWeights& Mw = L.moe;
+        const bool        tc = (p.mode == Mode::Prompt || p.mode == Mode::BatchDecode);
         auto copy_router_decisions = [&](uint32_t n) -> Status {
             if (p.decisions != nullptr && layer_idx < p.decisions->router_ids.size()) {
                 std::vector<int32_t> rids(size_t(n) * mc.top_k);
@@ -1315,7 +1316,7 @@ struct Qwen4Engine::Impl {
                 a.sh_h = sc.m_shh.view(); a.sh_out = sc.m_sho.view(); a.sh_gate = sc.m_shgate.view();
                 a.out = sc.y.view(uint64_t(r0) * D * 2u); a.hc_x = sc.X.view(uint64_t(r0) * W * 2u);
                 a.hc_inj = sc.inj.view(uint64_t(r0) * HC * 2u); a.rows = n; a.top_k = mc.top_k;
-                a.hf_bitwise = false; a.hc_fuse = true; a.hc_count = HC;
+                a.hf_bitwise = false; a.hc_fuse = true; a.hc_count = HC; a.y_discard = tc;
                 return a;
             };
             if ((p.mode == Mode::Prompt || p.mode == Mode::BatchDecode) && p.rows >= nvfp4::kMmaMinRows) {
@@ -1347,7 +1348,7 @@ struct Qwen4Engine::Impl {
             a.sh_h = sc.m_shh.view(); a.sh_out = sc.m_sho.view(); a.sh_gate = sc.m_shgate.view();
             a.out = sc.y.view(uint64_t(r0) * D * 2u); a.hc_x = sc.X.view(uint64_t(r0) * W * 2u);
             a.hc_inj = sc.inj.view(uint64_t(r0) * HC * 2u); a.rows = n; a.top_k = mc.top_k;
-            a.hf_bitwise = false; a.hc_fuse = true; a.hc_count = HC;
+            a.hf_bitwise = false; a.hc_fuse = true; a.hc_count = HC; a.y_discard = tc;
             return a;
         };
         if ((p.mode == Mode::Prompt || p.mode == Mode::BatchDecode) && p.rows >= prefill::kTcMinRows) {
