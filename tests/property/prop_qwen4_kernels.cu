@@ -34,7 +34,6 @@
 #include "models/qwen4/kernels/qw4_fp8row_dispatch.hpp"
 #include "models/qwen4/kernels/qw4_graph_ctrl.cuh"
 #include "models/qwen4/kernels/qw4_prefill_dispatch.hpp"
-#include "models/qwen4/qwen4_mtp_opt.hpp"
 
 #include "stator/cuda_ctx.hpp"
 #include "stator/kernels.hpp"
@@ -4705,7 +4704,7 @@ void prop_p20_hc_epi() {
 }
 
 // =================================================================================================================
-// P21_c1_gdn_fuse: v0.21 c=1 hc_up_mix_v21 + GDN recurrent/norm + prefill GDN norm/FP8-quant
+// P21_gdn_fuse: v0.21 GDN recurrent/norm + prefill GDN norm/FP8-quant
 // =================================================================================================================
 // IEEE-strict reference FP8 E4M3 row quantizer (matches qw4_gdn_rmsnorm_gated_fp8_v21's exact IEEE scale + PTX
 // cvt.rn.satfinite.e4m3x2.f32 quantization on a BF16 [rows, y_stride] matrix).
@@ -4773,242 +4772,32 @@ void p21_toggles() {
         }
         return bad;
     };
-    const size_t b0 = test_env(f8r::kC1HcFuseDisableEnv, f8r::c1_hc_fuse_v21_enabled);
     const size_t b1 = test_env(f8r::kGdnRecNormDisableEnv, f8r::gdn_rec_norm_v21_enabled);
     const size_t b2 = test_env(f8r::kGdnNormQuantDisableEnv, f8r::gdn_norm_quant_v21_enabled);
-    check(b0 == 0u && b1 == 0u && b2 == 0u,
-          "v21 live toggles (STATOR_NO_V21_C1_HC_FUSE / GDN_REC_NORM / GDN_NORM_QUANT re-read live, never cached): "
-          "mismatches=%zu/%zu/%zu",
-          b0, b1, b2);
+    check(b1 == 0u && b2 == 0u,
+          "v21 live toggles (STATOR_NO_V21_GDN_REC_NORM / GDN_NORM_QUANT re-read live, never cached): "
+          "mismatches=%zu/%zu",
+          b1, b2);
 }
 
 void p21_attrs() {
-    constexpr uint32_t kCap = 16u;
+    constexpr uint32_t kCap = 8u;
     uint32_t           lb[kCap], nr[kCap];
-    {
-        std::fill(lb, lb + kCap, 0xFFFFFFFFu);
-        std::fill(nr, nr + kCap, 0xFFFFFFFFu);
-        uint32_t     n  = 0u;
-        const Status st = f8r::c1_hc_fuse_v21_func_attrs_for_test(lb, nr, kCap, &n);
-        uint32_t     mx_l = 0u, bad = 0u;
-        std::string  regs;
-        for (uint32_t i = 0u; i < std::min(n, kCap); ++i) {
-            mx_l = std::max(mx_l, lb[i]);
-            bad += (lb[i] != 0u || nr[i] == 0u || nr[i] > 128u) ? 1u : 0u;
-            regs += fmt("%s%u", i == 0u ? "" : " ", nr[i]);
-        }
-        check(st.ok() && n == 12u && bad == 0u,
-              "qw4_hc_up_mix_v21 (<4|8> x <1|4|8> x <act|a> = %u kernels): localSizeBytes == 0 (max %u) && "
-              "numRegs <= 128 (regs: %s), violations=%u%s%s",
-              n, mx_l, regs.c_str(), bad, st.ok() ? "" : " ", st.ok() ? "" : st.message.c_str());
+    std::fill(lb, lb + kCap, 0xFFFFFFFFu);
+    std::fill(nr, nr + kCap, 0xFFFFFFFFu);
+    uint32_t     n  = 0u;
+    const Status st = f8r::gdn_v21_func_attrs_for_test(lb, nr, kCap, &n);
+    uint32_t     mx_l = 0u, bad = 0u;
+    std::string  regs;
+    for (uint32_t i = 0u; i < std::min(n, kCap); ++i) {
+        mx_l = std::max(mx_l, lb[i]);
+        bad += (lb[i] != 0u || nr[i] == 0u || nr[i] > 128u) ? 1u : 0u;
+        regs += fmt("%s%u", i == 0u ? "" : " ", nr[i]);
     }
-    {
-        std::fill(lb, lb + kCap, 0xFFFFFFFFu);
-        std::fill(nr, nr + kCap, 0xFFFFFFFFu);
-        uint32_t     n  = 0u;
-        const Status st = f8r::gdn_v21_func_attrs_for_test(lb, nr, kCap, &n);
-        uint32_t     mx_l = 0u, bad = 0u;
-        std::string  regs;
-        for (uint32_t i = 0u; i < std::min(n, kCap); ++i) {
-            mx_l = std::max(mx_l, lb[i]);
-            bad += (lb[i] != 0u || nr[i] == 0u || nr[i] > 128u) ? 1u : 0u;
-            regs += fmt("%s%u", i == 0u ? "" : " ", nr[i]);
-        }
-        check(st.ok() && n == 6u && bad == 0u,
-              "qw4_gdn_v21 (rec_norm x2 + rmsnorm_gated_fp8 x4 = %u kernels): localSizeBytes == 0 (max %u) && "
-              "numRegs <= 128 (regs: %s), violations=%u%s%s",
-              n, mx_l, regs.c_str(), bad, st.ok() ? "" : " ", st.ok() ? "" : st.message.c_str());
-    }
-}
-
-void p21_hc_up_mix() {
-    struct Case {
-        uint32_t D, hc, rank;
-        bool     inj, mirror, use_st;
-        uint32_t d_off, a_off, n_off, o_off;
-    };
-    static constexpr Case kCases[] = {
-        {2048u, 4u, 256u, true,  true,  true,  0u, 0u, 0u,  0u}, // Qwen4 prod
-        {2048u, 4u, 256u, true,  false, false, 0u, 0u, 16u, 0u}, // Qwen4 prod + non-zero 16B-aligned n_off (uint4 nrm)
-        {2048u, 4u, 64u,  true,  true,  true,  0u, 0u, 0u,  0u},
-        {2048u, 4u, 128u, false, true,  true,  0u, 0u, 0u,  0u}, // has_inj=false
-        {2048u, 4u, 512u, true,  true,  true,  0u, 0u, 0u,  0u},
-        {32u,   1u, 64u,  true,  true,  true,  0u, 0u, 16u, 0u}, // pow2 hc=1 + non-zero 16B n_off
-        {64u,   2u, 128u, true,  true,  false, 0u, 0u, 16u, 0u}, // pow2 hc=2 + non-zero 16B n_off
-        {1u,    4u, 256u, true,  true,  true,  0u, 0u, 0u,  0u}, // D=1 tail
-        {13u,   3u, 128u, true,  true,  false, 0u, 0u, 0u,  0u}, // non-pow2 hc=3, non-mult D=13
-        {37u,   5u, 64u,  true,  true,  true,  0u, 0u, 0u,  0u}, // non-pow2 hc=5, non-mult D=37
-        {200u,  8u, 512u, false, false, false, 0u, 0u, 0u,  0u}, // hc=8, rank=512 (cpb=4 < 8)
-        {1032u, 4u, 256u, true,  true,  true,  2u, 2u, 2u,  2u}, // misaligned d / a_out / nrm / x_in (+2B)
-    };
-    static constexpr uint32_t kRows[] = {1u, 2u, 3u, 4u, 5u, 8u, 11u};
-    size_t                    cases = 0u, bad_bits = 0u, bad_path = 0u, bad_guard = 0u;
-    std::string               first_bad;
-    for (const Case& c : kCases) {
-        const uint32_t       W = c.hc * c.D;
-        std::vector<uint8_t> wh(size_t(W) * (c.rank / 2u));
-        for (uint8_t& b : wh) {
-            b = static_cast<uint8_t>(g_rng.below(256u));
-        }
-        std::vector<uint8_t> sbh = re4m3(size_t(W) * (c.rank / 16u));
-        const std::vector<float> stv = {0.125f};
-        const Buf bw = buf_from(wh), bsb = buf_from(sbh), bst = buf_from(stv);
-        for (const uint32_t R : kRows) {
-            auto dh = rbf16(size_t(R) * c.rank, -6.0f, 6.0f);
-            p20_edge_rows(dh, R, c.rank, c.rank, true);
-            if (c.rank >= 4u) {
-                dh[0] = 0x8000u; // -0
-                dh[1] = 0x7FC0u; // qNaN
-                dh[2] = 0x7F80u; // +Inf
-                dh[3] = 0xFF80u; // -Inf
-            }
-            auto rh = rbf16(size_t(R) * c.hc, -4.0f, 4.0f);
-            p20_edge_rows(rh, R, c.hc, c.hc, true);
-            auto nh = rbf16(size_t(R) * W, -3.0f, 3.0f);
-            p20_edge_rows(nh, R, W, W, true);
-
-            const uint64_t dbytes = uint64_t(R) * c.rank * 2u;
-            const uint64_t nbytes = uint64_t(R) * W * 2u;
-            const uint64_t obytes = uint64_t(R) * c.D * 2u;
-            const uint64_t ibytes = uint64_t(R) * c.hc * 2u;
-            const Buf      bd     = make_buf(dbytes + c.d_off);
-            std::memcpy(bd.h() + c.d_off, dh.data(), size_t(dbytes));
-            const Buf bn = make_buf(nbytes + c.n_off);
-            std::memcpy(bn.h() + c.n_off, nh.data(), size_t(nbytes));
-            const Buf br  = buf_from(rh);
-            const Buf bo  = make_buf(obytes + c.o_off + kP20Guard);
-            const Buf ba  = make_buf(dbytes + c.a_off + kP20Guard);
-            const Buf bi  = make_buf(ibytes + kP20Guard);
-
-            struct Img {
-                std::vector<uint8_t> o, a, inj;
-                uint64_t             launched = 0u;
-            };
-            auto run = [&](bool rollback, Img* im) -> bool {
-                std::memset(bo.h(), kSentinel, size_t(bo.bytes()));
-                std::memset(ba.h(), kSentinel, size_t(ba.bytes()));
-                std::memset(bi.h(), kSentinel, size_t(bi.bytes()));
-                p17_set_flag(f8r::kC1HcFuseDisableEnv, rollback);
-                const uint64_t before = f8r::c1_hc_fuse_v21_launches_for_test();
-                if (!run_ok("prop_p21_hc_up_mix", [&](CudaStream& cs) {
-                        HcReadArgs act{};
-                        act.d        = bd.at(c.d_off, dbytes);
-                        act.rows     = R;
-                        act.d_model  = c.D;
-                        act.hc_count = c.hc;
-                        act.rank     = c.rank;
-                        act.has_inj  = c.inj;
-                        if (c.mirror) {
-                            act.a = ba.at(c.a_off, dbytes);
-                        }
-                        if (c.inj) {
-                            act.inj_raw = br.view();
-                            act.inj     = bi.at(0u, ibytes);
-                        }
-                        HcUpMixNvfp4Args up{};
-                        up.w_up         = bw.view();
-                        up.s_block      = bsb.view();
-                        up.tensor_scale = 0.75f;
-                        if (c.use_st) {
-                            up.s_tensor = bst.view();
-                        }
-                        up.normed   = bn.at(c.n_off, nbytes);
-                        up.x_in     = bo.at(c.o_off, obytes);
-                        up.rows     = R;
-                        up.d_model  = c.D;
-                        up.hc_count = c.hc;
-                        up.rank     = c.rank;
-                        return hc_up_mix_v2(cs, act, up);
-                    })) {
-                    return false;
-                }
-                im->launched = f8r::c1_hc_fuse_v21_launches_for_test() - before;
-                im->o        = image(bo);
-                im->a        = image(ba);
-                im->inj      = image(bi);
-                return true;
-            };
-            Img i0, i1;
-            if (!run(true, &i0) || !run(false, &i1)) {
-                return;
-            }
-            ++cases;
-            if (i0.launched != 0u || i1.launched != 1u) {
-                ++bad_path;
-            }
-            const bool g_ok = p20_all_sentinel(i1.o, size_t(obytes) + c.o_off) &&
-                              (c.mirror ? p20_all_sentinel(i1.a, size_t(dbytes) + c.a_off)
-                                        : p20_all_sentinel(i1.a, 0u)) &&
-                              (c.inj ? p20_all_sentinel(i1.inj, size_t(ibytes)) : p20_all_sentinel(i1.inj, 0u));
-            if (!g_ok) {
-                ++bad_guard;
-            }
-            if (i0.o != i1.o || i0.a != i1.a || i0.inj != i1.inj) {
-                ++bad_bits;
-                if (first_bad.empty()) {
-                    first_bad = fmt(" (first: D=%u hc=%u rank=%u R=%u)", c.D, c.hc, c.rank, R);
-                }
-            }
-
-            // Also verify K().hc_up_mix_nvfp4 (kFuseAct == false; covers R = 5..8 at 4K MTP!) 0-bit vs rollback.
-            if (c.d_off % 4u == 0u) {
-                auto run_nv = [&](bool rollback, std::vector<uint8_t>* out_img, uint64_t* launched) -> bool {
-                    std::memset(bo.h(), kSentinel, size_t(bo.bytes()));
-                    p17_set_flag(f8r::kC1HcFuseDisableEnv, rollback);
-                    const uint64_t before = f8r::c1_hc_fuse_v21_launches_for_test();
-                    if (!run_ok("prop_p21_hc_up_mix_nvfp4", [&](CudaStream& cs) {
-                            HcUpMixNvfp4Args up{};
-                            up.a            = bd.at(c.d_off, dbytes);
-                            up.w_up         = bw.view();
-                            up.s_block      = bsb.view();
-                            up.tensor_scale = 0.75f;
-                            if (c.use_st) {
-                                up.s_tensor = bst.view();
-                            }
-                            up.normed   = bn.at(c.n_off, nbytes);
-                            up.x_in     = bo.at(c.o_off, obytes);
-                            up.rows     = R;
-                            up.d_model  = c.D;
-                            up.hc_count = c.hc;
-                            up.rank     = c.rank;
-                            return K().hc_up_mix_nvfp4(cs, up);
-                        })) {
-                        return false;
-                    }
-                    *launched = f8r::c1_hc_fuse_v21_launches_for_test() - before;
-                    *out_img  = image(bo);
-                    return true;
-                };
-                std::vector<uint8_t> nv0, nv1;
-                uint64_t             nl0 = 0u, nl1 = 0u;
-                if (!run_nv(true, &nv0, &nl0) || !run_nv(false, &nv1, &nl1)) {
-                    return;
-                }
-                ++cases;
-                if (nl0 != 0u || nl1 != 1u) {
-                    ++bad_path;
-                }
-                if (!p20_all_sentinel(nv1, size_t(obytes) + c.o_off)) {
-                    ++bad_guard;
-                }
-                if (nv0 != nv1) {
-                    ++bad_bits;
-                    if (first_bad.empty()) {
-                        first_bad = fmt(" (first nvfp4: D=%u hc=%u rank=%u R=%u)", c.D, c.hc, c.rank, R);
-                    }
-                }
-            }
-        }
-    }
-    p17_set_flag(f8r::kC1HcFuseDisableEnv, false);
-    check(bad_bits == 0u && bad_guard == 0u,
-          "qw4_hc_up_mix_v21 == STATOR_NO_V21_C1_HC_FUSE=1 bitwise (x_in, a mirror, inj + guards) over %zu cases "
-          "(D 1..2048, hc 3/4/5/8, rank 64..512, R 1..11, misaligned +2B, +-0/subnormal/+-Inf/NaN): diffs=%zu "
-          "guard_bad=%zu%s",
-          cases, bad_bits, bad_guard, first_bad.c_str());
-    check(bad_path == 0u && cases > 0u,
-          "qw4_hc_up_mix_v21 path selection (live STATOR_NO_V21_C1_HC_FUSE toggle; rollback launches 0): mismatches=%zu",
-          bad_path);
+    check(st.ok() && n == 6u && bad == 0u,
+          "qw4_gdn_v21 (rec_norm x2 + rmsnorm_gated_fp8 x4 = %u kernels): localSizeBytes == 0 (max %u) && "
+          "numRegs <= 128 (regs: %s), violations=%u%s%s",
+          n, mx_l, regs.c_str(), bad, st.ok() ? "" : " ", st.ok() ? "" : st.message.c_str());
 }
 
 void p21_gdn_rec_norm() {
@@ -5547,24 +5336,19 @@ void p21_gdn_norm_quant() {
           bad_path);
 }
 
-void prop_p21_c1_gdn_fuse() {
-    section("P21_c1_gdn_fuse: v0.21 qw4_hc_up_mix_v21 + qw4_gdn_recurrent_norm_v21 + qw4_gdn_rmsnorm_gated_fp8_v21 "
+void prop_p21_gdn_fuse() {
+    section("P21_gdn_fuse: v0.21 qw4_gdn_recurrent_norm_v21 + qw4_gdn_rmsnorm_gated_fp8_v21 "
             "(live toggles, LOCAL==0, REG<=128, 0-bit parity, y_discard, tape/replay, alignments, edges, canaries)");
-    const EnvSave sv_hc(f8r::kC1HcFuseDisableEnv);
     const EnvSave sv_rn(f8r::kGdnRecNormDisableEnv);
     const EnvSave sv_nq(f8r::kGdnNormQuantDisableEnv);
     const EnvSave sv_fast("STATOR_NO_V11_GDN_FAST");
     const EnvSave sv_v18g("STATOR_NO_V18_GDN_REC_V2");
-    const EnvSave sv_v18h("STATOR_NO_V18_HC_UP_V3");
-    unsetenv(f8r::kC1HcFuseDisableEnv);
     unsetenv(f8r::kGdnRecNormDisableEnv);
     unsetenv(f8r::kGdnNormQuantDisableEnv);
     unsetenv("STATOR_NO_V11_GDN_FAST");
     unsetenv("STATOR_NO_V18_GDN_REC_V2");
-    unsetenv("STATOR_NO_V18_HC_UP_V3");
     p21_toggles();
     p21_attrs();
-    p21_hc_up_mix();
     p21_gdn_rec_norm();
     p21_gdn_norm_quant();
 }
@@ -5675,7 +5459,7 @@ int main(int argc, char** argv) {
     prop_p17_gdn();
     prop_p18_qsa();
     prop_p20_hc_epi();
-    prop_p21_c1_gdn_fuse();
+    prop_p21_gdn_fuse();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");

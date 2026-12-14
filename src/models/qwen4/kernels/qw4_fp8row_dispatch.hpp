@@ -20,7 +20,6 @@
 //   lock while capturing, summed back-to-back reps). STATOR_NO_V17_HC_DROP_NORMED keeps writing the BF16 HC normed.
 //   STATOR_NO_V20_HC_EPI_V2 (set, non-empty and not starting with '0' disables; re-read live) restores the v0.19
 //   prefill kernels: qw4_bf16_to_fp8_row_reg, qw4_hc_norm_quant_inj, qw4_fp8row_epilogue_bf16_vec8_v2 (+ y store).
-//   STATOR_NO_V21_C1_HC_FUSE (same spelling; re-read live) disables qw4_hc_up_mix_v21 and restores qw4_hc_up_mix_v2.
 //   STATOR_NO_V21_GDN_REC_NORM (same spelling; re-read live) disables fused qw4_gdn_recurrent_norm_v21.
 //   STATOR_NO_V21_GDN_NORM_QUANT (same spelling; re-read live) disables fused prefill qw4_gdn_rmsnorm_gated_fp8_v21.
 
@@ -42,7 +41,6 @@ inline constexpr const char* kFp8ColdTuneDisableEnv = "STATOR_NO_V17_FP8_COLD_TU
 inline constexpr const char* kHcDropNormedDisableEnv = "STATOR_NO_V17_HC_DROP_NORMED"; // v0.17 drop sc.normed rollback
 inline constexpr const char* kFp8TuneLogEnv         = "STATOR_FP8_TUNE_LOG";         // 1 => one stderr line per tuned plan
 inline constexpr const char* kHcEpiV2DisableEnv      = "STATOR_NO_V20_HC_EPI_V2";      // v0.20 prefill HC / epilogue V2 rollback
-inline constexpr const char* kC1HcFuseDisableEnv     = "STATOR_NO_V21_C1_HC_FUSE";     // v0.21 c=1 hc_up_mix_v21 rollback
 inline constexpr const char* kGdnRecNormDisableEnv   = "STATOR_NO_V21_GDN_REC_NORM";   // v0.21 GDN rec+norm fusion rollback
 inline constexpr const char* kGdnNormQuantDisableEnv = "STATOR_NO_V21_GDN_NORM_QUANT"; // v0.21 GDN prefill norm+FP8 quant rollback
 inline constexpr uint64_t    kFp8ColdScrubBytes     = 32ull << 20; // v0.17 L2 scrub between timed reps (> GB10 L2)
@@ -239,13 +237,9 @@ bool prewarm_fp8row_gemm(CudaStream& s, uint32_t rows, uint32_t n, uint32_t k, S
 void release_resources() noexcept;
 
 // ===============================================================================================================
-// v0.21.0 c = 1 HC fusion + GDN recurrent/norm & prefill norm/FP8-quant fusions (IEEE-strict TUs:
-// qw4_norm_hc_exact.cu and qw4_gdn_exact.cu). All rollback flags are re-read live via std::getenv (never cached):
-// set, non-empty, and not starting with '0' disables.
+// v0.21.0 GDN recurrent/norm & prefill norm/FP8-quant fusions (IEEE-strict TU: qw4_gdn_exact.cu). All rollback
+// flags are re-read live via std::getenv (never cached): set, non-empty, and not starting with '0' disables.
 // ===============================================================================================================
-
-// v0.21 c=1 hc_up_mix_v21 enabled? Re-reads STATOR_NO_V21_C1_HC_FUSE live (0-bit identical to qw4_hc_up_mix_v2).
-bool c1_hc_fuse_v21_enabled() noexcept;
 
 // v0.21 GDN recurrent + RMSNormGated fusion enabled? Re-reads STATOR_NO_V21_GDN_REC_NORM live (0-bit identical to
 // 8-warp Qwen4Kernels::gdn_recurrent + Qwen4Kernels::rmsnorm_gated).
@@ -310,13 +304,10 @@ struct GdnNormQuantArgs {
 
 bool gdn_rmsnorm_gated_fp8_v21(CudaStream& s, const GdnNormQuantArgs& a, Status* err = nullptr);
 
-// v0.21 test-only cudaFuncGetAttributes & launch-counter probes (defined in qw4_norm_hc_exact.cu / qw4_gdn_exact.cu):
-//   * c1_hc_fuse_v21_func_attrs_for_test: 12 kernels (qw4_hc_up_mix_v21<{4,8}, {1,4,8}, {true,false}>).
+// v0.21 test-only cudaFuncGetAttributes & launch-counter probes (defined in qw4_gdn_exact.cu):
 //   * gdn_v21_func_attrs_for_test: 6 kernels (qw4_gdn_recurrent_norm_v21<{false,true}>,
 //     qw4_gdn_rmsnorm_gated_fp8_v21<{4,8}, {false,true}>).
-Status   c1_hc_fuse_v21_func_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t cap, uint32_t* n);
-uint64_t c1_hc_fuse_v21_launches_for_test() noexcept;
-Status   gdn_v21_func_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t cap, uint32_t* n);
-void     gdn_v21_launch_counts_for_test(uint64_t* rec_norm, uint64_t* norm_quant);
+Status gdn_v21_func_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t cap, uint32_t* n);
+void   gdn_v21_launch_counts_for_test(uint64_t* rec_norm, uint64_t* norm_quant);
 
 } // namespace stator::qwen4::fp8row
