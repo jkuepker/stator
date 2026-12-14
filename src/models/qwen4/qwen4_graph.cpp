@@ -2116,10 +2116,15 @@ struct Qwen4Engine::Impl {
         const bool mvalid = greedy && dp_rows.want_margin && K_draft <= kMaxSpecDraft;
         const uint32_t mmil_draft =
             mvalid ? mtp_step_margin_milli(static_cast<const float*>(sc.draft_margin.host_ptr), K_draft) : 0u;
-        const uint32_t K_verify =
-            (mvalid && mtp_conf_trunc_v21_enabled())
-                ? select_verify_k_conf_trunc(K_draft, static_cast<const float*>(sc.draft_margin.host_ptr))
-                : K_draft;
+        uint32_t K_verify = K_draft;
+        if (mvalid && mtp_conf_trunc_v21_enabled()) {
+            const MtpKCycle trunc_cyc = parse_mtp_k_cycle(std::getenv("STATOR_TEST_V21_CONF_TRUNC_K"));
+            if (trunc_cyc.len != 0u) {
+                K_verify = std::min(trunc_cyc.at(a.mtp_steps), K_draft);
+            } else {
+                K_verify = select_verify_k_conf_trunc(K_draft, static_cast<const float*>(sc.draft_margin.host_ptr));
+            }
+        }
         const uint32_t R_verify = K_verify + 1u;
 
         // ---- 2. trunk verify: [anchor, d_1..d_{K_verify}] in ONE strict rows-exact pass ----------------------------
@@ -2176,11 +2181,12 @@ struct Qwen4Engine::Impl {
             for (uint32_t i = 0; i < n; ++i) emitted->push_back(fb->token_ids[i]);
             accepted = n - 1u;
         }
-        if (mtp_opt.use_device_verdict()) mtp_opt.observe(accepted, K_verify);
-        if (mtp_adapt_k3_v18_enabled()) a.k3.observe(accepted, K_verify); // per-request K3 controller (MTP steps only)
-        // v0.19 / v0.21: feed verified counts (accepted, K_verify) with full draft-chain margin mmil_draft so persistent
-        // tail truncation pulls K_draft down too. T = 0 output stays K-invariant via rows-exact verify.
-        a.confk.observe(accepted, K_verify, mmil_draft, mvalid);
+        if (mtp_opt.use_device_verdict()) mtp_opt.observe(accepted, K_draft);
+        if (mtp_adapt_k3_v18_enabled()) a.k3.observe(accepted, K_draft); // per-request K3 controller (MTP steps only)
+        // v0.19 / v0.21: feed drafted count K_draft (unverified truncated tail tokens yielded 0 accepts, so truncated
+        // K_verify < K_draft never causes false 2 -> 3 promotion and persistent truncation pulls K_draft down).
+        a.confk.observe(accepted, K_draft, mmil_draft, mvalid);
+        record_mtp_conf_trunc_for_test(K_verify, K_draft, accepted);
         a.mtp_steps += 1;
         if (greedy && accepted < K_verify && !emitted->empty()) {
             a.shortlist_guard.observe_miss(emitted->back());
@@ -2203,11 +2209,11 @@ struct Qwen4Engine::Impl {
         Q4_TRY(commit_verify(a.kv, st, R_verify, accepted + 1u, P_c, dtok, xprev_saved));
         {
             std::lock_guard<std::mutex> lk(state_mu);
-            metrics.spec_draft_tokens_total += K_verify;
+            metrics.spec_draft_tokens_total += K_draft;
             metrics.spec_accepted_total += accepted;
             metrics.spec_drafts_total += 1;
         }
-        a.m.spec_proposed += K_verify;
+        a.m.spec_proposed += K_draft;
         a.m.spec_accepted += accepted;
         a.m.spec_steps += 1;
         return Status::Ok();

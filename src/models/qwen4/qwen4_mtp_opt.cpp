@@ -8,6 +8,7 @@
 #include "stator/kernels.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <string>
 
@@ -125,6 +126,38 @@ uint32_t select_verify_k_conf_trunc(uint32_t k_draft, const float* margins) noex
         }
     }
     return k_draft;
+}
+
+namespace {
+std::atomic<uint64_t> g_trunc_steps{0};
+std::atomic<uint64_t> g_trunc_to_1{0};
+std::atomic<uint64_t> g_trunc_full_accept{0};
+} // namespace
+
+void reset_mtp_conf_trunc_stats_for_test() noexcept {
+    g_trunc_steps.store(0u, std::memory_order_relaxed);
+    g_trunc_to_1.store(0u, std::memory_order_relaxed);
+    g_trunc_full_accept.store(0u, std::memory_order_relaxed);
+}
+
+void record_mtp_conf_trunc_for_test(uint32_t k_verify, uint32_t k_draft, uint32_t accepted) noexcept {
+    if (k_verify < k_draft) {
+        g_trunc_steps.fetch_add(1u, std::memory_order_relaxed);
+        if (k_verify == 1u) {
+            g_trunc_to_1.fetch_add(1u, std::memory_order_relaxed);
+        }
+        if (accepted == k_verify) {
+            g_trunc_full_accept.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+}
+
+MtpConfTruncTestStats mtp_conf_trunc_stats_for_test() noexcept {
+    MtpConfTruncTestStats s;
+    s.trunc_steps       = g_trunc_steps.load(std::memory_order_relaxed);
+    s.trunc_to_1        = g_trunc_to_1.load(std::memory_order_relaxed);
+    s.trunc_full_accept = g_trunc_full_accept.load(std::memory_order_relaxed);
+    return s;
 }
 
 uint32_t mtp_margin_milli(float margin) noexcept {

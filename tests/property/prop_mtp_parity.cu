@@ -4047,6 +4047,25 @@ void prop_v21_mtp_opt() {
         chk(fast5.current_k() == 7u && s5 <= 10u && fast8.current_k() == 7u && s8 <= 7u,
             "v0.21 EV convergence: 5.5-logit -> K=7 in %u steps (<= 10); 8.5-logit -> K=7 in %u steps (<= 7)", s5, s8);
 
+        // Persistent truncation (accepted = K_verify < K_draft passed as drafted = K_draft):
+        // - K = 2 truncated to 1 (1/2) must NEVER false-promote 2 -> 3.
+        // - K = 3 repeatedly truncated to 1 (1/3) must demote 3 -> 2 (not stay stuck at K=3).
+        CT no_false(7u);
+        for (uint32_t s = 0; s < 16u; ++s) {
+            no_false.observe(1u, 2u, 200u, true);
+        }
+        CT dem_trunc(7u);
+        for (uint32_t s = 0; s < 4u; ++s) {
+            dem_trunc.observe(dem_trunc.current_k(), dem_trunc.current_k(), 5000u, true);
+        }
+        const uint32_t peak_before = dem_trunc.current_k();
+        for (uint32_t s = 0; s < 16u && dem_trunc.current_k() >= peak_before; ++s) {
+            dem_trunc.observe(1u, dem_trunc.current_k(), 200u, true);
+        }
+        chk(no_false.current_k() <= 2u && peak_before >= 3u && dem_trunc.current_k() < peak_before,
+            "persistent K_verify < K_draft truncation (drafted = K_draft): 1/2 never false-promotes (%u <= 2); "
+            "K=%u demotes to %u", no_false.current_k(), peak_before, dem_trunc.current_k());
+
         // Live rollback mid-stream: STATOR_NO_V21_MTP_EV_DEPTH=1 immediately reverts observe() to V20/V19 bitwise.
         CT rb_trk(5u);
         V19ConfRef ref(5u);
@@ -4109,9 +4128,34 @@ void prop_v21_engine() {
     EnvGuard ct0("STATOR_NO_V21_MTP_CONF_TRUNC", nullptr);
     EnvGuard ev0("STATOR_NO_V21_MTP_EV_DEPTH", nullptr);
     EnvGuard kc0("STATOR_TEST_V18_MTP_K_CYCLE", nullptr);
+    EnvGuard tk0("STATOR_TEST_V21_CONF_TRUNC_K", nullptr);
 
     chk(all_eq("v0.21 default (CONF_TRUNC + EV_DEPTH)"),
         "v0.21 default (CONF_TRUNC + EV_DEPTH): T=0 tokens == spec off across all 5 prompts");
+
+    // Non-vacuous truncation verification: force K_draft = 7 and K_verify = 1, 3, 5 via STATOR_TEST_V21_CONF_TRUNC_K="135"
+    // so K_verify < K_draft (including K_verify == 1) is guaranteed to execute on both fixture and real bundle, and
+    // verify STATOR_NO_V21_MTP_CONF_TRUNC=1 restores 0 truncations.
+    {
+        EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", "7");
+        EnvGuard tk("STATOR_TEST_V21_CONF_TRUNC_K", "135");
+        reset_mtp_conf_trunc_stats_for_test();
+        const bool                  eq_trunc = all_eq("forced CONF_TRUNC K=1/3/5 of 7");
+        const MtpConfTruncTestStats st_on    = mtp_conf_trunc_stats_for_test();
+        chk(eq_trunc && st_on.trunc_steps > 0u && st_on.trunc_to_1 > 0u,
+            "K_draft=7 forced CONF_TRUNC (K_verify=1,3,5): T=0 == spec off, non-vacuous (%llu trunc steps, %llu at K_verify=1, "
+            "%llu full-accepts)",
+            static_cast<unsigned long long>(st_on.trunc_steps), static_cast<unsigned long long>(st_on.trunc_to_1),
+            static_cast<unsigned long long>(st_on.trunc_full_accept));
+
+        EnvGuard                    ct1("STATOR_NO_V21_MTP_CONF_TRUNC", "1");
+        reset_mtp_conf_trunc_stats_for_test();
+        const bool                  eq_rb = all_eq("CONF_TRUNC=off rollback under K=1/3/5 hook");
+        const MtpConfTruncTestStats st_rb = mtp_conf_trunc_stats_for_test();
+        chk(eq_rb && st_rb.trunc_steps == 0u,
+            "STATOR_NO_V21_MTP_CONF_TRUNC=1 (live): T=0 == spec off and 0 truncations executed (%llu)",
+            static_cast<unsigned long long>(st_rb.trunc_steps));
+    }
 
     for (const char* cyc : {"7", "5", "67", "7654321", "37"}) {
         EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", cyc);
@@ -4121,15 +4165,17 @@ void prop_v21_engine() {
     }
     {
         EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", "7");
+        EnvGuard tk("STATOR_TEST_V21_CONF_TRUNC_K", "12");
         EnvGuard dt("STATOR_NO_V07_MTP_DEFER_TAIL", "1");
         chk(all_eq("CONF_TRUNC + no defer_tail"),
-            "K-cycle 7 + CONF_TRUNC + STATOR_NO_V07_MTP_DEFER_TAIL=1: T=0 tokens == spec off");
+            "K-cycle 7 + CONF_TRUNC (1,2) + STATOR_NO_V07_MTP_DEFER_TAIL=1: T=0 tokens == spec off");
     }
     {
         EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", "7");
+        EnvGuard tk("STATOR_TEST_V21_CONF_TRUNC_K", "12");
         EnvGuard cg("STATOR_NO_V18_MTP_CHAIN_GRAPH", "1");
         chk(all_eq("CONF_TRUNC + per-step draft graphs"),
-            "K-cycle 7 + CONF_TRUNC + per-step draft graphs: T=0 tokens == spec off");
+            "K-cycle 7 + CONF_TRUNC (1,2) + per-step draft graphs: T=0 tokens == spec off");
     }
     {
         EnvGuard   ab("STATOR_NO_V08_MTP_AUTO_BATCH", "1");

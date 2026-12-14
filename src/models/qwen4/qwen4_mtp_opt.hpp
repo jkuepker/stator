@@ -279,8 +279,8 @@ public:
     static constexpr uint32_t kEvDeepSuperMilli    = 8000u; // 8.0 logits: 1-step deep promotion
     static constexpr uint32_t kEvDeepWeakMilli     = 2500u; // 2.5 logits: below => leave K >= 6 at once
     static constexpr uint32_t kEvDeepPromoteStreak = 2u;
-    static constexpr int32_t  kEvLowPromoteQ16     = 29491; // ceil(0.45 * 2^16): 1 -> 2
-    static constexpr int32_t  kEvLowDemoteQ16      = 22938; // floor(0.35 * 2^16): 2 -> 1
+    static constexpr int32_t  kEvLowPromoteQ16     = 29492; // ceil(0.45 * 2^16): 1 -> 2
+    static constexpr int32_t  kEvLowDemoteQ16      = 22937; // floor(0.35 * 2^16): 2 -> 1
     static constexpr int32_t  kEvPromoteQ16[kMaxAdaptiveKV20 + 1u] = {0,     0,     51119, 55706,
                                                                      58983, 59638, 60949, 0}; // .78 .85 .90 .91 .93 (ceil)
     static constexpr int32_t  kEvDemoteQ16[kMaxAdaptiveKV20 + 1u]  = {0,     0,     0,     42598,
@@ -343,6 +343,16 @@ bool mtp_ev_depth_v21_enabled() noexcept;   // !STATOR_NO_V21_MTP_EV_DEPTH: fast
 // margins (pointwise) and k_draft.
 inline constexpr uint32_t kTruncMilli[kMaxSpecDraft] = {0u, 50u, 120u, 300u, 420u, 450u, 450u};
 uint32_t select_verify_k_conf_trunc(uint32_t k_draft, const float* margins) noexcept;
+
+// Test-only telemetry for confidence-gated verify truncation (used by prop_mtp_parity Section 20b).
+struct MtpConfTruncTestStats {
+    uint64_t trunc_steps       = 0;
+    uint64_t trunc_to_1        = 0;
+    uint64_t trunc_full_accept = 0;
+};
+void                   reset_mtp_conf_trunc_stats_for_test() noexcept;
+void                   record_mtp_conf_trunc_for_test(uint32_t k_verify, uint32_t k_draft, uint32_t accepted) noexcept;
+MtpConfTruncTestStats  mtp_conf_trunc_stats_for_test() noexcept;
 
 // v0.19 draft-graph key bits (GraphKey::flags of the per-step draft graphs and the chain graph; bits 0..3 are the
 // v0.9 screen / nvfp4 / shortlist encoding). Each bit changes what a captured graph contains, so a live flag flip
