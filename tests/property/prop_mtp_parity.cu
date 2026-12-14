@@ -4201,6 +4201,7 @@ void prop_v21_engine() {
         req.prompt_tokens        = prompts[0];
         req.sampling.temperature = temp;
         req.sampling.top_p       = 0.9f;
+        req.sampling.has_seed    = true;
         req.sampling.seed        = 0x123456789ABCDEF0ULL;
         req.sampling.max_tokens  = 24u;
         req.sampling.ignore_eos  = true;
