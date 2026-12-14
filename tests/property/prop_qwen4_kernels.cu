@@ -5224,7 +5224,7 @@ void p21_gdn_rec_norm() {
                                         fa.y_row_stride = ys;
                                         Status pe;
                                         if (!f8r::gdn_recurrent_norm_v21(cs, fa, &pe)) {
-                                            return pe.ok() ? Status::Err(stator::ErrorCode::InternalError, "not handled")
+                                            return pe.ok() ? Status::Err(stator::ErrorCode::Unsupported, "not handled")
                                                            : pe;
                                         }
                                         return pe;
