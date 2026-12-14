@@ -27,6 +27,10 @@
 //      (written by tests/qwen4/test_qwen4_forward), else ./qwen4_forward_fixture/tiny.stator, else (with --gpu only)
 //      $STATOR_QWEN4_BUNDLE; SKIPs (exit 0) when none exists (e.g. before test_qwen4_forward has produced the fixture).
 //   (3c also pins the v0.9 default adaptive ceiling kDefaultMtpK = 2 with STATOR_QWEN4_MTP_K / rollback overrides.)
+//   22. (pure CPU, v0.22) PromptLookupDrafter / MtpLookupSyncTracker: live STATOR_NO_V22_PROMPT_LOOKUP /
+//      STATOR_V22_LOOKUP_MIN_GRAM toggles, 0 heap allocations after init over 100K appends / proposes, < 2 MiB per slot,
+//      multi-wraparound ring safety vs a brute-force bucket-chain oracle, exact-match / priority / max_k / <= 8 probe
+//      edge cases, seed_prompt skip-ahead equivalence, uint32 rebase, and catch-up range invariants.
 //
 // Seed: `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED (0x.. ok); default fixed. Exit: 0 pass, 1 fail, 77 no CUDA
 // device (property 3 still runs first), 2 usage.
@@ -64,6 +68,14 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+// v0.22: heap-usage probe for the zero-allocation property (glibc >= 2.33; elsewhere buffer-identity checks only).
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+#include <malloc.h>
+#define STATOR_V22_HAVE_MALLINFO2 1
+#else
+#define STATOR_V22_HAVE_MALLINFO2 0
+#endif
 
 using stator::BufferView;
 using stator::CudaBuffer;
@@ -4461,6 +4473,734 @@ void prop_v21_head_r1_engine() {
     mtp->stop();
 }
 
+// =================================================================================================================
+// 22. v0.22 PROMPT_LOOKUP (pure CPU): PromptLookupDrafter + MtpLookupSyncTracker
+// =================================================================================================================
+constexpr const char* kV22NoLookupEnv = "STATOR_NO_V22_PROMPT_LOOKUP";
+constexpr const char* kV22MinGramEnv  = "STATOR_V22_LOOKUP_MIN_GRAM";
+
+bool v22_heap_in_use(size_t* out) {
+#if STATOR_V22_HAVE_MALLINFO2
+    const struct mallinfo2 mi = ::mallinfo2();
+    *out                      = mi.uordblks + mi.hblkhd;
+    return true;
+#else
+    *out = 0;
+    return false;
+#endif
+}
+
+// Independent brute-force oracle of PromptLookupDrafter::propose_with: live window [lo, L) of the full sequence, for
+// g = min(4, avail - 1) .. min_gram, walk end positions e = L - 2 down to lo + g - 1 (== the most-recent-first chain of
+// the g-gram table under lag-1 insertion), count those in the suffix's bucket, stop after kLookupMaxCandidates, first
+// exact g-token match wins and yields min(max_k, kMaxMtpK, L - 1 - e) continuation tokens.
+uint32_t v22_oracle(const std::vector<int32_t>& seq, uint32_t window, uint32_t bucket_mask, uint32_t max_k,
+                    uint32_t min_gram, int32_t* out, uint32_t* out_gram) {
+    *out_gram = 0u;
+    if (max_k == 0u) {
+        return 0u;
+    }
+    const uint32_t eff   = std::min(max_k, kMaxMtpK);
+    const uint32_t mg    = std::clamp(min_gram, kLookupMinGramLo, kLookupMaxGram);
+    const uint32_t L     = static_cast<uint32_t>(seq.size());
+    const uint32_t lo    = L > window ? L - window : 0u;
+    const uint32_t avail = L - lo;
+    if (avail < mg + 1u) {
+        return 0u;
+    }
+    for (uint32_t g = std::min(kLookupMaxGram, avail - 1u); g >= mg; --g) {
+        const int32_t* suf    = seq.data() + (L - g);
+        const uint32_t b      = PromptLookupDrafter::gram_bucket(suf, g, bucket_mask);
+        uint32_t       probes = 0u;
+        for (uint32_t e = L - 2u; e >= lo + g - 1u; --e) { // lo + g - 1 >= 1: never wraps
+            const int32_t* gp = seq.data() + (e + 1u - g);
+            if (PromptLookupDrafter::gram_bucket(gp, g, bucket_mask) != b) {
+                continue;
+            }
+            if (++probes > kLookupMaxCandidates) {
+                break;
+            }
+            if (std::equal(gp, gp + g, suf)) {
+                const uint32_t k = std::min(eff, L - 1u - e);
+                for (uint32_t i = 0; i < k; ++i) out[i] = seq[e + 1u + i];
+                *out_gram = g;
+                return k;
+            }
+        }
+    }
+    return 0u;
+}
+
+int32_t v22_rand_token(uint32_t alphabet) {
+    static const int32_t kExtreme[] = {0, 248319, std::numeric_limits<int32_t>::max(), -1,
+                                       std::numeric_limits<int32_t>::min()};
+    if (g_rng.below(64u) == 0u) {
+        return kExtreme[g_rng.below(5u)];
+    }
+    return static_cast<int32_t>(g_rng.below(alphabet));
+}
+
+// Compare drafter vs oracle for one (max_k, min_gram); returns true on exact agreement.
+bool v22_agree(const PromptLookupDrafter& d, const std::vector<int32_t>& seq, uint32_t max_k, uint32_t min_gram,
+               uint32_t* out_k = nullptr) {
+    int32_t        a[kMaxMtpK + 1u] = {};
+    int32_t        b[kMaxMtpK + 1u] = {};
+    uint32_t       la = 0xFFFFFFFFu, ga = 0xFFFFFFFFu, gb = 0u;
+    const uint32_t ka = d.propose_with(max_k, min_gram, a, &la, &ga);
+    const uint32_t kb = v22_oracle(seq, d.window(), d.bucket_mask(), max_k, min_gram, b, &gb);
+    if (out_k != nullptr) *out_k = ka;
+    const uint32_t L  = static_cast<uint32_t>(seq.size());
+    const uint32_t lo = L > d.window() ? L - d.window() : 0u;
+    return ka == kb && la == ka && ga == gb && std::equal(a, a + ka, b) && d.total_tokens() == uint64_t(L) &&
+           d.window_start() == uint64_t(lo) && ka <= std::min(max_k, kMaxMtpK);
+}
+
+// Randomized append / propose stream (copy runs => long repeated spans, incl. copies from evicted history) checked
+// against the oracle every `oracle_every` steps. Occasionally reset(max_len) / seed_prompt(tail).
+void v22_stress(uint32_t cap, uint32_t steps, uint32_t oracle_every, Tally& t, uint64_t* hits, uint64_t* checks) {
+    PromptLookupDrafter  d(cap);
+    std::vector<int32_t> seq;
+    seq.reserve(size_t(steps) * 8u + 64u);
+    bool   copying = false;
+    size_t src     = 0;
+    for (uint32_t s = 0; s < steps; ++s) {
+        const uint32_t ev = g_rng.below(20000u);
+        if (ev == 0u) {
+            const uint32_t opts[] = {0u, 5u, 16u, 40u, cap / 2u, cap, cap * 2u};
+            const uint32_t ml     = opts[g_rng.below(7u)];
+            d.reset(ml);
+            seq.clear();
+            copying              = false;
+            const uint32_t w_exp = (ml > 0u && ml < cap) ? std::max(ml, kLookupMinWindow) : cap;
+            if (d.window() != w_exp || d.total_tokens() != 0u) {
+                t.fail("cap %u: reset(%u) window %u (want %u)", cap, ml, d.window(), w_exp);
+            }
+        } else if (ev == 1u && !seq.empty()) {
+            const size_t         len = g_rng.below(static_cast<uint32_t>(seq.size()) + 1u);
+            std::vector<int32_t> tail(seq.end() - static_cast<std::ptrdiff_t>(len), seq.end());
+            d.seed_prompt(tail.data(), static_cast<uint32_t>(len));
+            seq     = tail;
+            copying = false;
+        }
+        int32_t        buf[8] = {};
+        const uint32_t n = 1u + g_rng.below(8u);
+        for (uint32_t i = 0; i < n; ++i) {
+            int32_t tok = 0;
+            if (copying && g_rng.below(16u) != 0u) {
+                tok = seq[src++];
+            } else {
+                copying = !seq.empty() && g_rng.below(3u) == 0u;
+                if (copying) {
+                    const uint32_t span = static_cast<uint32_t>(std::min<size_t>(seq.size(), size_t(cap) * 2u + 8u));
+                    src                 = seq.size() - 1u - g_rng.below(span);
+                    tok                 = seq[src++];
+                } else {
+                    tok = v22_rand_token(24u);
+                }
+            }
+            buf[i] = tok;
+            seq.push_back(tok); // reserved: src stays valid
+        }
+        d.append_tokens(buf, n);
+        if (s % oracle_every == 0u) {
+            const uint32_t mk = g_rng.below(10u);
+            const uint32_t mg = 2u + g_rng.below(3u);
+            uint32_t       k  = 0u;
+            ++t.seen;
+            ++*checks;
+            if (!v22_agree(d, seq, mk, mg, &k)) {
+                t.fail("cap %u step %u (L %zu, window %u): max_k %u min_gram %u drafter != oracle", cap, s, seq.size(),
+                       d.window(), mk, mg);
+            }
+            *hits += k != 0u ? 1u : 0u;
+        }
+    }
+}
+
+void v22_build(PromptLookupDrafter& d, const std::vector<int32_t>& seq) {
+    d.reset(0u);
+    d.append_tokens(seq.data(), static_cast<uint32_t>(seq.size()));
+}
+
+bool v22_span_ok(const MtpCatchupSpan& sp, uint32_t start, uint32_t count, const std::vector<int32_t>& truth,
+                 uint32_t cap) {
+    bool ok = sp.start_pos == start && sp.count == count && sp.end_pos == start + count;
+    if (count == 0u) {
+        return ok && sp.tokens == nullptr && sp.xprev_slots == nullptr;
+    }
+    if (sp.tokens == nullptr || sp.xprev_slots == nullptr) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        ok = ok && sp.tokens[i] == truth[size_t(start) + i] && sp.xprev_slots[i] == (start + i) % cap;
+    }
+    return ok;
+}
+
+void prop_v22_prompt_lookup() {
+    section("22. v0.22 PROMPT_LOOKUP (CPU): suffix n-gram drafter + MTP catch-up tracker");
+    EnvGuard no_lookup_guard(kV22NoLookupEnv, nullptr);
+    EnvGuard min_gram_guard(kV22MinGramEnv, nullptr);
+
+    // ---- (a) live toggles ---------------------------------------------------------------------------------------
+    {
+        bool ok = prompt_lookup_v22_enabled();
+        ::setenv(kV22NoLookupEnv, "0", 1);
+        ok = ok && prompt_lookup_v22_enabled();
+        ::setenv(kV22NoLookupEnv, "1", 1);
+        ok = ok && !prompt_lookup_v22_enabled();
+        ::setenv(kV22NoLookupEnv, "true", 1);
+        ok = ok && !prompt_lookup_v22_enabled();
+        ::setenv(kV22NoLookupEnv, "yes", 1);
+        ok = ok && !prompt_lookup_v22_enabled();
+        ::unsetenv(kV22NoLookupEnv);
+        ok = ok && prompt_lookup_v22_enabled();
+        chk(ok, "STATOR_NO_V22_PROMPT_LOOKUP: unset / \"0\" => on, \"1\" / \"true\" / \"yes\" => off, live per call");
+
+        // Exact 4-gram match on an already-seeded drafter; the flag flips propose() live without re-seeding.
+        const std::vector<int32_t> seq = {10, 11, 12, 13, 20, 21, 22, 5, 6, 10, 11, 12, 13};
+        const int32_t              want[7] = {20, 21, 22, 5, 6, 10, 11};
+        PromptLookupDrafter        d(64u);
+        d.seed_prompt(seq.data(), static_cast<uint32_t>(seq.size()));
+        int32_t  out[kMaxMtpK] = {};
+        uint32_t len = 99u, gram = 99u;
+        uint32_t k0  = d.propose(7u, out, &len, &gram);
+        bool     on0 = k0 == 7u && len == 7u && gram == 4u && std::equal(out, out + 7, want);
+        ::setenv(kV22NoLookupEnv, "1", 1);
+        len           = 99u;
+        gram          = 99u;
+        const uint32_t k1  = d.propose(7u, out, &len, &gram);
+        const bool     off = k1 == 0u && len == 0u && gram == 0u;
+        ::setenv(kV22NoLookupEnv, "0", 1);
+        std::fill(out, out + kMaxMtpK, 0);
+        k0       = d.propose(7u, out, &len, &gram);
+        bool on1 = k0 == 7u && len == 7u && gram == 4u && std::equal(out, out + 7, want);
+        ::unsetenv(kV22NoLookupEnv);
+        k0  = d.propose(7u, out, &len, &gram);
+        on1 = on1 && k0 == 7u && std::equal(out, out + 7, want);
+        chk(on0 && off && on1, "seeded 4-gram match: propose = 7 tokens; =1 => 0 (out_len 0) at once; \"0\" / unset "
+                               "=> the same 7 tokens again without re-seeding");
+
+        // Pure min-gram parser.
+        const bool parse_ok =
+            parse_prompt_lookup_min_gram(nullptr) == 3u && parse_prompt_lookup_min_gram("") == 3u &&
+            parse_prompt_lookup_min_gram("0") == 3u && parse_prompt_lookup_min_gram("1") == 3u &&
+            parse_prompt_lookup_min_gram("2") == 2u && parse_prompt_lookup_min_gram("3") == 3u &&
+            parse_prompt_lookup_min_gram("4") == 4u && parse_prompt_lookup_min_gram("5") == 3u &&
+            parse_prompt_lookup_min_gram("abc") == 3u && parse_prompt_lookup_min_gram("-3") == 3u &&
+            parse_prompt_lookup_min_gram("22") == 3u && parse_prompt_lookup_min_gram("4 ") == 3u &&
+            kDefaultLookupMinGram == 3u;
+        chk(parse_ok, "parse_prompt_lookup_min_gram: \"2\"/\"3\"/\"4\" exact, nullptr/\"\"/0/1/5/abc/-3/22/\"4 \" => 3");
+
+        // Live min-gram: histories with ONLY a 2-gram / ONLY a 3-gram / ONLY a 4-gram earlier occurrence.
+        struct Case {
+            std::vector<int32_t> seq;
+            uint32_t             gram;   // matched n-gram length when allowed
+            uint32_t             k;      // proposal length (max_k = 7)
+            int32_t              first;  // first proposed token
+        };
+        const Case cases[] = {
+            {{1, 2, 3, 7, 8, 9, 2, 3}, 2u, 5u, 7},
+            {{5, 1, 2, 3, 7, 8, 9, 6, 1, 2, 3}, 3u, 7u, 7},
+            {{1, 2, 3, 4, 7, 8, 1, 2, 3, 4}, 4u, 6u, 7},
+        };
+        struct V22Env {
+            const char* v;
+            uint32_t    mg;
+        };
+        const V22Env envs[] = {{nullptr, 3u}, {"2", 2u}, {"3", 3u}, {"4", 4u}, {"7", 3u}, {"x", 3u}};
+        bool         live   = true;
+        for (const Case& c : cases) {
+            PromptLookupDrafter cd(64u);
+            cd.seed_prompt(c.seq.data(), static_cast<uint32_t>(c.seq.size()));
+            for (const V22Env& e : envs) {
+                if (e.v != nullptr) {
+                    ::setenv(kV22MinGramEnv, e.v, 1);
+                } else {
+                    ::unsetenv(kV22MinGramEnv);
+                }
+                int32_t        o[kMaxMtpK] = {};
+                uint32_t       l = 99u, g = 99u;
+                const uint32_t k        = cd.propose(7u, o, &l, &g);
+                const bool     expected = c.gram >= e.mg;
+                live = live && prompt_lookup_min_gram_v22() == e.mg &&
+                       (expected ? (k == c.k && l == k && g == c.gram && o[0] == c.first)
+                                 : (k == 0u && l == 0u && g == 0u));
+            }
+        }
+        ::unsetenv(kV22MinGramEnv);
+        chk(live, "STATOR_V22_LOOKUP_MIN_GRAM live: 2-gram-only / 3-gram-only / 4-gram-only histories match iff gram "
+                  ">= min_gram (unset / invalid => 3), re-read on every propose()");
+    }
+
+    // ---- (b) memory budget, 0 heap allocations after init, wraparound safety ------------------------------------
+    {
+        PromptLookupDrafter big;
+        PromptLookupDrafter r100(100u), r0(0u), rhuge(1u << 20), rb(64u, 1u << 20), rb2(1000u, 100u);
+        const bool          mem_ok =
+            big.capacity() == 65536u && big.buckets() == 32768u && big.memory_bytes() == 1441792u &&
+            big.memory_bytes() < 2u * 1024u * 1024u && r100.capacity() == 128u && r100.buckets() == 64u &&
+            r0.capacity() == 64u && r0.buckets() == 64u && rhuge.capacity() == 65536u && rb.buckets() == 65536u &&
+            rb.memory_bytes() < 2u * 1024u * 1024u && rb2.capacity() == 1024u && rb2.buckets() == 128u &&
+            big.window() == 65536u && big.total_tokens() == 0u;
+        chk(mem_ok, "footprint: default 64K ring + 3 x 32K-bucket tables = %zu B (1.375 MiB < 2 MiB); capacity / "
+                    "buckets rounded to powers of 2 and clamped (100 -> 128, 0 -> 64, 2^20 -> 65536)",
+            big.memory_bytes());
+        MtpLookupSyncTracker trk;
+        chk(trk.capacity() == kDefaultMtpCatchupCap && trk.memory_bytes() == 3u * 4u * kDefaultMtpCatchupCap &&
+                trk.memory_bytes() < 4096u,
+            "MtpLookupSyncTracker default: %u pending rows, %zu B host metadata", trk.capacity(), trk.memory_bytes());
+    }
+    {
+        static const uint32_t kCaps[] = {64u, 128u, 256u, kDefaultLookupCapacity};
+        std::vector<int32_t>  prompt(3000u);
+        for (int32_t& v : prompt) v = v22_rand_token(32u);
+        bool     all_ok      = true;
+        bool     heap_probe  = false;
+        uint64_t total_hits  = 0u;
+        double   ns_per_prop = 0.0;
+        for (uint32_t cap : kCaps) {
+            PromptLookupDrafter              d(cap);
+            MtpLookupSyncTracker             tr(64u);
+            const PromptLookupBufferSnapshot snap0 = d.buffer_snapshot();
+            const void* tb0[3] = {tr.buffer_id(0u), tr.buffer_id(1u), tr.buffer_id(2u)};
+            int32_t     recent[1024] = {};
+            uint32_t    rpos = 0u, src = 0u;
+            bool        copying = false;
+            uint64_t    hits = 0u, mtp_steps = 0u;
+            size_t      h0 = 0u, h1 = 0u;
+            // ---- measured window: no printf / chk / std::vector growth below ----
+            heap_probe     = v22_heap_in_use(&h0);
+            const auto t0  = std::chrono::steady_clock::now();
+            d.reset(0u);
+            d.seed_prompt(prompt.data(), static_cast<uint32_t>(prompt.size()));
+            tr.reset(static_cast<uint32_t>(prompt.size()));
+            for (uint32_t s = 0; s < 100000u; ++s) {
+                int32_t        buf[8] = {};
+                const uint32_t n = 1u + g_rng.below(8u);
+                for (uint32_t i = 0; i < n; ++i) {
+                    int32_t tok = 0;
+                    if (copying && g_rng.below(12u) != 0u) {
+                        tok = recent[src++ & 1023u];
+                    } else if (rpos > 8u && g_rng.below(3u) == 0u) {
+                        copying = true;
+                        src     = rpos - 1u - g_rng.below(std::min(rpos, 1000u));
+                        tok     = recent[src++ & 1023u];
+                    } else {
+                        copying = false;
+                        tok     = v22_rand_token(32u);
+                    }
+                    buf[i]                    = tok;
+                    recent[rpos++ & 1023u]    = tok;
+                }
+                d.append_tokens(buf, n);
+                int32_t        out[kMaxMtpK] = {};
+                uint32_t       ol = 0u;
+                const uint32_t k  = d.propose(7u, out, &ol);
+                hits += k != 0u ? 1u : 0u;
+                // Tracker: lookup steps record skipped rows; every few steps catch up + one MTP step.
+                if (!tr.record_committed_tokens(tr.trunk_pos(), buf, n)) {
+                    tr.reset(tr.trunk_pos());
+                }
+                if (s % 7u == 0u) {
+                    MtpCatchupSpan sp{};
+                    while (tr.needs_catchup()) tr.consume_mtp_catchup(5u, &sp);
+                    mtp_steps += tr.record_mtp_synced_step(tr.mtp_synced_pos(), 1u + (s & 3u)) ? 1u : 0u;
+                }
+                if (s % 25000u == 24999u) {
+                    d.reset((s & 1u) != 0u ? 100u : 0u);
+                    d.seed_prompt(prompt.data(), static_cast<uint32_t>(prompt.size()));
+                }
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            v22_heap_in_use(&h1);
+            // ---- end of measured window ----
+            const bool same_bufs = d.buffer_snapshot() == snap0 && tr.buffer_id(0u) == tb0[0] &&
+                                   tr.buffer_id(1u) == tb0[1] && tr.buffer_id(2u) == tb0[2];
+            const bool ok = same_bufs && (!heap_probe || h1 == h0) && hits > 1000u && mtp_steps > 10000u;
+            all_ok        = all_ok && ok;
+            total_hits += hits;
+            if (cap == kDefaultLookupCapacity) {
+                ns_per_prop = std::chrono::duration<double, std::nano>(t1 - t0).count() / 100000.0;
+            }
+            if (!ok) {
+                std::printf("    ! cap %u: buffers %s, heap %zu -> %zu (probe %d), hits %" PRIu64 ", mtp steps %" PRIu64
+                            "\n",
+                            cap, same_bufs ? "stable" : "MOVED", h0, h1, heap_probe ? 1 : 0, hits, mtp_steps);
+            }
+        }
+        chk(all_ok, "0 heap allocations after init: reset + seed_prompt + 100K append_tokens / propose / tracker steps "
+                    "per cap (64 / 128 / 256 / 65536): buffer identity stable%s; %" PRIu64 " lookup hits",
+            heap_probe ? " and mallinfo2 in-use bytes unchanged" : " (mallinfo2 unavailable: identity only)",
+            total_hits);
+        std::printf("  info: default cap: %.0f ns per append + propose + tracker step (CPU)\n", ns_per_prop);
+    }
+    {
+        // Multi-wraparound safety + exact oracle agreement (every step at small caps, sampled at 64K).
+        struct Run {
+            uint32_t cap, steps, every;
+        };
+        static const Run kRuns[] = {{64u, 100000u, 1u}, {128u, 100000u, 1u}, {256u, 60000u, 1u},
+                                    {kDefaultLookupCapacity, 100000u, 211u}};
+        for (const Run& r : kRuns) {
+            Tally    t;
+            uint64_t hits = 0u, checks = 0u;
+            v22_stress(r.cap, r.steps, r.every, t, &hits, &checks);
+            chk(t.bad == 0u && hits > checks / 20u,
+                "cap %u: %u append steps (~%u ring wraps), %" PRIu64 " proposals == brute-force bucket-chain oracle "
+                "(%" PRIu64 " hits, %zu mismatches)",
+                r.cap, r.steps, r.steps * 4u / r.cap, checks, hits, t.bad);
+        }
+    }
+    {
+        // uint32 logical-position rebase: sequences placed just below the rebase point / at UINT32_MAX behave exactly
+        // like a fresh drafter (and the oracle).
+        static const uint32_t kOrigins[] = {kLookupRebaseAt - 300u, kLookupRebaseAt - 1u, 0xFFFFFFF0u, 0xFFFFFFFFu};
+        Tally                 t;
+        for (uint32_t origin : kOrigins) {
+            for (uint32_t cap : {64u, 256u}) {
+                PromptLookupDrafter  a(cap), b(cap);
+                std::vector<int32_t> seq;
+                a.reset_at_origin_for_test(origin, 0u);
+                b.reset(0u);
+                for (uint32_t s = 0; s < 3000u; ++s) {
+                    const int32_t tok = (s > 16u && g_rng.below(2u) == 0u)
+                                            ? seq[seq.size() - 1u - g_rng.below(std::min<uint32_t>(s, 80u))]
+                                            : v22_rand_token(16u);
+                    seq.push_back(tok);
+                    a.append_tokens(&tok, 1u);
+                    b.append_tokens(&tok, 1u);
+                    const uint32_t mk = 1u + g_rng.below(7u), mg = 2u + g_rng.below(3u);
+                    ++t.seen;
+                    if (!v22_agree(a, seq, mk, mg) || !v22_agree(b, seq, mk, mg)) {
+                        t.fail("origin 0x%08x cap %u step %u: rebased drafter != fresh drafter / oracle", origin, cap,
+                               s);
+                    }
+                }
+            }
+        }
+        chk(t.bad == 0u, "uint32 rebase: %zu proposals from origins near kLookupRebaseAt / UINT32_MAX == fresh drafter "
+                         "== oracle (%zu mismatches)",
+            t.seen, t.bad);
+    }
+
+    // ---- (c) exact-match accuracy edge cases --------------------------------------------------------------------
+    {
+        PromptLookupDrafter d(64u);
+        int32_t             out[kMaxMtpK] = {};
+        uint32_t            len = 99u, gram = 99u;
+        // Empty / short histories; L == min_gram => 0; L == min_gram + 1 => exactly 1 token.
+        d.reset(0u);
+        bool short_ok = d.propose_with(7u, 2u, out, &len, &gram) == 0u && len == 0u && gram == 0u;
+        for (uint32_t mg = 2u; mg <= 4u; ++mg) {
+            for (uint32_t L = 0; L <= mg + 1u; ++L) {
+                const std::vector<int32_t> seq(L, 7);
+                v22_build(d, seq);
+                const uint32_t k = d.propose_with(7u, mg, out, &len, &gram);
+                short_ok = short_ok && (L <= mg ? (k == 0u && len == 0u) : (k == 1u && out[0] == 7 && gram == mg));
+            }
+        }
+        chk(short_ok, "empty / short history: L <= min_gram => 0; L == min_gram + 1 (all equal) => 1 token at gram "
+                      "min_gram (2, 3, 4)");
+
+        // max_k clamp: 16 continuation tokens available.
+        std::vector<int32_t> seq = {1, 2, 3, 4};
+        for (int32_t v = 100; v < 112; ++v) seq.push_back(v);
+        for (int32_t v : {1, 2, 3, 4}) seq.push_back(v);
+        v22_build(d, seq);
+        bool clamp_ok = true;
+        for (uint32_t mk : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 99u}) {
+            std::fill(out, out + kMaxMtpK, -5);
+            const uint32_t k    = d.propose_with(mk, 3u, out, &len, &gram);
+            const uint32_t want = std::min(mk, kMaxMtpK);
+            bool           ok   = k == want && len == want && (want == 0u ? gram == 0u : gram == 4u);
+            for (uint32_t i = 0; i < want; ++i) ok = ok && out[i] == 100 + static_cast<int32_t>(i);
+            clamp_ok = clamp_ok && ok;
+        }
+        clamp_ok = clamp_ok && d.propose_with(7u, 3u, out) == 7u && d.propose_with(7u, 3u, nullptr, &len) == 0u &&
+                   len == 0u;
+        const std::vector<int32_t> short_cont = {1, 2, 3, 4, 100, 1, 2, 3, 4};
+        v22_build(d, short_cont);
+        const int32_t sc_want[5] = {100, 1, 2, 3, 4};
+        clamp_ok = clamp_ok && d.propose_with(7u, 3u, out, &len) == 5u && std::equal(out, out + 5, sc_want) &&
+                   d.propose_with(3u, 3u, out, &len) == 3u && len == 3u;
+        chk(clamp_ok, "max_k clamp: k == min(max_k, kMaxMtpK = 7, available continuation) for max_k 0..8 / 99; "
+                      "out_len nullptr ok; out_tokens nullptr => 0");
+
+        // Longest n-gram priority: an OLDER 4-gram beats a MORE RECENT 3-gram.
+        const std::vector<int32_t> pri4 = {9, 1, 2, 3, 401, 402, 403, 7, 1, 2, 3, 301, 302, 9, 1, 2, 3};
+        const std::vector<int32_t> pri3 = {8, 1, 2, 3, 401, 402, 403, 7, 1, 2, 3, 301, 302, 9, 1, 2, 3};
+        const int32_t              w4[3] = {401, 402, 403};
+        const int32_t              w3[3] = {301, 302, 9};
+        v22_build(d, pri4);
+        bool pri_ok = d.propose_with(3u, 3u, out, &len, &gram) == 3u && gram == 4u && std::equal(out, out + 3, w4);
+        v22_build(d, pri3);
+        pri_ok = pri_ok && d.propose_with(3u, 3u, out, &len, &gram) == 3u && gram == 3u && std::equal(out, out + 3, w3);
+        // Most-recent priority within one n-gram length.
+        const std::vector<int32_t> rec = {1, 2, 3, 4, 1001, 1, 2, 3, 4, 1002, 1, 2, 3, 4, 1003, 1, 2, 3, 4};
+        v22_build(d, rec);
+        pri_ok = pri_ok && d.propose_with(1u, 3u, out, &len, &gram) == 1u && out[0] == 1003 && gram == 4u;
+        // Repeated proposes are side-effect free.
+        int32_t out2[kMaxMtpK] = {};
+        pri_ok = pri_ok && d.propose_with(7u, 2u, out, &len) == d.propose_with(7u, 2u, out2) &&
+                 std::equal(out, out + len, out2);
+        chk(pri_ok, "priority: older 4-gram [401..] beats newer 3-gram [301..]; 3-gram used when no 4-gram; most "
+                    "recent of 3 identical 4-grams (1003) wins; propose() is const / repeatable");
+
+        // Extreme int32 token ids.
+        const int32_t imax = std::numeric_limits<int32_t>::max(), imin = std::numeric_limits<int32_t>::min();
+        const std::vector<int32_t> ext = {0, 248319, imax, -1, imin, 5, 0, 248319, imax, -1};
+        const int32_t              we[6] = {imin, 5, 0, 248319, imax, -1};
+        v22_build(d, ext);
+        chk(d.propose_with(7u, 3u, out, &len, &gram) == 6u && gram == 4u && std::equal(out, out + 6, we) &&
+                v22_agree(d, ext, 7u, 2u),
+            "extreme token ids (0, 248319, INT32_MAX, -1, INT32_MIN): exact 6-token continuation, no UB");
+    }
+    {
+        // Bounded <= 8 probe scan: T = [500..503] -> 777, then c colliding (same bucket, different) 4-grams, then T.
+        PromptLookupDrafter  d(64u);
+        const uint32_t       mask = d.bucket_mask();
+        const int32_t        T[4] = {500, 501, 502, 503};
+        const uint32_t       bT   = PromptLookupDrafter::gram_bucket(T, 4u, mask);
+        std::vector<int32_t> body = {500, 501, 502, 503, 777};
+        auto finalize = [&](const std::vector<int32_t>& b) {
+            std::vector<int32_t> f = b;
+            f.insert(f.end(), T, T + 4);
+            return f;
+        };
+        auto colliders = [&](const std::vector<int32_t>& f) {
+            uint32_t c = 0u;
+            for (size_t e = 4u; e + 2u <= f.size(); ++e) { // e in (e_T = 3, L - 2]
+                if (PromptLookupDrafter::gram_bucket(f.data() + e - 3u, 4u, mask) == bT) ++c;
+            }
+            return c;
+        };
+        // Junction grams of the initial body may already share T's bucket (hash-dependent): start from that count.
+        const uint32_t c0  = colliders(finalize(body));
+        bool           ok  = c0 <= 3u;
+        uint32_t       sep = 30000u;
+        int32_t        out[kMaxMtpK] = {};
+        uint32_t       len = 0u, gram = 0u;
+        for (uint32_t c = c0; c <= 10u && ok; ++c) {
+            const std::vector<int32_t> f = finalize(body);
+            ok = ok && colliders(f) == c;
+            d.seed_prompt(f.data(), static_cast<uint32_t>(f.size()));
+            const uint32_t k4 = d.propose_with(7u, 4u, out, &len, &gram);
+            ok = ok && (c < kLookupMaxCandidates ? (k4 >= 1u && gram == 4u && out[0] == 777) : k4 == 0u);
+            ok = ok && v22_agree(d, f, 7u, 4u) && v22_agree(d, f, 7u, 3u) && v22_agree(d, f, 7u, 2u);
+            // Next collider: random 4-gram in T's bucket (!= T) plus a separator chosen so that exactly one more
+            // colliding entry exists in the finalized sequence.
+            bool added = false;
+            for (uint32_t tries = 0; tries < 200000u && !added; ++tries) {
+                int32_t g4[4];
+                for (int32_t& v : g4) v = 10000 + static_cast<int32_t>(g_rng.below(10000u));
+                if (PromptLookupDrafter::gram_bucket(g4, 4u, mask) != bT) continue;
+                for (uint32_t st = 0; st < 64u && !added; ++st) {
+                    std::vector<int32_t> nb = body;
+                    nb.insert(nb.end(), g4, g4 + 4);
+                    nb.push_back(static_cast<int32_t>(sep++));
+                    if (colliders(finalize(nb)) == c + 1u) {
+                        body  = nb;
+                        added = true;
+                    }
+                }
+            }
+            ok = ok && added;
+        }
+        chk(ok, "bounded scan: with c = %u..7 newer same-bucket 4-grams the match (777) at chain depth c + 1 <= 8 is "
+                "found; at depth 9..11 it is skipped (min_gram 4 => 0); all == oracle", c0);
+    }
+    {
+        // seed_prompt skip-ahead equivalence (n = 300 > cap 64, and window 40 via reset(40)).
+        bool eq = true;
+        for (uint32_t ml : {0u, 40u}) {
+            PromptLookupDrafter  a(64u), b(64u);
+            std::vector<int32_t> seq(300u);
+            for (int32_t& v : seq) v = static_cast<int32_t>(g_rng.below(6u));
+            a.reset(ml);
+            a.seed_prompt(seq.data(), 300u);
+            b.reset(ml);
+            for (int32_t v : seq) b.append_tokens(&v, 1u);
+            for (uint32_t step = 0; step < 200u && eq; ++step) {
+                for (uint32_t mk = 1u; mk <= kMaxMtpK; ++mk) {
+                    for (uint32_t mg = 2u; mg <= 4u; ++mg) {
+                        int32_t        oa[kMaxMtpK] = {}, ob[kMaxMtpK] = {};
+                        uint32_t       ga = 0u, gb = 0u;
+                        const uint32_t ka = a.propose_with(mk, mg, oa, nullptr, &ga);
+                        const uint32_t kb = b.propose_with(mk, mg, ob, nullptr, &gb);
+                        eq = eq && ka == kb && ga == gb && std::equal(oa, oa + ka, ob) && v22_agree(a, seq, mk, mg);
+                    }
+                }
+                eq = eq && a.total_tokens() == b.total_tokens() && a.window_start() == b.window_start();
+                const int32_t tok = static_cast<int32_t>(g_rng.below(6u));
+                seq.push_back(tok);
+                a.append_tokens(&tok, 1u);
+                b.append_tokens(&tok, 1u);
+            }
+        }
+        chk(eq, "seed_prompt(300 tokens) into cap 64 (window 64 and 40) == reset + 300 one-by-one appends: identical "
+                "proposals for every max_k x min_gram over 200 further appends (and == oracle)");
+    }
+
+    // ---- (d) MtpLookupSyncTracker catch-up range invariants --------------------------------------------------------
+    {
+        MtpLookupSyncTracker tr(16u);
+        tr.reset(100u);
+        bool ok = !tr.needs_catchup() && tr.mtp_synced_pos() == 100u && tr.trunk_pos() == 100u &&
+                  tr.pending_count() == 0u && tr.can_use_mtp() && tr.remaining_capacity() == 16u;
+        const int32_t abc[3] = {11, 12, 13};
+        uint32_t      slot   = 0u;
+        ok = ok && tr.record_committed_tokens(100u, abc, 3u, &slot) && slot == 100u % 16u && tr.pending_count() == 3u &&
+             tr.trunk_pos() == 103u && tr.mtp_synced_pos() == 100u && tr.needs_catchup();
+        ok = ok && tr.record_committed_token(103u, 14, &slot) && slot == 103u % 16u && tr.pending_count() == 4u;
+        ok = ok && tr.truncate_pending_to(102u) && tr.trunk_pos() == 102u && tr.pending_count() == 2u;
+        ok = ok && !tr.truncate_pending_to(103u) && !tr.truncate_pending_to(99u) && tr.trunk_pos() == 102u;
+        ok = ok && tr.record_committed_token(102u, 15, &slot) && slot == 102u % 16u;
+        MtpCatchupSpan pk{}, sp{};
+        ok = ok && tr.peek_mtp_catchup(2u, &pk) == 2u && pk.start_pos == 100u && pk.end_pos == 102u &&
+             pk.tokens[0] == 11 && pk.tokens[1] == 12 && pk.xprev_slots[1] == 101u % 16u && tr.mtp_synced_pos() == 100u;
+        ok = ok && tr.consume_mtp_catchup(1u, &sp) == 1u && sp.start_pos == 100u && sp.count == 1u && sp.tokens[0] == 11 &&
+             sp.xprev_slots[0] == 4u && tr.mtp_synced_pos() == 101u;
+        ok = ok && tr.consume_all_mtp_catchup(&sp) == 2u && sp.start_pos == 101u && sp.end_pos == 103u &&
+             sp.tokens[0] == 12 && sp.tokens[1] == 15 && !tr.needs_catchup();
+        ok = ok && tr.consume_all_mtp_catchup(&sp) == 0u && sp.count == 0u && sp.tokens == nullptr &&
+             sp.start_pos == 103u;
+        ok = ok && tr.record_mtp_synced_step(103u, 4u) && tr.mtp_synced_pos() == 107u && tr.trunk_pos() == 107u;
+        ok = ok && tr.record_committed_tokens(107u, abc, 0u) && tr.pending_count() == 0u;
+        chk(ok, "tracker walk-through: reset(P) / lookup batch + single / truncate (valid + invalid) / peek / chunked + "
+                "full consume / MTP step: positions, tokens, xprev slots (p %% cap) exact");
+
+        // Violations latch overflowed(); reset() restores.
+        bool v = true;
+        tr.reset(50u);
+        v = v && !tr.record_committed_token(52u, 1) && tr.overflowed() && !tr.can_use_mtp() && !tr.needs_catchup() &&
+            tr.pending_count() == 0u && tr.trunk_pos() == 53u; // gap
+        tr.reset(50u);
+        v = v && tr.record_committed_token(50u, 1) && !tr.record_committed_token(50u, 1) && tr.overflowed() &&
+            tr.trunk_pos() == 51u; // duplicate
+        tr.reset(50u);
+        v = v && tr.record_committed_token(50u, 1) && !tr.record_mtp_synced_step(50u, 1u) && tr.overflowed() &&
+            !tr.can_use_mtp(); // MTP step while catch-up pending
+        tr.reset(50u);
+        v = v && !tr.record_committed_tokens(50u, nullptr, 2u) && tr.overflowed() && tr.trunk_pos() == 52u;
+        tr.reset(50u);
+        std::vector<int32_t> many(17u, 3);
+        v = v && !tr.record_committed_tokens(50u, many.data(), 17u) && tr.overflowed() && tr.trunk_pos() == 67u;
+        tr.reset(50u);
+        v = v && tr.record_committed_tokens(50u, many.data(), 16u) && tr.remaining_capacity() == 0u &&
+            !tr.record_committed_token(66u, 3) && tr.overflowed() && tr.trunk_pos() == 67u;
+        MtpCatchupSpan os{};
+        v = v && tr.consume_all_mtp_catchup(&os) == 0u && os.count == 0u && !tr.truncate_pending_to(60u) &&
+            !tr.record_committed_tokens(67u, many.data(), 0u);
+        tr.reset(200u);
+        v = v && !tr.overflowed() && tr.can_use_mtp() && tr.mtp_synced_pos() == 200u && tr.trunk_pos() == 200u &&
+            tr.record_committed_token(200u, 9) && tr.needs_catchup();
+        chk(v, "violations (gap, duplicate, MTP step with pending catch-up, null ids, > capacity batch / single) latch "
+               "overflowed: can_use_mtp / needs_catchup false, trunk_pos still advances; reset(P2) restores");
+    }
+    {
+        static const uint32_t kTrCaps[] = {1u, 3u, 8u, 16u, 64u, 256u};
+        Tally                 t;
+        uint64_t              n_lookup = 0u, n_mtp = 0u, n_over = 0u, n_trunc = 0u, n_consume = 0u;
+        for (uint32_t trial = 0; trial < 500u; ++trial) {
+            const uint32_t       cap = kTrCaps[g_rng.below(6u)];
+            MtpLookupSyncTracker tr(cap);
+            const void*          ids0[3] = {tr.buffer_id(0u), tr.buffer_id(1u), tr.buffer_id(2u)};
+            const uint32_t       P       = 1u + g_rng.below(5000u);
+            std::vector<int32_t> truth(size_t(P) + 2048u, 0);
+            tr.reset(P);
+            uint32_t synced = P, trunk = P;
+            bool     ok     = tr.mtp_synced_pos() == P && tr.trunk_pos() == P && !tr.needs_catchup() &&
+                      tr.can_use_mtp() && tr.pending_count() == 0u;
+            for (uint32_t op = 0; op < 200u && ok; ++op) {
+                const uint32_t kind = g_rng.below(10u);
+                if (kind < 4u) { // lookup step committing n rows without mtp.layers.0
+                    const uint32_t n = 1u + g_rng.below(8u);
+                    if (size_t(trunk) + n + 8u > truth.size()) truth.resize(size_t(trunk) + n + 256u, 0);
+                    for (uint32_t i = 0; i < n; ++i) truth[size_t(trunk) + i] = v22_rand_token(248320u);
+                    const uint32_t base = trunk - synced;
+                    const bool     fits = base + n <= cap;
+                    if (g_rng.below(2u) == 0u) {
+                        uint32_t   fs = 0xFFFFFFFFu;
+                        const bool r  = tr.record_committed_tokens(trunk, truth.data() + trunk, n, &fs);
+                        ok            = ok && r == fits && (!fits || fs == trunk % cap);
+                    } else {
+                        for (uint32_t i = 0; i < n; ++i) {
+                            uint32_t   s  = 0xFFFFFFFFu;
+                            const bool r  = tr.record_committed_token(trunk + i, truth[size_t(trunk) + i], &s);
+                            const bool ex = base + i < cap;
+                            ok            = ok && r == ex && (!r || s == (trunk + i) % cap);
+                        }
+                    }
+                    if (fits) {
+                        trunk += n;
+                        ++n_lookup;
+                    } else {
+                        ok = ok && tr.overflowed() && !tr.can_use_mtp() && !tr.needs_catchup() &&
+                             tr.pending_count() == 0u && tr.trunk_pos() == trunk + n;
+                        trunk += n;
+                        tr.reset(trunk);
+                        synced = trunk;
+                        ++n_over;
+                    }
+                } else if (kind < 6u) { // partial truncation / rollback of tentative rows
+                    const uint32_t ne = synced + g_rng.below(trunk - synced + 1u);
+                    ok = ok && !tr.truncate_pending_to(trunk + 1u) && (synced == 0u || !tr.truncate_pending_to(synced - 1u));
+                    ok = ok && tr.truncate_pending_to(ne);
+                    trunk = ne;
+                    ++n_trunc;
+                } else if (kind < 8u) { // chunked consume (optionally peeked first)
+                    const uint32_t pend = trunk - synced;
+                    const uint32_t m    = g_rng.below(pend + 3u);
+                    const uint32_t ex   = std::min(m, pend);
+                    if (g_rng.below(2u) == 0u) {
+                        MtpCatchupSpan pk{};
+                        ok = ok && tr.peek_mtp_catchup(m, &pk) == ex && v22_span_ok(pk, synced, ex, truth, cap) &&
+                             tr.mtp_synced_pos() == synced;
+                    }
+                    MtpCatchupSpan sp{};
+                    ok = ok && tr.consume_mtp_catchup(m, &sp) == ex && v22_span_ok(sp, synced, ex, truth, cap);
+                    synced += ex;
+                    ++n_consume;
+                } else if (trunk > synced && g_rng.below(8u) == 0u) { // MTP step without catch-up => violation
+                    ok = ok && !tr.record_mtp_synced_step(synced, 1u) && tr.overflowed() && !tr.can_use_mtp() &&
+                         !tr.needs_catchup() && tr.trunk_pos() == trunk;
+                    tr.reset(trunk);
+                    synced = trunk;
+                    ++n_over;
+                } else { // catch up fully, then a normal MTP step
+                    if (trunk > synced) {
+                        MtpCatchupSpan sp{};
+                        ok = ok && tr.consume_all_mtp_catchup(&sp) == trunk - synced &&
+                             v22_span_ok(sp, synced, trunk - synced, truth, cap);
+                        synced = trunk;
+                    }
+                    const uint32_t n = 1u + g_rng.below(8u);
+                    ok               = ok && !tr.needs_catchup() && tr.record_mtp_synced_step(synced, n);
+                    synced += n;
+                    trunk = synced;
+                    ++n_mtp;
+                }
+                ok = ok && tr.mtp_synced_pos() == synced && tr.trunk_pos() == trunk && synced <= trunk &&
+                     tr.pending_count() == trunk - synced && trunk - synced <= cap &&
+                     tr.needs_catchup() == (trunk > synced) && tr.can_use_mtp() && !tr.overflowed() &&
+                     tr.remaining_capacity() == cap - (trunk - synced);
+            }
+            ok = ok && tr.buffer_id(0u) == ids0[0] && tr.buffer_id(1u) == ids0[1] && tr.buffer_id(2u) == ids0[2];
+            ++t.seen;
+            if (!ok) {
+                t.fail("trial %u (cap %u, P %u): synced %u / %u, trunk %u / %u, overflowed %d", trial, cap, P,
+                       tr.mtp_synced_pos(), synced, tr.trunk_pos(), trunk, tr.overflowed() ? 1 : 0);
+            }
+        }
+        chk(t.bad == 0u && n_lookup > 1000u && n_mtp > 1000u && n_trunc > 1000u && n_consume > 1000u && n_over > 10u,
+            "500 randomized Lookup <-> MTP trials (caps 1..256, ring wraparound): %" PRIu64 " lookup / %" PRIu64
+            " MTP / %" PRIu64 " truncate / %" PRIu64 " consume / %" PRIu64 " overflow+reset ops, spans == ground "
+            "truth, invariants hold (%zu failures)",
+            n_lookup, n_mtp, n_trunc, n_consume, n_over, t.bad);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4510,6 +5250,7 @@ int main(int argc, char** argv) {
     prop_v20_env();
     prop_v20_conf_tracker();
     prop_v21_mtp_opt();
+    prop_v22_prompt_lookup();
 
     int              n_dev = 0;
     const cudaError_t pe    = cudaGetDeviceCount(&n_dev);

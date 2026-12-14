@@ -35,7 +35,9 @@
 #include "stator/cuda_ctx.hpp"
 #include "stator/types.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace stator::qwen4 {
 
@@ -516,6 +518,244 @@ private:
     uint32_t          max_k_    = 0;
     uint32_t          fixed_k_  = 0;
     bool              adaptive_ = false;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.22 PROMPT_LOOKUP (rollback: STATOR_NO_V22_PROMPT_LOOKUP=1, re-read live on every propose()).
+//
+// Zero-heap suffix n-gram drafter: for code edits, JSON / markdown, RAG answers, summaries and other repetitive spans,
+// the continuation of the most recent earlier occurrence of the current 4- / 3- (/ 2-) gram suffix of
+// prompt + generated tokens is proposed as K = 1..kMaxMtpK draft tokens, on the CPU (< 5 us, 0 GPU weight reads).
+// propose() == 0 => no confident match: the caller runs the normal GPU MTP draft chain.
+//
+// Data structures (all allocated once in init(); reset / seed_prompt / append_tokens / propose allocate 0 bytes):
+//   history_        int32 ring [capacity] (power of 2); logical token position p lives in slot p & (capacity - 1).
+//   head_[g]        uint32 [buckets]: most recently indexed logical END position of a g-gram per hash bucket (g = 2, 3, 4).
+//   prev_[g]        uint32 [capacity]: intrusive chain, prev_[g][p & mask] = previous end position in p's bucket (< p).
+// Footprint at the default capacity 65536 / 32768 buckets: 256 KiB + 3 * (128 + 256) KiB = 1.375 MiB (< 2 MiB).
+//
+// Invariants (why stale entries can never be followed and chains can never cycle):
+//   * Positions are MONOTONIC logical positions (never ring slots); kLookupInvalidPos == UINT32_MAX marks "none".
+//   * Lag-1 insertion: the g-gram ending at p is indexed when token p + 1 is appended, so every indexed end position is
+//     <= L - 2 (L = total_tokens()): each one has >= 1 continuation token and the live suffix never matches itself.
+//   * live window lo = max(L - window, seq_start): slot (p & mask) of any p >= lo has not been overwritten since p was
+//     written, so history_ and prev_ at that slot are exact. A chain walk stops at the first p < lo + g - 1 (all older
+//     nodes are smaller still), so overwritten slots are never read. Chains strictly decrease => no cycles.
+//   * Bounded scan: at most kLookupMaxCandidates chain nodes per n-gram length (most recent first); the first exact
+//     g-token match wins (=> most-recent-match priority), longer grams first (4 -> 3 -> 2, down to min_gram).
+//   * uint32 logical positions are rebased (by a multiple of capacity, O(capacity + buckets), once per ~3.7e9 tokens)
+//     before they could reach kLookupInvalidPos, so even adversarial streams never overflow.
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kDefaultLookupCapacity = 65536u; // tokens per slot ring (power of 2)
+inline constexpr uint32_t kMinLookupCapacity     = 64u;
+inline constexpr uint32_t kMaxLookupCapacity     = 65536u; // keeps the per-slot footprint < 2 MiB
+inline constexpr uint32_t kDefaultLookupBuckets  = 32768u; // buckets per n-gram table at the default capacity
+inline constexpr uint32_t kMinLookupBuckets      = 64u;
+inline constexpr uint32_t kMaxLookupBuckets      = 65536u;
+inline constexpr uint32_t kLookupMaxCandidates   = 8u;     // chain nodes probed per n-gram length
+inline constexpr uint32_t kLookupMinWindow       = 16u;    // smallest live window reset(max_len) can select
+inline constexpr uint32_t kLookupMinGramLo       = 2u;
+inline constexpr uint32_t kLookupMaxGram         = 4u;
+inline constexpr uint32_t kDefaultLookupMinGram  = 3u;
+inline constexpr uint32_t kLookupInvalidPos      = 0xFFFFFFFFu;
+inline constexpr uint32_t kLookupRebaseAt        = 0xF0000000u; // logical position that triggers a rebase
+static_assert((kDefaultLookupCapacity & (kDefaultLookupCapacity - 1u)) == 0u, "lookup capacity must be a power of 2");
+static_assert(kDefaultLookupBuckets >= kMinLookupBuckets && kDefaultLookupBuckets <= kMaxLookupBuckets,
+              "default lookup buckets in range");
+static_assert(kLookupMinWindow >= kLookupMaxGram + 1u && kLookupMinWindow <= kMinLookupCapacity,
+              "the minimum window must hold a max-gram suffix plus one continuation");
+static_assert(kMaxLookupCapacity * 4u + 3u * (kMaxLookupBuckets + kMaxLookupCapacity) * 4u < 2u * 1024u * 1024u,
+              "worst-case PromptLookupDrafter footprint must stay < 2 MiB");
+
+// v0.22 rollback toggle (std::getenv on EVERY call, never cached; set, non-empty & != "0" => rollback).
+bool prompt_lookup_v22_enabled() noexcept; // !STATOR_NO_V22_PROMPT_LOOKUP
+// Pure parser of STATOR_V22_LOOKUP_MIN_GRAM: exactly "2" / "3" / "4" -> 2 / 3 / 4; anything else (nullptr, "",
+// out of range, trailing characters) -> kDefaultLookupMinGram.
+uint32_t parse_prompt_lookup_min_gram(const char* value) noexcept;
+// Live: parse_prompt_lookup_min_gram(std::getenv("STATOR_V22_LOOKUP_MIN_GRAM")) on every call.
+uint32_t prompt_lookup_min_gram_v22() noexcept;
+
+// Identity of the drafter's heap buffers (data pointers + capacities): unchanged <=> no reallocation happened.
+struct PromptLookupBufferSnapshot {
+    static constexpr uint32_t kBuffers = 7u; // history, head[2..4], prev[2..4]
+    const void* data[kBuffers] = {};
+    size_t      capacity[kBuffers] = {};
+    bool operator==(const PromptLookupBufferSnapshot& o) const noexcept {
+        for (uint32_t i = 0; i < kBuffers; ++i) {
+            if (data[i] != o.data[i] || capacity[i] != o.capacity[i]) return false;
+        }
+        return true;
+    }
+};
+
+class PromptLookupDrafter {
+public:
+    // Allocates the default capacity (1.375 MiB) once; ready to use (reset state) right away.
+    PromptLookupDrafter();
+    explicit PromptLookupDrafter(uint32_t capacity, uint32_t buckets = 0u);
+
+    // (Re)allocate: capacity is rounded up to a power of 2 and clamped to [kMinLookupCapacity, kMaxLookupCapacity];
+    // buckets == 0 => clamp(capacity / 2, kMinLookupBuckets, kDefaultLookupBuckets), else rounded up to a power of 2
+    // and clamped to [kMinLookupBuckets, kMaxLookupBuckets]. Re-uses the existing buffers when the sizes are
+    // unchanged. Ends with reset(). The ONLY allocating call (besides the constructors).
+    void init(uint32_t capacity = kDefaultLookupCapacity, uint32_t buckets = 0u);
+
+    // Start an empty sequence. 0 allocations. max_len > 0 restricts the live lookup window to
+    // max(max_len, kLookupMinWindow) tokens (when smaller than capacity()); 0 => window = capacity().
+    void reset(uint32_t max_len = 0u) noexcept;
+    // Start a NEW sequence holding exactly tokens[0 .. n - 1] (any previous tokens are dropped; the window chosen by
+    // the last reset(max_len) is kept). Both `reset(m); seed_prompt(p, n)` and plain `seed_prompt(p, n)` work.
+    // Prompts longer than the window only process the last window() tokens (identical proposals to appending all n
+    // tokens one by one). nullptr / n == 0 => empty sequence.
+    void seed_prompt(const int32_t* tokens, uint32_t n) noexcept;
+    // Append n committed tokens (nullptr / n == 0 => no-op). 0 allocations.
+    void append_tokens(const int32_t* tokens, uint32_t n) noexcept;
+
+    // Live-env proposal: 0 when STATOR_NO_V22_PROMPT_LOOKUP is set, else propose_with(max_k,
+    // prompt_lookup_min_gram_v22(), ...). Returns k and writes *out_len = k (when non-null): 0 => no match
+    // (caller runs the GPU MTP draft), else out_tokens[0 .. k - 1] with 1 <= k <= min(max_k, kMaxMtpK).
+    // out_tokens must hold min(max_k, kMaxMtpK) tokens. *out_matched_gram (when non-null) = matched n-gram length / 0.
+    uint32_t propose(uint32_t max_k, int32_t* out_tokens, uint32_t* out_len = nullptr,
+                     uint32_t* out_matched_gram = nullptr) const noexcept;
+    // Env-free core (min_gram is clamped to [kLookupMinGramLo, kLookupMaxGram]). const: never mutates state.
+    uint32_t propose_with(uint32_t max_k, uint32_t min_gram, int32_t* out_tokens, uint32_t* out_len = nullptr,
+                          uint32_t* out_matched_gram = nullptr) const noexcept;
+
+    // Bucket of the g-gram tokens[0 .. g - 1] (g in [kLookupMinGramLo, kLookupMaxGram]) for a table with
+    // `bucket_mask` + 1 buckets. Deterministic across platforms (exposed for the property-test oracle).
+    static uint32_t gram_bucket(const int32_t* tokens, uint32_t g, uint32_t bucket_mask) noexcept;
+
+    uint32_t capacity() const noexcept { return capacity_; }
+    uint32_t buckets() const noexcept { return buckets_; }
+    uint32_t bucket_mask() const noexcept { return buckets_ - 1u; }
+    uint32_t window() const noexcept { return window_; }
+    // Logical length of the current sequence (number of tokens seeded + appended since the last reset).
+    uint64_t total_tokens() const noexcept { return static_cast<uint64_t>(int64_t(total_) + seq_delta_); }
+    // Oldest sequence position whose token is still inside the live window.
+    uint64_t window_start() const noexcept { return static_cast<uint64_t>(int64_t(live_lo()) + seq_delta_); }
+    // Bytes held by the heap buffers (capacity-based).
+    size_t memory_bytes() const noexcept;
+    PromptLookupBufferSnapshot buffer_snapshot() const noexcept;
+
+    // Test hook: reset() and then place the (empty) sequence's first token at internal logical position `origin`
+    // (exercises the uint32 rebase path without appending ~4e9 tokens). Proposals are origin-invariant.
+    void reset_at_origin_for_test(uint32_t origin, uint32_t max_len = 0u) noexcept;
+
+private:
+    static constexpr uint32_t kTables = kLookupMaxGram - kLookupMinGramLo + 1u; // g = 2, 3, 4
+
+    uint32_t live_lo() const noexcept {
+        const uint32_t ws = total_ > window_ ? total_ - window_ : 0u;
+        return ws > seq_start_ ? ws : seq_start_;
+    }
+    void push_one(int32_t tok) noexcept;
+    void rebase() noexcept;
+
+    std::vector<int32_t>  history_;
+    std::vector<uint32_t> head_[kTables];
+    std::vector<uint32_t> prev_[kTables];
+    uint32_t capacity_   = 0;
+    uint32_t cap_mask_   = 0;
+    uint32_t buckets_    = 0;
+    uint32_t window_     = 0;
+    uint32_t total_      = 0; // internal logical position of the next token
+    uint32_t seq_start_  = 0; // first internal logical position whose token is known (skip-ahead / origin)
+    int64_t  seq_delta_  = 0; // sequence position - internal logical position (origin + rebase shifts)
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.22 MtpLookupSyncTracker: trunk <-> mtp.layers.0 synchronization when prompt-lookup steps skip the MTP chain.
+//
+// Semantics pinned to qwen4_graph.cpp (encode_mtp_prefill / spec_step / commit_verify):
+//   * MTP row at MTP position p (p >= 1) consumes (xprev = X_39[p - 1] = trunk pre-mixer stream of trunk row p - 1,
+//     token = tok[p], mtp_pos = p) and writes the MTP KV / qsa_tail / qsa_keys plane at p (prefill fills 1 .. P - 1).
+//   * At the start of a spec step at P_c (= kv->seq_len, anchor = tok[P_c]): MTP is valid through P_c - 1 and
+//     st->spec_xprev == X_39[P_c - 1]. commit_verify(..., n_commit, P_c, dtok) commits trunk rows P_c .. P_c+n_commit-1
+//     with dtok[r] == tok[P_c + r] and then sets spec_xprev = sc.X[n_commit - 1] = X_39[P_c + n_commit - 1].
+//   * A LOOKUP step skips mtp.layers.0 for MTP positions P_c .. P_c + n_commit - 1. Replaying them later needs
+//       p = P_c        : token dtok[0] (anchor), xprev = st->spec_xprev   (X_39[P_c - 1], BEFORE commit_verify!)
+//       p = P_c + r    : token dtok[r],          xprev = sc.X[r - 1]       (X_39[P_c + r - 1]), r = 1 .. n_commit - 1
+//     so the caller must save those n_commit xprev rows (16 KiB each on Qwen4-35B) into a device ring at
+//     xprev_slot(p) = p % capacity() BEFORE commit_verify overwrites spec_xprev / the next pass reuses sc.X.
+//     (Catch-up uses trunk X_39 like encode_mtp_prefill; the online draft chain's j >= 1 rows use mtp_yprime.)
+//   * Before the next MTP draft step: consume_mtp_catchup() spans and replay mtp.layers.0 over them (prefill-style,
+//     positions [start_pos, end_pos)), then record_mtp_synced_step() for MTP steps.
+//
+// State: mtp_synced_pos (MTP valid through mtp_synced_pos - 1), trunk_pos (trunk committed length), pending =
+// [mtp_synced_pos, trunk_pos) (<= capacity entries, token ring indexed by p % capacity). Any contract violation (gap,
+// duplicate, capacity overflow, MTP step while catch-up is pending) latches overflowed(): MTP must stay off for the
+// request (can_use_mtp() == false) until reset(). All operations after construction / init allocate 0 bytes.
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kDefaultMtpCatchupCap = 256u;   // pending MTP rows (x 16 KiB device xprev ring = 4 MiB)
+inline constexpr uint32_t kMaxMtpCatchupCap     = 65536u;
+
+// One contiguous chunk of MTP rows to replay. tokens / xprev_slots point into the tracker's scratch and stay valid
+// until the next peek / consume call on the same tracker.
+struct MtpCatchupSpan {
+    uint32_t        start_pos   = 0;       // first MTP position to replay (== mtp_synced_pos before consume)
+    uint32_t        count       = 0;       // rows (0 => nothing to replay)
+    uint32_t        end_pos     = 0;       // start_pos + count (exclusive)
+    const int32_t*  tokens      = nullptr; // tokens[i] = tok[start_pos + i]
+    const uint32_t* xprev_slots = nullptr; // xprev_slots[i] = device ring slot holding X_39[start_pos + i - 1]
+};
+
+class MtpLookupSyncTracker {
+public:
+    MtpLookupSyncTracker();
+    explicit MtpLookupSyncTracker(uint32_t capacity);
+    // Allocates (capacity clamped to [1, kMaxMtpCatchupCap]; 0 => kDefaultMtpCatchupCap), then reset(0).
+    void init(uint32_t capacity = kDefaultMtpCatchupCap);
+
+    // mtp_synced_pos = trunk_pos = initial_synced_pos (e.g. prompt_len after encode_mtp_prefill), no pending rows,
+    // overflowed cleared.
+    void reset(uint32_t initial_synced_pos = 0u) noexcept;
+
+    // One trunk row committed WITHOUT mtp.layers.0 at MTP position mtp_pos (must equal trunk_pos()) with input token
+    // token_id. Returns true and *out_xprev_slot = xprev_slot(mtp_pos) on success; false (latching overflowed, still
+    // advancing trunk_pos to mtp_pos + 1 when mtp_pos >= trunk_pos) on a gap / duplicate / full ring / overflowed.
+    bool record_committed_token(uint32_t mtp_pos, int32_t token_id, uint32_t* out_xprev_slot = nullptr) noexcept;
+    // Batch form for one lookup step: positions pos0 .. pos0 + n_commit - 1 with token_ids[0 .. n_commit - 1] (the
+    // commit_verify dtok[] array). All-or-nothing: on failure nothing is recorded, overflowed is latched and trunk_pos
+    // advances to max(trunk_pos, pos0 + n_commit). n_commit == 0 => true (no-op unless already overflowed).
+    bool record_committed_tokens(uint32_t pos0, const int32_t* token_ids, uint32_t n_commit,
+                                 uint32_t* out_first_slot = nullptr) noexcept;
+    // A normal MTP step (mtp.layers.0 ran for pos0 .. pos0 + n_commit - 1). Requires !overflowed, no pending rows and
+    // pos0 == mtp_synced_pos(); else latches overflowed and returns false.
+    bool record_mtp_synced_step(uint32_t pos0, uint32_t n_commit) noexcept;
+    // Drop pending rows at positions >= committed_end_pos. Valid iff !overflowed and
+    // mtp_synced_pos() <= committed_end_pos <= trunk_pos(); otherwise returns false and changes nothing.
+    bool truncate_pending_to(uint32_t committed_end_pos) noexcept;
+
+    // Linearize the oldest min(max_rows, pending) rows into *out (count 0 when overflowed / nothing pending).
+    // consume also advances mtp_synced_pos by out->count (the caller replays them).
+    uint32_t peek_mtp_catchup(uint32_t max_rows, MtpCatchupSpan* out) const noexcept;
+    uint32_t consume_mtp_catchup(uint32_t max_rows, MtpCatchupSpan* out) noexcept;
+    uint32_t consume_all_mtp_catchup(MtpCatchupSpan* out) noexcept { return consume_mtp_catchup(0xFFFFFFFFu, out); }
+
+    uint32_t xprev_slot(uint32_t mtp_pos) const noexcept { return capacity_ == 0u ? 0u : mtp_pos % capacity_; }
+    bool     needs_catchup() const noexcept { return !overflowed_ && trunk_pos_ > mtp_synced_pos_; }
+    bool     can_use_mtp() const noexcept { return !overflowed_; }
+    uint32_t pending_count() const noexcept { return overflowed_ ? 0u : trunk_pos_ - mtp_synced_pos_; }
+    uint32_t remaining_capacity() const noexcept { return overflowed_ ? 0u : capacity_ - pending_count(); }
+    uint32_t mtp_synced_pos() const noexcept { return mtp_synced_pos_; }
+    uint32_t trunk_pos() const noexcept { return trunk_pos_; }
+    bool     overflowed() const noexcept { return overflowed_; }
+    uint32_t capacity() const noexcept { return capacity_; }
+    size_t   memory_bytes() const noexcept;
+    // Heap-buffer identity (data pointers), for 0-allocation checks.
+    const void* buffer_id(uint32_t i) const noexcept;
+
+private:
+    uint32_t fill_span(uint32_t max_rows, MtpCatchupSpan* out) const noexcept;
+    void     latch(uint32_t new_trunk_end) noexcept;
+
+    std::vector<int32_t>          ring_;          // tok[p] at p % capacity_
+    mutable std::vector<int32_t>  linear_tokens_; // span scratch
+    mutable std::vector<uint32_t> linear_slots_;  // span scratch
+    uint32_t capacity_       = 0;
+    uint32_t mtp_synced_pos_ = 0;
+    uint32_t trunk_pos_      = 0;
+    bool     overflowed_     = false;
 };
 
 } // namespace stator::qwen4

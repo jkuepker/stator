@@ -478,4 +478,372 @@ Status Qwen4MtpOptimizer::run_greedy_verdict(CudaStream& stream, const BufferVie
     return decode_verdict(static_cast<const int32_t*>(verdict.host_ptr), k, out);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// v0.22 PROMPT_LOOKUP: env toggles
+// ---------------------------------------------------------------------------------------------------------------
+bool prompt_lookup_v22_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V22_PROMPT_LOOKUP"); }
+
+uint32_t parse_prompt_lookup_min_gram(const char* value) noexcept {
+    if (value != nullptr && value[0] >= '2' && value[0] <= '4' && value[1] == '\0') {
+        return static_cast<uint32_t>(value[0] - '0');
+    }
+    return kDefaultLookupMinGram;
+}
+
+uint32_t prompt_lookup_min_gram_v22() noexcept {
+    return parse_prompt_lookup_min_gram(std::getenv("STATOR_V22_LOOKUP_MIN_GRAM"));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.22 PromptLookupDrafter
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+uint32_t round_up_pow2(uint32_t v) noexcept {
+    uint32_t p = 1u;
+    while (p < v && p < 0x80000000u) p <<= 1;
+    return p;
+}
+
+template <typename T>
+void ensure_size(std::vector<T>& v, uint32_t n, T fill) {
+    if (v.size() != n || v.capacity() != n) {
+        std::vector<T>(n, fill).swap(v);
+    }
+}
+
+} // namespace
+
+PromptLookupDrafter::PromptLookupDrafter() { init(kDefaultLookupCapacity, 0u); }
+
+PromptLookupDrafter::PromptLookupDrafter(uint32_t capacity, uint32_t buckets) { init(capacity, buckets); }
+
+void PromptLookupDrafter::init(uint32_t capacity, uint32_t buckets) {
+    const uint32_t cap = round_up_pow2(std::clamp(capacity, kMinLookupCapacity, kMaxLookupCapacity));
+    uint32_t       nb  = 0u;
+    if (buckets == 0u) {
+        nb = std::clamp(cap / 2u, kMinLookupBuckets, kDefaultLookupBuckets);
+    } else {
+        nb = round_up_pow2(std::clamp(buckets, kMinLookupBuckets, kMaxLookupBuckets));
+    }
+    ensure_size<int32_t>(history_, cap, 0);
+    for (uint32_t t = 0; t < kTables; ++t) {
+        ensure_size<uint32_t>(head_[t], nb, kLookupInvalidPos);
+        ensure_size<uint32_t>(prev_[t], cap, kLookupInvalidPos);
+    }
+    capacity_ = cap;
+    cap_mask_ = cap - 1u;
+    buckets_  = nb;
+    reset(0u);
+}
+
+void PromptLookupDrafter::reset(uint32_t max_len) noexcept {
+    if (max_len > 0u && max_len < capacity_) {
+        window_ = std::min(std::max(max_len, kLookupMinWindow), capacity_);
+    } else {
+        window_ = capacity_;
+    }
+    for (uint32_t t = 0; t < kTables; ++t) {
+        std::fill(head_[t].begin(), head_[t].end(), kLookupInvalidPos);
+    }
+    total_     = 0u;
+    seq_start_ = 0u;
+    seq_delta_ = 0;
+}
+
+void PromptLookupDrafter::reset_at_origin_for_test(uint32_t origin, uint32_t max_len) noexcept {
+    reset(max_len);
+    total_     = origin;
+    seq_start_ = origin;
+    seq_delta_ = -static_cast<int64_t>(origin);
+}
+
+uint32_t PromptLookupDrafter::gram_bucket(const int32_t* tokens, uint32_t g, uint32_t bucket_mask) noexcept {
+    // Order-sensitive multiplicative mix (SplitMix64-style finalizer); int32 -> uint32 is a defined conversion.
+    uint64_t h = 0x9E3779B97F4A7C15ull * (static_cast<uint64_t>(g) + 1u);
+    for (uint32_t i = 0; i < g; ++i) {
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(tokens[i]));
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 29;
+    }
+    h ^= h >> 32;
+    h *= 0x94D049BB133111EBull;
+    h ^= h >> 31;
+    return static_cast<uint32_t>(h >> 32) & bucket_mask;
+}
+
+void PromptLookupDrafter::rebase() noexcept {
+    // Shift every logical position down by a multiple of capacity (slot = p & mask is preserved). Anything older than
+    // the live window becomes kLookupInvalidPos (it could never be followed anyway).
+    const uint32_t lo    = live_lo();
+    const uint32_t shift = lo & ~cap_mask_;
+    if (shift == 0u) {
+        return;
+    }
+    auto remap = [lo, shift](uint32_t v) noexcept {
+        return (v == kLookupInvalidPos || v < lo) ? kLookupInvalidPos : v - shift;
+    };
+    for (uint32_t t = 0; t < kTables; ++t) {
+        for (uint32_t& v : head_[t]) v = remap(v);
+        for (uint32_t& v : prev_[t]) v = remap(v);
+    }
+    total_ -= shift;
+    seq_start_ = seq_start_ >= shift ? seq_start_ - shift : 0u;
+    seq_delta_ += static_cast<int64_t>(shift);
+}
+
+void PromptLookupDrafter::push_one(int32_t tok) noexcept {
+    if (total_ >= kLookupRebaseAt) {
+        rebase();
+    }
+    const uint32_t L = total_;
+    if (L > seq_start_) {
+        // Lag-1 insertion: the g-grams ending at e = L - 1 get their first continuation token now.
+        const uint32_t e     = L - 1u;
+        const uint32_t known = L - seq_start_; // known tokens ending at e
+        const uint32_t n     = std::min(known, kLookupMaxGram);
+        int32_t        gram[kLookupMaxGram] = {};
+        for (uint32_t j = 0; j < n; ++j) {
+            gram[kLookupMaxGram - 1u - j] = history_[(e - j) & cap_mask_];
+        }
+        const uint32_t bmask = buckets_ - 1u;
+        const uint32_t slot  = e & cap_mask_;
+        for (uint32_t g = kLookupMinGramLo; g <= n; ++g) {
+            const uint32_t t = g - kLookupMinGramLo;
+            const uint32_t b = gram_bucket(gram + (kLookupMaxGram - g), g, bmask);
+            prev_[t][slot]   = head_[t][b];
+            head_[t][b]      = e;
+        }
+    }
+    history_[L & cap_mask_] = tok;
+    total_                  = L + 1u;
+}
+
+void PromptLookupDrafter::seed_prompt(const int32_t* tokens, uint32_t n) noexcept {
+    reset(window_ < capacity_ ? window_ : 0u);
+    if (tokens == nullptr || n == 0u) {
+        return;
+    }
+    // Tokens before n - window would be evicted anyway: start the sequence there (same live state & proposals).
+    const uint32_t skip = n > window_ ? n - window_ : 0u;
+    total_              = skip;
+    seq_start_          = skip;
+    for (uint32_t i = skip; i < n; ++i) {
+        push_one(tokens[i]);
+    }
+}
+
+void PromptLookupDrafter::append_tokens(const int32_t* tokens, uint32_t n) noexcept {
+    if (tokens == nullptr) {
+        return;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        push_one(tokens[i]);
+    }
+}
+
+uint32_t PromptLookupDrafter::propose(uint32_t max_k, int32_t* out_tokens, uint32_t* out_len,
+                                      uint32_t* out_matched_gram) const noexcept {
+    if (!prompt_lookup_v22_enabled()) {
+        if (out_len != nullptr) *out_len = 0u;
+        if (out_matched_gram != nullptr) *out_matched_gram = 0u;
+        return 0u;
+    }
+    return propose_with(max_k, prompt_lookup_min_gram_v22(), out_tokens, out_len, out_matched_gram);
+}
+
+uint32_t PromptLookupDrafter::propose_with(uint32_t max_k, uint32_t min_gram, int32_t* out_tokens,
+                                           uint32_t* out_len, uint32_t* out_matched_gram) const noexcept {
+    if (out_len != nullptr) *out_len = 0u;
+    if (out_matched_gram != nullptr) *out_matched_gram = 0u;
+    if (max_k == 0u || out_tokens == nullptr || capacity_ == 0u) {
+        return 0u;
+    }
+    const uint32_t eff_k = std::min(max_k, kMaxMtpK);
+    const uint32_t mg    = std::clamp(min_gram, kLookupMinGramLo, kLookupMaxGram);
+    const uint32_t L     = total_;
+    const uint32_t lo    = live_lo();
+    const uint32_t avail = L - lo;
+    if (avail < mg + 1u) {
+        return 0u;
+    }
+    int32_t suf[kLookupMaxGram] = {};
+    const uint32_t ns = std::min(avail, kLookupMaxGram);
+    for (uint32_t j = 0; j < ns; ++j) {
+        suf[kLookupMaxGram - 1u - j] = history_[(L - 1u - j) & cap_mask_];
+    }
+    const uint32_t bmask = buckets_ - 1u;
+    for (uint32_t g = std::min(kLookupMaxGram, avail - 1u); g >= mg; --g) {
+        const uint32_t  t       = g - kLookupMinGramLo;
+        const int32_t*  sg      = suf + (kLookupMaxGram - g);
+        const uint32_t  min_end = lo + g - 1u;
+        const uint32_t* prev    = prev_[t].data();
+        uint32_t        cand    = head_[t][gram_bucket(sg, g, bmask)];
+        for (uint32_t steps = 0; steps < kLookupMaxCandidates && cand != kLookupInvalidPos && cand >= min_end;
+             ++steps, cand = prev[cand & cap_mask_]) {
+            bool eq = true;
+            for (uint32_t j = 0; j < g; ++j) {
+                if (history_[(cand - j) & cap_mask_] != sg[g - 1u - j]) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (!eq) {
+                continue;
+            }
+            const uint32_t k = std::min(eff_k, (L - 1u) - cand);
+            for (uint32_t i = 0; i < k; ++i) {
+                out_tokens[i] = history_[(cand + 1u + i) & cap_mask_];
+            }
+            if (out_len != nullptr) *out_len = k;
+            if (out_matched_gram != nullptr) *out_matched_gram = g;
+            return k;
+        }
+    }
+    return 0u;
+}
+
+size_t PromptLookupDrafter::memory_bytes() const noexcept {
+    size_t b = history_.capacity() * sizeof(int32_t);
+    for (uint32_t t = 0; t < kTables; ++t) {
+        b += head_[t].capacity() * sizeof(uint32_t) + prev_[t].capacity() * sizeof(uint32_t);
+    }
+    return b;
+}
+
+PromptLookupBufferSnapshot PromptLookupDrafter::buffer_snapshot() const noexcept {
+    PromptLookupBufferSnapshot s;
+    s.data[0]     = history_.data();
+    s.capacity[0] = history_.capacity();
+    for (uint32_t t = 0; t < kTables; ++t) {
+        s.data[1u + t]           = head_[t].data();
+        s.capacity[1u + t]       = head_[t].capacity();
+        s.data[1u + kTables + t] = prev_[t].data();
+        s.capacity[1u + kTables + t] = prev_[t].capacity();
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v0.22 MtpLookupSyncTracker
+// ---------------------------------------------------------------------------------------------------------------
+MtpLookupSyncTracker::MtpLookupSyncTracker() { init(kDefaultMtpCatchupCap); }
+
+MtpLookupSyncTracker::MtpLookupSyncTracker(uint32_t capacity) { init(capacity); }
+
+void MtpLookupSyncTracker::init(uint32_t capacity) {
+    const uint32_t cap = capacity == 0u ? kDefaultMtpCatchupCap : std::min(capacity, kMaxMtpCatchupCap);
+    ensure_size<int32_t>(ring_, cap, 0);
+    ensure_size<int32_t>(linear_tokens_, cap, 0);
+    ensure_size<uint32_t>(linear_slots_, cap, 0u);
+    capacity_ = cap;
+    reset(0u);
+}
+
+void MtpLookupSyncTracker::reset(uint32_t initial_synced_pos) noexcept {
+    mtp_synced_pos_ = initial_synced_pos;
+    trunk_pos_      = initial_synced_pos;
+    overflowed_     = false;
+}
+
+void MtpLookupSyncTracker::latch(uint32_t new_trunk_end) noexcept {
+    overflowed_ = true;
+    if (new_trunk_end > trunk_pos_) {
+        trunk_pos_ = new_trunk_end;
+    }
+}
+
+bool MtpLookupSyncTracker::record_committed_token(uint32_t mtp_pos, int32_t token_id,
+                                                  uint32_t* out_xprev_slot) noexcept {
+    if (overflowed_ || mtp_pos != trunk_pos_ || trunk_pos_ - mtp_synced_pos_ >= capacity_ ||
+        mtp_pos == 0xFFFFFFFFu) {
+        latch(mtp_pos >= trunk_pos_ && mtp_pos != 0xFFFFFFFFu ? mtp_pos + 1u : trunk_pos_);
+        return false;
+    }
+    const uint32_t slot = mtp_pos % capacity_;
+    ring_[slot]         = token_id;
+    if (out_xprev_slot != nullptr) *out_xprev_slot = slot;
+    trunk_pos_ = mtp_pos + 1u;
+    return true;
+}
+
+bool MtpLookupSyncTracker::record_committed_tokens(uint32_t pos0, const int32_t* token_ids, uint32_t n_commit,
+                                                   uint32_t* out_first_slot) noexcept {
+    if (n_commit == 0u) {
+        return !overflowed_;
+    }
+    const uint64_t end64 = uint64_t(pos0) + n_commit;
+    if (overflowed_ || token_ids == nullptr || pos0 != trunk_pos_ || end64 > 0xFFFFFFFFull ||
+        uint64_t(trunk_pos_ - mtp_synced_pos_) + n_commit > capacity_) {
+        latch(static_cast<uint32_t>(std::min<uint64_t>(end64, 0xFFFFFFFFull)));
+        return false;
+    }
+    for (uint32_t i = 0; i < n_commit; ++i) {
+        ring_[(pos0 + i) % capacity_] = token_ids[i];
+    }
+    if (out_first_slot != nullptr) *out_first_slot = pos0 % capacity_;
+    trunk_pos_ = static_cast<uint32_t>(end64);
+    return true;
+}
+
+bool MtpLookupSyncTracker::record_mtp_synced_step(uint32_t pos0, uint32_t n_commit) noexcept {
+    const uint64_t end64 = uint64_t(pos0) + n_commit;
+    if (overflowed_ || trunk_pos_ != mtp_synced_pos_ || pos0 != mtp_synced_pos_ || end64 > 0xFFFFFFFFull) {
+        latch(static_cast<uint32_t>(std::min<uint64_t>(end64, 0xFFFFFFFFull)));
+        return false;
+    }
+    mtp_synced_pos_ = static_cast<uint32_t>(end64);
+    trunk_pos_      = mtp_synced_pos_;
+    return true;
+}
+
+bool MtpLookupSyncTracker::truncate_pending_to(uint32_t committed_end_pos) noexcept {
+    if (overflowed_ || committed_end_pos < mtp_synced_pos_ || committed_end_pos > trunk_pos_) {
+        return false;
+    }
+    trunk_pos_ = committed_end_pos;
+    return true;
+}
+
+uint32_t MtpLookupSyncTracker::fill_span(uint32_t max_rows, MtpCatchupSpan* out) const noexcept {
+    const uint32_t count = (overflowed_ || capacity_ == 0u) ? 0u : std::min(max_rows, trunk_pos_ - mtp_synced_pos_);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t slot = (mtp_synced_pos_ + i) % capacity_;
+        linear_tokens_[i]   = ring_[slot];
+        linear_slots_[i]    = slot;
+    }
+    if (out != nullptr) {
+        out->start_pos   = mtp_synced_pos_;
+        out->count       = count;
+        out->end_pos     = mtp_synced_pos_ + count;
+        out->tokens      = count != 0u ? linear_tokens_.data() : nullptr;
+        out->xprev_slots = count != 0u ? linear_slots_.data() : nullptr;
+    }
+    return count;
+}
+
+uint32_t MtpLookupSyncTracker::peek_mtp_catchup(uint32_t max_rows, MtpCatchupSpan* out) const noexcept {
+    return fill_span(max_rows, out);
+}
+
+uint32_t MtpLookupSyncTracker::consume_mtp_catchup(uint32_t max_rows, MtpCatchupSpan* out) noexcept {
+    const uint32_t count = fill_span(max_rows, out);
+    mtp_synced_pos_ += count;
+    return count;
+}
+
+size_t MtpLookupSyncTracker::memory_bytes() const noexcept {
+    return ring_.capacity() * sizeof(int32_t) + linear_tokens_.capacity() * sizeof(int32_t) +
+           linear_slots_.capacity() * sizeof(uint32_t);
+}
+
+const void* MtpLookupSyncTracker::buffer_id(uint32_t i) const noexcept {
+    switch (i) {
+    case 0u: return ring_.data();
+    case 1u: return linear_tokens_.data();
+    case 2u: return linear_slots_.data();
+    default: return nullptr;
+    }
+}
+
 } // namespace stator::qwen4
