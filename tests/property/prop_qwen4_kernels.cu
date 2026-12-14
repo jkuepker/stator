@@ -6197,7 +6197,7 @@ void p22_autotune_and_live_toggle() {
                              p22_mix(256u, 2048u, 256u, true, true, true),
                              p22_plain(1024u, 128u, 128u, 0u, true, true),
                              p22_hc(1024u, 256u, 128u, 0u, 0u, true, true, true),
-                             p22_mix(1024u, 128u, 256u, true, true, true)}) {
+                             p22_mix(1024u, 128u, 64u, true, true, true)}) {
         P22Data d = p22_make(c);
         if (!prep(d)) {
             ++bad_small;
