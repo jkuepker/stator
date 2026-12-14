@@ -4146,19 +4146,21 @@ void prop_v21_qsa_br2_v3() {
     {
         struct Dc {
             uint32_t hd, H, Hk, pt, pos0, rows;
-            bool     async_off, want_v3;
+            bool     async_off, want_v3, want_took;
         };
         static const Dc kDc[] = {
-            {256u, 16u, 2u, 32u, 64u, 40u, false, true},   // supported
-            {256u, 16u, 2u, 32u, 64u, 40u, true, false},   // cp.async path disabled (V1 sync)
-            {128u, 16u, 2u, 32u, 64u, 40u, false, false},  // head_dim 128
-            {256u, 16u, 2u, 6u, 64u, 40u, false, false},   // page_tokens % 4 != 0
-            {256u, 8u, 2u, 16u, 64u, 40u, false, false},   // group 4: no union path at all
-            {256u, 16u, 2u, 32u, 64u, 1u, false, false},   // rows < 2: BR=1
+            {256u, 16u, 2u, 32u, 64u, 40u, false, true, true},   // supported
+            {256u, 16u, 2u, 32u, 64u, 8u, false, true, true},    // smallest handled row count (kTcMinRows)
+            {256u, 16u, 2u, 32u, 64u, 40u, true, false, true},   // cp.async path disabled (V1 sync)
+            {128u, 16u, 2u, 32u, 64u, 40u, false, false, true},  // head_dim 128
+            {256u, 16u, 2u, 6u, 64u, 40u, false, false, true},   // page_tokens % 4 != 0
+            {256u, 8u, 2u, 16u, 64u, 40u, false, false, true},   // group 4: no union path at all
+            {256u, 16u, 2u, 32u, 64u, 1u, false, false, false},  // rows < kTcMinRows: not handled, out untouched
         };
         for (size_t ci = 0u; ci < sizeof(kDc) / sizeof(kDc[0]); ++ci) {
             const Dc&         c = kDc[ci];
-            const Attn        f = make_sparse_tc_attn(c.hd, c.H, c.Hk, c.pt, c.pos0, c.rows, 24u, false);
+            Attn              f = make_sparse_tc_attn(c.hd, c.H, c.Hk, c.pt, c.pos0, c.rows, 24u, false);
+            p23_fill_sel(f, 0u); // distinct groups: attn_ref sums duplicate selections, the union dedups them
             const uint64_t    ob = uint64_t(c.rows) * c.H * c.hd * 2u;
             const Buf         o  = make_buf(ob);
             const QsaScratch  scr(c.rows, 24u);
@@ -4169,6 +4171,13 @@ void prop_v21_qsa_br2_v3() {
             unsetenv("STATOR_NO_V13_QSA_ASYNC");
             const std::string nm = fmt("P23c[%zu] hd=%u H=%u pt=%u rows=%u async_off=%d", ci, c.hd, c.H, c.pt, c.rows,
                                        int(c.async_off));
+            if (!c.want_took) {
+                check(c.rows < pf::kTcMinRows && on.s.ok() && !on.took && on.e.ok() && on.d3 == 0u && on.d1 == 0u &&
+                          guards_ok(o) && scr.guards(),
+                      "%s: rows < kTcMinRows not handled (took=%d, d3=%" PRIu64 " d1=%" PRIu64 ")", nm.c_str(),
+                      int(on.took), on.d3, on.d1);
+                continue; // `o` is untouched: nothing to compare with attn_ref
+            }
             check(on.s.ok() && on.took && on.e.ok() && guards_ok(o) && scr.guards() &&
                       (c.want_v3 ? (on.d3 >= 1u && on.d1 == 0u) : on.d3 == 0u),
                   "%s: %s (d3=%" PRIu64 " d1=%" PRIu64 ")", nm.c_str(), c.want_v3 ? "V3 taken" : "V1 / BR=1 fallback",
@@ -4183,7 +4192,8 @@ void prop_v21_qsa_br2_v3() {
 
     // ---- P23d: live toggle on one fixture: on -> off -> on, V3 launches only while enabled ----
     {
-        const Attn       f  = make_sparse_tc_attn(256u, 16u, 2u, 16u, 129u, 64u, 48u, false);
+        Attn             f  = make_sparse_tc_attn(256u, 16u, 2u, 16u, 129u, 64u, 48u, false);
+        p23_fill_sel(f, 0u);
         const uint64_t   ob = uint64_t(f.rows) * f.H * f.hd * 2u;
         const Buf        a = make_buf(ob), b = make_buf(ob), c = make_buf(ob);
         const QsaScratch scr(f.rows, f.budget);
@@ -4206,7 +4216,7 @@ void prop_v21_qsa_br2_v3() {
         };
         static const Cc kCc[] = {
             {0u, 33u, 16u, 16u, 0u},    // pos0 == 0, odd rows (r1 >= rows tail block), early rows have 0-1 groups
-            {0u, 2u, 8u, 4u, 0u},       // smallest union pair at pos0 == 0
+            {0u, 8u, 8u, 4u, 0u},       // smallest handled row count (kTcMinRows) at pos0 == 0
             {3u, 9u, 32u, 4u, 0u},      // cg 0 / 1: empty and single-group unions
             {1u, 17u, 8u, 8u, 3u},      // empty selections: tail group only
             {40u, 31u, 8u, 32u, 1u},    // single selected group + tail group
@@ -4216,10 +4226,10 @@ void prop_v21_qsa_br2_v3() {
             {2049u, 33u, 64u, 512u, 0u}, // large budget (union up to 33+ tiles), multi-chunk pos0
             {102u, 18u, 4u, 16u, 0u},   // pt == 4: one group per page
             {7u, 15u, 12u, 8u, 4u},     // pt % 4 == 0 but not a power of two
-            {61u, 4u, 8u, 15u, 0u},     // (pos0 + rows) % 4 == 1: partial tail group
-            {62u, 4u, 8u, 15u, 4u},     // (pos0 + rows) % 4 == 2
-            {63u, 4u, 8u, 15u, 4u},     // (pos0 + rows) % 4 == 3
-            {64u, 4u, 8u, 15u, 4u},     // (pos0 + rows) % 4 == 0
+            {61u, 8u, 8u, 15u, 0u},     // (pos0 + rows) % 4 == 1: partial tail group
+            {62u, 8u, 8u, 15u, 4u},     // (pos0 + rows) % 4 == 2
+            {63u, 8u, 8u, 15u, 4u},     // (pos0 + rows) % 4 == 3
+            {64u, 8u, 8u, 15u, 4u},     // (pos0 + rows) % 4 == 0
         };
         for (size_t ci = 0u; ci < sizeof(kCc) / sizeof(kCc[0]); ++ci) {
             const Cc& c = kCc[ci];
@@ -4233,7 +4243,7 @@ void prop_v21_qsa_br2_v3() {
         static const uint32_t kBg[] = {4u, 12u, 32u, 64u, 128u};
         for (uint32_t t = 0u; t < 10u; ++t) {
             const bool     dirty = (t & 1u) != 0u;
-            const uint32_t pt = g_rng.pick(kPt), bg = g_rng.pick(kBg), rows = g_rng.range(2u, 80u);
+            const uint32_t pt = g_rng.pick(kPt), bg = g_rng.pick(kBg), rows = g_rng.range(pf::kTcMinRows, 80u);
             const uint32_t pos0 = g_rng.below(3u) == 0u ? g_rng.below(8u) : g_rng.below(1500u);
             Attn           f    = make_sparse_tc_attn(256u, 16u, 2u, pt, pos0, rows, bg, dirty);
             if (!dirty) {
