@@ -5224,7 +5224,8 @@ void p21_gdn_rec_norm() {
                                         fa.y_row_stride = ys;
                                         Status pe;
                                         if (!f8r::gdn_recurrent_norm_v21(cs, fa, &pe)) {
-                                            return pe.ok() ? Status::Err(ErrorCode::InternalError, "not handled") : pe;
+                                            return pe.ok() ? Status::Err(stator::ErrorCode::InternalError, "not handled")
+                                                           : pe;
                                         }
                                         return pe;
                                     })) {
@@ -5371,7 +5372,7 @@ void p21_gdn_norm_quant() {
                         bs_ref.view().dev_ptr<float>(), W, ys);
                     const cudaError_t e = cudaGetLastError();
                     if (e != cudaSuccess) {
-                        return Status::Err(ErrorCode::CudaError, cudaGetErrorString(e));
+                        return Status::Err(stator::ErrorCode::CudaError, cudaGetErrorString(e));
                     }
                     return f8r::quantize_bf16_to_fp8_row(cs, by_ref.at(0u, ybytes), bq_f8.view(), bs_f8.view(), R, W,
                                                          ys);
