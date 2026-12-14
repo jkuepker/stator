@@ -2039,18 +2039,18 @@ struct Qwen4Engine::Impl {
         // A step emits at most K + 1 tokens: never draft past the remaining token budget (max_tokens == 0 => unlimited).
         const uint32_t budget = remaining_tokens(a);
         const uint32_t cap = std::min({room, kMaxSpecDraft, budget > 0u ? budget - 1u : 0u});
-        const uint32_t K = select_spec_k(a, cap);
-        if (K == 0) return Status::Err(ErrorCode::ContextOverflow, "qwen4: no room for a speculative step");
-        const uint32_t R_rows = K + 1u;
+        const uint32_t K_draft = select_spec_k(a, cap);
+        if (K_draft == 0) return Status::Err(ErrorCode::ContextOverflow, "qwen4: no room for a speculative step");
+        const uint32_t R_draft = K_draft + 1u;
         Qwen4SlotState* st = a.st;
-        const uint32_t needed_pages = (P_c + R_rows + pt - 1u) / pt;
+        const uint32_t needed_pages = (P_c + R_draft + pt - 1u) / pt;
         if (async_commit_inflight &&
             (a.kv->full_page_ids.size() < needed_pages || P_c <= a.m.cached_tokens)) {
             // Sync before ensure_capacity mutates mapped full_page_table_gpu (allocation / CoW) while in-flight
             // GPU kernels could be reading it; steady-state full-accept steps keep page tables unchanged.
             Q4_TRY(commit_wait());
         }
-        Q4_TRY(mgr->ensure_capacity(*a.kv, P_c + R_rows));
+        Q4_TRY(mgr->ensure_capacity(*a.kv, P_c + R_draft));
         for (uint32_t f = 0; f < kvv.size(); ++f) kvv[f] = get_full_layer_kv_views(*mgr, *a.kv, f);
 
         // ---- 1. MTP draft chain -------------------------------------------------------------------------------
@@ -2059,14 +2059,15 @@ struct Qwen4Engine::Impl {
         // ONE draft plan for every logit row of this step (chain graph, per-step graphs, host margin validity).
         const DraftPlan dp_rows = draft_plan(a, greedy, /*want_logits=*/true);
         const DraftPlan dp_tail = draft_plan(a, greedy, /*want_logits=*/false);
-        // v0.7 (C): the trailing j = K KV-completion row (want_logits = false) is only needed when all K drafts are
-        // accepted; it is deferred to the full-accept branch below (rollback STATOR_NO_V07_MTP_DEFER_TAIL=1).
+        // v0.7 (C): the trailing j = K_draft KV-completion row (want_logits = false) is only needed when all
+        // K_draft drafts are accepted; it is deferred to the full-accept branch below (rollback
+        // STATOR_NO_V07_MTP_DEFER_TAIL=1).
         const bool defer_tail = mtp_defer_tail_row_enabled();
         bool chain_done = false;
         if (greedy && defer_tail) {
             // v0.18 single-graph chain (enqueues the mtp_tail_work refresh itself: before the launch, or v0.19
             // MTP_DRAFT_FAST inside the graph).
-            Q4_TRY(encode_mtp_chain_graph(a, K, P_c, anchor, dp_rows, mtp_draft_fast_v19_enabled(), &chain_done));
+            Q4_TRY(encode_mtp_chain_graph(a, K_draft, P_c, anchor, dp_rows, mtp_draft_fast_v19_enabled(), &chain_done));
         }
         if (!chain_done) {
             Q4_TRY(stream->copy_d2d_async(sc.mtp_tail_work.view(),
@@ -2074,24 +2075,25 @@ struct Qwen4Engine::Impl {
                                           tail_bytes));
         }
         if (chain_done) {
-            // prepare_chain + rows 0..K-1 ran inside the chain graph.
+            // prepare_chain + rows 0..K_draft-1 ran inside the chain graph.
         } else if (mtp_opt.use_device_verdict()) {
-            Q4_TRY(mtp_opt.prepare_chain(*stream, sc.mtp_pos.view(), sc.draft_tok.view(), K, P_c, anchor));
+            Q4_TRY(mtp_opt.prepare_chain(*stream, sc.mtp_pos.view(), sc.draft_tok.view(), K_draft, P_c, anchor));
         } else {
             // Host writes to zero-copy mapped sc.draft_tok / sc.mtp_pos must wait for any in-flight async commit /
             // deferred tail MTP row before mutating them.
             Q4_TRY(sync_async_commit());
             auto* mpos = static_cast<int32_t*>(sc.mtp_pos.host_ptr);
             dtok[0] = anchor;
-            for (uint32_t j = 0; j <= K; ++j) { // K draft rows + the trailing KV-completion row
+            for (uint32_t j = 0; j <= K_draft; ++j) { // K_draft draft rows + the trailing KV-completion row
                 for (uint32_t ax = 0; ax < 3; ++ax) mpos[uint64_t(j) * 3u + ax] = static_cast<int32_t>(P_c + j);
             }
             Q4_TRY(stream->synchronize()); // dtok / mpos host writes are visible before the first kernel
         }
-        const uint32_t chain_rows = chain_done ? 0u : (defer_tail ? K : K + 1u);
+        const uint32_t chain_rows = chain_done ? 0u : (defer_tail ? K_draft : K_draft + 1u);
         for (uint32_t j = 0; j < chain_rows; ++j) {
-            Q4_TRY(encode_mtp_draft_step(a, j, P_c, sp, /*want_logits=*/j < K, j < K ? dp_rows : dp_tail));
-            if (!greedy && j < K) {
+            Q4_TRY(encode_mtp_draft_step(a, j, P_c, sp, /*want_logits=*/j < K_draft,
+                                         j < K_draft ? dp_rows : dp_tail));
+            if (!greedy && j < K_draft) {
                 // T > 0: sample d_{j+1} from q = filtered softmax(draft logits) on the host (needs the logits now).
                 Q4_TRY(commit_wait());
                 float* q = static_cast<float*>(sc.draft_probs.host_ptr) + uint64_t(j) * V;
@@ -2107,15 +2109,26 @@ struct Qwen4Engine::Impl {
                 dtok[j + 1u] = pick;
             }
         }
-        Q4_TRY(commit_wait()); // greedy drafts land in draft_tok[1..K]
+        Q4_TRY(commit_wait()); // greedy drafts land in draft_tok[1..K_draft] (+ draft_margin[0..K_draft-1])
 
-        // ---- 2. trunk verify: [anchor, d_1..d_K] in ONE strict rows-exact pass ------------------------------------
-        Q4_TRY(mgr->open_verify(*a.kv, R_rows));
+        // v0.21 confidence-gated verify truncation (greedy T = 0 only, zero extra syncs): if the draft chain
+        // produced low-margin tail tokens, truncate verify to R_verify = K_verify + 1 rows (1 <= K_verify <= K_draft).
+        const bool mvalid = greedy && dp_rows.want_margin && K_draft <= kMaxSpecDraft;
+        const uint32_t mmil_draft =
+            mvalid ? mtp_step_margin_milli(static_cast<const float*>(sc.draft_margin.host_ptr), K_draft) : 0u;
+        const uint32_t K_verify =
+            (mvalid && mtp_conf_trunc_v21_enabled())
+                ? select_verify_k_conf_trunc(K_draft, static_cast<const float*>(sc.draft_margin.host_ptr))
+                : K_draft;
+        const uint32_t R_verify = K_verify + 1u;
+
+        // ---- 2. trunk verify: [anchor, d_1..d_{K_verify}] in ONE strict rows-exact pass ----------------------------
+        Q4_TRY(mgr->open_verify(*a.kv, R_verify));
         PassReq p{};
         p.kv = a.kv; p.st = st; p.ids = dtok; p.ids_view = sc.draft_tok.view();
-        p.pos0 = P_c; p.rows = R_rows; p.mode = Mode::Verify; p.head = Head::Logits;
-        // v0.7 (A): greedy steps need only the R greedy targets (batched lossless HeadScreen, no [R, V] logits) and, with
-        // the v0.2 device verdict, get the verdict from inside the same captured pass (no extra launch / sync).
+        p.pos0 = P_c; p.rows = R_verify; p.mode = Mode::Verify; p.head = Head::Logits;
+        // v0.7 (A): greedy steps need only the R_verify greedy targets (batched lossless HeadScreen, no [R, V] logits)
+        // and, with the v0.2 device verdict, get the verdict from inside the same captured pass (no extra launch / sync).
         VerifyOut vo{};
         p.need_logits  = !greedy;
         p.fuse_verdict = greedy && mtp_opt.use_device_verdict();
@@ -2130,74 +2143,71 @@ struct Qwen4Engine::Impl {
             if (!vo.verdict) {
                 // Unfused fallback: greedy targets (unless the pass already produced them) + device verdict, ONE sync.
                 if (!vo.targets) {
-                    const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), R_rows, sp, 0, 0);
+                    const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), R_verify, sp, 0, 0);
                     Q4_TRY(st_dispatch_sample_greedy(*stream, q));
                 }
-                Q4_TRY(dispatch_mtp_verdict_greedy(*stream, sc.mb_tok.view(), sc.draft_tok.view(), sc.mtp_verdict.view(), K));
+                Q4_TRY(dispatch_mtp_verdict_greedy(*stream, sc.mb_tok.view(), sc.draft_tok.view(), sc.mtp_verdict.view(),
+                                                   K_verify));
                 Q4_TRY(commit_wait());
             }
             MtpVerdict mv{};
-            Q4_TRY(Qwen4MtpOptimizer::decode_verdict(static_cast<const int32_t*>(sc.mtp_verdict.host_ptr), K, &mv));
+            Q4_TRY(Qwen4MtpOptimizer::decode_verdict(static_cast<const int32_t*>(sc.mtp_verdict.host_ptr), K_verify, &mv));
             accepted = mv.accepted_drafts;
             emitted->assign(mv.tokens, mv.tokens + mv.emitted_count);
         } else if (greedy) {
             if (!vo.targets) {
-                const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), R_rows, sp, 0, 0);
+                const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), R_verify, sp, 0, 0);
                 Q4_TRY(st_dispatch_sample_greedy(*stream, q));
                 Q4_TRY(commit_wait());
             }
-            while (accepted < K && dtok[accepted + 1u] == mb[accepted]) ++accepted;
+            while (accepted < K_verify && dtok[accepted + 1u] == mb[accepted]) ++accepted;
             for (uint32_t i = 0; i < accepted; ++i) emitted->push_back(dtok[i + 1u]);
             emitted->push_back(mb[accepted]); // bonus = the target's own pick at the first mismatch (or after the last draft)
         } else {
-            for (uint32_t j = 0; j < K; ++j) mb[j] = dtok[j + 1u]; // drafts in (rows 0..K-1); emitted tokens out
-            SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), R_rows, sp, a.seed, P_c);
+            for (uint32_t j = 0; j < K_verify; ++j) mb[j] = dtok[j + 1u]; // drafts in (rows 0..K_verify-1); emitted tokens out
+            SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), R_verify, sp, a.seed, P_c);
             q.draft_probs_f32 = sc.draft_probs.view();
             q.out_feedback = sc.feedback.view();
             Q4_TRY(st_dispatch_sample_mode_b(*stream, q));
             Q4_TRY(commit_wait());
             const auto* fb = static_cast<const TokenFeedbackSlot*>(sc.feedback.host_ptr);
             const uint32_t n = fb->num_emitted;
-            if (n == 0 || n > R_rows) return Status::Err(ErrorCode::CudaError, "qwen4: Mode B returned a bad emitted count");
+            if (n == 0 || n > R_verify) return Status::Err(ErrorCode::CudaError, "qwen4: Mode B returned a bad emitted count");
             for (uint32_t i = 0; i < n; ++i) emitted->push_back(fb->token_ids[i]);
             accepted = n - 1u;
         }
-        if (mtp_opt.use_device_verdict()) mtp_opt.observe(accepted, K);
-        if (mtp_adapt_k3_v18_enabled()) a.k3.observe(accepted, K); // per-request K3 controller (MTP steps only)
-        {
-            // v0.19: margins of THIS (completed, synchronized) step's drafts d_1..d_K only -- written by this step's
-            // NVFP4 draft heads iff dp_rows.want_margin (entries >= K may hold an older, deeper step's values and are
-            // never read). They only steer the NEXT step's K (T = 0 output is K-invariant: rows-exact verify).
-            const bool     mvalid = greedy && dp_rows.want_margin && K <= kMaxSpecDraft;
-            const uint32_t mmil   = mvalid ? mtp_step_margin_milli(static_cast<const float*>(sc.draft_margin.host_ptr), K)
-                                           : 0u;
-            a.confk.observe(accepted, K, mmil, mvalid);
-        }
+        if (mtp_opt.use_device_verdict()) mtp_opt.observe(accepted, K_verify);
+        if (mtp_adapt_k3_v18_enabled()) a.k3.observe(accepted, K_verify); // per-request K3 controller (MTP steps only)
+        // v0.19 / v0.21: feed verified counts (accepted, K_verify) with full draft-chain margin mmil_draft so persistent
+        // tail truncation pulls K_draft down too. T = 0 output stays K-invariant via rows-exact verify.
+        a.confk.observe(accepted, K_verify, mmil_draft, mvalid);
         a.mtp_steps += 1;
-        if (greedy && accepted < K && !emitted->empty()) {
+        if (greedy && accepted < K_verify && !emitted->empty()) {
             a.shortlist_guard.observe_miss(emitted->back());
         }
 
-        // ---- 3b. v0.7 (C): full accept => complete the MTP row at P_c + K now -----------------------------------------
-        // Identical inputs to the eager-chain version: mtp_yprime[(K - 1) & 1], draft_tok[K], mtp_pos[K], mtp_tail_work
-        // and the MTP KV / QSA planes are untouched by the trunk verify pass; it writes mtp_krows[K] for commit_verify.
-        // It reuses sc.X, so Xprev (verify row K, pre-mixer) is saved first (stream-ordered).
+        // ---- 3b. v0.7 (C): full accept of K_draft => complete the MTP row at P_c + K_draft now ----------------------
+        // Identical inputs to the eager-chain version: mtp_yprime[(K_draft - 1) & 1], draft_tok[K_draft],
+        // mtp_pos[K_draft], mtp_tail_work and the MTP KV / QSA planes are untouched by the trunk verify pass; it writes
+        // mtp_krows[K_draft] for commit_verify. Note: when K_verify < K_draft and accepted == K_verify, draft step
+        // j = K_verify ALREADY ran in the draft chain (writing mtp_krows[K_verify] and MTP KV[P_c + K_verify]), so
+        // no deferred tail row is needed and commit_verify copies sc.X[K_verify] -> st->spec_xprev.
         bool xprev_saved = false;
-        if (defer_tail && accepted == K) {
-            Q4_TRY(stream->copy_d2d_async(st->spec_xprev, sc.X.view(uint64_t(K) * W * 2u), uint64_t(W) * 2u));
+        if (defer_tail && accepted == K_draft) {
+            Q4_TRY(stream->copy_d2d_async(st->spec_xprev, sc.X.view(uint64_t(K_draft) * W * 2u), uint64_t(W) * 2u));
             xprev_saved = true;
-            Q4_TRY(encode_mtp_draft_step(a, K, P_c, sp, /*want_logits=*/false, dp_tail));
+            Q4_TRY(encode_mtp_draft_step(a, K_draft, P_c, sp, /*want_logits=*/false, dp_tail));
         }
 
         // ---- 4. commit: rows [anchor, d_1..d_accepted] are now part of the sequence ---------------------------------
-        Q4_TRY(commit_verify(a.kv, st, R_rows, accepted + 1u, P_c, dtok, xprev_saved));
+        Q4_TRY(commit_verify(a.kv, st, R_verify, accepted + 1u, P_c, dtok, xprev_saved));
         {
             std::lock_guard<std::mutex> lk(state_mu);
-            metrics.spec_draft_tokens_total += K;
+            metrics.spec_draft_tokens_total += K_verify;
             metrics.spec_accepted_total += accepted;
             metrics.spec_drafts_total += 1;
         }
-        a.m.spec_proposed += K;
+        a.m.spec_proposed += K_verify;
         a.m.spec_accepted += accepted;
         a.m.spec_steps += 1;
         return Status::Ok();

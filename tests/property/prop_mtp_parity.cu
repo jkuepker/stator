@@ -1926,6 +1926,7 @@ void prop_v19_margin_sanitizer() {
 void prop_v19_conf_tracker() {
     section("12b. v0.19 AdaptiveConfKTracker: bounds, rapid 2->3->4->5, confidence-gated depth, prompt demotion, hysteresis");
     using CT = AdaptiveConfKTracker;
+    EnvGuard ev_rb("STATOR_NO_V21_MTP_EV_DEPTH", "1");
     Tally t;
     for (uint32_t trial = 0; trial < 400; ++trial) {
         const uint32_t ceil_in = g_rng.below(9); // 0 (disabled) .. 8 (v0.20: clamps to 7)
@@ -2952,6 +2953,7 @@ void v20_rand_step(uint32_t cur_k, uint32_t s, uint32_t bias, uint32_t mode, boo
 void prop_v20_conf_tracker() {
     section("15b. v0.20 MTP_CONF_K7: ceiling 7, deep-margin streak gates K = 6, 7, instant deep demotion, K7 rollback");
     using CT = AdaptiveConfKTracker;
+    EnvGuard                ev_rb("STATOR_NO_V21_MTP_EV_DEPTH", "1");
     EnvGuard                k7("STATOR_NO_V20_MTP_K7", nullptr);
     const Qwen4MtpOptimizer adapt7 = make_opt(7u, true, MtpEnvK::Kind::Unset, 0u);
     const Qwen4MtpOptimizer adapt6 = make_opt(6u, true, MtpEnvK::Kind::Unset, 0u);
@@ -3878,6 +3880,301 @@ void prop_w2_head_verify_v2() {
     ::unsetenv(kW2HeadEnv);
 }
 
+// =================================================================================================================
+// 20. v0.21 MTP_CONF_TRUNC & MTP_EV_DEPTH: live toggles, truncation monotonicity/bounds, fast EV tracker, GPU parity
+// =================================================================================================================
+void prop_v21_mtp_opt() {
+    section("20a. v0.21 MTP_CONF_TRUNC & MTP_EV_DEPTH (CPU): live toggles, verify truncation, EV tracker invariants");
+    // (a) Live rollback toggles (never cached).
+    {
+        EnvGuard ct("STATOR_NO_V21_MTP_CONF_TRUNC", nullptr);
+        EnvGuard ev("STATOR_NO_V21_MTP_EV_DEPTH", nullptr);
+        bool ok = mtp_conf_trunc_v21_enabled() && mtp_ev_depth_v21_enabled();
+        {
+            EnvGuard ct1("STATOR_NO_V21_MTP_CONF_TRUNC", "1");
+            ok = ok && !mtp_conf_trunc_v21_enabled() && mtp_ev_depth_v21_enabled();
+            EnvGuard ev1("STATOR_NO_V21_MTP_EV_DEPTH", "yes");
+            ok = ok && !mtp_conf_trunc_v21_enabled() && !mtp_ev_depth_v21_enabled();
+        }
+        EnvGuard ct0("STATOR_NO_V21_MTP_CONF_TRUNC", "0");
+        EnvGuard ev0("STATOR_NO_V21_MTP_EV_DEPTH", "0");
+        ok = ok && mtp_conf_trunc_v21_enabled() && mtp_ev_depth_v21_enabled();
+        chk(ok, "STATOR_NO_V21_{MTP_CONF_TRUNC,MTP_EV_DEPTH}: unset / 0 => on, 1 / yes => off, independent, live per call");
+    }
+
+    // (b) Confidence-gated verify truncation edge cases + 500 randomized monotonicity trials.
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+        const float m_lo[kMaxSpecDraft] = {0.0f, 0.01f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f};
+        const float m_hi[kMaxSpecDraft] = {5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f};
+        const float m_nan[kMaxSpecDraft] = {5.0f, 5.0f, qnan, 5.0f, 5.0f, 5.0f, 5.0f};
+        const float m_inf[kMaxSpecDraft] = {0.0f, pinf, pinf, ninf, pinf, pinf, pinf};
+        bool edge = select_verify_k_conf_trunc(0u, m_lo) == 0u &&
+                    select_verify_k_conf_trunc(1u, m_lo) == 1u &&
+                    select_verify_k_conf_trunc(7u, nullptr) == 7u &&
+                    select_verify_k_conf_trunc(7u, m_lo) == 1u &&
+                    select_verify_k_conf_trunc(7u, m_hi) == 7u &&
+                    select_verify_k_conf_trunc(7u, m_nan) == 2u &&
+                    select_verify_k_conf_trunc(7u, m_inf) == 3u;
+        // Exact boundary check at every kTruncMilli[j] (j = 1..kMaxSpecDraft-1):
+        for (uint32_t j = 1u; j < kMaxSpecDraft; ++j) {
+            float below[kMaxSpecDraft], exact[kMaxSpecDraft];
+            for (uint32_t i = 0; i < kMaxSpecDraft; ++i) {
+                below[i] = 5.0f;
+                exact[i] = 5.0f;
+            }
+            // Note: mtp_margin_milli truncates float * 1000; add +0.5e-3f so exact >= kTruncMilli[j].
+            below[j] = (float(kTruncMilli[j]) - 0.5f) / 1000.0f;
+            exact[j] = (float(kTruncMilli[j]) + 0.5f) / 1000.0f;
+            edge = edge && select_verify_k_conf_trunc(kMaxSpecDraft, below) == j &&
+                   select_verify_k_conf_trunc(kMaxSpecDraft, exact) == kMaxSpecDraft;
+        }
+        chk(edge, "select_verify_k_conf_trunc: k=0/1, nullptr, NaN, +/-Inf, and kTruncMilli[1..6] boundary cuts exact");
+
+        Tally t;
+        for (uint32_t trial = 0; trial < 500u; ++trial) {
+            const uint32_t kd = 1u + g_rng.below(kMaxSpecDraft);
+            float m[kMaxSpecDraft] = {};
+            float m_up[kMaxSpecDraft] = {};
+            for (uint32_t j = 0; j < kMaxSpecDraft; ++j) {
+                const uint32_t kind = g_rng.below(5u);
+                m[j] = (kind == 0u) ? 0.0f : (kind == 1u ? uni(0.0f, 0.6f) : uni(0.0f, 10.0f));
+                m_up[j] = m[j] + uni(0.0f, 2.0f);
+            }
+            const uint32_t kv  = select_verify_k_conf_trunc(kd, m);
+            const uint32_t kv2 = select_verify_k_conf_trunc(kd, m);
+            const uint32_t kvu = select_verify_k_conf_trunc(kd, m_up);
+            if (kv < 1u || kv > kd || kv != kv2) {
+                t.fail("trial %u: kv=%u out of [1,%u] or non-deterministic (%u)", trial, kv, kd, kv2);
+            }
+            if (kvu < kv) {
+                t.fail("trial %u: not monotone in margins (%u < %u)", trial, kvu, kv);
+            }
+            if (kd < kMaxSpecDraft) {
+                const uint32_t kv_longer = select_verify_k_conf_trunc(kd + 1u, m);
+                if (kv_longer < kv) {
+                    t.fail("trial %u: not monotone in k_draft (%u < %u)", trial, kv_longer, kv);
+                }
+            }
+        }
+        chk(t.bad == 0, "500 random truncation trials: bounds [1, K_draft], determinism, margin & k_draft monotonicity "
+                        "(%zu failures)", t.bad);
+    }
+
+    // (c) AdaptiveConfKTracker under v0.21 EV depth (default ON).
+    {
+        using CT = AdaptiveConfKTracker;
+        EnvGuard ev("STATOR_NO_V21_MTP_EV_DEPTH", nullptr);
+        EnvGuard k7("STATOR_NO_V20_MTP_K7", nullptr);
+        Tally t;
+        for (uint32_t trial = 0; trial < 400u; ++trial) {
+            const uint32_t ceil_in = g_rng.below(9u);
+            const uint32_t eff     = ceil_in == 0u ? 0u : std::min(ceil_in, kMaxAdaptiveKV20);
+            CT             a(ceil_in), b(ceil_in);
+            const CT       fresh       = a;
+            const uint32_t bias        = 45u + g_rng.below(56u);
+            const uint32_t mode        = g_rng.below(3u);
+            int64_t        last_demote = -1000000;
+            for (uint32_t s = 0; s < 160u; ++s) {
+                const uint32_t ran = (s & 1u) == 0u ? std::max(1u, a.current_k()) : 1u + g_rng.below(kMaxAdaptiveKV20);
+                uint32_t       acc = 0;
+                while (acc < ran && g_rng.below(100u) < bias) ++acc;
+                const bool     valid = mode == 1u || (mode == 2u && g_rng.below(2u) == 0u);
+                const uint32_t r4    = g_rng.below(4u);
+                const uint32_t mm    = r4 == 0u   ? g_rng.below(kMarginCapMilli + 4000u)
+                                       : r4 == 1u ? 5000u + g_rng.below(11000u)
+                                                  : 1500u + g_rng.below(3500u);
+                const CT       pre   = a;
+                a.observe(acc, ran, mm, valid);
+                b.observe(acc, ran, mm, valid);
+                const uint32_t kb = pre.current_k(), ka = a.current_k();
+                if (eff == 0u) {
+                    if (ka != 0u || !(a == pre)) t.fail("trial %u: disabled changed", trial);
+                    continue;
+                }
+                if (ka < 1u || ka > eff || ka > kb + 1u || kb > ka + 1u) {
+                    t.fail("trial %u: K=%u->%u invalid (eff=%u)", trial, kb, ka, eff);
+                }
+                if (a.p_ema_q16() < 0 || a.p_ema_q16() > CT::kOne || a.margin_ema_milli() > kMarginCapMilli) {
+                    t.fail("trial %u: ema out of range", trial);
+                }
+                if (a.margin_obs() == 0u && ka > 3u) {
+                    t.fail("trial %u: promoted >3 without margin_obs", trial);
+                }
+                if (ka > kb && ka >= 4u && !(valid && acc == ran && ran == kb && mm >= CT::kStrongMilli)) {
+                    t.fail("trial %u: promoted %u->%u without strong full accept", trial, kb, ka);
+                }
+                if (ka > kb && ka >= CT::kDeepMinK &&
+                    !(valid && acc == ran && ran == kb && mm >= CT::kEvDeepMilli &&
+                      (pre.deep_streak() + 1u >= CT::kEvDeepPromoteStreak || mm >= CT::kEvDeepSuperMilli))) {
+                    t.fail("trial %u: promoted %u->%u without EV deep criteria", trial, kb, ka);
+                }
+                if (kb >= CT::kDeepMinK && ka >= kb && (acc < ran || !valid || mm < CT::kEvDeepWeakMilli)) {
+                    t.fail("trial %u: K=%u failed instant deep demotion", trial, kb);
+                }
+                if (ka < kb) {
+                    last_demote = s;
+                    if (a.hold() != CT::kEvHoldSteps) t.fail("trial %u: demote hold=%u", trial, a.hold());
+                }
+                if (ka > kb && kb >= 2u && int64_t(s) - last_demote < int64_t(CT::kEvHoldSteps)) {
+                    t.fail("trial %u: re-promoted inside kEvHoldSteps", trial);
+                }
+                CT lo_acc = pre;
+                lo_acc.observe(g_rng.below(acc + 1u), ran, mm, valid);
+                CT lo_m = pre;
+                lo_m.observe(acc, ran, g_rng.below(mm + 1u), valid);
+                if (lo_acc.current_k() > ka || lo_m.current_k() > ka) {
+                    t.fail("trial %u: EV tracker not monotone (%u vs %u/%u)", trial, ka, lo_acc.current_k(),
+                           lo_m.current_k());
+                }
+            }
+            if (!(a == b)) t.fail("trial %u: non-deterministic", trial);
+            a.reset();
+            a.configure(ceil_in);
+            if (!(a == fresh)) t.fail("trial %u: reset/configure mismatch", trial);
+        }
+        chk(t.bad == 0, "400 random v0.21 EV trackers x 160 steps: bounds / 1-step moves / margin gate / hold / "
+                        "monotonicity / determinism (%zu failures)", t.bad);
+
+        // Rapid convergence vs v0.20: 5.5-logit margins reach K=7 in <= 10 steps (v0.20 stopped at 5!),
+        // and 8.5-logit margins reach K=7 in <= 7 steps (v0.20 took 13 steps!).
+        CT fast5(7u), fast8(7u);
+        uint32_t s5 = 0, s8 = 0;
+        for (; s5 < 32u && fast5.current_k() < 7u; ++s5) fast5.observe(fast5.current_k(), fast5.current_k(), 5500u, true);
+        for (; s8 < 32u && fast8.current_k() < 7u; ++s8) fast8.observe(fast8.current_k(), fast8.current_k(), 8500u, true);
+        chk(fast5.current_k() == 7u && s5 <= 10u && fast8.current_k() == 7u && s8 <= 7u,
+            "v0.21 EV convergence: 5.5-logit -> K=7 in %u steps (<= 10); 8.5-logit -> K=7 in %u steps (<= 7)", s5, s8);
+
+        // Live rollback mid-stream: STATOR_NO_V21_MTP_EV_DEPTH=1 immediately reverts observe() to V20/V19 bitwise.
+        CT rb_trk(5u);
+        V19ConfRef ref(5u);
+        EnvGuard k7_off("STATOR_NO_V20_MTP_K7", "1");
+        EnvGuard ev_off("STATOR_NO_V21_MTP_EV_DEPTH", "1");
+        bool rb_ok = true;
+        for (uint32_t s = 0; s < 32u; ++s) {
+            rb_trk.observe(rb_trk.current_k(), rb_trk.current_k(), 3500u, true);
+            ref.observe(ref.k, ref.k, 3500u, true);
+            rb_ok = rb_ok && v20_eq_ref(rb_trk, ref);
+        }
+        chk(rb_ok, "STATOR_NO_V21_MTP_EV_DEPTH=1 (live): AdaptiveConfKTracker BITWISE == v0.20/v0.19 controller");
+    }
+}
+
+// 20b. (GPU) v0.21 engine integration: CONF_TRUNC + EV_DEPTH T = 0 spec mtp == spec off across K_verify < K_draft,
+//      defer_tail on/off, per-step draft graphs, c=4 serial spec_step, T > 0 Mode B smoke, and rollbacks.
+void prop_v21_engine() {
+    section("20b. v0.21 engine: CONF_TRUNC + EV_DEPTH -- T = 0 spec mtp == spec off, truncation edges, Mode B, rollbacks");
+    std::string bundle;
+    if (!find_qwen4_bundle(&bundle)) {
+        std::printf("  SKIP: no Qwen4 bundle ($STATOR_QWEN4_FIXTURE_DIR/tiny.stator or $STATOR_QWEN4_BUNDLE)\n");
+        return;
+    }
+    constexpr uint32_t                kToks = 48;
+    std::vector<std::vector<int32_t>> prompts, ref;
+    {
+        std::unique_ptr<Qwen4Engine> off;
+        const Status                 st = open_engine(bundle, stator::SpecMode::Off, &off);
+        if (!st.ok() || !off) {
+            chk(false, "spec-off engine create/start: %s", st.message.c_str());
+            return;
+        }
+        const uint32_t vocab = off->config().vocab;
+        const int32_t  eos   = off->config().eos_id;
+        for (uint32_t len : {9u, 30u, 61u}) prompts.push_back(v18_prompt(len, vocab, eos, false));
+        for (uint32_t len : {44u, 90u}) prompts.push_back(v18_prompt(len, vocab, eos, true));
+        for (const auto& p : prompts) ref.push_back(run_wave(*off, {p}, {kToks}, false).toks[0]);
+        off->stop();
+    }
+    std::unique_ptr<Qwen4Engine> on;
+    {
+        const Status st = open_engine(bundle, stator::SpecMode::Mtp, &on, /*max_draft_k=*/7u);
+        if (!st.ok() || !on) {
+            std::printf("  SKIP: spec-mtp engine unavailable on this bundle (%s)\n", st.message.c_str());
+            return;
+        }
+    }
+    auto all_eq = [&](const char* tag) {
+        bool ok = true;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            const Wave w = run_wave(*on, {prompts[i]}, {kToks}, false);
+            const bool m = all_match(w, {ref[i]}, {kToks});
+            if (!m) std::printf("    ! %s: prompt %zu diverged from spec off\n", tag, i);
+            ok = ok && m;
+        }
+        return ok;
+    };
+
+    EnvGuard ct0("STATOR_NO_V21_MTP_CONF_TRUNC", nullptr);
+    EnvGuard ev0("STATOR_NO_V21_MTP_EV_DEPTH", nullptr);
+    EnvGuard kc0("STATOR_TEST_V18_MTP_K_CYCLE", nullptr);
+
+    chk(all_eq("v0.21 default (CONF_TRUNC + EV_DEPTH)"),
+        "v0.21 default (CONF_TRUNC + EV_DEPTH): T=0 tokens == spec off across all 5 prompts");
+
+    for (const char* cyc : {"7", "5", "67", "7654321", "37"}) {
+        EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", cyc);
+        char     tag[80];
+        std::snprintf(tag, sizeof(tag), "CONF_TRUNC + K-cycle %s", cyc);
+        chk(all_eq(tag), "%s: T=0 tokens == spec off", tag);
+    }
+    {
+        EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", "7");
+        EnvGuard dt("STATOR_NO_V07_MTP_DEFER_TAIL", "1");
+        chk(all_eq("CONF_TRUNC + no defer_tail"),
+            "K-cycle 7 + CONF_TRUNC + STATOR_NO_V07_MTP_DEFER_TAIL=1: T=0 tokens == spec off");
+    }
+    {
+        EnvGuard kc("STATOR_TEST_V18_MTP_K_CYCLE", "7");
+        EnvGuard cg("STATOR_NO_V18_MTP_CHAIN_GRAPH", "1");
+        chk(all_eq("CONF_TRUNC + per-step draft graphs"),
+            "K-cycle 7 + CONF_TRUNC + per-step draft graphs: T=0 tokens == spec off");
+    }
+    {
+        EnvGuard   ab("STATOR_NO_V08_MTP_AUTO_BATCH", "1");
+        const Wave w4 = run_wave(*on, {prompts[0], prompts[1], prompts[2], prompts[3]}, {kToks, kToks, kToks, kToks}, true);
+        chk(all_match(w4, {ref[0], ref[1], ref[2], ref[3]}, {kToks, kToks, kToks, kToks}),
+            "v0.21 default + c=4 staggered serial spec_step: T=0 tokens == spec off");
+    }
+    {
+        EnvGuard ct1("STATOR_NO_V21_MTP_CONF_TRUNC", "1");
+        chk(all_eq("CONF_TRUNC rollback"), "STATOR_NO_V21_MTP_CONF_TRUNC=1: T=0 tokens == spec off");
+    }
+    {
+        EnvGuard ev1("STATOR_NO_V21_MTP_EV_DEPTH", "1");
+        chk(all_eq("EV_DEPTH rollback"), "STATOR_NO_V21_MTP_EV_DEPTH=1: T=0 tokens == spec off");
+    }
+
+    // Mode B (T > 0) smoke: CONF_TRUNC must not disturb T > 0 sampling (same seed => identical tokens, finite length).
+    auto run_temp = [&](float temp) {
+        std::vector<int32_t> out;
+        Collector            col;
+        stator::GenerationRequest req;
+        req.request_id           = ++g_req_id;
+        req.prompt_tokens        = prompts[0];
+        req.sampling.temperature = temp;
+        req.sampling.top_p       = 0.9f;
+        req.sampling.seed        = 0x123456789ABCDEF0ULL;
+        req.sampling.max_tokens  = 24u;
+        req.sampling.ignore_eos  = true;
+        if (on->submit(std::move(req), col.cb()).ok() && col.wait_done(120)) {
+            std::lock_guard<std::mutex> lk(col.m);
+            out = col.toks;
+        }
+        return out;
+    };
+    const std::vector<int32_t> mb_on  = run_temp(0.8f);
+    std::vector<int32_t>       mb_off;
+    {
+        EnvGuard ct1("STATOR_NO_V21_MTP_CONF_TRUNC", "1");
+        mb_off = run_temp(0.8f);
+    }
+    chk(mb_on.size() == 24u && mb_on == mb_off,
+        "Mode B (T=0.8) with CONF_TRUNC on vs off: identical seeded output (%zu tokens)", mb_on.size());
+    on->stop();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3926,6 +4223,7 @@ int main(int argc, char** argv) {
     prop_v19_env();
     prop_v20_env();
     prop_v20_conf_tracker();
+    prop_v21_mtp_opt();
 
     int              n_dev = 0;
     const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
@@ -3975,6 +4273,7 @@ int main(int argc, char** argv) {
     prop_v20_r78_g0();
     prop_w2_head_verify_v2();
     prop_v20_engine();
+    prop_v21_engine();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");

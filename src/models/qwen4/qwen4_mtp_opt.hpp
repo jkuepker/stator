@@ -272,6 +272,20 @@ public:
     static constexpr uint32_t kDeepWeakMilli     = 4000u;              // 4.0 logits: below => leave K >= 6 at once
     static constexpr uint32_t kDeepPromoteStreak = 3u;
 
+    // v0.21 MTP_EV_DEPTH (active unless STATOR_NO_V21_MTP_EV_DEPTH=1): faster, GB10-EV-calibrated depth adaptation
+    // for short/medium (gen=128) and mixed requests while preserving 1-step monotonicity and margin gating.
+    static constexpr uint32_t kEvHoldSteps         = 3u;
+    static constexpr uint32_t kEvDeepMilli         = 5000u; // 5.0 logits (~148x odds)
+    static constexpr uint32_t kEvDeepSuperMilli    = 8000u; // 8.0 logits: 1-step deep promotion
+    static constexpr uint32_t kEvDeepWeakMilli     = 2500u; // 2.5 logits: below => leave K >= 6 at once
+    static constexpr uint32_t kEvDeepPromoteStreak = 2u;
+    static constexpr int32_t  kEvLowPromoteQ16     = 29491; // ceil(0.45 * 2^16): 1 -> 2
+    static constexpr int32_t  kEvLowDemoteQ16      = 22938; // floor(0.35 * 2^16): 2 -> 1
+    static constexpr int32_t  kEvPromoteQ16[kMaxAdaptiveKV20 + 1u] = {0,     0,     51119, 55706,
+                                                                     58983, 59638, 60949, 0}; // .78 .85 .90 .91 .93 (ceil)
+    static constexpr int32_t  kEvDemoteQ16[kMaxAdaptiveKV20 + 1u]  = {0,     0,     0,     42598,
+                                                                     51118, 55050, 57016, 58327}; // .65 .78 .84 .87 .89 (floor)
+
     AdaptiveConfKTracker() noexcept { configure(0); }
     explicit AdaptiveConfKTracker(uint32_t ceiling) noexcept { configure(ceiling); }
 
@@ -319,6 +333,16 @@ bool mtp_draft_fast_v19_enabled() noexcept; // !STATOR_NO_V19_MTP_DRAFT_FAST
 // v0.20 rollback toggles (same spelling and live-read contract as the v0.19 toggles).
 bool mtp_k7_v20_enabled() noexcept;       // !STATOR_NO_V20_MTP_K7: adaptive ceiling 7 (else 5, the v0.19 controller)
 bool mtp_draft_v2_v20_enabled() noexcept; // !STATOR_NO_V20_MTP_DRAFT_V2: single-launch NVFP4 draft head (fused final)
+// v0.21 rollback toggles (same live std::getenv contract: set, non-empty & != "0" => rollback).
+bool mtp_conf_trunc_v21_enabled() noexcept; // !STATOR_NO_V21_MTP_CONF_TRUNC: truncate low-margin verify tails
+bool mtp_ev_depth_v21_enabled() noexcept;   // !STATOR_NO_V21_MTP_EV_DEPTH: fast EV-calibrated AdaptiveConfKTracker
+
+// v0.21 confidence-gated verify truncation (greedy T = 0 only, zero extra syncs): scans margins[1 .. k_draft - 1]
+// and returns the smallest j >= 1 where mtp_margin_milli(margins[j]) < kTruncMilli[j] (or k_draft if none).
+// Pure, deterministic, always returns in [1, k_draft] for k_draft >= 1 (0 for k_draft == 0), and monotone in both
+// margins (pointwise) and k_draft.
+inline constexpr uint32_t kTruncMilli[kMaxSpecDraft] = {0u, 50u, 120u, 300u, 420u, 450u, 450u};
+uint32_t select_verify_k_conf_trunc(uint32_t k_draft, const float* margins) noexcept;
 
 // v0.19 draft-graph key bits (GraphKey::flags of the per-step draft graphs and the chain graph; bits 0..3 are the
 // v0.9 screen / nvfp4 / shortlist encoding). Each bit changes what a captured graph contains, so a live flag flip

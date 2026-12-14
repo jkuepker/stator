@@ -111,6 +111,21 @@ bool mtp_conf_depth_v19_enabled() noexcept { return !v17_env_flag_set("STATOR_NO
 bool mtp_draft_fast_v19_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V19_MTP_DRAFT_FAST"); }
 bool mtp_k7_v20_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V20_MTP_K7"); }
 bool mtp_draft_v2_v20_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V20_MTP_DRAFT_V2"); }
+bool mtp_conf_trunc_v21_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V21_MTP_CONF_TRUNC"); }
+bool mtp_ev_depth_v21_enabled() noexcept { return !v17_env_flag_set("STATOR_NO_V21_MTP_EV_DEPTH"); }
+
+uint32_t select_verify_k_conf_trunc(uint32_t k_draft, const float* margins) noexcept {
+    if (k_draft <= 1u || margins == nullptr) {
+        return k_draft;
+    }
+    const uint32_t n = std::min(k_draft, kMaxSpecDraft);
+    for (uint32_t j = 1u; j < n; ++j) {
+        if (mtp_margin_milli(margins[j]) < kTruncMilli[j]) {
+            return j;
+        }
+    }
+    return k_draft;
+}
 
 uint32_t mtp_margin_milli(float margin) noexcept {
     // `!(margin > 0)` also catches NaN. The cap comparison precedes the multiply, so +inf / huge values never reach
@@ -172,53 +187,67 @@ void AdaptiveConfKTracker::observe(uint32_t accepted_drafts, uint32_t drafted, u
     // gates out of the one-step monotonicity argument (fewer accepted drafts never yields a larger K).
     n_ = (n_ == 0xFFFFFFFFu) ? n_ : n_ + 1u;
 
+    const bool     ev_v21 = mtp_ev_depth_v21_enabled();
     // m: integer EWMA over valid steps (both operands in [0, kMarginCapMilli] => no overflow, stays in range).
+    // Under v0.21 EV depth, initialize m_ directly from the first valid margin so 1/4 EWMA does not lag near 0.
     const uint32_t mm = std::min(margin_milli, kMarginCapMilli);
     if (margin_valid) {
-        const int32_t cur = static_cast<int32_t>(m_);
-        m_                = static_cast<uint32_t>(cur + (static_cast<int32_t>(mm) - cur) / (int32_t{1} << kMarginShift));
-        m_obs_            = (m_obs_ == 0xFFFFFFFFu) ? m_obs_ : m_obs_ + 1u;
+        if (ev_v21 && m_obs_ == 0u) {
+            m_ = mm;
+        } else {
+            const int32_t cur = static_cast<int32_t>(m_);
+            m_ = static_cast<uint32_t>(cur + (static_cast<int32_t>(mm) - cur) / (int32_t{1} << kMarginShift));
+        }
+        m_obs_ = (m_obs_ == 0xFFFFFFFFu) ? m_obs_ : m_obs_ + 1u;
     }
     // streak: consecutive valid, fully accepted, strongly confident steps at the current depth.
     const bool strong_full = margin_valid && acc == drafted && drafted == k_ && mm >= kStrongMilli;
     streak_                = strong_full ? (streak_ == 0xFFFFFFFFu ? streak_ : streak_ + 1u) : 0u;
-    // v0.20 deep streak: the same steps, with the much stronger kDeepMilli margin (only gates K = 5 -> 6 -> 7).
-    const bool deep_full = strong_full && mm >= kDeepMilli;
-    deep_                = deep_full ? (deep_ == 0xFFFFFFFFu ? deep_ : deep_ + 1u) : 0u;
+    const uint32_t deep_milli  = ev_v21 ? kEvDeepMilli : kDeepMilli;
+    const bool     deep_full   = strong_full && mm >= deep_milli;
+    deep_                      = deep_full ? (deep_ == 0xFFFFFFFFu ? deep_ : deep_ + 1u) : 0u;
     if (hold_ > 0u) {
         --hold_;
     }
 
+    const int32_t* prom_q16   = ev_v21 ? kEvPromoteQ16 : kPromoteQ16;
+    const int32_t* dem_q16    = ev_v21 ? kEvDemoteQ16 : kDemoteQ16;
+    const int32_t  low_dem    = ev_v21 ? kEvLowDemoteQ16 : kLowDemoteQ16;
+    const int32_t  low_prom   = ev_v21 ? kEvLowPromoteQ16 : kLowPromoteQ16;
+    const uint32_t deep_weak  = ev_v21 ? kEvDeepWeakMilli : kDeepWeakMilli;
+    const uint32_t deep_req   = ev_v21 ? kEvDeepPromoteStreak : kDeepPromoteStreak;
+
     uint32_t nk = k_;
     // ---- demotions (one level) ----
     if (k_ >= kDeepMinK &&
-        (acc < drafted || !margin_valid || mm < kDeepWeakMilli || p_ <= kDemoteQ16[k_])) {
-        // v0.20 K = 6, 7: leave at once on any rejection or missing / low confidence (deep verify rows are costly).
+        (acc < drafted || !margin_valid || mm < deep_weak || p_ <= dem_q16[k_])) {
+        // K = 6, 7: leave at once on any rejection or missing / low confidence (deep verify rows are costly).
         nk = k_ - 1u;
-    } else if (k_ >= 4u && (p_ <= kDemoteQ16[k_] || acc + 2u <= drafted || (m_obs_ > 0u && m_ < kWeakMilli))) {
+    } else if (k_ >= 4u && (p_ <= dem_q16[k_] || acc + 2u <= drafted || (m_obs_ > 0u && m_ < kWeakMilli))) {
         nk = k_ - 1u;
-    } else if (k_ == 3u && p_ <= kDemoteQ16[3]) {
+    } else if (k_ == 3u && p_ <= dem_q16[3]) {
         nk = 2u;
-    } else if (k_ == 2u && n_ >= kMinObs && p_ <= kLowDemoteQ16) {
+    } else if (k_ == 2u && n_ >= kMinObs && p_ <= low_dem) {
         nk = 1u;
     // ---- promotions (one level, never above the ceiling) ----
-    } else if (k_ == 1u && ceiling_ >= 2u && p_ >= kLowPromoteQ16) {
+    } else if (k_ == 1u && ceiling_ >= 2u && p_ >= low_prom) {
         nk = 2u;
-    } else if (k_ == 2u && ceiling_ >= 3u && hold_ == 0u && p_ >= kPromoteQ16[2] &&
-               (n_ >= kMinObs || streak_ >= kPromoteStreak)) {
+    } else if (k_ == 2u && ceiling_ >= 3u && hold_ == 0u && p_ >= prom_q16[2] &&
+               (ev_v21 ? (acc == drafted && (n_ >= 2u || streak_ >= 1u)) : (n_ >= kMinObs || streak_ >= kPromoteStreak))) {
         nk = 3u;
-    } else if (k_ >= 3u && k_ < kMaxAdaptiveK && k_ < ceiling_ && hold_ == 0u && streak_ >= kPromoteStreak &&
-               p_ >= kPromoteQ16[k_] && m_ >= kStrongMilli) {
-        // v0.19 3 -> 4 -> 5 (k_ < kMaxAdaptiveK == v0.19's k_ < ceiling_ whenever the ceiling is <= 5).
+    } else if (k_ >= 3u && k_ < kMaxAdaptiveK && k_ < ceiling_ && hold_ == 0u &&
+               streak_ >= ((ev_v21 && k_ == 3u) ? 1u : kPromoteStreak) && p_ >= prom_q16[k_] && m_ >= kStrongMilli) {
+        // 3 -> 4 -> 5 (k_ < kMaxAdaptiveK == v0.19's k_ < ceiling_ whenever the ceiling is <= 5).
         nk = k_ + 1u;
-    } else if (k_ >= kMaxAdaptiveK && k_ < ceiling_ && hold_ == 0u && deep_ >= kDeepPromoteStreak &&
-               p_ >= kPromoteQ16[k_] && m_ >= kDeepMilli) {
-        // v0.20 5 -> 6 -> 7: sustained, very confident full accepts only (ceiling > 5 => STATOR_NO_V20_MTP_K7 unset).
+    } else if (k_ >= kMaxAdaptiveK && k_ < ceiling_ && hold_ == 0u &&
+               (deep_ >= deep_req || (ev_v21 && deep_full && mm >= kEvDeepSuperMilli)) &&
+               p_ >= prom_q16[k_] && m_ >= deep_milli) {
+        // 5 -> 6 -> 7: sustained, very confident full accepts only (ceiling > 5 => STATOR_NO_V20_MTP_K7 unset).
         nk = k_ + 1u;
     }
     if (nk != k_) {
         if (nk < k_) {
-            hold_ = kHoldSteps;
+            hold_ = ev_v21 ? kEvHoldSteps : kHoldSteps;
         }
         k_      = nk;
         streak_ = 0;
