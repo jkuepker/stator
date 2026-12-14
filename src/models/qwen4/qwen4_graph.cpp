@@ -1023,6 +1023,8 @@ struct Qwen4Engine::Impl {
         Q4_TRY(k.gdn_conv(*stream, ca));
         Q4_TRY(k.gdn_gates(*stream, gg));
         const BufferView S = st.gdn_state[st.gdn_cur].slice(L.sub * ss, ss);
+        bool gdn_norm_done = false;
+        bool g_prequant_x  = false;
         if (p.mode == Mode::Prompt) {
             for (uint32_t o = 0; o < rows; o += kGdnChunkCallTokens) {
                 const uint32_t n = std::min(kGdnChunkCallTokens, rows - o);
@@ -1036,32 +1038,70 @@ struct Qwen4Engine::Impl {
                     Q4_TRY(k.gdn_chunk(*stream, ch));
                 }
             }
-        } else {
-            GdnRecurrentArgs ra{};
-            ra.qkv = sc.conv_out.view(); ra.beta = sc.beta.view(); ra.g = sc.g.view(); ra.state_in = S;
-            // Verify never overwrites the committed half: the working state lands in the spare half (flip-or-replay).
-            ra.state_out = verify ? st.gdn_state[st.gdn_cur ^ 1u].slice(L.sub * ss, ss) : S;
-            ra.out = sc.gout.view(); ra.rows = rows; ra.hv = Hv; ra.hk = Hk; ra.write_out = true;
-            if (verify && rows > 1) {
-                ra.write_tape = true; ra.tape = tape; ra.tape_row_bytes = trb;
+            const uint32_t gk = Hv * 128u;
+            const bool g_tc_ready =
+                rows >= nvfp4::kDenseW4A8MinRows && fp8row::tc_fp8_enabled() &&
+                (G.out.is_fp8_row() ||
+                 (G.out.is_nvfp4() && nvfp4::dense_w4a8_enabled() &&
+                  (G.out.fp8_w.valid() || (sc.m_nvfp4_wfp8.valid() && sc.m_nvfp4_wrs.valid()))));
+            if (g_tc_ready && sc.m_fp8_x.valid() && sc.m_fp8_xs.valid() && sc.m_fp8_raw.valid() &&
+                sc.m_fp8_x.size >= uint64_t(rows) * gk && sc.m_fp8_xs.size >= uint64_t(rows) * 4u) {
+                fp8row::GdnNormQuantArgs nq{};
+                nq.x = sc.gout.view(); nq.z = sc.z.view(); nq.w = G.norm; nq.y = sc.gnorm.view();
+                nq.x_fp8 = sc.m_fp8_x.view(); nq.x_scale = sc.m_fp8_xs.view();
+                nq.rows = rows; nq.heads = Hv; nq.dim = 128u; nq.eps = GatedNormArgs{}.eps;
+                nq.y_discard = true;
+                Status nqe;
+                if (fp8row::gdn_rmsnorm_gated_fp8_v21(*stream, nq, &nqe)) {
+                    gdn_norm_done = true;
+                    g_prequant_x  = true;
+                } else if (!nqe.ok()) {
+                    return nqe;
+                }
             }
-            Q4_TRY(k.gdn_recurrent(*stream, ra));
+        } else {
+            fp8row::GdnRecurrentNormArgs rn{};
+            rn.qkv = sc.conv_out.view(); rn.beta = sc.beta.view(); rn.g = sc.g.view(); rn.state_in = S;
+            rn.state_out = verify ? st.gdn_state[st.gdn_cur ^ 1u].slice(L.sub * ss, ss) : S;
+            rn.z = sc.z.view(); rn.norm_w = G.norm; rn.norm_out = sc.gnorm.view();
+            rn.rows = rows; rn.hv = Hv; rn.hk = Hk; rn.norm_eps = GatedNormArgs{}.eps;
+            rn.write_raw_out = false;
+            if (verify && rows > 1u) {
+                rn.write_tape = true; rn.tape = tape; rn.tape_row_bytes = trb;
+            }
+            Status rne;
+            if (fp8row::gdn_recurrent_norm_v21(*stream, rn, &rne)) {
+                gdn_norm_done = true;
+            } else {
+                if (!rne.ok()) return rne;
+                GdnRecurrentArgs ra{};
+                ra.qkv = sc.conv_out.view(); ra.beta = sc.beta.view(); ra.g = sc.g.view(); ra.state_in = S;
+                // Verify never overwrites the committed half: the working state lands in the spare half (flip-or-replay).
+                ra.state_out = verify ? st.gdn_state[st.gdn_cur ^ 1u].slice(L.sub * ss, ss) : S;
+                ra.out = sc.gout.view(); ra.rows = rows; ra.hv = Hv; ra.hk = Hk; ra.write_out = true;
+                if (verify && rows > 1u) {
+                    ra.write_tape = true; ra.tape = tape; ra.tape_row_bytes = trb;
+                }
+                Q4_TRY(k.gdn_recurrent(*stream, ra));
+            }
         }
-        GatedNormArgs gn{};
-        gn.x = sc.gout.view(); gn.z = sc.z.view(); gn.w = G.norm; gn.y = sc.gnorm.view(); gn.rows = rows;
-        gn.heads = Hv; gn.dim = 128;
-        bool norm_done = false;
-        if (tc && rows >= 16u) {
-            Status pe;
-            norm_done = prefill::prefill_rmsnorm_gated(*stream, gn, &pe);
-            if (!norm_done && !pe.ok()) return pe;
-        }
-        if (!norm_done) {
-            Q4_TRY(k.rmsnorm_gated(*stream, gn));
+        if (!gdn_norm_done) {
+            GatedNormArgs gn{};
+            gn.x = sc.gout.view(); gn.z = sc.z.view(); gn.w = G.norm; gn.y = sc.gnorm.view(); gn.rows = rows;
+            gn.heads = Hv; gn.dim = 128;
+            bool norm_done = false;
+            if (tc && rows >= 16u) {
+                Status pe;
+                norm_done = prefill::prefill_rmsnorm_gated(*stream, gn, &pe);
+                if (!norm_done && !pe.ok()) return pe;
+            }
+            if (!norm_done) {
+                Q4_TRY(k.rmsnorm_gated(*stream, gn));
+            }
         }
         // sc.y is never read after this HcWrite projection: Prompt (tc) lets the FP8 epilogue drop its store (v0.20).
         return gemv(sc.gnorm.view(), G.out, sc.y.view(), rows, D, Hv * 128u, /*hc_fuse=*/true, false, tc,
-                    /*prequantized_x=*/false, /*y_discard=*/tc);
+                    /*prequantized_x=*/g_prequant_x, /*y_discard=*/tc);
     }
 
     Status encode_attn(const PassReq& p, const LayerWeights& L, const Qw4StepCtrl* d_ctrl = nullptr) {
@@ -1276,6 +1316,7 @@ struct Qwen4Engine::Impl {
                 a.out = sc.y.view(uint64_t(r0) * D * 2u); a.hc_x = sc.X.view(uint64_t(r0) * W * 2u);
                 a.hc_inj = sc.inj.view(uint64_t(r0) * HC * 2u); a.rows = n; a.top_k = mc.top_k;
                 a.hf_bitwise = false; a.hc_fuse = true; a.hc_count = HC;
+                a.y_discard = (p.mode == Mode::Prompt);
                 return a;
             };
             if ((p.mode == Mode::Prompt || p.mode == Mode::BatchDecode) && p.rows >= nvfp4::kMmaMinRows) {
