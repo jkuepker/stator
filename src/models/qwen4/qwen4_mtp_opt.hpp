@@ -273,18 +273,18 @@ public:
     static constexpr uint32_t kDeepPromoteStreak = 3u;
 
     // v0.21 MTP_EV_DEPTH (active unless STATOR_NO_V21_MTP_EV_DEPTH=1): faster, GB10-EV-calibrated depth adaptation
-    // for short/medium (gen=128) and mixed requests while preserving 1-step monotonicity and margin gating.
+    // for K = 2..5 on short/medium (gen=128) and mixed requests while preserving v0.20's strict K >= 6 deep gate
+    // (on GB10, K=5 beats K=6,7 even at ~98% accept unless margins are >= 8.0 logits sustained).
     static constexpr uint32_t kEvHoldSteps         = 3u;
-    static constexpr uint32_t kEvDeepMilli         = 5000u; // 5.0 logits (~148x odds)
-    static constexpr uint32_t kEvDeepSuperMilli    = 8000u; // 8.0 logits: 1-step deep promotion
-    static constexpr uint32_t kEvDeepWeakMilli     = 2500u; // 2.5 logits: below => leave K >= 6 at once
-    static constexpr uint32_t kEvDeepPromoteStreak = 2u;
+    static constexpr uint32_t kEvDeepMilli         = 8500u;              // 8.5 logits: conservative K >= 6 entry
+    static constexpr uint32_t kEvDeepWeakMilli     = 4500u;              // 4.5 logits: below => leave K >= 6 at once
+    static constexpr uint32_t kEvDeepPromoteStreak = kDeepPromoteStreak; // 3 consecutive deep full accepts
     static constexpr int32_t  kEvLowPromoteQ16     = 29492; // ceil(0.45 * 2^16): 1 -> 2
     static constexpr int32_t  kEvLowDemoteQ16      = 22937; // floor(0.35 * 2^16): 2 -> 1
     static constexpr int32_t  kEvPromoteQ16[kMaxAdaptiveKV20 + 1u] = {0,     0,     51119, 55706,
-                                                                     58983, 59638, 60949, 0}; // .78 .85 .90 .91 .93 (ceil)
+                                                                     58983, 60294, 61604, 0}; // .78 .85 .90 .92 .94 (ceil)
     static constexpr int32_t  kEvDemoteQ16[kMaxAdaptiveKV20 + 1u]  = {0,     0,     0,     42598,
-                                                                     51118, 55050, 57016, 58327}; // .65 .78 .84 .87 .89 (floor)
+                                                                     51118, 55050, 57671, 58982}; // .65 .78 .84 .88 .90 (floor)
 
     AdaptiveConfKTracker() noexcept { configure(0); }
     explicit AdaptiveConfKTracker(uint32_t ceiling) noexcept { configure(ceiling); }

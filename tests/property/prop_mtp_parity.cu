@@ -4008,7 +4008,7 @@ void prop_v21_mtp_opt() {
                 }
                 if (ka > kb && ka >= CT::kDeepMinK &&
                     !(valid && acc == ran && ran == kb && mm >= CT::kEvDeepMilli &&
-                      (pre.deep_streak() + 1u >= CT::kEvDeepPromoteStreak || mm >= CT::kEvDeepSuperMilli))) {
+                      pre.deep_streak() + 1u >= CT::kEvDeepPromoteStreak)) {
                     t.fail("trial %u: promoted %u->%u without EV deep criteria", trial, kb, ka);
                 }
                 if (kb >= CT::kDeepMinK && ka >= kb && (acc < ran || !valid || mm < CT::kEvDeepWeakMilli)) {
@@ -4038,14 +4038,17 @@ void prop_v21_mtp_opt() {
         chk(t.bad == 0, "400 random v0.21 EV trackers x 160 steps: bounds / 1-step moves / margin gate / hold / "
                         "monotonicity / determinism (%zu failures)", t.bad);
 
-        // Rapid convergence vs v0.20: 5.5-logit margins reach K=7 in <= 10 steps (v0.20 stopped at 5!),
-        // and 8.5-logit margins reach K=7 in <= 7 steps (v0.20 took 13 steps!).
+        // Rapid convergence vs v0.20: 5.5-logit margins climb 2 -> 5 in <= 5 steps (staying <= 5 without deep >= 8.5),
+        // and 9.0-logit margins reach K=7 in <= 11 steps (v0.20 took 13 steps).
         CT fast5(7u), fast8(7u);
         uint32_t s5 = 0, s8 = 0;
-        for (; s5 < 32u && fast5.current_k() < 7u; ++s5) fast5.observe(fast5.current_k(), fast5.current_k(), 5500u, true);
-        for (; s8 < 32u && fast8.current_k() < 7u; ++s8) fast8.observe(fast8.current_k(), fast8.current_k(), 8500u, true);
-        chk(fast5.current_k() == 7u && s5 <= 10u && fast8.current_k() == 7u && s8 <= 7u,
-            "v0.21 EV convergence: 5.5-logit -> K=7 in %u steps (<= 10); 8.5-logit -> K=7 in %u steps (<= 7)", s5, s8);
+        for (; s5 < 16u && fast5.current_k() < 5u; ++s5) fast5.observe(fast5.current_k(), fast5.current_k(), 5500u, true);
+        CT fast5_extra = fast5;
+        for (uint32_t i = 0; i < 16u; ++i) fast5_extra.observe(fast5_extra.current_k(), fast5_extra.current_k(), 5500u, true);
+        for (; s8 < 32u && fast8.current_k() < 7u; ++s8) fast8.observe(fast8.current_k(), fast8.current_k(), 9000u, true);
+        chk(fast5.current_k() == 5u && s5 <= 5u && fast5_extra.current_k() == 5u && fast8.current_k() == 7u && s8 <= 11u,
+            "v0.21 EV convergence: 5.5-logit -> K=5 in %u steps (<= 5, capped at %u); 9.0-logit -> K=7 in %u steps (<= 11)",
+            s5, fast5_extra.current_k(), s8);
 
         // Persistent truncation (accepted = K_verify < K_draft passed as drafted = K_draft):
         // - K = 2 truncated to 1 (1/2) must NEVER false-promote 2 -> 3.

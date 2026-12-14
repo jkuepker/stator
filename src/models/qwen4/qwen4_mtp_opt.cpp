@@ -272,8 +272,7 @@ void AdaptiveConfKTracker::observe(uint32_t accepted_drafts, uint32_t drafted, u
                streak_ >= ((ev_v21 && k_ == 3u) ? 1u : kPromoteStreak) && p_ >= prom_q16[k_] && m_ >= kStrongMilli) {
         // 3 -> 4 -> 5 (k_ < kMaxAdaptiveK == v0.19's k_ < ceiling_ whenever the ceiling is <= 5).
         nk = k_ + 1u;
-    } else if (k_ >= kMaxAdaptiveK && k_ < ceiling_ && hold_ == 0u &&
-               (deep_ >= deep_req || (ev_v21 && deep_full && mm >= kEvDeepSuperMilli)) &&
+    } else if (k_ >= kMaxAdaptiveK && k_ < ceiling_ && hold_ == 0u && deep_ >= deep_req &&
                p_ >= prom_q16[k_] && m_ >= deep_milli) {
         // 5 -> 6 -> 7: sustained, very confident full accepts only (ceiling > 5 => STATOR_NO_V20_MTP_K7 unset).
         nk = k_ + 1u;
