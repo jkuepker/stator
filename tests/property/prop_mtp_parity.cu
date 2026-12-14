@@ -5233,11 +5233,29 @@ void prop_v22_prompt_lookup_engine() {
         const int32_t  eos   = off->config().eos_id;
         prompts.push_back(v18_prompt(36u, vocab, eos, false));
         prompts.push_back(v18_prompt(75u, vocab, eos, true));
-        // Build a copy/edit prompt ending with a repeated 5-gram span that appeared earlier in the prompt.
+        // Build a copy/edit prompt guaranteed to trigger PromptLookup at spec_step 0 and then fall back to MTP catch-up:
+        // copy_p ends with [A, B] == copy_p[0..1], and we iterate a tiny fixed point planting [A, B, tok_0, tok_1, 0]
+        // at copy_p[0..4] (different continuation after tok_1 triggers partial accept + flush_mtp_catchup on step 1).
         std::vector<int32_t> copy_p = v18_prompt(64u, vocab, eos, false);
-        for (uint32_t i = 0; i < 5u; ++i) {
-            copy_p.push_back(copy_p[12u + i]);
+        const int32_t        A = copy_p[0], B = copy_p[1];
+        copy_p.push_back(A);
+        copy_p.push_back(B);
+        bool planted = false;
+        for (uint32_t iter = 0; iter < 16u; ++iter) {
+            const std::vector<int32_t> w = run_wave(*off, {copy_p}, {4u}, false).toks[0];
+            if (w.size() >= 2u && copy_p[2] == w[0]) {
+                planted = true;
+                break;
+            }
+            if (w.size() >= 2u) {
+                copy_p[2] = w[0];
+                copy_p[3] = w[1];
+                copy_p[4] = (w.size() >= 3u ? w[2] : w[0]);
+                // Force a mismatch on draft slot 3 so lookup transitions back to GPU MTP + catchup.
+                copy_p[5] = (copy_p[5] == eos || copy_p[5] + 1 >= static_cast<int32_t>(vocab)) ? 1 : copy_p[5] + 1;
+            }
         }
+        chk(planted, "planted 3-gram fixed point in copy_p");
         prompts.push_back(std::move(copy_p));
         for (const auto& p : prompts) ref_off.push_back(run_wave(*off, {p}, {kToks}, false).toks[0]);
         off->stop();
