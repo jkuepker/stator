@@ -241,10 +241,11 @@ __global__ void qw4_gdn_rmsnorm_gated_v20(const uint16_t* x, const uint16_t* z, 
 // ---------------------------------------------------------------------------------------------------------------
 // v0.21 qw4_gdn_rmsnorm_gated_fp8_v21 (rollback STATOR_NO_V21_GDN_NORM_QUANT=1; IEEE-strict).
 // Single 256-thread (8-warp) CTA per row: each warp processes heads h = warp + 8 * iter (iter < kMaxIter),
-// computing the EXACT qw4_gdn_rmsnorm_gated_v20 output (0-bit identical), optionally writing `y` (elided when
+// computing the EXACT qw4_gdn_rmsnorm_gated_v20 output (0-bit identical `y`), optionally writing `y` (elided when
 // kYDiscard == true), caching 4 contiguous BF16 outputs per lane in registers (`uint2 y_reg[kMaxIter]`), reducing
 // the full-row absmax across all 8 warps in SMEM (only 2 __syncthreads() per CTA), and emitting coalesced E4M3
-// `x_fp8` + `x_scale[r] = max(bmax / 448.0f, 1e-30f)`. Static SMEM = 4,384 B; LOCAL: 0; REG <= 128.
+// `x_fp8` + IEEE-strict `x_scale[r] = max(div.rn(bmax, 448.0f), 1e-30f)` (within <= 2 FP32 ULP on scale and
+// <= 1 E4M3 code on boundary ties vs fast-math qw4_bf16_to_fp8_row). Static SMEM = 4,384 B; LOCAL: 0; REG <= 128.
 // ---------------------------------------------------------------------------------------------------------------
 __device__ __forceinline__ uint32_t qw4_gdn_quant4_e4m3(const float* v, float inv) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
@@ -1762,10 +1763,12 @@ bool gdn_recurrent_norm_v21(CudaStream& s, const GdnRecurrentNormArgs& a, Status
         return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: z/norm_w/norm_out invalid"));
     }
     if (v21_overlaps(a.norm_out, a.qkv) || v21_overlaps(a.norm_out, a.z) || v21_overlaps(a.norm_out, a.norm_w) ||
-        v21_overlaps(a.norm_out, a.state_in) || v21_overlaps(a.norm_out, a.state_out)) {
+        v21_overlaps(a.norm_out, a.beta) || v21_overlaps(a.norm_out, a.g) || v21_overlaps(a.norm_out, a.state_in) ||
+        v21_overlaps(a.norm_out, a.state_out)) {
         return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: norm_out aliases input/state"));
     }
-    if (v21_overlaps(a.state_out, a.qkv) || v21_overlaps(a.state_out, a.z) || v21_overlaps(a.state_out, a.norm_w)) {
+    if (v21_overlaps(a.state_out, a.qkv) || v21_overlaps(a.state_out, a.z) || v21_overlaps(a.state_out, a.norm_w) ||
+        v21_overlaps(a.state_out, a.beta) || v21_overlaps(a.state_out, a.g)) {
         return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: state_out aliases input"));
     }
     if (a.write_raw_out) {
@@ -1773,6 +1776,7 @@ bool gdn_recurrent_norm_v21(CudaStream& s, const GdnRecurrentNormArgs& a, Status
             return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: raw_out view invalid"));
         }
         if (v21_overlaps(a.raw_out, a.norm_out) || v21_overlaps(a.raw_out, a.qkv) || v21_overlaps(a.raw_out, a.z) ||
+            v21_overlaps(a.raw_out, a.norm_w) || v21_overlaps(a.raw_out, a.beta) || v21_overlaps(a.raw_out, a.g) ||
             v21_overlaps(a.raw_out, a.state_in) || v21_overlaps(a.raw_out, a.state_out)) {
             return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: raw_out aliases buffer"));
         }
@@ -1789,9 +1793,10 @@ bool gdn_recurrent_norm_v21(CudaStream& s, const GdnRecurrentNormArgs& a, Status
             return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: tape view too small"));
         }
         if (tape_on && (v21_overlaps(a.tape, a.norm_out) || v21_overlaps(a.tape, a.state_in) ||
-                        v21_overlaps(a.tape, a.state_out) ||
-                        (a.write_raw_out && v21_overlaps(a.tape, a.raw_out)))) {
-            return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: tape aliases output/state"));
+                        v21_overlaps(a.tape, a.state_out) || v21_overlaps(a.tape, a.qkv) ||
+                        v21_overlaps(a.tape, a.z) || v21_overlaps(a.tape, a.norm_w) || v21_overlaps(a.tape, a.beta) ||
+                        v21_overlaps(a.tape, a.g) || (a.write_raw_out && v21_overlaps(a.tape, a.raw_out)))) {
+            return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_recurrent_norm_v21: tape aliases buffer"));
         }
     }
     const q4d::Qw4GdnRecNormV21Params p{a.rows, a.hv, a.hk, qs, zs, ys, tape_on ? 1u : 0u, trb, a.norm_eps, 0u};
@@ -1821,10 +1826,13 @@ bool gdn_recurrent_norm_v21(CudaStream& s, const GdnRecurrentNormArgs& a, Status
 
 bool gdn_rmsnorm_gated_fp8_v21(CudaStream& s, const GdnNormQuantArgs& a, Status* err) {
     v21_reset(err);
+    if (!gdn_norm_quant_v21_enabled()) {
+        return false;
+    }
     if (a.rows == 0u || a.heads == 0u || a.dim == 0u) {
         return v21_fail(err, Status::Err(ErrorCode::InvalidArgument, "gdn_rmsnorm_gated_fp8_v21: empty shape"));
     }
-    if (!gdn_norm_quant_v21_enabled() || a.rows < kMmaMinRows || a.dim != QW4_GDN_DV || a.heads > 64u) {
+    if (a.rows < kMmaMinRows || a.dim != QW4_GDN_DV || a.heads > 64u) {
         return false;
     }
     const uint32_t width = a.heads * a.dim;

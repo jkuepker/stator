@@ -4828,16 +4828,18 @@ void p21_hc_up_mix() {
         uint32_t d_off, a_off, n_off, o_off;
     };
     static constexpr Case kCases[] = {
-        {2048u, 4u, 256u, true,  true,  true,  0u, 0u, 0u, 0u}, // Qwen4 prod
-        {2048u, 4u, 256u, true,  false, false, 0u, 0u, 0u, 0u}, // Qwen4 prod no-mirror scalar scale
-        {2048u, 4u, 64u,  true,  true,  true,  0u, 0u, 0u, 0u},
-        {2048u, 4u, 128u, false, true,  true,  0u, 0u, 0u, 0u}, // has_inj=false
-        {2048u, 4u, 512u, true,  true,  true,  0u, 0u, 0u, 0u},
-        {1u,    4u, 256u, true,  true,  true,  0u, 0u, 0u, 0u}, // D=1 tail
-        {13u,   3u, 128u, true,  true,  false, 0u, 0u, 0u, 0u}, // non-pow2 hc=3, non-mult D=13
-        {37u,   5u, 64u,  true,  true,  true,  0u, 0u, 0u, 0u}, // non-pow2 hc=5, non-mult D=37
-        {200u,  8u, 512u, false, false, false, 0u, 0u, 0u, 0u}, // hc=8, rank=512 (cpb=4 < 8)
-        {1032u, 4u, 256u, true,  true,  true,  2u, 2u, 2u, 2u}, // misaligned d / a_out / nrm / x_in (+2B)
+        {2048u, 4u, 256u, true,  true,  true,  0u, 0u, 0u,  0u}, // Qwen4 prod
+        {2048u, 4u, 256u, true,  false, false, 0u, 0u, 16u, 0u}, // Qwen4 prod + non-zero 16B-aligned n_off (uint4 nrm)
+        {2048u, 4u, 64u,  true,  true,  true,  0u, 0u, 0u,  0u},
+        {2048u, 4u, 128u, false, true,  true,  0u, 0u, 0u,  0u}, // has_inj=false
+        {2048u, 4u, 512u, true,  true,  true,  0u, 0u, 0u,  0u},
+        {32u,   1u, 64u,  true,  true,  true,  0u, 0u, 16u, 0u}, // pow2 hc=1 + non-zero 16B n_off
+        {64u,   2u, 128u, true,  true,  false, 0u, 0u, 16u, 0u}, // pow2 hc=2 + non-zero 16B n_off
+        {1u,    4u, 256u, true,  true,  true,  0u, 0u, 0u,  0u}, // D=1 tail
+        {13u,   3u, 128u, true,  true,  false, 0u, 0u, 0u,  0u}, // non-pow2 hc=3, non-mult D=13
+        {37u,   5u, 64u,  true,  true,  true,  0u, 0u, 0u,  0u}, // non-pow2 hc=5, non-mult D=37
+        {200u,  8u, 512u, false, false, false, 0u, 0u, 0u,  0u}, // hc=8, rank=512 (cpb=4 < 8)
+        {1032u, 4u, 256u, true,  true,  true,  2u, 2u, 2u,  2u}, // misaligned d / a_out / nrm / x_in (+2B)
     };
     static constexpr uint32_t kRows[] = {1u, 2u, 3u, 4u, 5u, 8u, 11u};
     size_t                    cases = 0u, bad_bits = 0u, bad_path = 0u, bad_guard = 0u;
@@ -5294,6 +5296,7 @@ void p21_gdn_norm_quant() {
     static constexpr uint32_t kRows[]  = {16u, 17u, 31u, 32u, 64u, 129u};
     static constexpr uint32_t kQOffs[] = {0u, 1u, 2u, 4u, 8u};
     size_t                    cases = 0u, bad_bits = 0u, bad_discard = 0u, bad_path = 0u, bad_guard = 0u, bad_f8 = 0u;
+    size_t                    bad_f8_q = 0u, total_q_elems = 0u, f8_q_ties = 0u;
     std::string               first_bad;
 
     auto      wh = rbf16(QW4_GDN_DV, -1.5f, 1.5f);
@@ -5436,9 +5439,13 @@ void p21_gdn_norm_quant() {
             if (qf_img != qd_img || sf_img != sd_img || image(by_poi) != poi_before) {
                 ++bad_discard;
             }
-            // Cross-check x_scale against fast-math fp8row::quantize_bf16_to_fp8_row (<= 2 ULP for div.approx vs IEEE).
-            const float* sc_v21 = bs_f.as<float>();
-            const float* sc_f8  = bs_f8.as<float>();
+            // Cross-check x_scale AND every x_fp8 element against fast-math fp8row::quantize_bf16_to_fp8_row:
+            // IEEE div.rn vs --use_fast_math div.approx agrees within <= 2 FP32 ULP on x_scale and <= 1 E4M3 code
+            // step on every finite element (exact NaN parity, exact sign/zero parity).
+            const float*   sc_v21 = bs_f.as<float>();
+            const float*   sc_f8  = bs_f8.as<float>();
+            const uint8_t* q_v21  = bq_f.h() + qoff;
+            const uint8_t* q_f8   = bq_f8.h();
             for (uint32_t r = 0u; r < R; ++r) {
                 uint32_t u0, u1;
                 std::memcpy(&u0, &sc_v21[r], 4u);
@@ -5446,6 +5453,30 @@ void p21_gdn_norm_quant() {
                 const uint32_t diff = u0 > u1 ? (u0 - u1) : (u1 - u0);
                 if (std::isnan(sc_v21[r]) != std::isnan(sc_f8[r]) || diff > 2u) {
                     ++bad_f8;
+                }
+            }
+            const size_t nq = size_t(R) * W;
+            total_q_elems += nq;
+            for (size_t idx = 0u; idx < nq; ++idx) {
+                const uint8_t b0 = q_v21[idx];
+                const uint8_t b1 = q_f8[idx];
+                if (b0 == b1) {
+                    continue;
+                }
+                ++f8_q_ties;
+                const uint8_t m0   = b0 & 0x7Fu;
+                const uint8_t m1   = b1 & 0x7Fu;
+                const bool    nan0 = (m0 == 0x7Fu);
+                const bool    nan1 = (m1 == 0x7Fu);
+                if (nan0 != nan1) {
+                    ++bad_f8_q;
+                } else if (!nan0) {
+                    const bool    same_sign = ((b0 ^ b1) & 0x80u) == 0u;
+                    const bool    both_zero = (m0 == 0u && m1 == 0u);
+                    const uint8_t mdiff     = m0 > m1 ? uint8_t(m0 - m1) : uint8_t(m1 - m0);
+                    if ((!same_sign && !both_zero) || mdiff > 1u) {
+                        ++bad_f8_q;
+                    }
                 }
             }
         }
@@ -5469,12 +5500,14 @@ void p21_gdn_norm_quant() {
             bool handled = true;
             if (!run_ok("prop_p21_nq_inelig", [&](CudaStream& cs) {
                     f8r::GdnNormQuantArgs a{};
-                    a.x       = bx.at(xoff, uint64_t(rows) * W * 2u);
-                    a.z       = bz.at(0u, uint64_t(rows) * W * 2u);
-                    a.w       = bw.view();
-                    a.y       = by.at(0u, uint64_t(rows) * W * 2u);
-                    a.x_fp8   = bq.at(0u, uint64_t(rows) * W);
-                    a.x_scale = bs.at(0u, uint64_t(rows) * 4u);
+                    if (rows > 0u) {
+                        a.x       = bx.at(xoff, uint64_t(rows) * W * 2u);
+                        a.z       = bz.at(0u, uint64_t(rows) * W * 2u);
+                        a.w       = bw.view();
+                        a.y       = by.at(0u, uint64_t(rows) * W * 2u);
+                        a.x_fp8   = bq.at(0u, uint64_t(rows) * W);
+                        a.x_scale = bs.at(0u, uint64_t(rows) * 4u);
+                    }
                     a.rows    = rows;
                     a.heads   = heads;
                     a.dim     = dim;
@@ -5496,14 +5529,17 @@ void p21_gdn_norm_quant() {
         try_inelig(16u, 65u, 128u, 0u, false); // heads > 64
         try_inelig(16u, 32u, 128u, 2u, false); // misaligned x (+2B)
         try_inelig(16u, 32u, 128u, 0u, true);  // STATOR_NO_V21_GDN_NORM_QUANT=1
+        try_inelig(0u, 0u, 0u, 0u, true);      // STATOR_NO_V21_GDN_NORM_QUANT=1 pure no-op even on empty args
         p17_set_flag(f8r::kGdnNormQuantDisableEnv, false);
     }
 
-    check(bad_bits == 0u && bad_discard == 0u && bad_guard == 0u && bad_f8 == 0u,
+    check(bad_bits == 0u && bad_discard == 0u && bad_guard == 0u && bad_f8 == 0u && bad_f8_q == 0u &&
+              f8_q_ties * 1000u <= total_q_elems,
           "qw4_gdn_rmsnorm_gated_fp8_v21 == rmsnorm_gated + IEEE FP8 quant bitwise (y, x_fp8, x_scale, y_discard "
-          "independence + poisoned y untouched + guards, <=2 ULP vs fast-math quantize) over %zu cases (H 1..64, "
-          "R 16..129, qoff 0..8, padded strides, edges): diffs=%zu discard_bad=%zu guard_bad=%zu f8_bad=%zu%s",
-          cases, bad_bits, bad_discard, bad_guard, bad_f8, first_bad.c_str());
+          "independence + poisoned y untouched + guards; vs fast-math quantize: <=2 FP32 ULP scale, <=1 E4M3 ULP "
+          "every elem) over %zu cases (H 1..64, R 16..129, qoff 0..8, padded strides, edges): diffs=%zu "
+          "discard_bad=%zu guard_bad=%zu f8_sc_bad=%zu f8_q_bad=%zu ties=%zu/%zu%s",
+          cases, bad_bits, bad_discard, bad_guard, bad_f8, bad_f8_q, f8_q_ties, total_q_elems, first_bad.c_str());
     check(bad_path == 0u && cases > 0u,
           "qw4_gdn_rmsnorm_gated_fp8_v21 path selection & fallback (rows<16, dim!=128, heads>64, misaligned, "
           "STATOR_NO_V21_GDN_NORM_QUANT=1 return false & touch nothing): mismatches=%zu",

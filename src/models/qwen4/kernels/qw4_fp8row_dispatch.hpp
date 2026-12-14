@@ -284,11 +284,13 @@ struct GdnRecurrentNormArgs {
 bool gdn_recurrent_norm_v21(CudaStream& s, const GdnRecurrentNormArgs& a, Status* err = nullptr);
 
 // v0.21 fused prefill (rows >= 16) GDN RMSNormGated (dim == 128) + per-row FP8 E4M3 activation quantizer:
-// computes 0-bit exact qw4_gdn_rmsnorm_gated_v20 and immediately emits dense x_fp8 [rows, heads * 128] +
-// x_scale [rows] = max(amax / 448.0f, 1e-30f) (IEEE-strict) so G.out can pass prequantized_x = true.
+// computes 0-bit exact qw4_gdn_rmsnorm_gated_v20 (`y`, when !y_discard, is 0-bit identical to Qwen4Kernels::rmsnorm_gated)
+// and immediately emits dense x_fp8 [rows, heads * 128] + x_scale [rows] = max(div.rn(amax, 448.0f), 1e-30f) using
+// IEEE-strict division (strictly more accurate than --use_fast_math qw4_bf16_to_fp8_row, within <= 2 FP32 ULP on
+// x_scale and <= 1 E4M3 code on boundary ties) so G.out can pass prequantized_x = true.
 // When y_discard == true, `y` is neither required nor written (saves ~15.4 GiB DRAM across 30 layers at 32K).
-// Returns false with err OK (nothing written) when disabled by STATOR_NO_V21_GDN_NORM_QUANT, rows < kMmaMinRows,
-// dim != 128, heads > 64, or unaligned x / z / w / y (when !y_discard). CUDA-Graph capturable.
+// Returns false with err OK (nothing written) when disabled by STATOR_NO_V21_GDN_NORM_QUANT (checked first),
+// rows < kMmaMinRows, dim != 128, heads > 64, or unaligned x / z / w / y (when !y_discard). CUDA-Graph capturable.
 struct GdnNormQuantArgs {
     BufferView x;             // BF16 [rows, x_row_stride] (16B aligned, x_row_stride % 8 == 0)
     BufferView z;             // BF16 [rows, z_row_stride] (16B aligned, z_row_stride % 8 == 0)
