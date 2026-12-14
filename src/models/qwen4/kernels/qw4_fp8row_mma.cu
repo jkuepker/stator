@@ -3710,7 +3710,7 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
         V22Plan    pl;
         if (lt_handles && v22_plan(a, y_discard, &pl) && v22_device_ok()) {
             bool use_v22 = v22_force_enabled();
-            if (!use_v22 && autotune && a.rows >= kFp8FusedMmaV22AutoMinRows) {
+            if (!use_v22 && autotune && a.rows >= kFp8FusedMmaV22AutoMinRows && a.n >= 256u && a.k >= 256u) {
                 int dev = 0;
                 if (cudaGetDevice(&dev) != cudaSuccess) {
                     (void)cudaGetLastError();

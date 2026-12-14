@@ -6187,13 +6187,17 @@ void p22_autotune_and_live_toggle() {
           u_toggle.max, bad_toggle, first.c_str());
 
     // (3) Production autotuning (FORCE unset, STATOR_NO_V11_FP8_AUTOTUNE unset).
-    // (3a) rows < kFp8FusedMmaV22AutoMinRows (512) never consider v22: cuBLASLt on both calls (0 v22 launches), which
-    // keeps legacy 0-bit contracts such as prop_qwen4_prefill P16b (fused vs unfused hc_mix at rows <= 256) intact.
+    // (3a) rows < kFp8FusedMmaV22AutoMinRows (512) OR min(n, k) < 256 never consider v22 in autotune: cuBLASLt on
+    // both calls (0 v22 launches), which keeps legacy 0-bit contracts (prop_qwen4_prefill P16b at rows <= 256 and
+    // prop_batch_longctx small-dim h=128 chunk invariance across 256..8192) intact.
     unsetenv(f8r::kFp8AutotuneDisableEnv);
     size_t bad_small = 0u;
     for (const P22Case& c : {p22_plain(256u, 2048u, 2048u, 0u, true, true),
                              p22_hc(256u, 2048u, 256u, 0u, 0u, true, true, true),
-                             p22_mix(256u, 2048u, 256u, true, true, true)}) {
+                             p22_mix(256u, 2048u, 256u, true, true, true),
+                             p22_plain(1024u, 128u, 128u, 0u, true, true),
+                             p22_hc(1024u, 256u, 128u, 0u, 0u, true, true, true),
+                             p22_mix(1024u, 128u, 256u, true, true, true)}) {
         P22Data d = p22_make(c);
         if (!prep(d)) {
             ++bad_small;
@@ -6204,13 +6208,13 @@ void p22_autotune_and_live_toggle() {
             uint64_t dv = 0u;
             if (!p22_mma_call(d, &h, &dv) || !h || dv != 0u || !p22_mma_matches(d, false, &u_tune)) {
                 ++bad_small;
-                note(c, call == 0 ? "rows < 512 call 1" : "rows < 512 call 2");
+                note(c, call == 0 ? "below auto threshold call 1" : "below auto threshold call 2");
             }
         }
     }
     check(bad_small == 0u,
-          "fp8row_gemm_mma autotune at M=256 < kFp8FusedMmaV22AutoMinRows (%u; plain, HcWrite + y_discard, hc_mix): "
-          "stays on cuBLASLt (0 v22 launches) on every call; bad=%zu%s",
+          "fp8row_gemm_mma autotune below thresholds (M=256 < %u or min(N,K) < 256; plain, HcWrite + y_discard, "
+          "hc_mix): stays on cuBLASLt (0 v22 launches) on every call; bad=%zu%s",
           f8r::kFp8FusedMmaV22AutoMinRows, bad_small, first.c_str());
 
     // (3b) rows >= kFp8FusedMmaV22AutoMinRows: the first call runs the per-(rows, n, k, mode) head-to-head (HcWrite on
