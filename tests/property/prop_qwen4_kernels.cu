@@ -5353,6 +5353,947 @@ void prop_p21_gdn_fuse() {
     p21_gdn_norm_quant();
 }
 
+// =================================================================================================================
+// P22_fp8_fused_mma: v0.22 qw4_fp8row_mma_fused_v22 (FP8 mma.sync GEMM + plain / HcWrite / hc_mix epilogue)
+// =================================================================================================================
+// Numerics: v22 accumulates in FP32 in a different K order than cuBLASLt and the reference below. To make a strict
+// <= 2 BF16 ULP bound hold on EVERY element (no absolute-tolerance escape hatch) the inputs are sign-structured:
+// every x row r has one sign sx[r] and every W row c one sign sw[c] (magnitudes x in [0.1, 1], E4M3 exponent 1..6),
+// so all K products of output (r, c) share the sign sx[r] * sw[c] (condition number 1: no cancellation in the K sum,
+// any FP32 summation order agrees to ~1e-6 relative) while half of all E4M3 operands / outputs are negative. HcWrite:
+// hc_x[r, s, c] has the sign of y[r, c] * inj[r, s] and |hc_x| in [1, 3] > |y * inj| (no cancellation). hc_mix:
+// |u| <= ~0.5 (bounded sigmoid sensitivity, both signs of u) and every stream's normed[r, s * D + c] has one sign per
+// (r, c) (no cancellation across the 4 streams).
+
+// FP32 reference GEMM acc[r, c] = sum_k e4m3(x_fp8[r, k]) * e4m3(w[c, k]) (exact products, ascending-k RN adds).
+// 16 x 16 outputs per 256-thread block, 64-wide K tiles decoded once into SMEM.
+__global__ void prop_v22_fp8_ref_gemm(const uint8_t* xq, const uint8_t* w, float* acc, uint32_t rows, uint32_t n,
+                                      uint32_t k) {
+    __shared__ float xt[16][65];
+    __shared__ float wt[16][65];
+    const uint32_t   tx  = threadIdx.x; // output column within the tile
+    const uint32_t   ty  = threadIdx.y; // output row within the tile
+    const uint32_t   tid = ty * 16u + tx;
+    const uint32_t   r0  = blockIdx.y * 16u;
+    const uint32_t   c0  = blockIdx.x * 16u;
+    float            a   = 0.0f;
+    for (uint32_t k0 = 0u; k0 < k; k0 += 64u) {
+        for (uint32_t i = tid; i < 16u * 64u; i += 256u) {
+            const uint32_t rr  = i / 64u;
+            const uint32_t kk  = i % 64u;
+            const bool     kin = k0 + kk < k;
+            xt[rr][kk] = (kin && r0 + rr < rows) ? q4d::qw4_e4m3_to_f32(xq[uint64_t(r0 + rr) * k + k0 + kk]) : 0.0f;
+            wt[rr][kk] = (kin && c0 + rr < n) ? q4d::qw4_e4m3_to_f32(w[uint64_t(c0 + rr) * k + k0 + kk]) : 0.0f;
+        }
+        __syncthreads();
+        const uint32_t kn = q4d::qw4_minu(64u, k - k0);
+        for (uint32_t kk = 0u; kk < kn; ++kk) {
+            a = __fadd_rn(a, __fmul_rn(xt[ty][kk], wt[tx][kk]));
+        }
+        __syncthreads();
+    }
+    const uint32_t r = r0 + ty;
+    const uint32_t c = c0 + tx;
+    if (r < rows && c < n) {
+        acc[uint64_t(r) * n + c] = a;
+    }
+}
+
+struct P22RefEpi {
+    const float*    acc       = nullptr; // [rows, n] FP32 (prop_v22_fp8_ref_gemm)
+    const float*    xs        = nullptr;
+    const float*    ws        = nullptr;
+    uint16_t*       y         = nullptr; // plain / HcWrite: dense [rows, n]
+    uint16_t*       hc        = nullptr; // HcWrite: [rows, hc_row_stride], updated in place
+    const uint16_t* inj       = nullptr;
+    const uint16_t* normed    = nullptr; // hc_mix (normed)
+    const uint16_t* hx        = nullptr; // hc_mix (from_rs)
+    const float*    rs        = nullptr;
+    const uint16_t* wn        = nullptr;
+    uint16_t*       mix_out   = nullptr; // hc_mix: [rows, d_model]
+    uint32_t        rows      = 0u;
+    uint32_t        n         = 0u;
+    uint32_t        hc_stride = 0u;
+    uint32_t        d_model   = 0u;
+    uint32_t        mix       = 0u; // 0 plain / HcWrite, 1 hc_mix normed, 2 hc_mix from_rs
+};
+
+// Reference epilogues (one thread per output column; HC = 4, inj_stride = 4):
+//   y = f2bf(acc * (xs * ws));  HcWrite: X_s <- rA(X_s + rA(y * inj_s)), s ascending;
+//   hc_mix: out = f2bf((sum_s rA(rA(sigmoid(u_s)) * nf_s)) / 4), u_s = rA(acc * (xs * ws)), nf_s = normed or
+//   rA(x * rs * (1 + w_norm)).
+__global__ void prop_v22_fp8_ref_epi(P22RefEpi p) {
+    const uint32_t r = blockIdx.y;
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= p.rows) {
+        return;
+    }
+    const float xs = p.xs[r];
+    if (p.mix != 0u) {
+        const uint32_t D = p.d_model;
+        if (c >= D) {
+            return;
+        }
+        float a = 0.0f;
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            const uint32_t col = s * D + c;
+            const uint64_t off = uint64_t(r) * p.n + col;
+            const float    u   = q4d::qw4_rA(__fmul_rn(p.acc[off], __fmul_rn(xs, p.ws[col])));
+            const float    m   = q4d::qw4_rA(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-u))));
+            float          nf  = 0.0f;
+            if (p.mix == 2u) {
+                nf = q4d::qw4_rA(__fmul_rn(__fmul_rn(q4d::qw4_bf2f(p.hx[off]), p.rs[uint64_t(r) * 4u + s]),
+                                           __fadd_rn(1.0f, q4d::qw4_bf2f(p.wn[col]))));
+            } else {
+                nf = q4d::qw4_bf2f(p.normed[off]);
+            }
+            a = __fadd_rn(a, q4d::qw4_rA(__fmul_rn(m, nf)));
+        }
+        p.mix_out[uint64_t(r) * D + c] = q4d::qw4_f2bf(__fdiv_rn(a, 4.0f));
+        return;
+    }
+    if (c >= p.n) {
+        return;
+    }
+    const uint16_t yb = q4d::qw4_f2bf(__fmul_rn(p.acc[uint64_t(r) * p.n + c], __fmul_rn(xs, p.ws[c])));
+    p.y[uint64_t(r) * p.n + c] = yb;
+    if (p.hc != nullptr) {
+        const float yv = q4d::qw4_bf2f(yb);
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            const uint64_t i = uint64_t(r) * p.hc_stride + uint64_t(s) * p.n + c;
+            p.hc[i]          = q4d::qw4_hc_write_elem(p.hc[i], yv, q4d::qw4_bf2f(p.inj[uint64_t(r) * 4u + s]));
+        }
+    }
+}
+
+// BF16 ULP distance: both NaN 0, one NaN / mismatched Inf 0xFFFF, +-0 equal; else the distance of the monotone
+// sign-magnitude ranks (+0 / -0 -> 0, +-min subnormal -> +-1).
+uint32_t p22_bf16_ulp(uint16_t a, uint16_t b) {
+    const bool na = bf_isnan(a);
+    const bool nb = bf_isnan(b);
+    if (na && nb) {
+        return 0u;
+    }
+    if (na || nb) {
+        return 0xFFFFu;
+    }
+    if ((a & 0x7FFFu) == 0x7F80u || (b & 0x7FFFu) == 0x7F80u) {
+        return a == b ? 0u : 0xFFFFu;
+    }
+    if ((a & 0x7FFFu) == 0u && (b & 0x7FFFu) == 0u) {
+        return 0u;
+    }
+    const auto rank = [](uint16_t u) -> int32_t {
+        return (u & 0x8000u) != 0u ? -int32_t(u & 0x7FFFu) : int32_t(u & 0x7FFFu);
+    };
+    return uint32_t(std::abs(rank(a) - rank(b)));
+}
+
+struct P22Ulp {
+    uint32_t max  = 0u;
+    uint64_t over = 0u; // elements > 2 ULP
+    uint64_t n    = 0u;
+};
+
+void p22_cmp(P22Ulp* u, const uint16_t* a, uint64_t sa, const uint16_t* b, uint64_t sb, uint32_t rows, uint32_t cols) {
+    for (uint32_t r = 0u; r < rows; ++r) {
+        for (uint32_t c = 0u; c < cols; ++c) {
+            const uint32_t d = p22_bf16_ulp(a[uint64_t(r) * sa + c], b[uint64_t(r) * sb + c]);
+            u->max           = std::max(u->max, d);
+            u->over += d > 2u ? 1u : 0u;
+            ++u->n;
+        }
+    }
+}
+
+// {plain, HcWrite, hc_mix} v22 host launch counters.
+using P22Counts = std::array<uint64_t, 3>;
+
+P22Counts p22_counts() {
+    P22Counts c{};
+    f8r::fp8row_v22_launch_counts_for_test(&c[0], &c[1], &c[2]);
+    return c;
+}
+
+P22Counts p22_delta(const P22Counts& before) {
+    const P22Counts after = p22_counts();
+    return P22Counts{after[0] - before[0], after[1] - before[1], after[2] - before[2]};
+}
+
+enum class P22Mode { Plain, Hc, Mix };
+
+struct P22Case {
+    P22Mode  mode      = P22Mode::Plain;
+    uint32_t m         = 0u;
+    uint32_t n         = 0u; // hc_mix: 4 * D
+    uint32_t k         = 0u;
+    uint32_t ypad      = 0u; // y_stride = n + ypad
+    uint32_t hpad      = 0u; // hc_row_stride = 4 n + hpad
+    bool     prequant  = false;
+    bool     raw       = false; // hand v22 a sentinel-filled raw_f32 (must stay untouched); else BufferView{}
+    bool     y_discard = false;
+    bool     from_rs   = false;
+    bool     tail      = false; // tail shape: cuBLASLt may decline (compared only when it handles the call)
+};
+
+P22Case p22_plain(uint32_t m, uint32_t n, uint32_t k, uint32_t ypad, bool prequant, bool raw, bool tail = false) {
+    P22Case c;
+    c.mode     = P22Mode::Plain;
+    c.m        = m;
+    c.n        = n;
+    c.k        = k;
+    c.ypad     = ypad;
+    c.prequant = prequant;
+    c.raw      = raw;
+    c.tail     = tail;
+    return c;
+}
+
+P22Case p22_hc(uint32_t m, uint32_t n, uint32_t k, uint32_t ypad, uint32_t hpad, bool prequant, bool raw,
+               bool y_discard, bool tail = false) {
+    P22Case c   = p22_plain(m, n, k, ypad, prequant, raw, tail);
+    c.mode      = P22Mode::Hc;
+    c.hpad      = hpad;
+    c.y_discard = y_discard;
+    return c;
+}
+
+P22Case p22_mix(uint32_t m, uint32_t d_model, uint32_t k, bool from_rs, bool prequant, bool raw, bool tail = false) {
+    P22Case c = p22_plain(m, 4u * d_model, k, 0u, prequant, raw, tail);
+    c.mode    = P22Mode::Mix;
+    c.from_rs = from_rs;
+    return c;
+}
+
+struct P22Data {
+    P22Case              c;
+    uint32_t             D      = 0u;
+    uint32_t             ys     = 0u;
+    uint32_t             hs     = 0u;
+    uint64_t             ybytes = 0u;
+    uint64_t             hbytes = 0u;
+    uint64_t             obytes = 0u;
+    Buf                  bx, bw, brs, bxq, bxs, binj, bmx, bhr, bwn; // inputs (bmx: hc_mix normed / x)
+    Buf                  by, bhc, bo, braw;                         // outputs under test (+ kP20Guard canaries)
+    Buf                  bacc, by_ref, bhc_ref, bo_ref;             // GPU FP32 reference
+    std::vector<uint8_t> hc_init;                                   // pristine hc_x image (incl. pads + guard)
+};
+
+P22Data p22_make(const P22Case& c) {
+    P22Data        d;
+    const uint32_t m = c.m, n = c.n, k = c.k;
+    const bool     mix = c.mode == P22Mode::Mix;
+    d.c                = c;
+    d.D                = mix ? n / 4u : 0u;
+    d.ys               = n + c.ypad;
+    d.hs               = 4u * n + c.hpad;
+
+    std::vector<float>    sx(m);
+    std::vector<uint16_t> xh(size_t(m) * k);
+    for (uint32_t r = 0u; r < m; ++r) {
+        sx[r] = g_rng.below(2u) != 0u ? -1.0f : 1.0f;
+        for (uint32_t i = 0u; i < k; ++i) {
+            xh[size_t(r) * k + i] = f2bf(sx[r] * uni(0.1f, 1.0f));
+        }
+    }
+    std::vector<float>   sw(n);
+    std::vector<uint8_t> wh(size_t(n) * k);
+    for (uint32_t col = 0u; col < n; ++col) {
+        const uint32_t sg = g_rng.below(2u);
+        sw[col]           = sg != 0u ? -1.0f : 1.0f;
+        for (uint32_t i = 0u; i < k; ++i) {
+            wh[size_t(col) * k + i] = uint8_t((sg << 7) | ((1u + g_rng.below(6u)) << 3) | g_rng.below(8u));
+        }
+    }
+    // E|x * w| ~ 0.55 * 0.236 ~ 0.13 => |y| ~ [0.25, 1] (plain / HcWrite) or |u| ~ [0.1, 0.5] (hc_mix).
+    const float        lo = mix ? 0.1f : 0.25f, hi = mix ? 0.5f : 1.0f;
+    std::vector<float> rsh(n);
+    for (float& v : rsh) {
+        v = uni(lo, hi) / (0.13f * float(k));
+    }
+    d.bx   = buf_from(xh);
+    d.bw   = buf_from(wh);
+    d.brs  = buf_from(rsh);
+    d.bxq  = make_buf(uint64_t(m) * k + kP20Guard);
+    d.bxs  = make_buf(uint64_t(m) * 4u + kP20Guard);
+    d.bacc = make_buf(uint64_t(m) * n * 4u);
+    if (c.raw) {
+        d.braw = make_buf(uint64_t(m) * n * 4u);
+        std::memset(d.braw.h(), kSentinel, size_t(d.braw.bytes()));
+    }
+    if (!mix) {
+        d.ybytes = uint64_t(m) * d.ys * 2u;
+        d.by     = make_buf(d.ybytes + kP20Guard);
+        d.by_ref = make_buf(uint64_t(m) * n * 2u);
+    }
+    if (c.mode == P22Mode::Hc) {
+        std::vector<float>    sinj(size_t(m) * 4u);
+        std::vector<uint16_t> injh(size_t(m) * 4u);
+        for (size_t i = 0u; i < injh.size(); ++i) {
+            sinj[i] = g_rng.below(2u) != 0u ? -1.0f : 1.0f;
+            injh[i] = f2bf(sinj[i] * uni(0.1f, 0.5f));
+        }
+        d.binj   = buf_from(injh);
+        d.hbytes = uint64_t(m) * d.hs * 2u;
+        d.bhc    = make_buf(d.hbytes + kP20Guard);
+        std::memset(d.bhc.h(), kSentinel, size_t(d.bhc.bytes()));
+        uint16_t* hp = d.bhc.as<uint16_t>();
+        for (uint32_t r = 0u; r < m; ++r) {
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                const float sg = sx[r] * sinj[size_t(r) * 4u + s];
+                for (uint32_t col = 0u; col < n; ++col) {
+                    hp[uint64_t(r) * d.hs + uint64_t(s) * n + col] = f2bf(sg * sw[col] * uni(1.0f, 3.0f));
+                }
+            }
+        }
+        d.hc_init = image(d.bhc);
+        d.bhc_ref = make_buf(d.bhc.bytes());
+        load(d.bhc_ref, d.hc_init);
+    }
+    if (mix) {
+        const uint32_t        D = d.D;
+        std::vector<uint16_t> mh(size_t(m) * n);
+        for (uint32_t r = 0u; r < m; ++r) {
+            for (uint32_t col = 0u; col < D; ++col) {
+                const float sg = g_rng.below(2u) != 0u ? -1.0f : 1.0f; // one sign per (r, c) across the 4 streams
+                for (uint32_t s = 0u; s < 4u; ++s) {
+                    mh[size_t(r) * n + size_t(s) * D + col] = f2bf(sg * uni(0.5f, 2.0f));
+                }
+            }
+        }
+        d.bmx    = buf_from(mh);
+        d.bhr    = buf_from(rf32(size_t(m) * 4u, 0.5f, 2.0f));
+        d.bwn    = buf_from(rbf16(n, -0.4f, 0.5f)); // 1 + w_norm in [0.6, 1.5]
+        d.obytes = uint64_t(m) * D * 2u;
+        d.bo     = make_buf(d.obytes + kP20Guard);
+        d.bo_ref = make_buf(d.obytes);
+    }
+    return d;
+}
+
+// Restores the outputs under test: y sentinel (or BF16-NaN poisoned when y_discard), pristine hc_x, sentinel hc_mix.
+void p22_reset(P22Data& d) {
+    if (d.c.mode != P22Mode::Mix) {
+        std::memset(d.by.h(), kSentinel, size_t(d.by.bytes()));
+        if (d.c.mode == P22Mode::Hc && d.c.y_discard) {
+            uint16_t* yp = d.by.as<uint16_t>();
+            for (uint64_t i = 0u; i < d.ybytes / 2u; ++i) {
+                yp[i] = kP20Poison;
+            }
+        }
+    }
+    if (d.c.mode == P22Mode::Hc) {
+        load(d.bhc, d.hc_init);
+    }
+    if (d.c.mode == P22Mode::Mix) {
+        std::memset(d.bo.h(), kSentinel, size_t(d.bo.bytes()));
+    }
+}
+
+f8r::Fp8RowGemvArgs p22_args(const P22Data& d, const Buf& y, const Buf& hc, const Buf& o, const BufferView& raw) {
+    const P22Case&      c = d.c;
+    f8r::Fp8RowGemvArgs a{};
+    a.x              = d.bx.view();
+    a.w              = d.bw.view();
+    a.row_scale      = d.brs.view();
+    a.x_fp8          = d.bxq.at(0u, uint64_t(c.m) * c.k);
+    a.x_scale        = d.bxs.at(0u, uint64_t(c.m) * 4u);
+    a.raw_f32        = raw;
+    a.rows           = c.m;
+    a.n              = c.n;
+    a.k              = c.k;
+    a.prequantized_x = c.prequant;
+    if (c.mode != P22Mode::Mix) {
+        a.y        = y.at(0u, d.ybytes);
+        a.y_stride = d.ys;
+    }
+    if (c.mode == P22Mode::Hc) {
+        a.hc_fuse       = true;
+        a.hc_x          = hc.at(0u, d.hbytes);
+        a.hc_inj        = d.binj.view();
+        a.hc_count      = 4u;
+        a.hc_row_stride = d.hs;
+        a.inj_stride    = 4u;
+        a.y_discard     = c.y_discard;
+    }
+    if (c.mode == P22Mode::Mix) {
+        a.hc_mix_fuse    = true;
+        a.hc_mix_out     = o.at(0u, d.obytes);
+        a.hc_mix_d_model = d.D;
+        a.hc_mix_count   = 4u;
+        if (c.from_rs) {
+            a.hc_mix_from_rs = true;
+            a.hc_mix_x       = d.bmx.view();
+            a.hc_mix_rs      = d.bhr.view();
+            a.hc_mix_w_norm  = d.bwn.view();
+        } else {
+            a.hc_mix_normed = d.bmx.view();
+        }
+    }
+    return a;
+}
+
+// Enqueues the FP32 reference (reads the x_fp8 / x_scale already in d.bxq / d.bxs).
+Status p22_ref(CudaStream& cs, const P22Data& d) {
+    const P22Case&     c  = d.c;
+    const cudaStream_t st = static_cast<cudaStream_t>(cs.raw_stream());
+    prop_v22_fp8_ref_gemm<<<dim3((c.n + 15u) / 16u, (c.m + 15u) / 16u), dim3(16u, 16u), 0, st>>>(
+        d.bxq.view().dev_ptr<const uint8_t>(), d.bw.view().dev_ptr<const uint8_t>(), d.bacc.view().dev_ptr<float>(),
+        c.m, c.n, c.k);
+    P22RefEpi p{};
+    p.acc  = d.bacc.view().dev_ptr<const float>();
+    p.xs   = d.bxs.view().dev_ptr<const float>();
+    p.ws   = d.brs.view().dev_ptr<const float>();
+    p.rows = c.m;
+    p.n    = c.n;
+    if (c.mode == P22Mode::Mix) {
+        p.mix     = c.from_rs ? 2u : 1u;
+        p.d_model = d.D;
+        p.mix_out = d.bo_ref.view().dev_ptr<uint16_t>();
+        if (c.from_rs) {
+            p.hx = d.bmx.view().dev_ptr<const uint16_t>();
+            p.rs = d.bhr.view().dev_ptr<const float>();
+            p.wn = d.bwn.view().dev_ptr<const uint16_t>();
+        } else {
+            p.normed = d.bmx.view().dev_ptr<const uint16_t>();
+        }
+    } else {
+        p.y = d.by_ref.view().dev_ptr<uint16_t>();
+        if (c.mode == P22Mode::Hc) {
+            p.hc        = d.bhc_ref.view().dev_ptr<uint16_t>();
+            p.inj       = d.binj.view().dev_ptr<const uint16_t>();
+            p.hc_stride = d.hs;
+        }
+    }
+    const uint32_t cols = c.mode == P22Mode::Mix ? d.D : c.n;
+    prop_v22_fp8_ref_epi<<<dim3((cols + 127u) / 128u, c.m), dim3(128u), 0, st>>>(p);
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? Status::Ok() : Status::Err(stator::ErrorCode::CudaError, cudaGetErrorString(e));
+}
+
+// Compares the outputs under test (y / hc_x / hc_out of buffers y, hc, o laid out like d's) against `ref` buffers
+// (dense y, pristine-strided hc_x, dense hc_out). y is skipped when !cmp_y.
+void p22_cmp_outputs(const P22Data& d, const Buf& y, const Buf& hc, const Buf& o, const Buf& y_ref, const Buf& hc_ref,
+                     const Buf& o_ref, bool cmp_y, P22Ulp* u) {
+    const P22Case& c = d.c;
+    if (c.mode == P22Mode::Mix) {
+        p22_cmp(u, o.as<uint16_t>(), d.D, o_ref.as<uint16_t>(), d.D, c.m, d.D);
+        return;
+    }
+    if (cmp_y) {
+        p22_cmp(u, y.as<uint16_t>(), d.ys, y_ref.as<uint16_t>(), c.n, c.m, c.n);
+    }
+    if (c.mode == P22Mode::Hc) {
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            p22_cmp(u, hc.as<uint16_t>() + uint64_t(s) * c.n, d.hs, hc_ref.as<uint16_t>() + uint64_t(s) * c.n, d.hs,
+                    c.m, c.n);
+        }
+    }
+}
+
+// Bytes the kernel must never write: y pads + guard (or the whole poisoned y when y_discard), hc_x pads + guard,
+// hc_out guard. Call after a v22 run on d's own buffers.
+bool p22_untouched_ok(const P22Data& d) {
+    const P22Case& c  = d.c;
+    bool           ok = true;
+    if (c.mode != P22Mode::Mix) {
+        const std::vector<uint8_t> yi = image(d.by);
+        ok                            = ok && p20_all_sentinel(yi, size_t(d.ybytes));
+        if (c.mode == P22Mode::Hc && c.y_discard) {
+            const uint16_t* yp = d.by.as<uint16_t>();
+            for (uint64_t i = 0u; i < d.ybytes / 2u && ok; ++i) {
+                ok = yp[i] == kP20Poison;
+            }
+        } else {
+            for (uint32_t r = 0u; r < c.m && ok; ++r) {
+                const size_t o = size_t(r) * d.ys * 2u + size_t(c.n) * 2u;
+                ok = std::all_of(yi.begin() + std::ptrdiff_t(o), yi.begin() + std::ptrdiff_t(o + size_t(c.ypad) * 2u),
+                                 [](uint8_t b) { return b == kSentinel; });
+            }
+        }
+    }
+    if (c.mode == P22Mode::Hc) {
+        ok = ok && p20_all_sentinel(image(d.bhc), size_t(d.hbytes));
+        for (uint32_t r = 0u; r < c.m && ok; ++r) {
+            const size_t o = size_t(r) * d.hs * 2u + size_t(c.n) * 8u;
+            ok             = std::memcmp(d.bhc.h() + o, d.hc_init.data() + o, size_t(c.hpad) * 2u) == 0;
+        }
+    }
+    if (c.mode == P22Mode::Mix) {
+        ok = ok && p20_all_sentinel(image(d.bo), size_t(d.obytes));
+    }
+    return ok;
+}
+
+std::string p22_name(const P22Case& c) {
+    static constexpr const char* kMode[] = {"plain", "hc", "mix"};
+    return fmt("%s m=%u n=%u k=%u ypad=%u hpad=%u pre=%d raw=%d ydisc=%d rs=%d", kMode[int(c.mode)], c.m, c.n, c.k,
+               c.ypad, c.hpad, int(c.prequant), int(c.raw), int(c.y_discard), int(c.from_rs));
+}
+
+void p22_toggles() {
+    struct T {
+        const char* v;
+        bool        enabled;
+    };
+    static constexpr T kT[] = {{nullptr, true}, {"1", false},  {"0", true},   {"", true},
+                               {"true", false}, {"00", true},  {"yes", false}, {nullptr, true}};
+    size_t bad = 0u;
+    for (const T& t : kT) {
+        if (t.v == nullptr) {
+            unsetenv(f8r::kFp8FusedMmaV22DisableEnv);
+        } else {
+            setenv(f8r::kFp8FusedMmaV22DisableEnv, t.v, 1);
+        }
+        if (f8r::fp8_fused_mma_v22_enabled() != t.enabled) {
+            ++bad;
+        }
+    }
+    check(bad == 0u,
+          "STATOR_NO_V22_FP8_FUSED_MMA re-read live (unset/1/0/\"\"/true/00/yes/unset: set && v[0] != 0 && v[0] != "
+          "'0' disables) mismatches=%zu",
+          bad);
+}
+
+void p22_attrs() {
+    constexpr uint32_t kCap = 16u;
+    uint32_t           lb[kCap], nr[kCap];
+    std::fill(lb, lb + kCap, 0xFFFFFFFFu);
+    std::fill(nr, nr + kCap, 0xFFFFFFFFu);
+    uint32_t     n    = 0u;
+    const Status st   = f8r::fp8row_v22_func_attrs_for_test(lb, nr, kCap, &n);
+    uint32_t     mx_l = 0u, bad = 0u;
+    std::string  regs;
+    for (uint32_t i = 0u; i < std::min(n, kCap); ++i) {
+        mx_l = std::max(mx_l, lb[i]);
+        bad += (lb[i] != 0u || nr[i] == 0u || nr[i] > 128u) ? 1u : 0u;
+        regs += fmt("%s%u", i == 0u ? "" : " ", nr[i]);
+    }
+    check(st.ok() && n == 10u && bad == 0u,
+          "qw4_fp8row_mma_fused_v22 (5 modes x kWM {1: (128, 4) 2-stage, 2: (256, 2) 3-stage} = %u kernels): "
+          "localSizeBytes == 0 (max %u) && 0 < numRegs <= 128 (regs: %s), violations=%u%s%s",
+          n, mx_l, regs.c_str(), bad, st.ok() ? "" : " ", st.ok() ? "" : st.message.c_str());
+}
+
+struct P22Stats {
+    size_t      cases = 0u, bad = 0u, lt_cases = 0u, lt_missing = 0u;
+    P22Ulp      ref, lt;
+    std::string first_bad;
+};
+
+// One direct-launcher case: v22 (+ quantizer unless prequantized) vs the FP32 reference and vs cuBLASLt
+// (fp8row_gemm_mma under STATOR_NO_V22_FP8_FUSED_MMA=1 on the same quantized activations).
+void p22_case(const P22Case& c, P22Stats* st) {
+    P22Data        d = p22_make(c);
+    const uint32_t m = c.m, n = c.n, k = c.k;
+    p22_reset(d);
+    ++st->cases;
+    const P22Counts before = p22_counts();
+    bool            h22    = false;
+    Status          e22;
+    if (!run_ok("prop_p22 v22 + reference", [&](CudaStream& cs) {
+            if (c.prequant) {
+                PROP_TRY(f8r::quantize_bf16_to_fp8_row(cs, d.bx.view(), d.bxq.at(0u, uint64_t(m) * k),
+                                                       d.bxs.at(0u, uint64_t(m) * 4u), m, k));
+            }
+            h22 = f8r::fp8row_gemm_fused_v22(cs, p22_args(d, d.by, d.bhc, d.bo, c.raw ? d.braw.view() : BufferView{}),
+                                             &e22);
+            if (!e22.ok()) {
+                return e22;
+            }
+            return p22_ref(cs, d);
+        })) {
+        ++st->bad;
+        return;
+    }
+    const P22Counts dl     = p22_delta(before);
+    const P22Counts expect = {c.mode == P22Mode::Plain ? 1u : 0u, c.mode == P22Mode::Hc ? 1u : 0u,
+                              c.mode == P22Mode::Mix ? 1u : 0u};
+    bool            ok     = h22 && dl == expect && p22_untouched_ok(d) &&
+                (!c.raw || p20_all_sentinel(image(d.braw), 0u));
+    const uint64_t over_ref0 = st->ref.over;
+    const bool     cmp_y     = !(c.mode == P22Mode::Hc && c.y_discard);
+    p22_cmp_outputs(d, d.by, d.bhc, d.bo, d.by_ref, d.bhc_ref, d.bo_ref, cmp_y, &st->ref);
+
+    // cuBLASLt on the same x_fp8 / x_scale (hc_mix needs the raw-BF16 path: rows >= 32).
+    const uint64_t over_lt0 = st->lt.over;
+    if (c.mode != P22Mode::Mix || m >= 32u) {
+        Buf by_lt, bhc_lt, bo_lt;
+        if (c.mode != P22Mode::Mix) {
+            by_lt = make_buf(d.ybytes);
+        }
+        if (c.mode == P22Mode::Hc) {
+            bhc_lt = make_buf(d.hc_init.size());
+            load(bhc_lt, d.hc_init);
+        }
+        if (c.mode == P22Mode::Mix) {
+            bo_lt = make_buf(d.obytes);
+        }
+        const Buf braw_lt = make_buf(uint64_t(m) * n * 4u);
+        bool      hlt     = false;
+        Status    elt;
+        setenv(f8r::kFp8FusedMmaV22DisableEnv, "1", 1);
+        const P22Counts b_lt  = p22_counts();
+        const bool      lt_ok = run_ok("prop_p22 cuBLASLt", [&](CudaStream& cs) {
+            f8r::Fp8RowGemvArgs la = p22_args(d, by_lt, bhc_lt, bo_lt, braw_lt.view());
+            la.prequantized_x      = true;
+            hlt                    = f8r::fp8row_gemm_mma(cs, la, &elt);
+            return elt;
+        });
+        unsetenv(f8r::kFp8FusedMmaV22DisableEnv);
+        ok = ok && lt_ok && p22_delta(b_lt) == P22Counts{};
+        if (lt_ok && hlt) {
+            ++st->lt_cases;
+            // v22 vs cuBLASLt: identical (ys / hs-strided) layouts on both sides.
+            if (c.mode == P22Mode::Mix) {
+                p22_cmp(&st->lt, d.bo.as<uint16_t>(), d.D, bo_lt.as<uint16_t>(), d.D, m, d.D);
+            } else {
+                if (cmp_y) {
+                    p22_cmp(&st->lt, d.by.as<uint16_t>(), d.ys, by_lt.as<uint16_t>(), d.ys, m, n);
+                }
+                if (c.mode == P22Mode::Hc) {
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        p22_cmp(&st->lt, d.bhc.as<uint16_t>() + uint64_t(s) * n, d.hs,
+                                bhc_lt.as<uint16_t>() + uint64_t(s) * n, d.hs, m, n);
+                    }
+                }
+            }
+        } else if (!c.tail) {
+            ++st->lt_missing;
+        }
+    }
+    if (!ok) {
+        ++st->bad;
+    }
+    if ((!ok || st->ref.over != over_ref0 || st->lt.over != over_lt0) && st->first_bad.empty()) {
+        st->first_bad = fmt(" (first: %s h22=%d d=%llu/%llu/%llu)", p22_name(c).c_str(), int(h22),
+                            static_cast<unsigned long long>(dl[0]), static_cast<unsigned long long>(dl[1]),
+                            static_cast<unsigned long long>(dl[2]));
+    }
+}
+
+void p22_report(const char* what, const P22Stats& st) {
+    check(st.bad == 0u && st.cases > 0u && st.ref.over == 0u && st.ref.max <= 2u && st.lt.over == 0u &&
+              st.lt.max <= 2u && st.lt_missing == 0u && st.lt_cases > 0u,
+          "fp8row_gemm_fused_v22 %s: %zu cases, max ULP vs FP32 ref = %u (%llu elems > 2 of %llu), vs cuBLASLt = %u "
+          "(%llu > 2 of %llu, %zu cases, %zu non-tail declines); handled + 1 launch + guards/pads/raw untouched: "
+          "bad=%zu%s",
+          what, st.cases, st.ref.max, static_cast<unsigned long long>(st.ref.over),
+          static_cast<unsigned long long>(st.ref.n), st.lt.max, static_cast<unsigned long long>(st.lt.over),
+          static_cast<unsigned long long>(st.lt.n), st.lt_cases, st.lt_missing, st.bad, st.first_bad.c_str());
+}
+
+void p22_shapes_and_modes() {
+    // Plain y: every N in {256, 512, 2048, 4096, 8192}, K in {128, 2048, 4096, 8192}, M in {16, 32, 64, 129, 512,
+    // 2048} + tails (M / N / K not multiples of the tile), odd / padded y strides, prequantized or not, raw_f32 given
+    // (sentinel, must stay untouched) or empty.
+    const std::vector<P22Case> plain = {
+        p22_plain(16u, 256u, 128u, 0u, false, true),     p22_plain(32u, 512u, 2048u, 3u, true, false),
+        p22_plain(64u, 2048u, 4096u, 0u, false, false),  p22_plain(129u, 2048u, 8192u, 8u, true, false),
+        p22_plain(512u, 4096u, 4096u, 0u, false, false), p22_plain(2048u, 4096u, 2048u, 0u, true, false),
+        p22_plain(256u, 8192u, 2048u, 0u, false, true),  p22_plain(2048u, 2048u, 128u, 0u, false, false),
+        p22_plain(16u, 8192u, 8192u, 8u, false, false),  p22_plain(32u, 4096u, 128u, 0u, true, true),
+        p22_plain(64u, 512u, 8192u, 3u, false, false),   p22_plain(129u, 256u, 4096u, 0u, true, false),
+        p22_plain(512u, 2048u, 2048u, 0u, false, true),  p22_plain(2048u, 256u, 8192u, 0u, false, false),
+        p22_plain(129u, 8192u, 128u, 0u, false, false),  p22_plain(17u, 272u, 48u, 3u, false, true, true),
+        p22_plain(31u, 2064u, 80u, 0u, true, false, true), p22_plain(65u, 528u, 16u, 8u, false, false, true),
+    };
+    // HcWrite (HC = 4): y_discard (y poisoned, must stay poisoned) and y kept; Qwen4 o_proj / out_proj shapes, odd
+    // hc_row_stride (2-byte hc_x path), tails.
+    const std::vector<P22Case> hc = {
+        p22_hc(16u, 256u, 128u, 0u, 0u, false, true, true),     p22_hc(32u, 2048u, 2048u, 0u, 0u, true, false, true),
+        p22_hc(64u, 2048u, 4096u, 0u, 0u, false, false, false), p22_hc(64u, 2048u, 4096u, 8u, 0u, false, false, true),
+        p22_hc(129u, 512u, 256u, 3u, 0u, false, true, true),    p22_hc(512u, 2048u, 2048u, 0u, 0u, true, false, true),
+        p22_hc(2048u, 2048u, 128u, 0u, 0u, false, false, true),
+        p22_hc(33u, 272u, 48u, 0u, 3u, false, false, true, true),
+        p22_hc(33u, 272u, 48u, 3u, 3u, true, false, false, true),
+    };
+    // hc_mix (HC = 4): D in {512, 2048} + tail D = 1032 (partial 32-column tile), K in {128, 256, 2048} + tail 48,
+    // normed and from_rs, raw_f32 sentinel (untouched).
+    const std::vector<P22Case> mix = {
+        p22_mix(16u, 512u, 128u, true, false, true),    p22_mix(32u, 2048u, 256u, false, true, false),
+        p22_mix(64u, 2048u, 2048u, true, false, false), p22_mix(129u, 512u, 256u, false, false, true),
+        p22_mix(512u, 2048u, 256u, true, true, false),  p22_mix(2048u, 512u, 128u, false, false, false),
+        p22_mix(2048u, 2048u, 128u, true, false, true), p22_mix(33u, 1032u, 48u, true, false, false, true),
+        p22_mix(129u, 1032u, 256u, false, true, true, true),
+    };
+    P22Stats sp, sh, sm;
+    for (const P22Case& c : plain) {
+        p22_case(c, &sp);
+    }
+    p22_report("plain y (M 16..2048, N 256..8192, K 16..8192, tails, padded y, prequant / raw on-off)", sp);
+    for (const P22Case& c : hc) {
+        p22_case(c, &sh);
+    }
+    p22_report("HcWrite HC=4 (y_discard: y stays BF16-NaN poisoned; y kept; odd hc_row_stride; tails)", sh);
+    for (const P22Case& c : mix) {
+        p22_case(c, &sm);
+    }
+    p22_report("hw.up + hc_mix HC=4 (normed / from_rs, D 512 / 2048 / 1032, raw_f32 untouched)", sm);
+}
+
+// Every decline returns false with an OK status, launches nothing and touches no byte of any view.
+void p22_declines() {
+    P22Data dp = p22_make(p22_plain(16u, 256u, 128u, 0u, false, false));
+    P22Data dh = p22_make(p22_hc(16u, 256u, 128u, 0u, 0u, false, false, false));
+    struct Decl {
+        const char*                               what;
+        bool                                      hc;
+        bool                                      env;
+        std::function<void(f8r::Fp8RowGemvArgs&)> mut;
+    };
+    const std::vector<Decl> kDecl = {
+        {"rows=15", false, false, [](f8r::Fp8RowGemvArgs& a) { a.rows = 15u; }},
+        {"out_f32", false, false, [](f8r::Fp8RowGemvArgs& a) { a.out_f32 = true; }},
+        {"n%16=8", false, false, [](f8r::Fp8RowGemvArgs& a) { a.n = 248u; }},
+        {"k%16=8", false, false, [](f8r::Fp8RowGemvArgs& a) { a.k = 120u; }},
+        {"hc_count=2", true, false, [](f8r::Fp8RowGemvArgs& a) { a.hc_count = 2u; }},
+        {"x_fp8+4B", false, false, [&dp](f8r::Fp8RowGemvArgs& a) { a.x_fp8 = dp.bxq.at(4u, 16u * 128u); }},
+        {"y overlaps w", false, false, [&dp](f8r::Fp8RowGemvArgs& a) { a.y = dp.bw.at(0u, dp.ybytes); }},
+        {"STATOR_NO_V22_FP8_FUSED_MMA=1", true, true, [](f8r::Fp8RowGemvArgs&) {}},
+    };
+    size_t      bad = 0u;
+    std::string fails;
+    for (const Decl& t : kDecl) {
+        P22Data& d = t.hc ? dh : dp;
+        p22_reset(d);
+        const std::vector<uint8_t> iy = image(d.by), iq = image(d.bxq), is = image(d.bxs), iw = image(d.bw);
+        const std::vector<uint8_t> ih = t.hc ? image(d.bhc) : std::vector<uint8_t>{};
+        if (t.env) {
+            setenv(f8r::kFp8FusedMmaV22DisableEnv, "1", 1);
+        }
+        const P22Counts before = p22_counts();
+        bool            h      = true;
+        Status          e;
+        const bool      ran = run_ok("prop_p22 decline", [&](CudaStream& cs) {
+            f8r::Fp8RowGemvArgs a = p22_args(d, d.by, d.bhc, d.bo, BufferView{});
+            t.mut(a);
+            h = f8r::fp8row_gemm_fused_v22(cs, a, &e);
+            return Status::Ok();
+        });
+        if (t.env) {
+            unsetenv(f8r::kFp8FusedMmaV22DisableEnv);
+        }
+        const bool ok = ran && !h && e.ok() && p22_delta(before) == P22Counts{} && image(d.by) == iy &&
+                        image(d.bxq) == iq && image(d.bxs) == is && image(d.bw) == iw &&
+                        (!t.hc || image(d.bhc) == ih);
+        if (!ok) {
+            ++bad;
+            fails += fmt(" %s", t.what);
+        }
+    }
+    check(bad == 0u,
+          "fp8row_gemm_fused_v22 declines (rows < 16, out_f32, n %% 16, k %% 16, hc_count != 4, misaligned x_fp8, y "
+          "overlapping w, STATOR_NO_V22_FP8_FUSED_MMA=1): false + OK status, 0 launches, 0 bytes touched; bad=%zu%s",
+          bad, fails.c_str());
+}
+
+// fp8row_gemm_mma once on d's own buffers (outputs reset first); returns the v22 launch delta (all modes).
+bool p22_mma_call(P22Data& d, bool* handled, uint64_t* dv22) {
+    p22_reset(d);
+    const P22Counts before = p22_counts();
+    Status          e;
+    *handled = false;
+    if (!run_ok("prop_p22 fp8row_gemm_mma", [&](CudaStream& cs) {
+            *handled = f8r::fp8row_gemm_mma(cs, p22_args(d, d.by, d.bhc, d.bo, d.braw.view()), &e);
+            return e;
+        })) {
+        return false;
+    }
+    const P22Counts dl = p22_delta(before);
+    *dv22              = dl[0] + dl[1] + dl[2];
+    return true;
+}
+
+// fp8row_gemm_mma outputs vs the FP32 reference (<= 2 ULP); y compared unless discarded. y_discard + v22 => y still
+// fully poisoned (never written, not even by an autotune rep).
+bool p22_mma_matches(const P22Data& d, bool v22_ran, P22Ulp* u) {
+    const P22Case& c     = d.c;
+    const bool     cmp_y = !(c.mode == P22Mode::Hc && c.y_discard);
+    const uint64_t over0 = u->over;
+    p22_cmp_outputs(d, d.by, d.bhc, d.bo, d.by_ref, d.bhc_ref, d.bo_ref, cmp_y, u);
+    bool ok = u->over == over0;
+    if (c.mode == P22Mode::Hc && c.y_discard && v22_ran) {
+        ok = ok && p22_untouched_ok(d);
+    }
+    return ok;
+}
+
+void p22_autotune_and_live_toggle() {
+    size_t      bad_force = 0u, bad_toggle = 0u, bad_tune = 0u, tuned = 0u, tuned_v22 = 0u;
+    P22Ulp      u_force, u_toggle, u_tune;
+    std::string first;
+    auto        note = [&first](const P22Case& c, const char* stage) {
+        if (first.empty()) {
+            first = fmt(" (first: %s at %s)", p22_name(c).c_str(), stage);
+        }
+    };
+    // Quantize (prequant) + FP32 reference once per data set.
+    auto prep = [](P22Data& d) {
+        return run_ok("prop_p22 quant + reference", [&](CudaStream& cs) {
+            PROP_TRY(f8r::quantize_bf16_to_fp8_row(cs, d.bx.view(), d.bxq.at(0u, uint64_t(d.c.m) * d.c.k),
+                                                   d.bxs.at(0u, uint64_t(d.c.m) * 4u), d.c.m, d.c.k));
+            return p22_ref(cs, d);
+        });
+    };
+
+    // (1) STATOR_V22_FP8_FUSED_FORCE=1 => v22 for every call fp8row_gemm_mma would handle; (2) the rollback flag set
+    // live wins over FORCE (cuBLASLt, 0 launches) and unsetting it resumes v22 immediately.
+    setenv(f8r::kFp8FusedMmaV22ForceEnv, "1", 1);
+    for (const uint32_t m : {16u, 32u, 129u}) {
+        const std::vector<P22Case> cases = {p22_plain(m, 512u, 256u, 0u, true, true),
+                                            p22_hc(m, 512u, 256u, 0u, 0u, true, true, true),
+                                            p22_mix(m, 512u, 128u, true, true, true)};
+        for (const P22Case& c : cases) {
+            P22Data d = p22_make(c);
+            if (!prep(d)) {
+                ++bad_force;
+                continue;
+            }
+            // hc_mix_fuse needs the raw-BF16 path (rows >= 32): below that fp8row_gemm_mma declines before v22.
+            const bool expect = !(c.mode == P22Mode::Mix && m < 32u);
+            bool       h      = false;
+            uint64_t   dv     = 0u;
+            if (!p22_mma_call(d, &h, &dv) || h != expect || dv != (expect ? 1u : 0u) ||
+                (expect ? !p22_mma_matches(d, true, &u_force) : !p20_all_sentinel(image(d.bo), 0u))) {
+                ++bad_force;
+                note(c, "FORCE");
+            }
+            if (!expect) {
+                continue;
+            }
+            setenv(f8r::kFp8FusedMmaV22DisableEnv, "1", 1);
+            const bool r2 = p22_mma_call(d, &h, &dv);
+            unsetenv(f8r::kFp8FusedMmaV22DisableEnv);
+            if (!r2 || !h || dv != 0u || !p22_mma_matches(d, false, &u_toggle)) {
+                ++bad_toggle;
+                note(c, "NO_V22=1 live");
+            }
+            if (!p22_mma_call(d, &h, &dv) || !h || dv != 1u || !p22_mma_matches(d, true, &u_toggle)) {
+                ++bad_toggle;
+                note(c, "NO_V22 unset live");
+            }
+        }
+    }
+    unsetenv(f8r::kFp8FusedMmaV22ForceEnv);
+    check(bad_force == 0u && u_force.max <= 2u,
+          "fp8row_gemm_mma + STATOR_V22_FP8_FUSED_FORCE=1 (M 16 / 32 / 129; plain, HcWrite + y_discard, hc_mix "
+          "from_rs): v22 launched once, y stays poisoned, <= 2 ULP vs FP32 ref (max %u over %llu); hc_mix M=16 "
+          "declined untouched; bad=%zu%s",
+          u_force.max, static_cast<unsigned long long>(u_force.n), bad_force, first.c_str());
+    check(bad_toggle == 0u && u_toggle.max <= 2u,
+          "STATOR_NO_V22_FP8_FUSED_MMA live over FORCE: =1 => cuBLASLt (0 v22 launches, <= 2 ULP), unset => v22 "
+          "resumes on the next call (max ULP %u); bad=%zu%s",
+          u_toggle.max, bad_toggle, first.c_str());
+
+    // (3) Production autotuning (FORCE unset, STATOR_NO_V11_FP8_AUTOTUNE unset).
+    // (3a) rows < kFp8FusedMmaV22AutoMinRows (512) never consider v22: cuBLASLt on both calls (0 v22 launches), which
+    // keeps legacy 0-bit contracts such as prop_qwen4_prefill P16b (fused vs unfused hc_mix at rows <= 256) intact.
+    unsetenv(f8r::kFp8AutotuneDisableEnv);
+    size_t bad_small = 0u;
+    for (const P22Case& c : {p22_plain(256u, 2048u, 2048u, 0u, true, true),
+                             p22_hc(256u, 2048u, 256u, 0u, 0u, true, true, true),
+                             p22_mix(256u, 2048u, 256u, true, true, true)}) {
+        P22Data d = p22_make(c);
+        if (!prep(d)) {
+            ++bad_small;
+            continue;
+        }
+        for (int call = 0; call < 2; ++call) {
+            bool     h  = false;
+            uint64_t dv = 0u;
+            if (!p22_mma_call(d, &h, &dv) || !h || dv != 0u || !p22_mma_matches(d, false, &u_tune)) {
+                ++bad_small;
+                note(c, call == 0 ? "rows < 512 call 1" : "rows < 512 call 2");
+            }
+        }
+    }
+    check(bad_small == 0u,
+          "fp8row_gemm_mma autotune at M=256 < kFp8FusedMmaV22AutoMinRows (%u; plain, HcWrite + y_discard, hc_mix): "
+          "stays on cuBLASLt (0 v22 launches) on every call; bad=%zu%s",
+          f8r::kFp8FusedMmaV22AutoMinRows, bad_small, first.c_str());
+
+    // (3b) rows >= kFp8FusedMmaV22AutoMinRows: the first call runs the per-(rows, n, k, mode) head-to-head (HcWrite on
+    // dummy buffers: (A) temp at rows 512 / 513 x n 2048, (B) carved from raw_f32 at rows 2048 x n 2048 and 512 x n
+    // 8192 (128-row carve)) and must apply HcWrite exactly once and never write a discarded y; the second call reuses
+    // the cached decision. Every shape passes raw_f32: on sm_121a cuBLASLt OUTER_VEC_32F is NOT_SUPPORTED, so without
+    // raw_f32 fp8row_gemm_mma would decline (h1 == false). With raw_f32 at rows >= 512, (B) always fits >= 128 rows,
+    // so branch (C) is unreachable here.
+    const std::vector<P22Case> tune = {
+        p22_plain(512u, 2048u, 2048u, 0u, true, true),
+        p22_plain(513u, 2048u, 2048u, 0u, true, true),
+        p22_hc(512u, 2048u, 2048u, 0u, 0u, true, true, true),
+        p22_hc(513u, 2048u, 2048u, 0u, 0u, true, true, true),
+        p22_hc(2048u, 2048u, 128u, 0u, 0u, true, true, true),
+        p22_hc(512u, 8192u, 128u, 0u, 0u, true, true, true),
+        p22_hc(512u, 2048u, 256u, 0u, 0u, true, true, false),
+        p22_mix(512u, 512u, 256u, true, true, true),
+        p22_mix(513u, 2048u, 256u, true, true, true),
+    };
+    static_assert(f8r::kFp8FusedMmaV22AutoMinRows == 512u, "p22 (3b) shapes assume the 512-row v22 autotune gate");
+    for (const P22Case& c : tune) {
+        P22Data d = p22_make(c);
+        if (!prep(d)) {
+            ++bad_tune;
+            continue;
+        }
+        bool     h1 = false, h2 = false;
+        uint64_t d1 = 0u, d2 = 0u;
+        if (!p22_mma_call(d, &h1, &d1) || !h1 || d1 > 1u || !p22_mma_matches(d, d1 == 1u, &u_tune)) {
+            ++bad_tune;
+            note(c, "autotune call 1");
+        }
+        if (!p22_mma_call(d, &h2, &d2) || !h2 || d2 != d1 || !p22_mma_matches(d, d2 == 1u, &u_tune)) {
+            ++bad_tune;
+            note(c, "autotune call 2 (cached)");
+        }
+        ++tuned;
+        tuned_v22 += d1 == 1u ? 1u : 0u;
+    }
+    setenv(f8r::kFp8AutotuneDisableEnv, "1", 1);
+    check(bad_tune == 0u && tuned == tune.size() && u_tune.max <= 2u,
+          "fp8row_gemm_mma production autotune (M 512..2048; plain, HcWrite + y_discard / kept, hc_mix from_rs): "
+          "handled, hc_x updated exactly once (<= 2 ULP vs FP32 ref, max %u over %llu), discarded y untouched when "
+          "v22 wins, 2nd call == cached decision; %zu shapes, %zu chose v22; bad=%zu%s",
+          u_tune.max, static_cast<unsigned long long>(u_tune.n), tuned, tuned_v22, bad_tune, first.c_str());
+}
+
+void prop_p22_fp8_fused_mma() {
+    section("P22_fp8_fused_mma: v0.22 qw4_fp8row_mma_fused_v22 (live toggle, LOCAL==0, REG<=128, <= 2 BF16 ULP vs "
+            "FP32 ref + cuBLASLt over plain / HcWrite / hc_mix, y_discard, guards, declines, FORCE, autotune)");
+    const EnvSave sv_v22(f8r::kFp8FusedMmaV22DisableEnv);
+    const EnvSave sv_force(f8r::kFp8FusedMmaV22ForceEnv);
+    const EnvSave sv_at(f8r::kFp8AutotuneDisableEnv);
+    const EnvSave sv_v20(f8r::kHcEpiV2DisableEnv);
+    const EnvSave sv_tc(f8r::kTcDisableEnv);
+    const EnvSave sv_hcf(f8r::kHcFuseDisableEnv);
+    const EnvSave sv_ov(f8r::kOuterVecDisableEnv);
+    const EnvSave sv_rb("STATOR_NO_V14_FP8_RAW_BF16");
+    const EnvSave sv_e2("STATOR_NO_V19_FP8_EPILOGUE_V2");
+    const EnvSave sv_qr("STATOR_NO_V13_FP8_QUANT_REG");
+    unsetenv(f8r::kFp8FusedMmaV22DisableEnv);
+    unsetenv(f8r::kFp8FusedMmaV22ForceEnv);
+    unsetenv(f8r::kHcEpiV2DisableEnv); // y_discard is honoured only on the HC_EPI_V2 path
+    unsetenv(f8r::kTcDisableEnv);
+    unsetenv(f8r::kHcFuseDisableEnv);
+    unsetenv(f8r::kOuterVecDisableEnv);
+    unsetenv("STATOR_NO_V14_FP8_RAW_BF16");
+    unsetenv("STATOR_NO_V19_FP8_EPILOGUE_V2");
+    unsetenv("STATOR_NO_V13_FP8_QUANT_REG");
+    setenv(f8r::kFp8AutotuneDisableEnv, "1", 1); // deterministic heuristic cuBLASLt baseline (p22_autotune unsets it)
+    p22_toggles();
+    p22_attrs();
+    const stator::DeviceCapabilities& caps = g_gpu->dev->caps();
+    if (caps.sm_major * 10 + caps.sm_minor < 89) {
+        std::printf("  SKIP: sm_%d%d < sm_89 (no FP8 mma.sync) -- v22 numerics not run\n", caps.sm_major,
+                    caps.sm_minor);
+        return;
+    }
+    p22_shapes_and_modes();
+    p22_declines();
+    p22_autotune_and_live_toggle();
+}
+
 bool parse_u64(const char* s, uint64_t* out) {
     char*                    end = nullptr;
     const unsigned long long v   = std::strtoull(s, &end, 0);
@@ -5460,6 +6401,7 @@ int main(int argc, char** argv) {
     prop_p18_qsa();
     prop_p20_hc_epi();
     prop_p21_gdn_fuse();
+    prop_p22_fp8_fused_mma();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");

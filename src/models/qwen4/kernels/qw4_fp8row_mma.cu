@@ -110,6 +110,12 @@ std::atomic<uint64_t> g_v20_hnq_launches{0u};
 std::atomic<uint64_t> g_v20_quant_launches{0u};
 std::atomic<uint64_t> g_v20_mix_launches{0u};
 
+// v0.22 FP8_FUSED_MMA host launch counters (final dispatches only; autotune timing reps are not counted), exposed via
+// fp8row_v22_launch_counts_for_test.
+std::atomic<uint64_t> g_v22_plain_launches{0u};
+std::atomic<uint64_t> g_v22_hc_launches{0u};
+std::atomic<uint64_t> g_v22_mix_launches{0u};
+
 // Half-open byte ranges [a0, a1) and [b0, b1) overlap?
 inline bool byte_ranges_overlap(const void* a, uint64_t a_bytes, const void* b, uint64_t b_bytes) noexcept {
     const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
@@ -1205,6 +1211,412 @@ __global__ void qw4_fp8row_epilogue_hc_mix_v20(const uint16_t* raw_bf16, const f
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// v0.22 FP8_FUSED_MMA: qw4_fp8row_mma_fused_v22<kMode, kWM> (rollback STATOR_NO_V22_FP8_FUSED_MMA, re-read live).
+// One warp-level tensor-core kernel = FP8 GEMM + scaled epilogue: the unscaled [rows, n] raw intermediate (raw_bf16 /
+// raw_f32 / in-place y) is never written to or re-read from DRAM.
+//   * mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 (FP32 accumulate), cp.async.cg 16 B zero-fill loads into a
+//     2- (kWM = 1) / 3-stage (kWM = 2) SMEM ring (BK = 64 B per row, 16 B chunks XOR-swizzled chunk ^ ((row >> 1) & 3):
+//     conflict-free cp.async writes AND ldmatrix reads with zero padding), ldmatrix.sync.aligned.m8n8.x4.shared.b16
+//     (non-transposed) loads all four A registers of one m16k32 fragment, or both B registers of TWO n8k32 fragments,
+//     in one instruction.
+//   * kWM M-warps x 4 N-warps; every warp owns 32 rows (2 x m16) x 4 n8 subtiles = 32 FP32 accumulators / thread.
+//     kWM = 2: BM = 64, 256 threads, 3 stages = 36 KiB static SMEM, (256, 2) launch bounds (<= 128 regs, 2 CTAs / SM);
+//     kWM = 1: BM = 32, 128 threads, 2 stages = 20 KiB, (128, 4) (<= 128 regs, 4 CTAs / SM) for small grids.
+//     B tile = 128 W rows.
+//   * Plain / HcWrite (kMode 0..2): CTA = [BM, 128] output columns; y = f2bf(mul.rn(acc, mul.rn(xs, ws))) (non-ftz);
+//     HcWrite: X_s <- qw4f_hc_write_elem(X_s, bf2f(y), inj_s) for s = 0..3 (ascending), y optionally not stored.
+//   * hc_mix (kMode 3, 4): CTA = [BM, 32] d_model columns x all 4 streams (B rows s * 32 + j <- W row s * D + c0 + j),
+//     so each thread holds every stream of its (row, col) pairs in registers: u = rA(mul.rn(acc, mul.rn(xs, ws))),
+//     m = rA(sigmoid_rn(u)), acc_mix = add.rn(acc_mix, rA(mul.rn(m, normed))) in ascending s, out = f2bf(acc_mix / 4)
+//     — the qw4_fp8row_epilogue_hc_mix_v20 element sequence with the FP32 accumulator in place of bf16(raw).
+//   * Grouped (kV22GroupM = 8) CTA raster so consecutive CTAs share W / x_fp8 tiles in L2.
+// Any k % 16 == 0 (16 B chunks past k are hardware zero-filled), n % 16 == 0, rows >= 1 (tail rows / cols predicated).
+// ---------------------------------------------------------------------------------------------------------------
+constexpr uint32_t kV22Plain     = 0u; // y only
+constexpr uint32_t kV22HcKeepY   = 1u; // y + HcWrite (hc_count == 4)
+constexpr uint32_t kV22HcDropY   = 2u; // HcWrite only (Fp8RowGemvArgs::y_discard honoured)
+constexpr uint32_t kV22MixNormed = 3u; // hw.up + hc_mix, BF16 normed input
+constexpr uint32_t kV22MixFromRs = 4u; // hw.up + hc_mix, normed recomputed from x / rs / w_norm (HC_DROP_NORMED)
+constexpr uint32_t kV22BK        = 64u;  // K bytes per SMEM row and k-tile
+constexpr uint32_t kV22BN        = 128u; // W rows per CTA tile
+constexpr uint32_t kV22MixBD     = 32u;  // d_model columns per hc_mix CTA (x 4 streams = kV22BN W rows)
+constexpr uint32_t kV22GroupM    = 8u;
+
+// cp.async ring depth per kWM (kStages in the kernel): kWM = 1 -> 2 stages (2 x 10 KiB = 20 KiB; 4 CTAs x (20 + 1
+// reserved) KiB = 84 KiB <= 100 KiB SMEM / SM on sm_89 / sm_120 / sm_121, matching __launch_bounds__(128, 4)); kWM = 2
+// -> 3 stages (3 x 12 KiB = 36 KiB; 2 CTAs x 37 KiB = 74 KiB, matching (256, 2)). Both request exactly 512 threads / SM
+// => <= 128 regs / thread.
+static_assert(kV22MixBD * 4u == kV22BN, "hc_mix tile: 4 streams x kV22MixBD W rows == kV22BN");
+
+struct Qw4V22Params {
+    const uint8_t*  x_fp8;
+    const float*    x_scale;
+    const uint8_t*  w;
+    const float*    row_scale;
+    uint16_t*       y;
+    uint16_t*       hc_x;
+    const uint16_t* hc_inj;
+    const uint16_t* mix_normed;
+    const uint16_t* mix_x;
+    const float*    mix_rs;
+    const uint16_t* mix_wn;
+    uint16_t*       mix_out;
+    uint32_t        rows;
+    uint32_t        n;             // W rows (hc_mix: 4 * d_model)
+    uint32_t        k;
+    uint32_t        y_stride;
+    uint32_t        hc_row_stride;
+    uint32_t        inj_stride;
+    uint32_t        d_model;       // hc_mix only
+    uint32_t        y_pair;        // 1 => y 4B-aligned BF16-pair stores, 0 => 2 x 16-bit stores
+    uint32_t        hc_pair;       // 1 => hc_x 4B-aligned BF16-pair loads / stores
+};
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+// D += A (16 x 32 E4M3, row) * B (32 x 8 E4M3, col), FP32 accumulate (fragment map: see qw4nm_mma_e4m3_16832).
+__device__ __forceinline__ void qw4f_v22_mma(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, "
+                 "{%8, %9}, {%0, %1, %2, %3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Lanes 8 i .. 8 i + 7 supply the 8 16-byte row addresses of matrix i; lane l receives bytes [4 (l % 4), +3] of row
+// l / 4 of matrix i in r[i].
+__device__ __forceinline__ void qw4f_v22_ldsm4(uint32_t saddr, uint32_t* r) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(saddr));
+}
+
+// 16 B cp.async with zero fill (src_bytes = 0 reads nothing and writes 16 zero bytes).
+__device__ __forceinline__ void qw4f_v22_cp16(uint32_t saddr, const void* gmem, uint32_t src_bytes) {
+    const uint64_t g = static_cast<uint64_t>(__cvta_generic_to_global(gmem));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(saddr), "l"(g), "r"(src_bytes) : "memory");
+}
+
+__device__ __forceinline__ void qw4f_v22_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int kPending> __device__ __forceinline__ void qw4f_v22_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(kPending) : "memory");
+}
+
+// Two adjacent BF16 (low = element c, high = c + 1): one 32-bit access when 4B-aligned, else two 16-bit accesses.
+__device__ __forceinline__ uint32_t qw4f_v22_ld2(const uint16_t* p, uint32_t pair) {
+    if (pair != 0u) {
+        return *reinterpret_cast<const uint32_t*>(p);
+    }
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 16);
+}
+
+__device__ __forceinline__ void qw4f_v22_st2(uint16_t* p, uint32_t v, uint32_t pair) {
+    if (pair != 0u) {
+        *reinterpret_cast<uint32_t*>(p) = v;
+    } else {
+        p[0] = static_cast<uint16_t>(v & 0xFFFFu);
+        p[1] = static_cast<uint16_t>(v >> 16);
+    }
+}
+
+__device__ __forceinline__ float qw4f_v22_lo(uint32_t w) {
+    return __uint_as_float(w << 16);
+}
+
+__device__ __forceinline__ float qw4f_v22_hi(uint32_t w) {
+    return __uint_as_float(w & 0xFFFF0000u);
+}
+#endif
+
+template <uint32_t kMode, uint32_t kWM>
+__launch_bounds__(128u * kWM, 4u / kWM)
+__global__ void qw4_fp8row_mma_fused_v22(Qw4V22Params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    constexpr bool                  kMix    = kMode == kV22MixNormed || kMode == kV22MixFromRs;
+    [[maybe_unused]] constexpr bool kFromRs = kMode == kV22MixFromRs;
+    [[maybe_unused]] constexpr bool kHc     = kMode == kV22HcKeepY || kMode == kV22HcDropY;
+    [[maybe_unused]] constexpr bool kWriteY = kMode == kV22Plain || kMode == kV22HcKeepY;
+    constexpr uint32_t kThreads = 128u * kWM;
+    constexpr uint32_t kBM      = 32u * kWM;
+    constexpr uint32_t kATile   = kBM * kV22BK;            // A bytes per stage
+    constexpr uint32_t kStage   = kATile + kV22BN * kV22BK; // A + B bytes per stage
+    constexpr uint32_t kBPer    = (kV22BN * 4u) / kThreads; // 16 B B-chunks per thread per k-tile
+    constexpr uint32_t kStages  = (kWM == 1u) ? 2u : 3u;
+    constexpr uint32_t kMinCtas = 4u / kWM; // == the __launch_bounds__ minBlocksPerMultiprocessor
+    static_assert(kWM == 1u || kWM == 2u, "kWM in {1, 2}");
+    static_assert(kBM * 4u == kThreads, "exactly one 16 B A-chunk per thread per k-tile");
+    static_assert(kStages >= 2u && kStages * kStage <= 48u * 1024u, "static SMEM <= 48 KiB (no opt-in)");
+    static_assert(kMinCtas * (kStages * kStage + 1024u) <= 100u * 1024u,
+                  "minBlocksPerMultiprocessor CTAs (+ 1 KiB reserved each) fit 100 KiB SMEM / SM (sm_89 / sm_12x)");
+    __shared__ __align__(128) uint8_t smem[kStages * kStage];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t wn   = warp & 3u;
+    const uint32_t wm   = warp >> 2;
+    const uint32_t gid  = lane >> 2;
+    const uint32_t tig  = lane & 3u;
+
+    // Grouped CTA raster: kV22GroupM consecutive M-tiles sweep the N-tiles together (bijective over the grid).
+    const uint32_t num_n     = gridDim.x;
+    const uint32_t num_m     = gridDim.y;
+    const uint32_t pid       = blockIdx.y * num_n + blockIdx.x;
+    const uint32_t per_group = kV22GroupM * num_n;
+    const uint32_t group_id  = pid / per_group;
+    const uint32_t first_m   = group_id * kV22GroupM;
+    const uint32_t group_m   = q4::qw4_minu(num_m - first_m, kV22GroupM);
+    const uint32_t in_group  = pid - group_id * per_group;
+    const uint32_t m0        = (first_m + in_group % group_m) * kBM;
+    const uint32_t c0        = (in_group / group_m) * (kMix ? kV22MixBD : kV22BN); // W row / d_model column base
+
+    const uint32_t k  = p.k;
+    const uint32_t nk = (k + kV22BK - 1u) / kV22BK;
+
+    // ---- cp.async producer: thread -> (row tid / 4, 16 B chunk tid % 4) of A and of every (kThreads / 4)-th B row.
+    const uint32_t ld_row = tid >> 2;
+    const uint32_t ld_ch  = tid & 3u;
+    const uint32_t ld_kof = ld_ch * 16u;
+    const bool     a_ok   = m0 + ld_row < p.rows;
+    const uint8_t* a_src  = p.x_fp8 + (a_ok ? uint64_t(m0 + ld_row) * k : 0u) + ld_kof;
+    const uint32_t a_dst  = ld_row * kV22BK + ((ld_ch ^ ((ld_row >> 1) & 3u)) << 4);
+    const uint8_t* b_src[kBPer];
+    bool           b_ok[kBPer];
+    uint32_t       b_dst[kBPer];
+#pragma unroll
+    for (uint32_t i = 0u; i < kBPer; ++i) {
+        const uint32_t br = ld_row + i * (kThreads / 4u);
+        uint32_t       grow;
+        if constexpr (kMix) {
+            const uint32_t col = c0 + (br % kV22MixBD);
+            b_ok[i]            = col < p.d_model;
+            grow               = (br / kV22MixBD) * p.d_model + col;
+        } else {
+            grow    = c0 + br;
+            b_ok[i] = grow < p.n;
+        }
+        b_src[i] = p.w + (b_ok[i] ? uint64_t(grow) * k : 0u) + ld_kof;
+        b_dst[i] = kATile + br * kV22BK + ((ld_ch ^ ((br >> 1) & 3u)) << 4);
+    }
+    const uint32_t s_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    const void*    a_zero = p.x_fp8; // valid aligned dummy source for zero-fill chunks (never dereferenced)
+    const void*    b_zero = p.w;
+    // By-value captures only (no address of the kernel parameter / register arrays escapes).
+    auto issue = [=](uint32_t kt, uint32_t stage) {
+        const uint32_t kof = kt * kV22BK;
+        const bool     kin = kof + ld_kof < k; // k % 16 == 0: a 16 B chunk is fully inside or fully outside [0, k)
+        const uint32_t sb  = s_base + stage * kStage;
+        const bool     ao  = a_ok && kin;
+        qw4f_v22_cp16(sb + a_dst, ao ? static_cast<const void*>(a_src + kof) : a_zero, ao ? 16u : 0u);
+#pragma unroll
+        for (uint32_t i = 0u; i < kBPer; ++i) {
+            const bool bo = b_ok[i] && kin;
+            qw4f_v22_cp16(sb + b_dst[i], bo ? static_cast<const void*>(b_src[i] + kof) : b_zero, bo ? 16u : 0u);
+        }
+    };
+
+    // ---- ldmatrix consumer addressing. Every 8-row group starts at a multiple of 8, so the swizzle term of row
+    // base + r8 is (r8 >> 1) & 3 for all of them.
+    const uint32_t q8  = lane >> 3;
+    const uint32_t r8  = lane & 7u;
+    const uint32_t swz = (r8 >> 1) & 3u;
+    uint32_t       a_off[2];
+    uint32_t       b_off[2];
+#pragma unroll
+    for (uint32_t mt = 0u; mt < 2u; ++mt) {
+        // matrices 0 / 1: rows +0..7 / +8..15 at k-chunk 2 ks; matrices 2 / 3: same rows at k-chunk 2 ks + 1.
+        a_off[mt] = (wm * 32u + mt * 16u + ((q8 & 1u) << 3) + r8) * kV22BK;
+    }
+#pragma unroll
+    for (uint32_t pp = 0u; pp < 2u; ++pp) {
+        // Subtile pair (2 pp, 2 pp + 1). Plain: SMEM rows wn * 32 + 8 j. hc_mix: subtile j = stream j, rows 32 j + wn * 8.
+        // matrices 0 / 1: subtile 2 pp at k-chunks 2 ks / 2 ks + 1; matrices 2 / 3: subtile 2 pp + 1.
+        const uint32_t nb0 = kMix ? (64u * pp + wn * 8u) : (wn * 32u + 16u * pp);
+        b_off[pp]          = kATile + (nb0 + ((q8 >> 1) != 0u ? (kMix ? 32u : 8u) : 0u) + r8) * kV22BK;
+    }
+    uint32_t a_ch[2];
+    uint32_t b_ch[2];
+#pragma unroll
+    for (uint32_t ks = 0u; ks < 2u; ++ks) {
+        a_ch[ks] = ((2u * ks + (q8 >> 1)) ^ swz) << 4;
+        b_ch[ks] = ((2u * ks + (q8 & 1u)) ^ swz) << 4;
+    }
+
+    float acc[2][4][4];
+#pragma unroll
+    for (uint32_t mt = 0u; mt < 2u; ++mt) {
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                acc[mt][j][e] = 0.0f;
+            }
+        }
+    }
+
+    // ---- kStages-deep cp.async ring: the prologue fills kStages - 1 stages, one commit group per k-tile slot (empty
+    // groups keep the count uniform), one barrier per k-tile. Tile kt + kStages - 1 is issued into stage wr =
+    // (kt + kStages - 1) % kStages != rd = kt % kStages, i.e. the stage read during iteration kt - 1, whose ldmatrix
+    // reads the barrier just retired in every warp (kStages = 2: plain double buffering with wait_group 0).
+#pragma unroll
+    for (uint32_t s = 0u; s + 1u < kStages; ++s) {
+        if (s < nk) {
+            issue(s, s);
+        }
+        qw4f_v22_commit();
+    }
+    uint32_t rd = 0u;
+    uint32_t wr = kStages - 1u;
+    for (uint32_t kt = 0u; kt < nk; ++kt) {
+        qw4f_v22_wait<int(kStages) - 2>(); // tile kt landed (this thread's chunks)
+        __syncthreads();                   // ... and every thread's; stage wr (tile kt - 1) fully consumed
+        if (kt + kStages - 1u < nk) {
+            issue(kt + kStages - 1u, wr);
+        }
+        qw4f_v22_commit();
+        wr = (wr + 1u == kStages) ? 0u : wr + 1u;
+        const uint32_t sb = s_base + rd * kStage;
+        rd                = (rd + 1u == kStages) ? 0u : rd + 1u;
+#pragma unroll
+        for (uint32_t ks = 0u; ks < 2u; ++ks) {
+            uint32_t af[2][4];
+            uint32_t bf[2][4];
+#pragma unroll
+            for (uint32_t mt = 0u; mt < 2u; ++mt) {
+                qw4f_v22_ldsm4(sb + a_off[mt] + a_ch[ks], af[mt]);
+            }
+#pragma unroll
+            for (uint32_t pp = 0u; pp < 2u; ++pp) {
+                qw4f_v22_ldsm4(sb + b_off[pp] + b_ch[ks], bf[pp]);
+            }
+#pragma unroll
+            for (uint32_t mt = 0u; mt < 2u; ++mt) {
+#pragma unroll
+                for (uint32_t pp = 0u; pp < 2u; ++pp) {
+                    qw4f_v22_mma(acc[mt][2u * pp], af[mt], bf[pp][0], bf[pp][1]);
+                    qw4f_v22_mma(acc[mt][2u * pp + 1u], af[mt], bf[pp][2], bf[pp][3]);
+                }
+            }
+        }
+    }
+    qw4f_v22_wait<0>(); // drain the trailing (empty) groups
+
+    // ---- Epilogue: acc[mt][j][2 h + e] = D[row m0 + wm * 32 + mt * 16 + 8 h + gid][subtile j, col 2 tig + e].
+    if constexpr (!kMix) {
+#pragma unroll
+        for (uint32_t mt = 0u; mt < 2u; ++mt) {
+#pragma unroll
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                const uint32_t r = m0 + wm * 32u + mt * 16u + h * 8u + gid;
+                if (r >= p.rows) {
+                    continue;
+                }
+                const float            xs     = __ldg(&p.x_scale[r]);
+                [[maybe_unused]] float inj[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if constexpr (kHc) {
+#pragma unroll
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        inj[s] = q4::qw4_bf2f(__ldg(&p.hc_inj[uint64_t(r) * p.inj_stride + s]));
+                    }
+                }
+#pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const uint32_t c = c0 + wn * 32u + j * 8u + 2u * tig; // n % 16 == 0 => c + 1 < n too
+                    if (c >= p.n) {
+                        continue;
+                    }
+                    const float    ws0 = __ldg(&p.row_scale[c]);
+                    const float    ws1 = __ldg(&p.row_scale[c + 1u]);
+                    const uint32_t y0  = q4::qw4_f2bf(qw4f_mul_rn(acc[mt][j][2u * h], qw4f_mul_rn(xs, ws0)));
+                    const uint32_t y1  = q4::qw4_f2bf(qw4f_mul_rn(acc[mt][j][2u * h + 1u], qw4f_mul_rn(xs, ws1)));
+                    if constexpr (kWriteY) {
+                        qw4f_v22_st2(p.y + uint64_t(r) * p.y_stride + c, y0 | (y1 << 16), p.y_pair);
+                    }
+                    if constexpr (kHc) {
+                        uint16_t* hp = p.hc_x + uint64_t(r) * p.hc_row_stride + c;
+                        uint32_t  hv[4];
+#pragma unroll
+                        for (uint32_t s = 0u; s < 4u; ++s) {
+                            hv[s] = qw4f_v22_ld2(hp + uint64_t(s) * p.n, p.hc_pair);
+                        }
+                        const float yv0 = q4::qw4_bf2f(static_cast<uint16_t>(y0));
+                        const float yv1 = q4::qw4_bf2f(static_cast<uint16_t>(y1));
+#pragma unroll
+                        for (uint32_t s = 0u; s < 4u; ++s) {
+                            const uint32_t lo = qw4f_hc_write_elem(static_cast<uint16_t>(hv[s] & 0xFFFFu), yv0, inj[s]);
+                            const uint32_t hi = qw4f_hc_write_elem(static_cast<uint16_t>(hv[s] >> 16), yv1, inj[s]);
+                            qw4f_v22_st2(hp + uint64_t(s) * p.n, lo | (hi << 16), p.hc_pair);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        const uint32_t D     = p.d_model;
+        const uint32_t n_tot = 4u * D;
+        const uint32_t c     = c0 + wn * 8u + 2u * tig; // D % 8 == 0 => the warp's 8 columns are all in or all out
+        if (c < D) {
+#pragma unroll
+            for (uint32_t mt = 0u; mt < 2u; ++mt) {
+#pragma unroll
+                for (uint32_t h = 0u; h < 2u; ++h) {
+                    const uint32_t r = m0 + wm * 32u + mt * 16u + h * 8u + gid;
+                    if (r >= p.rows) {
+                        continue;
+                    }
+                    // DRAM streams of all 4 HC streams in flight before any math.
+                    uint32_t               q[4];
+                    [[maybe_unused]] float rsv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        const uint64_t off = uint64_t(r) * n_tot + s * D + c;
+                        if constexpr (kFromRs) {
+                            q[s]   = __ldg(reinterpret_cast<const unsigned int*>(p.mix_x + off));
+                            rsv[s] = __ldg(&p.mix_rs[uint64_t(r) * 4u + s]);
+                        } else {
+                            q[s] = __ldg(reinterpret_cast<const unsigned int*>(p.mix_normed + off));
+                        }
+                    }
+                    const float xs = __ldg(&p.x_scale[r]);
+                    float       a0 = 0.0f;
+                    float       a1 = 0.0f;
+#pragma unroll
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        const uint32_t col = s * D + c;
+                        const float    ws0 = __ldg(&p.row_scale[col]);
+                        const float    ws1 = __ldg(&p.row_scale[col + 1u]);
+                        float          nf0;
+                        float          nf1;
+                        if constexpr (kFromRs) {
+                            const uint32_t wnv = __ldg(reinterpret_cast<const unsigned int*>(p.mix_wn + col));
+                            nf0 = q4::qw4_bf2f(qw4f_hc_normed_elem(qw4f_v22_lo(q[s]), rsv[s], qw4f_v22_lo(wnv)));
+                            nf1 = q4::qw4_bf2f(qw4f_hc_normed_elem(qw4f_v22_hi(q[s]), rsv[s], qw4f_v22_hi(wnv)));
+                        } else {
+                            nf0 = qw4f_v22_lo(q[s]);
+                            nf1 = qw4f_v22_hi(q[s]);
+                        }
+                        const float u0 = q4::qw4_rA(qw4f_mul_rn(acc[mt][s][2u * h], qw4f_mul_rn(xs, ws0)));
+                        const float u1 = q4::qw4_rA(qw4f_mul_rn(acc[mt][s][2u * h + 1u], qw4f_mul_rn(xs, ws1)));
+                        const float m0f = q4::qw4_rA(qw4f_sigmoid_rn(u0));
+                        const float m1f = q4::qw4_rA(qw4f_sigmoid_rn(u1));
+                        a0              = qw4f_add_rn(a0, q4::qw4_rA(qw4f_mul_rn(m0f, nf0)));
+                        a1              = qw4f_add_rn(a1, q4::qw4_rA(qw4f_mul_rn(m1f, nf1)));
+                    }
+                    const uint32_t o = uint32_t(q4::qw4_f2bf(__fdiv_rn(a0, 4.0f))) |
+                                       (uint32_t(q4::qw4_f2bf(__fdiv_rn(a1, 4.0f))) << 16);
+                    *reinterpret_cast<uint32_t*>(p.mix_out + uint64_t(r) * D + c) = o;
+                }
+            }
+        }
+    }
+#else
+    (void)p;
+    __trap(); // unreachable: the host dispatch is gated on v22_device_ok() (sm_89+)
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // v0.16 P3a: qw4_hc_norm_quant_inj<kHasInj>
 // Fuses 4-stream grouped RMSNorm (D=2048, HC=4, W=8192) + FP8 per-row activation quant + hw.inject BF16 GEMV
 // into one Grid(rows) x 256 launch with zero redundant DRAM traffic for sc.normed (1x read of X, 1x read of w_inj).
@@ -1722,12 +2134,20 @@ struct LtAlgo {
 // prefer_f32 alternative is the raw-BF16 path") so CUDA_R_16BF and CUDA_R_32F algos / decisions never collide.
 using LtKey = std::tuple<int, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
 
+// v0.22 FP8_FUSED_MMA decision key: (device, rows, n, k, v22 mode). Per epilogue mode because the costs differ per
+// mode: the cuBLASLt side of HcWrite (+ y_discard) pays a separate epilogue kernel re-reading raw / y plus the dense y store
+// that the fused kHcDropY kernel skips, so a plain-y decision must not leak into HcWrite calls of the same shape (or
+// vice versa). Consequence: plain and fused (HcWrite / hc_mix) calls of one shape may take different GEMMs, so they
+// agree within <= 2 BF16 ULP rather than bitwise once autotuning (rows >= kFp8AutotuneMinRows) is live.
+using V22Key = std::tuple<int, uint32_t, uint32_t, uint32_t, uint32_t>;
+
 struct LtState {
     std::mutex                                     mu;
     std::map<int, cublasLtHandle_t>                handles;
     std::map<std::pair<int, uintptr_t>, LtWorkspace> workspaces;
     std::map<LtKey, LtAlgo>                        algos;
     std::map<int, LtWorkspace>                     scrubs; // v0.17: per-device kFp8ColdScrubBytes L2 scrub buffer
+    std::map<V22Key, bool>                         v22;    // v0.22: true => fused v22 beat cuBLASLt (+ epilogue)
 };
 
 LtState& lt_state() {
@@ -2401,6 +2821,457 @@ Status time_raw_with_epilogue(cudaStream_t st, const LtDescs& d, const LtPrepare
     return Status::Ok();
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// v0.22 FP8_FUSED_MMA host side.
+// ---------------------------------------------------------------------------------------------------------------
+
+// Set while fp8row_gemm_mma must not consider v22 on this thread: the cuBLASLt baseline timed by v22_tune (recursive
+// fp8row_gemm_mma calls) and prewarm_fp8row_gemm's temp-buffer tune (the fused-vs-cuBLASLt decision is taken on the
+// first real eager call of a shape, in that call's epilogue mode).
+thread_local bool t_v22_inhibit = false;
+
+struct V22Inhibit {
+    bool prev;
+    V22Inhibit() : prev(t_v22_inhibit) { t_v22_inhibit = true; }
+    ~V22Inhibit() { t_v22_inhibit = prev; }
+    V22Inhibit(const V22Inhibit&)            = delete;
+    V22Inhibit& operator=(const V22Inhibit&) = delete;
+};
+
+// STATOR_V22_FP8_FUSED_FORCE (test-only ENABLE flag, re-read live): truthy spellings only.
+inline bool v22_force_enabled() noexcept {
+    return env_value_truthy(std::getenv(kFp8FusedMmaV22ForceEnv));
+}
+
+// Device compute capability >= 8.9 (FP8 mma.sync). Hardware property cached per device id (env flags never cached).
+bool v22_device_ok() noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    static constexpr int    kMaxCachedDevs = 16;
+    static std::atomic<int> s_cc_plus_one[kMaxCachedDevs]{};
+    if (dev >= 0 && dev < kMaxCachedDevs) {
+        const int cached = s_cc_plus_one[dev].load(std::memory_order_relaxed);
+        if (cached > 0) {
+            return (cached - 1) >= 89;
+        }
+    }
+    int maj = 0;
+    int mnr = 0;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    const int cc = maj * 10 + mnr;
+    if (dev >= 0 && dev < kMaxCachedDevs) {
+        s_cc_plus_one[dev].store(cc + 1, std::memory_order_relaxed);
+    }
+    return cc >= 89;
+}
+
+struct V22Plan {
+    uint32_t     mode = kV22Plain;
+    uint32_t     wm   = 2u;
+    uint32_t     gx   = 1u;
+    uint32_t     gy   = 1u;
+    Qw4V22Params p{};
+};
+
+// Pure host eligibility + launch geometry (touches nothing). y_discard = the caller's EFFECTIVE flag (already gated on
+// hc_epi_v2_enabled() && hc_fuse). False => v22 cannot run this call (shape / alignment / view size / aliasing).
+bool v22_plan(const Fp8RowGemvArgs& a, bool y_discard, V22Plan* pl) noexcept {
+    if (a.out_f32 || a.rows < kMmaMinRows || a.rows > 65535u || a.n == 0u || a.k == 0u || (a.n % 16u) != 0u ||
+        (a.k % 16u) != 0u) {
+        return false;
+    }
+    const uint64_t rows = a.rows;
+    const uint32_t xs   = or_default(a.x_stride, a.k);
+    const uint32_t ys   = or_default(a.y_stride, a.n);
+    const uint32_t hs   = or_default(a.hc_row_stride, a.hc_count * a.n);
+    const uint32_t is   = or_default(a.inj_stride, a.hc_count);
+    if (!has(a.w, uint64_t(a.n) * a.k) || (a.w.dev_addr % 16u) != 0u || !has(a.x_fp8, rows * a.k) ||
+        (a.x_fp8.dev_addr % 16u) != 0u || !has(a.x_scale, rows * 4u) || (a.x_scale.dev_addr % 4u) != 0u ||
+        !has(a.row_scale, uint64_t(a.n) * 4u) || (a.row_scale.dev_addr % 4u) != 0u) {
+        return false;
+    }
+    if (!a.prequantized_x && (xs < a.k || !has(a.x, span(a.rows, xs, a.k, 2u)) || (a.x.dev_addr % 2u) != 0u)) {
+        return false;
+    }
+    uint32_t mode = kV22Plain;
+    if (a.hc_mix_fuse) {
+        if (a.hc_fuse || a.hc_mix_count != 4u || a.hc_mix_d_model == 0u || (a.hc_mix_d_model % 8u) != 0u ||
+            a.n != 4u * a.hc_mix_d_model) {
+            return false;
+        }
+        mode = a.hc_mix_from_rs ? kV22MixFromRs : kV22MixNormed;
+    } else if (a.hc_fuse) {
+        if (a.hc_count != 4u) {
+            return false;
+        }
+        mode = y_discard ? kV22HcDropY : kV22HcKeepY;
+    }
+    const bool write_y = mode == kV22Plain || mode == kV22HcKeepY;
+    const bool hc      = mode == kV22HcKeepY || mode == kV22HcDropY;
+    const bool mix     = mode == kV22MixNormed || mode == kV22MixFromRs;
+
+    // Read-only inputs every CTA streams; no output may alias any of them (or another output).
+    uint64_t in_a[7]  = {a.x_fp8.dev_addr, a.x_scale.dev_addr, a.w.dev_addr, a.row_scale.dev_addr, 0u, 0u, 0u};
+    uint64_t in_b[7]  = {rows * a.k, rows * 4u, uint64_t(a.n) * a.k, uint64_t(a.n) * 4u, 0u, 0u, 0u};
+    uint32_t n_in     = 4u;
+    uint64_t out_a[2] = {0u, 0u};
+    uint64_t out_b[2] = {0u, 0u};
+    uint32_t n_out    = 0u;
+    if (write_y) {
+        if (ys < a.n || !has(a.y, span(a.rows, ys, a.n, 2u)) || (a.y.dev_addr % 2u) != 0u) {
+            return false;
+        }
+        out_a[n_out]   = a.y.dev_addr;
+        out_b[n_out++] = span(a.rows, ys, a.n, 2u);
+    }
+    if (hc) {
+        const uint64_t hb = span(a.rows, hs, 4u * a.n, 2u);
+        const uint64_t ib = span(a.rows, is, 4u, 2u);
+        if (hs < 4u * a.n || is < 4u || !has(a.hc_x, hb) || !has(a.hc_inj, ib) || (a.hc_x.dev_addr % 2u) != 0u ||
+            (a.hc_inj.dev_addr % 2u) != 0u) {
+            return false;
+        }
+        out_a[n_out]   = a.hc_x.dev_addr;
+        out_b[n_out++] = hb;
+        in_a[n_in]     = a.hc_inj.dev_addr;
+        in_b[n_in++]   = ib;
+    }
+    if (mix) {
+        const uint64_t ob = rows * a.hc_mix_d_model * 2u;
+        const uint64_t xb = rows * a.n * 2u;
+        if (!has(a.hc_mix_out, ob) || (a.hc_mix_out.dev_addr % 4u) != 0u) {
+            return false;
+        }
+        if (a.hc_mix_from_rs) {
+            if (!has(a.hc_mix_x, xb) || !has(a.hc_mix_rs, rows * 16u) || !has(a.hc_mix_w_norm, uint64_t(a.n) * 2u) ||
+                (a.hc_mix_x.dev_addr % 4u) != 0u || (a.hc_mix_rs.dev_addr % 4u) != 0u ||
+                (a.hc_mix_w_norm.dev_addr % 4u) != 0u) {
+                return false;
+            }
+            in_a[n_in]   = a.hc_mix_x.dev_addr;
+            in_b[n_in++] = xb;
+            in_a[n_in]   = a.hc_mix_rs.dev_addr;
+            in_b[n_in++] = rows * 16u;
+            in_a[n_in]   = a.hc_mix_w_norm.dev_addr;
+            in_b[n_in++] = uint64_t(a.n) * 2u;
+        } else {
+            if (!has(a.hc_mix_normed, xb) || (a.hc_mix_normed.dev_addr % 4u) != 0u) {
+                return false;
+            }
+            in_a[n_in]   = a.hc_mix_normed.dev_addr;
+            in_b[n_in++] = xb;
+        }
+        out_a[n_out]   = a.hc_mix_out.dev_addr;
+        out_b[n_out++] = ob;
+    }
+    for (uint32_t o = 0u; o < n_out; ++o) {
+        for (uint32_t i = 0u; i < n_in; ++i) {
+            if (ranges_overlap(out_a[o], out_b[o], in_a[i], in_b[i])) {
+                return false;
+            }
+        }
+        for (uint32_t o2 = o + 1u; o2 < n_out; ++o2) {
+            if (ranges_overlap(out_a[o], out_b[o], out_a[o2], out_b[o2])) {
+                return false;
+            }
+        }
+    }
+
+    V22Plan        r{};
+    Qw4V22Params&  p = r.p;
+    p.x_fp8          = a.x_fp8.dev_ptr<const uint8_t>();
+    p.x_scale        = a.x_scale.dev_ptr<const float>();
+    p.w              = a.w.dev_ptr<const uint8_t>();
+    p.row_scale      = a.row_scale.dev_ptr<const float>();
+    p.y              = write_y ? a.y.dev_ptr<uint16_t>() : nullptr;
+    p.hc_x           = hc ? a.hc_x.dev_ptr<uint16_t>() : nullptr;
+    p.hc_inj         = hc ? a.hc_inj.dev_ptr<const uint16_t>() : nullptr;
+    p.mix_normed     = (mix && !a.hc_mix_from_rs) ? a.hc_mix_normed.dev_ptr<const uint16_t>() : nullptr;
+    p.mix_x          = (mix && a.hc_mix_from_rs) ? a.hc_mix_x.dev_ptr<const uint16_t>() : nullptr;
+    p.mix_rs         = (mix && a.hc_mix_from_rs) ? a.hc_mix_rs.dev_ptr<const float>() : nullptr;
+    p.mix_wn         = (mix && a.hc_mix_from_rs) ? a.hc_mix_w_norm.dev_ptr<const uint16_t>() : nullptr;
+    p.mix_out        = mix ? a.hc_mix_out.dev_ptr<uint16_t>() : nullptr;
+    p.rows           = a.rows;
+    p.n              = a.n;
+    p.k              = a.k;
+    p.y_stride       = ys;
+    p.hc_row_stride  = hs;
+    p.inj_stride     = is;
+    p.d_model        = mix ? a.hc_mix_d_model : 0u;
+    p.y_pair         = (write_y && (a.y.dev_addr % 4u) == 0u && (ys % 2u) == 0u) ? 1u : 0u;
+    p.hc_pair        = (hc && (a.hc_x.dev_addr % 4u) == 0u && (hs % 2u) == 0u) ? 1u : 0u;
+    r.mode           = mode;
+    r.gx             = mix ? q4::qw4_ceil_div(a.hc_mix_d_model, kV22MixBD) : q4::qw4_ceil_div(a.n, kV22BN);
+    // BM = 32 (128 threads) when BM = 64 would leave fewer than 2 CTAs per SM (48 SMs on GB10).
+    r.wm             = (uint64_t(r.gx) * q4::qw4_ceil_div(a.rows, 64u) < 96u) ? 1u : 2u;
+    r.gy             = q4::qw4_ceil_div(a.rows, 32u * r.wm);
+    *pl              = r;
+    return true;
+}
+
+template <uint32_t kMode>
+void v22_enqueue(cudaStream_t st, const V22Plan& pl) {
+    const dim3 grid(pl.gx, pl.gy);
+    if (pl.wm == 1u) {
+        qw4_fp8row_mma_fused_v22<kMode, 1u><<<grid, dim3(128), 0, st>>>(pl.p);
+    } else {
+        qw4_fp8row_mma_fused_v22<kMode, 2u><<<grid, dim3(256), 0, st>>>(pl.p);
+    }
+}
+
+// Enqueues the fused kernel (x_fp8 / x_scale must already hold the quantized activations). count = final dispatch
+// (bumps the per-mode launch counter on success); timing reps pass false.
+Status v22_launch(cudaStream_t st, const V22Plan& pl, bool count) {
+    switch (pl.mode) {
+    case kV22Plain: v22_enqueue<kV22Plain>(st, pl); break;
+    case kV22HcKeepY: v22_enqueue<kV22HcKeepY>(st, pl); break;
+    case kV22HcDropY: v22_enqueue<kV22HcDropY>(st, pl); break;
+    case kV22MixNormed: v22_enqueue<kV22MixNormed>(st, pl); break;
+    default: v22_enqueue<kV22MixFromRs>(st, pl); break;
+    }
+    if (!count) {
+        return last_launch("qw4_fp8row_mma_fused_v22 (autotune)");
+    }
+    std::atomic<uint64_t>& ctr = (pl.mode == kV22Plain)                            ? g_v22_plain_launches
+                                 : (pl.mode == kV22HcKeepY || pl.mode == kV22HcDropY) ? g_v22_hc_launches
+                                                                                      : g_v22_mix_launches;
+    return counted_launch(ctr, "qw4_fp8row_mma_fused_v22");
+}
+
+// Mean ms per rep of `run`, with the SAME metric autotune_lt_cands uses (cold-L2 scrub per rep when FP8_COLD_TUNE is
+// on and the scrub buffer exists, else back-to-back hot reps divided by the rep count).
+template <typename F>
+Status v22_time(cudaStream_t st, const CudaEventPair& ev, F& run, float* ms_per_rep) {
+    constexpr int kReps = 3;
+    if (fp8_cold_tune_enabled()) {
+        void* const scrub = cold_scrub_buffer();
+        if (scrub != nullptr) {
+            return time_cold_reps(st, ev, scrub, kReps, run, ms_per_rep);
+        }
+    }
+    *ms_per_rep    = 1.0e30f;
+    cudaError_t ce = cudaEventRecord(ev.e0, st);
+    if (ce != cudaSuccess) {
+        return cuda_status(ce, "fp8row_gemm_mma: v22 cudaEventRecord");
+    }
+    for (int rep = 0; rep < kReps; ++rep) {
+        const Status rs = run();
+        if (!rs.ok()) {
+            return rs;
+        }
+    }
+    ce = cudaEventRecord(ev.e1, st);
+    if (ce == cudaSuccess) {
+        ce = cudaEventSynchronize(ev.e1);
+    }
+    float ms = 0.0f;
+    if (ce == cudaSuccess) {
+        ce = cudaEventElapsedTime(&ms, ev.e0, ev.e1);
+    }
+    if (ce != cudaSuccess) {
+        return cuda_status(ce, "fp8row_gemm_mma: v22 autotune event");
+    }
+    *ms_per_rep = ms / float(kReps);
+    return Status::Ok();
+}
+
+// Temporary device scratch of v22_tune: the stream is synchronised before cudaFree on every exit path.
+struct V22TuneTemp {
+    cudaStream_t st  = nullptr;
+    void*        ptr = nullptr;
+    V22TuneTemp() = default;
+    ~V22TuneTemp() {
+        if (ptr != nullptr) {
+            (void)cudaStreamSynchronize(st);
+            (void)cudaFree(ptr);
+        }
+    }
+    V22TuneTemp(const V22TuneTemp&)            = delete;
+    V22TuneTemp& operator=(const V22TuneTemp&) = delete;
+};
+
+// HcWrite head-to-head on DISJOINT dummy buffers (hc_x is read-modify-write and must be applied exactly once by the
+// real call; with y_discard the caller's y must not be written either). Redirects b.y / b.hc_x / b.hc_inj (dense
+// strides) and b.raw_f32 (only when `a` has a usable one, so the baseline takes the same cuBLASLt route) to zeroed
+// 256 B-aligned slices of either
+//   (A) a temp cudaMalloc at the exact a.rows when that footprint is <= kFp8ColdScrubBytes, or
+//   (B) a.raw_f32 itself (fp8row_gemm_mma scratch: [rows, n] F32 = 4 rows * n bytes, ~0.28 rows of the 14 n + 8 B/row
+//       dummy set) for the largest m_sub (multiple of 64) >= kFp8AutotuneMinRows that fits, when a.raw_f32 overlaps no
+//       other view of the call (DRAM-bound cold-L2 regime: 9344 rows at rows = 32768, n = 2048), else
+//   (C) a temp cudaMalloc of kFp8AutotuneMinRows rows (so the cuBLASLt baseline still autotunes; capped at
+//       kFp8PrewarmTuneMaxBytes).
+// b.x_fp8 / b.x_scale become the first m_sub rows of the (read-only, already quantized) activations. False => untimed.
+bool v22_hc_tune_buffers(cudaStream_t st, const Fp8RowGemvArgs& a, Fp8RowGemvArgs* b, V22TuneTemp* tmp) {
+    const bool     has_raw = a.raw_f32.valid() && (a.raw_f32.dev_addr % 16u) == 0u;
+    const uint64_t n       = a.n;
+    const auto     up      = [](uint64_t v) { return (v + 255u) & ~uint64_t(255u); };
+    const auto     need    = [&](uint64_t m) {
+        return (has_raw ? up(m * n * 4u) : 0u) + up(m * n * 2u) + up(m * n * 8u) + up(m * 8u);
+    };
+    uint64_t m    = a.rows; // (A) unless the footprint exceeds kFp8ColdScrubBytes
+    uint64_t base = 0u;     // 256 B-aligned device address of the dummy set (0 => temp cudaMalloc below)
+    if (need(m) > kFp8ColdScrubBytes) {
+        uint64_t m_carve = 0u;
+        if (has_raw) {
+            const uint64_t ra  = a.raw_f32.dev_addr;
+            const uint64_t rsz = a.raw_f32.size;
+            const uint32_t xs  = or_default(a.x_stride, a.k);
+            const uint32_t ys  = or_default(a.y_stride, a.n);
+            const uint32_t hs  = or_default(a.hc_row_stride, a.hc_count * a.n);
+            const uint32_t is  = or_default(a.inj_stride, a.hc_count);
+            const bool     disjoint =
+                !ranges_overlap(ra, rsz, a.y.dev_addr, span(a.rows, ys, a.n, 2u)) &&
+                !ranges_overlap(ra, rsz, a.hc_x.dev_addr, span(a.rows, hs, a.hc_count * a.n, 2u)) &&
+                !ranges_overlap(ra, rsz, a.hc_inj.dev_addr, span(a.rows, is, a.hc_count, 2u)) &&
+                !ranges_overlap(ra, rsz, a.x_fp8.dev_addr, uint64_t(a.rows) * a.k) &&
+                !ranges_overlap(ra, rsz, a.x_scale.dev_addr, uint64_t(a.rows) * 4u) &&
+                !ranges_overlap(ra, rsz, a.w.dev_addr, n * a.k) &&
+                !ranges_overlap(ra, rsz, a.row_scale.dev_addr, n * 4u) &&
+                (a.prequantized_x || !ranges_overlap(ra, rsz, a.x.dev_addr, span(a.rows, xs, a.k, 2u)));
+            const uint64_t start = up(ra);
+            const uint64_t slack = (start - ra) + 4u * 256u; // leading alignment + per-slice round-up
+            if (disjoint && rsz > slack) {
+                uint64_t mc = (rsz - slack) / (14u * n + 8u);
+                mc          = std::min<uint64_t>(mc, a.rows) & ~uint64_t(63u);
+                while (mc >= kFp8AutotuneMinRows && (start - ra) + need(mc) > rsz) {
+                    mc -= 64u;
+                }
+                if (mc >= kFp8AutotuneMinRows) {
+                    m_carve = mc;
+                    base    = start; // (B)
+                }
+            }
+        }
+        if (m_carve != 0u) {
+            m = m_carve;
+        } else {
+            m = std::min<uint64_t>(a.rows, kFp8AutotuneMinRows); // (C)
+            if (need(m) > kFp8PrewarmTuneMaxBytes) {
+                return false;
+            }
+        }
+    }
+    const uint64_t total = need(m);
+    if (base == 0u) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, static_cast<size_t>(total)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        tmp->st  = st;
+        tmp->ptr = p;
+        base     = reinterpret_cast<uintptr_t>(p);
+    }
+    if (cudaMemsetAsync(reinterpret_cast<void*>(static_cast<uintptr_t>(base)), 0, static_cast<size_t>(total), st) !=
+        cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    const auto bv = [](uint64_t addr, uint64_t bytes) { return BufferView{nullptr, 0u, bytes, nullptr, addr}; };
+    uint64_t   off = base;
+    if (has_raw) {
+        b->raw_f32 = bv(off, m * n * 4u);
+        off += up(m * n * 4u);
+    } else {
+        b->raw_f32 = BufferView{};
+    }
+    b->y = bv(off, m * n * 2u);
+    off += up(m * n * 2u);
+    b->hc_x = bv(off, m * n * 8u);
+    off += up(m * n * 8u);
+    b->hc_inj        = bv(off, m * 8u);
+    b->rows          = static_cast<uint32_t>(m);
+    b->x_fp8         = a.x_fp8.slice(0u, m * a.k);
+    b->x_scale       = a.x_scale.slice(0u, m * 4u);
+    b->y_stride      = 0u;
+    b->hc_row_stride = 0u;
+    b->inj_stride    = 0u;
+    b->hc_count      = 4u;
+    return true;
+}
+
+// One-time (per V22Key = (device, rows, n, k, mode)) head-to-head: the existing fp8row_gemm_mma path (cuBLASLt
+// OUTER_VEC / raw + epilogue, with its own autotune absorbed by a warm-up call) vs the fused kernel, both on `a`'s
+// already-quantized activations and in the call's REAL epilogue mode. Called only from non-capturing eager calls with
+// autotune on. *use = v22 strictly faster (margin kFp8AutotuneMargin). Plain y and hc_mix output are write-only and
+// timed in place (the real call rewrites them right after). HcWrite (y kept or discarded) is timed with the real
+// HcWrite epilogue + y_discard on disjoint dummy buffers (v22_hc_tune_buffers): the caller's hc_x is updated exactly
+// once (by the real call) and its y is never touched here. Not recorded (=> *use false, re-evaluated next call) when
+// the shape cannot be timed safely or the existing path declines (v22 never adds coverage).
+Status v22_tune(CudaStream& s, cudaStream_t st, int dev, const Fp8RowGemvArgs& a, const V22Plan& pl, bool* use) {
+    *use             = false;
+    Fp8RowGemvArgs b = a;
+    b.prequantized_x = true;
+    V22Plan     tp   = pl;
+    V22TuneTemp tmp;
+    if (a.hc_fuse) {
+        if (!v22_hc_tune_buffers(st, a, &b, &tmp) || !v22_plan(b, pl.mode == kV22HcDropY, &tp) || tp.mode != pl.mode) {
+            return Status::Ok();
+        }
+    }
+    CudaEventPair ev;
+    Status        es = ev.init();
+    if (!es.ok()) {
+        return es;
+    }
+    const V22Inhibit inhibit; // the baseline below is the pre-v22 fp8row_gemm_mma
+    bool             handled  = false;
+    auto             run_base = [&]() -> Status {
+        Status be = Status::Ok();
+        handled   = fp8row_gemm_mma(s, b, &be);
+        return be;
+    };
+    auto run_v22 = [&]() -> Status { return v22_launch(st, tp, false); };
+    es           = run_base(); // warm-up: absorbs the cuBLASLt plan autotune of this shape
+    if (!es.ok()) {
+        return es;
+    }
+    if (!handled) {
+        return Status::Ok();
+    }
+    es = run_v22();
+    if (!es.ok()) {
+        return es;
+    }
+    float base_ms = 0.0f;
+    float v22_ms  = 0.0f;
+    es            = v22_time(st, ev, run_base, &base_ms);
+    if (es.ok()) {
+        es = v22_time(st, ev, run_v22, &v22_ms);
+    }
+    if (!es.ok()) {
+        return es;
+    }
+    if (!handled) {
+        return Status::Ok();
+    }
+    *use = v22_ms < base_ms * kFp8AutotuneMargin;
+    {
+        LtState&                    S = lt_state();
+        std::lock_guard<std::mutex> lk(S.mu);
+        S.v22[V22Key{dev, a.rows, a.n, a.k, pl.mode}] = *use;
+    }
+    if (tune_log_enabled()) {
+        static constexpr const char* kModeName[] = {"plain", "hc_keep_y", "hc_drop_y", "hc_mix_normed", "hc_mix_rs"};
+        std::fprintf(stderr,
+                     "[stator fp8 v22] rows=%u n=%u k=%u mode=%s timed_rows=%u%s %s cublaslt_ms=%.4f v22_ms=%.4f "
+                     "-> %s\n",
+                     static_cast<unsigned>(a.rows), static_cast<unsigned>(a.n), static_cast<unsigned>(a.k),
+                     kModeName[pl.mode < 5u ? pl.mode : 0u], static_cast<unsigned>(b.rows),
+                     a.hc_fuse ? " (dummy hc_x / y)" : "", fp8_cold_tune_enabled() ? "cold-L2" : "hot-L2",
+                     static_cast<double>(base_ms),
+                     static_cast<double>(v22_ms), *use ? "v22" : "cublaslt");
+    }
+    return Status::Ok();
+}
+
 #undef QW4F_LT
 
 #define QW4FM_REQUIRE(cond, msg)         \
@@ -2464,6 +3335,32 @@ bool fp8_tune_log_enabled() noexcept {
 bool hc_epi_v2_enabled() noexcept {
     const char* v = std::getenv(kHcEpiV2DisableEnv);
     return !(v != nullptr && v[0] != '\0' && v[0] != '0');
+}
+
+bool fp8_fused_mma_v22_enabled() noexcept {
+    const char* v = std::getenv(kFp8FusedMmaV22DisableEnv);
+    return !(v != nullptr && v[0] != '\0' && v[0] != '0');
+}
+
+bool fp8row_gemm_fused_v22(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
+    reset(err);
+    if (!fp8_fused_mma_v22_enabled() || !tc_fp8_enabled() || a.out_f32 || a.rows < kMmaMinRows) {
+        return false;
+    }
+    // Same effective y_discard as fp8row_gemm_mma (honoured only on the HC_EPI_V2 hc_fuse BF16 path).
+    const bool v20       = hc_epi_v2_enabled();
+    const bool y_discard = v20 && a.y_discard && a.hc_fuse;
+    V22Plan    pl;
+    if (!v22_plan(a, y_discard, &pl) || !v22_device_ok()) {
+        return false; // nothing touched
+    }
+    const cudaStream_t st = as_stream(s.raw_stream());
+    if (!a.prequantized_x) {
+        QW4FM_TRY(launch_quant(st, a.x.dev_ptr<const uint16_t>(), a.x_fp8.dev_ptr<uint8_t>(), a.x_scale.dev_ptr<float>(),
+                               a.rows, a.k, or_default(a.x_stride, a.k), v20));
+    }
+    QW4FM_TRY(v22_launch(st, pl, true));
+    return true;
 }
 
 bool hc_norm_quant_inj(CudaStream& s, const HcNormQuantInjArgs& a, Status* err) {
@@ -2667,6 +3564,7 @@ bool prewarm_fp8row_gemm(CudaStream& s, uint32_t rows, uint32_t n, uint32_t k, S
         ga.n              = n;
         ga.k              = k;
         ga.prequantized_x = true;
+        const V22Inhibit no_v22; // v0.22: the fused-vs-cuBLASLt decision is taken by the first real call (its mode)
         ok = fp8row_gemm_mma(s, ga, &ts); // tunes OUTER_VEC + the raw alternative (or raw BF16 / raw F32) cold
     } else {
         ts = cuda_status(fe, "prewarm_fp8row_gemm: cudaMemsetAsync");
@@ -2796,6 +3694,62 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
     if (a.hc_mix_fuse && !use_raw_bf16) {
         return false; // hc_mix_fuse requires raw BF16 path cleanly before touching anything
     }
+
+    // ---- v0.22 FP8_FUSED_MMA (STATOR_NO_V22_FP8_FUSED_MMA re-read live on every call; never cached) -------------
+    // v22 only REPLACES the default v0.21 pipeline: it is considered only while the OUTER_VEC and raw-BF16 legacy paths
+    // are enabled (their rollback flags keep pinning the legacy kernels bit for bit) and only for calls that path
+    // would handle (plain / HcWrite: OUTER_VEC-eligible or raw_f32 present; hc_mix: the raw-BF16 path above).
+    // Selection: STATOR_V22_FP8_FUSED_FORCE (test-only) => always; else only when autotuning rows
+    // (>= kFp8FusedMmaV22AutoMinRows = 512, autotune on; rows < 512 stay bit-identical on cuBLASLt) and the cached per-(device, rows, n, k, mode) head-to-head says v22 is strictly faster. The cache is consulted
+    // only after these live checks, so a rollback flag set at any time wins immediately over a cached "v22" decision.
+    if (!t_v22_inhibit && fp8_fused_mma_v22_enabled() && outervec_fp8_enabled() && raw_bf16_enabled()) {
+        const bool lt_handles = a.hc_mix_fuse ? use_raw_bf16
+                                              : (has_raw_f32 || (QW4F_HAVE_OUTER_VEC != 0 && !a.out_f32 &&
+                                                                 (a.row_scale.dev_addr % 16u) == 0u &&
+                                                                 (a.x_scale.dev_addr % 16u) == 0u));
+        V22Plan    pl;
+        if (lt_handles && v22_plan(a, y_discard, &pl) && v22_device_ok()) {
+            bool use_v22 = v22_force_enabled();
+            if (!use_v22 && autotune && a.rows >= kFp8FusedMmaV22AutoMinRows) {
+                int dev = 0;
+                if (cudaGetDevice(&dev) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    dev = -1;
+                }
+                int cached = -1; // -1 untuned, 0 cuBLASLt, 1 v22
+                {
+                    LtState&                    S = lt_state();
+                    std::lock_guard<std::mutex> lk(S.mu);
+                    const auto                  it = S.v22.find(V22Key{dev, a.rows, a.n, a.k, pl.mode});
+                    if (it != S.v22.end()) {
+                        cached = it->second ? 1 : 0;
+                    }
+                }
+                if (cached >= 0) {
+                    use_v22 = cached == 1;
+                } else if (can_autotune && dev >= 0) {
+                    // Capturing streams never tune (cudaEventSynchronize is illegal there): they take the existing
+                    // path, unrecorded, and the next eager call decides.
+                    if (!quantized) {
+                        QW4FM_TRY(launch_quant(st, a.x.dev_ptr<const uint16_t>(), a.x_fp8.dev_ptr<uint8_t>(),
+                                               a.x_scale.dev_ptr<float>(), a.rows, a.k, xs, v20));
+                        quantized = true;
+                    }
+                    QW4FM_TRY(v22_tune(s, st, dev, a, pl, &use_v22));
+                }
+            }
+            if (use_v22) {
+                if (!quantized) {
+                    QW4FM_TRY(launch_quant(st, a.x.dev_ptr<const uint16_t>(), a.x_fp8.dev_ptr<uint8_t>(),
+                                           a.x_scale.dev_ptr<float>(), a.rows, a.k, xs, v20));
+                    quantized = true;
+                }
+                QW4FM_TRY(v22_launch(st, pl, true));
+                return true;
+            }
+        }
+    }
+
     bool raw_inplace = false;
     if (use_raw_bf16 && !a.hc_mix_fuse) {
         // y is D itself only when 16B aligned with ldc = y_stride a multiple of 8 BF16 (16B rows) and disjoint from
@@ -3153,6 +4107,7 @@ void release_resources() noexcept {
     }
     S.handles.clear();
     S.algos.clear();
+    S.v22.clear();
     (void)cudaGetLastError();
 }
 
@@ -3305,6 +4260,48 @@ void fp8row_v20_launch_counts_for_test(uint64_t* epi, uint64_t* hnq, uint64_t* q
     }
     if (quant != nullptr) {
         *quant = g_v20_quant_launches.load(std::memory_order_relaxed);
+    }
+}
+
+Status fp8row_v22_func_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t cap, uint32_t* n) {
+    uint32_t cnt = 0u;
+    Status   st  = Status::Ok();
+    // Order is part of the test contract: modes plain, hc_keep_y, hc_drop_y, hc_mix_normed, hc_mix_rs; each kWM 1, 2.
+    probe_attrs_fp8row(qw4_fp8row_mma_fused_v22<kV22Plain, 1u>, "qw4_fp8row_mma_fused_v22<plain, 1>", local_bytes,
+                       num_regs, cap, &cnt, &st);
+    probe_attrs_fp8row(qw4_fp8row_mma_fused_v22<kV22Plain, 2u>, "qw4_fp8row_mma_fused_v22<plain, 2>", local_bytes,
+                       num_regs, cap, &cnt, &st);
+    probe_attrs_fp8row(qw4_fp8row_mma_fused_v22<kV22HcKeepY, 1u>, "qw4_fp8row_mma_fused_v22<hc_keep_y, 1>",
+                       local_bytes, num_regs, cap, &cnt, &st);
+    probe_attrs_fp8row(qw4_fp8row_mma_fused_v22<kV22HcKeepY, 2u>, "qw4_fp8row_mma_fused_v22<hc_keep_y, 2>",
+                       local_bytes, num_regs, cap, &cnt, &st);
+    probe_attrs_fp8row(qw4_fp8row_mma_fused_v22<kV22HcDropY, 1u>, "qw4_fp8row_mma_fused_v22<hc_drop_y, 1>",
+                       local_bytes, num_regs, cap, &cnt, &st);
+    probe_attrs_fp8row(qw4_fp8row_mma_fused_v22<kV22HcDropY, 2u>, "qw4_fp8row_mma_fused_v22<hc_drop_y, 2>",
+                       local_bytes, num_regs, cap, &cnt, &st);
+    probe_attrs_fp8row(qw4_fp8row_mma_fused_v22<kV22MixNormed, 1u>, "qw4_fp8row_mma_fused_v22<hc_mix_normed, 1>",
+                       local_bytes, num_regs, cap, &cnt, &st);
+    probe_attrs_fp8row(qw4_fp8row_mma_fused_v22<kV22MixNormed, 2u>, "qw4_fp8row_mma_fused_v22<hc_mix_normed, 2>",
+                       local_bytes, num_regs, cap, &cnt, &st);
+    probe_attrs_fp8row(qw4_fp8row_mma_fused_v22<kV22MixFromRs, 1u>, "qw4_fp8row_mma_fused_v22<hc_mix_rs, 1>",
+                       local_bytes, num_regs, cap, &cnt, &st);
+    probe_attrs_fp8row(qw4_fp8row_mma_fused_v22<kV22MixFromRs, 2u>, "qw4_fp8row_mma_fused_v22<hc_mix_rs, 2>",
+                       local_bytes, num_regs, cap, &cnt, &st);
+    if (n != nullptr) {
+        *n = cnt;
+    }
+    return st;
+}
+
+void fp8row_v22_launch_counts_for_test(uint64_t* plain, uint64_t* hc_write, uint64_t* hc_mix) {
+    if (plain != nullptr) {
+        *plain = g_v22_plain_launches.load(std::memory_order_relaxed);
+    }
+    if (hc_write != nullptr) {
+        *hc_write = g_v22_hc_launches.load(std::memory_order_relaxed);
+    }
+    if (hc_mix != nullptr) {
+        *hc_mix = g_v22_mix_launches.load(std::memory_order_relaxed);
     }
 }
 

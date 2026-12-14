@@ -22,6 +22,8 @@
 //   prefill kernels: qw4_bf16_to_fp8_row_reg, qw4_hc_norm_quant_inj, qw4_fp8row_epilogue_bf16_vec8_v2 (+ y store).
 //   STATOR_NO_V21_GDN_REC_NORM (same spelling; re-read live) disables fused qw4_gdn_recurrent_norm_v21.
 //   STATOR_NO_V21_GDN_NORM_QUANT (same spelling; re-read live) disables fused prefill qw4_gdn_rmsnorm_gated_fp8_v21.
+//   STATOR_NO_V22_FP8_FUSED_MMA (same spelling; re-read live) disables the fused FP8 GEMM + epilogue kernel
+//   qw4_fp8row_mma_fused_v22 (fp8row_gemm_mma then always runs cuBLASLt + the v0.20 epilogues).
 
 #include "stator/cuda_ctx.hpp"
 #include "stator/types.hpp"
@@ -43,6 +45,9 @@ inline constexpr const char* kFp8TuneLogEnv         = "STATOR_FP8_TUNE_LOG";    
 inline constexpr const char* kHcEpiV2DisableEnv      = "STATOR_NO_V20_HC_EPI_V2";      // v0.20 prefill HC / epilogue V2 rollback
 inline constexpr const char* kGdnRecNormDisableEnv   = "STATOR_NO_V21_GDN_REC_NORM";   // v0.21 GDN rec+norm fusion rollback
 inline constexpr const char* kGdnNormQuantDisableEnv = "STATOR_NO_V21_GDN_NORM_QUANT"; // v0.21 GDN prefill norm+FP8 quant rollback
+inline constexpr const char* kFp8FusedMmaV22DisableEnv = "STATOR_NO_V22_FP8_FUSED_MMA"; // v0.22 fused FP8 MMA rollback
+inline constexpr const char* kFp8FusedMmaV22ForceEnv   = "STATOR_V22_FP8_FUSED_FORCE";  // v0.22 test-only force (unset in prod)
+inline constexpr uint32_t    kFp8FusedMmaV22AutoMinRows = 512;  // v0.22 autotune min rows (< 512 stays on cuBLASLt, 0-bit legacy)
 inline constexpr uint64_t    kFp8ColdScrubBytes     = 32ull << 20; // v0.17 L2 scrub between timed reps (> GB10 L2)
 inline constexpr uint64_t    kFp8PrewarmTuneMaxBytes = 512ull << 20; // v0.17 temp-buffer cap for real-buffer prewarm tune
 
@@ -233,8 +238,51 @@ Status quantize_bf16_to_fp8_row(CudaStream& s, const BufferView& x, const Buffer
 // enqueues nothing on `s`.
 bool prewarm_fp8row_gemm(CudaStream& s, uint32_t rows, uint32_t n, uint32_t k, Status* err = nullptr);
 
-// Frees cached cuBLASLt handles / workspaces (call at engine shutdown before the CUDA context dies).
+// Frees cached cuBLASLt handles / workspaces and the v0.22 fused-vs-cuBLASLt decisions (call at engine shutdown before
+// the CUDA context dies).
 void release_resources() noexcept;
+
+// ===============================================================================================================
+// v0.22.0 FP8_FUSED_MMA (fast-math TU: qw4_fp8row_mma.cu). qw4_fp8row_mma_fused_v22 = warp-level
+// mma.sync.m16n8k32 E4M3 GEMM (cp.async 2/3-stage ring, swizzled ldmatrix) + the scaled epilogue in registers, so the
+// unscaled [rows, n] raw intermediate never round-trips DRAM. Modes: plain BF16 y, hc_fuse HcWrite (hc_count == 4, y
+// stored or y_discard), hc_mix_fuse hw.up + hc_mix (hc_mix_count == 4, normed or from_rs). Numerics: y =
+// f2bf(mul.rn(acc_f32, mul.rn(x_scale, row_scale))) from the FP32 accumulator (no BF16 rounding of the raw sum),
+// HcWrite / hc_mix element sequences identical to the v0.20 epilogues; agrees with cuBLASLt within <= 2 BF16 ULP.
+//
+// Dispatch inside fp8row_gemm_mma (v22 only ever REPLACES the default path, never adds coverage): considered while
+// STATOR_NO_V22_FP8_FUSED_MMA, STATOR_NO_V07_FP8_OUTERVEC and STATOR_NO_V14_FP8_RAW_BF16 are all unset / "0" and the
+// existing path would handle the call. Selected when STATOR_V22_FP8_FUSED_FORCE is truthy (test-only), or when
+// rows >= kFp8FusedMmaV22AutoMinRows (512; smaller calls keep the bit-exact cuBLASLt path), fp8_autotune_for_rows(rows)
+// and a one-time per-(device, rows, n, k, epilogue mode) cold-L2 head-to-head (same metric
+// as the cuBLASLt autotune) found v22 strictly faster (best * kFp8AutotuneMargin). Each mode is timed as itself:
+// HcWrite (y kept or y_discard) runs the real HcWrite epilogue on both sides, but on disjoint zeroed dummy y / hc_x /
+// hc_inj (+ raw) buffers (a <= kFp8ColdScrubBytes temp at the exact rows, else carved out of `raw_f32`, else a
+// kFp8AutotuneMinRows-row temp), so the caller's hc_x is updated exactly once and, with y_discard, its y is never
+// written by the tune; plain y / hc_mix_out are write-only and timed in place. Plain and fused calls of one shape may
+// therefore take different GEMMs (agreement <= 2 BF16 ULP, not bitwise). Capturing streams never tune. Live flags are
+// re-checked before the cache on every call.
+// ===============================================================================================================
+
+// v0.22 fused FP8 MMA enabled? STATOR_NO_V22_FP8_FUSED_MMA set && v[0] != '\0' && v[0] != '0' disables. Re-read live
+// on every call (never cached).
+bool fp8_fused_mma_v22_enabled() noexcept;
+
+// Direct fused launcher (no autotune, no cuBLASLt): quantizes x into x_fp8 / x_scale unless prequantized_x, then runs
+// qw4_fp8row_mma_fused_v22. raw_f32 is never needed nor touched. Returns false with `err` OK (nothing written) when
+// disabled (STATOR_NO_V22_FP8_FUSED_MMA / STATOR_NO_V06_FP8_DENSE_TC), out_f32, rows < kMmaMinRows or > 65535,
+// n % 16 / k % 16 != 0, hc_count / hc_mix_count != 4, x_fp8 / w not 16B aligned, BF16 views not 2B (hc_mix: 4B)
+// aligned, a view too small, or any output overlapping an input / another output. CUDA-Graph capturable.
+bool fp8row_gemm_fused_v22(CudaStream& s, const Fp8RowGemvArgs& a, Status* err = nullptr);
+
+// v0.22 cudaFuncGetAttributes probe over every qw4_fp8row_mma_fused_v22 instantiation, in this order: modes plain,
+// hc_keep_y, hc_drop_y, hc_mix_normed, hc_mix_rs, each with kWM = 1 (BM 32, (128, 4)) then kWM = 2 (BM 64, (256, 2))
+// = 10 kernels, all launch-bounded to <= 128 regs. Writes up to `cap` localSizeBytes / numRegs. Test-only.
+Status fp8row_v22_func_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t cap, uint32_t* n);
+
+// v0.22 host launch counters (successful final enqueues; autotune timing reps excluded): plain, HcWrite (y kept or
+// discarded), hc_mix (normed or from_rs). Any pointer may be null. Test-only.
+void fp8row_v22_launch_counts_for_test(uint64_t* plain, uint64_t* hc_write, uint64_t* hc_mix);
 
 // ===============================================================================================================
 // v0.21.0 GDN recurrent/norm & prefill norm/FP8-quant fusions (IEEE-strict TU: qw4_gdn_exact.cu). All rollback
