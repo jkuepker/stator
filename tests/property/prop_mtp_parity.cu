@@ -5201,6 +5201,8 @@ void prop_v22_prompt_lookup() {
     }
 }
 
+} // namespace
+
 namespace stator::qwen4 {
 void qw4_v22_prompt_lookup_counts_for_test(uint64_t* lookup_steps, uint64_t* catchup_rows, bool reset = false) noexcept;
 } // namespace stator::qwen4
