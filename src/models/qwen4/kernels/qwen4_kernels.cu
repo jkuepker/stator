@@ -12,7 +12,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -26,14 +25,6 @@ cudaError_t launch_bf16_gemv_pair(cudaStream_t s, const Qw4GemvPairParams& p, co
 // qw4_norm_hc_exact.cu (v0.11 fused NVFP4 HC up + mix; declared here because qw4_common.cuh is not this lane's file).
 cudaError_t launch_hc_up_mix_nvfp4(cudaStream_t s, const Qw4HcUpMixParams& p, const uint16_t* a, const uint8_t* w,
                                    const uint8_t* sb, const float* s_tensor, const uint16_t* nrm, uint16_t* out);
-
-// qw4_fp8b128_moe_exact.cu (v0.21.0 MoE combine V3 + y_discard; declared here like the above).
-cudaError_t launch_moe_combine_v21(cudaStream_t s, const Qw4MoeCombineParams& p, const uint16_t* y,
-                                   const int32_t* ids, const uint16_t* sh, const uint16_t* gate, uint16_t* out,
-                                   uint16_t* hc_x, const uint16_t* hc_inj, bool discard);
-cudaError_t launch_moe_combine_acc_v21(cudaStream_t s, const Qw4MoeCombineParams& p, const unsigned long long* acc,
-                                       const uint16_t* sh, const uint16_t* gate, uint16_t* out, uint16_t* hc_x,
-                                       const uint16_t* hc_inj, bool discard);
 
 // =================================================================================================================
 // Sampler kernels (contract §9.6 / roadmap §9.10 / AGENTS.md §5)
@@ -651,7 +642,7 @@ Status Qwen4Kernels::moe_combine(CudaStream& s, const MoeCombineArgs& a) const {
     const uint32_t is = or_default(a.inj_stride, a.hc_count);
     QW4_REQUIRE(a.rows > 0 && a.top_k > 0 && a.top_k <= 16 && a.d_model > 0, "moe_combine: bad shape");
     QW4_REQUIRE(has(a.y_experts, uint64_t(a.rows) * a.top_k * a.d_model * 2u), "moe_combine: y view too small");
-    QW4_REQUIRE(a.y_acc_v21 || has(a.ids, uint64_t(a.rows) * a.top_k * 4u), "moe_combine: ids view too small");
+    QW4_REQUIRE(has(a.ids, uint64_t(a.rows) * a.top_k * 4u), "moe_combine: ids view too small");
     QW4_REQUIRE(has(a.out, span(a.rows, os, a.d_model, 2)), "moe_combine: out view too small");
     if (a.has_shared) {
         QW4_REQUIRE(has(a.shared, span(a.rows, ss, a.d_model, 2)) && has(a.shared_gate, span(a.rows, gs, 1, 2)),
@@ -676,42 +667,13 @@ Status Qwen4Kernels::moe_combine(CudaStream& s, const MoeCombineArgs& a) const {
     p.hc_count      = a.hc_count;
     p.hc_row_stride = hs;
     p.inj_stride    = is;
-    const uint16_t* sh_p   = a.has_shared ? a.shared.dev_ptr<const uint16_t>() : nullptr;
-    const uint16_t* gate_p = a.has_shared ? a.shared_gate.dev_ptr<const uint16_t>() : nullptr;
-    uint16_t*       hc_p   = a.hc_fuse ? a.hc_x.dev_ptr<uint16_t>() : nullptr;
-    const uint16_t* inj_p  = a.hc_fuse ? a.hc_inj.dev_ptr<const uint16_t>() : nullptr;
-    if (a.y_acc_v21) {
-        // y_experts is the v0.21.0 fixed-point accumulator (no BF16 rows to fall back to): every precondition of
-        // qw4_moe_combine_acc_v21 is a hard requirement. The rollback flag is NOT consulted here: it is decided once by
-        // the producer (launch_nvfp4_moe_experts_mma_v21), whose *acc_mode tells the caller to set y_acc_v21.
-        QW4_REQUIRE(!a.hf_bitwise, "moe_combine: y_acc_v21 requires hf_bitwise == false");
-        QW4_REQUIRE(a.top_k <= kQw4V21MaxTopK, "moe_combine: y_acc_v21 requires top_k <= 8");
-        QW4_REQUIRE(has(a.y_experts, qw4_v21_acc_bytes(a.rows, a.d_model)), "moe_combine: y_acc_v21 view too small");
-        QW4_REQUIRE((a.d_model % 8u) == 0u && (os % 8u) == 0u && (!a.has_shared || (ss % 8u) == 0u) &&
-                        (!a.hc_fuse || (hs % 8u) == 0u),
-                    "moe_combine: y_acc_v21 requires d_model and strides % 8 == 0");
-        QW4_REQUIRE(aligned(a.y_experts, 16) && aligned(a.out, 16) && (!a.has_shared || aligned(a.shared, 16)) &&
-                        (!a.hc_fuse || aligned(a.hc_x, 16)),
-                    "moe_combine: y_acc_v21 requires 16-byte aligned y_experts / out / shared / hc_x");
-        QW4_CUDA(detail::launch_moe_combine_acc_v21(raw(s), p, a.y_experts.dev_ptr<const unsigned long long>(), sh_p,
-                                                    gate_p, a.out.dev_ptr<uint16_t>(), hc_p, inj_p,
-                                                    a.y_discard && a.hc_fuse),
-                 "moe_combine(acc_v21)");
-        return Status::Ok();
-    }
-    // y_discard is a permission (hc_fuse only), honoured only while the v0.21.0 flag is on: the rollback stores `out`.
-    const bool discard = a.y_discard && a.hc_fuse && moe_combine_v3_enabled();
-    QW4_CUDA(detail::launch_moe_combine_v21(raw(s), p, a.y_experts.dev_ptr<const uint16_t>(),
-                                            a.ids.dev_ptr<const int32_t>(), sh_p, gate_p, a.out.dev_ptr<uint16_t>(),
-                                            hc_p, inj_p, discard),
+    QW4_CUDA(detail::launch_moe_combine(raw(s), p, a.y_experts.dev_ptr<const uint16_t>(), a.ids.dev_ptr<const int32_t>(),
+                                        a.has_shared ? a.shared.dev_ptr<const uint16_t>() : nullptr,
+                                        a.has_shared ? a.shared_gate.dev_ptr<const uint16_t>() : nullptr,
+                                        a.out.dev_ptr<uint16_t>(), a.hc_fuse ? a.hc_x.dev_ptr<uint16_t>() : nullptr,
+                                        a.hc_fuse ? a.hc_inj.dev_ptr<const uint16_t>() : nullptr),
              "moe_combine");
     return Status::Ok();
-}
-
-// v0.21.0 STATOR_NO_V21_MOE_COMBINE_V3 (v0.18.0 spelling: set && != "0" disables). Re-read on every call.
-bool moe_combine_v3_enabled() noexcept {
-    const char* v = std::getenv(kMoeCombineV3DisableEnv);
-    return v == nullptr || std::strcmp(v, "0") == 0;
 }
 
 Status Qwen4Kernels::moe_layer(CudaStream& s, const MoeLayerArgs& a) const {

@@ -1179,17 +1179,9 @@ bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs
     m.d_model    = D;
     m.d_ff       = I;
     m.preserve_h = false;
-    bool acc_v21 = false;
-    if (!a.hf_bitwise) {
-        QW4N_MTRY(detail::launch_nvfp4_moe_experts_mma_v21(st, m, a.y_experts.size, &acc_v21));
-    } else {
-        QW4N_MTRY(detail::launch_nvfp4_moe_experts_mma(st, m));
-    }
-    // 6. Exact combine (ascending expert id / v0.21 commutative fixed-point acc) + shared expert gate + fused HcWrite.
-    MoeCombineArgs cb = combine_args(a);
-    cb.y_acc_v21      = acc_v21;
-    cb.y_discard      = a.y_discard && a.hc_fuse && !a.hf_bitwise;
-    QW4N_MTRY(k.moe_combine(s, cb));
+    QW4N_MTRY(detail::launch_nvfp4_moe_experts_mma(st, m));
+    // 6. Exact combine (ascending expert id) + shared expert gate + fused HcWrite: the ONLY caller-visible write.
+    QW4N_MTRY(k.moe_combine(s, combine_args(a)));
     return true;
 }
 

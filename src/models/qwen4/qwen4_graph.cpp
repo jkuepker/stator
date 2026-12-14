@@ -1316,7 +1316,6 @@ struct Qwen4Engine::Impl {
                 a.out = sc.y.view(uint64_t(r0) * D * 2u); a.hc_x = sc.X.view(uint64_t(r0) * W * 2u);
                 a.hc_inj = sc.inj.view(uint64_t(r0) * HC * 2u); a.rows = n; a.top_k = mc.top_k;
                 a.hf_bitwise = false; a.hc_fuse = true; a.hc_count = HC;
-                a.y_discard = (p.mode == Mode::Prompt);
                 return a;
             };
             if ((p.mode == Mode::Prompt || p.mode == Mode::BatchDecode) && p.rows >= nvfp4::kMmaMinRows) {

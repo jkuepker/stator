@@ -520,8 +520,6 @@ struct Nvfp4MoeLayerArgs {
     BufferView sh_gate_fp8_w, sh_gate_fp8_scale;
     BufferView sh_up_fp8_w,   sh_up_fp8_scale;
     BufferView sh_down_fp8_w, sh_down_fp8_scale;
-    // v0.21.0: when true and hc_fuse, moe_combine skips the dead out store (Prompt sc.y).
-    bool       y_discard = false;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1021,7 +1019,6 @@ struct Nvfp4GroupLaunch {
     bool            preserve_h = true; // when false, `h` may be quantized in-place for down projection
 };
 Status launch_nvfp4_moe_experts_mma(void* stream, const Nvfp4GroupLaunch& m);
-Status launch_nvfp4_moe_experts_mma_v21(void* stream, const Nvfp4GroupLaunch& m, uint64_t y_bytes, bool* acc_mode);
 
 // v0.17.0 W4A8 BM = 64 projection variants (selected per launch by the STATOR_NO_V17_MOE_* flags).
 inline constexpr uint32_t kNvfp4W4a8Baseline = 0; // v0.10.0 `qw4_nvfp4_moe_mma_w4a8_bm64` (register prefetch)
