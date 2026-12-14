@@ -1093,6 +1093,389 @@ __global__ void qw4_qsa_attn_prefill_sparse_union_br2(const uint16_t* q, const u
 }
 
 // ===============================================================================================================
+// v0.21.0 QSA sparse union BR=2 V3 (qw4_qsa_attn_prefill_sparse_union_br2_v21). STATOR_NO_V21_QSA_BR2_V3=1 => V1.
+// Taken only for head_dim == 256, group == 8 (one head chunk), page_tokens % 4 == 0 and the async (cp.async) path.
+// Same union (qw4_qsa_build_union<2>), same grid (row pair fastest, KV head in y), same TcBc = 64-key tiles at the FULL
+// head_dim (no half-dim stages), same m16n8k16 S / P / O fragments, same FP32 log2-domain online softmax / BF16 P /
+// contract epilogue as V1. V1 exposes the whole K gather latency (commit + wait_group 0 back to back) plus a dependent
+// union_groups -> page_table -> address chain behind 2 of its 5 barriers per tile. V3 instead:
+//   * K never touches SMEM: in V1 every K row is read by exactly one warp (k_row = warp * 8 + gid), so V3 loads the
+//     B fragments straight from global (ld.global.cg.v4, 8 x 16 B per lane = 32 regs) for tile n + 1 right after the S
+//     barrier of tile n: the gather is in flight during softmax(n) + PV(n). The head_dim reduction is k-permuted
+//     (step 2i + h, lane tig: b0 / b1 = dims 8 (4i + tig) + 4h + {0,1} / {2,3}) so each quad reads 64 contiguous bytes
+//     of its key row and Q is read with one LDS.128 per row per two MMAs (Q smem: 16 B chunk c of row v stored at
+//     c ^ ((v & 1) << 2) => conflict-free 128-bit phases).
+//   * V keeps V1's 32 KiB swizzled tile + ldmatrix (x4.trans: 2 n-subtiles per instruction); V(n) is issued with
+//     cp.async.cg at the top of tile n and lands during QK(n) + softmax(n). Keys visible to neither row (tail-group
+//     tokens past t_max, padding past the union) are zero-filled (src-size 0) and K is zeroed in registers.
+//   * Per-group metadata (64-bit KV base of token 0 + 8-bit row x token visibility) is resolved TWO tiles ahead into a
+//     double buffer with the dependent loads spread over the tile: union_groups / union_mask at the top, page_table after
+//     the S barrier, the store after the P barrier. One page_table lookup per 4-token group (page_tokens % 4 == 0 =>
+//     the 4 tokens share a page and 4 g <= t_max keeps the index in range, P22d).
+//   * 3 barriers per tile (V-buffer WAR / metadata publish, S ready, V + P ready) vs V1's 5, none waiting on a K load.
+//   * Static SMEM = 47,616 B (qs 8,192 + V 32,768 + S 4,096 + P 2,048 + meta 384 + l / corr 128) <= 48,128 B,
+//     __launch_bounds__(256, 2): REG <= 128, 2 CTAs / SM like V1.
+// ===============================================================================================================
+inline constexpr uint32_t kQw4V21Hd     = 256u;                          // specialised head_dim
+inline constexpr uint32_t kQw4V21Group  = 8u;                            // query heads per KV head (one head chunk)
+inline constexpr uint32_t kQw4V21Keys   = kQw4ApTcBc;                    // 64 keys per tile (V1 TcBc)
+inline constexpr uint32_t kQw4V21Groups = kQw4V21Keys / QW4_QSA_RATIO;   // 16 union groups per tile
+static_assert(kQw4V21Hd == kQw4ApMaxD && kQw4V21Keys == 64u && kQw4V21Groups == 16u, "V3 tile geometry");
+static_assert(kQw4V21Group * 2u == kQw4ApVecs, "V3: 2 rows x 8 heads == 16 query vectors");
+
+__device__ __forceinline__ uint4 qw4v3_ldg_cg_v4(const uint16_t* p) {
+    uint4          r;
+    const uint64_t gaddr = static_cast<uint64_t>(__cvta_generic_to_global(p));
+    asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(gaddr));
+    return r;
+}
+
+__device__ __forceinline__ void qw4v3_ldmatrix_x4_trans(uint32_t (&r)[4], const void* smem_ptr) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+
+// Visibility byte of union group g: bit r = token 4 g + r visible to row 0 (union bit 0 AND pos <= t0), bit 4 + r =
+// visible to row 1. 0 for padding entries (mk == 0).
+__device__ __forceinline__ uint32_t qw4v3_group_vis(uint32_t g, uint32_t mk, uint32_t t0, uint32_t t1) {
+    uint32_t vis = 0u;
+#pragma unroll
+    for (uint32_t r = 0u; r < QW4_QSA_RATIO; ++r) {
+        const uint32_t pos = g * QW4_QSA_RATIO + r;
+        vis |= ((mk & 1u) != 0u && pos <= t0) ? (1u << r) : 0u;
+        vis |= ((mk & 2u) != 0u && pos <= t1) ? (16u << r) : 0u;
+    }
+    return vis;
+}
+
+// Pool element offset of (token 4 g, kvh, 0); token 4 g + r sits r * hk * 256 elements further (same page).
+__device__ __forceinline__ uint64_t qw4v3_group_base(uint32_t page, uint32_t g, uint32_t pt, uint32_t hk,
+                                                     uint32_t kvh) {
+    const uint32_t tok0 = g * QW4_QSA_RATIO;
+    return ((uint64_t(page) * pt + uint64_t(tok0 % pt)) * hk + kvh) * uint64_t(kQw4V21Hd);
+}
+
+// K B-fragments of one key row (k-permuted, see above). Keys visible to neither row are zero (never read).
+__device__ __forceinline__ void qw4v3_load_k(uint4 (&kr)[8], const uint16_t* k_row, bool vis, uint32_t tig) {
+    if (vis) {
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            kr[i] = qw4v3_ldg_cg_v4(k_row + ((4u * i + tig) << 3));
+        }
+    } else {
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            kr[i] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+}
+
+__launch_bounds__(256, 2)
+__global__ void qw4_qsa_attn_prefill_sparse_union_br2_v21(const uint16_t* q, const uint16_t* gate,
+                                                          const uint16_t* k_pool, const uint16_t* v_pool,
+                                                          const int32_t* page_table, const int32_t* union_groups,
+                                                          const uint8_t* union_mask, const uint32_t* union_count,
+                                                          uint32_t u_stride, uint16_t* out, Qw4AttnParams p) {
+    __shared__ __align__(16) uint4    qs4[kQw4ApVecs * (kQw4V21Hd / 8u)];   //  8,192 B
+    __shared__ __align__(16) uint16_t vs[kQw4V21Keys * kQw4V21Hd];          // 32,768 B
+    __shared__ __align__(16) float    s_scores[kQw4ApVecs * kQw4V21Keys];   //  4,096 B
+    __shared__ __align__(16) uint16_t ps[kQw4ApVecs * kQw4V21Keys];         //  2,048 B
+    __shared__ __align__(16) uint64_t mbase[2][kQw4V21Groups];              //    256 B
+    __shared__ __align__(16) uint32_t mvis[2][kQw4V21Groups];               //    128 B
+    __shared__ __align__(16) float    l_smem[kQw4ApVecs];                   //     64 B
+    __shared__ __align__(16) float    corr_smem[kQw4ApVecs];                //     64 B
+    static_assert(sizeof(qs4) + sizeof(vs) + sizeof(s_scores) + sizeof(ps) + sizeof(mbase) + sizeof(mvis) +
+                          sizeof(l_smem) + sizeof(corr_smem) <= 48128u,
+                  "qw4_qsa_attn_prefill_sparse_union_br2_v21 static SMEM must leave 1 KiB ptxas headroom (<= 48,128 B)");
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t gid  = lane >> 2;
+    const uint32_t tig  = lane & 3u;
+
+    const uint32_t kvh  = blockIdx.y;
+    const uint32_t h0   = kvh * kQw4V21Group;
+    const uint32_t blk  = blockIdx.x;
+    const uint32_t r_lo = blk * 2u;
+    if (r_lo >= p.rows) {
+        return; // block-uniform
+    }
+    const uint32_t nr   = qw4_minu(2u, p.rows - r_lo);
+    const uint32_t nv   = nr * kQw4V21Group; // 8 or 16
+    const bool     act1 = nr == 2u;          // vector warp + 8 (row 1) exists; vector warp (row 0) always does
+    const uint32_t t0   = p.pos0 + r_lo;
+    const uint32_t t1   = t0 + nr - 1u;      // == t0 when nr == 1 (row-1 union bits are never set then)
+
+    // ---- Q -> smem, 16 B chunk c of vector v at c ^ ((v & 1) << 2) (zero for v >= nv) ----
+    {
+        const bool q_al16 = ((reinterpret_cast<uintptr_t>(q) & 15u) == 0u) && ((p.q_row_stride & 7u) == 0u) &&
+                            ((p.q_head_stride & 7u) == 0u);
+        for (uint32_t idx = tid; idx < kQw4ApVecs * (kQw4V21Hd / 8u); idx += 256u) {
+            const uint32_t v  = idx >> 5;
+            const uint32_t c  = idx & 31u;
+            uint4          q4 = make_uint4(0u, 0u, 0u, 0u);
+            if (v < nv) {
+                const uint16_t* src = q + uint64_t(r_lo + (v >> 3)) * p.q_row_stride +
+                                      uint64_t(h0 + (v & 7u)) * p.q_head_stride + (c << 3);
+                q4 = qw4a_ld_kv16(src, q_al16);
+            }
+            qs4[(v << 5) + (c ^ ((v & 1u) << 2))] = q4;
+        }
+    }
+
+    const uint32_t u_cnt   = union_count[blk];
+    const uint32_t n_keys  = u_cnt * QW4_QSA_RATIO;
+    const uint32_t n_tiles = (u_cnt + kQw4V21Groups - 1u) / kQw4V21Groups;
+    const int32_t* ug_row  = union_groups + uint64_t(blk) * u_stride;
+    const uint8_t* um_row  = union_mask + uint64_t(blk) * u_stride;
+    const uint32_t pt      = p.page_tokens;
+    const uint64_t tok_str = uint64_t(p.hk) * kQw4V21Hd; // elements between consecutive slots of one page
+
+    // ---- metadata of tiles 0 and 1 (union entries 0 .. 31) ----
+    if (tid < 2u * kQw4V21Groups) {
+        uint32_t vis  = 0u;
+        uint64_t base = 0u;
+        if (tid < u_cnt) {
+            const uint32_t g = uint32_t(ug_row[tid]);
+            vis              = qw4v3_group_vis(g, um_row[tid], t0, t1);
+            if (vis != 0u) {
+                base = qw4v3_group_base(uint32_t(page_table[(g * QW4_QSA_RATIO) / pt]), g, pt, p.hk, kvh);
+            }
+        }
+        mbase[tid >> 4][tid & 15u] = base;
+        mvis[tid >> 4][tid & 15u]  = vis;
+    }
+    if (tid < kQw4ApVecs) {
+        l_smem[tid]    = 0.0f;
+        corr_smem[tid] = 1.0f;
+    }
+    __syncthreads(); // qs4, metadata of tiles 0 / 1, l / corr published
+
+    float m[2] = {-qw4_inf(), -qw4_inf()};
+    float l[2] = {0.0f, 0.0f};
+    float o[4][4];
+#pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            o[s][i] = 0.0f;
+        }
+    }
+
+    // This lane's K row (B-fragment column n = gid of the warp's 8 keys): tile key warp * 8 + gid.
+    const uint32_t k_grp = (warp * 8u + gid) >> 2;
+    const uint32_t k_tok = gid & 3u;
+    uint4          kr[8];
+    {
+        const uint32_t mv = mvis[0][k_grp];
+        qw4v3_load_k(kr, k_pool + mbase[0][k_grp] + uint64_t(k_tok) * tok_str,
+                     n_tiles > 0u && (((mv | (mv >> 4)) >> k_tok) & 1u) != 0u, tig);
+    }
+
+    const float sl2 = p.scale * kQw4ApLog2e;
+    uint32_t    nx_g = 0u, nx_m = 0u, nx_vis = 0u, nx_pg = 0u; // tile + 2 metadata in flight (tid < 16 only)
+
+    for (uint32_t tile = 0u; tile < n_tiles; ++tile) {
+        const uint32_t cur  = tile & 1u;
+        const bool     pre2 = tile + 2u < n_tiles; // block-uniform
+        if (tile > 0u) {
+            __syncthreads(); // PV(tile - 1) done with vs / ps / corr; metadata of tile + 1 published
+        }
+
+        // V(tile) -> vs (cp.async.cg; keys visible to neither row zero-filled, never read).
+        for (uint32_t j = warp; j < kQw4V21Keys; j += 8u) {
+            const uint32_t    g     = j >> 2;
+            const uint32_t    r     = j & 3u;
+            const uint32_t    mv    = mvis[cur][g];
+            const bool        valid = (((mv | (mv >> 4)) >> r) & 1u) != 0u;
+            const void* const gptr  = valid ? static_cast<const void*>(v_pool + mbase[cur][g] + uint64_t(r) * tok_str +
+                                                                       (lane << 3))
+                                            : static_cast<const void*>(v_pool);
+            qw4a_cp_async_cg_l2_128(&vs[(j << 8) + ((lane ^ (j & 7u)) << 3)], gptr, valid ? 16 : 0);
+        }
+        qw4a_cp_async_commit();
+
+        // Metadata of tile + 2, step 1: union entries (consumed after the S barrier).
+        if (pre2 && tid < kQw4V21Groups) {
+            const uint32_t u = (tile + 2u) * kQw4V21Groups + tid;
+            nx_g             = u < u_cnt ? uint32_t(ug_row[u]) : 0u;
+            nx_m             = u < u_cnt ? uint32_t(um_row[u]) : 0u;
+        }
+
+        // S[16, 64] = Q K^T * sl2: this warp's 8 keys, K B-fragments from registers.
+        {
+            float          acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const uint32_t qsw    = (gid & 1u) << 2;
+#pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                const uint32_t cq = (4u * i + tig) ^ qsw;
+                const uint4    qa = qs4[(gid << 5) + cq];
+                const uint4    qb = qs4[((gid + 8u) << 5) + cq];
+                uint32_t       a[4];
+                a[0] = qa.x;
+                a[1] = qb.x;
+                a[2] = qa.y;
+                a[3] = qb.y;
+                qw4a_mma_bf16_16816(acc, a, kr[i].x, kr[i].y);
+                a[0] = qa.z;
+                a[1] = qb.z;
+                a[2] = qa.w;
+                a[3] = qb.w;
+                qw4a_mma_bf16_16816(acc, a, kr[i].z, kr[i].w);
+            }
+            const uint32_t scol = ((warp * 4u + tig) ^ (gid << 2)) << 1;
+            *reinterpret_cast<float2*>(&s_scores[(gid << 6) + scol])        = make_float2(acc[0] * sl2, acc[1] * sl2);
+            *reinterpret_cast<float2*>(&s_scores[((gid + 8u) << 6) + scol]) = make_float2(acc[2] * sl2, acc[3] * sl2);
+        }
+        __syncthreads(); // S ready
+
+        // K(tile + 1) -> registers: in flight during softmax(tile) + PV(tile).
+        if (tile + 1u < n_tiles) {
+            const uint32_t nb = cur ^ 1u;
+            const uint32_t mv = mvis[nb][k_grp];
+            qw4v3_load_k(kr, k_pool + mbase[nb][k_grp] + uint64_t(k_tok) * tok_str,
+                         (((mv | (mv >> 4)) >> k_tok) & 1u) != 0u, tig);
+        }
+
+        // Metadata of tile + 2, step 2: visibility + page_table lookup (one per 4-token group, 4 g <= t_max).
+        if (pre2 && tid < kQw4V21Groups) {
+            nx_vis = qw4v3_group_vis(nx_g, nx_m, t0, t1);
+            nx_pg  = nx_vis != 0u ? uint32_t(page_table[(nx_g * QW4_QSA_RATIO) / pt]) : 0u;
+        }
+
+        // Online softmax across 64 keys (V1 order and semantics): warp owns vectors `warp` (row 0), `warp + 8` (row 1).
+        {
+            const uint32_t mv = mvis[cur][lane >> 1];  // keys 2 lane, 2 lane + 1 share union group lane / 2
+            const uint32_t ra = (lane & 1u) << 1;      // token of key 2 lane inside its group
+#pragma unroll
+            for (uint32_t vi = 0u; vi < 2u; ++vi) {
+                const uint32_t v     = warp + 8u * vi;
+                const uint32_t pc_sw = (lane >> 2) ^ (v & 7u);
+                if (vi == 1u && !act1) {
+                    if (lane == 0u) {
+                        corr_smem[v] = 1.0f;
+                        l_smem[v]    = 0.0f;
+                    }
+                    *reinterpret_cast<uint32_t*>(&ps[(v << 6) + (pc_sw << 3) + ((lane & 3u) << 1)]) = 0u;
+                    continue; // warp-uniform
+                }
+                const uint32_t scol  = (lane ^ ((v & 7u) << 2)) << 1;
+                const float2   sv    = *reinterpret_cast<const float2*>(&s_scores[(v << 6) + scol]);
+                const uint32_t vb    = mv >> (4u * vi + ra);
+                const bool     vis_a = (vb & 1u) != 0u;
+                const bool     vis_b = (vb & 2u) != 0u;
+                const float    sa    = vis_a ? sv.x : -qw4_inf();
+                const float    sb    = vis_b ? sv.y : -qw4_inf();
+
+                const float mt = qw4_warp_max(fmaxf(sa, sb));
+                const float mn = fmaxf(m[vi], mt);
+                float       corr, pe_a, pe_b;
+                if (mn == -qw4_inf()) {
+                    corr = 1.0f;
+                    pe_a = 0.0f;
+                    pe_b = 0.0f;
+                } else {
+                    corr = (m[vi] == -qw4_inf() || mn == m[vi]) ? 1.0f : exp2f(m[vi] - mn);
+                    pe_a = vis_a ? exp2f(sa - mn) : 0.0f;
+                    pe_b = vis_b ? exp2f(sb - mn) : 0.0f;
+                }
+                if (mt != -qw4_inf()) {
+                    l[vi] = fmaf(l[vi], corr, qw4_warp_sum(pe_a + pe_b));
+                    m[vi] = mn;
+                }
+                if (lane == 0u) {
+                    corr_smem[v] = corr;
+                    l_smem[v]    = l[vi];
+                }
+                const uint32_t p_packed = uint32_t(qw4_f2bf(pe_a)) | (uint32_t(qw4_f2bf(pe_b)) << 16);
+                *reinterpret_cast<uint32_t*>(&ps[(v << 6) + (pc_sw << 3) + ((lane & 3u) << 1)]) = p_packed;
+            }
+        }
+        qw4a_cp_async_wait0();
+        __syncthreads(); // V(tile), P, corr, l ready; every reader of metadata buffer `cur` is done
+
+        // Metadata of tile + 2, step 3: publish into buffer `cur` (visible after the next tile's first barrier).
+        if (pre2 && tid < kQw4V21Groups) {
+            mbase[cur][tid] = nx_vis != 0u ? qw4v3_group_base(nx_pg, nx_g, pt, p.hk, kvh) : 0u;
+            mvis[cur][tid]  = nx_vis;
+        }
+
+        // O[16, 256] = O * corr + P[16, 64] @ V[64, 256]: warp owns n-subtiles warp + 8 s (s = 0..3).
+        {
+            const float corr0 = corr_smem[gid];
+            const float corr1 = corr_smem[gid + 8u];
+#pragma unroll
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                if (corr0 != 1.0f) {
+                    o[s][0] *= corr0;
+                    o[s][1] *= corr0;
+                }
+                if (corr1 != 1.0f) {
+                    o[s][2] *= corr1;
+                    o[s][3] *= corr1;
+                }
+            }
+            const uint32_t valid_k = qw4_minu(kQw4V21Keys, n_keys - tile * kQw4V21Keys);
+            for (uint32_t k0 = 0u; k0 < valid_k; k0 += 16u) {
+                const uint32_t c0 = k0 >> 3;
+                const uint32_t c1 = c0 + 1u;
+                uint32_t       pa[4];
+                pa[0] = qw4a_ld32(&ps[(gid << 6) + ((c0 ^ gid) << 3) + (tig << 1)]);
+                pa[1] = qw4a_ld32(&ps[((gid + 8u) << 6) + ((c0 ^ gid) << 3) + (tig << 1)]);
+                pa[2] = qw4a_ld32(&ps[(gid << 6) + ((c1 ^ gid) << 3) + (tig << 1)]);
+                pa[3] = qw4a_ld32(&ps[((gid + 8u) << 6) + ((c1 ^ gid) << 3) + (tig << 1)]);
+
+                const uint32_t v_row = k0 + (lane & 15u);
+#pragma unroll
+                for (uint32_t sp = 0u; sp < 2u; ++sp) {
+                    // lanes 0..15 address n-subtile warp + 16 sp (o[2 sp]), lanes 16..31 warp + 16 sp + 8 (o[2 sp + 1])
+                    const uint32_t n_sub = warp + 16u * sp + ((lane >> 4) << 3);
+                    uint32_t       vb[4];
+                    qw4v3_ldmatrix_x4_trans(vb, &vs[(v_row << 8) + ((n_sub ^ (v_row & 7u)) << 3)]);
+                    qw4a_mma_bf16_16816(o[2u * sp], pa, vb[0], vb[1]);
+                    qw4a_mma_bf16_16816(o[2u * sp + 1u], pa, vb[2], vb[3]);
+                }
+            }
+        }
+    }
+
+    // ---- epilogue: out = rA(rA(o / l) * rA(sigmoid(gate))) (V1) ----
+    const uint32_t v0     = gid;
+    const uint32_t v1     = gid + 8u;
+    const float    inv0   = l_smem[v0] > 0.0f ? (1.0f / l_smem[v0]) : 0.0f;
+    const float    inv1   = (v1 < nv && l_smem[v1] > 0.0f) ? (1.0f / l_smem[v1]) : 0.0f;
+    const uint32_t hh_abs = h0 + gid; // vectors gid (row r_lo) and gid + 8 (row r_lo + 1) share head h0 + gid
+
+#pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const uint32_t d0    = (warp + 8u * s) * 8u + tig * 2u;
+        const uint64_t goff0 = uint64_t(r_lo) * p.g_row_stride + uint64_t(hh_abs) * p.g_head_stride + d0;
+        const uint64_t ooff0 = uint64_t(r_lo) * p.o_row_stride + uint64_t(hh_abs) * p.o_head_stride + d0;
+        const float    ov0   = qw4_rA(o[s][0] * inv0);
+        const float    ov1   = qw4_rA(o[s][1] * inv0);
+        const float    gv0   = qw4_rA(qw4_sigmoid(qw4_bf2f(gate[goff0])));
+        const float    gv1   = qw4_rA(qw4_sigmoid(qw4_bf2f(gate[goff0 + 1u])));
+        out[ooff0]           = qw4_f2bf(ov0 * gv0);
+        out[ooff0 + 1u]      = qw4_f2bf(ov1 * gv1);
+        if (v1 < nv) {
+            const uint64_t goff1 = goff0 + p.g_row_stride;
+            const uint64_t ooff1 = ooff0 + p.o_row_stride;
+            const float    ov2   = qw4_rA(o[s][2] * inv1);
+            const float    ov3   = qw4_rA(o[s][3] * inv1);
+            const float    gv2   = qw4_rA(qw4_sigmoid(qw4_bf2f(gate[goff1])));
+            const float    gv3   = qw4_rA(qw4_sigmoid(qw4_bf2f(gate[goff1 + 1u])));
+            out[ooff1]           = qw4_f2bf(ov2 * gv2);
+            out[ooff1 + 1u]      = qw4_f2bf(ov3 * gv3);
+        }
+    }
+}
+
+// ===============================================================================================================
 // qw4_qsa_score_tc: SM121 warp-level mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 QSA indexer scorer.
 // Tile: BM = 64 query rows x BN = 64 key groups x K = 128 across h = 0..n_heads-1.
 //   * 256 threads (8 warps); warp w owns N-tile w*8..w*8+7 across all 4 M-tiles (m = 0..3).
@@ -1514,6 +1897,8 @@ template <typename F> void probe_local_qsa(F* fn, const char* name, uint32_t* mx
 }
 
 std::atomic<uint64_t> g_qsa_topk_v2_launches{0u};
+std::atomic<uint64_t> g_qsa_union_v1_launches{0u};
+std::atomic<uint64_t> g_qsa_union_v3_launches{0u};
 
 } // namespace
 
@@ -1521,7 +1906,7 @@ Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint1
                                const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
                                const int32_t* sel, const uint32_t* sel_count, uint16_t* out,
                                uint32_t union_br, uint32_t union_stride, int32_t* union_groups,
-                               uint8_t* union_mask, uint32_t* union_count) {
+                               uint8_t* union_mask, uint32_t* union_count, bool qsa_union_v21) {
     namespace q4 = ::stator::qwen4::detail;
     q4::Qw4AttnPrefillTile tl{};
     tl.group     = p.heads / p.hk;
@@ -1561,11 +1946,19 @@ Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint1
         if (be != cudaSuccess) {
             return Status::Err(ErrorCode::CudaError, std::string("qw4_qsa_build_union<2>: ") + cudaGetErrorString(be));
         }
-        if (use_async) {
+        if (qsa_union_v21 && use_async && p.head_dim == q4::kQw4V21Hd && (p.page_tokens % QW4_QSA_RATIO) == 0u) {
+            // v0.21.0 V3 (STATOR_NO_V21_QSA_BR2_V3 clear: decided per call by prefill_qsa_attn). Same grid as V1.
+            g_qsa_union_v3_launches.fetch_add(1u, std::memory_order_relaxed);
+            kernel_name = "qw4_qsa_attn_prefill_sparse_union_br2_v21: ";
+            q4::qw4_qsa_attn_prefill_sparse_union_br2_v21<<<grid, dim3(256), 0, cs>>>(
+                q, gate, k_pool, v_pool, page_table, union_groups, union_mask, union_count, union_stride, out, p);
+        } else if (use_async) {
+            g_qsa_union_v1_launches.fetch_add(1u, std::memory_order_relaxed);
             kernel_name = "qw4_qsa_attn_prefill_sparse_union_br2<async>: ";
             q4::qw4_qsa_attn_prefill_sparse_union_br2<true><<<grid, dim3(256), 0, cs>>>(
                 q, gate, k_pool, v_pool, page_table, union_groups, union_mask, union_count, union_stride, out, p, tl);
         } else {
+            g_qsa_union_v1_launches.fetch_add(1u, std::memory_order_relaxed);
             kernel_name = "qw4_qsa_attn_prefill_sparse_union_br2<sync>: ";
             q4::qw4_qsa_attn_prefill_sparse_union_br2<false><<<grid, dim3(256), 0, cs>>>(
                 q, gate, k_pool, v_pool, page_table, union_groups, union_mask, union_count, union_stride, out, p, tl);
@@ -1658,6 +2051,41 @@ Status launch_qsa_topk_v20(void* stream, const Qw4QsaTopkParams& p, const uint32
 
 uint64_t qsa_topk_v20_launches_for_test() noexcept {
     return g_qsa_topk_v2_launches.load(std::memory_order_relaxed);
+}
+
+uint64_t qsa_union_v21_launches_for_test() noexcept {
+    return g_qsa_union_v3_launches.load(std::memory_order_relaxed);
+}
+
+uint64_t qsa_union_v1_launches_for_test() noexcept {
+    return g_qsa_union_v1_launches.load(std::memory_order_relaxed);
+}
+
+Status qsa_v21_attrs_for_test(QsaV21Attrs* out) {
+    namespace q4 = ::stator::qwen4::detail;
+    QsaV21Attrs        a{};
+    cudaFuncAttributes fa{};
+    Status             st = Status::Ok();
+    cudaError_t        e  = cudaFuncGetAttributes(&fa, q4::qw4_qsa_attn_prefill_sparse_union_br2_v21);
+    int                nb = 0;
+    if (e == cudaSuccess) {
+        e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, q4::qw4_qsa_attn_prefill_sparse_union_br2_v21, 256, 0);
+    }
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        st = Status::Err(ErrorCode::CudaError,
+                         std::string("qw4_qsa_attn_prefill_sparse_union_br2_v21: ") + cudaGetErrorString(e));
+    } else {
+        a.max_local = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+        a.max_regs  = fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u;
+        a.max_smem  = fa.sharedSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.sharedSizeBytes);
+        a.blocks    = nb > 0 ? static_cast<uint32_t>(nb) : 0u;
+        a.n_kernels = 1u;
+    }
+    if (out != nullptr) {
+        *out = a;
+    }
+    return st;
 }
 
 Status qsa_v20_attrs_for_test(QsaV20Attrs* out) {

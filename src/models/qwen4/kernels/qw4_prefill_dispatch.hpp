@@ -62,6 +62,7 @@ inline constexpr const char* kQsaTailFastDisableEnv = "STATOR_NO_V17_QSA_TAIL_FA
 inline constexpr const char* kQsaRow512DisableEnv   = "STATOR_NO_V17_QSA_ROW512";    // v0.17.0 512-row QSA prefill block rollback
 inline constexpr const char* kGdnPrefillV2DisableEnv = "STATOR_NO_V20_GDN_PREFILL_V2"; // v0.20.0 GDN prefill V2 rollback
 inline constexpr const char* kQsaTopkV2DisableEnv = "STATOR_NO_V20_QSA_TOPK_V2"; // v0.20.0 QSA top-k V2 rollback
+inline constexpr const char* kQsaBr2V3DisableEnv  = "STATOR_NO_V21_QSA_BR2_V3";   // v0.21.0 QSA union BR=2 V3 rollback
 
 // MoE grouped-GEMM tile geometry (qw4_prefill_fp8b128_moe_mma): BM token-pairs x BN outputs per block.
 inline constexpr uint32_t kMoeTileM = 64;
@@ -107,6 +108,11 @@ bool gdn_prefill_v2_enabled() noexcept;
 // v0.20.0 QSA top-k V2 enabled? Re-reads STATOR_NO_V20_QSA_TOPK_V2 on every call (never cached). Gates
 // prefill_qsa_topk (qw4_qsa_topk_v20; 0-bit == Qwen4Kernels::qsa_topk).
 bool qsa_topk_v2_enabled() noexcept;
+
+// v0.21.0 QSA sparse union BR=2 V3 enabled? Re-reads STATOR_NO_V21_QSA_BR2_V3 on every call (never cached). Gates, per
+// prefill_qsa_attn call, qw4_qsa_attn_prefill_sparse_union_br2_v21 inside the v0.16 union BR=2 path (head_dim == 256,
+// group == 8, page_tokens % 4 == 0, cp.async path); everything else (and the disabled case) runs the V1 union kernel.
+bool qsa_br2_v3_enabled() noexcept;
 
 // Optional scratch for multi-row union sparse QSA prefill (`rows >= 2`, `sel_stride <= 512`, `group == 8`).
 // For R rows: `union_groups` [ceil(R/2), 2 (sel_stride + 1)] I32, `union_mask` same shape U8, `union_count`
@@ -286,7 +292,7 @@ Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint1
                                const int32_t* sel, const uint32_t* sel_count, uint16_t* out,
                                uint32_t union_br = 0u, uint32_t union_stride = 0u,
                                int32_t* union_groups = nullptr, uint8_t* union_mask = nullptr,
-                               uint32_t* union_count = nullptr);
+                               uint32_t* union_count = nullptr, bool qsa_union_v21 = false);
 
 // Probe localSizeBytes on v0.16 union-sparse QSA kernels (asserts LOCAL: 0 in property tests).
 Status qsa_prefill_v16_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels);
@@ -310,6 +316,22 @@ Status qsa_v20_attrs_for_test(QsaV20Attrs* out);
 
 // Host-side qw4_qsa_topk_v20 launch counter (monotonic, process wide) so tests can prove the V2 kernel ran.
 uint64_t qsa_topk_v20_launches_for_test() noexcept;
+
+// Kernel attributes of the v0.21 QSA kernels (qw4_qsa_attn_prefill_sparse_union_br2_v21): max localSizeBytes, max
+// numRegs, max static SMEM bytes (0 B dynamic at launch), min resident 256-thread blocks / SM and kernels probed.
+struct QsaV21Attrs {
+    uint32_t max_local = 0;
+    uint32_t max_regs  = 0;
+    uint32_t max_smem  = 0;
+    uint32_t blocks    = 0; // cudaOccupancyMaxActiveBlocksPerMultiprocessor (>= 1; 2 intended by __launch_bounds__)
+    uint32_t n_kernels = 0;
+};
+Status qsa_v21_attrs_for_test(QsaV21Attrs* out);
+
+// Host-side launch counters of the union BR=2 kernels (monotonic, process wide): V3 (qw4_qsa_attn_prefill_sparse_
+// union_br2_v21) and V1 (qw4_qsa_attn_prefill_sparse_union_br2<async / sync>), so tests can prove which one ran.
+uint64_t qsa_union_v21_launches_for_test() noexcept;
+uint64_t qsa_union_v1_launches_for_test() noexcept;
 
 // QSA indexer score TC prefill (qw4_qsa_prefill.cu).
 Status launch_qsa_score_tc(void* stream, const Qw4QsaScoreParams& p, const uint16_t* q, const uint16_t* pool,

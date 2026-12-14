@@ -50,6 +50,17 @@
 //          unaligned score rows, sel_stride > budget).
 //       d. V1 qw4_qsa_attn_prefill_sparse_union_br2 with page_tokens % 4 != 0: tail-group keys past t_max never index
 //          page_table out of bounds (clean vs attn_ref, dirty selections canary / NaN-free).
+//   P23 v0.21 QSA sparse union BR=2 V3 (qw4_qsa_attn_prefill_sparse_union_br2_v21, STATOR_NO_V21_QSA_BR2_V3, live):
+//       a. live env re-read (1/true/TRUE/yes/on disable; unset / 0 / "" / off / false keep V3).
+//       b. kernel attributes: LOCAL 0, REG <= 128, static SMEM <= 48128 (+ ptxas reserve <= 49152), occupancy >= 1.
+//       c. dispatch matrix with V3 / V1 launch counters: V3 only for head_dim 256, group 8, page_tokens % 4 == 0, cp.async
+//          path, rows >= 2; every other shape (and STATOR_NO_V21_QSA_BR2_V3=1) launches V1 / BR=1, 0 V3 launches.
+//       d. live on -> off -> on toggle on one fixture (launch counters per phase).
+//       e. causal / union-shape matrix (pos0 == 0 and > 0, odd rows, 0 / 1 / many selected groups, skewed, full, partial,
+//          all (pos0 + rows) % 4 tails, clean + dirty selections): V3 vs V1 and V3 / V1 vs attn_ref (tol_qsa_tc), output
+//          and scratch canaries intact, NaN-free; shuffled page_table ends exactly at the last causal page (its 0xA5
+//          guard decodes to a huge page id: any out-of-range lookup faults the run).
+//       f. page_tokens % 4 != 0: V1 fallback, 0 V3 launches, tail keys past t_max stay in bounds.
 //
 // Seed: SplitMix64 (raw bits only, reproducible across standard libraries); `--seed <u64>` / `--seed=<u64>` or
 // STATOR_PROP_SEED. Exit code: 0 = pass, 1 = failure, 77 = no CUDA device, 2 = usage.
@@ -3980,6 +3991,280 @@ void prop_v20_qsa_topk_v2() {
     }
 }
 
+// =================================================================================================================
+// P23: v0.21 QSA sparse union BR=2 V3 (qw4_qsa_attn_prefill_sparse_union_br2_v21), rollback STATOR_NO_V21_QSA_BR2_V3.
+// =================================================================================================================
+
+// Clean (distinct, in-range, ascending) selections. 0 full budget, 1 single group, 2 skewed (hot head + tail groups
+// shared by every row), 3 empty (tail-aligned rows keep group 0 so the exact visible set is non-empty), 4 partial.
+void p23_fill_sel(Attn& f, uint32_t mode) {
+    const uint32_t        rows = f.rows, bg = f.budget;
+    std::vector<int32_t>  sel(size_t(rows) * bg, -1);
+    std::vector<uint32_t> cnt(rows, 0u);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const uint32_t t  = f.pos0 + r;
+        const uint32_t cg = (t + 1u) / 4u;
+        const uint32_t mx = std::min(bg, cg);
+        std::vector<int32_t> v;
+        if (mode == 0u || mode == 4u) {
+            const uint32_t       n = mode == 0u ? mx : g_rng.below(mx + 1u);
+            std::vector<int32_t> pool(cg);
+            for (uint32_t g = 0u; g < cg; ++g) {
+                pool[g] = int32_t(g);
+            }
+            for (uint32_t i = 0u; i < n; ++i) {
+                std::swap(pool[i], pool[i + g_rng.below(cg - i)]);
+            }
+            v.assign(pool.begin(), pool.begin() + n);
+        } else if (mode == 1u && mx > 0u) {
+            v.push_back(int32_t(g_rng.below(cg)));
+        } else if (mode == 2u && mx > 0u) {
+            const uint32_t n = g_rng.range(1u, mx);
+            for (uint32_t g = 0u; g < std::min(cg, 4u) && v.size() < n; ++g) {
+                v.push_back(int32_t(g));
+            }
+            for (uint32_t g = cg; g > 0u && v.size() < n && g + 2u > cg; --g) {
+                if (std::find(v.begin(), v.end(), int32_t(g - 1u)) == v.end()) {
+                    v.push_back(int32_t(g - 1u));
+                }
+            }
+        }
+        std::sort(v.begin(), v.end());
+        if (v.empty() && cg > 0u && t + 1u == 4u * cg) {
+            v.push_back(0);
+        }
+        for (size_t i = 0u; i < v.size(); ++i) {
+            sel[size_t(r) * bg + i] = v[i];
+        }
+        cnt[r] = uint32_t(v.size());
+    }
+    f.sel  = upload(sel);
+    f.scnt = upload(cnt);
+}
+
+struct P23Run {
+    bool     took = false;
+    Status   s, e;
+    uint64_t d3 = 0u, d1 = 0u; // V3 / V1 union launches during the call
+};
+
+P23Run p23_run(const Attn& f, const Buf& o, const QsaScratch& scr, bool v3_on) {
+    if (v3_on) {
+        unsetenv(pf::kQsaBr2V3DisableEnv);
+    } else {
+        setenv(pf::kQsaBr2V3DisableEnv, "1", 1);
+    }
+    P23Run         r;
+    const uint64_t c3 = pf::detail::qsa_union_v21_launches_for_test();
+    const uint64_t c1 = pf::detail::qsa_union_v1_launches_for_test();
+    r.s               = run_frame([&](CudaStream& st) {
+        r.took = pf::prefill_qsa_attn(st, attn_args(f, o, 0u, f.rows), &r.e, &scr.view);
+        return r.e;
+    });
+    r.d3              = pf::detail::qsa_union_v21_launches_for_test() - c3;
+    r.d1              = pf::detail::qsa_union_v1_launches_for_test() - c1;
+    unsetenv(pf::kQsaBr2V3DisableEnv);
+    return r;
+}
+
+size_t p23_nan(const Buf& o, size_t n) {
+    size_t bad = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        bad += (o.as<uint16_t>()[i] & 0x7FFFu) > 0x7F80u ? 1u : 0u;
+    }
+    return bad;
+}
+
+// One V3-on / V3-off pair on `f`. want_v3: V3 must have launched (else V3 must not). Clean fixtures are also compared
+// with attn_ref. V3 reduces the head_dim in a permuted order and the union order is atomicAdd-compacted, so V3 vs V1
+// is a tolerance comparison (tol_qsa_tc) exactly like P17.
+void p23_pair(const Attn& f, const std::string& nm, bool want_v3, bool clean) {
+    const uint32_t H = f.H, hd = f.hd, rows = f.rows;
+    const uint64_t ob = uint64_t(rows) * H * hd * 2u;
+    const size_t   n  = size_t(ob / 2u);
+    const Buf      o3 = make_buf(ob), o1 = make_buf(ob);
+    const QsaScratch s3(rows, f.budget), s1(rows, f.budget);
+    const P23Run     r3 = p23_run(f, o3, s3, true);
+    const P23Run     r1 = p23_run(f, o1, s1, false);
+    const bool       launch_ok = r3.s.ok() && r3.took && r3.e.ok() && r1.s.ok() && r1.took && r1.e.ok() &&
+                           r1.d3 == 0u && (want_v3 ? (r3.d3 >= 1u && r3.d1 == 0u) : r3.d3 == 0u);
+    if (!check(launch_ok && guards_ok(o3) && guards_ok(o1) && s3.guards() && s1.guards() && p23_nan(o3, n) == 0u &&
+                   p23_nan(o1, n) == 0u,
+               "%s: V3 %s (d3=%" PRIu64 " d1=%" PRIu64 "), V1 when disabled (d3=%" PRIu64
+               "), canaries intact, NaN-free (%s)",
+               nm.c_str(), want_v3 ? "launched" : "not taken", r3.d3, r3.d1, r1.d3, r3.e.message.c_str())) {
+        return;
+    }
+    tol_qsa_tc(nm + " V3 vs V1", o3.as<uint16_t>(), o1.as<uint16_t>(), n);
+    if (clean) {
+        const Buf    oref = make_buf(ob);
+        const Status sr   = run_frame([&](CudaStream& st) { return K().attn_ref(st, attn_args(f, oref, 0u, rows)); });
+        if (ref_ok(sr, nm)) {
+            tol_qsa_tc(nm + " V3 vs attn_ref", o3.as<uint16_t>(), oref.as<uint16_t>(), n);
+            tol_qsa_tc(nm + " V1 vs attn_ref", o1.as<uint16_t>(), oref.as<uint16_t>(), n);
+        }
+    }
+}
+
+void prop_v21_qsa_br2_v3() {
+    section("P23 v0.21 QSA sparse union BR=2 V3 (STATOR_NO_V21_QSA_BR2_V3): live toggle, resources, parity vs V1 + attn_ref");
+    EnvGuard g_v3(pf::kQsaBr2V3DisableEnv), g_tc(pf::kTcDisableEnv), g_un(pf::kQsaUnionDisableEnv),
+        g_sp(kQsaSparseTcDisableEnv), g_as("STATOR_NO_V13_QSA_ASYNC");
+    for (const char* e : {pf::kQsaBr2V3DisableEnv, pf::kTcDisableEnv, pf::kQsaUnionDisableEnv, kQsaSparseTcDisableEnv,
+                          "STATOR_NO_V13_QSA_ASYNC"}) {
+        unsetenv(e);
+    }
+
+    // ---- P23a: live env re-read (pure) ----
+    {
+        bool ok = pf::qsa_br2_v3_enabled();
+        for (const char* v : {"1", "true", "TRUE", "yes", "on"}) {
+            setenv(pf::kQsaBr2V3DisableEnv, v, 1);
+            ok = ok && !pf::qsa_br2_v3_enabled();
+        }
+        for (const char* v : {"0", "", "off", "false"}) {
+            setenv(pf::kQsaBr2V3DisableEnv, v, 1);
+            ok = ok && pf::qsa_br2_v3_enabled();
+        }
+        unsetenv(pf::kQsaBr2V3DisableEnv);
+        ok = ok && pf::qsa_br2_v3_enabled() && std::strcmp(pf::kQsaBr2V3DisableEnv, "STATOR_NO_V21_QSA_BR2_V3") == 0;
+        check(ok, "P23a STATOR_NO_V21_QSA_BR2_V3 live re-read (unset/0 = V3, 1/true/TRUE/yes/on = disabled)");
+    }
+
+    // ---- P23b: hardware resource audit ----
+    {
+        pf::detail::QsaV21Attrs at{};
+        const Status            st = pf::detail::qsa_v21_attrs_for_test(&at);
+        check(st.ok() && at.n_kernels == 1u && at.max_local == 0u && at.max_regs > 0u && at.max_regs <= 128u &&
+                  at.max_smem > 0u && at.max_smem <= 48128u && at.blocks >= 1u,
+              "P23b qw4_qsa_attn_prefill_sparse_union_br2_v21 (%u kernel): LOCAL=%u REG=%u SMEM=%u (<= 48128, + ptxas "
+              "reserve <= 49152) blocks/SM=%u (%s)",
+              at.n_kernels, at.max_local, at.max_regs, at.max_smem, at.blocks, st.message.c_str());
+    }
+
+    // ---- P23c: dispatch matrix: V3 only for hd == 256, group == 8, pt % 4 == 0, async, union scratch, rows >= 2 ----
+    {
+        struct Dc {
+            uint32_t hd, H, Hk, pt, pos0, rows;
+            bool     async_off, want_v3;
+        };
+        static const Dc kDc[] = {
+            {256u, 16u, 2u, 32u, 64u, 40u, false, true},   // supported
+            {256u, 16u, 2u, 32u, 64u, 40u, true, false},   // cp.async path disabled (V1 sync)
+            {128u, 16u, 2u, 32u, 64u, 40u, false, false},  // head_dim 128
+            {256u, 16u, 2u, 6u, 64u, 40u, false, false},   // page_tokens % 4 != 0
+            {256u, 8u, 2u, 16u, 64u, 40u, false, false},   // group 4: no union path at all
+            {256u, 16u, 2u, 32u, 64u, 1u, false, false},   // rows < 2: BR=1
+        };
+        for (size_t ci = 0u; ci < sizeof(kDc) / sizeof(kDc[0]); ++ci) {
+            const Dc&         c = kDc[ci];
+            const Attn        f = make_sparse_tc_attn(c.hd, c.H, c.Hk, c.pt, c.pos0, c.rows, 24u, false);
+            const uint64_t    ob = uint64_t(c.rows) * c.H * c.hd * 2u;
+            const Buf         o  = make_buf(ob);
+            const QsaScratch  scr(c.rows, 24u);
+            if (c.async_off) {
+                setenv("STATOR_NO_V13_QSA_ASYNC", "1", 1);
+            }
+            const P23Run on = p23_run(f, o, scr, true);
+            unsetenv("STATOR_NO_V13_QSA_ASYNC");
+            const std::string nm = fmt("P23c[%zu] hd=%u H=%u pt=%u rows=%u async_off=%d", ci, c.hd, c.H, c.pt, c.rows,
+                                       int(c.async_off));
+            check(on.s.ok() && on.took && on.e.ok() && guards_ok(o) && scr.guards() &&
+                      (c.want_v3 ? (on.d3 >= 1u && on.d1 == 0u) : on.d3 == 0u),
+                  "%s: %s (d3=%" PRIu64 " d1=%" PRIu64 ")", nm.c_str(), c.want_v3 ? "V3 taken" : "V1 / BR=1 fallback",
+                  on.d3, on.d1);
+            const Buf    oref = make_buf(ob);
+            const Status sr   = run_frame([&](CudaStream& st) { return K().attn_ref(st, attn_args(f, oref, 0u, c.rows)); });
+            if (ref_ok(sr, nm)) {
+                tol_qsa_tc(nm + " vs attn_ref", o.as<uint16_t>(), oref.as<uint16_t>(), size_t(ob / 2u));
+            }
+        }
+    }
+
+    // ---- P23d: live toggle on one fixture: on -> off -> on, V3 launches only while enabled ----
+    {
+        const Attn       f  = make_sparse_tc_attn(256u, 16u, 2u, 16u, 129u, 64u, 48u, false);
+        const uint64_t   ob = uint64_t(f.rows) * f.H * f.hd * 2u;
+        const Buf        a = make_buf(ob), b = make_buf(ob), c = make_buf(ob);
+        const QsaScratch scr(f.rows, f.budget);
+        const P23Run     ra = p23_run(f, a, scr, true);
+        const P23Run     rb = p23_run(f, b, scr, false);
+        const P23Run     rc = p23_run(f, c, scr, true);
+        check(ra.s.ok() && rb.s.ok() && rc.s.ok() && ra.d3 >= 1u && ra.d1 == 0u && rb.d3 == 0u && rb.d1 >= 1u &&
+                  rc.d3 >= 1u && rc.d1 == 0u && guards_ok(a) && guards_ok(b) && guards_ok(c),
+              "P23d live toggle on/off/on: V3 launches %" PRIu64 "/%" PRIu64 "/%" PRIu64 ", V1 launches %" PRIu64
+              "/%" PRIu64 "/%" PRIu64,
+              ra.d3, rb.d3, rc.d3, ra.d1, rb.d1, rc.d1);
+        const size_t n = size_t(ob / 2u);
+        tol_qsa_tc("P23d V3 run 1 vs run 2 (same union order class)", a.as<uint16_t>(), c.as<uint16_t>(), n);
+    }
+
+    // ---- P23e: causal / union-shape matrix (V3 vs V1 vs attn_ref) ----
+    {
+        struct Cc {
+            uint32_t pos0, rows, pt, bg, mode; // mode: p23_fill_sel mode
+        };
+        static const Cc kCc[] = {
+            {0u, 33u, 16u, 16u, 0u},    // pos0 == 0, odd rows (r1 >= rows tail block), early rows have 0-1 groups
+            {0u, 2u, 8u, 4u, 0u},       // smallest union pair at pos0 == 0
+            {3u, 9u, 32u, 4u, 0u},      // cg 0 / 1: empty and single-group unions
+            {1u, 17u, 8u, 8u, 3u},      // empty selections: tail group only
+            {40u, 31u, 8u, 32u, 1u},    // single selected group + tail group
+            {257u, 64u, 32u, 64u, 2u},  // skewed: hot head + tail groups, multi-tile union
+            {515u, 65u, 64u, 128u, 0u}, // full budget, 1 / 2+ tiles, odd pos0 and odd rows
+            {1024u, 40u, 16u, 48u, 4u}, // partial
+            {2049u, 33u, 64u, 512u, 0u}, // large budget (union up to 33+ tiles), multi-chunk pos0
+            {102u, 18u, 4u, 16u, 0u},   // pt == 4: one group per page
+            {7u, 15u, 12u, 8u, 4u},     // pt % 4 == 0 but not a power of two
+            {61u, 4u, 8u, 15u, 0u},     // (pos0 + rows) % 4 == 1: partial tail group
+            {62u, 4u, 8u, 15u, 4u},     // (pos0 + rows) % 4 == 2
+            {63u, 4u, 8u, 15u, 4u},     // (pos0 + rows) % 4 == 3
+            {64u, 4u, 8u, 15u, 4u},     // (pos0 + rows) % 4 == 0
+        };
+        for (size_t ci = 0u; ci < sizeof(kCc) / sizeof(kCc[0]); ++ci) {
+            const Cc& c = kCc[ci];
+            Attn      f = make_sparse_tc_attn(256u, 16u, 2u, c.pt, c.pos0, c.rows, c.bg, false);
+            p23_fill_sel(f, c.mode);
+            p23_pair(f, fmt("P23e[%zu] pos0=%u rows=%u pt=%u bg=%u mode=%u", ci, c.pos0, c.rows, c.pt, c.bg, c.mode),
+                     true, true);
+        }
+        // Randomized clean + dirty (negative / >= cg / duplicate / sel_count > stride) selections.
+        static const uint32_t kPt[] = {4u, 8u, 16u, 32u, 64u};
+        static const uint32_t kBg[] = {4u, 12u, 32u, 64u, 128u};
+        for (uint32_t t = 0u; t < 10u; ++t) {
+            const bool     dirty = (t & 1u) != 0u;
+            const uint32_t pt = g_rng.pick(kPt), bg = g_rng.pick(kBg), rows = g_rng.range(2u, 80u);
+            const uint32_t pos0 = g_rng.below(3u) == 0u ? g_rng.below(8u) : g_rng.below(1500u);
+            Attn           f    = make_sparse_tc_attn(256u, 16u, 2u, pt, pos0, rows, bg, dirty);
+            if (!dirty) {
+                p23_fill_sel(f, g_rng.below(5u));
+            }
+            p23_pair(f, fmt("P23e rand[%u] pos0=%u rows=%u pt=%u bg=%u %s", t, pos0, rows, pt, bg,
+                            dirty ? "dirty" : "clean"),
+                     true, !dirty);
+        }
+    }
+
+    // ---- P23f: page_tokens % 4 != 0 falls back to V1 (V3 never launches), tail keys past t_max stay in bounds ----
+    {
+        struct Fc {
+            uint32_t pos0, rows, pt, bg;
+            bool     dirty;
+        };
+        static const Fc kFc[] = {
+            {41u, 24u, 6u, 64u, false}, {100u, 20u, 10u, 64u, true}, {9u, 33u, 14u, 16u, false}, {0u, 17u, 2u, 8u, false},
+        };
+        for (size_t ci = 0u; ci < sizeof(kFc) / sizeof(kFc[0]); ++ci) {
+            const Fc& c = kFc[ci];
+            Attn      f = make_sparse_tc_attn(256u, 16u, 2u, c.pt, c.pos0, c.rows, c.bg, false);
+            p22_fill_sel(f, c.dirty);
+            p23_pair(f, fmt("P23f[%zu] pos0=%u rows=%u pt=%u bg=%u %s", ci, c.pos0, c.rows, c.pt, c.bg,
+                            c.dirty ? "dirty" : "clean"),
+                     false, !c.dirty);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4181,6 +4466,7 @@ int main(int argc, char** argv) {
                 prop_v17_qsa();
                 prop_v20_gdn_prefill_v2();
                 prop_v20_qsa_topk_v2();
+                prop_v21_qsa_br2_v3();
                 // P10 (GPU): fp8row_gemm_mma with rows < 128 is BITWISE identical across STATOR_NO_V11_FP8_AUTOTUNE=1
                 // and cold / prewarmed autotune-enabled runs; rows >= 128 runs accurately with clean guards.
                 {

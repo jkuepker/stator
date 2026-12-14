@@ -155,6 +155,10 @@ bool qsa_topk_v2_enabled() noexcept {
     return !env_value_disables(std::getenv(kQsaTopkV2DisableEnv)); // re-read on every call (tests toggle it live)
 }
 
+bool qsa_br2_v3_enabled() noexcept {
+    return !env_value_disables(std::getenv(kQsaBr2V3DisableEnv)); // re-read on every call (tests toggle it live)
+}
+
 // =================================================================================================================
 // Dense BF16 GEMM (+ HcWrite)
 // =================================================================================================================
@@ -459,7 +463,7 @@ bool prefill_qsa_attn(CudaStream& s, const AttnArgs& a, Status* err, const QsaUn
                                              a.sparse ? a.sel.dev_ptr<const int32_t>() : nullptr,
                                              a.sparse ? a.sel_count.dev_ptr<const uint32_t>() : nullptr,
                                              a.out.dev_ptr<uint16_t>(), union_br, union_stride, u_groups, u_mask,
-                                             u_count));
+                                             u_count, union_br != 0u && qsa_br2_v3_enabled()));
     return true;
 }
 
