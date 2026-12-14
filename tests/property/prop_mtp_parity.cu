@@ -5233,30 +5233,39 @@ void prop_v22_prompt_lookup_engine() {
         const int32_t  eos   = off->config().eos_id;
         prompts.push_back(v18_prompt(36u, vocab, eos, false));
         prompts.push_back(v18_prompt(75u, vocab, eos, true));
-        // Build a copy/edit prompt guaranteed to trigger PromptLookup at spec_step 0 and then fall back to MTP catch-up:
-        // copy_p ends with [A, B] == copy_p[0..1], and we iterate a tiny fixed point planting [A, B, tok_0, tok_1, 0]
-        // at copy_p[0..4] (different continuation after tok_1 triggers partial accept + flush_mtp_catchup on step 1).
+        // Build a copy/edit prompt guaranteed to trigger 4-gram PromptLookup entry at spec_step 0 and then fall back to
+        // MTP catch-up: copy_p ends with [A, B, C] == copy_p[0..2], and we iterate a fixed point planting
+        // [A, B, C, tok_0, tok_1, tok_2, mismatch] at copy_p[0..6] so lookup enters cleanly (accepted >= 2), extends
+        // or verifies, and falls back to GPU MTP + flush_mtp_catchup on step 1+. Also add a short periodic suffix prompt
+        // to exercise cyclic LZ77 extension (Bug A: K_lu < cap -> K_lu = cap) under T=0 parity.
         std::vector<int32_t> copy_p = v18_prompt(64u, vocab, eos, false);
-        const int32_t        A = copy_p[0], B = copy_p[1];
+        const int32_t        A = copy_p[0], B = copy_p[1], C = copy_p[2];
         copy_p.push_back(A);
         copy_p.push_back(B);
+        copy_p.push_back(C);
         bool planted = false;
         for (uint32_t iter = 0; iter < 16u; ++iter) {
             const std::vector<int32_t> w = run_wave(*off, {copy_p}, {4u}, false).toks[0];
-            if (w.size() >= 2u && copy_p[2] == w[0]) {
+            if (w.size() >= 3u && copy_p[3] == w[0] && copy_p[4] == w[1]) {
                 planted = true;
                 break;
             }
-            if (w.size() >= 2u) {
-                copy_p[2] = w[0];
-                copy_p[3] = w[1];
-                copy_p[4] = (w.size() >= 3u ? w[2] : w[0]);
-                // Force a mismatch on draft slot 3 so lookup transitions back to GPU MTP + catchup.
-                copy_p[5] = (copy_p[5] == eos || copy_p[5] + 1 >= static_cast<int32_t>(vocab)) ? 1 : copy_p[5] + 1;
+            if (w.size() >= 3u) {
+                copy_p[3] = w[0];
+                copy_p[4] = w[1];
+                copy_p[5] = w[2];
+                // Force a mismatch after 3 tokens so lookup transitions cleanly back to GPU MTP + catchup.
+                copy_p[6] = (copy_p[6] == eos || copy_p[6] + 1 >= static_cast<int32_t>(vocab)) ? 1 : copy_p[6] + 1;
             }
         }
-        chk(planted, "planted 3-gram fixed point in copy_p");
+        chk(planted, "planted 4-gram fixed point in copy_p");
         prompts.push_back(std::move(copy_p));
+
+        std::vector<int32_t> cyc_p = v18_prompt(48u, vocab, eos, false);
+        const int32_t        D = cyc_p[46], E = cyc_p[47];
+        cyc_p[40] = D; cyc_p[41] = E; cyc_p[42] = D; cyc_p[43] = E; cyc_p[44] = D; cyc_p[45] = E;
+        prompts.push_back(std::move(cyc_p));
+
         for (const auto& p : prompts) ref_off.push_back(run_wave(*off, {p}, {kToks}, false).toks[0]);
         off->stop();
     }

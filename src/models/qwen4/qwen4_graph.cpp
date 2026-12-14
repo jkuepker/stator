@@ -238,6 +238,8 @@ struct Qwen4Engine::Impl {
         PromptLookupDrafter  drafter;
         MtpLookupSyncTracker sync;
         CudaBuffer           xprev_ring; // [kDefaultMtpCatchupCap, W] BF16 device ring for lazy MTP catch-up
+        bool                 lu_active   = false;
+        uint32_t             lu_cooldown = 0;
     };
     std::vector<SlotLookup> slot_lookup; // one per slot when mtp_on (pre-allocated in create())
     std::vector<uint32_t> free_states;   // indices into `states` not bound to a live slot (exec_mu)
@@ -2253,12 +2255,24 @@ struct Qwen4Engine::Impl {
         // ---- 0. v0.22 prompt-lookup speculative branch (zero GPU draft cost when suffix matches) -------------------
         const bool k_test_hook = parse_mtp_k_cycle(std::getenv("STATOR_TEST_V18_MTP_K_CYCLE")).len != 0u ||
                                  parse_mtp_k_cycle(std::getenv("STATOR_TEST_V21_CONF_TRUNC_K")).len != 0u;
+        const char* mg_env = std::getenv("STATOR_V22_LOOKUP_MIN_GRAM");
+        const bool  mg_set = (mg_env != nullptr && mg_env[0] != '\0');
         int32_t  lu_toks[kMaxSpecDraft]{};
         uint32_t K_lu = 0u;
-        if (greedy && has_sl && !k_test_hook && mtp_opt.enabled()) {
+        if (greedy && has_sl && !k_test_hook && mtp_opt.enabled() && prompt_lookup_v22_enabled()) {
             SlotLookup& sl = slot_lookup[a.state_idx];
-            if (sl.sync.can_use_mtp()) {
-                (void)sl.drafter.propose(cap, lu_toks, &K_lu);
+            if (sl.lu_cooldown > 0u) {
+                --sl.lu_cooldown;
+            } else if (sl.sync.can_use_mtp()) {
+                // Require 4-gram entry to skip isolated 3-gram punctuation collisions (cooldown 3 steps on <=1 accept);
+                // stay at 3-gram while actively copying. Extend period-P suffix loops to fill `cap` drafts (LZ77).
+                const uint32_t min_g = mg_set ? prompt_lookup_min_gram_v22() : (sl.lu_active ? 3u : 4u);
+                (void)sl.drafter.propose_with(cap, min_g, lu_toks, &K_lu);
+                if (K_lu > 0u && K_lu < cap) {
+                    const uint32_t period = K_lu;
+                    for (uint32_t j = period; j < cap; ++j) lu_toks[j] = lu_toks[j - period];
+                    K_lu = cap;
+                }
             }
             if (K_lu > 0u) {
                 const uint32_t R_lu = K_lu + 1u;
@@ -2330,6 +2344,8 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(commit_verify(a.kv, st, R_lu, n_commit, P_c, dtok, /*xprev_saved=*/false,
                                      /*skip_mtp_qsa_tail=*/true));
                 sl.drafter.append_tokens(emitted->data(), static_cast<uint32_t>(emitted->size()));
+                sl.lu_active = (accepted >= 2u);
+                if (!sl.lu_active) sl.lu_cooldown = 3u;
                 {
                     std::lock_guard<std::mutex> lk(state_mu);
                     metrics.spec_draft_tokens_total += K_lu;
@@ -2710,6 +2726,8 @@ struct Qwen4Engine::Impl {
             sl.drafter.seed_prompt(a.req.prompt_tokens.data(), a.prompt_len);
             sl.drafter.append_tokens(&tok, 1u);
             sl.sync.reset(a.prompt_len);
+            sl.lu_active = false;
+            sl.lu_cooldown = 0u;
         }
         a.m.prompt_ms = ms_since(a.t0);
         a.t_dec = Clock::now();
