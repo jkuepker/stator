@@ -42,6 +42,7 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace stator::qwen4 {
 
@@ -171,6 +172,46 @@ void filtered_probs(const float* l, uint32_t V, const SamplingParams& sp, float*
 
 // Kernel dispatcher (kernels lane, verified against swarm-qw4-kernels `qwen4_kernels.hpp`): `Qwen4Kernels::<op>(CudaStream&, args)`.
 using Kern = Qwen4Kernels;
+
+// v0.22 MTP_PREFILL_KV_ONLY observability (test-only reads via qw4_v22_mtp_prefill_counts_for_test): MTP prefill layer
+// runs that took the K/V/QSA-only body vs the full encode_layer fallback (STATOR_NO_V22_MTP_PREFILL_KV_ONLY=1).
+std::atomic<uint64_t> g_v22_mtp_prefill_kv_only_calls{0};
+std::atomic<uint64_t> g_v22_mtp_prefill_full_calls{0};
+
+// Test-only engine -> Impl registry (Qwen4Engine::impl_ is private; the *_for_test hooks below look engines up here).
+// Registered in Qwen4Engine::Qwen4Engine, removed in ~Qwen4Engine.
+std::mutex                                                      g_v22_engine_registry_mu;
+std::vector<std::pair<const Qwen4Engine*, Qwen4Engine::Impl*>> g_v22_engine_registry;
+
+void v22_register_engine(const Qwen4Engine* e, Qwen4Engine::Impl* impl) {
+    std::lock_guard<std::mutex> lk(g_v22_engine_registry_mu);
+    for (auto& kv : g_v22_engine_registry) {
+        if (kv.first == e) {
+            kv.second = impl;
+            return;
+        }
+    }
+    g_v22_engine_registry.emplace_back(e, impl);
+}
+
+void v22_unregister_engine(const Qwen4Engine* e) noexcept {
+    std::lock_guard<std::mutex> lk(g_v22_engine_registry_mu);
+    for (size_t i = 0; i < g_v22_engine_registry.size(); ++i) {
+        if (g_v22_engine_registry[i].first == e) {
+            g_v22_engine_registry[i] = g_v22_engine_registry.back();
+            g_v22_engine_registry.pop_back();
+            return;
+        }
+    }
+}
+
+Qwen4Engine::Impl* v22_lookup_engine(const Qwen4Engine* e) {
+    std::lock_guard<std::mutex> lk(g_v22_engine_registry_mu);
+    for (const auto& kv : g_v22_engine_registry) {
+        if (kv.first == e) return kv.second;
+    }
+    return nullptr;
+}
 
 } // namespace
 
@@ -1435,7 +1476,78 @@ struct Qwen4Engine::Impl {
         mp.rows = m; mp.pos0 = p.pos0 + 1u; mp.mode = Mode::Prompt; mp.head = Head::None;
         mp.pos = sc.mtp_pos.view(); mp.pos_stride = R; mp.collect = false;
         mp.tail_override = BufferView{}; mp.krow_keep = BufferView{};
+        // The MTP plane (f = num_full) is outside every DebugForwardResult decision table: never record for it.
+        mp.decisions = nullptr;
+        if (mtp_prefill_kv_only_enabled() && w->mtp.layer.full) {
+            g_v22_mtp_prefill_kv_only_calls.fetch_add(1u, std::memory_order_relaxed);
+            return encode_mtp_layer_kv_only(mp, w->mtp.layer);
+        }
+        g_v22_mtp_prefill_full_calls.fetch_add(1u, std::memory_order_relaxed);
         return encode_layer(mp, w->mtp.layer);
+    }
+
+    // v0.22 MTP_PREFILL_KV_ONLY (rollback STATOR_NO_V22_MTP_PREFILL_KV_ONLY=1, re-read on EVERY prefill pass; Prompt
+    // passes are never graph-captured). The MTP prefill layer's output stream (sc.X after encode_layer) is dead:
+    // st->spec_xprev is saved from the trunk before encode_mtp_prefill, and decode drafting / prefix snapshots read ONLY
+    // the MTP plane's K/V cache pages, st->qsa_keys[num_full] and the qsa_tail slice num_full.
+    static bool mtp_prefill_kv_only_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V22_MTP_PREFILL_KV_ONLY"); }
+
+    // Exactly the K / V / indexer-k writes of encode_layer(mp, L) for a Prompt pass (d_ctrl == nullptr, no verify, no
+    // tail_override / krow_keep), with the SAME kernel calls on the SAME inputs, so the MTP KV pages, QSA key pool and
+    // tail are BITWISE identical to the full layer:
+    //   * hc_read(attn_hc) with inj = true (identical call; sc.inj is simply unused afterwards).
+    //   * encode_siblings for a Prompt pass has tc == true => allow_nvfp4_multi == false, so both multi-GEMV branches
+    //     are dead and it reduces to: prequant = siblings_prequant_ok(q, k, v, idx_qk) -> one quantize_bf16_to_fp8_row
+    //     of sc.x_in, then one gemv per sibling with that prequant flag. A prequantised gemv never writes
+    //     sc.m_fp8_x / sc.m_fp8_xs (fp8row_gemm_mma / nvfp4_dense_gemm_w4a8 only read them), so dropping A.q changes no
+    //     input of A.k / A.v / A.idx_qk. A.q stays in the predicate so the branch is decided identically.
+    //   * idx_qk keeps its full [qk_w, D] shape (the cuBLASLt plan is keyed by shape), k_rows = the last 128 columns.
+    //   * k_norm -> qsa_compress -> rope64(k) -> qsa_tail_commit -> kv_append, in encode_attn's order.
+    // Skipped (results dead): q / q_norm / idx_q_norm / rope(q, qi) / QSA score + topk + attention / o + HcWrite /
+    // mlp_hc / MoE.
+    Status encode_mtp_layer_kv_only(const PassReq& mp, const LayerWeights& L) {
+        if (mp.mode != Mode::Prompt || !L.full) return encode_layer(mp, L);
+        const uint32_t Hk = mc.num_kv_heads, hd = mc.head_dim, ih = mc.idx_heads;
+        const uint32_t rows = mp.rows, f = L.sub;
+        const AttnWeights& A = L.attn;
+        const uint32_t qk_w = (ih + 1u) * 128u;
+        const bool tc = true; // Mode::Prompt (== encode_layer / encode_attn's tc)
+        static_assert(nvfp4::kNvfp4MultiMaxProj >= 4u, "encode_siblings sees all four attention siblings");
+        Q4_TRY(hc_read(L.attn_hc, 0, rows, /*inj=*/true, sc.x_in.view(), tc));
+        const bool prequant_x = siblings_prequant_ok(tc, rows, {&A.q, &A.k, &A.v, &A.idx_qk});
+        if (prequant_x) {
+            Q4_TRY(fp8row::quantize_bf16_to_fp8_row(*stream, sc.x_in.view(), sc.m_fp8_x.view(), sc.m_fp8_xs.view(),
+                                                    rows, D));
+        }
+        const BufferView qkbuf = sc.qk.view();
+        Q4_TRY(gemv(sc.x_in.view(), A.k, sc.kk.view(), rows, Hk * hd, D, false, false, tc, prequant_x));
+        Q4_TRY(gemv(sc.x_in.view(), A.v, sc.v.view(), rows, Hk * hd, D, false, false, tc, prequant_x));
+        Q4_TRY(gemv(sc.x_in.view(), A.idx_qk, qkbuf, rows, qk_w, D, false, false, tc, prequant_x));
+        RmsNormArgs nk{};
+        nk.x = sc.kk.view(); nk.w = A.k_norm; nk.y = sc.kn.view(); nk.rows = rows; nk.n_seg = Hk; nk.seg_len = hd;
+        Q4_TRY(k.rmsnorm(*stream, nk));
+        Qwen4SlotState& st = *mp.st;
+        const uint64_t tail_bytes = uint64_t(kQsaRatio) * kQsaDim * 2;
+        const BufferView tail = st.qsa_tail.slice(f * tail_bytes, tail_bytes);
+        const BufferView k_rows = qkbuf.slice(uint64_t(ih) * 128u * 2u, qkbuf.size - uint64_t(ih) * 128u * 2u);
+        QsaCompressArgs qc{};
+        qc.k_rows = k_rows; qc.tail = tail; qc.w_norm = A.idx_k_norm; qc.inv_freq = sc.inv_freq.view();
+        qc.pool = st.qsa_keys[f]; qc.pos0 = mp.pos0; qc.rows = rows; qc.k_stride = qk_w;
+        Q4_TRY(k.qsa_compress(*stream, qc));
+        RopeArgs ro{};
+        ro.positions = mp.pos; ro.inv_freq = sc.inv_freq.view(); ro.rows = rows; ro.pos_stride = mp.pos_stride;
+        ro.sec_h = mc.mrope_section[1]; ro.sec_w = mc.mrope_section[2];
+        ro.x = sc.kn.view(); ro.y = ro.x; ro.heads = Hk; ro.head_dim = hd;
+        Q4_TRY(k.rope64(*stream, ro));
+        QsaTailCommitArgs tca{};
+        tca.k_rows = k_rows; tca.tail = tail; tca.pos0 = mp.pos0; tca.accepted = rows; tca.k_stride = qk_w;
+        Q4_TRY(k.qsa_tail_commit(*stream, tca));
+        const FullLayerKVViews& kv = kvv[f];
+        KvAppendArgs ka{};
+        ka.k = sc.kn.view(); ka.v = sc.v.view(); ka.page_table = mp.kv->full_page_table_gpu;
+        ka.k_pool = kv.kv_cache_k; ka.v_pool = kv.kv_cache_v; ka.rows = rows; ka.pos0 = mp.pos0; ka.hk = Hk;
+        ka.head_dim = hd; ka.page_tokens = pt;
+        return k.kv_append(*stream, ka);
     }
 
     // ---- sampling plumbing -----------------------------------------------------------------------------------------
@@ -2982,9 +3094,10 @@ struct Qwen4Engine::Impl {
 // =============================================================================================================
 // Qwen4Engine
 // =============================================================================================================
-Qwen4Engine::Qwen4Engine() : impl_(std::make_unique<Impl>()) {}
+Qwen4Engine::Qwen4Engine() : impl_(std::make_unique<Impl>()) { v22_register_engine(this, impl_.get()); }
 
 Qwen4Engine::~Qwen4Engine() {
+    v22_unregister_engine(this);
     stop();
     if (impl_ && impl_->stream) {
         impl_->batch_runner.invalidate(*impl_->stream);
@@ -3350,6 +3463,131 @@ EngineMemoryReport Qwen4Engine::memory_report() const noexcept {
     r.slots = static_cast<uint32_t>(impl_->states.size());
     r.spec_mtp = impl_->mtp_on;
     return r;
+}
+
+// =============================================================================================================
+// v0.22 test-only hooks (declared only in tests/property/prop_batch_longctx.cu; no public header change)
+// =============================================================================================================
+void qw4_v22_mtp_prefill_counts_for_test(uint64_t* kv_only_calls, uint64_t* full_calls) noexcept {
+    if (kv_only_calls != nullptr) *kv_only_calls = g_v22_mtp_prefill_kv_only_calls.load(std::memory_order_relaxed);
+    if (full_calls != nullptr) *full_calls = g_v22_mtp_prefill_full_calls.load(std::memory_order_relaxed);
+}
+
+// Byte images of every piece of MTP state a cold prompt prefill leaves behind (the test declares an identical struct).
+struct MtpPrefillStateDumpForTest {
+    uint32_t             prompt_len = 0;
+    uint32_t             mtp_plane  = 0;   // == num_full(): the MTP KV / QSA plane
+    uint32_t             pages      = 0;   // slot KV pages dumped (all pages owned by the slot after prefill)
+    int32_t              first_tok  = 0;   // greedy first token of the prompt
+    std::vector<uint8_t> mtp_k;             // MTP-plane K pages of the slot (zeroed before prefill)
+    std::vector<uint8_t> mtp_v;             // MTP-plane V pages of the slot (zeroed before prefill)
+    std::vector<uint8_t> mtp_qsa_keys;      // st->qsa_keys[num_full] (whole buffer, zeroed before prefill)
+    std::vector<uint8_t> mtp_qsa_tail;      // st->qsa_tail slice num_full
+    std::vector<uint8_t> spec_xprev;        // st->spec_xprev [W] BF16
+    std::vector<uint8_t> mtp_pool_idx_keys; // KV-pool index_keys pages of the MTP plane (prefix-cache mirror target)
+};
+
+// Cold prompt prefill of `ids` on a free slot (no prefix lookup) in passes of <= max_chunk_rows rows (clamped to the
+// engine's pass rows), optionally capturing the floor64(P) prefix snapshot (mirror_qsa_keys_to_pool), then reads back
+// the MTP plane state. Every dumped device range is zeroed first, so stale pool / slot contents can never differ.
+Status qw4_dump_mtp_prefill_state_for_test(Qwen4Engine& eng, const std::vector<int32_t>& ids, uint32_t max_chunk_rows,
+                                           bool capture_prefix, MtpPrefillStateDumpForTest* out) {
+    if (out == nullptr || ids.empty()) return Status::Err(ErrorCode::InvalidArgument, "v22 dump: bad args");
+    Qwen4Engine::Impl* Ip = v22_lookup_engine(&eng);
+    if (Ip == nullptr) return Status::Err(ErrorCode::InvalidArgument, "v22 dump: engine not registered");
+    Qwen4Engine::Impl& I = *Ip;
+    if (!I.mtp_on) return Status::Err(ErrorCode::Unsupported, "v22 dump: engine needs spec mode mtp");
+    const uint32_t P = static_cast<uint32_t>(ids.size());
+    if (uint64_t(P) + 1u > I.cfg.max_model_len) return Status::Err(ErrorCode::ContextOverflow, "v22 dump: prompt too long");
+    for (int32_t t : ids) {
+        if (t < 0 || static_cast<uint32_t>(t) >= I.V) return Status::Err(ErrorCode::InvalidArgument, "v22 dump: bad id");
+    }
+    *out = MtpPrefillStateDumpForTest{};
+    std::lock_guard<std::mutex> ex(I.exec_mu);
+    const uint32_t seq = 0x20000000u | (I.next_seq_id++ & 0x1FFFFFFFu);
+    SequenceKVState* kv = nullptr;
+    Qwen4SlotState* st = nullptr;
+    uint32_t idx = 0;
+    Q4_TRY(I.acquire(seq, &kv, &st, &idx));
+    auto body = [&]() -> Status {
+        const uint32_t f = I.mc.num_full();
+        if (f >= st->qsa_keys.size()) return Status::Err(ErrorCode::InvalidArgument, "v22 dump: slot has no MTP QSA plane");
+        Q4_TRY(I.sync_async_commit());
+        Q4_TRY(I.mgr->ensure_capacity(*kv, std::min<uint32_t>(P + 1u, I.cfg.max_model_len)));
+        const FullLayerKVViews v = get_full_layer_kv_views(*I.mgr, *kv, f);
+        // Each pool plane is [pages_total] contiguous per-page slabs (kv_pool.cpp get_full_layer_kv_views).
+        const uint64_t npages         = I.mgr->pages_total();
+        const uint64_t page_kv_bytes  = uint64_t(I.pt) * I.mc.num_kv_heads * I.mc.head_dim * 2u;
+        const uint64_t page_key_bytes = uint64_t(I.pt / kQsaRatio) * kQsaDim * 2u;
+        const uint64_t tail_bytes     = uint64_t(kQsaRatio) * kQsaDim * 2u;
+        const BufferView tail = st->qsa_tail.slice(uint64_t(f) * tail_bytes, tail_bytes);
+        const bool keys_on = v.index_keys.valid();
+        if (npages == 0u || v.kv_cache_k.size != npages * page_kv_bytes || v.kv_cache_v.size != npages * page_kv_bytes ||
+            (keys_on && v.index_keys.size != npages * page_key_bytes)) {
+            return Status::Err(ErrorCode::InvalidArgument, "v22 dump: unexpected KV pool plane layout");
+        }
+        const std::vector<int32_t> pages = kv->full_page_ids;
+        for (int32_t pid : pages) {
+            if (pid < 0 || uint64_t(pid + 1) * page_kv_bytes > v.kv_cache_k.size ||
+                uint64_t(pid + 1) * page_kv_bytes > v.kv_cache_v.size ||
+                (keys_on && uint64_t(pid + 1) * page_key_bytes > v.index_keys.size)) {
+                return Status::Err(ErrorCode::InvalidArgument, "v22 dump: page id outside the pool");
+            }
+            Q4_TRY(I.stream->memset_async(v.kv_cache_k.slice(uint64_t(pid) * page_kv_bytes, page_kv_bytes), 0, page_kv_bytes));
+            Q4_TRY(I.stream->memset_async(v.kv_cache_v.slice(uint64_t(pid) * page_kv_bytes, page_kv_bytes), 0, page_kv_bytes));
+            if (keys_on) {
+                Q4_TRY(I.stream->memset_async(v.index_keys.slice(uint64_t(pid) * page_key_bytes, page_key_bytes), 0,
+                                              page_key_bytes));
+            }
+        }
+        Q4_TRY(I.stream->memset_async(st->qsa_keys[f], 0, st->qsa_keys[f].size));
+        Q4_TRY(I.stream->memset_async(tail, 0, tail_bytes));
+        if (st->spec_xprev.valid()) Q4_TRY(I.stream->memset_async(st->spec_xprev, 0, st->spec_xprev.size));
+        Q4_TRY(I.stream->synchronize());
+
+        uint32_t pos = 0;
+        int32_t  tok = 0;
+        while (pos < P) {
+            Q4_TRY(I.prefill_one_pass(kv, st, ids.data(), P, &pos, std::max<uint32_t>(1u, max_chunk_rows),
+                                      capture_prefix, /*all_rows=*/false, /*collect=*/false, nullptr, 0, &tok,
+                                      [](uint32_t, uint32_t, const float*) {}));
+        }
+        Q4_TRY(I.commit_wait());
+        if (kv->full_page_ids != pages) return Status::Err(ErrorCode::InvalidArgument, "v22 dump: slot pages changed");
+
+        out->prompt_len = P;
+        out->mtp_plane  = f;
+        out->pages      = static_cast<uint32_t>(pages.size());
+        out->first_tok  = tok;
+        out->mtp_k.resize(static_cast<size_t>(pages.size() * page_kv_bytes));
+        out->mtp_v.resize(static_cast<size_t>(pages.size() * page_kv_bytes));
+        if (keys_on) out->mtp_pool_idx_keys.resize(static_cast<size_t>(pages.size() * page_key_bytes));
+        for (size_t i = 0; i < pages.size(); ++i) {
+            const uint64_t pid = static_cast<uint64_t>(pages[i]);
+            Q4_TRY(I.stream->copy_d2h_async(out->mtp_k.data() + i * page_kv_bytes,
+                                            v.kv_cache_k.slice(pid * page_kv_bytes, page_kv_bytes), page_kv_bytes));
+            Q4_TRY(I.stream->copy_d2h_async(out->mtp_v.data() + i * page_kv_bytes,
+                                            v.kv_cache_v.slice(pid * page_kv_bytes, page_kv_bytes), page_kv_bytes));
+            if (keys_on) {
+                Q4_TRY(I.stream->copy_d2h_async(out->mtp_pool_idx_keys.data() + i * page_key_bytes,
+                                                v.index_keys.slice(pid * page_key_bytes, page_key_bytes),
+                                                page_key_bytes));
+            }
+        }
+        out->mtp_qsa_keys.resize(static_cast<size_t>(st->qsa_keys[f].size));
+        Q4_TRY(I.stream->copy_d2h_async(out->mtp_qsa_keys.data(), st->qsa_keys[f], st->qsa_keys[f].size));
+        out->mtp_qsa_tail.resize(static_cast<size_t>(tail_bytes));
+        Q4_TRY(I.stream->copy_d2h_async(out->mtp_qsa_tail.data(), tail, tail_bytes));
+        if (st->spec_xprev.valid()) {
+            out->spec_xprev.resize(static_cast<size_t>(st->spec_xprev.size));
+            Q4_TRY(I.stream->copy_d2h_async(out->spec_xprev.data(), st->spec_xprev, st->spec_xprev.size));
+        }
+        return I.stream->synchronize();
+    };
+    const Status s = body();
+    if (I.stream) (void)I.commit_wait();
+    I.release(seq, kv, idx);
+    return s;
 }
 
 } // namespace stator::qwen4

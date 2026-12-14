@@ -38,6 +38,20 @@ uint64_t align_up(uint64_t v, uint64_t a) noexcept { return ((v + a - 1u) / a) *
 const uint8_t* bundle_unwired_ptr(const BundleMmap& b) noexcept { return static_cast<const uint8_t*>(b.unwired_host_ptr()); }
 uint64_t       bundle_unwired_len(const BundleMmap& b) noexcept { return b.unwired_mapped_bytes(); }
 
+// Same semantics as qw4_env_flag_set (qw4_graph_ctrl.cuh): set, non-empty and not exactly "0" => flag set.
+bool env_flag_set(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+
+// v0.22 test-only MemAvailable override for build_dense_fp8_cache (qw4_build_dense_fp8_cache_for_test). Thread-local:
+// only the calling test thread's build sees it; production never sets it. The planned size of the last build on this
+// thread (whether it allocated or skipped) is reported back to the test.
+thread_local bool     t_dense_fp8_avail_override_set = false;
+thread_local uint64_t t_dense_fp8_avail_override     = 0;
+thread_local uint64_t t_dense_fp8_planned_bytes      = 0;
+thread_local uint32_t t_dense_fp8_planned_count      = 0;
+
 } // namespace
 
 // =============================================================================================================
@@ -420,6 +434,8 @@ void Qwen4Weights::track_buffer(const BufferView& buf) { impl_->track(buf); }
 uint64_t Qwen4Weights::dense_fp8_cache_bytes() const noexcept { return impl_->dense_fp8_cache_bytes; }
 
 Status Qwen4Weights::build_dense_fp8_cache(CudaDevice& device, CudaStream& stream) {
+    t_dense_fp8_planned_bytes = 0;
+    t_dense_fp8_planned_count = 0;
     if (impl_->dense_fp8_cache_buf.valid() || nvfp4::env_value_disables(std::getenv(nvfp4::kDenseFp8CacheDisableEnv))) {
         return Status::Ok();
     }
@@ -450,6 +466,33 @@ Status Qwen4Weights::build_dense_fp8_cache(CudaDevice& device, CudaStream& strea
         maybe_add(&L.moe.sh_up);
         maybe_add(&L.moe.sh_down);
     }
+    // v0.22: the MTP module's prefill projections (rows = prompt chunk >= 32 => W4A8 / FP8 tensor-core path). The
+    // default MTP_PREFILL_KV_ONLY body runs fc_embedding / fc_hidden / attn_hc / k / v / idx_qk; q / o / mlp_hc and the
+    // shared expert run at rows >= 32 only under the STATOR_NO_V22_MTP_PREFILL_KV_ONLY=1 full-layer fallback (drafting
+    // is 1 row and never reads fp8_w), so they are cached only when that rollback is set at build time. Either way the
+    // K / V / indexer-k inputs see identical weights, so the MTP KV state is bitwise the same in both modes.
+    if (mtp.present) {
+        maybe_add(&mtp.fc_embedding);
+        maybe_add(&mtp.fc_hidden);
+        maybe_add(&mtp.layer.attn_hc.down);
+        maybe_add(&mtp.layer.attn_hc.up);
+        if (mtp.layer.full) {
+            maybe_add(&mtp.layer.attn.k);
+            maybe_add(&mtp.layer.attn.v);
+            maybe_add(&mtp.layer.attn.idx_qk);
+        }
+        if (env_flag_set("STATOR_NO_V22_MTP_PREFILL_KV_ONLY")) {
+            if (mtp.layer.full) {
+                maybe_add(&mtp.layer.attn.q);
+                maybe_add(&mtp.layer.attn.o);
+            }
+            maybe_add(&mtp.layer.mlp_hc.down);
+            maybe_add(&mtp.layer.mlp_hc.up);
+            maybe_add(&mtp.layer.moe.sh_gate);
+            maybe_add(&mtp.layer.moe.sh_up);
+            maybe_add(&mtp.layer.moe.sh_down);
+        }
+    }
     if (targets.empty()) {
         return Status::Ok();
     }
@@ -470,10 +513,20 @@ Status Qwen4Weights::build_dense_fp8_cache(CudaDevice& device, CudaStream& strea
         entries.push_back({dw, wo, ws, so, ss});
     }
     total = align_up(total, 256u);
+    t_dense_fp8_planned_bytes = total;
+    t_dense_fp8_planned_count = static_cast<uint32_t>(entries.size());
     MemInfoSnapshot mi{};
-    QW4W_TRY(OomGuard::read_meminfo(&mi));
+    // Production: 0 == MemAvailable unknown => build. A test override is taken literally (0 => no room).
+    const bool avail_overridden = t_dense_fp8_avail_override_set;
+    if (avail_overridden) {
+        mi.mem_available_bytes = t_dense_fp8_avail_override;
+    } else {
+        QW4W_TRY(OomGuard::read_meminfo(&mi));
+    }
     constexpr uint64_t kHeadroom = 16ULL << 30;
-    if (mi.mem_available_bytes > 0 && mi.mem_available_bytes < total + kHeadroom) {
+    // Overflow-safe form of `avail < total + kHeadroom`.
+    const bool too_small = mi.mem_available_bytes < kHeadroom || mi.mem_available_bytes - kHeadroom < total;
+    if ((avail_overridden || mi.mem_available_bytes > 0) && too_small) {
         std::fprintf(stderr,
                      "[qwen4] dense_fp8_cache skipped: avail=%.2f GiB < need %.2f GiB + 16 GiB headroom\n",
                      double(mi.mem_available_bytes) / double(1ULL << 30), double(total) / double(1ULL << 30));
@@ -638,6 +691,36 @@ Status Qwen4Weights::load(CudaDevice& device, CudaStream& stream, const std::str
     for (const CudaBuffer& b : I.restacked) I.track(b.view());
     *out = std::move(w);
     return Status::Ok();
+}
+
+// v0.22 test-only hook (declared only in tests/property/prop_batch_longctx.cu; no public header change):
+// build_dense_fp8_cache with MemAvailable simulated as `mem_avail_override_bytes` (taken literally, 0 => no room), so
+// the 16 GiB OomGuard headroom boundary is testable on any host without touching real memory pressure. Reports the
+// planned cache size / tensor count of this build (also when it was skipped for lack of headroom).
+Status qw4_build_dense_fp8_cache_for_test(Qwen4Weights* w, CudaDevice& device, CudaStream& stream,
+                                          uint64_t mem_avail_override_bytes, uint64_t* planned_bytes,
+                                          uint32_t* planned_tensors) {
+    if (w == nullptr) return Status::Err(ErrorCode::InvalidArgument, "qw4_build_dense_fp8_cache_for_test: null weights");
+    struct OverrideGuard {
+        explicit OverrideGuard(uint64_t v) {
+            t_dense_fp8_avail_override_set = true;
+            t_dense_fp8_avail_override     = v;
+        }
+        ~OverrideGuard() {
+            t_dense_fp8_avail_override_set = false;
+            t_dense_fp8_avail_override     = 0;
+        }
+        OverrideGuard(const OverrideGuard&)            = delete;
+        OverrideGuard& operator=(const OverrideGuard&) = delete;
+    };
+    Status s;
+    {
+        const OverrideGuard g(mem_avail_override_bytes);
+        s = w->build_dense_fp8_cache(device, stream);
+    }
+    if (planned_bytes != nullptr) *planned_bytes = t_dense_fp8_planned_bytes;
+    if (planned_tensors != nullptr) *planned_tensors = t_dense_fp8_planned_count;
+    return s;
 }
 
 } // namespace stator::qwen4

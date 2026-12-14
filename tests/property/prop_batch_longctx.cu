@@ -69,6 +69,29 @@
 // v0.17 test-only hooks (defined in qw4_head_screen.cu; declared only here, no public header change).
 namespace stator::qwen4 {
 Status head_screen_v17_b16_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, uint32_t* max_threads);
+
+// v0.22 test-only hooks (defined in qwen4_graph.cpp / qwen4_weights.cpp; declared only here, no public header change).
+void qw4_v22_mtp_prefill_counts_for_test(uint64_t* kv_only_calls, uint64_t* full_calls) noexcept;
+
+// Byte images of every piece of MTP state a cold prompt prefill leaves behind (the test declares an identical struct).
+struct MtpPrefillStateDumpForTest {
+    uint32_t             prompt_len = 0;
+    uint32_t             mtp_plane  = 0;   // == num_full(): the MTP KV / QSA plane
+    uint32_t             pages      = 0;   // slot KV pages dumped (all pages owned by the slot after prefill)
+    int32_t              first_tok  = 0;   // greedy first token of the prompt
+    std::vector<uint8_t> mtp_k;             // MTP-plane K pages of the slot (zeroed before prefill)
+    std::vector<uint8_t> mtp_v;             // MTP-plane V pages of the slot (zeroed before prefill)
+    std::vector<uint8_t> mtp_qsa_keys;      // st->qsa_keys[num_full] (whole buffer, zeroed before prefill)
+    std::vector<uint8_t> mtp_qsa_tail;      // st->qsa_tail slice num_full
+    std::vector<uint8_t> spec_xprev;        // st->spec_xprev [W] BF16
+    std::vector<uint8_t> mtp_pool_idx_keys; // KV-pool index_keys pages of the MTP plane (prefix-cache mirror target)
+};
+
+Status qw4_dump_mtp_prefill_state_for_test(Qwen4Engine& eng, const std::vector<int32_t>& ids, uint32_t max_chunk_rows,
+                                           bool capture_prefix, MtpPrefillStateDumpForTest* out);
+Status qw4_build_dense_fp8_cache_for_test(Qwen4Weights* w, CudaDevice& device, CudaStream& stream,
+                                          uint64_t mem_avail_override_bytes, uint64_t* planned_bytes,
+                                          uint32_t* planned_tensors);
 } // namespace stator::qwen4
 
 using namespace stator;
@@ -3105,6 +3128,430 @@ bool prop_v20_engine_c1_vs_batch(const stator::prop::Config& cfg) {
     return all_ok;
 }
 
+// =====================================================================================================================
+// v0.22 -- MTP_PREFILL_KV_ONLY (rollback STATOR_NO_V22_MTP_PREFILL_KV_ONLY=1) + MTP dense FP8 startup cache.
+//   P22a live env toggle switches the MTP prefill layer between the K/V/QSA-only body and the full encode_layer
+//        fallback on the SAME running engine (path counters, both directions, exact per-pass counts).
+//   P22b 0-bit identity of every MTP state byte a cold prefill leaves (MTP-plane K/V pages, QSA key pool + tail,
+//        spec_xprev, mirrored prefix-cache index keys, first token): NVFP4 (+ / - dense FP8 cache), FP8_PerRow, BF16;
+//        P = 1 .. 350, 64 / 128 / 256-row chunks, prefix capture on / off.
+//   P22c T = 0 greedy token parity: spec mtp (kv_only and rollback) == spec off, multi-chunk prompts + prefix-cache
+//        hit resumed into MTP speculative decode.
+//   P22d build_dense_fp8_cache covers the mtp.* projections and honours the 16 GiB OomGuard headroom exactly.
+// =====================================================================================================================
+constexpr const char* kV22Env = "STATOR_NO_V22_MTP_PREFILL_KV_ONLY";
+
+struct V22Counts {
+    uint64_t kv   = 0;
+    uint64_t full = 0;
+};
+
+V22Counts v22_counts() {
+    V22Counts c;
+    qw4_v22_mtp_prefill_counts_for_test(&c.kv, &c.full);
+    return c;
+}
+
+bool v22_nonzero(const std::vector<uint8_t>& b) {
+    return std::any_of(b.begin(), b.end(), [](uint8_t x) { return x != 0u; });
+}
+
+// Empty when equal, else a description of the first difference.
+std::string v22_diff(const char* what, const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    if (a.size() != b.size()) {
+        return std::string(what) + ": size " + std::to_string(a.size()) + " != " + std::to_string(b.size());
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i] != b[i]) return std::string(what) + ": first difference at byte " + std::to_string(i);
+    }
+    return std::string();
+}
+
+struct V22In {
+    uint32_t P          = 1;
+    uint32_t chunk      = 64;
+    bool     capture    = false;
+    bool     full_first = false;
+    uint64_t seed       = 0;
+};
+
+std::string v22_show(const V22In& in) {
+    return "P=" + std::to_string(in.P) + " chunk=" + std::to_string(in.chunk) + " capture=" + std::to_string(in.capture) +
+           " full_first=" + std::to_string(in.full_first) + " seed=" + stator::prop::hex64(in.seed);
+}
+
+// One cold-prefill dump per mode on the SAME engine (env toggled live between them) + path-counter proof + 0-bit
+// comparison of every MTP state buffer.
+bool v22_dump_pair(Qwen4Engine& e, const V22In& in, std::string* why) {
+    Rng                        rng(in.seed);
+    const std::vector<int32_t> ids = make_prompt(in.P, rng);
+    MtpPrefillStateDumpForTest a, b; // a: kv_only (default), b: STATOR_NO_V22_MTP_PREFILL_KV_ONLY=1
+    V22Counts                  da, db;
+    auto run = [&](bool full, MtpPrefillStateDumpForTest* out, V22Counts* delta) -> bool {
+        if (full) {
+            ::setenv(kV22Env, "1", 1);
+        } else {
+            ::unsetenv(kV22Env);
+        }
+        const V22Counts c0 = v22_counts();
+        const Status    st = qw4_dump_mtp_prefill_state_for_test(e, ids, in.chunk, in.capture, out);
+        const V22Counts c1 = v22_counts();
+        ::unsetenv(kV22Env);
+        if (!st.ok()) {
+            *why = std::string(full ? "rollback" : "kv_only") + " dump failed: " + st.message;
+            return false;
+        }
+        delta->kv   = c1.kv - c0.kv;
+        delta->full = c1.full - c0.full;
+        return true;
+    };
+    if (in.full_first) {
+        if (!run(true, &b, &db) || !run(false, &a, &da)) return false;
+    } else {
+        if (!run(false, &a, &da) || !run(true, &b, &db)) return false;
+    }
+    // P22a: the live flag picks the path, and both modes run the MTP layer on exactly the same passes.
+    if (da.full != 0u || db.kv != 0u) {
+        *why = "live toggle did not switch the MTP prefill path (kv_only run: full+=" + std::to_string(da.full) +
+               ", rollback run: kv_only+=" + std::to_string(db.kv) + ")";
+        return false;
+    }
+    const bool runs_ok = in.P >= 2u ? (da.kv > 0u && db.full == da.kv) : (da.kv == 0u && db.full == 0u);
+    if (!runs_ok) {
+        *why = "MTP prefill layer runs: kv_only=" + std::to_string(da.kv) + " rollback=" + std::to_string(db.full);
+        return false;
+    }
+    // P22b: 0-bit identity of every MTP state byte.
+    if (a.pages != b.pages || a.mtp_plane != b.mtp_plane || a.prompt_len != in.P || b.prompt_len != in.P) {
+        *why = "dump geometry differs";
+        return false;
+    }
+    const std::string d = v22_diff("MTP K pages", a.mtp_k, b.mtp_k) + v22_diff("MTP V pages", a.mtp_v, b.mtp_v) +
+                          v22_diff("MTP QSA keys", a.mtp_qsa_keys, b.mtp_qsa_keys) +
+                          v22_diff("MTP QSA tail", a.mtp_qsa_tail, b.mtp_qsa_tail) +
+                          v22_diff("spec_xprev", a.spec_xprev, b.spec_xprev) +
+                          v22_diff("mirrored pool index keys", a.mtp_pool_idx_keys, b.mtp_pool_idx_keys);
+    if (!d.empty()) {
+        *why = d;
+        return false;
+    }
+    if (a.first_tok != b.first_tok) {
+        *why = "first token " + std::to_string(a.first_tok) + " != " + std::to_string(b.first_tok);
+        return false;
+    }
+    // Non-vacuity: the compared buffers really hold the prefill's writes.
+    if (!v22_nonzero(a.spec_xprev)) {
+        *why = "spec_xprev is all zero";
+        return false;
+    }
+    if (in.P >= 2u && (!v22_nonzero(a.mtp_k) || !v22_nonzero(a.mtp_v) ||
+                       !(v22_nonzero(a.mtp_qsa_keys) || v22_nonzero(a.mtp_qsa_tail)))) {
+        *why = "MTP K / V / QSA state not written by the prefill";
+        return false;
+    }
+    if (in.P == 1u && (v22_nonzero(a.mtp_k) || v22_nonzero(a.mtp_v))) {
+        *why = "P == 1 wrote MTP K / V rows";
+        return false;
+    }
+    if (in.capture && in.P >= 256u && !v22_nonzero(a.mtp_pool_idx_keys)) {
+        *why = "prefix capture did not mirror the MTP QSA keys into the pool";
+        return false;
+    }
+    return true;
+}
+
+struct V22Tier {
+    QuantKind   quant;
+    bool        no_fp8_cache;
+    const char* name;
+};
+
+bool prop_v22_mtp_prefill_state_parity(const stator::prop::Config& cfg) {
+    static const V22Tier kTiers[] = {
+        {QuantKind::NVFP4_G16, false, "NVFP4 + dense FP8 cache"},
+        {QuantKind::NVFP4_G16, true, "NVFP4 (STATOR_NO_V16_DENSE_FP8_CACHE=1: W4A8)"},
+        {QuantKind::FP8_PerRow, false, "FP8_PerRow"},
+        {QuantKind::None, false, "BF16"},
+    };
+    // Deterministic edge cases: m = 0, exact (< 32 rows) GEMVs, >= 32-row tensor-core paths, the 64 grid / QSA dense ->
+    // sparse boundary (budget 16 groups = 64 tokens), multi-chunk prompts across the 256-token KV page.
+    static const V22In kEdges[] = {
+        {1, 64, false, false, 0x2201}, {2, 64, true, true, 0x2202},     {3, 256, false, false, 0x2203},
+        {31, 64, false, true, 0x2204}, {32, 256, true, false, 0x2205},  {33, 64, false, false, 0x2206},
+        {63, 128, true, true, 0x2207}, {64, 64, true, false, 0x2208},   {65, 64, false, true, 0x2209},
+        {129, 64, true, false, 0x220A}, {257, 128, true, true, 0x220B}, {350, 64, true, false, 0x220C},
+        {300, 256, false, true, 0x220D}, {256, 256, true, false, 0x220E},
+    };
+    const char* old_env = std::getenv(kV22Env);
+    const std::string old_val = old_env ? old_env : "";
+    const bool had_env = old_env != nullptr;
+    bool all_ok = true;
+    for (uint32_t t = 0; t < 4u; ++t) {
+        const V22Tier& tier = kTiers[t];
+        const std::string path = "prop_batch_longctx_v22_" + std::to_string(static_cast<unsigned long>(::getpid())) +
+                                 "_" + std::to_string(t) + "_mtp.stator";
+        TempFileGuard guard{path};
+        if (!write_synth_qwen4_bundle(guard.path, tier.quant, 0xA11CE022ULL + t, /*include_mtp=*/true)) {
+            std::printf("FAIL P22b [%s]: could not write the synthetic Qwen4 bundle\n", tier.name);
+            all_ok = false;
+            continue;
+        }
+        EnvGuard cache_guard("STATOR_NO_V16_DENSE_FP8_CACHE", tier.no_fp8_cache ? "1" : nullptr);
+        ::unsetenv(kV22Env);
+        std::unique_ptr<Qwen4Engine> e;
+        const Status st = open_synth_engine(guard.path, 256, /*prefix_cache=*/true, &e, SpecMode::Mtp, 1024);
+        if (!st.ok() || !e) {
+            std::printf("FAIL P22b [%s]: open spec-mtp synth engine: %s\n", tier.name, st.message.c_str());
+            all_ok = false;
+            continue;
+        }
+        bool edges_ok = true;
+        std::string why;
+        for (const V22In& in : kEdges) {
+            if (!v22_dump_pair(*e, in, &why)) {
+                std::printf("[FAIL] P22a/b [%s] edge %s: %s\n", tier.name, v22_show(in).c_str(), why.c_str());
+                edges_ok = false;
+                break;
+            }
+        }
+        std::printf("%s P22a/b [%s] deterministic edges (P = 1 .. 350, chunks 64/128/256, capture on/off)\n",
+                    edges_ok ? "[PASS]" : "[FAIL]", tier.name);
+        all_ok = all_ok && edges_ok;
+
+        auto gen = [](stator::prop::Rng& r) {
+            static const uint32_t kChunks[] = {64u, 128u, 256u};
+            V22In in;
+            switch (r.below(4)) {
+                case 0: in.P = 1u + static_cast<uint32_t>(r.below(31)); break;   // exact GEMV rows
+                case 1: in.P = 32u + static_cast<uint32_t>(r.below(40)); break;  // tensor-core rows, grid edge
+                case 2: in.P = 120u + static_cast<uint32_t>(r.below(150)); break; // multi-chunk, sparse QSA
+                default: in.P = 250u + static_cast<uint32_t>(r.below(101)); break; // KV page crossing
+            }
+            in.chunk      = kChunks[r.below(3)];
+            in.capture    = r.chance(1, 2);
+            in.full_first = r.chance(1, 2);
+            in.seed       = r.next_u64();
+            return in;
+        };
+        auto prop = [&](const V22In& in, std::string* w) { return v22_dump_pair(*e, in, w); };
+        stator::prop::Config c = cfg;
+        c.trials               = std::max<uint32_t>(8u, cfg.trials / 4u);
+        c.seed                 = cfg.seed ^ (0x22B0ULL + t);
+        const std::string name = std::string("P22a/b [") + tier.name +
+                                 "] MTP prefill state kv_only == STATOR_NO_V22_MTP_PREFILL_KV_ONLY=1 (0-bit, live toggle)";
+        auto show = [](const V22In& in) { return v22_show(in); };
+        all_ok = stator::prop::check<V22In>(name.c_str(), c, gen, prop, show) && all_ok;
+        e->stop();
+    }
+    if (had_env) {
+        ::setenv(kV22Env, old_val.c_str(), 1);
+    } else {
+        ::unsetenv(kV22Env);
+    }
+    return all_ok;
+}
+
+bool prop_v22_engine_token_parity(const stator::prop::Config& cfg) {
+    const std::string path =
+        "prop_batch_longctx_v22_tok_" + std::to_string(static_cast<unsigned long>(::getpid())) + "_mtp.stator";
+    TempFileGuard guard{path};
+    if (!write_synth_qwen4_bundle(guard.path, QuantKind::NVFP4_G16, 0xA11CE122ULL, /*include_mtp=*/true)) {
+        std::printf("FAIL P22c: could not write the synthetic Qwen4 bundle\n");
+        return false;
+    }
+    bool all_ok = true;
+    auto check_cond = [&](bool cond, const std::string& msg) {
+        std::printf("%s %s\n", cond ? "[PASS]" : "[FAIL]", msg.c_str());
+        all_ok = all_ok && cond;
+    };
+    EnvGuard clear(kV22Env, nullptr);
+    Rng rng(cfg.seed ^ 0x5EED22ULL);
+    static constexpr uint32_t kLens[] = {300, 450, 600, 17, 70, 131};
+    std::vector<std::vector<int32_t>> prompts[2]; // one disjoint prompt set per mode (cold runs + prefix hits)
+    for (uint32_t m = 0; m < 2u; ++m) {
+        for (uint32_t len : kLens) prompts[m].push_back(make_prompt(len, rng));
+    }
+    constexpr uint32_t kToks = 24;
+    std::vector<std::vector<int32_t>> ref[2];
+    {
+        std::unique_ptr<Qwen4Engine> e;
+        const Status st = open_synth_engine(guard.path, 64, false, &e, SpecMode::Off, 1024);
+        check_cond(st.ok() && e != nullptr, "P22c open spec-off synth Qwen4Engine (MTP bundle)");
+        if (!st.ok() || !e) return false;
+        bool ok = true;
+        for (uint32_t m = 0; m < 2u; ++m) {
+            for (const std::vector<int32_t>& p : prompts[m]) {
+                wait_engine_idle(*e);
+                const EngineWave w = run_engine_wave(*e, {p}, {kToks});
+                ok = ok && w.all_finished && w.frs[0] == FinishReason::Length && w.toks[0].size() == kToks;
+                ref[m].push_back(w.toks[0]);
+            }
+        }
+        check_cond(ok, "P22c spec-off references (12 prompts x 24 greedy tokens, 64-row prefill chunks)");
+        e->stop();
+    }
+    std::unique_ptr<Qwen4Engine> e;
+    const Status st = open_synth_engine(guard.path, 64, /*prefix_cache=*/true, &e, SpecMode::Mtp, 1024);
+    check_cond(st.ok() && e != nullptr, "P22c open spec-mtp synth Qwen4Engine (prefix cache on)");
+    if (!st.ok() || !e) return false;
+    for (uint32_t m = 0; m < 2u; ++m) {
+        const bool rollback = m == 1u;
+        EnvGuard   g(kV22Env, rollback ? "1" : nullptr);
+        const V22Counts c0 = v22_counts();
+        bool     cold_ok = true, hit_ok = true;
+        uint64_t proposed = 0, cached = 0;
+        for (size_t i = 0; i < prompts[m].size(); ++i) {
+            for (uint32_t rep = 0; rep < 2u; ++rep) { // rep 0: cold prefill (+ capture), rep 1: prefix-cache hit
+                wait_engine_idle(*e);
+                const EngineWave w = run_engine_wave(*e, {prompts[m][i]}, {kToks});
+                const bool same = w.all_finished && w.frs[0] == FinishReason::Length && w.toks[0] == ref[m][i];
+                if (rep == 0u) {
+                    cold_ok = cold_ok && same;
+                } else {
+                    hit_ok = hit_ok && same;
+                    cached += w.metrics.empty() ? 0u : w.metrics[0].cached_tokens;
+                }
+                proposed += w.metrics.empty() ? 0u : w.metrics[0].spec_proposed;
+            }
+        }
+        const V22Counts c1 = v22_counts();
+        const bool path_ok = rollback ? (c1.full > c0.full && c1.kv == c0.kv) : (c1.kv > c0.kv && c1.full == c0.full);
+        const std::string tag = rollback ? "STATOR_NO_V22_MTP_PREFILL_KV_ONLY=1" : "kv_only default";
+        check_cond(cold_ok, "P22c " + tag + ": spec mtp cold prefill (multi-chunk) == spec-off tokens (T=0)");
+        check_cond(hit_ok && cached > 0u, "P22c " + tag + ": prefix-cache hit resumed into MTP decode == spec-off tokens "
+                                         "(cached tokens " + std::to_string(cached) + ")");
+        check_cond(proposed > 0u, "P22c " + tag + ": MTP drafted (spec_proposed " + std::to_string(proposed) + ")");
+        check_cond(path_ok, "P22c " + tag + ": MTP prefill took the expected path");
+    }
+    e->stop();
+    return all_ok;
+}
+
+bool prop_v22_dense_fp8_cache_mtp(CudaDevice& dev) {
+    const std::string path =
+        "prop_batch_longctx_v22_w_" + std::to_string(static_cast<unsigned long>(::getpid())) + "_mtp.stator";
+    TempFileGuard guard{path};
+    if (!write_synth_qwen4_bundle(guard.path, QuantKind::NVFP4_G16, 0xA11CE222ULL, /*include_mtp=*/true)) {
+        std::printf("FAIL P22d: could not write the synthetic Qwen4 bundle\n");
+        return false;
+    }
+    bool all_ok = true;
+    auto check_cond = [&](bool cond, const std::string& msg) {
+        std::printf("%s %s\n", cond ? "[PASS]" : "[FAIL]", msg.c_str());
+        all_ok = all_ok && cond;
+    };
+    EnvGuard no_disable("STATOR_NO_V16_DENSE_FP8_CACHE", nullptr);
+    std::unique_ptr<CudaStream> stream;
+    BundleInfo                  info;
+    Qwen4Config                 mc;
+    Status st = CudaStream::create(dev, &stream);
+    if (st.ok()) st = peek_bundle_info(guard.path, &info);
+    if (st.ok()) st = parse_qwen4_config(info, &mc);
+    check_cond(st.ok(), "P22d stream + synthetic MTP bundle config" + (st.ok() ? std::string() : ": " + st.message));
+    if (!st.ok()) return false;
+
+    constexpr uint64_t kHeadroom = 16ULL << 30;
+    constexpr uint64_t kHuge     = 1ULL << 62;
+    struct Build {
+        std::unique_ptr<Qwen4Weights> w;
+        uint64_t                      planned = 0;
+        uint32_t                      tensors = 0;
+        Status                        st;
+    };
+    auto load_and_build = [&](bool load_mtp, uint64_t avail) {
+        Build b;
+        WeightLoadOptions o;
+        o.load_mtp = load_mtp;
+        b.st = Qwen4Weights::load(dev, *stream, guard.path, mc, o, &b.w);
+        if (b.st.ok()) b.st = qw4_build_dense_fp8_cache_for_test(b.w.get(), dev, *stream, avail, &b.planned, &b.tensors);
+        return b;
+    };
+    auto mtp_core = [](const Qwen4Weights& w) {
+        return std::vector<const DenseWeight*>{&w.mtp.fc_embedding,       &w.mtp.fc_hidden,    &w.mtp.layer.attn_hc.down,
+                                               &w.mtp.layer.attn_hc.up,   &w.mtp.layer.attn.k, &w.mtp.layer.attn.v,
+                                               &w.mtp.layer.attn.idx_qk};
+    };
+    auto mtp_fallback = [](const Qwen4Weights& w) {
+        return std::vector<const DenseWeight*>{&w.mtp.layer.attn.q,       &w.mtp.layer.attn.o,
+                                               &w.mtp.layer.mlp_hc.down,  &w.mtp.layer.mlp_hc.up,
+                                               &w.mtp.layer.moe.sh_gate,  &w.mtp.layer.moe.sh_up,
+                                               &w.mtp.layer.moe.sh_down};
+    };
+    auto cached = [](const DenseWeight* d) { return d->fp8_w.valid() && d->fp8_row_scale.valid(); };
+    auto none_cached = [&](const Qwen4Weights& w) {
+        for (const LayerWeights& L : w.layers) {
+            for (const DenseWeight* d : {&L.attn_hc.down, &L.attn_hc.up, &L.mlp_hc.down, &L.mlp_hc.up,
+                                         &L.moe.sh_gate, &L.moe.sh_up, &L.moe.sh_down}) {
+                if (d->fp8_w.valid() || d->fp8_row_scale.valid()) return false;
+            }
+        }
+        for (const DenseWeight* d : mtp_core(w)) {
+            if (d->fp8_w.valid() || d->fp8_row_scale.valid()) return false;
+        }
+        return true;
+    };
+
+    // Trunk-only reference (no mtp.* loaded): the MTP entries are what the full build adds on top.
+    uint64_t trunk_bytes = 0;
+    uint32_t trunk_tensors = 0;
+    {
+        EnvGuard  g(kV22Env, nullptr);
+        Build     b = load_and_build(false, kHuge);
+        const bool ok = b.st.ok() && b.w && b.w->dense_fp8_cache_bytes() > 0u && b.w->dense_fp8_cache_bytes() == b.planned;
+        trunk_bytes   = b.planned;
+        trunk_tensors = b.tensors;
+        check_cond(ok, "P22d trunk-only cache built (" + std::to_string(trunk_tensors) + " tensors, " +
+                           std::to_string(trunk_bytes) + " B)" + (b.st.ok() ? std::string() : ": " + b.st.message));
+    }
+    uint64_t total = 0;
+    {
+        EnvGuard   g(kV22Env, nullptr);
+        Build      b  = load_and_build(true, kHuge);
+        bool       ok = b.st.ok() && b.w != nullptr;
+        if (ok) {
+            total = b.planned;
+            ok    = b.w->dense_fp8_cache_bytes() == total && total > trunk_bytes && b.tensors == trunk_tensors + 7u;
+            for (const DenseWeight* d : mtp_core(*b.w)) ok = ok && cached(d);
+            for (const DenseWeight* d : mtp_fallback(*b.w)) ok = ok && !d->fp8_w.valid() && !d->fp8_row_scale.valid();
+            ok = ok && b.w->unwired_bytes_overlapping_engine_buffers() == 0u;
+        }
+        check_cond(ok, "P22d kv_only default: cache adds mtp.{fc_embedding, fc_hidden, attn_hc.{down,up}, attn.{k,v,idx_qk}} "
+                       "only (" + std::to_string(b.tensors) + " tensors, " + std::to_string(total) + " B), audit clean");
+    }
+    {
+        EnvGuard g(kV22Env, "1");
+        Build    b  = load_and_build(true, kHuge);
+        bool     ok = b.st.ok() && b.w != nullptr;
+        if (ok) {
+            ok = b.w->dense_fp8_cache_bytes() == b.planned && b.planned > total && b.tensors == trunk_tensors + 14u;
+            for (const DenseWeight* d : mtp_core(*b.w)) ok = ok && cached(d);
+            for (const DenseWeight* d : mtp_fallback(*b.w)) ok = ok && cached(d);
+        }
+        check_cond(ok, "P22d STATOR_NO_V22_MTP_PREFILL_KV_ONLY=1 at build: also caches mtp.attn.{q,o}, mlp_hc, shared expert ("
+                           + std::to_string(b.tensors) + " tensors)");
+    }
+    if (total == 0u) return false;
+    {
+        EnvGuard g(kV22Env, nullptr);
+        bool     ok = true;
+        for (const uint64_t avail : {uint64_t(0), uint64_t(1), uint64_t(8ULL << 30), kHeadroom, kHeadroom + total - 1u}) {
+            Build b = load_and_build(true, avail);
+            ok = ok && b.st.ok() && b.w && b.w->dense_fp8_cache_bytes() == 0u && b.planned == total && none_cached(*b.w);
+        }
+        check_cond(ok, "P22d MemAvailable < cache + 16 GiB (0, 1 B, 8 GiB, 16 GiB, 16 GiB + cache - 1 B): skipped, nothing cached");
+    }
+    {
+        EnvGuard g(kV22Env, nullptr);
+        Build    b  = load_and_build(true, kHeadroom + total);
+        bool     ok = b.st.ok() && b.w && b.w->dense_fp8_cache_bytes() == total;
+        if (ok) {
+            for (const DenseWeight* d : mtp_core(*b.w)) ok = ok && cached(d);
+        }
+        check_cond(ok, "P22d MemAvailable == cache + 16 GiB exactly: built, mtp.* cached");
+    }
+    return all_ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3150,6 +3597,9 @@ int main(int argc, char** argv) {
     ok = prop_v20_func_attrs() && ok;
     ok = prop_v20_batch_vs_c1(*dev, cfg) && ok;
     ok = prop_v20_engine_c1_vs_batch(cfg) && ok;
+    ok = prop_v22_dense_fp8_cache_mtp(*dev) && ok;
+    ok = prop_v22_mtp_prefill_state_parity(cfg) && ok;
+    ok = prop_v22_engine_token_parity(cfg) && ok;
     std::printf("\n%s\n", ok ? "ALL PROPERTIES PASS" : "PROPERTY FAILURES");
     return ok ? 0 : 1;
 }
