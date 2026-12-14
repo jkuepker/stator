@@ -156,6 +156,41 @@ struct Qw4MoeCombineParams {
     uint32_t inj_stride;
 };
 
+// v0.21.0 MoE combine V3 (rollback STATOR_NO_V21_MOE_COMBINE_V3=1; set && != "0" disables, re-read on every call):
+// the prefill routed-expert down projection (qw4_nvfp4_moe_mma_w4a8_down_ares_acc_v21) reduces the top_k weighted expert
+// rows of every token directly into a [rows, d_model] uint64 fixed-point accumulator that REUSES the y_experts scratch
+// (rows * d_model * 8 <= P * d_model * 2 bytes for top_k >= 4), and qw4_moe_combine_acc_v21 decodes it (no BF16
+// [P, d_model] round trip). Integer addition is associative and commutative: the accumulator is BITWISE independent of
+// the CTA / atomic order.
+//
+// Accumulator word (one per (row, d); each valid (row, slot) pair adds exactly one encoded contribution):
+//   bits [ 0, 52): sum of biased fixed-point values (fx + 2^47), fx = rne(c * 2^24), |fx| <= 2^47
+//   bits [52, 56): number of contributions n (<= kQw4V21MaxTopK)
+//   bits [56, 60): number of "+special" contributions (+Inf, c >= 2^23, NaN)
+//   bits [60, 64): number of "-special" contributions (-Inf, c <= -2^23, NaN)
+// where c = float(bf16) is EXACTLY the BF16 value the V1 down epilogue stores in y_experts (rA(rA(acc * s_tensor) * w)).
+// Decode: pos && neg -> NaN, pos -> +Inf, neg -> -Inf, else float_rn(sum - n * 2^47) * 2^-24 (one rounding; the V1 FP32
+// ascending-id chain rounds up to top_k - 1 times). Finite |c| >= 2^23 (8.4e6, far above any Qwen4 activation)
+// saturates to +-Inf instead of the V1 finite sum: no host sync can recover a value the accumulator never stored.
+// Resolution 2^-24 (5.96e-8, == FP32 ulp at 0.5..1); BF16 contributions with |c| >= 2^-17 are exact.
+inline constexpr uint32_t kQw4V21FracBits  = 24u;                     // fixed-point scale 2^24
+inline constexpr uint32_t kQw4V21BiasLog2  = 47u;                     // per-contribution bias 2^47
+inline constexpr uint32_t kQw4V21CntShift  = 52u;                     // n
+inline constexpr uint32_t kQw4V21PosShift  = 56u;                     // +special count
+inline constexpr uint32_t kQw4V21NegShift  = 60u;                     // -special count
+inline constexpr uint32_t kQw4V21MinTopK   = 4u;                      // rows * D * 8 <= rows * top_k * D * 2
+inline constexpr uint32_t kQw4V21MaxTopK   = 8u;                      // 4-bit counters; 8 * 2^48 < 2^52
+inline constexpr float    kQw4V21Limit     = 8388608.0f;              // 2^23: |c| >= limit -> special
+inline constexpr float    kQw4V21Scale     = 16777216.0f;             // 2^24
+inline constexpr float    kQw4V21InvScale  = 5.9604644775390625e-8f;  // 2^-24
+inline constexpr uint64_t kQw4V21FieldMask = (uint64_t(1) << kQw4V21CntShift) - 1u;
+static_assert(kQw4V21BiasLog2 + 1u + 3u <= kQw4V21CntShift, "8 biased contributions (each <= 2^48) fit 52 bits");
+static_assert(kQw4V21FracBits + 23u == kQw4V21BiasLog2, "|c| < 2^23 => |rne(c * 2^24)| <= 2^47");
+static_assert(kQw4V21MaxTopK < 16u && kQw4V21NegShift + 4u == 64u, "4-bit counters, top field ends at bit 63");
+inline constexpr uint64_t qw4_v21_acc_bytes(uint32_t rows, uint32_t d_model) noexcept {
+    return uint64_t(rows) * d_model * sizeof(uint64_t);
+}
+
 // qw4_rmsnorm: Qwen4MoeTextRMSNorm (add_one = 1 => (1.0f + float(w)) in FP32) over segments of seg_len
 struct Qw4RmsNormParams {
     uint32_t rows;
@@ -805,6 +840,18 @@ struct MoeCombineArgs {
     uint32_t   hc_count      = 4;
     uint32_t   hc_row_stride = 0;
     uint32_t   inj_stride    = 0;
+    // v0.21.0 (defaults keep every existing caller BITWISE unchanged):
+    //  * y_discard: hc_fuse only — the caller never reads `out` again (Prompt sc.y after the fused HcWrite), so the
+    //    combine MAY skip the `out` store (taken by qw4_moe_combine_vec8_v2 / qw4_moe_combine_acc_v21; the other
+    //    kernels and STATOR_NO_V21_MOE_COMBINE_V3=1 still store it). hc_x is BITWISE identical either way. Ignored
+    //    without hc_fuse (then `out` is the only result).
+    //  * y_acc_v21: y_experts holds the v0.21.0 uint64 fixed-point accumulator [rows, d_model] (see kQw4V21*) written
+    //    by nvfp4::detail::launch_nvfp4_moe_experts_mma_v21 (*acc_mode == true), NOT BF16 [rows, top_k, d_model].
+    //    Requires !hf_bitwise, top_k <= kQw4V21MaxTopK, d_model % 8 == 0, 16-byte aligned y_experts / out / shared /
+    //    hc_x and strides % 8 == 0 (InvalidArgument otherwise: the BF16 rows no longer exist, so there is no fallback).
+    //    ids are not read.
+    bool       y_discard     = false;
+    bool       y_acc_v21     = false;
 };
 
 // Full sparse-MoE block for <= 8 rows: router GEMV -> route -> union -> experts -> shared expert -> combine.
@@ -1317,5 +1364,14 @@ private:
 };
 
 static_assert(std::is_final_v<Qwen4Kernels>, "Qwen4Kernels must be final (AGENTS.md §3.1)");
+
+// v0.21.0 MoE combine V3 rollback flag (STATOR_NO_V21_MOE_COMBINE_V3: set && != "0" disables => V1 BF16 y_experts +
+// qw4_moe_combine_vec8_v2 and `out` always stored). Re-read on EVERY call, never cached (CUDA Graph captures read it
+// on the host at capture time).
+inline constexpr const char* kMoeCombineV3DisableEnv = "STATOR_NO_V21_MOE_COMBINE_V3";
+bool moe_combine_v3_enabled() noexcept;
+
+// Test-only (v0.21.0): cudaFuncAttributes of qw4_moe_combine_acc_v21 (max localSizeBytes / numRegs / static SMEM).
+Status moe_combine_v21_probe_for_test(uint32_t* local_bytes, uint32_t* regs, uint32_t* static_smem);
 
 } // namespace stator::qwen4

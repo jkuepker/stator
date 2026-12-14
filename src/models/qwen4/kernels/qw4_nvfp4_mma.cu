@@ -2881,6 +2881,67 @@ __device__ __forceinline__ void qw4nm_w4a8_epilogue(const float (&acc)[NB][kMT][
 __device__ __forceinline__ uint32_t qw4nm_ares_word(uint32_t r, uint32_t chunk) {
     return r * kQw4AresRowW + ((chunk ^ (r & 7u)) << 2);
 }
+
+// v0.21.0 MoE combine V3: one routed contribution c (the exact BF16 value the V1 epilogue stores) -> its uint64
+// accumulator word (layout: kQw4V21* in qwen4_kernels.hpp). Flag-immune: the range / NaN / sign tests are integer bit
+// tests, the * 2^24 is a non-ftz mul.rn (exact: power of two, |c| < 2^23), and cvt.rni.s64 rounds ties to even
+// (BF16 values below 2^-24 resolution round to the nearest multiple of 2^-24; subnormals -> 0 either way).
+__device__ __forceinline__ unsigned long long qw4nm_v21_encode(float c) {
+    constexpr unsigned long long kOne  = 1ull << kQw4V21CntShift;
+    constexpr long long          kBias = 1ll << kQw4V21BiasLog2;
+    const uint32_t               u     = __float_as_uint(c);
+    const uint32_t               mag   = u & 0x7FFFFFFFu;
+    if (mag < 0x4B000000u) { // |c| < 2^23 (finite)
+        const long long fx = __float2ll_rn(qw4nm_mul_rn(c, kQw4V21Scale));
+        return kOne + static_cast<unsigned long long>(fx + kBias);
+    }
+    const bool         nan = mag > 0x7F800000u;
+    unsigned long long w   = kOne + static_cast<unsigned long long>(kBias); // fx = 0
+    if (nan || (u >> 31) == 0u) {
+        w += 1ull << kQw4V21PosShift; // +Inf / c >= 2^23 / NaN
+    }
+    if (nan || (u >> 31) != 0u) {
+        w += 1ull << kQw4V21NegShift; // -Inf / c <= -2^23 / NaN
+    }
+    return w;
+}
+
+// v0.21.0 down epilogue: the V1 per-element value c = bf16(rA(rA(acc * s_tensor) * w)) (qw4nm_w4a8_epilogue<false>,
+// identical ops) is encoded and reduced with red.global.add.u64 into acc_out[row = pair / top_k, col] instead of
+// being stored to y[pair, col]. A thread's 2 adjacent columns x 4 n8 subtiles; a warp covers 8 rows x 8 columns per
+// subtile (64-byte row segments).
+template <uint32_t kMT, uint32_t kNT>
+__device__ __forceinline__ void qw4nm_w4a8_epilogue_acc_v21(const float (&acc)[1][kMT][kNT][4], const uint32_t* spair,
+                                                            unsigned long long* acc_out, const uint16_t* wts,
+                                                            float sv0, uint32_t n0, uint32_t n_dim, uint32_t top_k,
+                                                            uint32_t wm, uint32_t wn, uint32_t gid, uint32_t tig) {
+    const uint32_t n_base = n0 + wn * (kNT * 8u) + tig * 2u;
+#pragma unroll
+    for (uint32_t mt = 0u; mt < kMT; ++mt) {
+#pragma unroll
+        for (uint32_t hf = 0u; hf < 2u; ++hf) {
+            const uint32_t lr   = wm * (kMT * 16u) + mt * 16u + gid + hf * 8u;
+            const uint32_t pair = spair[lr];
+            if (pair == kQw4NvNoPair) {
+                continue;
+            }
+            unsigned long long* const dst = acc_out + uint64_t(pair / top_k) * n_dim + n_base;
+            const float               wk  = qw4_bf2f(__ldg(&wts[pair]));
+#pragma unroll
+            for (uint32_t nt_i = 0u; nt_i < kNT; ++nt_i) {
+                if (n_base + nt_i * 8u >= n_dim) {
+                    continue; // n_dim % 8 == 0: an n8 subtile is either fully in range or fully out
+                }
+#pragma unroll
+                for (uint32_t j = 0u; j < 2u; ++j) {
+                    const float d = qw4_rA(qw4nm_mul_rn(acc[0][mt][nt_i][hf * 2u + j], sv0));
+                    const float c = qw4_bf2f(qw4_f2bf(qw4nm_mul_rn(d, wk)));
+                    (void)atomicAdd(dst + nt_i * 8u + j, qw4nm_v21_encode(c)); // result unused => RED.ADD.64
+                }
+            }
+        }
+    }
+}
 #endif
 
 template <bool kGateUp>
@@ -3079,13 +3140,13 @@ __global__ void qw4_nvfp4_moe_mma_w4a8_ring_bm64(const uint16_t* asrc, const uin
 
 // Down projection only (out = y [P, n_dim], A = h [P, 512]); p.k_dim == kQw4AresK (host-gated). Block x serves the
 // N-blocks [x * n_group, min((x + 1) * n_group, ceil(n_dim / 128))).
-__launch_bounds__(256, 2)
-__global__ void qw4_nvfp4_moe_mma_w4a8_down_ares_bm64(const uint16_t* asrc, const uint8_t* w0, const uint8_t* sb0,
-                                                      const float* st0, const uint32_t* offsets,
-                                                      const uint32_t* n_tiles, const uint32_t* tile_e,
-                                                      const uint32_t* tile_m0, const uint32_t* perm,
-                                                      const uint16_t* wts, uint16_t* out, Qw4Nvfp4MmaParams p,
-                                                      uint32_t n_group) {
+// kAcc (v0.21.0 qw4_nvfp4_moe_mma_w4a8_down_ares_acc_v21): identical main loop; the epilogue reduces the encoded
+// per-pair values into acc_out [rows, n_dim] (qw4nm_w4a8_epilogue_acc_v21) instead of storing y [P, n_dim].
+template <bool kAcc>
+__device__ __forceinline__ void qw4_nvfp4_moe_mma_w4a8_down_ares_impl(
+    const uint16_t* asrc, const uint8_t* w0, const uint8_t* sb0, const float* st0, const uint32_t* offsets,
+    const uint32_t* n_tiles, const uint32_t* tile_e, const uint32_t* tile_m0, const uint32_t* perm, const uint16_t* wts,
+    uint16_t* out, unsigned long long* acc_out, const Qw4Nvfp4MmaParams& p, uint32_t n_group) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     constexpr uint32_t BM  = 64u;
     constexpr uint32_t BN  = kQw4W4a8BN<false>; // 128
@@ -3229,10 +3290,69 @@ __global__ void qw4_nvfp4_moe_mma_w4a8_down_ares_bm64(const uint16_t* asrc, cons
                 __syncthreads(); // sb_q / sb_tile are overwritten by the next conversion (block-uniform condition)
             }
         }
-        qw4nm_w4a8_epilogue<false, 1u, kMT, kNT>(acc, spair, out, wts, sv0, sv0, nb * BN, p.n_dim, wm, wn, gid, tig);
+        if constexpr (kAcc) {
+            qw4nm_w4a8_epilogue_acc_v21<kMT, kNT>(acc, spair, acc_out, wts, sv0, nb * BN, p.n_dim, p.top_k, wm, wn,
+                                                  gid, tig);
+        } else {
+            qw4nm_w4a8_epilogue<false, 1u, kMT, kNT>(acc, spair, out, wts, sv0, sv0, nb * BN, p.n_dim, wm, wn, gid,
+                                                     tig);
+        }
     }
 #elif defined(__CUDA_ARCH__)
     __trap(); // unreachable: the host dispatch is gated on device_supports_fp8_mma() (sm_89+)
+#endif
+}
+
+__launch_bounds__(256, 2)
+__global__ void qw4_nvfp4_moe_mma_w4a8_down_ares_bm64(const uint16_t* asrc, const uint8_t* w0, const uint8_t* sb0,
+                                                      const float* st0, const uint32_t* offsets,
+                                                      const uint32_t* n_tiles, const uint32_t* tile_e,
+                                                      const uint32_t* tile_m0, const uint32_t* perm,
+                                                      const uint16_t* wts, uint16_t* out, Qw4Nvfp4MmaParams p,
+                                                      uint32_t n_group) {
+    qw4_nvfp4_moe_mma_w4a8_down_ares_impl<false>(asrc, w0, sb0, st0, offsets, n_tiles, tile_e, tile_m0, perm, wts, out,
+                                                 nullptr, p, n_group);
+}
+
+// v0.21.0 MoE combine V3 down (rollback STATOR_NO_V21_MOE_COMBINE_V3=1): == qw4_nvfp4_moe_mma_w4a8_down_ares_bm64
+// with the y [P, n_dim] store replaced by red.global.add.u64 of the encoded per-pair values into acc [rows, n_dim]
+// (zeroed by the host before the launch; p.top_k <= kQw4V21MaxTopK host-gated).
+__launch_bounds__(256, 2)
+__global__ void qw4_nvfp4_moe_mma_w4a8_down_ares_acc_v21(const uint16_t* asrc, const uint8_t* w0, const uint8_t* sb0,
+                                                         const float* st0, const uint32_t* offsets,
+                                                         const uint32_t* n_tiles, const uint32_t* tile_e,
+                                                         const uint32_t* tile_m0, const uint32_t* perm,
+                                                         const uint16_t* wts, unsigned long long* acc,
+                                                         Qw4Nvfp4MmaParams p, uint32_t n_group) {
+    qw4_nvfp4_moe_mma_w4a8_down_ares_impl<true>(asrc, w0, sb0, st0, offsets, n_tiles, tile_e, tile_m0, perm, wts,
+                                                nullptr, acc, p, n_group);
+}
+
+// v0.21.0 test-only encode probe: acc[r, d] += qw4nm_v21_encode(y[(r * top_k + s), d]) for every slot s with a valid
+// id (0 <= id < n_experts), slots visited in order (reverse == 0) or reversed (reverse != 0); one thread per (r, d).
+// Lets the property suite drive arbitrary BF16 contributions (Inf / NaN / >= 2^23 / tiny / wide range) through the
+// exact device encoder the down epilogue uses, under different atomic orders. Grid (ceil(D / 256), rows) x 256.
+__launch_bounds__(256)
+__global__ void qw4_nvfp4_v21_acc_encode_probe(const uint16_t* y, const int32_t* ids, uint32_t rows, uint32_t top_k,
+                                               uint32_t n_experts, uint32_t d_model, uint32_t reverse,
+                                               unsigned long long* acc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const uint32_t r = blockIdx.y;
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows || d >= d_model) {
+        return;
+    }
+    for (uint32_t i = 0u; i < top_k; ++i) {
+        const uint32_t s = reverse != 0u ? top_k - 1u - i : i;
+        const int32_t  e = ids[uint64_t(r) * top_k + s];
+        if (e < 0 || uint32_t(e) >= n_experts) {
+            continue;
+        }
+        const float c = qw4_bf2f(y[(uint64_t(r) * top_k + s) * d_model + d]);
+        (void)atomicAdd(acc + uint64_t(r) * d_model + d, qw4nm_v21_encode(c));
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap(); // unreachable: host-gated on device_supports_fp8_mma() (the encoder lives in the sm_89+ block)
 #endif
 }
 
@@ -3519,6 +3639,37 @@ uint64_t nvfp4_moe_w4a8_v2_scratch_bytes(uint32_t rows, uint32_t d_model) noexce
 uint64_t nvfp4_moe_w4a8_v2_launches_for_test() noexcept;
 Status nvfp4_mma_v20_w4a8_v2_probe_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
                                           uint32_t* min_blocks_per_sm, uint32_t* n_kernels);
+
+// v0.21.0 MoE combine V3 hooks (STATOR_NO_V21_MOE_COMBINE_V3; not exported by qw4_nvfp4_dispatch.hpp, which this lane
+// does not own: the property test redeclares them, and the nvfp4_moe_mma wiring is a coordinator patch).
+//
+// launch_nvfp4_moe_experts_mma_v21(stream, m, y_bytes, &acc_mode): when nvfp4_moe_v21_decline_reason(m, y_bytes) ==
+// kNvfp4V21Taken, runs launch_nvfp4_moe_experts_mma's grouping + gate_up (identical kernels / env reads), zeroes the
+// first rows * d_model * 8 bytes of m.y and launches qw4_nvfp4_moe_mma_w4a8_down_ares_acc_v21, leaving the uint64
+// fixed-point accumulator [rows, d_model] (kQw4V21* in qwen4_kernels.hpp) in m.y and *acc_mode = true: the caller MUST
+// then combine with MoeCombineArgs::y_acc_v21 = true. Otherwise (or acc_mode == nullptr) it IS
+// launch_nvfp4_moe_experts_mma (BF16 y [P, d_model], BITWISE V1) and *acc_mode = false. y_bytes: capacity of m.y.
+inline constexpr uint32_t kNvfp4V21Taken         = 0u; // V3 accumulator path
+inline constexpr uint32_t kNvfp4V21DeclineFlag   = 1u; // STATOR_NO_V21_MOE_COMBINE_V3 set (!= "0")
+inline constexpr uint32_t kNvfp4V21DeclineShape  = 2u; // null pointer / empty shape / d_model % 8 != 0
+inline constexpr uint32_t kNvfp4V21DeclineTopK   = 3u; // top_k outside [kQw4V21MinTopK, kQw4V21MaxTopK]
+inline constexpr uint32_t kNvfp4V21DeclineTile   = 4u; // not the BM = 64 tile path (rows <= kNvfp4MoeBm32MaxRows)
+inline constexpr uint32_t kNvfp4V21DeclineDown   = 5u; // down is not the W4A8 down_ares kernel (hw FP4 / W4A16 /
+                                                       // d_ff != 512 / STATOR_NO_V17_MOE_DOWN_ARES / sm < 89)
+inline constexpr uint32_t kNvfp4V21DeclineBuffer = 6u; // m.y not 16-byte aligned or y_bytes < max(acc, P * D * 2)
+inline constexpr uint32_t kNvfp4V21DeclineAlias  = 7u; // accumulator span overlaps x / h / ids / weights / ws
+uint32_t nvfp4_moe_v21_decline_reason(const Nvfp4GroupLaunch& m, uint64_t y_bytes) noexcept;
+Status   launch_nvfp4_moe_experts_mma_v21(void* stream, const Nvfp4GroupLaunch& m, uint64_t y_bytes, bool* acc_mode);
+uint64_t nvfp4_moe_v21_acc_launches_for_test() noexcept;
+// Test-only: acc[r, d] += encode(y[r * top_k + s, d]) over the valid-id slots (reverse: slot order reversed); acc is
+// zeroed first when `zero`. Unsupported without sm_89+.
+Status launch_nvfp4_v21_acc_encode_probe_for_test(void* stream, const uint16_t* y, const int32_t* ids, uint32_t rows,
+                                                  uint32_t top_k, uint32_t n_experts, uint32_t d_model, bool reverse,
+                                                  bool zero, unsigned long long* acc);
+// Test-only: LOCAL / numRegs / static SMEM of qw4_nvfp4_moe_mma_w4a8_down_ares_acc_v21 + qw4_nvfp4_v21_acc_encode_probe,
+// and the resident 256-thread blocks / SM of the down kernel.
+Status nvfp4_mma_v21_acc_probe_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
+                                        uint32_t* min_blocks_per_sm, uint32_t* n_kernels);
 
 namespace {
 // File-local copy of qw4_nvfp4_dispatch.cpp's v18_env_disables (anonymous there): set && != "0" disables, i.e. unset
@@ -4351,6 +4502,194 @@ Status launch_nvfp4_mxf4_mma_probe(void* stream, uint32_t n_cases, const uint32_
     q4::qw4_nvfp4_mxf4_mma_probe<<<dim3(n_cases), dim3(32), 0, st>>>(n_cases, a_frags, b_frags, sa_regs, sb_regs,
                                                                      c_frags, d_frags);
     return last_launch("qw4_nvfp4_mxf4_mma_probe");
+}
+
+// =================================================================================================================
+// v0.21.0 MoE combine V3 (STATOR_NO_V21_MOE_COMBINE_V3): down_ares -> uint64 fixed-point [rows, d_model] accumulator
+// inside y_experts (zero extra VRAM), no BF16 [P, d_model] y round trip. See kQw4V21* (qwen4_kernels.hpp).
+// =================================================================================================================
+namespace {
+
+std::atomic<uint64_t> g_v21_acc_launches{0};
+
+} // namespace
+
+uint64_t nvfp4_moe_v21_acc_launches_for_test() noexcept {
+    return g_v21_acc_launches.load(std::memory_order_relaxed);
+}
+
+// Every condition is host-side (no device sync): the flag (re-read live), the shape / top_k / tile / down-kernel
+// predicates of launch_nvfp4_moe_experts_mma's BM = 64 W4A8 down_ares path, the y capacity, and non-aliasing of the
+// accumulator span with every buffer read after it is zeroed (h, weights, ws) or owned by the caller (x, ids).
+uint32_t nvfp4_moe_v21_decline_reason(const Nvfp4GroupLaunch& m, uint64_t y_bytes) noexcept {
+    if (!moe_combine_v3_enabled()) {
+        return kNvfp4V21DeclineFlag;
+    }
+    if (m.x == nullptr || m.ids == nullptr || m.weights == nullptr || m.h == nullptr || m.y == nullptr ||
+        m.ws == nullptr || m.rows == 0u || m.d_model == 0u || m.d_ff == 0u || m.n_experts == 0u ||
+        (m.d_model % 8u) != 0u) {
+        return kNvfp4V21DeclineShape;
+    }
+    const uint64_t P64 = uint64_t(m.rows) * m.top_k;
+    if (m.top_k < kQw4V21MinTopK || m.top_k > kQw4V21MaxTopK || P64 > 0xFFFFFFFFull) {
+        return kNvfp4V21DeclineTopK;
+    }
+    if (nvfp4_moe_tile_m(m.rows) != kNvfp4MoeTileM) {
+        return kNvfp4V21DeclineTile;
+    }
+    q4::Qw4Nvfp4MmaParams dp{};
+    dp.top_k    = m.top_k;
+    dp.k_dim    = m.d_ff;
+    dp.n_dim    = m.d_model;
+    dp.a_stride = m.d_ff;
+    if (hw_fp4_mma_enabled() || !w4a8_moe_dispatch_ok(dp) || dp.k_dim != q4::kQw4AresK || !moe_down_ares_enabled()) {
+        return kNvfp4V21DeclineDown;
+    }
+    const uint64_t  ab = qw4_v21_acc_bytes(m.rows, m.d_model);
+    const uintptr_t y0 = reinterpret_cast<uintptr_t>(m.y);
+    if ((y0 & 15u) != 0u || y_bytes < ab || y_bytes < P64 * m.d_model * sizeof(uint16_t)) {
+        return kNvfp4V21DeclineBuffer;
+    }
+    const bool disjoint =
+        qw4nm_disjoint(y0, ab, reinterpret_cast<uintptr_t>(m.x), uint64_t(m.rows) * m.d_model * sizeof(uint16_t)) &&
+        qw4nm_disjoint(y0, ab, reinterpret_cast<uintptr_t>(m.h), P64 * m.d_ff * sizeof(uint16_t)) &&
+        qw4nm_disjoint(y0, ab, reinterpret_cast<uintptr_t>(m.ids), P64 * sizeof(int32_t)) &&
+        qw4nm_disjoint(y0, ab, reinterpret_cast<uintptr_t>(m.weights), P64 * sizeof(uint16_t)) &&
+        qw4nm_disjoint(y0, ab, reinterpret_cast<uintptr_t>(m.ws), nvfp4_group_ws_bytes(m.rows, m.top_k, m.n_experts));
+    return disjoint ? kNvfp4V21Taken : kNvfp4V21DeclineAlias;
+}
+
+Status launch_nvfp4_moe_experts_mma_v21(void* stream, const Nvfp4GroupLaunch& m, uint64_t y_bytes, bool* acc_mode) {
+    if (acc_mode != nullptr) {
+        *acc_mode = false;
+    }
+    if (acc_mode == nullptr || nvfp4_moe_v21_decline_reason(m, y_bytes) != kNvfp4V21Taken) {
+        return launch_nvfp4_moe_experts_mma(stream, m); // V1: BF16 y_experts, BITWISE v0.20.0
+    }
+    const cudaStream_t  st         = as_stream(stream);
+    const Nvfp4WsLayout L          = nvfp4_ws_layout(m.rows, m.top_k, m.n_experts);
+    const uint64_t      P64        = uint64_t(m.rows) * m.top_k;
+    const uint32_t      P          = static_cast<uint32_t>(P64);
+    const uint32_t      bm         = kNvfp4MoeTileM;
+    uint32_t*           wsw        = static_cast<uint32_t*>(m.ws);
+    const uint32_t      grid_tiles = static_cast<uint32_t>(nvfp4_tile_bound(P64, m.n_experts, bm));
+
+    // (1) Expert grouping == launch_nvfp4_moe_experts_mma (memset counts + cursor, count, scan tile_m = 64, scatter).
+    {
+        const Status s = group_pairs_for_test(st, m, P, bm, L, wsw, "nvfp4_moe_mma_v21");
+        if (!s.ok()) {
+            return s;
+        }
+    }
+    const uint32_t        w4a8_fast = w4a8_fast_enabled() ? 1u : 0u; // STATOR_NO_V11_W4A8_FAST, one read per call
+    q4::Qw4Nvfp4MmaParams gp{};
+    gp.top_k     = m.top_k;
+    gp.k_dim     = m.d_model;
+    gp.n_dim     = m.d_ff;
+    gp.a_stride  = m.d_model;
+    gp.w4a8_fast = w4a8_fast;
+    q4::Qw4Nvfp4MmaParams dp{};
+    dp.top_k     = m.top_k;
+    dp.k_dim     = m.d_ff;
+    dp.n_dim     = m.d_model;
+    dp.a_stride  = m.d_ff;
+    dp.w4a8_fast = w4a8_fast;
+
+    // (2) gate_up == launch_nvfp4_moe_experts_mma at BM = 64 (V2 staged-x ring when allowed, else the v0.17.0
+    //     dispatch); h is BITWISE the V1 h. STATOR_NO_V20_MOE_W4A8_V2 read once (also picks the down n_group).
+    const bool     v2        = moe_w4a8_v2_enabled();
+    const bool     use_v2_gu = w4a8_v2_gate_up_ok(v2, bm, gp, m, P64);
+    const uint32_t down_g    = v2 ? q4::kQw4AresNGroupV2 : q4::kQw4AresNGroup;
+    if (use_v2_gu) {
+        const uintptr_t ya = (reinterpret_cast<uintptr_t>(m.y) + 15u) & ~uintptr_t(15u);
+        const Status    s  = launch_w4a8_gu_v2(st, grid_tiles, m, reinterpret_cast<uint8_t*>(ya), wsw, L, gp);
+        if (!s.ok()) {
+            return s;
+        }
+        g_w4a8_v2_launches.fetch_add(1u, std::memory_order_relaxed);
+    } else {
+        const Status s = launch_mma_for_bm<true>(st, bm, m.d_ff / kNvfp4MoeTileN, grid_tiles, m.x, m.w.w_gate,
+                                                 m.w.sb_gate, m.w.st_gate, m.w.w_up, m.w.sb_up, m.w.st_up,
+                                                 wsw + L.offsets, wsw + L.n_tiles, wsw + L.tile_e, wsw + L.tile_m0,
+                                                 wsw + L.perm, m.weights, m.h, gp);
+        if (!s.ok()) {
+            return s;
+        }
+    }
+
+    // (3) Zero the accumulator (stream-ordered after the gate_up's last read of the staged x) and reduce into it.
+    //     No zero_invalid_y pass: invalid-id pairs are never in the tile list, so they contribute nothing.
+    unsigned long long* const acc = reinterpret_cast<unsigned long long*>(m.y);
+    {
+        const cudaError_t ce = cudaMemsetAsync(acc, 0, qw4_v21_acc_bytes(m.rows, m.d_model), st);
+        if (ce != cudaSuccess) {
+            return cuda_status(ce, "nvfp4_moe_mma_v21: cudaMemsetAsync(acc)");
+        }
+    }
+    const uint32_t nblk = q4::qw4_ceil_div(dp.n_dim, q4::kQw4W4a8BN<false>);
+    q4::qw4_nvfp4_moe_mma_w4a8_down_ares_acc_v21<<<dim3(q4::qw4_ceil_div(nblk, down_g), grid_tiles), dim3(256), 0,
+                                                    st>>>(m.h, m.w.w_down, m.w.sb_down, m.w.st_down, wsw + L.offsets,
+                                                          wsw + L.n_tiles, wsw + L.tile_e, wsw + L.tile_m0,
+                                                          wsw + L.perm, m.weights, acc, dp, down_g);
+    {
+        const Status s = last_launch("qw4_nvfp4_moe_mma_w4a8_down_ares_acc_v21");
+        if (!s.ok()) {
+            return s;
+        }
+    }
+    g_v21_acc_launches.fetch_add(1u, std::memory_order_relaxed);
+    *acc_mode = true;
+    return Status::Ok();
+}
+
+Status launch_nvfp4_v21_acc_encode_probe_for_test(void* stream, const uint16_t* y, const int32_t* ids, uint32_t rows,
+                                                  uint32_t top_k, uint32_t n_experts, uint32_t d_model, bool reverse,
+                                                  bool zero, unsigned long long* acc) {
+    if (!device_supports_fp8_mma()) {
+        return Status::Err(ErrorCode::Unsupported, "launch_nvfp4_v21_acc_encode_probe_for_test: needs sm_89+");
+    }
+    if (y == nullptr || ids == nullptr || acc == nullptr || rows == 0u || top_k == 0u || d_model == 0u ||
+        rows > 65535u) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_nvfp4_v21_acc_encode_probe_for_test: bad arguments");
+    }
+    const cudaStream_t st = as_stream(stream);
+    if (zero) {
+        const cudaError_t ce = cudaMemsetAsync(acc, 0, qw4_v21_acc_bytes(rows, d_model), st);
+        if (ce != cudaSuccess) {
+            return cuda_status(ce, "launch_nvfp4_v21_acc_encode_probe_for_test: cudaMemsetAsync");
+        }
+    }
+    q4::qw4_nvfp4_v21_acc_encode_probe<<<dim3(q4::qw4_ceil_div(d_model, 256u), rows), dim3(256), 0, st>>>(
+        y, ids, rows, top_k, n_experts, d_model, reverse ? 1u : 0u, acc);
+    return last_launch("qw4_nvfp4_v21_acc_encode_probe");
+}
+
+Status nvfp4_mma_v21_acc_probe_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
+                                        uint32_t* min_blocks_per_sm, uint32_t* n_kernels) {
+    uint32_t mx = 0u, n = 0u, mr = 0u, ms = 0u, mn = 0xFFFFFFFFu;
+    Status   st = Status::Ok();
+    probe_local_mma(q4::qw4_nvfp4_moe_mma_w4a8_down_ares_acc_v21, "qw4_nvfp4_moe_mma_w4a8_down_ares_acc_v21", &mx, &n,
+                    &st);
+    probe_local_mma(q4::qw4_nvfp4_v21_acc_encode_probe, "qw4_nvfp4_v21_acc_encode_probe", &mx, &n, &st);
+    probe_regs_smem_mma(q4::qw4_nvfp4_moe_mma_w4a8_down_ares_acc_v21, "regs down_ares_acc_v21", &mr, &ms, &st);
+    probe_regs_smem_mma(q4::qw4_nvfp4_v21_acc_encode_probe, "regs v21_acc_encode_probe", &mr, &ms, &st);
+    probe_occupancy_mma(q4::qw4_nvfp4_moe_mma_w4a8_down_ares_acc_v21, "occupancy down_ares_acc_v21", &mn, &st);
+    if (max_local != nullptr) {
+        *max_local = mx;
+    }
+    if (max_regs != nullptr) {
+        *max_regs = mr;
+    }
+    if (max_static_smem != nullptr) {
+        *max_static_smem = ms;
+    }
+    if (min_blocks_per_sm != nullptr) {
+        *min_blocks_per_sm = st.ok() ? mn : 0u;
+    }
+    if (n_kernels != nullptr) {
+        *n_kernels = n;
+    }
+    return st;
 }
 
 } // namespace stator::qwen4::nvfp4::detail
