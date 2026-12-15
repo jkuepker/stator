@@ -12,6 +12,7 @@
 #include "qwen4_cuda_graph.hpp"
 #include "qwen4_mtp_opt.hpp"
 #include "qwen4_state_codec.hpp"
+#include "qwen4_tp.hpp"
 #include "qwen4_tree_spec.hpp"
 #include "qwen4_weights.hpp"
 #include "kernels/qw4_fp8row_dispatch.hpp"
@@ -23,6 +24,7 @@
 #include "cache/kv_pool_views.hpp"
 #include "format/hash.hpp"
 
+#include "stator/collective.hpp"
 #include "stator/cuda_ctx.hpp"
 #include "stator/kernels.hpp"
 #include "stator/kv_cache.hpp"
@@ -32,6 +34,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -241,6 +244,110 @@ Qwen4Engine::Impl* v22_lookup_engine(const Qwen4Engine* e) {
     return nullptr;
 }
 
+// ---- v23 TP = 2 lockstep channel (rank 0 -> rank 1, qwen4_tp.hpp TpStepCommand over CollectiveBackend) ---------------
+// Rank 0 owns the scheduler (HTTP queue, admission, sampling, slots) and broadcasts ONE command per top-level scheduler
+// action; rank 1 runs the very same Impl functions on mirrored requests. Every value those functions branch on is either
+// carried by the command (request payload, latched cancel flags, mtp_eligible, spec_rt) or produced on the device
+// identically on both ranks (all-reduced HC streams, vocab-parallel argmax ids, all-gathered full logits, verdicts), so
+// both ranks enqueue the same collectives in the same order.
+//   kNone           idle heartbeat (rank 0 sends one every kTpHeartbeat while idle; keeps the control timeout away)
+//   kStepPrefill    prefill_step(seq_id = slot_id, max_rows = rows); pos0 = prefill cursor (cross-check);
+//                   flags kTpFlagFirst => the serialized request follows (tokens[0] = payload bytes)
+//   kStepDecode     k_draft = kTpDecodeOne: decode_one(seq_id = tokens[0]) (tokens[1] anchor, tokens[2] seq_len);
+//                   k_draft = kTpDecodeBatch: decode_batch(rows candidates: seq ids tokens[0..15], anchors [16..31],
+//                   seq_len [32..47]; flags bit i cancel, bit 16 + i mtp_eligible; pos0 = spec_rt)
+//   kPromptLogprobs eval_prompt_logprobs (flags 0) or debug_forward (kTpFlagDebug); slot_id = seq id; payload follows
+//   kShutdown       rank 0 stop(): rank 1 drains, releases its mirrors and leaves its worker loop (is_ready() = false)
+constexpr auto     kTpHeartbeat   = std::chrono::milliseconds(500);
+constexpr uint32_t kTpDecodeOne   = 1u;
+constexpr uint32_t kTpDecodeBatch = 2u;
+constexpr uint32_t kTpFlagFirst   = 1u; // kStepPrefill: first chunk of a request (payload follows)
+constexpr uint32_t kTpFlagCancel  = 2u; // kStepPrefill / decode one: latched cancel flag
+constexpr uint32_t kTpFlagMtpElig = 4u; // decode one: Active::mtp_eligible
+constexpr uint32_t kTpFlagSpecRt  = 8u; // decode one: runtime spec A/B flag
+constexpr uint32_t kTpFlagDebug   = 1u; // kPromptLogprobs: debug_forward instead of eval_prompt_logprobs
+constexpr uint32_t kTpReqMagic    = 0x51345251u; // "QR4Q"
+// Rows of the TP vocab-parallel lm_head scratch: prompt_logprobs blocks, verify R <= 8 and batch decode buckets.
+constexpr uint32_t kTpHeadRows = std::max({kLogitRowBlock, kRowsPerStepMax, kMaxBatchDecode});
+static_assert(kMaxBatchDecode <= 16u, "decode-batch command packs 16 cancel + 16 mtp_eligible bits into flags");
+static_assert(3u * kMaxBatchDecode <= kTpMaxCmdTokens, "decode-batch command carries 3 x 16 ints in tokens[]");
+
+// STATOR_NO_V23_TP2_GRAPHS=1 (live): TP = 2 steps run eagerly (graphs stay on by default: the RoCE collectives are
+// CUDA-graph capturable). Never consulted when tp_size == 1.
+bool tp2_graphs_disabled() noexcept { return qw4_env_flag_set("STATOR_NO_V23_TP2_GRAPHS"); }
+
+// Serialized GenerationRequest (+ the resolved per-request seed) of a kStepPrefill-first command: header, prompt ids,
+// stop ids, logit_bias (id, value) pairs. Plain memcpy of a padding-free POD header.
+struct TpReqHeader {
+    uint64_t request_id;
+    uint64_t seed;      // Active::seed (resolved on rank 0: has_seed ? seed : random)
+    uint64_t sp_seed;   // SamplingParams::seed
+    float    temperature, top_p, min_p;
+    int32_t  top_k;
+    uint32_t max_tokens, min_tokens, has_seed, ignore_eos;
+    uint32_t n_prompt, n_stop, n_bias, magic;
+};
+static_assert(std::is_trivially_copyable_v<TpReqHeader> && sizeof(TpReqHeader) == 72,
+              "TpReqHeader is a padding-free 72 B POD header");
+
+std::vector<uint8_t> tp_pack_request(const GenerationRequest& r, uint64_t seed) {
+    const SamplingParams& sp = r.sampling;
+    TpReqHeader h{};
+    h.request_id = r.request_id; h.seed = seed; h.sp_seed = sp.seed;
+    h.temperature = sp.temperature; h.top_p = sp.top_p; h.min_p = sp.min_p; h.top_k = sp.top_k;
+    h.max_tokens = sp.max_tokens; h.min_tokens = sp.min_tokens; h.has_seed = sp.has_seed ? 1u : 0u;
+    h.ignore_eos = sp.ignore_eos ? 1u : 0u;
+    h.n_prompt = static_cast<uint32_t>(r.prompt_tokens.size());
+    h.n_stop = static_cast<uint32_t>(sp.stop_token_ids.size());
+    h.n_bias = static_cast<uint32_t>(sp.logit_bias.size());
+    h.magic = kTpReqMagic;
+    std::vector<uint8_t> out(sizeof(h) + (size_t(h.n_prompt) + h.n_stop + 2u * size_t(h.n_bias)) * 4u);
+    uint8_t* p = out.data();
+    std::memcpy(p, &h, sizeof(h));
+    p += sizeof(h);
+    if (h.n_prompt > 0u) std::memcpy(p, r.prompt_tokens.data(), size_t(h.n_prompt) * 4u);
+    p += size_t(h.n_prompt) * 4u;
+    if (h.n_stop > 0u) std::memcpy(p, sp.stop_token_ids.data(), size_t(h.n_stop) * 4u);
+    p += size_t(h.n_stop) * 4u;
+    for (const auto& [id, b] : sp.logit_bias) {
+        std::memcpy(p, &id, 4u);
+        std::memcpy(p + 4u, &b, 4u);
+        p += 8u;
+    }
+    return out;
+}
+
+Status tp_unpack_request(const std::vector<uint8_t>& in, GenerationRequest* r, uint64_t* seed) {
+    TpReqHeader h{};
+    if (in.size() < sizeof(h)) return Status::Err(ErrorCode::FormatError, "qwen4 tp: short request payload");
+    std::memcpy(&h, in.data(), sizeof(h));
+    const uint64_t need = sizeof(h) + (uint64_t(h.n_prompt) + h.n_stop + 2u * uint64_t(h.n_bias)) * 4u;
+    if (h.magic != kTpReqMagic || need != in.size()) {
+        return Status::Err(ErrorCode::FormatError, "qwen4 tp: malformed request payload");
+    }
+    *r = GenerationRequest{};
+    r->request_id = h.request_id;
+    SamplingParams& sp = r->sampling;
+    sp.temperature = h.temperature; sp.top_p = h.top_p; sp.min_p = h.min_p; sp.top_k = h.top_k;
+    sp.seed = h.sp_seed; sp.has_seed = h.has_seed != 0u; sp.max_tokens = h.max_tokens; sp.min_tokens = h.min_tokens;
+    sp.ignore_eos = h.ignore_eos != 0u;
+    const uint8_t* p = in.data() + sizeof(h);
+    r->prompt_tokens.resize(h.n_prompt);
+    if (h.n_prompt > 0u) std::memcpy(r->prompt_tokens.data(), p, size_t(h.n_prompt) * 4u);
+    p += size_t(h.n_prompt) * 4u;
+    sp.stop_token_ids.resize(h.n_stop);
+    if (h.n_stop > 0u) std::memcpy(sp.stop_token_ids.data(), p, size_t(h.n_stop) * 4u);
+    p += size_t(h.n_stop) * 4u;
+    sp.logit_bias.resize(h.n_bias);
+    for (auto& [id, b] : sp.logit_bias) {
+        std::memcpy(&id, p, 4u);
+        std::memcpy(&b, p + 4u, 4u);
+        p += 8u;
+    }
+    *seed = h.seed;
+    return Status::Ok();
+}
+
 } // namespace
 
 // =============================================================================================================
@@ -250,10 +357,17 @@ struct Qwen4Engine::Impl {
     // ---- immutable after create ----------------------------------------------------------------------------
     EngineConfig cfg;
     BundleInfo   info;
-    Qwen4Config  mc;
+    Qwen4Config  mc;        // THIS rank's view (TP = 2: half the GDN / attention heads, d_ff and shared d_ff)
+    Qwen4Config  mc_global; // full-model config (config(), fingerprints); == mc when tp_size == 1
     Hash256      build_fp{};
     std::unique_ptr<CudaDevice>       dev;
     std::unique_ptr<CudaStream>       stream;
+    // v23 TP: null backend (tp_size == 1: never called) or RoceCollective (tp_size == 2). Declared after dev / stream
+    // so it is destroyed first (callers synchronise the stream before; the CUDA context outlives it).
+    std::unique_ptr<CollectiveBackend> comm;
+    bool                              tp      = false; // cfg.tp_size > 1
+    uint32_t                          tp_rank = 0;
+    uint32_t                          Vl      = 0;     // this rank's lm_head rows (w->vocab_local; tp_size == 1: V)
     StateIO                           io;
     Kern                              k;
     std::unique_ptr<Qwen4Weights>     w;
@@ -320,6 +434,11 @@ struct Qwen4Engine::Impl {
         // v0.19 MTP_CONF_DEPTH: F32 [kMaxSpecDraft] pinned zero-copy; entry j = NVFP4 draft-head margin of draft
         // d_{j+1} (top-1 minus best distinct-row runner-up logit), read on the host after the step's sync.
         CudaBuffer draft_margin;
+        // v23 TP = 2 vocab-parallel lm_head (allocated only when tp_size > 1; kTpHeadRows rows max):
+        //   tp_lg   F32 [rows, Vl]  this rank's local logits (local GEMV output)
+        //   tp_send F32 [rows, V0]  padded all-gather send block      tp_gath F32 [2, rows, V0] gathered blocks
+        //   tp_pk   F32 [rows, 2]   packed (max, global id) records   tp_pg   F32 [2, rows, 2]  gathered records
+        CudaBuffer tp_lg, tp_send, tp_gath, tp_pk, tp_pg;
     } sc;
     uint32_t ple_stage = 0;
     std::vector<FullLayerKVViews> kvv;   // per KV plane (full layers [+ MTP]), refreshed per pass (no allocation)
@@ -370,6 +489,10 @@ struct Qwen4Engine::Impl {
         // v0.19: per-request confidence-gated K = 1..5 controller (rollback STATOR_NO_V19_MTP_CONF_DEPTH => k3).
         AdaptiveConfKTracker confk;
         uint64_t            mtp_steps = 0;
+        // v23 TP = 2: cancel flag latched by rank 0 when it issues a command for this request (and carried to rank 1),
+        // so both ranks take every cancel decision at the same step; tp_announced = rank 1 already holds the request.
+        bool                tp_cancel    = false;
+        bool                tp_announced = false;
     };
     struct Pending {
         GenerationRequest req;
@@ -389,6 +512,19 @@ struct Qwen4Engine::Impl {
     PrometheusSnapshot      metrics;
     std::vector<SlotStatus> status;
     std::atomic<uint64_t>   ple_gather_ns{0};
+
+    // ---- v23 TP = 2 lockstep (see kTpHeartbeat); every command is broadcast / executed under exec_mu ---------------
+    uint64_t            tp_seq = 0;                 // last command sequence (rank 0: sent, rank 1: received)
+    std::atomic<bool>   tp_dead{false};             // rank 0: channel failed or Shutdown sent (no command may follow)
+    bool                tp_shutdown_sent = false;   // rank 0
+    std::atomic<bool>   tp_ready{false};            // rank 1: follower loop alive (is_ready())
+    std::atomic<bool>   tp_stop{false};             // rank 1: local stop() request
+    bool                tp_finished = false;        // rank 1: follower loop left (no restart)
+    bool                tp_created  = false;        // create() completed (incl. the peer fingerprint exchange)
+    std::vector<Active> tp_mirror;                  // rank 1: mirrored requests (follower thread, under exec_mu)
+
+    bool tp_leader() const noexcept { return tp && tp_rank == 0u; }
+    bool tp_follower() const noexcept { return tp && tp_rank != 0u; }
 
     // =========================================================================================================
     // Setup
@@ -559,6 +695,16 @@ struct Qwen4Engine::Impl {
         }
         Q4_TRY(alloc_dev(r * D * 2, &sc.h));
         Q4_TRY(alloc_host(uint64_t(kLogitRowBlock) * V * 4, &sc.logits));
+        if (tp) {
+            // Vocab-parallel lm_head scratch (kTpHeadRows covers prompt_logprobs blocks, verify R <= 8, batch <= 16).
+            const Qwen4TpLayout& L  = w->tp_layout();
+            const uint64_t       hr = kTpHeadRows, v0 = std::max<uint32_t>(L.vocab_split, 1u);
+            Q4_TRY(alloc_dev(hr * v0 * 4u, &sc.tp_lg));
+            Q4_TRY(alloc_dev(hr * v0 * 4u, &sc.tp_send));
+            Q4_TRY(alloc_dev(std::max<uint64_t>(tp_merge_gathered_bytes(L, kTpHeadRows, 4u), 4u), &sc.tp_gath));
+            Q4_TRY(alloc_dev(hr * 8u, &sc.tp_pk));
+            Q4_TRY(alloc_dev(tp_top1_gathered_bytes(L.tp_size, kTpHeadRows), &sc.tp_pg));
+        }
         Q4_TRY(alloc_host(64, &sc.am_ids));
         Q4_TRY(alloc_host(64, &sc.am_vals));
         Q4_TRY(alloc_dev(kRotPairs * 4, &sc.inv_freq));
@@ -1035,6 +1181,84 @@ struct Qwen4Engine::Impl {
         return fp8row::fp8row_gemv_exact(*stream, a);
     }
 
+    // =========================================================================================================
+    // v23 TP = 2 primitives (never reached when tp_size == 1: the layer bodies select them at compile time)
+    // =========================================================================================================
+    // CUDA-graph decision of every step kind: STATOR_NO_V02_GRAPHS (all TP sizes) or, on TP = 2 only,
+    // STATOR_NO_V23_TP2_GRAPHS (both live env reads). == Qwen4CudaGraphRunner::graphs_enabled() when tp_size == 1.
+    bool graphs_on() const noexcept { return Qwen4CudaGraphRunner::graphs_enabled() && !(tp && tp2_graphs_disabled()); }
+
+    // Row-parallel projection epilogue: the projection wrote THIS rank's partial y [rows, D] (no fused HcWrite). The
+    // in-place AllReduce sums the ranks in a fixed rank-0-first order (bit-identical on both ranks, graph-capturable),
+    // then the HcWrite X_s <- rA(X_s + rA(y * inj_s)) applies the reduced y, so all hc streams stay identical across
+    // ranks. Rows are independent in both kernels (rows-exact preserved).
+    Status tp_allreduce_hc_write(uint32_t rows) {
+        const uint64_t   n = uint64_t(rows) * D;
+        const BufferView y = sc.y.view(0, n * 2u);
+        Q4_TRY(comm->all_reduce_bf16(y, static_cast<size_t>(n), *stream));
+        HcWriteArgs hw{};
+        hw.x = sc.X.view(); hw.y = y; hw.inj = sc.inj.view(); hw.rows = rows; hw.d_model = D; hw.hc_count = HC;
+        hw.x_row_stride = W; hw.y_stride = D; hw.inj_stride = HC;
+        return k.hc_write(*stream, hw);
+    }
+
+    // Out projection of a mixer (GDN out / attention o) into sc.y [rows, D]: TP = 1 keeps the fused HcWrite epilogue
+    // (byte-identical to the pre-TP call); TP = 2 writes the plain partial y and reduces it (y is read => no y_discard).
+    template <bool TP>
+    Status out_proj(const BufferView& x, const DenseWeight& wt, uint32_t rows, uint32_t kk, bool allow_tc,
+                    bool prequantized_x, bool y_discard) {
+        if constexpr (TP) {
+            Q4_TRY(gemv(x, wt, sc.y.view(), rows, D, kk, /*hc_fuse=*/false, false, allow_tc, prequantized_x, false));
+            return tp_allreduce_hc_write(rows);
+        } else {
+            return gemv(x, wt, sc.y.view(), rows, D, kk, /*hc_fuse=*/true, false, allow_tc, prequantized_x, y_discard);
+        }
+    }
+
+    // Local lm_head GEMV over this rank's vocab rows [vocab_offset, vocab_offset + Vl): h [rows, D] -> sc.tp_lg
+    // F32 [rows, Vl]. Each output row is the same dot product as the exact TP = 1 lm_head row of that token id.
+    // ALWAYS the IEEE-strict in-house GEMV (never the cuBLASLt tensor-core path, whatever the caller's `tc`): the lm_head
+    // is the only rank-ASYMMETRIC projection (rank 0 [rows, V0], rank 1 [rows, V1]), so a library GEMM would pick a
+    // different plan / kernel per rank and do first-use plan / kernel setup on one rank while the peer's collective
+    // kernel already spins (one shared GPU context in loopback runs: stalled until the RoCE timeout, then the
+    // communicator is dead -- the P7 prompt_logprobs failure for 40 / 77-row blocks). The exact GEMV is also rows-exact,
+    // so prompt_logprobs blocks, verify rows and R = 1 decode see bit-identical logits for the same hidden row.
+    Status tp_lm_head_local(const BufferView& h, uint32_t rows, bool /*tc*/) {
+        if (rows == 0u || rows > kTpHeadRows) return Status::Err(ErrorCode::InvalidArgument, "qwen4 tp: bad head rows");
+        if (Vl == 0u) return Status::Ok(); // empty vocab shard: the pack / merge kernels see vocab_local == 0
+        return gemv(h, w->lm_head, sc.tp_lg.view(), rows, Vl, D, false, /*out_f32=*/true, /*allow_tc=*/false);
+    }
+
+    // Greedy head: exact global argmax (qw4_argmax order: larger wins, lowest id on ties, NaN loses) -> out_ids I32
+    // [rows], identical on both ranks. Only (max, id) records cross the link (8 B per row per rank).
+    Status tp_head_top1(const BufferView& h, uint32_t rows, const BufferView& out_ids, bool tc) {
+        Q4_TRY(tp_lm_head_local(h, rows, tc));
+        TpVocabTop1Args a{};
+        a.local_logits = sc.tp_lg.view(); a.logit_stride = Vl;
+        a.packed = sc.tp_pk.view(); a.gathered = sc.tp_pg.view(); a.out_ids = out_ids; a.rows = rows;
+        return qw4_tp_vocab_top1_allreduce(*comm, *stream, w->tp_layout(), a);
+    }
+
+    // Full-vocab head (T > 0 sampling, logit_bias, Mode B verify / drafts, prompt_logprobs, debug logits): rank-ordered
+    // all-gather of the local logits -> full F32 [rows, V] (bit-exact merge, identical on both ranks).
+    Status tp_head_logits(const BufferView& h, uint32_t rows, const BufferView& full, bool tc) {
+        Q4_TRY(tp_lm_head_local(h, rows, tc));
+        TpVocabMergeArgs m{};
+        m.local_logits = sc.tp_lg.view(); m.local_stride = Vl; m.send = sc.tp_send.view(); m.gathered = sc.tp_gath.view();
+        m.full = full; m.full_stride = V; m.rows = rows; m.elem_bytes = 4u;
+        return qw4_tp_vocab_allgather_or_merge(*comm, *stream, w->tp_layout(), m);
+    }
+
+    // Before the FIRST capture of a graph key on TP = 2: both ranks drain their stream and meet at a host barrier, so
+    // no RoCE kernel of either rank is spinning while the other one begins capture / instantiates (one-GPU loopback
+    // runs share a context; on two GPUs it is a no-cost first-capture-only rendezvous). The decision is identical on
+    // both ranks (same keys in the same order), so the barrier pairs up.
+    Status tp_before_capture(const GraphKey& key, bool graphs) {
+        if (!tp || !graphs || stream->has_graph(key)) return Status::Ok();
+        Q4_TRY(stream->synchronize());
+        return comm->barrier();
+    }
+
     Status encode_ple(const PassReq& p, const BufferView& E) {
         const PleWeights& P = w->ple;
         const uint32_t Pd = mc.ple.embed_dim;
@@ -1243,6 +1467,7 @@ struct Qwen4Engine::Impl {
         return gemv(sc.x_in.view(), G.a, sc.ga.view(), rows, Hv, D, false, false, tc);
     }
 
+    template <bool TP>
     Status encode_gdn(const PassReq& p, const LayerWeights& L) {
         const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim(), rows = p.rows;
         const GdnWeights& G = L.gdn;
@@ -1258,7 +1483,7 @@ struct Qwen4Engine::Impl {
         const BufferView tape =
             verify ? st.gdn_tape.slice(uint64_t(L.sub) * kGdnTapeRows * trb, uint64_t(tree_v ? rows : rows - 1u) * trb)
                    : BufferView{};
-        if (tree_v) return encode_gdn_tree(p, L, tape, trb);
+        if (tree_v) return encode_gdn_tree<TP>(p, L, tape, trb);
         GdnConvArgs ca{};
         ca.mixed = sc.mixed.view(); ca.state_in = st.gdn_conv[st.conv_cur].slice(L.sub * cs, cs); ca.w = G.conv;
         ca.y = sc.conv_out.view(); ca.state_out = st.gdn_conv[st.conv_cur ^ 1u].slice(L.sub * cs, cs);
@@ -1352,14 +1577,16 @@ struct Qwen4Engine::Impl {
             }
         }
         // sc.y is never read after this HcWrite projection: Prompt (tc) lets the FP8 epilogue drop its store (v0.20).
-        return gemv(sc.gnorm.view(), G.out, sc.y.view(), rows, D, Hv * 128u, /*hc_fuse=*/true, false, tc,
-                    /*prequantized_x=*/g_prequant_x, /*y_discard=*/tc);
+        // TP = 2: partial y (K split over the v heads) -> AllReduce -> HcWrite.
+        return out_proj<TP>(sc.gnorm.view(), G.out, rows, Hv * 128u, tc, /*prequantized_x=*/g_prequant_x,
+                            /*y_discard=*/tc);
     }
 
     // v23 tree verify GDN body (after the shared qkv / z / a / b projections of encode_gdn): path-aware conv (no state
     // write; mixed rows -> tape) + gates + DFS tree recurrence (ping read-only, pong <- post-state of plan.keep_node,
     // per-node tape for the commit replay) + the unfused RMSNormGated (0-bit == the fused v21 kernel) + out projection.
     // Row r is 0-bit identical to sequential R = 1 decode along its root-to-r chain.
+    template <bool TP>
     Status encode_gdn_tree(const PassReq& p, const LayerWeights& L, const BufferView& tape, uint32_t trb) {
         const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim(), rows = p.rows;
         const GdnWeights& G = L.gdn;
@@ -1385,7 +1612,7 @@ struct Qwen4Engine::Impl {
         gn.x = sc.gout.view(); gn.z = sc.z.view(); gn.w = G.norm; gn.y = sc.gnorm.view(); gn.rows = rows;
         gn.heads = Hv; gn.dim = 128;
         Q4_TRY(k.rmsnorm_gated(*stream, gn));
-        return gemv(sc.gnorm.view(), G.out, sc.y.view(), rows, D, Hv * 128u, /*hc_fuse=*/true, false, /*allow_tc=*/false);
+        return out_proj<TP>(sc.gnorm.view(), G.out, rows, Hv * 128u, /*allow_tc=*/false, false, /*y_discard=*/false);
     }
 
     // v23 tree verify attention (encode_attn after q / k / v / indexer projections, norms, compress, RoPE at the
@@ -1457,6 +1684,7 @@ struct Qwen4Engine::Impl {
         return dispatch_qsa_tree_attn(*stream, ta);
     }
 
+    template <bool TP>
     Status encode_attn(const PassReq& p, const LayerWeights& L, const Qw4StepCtrl* d_ctrl = nullptr) {
         const uint32_t Hq = mc.num_heads, Hk = mc.num_kv_heads, hd = mc.head_dim, ih = mc.idx_heads;
         const uint32_t rows = p.rows, f = L.sub, bg = mc.budget_groups();
@@ -1516,8 +1744,8 @@ struct Qwen4Engine::Impl {
         Q4_TRY(d_ctrl ? qw4_kv_append_ctrl(*stream, d_ctrl, ka) : k.kv_append(*stream, ka));
         if (verify && p.tree != nullptr) {
             Q4_TRY(encode_attn_tree(p, L, k_rows, tail, kv));
-            return gemv(sc.attn_out.view(), A.o, sc.y.view(), rows, D, Hq * hd, /*hc_fuse=*/true, false, tc,
-                        /*prequantized_x=*/false, /*y_discard=*/tc);
+            return out_proj<TP>(sc.attn_out.view(), A.o, rows, Hq * hd, tc, /*prequantized_x=*/false,
+                                /*y_discard=*/tc);
         }
 
         AttnArgs aa{};
@@ -1618,8 +1846,8 @@ struct Qwen4Engine::Impl {
             }
         }
         // sc.y is never read after this HcWrite projection: Prompt (tc) lets the FP8 epilogue drop its store (v0.20).
-        return gemv(sc.attn_out.view(), A.o, sc.y.view(), rows, D, Hq * hd, /*hc_fuse=*/true, false, tc,
-                    /*prequantized_x=*/false, /*y_discard=*/tc);
+        // TP = 2: partial y (K split over this rank's query heads) -> AllReduce -> HcWrite.
+        return out_proj<TP>(sc.attn_out.view(), A.o, rows, Hq * hd, tc, /*prequantized_x=*/false, /*y_discard=*/tc);
     }
 
     // Quantisation companions of a shared-expert projection for Nvfp4MoeLayerArgs: aux1 = FP8 row_scale | NVFP4 s_block,
@@ -1637,9 +1865,22 @@ struct Qwen4Engine::Impl {
         return m;
     }
 
+    // TP = 2: every rank runs the replicated router (identical x_in => identical route ids / weights) and its d_ff slice
+    // of every selected expert plus its shared-expert slice; the combine writes the plain partial
+    // out_r = rA(routed_r + rA(sigmoid(sh_gate_scalar . x)) * shared_r) (the scalar gate is computed redundantly from the
+    // replicated weight and applied to this rank's shared partial only, so sum_r out_r == routed + g * shared), then ONE
+    // AllReduce [rows, D] + HcWrite after all row blocks (hc_fuse / y_discard off).
+    template <bool TP>
     Status encode_moe(const PassReq& p, const LayerWeights& L, uint32_t layer_idx) {
         const MoeWeights& Mw = L.moe;
         const bool        tc = (p.mode == Mode::Prompt || p.mode == Mode::BatchDecode);
+        auto moe_done = [&]() -> Status {
+            if constexpr (TP) {
+                return tp_allreduce_hc_write(p.rows);
+            } else {
+                return Status::Ok();
+            }
+        };
         auto copy_router_decisions = [&](uint32_t n) -> Status {
             if (p.decisions != nullptr && layer_idx < p.decisions->router_ids.size()) {
                 std::vector<int32_t> rids(size_t(n) * mc.top_k);
@@ -1674,14 +1915,15 @@ struct Qwen4Engine::Impl {
                 a.sh_h = sc.m_shh.view(); a.sh_out = sc.m_sho.view(); a.sh_gate = sc.m_shgate.view();
                 a.out = sc.y.view(uint64_t(r0) * D * 2u); a.hc_x = sc.X.view(uint64_t(r0) * W * 2u);
                 a.hc_inj = sc.inj.view(uint64_t(r0) * HC * 2u); a.rows = n; a.top_k = mc.top_k;
-                a.hf_bitwise = false; a.hc_fuse = true; a.hc_count = HC; a.y_discard = tc;
+                a.hf_bitwise = false; a.hc_fuse = !TP; a.hc_count = HC; a.y_discard = !TP && tc;
                 return a;
             };
             if ((p.mode == Mode::Prompt || p.mode == Mode::BatchDecode) && p.rows >= nvfp4::kMmaMinRows) {
                 const nvfp4::Nvfp4MoeLayerArgs af = fill_nvfp4(0, p.rows);
                 Status ne;
                 if (nvfp4::nvfp4_moe_mma(k, *stream, af, sc.m_group_ws.view(), &ne)) {
-                    return copy_router_decisions(p.rows);
+                    Q4_TRY(copy_router_decisions(p.rows));
+                    return moe_done();
                 }
                 if (!ne.ok()) return ne;
             }
@@ -1691,7 +1933,7 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(nvfp4::nvfp4_moe_exact(k, *stream, a));
                 Q4_TRY(copy_router_decisions(n));
             }
-            return Status::Ok();
+            return moe_done();
         }
         const MoeExpertWeights experts = to_kernel_experts(Mw.experts);
         auto fill_moe_args = [&](uint32_t r0, uint32_t n) {
@@ -1706,14 +1948,15 @@ struct Qwen4Engine::Impl {
             a.sh_h = sc.m_shh.view(); a.sh_out = sc.m_sho.view(); a.sh_gate = sc.m_shgate.view();
             a.out = sc.y.view(uint64_t(r0) * D * 2u); a.hc_x = sc.X.view(uint64_t(r0) * W * 2u);
             a.hc_inj = sc.inj.view(uint64_t(r0) * HC * 2u); a.rows = n; a.top_k = mc.top_k;
-            a.hf_bitwise = false; a.hc_fuse = true; a.hc_count = HC; a.y_discard = tc;
+            a.hf_bitwise = false; a.hc_fuse = !TP; a.hc_count = HC; a.y_discard = !TP && tc;
             return a;
         };
         if ((p.mode == Mode::Prompt || p.mode == Mode::BatchDecode) && p.rows >= prefill::kTcMinRows) {
             const MoeLayerArgs af = fill_moe_args(0, p.rows);
             Status pe;
             if (prefill::prefill_moe_layer(k, *stream, af, sc.m_group_ws.view(), &pe)) {
-                return copy_router_decisions(p.rows);
+                Q4_TRY(copy_router_decisions(p.rows));
+                return moe_done();
             }
             if (!pe.ok()) return pe;
         }
@@ -1723,17 +1966,25 @@ struct Qwen4Engine::Impl {
             Q4_TRY(k.moe_layer(*stream, a));
             Q4_TRY(copy_router_decisions(n));
         }
-        return Status::Ok();
+        return moe_done();
     }
 
-    // One decoder layer body (trunk or MTP): HcRead -> {GDN | attention} -> HcRead -> MoE.
-    Status encode_layer(const PassReq& p, const LayerWeights& L, uint32_t layer_idx = UINT32_MAX,
-                        const Qw4StepCtrl* d_ctrl = nullptr) {
+    // One decoder layer body (trunk or MTP): HcRead -> {GDN | attention} -> HcRead -> MoE. TP = 2 adds exactly two
+    // AllReduces [rows, D] (after the mixer out projection and after the MoE combine), both selected at compile time.
+    template <bool TP>
+    Status encode_layer_t(const PassReq& p, const LayerWeights& L, uint32_t layer_idx = UINT32_MAX,
+                          const Qw4StepCtrl* d_ctrl = nullptr) {
         const bool tc = p.mode == Mode::Prompt || p.mode == Mode::BatchDecode;
         Q4_TRY(hc_read(L.attn_hc, 0, p.rows, true, sc.x_in.view(), tc));
-        Q4_TRY(L.full ? encode_attn(p, L, d_ctrl) : encode_gdn(p, L));
+        Q4_TRY(L.full ? encode_attn<TP>(p, L, d_ctrl) : encode_gdn<TP>(p, L));
         Q4_TRY(hc_read(L.mlp_hc, 0, p.rows, true, sc.x_in.view(), tc));
-        return encode_moe(p, L, layer_idx);
+        return encode_moe<TP>(p, L, layer_idx);
+    }
+
+    // Single-layer entry (MTP layer, catch-up): one TP dispatch per call, outside any layer loop.
+    Status encode_layer(const PassReq& p, const LayerWeights& L, uint32_t layer_idx = UINT32_MAX,
+                        const Qw4StepCtrl* d_ctrl = nullptr) {
+        return tp ? encode_layer_t<true>(p, L, layer_idx, d_ctrl) : encode_layer_t<false>(p, L, layer_idx, d_ctrl);
     }
 
     // CPU n-gram row ids + FP8 dequant from the UNWIRED mmap into the PINNED staging buffer, then H2D into the device
@@ -1914,9 +2165,13 @@ struct Qwen4Engine::Impl {
         return verify_hs_ctrl.view(uint64_t(rows) * sizeof(Qw4BatchCtrl), sizeof(Qw4BatchCtrl)).dev_ptr<const Qw4BatchCtrl>();
     }
 
+    // `tp_top1` (TP = 2 only): greedy head without [R, V] logits -- the vocab-parallel exact argmax lands in sc.am_ids
+    // (Decode / Prompt Head::Last) or sc.mb_tok (Verify targets). Otherwise TP = 2 merges the full [hr, V] logits into
+    // sc.logits and runs the unchanged sampler / greedy / verdict kernels on them (identical on both ranks).
+    template <bool TP>
     Status record_pass_kernels(const PassReq& p, const BufferView& ple_E, const SamplingParams* sp, uint64_t seed,
                                const Qw4StepCtrl* d_ctrl, bool use_head_screen, bool verify_screen = false,
-                               bool fuse_verdict = false) {
+                               bool fuse_verdict = false, bool tp_top1 = false) {
         const bool host_bias = sp != nullptr && !sp->logit_bias.empty();
         EmbedArgs ea{};
         ea.ids = p.ids_view.valid() ? p.ids_view : sc.ids.view();
@@ -1927,7 +2182,7 @@ struct Qwen4Engine::Impl {
         for (uint32_t l = 0; l < mc.num_layers; ++l) {
             const LayerWeights& L = w->layers[l];
             if (mc.ple.present && l == mc.ple.layer) Q4_TRY(encode_ple(p, ple_E));
-            Q4_TRY(encode_layer(p, L, l, d_ctrl));
+            Q4_TRY(encode_layer_t<TP>(p, L, l, d_ctrl));
             if (p.collect) {
                 Q4_TRY(stream->copy_d2d_async(sc.dump.view(l * layer_dump), sc.X.view(), uint64_t(p.rows) * W * 2u));
             }
@@ -1937,7 +2192,25 @@ struct Qwen4Engine::Impl {
             Q4_TRY(hc_read(w->mixer, p.rows - hr, hr, false, sc.h.view(), p.mode == Mode::Prompt));
             if (p.head == Head::Last || p.head == Head::Logits) {
                 if (hr > kLogitRowBlock) return Status::Err(ErrorCode::InvalidArgument, "qwen4: too many logit rows");
-                if (use_head_screen && p.head == Head::Last && hr == 1u) {
+                if constexpr (TP) {
+                    // HeadScreen / verify screen are never built on TP = 2 (lm_head is vocab-sharded).
+                    const bool tc_head = p.mode == Mode::Prompt;
+                    if (tp_top1) {
+                        const BufferView out = p.mode == Mode::Verify ? sc.mb_tok.view(0, uint64_t(hr) * 4u)
+                                                                      : sc.am_ids.view(0, uint64_t(hr) * 4u);
+                        Q4_TRY(tp_head_top1(sc.h.view(), hr, out, tc_head));
+                    } else {
+                        Q4_TRY(tp_head_logits(sc.h.view(), hr, sc.logits.view(), tc_head));
+                        if (p.head == Head::Last && sp != nullptr && !host_bias) {
+                            Q4_TRY(enqueue_pick(sp, seed, p.pos0 + p.rows - 1u));
+                        }
+                        if (fuse_verdict) {
+                            SamplingParams g; // T = 0
+                            const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), hr, g, 0, 0);
+                            Q4_TRY(st_dispatch_sample_greedy(*stream, q));
+                        }
+                    }
+                } else if (use_head_screen && p.head == Head::Last && hr == 1u) {
                     Q4_TRY(qw4_head_screen_candidates(*stream, head_screen, w->lm_head, sc.h.view(), sc.am_ids.view()));
                 } else if (verify_screen) {
                     // v0.7 (A): greedy verify targets of all R rows with the lossless batched HeadScreen (exact top-1 of
@@ -2022,7 +2295,7 @@ struct Qwen4Engine::Impl {
         // v23 tree verify passes are eager: per-row tree positions / leaf QSA selections are recorded with host values.
         const bool can_graph = p.tree == nullptr && (p.mode == Mode::Decode || p.mode == Mode::Verify) &&
                                p.rows <= kRowsPerStepMax &&
-                               !p.collect && p.decisions == nullptr && Qwen4CudaGraphRunner::graphs_enabled() &&
+                               !p.collect && p.decisions == nullptr && graphs_on() &&
                                (p.mode == Mode::Verify || (p.rows == 1u && p.head == Head::Last && greedy_pick));
         // Head::Last reads exactly ONE mixer row (hr == 1 for any p.rows), so a greedy Prompt pass that does not need the
         // [1, V] logits (serving prefill only: KL21 / debug_forward / prompt_logprobs keep need_logits = true or use
@@ -2040,6 +2313,11 @@ struct Qwen4Engine::Impl {
                                    Qwen4CudaGraphRunner::head_screen_enabled() && verify_head_screen_enabled();
         const bool fuse_verdict = verify_logits_head && p.fuse_verdict && !p.need_logits && greedy_pick &&
                                   p.rows >= 1u && p.rows - 1u <= kMaxMtpK;
+        // v23 TP = 2 greedy head (the HeadScreen analogue): exact vocab-parallel argmax, no [R, V] logits. Same licence as
+        // use_screen / verify_screen (need_logits == false, greedy, no logit_bias); everything else merges full logits.
+        const bool tp_top1 = tp && p.tree == nullptr && !p.need_logits && greedy_pick &&
+                             ((p.head == Head::Last && (p.mode == Mode::Decode || p.mode == Mode::Prompt)) ||
+                              (verify_logits_head && p.rows <= kRowsPerStepMax && sc.mb_tok.valid()));
         if (!can_graph) {
             auto* pos = static_cast<int32_t*>(sc.pos.host_ptr);
             for (uint32_t a = 0; a < 3; ++a) {
@@ -2066,23 +2344,28 @@ struct Qwen4Engine::Impl {
             ctrl.page_table = p.kv->full_page_table_gpu.dev_ptr<const int32_t>();
             const uint32_t slot_idx = slot_index_of(p.st);
             // Bits 64 / 128 (v0.7): verify HeadScreen / fused verdict, both read at record time => part of the key.
+            // TP = 2 never builds the HeadScreen (use_screen == verify_screen == false), so bit 8 carries tp_top1 there.
             const uint8_t flags = static_cast<uint8_t>((p.st->conv_cur & 1u) | ((p.st->ple_cur & 1u) << 1) |
-                                                       ((p.st->gdn_cur & 1u) << 2) | (use_screen ? 8u : 0u) |
+                                                       ((p.st->gdn_cur & 1u) << 2) | ((use_screen || tp_top1) ? 8u : 0u) |
                                                        (p.ids_view.valid() ? 16u : 0u) | (sp != nullptr ? 32u : 0u) |
                                                        (verify_screen ? 64u : 0u) | (fuse_verdict ? 128u : 0u));
             GraphKey key = Qwen4CudaGraphRunner::make_decode_key(
                 static_cast<uint16_t>(p.rows), 1u, static_cast<uint8_t>(slot_idx & 0xFFu), flags);
             key.step_kind = (p.mode == Mode::Verify) ? 1u : 0u;
             const Qw4StepCtrl* d_ctrl = graph_runner.device_ctrl();
+            Q4_TRY(tp_before_capture(key, true));
             Q4_TRY(graph_runner.run_step(*stream, key, ctrl, [&]() {
-                return record_pass_kernels(p, E, sp, seed, d_ctrl, use_screen, verify_screen, fuse_verdict);
+                return tp ? record_pass_kernels<true>(p, E, sp, seed, d_ctrl, use_screen, verify_screen, fuse_verdict,
+                                                      tp_top1)
+                          : record_pass_kernels<false>(p, E, sp, seed, d_ctrl, use_screen, verify_screen, fuse_verdict);
             }));
         } else {
-            Q4_TRY(record_pass_kernels(p, E, sp, seed, nullptr, use_screen, verify_screen, fuse_verdict));
+            Q4_TRY(tp ? record_pass_kernels<true>(p, E, sp, seed, nullptr, use_screen, verify_screen, fuse_verdict, tp_top1)
+                      : record_pass_kernels<false>(p, E, sp, seed, nullptr, use_screen, verify_screen, fuse_verdict));
         }
         Q4_TRY(commit_wait());
         if (p.verify_out != nullptr) {
-            p.verify_out->targets = verify_screen || fuse_verdict;
+            p.verify_out->targets = verify_screen || fuse_verdict || (tp_top1 && p.mode == Mode::Verify);
             p.verify_out->verdict = fuse_verdict;
         }
         {
@@ -2130,8 +2413,13 @@ struct Qwen4Engine::Impl {
     }
 
     // lm_head over mixer rows [r0, r0 + n) of the last All-head pass -> sc.logits [n, V].
+    // TP = 2: local [n, Vl] GEMV + rank-ordered all-gather merge into the full [n, V] (both ranks, same block order).
     Status logits_block(uint32_t r0, uint32_t n) {
-        Q4_TRY(gemv(sc.h.view(uint64_t(r0) * D * 2u), w->lm_head, sc.logits.view(), n, V, D, false, true, true));
+        if (tp) {
+            Q4_TRY(tp_head_logits(sc.h.view(uint64_t(r0) * D * 2u), n, sc.logits.view(), true));
+        } else {
+            Q4_TRY(gemv(sc.h.view(uint64_t(r0) * D * 2u), w->lm_head, sc.logits.view(), n, V, D, false, true, true));
+        }
         return commit_wait();
     }
 
@@ -2337,8 +2625,7 @@ struct Qwen4Engine::Impl {
 
         const bool has_layers = mc.num_gdn() > 0 || mc.ple.present || mc.num_full() > 0;
         const uint32_t slot_idx = slot_index_of(st);
-        const bool use_graph =
-            has_layers && slot_idx < 256u && Qwen4CudaGraphRunner::graphs_enabled() && commit_graph_enabled();
+        const bool use_graph = has_layers && slot_idx < 256u && graphs_on() && commit_graph_enabled();
         if (use_graph) {
             Qw4StepCtrl ctrl = qw4_make_step_ctrl(P_c, R_rows, mc.budget_groups());
             ctrl.accepted = n_commit;
@@ -2353,6 +2640,7 @@ struct Qwen4Engine::Impl {
             key.flags = static_cast<uint8_t>(cur_flags | (xprev_saved ? 8u : 0u) | (skip_mtp_qsa_tail ? 16u : 0u) |
                                              (skip_gdn ? 32u : 0u));
             const Qw4StepCtrl* d_ctrl = graph_runner.device_ctrl();
+            Q4_TRY(tp_before_capture(key, true));
             Q4_TRY(graph_runner.run_step(*stream, key, ctrl, [&]() { return record_commit(d_ctrl); }));
         } else {
             Q4_TRY(record_commit(nullptr));
@@ -2453,6 +2741,12 @@ struct Qwen4Engine::Impl {
                                               sc.draft_tok.view(uint64_t(j + 1u) * 4u));
         }
         const BufferView dl = sc.draft_logits.view(uint64_t(j) * V * 4u, uint64_t(V) * 4u);
+        if (tp) {
+            // TP = 2 draft head (NVFP4 / FP8 screens are not built): greedy => exact vocab-parallel argmax straight into
+            // draft_tok[j + 1] (next row's device input, same token as the TP = 1 exact head); T > 0 => merged q logits.
+            if (greedy) return tp_head_top1(sc.h.view(), 1u, sc.draft_tok.view(uint64_t(j + 1u) * 4u, 4u), false);
+            return tp_head_logits(sc.h.view(), 1u, dl, false);
+        }
         Q4_TRY(gemv(sc.h.view(), w->lm_head, dl, 1, V, D, false, /*out_f32=*/true));
         if (greedy) {
             // Greedy draft token stays on the device: it is the next step's embedding input (no host sync in the chain).
@@ -2471,7 +2765,7 @@ struct Qwen4Engine::Impl {
         const uint32_t pos_row = P_c + j;
         const BufferView xprev = j == 0 ? st->spec_xprev : sc.mtp_yprime[(j - 1u) & 1u].view();
         const bool greedy = sp.temperature <= 0.0f;
-        const bool use_graph = greedy && Qwen4CudaGraphRunner::graphs_enabled();
+        const bool use_graph = greedy && graphs_on();
         const bool probe = probe_h0 && j == 0u && want_logits;
         if (use_graph) {
             Qw4StepCtrl ctrl = qw4_make_step_ctrl(pos_row, 1u, mc.budget_groups());
@@ -2483,6 +2777,7 @@ struct Qwen4Engine::Impl {
             key.spec_mode = static_cast<uint8_t>(a.state_idx & 0xFFu);
             key.flags = dp.flags;
             const Qw4StepCtrl* d_ctrl = graph_runner.device_ctrl();
+            Q4_TRY(tp_before_capture(key, true));
             return graph_runner.run_step(*stream, key, ctrl, [&]() {
                 return record_mtp_draft(a, j, pos_row, xprev, dp, greedy, want_logits, d_ctrl, probe);
             });
@@ -2503,7 +2798,7 @@ struct Qwen4Engine::Impl {
     Status encode_mtp_chain_graph(Active& a, uint32_t K, uint32_t P_c, int32_t anchor, const DraftPlan& dp,
                                   bool fold_tail, bool* done, bool probe_h0 = false) {
         *done = false;
-        if (K == 0u || K > kMaxMtpK || !mtp_chain_graph_v18_enabled() || !Qwen4CudaGraphRunner::graphs_enabled() ||
+        if (K == 0u || K > kMaxMtpK || !mtp_chain_graph_v18_enabled() || !graphs_on() ||
             !mtp_opt.use_device_verdict() || !sc.mtp_chain_ctrl.valid() || a.state_idx >= 256u) {
             return Status::Ok();
         }
@@ -2524,6 +2819,7 @@ struct Qwen4Engine::Impl {
         key.flags = static_cast<uint8_t>(dp.flags | (fold_tail ? kMtpDraftFlagFoldTail : 0u));
         const Qw4StepCtrl* base = graph_runner.device_ctrl();
         const auto* chain = sc.mtp_chain_ctrl.view().dev_ptr<const Qw4StepCtrl>();
+        Q4_TRY(tp_before_capture(key, true));
         Q4_TRY(graph_runner.run_step(*stream, key, ctrl, [&]() -> Status {
             if (fold_tail) {
                 Q4_TRY(stream->copy_d2d_async(sc.mtp_tail_work.view(), tail_src, tail_bytes));
@@ -3336,6 +3632,13 @@ struct Qwen4Engine::Impl {
     // =========================================================================================================
     // Worker
     // =========================================================================================================
+    static bool cancel_flag_set(const Active& a) noexcept {
+        return a.req.cancel_flag && a.req.cancel_flag->load(std::memory_order_relaxed);
+    }
+    // Cancel decision of a step. TP = 2: the flag rank 0 latched when it issued this step's command (carried to rank 1),
+    // so both ranks finish the request at the same point; TP = 1: the live flag (unchanged).
+    bool cancelled(const Active& a) const noexcept { return tp ? a.tp_cancel : cancel_flag_set(a); }
+
     bool is_stop(int32_t tok, const SamplingParams& sp, uint32_t gen_after) const {
         if (sp.ignore_eos || gen_after <= sp.min_tokens) return false;
         if (tok == mc.eos_id || (mc.im_end_id >= 0 && tok == mc.im_end_id)) return true;
@@ -3382,10 +3685,9 @@ struct Qwen4Engine::Impl {
             metrics.generation_tokens_total += 1;
         }
         set_status(a.state_idx, true, a.prompt_len, a.m.cached_tokens, a.gen);
-        const bool cancelled = a.req.cancel_flag && a.req.cancel_flag->load(std::memory_order_relaxed);
         FinishReason fr = FinishReason::None;
         if (is_stop(tok, a.req.sampling, a.gen)) fr = FinishReason::Stop;
-        else if (cancelled) fr = FinishReason::Cancelled;
+        else if (cancelled(a)) fr = FinishReason::Cancelled;
         else if (a.gen >= a.req.sampling.max_tokens || a.kv->seq_len + 1u >= cfg.max_model_len) fr = FinishReason::Length;
         if (fr != FinishReason::None) {
             finish(a, fr, {tok});
@@ -3433,7 +3735,26 @@ struct Qwen4Engine::Impl {
 
     void prefill_step(Active& a, uint32_t max_rows) {
         if (a.done || !a.prefilling) return;
-        if (a.req.cancel_flag && a.req.cancel_flag->load(std::memory_order_relaxed)) {
+        if (tp_leader()) {
+            // v23 TP = 2: rank 1 runs this very prefill_step on its mirror (first chunk: the request travels along).
+            a.tp_cancel = cancel_flag_set(a);
+            TpStepCommand cmd = make_step_command(TpCmdKind::kStepPrefill, 0, a.seq_id, a.prefill_done, nullptr, 0, 0,
+                                                  max_rows);
+            cmd.flags = (a.tp_announced ? 0u : kTpFlagFirst) | (a.tp_cancel ? kTpFlagCancel : 0u);
+            std::vector<uint8_t> payload;
+            if (!a.tp_announced) {
+                payload       = tp_pack_request(a.req, a.seed);
+                cmd.tokens[0] = static_cast<int32_t>(payload.size());
+                cmd.n_tokens  = 1u;
+            }
+            const Status ts = tp_send(cmd, payload);
+            if (!ts.ok()) {
+                finish(a, FinishReason::Error, {}, ts.message);
+                return;
+            }
+            a.tp_announced = true;
+        }
+        if (cancelled(a)) {
             finish(a, FinishReason::Cancelled, {});
             return;
         }
@@ -3514,7 +3835,7 @@ struct Qwen4Engine::Impl {
     }
 
     void decode_one(Active& a) {
-        if (a.req.cancel_flag && a.req.cancel_flag->load(std::memory_order_relaxed)) {
+        if (cancelled(a)) {
             finish(a, FinishReason::Cancelled, {});
             return;
         }
@@ -3548,7 +3869,7 @@ struct Qwen4Engine::Impl {
         live.reserve(candidates.size());
         for (Active* ap : candidates) {
             if (ap->done) continue;
-            if (ap->req.cancel_flag && ap->req.cancel_flag->load(std::memory_order_relaxed)) {
+            if (cancelled(*ap)) {
                 finish(*ap, FinishReason::Cancelled, {});
                 continue;
             }
@@ -3561,7 +3882,8 @@ struct Qwen4Engine::Impl {
         }
         const uint32_t B = static_cast<uint32_t>(live.size());
         const uint16_t bucket = Qwen4BatchDecodeRunner::bucket_of(B);
-        if (bucket == 0u || !Qwen4BatchDecodeRunner::batch_decode_enabled()) {
+        // TP = 2 with STATOR_NO_V23_TP2_GRAPHS: the batch runner always captures, so decode serially (eager steps).
+        if (bucket == 0u || !Qwen4BatchDecodeRunner::batch_decode_enabled() || (tp && !graphs_on())) {
             for (Active* ap : live) decode_one(*ap);
             return;
         }
@@ -3715,7 +4037,8 @@ struct Qwen4Engine::Impl {
             }
             Q4_TRY(pw(sc.normed.view(), w->mixer.down, sc.hd.view(), mc.hc_lowrank, W));
             Q4_TRY(pw(sc.ha.view(), w->mixer.up, sc.hu.view(), W, mc.hc_lowrank));
-            Q4_TRY(pw(sc.h.view(), w->lm_head, sc.logits.view(), V, D, true));
+            // lm_head: TP = 1 only (TP = 2 never runs the vocab-sharded lm_head through cuBLASLt, see tp_lm_head_local).
+            if (!tp) Q4_TRY(pw(sc.h.view(), w->lm_head, sc.logits.view(), V, D, true));
             if (need_bf16) batch_lt_warmed[bkt] = true;
             if (need_fp8) batch_fp8_warmed[bkt] = true;
             return Status::Ok();
@@ -3738,7 +4061,9 @@ struct Qwen4Engine::Impl {
                                                          (batch_multi ? 4u : 0u) | (multi_gemv_nvfp4 ? 8u : 0u));
         const Qw4BatchCtrl* d_ctrl = batch_runner.device_ctrl();
         const GraphKey key = Qwen4BatchDecodeRunner::make_key(B, 0u, graph_flags);
-        auto record_batch = [&]() -> Status {
+        // TP selected ONCE per step (tag type): the layer loop below has no runtime TP branch.
+        auto record_batch_impl = [&](auto tp_tag) -> Status {
+            constexpr bool TP = decltype(tp_tag)::value;
             EmbedArgs ea{};
             ea.ids = sc.ids.view(); ea.embed = w->embed; ea.x = sc.X.view(); ea.rows = bucket;
             ea.d_model = D; ea.hc_count = HC; ea.vocab = V;
@@ -3795,8 +4120,8 @@ struct Qwen4Engine::Impl {
                     gn.x = sc.gout.view(); gn.z = sc.z.view(); gn.w = G.norm; gn.y = sc.gnorm.view();
                     gn.rows = bucket; gn.heads = Hv; gn.dim = 128;
                     Q4_TRY(k.rmsnorm_gated(*stream, gn));
-                    Q4_TRY(gemv(sc.gnorm.view(), G.out, sc.y.view(), bucket, D, Hv * 128u, /*hc_fuse=*/true, false,
-                                batch_tc));
+                    Q4_TRY(this->template out_proj<TP>(sc.gnorm.view(), G.out, bucket, Hv * 128u, batch_tc, false,
+                                                       /*y_discard=*/false));
                 } else {
                     const uint32_t f = L.sub;
                     const AttnWeights& A = L.attn;
@@ -3856,23 +4181,31 @@ struct Qwen4Engine::Impl {
                     baa.g_row_stride = 2u * Hq * hd; baa.g_head_stride = 2u * hd;
                     baa.o_row_stride = Hq * hd; baa.o_head_stride = hd; baa.sel_stride = bg;
                     Q4_TRY(qw4_batch_attn_decode(*stream, d_ctrl, baa));
-                    Q4_TRY(gemv(sc.attn_out.view(), A.o, sc.y.view(), bucket, D, Hq * hd, /*hc_fuse=*/true, false,
-                                batch_tc));
+                    Q4_TRY(this->template out_proj<TP>(sc.attn_out.view(), A.o, bucket, Hq * hd, batch_tc, false,
+                                                       /*y_discard=*/false));
                 }
                 Q4_TRY(hc_read(L.mlp_hc, 0, bucket, true, sc.x_in.view(), batch_tc));
                 PassReq mp{};
                 mp.rows = bucket; mp.mode = Mode::BatchDecode;
-                Q4_TRY(encode_moe(mp, L, l));
+                Q4_TRY(this->template encode_moe<TP>(mp, L, l));
             }
             Q4_TRY(hc_read(w->mixer, 0, bucket, false, sc.h.view(), batch_tc));
-            if (use_batch_screen) {
-                return qw4_head_screen_batch(*stream, head_screen, d_ctrl, w->lm_head, sc.h.view(), bucket,
-                                             sc.am_ids.view());
+            if constexpr (TP) {
+                // Greedy batch only: exact vocab-parallel argmax of every bucket row -> sc.am_ids[0 .. bucket - 1].
+                return tp_head_top1(sc.h.view(), bucket, sc.am_ids.view(0, uint64_t(bucket) * 4u), batch_tc);
+            } else {
+                if (use_batch_screen) {
+                    return qw4_head_screen_batch(*stream, head_screen, d_ctrl, w->lm_head, sc.h.view(), bucket,
+                                                 sc.am_ids.view());
+                }
+                Q4_TRY(gemv(sc.h.view(), w->lm_head, sc.logits.view(), bucket, V, D, false, /*out_f32=*/true, batch_tc));
+                SamplingParams g;
+                const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.am_ids.view(), bucket, g, 0, 0);
+                return st_dispatch_sample_greedy(*stream, q);
             }
-            Q4_TRY(gemv(sc.h.view(), w->lm_head, sc.logits.view(), bucket, V, D, false, /*out_f32=*/true, batch_tc));
-            SamplingParams g;
-            const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.am_ids.view(), bucket, g, 0, 0);
-            return st_dispatch_sample_greedy(*stream, q);
+        };
+        auto record_batch = [&]() -> Status {
+            return tp ? record_batch_impl(std::true_type{}) : record_batch_impl(std::false_type{});
         };
         auto rollback_seq = [&]() -> Status {
             used_rollback = true;
@@ -3881,6 +4214,13 @@ struct Qwen4Engine::Impl {
         };
 
         const auto tg = Clock::now();
+        if (tp) {
+            const Status bs = tp_before_capture(key, Qwen4BatchDecodeRunner::graphs_enabled());
+            if (!bs.ok()) {
+                fail_all(bs);
+                return;
+            }
+        }
         const Status st = batch_runner.run_step(*stream, key, ctrl, record_batch, rollback_seq);
         if (!st.ok()) {
             fail_all(st);
@@ -3908,15 +4248,425 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    // =========================================================================================================
+    // Synchronous (exec_mu held) prompt_logprobs / debug_forward bodies: rank 0 runs them for the caller, rank 1 for
+    // the matching kPromptLogprobs command (out == nullptr / a discarded result), with the same sequence id.
+    // =========================================================================================================
+    Status prompt_logprobs_body(uint32_t seq, const std::vector<int32_t>& ids, uint32_t top_k, PromptLogprobsResult* out) {
+        const uint32_t P = static_cast<uint32_t>(ids.size());
+        if (P == 0u) return Status::Err(ErrorCode::InvalidArgument, "qwen4: empty prompt");
+        SequenceKVState* kv = nullptr;
+        Qwen4SlotState* st = nullptr;
+        uint32_t idx = 0;
+        Q4_TRY(acquire(seq, &kv, &st, &idx));
+        if (out != nullptr) {
+            out->prompt_token_ids = ids;
+            out->rows.assign(P, {});
+        }
+        Status s = prefill(kv, st, ids.data(), P, 0, /*capture=*/false, /*all_rows=*/true, false, nullptr, 0, nullptr,
+                           [&](uint32_t row0, uint32_t n, const float* logits) {
+                               if (out == nullptr) return;
+                               for (uint32_t r = 0; r < n; ++r) {
+                                   const uint32_t j = row0 + r + 1u; // logits of row t predict token t + 1
+                                   if (j < P) out->rows[j] = logprob_row(logits + size_t(r) * V, V, top_k, ids[j]);
+                               }
+                           });
+        if (stream) (void)commit_wait();
+        release(seq, kv, idx);
+        return s;
+    }
+
+    Status debug_forward_body(uint32_t seq, const std::vector<int32_t>& ids, const DebugForwardOptions& o,
+                              DebugForwardResult* out) {
+        *out = DebugForwardResult{};
+        const uint32_t P = static_cast<uint32_t>(ids.size());
+        if (P == 0u) return Status::Err(ErrorCode::InvalidArgument, "qwen4 debug_forward: bad args");
+        SequenceKVState* kv = nullptr;
+        Qwen4SlotState* st = nullptr;
+        uint32_t idx = 0;
+        Q4_TRY(acquire(seq, &kv, &st, &idx));
+        Status s = Status::Ok();
+        PrefixMatch m;
+        if (o.use_prefix_cache) s = lookup(kv, ids.data(), P, &m);
+        if (s.ok()) {
+            out->cached_tokens = m.matched_tokens;
+            out->first_row = m.matched_tokens;
+            out->from_ram = m.from_ram;
+            out->from_ssd = m.from_ssd;
+            if (o.collect_layers) out->layer_x.assign(mc.num_layers, {});
+            if (o.collect_decisions) {
+                out->qsa_count.assign(mc.num_full(), {});
+                out->qsa_sel.assign(mc.num_full(), {});
+                out->router_ids.assign(mc.num_layers, {});
+            }
+            int32_t tok = 0;
+            const bool all = o.all_logits || o.collect_layers;
+            s = prefill(kv, st, ids.data(), P, m.matched_tokens, o.use_prefix_cache, all, o.collect_layers, nullptr, 0,
+                        &tok,
+                        [&](uint32_t, uint32_t n, const float* logits) {
+                            out->logits.insert(out->logits.end(), logits, logits + size_t(n) * V);
+                        },
+                        &out->layer_x, &out->final_h, o.collect_decisions ? out : nullptr);
+            if (s.ok() && !all) {
+                const float* l = static_cast<const float*>(sc.logits.host_ptr);
+                out->logits.assign(l, l + V);
+            }
+            if (s.ok()) out->gen_tokens.push_back(tok);
+            for (uint32_t g = 0; s.ok() && g < o.greedy_tokens; ++g) {
+                PassReq p{};
+                p.kv = kv; p.st = st; p.ids = &out->gen_tokens.back(); p.pos0 = kv->seq_len; p.rows = 1; p.mode = Mode::Decode;
+                int32_t nt = 0;
+                s = pass_and_pick(p, nullptr, 0, &nt);
+                if (!s.ok()) break;
+                const float* l = static_cast<const float*>(sc.logits.host_ptr);
+                out->gen_logits.insert(out->gen_logits.end(), l, l + V);
+                out->gen_tokens.push_back(nt);
+            }
+            if (s.ok() && o.verify_rows >= 2 && o.verify_rows <= kRowsPerStepMax) {
+                // G0 rows-exact hook: R-row strict verify from the committed state (it commits nothing), then the same ids
+                // as R sequential R = 1 decode steps; row t of the verify logits must equal decode step t bit for bit.
+                const uint32_t Rv = o.verify_rows;
+                out->verify_ids.assign(Rv, out->gen_tokens.back());
+                for (uint32_t t = 1; t < Rv; ++t) {
+                    out->verify_ids[t] =
+                        static_cast<int32_t>((uint64_t(t) * 2654435761ULL + P) % std::max<uint32_t>(1u, mc.eos_id));
+                }
+                const uint32_t pos0 = kv->seq_len;
+                s = mgr->open_verify(*kv, Rv);
+                if (s.ok()) {
+                    for (uint32_t f = 0; f < kvv.size(); ++f) kvv[f] = get_full_layer_kv_views(*mgr, *kv, f);
+                    PassReq vp{};
+                    vp.kv = kv; vp.st = st; vp.ids = out->verify_ids.data(); vp.pos0 = pos0; vp.rows = Rv;
+                    vp.mode = Mode::Verify; vp.head = Head::Logits;
+                    s = run_pass(vp, nullptr, 0, nullptr);
+                }
+                if (s.ok()) {
+                    const float* l = static_cast<const float*>(sc.logits.host_ptr);
+                    out->verify_logits.assign(l, l + size_t(Rv) * V);
+                    mgr->truncate(*kv, pos0);
+                    kv->seq_len = pos0;
+                }
+                for (uint32_t t = 0; s.ok() && t < Rv; ++t) {
+                    PassReq dp{};
+                    dp.kv = kv; dp.st = st; dp.ids = &out->verify_ids[t]; dp.pos0 = kv->seq_len; dp.rows = 1;
+                    dp.mode = Mode::Decode;
+                    int32_t nt = 0;
+                    s = pass_and_pick(dp, nullptr, 0, &nt);
+                    if (!s.ok()) break;
+                    const float* l = static_cast<const float*>(sc.logits.host_ptr);
+                    out->decode_logits.insert(out->decode_logits.end(), l, l + V);
+                }
+            }
+        }
+        if (stream) (void)commit_wait();
+        release(seq, kv, idx);
+        return s;
+    }
+
+    // =========================================================================================================
+    // v23 TP = 2 lockstep: rank 0 side (every call under exec_mu)
+    // =========================================================================================================
+    // Broadcasts `cmd` (sequence + checksum sealed) and, when non-empty, `payload` right after it. A failure marks the
+    // channel dead: nothing more is sent (rank 1 times out / sees the peer leave and stops being ready).
+    // Token arrays of ANY length (prompts, prefill chunks up to kMaxPassRows, prompt_logprobs / debug ids) only ever
+    // travel in `payload` (one control-plane broadcast of exactly payload.size() bytes, announced in cmd.tokens[0]);
+    // TpStepCommand::tokens[] carries at most 3 x kMaxBatchDecode == 48 <= kTpMaxCmdTokens scalars (static_asserted).
+    Status tp_send(TpStepCommand& cmd, const std::vector<uint8_t>& payload = {}) {
+        if (tp_dead.load(std::memory_order_acquire)) {
+            return Status::Err(ErrorCode::IoError, "qwen4 tp: lockstep channel to rank 1 is down");
+        }
+        if (cmd.n_tokens > kTpMaxCmdTokens ||
+            (!payload.empty() && (cmd.n_tokens < 1u || payload.size() > size_t(std::numeric_limits<int32_t>::max()) ||
+                                  cmd.tokens[0] != static_cast<int32_t>(payload.size())))) {
+            // Rejected before anything is sent: the channel stays in sync.
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4 tp: malformed command / payload size");
+        }
+        cmd.seq = tp_seq + 1u;
+        Status st = broadcast_step_command(*comm, cmd, nullptr);
+        if (st.ok() && !payload.empty()) st = comm->broadcast_bytes(const_cast<uint8_t*>(payload.data()), payload.size());
+        if (!st.ok()) {
+            tp_dead.store(true, std::memory_order_release);
+            std::fprintf(stderr, "[qwen4 tp] rank 0: lockstep broadcast failed: %s\n", st.message.c_str());
+            return st;
+        }
+        tp_seq = cmd.seq;
+        return Status::Ok();
+    }
+
+    // End of create() on both ranks: exchange a fingerprint of everything that shapes the command stream (bundle,
+    // scheduler knobs, slot count, KV pages) through one GPU all-gather, so mismatched ranks fail fast and identically
+    // instead of desynchronising later. Preceded by a host barrier: the peer is done with its load-time allocations.
+    Status tp_check_peer() {
+        constexpr uint32_t kN = 16;
+        uint32_t fp32 = 0;
+        std::memcpy(&fp32, w->model_fp().data(), sizeof(fp32));
+        const uint32_t mine[kN] = {kTpReqMagic,         V,         D,
+                                   mc_global.num_layers, HC,        mc_global.num_full(),
+                                   mc_global.num_gdn(),  mtp_on ? 1u : 0u, spec_k,
+                                   R,                    pt,        cfg.max_model_len,
+                                   static_cast<uint32_t>(states.size()), info.weight_tier, fp32,
+                                   mgr->pages_total()};
+        static_assert(sizeof(mine) <= uint64_t(kTpHeadRows) * 8u, "fingerprint fits the top-1 record scratch");
+        uint32_t both[2 * kN] = {};
+        Q4_TRY(stream->copy_h2d_async(sc.tp_pk.view(), mine, sizeof(mine)));
+        Q4_TRY(stream->synchronize());
+        Q4_TRY(comm->barrier());
+        Q4_TRY(comm->all_gather_bf16(sc.tp_pk.view(0, sizeof(mine)), sc.tp_pg.view(0, sizeof(both)), sizeof(mine) / 2u,
+                                     *stream));
+        Q4_TRY(stream->copy_d2h_async(both, sc.tp_pg.view(), sizeof(both)));
+        Q4_TRY(stream->synchronize());
+        static const char* const kNames[kN] = {"magic", "vocab", "hidden", "layers", "hc", "full layers", "gdn layers",
+                                               "spec mtp", "spec k", "pass rows", "page tokens", "max_model_len",
+                                               "slots", "weight tier", "model fingerprint", "kv pages"};
+        for (uint32_t i = 0; i < kN; ++i) {
+            if (both[i] == both[kN + i]) continue;
+            if (i == kN - 1u) {
+                // KV pages follow free device memory at startup: a mismatch only matters near pool exhaustion.
+                std::fprintf(stderr, "[qwen4 tp] warning: kv pages differ across ranks (%u vs %u)\n", both[i], both[kN + i]);
+                continue;
+            }
+            return Status::Err(ErrorCode::InvalidArgument, std::string("qwen4 tp: ranks disagree on ") + kNames[i] +
+                                                               " (" + std::to_string(both[i]) + " vs " +
+                                                               std::to_string(both[kN + i]) + ")");
+        }
+        return Status::Ok();
+    }
+
+    // Idle keepalive (rank 0, nothing to do for kTpHeartbeat).
+    void tp_heartbeat() {
+        if (!tp_leader() || tp_dead.load(std::memory_order_acquire)) return;
+        TpStepCommand cmd = make_step_command(TpCmdKind::kNone, 0, 0, 0, nullptr, 0);
+        (void)tp_send(cmd);
+    }
+
+    // Top-level decode_one of the worker loop (rank 0 tells rank 1 first; internal decode_one calls never broadcast).
+    void decode_one_top(Active& a) {
+        if (a.done) return;
+        if (tp_leader()) {
+            a.tp_cancel = cancel_flag_set(a);
+            const int32_t t[3] = {static_cast<int32_t>(a.seq_id), a.toks.empty() ? -1 : a.toks.back(),
+                                  static_cast<int32_t>(a.kv != nullptr ? a.kv->seq_len : 0u)};
+            TpStepCommand cmd = make_step_command(TpCmdKind::kStepDecode, 0, a.seq_id, 0, t, 3u, kTpDecodeOne, 3u);
+            cmd.flags = (a.tp_cancel ? kTpFlagCancel : 0u) | (a.mtp_eligible ? kTpFlagMtpElig : 0u) |
+                        (spec_rt.load(std::memory_order_relaxed) ? kTpFlagSpecRt : 0u);
+            const Status ts = tp_send(cmd);
+            if (!ts.ok()) {
+                finish(a, FinishReason::Error, {}, ts.message);
+                return;
+            }
+        }
+        decode_one(a);
+    }
+
+    // Top-level decode_batch of the worker loop.
+    void decode_batch_top(std::vector<Active*>& cands) {
+        if (tp_leader()) {
+            std::vector<Active*> live;
+            for (Active* ap : cands) {
+                if (!ap->done) live.push_back(ap);
+            }
+            cands.swap(live);
+            if (cands.empty()) return;
+            TpStepCommand cmd = make_step_command(TpCmdKind::kStepDecode, 0, 0,
+                                                  spec_rt.load(std::memory_order_relaxed) ? 1u : 0u, nullptr, 0,
+                                                  kTpDecodeBatch, static_cast<uint32_t>(cands.size()));
+            for (uint32_t i = 0; i < cands.size(); ++i) {
+                Active& a = *cands[i];
+                a.tp_cancel = cancel_flag_set(a);
+                cmd.tokens[i] = static_cast<int32_t>(a.seq_id);
+                cmd.tokens[kMaxBatchDecode + i] = a.toks.empty() ? -1 : a.toks.back();
+                cmd.tokens[2u * kMaxBatchDecode + i] = static_cast<int32_t>(a.kv != nullptr ? a.kv->seq_len : 0u);
+                cmd.flags |= (a.tp_cancel ? (1u << i) : 0u) | (a.mtp_eligible ? (1u << (16u + i)) : 0u);
+            }
+            cmd.n_tokens = 3u * kMaxBatchDecode;
+            const Status ts = tp_send(cmd);
+            if (!ts.ok()) {
+                for (Active* ap : cands) {
+                    if (!ap->done) finish(*ap, FinishReason::Error, {}, ts.message);
+                }
+                return;
+            }
+        }
+        decode_batch(cands);
+    }
+
+    // Rank 0 stop(): drain, then tell rank 1 to leave (idempotent; nothing may follow Shutdown).
+    void tp_shutdown() {
+        if (!tp_leader() || !tp_created || comm == nullptr) return; // a failed create() never joined the group
+        std::lock_guard<std::mutex> ex(exec_mu);
+        if (tp_shutdown_sent) return;
+        tp_shutdown_sent = true;
+        if (tp_dead.load(std::memory_order_acquire)) return;
+        if (stream) (void)commit_wait(); // every collective of the last step completed (both ranks issued them)
+        TpStepCommand cmd = make_step_command(TpCmdKind::kShutdown, 0, 0, 0, nullptr, 0);
+        (void)tp_send(cmd);
+        tp_dead.store(true, std::memory_order_release);
+    }
+
+    // =========================================================================================================
+    // v23 TP = 2 lockstep: rank 1 side (follower thread)
+    // =========================================================================================================
+    Active* tp_find_mirror(uint32_t seq_id) {
+        for (Active& a : tp_mirror) {
+            if (a.seq_id == seq_id) return &a;
+        }
+        return nullptr;
+    }
+
+    Status tp_recv_payload(int32_t bytes, std::vector<uint8_t>* out) {
+        if (bytes <= 0) return Status::Err(ErrorCode::FormatError, "qwen4 tp: empty command payload");
+        out->assign(static_cast<size_t>(bytes), 0u);
+        return comm->broadcast_bytes(out->data(), out->size());
+    }
+
+    static Status tp_desync(const std::string& what) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4 tp: rank 1 out of lockstep: " + what);
+    }
+
+    // Executes one command (exec_mu held). Any error means the ranks can no longer be kept in lockstep.
+    Status tp_execute(const TpStepCommand& cmd) {
+        const TpCmdKind kind = static_cast<TpCmdKind>(cmd.cmd_kind);
+        if (kind == TpCmdKind::kStepPrefill) {
+            Active* a = tp_find_mirror(cmd.slot_id);
+            if ((cmd.flags & kTpFlagFirst) != 0u) {
+                if (a != nullptr) return tp_desync("request announced twice");
+                std::vector<uint8_t> payload;
+                Q4_TRY(tp_recv_payload(cmd.n_tokens >= 1u ? cmd.tokens[0] : 0, &payload));
+                Active m;
+                uint64_t seed = 0;
+                Q4_TRY(tp_unpack_request(payload, &m.req, &seed));
+                m.t0 = Clock::now();
+                m.prompt_len = static_cast<uint32_t>(m.req.prompt_tokens.size());
+                m.m.prompt_tokens = m.prompt_len;
+                m.shortlist_guard.reset(draft_shortlist_size(), V, kDraftShortlistTailRows);
+                m.seed = seed;
+                m.seq_id = cmd.slot_id;
+                m.prefilling = true;
+                m.tp_announced = true;
+                {
+                    std::lock_guard<std::mutex> lk(state_mu);
+                    metrics.requests_running += 1;
+                    metrics.prompt_tokens_total += m.prompt_len;
+                }
+                tp_mirror.push_back(std::move(m));
+                a = &tp_mirror.back();
+            } else if (a == nullptr) {
+                return tp_desync("prefill of an unknown request " + std::to_string(cmd.slot_id));
+            }
+            if (a->prefill_done != cmd.pos0) return tp_desync("prefill cursor mismatch");
+            a->tp_cancel = (cmd.flags & kTpFlagCancel) != 0u;
+            prefill_step(*a, cmd.rows);
+        } else if (kind == TpCmdKind::kStepDecode && cmd.k_draft == kTpDecodeOne) {
+            Active* a = tp_find_mirror(static_cast<uint32_t>(cmd.tokens[0]));
+            if (a == nullptr || a->done || a->prefilling) return tp_desync("decode of an unknown request");
+            if (a->toks.back() != cmd.tokens[1] || a->kv == nullptr || a->kv->seq_len != uint32_t(cmd.tokens[2])) {
+                return tp_desync("decode anchor / position mismatch");
+            }
+            a->tp_cancel = (cmd.flags & kTpFlagCancel) != 0u;
+            a->mtp_eligible = (cmd.flags & kTpFlagMtpElig) != 0u;
+            spec_rt.store((cmd.flags & kTpFlagSpecRt) != 0u, std::memory_order_relaxed);
+            decode_one(*a);
+        } else if (kind == TpCmdKind::kStepDecode && cmd.k_draft == kTpDecodeBatch) {
+            if (cmd.rows == 0u || cmd.rows > kMaxBatchDecode) return tp_desync("bad decode batch size");
+            std::vector<Active*> cands;
+            for (uint32_t i = 0; i < cmd.rows; ++i) {
+                Active* a = tp_find_mirror(static_cast<uint32_t>(cmd.tokens[i]));
+                if (a == nullptr || a->done || a->prefilling) return tp_desync("batch decode of an unknown request");
+                if (a->toks.back() != cmd.tokens[kMaxBatchDecode + i] || a->kv == nullptr ||
+                    a->kv->seq_len != uint32_t(cmd.tokens[2u * kMaxBatchDecode + i])) {
+                    return tp_desync("batch decode anchor / position mismatch");
+                }
+                a->tp_cancel = ((cmd.flags >> i) & 1u) != 0u;
+                a->mtp_eligible = ((cmd.flags >> (16u + i)) & 1u) != 0u;
+                cands.push_back(a);
+            }
+            spec_rt.store(cmd.pos0 != 0u, std::memory_order_relaxed);
+            decode_batch(cands);
+        } else if (kind == TpCmdKind::kPromptLogprobs) {
+            std::vector<uint8_t> payload;
+            Q4_TRY(tp_recv_payload(cmd.n_tokens >= 1u ? cmd.tokens[0] : 0, &payload));
+            const bool     debug = (cmd.flags & kTpFlagDebug) != 0u;
+            const uint64_t head  = debug ? sizeof(DebugForwardOptions) : 0u;
+            if (payload.size() < head || ((payload.size() - head) % 4u) != 0u) return tp_desync("bad logprobs payload");
+            std::vector<int32_t> ids((payload.size() - head) / 4u);
+            if (!ids.empty()) std::memcpy(ids.data(), payload.data() + head, ids.size() * 4u);
+            // Deterministic failures (busy slot, bad ids) fail identically on rank 0: not a desync.
+            if (debug) {
+                DebugForwardOptions o{};
+                std::memcpy(&o, payload.data(), sizeof(o));
+                DebugForwardResult r;
+                (void)debug_forward_body(cmd.slot_id, ids, o, &r);
+            } else {
+                (void)prompt_logprobs_body(cmd.slot_id, ids, 0u, nullptr);
+            }
+        } else {
+            return tp_desync("unknown command kind " + std::to_string(cmd.cmd_kind));
+        }
+        tp_mirror.erase(std::remove_if(tp_mirror.begin(), tp_mirror.end(), [](const Active& m) { return m.done; }),
+                        tp_mirror.end());
+        return Status::Ok();
+    }
+
+    // Rank 1 worker: follow rank 0's commands until Shutdown, a channel / lockstep error, or a local stop().
+    void tp_worker_loop() {
+        bool        clean = false;
+        std::string why;
+        for (;;) {
+            if (tp_stop.load(std::memory_order_acquire)) {
+                why = "local stop() before rank 0 shutdown";
+                break;
+            }
+            TpStepCommand cmd{};
+            Status st = broadcast_step_command(*comm, cmd, nullptr);
+            if (!st.ok()) {
+                why = "channel: " + st.message;
+                break;
+            }
+            if (cmd.seq != tp_seq + 1u) {
+                why = "command sequence gap (" + std::to_string(tp_seq) + " -> " + std::to_string(cmd.seq) + ")";
+                break;
+            }
+            tp_seq = cmd.seq;
+            const TpCmdKind kind = static_cast<TpCmdKind>(cmd.cmd_kind);
+            if (kind == TpCmdKind::kShutdown) {
+                clean = true;
+                break;
+            }
+            if (kind == TpCmdKind::kNone) continue;
+            std::lock_guard<std::mutex> ex(exec_mu);
+            st = tp_execute(cmd);
+            if (!st.ok()) {
+                why = st.message;
+                break;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> ex(exec_mu);
+            if (stream) (void)commit_wait();
+            for (Active& a : tp_mirror) {
+                if (!a.done) finish(a, FinishReason::Cancelled, {});
+            }
+            tp_mirror.clear();
+        }
+        if (!clean) std::fprintf(stderr, "[qwen4 tp] rank %u follower stopped: %s\n", tp_rank, why.c_str());
+        tp_ready.store(false, std::memory_order_release);
+    }
+
     void worker_loop() {
         for (;;) {
             std::vector<Pending> admit_now;
+            bool                 idle = false;
             {
                 std::unique_lock<std::mutex> lk(queue_mu);
-                queue_cv.wait(lk, [&] { return stop_req || !pending.empty() || !active.empty(); });
+                const auto has_work = [&] { return stop_req || !pending.empty() || !active.empty(); };
+                if (tp_leader()) {
+                    idle = !queue_cv.wait_for(lk, kTpHeartbeat, has_work); // TP: keep rank 1's channel alive
+                } else {
+                    queue_cv.wait(lk, has_work);
+                }
                 if (stop_req) break;
                 const size_t cap = std::min<size_t>(states.size(), kMaxDecodeBatch);
-                while (!pending.empty() && active.size() + admit_now.size() < cap) {
+                while (!idle && !pending.empty() && active.size() + admit_now.size() < cap) {
                     admit_now.push_back(std::move(pending.front()));
                     pending.pop_front();
                 }
@@ -3924,6 +4674,10 @@ struct Qwen4Engine::Impl {
                 metrics.requests_waiting = pending.size();
             }
             std::lock_guard<std::mutex> ex(exec_mu);
+            if (idle) {
+                tp_heartbeat();
+                continue;
+            }
             if (!interleave_enabled()) {
                 for (Pending& pd : admit_now) admit(std::move(pd));
             } else {
@@ -4011,15 +4765,16 @@ struct Qwen4Engine::Impl {
                         serial.push_back(&a);
                     }
                 }
+                // *_top: TP = 2 rank 0 broadcasts the step (rank 1 replays decode_batch / decode_one on its mirrors).
                 if (batch_greedy.size() >= 2u && Qwen4BatchDecodeRunner::batch_decode_enabled()) {
-                    decode_batch(batch_greedy);
+                    decode_batch_top(batch_greedy);
                 } else {
                     for (Active* ap : batch_greedy) {
-                        if (!ap->done) decode_one(*ap);
+                        if (!ap->done) decode_one_top(*ap);
                     }
                 }
                 for (Active* ap : serial) {
-                    if (!ap->done) decode_one(*ap);
+                    if (!ap->done) decode_one_top(*ap);
                 }
             }
             active.erase(std::remove_if(active.begin(), active.end(), [](const Active& a) { return a.done; }),
@@ -4052,6 +4807,7 @@ Qwen4Engine::Qwen4Engine() : impl_(std::make_unique<Impl>()) { v22_register_engi
 Qwen4Engine::~Qwen4Engine() {
     v22_unregister_engine(this);
     stop();
+    if (impl_) impl_->tp_shutdown(); // TP rank 0 never started (eval-only use): release rank 1 all the same
     if (impl_ && impl_->stream) {
         impl_->batch_runner.invalidate(*impl_->stream);
         impl_->graph_runner.invalidate(*impl_->stream);
@@ -4073,12 +4829,29 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     if (cfg_in.spec.mode != SpecMode::Off && cfg_in.spec.mode != SpecMode::Mtp) {
         return Status::Err(ErrorCode::Unsupported, "qwen4: spec mode must be off or mtp");
     }
+    if (cfg_in.tp_size != 1u && cfg_in.tp_size != kTpMaxSize) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "qwen4: tp_size must be 1 or 2 (got " + std::to_string(cfg_in.tp_size) + ")");
+    }
+    if (cfg_in.tp_rank >= cfg_in.tp_size) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4: tp_rank " + std::to_string(cfg_in.tp_rank) +
+                                                           " must be < tp_size " + std::to_string(cfg_in.tp_size));
+    }
     std::unique_ptr<Qwen4Engine> e(new Qwen4Engine());
     Impl& I = *e->impl_;
     I.cfg = cfg_in;
     I.info = info;
     if (I.cfg.model_path.empty()) I.cfg.model_path = info.path;
+    I.tp = cfg_in.tp_size > 1u;
+    I.tp_rank = cfg_in.tp_rank;
+    if (I.tp) {
+        // v23 TP = 2 lockstep v1: no prefix cache / SSD snapshots (rank 1 would need bit-identical cache decisions
+        // against a half-size per-rank state; every prompt is prefilled cold on both ranks).
+        I.cfg.enable_prefix_cache = false;
+    }
     Q4_TRY(parse_qwen4_config(info, &I.mc));
+    I.mc_global = I.mc;
+    // `mc` aliases I.mc: global until the weights are loaded, then this rank's local view (TP = 2).
     const Qwen4Config& mc = I.mc;
     I.mtp_on = cfg_in.spec.mode == SpecMode::Mtp;
     if (I.mtp_on && !mc.mtp_usable()) {
@@ -4096,11 +4869,38 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.io = make_stream_io(*I.stream);
     Q4_TRY(I.k.init(*I.dev));
 
+    // v23 TP: the collective comes up first so both ranks rendezvous right away (loopback / 2-rank tests create both
+    // engines concurrently); TP = 1 gets the null backend and never calls it.
+    if (!I.tp) {
+        Q4_TRY(CollectiveBackend::create_null(&I.comm));
+    } else {
+        RoceConfig rc{};
+        rc.rank        = static_cast<int>(I.cfg.tp_rank);
+        rc.world_size  = static_cast<int>(I.cfg.tp_size);
+        rc.master_addr = I.cfg.tp_master_addr;
+        rc.master_port = I.cfg.tp_master_port;
+        rc.hca_list    = I.cfg.tp_hca_list;
+        rc.loopback    = I.cfg.tp_loopback;
+        Q4_TRY(CollectiveBackend::create_roce(rc, &I.comm));
+        if (I.comm == nullptr || I.comm->world_size() != static_cast<int>(I.cfg.tp_size) ||
+            I.comm->rank() != static_cast<int>(I.cfg.tp_rank)) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4 tp: collective rank / world size mismatch");
+        }
+    }
+
     WeightLoadOptions wo{};
     wo.wire_weights_on_start = I.cfg.wire_weights_on_start;
     wo.prefault_unwired = I.cfg.prefault_unwired;
     wo.load_mtp = I.mtp_on;
+    wo.tp_size = I.cfg.tp_size;
+    wo.tp_rank = I.cfg.tp_rank;
     Q4_TRY(Qwen4Weights::load(*I.dev, *I.stream, I.cfg.model_path, mc, wo, &I.w));
+    // From here on `mc` (== I.mc) is this rank's view: per-rank GDN states / conv rings, KV heads of the paged pool and
+    // the MTP plane, and every head / d_ff dependent scratch use the local counts. Replicated quantities (D, V, hc,
+    // indexer, router / experts count, PLE) are unchanged.
+    if (I.tp) I.mc = I.w->tp_layout().make_local_config(I.mc_global);
+    I.Vl = I.w->vocab_local;
+    if (I.Vl == 0u && !I.tp) I.Vl = I.V;
 
     // Paged KV pool: full-attention layers (+ the MTP layer as one extra plane when speculating).
     KVGeometrySpec gs{};
@@ -4134,6 +4934,11 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
                                    I.R, I.pt, info.flags, kCodecLayoutVersion, kResumeGranularity,
                                    static_cast<uint32_t>(I.cfg.spec.mode), gs.num_full_layers};
         buf.append(reinterpret_cast<const char*>(fields), sizeof(fields));
+        if (I.tp) {
+            // TP = 2 per-rank state shapes differ (salted only when tp_size > 1: TP = 1 fingerprints are unchanged).
+            const uint32_t tpf[2] = {I.cfg.tp_size, I.cfg.tp_rank};
+            buf.append(reinterpret_cast<const char*>(tpf), sizeof(tpf));
+        }
         buf.append(reinterpret_cast<const char*>(I.w->model_fp().data()), I.w->model_fp().size());
         buf.append(mc.json_sha);
         I.build_fp = format::blake3_hash(buf.data(), buf.size());
@@ -4162,7 +4967,9 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     Q4_TRY(I.init_scratch());
     Q4_TRY(I.graph_runner.init(*I.dev));
     Q4_TRY(I.batch_runner.init(*I.dev));
-    if ((I.D % 16u) == 0u && I.D <= kHeadScreenMaxDim && (I.w->lm_head.dev_addr % 16u) == 0u) {
+    // TP = 2: lm_head is vocab-sharded, so no FP8 / NVFP4 HeadScreen is built (head_screen stays invalid and every greedy
+    // head takes the exact vocab-parallel argmax, see tp_head_top1).
+    if (!I.tp && (I.D % 16u) == 0u && I.D <= kHeadScreenMaxDim && (I.w->lm_head.dev_addr % 16u) == 0u) {
         Q4_TRY(head_screen_build(*I.dev, *I.stream, I.w->lm_head, I.V, I.D, &I.head_screen));
     }
     // v0.7 (B) / v0.8: NVFP4 head (~0.56 B/weight of lm_head), built whenever the FP8 HeadScreen is valid and D % 32 == 0 and either
@@ -4192,6 +4999,8 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     }
     I.metrics.spec_enabled = I.mtp_on;
     I.metrics.ple_gather_seconds = 0.0;
+    if (I.tp) Q4_TRY(I.tp_check_peer());
+    I.tp_created = true;
     *out = std::move(e);
     return Status::Ok();
 }
@@ -4199,6 +5008,19 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
 Status Qwen4Engine::start() {
     Impl& I = *impl_;
     if (I.running.load()) return Status::Ok();
+    if (I.tp_follower()) {
+        // v23 TP rank > 0: follow rank 0's lockstep commands on a background thread; returns at once (callers poll
+        // is_ready(), which turns false when rank 0 sends Shutdown or the channel fails).
+        if (I.tp_finished) return Status::Err(ErrorCode::InvalidArgument, "qwen4 tp: rank 1 already left the group");
+        I.tp_stop.store(false, std::memory_order_release);
+        I.tp_ready.store(true, std::memory_order_release);
+        I.worker = std::thread([&I] { I.tp_worker_loop(); });
+        I.running.store(true);
+        return Status::Ok();
+    }
+    if (I.tp_leader() && I.tp_dead.load(std::memory_order_acquire)) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4 tp: the TP group was shut down (restart both ranks)");
+    }
     {
         std::lock_guard<std::mutex> lk(I.queue_mu);
         I.stop_req = false;
@@ -4212,19 +5034,37 @@ void Qwen4Engine::stop() {
     if (!impl_) return;
     Impl& I = *impl_;
     if (!I.running.load()) return;
+    if (I.tp_follower()) {
+        // Normally after Shutdown (the loop already left). A local stop before that returns once the next command /
+        // heartbeat (<= kTpHeartbeat) arrives, or after the control timeout when rank 0 is gone.
+        I.tp_stop.store(true, std::memory_order_release);
+        if (I.worker.joinable()) I.worker.join();
+        I.tp_finished = true;
+        I.running.store(false);
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(I.queue_mu);
         I.stop_req = true;
     }
     I.queue_cv.notify_all();
     if (I.worker.joinable()) I.worker.join();
+    // TP rank 0: the worker is joined (no command can race), so Shutdown is the last thing rank 1 receives.
+    I.tp_shutdown();
     I.running.store(false);
 }
 
-bool Qwen4Engine::is_ready() const noexcept { return impl_ && impl_->running.load(); }
+bool Qwen4Engine::is_ready() const noexcept {
+    if (!impl_ || !impl_->running.load()) return false;
+    if (impl_->tp_follower()) return impl_->tp_ready.load(std::memory_order_acquire);
+    return !(impl_->tp_leader() && impl_->tp_dead.load(std::memory_order_acquire));
+}
 
 Status Qwen4Engine::submit(GenerationRequest req, TokenCallback on_event) {
     Impl& I = *impl_;
+    if (I.tp_follower()) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4 tp: rank > 0 follows rank 0; submit requests to rank 0");
+    }
     if (!I.running.load()) return Status::Err(ErrorCode::InvalidArgument, "qwen4: engine not started");
     if (req.prompt_tokens.empty()) return Status::Err(ErrorCode::InvalidArgument, "qwen4: empty prompt");
     if (req.prompt_tokens.size() + 1u > I.cfg.max_model_len) {
@@ -4247,24 +5087,20 @@ Status Qwen4Engine::eval_prompt_logprobs(const std::vector<int32_t>& ids, uint32
     const uint32_t P = static_cast<uint32_t>(ids.size());
     if (P == 0) return Status::Err(ErrorCode::InvalidArgument, "qwen4: empty prompt");
     if (P > I.cfg.max_model_len) return Status::Err(ErrorCode::ContextOverflow, "qwen4: prompt exceeds max_model_len");
+    if (I.tp_follower()) return Status::Err(ErrorCode::Unsupported, "qwen4 tp: prompt_logprobs runs on rank 0 only");
     const auto t0 = Clock::now();
     std::lock_guard<std::mutex> ex(I.exec_mu);
     const uint32_t seq = 0x80000000u | (I.next_seq_id++ & 0x7FFFFFFFu);
-    SequenceKVState* kv = nullptr;
-    Qwen4SlotState* st = nullptr;
-    uint32_t idx = 0;
-    Q4_TRY(I.acquire(seq, &kv, &st, &idx));
-    out->prompt_token_ids = ids;
-    out->rows.assign(P, {});
-    Status s = I.prefill(kv, st, ids.data(), P, 0, /*capture=*/false, /*all_rows=*/true, false, nullptr, 0, nullptr,
-                         [&](uint32_t row0, uint32_t n, const float* logits) {
-                             for (uint32_t r = 0; r < n; ++r) {
-                                 const uint32_t j = row0 + r + 1u; // logits of row t predict token t + 1
-                                 if (j < P) out->rows[j] = logprob_row(logits + size_t(r) * I.V, I.V, top_k, ids[j]);
-                             }
-                         });
-    if (I.stream) (void)I.commit_wait();
-    I.release(seq, kv, idx);
+    if (I.tp_leader()) {
+        // Rank 1 runs the same cold all-rows prefill (vocab-parallel logits all-gathered on both ranks).
+        std::vector<uint8_t> payload(size_t(P) * 4u);
+        std::memcpy(payload.data(), ids.data(), payload.size());
+        TpStepCommand cmd = make_step_command(TpCmdKind::kPromptLogprobs, 0, seq, 0, nullptr, 0);
+        cmd.tokens[0] = static_cast<int32_t>(payload.size());
+        cmd.n_tokens  = 1u;
+        Q4_TRY(I.tp_send(cmd, payload));
+    }
+    const Status s = I.prompt_logprobs_body(seq, ids, top_k, out);
     out->eval_ms = ms_since(t0);
     return s;
 }
@@ -4317,7 +5153,8 @@ ServerInfo Qwen4Engine::server_info() const {
     s.busy_chunk = I.cfg.busy_chunk;
     s.spec_max_k = I.spec_k;
     s.ssd_cache_on = !I.cfg.ssd_cache_dir.empty() && I.cfg.enable_prefix_cache;
-    s.cuda_graphs_on = I.graph_runner.graphs_enabled();
+    s.cuda_graphs_on = I.graphs_on();
+    s.tp_size = I.cfg.tp_size;
     return s;
 }
 
@@ -4325,87 +5162,21 @@ Status Qwen4Engine::debug_forward(const std::vector<int32_t>& ids, const DebugFo
     if (out == nullptr || ids.empty()) return Status::Err(ErrorCode::InvalidArgument, "qwen4 debug_forward: bad args");
     Impl& I = *impl_;
     *out = DebugForwardResult{};
-    const uint32_t P = static_cast<uint32_t>(ids.size());
+    if (I.tp_follower()) return Status::Err(ErrorCode::Unsupported, "qwen4 tp: debug_forward runs on rank 0 only");
     std::lock_guard<std::mutex> ex(I.exec_mu);
     const uint32_t seq = 0x40000000u | (I.next_seq_id++ & 0x3FFFFFFFu);
-    SequenceKVState* kv = nullptr;
-    Qwen4SlotState* st = nullptr;
-    uint32_t idx = 0;
-    Q4_TRY(I.acquire(seq, &kv, &st, &idx));
-    Status s = Status::Ok();
-    PrefixMatch m;
-    if (o.use_prefix_cache) s = I.lookup(kv, ids.data(), P, &m);
-    if (s.ok()) {
-        out->cached_tokens = m.matched_tokens;
-        out->first_row = m.matched_tokens;
-        out->from_ram = m.from_ram;
-        out->from_ssd = m.from_ssd;
-        if (o.collect_layers) out->layer_x.assign(I.mc.num_layers, {});
-        if (o.collect_decisions) {
-            out->qsa_count.assign(I.mc.num_full(), {});
-            out->qsa_sel.assign(I.mc.num_full(), {});
-            out->router_ids.assign(I.mc.num_layers, {});
-        }
-        int32_t tok = 0;
-        const bool all = o.all_logits || o.collect_layers;
-        s = I.prefill(kv, st, ids.data(), P, m.matched_tokens, o.use_prefix_cache, all, o.collect_layers, nullptr, 0,
-                      &tok,
-                      [&](uint32_t, uint32_t n, const float* logits) {
-                          out->logits.insert(out->logits.end(), logits, logits + size_t(n) * I.V);
-                      },
-                      &out->layer_x, &out->final_h, o.collect_decisions ? out : nullptr);
-        if (s.ok() && !all) {
-            const float* l = static_cast<const float*>(I.sc.logits.host_ptr);
-            out->logits.assign(l, l + I.V);
-        }
-        if (s.ok()) out->gen_tokens.push_back(tok);
-        for (uint32_t g = 0; s.ok() && g < o.greedy_tokens; ++g) {
-            PassReq p{};
-            p.kv = kv; p.st = st; p.ids = &out->gen_tokens.back(); p.pos0 = kv->seq_len; p.rows = 1; p.mode = Mode::Decode;
-            int32_t nt = 0;
-            s = I.pass_and_pick(p, nullptr, 0, &nt);
-            if (!s.ok()) break;
-            const float* l = static_cast<const float*>(I.sc.logits.host_ptr);
-            out->gen_logits.insert(out->gen_logits.end(), l, l + I.V);
-            out->gen_tokens.push_back(nt);
-        }
-        if (s.ok() && o.verify_rows >= 2 && o.verify_rows <= kRowsPerStepMax) {
-            // G0 rows-exact hook: R-row strict verify from the committed state (it commits nothing), then the same ids as
-            // R sequential R = 1 decode steps; row t of the verify logits must equal decode step t bit for bit.
-            const uint32_t Rv = o.verify_rows;
-            out->verify_ids.assign(Rv, out->gen_tokens.back());
-            for (uint32_t t = 1; t < Rv; ++t) {
-                out->verify_ids[t] = static_cast<int32_t>((uint64_t(t) * 2654435761ULL + P) % std::max<uint32_t>(1u, I.mc.eos_id));
-            }
-            const uint32_t pos0 = kv->seq_len;
-            s = I.mgr->open_verify(*kv, Rv);
-            if (s.ok()) {
-                for (uint32_t f = 0; f < I.kvv.size(); ++f) I.kvv[f] = get_full_layer_kv_views(*I.mgr, *kv, f);
-                PassReq vp{};
-                vp.kv = kv; vp.st = st; vp.ids = out->verify_ids.data(); vp.pos0 = pos0; vp.rows = Rv;
-                vp.mode = Mode::Verify; vp.head = Head::Logits;
-                s = I.run_pass(vp, nullptr, 0, nullptr);
-            }
-            if (s.ok()) {
-                const float* l = static_cast<const float*>(I.sc.logits.host_ptr);
-                out->verify_logits.assign(l, l + size_t(Rv) * I.V);
-                I.mgr->truncate(*kv, pos0);
-                kv->seq_len = pos0;
-            }
-            for (uint32_t t = 0; s.ok() && t < Rv; ++t) {
-                PassReq dp{};
-                dp.kv = kv; dp.st = st; dp.ids = &out->verify_ids[t]; dp.pos0 = kv->seq_len; dp.rows = 1; dp.mode = Mode::Decode;
-                int32_t nt = 0;
-                s = I.pass_and_pick(dp, nullptr, 0, &nt);
-                if (!s.ok()) break;
-                const float* l = static_cast<const float*>(I.sc.logits.host_ptr);
-                out->decode_logits.insert(out->decode_logits.end(), l, l + I.V);
-            }
-        }
+    if (I.tp_leader()) {
+        // Rank 1 replays the same hook (options + ids) and discards its result.
+        std::vector<uint8_t> payload(sizeof(DebugForwardOptions) + ids.size() * 4u);
+        std::memcpy(payload.data(), &o, sizeof(DebugForwardOptions));
+        std::memcpy(payload.data() + sizeof(DebugForwardOptions), ids.data(), ids.size() * 4u);
+        TpStepCommand cmd = make_step_command(TpCmdKind::kPromptLogprobs, 0, seq, 0, nullptr, 0);
+        cmd.flags     = kTpFlagDebug;
+        cmd.tokens[0] = static_cast<int32_t>(payload.size());
+        cmd.n_tokens  = 1u;
+        Q4_TRY(I.tp_send(cmd, payload));
     }
-    if (I.stream) (void)I.commit_wait();
-    I.release(seq, kv, idx);
-    return s;
+    return I.debug_forward_body(seq, ids, o, out);
 }
 
 ResidencyAudit Qwen4Engine::residency_audit() const { return impl_->w->audit(); }
@@ -4414,7 +5185,8 @@ uint64_t Qwen4Engine::unwired_bytes_overlapping_engine_buffers() const {
     return impl_->w->unwired_bytes_overlapping_engine_buffers();
 }
 
-const Qwen4Config& Qwen4Engine::config() const noexcept { return impl_->mc; }
+// Full-model config on every rank (TP = 2 ranks run on the local per-rank view internally).
+const Qwen4Config& Qwen4Engine::config() const noexcept { return impl_->mc_global; }
 
 EngineMemoryReport Qwen4Engine::memory_report() const noexcept {
     EngineMemoryReport r;
@@ -4464,6 +5236,14 @@ void qw4_v23_tree_counts_for_test(uint64_t* tree_steps, uint64_t* off_chain_wins
     rd(g_v23_tree_catchup_rows, catchup_rows);
 }
 
+// v23 TP (declared only in tests/property/prop_qwen4_tp2.cu; test-only): live bytes of every CudaBuffer still allocated
+// through `eng`'s CudaDevice (weights, slot states, KV pool, scratch, TP head scratch). Exact accounting, unlike the
+// OS-wide cudaMemGetInfo of a unified-memory GB10.
+uint64_t qw4_v23_engine_live_bytes_for_test(const Qwen4Engine& eng) noexcept {
+    const Qwen4Engine::Impl* I = v22_lookup_engine(&eng);
+    return (I != nullptr && I->dev) ? I->dev->current_allocated_bytes() : 0u;
+}
+
 // v23: lazily allocated tree scratch bytes of `eng` (0 until its first tree-eligible step; test-only).
 uint64_t qw4_v23_tree_scratch_bytes_for_test(const Qwen4Engine& eng) noexcept {
     const Qwen4Engine::Impl* I = v22_lookup_engine(&eng);
@@ -4494,6 +5274,7 @@ Status qw4_dump_mtp_prefill_state_for_test(Qwen4Engine& eng, const std::vector<i
     if (Ip == nullptr) return Status::Err(ErrorCode::InvalidArgument, "v22 dump: engine not registered");
     Qwen4Engine::Impl& I = *Ip;
     if (!I.mtp_on) return Status::Err(ErrorCode::Unsupported, "v22 dump: engine needs spec mode mtp");
+    if (I.tp) return Status::Err(ErrorCode::Unsupported, "v22 dump: single-rank (tp_size == 1) hook");
     const uint32_t P = static_cast<uint32_t>(ids.size());
     if (uint64_t(P) + 1u > I.cfg.max_model_len) return Status::Err(ErrorCode::ContextOverflow, "v22 dump: prompt too long");
     for (int32_t t : ids) {

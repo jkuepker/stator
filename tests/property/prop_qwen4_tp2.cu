@@ -19,6 +19,33 @@
 //      qw4_argmax (ids + value bits) incl. cross-rank ties (lowest id), -inf / NaN / negative rows, +-0, boundary ids
 //      0, V0 - 1, V0, V - 1; lm_head [V, hidden] row slices (BF16 view + BF16 / FP8_PerRow / NVFP4 DenseWeight tiers,
 //      [V, D/2] buffers rejected on every tp_size); full-vocab qw4_tp_vocab_allgather_or_merge bit-identical [R, V].
+//   P7 (GPU, tiny Qwen4 bundle) end-to-end Qwen4Engine TP = 2 over the in-process RoCE loopback: rank 0 and rank 1 are
+//      created concurrently on two threads (ephemeral loopback key), rank 1 follows rank 0's lockstep commands.
+//      a. --spec off, T = 0, CUDA graphs on: prefill + decode tokens == the TP = 1 engine, token for token (a first
+//         divergence is only tolerated where the TP = 1 top-2 log-prob gap marks a near tie).
+//      b. --spec mtp, T = 0: TP = 2 tokens == TP = 2 spec off EXACTLY (G1 under TP) and == TP = 1, drafts proposed.
+//      c. eval_prompt_logprobs (x2) + debug_forward(all_logits, decisions) on P = 9 / 40 / 77 / 200 (1..4 prefill passes
+//         and logit blocks; id arrays far beyond kTpMaxCmdTokens travel as the command payload): every call succeeds,
+//         every row is compared (failures print their status), TP = 2 is bitwise deterministic. Drift is judged against
+//         its cause: TP = 2 rounds each rank's partial sum to BF16 before the AllReduce (2 x L extra roundings), a
+//         continuous perturbation -- until it tips a discrete decision (MoE top-k route / QSA top-k groups, recorded on
+//         both TP sizes), after which that row and every later (causal) row legitimately diverge further. Rows before
+//         the first decision flip: logits rel-L2 <= 1/16, actual-token log-probs within 4 BF16 ULP + 4e-2, argmax ==
+//         TP = 1 outside near ties. Later rows: sanity bounds only (a wrong / misplaced shard is O(1)).
+//         Regression: >= 8-row logit blocks (P >= 40) used to run the rank-ASYMMETRIC vocab-shard lm_head through
+//         cuBLASLt ([rows, V0] vs [rows, V1]) and failed; TP lm_head GEMVs now always take the exact in-house kernel.
+//      e. exact TP = 2 cross-path invariants: e1 serving greedy tokens (vocab-parallel top-1, captured decode graphs)
+//         == debug_forward greedy tokens (all-gathered logits + greedy sampler); e2 G0 under TP = 2 (R = 4 verify logits
+//         bitwise == 4 x R = 1 decode logits).
+//      d. lifecycle: rank 1 start() returns at once and refuses submit / prompt_logprobs; ServerInfo::tp_size == 2;
+//         rank 0 stop() => rank 1 is_ready() false within 10 s, rank 1 stop() joins at once; each engine's CudaDevice
+//         live bytes are unchanged across warm requests (exact accounting via a test-only hook -- the OS-wide
+//         cudaMemGetInfo of a unified-memory GB10 moves with the page cache and other processes and is only printed).
+//   P6b (GPU) cuBLASLt (prefill_bf16_gemm) vs the exact BF16 GEMV on the lm_head shard shapes: never an error, bitwise
+//      equal when handled (dyadic data) -- separates a deterministic cuBLASLt failure from a stalled collective.
+//      Bundle: $STATOR_QWEN4_FIXTURE_DIR/tiny.stator or ./qwen4_forward_fixture/tiny.stator (tests/qwen4/
+//      test_qwen4_forward writes it); absent => SKIP. CUDA_MODULE_LOADING=EAGER is set before CUDA starts (one GPU hosts
+//      both ranks: a lazy module load could otherwise wait behind the peer's spinning collective kernel).
 //
 // Exactness of the "partial sums" checks: activations entering every row-parallel (K-split) projection are snapped to
 // a 2^-8 fixed-point grid (|v| <= 2^10) and all weights are dyadic with bounded exponents, so every product / partial
@@ -28,16 +55,21 @@
 // Exit code: 0 pass, 1 failure, 77 no CUDA device (after the CPU properties pass), 2 usage.
 
 #include "models/qwen4/kernels/qw4_nvfp4_dispatch.hpp"
+#include "models/qwen4/kernels/qw4_prefill_dispatch.hpp"
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
+#include "models/qwen4/qwen4_graph.hpp"
 #include "models/qwen4/qwen4_tp.hpp"
 #include "models/qwen4/qwen4_weights.hpp"
 
+#include "format/bundle_mmap.hpp" // peek_bundle_info
 #include "stator/collective.hpp"
 #include "stator/cuda_ctx.hpp"
+#include "stator/engine.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
@@ -49,6 +81,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -79,6 +112,11 @@ static_assert(offsetof(TpStepCommand, magic) == 0 && offsetof(TpStepCommand, cmd
 static_assert(std::is_trivially_copyable_v<TpStepCommand> && std::is_standard_layout_v<TpStepCommand>,
               "TpStepCommand is a POD wire struct");
 static_assert(std::has_unique_object_representations_v<TpStepCommand>, "TpStepCommand has no padding");
+
+// Test-only hook defined in qwen4_graph.cpp (no public header): live CudaDevice allocation bytes of an engine.
+namespace stator::qwen4 {
+uint64_t qw4_v23_engine_live_bytes_for_test(const Qwen4Engine& eng) noexcept;
+}
 
 namespace {
 
@@ -1589,9 +1627,636 @@ void prop_vocab(uint32_t trials) {
     check(g_failures == f0, "P6 vocab-parallel: %u trials (ties, -inf, NaN, +-0, ids 0 / V0-1 / V0 / V-1)", trials);
 }
 
+// =================================================================================================================
+// P7 (GPU) end-to-end Qwen4Engine TP = 2 (two threads, in-process RoCE loopback) vs TP = 1
+// =================================================================================================================
+using stator::EngineConfig;
+using stator::FinishReason;
+using stator::GenerationRequest;
+using stator::PromptLogprobsResult;
+using stator::SpecMode;
+using stator::TokenStreamEvent;
+
+constexpr uint32_t kE2eGen      = 24;     // greedy tokens per prompt
+constexpr double   kE2eNearTie  = 5e-2;   // TP = 1 top-2 log-prob gap below which a divergence is a tie flip
+constexpr double   kE2eLpFloor  = 4e-2;   // absolute floor of the clean-row log-prob tolerance
+constexpr double   kE2eCleanRel = 1.0 / 16.0;  // clean rows: logits rel-L2 drift budget (2 x L BF16 partial roundings)
+constexpr double   kE2eFlipRel  = 0.5;    // rows after a decision flip: sanity only (a wrong shard is O(1))
+constexpr double   kE2eFlipLp   = 1.0;    // rows after a decision flip: actual-token log-prob sanity bound
+constexpr auto     kE2eWait     = std::chrono::seconds(180);
+
+bool find_tiny_bundle(std::string* out) {
+    namespace fs = std::filesystem;
+    std::error_code       ec;
+    std::vector<fs::path> cands;
+    if (const char* dir = std::getenv("STATOR_QWEN4_FIXTURE_DIR"); dir != nullptr && *dir != '\0') {
+        cands.push_back(fs::path(dir) / "tiny.stator");
+    }
+    cands.push_back(fs::current_path(ec) / "qwen4_forward_fixture" / "tiny.stator");
+    for (const fs::path& p : cands) {
+        if (fs::exists(p, ec)) {
+            *out = p.string();
+            return true;
+        }
+    }
+    return false;
+}
+
+// Unique in-process loopback rendezvous key per TP pair (the port is only a registry key in loopback mode).
+std::atomic<uint32_t> g_e2e_pair{0};
+
+EngineConfig e2e_cfg(const std::string& bundle, SpecMode spec, uint32_t tp_size, uint32_t tp_rank, uint16_t port) {
+    EngineConfig c;
+    c.model_path          = bundle;
+    c.family              = stator::ModelFamily::Qwen4;
+    c.max_model_len       = 1024;
+    c.max_num_seqs        = 2;
+    c.prefill_chunk       = 64;
+    c.ram_cache_max_bytes = 256ULL << 20;
+    c.enable_prefix_cache = false;
+    c.spec.mode           = spec;
+    c.spec.max_draft_k    = 4;
+    c.tp_size             = tp_size;
+    c.tp_rank             = tp_rank;
+    c.tp_loopback         = tp_size > 1u;
+    c.tp_master_addr      = "127.0.0.1";
+    c.tp_master_port      = port;
+    return c;
+}
+
+Status e2e_create(const EngineConfig& c, std::unique_ptr<Qwen4Engine>* out) {
+    stator::BundleInfo info;
+    Status             st = stator::peek_bundle_info(c.model_path, &info);
+    if (!st.ok()) return st;
+    return Qwen4Engine::create(c, info, out);
+}
+
+// Both ranks are created concurrently (each create() rendezvouses with its peer and exchanges a config fingerprint).
+struct TpPair {
+    std::unique_ptr<Qwen4Engine> r0, r1;
+    Status                       s0, s1;
+    bool ok() const { return s0.ok() && s1.ok() && r0 && r1; }
+};
+TpPair e2e_create_pair(const std::string& bundle, SpecMode spec) {
+    const uint16_t port = static_cast<uint16_t>(47000u + (g_e2e_pair.fetch_add(1u) % 1000u));
+    TpPair         p;
+    run_pair([&] { p.s0 = e2e_create(e2e_cfg(bundle, spec, 2u, 0u, port), &p.r0); },
+             [&] { p.s1 = e2e_create(e2e_cfg(bundle, spec, 2u, 1u, port), &p.r1); });
+    return p;
+}
+
+struct E2eGen {
+    std::vector<int32_t> toks;
+    FinishReason         fr       = FinishReason::None;
+    uint64_t             proposed = 0;
+    std::string          err;
+    bool                 done = false;
+};
+
+// One greedy (T = 0, ignore_eos) request through the scheduler (submit -> worker -> callbacks), waited for.
+E2eGen e2e_generate(Qwen4Engine& e, const std::vector<int32_t>& prompt, uint32_t max_tokens, uint64_t id) {
+    struct Shared {
+        std::mutex              mu;
+        std::condition_variable cv;
+        E2eGen                  g;
+    };
+    auto              sh = std::make_shared<Shared>();
+    GenerationRequest r;
+    r.request_id               = id;
+    r.prompt_tokens            = prompt;
+    r.sampling.temperature     = 0.0f;
+    r.sampling.max_tokens      = max_tokens;
+    r.sampling.ignore_eos      = true;
+    const Status st = e.submit(std::move(r), [sh](const TokenStreamEvent& ev) {
+        std::lock_guard<std::mutex> lk(sh->mu);
+        sh->g.toks.insert(sh->g.toks.end(), ev.token_ids.begin(), ev.token_ids.end());
+        if (ev.finish_reason != FinishReason::None) {
+            sh->g.fr       = ev.finish_reason;
+            sh->g.proposed = ev.metrics.spec_proposed;
+            sh->g.err      = ev.error_message;
+            sh->g.done     = true;
+            sh->cv.notify_all();
+        }
+    });
+    if (!st.ok()) {
+        E2eGen g;
+        g.err  = "submit: " + st.message;
+        g.done = true;
+        return g;
+    }
+    std::unique_lock<std::mutex> lk(sh->mu);
+    if (!sh->cv.wait_for(lk, kE2eWait, [&] { return sh->g.done; })) {
+        E2eGen g;
+        g.err = "timed out waiting for the request";
+        return g;
+    }
+    return sh->g;
+}
+
+bool gen_ok(const E2eGen& g, uint32_t n) { return g.done && g.err.empty() && g.fr == FinishReason::Length && g.toks.size() == n; }
+
+// First index where a and b differ (min size when one is a prefix of the other; SIZE_MAX when equal).
+size_t first_diff(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+        if (a[i] != b[i]) return i;
+    }
+    return a.size() == b.size() ? SIZE_MAX : n;
+}
+
+// log-prob entry of `id` in a prompt_logprobs row (NaN when absent).
+double lp_of(const std::vector<stator::LogprobEntry>& row, int32_t id) {
+    for (const auto& e : row) {
+        if (e.token_id == id) return double(e.logprob);
+    }
+    return std::nan("");
+}
+// top-1 minus top-2 log-prob of a row with top_k >= 2 entries (rank-ordered), +inf when unknown.
+double top2_gap(const std::vector<stator::LogprobEntry>& row) {
+    if (row.size() < 2u || row[0].rank != 1 || row[1].rank != 2) return INFINITY;
+    return double(row[0].logprob) - double(row[1].logprob);
+}
+// Clean-row log-prob budget: 4 BF16 ULPs at |v| (>= 1) + the absolute floor.
+double lp_tol_clean(double v) {
+    const double a = std::max(1.0, std::fabs(v));
+    return 4.0 * std::ldexp(1.0, int(std::floor(std::log2(a))) - 7) + kE2eLpFloor;
+}
+// ||a - b||_2 / ||b||_2 over n entries (+inf on non-finite input).
+double rel_l2(const float* a, const float* b, uint32_t n) {
+    double num = 0.0, den = 0.0;
+    for (uint32_t v = 0; v < n; ++v) {
+        const double d = double(a[v]) - double(b[v]);
+        num += d * d;
+        den += double(b[v]) * double(b[v]);
+    }
+    const double r = std::sqrt(num) / std::max(std::sqrt(den), 1e-30);
+    return std::isfinite(r) ? r : INFINITY;
+}
+uint32_t argmax_lowest(const float* l, uint32_t n) {  // lowest id on ties (the engine's greedy order)
+    uint32_t best = 0;
+    for (uint32_t v = 1; v < n; ++v) {
+        if (l[v] > l[best]) best = v;
+    }
+    return best;
+}
+double top2_gap_logits(const float* l, uint32_t n) {
+    const uint32_t b      = argmax_lowest(l, n);
+    double         second = -INFINITY;
+    for (uint32_t v = 0; v < n; ++v) {
+        if (v != b) second = std::max(second, double(l[v]));
+    }
+    return double(l[b]) - second;
+}
+
+// all-row logits + the discrete decisions of every prompt row (QSA selections per full layer, MoE route ids per layer).
+DebugForwardOptions e2e_logits_opts() {
+    DebugForwardOptions o{};
+    o.all_logits        = true;
+    o.collect_decisions = true;
+    return o;
+}
+
+// First prompt row whose discrete decisions differ between two runs of the same prompt (any layer's MoE route ids or
+// any full layer's QSA selection count / groups). Rows are causal, so every row before it saw identical decisions in
+// every layer. row == P: no flip. A malformed / mismatched decision table counts as a flip at row 0.
+struct DecisionFlip {
+    size_t      row   = 0;
+    const char* kind  = "none";
+    uint32_t    layer = 0;
+};
+template <class T>
+void first_row_diff(const std::vector<std::vector<T>>& a, const std::vector<std::vector<T>>& b, size_t P,
+                    const char* kind, DecisionFlip* f) {
+    if (a.size() != b.size()) {
+        *f = DecisionFlip{0, "decision table shape", 0};
+        return;
+    }
+    for (size_t l = 0; l < a.size(); ++l) {
+        if (a[l].size() != b[l].size() || P == 0 || (a[l].size() % P) != 0u) {
+            *f = DecisionFlip{0, "decision table shape", static_cast<uint32_t>(l)};
+            return;
+        }
+        const size_t w = a[l].size() / P;
+        for (size_t r = 0; r < P && r < f->row; ++r) {
+            if (!std::equal(a[l].begin() + r * w, a[l].begin() + (r + 1u) * w, b[l].begin() + r * w)) {
+                *f = DecisionFlip{r, kind, static_cast<uint32_t>(l)};
+                break;
+            }
+        }
+    }
+}
+DecisionFlip first_decision_flip(const DebugForwardResult& ref, const DebugForwardResult& got, size_t P) {
+    DecisionFlip f;
+    f.row = P;
+    first_row_diff(ref.router_ids, got.router_ids, P, "MoE route", &f);
+    first_row_diff(ref.qsa_count, got.qsa_count, P, "QSA count", &f);
+    first_row_diff(ref.qsa_sel, got.qsa_sel, P, "QSA groups", &f);
+    return f;
+}
+
+// Token stream `got` vs the TP = 1 reference `ref`: equal, or diverging first at a TP = 1 near tie (`gaps[i]` = TP = 1
+// top-2 gap of generated position i). Returns false on a real mismatch; *tie_at = divergence index (SIZE_MAX if none).
+bool tokens_match_ref(const std::vector<int32_t>& got, const std::vector<int32_t>& ref, const std::vector<double>& gaps,
+                      size_t* tie_at) {
+    *tie_at        = SIZE_MAX;
+    const size_t d = first_diff(got, ref);
+    if (d == SIZE_MAX) return true;
+    if (got.size() != ref.size() || d >= gaps.size() || !(gaps[d] < kE2eNearTie)) return false;
+    *tie_at = d;
+    return true;
+}
+
+// Stops rank 0 (=> Shutdown) and measures how fast rank 1 leaves; then stops rank 1 and destroys both.
+void e2e_shutdown(TpPair& p, const char* tag) {
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    p.r0->stop();
+    const double stop0_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    bool         left     = false;
+    const auto   t1       = Clock::now();
+    while (Clock::now() - t1 < std::chrono::seconds(10)) {
+        if (!p.r1->is_ready()) {
+            left = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const double left_ms = std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
+    const auto   t2      = Clock::now();
+    p.r1->stop();
+    const double stop1_ms = std::chrono::duration<double, std::milli>(Clock::now() - t2).count();
+    check(left && !p.r0->is_ready() && stop1_ms < 2000.0,
+          "%s shutdown: rank 0 stop() %.1f ms => rank 1 is_ready() false after %.1f ms, rank 1 stop() joined in %.1f ms",
+          tag, stop0_ms, left_ms, stop1_ms);
+    // Sequential teardown (the engines release process-wide GEMM resources in their destructors).
+    p.r1.reset();
+    p.r0.reset();
+}
+
+// =================================================================================================================
+// P6b (GPU) lm_head vocab-shard GEMM: cuBLASLt (prefill_bf16_gemm) vs the exact qw4 BF16 GEMV on the per-rank shard
+// shapes [rows, V0] / [rows, V1] next to the full [rows, V] (tiny: 384 / 256 / 640; plus 35B-like D). Dyadic BF16 inputs
+// make every product and partial sum exact in FP32, so a handled cuBLASLt call must be BITWISE equal to the GEMV:
+// tensor-core vs GEMV contributes nothing but FP32 accumulation-order rounding on real data. A cuBLASLt ERROR (not a
+// decline) on a shard shape would be a deterministic, immediate failure of a >= 8-row TP logit block -- this property
+// tells that case apart from a stalled collective (the engine's TP lm_head no longer uses cuBLASLt either way).
+// =================================================================================================================
+void prop_lm_head_shard_gemm() {
+    section("P6b lm_head shard GEMM: cuBLASLt vs exact BF16 GEMV on [rows, V_local] (handled => bitwise, never an error)");
+    struct Shape {
+        uint32_t n, k;
+    };
+    const Shape shapes[] = {{384u, 128u}, {256u, 128u}, {640u, 128u}, {1152u, 2048u}, {896u, 2048u}};
+    uint32_t handled_n = 0, declined_n = 0, errors = 0, mismatches = 0;
+    Rng      r = rng_for(66, 0);
+    for (const Shape& sh : shapes) {
+        for (uint32_t rows : {1u, 9u, 40u, 64u}) {
+            Keep                  keep;
+            std::vector<uint16_t> x(size_t(rows) * sh.k), w(size_t(sh.n) * sh.k);
+            for (uint16_t& v : x) v = dyadic_bf16(r);
+            for (uint16_t& v : w) v = dyadic_bf16(r);
+            const uint64_t ybytes = uint64_t(rows) * sh.n * 4u;
+            Bf16GemvArgs   g{};
+            g.x = dup(x, keep); g.w = dup(w, keep); g.y = dalloc(ybytes, keep);
+            g.rows = rows; g.n = sh.n; g.k = sh.k; g.out_f32 = true;
+            must(g_gpu->k.bf16_gemv(*g_gpu->s0, g), "exact bf16_gemv");
+            const std::vector<uint8_t> exact = dget(g.y, ybytes);
+            g.y = dalloc(ybytes, keep);
+            Status     pe;
+            const bool handled = prefill::prefill_bf16_gemm(*g_gpu->s0, g, &pe);
+            if (!pe.ok()) {
+                ++errors;
+                std::printf("    [%u x %u x %u]: cuBLASLt ERROR: %s\n", rows, sh.n, sh.k, pe.message.c_str());
+                continue;
+            }
+            if (!handled) {
+                ++declined_n;
+                continue;
+            }
+            ++handled_n;
+            const std::vector<float> ye = from_bytes<float>(exact), yl = from_bytes<float>(dget(g.y, ybytes));
+            if (ye != yl) {  // float ==: exact values (+-0 compare equal), no NaN on dyadic data
+                ++mismatches;
+                std::printf("    [%u x %u x %u]: cuBLASLt != exact GEMV on exact dyadic data\n", rows, sh.n, sh.k);
+            }
+        }
+    }
+    check(errors == 0u, "P6b cuBLASLt never errors on lm_head shard shapes (%u handled, %u declined, %u errors)",
+          handled_n, declined_n, errors);
+    check(mismatches == 0u, "P6b every handled cuBLASLt shard GEMM is bitwise == the exact GEMV on dyadic data (%u)",
+          handled_n);
+}
+
+void prop_engine_e2e() {
+    section("P7 engine E2E: Qwen4Engine TP = 2 (2-thread RoCE loopback) == TP = 1 on the tiny bundle");
+    std::string bundle;
+    if (!find_tiny_bundle(&bundle)) {
+        std::printf("  SKIP: no Qwen4 bundle ($STATOR_QWEN4_FIXTURE_DIR/tiny.stator or ./qwen4_forward_fixture/tiny.stator)\n");
+        return;
+    }
+    // ---- TP = 1 references (spec off): greedy tokens, top-2 gaps along them, prompt log-probs -------------------------
+    std::vector<std::vector<int32_t>>              prompts;
+    std::vector<std::vector<int32_t>>              ref;
+    std::vector<std::vector<double>>               ref_gap;   // [prompt][generated position]
+    // Teacher-forced references over lp_prompts = prompts + one 200-token prompt (4 prefill passes of <= 64 rows,
+    // 4 logit blocks, far more ids than TpStepCommand::tokens[] could ever hold: they travel as a payload).
+    std::vector<std::vector<int32_t>>              lp_prompts;
+    std::vector<PromptLogprobsResult>              ref_lp;     // top-5 (+ actual) per row
+    std::vector<DebugForwardResult>                ref_dbg;    // all_logits [P, V] + QSA / MoE route decisions
+    uint32_t                                       vocab  = 0;
+    uint64_t                                       req_id = 1;
+    {
+        std::unique_ptr<Qwen4Engine> e1;
+        Status st = e2e_create(e2e_cfg(bundle, SpecMode::Off, 1u, 0u, 0u), &e1);
+        if (st.ok()) st = e1->start();
+        if (!check(st.ok() && e1 != nullptr, "TP = 1 reference engine (spec off) create + start: %s", st.message.c_str())) return;
+        vocab              = e1->config().vocab;
+        const int32_t  eos = e1->config().eos_id;
+        Rng            r   = rng_for(7, 0);
+        for (uint32_t len : {9u, 40u, 77u, 200u}) {  // 77 = one full 64-row prefill chunk + a 13-row tail
+            std::vector<int32_t> p(len);
+            for (int32_t& t : p) {
+                do {
+                    t = static_cast<int32_t>(1u + r.below(vocab - 2u));
+                } while (t == eos);
+            }
+            if (len != 200u) prompts.push_back(p);
+            lp_prompts.push_back(std::move(p));
+        }
+        bool ok = true;
+        for (const auto& p : prompts) {
+            const E2eGen g = e2e_generate(*e1, p, kE2eGen, req_id++);
+            ok             = ok && gen_ok(g, kE2eGen);
+            ref.push_back(g.toks);
+            // Top-2 gap at every generated position from one teacher-forced pass over prompt + reference tokens.
+            std::vector<int32_t> seq = p;
+            seq.insert(seq.end(), g.toks.begin(), g.toks.end());
+            PromptLogprobsResult lr;
+            const Status         ls = e1->eval_prompt_logprobs(seq, 2u, &lr);
+            std::vector<double>  gaps(kE2eGen, INFINITY);
+            for (uint32_t i = 0; ls.ok() && i < kE2eGen && p.size() + i < lr.rows.size(); ++i) {
+                gaps[i] = top2_gap(lr.rows[p.size() + i]);
+            }
+            ok = ok && ls.ok();
+            ref_gap.push_back(std::move(gaps));
+        }
+        for (const auto& p : lp_prompts) {
+            PromptLogprobsResult pl;
+            const Status         ls = e1->eval_prompt_logprobs(p, 5u, &pl);
+            DebugForwardResult   dr;
+            const Status         ds = e1->debug_forward(p, e2e_logits_opts(), &dr);
+            if (!ls.ok() || !ds.ok()) {
+                std::printf("    TP = 1 P = %zu: prompt_logprobs: %s | debug_forward: %s\n", p.size(), ls.message.c_str(),
+                            ds.message.c_str());
+            }
+            ok = ok && ls.ok() && ds.ok() && pl.rows.size() == p.size() && dr.logits.size() == p.size() * size_t(vocab);
+            ref_lp.push_back(std::move(pl));
+            ref_dbg.push_back(std::move(dr));
+        }
+        check(ok, "TP = 1 references: %zu prompts x %u greedy tokens (Length), top-2 gaps; prompt_logprobs + all-row "
+                  "logits of P = 9 / 40 / 77 / 200", prompts.size(), kE2eGen);
+        e1->stop();
+        if (!ok) return;
+    }
+
+    // ---- TP = 2, spec off --------------------------------------------------------------------------------------------
+    std::vector<std::vector<int32_t>> tp2_off;
+    {
+        TpPair p = e2e_create_pair(bundle, SpecMode::Off);
+        if (!check(p.ok(), "TP = 2 spec off: concurrent rank 0 / rank 1 create (loopback): %s | %s", p.s0.message.c_str(),
+                   p.s1.message.c_str())) {
+            return;
+        }
+        // d. lifecycle: rank 1 start() returns immediately and only follows.
+        const auto   ts  = std::chrono::steady_clock::now();
+        const Status st1 = p.r1->start();
+        const double sms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count();
+        const Status st0 = p.r0->start();
+        check(st1.ok() && st0.ok() && sms < 1000.0 && p.r1->is_ready() && p.r0->is_ready(),
+              "rank 1 start() returns in %.1f ms and is ready; rank 0 starts (%s | %s)", sms, st1.message.c_str(),
+              st0.message.c_str());
+        {
+            GenerationRequest rq;
+            rq.prompt_tokens = prompts[0];
+            PromptLogprobsResult lr;
+            const Status sub = p.r1->submit(rq, [](const TokenStreamEvent&) {});
+            const Status ev  = p.r1->eval_prompt_logprobs(prompts[0], 1u, &lr);
+            const stator::ServerInfo si0 = p.r0->server_info(), si1 = p.r1->server_info();
+            check(!sub.ok() && ev.code == ErrorCode::Unsupported && si0.tp_size == 2u && si1.tp_size == 2u &&
+                      p.r0->config().vocab == p.r1->config().vocab,
+                  "rank 1 refuses submit / prompt_logprobs; server_info tp_size == 2 on both ranks (graphs %s)",
+                  si0.cuda_graphs_on ? "on" : "off");
+        }
+        bool ok = true, match = true;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            const E2eGen g = e2e_generate(*p.r0, prompts[i], kE2eGen, req_id++);
+            ok             = ok && gen_ok(g, kE2eGen);
+            if (!gen_ok(g, kE2eGen)) std::printf("    prompt %zu: %s\n", i, g.err.c_str());
+            tp2_off.push_back(g.toks);
+            size_t tie = SIZE_MAX;
+            const bool m = gen_ok(g, kE2eGen) && tokens_match_ref(g.toks, ref[i], ref_gap[i], &tie);
+            match        = match && m;
+            if (!m) std::printf("    prompt %zu (P = %zu): first token diff at %zu\n", i, prompts[i].size(), first_diff(g.toks, ref[i]));
+            if (tie != SIZE_MAX) {
+                std::printf("    prompt %zu: TP = 2 leaves TP = 1 at a near tie (position %zu, gap %.4f)\n", i, tie,
+                            ref_gap[i][tie]);
+            }
+        }
+        check(ok, "a. TP = 2 spec off: %zu prompts (P = 9 / 40 / 77) x %u greedy tokens finished (Length)",
+              prompts.size(), kE2eGen);
+        check(match, "a. TP = 2 spec off T = 0 tokens == TP = 1 token for token (near-tie flips only)");
+
+        // c. prompt_logprobs + raw all-row logits (vocab-parallel logits all-gathered on both ranks) on P = 9 / 40 / 77 /
+        //    200: single- and multi-pass prefill, 1..4 logit blocks, id arrays longer than kTpMaxCmdTokens. Every call
+        //    must succeed and every row must be compared (a failed call is reported with its status, never skipped).
+        //    Drift model: TP = 2 rounds each rank's partial sum to BF16 before the AllReduce (2 x L extra roundings) --
+        //    a continuous perturbation of the hidden stream that the network carries forward. Where it tips a DISCRETE
+        //    decision (MoE top-k route, QSA top-k groups) the affected row -- and through attention / the GDN recurrence
+        //    every later row of that prompt -- legitimately leaves the continuous regime. So: rows before the first
+        //    decision flip (recorded on both TP sizes) get a tight budget; later rows only a garbage-shard sanity bound.
+        const uint64_t live0_r0 = qw4_v23_engine_live_bytes_for_test(*p.r0);  // after the warm-up generations above
+        const uint64_t live0_r1 = qw4_v23_engine_live_bytes_for_test(*p.r1);
+        bool   calls_ok = true, clean_ok = true, flip_ok = true, top_ok = true, det = true;
+        double clean_rel_max = 0.0, clean_lp_max = 0.0, flip_rel_max = 0.0, flip_lp_max = 0.0;
+        size_t n_lp = 0, n_lp_expect = 0, n_rows = 0, n_rows_expect = 0, n_clean = 0, n_flip_prompts = 0;
+        for (size_t i = 0; i < lp_prompts.size(); ++i) {
+            const std::vector<int32_t>& ids = lp_prompts[i];
+            const size_t                P   = ids.size();
+            n_lp_expect += P - 1u;
+            n_rows_expect += P;
+            PromptLogprobsResult a, b;
+            const Status sa = p.r0->eval_prompt_logprobs(ids, 5u, &a);
+            const Status sb = p.r0->eval_prompt_logprobs(ids, 5u, &b);
+            DebugForwardResult dr;
+            const Status       ds = p.r0->debug_forward(ids, e2e_logits_opts(), &dr);
+            if (!sa.ok() || !sb.ok() || a.rows.size() != P || b.rows.size() != P || !ds.ok() ||
+                dr.logits.size() != P * size_t(vocab)) {
+                std::printf("    P = %zu: TP = 2 prompt_logprobs [%s] / [%s] (rows %zu / %zu), debug_forward [%s] (%zu logits)\n",
+                            P, sa.message.c_str(), sb.message.c_str(), a.rows.size(), b.rows.size(), ds.message.c_str(),
+                            dr.logits.size());
+                calls_ok = false;
+                continue;
+            }
+            const DecisionFlip fl = first_decision_flip(ref_dbg[i], dr, P);
+            if (fl.row < P) {
+                ++n_flip_prompts;
+                std::printf("    P = %zu: first discrete-decision flip at row %zu (%s, layer %u): rows >= %zu leave the "
+                            "continuous drift regime\n", P, fl.row, fl.kind, fl.layer, fl.row);
+            }
+            for (size_t t = 0; t < P; ++t) {
+                const float* lt    = dr.logits.data() + t * vocab;
+                const float* lr    = ref_dbg[i].logits.data() + t * vocab;
+                const double rel   = rel_l2(lt, lr, vocab);
+                const bool   clean = t < fl.row;
+                if (clean) {
+                    ++n_clean;
+                    clean_rel_max = std::max(clean_rel_max, rel);
+                    if (!(rel <= kE2eCleanRel)) {
+                        if (clean_ok) std::printf("    P = %zu row %zu (clean): logits rel-L2 %.5f\n", P, t, rel);
+                        clean_ok = false;
+                    }
+                    const uint32_t at = argmax_lowest(lt, vocab), ar = argmax_lowest(lr, vocab);
+                    if (at != ar && !(top2_gap_logits(lr, vocab) < kE2eNearTie)) {
+                        if (top_ok) std::printf("    P = %zu row %zu (clean): argmax %u vs TP = 1 %u\n", P, t, at, ar);
+                        top_ok = false;
+                    }
+                } else {
+                    flip_rel_max = std::max(flip_rel_max, rel);
+                    if (!(rel <= kE2eFlipRel)) {
+                        if (flip_ok) std::printf("    P = %zu row %zu (after a flip): logits rel-L2 %.5f\n", P, t, rel);
+                        flip_ok = false;
+                    }
+                }
+                ++n_rows;
+                if (t == 0u) continue;
+                // prompt_logprobs row t scores token t with the logits of row t - 1.
+                for (size_t q = 0; q < a.rows[t].size() || q < b.rows[t].size(); ++q) {
+                    det = det && q < a.rows[t].size() && q < b.rows[t].size() &&
+                          a.rows[t][q].token_id == b.rows[t][q].token_id &&
+                          std::memcmp(&a.rows[t][q].logprob, &b.rows[t][q].logprob, sizeof(float)) == 0;
+                }
+                const double lpr = lp_of(ref_lp[i].rows[t], ids[t]);
+                const double lpt = lp_of(a.rows[t], ids[t]);
+                const double d   = std::fabs(lpt - lpr);
+                ++n_lp;
+                if (t - 1u < fl.row) {
+                    clean_lp_max = std::isfinite(d) ? std::max(clean_lp_max, d) : INFINITY;
+                    if (!(d <= lp_tol_clean(lpr))) {
+                        if (clean_ok) std::printf("    P = %zu row %zu (clean): logprob TP=2 %.6f vs TP=1 %.6f\n", P, t, lpt, lpr);
+                        clean_ok = false;
+                    }
+                } else {
+                    flip_lp_max = std::isfinite(d) ? std::max(flip_lp_max, d) : INFINITY;
+                    if (!(d <= kE2eFlipLp)) flip_ok = false;
+                }
+            }
+        }
+        check(calls_ok && n_lp == n_lp_expect && n_rows == n_rows_expect,
+              "c. TP = 2 prompt_logprobs (x2) + debug_forward(all_logits, decisions) succeed on P = 9 / 40 / 77 / 200 "
+              "(multi-pass; ids > kTpMaxCmdTokens = %u ride the payload): %zu / %zu log-prob rows, %zu / %zu logit rows",
+              kTpMaxCmdTokens, n_lp, n_lp_expect, n_rows, n_rows_expect);
+        check(clean_ok && top_ok && n_clean > 0u,
+              "c. rows before any route / QSA decision flip (%zu rows): logits rel-L2 <= %.4f (max %.5f), actual-token "
+              "log-probs within 4 BF16 ULP + %.0e (max %.5f), argmax == TP = 1 outside near ties",
+              n_clean, kE2eCleanRel, clean_rel_max, kE2eLpFloor, clean_lp_max);
+        check(flip_ok, "c. rows after a decision flip (%zu prompts flip): sanity rel-L2 <= %.2f (max %.4f), log-prob "
+                       "|d| <= %.2f (max %.4f)",
+              n_flip_prompts, kE2eFlipRel, flip_rel_max, kE2eFlipLp, flip_lp_max);
+        check(det && n_lp == n_lp_expect, "c. prompt_logprobs on TP = 2 is bitwise deterministic (two evaluations)");
+
+        // e. exact TP = 2 cross-path invariants (rounding drift cannot break these; a sharding / merge / lockstep bug
+        //    would). e1: serving greedy tokens (vocab-parallel argmax head, captured decode graphs) == debug_forward's
+        //    greedy tokens (rank-ordered all-gathered [1, V] logits + the shared greedy sampler), token for token.
+        //    e2 (G0 under TP = 2): an R = 4 verify pass is bitwise equal to 4 sequential R = 1 decode steps.
+        bool e1 = true, e2 = true;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            DebugForwardOptions o{};
+            o.greedy_tokens = kE2eGen - 1u;
+            o.verify_rows   = 4u;
+            DebugForwardResult dr;
+            const Status       ds = p.r0->debug_forward(prompts[i], o, &dr);
+            const bool same = ds.ok() && i < tp2_off.size() && dr.gen_tokens.size() >= kE2eGen &&
+                              std::equal(tp2_off[i].begin(), tp2_off[i].end(), dr.gen_tokens.begin());
+            const bool g0 = ds.ok() && dr.verify_logits.size() == 4u * size_t(vocab) &&
+                            dr.verify_logits.size() == dr.decode_logits.size() &&
+                            std::memcmp(dr.verify_logits.data(), dr.decode_logits.data(),
+                                        dr.verify_logits.size() * sizeof(float)) == 0;
+            if (!same || !g0) {
+                std::printf("    P = %zu: debug_forward [%s], greedy %s, G0 %s\n", prompts[i].size(), ds.message.c_str(),
+                            same ? "ok" : "MISMATCH", g0 ? "ok" : "MISMATCH");
+            }
+            e1 = e1 && same;
+            e2 = e2 && g0;
+        }
+        check(e1, "e1. TP = 2 serving tokens (vocab-parallel top-1) == debug_forward greedy tokens (all-gathered logits)");
+        check(e2, "e2. G0 rows-exact under TP = 2: R = 4 verify logits == 4 x R = 1 decode logits, bitwise");
+        const uint64_t live1_r0 = qw4_v23_engine_live_bytes_for_test(*p.r0);
+        const uint64_t live1_r1 = qw4_v23_engine_live_bytes_for_test(*p.r1);
+        check(live0_r0 > 0u && live1_r0 == live0_r0 && live1_r1 == live0_r1,
+              "d. spec off: CudaDevice live bytes unchanged across 15 prompt_logprobs / debug_forward requests "
+              "(rank 0 %.2f -> %.2f MiB, rank 1 %.2f -> %.2f MiB)",
+              double(live0_r0) / 1048576.0, double(live1_r0) / 1048576.0, double(live0_r1) / 1048576.0,
+              double(live1_r1) / 1048576.0);
+        e2e_shutdown(p, "d. spec off");
+    }
+
+    // ---- TP = 2, spec mtp ------------------------------------------------------------------------------------------
+    {
+        TpPair p = e2e_create_pair(bundle, SpecMode::Mtp);
+        if (!p.ok()) {
+            check(false, "TP = 2 spec mtp: concurrent create: %s | %s", p.s0.message.c_str(), p.s1.message.c_str());
+            return;
+        }
+        const Status st1 = p.r1->start();
+        const Status st0 = p.r0->start();
+        if (!check(st1.ok() && st0.ok(), "TP = 2 spec mtp: both ranks started")) return;
+        bool     ok = true, g1 = true, match = true;
+        uint64_t proposed = 0, live0_r0 = 0, live0_r1 = 0;
+        // Two rounds over the prompts: round 0 warms every lazily created path (graphs, plans), round 1 must not grow
+        // the engines' CudaDevice allocations by a single byte (exact accounting; the OS-wide free memory of a
+        // unified-memory GB10 moves with the page cache and other processes and is no leak signal).
+        for (uint32_t round = 0; round < 2u; ++round) {
+            if (round == 1u) {
+                live0_r0 = qw4_v23_engine_live_bytes_for_test(*p.r0);
+                live0_r1 = qw4_v23_engine_live_bytes_for_test(*p.r1);
+            }
+            for (size_t i = 0; i < prompts.size(); ++i) {
+                const E2eGen g = e2e_generate(*p.r0, prompts[i], kE2eGen, req_id++);
+                ok             = ok && gen_ok(g, kE2eGen);
+                if (!gen_ok(g, kE2eGen)) std::printf("    round %u prompt %zu: %s\n", round, i, g.err.c_str());
+                proposed += g.proposed;
+                g1 = g1 && i < tp2_off.size() && g.toks == tp2_off[i];
+                size_t tie = SIZE_MAX;
+                match      = match && gen_ok(g, kE2eGen) && tokens_match_ref(g.toks, ref[i], ref_gap[i], &tie);
+            }
+        }
+        check(ok && proposed > 0u, "b. TP = 2 spec mtp: 2 x %zu prompts finished, %" PRIu64 " MTP drafts proposed",
+              prompts.size(), proposed);
+        check(g1, "b. TP = 2 spec mtp T = 0 tokens == TP = 2 spec off EXACTLY (G1 under TP = 2), both rounds");
+        check(match, "b. TP = 2 spec mtp T = 0 tokens == TP = 1 (near-tie flips only)");
+        const uint64_t live1_r0 = qw4_v23_engine_live_bytes_for_test(*p.r0);
+        const uint64_t live1_r1 = qw4_v23_engine_live_bytes_for_test(*p.r1);
+        check(live0_r0 > 0u && live1_r0 == live0_r0 && live1_r1 == live0_r1,
+              "d. spec mtp: CudaDevice live bytes unchanged across %zu warm generations (rank 0 %.2f -> %.2f MiB, "
+              "rank 1 %.2f -> %.2f MiB)",
+              prompts.size(), double(live0_r0) / 1048576.0, double(live1_r0) / 1048576.0, double(live0_r1) / 1048576.0,
+              double(live1_r1) / 1048576.0);
+        e2e_shutdown(p, "d. spec mtp");
+    }
+    // Informational only (GB10: unified memory shared with the OS, page cache and other processes).
+    size_t free_now = 0, total = 0;
+    if (cudaMemGetInfo(&free_now, &total) == cudaSuccess) {
+        std::printf("    info: cudaMemGetInfo free %.1f MiB of %.1f MiB after both TP pairs (not a leak gate on GB10)\n",
+                    double(free_now) / 1048576.0, double(total) / 1048576.0);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    // P7 hosts both TP ranks on one GPU: load every module up front so no lazy module load can ever wait behind the
+    // peer's spinning RoCE collective kernel (must precede the first CUDA call; an explicit caller setting wins).
+    setenv("CUDA_MODULE_LOADING", "EAGER", /*overwrite=*/0);
     uint64_t seed = kDefaultSeed, trials = kDefaultTrials;
     if (const char* e = std::getenv("STATOR_PROP_SEED"); e != nullptr && *e != '\0' && !parse_u64(e, &seed)) return 2;
     if (const char* e = std::getenv("STATOR_PROP_TRIALS"); e != nullptr && *e != '\0' && !parse_u64(e, &trials)) return 2;
@@ -1650,6 +2315,8 @@ int main(int argc, char** argv) {
     prop_attn(2u * g_trials);
     prop_moe(2u * g_trials);
     prop_vocab(5u * g_trials);
+    prop_lm_head_shard_gemm();
+    prop_engine_e2e();
 
     std::printf("\n=== prop_qwen4_tp2: %d checks, %d failures (seed 0x%016" PRIx64 ", trials %u) ===\n", g_checks,
                 g_failures, g_seed, g_trials);

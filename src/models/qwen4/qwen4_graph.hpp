@@ -16,6 +16,19 @@
 //   * T = 0  : accept the longest greedy-matching prefix (G1: output is bit-identical to spec off).
 //   * T > 0  : exact rejection sampling via `st_dispatch_sample_mode_b` (Philox4x32-10, residual norm(max(0, p - q))).
 //
+// v23 tensor parallelism (EngineConfig::tp_size = 1 | 2, qwen4_tp.hpp sharding contract):
+//   * TP = 1: null collective, never called; the layer bodies are compiled without any TP branch.
+//   * TP = 2: each rank holds its head / d_ff shards (half the GDN / attention heads, KV heads, MoE and shared d_ff) and
+//     its lm_head vocab rows. Per layer: the mixer out projection (GDN out / attention o) and the MoE combine write
+//     plain partial sums, ONE AllReduce [rows, D] each (RoCE, CUDA-graph capturable), then the HcWrite on the reduced y
+//     (all hc streams stay bit-identical across ranks). Greedy heads take the exact vocab-parallel argmax (8 B / row /
+//     rank on the link); T > 0, logit_bias, Mode B verify and prompt_logprobs all-gather the full logits.
+//   * Rank 0 owns the scheduler and broadcasts one TpStepCommand per scheduler action (prefill chunk, decode one /
+//     batch, prompt_logprobs / debug_forward, idle heartbeat, Shutdown); rank 1's start() runs a follower thread that
+//     replays the same engine functions on mirrored requests (submit / prompt_logprobs are rank-0 only; is_ready()
+//     turns false on rank 1 once rank 0's stop() sent Shutdown). Prefix caching is off on TP = 2.
+//   * STATOR_NO_V23_TP2_GRAPHS=1 runs TP = 2 steps eagerly (graphs stay on by default).
+//
 // Hot-path rules (AGENTS.md §3.1): no virtual calls, std::function, per-layer heap allocation or string lookups
 // inside a pass (weights resolved to POD views at load, scratch preallocated, KV views cached per pass). Kernels run
 // eagerly on one CudaStream (CUDA Graph capture is a later optimisation; the control-block indirection it needs is not
