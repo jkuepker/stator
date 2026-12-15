@@ -15,6 +15,7 @@
 #include "qwen4_tree_spec.hpp"
 #include "qwen4_weights.hpp"
 #include "kernels/qw4_fp8row_dispatch.hpp"
+#include "kernels/qw4_nvfp4_dense_dispatch.hpp"
 #include "kernels/qw4_nvfp4_dispatch.hpp"
 #include "kernels/qw4_prefill_dispatch.hpp"
 #include "kernels/qwen4_kernels.hpp" // Bf16GemvArgs, HcReadArgs, MoeLayerArgs, ... + qw4_* dispatchers (kernels lane)
@@ -306,6 +307,9 @@ struct Qwen4Engine::Impl {
                    m_group_ws;
         CudaBuffer m_fp8_x, m_fp8_xs, m_fp8_raw;
         CudaBuffer m_nvfp4_wfp8, m_nvfp4_wrs; // v0.8 NVFP4 dense W4A8: FP8 dequant of one weight + its per-row scales
+        // v23 W4A4_DENSE: NVFP4 activation workspace (nvfp4_dense_v23_workspace_bytes; invalid => W4A4 never taken).
+        CudaBuffer m_w4a4_ws;
+        uint32_t   w4a4_max_k = 0; // widest K the workspace was sized for (0 when m_w4a4_ws is not allocated)
         CudaBuffer ple_e[kPleStagingBuffers], ple_kp, ple_kn, ple_qn, ple_v, ple_g, ple_gn;
         CudaBuffer h, inv_freq;
         CudaBuffer dump;  // lazily allocated: [L, R, W] BF16 (collect_layers)
@@ -512,6 +516,31 @@ struct Qwen4Engine::Impl {
                 }
                 Q4_TRY(alloc_dev(nk_max, &sc.m_nvfp4_wfp8));
                 Q4_TRY(alloc_dev(n_max * 4u, &sc.m_nvfp4_wrs));
+                // v23 W4A4_DENSE activation workspace (quantised NVFP4 x of ONE projection / sibling group). fp8_max_k
+                // covers every DenseWeight K that reaches gemv() (W, D == PLE embed_dim, rank, Is, Hv * 128, Hq * hd),
+                // aligned up to 64 and clamped to the single-pass quantiser limit (a wider K is refused in w4a4_ok).
+                // MTP fc_hidden runs m * HC rows (m <= r) at K = D, so it can reach kW4A4MinRows even when r < 512
+                // (prefill_chunk as low as 64): that shape is sized independently. Only on devices with native
+                // mxf4nvf4 MMA and only when some pass can reach kW4A4MinRows; budget-checked like the tree scratch.
+                // The env flags are re-read per call, so the buffer exists whether or not W4A4 is enabled right now.
+                const uint64_t ka = (fp8_max_k + nvfp4dense::kV23KAlign - 1u) / nvfp4dense::kV23KAlign *
+                                    nvfp4dense::kV23KAlign;
+                const uint32_t k4      = static_cast<uint32_t>(std::min<uint64_t>(ka, nvfp4dense::kV23MaxQuantK));
+                const bool     w4_main = r >= kW4A4MinRows;                                   // every projection
+                const bool     w4_mtp  = mtp_on && r * HC >= kW4A4MinRows && D <= k4;          // MTP fc_hidden only
+                if ((w4_main || w4_mtp) && nvfp4dense::nvfp4_dense_v23_device_ok()) {
+                    uint64_t ws = 0;
+                    if (w4_main) ws = nvfp4dense::nvfp4_dense_v23_workspace_bytes(static_cast<uint32_t>(r), k4);
+                    if (w4_mtp) {
+                        ws = std::max<uint64_t>(
+                            ws, nvfp4dense::nvfp4_dense_v23_workspace_bytes(static_cast<uint32_t>(r * HC), D));
+                    }
+                    Q4_TRY(OomGuard::check_budget(ws, OomGuard::recommended_os_reserve_bytes(),
+                                                  "qwen4 v23 W4A4 dense workspace"));
+                    Q4_TRY(alloc_dev(ws, &sc.m_w4a4_ws));
+                    // r < 512 => only fc_hidden (K = D) can ever be eligible; w4a4_ok's exact size check guards rows.
+                    sc.w4a4_max_k = w4_main ? k4 : D;
+                }
             }
         }
         if (mc.ple.present) {
@@ -680,6 +709,27 @@ struct Qwen4Engine::Impl {
                 f.normed = sc.normed.view(); f.x_in = x_in;
                 f.rows = rows; f.d_model = D; f.hc_count = HC; f.rank = mc.hc_lowrank; f.tensor_scale = 1.0f;
                 return k.hc_up_mix_nvfp4(*stream, f);
+            }
+            // v23 W4A4 hw.up [W, rank] + fused hc_mix (MixNormed | MixFromRs) on prefill shapes. MixFromRs recomputes
+            // normed from x / rs / w_norm in the epilogue, so a dropped sc.normed is NOT materialised here. Declined
+            // (false + OK, nothing written) => the FP8 / W4A8 / unfused paths below with all their preconditions.
+            if (fp8row::hc_fuse_enabled() && HC == nvfp4dense::kV23HcCount && W == HC * D &&
+                w4a4_ok(hw.up, rows, W, mc.hc_lowrank, /*out_f32=*/false, allow_tc)) {
+                nvfp4dense::Nvfp4DenseV23Args wa{};
+                wa.x = sc.ha.view(); wa.workspace = sc.m_w4a4_ws.view();
+                wa.rows = rows; wa.n = W; wa.k = mc.hc_lowrank; wa.tensor_scale = 1.0f;
+                wa.hc_mix_fuse = true; wa.hc_mix_out = x_in; wa.hc_mix_d_model = D; wa.hc_mix_count = HC;
+                if (normed_valid) {
+                    wa.hc_mix_normed = sc.normed.view();
+                } else {
+                    wa.hc_mix_from_rs = true;
+                    wa.hc_mix_x       = a.x;
+                    wa.hc_mix_rs      = sc.hc_rs.view();
+                    wa.hc_mix_w_norm  = hw.norm;
+                }
+                Status we;
+                if (nvfp4dense::nvfp4_dense_gemm_v23(*stream, hw.up, wa, &we)) return Status::Ok();
+                if (!we.ok()) return we;
             }
             if (allow_tc && rows >= 32u && fp8row::hc_fuse_enabled() &&
                 (hw.up.is_fp8_row() || (hw.up.is_nvfp4() && nvfp4::dense_w4a8_enabled()))) {
@@ -852,12 +902,75 @@ struct Qwen4Engine::Impl {
         return k.bf16_gemv(*stream, g);
     }
 
+    // ---- v23 W4A4_DENSE (rollback STATOR_NO_V23_W4A4_DENSE=1, terms STATOR_V23_W4A4_TERMS; both re-read live) ------
+    // NVFP4_G16 weights x NVFP4 activations on real prefill shapes only, tried BEFORE the FP8-cache / W4A8 paths.
+    static constexpr uint32_t kW4A4MinRows = 512u;
+    static constexpr uint32_t kW4A4MinDim  = 256u; // min(n, kk)
+
+    // Shape / env / workspace eligibility (the kernel may still decline on alignment: false + OK => fall through).
+    // BF16 output only (!out_f32). Never true for decode / verify / batch decode (rows < 512) or graph-captured passes.
+    // The DenseWeight overload of nvfp4_dense_gemm_v23 takes n / k from wt.n_rows / wt.k_cols, so they must equal the
+    // caller's (n, kk) exactly (a sharded / mismatched weight never reshapes the GEMM behind the caller's back).
+    bool w4a4_ok(const DenseWeight& wt, uint32_t rows, uint32_t n, uint32_t kk, bool out_f32, bool allow_tc) const {
+        return allow_tc && !out_f32 && wt.is_nvfp4() && wt.n_rows == n && wt.k_cols == kk && rows >= kW4A4MinRows &&
+               std::min(n, kk) >= kW4A4MinDim &&
+               kk <= sc.w4a4_max_k && kk <= nvfp4dense::kV23MaxQuantK && sc.m_w4a4_ws.valid() &&
+               sc.m_w4a4_ws.size >= nvfp4dense::nvfp4_dense_v23_workspace_bytes(rows, kk) &&
+               nvfp4dense::nvfp4_dense_v23_enabled();
+    }
+
+    // Activation-reuse token of ONE sibling group whose members all read the SAME untouched BF16 x [rows, kk] in
+    // consecutive gemv() calls (nothing writes x or m_w4a4_ws in between). Passing a token to gemv() also asserts that
+    // BF16 x is valid even when the FP8 `prequantized_x` hint is set. `terms` is resolved ONCE per group (lazily, at
+    // the group's first W4A4 attempt: decode / verify never read the env here), so an STATOR_V23_W4A4_TERMS flip
+    // between siblings cannot desynchronise the workspace layout. The workspace is reused (prequantized_x) only after a
+    // sibling's nvfp4_dense_gemm_v23 actually SUCCEEDED for exactly (x, rows, kk).
+    struct W4a4Group {
+        uint32_t terms     = 0; // 0 = not yet resolved
+        bool     quantized = false;
+        uint64_t x_addr    = 0;
+        uint32_t rows      = 0;
+        uint32_t kk        = 0;
+    };
+
+    // v23 W4A4 attempt for gemv(DenseWeight) (Plain / HcKeepY / HcDropY). *handled = false with OK => nothing written.
+    Status gemv_w4a4(const BufferView& x, const DenseWeight& wt, const BufferView& y, uint32_t rows, uint32_t n,
+                     uint32_t kk, bool hc_fuse, bool y_discard, W4a4Group* grp, bool* handled) {
+        *handled = false;
+        nvfp4dense::Nvfp4DenseV23Args a{};
+        a.x = x; a.workspace = sc.m_w4a4_ws.view(); a.y = y;
+        a.rows = rows; a.n = n; a.k = kk; a.tensor_scale = 1.0f;
+        if (hc_fuse) {
+            a.hc_fuse = true; a.hc_x = sc.X.view(); a.hc_inj = sc.inj.view(); a.hc_count = HC;
+            a.y_discard = y_discard;
+        }
+        if (grp != nullptr) {
+            if (grp->terms == 0u) grp->terms = nvfp4dense::nvfp4_dense_v23_terms(); // always 1 | 2
+            a.terms          = grp->terms;
+            a.prequantized_x = grp->quantized && grp->x_addr == x.dev_addr && grp->rows == rows && grp->kk == kk;
+        }
+        Status we;
+        *handled = nvfp4dense::nvfp4_dense_gemm_v23(*stream, wt, a, &we);
+        if (!we.ok()) return we;
+        if (*handled && grp != nullptr) {
+            grp->quantized = true; grp->x_addr = x.dev_addr; grp->rows = rows; grp->kk = kk;
+        }
+        return Status::Ok();
+    }
+
     // y_discard (v0.20 HC_EPI_V2, hc_fuse only): the caller never reads `y` afterwards (Prompt sc.y), so the FP8
     // tensor-core HcWrite epilogue may skip the dead y store (honoured only on that path while
-    // STATOR_NO_V20_HC_EPI_V2 is unset; every other path still writes y).
+    // STATOR_NO_V20_HC_EPI_V2 is unset) and the v23 W4A4 path runs HcDropY; every other path still writes y.
+    // w4a4_grp (v23): sibling-group token (see W4a4Group). Without it, W4A4 is tried only when !prequantized_x (the
+    // FP8 prequant hint does not guarantee a valid BF16 x, e.g. GDN out after the y_discard fused norm-quant).
     Status gemv(const BufferView& x, const DenseWeight& wt, const BufferView& y, uint32_t rows, uint32_t n, uint32_t kk,
                 bool hc_fuse = false, bool out_f32 = false, bool allow_tc = false, bool prequantized_x = false,
-                bool y_discard = false) {
+                bool y_discard = false, W4a4Group* w4a4_grp = nullptr) {
+        if ((!prequantized_x || w4a4_grp != nullptr) && w4a4_ok(wt, rows, n, kk, out_f32, allow_tc)) {
+            bool handled = false;
+            Q4_TRY(gemv_w4a4(x, wt, y, rows, n, kk, hc_fuse, y_discard, w4a4_grp, &handled));
+            if (handled) return Status::Ok();
+        }
         auto try_fp8row = [&](const BufferView& w_fp8, const BufferView& rs) -> Status {
             fp8row::Fp8RowGemvArgs a{};
             a.x = x; a.w = w_fp8; a.row_scale = rs; a.y = y;
@@ -979,12 +1092,13 @@ struct Qwen4Engine::Impl {
     // FP8_PerRow / NVFP4_G16 and every one of them is on its tensor-core path for this pass (FP8: rows >= kMmaMinRows and
     // tc_fp8_enabled(); NVFP4: rows >= kDenseW4A8MinRows and dense_w4a8_enabled()). `prequantized_x` is only a hint to the
     // tensor-core kernels; an exact-GEMV fallback always reads the BF16 `x`, so a declined sibling stays correct.
-    bool siblings_prequant_ok(bool tc, uint32_t rows, std::initializer_list<const DenseWeight*> ws) const {
+    bool siblings_prequant_ok(bool tc, uint32_t rows, const DenseWeight* const* ws, size_t nw) const {
         if (!tc || !sc.m_fp8_x.valid() || !sc.m_fp8_xs.valid() || sc.m_fp8_x.size < uint64_t(rows) * D ||
             sc.m_fp8_xs.size < uint64_t(rows) * 4u) {
             return false;
         }
-        for (const DenseWeight* wt : ws) {
+        for (size_t i = 0; i < nw; ++i) {
+            const DenseWeight* wt = ws[i];
             if (wt->is_nvfp4()) {
                 if (rows < nvfp4::kDenseW4A8MinRows || !nvfp4::dense_w4a8_enabled()) return false;
             } else if (wt->is_fp8_row()) {
@@ -994,6 +1108,30 @@ struct Qwen4Engine::Impl {
             }
         }
         return true;
+    }
+
+    // Shared FP8 x_in prequant decision of ONE sibling group (encode_siblings and encode_mtp_layer_kv_only decide it
+    // identically). v23: siblings that will try W4A4 (w4a4_ok) quantise NVFP4 activations into m_w4a4_ws instead, so
+    // the shared FP8 quantisation only pays off for >= 2 REMAINING siblings, all on their FP8 / W4A8 tensor-core paths.
+    // With no W4A4-eligible sibling this is exactly the pre-v23 rule (every group here has 2 or 4 siblings). A W4A4
+    // sibling that is declined by the kernel stays correct either way (prequantized_x is only a hint; x_in is intact).
+    // *n_w4a4 (optional) = number of W4A4-eligible siblings.
+    bool siblings_fp8_prequant_ok(bool tc, uint32_t rows, std::initializer_list<SiblingProj> projs,
+                                  size_t* n_w4a4 = nullptr) const {
+        const DenseWeight* rest[nvfp4::kNvfp4MultiMaxProj]{};
+        size_t nr = 0, nw4 = 0;
+        bool   fits = true;
+        for (const SiblingProj& sp : projs) {
+            if (w4a4_ok(*sp.wt, rows, sp.n, D, /*out_f32=*/false, tc)) {
+                ++nw4;
+            } else if (nr < nvfp4::kNvfp4MultiMaxProj) {
+                rest[nr++] = sp.wt;
+            } else {
+                fits = false;
+            }
+        }
+        if (n_w4a4 != nullptr) *n_w4a4 = nw4;
+        return fits && nr >= 2u && siblings_prequant_ok(tc, rows, rest, nr);
     }
 
     static bool smalln_pair_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V09_SMALLN_PAIR"); }
@@ -1013,29 +1151,25 @@ struct Qwen4Engine::Impl {
     Status encode_siblings(uint32_t rows, bool tc, bool allow_multi, bool allow_nvfp4_multi,
                            std::initializer_list<SiblingProj> projs) {
         if (!allow_multi) {
+            W4a4Group w4g{}; // v23: shared x_in => one W4A4 activation quantisation for the group
             for (const SiblingProj& sp : projs) {
-                Q4_TRY(gemv(sc.x_in.view(), *sp.wt, sp.y, rows, sp.n, D, false, false, tc, false));
+                Q4_TRY(gemv(sc.x_in.view(), *sp.wt, sp.y, rows, sp.n, D, false, false, tc, false, false, &w4g));
             }
             return Status::Ok();
         }
         bool all_nvfp4 = true;
-        const DenseWeight* wts[nvfp4::kNvfp4MultiMaxProj]{};
-        size_t nw = 0;
-        for (const SiblingProj& sp : projs) {
-            all_nvfp4 = all_nvfp4 && sp.wt->is_nvfp4();
-            if (nw < nvfp4::kNvfp4MultiMaxProj) wts[nw++] = sp.wt;
-        }
-        bool prequant_x = false;
-        const bool pq_ok =
-            (nw == 2u && siblings_prequant_ok(tc, rows, {wts[0], wts[1]})) ||
-            (nw == 4u && siblings_prequant_ok(tc, rows, {wts[0], wts[1], wts[2], wts[3]}));
-        if (pq_ok) {
+        for (const SiblingProj& sp : projs) all_nvfp4 = all_nvfp4 && sp.wt->is_nvfp4();
+        bool   prequant_x = false;
+        size_t n_w4a4     = 0;
+        if (siblings_fp8_prequant_ok(tc, rows, projs, &n_w4a4)) {
             Q4_TRY(fp8row::quantize_bf16_to_fp8_row(*stream, sc.x_in.view(), sc.m_fp8_x.view(), sc.m_fp8_xs.view(),
                                                     rows, D));
             prequant_x = true;
         }
-        if (allow_nvfp4_multi && !prequant_x && all_nvfp4 && multi_gemv_enabled() && nvfp4::vec16_enabled() &&
-            (D % nvfp4::kNvfp4KAlign) == 0u && (sc.x_in.view().dev_addr % 4u) == 0u &&
+        // The exact multi-GEMV branches below never run while any sibling is W4A4-eligible (n_w4a4 == 0 keeps every
+        // pre-v23 decision unchanged; W4A4 needs rows >= 512, so batch decode / verify never get here with n_w4a4 > 0).
+        if (allow_nvfp4_multi && n_w4a4 == 0u && !prequant_x && all_nvfp4 && multi_gemv_enabled() &&
+            nvfp4::vec16_enabled() && (D % nvfp4::kNvfp4KAlign) == 0u && (sc.x_in.view().dev_addr % 4u) == 0u &&
             projs.size() >= 1u && projs.size() <= nvfp4::kNvfp4MultiMaxProj) {
             nvfp4::Nvfp4MultiGemvArgs ma{};
             ma.x = sc.x_in.view(); ma.rows = rows; ma.k = D;
@@ -1068,8 +1202,10 @@ struct Qwen4Engine::Impl {
                 return Status::Ok();
             }
         }
+        // v23: every sibling reads the same untouched x_in [rows, D] => ONE W4A4 activation quantisation per group.
+        W4a4Group w4g{};
         for (const SiblingProj& sp : projs) {
-            Q4_TRY(gemv(sc.x_in.view(), *sp.wt, sp.y, rows, sp.n, D, false, false, tc, prequant_x));
+            Q4_TRY(gemv(sc.x_in.view(), *sp.wt, sp.y, rows, sp.n, D, false, false, tc, prequant_x, false, &w4g));
         }
         return Status::Ok();
     }
@@ -1152,7 +1288,10 @@ struct Qwen4Engine::Impl {
                 }
             }
             const uint32_t gk = Hv * 128u;
+            // v23: when G.out will try W4A4 (HcDropY from the BF16 gnorm), skip the fused FP8 norm-quant: with
+            // y_discard it never writes sc.gnorm. The BF16 norm below then feeds W4A4, or W4A8 / exact if declined.
             const bool g_tc_ready =
+                !w4a4_ok(G.out, rows, D, gk, /*out_f32=*/false, tc) &&
                 rows >= nvfp4::kDenseW4A8MinRows && fp8row::tc_fp8_enabled() &&
                 (G.out.is_fp8_row() ||
                  (G.out.is_nvfp4() && nvfp4::dense_w4a8_enabled() &&
@@ -1688,10 +1827,12 @@ struct Qwen4Engine::Impl {
     // tail are BITWISE identical to the full layer:
     //   * hc_read(attn_hc) with inj = true (identical call; sc.inj is simply unused afterwards).
     //   * encode_siblings for a Prompt pass has tc == true => allow_nvfp4_multi == false, so both multi-GEMV branches
-    //     are dead and it reduces to: prequant = siblings_prequant_ok(q, k, v, idx_qk) -> one quantize_bf16_to_fp8_row
-    //     of sc.x_in, then one gemv per sibling with that prequant flag. A prequantised gemv never writes
-    //     sc.m_fp8_x / sc.m_fp8_xs (fp8row_gemm_mma / nvfp4_dense_gemm_w4a8 only read them), so dropping A.q changes no
-    //     input of A.k / A.v / A.idx_qk. A.q stays in the predicate so the branch is decided identically.
+    //     are dead and it reduces to: prequant = siblings_fp8_prequant_ok(q, k, v, idx_qk) -> one
+    //     quantize_bf16_to_fp8_row of sc.x_in, then one gemv per sibling with that prequant flag (+ one v23 W4a4Group).
+    //     A prequantised gemv never writes sc.m_fp8_x / sc.m_fp8_xs (fp8row_gemm_mma / nvfp4_dense_gemm_w4a8 only read
+    //     them), and the deterministic W4A4 quantiser writes the same m_w4a4_ws bits whichever sibling runs it first,
+    //     so dropping A.q changes no input of A.k / A.v / A.idx_qk. A.q stays in the predicate so the branch is decided
+    //     identically.
     //   * idx_qk keeps its full [qk_w, D] shape (the cuBLASLt plan is keyed by shape), k_rows = the last 128 columns.
     //   * k_norm -> qsa_compress -> rope64(k) -> qsa_tail_commit -> kv_append, in encode_attn's order.
     // Skipped (results dead): q / q_norm / idx_q_norm / rope(q, qi) / QSA score + topk + attention / o + HcWrite /
@@ -1705,15 +1846,22 @@ struct Qwen4Engine::Impl {
         const bool tc = true; // Mode::Prompt (== encode_layer / encode_attn's tc)
         static_assert(nvfp4::kNvfp4MultiMaxProj >= 4u, "encode_siblings sees all four attention siblings");
         Q4_TRY(hc_read(L.attn_hc, 0, rows, /*inj=*/true, sc.x_in.view(), tc));
-        const bool prequant_x = siblings_prequant_ok(tc, rows, {&A.q, &A.k, &A.v, &A.idx_qk});
+        // Same predicate (same four siblings, same n) as encode_attn's encode_siblings call. v23 W4A4: the W4A4
+        // activation quantiser is deterministic, so A.k quantising x_in itself (A.q dropped) gives the same bits.
+        const bool prequant_x = siblings_fp8_prequant_ok(tc, rows,
+                                                         {{&A.q, BufferView{}, 2u * mc.num_heads * hd},
+                                                          {&A.k, BufferView{}, Hk * hd},
+                                                          {&A.v, BufferView{}, Hk * hd},
+                                                          {&A.idx_qk, BufferView{}, qk_w}});
         if (prequant_x) {
             Q4_TRY(fp8row::quantize_bf16_to_fp8_row(*stream, sc.x_in.view(), sc.m_fp8_x.view(), sc.m_fp8_xs.view(),
                                                     rows, D));
         }
         const BufferView qkbuf = sc.qk.view();
-        Q4_TRY(gemv(sc.x_in.view(), A.k, sc.kk.view(), rows, Hk * hd, D, false, false, tc, prequant_x));
-        Q4_TRY(gemv(sc.x_in.view(), A.v, sc.v.view(), rows, Hk * hd, D, false, false, tc, prequant_x));
-        Q4_TRY(gemv(sc.x_in.view(), A.idx_qk, qkbuf, rows, qk_w, D, false, false, tc, prequant_x));
+        W4a4Group w4g{};
+        Q4_TRY(gemv(sc.x_in.view(), A.k, sc.kk.view(), rows, Hk * hd, D, false, false, tc, prequant_x, false, &w4g));
+        Q4_TRY(gemv(sc.x_in.view(), A.v, sc.v.view(), rows, Hk * hd, D, false, false, tc, prequant_x, false, &w4g));
+        Q4_TRY(gemv(sc.x_in.view(), A.idx_qk, qkbuf, rows, qk_w, D, false, false, tc, prequant_x, false, &w4g));
         RmsNormArgs nk{};
         nk.x = sc.kk.view(); nk.w = A.k_norm; nk.y = sc.kn.view(); nk.rows = rows; nk.n_seg = Hk; nk.seg_len = hd;
         Q4_TRY(k.rmsnorm(*stream, nk));
