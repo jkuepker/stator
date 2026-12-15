@@ -656,7 +656,16 @@ void test_loopback_gpu(CudaDevice& dev) {
         std::vector<uint16_t> gb(n);
         CHECK_OK(s->copy_d2h_async(gb.data(), bf.view(), n * 2));
         CHECK_OK(s->synchronize());
-        for (size_t i = 0; i < n; ++i) CHECK(gb[i] == bf_of(16.0f + 2.0f * static_cast<float>(i % 13)));
+        for (size_t i = 0; i < n; ++i) {
+            const uint16_t exp = bf_of(16.0f + 2.0f * static_cast<float>(i % 13));
+            if (gb[i] != exp) {
+                std::fprintf(stderr, "BF16 MISMATCH r=%d i=%zu got=0x%04x exp=0x%04x (in0=0x%04x in1=0x%04x)\n",
+                             r, i, static_cast<unsigned>(gb[i]), static_cast<unsigned>(exp),
+                             static_cast<unsigned>(bf_of(static_cast<float>(i % 13))),
+                             static_cast<unsigned>(bf_of(static_cast<float>(i % 13) + 16.0f)));
+                CHECK(gb[i] == exp);
+            }
+        }
 
         // all_gather bf16: recv[rank * n + i] = rank's input.
         for (size_t i = 0; i < n; ++i) hb[i] = static_cast<uint16_t>(i * 7 + static_cast<size_t>(r) * 50000);

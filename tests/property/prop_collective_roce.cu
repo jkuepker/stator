@@ -595,18 +595,18 @@ bool prop_slice_overlap(Fabric& f, const prop::Config& cfg) {
         "partial overlap vs disjoint/adjacent slice detection", cfg,
         [](prop::Rng& r) {
             OverlapTrial t;
-            t.is_f32            = r.coin();
+            t.is_f32            = r.chance(1, 2);
             const uint64_t esz  = t.is_f32 ? 4ULL : 2ULL;
             t.count             = 4ULL + r.below(250ULL) * 2ULL;  // even >= 4 so span is 4B-aligned & >= 8B
             const uint64_t span = t.count * esz;
             t.s_off             = r.below(256ULL) * 4ULL;
-            if (r.coin()) {
+            if (r.chance(1, 2)) {
                 const uint64_t max_step = std::max<uint64_t>(1ULL, (span - 4ULL) / 4ULL);
                 const uint64_t step     = (1ULL + r.below(max_step)) * 4ULL;
                 t.d_off   = t.s_off + (step < span ? step : 4ULL);
                 t.overlap = true;
             } else {
-                t.d_off   = t.s_off + span + (r.coin() ? 0ULL : (r.below(64ULL) * 4ULL));
+                t.d_off   = t.s_off + span + (r.chance(1, 2) ? 0ULL : (r.below(64ULL) * 4ULL));
                 t.overlap = false;
             }
             return t;
