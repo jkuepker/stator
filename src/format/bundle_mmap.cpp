@@ -353,20 +353,35 @@ void BundleMmap::release() noexcept {
     index_.clear();
     wired_dev_ = CudaBuffer{};
 
-    for (Slab* s : {&wired_, &unwired_}) {
-        switch (s->mode) {
-            case SlabMode::Mmap:
-                if (s->map_base != nullptr && s->map_len > 0) ::munmap(s->map_base, static_cast<size_t>(s->map_len));
-                break;
-            case SlabMode::HostBuffer:
-                std::free(s->ptr);
-                break;
-            case SlabMode::DeviceBuffer:
-            case SlabMode::None:
-                break;
-        }
-        *s = Slab{};
+    free_slab(&wired_);
+    free_slab(&unwired_);
+}
+
+void BundleMmap::free_slab(Slab* s) noexcept {
+    switch (s->mode) {
+        case SlabMode::Mmap:
+            if (s->map_base != nullptr && s->map_len > 0) ::munmap(s->map_base, static_cast<size_t>(s->map_len));
+            break;
+        case SlabMode::HostBuffer:
+            std::free(s->ptr);
+            break;
+        case SlabMode::DeviceBuffer:  // freed through wired_dev_
+        case SlabMode::None:
+            break;
     }
+    *s = Slab{};
+}
+
+void BundleMmap::release_wired() noexcept {
+    // Drop every wired view BEFORE freeing the memory it points into (unwired entries keep theirs).
+    for (TensorEntry& t : tensors_) {
+        if (t.unwired) continue;
+        t.data = BufferView{};
+        t.aux  = BufferView{};
+    }
+    wired_dev_ = CudaBuffer{};  // last reference to the device slab (no other CudaBuffer copy is ever handed out)
+    free_slab(&wired_);         // munmap / free for the mmap / host-block modes; Slab{} => release() skips it
+    wired_released_ = true;
 }
 
 const TensorEntry* BundleMmap::find_tensor(std::string_view name) const noexcept {

@@ -5,6 +5,7 @@
 
 #include "qwen4_constants.hpp"
 #include "qwen4_tensor_names.hpp"
+#include "qwen4_tp.hpp" // Qwen4TpLayout + tp_shard_weights (TP = 2 per-rank load)
 
 #include "format/bundle_mmap.hpp" // stator::BundleMmap / TensorEntry / BundleLoadOptions (src/format, format lane)
 
@@ -51,6 +52,183 @@ thread_local bool     t_dense_fp8_avail_override_set = false;
 thread_local uint64_t t_dense_fp8_avail_override     = 0;
 thread_local uint64_t t_dense_fp8_planned_bytes      = 0;
 thread_local uint32_t t_dense_fp8_planned_count      = 0;
+
+// ---- TP = 2: every BufferView a Qwen4Weights exposes (walked to evict replicated aliases from the wired slab) --------
+template <class F> void visit_dense(DenseWeight& d, F& f) {
+    f(d.w);
+    f(d.row_scale);
+    f(d.s_block);
+    f(d.s_tensor);
+    f(d.fp8_w);
+    f(d.fp8_row_scale);
+}
+template <class F> void visit_hc(HcWeights& h, F& f) {
+    f(h.norm);
+    visit_dense(h.down, f);
+    visit_dense(h.up, f);
+    f(h.inject);
+}
+template <class F> void visit_experts(ExpertStack& e, F& f) {
+    f(e.w_gate);
+    f(e.s_gate);
+    f(e.w_up);
+    f(e.s_up);
+    f(e.w_down);
+    f(e.s_down);
+    nvfp4::Nvfp4ExpertWeights& n = e.nvfp4;
+    f(n.w_gate);
+    f(n.s_gate_block);
+    f(n.s_gate_tensor);
+    f(n.w_up);
+    f(n.s_up_block);
+    f(n.s_up_tensor);
+    f(n.w_down);
+    f(n.s_down_block);
+    f(n.s_down_tensor);
+}
+template <class F> void visit_layer(LayerWeights& L, F& f) {
+    visit_hc(L.attn_hc, f);
+    visit_hc(L.mlp_hc, f);
+    GdnWeights& g = L.gdn;
+    visit_dense(g.qkv, f);
+    visit_dense(g.z, f);
+    f(g.b);
+    f(g.a);
+    f(g.conv);
+    f(g.a_log);
+    f(g.dt_bias);
+    f(g.norm);
+    visit_dense(g.out, f);
+    AttnWeights& a = L.attn;
+    visit_dense(a.q, f);
+    visit_dense(a.k, f);
+    visit_dense(a.v, f);
+    visit_dense(a.o, f);
+    f(a.q_norm);
+    f(a.k_norm);
+    visit_dense(a.idx_qk, f);
+    f(a.idx_q_norm);
+    f(a.idx_k_norm);
+    MoeWeights& m = L.moe;
+    f(m.router);
+    visit_experts(m.experts, f);
+    visit_dense(m.sh_gate, f);
+    visit_dense(m.sh_up, f);
+    visit_dense(m.sh_down, f);
+    f(m.sh_gate_scalar);
+}
+template <class F> void visit_weights(Qwen4Weights& w, F& f) {
+    f(w.embed);
+    f(w.lm_head);
+    visit_hc(w.mixer, f);
+    for (LayerWeights& L : w.layers) visit_layer(L, f);
+    PleWeights& p = w.ple;  // p.table is an UNWIRED host pointer, not a wired view
+    f(p.key);
+    f(p.value);
+    f(p.norm_key);
+    f(p.norm_query);
+    f(p.norm_conv);
+    f(p.conv);
+    MtpWeights& t = w.mtp;
+    visit_dense(t.fc_embedding, f);
+    visit_dense(t.fc_hidden, f);
+    f(t.pre_fc_norm_embedding);
+    f(t.pre_fc_norm_hidden);
+    visit_hc(t.mixer, f);
+    visit_layer(t.layer, f);
+}
+
+// Device address range [lo, lo + len) of one allocation.
+struct DevRange {
+    uint64_t lo  = 0;
+    uint64_t len = 0;
+    bool overlaps(const BufferView& v) const noexcept {
+        return v.valid() && len > 0 && v.dev_addr < lo + len && lo < v.dev_addr + v.size;
+    }
+};
+
+// Copies every byte range of the wired slab that `w` still references (the replicated tensors aliased by the TP
+// slicers) into ONE owned device buffer and rebinds those views to it. Overlapping / touching references are merged so
+// views that share bytes (NVFP4 data + aux bindings, tied tensors) keep their relative layout; each merged run starts
+// at a 256 B-aligned slab offset and lands at a 256 B-aligned pool offset, so every address keeps its alignment mod 256.
+// Enqueued on `s` (the caller synchronises before freeing the slab).
+Status relocate_out_of_slab(Qwen4Weights& w, CudaDevice& dev, CudaStream& s, const BufferView& slab,
+                            std::vector<CudaBuffer>* owned, uint64_t* out_bytes) {
+    constexpr uint64_t kAlign = 256;
+    const DevRange     sr{slab.dev_addr, slab.size};
+    struct Run {
+        uint64_t start = 0, end = 0, pool_off = 0;  // slab-relative [start, end)
+    };
+    std::vector<Run> runs;
+    Status           err = Status::Ok();
+    auto collect = [&](BufferView& v) {
+        if (!err.ok() || !sr.overlaps(v)) return;
+        if (v.dev_addr < sr.lo || v.size > sr.len - (v.dev_addr - sr.lo)) {
+            err = werr("TP relocate: a weight view straddles the wired slab boundary");
+            return;
+        }
+        const uint64_t rel = v.dev_addr - sr.lo;
+        runs.push_back({rel - (rel % kAlign), rel + v.size, 0});
+    };
+    visit_weights(w, collect);
+    if (!err.ok()) return err;
+    *out_bytes = 0;
+    if (runs.empty()) return Status::Ok();
+
+    std::sort(runs.begin(), runs.end(), [](const Run& a, const Run& b) { return a.start < b.start; });
+    std::vector<Run> merged;
+    for (const Run& r : runs) {
+        if (!merged.empty() && r.start <= merged.back().end) {
+            merged.back().end = std::max(merged.back().end, r.end);
+        } else {
+            merged.push_back(r);
+        }
+    }
+    uint64_t total = 0;
+    for (Run& r : merged) {
+        r.pool_off = align_up(total, kAlign);
+        total      = r.pool_off + (r.end - r.start);
+    }
+    total = align_up(total, kAlign);
+    CudaBuffer pool;
+    QW4W_TRY(dev.alloc_device(total, kPage, &pool));
+    for (const Run& r : merged) {
+        QW4W_TRY(s.copy_d2d_async(pool.view(r.pool_off, r.end - r.start), slab.slice(r.start, r.end - r.start),
+                                  r.end - r.start));
+    }
+    auto rebind = [&](BufferView& v) {
+        if (!sr.overlaps(v)) return;
+        const uint64_t rel = v.dev_addr - sr.lo;
+        // Last merged run whose start <= rel (it contains [rel, rel + size) by construction).
+        auto it = std::upper_bound(merged.begin(), merged.end(), rel,
+                                   [](uint64_t x, const Run& r) { return x < r.start; });
+        if (it == merged.begin()) {
+            err = werr("TP relocate: internal error (view outside every merged run)");
+            return;
+        }
+        --it;
+        if (rel + v.size > it->end) {
+            err = werr("TP relocate: internal error (view crosses a merged run)");
+            return;
+        }
+        v = pool.view(it->pool_off + (rel - it->start), v.size);
+    };
+    visit_weights(w, rebind);
+    if (!err.ok()) return err;
+    *out_bytes = total;
+    owned->push_back(std::move(pool));
+    return Status::Ok();
+}
+
+// Fail-closed audit: number of views of `w` that still overlap `r`.
+uint32_t count_views_in(Qwen4Weights& w, const DevRange& r) {
+    uint32_t n = 0;
+    auto f = [&](BufferView& v) {
+        if (r.overlaps(v)) ++n;
+    };
+    visit_weights(w, f);
+    return n;
+}
 
 } // namespace
 
@@ -117,6 +295,8 @@ Status ple_gather_rows_cpu(const PleWeights& p, const int32_t* ids, uint32_t row
 struct Qwen4Weights::Impl {
     std::unique_ptr<BundleMmap> bundle;
     std::vector<CudaBuffer>     restacked;   // per-layer expert buffers that could not alias the slab
+    std::vector<CudaBuffer>     tp_owned;    // TP > 1: per-rank shards + owned copies of the replicated tensors
+    Qwen4TpLayout               tp_layout;   // TP geometry of this rank (trivial for tp_size == 1)
     CudaBuffer                  dense_fp8_cache_buf;
     uint64_t                    dense_fp8_cache_bytes = 0;
     std::vector<std::pair<uintptr_t, uint64_t>> tracked; // [lo, len) ranges (host + device) of engine buffers
@@ -421,6 +601,70 @@ struct Qwen4Weights::Impl {
         QW4W_TRY(stream->copy_d2h_async(dst, v, bytes));
         return stream->synchronize();
     }
+
+    // TP > 1, after every tensor (trunk, PLE, MTP) is resolved against the full slab and the restack copies completed:
+    // slice this rank's shards, evict every still-referenced replicated view into an owned buffer, prove nothing points
+    // into the slab / the full restacked experts any more, then free both so the KV pool sees the per-rank footprint.
+    Status shard_tp(Qwen4Weights& w) {
+        const Qwen4TpLayout& L = tp_layout;
+        if (!bundle->wired_on_device()) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               "qwen4 weights: tensor parallelism requires a device-resident wired slab "
+                               "(wire_weights_on_start; --no-wire is unsupported with --tp 2)");
+        }
+        const BufferView slab = bundle->wired_slice(0, bundle->wired_mapped_bytes());
+        if (!slab.valid()) return werr("TP: wired slab has no device view");
+
+        // Quantisation alignment rules of qwen4_tp.hpp, from the tiers actually loaded (fail before any allocation).
+        TpQuantPlan plan;
+        plan.dense   = has_nvfp4_dense ? QuantKind::NVFP4_G16 : (has_fp8_dense ? QuantKind::FP8_PerRow : QuantKind::None);
+        plan.hc      = w.mixer.down.quant;
+        plan.experts = w.has_nvfp4_experts ? QuantKind::NVFP4_G16 : QuantKind::FP8_Block128;
+        plan.shared  = w.layers.empty() ? QuantKind::None : w.layers[0].moe.sh_gate.quant;
+        plan.mtp_fc  = w.mtp.present ? w.mtp.fc_embedding.quant : QuantKind::None;
+        plan.include_mtp = w.mtp.present;
+        QW4W_TRY(L.validate_quant(plan));
+        const TpWiredEstimate est = L.estimate_wired_bytes(plan);
+        QW4W_TRY(OomGuard::check_budget(est.total_bytes, OomGuard::recommended_os_reserve_bytes(),
+                                        "qwen4 TP per-rank weight shards"));
+
+        // 1. Sharded tensors -> fresh per-rank allocations (replicated views still alias the slab).
+        Qwen4TpWeights tw;
+        QW4W_TRY(tp_shard_weights(L, *device, *stream, w, &tw));
+        w.lm_head = tw.lm_head;  // [vocab_local, D]; `embed` stays the full replicated table
+        w.layers  = std::move(tw.layers);
+        w.mtp     = tw.mtp;
+        uint64_t owned_bytes = tw.storage.bytes;
+        for (CudaBuffer& b : tw.storage.buffers) tp_owned.push_back(std::move(b));
+
+        // 2. Replicated tensors (embed, mixer, HC, norms, router, QSA indexer, PLE, MTP fc / norms) -> owned copies.
+        uint64_t repl_bytes = 0;
+        QW4W_TRY(relocate_out_of_slab(w, *device, *stream, slab, &tp_owned, &repl_bytes));
+        owned_bytes += repl_bytes;
+
+        // 3. Fail closed: no view may still reference the slab or a full-size restacked expert buffer.
+        if (const uint32_t n = count_views_in(w, DevRange{slab.dev_addr, slab.size}); n != 0) {
+            return werr("TP: " + std::to_string(n) + " weight views still reference the wired slab after sharding");
+        }
+        for (const CudaBuffer& b : restacked) {
+            if (const uint32_t n = count_views_in(w, DevRange{b.dev_addr, b.size}); n != 0) {
+                return werr("TP: " + std::to_string(n) + " weight views still reference a full restacked expert buffer");
+            }
+        }
+
+        // 4. Every slice / copy has landed before the sources are freed.
+        QW4W_TRY(stream->synchronize());
+        restacked.clear();
+        bundle->release_wired();
+        for (const CudaBuffer& b : tp_owned) track(b.view());
+        wired_bytes = owned_bytes;  // actual per-rank device bytes (shards + replicated copies)
+        std::fprintf(stderr,
+                     "[qwen4] TP rank %u/%u: %.2f GiB wired weights (%.2f GiB replicated copies), full slab released; "
+                     "lm_head vocab [%u, %u)\n",
+                     L.tp_rank, L.tp_size, double(owned_bytes) / double(1ULL << 30),
+                     double(repl_bytes) / double(1ULL << 30), L.vocab_offset(), L.vocab_offset() + L.vocab_local());
+        return Status::Ok();
+    }
 };
 
 Qwen4Weights::Qwen4Weights() : impl_(std::make_unique<Impl>()) {}
@@ -429,6 +673,7 @@ Qwen4Weights::~Qwen4Weights() = default;
 const void* Qwen4Weights::unwired_base() const noexcept { return impl_->bundle ? bundle_unwired_ptr(*impl_->bundle) : nullptr; }
 uint64_t Qwen4Weights::unwired_bytes() const noexcept { return impl_->bundle ? bundle_unwired_len(*impl_->bundle) : 0; }
 const Hash256& Qwen4Weights::model_fp() const noexcept { return impl_->model_fp; }
+const Qwen4TpLayout& Qwen4Weights::tp_layout() const noexcept { return impl_->tp_layout; }
 
 void Qwen4Weights::track_buffer(const BufferView& buf) { impl_->track(buf); }
 uint64_t Qwen4Weights::dense_fp8_cache_bytes() const noexcept { return impl_->dense_fp8_cache_bytes; }
@@ -583,6 +828,36 @@ Status Qwen4Weights::load(CudaDevice& device, CudaStream& stream, const std::str
     I.device = &device;
     I.stream = &stream;
 
+    // ---- tensor-parallel geometry (validated BEFORE the multi-GiB wired slab is streamed) ------------------------------
+    if (opts.tp_size != 1u && opts.tp_size != 2u) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "qwen4 weights: tp_size must be 1 or 2 (got " + std::to_string(opts.tp_size) + ")");
+    }
+    if (opts.tp_rank >= opts.tp_size) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4 weights: tp_rank " + std::to_string(opts.tp_rank) +
+                                                           " must be < tp_size " + std::to_string(opts.tp_size));
+    }
+    if (opts.tp_size > 1u) {
+        if (!opts.wire_weights_on_start) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               "qwen4 weights: tensor parallelism requires wire_weights_on_start (--no-wire is unsupported "
+                               "with --tp 2)");
+        }
+        QW4W_TRY(Qwen4TpLayout::create(c, opts.tp_size, opts.tp_rank, &I.tp_layout));
+    } else if (!Qwen4TpLayout::create(c, 1u, 0u, &I.tp_layout).ok()) {
+        // tp_size == 1 never fails on TP geometry (zero behaviour change): fall back to the trivial whole-vocab layout.
+        I.tp_layout             = Qwen4TpLayout{};
+        I.tp_layout.hidden      = c.hidden;
+        I.tp_layout.vocab       = c.vocab;
+        I.tp_layout.num_layers  = c.num_layers;
+        I.tp_layout.vocab_split = c.vocab;
+        I.tp_layout.vocab_rows  = TpRange{0u, c.vocab};
+    }
+    w->tp_size      = I.tp_layout.tp_size;
+    w->tp_rank      = I.tp_layout.tp_rank;
+    w->vocab_offset = I.tp_layout.vocab_offset();
+    w->vocab_local  = I.tp_layout.vocab_local();
+
     BundleLoadOptions bo{};
     bo.verify_xxh64_checksums = opts.verify_checksums;
     bo.require_nonzero_blake3 = false;
@@ -688,6 +963,8 @@ Status Qwen4Weights::load(CudaDevice& device, CudaStream& stream, const std::str
     }
 
     QW4W_TRY(stream.synchronize()); // restack copies complete before any kernel reads the stacks
+    // TP = 2: slice / copy out of the full slab, then free it (and the full restacks) before the KV pool is sized.
+    if (I.tp_layout.tp_size > 1u) QW4W_TRY(I.shard_tp(*w));
     for (const CudaBuffer& b : I.restacked) I.track(b.view());
     *out = std::move(w);
     return Status::Ok();

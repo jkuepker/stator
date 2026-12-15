@@ -110,6 +110,14 @@ public:
     BufferView wired_slice(uint64_t rel_offset, uint64_t byte_len) const noexcept;
     BufferView unwired_slice(uint64_t rel_offset, uint64_t byte_len) const noexcept;
 
+    // Frees the WIRED slab (device allocation, host block or mmap) once a consumer has copied everything it still
+    // needs out of it (e.g. per-rank TP shards). Every wired TensorEntry keeps its descriptor but its data / aux views
+    // are reset to empty, so find_tensor never hands out a dangling view; wired_mapped_bytes() becomes 0 and
+    // wired_slice() returns empty views. The UNWIRED slab (and every unwired TensorEntry) is untouched. Idempotent.
+    // The caller must ensure no in-flight GPU work still reads the slab (synchronise first).
+    void release_wired() noexcept;
+    bool wired_released() const noexcept { return wired_released_; }
+
 private:
     BundleMmap() = default;
 
@@ -129,6 +137,7 @@ private:
     };
 
     void       release() noexcept;
+    static void free_slab(Slab* s) noexcept;
     BufferView slice(const Slab& slab, bool unwired, uint64_t rel_offset, uint64_t byte_len) const noexcept;
 
     StatorHeader             header_ = {};
@@ -137,6 +146,7 @@ private:
     Slab                     wired_;
     Slab                     unwired_;
     CudaBuffer               wired_dev_;  // backing allocation when wired_.mode == DeviceBuffer
+    bool                     wired_released_ = false;  // release_wired() ran (wired views are empty)
     std::vector<TensorEntry> tensors_;
     std::unordered_map<std::string, size_t, NameHash, std::equal_to<>> index_;
 };

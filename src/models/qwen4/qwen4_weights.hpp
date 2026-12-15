@@ -34,6 +34,10 @@ class BundleMmap; // src/format/bundle_mmap.hpp
 
 namespace stator::qwen4 {
 
+// qwen4_tp.hpp includes this header (it slices DenseWeight / ExpertStack / ...), so the TP layout is only
+// forward-declared here and lives in Qwen4Weights::Impl (see Qwen4Weights::tp_layout()).
+struct Qwen4TpLayout;
+
 // Dense projection `[N, K]`: BF16 (`quant == None`), FP8_PerRow (`w` U8 E4M3 + F32 `row_scale[N]`) or NVFP4_G16 (`w` packed
 // E2M1 U8 `[N, K / 2]`, `s_block` E4M3 `[N, K / 16]`, `s_tensor` F32 `[1]`). CAUTION: the implicit `BufferView` conversion
 // yields the raw payload `w`; only BF16 weights may be handed to BF16 kernels through it.
@@ -143,6 +147,11 @@ struct WeightLoadOptions {
     bool prefault_unwired      = false;
     bool verify_checksums      = false;
     bool load_mtp              = false; // resolve + restack `mtp.*` (only when cfg.mtp_usable())
+    // Tensor parallelism (qwen4_tp.hpp sharding contract). tp_size == 1: unchanged single-GPU load. tp_size == 2: every
+    // sharded tensor is sliced to this rank, every replicated tensor still referenced is copied into an owned device
+    // buffer, and the full wired slab is freed before returning (requires wire_weights_on_start).
+    uint32_t tp_size = 1;
+    uint32_t tp_rank = 0;
 };
 
 class Qwen4Weights final {
@@ -167,6 +176,16 @@ public:
     bool                      has_nvfp4_experts = false;
     bool                      has_fp8_dense     = false;
     bool                      has_nvfp4_dense   = false; // any dense / shared-expert / MTP-fc projection is NVFP4_G16
+
+    // Tensor parallelism. `embed` is ALWAYS the full [V, D] table (token lookups); `lm_head` holds this rank's vocab rows
+    // [vocab_offset, vocab_offset + vocab_local) (tp_size == 1: [0, V)). Layer / MTP projections carry the per-rank
+    // n_rows / k_cols of qwen4_tp.hpp; the norms, router, hyper-connections, QSA indexer and PLE weights are replicated.
+    uint32_t tp_size      = 1;
+    uint32_t tp_rank      = 0;
+    uint32_t vocab_offset = 0;
+    uint32_t vocab_local  = 0;
+    // Validated per-rank slice geometry (include qwen4_tp.hpp for the definition). tp_size == 1: the trivial layout.
+    const Qwen4TpLayout& tp_layout() const noexcept;
 
     // Register an engine-created buffer for the residency audit (host / device range overlap check vs the PLE slab).
     void track_buffer(const BufferView& buf);

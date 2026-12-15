@@ -36,6 +36,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 // The CMake tree defines no STATOR_HAS_CUDA: detect the CUDA runtime / cuBLASLt headers (present on the include
@@ -271,7 +272,46 @@ void print_usage() {
         << "  --kv-dtype bf16|q8|wht_q8|wht_q4  --spec off|suffix|dspark|cascade|mtp  --spec-k <n>\n"
         << "  --prefill-chunk <n> --busy-chunk <n> --max-model-len <n> --max-num-seqs <n> --kv-budget-gb <f>\n"
         << "  --no-wire --prefault-unwired --no-graphs --no-macro-fused --strict-rows-exact --no-prefix-cache\n"
+        << "Tensor parallel: --tp <1|2> --tp-rank <0|1> --tp-master <host[:port]|[v6]:port> --tp-port <port>\n"
+        << "  --tp-hcas <csv> --tp-loopback   (rank 0 runs the benchmark; rank > 0 follows headless until rank 0 stops)\n"
         << "  (--mode <name> is accepted instead of the positional subcommand)\n";
+}
+
+// Strict TCP port: 1..65535, decimal digits only.
+uint16_t parse_port_or_throw(const std::string& s, const char* flag) {
+    if (s.empty() || s.size() > 5 || s.find_first_not_of("0123456789") != std::string::npos) {
+        throw std::invalid_argument(std::string("Invalid ") + flag + " (must be 1..65535): " + s);
+    }
+    const unsigned long v = std::stoul(s);
+    if (v == 0 || v > 65535) throw std::invalid_argument(std::string("Invalid ") + flag + " (must be 1..65535): " + s);
+    return static_cast<uint16_t>(v);
+}
+
+// `host`, `host:port`, `[v6]` or `[v6]:port` (a bare IPv6 address with several ':' is taken as a host only).
+void split_host_port_or_throw(const std::string& v, std::string* host, uint16_t* port, bool* has_port) {
+    const std::invalid_argument bad("Invalid --tp-master (expected host[:port]): " + v);
+    *has_port = false;
+    std::string h = v, p;
+    if (!v.empty() && v.front() == '[') {
+        const size_t close = v.find(']');
+        if (close == std::string::npos) throw bad;
+        h = v.substr(1, close - 1);
+        const std::string rest = v.substr(close + 1);
+        if (!rest.empty()) {
+            if (rest.front() != ':' || rest.size() == 1) throw bad;
+            p = rest.substr(1);
+        }
+    } else if (const size_t c = v.find(':'); c != std::string::npos && v.find(':', c + 1) == std::string::npos) {
+        h = v.substr(0, c);
+        p = v.substr(c + 1);
+        if (p.empty()) throw bad;
+    }
+    if (h.empty()) throw bad;
+    if (!p.empty()) {
+        *port     = parse_port_or_throw(p, "--tp-master port");
+        *has_port = true;
+    }
+    *host = h;
 }
 
 BenchCli parse_cli(int argc, char** argv) {
@@ -280,7 +320,8 @@ BenchCli parse_cli(int argc, char** argv) {
         if (i + 1 >= argc) throw std::invalid_argument(std::string("Missing value for ") + flag);
         return argv[++i];
     };
-    int i = 1;
+    bool tp_port_set = false;  // a rendezvous port came from --tp-port or --tp-master host:port
+    int  i           = 1;
     if (i < argc && argv[i][0] != '-') c.mode = argv[i++];  // positional subcommand
     for (; i < argc; ++i) {
         const std::string a = argv[i];
@@ -331,6 +372,42 @@ BenchCli parse_cli(int argc, char** argv) {
             c.engine_cfg.strict_rows_exact = true;
         } else if (a == "--no-prefix-cache") {
             c.engine_cfg.enable_prefix_cache = false;
+        } else if (a == "--tp") {
+            const std::string v = need(i, "--tp");
+            if (v != "1" && v != "2") throw std::invalid_argument("Invalid --tp (must be 1 or 2): " + v);
+            c.engine_cfg.tp_size = v == "2" ? 2u : 1u;
+        } else if (a == "--tp-rank") {
+            const std::string v = need(i, "--tp-rank");
+            if (v != "0" && v != "1") throw std::invalid_argument("Invalid --tp-rank (must be 0 or 1): " + v);
+            c.engine_cfg.tp_rank = v == "1" ? 1u : 0u;
+        } else if (a == "--tp-master") {
+            uint16_t p     = 0;
+            bool     has_p = false;
+            split_host_port_or_throw(need(i, "--tp-master"), &c.engine_cfg.tp_master_addr, &p, &has_p);
+            if (has_p) {
+                if (tp_port_set && p != c.engine_cfg.tp_master_port) {
+                    throw std::invalid_argument("--tp-master port " + std::to_string(p) + " conflicts with --tp-port " +
+                                                std::to_string(c.engine_cfg.tp_master_port));
+                }
+                c.engine_cfg.tp_master_port = p;
+                tp_port_set                 = true;
+            }
+        } else if (a == "--tp-port") {
+            const uint16_t p = parse_port_or_throw(need(i, "--tp-port"), "--tp-port");
+            if (tp_port_set && p != c.engine_cfg.tp_master_port) {
+                throw std::invalid_argument("--tp-port " + std::to_string(p) + " conflicts with the --tp-master port " +
+                                            std::to_string(c.engine_cfg.tp_master_port));
+            }
+            c.engine_cfg.tp_master_port = p;
+            tp_port_set                 = true;
+        } else if (a == "--tp-hcas") {
+            const std::string v = need(i, "--tp-hcas");
+            if (v.empty() || v.front() == ',' || v.back() == ',' || v.find(",,") != std::string::npos) {
+                throw std::invalid_argument("Invalid --tp-hcas (expected a non-empty comma-separated HCA list): " + v);
+            }
+            c.engine_cfg.tp_hca_list = v;
+        } else if (a == "--tp-loopback") {
+            c.engine_cfg.tp_loopback = true;
         } else if (a == "--sizes") {
             c.sizes = parse_u32_list(need(i, "--sizes"));
         } else if (a == "--concurrency") {
@@ -359,6 +436,18 @@ BenchCli parse_cli(int argc, char** argv) {
         } else {
             throw std::invalid_argument("Unknown flag: " + a);
         }
+    }
+    const EngineConfig& e = c.engine_cfg;
+    if (e.tp_rank >= e.tp_size) {
+        throw std::invalid_argument("--tp-rank " + std::to_string(e.tp_rank) + " must be < --tp " +
+                                    std::to_string(e.tp_size));
+    }
+    if (e.tp_size > 1u && !e.tp_loopback && e.tp_master_addr.empty()) {
+        throw std::invalid_argument("--tp " + std::to_string(e.tp_size) +
+                                    " requires --tp-master <host[:port]> (or --tp-loopback)");
+    }
+    if (e.tp_size > 1u && !e.wire_weights_on_start) {
+        throw std::invalid_argument("--no-wire is not supported with --tp " + std::to_string(e.tp_size));
     }
     return c;
 }
@@ -1058,6 +1147,15 @@ int main(int argc, char** argv) {
         if (!s_st.ok()) {
             std::cerr << "Engine::start failed: " << s_st.message << "\n";
             return 4;
+        }
+
+        if (cli.engine_cfg.tp_size > 1u && cli.engine_cfg.tp_rank > 0u) {
+            // TP rank > 0 issues no requests: it follows rank 0's lockstep step commands until rank 0 stops the group.
+            std::cerr << "stator-bench: TP rank " << cli.engine_cfg.tp_rank << "/" << cli.engine_cfg.tp_size
+                      << " following rank 0 (headless)\n";
+            while (engine->is_ready()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            engine->stop();
+            return 0;
         }
 
         int rc = 0;

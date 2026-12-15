@@ -97,6 +97,16 @@ void print_usage(const char* argv0) {
         "  --no-cuda-graphs            Disable CUDA Graph capture/replay\n"
         "  --no-macro-fused            Use modular visit/layer path\n"
         "  --strict-rows-exact         Enforce bitwise 1-row==R-row attention & GEMV\n"
+        "\n"
+        "Tensor Parallel (2x DGX Spark over ConnectX-7 RoCE):\n"
+        "  --tp <1|2>                  Tensor-parallel degree (default: 1)\n"
+        "  --tp-rank <0|1>             This process's rank, < --tp (default: 0). Rank 0 serves HTTP; rank > 0 runs\n"
+        "                              headless and follows rank 0's lockstep step commands\n"
+        "  --tp-master <host[:port]>   Rank 0 rendezvous address (required for --tp 2 unless --tp-loopback);\n"
+        "                              use [v6addr]:port for IPv6\n"
+        "  --tp-port <port>            Rendezvous TCP port (default: 29500; must match a port given in --tp-master)\n"
+        "  --tp-hcas <csv>             RoCE HCA list (default: rocep1s0f0,roceP2p1s0f0)\n"
+        "  --tp-loopback               In-process loopback transport (single-box testing)\n"
         "  -h, --help                  Show this help message\n",
         argv0);
 }
@@ -119,6 +129,48 @@ bool parse_u64(std::string_view sv, uint64_t* out) {
     } catch (...) {
         return false;
     }
+}
+
+// Strict TCP port: 1..65535, decimal digits only.
+bool parse_port(std::string_view sv, uint16_t* out) {
+    if (sv.empty() || sv.size() > 5) return false;
+    uint32_t v = 0;
+    for (const char ch : sv) {
+        if (ch < '0' || ch > '9') return false;
+        v = v * 10u + static_cast<uint32_t>(ch - '0');
+    }
+    if (v == 0u || v > 65535u) return false;
+    *out = static_cast<uint16_t>(v);
+    return true;
+}
+
+// `host`, `host:port`, `[v6]` or `[v6]:port` (a bare IPv6 address with several ':' is taken as a host only).
+bool split_host_port(std::string_view v, std::string* host, uint16_t* port, bool* has_port) {
+    *has_port = false;
+    std::string_view h = v;
+    std::string_view p;
+    if (!v.empty() && v.front() == '[') {
+        const size_t close = v.find(']');
+        if (close == std::string_view::npos) return false;
+        h = v.substr(1, close - 1);
+        const std::string_view rest = v.substr(close + 1);
+        if (!rest.empty()) {
+            if (rest.front() != ':') return false;
+            p = rest.substr(1);
+            if (p.empty()) return false;
+        }
+    } else if (const size_t c = v.find(':'); c != std::string_view::npos && v.find(':', c + 1) == std::string_view::npos) {
+        h = v.substr(0, c);
+        p = v.substr(c + 1);
+        if (p.empty()) return false;
+    }
+    if (h.empty()) return false;
+    if (!p.empty()) {
+        if (!parse_port(p, port)) return false;
+        *has_port = true;
+    }
+    *host = std::string(h);
+    return true;
 }
 
 bool parse_f32(std::string_view sv, float* out) {
@@ -245,6 +297,7 @@ int main(int argc, char** argv) {
     bool dflash_requested = false;
     uint32_t pending_spec_k = 0;
     bool has_pending_spec_k = false;
+    bool tp_port_set = false;  // a rendezvous port came from --tp-port or --tp-master host:port
     // Max drafts per verify step for row-capped spec modes (1 + k <= kMaxTokensPerStep).
     constexpr uint32_t kMaxDraftK = stator::kMaxTokensPerStep - 1u;
 
@@ -513,6 +566,56 @@ int main(int argc, char** argv) {
             engine_cfg.enable_macro_fused = false;
         } else if (flag == "--strict-rows-exact") {
             engine_cfg.strict_rows_exact = true;
+        } else if (flag == "--tp") {
+            if (!next_val(i, flag, eq_val, &val) || (val != "1" && val != "2")) {
+                fmt::print(stderr, "Error: invalid --tp (must be 1 or 2): {}\n", val);
+                return 2;
+            }
+            engine_cfg.tp_size = val == "2" ? 2u : 1u;
+        } else if (flag == "--tp-rank") {
+            if (!next_val(i, flag, eq_val, &val) || (val != "0" && val != "1")) {
+                fmt::print(stderr, "Error: invalid --tp-rank (must be 0 or 1): {}\n", val);
+                return 2;
+            }
+            engine_cfg.tp_rank = val == "1" ? 1u : 0u;
+        } else if (flag == "--tp-master") {
+            uint16_t p = 0;
+            bool has_p = false;
+            if (!next_val(i, flag, eq_val, &val) || !split_host_port(val, &engine_cfg.tp_master_addr, &p, &has_p)) {
+                fmt::print(stderr, "Error: invalid --tp-master (expected host[:port], port 1..65535): {}\n", val);
+                return 2;
+            }
+            if (has_p) {
+                if (tp_port_set && p != engine_cfg.tp_master_port) {
+                    fmt::print(stderr, "Error: --tp-master port {} conflicts with --tp-port {}\n", p,
+                               engine_cfg.tp_master_port);
+                    return 2;
+                }
+                engine_cfg.tp_master_port = p;
+                tp_port_set = true;
+            }
+        } else if (flag == "--tp-port") {
+            uint16_t p = 0;
+            if (!next_val(i, flag, eq_val, &val) || !parse_port(val, &p)) {
+                fmt::print(stderr, "Error: invalid --tp-port (must be 1..65535): {}\n", val);
+                return 2;
+            }
+            if (tp_port_set && p != engine_cfg.tp_master_port) {
+                fmt::print(stderr, "Error: --tp-port {} conflicts with the --tp-master port {}\n", p,
+                           engine_cfg.tp_master_port);
+                return 2;
+            }
+            engine_cfg.tp_master_port = p;
+            tp_port_set = true;
+        } else if (flag == "--tp-hcas") {
+            if (!next_val(i, flag, eq_val, &val) || val.empty() || val.front() == ',' || val.back() == ',' ||
+                val.find(",,") != std::string::npos) {
+                fmt::print(stderr, "Error: invalid --tp-hcas (expected a non-empty comma-separated HCA list): {}\n", val);
+                return 2;
+            }
+            engine_cfg.tp_hca_list = val;
+        } else if (flag == "--tp-loopback") {
+            engine_cfg.tp_loopback = true;
         } else {
             fmt::print(stderr, "Error: unknown argument: {}\n", arg);
             print_usage(argv[0]);
@@ -525,6 +628,19 @@ int main(int argc, char** argv) {
         print_usage(argv[0]);
         return 2;
     }
+    if (engine_cfg.tp_rank >= engine_cfg.tp_size) {
+        fmt::print(stderr, "Error: --tp-rank {} must be < --tp {}\n", engine_cfg.tp_rank, engine_cfg.tp_size);
+        return 2;
+    }
+    if (engine_cfg.tp_size > 1u && !engine_cfg.tp_loopback && engine_cfg.tp_master_addr.empty()) {
+        fmt::print(stderr, "Error: --tp {} requires --tp-master <host[:port]> (or --tp-loopback)\n", engine_cfg.tp_size);
+        return 2;
+    }
+    if (engine_cfg.tp_size > 1u && !engine_cfg.wire_weights_on_start) {
+        fmt::print(stderr, "Error: --no-wire is not supported with --tp {}\n", engine_cfg.tp_size);
+        return 2;
+    }
+    const bool tp_headless = engine_cfg.tp_size > 1u && engine_cfg.tp_rank > 0u;  // rank > 0: no HTTP server
 
     // ------------------------------------------------------------------------------------------------
     // 2. Resolve the bundle (pread of the 4096 B header; no mmap, no CUDA init yet)
@@ -681,8 +797,13 @@ int main(int argc, char** argv) {
             const auto& caps = probe_dev->caps();
             gpu_desc = fmt::format("{} (sm_{}{})", caps.name, caps.sm_major, caps.sm_minor);
             launch_meta.cuda_toolchain = fmt::format("cuda/sm_{}{}", caps.sm_major, caps.sm_minor);
-            const uint64_t wired_weights = engine_cfg.wire_weights_on_start ? info.wired_data_bytes : 0ULL;
-            const uint64_t per_slot_wired = defaults.per_slot_wired_state_bytes;
+            // TP: each rank keeps ~1 / tp_size of the wired weights and of the per-slot (head-sharded) recurrent / KV
+            // state once its shards are cut. ModelDefaults::per_slot_wired_state_bytes is the full-model figure and
+            // kv_geometry_spec does not touch it, so it is divided exactly once, here. The transient load peak (full
+            // slab + this rank's shards) is guarded separately by the family loader before it allocates the shards.
+            const uint64_t tp = std::max<uint64_t>(1ULL, engine_cfg.tp_size);
+            const uint64_t wired_weights = engine_cfg.wire_weights_on_start ? info.wired_data_bytes / tp : 0ULL;
+            const uint64_t per_slot_wired = defaults.per_slot_wired_state_bytes / tp;
             const uint64_t seqs = static_cast<uint64_t>(engine_cfg.max_num_seqs);
             const bool slot_mul_overflow = (per_slot_wired > 0 && seqs > UINT64_MAX / per_slot_wired);
             const uint64_t slot_state_bytes = slot_mul_overflow ? UINT64_MAX : (seqs * per_slot_wired);
@@ -699,31 +820,59 @@ int main(int argc, char** argv) {
     }
 
     // ------------------------------------------------------------------------------------------------
-    // 6. Build tokenizer, chat template and engine through the backend
+    // 6. Build tokenizer, chat template and engine through the backend (TP rank > 0: engine only)
     // ------------------------------------------------------------------------------------------------
-    fmt::print(stderr, "[stator-serve] Loading {} tokenizer from {}\n", family_name, engine_cfg.tokenizer_dir);
     std::unique_ptr<stator::Tokenizer> tokenizer;
-    st = backend->create_tokenizer(engine_cfg.tokenizer_dir, info, &tokenizer);
-    if (!st.ok() || !tokenizer) {
-        fmt::print(stderr, "[stator-serve] Tokenizer load failed: {}\n", st.message);
-        return 1;
-    }
-    fmt::print(stderr, "[stator-serve] Tokenizer ready (vocab_real={}, eos={}, pad={})\n",
-               tokenizer->vocab_size_real(), tokenizer->eos_token_id(), tokenizer->pad_token_id());
-
     std::unique_ptr<stator::ChatTemplateRenderer> chat_template;
-    st = backend->create_chat_template(*tokenizer, info, &chat_template);
-    if (!st.ok() || !chat_template) {
-        fmt::print(stderr, "[stator-serve] Chat template creation failed: {}\n", st.message);
-        return 1;
+    if (!tp_headless) {
+        fmt::print(stderr, "[stator-serve] Loading {} tokenizer from {}\n", family_name, engine_cfg.tokenizer_dir);
+        st = backend->create_tokenizer(engine_cfg.tokenizer_dir, info, &tokenizer);
+        if (!st.ok() || !tokenizer) {
+            fmt::print(stderr, "[stator-serve] Tokenizer load failed: {}\n", st.message);
+            return 1;
+        }
+        fmt::print(stderr, "[stator-serve] Tokenizer ready (vocab_real={}, eos={}, pad={})\n",
+                   tokenizer->vocab_size_real(), tokenizer->eos_token_id(), tokenizer->pad_token_id());
+
+        st = backend->create_chat_template(*tokenizer, info, &chat_template);
+        if (!st.ok() || !chat_template) {
+            fmt::print(stderr, "[stator-serve] Chat template creation failed: {}\n", st.message);
+            return 1;
+        }
     }
 
-    fmt::print(stderr, "[stator-serve] Initializing {} engine from {}\n", family_name, engine_cfg.model_path);
+    fmt::print(stderr, "[stator-serve] Initializing {} engine from {} (tp={} rank={})\n", family_name,
+               engine_cfg.model_path, engine_cfg.tp_size, engine_cfg.tp_rank);
     std::unique_ptr<stator::Engine> engine;
     st = backend->create_engine(engine_cfg, info, &engine);
     if (!st.ok() || !engine) {
         fmt::print(stderr, "[stator-serve] Engine creation failed: {}\n", st.message);
         return 1;
+    }
+
+    if (tp_headless) {
+        // TP rank > 0: no HTTP server, no tokenizer. The engine follows rank 0's lockstep step commands until rank 0
+        // shuts the group down (the engine stops being ready) or this process receives SIGINT / SIGTERM.
+        std::signal(SIGINT, handle_signal);
+        std::signal(SIGTERM, handle_signal);
+        st = engine->start();
+        if (!st.ok()) {
+            fmt::print(stderr, "[stator-serve] TP rank {} engine start failed: {}\n", engine_cfg.tp_rank, st.message);
+            return 1;
+        }
+        fmt::print(stderr,
+                   "[stator-serve] TP worker rank {}/{} running headless (family={} master={}:{} hcas={} "
+                   "loopback={} kv={} x {}h x {}d device={})\n",
+                   engine_cfg.tp_rank, engine_cfg.tp_size, family_name,
+                   engine_cfg.tp_master_addr.empty() ? std::string("-") : engine_cfg.tp_master_addr,
+                   engine_cfg.tp_master_port, engine_cfg.tp_hca_list, engine_cfg.tp_loopback ? "on" : "off",
+                   kv_spec.num_full_layers, kv_spec.num_kv_heads, kv_spec.head_dim, gpu_desc);
+        while (!g_shutdown_requested.load(std::memory_order_acquire) && engine->is_ready()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        fmt::print(stderr, "[stator-serve] TP rank {} shutting down...\n", engine_cfg.tp_rank);
+        engine->stop();
+        return 0;
     }
 
     st = engine->start();
@@ -770,7 +919,7 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------------------------------
     fmt::print(stderr,
                "[stator-serve] family={} bundle=v{} wired={:.3f} GiB unwired={:.3f} GiB "
-               "kv={} x {}h x {}d ({}; {} B/token, {} tok/page) spec={} cuda_graphs={} device={}\n",
+               "kv={} x {}h x {}d ({}; {} B/token, {} tok/page) spec={} cuda_graphs={} tp={}/{} device={}\n",
                family_name, info.format_version,
                static_cast<double>(info.wired_data_bytes) / kGiB,
                static_cast<double>(info.unwired_data_bytes) / kGiB,
@@ -778,6 +927,7 @@ int main(int argc, char** argv) {
                kv_dtype_name(engine_cfg.kv_dtype), geom.token_bytes, geom.page_tokens,
                dflash_requested ? "dflash" : spec_mode_name(engine_cfg.spec.mode),
                engine_cfg.enable_cuda_graphs ? "on" : "off",
+               engine_cfg.tp_rank, engine_cfg.tp_size,
                gpu_desc);
     fmt::print(stderr, "[stator-serve] Listening on http://{}:{} (model={}, max_model_len={})\n",
                http_cfg.host, server.bound_port(), engine_cfg.served_model_name,

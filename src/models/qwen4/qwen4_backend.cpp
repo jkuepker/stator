@@ -44,6 +44,24 @@ Status check_family(const BundleInfo& info, const char* what) {
         if (!_fs.ok()) return _fs;                               \
     } while (0)
 
+// Supported tensor parallelism: TP = 1, or TP = 2 with rank 0 | 1 and whole KV heads per rank (qwen4_tp.hpp).
+Status check_tp(const EngineConfig& cfg, uint32_t num_kv_heads) {
+    if (cfg.tp_size != 1u && cfg.tp_size != 2u) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "qwen4: tp_size must be 1 or 2 (got " + std::to_string(cfg.tp_size) + ")");
+    }
+    if (cfg.tp_rank >= cfg.tp_size) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4: tp_rank " + std::to_string(cfg.tp_rank) +
+                                                           " must be < tp_size " + std::to_string(cfg.tp_size));
+    }
+    if (num_kv_heads == 0u || (num_kv_heads % cfg.tp_size) != 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4: num_kv_heads " + std::to_string(num_kv_heads) +
+                                                           " is not divisible by tp_size " +
+                                                           std::to_string(cfg.tp_size) + " (KV heads cannot be split)");
+    }
+    return Status::Ok();
+}
+
 // Bundle directory (the bundle may be a file or a directory).
 std::filesystem::path bundle_dir(const BundleInfo& info) {
     namespace fs = std::filesystem;
@@ -108,6 +126,12 @@ public:
         s.index_key_dim = kQsaDim;
         s.index_compress_ratio = kQsaRatio;
         if (cfg.spec.mode == SpecMode::Mtp) s.num_full_layers += 1; // mtp.layers.0 owns one extra KV plane (plane index num_full())
+        // Tensor parallelism (qwen4_tp.hpp): each rank keeps Hkv / tp_size whole KV heads (35B, TP = 2: one per rank).
+        if (cfg.tp_size > 1u) {
+            const Status ts = check_tp(cfg, s.num_kv_heads);
+            if (!ts.ok()) return ts;
+            s.num_kv_heads /= cfg.tp_size;
+        }
         *out = s;
         return Status::Ok();
     }
@@ -119,6 +143,13 @@ public:
         if (info.family != ModelFamily::Qwen4 || info.format_version != kFormatVersionV2) {
             return Status::Err(ErrorCode::Unsupported,
                                "qwen4::create_engine: requires a Qwen4 v2 bundle (STATOR01 / DYNAMO01 format_version 2)");
+        }
+        // Fail fast on an invalid TP request BEFORE touching CUDA / streaming the wired slab.
+        if (cfg.tp_size != 1u) {
+            Qwen4Config mc;
+            const bool parsed = !info.json_meta.empty() && parse_qwen4_config(info, &mc).ok();
+            const Status ts = check_tp(cfg, parsed ? mc.num_kv_heads : k35bKvHeads);
+            if (!ts.ok()) return ts;
         }
         std::unique_ptr<Qwen4Engine> e;
         const Status st = Qwen4Engine::create(cfg, info, &e);
