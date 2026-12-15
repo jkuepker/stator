@@ -589,8 +589,10 @@ void test_no_gpu_contract() {
         CHECK(c.all_gather_bf16(fake, fake, 1025, ns).code == ErrorCode::InvalidArgument);
         CHECK(c.all_reduce(fake.slice(2, 1024), fake.slice(2048, 1024), 4, DType::F32, ns).code ==
               ErrorCode::InvalidArgument);  // misaligned send
-        CHECK(c.all_reduce(fake.slice(0, 1024), fake.slice(512, 1024), 128, DType::F32, ns).code ==
-              ErrorCode::InvalidArgument);  // partial overlap
+        CHECK(c.all_reduce(fake.slice(0, 1024), fake.slice(256, 1024), 128, DType::F32, ns).code ==
+              ErrorCode::InvalidArgument);  // partial overlap [0,512) vs [256,768)
+        CHECK(c.all_reduce(fake.slice(0, 1024), fake.slice(512, 1024), 256, DType::F32, ns).code ==
+              ErrorCode::InvalidArgument);  // partial overlap [0,1024) vs [512,1536)
         if (r == 1) {  // in-place gather must sit at recv + rank * count; rank 1's send at recv + 0 overlaps wrongly
             CHECK(c.all_gather_bf16(fake.slice(0, 1024), fake.slice(0, 4096), 512, ns).code ==
                   ErrorCode::InvalidArgument);

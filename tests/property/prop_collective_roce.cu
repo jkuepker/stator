@@ -580,6 +580,75 @@ bool prop_broadcast(Fabric& f, const prop::Config& cfg) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Property 4: partial overlap rejected vs disjoint/adjacent slices accepted (regression for adjacent vs overlap span)
+// ---------------------------------------------------------------------------------------------------------------------
+struct OverlapTrial {
+    uint64_t s_off   = 0;
+    uint64_t d_off   = 0;
+    uint64_t count   = 0;
+    bool     is_f32  = false;
+    bool     overlap = false;
+};
+
+bool prop_slice_overlap(Fabric& f, const prop::Config& cfg) {
+    return prop::check<OverlapTrial>(
+        "partial overlap vs disjoint/adjacent slice detection", cfg,
+        [](prop::Rng& r) {
+            OverlapTrial t;
+            t.is_f32            = r.coin();
+            const uint64_t esz  = t.is_f32 ? 4ULL : 2ULL;
+            t.count             = 4ULL + r.below(250ULL) * 2ULL;  // even >= 4 so span is 4B-aligned & >= 8B
+            const uint64_t span = t.count * esz;
+            t.s_off             = r.below(256ULL) * 4ULL;
+            if (r.coin()) {
+                const uint64_t max_step = std::max<uint64_t>(1ULL, (span - 4ULL) / 4ULL);
+                const uint64_t step     = (1ULL + r.below(max_step)) * 4ULL;
+                t.d_off   = t.s_off + (step < span ? step : 4ULL);
+                t.overlap = true;
+            } else {
+                t.d_off   = t.s_off + span + (r.coin() ? 0ULL : (r.below(64ULL) * 4ULL));
+                t.overlap = false;
+            }
+            return t;
+        },
+        [&](const OverlapTrial& t, std::string* why) {
+            const DType    dt   = t.is_f32 ? DType::F32 : DType::BF16;
+            const uint64_t esz  = t.is_f32 ? 4ULL : 2ULL;
+            const uint64_t span = t.count * esz;
+            if (t.overlap) {
+                BufferView fake;
+                fake.size     = 64 * kKiB;
+                fake.dev_addr = 0x100000;
+                const Status st = f.ep[0].comm->all_reduce(fake.slice(t.s_off, span), fake.slice(t.d_off, span),
+                                                           t.count, dt, *f.ep[0].stream);
+                if (st.code != ErrorCode::InvalidArgument) {
+                    *why = "expected InvalidArgument on partial overlap, got " + std::to_string(static_cast<int>(st.code));
+                    return false;
+                }
+                return true;
+            }
+            Status st[2];
+            on_both([&](int r) {
+                const BufferView sv = f.ep[r].a.view().slice(t.s_off, span);
+                const BufferView dv = f.ep[r].a.view().slice(t.d_off, span);
+                st[r] = f.ep[r].comm->all_reduce(sv, dv, t.count, dt, *f.ep[r].stream);
+                if (st[r].ok()) st[r] = f.ep[r].stream->synchronize();
+            });
+            for (int r = 0; r < 2; ++r) {
+                if (!st[r].ok()) {
+                    *why = "rank " + std::to_string(r) + " adjacent/disjoint failed: " + st[r].message;
+                    return false;
+                }
+            }
+            return true;
+        },
+        [](const OverlapTrial& t) {
+            return "s_off=" + std::to_string(t.s_off) + " d_off=" + std::to_string(t.d_off) + " count=" +
+                   std::to_string(t.count) + " ov=" + std::to_string(t.overlap ? 1 : 0);
+        });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // --bench-tp2
 // ---------------------------------------------------------------------------------------------------------------------
 struct LatStats {
@@ -826,6 +895,7 @@ int main(int argc, char** argv) {
         ok = prop_fixed_shapes(big, cfg.seed, "fixed shapes x ops x in/out-of-place (16 MiB staging)", counts) && ok;
         ok = prop_parity(big, cfg, "parity: rank0 == rank1 == FP32 reference (16 MiB staging)", counts, 200000) && ok;
         ok = prop_broadcast(big, cfg) && ok;
+        ok = prop_slice_overlap(big, cfg) && ok;
     }
     {
         // Small geometry: 64 KiB staging (2 x 32 KiB slots) -> many chunks per call, both slots every call.
