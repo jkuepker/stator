@@ -116,6 +116,11 @@ struct RoceKernelParams {
 // CUDA-graph capturable. Defined in collective_roce_exact.cu (CUDA builds only).
 Status launch_roce_collective(const RoceKernelParams& p, void* stream);
 
+// Forces the (lazily loaded) st_roce_* kernels to load now (cudaFuncGetAttributes). Called by RoceCollective::create
+// before the rendezvous so no first-launch module load can ever happen while a peer kernel spins in the same context.
+// Defined in collective_roce_exact.cu (CUDA builds only).
+Status preload_roce_kernels();
+
 // Extra knobs not carried by RoceConfig (create_roce uses options_from_env()).
 struct RoceOptions {
     uint64_t staging_bytes      = kRoceDefaultStaging;  // per-direction region, kRoceSlots slots, <= 32 MiB

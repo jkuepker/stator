@@ -1542,6 +1542,12 @@ Status RoceCollective::create(const RoceConfig& cfg, const roce::RoceOptions& op
     impl->rank = cfg.rank;
     st = impl->alloc_staging();
     if (!st.ok()) return st;
+#if STATOR_HAS_CUDA
+    if (impl->gpu_mapped) {  // load every st_roce kernel before either rank can launch (and spin in) one
+        st = roce::preload_roce_kernels();
+        if (!st.ok()) return st;
+    }
+#endif
     st = impl->connect();
     if (!st.ok()) return st;
     try {
