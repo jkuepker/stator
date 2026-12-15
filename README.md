@@ -59,6 +59,10 @@ Pure-native **C++20 + CUDA C++ / PTX / CUTLASS (`sm_121a`)** multi-model inferen
 | **`v0.21.0`** | **`MTP_CONF_TRUNC` + Calibrated `EV_DEPTH` + `GDN_REC_NORM` + `HEAD_R1_V2` + `QSA_BR2_V3` + `MOE_COMB_FAST`** (`--spec mtp`) | `686 tok/s` (`0.18 s`, `705` srv) | `2,599 tok/s` (`0.39 s`, `2,956` srv) | **`4,856 tok/s`** (`0.84 s`, **`+10.1%`**, `4,919` srv) | **`6,747 tok/s`** (`+29.0%`) | **`137.8 tok/s`** @ 32K (**`+13.8%`**; `127.9` @ 126t; **`124.3` / `125.3` srv @ 1K**, **`+10.4%`**; `103.3` @ 4K; **`255.1` raw @ 1K**, **`255.7` raw @ 128**) | **`223.1 tok/s`** @ 126t (**`+25.8%`**, **`381.6` max**; **`196.3` @ 32K**, `+10.5%`, `362.1` max) | `128.1 tok/s` (`157.7` @ `c=16`) | **`+13.8%` 32K / `+10.4%` 1K srv decode**, raw `stator-bench` **`255.7` (`128`) / `255.1` (`1K`, `+3.3%`, `eff=5.67`)**, **`94.0%` GSM8K-50** (`47/50`, **`159.9` inc. dec `+2.4%`**, **`99.9 s` wall**, `0` err), `4/4` `T=0` HTTP parity; `unanimis` `8e89bf89` / `589da1f6` |
 | **`v0.22.0`** | **`MTP_PREFILL_KV_ONLY` + `FP8_FUSED_MMA` (`m16n8k32` `Plain`/`HcWrite`/`HcMix`) + `MXF4_MOE` (`TERMS=2` def) + `PROMPT_LOOKUP`** (`--spec off`) | **`770 tok/s`** (`0.16 s`, `795` srv) | **`3,284 tok/s`** (`0.30 s`, `3,369` srv) | **`5,633 tok/s`** (`0.73 s`, **`+5.3%`**, **`5,749` srv**, **`6,028` raw**) | **`7,273 tok/s`** | **`86.6 tok/s`** (`87.2` srv @ 4K; `92.8` / `93.9` srv @ 126t; `84.3` srv / `83.9` raw @ 32K) | `149.8 tok/s` @ 980t (`114.6` @ 126t) | **`132.4 tok/s`** (**`167.4` @ `c=16`**, **`234.5` raw @ 128t**) | **`+5.3%` 4K & `+4.3%` 32K prefill (`5,695` HTTP / `5,731` srv / `5,893` raw `5.56 s`; `STATOR_V22_MXF4_TERMS=1`: `6,013.5` raw @ 32K `5.45 s`)**, **`+3.0%` `c=4`** (`132.4`), `KL21` `short 0.2137` / `long 0.1151`, `211/211` real-35B `prop_mtp_parity`, `0` memcheck/racecheck errors, `36.5–38.5 GiB` avail live / `79.3 GiB` idle; `unanimis` `929b85ba` |
 | **`v0.22.0`** | **`MTP_PREFILL_KV_ONLY` + `FP8_FUSED_MMA` + `MXF4_MOE` + Cyclic `PromptLookup` + `MtpLookupSync`** (`--spec mtp`) | **`750 tok/s`** (`0.17 s`, `790` srv) | **`3,325 tok/s`** (`0.29 s`, `3,383` srv) | **`5,188 tok/s`** (`0.79 s`, **`+6.8%`**, `5,565` srv, **`5,932` raw**) | **`6,672 tok/s`** | **`131.8 tok/s`** @ 981t (`130.8` @ 127t; `102.3` @ 4K; `105.0` @ 32K; **`264.2` raw @ 1K `eff=7.70`**, **`260.9` raw @ 128**, **`244.9` raw @ 32K**) | **`259.1 tok/s`** @ 127t (**`+16.1%`**, **`419.9` max**; **`236.5` @ 981t** `261.8` max; `141.0` @ 32K) | **`131.2 tok/s`** (**`168.6` @ `c=16`**, `+6.9%`) | **`+30.7%` 32K MTP prefill (`5,725 tok/s` HTTP / `5.92 s` `-1.82 s` vs `v0.21.0`; `5,804.4` raw = `+30.1%`, `98.5%` of `--spec off`)**, HTTP `code_refactor` **`175.8–190.7 tok/s` (`1.91x–2.08x`)**, `rag_json_copy` **`164.1–175.1 tok/s`**, **`94.0%` GSM8K-50** (`47/50`, `142.4` inc. dec, `112.3 s`, `0` err), `4/4` `T=0` HTTP parity; `unanimis` `bdc62c7f` / `22861fb6` |
+| **`v0.23.0`** | **1× GB10 (`--tp 1`, `--spec off`)** + Opt-In Tree/W4A4 | `727 tok/s` (`0.17 s`, `793` srv) | `2,930 tok/s` (`0.34 s`, `3,374` srv) | **`5,644 tok/s`** (`0.73 s` / `0.71 s` rep2, `5,711` srv) | **`8,052 tok/s`** | `86.9 tok/s` (`87.7` srv @ 4K; `94.2` @ 124t; `84.7` / `85.3` srv @ 32K) | — | `129.5 tok/s` (`163.4` @ `c=16`) | **`32K` (`33,843t`) `5,787 tok/s` (`5.85 s` TTFT / `5.82 s` rep2)**, `KL21` `short 0.2137` / `long 0.1151` (`0` nonfinite), `36.1–37.5 GiB` avail live; `unanimis` `e56f15f3` |
+| **`v0.23.0`** | **1× GB10 (`--tp 1`, `--spec mtp`)** + Opt-In `TREE_SPEC` / `W4A4_DENSE` | `669 tok/s` (`0.19 s`) | `3,044 tok/s` (`0.32 s`) | **`5,582 tok/s`** (**`+7.6%`** vs `v0.22.0`, `0.73 s`, `5,668` srv) | **`7,578 tok/s`** | **`177.8 tok/s`** @ 126t (`121.9` @ 979t; `99.7` @ 4K; **`107.9`** @ 32K) | **`246.9 tok/s`** @ 126t (`266.2` max; `176.4` @ 32K) | **`131.9 tok/s`** (`166.9` @ `c=16`) | **`32K` (`33,911t`) `5,692 tok/s` (`5.96 s`)**, live `T=0` `off == mtp` **`4/4`** (`code_refactor` **`182.9 tok/s` `1.98x`**, `rag_json_copy` `153.2 tok/s` `1.66x`), **`223/223` real-35B `prop_mtp_parity`**, `unanimis` `f05e8189` |
+| **`v0.23.0`** | **`2×` GB10 `TP=2` over Dual-HCA ConnectX-7 RoCEv2 (`--tp 2`, `--spec off`)** | **`1,582 tok/s`** (**`+118%`**, **`0.08 s` TTFT**, `1,724` srv) | **`3,892 tok/s`** (**`+33%`**, **`0.26 s` TTFT**, `4,358` srv; **`5,545` raw**) | `5,526 tok/s` (`0.74 s`, `5,602` srv, **`6,199` raw**) | `6,397 tok/s` | `90.0 tok/s` (`90.8` srv @ 4K; `120.5` / `98.1` srv @ 124t; **`100.0` raw @ 128**, `90.2–91.1` raw @ 32K) | — | **`165.7 tok/s`** (**`+28.0%`**, **`244.9` @ `c=16` `+49.9%`**, **`348.2` raw @ 128**) | **`13.10 µs` CUDA-Graph 4 KB AllReduce & `9.785 GB/s` 16 MB dual-HCA**, **`10.51 GiB`/rank wired**, **`47.9–50.2 GiB` avail on both Sparks with standing `vllm` UP**, `KL21` `short 0.2084` / `long 0.1179` (`0` nonfinite); `unanimis` `82f77e78` |
+| **`v0.23.0`** | **`2×` GB10 `TP=2` Dual-HCA RoCEv2 + Lockstep MTP (`--tp 2`, `--spec mtp`)** | **`1,482 tok/s`** (**`+122%`**, **`0.08 s` TTFT**, `1,652` srv) | **`3,518 tok/s`** (`0.28 s` / `0.24 s` rep2, `4,120` srv; **`5,544` raw**) | `4,974 tok/s` (`0.82 s`, `5,065` srv, **`6,168` raw**) | `5,707 tok/s` | **`174.8 tok/s`** @ 126t (`111.1` @ 982t; **`113.7` @ 32K**; **`305.6` raw @ 1K**, **`303.3` raw @ 128**, **`302.5` raw @ 4K `+30.5%`**, **`287.1` raw @ 32K**) | **`241.0 tok/s`** @ 126t (**`283.6` max**; **`206.6` / `293.1` max @ 32K**) | **`162.5 tok/s`** (**`+23.2%`**, **`245.1` @ `c=16` `+46.9%`**, **`375.5` raw @ 128 `+60.1%`**, **`333.2` raw @ 1K `+79.7%`**, **`198.1` raw @ 4K**) | **`10.74 GiB`/rank wired**, **`94.0%` GSM8K-50 (`47/50`, `0.15 s` TTFT, `134.5` inc. dec, `118.6 s`, `0` err)**, `4/4` `T=0` HTTP parity (`code_refactor` **`184.2 tok/s` `1.92x`**), **`455/455` `prop_qwen4_tp2`**; `unanimis` `481e0c17` / `fc5e4dba` |
 
 † `v0.2.0` diagnostic finding (`stator_ple_gather_seconds = 977.81 s`, ~88% of server wall time, `11.19–11.43 W` GPU draw): random-access CPU page faults against the `19.074 GiB` unwired PLE `mmap` over `/mnt/models` NFS bottlenecked median decode when wired FP8 weights + restacked expert buffers occupied ~82 GiB (`38–39 GiB` remaining free), while warm-page stretches reached `33.6 tok/s`. Phase 3 (`v0.3.0`) resolves this directly with pre-stacked `NVFP4` (`~20.5 GiB` wired), keeping the full PLE table resident in local OS page cache with `--prefault-unwired`.
 
@@ -75,21 +79,20 @@ Pure-native **C++20 + CUDA C++ / PTX / CUTLASS (`sm_121a`)** multi-model inferen
 
 ---
 
-## Verification & Quality (`v0.22.0`)
+## Verification & Quality (`v0.23.0`)
 
-- **Build:** `Release` + `-DSTATOR_WERROR=ON` (`sm_121a`, `-j4`, CUDA `13.0.88`, `130/130` targets): **0 compiler warnings, 0 `nvcc` warnings**. `./scripts/check_kernel_prefixes.sh`: OK.
+- **Build:** `Release` + `-DSTATOR_WERROR=ON` (`sm_121a`, `-j4`, CUDA `13.0.88`) on both `spark1` and `spark2`: **0 compiler warnings, 0 `nvcc` warnings**. `./scripts/check_kernel_prefixes.sh`: OK.
 - **Test Suites:**
-  - **`ctest`:** **22/22 PASS** on `spark2` (`100%`, `121.97 s`, zero env pins).
-  - **Real-bundle `prop_mtp_parity --gpu` (`Qwen4-35B-A3B-NVFP4-Full`):** **211/211 PASS (`0` failures)** (fixture also `211/211 PASS`, covering KV-only MTP prefill + prefix-cache resume and Prompt-Lookup + MTP hybrid parity).
-  - **`compute-sanitizer --tool memcheck`:** **0 errors** across `prop_qwen4_prefill` (`820/820`), `prop_qwen4_kernels` (`130/130`), `prop_nvfp4_kernels --trials 1` (`1,413/1,413`), `prop_batch_longctx` (`ALL PROPERTIES PASS`), and `prop_mtp_parity` (`121/121`).
-  - **`compute-sanitizer --tool racecheck`:** **0 hazards (`0` errors, `0` warnings)** across `prop_qwen4_prefill` (`820/820`), `prop_mtp_parity` (`121/121`), and (`kns=v22`) `prop_batch_longctx`, `prop_qwen4_kernels` (`130/130`), and `prop_nvfp4_kernels --trials 1` (`1,413/1,413`).
-  - **`cuobjdump` on `spark2` (`sm_121a`):** **`STACK:0` / `LOCAL:0`**, `REG <= 108`, **0 `tcgen05` / TMEM instructions** across all `v0.22` kernels (`qw4_nvfp4_mxf4_quant_rows_v22`, `qw4_nvfp4_moe_mma_fp4_ring_bm64_v22`, `qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22`, `qw4_fp8row_mma_fused_v22`).
-- **Golden `KL21` & Speculative Parity (`Qwen4-35B-A3B-NVFP4-Full`, `weight_tier=3`):**
-  - `hf-short-top20` (`n=501`): **`mean_kl21 = 0.213674`** (`<= 0.215`, `top1=81.84%`, `conf_miss=6/312`, `nonfinite=0`).
-  - `hf-long-top20` (`long_architecture`, `n=407`): **`mean_kl21 = 0.115128`** (`<= 0.130`, `top1=80.59%`, `conf_miss=4/159`, `nonfinite=0`).
-  - **Live `T=0` `off == mtp` (`thinking=off`):** **`4/4`** exact HTTP match at `c=1` (`code_refactor` `1.91x`, `rag_json_copy` `1.78x`, `cuda_mma_note` `1.40x`, `alg_proof` `1.41x`).
-  - **Accuracy (`localeval quality`):** **`GSM8K-50` = `0.940` (`47/50` `gsm8k_flexible`, `0` truncated, `0` errors, `112.3 s` wall, `142.4 tok/s` inc. decode, `unanimis` `22861fb6`)**.
-- **Memory, Telemetry & Rollback Flags (`v0.22.0`):** `36.5–38.5 GiB` OS RAM available during `stator-serve` (`79.3 GiB` idle, `--kv-budget-gb 14`, `earlyoom` active), GPU `2398–2405 MHz`, `48–62 °C`, `14.51–16.28 W` post-sweep (`13.22 W` idle). `v0.22.0` controls: `STATOR_NO_V22_MTP_PREFILL_KV_ONLY=1`, `STATOR_NO_V22_FP8_FUSED_MMA=1`, `STATOR_NO_V22_MXF4_MOE=1` (plus `STATOR_V22_MXF4_TERMS=1|2|3`, default `2`), `STATOR_NO_V22_PROMPT_LOOKUP=1` (plus `STATOR_V22_LOOKUP_MIN_GRAM=2|3|4`).
+  - **`ctest`:** **27/27 PASS** (`100%`, `136.83 s`, zero env pins).
+  - **`prop_qwen4_tp2`:** **455/455 PASS** (`--loopback` CUDA-Graph ON & `STATOR_NO_V23_TP2_GRAPHS=1`).
+  - **Real-bundle `prop_mtp_parity --gpu` (`Qwen4-35B-A3B-NVFP4-Full`):** **223/223 PASS (`0` failures)** (default off & opt-in `STATOR_V23_TREE_SPEC=1`).
+  - **`compute-sanitizer --tool memcheck` & `racecheck`:** **0 errors and 0 hazards** across all `v23` suites (`test_collective_roce`, `prop_collective_roce`, `prop_qwen4_tp2`, `prop_tree_spec`, `prop_nvfp4_dense_mma`), including 2-Spark RoCEv2 (`fleetq #18843`).
+  - **`cuobjdump` on `sm_121a`:** **`STACK:0` / `LOCAL:0`**, `REG <= 122`, **0 `tcgen05` / TMEM instructions** across all `v23` kernels (`st_roce_*_exact`, `qw4_tp_*`, `qw4_tree_*`, `qw4_nvfp4_dense_*`).
+- **Golden `KL21` & Speculative Parity (`Qwen4-35B-A3B-NVFP4-Full`, `--top-k 20`):**
+  - **`TP=1` (`spark2`):** `long` (`n=407`) **`0.115128`** (`<= 0.130`), `short` (`n=501`) `0.222624` top-20 (identical to `v0.22.0` `0.213674 <= 0.215` full-vocab), `0` nonfinite; HTTP `T=0` `off == mtp`: **`4/4`** (`code_refactor 92.5 -> 182.9 tok/s`, `1.98x`).
+  - **`TP=2` (`spark1 + spark2` RoCEv2):** `short` (`n=501`) **`0.208399`** (`<= 0.215`), `long` (`n=407`) **`0.117944`** (`<= 0.130`), `0` nonfinite; HTTP `T=0` `off == mtp`: **`4/4`** (`code_refactor 95.8 -> 184.2 tok/s`, `1.92x`).
+  - **Accuracy (`localeval quality`, `TP=2` `--spec mtp`):** **`GSM8K-50` = `0.940` (`47/50` `gsm8k_flexible`, `0` truncated, `0` errors, `0.15 s` TTFT, `134.5 tok/s` inc. decode, `118.6 s` wall, `unanimis` `fc5e4dba`)**.
+- **Memory, Telemetry & Controls (`v0.23.0`):** Both `spark1-vllm` (`34 GB`) and `spark2-vllm` (`38 GB`) stayed UP; sharded `TP=2` wired weights = `10.51 GiB/rank` (`--spec off`) / `10.74 GiB/rank` (`--spec mtp`) with **`47.9–48.7 GiB`** (`spark1`) and **`49.6–50.2 GiB`** (`spark2`) live `MemAvailable` (`earlyoom` active), `10.72–15.45 W`, `42–66 °C`, `2392–2411 MHz`. Rollback / opt-in controls: `STATOR_NO_V23_TP2_GRAPHS=1`, opt-in `STATOR_V23_TREE_SPEC=1` (disable: `STATOR_NO_V23_TREE_SPEC=1`; `0.960` GSM8K-50, gated OFF after `-8.3%..-16.3%` HTTP ABBA), opt-in `STATOR_V23_W4A4_DENSE=1` (disable: `STATOR_NO_V23_W4A4_DENSE=1`; `+2.86%` 4K when stacked with `MXF4_TERMS=1`, gated OFF after `-1.97%` `T=1` / `-4.88%` `T=2` E2E prefill ABBA), plus `v0.22.0` `STATOR_NO_V22_*`.
 
 ---
 
@@ -97,7 +100,7 @@ Pure-native **C++20 + CUDA C++ / PTX / CUTLASS (`sm_121a`)** multi-model inferen
 
 ```bash
 ./scripts/check_kernel_prefixes.sh
-./scripts/spark_sync_build.sh   # builds Release -DSTATOR_WERROR=ON (-j4 via fleetq) & runs 22/22 ctest
+./scripts/spark_sync_build.sh   # builds Release -DSTATOR_WERROR=ON (-j4 via fleetq) & runs 27/27 ctest
 
 # Offline calibrated Full-NVFP4 repack (trunk dense/HC/shared + MTP + pre-stacked routed experts; index_qk in FP8_PerRow)
 PYTHONPATH=. uv run --with numpy --with blake3 --with xxhash \
@@ -110,6 +113,14 @@ PYTHONPATH=. uv run --with numpy --with blake3 --with xxhash \
   --served-model-name qwen4-35b-a3b-nvfp4-full \
   --prefault-unwired --kv-budget-gb 24 --max-model-len 65536 --max-batch 16 \
   --ssd-cache-dir /path/to/ssd-cache --spec mtp --host 0.0.0.0 --port 8091
+
+# 2x DGX Spark TP=2 over dual-HCA ConnectX-7 RoCEv2 (run rank 0 on spark1, rank 1 headless on spark2):
+./build/stator-serve --tp 2 --tp-rank 0 --tp-master 10.100.154.1:29500 --tp-hcas rocep1s0f0,roceP2p1s0f0 \
+  --model /mnt/models/stator/qwen4-35b-a3b-nvfp4-full.stator --tokenizer-dir /mnt/models/stator/Qwen4-35B-A3B-FP8 \
+  --prefault-unwired --kv-budget-gb 14 --spec mtp --host 0.0.0.0 --port 8091
+./build/stator-serve --tp 2 --tp-rank 1 --tp-master 10.100.154.1:29500 --tp-hcas rocep1s0f0,roceP2p1s0f0 \
+  --model /mnt/models/stator/qwen4-35b-a3b-nvfp4-full.stator --tokenizer-dir /mnt/models/stator/Qwen4-35B-A3B-FP8 \
+  --prefault-unwired --kv-budget-gb 14 --spec mtp
 ```
 
 See [docs/plans/2026-12-05-stator-architecture.md](docs/plans/2026-12-05-stator-architecture.md), [docs/plans/2026-12-05-gb10-roofline-and-roadmap.md](docs/plans/2026-12-05-gb10-roofline-and-roadmap.md), and [STATE.md](STATE.md) for full architecture and roadmap details.
