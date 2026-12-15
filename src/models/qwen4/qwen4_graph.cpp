@@ -1062,7 +1062,7 @@ struct Qwen4Engine::Impl {
                std::min(n, kk) >= kW4A4MinDim &&
                kk <= sc.w4a4_max_k && kk <= nvfp4dense::kV23MaxQuantK && sc.m_w4a4_ws.valid() &&
                sc.m_w4a4_ws.size >= nvfp4dense::nvfp4_dense_v23_workspace_bytes(rows, kk) &&
-               nvfp4dense::nvfp4_dense_v23_enabled();
+               qw4_env_flag_set("STATOR_V23_W4A4_DENSE") && nvfp4dense::nvfp4_dense_v23_enabled();
     }
 
     // Activation-reuse token of ONE sibling group whose members all read the SAME untouched BF16 x [rows, kk] in
