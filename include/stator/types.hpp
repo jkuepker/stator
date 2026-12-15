@@ -150,6 +150,12 @@ struct EngineConfig {
     bool        enable_cuda_graphs     = true;
     bool        enable_macro_fused     = true;
     bool        strict_rows_exact      = false;
+    uint32_t    tp_size                = 1;
+    uint32_t    tp_rank                = 0;
+    std::string tp_master_addr;
+    uint16_t    tp_master_port         = 29500;
+    std::string tp_hca_list            = "rocep1s0f0,roceP2p1s0f0";
+    bool        tp_loopback            = false;
 };
 
 struct RequestMetrics {

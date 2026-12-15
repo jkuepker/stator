@@ -11,12 +11,22 @@
 
 namespace stator {
 
+struct RoceConfig {
+    int         rank        = 0;
+    int         world_size  = 1;
+    std::string master_addr;
+    uint16_t    master_port = 29500;
+    std::string hca_list    = "rocep1s0f0,roceP2p1s0f0";
+    bool        loopback    = false;
+};
+
 class CollectiveBackend {
 public:
     virtual ~CollectiveBackend() = default;
 
     static Status create_null(std::unique_ptr<CollectiveBackend>* out);
     static Status create_nccl(int rank, int world_size, std::unique_ptr<CollectiveBackend>* out);
+    static Status create_roce(const RoceConfig& cfg, std::unique_ptr<CollectiveBackend>* out);
 
     virtual int  rank() const noexcept = 0;
     virtual int  world_size() const noexcept = 0;
@@ -26,6 +36,7 @@ public:
     virtual Status all_reduce_f32(const BufferView& buf, size_t count, CudaStream& stream) = 0;
     virtual Status all_gather_bf16(const BufferView& send_buf, const BufferView& recv_buf,
                                    size_t send_count, CudaStream& stream) = 0;
+    virtual Status broadcast_bytes(void* buf, size_t bytes) = 0;
     virtual Status barrier() = 0;
 };
 

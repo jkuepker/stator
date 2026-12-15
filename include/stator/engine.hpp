@@ -94,6 +94,7 @@ struct ServerInfo {
     uint32_t    prefill_chunk  = 4096;
     uint32_t    busy_chunk     = 2048;
     uint32_t    spec_max_k     = 7;
+    uint32_t    tp_size        = 1;
     bool        ssd_cache_on   = false;
     bool        cuda_graphs_on = true;
 };

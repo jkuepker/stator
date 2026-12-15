@@ -42,6 +42,12 @@ public:
         if (send_buf.dev_addr == recv_buf.dev_addr) return Status::Ok();  // in-place
         return stream.copy_d2d_async(recv_buf, send_buf, static_cast<uint64_t>(send_count) * 2);
     }
+    Status broadcast_bytes(void* buf, size_t bytes) override {
+        if (bytes > 0 && buf == nullptr) {
+            return Status::Err(ErrorCode::InvalidArgument, "broadcast_bytes: null buffer");
+        }
+        return Status::Ok();
+    }
     Status barrier() override { return Status::Ok(); }
 };
 
