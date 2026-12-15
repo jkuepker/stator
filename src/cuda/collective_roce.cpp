@@ -1,0 +1,1671 @@
+// src/cuda/collective_roce.cpp — RoceCollective (v23-roce-comm): TP=2 CollectiveBackend over dual-HCA ConnectX-7
+// RoCEv2 (libibverbs, STATOR_HAS_IBVERBS) or the in-process LoopbackBus (cfg.loopback, always available).
+//
+// Pieces (see collective_roce.hpp for the doorbell protocol and the ping-pong slot invariant):
+//   * env / pure helpers ............ STATOR_NO_V23_ROCE[_STRIPE], HCA list parsing + f0 -> f1 fallback, stripe plan,
+//                                     inline threshold, RoCEv2 GID scoring (unit-tested).
+//   * TcpControl .................... master_addr:master_port rendezvous (rank 0 listens with SO_REUSEADDR, rank 1
+//                                     retries a bounded non-blocking connect), framed full-duplex poll() exchange
+//                                     (EINTR / partial I/O safe), broadcast and barrier.
+//   * LoopbackBus ................... registry of sessions *awaiting a partner*, keyed by (master_addr, master_port);
+//                                     the entry is erased the moment both ranks joined, so sequential tests reusing a
+//                                     port always get a fresh session. Data plane = memcpy into the peer's mapped
+//                                     stage_recv slot (exactly what the RDMA write does), control plane = mailboxes.
+//   * IbTransport (STATOR_HAS_IBVERBS) RC QP per HCA (RESET -> INIT -> RTR -> RTS, RoCEv2 GRH), staging MRs, 128
+//                                     pre-posted recv WRs per QP (replenished on every completion), RDMA_WRITE_WITH_IMM
+//                                     (imm = htonl(seq)), IBV_SEND_INLINE <= min(4 KiB, max_inline_data), 50/50
+//                                     dual-HCA striping above 16 KiB, ack only after local send CQE(s) + peer recv
+//                                     CQE(s) of the same seq.
+//   * CPU proxy thread .............. polls DoorbellCtrl::req_seq (adaptive spin -> yield -> 50 us sleep), acq_rel
+//                                     fences around doorbell reads and before the ack_seq release store.
+//   * STATOR_HAS_CUDA == 0 .......... host emulation of the st_roce kernel (same doorbell protocol, synchronous), so the
+//                                     whole proxy / loopback path runs in the host-fallback build (macOS / CPU CI).
+
+#include "cuda/collective_roce.hpp"
+#include "cuda/cuda_internal.hpp"
+
+#if defined(STATOR_HAS_IBVERBS)
+#  include <infiniband/verbs.h>
+#endif
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <climits>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <random>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace stator {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+// ---- Doorbell field access from the host (the GPU side uses PTX ld.acquire.sys / st.release.sys) ----------------
+uint64_t load_acquire_u64(const uint64_t* p) noexcept { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+uint64_t load_relaxed_u64(const uint64_t* p) noexcept { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+uint32_t load_acquire_u32(const uint32_t* p) noexcept { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+uint32_t load_relaxed_u32(const uint32_t* p) noexcept { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+void     store_release_u64(uint64_t* p, uint64_t v) noexcept { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+void     store_release_u32(uint32_t* p, uint32_t v) noexcept { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+
+inline void cpu_relax() noexcept {
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
+
+std::string errno_str(const char* what, int err) { return std::string(what) + ": " + std::strerror(err); }
+
+int remaining_ms(Clock::time_point deadline) noexcept {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+    if (left <= 0) return 0;
+    return left > 1000 ? 1000 : static_cast<int>(left);  // poll in <= 1 s slices
+}
+
+bool env_u64(const char* name, uint64_t* out) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return false;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long x = std::strtoull(v, &end, 0);
+    if (errno != 0 || end == v || *end != '\0') return false;
+    *out = static_cast<uint64_t>(x);
+    return true;
+}
+
+uint32_t clamp_u32(uint64_t v) noexcept { return v > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(v); }
+
+// Control-plane frame tags.
+constexpr uint32_t kFrameMagic   = 0x434F5253u;  // "SROC"
+constexpr uint32_t kProtoVersion = 23u;
+constexpr uint32_t kTagHello     = 0x48454C4Fu;
+constexpr uint32_t kTagBarrier   = 0x42415252u;
+constexpr uint32_t kTagBcast     = 0x42434153u;
+
+struct FrameHeader {
+    uint32_t magic;
+    uint32_t tag;
+    uint64_t aux;
+    uint64_t bytes;
+};
+static_assert(sizeof(FrameHeader) == 24, "fixed control frame header");
+
+#if defined(MSG_NOSIGNAL)
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+
+void configure_stream_socket(int fd) noexcept {
+    int one = 1;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#if defined(SO_NOSIGPIPE)
+    (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+}
+
+// Non-blocking connect bounded by timeout_ms; leaves the socket blocking on success.
+bool connect_with_timeout(int fd, const sockaddr* sa, socklen_t len, int timeout_ms, int* err) {
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        *err = errno;
+        return false;
+    }
+    const int rc = ::connect(fd, sa, len);
+    if (rc != 0) {
+        if (errno != EINPROGRESS && errno != EINTR) {
+            *err = errno;
+            return false;
+        }
+        pollfd p{};
+        p.fd = fd;
+        p.events = POLLOUT;
+        for (;;) {
+            const int r = ::poll(&p, 1, timeout_ms);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) {
+                *err = (r == 0) ? ETIMEDOUT : errno;
+                return false;
+            }
+            break;
+        }
+        int soerr = 0;
+        socklen_t sl = sizeof(soerr);
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0) {
+            *err = errno;
+            return false;
+        }
+        if (soerr != 0) {
+            *err = soerr;
+            return false;
+        }
+    }
+    if (::fcntl(fd, F_SETFL, flags) != 0) {
+        *err = errno;
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+// =====================================================================================================================
+// Env / pure helpers
+// =====================================================================================================================
+namespace roce {
+
+bool env_flag_set(const char* name) noexcept {
+    if (name == nullptr) return false;
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+
+bool roce_v23_enabled() noexcept { return !env_flag_set("STATOR_NO_V23_ROCE"); }
+bool roce_stripe_enabled() noexcept { return !env_flag_set("STATOR_NO_V23_ROCE_STRIPE"); }
+
+RoceOptions options_from_env() {
+    RoceOptions o;
+    uint64_t v = 0;
+    if (env_u64("STATOR_ROCE_STAGING_BYTES", &v)) o.staging_bytes = v;
+    if (env_u64("STATOR_ROCE_TIMEOUT_MS", &v)) o.op_timeout_ms = clamp_u32(v);
+    if (env_u64("STATOR_ROCE_CONNECT_TIMEOUT_MS", &v)) o.connect_timeout_ms = clamp_u32(v);
+    if (env_u64("STATOR_ROCE_GID_INDEX", &v) && v < 65536) o.gid_index = static_cast<int>(v);
+    o.stripe = roce_stripe_enabled();
+    return o;
+}
+
+Status parse_hca_list(std::string_view list, std::vector<std::string>* out) {
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "parse_hca_list: null out");
+    out->clear();
+    std::vector<std::string> names;
+    size_t pos = 0;
+    for (;;) {
+        const size_t comma = list.find(',', pos);
+        std::string_view tok = list.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
+        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+        if (tok.empty()) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               "hca_list: empty HCA name in '" + std::string(list) + "'");
+        }
+        names.emplace_back(tok);
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1;
+    }
+    if (names.size() > kRoceMaxHcas) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "hca_list: at most 2 HCAs supported, got " + std::to_string(names.size()));
+    }
+    if (names.size() == 2 && names[0] == names[1]) {
+        return Status::Err(ErrorCode::InvalidArgument, "hca_list: duplicate HCA '" + names[0] + "'");
+    }
+    *out = std::move(names);
+    return Status::Ok();
+}
+
+std::string fallback_hca_name(std::string_view name) {
+    if (name.size() < 3 || name.substr(name.size() - 2) != "f0") return std::string();
+    std::string fb(name);
+    fb.back() = '1';
+    return fb;
+}
+
+Status validate_config(const RoceConfig& cfg, const RoceOptions& opt) {
+    if (cfg.world_size != 2) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "RoceCollective: world_size must be 2 (TP=2), got " + std::to_string(cfg.world_size));
+    }
+    if (cfg.rank != 0 && cfg.rank != 1) {
+        return Status::Err(ErrorCode::InvalidArgument, "RoceCollective: rank must be 0 or 1, got " +
+                                                           std::to_string(cfg.rank));
+    }
+    if (cfg.master_port == 0) return Status::Err(ErrorCode::InvalidArgument, "RoceCollective: master_port is 0");
+    if (!cfg.loopback && cfg.master_addr.empty()) {
+        return Status::Err(ErrorCode::InvalidArgument, "RoceCollective: master_addr is required (non-loopback)");
+    }
+    if (opt.staging_bytes < kRoceMinStaging || opt.staging_bytes > kRoceMaxStaging ||
+        opt.staging_bytes % kRoceStagingQuantum != 0) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "RoceCollective: staging_bytes " + std::to_string(opt.staging_bytes) +
+                               " must be a multiple of 8 KiB in [8 KiB, 32 MiB]");
+    }
+    if (opt.op_timeout_ms == 0 || opt.connect_timeout_ms == 0) {
+        return Status::Err(ErrorCode::InvalidArgument, "RoceCollective: timeouts must be > 0 ms");
+    }
+    if (!cfg.loopback) {
+        std::vector<std::string> names;
+        Status st = parse_hca_list(cfg.hca_list, &names);
+        if (!st.ok()) return st;
+    }
+    return Status::Ok();
+}
+
+StripePlan plan_stripes(uint64_t nbytes, uint32_t num_hcas, bool stripe_enabled) noexcept {
+    StripePlan p;
+    if (nbytes == 0) return p;
+    if (num_hcas >= 2 && stripe_enabled && nbytes > kRoceStripeMinBytes) {
+        const uint64_t half0 = (nbytes / 2) & ~(kRoceStripeAlign - 1);
+        p.parts  = 2;
+        p.len[0] = half0;
+        p.len[1] = nbytes - half0;
+        return p;
+    }
+    p.parts  = 1;
+    p.len[0] = nbytes;
+    return p;
+}
+
+bool use_inline(uint64_t nbytes, uint32_t max_inline_data) noexcept {
+    return nbytes > 0 && nbytes <= kRoceInlineMaxBytes && nbytes <= max_inline_data;
+}
+
+bool gid_ipv4(const uint8_t raw[16], uint32_t* ipv4_host_order) noexcept {
+    for (int i = 0; i < 10; ++i) {
+        if (raw[i] != 0) return false;
+    }
+    if (raw[10] != 0xff || raw[11] != 0xff) return false;
+    if (ipv4_host_order != nullptr) {
+        *ipv4_host_order = (static_cast<uint32_t>(raw[12]) << 24) | (static_cast<uint32_t>(raw[13]) << 16) |
+                           (static_cast<uint32_t>(raw[14]) << 8) | static_cast<uint32_t>(raw[15]);
+    }
+    return true;
+}
+
+int gid_score(const uint8_t raw[16], bool is_rocev2) noexcept {
+    bool zero = true;
+    for (int i = 0; i < 16; ++i) zero = zero && raw[i] == 0;
+    if (zero || !is_rocev2) return 0;
+    uint32_t ip = 0;
+    if (!gid_ipv4(raw, &ip)) return 1;
+    const uint32_t net24 = ip >> 8;
+    if (net24 == 0x0A649Au || net24 == 0x0A649Bu) return 3;  // 10.100.154.x / 10.100.155.x direct cable
+    return 2;
+}
+
+// =====================================================================================================================
+// TcpControl
+// =====================================================================================================================
+TcpControl::~TcpControl() { close(); }
+
+void TcpControl::close() noexcept {
+    if (fd_ >= 0) {
+        (void)::shutdown(fd_, SHUT_RDWR);
+        (void)::close(fd_);
+        fd_ = -1;
+    }
+    if (listen_fd_ >= 0) {
+        (void)::close(listen_fd_);
+        listen_fd_ = -1;
+    }
+}
+
+Status TcpControl::listen_on(uint16_t port, uint16_t* bound_port) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (fd_ >= 0 || listen_fd_ >= 0) return Status::Err(ErrorCode::InvalidArgument, "TcpControl: already open");
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return Status::Err(ErrorCode::IoError, errno_str("socket", errno));
+    int one = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port        = htons(port);
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        const int e = errno;
+        (void)::close(fd);
+        return Status::Err(ErrorCode::IoError, errno_str(("bind port " + std::to_string(port)).c_str(), e));
+    }
+    if (::listen(fd, 4) != 0) {
+        const int e = errno;
+        (void)::close(fd);
+        return Status::Err(ErrorCode::IoError, errno_str("listen", e));
+    }
+    if (bound_port != nullptr) {
+        sockaddr_in got{};
+        socklen_t   len = sizeof(got);
+        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&got), &len) != 0) {
+            const int e = errno;
+            (void)::close(fd);
+            return Status::Err(ErrorCode::IoError, errno_str("getsockname", e));
+        }
+        *bound_port = ntohs(got.sin_port);
+    }
+    listen_fd_ = fd;
+    return Status::Ok();
+}
+
+Status TcpControl::accept_peer(uint32_t timeout_ms) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (listen_fd_ < 0) return Status::Err(ErrorCode::InvalidArgument, "TcpControl: accept without listen");
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        pollfd p{};
+        p.fd = listen_fd_;
+        p.events = POLLIN;
+        const int r = ::poll(&p, 1, remaining_ms(deadline));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return Status::Err(ErrorCode::IoError, errno_str("poll(accept)", errno));
+        }
+        if (r == 0) {
+            if (Clock::now() >= deadline) {
+                return Status::Err(ErrorCode::IoError, "TcpControl: timed out waiting for rank 1 to connect");
+            }
+            continue;
+        }
+        const int fd = ::accept(listen_fd_, nullptr, nullptr);
+        if (fd < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) continue;
+            return Status::Err(ErrorCode::IoError, errno_str("accept", errno));
+        }
+        configure_stream_socket(fd);
+        fd_ = fd;
+        (void)::close(listen_fd_);
+        listen_fd_ = -1;
+        return Status::Ok();
+    }
+}
+
+Status TcpControl::connect_peer(const std::string& host, uint16_t port, uint32_t timeout_ms) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (fd_ >= 0) return Status::Err(ErrorCode::InvalidArgument, "TcpControl: already connected");
+    const auto        deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    const std::string port_str = std::to_string(port);
+    std::string       last     = "no attempt";
+    for (;;) {
+        addrinfo hints{};
+        hints.ai_family   = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res     = nullptr;
+        const int gai     = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
+        if (gai == 0) {
+            for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+                const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+                if (fd < 0) {
+                    last = errno_str("socket", errno);
+                    continue;
+                }
+                int       err   = 0;
+                const int slice = std::max(1, remaining_ms(deadline));  // <= 1 s per attempt
+                if (connect_with_timeout(fd, ai->ai_addr, ai->ai_addrlen, slice, &err)) {
+                    ::freeaddrinfo(res);
+                    configure_stream_socket(fd);
+                    fd_ = fd;
+                    return Status::Ok();
+                }
+                last = errno_str("connect", err);
+                (void)::close(fd);
+            }
+            ::freeaddrinfo(res);
+        } else {
+            last = std::string("getaddrinfo: ") + ::gai_strerror(gai);
+        }
+        if (Clock::now() >= deadline) {
+            return Status::Err(ErrorCode::IoError, "TcpControl: connect to " + host + ":" + port_str +
+                                                       " timed out (" + last + ")");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
+Status TcpControl::rendezvous(int rank, const std::string& host, uint16_t port, uint32_t timeout_ms) {
+    if (rank != 0 && rank != 1) return Status::Err(ErrorCode::InvalidArgument, "TcpControl: rank must be 0 or 1");
+    Status st = (rank == 0) ? listen_on(port) : connect_peer(host, port, timeout_ms);
+    if (st.ok() && rank == 0) st = accept_peer(timeout_ms);
+    if (!st.ok()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        close();
+        return st;
+    }
+    const uint32_t mine[2] = {kProtoVersion, static_cast<uint32_t>(rank)};
+    uint32_t       theirs[2] = {0, 0};
+    st = sendrecv(kTagHello, kProtoVersion, mine, sizeof(mine), theirs, sizeof(theirs), timeout_ms);
+    if (!st.ok()) return st;
+    if (theirs[0] != kProtoVersion || theirs[1] != static_cast<uint32_t>(1 - rank)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        close();
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "TcpControl: peer announced rank " + std::to_string(theirs[1]) + " (expected " +
+                               std::to_string(1 - rank) + ")");
+    }
+    return Status::Ok();
+}
+
+// Caller holds mu_. Progresses send and receive together, so two large symmetric payloads never deadlock.
+Status TcpControl::duplex(const uint8_t* sbuf, uint64_t sbytes, uint8_t* rbuf, uint64_t rbytes,
+                          uint32_t timeout_ms) {
+    if (fd_ < 0) return Status::Err(ErrorCode::IoError, "TcpControl: not connected");
+    constexpr uint64_t kIoSlice = 1ULL << 20;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    uint64_t   sent = 0, got = 0;
+    while (sent < sbytes || got < rbytes) {
+        pollfd p{};
+        p.fd     = fd_;
+        p.events = 0;
+        if (sent < sbytes) p.events |= POLLOUT;
+        if (got < rbytes) p.events |= POLLIN;
+        const int r = ::poll(&p, 1, remaining_ms(deadline));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return Status::Err(ErrorCode::IoError, errno_str("poll", errno));
+        }
+        if (r == 0) {
+            if (Clock::now() >= deadline) return Status::Err(ErrorCode::IoError, "TcpControl: exchange timed out");
+            continue;
+        }
+        if ((p.revents & (POLLERR | POLLNVAL)) != 0) {
+            return Status::Err(ErrorCode::IoError, "TcpControl: socket error");
+        }
+        if (got < rbytes && (p.revents & (POLLIN | POLLHUP)) != 0) {
+            const ssize_t n = ::recv(fd_, rbuf + got, static_cast<size_t>(std::min(rbytes - got, kIoSlice)),
+                                     MSG_DONTWAIT);
+            if (n > 0) {
+                got += static_cast<uint64_t>(n);
+            } else if (n == 0) {
+                return Status::Err(ErrorCode::IoError, "TcpControl: peer closed the control connection");
+            } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                return Status::Err(ErrorCode::IoError, errno_str("recv", errno));
+            }
+        } else if ((p.revents & POLLHUP) != 0) {
+            return Status::Err(ErrorCode::IoError, "TcpControl: peer hung up");
+        }
+        if (sent < sbytes && (p.revents & POLLOUT) != 0) {
+            const ssize_t n = ::send(fd_, sbuf + sent, static_cast<size_t>(std::min(sbytes - sent, kIoSlice)),
+                                     kSendFlags | MSG_DONTWAIT);
+            if (n > 0) {
+                sent += static_cast<uint64_t>(n);
+            } else if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                return Status::Err(ErrorCode::IoError, errno_str("send", errno));
+            }
+        }
+    }
+    return Status::Ok();
+}
+
+Status TcpControl::sendrecv(uint32_t tag, uint64_t aux, const void* send_buf, uint64_t send_bytes, void* recv_buf,
+                            uint64_t recv_bytes, uint32_t timeout_ms) {
+    if ((send_bytes > 0 && send_buf == nullptr) || (recv_bytes > 0 && recv_buf == nullptr)) {
+        return Status::Err(ErrorCode::InvalidArgument, "TcpControl::sendrecv: null buffer");
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    FrameHeader mine{kFrameMagic, tag, aux, send_bytes};
+    FrameHeader theirs{};
+    Status st = duplex(reinterpret_cast<const uint8_t*>(&mine), sizeof(mine), reinterpret_cast<uint8_t*>(&theirs),
+                       sizeof(theirs), timeout_ms);
+    if (!st.ok()) {
+        close();
+        return st;
+    }
+    if (theirs.magic != kFrameMagic || theirs.tag != tag) {
+        close();
+        return Status::Err(ErrorCode::FormatError, "TcpControl: control frame mismatch (peer out of step)");
+    }
+    if (theirs.aux != aux) {
+        close();
+        return Status::Err(ErrorCode::InvalidArgument, "TcpControl: peer disagrees (aux " + std::to_string(aux) +
+                                                           " vs peer " + std::to_string(theirs.aux) + ")");
+    }
+    if (theirs.bytes != recv_bytes) {
+        close();
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "TcpControl: peer payload " + std::to_string(theirs.bytes) + " B, expected " +
+                               std::to_string(recv_bytes) + " B");
+    }
+    st = duplex(static_cast<const uint8_t*>(send_buf), send_bytes, static_cast<uint8_t*>(recv_buf), recv_bytes,
+                timeout_ms);
+    if (!st.ok()) close();
+    return st;
+}
+
+Status TcpControl::barrier(uint32_t timeout_ms) {
+    return sendrecv(kTagBarrier, 0, nullptr, 0, nullptr, 0, timeout_ms);
+}
+
+Status TcpControl::broadcast(int my_rank, int root, void* buf, uint64_t bytes, uint32_t timeout_ms) {
+    if ((root != 0 && root != 1) || (my_rank != 0 && my_rank != 1)) {
+        return Status::Err(ErrorCode::InvalidArgument, "TcpControl::broadcast: rank / root must be 0 or 1");
+    }
+    if (bytes > 0 && buf == nullptr) return Status::Err(ErrorCode::InvalidArgument, "broadcast: null buffer");
+    if (my_rank == root) return sendrecv(kTagBcast, bytes, buf, bytes, nullptr, 0, timeout_ms);
+    return sendrecv(kTagBcast, bytes, nullptr, 0, buf, bytes, timeout_ms);
+}
+
+} // namespace roce
+
+// =====================================================================================================================
+// LoopbackBus (in-process rank 0 <-> rank 1)
+// =====================================================================================================================
+namespace {
+
+struct LoopbackSession {
+    struct Mail {
+        bool                 full = false;
+        uint32_t             tag  = 0;
+        uint64_t             aux  = 0;
+        std::vector<uint8_t> data;
+    };
+
+    std::mutex              mu;
+    std::condition_variable cv;
+    bool                    joined[2]     = {false, false};
+    bool                    open[2]       = {false, false};
+    uint64_t                slot_bytes[2] = {0, 0};
+    uint8_t*                recv_host[2]  = {nullptr, nullptr};  // where the PEER writes rank r's incoming data
+    uint32_t                writers[2]    = {0, 0};              // in-flight memcpys into recv_host[r]
+    uint64_t                posted[2]     = {0, 0};              // highest seq rank r delivered to its peer
+    Mail                    box[2];                              // control mail destined to rank r
+};
+
+using LoopbackKey = std::pair<std::string, uint16_t>;
+
+std::mutex& loopback_registry_mu() {
+    static std::mutex m;
+    return m;
+}
+std::map<LoopbackKey, std::shared_ptr<LoopbackSession>>& loopback_registry() {
+    static std::map<LoopbackKey, std::shared_ptr<LoopbackSession>> r;
+    return r;
+}
+
+std::string loopback_name(const LoopbackKey& k) { return "loopback " + k.first + ":" + std::to_string(k.second); }
+
+Status loopback_join(const std::string& addr, uint16_t port, int rank, uint64_t slot_bytes, uint8_t* recv_host,
+                     uint32_t timeout_ms, std::shared_ptr<LoopbackSession>* out) {
+    const LoopbackKey key(addr, port);
+    const int         peer = 1 - rank;
+    std::shared_ptr<LoopbackSession> s;
+    {
+        std::lock_guard<std::mutex> g(loopback_registry_mu());
+        auto& reg = loopback_registry();
+        auto  it  = reg.find(key);
+        if (it != reg.end()) {
+            s = it->second;
+            std::lock_guard<std::mutex> lk(s->mu);
+            if (s->joined[rank]) {
+                return Status::Err(ErrorCode::Busy, loopback_name(key) + ": rank " + std::to_string(rank) +
+                                                        " is already waiting for a partner");
+            }
+            s->joined[rank]     = true;
+            s->open[rank]       = true;
+            s->slot_bytes[rank] = slot_bytes;
+            s->recv_host[rank]  = recv_host;
+            reg.erase(it);  // complete: later joins on the same key start a fresh session
+            s->cv.notify_all();
+        } else {
+            s = std::make_shared<LoopbackSession>();
+            s->joined[rank]     = true;
+            s->open[rank]       = true;
+            s->slot_bytes[rank] = slot_bytes;
+            s->recv_host[rank]  = recv_host;
+            reg.emplace(key, s);
+        }
+    }
+    bool partner = false;
+    {
+        std::unique_lock<std::mutex> lk(s->mu);
+        partner = s->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return s->joined[peer]; });
+    }
+    if (!partner) {
+        std::lock_guard<std::mutex> g(loopback_registry_mu());
+        std::lock_guard<std::mutex> lk(s->mu);
+        if (!s->joined[peer]) {
+            auto& reg = loopback_registry();
+            auto  it  = reg.find(key);
+            if (it != reg.end() && it->second == s) reg.erase(it);
+            s->open[rank]      = false;
+            s->recv_host[rank] = nullptr;
+            return Status::Err(ErrorCode::IoError, loopback_name(key) + ": rendezvous timed out waiting for rank " +
+                                                       std::to_string(peer));
+        }
+    }
+    std::lock_guard<std::mutex> lk(s->mu);
+    if (s->slot_bytes[0] != s->slot_bytes[1]) {
+        s->open[rank]      = false;
+        s->recv_host[rank] = nullptr;
+        s->cv.notify_all();
+        return Status::Err(ErrorCode::InvalidArgument,
+                           loopback_name(key) + ": ranks disagree on staging slot size (" +
+                               std::to_string(s->slot_bytes[0]) + " vs " + std::to_string(s->slot_bytes[1]) + ")");
+    }
+    *out = std::move(s);
+    return Status::Ok();
+}
+
+// After return, the peer never writes into rank's staging again (memory may be freed).
+void loopback_leave(LoopbackSession& s, int rank) {
+    std::unique_lock<std::mutex> lk(s.mu);
+    s.open[rank]      = false;
+    s.recv_host[rank] = nullptr;
+    s.cv.notify_all();
+    s.cv.wait(lk, [&] { return s.writers[rank] == 0; });
+}
+
+// Proxy data plane: "RDMA write" stage_send[slot] into the peer's stage_recv[slot], then wait for the peer's seq.
+Status loopback_exchange(LoopbackSession& s, int rank, uint64_t seq, uint64_t offset, const uint8_t* src,
+                         uint64_t nbytes, const std::atomic<bool>& stop, uint32_t timeout_ms) {
+    const int peer = 1 - rank;
+    uint8_t*  dst  = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.open[peer] || s.recv_host[peer] == nullptr) {
+            return Status::Err(ErrorCode::IoError, "loopback: peer left before seq " + std::to_string(seq));
+        }
+        ++s.writers[peer];
+        dst = s.recv_host[peer];
+    }
+    std::memcpy(dst + offset, src, static_cast<size_t>(nbytes));
+    std::unique_lock<std::mutex> lk(s.mu);
+    --s.writers[peer];
+    s.posted[rank] = seq;
+    s.cv.notify_all();
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (s.posted[peer] < seq) {
+        if (stop.load(std::memory_order_acquire)) return Status::Err(ErrorCode::Cancelled, "loopback: proxy stopping");
+        if (!s.open[peer]) {
+            return Status::Err(ErrorCode::IoError, "loopback: peer left while waiting for seq " + std::to_string(seq));
+        }
+        if (Clock::now() >= deadline) {
+            return Status::Err(ErrorCode::IoError, "loopback: timed out waiting for peer seq " + std::to_string(seq));
+        }
+        s.cv.wait_for(lk, std::chrono::milliseconds(2));
+    }
+    return Status::Ok();
+}
+
+Status loopback_sendrecv(LoopbackSession& s, int rank, uint32_t tag, uint64_t aux, const void* send_buf,
+                         uint64_t send_bytes, void* recv_buf, uint64_t recv_bytes, uint32_t timeout_ms) {
+    if ((send_bytes > 0 && send_buf == nullptr) || (recv_bytes > 0 && recv_buf == nullptr)) {
+        return Status::Err(ErrorCode::InvalidArgument, "loopback sendrecv: null buffer");
+    }
+    const int  peer     = 1 - rank;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::unique_lock<std::mutex> lk(s.mu);
+    while (s.box[peer].full) {  // previous message not yet consumed by the peer
+        if (!s.open[peer]) return Status::Err(ErrorCode::IoError, "loopback: peer left");
+        if (s.cv.wait_until(lk, deadline) == std::cv_status::timeout && s.box[peer].full) {
+            return Status::Err(ErrorCode::IoError, "loopback: control send timed out");
+        }
+    }
+    if (!s.open[peer]) return Status::Err(ErrorCode::IoError, "loopback: peer left");
+    LoopbackSession::Mail& m = s.box[peer];
+    const uint8_t*         sp = static_cast<const uint8_t*>(send_buf);
+    m.full = true;
+    m.tag  = tag;
+    m.aux  = aux;
+    m.data.assign(sp, sp + send_bytes);
+    s.cv.notify_all();
+    while (!s.box[rank].full) {
+        if (!s.open[peer]) return Status::Err(ErrorCode::IoError, "loopback: peer left");
+        if (s.cv.wait_until(lk, deadline) == std::cv_status::timeout && !s.box[rank].full) {
+            return Status::Err(ErrorCode::IoError, "loopback: control receive timed out");
+        }
+    }
+    LoopbackSession::Mail got = std::move(s.box[rank]);
+    s.box[rank] = LoopbackSession::Mail{};
+    s.cv.notify_all();
+    lk.unlock();
+    if (got.tag != tag) return Status::Err(ErrorCode::FormatError, "loopback: control frame mismatch");
+    if (got.aux != aux) {
+        return Status::Err(ErrorCode::InvalidArgument, "loopback: peer disagrees (aux " + std::to_string(aux) +
+                                                           " vs peer " + std::to_string(got.aux) + ")");
+    }
+    if (got.data.size() != recv_bytes) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "loopback: peer payload " + std::to_string(got.data.size()) + " B, expected " +
+                               std::to_string(recv_bytes) + " B");
+    }
+    if (recv_bytes > 0) std::memcpy(recv_buf, got.data.data(), static_cast<size_t>(recv_bytes));
+    return Status::Ok();
+}
+
+} // namespace
+
+// =====================================================================================================================
+// libibverbs data plane (dual-HCA ConnectX-7 RoCEv2)
+// =====================================================================================================================
+#if defined(STATOR_HAS_IBVERBS)
+namespace {
+
+constexpr uint8_t  kIbPort          = 1;
+constexpr int      kIbCqDepth       = 512;
+constexpr uint32_t kIbSendDepth     = 64;
+constexpr uint32_t kIbRecvDepth     = 128;
+constexpr uint32_t kIbInlineRequest = 512;   // CX-7 mlx5 caps vary (~256..900 B); read back the actual value
+constexpr int      kIbPollBatch     = 16;
+constexpr uint32_t kTagConfig       = 0x43464721u;
+constexpr uint32_t kTagHcaCount     = 0x4843414Eu;
+constexpr uint32_t kTagIbInfo       = 0x49424E46u;
+constexpr uint32_t kTagBye          = 0x42594521u;
+
+struct IbHca {
+    std::string  name;
+    ibv_context* ctx        = nullptr;
+    ibv_pd*      pd         = nullptr;
+    ibv_cq*      cq         = nullptr;
+    ibv_qp*      qp         = nullptr;
+    ibv_mr*      send_mr    = nullptr;
+    ibv_mr*      recv_mr    = nullptr;
+    int          gid_index  = -1;
+    uint8_t      gid[16]    = {};
+    int          active_mtu = 0;   // enum ibv_mtu value
+    uint16_t     lid        = 0;
+    uint32_t     psn        = 0;
+    uint32_t     max_inline = 0;
+    uint32_t     early_recv = 0;   // recv CQEs already seen for the NEXT seq (peer may run one seq ahead)
+};
+
+// Fixed-layout metadata exchanged over TCP (both Sparks are little-endian aarch64).
+struct IbWire {
+    uint32_t qpn;
+    uint32_t psn;
+    uint32_t rkey;
+    uint32_t mtu;
+    uint16_t lid;
+    uint16_t pad0;
+    uint32_t pad1;
+    uint8_t  gid[16];
+    uint64_t recv_addr;
+};
+static_assert(sizeof(IbWire) == 48, "IbWire wire layout");
+
+struct IbState {
+    std::vector<IbHca> hcas;
+    IbWire             remote[roce::kRoceMaxHcas] = {};
+};
+
+bool gid_is_rocev2(const std::string& dev, int idx) {
+    std::ifstream f("/sys/class/infiniband/" + dev + "/ports/1/gid_attrs/types/" + std::to_string(idx));
+    std::string   line;
+    if (!f || !std::getline(f, line)) return false;
+    return line.find("v2") != std::string::npos || line.find("V2") != std::string::npos;
+}
+
+void ib_destroy(IbHca& h) noexcept {
+    if (h.qp != nullptr) (void)ibv_destroy_qp(h.qp);
+    if (h.cq != nullptr) (void)ibv_destroy_cq(h.cq);
+    if (h.send_mr != nullptr) (void)ibv_dereg_mr(h.send_mr);
+    if (h.recv_mr != nullptr) (void)ibv_dereg_mr(h.recv_mr);
+    if (h.pd != nullptr) (void)ibv_dealloc_pd(h.pd);
+    if (h.ctx != nullptr) (void)ibv_close_device(h.ctx);
+    h.qp = nullptr;
+    h.cq = nullptr;
+    h.send_mr = nullptr;
+    h.recv_mr = nullptr;
+    h.pd = nullptr;
+    h.ctx = nullptr;
+}
+
+Status ib_err(const IbHca& h, const char* what, int err) {
+    return Status::Err(ErrorCode::IoError, h.name + ": " + what + ": " + std::strerror(err));
+}
+
+Status ib_open(const std::string& name, int gid_override, IbHca* h) {
+    int          num  = 0;
+    ibv_device** list = ibv_get_device_list(&num);
+    if (list == nullptr) return Status::Err(ErrorCode::Unsupported, errno_str("ibv_get_device_list", errno));
+    ibv_device* dev = nullptr;
+    for (int i = 0; i < num; ++i) {
+        const char* n = ibv_get_device_name(list[i]);
+        if (n != nullptr && name == n) {
+            dev = list[i];
+            break;
+        }
+    }
+    if (dev == nullptr) {
+        ibv_free_device_list(list);
+        return Status::Err(ErrorCode::Unsupported, "RDMA device '" + name + "' not found");
+    }
+    h->name = name;
+    h->ctx  = ibv_open_device(dev);
+    ibv_free_device_list(list);
+    if (h->ctx == nullptr) return ib_err(*h, "ibv_open_device", errno);
+
+    ibv_port_attr pa;
+    std::memset(&pa, 0, sizeof(pa));
+    if (ibv_query_port(h->ctx, kIbPort, &pa) != 0) {
+        const Status st = ib_err(*h, "ibv_query_port", errno);
+        ib_destroy(*h);
+        return st;
+    }
+    if (pa.state != IBV_PORT_ACTIVE) {
+        ib_destroy(*h);
+        return Status::Err(ErrorCode::Unsupported, name + ": port 1 is not ACTIVE");
+    }
+    h->active_mtu = static_cast<int>(pa.active_mtu);
+    h->lid        = pa.lid;
+
+    int best = -1;
+    if (gid_override >= 0) {
+        if (gid_override >= pa.gid_tbl_len) {
+            ib_destroy(*h);
+            return Status::Err(ErrorCode::InvalidArgument, name + ": STATOR_ROCE_GID_INDEX out of range");
+        }
+        best = gid_override;
+    } else {
+        int best_score = 0;
+        for (int i = 0; i < pa.gid_tbl_len; ++i) {
+            ibv_gid g;
+            std::memset(&g, 0, sizeof(g));
+            if (ibv_query_gid(h->ctx, kIbPort, i, &g) != 0) continue;
+            const int s = roce::gid_score(g.raw, gid_is_rocev2(name, i));
+            if (s > best_score) {
+                best_score = s;
+                best       = i;
+            }
+        }
+    }
+    if (best < 0) {
+        ib_destroy(*h);
+        return Status::Err(ErrorCode::Unsupported, name + ": no RoCEv2 GID found (set STATOR_ROCE_GID_INDEX)");
+    }
+    ibv_gid g;
+    std::memset(&g, 0, sizeof(g));
+    if (ibv_query_gid(h->ctx, kIbPort, best, &g) != 0) {
+        const Status st = ib_err(*h, "ibv_query_gid", errno);
+        ib_destroy(*h);
+        return st;
+    }
+    std::memcpy(h->gid, g.raw, 16);
+    h->gid_index = best;
+    return Status::Ok();
+}
+
+Status ib_post_recv(IbHca& h, uint64_t wr_id) {
+    ibv_recv_wr wr;
+    std::memset(&wr, 0, sizeof(wr));
+    wr.wr_id   = wr_id;
+    wr.sg_list = nullptr;  // RDMA_WRITE_WITH_IMM: the WR only carries the immediate
+    wr.num_sge = 0;
+    ibv_recv_wr* bad = nullptr;
+    const int    rc  = ibv_post_recv(h.qp, &wr, &bad);
+    if (rc != 0) return ib_err(h, "ibv_post_recv", rc);
+    return Status::Ok();
+}
+
+// PD, MRs, CQ, RC QP (RESET -> INIT) and the pre-posted recv ring (posted before RTR: no RNR window).
+Status ib_create(IbHca& h, uint8_t* send_base, uint8_t* recv_base, uint64_t region_bytes) {
+    h.pd = ibv_alloc_pd(h.ctx);
+    if (h.pd == nullptr) return ib_err(h, "ibv_alloc_pd", errno);
+    h.send_mr = ibv_reg_mr(h.pd, send_base, static_cast<size_t>(region_bytes), IBV_ACCESS_LOCAL_WRITE);
+    if (h.send_mr == nullptr) return ib_err(h, "ibv_reg_mr(stage_send)", errno);
+    h.recv_mr = ibv_reg_mr(h.pd, recv_base, static_cast<size_t>(region_bytes),
+                           IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+    if (h.recv_mr == nullptr) return ib_err(h, "ibv_reg_mr(stage_recv)", errno);
+    h.cq = ibv_create_cq(h.ctx, kIbCqDepth, nullptr, nullptr, 0);
+    if (h.cq == nullptr) return ib_err(h, "ibv_create_cq", errno);
+
+    ibv_qp_init_attr ia;
+    std::memset(&ia, 0, sizeof(ia));
+    ia.send_cq             = h.cq;
+    ia.recv_cq             = h.cq;
+    ia.qp_type             = IBV_QPT_RC;
+    ia.sq_sig_all          = 0;
+    ia.cap.max_send_wr     = kIbSendDepth;
+    ia.cap.max_recv_wr     = kIbRecvDepth;
+    ia.cap.max_send_sge    = 1;
+    ia.cap.max_recv_sge    = 1;
+    ia.cap.max_inline_data = kIbInlineRequest;
+    h.qp = ibv_create_qp(h.pd, &ia);
+    if (h.qp == nullptr) {  // provider rejected the inline request: fall back to no inline
+        ia.cap.max_inline_data = 0;
+        h.qp = ibv_create_qp(h.pd, &ia);
+    }
+    if (h.qp == nullptr) return ib_err(h, "ibv_create_qp", errno);
+    h.max_inline = ia.cap.max_inline_data;  // actual value written back by the provider
+
+    ibv_qp_attr a;
+    std::memset(&a, 0, sizeof(a));
+    a.qp_state        = IBV_QPS_INIT;
+    a.pkey_index      = 0;
+    a.port_num        = kIbPort;
+    a.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+    int rc = ibv_modify_qp(h.qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+    if (rc != 0) return ib_err(h, "ibv_modify_qp(INIT)", rc);
+
+    for (uint32_t i = 0; i < kIbRecvDepth; ++i) {
+        Status st = ib_post_recv(h, i);
+        if (!st.ok()) return st;
+    }
+    std::random_device rd;
+    h.psn = static_cast<uint32_t>(rd()) & 0xFFFFFFu;
+    return Status::Ok();
+}
+
+// INIT -> RTR -> RTS with a RoCEv2 global route.
+Status ib_connect_qp(IbHca& h, const IbWire& r, int mtu) {
+    ibv_qp_attr a;
+    std::memset(&a, 0, sizeof(a));
+    a.qp_state                  = IBV_QPS_RTR;
+    a.path_mtu                  = static_cast<ibv_mtu>(mtu);
+    a.dest_qp_num               = r.qpn;
+    a.rq_psn                    = r.psn;
+    a.max_dest_rd_atomic        = 1;
+    a.min_rnr_timer             = 12;
+    a.ah_attr.is_global         = 1;
+    std::memcpy(a.ah_attr.grh.dgid.raw, r.gid, 16);
+    a.ah_attr.grh.sgid_index    = static_cast<uint8_t>(h.gid_index);
+    a.ah_attr.grh.hop_limit     = 64;
+    a.ah_attr.grh.traffic_class = 0;
+    a.ah_attr.grh.flow_label    = 0;
+    a.ah_attr.dlid              = r.lid;
+    a.ah_attr.sl                = 0;
+    a.ah_attr.src_path_bits     = 0;
+    a.ah_attr.port_num          = kIbPort;
+    int rc = ibv_modify_qp(h.qp, &a,
+                           IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
+                               IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER);
+    if (rc != 0) return ib_err(h, "ibv_modify_qp(RTR)", rc);
+
+    std::memset(&a, 0, sizeof(a));
+    a.qp_state      = IBV_QPS_RTS;
+    a.timeout       = 14;
+    a.retry_cnt     = 7;
+    a.rnr_retry     = 7;
+    a.sq_psn        = h.psn;
+    a.max_rd_atomic = 1;
+    rc = ibv_modify_qp(h.qp, &a,
+                       IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
+                           IBV_QP_MAX_QP_RD_ATOMIC);
+    if (rc != 0) return ib_err(h, "ibv_modify_qp(RTS)", rc);
+    return Status::Ok();
+}
+
+} // namespace
+#endif // STATOR_HAS_IBVERBS
+
+// =====================================================================================================================
+// Host emulation of the st_roce kernel (host-fallback builds only: STATOR_HAS_CUDA == 0)
+// =====================================================================================================================
+#if !STATOR_HAS_CUDA
+namespace {
+
+void store_relaxed_u64(uint64_t* p, uint64_t v) noexcept { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+void store_relaxed_u32(uint32_t* p, uint32_t v) noexcept { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+
+float host_bf16_to_f32(uint16_t b) noexcept {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float          f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+uint16_t host_f32_to_bf16_rn(float f) noexcept {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FFFu;  // canonical NaN (matches __float2bfloat16_rn)
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+Status host_collective(const roce::RoceKernelParams& p) {
+    roce::DoorbellCtrl* c = p.ctrl;
+    if ((load_relaxed_u32(&c->fault_flag) | load_relaxed_u32(&c->abort_flag) | load_relaxed_u32(&c->shutdown)) != 0) {
+        return Status::Err(ErrorCode::IoError, "RoceCollective: communicator faulted");
+    }
+    const uint64_t elem        = (p.op == roce::kRoceOpSumF32) ? 4 : 2;
+    const uint64_t chunk_elems = p.slot_bytes / elem;
+    const uint64_t nchunks     = (p.count + chunk_elems - 1) / chunk_elems;
+    const uint64_t base        = load_relaxed_u64(&c->dev_seq);
+    const auto*    src         = static_cast<const uint8_t*>(p.src);
+    auto*          dst         = static_cast<uint8_t*>(p.dst);
+    for (uint64_t ci = 0; ci < nchunks; ++ci) {
+        const uint64_t seq    = base + ci + 1;
+        const uint64_t slot   = seq % roce::kRoceSlots;
+        const uint64_t e0     = ci * chunk_elems;
+        const uint64_t n      = std::min(chunk_elems, p.count - e0);
+        const uint64_t nbytes = n * elem;
+        uint8_t*       ssend  = p.stage_send + slot * p.slot_bytes;
+        const uint8_t* srecv  = p.stage_recv + slot * p.slot_bytes;
+        std::memcpy(ssend, src + e0 * elem, static_cast<size_t>(nbytes));
+        std::atomic_thread_fence(std::memory_order_release);
+        store_relaxed_u64(&c->cmd_nbytes, nbytes);
+        store_relaxed_u32(&c->cmd_op, p.op);
+        store_relaxed_u32(&c->cmd_slot, static_cast<uint32_t>(slot));
+        store_relaxed_u32(&c->cmd_chunk_idx, static_cast<uint32_t>(ci));
+        store_relaxed_u32(&c->cmd_num_chunks, static_cast<uint32_t>(nchunks));
+        store_release_u64(&c->req_seq, seq);
+        const auto deadline = Clock::now() + std::chrono::nanoseconds(p.timeout_ns);
+        uint32_t   spins    = 0;
+        while (load_acquire_u64(&c->ack_seq) < seq) {
+            uint32_t code = 0;
+            if ((load_relaxed_u32(&c->abort_flag) | load_relaxed_u32(&c->shutdown)) != 0) {
+                code = roce::kRoceFaultAborted;
+            } else if (Clock::now() >= deadline) {
+                code = roce::kRoceFaultTimeout;
+            }
+            if (code != 0) {
+                store_relaxed_u32(&c->fault_code, code);
+                store_relaxed_u64(&c->fault_seq, seq);
+                store_release_u32(&c->fault_flag, 1);
+                return Status::Err(ErrorCode::IoError, "RoceCollective: doorbell wait failed at seq " +
+                                                           std::to_string(seq));
+            }
+            if (++spins > 256) std::this_thread::yield();
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        store_relaxed_u64(&c->dev_seq, seq);
+        const uint8_t* local = src + e0 * elem;
+        if (p.op == roce::kRoceOpGatherBF16) {
+            uint8_t* mine   = dst + (static_cast<uint64_t>(p.rank) * p.count + e0) * elem;
+            uint8_t* theirs = dst + (static_cast<uint64_t>(1 - p.rank) * p.count + e0) * elem;
+            std::memmove(mine, local, static_cast<size_t>(nbytes));
+            std::memcpy(theirs, srecv, static_cast<size_t>(nbytes));
+            continue;
+        }
+        uint8_t* out = dst + e0 * elem;
+        for (uint64_t i = 0; i < n; ++i) {
+            if (p.op == roce::kRoceOpSumF32) {
+                float a, b;
+                std::memcpy(&a, local + i * 4, 4);
+                std::memcpy(&b, srecv + i * 4, 4);
+                const float v0 = (p.rank == 0) ? a : b;  // fixed operand order: rank 0 + rank 1
+                const float v1 = (p.rank == 0) ? b : a;
+                const float s  = v0 + v1;
+                std::memcpy(out + i * 4, &s, 4);
+            } else {
+                uint16_t a, b;
+                std::memcpy(&a, local + i * 2, 2);
+                std::memcpy(&b, srecv + i * 2, 2);
+                const float    v0 = host_bf16_to_f32((p.rank == 0) ? a : b);
+                const float    v1 = host_bf16_to_f32((p.rank == 0) ? b : a);
+                const uint16_t s  = host_f32_to_bf16_rn(v0 + v1);
+                std::memcpy(out + i * 2, &s, 2);
+            }
+        }
+    }
+    return Status::Ok();
+}
+
+} // namespace
+#endif // !STATOR_HAS_CUDA
+
+// =====================================================================================================================
+// RoceCollective::Impl
+// =====================================================================================================================
+struct RoceCollective::Impl {
+    RoceConfig        cfg;
+    roce::RoceOptions opt;
+    int               rank         = 0;
+    uint64_t          slot_bytes   = 0;
+    uint64_t          region_bytes = 0;
+
+    // One pinned block: [DoorbellCtrl page | stage_send (kRoceSlots slots) | stage_recv (kRoceSlots slots)].
+    void*               block       = nullptr;
+    uint64_t            block_bytes = 0;
+    bool                block_cuda  = false;  // cudaHostAlloc'd (else posix_memalign)
+    bool                gpu_mapped  = false;  // device pointers below are valid
+    roce::DoorbellCtrl* ctrl        = nullptr;
+    uint8_t*            send_host   = nullptr;
+    uint8_t*            recv_host   = nullptr;
+    roce::DoorbellCtrl* ctrl_dev    = nullptr;
+    uint8_t*            send_dev    = nullptr;
+    uint8_t*            recv_dev    = nullptr;
+
+    roce::TcpControl                 tcp;      // control plane (IB path)
+    std::shared_ptr<LoopbackSession> session;  // control + data plane (loopback)
+#if defined(STATOR_HAS_IBVERBS)
+    IbState ib;
+#endif
+    std::vector<std::string> hca_names;
+
+    std::thread        proxy;
+    std::atomic<bool>  stop{false};
+    std::atomic<bool>  proxy_failed{false};
+    mutable std::mutex err_mu;
+    std::string        error;
+    std::mutex         ctl_mu;
+
+    Impl() = default;
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+    ~Impl();
+
+    Status   alloc_staging();
+    Status   connect();
+    Status   health() const;
+    Status   ctl_sendrecv(uint32_t tag, uint64_t aux, const void* s, uint64_t sn, void* r, uint64_t rn);
+    uint32_t ctl_timeout_ms() const noexcept { return std::max(opt.op_timeout_ms, opt.connect_timeout_ms); }
+    void     proxy_main();
+    Status   exchange(uint64_t seq, uint32_t slot, uint64_t nbytes);
+    void     fail(const std::string& msg);
+#if defined(STATOR_HAS_IBVERBS)
+    Status ib_connect();
+    Status ib_exchange(uint64_t seq, uint64_t offset, uint64_t nbytes);
+#endif
+};
+
+RoceCollective::Impl::~Impl() {
+    if (ctrl != nullptr) store_release_u32(&ctrl->shutdown, 1);  // in-flight kernels bail out
+    stop.store(true, std::memory_order_release);
+    if (proxy.joinable()) proxy.join();
+    if (session) {
+        loopback_leave(*session, rank);
+        session.reset();
+    }
+#if defined(STATOR_HAS_IBVERBS)
+    if (tcp.connected()) (void)tcp.sendrecv(kTagBye, 0, nullptr, 0, nullptr, 0, 2000);  // peer proxy stopped too
+    for (IbHca& h : ib.hcas) ib_destroy(h);
+    ib.hcas.clear();
+#endif
+    tcp.close();
+    if (block != nullptr) {
+#if STATOR_HAS_CUDA
+        if (block_cuda) {
+            (void)cudaFreeHost(block);
+        } else {
+            std::free(block);
+        }
+#else
+        std::free(block);
+#endif
+        block = nullptr;
+    }
+}
+
+Status RoceCollective::Impl::alloc_staging() {
+    region_bytes = opt.staging_bytes;
+    slot_bytes   = region_bytes / roce::kRoceSlots;
+    block_bytes  = roce::kRoceCtrlBytes + 2 * region_bytes;
+#if STATOR_HAS_CUDA
+    {
+        void*       p = nullptr;
+        cudaError_t e = cudaHostAlloc(&p, static_cast<size_t>(block_bytes), cudaHostAllocMapped | cudaHostAllocPortable);
+        if (e == cudaSuccess && p != nullptr) {
+            block      = p;
+            block_cuda = true;
+            void* d    = nullptr;
+            e          = cudaHostGetDevicePointer(&d, p, 0);
+            if (e == cudaSuccess && d != nullptr) {
+                gpu_mapped = true;
+                ctrl_dev   = static_cast<roce::DoorbellCtrl*>(d);
+                send_dev   = static_cast<uint8_t*>(d) + roce::kRoceCtrlBytes;
+                recv_dev   = send_dev + region_bytes;
+            } else {
+                (void)cudaGetLastError();
+            }
+        } else {
+            (void)cudaGetLastError();  // no device: host-only control plane (barrier / broadcast) still works
+        }
+    }
+#endif
+    if (block == nullptr) {
+        void* p = nullptr;
+        if (::posix_memalign(&p, 4096, static_cast<size_t>(block_bytes)) != 0 || p == nullptr) {
+            return Status::Err(ErrorCode::OutOfMemory, "RoceCollective: staging allocation failed");
+        }
+        block = p;
+    }
+    std::memset(block, 0, static_cast<size_t>(block_bytes));
+    ctrl      = new (block) roce::DoorbellCtrl();
+    send_host = static_cast<uint8_t*>(block) + roce::kRoceCtrlBytes;
+    recv_host = send_host + region_bytes;
+#if !STATOR_HAS_CUDA
+    gpu_mapped = true;  // host fallback: "device" pointers are host pointers
+    ctrl_dev   = ctrl;
+    send_dev   = send_host;
+    recv_dev   = recv_host;
+#endif
+    return Status::Ok();
+}
+
+Status RoceCollective::Impl::connect() {
+    if (cfg.loopback) {
+        return loopback_join(cfg.master_addr, cfg.master_port, rank, slot_bytes, recv_host, opt.connect_timeout_ms,
+                             &session);
+    }
+#if defined(STATOR_HAS_IBVERBS)
+    return ib_connect();
+#else
+    return Status::Err(ErrorCode::Unsupported, "RoceCollective: built without libibverbs");
+#endif
+}
+
+Status RoceCollective::Impl::health() const {
+    if (proxy_failed.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(err_mu);
+        return Status::Err(ErrorCode::IoError, "RoceCollective: proxy failed: " + error);
+    }
+    if (load_acquire_u32(&ctrl->fault_flag) != 0) {
+        return Status::Err(ErrorCode::IoError,
+                           "RoceCollective: GPU doorbell fault (code " +
+                               std::to_string(load_relaxed_u32(&ctrl->fault_code)) + " at seq " +
+                               std::to_string(load_relaxed_u64(&ctrl->fault_seq)) + ")");
+    }
+    if (load_acquire_u32(&ctrl->abort_flag) != 0) {
+        return Status::Err(ErrorCode::IoError, "RoceCollective: communicator aborted");
+    }
+    return Status::Ok();
+}
+
+Status RoceCollective::Impl::ctl_sendrecv(uint32_t tag, uint64_t aux, const void* s, uint64_t sn, void* r,
+                                          uint64_t rn) {
+    if (session) return loopback_sendrecv(*session, rank, tag, aux, s, sn, r, rn, ctl_timeout_ms());
+    return tcp.sendrecv(tag, aux, s, sn, r, rn, ctl_timeout_ms());
+}
+
+void RoceCollective::Impl::fail(const std::string& msg) {
+    {
+        std::lock_guard<std::mutex> lk(err_mu);
+        if (error.empty()) error = msg;
+    }
+    proxy_failed.store(true, std::memory_order_release);
+    store_release_u32(&ctrl->abort_flag, 1);  // spinning kernels exit with a fault instead of hanging
+}
+
+Status RoceCollective::Impl::exchange(uint64_t seq, uint32_t slot, uint64_t nbytes) {
+    const uint64_t off = static_cast<uint64_t>(slot) * slot_bytes;
+    if (session) {
+        return loopback_exchange(*session, rank, seq, off, send_host + off, nbytes, stop, opt.op_timeout_ms);
+    }
+#if defined(STATOR_HAS_IBVERBS)
+    return ib_exchange(seq, off, nbytes);
+#else
+    return Status::Err(ErrorCode::Unsupported, "RoceCollective: no data-plane transport");
+#endif
+}
+
+// CPU proxy: req_seq (GPU) -> transport exchange -> ack_seq (GPU). One chunk in flight at a time per rank.
+void RoceCollective::Impl::proxy_main() {
+    uint64_t   done       = load_acquire_u64(&ctrl->ack_seq);
+    uint32_t   spins      = 0;
+    auto       idle_start = Clock::now();
+    while (!stop.load(std::memory_order_acquire)) {
+        const uint64_t req = load_acquire_u64(&ctrl->req_seq);
+        if (req == done) {
+            if (spins < 4096) {
+                ++spins;
+                cpu_relax();
+                continue;
+            }
+            if (spins == 4096) {
+                ++spins;
+                idle_start = Clock::now();
+            }
+            if (Clock::now() - idle_start < std::chrono::milliseconds(2)) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            continue;
+        }
+        spins = 0;
+        if (req != done + 1) {
+            fail("doorbell protocol violation: req_seq " + std::to_string(req) + " after " + std::to_string(done));
+            return;
+        }
+        std::atomic_thread_fence(std::memory_order_acq_rel);  // doorbell -> cmd fields / staging payload
+        const uint64_t nbytes = load_relaxed_u64(&ctrl->cmd_nbytes);
+        const uint32_t slot   = load_relaxed_u32(&ctrl->cmd_slot);
+        if (nbytes == 0 || nbytes > slot_bytes || slot != static_cast<uint32_t>(req % roce::kRoceSlots)) {
+            fail("invalid doorbell command at seq " + std::to_string(req) + " (nbytes " + std::to_string(nbytes) +
+                 ", slot " + std::to_string(slot) + ")");
+            return;
+        }
+        const Status st = exchange(req, slot, nbytes);
+        if (!st.ok()) {
+            if (!stop.load(std::memory_order_acquire)) fail("seq " + std::to_string(req) + ": " + st.message);
+            return;
+        }
+        std::atomic_thread_fence(std::memory_order_acq_rel);  // peer payload visible before the ack
+        store_release_u64(&ctrl->ack_seq, req);
+        done = req;
+    }
+}
+
+#if defined(STATOR_HAS_IBVERBS)
+Status RoceCollective::Impl::ib_connect() {
+    const uint32_t tmo = opt.connect_timeout_ms;
+    Status         st  = tcp.rendezvous(rank, cfg.master_addr, cfg.master_port, tmo);
+    if (!st.ok()) return st;
+    uint64_t peer_slot = 0;
+    st = tcp.sendrecv(kTagConfig, 0, &slot_bytes, sizeof(slot_bytes), &peer_slot, sizeof(peer_slot), tmo);
+    if (!st.ok()) return st;
+    if (peer_slot != slot_bytes) {
+        return Status::Err(ErrorCode::InvalidArgument, "RoceCollective: ranks disagree on staging slot size (" +
+                                                           std::to_string(slot_bytes) + " vs " +
+                                                           std::to_string(peer_slot) + ")");
+    }
+
+    // Open the configured HCAs, probing the port-1 fallback ("...f0" -> "...f1") when one is absent / down.
+    std::vector<std::string> names;
+    st = roce::parse_hca_list(cfg.hca_list, &names);
+    if (!st.ok()) return st;
+    std::string open_errors;
+    for (const std::string& n : names) {
+        IbHca  h;
+        Status o = ib_open(n, opt.gid_index, &h);
+        if (!o.ok()) {
+            const std::string fb = roce::fallback_hca_name(n);
+            if (!fb.empty()) {
+                IbHca  h2;
+                Status o2 = ib_open(fb, opt.gid_index, &h2);
+                if (o2.ok()) {
+                    ib.hcas.push_back(std::move(h2));
+                    continue;
+                }
+                open_errors += o2.message + "; ";
+            }
+            open_errors += o.message + "; ";
+            continue;
+        }
+        ib.hcas.push_back(std::move(h));
+    }
+    if (!opt.stripe) {
+        while (ib.hcas.size() > 1) {
+            ib_destroy(ib.hcas.back());
+            ib.hcas.pop_back();
+        }
+    }
+    const uint32_t mine   = static_cast<uint32_t>(ib.hcas.size());
+    uint32_t       theirs = 0;
+    st = tcp.sendrecv(kTagHcaCount, 0, &mine, sizeof(mine), &theirs, sizeof(theirs), tmo);
+    if (!st.ok()) return st;
+    const uint32_t n = std::min(mine, theirs);
+    if (n == 0) {
+        return Status::Err(ErrorCode::Unsupported, "RoceCollective: no usable RoCE HCA (local " +
+                                                       std::to_string(mine) + ", peer " + std::to_string(theirs) +
+                                                       "): " + open_errors);
+    }
+    while (ib.hcas.size() > n) {
+        ib_destroy(ib.hcas.back());
+        ib.hcas.pop_back();
+    }
+
+    IbWire local[roce::kRoceMaxHcas]  = {};
+    IbWire remote[roce::kRoceMaxHcas] = {};
+    for (uint32_t i = 0; i < n; ++i) {
+        IbHca& h = ib.hcas[i];
+        st = ib_create(h, send_host, recv_host, region_bytes);
+        if (!st.ok()) return st;
+        local[i].qpn       = h.qp->qp_num;
+        local[i].psn       = h.psn;
+        local[i].rkey      = h.recv_mr->rkey;
+        local[i].mtu       = static_cast<uint32_t>(h.active_mtu);
+        local[i].lid       = h.lid;
+        local[i].recv_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(recv_host));
+        std::memcpy(local[i].gid, h.gid, 16);
+    }
+    st = tcp.sendrecv(kTagIbInfo, n, local, sizeof(local), remote, sizeof(remote), tmo);
+    if (!st.ok()) return st;
+    for (uint32_t i = 0; i < n; ++i) {
+        const int mtu = std::min({ib.hcas[i].active_mtu, static_cast<int>(remote[i].mtu), static_cast<int>(IBV_MTU_4096)});
+        st = ib_connect_qp(ib.hcas[i], remote[i], mtu);
+        if (!st.ok()) return st;
+        ib.remote[i] = remote[i];
+        hca_names.push_back(ib.hcas[i].name);
+    }
+    return tcp.barrier(tmo);  // both sides at RTS (recv rings posted) before the first RDMA write
+}
+
+Status RoceCollective::Impl::ib_exchange(uint64_t seq, uint64_t offset, uint64_t nbytes) {
+    const uint32_t         n    = static_cast<uint32_t>(ib.hcas.size());
+    const roce::StripePlan plan = roce::plan_stripes(nbytes, n, opt.stripe);
+    uint32_t need[roce::kRoceMaxHcas] = {0, 0};
+    uint32_t got[roce::kRoceMaxHcas]  = {0, 0};
+    for (uint32_t i = 0; i < n; ++i) {
+        got[i]                = ib.hcas[i].early_recv;
+        ib.hcas[i].early_recv = 0;
+    }
+    uint64_t part_off = offset;
+    for (uint32_t p = 0; p < plan.parts; ++p) {
+        IbHca& h = ib.hcas[p];
+        ibv_sge sge;
+        std::memset(&sge, 0, sizeof(sge));
+        sge.addr   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(send_host + part_off));
+        sge.length = static_cast<uint32_t>(plan.len[p]);
+        sge.lkey   = h.send_mr->lkey;
+        ibv_send_wr wr;
+        std::memset(&wr, 0, sizeof(wr));
+        wr.wr_id      = seq;
+        wr.sg_list    = &sge;
+        wr.num_sge    = 1;
+        wr.opcode     = IBV_WR_RDMA_WRITE_WITH_IMM;
+        wr.send_flags = IBV_SEND_SIGNALED;
+        if (roce::use_inline(plan.len[p], h.max_inline)) wr.send_flags |= IBV_SEND_INLINE;
+        wr.imm_data            = htonl(static_cast<uint32_t>(seq));
+        wr.wr.rdma.remote_addr = ib.remote[p].recv_addr + part_off;
+        wr.wr.rdma.rkey        = ib.remote[p].rkey;
+        ibv_send_wr* bad = nullptr;
+        const int    rc  = ibv_post_send(h.qp, &wr, &bad);
+        if (rc != 0) return ib_err(h, "ibv_post_send", rc);
+        need[p] = 1;  // the peer's plan for this seq is identical (same nbytes)
+        part_off += plan.len[p];
+    }
+    uint32_t   sends    = 0;
+    uint32_t   polls    = 0;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(opt.op_timeout_ms);
+    ibv_wc     wc[kIbPollBatch];
+    for (;;) {
+        bool complete = sends == plan.parts;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (got[i] > need[i]) {
+                return Status::Err(ErrorCode::IoError, ib.hcas[i].name + ": unexpected extra write for seq " +
+                                                           std::to_string(seq));
+            }
+            complete = complete && got[i] == need[i];
+        }
+        if (complete) return Status::Ok();
+        for (uint32_t i = 0; i < n; ++i) {
+            IbHca&    h = ib.hcas[i];
+            const int k = ibv_poll_cq(h.cq, kIbPollBatch, wc);
+            if (k < 0) return Status::Err(ErrorCode::IoError, h.name + ": ibv_poll_cq failed");
+            for (int j = 0; j < k; ++j) {
+                const ibv_wc& w = wc[j];
+                if (w.status != IBV_WC_SUCCESS) {
+                    return Status::Err(ErrorCode::IoError, h.name + ": completion error " +
+                                                               ibv_wc_status_str(w.status) + " (vendor_err " +
+                                                               std::to_string(w.vendor_err) + ")");
+                }
+                if (w.opcode == IBV_WC_RDMA_WRITE) {
+                    ++sends;
+                } else if (w.opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
+                    const uint32_t imm = ntohl(w.imm_data);
+                    if (imm == static_cast<uint32_t>(seq)) {
+                        ++got[i];
+                    } else if (imm == static_cast<uint32_t>(seq + 1)) {
+                        ++h.early_recv;
+                    } else {
+                        return Status::Err(ErrorCode::IoError, h.name + ": out-of-order imm " + std::to_string(imm) +
+                                                                   " at seq " + std::to_string(seq));
+                    }
+                    Status r = ib_post_recv(h, w.wr_id);  // replenish the recv ring immediately
+                    if (!r.ok()) return r;
+                } else {
+                    return Status::Err(ErrorCode::IoError, h.name + ": unexpected completion opcode");
+                }
+            }
+        }
+        if ((++polls & 1023u) == 0) {
+            if (stop.load(std::memory_order_acquire)) return Status::Err(ErrorCode::Cancelled, "proxy stopping");
+            if (Clock::now() >= deadline) {
+                return Status::Err(ErrorCode::IoError, "RDMA exchange timed out at seq " + std::to_string(seq));
+            }
+        }
+    }
+}
+#endif // STATOR_HAS_IBVERBS
+
+// =====================================================================================================================
+// RoceCollective
+// =====================================================================================================================
+RoceCollective::RoceCollective(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+RoceCollective::~RoceCollective() = default;
+
+Status RoceCollective::create(const RoceConfig& cfg, const roce::RoceOptions& opt,
+                              std::unique_ptr<RoceCollective>* out) {
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "RoceCollective::create: null out");
+    if (!roce::roce_v23_enabled()) {
+        return Status::Err(ErrorCode::Unsupported, "RoceCollective disabled by STATOR_NO_V23_ROCE=1");
+    }
+    Status st = roce::validate_config(cfg, opt);
+    if (!st.ok()) return st;
+#if !defined(STATOR_HAS_IBVERBS)
+    if (!cfg.loopback) {
+        return Status::Err(ErrorCode::Unsupported,
+                           "RoceCollective: RoCE data path requires libibverbs (built without STATOR_HAS_IBVERBS); "
+                           "only loopback mode is available");
+    }
+#endif
+    auto impl  = std::make_unique<Impl>();
+    impl->cfg  = cfg;
+    impl->opt  = opt;
+    impl->rank = cfg.rank;
+    st = impl->alloc_staging();
+    if (!st.ok()) return st;
+    st = impl->connect();
+    if (!st.ok()) return st;
+    try {
+        Impl* raw   = impl.get();
+        impl->proxy = std::thread([raw] { raw->proxy_main(); });
+    } catch (const std::exception& ex) {
+        return Status::Err(ErrorCode::IoError, std::string("RoceCollective: proxy thread: ") + ex.what());
+    }
+    out->reset(new RoceCollective(std::move(impl)));
+    return Status::Ok();
+}
+
+int      RoceCollective::rank() const noexcept { return impl_->rank; }
+bool     RoceCollective::loopback() const noexcept { return impl_->cfg.loopback; }
+uint64_t RoceCollective::slot_bytes() const noexcept { return impl_->slot_bytes; }
+bool     RoceCollective::gpu_ready() const noexcept { return impl_->gpu_mapped; }
+bool     RoceCollective::healthy() const noexcept { return impl_->health().ok(); }
+uint64_t RoceCollective::completed_seq() const noexcept { return load_acquire_u64(&impl_->ctrl->ack_seq); }
+std::vector<std::string> RoceCollective::hca_names() const { return impl_->hca_names; }
+uint32_t RoceCollective::num_hcas() const noexcept { return static_cast<uint32_t>(impl_->hca_names.size()); }
+
+std::string RoceCollective::last_error() const {
+    const Status st = impl_->health();
+    return st.ok() ? std::string() : st.message;
+}
+
+Status RoceCollective::submit(uint32_t op, const BufferView& src, const BufferView& dst, size_t count,
+                              CudaStream& stream) {
+    const char* what = (op == roce::kRoceOpSumF32)    ? "all_reduce_f32"
+                       : (op == roce::kRoceOpSumBF16) ? "all_reduce_bf16"
+                                                      : "all_gather_bf16";
+    const uint64_t elem     = (op == roce::kRoceOpSumF32) ? 4 : 2;
+    const uint64_t out_mult = (op == roce::kRoceOpGatherBF16) ? 2 : 1;
+    if (count == 0) return Status::Ok();
+    if (!src.valid() || !dst.valid()) return Status::Err(ErrorCode::InvalidArgument, std::string(what) + ": invalid buffer");
+    const uint64_t n = static_cast<uint64_t>(count);
+    if (n > src.size / elem) {
+        return Status::Err(ErrorCode::InvalidArgument, std::string(what) + ": count exceeds send buffer size");
+    }
+    if (n > dst.size / elem / out_mult) {
+        return Status::Err(ErrorCode::InvalidArgument, std::string(what) + ": count exceeds recv buffer size");
+    }
+    if (src.dev_addr % elem != 0 || dst.dev_addr % elem != 0) {
+        return Status::Err(ErrorCode::InvalidArgument, std::string(what) + ": buffer not element-aligned");
+    }
+    const uint64_t sbytes = n * elem;
+    const uint64_t dbytes = sbytes * out_mult;
+    const uint64_t s0 = src.dev_addr, d0 = dst.dev_addr;
+    if (s0 < d0 + dbytes && d0 < s0 + sbytes) {
+        const uint64_t in_place = d0 + ((op == roce::kRoceOpGatherBF16) ? static_cast<uint64_t>(impl_->rank) * sbytes : 0);
+        if (s0 != in_place) {
+            return Status::Err(ErrorCode::InvalidArgument, std::string(what) + ": partially overlapping buffers");
+        }
+    }
+    Status st = impl_->health();
+    if (!st.ok()) return st;
+    if (!impl_->gpu_mapped) {
+        return Status::Err(ErrorCode::Unsupported, std::string(what) + ": no CUDA device (staging not GPU-mapped)");
+    }
+    roce::RoceKernelParams p;
+    p.src        = src.dev_ptr<const void>();
+    p.dst        = dst.dev_ptr<void>();
+    p.count      = n;
+    p.stage_send = impl_->send_dev;
+    p.stage_recv = impl_->recv_dev;
+    p.ctrl       = impl_->ctrl_dev;
+    p.slot_bytes = impl_->slot_bytes;
+    p.timeout_ns = static_cast<uint64_t>(impl_->opt.op_timeout_ms) * 1000000ULL;
+    p.op         = op;
+    p.rank       = impl_->rank;
+#if STATOR_HAS_CUDA
+    return roce::launch_roce_collective(p, stream.raw_stream());
+#else
+    (void)stream;
+    return host_collective(p);
+#endif
+}
+
+Status RoceCollective::all_reduce_bf16(const BufferView& buf, size_t count, CudaStream& stream) {
+    return submit(roce::kRoceOpSumBF16, buf, buf, count, stream);
+}
+
+Status RoceCollective::all_reduce_f32(const BufferView& buf, size_t count, CudaStream& stream) {
+    return submit(roce::kRoceOpSumF32, buf, buf, count, stream);
+}
+
+Status RoceCollective::all_gather_bf16(const BufferView& send_buf, const BufferView& recv_buf, size_t send_count,
+                                       CudaStream& stream) {
+    return submit(roce::kRoceOpGatherBF16, send_buf, recv_buf, send_count, stream);
+}
+
+Status RoceCollective::all_reduce(const BufferView& send_buf, const BufferView& recv_buf, size_t count, DType dtype,
+                                  CudaStream& stream) {
+    if (dtype == DType::F32) return submit(roce::kRoceOpSumF32, send_buf, recv_buf, count, stream);
+    if (dtype == DType::BF16) return submit(roce::kRoceOpSumBF16, send_buf, recv_buf, count, stream);
+    return Status::Err(ErrorCode::Unsupported, "RoceCollective::all_reduce: dtype must be F32 or BF16");
+}
+
+Status RoceCollective::broadcast_from(void* buf, size_t bytes, int root) {
+    if (root != 0 && root != 1) return Status::Err(ErrorCode::InvalidArgument, "broadcast: root must be 0 or 1");
+    if (bytes > 0 && buf == nullptr) return Status::Err(ErrorCode::InvalidArgument, "broadcast_bytes: null buffer");
+    std::lock_guard<std::mutex> lk(impl_->ctl_mu);
+    const uint64_t n = static_cast<uint64_t>(bytes);
+    if (impl_->rank == root) return impl_->ctl_sendrecv(kTagBcast, n, buf, n, nullptr, 0);
+    return impl_->ctl_sendrecv(kTagBcast, n, nullptr, 0, buf, n);
+}
+
+Status RoceCollective::broadcast_bytes(void* buf, size_t bytes) { return broadcast_from(buf, bytes, 0); }
+
+Status RoceCollective::barrier() {
+    std::lock_guard<std::mutex> lk(impl_->ctl_mu);
+    return impl_->ctl_sendrecv(kTagBarrier, 0, nullptr, 0, nullptr, 0);
+}
+
+// =====================================================================================================================
+// CollectiveBackend::create_roce (declared in include/stator/collective.hpp; defined only here)
+// =====================================================================================================================
+Status CollectiveBackend::create_roce(const RoceConfig& cfg, std::unique_ptr<CollectiveBackend>* out) {
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "create_roce: null out");
+    std::unique_ptr<RoceCollective> rc;
+    Status st = RoceCollective::create(cfg, roce::options_from_env(), &rc);
+    if (!st.ok()) return st;
+    *out = std::move(rc);
+    return Status::Ok();
+}
+
+} // namespace stator
