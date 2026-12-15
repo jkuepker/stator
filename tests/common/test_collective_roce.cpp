@@ -632,6 +632,8 @@ void test_loopback_gpu(CudaDevice& dev) {
         CHECK_OK(dev.alloc_device(n * 2, 256, &bf));
         CHECK_OK(dev.alloc_device(n * 4, 256, &gat));
         CHECK_OK(dev.alloc_device(n * 4, 256, &outp));
+        // Wait for both ranks to complete synchronous cudaMalloc before either launches a spinning loopback kernel.
+        CHECK_OK(c.barrier());
 
         // f32 in place: rank0 k/4, rank1 k/4 + 1000 -> exact k/2 + 1000.
         std::vector<float> hf(n);
@@ -704,6 +706,8 @@ void test_loopback_gpu(CudaDevice& dev) {
         CHECK(c.all_reduce(f32.view(), outp.view(), 10, DType::F16, *s).code == ErrorCode::Unsupported);
         CHECK(c.healthy());
         seq_after[r] = c.completed_seq();
+        // Wait for both ranks to drain kernels before CudaBuffer destructors run synchronous cudaFree.
+        CHECK_OK(c.barrier());
     });
     // f32: 5 chunks, bf16: 3, gather: 3, out-of-place f32: 5 -> 16 doorbells per rank.
     CHECK(seq_after[0] == 16 && seq_after[1] == 16);

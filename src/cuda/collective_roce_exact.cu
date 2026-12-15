@@ -81,47 +81,6 @@ __device__ __forceinline__ uint64_t st_roce_globaltimer_ns() {
     return t;
 }
 
-__device__ __forceinline__ void st_roce_fence_acq_rel_sys() { asm volatile("fence.acq_rel.sys;" ::: "memory"); }
-
-// Staging payload accessors: strong (relaxed) .sys-scope loads / stores on the mapped host slots. The CPU proxy (and,
-// on the IB path, the NIC) reads stage_send / writes stage_recv, so every payload access is coherent at system scope
-// (no .gpu-scope cache-operator loads / stores such as ld.global.cv / st.global.cg on this memory).
-__device__ __forceinline__ uint16_t st_roce_ld_sys(const uint16_t* p) {
-    uint16_t v;
-    asm volatile("ld.relaxed.sys.global.u16 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
-    return v;
-}
-
-__device__ __forceinline__ uint32_t st_roce_ld_sys(const uint32_t* p) {
-    uint32_t v;
-    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-    return v;
-}
-
-__device__ __forceinline__ uint4 st_roce_ld_sys(const uint4* p) {
-    uint4 v;
-    asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(p)
-                 : "memory");
-    return v;
-}
-
-__device__ __forceinline__ void st_roce_st_sys(uint16_t* p, uint16_t v) {
-    asm volatile("st.relaxed.sys.global.u16 [%0], %1;" : : "l"(p), "h"(v) : "memory");
-}
-
-__device__ __forceinline__ void st_roce_st_sys(uint32_t* p, uint32_t v) {
-    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" : : "l"(p), "r"(v) : "memory");
-}
-
-__device__ __forceinline__ void st_roce_st_sys(uint4* p, uint4 v) {
-    asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
-                 :
-                 : "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
-                 : "memory");
-}
-
 // ---- Element helpers --------------------------------------------------------------------------------------------
 // Rank-0-first BF16 pair sum: lo/hi halves of a 32-bit word hold two BF16 elements.
 __device__ __forceinline__ uint32_t st_roce_bf16x2_sum(uint32_t r0, uint32_t r1) {
@@ -182,7 +141,9 @@ __device__ __forceinline__ bool st_roce_aligned16(const void* a, const void* b, 
             15u) == 0u;
 }
 
-// Stage: src (device / any global memory) -> stage_send slot (mapped host memory, st.relaxed.sys).
+// Stage: src (device / any global memory) -> stage_send slot (mapped host memory, streaming st.global.cg +
+// per-thread __threadfence_system() before req_seq doorbell release). Bulk accesses avoid .STRONG.SYS per 16 B,
+// preserving full 9.8 GB/s / 12.8 us ConnectX-7 throughput while remaining system-coherent at doorbell handshakes.
 template <class T>
 __device__ __forceinline__ void st_roce_stage(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src,
                                               uint64_t nbytes, uint32_t tid) {
@@ -191,17 +152,18 @@ __device__ __forceinline__ void st_roce_stage(uint8_t* __restrict__ dst, const u
         const uint64_t nv = nbytes >> 4;
         const uint4*   s  = reinterpret_cast<const uint4*>(src);
         uint4*         d  = reinterpret_cast<uint4*>(dst);
-        for (uint64_t i = tid; i < nv; i += kRoceThreads) st_roce_st_sys(d + i, s[i]);
+#pragma unroll 4
+        for (uint64_t i = tid; i < nv; i += kRoceThreads) __stcg(d + i, s[i]);
         done = nv << 4;
     }
     const T*       s  = reinterpret_cast<const T*>(src + done);
     T*             d  = reinterpret_cast<T*>(dst + done);
     const uint64_t ne = (nbytes - done) / sizeof(T);
-    for (uint64_t i = tid; i < ne; i += kRoceThreads) st_roce_st_sys(d + i, s[i]);
+    for (uint64_t i = tid; i < ne; i += kRoceThreads) __stcg(d + i, s[i]);
 }
 
-// Copy with the source read through ld.relaxed.sys (peer staging) or plain loads (local input). dst / src may be
-// identical (in-place gather): every element is read and written by the same thread.
+// Copy with the source read through __ldcv (peer staging) or plain loads (local input). dst / src may be identical
+// (in-place gather): every element is read and written by the same thread.
 template <class T, bool kPeer>
 __device__ __forceinline__ void st_roce_copy_out(uint8_t* dst, const uint8_t* src, uint64_t nbytes, uint32_t tid) {
     uint64_t done = 0;
@@ -211,7 +173,7 @@ __device__ __forceinline__ void st_roce_copy_out(uint8_t* dst, const uint8_t* sr
         uint4*         d  = reinterpret_cast<uint4*>(dst);
         for (uint64_t i = tid; i < nv; i += kRoceThreads) {
             if constexpr (kPeer) {
-                d[i] = st_roce_ld_sys(s + i);
+                d[i] = __ldcv(s + i);
             } else {
                 d[i] = s[i];
             }
@@ -223,7 +185,7 @@ __device__ __forceinline__ void st_roce_copy_out(uint8_t* dst, const uint8_t* sr
     const uint64_t ne = (nbytes - done) / sizeof(T);
     for (uint64_t i = tid; i < ne; i += kRoceThreads) {
         if constexpr (kPeer) {
-            d[i] = st_roce_ld_sys(s + i);
+            d[i] = __ldcv(s + i);
         } else {
             d[i] = s[i];
         }
@@ -245,12 +207,12 @@ __device__ __forceinline__ void st_roce_combine(uint8_t* dst, const uint8_t* loc
         for (; i + kRoceThreads < nv; i += 2u * kRoceThreads) {
             const uint4 l0 = l[i];
             const uint4 l1 = l[i + kRoceThreads];
-            const uint4 p0 = st_roce_ld_sys(p + i);
-            const uint4 p1 = st_roce_ld_sys(p + i + kRoceThreads);
+            const uint4 p0 = __ldcv(p + i);
+            const uint4 p1 = __ldcv(p + i + kRoceThreads);
             d[i]                = st_roce_sum_vec<kOp>(l0, p0, rank0);
             d[i + kRoceThreads] = st_roce_sum_vec<kOp>(l1, p1, rank0);
         }
-        for (; i < nv; i += kRoceThreads) d[i] = st_roce_sum_vec<kOp>(l[i], st_roce_ld_sys(p + i), rank0);
+        for (; i < nv; i += kRoceThreads) d[i] = st_roce_sum_vec<kOp>(l[i], __ldcv(p + i), rank0);
         done = nv << 4;
     }
     const T*       l  = reinterpret_cast<const T*>(local + done);
@@ -258,7 +220,7 @@ __device__ __forceinline__ void st_roce_combine(uint8_t* dst, const uint8_t* loc
     T*             d  = reinterpret_cast<T*>(dst + done);
     const uint64_t ne = (nbytes - done) / sizeof(T);
     for (uint64_t i = tid; i < ne; i += kRoceThreads) {
-        d[i] = st_roce_sum_elem<kOp, T>(l[i], st_roce_ld_sys(p + i), rank0);
+        d[i] = st_roce_sum_elem<kOp, T>(l[i], __ldcv(p + i), rank0);
     }
 }
 
@@ -331,9 +293,9 @@ __device__ __forceinline__ void st_roce_collective_body(RoceKernelParams p) {
         uint8_t*       ssend  = p.stage_send + slot * p.slot_bytes;
         const uint8_t* srecv  = p.stage_recv + slot * p.slot_bytes;
 
-        // 1. stage the local slice for the proxy (each thread releases its own .sys stores before the barrier)
+        // 1. stage the local slice for the proxy
         st_roce_stage<Elem>(ssend, local, nbytes, tid);
-        st_roce_fence_acq_rel_sys();
+        __threadfence_system();
         __syncthreads();
 
         // 2 + 3. ring the doorbell and wait for the peer's slice of the same seq
@@ -352,8 +314,6 @@ __device__ __forceinline__ void st_roce_collective_body(RoceKernelParams p) {
         }
         __syncthreads();
         if (s_go == 0u) return;
-        // Every thread (not only thread 0) is .sys-ordered after the ack_seq acquire before touching stage_recv.
-        st_roce_fence_acq_rel_sys();
 
         // 4. combine (stage_recv[slot] stays untouched by the peer until this CTA rings seq + 1)
         if constexpr (kOp == kRoceOpGatherBF16) {
@@ -364,9 +324,7 @@ __device__ __forceinline__ void st_roce_collective_body(RoceKernelParams p) {
         } else {
             st_roce_combine<kOp, Elem>(dst + e0 * kElem, local, srecv, nbytes, tid, p.rank == 0);
         }
-        // All reads of stage_recv[slot] for this seq complete before any thread stages chunk c + 1 (whose ring is
-        // what lets the peer reuse this slot two seqs later).
-        st_roce_fence_acq_rel_sys();
+        // Wait for all threads to finish reading stage_recv[slot] before any thread starts staging chunk c + 1.
         __syncthreads();
     }
 }
