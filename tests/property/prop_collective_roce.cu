@@ -422,6 +422,7 @@ void graph_rank(Fabric& f, int r, uint32_t op, uint64_t count, uint32_t replays,
     GR_OK(e.stream->copy_h2d_async(work, zeros.data(), bytes));
     GR_OK(e.comm->all_reduce(work, work, count, dt, *e.stream));
     GR_OK(e.stream->synchronize());
+    GR_OK(e.comm->barrier());  // keep 1-GPU stream capture separate from peer's warmup kernel
 
     cudaGraph_t     graph = nullptr;
     cudaGraphExec_t exec  = nullptr;
@@ -445,6 +446,7 @@ void graph_rank(Fabric& f, int r, uint32_t op, uint64_t count, uint32_t replays,
         run->error = std::string("cudaGraphInstantiate: ") + cudaGetErrorString(ce);
         return;
     }
+    GR_OK(e.comm->barrier());  // neither rank calls cudaGraphInstantiate/Destroy while peer launches spinning kernel
 
     std::vector<uint8_t> in[2];
     run->graph_out.assign(replays, {});
@@ -470,6 +472,7 @@ void graph_rank(Fabric& f, int r, uint32_t op, uint64_t count, uint32_t replays,
     run->burst_out.assign(bytes, 0);
     GR_OK(e.stream->copy_d2h_async(run->burst_out.data(), gout, bytes));
     GR_OK(e.stream->synchronize());
+    GR_OK(e.comm->barrier());  // drain peer's burst graph before synchronous cudaGraphExecDestroy
     (void)cudaGraphExecDestroy(exec);
 }
 
