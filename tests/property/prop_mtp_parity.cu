@@ -5205,6 +5205,8 @@ void prop_v22_prompt_lookup() {
 
 namespace stator::qwen4 {
 void qw4_v22_prompt_lookup_counts_for_test(uint64_t* lookup_steps, uint64_t* catchup_rows, bool reset = false) noexcept;
+void qw4_v23_tree_counts_for_test(uint64_t* tree_steps, uint64_t* off_chain_wins, uint64_t* probes,
+                                  uint64_t* catchup_rows, bool reset) noexcept;
 } // namespace stator::qwen4
 
 namespace {
@@ -5294,6 +5296,8 @@ void prop_v22_prompt_lookup_engine() {
 
     {
         EnvGuard lu1("STATOR_NO_V22_PROMPT_LOOKUP", "1");
+        uint64_t tree_catch = 0u;
+        qw4_v23_tree_counts_for_test(nullptr, nullptr, nullptr, nullptr, /*reset=*/true);
         bool eq_rb = true;
         for (size_t i = 0; i < prompts.size(); ++i) {
             const Wave w = run_wave(*mtp, {prompts[i]}, {kToks}, false);
@@ -5301,11 +5305,235 @@ void prop_v22_prompt_lookup_engine() {
         }
         uint64_t rb_steps = 0u, rb_catch = 0u;
         qw4_v22_prompt_lookup_counts_for_test(&rb_steps, &rb_catch, /*reset=*/true);
-        chk(eq_rb && rb_steps == 0u && rb_catch == 0u,
-            "STATOR_NO_V22_PROMPT_LOOKUP=1 (live): T=0 tokens == --spec off and 0 lookup steps (%" PRIu64 "/%" PRIu64 ")",
-            rb_steps, rb_catch);
+        qw4_v23_tree_counts_for_test(nullptr, nullptr, nullptr, &tree_catch, /*reset=*/true);
+        // v23: off-chain tree wins hand their non-MTP rows to the same catch-up replay; with lookup off every replayed
+        // row must come from a tree step (none from lookup).
+        chk(eq_rb && rb_steps == 0u && rb_catch <= tree_catch,
+            "STATOR_NO_V22_PROMPT_LOOKUP=1 (live): T=0 tokens %s --spec off, 0 lookup steps (%" PRIu64 "), catch-up rows "
+            "%" PRIu64 " <= v23 tree catch-up rows %" PRIu64,
+            eq_rb ? "==" : "!=", rb_steps, rb_catch, tree_catch);
     }
     mtp->stop();
+}
+
+} // namespace
+
+namespace stator::qwen4 {
+void     qw4_v23_tree_counts_for_test(uint64_t* tree_steps, uint64_t* off_chain_wins, uint64_t* probes,
+                                      uint64_t* catchup_rows, bool reset) noexcept;
+uint64_t qw4_v23_tree_scratch_bytes_for_test(const Qwen4Engine& eng) noexcept;
+} // namespace stator::qwen4
+
+namespace {
+
+// =================================================================================================================
+// 23. (GPU, Qwen4 bundle) v23 confidence-adaptive tree speculation wired into Qwen4Engine (SpecMode::Mtp):
+//   * T = 0 tokens with the tree path == --spec off token for token (G1), with the natural confidence gates
+//     (p1 < 0.80 && p2 >= 0.15) AND with STATOR_TEST_V23_TREE_FORCE=1 (branch at depth 1 on every MTP step: non-vacuous
+//     tree_steps > 0 on any bundle) / =2 (top-1 <-> top-2 swapped: exercises off-chain wins, KV compaction, GDN commit
+//     replay, QSA recompress and the MTP lookup catch-up).
+//   * prefix-cache resume + slot recycling after tree steps (cached prefix pages, c = 4 serial spec_step on all slots)
+//     keep T = 0 parity: no stale KV / GDN branch residue.
+//   * STATOR_NO_V23_TREE_SPEC=1 (live) => 0 tree steps and the same tokens; the env is restored afterwards.
+//   * Mode B (T > 0, unfiltered) tree steps: seeded output is deterministic and finite.
+// =================================================================================================================
+struct V23Counts {
+    uint64_t steps = 0, off_chain = 0, probes = 0, catchup = 0;
+};
+
+V23Counts v23_counts(bool reset) {
+    V23Counts c;
+    qw4_v23_tree_counts_for_test(&c.steps, &c.off_chain, &c.probes, &c.catchup, reset);
+    return c;
+}
+
+Status v23_open_engine(const std::string& bundle, stator::SpecMode spec, bool prefix_cache,
+                       std::unique_ptr<Qwen4Engine>* out) {
+    stator::EngineConfig c;
+    c.model_path          = bundle;
+    c.family              = stator::ModelFamily::Qwen4;
+    c.max_model_len       = 1024;
+    c.max_num_seqs        = 4;
+    c.prefill_chunk       = 64;
+    c.ram_cache_max_bytes = 256ULL << 20;
+    c.enable_prefix_cache = prefix_cache;
+    c.spec.mode           = spec;
+    c.spec.max_draft_k    = 7;
+    stator::BundleInfo info;
+    Status st = stator::peek_bundle_info(c.model_path, &info);
+    if (!st.ok()) {
+        return st;
+    }
+    st = Qwen4Engine::create(c, info, out);
+    if (!st.ok()) {
+        return st;
+    }
+    return (*out)->start();
+}
+
+// One request (T = 0 greedy unless `temp` > 0, ignore_eos, max_tokens) -> tokens + final metrics.
+std::vector<int32_t> v23_run_one(stator::Engine& e, const std::vector<int32_t>& prompt, uint32_t max_toks, float temp,
+                                 stator::RequestMetrics* metrics) {
+    Collector                 col;
+    stator::GenerationRequest req;
+    req.request_id           = ++g_req_id;
+    req.prompt_tokens        = prompt;
+    req.sampling.temperature = temp;
+    req.sampling.max_tokens  = max_toks;
+    req.sampling.ignore_eos  = true;
+    if (temp > 0.0f) {
+        req.sampling.has_seed = true;
+        req.sampling.seed     = 0x5EED0000F00DULL ^ prompt.size();
+    }
+    std::vector<int32_t> out;
+    if (e.submit(std::move(req), col.cb()).ok() && col.wait_done(300)) {
+        std::lock_guard<std::mutex> lk(col.m);
+        out = col.toks;
+        if (metrics != nullptr) *metrics = col.metrics;
+    }
+    return out;
+}
+
+void prop_v23_tree_spec_engine() {
+    section("23. v23 TREE_SPEC engine: depth-1 top-2 tree verify -- T = 0 spec mtp == spec off, prefix cache, rollback");
+    std::string bundle;
+    if (!find_qwen4_bundle(&bundle)) {
+        std::printf("  SKIP: no Qwen4 bundle ($STATOR_QWEN4_FIXTURE_DIR/tiny.stator or $STATOR_QWEN4_BUNDLE)\n");
+        return;
+    }
+    std::printf("  bundle: %s\n", bundle.c_str());
+    constexpr uint32_t                kToks = 48u;
+    std::vector<std::vector<int32_t>> prompts, ref;
+    std::vector<int32_t>              pre_a, pre_b; // share a 64-token-aligned prefix (prefix-cache snapshot at 64)
+    std::vector<int32_t>              ref_a, ref_b;
+    {
+        std::unique_ptr<Qwen4Engine> off;
+        const Status                 st = v23_open_engine(bundle, stator::SpecMode::Off, /*prefix_cache=*/false, &off);
+        if (!st.ok() || !off) {
+            chk(false, "spec-off engine create/start: %s", st.message.c_str());
+            return;
+        }
+        const uint32_t vocab = off->config().vocab;
+        const int32_t  eos   = off->config().eos_id;
+        for (uint32_t len : {9u, 30u, 61u}) prompts.push_back(v18_prompt(len, vocab, eos, false));
+        for (uint32_t len : {44u, 90u}) prompts.push_back(v18_prompt(len, vocab, eos, true));
+        pre_a = v18_prompt(100u, vocab, eos, false);
+        pre_b = pre_a;
+        pre_b.resize(70u);
+        for (int32_t t : v18_prompt(17u, vocab, eos, false)) pre_b.push_back(t);
+        for (const auto& p : prompts) ref.push_back(run_wave(*off, {p}, {kToks}, false).toks[0]);
+        ref_a = run_wave(*off, {pre_a}, {kToks}, false).toks[0];
+        ref_b = run_wave(*off, {pre_b}, {kToks}, false).toks[0];
+        off->stop();
+    }
+
+    EnvGuard                     rb0("STATOR_NO_V23_TREE_SPEC", nullptr);
+    EnvGuard                     fc0("STATOR_TEST_V23_TREE_FORCE", nullptr);
+    EnvGuard                     kc0("STATOR_TEST_V18_MTP_K_CYCLE", nullptr);
+    std::unique_ptr<Qwen4Engine> on;
+    {
+        const Status st = v23_open_engine(bundle, stator::SpecMode::Mtp, /*prefix_cache=*/true, &on);
+        if (!st.ok() || !on) {
+            std::printf("  SKIP: spec-mtp engine unavailable on this bundle (%s)\n", st.message.c_str());
+            return;
+        }
+    }
+    chk(qw4_v23_tree_scratch_bytes_for_test(*on) == 0u, "tree scratch is lazy: 0 bytes before the first MTP step");
+    auto all_eq = [&](const char* tag) {
+        bool ok = true;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            const Wave w = run_wave(*on, {prompts[i]}, {kToks}, false);
+            const bool m = all_match(w, {ref[i]}, {kToks});
+            if (!m) std::printf("    ! %s: prompt %zu diverged from spec off\n", tag, i);
+            ok = ok && m;
+        }
+        return ok;
+    };
+
+    // (a) natural confidence gates (default).
+    (void)v23_counts(true);
+    const bool      eq_nat = all_eq("v23 default gates");
+    const V23Counts c_nat  = v23_counts(true);
+    chk(eq_nat, "v23 default (natural p1 < 0.80 && p2 >= 0.15 gates): T=0 tokens == spec off across %zu prompts "
+                "(tree_steps=%" PRIu64 ", off_chain=%" PRIu64 ", probes=%" PRIu64 ", catchup_rows=%" PRIu64 ")",
+        prompts.size(), c_nat.steps, c_nat.off_chain, c_nat.probes, c_nat.catchup);
+    const uint64_t scratch = qw4_v23_tree_scratch_bytes_for_test(*on);
+    chk(scratch > 0u && scratch <= (8ull << 20),
+        "lazy tree scratch allocated on first tree-eligible step: %" PRIu64 " bytes (2 GDN branch slots + PLE / QSA "
+        "per-leaf rings, <= 8 MiB)", scratch);
+
+    // (b) forced depth-1 branching on every MTP step: non-vacuous on any bundle.
+    {
+        EnvGuard        fc("STATOR_TEST_V23_TREE_FORCE", "1");
+        const bool      eq = all_eq("forced tree");
+        const V23Counts c  = v23_counts(true);
+        chk(eq && c.steps > 0u,
+            "STATOR_TEST_V23_TREE_FORCE=1: T=0 tokens == spec off, non-vacuous tree_steps=%" PRIu64 " (off_chain=%" PRIu64
+            ", probes=%" PRIu64 ", catchup_rows=%" PRIu64 ")", c.steps, c.off_chain, c.probes, c.catchup);
+    }
+    // (c) forced + swapped (sibling carries the MTP top-1): off-chain wins, compaction, catch-up.
+    {
+        EnvGuard        fc("STATOR_TEST_V23_TREE_FORCE", "2");
+        const bool      eq = all_eq("forced swapped tree");
+        const V23Counts c  = v23_counts(true);
+        chk(eq && c.steps > 0u,
+            "STATOR_TEST_V23_TREE_FORCE=2 (swapped siblings): T=0 tokens == spec off, tree_steps=%" PRIu64
+            ", off_chain_wins=%" PRIu64 ", catchup_rows=%" PRIu64, c.steps, c.off_chain, c.catchup);
+        EnvGuard        kc("STATOR_TEST_V18_MTP_K_CYCLE", "1");
+        const bool      eq1 = all_eq("forced swapped tree K=1");
+        const V23Counts c1  = v23_counts(true);
+        chk(eq1 && c1.steps > 0u,
+            "STATOR_TEST_V23_TREE_FORCE=2 + K-cycle 1 (R = 3 trees, deferred MTP row): T=0 == spec off, tree_steps=%" PRIu64
+            ", off_chain_wins=%" PRIu64, c1.steps, c1.off_chain);
+    }
+    // (d) prefix-cache resume + recycled slots after tree verify / KV compaction / GDN tree commit.
+    {
+        EnvGuard               fc("STATOR_TEST_V23_TREE_FORCE", "2");
+        stator::RequestMetrics m1{}, m2{}, m3{};
+        const auto             a1 = v23_run_one(*on, pre_a, kToks, 0.0f, &m1);
+        const auto             a2 = v23_run_one(*on, pre_a, kToks, 0.0f, &m2); // snapshot hit at 64
+        const auto             b1 = v23_run_one(*on, pre_b, kToks, 0.0f, &m3); // shares the 64-token prefix
+        const V23Counts        c  = v23_counts(true);
+        const bool eq = prefix_equal(a1, ref_a, kToks) && prefix_equal(a2, ref_a, kToks) && prefix_equal(b1, ref_b, kToks);
+        chk(eq && m2.cached_tokens >= 64u && m3.cached_tokens >= 64u && c.steps > 0u,
+            "prefix cache after tree steps: cold / warm (%u cached) / shared-prefix (%u cached) T=0 == spec off, "
+            "tree_steps=%" PRIu64, m2.cached_tokens, m3.cached_tokens, c.steps);
+        EnvGuard   ab("STATOR_NO_V08_MTP_AUTO_BATCH", "1"); // keep all 4 concurrent requests on serial spec_step
+        const Wave w4 = run_wave(*on, {prompts[0], pre_a, prompts[3], pre_b}, {kToks, kToks, kToks, kToks}, true);
+        const V23Counts c4 = v23_counts(true);
+        chk(all_match(w4, {ref[0], ref_a, ref[3], ref_b}, {kToks, kToks, kToks, kToks}) && c4.steps > 0u,
+            "c=4 staggered serial spec_step on recycled slots (+ prefix hits) with forced trees: T=0 == spec off "
+            "(tree_steps=%" PRIu64 ")", c4.steps);
+    }
+    // (e) live rollback: STATOR_NO_V23_TREE_SPEC=1 (even with the force hook set) => linear path only.
+    {
+        EnvGuard        fc("STATOR_TEST_V23_TREE_FORCE", "1");
+        EnvGuard        rb("STATOR_NO_V23_TREE_SPEC", "1");
+        const bool      eq = all_eq("tree rollback");
+        const V23Counts c  = v23_counts(true);
+        chk(eq && c.steps == 0u && c.probes == 0u,
+            "STATOR_NO_V23_TREE_SPEC=1 (live): T=0 tokens == spec off and 0 tree steps / probes (%" PRIu64 "/%" PRIu64 ")",
+            c.steps, c.probes);
+    }
+    {
+        const bool eq = all_eq("tree re-enabled");
+        chk(eq && std::getenv("STATOR_NO_V23_TREE_SPEC") == nullptr && std::getenv("STATOR_TEST_V23_TREE_FORCE") == nullptr,
+            "env restored after the rollback round trip: T=0 tokens == spec off");
+        (void)v23_counts(true);
+    }
+    // (f) Mode B (T > 0, unfiltered target): forced tree steps keep seeded output deterministic and finite.
+    {
+        EnvGuard                   fc("STATOR_TEST_V23_TREE_FORCE", "1");
+        const std::vector<int32_t> t1 = v23_run_one(*on, prompts[1], 24u, 0.9f, nullptr);
+        const std::vector<int32_t> t2 = v23_run_one(*on, prompts[1], 24u, 0.9f, nullptr);
+        const V23Counts            c  = v23_counts(true);
+        bool in_vocab = true;
+        for (int32_t t : t1) in_vocab = in_vocab && t >= 0 && static_cast<uint32_t>(t) < on->config().vocab;
+        chk(t1.size() == 24u && t1 == t2 && in_vocab,
+            "Mode B (T=0.9, top_p=1) forced trees: identical seeded output, %zu in-vocab tokens (tree_steps=%" PRIu64 ")",
+            t1.size(), c.steps);
+    }
+    on->stop();
 }
 
 } // namespace
@@ -5411,6 +5639,7 @@ int main(int argc, char** argv) {
     prop_v21_head_r1();
     prop_v21_head_r1_engine();
     prop_v22_prompt_lookup_engine();
+    prop_v23_tree_spec_engine();
 
     print_summary();
     std::printf("%s\n", g_failures == 0 ? "PASSED" : "FAILED");

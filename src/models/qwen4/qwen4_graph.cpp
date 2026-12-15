@@ -12,6 +12,7 @@
 #include "qwen4_cuda_graph.hpp"
 #include "qwen4_mtp_opt.hpp"
 #include "qwen4_state_codec.hpp"
+#include "qwen4_tree_spec.hpp"
 #include "qwen4_weights.hpp"
 #include "kernels/qw4_fp8row_dispatch.hpp"
 #include "kernels/qw4_nvfp4_dispatch.hpp"
@@ -99,6 +100,15 @@ struct PassReq {
     BufferView       tail_override;
     BufferView       krow_keep;
     DebugForwardResult* decisions = nullptr;
+    // v23 tree verify (Mode::Verify only; nullptr => the row-order verify): host copy of the canonical TreePlan whose
+    // device image is `tree_plan` (rows 0 .. tree_chain - 1 = the main chain in row order, rows >= tree_chain = leaves
+    // hanging off the chain). Row r sits at logical position pos0 + depth[r]. The pass also enqueues the tree verdict.
+    const TreePlan*  tree        = nullptr;
+    BufferView       tree_plan;
+    uint32_t         tree_chain  = 0;
+    float            tree_temp   = 0.0f;   // > 0: Mode B verdict on the [R, V] logits; else greedy targets
+    uint64_t         tree_seed   = 0;
+    uint32_t         tree_offset = 0;
 };
 
 // Teacher-forced log-softmax row -> top-k entries (+ the actual token when outside the top-k).
@@ -179,6 +189,21 @@ std::atomic<uint64_t> g_v22_mtp_prefill_kv_only_calls{0};
 std::atomic<uint64_t> g_v22_mtp_prefill_full_calls{0};
 std::atomic<uint64_t> g_v22_prompt_lookup_steps{0};
 std::atomic<uint64_t> g_v22_prompt_lookup_catchup_rows{0};
+// v23 TREE_SPEC observability (test-only reads via qw4_v23_tree_counts_for_test): branched tree verify steps, steps
+// whose winning path left the main chain, exact depth-1 top-2 probes, and MTP rows handed to the lookup catch-up.
+std::atomic<uint64_t> g_v23_tree_steps{0};
+std::atomic<uint64_t> g_v23_tree_off_chain_wins{0};
+std::atomic<uint64_t> g_v23_tree_probes{0};
+std::atomic<uint64_t> g_v23_tree_catchup_rows{0};
+
+// Test-only (STATOR_TEST_V23_TREE_FORCE, re-read per step): "1" branches at depth 1 whenever the draft has a distinct
+// runner-up (probability gates bypassed), "2" additionally swaps the top-1 / top-2 tokens so the sibling row carries
+// the MTP top-1 (exercises off-chain wins). Verification stays exact, so T = 0 parity must hold in every mode.
+uint32_t tree_force_mode_v23() noexcept {
+    const char* v = std::getenv("STATOR_TEST_V23_TREE_FORCE");
+    if (v == nullptr || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return 0u;
+    return v[0] == '2' ? 2u : 1u;
+}
 
 // Test-only engine -> Impl registry (Qwen4Engine::impl_ is private; the *_for_test hooks below look engines up here).
 // Registered in Qwen4Engine::Qwen4Engine, removed in ~Qwen4Engine.
@@ -296,6 +321,20 @@ struct Qwen4Engine::Impl {
     std::vector<FullLayerKVViews> kvv;   // per KV plane (full layers [+ MTP]), refreshed per pass (no allocation)
     std::vector<uint32_t>         ple_row_ids;
     std::vector<float>            host_q;   // T>0 draft distribution scratch [V]
+
+    // v23 TREE_SPEC scratch: allocated lazily on the first tree-eligible MTP step (OomGuard-checked, tracked like every
+    // other scratch buffer, freed with the engine). Engine-global: the worker serialises spec steps (exec_mu) and nothing
+    // in it survives a step (plan / verdict are rewritten only after the previous step's work has synchronised).
+    struct TreeScratch {
+        bool       ready  = false;
+        bool       failed = false;      // allocation failed once: tree speculation stays off (linear path only)
+        CudaBuffer gdn_s0, gdn_s1;      // F32 [Hv, 128, 128] transient branch states shared by all GDN layers (2 x 2 MiB)
+        CudaBuffer plan, verdict;       // pinned zero-copy TreePlan / TreeVerdict (device-visible)
+        CudaBuffer h0;                  // BF16 [D] MTP draft row-0 mixer output (depth-1 top-2 probe)
+        CudaBuffer ple_ring, ple_junk;  // BF16 [kPleConvLags, W] per-leaf PLE conv ring_in / discarded ring_out
+        CudaBuffer qsa_tail, qsa_save;  // BF16 [4, 128] per-leaf indexer tail / [128] saved pool group
+        uint64_t   bytes = 0;
+    } tree;
 
     // ---- concurrency ---------------------------------------------------------------------------------------
     struct Active {
@@ -907,7 +946,27 @@ struct Qwen4Engine::Impl {
         ca.gn = sc.ple_gn.view(); ca.ring_in = p.st->ple_ring[p.st->ple_cur]; ca.w = P.conv;
         ca.g = sc.ple_g.view(); ca.x = sc.X.view(); ca.ring_out = p.st->ple_ring[p.st->ple_cur ^ 1u];
         ca.rows = p.rows; ca.channels = W;
-        return k.ple_conv(*stream, ca);
+        if (p.tree == nullptr) return k.ple_conv(*stream, ca);
+        // v23 tree: the main chain (rows 0 .. tree_chain - 1, row order) is the ordinary causal conv; every leaf r hanging
+        // off chain row c = parent[r] (depth d = c + 1 <= 7 < kPleConvLags) convolves over its own root-to-r history:
+        // ring_r = last 9 rows of (committed ring ++ gn[0 .. c]) = ring[d .. 8] ++ gn[0 .. d - 1], then the R = 1 conv
+        // of row r -- exactly the sequential R = 1 decode ring. Its ring_out is discarded (the commit rebuilds the ring).
+        ca.rows = p.tree_chain;
+        Q4_TRY(k.ple_conv(*stream, ca));
+        const uint64_t rb = uint64_t(W) * 2u;
+        const BufferView old_ring = p.st->ple_ring[p.st->ple_cur];
+        for (uint32_t r = p.tree_chain; r < p.rows; ++r) {
+            const uint32_t d = p.tree->depth[r];
+            if (d == 0u || d >= kPleConvLags) return Status::Err(ErrorCode::InvalidArgument, "qwen4 tree: bad leaf depth");
+            Q4_TRY(stream->copy_d2d_async(tree.ple_ring.view(), old_ring.slice(uint64_t(d) * rb, uint64_t(kPleConvLags - d) * rb),
+                                          uint64_t(kPleConvLags - d) * rb));
+            Q4_TRY(stream->copy_d2d_async(tree.ple_ring.view(uint64_t(kPleConvLags - d) * rb), sc.ple_gn.view(), uint64_t(d) * rb));
+            PleConvArgs cr = ca;
+            cr.gn = sc.ple_gn.view(uint64_t(r) * rb); cr.g = sc.ple_g.view(uint64_t(r) * rb); cr.x = sc.X.view(uint64_t(r) * rb);
+            cr.ring_in = tree.ple_ring.view(); cr.ring_out = tree.ple_junk.view(); cr.rows = 1u;
+            Q4_TRY(k.ple_conv(*stream, cr));
+        }
+        return Status::Ok();
     }
 
     struct SiblingProj {
@@ -1059,8 +1118,11 @@ struct Qwen4Engine::Impl {
         const uint64_t cs = uint64_t(3) * C * 2, ss = uint64_t(Hv) * 128u * 128u * 4u;
         const uint32_t trb = gdn_tape_row_bytes(Hk, Hv);
         Qwen4SlotState& st = *p.st;
-        const BufferView tape = verify ? st.gdn_tape.slice(uint64_t(L.sub) * kGdnTapeRows * trb, uint64_t(rows - 1u) * trb)
-                                       : BufferView{};
+        const bool tree_v = verify && p.tree != nullptr; // v23: every tree node gets a tape row (rows <= kGdnTapeRows)
+        const BufferView tape =
+            verify ? st.gdn_tape.slice(uint64_t(L.sub) * kGdnTapeRows * trb, uint64_t(tree_v ? rows : rows - 1u) * trb)
+                   : BufferView{};
+        if (tree_v) return encode_gdn_tree(p, L, tape, trb);
         GdnConvArgs ca{};
         ca.mixed = sc.mixed.view(); ca.state_in = st.gdn_conv[st.conv_cur].slice(L.sub * cs, cs); ca.w = G.conv;
         ca.y = sc.conv_out.view(); ca.state_out = st.gdn_conv[st.conv_cur ^ 1u].slice(L.sub * cs, cs);
@@ -1155,6 +1217,107 @@ struct Qwen4Engine::Impl {
                     /*prequantized_x=*/g_prequant_x, /*y_discard=*/tc);
     }
 
+    // v23 tree verify GDN body (after the shared qkv / z / a / b projections of encode_gdn): path-aware conv (no state
+    // write; mixed rows -> tape) + gates + DFS tree recurrence (ping read-only, pong <- post-state of plan.keep_node,
+    // per-node tape for the commit replay) + the unfused RMSNormGated (0-bit == the fused v21 kernel) + out projection.
+    // Row r is 0-bit identical to sequential R = 1 decode along its root-to-r chain.
+    Status encode_gdn_tree(const PassReq& p, const LayerWeights& L, const BufferView& tape, uint32_t trb) {
+        const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim(), rows = p.rows;
+        const GdnWeights& G = L.gdn;
+        const uint64_t cs = uint64_t(3) * C * 2, ss = uint64_t(Hv) * 128u * 128u * 4u;
+        Qwen4SlotState& st = *p.st;
+        TreeGdnConvArgs ca{};
+        ca.plan = p.tree_plan; ca.mixed = sc.mixed.view(); ca.state_in = st.gdn_conv[st.conv_cur].slice(L.sub * cs, cs);
+        ca.w = G.conv; ca.y = sc.conv_out.view(); ca.tape = tape; ca.rows = rows; ca.channels = C;
+        ca.write_tape = true; ca.tape_row_bytes = trb; ca.tape_mixed_off = gdn_tape_mixed_off(Hk, Hv);
+        Q4_TRY(dispatch_gdn_tree_conv(*stream, ca));
+        GdnGatesArgs gg{};
+        gg.a = sc.ga.view(); gg.b = sc.gb.view(); gg.a_log = G.a_log; gg.dt_bias = G.dt_bias;
+        gg.beta = sc.beta.view(); gg.g = sc.g.view(); gg.rows = rows; gg.hv = Hv;
+        Q4_TRY(k.gdn_gates(*stream, gg));
+        TreeGdnArgs ra{};
+        ra.plan = p.tree_plan; ra.qkv = sc.conv_out.view(); ra.beta = sc.beta.view(); ra.g = sc.g.view();
+        ra.state_base = st.gdn_state[st.gdn_cur].slice(L.sub * ss, ss);
+        ra.state_out = st.gdn_state[st.gdn_cur ^ 1u].slice(L.sub * ss, ss);
+        ra.scratch0 = tree.gdn_s0.view(); ra.scratch1 = tree.gdn_s1.view(); ra.out = sc.gout.view(); ra.tape = tape;
+        ra.rows = rows; ra.hv = Hv; ra.hk = Hk; ra.write_out = true; ra.write_tape = true; ra.tape_row_bytes = trb;
+        Q4_TRY(dispatch_gdn_tree_recurrent(*stream, ra));
+        GatedNormArgs gn{};
+        gn.x = sc.gout.view(); gn.z = sc.z.view(); gn.w = G.norm; gn.y = sc.gnorm.view(); gn.rows = rows;
+        gn.heads = Hv; gn.dim = 128;
+        Q4_TRY(k.rmsnorm_gated(*stream, gn));
+        return gemv(sc.gnorm.view(), G.out, sc.y.view(), rows, D, Hv * 128u, /*hc_fuse=*/true, false, /*allow_tc=*/false);
+    }
+
+    // v23 tree verify attention (encode_attn after q / k / v / indexer projections, norms, compress, RoPE at the
+    // per-row tree positions and the R-row kv_append at pool rows pos0 + r). Dense regime: qw4_qsa_tree_attn_exact maps
+    // every logical position >= pos0 to the row of its ancestor. Sparse regime: per-row QSA selections -- the chain rows
+    // (row order == logical order) take the R-row score / top-k; each leaf r (logical t = pos0 + depth[r]) is scored
+    // alone, and when t closes an indexer group (t % 4 == 3) that group's pooled key is temporarily recompressed from
+    // the leaf's own history (committed tail + its chain ancestors + row r) and restored afterwards, so every row sees
+    // exactly the keys of sequential R = 1 decode along its chain.
+    Status encode_attn_tree(const PassReq& p, const LayerWeights& L, const BufferView& k_rows, const BufferView& tail,
+                            const FullLayerKVViews& kv) {
+        const uint32_t Hq = mc.num_heads, Hk = mc.num_kv_heads, hd = mc.head_dim, ih = mc.idx_heads;
+        const uint32_t rows = p.rows, f = L.sub, bg = mc.budget_groups(), qk_w = (ih + 1u) * 128u;
+        const AttnWeights& A = L.attn;
+        Qwen4SlotState& st = *p.st;
+        const bool sparse = (p.pos0 + rows) / kQsaRatio > bg;
+        if (sparse) {
+            const uint32_t nc = p.tree_chain;
+            QsaScoreArgs qs{};
+            qs.q = sc.qi.view(); qs.pool = st.qsa_keys[f]; qs.scores = sc.scores.view(); qs.rows = nc; qs.pos0 = p.pos0;
+            qs.n_heads = ih; qs.q_row_stride = ih * 128u; qs.q_head_stride = 128u; qs.score_stride = Gcap;
+            Q4_TRY(k.qsa_score(*stream, qs));
+            QsaTopkArgs tk{};
+            tk.scores = sc.scores.view(); tk.sel = sc.sel.view(); tk.sel_count = sc.sel_count.view();
+            tk.rows = nc; tk.pos0 = p.pos0; tk.budget_groups = bg; tk.score_stride = Gcap; tk.sel_stride = bg;
+            Q4_TRY(k.qsa_topk(*stream, tk));
+            const uint64_t gbytes = uint64_t(kQsaDim) * 2u;
+            for (uint32_t r = nc; r < rows; ++r) {
+                const uint32_t d = p.tree->depth[r];
+                const uint32_t t = p.pos0 + d;
+                const bool     own_group = (t % kQsaRatio) == kQsaRatio - 1u;
+                const uint64_t g = t / kQsaRatio;
+                if (own_group) {
+                    Q4_TRY(stream->copy_d2d_async(tree.qsa_save.view(), st.qsa_keys[f].slice(g * gbytes, gbytes), gbytes));
+                    Q4_TRY(stream->copy_d2d_async(tree.qsa_tail.view(), tail, uint64_t(kQsaRatio) * gbytes));
+                    QsaTailCommitArgs tca{};
+                    tca.k_rows = k_rows; tca.tail = tree.qsa_tail.view(); tca.pos0 = p.pos0; tca.accepted = d;
+                    tca.k_stride = qk_w;
+                    Q4_TRY(k.qsa_tail_commit(*stream, tca));
+                    QsaCompressArgs qc{};
+                    qc.k_rows = k_rows.slice(uint64_t(r) * qk_w * 2u, k_rows.size - uint64_t(r) * qk_w * 2u);
+                    qc.tail = tree.qsa_tail.view(); qc.w_norm = A.idx_k_norm; qc.inv_freq = sc.inv_freq.view();
+                    qc.pool = st.qsa_keys[f]; qc.pos0 = t; qc.rows = 1u; qc.k_stride = qk_w;
+                    Q4_TRY(k.qsa_compress(*stream, qc));
+                }
+                QsaScoreArgs ql = qs;
+                ql.q = sc.qi.view(uint64_t(r) * ih * 128u * 2u); ql.scores = sc.scores.view(uint64_t(r) * Gcap * 4u);
+                ql.rows = 1u; ql.pos0 = t;
+                Q4_TRY(k.qsa_score(*stream, ql));
+                QsaTopkArgs tl = tk;
+                tl.scores = ql.scores; tl.sel = sc.sel.view(uint64_t(r) * bg * 4u);
+                tl.sel_count = sc.sel_count.view(uint64_t(r) * 4u); tl.rows = 1u; tl.pos0 = t;
+                Q4_TRY(k.qsa_topk(*stream, tl));
+                if (own_group) {
+                    Q4_TRY(stream->copy_d2d_async(st.qsa_keys[f].slice(g * gbytes, gbytes), tree.qsa_save.view(), gbytes));
+                }
+            }
+        }
+        TreeAttnArgs ta{};
+        ta.plan = p.tree_plan; ta.q = sc.q.view(); ta.gate = sc.qg.view(uint64_t(hd) * 2u);
+        ta.k_pool = kv.kv_cache_k; ta.v_pool = kv.kv_cache_v; ta.page_table = p.kv->full_page_table_gpu;
+        ta.sel = sc.sel.view(); ta.sel_count = sc.sel_count.view(); ta.out = sc.attn_out.view();
+        ta.rows = rows; ta.kv_len = p.pos0; ta.heads = Hq; ta.hk = Hk; ta.head_dim = hd; ta.page_tokens = pt;
+        ta.q_row_stride = Hq * hd; ta.q_head_stride = hd; ta.g_row_stride = 2u * Hq * hd; ta.g_head_stride = 2u * hd;
+        ta.o_row_stride = Hq * hd; ta.o_head_stride = hd; ta.sparse = sparse; ta.sel_stride = bg;
+        // The R = 1 decode this must match: the captured graph runs qw4_attn_decode_ctrl{,_vec256,_v2} (== Auto), the
+        // eager rollback (STATOR_NO_V02_GRAPHS) qw4_attn_decode (== Streams8).
+        ta.variant = Qwen4CudaGraphRunner::graphs_enabled() ? TreeAttnVariant::Auto : TreeAttnVariant::Streams8;
+        return dispatch_qsa_tree_attn(*stream, ta);
+    }
+
     Status encode_attn(const PassReq& p, const LayerWeights& L, const Qw4StepCtrl* d_ctrl = nullptr) {
         const uint32_t Hq = mc.num_heads, Hk = mc.num_kv_heads, hd = mc.head_dim, ih = mc.idx_heads;
         const uint32_t rows = p.rows, f = L.sub, bg = mc.budget_groups();
@@ -1212,6 +1375,11 @@ struct Qwen4Engine::Impl {
         ka.k_pool = kv.kv_cache_k; ka.v_pool = kv.kv_cache_v; ka.rows = rows; ka.pos0 = p.pos0; ka.hk = Hk;
         ka.head_dim = hd; ka.page_tokens = pt;
         Q4_TRY(d_ctrl ? qw4_kv_append_ctrl(*stream, d_ctrl, ka) : k.kv_append(*stream, ka));
+        if (verify && p.tree != nullptr) {
+            Q4_TRY(encode_attn_tree(p, L, k_rows, tail, kv));
+            return gemv(sc.attn_out.view(), A.o, sc.y.view(), rows, D, Hq * hd, /*hc_fuse=*/true, false, tc,
+                        /*prequantized_x=*/false, /*y_discard=*/tc);
+        }
 
         AttnArgs aa{};
         aa.k_pool = kv.kv_cache_k; aa.v_pool = kv.kv_cache_v; aa.page_table = p.kv->full_page_table_gpu;
@@ -1433,8 +1601,21 @@ struct Qwen4Engine::Impl {
     // E scratch (contract §5.3-§5.4). The GPU never touches the PLE slab.
     Status ple_gather(const PassReq& p, const BufferView& E_dev, const BufferView& stage) {
         const auto t0 = Clock::now();
-        Q4_TRY(ple_gather_rows_cpu(w->ple, p.ids, p.rows, p.st->ple_ctx, mc.eos_id, ple_row_ids.data(),
-                                   static_cast<uint16_t*>(stage.host_ptr)));
+        if (p.tree == nullptr) {
+            Q4_TRY(ple_gather_rows_cpu(w->ple, p.ids, p.rows, p.st->ple_ctx, mc.eos_id, ple_row_ids.data(),
+                                       static_cast<uint16_t*>(stage.host_ptr)));
+        } else {
+            // v23 tree: the chain rows see the ordinary sequential n-gram history; a leaf r under chain row c sees the
+            // two tokens before it on its own path: (c >= 1 ? ids[c - 1] : the last committed token, ids[c]).
+            Q4_TRY(ple_gather_rows_cpu(w->ple, p.ids, p.tree_chain, p.st->ple_ctx, mc.eos_id, ple_row_ids.data(),
+                                       static_cast<uint16_t*>(stage.host_ptr)));
+            for (uint32_t r = p.tree_chain; r < p.rows; ++r) {
+                const int32_t c = p.tree->parent[r];
+                const int32_t ctx[2] = {c >= 1 ? p.ids[c - 1] : p.st->ple_ctx[1], p.ids[c]};
+                Q4_TRY(ple_gather_rows_cpu(w->ple, p.ids + r, 1u, ctx, mc.eos_id, ple_row_ids.data(),
+                                           static_cast<uint16_t*>(stage.host_ptr) + size_t(r) * mc.ple.embed_dim));
+            }
+        }
         Q4_TRY(stream->copy_h2d_async(E_dev, stage.host_ptr, uint64_t(p.rows) * mc.ple.embed_dim * 2u));
         ple_gather_ns.fetch_add(static_cast<uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count()),
@@ -1631,6 +1812,25 @@ struct Qwen4Engine::Impl {
                     Q4_TRY(dispatch_mtp_verdict_greedy(*stream, sc.mb_tok.view(), sc.draft_tok.view(),
                                                        sc.mtp_verdict.view(), hr - 1u));
                 }
+                if (p.tree != nullptr && p.mode == Mode::Verify && p.head == Head::Logits) {
+                    // v23: tree verdict into pinned tree.verdict before run_pass's ONE sync. T = 0 walks the greedy
+                    // targets (the lossless batched HeadScreen's, else the shared greedy sampler over the exact logits);
+                    // T > 0 runs Mode B multi-candidate rejection sampling on the [R, V] logits.
+                    TreeVerdictArgs va{};
+                    va.plan = p.tree_plan; va.logits = sc.logits.view(); va.verdict = tree.verdict.view();
+                    va.rows = hr; va.vocab = V; va.logit_stride = V; va.n_seq = 1u; va.softcap = 0.0f;
+                    if (p.tree_temp > 0.0f) {
+                        va.temperature = p.tree_temp; va.seed = p.tree_seed; va.offset = p.tree_offset;
+                    } else {
+                        if (!verify_screen) {
+                            SamplingParams g; // T = 0
+                            const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), hr, g, 0, 0);
+                            Q4_TRY(st_dispatch_sample_greedy(*stream, q));
+                        }
+                        va.target_argmax = sc.mb_tok.view();
+                    }
+                    Q4_TRY(dispatch_tree_verdict(*stream, va));
+                }
             }
         }
         if (mtp_on && p.mode != Mode::Verify && p.st->spec_xprev.valid()) {
@@ -1667,7 +1867,13 @@ struct Qwen4Engine::Impl {
         }
         const bool host_bias = sp != nullptr && !sp->logit_bias.empty();
         const bool greedy_pick = (sp == nullptr || sp->temperature <= 0.0f) && !host_bias;
-        const bool can_graph = (p.mode == Mode::Decode || p.mode == Mode::Verify) && p.rows <= kRowsPerStepMax &&
+        if (p.tree != nullptr && (p.mode != Mode::Verify || p.rows != uint32_t(p.tree->num_nodes) || p.tree_chain == 0u ||
+                                  p.tree_chain > p.rows)) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4: tree pass needs Verify rows == plan nodes");
+        }
+        // v23 tree verify passes are eager: per-row tree positions / leaf QSA selections are recorded with host values.
+        const bool can_graph = p.tree == nullptr && (p.mode == Mode::Decode || p.mode == Mode::Verify) &&
+                               p.rows <= kRowsPerStepMax &&
                                !p.collect && p.decisions == nullptr && Qwen4CudaGraphRunner::graphs_enabled() &&
                                (p.mode == Mode::Verify || (p.rows == 1u && p.head == Head::Last && greedy_pick));
         // Head::Last reads exactly ONE mixer row (hr == 1 for any p.rows), so a greedy Prompt pass that does not need the
@@ -1689,7 +1895,11 @@ struct Qwen4Engine::Impl {
         if (!can_graph) {
             auto* pos = static_cast<int32_t*>(sc.pos.host_ptr);
             for (uint32_t a = 0; a < 3; ++a) {
-                for (uint32_t r = 0; r < p.rows; ++r) pos[size_t(a) * R + r] = static_cast<int32_t>(p.pos0 + r);
+                for (uint32_t r = 0; r < p.rows; ++r) {
+                    // v23 tree: row r sits at logical position pos0 + depth[r] (RoPE T == H == W for text).
+                    const uint32_t off = p.tree != nullptr ? uint32_t(p.tree->depth[r]) : r;
+                    pos[size_t(a) * R + r] = static_cast<int32_t>(p.pos0 + off);
+                }
             }
             p.pos = sc.pos.view();
             p.pos_stride = R;
@@ -1917,8 +2127,11 @@ struct Qwen4Engine::Impl {
     // flip-or-replay. All work is stream-ordered (no redundant host sync; finish() / slot reuse synchronises).
     // `xprev_saved`: the caller already enqueued the st->spec_xprev copy of verify row n_commit - 1 (v0.7 (C): it must be
     // taken BEFORE the deferred j = K MTP row, which reuses sc.X).
+    // `skip_gdn` (v23 tree): the caller already committed every GDN layer's recurrent state + conv ring into the spare
+    // halves (qw4_gdn_tree_commit / conv_commit); only the cursor flips remain.
     Status commit_verify(SequenceKVState* kv, Qwen4SlotState* st, uint32_t R_rows, uint32_t n_commit, uint32_t P_c,
-                         const int32_t* committed_ids, bool xprev_saved = false, bool skip_mtp_qsa_tail = false) {
+                         const int32_t* committed_ids, bool xprev_saved = false, bool skip_mtp_qsa_tail = false,
+                         bool skip_gdn = false) {
         const bool partial = n_commit < R_rows;
         const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim();
         const uint64_t cs = uint64_t(3) * C * 2, ss = uint64_t(Hv) * 128u * 128u * 4u;
@@ -1930,7 +2143,7 @@ struct Qwen4Engine::Impl {
         const uint32_t ple_cur_cap = st->ple_cur & 1u;
 
         auto record_commit = [&](const Qw4StepCtrl* d_ctrl) -> Status {
-            if (mc.num_gdn() > 0 && partial) {
+            if (mc.num_gdn() > 0 && partial && !skip_gdn) {
                 for (uint32_t g = 0; g < mc.num_gdn(); ++g) {
                     const BufferView tape = st->gdn_tape.slice(uint64_t(g) * kGdnTapeRows * trb, uint64_t(n_commit) * trb);
                     GdnReplayArgs ra{};
@@ -1989,7 +2202,8 @@ struct Qwen4Engine::Impl {
             key.rows = static_cast<uint16_t>(n_commit);
             key.batch_bucket = static_cast<uint16_t>(R_rows);
             key.spec_mode = static_cast<uint8_t>(slot_idx & 0xFFu);
-            key.flags = static_cast<uint8_t>(cur_flags | (xprev_saved ? 8u : 0u) | (skip_mtp_qsa_tail ? 16u : 0u));
+            key.flags = static_cast<uint8_t>(cur_flags | (xprev_saved ? 8u : 0u) | (skip_mtp_qsa_tail ? 16u : 0u) |
+                                             (skip_gdn ? 32u : 0u));
             const Qw4StepCtrl* d_ctrl = graph_runner.device_ctrl();
             Q4_TRY(graph_runner.run_step(*stream, key, ctrl, [&]() { return record_commit(d_ctrl); }));
         } else {
@@ -2059,8 +2273,10 @@ struct Qwen4Engine::Impl {
     }
 
     // Enqueue the kernels of MTP row j at position pos_row (token draft_tok[j], position mtp_pos[j], Xprev `xprev`).
+    // `probe_h0` (v23 tree, greedy steps only, folded into the graph keys): row j = 0 additionally saves its mixer
+    // output h into tree.h0 so the depth-1 top-2 / probabilities can be computed after the chain when confidence is low.
     Status record_mtp_draft(Active& a, uint32_t j, uint32_t pos_row, const BufferView& xprev, const DraftPlan& dp,
-                            bool greedy, bool want_logits, const Qw4StepCtrl* d_ctrl) {
+                            bool greedy, bool want_logits, const Qw4StepCtrl* d_ctrl, bool probe_h0 = false) {
         Q4_TRY(encode_mtp_fuse(1, xprev, sc.draft_tok.view(uint64_t(j) * 4u)));
         PassReq mp{};
         mp.kv = a.kv; mp.st = a.st; mp.ids = nullptr; mp.pos0 = pos_row; mp.rows = 1; mp.mode = Mode::MtpDraft;
@@ -2072,6 +2288,9 @@ struct Qwen4Engine::Impl {
         Q4_TRY(stream->copy_d2d_async(sc.mtp_yprime[j & 1u].view(), sc.X.view(), uint64_t(W) * 2u));
         if (!want_logits) return Status::Ok();
         Q4_TRY(hc_read(w->mtp.mixer, 0, 1, false, sc.h.view()));
+        if (probe_h0 && j == 0u && tree.h0.valid()) {
+            Q4_TRY(stream->copy_d2d_async(tree.h0.view(), sc.h.view(), uint64_t(D) * 2u));
+        }
         if (dp.use_nvfp4) {
             // v0.19: margin of draft d_{j+1} -> sc.draft_margin[j] (j < K <= kMaxSpecDraft); BufferView{} => v0.18 kernels.
             const BufferView margin = (dp.want_margin && j < kMaxSpecDraft)
@@ -2099,27 +2318,28 @@ struct Qwen4Engine::Impl {
     // `dp` == draft_plan(a, greedy, want_logits), computed ONCE per spec step by the caller (v0.19: the margin /
     // fit-grid flags of every row of a step, and the host's margin-validity decision, come from the same env read).
     Status encode_mtp_draft_step(Active& a, uint32_t j, uint32_t P_c, const SamplingParams& sp, bool want_logits,
-                                 const DraftPlan& dp) {
+                                 const DraftPlan& dp, bool probe_h0 = false) {
         Qwen4SlotState* st = a.st;
         const uint32_t pos_row = P_c + j;
         const BufferView xprev = j == 0 ? st->spec_xprev : sc.mtp_yprime[(j - 1u) & 1u].view();
         const bool greedy = sp.temperature <= 0.0f;
         const bool use_graph = greedy && Qwen4CudaGraphRunner::graphs_enabled();
+        const bool probe = probe_h0 && j == 0u && want_logits;
         if (use_graph) {
             Qw4StepCtrl ctrl = qw4_make_step_ctrl(pos_row, 1u, mc.budget_groups());
             ctrl.page_table = a.kv->full_page_table_gpu.dev_ptr<const int32_t>();
             GraphKey key{};
             key.step_kind = 2u; // MtpDraft
             key.rows = static_cast<uint16_t>(j);
-            key.batch_bucket = static_cast<uint16_t>(want_logits ? 1u : 0u);
+            key.batch_bucket = static_cast<uint16_t>((want_logits ? 1u : 0u) | (probe ? 2u : 0u));
             key.spec_mode = static_cast<uint8_t>(a.state_idx & 0xFFu);
             key.flags = dp.flags;
             const Qw4StepCtrl* d_ctrl = graph_runner.device_ctrl();
             return graph_runner.run_step(*stream, key, ctrl, [&]() {
-                return record_mtp_draft(a, j, pos_row, xprev, dp, greedy, want_logits, d_ctrl);
+                return record_mtp_draft(a, j, pos_row, xprev, dp, greedy, want_logits, d_ctrl, probe);
             });
         }
-        return record_mtp_draft(a, j, pos_row, xprev, dp, greedy, want_logits, nullptr);
+        return record_mtp_draft(a, j, pos_row, xprev, dp, greedy, want_logits, nullptr, probe);
     }
 
     // v0.18 (rollback STATOR_NO_V18_MTP_CHAIN_GRAPH=1, re-read per step): greedy prepare_chain + K draft rows (j < K)
@@ -2133,7 +2353,7 @@ struct Qwen4Engine::Impl {
     // the chain is one launch. Without fold_tail the copy is enqueued right before the launch (the v0.18 order).
     // On *done == false NOTHING (not even the tail copy) was enqueued.
     Status encode_mtp_chain_graph(Active& a, uint32_t K, uint32_t P_c, int32_t anchor, const DraftPlan& dp,
-                                  bool fold_tail, bool* done) {
+                                  bool fold_tail, bool* done, bool probe_h0 = false) {
         *done = false;
         if (K == 0u || K > kMaxMtpK || !mtp_chain_graph_v18_enabled() || !Qwen4CudaGraphRunner::graphs_enabled() ||
             !mtp_opt.use_device_verdict() || !sc.mtp_chain_ctrl.valid() || a.state_idx >= 256u) {
@@ -2151,7 +2371,7 @@ struct Qwen4Engine::Impl {
         GraphKey key{};
         key.step_kind = kMtpChainStepKind;
         key.rows = static_cast<uint16_t>(K);
-        key.batch_bucket = 1u;
+        key.batch_bucket = static_cast<uint16_t>(1u | (probe_h0 ? 2u : 0u)); // bit 1: v23 depth-1 h0 probe
         key.spec_mode = static_cast<uint8_t>(a.state_idx & 0xFFu);
         key.flags = static_cast<uint8_t>(dp.flags | (fold_tail ? kMtpDraftFlagFoldTail : 0u));
         const Qw4StepCtrl* base = graph_runner.device_ctrl();
@@ -2164,7 +2384,8 @@ struct Qwen4Engine::Impl {
                                            sc.draft_tok.view(), K, bg));
             for (uint32_t j = 0; j < K; ++j) {
                 const BufferView xprev = j == 0 ? a.st->spec_xprev : sc.mtp_yprime[(j - 1u) & 1u].view();
-                Q4_TRY(record_mtp_draft(a, j, P_c + j, xprev, dp, /*greedy=*/true, /*want_logits=*/true, chain + j));
+                Q4_TRY(record_mtp_draft(a, j, P_c + j, xprev, dp, /*greedy=*/true, /*want_logits=*/true, chain + j,
+                                        probe_h0));
             }
             return Status::Ok();
         }));
@@ -2234,6 +2455,391 @@ struct Qwen4Engine::Impl {
             g_v22_prompt_lookup_catchup_rows.fetch_add(m, std::memory_order_relaxed);
             Q4_TRY(commit_wait());
         }
+        return Status::Ok();
+    }
+
+    // =========================================================================================================
+    // v23 confidence-adaptive tree speculation (qwen4_tree_spec.hpp; rollback STATOR_NO_V23_TREE_SPEC=1, live)
+    // =========================================================================================================
+    // A tree step replaces the linear verify of one MTP spec step when the depth-1 draft is uncertain (p1 < 0.80) and
+    // its runner-up is strong (p2 >= 0.15): the MTP chain [anchor, d_1 .. d_K] plus the depth-1 sibling (top-2) are
+    // verified in ONE R <= kGdnTapeRows row tree pass, the verdict picks the longest accepted root-to-node path, and the
+    // trunk / MTP state is committed along that path only. Every other step (prompt-lookup hits, confident chains,
+    // TP > 1, max_draft_k < 2, rollback) is the untouched v0.22 linear path.
+    static constexpr float kTreeMarginGate = 2.5f; // NVFP4 depth-1 margin above which p2 < 0.15 for sure (+ slack)
+
+    static bool tree_mode_b_ok(const SamplingParams& sp) noexcept {
+        // The tree verdict samples softmax(l / T) itself: only unfiltered Mode B targets match the linear sampler's.
+        return sp.temperature > 0.0f && std::isfinite(sp.temperature) && sp.top_k <= 0 && sp.top_p >= 1.0f &&
+               sp.min_p <= 0.0f && sp.logit_bias.empty();
+    }
+
+    // Lazily allocates the tree scratch (first tree-eligible step). OomGuard-checked; buffers are tracked in
+    // scratch_bytes / the residency audit like every other scratch buffer and are freed with the engine.
+    Status ensure_tree_scratch() {
+        if (tree.ready) return Status::Ok();
+        const uint64_t ss   = mc.num_gdn() > 0 ? uint64_t(mc.lin_v_heads) * 128u * 128u * 4u : 0u;
+        const uint64_t ring = mc.ple.present ? uint64_t(kPleConvLags) * W * 2u : 0u;
+        const uint64_t qsa  = uint64_t(kQsaRatio) * kQsaDim * 2u;
+        const uint64_t need = 2u * ss + 2u * ring + uint64_t(D) * 2u + qsa + uint64_t(kQsaDim) * 2u +
+                              sizeof(TreePlan) + sizeof(TreeVerdict);
+        Q4_TRY(OomGuard::check_budget(need, OomGuard::recommended_os_reserve_bytes(), "qwen4 v23 tree scratch"));
+        const uint64_t before = scratch_bytes;
+        if (ss > 0u) {
+            Q4_TRY(alloc_dev(ss, &tree.gdn_s0));
+            Q4_TRY(alloc_dev(ss, &tree.gdn_s1));
+        }
+        if (ring > 0u) {
+            Q4_TRY(alloc_dev(ring, &tree.ple_ring));
+            Q4_TRY(alloc_dev(ring, &tree.ple_junk));
+        }
+        Q4_TRY(alloc_dev(uint64_t(D) * 2u, &tree.h0));
+        Q4_TRY(alloc_dev(qsa, &tree.qsa_tail));
+        Q4_TRY(alloc_dev(uint64_t(kQsaDim) * 2u, &tree.qsa_save));
+        Q4_TRY(alloc_host(sizeof(TreePlan), &tree.plan));
+        Q4_TRY(alloc_host(sizeof(TreeVerdict), &tree.verdict));
+        Q4_TRY(stream->synchronize()); // alloc_dev's zero fills
+        tree.bytes = scratch_bytes - before;
+        tree.ready = true;
+        return Status::Ok();
+    }
+
+    // Static gates of a tree-capable MTP step (checked before the draft chain; allocates the scratch on first use).
+    bool tree_step_eligible(const Active& a, const SamplingParams& sp, bool greedy, uint32_t K_draft) {
+        if (!tree_spec_v23_enabled() || cfg.tp_size != 1u || cfg.spec.max_draft_k < 2u || K_draft == 0u || tree.failed ||
+            a.state_idx >= slot_lookup.size() || !slot_lookup[a.state_idx].sync.can_use_mtp()) {
+            return false;
+        }
+        if (!greedy && !tree_mode_b_ok(sp)) return false;
+        if (!tree.ready && !ensure_tree_scratch().ok()) {
+            tree.failed = true; // never retried: the linear path is always available
+            return false;
+        }
+        return true;
+    }
+
+    // Depth-1 candidates from one draft row: p(tok1) and the best distinct runner-up (lowest id on ties; NaN never wins).
+    // `is_prob`: row already holds probabilities (T > 0 q); else F32 logits -> softmax (T = 1 draft confidence).
+    bool depth1_top2(const float* row, bool is_prob, int32_t tok1, int32_t* tok2, float* p1, float* p2) const {
+        int32_t best = -1;
+        float   bv   = 0.0f;
+        double  mx   = -std::numeric_limits<double>::infinity();
+        for (uint32_t i = 0; i < V; ++i) {
+            const float v = row[i];
+            if (std::isnan(v)) continue;
+            mx = std::max(mx, double(v));
+            if (static_cast<int32_t>(i) != tok1 && (best < 0 || v > bv)) {
+                best = static_cast<int32_t>(i);
+                bv   = v;
+            }
+        }
+        if (best < 0 || std::isnan(row[tok1]) || !std::isfinite(mx)) return false;
+        if (is_prob) {
+            *p1 = row[tok1];
+            *p2 = bv;
+        } else {
+            double se = 0.0;
+            for (uint32_t i = 0; i < V; ++i) {
+                if (!std::isnan(row[i])) se += std::exp(double(row[i]) - mx);
+            }
+            *p1 = static_cast<float>(std::exp(double(row[tok1]) - mx) / se);
+            *p2 = static_cast<float>(std::exp(double(bv) - mx) / se);
+        }
+        *tok2 = best;
+        return true;
+    }
+
+    // Canonical row layout of a built plan: the main chain (root -> tree_plan_main_leaf) on rows 0 .. n_chain - 1 in
+    // depth order, then every other node in builder order. Only leaves hanging directly off the chain are supported
+    // (the step branches at depth 1 only). The chain therefore keeps the row-order fast paths (PLE conv / n-grams, QSA
+    // compress + tails, KV rows, committed rows) and only the leaves need path-aware treatment.
+    static bool tree_canonicalize(const TreePlan& in, TreePlan* out, uint32_t* n_chain) noexcept {
+        const int32_t R = in.num_nodes;
+        if (R < 2 || R > static_cast<int32_t>(kTreeMaxNodes)) return false;
+        int32_t order[kTreeMaxNodes];
+        int32_t new_of[kTreeMaxNodes];
+        bool    on[kTreeMaxNodes] = {};
+        int32_t n = 0, cur = 0;
+        order[n++] = 0;
+        on[0]      = true;
+        for (;;) {
+            int32_t next = -1;
+            for (int32_t c = cur + 1; c < R; ++c) {
+                if (static_cast<int32_t>(in.parent[c]) == cur) {
+                    next = c;
+                    break;
+                }
+            }
+            if (next < 0) break;
+            order[n++] = next;
+            on[next]   = true;
+            cur        = next;
+        }
+        const int32_t nc = n;
+        for (int32_t r = 1; r < R; ++r) {
+            if (!on[r]) order[n++] = r;
+        }
+        for (int32_t i = 0; i < R; ++i) new_of[order[i]] = i;
+        int8_t  par[kTreeMaxNodes];
+        int32_t tok[kTreeMaxNodes];
+        float   pr[kTreeMaxNodes];
+        for (int32_t i = 0; i < R; ++i) {
+            const int32_t o = order[i];
+            par[i] = i == 0 ? int8_t(-1) : static_cast<int8_t>(new_of[static_cast<int32_t>(in.parent[o])]);
+            tok[i] = in.token_ids[o];
+            pr[i]  = in.draft_probs[o];
+            if (i >= nc && (par[i] < 0 || par[i] >= nc || in.num_children[o] != 0)) return false;
+        }
+        if (!tree_plan_from_parents(par, static_cast<uint32_t>(R), tok, pr, kTreeKeepAuto, out) ||
+            !validate_tree_plan(*out) || out->keep_node != nc - 1) {
+            return false;
+        }
+        *n_chain = static_cast<uint32_t>(nc);
+        return true;
+    }
+
+    // One tree step after the MTP draft chain ran (draft_tok[1 .. K_draft], margins / q rows on the host). *done = false
+    // (nothing enqueued, no state touched) => the caller runs the linear verify unchanged.
+    Status tree_spec_step(Active& a, const SamplingParams& sp, bool greedy, uint32_t K_draft, uint32_t K_verify,
+                          bool mvalid, uint32_t mmil_draft, bool defer_tail, const DraftPlan& dp_rows,
+                          const DraftPlan& dp_tail, uint32_t P_c, int32_t anchor, std::vector<int32_t>* emitted,
+                          bool* done) {
+        *done = false;
+        Qwen4SlotState* st   = a.st;
+        SlotLookup&     sl   = slot_lookup[a.state_idx];
+        const auto*     dtok = static_cast<const int32_t*>(sc.draft_tok.host_ptr);
+        const uint32_t  force = tree_force_mode_v23();
+        // Every tree node owns a GDN tape row (commit replay) => R = chain + 1 sibling <= kGdnTapeRows (<= 8 rows).
+        const uint32_t K_t   = std::min<uint32_t>(K_verify, kGdnTapeRows - 2u);
+        const uint32_t R_max = K_t + 2u;
+        static_assert(kGdnTapeRows <= kTreeMaxNodes, "tree rows must fit the per-layer GDN tape and the plan");
+        if (K_t == 0u || uint64_t(P_c) + R_max + 1u > cfg.max_model_len || !sl.sync.can_use_mtp() ||
+            sl.sync.needs_catchup() || sl.sync.remaining_capacity() < R_max) {
+            return Status::Ok();
+        }
+        const int32_t tok1 = dtok[1];
+        if (tok1 < 0 || static_cast<uint32_t>(tok1) >= V) return Status::Ok();
+
+        // ---- depth-1 top-2 + probabilities (draft probabilities only SHAPE the tree: verification is exact) ----------
+        int32_t tok2 = -1;
+        float   p1 = 0.0f, p2 = 0.0f;
+        if (greedy) {
+            // Exact draft logits of row 0: already in draft_logits[0] on the exact-GEMV draft head, else from the h0
+            // probe the chain saved (one lm_head GEMV, low-confidence steps only). The free NVFP4 margin side output
+            // is the pre-filter; without it (head-screen rollbacks) the extra GEMV is never paid on a hunch.
+            const bool logits_ready = !dp_rows.use_nvfp4 && !dp_rows.use_screen;
+            if (force == 0u) {
+                if (mvalid) {
+                    const float m0 = static_cast<const float*>(sc.draft_margin.host_ptr)[0];
+                    if (!(m0 <= kTreeMarginGate)) return Status::Ok(); // confident depth 1: linear, zero extra work
+                } else if (!logits_ready) {
+                    return Status::Ok();
+                }
+            }
+            if (!logits_ready) {
+                Q4_TRY(gemv(tree.h0.view(), w->lm_head, sc.draft_logits.view(0, uint64_t(V) * 4u), 1, V, D, false,
+                            /*out_f32=*/true));
+                Q4_TRY(commit_wait());
+            }
+            g_v23_tree_probes.fetch_add(1u, std::memory_order_relaxed);
+            if (!depth1_top2(static_cast<const float*>(sc.draft_logits.host_ptr), false, tok1, &tok2, &p1, &p2)) {
+                return Status::Ok();
+            }
+        } else if (!depth1_top2(static_cast<const float*>(sc.draft_probs.host_ptr), true, tok1, &tok2, &p1, &p2)) {
+            return Status::Ok();
+        }
+
+        // ---- plan: confidence-adaptive builder (honours STATOR_NO_V23_TREE_SPEC), then canonical row layout -----------
+        TreeDraftInput in{};
+        in.anchor   = anchor;
+        in.n_steps  = K_t;
+        in.steps[0] = TreeDraftStep{-1, tok1, p1, tok2, p2};
+        for (uint32_t s = 1; s < K_t; ++s) {
+            const int32_t t  = dtok[s + 1u];
+            float         ps = 1.0f; // greedy chain: depth >= 2 probabilities unknown (never pruned)
+            if (!greedy && t >= 0 && static_cast<uint32_t>(t) < V) {
+                ps = static_cast<const float*>(sc.draft_probs.host_ptr)[uint64_t(s) * V + uint32_t(t)];
+            }
+            in.steps[s] = TreeDraftStep{static_cast<int32_t>(2u * (s - 1u)), t, ps, -1, 0.0f};
+        }
+        TreeBuildOptions bo{};
+        bo.max_nodes = R_max;
+        if (force != 0u) {
+            bo.conf_high = 2.0f; // test hook: branch whenever a distinct runner-up exists
+            bo.edge_min  = 0.0f;
+        }
+        TreePlan built{};
+        if (!build_tree_plan(in, bo, &built) || !built.is_branched()) return Status::Ok();
+        TreePlan plan{};
+        uint32_t n_chain = 0;
+        if (!tree_canonicalize(built, &plan, &n_chain)) return Status::Ok();
+        const uint32_t R_t = static_cast<uint32_t>(plan.num_nodes);
+        if (force == 2u && n_chain >= 2u && n_chain < R_t && plan.parent[n_chain] == 0) {
+            std::swap(plan.token_ids[1], plan.token_ids[n_chain]);
+            std::swap(plan.draft_probs[1], plan.draft_probs[n_chain]);
+        }
+        int32_t ids[kTreeMaxNodes];
+        for (uint32_t r = 0; r < R_t; ++r) {
+            ids[r] = plan.token_ids[r];
+            if (ids[r] < 0 || static_cast<uint32_t>(ids[r]) >= V) return Status::Ok();
+        }
+
+        // ---- ONE R_t-row tree verify pass (+ verdict) ------------------------------------------------------------------
+        Q4_TRY(mgr->ensure_capacity(*a.kv, P_c + R_t)); // nothing in flight (the chain synchronised)
+        std::memcpy(tree.plan.host_ptr, &plan, sizeof(TreePlan)); // the single tiny metadata upload (zero-copy)
+        Q4_TRY(mgr->open_verify(*a.kv, R_t));
+        PassReq p{};
+        p.kv = a.kv; p.st = st; p.ids = ids; p.pos0 = P_c; p.rows = R_t; p.mode = Mode::Verify; p.head = Head::Logits;
+        p.need_logits = !greedy; p.fuse_verdict = false;
+        p.tree = &plan; p.tree_plan = tree.plan.view(); p.tree_chain = n_chain;
+        if (!greedy) {
+            p.tree_temp = sp.temperature; p.tree_seed = a.seed; p.tree_offset = P_c;
+        }
+        Q4_TRY(run_pass(p, nullptr, 0, nullptr)); // synchronised: the verdict is visible in pinned tree.verdict
+
+        // ---- verdict ------------------------------------------------------------------------------------------------
+        TreeVerdict v{};
+        std::memcpy(&v, tree.verdict.host_ptr, sizeof(TreeVerdict));
+        const int32_t mi = v.accepted_drafts;
+        bool ok = mi >= 0 && mi < static_cast<int32_t>(R_t) && v.emitted_count == mi + 1 && v.node_ids[0] == 0 &&
+                  v.win_end_node == v.node_ids[mi < 0 ? 0 : mi] && v.bonus_tok >= 0 && static_cast<uint32_t>(v.bonus_tok) < V;
+        const uint32_t m = ok ? static_cast<uint32_t>(mi) : 0u;
+        uint32_t path_node[kTreeMaxNodes] = {};
+        int32_t  path_tok[kTreeMaxNodes]  = {};
+        path_tok[0] = anchor;
+        for (uint32_t d = 1; ok && d <= m; ++d) {
+            const int32_t nd = v.node_ids[d];
+            ok = nd > v.node_ids[d - 1] && nd < static_cast<int32_t>(R_t) &&
+                 static_cast<int32_t>(plan.parent[nd]) == v.node_ids[d - 1] && v.tokens[d - 1] == plan.token_ids[nd];
+            if (ok) {
+                path_node[d] = static_cast<uint32_t>(nd);
+                path_tok[d]  = plan.token_ids[nd];
+            }
+        }
+        if (!ok || v.tokens[m] != v.bonus_tok) return Status::Err(ErrorCode::CudaError, "qwen4: malformed tree verdict");
+        emitted->assign(v.tokens, v.tokens + m + 1u);
+        bool on_chain = true;
+        for (uint32_t d = 1; d <= m; ++d) on_chain = on_chain && path_node[d] == d;
+        const uint32_t n_commit = m + 1u;
+
+        // MTP rows that ran on the committed tokens: row j (token dtok[j] at P_c + j, Xprev chained from row j - 1) is
+        // valid iff path tokens 0 .. j == the draft chain's. The rest of the path goes to the lookup catch-up.
+        const uint32_t mtp_ran = defer_tail ? K_draft : K_draft + 1u;
+        uint32_t n_mtp = 1u;
+        while (n_mtp <= m && n_mtp < mtp_ran && path_tok[n_mtp] == dtok[n_mtp]) ++n_mtp;
+        const bool run_tail = defer_tail && n_mtp == K_draft && m == K_draft && path_tok[K_draft] == dtok[K_draft];
+        if (run_tail) n_mtp = K_draft + 1u;
+
+        // ---- commit (stream-ordered; one async commit like the linear path) ------------------------------------------
+        const uint64_t rb = uint64_t(W) * 2u;
+        // 1. reads of the verify pass's pre-mixer rows, before the deferred MTP row reuses sc.X:
+        //    catch-up Xprev ring (slot of position p holds X_39[p - 1]) and Xprev of the next draft (last committed row).
+        for (uint32_t d = n_mtp; d <= m; ++d) {
+            const uint32_t slot = sl.sync.xprev_slot(P_c + d);
+            Q4_TRY(stream->copy_d2d_async(sl.xprev_ring.view(uint64_t(slot) * rb, rb),
+                                          sc.X.view(uint64_t(path_node[d - 1u]) * rb, rb), rb));
+        }
+        Q4_TRY(stream->copy_d2d_async(st->spec_xprev, sc.X.view(uint64_t(path_node[m]) * rb, rb), rb));
+        // 2. v0.7 (C) deferred MTP KV-completion row when the whole draft chain was accepted.
+        if (run_tail) Q4_TRY(encode_mtp_draft_step(a, K_draft, P_c, sp, /*want_logits=*/false, dp_tail));
+        // 3. off-chain winner: move its per-row trunk data onto rows 0 .. m (ascending d never overwrites a later source).
+        const uint32_t ih = mc.idx_heads, qk_w = (ih + 1u) * 128u;
+        const uint64_t qrb = uint64_t(qk_w) * 2u, tail_bytes = uint64_t(kQsaRatio) * kQsaDim * 2u;
+        if (!on_chain) {
+            for (uint32_t d = 1; d <= m; ++d) {
+                const uint32_t src = path_node[d];
+                if (src == d) continue;
+                if (mc.ple.present) {
+                    Q4_TRY(stream->copy_d2d_async(sc.ple_gn.view(uint64_t(d) * rb, rb), sc.ple_gn.view(uint64_t(src) * rb, rb), rb));
+                }
+                for (uint32_t f = 0; f < mc.num_full(); ++f) {
+                    const uint64_t base = uint64_t(f) * kRowsPerStepMax * qrb;
+                    Q4_TRY(stream->copy_d2d_async(sc.qk_keep.view(base + d * qrb, qrb), sc.qk_keep.view(base + src * qrb, qrb), qrb));
+                }
+            }
+            bool closes_group = false;
+            for (uint32_t d = 0; d <= m; ++d) closes_group = closes_group || ((P_c + d) % kQsaRatio) == kQsaRatio - 1u;
+            for (uint32_t l = 0; l < mc.num_layers; ++l) {
+                const LayerWeights& L = w->layers[l];
+                if (!L.full) continue;
+                const uint32_t f = L.sub;
+                TreeKvCompactArgs kc{};
+                kc.verdict = tree.verdict.view(); kc.k_pool = kvv[f].kv_cache_k; kc.v_pool = kvv[f].kv_cache_v;
+                kc.page_table = a.kv->full_page_table_gpu; kc.rows = R_t; kc.kv_len = P_c; kc.hk = mc.num_kv_heads;
+                kc.head_dim = mc.head_dim; kc.page_tokens = pt;
+                Q4_TRY(dispatch_tree_kv_compact(*stream, kc));
+                if (closes_group) {
+                    // Indexer groups closed inside the committed path were compressed from row-order rows: redo them
+                    // from the compacted path rows on the still-uncommitted tail (== sequential decode's keys).
+                    const BufferView keep = sc.qk_keep.view(uint64_t(f) * kRowsPerStepMax * qrb + uint64_t(ih) * 128u * 2u);
+                    QsaCompressArgs qc{};
+                    qc.k_rows = keep; qc.tail = st->qsa_tail.slice(uint64_t(f) * tail_bytes, tail_bytes);
+                    qc.w_norm = L.attn.idx_k_norm; qc.inv_freq = sc.inv_freq.view(); qc.pool = st->qsa_keys[f];
+                    qc.pos0 = P_c; qc.rows = n_commit; qc.k_stride = qk_w;
+                    Q4_TRY(k.qsa_compress(*stream, qc));
+                }
+            }
+        }
+        // 4. GDN: conv ring + recurrent state of the winning chain into the spare halves (commit_verify flips them).
+        if (mc.num_gdn() > 0) {
+            const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim();
+            const uint64_t cs = uint64_t(3) * C * 2, ss = uint64_t(Hv) * 128u * 128u * 4u;
+            const uint32_t trb = gdn_tape_row_bytes(Hk, Hv);
+            for (uint32_t g = 0; g < mc.num_gdn(); ++g) {
+                const BufferView tape = st->gdn_tape.slice(uint64_t(g) * kGdnTapeRows * trb, uint64_t(R_t) * trb);
+                TreeGdnConvCommitArgs cc{};
+                cc.plan = tree.plan.view(); cc.verdict = tree.verdict.view();
+                cc.old_state = st->gdn_conv[st->conv_cur].slice(g * cs, cs); cc.src_rows = tape;
+                cc.new_state = st->gdn_conv[st->conv_cur ^ 1u].slice(g * cs, cs); cc.rows = R_t; cc.channels = C;
+                cc.src_row_bytes = trb; cc.src_off_bytes = gdn_tape_mixed_off(Hk, Hv);
+                Q4_TRY(dispatch_gdn_tree_conv_commit(*stream, cc));
+                if (v.win_end_node != plan.keep_node) { // else pong already holds the winner's post-state
+                    TreeGdnCommitArgs gc{};
+                    gc.plan = tree.plan.view(); gc.verdict = tree.verdict.view(); gc.tape = tape;
+                    gc.state_base = st->gdn_state[st->gdn_cur].slice(g * ss, ss);
+                    gc.state_out = st->gdn_state[st->gdn_cur ^ 1u].slice(g * ss, ss);
+                    gc.rows = R_t; gc.hv = Hv; gc.hk = Hk; gc.tape_row_bytes = trb;
+                    Q4_TRY(dispatch_gdn_tree_commit(*stream, gc));
+                }
+            }
+        }
+        // 5. MTP indexer tail: only the MTP rows that ran on committed tokens (the catch-up commits the rest).
+        {
+            QsaTailCommitArgs mt{};
+            mt.k_rows = sc.mtp_krows.view(); mt.tail = st->qsa_tail.slice(uint64_t(mc.num_full()) * tail_bytes, tail_bytes);
+            mt.pos0 = P_c; mt.accepted = n_mtp; mt.k_stride = kQsaDim;
+            Q4_TRY(k.qsa_tail_commit(*stream, mt));
+        }
+        // 6. trunk commit: PLE ring / trunk QSA tails from the (compacted) rows 0 .. m, cursor flips, n-gram context.
+        Q4_TRY(commit_verify(a.kv, st, R_t, n_commit, P_c, path_tok, /*xprev_saved=*/true, /*skip_mtp_qsa_tail=*/true,
+                             /*skip_gdn=*/true));
+        // 7. MTP <-> trunk sync: MTP valid through P_c + n_mtp - 1, the rest replays before the next MTP draft.
+        (void)sl.sync.record_mtp_synced_step(P_c, n_mtp);
+        for (uint32_t d = n_mtp; d <= m; ++d) (void)sl.sync.record_committed_token(P_c + d, path_tok[d]);
+        sl.drafter.append_tokens(emitted->data(), static_cast<uint32_t>(emitted->size()));
+
+        // ---- controllers / metrics (depth controllers see the MTP chain's own acceptance) ---------------------------
+        const uint32_t chain_acc = on_chain ? m : 0u;
+        if (mtp_opt.use_device_verdict()) mtp_opt.observe(chain_acc, K_draft);
+        if (mtp_adapt_k3_v18_enabled()) a.k3.observe(chain_acc, K_draft);
+        a.confk.observe(chain_acc, K_draft, mmil_draft, mvalid);
+        record_mtp_conf_trunc_for_test(K_verify, K_draft, chain_acc);
+        a.mtp_steps += 1;
+        if (greedy && chain_acc < n_chain - 1u) a.shortlist_guard.observe_miss(on_chain ? emitted->back() : path_tok[1]);
+        const uint32_t proposed = K_draft + (R_t - n_chain);
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            metrics.spec_draft_tokens_total += proposed;
+            metrics.spec_accepted_total += m;
+            metrics.spec_drafts_total += 1;
+        }
+        a.m.spec_proposed += proposed;
+        a.m.spec_accepted += m;
+        a.m.spec_steps += 1;
+        g_v23_tree_steps.fetch_add(1u, std::memory_order_relaxed);
+        if (!on_chain) g_v23_tree_off_chain_wins.fetch_add(1u, std::memory_order_relaxed);
+        g_v23_tree_catchup_rows.fetch_add(n_commit - n_mtp, std::memory_order_relaxed);
+        *done = true;
         return Status::Ok();
     }
 
@@ -2385,11 +2991,16 @@ struct Qwen4Engine::Impl {
         // K_draft drafts are accepted; it is deferred to the full-accept branch below (rollback
         // STATOR_NO_V07_MTP_DEFER_TAIL=1).
         const bool defer_tail = mtp_defer_tail_row_enabled();
+        // v23: tree-capable step (static gates; lazily allocates the tree scratch). Greedy chains additionally keep draft
+        // row 0's mixer output (one 2*D-byte copy node) for the post-chain depth-1 top-2 probe.
+        const bool tree_on  = tree_step_eligible(a, sp, greedy, K_draft);
+        const bool probe_h0 = tree_on && greedy;
         bool chain_done = false;
         if (greedy && defer_tail) {
             // v0.18 single-graph chain (enqueues the mtp_tail_work refresh itself: before the launch, or v0.19
             // MTP_DRAFT_FAST inside the graph).
-            Q4_TRY(encode_mtp_chain_graph(a, K_draft, P_c, anchor, dp_rows, mtp_draft_fast_v19_enabled(), &chain_done));
+            Q4_TRY(encode_mtp_chain_graph(a, K_draft, P_c, anchor, dp_rows, mtp_draft_fast_v19_enabled(), &chain_done,
+                                          probe_h0));
         }
         if (!chain_done) {
             Q4_TRY(stream->copy_d2d_async(sc.mtp_tail_work.view(),
@@ -2414,7 +3025,7 @@ struct Qwen4Engine::Impl {
         const uint32_t chain_rows = chain_done ? 0u : (defer_tail ? K_draft : K_draft + 1u);
         for (uint32_t j = 0; j < chain_rows; ++j) {
             Q4_TRY(encode_mtp_draft_step(a, j, P_c, sp, /*want_logits=*/j < K_draft,
-                                         j < K_draft ? dp_rows : dp_tail));
+                                         j < K_draft ? dp_rows : dp_tail, probe_h0));
             if (!greedy && j < K_draft) {
                 // T > 0: sample d_{j+1} from q = filtered softmax(draft logits) on the host (needs the logits now).
                 Q4_TRY(commit_wait());
@@ -2448,6 +3059,14 @@ struct Qwen4Engine::Impl {
             }
         }
         const uint32_t R_verify = K_verify + 1u;
+
+        // ---- 1c. v23 confidence-adaptive tree (low depth-1 confidence + strong runner-up => one tree verify) -------
+        if (tree_on) {
+            bool tree_done = false;
+            Q4_TRY(tree_spec_step(a, sp, greedy, K_draft, K_verify, mvalid, mmil_draft, defer_tail, dp_rows, dp_tail, P_c,
+                                  anchor, emitted, &tree_done));
+            if (tree_done) return Status::Ok();
+        }
 
         // ---- 2. trunk verify: [anchor, d_1..d_{K_verify}] in ONE strict rows-exact pass ----------------------------
         Q4_TRY(mgr->open_verify(*a.kv, R_verify));
@@ -3677,6 +4296,27 @@ void qw4_v22_prompt_lookup_counts_for_test(uint64_t* lookup_steps, uint64_t* cat
     }
     if (lookup_steps != nullptr) *lookup_steps = g_v22_prompt_lookup_steps.load(std::memory_order_relaxed);
     if (catchup_rows != nullptr) *catchup_rows = g_v22_prompt_lookup_catchup_rows.load(std::memory_order_relaxed);
+}
+
+// v23 TREE_SPEC test-only counters (declared only in tests/property/prop_mtp_parity.cu; no public header change):
+// committed tree steps, steps whose winning path left the main chain, exact depth-1 top-2 probes, and committed rows
+// handed to the MTP lookup catch-up. `reset` returns the values and zeroes them atomically per counter.
+void qw4_v23_tree_counts_for_test(uint64_t* tree_steps, uint64_t* off_chain_wins, uint64_t* probes,
+                                  uint64_t* catchup_rows, bool reset) noexcept {
+    auto rd = [reset](std::atomic<uint64_t>& c, uint64_t* out) {
+        const uint64_t v = reset ? c.exchange(0u, std::memory_order_relaxed) : c.load(std::memory_order_relaxed);
+        if (out != nullptr) *out = v;
+    };
+    rd(g_v23_tree_steps, tree_steps);
+    rd(g_v23_tree_off_chain_wins, off_chain_wins);
+    rd(g_v23_tree_probes, probes);
+    rd(g_v23_tree_catchup_rows, catchup_rows);
+}
+
+// v23: lazily allocated tree scratch bytes of `eng` (0 until its first tree-eligible step; test-only).
+uint64_t qw4_v23_tree_scratch_bytes_for_test(const Qwen4Engine& eng) noexcept {
+    const Qwen4Engine::Impl* I = v22_lookup_engine(&eng);
+    return (I != nullptr && I->tree.ready) ? I->tree.bytes : 0u;
 }
 
 // Byte images of every piece of MTP state a cold prompt prefill leaves behind (the test declares an identical struct).
