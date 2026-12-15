@@ -2505,9 +2505,12 @@ struct Qwen4Engine::Impl {
     }
 
     // Static gates of a tree-capable MTP step (checked before the draft chain; allocates the scratch on first use).
+    // Paired ABBA on GB10 (#536) showed single-Spark tree probing regresses mixed decode (-8%..-16%) vs linear K<=7,
+    // so v23 tree speculation is opt-in via STATOR_V23_TREE_SPEC=1 while keeping STATOR_NO_V23_TREE_SPEC=1 live.
     bool tree_step_eligible(const Active& a, const SamplingParams& sp, bool greedy, uint32_t K_draft) {
-        if (!tree_spec_v23_enabled() || cfg.tp_size != 1u || cfg.spec.max_draft_k < 2u || K_draft == 0u || tree.failed ||
-            a.state_idx >= slot_lookup.size() || !slot_lookup[a.state_idx].sync.can_use_mtp()) {
+        if (!qw4_env_flag_set("STATOR_V23_TREE_SPEC") || !tree_spec_v23_enabled() || cfg.tp_size != 1u ||
+            cfg.spec.max_draft_k < 2u || K_draft == 0u || tree.failed || a.state_idx >= slot_lookup.size() ||
+            !slot_lookup[a.state_idx].sync.can_use_mtp()) {
             return false;
         }
         if (!greedy && !tree_mode_b_ok(sp)) return false;

@@ -5429,7 +5429,6 @@ void prop_v23_tree_spec_engine() {
 
     EnvGuard                     rb0("STATOR_NO_V23_TREE_SPEC", nullptr);
     EnvGuard                     fc0("STATOR_TEST_V23_TREE_FORCE", nullptr);
-    EnvGuard                     kc0("STATOR_TEST_V18_MTP_K_CYCLE", nullptr);
     std::unique_ptr<Qwen4Engine> on;
     {
         const Status st = v23_open_engine(bundle, stator::SpecMode::Mtp, /*prefix_cache=*/true, &on);
@@ -5450,7 +5449,20 @@ void prop_v23_tree_spec_engine() {
         return ok;
     };
 
-    // (a) natural confidence gates (default).
+    // Default (STATOR_V23_TREE_SPEC unset): 0 tree steps/probes/scratch, exact linear v0.22 path.
+    {
+        EnvGuard        def_off("STATOR_V23_TREE_SPEC", nullptr);
+        (void)v23_counts(true);
+        const bool      eq_def = all_eq("v23 default off");
+        const V23Counts c_def  = v23_counts(true);
+        chk(eq_def && c_def.steps == 0u && c_def.probes == 0u && qw4_v23_tree_scratch_bytes_for_test(*on) == 0u,
+            "v23 default (STATOR_V23_TREE_SPEC unset): linear v0.22 path, T=0 == spec off, 0 tree steps/probes/scratch");
+    }
+
+    EnvGuard                     opt_in("STATOR_V23_TREE_SPEC", "1");
+    EnvGuard                     kc0("STATOR_TEST_V18_MTP_K_CYCLE", nullptr);
+
+    // (a) natural confidence gates with STATOR_V23_TREE_SPEC=1.
     (void)v23_counts(true);
     const bool      eq_nat = all_eq("v23 default gates");
     const V23Counts c_nat  = v23_counts(true);
