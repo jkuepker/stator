@@ -639,10 +639,23 @@ __global__ void qw4_head_screen_candidates_batch(const Qw4BatchCtrl* ctrl, const
 }
 
 // qw4_head_screen_finalize_batch. Grid (1, batch_bucket) x 1.
+// v24 TP2_HEADSCREEN: out_logits (nullptr => the pre-v24 kernel behaviour) receives the winning exact logit of every
+// live slot (the SAME qw4_hs_unpack_logit(best_key) value as work->out_logit / single-row out_logit); dead slots
+// b in [active_count, batch_bucket) then get the mode-A "no candidate" record (token -1, logit qNaN) so a
+// rows = batch_bucket vocab-parallel all-reduce never packs stale ids (deterministic under any replayed active_count).
 __global__ void qw4_head_screen_finalize_batch(const Qw4BatchCtrl* ctrl, Qw4HeadScreenWork* work_arr,
-                                               uint32_t batch_bucket, int32_t* out_tokens) {
+                                               uint32_t batch_bucket, int32_t* out_tokens, float* out_logits) {
     const uint32_t b = blockIdx.y;
+    if (b >= batch_bucket) {
+        return;
+    }
     if (b >= qw4_minu(ctrl->active_count, batch_bucket)) {
+        if (out_logits != nullptr) {
+            out_logits[b] = __int_as_float(0x7FC00000);
+            if (out_tokens != nullptr) {
+                out_tokens[b] = -1;
+            }
+        }
         return;
     }
     Qw4HeadScreenWork*       work = &work_arr[b];
@@ -654,6 +667,9 @@ __global__ void qw4_head_screen_finalize_batch(const Qw4BatchCtrl* ctrl, Qw4Head
     work->used_fallback = (work->force_fallback != 0u || work->num_cand > kMaxHeadScreenCandidates) ? 1u : 0u;
     if (out_tokens != nullptr) {
         out_tokens[b] = tok;
+    }
+    if (out_logits != nullptr) {
+        out_logits[b] = lg;
     }
 }
 
@@ -2153,6 +2169,8 @@ __global__ void qw4_head_screen_pass1_nvfp4_b16_v17(const Qw4BatchCtrl* ctrl, co
 //   row = (idx < head_n) ? idx : tail_base + (idx - head_n)
 // Full vocabulary: n_rows = head_n = V. Shortlist: n_rows = N + kDraftShortlistTailRows, head_n = N,
 // tail_base = V - kDraftShortlistTailRows. Keys always carry the REAL row id (ties -> lowest real token id).
+// v24 explicit (head, tail) ranges (qw4_draft_scan_plan) reuse the same map: head-only => n_rows = head_n = H,
+// tail-only => head_n = 0, tail_base = V - T; the plan never produces overlapping ranges.
 //
 // v0.19 MTP_CONF_DEPTH (kTop2 = true; kTop2 = false keeps exactly the v0.18 loads / reduction / writes): every lane-0
 // additionally keeps the best DISTINCT-row runner-up key; blocks write their top-2 (partial[b], partial2[b]). Zero
@@ -2318,11 +2336,25 @@ __device__ __forceinline__ unsigned long long qw4_hs_draft_ld(const unsigned lon
     }
 }
 
+// v24 TP2_HEADSCREEN: the scan's rank-local Qw4DraftTop2 record from its global top-2 keys (key 0 => none; keys are
+// distinct, so k2 != 0 implies a DISTINCT runner-up row, whose logit equals v1 on an intra-scan tie). Integer-only
+// decode (qw4_hs_unpack_*): identical under any math flags.
+__device__ __forceinline__ void qw4_hs_draft_write_top2(Qw4DraftTop2* out, unsigned long long k1,
+                                                        unsigned long long k2) {
+    Qw4DraftTop2 r;
+    r.v1    = k1 != 0ull ? qw4_hs_unpack_logit(k1) : __uint_as_float(0xFF800000u);
+    r.id1   = k1 != 0ull ? qw4_hs_unpack_row(k1) : kQw4DraftTop2NoId;
+    r.v2    = k2 != 0ull ? qw4_hs_unpack_logit(k2) : __uint_as_float(0xFF800000u);
+    r.flags = (k1 != 0ull ? kQw4DraftTop2HasTop1 : 0u) | (k2 != 0ull ? kQw4DraftTop2HasRunnerUp : 0u);
+    *out    = r;
+}
+
 // Body of qw4_head_screen_draft_nvfp4_final (256 threads; shared with the v0.20 fused kernel's last block).
+// v24: out_top2 (kTop2 only; nullptr => not written) receives the Qw4DraftTop2 record of the same keys.
 template <bool kTop2, bool kL2>
 __device__ __forceinline__ void qw4_hs_draft_final_body(const unsigned long long* partial,
                                                         const unsigned long long* partial2, uint32_t n_partial,
-                                                        int32_t* out_token, float* out_margin,
+                                                        int32_t* out_token, float* out_margin, Qw4DraftTop2* out_top2,
                                                         unsigned long long* warp_best) {
     Qw4HsTop2 t{0ull, 0ull};
     for (uint32_t i = threadIdx.x; i < n_partial; i += 256u) {
@@ -2367,6 +2399,9 @@ __device__ __forceinline__ void qw4_hs_draft_final_body(const unsigned long long
                 *out_margin = (g.k2 == 0ull) ? __int_as_float(0x7F800000)
                                              : qw4_hs_unpack_logit(g.k1) - qw4_hs_unpack_logit(g.k2);
             }
+            if (out_top2 != nullptr) {
+                qw4_hs_draft_write_top2(out_top2, g.k1, g.k2);
+            }
         } else {
             unsigned long long b = warp_best[0];
 #pragma unroll
@@ -2388,9 +2423,9 @@ __device__ __forceinline__ void qw4_hs_draft_final_body(const unsigned long long
 template <bool kTop2>
 __global__ void qw4_head_screen_draft_nvfp4_final(const unsigned long long* partial,
                                                   const unsigned long long* partial2, uint32_t n_partial,
-                                                  int32_t* out_token, float* out_margin) {
+                                                  int32_t* out_token, float* out_margin, Qw4DraftTop2* out_top2) {
     __shared__ unsigned long long warp_best[kTop2 ? 16 : 8]; // [8 + w]: warp w's runner-up (kTop2 only)
-    qw4_hs_draft_final_body<kTop2, false>(partial, partial2, n_partial, out_token, out_margin, warp_best);
+    qw4_hs_draft_final_body<kTop2, false>(partial, partial2, n_partial, out_token, out_margin, out_top2, warp_best);
 }
 
 // v0.20 MTP_DRAFT_V2 (rollback STATOR_NO_V20_MTP_DRAFT_V2=1 => the two kernels above): pass + final in ONE launch.
@@ -2405,7 +2440,7 @@ __global__ void qw4_head_screen_draft_nvfp4_fused(const uint8_t* wq, const uint8
                                                   const uint16_t* x, unsigned long long* partial,
                                                   unsigned long long* partial2, unsigned int* done, uint32_t n_rows,
                                                   uint32_t head_n, uint32_t tail_base, uint32_t dim,
-                                                  int32_t* out_token, float* out_margin) {
+                                                  int32_t* out_token, float* out_margin, Qw4DraftTop2* out_top2) {
     extern __shared__ float       hs_draft_xs[];
     __shared__ unsigned long long warp_best[kTop2 ? 16 : 8];
     __shared__ unsigned int       s_last;
@@ -2421,7 +2456,7 @@ __global__ void qw4_head_screen_draft_nvfp4_fused(const uint8_t* wq, const uint8
         return; // block-uniform
     }
     __threadfence(); // the last ticket observed every other block's fenced partial stores
-    qw4_hs_draft_final_body<kTop2, true>(partial, partial2, gridDim.x, out_token, out_margin, warp_best);
+    qw4_hs_draft_final_body<kTop2, true>(partial, partial2, gridDim.x, out_token, out_margin, out_top2, warp_best);
     if (threadIdx.x == 0u) {
         *done = 0u; // all gridDim.x tickets drawn: reset for the next launch / graph replay
     }
@@ -3102,7 +3137,7 @@ Status qw4_head_screen_candidates(CudaStream& s, const HeadScreenState& st, cons
 
 Status qw4_head_screen_batch(CudaStream& s, const HeadScreenState& st, const Qw4BatchCtrl* d_ctrl,
                              const BufferView& lm_head, const BufferView& x, uint32_t batch_bucket,
-                             const BufferView& out_tokens) {
+                             const BufferView& out_tokens, const BufferView& out_logits) {
     if (!st.valid()) return hs_bad("qw4_head_screen_batch: state not built");
     if (d_ctrl == nullptr) return hs_bad("qw4_head_screen_batch: null d_ctrl");
     if (batch_bucket == 0u || batch_bucket > kMaxHeadScreenBatch) {
@@ -3118,6 +3153,10 @@ Status qw4_head_screen_batch(CudaStream& s, const HeadScreenState& st, const Qw4
     }
     if (!out_tokens.valid() || out_tokens.size < uint64_t(batch_bucket) * 4u) {
         return hs_bad("qw4_head_screen_batch: out_tokens view too small");
+    }
+    // v24 TP2_HEADSCREEN: optional per-slot winning exact logits (validated before any launch).
+    if (out_logits.valid() && (out_logits.size < uint64_t(batch_bucket) * 4u || (out_logits.dev_addr % 4u) != 0u)) {
+        return hs_bad("qw4_head_screen_batch: out_logits view too small / not 4-byte aligned");
     }
 
     const bool         screen    = head_screen_enabled(); // env read at record time (frozen into a captured graph)
@@ -3216,7 +3255,8 @@ Status qw4_head_screen_batch(CudaStream& s, const HeadScreenState& st, const Qw4
     if (!r.ok()) return r;
 
     detail::qw4_head_screen_finalize_batch<<<dim3(1u, batch_bucket), dim3(1), 0, cs>>>(
-        d_ctrl, work_arr, batch_bucket, out_tokens.dev_ptr<int32_t>());
+        d_ctrl, work_arr, batch_bucket, out_tokens.dev_ptr<int32_t>(),
+        out_logits.valid() ? out_logits.dev_ptr<float>() : nullptr);
     e = cudaGetLastError();
     if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_finalize_batch");
     return Status::Ok();
@@ -3269,7 +3309,8 @@ Status head_screen_build_draft_nvfp4(CudaDevice& dev, CudaStream& s, const Buffe
 
 Status qw4_head_screen_draft_nvfp4(CudaStream& s, const HeadScreenState& st, const BufferView& x,
                                    const BufferView& out_token, uint32_t shortlist_n, const BufferView& out_margin,
-                                   bool fit_grid, bool fused_in) {
+                                   bool fit_grid, bool fused_in, const BufferView& out_top2_view,
+                                   uint32_t tail_rows) {
     if (!st.draft_valid()) return hs_bad("qw4_head_screen_draft_nvfp4: draft head not built");
     const uint32_t V = st.draft_vocab;
     const uint32_t D = st.draft_dim;
@@ -3278,19 +3319,27 @@ Status qw4_head_screen_draft_nvfp4(CudaStream& s, const HeadScreenState& st, con
     }
     if (!out_token.valid() || out_token.size < 4u) return hs_bad("qw4_head_screen_draft_nvfp4: out_token view too small");
     // v0.19: optional runner-up margin (BufferView{} => the v0.18 top-1 kernels, nothing else written).
-    const bool top2 = out_margin.valid();
-    if (top2 && (out_margin.size < 4u || (out_margin.dev_addr % 4u) != 0u)) {
+    if (out_margin.valid() && (out_margin.size < 4u || (out_margin.dev_addr % 4u) != 0u)) {
         return hs_bad("qw4_head_screen_draft_nvfp4: out_margin view too small / not 4-byte aligned");
     }
+    // v24 TP2_HEADSCREEN: optional rank-local top-2 record (also needs the top-2 kernels).
+    if (out_top2_view.valid() &&
+        (out_top2_view.size < sizeof(Qw4DraftTop2) || (out_top2_view.dev_addr % alignof(Qw4DraftTop2)) != 0u)) {
+        return hs_bad("qw4_head_screen_draft_nvfp4: out_top2 view too small / not 16-byte aligned");
+    }
+    const bool top2 = out_margin.valid() || out_top2_view.valid();
     if (top2 && st.draft_partial.size < uint64_t(kDraftNvfp4PartialSlots) * 8u) {
         return hs_bad("qw4_head_screen_draft_nvfp4: draft_partial too small for the runner-up keys");
     }
+    float* const        margin_p = out_margin.valid() ? out_margin.dev_ptr<float>() : nullptr;
+    Qw4DraftTop2* const top2_p   = out_top2_view.valid() ? out_top2_view.dev_ptr<Qw4DraftTop2>() : nullptr;
 
-    // Shortlist [0, N) U [V - tail, V) iff 0 < N and N + tail < V (written overflow-free); else the full vocabulary.
-    const bool     shortlist = shortlist_n > 0u && V > kDraftShortlistTailRows && shortlist_n < V - kDraftShortlistTailRows;
-    const uint32_t n_rows    = shortlist ? shortlist_n + kDraftShortlistTailRows : V;
-    const uint32_t head_n    = shortlist ? shortlist_n : V;
-    const uint32_t tail_base = shortlist ? V - kDraftShortlistTailRows : 0u;
+    // v0.9 shortlist [0, N) U [V - kDraftShortlistTailRows, V) iff 0 < N and N + tail < V, else the full vocabulary
+    // (tail_rows == kDraftScanLegacyTail); v24 explicit (head, tail) ranges otherwise. Every row at most once.
+    const Qw4DraftScanPlan plan      = qw4_draft_scan_plan(V, shortlist_n, tail_rows);
+    const uint32_t         n_rows    = plan.n_rows;
+    const uint32_t         head_n    = plan.head_n;
+    const uint32_t         tail_base = plan.tail_base;
 
     const cudaStream_t  cs       = hs_raw(s);
     unsigned long long* partial  = st.draft_partial.view().dev_ptr<unsigned long long>();
@@ -3310,11 +3359,11 @@ Status qw4_head_screen_draft_nvfp4(CudaStream& s, const HeadScreenState& st, con
         if (top2) {
             detail::qw4_head_screen_draft_nvfp4_fused<true><<<dim3(g), dim3(256), smem, cs>>>(
                 wq, sb, sr, xp, partial, partial2, done, n_rows, head_n, tail_base, D, out_token.dev_ptr<int32_t>(),
-                out_margin.dev_ptr<float>());
+                margin_p, top2_p);
         } else {
             detail::qw4_head_screen_draft_nvfp4_fused<false><<<dim3(g), dim3(256), smem, cs>>>(
                 wq, sb, sr, xp, partial, nullptr, done, n_rows, head_n, tail_base, D, out_token.dev_ptr<int32_t>(),
-                nullptr);
+                nullptr, nullptr);
         }
         const cudaError_t fe = cudaGetLastError();
         if (fe != cudaSuccess) return hs_cuda_fail(fe, "qw4_head_screen_draft_nvfp4_fused");
@@ -3331,10 +3380,10 @@ Status qw4_head_screen_draft_nvfp4(CudaStream& s, const HeadScreenState& st, con
     if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_draft_nvfp4_pass");
     if (top2) {
         detail::qw4_head_screen_draft_nvfp4_final<true><<<dim3(1), dim3(256), 0, cs>>>(
-            partial, partial2, g, out_token.dev_ptr<int32_t>(), out_margin.dev_ptr<float>());
+            partial, partial2, g, out_token.dev_ptr<int32_t>(), margin_p, top2_p);
     } else {
         detail::qw4_head_screen_draft_nvfp4_final<false><<<dim3(1), dim3(256), 0, cs>>>(
-            partial, nullptr, g, out_token.dev_ptr<int32_t>(), nullptr);
+            partial, nullptr, g, out_token.dev_ptr<int32_t>(), nullptr, nullptr);
     }
     e = cudaGetLastError();
     if (e != cudaSuccess) return hs_cuda_fail(e, "qw4_head_screen_draft_nvfp4_final");
@@ -3342,12 +3391,10 @@ Status qw4_head_screen_draft_nvfp4(CudaStream& s, const HeadScreenState& st, con
 }
 
 Status qw4_head_screen_draft_grid_for_test(const HeadScreenState& st, CudaStream& s, uint32_t shortlist_n,
-                                           bool top2, bool fit_grid, uint32_t* grid, bool fused) {
+                                           bool top2, bool fit_grid, uint32_t* grid, bool fused, uint32_t tail_rows) {
     if (grid == nullptr || !st.draft_valid()) return hs_bad("qw4_head_screen_draft_grid_for_test: bad arguments");
-    const uint32_t V         = st.draft_vocab;
-    const bool     shortlist = shortlist_n > 0u && V > kDraftShortlistTailRows && shortlist_n < V - kDraftShortlistTailRows;
-    const uint32_t n_rows    = shortlist ? shortlist_n + kDraftShortlistTailRows : V;
-    *grid                    = hs_draft_grid(hs_raw(s), n_rows, st.draft_dim, top2, fit_grid, fused);
+    const uint32_t n_rows = qw4_draft_scan_plan(st.draft_vocab, shortlist_n, tail_rows).n_rows;
+    *grid                 = hs_draft_grid(hs_raw(s), n_rows, st.draft_dim, top2, fit_grid, fused);
     return Status::Ok();
 }
 

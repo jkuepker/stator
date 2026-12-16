@@ -4,6 +4,7 @@
 
 #include "qwen4_tp.hpp"
 
+#include "kernels/qw4_graph_ctrl.cuh"  // Qw4DraftTop2, kDraftShortlistTailRows, qw4_env_flag_set (pure C++ safe)
 #include "kernels/qw4_nvfp4_dispatch.hpp"
 
 #include <cstddef>
@@ -17,6 +18,9 @@ namespace stator::qwen4 {
 static_assert(kTpNvfp4Group == nvfp4::kNvfp4GroupSize, "NVFP4 group size mirrors qw4_nvfp4_dispatch.hpp");
 static_assert(kTpNvfp4KAlign == nvfp4::kNvfp4KAlign, "NVFP4 K alignment mirrors qw4_nvfp4_dispatch.hpp");
 static_assert(kTpMaxCmdTokens >= kRowsPerStepMax, "a verify step's tokens fit one TpStepCommand");
+static_assert(kTpDraftTop2Bytes == sizeof(Qw4DraftTop2) && (kTpDraftTop2Bytes % 2u) == 0u,
+              "the draft top-2 wire record is a whole number of bf16 transport elements");
+static_assert(kMaxHeadScreenBatch == 16u, "mode-A HeadScreen all-reduce rows: batch buckets 1..16");
 
 namespace {
 
@@ -757,6 +761,57 @@ Status qw4_tp_vocab_allgather_or_merge(CollectiveBackend& comm, CudaStream& s, c
     m.elem_bytes  = a.elem_bytes;
     return tp::vocab_merge(s, m);
 }
+
+// =================================================================================================================
+// v24 TP2_HEADSCREEN: sharded NVFP4 draft head top-2
+// =================================================================================================================
+TpDraftScan tp_draft_scan_range(const Qwen4TpLayout& L, uint32_t shortlist_n) noexcept {
+    // TP = 1 legacy rule (qw4_draft_scan_plan with kDraftScanLegacyTail): shortlist iff 0 < N and N + tail < V.
+    const Qw4DraftScanPlan g = qw4_draft_scan_plan(L.vocab, shortlist_n, kDraftScanLegacyTail);
+    if (g.n_rows == L.vocab) {
+        // Full vocabulary on TP = 1 => the full shard on every rank (an empty shard scans nothing).
+        TpDraftScan full{};
+        full.skip = L.vocab_local() == 0u;
+        return full;
+    }
+    return tp_draft_scan_split(L.vocab, L.tp_size, L.tp_rank, shortlist_n, kDraftShortlistTailRows);
+}
+
+Status qw4_tp_draft_top2_allreduce(CollectiveBackend& comm, CudaStream& s, const Qwen4TpLayout& L,
+                                   const TpDraftTop2Args& a) {
+    QW4TPC_TRY(check_comm(comm, L, "draft_top2_allreduce"));
+    if (!a.packed.valid() || a.packed.size < kTpDraftTop2Bytes) return inval("draft_top2_allreduce: packed view too small");
+    if (!a.out_token.valid() || a.out_token.size < 4u) return inval("draft_top2_allreduce: out_token view too small");
+    if (L.tp_size > 1u && (!a.gathered.valid() || a.gathered.size < tp_draft_top2_gathered_bytes(L.tp_size))) {
+        return inval("draft_top2_allreduce: gathered view too small");
+    }
+    if (a.local_top2.valid() && a.local_top2.size < kTpDraftTop2Bytes) {
+        return inval("draft_top2_allreduce: local_top2 view too small");
+    }
+
+    tp::DraftTop2PackArgs pa;
+    pa.local_top2   = a.local_top2;
+    pa.packed       = a.packed;
+    pa.vocab_local  = L.vocab_local();
+    pa.vocab_offset = L.vocab_offset();
+    QW4TPC_TRY(tp::draft_top2_pack(s, pa));
+
+    BufferView gathered = a.packed;
+    if (L.tp_size > 1u) {
+        // Raw byte transport: 16 B = 8 "bf16 elements" per rank (no arithmetic => value / id bits travel exactly).
+        QW4TPC_TRY(comm.all_gather_bf16(a.packed.slice(0, kTpDraftTop2Bytes), a.gathered, kTpDraftTop2Bytes / 2u, s));
+        gathered = a.gathered;
+    }
+    tp::DraftTop2ReduceArgs ra;
+    ra.gathered   = gathered;
+    ra.out_token  = a.out_token;
+    ra.out_margin = a.out_margin;
+    ra.out_top2   = a.out_top2;
+    ra.tp_size    = L.tp_size;
+    return tp::draft_top2_reduce(s, ra);
+}
+
+bool tp2_headscreen_v24_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V24_TP2_HEADSCREEN"); }
 
 // =================================================================================================================
 // Lockstep step command

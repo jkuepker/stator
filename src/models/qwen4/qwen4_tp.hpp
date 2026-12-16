@@ -399,6 +399,38 @@ struct VocabMergeArgs {
 };
 Status vocab_merge(CudaStream& s, const VocabMergeArgs& a);  // qw4_tp_vocab_merge_exact
 
+// ---- v24 vocab-parallel NVFP4 draft head top-2 (16 B records, u32[4] wire layout of Qw4DraftTop2 in
+// kernels/qw4_graph_ctrl.cuh: {v1 F32 bits, id1, v2 F32 bits, flags}) ------------------------------------------
+// Pack: this rank's local record (LOCAL id1 in [0, vocab_local)) -> wire record with the GLOBAL id1 = vocab_offset +
+// id1. A missing local_top2 view, vocab_local == 0, a record without kQw4DraftTop2HasTop1, or id1 >= vocab_local =>
+// the "none" record {-inf, 0xFFFFFFFF, -inf, flags 0}. Values are re-canonicalised (NaN -> -inf, -0 -> +0: the
+// HeadScreen key order) and the runner-up is dropped unless both flags are set. One thread, pure bit moves.
+struct DraftTop2PackArgs {
+    BufferView local_top2;        // 16 B, 4-byte aligned (optional)
+    BufferView packed;            // 16 B, 4-byte aligned
+    uint32_t   vocab_local  = 0;
+    uint32_t   vocab_offset = 0;
+};
+Status draft_top2_pack(CudaStream& s, const DraftTop2PackArgs& a);  // qw4_tp_draft_top2_pack_exact
+
+// Reduces gathered [tp_size] wire records (rank-major) to the TP = 1 draft result, BITWISE:
+//   winner    = the record with the largest HeadScreen key (canonical v1, then LOWEST global id) -- TP = 1's top-1 key;
+//   runner-up = the largest canonical value among { winner.v2 (if it has a runner-up), every other rank's v1 (if it
+//               has a top-1) } -- the global distinct-row runner-up of the union of the disjoint per-rank scans;
+//   out_token = winner global id (0 when no rank scanned a row, as the TP = 1 kernel's empty key);
+//   out_margin (optional) = +inf without a runner-up, else winner.v1 - runner_up evaluated EXACTLY as the TP = 1
+//               draft kernel does (that kernel lives in a --use_fast_math TU => sub.ftz.f32; reproduced here with
+//               IEEE-RN subtraction + explicit integer flush of subnormal operands / results to signed zero);
+//   out_top2  (optional, 16 B) = {winner.v1, winner global id, runner-up value, flags} (none record if no winner).
+struct DraftTop2ReduceArgs {
+    BufferView gathered;          // u32 [tp_size, 4]
+    BufferView out_token;         // I32 [1]
+    BufferView out_margin;        // F32 [1] (optional)
+    BufferView out_top2;          // 16 B global record (optional)
+    uint32_t   tp_size = 1;
+};
+Status draft_top2_reduce(CudaStream& s, const DraftTop2ReduceArgs& a);  // qw4_tp_draft_top2_reduce_exact
+
 // cudaStreamSynchronize(stream) (nullptr => legacy default stream).
 Status stream_synchronize(CUstream_st* stream);
 
@@ -500,6 +532,94 @@ inline uint64_t tp_top1_gathered_bytes(uint32_t tp_size, uint32_t rows) noexcept
 inline uint64_t tp_merge_gathered_bytes(const Qwen4TpLayout& L, uint32_t rows, uint32_t elem_bytes) noexcept {
     return uint64_t(L.tp_size) * rows * L.vocab_split * elem_bytes;
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// v24 TP2_HEADSCREEN: sharded FP8 HeadScreen (mode A) + sharded NVFP4 MTP draft head
+// ---------------------------------------------------------------------------------------------------------------
+// HeadScreen greedy head under TP = 2 (exact): each rank runs qw4_head_screen_candidates (rows = 1, out_logit) or
+// qw4_head_screen_batch (rows = batch_bucket <= kMaxHeadScreenBatch = 16, out_logits) on ITS lm_head shard, then
+// qw4_tp_vocab_top1_allreduce in mode A (local_logits = BufferView{}, local_ids = the local tokens, local_vals = the
+// local exact logits). HeadScreen logits are canonical key values (no NaN, no -0), on which the qw4_argmax order used
+// by the reduce equals the HeadScreen key order, so the merged (id, value) is BITWISE the TP = 1 HeadScreen result.
+// Dead batch slots carry (-1, qNaN) and merge to id -1 on every rank. The packed / gathered scratch of the TP lm_head
+// (tp_top1_gathered_bytes(tp_size, rows), rows <= 16) covers every batch bucket.
+//
+// Draft head under TP = 2: rank r runs qw4_head_screen_draft_nvfp4(..., shortlist_n = scan.head_rows, out_margin =
+// BufferView{} (or a scratch), fit_grid, fused, out_top2 = <16 B local record>, tail_rows = scan.tail_rows) with
+// scan = tp_draft_scan_range(L, shortlist_n) (skipped, with local_top2 = BufferView{}, when scan.skip), then
+// qw4_tp_draft_top2_allreduce. Each row's NVFP4 logit depends only on that row's quantised weights (quantisation is
+// per row) and x, the per-rank scans partition the TP = 1 scan set, and the top-2 merge is a max over exact keys =>
+// draft token AND margin are BITWISE the TP = 1 qw4_head_screen_draft_nvfp4(shortlist_n, out_margin) result.
+inline constexpr uint64_t kTpDraftTop2Bytes = 16;  // sizeof(Qw4DraftTop2)
+inline uint64_t tp_draft_top2_gathered_bytes(uint32_t tp_size) noexcept { return uint64_t(tp_size) * kTpDraftTop2Bytes; }
+// Any TP lm_head top-1 scratch sized for >= 2 rows (packed rows * 8 B, gathered tp_size * rows * 8 B; the engine's is
+// sized for kTpHeadRows >= 16) already holds one draft record (packed) and one per rank (gathered).
+static_assert(kTpDraftTop2Bytes <= 2u * 8u, "a draft top-2 record fits the packed top-1 scratch of 2 rows");
+
+// Per-rank explicit draft scan range (qw4_head_screen_draft_nvfp4's (shortlist_n = head_rows, tail_rows) pair, LOCAL
+// rows of the shard): rows [0, head_rows) U [Vl - tail_rows, Vl). (0, 0) => the FULL shard (qw4_draft_scan_plan).
+// skip => this rank scans NO row (empty shard or empty intersection): do not launch the draft head, pass
+// local_top2 = BufferView{} to qw4_tp_draft_top2_allreduce.
+struct TpDraftScan {
+    uint32_t head_rows = 0;
+    uint32_t tail_rows = 0;
+    bool     skip      = false;
+};
+// Intersection of the GLOBAL explicit scan set of qw4_draft_scan_plan(vocab, head_rows, tail_rows) (explicit mode:
+// [0, H) U [V - T, V) when (H > 0 || T > 0) && T < V && H < V - T, else all of [0, V)) with rank `rank`'s vocab shard,
+// as a LOCAL prefix / suffix pair. The prefix and suffix are disjoint, so the kernel never re-maps or double-visits.
+constexpr TpDraftScan tp_draft_scan_split(uint32_t vocab, uint32_t tp_size, uint32_t rank, uint32_t head_rows,
+                                          uint32_t tail_rows) noexcept {
+    const TpRange r = tp_vocab_range(vocab, tp_size, rank);
+    TpDraftScan   out{};
+    if (r.count == 0u) {
+        out.skip = true;
+        return out;
+    }
+    const bool partial = (head_rows > 0u || tail_rows > 0u) && tail_rows < vocab && head_rows < vocab - tail_rows;
+    if (!partial) {
+        return out;  // full shard
+    }
+    const uint32_t tail_begin = vocab - tail_rows;  // global [tail_begin, V)
+    out.head_rows = head_rows > r.offset ? (head_rows - r.offset < r.count ? head_rows - r.offset : r.count) : 0u;
+    out.tail_rows = r.end() > tail_begin ? (r.end() - tail_begin < r.count ? r.end() - tail_begin : r.count) : 0u;
+    out.skip      = out.head_rows == 0u && out.tail_rows == 0u;
+    return out;
+}
+static_assert(tp_draft_scan_split(248320u, 2, 0, 32768u, 512u).head_rows == 32768u &&
+                  tp_draft_scan_split(248320u, 2, 0, 32768u, 512u).tail_rows == 0u &&
+                  tp_draft_scan_split(248320u, 2, 1, 32768u, 512u).head_rows == 0u &&
+                  tp_draft_scan_split(248320u, 2, 1, 32768u, 512u).tail_rows == 512u,
+              "35B shortlist: rank 0 scans the head, rank 1 the special-token tail");
+static_assert(tp_draft_scan_split(1000u, 2, 0, 100u, 512u).head_rows == 100u &&
+                  tp_draft_scan_split(1000u, 2, 0, 100u, 512u).tail_rows == 24u &&
+                  tp_draft_scan_split(1000u, 2, 1, 100u, 512u).tail_rows == 488u,
+              "a tail wider than V1 spills into rank 0's suffix");
+static_assert(!tp_draft_scan_split(100u, 2, 0, 0u, 0u).skip && tp_draft_scan_split(100u, 2, 1, 0u, 0u).skip,
+              "full scan; the empty rank-1 shard skips");
+
+// The per-rank range of the TP = 1 call qw4_head_screen_draft_nvfp4(shortlist_n) (legacy v0.9 rule: shortlist iff
+// shortlist_n > 0 && shortlist_n + kDraftShortlistTailRows < V, else the full vocabulary). TP = 1 => {shortlist_n,
+// kDraftShortlistTailRows} or the full shard. A rank with an active shortlist and vocab_local > 0 never skips.
+TpDraftScan tp_draft_scan_range(const Qwen4TpLayout& L, uint32_t shortlist_n) noexcept;
+
+// Global draft top-2 merge: pack (local -> global id) + all_gather_bf16 of the raw 16 B record (8 "bf16 elements",
+// bit-exact transport) + reduce (tp::draft_top2_reduce) => out_token / out_margin / out_top2 identical on every rank.
+// tp_size == 1: no collective (gathered = packed). Zero host syncs / allocations: CUDA-Graph capturable.
+struct TpDraftTop2Args {
+    BufferView local_top2;  // 16 B Qw4DraftTop2 of THIS rank's scan (LOCAL id1); BufferView{} => no row scanned
+    BufferView packed;      // scratch >= kTpDraftTop2Bytes, 4-byte aligned (must not alias local_top2 / gathered)
+    BufferView gathered;    // scratch >= tp_draft_top2_gathered_bytes(tp_size), 4-byte aligned (tp_size > 1)
+    BufferView out_token;   // I32 [1] global draft token
+    BufferView out_margin;  // F32 [1] (optional) TP = 1 qw4_head_screen_draft_nvfp4 out_margin, bitwise
+    BufferView out_top2;    // 16 B (optional) global record {v1, global id, runner-up value, flags}
+};
+Status qw4_tp_draft_top2_allreduce(CollectiveBackend& comm, CudaStream& stream, const Qwen4TpLayout& L,
+                                   const TpDraftTop2Args& a);
+
+// Live rollback: STATOR_NO_V24_TP2_HEADSCREEN=1 => TP = 2 keeps the v23 exact vocab-parallel lm_head GEMV heads
+// (no sharded HeadScreen / NVFP4 draft head). Re-read on EVERY call (never cached; record-time for captured graphs).
+bool tp2_headscreen_v24_enabled() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Lockstep step command (rank 0 -> every rank, once per engine step, over CollectiveBackend::broadcast_bytes)

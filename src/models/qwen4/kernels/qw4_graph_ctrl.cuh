@@ -239,6 +239,67 @@ inline constexpr uint32_t kDraftNvfp4PartialSlots = 2u * kDraftNvfp4MaxBlocks; /
 inline constexpr uint32_t kDraftNvfp4DoneSlot     = kDraftNvfp4PartialSlots;
 inline constexpr uint64_t kDraftNvfp4PartialBytes = uint64_t(kDraftNvfp4PartialSlots + 1u) * 8u;
 
+// ---------------------------------------------------------------------------------------------------------------
+// v24 TP = 2 draft head: explicit scan ranges + rank-local top-2 export
+// ---------------------------------------------------------------------------------------------------------------
+// Scan range of qw4_head_screen_draft_nvfp4 over its (possibly vocab-sharded) V rows, selected by the trailing
+// `tail_rows` argument:
+//   * tail_rows == kDraftScanLegacyTail (default; every TP = 1 caller): the v0.9 rule on `shortlist_n` alone,
+//     i.e. EXACTLY the explicit range (head, tail) = (shortlist_n, shortlist_n > 0 ? kDraftShortlistTailRows : 0).
+//   * otherwise EXPLICIT: `shortlist_n` is the HEAD row count and `tail_rows` the TAIL row count. Rows
+//     [0, head) U [V - tail, V) are scanned when that is a proper, non-empty subset of [0, V), i.e.
+//     (head > 0 || tail > 0) && tail < V && head < V - tail (disjoint by construction); every other combination --
+//     (0, 0), or head + tail >= V (overlapping / covering ranges) -- scans the FULL [0, V) exactly once per row (no row
+//     is ever visited twice, so the runner-up / margin never sees a duplicate). A head-only (N, 0) or tail-only
+//     (0, T) range is expressible because the full-scan fallback is keyed on BOTH counts.
+// TP = 2 callers obtain each rank's (head, tail) from tp_draft_scan_range() (qwen4_tp.hpp): the exact intersection
+// of the TP = 1 scan set with the rank's vocab shard (always a prefix U suffix of the shard).
+inline constexpr uint32_t kDraftScanLegacyTail = 0xFFFFFFFFu;
+
+// Virtual-row geometry of a draft scan (rows visited: idx in [0, n_rows) -> idx < head_n ? idx : tail_base + idx -
+// head_n). The full scan is {V, V, 0} (identical kernel arguments to the pre-v24 full-vocabulary launch).
+struct Qw4DraftScanPlan {
+    uint32_t n_rows;
+    uint32_t head_n;
+    uint32_t tail_base;
+};
+inline Qw4DraftScanPlan qw4_draft_scan_plan(uint32_t vocab, uint32_t shortlist_n, uint32_t tail_rows) noexcept {
+    const uint32_t head = shortlist_n;
+    const uint32_t tail = (tail_rows == kDraftScanLegacyTail) ? (shortlist_n > 0u ? kDraftShortlistTailRows : 0u)
+                                                              : tail_rows;
+    // Written overflow-free: tail < V first, then head < V - tail (=> head + tail < V).
+    const bool partial = (head > 0u || tail > 0u) && tail < vocab && head < vocab - tail;
+    if (!partial) {
+        return Qw4DraftScanPlan{vocab, vocab, 0u};
+    }
+    return Qw4DraftScanPlan{head + tail, head, vocab - tail};
+}
+
+// Rank-local top-2 record of one draft scan (16 B; `out_top2` of qw4_head_screen_draft_nvfp4, input of
+// qw4_tp_draft_top2_allreduce). Logits are CANONICAL HeadScreen-key values (qw4_hs_unpack_logit: NaN -> -inf,
+// -0 -> +0), so comparing them in key order across ranks reproduces the TP = 1 key order exactly.
+//   v1    : best logit of the scan (largest logit, ties -> lowest row); -inf when no row was scanned.
+//   id1   : LOCAL row id of v1 in [0, V); UINT32_MAX when no row was scanned.
+//   v2    : logit of the best DISTINCT-row runner-up of the same scan (== v1 when 2+ rows tie for the top: the
+//           runner-up of an intra-shard tie has logit v1 => margin 0, as on TP = 1); -inf when < 2 rows were scanned.
+//   flags : kQw4DraftTop2HasTop1 (>= 1 row scanned) | kQw4DraftTop2HasRunnerUp (>= 2 rows scanned). The flags (not the
+//           -inf sentinels) are authoritative: a scanned NaN / -inf row also carries v = -inf.
+inline constexpr uint32_t kQw4DraftTop2HasTop1     = 1u;
+inline constexpr uint32_t kQw4DraftTop2HasRunnerUp = 2u;
+inline constexpr uint32_t kQw4DraftTop2NoId        = 0xFFFFFFFFu;
+struct alignas(16) Qw4DraftTop2 {
+    float    v1;
+    uint32_t id1;
+    float    v2;
+    uint32_t flags;
+};
+static_assert(std::is_trivially_copyable_v<Qw4DraftTop2> && std::is_standard_layout_v<Qw4DraftTop2>,
+              "Qw4DraftTop2 is a raw 16 B wire record");
+static_assert(sizeof(Qw4DraftTop2) == 16u && alignof(Qw4DraftTop2) == 16u && offsetof(Qw4DraftTop2, v1) == 0u &&
+                  offsetof(Qw4DraftTop2, id1) == 4u && offsetof(Qw4DraftTop2, v2) == 8u &&
+                  offsetof(Qw4DraftTop2, flags) == 12u,
+              "Qw4DraftTop2 wire layout {v1, id1, v2, flags}");
+
 // Requires vocab > 0, dim % 32 == 0, dim <= kHeadScreenMaxDim, lm_head BF16 [V, D] 16-byte aligned. Allocates
 // ~V * D * 0.5625 + 4 V bytes into `st` (the FP8 screen members are untouched). Synchronises `s` before returning.
 Status head_screen_build_draft_nvfp4(CudaDevice& dev, CudaStream& s, const BufferView& lm_head, uint32_t vocab,
@@ -260,13 +321,21 @@ Status head_screen_build_draft_nvfp4(CudaDevice& dev, CudaStream& s, const Buffe
 //   Token and margin are BITWISE identical to fused = false; falls back to the two-kernel path when draft_partial
 //   predates the tail slot (size < kDraftNvfp4PartialBytes).
 // All three are record-time host values (frozen into a captured graph: callers fold them into the graph key).
+// v24 TP2_HEADSCREEN (both optional; defaults => the pre-v24 launch, bitwise):
+//   `out_top2` (optional Qw4DraftTop2, >= 16 B, 16-byte aligned; BufferView{} => nothing written): the scan's
+//     rank-local {v1, id1, v2, flags} record (implies the top-2 kernels; out_token / out_margin are BITWISE unchanged).
+//   `tail_rows` (record-time host value): kDraftScanLegacyTail (default) keeps the v0.9 shortlist rule; any other value
+//     selects the EXPLICIT (head = shortlist_n, tail = tail_rows) range documented at kDraftScanLegacyTail.
 Status qw4_head_screen_draft_nvfp4(CudaStream& s, const HeadScreenState& st, const BufferView& x,
                                    const BufferView& out_token, uint32_t shortlist_n = 0u,
                                    const BufferView& out_margin = BufferView{}, bool fit_grid = false,
-                                   bool fused = false);
-// Test-only: the pass grid qw4_head_screen_draft_nvfp4 would launch for (shortlist_n, top2, fit_grid, fused) on `s`.
+                                   bool fused = false, const BufferView& out_top2 = BufferView{},
+                                   uint32_t tail_rows = kDraftScanLegacyTail);
+// Test-only: the pass grid qw4_head_screen_draft_nvfp4 would launch for (shortlist_n, top2, fit_grid, fused,
+// tail_rows) on `s`.
 Status qw4_head_screen_draft_grid_for_test(const HeadScreenState& st, CudaStream& s, uint32_t shortlist_n, bool top2,
-                                           bool fit_grid, uint32_t* grid, bool fused = false);
+                                           bool fit_grid, uint32_t* grid, bool fused = false,
+                                           uint32_t tail_rows = kDraftScanLegacyTail);
 
 // Offline startup quantisation of lm_head (BF16 [V, D], 16-byte aligned, D % 16 == 0, D <= kHeadScreenMaxDim).
 // Synchronises `s` before returning.
@@ -282,9 +351,16 @@ Status qw4_head_screen_candidates(CudaStream& s, const HeadScreenState& st, cons
 // Enqueue the batched greedy pipeline for up to `batch_bucket` (1..kMaxHeadScreenBatch) rows:
 // x BF16 [batch_bucket, D] -> out_tokens I32 [batch_bucket] (only live slots b < d_ctrl->active_count are touched).
 // CUDA-Graph capturable via device-resident `d_ctrl`.
+// v24 TP2_HEADSCREEN: `out_logits` (optional F32 [batch_bucket], 4-byte aligned; BufferView{} => the pre-v24 launch,
+// nothing else written) receives, for every live slot b, the winning EXACT logit -- the same canonical key value as
+// qw4_head_screen_candidates' out_logit (qw4_hs_unpack_logit(best_key): the BF16 -> FP32 exact-GEMV logit of
+// out_tokens[b], -0 reported as +0, NaN as -inf). With out_logits valid, DEAD slots b in [active_count, batch_bucket)
+// are written too: out_tokens[b] = -1 and out_logits[b] = qNaN (0x7FC00000), i.e. the "no candidate" record of
+// qw4_tp_vocab_top1_allreduce mode A, so a capture-time `rows = batch_bucket` all-reduce is deterministic on every
+// rank whatever active_count is at replay. out_tokens of live slots is BITWISE unchanged.
 Status qw4_head_screen_batch(CudaStream& s, const HeadScreenState& st, const Qw4BatchCtrl* d_ctrl,
                              const BufferView& lm_head, const BufferView& x, uint32_t batch_bucket,
-                             const BufferView& out_tokens);
+                             const BufferView& out_tokens, const BufferView& out_logits = BufferView{});
 
 // Backward-compatible alias (same pipeline).
 inline Status head_screen_greedy(CudaStream& s, const HeadScreenState& st, const BufferView& lm_head,

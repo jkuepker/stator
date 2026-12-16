@@ -41,6 +41,22 @@
 //         rank 0 stop() => rank 1 is_ready() false within 10 s, rank 1 stop() joins at once; each engine's CudaDevice
 //         live bytes are unchanged across warm requests (exact accounting via a test-only hook -- the OS-wide
 //         cudaMemGetInfo of a unified-memory GB10 moves with the page cache and other processes and is only printed).
+//   P8a (CPU) v24 draft scan ranges: tp_draft_scan_range (legacy shortlist N) / tp_draft_scan_split (explicit head /
+//      tail, overlap, (0, 0), empty shards) give per-rank (head, tail) whose qw4_draft_scan_plan rows partition the
+//      TP = 1 scan set with every row visited exactly once; legacy N == explicit (N, N ? 512 : 0).
+//   P8b (GPU) mode-A vocab top-1 all-reduce at rows 1..16: invalid local ids (-1, >= V_local) => no candidate, +-0
+//      cross-rank ties (lowest id, rank 0's value bits), -inf / subnormal / max values == host merge on both ranks.
+//   P8 (GPU) v24 sharded HeadScreen: per-rank qw4_head_screen_candidates (out_logit) / qw4_head_screen_batch
+//      (out_logits, buckets 1..16, active_count < bucket) on lm_head shards + mode-A all-reduce == TP = 1 HeadScreen ==
+//      exact BF16 GEMV argmax (ids + logit bits, ties -> lowest id), FP8-only and NVFP4-first screens; out_logits ==
+//      exact GEMV logit at the token; dead slots (-1, qNaN) with out_logits and untouched without; planted cross-rank /
+//      intra-rank exact ties, all-zero x rows (every logit +0), zero / BF16-subnormal / +-3e4 rows, negative worlds.
+//   P9 (GPU) v24 sharded NVFP4 draft head: (a) synthetic records through qw4_tp_draft_top2_allreduce (key order,
+//      NaN / -0 canonicalisation, cross-rank ties, runner-up on the same / other rank, 1-row / 0-row ranks, subnormal
+//      differences flushed like sub.ftz, -inf - -inf); (b) randomized per-rank heads (legacy shortlist split by
+//      tp_draft_scan_range, explicit head / tail ranges incl. overlap and skipped ranks, fit_grid / fused on / off)
+//      => token, margin and global record BITWISE == TP = 1 qw4_head_screen_draft_nvfp4; out_top2 never perturbs the
+//      token / margin; the TP = 1 null-backend all-reduce == the direct head.
 //   P6b (GPU) cuBLASLt (prefill_bf16_gemm) vs the exact BF16 GEMV on the lm_head shard shapes: never an error, bitwise
 //      equal when handled (dyadic data) -- separates a deterministic cuBLASLt failure from a stalled collective.
 //      Bundle: $STATOR_QWEN4_FIXTURE_DIR/tiny.stator or ./qwen4_forward_fixture/tiny.stator (tests/qwen4/
@@ -54,9 +70,11 @@
 // Seed / trials: `--seed` / STATOR_PROP_SEED, `--trials` / STATOR_PROP_TRIALS (scale; default 8 => ~260 trials).
 // Exit code: 0 pass, 1 failure, 77 no CUDA device (after the CPU properties pass), 2 usage.
 
+#include "models/qwen4/kernels/qw4_graph_ctrl.cuh"  // v24: HeadScreen / NVFP4 draft head, Qw4DraftTop2, scan plans
 #include "models/qwen4/kernels/qw4_nvfp4_dispatch.hpp"
 #include "models/qwen4/kernels/qw4_prefill_dispatch.hpp"
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
+#include "models/qwen4/qwen4_batch_decode.hpp"  // Qw4BatchCtrl (batched HeadScreen)
 #include "models/qwen4/qwen4_graph.hpp"
 #include "models/qwen4/qwen4_tp.hpp"
 #include "models/qwen4/qwen4_weights.hpp"
@@ -1628,6 +1646,676 @@ void prop_vocab(uint32_t trials) {
 }
 
 // =================================================================================================================
+// v24 TP2_HEADSCREEN helpers: HeadScreen key order / canonical values / sub.ftz on the host
+// =================================================================================================================
+uint32_t hs_key(uint32_t u) {  // == detail::qw4_hs_order_key
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        u = 0xFF800000u;
+    } else if ((u & 0x7FFFFFFFu) == 0u) {
+        u = 0u;
+    }
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+uint32_t hs_canon(uint32_t u) {  // key round trip: NaN -> -inf, -0 -> +0
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0xFF800000u;
+    if ((u & 0x7FFFFFFFu) == 0u) return 0u;
+    return u;
+}
+uint64_t hs_pack(uint32_t v, uint32_t id) { return (uint64_t(hs_key(v)) << 32) | uint64_t(0xFFFFFFFFu - id); }
+uint32_t ftz_bits(uint32_t u) { return (u & 0x7F800000u) == 0u ? (u & 0x80000000u) : u; }
+// sub.ftz.f32 (the TP = 1 draft margin): flushed operands, IEEE-RN host subtraction, flushed result.
+uint32_t sub_ftz_bits(uint32_t a, uint32_t b) { return ftz_bits(f2u(u2f(ftz_bits(a)) - u2f(ftz_bits(b)))); }
+bool     is_nan_bits(uint32_t u) { return (u & 0x7FFFFFFFu) > 0x7F800000u; }
+// Bitwise equality, except that any two NaNs match (host vs device default-NaN encodings differ; device-vs-device
+// comparisons always use plain ==).
+bool     same_or_nan(uint32_t a, uint32_t b) { return a == b || (is_nan_bits(a) && is_nan_bits(b)); }
+
+constexpr uint32_t kHsRows = kMaxHeadScreenBatch;  // x rows per trial (== the largest batch bucket)
+
+// One randomized lm_head [V, D] + x [16, D], its vocab shards and the TP = 1 / per-rank HeadScreen states.
+struct HsShards {
+    Keep                  keep;
+    uint32_t              V = 0, D = 0, V0 = 0;
+    Qwen4TpLayout         L1, L[2];
+    std::vector<uint16_t> lm, x;
+    BufferView            d_lm, d_x, lm_r[2];
+    HeadScreenState       full, st[2];
+};
+
+// flavor (planted rows use the sign pattern of x row 0; `hot` = 0.5 * sign, `second` = 0.25 * sign):
+//   0 random | 1 hot on rank 0 + duplicate on rank 1 (cross-rank tie) | 2 hot duplicated on one rank (intra tie)
+//   3 hot + second on rank 1 | 4 hot on rank 0, second on rank 1 | 5 hot outside the draft shortlist, second in the
+//   always-scanned tail | 6 negative world (every random row anti-aligned with x row 0; zero / subnormal rows win).
+// Edge rows everywhere: all-zero rows, BF16-subnormal rows (+ +-1e4..3e4 rows in flavor 0 only, where nothing is
+// planted); x rows may all equal row 0 and the last x row may be all zero (every logit +0: maximal tie).
+void hs_make(Rng& rng, uint32_t V, uint32_t D, uint32_t flavor, bool fp8, bool nvfp4, HsShards* h) {
+    CfgSpec cs;
+    cs.vocab = V;
+    const Qwen4Config c = make_cfg(cs);
+    must(Qwen4TpLayout::create(c, 1, 0, &h->L1), "hs L1");
+    must(Qwen4TpLayout::create(c, 2, 0, &h->L[0]), "hs L r0");
+    must(Qwen4TpLayout::create(c, 2, 1, &h->L[1]), "hs L r1");
+    h->V  = V;
+    h->D  = D;
+    h->V0 = h->L[0].vocab_split;
+    h->x.assign(size_t(kHsRows) * D, 0);
+    for (uint16_t& b : h->x) b = f32_to_bf16_rne(float(int(rng.range(0, 64)) - 32) / 16.0f);
+    if (rng.below(3) == 0) {
+        for (uint32_t b = 1; b < kHsRows; ++b) std::memcpy(&h->x[size_t(b) * D], h->x.data(), size_t(D) * 2u);
+    }
+    if (rng.below(3) == 0) std::fill(h->x.begin() + std::ptrdiff_t(size_t(kHsRows - 1u) * D), h->x.end(), uint16_t(0));
+    const uint16_t* x0 = h->x.data();
+    h->lm.assign(size_t(V) * D, 0);
+    for (uint32_t v = 0; v < V; ++v) {
+        uint16_t*      row  = &h->lm[size_t(v) * D];
+        const uint32_t kind = rng.below(24);
+        for (uint32_t d = 0; d < D; ++d) {
+            uint16_t e = 0;
+            if (kind == 0u) {
+                e = 0;
+            } else if (kind == 1u) {
+                e = uint16_t((rng.coin() ? 0x8000u : 0u) | (1u + rng.below(0x7Fu)));  // BF16 subnormal
+            } else if (kind == 2u && flavor == 0u) {  // large rows only in the random flavor: they would out-score
+                                                      // every planted row (|logit| ~ 1e5 vs ~0.5 * sum |x0|)
+                e = f32_to_bf16_rne(float(rng.range(1, 3)) * 1.0e4f * (rng.coin() ? -1.0f : 1.0f));
+            } else if (flavor == 6u) {
+                const float mag = float(rng.range(1, 8)) / 16.0f;
+                e               = f32_to_bf16_rne((x0[d] & 0x8000u) != 0 ? mag : -mag);
+            } else {
+                e = f32_to_bf16_rne(float(int(rng.range(0, 2000)) - 1000) / 2000.0f);
+            }
+            row[d] = e;
+        }
+    }
+    auto plant = [&](uint32_t v, float scale) {
+        if (v >= V) return;
+        for (uint32_t d = 0; d < D; ++d) h->lm[size_t(v) * D + d] = f32_to_bf16_rne((x0[d] & 0x8000u) != 0 ? -scale : scale);
+    };
+    const uint32_t V0 = h->V0, V1 = V - V0;
+    auto           p0 = [&]() { return rng.below(V0); };
+    auto           p1 = [&]() { return V1 > 0 ? V0 + rng.below(V1) : rng.below(V0); };
+    switch (flavor) {
+        case 1: { const uint32_t a = p0(); plant(a, 0.5f); plant(p1(), 0.5f); break; }
+        case 2: plant(V1 >= 2 ? p1() : p0(), 0.5f); plant(V1 >= 2 ? p1() : p0(), 0.5f); break;
+        case 3: plant(p1(), 0.5f); plant(p1(), 0.25f); break;
+        case 4: plant(p0(), 0.5f); plant(p1(), 0.25f); break;
+        case 5: plant(V / 4u + rng.below(V / 4u + 1u), 0.5f); plant(V - 1u - rng.below(std::min(V, 512u)), 0.25f); break;
+        default: break;
+    }
+    h->d_lm = dup(h->lm, h->keep);
+    h->d_x  = dup(h->x, h->keep);
+    CudaStream& s0 = *g_gpu->s0;
+    if (fp8) must(head_screen_build(*g_gpu->dev, s0, h->d_lm, V, D, &h->full), "head_screen_build (full)");
+    if (nvfp4) must(head_screen_build_draft_nvfp4(*g_gpu->dev, s0, h->d_lm, V, D, &h->full), "draft build (full)");
+    for (uint32_t r = 0; r < 2; ++r) {
+        const TpRange vr = h->L[r].vocab_rows;
+        if (vr.count == 0) continue;
+        h->lm_r[r] = h->d_lm.slice(uint64_t(vr.offset) * D * 2u, uint64_t(vr.count) * D * 2u);
+        if (fp8) must(head_screen_build(*g_gpu->dev, s0, h->lm_r[r], vr.count, D, &h->st[r]), "head_screen_build (rank)");
+        if (nvfp4) {
+            must(head_screen_build_draft_nvfp4(*g_gpu->dev, s0, h->lm_r[r], vr.count, D, &h->st[r]), "draft build (rank)");
+        }
+    }
+    sync_all();
+}
+
+// Host HeadScreen argmax of one exact logit row: largest key, ties -> lowest id; value canonical.
+void hs_host_top1(const uint32_t* row, uint32_t V, int32_t* id, uint32_t* val) {
+    uint64_t best = 0;
+    for (uint32_t i = 0; i < V; ++i) best = std::max(best, hs_pack(row[i], i));
+    *id  = int32_t(0xFFFFFFFFu - uint32_t(best & 0xFFFFFFFFull));
+    *val = hs_canon(row[uint32_t(*id)]);
+}
+
+// =================================================================================================================
+// P8a (CPU) draft scan ranges: tp_draft_scan_range / tp_draft_scan_split partition the TP = 1 scan set
+// =================================================================================================================
+// Rows visited by qw4_draft_scan_plan(vocab, n, tail): exactly-once check + membership mask.
+bool plan_rows(uint32_t vocab, uint32_t n, uint32_t tail, uint32_t offset, std::vector<uint8_t>* mask) {
+    const Qw4DraftScanPlan p  = qw4_draft_scan_plan(vocab, n, tail);
+    bool                   ok = p.n_rows <= vocab && p.head_n <= p.n_rows;
+    for (uint32_t i = 0; i < p.n_rows && ok; ++i) {
+        const uint32_t row = i < p.head_n ? i : p.tail_base + (i - p.head_n);
+        ok                 = row < vocab && (*mask)[size_t(offset) + row] == 0;
+        if (ok) (*mask)[size_t(offset) + row] = 1;
+    }
+    return ok;
+}
+
+void prop_draft_scan(uint32_t trials) {
+    section("P8a (CPU) v24 draft scan ranges: per-rank (head, tail) partition the TP = 1 scan set, each row once");
+    const int             f0   = g_failures;
+    static const uint32_t kV[] = {1, 2, 100, 129, 257, 512, 513, 1000, 1024, 1025, 4097, 248320};
+    for (uint32_t t = 0; t < trials; ++t) {
+        Rng            rng = rng_for(80, t);
+        const uint32_t V   = rng.coin() ? kV[rng.below(12)] : rng.range(1, 300000);
+        CfgSpec        cs;
+        cs.vocab = V;
+        const Qwen4Config c = make_cfg(cs);
+        Qwen4TpLayout     L1, L[2];
+        must(Qwen4TpLayout::create(c, 1, 0, &L1), "scan L1");
+        must(Qwen4TpLayout::create(c, 2, 0, &L[0]), "scan L r0");
+        must(Qwen4TpLayout::create(c, 2, 1, &L[1]), "scan L r1");
+        const uint32_t V0     = L[0].vocab_split;
+        const uint32_t pick[] = {0u, 1u, V0, V0 + 1u, V0 > 0 ? V0 - 1u : 0u, V > 513 ? V - 513u : 1u, V > 512 ? V - 512u : 2u,
+                                 V, V + 7u, rng.below(V + 1u), kDraftShortlistDefault, kDraftShortlistMaxN};
+        bool ok = true;
+        for (uint32_t mode = 0; mode < 2 && ok; ++mode) {  // 0: legacy shortlist N, 1: explicit (H, T)
+            const uint32_t H = pick[rng.below(12)];
+            const uint32_t T = mode == 0 ? kDraftScanLegacyTail : (rng.coin() ? pick[rng.below(12)] : kDraftShortlistTailRows);
+            std::vector<uint8_t> ref(V, 0), got(V, 0), one(V, 0);
+            ok = ok && plan_rows(V, H, mode == 0 ? kDraftScanLegacyTail : T, 0, &ref);
+            // Legacy == explicit (N, N ? kDraftShortlistTailRows : 0).
+            if (mode == 0) {
+                std::vector<uint8_t> ex(V, 0);
+                ok = ok && plan_rows(V, H, H > 0 ? kDraftShortlistTailRows : 0u, 0, &ex) && ex == ref;
+            }
+            for (uint32_t r = 0; r < 2 && ok; ++r) {
+                const TpDraftScan sc = mode == 0 ? tp_draft_scan_range(L[r], H) : tp_draft_scan_split(V, 2, r, H, T);
+                const TpRange     vr = L[r].vocab_rows;
+                ok = ok && (sc.skip == (vr.count == 0 || (sc.head_rows == 0 && sc.tail_rows == 0 && mode == 1 &&
+                                                            qw4_draft_scan_plan(V, H, T).n_rows < V)));
+                if (!sc.skip) ok = ok && plan_rows(vr.count, sc.head_rows, sc.tail_rows, vr.offset, &got);
+                // An active legacy shortlist never leaves a non-empty shard without rows.
+                if (mode == 0 && vr.count > 0) ok = ok && !sc.skip;
+            }
+            ok = ok && got == ref;
+            const TpDraftScan s1 = mode == 0 ? tp_draft_scan_range(L1, H) : tp_draft_scan_split(V, 1, 0, H, T);
+            ok = ok && !s1.skip && plan_rows(V, s1.head_rows, s1.tail_rows, 0, &one) && one == ref;
+            expect(ok, "trial %u: V %u V0 %u mode %u H %u T %u: rank scans partition the TP = 1 set (each row once)", t, V,
+                   V0, mode, H, T);
+        }
+    }
+    check(g_failures == f0, "P8a draft scan ranges: %u trials (legacy shortlist + explicit head/tail, overlap, empty shards)",
+          trials);
+}
+
+// =================================================================================================================
+// P8b (GPU) mode-A vocab top-1 over rows 1..16 with invalid ids, +-0 cross-rank ties, -inf / subnormal values
+// =================================================================================================================
+void prop_mode_a_rows16(uint32_t trials) {
+    section("P8b mode-A vocab top-1 allreduce, rows 1..16: invalid ids => no candidate, +-0 / cross-rank ties");
+    const int             f0     = g_failures;
+    static const uint32_t kVals[] = {0x00000000u, 0x80000000u, 0xFF800000u, 0x00000001u, 0x80000001u, 0x3F800000u,
+                                     0xBF800000u, 0x7F7FFFFFu, 0x461C4000u, 0x007FFFFFu};
+    for (uint32_t t = 0; t < trials; ++t) {
+        Rng            rng = rng_for(81, t);
+        Keep           keep;
+        const uint32_t R = rng.range(1, kMaxHeadScreenBatch), V = rng.coin() ? rng.range(2, 3000) : 129u + rng.below(3);
+        CfgSpec        cs;
+        cs.vocab = V;
+        const Qwen4Config c = make_cfg(cs);
+        Qwen4TpLayout     L[2];
+        must(Qwen4TpLayout::create(c, 2, 0, &L[0]), "A L r0");
+        must(Qwen4TpLayout::create(c, 2, 1, &L[1]), "A L r1");
+        std::vector<int32_t>  ids[2];
+        std::vector<uint32_t> vals[2];
+        for (uint32_t r = 0; r < 2; ++r) {
+            const uint32_t vl = L[r].vocab_local();
+            ids[r].resize(R);
+            vals[r].resize(R);
+            for (uint32_t i = 0; i < R; ++i) {
+                const uint32_t k = rng.below(8);
+                ids[r][i]        = k == 0 ? -1 : (k == 1 ? int32_t(vl + rng.below(3)) : int32_t(rng.below(std::max(vl, 1u))));
+                vals[r][i]       = kVals[rng.below(10)];
+            }
+        }
+        for (uint32_t i = 0; i < R; ++i) {  // force +-0 cross-rank ties on some rows
+            if (rng.below(3) == 0) {
+                vals[0][i] = 0x80000000u;
+                vals[1][i] = 0u;
+            }
+        }
+        std::vector<int32_t>  ref_id(R);
+        std::vector<uint32_t> ref_v(R);
+        for (uint32_t i = 0; i < R; ++i) {
+            uint32_t bv = 0, bi = 0;
+            for (uint32_t r = 0; r < 2; ++r) {
+                const uint32_t vl  = L[r].vocab_local();
+                const bool     has = vl > 0 && ids[r][i] >= 0 && uint32_t(ids[r][i]) < vl;
+                const uint32_t v   = has ? vals[r][i] : 0x7FC00000u;
+                const uint32_t id  = has ? uint32_t(ids[r][i]) + L[r].vocab_offset() : 0xFFFFFFFFu;
+                if (r == 0 || better(v, id, bv, bi)) { bv = v; bi = id; }
+            }
+            ref_id[i] = bi == 0xFFFFFFFFu ? -1 : int32_t(bi);
+            ref_v[i]  = bv;
+        }
+        TpVocabTop1Args A[2];
+        for (uint32_t r = 0; r < 2; ++r) {
+            A[r].local_ids = dup(ids[r], keep); A[r].local_vals = dup(vals[r], keep);
+            A[r].packed = dalloc(uint64_t(R) * 8u, keep); A[r].gathered = dalloc(tp_top1_gathered_bytes(2, R), keep);
+            A[r].out_ids = dalloc(uint64_t(R) * 4u, keep); A[r].out_vals = dalloc(uint64_t(R) * 4u, keep); A[r].rows = R;
+        }
+        LoopbackHub  hub(2);
+        LoopbackComm c0(&hub, 0), c1(&hub, 1);
+        Status       st[2];
+        run_pair([&] { st[0] = qw4_tp_vocab_top1_allreduce(c0, *g_gpu->s0, L[0], A[0]); },
+                 [&] { st[1] = qw4_tp_vocab_top1_allreduce(c1, *g_gpu->s1, L[1], A[1]); });
+        bool ok = true;
+        for (uint32_t r = 0; r < 2; ++r) {
+            ok = ok && st[r].ok() && from_bytes<int32_t>(dget(A[r].out_ids, uint64_t(R) * 4u)) == ref_id &&
+                 from_bytes<uint32_t>(dget(A[r].out_vals, uint64_t(R) * 4u)) == ref_v;
+        }
+        expect(ok, "trial %u: R %u V %u mode-A ids / value bits == host merge on both ranks", t, R, V);
+    }
+    check(g_failures == f0, "P8b mode-A rows 1..16: %u trials (ids -1 / >= V_local, +-0 ties, -inf, subnormal, max)",
+          trials);
+}
+
+// =================================================================================================================
+// P8 (GPU) sharded FP8 / NVFP4 HeadScreen + mode-A all-reduce == TP = 1 HeadScreen == exact BF16 GEMV argmax
+// =================================================================================================================
+void prop_tp2_headscreen(uint32_t trials) {
+    section("P8 v24 sharded HeadScreen (single-row + batched out_logits) + mode-A all-reduce == TP = 1 (bitwise)");
+    const int             f0   = g_failures;
+    CudaStream&           s0   = *g_gpu->s0;
+    CudaStream*           S[2] = {g_gpu->s0.get(), g_gpu->s1.get()};
+    static const uint32_t kV[] = {129, 257, 300, 1000, 1500, 2500, 4097};
+    static const uint32_t kD[] = {64, 128, 256};
+    uint32_t              n_tie_rows = 0, n_dead = 0;
+    for (uint32_t t = 0; t < trials; ++t) {
+        Rng            rng = rng_for(82, t);
+        const uint32_t V   = (t % 3u) == 2u ? rng.range(130, 6000) : kV[rng.below(7)];
+        const uint32_t D   = kD[rng.below(3)];
+        HsShards       h;
+        const bool     nv  = rng.below(4) != 0;  // 2-tier NVFP4-first screen, else the FP8-only screen
+        hs_make(rng, V, D, t % 7u, /*fp8=*/true, nv, &h);
+        Keep& keep = h.keep;
+
+        // Exact reference: eager BF16 GEMV (out_f32, one R = 1 launch per x row), the order the HeadScreen verify
+        // reproduces bit for bit.
+        const BufferView gy = dalloc(uint64_t(kHsRows) * V * 4u, keep);
+        for (uint32_t b = 0; b < kHsRows; ++b) {
+            Bf16GemvArgs g{};
+            g.x = h.d_x.slice(uint64_t(b) * D * 2u, uint64_t(D) * 2u);
+            g.w = h.d_lm; g.y = gy.slice(uint64_t(b) * V * 4u, uint64_t(V) * 4u);
+            g.rows = 1; g.n = V; g.k = D; g.out_f32 = true;
+            must(g_gpu->k.bf16_gemv(s0, g), "exact bf16_gemv");
+        }
+        const std::vector<uint32_t> G = from_bytes<uint32_t>(dget(gy, uint64_t(kHsRows) * V * 4u));
+        std::vector<int32_t>        ref_tok(kHsRows);
+        std::vector<uint32_t>       ref_val(kHsRows);
+        for (uint32_t b = 0; b < kHsRows; ++b) {
+            hs_host_top1(&G[size_t(b) * V], V, &ref_tok[b], &ref_val[b]);
+            uint32_t ties = 0;
+            for (uint32_t i = 0; i < V; ++i) ties += hs_key(G[size_t(b) * V + i]) == hs_key(ref_val[b]) ? 1u : 0u;
+            n_tie_rows += ties > 1u ? 1u : 0u;
+        }
+        auto exact_at = [&](uint32_t b, uint32_t gid) { return hs_canon(G[size_t(b) * V + gid]); };
+
+        // (a) single row: qw4_head_screen_candidates (+ out_logit) per rank -> mode A rows = 1.
+        bool ok = true;
+        for (uint32_t rep = 0; rep < 2; ++rep) {
+            const uint32_t   b  = rep == 0 ? 0u : rng.below(kHsRows);
+            const BufferView xb = h.d_x.slice(uint64_t(b) * D * 2u, uint64_t(D) * 2u);
+            const BufferView t1 = dalloc(4, keep), l1 = dalloc(4, keep);
+            must(qw4_head_screen_candidates(s0, h.full, h.d_lm, xb, t1, l1), "HeadScreen tp=1");
+            const int32_t  tok1 = from_bytes<int32_t>(dget(t1, 4))[0];
+            const uint32_t val1 = from_bytes<uint32_t>(dget(l1, 4))[0];
+            ok = ok && tok1 == ref_tok[b] && val1 == ref_val[b];
+            TpVocabTop1Args A[2];
+            for (uint32_t r = 0; r < 2; ++r) {
+                if (h.L[r].vocab_local() > 0) {
+                    A[r].local_ids  = dalloc(4, keep);
+                    A[r].local_vals = dalloc(4, keep);
+                    must(qw4_head_screen_candidates(*S[r], h.st[r], h.lm_r[r], xb, A[r].local_ids, A[r].local_vals),
+                         "HeadScreen rank");
+                    const int32_t lt = from_bytes<int32_t>(dget(A[r].local_ids, 4))[0];
+                    ok = ok && lt >= 0 && uint32_t(lt) < h.L[r].vocab_local() &&
+                         from_bytes<uint32_t>(dget(A[r].local_vals, 4))[0] == exact_at(b, h.L[r].vocab_offset() + uint32_t(lt));
+                }
+                A[r].packed = dalloc(8, keep); A[r].gathered = dalloc(16, keep);
+                A[r].out_ids = dalloc(4, keep); A[r].out_vals = dalloc(4, keep); A[r].rows = 1;
+            }
+            sync_all();
+            LoopbackHub  hub(2);
+            LoopbackComm c0(&hub, 0), c1(&hub, 1);
+            Status       st[2];
+            run_pair([&] { st[0] = qw4_tp_vocab_top1_allreduce(c0, *g_gpu->s0, h.L[0], A[0]); },
+                     [&] { st[1] = qw4_tp_vocab_top1_allreduce(c1, *g_gpu->s1, h.L[1], A[1]); });
+            for (uint32_t r = 0; r < 2; ++r) {
+                ok = ok && st[r].ok() && from_bytes<int32_t>(dget(A[r].out_ids, 4))[0] == tok1 &&
+                     from_bytes<uint32_t>(dget(A[r].out_vals, 4))[0] == val1;
+            }
+        }
+        expect(ok, "trial %u: V %u D %u nvfp4 %d single-row: tp=2 (id, logit bits) == tp=1 HeadScreen == exact GEMV",
+               t, V, D, int(nv));
+
+        // (b) batched: bucket 1..16, active_count <= bucket (dead slots), out_logits.
+        for (uint32_t rep = 0; rep < 2; ++rep) {
+            const uint32_t bucket = rep == 0 ? kHsRows : rng.range(1, kHsRows);
+            const uint32_t live   = rng.coin() ? bucket : rng.range(1, bucket);
+            n_dead += bucket - live;
+            std::vector<uint8_t> cb(sizeof(Qw4BatchCtrl), 0);
+            Qw4BatchCtrl         hc{};
+            hc.active_count = live;
+            std::memcpy(cb.data(), &hc, sizeof(hc));
+            const BufferView          dc     = dup(cb, keep);
+            const Qw4BatchCtrl* const d_ctrl = dc.dev_ptr<const Qw4BatchCtrl>();
+            const BufferView          xs     = h.d_x.slice(0, uint64_t(bucket) * D * 2u);
+            const uint64_t            rb     = uint64_t(bucket) * 4u;
+            // TP = 1 with and without out_logits.
+            const BufferView ot = dalloc(rb, keep), ol = dalloc(rb, keep), ot0 = dalloc(rb, keep);
+            must(qw4_head_screen_batch(s0, h.full, d_ctrl, h.d_lm, xs, bucket, ot, ol), "batch tp=1 (+logits)");
+            must(qw4_head_screen_batch(s0, h.full, d_ctrl, h.d_lm, xs, bucket, ot0), "batch tp=1 (legacy)");
+            const std::vector<int32_t>  t1  = from_bytes<int32_t>(dget(ot, rb));
+            const std::vector<uint32_t> l1  = from_bytes<uint32_t>(dget(ol, rb));
+            const std::vector<uint32_t> t0  = from_bytes<uint32_t>(dget(ot0, rb));
+            bool                        bok = true;
+            for (uint32_t b = 0; b < bucket; ++b) {
+                if (b < live) {
+                    bok = bok && t1[b] == ref_tok[b] && l1[b] == ref_val[b] && t0[b] == uint32_t(t1[b]);
+                } else {  // dead: (-1, qNaN) with out_logits; untouched (canary) without
+                    bok = bok && t1[b] == -1 && l1[b] == 0x7FC00000u && t0[b] == 0xA5A5A5A5u;
+                }
+            }
+            // TP = 2: per-rank batched HeadScreen (local ids + exact logits) -> mode A rows = bucket.
+            TpVocabTop1Args A[2];
+            for (uint32_t r = 0; r < 2; ++r) {
+                if (h.L[r].vocab_local() > 0) {
+                    A[r].local_ids  = dalloc(rb, keep);
+                    A[r].local_vals = dalloc(rb, keep);
+                    must(qw4_head_screen_batch(*S[r], h.st[r], d_ctrl, h.lm_r[r], xs, bucket, A[r].local_ids,
+                                               A[r].local_vals),
+                         "batch rank");
+                    const std::vector<int32_t>  lt = from_bytes<int32_t>(dget(A[r].local_ids, rb));
+                    const std::vector<uint32_t> lv = from_bytes<uint32_t>(dget(A[r].local_vals, rb));
+                    for (uint32_t b = 0; b < bucket; ++b) {
+                        if (b < live) {
+                            bok = bok && lt[b] >= 0 && uint32_t(lt[b]) < h.L[r].vocab_local() &&
+                                  lv[b] == exact_at(b, h.L[r].vocab_offset() + uint32_t(lt[b]));
+                        } else {
+                            bok = bok && lt[b] == -1 && lv[b] == 0x7FC00000u;
+                        }
+                    }
+                }
+                A[r].packed = dalloc(rb * 2u, keep); A[r].gathered = dalloc(tp_top1_gathered_bytes(2, bucket), keep);
+                A[r].out_ids = dalloc(rb, keep); A[r].out_vals = dalloc(rb, keep); A[r].rows = bucket;
+            }
+            sync_all();
+            LoopbackHub  hub(2);
+            LoopbackComm c0(&hub, 0), c1(&hub, 1);
+            Status       st[2];
+            run_pair([&] { st[0] = qw4_tp_vocab_top1_allreduce(c0, *g_gpu->s0, h.L[0], A[0]); },
+                     [&] { st[1] = qw4_tp_vocab_top1_allreduce(c1, *g_gpu->s1, h.L[1], A[1]); });
+            for (uint32_t r = 0; r < 2; ++r) {
+                bok = bok && st[r].ok();
+                if (!st[r].ok()) continue;
+                const std::vector<int32_t>  oi = from_bytes<int32_t>(dget(A[r].out_ids, rb));
+                const std::vector<uint32_t> ov = from_bytes<uint32_t>(dget(A[r].out_vals, rb));
+                for (uint32_t b = 0; b < bucket; ++b) {
+                    bok = bok && (b < live ? (oi[b] == t1[b] && ov[b] == l1[b]) : (oi[b] == -1 && ov[b] == 0x7FC00000u));
+                }
+            }
+            expect(bok, "trial %u: V %u D %u nvfp4 %d bucket %u live %u: batched out_logits == exact GEMV at the token; "
+                        "dead slots (-1, qNaN); tp=2 mode A == tp=1 on both ranks",
+                   t, V, D, int(nv), bucket, live);
+        }
+    }
+    check(g_failures == f0, "P8 sharded HeadScreen: %u trials (%u exact-tie rows, %u dead batch slots; ties -> lowest id)",
+          trials, n_tie_rows, n_dead);
+    if (trials >= 14u) {  // >= 2 full flavor cycles
+        check(n_tie_rows > 0u && n_dead > 0u, "P8 coverage: exact top-1 ties and dead batch slots exercised");
+    }
+}
+
+// =================================================================================================================
+// P9 (GPU) sharded NVFP4 draft head: per-rank top-2 + qw4_tp_draft_top2_allreduce == TP = 1 token / margin, bitwise
+// =================================================================================================================
+struct DraftOut {
+    int32_t  tok    = 0;
+    uint32_t margin = 0;
+    uint32_t top2[4] = {0, 0, 0, 0};
+    bool     operator==(const DraftOut& o) const {
+        return tok == o.tok && margin == o.margin && std::memcmp(top2, o.top2, sizeof(top2)) == 0;
+    }
+};
+
+// Host model of pack + reduce (wire records u32[4]; `local` nullptr => no row).
+void draft_pack_ref(const uint32_t* local, uint32_t vl, uint32_t off, uint32_t* out) {
+    out[0] = 0xFF800000u; out[1] = 0xFFFFFFFFu; out[2] = 0xFF800000u; out[3] = 0u;
+    if (local == nullptr || vl == 0 || (local[3] & kQw4DraftTop2HasTop1) == 0u || local[1] >= vl) return;
+    out[0] = hs_canon(local[0]); out[1] = local[1] + off; out[3] = kQw4DraftTop2HasTop1;
+    if ((local[3] & kQw4DraftTop2HasRunnerUp) != 0u) { out[2] = hs_canon(local[2]); out[3] |= kQw4DraftTop2HasRunnerUp; }
+}
+DraftOut draft_reduce_ref(const uint32_t* g, uint32_t tp) {
+    uint64_t best = 0;
+    uint32_t win  = 0xFFFFFFFFu;
+    for (uint32_t q = 0; q < tp; ++q) {
+        if ((g[4 * q + 3] & kQw4DraftTop2HasTop1) == 0u) continue;
+        const uint64_t k = hs_pack(g[4 * q], g[4 * q + 1]);
+        if (k > best) { best = k; win = q; }
+    }
+    bool     has_ru = false;
+    uint32_t ru     = 0;
+    for (uint32_t q = 0; q < tp; ++q) {
+        const bool mine = q == win;
+        if ((g[4 * q + 3] & (mine ? kQw4DraftTop2HasRunnerUp : kQw4DraftTop2HasTop1)) == 0u) continue;
+        const uint32_t v = hs_canon(g[4 * q + (mine ? 2u : 0u)]);
+        if (!has_ru || hs_key(v) > hs_key(ru)) { ru = v; has_ru = true; }
+    }
+    DraftOut o;
+    const bool has1 = win != 0xFFFFFFFFu;
+    o.tok     = has1 ? int32_t(g[4 * win + 1]) : 0;
+    o.top2[0] = has1 ? hs_canon(g[4 * win]) : 0xFF800000u;
+    o.top2[1] = has1 ? g[4 * win + 1] : 0xFFFFFFFFu;
+    o.top2[2] = has_ru ? ru : 0xFF800000u;
+    o.top2[3] = (has1 ? kQw4DraftTop2HasTop1 : 0u) | (has_ru ? kQw4DraftTop2HasRunnerUp : 0u);
+    o.margin  = has_ru ? sub_ftz_bits(o.top2[0], ru) : 0x7F800000u;
+    return o;
+}
+
+DraftOut read_draft(const BufferView& tok, const BufferView& margin, const BufferView& top2) {
+    DraftOut o;
+    o.tok = from_bytes<int32_t>(dget(tok, 4))[0];
+    if (margin.valid()) o.margin = from_bytes<uint32_t>(dget(margin, 4))[0];
+    if (top2.valid()) {
+        const std::vector<uint32_t> w = from_bytes<uint32_t>(dget(top2, 16));
+        std::memcpy(o.top2, w.data(), 16);
+    }
+    return o;
+}
+
+// Runs the TP = 2 draft top-2 all-reduce over the loopback (local records already on the device; invalid => none).
+bool draft_allreduce_pair(const Qwen4TpLayout L[2], const BufferView local[2], Keep& keep, DraftOut out[2]) {
+    TpDraftTop2Args A[2];
+    for (uint32_t r = 0; r < 2; ++r) {
+        A[r].local_top2 = local[r];
+        A[r].packed = dalloc(kTpDraftTop2Bytes, keep); A[r].gathered = dalloc(tp_draft_top2_gathered_bytes(2), keep);
+        A[r].out_token = dalloc(4, keep); A[r].out_margin = dalloc(4, keep); A[r].out_top2 = dalloc(16, keep);
+    }
+    sync_all();
+    LoopbackHub  hub(2);
+    LoopbackComm c0(&hub, 0), c1(&hub, 1);
+    Status       st[2];
+    run_pair([&] { st[0] = qw4_tp_draft_top2_allreduce(c0, *g_gpu->s0, L[0], A[0]); },
+             [&] { st[1] = qw4_tp_draft_top2_allreduce(c1, *g_gpu->s1, L[1], A[1]); });
+    if (!st[0].ok() || !st[1].ok()) return false;
+    for (uint32_t r = 0; r < 2; ++r) out[r] = read_draft(A[r].out_token, A[r].out_margin, A[r].out_top2);
+    return true;
+}
+
+void prop_tp2_draft_top2(uint32_t trials) {
+    section("P9 v24 sharded NVFP4 draft head: per-rank top-2 + draft_top2_allreduce == TP = 1 token / margin (bitwise)");
+    const int             f0   = g_failures;
+    CudaStream&           s0   = *g_gpu->s0;
+    CudaStream*           S[2] = {g_gpu->s0.get(), g_gpu->s1.get()};
+    std::unique_ptr<CollectiveBackend> null_comm;
+    must(CollectiveBackend::create_null(&null_comm), "create_null");
+
+    // (a) synthetic records through pack + all-gather + reduce: key order, canonicalisation, sub.ftz margins.
+    {
+        const uint32_t V = 1000;  // V0 = 512, V1 = 488
+        CfgSpec        cs;
+        cs.vocab = V;
+        const Qwen4Config c = make_cfg(cs);
+        Qwen4TpLayout     L[2];
+        must(Qwen4TpLayout::create(c, 2, 0, &L[0]), "syn L r0");
+        must(Qwen4TpLayout::create(c, 2, 1, &L[1]), "syn L r1");
+        struct Case {
+            const char* what;
+            bool        has[2];
+            uint32_t    rec[2][4];
+            int32_t     want_tok;     // -2 => model only
+            uint32_t    want_margin;  // checked when want_tok != -2
+        };
+        const uint32_t H1 = kQw4DraftTop2HasTop1, H3 = kQw4DraftTop2HasTop1 | kQw4DraftTop2HasRunnerUp;
+        const Case cases[] = {
+            {"cross-rank tie: lower id wins, margin +0", {true, true}, {{0x3F800000u, 5, 0x3F000000u, H3}, {0x3F800000u, 2, 0xFF800000u, H1}}, 5, 0u},
+            {"subnormal difference flushes (sub.ftz)", {true, true}, {{0x00C00000u, 7, 0xFF800000u, H1}, {0x00800000u, 3, 0xFF800000u, H1}}, 7, 0u},
+            {"other rank only, single row: +inf", {false, true}, {{0, 0, 0, 0}, {0xFF800000u, 0, 0xFF800000u, H1}}, 512, 0x7F800000u},
+            {"runner-up on the winner's rank", {true, true}, {{0x3F800000u, 1, 0x3F400000u, H3}, {0x3E800000u, 9, 0x3E000000u, H3}}, 1, 0x3E800000u},
+            {"runner-up on the other rank", {true, true}, {{0x3E800000u, 1, 0x3E000000u, H3}, {0x3F800000u, 9, 0x3F400000u, H3}}, 521, 0x3E800000u},
+            {"-0 vs +0 tie: rank 0, canonical +0", {true, true}, {{0x80000000u, 4, 0xBF800000u, H3}, {0x00000000u, 0, 0xFF800000u, H1}}, 4, 0u},
+            {"NaN canonicalised to -inf", {true, true}, {{0x7FC00001u, 3, 0xFF800000u, H1}, {0xBF800000u, 6, 0xC0000000u, H3}}, 518, 0x3F800000u},
+            {"no rows anywhere: token 0, +inf", {false, false}, {{0, 0, 0, 0}, {0, 0, 0, 0}}, 0, 0x7F800000u},
+            {"local id >= V_local dropped", {true, true}, {{0x40000000u, 600, 0x3F800000u, H3}, {0x3F800000u, 0, 0xFF800000u, H1}}, 512, 0x7F800000u},
+            {"-inf - -inf => NaN (as TP = 1)", {true, false}, {{0xFF800000u, 2, 0xFF800000u, H3}, {0, 0, 0, 0}}, 2, 0x7FFFFFFFu},
+        };
+        for (const Case& cz : cases) {
+            Keep       keep;
+            BufferView loc[2];
+            uint32_t   wire[8];
+            for (uint32_t r = 0; r < 2; ++r) {
+                if (cz.has[r]) loc[r] = dup(std::vector<uint32_t>(cz.rec[r], cz.rec[r] + 4), keep);
+                draft_pack_ref(cz.has[r] ? cz.rec[r] : nullptr, L[r].vocab_local(), L[r].vocab_offset(), &wire[4 * r]);
+            }
+            const DraftOut ref = draft_reduce_ref(wire, 2);
+            DraftOut       out[2];
+            bool           ok = draft_allreduce_pair(L, loc, keep, out);
+            for (uint32_t r = 0; r < 2 && ok; ++r) {
+                ok = out[r].tok == ref.tok && same_or_nan(out[r].margin, ref.margin) &&
+                     std::memcmp(out[r].top2, ref.top2, 16) == 0 && out[r] == out[0];
+                if (cz.want_tok != -2) ok = ok && out[r].tok == cz.want_tok && same_or_nan(out[r].margin, cz.want_margin);
+            }
+            check(ok, "P9a synthetic draft top-2: %s (token %d, margin 0x%08x)", cz.what, out[0].tok, out[0].margin);
+        }
+    }
+
+    // (b) randomized: real per-rank NVFP4 draft heads vs the TP = 1 head (legacy shortlist + explicit ranges).
+    static const uint32_t kV[] = {100, 129, 257, 1000, 1025, 1500, 2500, 4097};
+    static const uint32_t kD[] = {64, 128, 256};
+    uint32_t              n_zero_margin = 0, n_single = 0, n_skip = 0, n_short = 0, n_ru_same = 0, n_ru_other = 0;
+    for (uint32_t t = 0; t < trials; ++t) {
+        Rng            rng = rng_for(90, t);
+        const uint32_t V   = (t % 3u) == 2u ? rng.range(2, 6000) : kV[rng.below(8)];
+        const uint32_t D   = kD[rng.below(3)];
+        HsShards       h;
+        hs_make(rng, V, D, t % 7u, /*fp8=*/false, /*nvfp4=*/true, &h);
+        Keep&            keep  = h.keep;
+        const uint32_t   V0    = h.V0;
+        // Planted rows are aligned with x row 0; the random flavor draws any row (incl. a possibly all-zero last row).
+        const uint32_t   xrow  = (t % 7u) == 0u ? rng.below(kHsRows) : 0u;
+        const BufferView xb    = h.d_x.slice(uint64_t(xrow) * D * 2u, uint64_t(D) * 2u);
+        const bool       fit   = rng.coin();
+        const bool       fused = rng.coin();
+
+        // TP = 1 draft head (margin / top2 optional).
+        auto draft1 = [&](uint32_t n, uint32_t tail, bool want_margin, bool want_top2, BufferView* top2_out) {
+            const BufferView tk = dalloc(4, keep);
+            const BufferView mg = want_margin ? dalloc(4, keep) : BufferView{};
+            const BufferView t2 = want_top2 ? dalloc(16, keep) : BufferView{};
+            must(qw4_head_screen_draft_nvfp4(s0, h.full, xb, tk, n, mg, fit, fused, t2, tail), "draft tp=1");
+            if (top2_out != nullptr) *top2_out = t2;
+            return read_draft(tk, mg, t2);
+        };
+        // TP = 2 draft head over per-rank scans; also returns each rank's local record.
+        auto draft2 = [&](const TpDraftScan sc[2], DraftOut out[2], DraftOut loc_out[2]) {
+            BufferView loc[2];
+            for (uint32_t r = 0; r < 2; ++r) {
+                if (sc[r].skip) continue;
+                const BufferView tk = dalloc(4, keep);
+                const BufferView mg = rng.coin() ? dalloc(4, keep) : BufferView{};
+                loc[r]              = dalloc(16, keep);
+                must(qw4_head_screen_draft_nvfp4(*S[r], h.st[r], xb, tk, sc[r].head_rows, mg, fit, fused, loc[r],
+                                                 sc[r].tail_rows),
+                     "draft rank");
+                loc_out[r] = read_draft(tk, mg, loc[r]);
+            }
+            return draft_allreduce_pair(h.L, loc, keep, out);
+        };
+
+        const uint32_t Ns[] = {0u, 1u + rng.below(V), V0, V0 > 1 ? V0 - 1u : 1u, V0 + 1u, V > 513 ? V - 513u : 1u,
+                               V > 512 ? V - 512u : 1u, rng.below(V + 600u)};
+        const uint32_t N    = Ns[rng.below(8)];
+        BufferView     r1_top2;
+        const DraftOut R1   = draft1(N, kDraftScanLegacyTail, true, true, &r1_top2);
+        const DraftOut R1m  = draft1(N, kDraftScanLegacyTail, true, false, nullptr);
+        const DraftOut R1t  = draft1(N, kDraftScanLegacyTail, false, false, nullptr);
+        n_zero_margin += R1.margin == 0u ? 1u : 0u;
+        n_short += qw4_draft_scan_plan(V, N, kDraftScanLegacyTail).n_rows < V ? 1u : 0u;
+        // out_top2 never perturbs token / margin; the record is self-consistent with them.
+        bool ok = R1m.tok == R1.tok && R1m.margin == R1.margin && R1t.tok == R1.tok;
+        ok = ok && (R1.top2[3] & kQw4DraftTop2HasTop1) != 0u && R1.top2[1] == uint32_t(R1.tok) &&
+             R1.margin == ((R1.top2[3] & kQw4DraftTop2HasRunnerUp) != 0u ? R1.margin : 0x7F800000u) &&
+             ((R1.top2[3] & kQw4DraftTop2HasRunnerUp) == 0u || same_or_nan(R1.margin, sub_ftz_bits(R1.top2[0], R1.top2[2])));
+        expect(ok, "trial %u: V %u D %u N %u: tp=1 out_top2 leaves token / margin bitwise unchanged, record consistent",
+               t, V, D, N);
+
+        // TP = 2 (legacy shortlist rule split per rank) == TP = 1.
+        TpDraftScan sc[2] = {tp_draft_scan_range(h.L[0], N), tp_draft_scan_range(h.L[1], N)};
+        DraftOut    out[2], loc[2];
+        ok = draft2(sc, out, loc);
+        for (uint32_t r = 0; r < 2 && ok; ++r) ok = out[r] == R1;
+        for (uint32_t r = 0; r < 2; ++r) {
+            if (sc[r].skip) { ++n_skip; continue; }
+            const uint32_t vl = h.L[r].vocab_local();
+            ok = ok && loc[r].top2[1] < vl && loc[r].tok == int32_t(loc[r].top2[1]);
+            if (qw4_draft_scan_plan(vl, sc[r].head_rows, sc[r].tail_rows).n_rows == 1u) {
+                ++n_single;
+                ok = ok && loc[r].top2[3] == kQw4DraftTop2HasTop1 && loc[r].top2[2] == 0xFF800000u;
+            }
+        }
+        // Coverage: where did the global runner-up come from (strictly; ties between the two sources count as neither)?
+        if ((R1.top2[3] & kQw4DraftTop2HasRunnerUp) != 0u && !sc[0].skip && !sc[1].skip) {
+            const uint32_t w = uint32_t(R1.tok) >= V0 ? 1u : 0u, o = 1u - w, ru = hs_key(R1.top2[2]);
+            const bool     w_has = (loc[w].top2[3] & kQw4DraftTop2HasRunnerUp) != 0u;
+            const uint32_t kw = w_has ? hs_key(loc[w].top2[2]) : 0u, ko = hs_key(loc[o].top2[0]);
+            n_ru_same += (w_has && kw == ru && ko < ru) ? 1u : 0u;
+            n_ru_other += (ko == ru && (!w_has || kw < ru)) ? 1u : 0u;
+        }
+        expect(ok, "trial %u: V %u (V0 %u) D %u N %u fit %d fused %d: tp=2 draft token / margin / record == tp=1 on both "
+                   "ranks (tok %d margin 0x%08x)", t, V, V0, D, N, int(fit), int(fused), R1.tok, R1.margin);
+
+        // TP = 1 through the all-reduce entry point (null backend): identical to the direct head.
+        {
+            TpDraftTop2Args a1;
+            a1.local_top2 = r1_top2; a1.packed = dalloc(16, keep); a1.out_token = dalloc(4, keep);
+            a1.out_margin = dalloc(4, keep); a1.out_top2 = dalloc(16, keep);
+            const bool st = qw4_tp_draft_top2_allreduce(*null_comm, s0, h.L1, a1).ok();
+            expect(st && read_draft(a1.out_token, a1.out_margin, a1.out_top2) == R1,
+                   "trial %u: tp=1 draft_top2_allreduce (null backend) == direct head", t);
+        }
+
+        // Explicit (head, tail) ranges incl. head-only, tail-only, overlap and (0, 0): TP = 2 split == TP = 1 explicit.
+        const uint32_t pick[] = {0u, rng.below(V + 2u), V0, V, kDraftShortlistTailRows, V > 1 ? V - 1u : 0u};
+        const uint32_t H = pick[rng.below(6)], T = pick[rng.below(6)];
+        const DraftOut RE = draft1(H, T, true, true, nullptr);
+        bool           eok = true;
+        if (qw4_draft_scan_plan(V, H, T).n_rows == V) {  // full fallback == legacy full scan
+            eok = eok && RE == draft1(0u, kDraftScanLegacyTail, true, true, nullptr);
+        }
+        if (H > 0 && T == kDraftShortlistTailRows) {  // explicit (N, tail) == legacy N
+            eok = eok && RE == draft1(H, kDraftScanLegacyTail, true, true, nullptr);
+        }
+        TpDraftScan se[2] = {tp_draft_scan_split(V, 2, 0, H, T), tp_draft_scan_split(V, 2, 1, H, T)};
+        eok = eok && draft2(se, out, loc);
+        for (uint32_t r = 0; r < 2 && eok; ++r) eok = out[r] == RE;
+        n_skip += (se[0].skip ? 1u : 0u) + (se[1].skip ? 1u : 0u);
+        expect(eok, "trial %u: V %u (V0 %u) explicit H %u T %u (skip %d/%d): tp=2 == tp=1 explicit (tok %d margin 0x%08x)",
+               t, V, V0, H, T, int(se[0].skip), int(se[1].skip), RE.tok, RE.margin);
+    }
+    check(g_failures == f0, "P9 sharded NVFP4 draft head: %u trials (%u zero margins, %u shortlist scans, %u 1-row "
+                            "shards, %u skipped (0-row) ranks, runner-up same rank %u / other rank %u)",
+          trials, n_zero_margin, n_short, n_single, n_skip, n_ru_same, n_ru_other);
+    if (trials >= 14u) {  // >= 2 full flavor cycles: the planted edge cases must actually have been exercised
+        check(n_zero_margin > 0u && n_ru_same > 0u && n_ru_other > 0u && n_skip > 0u,
+              "P9 coverage: intra / cross-rank top-1 ties (margin 0), runner-up on the same and the other rank, "
+              "0-row ranks all exercised");
+    }
+}
+
+// =================================================================================================================
 // P7 (GPU) end-to-end Qwen4Engine TP = 2 (two threads, in-process RoCE loopback) vs TP = 1
 // =================================================================================================================
 using stator::EngineConfig;
@@ -2286,6 +2974,7 @@ int main(int argc, char** argv) {
 
     prop_layout(8u * g_trials);
     prop_step_command(6u * g_trials);
+    prop_draft_scan(8u * g_trials);
 
     int               n_dev = 0;
     const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
@@ -2315,6 +3004,9 @@ int main(int argc, char** argv) {
     prop_attn(2u * g_trials);
     prop_moe(2u * g_trials);
     prop_vocab(5u * g_trials);
+    prop_mode_a_rows16(4u * g_trials);
+    prop_tp2_headscreen(2u * g_trials);
+    prop_tp2_draft_top2(4u * g_trials);
     prop_lm_head_shard_gemm();
     prop_engine_e2e();
 

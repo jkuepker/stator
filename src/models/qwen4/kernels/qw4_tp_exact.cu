@@ -14,10 +14,19 @@
 //   * `qw4_tp_vocab_top1_reduce_exact`: rank-major merge with the qw4_argmax total order (qwen4_kernels.cu
 //     `qw4_better`): NaN loses to any number, larger wins, equal values (-0 == +0) and NaN-vs-NaN => lowest id.
 //     Because rank q owns a contiguous id range above rank q - 1, the merged record is BITWISE the TP = 1 qw4_argmax
-//     result (value bits and id) for every row.
+//     result (value bits and id) for every row. v24 mode A over HeadScreen records (canonical values: no NaN, no -0)
+//     therefore also reproduces the TP = 1 HeadScreen key order (rows = 1..16 batch buckets; dead slots carry id -1).
+//   * v24 `qw4_tp_draft_top2_pack_exact` / `qw4_tp_draft_top2_reduce_exact`: the NVFP4 draft head's per-rank
+//     Qw4DraftTop2 records (canonical value bits + local id) -> global id -> merged with the HeadScreen integer key
+//     order (qw4_hs_pack / qw4_hs_order_key from qw4_graph_ctrl.cuh: integer-only). The ONLY float operation is the
+//     margin subtraction, which reproduces the TP = 1 draft kernel's --use_fast_math `sub.ftz.f32` with an IEEE-RN
+//     subtraction plus explicit integer flushes of subnormal operands / result (bitwise identical; no -ftz flag, no
+//     fast-math intrinsics in this TU).
 // No host synchronisation / allocation in any launcher => CUDA-Graph capturable. No tcgen05 / TMEM.
 
 #include "models/qwen4/qwen4_tp.hpp"
+
+#include "qw4_graph_ctrl.cuh"
 
 #include <cuda_runtime.h>
 
@@ -73,6 +82,29 @@ struct Qw4TpTop1ReduceParams {
     uint32_t*       out_packed;  // [rows, 2] (optional)
     uint32_t        rows;
     uint32_t        tp_size;
+};
+
+// v24 draft top-2: u32[4] records {v1 bits, id1, v2 bits, flags} (== Qw4DraftTop2).
+inline constexpr uint32_t kQw4TpNegInf     = 0xFF800000u;
+inline constexpr uint32_t kQw4TpPosInf     = 0x7F800000u;
+inline constexpr uint32_t kQw4TpDraftWords = 4u;
+static_assert(sizeof(Qw4DraftTop2) == kQw4TpDraftWords * 4u, "Qw4DraftTop2 is u32[4] on the wire");
+static_assert(kQw4DraftTop2NoId == kQw4TpNoId, "draft and top-1 records share the no-id sentinel");
+
+struct Qw4TpDraftPackParams {
+    const uint32_t* local;   // u32[4] LOCAL record (nullptr => no row scanned on this rank)
+    uint32_t*       packed;  // u32[4] wire record (GLOBAL id)
+    uint32_t        vocab_local;
+    uint32_t        vocab_offset;
+};
+
+struct Qw4TpDraftReduceParams {
+    const uint32_t* gathered;    // [tp_size, 4] wire records (rank-major)
+    int32_t*        out_token;   // [1]
+    uint32_t*       out_margin;  // [1] F32 bits (optional)
+    uint32_t*       out_top2;    // u32[4] global record (optional)
+    uint32_t        tp_size;
+    uint32_t        _pad0;
 };
 
 template <typename T>
@@ -242,6 +274,105 @@ __global__ void qw4_tp_vocab_top1_reduce_exact(const Qw4TpTop1ReduceParams p) {
     if (p.out_packed != nullptr) {
         p.out_packed[2u * uint64_t(r)]      = bv;
         p.out_packed[2u * uint64_t(r) + 1u] = bi;
+    }
+}
+
+// ---- v24 vocab-parallel NVFP4 draft head top-2 ------------------------------------------------------------------
+// Canonical HeadScreen value bits (NaN -> -inf, -0 -> +0): the order-key round trip, integer-only.
+__device__ __forceinline__ uint32_t qw4tp_canon_bits(uint32_t bits) {
+    return __float_as_uint(qw4_hs_key_to_float(qw4_hs_order_key(__uint_as_float(bits))));
+}
+
+// Subnormal -> sign-preserving zero (integer-only).
+__device__ __forceinline__ float qw4tp_flush_subnormal(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (u & 0x7F800000u) == 0u ? __uint_as_float(u & 0x80000000u) : f;
+}
+
+// Bitwise `sub.ftz.f32` (the TP = 1 draft margin is compiled in qw4_head_screen.cu under --use_fast_math): operands
+// and result flushed to sign-preserving zero when subnormal around an IEEE-RN subtraction. A subnormal difference of
+// two non-subnormal floats is exact (Sterbenz range), so flushing after rounding equals the hardware's flush.
+__device__ __forceinline__ float qw4tp_sub_ftz(float a, float b) {
+    const float d = qw4tp_flush_subnormal(a) - qw4tp_flush_subnormal(b);  // IEEE-RN (this TU: --ftz=false)
+    return qw4tp_flush_subnormal(d);
+}
+
+// Grid 1 x 32 (thread 0 works): local record -> wire record (global id, canonical values, sanitised flags).
+__launch_bounds__(32)
+__global__ void qw4_tp_draft_top2_pack_exact(const Qw4TpDraftPackParams p) {
+    if (blockIdx.x != 0u || threadIdx.x != 0u) {
+        return;
+    }
+    uint32_t v1 = kQw4TpNegInf, id1 = kQw4TpNoId, v2 = kQw4TpNegInf, flags = 0u;
+    if (p.local != nullptr) {
+        const uint32_t lf  = p.local[3];
+        const uint32_t lid = p.local[1];
+        if ((lf & kQw4DraftTop2HasTop1) != 0u && lid < p.vocab_local) {
+            v1    = qw4tp_canon_bits(p.local[0]);
+            id1   = lid + p.vocab_offset;
+            flags = kQw4DraftTop2HasTop1;
+            if ((lf & kQw4DraftTop2HasRunnerUp) != 0u) {
+                v2 = qw4tp_canon_bits(p.local[2]);
+                flags |= kQw4DraftTop2HasRunnerUp;
+            }
+        }
+    }
+    p.packed[0] = v1;
+    p.packed[1] = id1;
+    p.packed[2] = v2;
+    p.packed[3] = flags;
+}
+
+// Grid 1 x 32 (thread 0 works): rank-major wire records -> the TP = 1 draft token / margin / global record.
+// Winner: largest qw4_hs_pack(v1, global id) key (canonical value, then lowest id) == the TP = 1 top-1 key. Runner-up:
+// the largest order key among the winner's v2 and every other rank's v1 == the TP = 1 distinct-row runner-up value
+// (the per-rank scans are disjoint and partition the TP = 1 scan set).
+__launch_bounds__(32)
+__global__ void qw4_tp_draft_top2_reduce_exact(const Qw4TpDraftReduceParams p) {
+    if (blockIdx.x != 0u || threadIdx.x != 0u) {
+        return;
+    }
+    unsigned long long best = 0ull;  // key 0 => none (every real key has a non-zero ~id low word)
+    uint32_t           win  = kQw4TpNoId;
+    for (uint32_t q = 0u; q < p.tp_size; ++q) {
+        const uint32_t* r = p.gathered + uint64_t(q) * kQw4TpDraftWords;
+        if ((r[3] & kQw4DraftTop2HasTop1) == 0u) {
+            continue;
+        }
+        const unsigned long long k = qw4_hs_pack(__uint_as_float(r[0]), r[1]);
+        if (k > best) {
+            best = k;
+            win  = q;
+        }
+    }
+    bool     has_ru = false;
+    uint32_t ru_key = 0u;
+    for (uint32_t q = 0u; q < p.tp_size; ++q) {
+        const uint32_t* r    = p.gathered + uint64_t(q) * kQw4TpDraftWords;
+        const bool      mine = q == win;
+        const bool      has  = (r[3] & (mine ? kQw4DraftTop2HasRunnerUp : kQw4DraftTop2HasTop1)) != 0u;
+        if (!has) {
+            continue;
+        }
+        const uint32_t k = qw4_hs_order_key(__uint_as_float(mine ? r[2] : r[0]));
+        if (!has_ru || k > ru_key) {
+            ru_key = k;
+            has_ru = true;
+        }
+    }
+    const bool     has1 = win != kQw4TpNoId;
+    const float    v1   = has1 ? qw4_hs_unpack_logit(best) : __uint_as_float(kQw4TpNegInf);
+    const uint32_t id1  = has1 ? qw4_hs_unpack_row(best) : kQw4TpNoId;
+    const float    vru  = has_ru ? qw4_hs_key_to_float(ru_key) : __uint_as_float(kQw4TpNegInf);
+    *p.out_token = has1 ? int32_t(id1) : 0;
+    if (p.out_margin != nullptr) {
+        *p.out_margin = has_ru ? __float_as_uint(qw4tp_sub_ftz(v1, vru)) : kQw4TpPosInf;
+    }
+    if (p.out_top2 != nullptr) {
+        p.out_top2[0] = __float_as_uint(v1);
+        p.out_top2[1] = id1;
+        p.out_top2[2] = __float_as_uint(vru);
+        p.out_top2[3] = (has1 ? kQw4DraftTop2HasTop1 : 0u) | (has_ru ? kQw4DraftTop2HasRunnerUp : 0u);
     }
 }
 
@@ -647,6 +778,52 @@ Status vocab_merge(CudaStream& s, const VocabMergeArgs& a) {
         QW4TP_TRY(add_box(&set, b, "vocab_merge"));
     }
     return launch_set(s, detail::qw4_tp_vocab_merge_exact, set, "qw4_tp_vocab_merge_exact");
+}
+
+Status draft_top2_pack(CudaStream& s, const DraftTop2PackArgs& a) {
+    if (!has(a.packed, kTpDraftTop2Bytes) || (a.packed.dev_addr % 4u) != 0u) {
+        return bad("draft_top2_pack: packed view too small / not 4-byte aligned");
+    }
+    detail::Qw4TpDraftPackParams p{};
+    p.packed       = a.packed.dev_ptr<uint32_t>();
+    p.vocab_local  = a.vocab_local;
+    p.vocab_offset = a.vocab_offset;
+    if (a.local_top2.valid() && a.vocab_local > 0u) {
+        if (a.local_top2.size < kTpDraftTop2Bytes || (a.local_top2.dev_addr % 4u) != 0u) {
+            return bad("draft_top2_pack: local_top2 view too small / not 4-byte aligned");
+        }
+        p.local = a.local_top2.dev_ptr<const uint32_t>();
+    }
+    detail::qw4_tp_draft_top2_pack_exact<<<dim3(1), dim3(32), 0, raw(s)>>>(p);
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? Status::Ok() : cuda_fail(e, "qw4_tp_draft_top2_pack_exact");
+}
+
+Status draft_top2_reduce(CudaStream& s, const DraftTop2ReduceArgs& a) {
+    if (a.tp_size == 0 || a.tp_size > kTpMaxSize) {
+        return bad("draft_top2_reduce: tp_size not in {1, 2}");
+    }
+    if (!has(a.gathered, tp_draft_top2_gathered_bytes(a.tp_size)) || (a.gathered.dev_addr % 4u) != 0u) {
+        return bad("draft_top2_reduce: gathered view too small / not 4-byte aligned");
+    }
+    if (!has(a.out_token, 4u) || (a.out_token.dev_addr % 4u) != 0u) {
+        return bad("draft_top2_reduce: out_token view too small / not 4-byte aligned");
+    }
+    if (a.out_margin.valid() && (a.out_margin.size < 4u || (a.out_margin.dev_addr % 4u) != 0u)) {
+        return bad("draft_top2_reduce: out_margin view too small / not 4-byte aligned");
+    }
+    if (a.out_top2.valid() && (a.out_top2.size < kTpDraftTop2Bytes || (a.out_top2.dev_addr % 4u) != 0u)) {
+        return bad("draft_top2_reduce: out_top2 view too small / not 4-byte aligned");
+    }
+    detail::Qw4TpDraftReduceParams p{};
+    p.gathered   = a.gathered.dev_ptr<const uint32_t>();
+    p.out_token  = a.out_token.dev_ptr<int32_t>();
+    p.out_margin = a.out_margin.valid() ? a.out_margin.dev_ptr<uint32_t>() : nullptr;
+    p.out_top2   = a.out_top2.valid() ? a.out_top2.dev_ptr<uint32_t>() : nullptr;
+    p.tp_size    = a.tp_size;
+    detail::qw4_tp_draft_top2_reduce_exact<<<dim3(1), dim3(32), 0, raw(s)>>>(p);
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? Status::Ok() : cuda_fail(e, "qw4_tp_draft_top2_reduce_exact");
 }
 
 Status stream_synchronize(CUstream_st* stream) {
