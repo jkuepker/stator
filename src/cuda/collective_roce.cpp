@@ -1,9 +1,10 @@
-// src/cuda/collective_roce.cpp — RoceCollective (v23-roce-comm): TP=2 CollectiveBackend over dual-HCA ConnectX-7
-// RoCEv2 (libibverbs, STATOR_HAS_IBVERBS) or the in-process LoopbackBus (cfg.loopback, always available).
+// src/cuda/collective_roce.cpp — RoceCollective (v23-roce-comm + v24-roce-fast): TP=2 CollectiveBackend over 1..4-HCA
+// ConnectX-7 RoCEv2 (libibverbs, STATOR_HAS_IBVERBS) or the in-process LoopbackBus (cfg.loopback, always available).
 //
-// Pieces (see collective_roce.hpp for the doorbell protocol and the ping-pong slot invariant):
-//   * env / pure helpers ............ STATOR_NO_V23_ROCE[_STRIPE], HCA list parsing + f0 -> f1 fallback, stripe plan,
-//                                     inline threshold, RoCEv2 GID scoring (unit-tested).
+// Pieces (see collective_roce.hpp for the doorbell protocol and the slot-reuse invariants R1..R5):
+//   * env / pure helpers ............ STATOR_NO_V23_ROCE[_STRIPE], STATOR_NO_V24_ROCE_FAST (re-read per call), HCA list
+//                                     parsing + f0 -> f1 fallback, 1..4-way stripe plan, inline threshold, RoCEv2 GID
+//                                     scoring (unit-tested).
 //   * TcpControl .................... master_addr:master_port rendezvous (rank 0 listens with SO_REUSEADDR, rank 1
 //                                     retries a bounded non-blocking connect), framed full-duplex poll() exchange
 //                                     (EINTR / partial I/O safe), broadcast and barrier.
@@ -11,15 +12,21 @@
 //                                     the entry is erased the moment both ranks joined, so sequential tests reusing a
 //                                     port always get a fresh session. Data plane = memcpy into the peer's mapped
 //                                     stage_recv slot (exactly what the RDMA write does), control plane = mailboxes.
-//   * IbTransport (STATOR_HAS_IBVERBS) RC QP per HCA (RESET -> INIT -> RTR -> RTS, RoCEv2 GRH), staging MRs, 128
+//   * IbTransport (STATOR_HAS_IBVERBS) RC QP per HCA (1..4; RESET -> INIT -> RTR -> RTS, RoCEv2 GRH), staging MRs, 128
 //                                     pre-posted recv WRs per QP (replenished on every completion), RDMA_WRITE_WITH_IMM
-//                                     (imm = htonl(seq)), IBV_SEND_INLINE <= min(4 KiB, max_inline_data), 50/50
-//                                     dual-HCA striping above 16 KiB, ack only after local send CQE(s) + peer recv
-//                                     CQE(s) of the same seq.
-//   * CPU proxy thread .............. polls DoorbellCtrl::req_seq (adaptive spin -> yield -> 50 us sleep), acq_rel
-//                                     fences around doorbell reads and before the ack_seq release store.
-//   * STATOR_HAS_CUDA == 0 .......... host emulation of the st_roce kernel (same doorbell protocol, synchronous), so the
-//                                     whole proxy / loopback path runs in the host-fallback build (macOS / CPU CI).
+//                                     (imm = htonl(seq)), IBV_SEND_INLINE <= min(4 KiB, max_inline_data) with only every
+//                                     16th inline WR signaled (SQ occupancy tracked per QP, drained well before wrap),
+//                                     non-inline WRs always signaled; 1..4-way 64 B-aligned striping above 16 KiB; only
+//                                     the plan's HCAs are polled; ack once the peer's recv CQE(s) of the seq arrived
+//                                     and (non-inline only) the local send CQE(s) of the seq completed (R3). Recv
+//                                     CQEs of seq + 1 on any HCA are banked per HCA (R5: the peer is <= 1 seq ahead).
+//   * CPU proxy thread .............. polls DoorbellCtrl::req_seq (hot spin 65536 polls -> yield -> 50 us sleep),
+//                                     processes seqs strictly in order from the per-slot descriptors cmd[seq % 4]
+//                                     (the GPU may ring up to kRoceMaxInFlight = 2 ahead of ack_seq), acq_rel fences
+//                                     around doorbell reads and before the ack_seq release store.
+//   * STATOR_HAS_CUDA == 0 .......... host emulation of the single-CTA st_roce kernels (same doorbell protocol,
+//                                     synchronous, incl. the fused hc_write), so the whole proxy / loopback path runs
+//                                     in the host-fallback build (macOS / CPU CI).
 
 #include "cuda/collective_roce.hpp"
 #include "cuda/cuda_internal.hpp"
@@ -107,7 +114,7 @@ uint32_t clamp_u32(uint64_t v) noexcept { return v > UINT32_MAX ? UINT32_MAX : s
 
 // Control-plane frame tags.
 constexpr uint32_t kFrameMagic   = 0x434F5253u;  // "SROC"
-constexpr uint32_t kProtoVersion = 23u;
+constexpr uint32_t kProtoVersion = 24u;  // v24: 4 slots, per-slot descriptors, up to 4 HCAs in the IbWire exchange
 constexpr uint32_t kTagHello     = 0x48454C4Fu;
 constexpr uint32_t kTagBarrier   = 0x42415252u;
 constexpr uint32_t kTagBcast     = 0x42434153u;
@@ -192,6 +199,7 @@ bool env_flag_set(const char* name) noexcept {
 
 bool roce_v23_enabled() noexcept { return !env_flag_set("STATOR_NO_V23_ROCE"); }
 bool roce_stripe_enabled() noexcept { return !env_flag_set("STATOR_NO_V23_ROCE_STRIPE"); }
+bool roce_v24_fast_enabled() noexcept { return !env_flag_set("STATOR_NO_V24_ROCE_FAST"); }
 
 RoceOptions options_from_env() {
     RoceOptions o;
@@ -223,11 +231,15 @@ Status parse_hca_list(std::string_view list, std::vector<std::string>* out) {
         pos = comma + 1;
     }
     if (names.size() > kRoceMaxHcas) {
-        return Status::Err(ErrorCode::InvalidArgument,
-                           "hca_list: at most 2 HCAs supported, got " + std::to_string(names.size()));
+        return Status::Err(ErrorCode::InvalidArgument, "hca_list: at most " + std::to_string(kRoceMaxHcas) +
+                                                           " HCAs supported, got " + std::to_string(names.size()));
     }
-    if (names.size() == 2 && names[0] == names[1]) {
-        return Status::Err(ErrorCode::InvalidArgument, "hca_list: duplicate HCA '" + names[0] + "'");
+    for (size_t i = 0; i < names.size(); ++i) {
+        for (size_t j = i + 1; j < names.size(); ++j) {
+            if (names[i] == names[j]) {
+                return Status::Err(ErrorCode::InvalidArgument, "hca_list: duplicate HCA '" + names[i] + "'");
+            }
+        }
     }
     *out = std::move(names);
     return Status::Ok();
@@ -256,8 +268,10 @@ Status validate_config(const RoceConfig& cfg, const RoceOptions& opt) {
     if (opt.staging_bytes < kRoceMinStaging || opt.staging_bytes > kRoceMaxStaging ||
         opt.staging_bytes % kRoceStagingQuantum != 0) {
         return Status::Err(ErrorCode::InvalidArgument,
-                           "RoceCollective: staging_bytes " + std::to_string(opt.staging_bytes) +
-                               " must be a multiple of 8 KiB in [8 KiB, 32 MiB]");
+                           "RoceCollective: staging_bytes " + std::to_string(opt.staging_bytes) + " must be a multiple of " +
+                               std::to_string(kRoceStagingQuantum >> 10) + " KiB (" + std::to_string(kRoceSlots) +
+                               " slots x 4 KiB) in [" + std::to_string(kRoceMinStaging >> 10) + " KiB, " +
+                               std::to_string(kRoceMaxStaging >> 20) + " MiB]");
     }
     if (opt.op_timeout_ms == 0 || opt.connect_timeout_ms == 0) {
         return Status::Err(ErrorCode::InvalidArgument, "RoceCollective: timeouts must be > 0 ms");
@@ -273,11 +287,13 @@ Status validate_config(const RoceConfig& cfg, const RoceOptions& opt) {
 StripePlan plan_stripes(uint64_t nbytes, uint32_t num_hcas, bool stripe_enabled) noexcept {
     StripePlan p;
     if (nbytes == 0) return p;
-    if (num_hcas >= 2 && stripe_enabled && nbytes > kRoceStripeMinBytes) {
-        const uint64_t half0 = (nbytes / 2) & ~(kRoceStripeAlign - 1);
-        p.parts  = 2;
-        p.len[0] = half0;
-        p.len[1] = nbytes - half0;
+    const uint32_t ways = std::min(num_hcas, kRoceMaxHcas);
+    if (ways >= 2 && stripe_enabled && nbytes > kRoceStripeMinBytes) {
+        // nbytes > 16 KiB and ways <= 4 => share >= 4 KiB > 0; offsets stay 64 B aligned, remainder on the last part.
+        const uint64_t share = (nbytes / ways) & ~(kRoceStripeAlign - 1);
+        p.parts = ways;
+        for (uint32_t i = 0; i + 1 < ways; ++i) p.len[i] = share;
+        p.len[ways - 1] = nbytes - share * (ways - 1);
         return p;
     }
     p.parts  = 1;
@@ -762,6 +778,17 @@ constexpr uint32_t kIbSendDepth     = 64;
 constexpr uint32_t kIbRecvDepth     = 128;
 constexpr uint32_t kIbInlineRequest = 512;   // CX-7 mlx5 caps vary (~256..900 B); read back the actual value
 constexpr int      kIbPollBatch     = 16;
+// Selective signaling of inline WRs: every kIbSignalEvery-th inline WR (and every non-inline WR) is signaled. One
+// signaled CQE retires every earlier WR of the QP, so SQ occupancy stays <= kIbSignalEvery + in-flight signaled WRs.
+// Posting forces a signal at kIbSqSignalMark outstanding WRs and drains the CQ at kIbSqDrainMark (never wraps).
+constexpr uint32_t kIbSignalEvery   = 16;
+constexpr uint32_t kIbSqSignalMark  = kIbSendDepth / 2;
+constexpr uint32_t kIbSqDrainMark   = kIbSendDepth - 8;
+static_assert(kIbSignalEvery < kIbSqSignalMark && kIbSqSignalMark < kIbSqDrainMark && kIbSqDrainMark < kIbSendDepth,
+              "SQ watermarks");
+// Send wr_id layout: [63:32] seq (low 32 bits), [31] "counts for the ack" (non-inline), [30:0] per-QP post index.
+constexpr uint64_t kIbWrAckBit      = 1ULL << 31;
+constexpr uint32_t kIbWrIdxMask     = 0x7FFFFFFFu;
 constexpr uint32_t kTagConfig       = 0x43464721u;
 constexpr uint32_t kTagHcaCount     = 0x4843414Eu;
 constexpr uint32_t kTagIbInfo       = 0x49424E46u;
@@ -781,8 +808,14 @@ struct IbHca {
     uint16_t     lid        = 0;
     uint32_t     psn        = 0;
     uint32_t     max_inline = 0;
-    uint32_t     early_recv = 0;   // recv CQEs already seen for the NEXT seq (peer may run one seq ahead)
+    uint32_t     early_recv = 0;   // recv CQEs already seen for the NEXT seq (peer may run one seq ahead, R5)
+    uint32_t     sq_posted  = 0;   // post index of the last posted send WR (mod 2^31)
+    uint32_t     sq_done    = 0;   // post index of the last completed SIGNALED send WR (retires all earlier WRs)
+    uint32_t     unsignaled = 0;   // inline WRs posted unsignaled since the last signaled WR
 };
+
+// Send WRs not yet retired by a polled signaled completion (SQ occupancy).
+uint32_t ib_sq_outstanding(const IbHca& h) noexcept { return (h.sq_posted - h.sq_done) & kIbWrIdxMask; }
 
 // Fixed-layout metadata exchanged over TCP (both Sparks are little-endian aarch64).
 struct IbWire {
@@ -1027,12 +1060,28 @@ uint16_t host_f32_to_bf16_rn(float f) noexcept {
     return static_cast<uint16_t>(u >> 16);
 }
 
+// qw4_f2bf: RNE with NaN quieting (payload kept) — the HcWrite rounding (differs from the sum's canonical NaN).
+uint16_t host_f32_to_bf16_q(float f) noexcept {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+// X_s <- rA(X_s + rA(y * inj_s)). The product is rounded through a function call before the add, so the host compiler
+// can never contract it into an FMA (single-precision IEEE RN on aarch64 / x86-64 SSE).
+uint16_t host_hc_elem(uint16_t x_bits, float y, float inj) noexcept {
+    const float t = host_bf16_to_f32(host_f32_to_bf16_q(y * inj));
+    return host_f32_to_bf16_q(host_bf16_to_f32(x_bits) + t);
+}
+
 Status host_collective(const roce::RoceKernelParams& p) {
     roce::DoorbellCtrl* c = p.ctrl;
     if ((load_relaxed_u32(&c->fault_flag) | load_relaxed_u32(&c->abort_flag) | load_relaxed_u32(&c->shutdown)) != 0) {
         return Status::Err(ErrorCode::IoError, "RoceCollective: communicator faulted");
     }
-    const uint64_t elem        = (p.op == roce::kRoceOpSumF32) ? 4 : 2;
+    const uint64_t elem        = roce::op_elem_bytes(p.op);
     const uint64_t chunk_elems = p.slot_bytes / elem;
     const uint64_t nchunks     = (p.count + chunk_elems - 1) / chunk_elems;
     const uint64_t base        = load_relaxed_u64(&c->dev_seq);
@@ -1048,11 +1097,13 @@ Status host_collective(const roce::RoceKernelParams& p) {
         const uint8_t* srecv  = p.stage_recv + slot * p.slot_bytes;
         std::memcpy(ssend, src + e0 * elem, static_cast<size_t>(nbytes));
         std::atomic_thread_fence(std::memory_order_release);
-        store_relaxed_u64(&c->cmd_nbytes, nbytes);
-        store_relaxed_u32(&c->cmd_op, p.op);
-        store_relaxed_u32(&c->cmd_slot, static_cast<uint32_t>(slot));
-        store_relaxed_u32(&c->cmd_chunk_idx, static_cast<uint32_t>(ci));
-        store_relaxed_u32(&c->cmd_num_chunks, static_cast<uint32_t>(nchunks));
+        roce::RoceCmd* cmd = &c->cmd[slot];
+        store_relaxed_u64(&cmd->seq, seq);
+        store_relaxed_u64(&cmd->nbytes, nbytes);
+        store_relaxed_u32(&cmd->op, p.op);
+        store_relaxed_u32(&cmd->slot, static_cast<uint32_t>(slot));
+        store_relaxed_u32(&cmd->chunk_idx, static_cast<uint32_t>(ci));
+        store_relaxed_u32(&cmd->num_chunks, static_cast<uint32_t>(nchunks));
         store_release_u64(&c->req_seq, seq);
         const auto deadline = Clock::now() + std::chrono::nanoseconds(p.timeout_ns);
         uint32_t   spins    = 0;
@@ -1084,7 +1135,26 @@ Status host_collective(const roce::RoceKernelParams& p) {
         }
         uint8_t* out = dst + e0 * elem;
         for (uint64_t i = 0; i < n; ++i) {
-            if (p.op == roce::kRoceOpSumF32) {
+            if (p.op == roce::kRoceOpHcWriteBF16) {
+                uint16_t a, b;
+                std::memcpy(&a, local + i * 2, 2);
+                std::memcpy(&b, srecv + i * 2, 2);
+                const float    v0  = host_bf16_to_f32((p.rank == 0) ? a : b);
+                const float    v1  = host_bf16_to_f32((p.rank == 0) ? b : a);
+                const uint16_t ys  = host_f32_to_bf16_rn(v0 + v1);
+                const uint64_t idx = e0 + i;
+                if (p.hc.y_discard == 0) std::memcpy(out + i * 2, &ys, 2);
+                const uint64_t  dm      = p.hc.d_model;
+                const uint64_t  r       = idx / dm;
+                const uint64_t  d       = idx - r * dm;
+                const float     yv      = host_bf16_to_f32(ys);
+                const uint16_t* inj_row = p.hc.inj + r * p.hc.inj_stride;
+                uint16_t*       x_row   = p.hc.x + r * p.hc.x_row_stride + d;
+                for (uint32_t s = 0; s < p.hc.hc_count; ++s) {
+                    uint16_t* xp = x_row + static_cast<uint64_t>(s) * dm;
+                    *xp          = host_hc_elem(*xp, yv, host_bf16_to_f32(inj_row[s]));
+                }
+            } else if (p.op == roce::kRoceOpSumF32) {
                 float a, b;
                 std::memcpy(&a, local + i * 4, 4);
                 std::memcpy(&b, srecv + i * 4, 4);
@@ -1130,6 +1200,9 @@ struct RoceCollective::Impl {
     roce::DoorbellCtrl* ctrl_dev    = nullptr;
     uint8_t*            send_dev    = nullptr;
     uint8_t*            recv_dev    = nullptr;
+    // Device-memory word for the multi-CTA stage ticket (GPU-only atomics stay in device memory; never on mapped host
+    // memory). nullptr -> the v24 pipeline is unavailable and every payload takes the single-CTA kernel.
+    uint32_t*           ticket_dev  = nullptr;
 
     roce::TcpControl                 tcp;      // control plane (IB path)
     std::shared_ptr<LoopbackSession> session;  // control + data plane (loopback)
@@ -1160,6 +1233,7 @@ struct RoceCollective::Impl {
     void     fail(const std::string& msg);
 #if defined(STATOR_HAS_IBVERBS)
     Status ib_connect();
+    Status ib_poll(uint32_t i, uint64_t seq, uint32_t* got, uint32_t* sends);
     Status ib_exchange(uint64_t seq, uint64_t offset, uint64_t nbytes);
 #endif
 };
@@ -1178,6 +1252,12 @@ RoceCollective::Impl::~Impl() {
     ib.hcas.clear();
 #endif
     tcp.close();
+#if STATOR_HAS_CUDA
+    if (ticket_dev != nullptr) {
+        (void)cudaFree(ticket_dev);
+        ticket_dev = nullptr;
+    }
+#endif
     if (block != nullptr) {
 #if STATOR_HAS_CUDA
         if (block_cuda) {
@@ -1234,6 +1314,25 @@ Status RoceCollective::Impl::alloc_staging() {
     ctrl_dev   = ctrl;
     send_dev   = send_host;
     recv_dev   = recv_host;
+#else
+    if (gpu_mapped) {
+        // Multi-CTA stage ticket: one zeroed device word (128 B line). Zeroed by a synchronous copy from the zero tail
+        // of the (pinned, memset) ctrl page, so no kernel can ever observe a stale ticket. Failure only disables the
+        // v24 pipeline (single-CTA path for every size), never the communicator.
+        static_assert(roce::kRoceCtrlBytes >= sizeof(roce::DoorbellCtrl) + 128, "zero tail in the ctrl page");
+        void*       t = nullptr;
+        cudaError_t e = cudaMalloc(&t, 128);
+        if (e == cudaSuccess && t != nullptr) {
+            e = cudaMemcpy(t, static_cast<const uint8_t*>(block) + roce::kRoceCtrlBytes - 128, 128,
+                           cudaMemcpyHostToDevice);
+            if (e == cudaSuccess) {
+                ticket_dev = static_cast<uint32_t*>(t);
+            } else {
+                (void)cudaFree(t);
+            }
+        }
+        if (ticket_dev == nullptr) (void)cudaGetLastError();
+    }
 #endif
     return Status::Ok();
 }
@@ -1294,20 +1393,23 @@ Status RoceCollective::Impl::exchange(uint64_t seq, uint32_t slot, uint64_t nbyt
 #endif
 }
 
-// CPU proxy: req_seq (GPU) -> transport exchange -> ack_seq (GPU). One chunk in flight at a time per rank.
+// CPU proxy: req_seq (GPU) -> transport exchange -> ack_seq (GPU), strictly in seq order (R5). The GPU pipeline may
+// ring up to kRoceMaxInFlight seqs past ack_seq (R1); each seq's descriptor lives in its own slot cmd[seq % 4] (R4),
+// so ringing seq + 1 while seq is still on the wire never clobbers seq's command.
 void RoceCollective::Impl::proxy_main() {
-    uint64_t   done       = load_acquire_u64(&ctrl->ack_seq);
-    uint32_t   spins      = 0;
-    auto       idle_start = Clock::now();
+    constexpr uint32_t kHotSpins  = 65536;  // back-to-back 80-layer decode stays on the hot path
+    uint64_t           done       = load_acquire_u64(&ctrl->ack_seq);
+    uint32_t           spins      = 0;
+    auto               idle_start = Clock::now();
     while (!stop.load(std::memory_order_acquire)) {
         const uint64_t req = load_acquire_u64(&ctrl->req_seq);
         if (req == done) {
-            if (spins < 4096) {
+            if (spins < kHotSpins) {
                 ++spins;
                 cpu_relax();
                 continue;
             }
-            if (spins == 4096) {
+            if (spins == kHotSpins) {
                 ++spins;
                 idle_start = Clock::now();
             }
@@ -1319,26 +1421,32 @@ void RoceCollective::Impl::proxy_main() {
             continue;
         }
         spins = 0;
-        if (req != done + 1) {
+        if (req < done || req - done > roce::kRoceMaxInFlight) {
             fail("doorbell protocol violation: req_seq " + std::to_string(req) + " after " + std::to_string(done));
             return;
         }
+        const uint64_t seq = done + 1;
         std::atomic_thread_fence(std::memory_order_acq_rel);  // doorbell -> cmd fields / staging payload
-        const uint64_t nbytes = load_relaxed_u64(&ctrl->cmd_nbytes);
-        const uint32_t slot   = load_relaxed_u32(&ctrl->cmd_slot);
-        if (nbytes == 0 || nbytes > slot_bytes || slot != static_cast<uint32_t>(req % roce::kRoceSlots)) {
-            fail("invalid doorbell command at seq " + std::to_string(req) + " (nbytes " + std::to_string(nbytes) +
-                 ", slot " + std::to_string(slot) + ")");
+        const roce::RoceCmd& cmd    = ctrl->cmd[seq % roce::kRoceSlots];
+        const uint64_t       cseq   = load_relaxed_u64(&cmd.seq);
+        const uint64_t       nbytes = load_relaxed_u64(&cmd.nbytes);
+        const uint32_t       slot   = load_relaxed_u32(&cmd.slot);
+        const uint32_t       op     = load_relaxed_u32(&cmd.op);
+        if (cseq != seq || nbytes == 0 || nbytes > slot_bytes || slot != static_cast<uint32_t>(seq % roce::kRoceSlots) ||
+            op < roce::kRoceOpSumBF16 || op > roce::kRoceOpHcWriteBF16) {
+            fail("invalid doorbell command at seq " + std::to_string(seq) + " (cmd seq " + std::to_string(cseq) +
+                 ", nbytes " + std::to_string(nbytes) + ", slot " + std::to_string(slot) + ", op " +
+                 std::to_string(op) + ")");
             return;
         }
-        const Status st = exchange(req, slot, nbytes);
+        const Status st = exchange(seq, slot, nbytes);
         if (!st.ok()) {
-            if (!stop.load(std::memory_order_acquire)) fail("seq " + std::to_string(req) + ": " + st.message);
+            if (!stop.load(std::memory_order_acquire)) fail("seq " + std::to_string(seq) + ": " + st.message);
             return;
         }
         std::atomic_thread_fence(std::memory_order_acq_rel);  // peer payload visible before the ack
-        store_release_u64(&ctrl->ack_seq, req);
-        done = req;
+        store_release_u64(&ctrl->ack_seq, seq);
+        done = seq;
     }
 }
 
@@ -1427,18 +1535,82 @@ Status RoceCollective::Impl::ib_connect() {
     return tcp.barrier(tmo);  // both sides at RTS (recv rings posted) before the first RDMA write
 }
 
+// Polls HCA i once and accounts its completions against `seq` (got[i]: peer recv CQEs of seq; *sends: completed
+// non-inline send WRs of seq). Recv CQEs of seq + 1 are banked in early_recv (R5); a signaled inline WR of an older
+// seq only retires SQ entries (no ack bit); any other seq / opcode is a protocol error.
+Status RoceCollective::Impl::ib_poll(uint32_t i, uint64_t seq, uint32_t* got, uint32_t* sends) {
+    IbHca&    h = ib.hcas[i];
+    ibv_wc    wc[kIbPollBatch];
+    const int k = ibv_poll_cq(h.cq, kIbPollBatch, wc);
+    if (k < 0) return Status::Err(ErrorCode::IoError, h.name + ": ibv_poll_cq failed");
+    for (int j = 0; j < k; ++j) {
+        const ibv_wc& w = wc[j];
+        if (w.status != IBV_WC_SUCCESS) {
+            return Status::Err(ErrorCode::IoError, h.name + ": completion error " + ibv_wc_status_str(w.status) +
+                                                       " (vendor_err " + std::to_string(w.vendor_err) + ")");
+        }
+        if (w.opcode == IBV_WC_RDMA_WRITE) {
+            h.sq_done = static_cast<uint32_t>(w.wr_id) & kIbWrIdxMask;  // retires this WR and every earlier one
+            if ((w.wr_id & kIbWrAckBit) != 0) {
+                const uint32_t wseq = static_cast<uint32_t>(w.wr_id >> 32);
+                if (wseq != static_cast<uint32_t>(seq)) {
+                    return Status::Err(ErrorCode::IoError, h.name + ": stale non-inline send completion (seq " +
+                                                               std::to_string(wseq) + " at seq " +
+                                                               std::to_string(seq) + ")");
+                }
+                ++*sends;
+            }
+        } else if (w.opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
+            const uint32_t imm = ntohl(w.imm_data);
+            if (imm == static_cast<uint32_t>(seq)) {
+                ++got[i];
+            } else if (imm == static_cast<uint32_t>(seq + 1)) {
+                ++h.early_recv;
+            } else {
+                return Status::Err(ErrorCode::IoError, h.name + ": out-of-order imm " + std::to_string(imm) +
+                                                           " at seq " + std::to_string(seq));
+            }
+            Status r = ib_post_recv(h, w.wr_id);  // replenish the recv ring immediately
+            if (!r.ok()) return r;
+        } else {
+            return Status::Err(ErrorCode::IoError, h.name + ": unexpected completion opcode");
+        }
+    }
+    return Status::Ok();
+}
+
+// One seq, strictly sequential (R5): post this rank's parts, then wait until the peer's parts of the same seq arrived
+// on every planned HCA and (R3) every NON-inline send WR of this seq completed. Inline WRs never delay the ack: their
+// payload was copied into the WQE by ibv_post_send. Only the plan's HCAs (i < plan.parts) are polled.
 Status RoceCollective::Impl::ib_exchange(uint64_t seq, uint64_t offset, uint64_t nbytes) {
     const uint32_t         n    = static_cast<uint32_t>(ib.hcas.size());
     const roce::StripePlan plan = roce::plan_stripes(nbytes, n, opt.stripe);
-    uint32_t need[roce::kRoceMaxHcas] = {0, 0};
-    uint32_t got[roce::kRoceMaxHcas]  = {0, 0};
+    uint32_t need[roce::kRoceMaxHcas] = {};
+    uint32_t got[roce::kRoceMaxHcas]  = {};
     for (uint32_t i = 0; i < n; ++i) {
         got[i]                = ib.hcas[i].early_recv;
         ib.hcas[i].early_recv = 0;
     }
-    uint64_t part_off = offset;
+    const auto deadline   = Clock::now() + std::chrono::milliseconds(opt.op_timeout_ms);
+    uint32_t   sends      = 0;
+    uint32_t   sends_need = 0;
+    uint64_t   part_off   = offset;
     for (uint32_t p = 0; p < plan.parts; ++p) {
         IbHca& h = ib.hcas[p];
+        // SQ never wraps: retire WRs through polled signaled completions before getting close to kIbSendDepth.
+        uint32_t drain_polls = 0;
+        while (ib_sq_outstanding(h) >= kIbSqDrainMark) {
+            Status r = ib_poll(p, seq, got, &sends);
+            if (!r.ok()) return r;
+            if ((++drain_polls & 1023u) == 0 && Clock::now() >= deadline) {
+                return Status::Err(ErrorCode::IoError, h.name + ": send queue drain timed out at seq " +
+                                                           std::to_string(seq));
+            }
+        }
+        const bool     inl      = roce::use_inline(plan.len[p], h.max_inline);
+        const bool     signaled = !inl || h.unsignaled + 1u >= kIbSignalEvery ||
+                              ib_sq_outstanding(h) + 1u >= kIbSqSignalMark;
+        const uint32_t idx      = (h.sq_posted + 1u) & kIbWrIdxMask;
         ibv_sge sge;
         std::memset(&sge, 0, sizeof(sge));
         sge.addr   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(send_host + part_off));
@@ -1446,27 +1618,30 @@ Status RoceCollective::Impl::ib_exchange(uint64_t seq, uint64_t offset, uint64_t
         sge.lkey   = h.send_mr->lkey;
         ibv_send_wr wr;
         std::memset(&wr, 0, sizeof(wr));
-        wr.wr_id      = seq;
-        wr.sg_list    = &sge;
-        wr.num_sge    = 1;
-        wr.opcode     = IBV_WR_RDMA_WRITE_WITH_IMM;
-        wr.send_flags = IBV_SEND_SIGNALED;
-        if (roce::use_inline(plan.len[p], h.max_inline)) wr.send_flags |= IBV_SEND_INLINE;
+        wr.wr_id   = (static_cast<uint64_t>(static_cast<uint32_t>(seq)) << 32) | (inl ? 0ULL : kIbWrAckBit) |
+                   static_cast<uint64_t>(idx);
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        wr.opcode  = IBV_WR_RDMA_WRITE_WITH_IMM;
+        unsigned int flags = 0u;
+        if (signaled) flags |= IBV_SEND_SIGNALED;
+        if (inl) flags |= IBV_SEND_INLINE;
+        wr.send_flags          = flags;
         wr.imm_data            = htonl(static_cast<uint32_t>(seq));
         wr.wr.rdma.remote_addr = ib.remote[p].recv_addr + part_off;
         wr.wr.rdma.rkey        = ib.remote[p].rkey;
         ibv_send_wr* bad = nullptr;
         const int    rc  = ibv_post_send(h.qp, &wr, &bad);
         if (rc != 0) return ib_err(h, "ibv_post_send", rc);
-        need[p] = 1;  // the peer's plan for this seq is identical (same nbytes)
+        h.sq_posted  = idx;
+        h.unsignaled = signaled ? 0u : h.unsignaled + 1u;
+        if (!inl) ++sends_need;
+        need[p] = 1;  // the peer's plan for this seq is identical (same nbytes, same HCA count)
         part_off += plan.len[p];
     }
-    uint32_t   sends    = 0;
-    uint32_t   polls    = 0;
-    const auto deadline = Clock::now() + std::chrono::milliseconds(opt.op_timeout_ms);
-    ibv_wc     wc[kIbPollBatch];
+    uint32_t polls = 0;
     for (;;) {
-        bool complete = sends == plan.parts;
+        bool complete = sends == sends_need;
         for (uint32_t i = 0; i < n; ++i) {
             if (got[i] > need[i]) {
                 return Status::Err(ErrorCode::IoError, ib.hcas[i].name + ": unexpected extra write for seq " +
@@ -1475,35 +1650,9 @@ Status RoceCollective::Impl::ib_exchange(uint64_t seq, uint64_t offset, uint64_t
             complete = complete && got[i] == need[i];
         }
         if (complete) return Status::Ok();
-        for (uint32_t i = 0; i < n; ++i) {
-            IbHca&    h = ib.hcas[i];
-            const int k = ibv_poll_cq(h.cq, kIbPollBatch, wc);
-            if (k < 0) return Status::Err(ErrorCode::IoError, h.name + ": ibv_poll_cq failed");
-            for (int j = 0; j < k; ++j) {
-                const ibv_wc& w = wc[j];
-                if (w.status != IBV_WC_SUCCESS) {
-                    return Status::Err(ErrorCode::IoError, h.name + ": completion error " +
-                                                               ibv_wc_status_str(w.status) + " (vendor_err " +
-                                                               std::to_string(w.vendor_err) + ")");
-                }
-                if (w.opcode == IBV_WC_RDMA_WRITE) {
-                    ++sends;
-                } else if (w.opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
-                    const uint32_t imm = ntohl(w.imm_data);
-                    if (imm == static_cast<uint32_t>(seq)) {
-                        ++got[i];
-                    } else if (imm == static_cast<uint32_t>(seq + 1)) {
-                        ++h.early_recv;
-                    } else {
-                        return Status::Err(ErrorCode::IoError, h.name + ": out-of-order imm " + std::to_string(imm) +
-                                                                   " at seq " + std::to_string(seq));
-                    }
-                    Status r = ib_post_recv(h, w.wr_id);  // replenish the recv ring immediately
-                    if (!r.ok()) return r;
-                } else {
-                    return Status::Err(ErrorCode::IoError, h.name + ": unexpected completion opcode");
-                }
-            }
+        for (uint32_t i = 0; i < plan.parts; ++i) {
+            Status r = ib_poll(i, seq, got, &sends);
+            if (!r.ok()) return r;
         }
         if ((++polls & 1023u) == 0) {
             if (stop.load(std::memory_order_acquire)) return Status::Err(ErrorCode::Cancelled, "proxy stopping");
@@ -1575,11 +1724,15 @@ std::string RoceCollective::last_error() const {
 }
 
 Status RoceCollective::submit(uint32_t op, const BufferView& src, const BufferView& dst, size_t count,
-                              CudaStream& stream) {
-    const char* what = (op == roce::kRoceOpSumF32)    ? "all_reduce_f32"
-                       : (op == roce::kRoceOpSumBF16) ? "all_reduce_bf16"
-                                                      : "all_gather_bf16";
-    const uint64_t elem     = (op == roce::kRoceOpSumF32) ? 4 : 2;
+                              CudaStream& stream, const roce::RoceHcParams* hc) {
+    const char* what = (op == roce::kRoceOpSumF32)       ? "all_reduce_f32"
+                       : (op == roce::kRoceOpSumBF16)    ? "all_reduce_bf16"
+                       : (op == roce::kRoceOpHcWriteBF16) ? "all_reduce_bf16_hc_write"
+                                                          : "all_gather_bf16";
+    if ((op == roce::kRoceOpHcWriteBF16) != (hc != nullptr)) {
+        return Status::Err(ErrorCode::InvalidArgument, std::string(what) + ": hc_write parameters mismatch");
+    }
+    const uint64_t elem     = roce::op_elem_bytes(op);
     const uint64_t out_mult = (op == roce::kRoceOpGatherBF16) ? 2 : 1;
     if (count == 0) return Status::Ok();
     if (!src.valid() || !dst.valid()) return Status::Err(ErrorCode::InvalidArgument, std::string(what) + ": invalid buffer");
@@ -1618,6 +1771,11 @@ Status RoceCollective::submit(uint32_t op, const BufferView& src, const BufferVi
     p.timeout_ns = static_cast<uint64_t>(impl_->opt.op_timeout_ms) * 1000000ULL;
     p.op         = op;
     p.rank       = impl_->rank;
+    p.ticket     = impl_->ticket_dev;
+    // Live rollback, re-read on every call (a getenv per collective is noise next to the doorbell round trip; under
+    // CUDA-graph capture it is read once at capture time). Both paths obey R1, so ranks may even disagree.
+    p.fast = (impl_->ticket_dev != nullptr && roce::roce_v24_fast_enabled()) ? 1u : 0u;
+    if (hc != nullptr) p.hc = *hc;
 #if STATOR_HAS_CUDA
     return roce::launch_roce_collective(p, stream.raw_stream());
 #else
@@ -1628,6 +1786,84 @@ Status RoceCollective::submit(uint32_t op, const BufferView& src, const BufferVi
 
 Status RoceCollective::all_reduce_bf16(const BufferView& buf, size_t count, CudaStream& stream) {
     return submit(roce::kRoceOpSumBF16, buf, buf, count, stream);
+}
+
+namespace {
+
+// a + b with overflow detection (extents of user-provided shapes).
+bool add_u64(uint64_t a, uint64_t b, uint64_t* out) noexcept {
+    if (a > UINT64_MAX - b) return false;
+    *out = a + b;
+    return true;
+}
+
+bool ranges_overlap(uint64_t a, uint64_t an, uint64_t b, uint64_t bn) noexcept { return a < b + bn && b < a + an; }
+
+} // namespace
+
+// Fused in-place BF16 all-reduce of y + qw4_hc_write. Order of checks: rollback (Unsupported, so callers fall back to
+// the unfused pair even for empty shapes) -> structural shape checks -> empty no-op (rows == 0 / d_model == 0, like
+// count == 0 in all_reduce_bf16: no doorbell on either rank) -> buffers. Every failure is one-sided-safe (returned
+// before anything is rung).
+Status RoceCollective::all_reduce_bf16_hc_write(const BufferView& y, const CollectiveHcWrite& hc, CudaStream& stream) {
+    if (!roce::roce_v24_fast_enabled()) {
+        return Status::Err(ErrorCode::Unsupported,
+                           "all_reduce_bf16_hc_write: disabled by STATOR_NO_V24_ROCE_FAST=1 (use all_reduce_bf16 + "
+                           "hc_write)");
+    }
+    const std::string what = "all_reduce_bf16_hc_write";
+    if (hc.hc_count == 0) return Status::Err(ErrorCode::InvalidArgument, what + ": hc_count must be > 0");
+    if (hc.y_stride != 0 && hc.y_stride != hc.d_model) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           what + ": y_stride must be 0 or d_model (the reduced y is contiguous [rows, d_model])");
+    }
+    const uint64_t dm    = hc.d_model;
+    const uint64_t hcn   = hc.hc_count;
+    const uint64_t x_rs  = (hc.x_row_stride != 0) ? hc.x_row_stride : hcn * dm;
+    const uint64_t inj_s = (hc.inj_stride != 0) ? hc.inj_stride : hcn;
+    if (x_rs < hcn * dm || x_rs > UINT32_MAX) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           what + ": x_row_stride must be >= hc_count * d_model (rows may not overlap) and < 2^32");
+    }
+    if (inj_s < hcn) return Status::Err(ErrorCode::InvalidArgument, what + ": inj_stride must be >= hc_count");
+    const uint64_t n = static_cast<uint64_t>(hc.rows) * dm;
+    if (n == 0) return Status::Ok();
+    if (!y.valid() || !hc.x.valid() || !hc.inj.valid()) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": invalid buffer");
+    }
+    if (y.dev_addr % 2 != 0 || hc.x.dev_addr % 2 != 0 || hc.inj.dev_addr % 2 != 0) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": buffer not BF16-aligned");
+    }
+    // Element extents: y = rows * d_model, X = (rows - 1) * x_row_stride + hc_count * d_model,
+    // inj = (rows - 1) * inj_stride + hc_count. (rows - 1) * stride < 2^64 since both factors are < 2^32.
+    const uint64_t rows_m1 = static_cast<uint64_t>(hc.rows) - 1u;
+    uint64_t       x_elems = 0, inj_elems = 0;
+    if (!add_u64(rows_m1 * x_rs, hcn * dm, &x_elems) || !add_u64(rows_m1 * inj_s, hcn, &inj_elems) ||
+        n > UINT64_MAX / 2 || x_elems > UINT64_MAX / 2 || inj_elems > UINT64_MAX / 2) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": shape overflows the address space");
+    }
+    const uint64_t y_bytes = n * 2, x_bytes = x_elems * 2, inj_bytes = inj_elems * 2;
+    if (y.size < y_bytes) return Status::Err(ErrorCode::InvalidArgument, what + ": y smaller than rows * d_model");
+    if (hc.x.size < x_bytes) return Status::Err(ErrorCode::InvalidArgument, what + ": x smaller than its HC extent");
+    if (hc.inj.size < inj_bytes) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": inj smaller than rows x inj_stride");
+    }
+    // X is read-modify-written by element-owner threads while y / inj are read by all threads (and y is written unless
+    // y_discard): any aliasing would race (and the unfused reference would see different inputs).
+    if (ranges_overlap(hc.x.dev_addr, x_bytes, y.dev_addr, y_bytes) ||
+        ranges_overlap(hc.x.dev_addr, x_bytes, hc.inj.dev_addr, inj_bytes) ||
+        (!hc.y_discard && ranges_overlap(y.dev_addr, y_bytes, hc.inj.dev_addr, inj_bytes))) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": x / y / inj buffers overlap");
+    }
+    roce::RoceHcParams hp;
+    hp.x            = hc.x.dev_ptr<uint16_t>();
+    hp.inj          = hc.inj.dev_ptr<const uint16_t>();
+    hp.d_model      = hc.d_model;
+    hp.hc_count     = hc.hc_count;
+    hp.x_row_stride = static_cast<uint32_t>(x_rs);
+    hp.inj_stride   = static_cast<uint32_t>(inj_s);
+    hp.y_discard    = hc.y_discard ? 1u : 0u;
+    return submit(roce::kRoceOpHcWriteBF16, y, y, static_cast<size_t>(n), stream, &hp);
 }
 
 Status RoceCollective::all_reduce_f32(const BufferView& buf, size_t count, CudaStream& stream) {

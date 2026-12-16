@@ -1,26 +1,46 @@
 // src/cuda/collective_roce_exact.cu — IEEE-strict `st_roce_*` GPU-doorbell collective kernels for RoceCollective
-// (`--ftz=false --prec-div=true --prec-sqrt=true`; the only arithmetic is `__fadd_rn` + `__float2bfloat16_rn`).
+// (`--ftz=false --prec-div=true --prec-sqrt=true`; the only arithmetic is `__fadd_rn` / `__fmul_rn` + BF16 RNE
+// rounding — never fast math, no tcgen05 / TMEM, no local arrays).
 //
+// ---- v23 single-CTA path (payload <= 64 KiB, and every size under STATOR_NO_V24_ROCE_FAST=1) ----------------------
 // One launch = one collective of arbitrary `count` (0 is never launched; counts above the slot capacity are chunked
-// INSIDE the kernel), single CTA of kRoceThreads threads. Per chunk c (seq = dev_seq_at_entry + c + 1, slot = seq & 1):
-//   1. stage   : all threads copy the local slice into stage_send[slot] (st.relaxed.sys: v4.u32 when 16 B aligned,
-//                element tail / fallback otherwise), every thread fence.acq_rel.sys, __syncthreads().
-//   2. ring    : thread 0 writes cmd_* (relaxed.sys), __threadfence_system(), st.release.sys req_seq = seq.
+// INSIDE the kernel), single CTA of kRoceThreads threads. Per chunk c (seq = dev_seq_at_entry + c + 1, slot = seq % 4):
+//   1. stage   : all threads copy the local slice into stage_send[slot] (st.global.cg: v4.u32 when 16 B aligned,
+//                element tail / fallback otherwise), every thread __threadfence_system(), __syncthreads().
+//   2. ring    : thread 0 writes cmd[slot] (relaxed.sys), __threadfence_system(), st.release.sys req_seq = seq.
 //   3. wait    : thread 0 spins ld.acquire.sys ack_seq >= seq; every 256 polls it checks abort_flag / shutdown and the
 //                timeout (elapsed accumulated from forward %globaltimer steps only -> a non-monotonic timer re-sync
 //                can never fake a timeout; timeout -> sticky fault_flag + fault_code + fault_seq, kernel exits without
-//                touching dst). Success: dev_seq = seq, fence.sys, __syncthreads() publishes the verdict, then EVERY
-//                thread executes fence.acq_rel.sys before reading stage_recv.
-//   4. combine : all threads read the peer slice from stage_recv[slot] with ld.relaxed.sys (system-coherent; the slot
-//                address repeats every 2 seqs) and the local slice from src, then
-//                  sum   : acc = __fadd_rn(v0, v1) with v0 = rank 0's element, v1 = rank 1's element on BOTH ranks
-//                          (identical operands in identical order -> bit-identical results, NaN payloads included);
-//                          BF16 widens exactly (bits << 16) and rounds back with __float2bfloat16_rn.
-//                  gather: dst[rank * count + i] = local[i], dst[peer * count + i] = peer[i].
+//                touching dst). Success: dev_seq = seq, fence.sys, __syncthreads() publishes the verdict (thread 0's
+//                acquire + bar.sync orders every thread's later stage_recv loads).
+//   4. combine : all threads read the peer slice from stage_recv[slot] with __ldcv (system-coherent, never cached:
+//                the slot address repeats every 4 seqs) and the local slice from src, then
+//                  sum     : acc = __fadd_rn(v0, v1) with v0 = rank 0's element, v1 = rank 1's element on BOTH ranks
+//                            (identical operands in identical order -> bit-identical results, NaN payloads included);
+//                            BF16 widens exactly (bits << 16) and rounds back with __float2bfloat16_rn.
+//                  gather  : dst[rank * count + i] = local[i], dst[peer * count + i] = peer[i].
+//                  hc_write: the BF16 sum above (written to y unless y_discard), then for s < hc_count
+//                            X[r, s, d] = rA(X[r, s, d] + rA(y_red * inj[r, s])) with (r, d) = divmod(i, d_model) —
+//                            qw4_hc_write's exact arithmetic (rA = RNE with NaN quieting, NOT __float2bfloat16_rn).
 //                Each element is read and written by the same thread, so dst == src (in place) is safe. The chunk
-//                ends with fence.acq_rel.sys + __syncthreads() before chunk c + 1 is staged.
-// No grid barrier, no device allocation, no host sync: the kernel is CUDA-graph capturable and every replay advances
-// dev_seq (a captured exec replays 1000s of times without re-capture). No tcgen05 / TMEM, no local arrays.
+//                ends with __syncthreads() before chunk c + 1 is staged.
+//
+// ---- v24 multi-CTA pipeline (payload > 64 KiB) ---------------------------------------------------------------------
+// Host launch order per call (lookahead 1): stage(0); for c: { stage(c+1) if any; wait_ack(c); combine(c) }.
+//   st_roce_stage_multi_exact   : <= 48 CTAs. seq = dev_seq + seq_ahead (1 for c == 0, else 2 — stream order puts
+//                                 stage(c >= 1) after wait_ack(c-2) and before wait_ack(c-1)). Grid-stride __stcg
+//                                 copy, per-thread __threadfence_system(), __syncthreads(), thread 0 takes a
+//                                 device-memory atomic ticket; the LAST CTA fences, resets the ticket to 0 (the next
+//                                 stream-ordered launch sees 0), re-checks the sticky flags and rings cmd[slot] +
+//                                 req_seq. Every CTA always takes its ticket (even when skipping work after a fault),
+//                                 so the ticket can never wedge. No CTA ever waits for another (no co-residency need).
+//   st_roce_wait_ack_exact      : 1 CTA / 1 warp, thread 0 spins (the only spinning kernel of the pipeline):
+//                                 seq = dev_seq + 1; success -> dev_seq = seq; failure -> sticky fault.
+//   st_roce_combine_*_multi_exact: <= 48 CTAs. seq = dev_seq (the chunk just acknowledged); thread 0 of every CTA
+//                                 re-acquires ack_seq >= seq and checks fault_flag (skip after a failed wait), then the
+//                                 same element math as the single-CTA path over a grid-stride index space.
+// Every sequence number is derived on device from DoorbellCtrl::dev_seq; kernel arguments only carry chunk-relative
+// offsets / lengths, so a captured graph replays any number of times (mixed with eager calls) without re-capture.
 
 #include "cuda/collective_roce.hpp"
 
@@ -35,10 +55,12 @@ namespace stator::roce {
 
 namespace {
 
-constexpr uint32_t kRoceThreads   = 512;
-constexpr uint32_t kRoceSpinCheck = 255;    // check flags / timer every 256 polls
-constexpr uint32_t kRoceSpinHot   = 4096;   // polls before backing off with __nanosleep
+constexpr uint32_t kRoceThreads        = 512;
+constexpr uint32_t kRoceWaitThreads    = 32;
+constexpr uint32_t kRoceSpinCheck      = 255;    // check flags / timer every 256 polls
+constexpr uint32_t kRoceSpinHot        = 4096;   // polls before backing off with __nanosleep
 constexpr uint64_t kRoceTimerStepCapNs = 10ULL * 1000ULL * 1000ULL;  // max credited %globaltimer step per check
+constexpr uint64_t kRoceSlotMask       = static_cast<uint64_t>(kRoceSlots - 1u);
 
 // ---- System-scope memory operations on mapped host memory (sm_70+) ------------------------------------------------
 __device__ __forceinline__ uint64_t st_roce_ld_acquire_sys_u64(const uint64_t* p) {
@@ -79,6 +101,12 @@ __device__ __forceinline__ uint64_t st_roce_globaltimer_ns() {
     uint64_t t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+}
+
+// Sticky-fault / abort / shutdown probe (relaxed.sys; the flags only ever go 0 -> 1).
+__device__ __forceinline__ uint32_t st_roce_flags_bad(const DoorbellCtrl* ctrl) {
+    return st_roce_ld_relaxed_sys_u32(&ctrl->fault_flag) | st_roce_ld_relaxed_sys_u32(&ctrl->abort_flag) |
+           st_roce_ld_relaxed_sys_u32(&ctrl->shutdown);
 }
 
 // ---- Element helpers --------------------------------------------------------------------------------------------
@@ -132,6 +160,23 @@ __device__ __forceinline__ T st_roce_sum_elem(T local, T peer, bool rank0) {
     }
 }
 
+// ---- Hyper-Connection write (bitwise replica of qw4_hc_write / qw4_hc_write_elem; family headers are off limits) ----
+__device__ __forceinline__ float st_roce_bf2f(uint16_t b) { return __uint_as_float(static_cast<uint32_t>(b) << 16); }
+
+// RNE FP32 -> BF16 with NaN quieting (payload kept) == qw4_f2bf. Deliberately NOT __float2bfloat16_rn (canonical NaN).
+__device__ __forceinline__ uint16_t st_roce_f2bf_q(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+// X_s <- rA(X_s + rA(y * inj_s)) (contract §3.2), IEEE RN products / sums that nvcc can never contract into an FMA.
+__device__ __forceinline__ uint16_t st_roce_hc_elem(uint16_t x_bits, float y, float inj) {
+    const float t = st_roce_bf2f(st_roce_f2bf_q(__fmul_rn(y, inj)));
+    return st_roce_f2bf_q(__fadd_rn(st_roce_bf2f(x_bits), t));
+}
+
 __device__ __forceinline__ bool st_roce_aligned16(const void* a, const void* b) {
     return ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b)) & 15u) == 0u;
 }
@@ -141,37 +186,41 @@ __device__ __forceinline__ bool st_roce_aligned16(const void* a, const void* b, 
             15u) == 0u;
 }
 
-// Stage: src (device / any global memory) -> stage_send slot (mapped host memory, streaming st.global.cg +
-// per-thread __threadfence_system() before req_seq doorbell release). Bulk accesses avoid .STRONG.SYS per 16 B,
-// preserving full 9.8 GB/s / 12.8 us ConnectX-7 throughput while remaining system-coherent at doorbell handshakes.
+// ---- Bulk helpers. (tid, stride) = (threadIdx.x, kRoceThreads) for the single-CTA path or the global grid-stride
+// index space for the multi-CTA kernels; the vector / tail split depends only on the (common) addresses and nbytes, so
+// every element is owned by exactly one thread. ---------------------------------------------------------------------
+
+// Stage: src (device / any global memory) -> stage_send slot (mapped host memory, streaming st.global.cg + per-thread
+// __threadfence_system() by the caller before the req_seq release). Bulk accesses avoid .STRONG.SYS per 16 B.
 template <class T>
 __device__ __forceinline__ void st_roce_stage(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src,
-                                              uint64_t nbytes, uint32_t tid) {
+                                              uint64_t nbytes, uint64_t tid, uint64_t stride) {
     uint64_t done = 0;
     if (st_roce_aligned16(dst, src)) {
         const uint64_t nv = nbytes >> 4;
         const uint4*   s  = reinterpret_cast<const uint4*>(src);
         uint4*         d  = reinterpret_cast<uint4*>(dst);
 #pragma unroll 4
-        for (uint64_t i = tid; i < nv; i += kRoceThreads) __stcg(d + i, s[i]);
+        for (uint64_t i = tid; i < nv; i += stride) __stcg(d + i, s[i]);
         done = nv << 4;
     }
     const T*       s  = reinterpret_cast<const T*>(src + done);
     T*             d  = reinterpret_cast<T*>(dst + done);
     const uint64_t ne = (nbytes - done) / sizeof(T);
-    for (uint64_t i = tid; i < ne; i += kRoceThreads) __stcg(d + i, s[i]);
+    for (uint64_t i = tid; i < ne; i += stride) __stcg(d + i, s[i]);
 }
 
 // Copy with the source read through __ldcv (peer staging) or plain loads (local input). dst / src may be identical
 // (in-place gather): every element is read and written by the same thread.
 template <class T, bool kPeer>
-__device__ __forceinline__ void st_roce_copy_out(uint8_t* dst, const uint8_t* src, uint64_t nbytes, uint32_t tid) {
+__device__ __forceinline__ void st_roce_copy_out(uint8_t* dst, const uint8_t* src, uint64_t nbytes, uint64_t tid,
+                                                 uint64_t stride) {
     uint64_t done = 0;
     if (st_roce_aligned16(dst, src)) {
         const uint64_t nv = nbytes >> 4;
         const uint4*   s  = reinterpret_cast<const uint4*>(src);
         uint4*         d  = reinterpret_cast<uint4*>(dst);
-        for (uint64_t i = tid; i < nv; i += kRoceThreads) {
+        for (uint64_t i = tid; i < nv; i += stride) {
             if constexpr (kPeer) {
                 d[i] = __ldcv(s + i);
             } else {
@@ -183,7 +232,7 @@ __device__ __forceinline__ void st_roce_copy_out(uint8_t* dst, const uint8_t* sr
     const T*       s  = reinterpret_cast<const T*>(src + done);
     T*             d  = reinterpret_cast<T*>(dst + done);
     const uint64_t ne = (nbytes - done) / sizeof(T);
-    for (uint64_t i = tid; i < ne; i += kRoceThreads) {
+    for (uint64_t i = tid; i < ne; i += stride) {
         if constexpr (kPeer) {
             d[i] = __ldcv(s + i);
         } else {
@@ -195,7 +244,7 @@ __device__ __forceinline__ void st_roce_copy_out(uint8_t* dst, const uint8_t* sr
 // Combine: dst = sum(local, peer) in rank-0-first order. dst may equal local (in place).
 template <uint32_t kOp, class T>
 __device__ __forceinline__ void st_roce_combine(uint8_t* dst, const uint8_t* local, const uint8_t* peer,
-                                                uint64_t nbytes, uint32_t tid, bool rank0) {
+                                                uint64_t nbytes, uint64_t tid, uint64_t stride, bool rank0) {
     uint64_t done = 0;
     if (st_roce_aligned16(dst, local, peer)) {
         const uint64_t nv = nbytes >> 4;
@@ -204,31 +253,78 @@ __device__ __forceinline__ void st_roce_combine(uint8_t* dst, const uint8_t* loc
         uint4*         d  = reinterpret_cast<uint4*>(dst);
         uint64_t       i  = tid;
         // 2-way unrolled: both loads of an iteration are issued before either store (same-thread indices only).
-        for (; i + kRoceThreads < nv; i += 2u * kRoceThreads) {
+        for (; i + stride < nv; i += 2u * stride) {
             const uint4 l0 = l[i];
-            const uint4 l1 = l[i + kRoceThreads];
+            const uint4 l1 = l[i + stride];
             const uint4 p0 = __ldcv(p + i);
-            const uint4 p1 = __ldcv(p + i + kRoceThreads);
-            d[i]                = st_roce_sum_vec<kOp>(l0, p0, rank0);
-            d[i + kRoceThreads] = st_roce_sum_vec<kOp>(l1, p1, rank0);
+            const uint4 p1 = __ldcv(p + i + stride);
+            d[i]          = st_roce_sum_vec<kOp>(l0, p0, rank0);
+            d[i + stride] = st_roce_sum_vec<kOp>(l1, p1, rank0);
         }
-        for (; i < nv; i += kRoceThreads) d[i] = st_roce_sum_vec<kOp>(l[i], __ldcv(p + i), rank0);
+        for (; i < nv; i += stride) d[i] = st_roce_sum_vec<kOp>(l[i], __ldcv(p + i), rank0);
         done = nv << 4;
     }
     const T*       l  = reinterpret_cast<const T*>(local + done);
     const T*       p  = reinterpret_cast<const T*>(peer + done);
     T*             d  = reinterpret_cast<T*>(dst + done);
     const uint64_t ne = (nbytes - done) / sizeof(T);
-    for (uint64_t i = tid; i < ne; i += kRoceThreads) {
+    for (uint64_t i = tid; i < ne; i += stride) {
         d[i] = st_roce_sum_elem<kOp, T>(l[i], __ldcv(p + i), rank0);
     }
 }
 
+// Fused BF16 sum + HcWrite over chunk elements [e0, e0 + n) of y. Element-granular: (r, d) is derived per element from
+// the GLOBAL index e0 + i, so a chunk boundary (slot_bytes need not be a multiple of a row) may split a row anywhere.
+// y_out / local may alias (in place): element i is read and written by one thread. Distinct (r, s, d) never alias in X
+// (host validates x_row_stride >= hc_count * d_model), so every X element is updated by exactly one thread.
+__device__ __forceinline__ void st_roce_hc_combine(uint16_t* y_out, const uint16_t* local, const uint16_t* peer,
+                                                   uint64_t e0, uint64_t n, uint64_t tid, uint64_t stride,
+                                                   bool rank0, const RoceHcParams& h) {
+    const uint64_t dm      = h.d_model;
+    const bool     write_y = h.y_discard == 0u;
+    for (uint64_t i = tid; i < n; i += stride) {
+        const uint16_t ysum = st_roce_sum_elem<kRoceOpSumBF16, uint16_t>(local[i], __ldcv(peer + i), rank0);
+        const uint64_t idx  = e0 + i;
+        if (write_y) y_out[idx] = ysum;
+        uint64_t r;
+        uint64_t d;
+        if (idx <= 0xFFFFFFFFull) {  // 32-bit divmod fast path (every realistic shape)
+            const uint32_t i32 = static_cast<uint32_t>(idx);
+            const uint32_t r32 = i32 / h.d_model;
+            r = r32;
+            d = i32 - r32 * h.d_model;
+        } else {
+            r = idx / dm;
+            d = idx - r * dm;
+        }
+        const float     yv      = st_roce_bf2f(ysum);
+        const uint16_t* inj_row = h.inj + r * h.inj_stride;
+        uint16_t*       x_row   = h.x + r * h.x_row_stride + d;
+        for (uint32_t s = 0u; s < h.hc_count; ++s) {
+            uint16_t* xp = x_row + static_cast<uint64_t>(s) * dm;
+            *xp          = st_roce_hc_elem(*xp, yv, st_roce_bf2f(inj_row[s]));
+        }
+    }
+}
+
+// Writes the per-slot descriptor and rings req_seq (one thread).
+__device__ __forceinline__ void st_roce_ring(DoorbellCtrl* ctrl, uint64_t seq, uint64_t nbytes, uint32_t op,
+                                             uint32_t chunk_idx, uint32_t nchunks) {
+    const uint32_t slot = static_cast<uint32_t>(seq & kRoceSlotMask);
+    RoceCmd*       cmd  = &ctrl->cmd[slot];
+    st_roce_st_relaxed_sys_u64(&cmd->seq, seq);
+    st_roce_st_relaxed_sys_u64(&cmd->nbytes, nbytes);
+    st_roce_st_relaxed_sys_u32(&cmd->op, op);
+    st_roce_st_relaxed_sys_u32(&cmd->slot, slot);
+    st_roce_st_relaxed_sys_u32(&cmd->chunk_idx, chunk_idx);
+    st_roce_st_relaxed_sys_u32(&cmd->num_chunks, nchunks);
+    __threadfence_system();
+    st_roce_st_release_sys_u64(&ctrl->req_seq, seq);
+}
+
 // Thread 0 only. Returns 1 once ack_seq >= seq; 0 after recording a sticky fault (timeout / abort / shutdown).
-// %globaltimer is NOT guaranteed monotonic (the driver periodically re-synchronizes it to host time). The previous
-// `now - t0 > timeout_ns` wrapped to ~2^64 on any backward step and faulted instantly (kernel exits with dst untouched,
-// communicator dead). Elapsed time is now accumulated from forward steps only, each capped, so neither a backward
-// nor a forward re-sync can fake a timeout.
+// %globaltimer is NOT guaranteed monotonic (the driver periodically re-synchronizes it to host time). Elapsed time is
+// accumulated from forward steps only, each capped, so neither a backward nor a forward re-sync can fake a timeout.
 __device__ __forceinline__ uint32_t st_roce_wait_ack(DoorbellCtrl* ctrl, uint64_t seq, uint64_t timeout_ns) {
     uint64_t prev    = st_roce_globaltimer_ns();
     uint64_t elapsed = 0;
@@ -258,8 +354,9 @@ __device__ __forceinline__ uint32_t st_roce_wait_ack(DoorbellCtrl* ctrl, uint64_
     }
 }
 
+// ---- v23 single-CTA body (+ the fused small-payload hc_write) --------------------------------------------------------
 template <uint32_t kOp>
-__device__ __forceinline__ void st_roce_collective_body(RoceKernelParams p) {
+__device__ __forceinline__ void st_roce_collective_body(const RoceKernelParams& p) {
     using Elem = typename std::conditional<kOp == kRoceOpSumF32, uint32_t, uint16_t>::type;
     constexpr uint64_t kElem = sizeof(Elem);
 
@@ -268,10 +365,7 @@ __device__ __forceinline__ void st_roce_collective_body(RoceKernelParams p) {
     DoorbellCtrl*  ctrl = p.ctrl;
     const uint32_t tid  = threadIdx.x;
     if (tid == 0u) {
-        const uint32_t bad = st_roce_ld_relaxed_sys_u32(&ctrl->fault_flag) |
-                             st_roce_ld_relaxed_sys_u32(&ctrl->abort_flag) |
-                             st_roce_ld_relaxed_sys_u32(&ctrl->shutdown);
-        s_go   = (bad == 0u) ? 1u : 0u;
+        s_go   = (st_roce_flags_bad(ctrl) == 0u) ? 1u : 0u;
         s_base = static_cast<unsigned long long>(st_roce_ld_relaxed_sys_u64(&ctrl->dev_seq));
     }
     __syncthreads();
@@ -284,7 +378,7 @@ __device__ __forceinline__ void st_roce_collective_body(RoceKernelParams p) {
 
     for (uint64_t c = 0; c < nchunks; ++c) {
         const uint64_t seq    = base + c + 1u;
-        const uint64_t slot   = seq & static_cast<uint64_t>(kRoceSlots - 1u);
+        const uint64_t slot   = seq & kRoceSlotMask;
         const uint64_t e0     = c * chunk_elems;
         const uint64_t left   = p.count - e0;
         const uint64_t n      = left < chunk_elems ? left : chunk_elems;
@@ -294,19 +388,13 @@ __device__ __forceinline__ void st_roce_collective_body(RoceKernelParams p) {
         const uint8_t* srecv  = p.stage_recv + slot * p.slot_bytes;
 
         // 1. stage the local slice for the proxy
-        st_roce_stage<Elem>(ssend, local, nbytes, tid);
+        st_roce_stage<Elem>(ssend, local, nbytes, tid, kRoceThreads);
         __threadfence_system();
         __syncthreads();
 
         // 2 + 3. ring the doorbell and wait for the peer's slice of the same seq
         if (tid == 0u) {
-            st_roce_st_relaxed_sys_u64(&ctrl->cmd_nbytes, nbytes);
-            st_roce_st_relaxed_sys_u32(&ctrl->cmd_op, p.op);
-            st_roce_st_relaxed_sys_u32(&ctrl->cmd_slot, static_cast<uint32_t>(slot));
-            st_roce_st_relaxed_sys_u32(&ctrl->cmd_chunk_idx, static_cast<uint32_t>(c));
-            st_roce_st_relaxed_sys_u32(&ctrl->cmd_num_chunks, static_cast<uint32_t>(nchunks));
-            __threadfence_system();
-            st_roce_st_release_sys_u64(&ctrl->req_seq, seq);
+            st_roce_ring(ctrl, seq, nbytes, p.op, static_cast<uint32_t>(c), static_cast<uint32_t>(nchunks));
             const uint32_t ok = st_roce_wait_ack(ctrl, seq, p.timeout_ns);
             if (ok != 0u) st_roce_st_relaxed_sys_u64(&ctrl->dev_seq, seq);
             __threadfence_system();
@@ -315,23 +403,68 @@ __device__ __forceinline__ void st_roce_collective_body(RoceKernelParams p) {
         __syncthreads();
         if (s_go == 0u) return;
 
-        // 4. combine (stage_recv[slot] stays untouched by the peer until this CTA rings seq + 1)
+        // 4. combine (stage_recv[slot] stays untouched by the peer until this CTA rings seq + 2 — invariant R2)
         if constexpr (kOp == kRoceOpGatherBF16) {
             uint8_t* mine   = dst + (static_cast<uint64_t>(p.rank) * p.count + e0) * kElem;
             uint8_t* theirs = dst + (static_cast<uint64_t>(1 - p.rank) * p.count + e0) * kElem;
-            st_roce_copy_out<Elem, false>(mine, local, nbytes, tid);
-            st_roce_copy_out<Elem, true>(theirs, srecv, nbytes, tid);
+            st_roce_copy_out<Elem, false>(mine, local, nbytes, tid, kRoceThreads);
+            st_roce_copy_out<Elem, true>(theirs, srecv, nbytes, tid, kRoceThreads);
+        } else if constexpr (kOp == kRoceOpHcWriteBF16) {
+            st_roce_hc_combine(reinterpret_cast<uint16_t*>(dst), reinterpret_cast<const uint16_t*>(local),
+                               reinterpret_cast<const uint16_t*>(srecv), e0, n, tid, kRoceThreads, p.rank == 0,
+                               p.hc);
         } else {
-            st_roce_combine<kOp, Elem>(dst + e0 * kElem, local, srecv, nbytes, tid, p.rank == 0);
+            st_roce_combine<kOp, Elem>(dst + e0 * kElem, local, srecv, nbytes, tid, kRoceThreads, p.rank == 0);
         }
         // Wait for all threads to finish reading stage_recv[slot] before any thread starts staging chunk c + 1.
         __syncthreads();
     }
 }
 
+// ---- v24 multi-CTA combine body ----------------------------------------------------------------------------------
+template <uint32_t kOp>
+__device__ __forceinline__ void st_roce_combine_multi_body(const RoceKernelParams& p, uint64_t e0, uint64_t n) {
+    using Elem = typename std::conditional<kOp == kRoceOpSumF32, uint32_t, uint16_t>::type;
+    constexpr uint64_t kElem = sizeof(Elem);
+
+    __shared__ uint32_t           s_go;
+    __shared__ unsigned long long s_seq;
+    DoorbellCtrl*  ctrl = p.ctrl;
+    const uint32_t tid  = threadIdx.x;
+    if (tid == 0u) {
+        const uint64_t seq = st_roce_ld_relaxed_sys_u64(&ctrl->dev_seq);
+        // Acquire: the proxy's ack release orders the peer payload of `seq` before this CTA's stage_recv loads
+        // (thread 0's acquire + bar.sync covers every thread of the CTA).
+        const uint64_t ack = st_roce_ld_acquire_sys_u64(&ctrl->ack_seq);
+        const uint32_t ok  = (st_roce_ld_relaxed_sys_u32(&ctrl->fault_flag) == 0u && seq != 0u && ack >= seq) ? 1u : 0u;
+        s_go  = ok;
+        s_seq = static_cast<unsigned long long>(seq);
+    }
+    __syncthreads();
+    if (s_go == 0u) return;  // the wait for this chunk failed (sticky fault): output undefined, host reports
+    const uint64_t slot   = static_cast<uint64_t>(s_seq) & kRoceSlotMask;
+    const uint8_t* srecv  = p.stage_recv + slot * p.slot_bytes;
+    const uint8_t* local  = static_cast<const uint8_t*>(p.src) + e0 * kElem;
+    uint8_t*       dst    = static_cast<uint8_t*>(p.dst);
+    const uint64_t gtid   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    if constexpr (kOp == kRoceOpGatherBF16) {
+        const uint64_t nbytes = n * kElem;
+        uint8_t*       mine   = dst + (static_cast<uint64_t>(p.rank) * p.count + e0) * kElem;
+        uint8_t*       theirs = dst + (static_cast<uint64_t>(1 - p.rank) * p.count + e0) * kElem;
+        st_roce_copy_out<Elem, false>(mine, local, nbytes, gtid, stride);
+        st_roce_copy_out<Elem, true>(theirs, srecv, nbytes, gtid, stride);
+    } else if constexpr (kOp == kRoceOpHcWriteBF16) {
+        st_roce_hc_combine(reinterpret_cast<uint16_t*>(dst), reinterpret_cast<const uint16_t*>(local),
+                           reinterpret_cast<const uint16_t*>(srecv), e0, n, gtid, stride, p.rank == 0, p.hc);
+    } else {
+        st_roce_combine<kOp, Elem>(dst + e0 * kElem, local, srecv, n * kElem, gtid, stride, p.rank == 0);
+    }
+}
+
 } // namespace
 
-// ---- Kernels ------------------------------------------------------------------------------------------------------
+// ---- Kernels: v23 single-CTA ----------------------------------------------------------------------------------------
 __launch_bounds__(kRoceThreads)
 __global__ void st_roce_allreduce_bf16_exact(RoceKernelParams p) { st_roce_collective_body<kRoceOpSumBF16>(p); }
 
@@ -341,16 +474,102 @@ __global__ void st_roce_allreduce_f32_exact(RoceKernelParams p) { st_roce_collec
 __launch_bounds__(kRoceThreads)
 __global__ void st_roce_allgather_bf16_exact(RoceKernelParams p) { st_roce_collective_body<kRoceOpGatherBF16>(p); }
 
+// ---- Kernels: v24 single-CTA fused small payload (<= 64 KiB, c = 1..16 decode rows) -------------------------------
+__launch_bounds__(kRoceThreads)
+__global__ void st_roce_allreduce_bf16_hc_write_exact(RoceKernelParams p) {
+    st_roce_collective_body<kRoceOpHcWriteBF16>(p);
+}
+
+// ---- Kernels: v24 multi-CTA pipeline ---------------------------------------------------------------------------------
+// Stage chunk bytes [src_off, src_off + nbytes) of p.src into stage_send[slot(seq)], seq = dev_seq + seq_ahead; the
+// last CTA (device-memory atomic ticket) rings. p.ticket is 0 at entry and 0 again when the grid retires.
+__launch_bounds__(kRoceThreads)
+__global__ void st_roce_stage_multi_exact(RoceKernelParams p, uint64_t src_off, uint64_t nbytes, uint32_t chunk_idx,
+                                          uint32_t nchunks, uint32_t seq_ahead) {
+    __shared__ uint32_t           s_go;
+    __shared__ unsigned long long s_seq;
+    DoorbellCtrl*  ctrl = p.ctrl;
+    const uint32_t tid  = threadIdx.x;
+    if (tid == 0u) {
+        s_go  = (st_roce_flags_bad(ctrl) == 0u) ? 1u : 0u;
+        s_seq = static_cast<unsigned long long>(st_roce_ld_relaxed_sys_u64(&ctrl->dev_seq) + seq_ahead);
+    }
+    __syncthreads();
+    const uint64_t seq = static_cast<uint64_t>(s_seq);
+    if (s_go != 0u) {
+        const uint64_t gtid   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid;
+        const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+        st_roce_stage<uint16_t>(p.stage_send + (seq & kRoceSlotMask) * p.slot_bytes,
+                                static_cast<const uint8_t*>(p.src) + src_off, nbytes, gtid, stride);
+    }
+    __threadfence_system();  // this thread's staged bytes are system-visible before its CTA takes a ticket
+    __syncthreads();
+    if (tid == 0u) {
+        const uint32_t prev = atomicAdd(p.ticket, 1u);
+        if (prev == gridDim.x - 1u) {
+            // Last CTA: every other CTA fenced its stores before its ticket (threadfence-reduction pattern).
+            __threadfence_system();
+            (void)atomicExch(p.ticket, 0u);
+            if (s_go != 0u && st_roce_flags_bad(ctrl) == 0u) st_roce_ring(ctrl, seq, nbytes, p.op, chunk_idx, nchunks);
+        }
+    }
+}
+
+// Waits for ack_seq >= dev_seq + 1 and advances dev_seq (1 warp; only thread 0 spins).
+__launch_bounds__(kRoceWaitThreads)
+__global__ void st_roce_wait_ack_exact(RoceKernelParams p) {
+    if (threadIdx.x != 0u) return;
+    DoorbellCtrl* ctrl = p.ctrl;
+    if (st_roce_ld_relaxed_sys_u32(&ctrl->fault_flag) != 0u) return;  // sticky: later combines skip too
+    const uint64_t seq = st_roce_ld_relaxed_sys_u64(&ctrl->dev_seq) + 1u;
+    if (st_roce_wait_ack(ctrl, seq, p.timeout_ns) != 0u) {
+        st_roce_st_relaxed_sys_u64(&ctrl->dev_seq, seq);
+        __threadfence_system();
+    }
+}
+
+__launch_bounds__(kRoceThreads)
+__global__ void st_roce_combine_bf16_multi_exact(RoceKernelParams p, uint64_t e0, uint64_t n) {
+    st_roce_combine_multi_body<kRoceOpSumBF16>(p, e0, n);
+}
+
+__launch_bounds__(kRoceThreads)
+__global__ void st_roce_combine_f32_multi_exact(RoceKernelParams p, uint64_t e0, uint64_t n) {
+    st_roce_combine_multi_body<kRoceOpSumF32>(p, e0, n);
+}
+
+__launch_bounds__(kRoceThreads)
+__global__ void st_roce_combine_gather_bf16_multi_exact(RoceKernelParams p, uint64_t e0, uint64_t n) {
+    st_roce_combine_multi_body<kRoceOpGatherBF16>(p, e0, n);
+}
+
+__launch_bounds__(kRoceThreads)
+__global__ void st_roce_combine_hc_write_multi_exact(RoceKernelParams p, uint64_t e0, uint64_t n) {
+    st_roce_combine_multi_body<kRoceOpHcWriteBF16>(p, e0, n);
+}
+
 // ---- Eager kernel load -------------------------------------------------------------------------------------------
 // Under CUDA_MODULE_LOADING=LAZY (the default) the first launch of a function loads it, and loading may require a
 // context synchronization. With two ranks in one context (loopback on one GPU) a first launch on one rank while the
 // other rank's st_roce kernel spins on the doorbell can stall until the GPU timeout fires. cudaFuncGetAttributes
-// forces the load, so RoceCollective::create loads all three kernels before any doorbell kernel can exist.
+// forces the load, so RoceCollective::create loads EVERY st_roce kernel (v23 + v24) before any doorbell kernel exists.
 Status preload_roce_kernels() {
-    cudaFuncAttributes attr{};
-    cudaError_t        e = cudaFuncGetAttributes(&attr, st_roce_allreduce_bf16_exact);
-    if (e == cudaSuccess) e = cudaFuncGetAttributes(&attr, st_roce_allreduce_f32_exact);
-    if (e == cudaSuccess) e = cudaFuncGetAttributes(&attr, st_roce_allgather_bf16_exact);
+    cudaError_t e    = cudaSuccess;
+    auto        load = [&e](auto* kernel) {  // typed cudaFuncGetAttributes<T> overload (no function -> void* cast)
+        if (e != cudaSuccess) return;
+        cudaFuncAttributes attr{};
+        e = cudaFuncGetAttributes(&attr, kernel);
+    };
+    load(st_roce_allreduce_bf16_exact);
+    load(st_roce_allreduce_f32_exact);
+    load(st_roce_allgather_bf16_exact);
+    load(st_roce_allreduce_bf16_hc_write_exact);
+    load(st_roce_stage_multi_exact);
+    load(st_roce_wait_ack_exact);
+    load(st_roce_combine_bf16_multi_exact);
+    load(st_roce_combine_f32_multi_exact);
+    load(st_roce_combine_gather_bf16_multi_exact);
+    load(st_roce_combine_hc_write_multi_exact);
     if (e != cudaSuccess) {
         return Status::Err(ErrorCode::CudaError, std::string("st_roce kernel preload: ") + cudaGetErrorString(e));
     }
@@ -358,6 +577,53 @@ Status preload_roce_kernels() {
 }
 
 // ---- Host launcher (no sync / copy / allocation: CUDA-graph capturable) ------------------------------------------
+namespace {
+
+Status st_roce_launch_status(const char* what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        return Status::Err(ErrorCode::CudaError, std::string("st_roce ") + what + " launch: " + cudaGetErrorString(e));
+    }
+    return Status::Ok();
+}
+
+// v24 pipeline (see the file header). Launch order per chunk keeps <= kRoceMaxInFlight chunks rung-but-unacked.
+Status st_roce_launch_pipeline(const RoceKernelParams& p, cudaStream_t s) {
+    const uint64_t elem        = op_elem_bytes(p.op);
+    const uint64_t chunk_elems = p.slot_bytes / elem;
+    const uint64_t nchunks     = (p.count + chunk_elems - 1u) / chunk_elems;
+    if (nchunks > UINT32_MAX) return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: too many chunks");
+    const uint32_t nch = static_cast<uint32_t>(nchunks);
+    auto chunk_len = [&](uint64_t c) -> uint64_t {
+        const uint64_t left = p.count - c * chunk_elems;
+        return left < chunk_elems ? left : chunk_elems;
+    };
+    auto stage = [&](uint64_t c) {
+        const uint64_t nb = chunk_len(c) * elem;
+        st_roce_stage_multi_exact<<<pipeline_ctas(nb), kRoceThreads, 0, s>>>(
+            p, c * chunk_elems * elem, nb, static_cast<uint32_t>(c), nch, c == 0u ? 1u : 2u);
+    };
+    stage(0u);
+    Status st = st_roce_launch_status("stage_multi");
+    for (uint64_t c = 0; c < nchunks && st.ok(); ++c) {
+        if (c + 1u < nchunks) stage(c + 1u);
+        st_roce_wait_ack_exact<<<1, kRoceWaitThreads, 0, s>>>(p);
+        const uint64_t e0 = c * chunk_elems;
+        const uint64_t n  = chunk_len(c);
+        const uint32_t g  = pipeline_ctas(n * elem);
+        switch (p.op) {
+            case kRoceOpSumBF16:     st_roce_combine_bf16_multi_exact<<<g, kRoceThreads, 0, s>>>(p, e0, n); break;
+            case kRoceOpSumF32:      st_roce_combine_f32_multi_exact<<<g, kRoceThreads, 0, s>>>(p, e0, n); break;
+            case kRoceOpGatherBF16:  st_roce_combine_gather_bf16_multi_exact<<<g, kRoceThreads, 0, s>>>(p, e0, n); break;
+            default:                 st_roce_combine_hc_write_multi_exact<<<g, kRoceThreads, 0, s>>>(p, e0, n); break;
+        }
+        st = st_roce_launch_status("pipeline");
+    }
+    return st;
+}
+
+} // namespace
+
 Status launch_roce_collective(const RoceKernelParams& p, void* stream) {
     if (p.count == 0) return Status::Ok();
     if (p.ctrl == nullptr || p.stage_send == nullptr || p.stage_recv == nullptr || p.src == nullptr ||
@@ -367,18 +633,29 @@ Status launch_roce_collective(const RoceKernelParams& p, void* stream) {
     if (p.slot_bytes < 16 || p.slot_bytes % 16 != 0 || (p.rank != 0 && p.rank != 1)) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: bad slot size / rank");
     }
-    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (p.op != kRoceOpSumBF16 && p.op != kRoceOpSumF32 && p.op != kRoceOpGatherBF16 && p.op != kRoceOpHcWriteBF16) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: unknown op");
+    }
+    if (p.op == kRoceOpHcWriteBF16 &&
+        (p.hc.x == nullptr || p.hc.inj == nullptr || p.hc.d_model == 0 || p.hc.hc_count == 0 ||
+         p.hc.x_row_stride == 0 || p.hc.inj_stride == 0)) {
+        return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: bad hc_write parameters");
+    }
+    const cudaStream_t s      = static_cast<cudaStream_t>(stream);
+    const uint64_t     nbytes = p.count * op_elem_bytes(p.op);
+    if (use_pipeline(nbytes, p.fast != 0u)) {
+        if (p.ticket == nullptr) {
+            return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: pipeline needs a device ticket");
+        }
+        return st_roce_launch_pipeline(p, s);
+    }
     switch (p.op) {
-        case kRoceOpSumBF16:    st_roce_allreduce_bf16_exact<<<1, kRoceThreads, 0, s>>>(p); break;
-        case kRoceOpSumF32:     st_roce_allreduce_f32_exact<<<1, kRoceThreads, 0, s>>>(p); break;
-        case kRoceOpGatherBF16: st_roce_allgather_bf16_exact<<<1, kRoceThreads, 0, s>>>(p); break;
-        default: return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: unknown op");
+        case kRoceOpSumBF16:     st_roce_allreduce_bf16_exact<<<1, kRoceThreads, 0, s>>>(p); break;
+        case kRoceOpSumF32:      st_roce_allreduce_f32_exact<<<1, kRoceThreads, 0, s>>>(p); break;
+        case kRoceOpGatherBF16:  st_roce_allgather_bf16_exact<<<1, kRoceThreads, 0, s>>>(p); break;
+        default:                 st_roce_allreduce_bf16_hc_write_exact<<<1, kRoceThreads, 0, s>>>(p); break;
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("st_roce collective launch: ") + cudaGetErrorString(e));
-    }
-    return Status::Ok();
+    return st_roce_launch_status("collective");
 }
 
 } // namespace stator::roce

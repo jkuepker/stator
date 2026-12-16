@@ -1,4 +1,4 @@
-// tests/property/prop_collective_roce.cu -- randomized property suite for the TP=2 RoceCollective (v23-roce-comm)
+// tests/property/prop_collective_roce.cu -- randomized property suite for the TP=2 RoceCollective (v23 + v24-roce-fast)
 // over the in-process loopback transport (rank 0 and rank 1 are two threads on one GPU; the full GPU staging +
 // DoorbellCtrl + CPU proxy + st_roce_*_exact kernels path runs). SplitMix64 seeding via prop_runner.hpp; replay with
 // STATOR_PROP_SEED / STATOR_PROP_TRIALS.
@@ -9,13 +9,24 @@
 //      rounded RNE; NaN compared by class) for count in {0, 1, 7, 127, 2048, 4096, 8193, 65536, 1048576} + random,
 //      in-place and out-of-place (send buffer untouched), random element-aligned offsets (vector vs scalar paths),
 //      edge values (+-0, subnormals, huge, FLT_MAX, inf, NaN payloads) and cancellation pairs a + (-a +- ulp).
-//   1b. Same on a 64 KiB-staging fabric (32 KiB slots): counts straddling chunk boundaries and 256 KiB collectives,
-//      so the in-kernel multi-chunk loop and both ping-pong slots are exercised many times per call.
-//   2. CUDA graph: [D2D copy -> all_reduce (in place) -> D2D copy] captured concurrently on both rank streams, replayed
-//      64x with the input mutated between replays (no re-capture): every replay is 0-bit equal to an eager all_reduce
-//      of the same input, across ranks and vs the host reference. Then 1000 back-to-back replays without host sync:
-//      final output correct and completed_seq advanced by exactly 1000 * chunks (device-side monotonic seq).
+//   1b. Same on a 64 KiB-staging fabric (4 x 16 KiB slots): counts straddling chunk boundaries and 256 KiB
+//      collectives, so the single-CTA multi-chunk loop (<= 64 KiB) and the v24 multi-CTA pipeline (> 64 KiB, up to 64
+//      chunks per call) wrap the 4-slot ring many times per call.
+//   2. CUDA graph: [D2D copy -> collective -> D2D copy] captured concurrently on both rank streams, replayed 64x with
+//      the input mutated between replays (no re-capture): every replay is 0-bit equal to an eager call on the same
+//      input, across ranks and vs the reference. Then back-to-back replays without host sync: final output correct and
+//      completed_seq advanced by exactly replays * chunks (device-side monotonic seq). Cases: single-CTA all_reduce
+//      F32 / BF16 (<= 64 KiB), pipelined all_reduce F32 / BF16 and all_gather (> 64 KiB, 6..10 chunks), and the fused
+//      all_reduce_bf16_hc_write (single-CTA and pipelined; X re-seeded inside the graph each replay) whose X / y are
+//      also bitwise equal to the unfused all_reduce_bf16 + qw4_hc_write replica kernel.
 //   3. broadcast_bytes (root 0) / broadcast_from (root 0 or 1) + barrier over random payload sizes 0 .. 1 MiB.
+//   5. Fused hc_write parity (v24): random rows (0, decode 1..16, prefill), d_model (odd, non-uint4, 1 .. 5000),
+//      hc_count 1..4, padded x_row_stride / inj_stride, y_stride 0 / d_model, y_discard, edge values (NaN payloads,
+//      inf, subnormals, cancellation): fused X and y are bitwise equal to all_reduce_bf16 + st_test_hc_write_ref (a
+//      replica of qw4_hc_write) on both ranks; y matches the host reference (NaN by class); y_discard leaves y untouched.
+//      Run on both fabrics (4 MiB slots: one chunk; 16 KiB slots: up to 64 chunks, rows split across chunk boundaries).
+//   6. STATOR_NO_V24_ROCE_FAST=1 live rollback: all_reduce_bf16_hc_write -> Unsupported with nothing rung, and the
+//      fixed multi-chunk shapes still pass through the v23 1-CTA kernel; the fast path resumes after unsetenv.
 //
 // CLI benchmark (2 Sparks, one process per Spark; or both ranks in-process with hcas == "loopback" / --loopback):
 //   prop_collective_roce --bench-tp2 <rank> <master_ip> <port> <hcas> [--loopback] [--iters-small N]
@@ -46,7 +57,39 @@
 #include <thread>
 #include <vector>
 
+#include <stdlib.h>  // setenv / unsetenv
+
 using namespace stator;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// GPU replica of qw4_hc_write (src/models/qwen4/kernels/qw4_norm_hc_exact.cu + qw4_common.cuh qw4_hc_write_elem):
+// the unfused reference the fused all_reduce_bf16_hc_write must match bit for bit. Grid (ceil(D / 256), rows) x 256.
+// ---------------------------------------------------------------------------------------------------------------------
+static __device__ __forceinline__ float st_test_bf2f(uint16_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+static __device__ __forceinline__ uint16_t st_test_f2bf(float f) {  // == qw4_f2bf (RNE, NaN quieted with payload)
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__global__ void st_test_hc_write_ref(uint16_t* hx, const uint16_t* y, const uint16_t* inj, uint32_t rows,
+                                     uint32_t d_model, uint32_t hc_count, uint32_t x_row_stride, uint32_t y_stride,
+                                     uint32_t inj_stride) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t r = blockIdx.y;
+    if (c >= d_model || r >= rows) return;
+    const float yv = st_test_bf2f(y[static_cast<uint64_t>(r) * y_stride + c]);
+    for (uint32_t s = 0u; s < hc_count; ++s) {
+        const uint64_t xi = static_cast<uint64_t>(r) * x_row_stride + static_cast<uint64_t>(s) * d_model + c;
+        const float    t  = st_test_bf2f(st_test_f2bf(__fmul_rn(yv, st_test_bf2f(inj[static_cast<uint64_t>(r) *
+                                                                                       inj_stride + s]))));
+        hx[xi] = st_test_f2bf(__fadd_rn(st_test_bf2f(hx[xi]), t));
+    }
+}
 
 namespace {
 
@@ -85,7 +128,10 @@ bool bf16_nan(uint16_t b) { return (b & 0x7FFFu) > 0x7F80u; }
 
 uint32_t op_elem(uint32_t op) { return op == roce::kRoceOpSumF32 ? 4u : 2u; }
 const char* op_name(uint32_t op) {
-    return op == roce::kRoceOpSumF32 ? "allreduce_f32" : op == roce::kRoceOpSumBF16 ? "allreduce_bf16" : "allgather_bf16";
+    return op == roce::kRoceOpSumF32       ? "allreduce_f32"
+           : op == roce::kRoceOpSumBF16    ? "allreduce_bf16"
+           : op == roce::kRoceOpHcWriteBF16 ? "allreduce_bf16_hc_write"
+                                            : "allgather_bf16";
 }
 
 // Value modes: 0 ordinary, 1 edge mix, 2 cancellation (b = -a +- few ulp), 3 exact cancellation (b = -a).
@@ -209,7 +255,8 @@ bool check_reference(uint32_t op, uint64_t count, const std::vector<uint8_t> in[
 struct Endpoint {
     std::unique_ptr<RoceCollective> comm;
     std::unique_ptr<CudaStream>     stream;
-    CudaBuffer                      a, b, c;  // device scratch
+    CudaBuffer                      a, b, c;      // device scratch
+    CudaBuffer                      x, xr, inj;   // hc_write scratch (fused X, unfused-reference X, inj / spare)
 };
 
 struct Fabric {
@@ -241,6 +288,11 @@ bool make_fabric(CudaDevice& dev, uint16_t port, uint64_t staging, uint64_t scra
         if (st[r].ok()) st[r] = dev.alloc_device(scratch, 256, &e.a);
         if (st[r].ok()) st[r] = dev.alloc_device(scratch, 256, &e.b);
         if (st[r].ok()) st[r] = dev.alloc_device(scratch, 256, &e.c);
+        if (st[r].ok()) st[r] = dev.alloc_device(scratch, 256, &e.x);
+        if (st[r].ok()) st[r] = dev.alloc_device(scratch, 256, &e.xr);
+        if (st[r].ok()) st[r] = dev.alloc_device(scratch, 256, &e.inj);
+        // Both ranks finish their synchronous allocations before either can launch a spinning doorbell kernel.
+        if (st[r].ok() && e.comm) st[r] = e.comm->barrier();
     });
     for (int r = 0; r < 2; ++r) {
         if (!st[r].ok()) {
@@ -382,12 +434,38 @@ bool prop_fixed_shapes(Fabric& f, uint64_t seed, const char* name, const std::ve
 // ---------------------------------------------------------------------------------------------------------------------
 // Property 2: CUDA graph capture & replay
 // ---------------------------------------------------------------------------------------------------------------------
+struct GraphCase {
+    uint32_t op;        // kRoceOpSumF32 / kRoceOpSumBF16 / kRoceOpGatherBF16 / kRoceOpHcWriteBF16
+    uint64_t count;     // elements per rank (hc_write: rows * d_model)
+    uint32_t rows;      // hc_write only (default strides, y_discard = false)
+    uint32_t d_model;
+    uint32_t hc_count;
+    uint32_t burst;     // back-to-back replays without host sync
+};
+
 struct GraphRun {
-    std::vector<std::vector<uint8_t>> graph_out, eager_out;
+    // Per replay: [collective result (y / gather recv) | hc_write X]; ref_out = unfused all_reduce_bf16 + replica.
+    std::vector<std::vector<uint8_t>> graph_out, eager_out, ref_out;
     std::vector<uint8_t>              burst_out;
     uint64_t                          burst_delta = 0;
     std::string                       error;
 };
+
+// One collective of the case, issued into the current stream (eager or under capture).
+Status graph_issue(Endpoint& e, const GraphCase& gc, const BufferView& work, const BufferView& recv,
+                   const BufferView& x, const BufferView& inj) {
+    if (gc.op == roce::kRoceOpGatherBF16) return e.comm->all_gather_bf16(work, recv, gc.count, *e.stream);
+    if (gc.op == roce::kRoceOpHcWriteBF16) {
+        CollectiveHcWrite w;
+        w.x        = x;
+        w.inj      = inj;
+        w.rows     = gc.rows;
+        w.d_model  = gc.d_model;
+        w.hc_count = gc.hc_count;
+        return e.comm->all_reduce_bf16_hc_write(work, w, *e.stream);
+    }
+    return e.comm->all_reduce(work, work, gc.count, gc.op == roce::kRoceOpSumF32 ? DType::F32 : DType::BF16, *e.stream);
+}
 
 #define GR_CUDA(expr)                                                                                  \
     do {                                                                                               \
@@ -406,116 +484,182 @@ struct GraphRun {
         }                                                                                              \
     } while (0)
 
-void graph_rank(Fabric& f, int r, uint32_t op, uint64_t count, uint32_t replays, uint32_t burst, uint64_t seed,
-                GraphRun* run) {
-    Endpoint&          e     = f.ep[r];
-    const cudaStream_t cs    = static_cast<cudaStream_t>(e.stream->raw_stream());
-    const DType        dt    = op == roce::kRoceOpSumF32 ? DType::F32 : DType::BF16;
-    const uint64_t     bytes = count * op_elem(op);
-    const BufferView   input = e.a.view(0, bytes);
-    const BufferView   eager = e.a.view(f.scratch / 2, bytes);
-    const BufferView   work  = e.b.view(0, bytes);
-    const BufferView   gout  = e.c.view(0, bytes);
+void graph_rank(Fabric& f, int r, const GraphCase& gc, uint32_t replays, uint64_t seed, GraphRun* run) {
+    Endpoint&          e       = f.ep[r];
+    const cudaStream_t cs      = static_cast<cudaStream_t>(e.stream->raw_stream());
+    const uint64_t     h       = f.scratch / 2;
+    const bool         gather  = gc.op == roce::kRoceOpGatherBF16;
+    const bool         hcw     = gc.op == roce::kRoceOpHcWriteBF16;
+    const uint64_t     bytes   = gc.count * op_elem(gc.op);
+    const uint64_t     res     = gather ? 2 * bytes : bytes;  // collective result: y or gather recv
+    const uint64_t     x_bytes = hcw ? static_cast<uint64_t>(gc.rows) * gc.hc_count * gc.d_model * 2 : 0;
+    const uint64_t     i_bytes = hcw ? static_cast<uint64_t>(gc.rows) * gc.hc_count * 2 : 0;
+    const uint64_t     out_len = res + x_bytes;
+    if (bytes == 0 || res > h || x_bytes > h || i_bytes > h || (hcw && gc.count != uint64_t(gc.rows) * gc.d_model)) {
+        run->error = "graph case does not fit the scratch layout";
+        return;
+    }
+    // Regions (h = scratch / 2). Graph: input -> g_work (-> g_recv) -> g_out (+ g_x -> g_xout). Eager: input ->
+    // e_work (-> e_recv) (+ x_init -> e_x). Unfused hc reference: input -> u_y (all_reduce_bf16) + x_init -> u_x.
+    const BufferView input  = e.a.view(0, bytes);
+    const BufferView e_work = e.a.view(h, bytes);
+    const BufferView g_work = e.b.view(0, bytes);
+    const BufferView g_recv = e.b.view(h, res);
+    const BufferView g_out  = e.c.view(0, res);
+    const BufferView g_xout = e.c.view(h, x_bytes);
+    const BufferView x_init = e.x.view(0, x_bytes);
+    const BufferView g_x    = e.x.view(h, x_bytes);
+    const BufferView e_x    = e.xr.view(0, x_bytes);
+    const BufferView u_x    = e.xr.view(h, x_bytes);
+    const BufferView inj    = e.inj.view(0, i_bytes);
+    const BufferView e_recv = e.inj.view(h, res);  // gather eager recv; hc: unfused y (u_y)
 
-    // Eager warm-up (module load) before capture.
-    std::vector<uint8_t> zeros(bytes, 0);
-    GR_OK(e.stream->copy_h2d_async(work, zeros.data(), bytes));
-    GR_OK(e.comm->all_reduce(work, work, count, dt, *e.stream));
-    GR_OK(e.stream->synchronize());
+    // Eager warm-up on zero inputs before capture.
+    {
+        std::vector<uint8_t> zeros(std::max<uint64_t>(std::max(bytes, x_bytes), i_bytes), 0);
+        GR_OK(e.stream->copy_h2d_async(g_work, zeros.data(), bytes));
+        if (hcw) {
+            GR_OK(e.stream->copy_h2d_async(g_x, zeros.data(), x_bytes));
+            GR_OK(e.stream->copy_h2d_async(inj, zeros.data(), i_bytes));
+        }
+        GR_OK(graph_issue(e, gc, g_work, g_recv, g_x, inj));
+        GR_OK(e.stream->synchronize());
+    }
     GR_OK(e.comm->barrier());  // keep 1-GPU stream capture separate from peer's warmup kernel
 
     cudaGraph_t     graph = nullptr;
     cudaGraphExec_t exec  = nullptr;
     GR_CUDA(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal));
-    cudaError_t ce = cudaMemcpyAsync(work.dev_ptr(), input.dev_ptr(), bytes, cudaMemcpyDeviceToDevice, cs);
-    Status      cst = (ce == cudaSuccess) ? e.comm->all_reduce(work, work, count, dt, *e.stream)
-                                          : Status::Err(ErrorCode::CudaError, cudaGetErrorString(ce));
-    if (cst.ok()) {
-        ce = cudaMemcpyAsync(gout.dev_ptr(), work.dev_ptr(), bytes, cudaMemcpyDeviceToDevice, cs);
+    Status cst;
+    auto   cap_copy = [&](const BufferView& dst, const BufferView& src, uint64_t n) {
+        if (!cst.ok() || n == 0) return;
+        const cudaError_t ce = cudaMemcpyAsync(dst.dev_ptr(), src.dev_ptr(), n, cudaMemcpyDeviceToDevice, cs);
         if (ce != cudaSuccess) cst = Status::Err(ErrorCode::CudaError, cudaGetErrorString(ce));
-    }
+    };
+    cap_copy(g_work, input, bytes);
+    cap_copy(g_x, x_init, x_bytes);  // hc_write: X re-seeded inside the graph -> every replay is deterministic
+    if (cst.ok()) cst = graph_issue(e, gc, g_work, g_recv, g_x, inj);
+    cap_copy(g_out, gather ? g_recv : g_work, res);
+    cap_copy(g_xout, g_x, x_bytes);
     const cudaError_t end_e = cudaStreamEndCapture(cs, &graph);  // always end the capture
     if (!cst.ok() || end_e != cudaSuccess || graph == nullptr) {
         if (graph != nullptr) (void)cudaGraphDestroy(graph);
         run->error = "capture failed: " + (cst.ok() ? std::string(cudaGetErrorString(end_e)) : cst.message);
         return;
     }
-    ce = cudaGraphInstantiate(&exec, graph, 0ULL);
+    const cudaError_t ie = cudaGraphInstantiate(&exec, graph, 0ULL);
     (void)cudaGraphDestroy(graph);
-    if (ce != cudaSuccess) {
-        run->error = std::string("cudaGraphInstantiate: ") + cudaGetErrorString(ce);
+    if (ie != cudaSuccess) {
+        run->error = std::string("cudaGraphInstantiate: ") + cudaGetErrorString(ie);
         return;
     }
     GR_OK(e.comm->barrier());  // neither rank calls cudaGraphInstantiate/Destroy while peer launches spinning kernel
 
-    std::vector<uint8_t> in[2];
+    std::vector<uint8_t>  in[2];
+    std::vector<uint16_t> xh(x_bytes / 2), ih(i_bytes / 2);
     run->graph_out.assign(replays, {});
     run->eager_out.assign(replays, {});
+    run->ref_out.assign(replays, {});
     for (uint32_t k = 0; k < replays; ++k) {
         prop::Rng rng(prop::trial_seed(seed, k));
-        gen_inputs(rng, op, count, static_cast<uint32_t>(k % 4), in);  // identical on both ranks
-        run->graph_out[k].assign(bytes, 0);
-        run->eager_out[k].assign(bytes, 0);
+        gen_inputs(rng, gc.op, gc.count, static_cast<uint32_t>(k % 4), in);  // identical on both ranks
+        for (auto& v : xh) v = gen_bf16(rng, (k & 1u) != 0u);
+        for (auto& v : ih) v = gen_bf16(rng, (k & 1u) != 0u);
+        run->graph_out[k].assign(out_len, 0);
+        run->eager_out[k].assign(out_len, 0);
         GR_OK(e.stream->copy_h2d_async(input, in[r].data(), bytes));
+        if (hcw) {
+            GR_OK(e.stream->copy_h2d_async(x_init, xh.data(), x_bytes));
+            GR_OK(e.stream->copy_h2d_async(inj, ih.data(), i_bytes));
+        }
         GR_CUDA(cudaGraphLaunch(exec, cs));
-        GR_CUDA(cudaMemcpyAsync(eager.dev_ptr(), input.dev_ptr(), bytes, cudaMemcpyDeviceToDevice, cs));
-        GR_OK(e.comm->all_reduce(eager, eager, count, dt, *e.stream));
-        GR_OK(e.stream->copy_d2h_async(run->graph_out[k].data(), gout, bytes));
-        GR_OK(e.stream->copy_d2h_async(run->eager_out[k].data(), eager, bytes));
+        // Eager call on the same input (mixed with replays on the same device-side sequence).
+        GR_CUDA(cudaMemcpyAsync(e_work.dev_ptr(), input.dev_ptr(), bytes, cudaMemcpyDeviceToDevice, cs));
+        if (hcw) GR_CUDA(cudaMemcpyAsync(e_x.dev_ptr(), x_init.dev_ptr(), x_bytes, cudaMemcpyDeviceToDevice, cs));
+        GR_OK(graph_issue(e, gc, e_work, e_recv, e_x, inj));
+        GR_OK(e.stream->copy_d2h_async(run->graph_out[k].data(), g_out, res));
+        GR_OK(e.stream->copy_d2h_async(run->eager_out[k].data(), gather ? e_recv : e_work, res));
+        if (hcw) {
+            GR_OK(e.stream->copy_d2h_async(run->graph_out[k].data() + res, g_xout, x_bytes));
+            GR_OK(e.stream->copy_d2h_async(run->eager_out[k].data() + res, e_x, x_bytes));
+            // Unfused reference: all_reduce_bf16 + qw4_hc_write replica on the same inputs.
+            run->ref_out[k].assign(out_len, 0);
+            GR_CUDA(cudaMemcpyAsync(e_recv.dev_ptr(), input.dev_ptr(), bytes, cudaMemcpyDeviceToDevice, cs));
+            GR_OK(e.comm->all_reduce_bf16(e_recv, static_cast<size_t>(gc.count), *e.stream));
+            GR_CUDA(cudaMemcpyAsync(u_x.dev_ptr(), x_init.dev_ptr(), x_bytes, cudaMemcpyDeviceToDevice, cs));
+            st_test_hc_write_ref<<<dim3((gc.d_model + 255u) / 256u, gc.rows), dim3(256), 0, cs>>>(
+                u_x.dev_ptr<uint16_t>(), e_recv.dev_ptr<const uint16_t>(), inj.dev_ptr<const uint16_t>(), gc.rows,
+                gc.d_model, gc.hc_count, gc.hc_count * gc.d_model, gc.d_model, gc.hc_count);
+            GR_CUDA(cudaGetLastError());
+            GR_OK(e.stream->copy_d2h_async(run->ref_out[k].data(), e_recv, res));
+            GR_OK(e.stream->copy_d2h_async(run->ref_out[k].data() + res, u_x, x_bytes));
+        }
         GR_OK(e.stream->synchronize());
     }
-    // Burst: the input of the last replay stays in place; replay without any host sync in between.
+    // Burst: the inputs of the last replay stay in place; replay without any host sync in between.
     const uint64_t seq0 = e.comm->completed_seq();
-    for (uint32_t i = 0; i < burst; ++i) GR_CUDA(cudaGraphLaunch(exec, cs));
+    for (uint32_t i = 0; i < gc.burst; ++i) GR_CUDA(cudaGraphLaunch(exec, cs));
     GR_OK(e.stream->synchronize());
     run->burst_delta = e.comm->completed_seq() - seq0;
-    run->burst_out.assign(bytes, 0);
-    GR_OK(e.stream->copy_d2h_async(run->burst_out.data(), gout, bytes));
+    run->burst_out.assign(out_len, 0);
+    GR_OK(e.stream->copy_d2h_async(run->burst_out.data(), g_out, res));
+    if (hcw) GR_OK(e.stream->copy_d2h_async(run->burst_out.data() + res, g_xout, x_bytes));
     GR_OK(e.stream->synchronize());
     GR_OK(e.comm->barrier());  // drain peer's burst graph before synchronous cudaGraphExecDestroy
     (void)cudaGraphExecDestroy(exec);
 }
 
 bool prop_graph(Fabric& f, const prop::Config& cfg) {
-    bool ok = true;
-    const uint64_t slot = f.ep[0].comm->slot_bytes();
-    struct Case {
-        uint32_t op;
-        uint64_t count;
+    bool           ok   = true;
+    const uint64_t slot = f.ep[0].comm->slot_bytes();  // 16 KiB on the small fabric
+    constexpr uint32_t kF32 = roce::kRoceOpSumF32, kBF16 = roce::kRoceOpSumBF16, kGAT = roce::kRoceOpGatherBF16,
+                       kHCW = roce::kRoceOpHcWriteBF16;
+    const GraphCase cases[] = {
+        {kF32, (slot / 4) * 2 + 1234, 0, 0, 0, 1000},  // single-CTA (<= 64 KiB), 3 chunks, partial last chunk
+        {kBF16, (slot / 2) * 2 + 999, 0, 0, 0, 1000},  // single-CTA, 3 chunks
+        {kF32, 3, 0, 0, 0, 1000},                      // tiny
+        {kF32, (slot / 4) * 9 + 77, 0, 0, 0, 200},     // > 64 KiB: multi-CTA pipeline, 10 chunks (ring wraps)
+        {kBF16, (slot / 2) * 9 + 5, 0, 0, 0, 200},     // pipeline, 10 chunks
+        {kGAT, (slot / 2) * 5 + 3, 0, 0, 0, 200},      // pipeline gather, 6 chunks
+        {kGAT, 1000, 0, 0, 0, 500},                    // single-CTA gather
+        {kHCW, 16ULL * 2048, 16, 2048, 4, 300},        // fused hc_write, exactly 64 KiB: single-CTA, 4 chunks
+        {kHCW, 24ULL * 3000, 24, 3000, 4, 100},        // fused hc_write, pipeline, 9 chunks (rows split)
     };
-    // 2.5 / 2.4 slots per call: the third chunk of each call is partial and lands in alternating slots.
-    const Case cases[] = {{roce::kRoceOpSumF32, (slot / 4) * 2 + 1234}, {roce::kRoceOpSumBF16, (slot / 2) * 2 + 999},
-                          {roce::kRoceOpSumF32, 3}};
     constexpr uint32_t kReplays = 64;
-    constexpr uint32_t kBurst   = 1000;
-    for (const Case& c : cases) {
-        const uint64_t seed = prop::trial_seed(cfg.seed, 0x6A6Au + c.count);
+    for (const GraphCase& c : cases) {
+        const uint64_t seed = prop::trial_seed(cfg.seed, 0x6A6Au + c.count + c.op);
         GraphRun       run[2];
-        on_both([&](int r) { graph_rank(f, r, c.op, c.count, kReplays, kBurst, seed, &run[r]); });
+        on_both([&](int r) { graph_rank(f, r, c, kReplays, seed, &run[r]); });
         std::string why;
         for (int r = 0; r < 2 && why.empty(); ++r) {
             if (!run[r].error.empty()) why = "rank " + std::to_string(r) + ": " + run[r].error;
         }
+        const bool     hcw    = c.op == kHCW;
+        const uint32_t ref_op = hcw ? kBF16 : c.op;
+        const size_t   res    = static_cast<size_t>(c.count * op_elem(c.op) * (c.op == kGAT ? 2u : 1u));
         std::vector<uint8_t> in[2];
         for (uint32_t k = 0; k < kReplays && why.empty(); ++k) {
             prop::Rng rng(prop::trial_seed(seed, k));
             gen_inputs(rng, c.op, c.count, static_cast<uint32_t>(k % 4), in);
+            const std::vector<uint8_t> y(run[0].graph_out[k].begin(), run[0].graph_out[k].begin() + res);
             if (run[0].graph_out[k] != run[0].eager_out[k] || run[1].graph_out[k] != run[1].eager_out[k]) {
                 why = "replay " + std::to_string(k) + ": graph output != eager output";
             } else if (run[0].graph_out[k] != run[1].graph_out[k]) {
                 why = "replay " + std::to_string(k) + ": rank 0 != rank 1";
-            } else if (!check_reference(c.op, c.count, in, run[0].graph_out[k], &why)) {
+            } else if (!check_reference(ref_op, c.count, in, y, &why)) {
                 why = "replay " + std::to_string(k) + ": " + why;
+            } else if (hcw && (run[0].graph_out[k] != run[0].ref_out[k] || run[1].graph_out[k] != run[1].ref_out[k])) {
+                why = "replay " + std::to_string(k) + ": fused hc_write != all_reduce_bf16 + qw4_hc_write replica";
             }
         }
         const uint64_t chunk_elems = slot / op_elem(c.op);
         const uint64_t chunks      = (c.count + chunk_elems - 1) / chunk_elems;
         if (why.empty()) {
-            if (run[0].burst_out != run[1].burst_out || !check_reference(c.op, c.count, in, run[0].burst_out, &why)) {
-                why = "burst replay output wrong" + (why.empty() ? std::string() : ": " + why);
-            } else if (run[0].burst_delta != kBurst * chunks || run[1].burst_delta != kBurst * chunks) {
+            if (run[0].burst_out != run[0].graph_out[kReplays - 1] || run[1].burst_out != run[1].graph_out[kReplays - 1]) {
+                why = "burst replay output != last mutating replay";
+            } else if (run[0].burst_delta != c.burst * chunks || run[1].burst_delta != c.burst * chunks) {
                 why = "burst seq delta " + std::to_string(run[0].burst_delta) + " / " +
-                      std::to_string(run[1].burst_delta) + ", expected " + std::to_string(kBurst * chunks);
+                      std::to_string(run[1].burst_delta) + ", expected " + std::to_string(c.burst * chunks);
             }
         }
         if (!why.empty()) {
@@ -523,9 +667,12 @@ bool prop_graph(Fabric& f, const prop::Config& cfg) {
                          static_cast<unsigned long long>(c.count), why.c_str(), prop::hex64(cfg.seed).c_str());
             ok = false;
         } else {
-            std::printf("[prop] PASS graph replay op=%s count=%llu chunks=%llu (%u mutating replays + %u burst)\n",
+            std::printf("[prop] PASS graph replay op=%s count=%llu chunks=%llu path=%s (%u mutating replays + %u "
+                        "burst)\n",
                         op_name(c.op), static_cast<unsigned long long>(c.count),
-                        static_cast<unsigned long long>(chunks), kReplays, kBurst);
+                        static_cast<unsigned long long>(chunks),
+                        roce::use_pipeline(c.count * op_elem(c.op), true) ? "pipeline" : "single-CTA", kReplays,
+                        c.burst);
         }
     }
     return ok;
@@ -649,6 +796,217 @@ bool prop_slice_overlap(Fabric& f, const prop::Config& cfg) {
             return "s_off=" + std::to_string(t.s_off) + " d_off=" + std::to_string(t.d_off) + " count=" +
                    std::to_string(t.count) + " ov=" + std::to_string(t.overlap ? 1 : 0);
         });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Property 5: fused all_reduce_bf16_hc_write == all_reduce_bf16 + qw4_hc_write (bitwise, both ranks)
+// ---------------------------------------------------------------------------------------------------------------------
+struct HcTrial {
+    uint32_t              rows         = 0;
+    uint32_t              d_model      = 1;
+    uint32_t              hc_count     = 1;
+    uint32_t              x_row_stride = 0;  // 0 = hc_count * d_model
+    uint32_t              inj_stride   = 0;  // 0 = hc_count
+    uint32_t              y_stride     = 0;  // 0 or d_model
+    bool                  y_discard    = false;
+    uint32_t              mode         = 0;
+    std::vector<uint8_t>  y[2];              // per-rank BF16 partials
+    std::vector<uint16_t> x, inj;            // replicated HC state / injection weights
+};
+
+uint64_t hc_x_rs(const HcTrial& t) { return t.x_row_stride != 0 ? t.x_row_stride : uint64_t(t.hc_count) * t.d_model; }
+uint64_t hc_inj_s(const HcTrial& t) { return t.inj_stride != 0 ? t.inj_stride : t.hc_count; }
+
+std::string show_hc(const HcTrial& t) {
+    char buf[220];
+    std::snprintf(buf, sizeof(buf),
+                  "rows=%u d_model=%u hc=%u x_row_stride=%u inj_stride=%u y_stride=%u y_discard=%d mode=%u", t.rows,
+                  t.d_model, t.hc_count, t.x_row_stride, t.inj_stride, t.y_stride, t.y_discard ? 1 : 0, t.mode);
+    return buf;
+}
+
+HcTrial gen_hc(prop::Rng& r, uint64_t half_scratch) {
+    HcTrial t;
+    static const std::vector<uint64_t> dms = {1, 2, 3, 7, 8, 9, 64, 127, 1000, 2048, 2051, 4099};
+    t.d_model  = static_cast<uint32_t>(r.chance(2, 3) ? r.pick(dms) : r.range(1, 5000));
+    t.hc_count = static_cast<uint32_t>(r.range(1, 4));
+    t.x_row_stride = r.chance(1, 2) ? 0u : t.hc_count * t.d_model + static_cast<uint32_t>(r.below(17));
+    t.inj_stride   = r.chance(1, 2) ? 0u : t.hc_count + static_cast<uint32_t>(r.below(5));
+    t.y_stride     = r.chance(1, 2) ? 0u : t.d_model;
+    t.y_discard    = r.chance(1, 3);
+    t.mode         = static_cast<uint32_t>(r.below(4));
+    // rows: 0 (no-op), decode c = 1..16, or prefill up to what the scratch holds (y and X both <= half_scratch).
+    const uint64_t x_rs     = hc_x_rs(t);
+    const uint64_t max_rows = std::min<uint64_t>(half_scratch / (2 * x_rs), half_scratch / (2 * uint64_t(t.d_model)));
+    if (r.chance(1, 20)) {
+        t.rows = 0;
+    } else if (r.chance(1, 2)) {
+        t.rows = static_cast<uint32_t>(r.range(1, 16));
+    } else {
+        t.rows = static_cast<uint32_t>(1 + prop::log_uniform_u64(r, 4096));
+    }
+    t.rows = static_cast<uint32_t>(std::min<uint64_t>(t.rows, max_rows));
+    const uint64_t n = uint64_t(t.rows) * t.d_model;
+    gen_inputs(r, roce::kRoceOpSumBF16, n, t.mode, t.y);
+    const uint64_t x_el   = t.rows != 0 ? (t.rows - 1u) * x_rs + uint64_t(t.hc_count) * t.d_model : 0;
+    const uint64_t inj_el = t.rows != 0 ? (t.rows - 1u) * hc_inj_s(t) + t.hc_count : 0;
+    t.x.resize(x_el);
+    t.inj.resize(inj_el);
+    for (auto& v : t.x) v = gen_bf16(r, t.mode == 1);
+    for (auto& v : t.inj) v = gen_bf16(r, t.mode == 1);
+    return t;
+}
+
+bool run_hc_trial(Fabric& f, const HcTrial& t, std::string* why) {
+    const uint64_t n      = uint64_t(t.rows) * t.d_model;
+    const uint64_t nb     = n * 2;
+    const uint64_t xb     = t.x.size() * 2;
+    const uint64_t ib     = t.inj.size() * 2;
+    const uint64_t chunk  = f.ep[0].comm->slot_bytes() / 2;
+    const uint64_t chunks = (n + chunk - 1) / chunk;
+    std::vector<uint8_t>  y_f[2], y_u[2];
+    std::vector<uint16_t> x_f[2], x_u[2];
+    uint64_t              seq0[2] = {0, 0}, seq1[2] = {0, 0};
+    Status                st[2];
+    on_both([&](int r) {
+        Endpoint&          e  = f.ep[r];
+        const cudaStream_t cs = static_cast<cudaStream_t>(e.stream->raw_stream());
+        y_f[r].assign(nb, 0);
+        y_u[r].assign(nb, 0);
+        x_f[r].assign(t.x.size(), 0);
+        x_u[r].assign(t.x.size(), 0);
+        seq0[r] = e.comm->completed_seq();
+        CollectiveHcWrite w;
+        w.x            = e.x.view(0, std::max<uint64_t>(xb, 2));
+        w.inj          = e.inj.view(0, std::max<uint64_t>(ib, 2));
+        w.rows         = t.rows;
+        w.d_model      = t.d_model;
+        w.hc_count     = t.hc_count;
+        w.x_row_stride = t.x_row_stride;
+        w.inj_stride   = t.inj_stride;
+        w.y_stride     = t.y_stride;
+        w.y_discard    = t.y_discard;
+        const BufferView yv = e.a.view(0, std::max<uint64_t>(nb, 2));
+        Status s;
+        if (n > 0) {
+            s = e.stream->copy_h2d_async(yv, t.y[r].data(), nb);
+            if (s.ok()) s = e.stream->copy_h2d_async(e.x.view(), t.x.data(), xb);
+            if (s.ok()) s = e.stream->copy_h2d_async(e.inj.view(), t.inj.data(), ib);
+        }
+        if (s.ok()) s = e.comm->all_reduce_bf16_hc_write(yv, w, *e.stream);  // fused
+        if (s.ok() && n > 0) {
+            s = e.stream->copy_d2h_async(y_f[r].data(), yv, nb);
+            if (s.ok()) s = e.stream->copy_d2h_async(x_f[r].data(), e.x.view(), xb);
+            // Unfused reference: all_reduce_bf16 + qw4_hc_write replica on identical inputs.
+            if (s.ok()) s = e.stream->copy_h2d_async(e.b.view(), t.y[r].data(), nb);
+            if (s.ok()) s = e.stream->copy_h2d_async(e.xr.view(), t.x.data(), xb);
+            if (s.ok()) s = e.comm->all_reduce_bf16(e.b.view(0, nb), static_cast<size_t>(n), *e.stream);
+            if (s.ok()) {
+                st_test_hc_write_ref<<<dim3((t.d_model + 255u) / 256u, t.rows), dim3(256), 0, cs>>>(
+                    e.xr.view().dev_ptr<uint16_t>(), e.b.view().dev_ptr<const uint16_t>(),
+                    e.inj.view().dev_ptr<const uint16_t>(), t.rows, t.d_model, t.hc_count,
+                    static_cast<uint32_t>(hc_x_rs(t)), t.d_model, static_cast<uint32_t>(hc_inj_s(t)));
+                const cudaError_t ce = cudaGetLastError();
+                if (ce != cudaSuccess) s = Status::Err(ErrorCode::CudaError, cudaGetErrorString(ce));
+            }
+            if (s.ok()) s = e.stream->copy_d2h_async(y_u[r].data(), e.b.view(), nb);
+            if (s.ok()) s = e.stream->copy_d2h_async(x_u[r].data(), e.xr.view(), xb);
+        }
+        if (s.ok()) s = e.stream->synchronize();
+        seq1[r] = e.comm->completed_seq();
+        st[r]   = s;
+    });
+    for (int r = 0; r < 2; ++r) {
+        if (!st[r].ok()) {
+            *why = "rank " + std::to_string(r) + ": " + st[r].message;
+            return false;
+        }
+        if (seq1[r] - seq0[r] != 2 * chunks) {
+            *why = "rank " + std::to_string(r) + ": seq advanced by " + std::to_string(seq1[r] - seq0[r]) +
+                   ", expected " + std::to_string(2 * chunks);
+            return false;
+        }
+    }
+    if (n == 0) return true;
+    if (y_u[0] != y_u[1] || x_u[0] != x_u[1] || x_f[0] != x_f[1] || y_f[0] != y_f[1]) {
+        *why = "rank 0 and rank 1 differ (bitwise)";
+        return false;
+    }
+    if (!check_reference(roce::kRoceOpSumBF16, n, t.y, y_u[0], why)) return false;
+    if (x_f[0] != x_u[0]) {
+        for (size_t i = 0; i < x_f[0].size(); ++i) {
+            if (x_f[0][i] != x_u[0][i]) {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), "X[%zu]: fused %04x != unfused %04x", i,
+                              static_cast<unsigned>(x_f[0][i]), static_cast<unsigned>(x_u[0][i]));
+                *why = buf;
+                break;
+            }
+        }
+        return false;
+    }
+    for (int r = 0; r < 2; ++r) {
+        if (y_f[r] != (t.y_discard ? t.y[r] : y_u[r])) {
+            *why = t.y_discard ? "y_discard modified y" : "fused y != all_reduce_bf16 y";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool prop_hc_write(Fabric& f, const prop::Config& cfg, const char* name) {
+    const uint64_t half = f.scratch / 2;
+    return prop::check<HcTrial>(
+        name, cfg, [&](prop::Rng& r) { return gen_hc(r, half); },
+        [&](const HcTrial& t, std::string* why) { return run_hc_trial(f, t, why); },
+        [](const HcTrial& t) { return show_hc(t); });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Property 6: STATOR_NO_V24_ROCE_FAST=1 live rollback
+// ---------------------------------------------------------------------------------------------------------------------
+bool prop_rollback(Fabric& f, uint64_t seed, const std::vector<uint64_t>& counts) {
+    const char* old     = std::getenv("STATOR_NO_V24_ROCE_FAST");
+    const bool  had_old = old != nullptr;
+    std::string saved   = had_old ? std::string(old) : std::string();
+    ::setenv("STATOR_NO_V24_ROCE_FAST", "1", 1);  // set from the main thread only (no concurrent getenv writers)
+    bool ok = !roce::roce_v24_fast_enabled();
+    if (ok) {
+        Status   st[2];
+        uint64_t seq0[2] = {0, 0}, seq1[2] = {0, 0};
+        on_both([&](int r) {
+            Endpoint&         e = f.ep[r];
+            CollectiveHcWrite w;
+            w.x        = e.x.view();
+            w.inj      = e.inj.view();
+            w.rows     = 4;
+            w.d_model  = 2048;
+            w.hc_count = 4;
+            seq0[r]    = e.comm->completed_seq();
+            st[r]      = e.comm->all_reduce_bf16_hc_write(e.a.view(), w, *e.stream);
+            seq1[r]    = e.comm->completed_seq();
+        });
+        for (int r = 0; r < 2; ++r) {
+            if (st[r].code != ErrorCode::Unsupported || seq0[r] != seq1[r]) {
+                std::fprintf(stderr, "[PROP FAIL] rollback: rank %d hc_write returned code %d (seq %llu -> %llu)\n",
+                             r, static_cast<int>(st[r].code), static_cast<unsigned long long>(seq0[r]),
+                             static_cast<unsigned long long>(seq1[r]));
+                ok = false;
+            }
+        }
+        if (ok) ok = prop_fixed_shapes(f, seed, "STATOR_NO_V24_ROCE_FAST=1: fixed multi-chunk shapes (v23 1-CTA)", counts);
+    } else {
+        std::fprintf(stderr, "[PROP FAIL] rollback: STATOR_NO_V24_ROCE_FAST=1 not observed\n");
+    }
+    if (had_old) {
+        ::setenv("STATOR_NO_V24_ROCE_FAST", saved.c_str(), 1);
+    } else {
+        ::unsetenv("STATOR_NO_V24_ROCE_FAST");
+    }
+    // The v24 path resumes on the same communicator (device-side sequence stays consistent across mixed paths).
+    if (ok) ok = prop_fixed_shapes(f, seed ^ 0x77ULL, "after rollback: fixed multi-chunk shapes (v24 path)", counts);
+    if (ok) std::printf("[prop] PASS STATOR_NO_V24_ROCE_FAST=1 live rollback (hc_write Unsupported, v23 parity)\n");
+    return ok;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -891,29 +1249,37 @@ int main(int argc, char** argv) {
 
     bool ok = true;
     {
-        // Default geometry: 16 MiB staging (2 x 8 MiB slots); 1M f32 elements fit one chunk.
+        // Default geometry: 16 MiB staging (4 x 4 MiB slots); 1M f32 elements (4 MiB, > 64 KiB: multi-CTA pipeline)
+        // fit one chunk.
         Fabric big;
         if (!make_fabric(*dev, 41001, roce::kRoceDefaultStaging, 8 * kMiB + 4096, &big)) return 1;
-        const std::vector<uint64_t> counts = {0, 1, 7, 127, 2048, 4096, 8193, 65536, 1048576};
+        const std::vector<uint64_t> counts = {0, 1, 7, 127, 2048, 4096, 8193, 16384, 16385, 65536, 1048576};
         ok = prop_fixed_shapes(big, cfg.seed, "fixed shapes x ops x in/out-of-place (16 MiB staging)", counts) && ok;
         ok = prop_parity(big, cfg, "parity: rank0 == rank1 == FP32 reference (16 MiB staging)", counts, 200000) && ok;
+        ok = prop_hc_write(big, cfg, "fused hc_write == all_reduce_bf16 + qw4_hc_write (16 MiB staging)") && ok;
         ok = prop_broadcast(big, cfg) && ok;
         ok = prop_slice_overlap(big, cfg) && ok;
     }
     {
-        // Small geometry: 64 KiB staging (2 x 32 KiB slots) -> many chunks per call, both slots every call.
+        // Small geometry: 64 KiB staging (4 x 16 KiB slots) -> many chunks per call: <= 64 KiB payloads loop inside
+        // the single-CTA kernel, larger ones run the multi-CTA pipeline (up to 64 chunks, 16 laps of the slot ring).
         Fabric small;
         if (!make_fabric(*dev, 41002, 64 * kKiB, 2 * kMiB, &small)) return 1;
-        const uint64_t              f32_chunk = 32 * kKiB / 4, bf_chunk = 32 * kKiB / 2;
-        const std::vector<uint64_t> counts = {f32_chunk - 1, f32_chunk,  f32_chunk + 1, 2 * f32_chunk + 1,
-                                              bf_chunk - 1,  bf_chunk,   bf_chunk + 1,  65536,
-                                              131072,        3 * bf_chunk + 7};
+        const uint64_t              slot      = small.ep[0].comm->slot_bytes();
+        const uint64_t              f32_chunk = slot / 4, bf_chunk = slot / 2;
+        const std::vector<uint64_t> counts = {f32_chunk - 1,     f32_chunk,      f32_chunk + 1, 2 * f32_chunk + 1,
+                                              bf_chunk - 1,      bf_chunk,       bf_chunk + 1,  65536,
+                                              131072,            3 * bf_chunk + 7, 9 * bf_chunk + 3,
+                                              17 * f32_chunk + 5};
         prop::Config small_cfg = cfg;
         small_cfg.seed ^= 0x5A5A5A5A5A5AULL;
         ok = prop_fixed_shapes(small, small_cfg.seed, "fixed multi-chunk shapes (64 KiB staging)", counts) && ok;
         ok = prop_parity(small, small_cfg, "parity multi-chunk (64 KiB staging, 256 KiB collectives)", counts, 140000) &&
              ok;
+        ok = prop_hc_write(small, small_cfg, "fused hc_write multi-chunk (64 KiB staging, rows split across chunks)") &&
+             ok;
         ok = prop_graph(small, cfg) && ok;
+        ok = prop_rollback(small, small_cfg.seed ^ 0xB0B0ULL, counts) && ok;
         for (int r = 0; r < 2; ++r) {
             if (!small.ep[r].comm->healthy()) {
                 std::fprintf(stderr, "[PROP FAIL] rank %d unhealthy after suite: %s\n", r,

@@ -1,7 +1,7 @@
 #pragma once
 
-// src/cuda/collective_roce.hpp — TP=2 RoceCollective (v23-roce-comm): dual-HCA ConnectX-7 RoCEv2 + in-process
-// loopback transport behind CollectiveBackend::create_roce (include/stator/collective.hpp).
+// src/cuda/collective_roce.hpp — TP=2 RoceCollective (v23-roce-comm + v24-roce-fast): 1..4-HCA ConnectX-7 RoCEv2 +
+// in-process loopback transport behind CollectiveBackend::create_roce (include/stator/collective.hpp).
 //
 // Private header shared by src/cuda/collective_roce.cpp (host backend, CPU proxy, TCP / loopback control plane,
 // libibverbs data plane), src/cuda/collective_roce_exact.cu (IEEE-strict `st_roce_*` GPU doorbell kernels) and the
@@ -10,22 +10,46 @@
 //
 // ---- Data path (graph-capture safe) ---------------------------------------------------------------------------------
 //  Pinned host-mapped staging (cudaHostAlloc Mapped|Portable): [DoorbellCtrl | stage_send | stage_recv]. Each stage
-//  region is `staging_bytes` (<= 32 MiB) split into kRoceSlots = 2 ping-pong slots of slot_bytes = staging_bytes / 2.
-//  One collective call = ONE single-CTA kernel launch (no host sync / memcpy / allocation), chunked by slot_bytes:
-//    1. all threads copy the local chunk into stage_send[slot]  (slot = seq & 1), __threadfence_system()
-//    2. thread 0 writes cmd_*, fence, st.release.sys req_seq = seq where seq = ctrl->dev_seq + 1 (device-owned,
-//       monotonic across launches and CUDA-graph replays — never a kernel argument)
-//    3. thread 0 spins ld.acquire.sys on ack_seq >= seq (bounded by %globaltimer, abort/shutdown aware -> sticky
-//       fault_flag), then dev_seq = seq
-//    4. all threads combine local + stage_recv[slot] in fixed rank-0-first operand order (bit-identical on both ranks)
-//  The CPU proxy thread observes req_seq, moves stage_send[slot] into the PEER's stage_recv[slot] (RDMA_WRITE_WITH_IMM
-//  or loopback memcpy), waits for the peer's chunk of the same seq, then releases ack_seq = seq.
-//  Ping-pong invariant: a rank can only be at seq s+1 after the peer delivered seq s, i.e. after the peer's GPU finished
-//  reading slot (s-1)&1 == (s+1)&1 — so a write for seq s+1 never lands in a slot that is still being read.
+//  region is `staging_bytes` (<= 32 MiB) split into kRoceSlots = 4 slots of slot_bytes = staging_bytes / 4. A
+//  collective of nbytes is chunked by slot_bytes; chunk c of a call gets seq = (dev_seq at call entry) + c + 1 and
+//  slot = seq % kRoceSlots, and the GPU writes the descriptor cmd[slot] (seq, nbytes, op) before ringing req_seq = seq.
+//  Sequence numbers are always derived ON DEVICE from DoorbellCtrl::dev_seq (never a kernel argument), so captured
+//  CUDA graphs replay any number of times, freely mixed with eager calls.
+//
+//  Small payloads (nbytes <= kRoceFastMinBytes = 64 KiB, decode) and the STATOR_NO_V24_ROCE_FAST=1 rollback: ONE
+//  single-CTA kernel per call (v23 path), synchronous per chunk:
+//    stage -> ring seq -> spin ld.acquire.sys ack_seq >= seq (bounded, abort aware) -> dev_seq = seq -> combine.
+//  Large payloads (> 64 KiB, prefill; v24): a launch pipeline with lookahead 1 (at most 2 chunks rung, unacked):
+//    stage(0); for c in 0..N-1 { if c+1 < N: stage(c+1); wait_ack(c); combine(c) }
+//      stage(c)   : st_roce_stage_multi_exact, <= 48 CTAs. seq = dev_seq + (c == 0 ? 1 : 2) (c >= 1 runs after
+//                   wait_ack(c-2) and before wait_ack(c-1)). Every CTA stages its grid-stride share, fences
+//                   (system), takes a device-memory atomic ticket; the LAST CTA re-checks the fault flags, resets the
+//                   ticket, writes cmd[slot], fences and st.release.sys req_seq = seq.
+//      wait_ack(c): st_roce_wait_ack_exact, 1 CTA / 1 warp. seq = dev_seq + 1; spins until ack_seq >= seq; dev_seq = seq.
+//      combine(c) : st_roce_combine_{bf16,f32,gather_bf16,hc_write}_multi_exact, <= 48 CTAs. seq = dev_seq (slot of
+//                   the chunk just acknowledged); skipped after a sticky GPU fault.
+//  Only the 1-CTA kernels ever spin (both loopback ranks may share one GPU; a spinning multi-CTA grid could starve the
+//  peer's kernels).
+//
+// ---- Slot-reuse invariants (kRoceSlots = 4, lookahead 1 => kRoceMaxInFlight = 2) ---------------------------------------
+//  R1 (GPU ring rule)  : a rank rings seq k only after its stream completed wait_ack(k-2) AND combine(k-2) (pipeline)
+//                        or combine(k-1) (single-CTA path); in particular combine(k-4) finished long before.
+//  R2 (peer stage_recv): the peer's proxy RDMA-writes seq k into OUR stage_recv[k % 4] only after the peer rang k
+//                        => (R1) the peer finished wait_ack(k-2) => we delivered k-2 => we rang k-2 => (R1) our
+//                        combine(k-4), the previous reader of slot k % 4, has completed. No overwrite mid-combine.
+//  R3 (our stage_send) : the GPU overwrites stage_send[k % 4] (stage(k)) only after ack(k-2); the proxy acks a seq only
+//                        after every NON-inline send WR of that seq completed (inline payloads are copied into the WQE
+//                        at post time), and acks are in order => the NIC finished reading slot k % 4 (seq k-4).
+//  R4 (descriptor)     : cmd[k % 4] is rewritten for seq k only after ack(k-2), i.e. after the proxy consumed cmd for
+//                        k-4. The proxy validates cmd.seq == k and req_seq - ack_seq <= kRoceMaxInFlight.
+//  R5 (proxy skew)     : the proxy is strictly sequential (post k, wait for the peer's k and our non-inline send CQEs,
+//                        ack k, then k+1), so a peer can be at most ONE seq ahead on the wire: per-HCA early-arrival
+//                        counters for seq k+1 absorb any cross-HCA interleaving (1..4 HCAs) deterministically.
 //
 // ---- Contract --------------------------------------------------------------------------------------------------------
 //  * Both ranks issue the same sequence of collectives with identical counts / ops (like NCCL). One communicator
-//    must not be used from two streams concurrently.
+//    must not be used from two streams concurrently. (Ranks may disagree on STATOR_NO_V24_ROCE_FAST: both paths chunk
+//    identically and obey R1, so the wire protocol is compatible.)
 //  * Callers synchronize their streams before destroying a RoceCollective (the destructor raises `shutdown`, so an
 //    in-flight kernel exits instead of hanging, but its output is then undefined).
 //  * After a fault (GPU doorbell timeout, proxy / transport error) the communicator is dead: every later collective
@@ -46,79 +70,138 @@ namespace stator {
 
 namespace roce {
 
-inline constexpr uint32_t kRoceSlots           = 2;                    // ping-pong staging slots (seq & 1)
-inline constexpr uint64_t kRoceDefaultStaging  = 16ULL << 20;          // 16 MiB per direction (2 x 8 MiB slots)
-inline constexpr uint64_t kRoceMinStaging      = 8ULL << 10;           // 2 x 4 KiB slots
+inline constexpr uint32_t kRoceSlots           = 4;                    // staging slots (seq % kRoceSlots)
+inline constexpr uint32_t kRoceMaxInFlight     = 2;                    // rung-but-unacked chunks (lookahead 1)
+inline constexpr uint64_t kRoceDefaultStaging  = 16ULL << 20;          // 16 MiB per direction (4 x 4 MiB slots)
+inline constexpr uint64_t kRoceMinStaging      = kRoceSlots * 4096ULL; // 16 KiB = 4 x 4 KiB slots
 inline constexpr uint64_t kRoceMaxStaging      = 32ULL << 20;          // GB10 OOM safety cap (per direction / HCA)
 inline constexpr uint64_t kRoceStagingQuantum  = kRoceSlots * 4096ULL; // slots stay 4 KiB multiples
 inline constexpr uint64_t kRoceCtrlBytes       = 4096;                 // DoorbellCtrl page at the head of the block
 inline constexpr uint64_t kRoceInlineMaxBytes  = 4096;                 // IBV_SEND_INLINE regime (<= 4 KiB, <= HW cap)
-inline constexpr uint64_t kRoceStripeMinBytes  = 16384;                // dual-HCA 50/50 striping only above 16 KiB
+inline constexpr uint64_t kRoceStripeMinBytes  = 16384;                // multi-HCA striping only above 16 KiB
 inline constexpr uint64_t kRoceStripeAlign     = 64;                   // stripe split granularity
-inline constexpr uint32_t kRoceMaxHcas         = 2;
+inline constexpr uint32_t kRoceMaxHcas         = 4;
+inline constexpr uint64_t kRoceFastMinBytes    = 64ULL << 10;          // > 64 KiB: v24 multi-CTA pipeline
+inline constexpr uint32_t kRoceMaxCtas         = 48;                   // GB10 SM count: multi-CTA grid cap
+inline constexpr uint64_t kRoceBytesPerCta     = 32ULL << 10;          // multi-CTA work granule (512 thr x 64 B)
 
-// Collective op codes carried in RoceKernelParams::op and DoorbellCtrl::cmd_op.
-inline constexpr uint32_t kRoceOpSumBF16    = 1;
-inline constexpr uint32_t kRoceOpSumF32     = 2;
-inline constexpr uint32_t kRoceOpGatherBF16 = 3;
+static_assert((kRoceSlots & (kRoceSlots - 1)) == 0, "kRoceSlots must be a power of two (slot = seq & mask)");
+static_assert(kRoceSlots >= 2 * kRoceMaxInFlight, "R2: slot reuse distance must cover the peer's ring lag");
+static_assert(kRoceMinStaging % kRoceStagingQuantum == 0 && kRoceDefaultStaging % kRoceStagingQuantum == 0 &&
+                  kRoceMaxStaging % kRoceStagingQuantum == 0,
+              "staging bounds are quantum multiples");
+
+// Collective op codes carried in RoceKernelParams::op and RoceCmd::op.
+inline constexpr uint32_t kRoceOpSumBF16     = 1;
+inline constexpr uint32_t kRoceOpSumF32      = 2;
+inline constexpr uint32_t kRoceOpGatherBF16  = 3;
+inline constexpr uint32_t kRoceOpHcWriteBF16 = 4;  // BF16 sum + fused Hyper-Connection write (wire == kRoceOpSumBF16)
 
 // DoorbellCtrl::fault_code values (set by the GPU together with the sticky fault_flag).
 inline constexpr uint32_t kRoceFaultTimeout = 1;  // ack_seq did not arrive within the bounded timeout
 inline constexpr uint32_t kRoceFaultAborted = 2;  // proxy abort_flag / host shutdown observed while waiting
 
-// Mapped doorbell shared by the GPU kernel (PTX ld.acquire.sys / st.release.sys) and the CPU proxy (__atomic_*).
+// Per-slot doorbell command descriptor (GPU writes cmd[seq % kRoceSlots] with st.relaxed.sys before the req_seq release).
+struct RoceCmd {
+    uint64_t seq;         // sequence this descriptor belongs to (proxy checks == the seq it processes)
+    uint64_t nbytes;      // payload bytes in stage_send[slot]
+    uint32_t op;          // kRoceOp*
+    uint32_t slot;        // seq % kRoceSlots
+    uint32_t chunk_idx;   // chunk index within the current collective (diagnostics)
+    uint32_t num_chunks;  // chunks of the current collective (diagnostics)
+};
+static_assert(sizeof(RoceCmd) == 32, "RoceCmd is 32 B");
+static_assert(offsetof(RoceCmd, seq) == 0 && offsetof(RoceCmd, nbytes) == 8 && offsetof(RoceCmd, op) == 16 &&
+                  offsetof(RoceCmd, slot) == 20 && offsetof(RoceCmd, chunk_idx) == 24 &&
+                  offsetof(RoceCmd, num_chunks) == 28,
+              "RoceCmd layout");
+
+// Mapped doorbell shared by the GPU kernels (PTX ld.acquire.sys / st.release.sys) and the CPU proxy (__atomic_*).
 // Every group lives on its own 128 B line so GPU-written and CPU-written fields never false-share.
 struct alignas(128) DoorbellCtrl {
-    // Line 0 — GPU -> proxy doorbell (written by kernel thread 0, read by the proxy).
-    uint64_t req_seq;          // last rung chunk sequence (monotonic, st.release.sys)
-    uint64_t cmd_nbytes;       // payload bytes in stage_send[cmd_slot]
-    uint32_t cmd_op;           // kRoceOp*
-    uint32_t cmd_slot;         // req_seq % kRoceSlots
-    uint32_t cmd_chunk_idx;    // chunk index within the current collective
-    uint32_t cmd_num_chunks;   // chunks of the current collective
-    uint8_t  pad0[96];
-    // Line 1 — proxy -> GPU completion.
+    // Line 0 — GPU -> proxy doorbell (written by the ringing thread, read by the proxy).
+    uint64_t req_seq;                        // last rung chunk sequence (monotonic, st.release.sys)
+    uint8_t  pad0[120];
+    // Line 1 — per-slot command descriptors (GPU writes, proxy reads after acquiring req_seq).
+    alignas(128) RoceCmd cmd[kRoceSlots];
+    // Line 2 — proxy -> GPU completion.
     alignas(128) uint64_t ack_seq;
-    uint8_t  pad1[120];
-    // Line 2 — host control flags (host writes, GPU polls).
-    alignas(128) uint32_t shutdown;    // destructor: in-flight kernels bail out
-    uint32_t abort_flag;               // proxy / transport failure
     uint8_t  pad2[120];
-    // Line 3 — GPU-owned state (GPU writes, host reads for diagnostics).
-    alignas(128) uint64_t dev_seq;     // last completed sequence (next ring uses dev_seq + 1)
-    uint64_t fault_seq;                // sequence that faulted
-    uint32_t fault_flag;               // sticky: 1 after a GPU-side fault
-    uint32_t fault_code;               // kRoceFault*
-    uint8_t  pad3[104];
+    // Line 3 — host control flags (host writes, GPU polls).
+    alignas(128) uint32_t shutdown;          // destructor: in-flight kernels bail out
+    uint32_t abort_flag;                     // proxy / transport failure
+    uint8_t  pad3[120];
+    // Line 4 — GPU-owned state (GPU writes, host reads for diagnostics).
+    alignas(128) uint64_t dev_seq;           // last acknowledged sequence (every seq derivation starts here)
+    uint64_t fault_seq;                      // sequence that faulted
+    uint32_t fault_flag;                     // sticky: 1 after a GPU-side fault
+    uint32_t fault_code;                     // kRoceFault*
+    uint8_t  pad4[104];
 };
-static_assert(sizeof(DoorbellCtrl) == 512, "DoorbellCtrl is 4 x 128 B lines");
+static_assert(alignof(DoorbellCtrl) == 128, "DoorbellCtrl is cache-line (128 B) aligned");
+static_assert(sizeof(DoorbellCtrl) == 640, "DoorbellCtrl is 5 x 128 B lines");
+static_assert(sizeof(RoceCmd) * kRoceSlots == 128, "per-slot descriptors fill exactly one line");
 static_assert(offsetof(DoorbellCtrl, req_seq) == 0, "doorbell line");
-static_assert(offsetof(DoorbellCtrl, ack_seq) == 128, "ack line");
-static_assert(offsetof(DoorbellCtrl, shutdown) == 256, "host control line");
-static_assert(offsetof(DoorbellCtrl, dev_seq) == 384, "GPU state line");
-static_assert(kRoceCtrlBytes >= sizeof(DoorbellCtrl), "ctrl page holds the doorbell");
+static_assert(offsetof(DoorbellCtrl, cmd) == 128, "descriptor line");
+static_assert(offsetof(DoorbellCtrl, ack_seq) == 256, "ack line");
+static_assert(offsetof(DoorbellCtrl, shutdown) == 384 && offsetof(DoorbellCtrl, abort_flag) == 388,
+              "host control line");
+static_assert(offsetof(DoorbellCtrl, dev_seq) == 512 && offsetof(DoorbellCtrl, fault_seq) == 520 &&
+                  offsetof(DoorbellCtrl, fault_flag) == 528 && offsetof(DoorbellCtrl, fault_code) == 532,
+              "GPU state line");
+static_assert(kRoceCtrlBytes >= sizeof(DoorbellCtrl) && kRoceCtrlBytes % 128 == 0, "ctrl page holds the doorbell");
+
+// Fused Hyper-Connection write (kRoceOpHcWriteBF16), strides resolved on the host (never 0):
+//   y_red[i] = rank-0-first BF16 sum (written to dst[i] unless y_discard), r = i / d_model, d = i % d_model,
+//   X[r * x_row_stride + s * d_model + d] = rA(X + rA(y_red * inj[r * inj_stride + s])) for s < hc_count
+// with qw4_hc_write's exact arithmetic (__fmul_rn / __fadd_rn, RNE with NaN quieting).
+struct RoceHcParams {
+    uint16_t*       x            = nullptr;  // BF16 bits, updated in place
+    const uint16_t* inj          = nullptr;  // BF16 bits
+    uint32_t        d_model      = 0;
+    uint32_t        hc_count     = 0;
+    uint32_t        x_row_stride = 0;
+    uint32_t        inj_stride   = 0;
+    uint32_t        y_discard    = 0;        // 1: the reduced y is not written back
+    uint32_t        reserved     = 0;
+};
 
 // Fixed kernel arguments (identical on every CUDA-graph replay; the sequence lives in DoorbellCtrl::dev_seq).
 struct RoceKernelParams {
-    const void*   src        = nullptr;  // local input (count elements)
-    void*         dst        = nullptr;  // output (all-reduce: count elements, may == src; gather: 2 * count)
-    uint64_t      count      = 0;        // elements contributed per rank
-    uint8_t*      stage_send = nullptr;  // device-mapped stage_send base (kRoceSlots * slot_bytes)
-    const uint8_t* stage_recv = nullptr; // device-mapped stage_recv base
-    DoorbellCtrl* ctrl       = nullptr;  // device-mapped doorbell
-    uint64_t      slot_bytes = 0;        // bytes per slot (multiple of 4096)
-    uint64_t      timeout_ns = 0;        // bounded ack wait
-    uint32_t      op         = 0;        // kRoceOp*
-    int32_t       rank       = 0;        // 0 or 1
+    const void*    src        = nullptr;  // local input (count elements)
+    void*          dst        = nullptr;  // output (all-reduce: count elements, may == src; gather: 2 * count)
+    uint64_t       count      = 0;        // elements contributed per rank
+    uint8_t*       stage_send = nullptr;  // device-mapped stage_send base (kRoceSlots * slot_bytes)
+    const uint8_t* stage_recv = nullptr;  // device-mapped stage_recv base
+    DoorbellCtrl*  ctrl       = nullptr;  // device-mapped doorbell
+    uint32_t*      ticket     = nullptr;  // device-memory last-CTA ticket (0 between launches); pipeline only
+    uint64_t       slot_bytes = 0;        // bytes per slot (multiple of 4096)
+    uint64_t       timeout_ns = 0;        // bounded ack wait
+    uint32_t       op         = 0;        // kRoceOp*
+    int32_t        rank       = 0;        // 0 or 1
+    uint32_t       fast       = 0;        // 1: v24 multi-CTA pipeline for payloads > kRoceFastMinBytes
+    uint32_t       reserved   = 0;
+    RoceHcParams   hc{};                  // kRoceOpHcWriteBF16 only
 };
 
-// Launches the single-CTA `st_roce_*_exact` kernel on `stream` (cudaStream_t). No sync / copy / allocation:
-// CUDA-graph capturable. Defined in collective_roce_exact.cu (CUDA builds only).
+// Element size of an op's wire payload (F32: 4, BF16 / gather / hc_write: 2).
+constexpr uint64_t op_elem_bytes(uint32_t op) noexcept { return op == kRoceOpSumF32 ? 4u : 2u; }
+// v24 path selection: multi-CTA pipeline iff fast mode is on and the per-rank payload exceeds 64 KiB.
+constexpr bool use_pipeline(uint64_t nbytes, bool fast) noexcept { return fast && nbytes > kRoceFastMinBytes; }
+// Grid size of a multi-CTA stage / combine over `nbytes`: ceil(nbytes / 32 KiB) clamped to [1, kRoceMaxCtas].
+constexpr uint32_t pipeline_ctas(uint64_t nbytes) noexcept {
+    const uint64_t g = (nbytes + kRoceBytesPerCta - 1) / kRoceBytesPerCta;
+    return g == 0 ? 1u : (g > kRoceMaxCtas ? kRoceMaxCtas : static_cast<uint32_t>(g));
+}
+
+// Launches the collective on `stream` (cudaStream_t): the single-CTA `st_roce_*_exact` kernel, or (p.fast and
+// payload > 64 KiB) the multi-CTA pipeline. No sync / copy / allocation: CUDA-graph capturable. Defined in
+// collective_roce_exact.cu (CUDA builds only).
 Status launch_roce_collective(const RoceKernelParams& p, void* stream);
 
-// Forces the (lazily loaded) st_roce_* kernels to load now (cudaFuncGetAttributes). Called by RoceCollective::create
-// before the rendezvous so no first-launch module load can ever happen while a peer kernel spins in the same context.
-// Defined in collective_roce_exact.cu (CUDA builds only).
+// Forces every (lazily loaded) st_roce_* kernel — v23 single-CTA and v24 pipeline — to load now
+// (cudaFuncGetAttributes). Called by RoceCollective::create before the rendezvous so no first-launch module load can
+// ever happen while a peer kernel spins in the same context. Defined in collective_roce_exact.cu (CUDA builds only).
 Status preload_roce_kernels();
 
 // Extra knobs not carried by RoceConfig (create_roce uses options_from_env()).
@@ -126,7 +209,7 @@ struct RoceOptions {
     uint64_t staging_bytes      = kRoceDefaultStaging;  // per-direction region, kRoceSlots slots, <= 32 MiB
     uint32_t connect_timeout_ms = 120000;               // rendezvous (TCP accept / connect retry, loopback join)
     uint32_t op_timeout_ms      = 60000;                // GPU ack wait + proxy peer wait
-    bool     stripe             = true;                 // dual-HCA 50/50 striping (> 16 KiB)
+    bool     stripe             = true;                 // multi-HCA striping (> 16 KiB)
     int      gid_index          = -1;                   // RoCEv2 GID index override (-1 = auto)
 };
 
@@ -137,10 +220,13 @@ bool env_flag_set(const char* name) noexcept;
 bool roce_v23_enabled() noexcept;
 // STATOR_NO_V23_ROCE_STRIPE=1 forces the single-HCA data path.
 bool roce_stripe_enabled() noexcept;
+// Live rollback (re-read on every collective call, never cached): STATOR_NO_V24_ROCE_FAST=1 restores the v23 1-CTA
+// synchronous kernel for every payload size and makes all_reduce_bf16_hc_write return Unsupported.
+bool roce_v24_fast_enabled() noexcept;
 // Defaults overridden by STATOR_ROCE_STAGING_BYTES, STATOR_ROCE_TIMEOUT_MS, STATOR_ROCE_CONNECT_TIMEOUT_MS,
 // STATOR_ROCE_GID_INDEX and STATOR_NO_V23_ROCE_STRIPE.
 RoceOptions options_from_env();
-// "a,b" -> {"a","b"} (whitespace trimmed). 1..2 unique non-empty names, else InvalidArgument.
+// "a,b,..." -> {"a","b",...} (whitespace trimmed). 1..kRoceMaxHcas unique non-empty names, else InvalidArgument.
 Status parse_hca_list(std::string_view list, std::vector<std::string>* out);
 // Port-1 fallback of a port-0 HCA name ("rocep1s0f0" -> "rocep1s0f1"); empty when there is none.
 std::string fallback_hca_name(std::string_view name);
@@ -148,10 +234,11 @@ std::string fallback_hca_name(std::string_view name);
 Status validate_config(const RoceConfig& cfg, const RoceOptions& opt);
 
 struct StripePlan {
-    uint32_t parts      = 0;      // 0 (nothing to send), 1 (HCA 0) or 2 (HCA 0 + HCA 1)
-    uint64_t len[2]     = {0, 0}; // bytes per part; part 1 starts at offset len[0]
+    uint32_t parts              = 0;   // 0 (nothing to send) or 1..kRoceMaxHcas (HCA 0 .. parts-1)
+    uint64_t len[kRoceMaxHcas]  = {};  // bytes per part; part p starts at len[0] + ... + len[p-1]
 };
-// <= 16 KiB (or 1 HCA / striping off): single HCA 0. Otherwise half0 = (nbytes / 2) & ~63, half1 = rest.
+// <= 16 KiB (or 1 HCA / striping off): single HCA 0. Otherwise parts = min(num_hcas, 4) and every part but the last
+// gets (nbytes / parts) & ~63 bytes, the last part the rest (64 B aligned offsets, remainder on the last HCA).
 StripePlan plan_stripes(uint64_t nbytes, uint32_t num_hcas, bool stripe_enabled) noexcept;
 // IBV_SEND_INLINE iff nbytes <= 4 KiB and nbytes <= the QP's actual max_inline_data.
 bool use_inline(uint64_t nbytes, uint32_t max_inline_data) noexcept;
@@ -211,6 +298,10 @@ public:
     bool is_distributed() const noexcept override { return true; }
 
     Status all_reduce_bf16(const BufferView& buf, size_t count, CudaStream& stream) override;
+    // Fused in-place BF16 all-reduce of y [rows, d_model] (y_stride 0 or d_model) + Hyper-Connection write, bitwise
+    // identical to all_reduce_bf16(y, rows * d_model) followed by qw4_hc_write. Unsupported under
+    // STATOR_NO_V24_ROCE_FAST=1 (callers fall back to the unfused pair). rows == 0 or d_model == 0: no-op.
+    Status all_reduce_bf16_hc_write(const BufferView& y, const CollectiveHcWrite& hc, CudaStream& stream) override;
     Status all_reduce_f32(const BufferView& buf, size_t count, CudaStream& stream) override;
     Status all_gather_bf16(const BufferView& send_buf, const BufferView& recv_buf, size_t send_count,
                            CudaStream& stream) override;
@@ -237,7 +328,8 @@ public:
 
 private:
     explicit RoceCollective(std::unique_ptr<Impl> impl);
-    Status submit(uint32_t op, const BufferView& src, const BufferView& dst, size_t count, CudaStream& stream);
+    Status submit(uint32_t op, const BufferView& src, const BufferView& dst, size_t count, CudaStream& stream,
+                  const roce::RoceHcParams* hc = nullptr);
 
     std::unique_ptr<Impl> impl_;
 };

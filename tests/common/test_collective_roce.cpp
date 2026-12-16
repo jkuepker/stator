@@ -1,13 +1,18 @@
 // tests/common/test_collective_roce.cpp — unit tests for the TP=2 RoceCollective (src/cuda/collective_roce.*).
 //
-// Sections 1-6 never touch a GPU and always run: pure helpers (HCA list parsing / fallback, stripe plan, inline
-// threshold, RoCEv2 GID scoring, env rollback flags), RoceConfig / RoceOptions validation, the non-IB `Unsupported`
-// contract, the TCP control plane on 127.0.0.1 (rendezvous, barrier, broadcast, full-duplex exchange, mismatch and
-// timeout handling) and the in-process loopback bus (two threads: barrier, broadcast_bytes root 0 / root 1 over
-// 0 B .. 1 MiB, teardown, port reuse, duplicate-rank / timeout / staging-mismatch errors). Without a device the
-// staging falls back to plain host memory, so the loopback control plane is still exercised.
-// Section 7 runs GPU all_reduce / all_gather sanity (multi-chunk, in-place and out-of-place) when a CudaDevice is
-// available; otherwise the binary exits 77 after the host sections passed.
+// Sections 1-6 never touch a GPU and always run: pure helpers (HCA list parsing 1..4 HCAs / fallback, 1..4-way stripe
+// plan, v24 pipeline thresholds / grid sizing, DoorbellCtrl layout static_asserts, inline threshold, RoCEv2 GID
+// scoring, env rollback flags incl. live STATOR_NO_V24_ROCE_FAST toggling), RoceConfig / RoceOptions validation
+// (16 KiB staging quantum), the non-IB `Unsupported` contract, the TCP control plane on 127.0.0.1 (rendezvous,
+// barrier, broadcast, full-duplex exchange, mismatch and timeout handling), the in-process loopback bus (two threads:
+// barrier, broadcast_bytes root 0 / root 1 over 0 B .. 1 MiB, teardown, port reuse, duplicate-rank / timeout /
+// staging-mismatch errors) and the all_reduce_bf16_hc_write argument contract. Without a device the staging falls back
+// to plain host memory, so the loopback control plane is still exercised.
+// Section 7 runs GPU all_reduce / all_gather sanity (multi-chunk, in-place and out-of-place) and section 8 the v24
+// suite (fused hc_write bitwise == all_reduce_bf16 + qw4_hc_write reference for hc_count 1..4, odd / padded shapes,
+// y_discard, rows 0..40, single-CTA <= 64 KiB and multi-CTA pipeline > 64 KiB with up to 49 chunks on a 4-slot ring;
+// STATOR_NO_V24_ROCE_FAST=1 rollback bitwise parity) when a CudaDevice is available; otherwise the binary exits 77
+// after the host sections passed.
 
 #include "cuda/collective_roce.hpp"
 #include "cuda/cuda_internal.hpp"
@@ -15,11 +20,13 @@
 #include "stator/cuda_ctx.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -50,6 +57,26 @@ namespace {
 
 constexpr uint64_t kKiB = 1024;
 constexpr uint64_t kMiB = 1024 * 1024;
+
+// ---- v24 layout / geometry proofs (DoorbellCtrl is shared by GPU PTX, the CPU proxy and the host emulation) ----
+static_assert(sizeof(roce::DoorbellCtrl) == 640 && alignof(roce::DoorbellCtrl) == 128, "5 x 128 B lines");
+static_assert(offsetof(roce::DoorbellCtrl, req_seq) == 0 && offsetof(roce::DoorbellCtrl, cmd) == 128 &&
+                  offsetof(roce::DoorbellCtrl, ack_seq) == 256 && offsetof(roce::DoorbellCtrl, shutdown) == 384 &&
+                  offsetof(roce::DoorbellCtrl, abort_flag) == 388 && offsetof(roce::DoorbellCtrl, dev_seq) == 512 &&
+                  offsetof(roce::DoorbellCtrl, fault_seq) == 520 && offsetof(roce::DoorbellCtrl, fault_flag) == 528 &&
+                  offsetof(roce::DoorbellCtrl, fault_code) == 532,
+              "DoorbellCtrl field offsets");
+static_assert(offsetof(roce::DoorbellCtrl, cmd) % 128 == 0 && offsetof(roce::DoorbellCtrl, ack_seq) % 128 == 0 &&
+                  offsetof(roce::DoorbellCtrl, shutdown) % 128 == 0 && offsetof(roce::DoorbellCtrl, dev_seq) % 128 == 0,
+              "GPU-written and CPU-written groups never share a 128 B line");
+static_assert(sizeof(roce::RoceCmd) == 32 && sizeof(roce::RoceCmd) * roce::kRoceSlots == 128, "one descriptor line");
+static_assert(roce::kRoceSlots == 4 && roce::kRoceMaxInFlight == 2 && roce::kRoceSlots >= 2 * roce::kRoceMaxInFlight,
+              "4-slot ring, lookahead 1");
+static_assert(roce::kRoceMaxHcas == 4 && roce::kRoceMinStaging == 16 * kKiB && roce::kRoceStagingQuantum == 16 * kKiB,
+              "v24 geometry");
+static_assert(roce::kRoceDefaultStaging / roce::kRoceSlots == 4 * kMiB && roce::kRoceDefaultStaging <= 32 * kMiB,
+              "default: 4 x 4 MiB slots, OOM-safe");
+static_assert(roce::kRoceFastMinBytes == 64 * kKiB && roce::kRoceMaxCtas == 48, "v24 thresholds");
 
 // Scoped environment override (restores the previous value).
 class EnvGuard {
@@ -151,8 +178,16 @@ void test_pure_helpers() {
     CHECK(roce::parse_hca_list(" ", &h).code == ErrorCode::InvalidArgument);
     CHECK(roce::parse_hca_list("a,,b", &h).code == ErrorCode::InvalidArgument);
     CHECK(roce::parse_hca_list("a,", &h).code == ErrorCode::InvalidArgument);
-    CHECK(roce::parse_hca_list("a,b,c", &h).code == ErrorCode::InvalidArgument);
+    // v24: up to 4 HCAs, every pair unique.
+    CHECK_OK(roce::parse_hca_list("a,b,c", &h));
+    CHECK(h.size() == 3 && h[0] == "a" && h[2] == "c");
+    CHECK_OK(roce::parse_hca_list("rocep1s0f0, roceP2p1s0f0 ,rocep1s0f1,\troceP2p1s0f1", &h));
+    CHECK(h.size() == 4 && h[1] == "roceP2p1s0f0" && h[2] == "rocep1s0f1" && h[3] == "roceP2p1s0f1");
+    CHECK(roce::parse_hca_list("a,b,c,d,e", &h).code == ErrorCode::InvalidArgument);
     CHECK(roce::parse_hca_list("a,a", &h).code == ErrorCode::InvalidArgument);
+    CHECK(roce::parse_hca_list("a,b,a", &h).code == ErrorCode::InvalidArgument);
+    CHECK(roce::parse_hca_list("a,b,c,b", &h).code == ErrorCode::InvalidArgument);
+    CHECK(roce::parse_hca_list("a,b,c,c", &h).code == ErrorCode::InvalidArgument);
     CHECK(roce::parse_hca_list("a", nullptr).code == ErrorCode::InvalidArgument);
 
     CHECK(roce::fallback_hca_name("rocep1s0f0") == "rocep1s0f1");
@@ -179,6 +214,66 @@ void test_pure_helpers() {
     for (uint64_t n = 16385; n < 16385 + 300; ++n) {
         p = roce::plan_stripes(n, 2, true);
         CHECK(p.parts == 2 && p.len[0] % 64 == 0 && p.len[0] + p.len[1] == n && p.len[0] > 0 && p.len[1] > 0);
+    }
+    // v24 3 / 4 HCAs: every part but the last gets (n / parts) & ~63, the last the remainder; <= 16 KiB stays 1-HCA.
+    p = roce::plan_stripes(16384, 4, true);
+    CHECK(p.parts == 1 && p.len[0] == 16384);
+    p = roce::plan_stripes(4096, 3, true);
+    CHECK(p.parts == 1 && p.len[0] == 4096);
+    p = roce::plan_stripes(16385, 4, true);
+    CHECK(p.parts == 4 && p.len[0] == 4096 && p.len[1] == 4096 && p.len[2] == 4096 && p.len[3] == 4097);
+    p = roce::plan_stripes(16385, 3, true);
+    CHECK(p.parts == 3 && p.len[0] == 5440 && p.len[1] == 5440 && p.len[2] == 5505);
+    p = roce::plan_stripes(16 * kMiB, 4, true);
+    CHECK(p.parts == 4 && p.len[0] == 4 * kMiB && p.len[1] == 4 * kMiB && p.len[2] == 4 * kMiB && p.len[3] == 4 * kMiB);
+    p = roce::plan_stripes(12 * kMiB, 3, true);
+    CHECK(p.parts == 3 && p.len[0] == 4 * kMiB && p.len[1] == 4 * kMiB && p.len[2] == 4 * kMiB);
+    p = roce::plan_stripes(16 * kMiB, 4, false);
+    CHECK(p.parts == 1 && p.len[0] == 16 * kMiB);
+    p = roce::plan_stripes(16 * kMiB, 9, true);  // more HCAs than supported: clamped to kRoceMaxHcas
+    CHECK(p.parts == roce::kRoceMaxHcas && p.len[0] == 4 * kMiB);
+    p = roce::plan_stripes(0, 4, true);
+    CHECK(p.parts == 0);
+    {
+        const uint64_t sizes[] = {16385, 16386, 16447, 16448, 16449, 20000, 65535, 65536, 65537,
+                                  kMiB - 1, kMiB + 63, 4 * kMiB - 7, 4 * kMiB, 8 * kMiB + 1};
+        for (uint32_t ways = 2; ways <= roce::kRoceMaxHcas; ++ways) {
+            for (const uint64_t base : sizes) {
+                for (uint64_t d = 0; d < 70; ++d) {
+                    const uint64_t n = base + d;
+                    p = roce::plan_stripes(n, ways, true);
+                    CHECK(p.parts == ways);
+                    uint64_t sum = 0;
+                    for (uint32_t i = 0; i < ways; ++i) {
+                        CHECK(p.len[i] > 0);
+                        if (i + 1 < ways) CHECK(p.len[i] % roce::kRoceStripeAlign == 0 && p.len[i] == p.len[0]);
+                        sum += p.len[i];
+                    }
+                    CHECK(sum == n);
+                    CHECK(p.len[ways - 1] >= p.len[0] && p.len[ways - 1] - p.len[0] < roce::kRoceStripeAlign * ways);
+                    for (uint32_t i = ways; i < roce::kRoceMaxHcas; ++i) CHECK(p.len[i] == 0);
+                }
+            }
+        }
+    }
+
+    // v24 path selection + multi-CTA grid sizing.
+    CHECK(!roce::use_pipeline(64 * kKiB, true) && roce::use_pipeline(64 * kKiB + 2, true));
+    CHECK(!roce::use_pipeline(16 * kMiB, false) && !roce::use_pipeline(0, true));
+    CHECK(roce::pipeline_ctas(0) == 1 && roce::pipeline_ctas(1) == 1 && roce::pipeline_ctas(32 * kKiB) == 1);
+    CHECK(roce::pipeline_ctas(32 * kKiB + 1) == 2 && roce::pipeline_ctas(64 * kKiB + 2) == 3);
+    CHECK(roce::pipeline_ctas(4 * kMiB) == roce::kRoceMaxCtas && roce::pipeline_ctas(UINT64_MAX / 2) == 48);
+    CHECK(roce::op_elem_bytes(roce::kRoceOpSumF32) == 4 && roce::op_elem_bytes(roce::kRoceOpSumBF16) == 2 &&
+          roce::op_elem_bytes(roce::kRoceOpGatherBF16) == 2 && roce::op_elem_bytes(roce::kRoceOpHcWriteBF16) == 2);
+
+    // DoorbellCtrl: value-initialized doorbell is all zero (alloc_staging placement-news it into a memset page).
+    {
+        alignas(128) static unsigned char raw[sizeof(roce::DoorbellCtrl)];
+        std::memset(raw, 0xA5, sizeof(raw));
+        const roce::DoorbellCtrl* d = new (raw) roce::DoorbellCtrl();
+        CHECK(d->req_seq == 0 && d->ack_seq == 0 && d->dev_seq == 0 && d->fault_flag == 0 && d->abort_flag == 0);
+        for (uint32_t s = 0; s < roce::kRoceSlots; ++s) CHECK(d->cmd[s].seq == 0 && d->cmd[s].nbytes == 0);
+        CHECK(reinterpret_cast<uintptr_t>(&d->cmd[1]) - reinterpret_cast<uintptr_t>(&d->cmd[0]) == 32);
     }
 
     // Inline: <= 4 KiB AND <= the QP's actual max_inline_data.
@@ -227,6 +322,27 @@ void test_pure_helpers() {
         EnvGuard g("STATOR_NO_V23_ROCE_STRIPE", "1");
         CHECK(!roce::roce_stripe_enabled());
         CHECK(!roce::options_from_env().stripe);
+    }
+    // STATOR_NO_V24_ROCE_FAST is re-read on every call (never cached): runtime setenv / unsetenv toggles it live.
+    {
+        EnvGuard g("STATOR_NO_V24_ROCE_FAST", nullptr);
+        CHECK(roce::roce_v24_fast_enabled());
+    }
+    {
+        EnvGuard g("STATOR_NO_V24_ROCE_FAST", "1");
+        CHECK(!roce::roce_v24_fast_enabled());
+        ::unsetenv("STATOR_NO_V24_ROCE_FAST");
+        CHECK(roce::roce_v24_fast_enabled());
+        ::setenv("STATOR_NO_V24_ROCE_FAST", "yes", 1);
+        CHECK(!roce::roce_v24_fast_enabled());
+    }
+    {
+        EnvGuard g("STATOR_NO_V24_ROCE_FAST", "0");
+        CHECK(roce::roce_v24_fast_enabled());
+    }
+    {
+        EnvGuard g("STATOR_NO_V24_ROCE_FAST", "");
+        CHECK(roce::roce_v24_fast_enabled());
     }
     {
         EnvGuard a("STATOR_ROCE_STAGING_BYTES", "65536");
@@ -282,9 +398,11 @@ void test_config_validation() {
     empty_addr_loop.master_addr = "";
     CHECK_OK(roce::validate_config(empty_addr_loop, ok_opt));  // loopback keys may be empty
 
+    // v24: kRoceSlots = 4 slots x 4 KiB multiples -> 16 KiB quantum, [16 KiB, 32 MiB].
     const uint64_t staging_cases[][2] = {
-        {0, 0}, {4096, 0}, {8 * kKiB, 1}, {12 * kKiB, 0}, {16 * kKiB, 1}, {64 * kKiB, 1},
-        {16 * kMiB, 1}, {32 * kMiB, 1}, {32 * kMiB + 8 * kKiB, 0}, {64 * kMiB, 0},
+        {0, 0},          {4096, 0},       {8 * kKiB, 0},   {12 * kKiB, 0},           {16 * kKiB, 1},
+        {24 * kKiB, 0},  {32 * kKiB, 1},  {48 * kKiB, 1},  {64 * kKiB, 1},           {16 * kMiB, 1},
+        {16 * kMiB + 8 * kKiB, 0},        {32 * kMiB, 1},  {32 * kMiB + 16 * kKiB, 0}, {64 * kMiB, 0},
     };
     for (const auto& sc : staging_cases) {
         roce::RoceOptions o = ok_opt;
@@ -307,7 +425,7 @@ void test_config_validation() {
     CHECK(CollectiveBackend::create_roce(bad, &cb).code == ErrorCode::InvalidArgument);
     CHECK(cb == nullptr);
     {
-        EnvGuard g("STATOR_ROCE_STAGING_BYTES", "4096");  // below the 8 KiB floor -> InvalidArgument
+        EnvGuard g("STATOR_ROCE_STAGING_BYTES", "4096");  // below the 16 KiB floor -> InvalidArgument
         CHECK(CollectiveBackend::create_roce(c, &cb).code == ErrorCode::InvalidArgument);
     }
     {
@@ -427,7 +545,7 @@ void test_loopback_control() {
     for (int r = 0; r < 2; ++r) {
         CHECK(p.c[r]->rank() == r && p.c[r]->world_size() == 2 && p.c[r]->is_distributed());
         CHECK(p.c[r]->loopback() && p.c[r]->num_hcas() == 0 && p.c[r]->hca_names().empty());
-        CHECK(p.c[r]->slot_bytes() == 32 * kKiB && p.c[r]->healthy() && p.c[r]->completed_seq() == 0);
+        CHECK(p.c[r]->slot_bytes() == 64 * kKiB / roce::kRoceSlots && p.c[r]->healthy() && p.c[r]->completed_seq() == 0);
         CHECK(p.c[r]->last_error().empty());
     }
     for (int i = 0; i < 20; ++i) {
@@ -598,6 +716,62 @@ void test_no_gpu_contract() {
                   ErrorCode::InvalidArgument);
         }
         CHECK(c.all_reduce(fake, fake, 4, DType::F16, ns).code == ErrorCode::Unsupported);
+
+        // all_reduce_bf16_hc_write argument contract (every failure is returned before anything is rung).
+        // Valid base: rows 2, d_model 8, hc 4 -> X [0, 128 B), inj [2048, 2064 B), y [3072, 3104 B).
+        CollectiveHcWrite hw;
+        hw.x        = fake.slice(0, 2048);
+        hw.inj      = fake.slice(2048, 256);
+        hw.rows     = 2;
+        hw.d_model  = 8;
+        hw.hc_count = 4;
+        const BufferView y = fake.slice(3072, 64);
+        CollectiveBackend& cb = c;  // virtual dispatch reaches the RoCE override (not the base Unsupported stub)
+        auto hcw = [&](const BufferView& yv, const CollectiveHcWrite& w) { return cb.all_reduce_bf16_hc_write(yv, w, ns); };
+        CollectiveHcWrite bad_hw = hw;
+        bad_hw.hc_count = 0;
+        CHECK(hcw(y, bad_hw).code == ErrorCode::InvalidArgument);
+        bad_hw = hw;
+        bad_hw.y_stride = 9;  // padded y is not supported (the reduced y is contiguous)
+        CHECK(hcw(y, bad_hw).code == ErrorCode::InvalidArgument);
+        bad_hw = hw;
+        bad_hw.x_row_stride = 31;  // < hc_count * d_model: rows would overlap
+        CHECK(hcw(y, bad_hw).code == ErrorCode::InvalidArgument);
+        bad_hw = hw;
+        bad_hw.inj_stride = 3;  // < hc_count
+        CHECK(hcw(y, bad_hw).code == ErrorCode::InvalidArgument);
+        CHECK(hcw(BufferView{}, hw).code == ErrorCode::InvalidArgument);
+        CHECK(hcw(fake.slice(3072, 30), hw).code == ErrorCode::InvalidArgument);  // y < rows * d_model
+        CHECK(hcw(fake.slice(3073, 32), hw).code == ErrorCode::InvalidArgument);  // y misaligned
+        bad_hw   = hw;
+        bad_hw.x = fake.slice(0, 126);  // X extent is 64 elements = 128 B
+        CHECK(hcw(y, bad_hw).code == ErrorCode::InvalidArgument);
+        bad_hw   = hw;
+        bad_hw.x = fake.slice(1, 2048);
+        CHECK(hcw(y, bad_hw).code == ErrorCode::InvalidArgument);  // X misaligned
+        bad_hw     = hw;
+        bad_hw.inj = fake.slice(2048, 14);  // inj extent is 8 elements = 16 B
+        CHECK(hcw(y, bad_hw).code == ErrorCode::InvalidArgument);
+        CHECK(hcw(fake.slice(64, 64), hw).code == ErrorCode::InvalidArgument);    // y inside X
+        bad_hw     = hw;
+        bad_hw.inj = fake.slice(96, 64);  // inj inside X
+        CHECK(hcw(y, bad_hw).code == ErrorCode::InvalidArgument);
+        CHECK(hcw(fake.slice(2056, 64), hw).code == ErrorCode::InvalidArgument);  // y overlaps inj (y written)
+        // Empty shapes are a no-op on both ranks (like count == 0), even with empty buffers.
+        CollectiveHcWrite empty;
+        empty.hc_count = 4;
+        empty.d_model  = 2048;
+        CHECK_OK(hcw(BufferView{}, empty));  // rows == 0
+        empty.rows    = 16;
+        empty.d_model = 0;
+        CHECK_OK(hcw(BufferView{}, empty));  // d_model == 0
+        // Live rollback: Unsupported before any other check (callers fall back to all_reduce_bf16 + hc_write).
+        {
+            EnvGuard g("STATOR_NO_V24_ROCE_FAST", "1");
+            CHECK(hcw(y, hw).code == ErrorCode::Unsupported);
+            CHECK(hcw(BufferView{}, empty).code == ErrorCode::Unsupported);
+            CHECK(hcw(y, bad_hw).code == ErrorCode::Unsupported);
+        }
         CHECK(c.healthy() && c.completed_seq() == 0);
     }
     if (p.c[0]->gpu_ready()) {
@@ -609,6 +783,15 @@ void test_no_gpu_contract() {
     CHECK(p.c[1]->all_reduce_bf16(fake, 2048, ns).code == ErrorCode::Unsupported);
     CHECK(p.c[0]->all_gather_bf16(fake.slice(0, 1024), fake.slice(0, 4096), 512, ns).code ==
           ErrorCode::Unsupported);  // rank 0 in-place gather is valid -> reaches the GPU-mapping check
+    {
+        CollectiveHcWrite hw;
+        hw.x        = fake.slice(0, 2048);
+        hw.inj      = fake.slice(2048, 256);
+        hw.rows     = 2;
+        hw.d_model  = 8;
+        hw.hc_count = 4;
+        CHECK(p.c[1]->all_reduce_bf16_hc_write(fake.slice(3072, 64), hw, ns).code == ErrorCode::Unsupported);
+    }
     std::printf("  -> PASS (staging not GPU-mapped: collectives report Unsupported)\n");
 }
 
@@ -617,8 +800,9 @@ void test_no_gpu_contract() {
 // ================================================================================================
 void test_loopback_gpu(CudaDevice& dev) {
     std::printf("[TEST 7] loopback GPU all_reduce f32 / bf16, all_gather bf16, out-of-place, multi-chunk...\n");
-    // 8 KiB staging -> 4 KiB slots: 1024 f32 / 2048 bf16 elements per chunk, so n = 5000 spans several chunks.
-    Pair p = make_pair(40400, test_opts(8 * kKiB));
+    // 16 KiB staging -> 4 x 4 KiB slots: 1024 f32 / 2048 bf16 elements per chunk, so n = 5000 spans several chunks
+    // (payloads <= 64 KiB: single-CTA path; the slot index wraps the 4-slot ring every 4 chunks).
+    Pair p = make_pair(40400, test_opts(16 * kKiB));
     CHECK(p.c[0]->gpu_ready() && p.c[1]->gpu_ready());
     constexpr size_t n = 5000;
     uint64_t         seq_after[2] = {0, 0};
@@ -714,6 +898,310 @@ void test_loopback_gpu(CudaDevice& dev) {
     std::printf("  -> PASS\n");
 }
 
+// ================================================================================================
+// 8. v24: fused all_reduce_bf16_hc_write, multi-CTA pipeline (> 64 KiB, >= 9 chunks), STATOR_NO_V24_ROCE_FAST
+// ================================================================================================
+float h_bf2f(uint16_t b) {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float          f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+uint32_t h_f32_bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+// __float2bfloat16_rn (the all-reduce sum rounding): RNE, canonical NaN.
+uint16_t h_f2bf_rn(float f) {
+    uint32_t u = h_f32_bits(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FFFu;
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+// qw4_f2bf (the HcWrite rounding): RNE, NaN quieted with its payload.
+uint16_t h_f2bf_q(float f) {
+    uint32_t u = h_f32_bits(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+uint16_t h_bf16_sum(uint16_t r0, uint16_t r1) { return h_f2bf_rn(h_bf2f(r0) + h_bf2f(r1)); }
+// qw4_hc_write_elem: X <- rA(X + rA(y * inj)).
+uint16_t h_hc_elem(uint16_t x, float y, float inj) {
+    const float t = h_bf2f(h_f2bf_q(y * inj));
+    return h_f2bf_q(h_bf2f(x) + t);
+}
+
+struct Xs {
+    uint32_t s;
+    uint32_t next() {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        return s;
+    }
+};
+// Finite BF16, |x| in [2^-7, 2^8), random sign, 1/16 signed zeros: exercises RNE in sums and products (no NaN, no
+// subnormal products), so the host reference is bit-exact against the GPU.
+uint16_t rand_bf16(Xs& x) {
+    const uint32_t v = x.next();
+    if ((v & 15u) == 0u) return (v & 16u) != 0u ? 0x8000u : 0u;
+    const uint32_t sign = (v >> 31) << 15;
+    const uint32_t ex   = 120u + ((v >> 8) % 15u);
+    const uint32_t man  = (v >> 16) & 0x7Fu;
+    return static_cast<uint16_t>(sign | (ex << 7) | man);
+}
+uint32_t rand_f32_bits(Xs& x) {
+    const uint32_t v  = x.next();
+    const uint32_t ex = 100u + (x.next() % 51u);  // |x| ~ 2^-27 .. 2^24
+    return (v & 0x80000000u) | (ex << 23) | (v & 0x7FFFFFu);
+}
+
+constexpr uint64_t kV24Staging = 16 * kKiB;
+constexpr uint64_t kV24Slot    = kV24Staging / roce::kRoceSlots;  // 4 KiB: 2048 BF16 / 1024 F32 per chunk
+
+struct V24Rank {
+    std::unique_ptr<CudaStream> s;
+    CudaBuffer                  y, y2, x, inj, big, out;
+};
+
+struct HcCase {
+    uint32_t rows;
+    uint32_t d_model;
+    uint32_t hc_count;
+    uint32_t x_row_stride;  // 0 = hc_count * d_model
+    uint32_t inj_stride;    // 0 = hc_count
+    bool     y_discard;
+};
+
+template <class T>
+bool same_bits(const std::vector<T>& a, const std::vector<T>& b) {
+    return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+}
+
+// Fused hc_write vs the unfused pair (all_reduce_bf16 on the same partial y + host qw4_hc_write over its output),
+// both ranks, bitwise. X / inj are replicated (identical on both ranks), y is each rank's partial.
+void run_hc_case(Pair& p, V24Rank rk[2], const HcCase& hc, uint32_t salt) {
+    const uint64_t n      = static_cast<uint64_t>(hc.rows) * hc.d_model;
+    const uint64_t dm     = hc.d_model;
+    const uint64_t x_rs   = hc.x_row_stride != 0 ? hc.x_row_stride : static_cast<uint64_t>(hc.hc_count) * dm;
+    const uint64_t inj_s  = hc.inj_stride != 0 ? hc.inj_stride : hc.hc_count;
+    const uint64_t x_el   = hc.rows != 0 ? (hc.rows - 1u) * x_rs + static_cast<uint64_t>(hc.hc_count) * dm : 0;
+    const uint64_t inj_el = hc.rows != 0 ? (hc.rows - 1u) * inj_s + hc.hc_count : 0;
+    CHECK(n * 2 <= rk[0].y.size && x_el * 2 <= rk[0].x.size && inj_el * 2 <= rk[0].inj.size);
+    Xs rng{0x2545F491u ^ (salt * 0x9E3779B9u)};
+    std::vector<uint16_t> y_in[2] = {std::vector<uint16_t>(n), std::vector<uint16_t>(n)};
+    std::vector<uint16_t> x0(x_el), inj(inj_el);
+    for (int r = 0; r < 2; ++r) {
+        for (auto& v : y_in[r]) v = rand_bf16(rng);
+    }
+    for (auto& v : x0) v = rand_bf16(rng);
+    for (auto& v : inj) v = rand_bf16(rng);
+
+    std::vector<uint16_t> y_out[2], x_out[2], y_unfused[2];
+    uint64_t              seq0[2] = {0, 0}, seq1[2] = {0, 0};
+    on_both([&](int r) {
+        V24Rank&        k = rk[r];
+        RoceCollective& c = *p.c[r];
+        seq0[r]           = c.completed_seq();
+        y_out[r].assign(n, 0);
+        x_out[r].assign(x_el, 0);
+        y_unfused[r].assign(n, 0);
+        CollectiveHcWrite w;
+        w.x            = k.x.view();
+        w.inj          = k.inj.view();
+        w.rows         = hc.rows;
+        w.d_model      = hc.d_model;
+        w.hc_count     = hc.hc_count;
+        w.x_row_stride = hc.x_row_stride;
+        w.inj_stride   = hc.inj_stride;
+        w.y_stride     = (salt & 1u) != 0u ? hc.d_model : 0u;  // both spellings of a contiguous y
+        w.y_discard    = hc.y_discard;
+        if (n > 0) {
+            CHECK_OK(k.s->copy_h2d_async(k.y.view(), y_in[r].data(), n * 2));
+            CHECK_OK(k.s->copy_h2d_async(k.x.view(), x0.data(), x_el * 2));
+            CHECK_OK(k.s->copy_h2d_async(k.inj.view(), inj.data(), inj_el * 2));
+        }
+        CHECK_OK(c.all_reduce_bf16_hc_write(k.y.view(), w, *k.s));
+        if (n > 0) {
+            CHECK_OK(k.s->copy_d2h_async(y_out[r].data(), k.y.view(), n * 2));
+            CHECK_OK(k.s->copy_d2h_async(x_out[r].data(), k.x.view(), x_el * 2));
+            // Unfused reference collective: all_reduce_bf16 of the same partial y.
+            CHECK_OK(k.s->copy_h2d_async(k.y2.view(), y_in[r].data(), n * 2));
+            CHECK_OK(c.all_reduce_bf16(k.y2.view(), static_cast<size_t>(n), *k.s));
+            CHECK_OK(k.s->copy_d2h_async(y_unfused[r].data(), k.y2.view(), n * 2));
+        }
+        CHECK_OK(k.s->synchronize());
+        seq1[r] = c.completed_seq();
+    });
+    const uint64_t chunk  = kV24Slot / 2;
+    const uint64_t chunks = (n + chunk - 1) / chunk;
+    for (int r = 0; r < 2; ++r) CHECK(seq1[r] - seq0[r] == 2 * chunks);  // fused + unfused, identical chunking
+
+    std::vector<uint16_t> y_red(n);
+    for (uint64_t i = 0; i < n; ++i) y_red[i] = h_bf16_sum(y_in[0][i], y_in[1][i]);
+    CHECK(same_bits(y_unfused[0], y_red) && same_bits(y_unfused[1], y_red));
+    std::vector<uint16_t> x_ref = x0;  // qw4_hc_write over the unfused all_reduce_bf16 output
+    for (uint64_t idx = 0; idx < n; ++idx) {
+        const uint64_t row = idx / dm;
+        const uint64_t col = idx % dm;
+        const float    yv  = h_bf2f(y_unfused[0][idx]);
+        for (uint64_t s = 0; s < hc.hc_count; ++s) {
+            const uint64_t xi = row * x_rs + s * dm + col;
+            x_ref[xi]         = h_hc_elem(x_ref[xi], yv, h_bf2f(inj[row * inj_s + s]));
+        }
+    }
+    for (int r = 0; r < 2; ++r) {
+        if (!same_bits(x_out[r], x_ref)) {
+            for (uint64_t i = 0; i < x_el; ++i) {
+                if (x_out[r][i] != x_ref[i]) {
+                    std::fprintf(stderr, "HC MISMATCH rank %d rows=%u d=%u hc=%u x[%llu] got 0x%04x ref 0x%04x\n", r,
+                                 hc.rows, hc.d_model, hc.hc_count, static_cast<unsigned long long>(i),
+                                 static_cast<unsigned>(x_out[r][i]), static_cast<unsigned>(x_ref[i]));
+                    break;
+                }
+            }
+            CHECK(same_bits(x_out[r], x_ref));
+        }
+        // y_discard skips the writeback: y keeps the rank's partial; otherwise y == the unfused reduced y.
+        CHECK(same_bits(y_out[r], hc.y_discard ? y_in[r] : y_red));
+    }
+    std::printf("  hc_write rows=%u d_model=%u hc=%u x_rs=%llu inj_s=%llu discard=%d chunks=%llu path=%s: OK\n",
+                hc.rows, hc.d_model, hc.hc_count, static_cast<unsigned long long>(x_rs),
+                static_cast<unsigned long long>(inj_s), hc.y_discard ? 1 : 0, static_cast<unsigned long long>(chunks),
+                roce::use_pipeline(n * 2, roce::roce_v24_fast_enabled()) ? "pipeline" : "single-CTA");
+}
+
+struct LargeOut {
+    std::vector<uint32_t> f32[2];
+    std::vector<uint16_t> bf[2];
+    std::vector<uint16_t> gat[2];
+};
+
+// > 64 KiB collectives on 4 KiB slots: f32 in place (49 chunks), bf16 out of place (35), gather in place (20).
+LargeOut run_large(Pair& p, V24Rank rk[2], uint32_t salt) {
+    constexpr size_t nf = 50000, nb = 70000, ng = 40000;
+    Xs                    rng{0x68E31DA4u ^ (salt * 0x85EBCA6Bu)};
+    std::vector<uint32_t> fin[2] = {std::vector<uint32_t>(nf), std::vector<uint32_t>(nf)};
+    std::vector<uint16_t> bin[2] = {std::vector<uint16_t>(nb), std::vector<uint16_t>(nb)};
+    std::vector<uint16_t> gin[2] = {std::vector<uint16_t>(ng), std::vector<uint16_t>(ng)};
+    for (int r = 0; r < 2; ++r) {
+        for (auto& v : fin[r]) v = rand_f32_bits(rng);
+        for (auto& v : bin[r]) v = rand_bf16(rng);
+        for (auto& v : gin[r]) v = static_cast<uint16_t>(rng.next());
+    }
+    LargeOut o;
+    uint64_t seq0[2] = {0, 0}, seq1[2] = {0, 0};
+    on_both([&](int r) {
+        V24Rank&        k = rk[r];
+        RoceCollective& c = *p.c[r];
+        seq0[r]           = c.completed_seq();
+        o.f32[r].assign(nf, 0);
+        o.bf[r].assign(nb, 0);
+        o.gat[r].assign(2 * ng, 0);
+        CHECK_OK(k.s->copy_h2d_async(k.big.view(), fin[r].data(), nf * 4));
+        CHECK_OK(c.all_reduce_f32(k.big.view(0, nf * 4), nf, *k.s));
+        CHECK_OK(k.s->copy_d2h_async(o.f32[r].data(), k.big.view(), nf * 4));
+        CHECK_OK(k.s->copy_h2d_async(k.big.view(), bin[r].data(), nb * 2));
+        CHECK_OK(c.all_reduce(k.big.view(0, nb * 2), k.out.view(0, nb * 2), nb, DType::BF16, *k.s));
+        CHECK_OK(k.s->copy_d2h_async(o.bf[r].data(), k.out.view(), nb * 2));
+        const BufferView send = k.out.view(static_cast<uint64_t>(r) * ng * 2, ng * 2);  // in-place gather
+        CHECK_OK(k.s->copy_h2d_async(send, gin[r].data(), ng * 2));
+        CHECK_OK(c.all_gather_bf16(send, k.out.view(0, 2 * ng * 2), ng, *k.s));
+        CHECK_OK(k.s->copy_d2h_async(o.gat[r].data(), k.out.view(), 2 * ng * 2));
+        CHECK_OK(k.s->synchronize());
+        seq1[r] = c.completed_seq();
+    });
+    const uint64_t chunks = (nf + 1023) / 1024 + (nb + 2047) / 2048 + (ng + 2047) / 2048;
+    CHECK(chunks == 104);
+    for (int r = 0; r < 2; ++r) {
+        CHECK(seq1[r] - seq0[r] == chunks);
+        for (size_t i = 0; i < nf; ++i) {
+            float a, b;
+            std::memcpy(&a, &fin[0][i], 4);
+            std::memcpy(&b, &fin[1][i], 4);
+            CHECK(o.f32[r][i] == h_f32_bits(a + b));  // finite inputs: rank-0-first IEEE sum, bitwise
+        }
+        for (size_t i = 0; i < nb; ++i) CHECK(o.bf[r][i] == h_bf16_sum(bin[0][i], bin[1][i]));
+        CHECK(std::memcmp(o.gat[r].data(), gin[0].data(), ng * 2) == 0);
+        CHECK(std::memcmp(o.gat[r].data() + ng, gin[1].data(), ng * 2) == 0);
+    }
+    return o;
+}
+
+void test_loopback_gpu_v24(CudaDevice& dev) {
+    std::printf("[TEST 8] v24 fused all_reduce_bf16_hc_write + multi-CTA pipeline (>= 9 chunks) + "
+                "STATOR_NO_V24_ROCE_FAST rollback...\n");
+    Pair p = make_pair(40500, test_opts(kV24Staging));
+    CHECK(p.c[0]->slot_bytes() == kV24Slot && p.c[1]->slot_bytes() == kV24Slot);
+    V24Rank rk[2];
+    on_both([&](int r) {
+        V24Rank& k = rk[r];
+        CHECK_OK(CudaStream::create(dev, &k.s));
+        CHECK_OK(dev.alloc_device(256 * kKiB, 256, &k.y));
+        CHECK_OK(dev.alloc_device(256 * kKiB, 256, &k.y2));
+        CHECK_OK(dev.alloc_device(512 * kKiB, 256, &k.x));
+        CHECK_OK(dev.alloc_device(16 * kKiB, 256, &k.inj));
+        CHECK_OK(dev.alloc_device(256 * kKiB, 256, &k.big));
+        CHECK_OK(dev.alloc_device(512 * kKiB, 256, &k.out));
+        // Both ranks finish their synchronous allocations before either launches a spinning doorbell kernel.
+        CHECK_OK(p.c[r]->barrier());
+    });
+    // 4 KiB slots -> 2048 BF16 per chunk; payloads > 64 KiB take the multi-CTA pipeline.
+    const HcCase cases[] = {
+        {1, 1, 1, 0, 0, false},                  // single element
+        {3, 37, 4, 0, 0, false},                 // odd d_model, 1 chunk
+        {2, 2048, 4, 0, 0, true},                // decode c = 2, y_discard
+        {16, 200, 2, 2 * 200 + 3, 5, false},     // 2 chunks, boundary splits a row, padded X / inj strides
+        {16, 2048, 4, 0, 0, false},              // exactly 64 KiB: single-CTA, 16 chunks (4-slot ring wraps 4x)
+        {40, 1000, 3, 3 * 1000 + 5, 6, false},   // 80 KB: pipeline, 20 chunks, rows split across chunks
+        {40, 1000, 3, 3 * 1000 + 5, 6, true},    // same, y_discard
+        {9, 4099, 4, 0, 0, false},               // odd d_model (non-uint4 rows), pipeline, 19 chunks
+        {33, 1023, 1, 0, 0, false},              // hc_count 1, pipeline, 17 chunks
+        {0, 2048, 4, 0, 0, false},               // rows == 0: no-op, no doorbell
+    };
+    uint32_t salt = 1;
+    for (const HcCase& hc : cases) run_hc_case(p, rk, hc, salt++);
+    const LargeOut fast = run_large(p, rk, 77);
+    std::printf("  large f32 / bf16 / gather (49 + 35 + 20 chunks, fast path): OK\n");
+
+    // Live rollback: hc_write -> Unsupported (nothing rung), every other collective takes the v23 1-CTA kernel and is
+    // bitwise identical to the v24 pipeline result for the same inputs.
+    {
+        EnvGuard g("STATOR_NO_V24_ROCE_FAST", "1");
+        uint64_t seq0[2] = {0, 0}, seq1[2] = {0, 0};
+        on_both([&](int r) {
+            V24Rank&          k = rk[r];
+            CollectiveHcWrite w;
+            w.x        = k.x.view();
+            w.inj      = k.inj.view();
+            w.rows     = 4;
+            w.d_model  = 2048;
+            w.hc_count = 4;
+            seq0[r]    = p.c[r]->completed_seq();
+            CHECK(p.c[r]->all_reduce_bf16_hc_write(k.y.view(), w, *k.s).code == ErrorCode::Unsupported);
+            seq1[r] = p.c[r]->completed_seq();
+        });
+        CHECK(seq0[0] == seq1[0] && seq0[1] == seq1[1]);
+        const LargeOut slow = run_large(p, rk, 77);
+        for (int r = 0; r < 2; ++r) {
+            CHECK(same_bits(slow.f32[r], fast.f32[r]) && same_bits(slow.bf[r], fast.bf[r]) &&
+                  same_bits(slow.gat[r], fast.gat[r]));
+        }
+        std::printf("  STATOR_NO_V24_ROCE_FAST=1: hc_write Unsupported, v23 1-CTA results bitwise == v24: OK\n");
+    }
+    // The fast path resumes after the rollback window (dev_seq / slot ring stay consistent across mixed paths).
+    run_hc_case(p, rk, cases[5], 99);
+    run_hc_case(p, rk, cases[3], 100);
+    on_both([&](int r) {
+        CHECK(p.c[r]->healthy());
+        CHECK_OK(rk[r].s->synchronize());
+        CHECK_OK(p.c[r]->barrier());  // both ranks idle before the CudaBuffer destructors run synchronous cudaFree
+    });
+    std::printf("  -> PASS\n");
+}
+
 } // namespace
 
 int main() {
@@ -738,6 +1226,7 @@ int main() {
         return 77;
     }
     test_loopback_gpu(*dev);
+    test_loopback_gpu_v24(*dev);
     std::printf("=== ALL test_collective_roce SUITES PASSED ===\n");
     return 0;
 }
