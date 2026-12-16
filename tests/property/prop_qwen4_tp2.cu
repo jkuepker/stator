@@ -57,6 +57,15 @@
 //      tp_draft_scan_range, explicit head / tail ranges incl. overlap and skipped ranks, fit_grid / fused on / off)
 //      => token, margin and global record BITWISE == TP = 1 qw4_head_screen_draft_nvfp4; out_top2 never perturbs the
 //      token / margin; the TP = 1 null-backend all-reduce == the direct head.
+//   P10 (GPU, tiny bundle) v24 engine wiring (v24-wire-tp2-fast) on real TP = 2 engine pairs (RoCE loopback, which
+//      implements the fused all_reduce_bf16_hc_write): a. v24 c = 1 spec off == TP = 1 (near ties), every AllReduce +
+//      HcWrite fused, every greedy head sharded-HeadScreen; a'. warm repeat bitwise + zero graph re-recordings;
+//      b. BatchDecode c = 4 (staggered max_tokens) / c = 3 (dead slot) == c = 1 bitwise via the sharded batched screen;
+//      c. live STATOR_NO_V24_ROCE_FAST / STATOR_NO_V24_TP2_HEADSCREEN flips (alone, both, back): tokens bitwise, the
+//      flipped path's record-time counters move and graphs are re-recorded under the new key bits only (no stale
+//      replay); d. spec mtp (shortlist N = 64 => explicit per-shard draft scans): NVFP4 / FP8-screen / exact draft
+//      heads per live flag, T = 0 tokens == spec off EXACTLY; e. rollbacks set at startup (HeadScreen never built, agreed
+//      by both ranks), then unset live: fused hc_write resumes, heads stay exact, tokens bitwise.
 //   P6b (GPU) cuBLASLt (prefill_bf16_gemm) vs the exact BF16 GEMV on the lm_head shard shapes: never an error, bitwise
 //      equal when handled (dyadic data) -- separates a deterministic cuBLASLt failure from a stalled collective.
 //      Bundle: $STATOR_QWEN4_FIXTURE_DIR/tiny.stator or ./qwen4_forward_fixture/tiny.stator (tests/qwen4/
@@ -134,6 +143,8 @@ static_assert(std::has_unique_object_representations_v<TpStepCommand>, "TpStepCo
 // Test-only hook defined in qwen4_graph.cpp (no public header): live CudaDevice allocation bytes of an engine.
 namespace stator::qwen4 {
 uint64_t qw4_v23_engine_live_bytes_for_test(const Qwen4Engine& eng) noexcept;
+// v24 (qwen4_graph.cpp, test-only): process-wide record-time counters in V24TpCounter order; returns their count.
+uint32_t qw4_v24_tp2_counts_for_test(uint64_t* out, uint32_t n, bool reset) noexcept;
 }
 
 namespace {
@@ -2353,12 +2364,13 @@ bool find_tiny_bundle(std::string* out) {
 // Unique in-process loopback rendezvous key per TP pair (the port is only a registry key in loopback mode).
 std::atomic<uint32_t> g_e2e_pair{0};
 
-EngineConfig e2e_cfg(const std::string& bundle, SpecMode spec, uint32_t tp_size, uint32_t tp_rank, uint16_t port) {
+EngineConfig e2e_cfg(const std::string& bundle, SpecMode spec, uint32_t tp_size, uint32_t tp_rank, uint16_t port,
+                     uint32_t max_seqs = 2u) {
     EngineConfig c;
     c.model_path          = bundle;
     c.family              = stator::ModelFamily::Qwen4;
     c.max_model_len       = 1024;
-    c.max_num_seqs        = 2;
+    c.max_num_seqs        = max_seqs;
     c.prefill_chunk       = 64;
     c.ram_cache_max_bytes = 256ULL << 20;
     c.enable_prefix_cache = false;
@@ -2385,11 +2397,11 @@ struct TpPair {
     Status                       s0, s1;
     bool ok() const { return s0.ok() && s1.ok() && r0 && r1; }
 };
-TpPair e2e_create_pair(const std::string& bundle, SpecMode spec) {
+TpPair e2e_create_pair(const std::string& bundle, SpecMode spec, uint32_t max_seqs = 2u) {
     const uint16_t port = static_cast<uint16_t>(47000u + (g_e2e_pair.fetch_add(1u) % 1000u));
     TpPair         p;
-    run_pair([&] { p.s0 = e2e_create(e2e_cfg(bundle, spec, 2u, 0u, port), &p.r0); },
-             [&] { p.s1 = e2e_create(e2e_cfg(bundle, spec, 2u, 1u, port), &p.r1); });
+    run_pair([&] { p.s0 = e2e_create(e2e_cfg(bundle, spec, 2u, 0u, port, max_seqs), &p.r0); },
+             [&] { p.s1 = e2e_create(e2e_cfg(bundle, spec, 2u, 1u, port, max_seqs), &p.r1); });
     return p;
 }
 
@@ -2939,6 +2951,424 @@ void prop_engine_e2e() {
     }
 }
 
+// =================================================================================================================
+// P10 (GPU, tiny bundle) v24 TP = 2 engine wiring: fused all_reduce_bf16_hc_write, sharded HeadScreen greedy heads
+// (prefill Head::Last, R = 1 decode, MTP verify, BatchDecode) and the sharded NVFP4 / FP8-screen MTP draft heads, with
+// the live rollbacks STATOR_NO_V24_ROCE_FAST / STATOR_NO_V24_TP2_HEADSCREEN flipped on the SAME engines between requests.
+// Exact invariants (rounding drift cannot excuse a mismatch here): every v24 path is BITWISE the v23 path it replaces
+// (fused == all_reduce + hc_write; sharded screen + mode-A merge == exact vocab-parallel argmax; NVFP4 draft top-2 merge
+// == the TP = 1 draft head on the same h, and drafts never change T = 0 targets), so all TP = 2 token streams --
+// c = 1, c = 3 / c = 4 batched, spec off / spec mtp, every rollback state, startup-disabled HeadScreen -- equal ONE
+// reference exactly; TP = 2 vs TP = 1 keeps the P7 near-tie tolerance (BF16 partial-sum rounding before the AllReduce).
+// Path coverage is proven with the engine's record-time counters (qw4_v24_tp2_counts_for_test): a captured graph
+// replays without host code, so a counter for the NEW configuration moving right after a live flip proves the step was
+// re-recorded under a new graph key (a warm repeat of an unchanged configuration first shows zero re-recordings).
+// The shortlist is forced to N = 64 (V = 640: 64 + 512 < V) so the draft scan is split into explicit per-shard head /
+// tail ranges (rank 0: head 64 + its tail part, rank 1: tail only).
+// =================================================================================================================
+constexpr uint32_t kT24HcFused     = 0;  // == V24TpCounter order in qwen4_graph.cpp
+constexpr uint32_t kT24HcUnfused   = 1;
+constexpr uint32_t kT24HeadScreen  = 2;
+constexpr uint32_t kT24HeadExact   = 3;
+constexpr uint32_t kT24BatchScreen = 4;
+constexpr uint32_t kT24BatchExact  = 5;
+constexpr uint32_t kT24DraftNvfp4  = 6;
+constexpr uint32_t kT24DraftScreen = 7;
+constexpr uint32_t kT24DraftExact  = 8;
+constexpr uint32_t kT24Rec         = 9;  // 4 graph-record slots: (sharded head ? 1 : 0) | (ROCE_FAST ? 2 : 0)
+constexpr uint32_t kT24Count       = kT24Rec + 4u;
+
+struct V24Counts {
+    uint64_t c[kT24Count] = {};
+    uint64_t operator[](uint32_t i) const { return c[i]; }
+    uint64_t rec(bool screen, bool fast) const { return c[kT24Rec + (screen ? 1u : 0u) + (fast ? 2u : 0u)]; }
+    uint64_t rec_total() const { return c[kT24Rec] + c[kT24Rec + 1u] + c[kT24Rec + 2u] + c[kT24Rec + 3u]; }
+};
+// Returns the counters accumulated since the previous call and zeroes them.
+V24Counts v24_take() {
+    V24Counts r;
+    (void)qw4_v24_tp2_counts_for_test(r.c, kT24Count, /*reset=*/true);
+    return r;
+}
+
+// RAII process-env override of one variable (nullptr == unset), restored on destruction. set() only BETWEEN requests:
+// both ranks' threads getenv() while they step; the settle lets the follower leave the host tail of the last step.
+class V24Env {
+public:
+    V24Env(const char* name, const char* value) : name_(name) {
+        if (const char* old = std::getenv(name); old != nullptr) {
+            had_ = true;
+            old_ = old;
+        }
+        set(value);
+    }
+    ~V24Env() { set(had_ ? old_.c_str() : nullptr); }
+    V24Env(const V24Env&)            = delete;
+    V24Env& operator=(const V24Env&) = delete;
+    void set(const char* v) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (v != nullptr) {
+            ::setenv(name_.c_str(), v, 1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+
+private:
+    std::string name_;
+    bool        had_ = false;
+    std::string old_;
+};
+
+// Submits every prompt back to back (greedy, ignore_eos, max_tokens[i]) -- the worker sees them concurrently and routes
+// their decode rows through the batched R = 1 decode -- then waits for all of them.
+std::vector<E2eGen> e2e_generate_many(Qwen4Engine& e, const std::vector<std::vector<int32_t>>& prompts,
+                                      const std::vector<uint32_t>& max_tokens, uint64_t* req_id) {
+    struct Shared {
+        std::mutex              mu;
+        std::condition_variable cv;
+        std::vector<E2eGen>     g;
+        size_t                  done = 0;
+    };
+    auto sh = std::make_shared<Shared>();
+    sh->g.resize(prompts.size());
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        GenerationRequest r;
+        r.request_id           = (*req_id)++;
+        r.prompt_tokens        = prompts[i];
+        r.sampling.temperature = 0.0f;
+        r.sampling.max_tokens  = max_tokens[i];
+        r.sampling.ignore_eos  = true;
+        const Status st = e.submit(std::move(r), [sh, i](const TokenStreamEvent& ev) {
+            std::lock_guard<std::mutex> lk(sh->mu);
+            E2eGen&                     g = sh->g[i];
+            g.toks.insert(g.toks.end(), ev.token_ids.begin(), ev.token_ids.end());
+            if (ev.finish_reason != FinishReason::None && !g.done) {
+                g.fr       = ev.finish_reason;
+                g.proposed = ev.metrics.spec_proposed;
+                g.err      = ev.error_message;
+                g.done     = true;
+                ++sh->done;
+                sh->cv.notify_all();
+            }
+        });
+        if (!st.ok()) {
+            std::lock_guard<std::mutex> lk(sh->mu);
+            sh->g[i].err  = "submit: " + st.message;
+            sh->g[i].done = true;
+            ++sh->done;
+        }
+    }
+    std::unique_lock<std::mutex> lk(sh->mu);
+    if (!sh->cv.wait_for(lk, kE2eWait, [&] { return sh->done == sh->g.size(); })) {
+        for (E2eGen& g : sh->g) {
+            if (!g.done) g.err = "timed out waiting for the request";
+        }
+    }
+    return sh->g;
+}
+
+// Sequential (c = 1) greedy generations of every prompt; *proposed (optional) accumulates the MTP drafts proposed.
+bool v24_run_seq(Qwen4Engine& e, const std::vector<std::vector<int32_t>>& prompts, uint64_t* req_id,
+                 std::vector<std::vector<int32_t>>* out, uint64_t* proposed = nullptr) {
+    bool ok = true;
+    out->clear();
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        const E2eGen g = e2e_generate(e, prompts[i], kE2eGen, (*req_id)++);
+        if (!gen_ok(g, kE2eGen)) {
+            std::printf("    prompt %zu (P = %zu): %s\n", i, prompts[i].size(), g.err.c_str());
+            ok = false;
+        }
+        if (proposed != nullptr) *proposed += g.proposed;
+        out->push_back(g.toks);
+    }
+    return ok;
+}
+
+// c concurrent requests (prompts[0 .. c - 1], max_tokens 24 / 20 / 16 / 12: active_count drops inside the bucket as they
+// finish) whose tokens must be BITWISE prefixes of the c = 1 reference `ref`.
+bool v24_run_batch(Qwen4Engine& e, const std::vector<std::vector<int32_t>>& prompts, size_t c,
+                   const std::vector<std::vector<int32_t>>& ref, uint64_t* req_id, const char* tag) {
+    const std::vector<std::vector<int32_t>> ps(prompts.begin(), prompts.begin() + std::ptrdiff_t(c));
+    std::vector<uint32_t>                   mt;
+    for (size_t i = 0; i < c; ++i) mt.push_back(kE2eGen - 4u * static_cast<uint32_t>(i));
+    const std::vector<E2eGen> gs = e2e_generate_many(e, ps, mt, req_id);
+    bool                      ok = true;
+    for (size_t i = 0; i < c; ++i) {
+        const bool same = gen_ok(gs[i], mt[i]) && i < ref.size() && ref[i].size() >= gs[i].toks.size() &&
+                          std::equal(gs[i].toks.begin(), gs[i].toks.end(), ref[i].begin());
+        if (!same) {
+            std::printf("    %s request %zu (max_tokens %u): [%s] first diff vs c = 1 at %zu\n", tag, i, mt[i],
+                        gs[i].err.c_str(), i < ref.size() ? first_diff(gs[i].toks, ref[i]) : size_t(0));
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+void prop_engine_v24() {
+    section("P10 v24 engine: TP = 2 fused hc_write + sharded HeadScreen / NVFP4 draft head, live rollbacks, graph keys");
+    std::string bundle;
+    if (!find_tiny_bundle(&bundle)) {
+        std::printf("  SKIP: no Qwen4 bundle ($STATOR_QWEN4_FIXTURE_DIR/tiny.stator or ./qwen4_forward_fixture/tiny.stator)\n");
+        return;
+    }
+    {
+        uint64_t       probe[kT24Count] = {};
+        const uint32_t n                = qw4_v24_tp2_counts_for_test(probe, kT24Count, /*reset=*/true);
+        if (!check(n == kT24Count, "P10 v24 counter hook exports %u counters (test layout %u)", n, kT24Count)) return;
+    }
+    // Every v24 rollback unset at engine creation (the sharded HeadScreen is a startup build) and between phases unless a
+    // phase sets it; restored on exit (declared before the engines => outlive them).
+    V24Env no_fast("STATOR_NO_V24_ROCE_FAST", nullptr);
+    V24Env no_hs("STATOR_NO_V24_TP2_HEADSCREEN", nullptr);
+    V24Env no_nvfp4_draft("STATOR_NO_V07_NVFP4_DRAFT_HEAD", nullptr);
+    V24Env shortlist("STATOR_QWEN4_DRAFT_SHORTLIST_N", "64");
+
+    // ---- TP = 1 reference (spec off): greedy tokens + top-2 gaps along them -----------------------------------------
+    std::vector<std::vector<int32_t>> prompts, ref;
+    std::vector<std::vector<double>>  ref_gap;
+    uint64_t                          req_id = 50000;
+    {
+        std::unique_ptr<Qwen4Engine> e1;
+        Status                       st = e2e_create(e2e_cfg(bundle, SpecMode::Off, 1u, 0u, 0u), &e1);
+        if (st.ok()) st = e1->start();
+        if (!check(st.ok() && e1 != nullptr, "P10 TP = 1 reference engine create + start: %s", st.message.c_str())) return;
+        const uint32_t vocab = e1->config().vocab;
+        const int32_t  eos   = e1->config().eos_id;
+        Rng            r     = rng_for(10, 0);
+        for (uint32_t len : {9u, 33u, 64u, 77u}) {  // 4 prompts (BatchDecode c = 4); 77 = 64-row chunk + 13-row tail
+            std::vector<int32_t> p(len);
+            for (int32_t& t : p) {
+                do {
+                    t = static_cast<int32_t>(1u + r.below(vocab - 2u));
+                } while (t == eos);
+            }
+            prompts.push_back(std::move(p));
+        }
+        bool ok = v24_run_seq(*e1, prompts, &req_id, &ref);
+        for (size_t i = 0; ok && i < prompts.size(); ++i) {
+            std::vector<int32_t> seq = prompts[i];
+            seq.insert(seq.end(), ref[i].begin(), ref[i].end());
+            PromptLogprobsResult lr;
+            const Status         ls = e1->eval_prompt_logprobs(seq, 2u, &lr);
+            std::vector<double>  gaps(kE2eGen, INFINITY);
+            for (uint32_t t = 0; ls.ok() && t < kE2eGen && prompts[i].size() + t < lr.rows.size(); ++t) {
+                gaps[t] = top2_gap(lr.rows[prompts[i].size() + t]);
+            }
+            ok = ok && ls.ok();
+            ref_gap.push_back(std::move(gaps));
+        }
+        e1->stop();
+        if (!check(ok, "P10 TP = 1 references: %zu prompts x %u greedy tokens + top-2 gaps", prompts.size(), kE2eGen)) {
+            return;
+        }
+    }
+
+    // ---- TP = 2 spec off, v24 at startup (max_num_seqs 4 for BatchDecode c = 4) ---------------------------------------
+    std::vector<std::vector<int32_t>> off;  // THE TP = 2 reference: v24, c = 1, spec off
+    {
+        TpPair p = e2e_create_pair(bundle, SpecMode::Off, 4u);
+        if (!check(p.ok(), "P10 TP = 2 spec off (v24 startup, 4 slots): create: %s | %s", p.s0.message.c_str(),
+                   p.s1.message.c_str())) {
+            return;
+        }
+        const Status st1 = p.r1->start();
+        const Status st0 = p.r0->start();
+        if (!check(st1.ok() && st0.ok(), "P10 TP = 2 spec off: both ranks started (%s | %s)", st0.message.c_str(),
+                   st1.message.c_str())) {
+            return;
+        }
+        // a. c = 1 under v24 (fresh engine: every decode graph is captured now).
+        (void)v24_take();
+        const bool ok_a = v24_run_seq(*p.r0, prompts, &req_id, &off);
+        const V24Counts ca = v24_take();
+        bool match = ok_a;
+        for (size_t i = 0; ok_a && i < prompts.size(); ++i) {
+            size_t     tie = SIZE_MAX;
+            const bool m   = tokens_match_ref(off[i], ref[i], ref_gap[i], &tie);
+            if (!m) std::printf("    prompt %zu: first diff vs TP = 1 at %zu\n", i, first_diff(off[i], ref[i]));
+            match = match && m;
+        }
+        check(match, "P10a TP = 2 v24 spec off c = 1: %zu prompts x %u tokens == TP = 1 (near-tie flips only)",
+              prompts.size(), kE2eGen);
+        check(ca[kT24HcFused] > 0u && ca[kT24HcUnfused] == 0u,
+              "P10a every TP AllReduce + HcWrite ran fused (all_reduce_bf16_hc_write over the RoCE loopback): %" PRIu64
+              " fused, %" PRIu64 " unfused",
+              ca[kT24HcFused], ca[kT24HcUnfused]);
+        check(ca[kT24HeadScreen] > 0u && ca[kT24HeadExact] == 0u,
+              "P10a every greedy TP head (prefill Head::Last + R = 1 decode) took the sharded HeadScreen + mode-A merge: "
+              "%" PRIu64 " screen, %" PRIu64 " exact",
+              ca[kT24HeadScreen], ca[kT24HeadExact]);
+        check(ca.rec(true, true) > 0u && ca.rec_total() == ca.rec(true, true),
+              "P10a decode graphs captured under key bits (screen, roce_fast) only: %" PRIu64 " of %" PRIu64,
+              ca.rec(true, true), ca.rec_total());
+        // a'. warm repeat, unchanged configuration: bitwise the same tokens and NOT ONE graph re-recorded (every decode
+        //     key replays). The re-recordings after the live flips below therefore come from the flipped key bits alone.
+        std::vector<std::vector<int32_t>> again;
+        const bool      ok_w = v24_run_seq(*p.r0, prompts, &req_id, &again);
+        const V24Counts cw   = v24_take();
+        check(ok_w && again == off, "P10a' warm repeat: tokens bitwise == the first c = 1 run");
+        check(cw.rec_total() == 0u, "P10a' warm repeat replays every decode graph (%" PRIu64 " re-recordings)",
+              cw.rec_total());
+
+        // b. BatchDecode: c = 4 (bucket 4; active_count 4 -> 3 -> 2 -> 1 as max_tokens 24 / 20 / 16 / 12 finish) and
+        //    c = 3 (bucket 4 with a dead slot: (-1, qNaN) records merged deterministically on both ranks).
+        const bool      b4 = v24_run_batch(*p.r0, prompts, 4u, off, &req_id, "P10b c = 4");
+        const bool      b3 = v24_run_batch(*p.r0, prompts, 3u, off, &req_id, "P10b c = 3");
+        const V24Counts cb = v24_take();
+        check(b4 && b3, "P10b TP = 2 BatchDecode c = 4 (staggered) and c = 3 (dead slot): tokens == c = 1 TP = 2, bitwise");
+        check(cb[kT24BatchScreen] > 0u && cb[kT24BatchExact] == 0u,
+              "P10b batched head = sharded qw4_head_screen_batch (out_logits) + mode-A merge: %" PRIu64 " screen, %" PRIu64
+              " exact",
+              cb[kT24BatchScreen], cb[kT24BatchExact]);
+
+        // c. live rollbacks on the same engines (c = 1 + c = 4 per phase). `fresh`: this key-bit combination was never
+        //    recorded on these engines, so its decode / batch graphs MUST be re-recorded (a stale replay would leave the
+        //    counters of the new configuration at zero).
+        struct Phase {
+            const char* name;
+            bool        no_fast, no_hs, fresh;
+        };
+        const Phase phases[] = {
+            {"STATOR_NO_V24_ROCE_FAST=1", true, false, true},
+            {"STATOR_NO_V24_TP2_HEADSCREEN=1", false, true, true},
+            {"both rollbacks", true, true, true},
+            {"both unset again", false, false, false},
+        };
+        for (const Phase& ph : phases) {
+            no_fast.set(ph.no_fast ? "1" : nullptr);
+            no_hs.set(ph.no_hs ? "1" : nullptr);
+            (void)v24_take();
+            std::vector<std::vector<int32_t>> got;
+            const bool      ok_s = v24_run_seq(*p.r0, prompts, &req_id, &got);
+            const bool      ok_b = v24_run_batch(*p.r0, prompts, 4u, off, &req_id, ph.name);
+            const V24Counts cc   = v24_take();
+            const bool      fast = !ph.no_fast, hs = !ph.no_hs;
+            check(ok_s && ok_b && got == off, "P10c live %s: c = 1 and c = 4 tokens == the v24 reference, bitwise",
+                  ph.name);
+            check(fast ? (cc[kT24HcFused] > 0u && cc[kT24HcUnfused] == 0u)
+                       : (cc[kT24HcFused] == 0u && cc[kT24HcUnfused] > 0u),
+                  "P10c live %s: AllReduce + HcWrite %s (%" PRIu64 " fused, %" PRIu64 " unfused)", ph.name,
+                  fast ? "fused" : "falls back to all_reduce_bf16 + hc_write", cc[kT24HcFused], cc[kT24HcUnfused]);
+            const bool head_ok =
+                hs ? (cc[kT24HeadExact] == 0u && cc[kT24BatchExact] == 0u &&
+                      (!ph.fresh || (cc[kT24HeadScreen] > 0u && cc[kT24BatchScreen] > 0u)))
+                   : (cc[kT24HeadScreen] == 0u && cc[kT24BatchScreen] == 0u &&
+                      (!ph.fresh || (cc[kT24HeadExact] > 0u && cc[kT24BatchExact] > 0u)));
+            check(head_ok,
+                  "P10c live %s: greedy heads %s (screen %" PRIu64 " / batch %" PRIu64 ", exact %" PRIu64
+                  " / batch %" PRIu64 ")",
+                  ph.name, hs ? "sharded HeadScreen" : "v23 exact vocab-parallel", cc[kT24HeadScreen],
+                  cc[kT24BatchScreen], cc[kT24HeadExact], cc[kT24BatchExact]);
+            check(cc.rec_total() == cc.rec(hs, fast) && (!ph.fresh || cc.rec(hs, fast) > 0u),
+                  "P10c live %s: graphs %s under key bits (screen %d, roce_fast %d) only (%" PRIu64 " of %" PRIu64
+                  "): a flipped flag never replays a stale graph",
+                  ph.name, ph.fresh ? "re-recorded" : "recorded (if at all)", hs ? 1 : 0, fast ? 1 : 0,
+                  cc.rec(hs, fast), cc.rec_total());
+        }
+        e2e_shutdown(p, "P10 spec off");
+    }
+
+    // ---- d. TP = 2 spec mtp, v24 at startup: NVFP4 / FP8-screen / exact draft heads, live rollbacks ---------------------
+    {
+        TpPair p = e2e_create_pair(bundle, SpecMode::Mtp);
+        if (!check(p.ok(), "P10d TP = 2 spec mtp (v24 startup): create: %s | %s", p.s0.message.c_str(),
+                   p.s1.message.c_str())) {
+            return;
+        }
+        const Status st1 = p.r1->start();
+        const Status st0 = p.r0->start();
+        if (!check(st1.ok() && st0.ok(), "P10d TP = 2 spec mtp: both ranks started")) return;
+        struct MPhase {
+            const char* name;
+            bool        no_fast, no_hs, no_nvfp4, fresh;
+        };
+        const MPhase phases[] = {
+            {"v24 default (NVFP4 draft head, shortlist N = 64)", false, false, false, true},
+            {"STATOR_NO_V24_TP2_HEADSCREEN=1", false, true, false, true},
+            {"STATOR_NO_V24_ROCE_FAST=1", true, false, false, true},
+            {"STATOR_NO_V07_NVFP4_DRAFT_HEAD=1 (sharded FP8-screen drafts)", false, false, true, true},
+            {"all unset again", false, false, false, false},
+        };
+        for (const MPhase& ph : phases) {
+            no_fast.set(ph.no_fast ? "1" : nullptr);
+            no_hs.set(ph.no_hs ? "1" : nullptr);
+            no_nvfp4_draft.set(ph.no_nvfp4 ? "1" : nullptr);
+            (void)v24_take();
+            std::vector<std::vector<int32_t>> got;
+            uint64_t        proposed = 0;
+            const bool      ok       = v24_run_seq(*p.r0, prompts, &req_id, &got, &proposed);
+            const V24Counts cm       = v24_take();
+            const bool      fast = !ph.no_fast, hs = !ph.no_hs;
+            check(ok && proposed > 0u && got == off,
+                  "P10d spec mtp, %s: T = 0 tokens == TP = 2 spec off EXACTLY (G1 under TP = 2; %" PRIu64
+                  " drafts proposed)",
+                  ph.name, proposed);
+            uint32_t want = kT24DraftExact;  // the one draft head this phase may record
+            if (hs) want = ph.no_nvfp4 ? kT24DraftScreen : kT24DraftNvfp4;
+            bool only = true;
+            for (uint32_t d : {kT24DraftNvfp4, kT24DraftScreen, kT24DraftExact}) {
+                if (d != want && cm[d] != 0u) only = false;
+            }
+            check(only && (!ph.fresh || cm[want] > 0u),
+                  "P10d spec mtp, %s: draft heads NVFP4 %" PRIu64 " / screen %" PRIu64 " / exact %" PRIu64
+                  " (expected: %s only)",
+                  ph.name, cm[kT24DraftNvfp4], cm[kT24DraftScreen], cm[kT24DraftExact],
+                  want == kT24DraftNvfp4 ? "NVFP4" : (want == kT24DraftScreen ? "screen" : "exact"));
+            check((hs ? (cm[kT24HeadScreen] > 0u || !ph.fresh) : cm[kT24HeadScreen] == 0u) &&
+                      (fast ? (cm[kT24HcFused] > 0u && cm[kT24HcUnfused] == 0u)
+                            : (cm[kT24HcFused] == 0u && cm[kT24HcUnfused] > 0u)),
+                  "P10d spec mtp, %s: target heads screen %" PRIu64 " / exact %" PRIu64 ", hc_write fused %" PRIu64
+                  " / unfused %" PRIu64,
+                  ph.name, cm[kT24HeadScreen], cm[kT24HeadExact], cm[kT24HcFused], cm[kT24HcUnfused]);
+            check(cm.rec(false, !fast) + cm.rec(true, !fast) == 0u && (hs || cm.rec(true, fast) == 0u) &&
+                      (!ph.fresh || cm.rec(hs, fast) > 0u),
+                  "P10d spec mtp, %s: graphs recorded only under the live key bits (roce_fast %d%s): %" PRIu64
+                  " / %" PRIu64 " / %" PRIu64 " / %" PRIu64,
+                  ph.name, fast ? 1 : 0, hs ? "" : ", no sharded head", cm.rec(false, false), cm.rec(true, false),
+                  cm.rec(false, true), cm.rec(true, true));
+        }
+        e2e_shutdown(p, "P10d spec mtp");
+    }
+
+    // ---- e. TP = 2 spec off with BOTH rollbacks set at startup: HeadScreen never built (agreed by both ranks), then
+    //         both flags unset live: ROCE_FAST resumes at once, the target heads stay on the v23 exact path. ----------
+    {
+        no_fast.set("1");
+        no_hs.set("1");
+        no_nvfp4_draft.set(nullptr);
+        TpPair p = e2e_create_pair(bundle, SpecMode::Off);
+        if (!check(p.ok(), "P10e TP = 2 spec off (rollbacks at startup): create: %s | %s", p.s0.message.c_str(),
+                   p.s1.message.c_str())) {
+            return;
+        }
+        const Status st1 = p.r1->start();
+        const Status st0 = p.r0->start();
+        if (!check(st1.ok() && st0.ok(), "P10e TP = 2 spec off (rollbacks at startup): both ranks started")) return;
+        (void)v24_take();
+        std::vector<std::vector<int32_t>> got;
+        const bool      ok0 = v24_run_seq(*p.r0, prompts, &req_id, &got);
+        const V24Counts c0  = v24_take();
+        check(ok0 && got == off && c0[kT24HeadScreen] == 0u && c0[kT24HeadExact] > 0u && c0[kT24HcFused] == 0u &&
+                  c0[kT24HcUnfused] > 0u,
+              "P10e startup rollbacks: v23 exact heads (%" PRIu64 ") + unfused hc_write (%" PRIu64 "), tokens == v24 "
+              "reference bitwise",
+              c0[kT24HeadExact], c0[kT24HcUnfused]);
+        no_fast.set(nullptr);
+        no_hs.set(nullptr);
+        (void)v24_take();
+        const bool      ok1 = v24_run_seq(*p.r0, prompts, &req_id, &got);
+        const V24Counts c1  = v24_take();
+        check(ok1 && got == off && c1[kT24HeadScreen] == 0u && c1[kT24HeadExact] > 0u && c1[kT24HcFused] > 0u &&
+                  c1[kT24HcUnfused] == 0u && c1.rec(false, true) > 0u && c1.rec_total() == c1.rec(false, true),
+              "P10e flags unset live: ROCE_FAST fused (%" PRIu64 ", graphs re-recorded %" PRIu64 "), heads stay exact (%" PRIu64
+              ": the HeadScreen is a startup build), tokens == v24 reference bitwise",
+              c1[kT24HcFused], c1.rec(false, true), c1[kT24HeadExact]);
+        e2e_shutdown(p, "P10e startup rollbacks");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3009,6 +3439,7 @@ int main(int argc, char** argv) {
     prop_tp2_draft_top2(4u * g_trials);
     prop_lm_head_shard_gemm();
     prop_engine_e2e();
+    prop_engine_v24();
 
     std::printf("\n=== prop_qwen4_tp2: %d checks, %d failures (seed 0x%016" PRIx64 ", trials %u) ===\n", g_checks,
                 g_failures, g_seed, g_trials);

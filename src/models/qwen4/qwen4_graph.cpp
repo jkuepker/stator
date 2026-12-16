@@ -200,6 +200,31 @@ std::atomic<uint64_t> g_v23_tree_off_chain_wins{0};
 std::atomic<uint64_t> g_v23_tree_probes{0};
 std::atomic<uint64_t> g_v23_tree_catchup_rows{0};
 
+// v24 TP = 2 observability (test-only reads via qw4_v24_tp2_counts_for_test; process-wide, both in-process ranks count).
+// Host RECORD-time events: a captured graph replays without touching them, so a counter moving after a live env flip
+// proves the step was re-recorded (new graph key), never served by a stale graph.
+enum V24TpCounter : uint32_t {
+    kV24HcFused = 0,      // tp_allreduce_hc_write via the fused comm->all_reduce_bf16_hc_write
+    kV24HcUnfused,        // ... via the all_reduce_bf16 + hc_write fallback (fused returned Unsupported)
+    kV24HeadScreen,       // TP greedy target head: sharded HeadScreen (candidates / verify batch) + mode-A top-1
+    kV24HeadExact,        // TP greedy target head: v23 exact vocab-parallel lm_head GEMV top-1
+    kV24BatchScreen,      // TP BatchDecode head: sharded qw4_head_screen_batch + mode-A top-1
+    kV24BatchExact,       // TP BatchDecode head: v23 exact top-1
+    kV24DraftNvfp4,       // TP greedy MTP draft head: sharded NVFP4 draft head + draft top-2 all-reduce
+    kV24DraftScreen,      // TP greedy MTP draft head: sharded HeadScreen + mode-A top-1
+    kV24DraftExact,       // TP greedy MTP draft head: v23 exact top-1
+    kV24GraphRecords,     // TP graph recordings (decode / verify / MTP draft / chain / batch), 4 slots indexed by the
+                          // key bits (sharded head recorded ? 1 : 0) | (ROCE_FAST ? 2 : 0)
+    kV24CounterCount = kV24GraphRecords + 4u,
+};
+std::atomic<uint64_t> g_v24_tp_counts[kV24CounterCount]{};
+void v24_count(uint32_t idx) noexcept { g_v24_tp_counts[idx].fetch_add(1u, std::memory_order_relaxed); }
+
+// STATOR_NO_V24_ROCE_FAST (same parse as the RoCE backend's live gate, re-read on every call): when set the collective
+// refuses the fused all_reduce_bf16_hc_write (Unsupported) and runs the v23 single-CTA pipeline. Only consulted on TP = 2
+// to key captured graphs (the collective itself decides which kernels a capture records).
+bool roce_fast_v24_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V24_ROCE_FAST"); }
+
 // Test-only (STATOR_TEST_V23_TREE_FORCE, re-read per step): "1" branches at depth 1 whenever the draft has a distinct
 // runner-up (probability gates bypassed), "2" additionally swaps the top-1 / top-2 tokens so the sibling row carries
 // the MTP top-1 (exercises off-chain wins). Verification stays exact, so T = 0 parity must hold in every mode.
@@ -271,6 +296,16 @@ constexpr uint32_t kTpReqMagic    = 0x51345251u; // "QR4Q"
 constexpr uint32_t kTpHeadRows = std::max({kLogitRowBlock, kRowsPerStepMax, kMaxBatchDecode});
 static_assert(kMaxBatchDecode <= 16u, "decode-batch command packs 16 cancel + 16 mtp_eligible bits into flags");
 static_assert(3u * kMaxBatchDecode <= kTpMaxCmdTokens, "decode-batch command carries 3 x 16 ints in tokens[]");
+static_assert(kTpHeadRows >= kMaxHeadScreenBatch && kTpHeadRows >= kMaxBatchDecode && kTpHeadRows >= kRowsPerStepMax,
+              "v24 mode-A scratch (tp_ids / tp_vals) covers verify R <= 8 and every batch-decode bucket");
+
+// v24 TP = 2 graph-key bits (GraphKey::batch_bucket bits 8 / 9; OR-ed in ONLY when tp_size > 1, so every TP = 1 key is
+// byte-identical). The decode / verify / MTP draft / chain keys use batch_bucket values < 256 and their flags bytes are
+// full; Qwen4CudaGraphRunner never interprets batch_bucket (the batch-decode runner does, so its key carries
+// kTpBatchFlagRoceFast in its free flags bit instead).
+constexpr uint16_t kTpKeyScreen        = 0x100u; // sharded HeadScreen / NVFP4 draft head recorded (v24 TP2_HEADSCREEN)
+constexpr uint16_t kTpKeyRoceFast      = 0x200u; // STATOR_NO_V24_ROCE_FAST unset at record time
+constexpr uint8_t  kTpBatchFlagRoceFast = 16u;   // batch-decode GraphKey::flags (bits 1 / 2 / 4 / 8 are taken)
 
 // STATOR_NO_V23_TP2_GRAPHS=1 (live): TP = 2 steps run eagerly (graphs stay on by default: the RoCE collectives are
 // CUDA-graph capturable). Never consulted when tp_size == 1.
@@ -439,6 +474,11 @@ struct Qwen4Engine::Impl {
         //   tp_send F32 [rows, V0]  padded all-gather send block      tp_gath F32 [2, rows, V0] gathered blocks
         //   tp_pk   F32 [rows, 2]   packed (max, global id) records   tp_pg   F32 [2, rows, 2]  gathered records
         CudaBuffer tp_lg, tp_send, tp_gath, tp_pk, tp_pg;
+        // v24 TP = 2 sharded heads (allocated only when tp_size > 1; never aliasing each other or tp_pk / tp_pg):
+        //   tp_ids  I32 [kTpHeadRows]  LOCAL HeadScreen tokens (mode-A input; NVFP4 draft head's local out_token)
+        //   tp_vals F32 [kTpHeadRows]  their exact canonical logits (mode-A input)
+        //   tp_draft_top2  16 B Qw4DraftTop2 of this rank's draft scan (qw4_tp_draft_top2_allreduce local_top2)
+        CudaBuffer tp_ids, tp_vals, tp_draft_top2;
     } sc;
     uint32_t ple_stage = 0;
     std::vector<FullLayerKVViews> kvv;   // per KV plane (full layers [+ MTP]), refreshed per pass (no allocation)
@@ -704,6 +744,11 @@ struct Qwen4Engine::Impl {
             Q4_TRY(alloc_dev(std::max<uint64_t>(tp_merge_gathered_bytes(L, kTpHeadRows, 4u), 4u), &sc.tp_gath));
             Q4_TRY(alloc_dev(hr * 8u, &sc.tp_pk));
             Q4_TRY(alloc_dev(tp_top1_gathered_bytes(L.tp_size, kTpHeadRows), &sc.tp_pg));
+            // v24: mode-A HeadScreen inputs for every head row count (verify R <= 8, batch buckets <= 16) and the
+            // 16 B local draft record (alloc_dev: >= 256 B, kSlotAlign-aligned => 16 B aligned, zero-filled).
+            Q4_TRY(alloc_dev(hr * 4u, &sc.tp_ids));
+            Q4_TRY(alloc_dev(hr * 4u, &sc.tp_vals));
+            Q4_TRY(alloc_dev(kTpDraftTop2Bytes, &sc.tp_draft_top2));
         }
         Q4_TRY(alloc_host(64, &sc.am_ids));
         Q4_TRY(alloc_host(64, &sc.am_vals));
@@ -1192,12 +1237,30 @@ struct Qwen4Engine::Impl {
     // in-place AllReduce sums the ranks in a fixed rank-0-first order (bit-identical on both ranks, graph-capturable),
     // then the HcWrite X_s <- rA(X_s + rA(y * inj_s)) applies the reduced y, so all hc streams stay identical across
     // ranks. Rows are independent in both kernels (rows-exact preserved).
+    // v24 ROCE_FAST: the pair runs as ONE fused comm->all_reduce_bf16_hc_write (bitwise == all_reduce_bf16 + hc_write,
+    // collective.hpp contract). Unsupported (null / non-RoCE backends, STATOR_NO_V24_ROCE_FAST=1 live rollback; refused
+    // before anything is rung, so nothing was enqueued) => the v23 unfused pair; any other error fails loudly.
+    // y_discard = true audit (every sc.y reference in this file): both callers -- out_proj<true> (GDN out / attention o
+    // of trunk, batch-decode and MTP layers) and encode_moe<true>'s moe_done (MoE combine, hc_fuse off on TP) -- write
+    // sc.y [rows, D] right before this call, and every other sc.y use is a WRITER (the next projection / MoE combine,
+    // or the batch-decode cuBLASLt prewarm's scratch output). Nothing ever reads the reduced y after the HcWrite (the
+    // layer dumps / decisions copy sc.X / route ids), so its writeback is dead on every path.
     Status tp_allreduce_hc_write(uint32_t rows) {
         const uint64_t   n = uint64_t(rows) * D;
         const BufferView y = sc.y.view(0, n * 2u);
+        CollectiveHcWrite hc{};
+        hc.x = sc.X.view(); hc.inj = sc.inj.view(); hc.rows = rows; hc.d_model = D; hc.hc_count = HC;
+        hc.x_row_stride = W; hc.y_stride = D; hc.inj_stride = HC; hc.y_discard = true;
+        const Status fs = comm->all_reduce_bf16_hc_write(y, hc, *stream);
+        if (fs.ok()) {
+            v24_count(kV24HcFused);
+            return fs;
+        }
+        if (fs.code != ErrorCode::Unsupported) return fs;
+        v24_count(kV24HcUnfused);
         Q4_TRY(comm->all_reduce_bf16(y, static_cast<size_t>(n), *stream));
         HcWriteArgs hw{};
-        hw.x = sc.X.view(); hw.y = y; hw.inj = sc.inj.view(); hw.rows = rows; hw.d_model = D; hw.hc_count = HC;
+        hw.x = hc.x; hw.y = y; hw.inj = hc.inj; hw.rows = rows; hw.d_model = D; hw.hc_count = HC;
         hw.x_row_stride = W; hw.y_stride = D; hw.inj_stride = HC;
         return k.hc_write(*stream, hw);
     }
@@ -1237,6 +1300,40 @@ struct Qwen4Engine::Impl {
         a.local_logits = sc.tp_lg.view(); a.logit_stride = Vl;
         a.packed = sc.tp_pk.view(); a.gathered = sc.tp_pg.view(); a.out_ids = out_ids; a.rows = rows;
         return qw4_tp_vocab_top1_allreduce(*comm, *stream, w->tp_layout(), a);
+    }
+
+    // v24 TP2_HEADSCREEN mode-A merge: the per-rank HeadScreen already left `rows` LOCAL tokens in sc.tp_ids and their
+    // exact canonical logits in sc.tp_vals (dead batch slots: (-1, qNaN) => "no candidate"); only (max, id) records
+    // cross the link. Same collective (one all-gather of rows x 8 B) as tp_head_top1, so the result is BITWISE the
+    // exact vocab-parallel argmax (qwen4_tp.hpp v24 contract) and identical on both ranks.
+    Status tp_head_top1_mode_a(uint32_t rows, const BufferView& out_ids) {
+        if (rows == 0u || rows > kTpHeadRows) return Status::Err(ErrorCode::InvalidArgument, "qwen4 tp: bad head rows");
+        TpVocabTop1Args a{};
+        a.local_logits = BufferView{};
+        a.local_ids = sc.tp_ids.view(0, uint64_t(rows) * 4u); a.local_vals = sc.tp_vals.view(0, uint64_t(rows) * 4u);
+        a.packed = sc.tp_pk.view(); a.gathered = sc.tp_pg.view(); a.out_ids = out_ids; a.rows = rows;
+        return qw4_tp_vocab_top1_allreduce(*comm, *stream, w->tp_layout(), a);
+    }
+
+    // v24 TP = 2 single-row sharded HeadScreen greedy head: this rank's exact shard top-1 (lossless screen over its
+    // lm_head rows) -> mode-A merge into out_ids [1]. h = the mixer row (sc.h row 0, as the TP = 1 screen reads it).
+    Status tp_head_screen_top1(const BufferView& h, const BufferView& out_ids) {
+        Q4_TRY(qw4_head_screen_candidates(*stream, head_screen, w->lm_head, h, sc.tp_ids.view(0, 4u),
+                                          sc.tp_vals.view(0, 4u)));
+        return tp_head_top1_mode_a(1u, out_ids);
+    }
+
+    // v24 TP = 2 graph-key bits for one step (0 on TP = 1): `screen` = the step records a sharded HeadScreen / NVFP4 draft
+    // head (the caller's per-step decision, NOT a fresh env read), plus the live ROCE_FAST gate.
+    uint16_t tp_key_bits(bool screen) const noexcept {
+        if (!tp) return 0u;
+        return static_cast<uint16_t>((screen ? kTpKeyScreen : 0u) | (roce_fast_v24_enabled() ? kTpKeyRoceFast : 0u));
+    }
+    // Inside a TP graph-recording lambda: counts the (re-)recording under its key bits (test observability).
+    void tp_note_graph_record(uint16_t key_bits) const noexcept {
+        if (!tp) return;
+        v24_count(kV24GraphRecords + ((key_bits & kTpKeyScreen) != 0u ? 1u : 0u) +
+                  ((key_bits & kTpKeyRoceFast) != 0u ? 2u : 0u));
     }
 
     // Full-vocab head (T > 0 sampling, logit_bias, Mode B verify / drafts, prompt_logprobs, debug logits): rank-ordered
@@ -2193,12 +2290,29 @@ struct Qwen4Engine::Impl {
             if (p.head == Head::Last || p.head == Head::Logits) {
                 if (hr > kLogitRowBlock) return Status::Err(ErrorCode::InvalidArgument, "qwen4: too many logit rows");
                 if constexpr (TP) {
-                    // HeadScreen / verify screen are never built on TP = 2 (lm_head is vocab-sharded).
+                    // v24 TP2_HEADSCREEN: use_screen / verify_screen are only ever set together with tp_top1 (run_pass)
+                    // and already fold the live STATOR_NO_V24_TP2_HEADSCREEN / STATOR_NO_V02_HEAD_SCREEN /
+                    // STATOR_NO_V07_VERIFY_HEADSCREEN reads of this step (they are graph-key bits).
                     const bool tc_head = p.mode == Mode::Prompt;
                     if (tp_top1) {
                         const BufferView out = p.mode == Mode::Verify ? sc.mb_tok.view(0, uint64_t(hr) * 4u)
                                                                       : sc.am_ids.view(0, uint64_t(hr) * 4u);
-                        Q4_TRY(tp_head_top1(sc.h.view(), hr, out, tc_head));
+                        if (use_head_screen && p.head == Head::Last && hr == 1u) {
+                            // Lossless sharded screen of the ONE mixer row (sc.h row 0) -> mode-A merge.
+                            v24_count(kV24HeadScreen);
+                            Q4_TRY(tp_head_screen_top1(sc.h.view(), out));
+                        } else if (verify_screen && p.mode == Mode::Verify) {
+                            // Batched lossless sharded screen of all R verify rows (verify_ctrl(hr): active_count = hr,
+                            // every slot live) -> per-row local (token, exact logit) -> mode-A merge into sc.mb_tok.
+                            v24_count(kV24HeadScreen);
+                            Q4_TRY(qw4_head_screen_batch(*stream, head_screen, verify_ctrl(hr), w->lm_head, sc.h.view(),
+                                                         hr, sc.tp_ids.view(0, uint64_t(hr) * 4u),
+                                                         sc.tp_vals.view(0, uint64_t(hr) * 4u)));
+                            Q4_TRY(tp_head_top1_mode_a(hr, out));
+                        } else {
+                            v24_count(kV24HeadExact);
+                            Q4_TRY(tp_head_top1(sc.h.view(), hr, out, tc_head));
+                        }
                     } else {
                         Q4_TRY(tp_head_logits(sc.h.view(), hr, sc.logits.view(), tc_head));
                         if (p.head == Head::Last && sp != nullptr && !host_bias) {
@@ -2297,27 +2411,33 @@ struct Qwen4Engine::Impl {
                                p.rows <= kRowsPerStepMax &&
                                !p.collect && p.decisions == nullptr && graphs_on() &&
                                (p.mode == Mode::Verify || (p.rows == 1u && p.head == Head::Last && greedy_pick));
+        // v24 TP2_HEADSCREEN (live, read ONCE here; key bit): TP = 2 may use the sharded screens only while
+        // STATOR_NO_V24_TP2_HEADSCREEN is unset (head_screen is built over the local shard at startup when enabled).
+        const bool hs_ok = !tp || tp2_headscreen_v24_enabled();
+        // v23 TP = 2 greedy head (the HeadScreen analogue): exact vocab-parallel argmax, no [R, V] logits. Same licence as
+        // use_screen / verify_screen (need_logits == false, greedy, no logit_bias); everything else merges full logits.
+        const bool verify_logits_head = p.mode == Mode::Verify && p.head == Head::Logits && mtp_on;
+        const bool tp_top1 = tp && p.tree == nullptr && !p.need_logits && greedy_pick &&
+                             ((p.head == Head::Last && (p.mode == Mode::Decode || p.mode == Mode::Prompt)) ||
+                              (verify_logits_head && p.rows <= kRowsPerStepMax && sc.mb_tok.valid()));
         // Head::Last reads exactly ONE mixer row (hr == 1 for any p.rows), so a greedy Prompt pass that does not need the
         // [1, V] logits (serving prefill only: KL21 / debug_forward / prompt_logprobs keep need_logits = true or use
         // Head::All) takes the same lossless HeadScreen -> sc.am_ids[0] as an R = 1 decode step. T > 0 (greedy_pick
         // false) and logit_bias (host_bias) keep the exact logits + sampler path.
+        // TP = 2: a screen is only ever a refinement of tp_top1 (same licence, its exact result merged in mode A).
         const bool use_screen = p.head == Head::Last && !p.need_logits && greedy_pick && !host_bias &&
                                 ((p.mode == Mode::Decode && p.rows == 1u) ||
                                  (p.mode == Mode::Prompt && prompt_head_screen_enabled())) &&
-                                head_screen.valid() && Qwen4CudaGraphRunner::head_screen_enabled();
+                                head_screen.valid() && Qwen4CudaGraphRunner::head_screen_enabled() && hs_ok &&
+                                (!tp || tp_top1);
         // v0.7 (A). Verify passes get sp == nullptr, so `greedy_pick` is always true there: the caller's
         // `need_logits = false` (greedy spec step) is what licenses skipping the [R, V] logits (Mode B keeps them).
-        const bool verify_logits_head = p.mode == Mode::Verify && p.head == Head::Logits && mtp_on;
         const bool verify_screen = verify_logits_head && !p.need_logits && greedy_pick && p.rows <= kRowsPerStepMax &&
                                    verify_hs_ctrl.valid() && head_screen.valid() &&
-                                   Qwen4CudaGraphRunner::head_screen_enabled() && verify_head_screen_enabled();
+                                   Qwen4CudaGraphRunner::head_screen_enabled() && verify_head_screen_enabled() &&
+                                   hs_ok && (!tp || tp_top1);
         const bool fuse_verdict = verify_logits_head && p.fuse_verdict && !p.need_logits && greedy_pick &&
                                   p.rows >= 1u && p.rows - 1u <= kMaxMtpK;
-        // v23 TP = 2 greedy head (the HeadScreen analogue): exact vocab-parallel argmax, no [R, V] logits. Same licence as
-        // use_screen / verify_screen (need_logits == false, greedy, no logit_bias); everything else merges full logits.
-        const bool tp_top1 = tp && p.tree == nullptr && !p.need_logits && greedy_pick &&
-                             ((p.head == Head::Last && (p.mode == Mode::Decode || p.mode == Mode::Prompt)) ||
-                              (verify_logits_head && p.rows <= kRowsPerStepMax && sc.mb_tok.valid()));
         if (!can_graph) {
             auto* pos = static_cast<int32_t*>(sc.pos.host_ptr);
             for (uint32_t a = 0; a < 3; ++a) {
@@ -2344,17 +2464,22 @@ struct Qwen4Engine::Impl {
             ctrl.page_table = p.kv->full_page_table_gpu.dev_ptr<const int32_t>();
             const uint32_t slot_idx = slot_index_of(p.st);
             // Bits 64 / 128 (v0.7): verify HeadScreen / fused verdict, both read at record time => part of the key.
-            // TP = 2 never builds the HeadScreen (use_screen == verify_screen == false), so bit 8 carries tp_top1 there.
+            // Bit 8 = use_screen || tp_top1 (TP = 2: use_screen implies tp_top1). v24 TP = 2 only: batch_bucket bits 8 / 9
+            // (tp_key_bits) carry the sharded-screen choice of this pass (use_screen || verify_screen, i.e. the live
+            // STATOR_NO_V24_TP2_HEADSCREEN / STATOR_NO_V02_HEAD_SCREEN reads) and the live STATOR_NO_V24_ROCE_FAST gate.
             const uint8_t flags = static_cast<uint8_t>((p.st->conv_cur & 1u) | ((p.st->ple_cur & 1u) << 1) |
                                                        ((p.st->gdn_cur & 1u) << 2) | ((use_screen || tp_top1) ? 8u : 0u) |
                                                        (p.ids_view.valid() ? 16u : 0u) | (sp != nullptr ? 32u : 0u) |
                                                        (verify_screen ? 64u : 0u) | (fuse_verdict ? 128u : 0u));
-            GraphKey key = Qwen4CudaGraphRunner::make_decode_key(
-                static_cast<uint16_t>(p.rows), 1u, static_cast<uint8_t>(slot_idx & 0xFFu), flags);
+            const uint16_t tp_bits = tp_key_bits(use_screen || verify_screen);
+            GraphKey key = Qwen4CudaGraphRunner::make_decode_key(static_cast<uint16_t>(p.rows),
+                                                                 static_cast<uint16_t>(1u | tp_bits),
+                                                                 static_cast<uint8_t>(slot_idx & 0xFFu), flags);
             key.step_kind = (p.mode == Mode::Verify) ? 1u : 0u;
             const Qw4StepCtrl* d_ctrl = graph_runner.device_ctrl();
             Q4_TRY(tp_before_capture(key, true));
             Q4_TRY(graph_runner.run_step(*stream, key, ctrl, [&]() {
+                tp_note_graph_record(tp_bits);
                 return tp ? record_pass_kernels<true>(p, E, sp, seed, d_ctrl, use_screen, verify_screen, fuse_verdict,
                                                       tp_top1)
                           : record_pass_kernels<false>(p, E, sp, seed, d_ctrl, use_screen, verify_screen, fuse_verdict);
@@ -2686,9 +2811,15 @@ struct Qwen4Engine::Impl {
         DraftPlan dp;
         // v0.7 (B): greedy drafts take the single-pass NVFP4 lm_head argmax. Draft tokens only steer acceptance (every
         // draft is re-checked by the exact verify pass), so T = 0 target parity is unaffected. T > 0 keeps exact logits.
-        dp.use_nvfp4  = greedy && want_logits && head_screen.draft_valid() && nvfp4_draft_head_enabled();
+        // v24 TP2_HEADSCREEN (live, read ONCE per step here): TP = 2 runs the same heads over its lm_head shard (the
+        // NVFP4 head merged by the draft top-2 all-reduce => token AND margin BITWISE == TP = 1 on the same h; the screen
+        // merged in mode A); STATOR_NO_V24_TP2_HEADSCREEN=1 => use_nvfp4 = use_screen = false: the v23 exact TP head.
+        // Every input is identical on both ranks (startup-symmetric head_screen state, same env, the shortlist guard
+        // driven by the emitted tokens), so both ranks enqueue the same collectives.
+        const bool hs_ok = !tp || tp2_headscreen_v24_enabled();
+        dp.use_nvfp4  = greedy && want_logits && head_screen.draft_valid() && nvfp4_draft_head_enabled() && hs_ok;
         dp.use_screen = !dp.use_nvfp4 && greedy && want_logits && head_screen.valid() &&
-                        Qwen4CudaGraphRunner::head_screen_enabled();
+                        Qwen4CudaGraphRunner::head_screen_enabled() && hs_ok;
         // v0.19 (both live flags, read ONCE per step here and frozen into the graph key bits): margins are pure
         // side outputs and the fit grid is BITWISE neutral, so the draft tokens are identical either way.
         dp.want_margin = dp.use_nvfp4 && sc.draft_margin.valid() && mtp_conf_depth_v19_enabled();
@@ -2727,11 +2858,46 @@ struct Qwen4Engine::Impl {
         if (probe_h0 && j == 0u && tree.h0.valid()) {
             Q4_TRY(stream->copy_d2d_async(tree.h0.view(), sc.h.view(), uint64_t(D) * 2u));
         }
+        // v0.19: margin of draft d_{j+1} -> sc.draft_margin[j] (j < K <= kMaxSpecDraft); BufferView{} => v0.18 kernels.
+        const BufferView margin = (dp.use_nvfp4 && dp.want_margin && j < kMaxSpecDraft)
+                                      ? sc.draft_margin.view(uint64_t(j) * sizeof(float), sizeof(float))
+                                      : BufferView{};
+        const BufferView next_tok = sc.draft_tok.view(uint64_t(j + 1u) * 4u, 4u);
+        if (tp) {
+            // TP = 2 (the TP branch comes FIRST: the TP = 1 heads below would write LOCAL shard ids into draft_tok).
+            // dp.use_nvfp4 / dp.use_screen imply greedy && want_logits (draft_plan).
+            if (dp.use_nvfp4) {
+                // v24: NVFP4 draft head over this rank's share of the TP = 1 scan set (shortlist head / special-token
+                // tail split by tp_draft_scan_range; EXPLICIT tail_rows, never the legacy default) -> 16 B local top-2
+                // record -> draft top-2 all-reduce => draft token (+ margin) BITWISE the TP = 1 head on the same h,
+                // written identically on both ranks (the margin feeds the host's K / K_verify after commit_wait()).
+                // A rank whose shard holds no scanned row launches nothing and contributes the "none" record.
+                v24_count(kV24DraftNvfp4);
+                const TpDraftScan dscan = tp_draft_scan_range(w->tp_layout(), dp.shortlist_n);
+                if (!dscan.skip) {
+                    Q4_TRY(qw4_head_screen_draft_nvfp4(*stream, head_screen, sc.h.view(), sc.tp_ids.view(0, 4u),
+                                                       dscan.head_rows, BufferView{}, dp.fit_grid, dp.fused_head,
+                                                       sc.tp_draft_top2.view(0, kTpDraftTop2Bytes), dscan.tail_rows));
+                }
+                TpDraftTop2Args da{};
+                da.local_top2 = dscan.skip ? BufferView{} : sc.tp_draft_top2.view(0, kTpDraftTop2Bytes);
+                da.packed = sc.tp_pk.view(); da.gathered = sc.tp_pg.view(); da.out_token = next_tok;
+                da.out_margin = margin; da.out_top2 = BufferView{};
+                return qw4_tp_draft_top2_allreduce(*comm, *stream, w->tp_layout(), da);
+            }
+            if (dp.use_screen) {
+                v24_count(kV24DraftScreen);
+                return tp_head_screen_top1(sc.h.view(), next_tok);
+            }
+            // v23: greedy => exact vocab-parallel argmax straight into draft_tok[j + 1] (next row's device input, same
+            // token as the TP = 1 exact head); T > 0 => merged q logits.
+            if (greedy) {
+                v24_count(kV24DraftExact);
+                return tp_head_top1(sc.h.view(), 1u, next_tok, false);
+            }
+            return tp_head_logits(sc.h.view(), 1u, sc.draft_logits.view(uint64_t(j) * V * 4u, uint64_t(V) * 4u), false);
+        }
         if (dp.use_nvfp4) {
-            // v0.19: margin of draft d_{j+1} -> sc.draft_margin[j] (j < K <= kMaxSpecDraft); BufferView{} => v0.18 kernels.
-            const BufferView margin = (dp.want_margin && j < kMaxSpecDraft)
-                                          ? sc.draft_margin.view(uint64_t(j) * sizeof(float), sizeof(float))
-                                          : BufferView{};
             return qw4_head_screen_draft_nvfp4(*stream, head_screen, sc.h.view(),
                                                sc.draft_tok.view(uint64_t(j + 1u) * 4u), dp.shortlist_n, margin,
                                                dp.fit_grid, dp.fused_head);
@@ -2741,12 +2907,6 @@ struct Qwen4Engine::Impl {
                                               sc.draft_tok.view(uint64_t(j + 1u) * 4u));
         }
         const BufferView dl = sc.draft_logits.view(uint64_t(j) * V * 4u, uint64_t(V) * 4u);
-        if (tp) {
-            // TP = 2 draft head (NVFP4 / FP8 screens are not built): greedy => exact vocab-parallel argmax straight into
-            // draft_tok[j + 1] (next row's device input, same token as the TP = 1 exact head); T > 0 => merged q logits.
-            if (greedy) return tp_head_top1(sc.h.view(), 1u, sc.draft_tok.view(uint64_t(j + 1u) * 4u, 4u), false);
-            return tp_head_logits(sc.h.view(), 1u, dl, false);
-        }
         Q4_TRY(gemv(sc.h.view(), w->lm_head, dl, 1, V, D, false, /*out_f32=*/true));
         if (greedy) {
             // Greedy draft token stays on the device: it is the next step's embedding input (no host sync in the chain).
@@ -2770,15 +2930,19 @@ struct Qwen4Engine::Impl {
         if (use_graph) {
             Qw4StepCtrl ctrl = qw4_make_step_ctrl(pos_row, 1u, mc.budget_groups());
             ctrl.page_table = a.kv->full_page_table_gpu.dev_ptr<const int32_t>();
+            // v24 TP = 2: dp.flags already carries the NVFP4 / screen head choice; tp_key_bits adds the ROCE_FAST gate
+            // (the MTP layer's AllReduce + HcWrite) and the sharded-head bit (batch_bucket bits 8 / 9, TP = 2 only).
+            const uint16_t tp_bits = tp_key_bits(dp.use_nvfp4 || dp.use_screen);
             GraphKey key{};
             key.step_kind = 2u; // MtpDraft
             key.rows = static_cast<uint16_t>(j);
-            key.batch_bucket = static_cast<uint16_t>((want_logits ? 1u : 0u) | (probe ? 2u : 0u));
+            key.batch_bucket = static_cast<uint16_t>((want_logits ? 1u : 0u) | (probe ? 2u : 0u) | tp_bits);
             key.spec_mode = static_cast<uint8_t>(a.state_idx & 0xFFu);
             key.flags = dp.flags;
             const Qw4StepCtrl* d_ctrl = graph_runner.device_ctrl();
             Q4_TRY(tp_before_capture(key, true));
             return graph_runner.run_step(*stream, key, ctrl, [&]() {
+                tp_note_graph_record(tp_bits);
                 return record_mtp_draft(a, j, pos_row, xprev, dp, greedy, want_logits, d_ctrl, probe);
             });
         }
@@ -2811,16 +2975,19 @@ struct Qwen4Engine::Impl {
         Qw4StepCtrl ctrl = qw4_make_step_ctrl(P_c, 1u, bg);
         ctrl.page_table = a.kv->full_page_table_gpu.dev_ptr<const int32_t>();
         ctrl.reserved0 = static_cast<uint32_t>(anchor);
+        // v24 TP = 2 only: batch_bucket bits 8 / 9 (sharded draft head, ROCE_FAST), as the per-step draft key.
+        const uint16_t tp_bits = tp_key_bits(dp.use_nvfp4 || dp.use_screen);
         GraphKey key{};
         key.step_kind = kMtpChainStepKind;
         key.rows = static_cast<uint16_t>(K);
-        key.batch_bucket = static_cast<uint16_t>(1u | (probe_h0 ? 2u : 0u)); // bit 1: v23 depth-1 h0 probe
+        key.batch_bucket = static_cast<uint16_t>(1u | (probe_h0 ? 2u : 0u) | tp_bits); // bit 1: v23 depth-1 h0 probe
         key.spec_mode = static_cast<uint8_t>(a.state_idx & 0xFFu);
         key.flags = static_cast<uint8_t>(dp.flags | (fold_tail ? kMtpDraftFlagFoldTail : 0u));
         const Qw4StepCtrl* base = graph_runner.device_ctrl();
         const auto* chain = sc.mtp_chain_ctrl.view().dev_ptr<const Qw4StepCtrl>();
         Q4_TRY(tp_before_capture(key, true));
         Q4_TRY(graph_runner.run_step(*stream, key, ctrl, [&]() -> Status {
+            tp_note_graph_record(tp_bits);
             if (fold_tail) {
                 Q4_TRY(stream->copy_d2d_async(sc.mtp_tail_work.view(), tail_src, tail_bytes));
             }
@@ -3493,6 +3660,11 @@ struct Qwen4Engine::Impl {
 
         // v0.21 confidence-gated verify truncation (greedy T = 0 only, zero extra syncs): if the draft chain
         // produced low-margin tail tokens, truncate verify to R_verify = K_verify + 1 rows (1 <= K_verify <= K_draft).
+        // v24 TP = 2 rank symmetry: K_verify / R_verify / the next step's K (confk) / the shortlist guard all derive
+        // from host reads of draft_tok / draft_margin AFTER the commit_wait() above, and both are written by the SAME
+        // reduce of the SAME gathered records on every rank (qw4_tp_draft_top2_allreduce / mode-A top-1; HeadScreen
+        // tier-2 / exact fallbacks resolve on the device, nothing host-reads the screens' work blocks), so both ranks
+        // pick identical row counts and enqueue identical collectives. dp_rows itself is rank-symmetric (draft_plan).
         const bool mvalid = greedy && dp_rows.want_margin && K_draft <= kMaxSpecDraft;
         const uint32_t mmil_draft =
             mvalid ? mtp_step_margin_milli(static_cast<const float*>(sc.draft_margin.host_ptr), K_draft) : 0u;
@@ -4053,12 +4225,21 @@ struct Qwen4Engine::Impl {
 
         bool used_rollback = false;
         const bool batch_tc = bucket >= prefill::kTcMinRows;
-        const bool use_batch_screen = head_screen.valid() && Qwen4CudaGraphRunner::head_screen_enabled();
+        // v24 TP2_HEADSCREEN (live, read ONCE per step; flags bit 1): TP = 2 screens its lm_head shard with the batched
+        // HeadScreen (device ctrl d_ctrl, dead slots (-1, qNaN)) and merges the bucket rows in mode A. The batch d_ctrl
+        // (batch_runner) is never TP-gated.
+        const bool use_batch_screen = head_screen.valid() && Qwen4CudaGraphRunner::head_screen_enabled() &&
+                                      (!tp || tp2_headscreen_v24_enabled());
         const bool use_fp8_tc = bucket >= fp8row::kMmaMinRows && fp8row::tc_fp8_enabled();
         const bool batch_multi = batch_multi_enabled();
         const bool multi_gemv_nvfp4 = multi_gemv_enabled() && nvfp4::vec16_enabled();
+        // TP = 2 only: flags bit 16 = the live ROCE_FAST gate (fused AllReduce + HcWrite / multi-CTA pipeline recorded).
+        const bool batch_roce_fast = tp && roce_fast_v24_enabled();
         const uint8_t graph_flags = static_cast<uint8_t>((use_batch_screen ? 1u : 0u) | (use_fp8_tc ? 2u : 0u) |
-                                                         (batch_multi ? 4u : 0u) | (multi_gemv_nvfp4 ? 8u : 0u));
+                                                         (batch_multi ? 4u : 0u) | (multi_gemv_nvfp4 ? 8u : 0u) |
+                                                         (batch_roce_fast ? kTpBatchFlagRoceFast : 0u));
+        const uint16_t batch_tp_bits = static_cast<uint16_t>((use_batch_screen ? kTpKeyScreen : 0u) |
+                                                             (batch_roce_fast ? kTpKeyRoceFast : 0u));
         const Qw4BatchCtrl* d_ctrl = batch_runner.device_ctrl();
         const GraphKey key = Qwen4BatchDecodeRunner::make_key(B, 0u, graph_flags);
         // TP selected ONCE per step (tag type): the layer loop below has no runtime TP branch.
@@ -4192,7 +4373,18 @@ struct Qwen4Engine::Impl {
             Q4_TRY(hc_read(w->mixer, 0, bucket, false, sc.h.view(), batch_tc));
             if constexpr (TP) {
                 // Greedy batch only: exact vocab-parallel argmax of every bucket row -> sc.am_ids[0 .. bucket - 1].
-                return tp_head_top1(sc.h.view(), bucket, sc.am_ids.view(0, uint64_t(bucket) * 4u), batch_tc);
+                const BufferView out = sc.am_ids.view(0, uint64_t(bucket) * 4u);
+                if (use_batch_screen) {
+                    // v24: per-rank batched sharded screen (live slots: local token + exact logit; dead slots
+                    // (-1, qNaN) so the capture-time rows = bucket merge is deterministic) -> mode-A merge.
+                    v24_count(kV24BatchScreen);
+                    Q4_TRY(qw4_head_screen_batch(*stream, head_screen, d_ctrl, w->lm_head, sc.h.view(), bucket,
+                                                 sc.tp_ids.view(0, uint64_t(bucket) * 4u),
+                                                 sc.tp_vals.view(0, uint64_t(bucket) * 4u)));
+                    return tp_head_top1_mode_a(bucket, out);
+                }
+                v24_count(kV24BatchExact);
+                return tp_head_top1(sc.h.view(), bucket, out, batch_tc);
             } else {
                 if (use_batch_screen) {
                     return qw4_head_screen_batch(*stream, head_screen, d_ctrl, w->lm_head, sc.h.view(), bucket,
@@ -4205,6 +4397,7 @@ struct Qwen4Engine::Impl {
             }
         };
         auto record_batch = [&]() -> Status {
+            tp_note_graph_record(batch_tp_bits);
             return tp ? record_batch_impl(std::true_type{}) : record_batch_impl(std::false_type{});
         };
         auto rollback_seq = [&]() -> Status {
@@ -4397,15 +4590,19 @@ struct Qwen4Engine::Impl {
     // scheduler knobs, slot count, KV pages) through one GPU all-gather, so mismatched ranks fail fast and identically
     // instead of desynchronising later. Preceded by a host barrier: the peer is done with its load-time allocations.
     Status tp_check_peer() {
-        constexpr uint32_t kN = 16;
+        constexpr uint32_t kN = 17;
         uint32_t fp32 = 0;
         std::memcpy(&fp32, w->model_fp().data(), sizeof(fp32));
+        // v24: the sharded HeadScreen / NVFP4 draft head state selects per-head collectives (mode-A top-1 vs draft
+        // top-2 records), so it must agree across ranks (built from rank-symmetric inputs; checked here, not assumed).
+        const uint32_t hs_state = (head_screen.valid() ? 1u : 0u) | (head_screen.draft_valid() ? 2u : 0u);
+        // "kv pages" must stay LAST (the only entry that may differ, see below).
         const uint32_t mine[kN] = {kTpReqMagic,         V,         D,
                                    mc_global.num_layers, HC,        mc_global.num_full(),
                                    mc_global.num_gdn(),  mtp_on ? 1u : 0u, spec_k,
                                    R,                    pt,        cfg.max_model_len,
                                    static_cast<uint32_t>(states.size()), info.weight_tier, fp32,
-                                   mgr->pages_total()};
+                                   hs_state,             mgr->pages_total()};
         static_assert(sizeof(mine) <= uint64_t(kTpHeadRows) * 8u, "fingerprint fits the top-1 record scratch");
         uint32_t both[2 * kN] = {};
         Q4_TRY(stream->copy_h2d_async(sc.tp_pk.view(), mine, sizeof(mine)));
@@ -4417,7 +4614,8 @@ struct Qwen4Engine::Impl {
         Q4_TRY(stream->synchronize());
         static const char* const kNames[kN] = {"magic", "vocab", "hidden", "layers", "hc", "full layers", "gdn layers",
                                                "spec mtp", "spec k", "pass rows", "page tokens", "max_model_len",
-                                               "slots", "weight tier", "model fingerprint", "kv pages"};
+                                               "slots", "weight tier", "model fingerprint",
+                                               "v24 head screen state", "kv pages"};
         for (uint32_t i = 0; i < kN; ++i) {
             if (both[i] == both[kN + i]) continue;
             if (i == kN - 1u) {
@@ -4967,10 +5165,21 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     Q4_TRY(I.init_scratch());
     Q4_TRY(I.graph_runner.init(*I.dev));
     Q4_TRY(I.batch_runner.init(*I.dev));
-    // TP = 2: lm_head is vocab-sharded, so no FP8 / NVFP4 HeadScreen is built (head_screen stays invalid and every greedy
-    // head takes the exact vocab-parallel argmax, see tp_head_top1).
-    if (!I.tp && (I.D % 16u) == 0u && I.D <= kHeadScreenMaxDim && (I.w->lm_head.dev_addr % 16u) == 0u) {
-        Q4_TRY(head_screen_build(*I.dev, *I.stream, I.w->lm_head, I.V, I.D, &I.head_screen));
+    // TP = 2 (v24 TP2_HEADSCREEN): lm_head is vocab-sharded, so the FP8 / NVFP4 HeadScreen is built over THIS rank's
+    // lm_head rows [vocab_offset, vocab_offset + Vl) (local ids; merged across ranks in mode A / by the draft top-2
+    // all-reduce). Built only when EVERY rank owns a non-empty shard and STATOR_NO_V24_TP2_HEADSCREEN is unset at startup:
+    // both are rank-symmetric (same V / layout / environment), so head_screen.valid() / draft_valid() -- which select
+    // DIFFERENT collectives per head -- agree on both ranks (also cross-checked by tp_check_peer). Otherwise head_screen
+    // stays invalid and every greedy head takes the v23 exact vocab-parallel argmax (tp_head_top1).
+    bool hs_build = !I.tp;
+    if (I.tp && I.Vl > 0u && tp2_headscreen_v24_enabled()) {
+        const Qwen4TpLayout& L = I.w->tp_layout();
+        hs_build = true;
+        for (uint32_t r = 0; r < L.tp_size; ++r) hs_build = hs_build && !L.vocab_range_of(r).empty();
+    }
+    const uint32_t hs_vocab = I.tp ? I.Vl : I.V;
+    if (hs_build && (I.D % 16u) == 0u && I.D <= kHeadScreenMaxDim && (I.w->lm_head.dev_addr % 16u) == 0u) {
+        Q4_TRY(head_screen_build(*I.dev, *I.stream, I.w->lm_head, hs_vocab, I.D, &I.head_screen));
     }
     // v0.7 (B) / v0.8: NVFP4 head (~0.56 B/weight of lm_head), built whenever the FP8 HeadScreen is valid and D % 32 == 0 and either
     // the v0.8 Tier-1 NVFP4 HeadScreen is enabled (also --spec off / BatchDecode, independent of
@@ -4979,7 +5188,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     // and a 16 B aligned lm_head.)
     if (I.head_screen.valid() && (I.D % 32u) == 0u &&
         (nvfp4_head_screen_enabled() || (I.mtp_on && nvfp4_draft_head_enabled()))) {
-        Q4_TRY(head_screen_build_draft_nvfp4(*I.dev, *I.stream, I.w->lm_head, I.V, I.D, &I.head_screen));
+        Q4_TRY(head_screen_build_draft_nvfp4(*I.dev, *I.stream, I.w->lm_head, hs_vocab, I.D, &I.head_screen));
     }
     Q4_TRY(I.w->build_dense_fp8_cache(*I.dev, *I.stream));
     if (qw4_env_flag_set("STATOR_NO_V15_L2_PERSIST_OFF") && !I.states.empty()) {
@@ -5242,6 +5451,17 @@ void qw4_v23_tree_counts_for_test(uint64_t* tree_steps, uint64_t* off_chain_wins
 uint64_t qw4_v23_engine_live_bytes_for_test(const Qwen4Engine& eng) noexcept {
     const Qwen4Engine::Impl* I = v22_lookup_engine(&eng);
     return (I != nullptr && I->dev) ? I->dev->current_allocated_bytes() : 0u;
+}
+
+// v24 TP = 2 test-only counters (declared only in tests/property/prop_qwen4_tp2.cu; no public header change): copies
+// min(n, counter count) process-wide V24TpCounter values in enum order into out[] (`reset` zeroes each one atomically
+// as it is read) and returns the number of counters.
+uint32_t qw4_v24_tp2_counts_for_test(uint64_t* out, uint32_t n, bool reset) noexcept {
+    for (uint32_t i = 0; i < kV24CounterCount && i < n && out != nullptr; ++i) {
+        out[i] = reset ? g_v24_tp_counts[i].exchange(0u, std::memory_order_relaxed)
+                       : g_v24_tp_counts[i].load(std::memory_order_relaxed);
+    }
+    return kV24CounterCount;
 }
 
 // v23: lazily allocated tree scratch bytes of `eng` (0 until its first tree-eligible step; test-only).
