@@ -888,6 +888,25 @@ bool prop_hc_regressions(Fabric& f, uint64_t seed, const char* fabric) {
         {503, 2085, 2, 0, 0, 0, false, 3},     // replay STATOR_PROP_SEED=24671985957937190 (16 MiB staging)
         {67, 3876, 2, 7759, 5, 3876, true, 0},  // replay STATOR_PROP_SEED=24766843092171388 (64 KiB staging)
         {67, 3876, 2, 7759, 5, 3876, false, 1}, // same geometry, y written back, edge values
+        // Wave 3 uint4 fast path, Qwen4 geometry d_model 2048 hc 4 (shapes larger than the fabric scratch are
+        // skipped: big fabric holds R <= 256, small R <= 64). Decode R = 1..16: single-CTA; R >= 32 is > 64 KiB:
+        // pipeline (small fabric: 16 KiB slots -> 4 .. 16 chunks, e0 splits at multiples of 2048 elements).
+        {1, 2048, 4, 0, 0, 0, false, 0},
+        {2, 2048, 4, 0, 0, 2048, true, 1},
+        {5, 2048, 4, 0, 0, 0, false, 2},
+        {16, 2048, 4, 0, 0, 2048, true, 3},
+        {16, 2048, 4, 0, 0, 0, false, 1},
+        {33, 2048, 4, 0, 0, 0, false, 0},
+        {64, 2048, 4, 0, 0, 2048, true, 2},
+        {64, 2048, 4, 8200, 4, 0, false, 1},     // padded, 8-aligned X rows: still vector
+        {64, 2048, 4, 8196, 6, 0, false, 3},     // X stride not a multiple of 8: scalar fallback
+        {128, 2048, 4, 0, 0, 0, false, 0},
+        {128, 2048, 4, 0, 0, 2048, true, 1},
+        {255, 2048, 4, 0, 0, 0, false, 2},
+        {256, 2048, 4, 0, 0, 2048, true, 3},
+        {256, 2048, 4, 0, 0, 0, false, 1},
+        {40, 1000, 4, 0, 0, 0, false, 0},        // d_model % 8 == 0 (1000 = 125 x 8), not a power of two: vector
+        {40, 1004, 4, 0, 0, 0, false, 1},        // d_model % 8 != 0: scalar
     };
     const uint64_t half = f.scratch / 2;
     bool           ok   = true;

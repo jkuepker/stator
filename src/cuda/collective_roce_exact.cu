@@ -29,6 +29,11 @@
 //                  hc_write: the BF16 sum above (written to y unless y_discard), then for s < hc_count
 //                            X[r, s, d] = rA(X[r, s, d] + rA(y_red * inj[r, s])) with (r, d) = divmod(i, d_model) —
 //                            qw4_hc_write's exact arithmetic (rA = RNE with NaN quieting, NOT __float2bfloat16_rn).
+//                            uint4 fast path (8 BF16 / thread-iteration, one divmod per 8) when d_model,
+//                            x_row_stride and e0 are multiples of 8 and y / local / peer / X are 16 B aligned;
+//                            scalar per-element path otherwise (and for the < 8-element tail).
+//                (__ldcv / __stcg below denote ld.global.cv / st.global.cg, issued through the forceinline PTX
+//                helpers st_roce_ld_cv / st_roce_st_cg — never the header intrinsics.)
 //                Each element is read and written by the same thread, so dst == src (in place) is safe. The chunk
 //                ends with __syncthreads() before chunk c + 1 is staged.
 //
@@ -112,6 +117,52 @@ __device__ __forceinline__ uint32_t st_roce_atom_add_acq_rel_gpu_u32(uint32_t* p
     return old;
 }
 
+// ---- Bulk cache-operator loads / stores as forceinline PTX --------------------------------------------------------
+// The CUDA header __ldcv / __stcg overloads are `__device__ __inline__` (not forceinline); an outlined 32-bit overload
+// is an ABI call with an 8 B frame (REG:40 STACK:8 LOCAL:0 on exactly the two F32 kernels, the only users of the
+// unsigned-int overloads). These helpers are the only bulk accessors in this file, so no kernel can emit a call.
+// Loads carry no "memory" clobber (pure reads of a buffer this kernel never writes; volatile keeps them un-merged and
+// ordered after the publishing bar.sync); stores clobber memory like the header versions.
+__device__ __forceinline__ uint16_t st_roce_ld_cv(const uint16_t* p) {
+    uint16_t v;
+    asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t st_roce_ld_cv(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint4 st_roce_ld_cv(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void st_roce_st_cg(uint16_t* p, uint16_t v) {
+    asm volatile("st.global.cg.u16 [%0], %1;" : : "l"(p), "h"(v) : "memory");
+}
+
+__device__ __forceinline__ void st_roce_st_cg(uint32_t* p, uint32_t v) {
+    asm volatile("st.global.cg.u32 [%0], %1;" : : "l"(p), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ void st_roce_st_cg(uint4* p, uint4 v) {
+    asm volatile("st.global.cg.v4.u32 [%0], {%1, %2, %3, %4};"
+                 : : "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+
+// IEEE RN FP32 add (== __fadd_rn under --ftz=false: no .ftz, never contracted), as PTX for the F32 kernels.
+__device__ __forceinline__ float st_roce_fadd_rn(float a, float b) {
+    float r;
+    asm("add.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+
 __device__ __forceinline__ uint64_t st_roce_globaltimer_ns() {
     uint64_t t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
@@ -137,7 +188,7 @@ __device__ __forceinline__ uint32_t st_roce_bf16x2_sum(uint32_t r0, uint32_t r1)
 }
 
 __device__ __forceinline__ uint32_t st_roce_f32_sum(uint32_t r0, uint32_t r1) {
-    return __float_as_uint(__fadd_rn(__uint_as_float(r0), __uint_as_float(r1)));
+    return __float_as_uint(st_roce_fadd_rn(__uint_as_float(r0), __uint_as_float(r1)));
 }
 
 template <uint32_t kOp>
@@ -217,13 +268,13 @@ __device__ __forceinline__ void st_roce_stage(uint8_t* __restrict__ dst, const u
         const uint4*   s  = reinterpret_cast<const uint4*>(src);
         uint4*         d  = reinterpret_cast<uint4*>(dst);
 #pragma unroll 4
-        for (uint64_t i = tid; i < nv; i += stride) __stcg(d + i, s[i]);
+        for (uint64_t i = tid; i < nv; i += stride) st_roce_st_cg(d + i, s[i]);
         done = nv << 4;
     }
     const T*       s  = reinterpret_cast<const T*>(src + done);
     T*             d  = reinterpret_cast<T*>(dst + done);
     const uint64_t ne = (nbytes - done) / sizeof(T);
-    for (uint64_t i = tid; i < ne; i += stride) __stcg(d + i, s[i]);
+    for (uint64_t i = tid; i < ne; i += stride) st_roce_st_cg(d + i, s[i]);
 }
 
 // Copy with the source read through __ldcv (peer staging) or plain loads (local input). dst / src may be identical
@@ -238,7 +289,7 @@ __device__ __forceinline__ void st_roce_copy_out(uint8_t* dst, const uint8_t* sr
         uint4*         d  = reinterpret_cast<uint4*>(dst);
         for (uint64_t i = tid; i < nv; i += stride) {
             if constexpr (kPeer) {
-                d[i] = __ldcv(s + i);
+                d[i] = st_roce_ld_cv(s + i);
             } else {
                 d[i] = s[i];
             }
@@ -250,7 +301,7 @@ __device__ __forceinline__ void st_roce_copy_out(uint8_t* dst, const uint8_t* sr
     const uint64_t ne = (nbytes - done) / sizeof(T);
     for (uint64_t i = tid; i < ne; i += stride) {
         if constexpr (kPeer) {
-            d[i] = __ldcv(s + i);
+            d[i] = st_roce_ld_cv(s + i);
         } else {
             d[i] = s[i];
         }
@@ -269,19 +320,18 @@ __device__ __forceinline__ void st_roce_combine(uint8_t* dst, const uint8_t* loc
         uint4*         d  = reinterpret_cast<uint4*>(dst);
         uint64_t       i  = tid;
         // 2-way unrolled BY HAND: both loads of an iteration are issued before either store (same-thread indices
-        // only). `unroll 1` stops ptxas from unrolling further (4 more uint4 pairs live per step in the F32
-        // instantiation is what pushes it into an 8 B spill slot -> STACK:8).
+        // only); `unroll 1` keeps ptxas from stacking more uint4 pairs on top.
 #pragma unroll 1
         for (; i + stride < nv; i += 2u * stride) {
             const uint4 l0 = l[i];
             const uint4 l1 = l[i + stride];
-            const uint4 p0 = __ldcv(p + i);
-            const uint4 p1 = __ldcv(p + i + stride);
+            const uint4 p0 = st_roce_ld_cv(p + i);
+            const uint4 p1 = st_roce_ld_cv(p + i + stride);
             d[i]          = st_roce_sum_vec<kOp>(l0, p0, rank0);
             d[i + stride] = st_roce_sum_vec<kOp>(l1, p1, rank0);
         }
 #pragma unroll 1
-        for (; i < nv; i += stride) d[i] = st_roce_sum_vec<kOp>(l[i], __ldcv(p + i), rank0);
+        for (; i < nv; i += stride) d[i] = st_roce_sum_vec<kOp>(l[i], st_roce_ld_cv(p + i), rank0);
         done = nv << 4;
     }
     const T*       l  = reinterpret_cast<const T*>(local + done);
@@ -289,7 +339,7 @@ __device__ __forceinline__ void st_roce_combine(uint8_t* dst, const uint8_t* loc
     T*             d  = reinterpret_cast<T*>(dst + done);
     const uint64_t ne = (nbytes - done) / sizeof(T);
     for (uint64_t i = tid; i < ne; i += stride) {
-        d[i] = st_roce_sum_elem<kOp, T>(l[i], __ldcv(p + i), rank0);
+        d[i] = st_roce_sum_elem<kOp, T>(l[i], st_roce_ld_cv(p + i), rank0);
     }
 }
 
@@ -300,13 +350,69 @@ __device__ __forceinline__ void st_roce_combine(uint8_t* dst, const uint8_t* loc
 // STACK:0 rule: the host guarantees rows * d_model < 2^32, so (r, d) uses an INLINE 32-bit divmod. A 64-bit `/` or `%`
 // compiles to a call into nvcc's udiv64 subroutine; inside the single-CTA chunk loop (many live registers across the
 // call) that ABI call forced a 24 B stack frame on st_roce_allreduce_bf16_hc_write_exact (v24 9f20301: STACK:24).
+// Two packed BF16 X elements (lo = element 2k, hi = 2k + 1) updated with their y values and one stream's inj.
+__device__ __forceinline__ uint32_t st_roce_hc_pair(uint32_t x_pair, float y_lo, float y_hi, float inj) {
+    const uint32_t lo = st_roce_hc_elem(static_cast<uint16_t>(x_pair & 0xFFFFu), y_lo, inj);
+    const uint32_t hi = st_roce_hc_elem(static_cast<uint16_t>(x_pair >> 16), y_hi, inj);
+    return lo | (hi << 16);
+}
+
+// Vector fast path (Wave 3): 8 BF16 per thread-iteration with uint4 loads / stores on local, peer (ld.cv), y and X.
+// Requires d_model % 8 == 0, x_row_stride % 8 == 0, e0 % 8 == 0 (always true: chunk_elems = slot_bytes / 2 is a
+// multiple of 2048) and 16 B alignment of y, local, peer and X; then the 8 elements of vector v share one row, so the
+// 32-bit divmod runs once per 8 elements. Elements [8 * nv, n) fall through to the scalar loop. Bitwise identical to
+// the scalar path: st_roce_sum_vec<BF16> == 8 x st_roce_sum_elem, st_roce_hc_pair == 2 x st_roce_hc_elem. No local
+// arrays (named y0..y7 registers), so STACK:0 LOCAL:0.
 __device__ __forceinline__ void st_roce_hc_combine(uint16_t* y_out, const uint16_t* local, const uint16_t* peer,
                                                    uint64_t e0, uint64_t n, uint64_t tid, uint64_t stride,
                                                    bool rank0, const RoceHcParams& h) {
     const uint64_t dm      = h.d_model;
     const bool     write_y = h.y_discard == 0u;
-    for (uint64_t i = tid; i < n; i += stride) {
-        const uint16_t ysum = st_roce_sum_elem<kRoceOpSumBF16, uint16_t>(local[i], __ldcv(peer + i), rank0);
+    uint64_t       done    = 0;
+    if (((h.d_model | h.x_row_stride) & 7u) == 0u && (e0 & 7u) == 0u &&
+        ((reinterpret_cast<uintptr_t>(y_out) | reinterpret_cast<uintptr_t>(local) |
+          reinterpret_cast<uintptr_t>(peer) | reinterpret_cast<uintptr_t>(h.x)) & 15u) == 0u) {
+        const uint64_t nv   = n >> 3;
+        const uint32_t dm8  = h.d_model >> 3;
+        const uint32_t v0   = static_cast<uint32_t>(e0 >> 3);  // e0 < 2^32 (host-validated rows * d_model)
+        const uint4*   l4   = reinterpret_cast<const uint4*>(local);
+        const uint4*   p4   = reinterpret_cast<const uint4*>(peer);
+        uint4*         y4   = reinterpret_cast<uint4*>(y_out + e0);  // y_out is the BASE of y (index e0 + i)
+#pragma unroll 1
+        for (uint64_t v = tid; v < nv; v += stride) {
+            const uint4 ys = st_roce_sum_vec<kRoceOpSumBF16>(l4[v], st_roce_ld_cv(p4 + v), rank0);
+            if (write_y) y4[v] = ys;
+            const uint32_t  idx8    = v0 + static_cast<uint32_t>(v);
+            const uint32_t  r32     = idx8 / dm8;
+            const uint64_t  r       = r32;
+            const uint64_t  dv      = idx8 - r32 * dm8;
+            const float     y0      = __uint_as_float(ys.x << 16);
+            const float     y1      = __uint_as_float(ys.x & 0xFFFF0000u);
+            const float     y2      = __uint_as_float(ys.y << 16);
+            const float     y3      = __uint_as_float(ys.y & 0xFFFF0000u);
+            const float     y4f     = __uint_as_float(ys.z << 16);
+            const float     y5      = __uint_as_float(ys.z & 0xFFFF0000u);
+            const float     y6      = __uint_as_float(ys.w << 16);
+            const float     y7      = __uint_as_float(ys.w & 0xFFFF0000u);
+            const uint16_t* inj_row = h.inj + r * h.inj_stride;
+            uint16_t*       x_row   = h.x + r * h.x_row_stride + dv * 8u;
+#pragma unroll 1
+            for (uint32_t s = 0u; s < h.hc_count; ++s) {
+                uint4* xp = reinterpret_cast<uint4*>(x_row + static_cast<uint64_t>(s) * dm);
+                const uint4 xv  = *xp;
+                const float inj = st_roce_bf2f(inj_row[s]);
+                uint4       xo;
+                xo.x = st_roce_hc_pair(xv.x, y0, y1, inj);
+                xo.y = st_roce_hc_pair(xv.y, y2, y3, inj);
+                xo.z = st_roce_hc_pair(xv.z, y4f, y5, inj);
+                xo.w = st_roce_hc_pair(xv.w, y6, y7, inj);
+                *xp  = xo;
+            }
+        }
+        done = nv << 3;
+    }
+    for (uint64_t i = done + tid; i < n; i += stride) {
+        const uint16_t ysum = st_roce_sum_elem<kRoceOpSumBF16, uint16_t>(local[i], st_roce_ld_cv(peer + i), rank0);
         const uint64_t idx  = e0 + i;
         if (write_y) y_out[idx] = ysum;
         const uint32_t  i32     = static_cast<uint32_t>(idx);  // idx < rows * d_model < 2^32 (host-validated)

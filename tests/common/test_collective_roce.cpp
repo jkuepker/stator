@@ -1062,7 +1062,7 @@ void run_hc_case(Pair& p, V24Rank rk[2], const HcCase& hc, uint32_t salt) {
         CHECK_HEALTHY(c);
         seq1[r] = c.completed_seq();
     });
-    const uint64_t chunk  = kV24Slot / 2;
+    const uint64_t chunk  = p.c[0]->slot_bytes() / 2;
     const uint64_t chunks = (n + chunk - 1) / chunk;
     for (int r = 0; r < 2; ++r) CHECK(seq1[r] - seq0[r] == 2 * chunks);  // fused + unfused, identical chunking
 
@@ -1195,6 +1195,16 @@ void test_loopback_gpu_v24(CudaDevice& dev) {
     // y_stride 0, odd salt -> y_stride = d_model, matching each replay). On 4 KiB slots they run 513 / 127 chunks.
     run_hc_case(p, rk, HcCase{503, 2085, 2, 0, 0, false}, 200);       // y 2,097,510 B, pipeline
     run_hc_case(p, rk, HcCase{67, 3876, 2, 7759, 5, true}, 201);      // y_discard, padded strides, pipeline
+    // Wave 3 uint4 fast path, Qwen4 geometry (d_model 2048, hc 4): decode R = 1..16 (single-CTA) and prefill R = 128 /
+    // 256 (pipeline, 128 / 256 chunks on 4 KiB slots, every chunk boundary splits the index space at a multiple of 8).
+    {
+        const uint32_t rows_list[] = {1, 2, 3, 7, 8, 16, 128, 256};
+        for (const uint32_t rows : rows_list) {
+            run_hc_case(p, rk, HcCase{rows, 2048, 4, 0, 0, (rows & 1u) != 0u}, 300 + rows);
+        }
+        run_hc_case(p, rk, HcCase{64, 2048, 4, 4 * 2048 + 8, 4, false}, 299);  // padded (8-aligned) X rows: vector
+        run_hc_case(p, rk, HcCase{64, 2048, 4, 4 * 2048 + 4, 4, false}, 298);  // non-8 X stride: scalar fallback
+    }
     const LargeOut fast = run_large(p, rk, 77);
     std::printf("  large f32 / bf16 / gather (49 + 35 + 20 chunks, fast path): OK\n");
 
@@ -1234,6 +1244,38 @@ void test_loopback_gpu_v24(CudaDevice& dev) {
     std::printf("  -> PASS\n");
 }
 
+// ================================================================================================
+// 9. v24 Wave 3: uint4 fused hc_write on the DEFAULT geometry (16 MiB staging = 4 x 4 MiB slots), Qwen4 d_model 2048,
+//    hc 4, R = 1 .. 4096 (4096 rows = 16 MiB = 4 chunks: multi-chunk pipeline with lookahead), y_discard both ways.
+// ================================================================================================
+void test_loopback_gpu_v24_wave3(CudaDevice& dev) {
+    std::printf("[TEST 9] v24 Wave 3 uint4 hc_write, default 16 MiB staging, d_model 2048 hc 4, R = 1 .. 4096...\n");
+    Pair p = make_pair(40600, test_opts(roce::kRoceDefaultStaging));
+    CHECK(p.c[0]->slot_bytes() == roce::kRoceDefaultStaging / roce::kRoceSlots);
+    V24Rank rk[2];
+    on_both([&](int r) {
+        V24Rank& k = rk[r];
+        CHECK_OK(CudaStream::create(dev, &k.s));
+        CHECK_OK(dev.alloc_device(16 * kMiB, 256, &k.y));   // 4096 x 2048 BF16
+        CHECK_OK(dev.alloc_device(16 * kMiB, 256, &k.y2));
+        CHECK_OK(dev.alloc_device(64 * kMiB, 256, &k.x));   // 4096 x 4 x 2048 BF16
+        CHECK_OK(dev.alloc_device(64 * kKiB, 256, &k.inj));
+        CHECK_OK(p.c[r]->barrier());
+    });
+    const uint32_t rows_list[] = {1, 4, 16, 33, 128, 512, 2048, 4096};
+    for (const uint32_t rows : rows_list) {
+        run_hc_case(p, rk, HcCase{rows, 2048, 4, 0, 0, (rows & 1u) != 0u}, 400 + rows);
+        run_hc_case(p, rk, HcCase{rows, 2048, 4, 0, 0, (rows & 1u) == 0u}, 500 + rows);
+    }
+    run_hc_case(p, rk, HcCase{2048, 2051, 4, 0, 0, false}, 600);  // odd d_model, 2 chunks: scalar path at scale
+    on_both([&](int r) {
+        CHECK(p.c[r]->healthy());
+        CHECK_OK(rk[r].s->synchronize());
+        CHECK_OK(p.c[r]->barrier());
+    });
+    std::printf("  -> PASS\n");
+}
+
 } // namespace
 
 int main() {
@@ -1259,6 +1301,7 @@ int main() {
     }
     test_loopback_gpu(*dev);
     test_loopback_gpu_v24(*dev);
+    test_loopback_gpu_v24_wave3(*dev);
     std::printf("=== ALL test_collective_roce SUITES PASSED ===\n");
     return 0;
 }
