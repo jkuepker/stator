@@ -633,6 +633,9 @@ bool prop_graph(Fabric& f, const prop::Config& cfg) {
         std::string why;
         for (int r = 0; r < 2 && why.empty(); ++r) {
             if (!run[r].error.empty()) why = "rank " + std::to_string(r) + ": " + run[r].error;
+            if (why.empty() && !f.ep[r].comm->healthy()) {
+                why = "rank " + std::to_string(r) + " unhealthy: " + f.ep[r].comm->last_error();
+            }
         }
         const bool     hcw    = c.op == kHCW;
         const uint32_t ref_op = hcw ? kBF16 : c.op;
@@ -927,9 +930,20 @@ bool run_hc_trial(Fabric& f, const HcTrial& t, std::string* why) {
             return false;
         }
     }
+    // A GPU doorbell fault (e.g. a timed-out wait) makes the kernel skip its combine silently; report it as such
+    // instead of as a data mismatch.
+    for (int r = 0; r < 2; ++r) {
+        if (!f.ep[r].comm->healthy()) {
+            *why = "rank " + std::to_string(r) + " unhealthy: " + f.ep[r].comm->last_error();
+            return false;
+        }
+    }
     if (n == 0) return true;
-    if (y_u[0] != y_u[1] || x_u[0] != x_u[1] || x_f[0] != x_f[1] || y_f[0] != y_f[1]) {
-        *why = "rank 0 and rank 1 differ (bitwise)";
+    // With y_discard the fused y keeps each rank's OWN partial (checked per rank below), so y_f is rank-specific.
+    if (y_u[0] != y_u[1] || x_u[0] != x_u[1] || x_f[0] != x_f[1] || (!t.y_discard && y_f[0] != y_f[1])) {
+        *why = std::string("rank 0 and rank 1 differ (bitwise):") + (y_u[0] != y_u[1] ? " unfused-y" : "") +
+               (x_u[0] != x_u[1] ? " unfused-X" : "") + (x_f[0] != x_f[1] ? " fused-X" : "") +
+               (!t.y_discard && y_f[0] != y_f[1] ? " fused-y" : "");
         return false;
     }
     if (!check_reference(roce::kRoceOpSumBF16, n, t.y, y_u[0], why)) return false;
@@ -1245,6 +1259,20 @@ int main(int argc, char** argv) {
         std::printf("\nSKIP: CudaDevice::create failed (%s)\n", st.message.c_str());
         (void)cudaGetLastError();
         return 77;
+    }
+    // Regression: load the test-local replica kernel EAGERLY, before any doorbell kernel exists. Under
+    // CUDA_MODULE_LOADING=LAZY its first launch (inside prop_hc_write, while the peer rank's st_roce wait kernel spins
+    // on the same GPU) loaded the module with a context synchronization that waited for the spinning peer, which in
+    // turn waited for this rank's next ring -> the peer's wait timed out (sticky fault code 1), its combine was
+    // skipped ("rank 0 and rank 1 differ") and the dead communicator failed the next property. Same rule as
+    // roce::preload_roce_kernels() for the library kernels.
+    {
+        cudaFuncAttributes attr{};
+        const cudaError_t  le = cudaFuncGetAttributes(&attr, st_test_hc_write_ref);
+        if (le != cudaSuccess) {
+            std::fprintf(stderr, "preload st_test_hc_write_ref: %s\n", cudaGetErrorString(le));
+            return 1;
+        }
     }
 
     bool ok = true;
