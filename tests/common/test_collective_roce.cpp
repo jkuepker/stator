@@ -117,13 +117,31 @@ RoceConfig loop_cfg(int rank, uint16_t port) {
     return c;
 }
 
+// 20 s defaults; STATOR_ROCE_TIMEOUT_MS / STATOR_ROCE_CONNECT_TIMEOUT_MS override them (e.g. 180000 under
+// compute-sanitizer, whose instrumentation slowdown otherwise exceeds the GPU ack wait: the wait faults with
+// kRoceFaultTimeout and the kernel skips its combine, leaving the buffer holding the rank's own input).
 roce::RoceOptions test_opts(uint64_t staging = 64 * kKiB) {
     roce::RoceOptions o;
     o.staging_bytes      = staging;
     o.connect_timeout_ms = 20000;
     o.op_timeout_ms      = 20000;
+    const roce::RoceOptions env = roce::options_from_env();
+    if (std::getenv("STATOR_ROCE_TIMEOUT_MS") != nullptr) o.op_timeout_ms = env.op_timeout_ms;
+    if (std::getenv("STATOR_ROCE_CONNECT_TIMEOUT_MS") != nullptr) o.connect_timeout_ms = env.connect_timeout_ms;
     return o;
 }
+
+// After every stream synchronize that follows a collective: a GPU doorbell fault (timed-out / aborted ack wait) makes
+// the kernel exit WITHOUT writing its output while synchronize() still succeeds, so a fault must be reported as such
+// before any data comparison (never as a silent "BF16 MISMATCH").
+#define CHECK_HEALTHY(comm)                                                                            \
+    do {                                                                                               \
+        if (!(comm).healthy()) {                                                                       \
+            std::fprintf(stderr, "[FAIL] %s:%d: communicator unhealthy: %s\n", __FILE__, __LINE__,    \
+                         (comm).last_error().c_str());                                                 \
+            std::abort();                                                                              \
+        }                                                                                              \
+    } while (0)
 
 struct Pair {
     std::unique_ptr<RoceCollective> c[2];
@@ -765,6 +783,10 @@ void test_no_gpu_contract() {
         empty.rows    = 16;
         empty.d_model = 0;
         CHECK_OK(hcw(BufferView{}, empty));  // d_model == 0
+        CollectiveHcWrite huge = hw;
+        huge.rows    = 65536;
+        huge.d_model = 65536;  // rows * d_model == 2^32: kernels use an inline 32-bit divmod (STACK:0)
+        CHECK(hcw(y, huge).code == ErrorCode::InvalidArgument);
         // Live rollback: Unsupported before any other check (callers fall back to all_reduce_bf16 + hc_write).
         {
             EnvGuard g("STATOR_NO_V24_ROCE_FAST", "1");
@@ -827,6 +849,7 @@ void test_loopback_gpu(CudaDevice& dev) {
         std::vector<float> got(n);
         CHECK_OK(s->copy_d2h_async(got.data(), f32.view(), n * 4));
         CHECK_OK(s->synchronize());
+        CHECK_HEALTHY(c);
         for (size_t i = 0; i < n; ++i) CHECK(got[i] == static_cast<float>(i % 97) * 0.5f + 1000.0f);
 
         // bf16 in place: small integers (exact): rank0 k, rank1 16 + k -> 16 + 2k.
@@ -842,6 +865,7 @@ void test_loopback_gpu(CudaDevice& dev) {
         std::vector<uint16_t> gb(n);
         CHECK_OK(s->copy_d2h_async(gb.data(), bf.view(), n * 2));
         CHECK_OK(s->synchronize());
+        CHECK_HEALTHY(c);
         for (size_t i = 0; i < n; ++i) {
             const uint16_t exp = bf_of(16.0f + 2.0f * static_cast<float>(i % 13));
             if (gb[i] != exp) {
@@ -860,6 +884,7 @@ void test_loopback_gpu(CudaDevice& dev) {
         std::vector<uint16_t> gg(2 * n);
         CHECK_OK(s->copy_d2h_async(gg.data(), gat.view(), 2 * n * 2));
         CHECK_OK(s->synchronize());
+        CHECK_HEALTHY(c);
         for (size_t q = 0; q < 2; ++q) {
             for (size_t i = 0; i < n; ++i) CHECK(gg[q * n + i] == static_cast<uint16_t>(i * 7 + q * 50000));
         }
@@ -872,6 +897,7 @@ void test_loopback_gpu(CudaDevice& dev) {
         CHECK_OK(s->copy_d2h_async(got.data(), outp.view(), n * 4));
         CHECK_OK(s->copy_d2h_async(send_back.data(), f32.view(), n * 4));
         CHECK_OK(s->synchronize());
+        CHECK_HEALTHY(c);
         for (size_t i = 0; i < n; ++i) {
             CHECK(got[i] == static_cast<float>(i) * 1.0f + static_cast<float>(i) * -0.5f);
             CHECK(send_back[i] == hf[i]);
@@ -1033,6 +1059,7 @@ void run_hc_case(Pair& p, V24Rank rk[2], const HcCase& hc, uint32_t salt) {
             CHECK_OK(k.s->copy_d2h_async(y_unfused[r].data(), k.y2.view(), n * 2));
         }
         CHECK_OK(k.s->synchronize());
+        CHECK_HEALTHY(c);
         seq1[r] = c.completed_seq();
     });
     const uint64_t chunk  = kV24Slot / 2;
@@ -1111,6 +1138,7 @@ LargeOut run_large(Pair& p, V24Rank rk[2], uint32_t salt) {
         CHECK_OK(c.all_gather_bf16(send, k.out.view(0, 2 * ng * 2), ng, *k.s));
         CHECK_OK(k.s->copy_d2h_async(o.gat[r].data(), k.out.view(), 2 * ng * 2));
         CHECK_OK(k.s->synchronize());
+        CHECK_HEALTHY(c);
         seq1[r] = c.completed_seq();
     });
     const uint64_t chunks = (nf + 1023) / 1024 + (nb + 2047) / 2048 + (ng + 2047) / 2048;
@@ -1139,9 +1167,9 @@ void test_loopback_gpu_v24(CudaDevice& dev) {
     on_both([&](int r) {
         V24Rank& k = rk[r];
         CHECK_OK(CudaStream::create(dev, &k.s));
-        CHECK_OK(dev.alloc_device(256 * kKiB, 256, &k.y));
-        CHECK_OK(dev.alloc_device(256 * kKiB, 256, &k.y2));
-        CHECK_OK(dev.alloc_device(512 * kKiB, 256, &k.x));
+        CHECK_OK(dev.alloc_device(4 * kMiB, 256, &k.y));   // replay shape rows=503 x d=2085: 2,097,510 B
+        CHECK_OK(dev.alloc_device(4 * kMiB, 256, &k.y2));
+        CHECK_OK(dev.alloc_device(8 * kMiB, 256, &k.x));   // replay shape X: 503 x 2 x 2085 x 2 B = 4,195,020 B
         CHECK_OK(dev.alloc_device(16 * kKiB, 256, &k.inj));
         CHECK_OK(dev.alloc_device(256 * kKiB, 256, &k.big));
         CHECK_OK(dev.alloc_device(512 * kKiB, 256, &k.out));
@@ -1163,6 +1191,10 @@ void test_loopback_gpu_v24(CudaDevice& dev) {
     };
     uint32_t salt = 1;
     for (const HcCase& hc : cases) run_hc_case(p, rk, hc, salt++);
+    // Deterministic regressions: the exact prop_collective_roce replay shapes from the 9f20301 Spark run (even salt ->
+    // y_stride 0, odd salt -> y_stride = d_model, matching each replay). On 4 KiB slots they run 513 / 127 chunks.
+    run_hc_case(p, rk, HcCase{503, 2085, 2, 0, 0, false}, 200);       // y 2,097,510 B, pipeline
+    run_hc_case(p, rk, HcCase{67, 3876, 2, 7759, 5, true}, 201);      // y_discard, padded strides, pipeline
     const LargeOut fast = run_large(p, rk, 77);
     std::printf("  large f32 / bf16 / gather (49 + 35 + 20 chunks, fast path): OK\n");
 

@@ -279,6 +279,10 @@ bool make_fabric(CudaDevice& dev, uint16_t port, uint64_t staging, uint64_t scra
     o.staging_bytes      = staging;
     o.connect_timeout_ms = 30000;
     o.op_timeout_ms      = 30000;
+    // STATOR_ROCE_TIMEOUT_MS / STATOR_ROCE_CONNECT_TIMEOUT_MS override (e.g. 180000 under compute-sanitizer).
+    const roce::RoceOptions env = roce::options_from_env();
+    if (std::getenv("STATOR_ROCE_TIMEOUT_MS") != nullptr) o.op_timeout_ms = env.op_timeout_ms;
+    if (std::getenv("STATOR_ROCE_CONNECT_TIMEOUT_MS") != nullptr) o.connect_timeout_ms = env.connect_timeout_ms;
     f->scratch           = scratch;
     Status st[2];
     on_both([&](int r) {
@@ -379,6 +383,10 @@ bool run_trial(Fabric& f, const CollTrial& t, std::string* why) {
     for (int r = 0; r < 2; ++r) {
         if (!st[r].ok()) {
             if (why) *why = "rank " + std::to_string(r) + ": " + st[r].message;
+            return false;
+        }
+        if (!f.ep[r].comm->healthy()) {  // a faulted doorbell kernel exits without writing; synchronize() succeeds
+            if (why) *why = "rank " + std::to_string(r) + " unhealthy: " + f.ep[r].comm->last_error();
             return false;
         }
     }
@@ -828,6 +836,18 @@ std::string show_hc(const HcTrial& t) {
     return buf;
 }
 
+// Values for a fixed shape: per-rank y partials (mode 0..3), replicated X / inj (edge values in mode 1).
+void fill_hc_values(prop::Rng& r, HcTrial* t) {
+    const uint64_t n = uint64_t(t->rows) * t->d_model;
+    gen_inputs(r, roce::kRoceOpSumBF16, n, t->mode, t->y);
+    const uint64_t x_el   = t->rows != 0 ? (t->rows - 1u) * hc_x_rs(*t) + uint64_t(t->hc_count) * t->d_model : 0;
+    const uint64_t inj_el = t->rows != 0 ? (t->rows - 1u) * hc_inj_s(*t) + t->hc_count : 0;
+    t->x.resize(x_el);
+    t->inj.resize(inj_el);
+    for (auto& v : t->x) v = gen_bf16(r, t->mode == 1);
+    for (auto& v : t->inj) v = gen_bf16(r, t->mode == 1);
+}
+
 HcTrial gen_hc(prop::Rng& r, uint64_t half_scratch) {
     HcTrial t;
     static const std::vector<uint64_t> dms = {1, 2, 3, 7, 8, 9, 64, 127, 1000, 2048, 2051, 4099};
@@ -849,15 +869,51 @@ HcTrial gen_hc(prop::Rng& r, uint64_t half_scratch) {
         t.rows = static_cast<uint32_t>(1 + prop::log_uniform_u64(r, 4096));
     }
     t.rows = static_cast<uint32_t>(std::min<uint64_t>(t.rows, max_rows));
-    const uint64_t n = uint64_t(t.rows) * t.d_model;
-    gen_inputs(r, roce::kRoceOpSumBF16, n, t.mode, t.y);
-    const uint64_t x_el   = t.rows != 0 ? (t.rows - 1u) * x_rs + uint64_t(t.hc_count) * t.d_model : 0;
-    const uint64_t inj_el = t.rows != 0 ? (t.rows - 1u) * hc_inj_s(t) + t.hc_count : 0;
-    t.x.resize(x_el);
-    t.inj.resize(inj_el);
-    for (auto& v : t.x) v = gen_bf16(r, t.mode == 1);
-    for (auto& v : t.inj) v = gen_bf16(r, t.mode == 1);
+    fill_hc_values(r, &t);
     return t;
+}
+
+bool run_hc_trial(Fabric& f, const HcTrial& t, std::string* why);  // defined below
+
+// Fixed-shape hc_write regressions: the exact replay inputs of the 9f20301 Spark failures (shape + value mode), run on
+// every fabric whose scratch holds them. Rows 503 x d 2085 is a single 2 MB pipelined chunk on 4 MiB slots (129 chunks
+// on 16 KiB slots); rows 67 x d 3876 with y_discard covers the per-rank y semantics of discard.
+bool prop_hc_regressions(Fabric& f, uint64_t seed, const char* fabric) {
+    struct Shape {
+        uint32_t rows, d_model, hc_count, x_row_stride, inj_stride, y_stride;
+        bool     y_discard;
+        uint32_t mode;
+    };
+    const Shape shapes[] = {
+        {503, 2085, 2, 0, 0, 0, false, 3},     // replay STATOR_PROP_SEED=24671985957937190 (16 MiB staging)
+        {67, 3876, 2, 7759, 5, 3876, true, 0},  // replay STATOR_PROP_SEED=24766843092171388 (64 KiB staging)
+        {67, 3876, 2, 7759, 5, 3876, false, 1}, // same geometry, y written back, edge values
+    };
+    const uint64_t half = f.scratch / 2;
+    bool           ok   = true;
+    uint32_t       idx  = 0;
+    for (const Shape& s : shapes) {
+        HcTrial t;
+        t.rows         = s.rows;
+        t.d_model      = s.d_model;
+        t.hc_count     = s.hc_count;
+        t.x_row_stride = s.x_row_stride;
+        t.inj_stride   = s.inj_stride;
+        t.y_stride     = s.y_stride;
+        t.y_discard    = s.y_discard;
+        t.mode         = s.mode;
+        if (uint64_t(t.rows) * hc_x_rs(t) * 2 > half || uint64_t(t.rows) * t.d_model * 2 > half) continue;
+        prop::Rng rng(prop::trial_seed(seed, 0xFEEDu + idx++));
+        fill_hc_values(rng, &t);
+        std::string why;
+        if (!run_hc_trial(f, t, &why)) {
+            std::fprintf(stderr, "[PROP FAIL] hc_write regression (%s)\n  input  : %s\n  reason : %s\n", fabric,
+                         show_hc(t).c_str(), why.c_str());
+            ok = false;
+        }
+    }
+    if (ok) std::printf("[prop] PASS hc_write fixed replay regressions (%s, %u shapes)\n", fabric, idx);
+    return ok;
 }
 
 bool run_hc_trial(Fabric& f, const HcTrial& t, std::string* why) {
@@ -1284,6 +1340,7 @@ int main(int argc, char** argv) {
         const std::vector<uint64_t> counts = {0, 1, 7, 127, 2048, 4096, 8193, 16384, 16385, 65536, 1048576};
         ok = prop_fixed_shapes(big, cfg.seed, "fixed shapes x ops x in/out-of-place (16 MiB staging)", counts) && ok;
         ok = prop_parity(big, cfg, "parity: rank0 == rank1 == FP32 reference (16 MiB staging)", counts, 200000) && ok;
+        ok = prop_hc_regressions(big, cfg.seed, "16 MiB staging") && ok;
         ok = prop_hc_write(big, cfg, "fused hc_write == all_reduce_bf16 + qw4_hc_write (16 MiB staging)") && ok;
         ok = prop_broadcast(big, cfg) && ok;
         ok = prop_slice_overlap(big, cfg) && ok;
@@ -1304,6 +1361,7 @@ int main(int argc, char** argv) {
         ok = prop_fixed_shapes(small, small_cfg.seed, "fixed multi-chunk shapes (64 KiB staging)", counts) && ok;
         ok = prop_parity(small, small_cfg, "parity multi-chunk (64 KiB staging, 256 KiB collectives)", counts, 140000) &&
              ok;
+        ok = prop_hc_regressions(small, small_cfg.seed, "64 KiB staging") && ok;
         ok = prop_hc_write(small, small_cfg, "fused hc_write multi-chunk (64 KiB staging, rows split across chunks)") &&
              ok;
         ok = prop_graph(small, cfg) && ok;

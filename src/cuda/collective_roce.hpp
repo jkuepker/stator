@@ -180,8 +180,10 @@ struct RoceKernelParams {
     uint32_t       op         = 0;        // kRoceOp*
     int32_t        rank       = 0;        // 0 or 1
     uint32_t       fast       = 0;        // 1: v24 multi-CTA pipeline for payloads > kRoceFastMinBytes
-    uint32_t       reserved   = 0;
-    RoceHcParams   hc{};                  // kRoceOpHcWriteBF16 only
+    uint32_t       nchunks    = 0;        // ceil(count / chunk_elems): filled by launch_roce_collective on the host
+                                          // (device code never performs a runtime 64-bit division: those compile to
+                                          // an ABI subroutine call that forces a stack frame -> STACK != 0)
+    RoceHcParams   hc{};                  // kRoceOpHcWriteBF16 only (count = rows * d_model must be < 2^32)
 };
 
 // Element size of an op's wire payload (F32: 4, BF16 / gather / hc_write: 2).

@@ -97,6 +97,17 @@ __device__ __forceinline__ void st_roce_st_relaxed_sys_u32(uint32_t* p, uint32_t
     asm volatile("st.relaxed.sys.global.u32 [%0], %1;" : : "l"(p), "r"(v) : "memory");
 }
 
+// Full system-scope acquire/release fence for the calling thread (orders its later stage_recv loads after the
+// verdict published by the ack acquire + bar.sync, independent of barrier scope / kernel-boundary semantics).
+__device__ __forceinline__ void st_roce_fence_acq_rel_sys() { asm volatile("fence.acq_rel.sys;" ::: "memory"); }
+
+// Multi-CTA ticket: acq_rel at GPU scope, so the last CTA acquires every earlier CTA's (system-fenced) staging stores.
+__device__ __forceinline__ uint32_t st_roce_atom_add_acq_rel_gpu_u32(uint32_t* p, uint32_t v) {
+    uint32_t old;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
+    return old;
+}
+
 __device__ __forceinline__ uint64_t st_roce_globaltimer_ns() {
     uint64_t t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
@@ -277,6 +288,9 @@ __device__ __forceinline__ void st_roce_combine(uint8_t* dst, const uint8_t* loc
 // the GLOBAL index e0 + i, so a chunk boundary (slot_bytes need not be a multiple of a row) may split a row anywhere.
 // y_out / local may alias (in place): element i is read and written by one thread. Distinct (r, s, d) never alias in X
 // (host validates x_row_stride >= hc_count * d_model), so every X element is updated by exactly one thread.
+// STACK:0 rule: the host guarantees rows * d_model < 2^32, so (r, d) uses an INLINE 32-bit divmod. A 64-bit `/` or `%`
+// compiles to a call into nvcc's udiv64 subroutine; inside the single-CTA chunk loop (many live registers across the
+// call) that ABI call forced a 24 B stack frame on st_roce_allreduce_bf16_hc_write_exact (v24 9f20301: STACK:24).
 __device__ __forceinline__ void st_roce_hc_combine(uint16_t* y_out, const uint16_t* local, const uint16_t* peer,
                                                    uint64_t e0, uint64_t n, uint64_t tid, uint64_t stride,
                                                    bool rank0, const RoceHcParams& h) {
@@ -286,17 +300,10 @@ __device__ __forceinline__ void st_roce_hc_combine(uint16_t* y_out, const uint16
         const uint16_t ysum = st_roce_sum_elem<kRoceOpSumBF16, uint16_t>(local[i], __ldcv(peer + i), rank0);
         const uint64_t idx  = e0 + i;
         if (write_y) y_out[idx] = ysum;
-        uint64_t r;
-        uint64_t d;
-        if (idx <= 0xFFFFFFFFull) {  // 32-bit divmod fast path (every realistic shape)
-            const uint32_t i32 = static_cast<uint32_t>(idx);
-            const uint32_t r32 = i32 / h.d_model;
-            r = r32;
-            d = i32 - r32 * h.d_model;
-        } else {
-            r = idx / dm;
-            d = idx - r * dm;
-        }
+        const uint32_t  i32     = static_cast<uint32_t>(idx);  // idx < rows * d_model < 2^32 (host-validated)
+        const uint32_t  r32     = i32 / h.d_model;
+        const uint64_t  r       = r32;
+        const uint64_t  d       = i32 - r32 * h.d_model;
         const float     yv      = st_roce_bf2f(ysum);
         const uint16_t* inj_row = h.inj + r * h.inj_stride;
         uint16_t*       x_row   = h.x + r * h.x_row_stride + d;
@@ -371,15 +378,15 @@ __device__ __forceinline__ void st_roce_collective_body(const RoceKernelParams& 
     __syncthreads();
     if (s_go == 0u) return;  // dead communicator: skip (host reports the fault)
     const uint64_t base        = static_cast<uint64_t>(s_base);
-    const uint64_t chunk_elems = p.slot_bytes / kElem;
-    const uint64_t nchunks     = (p.count + chunk_elems - 1u) / chunk_elems;
+    const uint64_t chunk_elems = p.slot_bytes / kElem;  // kElem is a power-of-two constant: a shift, not a division
+    const uint32_t nchunks     = p.nchunks;              // host-computed (no runtime 64-bit division on the device)
     const uint8_t* src         = static_cast<const uint8_t*>(p.src);
     uint8_t*       dst         = static_cast<uint8_t*>(p.dst);
 
-    for (uint64_t c = 0; c < nchunks; ++c) {
+    for (uint32_t c = 0; c < nchunks; ++c) {
         const uint64_t seq    = base + c + 1u;
         const uint64_t slot   = seq & kRoceSlotMask;
-        const uint64_t e0     = c * chunk_elems;
+        const uint64_t e0     = static_cast<uint64_t>(c) * chunk_elems;
         const uint64_t left   = p.count - e0;
         const uint64_t n      = left < chunk_elems ? left : chunk_elems;
         const uint64_t nbytes = n * kElem;
@@ -394,14 +401,15 @@ __device__ __forceinline__ void st_roce_collective_body(const RoceKernelParams& 
 
         // 2 + 3. ring the doorbell and wait for the peer's slice of the same seq
         if (tid == 0u) {
-            st_roce_ring(ctrl, seq, nbytes, p.op, static_cast<uint32_t>(c), static_cast<uint32_t>(nchunks));
+            st_roce_ring(ctrl, seq, nbytes, p.op, c, nchunks);
             const uint32_t ok = st_roce_wait_ack(ctrl, seq, p.timeout_ns);
             if (ok != 0u) st_roce_st_relaxed_sys_u64(&ctrl->dev_seq, seq);
             __threadfence_system();
             s_go = ok;
         }
         __syncthreads();
-        if (s_go == 0u) return;
+        if (s_go == 0u) return;  // timeout / abort: sticky fault recorded, dst left untouched (host health() reports)
+        st_roce_fence_acq_rel_sys();  // every reader thread: peer payload ordered before its stage_recv loads
 
         // 4. combine (stage_recv[slot] stays untouched by the peer until this CTA rings seq + 2 — invariant R2)
         if constexpr (kOp == kRoceOpGatherBF16) {
@@ -442,6 +450,7 @@ __device__ __forceinline__ void st_roce_combine_multi_body(const RoceKernelParam
     }
     __syncthreads();
     if (s_go == 0u) return;  // the wait for this chunk failed (sticky fault): output undefined, host reports
+    st_roce_fence_acq_rel_sys();  // every reader thread: peer payload ordered before its stage_recv loads
     const uint64_t slot   = static_cast<uint64_t>(s_seq) & kRoceSlotMask;
     const uint8_t* srecv  = p.stage_recv + slot * p.slot_bytes;
     const uint8_t* local  = static_cast<const uint8_t*>(p.src) + e0 * kElem;
@@ -502,13 +511,20 @@ __global__ void st_roce_stage_multi_exact(RoceKernelParams p, uint64_t src_off, 
         st_roce_stage<uint16_t>(p.stage_send + (seq & kRoceSlotMask) * p.slot_bytes,
                                 static_cast<const uint8_t*>(p.src) + src_off, nbytes, gtid, stride);
     }
-    __threadfence_system();  // this thread's staged bytes are system-visible before its CTA takes a ticket
+    // Ordering chain to the CPU proxy / NIC (system scope), deliberately redundant at every hop:
+    //   writer thread : __stcg stores -> fence.sc.sys (its OWN stores; a fence only orders the calling thread)
+    //   CTA           : bar.sync -> thread 0 fence.sc.sys (cumulative over the CTA's already-fenced stores)
+    //   ticket        : atom.acq_rel.gpu (release this CTA's history / the last CTA acquires every earlier CTA's)
+    //   last CTA      : fence.sc.sys -> reset ticket -> cmd[slot] (relaxed.sys) -> fence.sc.sys -> st.release.sys req
+    __threadfence_system();
     __syncthreads();
     if (tid == 0u) {
-        const uint32_t prev = atomicAdd(p.ticket, 1u);
+        __threadfence_system();
+        const uint32_t prev = st_roce_atom_add_acq_rel_gpu_u32(p.ticket, 1u);
         if (prev == gridDim.x - 1u) {
-            // Last CTA: every other CTA fenced its stores before its ticket (threadfence-reduction pattern).
             __threadfence_system();
+            // Every other CTA already took its ticket and touches it no more; the next stream-ordered launch starts
+            // only after this grid retires, so the reset cannot race.
             (void)atomicExch(p.ticket, 0u);
             if (s_go != 0u && st_roce_flags_bad(ctrl) == 0u) st_roce_ring(ctrl, seq, nbytes, p.op, chunk_idx, nchunks);
         }
@@ -591,9 +607,8 @@ Status st_roce_launch_status(const char* what) {
 Status st_roce_launch_pipeline(const RoceKernelParams& p, cudaStream_t s) {
     const uint64_t elem        = op_elem_bytes(p.op);
     const uint64_t chunk_elems = p.slot_bytes / elem;
-    const uint64_t nchunks     = (p.count + chunk_elems - 1u) / chunk_elems;
-    if (nchunks > UINT32_MAX) return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: too many chunks");
-    const uint32_t nch = static_cast<uint32_t>(nchunks);
+    const uint64_t nchunks     = p.nchunks;  // validated / filled by launch_roce_collective
+    const uint32_t nch         = p.nchunks;
     auto chunk_len = [&](uint64_t c) -> uint64_t {
         const uint64_t left = p.count - c * chunk_elems;
         return left < chunk_elems ? left : chunk_elems;
@@ -638,22 +653,31 @@ Status launch_roce_collective(const RoceKernelParams& p, void* stream) {
     }
     if (p.op == kRoceOpHcWriteBF16 &&
         (p.hc.x == nullptr || p.hc.inj == nullptr || p.hc.d_model == 0 || p.hc.hc_count == 0 ||
-         p.hc.x_row_stride == 0 || p.hc.inj_stride == 0)) {
+         p.hc.x_row_stride == 0 || p.hc.inj_stride == 0 || p.count > UINT32_MAX)) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: bad hc_write parameters");
     }
+    // Chunk count computed HERE (host): device code never divides 64-bit integers (udiv64 is an ABI subroutine call
+    // that costs a stack frame). The value is identical for every replay of a captured graph.
+    const uint64_t elem        = op_elem_bytes(p.op);
+    const uint64_t chunk_elems = p.slot_bytes / elem;
+    const uint64_t nchunks     = (p.count + chunk_elems - 1u) / chunk_elems;
+    if (nchunks > UINT32_MAX) return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: too many chunks");
+    RoceKernelParams q = p;
+    q.nchunks          = static_cast<uint32_t>(nchunks);
+
     const cudaStream_t s      = static_cast<cudaStream_t>(stream);
-    const uint64_t     nbytes = p.count * op_elem_bytes(p.op);
-    if (use_pipeline(nbytes, p.fast != 0u)) {
-        if (p.ticket == nullptr) {
+    const uint64_t     nbytes = q.count * elem;
+    if (use_pipeline(nbytes, q.fast != 0u)) {
+        if (q.ticket == nullptr) {
             return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: pipeline needs a device ticket");
         }
-        return st_roce_launch_pipeline(p, s);
+        return st_roce_launch_pipeline(q, s);
     }
-    switch (p.op) {
-        case kRoceOpSumBF16:     st_roce_allreduce_bf16_exact<<<1, kRoceThreads, 0, s>>>(p); break;
-        case kRoceOpSumF32:      st_roce_allreduce_f32_exact<<<1, kRoceThreads, 0, s>>>(p); break;
-        case kRoceOpGatherBF16:  st_roce_allgather_bf16_exact<<<1, kRoceThreads, 0, s>>>(p); break;
-        default:                 st_roce_allreduce_bf16_hc_write_exact<<<1, kRoceThreads, 0, s>>>(p); break;
+    switch (q.op) {
+        case kRoceOpSumBF16:     st_roce_allreduce_bf16_exact<<<1, kRoceThreads, 0, s>>>(q); break;
+        case kRoceOpSumF32:      st_roce_allreduce_f32_exact<<<1, kRoceThreads, 0, s>>>(q); break;
+        case kRoceOpGatherBF16:  st_roce_allgather_bf16_exact<<<1, kRoceThreads, 0, s>>>(q); break;
+        default:                 st_roce_allreduce_bf16_hc_write_exact<<<1, kRoceThreads, 0, s>>>(q); break;
     }
     return st_roce_launch_status("collective");
 }

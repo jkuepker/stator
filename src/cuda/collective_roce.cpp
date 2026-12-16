@@ -1828,6 +1828,9 @@ Status RoceCollective::all_reduce_bf16_hc_write(const BufferView& y, const Colle
     if (inj_s < hcn) return Status::Err(ErrorCode::InvalidArgument, what + ": inj_stride must be >= hc_count");
     const uint64_t n = static_cast<uint64_t>(hc.rows) * dm;
     if (n == 0) return Status::Ok();
+    if (n > UINT32_MAX) {  // the kernels derive (row, col) with an inline 32-bit divmod (no 64-bit udiv call / stack)
+        return Status::Err(ErrorCode::InvalidArgument, what + ": rows * d_model must be < 2^32");
+    }
     if (!y.valid() || !hc.x.valid() || !hc.inj.valid()) {
         return Status::Err(ErrorCode::InvalidArgument, what + ": invalid buffer");
     }
