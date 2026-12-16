@@ -1,13 +1,20 @@
 // src/cuda/collective_roce_exact.cu — IEEE-strict `st_roce_*` GPU-doorbell collective kernels for RoceCollective
 // (`--ftz=false --prec-div=true --prec-sqrt=true`; the only arithmetic is `__fadd_rn` / `__fmul_rn` + BF16 RNE
-// rounding — never fast math, no tcgen05 / TMEM, no local arrays).
+// rounding — never fast math, no tcgen05 / TMEM, no local arrays, no runtime 64-bit division; STACK:0 LOCAL:0).
+//
+// FENCE RULE (GB10 / sm_121a): system-scope fences (membar.sys / fence.*.sys) are executed by ONE thread per CTA
+// (tid == 0) and never by every thread. A CTA-wide fence.acq_rel.sys (512 threads, f74bde7) serialized ~512
+// NVLink-C2C coherence drains and put a ~2.44 ms floor under every chunk (lat4k 2445 us vs 13 us). Ordering instead
+// follows the PTX causality chain: writer stores (st.global.cg) -> bar.sync -> tid 0 fence.sc.sys -> st.release.sys
+// (producer side), and tid 0 ld.acquire.sys -> bar.sync -> __ldcv loads (consumer side).
 //
 // ---- v23 single-CTA path (payload <= 64 KiB, and every size under STATOR_NO_V24_ROCE_FAST=1) ----------------------
 // One launch = one collective of arbitrary `count` (0 is never launched; counts above the slot capacity are chunked
 // INSIDE the kernel), single CTA of kRoceThreads threads. Per chunk c (seq = dev_seq_at_entry + c + 1, slot = seq % 4):
 //   1. stage   : all threads copy the local slice into stage_send[slot] (st.global.cg: v4.u32 when 16 B aligned,
-//                element tail / fallback otherwise), every thread __threadfence_system(), __syncthreads().
-//   2. ring    : thread 0 writes cmd[slot] (relaxed.sys), __threadfence_system(), st.release.sys req_seq = seq.
+//                element tail / fallback otherwise), __syncthreads().
+//   2. ring    : thread 0 writes cmd[slot] (relaxed.sys), __threadfence_system() (the CTA's only producer-side .sys
+//                fence; cumulative over the stores ordered before it by bar.sync), st.release.sys req_seq = seq.
 //   3. wait    : thread 0 spins ld.acquire.sys ack_seq >= seq; every 256 polls it checks abort_flag / shutdown and the
 //                timeout (elapsed accumulated from forward %globaltimer steps only -> a non-monotonic timer re-sync
 //                can never fake a timeout; timeout -> sticky fault_flag + fault_code + fault_seq, kernel exits without
@@ -29,8 +36,9 @@
 // Host launch order per call (lookahead 1): stage(0); for c: { stage(c+1) if any; wait_ack(c); combine(c) }.
 //   st_roce_stage_multi_exact   : <= 48 CTAs. seq = dev_seq + seq_ahead (1 for c == 0, else 2 — stream order puts
 //                                 stage(c >= 1) after wait_ack(c-2) and before wait_ack(c-1)). Grid-stride __stcg
-//                                 copy, per-thread __threadfence_system(), __syncthreads(), thread 0 takes a
-//                                 device-memory atomic ticket; the LAST CTA fences, resets the ticket to 0 (the next
+//                                 copy, __syncthreads(), thread 0 fences (.sys, one per CTA) and takes a
+//                                 device-memory atomic ticket (atom.acq_rel.gpu); the LAST CTA's thread 0 fences,
+//                                 resets the ticket to 0 (the next
 //                                 stream-ordered launch sees 0), re-checks the sticky flags and rings cmd[slot] +
 //                                 req_seq. Every CTA always takes its ticket (even when skipping work after a fault),
 //                                 so the ticket can never wedge. No CTA ever waits for another (no co-residency need).
@@ -96,10 +104,6 @@ __device__ __forceinline__ void st_roce_st_relaxed_sys_u64(uint64_t* p, uint64_t
 __device__ __forceinline__ void st_roce_st_relaxed_sys_u32(uint32_t* p, uint32_t v) {
     asm volatile("st.relaxed.sys.global.u32 [%0], %1;" : : "l"(p), "r"(v) : "memory");
 }
-
-// Full system-scope acquire/release fence for the calling thread (orders its later stage_recv loads after the
-// verdict published by the ack acquire + bar.sync, independent of barrier scope / kernel-boundary semantics).
-__device__ __forceinline__ void st_roce_fence_acq_rel_sys() { asm volatile("fence.acq_rel.sys;" ::: "memory"); }
 
 // Multi-CTA ticket: acq_rel at GPU scope, so the last CTA acquires every earlier CTA's (system-fenced) staging stores.
 __device__ __forceinline__ uint32_t st_roce_atom_add_acq_rel_gpu_u32(uint32_t* p, uint32_t v) {
@@ -201,8 +205,9 @@ __device__ __forceinline__ bool st_roce_aligned16(const void* a, const void* b, 
 // index space for the multi-CTA kernels; the vector / tail split depends only on the (common) addresses and nbytes, so
 // every element is owned by exactly one thread. ---------------------------------------------------------------------
 
-// Stage: src (device / any global memory) -> stage_send slot (mapped host memory, streaming st.global.cg + per-thread
-// __threadfence_system() by the caller before the req_seq release). Bulk accesses avoid .STRONG.SYS per 16 B.
+// Stage: src (device / any global memory) -> stage_send slot (mapped host memory, streaming st.global.cg; the caller
+// publishes with bar.sync + ONE tid-0 __threadfence_system() before the req_seq release). Bulk accesses avoid
+// .STRONG.SYS per 16 B.
 template <class T>
 __device__ __forceinline__ void st_roce_stage(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src,
                                               uint64_t nbytes, uint64_t tid, uint64_t stride) {
@@ -263,7 +268,10 @@ __device__ __forceinline__ void st_roce_combine(uint8_t* dst, const uint8_t* loc
         const uint4*   p  = reinterpret_cast<const uint4*>(peer);
         uint4*         d  = reinterpret_cast<uint4*>(dst);
         uint64_t       i  = tid;
-        // 2-way unrolled: both loads of an iteration are issued before either store (same-thread indices only).
+        // 2-way unrolled BY HAND: both loads of an iteration are issued before either store (same-thread indices
+        // only). `unroll 1` stops ptxas from unrolling further (4 more uint4 pairs live per step in the F32
+        // instantiation is what pushes it into an 8 B spill slot -> STACK:8).
+#pragma unroll 1
         for (; i + stride < nv; i += 2u * stride) {
             const uint4 l0 = l[i];
             const uint4 l1 = l[i + stride];
@@ -272,6 +280,7 @@ __device__ __forceinline__ void st_roce_combine(uint8_t* dst, const uint8_t* loc
             d[i]          = st_roce_sum_vec<kOp>(l0, p0, rank0);
             d[i + stride] = st_roce_sum_vec<kOp>(l1, p1, rank0);
         }
+#pragma unroll 1
         for (; i < nv; i += stride) d[i] = st_roce_sum_vec<kOp>(l[i], __ldcv(p + i), rank0);
         done = nv << 4;
     }
@@ -383,6 +392,8 @@ __device__ __forceinline__ void st_roce_collective_body(const RoceKernelParams& 
     const uint8_t* src         = static_cast<const uint8_t*>(p.src);
     uint8_t*       dst         = static_cast<uint8_t*>(p.dst);
 
+    // Kept rolled: one chunk in flight at a time (an unrolled body only adds live state / register pressure).
+#pragma unroll 1
     for (uint32_t c = 0; c < nchunks; ++c) {
         const uint64_t seq    = base + c + 1u;
         const uint64_t slot   = seq & kRoceSlotMask;
@@ -394,12 +405,12 @@ __device__ __forceinline__ void st_roce_collective_body(const RoceKernelParams& 
         uint8_t*       ssend  = p.stage_send + slot * p.slot_bytes;
         const uint8_t* srecv  = p.stage_recv + slot * p.slot_bytes;
 
-        // 1. stage the local slice for the proxy
+        // 1. stage the local slice for the proxy (no per-thread .sys fence: see FENCE RULE)
         st_roce_stage<Elem>(ssend, local, nbytes, tid, kRoceThreads);
-        __threadfence_system();
         __syncthreads();
 
-        // 2 + 3. ring the doorbell and wait for the peer's slice of the same seq
+        // 2 + 3. ring the doorbell (tid 0: fence.sc.sys inside st_roce_ring, then st.release.sys) and wait for the
+        //        peer's slice of the same seq
         if (tid == 0u) {
             st_roce_ring(ctrl, seq, nbytes, p.op, c, nchunks);
             const uint32_t ok = st_roce_wait_ack(ctrl, seq, p.timeout_ns);
@@ -409,7 +420,7 @@ __device__ __forceinline__ void st_roce_collective_body(const RoceKernelParams& 
         }
         __syncthreads();
         if (s_go == 0u) return;  // timeout / abort: sticky fault recorded, dst left untouched (host health() reports)
-        st_roce_fence_acq_rel_sys();  // every reader thread: peer payload ordered before its stage_recv loads
+        // tid 0's ld.acquire.sys of ack_seq + the bar.sync above order every thread's __ldcv stage_recv loads.
 
         // 4. combine (stage_recv[slot] stays untouched by the peer until this CTA rings seq + 2 — invariant R2)
         if constexpr (kOp == kRoceOpGatherBF16) {
@@ -450,7 +461,7 @@ __device__ __forceinline__ void st_roce_combine_multi_body(const RoceKernelParam
     }
     __syncthreads();
     if (s_go == 0u) return;  // the wait for this chunk failed (sticky fault): output undefined, host reports
-    st_roce_fence_acq_rel_sys();  // every reader thread: peer payload ordered before its stage_recv loads
+    // tid 0's ld.acquire.sys of ack_seq + the bar.sync above order every thread's __ldcv stage_recv loads.
     const uint64_t slot   = static_cast<uint64_t>(s_seq) & kRoceSlotMask;
     const uint8_t* srecv  = p.stage_recv + slot * p.slot_bytes;
     const uint8_t* local  = static_cast<const uint8_t*>(p.src) + e0 * kElem;
@@ -511,12 +522,10 @@ __global__ void st_roce_stage_multi_exact(RoceKernelParams p, uint64_t src_off, 
         st_roce_stage<uint16_t>(p.stage_send + (seq & kRoceSlotMask) * p.slot_bytes,
                                 static_cast<const uint8_t*>(p.src) + src_off, nbytes, gtid, stride);
     }
-    // Ordering chain to the CPU proxy / NIC (system scope), deliberately redundant at every hop:
-    //   writer thread : __stcg stores -> fence.sc.sys (its OWN stores; a fence only orders the calling thread)
-    //   CTA           : bar.sync -> thread 0 fence.sc.sys (cumulative over the CTA's already-fenced stores)
-    //   ticket        : atom.acq_rel.gpu (release this CTA's history / the last CTA acquires every earlier CTA's)
-    //   last CTA      : fence.sc.sys -> reset ticket -> cmd[slot] (relaxed.sys) -> fence.sc.sys -> st.release.sys req
-    __threadfence_system();
+    // Ordering chain to the CPU proxy / NIC (system scope), .sys fences on tid 0 only (FENCE RULE):
+    //   CTA      : writer __stcg stores -> bar.sync -> thread 0 fence.sc.sys (one per CTA, <= 48 per grid)
+    //   ticket   : atom.acq_rel.gpu (releases this CTA's history; the last CTA acquires every earlier CTA's)
+    //   last CTA : fence.sc.sys -> reset ticket -> cmd[slot] (relaxed.sys) -> fence.sc.sys -> st.release.sys req_seq
     __syncthreads();
     if (tid == 0u) {
         __threadfence_system();
