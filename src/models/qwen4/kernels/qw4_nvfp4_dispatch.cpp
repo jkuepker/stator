@@ -9,6 +9,11 @@
 // v0.18.0: STATOR_NO_V18_{NVFP4_GEMV_V2, MOE_EXACT_V2} flags (nvfp4_gemv_v2_enabled / moe_exact_v2_enabled), consumed by
 // the vec16 launchers in qw4_nvfp4_exact.cu for rows 1..4 (V2 kernels, BITWISE == the rollback). v0.19.0 / v0.20:
 // STATOR_NO_V19_R56_V18_EXACT (rows 5..6) / STATOR_NO_V20_R78_V18_EXACT (rows 7..8), same spelling and contract.
+// v0.24.0 (TP = 2 / 1K prefill; read per launch inside the .cu launchers, nothing here caches them):
+// STATOR_NO_V24_MXF4_TP2 / STATOR_NO_V24_MXF4_1K (qw4_nvfp4_mma.cu: d_ff == 256 on the A-resident V22 / W4A8 down
+// kernels, rows in [512, 1024] on the V22 MoE) and STATOR_NO_V24_MOE_EXACT_TP2 (qw4_nvfp4_exact.cu: 32-lane V2 routed
+// gate_up at d_ff = 256 / d_model = 2048). nvfp4_moe_mma passes preserve_h = false and y_experts as m.y; the routed
+// kernels never see hc_fuse / y_discard / the TP all-reduce: moe_combine (the last launch) applies them unchanged.
 //
 // Ordering guarantees: every view is validated for the full row count BEFORE the first launch, and the combine
 // (+ fused HcWrite), the only caller-visible write, is always the last launch.

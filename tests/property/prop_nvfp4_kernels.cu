@@ -93,6 +93,12 @@
 //      reconstruction bound (|x / s_row - sum s_t q_t| <= s_last, NaN rows); direct gate_up / down T = 1..3 accuracy vs
 //      FP64 (monotone in T), DownRing == DownInPlace == DownAres BITWISE, Inf / NaN rows not poisoning others; end to
 //      end rows > 1024: V22 taken (+ terms toggle), rollback / preserve_h BITWISE == W4A8 V2, declines, nvfp4_moe_mma.
+//   P24 v0.24.0 TP = 2 (routed d_ff = 256 per rank) + 1K prefill: STATOR_NO_V24_{MXF4_TP2, MXF4_1K, MOE_EXACT_TP2} live;
+//      STACK / LOCAL 0, <= 128 regs of down_ares_bm64_v22<1 | 2, 256> + w4a8_down_ares_bm64<256>; K = 256 DownAres ==
+//      DownRing == DownInPlace BITWISE, W4A8 down_ares<256> == baseline BITWISE; d_ff = 256 V22 at rows > 1024 and the
+//      1K window (rows 512 / 777 / 1024) with BITWISE rollbacks (== STATOR_NO_V22_MXF4_MOE=1); rows outside [512, 1024]
+//      BITWISE unaffected; nvfp4_moe_mma layers (hc_fuse on / off, T = 1 / 2) vs exact; MOE_EXACT_V2 D = 2048 /
+//      I = 256 R = 1..8 G0 + V2 == rollback with the 32-lane TP = 2 gate_up and under its rollback.
 //
 // Seed / trials: SplitMix64; `--seed <u64>` / `--seed=<u64>` / STATOR_PROP_SEED, `--trials <u32>` / `--trials=<u32>` /
 // STATOR_PROP_TRIALS. Each property reseeds from (seed, property id), so a failure replays with the printed command.
@@ -141,6 +147,14 @@ uint64_t nvfp4_moe_w4a8_v2_scratch_bytes(uint32_t rows, uint32_t d_model) noexce
 uint64_t nvfp4_moe_w4a8_v2_launches_for_test() noexcept;
 Status nvfp4_mma_v20_w4a8_v2_probe_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
                                           uint32_t* min_blocks_per_sm, uint32_t* n_kernels);
+// v0.24.0 hooks: qw4_nvfp4_mma.cu (TP = 2 d_ff = 256 A-resident down + 1K V22) and qw4_nvfp4_exact.cu (TP = 2 gate_up
+// lanes).
+bool     v24_mxf4_tp2_enabled() noexcept;
+bool     v24_mxf4_1k_enabled() noexcept;
+Status   nvfp4_mma_v24_probe_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
+                                      uint32_t* min_blocks_per_sm, uint32_t* n_kernels);
+bool     v24_moe_exact_tp2_enabled() noexcept;
+uint32_t v24_moe_gate_up_lanes(uint32_t d_ff, uint32_t d_model) noexcept;
 } // namespace stator::qwen4::nvfp4::detail
 namespace nv = stator::qwen4::nvfp4;
 namespace pf = stator::qwen4::prefill;
@@ -5968,7 +5982,8 @@ bool p17_direct_case(const P17Case& c, const std::string& nm) {
         const char* name;
     };
     std::vector<V> vs = {{nv::detail::kNvfp4W4a8RawRing, 0u, "raw-ring"}};
-    if (!c.gate_up && c.K == 512u) {
+    const bool     ares_k = (c.K == 512u || c.K == 256u); // v0.24.0: w4a8_down_ares_bm64<256> (TP = 2) too
+    if (!c.gate_up && ares_k) {
         vs.push_back({nv::detail::kNvfp4W4a8DownAres, 0u, "down-ares g=4 (default)"});
         vs.push_back({nv::detail::kNvfp4W4a8DownAres, 1u, "down-ares g=1"});
         vs.push_back({nv::detail::kNvfp4W4a8DownAres, 3u, "down-ares g=3"});
@@ -5982,10 +5997,10 @@ bool p17_direct_case(const P17Case& c, const std::string& nm) {
               "%s %s: %s + y_experts BITWISE == baseline, canaries intact (%s)", nm.c_str(), v.name,
               c.gate_up ? "h" : "y", o.st.message.c_str());
     }
-    if (c.gate_up || c.K != 512u) {
+    if (c.gate_up || !ares_k) {
         const P17Out o = run(nv::detail::kNvfp4W4a8DownAres, 0u);
         check(o.st.code == stator::ErrorCode::InvalidArgument && all_bytes(o.y, 0xCCu),
-              "%s down-ares declined (gate_up or K != 512): InvalidArgument before any launch", nm.c_str());
+              "%s down-ares declined (gate_up or K not in {256, 512}): InvalidArgument before any launch", nm.c_str());
     }
     return true;
 }
@@ -6378,7 +6393,9 @@ void p18_multi_case(const std::string& nm, uint32_t k, const std::vector<uint32_
 bool p18_moe_case(const std::string& nm, uint32_t E, uint32_t topk, uint32_t D, uint32_t I, Router mode, bool gu_l64,
                   uint32_t max_rows = kP18Rows, const char* rb_env = nv::kMoeExactV2DisableEnv) {
     const QMoe     m  = make_qmoe(E, topk, D, I, 64u, mode);
-    const uint32_t Lg = nv::detail::nvfp4_v16_moe_gate_up_lanes(I, D, !gu_l64);
+    // The launcher's live lanes (v0.12.0 GU_L32 flag set below + the v0.24.0 TP = 2 override, as currently set).
+    p17_flag(nv::kMoeGuL32DisableEnv, gu_l64);
+    const uint32_t Lg = nv::detail::v24_moe_gate_up_lanes(I, D);
     const uint32_t Ld = nv::detail::nvfp4_v16_moe_down_lanes(D, I, true);
     const bool     eg = nv::detail::nvfp4_v18_lanes_ok(Lg), ed = nv::detail::nvfp4_v18_lanes_ok(Ld);
     const std::string tag = fmt("%s E=%u k=%u D=%u I=%u %s gate_up L=%u (V2=%d) down L=%u (V2=%d)%s [rb %s]", nm.c_str(),
@@ -8229,8 +8246,9 @@ bool p23_gate_up_case(const std::string& nm, uint32_t K, uint32_t N, uint32_t to
 
 // Direct down (K = 512): DownRing (planar) == DownInPlace (in-place h) == DownAres (T <= 2) BITWISE; planar variants
 // leave h intact; DownAres at T = 3 declined (InvalidArgument, y untouched); accuracy vs FP64 (monotone in T).
-bool p23_down_case(const std::string& nm, uint32_t N, uint32_t topk, const std::vector<uint32_t>& counts) {
-    constexpr uint32_t          K    = 512u;
+// v0.24.0: K = 256 (TP = 2 d_ff shard) exercises down_ares_bm64_v22<T, 256> the same way.
+bool p23_down_case(const std::string& nm, uint32_t N, uint32_t topk, const std::vector<uint32_t>& counts,
+                   uint32_t K = 512u) {
     const uint32_t              E    = uint32_t(counts.size());
     const uint32_t              rows = (p17_sum(counts) + 9u + topk - 1u) / topk;
     const uint32_t              P    = rows * topk;
@@ -8392,7 +8410,8 @@ void p23_e2e() {
     constexpr uint32_t   E = 8u, topk = 2u, D = 1216u, I = 512u;
     uint32_t             rows = 1040u;
     const QMoe           m    = make_qmoe(E, topk, D, I, 64u, Router::Normal);
-    const QMoe           m2   = make_qmoe(E, topk, D, 256u, 64u, Router::Normal); // I != 512: declined
+    // I not in {256 (v0.24.0 TP = 2, P24), 512}: declined.
+    const QMoe           m2   = make_qmoe(E, topk, D, 192u, 64u, Router::Normal);
     std::vector<int32_t> ids  = p21_ids(2u, E, topk, false, &rows);
     const uint32_t       P    = rows * topk;
     std::vector<uint16_t> wts(P);
@@ -8535,7 +8554,7 @@ void p23_e2e() {
         const Out b = run(m2, nullptr, nullptr, false, false, nullptr, false);
         const Out c = run(m, nullptr, nullptr, false, false, nullptr, true);
         check(a.st.ok() && a.v22 == 0u && b.st.ok() && b.v22 == 0u && c.st.ok() && c.v22 == 0u && guards_ok(c.y),
-              "%s V22 declined for sb_down %% 4 == 2 (+%u), I = 256 (+%u), x inside y (+%u) (%s / %s / %s)",
+              "%s V22 declined for sb_down %% 4 == 2 (+%u), I = 192 (+%u), x inside y (+%u) (%s / %s / %s)",
               nm.c_str(), unsigned(a.v22), unsigned(b.v22), unsigned(c.v22), a.st.message.c_str(),
               b.st.message.c_str(), c.st.message.c_str());
     }
@@ -8582,6 +8601,555 @@ void prop_v22_mxf4_moe(uint32_t trials) {
     p23_probe();
     p23_direct();
     p23_e2e();
+}
+
+// =================================================================================================================
+// P24 v0.24.0 TP = 2 (routed d_ff = 256 per rank) + 1K prefill:
+//   (a, CPU) STATOR_NO_V24_MXF4_TP2 / STATOR_NO_V24_MXF4_1K / STATOR_NO_V24_MOE_EXACT_TP2 re-read live (never cached),
+//       the TP = 2 gate_up lanes (32 at d_ff = 256 / d_model = 2048, independent of STATOR_NO_V12_MOE_GU_L32; 64 under
+//       the rollback; every other shape unchanged), in-place h record byte fit at I = 256.
+//   (b) STACK / LOCAL 0, <= 128 regs, <= 32 KiB static SMEM, >= 2 blocks / SM over the K = 256 A-resident kernels.
+//   (c) direct: down_ares_bm64_v22<T, 256> == DownRing == DownInPlace BITWISE (T = 1, 2; T = 3 declined), accuracy vs
+//       FP64; gate_up ring_bm64_v22 at N = 256; W4A8 w4a8_down_ares_bm64<256> (n_group 1 / 3 / 4 / 7) == baseline
+//       BITWISE.
+//   (d) end to end (launch_nvfp4_moe_experts_mma): d_ff = 256 at rows > 1024 takes V22 (T = 1 / 2 / 3), the TP2
+//       rollback is BITWISE == STATOR_NO_V22_MXF4_MOE=1 (W4A8 down_ares<256> == raw ring); rows in [512, 1024]
+//       (512, 777, 1024; I = 256 and 512) take V22 on BM = 64 tiles, the 1K rollback is BITWISE ==
+//       STATOR_NO_V22_MXF4_MOE=1 (v0.23 BM = 32 W4A8), rows 511 / 33 and rows > 1024 are BITWISE unaffected by the 1K
+//       flag; full nvfp4_moe_mma layers (I = 256, rows 512 / 777 / 1024 / 1536, terms 1 / 2, hc_fuse on / off) vs
+//       nvfp4_moe_exact_chunked with the fused HcWrite BITWISE == qw4_hc_write of the layer's own out.
+//   (e) MOE_EXACT_V2 at D = 2048 / I = 256: R = 1..8 G0 (row t of R == the 1-row call, BITWISE) and V2 == v0.9.0
+//       rollback BITWISE with the TP2 lanes on AND under STATOR_NO_V24_MOE_EXACT_TP2=1; on vs off within BF16
+//       tolerance and not bit-identical (the flag is live).
+// =================================================================================================================
+constexpr const char* kV24Tp2Env      = "STATOR_NO_V24_MXF4_TP2";
+constexpr const char* kV241KEnv       = "STATOR_NO_V24_MXF4_1K";
+constexpr const char* kV24ExactTp2Env = "STATOR_NO_V24_MOE_EXACT_TP2";
+
+// P24a (CPU): live flags + TP = 2 gate_up lanes + byte fit.
+void prop_v24_cpu() {
+    section("P24a v0.24.0 STATOR_NO_V24_{MXF4_TP2, MXF4_1K, MOE_EXACT_TP2} live + TP = 2 gate_up lanes (CPU)");
+    begin_property(24);
+    P17Env g0(kV24Tp2Env), g1(kV241KEnv), g2(kV24ExactTp2Env), g3(nv::kMoeGuL32DisableEnv);
+    struct F {
+        const char* env;
+        bool (*on)() noexcept;
+    };
+    static const F     kF[]   = {{kV24Tp2Env, nv::detail::v24_mxf4_tp2_enabled},
+                                 {kV241KEnv, nv::detail::v24_mxf4_1k_enabled},
+                                 {kV24ExactTp2Env, nv::detail::v24_moe_exact_tp2_enabled}};
+    static const char* kOff[] = {"1", "yes", "true", "on", "", "false", "2"};
+    for (const F& f : kF) {
+        bool ok = true;
+        unsetenv(kV24Tp2Env);
+        unsetenv(kV241KEnv);
+        unsetenv(kV24ExactTp2Env);
+        ok = ok && f.on();
+        setenv(f.env, "0", 1);
+        ok = ok && f.on();
+        for (const char* v : kOff) {
+            setenv(f.env, v, 1);
+            ok = ok && !f.on();
+            // the flags are independent of each other
+            for (const F& o : kF) {
+                ok = ok && (o.env == f.env || o.on());
+            }
+        }
+        unsetenv(f.env);
+        ok = ok && f.on();
+        check(ok, "P24a %s re-read live (unset / '0' -> v0.24; '1' 'yes' 'true' 'on' '' 'false' '2' -> rollback), "
+                  "independent of the other v0.24 flags",
+              f.env);
+    }
+
+    namespace d = nv::detail;
+    unsetenv(kV24ExactTp2Env);
+    unsetenv(nv::kMoeGuL32DisableEnv);
+    bool lanes = d::v24_moe_gate_up_lanes(256u, 2048u) == 32u &&
+                 d::v24_moe_gate_up_lanes(512u, 2048u) == 32u &&
+                 d::v24_moe_gate_up_lanes(256u, 256u) == d::nvfp4_v16_lanes(256u, 256u) &&
+                 d::v24_moe_gate_up_lanes(256u, 4096u) == d::nvfp4_v16_lanes(256u, 4096u) &&
+                 d::v24_moe_gate_up_lanes(128u, 2048u) == d::nvfp4_v16_lanes(128u, 2048u) &&
+                 d::v24_moe_gate_up_lanes(1024u, 2048u) == d::nvfp4_v16_lanes(1024u, 2048u) &&
+                 d::nvfp4_v18_lanes_ok(d::v24_moe_gate_up_lanes(256u, 2048u));
+    setenv(nv::kMoeGuL32DisableEnv, "1", 1); // v0.12.0 rollback: I = 512 -> 64; the TP = 2 override is independent
+    lanes = lanes && d::v24_moe_gate_up_lanes(256u, 2048u) == 32u &&
+            d::v24_moe_gate_up_lanes(512u, 2048u) == 64u;
+    unsetenv(nv::kMoeGuL32DisableEnv);
+    setenv(kV24ExactTp2Env, "1", 1); // v0.24.0 rollback: the v0.23 64 lanes (not V2-eligible)
+    lanes = lanes && d::v24_moe_gate_up_lanes(256u, 2048u) == 64u &&
+            !d::nvfp4_v18_lanes_ok(d::v24_moe_gate_up_lanes(256u, 2048u)) &&
+            d::v24_moe_gate_up_lanes(512u, 2048u) == 32u;
+    unsetenv(kV24ExactTp2Env);
+    check(lanes, "P24a routed gate_up lanes: D=2048 I=256 -> 32 (V2-eligible; 64 under %s=1, unaffected by %s=1), "
+                 "I=512 -> 32 / 64 (GU_L32), every other shape == nvfp4_v16_lanes",
+          kV24ExactTp2Env, nv::kMoeGuL32DisableEnv);
+
+    bool fit = d::nvfp4_v22_mxf4_row_bytes(256u, 1u) == 148u && d::nvfp4_v22_mxf4_row_bytes(256u, 2u) == 292u &&
+               d::nvfp4_v22_mxf4_row_bytes(256u, 3u) == 436u;
+    for (uint32_t T = 1u; T <= 3u; ++T) {
+        fit = fit && d::nvfp4_v22_mxf4_row_bytes(256u, T) <= 256u * 2u; // in-place h, I = 256
+        for (const uint32_t R : {512u, 777u, 1024u}) { // 1K window: planar x in y_experts [P, D], top_k >= 1
+            for (const uint32_t D : {576u, 1216u, 2048u}) {
+                fit = fit && d::nvfp4_moe_v22_mxf4_scratch_bytes(R, D, T) + 15u <= uint64_t(R) * D * 2u;
+            }
+        }
+        // 1K workspace: the BM = 32 tile bound sized by nvfp4_ws_layout covers the BM = 64 re-tiling.
+        for (const uint32_t R : {512u, 777u, 1024u}) {
+            for (const uint32_t E : {8u, 64u, 256u}) {
+                fit = fit && d::nvfp4_ws_layout(R, 8u, E).max_tiles >=
+                                 d::nvfp4_tile_bound(uint64_t(R) * 8u, E, nv::kNvfp4MoeTileM);
+            }
+        }
+    }
+    check(fit, "P24a byte fit: in-place h record 148 / 292 / 436 B <= 512 B per I = 256 row (T = 1 / 2 / 3); 1K planar "
+               "x record + 15 B <= y_experts; 1K workspace tiles (BM = 32 bound) >= the BM = 64 tile bound");
+}
+
+void p24_probe() {
+    uint32_t     ml = 0xFFFFFFFFu, mr = 0xFFFFFFFFu, ms = 0xFFFFFFFFu, mb = 0u, n = 0u;
+    const Status st = nv::detail::nvfp4_mma_v24_probe_for_test(&ml, &mr, &ms, &mb, &n);
+    check(st.ok() && n == 3u && ml == 0u,
+          "P24b down_ares_bm64_v22<1 | 2, 256> + w4a8_down_ares_bm64<256> (%u inspected): max localSizeBytes = %u "
+          "(STACK: 0, LOCAL: 0) (%s)",
+          n, ml, st.message.c_str());
+    check(st.ok() && mr > 0u && mr <= 128u, "P24b same kernels: max numRegs = %u (<= 128) (%s)", mr,
+          st.message.c_str());
+    check(st.ok() && ms <= 32768u, "P24b same kernels: max static SMEM = %u B (<= 32768) (%s)", ms,
+          st.message.c_str());
+    check(st.ok() && mb >= 2u, "P24b same kernels: min resident 256-thread blocks / SM = %u (>= 2) (%s)", mb,
+          st.message.c_str());
+}
+
+void p24_direct() {
+    if (!nv::detail::device_supports_hw_fp4_mma()) {
+        std::printf("  [SKIP] P24c V22: mxf4nvf4 (sm_120+) unsupported\n");
+    } else {
+        p23_quant_case(41u, 256u);
+        // gate_up at the TP = 2 shard: N = 256 (4 BN = 64 blocks, every B row in range), D = 2048 / 576.
+        const std::vector<uint32_t> kEdge = {0u, 1u, 63u, 64u, 65u, 129u, 300u, 0u};
+        p23_gate_up_case("P24c gate_up D=2048 I=256 edge counts", 2048u, 256u, 8u, kEdge, true);
+        p23_gate_up_case("P24c gate_up D=576 I=256 hot expert", 576u, 256u, 2u, {0u, 700u, 3u, 0u, 66u}, false);
+        // down K = 256: N = 2048 (16 N-blocks = 2 full groups), 1216 (8 + 2 tail), 136 (2), 72 (1, partial).
+        p23_down_case("P24c down K=256 N=2048 edge counts", 2048u, 8u, {0u, 1u, 63u, 64u, 65u, 129u, 300u, 2u}, 256u);
+        p23_down_case("P24c down K=256 N=1216 hot expert", 1216u, 3u, {500u, 1u, 0u, 66u}, 256u);
+        p23_down_case("P24c down K=256 N=136", 136u, 2u, {64u, 65u, 1u, 127u}, 256u);
+        p23_down_case("P24c down K=256 N=72", 72u, 1u, {129u, 0u, 3u}, 256u);
+    }
+    // W4A8 A-resident down at K = 256 (the STATOR_NO_V22_MXF4_MOE=1 TP = 2 path): every n_group BITWISE == baseline.
+    P17Env g_fast(nv::kW4a8FastDisableEnv);
+    static const P17Case kCases[] = {
+        {false, 256u, 2048u, 8u, 2u, 0u}, {false, 256u, 1160u, 8u, 3u, 1u}, {false, 256u, 136u, 8u, 1u, 0u},
+        {false, 256u, 8u, 8u, 2u, 2u},    {false, 256u, 520u, 12u, 4u, 1u}, {false, 192u, 392u, 8u, 2u, 0u},
+    };
+    for (size_t i = 0; i < std::size(kCases); ++i) {
+        const P17Case& c    = kCases[i];
+        const bool     slow = (i % 2u) == 1u;
+        p17_flag(nv::kW4a8FastDisableEnv, slow);
+        if (!p17_direct_case(c, fmt("P24c[%zu] W4A8 down K=%u N=%u E=%u top_k=%u routing=%u %s", i, c.K, c.N, c.E,
+                                    c.topk, c.pattern, slow ? "fdiv" : "rcp"))) {
+            break;
+        }
+    }
+}
+
+// One launch_nvfp4_moe_experts_mma call with explicit v0.22 / v0.24 flag states (all restored to unset after).
+struct P24Flags {
+    bool        v22_off = false; // STATOR_NO_V22_MXF4_MOE=1
+    bool        tp2_off = false; // STATOR_NO_V24_MXF4_TP2=1
+    bool        k1_off  = false; // STATOR_NO_V24_MXF4_1K=1
+    bool        no_w8   = false; // STATOR_NO_V10_MOE_W4A8=1 (W4A16 reference: neither W4A8 nor V22)
+    const char* terms   = nullptr;
+};
+
+struct P24Out {
+    Status   st;
+    Buf      h, y, ws;
+    uint64_t v22 = 0u, v2 = 0u;
+};
+
+P24Out p24_experts(const QMoe& mm, uint32_t rows, const Buf& xb, const Buf& idb, const Buf& wtb, const P24Flags& f) {
+    p17_flag(nv::kV22Mxf4MoeDisableEnv, f.v22_off);
+    p17_flag(kV24Tp2Env, f.tp2_off);
+    p17_flag(kV241KEnv, f.k1_off);
+    p17_flag("STATOR_NO_V10_MOE_W4A8", f.no_w8);
+    if (f.terms != nullptr) {
+        setenv(nv::kV22Mxf4TermsEnv, f.terms, 1);
+    } else {
+        unsetenv(nv::kV22Mxf4TermsEnv);
+    }
+    const uint64_t P = uint64_t(rows) * mm.topk;
+    P24Out         o;
+    o.h  = make_buf(P * mm.I * 2u);
+    o.y  = make_buf(P * mm.D * 2u);
+    o.ws = make_buf(nv::nvfp4_group_ws_bytes(rows, mm.topk, mm.E));
+    fill(o.h, 0xCCu);
+    fill(o.y, 0xCCu);
+    nv::detail::Nvfp4GroupLaunch gl{};
+    gl.x          = xb.view().dev_ptr<const uint16_t>();
+    gl.ids        = idb.view().dev_ptr<const int32_t>();
+    gl.weights    = wtb.view().dev_ptr<const uint16_t>();
+    gl.w.w_gate   = mm.ew.w_gate.dev_ptr<const uint8_t>();
+    gl.w.sb_gate  = mm.ew.s_gate_block.dev_ptr<const uint8_t>();
+    gl.w.st_gate  = mm.ew.s_gate_tensor.dev_ptr<const float>();
+    gl.w.w_up     = mm.ew.w_up.dev_ptr<const uint8_t>();
+    gl.w.sb_up    = mm.ew.s_up_block.dev_ptr<const uint8_t>();
+    gl.w.st_up    = mm.ew.s_up_tensor.dev_ptr<const float>();
+    gl.w.w_down   = mm.ew.w_down.dev_ptr<const uint8_t>();
+    gl.w.sb_down  = mm.ew.s_down_block.dev_ptr<const uint8_t>();
+    gl.w.st_down  = mm.ew.s_down_tensor.dev_ptr<const float>();
+    gl.h          = o.h.view().dev_ptr<uint16_t>();
+    gl.y          = o.y.view().dev_ptr<uint16_t>();
+    gl.ws         = o.ws.view().dev_ptr<void>();
+    gl.rows       = rows;
+    gl.top_k      = mm.topk;
+    gl.n_experts  = mm.E;
+    gl.d_model    = mm.D;
+    gl.d_ff       = mm.I;
+    gl.preserve_h = false;
+    const uint64_t c22 = nv::detail::nvfp4_moe_v22_mxf4_launches_for_test();
+    const uint64_t c2  = nv::detail::nvfp4_moe_w4a8_v2_launches_for_test();
+    o.st  = run_frame([&](CudaStream& s) { return nv::detail::launch_nvfp4_moe_experts_mma(s.raw_stream(), gl); });
+    o.v22 = nv::detail::nvfp4_moe_v22_mxf4_launches_for_test() - c22;
+    o.v2  = nv::detail::nvfp4_moe_w4a8_v2_launches_for_test() - c2;
+    p17_flag(nv::kV22Mxf4MoeDisableEnv, false);
+    p17_flag(kV24Tp2Env, false);
+    p17_flag(kV241KEnv, false);
+    p17_flag("STATOR_NO_V10_MOE_W4A8", false);
+    unsetenv(nv::kV22Mxf4TermsEnv);
+    return o;
+}
+
+// Uniform routing over E experts with ~1/16 invalid ids (-1 / E + 3), optionally half the pairs on expert 0.
+std::vector<int32_t> p24_ids(uint32_t rows, uint32_t topk, uint32_t E, bool skew) {
+    std::vector<int32_t> ids(size_t(rows) * topk);
+    for (auto& v : ids) {
+        const uint32_t u = g_rng.below(32u);
+        if (u == 0u) {
+            v = -1;
+        } else if (u == 1u) {
+            v = int32_t(E + 3u);
+        } else {
+            v = (skew && g_rng.below(2u) == 0u) ? 0 : int32_t(g_rng.below(E));
+        }
+    }
+    return ids;
+}
+
+// y_experts of the valid pairs vs a reference run.
+Err p24_y_err(const std::vector<int32_t>& ids, uint32_t E, uint32_t D, const Buf& got, const Buf& want) {
+    std::vector<double> g, w;
+    for (size_t pi = 0; pi < ids.size(); ++pi) {
+        if (ids[pi] < 0 || uint32_t(ids[pi]) >= E) {
+            continue;
+        }
+        for (uint32_t d = 0u; d < D; ++d) {
+            g.push_back(double(bf2f(got.as<uint16_t>()[pi * D + d])));
+            w.push_back(double(bf2f(want.as<uint16_t>()[pi * D + d])));
+        }
+    }
+    return measure(g.size(), [&](size_t i) { return g[i]; }, [&](size_t i) { return w[i]; });
+}
+
+// (d1) d_ff = 256 at rows > 1024: V22 taken for T = 1 / 2 / 3; TP2 rollback == W4A8 (V22 off) BITWISE.
+void p24_e2e_tp2() {
+    constexpr uint32_t E = 8u, topk = 2u, D = 1216u, I = 256u, rows = 1040u;
+    const QMoe         m    = make_qmoe(E, topk, D, I, 64u, Router::Normal);
+    const auto         ids  = p24_ids(rows, topk, E, false);
+    const uint32_t     P    = rows * topk;
+    std::vector<uint16_t> wts(P);
+    for (auto& v : wts) {
+        v = f2bf(g_rng.unif(0.1f, 0.5f));
+    }
+    const Buf         xb  = upload(rand_bf16(size_t(rows) * D, -2.0f, 2.0f));
+    const Buf         idb = upload(ids);
+    const Buf         wtb = upload(wts);
+    const uint64_t    yn = uint64_t(P) * D * 2u, hn = uint64_t(P) * I * 2u;
+    const std::string nm = fmt("P24d TP=2 rows=%u top_k=%u E=%u D=%u I=%u", rows, topk, E, D, I);
+
+    P24Flags fr;
+    fr.no_w8         = true;
+    const P24Out ref = p24_experts(m, rows, xb, idb, wtb, fr); // W4A16
+    P24Flags     fo;
+    fo.v22_off       = true;
+    const P24Out off = p24_experts(m, rows, xb, idb, wtb, fo); // W4A8 V2 gate_up + w4a8_down_ares<256>
+    P24Flags     ft;
+    ft.tp2_off       = true;
+    const P24Out tp0 = p24_experts(m, rows, xb, idb, wtb, ft); // v0.23: V22 declined -> W4A8 V2 + raw ring down
+    P24Flags     fb;
+    fb.v22_off       = true;
+    fb.tp2_off       = true;
+    const P24Out both = p24_experts(m, rows, xb, idb, wtb, fb);
+    check(ref.st.ok() && ref.v22 == 0u && off.st.ok() && off.v22 == 0u && off.v2 == 1u && tp0.st.ok() &&
+              tp0.v22 == 0u && tp0.v2 == 1u && both.st.ok() && both.v22 == 0u && guards_ok(off.y) && guards_ok(tp0.y) &&
+              p17_invalid_rows_zero(ids, E, off.y, D) && same(tp0.h, off.h, hn) && same(tp0.y, off.y, yn) &&
+              same(both.h, off.h, hn) && same(both.y, off.y, yn),
+          "%s: %s=1 -> V22 declined (v22 +%u, v2 +%u), h + y_experts BITWISE == %s=1 (w4a8_down_ares<256>) == both "
+          "(raw ring) (%s / %s / %s)",
+          nm.c_str(), kV24Tp2Env, unsigned(tp0.v22), unsigned(tp0.v2), nv::kV22Mxf4MoeDisableEnv,
+          ref.st.message.c_str(), off.st.message.c_str(), tp0.st.message.c_str());
+    const Err e_w8 = p24_y_err(ids, E, D, off.y, ref.y);
+
+    static const char*  kTerms[3] = {"1", "2", "3"};
+    static const double kRel[3]   = {0.25, 3e-2, 1e-2};
+    double              rel[3]    = {0.0, 0.0, 0.0};
+    for (uint32_t t = 0u; t < 3u; ++t) {
+        P24Flags f;
+        f.terms        = kTerms[t];
+        const P24Out o = p24_experts(m, rows, xb, idb, wtb, f);
+        check(o.st.ok() && o.v22 == 1u && o.v2 == 0u && guards_ok(o.h) && guards_ok(o.y) && guards_ok(o.ws) &&
+                  p17_invalid_rows_zero(ids, E, o.y, D) && p17_valid_rows_written(ids, E, o.y, D),
+              "%s T=%s: V22 taken (v22 +%u, v2 +%u; down %s), invalid-id y rows 0x0000, valid rows written, canaries "
+              "intact (%s)",
+              nm.c_str(), kTerms[t], unsigned(o.v22), unsigned(o.v2),
+              t < 2u ? "down_ares_bm64_v22<T, 256>" : "ring_bm64_v22<down, 3>", o.st.message.c_str());
+        const Err er = p24_y_err(ids, E, D, o.y, ref.y);
+        rel[t]       = er.rel_l2;
+        tol(fmt("%s T=%s y_experts vs W4A16 MMA", nm.c_str(), kTerms[t]), er, 1e30, kRel[t]);
+    }
+    check(rel[2] <= rel[1] && rel[1] <= rel[0] && rel[1] <= e_w8.rel_l2,
+          "%s y vs W4A16: T3 %.3e <= T2 %.3e <= T1 %.3e, and T2 <= W4A8 %.3e", nm.c_str(), rel[2], rel[1], rel[0],
+          e_w8.rel_l2);
+    {
+        const QMoe   m3 = make_qmoe(E, topk, D, 192u, 64u, Router::Normal); // d_ff not in {256, 512}: declined
+        const P24Out o  = p24_experts(m3, rows, xb, idb, wtb, P24Flags{});
+        check(o.st.ok() && o.v22 == 0u && o.v2 == 1u, "%s: I = 192 V22 declined (v22 +%u, v2 +%u) (%s)", nm.c_str(),
+              unsigned(o.v22), unsigned(o.v2), o.st.message.c_str());
+    }
+}
+
+// (d2) 1K window: rows in [512, 1024] take V22 on BM = 64 tiles; the 1K rollback / outside rows are BITWISE v0.23.
+void p24_e2e_1k() {
+    struct C {
+        uint32_t rows, E, topk, D, I;
+        bool     skew;
+    };
+    static const C kC[] = {
+        {512u, 32u, 8u, 576u, 256u, false}, {777u, 16u, 4u, 576u, 256u, true}, {1024u, 64u, 8u, 576u, 256u, false},
+        {512u, 16u, 8u, 576u, 512u, false}, {1024u, 8u, 2u, 1216u, 512u, true},
+    };
+    for (const C& c : kC) {
+        const QMoe     m   = make_qmoe(c.E, c.topk, c.D, c.I, 64u, Router::Normal);
+        const auto     ids = p24_ids(c.rows, c.topk, c.E, c.skew);
+        const uint32_t P   = c.rows * c.topk;
+        std::vector<uint16_t> wts(P);
+        for (auto& v : wts) {
+            v = f2bf(g_rng.unif(0.1f, 0.5f));
+        }
+        const Buf         xb  = upload(rand_bf16(size_t(c.rows) * c.D, -2.0f, 2.0f));
+        const Buf         idb = upload(ids);
+        const Buf         wtb = upload(wts);
+        const uint64_t    yn = uint64_t(P) * c.D * 2u, hn = uint64_t(P) * c.I * 2u;
+        const std::string nm = fmt("P24d 1K rows=%u E=%u top_k=%u D=%u I=%u%s", c.rows, c.E, c.topk, c.D, c.I,
+                                   c.skew ? " skewed" : "");
+        P24Flags          fr;
+        fr.no_w8          = true;
+        const P24Out ref  = p24_experts(m, c.rows, xb, idb, wtb, fr);
+        const P24Out v24  = p24_experts(m, c.rows, xb, idb, wtb, P24Flags{});
+        P24Flags     fo;
+        fo.v22_off        = true;
+        const P24Out off  = p24_experts(m, c.rows, xb, idb, wtb, fo); // v0.23 BM = 32 W4A8
+        P24Flags     fk;
+        fk.k1_off         = true;
+        const P24Out k1   = p24_experts(m, c.rows, xb, idb, wtb, fk);
+        check(v24.st.ok() && v24.v22 == 1u && v24.v2 == 0u && guards_ok(v24.h) && guards_ok(v24.y) &&
+                  guards_ok(v24.ws) && p17_invalid_rows_zero(ids, c.E, v24.y, c.D) &&
+                  p17_valid_rows_written(ids, c.E, v24.y, c.D),
+              "%s: V22 taken on BM = 64 tiles (v22 +%u, v2 +%u), invalid-id y rows 0x0000 (staging cleaned), valid "
+              "rows written, canaries intact (%s)",
+              nm.c_str(), unsigned(v24.v22), unsigned(v24.v2), v24.st.message.c_str());
+        check(ref.st.ok() && off.st.ok() && k1.st.ok() && off.v22 == 0u && k1.v22 == 0u && off.v2 == 0u &&
+                  k1.v2 == 0u && same(k1.h, off.h, hn) && same(k1.y, off.y, yn) && guards_ok(k1.y) &&
+                  p17_invalid_rows_zero(ids, c.E, k1.y, c.D),
+              "%s: %s=1 -> V22 declined (v22 +%u), h + y_experts BITWISE == %s=1 (v0.23 BM = 32 W4A8) (%s / %s)",
+              nm.c_str(), kV241KEnv, unsigned(k1.v22), nv::kV22Mxf4MoeDisableEnv, k1.st.message.c_str(),
+              off.st.message.c_str());
+        const Err e22 = p24_y_err(ids, c.E, c.D, v24.y, ref.y);
+        const Err e8  = p24_y_err(ids, c.E, c.D, off.y, ref.y);
+        tol(nm + " V22 (T=2) y_experts vs W4A16 MMA", e22, 1e30, 3e-2);
+        tol(nm + " W4A8 BM=32 y_experts vs W4A16 MMA (info)", e8, 1e30, -1.0);
+        if (c.I == 256u) {
+            P24Flags ft;
+            ft.tp2_off       = true;
+            const P24Out tp0 = p24_experts(m, c.rows, xb, idb, wtb, ft);
+            check(tp0.st.ok() && tp0.v22 == 0u && same(tp0.h, off.h, hn) && same(tp0.y, off.y, yn),
+                  "%s: %s=1 -> V22 declined (v22 +%u), BITWISE == v0.23 BM = 32 W4A8 (%s)", nm.c_str(), kV24Tp2Env,
+                  unsigned(tp0.v22), tp0.st.message.c_str());
+        }
+    }
+    // Outside the window: rows 511 / 33 (BM = 32) and 1536 (BM = 64) are BITWISE unaffected by the 1K flag.
+    struct O {
+        uint32_t rows;
+        bool     v22_expected;
+    };
+    static const O kO[] = {{511u, false}, {33u, false}, {1536u, true}};
+    for (const O& c : kO) {
+        constexpr uint32_t E = 16u, topk = 4u, D = 576u, I = 256u;
+        const QMoe         m   = make_qmoe(E, topk, D, I, 64u, Router::Normal);
+        const auto         ids = p24_ids(c.rows, topk, E, false);
+        const uint32_t     P   = c.rows * topk;
+        std::vector<uint16_t> wts(P);
+        for (auto& v : wts) {
+            v = f2bf(g_rng.unif(0.1f, 0.5f));
+        }
+        const Buf    xb  = upload(rand_bf16(size_t(c.rows) * D, -2.0f, 2.0f));
+        const Buf    idb = upload(ids);
+        const Buf    wtb = upload(wts);
+        const P24Out a   = p24_experts(m, c.rows, xb, idb, wtb, P24Flags{});
+        P24Flags     fk;
+        fk.k1_off        = true;
+        const P24Out b   = p24_experts(m, c.rows, xb, idb, wtb, fk);
+        check(a.st.ok() && b.st.ok() && a.v22 == (c.v22_expected ? 1u : 0u) && b.v22 == a.v22 &&
+                  same(a.h, b.h, uint64_t(P) * I * 2u) && same(a.y, b.y, uint64_t(P) * D * 2u),
+              "P24d rows=%u (outside [512, 1024]) I=%u: V22 %s (v22 +%u / +%u), h + y_experts BITWISE == %s=1 (%s / %s)",
+              c.rows, I, c.v22_expected ? "taken" : "not taken", unsigned(a.v22), unsigned(b.v22), kV241KEnv,
+              a.st.message.c_str(), b.st.message.c_str());
+    }
+}
+
+// (d3) Full nvfp4_moe_mma layers at the TP = 2 shard (preserve_h = false, y_discard = false): V22 taken, out vs the
+// exact path, fused HcWrite BITWISE == qw4_hc_write of the layer's own out (hc_fuse on), hc_x untouched (off).
+void p24_layer() {
+    struct C {
+        uint32_t    rows;
+        const char* terms;
+        bool        hc;
+    };
+    static const C kC[] = {{512u, "2", false}, {777u, "1", true}, {1024u, "2", true}, {1536u, "1", false},
+                           {1536u, "2", true}};
+    constexpr uint32_t E = 16u, topk = 8u, D = 576u, I = 256u;
+    const QMoe         m = make_qmoe(E, topk, D, I, 64u, Router::Normal);
+    for (const C& c : kC) {
+        Act            a  = make_act(c.rows, D);
+        Scr            S1 = make_scr(m, c.rows), S2 = make_scr(m, c.rows);
+        Buf            o1 = make_buf(uint64_t(c.rows) * D * 2u), o2 = make_buf(uint64_t(c.rows) * D * 2u);
+        Buf            h1 = upload(a.hc0), h2 = upload(a.hc0);
+        Buf            ws = make_buf(nv::nvfp4_group_ws_bytes(c.rows, topk, E));
+        Status         e1;
+        setenv(nv::kV22Mxf4TermsEnv, c.terms, 1);
+        setenv("STATOR_NO_V15_ROUTER_TC", "1", 1); // exact router GEMV => routing BITWISE == the exact path (P7)
+        const uint64_t c22  = nv::detail::nvfp4_moe_v22_mxf4_launches_for_test();
+        const bool     took = run_mma(layer_args(m, S1, a.xb.view(), o1.view(), h1.view(), a.injb.view(), c.rows, c.hc,
+                                                 false),
+                                      ws, &e1);
+        const uint64_t taken = nv::detail::nvfp4_moe_v22_mxf4_launches_for_test() - c22;
+        unsetenv(nv::kV22Mxf4TermsEnv);
+        unsetenv("STATOR_NO_V15_ROUTER_TC");
+        const Status e2 =
+            run_exact(layer_args(m, S2, a.xb.view(), o2.view(), h2.view(), a.injb.view(), c.rows, c.hc, false), true);
+        const bool hcw = c.hc ? hc_write_matches(a.hc0, o1, a.injb, h1, c.rows, D)
+                              : same_host(h1.as<uint16_t>(), a.hc0.data(), a.hc0.size() * 2u);
+        check(took && e1.ok() && e2.ok() && taken == 1u && hcw && guards_ok(o1) && guards_ok(h1) && guards_ok(ws) &&
+                  scr_guards_ok(S1) && same(S1.ids, S2.ids, uint64_t(c.rows) * topk * 4u),
+              "P24d nvfp4_moe_mma rows=%u D=%u I=%u T=%s hc_fuse=%d: taken, V22 +%u, routing BITWISE == exact, %s, "
+              "canaries intact (%s / %s)",
+              c.rows, D, I, c.terms, int(c.hc), unsigned(taken),
+              c.hc ? "fused HcWrite BITWISE == qw4_hc_write(out)" : "hc_x untouched", e1.message.c_str(),
+              e2.message.c_str());
+        if (took && e1.ok() && e2.ok()) {
+            const uint16_t* g  = o1.as<uint16_t>();
+            const uint16_t* r  = o2.as<uint16_t>();
+            const bool      t1 = std::strcmp(c.terms, "1") == 0; // T = 1: the coarse (P23 T1-bound) tolerance
+            double          mx = 0.0;
+            for (size_t i = 0; i < size_t(c.rows) * D; ++i) {
+                mx = std::max(mx, std::fabs(double(bf2f(r[i]))));
+            }
+            tol(fmt("P24d nvfp4_moe_mma rows=%u I=%u T=%s out vs nvfp4_moe_exact_chunked", c.rows, I, c.terms),
+                measure(size_t(c.rows) * D, [&](size_t i) { return double(bf2f(g[i])); },
+                        [&](size_t i) { return double(bf2f(r[i])); }),
+                (t1 ? 0.6 : 0.25) * mx + 1e-3, t1 ? 0.25 : 3e-2);
+        }
+    }
+}
+
+// (e) MOE_EXACT_V2 at the TP = 2 shard (D = 2048, I = 256), R = 1..8.
+void p24_exact() {
+    const uint32_t kRows = QW4_MAX_ROWS;
+    uint32_t       n_elig = 0u;
+    unsetenv(kV24ExactTp2Env);
+    n_elig += p18_moe_case("P24e TP=2", 16u, 8u, 2048u, 256u, Router::Normal, false, kRows) ? 1u : 0u;
+    n_elig += p18_moe_case("P24e TP=2 (n_act = R)", 16u, 8u, 2048u, 256u, Router::Zero, false, kRows) ? 1u : 0u;
+    n_elig += p18_moe_case("P24e TP=2 (tied)", 16u, 8u, 2048u, 256u, Router::Tied, false, kRows) ? 1u : 0u;
+    n_elig += p18_moe_case("P24e TP=2 [GU_L32 off]", 16u, 8u, 2048u, 256u, Router::Normal, true, kRows) ? 1u : 0u;
+    setenv(kV24ExactTp2Env, "1", 1);
+    n_elig += p18_moe_case("P24e TP=2 [STATOR_NO_V24_MOE_EXACT_TP2=1]", 16u, 8u, 2048u, 256u, Router::Normal, false,
+                           kRows)
+                  ? 1u
+                  : 0u;
+    unsetenv(kV24ExactTp2Env);
+    check(n_elig == 5u, "P24e %u of 5 D=2048 I=256 cases have a V2-eligible projection", n_elig);
+
+    // TP2 lanes on vs off: same routing, h / y_experts / out within BF16 tolerance, and not bit-identical.
+    const QMoe m   = make_qmoe(16u, 8u, 2048u, 256u, 64u, Router::Normal);
+    Act        act = make_act(kRows, 2048u);
+    for (uint32_t R : {1u, 3u, 8u}) {
+        Scr            S[2] = {make_scr(m, R), make_scr(m, R)};
+        Buf            o[2] = {make_buf(uint64_t(R) * 2048u * 2u), make_buf(uint64_t(R) * 2048u * 2u)};
+        Buf            h[2] = {upload(act.hc0), upload(act.hc0)};
+        Status         st[2];
+        const uint64_t P = uint64_t(R) * 8u;
+        for (uint32_t v = 0u; v < 2u; ++v) {
+            p17_flag(kV24ExactTp2Env, v == 1u);
+            st[v] = run_exact(layer_args(m, S[v], act.xb.at(0u, uint64_t(R) * 2048u * 2u), o[v].view(), h[v].view(),
+                                         act.injb.view(), R, true, false),
+                              false);
+        }
+        unsetenv(kV24ExactTp2Env);
+        const bool ok = st[0].ok() && st[1].ok() && same(S[0].ids, S[1].ids, P * 4u) &&
+                        same(S[0].weights, S[1].weights, P * 2u) && guards_ok(o[0]) && guards_ok(o[1]);
+        check(ok, "P24e R=%u TP2 lanes on / off: both OK, routing BITWISE (%s / %s)", R, st[0].message.c_str(),
+              st[1].message.c_str());
+        if (!ok) {
+            continue;
+        }
+        const uint16_t* h0 = S[0].h.as<uint16_t>();
+        const uint16_t* h1 = S[1].h.as<uint16_t>();
+        const uint16_t* a0 = o[0].as<uint16_t>();
+        const uint16_t* a1 = o[1].as<uint16_t>();
+        tol(fmt("P24e R=%u h (L=32 vs L=64)", R),
+            measure(size_t(P) * 256u, [&](size_t i) { return double(bf2f(h0[i])); },
+                    [&](size_t i) { return double(bf2f(h1[i])); }),
+            1e30, 1e-2);
+        tol(fmt("P24e R=%u out (L=32 vs L=64)", R),
+            measure(size_t(R) * 2048u, [&](size_t i) { return double(bf2f(a0[i])); },
+                    [&](size_t i) { return double(bf2f(a1[i])); }),
+            1e30, 1e-2);
+        if (R == 8u) {
+            check(!same(S[0].h, S[1].h, P * 256u * 2u),
+                  "P24e R=8: h differs between the 32- and 64-lane trees (the flag is live, not a no-op)");
+        }
+    }
+}
+
+void prop_v24_tp2_1k(uint32_t trials) {
+    section("P24 v0.24.0 TP=2 d_ff=256 MXF4 / W4A8 A-resident down, 1K V22 window, MOE_EXACT_V2 d_ff=256");
+    begin_property(24);
+    (void)trials;
+    P17Env g0(kV24Tp2Env), g1(kV241KEnv), g2(kV24ExactTp2Env), g3(nv::kV22Mxf4MoeDisableEnv),
+        g4(nv::kV22Mxf4TermsEnv), g5(kP21Env), g6("STATOR_NO_V10_MOE_W4A8"), g7(nv::kHwFp4MmaEnableEnv),
+        g8(nv::kMoeDownAresDisableEnv), g9(nv::kMoeRawRingDisableEnv), g10(nv::kMoeGuL32DisableEnv),
+        g11(nv::kMoeExactV2DisableEnv), g12(nv::kR56V18ExactDisableEnv), g13(nv::kR78V18ExactDisableEnv),
+        g14("STATOR_NO_V15_ROUTER_TC");
+    for (const char* e : {kV24Tp2Env, kV241KEnv, kV24ExactTp2Env, nv::kV22Mxf4MoeDisableEnv, nv::kV22Mxf4TermsEnv,
+                          kP21Env, "STATOR_NO_V10_MOE_W4A8", nv::kHwFp4MmaEnableEnv, nv::kMoeDownAresDisableEnv,
+                          nv::kMoeRawRingDisableEnv, nv::kMoeGuL32DisableEnv, nv::kMoeExactV2DisableEnv,
+                          nv::kR56V18ExactDisableEnv, nv::kR78V18ExactDisableEnv, "STATOR_NO_V15_ROUTER_TC"}) {
+        unsetenv(e);
+    }
+    p24_exact(); // decode / verify (sm_80+ vec16): runs on every GPU
+    if (!nv::detail::device_supports_fp8_mma()) {
+        std::printf("  [SKIP] P24b-d: FP8 MMA (sm_89+) unsupported\n");
+        return;
+    }
+    p24_probe();
+    p24_direct();
+    if (!nv::detail::device_supports_hw_fp4_mma()) {
+        std::printf("  [SKIP] P24d: mxf4nvf4 (sm_120+) unsupported\n");
+        return;
+    }
+    p24_e2e_tp2();
+    p24_e2e_1k();
+    p24_layer();
 }
 
 } // namespace
@@ -8652,7 +9220,9 @@ int main(int argc, char** argv) {
                                                             nv::kBf16GemvFastDisableEnv,
                                                             nv::kNvfp4GemvV2DisableEnv, nv::kMoeExactV2DisableEnv,
                                                             kFp8EpilogueV2DisableEnv,   kMoeCombineFastDisableEnv,
-                                                            nv::kV22Mxf4MoeDisableEnv,  nv::kV22Mxf4TermsEnv};
+                                                            nv::kV22Mxf4MoeDisableEnv,  nv::kV22Mxf4TermsEnv,
+                                                            kV24Tp2Env,                 kV241KEnv,
+                                                            kV24ExactTp2Env};
     std::vector<std::pair<bool, std::string>> v08_saved;
     for (const char* name : kV08Envs) {
         const char* pv = std::getenv(name);
@@ -8662,6 +9232,7 @@ int main(int argc, char** argv) {
 
     prop_quant_cpu(8u * g_trials);
     prop_v22_cpu(); // P23a: env flags + byte-fit proofs (no GPU needed)
+    prop_v24_cpu(); // P24a: v0.24.0 env flags + TP = 2 gate_up lanes + byte-fit proofs (no GPU needed)
 
     int               n_dev = 0;
     const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
@@ -8872,6 +9443,7 @@ int main(int argc, char** argv) {
                 prop_v20_w4a8_v2(g_trials);
                 prop_v21_moe_comb(g_trials);
                 prop_v22_mxf4_moe(g_trials);
+                prop_v24_tp2_1k(g_trials);
                 prop_rollback_perm(g_trials);
                 pf::release_resources();
                 f8::release_resources();

@@ -35,6 +35,17 @@
 // qw4_nvfp4_swiglu_v16_b16: chunk-tiled <= 32 KiB BF16 staging, L <= 64; STATOR_NO_V12_B16_SINGLE_READ=1 -> v0.11.0
 // passes, same bits). (b) routed gate_up at I = 512 / D = 2048 uses 32 lanes instead of 64 (two chunks per lane, no
 // cross-warp reduction; STATOR_NO_V12_MOE_GU_L32=1 -> 64 lanes). Rows-exact either way.
+//
+// v0.24.0 (TP = 2, routed d_ff = 256 per rank, d_model = 2048): nvfp4_v16_lanes(256, 2048) = 64 (2 warps / row, one
+// chunk per lane, cross-warp SMEM reduction), so the TP = 2 routed gate_up never qualified for the v0.18 - v0.20 V2
+// kernels (nvfp4_v18_lanes_ok requires L <= 32) and ran the v0.9.0 `qw4_nvfp4_moe_gate_up_v16` for every R = 1..8.
+// It now uses L = 32 (two chunks per lane, warp-shuffle-only reduction: the v0.12.0 I = 512 configuration, same
+// per-lane code at the same K = 2048) => V2-eligible, 8 (R >= 2) / 16 (R = 1) output rows per block, 32 / 16 blocks
+// per active expert row. Chosen per launch from (d_ff, d_model, flag) only, never from R => R = 1 == R = 2..8 BITWISE
+// (G0) either way; independent of STATOR_NO_V12_MOE_GU_L32. Different (equally accurate) reduction tree than L = 64,
+// so the h bits differ from v0.23 at TP = 2. Rollback: STATOR_NO_V24_MOE_EXACT_TP2=1 (v0.18.0 spelling: set && != "0"
+// disables), re-read on every launch. The TP = 2 routed down (K = 256: L = 8, one chunk per lane) was already
+// V2-eligible and is unchanged.
 
 #include "qw4_nvfp4_dispatch.hpp"
 
@@ -45,6 +56,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -3691,7 +3703,42 @@ static_assert(kNvfp4V20MaxRows == QW4_MAX_ROWS && nvfp4_v18_gate_up_n(7u) == kNv
                   nvfp4_v18_down_n(8u) == kNvfp4V18DownNLarge,
               "v0.20 V2 rows 7..8: host grid N == kernel N == 1");
 
+// v0.24.0: set && != "0" disables (the v0.18.0 spelling; file-local copy of qw4_nvfp4_dispatch.cpp's helper).
+bool v24_env_disables(const char* v) noexcept {
+    return v != nullptr && std::strcmp(v, "0") != 0;
+}
+
+// v0.24.0 TP = 2 routed gate_up shape (d_ff = 256 per rank at the Qwen4 d_model = 2048) and its lanes.
+inline constexpr uint32_t kV24Tp2DFf    = 256u;
+inline constexpr uint32_t kV24Tp2DModel = 2048u;
+inline constexpr uint32_t kV24Tp2GuL    = 32u;
+static_assert(nvfp4_v16_lanes(kV24Tp2DFf, kV24Tp2DModel) == 64u && nvfp4_v16_moe_gate_up_lanes(256u, 2048u, true) == 64u &&
+                  !nvfp4_v18_lanes_ok(64u) && nvfp4_v18_lanes_ok(kV24Tp2GuL) &&
+                  nvfp4_v16_moe_gate_up_lanes(512u, 2048u, true) == kV24Tp2GuL,
+              "v0.24 TP = 2 gate_up: 64 lanes (not V2-eligible) before, the v0.12.0 I = 512 L = 32 geometry after");
+static_assert((kV24Tp2DModel / kNvfp4V16Chunk) % kV24Tp2GuL == 0u && kV24Tp2DFf % (kNvfp4V16Threads / kV24Tp2GuL) == 0u,
+              "v0.24 TP = 2 gate_up: whole chunks per lane, whole blocks over d_ff");
+
 } // namespace
+
+// v0.24.0 MOE_EXACT TP = 2 gate_up lanes enabled? STATOR_NO_V24_MOE_EXACT_TP2 re-read on EVERY call (tests toggle it
+// at runtime; CUDA Graph captures read it on the host at capture time), never cached in a static.
+inline constexpr const char* kV24MoeExactTp2DisableEnv = "STATOR_NO_V24_MOE_EXACT_TP2";
+bool                         v24_moe_exact_tp2_enabled() noexcept;
+uint32_t                     v24_moe_gate_up_lanes(uint32_t d_ff, uint32_t d_model) noexcept;
+
+bool v24_moe_exact_tp2_enabled() noexcept {
+    return !v24_env_disables(std::getenv(kV24MoeExactTp2DisableEnv));
+}
+
+// Lanes per output row of the vec16 routed gate_up for the live flags (one read of each per call): the v0.24.0 TP = 2
+// override, else nvfp4_v16_moe_gate_up_lanes (v0.12.0 STATOR_NO_V12_MOE_GU_L32). Depends on (d_ff, d_model, flags)
+// only, never on rows => rows-exact. Exposed for the property test (prop_nvfp4_kernels P24).
+uint32_t v24_moe_gate_up_lanes(uint32_t d_ff, uint32_t d_model) noexcept {
+    const uint32_t base = nvfp4_v16_moe_gate_up_lanes(d_ff, d_model, moe_gu_l32_enabled());
+    return (d_ff == kV24Tp2DFf && d_model == kV24Tp2DModel && base == 64u && v24_moe_exact_tp2_enabled()) ? kV24Tp2GuL
+                                                                                                         : base;
+}
 
 // v0.11.0 rows 9..16 => <= 8-row passes (kNvfp4V16SliceRows): slice r0 covers rows [r0, r0 + rr) of x / every y /
 // hc_x / hc_inj (each advanced by r0 * its row stride). Full slices run the zero-predicate `<8, true>` instantiation
@@ -4037,7 +4084,9 @@ Status launch_nvfp4_moe_gate_up_v16(void* stream, const Qw4Nvfp4ExpertParams& p,
                                     const Nvfp4ExpertPtrs& w, uint16_t* h) {
     // v0.12.0 (STATOR_NO_V12_MOE_GU_L32 rollback): 32 lanes at the Qwen4 I = 512 / D = 2048 shape (two chunks per lane,
     // warp-shuffle-only reduction), chosen per launch from (d_ff, d_model, flag) only => R-row == 1-row BITWISE.
-    const uint32_t lanes = nvfp4_v16_moe_gate_up_lanes(p.d_ff, p.d_model, moe_gu_l32_enabled());
+    // v0.24.0 (STATOR_NO_V24_MOE_EXACT_TP2 rollback): 32 lanes at the TP = 2 d_ff = 256 / d_model = 2048 shape too
+    // (64 before), which makes the TP = 2 gate_up V2-eligible; same (d_ff, d_model, flags)-only choice.
+    const uint32_t lanes = v24_moe_gate_up_lanes(p.d_ff, p.d_model);
     const uint32_t R     = q4::qw4_minu(p.rows, QW4_MAX_ROWS);
     const uint32_t cap   = gemv16_dyn_smem_cap(as_stream(stream));
     const size_t   smem  = v16_smem_bytes(R, p.d_model, lanes, cap);

@@ -43,6 +43,17 @@
 // m16n8k64 B operand (zero weight conversion, block scales applied by the tensor core), gate_up
 // `qw4_nvfp4_moe_mma_fp4_ring_bm64_v22`, down `qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22` (n_group 8). Rollback:
 // STATOR_NO_V22_MXF4_MOE=1 (v0.18.0 spelling) -> the W4A8 path above. Not bitwise neutral (more accurate than W4A8).
+// v0.24.0 (v0.18.0 spelling, re-read on every launch, never cached):
+//   * TP = 2 (routed d_ff = 256 per rank): the A-resident down kernels are templated on the resident K
+//     (`qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<T, 256>`: 4 k-tiles, 23,552 / 32,768 B static SMEM for T = 1 / 2 with
+//     a 3-slot raw B ring; `qw4_nvfp4_moe_mma_w4a8_down_ares_bm64<256>`: 28,416 B), and V22 accepts d_ff == 256
+//     (in-place h record 148 / 292 / 436 B <= 512 B per row; gate_up ring_bm64_v22 grid.x = 4 BN = 64 blocks).
+//     The K = 512 instantiations are the v0.17.0 / v0.22.0 kernels unchanged. Rollback STATOR_NO_V24_MXF4_TP2=1 ->
+//     the v0.23 dispatch for d_ff == 256 (V22 declined; W4A8 down on the raw ring, BITWISE == down_ares<256>).
+//   * 1K prefill: rows in [512, 1024] (BM = 32 tier: 16..32 average pairs per expert at E = 256, top_k = 8) take the
+//     V22 MoE on BM = 64 tiles when eligible (one weight pass per expert tile, no per-tile B conversion, one A
+//     quantisation per row). Rollback STATOR_NO_V24_MXF4_1K=1 -> the v0.23 BM = 32 W4A8 kernels. rows > 1024 and
+//     rows < 512 are untouched.
 
 #include "qw4_nvfp4_dispatch.hpp"
 
@@ -2718,6 +2729,19 @@ static_assert(kQw4RingSmemBytes <= 32768u, "ring kernel: <= 32 KiB static SMEM (
 static_assert(kQw4AresSmemBytes <= 47104u, "A-resident kernel: <= 46 KiB static SMEM (no opt-in, 2 blocks / SM)");
 static_assert(kQw4AresK % kQw4NvBK == 0u && kQw4AresKT == 8u, "A-resident K = 512 = 8 k-tiles");
 
+// v0.24.0: the A-resident down kernels (W4A8 qw4_nvfp4_moe_mma_w4a8_down_ares_bm64<kAresK> and mxf4nvf4
+// qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<T, kAresK>) are templated on the resident K: 512 (TP = 1, Qwen4 d_ff) and
+// 256 (TP = 2: each rank's routed d_ff). The K = 512 instantiations are the v0.17.0 / v0.22.0 kernels unchanged.
+inline constexpr uint32_t kQw4AresKTp2 = 256u; // TP = 2 resident K (4 k-tiles)
+template <uint32_t kAresK>
+inline constexpr uint32_t kQw4AresSmemBytesK = 64u * (kAresK / 4u) * 4u + (kAresK / kQw4NvBK) * 64u * 4u +
+                                               128u * kQw4W4a8RowW * 4u + 128u * 4u + 64u * 4u;
+static_assert(kQw4AresSmemBytesK<kQw4AresK> == kQw4AresSmemBytes && kQw4AresSmemBytes == 45824u,
+              "W4A8 A-resident K = 512: 45,824 B static SMEM (v0.17.0 layout)");
+static_assert(kQw4AresSmemBytesK<kQw4AresKTp2> == 28416u && kQw4AresSmemBytesK<kQw4AresKTp2> + 1024u <= 49152u,
+              "W4A8 A-resident K = 256: 28,416 B static SMEM (16 KiB resident E4M3 A + 1 KiB scales + B tile)");
+static_assert(kQw4AresKTp2 % kQw4NvBK == 0u && kQw4AresKTp2 / kQw4NvBK == 4u, "A-resident K = 256 = 4 k-tiles");
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
 // cp.async with zero fill: src_bytes = 0 reads nothing and writes zeros (out-of-range B rows -> exact zeros).
 __device__ __forceinline__ void qw4nm_cp_async16(void* smem, const void* gmem, uint32_t src_bytes) {
@@ -2883,9 +2907,14 @@ __device__ __forceinline__ void qw4nm_w4a8_epilogue(const float (&acc)[NB][kMT][
     }
 }
 
-// Word index of logical 16-byte chunk `chunk` (0..31) of resident A row r (XOR-16B swizzle, 512 B unpadded rows).
+// Word index of logical 16-byte chunk `chunk` (0..kRowW / 4 - 1) of resident A row r (XOR-16B swizzle, unpadded rows
+// of kRowW words: 128 at K = 512, 64 at K = 256). chunk ^ (r & 7) stays inside the row (>= 8 chunks per row), and the
+// 8 rows gid = 0..7 (r & 7 == gid) x 4 words tig of a fragment load hit banks 4 (c ^ gid) + tig: 32 distinct banks
+// for every row width that is a multiple of 32 words.
+template <uint32_t kRowW = kQw4AresRowW>
 __device__ __forceinline__ uint32_t qw4nm_ares_word(uint32_t r, uint32_t chunk) {
-    return r * kQw4AresRowW + ((chunk ^ (r & 7u)) << 2);
+    static_assert(kRowW % 32u == 0u && kRowW / 4u >= 8u, "XOR-8 swizzle inside a bank-aligned row");
+    return r * kRowW + ((chunk ^ (r & 7u)) << 2);
 }
 #endif
 
@@ -3083,8 +3112,11 @@ __global__ void qw4_nvfp4_moe_mma_w4a8_ring_bm64(const uint16_t* asrc, const uin
                                               perm, wts, out, p);
 }
 
-// Down projection only (out = y [P, n_dim], A = h [P, 512]); p.k_dim == kQw4AresK (host-gated). Block x serves the
-// N-blocks [x * n_group, min((x + 1) * n_group, ceil(n_dim / 128))).
+// Down projection only (out = y [P, n_dim], A = h [P, kAresK]); p.k_dim == kAresK (host-gated: 512 = TP = 1, v0.17.0;
+// 256 = TP = 2, v0.24.0). Block x serves the N-blocks [x * n_group, min((x + 1) * n_group, ceil(n_dim / 128))).
+// Every k-tile runs the identical per-(row, 64-k) quantisation / conversion / MMA / fmaf sequence of
+// qw4_nvfp4_moe_mma_w4a8_bm64<down>, so both instantiations stay BITWISE == the baseline / raw-ring kernels.
+template <uint32_t kAresK>
 __launch_bounds__(256, 2)
 __global__ void qw4_nvfp4_moe_mma_w4a8_down_ares_bm64(const uint16_t* asrc, const uint8_t* w0, const uint8_t* sb0,
                                                       const float* st0, const uint32_t* offsets,
@@ -3093,12 +3125,14 @@ __global__ void qw4_nvfp4_moe_mma_w4a8_down_ares_bm64(const uint16_t* asrc, cons
                                                       const uint16_t* wts, uint16_t* out, Qw4Nvfp4MmaParams p,
                                                       uint32_t n_group) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    static_assert(kAresK == kQw4AresK || kAresK == kQw4AresKTp2, "resident K = 512 (TP = 1) | 256 (TP = 2)");
     constexpr uint32_t BM  = 64u;
     constexpr uint32_t BN  = kQw4W4a8BN<false>; // 128
     constexpr uint32_t kNT = BN / 32u;          // 4
     constexpr uint32_t kMT = BM / 32u;          // 2
     constexpr uint32_t RW  = kQw4W4a8RowW;
-    constexpr uint32_t KT  = kQw4AresKT;
+    constexpr uint32_t KT  = kAresK / kQw4NvBK; // 8 | 4 k-tiles
+    constexpr uint32_t ARW = kAresK / 4u;       // 128 | 64 words per resident A row (no padding)
     static_assert(BN == 128u, "one 32-element B half row per thread (256 threads)");
 
     const uint32_t tile = blockIdx.y;
@@ -3112,11 +3146,14 @@ __global__ void qw4_nvfp4_moe_mma_w4a8_down_ares_bm64(const uint16_t* asrc, cons
     }
     const uint32_t n_local = (nblk - nb0 < n_group) ? (nblk - nb0) : n_group;
 
-    __shared__ __align__(16) uint32_t sa_res[BM * kQw4AresRowW]; // 32 KiB resident E4M3 A (swizzled)
-    __shared__ __align__(16) float    sa_scl[KT * BM];           // [k-tile][row] A scales
+    __shared__ __align__(16) uint32_t sa_res[BM * ARW]; // 32 | 16 KiB resident E4M3 A (swizzled)
+    __shared__ __align__(16) float    sa_scl[KT * BM];  // [k-tile][row] A scales
     __shared__ __align__(16) uint32_t sb_q[BN * RW];
     __shared__ __align__(8) float     sb_tile[BN];
     __shared__ uint32_t               spair[BM];
+    static_assert(sizeof(sa_res) + sizeof(sa_scl) + sizeof(sb_q) + sizeof(sb_tile) + sizeof(spair) ==
+                      kQw4AresSmemBytesK<kAresK>,
+                  "kQw4AresSmemBytesK == the declared static SMEM");
 
     const uint32_t e    = tile_e[tile];
     const uint32_t m0   = tile_m0[tile];
@@ -3149,9 +3186,9 @@ __global__ void qw4_nvfp4_moe_mma_w4a8_down_ares_bm64(const uint16_t* asrc, cons
         const uint32_t col = nb * BN + brow_l;
         if (col < p.n_dim) {
             const uint64_t ridx = uint64_t(e) * p.n_dim + col;
-            rw = __ldg(reinterpret_cast<const uint4*>(w0 + ridx * uint64_t(kQw4AresK >> 1) + bhalf_l * 16u + kt * 32u));
+            rw = __ldg(reinterpret_cast<const uint4*>(w0 + ridx * uint64_t(kAresK >> 1) + bhalf_l * 16u + kt * 32u));
             rs = uint32_t(
-                __ldg(reinterpret_cast<const uint16_t*>(sb0 + ridx * uint64_t(kQw4AresK >> 4) + bhalf_l * 2u + kt * 4u)));
+                __ldg(reinterpret_cast<const uint16_t*>(sb0 + ridx * uint64_t(kAresK >> 4) + bhalf_l * 2u + kt * 4u)));
         } else {
             rw = make_uint4(0u, 0u, 0u, 0u);
             rs = 0u;
@@ -3161,7 +3198,7 @@ __global__ void qw4_nvfp4_moe_mma_w4a8_down_ares_bm64(const uint16_t* asrc, cons
     uint32_t rs;
     load_b(nb0, 0u, rw, rs); // in flight during the A prologue
 
-    // A prologue: gather + quantise all 8 k-tiles once per CTA (2-deep register prefetch, fully unrolled).
+    // A prologue: gather + quantise all KT (8 | 4) k-tiles once per CTA (2-deep register prefetch, fully unrolled).
     {
         uint4 ra0 = a_ok ? __ldg(reinterpret_cast<const uint4*>(arow)) : make_uint4(0u, 0u, 0u, 0u);
         uint4 ra1 = a_ok ? __ldg(reinterpret_cast<const uint4*>(arow + 8u)) : make_uint4(0u, 0u, 0u, 0u);
@@ -3175,7 +3212,7 @@ __global__ void qw4_nvfp4_moe_mma_w4a8_down_ares_bm64(const uint16_t* asrc, cons
             }
             float       sa;
             const uint4 q = qw4nm_w4a8_quant_a16(ra0, ra1, sa);
-            *reinterpret_cast<uint4*>(&sa_res[qw4nm_ares_word(arow_l, kt * 4u + asub)]) = q;
+            *reinterpret_cast<uint4*>(&sa_res[qw4nm_ares_word<ARW>(arow_l, kt * 4u + asub)]) = q;
             if (asub == 0u) {
                 sa_scl[kt * BM + arow_l] = sa;
             }
@@ -3222,10 +3259,10 @@ __global__ void qw4_nvfp4_moe_mma_w4a8_down_ares_bm64(const uint16_t* asrc, cons
 #pragma unroll
                 for (uint32_t ks = 0u; ks < 2u; ++ks) {
                     const uint32_t c = kt * 4u + ks * 2u; // logical 16-byte chunk of k = kt * 64 + ks * 32
-                    af[mt][ks][0]    = sa_res[qw4nm_ares_word(r, c) + tig];
-                    af[mt][ks][1]    = sa_res[qw4nm_ares_word(r + 8u, c) + tig];
-                    af[mt][ks][2]    = sa_res[qw4nm_ares_word(r, c + 1u) + tig];
-                    af[mt][ks][3]    = sa_res[qw4nm_ares_word(r + 8u, c + 1u) + tig];
+                    af[mt][ks][0]    = sa_res[qw4nm_ares_word<ARW>(r, c) + tig];
+                    af[mt][ks][1]    = sa_res[qw4nm_ares_word<ARW>(r + 8u, c) + tig];
+                    af[mt][ks][2]    = sa_res[qw4nm_ares_word<ARW>(r, c + 1u) + tig];
+                    af[mt][ks][3]    = sa_res[qw4nm_ares_word<ARW>(r + 8u, c + 1u) + tig];
                 }
                 sa_r[mt][0] = sa_scl[kt * BM + r];
                 sa_r[mt][1] = sa_scl[kt * BM + r + 8u];
@@ -3544,23 +3581,36 @@ struct Qw4Mxf4Rows {
 
 inline constexpr uint32_t kQw4V22RingS  = 3u; // ring_bm64_v22 slots (A + B)
 inline constexpr uint32_t kQw4V22NGroup = 8u; // down_ares_bm64_v22 BN = 128 N-blocks per CTA
-template <uint32_t kTerms> inline constexpr uint32_t kQw4V22AresS = (kTerms == 1u) ? 3u : 2u; // raw B ring slots
+// Raw B ring slots of down_ares_bm64_v22<T, K>: 3, except T = 2 at K = 512 (2: the 48 KiB static SMEM budget). At the
+// v0.24.0 TP = 2 K = 256 the resident A halves, so T = 2 also gets the 3-slot ring (2 raw B steps in flight).
+template <uint32_t kTerms, uint32_t kAresK = kQw4AresK>
+inline constexpr uint32_t kQw4V22AresS = (kTerms == 1u || kAresK == kQw4AresKTp2) ? 3u : 2u;
 template <uint32_t kTerms>
 inline constexpr uint32_t kQw4V22RingSmem = 64u * 4u + 64u * 4u +                            // spair, s_row
                                             kQw4V22RingS * kTerms * 64u * 32u +             // sa_q (T terms)
                                             kQw4V22RingS * kTerms * 64u * 4u +              // sa_s
                                             kQw4V22RingS * 128u * 32u + kQw4V22RingS * 128u * 4u; // sb_q, sb_s
-template <uint32_t kTerms>
-inline constexpr uint32_t kQw4V22AresSmem = 64u * 4u + 64u * 4u +                            // spair, s_row
-                                            kTerms * 64u * 512u / 2u +                      // resident E2M1 A
-                                            kTerms * 8u * 64u * 4u +                        // resident A scales
-                                            kQw4V22AresS<kTerms> * (128u * 32u + 128u * 4u); // raw B ring
+template <uint32_t kTerms, uint32_t kAresK = kQw4AresK>
+inline constexpr uint32_t kQw4V22AresSmem = 64u * 4u + 64u * 4u +                                    // spair, s_row
+                                            kTerms * 64u * kAresK / 2u +                            // resident E2M1 A
+                                            kTerms * (kAresK / 64u) * 64u * 4u +                    // resident A scales
+                                            kQw4V22AresS<kTerms, kAresK> * (128u * 32u + 128u * 4u); // raw B ring
 static_assert(kQw4V22RingSmem<1> == 21248u && kQw4V22RingSmem<2> == 28160u && kQw4V22RingSmem<3> == 35072u,
               "ring_bm64_v22 static SMEM layout");
 static_assert(kQw4V22AresSmem<1> == 32768u && kQw4V22AresSmem<2> == 46592u, "down_ares_bm64_v22 static SMEM layout");
 static_assert(kQw4V22RingSmem<3> + 1024u <= 49152u && kQw4V22AresSmem<2> + 1024u <= 49152u,
               "every V22 kernel: <= 48 KiB static SMEM incl. the 1 KiB per-CTA reserve (no opt-in, 2 blocks / SM)");
 static_assert(kQw4AresK == 512u && kQw4AresKT == 8u, "down_ares_bm64_v22: resident K = 512 = 8 k-tiles");
+// v0.24.0 TP = 2 (K = 256, 4 k-tiles, 3-slot raw B ring for T = 1 and 2): 23,552 / 32,768 B. SMEM no longer limits
+// residency to 2 CTAs / SM (3 x (32,768 + 1,024) = 101,376 B <= the 100 KiB sm_120 / sm_121 SM carve-out); the
+// __launch_bounds__(256, 2) register budget (<= 128 regs) does, exactly as at K = 512.
+static_assert(kQw4V22AresSmem<1, kQw4AresKTp2> == 23552u && kQw4V22AresSmem<2, kQw4AresKTp2> == 32768u,
+              "down_ares_bm64_v22<T, 256> static SMEM layout");
+static_assert(kQw4V22AresS<1, kQw4AresKTp2> == 3u && kQw4V22AresS<2, kQw4AresKTp2> == 3u &&
+                  kQw4V22AresS<1> == 3u && kQw4V22AresS<2> == 2u,
+              "raw B ring slots: K = 256 -> 3 for T <= 2; K = 512 -> 3 / 2 (v0.22.0)");
+static_assert(3u * (kQw4V22AresSmem<2, kQw4AresKTp2> + 1024u) <= 102400u,
+              "down_ares_bm64_v22<2, 256>: 3 CTAs / SM fit the SMEM carve-out");
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 // Word of 16-byte half `half` (0: k 0..31, 1: k 32..63) of 32-byte E2M1 row r in a one-k-tile operand (8 words / row).
@@ -3568,9 +3618,13 @@ __device__ __forceinline__ uint32_t qw4nm_mxf4_q_word(uint32_t r, uint32_t half)
     return r * 8u + ((half ^ ((r >> 2) & 1u)) << 2);
 }
 
-// Word of 16-byte chunk c (= 2 kt + half, 0..15) of row r in the resident down A tile (64 words / row).
+// Word of 16-byte chunk c (= 2 kt + half, 0..kRowW / 4 - 1) of row r in the resident down A tile (kRowW words / row:
+// 64 at K = 512, 32 at K = 256). The 8 rows gid (r & 7 == gid) x 4 words tig of a fragment load hit banks
+// 4 (c ^ gid) + tig mod 32: conflict-free for both row widths.
+template <uint32_t kRowW = 64u>
 __device__ __forceinline__ uint32_t qw4nm_mxf4_ares_word(uint32_t r, uint32_t c) {
-    return r * 64u + ((c ^ (r & 7u)) << 2);
+    static_assert(kRowW % 32u == 0u && kRowW / 4u >= 8u, "XOR-8 swizzle inside a bank-aligned row");
+    return r * kRowW + ((c ^ (r & 7u)) << 2);
 }
 
 // T residual E2M1 terms of one 16-element block xs[0..15] (finite, already divided by s_row; consumed): q[t][0 | 1] =
@@ -3936,9 +3990,11 @@ __global__ void qw4_nvfp4_moe_mma_fp4_ring_bm64_v22(Qw4Mxf4Rows a, const uint8_t
 #endif
 }
 
-// Down projection only (out = y [P, n_dim], A = pre-quantised h rows, K = 512, host-gated): block x serves the
-// N-blocks [x * n_group, min(x * n_group + n_group, ceil(n_dim / 128))). Tile list: the tile_m = 64 scan.
-template <uint32_t kTerms>
+// Down projection only (out = y [P, n_dim], A = pre-quantised h rows, K = kAresK, host-gated: 512 = TP = 1 (v0.22.0),
+// 256 = TP = 2 (v0.24.0)): block x serves the N-blocks [x * n_group, min(x * n_group + n_group, ceil(n_dim / 128))).
+// Tile list: the tile_m = 64 scan. The step sequence is (local N-block s / KT, k-tile s % KT); per output element the
+// same mxf4nvf4 operands in the same k / term order as ring_bm64_v22<down, T> => BITWISE == it for both K.
+template <uint32_t kTerms, uint32_t kAresK>
 __launch_bounds__(256, 2)
 __global__ void qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22(Qw4Mxf4Rows a, const uint8_t* w0, const uint8_t* sb0,
                                                          const float* st0, const uint32_t* offsets,
@@ -3948,14 +4004,18 @@ __global__ void qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22(Qw4Mxf4Rows a, const ui
                                                          uint32_t n_group) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     static_assert(kTerms == 1u || kTerms == 2u, "resident A: T <= 2 fits 48 KiB static SMEM");
+    static_assert(kAresK == kQw4AresK || kAresK == kQw4AresKTp2, "resident K = 512 (TP = 1) | 256 (TP = 2)");
     constexpr uint32_t BM       = 64u;
     constexpr uint32_t BN       = 128u;
-    constexpr uint32_t KT       = kQw4AresKT; // 8 k-tiles of the resident K = 512
+    constexpr uint32_t KT       = kAresK / kQw4NvBK;      // 8 | 4 k-tiles of the resident K
+    constexpr uint32_t kKTLog   = (KT == 8u) ? 3u : 2u;   // s / KT == s >> kKTLog
+    constexpr uint32_t kRowW    = KT * 8u;                // words per resident A row and term (64 | 32)
     constexpr uint32_t kMT      = 2u;
     constexpr uint32_t kNT      = 4u;
-    constexpr uint32_t kS       = kQw4V22AresS<kTerms>;
+    constexpr uint32_t kS       = kQw4V22AresS<kTerms, kAresK>;
     constexpr uint32_t kAChunks = BM * KT * kTerms * 2u; // 16-byte resident A chunks
     constexpr uint32_t kAWords  = BM * KT * kTerms;      // resident A scale words
+    static_assert((1u << kKTLog) == KT, "KT is a power of two");
     static_assert(kAChunks % 256u == 0u && kAWords % 256u == 0u, "whole copy rounds per thread");
     static_assert(kS == 2u || kS == 3u, "kS - 1 raw B steps in flight");
 
@@ -3972,12 +4032,12 @@ __global__ void qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22(Qw4Mxf4Rows a, const ui
 
     __shared__ uint32_t               spair[BM];
     __shared__ float                  s_row[BM];
-    __shared__ __align__(16) uint32_t sa_q[kTerms * BM * 64u]; // [t][row][16 swizzled chunks]
-    __shared__ __align__(16) uint32_t sa_s[kTerms * KT * BM];  // [t][kt][row]
+    __shared__ __align__(16) uint32_t sa_q[kTerms * BM * kRowW]; // [t][row][2 KT swizzled chunks]
+    __shared__ __align__(16) uint32_t sa_s[kTerms * KT * BM];    // [t][kt][row]
     __shared__ __align__(16) uint32_t sb_q[kS][BN * 8u];
     __shared__ __align__(16) uint32_t sb_s[kS][BN];
     static_assert(sizeof(spair) + sizeof(s_row) + sizeof(sa_q) + sizeof(sa_s) + sizeof(sb_q) + sizeof(sb_s) ==
-                      kQw4V22AresSmem<kTerms>,
+                      kQw4V22AresSmem<kTerms, kAresK>,
                   "kQw4V22AresSmem == the declared static SMEM");
 
     const uint32_t e     = tile_e[tile];
@@ -4000,21 +4060,22 @@ __global__ void qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22(Qw4Mxf4Rows a, const ui
     }
     __syncthreads();
 
-    // Resident A (commit group 0, with raw B step 0): chunk idx -> row idx / 16T, record chunk j = idx % 16T
-    // (= (kt T + t) 2 + half: the record's byte offset is j * 16); scale word idx -> row idx / 8T, w = kt T + t.
+    // Resident A (commit group 0, with raw B step 0): chunk idx -> row idx / 2KT T, record chunk j = idx % 2KT T
+    // (= (kt T + t) 2 + half: the record's byte offset is j * 16); scale word idx -> row idx / KT T, w = kt T + t.
     auto issue_a = [&]() {
 #pragma unroll
         for (uint32_t i = 0u; i < kAChunks / 256u; ++i) {
             const uint32_t idx  = tid + i * 256u;
-            const uint32_t row  = idx / (16u * kTerms);
-            const uint32_t j    = idx % (16u * kTerms);
+            const uint32_t row  = idx / (2u * KT * kTerms);
+            const uint32_t j    = idx % (2u * KT * kTerms);
             const uint32_t kt   = j / (2u * kTerms);
             const uint32_t t    = (j >> 1) % kTerms;
             const uint32_t half = j & 1u;
             const uint32_t lp   = spair[row];
             const bool     ok   = (lp != kQw4NvNoPair);
             const uint8_t* src  = a.q + uint64_t(ok ? lp : 0u) * a.q_stride + j * 16u;
-            qw4nm_cp_async16(&sa_q[t * (BM * 64u) + qw4nm_mxf4_ares_word(row, kt * 2u + half)], src, ok ? 16u : 0u);
+            qw4nm_cp_async16(&sa_q[t * (BM * kRowW) + qw4nm_mxf4_ares_word<kRowW>(row, kt * 2u + half)], src,
+                             ok ? 16u : 0u);
         }
 #pragma unroll
         for (uint32_t i = 0u; i < kAWords / 256u; ++i) {
@@ -4030,20 +4091,20 @@ __global__ void qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22(Qw4Mxf4Rows a, const ui
         }
     };
 
-    // Raw B step s = (local N-block s / 8, k-tile s % 8): thread -> B row tid / 2, 16-byte half tid % 2.
+    // Raw B step s = (local N-block s / KT, k-tile s % KT): thread -> B row tid / 2, 16-byte half tid % 2.
     const uint32_t srow  = tid >> 1;
     const uint32_t bhalf = tid & 1u;
     const uint32_t b_dst = qw4nm_mxf4_q_word(srow, bhalf);
     auto           issue_b = [&](uint32_t s, uint32_t slot) {
-        const uint32_t nb   = nb0 + (s >> 3);
-        const uint32_t kt   = s & 7u;
+        const uint32_t nb   = nb0 + (s >> kKTLog);
+        const uint32_t kt   = s & (KT - 1u);
         const uint32_t col  = nb * BN + srow;
         const bool     b_in = (col < p.n_dim);
         const uint64_t bidx = b_in ? (uint64_t(e) * p.n_dim + col) : 0ull;
-        qw4nm_cp_async16(&sb_q[slot][b_dst], w0 + bidx * uint64_t(kQw4AresK >> 1) + kt * 32u + bhalf * 16u,
+        qw4nm_cp_async16(&sb_q[slot][b_dst], w0 + bidx * uint64_t(kAresK >> 1) + kt * 32u + bhalf * 16u,
                          b_in ? 16u : 0u);
         if (bhalf == 0u) {
-            qw4nm_cp_async4(&sb_s[slot][srow], sb0 + bidx * uint64_t(kQw4AresK >> 4) + kt * 4u, b_in ? 4u : 0u);
+            qw4nm_cp_async4(&sb_s[slot][srow], sb0 + bidx * uint64_t(kAresK >> 4) + kt * 4u, b_in ? 4u : 0u);
         }
     };
 
@@ -4083,7 +4144,7 @@ __global__ void qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22(Qw4Mxf4Rows a, const ui
             issue_b(s + kS - 1u, wr);
         }
         qw4nm_cp_async_commit();
-        const uint32_t kt = s & 7u;
+        const uint32_t kt = s & (KT - 1u);
         if (w_act) {
             uint32_t bf[kNT][2];
             uint32_t sbr[kNT];
@@ -4099,12 +4160,12 @@ __global__ void qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22(Qw4Mxf4Rows a, const ui
                 const uint32_t r = wm * (kMT * 16u) + mt * 16u + gid;
 #pragma unroll
                 for (uint32_t t = 0u; t < kTerms; ++t) {
-                    const uint32_t* const qt = sa_q + t * (BM * 64u);
+                    const uint32_t* const qt = sa_q + t * (BM * kRowW);
                     uint32_t              af[4];
-                    af[0]               = qt[qw4nm_mxf4_ares_word(r, kt * 2u) + tig];
-                    af[1]               = qt[qw4nm_mxf4_ares_word(r + 8u, kt * 2u) + tig];
-                    af[2]               = qt[qw4nm_mxf4_ares_word(r, kt * 2u + 1u) + tig];
-                    af[3]               = qt[qw4nm_mxf4_ares_word(r + 8u, kt * 2u + 1u) + tig];
+                    af[0]               = qt[qw4nm_mxf4_ares_word<kRowW>(r, kt * 2u) + tig];
+                    af[1]               = qt[qw4nm_mxf4_ares_word<kRowW>(r + 8u, kt * 2u) + tig];
+                    af[2]               = qt[qw4nm_mxf4_ares_word<kRowW>(r, kt * 2u + 1u) + tig];
+                    af[3]               = qt[qw4nm_mxf4_ares_word<kRowW>(r + 8u, kt * 2u + 1u) + tig];
                     const uint32_t sa_r = sa_s[t * (KT * BM) + kt * BM + r + (tig & 1u) * 8u];
 #pragma unroll
                     for (uint32_t nt = 0u; nt < kNT; ++nt) {
@@ -4114,8 +4175,8 @@ __global__ void qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22(Qw4Mxf4Rows a, const ui
             }
         }
         if (kt == KT - 1u) {
-            // Epilogue of local N-block s / 8 (global stores only: no SMEM hazard), then restart the accumulators.
-            const uint32_t n_base = (nb0 + (s >> 3)) * BN + wn * (kNT * 8u) + tig * 2u;
+            // Epilogue of local N-block s / KT (global stores only: no SMEM hazard), then restart the accumulators.
+            const uint32_t n_base = (nb0 + (s >> kKTLog)) * BN + wn * (kNT * 8u) + tig * 2u;
 #pragma unroll
             for (uint32_t mt = 0u; mt < kMT; ++mt) {
 #pragma unroll
@@ -4182,6 +4243,25 @@ uint64_t nvfp4_moe_w4a8_v2_launches_for_test() noexcept;
 Status nvfp4_mma_v20_w4a8_v2_probe_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
                                           uint32_t* min_blocks_per_sm, uint32_t* n_kernels);
 
+// v0.24.0 hooks (same pattern: not exported by qw4_nvfp4_dispatch.hpp; prop_nvfp4_kernels.cu redeclares them).
+//   STATOR_NO_V24_MXF4_TP2: d_ff == 256 (TP = 2 per-rank routed intermediate) joins the A-resident down kernels
+//     (V22 down_ares_bm64_v22<T, 256> via v22_mxf4_ok, W4A8 w4a8_down_ares_bm64<256> via w4a8_bm64_variant);
+//     set => exactly the v0.23 dispatch for d_ff == 256 (V22 declined, W4A8 down on the raw ring / baseline).
+//   STATOR_NO_V24_MXF4_1K: rows in [kV24Mxf41KMinRows, 1024] (BM = 32 tier) take the V22 MoE on BM = 64 tiles when
+//     v22_mxf4_ok holds; set => exactly the v0.23 BM = 32 W4A8 path. rows > 1024 and rows < 512 never change.
+// Same spelling as the v0.18.0 flags (unset or "0" keeps v0.24, any other value selects the rollback), re-read on
+// EVERY call (CUDA Graph captures read them on the host at capture time), never cached in a static.
+inline constexpr const char* kV24Mxf4Tp2DisableEnv = "STATOR_NO_V24_MXF4_TP2";
+inline constexpr const char* kV24Mxf41KDisableEnv  = "STATOR_NO_V24_MXF4_1K";
+inline constexpr uint32_t    kV24Mxf41KMinRows     = 512u;
+static_assert(kV24Mxf41KMinRows > kNvfp4MoeBm4MaxRows && kV24Mxf41KMinRows <= kNvfp4MoeBm32MaxRows &&
+                  nvfp4_moe_tile_m(kV24Mxf41KMinRows) == kNvfp4MoeTileM32,
+              "v0.24 1K window lies inside the BM = 32 tier (rows <= 32 grouped GEMV untouched)");
+bool   v24_mxf4_tp2_enabled() noexcept;
+bool   v24_mxf4_1k_enabled() noexcept;
+Status nvfp4_mma_v24_probe_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
+                                    uint32_t* min_blocks_per_sm, uint32_t* n_kernels);
+
 namespace {
 // File-local copy of qw4_nvfp4_dispatch.cpp's v18_env_disables (anonymous there): set && != "0" disables, i.e. unset
 // or "0" keeps the v0.20.0 path, any other value ("1", "yes", "false", "" ...) selects the rollback.
@@ -4195,6 +4275,14 @@ bool v20_env_disables(const char* v) noexcept {
 // capture time), never cached in a static. Either value yields BITWISE identical h / y_experts.
 bool moe_w4a8_v2_enabled() noexcept {
     return !v20_env_disables(std::getenv(kMoeW4a8V2DisableEnv));
+}
+
+bool v24_mxf4_tp2_enabled() noexcept {
+    return !v20_env_disables(std::getenv(kV24Mxf4Tp2DisableEnv));
+}
+
+bool v24_mxf4_1k_enabled() noexcept {
+    return !v20_env_disables(std::getenv(kV24Mxf41KDisableEnv));
 }
 
 // W4A8 FP8 MoE MMA (rows > 32) enabled? STATOR_NO_V10_MOE_W4A8=1 falls back to the W4A16 BF16 MMA.
@@ -4270,11 +4358,14 @@ bool w4a8_ring_scales_ok(const uint8_t* sb0, const uint8_t* sb1, bool gate_up) n
 }
 
 // v0.17.0 BM = 64 W4A8 variant for one projection (flags re-read on every call, never cached):
-//   down && k == 512 && !STATOR_NO_V17_MOE_DOWN_ARES -> A-resident N-group kernel,
-//   else !STATOR_NO_V17_MOE_RAW_RING && 4-byte aligned scales -> raw cp.async ring, else the v0.10 kernel.
+//   down && (k == 512 || (k == 256 && !STATOR_NO_V24_MXF4_TP2)) && !STATOR_NO_V17_MOE_DOWN_ARES -> A-resident
+//   N-group kernel, else !STATOR_NO_V17_MOE_RAW_RING && 4-byte aligned scales -> raw cp.async ring, else the v0.10
+//   kernel. Every variant is BITWISE identical, so the v0.24.0 k == 256 arm only changes speed.
 template <bool kGateUp>
 uint32_t w4a8_bm64_variant(const q4::Qw4Nvfp4MmaParams& p, const uint8_t* sb0, const uint8_t* sb1) noexcept {
-    if (!kGateUp && p.k_dim == q4::kQw4AresK && moe_down_ares_enabled()) {
+    if (!kGateUp &&
+        (p.k_dim == q4::kQw4AresK || (p.k_dim == q4::kQw4AresKTp2 && v24_mxf4_tp2_enabled())) &&
+        moe_down_ares_enabled()) {
         return kNvfp4W4a8DownAres;
     }
     if (moe_raw_ring_enabled() && w4a8_ring_scales_ok(sb0, sb1, kGateUp)) {
@@ -4284,7 +4375,7 @@ uint32_t w4a8_bm64_variant(const q4::Qw4Nvfp4MmaParams& p, const uint8_t* sb0, c
 }
 
 // Launch one BM = 64 W4A8 projection with an explicit variant (preconditions checked by the callers:
-// w4a8_moe_dispatch_ok, DownAres only for down with k == 512, RawRing only with w4a8_ring_scales_ok).
+// w4a8_moe_dispatch_ok, DownAres only for down with k == 512 or k == 256, RawRing only with w4a8_ring_scales_ok).
 // n_group: N-blocks per CTA of DownAres (0 => kQw4AresNGroup).
 template <bool kGateUp>
 Status launch_w4a8_bm64(cudaStream_t st, uint32_t variant, uint32_t n_group, uint32_t grid_tiles,
@@ -4297,7 +4388,12 @@ Status launch_w4a8_bm64(cudaStream_t st, uint32_t variant, uint32_t n_group, uin
             const uint32_t g    = n_group == 0u ? q4::kQw4AresNGroup : n_group;
             const uint32_t nblk = q4::qw4_ceil_div(p.n_dim, q4::kQw4W4a8BN<false>);
             const dim3     grid_ar(q4::qw4_ceil_div(nblk, g), grid_tiles);
-            q4::qw4_nvfp4_moe_mma_w4a8_down_ares_bm64<<<grid_ar, dim3(256), 0, st>>>(
+            if (p.k_dim == q4::kQw4AresKTp2) { // v0.24.0 TP = 2 (d_ff = 256)
+                q4::qw4_nvfp4_moe_mma_w4a8_down_ares_bm64<q4::kQw4AresKTp2><<<grid_ar, dim3(256), 0, st>>>(
+                    asrc, w0, sb0, st0, offsets, n_tiles, tile_e, tile_m0, perm, wts, out, p, g);
+                return last_launch("qw4_nvfp4_moe_mma_w4a8_down_ares_bm64<256>");
+            }
+            q4::qw4_nvfp4_moe_mma_w4a8_down_ares_bm64<q4::kQw4AresK><<<grid_ar, dim3(256), 0, st>>>(
                 asrc, w0, sb0, st0, offsets, n_tiles, tile_e, tile_m0, perm, wts, out, p, g);
             return last_launch("qw4_nvfp4_moe_mma_w4a8_down_ares_bm64");
         }
@@ -4440,22 +4536,37 @@ Status launch_v22_ring(cudaStream_t st, uint32_t terms, uint32_t grid_tiles, con
                                : "qw4_nvfp4_moe_mma_fp4_ring_bm64_v22<down>");
 }
 
-// down_ares_bm64_v22 (terms 1 | 2, p.k_dim == 512), n_group = kQw4V22NGroup N-blocks per CTA.
+// down_ares_bm64_v22<T, K> (terms 1 | 2; p.k_dim == 512, or 256 since v0.24.0), n_group = kQw4V22NGroup N-blocks
+// per CTA.
+template <uint32_t kAresK>
+Status launch_v22_ares_k(cudaStream_t st, uint32_t terms, const dim3& grid, const q4::Qw4Mxf4Rows& a,
+                         const Nvfp4GroupLaunch& m, const uint32_t* wsw, const Nvfp4WsLayout& L,
+                         const q4::Qw4Nvfp4MmaParams& p) {
+    if (terms == 1u) {
+        q4::qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<1u, kAresK><<<grid, dim3(256), 0, st>>>(
+            a, m.w.w_down, m.w.sb_down, m.w.st_down, wsw + L.offsets, wsw + L.n_tiles, wsw + L.tile_e,
+            wsw + L.tile_m0, wsw + L.perm, m.weights, m.y, p, q4::kQw4V22NGroup);
+    } else {
+        q4::qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<2u, kAresK><<<grid, dim3(256), 0, st>>>(
+            a, m.w.w_down, m.w.sb_down, m.w.st_down, wsw + L.offsets, wsw + L.n_tiles, wsw + L.tile_e,
+            wsw + L.tile_m0, wsw + L.perm, m.weights, m.y, p, q4::kQw4V22NGroup);
+    }
+    return last_launch(kAresK == q4::kQw4AresKTp2 ? "qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<256>"
+                                                  : "qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22");
+}
+
+// Is p.k_dim a resident K of the A-resident down kernels (512, or the v0.24.0 TP = 2 256)?
+bool ares_k_ok(uint32_t k_dim) noexcept {
+    return k_dim == q4::kQw4AresK || k_dim == q4::kQw4AresKTp2;
+}
+
 Status launch_v22_ares(cudaStream_t st, uint32_t terms, uint32_t grid_tiles, const q4::Qw4Mxf4Rows& a,
                        const Nvfp4GroupLaunch& m, const uint32_t* wsw, const Nvfp4WsLayout& L,
                        const q4::Qw4Nvfp4MmaParams& p) {
     const uint32_t nblk = q4::qw4_ceil_div(p.n_dim, 128u);
     const dim3     grid(q4::qw4_ceil_div(nblk, q4::kQw4V22NGroup), grid_tiles);
-    if (terms == 1u) {
-        q4::qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<1u><<<grid, dim3(256), 0, st>>>(
-            a, m.w.w_down, m.w.sb_down, m.w.st_down, wsw + L.offsets, wsw + L.n_tiles, wsw + L.tile_e,
-            wsw + L.tile_m0, wsw + L.perm, m.weights, m.y, p, q4::kQw4V22NGroup);
-    } else {
-        q4::qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<2u><<<grid, dim3(256), 0, st>>>(
-            a, m.w.w_down, m.w.sb_down, m.w.st_down, wsw + L.offsets, wsw + L.n_tiles, wsw + L.tile_e,
-            wsw + L.tile_m0, wsw + L.perm, m.weights, m.y, p, q4::kQw4V22NGroup);
-    }
-    return last_launch("qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22");
+    return p.k_dim == q4::kQw4AresKTp2 ? launch_v22_ares_k<q4::kQw4AresKTp2>(st, terms, grid, a, m, wsw, L, p)
+                                       : launch_v22_ares_k<q4::kQw4AresK>(st, terms, grid, a, m, wsw, L, p);
 }
 
 bool v22_aligned(const void* ptr, uintptr_t a) noexcept {
@@ -4472,14 +4583,20 @@ bool v22_weights_ok(const Nvfp4GroupLaunch& m, bool gate_up, bool down) noexcept
 }
 
 // v0.22.0 V22 for one launch_nvfp4_moe_experts_mma call (`on` = v22_mxf4_moe_enabled(), `terms` = v22_mxf4_terms(),
-// both read once by the caller). Requires: BM = 64 tiles, W4A8 dispatchable for gate_up (w4a8_moe_dispatch_ok:
-// !hw_fp4, !STATOR_NO_V10_MOE_W4A8, k % 64 == 0, n % 8 == 0), sm_120+, d_ff == 512, d_model % 8 == 0 (down n),
-// preserve_h == false (h is quantised in place), 16-byte aligned x / h / weights, 4-byte aligned block scales, the
-// planar x record at align16(y) inside y and disjoint from x and h, and h disjoint from x and y.
-bool v22_mxf4_ok(bool on, uint32_t terms, uint32_t bm, const q4::Qw4Nvfp4MmaParams& gp,
+// `tp2` = v24_mxf4_tp2_enabled(), all read once by the caller). Requires: BM = 64 tiles, W4A8 dispatchable for
+// gate_up (w4a8_moe_dispatch_ok: !hw_fp4, !STATOR_NO_V10_MOE_W4A8, k % 64 == 0, n % 8 == 0), sm_120+, d_ff == 512
+// (or, v0.24.0, d_ff == 256 = the TP = 2 per-rank shard when `tp2`), d_model % 8 == 0 (down n), preserve_h == false
+// (h is quantised in place: 292 / 580 B of 1024 B per I = 512 row, 148 / 292 / 436 B of 512 B per I = 256 row for
+// T = 1 / 2 / 3), 16-byte aligned x / h / weights, 4-byte aligned block scales, the planar x record at align16(y)
+// inside y and disjoint from x and h, and h disjoint from x and y.
+// gate_up at d_ff == 256: ring_bm64_v22<gate_up> grid.x = 256 / 64 = 4 N-blocks (every B row in range); down at K = 256:
+// down_ares_bm64_v22<T, 256> (T <= 2) or ring_bm64_v22<down, 3>. The kernels write h / y_experts (m.y) only; the
+// caller's moe_combine (shared expert, hc_fuse / y_discard, TP = 2 all-reduce afterwards) is unchanged.
+bool v22_mxf4_ok(bool on, uint32_t terms, uint32_t bm, bool tp2, const q4::Qw4Nvfp4MmaParams& gp,
                  const q4::Qw4Nvfp4MmaParams& dp, const Nvfp4GroupLaunch& m, uint64_t P64) noexcept {
+    const bool dff_ok = m.d_ff == q4::kQw4AresK || (tp2 && m.d_ff == q4::kQw4AresKTp2);
     if (!on || terms < 1u || terms > kV22Mxf4MaxTerms || bm != kNvfp4MoeTileM || m.preserve_h ||
-        m.d_ff != q4::kQw4AresK || (dp.n_dim % 8u) != 0u || !w4a8_moe_dispatch_ok(gp) ||
+        !dff_ok || (dp.n_dim % 8u) != 0u || !w4a8_moe_dispatch_ok(gp) ||
         !device_supports_hw_fp4_mma() || !v22_weights_ok(m, true, true) || !v22_aligned(m.x, 16u) ||
         !v22_aligned(m.h, 16u) || m.y == nullptr || m.weights == nullptr) {
         return false;
@@ -4526,8 +4643,9 @@ Status launch_v22_moe(cudaStream_t st, uint32_t terms, uint32_t grid_tiles, cons
         }
     }
     {
-        const Status s = (terms <= 2u) ? launch_v22_ares(st, terms, grid_tiles, ha, m, wsw, L, dp)
-                                       : launch_v22_ring<false>(st, terms, grid_tiles, ha, m, wsw, L, dp);
+        const Status s = (terms <= 2u && ares_k_ok(dp.k_dim))
+                             ? launch_v22_ares(st, terms, grid_tiles, ha, m, wsw, L, dp)
+                             : launch_v22_ring<false>(st, terms, grid_tiles, ha, m, wsw, L, dp);
         if (!s.ok()) {
             return s;
         }
@@ -4672,11 +4790,20 @@ Status launch_nvfp4_moe_experts_mma(void* stream, const Nvfp4GroupLaunch& m) {
     const bool     use_v2_gu  = w4a8_v2_gate_up_ok(v2, bm, gp, m, P64);
     // v0.22.0 V22: STATOR_NO_V22_MXF4_MOE + STATOR_V22_MXF4_TERMS read ONCE per call (never cached); when eligible it
     // replaces both projections (else everything below runs exactly as in v0.21.0).
+    // v0.24.0: STATOR_NO_V24_MXF4_TP2 (d_ff == 256 eligible) and STATOR_NO_V24_MXF4_1K (rows in [512, 1024] run V22
+    // on BM = 64 tiles instead of the BM = 32 W4A8 kernels) read ONCE per call. The tile list is re-tiled to 64 only
+    // when V22 is actually taken (bm_scan), so every declined call keeps its v0.23 scan / grid exactly. Workspace:
+    // nvfp4_ws_layout sizes rows <= 1024 for BM = 32 tiles, and nvfp4_tile_bound(P, E, 64) <= (P, E, 32).
     const uint32_t v22_terms  = v22_mxf4_terms();
-    const bool     use_v22    = v22_mxf4_ok(v22_mxf4_moe_enabled(), v22_terms, bm, gp, dp, m, P64);
+    const bool     v24_tp2    = v24_mxf4_tp2_enabled();
+    const uint32_t bm_v22     = (bm == kNvfp4MoeTileM32 && m.rows >= kV24Mxf41KMinRows && v24_mxf4_1k_enabled())
+                                    ? kNvfp4MoeTileM
+                                    : bm;
+    const bool     use_v22    = v22_mxf4_ok(v22_mxf4_moe_enabled(), v22_terms, bm_v22, v24_tp2, gp, dp, m, P64);
+    const uint32_t bm_scan    = use_v22 ? bm_v22 : bm;
     const uint32_t down_g     = v2 ? q4::kQw4AresNGroupV2 : 0u;
-    const uint32_t grid_tiles = static_cast<uint32_t>(nvfp4_tile_bound(P64, m.n_experts, bm));
-    q4::qw4_nvfp4_moe_scan<<<dim3(1), dim3(32), 0, st>>>(wsw + L.counts, m.n_experts, bm, wsw + L.offsets,
+    const uint32_t grid_tiles = static_cast<uint32_t>(nvfp4_tile_bound(P64, m.n_experts, bm_scan));
+    q4::qw4_nvfp4_moe_scan<<<dim3(1), dim3(32), 0, st>>>(wsw + L.counts, m.n_experts, bm_scan, wsw + L.offsets,
                                                          wsw + L.n_tiles, wsw + L.tile_e, wsw + L.tile_m0);
     {
         const Status s = last_launch("qw4_nvfp4_moe_scan");
@@ -4892,7 +5019,7 @@ Status launch_nvfp4_moe_w4a8_bm64_for_test(void* stream, const Nvfp4GroupLaunch&
     const bool var_ok = variant == kNvfp4W4a8Baseline ||
                         (variant == kNvfp4W4a8RawRing &&
                          w4a8_ring_scales_ok(gate_up ? m.w.sb_gate : m.w.sb_down, m.w.sb_up, gate_up)) ||
-                        (variant == kNvfp4W4a8DownAres && !gate_up && k == q4::kQw4AresK);
+                        (variant == kNvfp4W4a8DownAres && !gate_up && ares_k_ok(k)); // v0.24.0: k == 256 too
     if (!shape_ok || !var_ok) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_nvfp4_moe_w4a8_bm64_for_test: bad shape / variant");
     }
@@ -5070,10 +5197,12 @@ Status nvfp4_mma_v17_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kerne
                     &st);
     probe_local_mma(q4::qw4_nvfp4_moe_mma_w4a8_ring_bm64<false>, "qw4_nvfp4_moe_mma_w4a8_ring_bm64<down>", &mx, &n,
                     &st);
-    probe_local_mma(q4::qw4_nvfp4_moe_mma_w4a8_down_ares_bm64, "qw4_nvfp4_moe_mma_w4a8_down_ares_bm64", &mx, &n, &st);
+    probe_local_mma(q4::qw4_nvfp4_moe_mma_w4a8_down_ares_bm64<q4::kQw4AresK>, "qw4_nvfp4_moe_mma_w4a8_down_ares_bm64",
+                    &mx, &n, &st);
     probe_occupancy_mma(q4::qw4_nvfp4_moe_mma_w4a8_ring_bm64<true>, "occupancy ring_bm64<gate_up>", &mn, &st);
     probe_occupancy_mma(q4::qw4_nvfp4_moe_mma_w4a8_ring_bm64<false>, "occupancy ring_bm64<down>", &mn, &st);
-    probe_occupancy_mma(q4::qw4_nvfp4_moe_mma_w4a8_down_ares_bm64, "occupancy down_ares_bm64", &mn, &st);
+    probe_occupancy_mma(q4::qw4_nvfp4_moe_mma_w4a8_down_ares_bm64<q4::kQw4AresK>, "occupancy down_ares_bm64", &mn,
+                        &st);
     if (max_local != nullptr) {
         *max_local = mx;
     }
@@ -5118,11 +5247,14 @@ Status nvfp4_mma_v20_w4a8_v2_probe_for_test(uint32_t* max_local, uint32_t* max_r
     Status   st = Status::Ok();
     probe_local_mma(q4::qw4_nvfp4_moe_mma_w4a8_ring_bm64_v2, "qw4_nvfp4_moe_mma_w4a8_ring_bm64_v2", &mx, &n, &st);
     probe_local_mma(q4::qw4_nvfp4_w4a8_quant_rows, "qw4_nvfp4_w4a8_quant_rows", &mx, &n, &st);
-    probe_local_mma(q4::qw4_nvfp4_moe_mma_w4a8_down_ares_bm64, "qw4_nvfp4_moe_mma_w4a8_down_ares_bm64", &mx, &n, &st);
+    probe_local_mma(q4::qw4_nvfp4_moe_mma_w4a8_down_ares_bm64<q4::kQw4AresK>, "qw4_nvfp4_moe_mma_w4a8_down_ares_bm64",
+                    &mx, &n, &st);
     probe_regs_smem_mma(q4::qw4_nvfp4_moe_mma_w4a8_ring_bm64_v2, "regs ring_bm64_v2", &mr, &ms, &st);
     probe_regs_smem_mma(q4::qw4_nvfp4_w4a8_quant_rows, "regs quant_rows", &mr, &ms, &st);
-    probe_regs_smem_mma(q4::qw4_nvfp4_moe_mma_w4a8_down_ares_bm64, "regs down_ares_bm64", &mr, &ms, &st);
-    probe_occupancy_mma(q4::qw4_nvfp4_moe_mma_w4a8_down_ares_bm64, "occupancy down_ares_bm64", &mn, &st);
+    probe_regs_smem_mma(q4::qw4_nvfp4_moe_mma_w4a8_down_ares_bm64<q4::kQw4AresK>, "regs down_ares_bm64", &mr, &ms,
+                        &st);
+    probe_occupancy_mma(q4::qw4_nvfp4_moe_mma_w4a8_down_ares_bm64<q4::kQw4AresK>, "occupancy down_ares_bm64", &mn,
+                        &st);
     probe_occupancy_mma(q4::qw4_nvfp4_moe_mma_w4a8_ring_bm64_v2, "occupancy ring_bm64_v2", &mn, &st);
     probe_occupancy_mma(q4::qw4_nvfp4_w4a8_quant_rows, "occupancy quant_rows", &mn, &st);
     if (max_local != nullptr) {
@@ -5177,7 +5309,7 @@ Status launch_nvfp4_moe_v22_mxf4_for_test(void* stream, const Nvfp4GroupLaunch& 
                           terms >= 1u && terms <= kV22Mxf4MaxTerms && m.ids != nullptr && m.y != nullptr &&
                           (gate_up || m.weights != nullptr);
     const bool     var_ok   = gate_up || down_variant == kNvfp4V22DownRing || down_variant == kNvfp4V22DownInPlace ||
-                        (down_variant == kNvfp4V22DownAres && k == q4::kQw4AresK && terms <= 2u);
+                        (down_variant == kNvfp4V22DownAres && ares_k_ok(k) && terms <= 2u); // v0.24.0: K == 256 too
     const bool     align_ok = v22_weights_ok(m, gate_up, !gate_up) && v22_aligned(m.h, 16u) &&
                           (!gate_up || v22_aligned(m.x, 16u));
     const bool     need_scr = gate_up || down_variant != kNvfp4V22DownInPlace;
@@ -5221,7 +5353,7 @@ Status launch_nvfp4_moe_v22_mxf4_for_test(void* stream, const Nvfp4GroupLaunch& 
         }
     }
     const bool ares = (down_variant == kNvfp4V22DownAres) ||
-                      (in_place && k == q4::kQw4AresK && terms <= 2u); // == the production choice in place
+                      (in_place && ares_k_ok(k) && terms <= 2u); // == the production choice in place (flags ignored)
     return ares ? launch_v22_ares(st, terms, grid_tiles, ha, m, wsw, L, p)
                 : launch_v22_ring<false>(st, terms, grid_tiles, ha, m, wsw, L, p);
 }
@@ -5262,10 +5394,41 @@ Status nvfp4_mma_v22_mxf4_probe_for_test(uint32_t* max_local, uint32_t* max_regs
                   &mn, &st);
     probe_v22_mma(q4::qw4_nvfp4_moe_mma_fp4_ring_bm64_v22<false, 3u>, "ring_bm64_v22<down, 3>", &mx, &n, &mr, &ms,
                   &mn, &st);
-    probe_v22_mma(q4::qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<1u>, "down_ares_bm64_v22<1>", &mx, &n, &mr, &ms, &mn,
-                  &st);
-    probe_v22_mma(q4::qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<2u>, "down_ares_bm64_v22<2>", &mx, &n, &mr, &ms, &mn,
-                  &st);
+    probe_v22_mma(q4::qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<1u, q4::kQw4AresK>, "down_ares_bm64_v22<1>", &mx, &n,
+                  &mr, &ms, &mn, &st);
+    probe_v22_mma(q4::qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<2u, q4::kQw4AresK>, "down_ares_bm64_v22<2>", &mx, &n,
+                  &mr, &ms, &mn, &st);
+    if (max_local != nullptr) {
+        *max_local = mx;
+    }
+    if (max_regs != nullptr) {
+        *max_regs = mr;
+    }
+    if (max_static_smem != nullptr) {
+        *max_static_smem = ms;
+    }
+    if (min_blocks_per_sm != nullptr) {
+        *min_blocks_per_sm = st.ok() ? mn : 0u;
+    }
+    if (n_kernels != nullptr) {
+        *n_kernels = n;
+    }
+    return st;
+}
+
+// Test-only (v0.24.0 `STACK: 0 / LOCAL: 0`, <= 128 registers, <= 48 KiB static SMEM, >= 2 blocks / SM evidence) over
+// the K = 256 (TP = 2) A-resident instantiations: down_ares_bm64_v22<1 | 2, 256> + w4a8_down_ares_bm64<256> (3 kernels;
+// the K = 512 ones stay in the v0.17 / v0.20 / v0.22 probes). max_static_smem is the K = 256 maximum (32,768 B).
+Status nvfp4_mma_v24_probe_for_test(uint32_t* max_local, uint32_t* max_regs, uint32_t* max_static_smem,
+                                    uint32_t* min_blocks_per_sm, uint32_t* n_kernels) {
+    uint32_t mx = 0u, n = 0u, mr = 0u, ms = 0u, mn = 0xFFFFFFFFu;
+    Status   st = Status::Ok();
+    probe_v22_mma(q4::qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<1u, q4::kQw4AresKTp2>, "down_ares_bm64_v22<1, 256>",
+                  &mx, &n, &mr, &ms, &mn, &st);
+    probe_v22_mma(q4::qw4_nvfp4_moe_mma_fp4_down_ares_bm64_v22<2u, q4::kQw4AresKTp2>, "down_ares_bm64_v22<2, 256>",
+                  &mx, &n, &mr, &ms, &mn, &st);
+    probe_v22_mma(q4::qw4_nvfp4_moe_mma_w4a8_down_ares_bm64<q4::kQw4AresKTp2>, "w4a8_down_ares_bm64<256>", &mx, &n,
+                  &mr, &ms, &mn, &st);
     if (max_local != nullptr) {
         *max_local = mx;
     }
