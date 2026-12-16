@@ -20,6 +20,18 @@ struct RoceConfig {
     bool        loopback    = false;
 };
 
+struct CollectiveHcWrite {
+    BufferView x;                     // BF16 [rows, x_row_stride] in/out
+    BufferView inj;                   // BF16 [rows, inj_stride]
+    uint32_t   rows         = 0;
+    uint32_t   d_model      = 0;
+    uint32_t   hc_count     = 0;
+    uint32_t   x_row_stride = 0;      // 0 => hc_count * d_model
+    uint32_t   y_stride     = 0;      // 0 => d_model
+    uint32_t   inj_stride   = 0;      // 0 => hc_count
+    bool       y_discard    = false;  // when true, reduced y output writeback may be skipped
+};
+
 class CollectiveBackend {
 public:
     virtual ~CollectiveBackend() = default;
@@ -33,6 +45,10 @@ public:
     virtual bool is_distributed() const noexcept = 0;
 
     virtual Status all_reduce_bf16(const BufferView& buf, size_t count, CudaStream& stream) = 0;
+    virtual Status all_reduce_bf16_hc_write(const BufferView& /*y*/, const CollectiveHcWrite& /*hc*/,
+                                            CudaStream& /*stream*/) {
+        return Status::Err(ErrorCode::Unsupported, "CollectiveBackend: fused all_reduce_bf16_hc_write unsupported");
+    }
     virtual Status all_reduce_f32(const BufferView& buf, size_t count, CudaStream& stream) = 0;
     virtual Status all_gather_bf16(const BufferView& send_buf, const BufferView& recv_buf,
                                    size_t send_count, CudaStream& stream) = 0;
