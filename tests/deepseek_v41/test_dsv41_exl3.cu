@@ -1719,18 +1719,608 @@ void test_invalid_args() {
     }
     report(m1 && m2 && m3 && m4 && mu && guards_ok(ym),
            "moe_routed: num_experts mismatch, shape mismatch, top_k=0, short scratch rejected; y untouched");
+
+    // review-exl3: scalar MoE arguments are validated even when rows == 0 (valid empty calls still succeed).
+    {
+        HostMat m2 = make_mat(r, 128u, 256u, 5u, 0.5, 1.5, 0.05, 0.2);
+        DevMat  e2 = upload_mat(m2);
+        auto    shared0 = [&](float lim) {
+            return dk::exl3_moe_shared(*g_gpu->stream, x.view(), d.v, d.v, e2.v, ym.view(), sc.view(), 0u, lim, false,
+                                       false);
+        };
+        auto routed0 = [&](float lim, uint32_t top_k) {
+            return dk::exl3_moe_routed(*g_gpu->stream, x.view(), ids.view(), wts.view(), d1.v, d3.v, d2.v, ym.view(),
+                                       sc.view(), 0u, top_k, lim, false, false);
+        };
+        const bool z1 = !shared0(std::nanf("")).ok() && !shared0(0.0f).ok() && !shared0(-1.0f).ok() &&
+                        !shared0(HUGE_VALF).ok();
+        const bool z2 = shared0(10.0f).ok() && shared0(1e30f).ok();
+        const bool z3 = !routed0(std::nanf(""), 2u).ok() && !routed0(HUGE_VALF, 2u).ok() && !routed0(10.0f, 0u).ok();
+        const bool z4 = routed0(10.0f, 2u).ok();
+        sync_or_die("rows == 0 validation");
+        bool zu = true;
+        for (uint64_t i = 0; i < ym.bytes; ++i) {
+            zu = zu && ym.as<uint8_t>()[i] == 0x5Au;
+        }
+        report(z1 && z2 && z3 && z4 && zu,
+               "rows == 0: NaN / 0 / -1 / inf swiglu_limit and top_k = 0 rejected, valid empty calls OK, y untouched");
+    }
+
+    // The MMA prefill path fuses postrot into the GEMM epilogue and never touches scratch_f32 (exact unfused path
+    // still requires it).
+    {
+        const uint32_t rows = 16u;
+        Buf            xx   = upload(rand_bf16(r, size_t(rows) * 256u, -1.0, 1.0));
+        Buf            y1   = make_buf(uint64_t(rows) * 128u * 4u);
+        Buf            y2   = make_buf(uint64_t(rows) * 128u * 4u);
+        Buf            s16  = make_buf(uint64_t(rows) * 256u * 2u);
+        Buf            sbig = make_buf(uint64_t(rows) * 128u * 4u);
+        Buf            tiny = make_buf(16u);
+        const bool     ok1  = dk::exl3_linear(*g_gpu->stream, xx.view(), d.v, y1.view(), s16.view(), sbig.view(), rows,
+                                              true, false, false).ok();
+        const bool     ok2  = dk::exl3_linear(*g_gpu->stream, xx.view(), d.v, y2.view(), s16.view(), tiny.view(), rows,
+                                              true, false, false).ok();
+        const bool     bad  = !dk::exl3_linear(*g_gpu->stream, xx.view(), d.v, y2.view(), s16.view(), tiny.view(), 4u,
+                                               true, false, false).ok();  // exact unfused path (N = 128) needs it
+        sync_or_die("mma scratch_f32");
+        report(ok1 && ok2 && bad && std::memcmp(y1.as<uint8_t>(), y2.as<uint8_t>(), size_t(y1.bytes)) == 0 &&
+                   guards_ok(tiny) && guards_ok(y2),
+               "rows=16 MMA path: tiny scratch_f32 accepted (unused, canaries intact, same bits); rows=4 exact "
+               "unfused path still rejects it");
+    }
+}
+
+// =================================================================================================================
+// Wave 1: tile-block GEMV fused / unfused equivalence, MaxRows transitions, FP8 MMA, --bench
+// =================================================================================================================
+constexpr const char* kNoFusedEnv = "STATOR_NO_DS41_EXL3_FUSED_GEMV";
+constexpr const char* kNoFp8Env   = "STATOR_NO_DS41_FP8_MMA";
+
+// Scoped setenv / unsetenv (value == nullptr unsets); restores the previous state.
+class EnvGuard {
+public:
+    EnvGuard(const char* name, const char* value) : name_(name) {
+        const char* old = std::getenv(name);
+        had_            = old != nullptr;
+        if (had_) {
+            old_ = old;
+        }
+        if (value != nullptr) {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+    ~EnvGuard() {
+        if (had_) {
+            setenv(name_.c_str(), old_.c_str(), 1);
+        } else {
+            unsetenv(name_.c_str());
+        }
+    }
+    EnvGuard(const EnvGuard&)            = delete;
+    EnvGuard& operator=(const EnvGuard&) = delete;
+
+private:
+    std::string name_;
+    std::string old_;
+    bool        had_ = false;
+};
+
+bool device_fp8() {
+    int dev = 0;
+    int ma  = 0;
+    int mi  = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) !=
+                                                  cudaSuccess ||
+        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return ma * 10 + mi >= 89;
+}
+
+double cosine(const double* ref, const float* got, size_t n) {
+    double ab = 0.0;
+    double aa = 0.0;
+    double bb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        ab += ref[i] * double(got[i]);
+        aa += ref[i] * ref[i];
+        bb += double(got[i]) * double(got[i]);
+    }
+    return (aa > 0.0 && bb > 0.0) ? ab / std::sqrt(aa * bb) : 0.0;
+}
+
+// Raw output bytes of one exl3_linear call (F32 / BF16 output; accum on top of y0 when y0 != nullptr).
+std::vector<uint8_t> linear_bytes(const DevMat& m, const uint16_t* x, uint32_t rows, bool strict, bool out_f32,
+                                  const std::vector<uint8_t>* y0, bool* ok, const char* what) {
+    const uint64_t ybytes = uint64_t(rows) * m.v.n * (out_f32 ? 4u : 2u);
+    Buf            xb     = make_buf(uint64_t(rows) * m.v.k * 2u);
+    std::memcpy(xb.as<uint8_t>(), x, size_t(rows) * m.v.k * 2u);
+    Buf y = make_buf(ybytes);
+    if (y0 != nullptr) {
+        std::memcpy(y.as<uint8_t>(), y0->data(), size_t(ybytes));
+    }
+    Buf          sh = make_buf(uint64_t(rows) * m.v.k * 2u);
+    Buf          sf = make_buf(uint64_t(rows) * m.v.n * 4u);
+    const Status st = dk::exl3_linear(*g_gpu->stream, xb.view(), m.v, y.view(), sh.view(), sf.view(), rows, out_f32,
+                                      y0 != nullptr, strict);
+    *ok             = st_ok(st, what);
+    sync_or_die(what);
+    if (!guards_ok(y) || !guards_ok(sh) || !guards_ok(sf)) {
+        report(false, "%s: canary overwritten", what);
+        *ok = false;
+    }
+    return std::vector<uint8_t>(y.as<uint8_t>(), y.as<uint8_t>() + ybytes);
+}
+
+std::vector<uint8_t> rand_bytes(Rng& r, size_t n, bool f32) {
+    std::vector<uint8_t> v(n);
+    if (f32) {
+        for (size_t i = 0; i + 4u <= n; i += 4u) {
+            const float f = float(r.unif(-2.0, 2.0));
+            std::memcpy(v.data() + i, &f, 4);
+        }
+    } else {
+        for (size_t i = 0; i + 2u <= n; i += 2u) {
+            const uint16_t b = f2bf(float(r.unif(-2.0, 2.0)));
+            std::memcpy(v.data() + i, &b, 2);
+        }
+    }
+    return v;
+}
+
+void test_fused_gemv_equivalence() {
+    section("v1 tile-block GEMV: fused 128-col postrot == STATOR_NO_DS41_EXL3_FUSED_GEMV=1 (0-bit diff), G0");
+    struct Shape {
+        uint32_t k;
+        uint32_t n;
+        uint32_t k2;
+    };
+    // N < 3072: unfused tile widths 1..8 (both modes identical code); N >= 3072: fused 128-col epilogue by default.
+    const Shape shapes[] = {{256u, 128u, 5u}, {512u, 1024u, 6u}, {384u, 3072u, 10u}, {256u, 4096u, 12u},
+                            {1152u, 5120u, 5u}};
+    Rng r(0xF05EDULL);
+    for (const Shape& sh : shapes) {
+        HostMat               m = make_mat(r, sh.k, sh.n, sh.k2, 0.5, 1.5, 0.01, 0.1);
+        DevMat                d = upload_mat(m);
+        std::vector<uint16_t> x = rand_bf16(r, size_t(33) * sh.k, -2.0, 2.0);
+        for (uint32_t i = 0; i < sh.k; ++i) {
+            x[size_t(2) * sh.k + i] = (i & 1u) != 0u ? 0x8000u : 0x0000u;      // +-0 row
+            x[size_t(5) * sh.k + i] = f2bf(float(r.unif(-1.0, 1.0) * 3000.0));  // large row
+        }
+        const std::vector<uint8_t> y0f = rand_bytes(r, size_t(33) * sh.n * 4u, true);
+        const std::vector<uint8_t> y0b = rand_bytes(r, size_t(33) * sh.n * 2u, false);
+        bool                       eq  = true;
+        bool                       ok  = true;
+        for (uint32_t R : {1u, 2u, 3u, 4u, 5u, 8u, 33u}) {
+            const bool strict = R > 8u;
+            for (uint32_t mode = 0; mode < 4u; ++mode) {
+                const bool                  f32 = (mode & 1u) == 0u;
+                const std::vector<uint8_t>* y0  = (mode & 2u) != 0u ? (f32 ? &y0f : &y0b) : nullptr;
+                bool                        ok1;
+                bool                        ok2;
+                const std::vector<uint8_t>  a = linear_bytes(d, x.data(), R, strict, f32, y0, &ok1, "fused default");
+                std::vector<uint8_t>        b;
+                {
+                    EnvGuard g(kNoFusedEnv, "1");
+                    b = linear_bytes(d, x.data(), R, strict, f32, y0, &ok2, "fused rollback");
+                }
+                ok = ok && ok1 && ok2;
+                eq = eq && a == b;
+            }
+        }
+        report(ok && eq, "K=%u N=%u K2=%u: default == rollback BITWISE for R in {1,2,3,4,5,8} and strict R=33, "
+                         "F32 / BF16, with and without accum", sh.k, sh.n, sh.k2);
+        // G0 under the default path across MaxRows transitions (1 -> 2 -> 4 -> 8).
+        std::vector<std::vector<float>> single(8);
+        bool                            g0 = true;
+        for (uint32_t row = 0; row < 8u; ++row) {
+            bool ok1;
+            single[row] = linear_call(d, x.data() + size_t(row) * sh.k, 1u, false, &ok1, "G0 single");
+            g0          = g0 && ok1;
+        }
+        for (uint32_t R = 2; R <= 8u; ++R) {
+            bool                     okR;
+            const std::vector<float> yR = linear_call(d, x.data(), R, false, &okR, "G0 batch");
+            g0                          = g0 && okR;
+            for (uint32_t row = 0; row < R; ++row) {
+                g0 = g0 && bits_equal(yR.data() + size_t(row) * sh.n, single[row].data(), sh.n);
+            }
+        }
+        report(g0, "K=%u N=%u K2=%u: G0 row t of R=1..8 (MaxRows 1/2/4/8) == 1-row call, 0-bit diff", sh.k, sh.n,
+               sh.k2);
+        // FP64 sanity of the fused path itself.
+        const std::vector<double> ref = ref_linear(bf16_row(x, 0, sh.k), m);
+        report(cmp_ok(compare(ref.data(), single[0].data(), sh.n), 1e-3, 1e-2),
+               "K=%u N=%u K2=%u: R=1 default path vs FP64 reference", sh.k, sh.n, sh.k2);
+    }
+}
+
+void test_moe_fused_equivalence() {
+    section("v1 fused MoE gate/up + w2 postrot epilogue == unfused (0-bit diff), MaxRows / group-cap transitions, G0");
+    // K = 3072, N = 1152: routed gate/up fused (9 blocks x >= 3 groups >= 24 CTAs), w2 fused (24 blocks x groups);
+    // shared: gate/up unfused (9 CTAs), w2 fused (24 CTAs). Both are compared against the rollback flag bitwise.
+    const MoeCfg cfgs[] = {
+        {"routed top6 2.5bpw K=3072 N=1152", 3072u, 1152u, 8u, 6u, 5u, 5u, 5u, 1u, false},
+        {"routed top3 3bpw K=3072 N=1152 (DSpark-like)", 3072u, 1152u, 6u, 3u, 6u, 6u, 6u, 1u, false},
+    };
+    Rng r(0xFA5EDULL);
+    for (const MoeCfg& c : cfgs) {
+        std::printf(" -- %s\n", c.name);
+        std::vector<HostMat> b1 = make_bank(r, c.E, c.K, c.N, c.k2_1, 0.05, 0.2);
+        std::vector<HostMat> b3 = make_bank(r, c.E, c.K, c.N, c.k2_3, 0.05, 0.2);
+        std::vector<HostMat> b2 = make_bank(r, c.E, c.N, c.K, c.k2_2, 0.05, 0.2);
+        DevBank              d1 = upload_bank(b1);
+        DevBank              d3 = upload_bank(b3);
+        DevBank              d2 = upload_bank(b2);
+        MoeIn                in = make_routing(r, c, 33u, rand_bf16(r, size_t(33) * c.K, -1.0, 1.0));
+        in.ids[size_t(4) * c.top_k + 1u] = in.ids[size_t(4) * c.top_k];  // duplicate expert inside one row
+        in.ids[size_t(6) * c.top_k]      = -1;                            // invalid id
+        bool eq = true;
+        bool ok = true;
+        for (uint32_t R : {1u, 2u, 3u, 4u, 5u, 6u, 8u, 33u}) {
+            const bool               strict = R > 8u;
+            bool                     ok1;
+            bool                     ok2;
+            const std::vector<float> a = routed_call(d1, d3, d2, in, 0u, R, c.top_k, strict, &ok1, "moe default");
+            std::vector<float>       b;
+            {
+                EnvGuard g(kNoFusedEnv, "1");
+                b = routed_call(d1, d3, d2, in, 0u, R, c.top_k, strict, &ok2, "moe rollback");
+            }
+            ok = ok && ok1 && ok2;
+            eq = eq && bits_equal(a.data(), b.data(), a.size());
+        }
+        report(ok && eq, "default (fused) == rollback BITWISE for R in {1..6, 8} and strict R=33 (dup / invalid ids)");
+        std::vector<std::vector<float>> single(8);
+        bool                            g0 = true;
+        for (uint32_t row = 0; row < 8u; ++row) {
+            bool ok1;
+            single[row] = routed_call(d1, d3, d2, in, row, 1u, c.top_k, false, &ok1, "moe G0 single");
+            g0          = g0 && ok1;
+        }
+        for (uint32_t R = 2; R <= 8u; ++R) {
+            bool                     okR;
+            const std::vector<float> yR = routed_call(d1, d3, d2, in, 0u, R, c.top_k, false, &okR, "moe G0 batch");
+            g0                          = g0 && okR;
+            for (uint32_t row = 0; row < R; ++row) {
+                g0 = g0 && bits_equal(yR.data() + size_t(row) * c.K, single[row].data(), c.K);
+            }
+        }
+        report(g0, "G0: row t of R=1..8 (group cap 1/2/4/8) == 1-row call, 0-bit diff");
+        const std::vector<double> ref = ref_routed_row(in, 0u, c, b1, b3, b2);
+        report(cmp_ok(compare(ref.data(), single[0].data(), c.K), 3e-3, 2e-2), "R=1 fused path vs FP64 reference");
+    }
+    // Shared expert (5 bpw).
+    {
+        const uint32_t        K  = 3072u;
+        const uint32_t        N  = 1152u;
+        HostMat               w1 = make_mat(r, K, N, 10u, 0.5, 1.5, 0.05, 0.2);
+        HostMat               w3 = make_mat(r, K, N, 10u, 0.5, 1.5, 0.05, 0.2);
+        HostMat               w2 = make_mat(r, N, K, 10u, 0.5, 1.5, 0.05, 0.2);
+        DevMat                d1 = upload_mat(w1);
+        DevMat                d3 = upload_mat(w3);
+        DevMat                d2 = upload_mat(w2);
+        std::vector<uint16_t> x  = rand_bf16(r, size_t(33) * K, -1.0, 1.0);
+        std::vector<float>    y0(size_t(33) * K);
+        for (auto& v : y0) {
+            v = float(r.unif(-1.0, 1.0));
+        }
+        bool eq = true;
+        bool ok = true;
+        for (uint32_t R : {1u, 2u, 3u, 4u, 5u, 8u, 33u}) {
+            for (uint32_t acc = 0; acc < 2u; ++acc) {
+                const std::vector<float>* y0p = acc != 0u ? &y0 : nullptr;
+                bool                      ok1;
+                bool                      ok2;
+                const std::vector<float>  a = shared_call(d1, d3, d2, x, R, R > 8u, 10.0f, &ok1, "shared default", y0p);
+                std::vector<float>        b;
+                {
+                    EnvGuard g(kNoFusedEnv, "1");
+                    b = shared_call(d1, d3, d2, x, R, R > 8u, 10.0f, &ok2, "shared rollback", y0p);
+                }
+                ok = ok && ok1 && ok2;
+                eq = eq && bits_equal(a.data(), b.data(), a.size());
+            }
+        }
+        const std::vector<double> ref = ref_expert(bf16_row(x, 0, K), w1, w3, w2, 10.0, Clamp::Asym);
+        bool                      ok1;
+        const std::vector<float>  y1  = shared_call(d1, d3, d2, x, 1u, false, 10.0f, &ok1, "shared R=1");
+        report(ok && ok1 && eq && cmp_ok(compare(ref.data(), y1.data(), K), 3e-3, 2e-2),
+               "shared 5bpw K=3072 N=1152: default (fused w2) == rollback BITWISE (R 1..8, strict 33, accum); vs FP64");
+    }
+}
+
+void test_fp8_mma() {
+    const bool fp8 = device_fp8();
+    section("Prefill MMA: FP8 E4M3 m16n8k32 (default) and FP16 m16n8k16 (STATOR_NO_DS41_FP8_MMA=1) vs strict_exact");
+    std::printf("  FP8 tensor-core path %s on this device\n", fp8 ? "ACTIVE" : "unavailable (FP16 fallback)");
+    Rng r(0xF8F8ULL);
+    for (uint32_t k2 : {5u, 6u, 10u, 12u}) {
+        const uint32_t        K = 1152u;
+        const uint32_t        N = 512u;
+        HostMat               m = make_mat(r, K, N, k2, 0.5, 1.5, 0.01, 0.1);
+        DevMat                d = upload_mat(m);
+        std::vector<uint16_t> x = rand_bf16(r, size_t(129) * K, -2.0, 2.0);
+        for (uint32_t i = 0; i < K; ++i) {
+            x[size_t(7) * K + i] = 0u;  // zero row: scale 0, output exactly 0
+        }
+        for (uint32_t rows : {16u, 33u, 64u, 129u}) {
+            bool                     ok8;
+            bool                     oks;
+            bool                     ok16;
+            const std::vector<float> y8 = linear_call(d, x.data(), rows, false, &ok8, "fp8 mma");
+            const std::vector<float> ys = linear_call(d, x.data(), rows, true, &oks, "strict");
+            std::vector<float>       y16;
+            {
+                EnvGuard g(kNoFp8Env, "1");
+                y16 = linear_call(d, x.data(), rows, false, &ok16, "fp16 mma");
+            }
+            std::vector<double> sd(ys.begin(), ys.end());
+            std::vector<double> hd(y16.begin(), y16.end());
+            const Cmp           c8   = compare(sd.data(), y8.data(), sd.size());
+            const double        cos8 = cosine(sd.data(), y8.data(), sd.size());
+            const Cmp           c16  = compare(sd.data(), y16.data(), sd.size());
+            const Cmp           d816 = compare(hd.data(), y8.data(), hd.size());
+            bool                zero = true;
+            for (uint32_t i = 0; i < N; ++i) {
+                zero = zero && y8[size_t(7) * N + i] == 0.0f;
+            }
+            const bool pass = ok8 && oks && ok16 && c8.rel_l2 <= 6e-2 && cos8 >= 0.998 && cmp_ok(c16, 1e-4, 1e-3) &&
+                              zero && (!fp8 || d816.rel_l2 > 1e-3);
+            report(pass,
+                   "K2=%u K=%u N=%u rows=%u: FP8 vs strict rel_l2 %.3e cos %.6f; FP16 vs strict rel_l2 %.2e; "
+                   "FP8 != FP16 (%.2e); zero row exact",
+                   k2, K, N, rows, c8.rel_l2, cos8, c16.rel_l2, d816.rel_l2);
+        }
+    }
+    // BF16 output + accum through the fused MMA epilogue (FP8 default).
+    {
+        HostMat                    m  = make_mat(r, 512u, 384u, 5u, 0.5, 1.5, 0.01, 0.1);
+        DevMat                     d  = upload_mat(m);
+        const uint32_t             rows = 40u;
+        std::vector<uint16_t>      x  = rand_bf16(r, size_t(rows) * 512u, -1.0, 1.0);
+        const std::vector<uint8_t> y0 = rand_bytes(r, size_t(rows) * 384u * 2u, false);
+        bool                       ok1;
+        bool                       ok2;
+        const std::vector<uint8_t> a = linear_bytes(d, x.data(), rows, false, false, &y0, &ok1, "fp8 bf16 accum");
+        const std::vector<uint8_t> b = linear_bytes(d, x.data(), rows, true, false, &y0, &ok2, "strict bf16 accum");
+        std::vector<double>        sd(size_t(rows) * 384u);
+        std::vector<float>         ga(sd.size());
+        for (size_t i = 0; i < sd.size(); ++i) {
+            uint16_t ua;
+            uint16_t ub;
+            std::memcpy(&ua, a.data() + 2u * i, 2);
+            std::memcpy(&ub, b.data() + 2u * i, 2);
+            ga[i] = bf2f(ua);
+            sd[i] = double(bf2f(ub));
+        }
+        const Cmp c = compare(sd.data(), ga.data(), sd.size());
+        // Expected ~2 % (3.8 % FP8 error on |x W| ~ 0.8 under |y0| ~ 1.15); a lost / doubled accum would be >= 60 %.
+        report(ok1 && ok2 && c.rel_l2 <= 5e-2, "BF16 out + accum via fused MMA epilogue (rows=40): rel_l2 %.3e vs strict",
+               c.rel_l2);
+    }
+    // Routed MoE (skewed: one expert in every row, one 1-token expert, one 0-token expert) and shared expert.
+    {
+        const MoeCfg         c{"fp8 routed", 512u, 256u, 12u, 6u, 5u, 6u, 10u, 0u, true};
+        std::vector<HostMat> b1 = make_bank(r, c.E, c.K, c.N, c.k2_1, 0.05, 0.2);
+        std::vector<HostMat> b3 = make_bank(r, c.E, c.K, c.N, c.k2_3, 0.05, 0.2);
+        std::vector<HostMat> b2 = make_bank(r, c.E, c.N, c.K, c.k2_2, 0.05, 0.2);
+        DevBank              d1 = upload_bank(b1);
+        DevBank              d3 = upload_bank(b3);
+        DevBank              d2 = upload_bank(b2);
+        MoeIn                in = make_routing(r, c, 129u, rand_bf16(r, size_t(129) * c.K, -1.0, 1.0));
+        for (uint32_t row = 0; row < 129u; ++row) {
+            int32_t* ids = in.ids.data() + size_t(row) * c.top_k;
+            for (uint32_t s = 0; s < c.top_k; ++s) {
+                ids[s] = int32_t(2u + (row + s) % (c.E - 3u));  // experts 2 .. E-2, distinct per row (E-3 >= top_k)
+            }
+            ids[0] = 0;  // > 64-token expert
+            if (row == 5u) {
+                ids[1] = 1;  // 1-token expert; expert E-1 never used
+            }
+        }
+        for (uint32_t rows : {16u, 47u, 70u, 129u}) {
+            bool                     ok8;
+            bool                     oks;
+            bool                     ok16;
+            const std::vector<float> y8 = routed_call(d1, d3, d2, in, 0u, rows, c.top_k, false, &ok8, "fp8 routed");
+            const std::vector<float> ys = routed_call(d1, d3, d2, in, 0u, rows, c.top_k, true, &oks, "strict routed");
+            std::vector<float>       y16;
+            {
+                EnvGuard g(kNoFp8Env, "1");
+                y16 = routed_call(d1, d3, d2, in, 0u, rows, c.top_k, false, &ok16, "fp16 routed");
+            }
+            std::vector<double> sd(ys.begin(), ys.end());
+            const Cmp           c8   = compare(sd.data(), y8.data(), sd.size());
+            const double        cos8 = cosine(sd.data(), y8.data(), sd.size());
+            const Cmp           c16  = compare(sd.data(), y16.data(), sd.size());
+            report(ok8 && oks && ok16 && c8.rel_l2 <= 0.11 && cos8 >= 0.993 && cmp_ok(c16, 2e-3, 2e-2),
+                   "routed mixed-bpw rows=%u (skewed): FP8 rel_l2 %.3e cos %.5f; FP16 rel_l2 %.2e", rows, c8.rel_l2,
+                   cos8, c16.rel_l2);
+        }
+        HostMat               s1 = make_mat(r, c.K, c.N, 10u, 0.5, 1.5, 0.05, 0.2);
+        HostMat               s3 = make_mat(r, c.K, c.N, 10u, 0.5, 1.5, 0.05, 0.2);
+        HostMat               s2 = make_mat(r, c.N, c.K, 10u, 0.5, 1.5, 0.05, 0.2);
+        DevMat                e1 = upload_mat(s1);
+        DevMat                e3 = upload_mat(s3);
+        DevMat                e2 = upload_mat(s2);
+        for (uint32_t rows : {16u, 64u, 129u}) {
+            bool                     ok8;
+            bool                     oks;
+            const std::vector<float> y8 = shared_call(e1, e3, e2, in.x, rows, false, 10.0f, &ok8, "fp8 shared");
+            const std::vector<float> ys = shared_call(e1, e3, e2, in.x, rows, true, 10.0f, &oks, "strict shared");
+            std::vector<double>      sd(ys.begin(), ys.end());
+            const Cmp                c8   = compare(sd.data(), y8.data(), sd.size());
+            const double             cos8 = cosine(sd.data(), y8.data(), sd.size());
+            report(ok8 && oks && c8.rel_l2 <= 0.11 && cos8 >= 0.993,
+                   "shared 5bpw rows=%u: FP8 rel_l2 %.3e cos %.5f", rows, c8.rel_l2, cos8);
+        }
+    }
+}
+
+// =================================================================================================================
+// --bench (not run by ctest): latency, effective weight bandwidth, TFLOPS. Peak allocation < 1.2 GiB.
+// =================================================================================================================
+void fill_random_words(const Buf& b, uint64_t seed) {
+    uint64_t  s = seed;
+    uint32_t* p = b.as<uint32_t>();
+    for (uint64_t i = 0; i < b.bytes / 4u; ++i) {
+        s    = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        p[i] = uint32_t(s >> 32);
+    }
+}
+
+DevMat bench_mat(uint32_t k, uint32_t n, uint32_t k2, uint32_t experts, uint64_t seed) {
+    DevMat d;
+    d.tr = make_buf(uint64_t(experts) * k * n * k2 / 16u);
+    fill_random_words(d.tr, seed);
+    d.suh = upload(std::vector<uint16_t>(size_t(experts) * k, 0x3C00u));
+    d.svh = upload(std::vector<uint16_t>(size_t(experts) * n, 0x2E66u));
+    d.v.trellis = d.tr.view();
+    d.v.suh     = d.suh.view();
+    d.v.svh     = d.svh.view();
+    d.v.k       = k;
+    d.v.n       = n;
+    d.v.k2      = k2;
+    return d;
+}
+
+dsv::Exl3ExpertBankView bank_view(const DevMat& d, uint32_t experts) {
+    dsv::Exl3ExpertBankView v;
+    v.trellis     = d.tr.view();
+    v.suh         = d.suh.view();
+    v.svh         = d.svh.view();
+    v.num_experts = experts;
+    v.k           = d.v.k;
+    v.n           = d.v.n;
+    v.k2          = d.v.k2;
+    return v;
+}
+
+template <typename F>
+double time_ms(F&& fn, uint32_t iters) {
+    cudaStream_t st = static_cast<cudaStream_t>(g_gpu->stream->raw_stream());
+    for (uint32_t i = 0; i < 3u; ++i) {
+        if (!fn().ok()) {
+            return -1.0;
+        }
+    }
+    cudaEvent_t e0;
+    cudaEvent_t e1;
+    (void)cudaEventCreate(&e0);
+    (void)cudaEventCreate(&e1);
+    (void)cudaEventRecord(e0, st);
+    for (uint32_t i = 0; i < iters; ++i) {
+        (void)fn();
+    }
+    (void)cudaEventRecord(e1, st);
+    (void)cudaEventSynchronize(e1);
+    float ms = 0.0f;
+    (void)cudaEventElapsedTime(&ms, e0, e1);
+    (void)cudaEventDestroy(e0);
+    (void)cudaEventDestroy(e1);
+    sync_or_die("bench");
+    return double(ms) / double(iters);
+}
+
+void bench_line(const char* name, uint32_t rows, double ms, double bytes, double flops) {
+    std::printf("  %-44s R=%5u: %9.4f ms  %8.1f GB/s  %7.2f TFLOPS\n", name, rows, ms, bytes / (ms * 1e6),
+                flops / (ms * 1e9));
+}
+
+void bench_linear(const char* name, uint32_t k, uint32_t n, uint32_t k2, const std::vector<uint32_t>& rows_list) {
+    DevMat         m     = bench_mat(k, n, k2, 1u, 0xB3ULL + k + n);
+    const double   bytes = double(k) * n * k2 / 16.0;
+    Rng            r(0xBE7CULL);
+    for (uint32_t rows : rows_list) {
+        Buf          x  = upload(rand_bf16(r, size_t(rows) * k, -1.0, 1.0));
+        Buf          y  = make_buf(uint64_t(rows) * n * 2u);
+        Buf          sh = make_buf(uint64_t(rows) * k * 2u);
+        Buf          sf = make_buf(rows <= 8u ? uint64_t(rows) * n * 4u : 16u);
+        const double ms = time_ms(
+            [&] {
+                return dk::exl3_linear(*g_gpu->stream, x.view(), m.v, y.view(), sh.view(), sf.view(), rows, false,
+                                       false, false);
+            },
+            rows <= 8u ? 50u : 10u);
+        bench_line(name, rows, ms, bytes, 2.0 * rows * double(k) * n);
+    }
+}
+
+void bench_moe(const char* name, uint32_t experts, const std::vector<uint32_t>& rows_list) {
+    const uint32_t K = 5120u;
+    const uint32_t N = 1152u;
+    const uint32_t top_k = 6u;
+    DevMat         w1 = bench_mat(K, N, 5u, experts, 0x11ULL);
+    DevMat         w3 = bench_mat(K, N, 5u, experts, 0x33ULL);
+    DevMat         w2 = bench_mat(N, K, 5u, experts, 0x22ULL);
+    Rng            r(0xB0E5ULL);
+    for (uint32_t rows : rows_list) {
+        std::vector<int32_t> ids(size_t(rows) * top_k);
+        std::vector<float>   wts(ids.size(), 0.25f);
+        std::vector<uint8_t> used(experts, 0u);
+        for (uint32_t row = 0; row < rows; ++row) {
+            for (uint32_t s = 0; s < top_k; ++s) {
+                ids[size_t(row) * top_k + s] = int32_t((r.below(experts / top_k) * top_k + s) % experts);
+                used[size_t(ids[size_t(row) * top_k + s])] = 1u;
+            }
+        }
+        uint32_t distinct = 0;
+        for (uint8_t u : used) {
+            distinct += u;
+        }
+        Buf          x  = upload(rand_bf16(r, size_t(rows) * K, -1.0, 1.0));
+        Buf          ib = upload(ids);
+        Buf          wb = upload(wts);
+        Buf          y  = make_buf(uint64_t(rows) * K * 4u);
+        Buf          sc = make_buf(dk::exl3_moe_scratch_bytes(rows, K, N, top_k));
+        const double ms = time_ms(
+            [&] {
+                return dk::exl3_moe_routed(*g_gpu->stream, x.view(), ib.view(), wb.view(), bank_view(w1, experts),
+                                           bank_view(w3, experts), bank_view(w2, experts), y.view(), sc.view(), rows,
+                                           top_k, dsv::kSwigluLimit, false, false);
+            },
+            rows <= 8u ? 50u : 5u);
+        const double bytes = double(distinct) * 3.0 * K * N * 5.0 / 16.0;
+        bench_line(name, rows, ms, bytes, 2.0 * 3.0 * rows * top_k * double(K) * N);
+    }
+}
+
+void run_bench() {
+    section("--bench: EXL3 decode / verify (rows-exact tile-block GEMV)");
+    bench_linear("linear 2.5bpw 5120->1152", 5120u, 1152u, 5u, {1u, 6u});
+    bench_linear("linear 2.5bpw 5120->1024", 5120u, 1024u, 5u, {1u, 6u});
+    bench_linear("linear 2.5bpw 1152->5120", 1152u, 5120u, 5u, {1u, 6u});
+    bench_linear("linear 2.5bpw 1024->5120", 1024u, 5120u, 5u, {1u, 6u});
+    bench_linear("head 6bpw 5120->64640", 5120u, 64640u, 12u, {1u, 6u});
+    bench_moe("moe_routed 2.5bpw E=64 top6 5120x1152", 64u, {1u, 6u});
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool fp8 = pass == 0;
+        EnvGuard   g(kNoFp8Env, fp8 ? nullptr : "1");
+        section(fp8 ? "--bench: prefill, FP8 E4M3 m16n8k32 (default)" : "--bench: prefill, FP16 m16n8k16 "
+                                                                        "(STATOR_NO_DS41_FP8_MMA=1)");
+        bench_linear("linear 2.5bpw 5120->1024", 5120u, 1024u, 5u, {4096u});
+        bench_linear("linear 2.5bpw 1024->5120", 1024u, 5120u, 5u, {4096u});
+        bench_linear("head 6bpw 5120->64640 (BF16 out)", 5120u, 64640u, 12u, {4096u});
+        bench_moe("moe_routed 2.5bpw E=32 top6 5120x1152", 32u, {512u});
+    }
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    (void)argc;
-    (void)argv;
-    std::printf("=== stator DeepSeek-V4.1 EXL3 v3 mul1 kernel suite (test_dsv41_exl3) ===\n");
+    const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    std::printf("=== stator DeepSeek-V4.1 EXL3 v3 mul1 kernel suite (test_dsv41_exl3%s) ===\n",
+                bench ? " --bench" : "");
 
-    test_mul1_host();
-    test_golden_host();
-    test_scratch_bytes_host();
+    if (!bench) {
+        test_mul1_host();
+        test_golden_host();
+        test_scratch_bytes_host();
+    }
 
     int               n_dev = 0;
     const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
@@ -1756,15 +2346,29 @@ int main(int argc, char** argv) {
                 const DeviceCapabilities& caps = gpu.dev->caps();
                 std::printf("Device: %s (sm_%d%d, %u SMs)\n", caps.name.c_str(), caps.sm_major, caps.sm_minor,
                             caps.sm_count);
-                test_unpack_golden();
-                test_unpack_random();
-                test_unpack_all_states();
-                test_rotations();
-                test_linear();
-                test_swiglu_limit();
-                test_moe_routed();
-                test_moe_shared();
-                test_invalid_args();
+                // CI may export rollback flags; run with them cleared (restored at scope exit).
+                EnvGuard clear_fused(kNoFusedEnv, nullptr);
+                EnvGuard clear_fp8(kNoFp8Env, nullptr);
+                if (bench) {
+                    run_bench();
+                } else {
+                    test_unpack_golden();
+                    test_unpack_random();
+                    test_unpack_all_states();
+                    test_rotations();
+                    {
+                        // Wave-0 suites keep their tight FP16-MMA prefill tolerances; FP8 has its own suite below.
+                        EnvGuard fp16(kNoFp8Env, "1");
+                        test_linear();
+                        test_swiglu_limit();
+                        test_moe_routed();
+                        test_moe_shared();
+                    }
+                    test_invalid_args();
+                    test_fused_gemv_equivalence();
+                    test_moe_fused_equivalence();
+                    test_fp8_mma();
+                }
                 code = g_failures != 0 ? 1 : 0;
             }
             gpu.stream.reset();

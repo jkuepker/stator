@@ -29,20 +29,33 @@
 //     postrot: out     = (FWHT(y~) * fp32(1/sqrt(128))) * svh          (+ old out when accum)
 //
 // ---- Rows-exact GEMV (rows <= 8 || strict_exact) ------------------------------------------------------------------
-//   Block = 8 warps on one 16-column tile `nt`; warp w owns k-tiles [w kt/8, (w + 1) kt/8). Per lane and per row, two
-//   FP32 accumulators (columns l/4 and l/4 + 8) advance with an fmaf chain in ascending k; then xor(1), xor(2) lane
-//   reduction and a fixed warp 0..7 SMEM sum. A block serves a "group" of <= 8 rows that share the same matrix
-//   (dense rows or all (row, slot) pairs routed to the same expert); every row has its own accumulators and the same
-//   instruction sequence, so row t of an R-row call is BITWISE identical to a 1-row call (G0), independently of which
-//   experts other rows select. Configuration depends only on (K, N, K2), never on R.
+//   THE per-column reduction (identical in every variant below, so all of them are bitwise interchangeable):
+//     warp w of an 8-warp CTA owns k-tiles [w kt/8, (w + 1) kt/8); per lane and per row, the two FP32 accumulators of
+//     columns l/4 and l/4 + 8 of a 16-column tile advance with an fmaf chain in ascending k (4 fmaf per k-tile in the
+//     order (2q, 2q+1, 2q+8, 2q+9)); then xor(1), xor(2) lane reduction and a fixed warp 0..7 __fadd_rn SMEM sum.
+//   v1 tile-block GEMV (wave 1): a CTA covers `ntpc` consecutive nt tiles (1, 2, 4 or 8 = 16..128 columns; the 8 tiles
+//   of one k-tile row are contiguous: 640 / 768 / 1280 / 1536 B = whole 128 B lines). Per k-tile a warp loads each
+//   active row's activations ONCE into registers and reuses them across the pass's NT tiles (NT = 8 / 8 / 4 / 2 for
+//   MaxRows MR = 1 / 2 / 4 / 8, i.e. <= 32 FP32 accumulators per lane), with the next k-tile's words prefetched.
+//     * ntpc == 8 (one full Hadamard block): optional FUSED postrot epilogue (FWHT_128 * svh straight to y / z~, no
+//       scratch_f32 round trip, no postrot launch) and the fused MoE gate/up kernel (w1 -> SMEM, w3 -> SMEM,
+//       postrot(svh1/svh3) + asymmetric SwiGLU + prerot(suh2) -> F16 a~, no gt / ut traffic, no swiglu launch).
+//     * small N (N / 128 < 24 blocks for dense; < 24 CTAs estimated for MoE): ntpc = 1..8 chosen so the grid keeps
+//       >= 48 CTAs on GB10's 48 SMs, raw F32 partial columns + the shared postrot / swiglu kernels.
+//   Path choice depends only on (K, N, K2, top_k, expert count, flags) and never changes a bit; MaxRows comes from the
+//   row count, and each row keeps its own accumulator chain, so row t of an R-row call is BITWISE identical to a
+//   1-row call (G0). Rollback: STATOR_NO_DS41_EXL3_FUSED_GEMV=1 (read on every call) forces the raw + postrot path
+//   everywhere — bitwise identical by construction (tested).
 //
 // ---- MoE (contract §4.2; header semantics) -----------------------------------------------------------------------
 //   per (row r, slot s), e = ids[r, s]:  x1~ = prerot(x_r, suh1[e]), x3~ = prerot(x_r, suh3[e])
 //     g = min(postrot(x1~ @ Wq1[e], svh1[e]), L), u = clamp(postrot(x3~ @ Wq3[e], svh3[e]), -L, L)
 //     a = silu(g) * u = g / (1 + expf(-g)) * u;   a~ = prerot(a, suh2[e]);   z = postrot(a~ @ Wq2[e], svh2[e])
 //   y[r] = (accum ? y[r] : 0) + wt[r,0] z_0 + wt[r,1] z_1 + ...   (fixed slot order, separate __fmul_rn / __fadd_rn)
-//   Expert ids outside [0, E) contribute nothing. Exact path: per-expert groups of <= 8 pairs (each expert's weights
-//   streamed once per group). MMA path: deterministic stable counting sort of pairs by expert into BM = 64-row tiles.
+//   Expert ids outside [0, E) contribute nothing. Exact path: per-expert groups of <= cap pairs (cap = MaxRows =
+//   1 / 2 / 4 / 8 for rows = 1 / 2 / 3..4 / >= 5; each expert's weights streamed once per group). MMA path:
+//   deterministic stable counting sort of pairs by expert into BM = 64-row tiles (ds41_exl3_mma.cu; FP8 E4M3
+//   m16n8k32 by default, in-place per-row activation quantisation; STATOR_NO_DS41_FP8_MMA=1 -> FP16 m16n8k16).
 //   Shared expert: identical pipeline with E = 1, weight 1.0, scratch = exl3_moe_scratch_bytes(rows, K, N, 1).
 
 #include "dsv41_kernels.hpp"
@@ -50,7 +63,9 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -67,23 +82,37 @@ inline constexpr float    kInvSqrt128  = 0.08838834764831845f;
 inline constexpr uint32_t kMul1Mult    = 0x83DCD12Du;
 inline constexpr uint32_t kMul1Scale2  = 0x1EEE1EEEu;  // half2(0x1EEE, 0x1EEE) = 1774 * 2^-18
 inline constexpr uint32_t kMul1Bias2   = 0xC931C931u;  // half2(0xC931, 0xC931) = -10.3828125
-inline constexpr uint32_t kGemvWarps   = 8u;
-inline constexpr uint32_t kGemvThreads = kGemvWarps * 32u;
-inline constexpr uint32_t kMR          = 8u;            // rows (pairs) per GEMV group
-inline constexpr uint32_t kGroupInts   = 2u + kMR;      // [expert, count, buf0..buf7]
-inline constexpr uint32_t kGroupHdr    = 4u;            // groups[0] = n_groups
-inline constexpr uint32_t kMaxExperts  = 4096u;         // SMEM tables in the grouping / bucketing kernels
-inline constexpr uint32_t kRotWarps    = 8u;
-inline constexpr uint32_t kRotThreads  = kRotWarps * 32u;
-inline constexpr uint32_t kMaxGridY    = 65535u;
-inline constexpr uint32_t kMaxGridX    = 1u << 20;      // grid-stride kernels
+inline constexpr uint32_t kGemvWarps     = 8u;
+inline constexpr uint32_t kGemvThreads   = kGemvWarps * 32u;
+inline constexpr uint32_t kMR            = 8u;            // max rows (pairs) per GEMV group
+inline constexpr uint32_t kGroupInts     = 2u + kMR;      // [expert, count, buf0..buf7]
+inline constexpr uint32_t kGroupHdr      = 4u;            // groups[0] = n_groups
+inline constexpr uint32_t kMaxExperts    = 4096u;         // SMEM tables in the grouping / bucketing kernels
+inline constexpr uint32_t kRotWarps      = 8u;
+inline constexpr uint32_t kRotThreads    = kRotWarps * 32u;
+inline constexpr uint32_t kMaxGridY      = 65535u;
+inline constexpr uint32_t kMaxGridX      = 1u << 20;      // grid-stride kernels
+inline constexpr uint32_t kTilesPerBlock = kHad / 16u;    // 8 nt tiles = one 128-column Hadamard block
+inline constexpr uint32_t kFusedMinCtas  = 24u;           // 128-column fused CTAs needed before fusing
+inline constexpr uint32_t kTargetCtas    = 48u;           // GB10 SM count: unfused tile width keeps >= 48 CTAs
 
-// MMA prefill GEMM (ds41_exl3_mma.cu): c[m, :] = a[m, :] @ Wq[expert] (f16 x f16 -> f32), m in tiles.
-//   tiles == nullptr: dense mode, expert 0, rows [0, m_rows) in BM-row tiles.
-//   tiles != nullptr: tiles[0] = count, then (expert, start, count <= BM) records (max_tiles = grid bound).
-cudaError_t launch_mma_gemm(cudaStream_t s, uint32_t k2, const uint32_t* trellis, uint64_t expert_stride_words,
-                            uint32_t k, uint32_t n, const __half* a, float* c, uint32_t m_rows, const int32_t* tiles,
-                            uint32_t max_tiles);
+// MMA prefill GEMM (ds41_exl3_mma.cu): C[m, :] = A[m, :] @ Wq[expert] (FP32 accumulate), m in BM = 64-row tiles.
+//   A row r lives at a + r * 2k bytes: F16 [k] (fp8 == 0), or [f32 scale | ... | e4m3 [k] at byte offset k]
+//   (fp8 == 1, written by launch_fp8_rows; 16-element k-tiles stored in the m16n8k32 permuted order).
+//   tiles == nullptr: dense mode, expert 0, rows [0, m_rows). tiles != nullptr: tiles[0] = count, then
+//   (expert, start, count <= BM) records (max_tiles = grid bound).
+//   svh == nullptr: raw F32 C[m, n]; else fused postrot: C = FWHT_128(acc) / sqrt(128) * svh[expert] -> BF16 / F32
+//   (c_f32), added to the existing C when c_accum.
+cudaError_t launch_mma_gemm(cudaStream_t s, uint32_t k2, uint32_t fp8, const uint32_t* trellis,
+                            uint64_t expert_stride_words, uint32_t k, uint32_t n, const void* a, uint32_t m_rows,
+                            const int32_t* tiles, uint32_t max_tiles, const __half* svh, void* c, uint32_t c_f32,
+                            uint32_t c_accum);
+// In-place per-row E4M3 quantisation of `rows` rows (row stride 2k bytes). x_bf16 == nullptr: source = the F16 row
+// itself; else the row is first pre-rotated from x_bf16 [rows, k] with suh (fused prerot). Requires k <= max_k.
+cudaError_t launch_fp8_rows(cudaStream_t s, void* buf, uint32_t rows, uint32_t k, const uint16_t* x_bf16,
+                            const __half* suh);
+bool     mma_fp8_available() noexcept;
+uint32_t mma_fp8_max_k() noexcept;
 uint32_t mma_tile_rows() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -278,6 +307,269 @@ __device__ __forceinline__ float swiglu_asym(float g, float u, float lim) {
     return __fmul_rn(silu, u);
 }
 
+// Postrot epilogue shared by ds41_exl3_postrot_kernel and the fused GEMV (bitwise identical by construction):
+// out[idx .. idx + 3] = (accum ? out : 0) + FWHT(v) / sqrt(128) * svh, as F32 or BF16 (RNE). No add when !accum.
+__device__ __forceinline__ void postrot_store(float (&v)[4], const __half* svh, void* out, uint64_t idx,
+                                              uint32_t out_f32, uint32_t accum, uint32_t lane) {
+    postrot_vals(v, svh, lane);
+    if (out_f32 != 0u) {
+        float* o = static_cast<float*>(out) + idx;
+        if (accum != 0u) {
+            float old[4];
+            load4_f32(o, old);
+#pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                v[e] = __fadd_rn(old[e], v[e]);
+            }
+        }
+        *reinterpret_cast<float4*>(o) = make_float4(v[0], v[1], v[2], v[3]);
+    } else {
+        uint16_t* o = static_cast<uint16_t*>(out) + idx;
+        if (accum != 0u) {
+            float old[4];
+            load4_act(o, 0u, 0u, old);
+#pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                v[e] = __fadd_rn(old[e], v[e]);
+            }
+        }
+        const uint32_t lo = uint32_t(f2bf_rn(v[0])) | (uint32_t(f2bf_rn(v[1])) << 16);
+        const uint32_t hi = uint32_t(f2bf_rn(v[2])) | (uint32_t(f2bf_rn(v[3])) << 16);
+        *reinterpret_cast<uint2*>(o) = make_uint2(lo, hi);
+    }
+}
+
+// Gate/up epilogue shared by ds41_exl3_swiglu_rot_kernel and the fused gate/up GEMV: g = postrot(g~, svh1),
+// u = postrot(u~, svh3), a = swiglu(g, u), out = prerot(a, suh2) as F16. Called by all 32 lanes of a warp.
+__device__ __forceinline__ void swiglu_block(float (&g)[4], float (&u)[4], const __half* svh1, const __half* svh3,
+                                             const __half* suh2, float limit, __half* out, uint32_t lane) {
+    postrot_vals(g, svh1, lane);
+    postrot_vals(u, svh3, lane);
+    float act[4];
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        act[i] = swiglu_asym(g[i], u[i], limit);
+    }
+    prerot_store(act, suh2, out, lane);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v1 tile-block GEMV engine
+// ---------------------------------------------------------------------------------------------------------------
+// MR = max rows per group; NT = nt tiles per register pass (MR * NT * 2 <= 32 FP32 accumulators per lane).
+template <uint32_t MR>
+struct GemvShape {
+    static constexpr uint32_t kNT  = MR <= 2u ? 8u : (MR == 4u ? 4u : 2u);
+    static constexpr uint32_t kRed = MR * kNT * 16u;  // reduced partials per warp per pass (<= 256 == threads)
+};
+static_assert(GemvShape<1>::kRed <= 256u && GemvShape<2>::kRed <= 256u && GemvShape<4>::kRed <= 256u &&
+                  GemvShape<8>::kRed <= 256u,
+              "one reduction thread per partial");
+
+struct GemvCtx {
+    uint64_t kt_step;   // words between consecutive k-tiles of one nt column
+    uint32_t kt_begin;  // this warp's k-tile range (fixed 8-way split of K: THE reduction order)
+    uint32_t kt_end;
+    uint32_t k;
+    uint32_t lane;
+    uint32_t warp;
+};
+
+__device__ __forceinline__ GemvCtx gemv_ctx(uint32_t k, uint32_t n, uint32_t tile_words) {
+    GemvCtx        c;
+    const uint32_t kt_total = k >> 4;
+    c.lane                  = threadIdx.x & 31u;
+    c.warp                  = threadIdx.x >> 5;
+    c.kt_step               = uint64_t(n >> 4) * tile_words;
+    c.kt_begin              = uint32_t((uint64_t(kt_total) * c.warp) / kGemvWarps);
+    c.kt_end                = uint32_t((uint64_t(kt_total) * (c.warp + 1u)) / kGemvWarps);
+    c.k                     = k;
+    return c;
+}
+
+// Loads group g: returns its row count; expert and buffer ids (unused slots point at a valid buffer).
+template <uint32_t MR>
+__device__ __forceinline__ uint32_t gemv_group(const int32_t* groups, uint32_t dense_rows, uint32_t g,
+                                               uint32_t& expert, uint32_t (&buf)[MR]) {
+    uint32_t cnt;
+    if (groups != nullptr) {
+        const int32_t* rec = groups + kGroupHdr + uint64_t(g) * kGroupInts;
+        expert             = uint32_t(rec[0]);
+        cnt                = uint32_t(rec[1]);
+        cnt                = cnt < MR ? cnt : MR;
+#pragma unroll
+        for (uint32_t i = 0u; i < MR; ++i) {
+            buf[i] = uint32_t(rec[2u + i]);
+        }
+    } else {
+        const uint32_t r0 = g * MR;
+        expert            = 0u;
+        cnt               = (dense_rows - r0) < MR ? (dense_rows - r0) : MR;
+#pragma unroll
+        for (uint32_t i = 0u; i < MR; ++i) {
+            buf[i] = r0 + (i < cnt ? i : 0u);
+        }
+    }
+    return cnt;
+}
+
+template <uint32_t MR>
+__device__ __forceinline__ uint32_t pick_buf(const uint32_t (&buf)[MR], uint32_t i) {
+    uint32_t b = buf[0];
+#pragma unroll
+    for (uint32_t j = 1u; j < MR; ++j) {
+        b = (j == i) ? buf[j] : b;
+    }
+    return b;
+}
+
+template <uint32_t K2, uint32_t NT>
+__device__ __forceinline__ void load_tiles(const uint32_t* tile0, uint32_t nts, const LaneCoord& lc,
+                                           uint32_t (&w)[NT][3]) {
+#pragma unroll
+    for (uint32_t s = 0u; s < NT; ++s) {
+        if (s < nts) {
+            exl3_load_lane<K2>(tile0 + uint64_t(s) * TileGeom<K2>::kWords, lc, w[s][0], w[s][1], w[s][2]);
+        } else {
+            w[s][0] = 0u;
+            w[s][1] = 0u;
+            w[s][2] = 0u;
+        }
+    }
+}
+
+// Columns [nt0 * 16, (nt0 + ntpc) * 16) of act[buf[i], :] @ Wq for i < cnt (tb = tile (kt 0, nt0) of the expert).
+// dst != nullptr: dst[i * 128 + c - nt0 * 16] (SMEM, ntpc <= 8); else raw[buf_i * n + c] (global F32).
+// MUST be called by all 256 threads (contains __syncthreads()).
+template <uint32_t K2, uint32_t MR>
+__device__ __forceinline__ void gemv_columns(const uint32_t* tb, uint32_t ntpc, const GemvCtx& cx,
+                                             const LaneCoord& lc, const __half* act, const uint32_t (&buf)[MR],
+                                             uint32_t cnt, float* red, float* dst, float* raw, uint64_t raw_col0,
+                                             uint32_t n) {
+    constexpr uint32_t NT   = GemvShape<MR>::kNT;
+    constexpr uint32_t kRed = GemvShape<MR>::kRed;
+    constexpr uint32_t kTW  = TileGeom<K2>::kWords;
+    const uint32_t     q    = cx.lane & 3u;
+    const uint32_t     cg   = cx.lane >> 2;
+    for (uint32_t p0 = 0u; p0 < ntpc; p0 += NT) {
+        const uint32_t  nts = (ntpc - p0) < NT ? (ntpc - p0) : NT;
+        const uint32_t* tp  = tb + uint64_t(p0) * kTW;
+        float           acc[MR][NT][2];
+#pragma unroll
+        for (uint32_t i = 0u; i < MR; ++i) {
+#pragma unroll
+            for (uint32_t s = 0u; s < NT; ++s) {
+                acc[i][s][0] = 0.0f;
+                acc[i][s][1] = 0.0f;
+            }
+        }
+        if (cx.kt_begin < cx.kt_end) {
+            uint32_t w[NT][3];
+            load_tiles<K2, NT>(tp + uint64_t(cx.kt_begin) * cx.kt_step, nts, lc, w);
+            for (uint32_t kt = cx.kt_begin; kt < cx.kt_end; ++kt) {
+                uint32_t nw[NT][3];
+                if (kt + 1u < cx.kt_end) {
+                    load_tiles<K2, NT>(tp + uint64_t(kt + 1u) * cx.kt_step, nts, lc, nw);
+                } else {
+#pragma unroll
+                    for (uint32_t s = 0u; s < NT; ++s) {
+                        nw[s][0] = 0u;
+                        nw[s][1] = 0u;
+                        nw[s][2] = 0u;
+                    }
+                }
+                // Activations of this k-tile: loaded once per row, reused by all NT tiles of the pass.
+                float2         xa[MR];
+                float2         xc[MR];
+                const uint64_t kb = uint64_t(kt) * 16u + 2u * q;
+#pragma unroll
+                for (uint32_t i = 0u; i < MR; ++i) {
+                    if (i < cnt) {
+                        const __half* xr = act + uint64_t(buf[i]) * cx.k + kb;
+                        xa[i]            = __half22float2(*reinterpret_cast<const __half2*>(xr));
+                        xc[i]            = __half22float2(*reinterpret_cast<const __half2*>(xr + 8));
+                    } else {
+                        xa[i] = make_float2(0.0f, 0.0f);
+                        xc[i] = make_float2(0.0f, 0.0f);
+                    }
+                }
+#pragma unroll
+                for (uint32_t s = 0u; s < NT; ++s) {
+                    if (s < nts) {
+                        uint32_t h[4];
+                        exl3_decode8<K2>(w[s][0], w[s][1], w[s][2], lc.off, h);
+                        const float2 f01 = __half22float2(u32_as_h2(h[0]));  // (k 2q, 2q+1) x col cg
+                        const float2 f23 = __half22float2(u32_as_h2(h[1]));  // (k 2q+8, 2q+9) x col cg
+                        const float2 f45 = __half22float2(u32_as_h2(h[2]));  // (k 2q, 2q+1) x col cg+8
+                        const float2 f67 = __half22float2(u32_as_h2(h[3]));  // (k 2q+8, 2q+9) x col cg+8
+#pragma unroll
+                        for (uint32_t i = 0u; i < MR; ++i) {
+                            if (i < cnt) {
+                                acc[i][s][0] = fmaf(xa[i].x, f01.x, acc[i][s][0]);
+                                acc[i][s][0] = fmaf(xa[i].y, f01.y, acc[i][s][0]);
+                                acc[i][s][0] = fmaf(xc[i].x, f23.x, acc[i][s][0]);
+                                acc[i][s][0] = fmaf(xc[i].y, f23.y, acc[i][s][0]);
+                                acc[i][s][1] = fmaf(xa[i].x, f45.x, acc[i][s][1]);
+                                acc[i][s][1] = fmaf(xa[i].y, f45.y, acc[i][s][1]);
+                                acc[i][s][1] = fmaf(xc[i].x, f67.x, acc[i][s][1]);
+                                acc[i][s][1] = fmaf(xc[i].y, f67.y, acc[i][s][1]);
+                            }
+                        }
+                    }
+                }
+#pragma unroll
+                for (uint32_t s = 0u; s < NT; ++s) {
+                    w[s][0] = nw[s][0];
+                    w[s][1] = nw[s][1];
+                    w[s][2] = nw[s][2];
+                }
+            }
+        }
+#pragma unroll
+        for (uint32_t i = 0u; i < MR; ++i) {
+#pragma unroll
+            for (uint32_t s = 0u; s < NT; ++s) {
+#pragma unroll
+                for (uint32_t j = 0u; j < 2u; ++j) {
+                    acc[i][s][j] = __fadd_rn(acc[i][s][j], __shfl_xor_sync(kFullMask, acc[i][s][j], 1));
+                    acc[i][s][j] = __fadd_rn(acc[i][s][j], __shfl_xor_sync(kFullMask, acc[i][s][j], 2));
+                }
+            }
+        }
+        if (q == 0u) {
+#pragma unroll
+            for (uint32_t i = 0u; i < MR; ++i) {
+#pragma unroll
+                for (uint32_t s = 0u; s < NT; ++s) {
+                    red[cx.warp * kRed + (i * NT + s) * 16u + cg]      = acc[i][s][0];
+                    red[cx.warp * kRed + (i * NT + s) * 16u + cg + 8u] = acc[i][s][1];
+                }
+            }
+        }
+        __syncthreads();
+        const uint32_t tid = threadIdx.x;
+        if (tid < kRed) {
+            const uint32_t i = tid / (NT * 16u);
+            const uint32_t s = (tid % (NT * 16u)) >> 4;
+            const uint32_t c = tid & 15u;
+            if (i < cnt && s < nts) {
+                float v = red[tid];
+#pragma unroll
+                for (uint32_t wv = 1u; wv < kGemvWarps; ++wv) {
+                    v = __fadd_rn(v, red[wv * kRed + tid]);
+                }
+                const uint32_t col = (p0 + s) * 16u + c;
+                if (dst != nullptr) {
+                    dst[i * kHad + col] = v;
+                } else {
+                    raw[uint64_t(pick_buf<MR>(buf, i)) * n + raw_col0 + col] = v;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Buffer q -> (source row, expert). false => skip (unused bucket slot or expert id outside [0, E)).
 __device__ __forceinline__ bool resolve_pair(const int32_t* ids, const int32_t* pair_of_buf, uint32_t q,
                                              uint32_t top_k, uint32_t num_experts, uint32_t& row, uint32_t& e) {
@@ -334,11 +626,33 @@ struct GemvArgs {
     const uint32_t* trellis;              // words, [E][kt][nt][4 K2]
     uint64_t        expert_stride_words;
     const __half*   act;                  // F16 [*, k]
-    float*          out;                  // F32 [*, n]
+    float*          out;                  // raw F32 [*, n] (svh == nullptr)
+    const __half*   svh;                  // fused postrot (ntpc == 8): svh + expert * n; nullptr => raw `out`
+    void*           y;                    // fused output BF16 / F32 [*, n] (row = buffer index)
     const int32_t*  groups;               // optional group table (nullptr: dense rows)
     uint32_t        k;
     uint32_t        n;
     uint32_t        dense_rows;
+    uint32_t        ntpc;                 // nt tiles per CTA (1, 2, 4, 8)
+    uint32_t        y_f32;
+    uint32_t        accum;
+};
+
+struct GateUpArgs {
+    const uint32_t* w1;                   // words [E][kt][nt][4 K2] (w1 and w3 share K2)
+    const uint32_t* w3;
+    uint64_t        expert_stride_words;
+    const __half*   xa;                   // F16 [nbuf, k] prerot(x, suh1)
+    const __half*   xb;                   // F16 [nbuf, k] prerot(x, suh3)
+    const __half*   svh1;                 // F16 [E, n]
+    const __half*   svh3;
+    const __half*   suh2;
+    __half*         at;                   // F16 [nbuf, n]
+    const int32_t*  groups;               // optional (nullptr: dense rows)
+    uint32_t        k;
+    uint32_t        n;
+    uint32_t        dense_rows;
+    float           limit;
 };
 
 struct SwigluArgs {
@@ -369,6 +683,7 @@ struct CombineArgs {
     uint32_t       top_k;
     uint32_t       num_experts;
     uint32_t       accum;
+    uint32_t       rotated;      // z~ already post-rotated by a fused w2 epilogue
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -411,159 +726,79 @@ __global__ void ds41_exl3_postrot_kernel(PostrotArgs a) {
         const uint64_t idx = uint64_t(r) * a.n + col;
         float          v[4];
         load4_f32(a.in + idx, v);
-        postrot_vals(v, a.svh + col, lane);
-        if (a.out_f32 != 0u) {
-            float* o = static_cast<float*>(a.out) + idx;
-            if (a.accum != 0u) {
-                float old[4];
-                load4_f32(o, old);
-#pragma unroll
-                for (uint32_t e = 0u; e < 4u; ++e) {
-                    v[e] = __fadd_rn(old[e], v[e]);
-                }
+        postrot_store(v, a.svh + col, a.out, idx, a.out_f32, a.accum, lane);
+    }
+}
+
+// Rows-exact grouped tile-block GEMV. CTA (x, y) = nt tiles [x ntpc, (x + 1) ntpc) of group y (grid-stride over
+// groups). Raw mode: out[buf, cols] = act[buf, :] @ Wq[expert][:, cols]. Fused mode (svh != nullptr, ntpc == 8):
+// y[buf, 128-col block] = postrot(...) with svh[expert]. grid = (nt_total / ntpc, min(max_groups, 65535)), 256 thr.
+template <uint32_t K2, uint32_t MR>
+__launch_bounds__(256)
+__global__ void ds41_exl3_gemv_exact_kernel(GemvArgs a) {
+    __shared__ float                 red[kGemvWarps * GemvShape<MR>::kRed];
+    __shared__ __align__(16) float   s_out[MR * kHad];
+
+    const GemvCtx   cx       = gemv_ctx(a.k, a.n, TileGeom<K2>::kWords);
+    const LaneCoord lc       = exl3_lane_coord<K2>(cx.lane);
+    const uint32_t  nt0      = blockIdx.x * a.ntpc;
+    const bool      fused    = a.svh != nullptr;
+    const uint32_t  n_groups = a.groups != nullptr ? uint32_t(a.groups[0]) : (a.dense_rows + MR - 1u) / MR;
+
+    for (uint32_t g = blockIdx.y; g < n_groups; g += gridDim.y) {
+        uint32_t       expert = 0u;
+        uint32_t       buf[MR];
+        const uint32_t cnt = gemv_group<MR>(a.groups, a.dense_rows, g, expert, buf);
+        const uint32_t* tb = a.trellis + uint64_t(expert) * a.expert_stride_words +
+                             uint64_t(nt0) * TileGeom<K2>::kWords;
+        gemv_columns<K2, MR>(tb, a.ntpc, cx, lc, a.act, buf, cnt, red, fused ? s_out : nullptr, a.out,
+                             uint64_t(nt0) * 16u, a.n);
+        if (fused) {
+            if (cx.warp < cnt) {  // warp i finishes row i of the group (warp-uniform)
+                const uint32_t bi  = pick_buf<MR>(buf, cx.warp);
+                const uint64_t col = uint64_t(nt0) * 16u + 4u * cx.lane;
+                float          v[4];
+                load4_f32(s_out + cx.warp * kHad + 4u * cx.lane, v);
+                postrot_store(v, a.svh + uint64_t(expert) * a.n + col, a.y, uint64_t(bi) * a.n + col, a.y_f32,
+                              a.accum, cx.lane);
             }
-            *reinterpret_cast<float4*>(o) = make_float4(v[0], v[1], v[2], v[3]);
-        } else {
-            uint16_t* o = static_cast<uint16_t*>(a.out) + idx;
-            if (a.accum != 0u) {
-                float old[4];
-                load4_act(o, 0u, 0u, old);
-#pragma unroll
-                for (uint32_t e = 0u; e < 4u; ++e) {
-                    v[e] = __fadd_rn(old[e], v[e]);
-                }
-            }
-            const uint32_t lo = uint32_t(f2bf_rn(v[0])) | (uint32_t(f2bf_rn(v[1])) << 16);
-            const uint32_t hi = uint32_t(f2bf_rn(v[2])) | (uint32_t(f2bf_rn(v[3])) << 16);
-            *reinterpret_cast<uint2*>(o) = make_uint2(lo, hi);
+            __syncthreads();
         }
     }
 }
 
-// Rows-exact grouped GEMV: out[buf, nt*16 .. +16] = act[buf, :] @ Wq[expert][:, nt*16 .. +16] for every buffer of a
-// group. grid = (nt_total, min(max_groups, 65535)), block = 256.
-template <uint32_t K2>
+// Fused MoE gate/up (ntpc == 8): w1 columns -> SMEM, w3 columns -> SMEM (same K split / order as the raw GEMV),
+// then warp i: a~[buf_i, 128-col block] = swiglu_block(...) == ds41_exl3_swiglu_rot_kernel on the raw outputs.
+// grid = (n / 128, min(max_groups, 65535)), 256 threads.
+template <uint32_t K2, uint32_t MR>
 __launch_bounds__(256)
-__global__ void ds41_exl3_gemv_exact_kernel(GemvArgs a) {
-    constexpr uint32_t kTileWords = TileGeom<K2>::kWords;
-    __shared__ float   red[kGemvWarps][kMR][16];
+__global__ void ds41_exl3_gate_up_kernel(GateUpArgs a) {
+    __shared__ float               red[kGemvWarps * GemvShape<MR>::kRed];
+    __shared__ __align__(16) float s_g[MR * kHad];
+    __shared__ __align__(16) float s_u[MR * kHad];
 
-    const uint32_t  lane     = threadIdx.x & 31u;
-    const uint32_t  warp     = threadIdx.x >> 5;
-    const uint32_t  q        = lane & 3u;
-    const uint32_t  cg       = lane >> 2;
-    const uint32_t  kt_total = a.k >> 4;
-    const uint32_t  nt_total = a.n >> 4;
-    const uint32_t  nt       = blockIdx.x;
-    const uint32_t  kt_begin = uint32_t((uint64_t(kt_total) * warp) / kGemvWarps);
-    const uint32_t  kt_end   = uint32_t((uint64_t(kt_total) * (warp + 1u)) / kGemvWarps);
-    const uint64_t  kt_step  = uint64_t(nt_total) * kTileWords;
-    const LaneCoord lc       = exl3_lane_coord<K2>(lane);
-    const uint32_t  n_groups =
-        a.groups != nullptr ? uint32_t(a.groups[0]) : (a.dense_rows + kMR - 1u) / kMR;
+    const GemvCtx   cx       = gemv_ctx(a.k, a.n, TileGeom<K2>::kWords);
+    const LaneCoord lc       = exl3_lane_coord<K2>(cx.lane);
+    const uint32_t  nt0      = blockIdx.x * kTilesPerBlock;
+    const uint32_t  n_groups = a.groups != nullptr ? uint32_t(a.groups[0]) : (a.dense_rows + MR - 1u) / MR;
 
     for (uint32_t g = blockIdx.y; g < n_groups; g += gridDim.y) {
-        uint32_t expert = 0u;
-        uint32_t cnt    = 0u;
-        uint32_t buf[kMR];
-        if (a.groups != nullptr) {
-            const int32_t* rec = a.groups + kGroupHdr + uint64_t(g) * kGroupInts;
-            expert             = uint32_t(rec[0]);
-            cnt                = uint32_t(rec[1]);
-#pragma unroll
-            for (uint32_t i = 0u; i < kMR; ++i) {
-                buf[i] = uint32_t(rec[2u + i]);
-            }
-        } else {
-            const uint32_t r0 = g * kMR;
-            cnt               = (a.dense_rows - r0) < kMR ? (a.dense_rows - r0) : kMR;
-#pragma unroll
-            for (uint32_t i = 0u; i < kMR; ++i) {
-                buf[i] = r0 + (i < cnt ? i : 0u);
-            }
-        }
-
-        float acc0[kMR];
-        float acc1[kMR];
-#pragma unroll
-        for (uint32_t i = 0u; i < kMR; ++i) {
-            acc0[i] = 0.0f;
-            acc1[i] = 0.0f;
-        }
-
-        const uint32_t* tb = a.trellis + uint64_t(expert) * a.expert_stride_words + uint64_t(nt) * kTileWords;
-        if (kt_begin < kt_end) {
-            uint32_t w0;
-            uint32_t w1;
-            uint32_t w2;
-            exl3_load_lane<K2>(tb + uint64_t(kt_begin) * kt_step, lc, w0, w1, w2);
-            for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
-                uint32_t n0 = 0u;
-                uint32_t n1 = 0u;
-                uint32_t n2 = 0u;
-                if (kt + 1u < kt_end) {
-                    exl3_load_lane<K2>(tb + uint64_t(kt + 1u) * kt_step, lc, n0, n1, n2);
-                }
-                uint32_t h[4];
-                exl3_decode8<K2>(w0, w1, w2, lc.off, h);
-                const float2   f01 = __half22float2(u32_as_h2(h[0]));  // (k 2q, 2q+1) x col cg
-                const float2   f23 = __half22float2(u32_as_h2(h[1]));  // (k 2q+8, 2q+9) x col cg
-                const float2   f45 = __half22float2(u32_as_h2(h[2]));  // (k 2q, 2q+1) x col cg+8
-                const float2   f67 = __half22float2(u32_as_h2(h[3]));  // (k 2q+8, 2q+9) x col cg+8
-                const uint64_t kb  = uint64_t(kt) * 16u + 2u * q;
-#pragma unroll
-                for (uint32_t i = 0u; i < kMR; ++i) {
-                    if (i < cnt) {
-                        const __half* xr = a.act + uint64_t(buf[i]) * a.k + kb;
-                        const float2  xa = __half22float2(*reinterpret_cast<const __half2*>(xr));
-                        const float2  xc = __half22float2(*reinterpret_cast<const __half2*>(xr + 8));
-                        acc0[i]          = fmaf(xa.x, f01.x, acc0[i]);
-                        acc0[i]          = fmaf(xa.y, f01.y, acc0[i]);
-                        acc0[i]          = fmaf(xc.x, f23.x, acc0[i]);
-                        acc0[i]          = fmaf(xc.y, f23.y, acc0[i]);
-                        acc1[i]          = fmaf(xa.x, f45.x, acc1[i]);
-                        acc1[i]          = fmaf(xa.y, f45.y, acc1[i]);
-                        acc1[i]          = fmaf(xc.x, f67.x, acc1[i]);
-                        acc1[i]          = fmaf(xc.y, f67.y, acc1[i]);
-                    }
-                }
-                w0 = n0;
-                w1 = n1;
-                w2 = n2;
-            }
-        }
-
-#pragma unroll
-        for (uint32_t i = 0u; i < kMR; ++i) {
-            acc0[i] = __fadd_rn(acc0[i], __shfl_xor_sync(kFullMask, acc0[i], 1));
-            acc0[i] = __fadd_rn(acc0[i], __shfl_xor_sync(kFullMask, acc0[i], 2));
-            acc1[i] = __fadd_rn(acc1[i], __shfl_xor_sync(kFullMask, acc1[i], 1));
-            acc1[i] = __fadd_rn(acc1[i], __shfl_xor_sync(kFullMask, acc1[i], 2));
-        }
-        if (q == 0u) {
-#pragma unroll
-            for (uint32_t i = 0u; i < kMR; ++i) {
-                red[warp][i][cg]      = acc0[i];
-                red[warp][i][cg + 8u] = acc1[i];
-            }
-        }
-        __syncthreads();
-        if (threadIdx.x < kMR * 16u) {
-            const uint32_t i = threadIdx.x >> 4;
-            const uint32_t c = threadIdx.x & 15u;
-            if (i < cnt) {
-                uint32_t bi = buf[0];
-#pragma unroll
-                for (uint32_t j = 1u; j < kMR; ++j) {
-                    bi = (j == i) ? buf[j] : bi;
-                }
-                float s = red[0][i][c];
-#pragma unroll
-                for (uint32_t w = 1u; w < kGemvWarps; ++w) {
-                    s = __fadd_rn(s, red[w][i][c]);
-                }
-                a.out[uint64_t(bi) * a.n + uint64_t(nt) * 16u + c] = s;
-            }
+        uint32_t       expert = 0u;
+        uint32_t       buf[MR];
+        const uint32_t cnt = gemv_group<MR>(a.groups, a.dense_rows, g, expert, buf);
+        const uint64_t off = uint64_t(expert) * a.expert_stride_words + uint64_t(nt0) * TileGeom<K2>::kWords;
+        gemv_columns<K2, MR>(a.w1 + off, kTilesPerBlock, cx, lc, a.xa, buf, cnt, red, s_g, nullptr, 0u, a.n);
+        gemv_columns<K2, MR>(a.w3 + off, kTilesPerBlock, cx, lc, a.xb, buf, cnt, red, s_u, nullptr, 0u, a.n);
+        if (cx.warp < cnt) {
+            const uint32_t bi   = pick_buf<MR>(buf, cx.warp);
+            const uint64_t col  = uint64_t(nt0) * 16u + 4u * cx.lane;
+            const uint64_t eidx = uint64_t(expert) * a.n + col;
+            float          gv[4];
+            float          uv[4];
+            load4_f32(s_g + cx.warp * kHad + 4u * cx.lane, gv);
+            load4_f32(s_u + cx.warp * kHad + 4u * cx.lane, uv);
+            swiglu_block(gv, uv, a.svh1 + eidx, a.svh3 + eidx, a.suh2 + eidx, a.limit, a.at + uint64_t(bi) * a.n + col,
+                         cx.lane);
         }
         __syncthreads();
     }
@@ -605,9 +840,9 @@ __global__ void ds41_exl3_unpack_kernel(const uint32_t* trellis, uint16_t* out, 
 }
 
 // Exact-path expert grouping: pairs (row, slot) in ascending pair order are appended to the open group of their
-// expert (<= kMR pairs per group). Deterministic; groups[0] = n_groups. One block of 256 threads.
+// expert (<= cap <= kMR pairs per group; cap = the GEMV's MaxRows). Deterministic; groups[0] = n_groups. 256 threads.
 __launch_bounds__(256)
-__global__ void ds41_exl3_moe_groups_kernel(const int32_t* ids, uint32_t pairs, uint32_t num_experts,
+__global__ void ds41_exl3_moe_groups_kernel(const int32_t* ids, uint32_t pairs, uint32_t num_experts, uint32_t cap,
                                             int32_t* groups) {
     __shared__ int32_t open_g[kMaxExperts];
     __shared__ int32_t open_c[kMaxExperts];
@@ -624,7 +859,7 @@ __global__ void ds41_exl3_moe_groups_kernel(const int32_t* ids, uint32_t pairs, 
                 continue;
             }
             int32_t g = open_g[e];
-            if (g < 0 || open_c[e] >= int32_t(kMR)) {
+            if (g < 0 || open_c[e] >= int32_t(cap)) {
                 g         = ng++;
                 open_g[e] = g;
                 open_c[e] = 0;
@@ -758,14 +993,7 @@ __global__ void ds41_exl3_swiglu_rot_kernel(SwigluArgs a) {
         float          u[4];
         load4_f32(a.gt + bidx, g);
         load4_f32(a.ut + bidx, u);
-        postrot_vals(g, a.svh1 + eidx, lane);
-        postrot_vals(u, a.svh3 + eidx, lane);
-        float act[4];
-#pragma unroll
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            act[i] = swiglu_asym(g[i], u[i], a.limit);
-        }
-        prerot_store(act, a.suh2 + eidx, a.at + bidx, lane);
+        swiglu_block(g, u, a.svh1 + eidx, a.svh3 + eidx, a.suh2 + eidx, a.limit, a.at + bidx, lane);
     }
 }
 
@@ -804,7 +1032,9 @@ __global__ void ds41_exl3_moe_combine_kernel(CombineArgs a) {
             }
             float z[4];
             load4_f32(a.zt + uint64_t(qb) * a.k + col, z);
-            postrot_vals(z, a.svh2 + uint64_t(e) * a.k + col, lane);
+            if (a.rotated == 0u) {
+                postrot_vals(z, a.svh2 + uint64_t(e) * a.k + col, lane);
+            }
 #pragma unroll
             for (uint32_t i = 0u; i < 4u; ++i) {
                 acc[i] = __fadd_rn(acc[i], __fmul_rn(wt, z[i]));
@@ -924,26 +1154,105 @@ cudaError_t launch_postrot(cudaStream_t s, const ex::PostrotArgs& a) {
     return cudaGetLastError();
 }
 
-cudaError_t launch_gemv(cudaStream_t s, uint32_t k2, const ex::GemvArgs& a, uint32_t max_groups) {
-    const uint32_t gy = max_groups == 0u ? 1u : (max_groups < ex::kMaxGridY ? max_groups : ex::kMaxGridY);
-    const dim3     grid(a.n / 16u, gy);
+// Rollback flags: set and not "0" disables. Read on every call (host getenv, ~30 ns; CUDA-graph safe).
+bool env_on(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+
+bool fused_gemv_enabled() noexcept {
+    return !env_on("STATOR_NO_DS41_EXL3_FUSED_GEMV");
+}
+
+// MaxRows of the rows-exact GEMV / exact-path MoE group capacity, from the row count only.
+uint32_t rows_cap(uint32_t rows) noexcept {
+    return rows <= 1u ? 1u : (rows == 2u ? 2u : (rows <= 4u ? 4u : 8u));
+}
+
+uint32_t clamp_grid_y(uint64_t v) noexcept {
+    return v == 0u ? 1u : uint32_t(v < ex::kMaxGridY ? v : ex::kMaxGridY);
+}
+
+// Unfused tile width: widest of 8 / 4 / 2 / 1 nt tiles that still yields >= kTargetCtas CTAs.
+uint32_t pick_ntpc(uint32_t nt_total, uint64_t est_groups) noexcept {
+    uint32_t t = ex::kTilesPerBlock;
+    while (t > 1u && uint64_t(nt_total / t) * est_groups < ex::kTargetCtas) {
+        t >>= 1;
+    }
+    return t;
+}
+
+template <uint32_t K2>
+cudaError_t launch_gemv_k2(cudaStream_t s, uint32_t mr, dim3 grid, const ex::GemvArgs& a) {
+    switch (mr) {
+    case 1u:
+        ex::ds41_exl3_gemv_exact_kernel<K2, 1u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+        break;
+    case 2u:
+        ex::ds41_exl3_gemv_exact_kernel<K2, 2u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+        break;
+    case 4u:
+        ex::ds41_exl3_gemv_exact_kernel<K2, 4u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+        break;
+    default:
+        ex::ds41_exl3_gemv_exact_kernel<K2, 8u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+        break;
+    }
+    return cudaGetLastError();
+}
+
+cudaError_t launch_gemv(cudaStream_t s, uint32_t k2, uint32_t mr, const ex::GemvArgs& a, uint64_t max_groups) {
+    if (a.ntpc == 0u || ((a.n / 16u) % a.ntpc) != 0u || (a.svh != nullptr && a.ntpc != ex::kTilesPerBlock)) {
+        return cudaErrorInvalidValue;
+    }
+    const dim3 grid((a.n / 16u) / a.ntpc, clamp_grid_y(max_groups));
     switch (k2) {
     case 5u:
-        ex::ds41_exl3_gemv_exact_kernel<5u><<<grid, ex::kGemvThreads, 0, s>>>(a);
-        break;
+        return launch_gemv_k2<5u>(s, mr, grid, a);
     case 6u:
-        ex::ds41_exl3_gemv_exact_kernel<6u><<<grid, ex::kGemvThreads, 0, s>>>(a);
-        break;
+        return launch_gemv_k2<6u>(s, mr, grid, a);
     case 10u:
-        ex::ds41_exl3_gemv_exact_kernel<10u><<<grid, ex::kGemvThreads, 0, s>>>(a);
-        break;
+        return launch_gemv_k2<10u>(s, mr, grid, a);
     case 12u:
-        ex::ds41_exl3_gemv_exact_kernel<12u><<<grid, ex::kGemvThreads, 0, s>>>(a);
-        break;
+        return launch_gemv_k2<12u>(s, mr, grid, a);
     default:
         return cudaErrorInvalidValue;
     }
+}
+
+template <uint32_t K2>
+cudaError_t launch_gate_up_k2(cudaStream_t s, uint32_t mr, dim3 grid, const ex::GateUpArgs& a) {
+    switch (mr) {
+    case 1u:
+        ex::ds41_exl3_gate_up_kernel<K2, 1u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+        break;
+    case 2u:
+        ex::ds41_exl3_gate_up_kernel<K2, 2u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+        break;
+    case 4u:
+        ex::ds41_exl3_gate_up_kernel<K2, 4u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+        break;
+    default:
+        ex::ds41_exl3_gate_up_kernel<K2, 8u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+        break;
+    }
     return cudaGetLastError();
+}
+
+cudaError_t launch_gate_up(cudaStream_t s, uint32_t k2, uint32_t mr, const ex::GateUpArgs& a, uint64_t max_groups) {
+    const dim3 grid(a.n / ex::kHad, clamp_grid_y(max_groups));
+    switch (k2) {
+    case 5u:
+        return launch_gate_up_k2<5u>(s, mr, grid, a);
+    case 6u:
+        return launch_gate_up_k2<6u>(s, mr, grid, a);
+    case 10u:
+        return launch_gate_up_k2<10u>(s, mr, grid, a);
+    case 12u:
+        return launch_gate_up_k2<12u>(s, mr, grid, a);
+    default:
+        return cudaErrorInvalidValue;
+    }
 }
 
 cudaError_t launch_unpack(cudaStream_t s, uint32_t k2, const uint32_t* trellis, uint16_t* out, uint32_t k,
@@ -1055,22 +1364,58 @@ MoeMat single_mat(const Exl3MatrixView& w) {
     return m;
 }
 
-cudaError_t run_gemm(cudaStream_t s, bool mma, const MoeMat& w, const __half* act, float* out, const int32_t* groups,
-                     const int32_t* tiles, uint32_t nbuf, uint32_t max_tiles) {
-    if (mma) {
-        return ex::launch_mma_gemm(s, w.k2, w.trellis, w.stride_words, w.k, w.n, act, out, nbuf, tiles, max_tiles);
-    }
+// ---- exact (rows-exact) GEMV dispatch ----------------------------------------------------------------------------
+struct GemvJob {
+    const MoeMat*  w          = nullptr;
+    const __half*  act        = nullptr;
+    const int32_t* groups     = nullptr;  // nullptr: dense rows [0, dense_rows)
+    uint32_t       dense_rows = 0;
+    uint32_t       mr         = 8;
+    uint64_t       est_groups = 1;        // occupancy estimate (never affects bits)
+    uint64_t       max_groups = 1;        // grid.y bound
+};
+
+// Raw columns -> out F32 [*, n] with the widest tile width that keeps >= 48 CTAs.
+cudaError_t exact_gemv_raw(cudaStream_t s, const GemvJob& j, float* out) {
     ex::GemvArgs g{};
-    g.trellis             = w.trellis;
-    g.expert_stride_words = w.stride_words;
-    g.act                 = act;
+    g.trellis             = j.w->trellis;
+    g.expert_stride_words = j.w->stride_words;
+    g.act                 = j.act;
     g.out                 = out;
-    g.groups              = groups;
-    g.k                   = w.k;
-    g.n                   = w.n;
-    g.dense_rows          = nbuf;
-    const uint32_t max_groups = groups != nullptr ? nbuf : (nbuf + ex::kMR - 1u) / ex::kMR;
-    return launch_gemv(s, w.k2, g, max_groups);
+    g.svh                 = nullptr;
+    g.y                   = nullptr;
+    g.groups              = j.groups;
+    g.k                   = j.w->k;
+    g.n                   = j.w->n;
+    g.dense_rows          = j.dense_rows;
+    g.ntpc                = pick_ntpc(j.w->n / 16u, j.est_groups);
+    g.y_f32               = 1u;
+    g.accum               = 0u;
+    return launch_gemv(s, j.w->k2, j.mr, g, j.max_groups);
+}
+
+// Fused 128-column GEMV + postrot(svh[expert]) -> y (BF16 / F32, accum).
+cudaError_t exact_gemv_fused(cudaStream_t s, const GemvJob& j, void* y, bool y_f32, bool accum) {
+    ex::GemvArgs g{};
+    g.trellis             = j.w->trellis;
+    g.expert_stride_words = j.w->stride_words;
+    g.act                 = j.act;
+    g.out                 = nullptr;
+    g.svh                 = j.w->svh;
+    g.y                   = y;
+    g.groups              = j.groups;
+    g.k                   = j.w->k;
+    g.n                   = j.w->n;
+    g.dense_rows          = j.dense_rows;
+    g.ntpc                = ex::kTilesPerBlock;
+    g.y_f32               = y_f32 ? 1u : 0u;
+    g.accum               = accum ? 1u : 0u;
+    return launch_gemv(s, j.w->k2, j.mr, g, j.max_groups);
+}
+
+// FP8 E4M3 prefill operands: runtime flag, device support (sm_89+) and the in-SMEM row quantiser's K bound.
+bool fp8_mma_ok(uint32_t k_max) noexcept {
+    return !env_on("STATOR_NO_DS41_FP8_MMA") && k_max <= ex::mma_fp8_max_k() && ex::mma_fp8_available();
 }
 
 Status run_moe(const char* fn, cudaStream_t s, const MoeRun& r, const MoeMat& w1, const MoeMat& w3,
@@ -1096,6 +1441,7 @@ Status run_moe(const char* fn, cudaStream_t s, const MoeRun& r, const MoeMat& w1
     const int32_t* pob_arg   = nullptr;
     const int32_t* bop_arg   = nullptr;
     uint32_t       max_tiles = (P + ex::mma_tile_rows() - 1u) / ex::mma_tile_rows();
+    const uint32_t cap       = rows_cap(r.rows);
 
     if (r.ids != nullptr) {
         if (r.mma) {
@@ -1107,7 +1453,7 @@ Status run_moe(const char* fn, cudaStream_t s, const MoeRun& r, const MoeMat& w1
             bop_arg   = bop;
             max_tiles = uint32_t(L.max_tiles);
         } else {
-            ex::ds41_exl3_moe_groups_kernel<<<1, 256, 0, s>>>(r.ids, P, r.num_experts, groups);
+            ex::ds41_exl3_moe_groups_kernel<<<1, 256, 0, s>>>(r.ids, P, r.num_experts, cap, groups);
             DS41_EXL3_CUDA_TRY(fn, cudaGetLastError());
             grp_arg = groups;
         }
@@ -1128,9 +1474,6 @@ Status run_moe(const char* fn, cudaStream_t s, const MoeRun& r, const MoeMat& w1
     pa.in_f32      = 0u;
     DS41_EXL3_CUDA_TRY(fn, launch_prerot(s, pa));
 
-    DS41_EXL3_CUDA_TRY(fn, run_gemm(s, r.mma, w1, xa, gt, grp_arg, tiles_arg, P, max_tiles));
-    DS41_EXL3_CUDA_TRY(fn, run_gemm(s, r.mma, w3, xb, ut, grp_arg, tiles_arg, P, max_tiles));
-
     ex::SwigluArgs sa{};
     sa.gt          = gt;
     sa.ut          = ut;
@@ -1145,11 +1488,77 @@ Status run_moe(const char* fn, cudaStream_t s, const MoeRun& r, const MoeMat& w1
     sa.top_k       = r.top_k;
     sa.num_experts = r.num_experts;
     sa.limit       = r.limit;
-    ex::ds41_exl3_swiglu_rot_kernel<<<grid_items(uint64_t(P) * (N / ex::kHad), ex::kRotWarps), ex::kRotThreads, 0,
-                                      s>>>(sa);
-    DS41_EXL3_CUDA_TRY(fn, cudaGetLastError());
+    const uint32_t swiglu_grid = grid_items(uint64_t(P) * (N / ex::kHad), ex::kRotWarps);
 
-    DS41_EXL3_CUDA_TRY(fn, run_gemm(s, r.mma, w2, at, zt, grp_arg, tiles_arg, P, max_tiles));
+    bool rotated = false;  // z~ already post-rotated (fused w2 epilogue)
+    if (r.mma) {
+        // ---- prefill: grouped tensor-core GEMMs (FP8 E4M3 m16n8k32 by default, FP16 m16n8k16 fallback) ----
+        const bool fp8 = fp8_mma_ok(K > N ? K : N);
+        if (fp8) {
+            DS41_EXL3_CUDA_TRY(fn, ex::launch_fp8_rows(s, xa, P, K, nullptr, nullptr));
+            DS41_EXL3_CUDA_TRY(fn, ex::launch_fp8_rows(s, xb, P, K, nullptr, nullptr));
+        }
+        const uint32_t f = fp8 ? 1u : 0u;
+        DS41_EXL3_CUDA_TRY(fn, ex::launch_mma_gemm(s, w1.k2, f, w1.trellis, w1.stride_words, K, N, xa, P, tiles_arg,
+                                                   max_tiles, nullptr, gt, 1u, 0u));
+        DS41_EXL3_CUDA_TRY(fn, ex::launch_mma_gemm(s, w3.k2, f, w3.trellis, w3.stride_words, K, N, xb, P, tiles_arg,
+                                                   max_tiles, nullptr, ut, 1u, 0u));
+        ex::ds41_exl3_swiglu_rot_kernel<<<swiglu_grid, ex::kRotThreads, 0, s>>>(sa);
+        DS41_EXL3_CUDA_TRY(fn, cudaGetLastError());
+        if (fp8) {
+            DS41_EXL3_CUDA_TRY(fn, ex::launch_fp8_rows(s, at, P, N, nullptr, nullptr));
+        }
+        DS41_EXL3_CUDA_TRY(fn, ex::launch_mma_gemm(s, w2.k2, f, w2.trellis, w2.stride_words, N, K, at, P, tiles_arg,
+                                                   max_tiles, w2.svh, zt, 1u, 0u));
+        rotated = true;
+    } else {
+        // ---- decode / verify: rows-exact tile-block GEMVs (bitwise identical fused / unfused) ----
+        const bool routed = r.ids != nullptr;
+        GemvJob    j;
+        j.groups     = grp_arg;
+        j.dense_rows = r.rows;
+        j.mr         = cap;
+        j.max_groups = routed ? uint64_t(P) : (uint64_t(r.rows) + cap - 1u) / cap;
+        j.est_groups = routed ? (P < r.num_experts ? uint64_t(P) : uint64_t(r.num_experts)) : j.max_groups;
+        const bool fused  = fused_gemv_enabled();
+        const bool fus_gu = fused && w1.k2 == w3.k2 && uint64_t(N / ex::kHad) * j.est_groups >= ex::kFusedMinCtas;
+        const bool fus_w2 = fused && uint64_t(K / ex::kHad) * j.est_groups >= ex::kFusedMinCtas;
+        if (fus_gu) {
+            ex::GateUpArgs ga{};
+            ga.w1                  = w1.trellis;
+            ga.w3                  = w3.trellis;
+            ga.expert_stride_words = w1.stride_words;
+            ga.xa                  = xa;
+            ga.xb                  = xb;
+            ga.svh1                = w1.svh;
+            ga.svh3                = w3.svh;
+            ga.suh2                = w2.suh;
+            ga.at                  = at;
+            ga.groups              = grp_arg;
+            ga.k                   = K;
+            ga.n                   = N;
+            ga.dense_rows          = r.rows;
+            ga.limit               = r.limit;
+            DS41_EXL3_CUDA_TRY(fn, launch_gate_up(s, w1.k2, cap, ga, j.max_groups));
+        } else {
+            j.w   = &w1;
+            j.act = xa;
+            DS41_EXL3_CUDA_TRY(fn, exact_gemv_raw(s, j, gt));
+            j.w   = &w3;
+            j.act = xb;
+            DS41_EXL3_CUDA_TRY(fn, exact_gemv_raw(s, j, ut));
+            ex::ds41_exl3_swiglu_rot_kernel<<<swiglu_grid, ex::kRotThreads, 0, s>>>(sa);
+            DS41_EXL3_CUDA_TRY(fn, cudaGetLastError());
+        }
+        j.w   = &w2;
+        j.act = at;
+        if (fus_w2) {
+            DS41_EXL3_CUDA_TRY(fn, exact_gemv_fused(s, j, zt, true, false));
+            rotated = true;
+        } else {
+            DS41_EXL3_CUDA_TRY(fn, exact_gemv_raw(s, j, zt));
+        }
+    }
 
     ex::CombineArgs ca{};
     ca.zt          = zt;
@@ -1163,20 +1572,28 @@ Status run_moe(const char* fn, cudaStream_t s, const MoeRun& r, const MoeMat& w1
     ca.top_k       = r.top_k;
     ca.num_experts = r.num_experts;
     ca.accum       = r.accum ? 1u : 0u;
+    ca.rotated     = rotated ? 1u : 0u;
     ex::ds41_exl3_moe_combine_kernel<<<grid_items(uint64_t(r.rows) * (K / ex::kHad), ex::kRotWarps),
                                        ex::kRotThreads, 0, s>>>(ca);
     DS41_EXL3_CUDA_TRY(fn, cudaGetLastError());
     return Status::Ok();
 }
 
-Status check_moe_common(const char* fn, const BufferView& x_bf16, const BufferView& y_f32, const BufferView& scratch,
-                        uint32_t rows, uint32_t K, uint32_t N, uint32_t top_k, float swiglu_limit) {
-    if (!(swiglu_limit > 0.0f)) {
-        return bad_arg(fn, "swiglu_limit must be > 0");
+// Scalar MoE arguments: validated BEFORE the rows == 0 early return (review-exl3), so a bad limit / size never
+// passes silently on an empty batch.
+Status check_moe_scalars(const char* fn, uint32_t rows, uint32_t top_k, float swiglu_limit) {
+    if (!(swiglu_limit > 0.0f) || !std::isfinite(swiglu_limit)) {
+        return bad_arg(fn, "swiglu_limit must be finite and > 0");
     }
     if (uint64_t(rows) * top_k > 0x3FFFFFFFull) {
         return bad_arg(fn, "rows * top_k too large");
     }
+    return Status::Ok();
+}
+
+Status check_moe_common(const char* fn, const BufferView& x_bf16, const BufferView& y_f32, const BufferView& scratch,
+                        uint32_t rows, uint32_t K, uint32_t N, uint32_t top_k, float swiglu_limit) {
+    DS41_EXL3_TRY(check_moe_scalars(fn, rows, top_k, swiglu_limit));
     DS41_EXL3_TRY(need_buf(fn, "x_bf16", x_bf16, uint64_t(rows) * K * 2u, 16u));
     DS41_EXL3_TRY(need_buf(fn, "y_f32", y_f32, uint64_t(rows) * K * 4u, 16u));
     DS41_EXL3_TRY(need_buf(fn, "scratch", scratch, moe_layout(rows, K, N, top_k).total, 16u));
@@ -1252,11 +1669,47 @@ Status exl3_linear(CudaStream& stream, const BufferView& x_bf16, const Exl3Matri
     DS41_EXL3_TRY(need_buf(fn, "x_bf16", x_bf16, uint64_t(rows) * w.k * 2u, 16u));
     DS41_EXL3_TRY(need_buf(fn, "y_out", y_out, uint64_t(rows) * w.n * (out_is_f32 ? 4u : 2u), 16u));
     DS41_EXL3_TRY(need_buf(fn, "scratch_f16", scratch_f16, uint64_t(rows) * w.k * 2u, 16u));
-    DS41_EXL3_TRY(need_buf(fn, "scratch_f32", scratch_f32, uint64_t(rows) * w.n * 4u, 16u));
 
-    const cudaStream_t s  = cu_stream(stream);
-    __half*            xt = scratch_f16.dev_ptr<__half>();
-    float*             yt = scratch_f32.dev_ptr<float>();
+    const cudaStream_t s     = cu_stream(stream);
+    __half*            xt    = scratch_f16.dev_ptr<__half>();
+    const MoeMat       m     = single_mat(w);
+    const bool         exact = rows <= kMaxTokensPerStep || strict_exact;
+    // Exact path: fused 128-column postrot epilogue when N / 128 >= 24 blocks (a function of N only); otherwise raw
+    // columns in scratch_f32 + postrot. MMA path: postrot always fused into the GEMM epilogue.
+    const bool fused = exact && fused_gemv_enabled() && (w.n / ex::kHad) >= ex::kFusedMinCtas;
+    if (exact && !fused) {
+        DS41_EXL3_TRY(need_buf(fn, "scratch_f32", scratch_f32, uint64_t(rows) * w.n * 4u, 16u));
+    }
+
+    if (!exact) {
+        const bool fp8 = fp8_mma_ok(w.k);
+        if (fp8) {
+            // Fused prerot + per-row E4M3 quantisation straight from x (row r: [scale | .. | q] in scratch_f16).
+            DS41_EXL3_CUDA_TRY(fn, ex::launch_fp8_rows(s, xt, rows, w.k, x_bf16.dev_ptr<const uint16_t>(),
+                                                      w.suh.dev_ptr<const __half>()));
+        } else {
+            ex::PrerotArgs pa{};
+            pa.in          = x_bf16.dev_ptr<const void>();
+            pa.suh_a       = w.suh.dev_ptr<const __half>();
+            pa.suh_b       = nullptr;
+            pa.out_a       = xt;
+            pa.out_b       = nullptr;
+            pa.ids         = nullptr;
+            pa.pair_of_buf = nullptr;
+            pa.k           = w.k;
+            pa.nbuf        = rows;
+            pa.top_k       = 1u;
+            pa.num_experts = 1u;
+            pa.in_f32      = 0u;
+            DS41_EXL3_CUDA_TRY(fn, launch_prerot(s, pa));
+        }
+        DS41_EXL3_CUDA_TRY(fn, ex::launch_mma_gemm(s, w.k2, fp8 ? 1u : 0u, m.trellis, m.stride_words, w.k, w.n, xt,
+                                                   rows, nullptr,
+                                                   (rows + ex::mma_tile_rows() - 1u) / ex::mma_tile_rows(),
+                                                   m.svh, y_out.dev_ptr<void>(), out_is_f32 ? 1u : 0u,
+                                                   accum ? 1u : 0u));
+        return Status::Ok();
+    }
 
     ex::PrerotArgs pa{};
     pa.in          = x_bf16.dev_ptr<const void>();
@@ -1273,10 +1726,20 @@ Status exl3_linear(CudaStream& stream, const BufferView& x_bf16, const Exl3Matri
     pa.in_f32      = 0u;
     DS41_EXL3_CUDA_TRY(fn, launch_prerot(s, pa));
 
-    const MoeMat m    = single_mat(w);
-    const bool   fast = rows > kMaxTokensPerStep && !strict_exact;
-    DS41_EXL3_CUDA_TRY(fn, run_gemm(s, fast, m, xt, yt, nullptr, nullptr, rows,
-                                    (rows + ex::mma_tile_rows() - 1u) / ex::mma_tile_rows()));
+    GemvJob j;
+    j.w          = &m;
+    j.act        = xt;
+    j.groups     = nullptr;
+    j.dense_rows = rows;
+    j.mr         = rows_cap(rows);
+    j.max_groups = (uint64_t(rows) + j.mr - 1u) / j.mr;
+    j.est_groups = 1u;  // tile width from N only
+    if (fused) {
+        DS41_EXL3_CUDA_TRY(fn, exact_gemv_fused(s, j, y_out.dev_ptr<void>(), out_is_f32, accum));
+        return Status::Ok();
+    }
+    float* yt = scratch_f32.dev_ptr<float>();
+    DS41_EXL3_CUDA_TRY(fn, exact_gemv_raw(s, j, yt));
 
     ex::PostrotArgs qa{};
     qa.in      = yt;
@@ -1323,6 +1786,7 @@ Status exl3_moe_routed(CudaStream& stream, const BufferView& x_bf16, const Buffe
     DS41_EXL3_TRY(check_exl3(fn, "w1", w1.trellis, w1.suh, w1.svh, w1.k, w1.n, w1.k2, w1.mul1, E, ex::kHad, true));
     DS41_EXL3_TRY(check_exl3(fn, "w3", w3.trellis, w3.suh, w3.svh, w3.k, w3.n, w3.k2, w3.mul1, E, ex::kHad, true));
     DS41_EXL3_TRY(check_exl3(fn, "w2", w2.trellis, w2.suh, w2.svh, w2.k, w2.n, w2.k2, w2.mul1, E, ex::kHad, true));
+    DS41_EXL3_TRY(check_moe_scalars(fn, rows, top_k, swiglu_limit));
     if (rows == 0u) {
         return Status::Ok();
     }
@@ -1358,6 +1822,7 @@ Status exl3_moe_shared(CudaStream& stream, const BufferView& x_bf16, const Exl3M
     DS41_EXL3_TRY(check_exl3(fn, "w1", w1.trellis, w1.suh, w1.svh, w1.k, w1.n, w1.k2, w1.mul1, 1u, ex::kHad, true));
     DS41_EXL3_TRY(check_exl3(fn, "w3", w3.trellis, w3.suh, w3.svh, w3.k, w3.n, w3.k2, w3.mul1, 1u, ex::kHad, true));
     DS41_EXL3_TRY(check_exl3(fn, "w2", w2.trellis, w2.suh, w2.svh, w2.k, w2.n, w2.k2, w2.mul1, 1u, ex::kHad, true));
+    DS41_EXL3_TRY(check_moe_scalars(fn, rows, 1u, swiglu_limit));
     if (rows == 0u) {
         return Status::Ok();
     }
