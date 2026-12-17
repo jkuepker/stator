@@ -1539,7 +1539,8 @@ cudaError_t exact_gemv_fused(cudaStream_t s, const GemvJob& j, void* y, bool y_f
 
 // FP8 E4M3 prefill operands: runtime flag, device support (sm_89+) and the in-SMEM row quantiser's K bound.
 bool fp8_mma_ok(uint32_t k_max) noexcept {
-    return !env_on("STATOR_NO_DS41_FP8_MMA") && k_max <= ex::mma_fp8_max_k() && ex::mma_fp8_available();
+    return !env_on("STATOR_NO_DS41_FP8_MMA") && k_max <= ex::mma_fp8_max_k() && k_max <= ex::kFp8RowMax &&
+           ex::mma_fp8_available();
 }
 
 Status run_moe(const char* fn, cudaStream_t s, const MoeRun& r, const MoeMat& w1, const MoeMat& w3,
