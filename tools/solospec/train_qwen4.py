@@ -307,7 +307,7 @@ class SoloSpecQwen4GPU(nn.Module):
         self._ple_row_bytes = 0
         self._ple_hd = 0
         self._ple_cache: Dict[int, bytes] = {}
-        self._ple_cache_max = 1_000_000  # <= 128 MB RAM for 1M cached FP8 PLE rows (128 B/row)
+        self._ple_cache_max = 2_500_000  # <= 320 MB RAM for 2.5M cached FP8 PLE rows (128 B/row)
         self._ple_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
         if self.cfg.ple is not None:
             lp = self.cfg.ple.layer_prefix()
@@ -319,6 +319,7 @@ class SoloSpecQwen4GPU(nn.Module):
                 if d_ple.dtype == qref.df.DTypeId.FP8_E4M3:
                     self._ple_fd = os.open(str(self.ws.path), os.O_RDONLY)
                     self._ple_base_off = self.ws._slab(d_ple) + d_ple.data_offset
+                    self._ple_total_rows = int(d_ple.shape[0])
                     self._ple_hd = int(d_ple.shape[1])
                     self._ple_row_bytes = self._ple_hd
                     if hasattr(os, "posix_fadvise"):
@@ -328,7 +329,7 @@ class SoloSpecQwen4GPU(nn.Module):
                             )
                         except OSError:
                             pass
-                    self._ple_pool = concurrent.futures.ThreadPoolExecutor(max_workers=16)
+                    self._ple_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 
         # Dense weights in BF16 on GPU; routed experts stacked per layer [E, N, K] in FP8 (+ scales [E, nb, kb]).
         self.dense: Dict[str, torch.Tensor] = {}
@@ -581,6 +582,62 @@ class SoloSpecQwen4GPU(nn.Module):
     def _hc_write(X: torch.Tensor, y: torch.Tensor, inj: torch.Tensor) -> torch.Tensor:
         return (X.float() + (y[:, None, :].float() * inj[:, :, None].float()).to(torch.bfloat16).float()).to(torch.bfloat16)
 
+    def prefetch_corpus_ple(self, records: Sequence[dict]) -> None:
+        """One-pass sequential 16 MiB streaming scan over the unwired PLE table to cache every unique
+        corpus PLE row in RAM (zero random NFS IOPS during training!)."""
+        g = self.cfg.ple
+        if g is None or self._ple_fd is None:
+            return
+        t0 = time.monotonic()
+        row_chunks: List[np.ndarray] = []
+        for rec in records:
+            ids = rec["prompt_ids"] + rec["completion_ids"]
+            row_chunks.append(ple_pack.ple_row_ids(ids, g, ctx=None).ravel())
+        if not row_chunks:
+            return
+        needed = np.unique(np.concatenate(row_chunks).astype(np.int64))
+        if len(needed) > self._ple_cache_max:
+            needed = needed[: self._ple_cache_max]
+        fd = self._ple_fd
+        base_off = self._ple_base_off
+        rb = self._ple_row_bytes
+        total_rows = self._ple_total_rows
+        chunk_rows = 131072  # 16 MiB sequential reads at 128 B/row
+        cache = self._ple_cache
+
+        if hasattr(os, "posix_fadvise"):
+            try:
+                os.posix_fadvise(fd, base_off, total_rows * rb, os.POSIX_FADV_SEQUENTIAL)
+            except OSError:
+                pass
+        for r0 in range(0, total_rows, chunk_rows):
+            r1 = min(total_rows, r0 + chunk_rows)
+            i0 = int(np.searchsorted(needed, r0, side="left"))
+            i1 = int(np.searchsorted(needed, r1, side="left"))
+            if i0 >= i1:
+                continue
+            off = base_off + r0 * rb
+            nbytes = (r1 - r0) * rb
+            buf = os.pread(fd, nbytes, off)
+            for r_id in needed[i0:i1].tolist():
+                loc = (r_id - r0) * rb
+                cache[r_id] = buf[loc : loc + rb]
+            if hasattr(os, "posix_fadvise"):
+                try:
+                    os.posix_fadvise(fd, off, nbytes, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+        if hasattr(os, "posix_fadvise"):
+            try:
+                os.posix_fadvise(fd, base_off, total_rows * rb, os.POSIX_FADV_RANDOM)
+            except OSError:
+                pass
+        print(
+            f"[PLE-prefetch] Cached {len(cache):,} unique rows ({len(cache) * rb / (1024.0 ** 2):.1f} MiB) "
+            f"in {time.monotonic() - t0:.1f}s (avail={mem_available_gib():.1f} GiB)",
+            flush=True,
+        )
+
     def _ple_gather_gpu(self, ids: Sequence[int], ctx: Optional[Sequence[int]] = None) -> torch.Tensor:
         g = self.cfg.ple
         assert g is not None
@@ -598,7 +655,7 @@ class SoloSpecQwen4GPU(nn.Module):
                 def _read_chunk(chunk: List[int]) -> List[Tuple[int, bytes]]:
                     return [(r, os.pread(fd, rb, base_off + r * rb)) for r in chunk]
 
-                n_workers = min(16, len(missing))
+                n_workers = min(2, len(missing))
                 step = max(1, (len(missing) + n_workers - 1) // n_workers)
                 chunks = [missing[i : i + step] for i in range(0, len(missing), step)]
                 if len(cache) + len(missing) > self._ple_cache_max:
@@ -1083,6 +1140,7 @@ def main() -> int:
         records = load_corpus_records(args.corpus)
         if not records:
             raise RuntimeError(f"No valid records found in {args.corpus}")
+        model.prefetch_corpus_ple(records)
 
     weights = np.array([max(1, len(r["completion_ids"]) - args.block_size) for r in records], dtype=np.float64)
     weights /= weights.sum()
