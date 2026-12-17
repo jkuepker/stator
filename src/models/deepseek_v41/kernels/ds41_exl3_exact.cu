@@ -57,10 +57,18 @@
 //   deterministic stable counting sort of pairs by expert into BM = 64-row tiles (ds41_exl3_mma.cu; FP8 E4M3
 //   m16n8k32 by default, in-place per-row activation quantisation; STATOR_NO_DS41_FP8_MMA=1 -> FP16 m16n8k16).
 //   Shared expert: identical pipeline with E = 1, weight 1.0, scratch = exl3_moe_scratch_bytes(rows, K, N, 1).
+//   Wave 2A prefill scratch diet (MMA path only; decode / verify untouched):
+//     * FP8 for w1 / w3 decided by K, FP8 for w2 decided by N (quantiser and GEMM always agree).
+//     * xa / xb: one fused prerot(suh1, suh3) + per-row E4M3 kernel (x read once per pair, no F16 round trip).
+//     * BF16 scratch (default; STATOR_NO_DS41_EXL3_BF16_MOE_SCRATCH=1 -> wave-1 F32 raw scratch): w1 / w3 epilogues
+//       post-rotate to BF16 g / u; one kernel does SwiGLU + prerot(suh2) (+ E4M3) -> a~; w2 post-rotates to BF16
+//       z~ (routed, combine reads BF16) or straight into F32 y (shared expert, no z~ / combine at all).
+//   All within the existing exl3_moe_scratch_bytes layout (BF16 tensors use the first half of their F32 slots).
 
 #include "dsv41_kernels.hpp"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -111,6 +119,12 @@ cudaError_t launch_mma_gemm(cudaStream_t s, uint32_t k2, uint32_t fp8, const uin
 // itself; else the row is first pre-rotated from x_bf16 [rows, k] with suh (fused prerot). Requires k <= max_k.
 cudaError_t launch_fp8_rows(cudaStream_t s, void* buf, uint32_t rows, uint32_t k, const uint16_t* x_bf16,
                             const __half* suh);
+// Wave 2A fused MoE operand prep: buffer q (pair pair_of_buf[q] or q; row = pair / top_k, e = ids[pair] or 0) gets
+// FP8 rows prerot(x[row], suh1[e]) -> xa[q] and prerot(x[row], suh3[e]) -> xb[q] (same bytes as prerot +
+// launch_fp8_rows). Buffers without a valid pair / expert are left untouched. Requires k <= max_k.
+cudaError_t launch_moe_prerot_fp8(cudaStream_t s, const uint16_t* x_bf16, const int32_t* ids,
+                                  const int32_t* pair_of_buf, uint32_t nbuf, uint32_t top_k, uint32_t num_experts,
+                                  uint32_t k, const __half* suh1, const __half* suh3, void* xa, void* xb);
 bool     mma_fp8_available() noexcept;
 uint32_t mma_fp8_max_k() noexcept;
 uint32_t mma_tile_rows() noexcept;
@@ -683,7 +697,24 @@ struct CombineArgs {
     uint32_t       top_k;
     uint32_t       num_experts;
     uint32_t       accum;
-    uint32_t       rotated;      // z~ already post-rotated by a fused w2 epilogue
+    uint32_t       rotated;      // 0: raw F32 z~; 1: post-rotated F32 (fused w2 epilogue); 2: post-rotated BF16
+};
+
+// Wave 2A prefill gate/up epilogue input: g / u already post-rotated (svh1 / svh3) BF16 [nbuf, n] from the w1 / w3
+// MMA epilogues. Output a~ = prerot(swiglu(g, u), suh2) as F16 rows (row stride 2n B), or (FP8) per-row E4M3 rows
+// [f32 scale | .. | q[n] at byte n] in the m16n8k32 permuted order (== launch_fp8_rows on the F16 row, bitwise).
+struct SwigluBf16Args {
+    const uint16_t* gt;
+    const uint16_t* ut;
+    const __half*   suh2;         // F16 [E, n]
+    uint8_t*        at;
+    const int32_t*  ids;
+    const int32_t*  pair_of_buf;
+    uint32_t        n;
+    uint32_t        nbuf;
+    uint32_t        top_k;
+    uint32_t        num_experts;
+    float           limit;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1030,10 +1061,15 @@ __global__ void ds41_exl3_moe_combine_kernel(CombineArgs a) {
                     continue;
                 }
             }
-            float z[4];
-            load4_f32(a.zt + uint64_t(qb) * a.k + col, z);
-            if (a.rotated == 0u) {
-                postrot_vals(z, a.svh2 + uint64_t(e) * a.k + col, lane);
+            float          z[4];
+            const uint64_t zidx = uint64_t(qb) * a.k + col;
+            if (a.rotated == 2u) {
+                load4_act(a.zt, 0u, zidx, z);  // BF16 [nbuf, k], already post-rotated (prefill MMA epilogue)
+            } else {
+                load4_f32(a.zt + zidx, z);
+                if (a.rotated == 0u) {
+                    postrot_vals(z, a.svh2 + uint64_t(e) * a.k + col, lane);
+                }
             }
 #pragma unroll
             for (uint32_t i = 0u; i < 4u; ++i) {
@@ -1041,6 +1077,94 @@ __global__ void ds41_exl3_moe_combine_kernel(CombineArgs a) {
             }
         }
         *reinterpret_cast<float4*>(yp) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    }
+}
+
+inline constexpr uint32_t kFp8RowMax = 16384u;  // == mma_fp8_max_k() (32 KiB F16 SMEM row)
+inline constexpr float    kE4m3Max   = 448.0f;
+
+// One CTA (256 threads) per buffer q (grid-stride). kFp8: the F16 a~ row is staged in SMEM, then quantised with the
+// exact ds41_exl3_fp8_rows_kernel arithmetic (block amax of the f16 values, scale = amax / 448, q = e4m3_satfinite(
+// f16 * (448 / amax)), permuted k-tiles). Requires n <= kFp8RowMax when kFp8.
+template <bool kFp8>
+__launch_bounds__(256)
+__global__ void ds41_exl3_moe_swiglu_bf16_kernel(SwigluBf16Args a) {
+    __shared__ __align__(16) __half s_x[kFp8 ? kFp8RowMax : 8u];
+    __shared__ float                s_red[kRotWarps];
+    (void)s_x;  // both only used by the FP8 instantiation
+    (void)s_red;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    for (uint32_t q = blockIdx.x; q < a.nbuf; q += gridDim.x) {
+        uint32_t row;
+        uint32_t e;
+        if (!resolve_pair(a.ids, a.pair_of_buf, q, a.top_k, a.num_experts, row, e)) {
+            continue;  // block-uniform
+        }
+        (void)row;
+        float amax = 0.0f;
+        for (uint32_t b = warp; b < a.n / kHad; b += kRotWarps) {
+            const uint32_t col  = b * kHad + 4u * lane;
+            const uint64_t bidx = uint64_t(q) * a.n + col;
+            float          g[4];
+            float          u[4];
+            load4_act(a.gt, 0u, bidx, g);
+            load4_act(a.ut, 0u, bidx, u);
+            float act[4];
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                act[i] = swiglu_asym(g[i], u[i], a.limit);
+            }
+            const __half* suh = a.suh2 + uint64_t(e) * a.n + col;
+            if constexpr (kFp8) {
+                prerot_store(act, suh, s_x + col, lane);
+                const uint2  hv  = *reinterpret_cast<const uint2*>(s_x + col);  // own lanes' values: no barrier
+                const float2 f01 = __half22float2(u32_as_h2(hv.x));
+                const float2 f23 = __half22float2(u32_as_h2(hv.y));
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f01.x), fabsf(f01.y)), fmaxf(fabsf(f23.x), fabsf(f23.y))));
+            } else {
+                prerot_store(act, suh, reinterpret_cast<__half*>(a.at) + bidx, lane);
+            }
+        }
+        (void)amax;  // only read by the FP8 instantiation
+        if constexpr (kFp8) {
+            uint8_t* orow = a.at + uint64_t(q) * 2u * a.n;
+#pragma unroll
+            for (uint32_t m = 16u; m > 0u; m >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(kFullMask, amax, m));
+            }
+            if (lane == 0u) {
+                s_red[warp] = amax;
+            }
+            __syncthreads();
+            float bmax = s_red[0];
+#pragma unroll
+            for (uint32_t w = 1u; w < kRotWarps; ++w) {
+                bmax = fmaxf(bmax, s_red[w]);
+            }
+            const bool  live  = bmax > 0.0f && bmax <= 65504.0f;  // finite, non-zero row
+            const float scale = live ? __fdiv_rn(bmax, kE4m3Max) : 0.0f;
+            const float inv   = live ? __fdiv_rn(kE4m3Max, bmax) : 0.0f;
+            if (tid == 0u) {
+                *reinterpret_cast<float*>(orow) = scale;
+            }
+            for (uint32_t kt = tid; kt < a.n / 16u; kt += kRotThreads) {
+                const __half* xs = s_x + kt * 16u;
+                uint32_t      pk[8];
+#pragma unroll
+                for (uint32_t pi = 0u; pi < 8u; ++pi) {
+                    const uint32_t k0 = 2u * (pi >> 1) + 8u * (pi & 1u);  // 0, 8, 2, 10, 4, 12, 6, 14
+                    const float2   f  = __half22float2(*reinterpret_cast<const __half2*>(xs + k0));
+                    const float2   sv = make_float2(__fmul_rn(f.x, inv), __fmul_rn(f.y, inv));
+                    pk[pi]            = uint32_t(__nv_cvt_float2_to_fp8x2(sv, __NV_SATFINITE, __NV_E4M3));
+                }
+                *reinterpret_cast<uint4*>(orow + a.n + kt * 16u) = make_uint4(
+                    pk[0] | (pk[1] << 16), pk[2] | (pk[3] << 16), pk[4] | (pk[5] << 16), pk[6] | (pk[7] << 16));
+            }
+            __syncthreads();  // s_x / s_red reuse by the next buffer
+        }
     }
 }
 
@@ -1472,7 +1596,18 @@ Status run_moe(const char* fn, cudaStream_t s, const MoeRun& r, const MoeMat& w1
     pa.top_k       = r.top_k;
     pa.num_experts = r.num_experts;
     pa.in_f32      = 0u;
-    DS41_EXL3_CUDA_TRY(fn, launch_prerot(s, pa));
+    // Prefill FP8 operands: w1 / w3 consume K-wide rows (xa / xb), w2 consumes N-wide rows (a~) — decided
+    // independently so the quantised layout and the GEMM kernel always agree, even when only one of K, N exceeds
+    // the quantiser's 16384 bound.
+    const bool fp8_w13 = r.mma && fp8_mma_ok(K);
+    const bool fp8_w2  = r.mma && fp8_mma_ok(N);
+    if (fp8_w13) {
+        // Wave 2A: fused prerot(suh1 / suh3) + per-row E4M3 quantisation, x read once per pair, no F16 round trip.
+        DS41_EXL3_CUDA_TRY(fn, ex::launch_moe_prerot_fp8(s, r.x, r.ids, pob_arg, P, r.top_k, r.num_experts, K, w1.suh,
+                                                         w3.suh, xa, xb));
+    } else {
+        DS41_EXL3_CUDA_TRY(fn, launch_prerot(s, pa));
+    }
 
     ex::SwigluArgs sa{};
     sa.gt          = gt;
@@ -1490,27 +1625,63 @@ Status run_moe(const char* fn, cudaStream_t s, const MoeRun& r, const MoeMat& w1
     sa.limit       = r.limit;
     const uint32_t swiglu_grid = grid_items(uint64_t(P) * (N / ex::kHad), ex::kRotWarps);
 
-    bool rotated = false;  // z~ already post-rotated (fused w2 epilogue)
+    uint32_t rotated = 0u;  // combine input: 0 raw F32, 1 post-rotated F32, 2 post-rotated BF16
     if (r.mma) {
         // ---- prefill: grouped tensor-core GEMMs (FP8 E4M3 m16n8k32 by default, FP16 m16n8k16 fallback) ----
-        const bool fp8 = fp8_mma_ok(K > N ? K : N);
-        if (fp8) {
-            DS41_EXL3_CUDA_TRY(fn, ex::launch_fp8_rows(s, xa, P, K, nullptr, nullptr));
-            DS41_EXL3_CUDA_TRY(fn, ex::launch_fp8_rows(s, xb, P, K, nullptr, nullptr));
+        const uint32_t f13 = fp8_w13 ? 1u : 0u;
+        const uint32_t f2  = fp8_w2 ? 1u : 0u;
+        // Wave 2A BF16 scratch (STATOR_NO_DS41_EXL3_BF16_MOE_SCRATCH=1 -> F32 raw scratch): w1 / w3 epilogues apply
+        // postrot(svh1 / svh3) and store BF16 into the first half of gt / ut; one kernel does SwiGLU + prerot(suh2)
+        // (+ E4M3 quantisation) -> a~; w2's epilogue post-rotates into BF16 z~ (routed) or straight into y (shared).
+        const bool bf16s = !env_on("STATOR_NO_DS41_EXL3_BF16_MOE_SCRATCH");
+        if (bf16s) {
+            DS41_EXL3_CUDA_TRY(fn, ex::launch_mma_gemm(s, w1.k2, f13, w1.trellis, w1.stride_words, K, N, xa, P,
+                                                       tiles_arg, max_tiles, w1.svh, gt, 0u, 0u));
+            DS41_EXL3_CUDA_TRY(fn, ex::launch_mma_gemm(s, w3.k2, f13, w3.trellis, w3.stride_words, K, N, xb, P,
+                                                       tiles_arg, max_tiles, w3.svh, ut, 0u, 0u));
+            ex::SwigluBf16Args sb{};
+            sb.gt          = reinterpret_cast<const uint16_t*>(gt);
+            sb.ut          = reinterpret_cast<const uint16_t*>(ut);
+            sb.suh2        = w2.suh;
+            sb.at          = reinterpret_cast<uint8_t*>(at);
+            sb.ids         = r.ids;
+            sb.pair_of_buf = pob_arg;
+            sb.n           = N;
+            sb.nbuf        = P;
+            sb.top_k       = r.top_k;
+            sb.num_experts = r.num_experts;
+            sb.limit       = r.limit;
+            const uint32_t grid = P < 65535u ? P : 65535u;
+            if (fp8_w2) {
+                ex::ds41_exl3_moe_swiglu_bf16_kernel<true><<<grid, ex::kRotThreads, 0, s>>>(sb);
+            } else {
+                ex::ds41_exl3_moe_swiglu_bf16_kernel<false><<<grid, ex::kRotThreads, 0, s>>>(sb);
+            }
+            DS41_EXL3_CUDA_TRY(fn, cudaGetLastError());
+            if (r.ids == nullptr) {
+                // Shared expert (one expert, weight 1.0, buffer == row): w2 epilogue writes / accumulates y directly
+                // in F32 (y = (accum ? y : 0) + z, the same single __fadd_rn as the combine kernel); no z~ round trip.
+                DS41_EXL3_CUDA_TRY(fn, ex::launch_mma_gemm(s, w2.k2, f2, w2.trellis, w2.stride_words, N, K, at, P,
+                                                           nullptr, max_tiles, w2.svh, r.y, 1u, r.accum ? 1u : 0u));
+                return Status::Ok();
+            }
+            DS41_EXL3_CUDA_TRY(fn, ex::launch_mma_gemm(s, w2.k2, f2, w2.trellis, w2.stride_words, N, K, at, P,
+                                                       tiles_arg, max_tiles, w2.svh, zt, 0u, 0u));
+            rotated = 2u;
+        } else {
+            DS41_EXL3_CUDA_TRY(fn, ex::launch_mma_gemm(s, w1.k2, f13, w1.trellis, w1.stride_words, K, N, xa, P,
+                                                       tiles_arg, max_tiles, nullptr, gt, 1u, 0u));
+            DS41_EXL3_CUDA_TRY(fn, ex::launch_mma_gemm(s, w3.k2, f13, w3.trellis, w3.stride_words, K, N, xb, P,
+                                                       tiles_arg, max_tiles, nullptr, ut, 1u, 0u));
+            ex::ds41_exl3_swiglu_rot_kernel<<<swiglu_grid, ex::kRotThreads, 0, s>>>(sa);
+            DS41_EXL3_CUDA_TRY(fn, cudaGetLastError());
+            if (fp8_w2) {
+                DS41_EXL3_CUDA_TRY(fn, ex::launch_fp8_rows(s, at, P, N, nullptr, nullptr));
+            }
+            DS41_EXL3_CUDA_TRY(fn, ex::launch_mma_gemm(s, w2.k2, f2, w2.trellis, w2.stride_words, N, K, at, P,
+                                                       tiles_arg, max_tiles, w2.svh, zt, 1u, 0u));
+            rotated = 1u;
         }
-        const uint32_t f = fp8 ? 1u : 0u;
-        DS41_EXL3_CUDA_TRY(fn, ex::launch_mma_gemm(s, w1.k2, f, w1.trellis, w1.stride_words, K, N, xa, P, tiles_arg,
-                                                   max_tiles, nullptr, gt, 1u, 0u));
-        DS41_EXL3_CUDA_TRY(fn, ex::launch_mma_gemm(s, w3.k2, f, w3.trellis, w3.stride_words, K, N, xb, P, tiles_arg,
-                                                   max_tiles, nullptr, ut, 1u, 0u));
-        ex::ds41_exl3_swiglu_rot_kernel<<<swiglu_grid, ex::kRotThreads, 0, s>>>(sa);
-        DS41_EXL3_CUDA_TRY(fn, cudaGetLastError());
-        if (fp8) {
-            DS41_EXL3_CUDA_TRY(fn, ex::launch_fp8_rows(s, at, P, N, nullptr, nullptr));
-        }
-        DS41_EXL3_CUDA_TRY(fn, ex::launch_mma_gemm(s, w2.k2, f, w2.trellis, w2.stride_words, N, K, at, P, tiles_arg,
-                                                   max_tiles, w2.svh, zt, 1u, 0u));
-        rotated = true;
     } else {
         // ---- decode / verify: rows-exact tile-block GEMVs (bitwise identical fused / unfused) ----
         const bool routed = r.ids != nullptr;
@@ -1554,7 +1725,7 @@ Status run_moe(const char* fn, cudaStream_t s, const MoeRun& r, const MoeMat& w1
         j.act = at;
         if (fus_w2) {
             DS41_EXL3_CUDA_TRY(fn, exact_gemv_fused(s, j, zt, true, false));
-            rotated = true;
+            rotated = 1u;
         } else {
             DS41_EXL3_CUDA_TRY(fn, exact_gemv_raw(s, j, zt));
         }
@@ -1572,7 +1743,7 @@ Status run_moe(const char* fn, cudaStream_t s, const MoeRun& r, const MoeMat& w1
     ca.top_k       = r.top_k;
     ca.num_experts = r.num_experts;
     ca.accum       = r.accum ? 1u : 0u;
-    ca.rotated     = rotated ? 1u : 0u;
+    ca.rotated     = rotated;
     ex::ds41_exl3_moe_combine_kernel<<<grid_items(uint64_t(r.rows) * (K / ex::kHad), ex::kRotWarps),
                                        ex::kRotThreads, 0, s>>>(ca);
     DS41_EXL3_CUDA_TRY(fn, cudaGetLastError());

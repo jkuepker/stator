@@ -1775,6 +1775,7 @@ void test_invalid_args() {
 // =================================================================================================================
 constexpr const char* kNoFusedEnv = "STATOR_NO_DS41_EXL3_FUSED_GEMV";
 constexpr const char* kNoFp8Env   = "STATOR_NO_DS41_FP8_MMA";
+constexpr const char* kNoBf16Env  = "STATOR_NO_DS41_EXL3_BF16_MOE_SCRATCH";
 
 // Scoped setenv / unsetenv (value == nullptr unsets); restores the previous state.
 class EnvGuard {
@@ -2131,6 +2132,7 @@ void test_fp8_mma() {
             std::vector<float>       y16;
             {
                 EnvGuard g(kNoFp8Env, "1");
+                EnvGuard g2(kNoBf16Env, "1");  // wave-1 F32 scratch: keeps the tight FP16 tolerance below
                 y16 = routed_call(d1, d3, d2, in, 0u, rows, c.top_k, false, &ok16, "fp16 routed");
             }
             std::vector<double> sd(ys.begin(), ys.end());
@@ -2289,6 +2291,239 @@ void bench_moe(const char* name, uint32_t experts, const std::vector<uint32_t>& 
     }
 }
 
+// =================================================================================================================
+// Wave 2A: prefill MoE scratch diet (fused prerot + FP8 quant, BF16 post-rotated g / u / z~, shared w2 -> y)
+// =================================================================================================================
+struct ScratchMode {
+    const char* name;
+    bool        fp8;   // STATOR_NO_DS41_FP8_MMA unset
+    bool        bf16;  // STATOR_NO_DS41_EXL3_BF16_MOE_SCRATCH unset
+};
+constexpr ScratchMode kScratchModes[4] = {
+    {"FP8+BF16 (default)", true, true},
+    {"FP8+F32", true, false},
+    {"FP16+BF16", false, true},
+    {"FP16+F32", false, false},
+};
+
+// Accuracy bound of a prefill mode vs strict_exact (FP8: E4M3 error budget; FP16+BF16: + ~0.2 % rms BF16 g/u/z~
+// rounding; FP16+F32: the wave-0 FP16 MMA tolerance).
+bool mode_ok(const ScratchMode& m, const Cmp& c, double cos) {
+    if (m.fp8) {
+        return c.rel_l2 <= 0.11 && cos >= 0.993;
+    }
+    if (m.bf16) {
+        return c.rel_l2 <= 8e-3 && cos >= 0.99995;
+    }
+    return cmp_ok(c, 2e-3, 2e-2);
+}
+
+// Skewed routing: expert 0 in slot 0 of every row (> 64 tokens), expert 1 only in row 5 (1 token), expert E-1 never
+// (0 tokens), row 3 carries invalid ids -1 and E + 5; other slots distinct in [2, E-2].
+MoeIn skewed_routing(Rng& r, uint32_t E, uint32_t top_k, uint32_t rows, uint32_t K) {
+    MoeIn in;
+    in.x = rand_bf16(r, size_t(rows) * K, -1.0, 1.0);
+    in.ids.resize(size_t(rows) * top_k);
+    in.wts.resize(size_t(rows) * top_k);
+    for (uint32_t row = 0; row < rows; ++row) {
+        int32_t* ids = in.ids.data() + size_t(row) * top_k;
+        ids[0]       = 0;
+        for (uint32_t s = 1; s < top_k; ++s) {
+            ids[s] = int32_t(2u + (row + s) % (E - 3u));
+        }
+        if (row == 5u && top_k > 1u) {
+            ids[1] = 1;
+        }
+        if (row == 3u && top_k > 2u) {
+            ids[1] = -1;
+            ids[2] = int32_t(E + 5u);
+        }
+        double sum = 0.0;
+        for (uint32_t s = 0; s < top_k; ++s) {
+            in.wts[size_t(row) * top_k + s] = float(r.unif(0.2, 1.0));
+            sum += double(in.wts[size_t(row) * top_k + s]);
+        }
+        for (uint32_t s = 0; s < top_k; ++s) {
+            in.wts[size_t(row) * top_k + s] = float(1.5 * double(in.wts[size_t(row) * top_k + s]) / sum);
+        }
+    }
+    return in;
+}
+
+void test_moe_bf16_scratch() {
+    section("Wave 2A prefill MoE scratch: 4 modes {FP8, FP16} x {BF16 fused, F32 rollback} vs strict_exact");
+    Rng            r(0x2A5C2A7CULL);
+    const uint32_t K2s[4] = {5u, 6u, 10u, 12u};
+    const uint32_t K = 384u, N = 256u, E = 10u, top_k = 6u, max_rows = 129u;
+    for (uint32_t ki = 0; ki < 4u; ++ki) {
+        const uint32_t k2  = K2s[ki];
+        const uint32_t k2b = K2s[(ki + 1u) % 4u];  // w2 at a different bit-width (mixed bpw)
+        // ---- routed ----
+        std::vector<HostMat> b1 = make_bank(r, E, K, N, k2, 0.05, 0.2);
+        std::vector<HostMat> b3 = make_bank(r, E, K, N, k2, 0.05, 0.2);
+        std::vector<HostMat> b2 = make_bank(r, E, N, K, k2b, 0.05, 0.2);
+        DevBank              d1 = upload_bank(b1);
+        DevBank              d3 = upload_bank(b3);
+        DevBank              d2 = upload_bank(b2);
+        MoeIn                in = skewed_routing(r, E, top_k, max_rows, K);
+        std::vector<float>   y0(size_t(max_rows) * K);
+        for (auto& v : y0) {
+            v = float(r.unif(-1.0, 1.0));
+        }
+        // ---- shared (5 bpw-like: w1 / w3 at k2, w2 at k2b) ----
+        HostMat s1 = make_mat(r, K, N, k2, 0.5, 1.5, 0.05, 0.2);
+        HostMat s3 = make_mat(r, K, N, k2, 0.5, 1.5, 0.05, 0.2);
+        HostMat s2 = make_mat(r, N, K, k2b, 0.5, 1.5, 0.05, 0.2);
+        DevMat  e1 = upload_mat(s1);
+        DevMat  e3 = upload_mat(s3);
+        DevMat  e2 = upload_mat(s2);
+        for (uint32_t kind = 0; kind < 2u; ++kind) {
+            const bool routed = kind == 0u;
+            for (uint32_t rows : {16u, 33u, 64u, 129u}) {
+                bool        all_ok = true;
+                std::string worst;
+                double      worst_rel[4] = {0.0, 0.0, 0.0, 0.0};
+                double      bf_vs_f32    = 0.0;
+                for (uint32_t acc = 0; acc < 2u; ++acc) {
+                    const std::vector<float>* y0p  = acc != 0u ? &y0 : nullptr;
+                    auto                      call = [&](bool strict, bool* ok) {
+                        return routed ? routed_call(d1, d3, d2, in, 0u, rows, top_k, strict, ok, "w2a routed", y0p)
+                                                           : shared_call(e1, e3, e2, in.x, rows, strict, 10.0f, ok, "w2a shared", y0p);
+                    };
+                    bool                      oks;
+                    const std::vector<float>  ys = call(true, &oks);
+                    std::vector<double>       sd(ys.begin(), ys.end());
+                    all_ok = all_ok && oks;
+                    std::vector<float> ymode[4];
+                    for (uint32_t mi = 0; mi < 4u; ++mi) {
+                        const ScratchMode& m = kScratchModes[mi];
+                        EnvGuard           g1(kNoFp8Env, m.fp8 ? nullptr : "1");
+                        EnvGuard           g2(kNoBf16Env, m.bf16 ? nullptr : "1");
+                        bool               okm;
+                        ymode[mi]       = call(false, &okm);
+                        const Cmp    cm = compare(sd.data(), ymode[mi].data(), sd.size());
+                        const double cs = cosine(sd.data(), ymode[mi].data(), sd.size());
+                        worst_rel[mi]   = std::max(worst_rel[mi], cm.rel_l2);
+                        if (!(okm && mode_ok(m, cm, cs))) {
+                            all_ok = false;
+                            worst  = std::string(m.name) + (acc != 0u ? " (accum)" : "");
+                        }
+                    }
+                    // FP16 + BF16 scratch vs FP16 + F32 scratch: only BF16 rounding of g / u / z~ separates them.
+                    std::vector<double> fd(ymode[3].begin(), ymode[3].end());
+                    bf_vs_f32 = std::max(bf_vs_f32, compare(fd.data(), ymode[2].data(), fd.size()).rel_l2);
+                    // Decode / verify path untouched by the prefill flags: strict results bitwise equal under both
+                    // rollback flags.
+                    if (rows == 33u) {
+                        EnvGuard                 g1(kNoFp8Env, "1");
+                        EnvGuard                 g2(kNoBf16Env, "1");
+                        bool                     ok2;
+                        const std::vector<float> ys2 = call(true, &ok2);
+                        if (!(ok2 && bits_equal(ys.data(), ys2.data(), ys.size()))) {
+                            all_ok = false;
+                            worst  = "strict path changed by prefill rollback flags";
+                        }
+                    }
+                }
+                all_ok = all_ok && bf_vs_f32 <= 8e-3;
+                report(all_ok,
+                       "%s K2=%u/%u rows=%u (accum 0/1, skewed%s): rel_l2 vs strict FP8+BF16 %.3e, FP8+F32 %.3e, "
+                       "FP16+BF16 %.2e, FP16+F32 %.2e; BF16 vs F32 scratch %.2e%s%s",
+                       routed ? "routed" : "shared", k2, k2b, rows, routed ? ", ids -1 / E+5" : "", worst_rel[0],
+                       worst_rel[1], worst_rel[2], worst_rel[3], bf_vs_f32, worst.empty() ? "" : " FAIL: ",
+                       worst.c_str());
+            }
+        }
+    }
+
+    // Mixed (K, N) FP8 eligibility: FP8 for w1 / w3 follows K, FP8 for w2 follows N (quantiser == GEMM kernel).
+    struct Mixed {
+        uint32_t    k;
+        uint32_t    n;
+        const char* what;
+    };
+    const Mixed mixed[2] = {{16512u, 128u, "K=16512 > 16384 (w1/w3 FP16), N=128 (w2 FP8)"},
+                            {128u, 16512u, "K=128 (w1/w3 FP8), N=16512 > 16384 (w2 FP16)"}};
+    for (const Mixed& mx : mixed) {
+        const uint32_t       Em = 4u, tk = 2u, rows = 16u;
+        const MoeCfg         c{"mixed", mx.k, mx.n, Em, tk, 5u, 5u, 5u, 0u, true};
+        std::vector<HostMat> b1 = make_bank(r, Em, mx.k, mx.n, 5u, 0.05, 0.2);
+        std::vector<HostMat> b3 = make_bank(r, Em, mx.k, mx.n, 5u, 0.05, 0.2);
+        std::vector<HostMat> b2 = make_bank(r, Em, mx.n, mx.k, 5u, 0.05, 0.2);
+        DevBank              d1 = upload_bank(b1);
+        DevBank              d3 = upload_bank(b3);
+        DevBank              d2 = upload_bank(b2);
+        MoeIn                in = make_routing(r, c, rows, rand_bf16(r, size_t(rows) * mx.k, -1.0, 1.0));
+        bool                     oks;
+        bool                     okd;
+        bool                     okf;
+        const std::vector<float> ys = routed_call(d1, d3, d2, in, 0u, rows, tk, true, &oks, "mixed strict");
+        const std::vector<float> yd = routed_call(d1, d3, d2, in, 0u, rows, tk, false, &okd, "mixed default");
+        std::vector<float>       yf;
+        {
+            EnvGuard g(kNoBf16Env, "1");
+            yf = routed_call(d1, d3, d2, in, 0u, rows, tk, false, &okf, "mixed f32 scratch");
+        }
+        std::vector<double> sd(ys.begin(), ys.end());
+        const Cmp           cd = compare(sd.data(), yd.data(), sd.size());
+        const Cmp           cf = compare(sd.data(), yf.data(), sd.size());
+        const double        cs = cosine(sd.data(), yd.data(), sd.size());
+        report(oks && okd && okf && cd.rel_l2 <= 0.11 && cs >= 0.993 && cf.rel_l2 <= 0.11,
+               "%s: default rel_l2 %.3e cos %.5f, F32-scratch rel_l2 %.3e (no layout / kernel FP8 mismatch)", mx.what,
+               cd.rel_l2, cs, cf.rel_l2);
+    }
+}
+
+// End-to-end prefill MoE, 4 modes. rows=4096, K=5120, N=1024, E=128, top_k=12, 2.5 bpw:
+// banks 3 x 210 MB = 629 MB, scratch exl3_moe_scratch_bytes = ~1.51 GB, x / y / ids ~ 125 MB => ~2.27 GB peak,
+// allocated here and released when this function returns (all earlier bench buffers are already freed).
+void bench_moe_wave2a() {
+    const uint32_t rows = 4096u, K = 5120u, N = 1024u, E = 128u, top_k = 12u, k2 = 5u;
+    section("--bench: wave 2A prefill MoE scratch (rows=4096 K=5120 N=1024 E=128 top_k=12 2.5bpw)");
+    const uint64_t need = 3ull * E * K * N * k2 / 16u + dk::exl3_moe_scratch_bytes(rows, K, N, top_k) +
+                          uint64_t(rows) * K * 6u + uint64_t(rows) * top_k * 8u;
+    std::printf("  peak allocation ~%.2f GiB\n", double(need) / (1024.0 * 1024.0 * 1024.0));
+    DevMat               w1 = bench_mat(K, N, k2, E, 0x2A1ULL);
+    DevMat               w3 = bench_mat(K, N, k2, E, 0x2A3ULL);
+    DevMat               w2 = bench_mat(N, K, k2, E, 0x2A2ULL);
+    Rng                  r(0x2AB3ULL);
+    std::vector<int32_t> ids(size_t(rows) * top_k);
+    std::vector<float>   wts(ids.size(), 0.125f);
+    for (uint32_t row = 0; row < rows; ++row) {
+        const uint32_t base = r.below(E);
+        for (uint32_t s = 0; s < top_k; ++s) {
+            ids[size_t(row) * top_k + s] = int32_t((base + s * (E / top_k)) % E);  // distinct per row
+        }
+    }
+    Buf            x  = upload(rand_bf16(r, size_t(rows) * K, -1.0, 1.0));
+    Buf            ib = upload(ids);
+    Buf            wb = upload(wts);
+    Buf            y  = make_buf(uint64_t(rows) * K * 4u);
+    Buf            sc = make_buf(dk::exl3_moe_scratch_bytes(rows, K, N, top_k));
+    const double   bytes = 3.0 * E * K * N * k2 / 16.0;
+    const double   flops = 2.0 * 3.0 * rows * top_k * double(K) * N;
+    double         base_ms = 0.0;
+    for (uint32_t mi = 0; mi < 4u; ++mi) {
+        const ScratchMode& m = kScratchModes[mi];
+        EnvGuard           g1(kNoFp8Env, m.fp8 ? nullptr : "1");
+        EnvGuard           g2(kNoBf16Env, m.bf16 ? nullptr : "1");
+        const double       ms = time_ms(
+            [&] {
+                return dk::exl3_moe_routed(*g_gpu->stream, x.view(), ib.view(), wb.view(), bank_view(w1, E),
+                                           bank_view(w3, E), bank_view(w2, E), y.view(), sc.view(), rows, top_k,
+                                           dsv::kSwigluLimit, false, false);
+            },
+            3u);
+        if (mi == 0u) {
+            base_ms = ms;
+        }
+        bench_line(m.name, rows, ms, bytes, flops);
+        if (mi != 0u && base_ms > 0.0) {
+            std::printf("    default is %.2fx faster than %s\n", ms / base_ms, m.name);
+        }
+    }
+}
+
 void run_bench() {
     section("--bench: EXL3 decode / verify (rows-exact tile-block GEMV)");
     bench_linear("linear 2.5bpw 5120->1152", 5120u, 1152u, 5u, {1u, 6u});
@@ -2307,6 +2542,7 @@ void run_bench() {
         bench_linear("head 6bpw 5120->64640 (BF16 out)", 5120u, 64640u, 12u, {4096u});
         bench_moe("moe_routed 2.5bpw E=32 top6 5120x1152", 32u, {512u});
     }
+    bench_moe_wave2a();
 }
 
 } // namespace
@@ -2349,6 +2585,7 @@ int main(int argc, char** argv) {
                 // CI may export rollback flags; run with them cleared (restored at scope exit).
                 EnvGuard clear_fused(kNoFusedEnv, nullptr);
                 EnvGuard clear_fp8(kNoFp8Env, nullptr);
+                EnvGuard clear_bf16(kNoBf16Env, nullptr);
                 if (bench) {
                     run_bench();
                 } else {
@@ -2357,8 +2594,10 @@ int main(int argc, char** argv) {
                     test_unpack_all_states();
                     test_rotations();
                     {
-                        // Wave-0 suites keep their tight FP16-MMA prefill tolerances; FP8 has its own suite below.
+                        // Wave-0 suites keep their tight FP16-MMA / F32-scratch prefill tolerances; FP8 and the
+                        // wave-2A BF16 scratch have their own suites below.
                         EnvGuard fp16(kNoFp8Env, "1");
+                        EnvGuard f32s(kNoBf16Env, "1");
                         test_linear();
                         test_swiglu_limit();
                         test_moe_routed();
@@ -2368,6 +2607,7 @@ int main(int argc, char** argv) {
                     test_fused_gemv_equivalence();
                     test_moe_fused_equivalence();
                     test_fp8_mma();
+                    test_moe_bf16_scratch();
                 }
                 code = g_failures != 0 ? 1 : 0;
             }

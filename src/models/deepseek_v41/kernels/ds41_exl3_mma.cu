@@ -23,6 +23,9 @@
 //     acc * s_r in the epilogue. Expected error vs FP16: rel_l2 ~3.8 %, cos ~0.9993 per GEMM (E4M3 3-bit mantissa).
 //   * Epilogue: raw F32 C, or (svh != nullptr) fused postrot: the 64 x 128 tile goes through SMEM in two 32-row
 //     sweeps, each warp runs FWHT_128 * svh[expert] on 4 rows and stores BF16 / F32 (+ accum) directly.
+// Wave 2A: ds41_exl3_moe_prerot_fp8_kernel fuses the MoE prerot(suh1 / suh3) with the per-row E4M3 quantisation
+// (shared device helpers with ds41_exl3_fp8_rows_kernel => identical bytes); mma_fp8_available() also checks that
+// the FP8 GEMM was compiled for an sm_89+ target.
 // Grouped MoE: tiles[0] = count, then (expert, start, count <= BM) records from the deterministic bucketing kernel in
 // ds41_exl3_exact.cu; A / C rows [start, start + count) are contiguous (buffers sorted by expert).
 
@@ -44,6 +47,9 @@ cudaError_t launch_mma_gemm(cudaStream_t s, uint32_t k2, uint32_t fp8, const uin
                             uint32_t c_accum);
 cudaError_t launch_fp8_rows(cudaStream_t s, void* buf, uint32_t rows, uint32_t k, const uint16_t* x_bf16,
                             const __half* suh);
+cudaError_t launch_moe_prerot_fp8(cudaStream_t s, const uint16_t* x_bf16, const int32_t* ids,
+                                  const int32_t* pair_of_buf, uint32_t nbuf, uint32_t top_k, uint32_t num_experts,
+                                  uint32_t k, const __half* suh1, const __half* suh3, void* xa, void* xb);
 bool     mma_fp8_available() noexcept;
 uint32_t mma_fp8_max_k() noexcept;
 uint32_t mma_tile_rows() noexcept;
@@ -501,6 +507,7 @@ __global__ void ds41_exl3_mma_gemm_kernel(MmaGemmArgs p) {
             for (uint32_t h = 0u; h < 2u; ++h) {
                 const uint32_t rl = mi * 16u + g + 8u * h;
                 sc[mi][h]         = 1.0f;
+                (void)rl;  // only read by the FP8 instantiation
                 if constexpr (kFp8) {
                     if (rl < cnt) {
                         sc[mi][h] = *reinterpret_cast<const float*>(arow + uint64_t(rl) * a_stride);
@@ -579,10 +586,79 @@ __global__ void ds41_exl3_mma_gemm_kernel(MmaGemmArgs p) {
 // and a CTA only touches its own row); else source = f16(FWHT(x * suh) / sqrt(128)) (fused prerot, same math as
 // exl3_prerotate). grid-stride over rows, 256 threads, k <= kFp8MaxK.
 // =================================================================================================================
+// Pre-rotates one BF16 row into SMEM: s_x = f16(FWHT(x * suh) / sqrt(128)) (same op sequence as exl3_prerotate).
+// Warp-strided over the k / 128 Hadamard blocks; returns this lane's |s_x| max. No barrier.
+__device__ __forceinline__ float mma_prerot_row_smem(const uint16_t* xrow, const __half* suh, uint32_t k, __half* s_x,
+                                                     uint32_t lane, uint32_t warp) {
+    float amax = 0.0f;
+    for (uint32_t b = warp; b < k / 128u; b += kWarps) {
+        const uint32_t col = b * 128u + 4u * lane;
+        const uint2    xv  = *reinterpret_cast<const uint2*>(xrow + col);
+        float          s[4];
+        mma_load4_h(suh + col, s);
+        float v[4] = {__uint_as_float(xv.x << 16), __uint_as_float(xv.x & 0xFFFF0000u), __uint_as_float(xv.y << 16),
+                      __uint_as_float(xv.y & 0xFFFF0000u)};
+#pragma unroll
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            v[e] = __fmul_rn(v[e], s[e]);
+        }
+        mma_fwht128(v, lane);
+        const __half2 o01 = __floats2half2_rn(__fmul_rn(v[0], kInvSqrt128), __fmul_rn(v[1], kInvSqrt128));
+        const __half2 o23 = __floats2half2_rn(__fmul_rn(v[2], kInvSqrt128), __fmul_rn(v[3], kInvSqrt128));
+        *reinterpret_cast<uint2*>(s_x + col) = make_uint2(mma_h2u(o01), mma_h2u(o23));
+        const float2 f01 = __half22float2(o01);
+        const float2 f23 = __half22float2(o23);
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f01.x), fabsf(f01.y)), fmaxf(fabsf(f23.x), fabsf(f23.y))));
+    }
+    return amax;
+}
+
+// Block-wide finish of one quantised row: reduce the lanes' amax, write [f32 scale | .. | e4m3 q[k] at byte k] with
+// the m16n8k32 permuted k-tile order. Starts with a barrier (s_x complete, all source reads done before any write)
+// and ends with one (s_x / s_red reusable). MUST be called by all 256 threads.
+__device__ __forceinline__ void mma_quant_row(uint8_t* row, uint32_t k, const __half* s_x, float amax, float* s_red,
+                                              uint32_t tid) {
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+#pragma unroll
+    for (uint32_t m = 16u; m > 0u; m >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(kFullMask, amax, m));
+    }
+    if (lane == 0u) {
+        s_red[warp] = amax;
+    }
+    __syncthreads();
+    float bmax = s_red[0];
+#pragma unroll
+    for (uint32_t w = 1u; w < kWarps; ++w) {
+        bmax = fmaxf(bmax, s_red[w]);
+    }
+    const bool  live  = bmax > 0.0f && bmax <= 65504.0f;  // finite, non-zero row
+    const float scale = live ? __fdiv_rn(bmax, kE4m3Max) : 0.0f;
+    const float inv   = live ? __fdiv_rn(kE4m3Max, bmax) : 0.0f;
+    if (tid == 0u) {
+        *reinterpret_cast<float*>(row) = scale;
+    }
+    for (uint32_t kt = tid; kt < k / 16u; kt += kThreads) {
+        const __half* xs = s_x + kt * 16u;
+        uint32_t      pk[8];
+#pragma unroll
+        for (uint32_t pi = 0u; pi < 8u; ++pi) {
+            const uint32_t k0 = 2u * (pi >> 1) + 8u * (pi & 1u);  // pi(2 pi_index): 0, 8, 2, 10, 4, 12, 6, 14
+            const float2   f  = __half22float2(*reinterpret_cast<const __half2*>(xs + k0));
+            const float2   sv = make_float2(__fmul_rn(f.x, inv), __fmul_rn(f.y, inv));
+            pk[pi]            = uint32_t(__nv_cvt_float2_to_fp8x2(sv, __NV_SATFINITE, __NV_E4M3));
+        }
+        *reinterpret_cast<uint4*>(row + k + kt * 16u) =
+            make_uint4(pk[0] | (pk[1] << 16), pk[2] | (pk[3] << 16), pk[4] | (pk[5] << 16), pk[6] | (pk[7] << 16));
+    }
+    __syncthreads();
+}
+
 __launch_bounds__(256)
 __global__ void ds41_exl3_fp8_rows_kernel(uint8_t* buf, uint32_t rows, uint32_t k, const uint16_t* x_bf16,
                                           const __half* suh) {
-    __shared__ __align__(16) __half s_x[kFp8MaxK];
+    __shared__ __align__(16) __half s_x[kFp8MaxK];  // 32 KiB
     __shared__ float                s_red[kWarps];
 
     const uint32_t tid  = threadIdx.x;
@@ -592,25 +668,7 @@ __global__ void ds41_exl3_fp8_rows_kernel(uint8_t* buf, uint32_t rows, uint32_t 
         uint8_t* row  = buf + uint64_t(r) * 2u * k;
         float    amax = 0.0f;
         if (x_bf16 != nullptr) {
-            for (uint32_t b = warp; b < k / 128u; b += kWarps) {
-                const uint32_t col = b * 128u + 4u * lane;
-                const uint2    xv  = *reinterpret_cast<const uint2*>(x_bf16 + uint64_t(r) * k + col);
-                float          s[4];
-                mma_load4_h(suh + col, s);
-                float v[4] = {__uint_as_float(xv.x << 16), __uint_as_float(xv.x & 0xFFFF0000u),
-                              __uint_as_float(xv.y << 16), __uint_as_float(xv.y & 0xFFFF0000u)};
-#pragma unroll
-                for (uint32_t e = 0u; e < 4u; ++e) {
-                    v[e] = __fmul_rn(v[e], s[e]);
-                }
-                mma_fwht128(v, lane);
-                const __half2 o01 = __floats2half2_rn(__fmul_rn(v[0], kInvSqrt128), __fmul_rn(v[1], kInvSqrt128));
-                const __half2 o23 = __floats2half2_rn(__fmul_rn(v[2], kInvSqrt128), __fmul_rn(v[3], kInvSqrt128));
-                *reinterpret_cast<uint2*>(s_x + col) = make_uint2(mma_h2u(o01), mma_h2u(o23));
-                const float2 f01 = __half22float2(o01);
-                const float2 f23 = __half22float2(o23);
-                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f01.x), fabsf(f01.y)), fmaxf(fabsf(f23.x), fabsf(f23.y))));
-            }
+            amax = mma_prerot_row_smem(x_bf16 + uint64_t(r) * k, suh, k, s_x, lane, warp);
         } else {
             const __half* src = reinterpret_cast<const __half*>(row);
             for (uint32_t i = tid * 8u; i < k; i += kThreads * 8u) {
@@ -624,39 +682,60 @@ __global__ void ds41_exl3_fp8_rows_kernel(uint8_t* buf, uint32_t rows, uint32_t 
                 }
             }
         }
-#pragma unroll
-        for (uint32_t m = 16u; m > 0u; m >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(kFullMask, amax, m));
+        mma_quant_row(row, k, s_x, amax, s_red, tid);
+    }
+}
+
+// Wave 2A fused MoE operand prep: for every buffer q (pair p = pair_of_buf ? pair_of_buf[q] : q; row = p / top_k,
+// e = ids ? ids[p] : 0), x[row] is pre-rotated with suh1[e] -> FP8 row q of xa and with suh3[e] -> FP8 row q of xb
+// (identical bytes to exl3_prerotate + launch_fp8_rows, without the F16 round trip). Buffers with no pair or an
+// expert id outside [0, E) are skipped (never consumed by the bucketed GEMM / combine). grid-stride, 256 threads.
+struct MoePrerotFp8Args {
+    const uint16_t* x;            // BF16 [rows, k]
+    const int32_t*  ids;          // optional [pairs]
+    const int32_t*  pair_of_buf;  // optional [nbuf]
+    const __half*   suh1;         // F16 [E, k]
+    const __half*   suh3;
+    uint8_t*        xa;           // [nbuf] rows of 2k bytes
+    uint8_t*        xb;
+    uint32_t        nbuf;
+    uint32_t        top_k;
+    uint32_t        num_experts;
+    uint32_t        k;
+};
+
+__launch_bounds__(256)
+__global__ void ds41_exl3_moe_prerot_fp8_kernel(MoePrerotFp8Args a) {
+    __shared__ __align__(16) __half s_x[kFp8MaxK];  // 32 KiB
+    __shared__ float                s_red[kWarps];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    for (uint32_t q = blockIdx.x; q < a.nbuf; q += gridDim.x) {
+        int32_t p = int32_t(q);
+        if (a.pair_of_buf != nullptr) {
+            p = a.pair_of_buf[q];
         }
-        if (lane == 0u) {
-            s_red[warp] = amax;
+        if (p < 0) {
+            continue;  // block-uniform
         }
-        __syncthreads();  // s_x complete, every read of the source row done before any write below
-        float bmax = s_red[0];
-#pragma unroll
-        for (uint32_t w = 1u; w < kWarps; ++w) {
-            bmax = fmaxf(bmax, s_red[w]);
-        }
-        const bool  live  = bmax > 0.0f && bmax <= 65504.0f;  // finite, non-zero row
-        const float scale = live ? __fdiv_rn(bmax, kE4m3Max) : 0.0f;
-        const float inv   = live ? __fdiv_rn(kE4m3Max, bmax) : 0.0f;
-        if (tid == 0u) {
-            *reinterpret_cast<float*>(row) = scale;
-        }
-        for (uint32_t kt = tid; kt < k / 16u; kt += kThreads) {
-            const __half* xs = s_x + kt * 16u;
-            uint32_t      pk[8];
-#pragma unroll
-            for (uint32_t pi = 0u; pi < 8u; ++pi) {
-                const uint32_t k0 = 2u * (pi >> 1) + 8u * (pi & 1u);  // pi(2 pi_index): 0, 8, 2, 10, 4, 12, 6, 14
-                const float2   f  = __half22float2(*reinterpret_cast<const __half2*>(xs + k0));
-                const float2   sv = make_float2(__fmul_rn(f.x, inv), __fmul_rn(f.y, inv));
-                pk[pi]            = uint32_t(__nv_cvt_float2_to_fp8x2(sv, __NV_SATFINITE, __NV_E4M3));
+        uint32_t row = uint32_t(p);
+        uint32_t e   = 0u;
+        if (a.ids != nullptr) {
+            const int32_t ev = a.ids[p];
+            if (ev < 0 || uint32_t(ev) >= a.num_experts) {
+                continue;  // block-uniform
             }
-            *reinterpret_cast<uint4*>(row + k + kt * 16u) =
-                make_uint4(pk[0] | (pk[1] << 16), pk[2] | (pk[3] << 16), pk[4] | (pk[5] << 16), pk[6] | (pk[7] << 16));
+            row = uint32_t(p) / a.top_k;
+            e   = uint32_t(ev);
         }
-        __syncthreads();  // s_x / s_red reuse by the next row
+        const uint16_t* xrow = a.x + uint64_t(row) * a.k;
+        const uint64_t  ob   = uint64_t(q) * 2u * a.k;
+        float amax = mma_prerot_row_smem(xrow, a.suh1 + uint64_t(e) * a.k, a.k, s_x, lane, warp);
+        mma_quant_row(a.xa + ob, a.k, s_x, amax, s_red, tid);
+        amax = mma_prerot_row_smem(xrow, a.suh3 + uint64_t(e) * a.k, a.k, s_x, lane, warp);  // x[row] L1/L2-hot
+        mma_quant_row(a.xb + ob, a.k, s_x, amax, s_red, tid);
     }
 }
 
@@ -722,6 +801,32 @@ cudaError_t launch_fp8_rows(cudaStream_t s, void* buf, uint32_t rows, uint32_t k
     return cudaGetLastError();
 }
 
+cudaError_t launch_moe_prerot_fp8(cudaStream_t s, const uint16_t* x_bf16, const int32_t* ids,
+                                  const int32_t* pair_of_buf, uint32_t nbuf, uint32_t top_k, uint32_t num_experts,
+                                  uint32_t k, const __half* suh1, const __half* suh3, void* xa, void* xb) {
+    if (k == 0u || (k % 128u) != 0u || k > mma::kFp8MaxK || top_k == 0u) {
+        return cudaErrorInvalidValue;
+    }
+    if (nbuf == 0u) {
+        return cudaSuccess;
+    }
+    mma::MoePrerotFp8Args a{};
+    a.x           = x_bf16;
+    a.ids         = ids;
+    a.pair_of_buf = pair_of_buf;
+    a.suh1        = suh1;
+    a.suh3        = suh3;
+    a.xa          = static_cast<uint8_t*>(xa);
+    a.xb          = static_cast<uint8_t*>(xb);
+    a.nbuf        = nbuf;
+    a.top_k       = top_k;
+    a.num_experts = num_experts;
+    a.k           = k;
+    const uint32_t grid = nbuf < 65535u ? nbuf : 65535u;
+    mma::ds41_exl3_moe_prerot_fp8_kernel<<<grid, mma::kThreads, 0, s>>>(a);
+    return cudaGetLastError();
+}
+
 bool mma_fp8_available() noexcept {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -738,6 +843,8 @@ bool mma_fp8_available() noexcept {
     if (major * 10 + minor < 89) {
         return false;
     }
+    // The FP8 kernel must also have been compiled for an FP8-capable target (sm_89+ SASS or PTX); otherwise its
+    // body is the __trap() fallback.
     cudaFuncAttributes attr{};
     if (cudaFuncGetAttributes(&attr, mma::ds41_exl3_mma_gemm_kernel<5u, true>) != cudaSuccess) {
         (void)cudaGetLastError();
