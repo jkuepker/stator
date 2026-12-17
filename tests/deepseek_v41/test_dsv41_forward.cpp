@@ -1690,7 +1690,9 @@ void test_serving(const fs::path& bundle) {
 }
 
 // 0 = ran, 77 = skipped (no loopback collective in this build).
-int tp2_pair(const fs::path& dir, SpecMode m, uint16_t port, std::vector<int32_t>* toks) {
+// Greedy TP = 2 loopback pair: 12 tokens (+ the first decode row's full logits) on rank 0. `strict` = strict_rows_exact
+// (false activates the Wave 2B BF16 MoE all-gather unless STATOR_NO_DS41_BF16_MOE_AG=1 is set when the pair is created).
+int tp2_pair_ex(const fs::path& dir, SpecMode m, uint16_t port, bool strict, Dsv41DebugResult* res) {
     EngineConfig c0 = engine_cfg(dir / "tiny_tp2_r0.stator", m, false, "");
     EngineConfig c1 = engine_cfg(dir / "tiny_tp2_r1.stator", m, false, "");
     for (EngineConfig* c : {&c0, &c1}) {
@@ -1698,6 +1700,7 @@ int tp2_pair(const fs::path& dir, SpecMode m, uint16_t port, std::vector<int32_t
         c->tp_loopback = true;
         c->tp_master_addr = "127.0.0.1";
         c->tp_master_port = port;
+        c->strict_rows_exact = strict;
     }
     c0.tp_rank = 0;
     c1.tp_rank = 1;
@@ -1722,15 +1725,169 @@ int tp2_pair(const fs::path& dir, SpecMode m, uint16_t port, std::vector<int32_t
         Dsv41DebugOptions o;
         o.use_spec = true;
         o.new_tokens = 12;
+        o.keep_logits = true;
         Dsv41DebugResult r;
         CHECK_OK(e0->debug_generate(rand_prompt(21, 40), o, &r));
-        CHECK(r.tokens.size() == 12 && tokens_in_range(r.tokens));
-        *toks = r.tokens;
+        CHECK(r.tokens.size() == 12 && tokens_in_range(r.tokens) && all_finite(r.first_logits));
+        *res = r;
         CHECK(e0->server_info().tp_size == 2);
     }
     e0.reset();  // rank 0 first: its destructor sends Shutdown to the follower
     e1.reset();
     return 0;
+}
+
+int tp2_pair(const fs::path& dir, SpecMode m, uint16_t port, std::vector<int32_t>* toks) {
+    Dsv41DebugResult r;
+    const int rc = tp2_pair_ex(dir, m, port, true, &r);
+    *toks = r.tokens;
+    return rc;
+}
+
+// Sets (value != nullptr) or unsets an environment variable for the scope (engines read rollback flags at create()).
+struct ScopedEnv {
+    std::string name;
+    bool        had = false;
+    std::string old;
+    ScopedEnv(const char* n, const char* value) : name(n) {
+        if (const char* o = std::getenv(n); o != nullptr) {
+            had = true;
+            old = o;
+        }
+        if (value != nullptr) {
+            ::setenv(n, value, 1);
+        } else {
+            ::unsetenv(n);
+        }
+    }
+    ~ScopedEnv() {
+        if (had) {
+            ::setenv(name.c_str(), old.c_str(), 1);
+        } else {
+            ::unsetenv(name.c_str());
+        }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+};
+
+// Cosine similarity of two logit rows (double accumulation).
+double logit_cosine(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size() || a.empty()) return -2.0;
+    double ab = 0.0, aa = 0.0, bb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        ab += double(a[i]) * double(b[i]);
+        aa += double(a[i]) * double(a[i]);
+        bb += double(b[i]) * double(b[i]);
+    }
+    return (aa > 0.0 && bb > 0.0) ? ab / std::sqrt(aa * bb) : -2.0;
+}
+
+// =====================================================================================================================
+// 8. Wave 2B / 2C
+// =====================================================================================================================
+// Runs the TP = 1 probes of one engine configuration (grouped wo_a toggled by the caller's environment).
+struct WoaRun {
+    Dsv41DebugResult     strict40, strict200, dspark, loose200;
+    std::vector<int32_t> drafts;
+    std::vector<float>   confs;
+};
+
+void run_woa_probes(const fs::path& bundle, WoaRun* out) {
+    std::unique_ptr<DeepSeekV41Engine> e;
+    {
+        CHECK_OK(open_engine(engine_cfg(bundle, SpecMode::DSpark, false, ""), &e));
+        if (!e) return;
+        CHECK(e->config().local_groups() > 1u);  // the fused grouped path needs Gl > 1
+        CHECK_OK(e->set_runtime_ab_flags(true, true, 0.0f));
+        Dsv41DebugOptions o;
+        o.new_tokens = 8;
+        o.keep_logits = true;
+        CHECK_OK(e->debug_generate(rand_prompt(801, 40), o, &out->strict40));    // R = 1 decode, CED n <= 128
+        o.prefill_chunk = 64;
+        CHECK_OK(e->debug_generate(rand_prompt(802, 200), o, &out->strict200));  // strict multi-row prefill + replay
+        Dsv41DebugOptions sp;
+        sp.use_spec = true;
+        sp.new_tokens = 24;
+        CHECK_OK(e->debug_generate(rand_prompt(803, 48), sp, &out->dspark));    // ds_draft R = 5 + R <= 6 verify
+        CHECK_OK(e->debug_dspark_probe(rand_prompt(804, 160), 0, &out->drafts, &out->confs));
+        e.reset();
+    }
+    EngineConfig loose = engine_cfg(bundle, SpecMode::Off, false, "");
+    loose.strict_rows_exact = false;  // non-strict prefill: MMA / fused prefill paths
+    CHECK_OK(open_engine(loose, &e));
+    if (!e) return;
+    Dsv41DebugOptions o;
+    o.new_tokens = 8;
+    o.keep_logits = true;
+    o.prefill_chunk = 64;
+    CHECK_OK(e->debug_generate(rand_prompt(802, 200), o, &out->loose200));
+}
+
+void test_grouped_woa(const fs::path& bundle) {
+    std::printf("[8a] Wave 2C fused grouped wo_a == per-group fallback (TP=1, Gl = 2)\n");
+    WoaRun on, off;
+    {
+        const ScopedEnv env("STATOR_NO_DS41_GROUPED_WOA", nullptr);
+        run_woa_probes(bundle, &on);
+    }
+    {
+        const ScopedEnv env("STATOR_NO_DS41_GROUPED_WOA", "1");
+        run_woa_probes(bundle, &off);
+    }
+    // Rows-exact paths: 0-bit identical tokens AND logits.
+    CHECK(!on.strict40.tokens.empty() && on.strict40.tokens == off.strict40.tokens);
+    CHECK(same_logits(on.strict40.first_logits, off.strict40.first_logits));
+    CHECK(!on.strict200.tokens.empty() && on.strict200.tokens == off.strict200.tokens);
+    CHECK(same_logits(on.strict200.first_logits, off.strict200.first_logits));
+    // DSpark: draft block (R = 5) + verify (R <= 6) bit-identical, incl. the raw confidences.
+    CHECK(!on.dspark.tokens.empty() && on.dspark.tokens == off.dspark.tokens);
+    CHECK(on.dspark.spec_drafted == off.dspark.spec_drafted && on.dspark.spec_accepted == off.dspark.spec_accepted);
+    CHECK(on.drafts.size() == 5u && on.drafts == off.drafts);
+    CHECK(on.confs.size() == off.confs.size() && !on.confs.empty() &&
+          std::memcmp(on.confs.data(), off.confs.data(), on.confs.size() * sizeof(float)) == 0);
+    // Non-strict prefill (n = 200): identical tokens; logits identical or within MMA re-association noise.
+    CHECK(!on.loose200.tokens.empty() && on.loose200.tokens == off.loose200.tokens);
+    const double cs = logit_cosine(on.loose200.first_logits, off.loose200.first_logits);
+    std::printf("  non-strict n=200: bitwise=%d cosine=%.9f\n",
+                same_logits(on.loose200.first_logits, off.loose200.first_logits) ? 1 : 0, cs);
+    CHECK(cs > 0.99999);
+}
+
+void test_bf16_moe_ag(const fs::path& dir) {
+    std::printf("[8b] Wave 2B BF16 MoE all-gather (TP=2 loopback)\n");
+    Dsv41DebugResult off_b, dsp_b, off_f, strict_a, strict_b;
+    {
+        const ScopedEnv env("STATOR_NO_DS41_BF16_MOE_AG", nullptr);
+        // strict_rows_exact = false => bf16_moe_ag ACTIVE on both ranks (backbone + mtp.0..2 MoE gathers).
+        if (tp2_pair_ex(dir, SpecMode::Off, 29881, false, &off_b) == 77) return;
+        if (tp2_pair_ex(dir, SpecMode::DSpark, 29882, false, &dsp_b) == 77) return;
+        // strict_rows_exact = true never activates it: bitwise equal to the explicit rollback below.
+        if (tp2_pair_ex(dir, SpecMode::Off, 29883, true, &strict_a) == 77) return;
+    }
+    {
+        const ScopedEnv env("STATOR_NO_DS41_BF16_MOE_AG", "1");
+        if (tp2_pair_ex(dir, SpecMode::Off, 29884, false, &off_f) == 77) return;
+        if (tp2_pair_ex(dir, SpecMode::Off, 29885, true, &strict_b) == 77) return;
+    }
+    // G1 with the BF16 gather active: spec on == spec off, 0-bit tokens.
+    CHECK(!off_b.tokens.empty() && off_b.tokens == dsp_b.tokens);
+    // BF16 vs F32 partials: close logits, mostly-agreeing greedy tokens (BF16 rounding of the partials may flip a
+    // near-tie later in the sequence on random synthetic weights; the first token must agree).
+    const double cs = logit_cosine(off_b.first_logits, off_f.first_logits);
+    uint32_t agree = 0;
+    for (size_t i = 0; i < std::min(off_b.tokens.size(), off_f.tokens.size()); ++i) {
+        if (off_b.tokens[i] != off_f.tokens[i]) break;
+        ++agree;
+    }
+    std::printf("  bf16 vs f32 partials: cosine=%.7f agreeing prefix=%u/12\n", cs, agree);
+    CHECK(cs > 0.999);
+    CHECK(agree >= 1u);
+    // strict_rows_exact keeps F32 partials regardless of the rollback flag (bit-identical). NOTE: TP = 2 is not
+    // bit-identical to TP = 1 by contract (row-split w2 / wo_b partial sums re-associate), so the invariant asserted is
+    // flag-independence of the strict path.
+    CHECK(!strict_a.tokens.empty() && strict_a.tokens == strict_b.tokens);
+    CHECK(same_logits(strict_a.first_logits, strict_b.first_logits));
 }
 
 void test_tp2(const fs::path& dir) {
@@ -2054,6 +2211,8 @@ int main(int argc, char** argv) {
             test_batched_decode(tp1, SpecMode::DSpark);
             test_batched_decode_tp2(fixture_dir, SpecMode::Off, 29873);
             test_batched_decode_tp2(fixture_dir, SpecMode::DSpark, 29874);
+            test_grouped_woa(tp1);
+            test_bf16_moe_ag(fixture_dir);
         }
         const char* e2e = std::getenv("STATOR_DSV41_TEST_ENGRAM_E2E");
         if (e2e != nullptr && e2e[0] == '1') {

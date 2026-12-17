@@ -19,7 +19,10 @@
 //   * TP = 2 embedding: the owning rank's row is non-zero, the other is zero: mhc_post_only(streams = 0, post = 1,
 //     comb = 0) sums the gathered halves rank-0-first straight into all 4 streams (exact).
 //   * MoE partials are F32 (exl3_moe_routed writes F32); they travel as raw 16-bit words through all_gather_bf16 and
-//     are summed rank-0-first in FP32 by the mHC kernels (partials_f32 = true).
+//     are summed rank-0-first in FP32 by the mHC kernels (partials_f32 = true). Wave 2B: on TP = 2 without
+//     strict_rows_exact they are cast to BF16 first (half the RoCE bytes; partials_f32 = false at every consumer).
+//   * Wave 2C: grouped wo_a runs as ONE exl3_grouped_linear over row-major [R, Gl, 4096] (no transposes); the
+//     per-group loop + perm gathers below remain as the STATOR_NO_DS41_GROUPED_WOA=1 fallback.
 //   * Lightning-indexer workspace: the frozen header gives no size function; calls are row-blocked so that each block
 //     gets rows * (n_vis_max * 9/8 + 16384) * 4 bytes (scores + block maxima + candidate positions).
 
@@ -394,6 +397,11 @@ struct DeepSeekV41Engine::Impl {
     std::atomic<uint64_t> graph_captures{0}, graph_launches{0};
     bool     draft_graphs_on = false;  // capture ds_draft / ds_commit (rollback STATOR_NO_DS41_DRAFT_GRAPHS=1)
     bool     batch_on = false;         // batched multi-stream decode (rollback STATOR_NO_DS41_BATCH_DECODE=1)
+    // Wave 2B: TP = 2 non-strict MoE partials gathered as BF16 (rollback STATOR_NO_DS41_BF16_MOE_AG=1). Never on TP = 1
+    // (the F32 local partial feeds the mHC directly) nor with strict_rows_exact (F32 partials, bit-exact contract).
+    bool     bf16_moe_ag = false;
+    // Wave 2C: fused grouped wo_a over the Gl local groups (rollback STATOR_NO_DS41_GROUPED_WOA=1).
+    bool     grouped_woa = false;
     std::atomic<uint64_t> batched_steps{0}, batched_rows{0};
     std::atomic<uint64_t> kv_regrows{0};
     uint64_t kv_bytes_total = 0;       // all slots' KV state (fixed + pools), kept exact across pool growth
@@ -1099,6 +1107,14 @@ struct DeepSeekV41Engine::Impl {
         DS41_PROF(kPAttnExl3);
         CudaStream& s = *stream;
         const BufferView s16 = sc.s16.view(), s32 = sc.s32.view();
+        // Wave 2C: ONE fused grouped launch pair reads attn [R, Gl, 4096] row-major and writes z [R, Gl, 1024] row-major
+        // (no group-major transposes). F16 pre-rotation scratch = the dead q buffer (exactly R * Gl * 4096 BF16
+        // elements: csa2_attention has consumed q); F32 scratch = s32 (>= R * Hl * 512 >= R * Gl * 1024 floats).
+        if (grouped_woa && Gl > 1u && Gl <= kOGroups && q.size >= uint64_t(R) * Gl * kOGroupInDim * 2u) {
+            const BufferView z = sc.zg.view(0, uint64_t(R) * Gl * kOLoraRank * 2u);
+            DS41_TRY(kn::exl3_grouped_linear(s, attn, a.wo_a.data(), Gl, z, q, s32, R, exact));
+            return kn::exl3_linear(s, z, a.wo_b, part, s16, s32, R, false, false, exact);
+        }
         const CudaBuffer& perm_in = draft ? md.d_perm_in : md.perm_in;
         const CudaBuffer& perm_out = draft ? md.d_perm_out : md.perm_out;
         BufferView gin = attn;
@@ -1145,8 +1161,19 @@ struct DeepSeekV41Engine::Impl {
             DS41_TRY(kn::exl3_moe_routed(s, u, ids, wts, mw.w1, mw.w3, mw.w2, y, sc.moe_ws.view(), R, k,
                                          mc.swiglu_limit, true, exact));
         }
+        if (bf16_moe_ag) {
+            // Wave 2B (TP = 2, non-strict): round the F32 rank partial to BF16 once and gather HALF the bytes. sc.part
+            // (BF16 [R, D]) is dead here: the attention wo_b partial in it was gathered into sc.gattn and consumed by
+            // the FFN boundary (stream-ordered before this cast). Consumers pass partials_f32 = ffn_f32() = false.
+            const BufferView pb = drows(sc.part, R);
+            DS41_TRY(kn::cast_f32_to_bf16(s, y, pb, uint64_t(R) * D));
+            return gather_partial(pb, sc.gffn, uint64_t(R) * D, g_ffn);
+        }
         return gather_partial(y, sc.gffn, uint64_t(R) * D * 2u, g_ffn);
     }
+
+    // Dtype of the gathered MoE partials (g_ffn) handed to the next mHC boundary / post-only / final boundary.
+    bool ffn_f32() const noexcept { return !bf16_moe_ag; }
 
     // Engram (contract §5.3/§5.4) of Engram slot `es` on the streams of R rows.
     Status engram_apply(const Dsv41LayerWeights& lw, uint32_t es, uint32_t R, uint64_t ticket, bool exact) {
@@ -1305,7 +1332,8 @@ struct DeepSeekV41Engine::Impl {
         {
             DS41_PROF(kPMhc);
             DS41_TRY(kn::mhc_final_boundary(s, xrows(R), g_ffn, c4(sc.f_pre, R), c4(sc.f_post, R), c16(sc.f_comb, R),
-                                            w->final_norm, drows(sc.hidden, R), drows(sc.normed, R), R, W, true));
+                                            w->final_norm, drows(sc.hidden, R), drows(sc.normed, R), R, W,
+                                            ffn_f32()));
         }
         if (R <= std::max<uint32_t>(kHeadRowBlock, kMaxTokensPerStep)) {
             DS41_TRY(enqueue_head(0, R, pc.head, pc.exact));
@@ -1327,7 +1355,8 @@ struct DeepSeekV41Engine::Impl {
             const uint32_t es = static_cast<uint32_t>(T.engram_slot);
             {
                 DS41_PROF(kPMhc);
-                DS41_TRY(kn::mhc_post_only(s, xrows(R), g_ffn, c4(sc.f_post, R), c16(sc.f_comb, R), tap, R, W, true));
+                DS41_TRY(kn::mhc_post_only(s, xrows(R), g_ffn, c4(sc.f_post, R), c16(sc.f_comb, R), tap, R, W,
+                                           ffn_f32()));
             }
             DS41_TRY(engram_apply(lw, es, R, es < kMaxEngramSlots ? pc.eng_ticket[es] : 0u, pc.exact));
             DS41_PROF(kPMhc);
@@ -1338,7 +1367,7 @@ struct DeepSeekV41Engine::Impl {
         DS41_PROF(kPMhc);
         return kn::mhc_boundary_fused(s, xrows(R), g_ffn, c4(sc.f_pre, R), c4(sc.f_post, R), c16(sc.f_comb, R),
                                       lw.attn_norm, lw.hc_attn.fn, lw.hc_attn.base, lw.hc_attn.scale, drows(sc.u, R),
-                                      c4(sc.a_pre, R), c4(sc.a_post, R), c16(sc.a_comb, R), tap, R, W, true);
+                                      c4(sc.a_pre, R), c4(sc.a_post, R), c16(sc.a_comb, R), tap, R, W, ffn_f32());
     }
 
     // CED encoder pass: compressor of the first decoder layer on u (no attention).
@@ -1667,7 +1696,7 @@ struct DeepSeekV41Engine::Impl {
                 DS41_TRY(kn::mhc_boundary_fused(s, xrows(N), g_ffn, c4(sc.f_pre, N), c4(sc.f_post, N),
                                                 c16(sc.f_comb, N), lw.attn_norm, lw.hc_attn.fn, lw.hc_attn.base,
                                                 lw.hc_attn.scale, drows(sc.u, N), c4(sc.a_pre, N), c4(sc.a_post, N),
-                                                c16(sc.a_comb, N), BufferView{}, N, W, true));
+                                                c16(sc.a_comb, N), BufferView{}, N, W, ffn_f32()));
             }
             DS41_TRY(attention(lw, swa, b, &seg, 1u, N, true, 0, false, true, &g_attn));
             DS41_TRY(kn::mhc_boundary_fused(s, xrows(N), g_attn, c4(sc.a_pre, N), c4(sc.a_post, N), c16(sc.a_comb, N),
@@ -1677,7 +1706,7 @@ struct DeepSeekV41Engine::Impl {
             DS41_TRY(moe(lw.moe, N, true, &g_ffn));
         }
         DS41_TRY(kn::mhc_final_boundary(s, xrows(N), g_ffn, c4(sc.f_pre, N), c4(sc.f_post, N), c16(sc.f_comb, N),
-                                        dw.final_norm, drows(sc.hidden, N), drows(sc.normed, N), N, W, true));
+                                        dw.final_norm, drows(sc.hidden, N), drows(sc.normed, N), N, W, ffn_f32()));
         const BufferView lg = sc.logits.view(0, uint64_t(N) * Vl * 4u);
         DS41_TRY(kn::exl3_linear(s, drows(sc.normed, N), w->head, lg, sc.s16.view(), sc.s32.view(), N, true, false,
                                  true));
@@ -2670,8 +2699,9 @@ struct DeepSeekV41Engine::Impl {
         std::memcpy(&fp32, build_fp.data(), sizeof(fp32));
         const uint32_t mine[kN] = {kTpMagic, V, D, L, E, mc.num_heads, Rmax, chunk_rows, cfg.max_model_len,
                                    static_cast<uint32_t>(slots.size()),
+                                   // bf16_moe_ag changes every MoE all-gather's size: a rank mismatch would desync.
                                    static_cast<uint32_t>(cfg.spec.mode) | (engram_on ? 0x100u : 0u) |
-                                       (graphs_on ? 0x200u : 0u),
+                                       (graphs_on ? 0x200u : 0u) | (bf16_moe_ag ? 0x400u : 0u),
                                    fp32};
         uint32_t both[2 * kN] = {};
         DS41_TRY(stream->copy_h2d_async(sc.tk_vals.view(0, sizeof(mine)), mine, sizeof(mine)));
@@ -2683,7 +2713,7 @@ struct DeepSeekV41Engine::Impl {
         DS41_TRY(stream->synchronize());
         static const char* const kNames[kN] = {"magic", "vocab", "hidden", "layers", "encoder layers", "heads",
                                                "scratch rows", "prefill chunk", "max_model_len", "slots",
-                                               "spec / engram / graphs", "model fingerprint"};
+                                               "spec / engram / graphs / bf16 MoE all-gather", "model fingerprint"};
         for (uint32_t i = 0; i < kN; ++i) {
             if (both[i] == both[kN + i]) continue;
             if (i == kN - 1u) continue;  // per-rank bundles hash differently (different shards)
@@ -3034,6 +3064,8 @@ Status DeepSeekV41Engine::create(const EngineConfig& cfg_in, const BundleInfo& i
                   !(I.tp && env_flag("STATOR_NO_DS41_TP2_GRAPHS"));
     I.draft_graphs_on = I.graphs_on && I.dspark_on && !env_flag("STATOR_NO_DS41_DRAFT_GRAPHS");
     I.batch_on = !env_flag("STATOR_NO_DS41_BATCH_DECODE");
+    I.bf16_moe_ag = I.tp && !I.cfg.strict_rows_exact && !env_flag("STATOR_NO_DS41_BF16_MOE_AG");
+    I.grouped_woa = !env_flag("STATOR_NO_DS41_GROUPED_WOA");
     I.profile_on = env_flag("STATOR_DS41_PROFILE");
     I.prof_t0 = Clock::now();
 
