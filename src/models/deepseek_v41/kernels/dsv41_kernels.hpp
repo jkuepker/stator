@@ -181,6 +181,12 @@ Status mhc_final_boundary(CudaStream& stream,
                           uint32_t tp_world,
                           bool partials_f32 = false);
 
+// Vectorized IEEE RNE F32 -> BF16 cast (`count` elements; used for BF16 MoE AllGather on TP=2).
+Status cast_f32_to_bf16(CudaStream& stream,
+                        const BufferView& in_f32,
+                        const BufferView& out_bf16,
+                        uint64_t count);
+
 // ============================================================================
 // 3. MoE Router (`sqrtsoftplus` + `noaux_tc`) (ds41_moe_route_exact.cu)
 // ============================================================================

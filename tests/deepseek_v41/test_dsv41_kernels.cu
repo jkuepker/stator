@@ -1800,6 +1800,71 @@ void test_gpu_wave1_properties(GpuCtx& g) {
                "csa2_attention_prefill_mma (H=32, R=16, 512+128) mma_err=%.4e simt_fallback_err=%.4e",
                max_mma, max_simt);
     }
+
+    // 6d. cast_f32_to_bf16 property test: aligned/unaligned counts, subnormals, tie-to-even, +-0, +-inf, NaNs
+    {
+        constexpr uint32_t MaxElems = 8205u;
+        auto in_f32 = g.alloc<float>(MaxElems + 4u);
+        auto out_bf = g.alloc<uint16_t>(MaxElems + 4u);
+
+        // Edge bit patterns: +-0, +-min_subnormal, subnormal ties, normal tie-to-even (even/odd LSB),
+        // max finite rounding to inf, +-inf, quiet/signaling/negative NaNs.
+        const uint32_t edge_bits[] = {
+            0x00000000u, 0x80000000u,                         // +0, -0
+            0x00000001u, 0x80000001u,                         // smallest subnormals
+            0x00007FFFu, 0x00008000u, 0x00008001u,            // subnormal tie (even LSB=0 -> 0, >half -> 1)
+            0x00018000u, 0x80018000u,                         // subnormal tie (odd LSB=1 -> round up to 2)
+            0x3F807FFFu, 0x3F808000u, 0x3F808001u,            // 1.0 + tie (even LSB=0)
+            0x3F818000u, 0xBF818000u,                         // tie (odd LSB=1) -> round to even
+            0x7F7F7FFFu, 0x7F7F8000u, 0xFF7F8000u,            // near max finite -> overflow to +-inf
+            0x7F800000u, 0xFF800000u,                         // +inf, -inf
+            0x7F800001u, 0x7FC00000u, 0x7FFFFFFFu, 0xFFC01234u // signaling/quiet/neg NaNs -> 0x7FC0
+        };
+        constexpr uint32_t n_edge = static_cast<uint32_t>(sizeof(edge_bits) / sizeof(edge_bits[0]));
+
+        auto fill_and_check = [&](uint32_t in_off_elems, uint32_t out_off_elems, uint32_t count) -> uint32_t {
+            float* pin = ptr<float>(in_f32) + in_off_elems;
+            uint16_t* pout = ptr<uint16_t>(out_bf) + out_off_elems;
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (i < n_edge) {
+                    const uint32_t u = edge_bits[i];
+                    std::memcpy(&pin[i], &u, 4u);
+                } else {
+                    pin[i] = nd(rng) * 100.0f;
+                }
+                pout[i] = 0xDEADu;
+            }
+            const Status st = cast_f32_to_bf16(*g.stream,
+                                               in_f32.view(uint64_t(in_off_elems) * 4u, uint64_t(count) * 4u),
+                                               out_bf.view(uint64_t(out_off_elems) * 2u, uint64_t(count) * 2u),
+                                               count);
+            if (!st.ok()) {
+                return 0xFFFFFFFFu;
+            }
+            g.sync();
+            uint32_t diffs = 0u;
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (pout[i] != f2bf(pin[i])) {
+                    ++diffs;
+                }
+            }
+            return diffs;
+        };
+
+        // Zero-count no-op check
+        CHECK_ST(cast_f32_to_bf16(*g.stream, BufferView{}, BufferView{}, 0u));
+
+        const uint32_t counts[] = {1u, 3u, 4u, 7u, 63u, 1024u, 1027u, 5120u, 8205u};
+        uint32_t total_diffs = 0u;
+        for (uint32_t c : counts) {
+            total_diffs += fill_and_check(0u, 0u, c); // 16B/8B aligned vectorized + tail
+            total_diffs += fill_and_check(1u, 0u, c); // unaligned in_f32
+            total_diffs += fill_and_check(0u, 1u, c); // unaligned out_bf16
+            total_diffs += fill_and_check(1u, 3u, c); // both unaligned
+        }
+        report(total_diffs == 0u, "cast_f32_to_bf16 bit-exact across aligned/unaligned & IEEE edge values (diffs=%u)",
+               total_diffs);
+    }
 }
 
 // ============================================================================

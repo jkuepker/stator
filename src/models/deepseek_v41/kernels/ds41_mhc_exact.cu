@@ -1290,4 +1290,67 @@ Status mhc_final_boundary(CudaStream& stream,
     return (err == cudaSuccess) ? Status::Ok() : cuda_err(err, "mhc_final_boundary");
 }
 
+// ============================================================================
+// 7. Vectorized IEEE RNE F32 -> BF16 Cast (for TP=2 BF16 MoE AllGather)
+// ============================================================================
+__launch_bounds__(256)
+__global__ void ds41_cast_f32_to_bf16(const float* __restrict__ in_f32,
+                                      uint16_t* __restrict__ out_bf16,
+                                      uint64_t count) {
+    const uint64_t gid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    const bool aligned = ((reinterpret_cast<uintptr_t>(in_f32) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(out_bf16) & 7u) == 0u);
+    if (aligned) {
+        const uint64_t n_vec = count >> 2;
+        const float4* __restrict__ in4 = reinterpret_cast<const float4*>(in_f32);
+        uint2* __restrict__ out2 = reinterpret_cast<uint2*>(out_bf16);
+        for (uint64_t v = gid; v < n_vec; v += stride) {
+            const float4 f = __ldg(in4 + v);
+            const uint16_t b0 = ds41_f2bf(f.x);
+            const uint16_t b1 = ds41_f2bf(f.y);
+            const uint16_t b2 = ds41_f2bf(f.z);
+            const uint16_t b3 = ds41_f2bf(f.w);
+            uint2 q;
+            q.x = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+            q.y = static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16);
+            out2[v] = q;
+        }
+        const uint64_t tail_start = n_vec << 2;
+        if (tail_start + gid < count) {
+            out_bf16[tail_start + gid] = ds41_f2bf(__ldg(in_f32 + tail_start + gid));
+        }
+        return;
+    }
+    for (uint64_t i = gid; i < count; i += stride) {
+        out_bf16[i] = ds41_f2bf(__ldg(in_f32 + i));
+    }
+}
+
+Status cast_f32_to_bf16(CudaStream& stream,
+                        const BufferView& in_f32,
+                        const BufferView& out_bf16,
+                        uint64_t count) {
+    if (count == 0u) {
+        return Status::Ok();
+    }
+    if (!in_f32.valid() || !out_bf16.valid()) {
+        return Status::Err(ErrorCode::InvalidArgument, "cast_f32_to_bf16: invalid argument");
+    }
+    if (count > (UINT64_MAX / sizeof(float)) ||
+        in_f32.size < count * sizeof(float) ||
+        out_bf16.size < count * sizeof(uint16_t)) {
+        return Status::Err(ErrorCode::InvalidArgument, "cast_f32_to_bf16: buffer too small");
+    }
+    uint64_t blocks = (count + 1023u) / 1024u;
+    if (blocks > 65535u) {
+        blocks = 65535u;
+    }
+    cudaStream_t s = static_cast<cudaStream_t>(stream.raw_stream());
+    ds41_cast_f32_to_bf16<<<dim3(static_cast<uint32_t>(blocks)), dim3(256u), 0, s>>>(
+        in_f32.dev_ptr<float>(), out_bf16.dev_ptr<uint16_t>(), count);
+    const cudaError_t err = cudaGetLastError();
+    return (err == cudaSuccess) ? Status::Ok() : cuda_err(err, "cast_f32_to_bf16");
+}
+
 } // namespace stator::deepseek_v41::kernels
