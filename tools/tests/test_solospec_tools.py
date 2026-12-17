@@ -111,3 +111,25 @@ def test_peft_adapter_export_format(tmp_path: Path) -> None:
     scfg = json.loads((tmp_path / "solospec_config.json").read_text())
     assert acfg["r"] == 8 and acfg["lora_alpha"] == 16.0
     assert scfg["block_size"] == 16 and scfg["zero_draft_ple"] is True
+
+
+def test_fp8_block128_dequant_nonsquare() -> None:
+    """Property/regression test for FP8 block-128 dequant on non-square (N>K, N<K, non-multiple-128) shapes."""
+    try:
+        import torch
+    except ImportError:
+        return
+    from tools.eval.qwen4_reference import dequant_block128
+    from tools.solospec.train_qwen4 import _dequant_fp8_block128_gpu
+
+    rng = np.random.default_rng(77)
+    for N, K in [(128, 256), (256, 128), (192, 320), (512, 2048), (2048, 512)]:
+        nb, kb = -(-N // 128), -(-K // 128)
+        wf = rng.normal(0.0, 1.0, size=(N, K)).astype(np.float32)
+        w_fp8 = torch.from_numpy(wf).to(torch.float8_e4m3fn)
+        s = rng.uniform(0.01, 2.0, size=(nb, kb)).astype(np.float32)
+        ref = dequant_block128(w_fp8.to(torch.float32).numpy(), s)
+        got = _dequant_fp8_block128_gpu(w_fp8, torch.from_numpy(s)).to(torch.float32).numpy()
+        ref_bf16 = torch.from_numpy(ref).to(torch.bfloat16).to(torch.float32).numpy()
+        assert got.shape == (N, K)
+        assert np.array_equal(got, ref_bf16), f"mismatch on shape {(N, K)}"
