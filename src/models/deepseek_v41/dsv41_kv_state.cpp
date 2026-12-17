@@ -264,55 +264,111 @@ Status Dsv41KvState::create(CudaDevice& dev, CudaStream& stream, const Dsv41Conf
     s->stash_comb_ = s->buf_.view(L.stash_comb, uint64_t(kDsv41CedKeepMax) * 64u);
     // Deterministic initial contents (stale rows are never read, but zeroed slabs keep dumps / tests reproducible).
     DS41K_TRY(stream.memset_async(s->buf_.view(0, L.total), 0, L.total));
-    DS41K_TRY(s->alloc_pools(dev, stream, dsv41_initial_kv_cap(max_model_len), /*preserve=*/false));
+    {
+        const uint32_t cap = dsv41_initial_kv_cap(max_model_len);
+        const uint64_t pb = dsv41_pool_bytes(c, cap);
+        CudaBuffer nb;
+        if (pb > 0u) {
+            DS41K_TRY(dev.alloc_device(pb, kSlotAlign, &nb));
+            DS41K_TRY(stream.memset_async(nb.view(0, pb), 0, pb));
+        }
+        s->bind_pools(std::move(nb), cap);
+    }
     s->cur_.reset();
     *out = std::move(s);
     return Status::Ok();
 }
 
-Status Dsv41KvState::alloc_pools(CudaDevice& dev, CudaStream& stream, uint32_t cap_len, bool preserve) {
+void Dsv41KvState::bind_pools(CudaBuffer&& nb, uint32_t cap_len) noexcept {
     const PoolLayout P = make_pools(cfg_, cap_len);
-    CudaBuffer nb;
-    if (P.total > 0u) {
-        DS41K_TRY(dev.alloc_device(P.total, kSlotAlign, &nb));
-        DS41K_TRY(stream.memset_async(nb.view(0, P.total), 0, P.total));
-    }
     const uint32_t K = static_cast<uint32_t>(P.rows.size());
     std::vector<BufferView> comp(K), ikeys(K);
     for (uint32_t k = 0; k < K; ++k) {
         comp[k] = nb.view(P.comp[k], P.comp_bytes[k]);
         ikeys[k] = nb.view(P.ikeys[k], P.ikeys_bytes[k]);
-        if (preserve && k < comp_.size()) {
-            // Old pools are a prefix of the new ones (rows only grow): copy every existing row.
-            const uint64_t cb = std::min<uint64_t>(comp_[k].size, P.comp_bytes[k]);
-            const uint64_t ib = std::min<uint64_t>(ikeys_[k].size, P.ikeys_bytes[k]);
-            if (cb > 0u) DS41K_TRY(stream.copy_d2d_async(comp[k].slice(0, cb), comp_[k].slice(0, cb), cb));
-            if (ib > 0u) DS41K_TRY(stream.copy_d2d_async(ikeys[k].slice(0, ib), ikeys_[k].slice(0, ib), ib));
-        }
     }
-    // The old pool may still be read by queued work / the copies above: drain before it is freed.
-    if (pool_buf_.valid()) DS41K_TRY(stream.synchronize());
     pool_buf_ = std::move(nb);
     comp_ = std::move(comp);
     ikeys_ = std::move(ikeys);
     comp_rows_ = P.rows;
-    cap_len_ = cap_len;
-    return Status::Ok();
+    pool_bytes_ = P.total;
+    cap_len_.store(cap_len, std::memory_order_relaxed);
 }
 
-Status Dsv41KvState::ensure_capacity(CudaDevice& dev, CudaStream& stream, uint32_t needed_len, bool* reallocated) {
-    if (reallocated != nullptr) *reallocated = false;
-    if (needed_len <= cap_len_) return Status::Ok();
-    const uint32_t new_cap = dsv41_grow_cap(cap_len_, needed_len, max_len_);
+Status Dsv41KvState::prepare_growth(CudaDevice& dev, CudaStream& stream, uint32_t needed_len, uint64_t max_extra_bytes,
+                                    Dsv41PoolGrowth* g) {
+    if (g == nullptr) return Status::Err(ErrorCode::InvalidArgument, "dsv41 kv: prepare_growth: null out");
+    *g = Dsv41PoolGrowth{};
+    const uint32_t cur = capacity();
+    if (needed_len <= cur) return Status::Ok();  // nothing to do (g->cap == 0)
+    const uint32_t new_cap = dsv41_grow_cap(cur, needed_len, max_len_);
     if (new_cap == 0u) {
         return Status::Err(ErrorCode::ContextOverflow,
                            "dsv41 kv: " + std::to_string(needed_len) + " positions exceed max_model_len " +
                                std::to_string(max_len_));
     }
+    const uint64_t new_bytes = dsv41_pool_bytes(cfg_, new_cap);
+    const uint64_t delta = new_bytes > pool_bytes_ ? new_bytes - pool_bytes_ : 0u;
+    if (delta > max_extra_bytes) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "dsv41 kv: growing a slot to %u positions needs %.1f MiB more KV state, beyond the --kv-budget-gb "
+                      "budget (%.1f MiB left)",
+                      new_cap, double(delta) / double(1ull << 20), double(max_extra_bytes) / double(1ull << 20));
+        return Status::Err(ErrorCode::OutOfMemory, buf);
+    }
     // The new pools coexist with the old ones until the copy completes: guard the full new allocation.
-    DS41K_TRY(OomGuard::check_budget(dsv41_pool_bytes(cfg_, new_cap), OomGuard::recommended_os_reserve_bytes(),
+    DS41K_TRY(OomGuard::check_budget(new_bytes, OomGuard::recommended_os_reserve_bytes(),
                                      "dsv41 compressed-KV pool growth"));
-    DS41K_TRY(alloc_pools(dev, stream, new_cap, /*preserve=*/true));
+    CudaBuffer nb;
+    DS41K_TRY(dev.alloc_device(new_bytes, kSlotAlign, &nb));
+    const Status ms = stream.memset_async(nb.view(0, new_bytes), 0, new_bytes);
+    if (!ms.ok()) {
+        (void)stream.synchronize();  // never free a buffer with queued work on it
+        return ms;
+    }
+    g->buf = std::move(nb);
+    g->cap = new_cap;
+    g->bytes = new_bytes;
+    g->delta = delta;
+    return Status::Ok();
+}
+
+Status Dsv41KvState::commit_growth(CudaStream& stream, Dsv41PoolGrowth* g) {
+    if (g == nullptr || g->cap == 0u) return Status::Ok();
+    const PoolLayout P = make_pools(cfg_, g->cap);
+    Status st = Status::Ok();
+    for (uint32_t k = 0; k < static_cast<uint32_t>(P.rows.size()) && k < comp_.size() && st.ok(); ++k) {
+        // Old pools are a prefix of the new ones (rows only grow): copy every existing row.
+        const uint64_t cb = std::min<uint64_t>(comp_[k].size, P.comp_bytes[k]);
+        const uint64_t ib = std::min<uint64_t>(ikeys_[k].size, P.ikeys_bytes[k]);
+        if (cb > 0u) st = stream.copy_d2d_async(g->buf.view(P.comp[k], cb), comp_[k].slice(0, cb), cb);
+        if (st.ok() && ib > 0u) st = stream.copy_d2d_async(g->buf.view(P.ikeys[k], ib), ikeys_[k].slice(0, ib), ib);
+    }
+    // Queued work may still read the old pool (and the copies read it): drain before anything is freed.
+    const Status sy = stream.synchronize();
+    if (!st.ok() || !sy.ok()) {
+        *g = Dsv41PoolGrowth{};  // drop the new pool; the old pool / capacity stay untouched
+        return !st.ok() ? st : sy;
+    }
+    bind_pools(std::move(g->buf), g->cap);
+    *g = Dsv41PoolGrowth{};
+    return Status::Ok();
+}
+
+void Dsv41KvState::abort_growth(CudaStream& stream, Dsv41PoolGrowth* g) noexcept {
+    if (g == nullptr || g->cap == 0u) return;
+    (void)stream.synchronize();  // the new pool's memset may still be queued
+    *g = Dsv41PoolGrowth{};
+}
+
+Status Dsv41KvState::ensure_capacity(CudaDevice& dev, CudaStream& stream, uint32_t needed_len, bool* reallocated,
+                                     uint64_t max_extra_bytes) {
+    if (reallocated != nullptr) *reallocated = false;
+    Dsv41PoolGrowth g;
+    DS41K_TRY(prepare_growth(dev, stream, needed_len, max_extra_bytes, &g));
+    if (g.cap == 0u) return Status::Ok();
+    DS41K_TRY(commit_growth(stream, &g));
     if (reallocated != nullptr) *reallocated = true;
     return Status::Ok();
 }

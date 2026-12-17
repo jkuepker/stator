@@ -32,6 +32,7 @@
 #include "stator/types.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -122,6 +123,14 @@ uint32_t dsv41_slots_for_budget(bool meminfo_ok, uint64_t requested_budget, uint
 Status dsv41_plan_slots(CudaDevice& dev, uint64_t kv_budget_bytes, uint64_t slot_bytes, uint32_t requested,
                         uint32_t* out_slots);
 
+// A prepared (allocated + zeroed, not yet bound) compressed-pool growth.
+struct Dsv41PoolGrowth {
+    CudaBuffer buf;
+    uint32_t   cap   = 0;   // 0 => nothing prepared
+    uint64_t   bytes = 0;   // new pool bytes
+    uint64_t   delta = 0;   // new pool bytes - old pool bytes
+};
+
 class Dsv41KvState {
 public:
     static Status create(CudaDevice& dev, CudaStream& stream, const Dsv41Config& c, uint32_t max_model_len, bool dspark,
@@ -134,12 +143,25 @@ public:
     Status reset(CudaStream& stream);
 
     // Grow the compressed KV / index-key pools so positions [0, needed_len) fit (doubling from the current capacity,
-    // clamped to max_model_len; ContextOverflow beyond it). OomGuard-checked before allocating; existing rows are copied
-    // on `stream`, which is synchronised before the old pool is freed. *reallocated = true when the pool views changed
-    // (callers must drop every captured CUDA graph that baked the old views).
-    Status ensure_capacity(CudaDevice& dev, CudaStream& stream, uint32_t needed_len, bool* reallocated);
-    uint32_t capacity() const noexcept { return cap_len_; }
+    // clamped to max_model_len; ContextOverflow beyond it). The growth delta must fit `max_extra_bytes` (the explicit
+    // --kv-budget-gb headroom; OutOfMemory otherwise) and the OomGuard; existing rows are copied on `stream`, which is
+    // synchronised before the old pool is freed. *reallocated = true when the pool views changed (callers must drop
+    // every captured CUDA graph that baked the old views). On ANY failure the existing state is untouched.
+    Status ensure_capacity(CudaDevice& dev, CudaStream& stream, uint32_t needed_len, bool* reallocated,
+                           uint64_t max_extra_bytes = UINT64_MAX);
+
+    // Two-phase growth (TP = 2 consensus: every rank prepares, the ranks agree, then ALL commit or ALL abort, so the
+    // capacity stays identical across ranks): `prepare_growth` checks the budgets and allocates + zeroes the new pool
+    // WITHOUT touching the live state (g->cap == 0 when nothing is needed); `commit_growth` copies the rows and swaps;
+    // `abort_growth` drops the prepared pool (stream-synchronised first).
+    Status prepare_growth(CudaDevice& dev, CudaStream& stream, uint32_t needed_len, uint64_t max_extra_bytes,
+                          Dsv41PoolGrowth* g);
+    Status commit_growth(CudaStream& stream, Dsv41PoolGrowth* g);
+    void   abort_growth(CudaStream& stream, Dsv41PoolGrowth* g) noexcept;
+
+    uint32_t capacity() const noexcept { return cap_len_.load(std::memory_order_relaxed); }
     uint32_t max_len() const noexcept { return max_len_; }
+    uint64_t pool_bytes() const noexcept { return pool_bytes_; }
 
     // Verify transaction (device side + cursor). `begin_verify` backs the ratio-2 carries up.
     Status begin_verify(CudaStream& stream, uint32_t rows);
@@ -161,16 +183,17 @@ public:
     BufferView stash_comb() const noexcept { return stash_comb_; } // F32 [127, 16]
     BufferView stash_enc_tap(uint32_t tap_slot) const noexcept;    // BF16 [127, D] (DSpark slots only; else empty)
     uint32_t   comp_rows(uint32_t kv_slot) const noexcept { return kv_slot < comp_rows_.size() ? comp_rows_[kv_slot] : 0u; }
-    uint64_t   bytes() const noexcept { return buf_.size + pool_buf_.size; }
+    uint64_t   bytes() const noexcept { return buf_.size + pool_bytes_; }
     const CudaBuffer& buffer() const noexcept { return buf_; }
 
 private:
     Dsv41KvState() = default;
-    Status alloc_pools(CudaDevice& dev, CudaStream& stream, uint32_t cap_len, bool preserve);
+    void bind_pools(CudaBuffer&& nb, uint32_t cap_len) noexcept;
 
     Dsv41Config             cfg_;
     uint32_t                max_len_ = 0;
-    uint32_t                cap_len_ = 0;
+    std::atomic<uint32_t>   cap_len_{0};       // read cross-thread by DeepSeekV41Engine::report()
+    uint64_t                pool_bytes_ = 0;
     CudaBuffer              buf_;
     CudaBuffer              pool_buf_;
     Dsv41SeqCursor          cur_;

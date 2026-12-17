@@ -1801,11 +1801,12 @@ void test_kv_growth() {
         CHECK(false);
         return;
     }
-    const uint32_t max_len = 1u << 17;
+    const uint32_t max_len = 1u << 18;
     std::unique_ptr<Dsv41KvState> kv;
     CHECK_OK(Dsv41KvState::create(*dev, *st, c, max_len, true, &kv));
     if (!kv) return;
     CHECK(kv->capacity() == 65536u && kv->max_len() == max_len);
+    CHECK(kv->pool_bytes() == dsv41_pool_bytes(c, 65536u));
     const uint32_t rows0 = kv->comp_rows(0);
     std::vector<uint8_t> pat(size_t(rows0) * kKvRecordBytes), ipat(size_t(rows0) * kIndexHeadDim * 2u);
     std::mt19937_64 rng(4242);
@@ -1814,20 +1815,44 @@ void test_kv_growth() {
     CHECK_OK(st->copy_h2d_async(kv->comp_pool(0), pat.data(), pat.size()));
     CHECK_OK(st->copy_h2d_async(kv->ikeys(0), ipat.data(), ipat.size()));
     CHECK_OK(st->synchronize());
+    std::vector<uint8_t> back(pat.size()), iback(ipat.size());
+    auto intact = [&]() {
+        bool ok = st->copy_d2h_async(back.data(), kv->comp_pool(0), back.size()).ok() &&
+                  st->copy_d2h_async(iback.data(), kv->ikeys(0), iback.size()).ok() && st->synchronize().ok();
+        return ok && back == pat && iback == ipat;
+    };
     bool re = true;
     CHECK_OK(kv->ensure_capacity(*dev, *st, 60000u, &re));
     CHECK(!re && kv->capacity() == 65536u);
-    CHECK_OK(kv->ensure_capacity(*dev, *st, 70000u, &re));
+
+    // Explicit --kv-budget-gb headroom: growth needing more than `max_extra_bytes` fails with OutOfMemory BEFORE the
+    // live state is touched (exact boundary: delta - 1 refused, delta accepted further below).
+    const uint64_t delta = dsv41_pool_bytes(c, 131072u) - dsv41_pool_bytes(c, 65536u);
+    const Status capped = kv->ensure_capacity(*dev, *st, 70000u, &re, delta - 1u);
+    CHECK(!capped.ok() && capped.code == ErrorCode::OutOfMemory && !re);
+    CHECK(capped.message.find("--kv-budget-gb") != std::string::npos);
+    CHECK(kv->capacity() == 65536u && kv->comp_rows(0) == rows0 && kv->pool_bytes() == dsv41_pool_bytes(c, 65536u));
+    CHECK(intact());
+
+    // Two-phase growth (TP = 2 consensus): prepare + abort leaves everything untouched; prepare + commit grows.
+    Dsv41PoolGrowth g;
+    CHECK_OK(kv->prepare_growth(*dev, *st, 70000u, UINT64_MAX, &g));
+    CHECK(g.cap == 131072u && g.delta == delta && kv->capacity() == 65536u);
+    kv->abort_growth(*st, &g);
+    CHECK(g.cap == 0u && kv->capacity() == 65536u && intact());
+    CHECK_OK(kv->prepare_growth(*dev, *st, 1000u, UINT64_MAX, &g));
+    CHECK(g.cap == 0u);  // nothing needed
+
+    CHECK_OK(kv->ensure_capacity(*dev, *st, 70000u, &re, delta));
     CHECK(re && kv->capacity() == 131072u && kv->comp_rows(0) > rows0);
-    std::vector<uint8_t> back(pat.size()), iback(ipat.size());
-    CHECK_OK(st->copy_d2h_async(back.data(), kv->comp_pool(0), back.size()));
-    CHECK_OK(st->copy_d2h_async(iback.data(), kv->ikeys(0), iback.size()));
-    CHECK_OK(st->synchronize());
-    CHECK(back == pat && iback == ipat);
+    CHECK(kv->pool_bytes() == dsv41_pool_bytes(c, 131072u));
+    CHECK(intact());  // every existing row preserved
+    CHECK_OK(kv->ensure_capacity(*dev, *st, max_len, &re));
+    CHECK(re && kv->capacity() == max_len && intact());
     CHECK_OK(kv->ensure_capacity(*dev, *st, max_len, &re));
     CHECK(!re);
     const Status over = kv->ensure_capacity(*dev, *st, max_len + 1u, &re);
-    CHECK(!over.ok() && over.code == ErrorCode::ContextOverflow && !re);
+    CHECK(!over.ok() && over.code == ErrorCode::ContextOverflow && !re && kv->capacity() == max_len);
     CHECK(kv->stash_enc_tap(0).valid() && kv->stash_enc_tap(2).valid() && !kv->stash_enc_tap(3).valid());
 }
 

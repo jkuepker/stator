@@ -655,12 +655,13 @@ Status Dsv41EngramStore::prefetch_segments(uint32_t slot, const EngramSegment* s
     if (segs == nullptr || nseg == 0u || nseg > kEngramMaxSegments) return arg_err("prefetch: bad segment list");
     if (slot >= params_.size()) return arg_err("prefetch: bad Engram slot");
     if (dst == nullptr || ticket == nullptr) return arg_err("prefetch: null argument");
-    uint32_t n = 0;
+    uint64_t n64 = 0;  // 64-bit: nseg * UINT32_MAX cannot wrap
     for (uint32_t s = 0; s < nseg; ++s) {
         if (segs[s].n == 0u || segs[s].ids == nullptr) return arg_err("prefetch: empty segment");
-        n += segs[s].n;
+        n64 += segs[s].n;
     }
-    if (n > max_rows_) return arg_err("prefetch: n must be in [1, max_rows]");
+    if (n64 > max_rows_) return arg_err("prefetch: total rows must be in [1, max_rows]");
+    const uint32_t n = static_cast<uint32_t>(n64);
     {
         std::unique_lock<std::mutex> lk(mu_);
         Job* free_job = nullptr;

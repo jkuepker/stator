@@ -390,11 +390,16 @@ struct DeepSeekV41Engine::Impl {
     uint32_t spec_k = 0;
     std::atomic<bool>  spec_rt{true};
     std::atomic<float> cut_override{-1.0f};
-    uint64_t graph_captures = 0, graph_launches = 0;
+    // Counters read by report() / prof_report() from other threads: relaxed atomics.
+    std::atomic<uint64_t> graph_captures{0}, graph_launches{0};
     bool     draft_graphs_on = false;  // capture ds_draft / ds_commit (rollback STATOR_NO_DS41_DRAFT_GRAPHS=1)
     bool     batch_on = false;         // batched multi-stream decode (rollback STATOR_NO_DS41_BATCH_DECODE=1)
-    std::atomic<uint64_t> batched_steps{0}, batched_rows{0};  // read by report() from other threads
-    uint64_t kv_regrows = 0;
+    std::atomic<uint64_t> batched_steps{0}, batched_rows{0};
+    std::atomic<uint64_t> kv_regrows{0};
+    uint64_t kv_bytes_total = 0;       // all slots' KV state (fixed + pools), kept exact across pool growth
+    // TP = 2: slot index chosen by rank 0 for the next admission (Admit / Debug / Logprobs commands carry it) so both
+    // ranks use the SAME slot index -- and hence identical pool capacities, a lockstep invariant of grow_slot.
+    uint32_t forced_slot = UINT32_MAX;
 
     // ---- stage profiler (STATOR_DS41_PROFILE=1; zero work otherwise) -----------------------------------------------
     bool     profile_on = false;
@@ -404,22 +409,35 @@ struct DeepSeekV41Engine::Impl {
     uint32_t prof_decode_steps = 0;
     Clock::time_point prof_t0{};
 
+    // Stage timers measure EXCLUSIVE time: opening a nested scope charges the enclosing scope's elapsed time to the
+    // enclosing bucket and pauses it; closing the nested scope resumes it (no double counting of nested stages).
+    struct ProfScope;
+    ProfScope* prof_top = nullptr;
+    static double ms_between(Clock::time_point a, Clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    }
     struct ProfScope {
         Impl*             I;
         uint32_t          b;
         bool              live;
+        ProfScope*        parent = nullptr;
         Clock::time_point t0{};
         ProfScope(Impl* impl, uint32_t bucket) : I(impl), b(bucket), live(impl->profile_on && !impl->capturing) {
-            if (live) {
-                (void)I->stream->synchronize();
-                t0 = Clock::now();
-            }
+            if (!live) return;
+            (void)I->stream->synchronize();
+            t0 = Clock::now();
+            parent = I->prof_top;
+            if (parent != nullptr) I->prof_ms[parent->b] += ms_between(parent->t0, t0);  // pause the parent
+            I->prof_top = this;
         }
         ~ProfScope() {
             if (!live) return;
             (void)I->stream->synchronize();
-            I->prof_ms[b] += ms_since(t0);
+            const Clock::time_point now = Clock::now();
+            I->prof_ms[b] += ms_between(t0, now);
             I->prof_n[b] += 1u;
+            I->prof_top = parent;
+            if (parent != nullptr) parent->t0 = now;  // resume the parent
         }
         ProfScope(const ProfScope&) = delete;
         ProfScope& operator=(const ProfScope&) = delete;
@@ -446,7 +464,8 @@ struct DeepSeekV41Engine::Impl {
             acc = metrics.spec_accepted_total;
         }
         std::snprintf(buf, sizeof(buf), " graphs=%llu/%llu accept=%llu/%llu(%.2f) batched=%llu",
-                      static_cast<unsigned long long>(graph_captures), static_cast<unsigned long long>(graph_launches),
+                      static_cast<unsigned long long>(graph_captures.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(graph_launches.load(std::memory_order_relaxed)),
                       static_cast<unsigned long long>(acc), static_cast<unsigned long long>(prop),
                       prop > 0u ? double(acc) / double(prop) : 0.0,
                       static_cast<unsigned long long>(batched_steps.load(std::memory_order_relaxed)));
@@ -502,6 +521,7 @@ struct DeepSeekV41Engine::Impl {
         // DSpark draft-block SWA ring: the 5 draft rows always sit at FIXED slots 0..4 (block_start_pos = 0, ring size 5),
         // so csa2_attention's by-value block arguments are constant and the whole draft forward is graph-capturable.
         CudaBuffer ds_block;
+        CudaBuffer cons;   // TP = 2 grow consensus: [0, 8) send, [64, 80) gathered
     } sc;
     uint32_t big_ring_size = 0;
     // ---- pinned-mapped host metadata (device-visible; written only while the stream is idle) ----------------------
@@ -750,6 +770,7 @@ struct DeepSeekV41Engine::Impl {
                 DS41_TRY(stream->synchronize());  // host vectors / arrays die here
             }
         }
+        DS41_TRY(alloc(256u, &s.cons));
         big_ring_size = static_cast<uint32_t>(R) + kSlidingWindow;
         if (static_cast<uint64_t>(R) + (kSlidingWindow - 1u) > kSwaRingSize) {
             DS41_TRY(alloc(uint64_t(big_ring_size) * kKvRecordBytes, &s.big_ring));
@@ -1287,7 +1308,7 @@ struct DeepSeekV41Engine::Impl {
                                             w->final_norm, drows(sc.hidden, R), drows(sc.normed, R), R, W, true));
         }
         if (R <= std::max<uint32_t>(kHeadRowBlock, kMaxTokensPerStep)) {
-            DS41_TRY(enqueue_head(0, R, pc.head));
+            DS41_TRY(enqueue_head(0, R, pc.head, pc.exact));
         }
         return Status::Ok();
     }
@@ -1342,12 +1363,14 @@ struct DeepSeekV41Engine::Impl {
 
     // Vocab-parallel head of normed rows [row0, row0 + n): Greedy -> per-rank top-1 (gathered) into pinned h_vals /
     // h_ids [W, n]; Logits -> full F32 logits [n, V] (TP = 2 re-interleaved) left in logits_view(n).
-    Status enqueue_head(uint32_t row0, uint32_t n, HeadKind kind) {
+    // `exact` = the pass's rows-exact flag (strict_rows_exact || rows <= 8): decode / verify (R <= 8) and strict passes
+    // keep the exact GEMV; multi-row non-strict prompt_logprobs blocks may take the MMA prefill path.
+    Status enqueue_head(uint32_t row0, uint32_t n, HeadKind kind, bool exact) {
         DS41_PROF(kPHead);
         CudaStream& s = *stream;
         const BufferView x = sc.normed.view(uint64_t(row0) * D * 2u, uint64_t(n) * D * 2u);
         const BufferView lg = sc.logits.view(0, uint64_t(n) * Vl * 4u);
-        DS41_TRY(kn::exl3_linear(s, x, w->head, lg, sc.s16.view(), sc.s32.view(), n, true, false, true));
+        DS41_TRY(kn::exl3_linear(s, x, w->head, lg, sc.s16.view(), sc.s32.view(), n, true, false, exact));
         if (kind == HeadKind::Greedy) {
             const BufferView tv = sc.tk_vals.view(0, uint64_t(n) * 4u), ti = sc.tk_ids.view(0, uint64_t(n) * 4u);
             DS41_TRY(kn::logits_topk_local(s, lg, tv, ti, n, Vl, vlo, 1u));
@@ -1396,38 +1419,89 @@ struct DeepSeekV41Engine::Impl {
         return bi;
     }
 
-    // Runs one target pass: metadata + Engram prefetch, then eager enqueue or a captured graph (Full, R <= 8).
-    // Grow a slot's compressed pools so positions [0, needed) fit (doubling, OomGuard-checked). Any reallocation drops
-    // every captured graph (they baked the old pool views); the next steps recapture.
-    Status grow_slot(Dsv41KvState* st, uint32_t needed) {
-        bool re = false;
-        DS41_TRY(st->ensure_capacity(*dev, *stream, std::min<uint32_t>(needed, cfg.max_model_len), &re));
-        if (re) {
-            stream->invalidate_graphs();
-            ++kv_regrows;
-        }
+    // TP = 2 ok / fail consensus (both ranks call it at the same lockstep point): true iff EVERY rank reported ok.
+    // One 4-byte all-gather on a dedicated device buffer, host-synchronised (growth is rare).
+    Status tp_consensus(bool local_ok, bool* all_ok) {
+        *all_ok = local_ok;
+        if (!tp) return Status::Ok();
+        DS41_PROF(kPTpSync);
+        const uint32_t mine[2] = {kTpMagic, local_ok ? 1u : 0u};
+        uint32_t both[2 * 2] = {};
+        DS41_TRY(stream->copy_h2d_async(sc.cons.view(0, sizeof(mine)), mine, sizeof(mine)));
+        DS41_TRY(comm->all_gather_bf16(sc.cons.view(0, sizeof(mine)), sc.cons.view(64, sizeof(both)), sizeof(mine) / 2u,
+                                       *stream));
+        DS41_TRY(stream->copy_d2h_async(both, sc.cons.view(64, sizeof(both)), sizeof(both)));
+        DS41_TRY(stream->synchronize());  // `mine` / `both` are stack arrays
+        if (both[0] != kTpMagic || both[2] != kTpMagic) return desync("corrupt grow consensus");
+        *all_ok = both[1] == 1u && both[3] == 1u;
         return Status::Ok();
     }
 
+    // Grow a slot's compressed pools so positions [0, needed) fit (doubling; the explicit --kv-budget-gb and the
+    // OomGuard are checked BEFORE the live state is touched). TP = 2: every rank prepares the growth, the ranks agree,
+    // and then ALL commit or ALL abort -- slot indices are identical across ranks (rank 0 picks them), so capacities
+    // (and therefore this function's `needed > capacity` entry decision) stay identical: a lockstep invariant. Any
+    // reallocation drops every captured graph (they baked the old pool views); the next steps recapture.
+    // MUST only be called at lockstep points (prefill / decode / batch / debug / logprobs bodies), never in admission.
+    Status grow_slot(Dsv41KvState* st, uint32_t needed) {
+        if (needed <= st->capacity()) return Status::Ok();
+        const uint64_t budget = cfg.kv_budget_bytes;
+        const uint64_t max_extra =
+            budget == 0u ? UINT64_MAX : (budget > kv_bytes_total ? budget - kv_bytes_total : 0u);
+        Dsv41PoolGrowth g;
+        const Status local = st->prepare_growth(*dev, *stream, needed, max_extra, &g);
+        bool all_ok = local.ok();
+        const Status cs = tp_consensus(local.ok(), &all_ok);
+        if (!cs.ok() || !all_ok) {
+            st->abort_growth(*stream, &g);  // capacity / pools / byte total untouched on EVERY rank
+            if (!cs.ok()) return cs;
+            return local.ok() ? Status::Err(ErrorCode::OutOfMemory,
+                                            "deepseek_v41 tp: the peer rank could not grow its KV pools")
+                              : local;
+        }
+        if (g.cap == 0u) return Status::Ok();
+        const uint64_t delta = g.delta;
+        DS41_TRY(st->commit_growth(*stream, &g));
+        kv_bytes_total += delta;
+        stream->invalidate_graphs();
+        kv_regrows.fetch_add(1u, std::memory_order_relaxed);
+        return Status::Ok();
+    }
+
+    // Re-arms a pinned-metadata fence at scope exit -- on success AND on every error return -- so device work already
+    // enqueued against that metadata is always waited for before the host rewrites it.
+    struct FenceArm {
+        Impl*     I;
+        uint64_t* ev;
+        ~FenceArm() { (void)I->fence_mark(*ev); }
+    };
+
+    // Runs one target pass: metadata + Engram prefetch, then eager enqueue or a captured graph (Full, R <= 8).
     Status run_pass(PassCtx& pc) {
         normalize_segments(pc);
         for (uint32_t s = 0; s < pc.nseg; ++s) DS41_TRY(grow_slot(pc.seg[s].st, pc.seg[s].pos0 + pc.seg[s].rows));
         // The pinned pass metadata is rewritten below: wait only for the last pass that read it (no full sync).
         DS41_TRY(fence_wait(fence_pass));
+        const FenceArm arm{this, &fence_pass};
         const bool graph = graphs_on && pc.nseg == 1u && pc.kind == PassKind::Full && pc.rows <= kMaxTokensPerStep &&
                            pc.head != HeadKind::None && pc.exact;
-        DS41_TRY(prepare_pass(pc, graph));
-        if (!graph) {
-            const Status st = enqueue_pass(pc);
-            // Release every Engram job slot even when the enqueue failed midway (wait on a consumed ticket is a no-op).
+        // Release every Engram job slot even when a step failed midway (wait on a consumed ticket is a no-op).
+        auto release_tickets = [&pc, this]() {
             for (uint64_t t : pc.eng_ticket) {
                 if (t != 0u) (void)engram->wait(t);
             }
-            DS41_TRY(st);
-            return fence_mark(fence_pass);
+        };
+        const Status ps = prepare_pass(pc, graph);
+        if (!ps.ok()) {
+            release_tickets();
+            return ps;
         }
-        DS41_TRY(launch_pass_graph(pc));
-        return fence_mark(fence_pass);
+        if (!graph) {
+            const Status st = enqueue_pass(pc);
+            release_tickets();
+            return st;
+        }
+        return launch_pass_graph(pc);
     }
 
     Status launch_pass_graph(const PassCtx& pc) {
@@ -1473,6 +1547,19 @@ struct DeepSeekV41Engine::Impl {
             n = kCtxCommitRows;
         }
         DS41_TRY(fence_wait(fence_commit));  // c_pos / c_slot / tap_perm are pinned metadata
+        {
+            const FenceArm arm{this, &fence_commit};  // re-armed on success and on every error return
+            DS41_TRY(write_and_enqueue_ds_commit(st, slot, pos_first, tap_row0, n));
+        }
+        Dsv41SeqCursor& c = st->cursor();
+        const uint32_t lo = pos_first, hi = pos_first + n;
+        if (c.ds_ctx_hi != lo) c.ds_ctx_lo = lo;  // non-contiguous history => restart the window
+        c.ds_ctx_hi = hi;
+        return Status::Ok();
+    }
+
+    Status write_and_enqueue_ds_commit(Dsv41KvState* st, uint32_t slot, uint32_t pos_first, uint32_t tap_row0,
+                                       uint32_t n) {
         int32_t* cp = host<int32_t>(md.c_pos);
         int32_t* cs = host<int32_t>(md.c_slot);
         int32_t* tpm = host<int32_t>(md.tap_perm);
@@ -1488,16 +1575,9 @@ struct DeepSeekV41Engine::Impl {
             key.rows = static_cast<uint16_t>(n);
             key.batch_bucket = static_cast<uint16_t>(slot + 1u);
             key.spec_mode = static_cast<uint8_t>(cfg.spec.mode);
-            DS41_TRY(launch_graph_or_capture(key, [this, st, n]() { return enqueue_ds_commit(st, n); }));
-        } else {
-            DS41_TRY(enqueue_ds_commit(st, n));
+            return launch_graph_or_capture(key, [this, st, n]() { return enqueue_ds_commit(st, n); });
         }
-        DS41_TRY(fence_mark(fence_commit));
-        Dsv41SeqCursor& c = st->cursor();
-        const uint32_t lo = pos_first, hi = pos_first + n;
-        if (c.ds_ctx_hi != lo) c.ds_ctx_lo = lo;  // non-contiguous history => restart the window
-        c.ds_ctx_hi = hi;
-        return Status::Ok();
+        return enqueue_ds_commit(st, n);
     }
 
     // Device body of ds_commit (positions / ring slots / tap rows only through the pinned metadata).
@@ -1527,6 +1607,7 @@ struct DeepSeekV41Engine::Impl {
         CudaStream& s = *stream;
         const uint32_t N = kDsparkBlockSize;
         DS41_TRY(fence_wait(fence_draft));  // d_ids / d_pos / ctx_slots are pinned metadata
+        const FenceArm arm{this, &fence_draft};  // re-armed on success and on every error return
         int32_t* di = host<int32_t>(md.d_ids);
         int32_t* dp = host<int32_t>(md.d_pos);
         for (uint32_t i = 0; i < N; ++i) {
@@ -1558,7 +1639,6 @@ struct DeepSeekV41Engine::Impl {
         const BufferView ci = tp ? sc.cand_ids.view(0, uint64_t(N) * W * kc * 4u) : sc.tk_ids.view(0, uint64_t(N) * kc * 4u);
         DS41_TRY(kn::dspark_markov_draft(s, ci, cv, drows(sc.hidden, N), dw.markov_w1, dw.markov_w2, dw.conf_w,
                                          md.h_draft.view(0, N * 4u), md.h_conf.view(0, N * 4u), anchor, N, W * kc));
-        DS41_TRY(fence_mark(fence_draft));
         DS41_TRY(s.synchronize());  // the host decides the verify width from these drafts / confidences
         std::memcpy(drafts, md.h_draft.host_ptr, N * 4u);
         std::memcpy(confs, md.h_conf.host_ptr, N * 4u);
@@ -1652,8 +1732,20 @@ struct DeepSeekV41Engine::Impl {
         status[slot].decoded_tokens = decoded;
     }
 
-    Status acquire_slot(uint32_t* out) {
+    // First free slot index (UINT32_MAX when none). Rank 0 sends it with Admit / Debug / Logprobs.
+    uint32_t peek_free_slot() const noexcept {
         for (uint32_t i = 0; i < slot_busy.size(); ++i) {
+            if (slot_busy[i] == 0u) return i;
+        }
+        return UINT32_MAX;
+    }
+
+    Status acquire_slot(uint32_t* out) {
+        // TP: rank 0 chose the slot index; both ranks must take that very slot (identical capacities across ranks).
+        const uint32_t forced = forced_slot;
+        forced_slot = UINT32_MAX;
+        for (uint32_t i = 0; i < slot_busy.size(); ++i) {
+            if (forced != UINT32_MAX && i != forced) continue;
             if (slot_busy[i] == 0u) {
                 slot_busy[i] = 1u;
                 DS41_TRY(slots[i]->reset(*stream));
@@ -1746,15 +1838,8 @@ struct DeepSeekV41Engine::Impl {
             return false;
         }
         a.slot = slot;
-        {
-            // On-demand pool growth: room for the prompt + 1024 tokens now; past that the pools double only when the
-            // sequence actually approaches the capacity (a huge max_tokens never pre-grows to max_model_len).
-            const Status gs = grow_slot(slots[slot].get(), a.prompt_len + 1024u);
-            if (!gs.ok()) {
-                finish(a, FinishReason::Error, {}, gs.message);
-                return false;
-            }
-        }
+        // (No pool growth here: on TP = 2 rank 0 admits OUTSIDE lockstep, before the Admit command reaches rank 1. The
+        // growth hint runs at the first prefill action instead -- a lockstep point on both ranks.)
         a.toks = a.req.prompt_tokens;
         a.toks.reserve(size_t(a.prompt_len) + std::min<uint32_t>(a.req.sampling.max_tokens, cfg.max_model_len) + 8u);
         a.comp.resize(a.toks.size());
@@ -1775,6 +1860,12 @@ struct DeepSeekV41Engine::Impl {
     Status prefill_step(Active& a) {
         Dsv41KvState* st = slots[a.slot].get();
         const CedPlan& plan = a.plan;
+        if ((a.phase == Phase::Encoder || a.phase == Phase::FullPrefill) && a.prefill_done == 0u) {
+            // On-demand pool growth hint (lockstep on both TP ranks): room for the prompt + 1024 tokens, clamped to
+            // max_model_len HERE only; past that the pools double when a pass actually needs it (run_pass catches
+            // genuine overflow), so a huge max_tokens never pre-grows to max_model_len.
+            DS41_TRY(grow_slot(st, std::min<uint32_t>(cfg.max_model_len, a.prompt_len + 1024u)));
+        }
         if (a.phase == Phase::Encoder || a.phase == Phase::FullPrefill) {
             if (a.prefill_done < plan.prefill_end) {
                 const uint32_t n = std::min(a.chunk, plan.prefill_end - a.prefill_done);
@@ -2182,7 +2273,9 @@ struct DeepSeekV41Engine::Impl {
             s = run_pass(pc);
             for (uint32_t h0 = 0; h0 < n && s.ok(); h0 += kHeadRowBlock) {
                 const uint32_t hn = std::min(kHeadRowBlock, n - h0);
-                if (n > std::max<uint32_t>(kHeadRowBlock, kMaxTokensPerStep) || h0 > 0u) s = enqueue_head(h0, hn, HeadKind::Logits);
+                if (n > std::max<uint32_t>(kHeadRowBlock, kMaxTokensPerStep) || h0 > 0u) {
+                    s = enqueue_head(h0, hn, HeadKind::Logits, cfg.strict_rows_exact || hn <= kMaxTokensPerStep);
+                }
                 if (s.ok()) s = stream->copy_d2h_async(md.h_logits.host_ptr, logits_view(hn), uint64_t(hn) * V * 4u);
                 if (s.ok()) s = stream->synchronize();
                 if (s.ok() && out != nullptr) {
@@ -2241,7 +2334,7 @@ struct DeepSeekV41Engine::Impl {
             if (s.ok() && first && o.keep_logits) {
                 // Full logits of the first decode row (token n - 1 at position n - 1): its normed hidden is still row 0
                 // of sc.normed (the step's later work never touches it) and the head is rows-exact.
-                s = enqueue_head(0, 1, HeadKind::Logits);
+                s = enqueue_head(0, 1, HeadKind::Logits, true);
                 if (s.ok()) s = stream->copy_d2h_async(md.h_logits.host_ptr, logits_view(1), uint64_t(V) * 4u);
                 if (s.ok()) s = stream->synchronize();
                 if (s.ok()) {
@@ -2431,7 +2524,11 @@ struct DeepSeekV41Engine::Impl {
                 a.seq_id = cmd.seq_id;
                 a.events = false;
                 a.use_spec = true;
-                (void)admit_begin(std::move(a));
+                forced_slot = cmd.arg0;  // rank 0's slot index (identical pool capacities on both ranks)
+                const bool admitted = admit_begin(std::move(a));
+                forced_slot = UINT32_MAX;
+                if (!admitted) return desync("admission of request " + std::to_string(cmd.seq_id) + " into slot " +
+                                             std::to_string(cmd.arg0) + " failed");
                 break;
             }
             case TpKind::Prefill: {
@@ -2490,7 +2587,9 @@ struct DeepSeekV41Engine::Impl {
                 if (!ids.empty()) std::memcpy(ids.data(), payload.data() + sizeof(o), ids.size() * 4u);
                 apply_spec_knobs(cmd);
                 Dsv41DebugResult r;
+                forced_slot = cmd.arg0;  // rank 0's slot index
                 const Status ds = debug_body(ids, o, &r);
+                forced_slot = UINT32_MAX;
                 // Deterministic failures fail identically on rank 0; anything else desynchronises the collectives.
                 if (!ds.ok()) std::fprintf(stderr, "[deepseek_v41 tp] rank %u: debug pass failed: %s\n", rank, ds.message.c_str());
                 break;
@@ -2499,7 +2598,9 @@ struct DeepSeekV41Engine::Impl {
                 if ((payload.size() % 4u) != 0u) return desync("bad logprobs payload");
                 std::vector<int32_t> ids(payload.size() / 4u);
                 if (!ids.empty()) std::memcpy(ids.data(), payload.data(), payload.size());
+                forced_slot = cmd.arg0;  // rank 0's slot index
                 const Status ls = logprobs_body(ids, 0u, nullptr);
+                forced_slot = UINT32_MAX;
                 if (!ls.ok()) {
                     std::fprintf(stderr, "[deepseek_v41 tp] rank %u: prompt_logprobs pass failed: %s\n", rank,
                                  ls.message.c_str());
@@ -2608,7 +2709,7 @@ struct DeepSeekV41Engine::Impl {
     void lead_prefill(Active& a) {
         if (tp_leader()) {
             if (!a.tp_announced) {
-                TpCmd c = make_cmd(TpKind::Admit, a.seq_id);
+                TpCmd c = make_cmd(TpKind::Admit, a.seq_id, a.slot);  // rank 1 takes the SAME slot index
                 if (!tp_send(c, tp_pack_request(a.req, a.seed)).ok()) {
                     finish(a, FinishReason::Error, {}, "deepseek_v41 tp: lockstep channel down");
                     return;
@@ -2922,6 +3023,8 @@ Status DeepSeekV41Engine::create(const EngineConfig& cfg_in, const BundleInfo& i
         }
     }
     I.slot_busy.assign(nslots, 0u);
+    I.kv_bytes_total = 0;
+    for (const auto& s : I.slots) I.kv_bytes_total += s->bytes();  // explicit --kv-budget-gb accounting base
     I.slot_cut.assign(nslots, kCutInit);
     I.slot_acc.assign(nslots, 0.5f * (kAccHigh + kAccLow));
 
@@ -3046,9 +3149,11 @@ Status DeepSeekV41Engine::eval_prompt_logprobs(const std::vector<int32_t>& ids, 
     if (I.tp_leader()) {
         std::vector<uint8_t> payload(size_t(P) * 4u);
         std::memcpy(payload.data(), ids.data(), payload.size());
-        DS41_TRY(I.tp_send(Impl::make_cmd(TpKind::Logprobs), payload));
+        I.forced_slot = I.peek_free_slot();  // both ranks take this slot index
+        DS41_TRY(I.tp_send(Impl::make_cmd(TpKind::Logprobs, 0, I.forced_slot), payload));
     }
     const Status s = I.logprobs_body(ids, top_k, out);
+    I.forced_slot = UINT32_MAX;
     out->eval_ms = ms_since(t0);
     return s;
 }
@@ -3118,11 +3223,18 @@ Status DeepSeekV41Engine::debug_generate(const std::vector<int32_t>& prompt, con
         std::vector<uint8_t> payload(sizeof(Dsv41DebugOptions) + prompt.size() * 4u);
         std::memcpy(payload.data(), &opts, sizeof(Dsv41DebugOptions));
         std::memcpy(payload.data() + sizeof(Dsv41DebugOptions), prompt.data(), prompt.size() * 4u);
-        TpCmd c = Impl::make_cmd(TpKind::Debug);
+        I.forced_slot = I.peek_free_slot();  // both ranks take this slot index
+        TpCmd c = Impl::make_cmd(TpKind::Debug, 0, I.forced_slot);
         I.stamp_spec_knobs(&c);
-        DS41_TRY(I.tp_send(c, payload));
+        const Status ss = I.tp_send(c, payload);
+        if (!ss.ok()) {
+            I.forced_slot = UINT32_MAX;
+            return ss;
+        }
     }
-    return I.debug_body(prompt, opts, out);
+    const Status s = I.debug_body(prompt, opts, out);
+    I.forced_slot = UINT32_MAX;
+    return s;
 }
 
 Status DeepSeekV41Engine::debug_dspark_probe(const std::vector<int32_t>& prompt, uint32_t prior_rows,
@@ -3157,14 +3269,14 @@ Dsv41EngineReport DeepSeekV41Engine::report() const noexcept {
     r.suffix_on = I.suffix_on;
     r.engram_on = I.engram_on;
     r.cuda_graphs_on = I.graphs_on;
-    r.graph_captures = I.graph_captures;
-    r.graph_launches = I.graph_launches;
+    r.graph_captures = I.graph_captures.load(std::memory_order_relaxed);
+    r.graph_launches = I.graph_launches.load(std::memory_order_relaxed);
     r.draft_graphs_on = I.draft_graphs_on;
     r.batch_decode_on = I.batch_on;
     r.profile_on = I.profile_on;
     r.batched_steps = I.batched_steps.load(std::memory_order_relaxed);
     r.batched_rows = I.batched_rows.load(std::memory_order_relaxed);
-    r.kv_regrows = I.kv_regrows;
+    r.kv_regrows = I.kv_regrows.load(std::memory_order_relaxed);
     uint32_t cap = 0;
     for (const auto& s : I.slots) cap = std::max(cap, s->capacity());
     r.kv_cap_max = cap;
