@@ -149,8 +149,8 @@ def render_chart(data: dict, out_path: Path):
         chart_bottom = panel_y + panel_h - 16 * S
         n_rows = max(1, len(rows))
         row_h = (chart_bottom - chart_top) // n_rows
-        label_w = 132 * S
-        val_w = 132 * S
+        label_w = 148 * S
+        val_w = 138 * S
         bar_x0 = px0 + 22 * S + label_w
         bar_max_w = panel_w - 44 * S - label_w - val_w
 

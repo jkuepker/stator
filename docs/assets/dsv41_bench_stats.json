@@ -1,0 +1,107 @@
+{
+  "hardware": "2x NVIDIA DGX SPARK (GB10 / SM121) · DUAL-RAIL 200 GbE RoCEv2 · TP=2",
+  "title": "stator · DeepSeek-V4.1-Flash-1214",
+  "version": "v1 → Wave 1–2C",
+  "subtitle": "552B MoE + 196B NVMe Engram · EXL3 2.53 bpw mul1 · Pure C++20 + CUDA SM121 · localeval verified",
+  "meta_right": "vs Mia TensorFold TP=2 (ff04770b) · 0 warnings",
+  "series_names": [
+    "Mia TensorFold TP=2",
+    "stator v1 Bring-Up",
+    "stator Wave 1–2C"
+  ],
+  "kpis": [
+    {
+      "label": "32K Prefill Speedup",
+      "value": "1,992 tok/s",
+      "note": "2.24x vs v1 (889) · 32K TTFT 38.6 -> 16.7s"
+    },
+    {
+      "label": "32K Decode Speedup",
+      "value": "30.9 tok/s",
+      "note": "2.5x vs v1 (12.4) · peak 67.3 tok/s"
+    },
+    {
+      "label": "Free RAM Headroom",
+      "value": "18 / 18 GiB",
+      "note": "vs TensorFold 13 / 11 GiB · 4 slots @ 1M ctx"
+    },
+    {
+      "label": "v1 Quality (GSM8K/IF)",
+      "value": "92% / 96%",
+      "note": "Wave 1-2C GSM8K 0.12 (FP8 A/B pending)"
+    }
+  ],
+  "prefill_series": [
+    {
+      "label": "1K Prompt",
+      "sub": "1,029 tok",
+      "values": [1885, 629, 1253]
+    },
+    {
+      "label": "4K Prompt",
+      "sub": "4,074 tok",
+      "values": [2577, 853, 1812]
+    },
+    {
+      "label": "16K Prompt",
+      "sub": "16,329 tok",
+      "values": [2966, 869, 1951]
+    },
+    {
+      "label": "32K Prompt",
+      "sub": "33,256 tok",
+      "values": [2975, 889, 1992]
+    }
+  ],
+  "decode_series": [
+    {
+      "label": "128t Decode",
+      "sub": "c=1 median",
+      "values": [76.6, 34.2, 23.9]
+    },
+    {
+      "label": "4K Decode",
+      "sub": "c=1 median",
+      "values": [65.0, 12.0, 20.9]
+    },
+    {
+      "label": "32K Decode",
+      "sub": "c=1 (peak 67.3)",
+      "values": [58.6, 12.4, 30.9]
+    },
+    {
+      "label": "2 Streams",
+      "sub": "c=2 aggregate",
+      "values": [86.4, 12.4, 21.3]
+    },
+    {
+      "label": "4 Streams",
+      "sub": "c=4 (TTFT 2.25s)",
+      "values": [99.6, 12.3, 24.7]
+    }
+  ],
+  "quality_strip": [
+    {
+      "label": "v1 GSM8K / IFEval",
+      "value": "0.920 / 0.960"
+    },
+    {
+      "label": "Wave 1-2C GSM8K",
+      "value": "0.12 (FP8 debug)"
+    },
+    {
+      "label": "Parallel Tools",
+      "value": "4/4 DSML (93%)"
+    },
+    {
+      "label": "GB10 GPU Suites",
+      "value": "1050/1050 PASS"
+    },
+    {
+      "label": "Compiler Gate",
+      "value": "0 warnings (sm_121a)"
+    }
+  ],
+  "footer_left": "Pure C++20 + CUDA SM121 · localeval + unanimis (v1: 36d08bfe/3ef8c7c2, Wave 1-2C: 72b68c83) · L2-swizzle 13fb14b ready",
+  "footer_right": "stator · 2x DGX Spark GB10 TP=2"
+}
