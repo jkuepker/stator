@@ -143,6 +143,7 @@ SpecMode parse_spec_mode(const std::string& s) {
     if (s == "dspark") return SpecMode::DSpark;
     if (s == "cascade") return SpecMode::Cascade;
     if (s == "mtp") return SpecMode::Mtp;
+    if (s == "solospec") return SpecMode::SoloSpec;
     throw std::invalid_argument("Unknown --spec: " + s);
 }
 
@@ -356,6 +357,16 @@ BenchCli parse_cli(int argc, char** argv) {
         } else if (a == "--spec-k") {
             c.engine_cfg.spec.max_draft_k =
                 std::min<uint32_t>(static_cast<uint32_t>(std::stoul(need(i, "--spec-k"))), kMaxTokensPerStep - 1u);
+        } else if (a == "--solospec-adapter") {
+            c.engine_cfg.spec.solospec_adapter_path = need(i, "--solospec-adapter");
+        } else if (a == "--solospec-block") {
+            c.engine_cfg.spec.solospec_block_size = static_cast<uint32_t>(std::stoul(need(i, "--solospec-block")));
+        } else if (a == "--solospec-tree") {
+            c.engine_cfg.spec.solospec_tree_nodes = static_cast<uint32_t>(std::stoul(need(i, "--solospec-tree")));
+        } else if (a == "--solospec-carry-k") {
+            c.engine_cfg.spec.solospec_carry_top_k = static_cast<uint32_t>(std::stoul(need(i, "--solospec-carry-k")));
+        } else if (a == "--solospec-draft-experts") {
+            c.engine_cfg.spec.solospec_draft_experts = static_cast<uint32_t>(std::stoul(need(i, "--solospec-draft-experts")));
         } else if (a == "--prefill-chunk") {
             c.engine_cfg.prefill_chunk = static_cast<uint32_t>(std::stoul(need(i, "--prefill-chunk")));
             c.explicit_prefill_chunk = true;

@@ -1010,13 +1010,15 @@ Status nvfp4_moe_exact(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayer
     const uint32_t D = ew.d_model, E = ew.n_experts, Is = a.shared_ff;
 
     // Router logits + shared expert gate / up + scalar gate (independent of routing), exactly like moe_layer.
-    const bool pair_router = pair_router_ok(a, a.rows);
-    if (pair_router) {
-        QW4N_TRY(run_pair_router(k, s, a, a.rows));
-    } else {
-        Bf16GemvArgs g{};
-        g.x = a.x; g.w = a.w_router; g.y = a.logits; g.rows = a.rows; g.n = E; g.k = D;
-        QW4N_TRY(k.bf16_gemv(s, g));
+    const bool pair_router = !a.skip_route && pair_router_ok(a, a.rows);
+    if (!a.skip_route) {
+        if (pair_router) {
+            QW4N_TRY(run_pair_router(k, s, a, a.rows));
+        } else {
+            Bf16GemvArgs g{};
+            g.x = a.x; g.w = a.w_router; g.y = a.logits; g.rows = a.rows; g.n = E; g.k = D;
+            QW4N_TRY(k.bf16_gemv(s, g));
+        }
     }
     // v0.9.0: NVFP4_G16 shared gate AND up => one fused gate + up + SwiGLU (writes sh_g / sh_u / sh_h, BITWISE ==
     // the unfused nvfp4_gemv_exact x 2 + swiglu below; it falls back to exactly that sequence when not fusable).
@@ -1033,8 +1035,10 @@ Status nvfp4_moe_exact(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayer
         QW4N_TRY(k.bf16_gemv(s, g));
     }
 
-    const MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, a.rows, E, a.top_k, E};
-    QW4N_TRY(k.moe_route(s, ra));
+    if (!a.skip_route) {
+        const MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, a.rows, E, a.top_k, E};
+        QW4N_TRY(k.moe_route(s, ra));
+    }
     if (!fuse_sh) {
         const SwigluArgs sw{a.sh_g, a.sh_u, a.sh_h, a.rows, Is, 0u, 0u, 0u};
         QW4N_TRY(k.swiglu(s, sw));
@@ -1048,7 +1052,7 @@ Status nvfp4_moe_exact(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayer
     const bool r1_direct = a.rows == 1u && r1_moe_tuning_enabled() && vec16_enabled() &&
                            v16_weights(ew.w_gate, ew.s_gate_block) && v16_weights(ew.w_up, ew.s_up_block) &&
                            v16_weights(ew.w_down, ew.s_down_block);
-    if (!r1_direct) {
+    if (!r1_direct && !a.skip_route) {
         const MoeUnionArgs ua{a.ids, a.union_ids, a.union_count, a.rows, a.top_k, E};
         QW4N_TRY(k.moe_union(s, ua));
     }

@@ -86,6 +86,7 @@ struct EngineMemoryReport {
     uint32_t pass_rows           = 0;
     uint32_t slots               = 0;
     bool     spec_mtp            = false;
+    bool     spec_solospec       = false;
 };
 
 class Qwen4Engine final : public Engine {
