@@ -1,0 +1,153 @@
+#pragma once
+
+// src/models/deepseek_v41/dsv41_kv_state.hpp — Per-sequence DeepSeek-V4.1 attention / compressor / Engram / DSpark state
+// and its speculative-verify transaction (contract §3.3, §3.6, §3.7, §5.2, §6.1, §6.4).
+//
+// Device state of one slot (all `cudaMalloc`, one allocation, page aligned sub-buffers):
+//   swa_ring   U8   [num_layers, 256, 584]       per-layer SWA rings (slot = pos % 256)
+//   comp       U8   [kv sources][rows_k, 584]    compressed KV (rows_k = ceil(max_model_len / ratio_k) + 1)
+//   ikeys      BF16 [kv sources][rows_k, 128]    lightning-indexer keys
+//   carry      F32  [ratio-2 sources, 1024]      `[kv_c | sc_c]` of the open ratio-2 group (+ a verify backup copy)
+//   ds_ring    U8   [dspark layers, 256, 584]    DSpark context rings (committed positions, plain RoPE)
+//   stash_*                                       CED rows entering the first decoder layer (<= 127 rows)
+// Layer-20 candidate blocks and top-512 selections are per-pass scratch (never part of the slot state).
+//
+// Transaction semantics (G1: rejected drafts leave ZERO state mutation):
+//   * SWA ring rows / compressed rows / index keys written by rejected rows are invisible: every read is position-gated
+//     (`n_vis(q) = floor((q + 1) / r)`, SWA window [max(lo, q - 127), q]) and every position is rewritten before it is
+//     first read again. Only host cursors roll back.
+//   * The ratio-2 carry: csa2_compress_and_store leaves carry = [kv_c | sc_c] of the pass's last row (rows - 1);
+//     `commit_verify` rebuilds it from the pass's per-layer kv_c / sc_c tape row n_commit - 1 (the last committed
+//     position, any parity), exactly the R = 1 reference state. `begin_verify` also keeps a backup copy.
+//   * The Engram lookback and DSpark context bounds are host cursors advanced only by committed tokens.
+//
+// `Dsv41SeqCursor` is the pure-host part (unit-testable without CUDA); `Dsv41KvState` owns the device buffers.
+
+#include "dsv41_config.hpp"
+#include "dsv41_engram_store.hpp"
+
+#include "stator/cuda_ctx.hpp"
+#include "stator/types.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace stator::deepseek_v41 {
+
+inline constexpr uint32_t kDsv41CarryFloats = 2u * kHeadDim;  // [kv_c | sc_c] = 1024 F32
+inline constexpr uint32_t kDsv41MaxRatio2   = 8;              // carry plan capacity (1214: 3)
+
+// Where the ratio-2 carry of one kv source must come from after a commit.
+enum class CarrySource : uint8_t {
+    Keep   = 0,  // the pass left the right row in the carry already (or no ratio-2 work happened)
+    Tape   = 1,  // copy row `tape_row` of this pass's kv_c / sc_c tape
+    Backup = 2,  // restore the pre-verify backup
+};
+
+struct CarryPlan {
+    CarrySource source   = CarrySource::Keep;
+    uint32_t    tape_row = 0;
+};
+
+// Pure-host per-sequence cursor.
+struct Dsv41SeqCursor {
+    uint32_t seq_len    = 0;          // committed positions [0, seq_len)
+    uint32_t r0         = 0;          // CED decoder SWA lower bound of this sequence (0 without CED)
+    uint32_t ds_ctx_lo  = 0;          // DSpark rings hold committed positions [ds_ctx_lo, ds_ctx_hi)
+    uint32_t ds_ctx_hi  = 0;
+    EngramLookback lookback;          // last <= 3 committed compressed ids
+    // ---- open verify transaction ----
+    bool     open       = false;
+    uint32_t open_pos0  = 0;
+    uint32_t open_rows  = 0;
+
+    void reset() noexcept;
+
+    // Begin a verify pass of `rows` (1..kMaxTokensPerStep) at pos0 == seq_len.
+    Status open_verify(uint32_t rows) noexcept;
+
+    // Commit the first `n_commit` (1..open_rows) rows of the open pass: seq_len += n_commit, lookback advanced by the
+    // committed compressed ids `committed_c[0..n_commit)`. The device carry fix-up is dsv41_carry_plan(open_pos0,
+    // n_commit) (identical for every ratio-2 source).
+    Status commit_open(uint32_t n_commit, const int64_t* committed_c) noexcept;
+
+    // Linear (non-transactional) advance by `n` committed rows (prefill chunks / R = 1 decode).
+    void advance(uint32_t n, const int64_t* committed_c) noexcept;
+
+    // Roll back to `new_len` <= seq_len. `history_c` = compressed ids of positions [0, new_len) (only the last 3 read).
+    void truncate(uint32_t new_len, const int64_t* history_c) noexcept;
+
+    // DSpark: may an anchor at position `p` draft (complete context [max(p - 128, 0), p))?
+    bool dspark_ready(uint32_t p) const noexcept;
+};
+
+// Ratio-2 carry rule: after committing rows [0, n_commit) of a pass that started at pos0, the carry must hold the row
+// of the last committed position q = pos0 + n_commit - 1 (csa2_compress_and_store's "last row" semantics):
+// always Tape(n_commit - 1).
+CarryPlan dsv41_carry_plan(uint32_t pos0, uint32_t n_commit) noexcept;
+
+// Device bytes of one slot.
+uint64_t dsv41_slot_state_bytes(const Dsv41Config& c, uint32_t max_model_len, bool dspark) noexcept;
+
+// Rows of the compressed KV / ikeys pool of a kv source with compress ratio `ratio`.
+uint32_t dsv41_comp_rows(uint32_t max_model_len, uint32_t ratio) noexcept;
+
+// Slots that fit: min(requested, budget / slot_bytes) with budget = cfg.kv_budget_bytes (0 => MemAvailable minus the OS
+// reserve, read through OomGuard::read_meminfo, AGENTS.md §2.3). Fails with OutOfMemory when not even one slot fits.
+Status dsv41_plan_slots(CudaDevice& dev, uint64_t kv_budget_bytes, uint64_t slot_bytes, uint32_t requested,
+                        uint32_t* out_slots);
+
+class Dsv41KvState {
+public:
+    static Status create(CudaDevice& dev, CudaStream& stream, const Dsv41Config& c, uint32_t max_model_len, bool dspark,
+                         std::unique_ptr<Dsv41KvState>* out);
+
+    Dsv41SeqCursor&       cursor() noexcept { return cur_; }
+    const Dsv41SeqCursor& cursor() const noexcept { return cur_; }
+
+    // New sequence: cursor reset + carries zeroed (stream-ordered).
+    Status reset(CudaStream& stream);
+
+    // Verify transaction (device side + cursor). `begin_verify` backs the ratio-2 carries up.
+    Status begin_verify(CudaStream& stream, uint32_t rows);
+    // `kvc_tape[i]` / `scc_tape[i]` = F32 [>= rows, 512] kv_c / sc_c outputs of ratio-2 source i in the verify pass.
+    Status commit_verify(CudaStream& stream, uint32_t n_commit, const int64_t* committed_c,
+                         const BufferView* kvc_tape, const BufferView* scc_tape);
+    void   truncate(uint32_t new_len, const int64_t* history_c) noexcept { cur_.truncate(new_len, history_c); }
+
+    // ---- views ----
+    BufferView swa_ring(uint32_t layer) const noexcept;            // U8 [256, 584]
+    BufferView comp_pool(uint32_t kv_slot) const noexcept;         // U8 [rows_k, 584]
+    BufferView ikeys(uint32_t kv_slot) const noexcept;             // BF16 [rows_k, 128]
+    BufferView carry(uint32_t r2_idx) const noexcept;              // F32 [1024]
+    BufferView ds_ring(uint32_t block) const noexcept;             // U8 [256, 584]
+    BufferView stash_x() const noexcept { return stash_x_; }       // BF16 [127, 4 * D]
+    BufferView stash_u() const noexcept { return stash_u_; }       // BF16 [127, D]
+    BufferView stash_pre() const noexcept { return stash_pre_; }   // F32 [127, 4]
+    BufferView stash_post() const noexcept { return stash_post_; } // F32 [127, 4]
+    BufferView stash_comb() const noexcept { return stash_comb_; } // F32 [127, 16]
+    uint32_t   comp_rows(uint32_t kv_slot) const noexcept { return kv_slot < comp_rows_.size() ? comp_rows_[kv_slot] : 0u; }
+    uint64_t   bytes() const noexcept { return buf_.size; }
+    const CudaBuffer& buffer() const noexcept { return buf_; }
+
+private:
+    Dsv41KvState() = default;
+
+    CudaBuffer              buf_;
+    Dsv41SeqCursor          cur_;
+    uint32_t                num_layers_ = 0;
+    uint32_t                num_r2_     = 0;
+    uint32_t                ds_layers_  = 0;
+    std::vector<uint32_t>   comp_rows_;
+    BufferView              swa_;
+    std::vector<BufferView> comp_;
+    std::vector<BufferView> ikeys_;
+    BufferView              carry_;
+    BufferView              carry_backup_;
+    BufferView              ds_;
+    BufferView              stash_x_, stash_u_, stash_pre_, stash_post_, stash_comb_;
+};
+
+} // namespace stator::deepseek_v41
