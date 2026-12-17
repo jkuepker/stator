@@ -1152,20 +1152,22 @@ bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs
                           a.sh_gate_quant == QuantKind::NVFP4_G16 && a.sh_up_quant == QuantKind::NVFP4_G16;
     // 1. Router logits + shared-expert scalar gate: BF16 cuBLASLt Tensor Cores for MoE router when R > 32
     //    (STATOR_NO_V15_ROUTER_TC rollback; small rows / fallback stay bitwise exact).
-    if (pair_mma) {
+    if (!a.skip_route && pair_mma) {
         QW4N_MTRY(run_pair_router(k, s, a, R));
     } else {
-        bool router_handled = false;
-        if (R > 32u && !prefill::env_value_disables(std::getenv("STATOR_NO_V15_ROUTER_TC"))) {
-            QW4N_MTRY(prefill::detail::lt_gemm_bf16(st, a.x.dev_ptr<const uint16_t>(), D,
-                                                    a.w_router.dev_ptr<const uint16_t>(), a.logits.dev_ptr<void>(), E,
-                                                    R, E, D, /*out_f32=*/false, &router_handled));
-        }
-        if (!router_handled) {
-            QW4N_MTRY(prefill::detail::launch_prefill_gemv_rows(st, gemv_params(R, E, D, D, E),
-                                                                a.x.dev_ptr<const uint16_t>(),
-                                                                a.w_router.dev_ptr<const uint16_t>(),
-                                                                a.logits.dev_ptr<void>(), nullptr, nullptr));
+        if (!a.skip_route) {
+            bool router_handled = false;
+            if (R > 32u && !prefill::env_value_disables(std::getenv("STATOR_NO_V15_ROUTER_TC"))) {
+                QW4N_MTRY(prefill::detail::lt_gemm_bf16(st, a.x.dev_ptr<const uint16_t>(), D,
+                                                        a.w_router.dev_ptr<const uint16_t>(), a.logits.dev_ptr<void>(),
+                                                        E, R, E, D, /*out_f32=*/false, &router_handled));
+            }
+            if (!router_handled) {
+                QW4N_MTRY(prefill::detail::launch_prefill_gemv_rows(st, gemv_params(R, E, D, D, E),
+                                                                    a.x.dev_ptr<const uint16_t>(),
+                                                                    a.w_router.dev_ptr<const uint16_t>(),
+                                                                    a.logits.dev_ptr<void>(), nullptr, nullptr));
+            }
         }
         QW4N_MTRY(prefill::detail::launch_prefill_gemv_rows(st, gemv_params(R, 1u, D, D, 1u),
                                                             a.x.dev_ptr<const uint16_t>(),
@@ -1182,8 +1184,10 @@ bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs
         QW4N_MTRY(run_sh_mma(st, s, a, sh_proj(a, 1u), 1u, a.x, a.sh_u, R, a.sh_gate_quant == a.sh_up_quant, &x_q));
     }
     // 3. Exact routing (any rows): softmax -> top-k (value desc, id asc) -> renormalised BF16 weights.
-    const MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, R, E, K, E};
-    QW4N_MTRY(k.moe_route(s, ra));
+    if (!a.skip_route) {
+        const MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, R, E, K, E};
+        QW4N_MTRY(k.moe_route(s, ra));
+    }
     // 4. Shared expert SwiGLU + down projection.
     if (!fuse_mma) {
         const SwigluArgs sw{a.sh_g, a.sh_u, a.sh_h, R, Is, 0u, 0u, 0u};

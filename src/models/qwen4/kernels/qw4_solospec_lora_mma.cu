@@ -31,76 +31,122 @@ struct Qw4sLoraBParams {
 };
 
 // Stage 1: tmp[r, rk] = dot(A[rk, 0..k_in-1], x[row_start + r, 0..k_in-1])  (F32).
-// Grid: (ceil_div(rank, 4), row_count), Block: 128 (4 warps, 1 rank row per warp).
+// Batched-row tiling (up to 8 rows per block): reads A[rk, :] ONCE from DRAM per 8-row tile instead of
+// row_count times (8x DRAM bandwidth reduction on GB10 for B=8..16).
+// Grid: (ceil_div(rank, 4), ceil_div(row_count, 8)), Block: 128 (4 warps, 1 rank row per warp).
 __launch_bounds__(128, 4)
 __global__ void qw4_solospec_lora_a_mma(const uint16_t* __restrict__ x, const uint16_t* __restrict__ a,
                                         float* __restrict__ tmp, Qw4sLoraAParams p) {
-    const uint32_t warp = threadIdx.x >> 5;
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t rk   = blockIdx.x * 4u + warp;
-    const uint32_t r    = blockIdx.y;
-    if (r >= p.row_count || rk >= p.rank) return;
+    constexpr uint32_t kTileR = 8u;
+    const uint32_t     warp   = threadIdx.x >> 5;
+    const uint32_t     lane   = threadIdx.x & 31u;
+    const uint32_t     rk     = blockIdx.x * 4u + warp;
+    const uint32_t     r0     = blockIdx.y * kTileR;
+    if (r0 >= p.row_count || rk >= p.rank) return;
+    const uint32_t nr = qw4_minu(kTileR, p.row_count - r0);
 
-    const uint16_t* xr = x + uint64_t(p.row_start + r) * p.k_in;
     const uint16_t* ar = a + uint64_t(rk) * p.k_in;
+    float           acc[kTileR];
+#pragma unroll
+    for (uint32_t r = 0u; r < kTileR; ++r) acc[r] = 0.0f;
 
-    float acc = 0.0f;
-    // Vectorised 8-BF16 (16 B) main loop when 16-byte aligned and k_in >= 256.
     const uint32_t vec_end = (p.k_in & ~7u);
-    const bool     aligned = ((reinterpret_cast<uintptr_t>(xr) & 15u) == 0u) &&
+    const bool     aligned = ((p.k_in & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
                              ((reinterpret_cast<uintptr_t>(ar) & 15u) == 0u);
     if (aligned) {
-        const auto* xv = reinterpret_cast<const uint4*>(xr);
-        const auto* av = reinterpret_cast<const uint4*>(ar);
+        const auto*    av = reinterpret_cast<const uint4*>(ar);
+        const auto*    xv = reinterpret_cast<const uint4*>(x + uint64_t(p.row_start + r0) * p.k_in);
         const uint32_t nv = vec_end >> 3;
         for (uint32_t i = lane; i < nv; i += 32u) {
-            float xf[8];
             float af[8];
-            qw4_unpack8(xv[i], xf);
-            qw4_unpack8(av[i], af);
+            qw4_unpack8(__ldg(&av[i]), af);
 #pragma unroll
-            for (uint32_t j = 0; j < 8u; ++j) {
-                acc = fmaf(xf[j], af[j], acc);
+            for (uint32_t r = 0u; r < kTileR; ++r) {
+                if (r < nr) {
+                    float xf[8];
+                    qw4_unpack8(__ldg(&xv[uint64_t(r) * nv + i]), xf);
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        acc[r] = fmaf(xf[j], af[j], acc[r]);
+                    }
+                }
             }
-        }
-        for (uint32_t k = vec_end + lane; k < p.k_in; k += 32u) {
-            acc = fmaf(qw4_bf2f(xr[k]), qw4_bf2f(ar[k]), acc);
         }
     } else {
         for (uint32_t k = lane; k < p.k_in; k += 32u) {
-            acc = fmaf(qw4_bf2f(xr[k]), qw4_bf2f(ar[k]), acc);
+            const float af = qw4_bf2f(ar[k]);
+            for (uint32_t r = 0u; r < nr; ++r) {
+                const uint16_t* xr = x + uint64_t(p.row_start + r0 + r) * p.k_in;
+                acc[r]             = fmaf(qw4_bf2f(xr[k]), af, acc[r]);
+            }
         }
     }
 
-    acc = qw4_warp_sum(acc);
-    if (lane == 0u) {
-        tmp[uint64_t(r) * p.rank + rk] = acc;
+#pragma unroll
+    for (uint32_t r = 0u; r < kTileR; ++r) {
+        if (r < nr) {
+            const float s = qw4_warp_sum(acc[r]);
+            if (lane == 0u) {
+                tmp[uint64_t(r0 + r) * p.rank + rk] = s;
+            }
+        }
     }
 }
 
 // Stage 2: y[row_start + r, n] = bf16(bf2f(y[row_start + r, n]) + scale * dot(B[n, 0..rank-1], tmp[r, 0..rank-1])).
-// Grid: (ceil_div(n_out, 4), row_count), Block: 128 (4 warps, 1 output row per warp).
+// Batched-row tiling (up to 16 rows per block): reads B[n, :] ONCE from DRAM for all rows <= 16 (16x DRAM
+// bandwidth reduction on GB10: 7.3 GB -> 456 MiB per draft pass at B=16, r=256!).
+// Grid: (ceil_div(n_out, 4), ceil_div(row_count, 16)), Block: 128 (4 warps, 1 output row per warp).
 __launch_bounds__(128, 4)
 __global__ void qw4_solospec_lora_b_add_mma(const float* __restrict__ tmp, const uint16_t* __restrict__ b,
                                             uint16_t* __restrict__ y, Qw4sLoraBParams p) {
-    const uint32_t warp = threadIdx.x >> 5;
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t n    = blockIdx.x * 4u + warp;
-    const uint32_t r    = blockIdx.y;
-    if (r >= p.row_count || n >= p.n_out) return;
+    constexpr uint32_t kTileR = 16u;
+    const uint32_t     warp   = threadIdx.x >> 5;
+    const uint32_t     lane   = threadIdx.x & 31u;
+    const uint32_t     n      = blockIdx.x * 4u + warp;
+    const uint32_t     r0     = blockIdx.y * kTileR;
+    if (r0 >= p.row_count || n >= p.n_out) return;
+    const uint32_t nr = qw4_minu(kTileR, p.row_count - r0);
 
-    const float*    tr = tmp + uint64_t(r) * p.rank;
     const uint16_t* br = b + uint64_t(n) * p.rank;
+    const float*    t0 = tmp + uint64_t(r0) * p.rank;
 
-    float acc = 0.0f;
-    for (uint32_t rk = lane; rk < p.rank; rk += 32u) {
-        acc = fmaf(tr[rk], qw4_bf2f(br[rk]), acc);
+    float acc[kTileR];
+#pragma unroll
+    for (uint32_t r = 0u; r < kTileR; ++r) acc[r] = 0.0f;
+
+    const bool aligned8 = ((p.rank & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(br) & 15u) == 0u);
+    if (aligned8) {
+        const auto*    bv = reinterpret_cast<const uint4*>(br);
+        const uint32_t nv = p.rank >> 3;
+        for (uint32_t i = lane; i < nv; i += 32u) {
+            float bf[8];
+            qw4_unpack8(__ldg(&bv[i]), bf);
+            const uint32_t rk0 = i << 3;
+            for (uint32_t r = 0u; r < nr; ++r) {
+                const float* tr = t0 + uint64_t(r) * p.rank + rk0;
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    acc[r] = fmaf(tr[j], bf[j], acc[r]);
+                }
+            }
+        }
+    } else {
+        for (uint32_t rk = lane; rk < p.rank; rk += 32u) {
+            const float bf = qw4_bf2f(br[rk]);
+            for (uint32_t r = 0u; r < nr; ++r) {
+                acc[r] = fmaf(t0[uint64_t(r) * p.rank + rk], bf, acc[r]);
+            }
+        }
     }
-    acc = qw4_warp_sum(acc);
-    if (lane == 0u) {
-        uint16_t* outp = y + uint64_t(p.row_start + r) * p.n_out + n;
-        const float cur = qw4_bf2f(*outp);
-        *outp           = qw4_f2bf(fmaf(p.scale, acc, cur));
+
+    for (uint32_t r = 0u; r < nr; ++r) {
+        const float s = qw4_warp_sum(acc[r]);
+        if (lane == 0u) {
+            uint16_t*   outp = y + uint64_t(p.row_start + r0 + r) * p.n_out + n;
+            const float cur  = qw4_bf2f(*outp);
+            *outp            = qw4_f2bf(fmaf(p.scale, s, cur));
+        }
     }
 }
 
@@ -131,7 +177,7 @@ Status dispatch_solospec_lora_add(CudaStream& s, const SoloSpecLoraAddArgs& a) {
     }
 
     const detail::Qw4sLoraAParams pa{a.row_start, a.row_count, a.k_in, a.rank};
-    const dim3                    ga(detail::qw4_ceil_div(a.rank, 4u), a.row_count, 1u);
+    const dim3                    ga(detail::qw4_ceil_div(a.rank, 4u), detail::qw4_ceil_div(a.row_count, 8u), 1u);
     detail::qw4_solospec_lora_a_mma<<<ga, 128u, 0, lora_raw(s)>>>(
         reinterpret_cast<const uint16_t*>(a.x.dev_addr), reinterpret_cast<const uint16_t*>(a.a.dev_addr),
         reinterpret_cast<float*>(a.tmp.dev_addr), pa);
@@ -139,7 +185,7 @@ Status dispatch_solospec_lora_add(CudaStream& s, const SoloSpecLoraAddArgs& a) {
     if (e != cudaSuccess) return lora_cuda(e, "qw4_solospec_lora_a_mma");
 
     const detail::Qw4sLoraBParams pb{a.row_start, a.row_count, a.rank, a.n_out, a.scale};
-    const dim3                    gb(detail::qw4_ceil_div(a.n_out, 4u), a.row_count, 1u);
+    const dim3                    gb(detail::qw4_ceil_div(a.n_out, 4u), detail::qw4_ceil_div(a.row_count, 16u), 1u);
     detail::qw4_solospec_lora_b_add_mma<<<gb, 128u, 0, lora_raw(s)>>>(
         reinterpret_cast<const float*>(a.tmp.dev_addr), reinterpret_cast<const uint16_t*>(a.b.dev_addr),
         reinterpret_cast<uint16_t*>(a.y.dev_addr), pb);

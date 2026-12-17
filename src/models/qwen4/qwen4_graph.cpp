@@ -3928,63 +3928,76 @@ struct Qwen4Engine::Impl {
         br.eta         = kSoloSpecBlockMoeEta;
         Q4_TRY(dispatch_solospec_block_moe_route(*stream, br));
 
-        // 2. Run routed + shared experts in kMoeRowBlock (<= 8) chunks reusing the SAME shared K_e experts.
+        // 2. Run routed + shared experts reusing the SAME shared K_e experts.
+        //    For NVFP4 with rows >= kMmaMinRows (8), run ONE single grouped nvfp4_moe_mma pass so all K_e shared
+        //    experts are read from DRAM ONCE across all B=8..16 draft rows instead of twice!
         if (Mw.experts.is_nvfp4) {
-            for (uint32_t r0 = 0; r0 < rows; r0 += kMoeRowBlock) {
-                const uint32_t           n = std::min<uint32_t>(kMoeRowBlock, rows - r0);
+            auto fill_nv = [&](uint32_t r0, uint32_t n) {
                 nvfp4::Nvfp4MoeLayerArgs a{};
-                a.x               = sc.x_in.view(uint64_t(r0) * D * 2u);
-                a.w_router        = Mw.router;
-                a.experts         = Mw.experts.nvfp4;
-                a.w_sh_gate       = Mw.sh_gate.w;
-                a.w_sh_up         = Mw.sh_up.w;
-                a.w_sh_down       = Mw.sh_down.w;
-                a.w_sh_gate_scalar = Mw.sh_gate_scalar;
-                a.shared_ff       = mc.shared_inter;
-                a.sh_gate_quant   = Mw.sh_gate.quant;
-                a.sh_up_quant     = Mw.sh_up.quant;
-                a.sh_down_quant   = Mw.sh_down.quant;
-                a.sh_gate_aux1    = dense_aux1(Mw.sh_gate);
-                a.sh_gate_aux2    = dense_aux2(Mw.sh_gate);
-                a.sh_up_aux1      = dense_aux1(Mw.sh_up);
-                a.sh_up_aux2      = dense_aux2(Mw.sh_up);
-                a.sh_down_aux1    = dense_aux1(Mw.sh_down);
-                a.sh_down_aux2    = dense_aux2(Mw.sh_down);
-                a.sh_gate_fp8_w   = Mw.sh_gate.fp8_w;
+                a.x                 = sc.x_in.view(uint64_t(r0) * D * 2u);
+                a.w_router          = Mw.router;
+                a.experts           = Mw.experts.nvfp4;
+                a.w_sh_gate         = Mw.sh_gate.w;
+                a.w_sh_up           = Mw.sh_up.w;
+                a.w_sh_down         = Mw.sh_down.w;
+                a.w_sh_gate_scalar  = Mw.sh_gate_scalar;
+                a.shared_ff         = mc.shared_inter;
+                a.sh_gate_quant     = Mw.sh_gate.quant;
+                a.sh_up_quant       = Mw.sh_up.quant;
+                a.sh_down_quant     = Mw.sh_down.quant;
+                a.sh_gate_aux1      = dense_aux1(Mw.sh_gate);
+                a.sh_gate_aux2      = dense_aux2(Mw.sh_gate);
+                a.sh_up_aux1        = dense_aux1(Mw.sh_up);
+                a.sh_up_aux2        = dense_aux2(Mw.sh_up);
+                a.sh_down_aux1      = dense_aux1(Mw.sh_down);
+                a.sh_down_aux2      = dense_aux2(Mw.sh_down);
+                a.sh_gate_fp8_w     = Mw.sh_gate.fp8_w;
                 a.sh_gate_fp8_scale = Mw.sh_gate.fp8_row_scale;
-                a.sh_up_fp8_w     = Mw.sh_up.fp8_w;
-                a.sh_up_fp8_scale = Mw.sh_up.fp8_row_scale;
-                a.sh_down_fp8_w   = Mw.sh_down.fp8_w;
+                a.sh_up_fp8_w       = Mw.sh_up.fp8_w;
+                a.sh_up_fp8_scale   = Mw.sh_up.fp8_row_scale;
+                a.sh_down_fp8_w     = Mw.sh_down.fp8_w;
                 a.sh_down_fp8_scale = Mw.sh_down.fp8_row_scale;
-                a.sh_x_fp8        = sc.m_fp8_x.view();
-                a.sh_x_scale      = sc.m_fp8_xs.view();
-                a.sh_raw_f32      = sc.m_fp8_raw.view();
-                a.sh_w_fp8        = sc.m_nvfp4_wfp8.view();
-                a.sh_w_row_scale  = sc.m_nvfp4_wrs.view();
-                a.logits          = sc.m_logits.view(uint64_t(r0) * mc.num_experts * 2u);
-                a.ids             = sc.m_ids.view(uint64_t(r0) * k_req * 4u);
-                a.weights         = sc.m_w.view(uint64_t(r0) * k_req * 2u);
-                a.probs           = sc.m_probs.view(uint64_t(r0) * mc.num_experts * 4u);
-                a.union_ids       = sc.m_union.view();
-                a.union_count     = sc.m_ucount.view();
-                a.h               = sc.m_h.view();
-                a.y_experts       = sc.m_ye.view();
-                a.sh_g            = sc.m_shg.view();
-                a.sh_u            = sc.m_shu.view();
-                a.sh_h            = sc.m_shh.view();
-                a.sh_out          = sc.m_sho.view();
-                a.sh_gate         = sc.m_shgate.view();
-                a.out             = sc.y.view(uint64_t(r0) * D * 2u);
-                a.hc_x            = sc.X.view(uint64_t(r0) * W * 2u);
-                a.hc_inj          = sc.inj.view(uint64_t(r0) * HC * 2u);
-                a.rows            = n;
-                a.top_k           = k_req;
-                a.hf_bitwise      = false;
-                a.hc_fuse         = !TP;
-                a.hc_count        = HC;
-                a.y_discard       = false;
-                a.skip_route      = true;
-                Q4_TRY(nvfp4::nvfp4_moe_exact(k, *stream, a));
+                a.sh_x_fp8          = sc.m_fp8_x.view();
+                a.sh_x_scale        = sc.m_fp8_xs.view();
+                a.sh_raw_f32        = sc.m_fp8_raw.view();
+                a.sh_w_fp8          = sc.m_nvfp4_wfp8.view();
+                a.sh_w_row_scale    = sc.m_nvfp4_wrs.view();
+                a.logits            = sc.m_logits.view(uint64_t(r0) * mc.num_experts * 2u);
+                a.ids               = sc.m_ids.view(uint64_t(r0) * k_req * 4u);
+                a.weights           = sc.m_w.view(uint64_t(r0) * k_req * 2u);
+                a.probs             = sc.m_probs.view(uint64_t(r0) * mc.num_experts * 4u);
+                a.union_ids         = sc.m_union.view();
+                a.union_count       = sc.m_ucount.view();
+                a.h                 = sc.m_h.view();
+                a.y_experts         = sc.m_ye.view();
+                a.sh_g              = sc.m_shg.view();
+                a.sh_u              = sc.m_shu.view();
+                a.sh_h              = sc.m_shh.view();
+                a.sh_out            = sc.m_sho.view();
+                a.sh_gate           = sc.m_shgate.view();
+                a.out               = sc.y.view(uint64_t(r0) * D * 2u);
+                a.hc_x              = sc.X.view(uint64_t(r0) * W * 2u);
+                a.hc_inj            = sc.inj.view(uint64_t(r0) * HC * 2u);
+                a.rows              = n;
+                a.top_k             = k_req;
+                a.hf_bitwise        = false;
+                a.hc_fuse           = !TP;
+                a.hc_count          = HC;
+                a.y_discard         = !TP;
+                a.skip_route        = true;
+                return a;
+            };
+            bool mma_done = false;
+            if (rows >= nvfp4::kMmaMinRows) {
+                Status ne;
+                mma_done = nvfp4::nvfp4_moe_mma(k, *stream, fill_nv(0u, rows), sc.m_group_ws.view(), &ne);
+                if (!mma_done && !ne.ok()) return ne;
+            }
+            if (!mma_done) {
+                for (uint32_t r0 = 0; r0 < rows; r0 += kMoeRowBlock) {
+                    const uint32_t n = std::min<uint32_t>(kMoeRowBlock, rows - r0);
+                    Q4_TRY(nvfp4::nvfp4_moe_exact(k, *stream, fill_nv(r0, n)));
+                }
             }
         } else {
             const MoeExpertWeights experts = to_kernel_experts(Mw.experts);
@@ -4090,6 +4103,7 @@ struct Qwen4Engine::Impl {
         const uint32_t Hv = mc.lin_v_heads, Hk_gdn = mc.lin_k_heads, C = mc.gdn_conv_dim();
         const uint64_t cs = uint64_t(3u) * C * 2u, ss_bytes = uint64_t(Hv) * 128u * 128u * 4u;
 
+        const bool draft_tc = B >= prefill::kTcMinRows;
         for (uint32_t l = 0; l < mc.num_layers; ++l) {
             const LayerWeights&      L  = w->layers[l];
             const SoloSpecLayerLora& lo = lora_layers[l];
@@ -4121,11 +4135,11 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(k.ple_conv(*stream, ca));
             }
 
-            Q4_TRY(hc_read(L.attn_hc, 0, B, true, sc.x_in.view(), false));
+            Q4_TRY(hc_read(L.attn_hc, 0, B, true, sc.x_in.view(), draft_tc));
             if (L.full) {
                 const AttnWeights& A = L.attn;
                 const uint32_t     f = L.sub;
-                Q4_TRY(encode_siblings(B, false, true, true,
+                Q4_TRY(encode_siblings(B, draft_tc, true, true,
                                        {{&A.q, sc.qg.view(), 2u * Hq * hd},
                                         {&A.k, sc.kk.view(), Hk * hd},
                                         {&A.v, sc.v.view(), Hk * hd},
@@ -4206,7 +4220,7 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(dispatch_solospec_bidir_attn(*stream, ba));
 
                 // Out projection + row-parallel LoRA folded BEFORE HcWrite / TP AllReduce (0 extra RoCE barriers).
-                Q4_TRY(gemv(sc.attn_out.view(), A.o, sc.y.view(), B, D, Hq * hd, /*hc_fuse=*/false, false, false));
+                Q4_TRY(gemv(sc.attn_out.view(), A.o, sc.y.view(), B, D, Hq * hd, /*hc_fuse=*/false, false, draft_tc));
                 Q4_TRY(apply_solospec_lora(lo.o, sc.attn_out.view(), sc.y.view(), B));
                 if constexpr (TP) {
                     Q4_TRY(tp_allreduce_hc_write(B));
@@ -4218,9 +4232,9 @@ struct Qwen4Engine::Impl {
                 }
             } else {
                 const GdnWeights& G = L.gdn;
-                Q4_TRY(encode_siblings(B, false, true, true,
+                Q4_TRY(encode_siblings(B, draft_tc, true, true,
                                        {{&G.qkv, sc.mixed.view(), C}, {&G.z, sc.z.view(), Hv * 128u}}));
-                Q4_TRY(encode_gdn_ba(B, G, Hv, false));
+                Q4_TRY(encode_gdn_ba(B, G, Hv, draft_tc));
                 Q4_TRY(apply_solospec_lora(lo.qkv, sc.x_in.view(), sc.mixed.view(), B));
                 Q4_TRY(apply_solospec_lora(lo.z, sc.x_in.view(), sc.z.view(), B));
 
@@ -4257,7 +4271,7 @@ struct Qwen4Engine::Impl {
                 gn.rows = B; gn.heads = Hv; gn.dim = 128u;
                 Q4_TRY(k.rmsnorm_gated(*stream, gn));
 
-                Q4_TRY(gemv(sc.gnorm.view(), G.out, sc.y.view(), B, D, Hv * 128u, /*hc_fuse=*/false, false, false));
+                Q4_TRY(gemv(sc.gnorm.view(), G.out, sc.y.view(), B, D, Hv * 128u, /*hc_fuse=*/false, false, draft_tc));
                 Q4_TRY(apply_solospec_lora(lo.out, sc.gnorm.view(), sc.y.view(), B));
                 if constexpr (TP) {
                     Q4_TRY(tp_allreduce_hc_write(B));
@@ -4269,16 +4283,16 @@ struct Qwen4Engine::Impl {
                 }
             }
 
-            Q4_TRY(hc_read(L.mlp_hc, 0, B, true, sc.x_in.view(), false));
+            Q4_TRY(hc_read(L.mlp_hc, 0, B, true, sc.x_in.view(), draft_tc));
             Q4_TRY(encode_solospec_draft_moe<TP>(L, B));
         }
 
         // Draft head -> top-K candidate extraction (rows 0..B-1; rows 0..B-2 predict depths 1..B-1).
-        Q4_TRY(hc_read(w->mixer, 0, B, false, sc.h.view(), false));
+        Q4_TRY(hc_read(w->mixer, 0, B, false, sc.h.view(), draft_tc));
         if constexpr (TP) {
-            Q4_TRY(tp_head_logits(sc.h.view(), B, sc.logits.view(), false));
+            Q4_TRY(tp_head_logits(sc.h.view(), B, sc.logits.view(), draft_tc));
         } else {
-            Q4_TRY(gemv(sc.h.view(), w->lm_head, sc.logits.view(), B, V, D, false, /*out_f32=*/true, false));
+            Q4_TRY(gemv(sc.h.view(), w->lm_head, sc.logits.view(), B, V, D, false, /*out_f32=*/true, draft_tc));
         }
         SoloSpecTopKArgs tka{};
         tka.logits       = sc.logits.view();
