@@ -68,6 +68,25 @@ Status create_qwen4_chat_template(const Tokenizer& tokenizer,
 std::unique_ptr<ReasoningStreamParser> create_qwen4_reasoning_parser(const Tokenizer& tokenizer,
                                                                      bool starts_in_reasoning);
 
+// DeepSeek-V4.1 (`src/tokenizer/deepseek_v41_loader.cpp`, `TokenizerKind::DeepSeekV41HfJson`): `path` is a directory
+// holding `tokenizer.json` (or the `tokenizer.json` file itself). Byte-level BPE with the three-stage `Split` pre-tokenizer;
+// every `added_tokens` entry (special or not) is split out of the BPE ranks and recognised by `encode(…, allow_special=true)`.
+// No BOS/EOS is ever added by `encode`. `require_canonical_vocab` enforces the shipped 129,280-id vocabulary; synthetic
+// fixtures pass false. Intended target of `Tokenizer::load`.
+Status load_deepseek_v41_tokenizer(const std::string& path,
+                                   std::unique_ptr<Tokenizer>* out,
+                                   bool require_canonical_vocab = true);
+
+// DeepSeek-V4.1 chat template (`templates/deepseek_v41_template.cpp`; `encoding/encoding.py` + `chat_template.jinja`)
+// bound to `tokenizer` (which must outlive the renderer). Fails with InvalidArgument if a protocol literal is missing.
+Status create_deepseek_v41_chat_template(const Tokenizer& tokenizer, std::unique_ptr<ChatTemplateRenderer>* out);
+
+// DeepSeek-V4.1 streaming `</think>` / `<｜DSML｜ calls>` parser (`parsers/deepseek_v41_parser.cpp`) bound to `tokenizer`
+// (which must outlive the parser). `starts_in_reasoning` = the generation prompt ended with `<think>`. Never nullptr.
+// The returned object also implements `detail::ByteFeedable`.
+std::unique_ptr<ReasoningStreamParser> create_deepseek_v41_reasoning_parser(const Tokenizer& tokenizer,
+                                                                            bool starts_in_reasoning);
+
 namespace detail {
 
 // ============================================================================
@@ -101,6 +120,13 @@ Status canonicalize_json(std::string_view raw_json,
 // while preserving nested object insertion order (matching chat_template.jinja lines 115-120).
 Status canonicalize_tool_args_json(std::string_view raw_json,
                                    std::string* out_json);
+
+// Optional byte-level feed implemented by text-driven parsers (`dynamic_cast` from `ReasoningStreamParser`): feeds
+// raw decoded bytes (arbitrary chunk boundaries, even mid-UTF-8) instead of one token id. Used by chunk-invariance tests.
+struct ByteFeedable {
+    virtual ~ByteFeedable() = default;
+    virtual void feed_bytes(std::string_view bytes, std::vector<ParsedStreamDelta>* out_deltas) = 0;
+};
 
 // ============================================================================
 // Optional fast-path interface implemented by native BPE backends (`dynamic_cast` from `Tokenizer`).
