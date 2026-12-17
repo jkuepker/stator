@@ -387,45 +387,71 @@ __global__ void ds41_rmsnorm_fp64(const uint16_t* x,
     }
 
     if (dim <= 8192u) {
-        float xv[32];
+        float xv[4][8];
         double ss = 0.0;
 #pragma unroll
-        for (uint32_t i = 0u; i < 32u; ++i) {
-            const uint32_t c = tid + i * 256u;
-            if (c < dim) {
-                const float v = ds41_bf2f(x_row[c]);
-                xv[i] = v;
-                const double vd = static_cast<double>(v);
-                ss = __dadd_rn(ss, __dmul_rn(vd, vd));
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t c0 = (tid + i * 256u) << 3;
+            if (c0 < dim) {
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const uint32_t c = c0 + e;
+                    if (c < dim) {
+                        const float v = ds41_bf2f(x_row[c]);
+                        xv[i][e] = v;
+                        const double vd = static_cast<double>(v);
+                        ss = __dadd_rn(ss, __dmul_rn(vd, vd));
+                    }
+                }
             }
         }
         const double total = ds41_block_sum256_f64(ss, red, sg, lane);
         const double mean = __ddiv_rn(total, static_cast<double>(dim));
         const double inv_rms = __ddiv_rn(1.0, sqrt(__dadd_rn(mean, static_cast<double>(eps))));
 #pragma unroll
-        for (uint32_t i = 0u; i < 32u; ++i) {
-            const uint32_t c = tid + i * 256u;
-            if (c < dim) {
-                const double norm_v = __dmul_rn(static_cast<double>(xv[i]), inv_rms);
-                const double scaled = __dmul_rn(norm_v, static_cast<double>(__ldg(w + c)));
-                y_row[c] = ds41_f2bf(static_cast<float>(scaled));
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t c0 = (tid + i * 256u) << 3;
+            if (c0 < dim) {
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const uint32_t c = c0 + e;
+                    if (c < dim) {
+                        const double norm_v = __dmul_rn(static_cast<double>(xv[i][e]), inv_rms);
+                        const double scaled = __dmul_rn(norm_v, static_cast<double>(__ldg(w + c)));
+                        y_row[c] = ds41_f2bf(static_cast<float>(scaled));
+                    }
+                }
             }
         }
         return;
     }
 
     double ss = 0.0;
-    for (uint32_t c = tid; c < dim; c += 256u) {
-        const double vd = static_cast<double>(ds41_bf2f(x_row[c]));
-        ss = __dadd_rn(ss, __dmul_rn(vd, vd));
+    for (uint32_t v = tid; (v << 3) < dim; v += 256u) {
+        const uint32_t c0 = v << 3;
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t c = c0 + e;
+            if (c < dim) {
+                const double vd = static_cast<double>(ds41_bf2f(x_row[c]));
+                ss = __dadd_rn(ss, __dmul_rn(vd, vd));
+            }
+        }
     }
     const double total = ds41_block_sum256_f64(ss, red, sg, lane);
     const double mean = __ddiv_rn(total, static_cast<double>(dim));
     const double inv_rms = __ddiv_rn(1.0, sqrt(__dadd_rn(mean, static_cast<double>(eps))));
-    for (uint32_t c = tid; c < dim; c += 256u) {
-        const double vd = static_cast<double>(ds41_bf2f(x_row[c]));
-        const double scaled = __dmul_rn(__dmul_rn(vd, inv_rms), static_cast<double>(__ldg(w + c)));
-        y_row[c] = ds41_f2bf(static_cast<float>(scaled));
+    for (uint32_t v = tid; (v << 3) < dim; v += 256u) {
+        const uint32_t c0 = v << 3;
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t c = c0 + e;
+            if (c < dim) {
+                const double vd = static_cast<double>(ds41_bf2f(x_row[c]));
+                const double scaled = __dmul_rn(__dmul_rn(vd, inv_rms), static_cast<double>(__ldg(w + c)));
+                y_row[c] = ds41_f2bf(static_cast<float>(scaled));
+            }
+        }
     }
 }
 
@@ -629,11 +655,91 @@ __global__ void ds41_mhc_post_collapse_norm(uint16_t* __restrict__ streams,
     }
 
     if (d_model <= 8192u) {
-        float cv[32];
+        float cv[4][8];
         AccT ss = AccT(0);
 #pragma unroll
-        for (uint32_t i = 0u; i < 32u; ++i) {
-            const uint32_t d = tid + i * 256u;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t d0 = (tid + i * 256u) << 3;
+            if (d0 < d_model) {
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const uint32_t d = d0 + e;
+                    if (d < d_model) {
+                        float xs[4];
+                        uint16_t xs_bf[4];
+                        if constexpr (DoPost) {
+                            ds41_mhc_post_elem(streams, partials, prev_post, prev_comb, tap_out,
+                                               r, d, rows, d_model, tp_world, partials_f32, xs, xs_bf);
+                        } else {
+#pragma unroll
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                xs_bf[j] = streams[s_base + uint64_t(j) * d_model + d];
+                                xs[j] = ds41_bf2f(xs_bf[j]);
+                            }
+                        }
+                        const uint16_t c_bf = ds41_mhc_collapse_elem(xs, xs_bf, pre_r);
+                        if constexpr (WriteHidden) {
+                            hidden_out[r_base + d] = c_bf;
+                        }
+                        const float cf = ds41_bf2f(c_bf);
+                        cv[i][e] = cf;
+                        if constexpr (UseFp64Norm) {
+                            const double cd = static_cast<double>(cf);
+                            ss = __dadd_rn(ss, __dmul_rn(cd, cd));
+                        } else {
+                            ss = fmaf(cf, cf, ss);
+                        }
+                    }
+                }
+            }
+        }
+        if constexpr (UseFp64Norm) {
+            const double total = ds41_block_sum256_f64(ss, red, sg, lane);
+            const double inv_rms = __ddiv_rn(1.0, sqrt(__dadd_rn(__ddiv_rn(total, static_cast<double>(d_model)),
+                                                                  static_cast<double>(kRmsNormEps))));
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t d0 = (tid + i * 256u) << 3;
+                if (d0 < d_model) {
+#pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        const uint32_t d = d0 + e;
+                        if (d < d_model) {
+                            const double val = __dmul_rn(__dmul_rn(static_cast<double>(cv[i][e]), inv_rms),
+                                                         static_cast<double>(__ldg(norm_w + d)));
+                            u_out[r_base + d] = ds41_f2bf(static_cast<float>(val));
+                        }
+                    }
+                }
+            }
+        } else {
+            const float total = ds41_block_sum256_f32(ss, red, sg, lane);
+            const float inv_rms = rsqrtf(__fadd_rn(__fdiv_rn(total, static_cast<float>(d_model)), kRmsNormEps));
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t d0 = (tid + i * 256u) << 3;
+                if (d0 < d_model) {
+#pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        const uint32_t d = d0 + e;
+                        if (d < d_model) {
+                            const float val = __fmul_rn(__fmul_rn(cv[i][e], inv_rms), __ldg(norm_w + d));
+                            u_out[r_base + d] = ds41_f2bf(val);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // General fallback for d_model > 8192
+    AccT ss = AccT(0);
+    for (uint32_t v = tid; (v << 3) < d_model; v += 256u) {
+        const uint32_t d0 = v << 3;
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t d = d0 + e;
             if (d < d_model) {
                 float xs[4];
                 uint16_t xs_bf[4];
@@ -651,8 +757,8 @@ __global__ void ds41_mhc_post_collapse_norm(uint16_t* __restrict__ streams,
                 if constexpr (WriteHidden) {
                     hidden_out[r_base + d] = c_bf;
                 }
+                u_out[r_base + d] = c_bf;
                 const float cf = ds41_bf2f(c_bf);
-                cv[i] = cf;
                 if constexpr (UseFp64Norm) {
                     const double cd = static_cast<double>(cf);
                     ss = __dadd_rn(ss, __dmul_rn(cd, cd));
@@ -661,78 +767,37 @@ __global__ void ds41_mhc_post_collapse_norm(uint16_t* __restrict__ streams,
                 }
             }
         }
-        if constexpr (UseFp64Norm) {
-            const double total = ds41_block_sum256_f64(ss, red, sg, lane);
-            const double inv_rms = __ddiv_rn(1.0, sqrt(__dadd_rn(__ddiv_rn(total, static_cast<double>(d_model)),
-                                                                  static_cast<double>(kRmsNormEps))));
-#pragma unroll
-            for (uint32_t i = 0u; i < 32u; ++i) {
-                const uint32_t d = tid + i * 256u;
-                if (d < d_model) {
-                    const double val = __dmul_rn(__dmul_rn(static_cast<double>(cv[i]), inv_rms),
-                                                 static_cast<double>(__ldg(norm_w + d)));
-                    u_out[r_base + d] = ds41_f2bf(static_cast<float>(val));
-                }
-            }
-        } else {
-            const float total = ds41_block_sum256_f32(ss, red, sg, lane);
-            const float inv_rms = rsqrtf(__fadd_rn(__fdiv_rn(total, static_cast<float>(d_model)), kRmsNormEps));
-#pragma unroll
-            for (uint32_t i = 0u; i < 32u; ++i) {
-                const uint32_t d = tid + i * 256u;
-                if (d < d_model) {
-                    const float val = __fmul_rn(__fmul_rn(cv[i], inv_rms), __ldg(norm_w + d));
-                    u_out[r_base + d] = ds41_f2bf(val);
-                }
-            }
-        }
-        return;
-    }
-
-    // General fallback for d_model > 8192
-    AccT ss = AccT(0);
-    for (uint32_t d = tid; d < d_model; d += 256u) {
-        float xs[4];
-        uint16_t xs_bf[4];
-        if constexpr (DoPost) {
-            ds41_mhc_post_elem(streams, partials, prev_post, prev_comb, tap_out,
-                               r, d, rows, d_model, tp_world, partials_f32, xs, xs_bf);
-        } else {
-#pragma unroll
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                xs_bf[j] = streams[s_base + uint64_t(j) * d_model + d];
-                xs[j] = ds41_bf2f(xs_bf[j]);
-            }
-        }
-        const uint16_t c_bf = ds41_mhc_collapse_elem(xs, xs_bf, pre_r);
-        if constexpr (WriteHidden) {
-            hidden_out[r_base + d] = c_bf;
-        }
-        u_out[r_base + d] = c_bf;
-        const float cf = ds41_bf2f(c_bf);
-        if constexpr (UseFp64Norm) {
-            const double cd = static_cast<double>(cf);
-            ss = __dadd_rn(ss, __dmul_rn(cd, cd));
-        } else {
-            ss = fmaf(cf, cf, ss);
-        }
     }
     if constexpr (UseFp64Norm) {
         const double total = ds41_block_sum256_f64(ss, red, sg, lane);
         const double inv_rms = __ddiv_rn(1.0, sqrt(__dadd_rn(__ddiv_rn(total, static_cast<double>(d_model)),
                                                               static_cast<double>(kRmsNormEps))));
-        for (uint32_t d = tid; d < d_model; d += 256u) {
-            const double cd = static_cast<double>(ds41_bf2f(u_out[r_base + d]));
-            const double val = __dmul_rn(__dmul_rn(cd, inv_rms), static_cast<double>(__ldg(norm_w + d)));
-            u_out[r_base + d] = ds41_f2bf(static_cast<float>(val));
+        for (uint32_t v = tid; (v << 3) < d_model; v += 256u) {
+            const uint32_t d0 = v << 3;
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t d = d0 + e;
+                if (d < d_model) {
+                    const double cd = static_cast<double>(ds41_bf2f(u_out[r_base + d]));
+                    const double val = __dmul_rn(__dmul_rn(cd, inv_rms), static_cast<double>(__ldg(norm_w + d)));
+                    u_out[r_base + d] = ds41_f2bf(static_cast<float>(val));
+                }
+            }
         }
     } else {
         const float total = ds41_block_sum256_f32(ss, red, sg, lane);
         const float inv_rms = rsqrtf(__fadd_rn(__fdiv_rn(total, static_cast<float>(d_model)), kRmsNormEps));
-        for (uint32_t d = tid; d < d_model; d += 256u) {
-            const float cf = ds41_bf2f(u_out[r_base + d]);
-            const float val = __fmul_rn(__fmul_rn(cf, inv_rms), __ldg(norm_w + d));
-            u_out[r_base + d] = ds41_f2bf(val);
+        for (uint32_t v = tid; (v << 3) < d_model; v += 256u) {
+            const uint32_t d0 = v << 3;
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t d = d0 + e;
+                if (d < d_model) {
+                    const float cf = ds41_bf2f(u_out[r_base + d]);
+                    const float val = __fmul_rn(__fmul_rn(cf, inv_rms), __ldg(norm_w + d));
+                    u_out[r_base + d] = ds41_f2bf(val);
+                }
+            }
         }
     }
 }
@@ -798,11 +863,18 @@ __global__ void ds41_mhc_fn_proj(const uint16_t* __restrict__ streams,
             dot = fmaf(z7, fb.w, dot);
         }
     } else {
-        for (uint32_t k = tid; k < four_d; k += 256u) {
-            const float zk = ds41_bf2f(__ldg(z_row + k));
-            const float fk = __ldg(fn_row + k);
-            ss = fmaf(zk, zk, ss);
-            dot = fmaf(zk, fk, dot);
+        for (uint32_t v = tid; (v << 3) < four_d; v += 256u) {
+            const uint32_t k0 = v << 3;
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t k = k0 + e;
+                if (k < four_d) {
+                    const float zk = ds41_bf2f(__ldg(z_row + k));
+                    const float fk = __ldg(fn_row + k);
+                    ss = fmaf(zk, zk, ss);
+                    dot = fmaf(zk, fk, dot);
+                }
+            }
         }
     }
 

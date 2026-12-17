@@ -57,6 +57,11 @@ inline bool radix_topk_disabled() noexcept {
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
+inline bool idx_mma_disabled() noexcept {
+    const char* v = std::getenv("STATOR_NO_DS41_IDX_MMA");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
 __host__ __device__ __forceinline__ uint32_t ceil_div(uint32_t a, uint32_t b) {
     return (a + b - 1u) / b;
 }
@@ -1929,13 +1934,14 @@ Status csa2_lightning_indexer(CudaStream& stream,
     const uint32_t scratch_stride = (stride_u64 > 0x7FFFFFFFu) ? 0x7FFFFFFFu : static_cast<uint32_t>(stride_u64);
     float* scratch_ptr = (scratch_stride > 0u) ? scratch_f32.dev_ptr<float>() : nullptr;
     const bool use_radix = !radix_topk_disabled();
+    const bool use_idx_mma = (rows > 8u) && !idx_mma_disabled();
 
     cudaStream_t s = static_cast<cudaStream_t>(stream.raw_stream());
     cudaError_t err = cudaSuccess;
 
     if (reads_cands) {
         if (scratch_ptr != nullptr && scratch_stride >= kCandMaxPositions) {
-            if (rows > 8u) {
+            if (use_idx_mma) {
                 ds41_idx_score_cands_mma<<<dim3(kIdxScoreBlocks, rows), dim3(128u), 0, s>>>(
                     q_idx_bf16.dev_ptr<uint16_t>(),
                     w_idx_bf16.dev_ptr<uint16_t>(),
@@ -1977,7 +1983,7 @@ Status csa2_lightning_indexer(CudaStream& stream,
     }
 
     if (scratch_ptr != nullptr && scratch_stride > kIndexTopK) {
-        if (rows > 8u) {
+        if (use_idx_mma) {
             ds41_idx_score_full_mma<<<dim3(kIdxScoreBlocks, rows), dim3(128u), 0, s>>>(
                 q_idx_bf16.dev_ptr<uint16_t>(),
                 w_idx_bf16.dev_ptr<uint16_t>(),

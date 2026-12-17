@@ -1602,36 +1602,53 @@ void test_gpu_wave1_properties(GpuCtx& g) {
         }
 
         for (const auto& tc : cases) {
+            std::memset(ptr<uint16_t>(qi), 0, 1u * kIndexNumHeads * kIndexHeadDim * 2u);
+            for (uint32_t h = 0u; h < kIndexNumHeads; ++h) {
+                ptr<uint16_t>(qi)[h * kIndexHeadDim + 0u] = f2bf(1.0f);
+                if (tc.mode == 3) {
+                    // Mixed-sign w with +inf on dim 0 yields (+inf) + (-inf) = NaN *after* ReLU,
+                    // while dim 1 carries varied finite scores on even heads (w = +1).
+                    ptr<uint16_t>(qi)[h * kIndexHeadDim + 1u] = ((h & 1u) == 0u) ? f2bf(1.0f) : f2bf(0.0f);
+                    ptr<uint16_t>(wi)[h] = ((h & 1u) == 0u) ? f2bf(1.0f) : f2bf(-1.0f);
+                } else {
+                    ptr<uint16_t>(wi)[h] = f2bf(1.0f);
+                }
+            }
             std::memset(ptr<uint16_t>(ik), 0, tc.n_vis * kIndexHeadDim * 2u);
             for (uint32_t j = 0u; j < tc.n_vis; ++j) {
-                uint16_t v = f2bf(0.0f);
                 if (tc.mode == 0) {
-                    v = f2bf(nd(rng) * 4.0f);
+                    ptr<uint16_t>(ik)[j * kIndexHeadDim] = f2bf(nd(rng) * 4.0f);
                 } else if (tc.mode == 1) {
                     const float buckets[4] = {-1.0f, 0.5f, 2.0f, 5.0f};
-                    v = f2bf(buckets[rng() & 3u]);
+                    ptr<uint16_t>(ik)[j * kIndexHeadDim] = f2bf(buckets[rng() & 3u]);
                 } else if (tc.mode == 2) {
-                    v = ((j & 1u) != 0u) ? f2bf(-0.0f) : f2bf(+0.0f);
+                    ptr<uint16_t>(ik)[j * kIndexHeadDim] = ((j & 1u) != 0u) ? f2bf(-0.0f) : f2bf(+0.0f);
                 } else {
                     if ((j % 17u) == 0u) {
-                        v = 0x7FC0u; // BF16 quiet NaN
+                        ptr<uint16_t>(ik)[j * kIndexHeadDim + 0u] = 0x7F80u; // BF16 +inf -> inf - inf = NaN
                     } else {
-                        v = f2bf(nd(rng) * 2.0f);
+                        ptr<uint16_t>(ik)[j * kIndexHeadDim + 1u] = f2bf(nd(rng) * 2.0f);
                     }
                 }
-                ptr<uint16_t>(ik)[j * kIndexHeadDim] = v;
             }
             ptr<int32_t>(pos)[0] = static_cast<int32_t>(tc.n_vis - 1u);
+            // Ensure reindex always has scratch_stride >= kCandMaxPositions (16384) so radix path executes!
+            const uint32_t sc_re_elems = std::max(tc.n_vis, kCandMaxPositions);
 
             setenv("STATOR_NO_DS41_RADIX_TOPK", "0", 1);
             CHECK_ST(csa2_lightning_indexer(*g.stream, qi.view(0, 32u * 128u * 2u), wi.view(0, 32u * 2u),
                                             ik.view(0, tc.n_vis * 128u * 2u), pos.view(0, 4u),
                                             topk_rad.view(0, 512u * 4u), cand_rad.view(0, 2048u * 4u),
                                             scratch.view(0, tc.n_vis * 4u), 1u, 1u, true, false));
+            bool nan_reached_scratch = true;
+            if (tc.mode == 3) {
+                g.sync();
+                nan_reached_scratch = std::isnan(ptr<float>(scratch)[0]) && std::isfinite(ptr<float>(scratch)[1]);
+            }
             CHECK_ST(csa2_lightning_indexer(*g.stream, qi.view(0, 32u * 128u * 2u), wi.view(0, 32u * 2u),
                                             ik.view(0, tc.n_vis * 128u * 2u), pos.view(0, 4u),
                                             re_rad.view(0, 512u * 4u), cand_rad.view(0, 2048u * 4u),
-                                            scratch.view(0, tc.n_vis * 4u), 1u, 1u, false, true));
+                                            scratch.view(0, sc_re_elems * 4u), 1u, 1u, false, true));
 
             setenv("STATOR_NO_DS41_RADIX_TOPK", "1", 1);
             CHECK_ST(csa2_lightning_indexer(*g.stream, qi.view(0, 32u * 128u * 2u), wi.view(0, 32u * 2u),
@@ -1641,25 +1658,26 @@ void test_gpu_wave1_properties(GpuCtx& g) {
             CHECK_ST(csa2_lightning_indexer(*g.stream, qi.view(0, 32u * 128u * 2u), wi.view(0, 32u * 2u),
                                             ik.view(0, tc.n_vis * 128u * 2u), pos.view(0, 4u),
                                             re_bit.view(0, 512u * 4u), cand_bit.view(0, 2048u * 4u),
-                                            scratch.view(0, tc.n_vis * 4u), 1u, 1u, false, true));
+                                            scratch.view(0, sc_re_elems * 4u), 1u, 1u, false, true));
             unsetenv("STATOR_NO_DS41_RADIX_TOPK");
             g.sync();
 
             const bool eq_top = (std::memcmp(ptr<int32_t>(topk_rad), ptr<int32_t>(topk_bit), 512u * 4u) == 0);
             const bool eq_cnd = (std::memcmp(ptr<int32_t>(cand_rad), ptr<int32_t>(cand_bit), 2048u * 4u) == 0);
             const bool eq_re  = (std::memcmp(ptr<int32_t>(re_rad), ptr<int32_t>(re_bit), 512u * 4u) == 0);
-            report(eq_top && eq_cnd && eq_re,
-                   "radix_topk == bitonic bit-exact [%s] (top512=%d cands2048=%d reindex=%d)",
-                   tc.label, int(eq_top), int(eq_cnd), int(eq_re));
+            report(eq_top && eq_cnd && eq_re && nan_reached_scratch,
+                   "radix_topk == bitonic bit-exact [%s] (top512=%d cands2048=%d reindex=%d nan_ok=%d)",
+                   tc.label, int(eq_top), int(eq_cnd), int(eq_re), int(nan_reached_scratch));
         }
 
-        // Prefill MMA indexer scorer (rows=12 > 8) vs exact scorer (rows=1)
+        // Prefill MMA indexer scorer (rows=12 > 8) vs exact scorer (rows=1) + STATOR_NO_DS41_IDX_MMA=1 rollback
         constexpr uint32_t R12 = 12u;
         constexpr uint32_t NV = 2048u;
         auto qi12 = g.alloc<uint16_t>(R12 * 32u * 128u);
         auto wi12 = g.alloc<uint16_t>(R12 * 32u);
         auto pos12 = g.alloc<int32_t>(R12);
         auto topk12 = g.alloc<int32_t>(R12 * 512u);
+        auto topk12_exact = g.alloc<int32_t>(R12 * 512u);
         auto topk1 = g.alloc<int32_t>(512u);
         auto sc12 = g.alloc<float>(R12 * NV);
         for (uint32_t i = 0u; i < R12 * 32u * 128u; ++i) ptr<uint16_t>(qi12)[i] = f2bf(nd(rng) * 0.3f);
@@ -1667,24 +1685,36 @@ void test_gpu_wave1_properties(GpuCtx& g) {
         for (uint32_t i = 0u; i < NV * 128u; ++i) ptr<uint16_t>(ik)[i] = f2bf(nd(rng) * 0.3f);
         for (uint32_t r = 0u; r < R12; ++r) ptr<int32_t>(pos12)[r] = static_cast<int32_t>(NV - 1u);
 
+        setenv("STATOR_NO_DS41_IDX_MMA", "0", 1);
         CHECK_ST(csa2_lightning_indexer(*g.stream, qi12.view(0, R12 * 32u * 128u * 2u), wi12.view(0, R12 * 32u * 2u),
                                         ik.view(0, NV * 128u * 2u), pos12.view(0, R12 * 4u),
                                         topk12.view(0, R12 * 512u * 4u), BufferView{},
                                         sc12.view(0, R12 * NV * 4u), R12, 1u, false, false));
+        setenv("STATOR_NO_DS41_IDX_MMA", "1", 1);
+        CHECK_ST(csa2_lightning_indexer(*g.stream, qi12.view(0, R12 * 32u * 128u * 2u), wi12.view(0, R12 * 32u * 2u),
+                                        ik.view(0, NV * 128u * 2u), pos12.view(0, R12 * 4u),
+                                        topk12_exact.view(0, R12 * 512u * 4u), BufferView{},
+                                        sc12.view(0, R12 * NV * 4u), R12, 1u, false, false));
+        unsetenv("STATOR_NO_DS41_IDX_MMA");
         constexpr uint32_t kChk = 5u;
         CHECK_ST(csa2_lightning_indexer(*g.stream, qi12.view(kChk * 32u * 128u * 2u, 32u * 128u * 2u),
                                         wi12.view(kChk * 32u * 2u, 32u * 2u), ik.view(0, NV * 128u * 2u),
                                         pos12.view(kChk * 4u, 4u), topk1.view(0, 512u * 4u), BufferView{},
                                         sc12.view(0, NV * 4u), 1u, 1u, false, false));
         g.sync();
-        // Count set overlap between MMA scorer and SIMT exact scorer (expect >= 510/512 identical)
+        // Count set overlap between MMA scorer and SIMT exact scorer (expect >= 510/512 identical),
+        // and verify STATOR_NO_DS41_IDX_MMA=1 is 0-bit-diff identical to rows=1 exact!
         uint32_t overlap = 0u;
         const int32_t* p_mma = ptr<int32_t>(topk12) + kChk * 512u;
+        const int32_t* p_no_mma = ptr<int32_t>(topk12_exact) + kChk * 512u;
         const int32_t* p_ref = ptr<int32_t>(topk1);
         for (uint32_t i = 0u; i < 512u; ++i) {
             if (std::binary_search(p_ref, p_ref + 512u, p_mma[i])) ++overlap;
         }
-        report(overlap >= 510u, "csa2_lightning_indexer MMA prefill (R=12) vs exact overlap=%u/512", overlap);
+        const bool rollback_exact = (std::memcmp(p_no_mma, p_ref, 512u * 4u) == 0);
+        report(overlap >= 510u && rollback_exact,
+               "csa2_lightning_indexer MMA prefill (R=12) vs exact overlap=%u/512, NO_IDX_MMA_bitexact=%d",
+               overlap, int(rollback_exact));
     }
 
     // 6c. Tensor Core MQA-32 csa2_attention_prefill_mma (H=32, R=16, 512 comp + 128 SWA) + STATOR_NO_DS41_CSA2_MMA=1

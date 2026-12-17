@@ -277,21 +277,27 @@ __global__ void ds41_engram_gated_fuse(uint16_t* __restrict__ streams_bf16,
     }
 
     if (d_model <= 8192u) {
-        float xv[32];
+        float xv[4][8];
         float dp = 0.0f;
         float ssx = 0.0f;
         float ssk = 0.0f;
 #pragma unroll
-        for (uint32_t i = 0u; i < 32u; ++i) {
-            const uint32_t d = tid + i * 256u;
-            if (d < d_model) {
-                const float x = ds41_bf2f(x_h[d]);
-                const float k = ds41_bf2f(__ldg(key_h + d));
-                const float qk = __ldg(qk_h + d);
-                xv[i] = x;
-                dp = fmaf(__fmul_rn(x, qk), k, dp);
-                ssx = fmaf(x, x, ssx);
-                ssk = fmaf(k, k, ssk);
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t d0 = (tid + i * 256u) << 3;
+            if (d0 < d_model) {
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const uint32_t d = d0 + e;
+                    if (d < d_model) {
+                        const float x = ds41_bf2f(x_h[d]);
+                        const float k = ds41_bf2f(__ldg(key_h + d));
+                        const float qk = __ldg(qk_h + d);
+                        xv[i][e] = x;
+                        dp = fmaf(__fmul_rn(x, qk), k, dp);
+                        ssx = fmaf(x, x, ssx);
+                        ssk = fmaf(k, k, ssk);
+                    }
+                }
             }
         }
 
@@ -308,11 +314,17 @@ __global__ void ds41_engram_gated_fuse(uint16_t* __restrict__ streams_bf16,
         const float gate = __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-signed_g)));
 
 #pragma unroll
-        for (uint32_t i = 0u; i < 32u; ++i) {
-            const uint32_t d = tid + i * 256u;
-            if (d < d_model) {
-                const float v = ds41_bf2f(__ldg(val_r + d));
-                x_h[d] = ds41_f2bf(__fadd_rn(xv[i], __fmul_rn(gate, v)));
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t d0 = (tid + i * 256u) << 3;
+            if (d0 < d_model) {
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const uint32_t d = d0 + e;
+                    if (d < d_model) {
+                        const float v = ds41_bf2f(__ldg(val_r + d));
+                        x_h[d] = ds41_f2bf(__fadd_rn(xv[i][e], __fmul_rn(gate, v)));
+                    }
+                }
             }
         }
         return;
@@ -322,13 +334,20 @@ __global__ void ds41_engram_gated_fuse(uint16_t* __restrict__ streams_bf16,
     float dp = 0.0f;
     float ssx = 0.0f;
     float ssk = 0.0f;
-    for (uint32_t d = tid; d < d_model; d += 256u) {
-        const float x = ds41_bf2f(x_h[d]);
-        const float k = ds41_bf2f(__ldg(key_h + d));
-        const float qk = __ldg(qk_h + d);
-        dp = fmaf(__fmul_rn(x, qk), k, dp);
-        ssx = fmaf(x, x, ssx);
-        ssk = fmaf(k, k, ssk);
+    for (uint32_t v = tid; (v << 3) < d_model; v += 256u) {
+        const uint32_t d0 = v << 3;
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t d = d0 + e;
+            if (d < d_model) {
+                const float x = ds41_bf2f(x_h[d]);
+                const float k = ds41_bf2f(__ldg(key_h + d));
+                const float qk = __ldg(qk_h + d);
+                dp = fmaf(__fmul_rn(x, qk), k, dp);
+                ssx = fmaf(x, x, ssx);
+                ssk = fmaf(k, k, ssk);
+            }
+        }
     }
     const float tot_dp = ds41_block_sum256_f32(dp, red_dp, sg, lane);
     const float tot_sx = ds41_block_sum256_f32(ssx, red_sx, sg, lane);
@@ -342,10 +361,17 @@ __global__ void ds41_engram_gated_fuse(uint16_t* __restrict__ streams_bf16,
     const float signed_g = (dot < 0.0f) ? -g : g;
     const float gate = __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-signed_g)));
 
-    for (uint32_t d = tid; d < d_model; d += 256u) {
-        const float x = ds41_bf2f(x_h[d]);
-        const float v = ds41_bf2f(__ldg(val_r + d));
-        x_h[d] = ds41_f2bf(__fadd_rn(x, __fmul_rn(gate, v)));
+    for (uint32_t v = tid; (v << 3) < d_model; v += 256u) {
+        const uint32_t d0 = v << 3;
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t d = d0 + e;
+            if (d < d_model) {
+                const float x = ds41_bf2f(x_h[d]);
+                const float v_val = ds41_bf2f(__ldg(val_r + d));
+                x_h[d] = ds41_f2bf(__fadd_rn(x, __fmul_rn(gate, v_val)));
+            }
+        }
     }
 }
 
