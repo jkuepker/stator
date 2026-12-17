@@ -90,6 +90,8 @@ class ModelFamily(IntEnum):
     UNKNOWN = 0
     INKLING2 = 1
     QWEN4 = 2
+    DEEPSEEK_V41 = 3
+    DeepSeekV41 = 3
 
 
 class TokenizerKind(IntEnum):
@@ -97,6 +99,8 @@ class TokenizerKind(IntEnum):
     INKLING_TIKTOKEN_O200K = 1
     QWEN4_TIKTOKEN = 2
     QWEN4_HF_TOKENIZER_JSON = 3
+    DEEPSEEK_V41_HF_JSON = 4
+    DeepSeekV41HfJson = 4
 
 
 class DTypeId(IntEnum):
@@ -114,6 +118,7 @@ class DTypeId(IntEnum):
     FP4_E2M1_PACKED = 11
     P12_CODES = 12
     P12_AUX = 13
+    I16 = 14
 
 
 DType = DTypeId  # C++ spelling (`stator::DType`)
@@ -133,6 +138,7 @@ class QuantKind(IntEnum):
     EXL3_MCG_K3 = 10
     FP8_BLOCK128 = 11   # Qwen4 routed experts; aux F32 weight_scale_inv [N/128, K/128]
     FP8_EMBEDDING = 12  # Qwen4 PLE; one per-tensor scalar_scale, aux_bytes = 0
+    EXL3_V3_MUL1 = 13   # DeepSeek-V4.1 EXL3 v3 mul1 trellis
     # Aliases using the exact format.hpp spelling (where it differs from the upper-case names above).
     P12_Lossless = 3
     FP8_PerRow = 4
@@ -141,6 +147,7 @@ class QuantKind(IntEnum):
     Affine8_G64 = 8
     FP8_Block128 = 11
     FP8_Embedding = 12
+    EXL3_V3_Mul1 = 13
 
 
 class TensorLayoutFlags:

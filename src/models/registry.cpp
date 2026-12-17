@@ -33,6 +33,10 @@ namespace inkling2 {
 const ModelBackend& backend() noexcept; // src/models/inkling2/inkling2_backend.cpp (stub until the Inkling2 lane lands)
 } // namespace inkling2
 
+namespace deepseek_v41 {
+const ModelBackend& backend() noexcept; // src/models/deepseek_v41/dsv41_backend.cpp
+} // namespace deepseek_v41
+
 namespace {
 
 constexpr uint64_t kMaxJsonMetaBytes = 64ULL * 1024 * 1024;
@@ -44,9 +48,10 @@ constexpr bool range_within(uint64_t offset, uint64_t bytes, uint64_t limit) noe
 
 const char* family_label(ModelFamily f) noexcept {
     switch (f) {
-        case ModelFamily::Unknown:  return "unknown";
-        case ModelFamily::Inkling2: return "inkling2";
-        case ModelFamily::Qwen4:    return "qwen4";
+        case ModelFamily::Unknown:     return "unknown";
+        case ModelFamily::Inkling2:    return "inkling2";
+        case ModelFamily::Qwen4:       return "qwen4";
+        case ModelFamily::DeepSeekV41: return "deepseek_v41";
     }
     return "unknown";
 }
@@ -156,9 +161,10 @@ Status ModelRegistry::peek_bundle(const std::string& path, BundleInfo* out) {
 const ModelBackend* ModelRegistry::find(ModelFamily family) noexcept {
     // Exhaustive: `-Wswitch -Werror` fails the build when a ModelFamily value is added without a case here.
     switch (family) {
-        case ModelFamily::Inkling2: return &inkling2::backend();
-        case ModelFamily::Qwen4:    return &qwen4::backend();
-        case ModelFamily::Unknown:  return nullptr;
+        case ModelFamily::Inkling2:    return &inkling2::backend();
+        case ModelFamily::Qwen4:       return &qwen4::backend();
+        case ModelFamily::DeepSeekV41: return &deepseek_v41::backend();
+        case ModelFamily::Unknown:     return nullptr;
     }
     return nullptr; // out-of-range integer cast (e.g. static_cast<ModelFamily>(99))
 }

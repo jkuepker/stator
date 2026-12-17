@@ -19,9 +19,10 @@ inline constexpr uint32_t kMaxTokensPerStep = 8;
 using Hash256 = std::array<uint8_t, 32>;
 
 enum class ModelFamily : uint16_t {
-    Unknown  = 0,  // auto-detect (EngineConfig) / invalid (bundle)
-    Inkling2 = 1,  // thinkingmachines/Inkling-2-Mini
-    Qwen4    = 2,  // Qwen/Qwen4-35B-A3B-FP8 & BF16
+    Unknown     = 0,  // auto-detect (EngineConfig) / invalid (bundle)
+    Inkling2    = 1,  // thinkingmachines/Inkling-2-Mini
+    Qwen4       = 2,  // Qwen/Qwen4-35B-A3B-FP8 & BF16
+    DeepSeekV41 = 3,  // deepseek-ai/DeepSeek-V4.1-Flash-1214
 };
 
 enum class ArchTier : uint8_t {
@@ -48,6 +49,7 @@ enum class DType : uint16_t {
     FP4_E2M1_PACKED = 11,  // 2x E2M1 nibbles packed per U8
     P12_CODES       = 12,
     P12_AUX         = 13,
+    I16             = 14,  // signed 16-bit integer (e.g. EXL3 trellis words)
 };
 
 enum class KVDtype : uint8_t {
@@ -55,6 +57,8 @@ enum class KVDtype : uint8_t {
     Q8_B32            = 1,
     WHT_KQ8B16_VQ8B32 = 2,
     WHT_KQ8B16_VQ4B32 = 3,
+    FP8_E4M3          = 4,  // 1 byte/elem E4M3fn (e.g. DeepSeek-V4.1 MLA/CSA2 KV)
+    FP4_E2M1_G16      = 5,  // 0.5 byte/elem E2M1 + 1 E4M3 scale per 16 elems
 };
 
 enum class SpecMode : uint8_t {
@@ -156,6 +160,7 @@ struct EngineConfig {
     uint16_t    tp_master_port         = 29500;
     std::string tp_hca_list            = "rocep1s0f0,roceP2p1s0f0";
     bool        tp_loopback            = false;
+    std::string engram_path;           // Optional external local-NVMe unwired Engram dir/file (DeepSeek-V4.1)
 };
 
 struct RequestMetrics {

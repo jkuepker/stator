@@ -83,7 +83,7 @@ stator_add_module(stator_cache src/cache DEPS stator_cuda)
 
 stator_add_module(stator_tokenizer src/tokenizer RECURSE PRIVATE_DEPS stator::SIMDJSON)
 
-set(STATOR_MODEL_FAMILIES qwen4 inkling2)
+set(STATOR_MODEL_FAMILIES qwen4 inkling2 deepseek_v41)
 foreach(_fam IN LISTS STATOR_MODEL_FAMILIES)
     stator_add_module(stator_model_${_fam} src/models/${_fam} RECURSE
         DEPS stator_format stator_kernels_common stator_cache stator_tokenizer stator_cuda)
@@ -91,7 +91,7 @@ endforeach()
 
 # Registry: src/models/*.cpp only (non-recursive)
 stator_add_module(stator_models src/models
-    DEPS stator_model_qwen4 stator_model_inkling2)
+    DEPS stator_model_qwen4 stator_model_inkling2 stator_model_deepseek_v41)
 
 # Server depends only on tokenizer + public headers (never links model libraries)
 stator_add_module(stator_server src/server

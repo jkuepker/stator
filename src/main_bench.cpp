@@ -105,9 +105,10 @@ constexpr bool range_within(uint64_t offset, uint64_t bytes, uint64_t limit) noe
 
 const char* family_name(ModelFamily f) {
     switch (f) {
-        case ModelFamily::Inkling2: return "inkling2";
-        case ModelFamily::Qwen4:    return "qwen4";
-        case ModelFamily::Unknown:  return "unknown";
+        case ModelFamily::Inkling2:    return "inkling2";
+        case ModelFamily::Qwen4:       return "qwen4";
+        case ModelFamily::DeepSeekV41: return "deepseek_v41";
+        case ModelFamily::Unknown:     return "unknown";
     }
     return "unknown";
 }
@@ -118,6 +119,7 @@ const char* tokenizer_kind_name(TokenizerKind k) {
         case TokenizerKind::InklingTiktokenO200k: return "inkling_tiktoken_o200k";
         case TokenizerKind::Qwen4Tiktoken:        return "qwen4_tiktoken";
         case TokenizerKind::Qwen4HfTokenizerJson: return "qwen4_hf_tokenizer_json";
+        case TokenizerKind::DeepSeekV41HfJson:    return "deepseek_v41_hf_json";
     }
     return "unknown";
 }
@@ -130,6 +132,8 @@ KVDtype parse_kv_dtype(const std::string& s) {
         s == "wht-128" || s == "wht_kq8b16_vq4b32") {
         return KVDtype::WHT_KQ8B16_VQ4B32;
     }
+    if (s == "fp8" || s == "fp8_e4m3") return KVDtype::FP8_E4M3;
+    if (s == "fp4" || s == "fp4_e2m1_g16") return KVDtype::FP4_E2M1_G16;
     throw std::invalid_argument("Unknown --kv-dtype: " + s);
 }
 
@@ -337,7 +341,10 @@ BenchCli parse_cli(int argc, char** argv) {
             if (f == "auto") c.engine_cfg.family = ModelFamily::Unknown;
             else if (f == "inkling2") c.engine_cfg.family = ModelFamily::Inkling2;
             else if (f == "qwen4") c.engine_cfg.family = ModelFamily::Qwen4;
+            else if (f == "deepseek_v41" || f == "dsv41") c.engine_cfg.family = ModelFamily::DeepSeekV41;
             else throw std::invalid_argument("Unknown --family: " + f);
+        } else if (a == "--engram-path") {
+            c.engine_cfg.engram_path = need(i, "--engram-path");
         } else if (a == "--tokenizer-dir") {
             c.engine_cfg.tokenizer_dir = need(i, "--tokenizer-dir");
         } else if (a == "--ssd-cache-dir") {

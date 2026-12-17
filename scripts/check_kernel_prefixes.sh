@@ -25,6 +25,7 @@ check_dir() {
 check_dir "$ROOT_DIR/src/kernels" "^st_" "common"
 check_dir "$ROOT_DIR/src/models/qwen4/kernels" "^qw4_" "qwen4"
 check_dir "$ROOT_DIR/src/models/inkling2/kernels" "^ink_" "inkling2"
+check_dir "$ROOT_DIR/src/models/deepseek_v41/kernels" "^ds41_" "deepseek_v41"
 
 if [ "$BAD" -ne 0 ]; then
     exit 1

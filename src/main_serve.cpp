@@ -213,6 +213,8 @@ const char* kv_dtype_name(stator::KVDtype d) {
         case stator::KVDtype::Q8_B32:            return "q8";
         case stator::KVDtype::WHT_KQ8B16_VQ8B32: return "wht-q8";
         case stator::KVDtype::WHT_KQ8B16_VQ4B32: return "wht-q4";
+        case stator::KVDtype::FP8_E4M3:          return "fp8";
+        case stator::KVDtype::FP4_E2M1_G16:      return "fp4";
     }
     return "?";
 }
@@ -342,10 +344,14 @@ int main(int argc, char** argv) {
                 forced_family = stator::ModelFamily::Inkling2;
             } else if (val == "qwen4") {
                 forced_family = stator::ModelFamily::Qwen4;
+            } else if (val == "deepseek_v41" || val == "dsv41") {
+                forced_family = stator::ModelFamily::DeepSeekV41;
             } else {
-                fmt::print(stderr, "Error: unknown --family (expected auto|inkling2|qwen4): {}\n", val);
+                fmt::print(stderr, "Error: unknown --family (expected auto|inkling2|qwen4|deepseek_v41): {}\n", val);
                 return 2;
             }
+        } else if (flag == "--engram-path") {
+            if (!next_val(i, flag, eq_val, &engine_cfg.engram_path)) return 2;
         } else if (flag == "--tokenizer-dir") {
             if (!next_val(i, flag, eq_val, &engine_cfg.tokenizer_dir)) return 2;
             explicit_flags.tokenizer_dir = true;
@@ -487,6 +493,10 @@ int main(int argc, char** argv) {
                 engine_cfg.kv_dtype = stator::KVDtype::WHT_KQ8B16_VQ8B32;
             } else if (val == "wht-q4" || val == "wht_kq8b16_vq4b32") {
                 engine_cfg.kv_dtype = stator::KVDtype::WHT_KQ8B16_VQ4B32;
+            } else if (val == "fp8" || val == "fp8_e4m3") {
+                engine_cfg.kv_dtype = stator::KVDtype::FP8_E4M3;
+            } else if (val == "fp4" || val == "fp4_e2m1_g16") {
+                engine_cfg.kv_dtype = stator::KVDtype::FP4_E2M1_G16;
             } else {
                 fmt::print(stderr, "Error: unknown --kv-dtype: {}\n", val);
                 return 2;

@@ -24,6 +24,7 @@ enum class TokenizerKind : uint8_t {
     InklingTiktokenO200k = 1,
     Qwen4Tiktoken        = 2,
     Qwen4HfTokenizerJson = 3,
+    DeepSeekV41HfJson    = 4,
 };
 
 inline constexpr char     kStatorMagic[8]        = {'S', 'T', 'A', 'T', 'O', 'R', '0', '1'};
@@ -50,6 +51,7 @@ enum class QuantKind : uint16_t {
     EXL3_MCG_K3    = 10,
     FP8_Block128   = 11,
     FP8_Embedding  = 12,
+    EXL3_V3_MUL1   = 13,
 };
 
 enum TensorLayoutFlags : uint8_t {

@@ -410,6 +410,8 @@ Status Tokenizer::load(const TokenizerLoadSpec& spec, std::unique_ptr<Tokenizer>
         case TokenizerKind::Qwen4Tiktoken:
         case TokenizerKind::Qwen4HfTokenizerJson:
             return load_qwen4_tokenizer(spec.kind, spec.dir, out);
+        case TokenizerKind::DeepSeekV41HfJson:
+            return Status::Err(ErrorCode::Unsupported, "Tokenizer::load: DeepSeekV41HfJson loader not yet wired");
         case TokenizerKind::Unknown:
             break;
     }

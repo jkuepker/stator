@@ -384,6 +384,7 @@ Status load_qwen4_tokenizer(TokenizerKind kind,
             st = tok->load_hf(path, require_canonical_vocab);
             break;
         case TokenizerKind::InklingTiktokenO200k:
+        case TokenizerKind::DeepSeekV41HfJson:
         case TokenizerKind::Unknown:
             return Status::Err(ErrorCode::InvalidArgument, "load_qwen4_tokenizer requires a Qwen4 TokenizerKind");
     }

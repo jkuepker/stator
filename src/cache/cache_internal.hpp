@@ -96,6 +96,18 @@ constexpr bool kv_row_bytes(KVDtype dt, uint64_t elems, KVRowBytes* out) noexcep
             r.k_scale = (elems / 16ULL) * 2ULL;
             r.v_scale = (elems / 32ULL) * 2ULL;
             break;
+        case KVDtype::FP8_E4M3:
+            r.k_data  = elems;
+            r.v_data  = 0;
+            r.k_scale = (elems / 32ULL) * 2ULL;
+            r.v_scale = 0;
+            break;
+        case KVDtype::FP4_E2M1_G16:
+            r.k_data  = elems / 2ULL;
+            r.v_data  = 0;
+            r.k_scale = (elems / 16ULL);
+            r.v_scale = 0;
+            break;
         default:
             return false;
     }

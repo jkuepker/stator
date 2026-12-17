@@ -30,9 +30,10 @@ bool json_meta_backend_available() noexcept {
 
 std::string_view model_family_name(ModelFamily family) noexcept {
     switch (family) {
-        case ModelFamily::Inkling2: return "inkling2";
-        case ModelFamily::Qwen4:    return "qwen4";
-        case ModelFamily::Unknown:  return "";
+        case ModelFamily::Inkling2:    return "inkling2";
+        case ModelFamily::Qwen4:       return "qwen4";
+        case ModelFamily::DeepSeekV41: return "deepseek_v41";
+        case ModelFamily::Unknown:     return "";
     }
     return "";
 }
@@ -40,6 +41,7 @@ std::string_view model_family_name(ModelFamily family) noexcept {
 ModelFamily model_family_from_name(std::string_view name) noexcept {
     if (name == "inkling2") return ModelFamily::Inkling2;
     if (name == "qwen4")    return ModelFamily::Qwen4;
+    if (name == "deepseek_v41" || name == "dsv41") return ModelFamily::DeepSeekV41;
     return ModelFamily::Unknown;
 }
 
