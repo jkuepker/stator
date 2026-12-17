@@ -41,7 +41,7 @@ import os
 import re
 import struct
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator, Optional, Sequence
 
@@ -82,8 +82,8 @@ DEFAULT_SHARDING_RULES: tuple[tuple[str, str], ...] = (
     (_BLK + r"attn\.attn_sink$", AXIS0),
     (_BLK + r"attn\.wo_a\.slice\.\d+$", GROUP),
     (_BLK + r"attn\.wo_b$", EXL3_ROW),
-    (_BLK + r"ffn\.(experts\.\d+|shared_experts)\.(w1|w3)$", EXL3_COL),
-    (_BLK + r"ffn\.(experts\.\d+|shared_experts)\.w2$", EXL3_ROW),
+    (_BLK + r"ffn\.(experts(\.\d+)?|shared_experts)\.(w1|w3)$", EXL3_COL),
+    (_BLK + r"ffn\.(experts(\.\d+)?|shared_experts)\.w2$", EXL3_ROW),
 )
 
 _VISION_RE = re.compile(r"(^|\.)(visual|vision|vision_tower|vision_model|mm_projector|multi_modal_projector)\.")
@@ -91,6 +91,9 @@ _ALIGNER_RE = re.compile(r"(^|\.)aligner\.")
 _IMAGE_RE = re.compile(r"(^|\.)image_(start|end|newline)(\.|$)")
 _BIAS_VL_RE = re.compile(r"\.ffn\.gate\.bias_vl$")
 _APE_RE = re.compile(r"\.attn\.compressor\.ape$")
+_EXPERT_RE = re.compile(r"^(?P<prefix>(?:layers|mtp)\.\d+\.ffn\.experts)\.(?P<eid>\d+)\.(?P<proj>w[123])\."
+                        r"(?P<suffix>trellis|suh|svh|mul1|mcg)$")
+_EXPERT_BASE_RE = re.compile(r"^((?:layers|mtp)\.\d+\.ffn\.experts)\.\d+\.(w[123])$")
 _SLICE_RE = re.compile(r"^(.*)\.slice\.(\d+)$")
 _LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _MTP_RE = re.compile(r"(^|\.)mtp\.")
@@ -364,6 +367,12 @@ def _mode_for(rules, name: str) -> str:
     return REPL
 
 
+def _rule_name(base: str) -> str:
+    """Sharding-rule lookup name: routed experts match as the bank `<prefix>.<proj>` (layers.0.ffn.experts.w1)."""
+    m = _EXPERT_BASE_RE.match(base)
+    return f"{m.group(1)}.{m.group(2)}" if m else base
+
+
 def _role(name: str) -> str:
     return re.sub(r"\.\d+(?=\.|$)", ".N", name)
 
@@ -381,6 +390,10 @@ class PlanItem:
     mode: str
     shape: tuple[int, ...]  # full, ndim >= 1
     rank_owner: Optional[int] = None  # None = present on every rank; else ONLY in that rank's bundle (GROUP split)
+    # Stacked routed-expert bank: `shape` stays the PER-EXPERT shape; the output tensor is `(bank_e,) + shape`
+    # (mul1: a single `(1,)` scalar).  `members` maps expert id -> source tensor.
+    bank_e: int = 0
+    members: Optional[dict[int, SrcTensor]] = None
 
     def present(self, rank: int) -> bool:
         return self.rank_owner is None or self.rank_owner == rank
@@ -391,12 +404,22 @@ class PlanItem:
         per = self.shape[self.axis] // self.tp
         return rank * per, (rank + 1) * per
 
-    def rank_shape(self, rank: int) -> tuple[int, ...]:
+    def member_shape(self, rank: int) -> tuple[int, ...]:
         if self.axis is None:
             return self.shape
         s = list(self.shape)
         s[self.axis] //= self.tp
         return tuple(s)
+
+    def member_bytes(self, rank: int) -> int:
+        """Bytes of ONE expert's slot inside a bank (== rank_bytes for a non-bank tensor)."""
+        return math.prod(self.member_shape(rank)) * self.src.itemsize
+
+    def rank_shape(self, rank: int) -> tuple[int, ...]:
+        s = self.member_shape(rank)
+        if self.bank_e and not self.name.endswith(".mul1"):
+            return (self.bank_e,) + s
+        return s
 
     def rank_bytes(self, rank: int) -> int:
         return math.prod(self.rank_shape(rank)) * self.src.itemsize
@@ -501,6 +524,49 @@ def _to_desc_shape(shape: tuple[int, ...], name: str) -> tuple[int, ...]:
     if len(shape) > 4:
         raise PackError(f"{name}: ndim {len(shape)} > 4 is not representable in StatorTensorDesc")
     return shape
+
+
+def _stack_expert_banks(items: list[PlanItem], stats: dict[str, Any]) -> list[PlanItem]:
+    """Fold per-expert EXL3 tensors `<prefix>.<e>.w{1,2,3}.*` into stacked banks `<prefix>.w{1,2,3}.*` ([E, ...])."""
+    groups: dict[tuple[str, str, str], dict[int, int]] = {}
+    for i, it in enumerate(items):
+        m = _EXPERT_RE.match(it.name)
+        if not m:
+            continue
+        if m["suffix"] == "mcg":
+            raise PackError(f"{it.name}: mcg EXL3 variants are not supported (expected mul1)")
+        groups.setdefault((m["prefix"], m["proj"], m["suffix"]), {})[int(m["eid"])] = i
+    counts: dict[str, set[int]] = {}
+    needed = {(p, s) for p in ("w1", "w2", "w3") for s in ("trellis", "suh", "svh", "mul1")}
+    have: dict[str, set[tuple[str, str]]] = {}
+    for (prefix, proj, suffix), mem in groups.items():
+        E = len(mem)
+        if set(mem) != set(range(max(mem) + 1)):
+            missing = sorted(set(range(max(mem) + 1)) - set(mem))
+            raise PackError(f"{prefix}.{proj}.{suffix}: expert indices must be contiguous 0..E-1, "
+                            f"missing {missing[:8]} (have {E})")
+        ref = items[mem[0]]
+        for e, i in mem.items():
+            o = items[i]
+            if (o.src.st_dtype, o.shape) != (ref.src.st_dtype, ref.shape):
+                raise PackError(f"{o.name}: expert {e} has {o.src.st_dtype}{list(o.shape)} but expert 0 has "
+                                f"{ref.src.st_dtype}{list(ref.shape)}")
+        counts.setdefault(prefix, set()).add(E)
+        have.setdefault(prefix, set()).add((proj, suffix))
+    for prefix in counts:
+        if len(counts[prefix]) != 1:
+            raise PackError(f"{prefix}: inconsistent expert counts across projections/companions "
+                            f"{sorted(counts[prefix])}")
+        if have[prefix] != needed:
+            raise PackError(f"{prefix}: incomplete expert bank, missing {sorted(needed - have[prefix])}")
+    drop: set[int] = set()
+    for (prefix, proj, suffix), mem in groups.items():
+        first = min(mem.values())
+        items[first] = replace(items[mem[0]], name=f"{prefix}.{proj}.{suffix}", bank_e=len(mem),
+                               members={e: items[i].src for e, i in mem.items()})
+        drop |= {i for i in mem.values() if i != first}
+    stats["expert_banks"] = {prefix: next(iter(c)) for prefix, c in counts.items()}
+    return [it for i, it in enumerate(items) if i not in drop]
 
 
 def plan_pack(input_dir: str | os.PathLike[str], *, tp: int = 2, skip_vision: bool = True,
@@ -612,7 +678,7 @@ def plan_pack(input_dir: str | os.PathLike[str], *, tp: int = 2, skip_vision: bo
             hist = stats["bits_histogram"]
             key = f"{gsize / 2:.1f}"
             hist[key] = hist.get(key, 0) + 1
-            mode = _mode_for(rules, base)
+            mode = _mode_for(rules, _rule_name(base))
             if mode not in EXL3_MODES:
                 raise PackError(f"{base}: mode {mode!r} is not valid for an EXL3 linear")
             if mode == EXL3_ROW:
@@ -629,7 +695,7 @@ def plan_pack(input_dir: str | os.PathLike[str], *, tp: int = 2, skip_vision: bo
         elif suffix in _EXL3_SUFFIXES and base in exl3_bases:
             tr = by_name[f"{base}.trellis"]
             kk, nn = tr.shape[0] * EXL3_TILE, tr.shape[1] * EXL3_TILE
-            lin_mode = _mode_for(rules, base)
+            lin_mode = _mode_for(rules, _rule_name(base))
             mode = REPL  # mul1 / other companions: replicated
             if lin_mode == GROUP:
                 owner = owner_of.get(base)
@@ -662,6 +728,9 @@ def plan_pack(input_dir: str | os.PathLike[str], *, tp: int = 2, skip_vision: bo
                 add_role(t.name, mode)
         items.append(PlanItem(name=t.name, src=t, dtype=int(dtype_id), quant_kind=int(quant), tensor_flags=int(flags),
                               group_size=gsize, axis=axis, tp=tp, mode=mode, shape=shape, rank_owner=owner))
+
+    items = _stack_expert_banks(items, stats)
+    stats["mtp_tensors"] = sum(1 for i in items if i.tensor_flags & df.TensorFlags.MTP_MODULE)
 
     names = [i.name for i in items]
     if any(len(n.encode("utf-8")) >= df.STATOR_NAME_MAX for n in names):
@@ -721,6 +790,8 @@ def build_metadata(plan: Plan, rank: int, hash_modes: tuple[str, str]) -> dict[s
         "tp_size": plan.tp,
         "quant_format": QUANT_FORMAT,
         "num_layers": st["num_layers_packed"],
+        "expert_banks": {"layout": "<prefix>.ffn.experts.w{1,2,3}.{trellis[E,kt,nt,8*k2],suh[E,K],svh[E,N],mul1[1]}",
+                         **st.get("expert_banks", {})},
         "exl3": {"tile": EXL3_TILE, "hadamard_block": EXL3_HADAMARD_BLOCK, "linears": st["exl3_linears"],
                  "bits_histogram": st["bits_histogram"], "tensors": ["trellis", "suh", "svh", "mul1"],
                  "trellis_shape": "[K/16, N/16, 8*k2] i16",
@@ -786,6 +857,19 @@ def output_paths(tp: int, output_dir: Optional[Path], output: Optional[Path]) ->
     return [Path(output_dir) / f"rank{r}.stator" for r in range(tp)]
 
 
+def _hash_file_range(f, offset: int, nbytes: int, factory) -> int:
+    h = factory()
+    f.seek(offset)
+    left = nbytes
+    while left:
+        blob = f.read(min(CHUNK_BYTES, left))
+        if not blob:
+            raise PackError("unexpected EOF while hashing a bank")
+        h.update(blob)
+        left -= len(blob)
+    return h.intdigest()
+
+
 def pack(input_dir: str | os.PathLike[str], output_dir: Optional[str | os.PathLike[str]] = None, *,
          output: Optional[str | os.PathLike[str]] = None, tp: int = 2, skip_vision: bool = True,
          max_layers: Optional[int] = None, k_split_granule: int = EXL3_HADAMARD_BLOCK,
@@ -819,37 +903,103 @@ def pack(input_dir: str | os.PathLike[str], output_dir: Optional[str | os.PathLi
     files = []
     try:
         for tmp, lay in zip(tmps, layouts):
-            f = open(tmp, "wb")
+            f = open(tmp, "w+b")  # read-back is only used to hash banks whose experts arrived out of order
             files.append(f)
             f.truncate(lay.total_file_bytes)
+        # One work unit per source tensor (a bank contributes one unit per expert member); a single sequential pass
+        # over every shard, in offset order.  Output slots are addressed by seek, so expert arrival order is free.
+        units: list[tuple[Path, int, int, Optional[int]]] = []
+        for idx, it in enumerate(plan.items):
+            if it.members is None:
+                units.append((it.src.shard, it.src.begin, idx, None))
+            else:
+                units.extend((sm.shard, sm.begin, idx, e) for e, sm in it.members.items())
+        units.sort(key=lambda u: (u[0], u[1]))
+        hashers: dict[tuple[int, tuple[int, ...]], list] = {}  # bank hash state: [hasher, next_expected_e, in_order]
+        mul1_seen: dict[int, tuple[int, bytes]] = {}
         cur_shard: Optional[Path] = None
         src = None
-        for idx, it in enumerate(plan.items):
-            if it.src.shard != cur_shard:
+        for n, (shard, begin, idx, eid) in enumerate(units):
+            if shard != cur_shard:
                 if src is not None:
                     src.close()
-                src = open(it.src.shard, "rb")
-                cur_shard = it.src.shard
-            # Replicated tensors are read ONCE and fanned out to every rank; sharded ones read one slice per rank.
+                src = open(shard, "rb")
+                cur_shard = shard
+            it = plan.items[idx]
             present = [r for r in range(tp) if it.present(r)]
+            if eid is not None and it.name.endswith(".mul1"):
+                sm = it.members[eid]
+                if sm.nbytes != 4:
+                    raise PackError(f"{sm.name}: mul1 must be 4 bytes, got {sm.nbytes}")
+                src.seek(begin)
+                data = src.read(4)
+                if idx not in mul1_seen:
+                    mul1_seen[idx] = (eid, data)
+                    for r in present:
+                        files[r].seek(layouts[r].data_offset + layouts[r].offsets[idx])
+                        files[r].write(data)
+                elif mul1_seen[idx][1] != data:
+                    raise PackError(f"{it.name}: expert {eid} mul1 {data.hex()} differs from expert "
+                                    f"{mul1_seen[idx][0]} ({mul1_seen[idx][1].hex()})")
+                continue
+            # Replicated tensors are read ONCE and fanned out to every rank; sharded ones read one slice per rank.
             groups = [present] if it.axis is None else [[r] for r in present]
             for ranks in groups:
                 lo, hi = it.rank_range(ranks[0])
-                h = xxh_factory() if xxh_factory else None
-                for r in ranks:
-                    files[r].seek(layouts[r].data_offset + layouts[r].offsets[idx])
-                for blob in iter_slice(src, it.src.begin, it.shape, it.src.itemsize, it.axis, lo, hi):
+                if eid is None:
+                    h = xxh_factory() if xxh_factory else None
+                    track = False
+                    for r in ranks:
+                        files[r].seek(layouts[r].data_offset + layouts[r].offsets[idx])
+                else:
+                    h, track = None, False
+                    if xxh_factory:  # hash on the fly only while experts arrive 0,1,2,...; else re-read at the end
+                        stt = hashers.setdefault((idx, tuple(ranks)), [xxh_factory(), 0, True])
+                        track = stt[2] and stt[1] == eid
+                        if not track:
+                            stt[2] = False
+                        h = stt[0] if track else None
+                    for r in ranks:
+                        files[r].seek(layouts[r].data_offset + layouts[r].offsets[idx] + eid * it.member_bytes(r))
+                sm = it.src if eid is None else it.members[eid]
+                for blob in iter_slice(src, begin, it.shape, sm.itemsize, it.axis, lo, hi):
                     for r in ranks:
                         files[r].write(blob)
                     if h is not None:
                         h.update(blob)
-                if h is not None:
-                    for r in ranks:
-                        sums[r][idx] = h.intdigest()
-            if progress and (idx + 1) % 2000 == 0:
-                print(f"  packed {idx + 1}/{len(plan.items)} tensors", file=sys.stderr)
+                if eid is None:
+                    if h is not None:
+                        for r in ranks:
+                            sums[r][idx] = h.intdigest()
+                elif track:
+                    hashers[(idx, tuple(ranks))][1] += 1
+            if progress and (n + 1) % 2000 == 0:
+                print(f"  packed {n + 1}/{len(units)} source tensors", file=sys.stderr)
         if src is not None:
             src.close()
+
+        # Bank / mul1 checksums.
+        rereads = 0
+        if xxh_factory:
+            for idx, (_, data) in mul1_seen.items():
+                h = xxh_factory()
+                h.update(data)
+                for r in range(tp):
+                    if plan.items[idx].present(r):
+                        sums[r][idx] = h.intdigest()
+            for f in files:
+                f.flush()
+            for (idx, ranks), (h, nxt, ok) in hashers.items():
+                it = plan.items[idx]
+                if ok and nxt == it.bank_e:
+                    for r in ranks:
+                        sums[r][idx] = h.intdigest()
+                    continue
+                rereads += 1
+                for r in ranks:
+                    sums[r][idx] = _hash_file_range(files[r], layouts[r].data_offset + layouts[r].offsets[idx],
+                                                    it.rank_bytes(r), xxh_factory)
+        report["bank_rereads"] = rereads
 
         headers = []
         for r in range(tp):
@@ -909,6 +1059,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     help="N (output) split granule for column-parallel EXL3 linears (multiple of 16)")
     ap.add_argument("--sharding-rules", type=Path, default=None,
                     help='JSON list of ["regex","exl3_col|exl3_row|group|axis0|axis1|repl"], matched first against EXL3 base / tensor names')
+    ap.add_argument("--checksums", action=argparse.BooleanOptionalAction, default=None,
+                    help="per-tensor XXH64 (default: auto = on); --no-checksums writes zeros")
     ap.add_argument("--allow-missing-hashes", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--report-json", type=Path, default=None)
@@ -918,7 +1070,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = pack(args.input_dir, args.output_dir, output=args.output, tp=args.tp, skip_vision=args.skip_vision,
                    max_layers=args.max_layers, k_split_granule=args.k_split_granule,
                    n_split_granule=args.n_split_granule, sharding_rules=rules,
-                   allow_missing_hashes=args.allow_missing_hashes, dry_run=args.dry_run, progress=True)
+                   checksums=args.checksums, allow_missing_hashes=args.allow_missing_hashes, dry_run=args.dry_run, progress=True)
     except PackError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

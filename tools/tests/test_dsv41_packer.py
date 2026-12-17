@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import re
 import struct
 import tempfile
 import unittest
@@ -77,7 +78,8 @@ class Fx:
     """Synthetic 1214-schema checkpoint; remembers every original tensor for oracle comparisons."""
 
     def __init__(self, root: Path, *, seed=0, layers=3, D=256, V=512, H=16, G=8, E=4, I=256, shards=3, mtp=3,
-                 vision=True, override: dict[str, tuple[int, int]] | None = None):
+                 vision=True, override: dict[str, tuple[int, int]] | None = None, layout: str | None = None,
+                 tweak=None):
         self.rng = random.Random(seed)
         self.t: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
         self.exl3: dict[str, tuple[int, int, int]] = {}  # base -> (K, N, k2)
@@ -112,11 +114,32 @@ class Fx:
         if layers > 2:
             self.plain("layers.2.attn.compressor.ape", "BF16", (16, 16))
             self.skip_names.append("layers.2.attn.compressor.ape")
+        if tweak:
+            tweak(self.t)
         names = list(self.t)
-        self.rng.shuffle(names)
         write_config(root, D=D, V=V, layers=layers, H=H, G=G, E=E, I=I)
-        for s in range(shards):
-            write_safetensors(root / f"model-{s:05d}-of-{shards:05d}.safetensors", {n: self.t[n] for n in names[s::shards]})
+        if layout is None:  # random shards, random in-file order (experts arrive out of order)
+            self.rng.shuffle(names)
+            assign = [names[s::shards] for s in range(shards)]
+        else:
+            def eid(n):
+                m = EXPERT_RE.match(n)
+                return int(m[2]) if m else -1
+            if layout == "scatter":  # expert e -> shard e % shards, descending expert id inside each shard
+                names.sort(key=lambda n: (-eid(n), n))
+                assign = [[n for n in names if (eid(n) % shards == s if eid(n) >= 0 else hash_shard(n, shards) == s)]
+                          for s in range(shards)]
+            elif layout == "lexi":  # ASCII order: experts.10 < experts.2, contiguous chunks per shard
+                names.sort()
+                k = -(-len(names) // shards)
+                assign = [names[s * k:(s + 1) * k] for s in range(shards)]
+            elif layout == "ordered":  # one shard, numeric expert order
+                names.sort(key=lambda n: (n.split(".ffn.experts.")[0], eid(n), n))
+                assign = [names]
+            else:
+                raise ValueError(layout)
+        for s, chunk in enumerate(assign):
+            write_safetensors(root / f"model-{s:05d}-of-{len(assign):05d}.safetensors", {n: self.t[n] for n in chunk})
 
     def block(self, p: str, k2a: int, k2e: int, layer: int | None) -> None:
         D, H, G, E, I = (self.dims[k] for k in ("D", "H", "G", "E", "I"))
@@ -164,7 +187,33 @@ class Fx:
         self.t[f"{base}.trellis"] = ("I16", (K // 16, N // 16, 8 * k2), self.rng.randbytes(K // 16 * N // 16 * 8 * k2 * 2))
         self.t[f"{base}.suh"] = ("F16", (K,), self.rng.randbytes(K * 2))
         self.t[f"{base}.svh"] = ("F16", (N,), self.rng.randbytes(N * 2))
-        self.t[f"{base}.mul1"] = ("I32", (), self.rng.randbytes(4))
+        m = EXPERT_BASE_RE.match(base)  # routed experts of one bank share one mul1 (the packer enforces it)
+        mul1 = struct.pack("<I", zlib.crc32(f"{m[1]}.{m[3]}".encode())) if m else self.rng.randbytes(4)
+        self.t[f"{base}.mul1"] = ("I32", (), mul1)
+
+
+EXPERT_RE = re.compile(r"^((?:layers|mtp)\.\d+\.ffn\.experts)\.(\d+)\.(w[123])\.(trellis|suh|svh|mul1)$")
+EXPERT_BASE_RE = re.compile(r"^((?:layers|mtp)\.\d+\.ffn\.experts)\.(\d+)\.(w[123])$")
+
+
+def hash_shard(name: str, n: int) -> int:
+    return zlib.crc32(name.encode()) % n
+
+
+def lookup(path, h, ds, name):
+    """(bytes, per-tensor shape) of SOURCE tensor `name` in a rank bundle, resolving stacked expert banks."""
+    m = EXPERT_RE.match(name)
+    if not m:
+        return (payload(path, h, ds[name]), ds[name].shape) if name in ds else None
+    bank = f"{m[1]}.{m[3]}.{m[4]}"
+    if bank not in ds:
+        return None
+    blob, d = payload(path, h, ds[bank]), ds[bank]
+    if m[4] == "mul1":
+        return blob, d.shape
+    per = len(blob) // d.shape[0]
+    e = int(m[2])
+    return blob[e * per:(e + 1) * per], d.shape[1:]
 
 
 def read_bundle(path: Path):
@@ -348,11 +397,11 @@ class SchemaTests(Base):
     def test_trellis_last_dim_accepted_and_group_size_is_k2(self):
         fx, res = self.pack()
         _, ds, _ = read_bundle(res.paths[0])
-        want = {"layers.0.ffn.experts.0.w1": (40, 5), "mtp.1.attn.wq_b": (48, 6),
+        want = {"layers.0.ffn.experts.w1": (40, 5), "mtp.1.attn.wq_b": (48, 6),
                 "layers.0.attn.wq_a": (80, 10), "head": (96, 12), "layers.1.attn.indexer.wq_b": (96, 12)}
         for base, (last, k2) in want.items():
             d = ds[f"{base}.trellis"]
-            self.assertEqual((d.shape[2], d.group_size, d.quant_kind, d.dtype),
+            self.assertEqual((d.shape[-1], d.group_size, d.quant_kind, d.dtype),
                              (last, k2, df.QuantKind.EXL3_V3_MUL1, df.DTypeId.I16), base)
 
     def test_bad_trellis_last_dim_rejected(self):
@@ -369,7 +418,7 @@ class SchemaTests(Base):
     def test_mul1_scalar_maps_to_1d_four_bytes(self):
         fx, res = self.pack()
         _, ds, _ = read_bundle(res.paths[1])
-        d = ds["layers.0.ffn.experts.0.w1.mul1"]
+        d = ds["layers.0.ffn.experts.w1.mul1"]
         self.assertEqual((d.shape, d.byte_length, d.quant_kind), ((1,), 4, df.QuantKind.NONE))
 
     def test_header_descriptors_alignment_checksums(self):
@@ -423,10 +472,11 @@ class ShardingTests(Base):
 
     def blob(self, rank, name):
         h, ds, _ = self.r[rank]
-        return payload(self.res.paths[rank], h, ds[name])
+        return lookup(self.res.paths[rank], h, ds, name)[0]
 
     def shape(self, rank, name):
-        return self.r[rank][1][name].shape
+        h, ds, _ = self.r[rank]
+        return lookup(self.res.paths[rank], h, ds, name)[1]
 
     def assertReplicated(self, name):
         for rk in (0, 1):
@@ -522,7 +572,8 @@ class ShardingTests(Base):
             if name in self.fx.skip_names or any(name.startswith(s + ".") for s in self.fx.skip_names):
                 continue
             seen += 1
-            in0, in1 = name in self.r[0][1], name in self.r[1][1]
+            in0 = lookup(self.res.paths[0], self.r[0][0], self.r[0][1], name) is not None
+            in1 = lookup(self.res.paths[1], self.r[1][0], self.r[1][1], name) is not None
             self.assertTrue(in0 or in1, name)
             if in0 != in1:  # GROUP owner: whole
                 self.assertEqual(self.blob(0 if in0 else 1, name), blob, name)
@@ -549,6 +600,140 @@ class ShardingTests(Base):
         self.assertEqual(meta["sharding"]["rules"], [["^head$", "repl"]])
 
 
+def check_reconstruction(tc: unittest.TestCase, fx: "Fx", res, rs) -> None:
+    """Every source tensor (experts via their bank slot) is recoverable bit-exactly from the rank bundles."""
+    tp = len(res.paths)
+    for name, (dt, shape, blob) in fx.t.items():
+        got = [lookup(res.paths[r], rs[r][0], rs[r][1], name) for r in range(tp)]
+        if not any(got):
+            tc.assertTrue(name in fx.skip_names or name.split(".")[0] in ("vision", "aligner"), name)
+            continue
+        parts = [g[0] for g in got if g]
+        shp = shape or (1,)
+        if len(parts) == 1:
+            tc.assertEqual(parts[0], blob, name)
+        elif got[0][1] == shp:
+            tc.assertEqual(parts, [blob] * tp, name)
+        else:
+            ax = next(i for i in range(len(shp)) if got[0][1][i] != shp[i])
+            tc.assertEqual(merge(parts, shp, pk.ST_DTYPES[dt][1], ax), blob, name)
+
+
+class ExpertBankTests(Base):
+    def test_bank_names_shapes_dtypes_flags(self):
+        fx, res = self.pack()
+        E = 4
+        for rank, (h, ds, meta) in enumerate(self.load_ranks(res)):
+            banks = {k: v for k, v in meta["expert_banks"].items() if k != "layout"}
+            self.assertEqual(banks, {**{f"layers.{L}.ffn.experts": E for L in range(3)},
+                                     **{f"mtp.{b}.ffn.experts": E for b in range(3)}})
+            for p, k2 in [(f"layers.{L}", 5) for L in range(3)] + [(f"mtp.{b}", 6) for b in range(3)]:
+                mtp = p.startswith("mtp")
+                for w, (K, N) in {"w1": (256, 256), "w3": (256, 256), "w2": (256, 256)}.items():
+                    col = w != "w2"
+                    kl, nl = (K, N // 2) if col else (K // 2, N)
+                    tr = ds[f"{p}.ffn.experts.{w}.trellis"]
+                    self.assertEqual(tr.shape, (E, kl // 16, nl // 16, 8 * k2))
+                    self.assertEqual((tr.dtype, tr.quant_kind, tr.group_size),
+                                     (df.DTypeId.I16, df.QuantKind.EXL3_V3_MUL1, k2))
+                    self.assertEqual(tr.byte_length, E * (kl // 16) * (nl // 16) * 8 * k2 * 2)
+                    self.assertEqual(bool(tr.tensor_flags & df.TensorFlags.MTP_MODULE), mtp)
+                    for suf, shp in (("suh", (E, kl)), ("svh", (E, nl)), ("mul1", (1,))):
+                        d = ds[f"{p}.ffn.experts.{w}.{suf}"]
+                        self.assertEqual(d.shape, shp)
+                        self.assertEqual((d.quant_kind, d.group_size), (df.QuantKind.NONE, 0))
+                        self.assertEqual(d.dtype, df.DTypeId.I32 if suf == "mul1" else df.DTypeId.F16)
+                        self.assertEqual(bool(d.tensor_flags & df.TensorFlags.MTP_MODULE), mtp)
+                    self.assertEqual(ds[f"{p}.ffn.experts.{w}.mul1"].byte_length, 4)
+                    self.assertEqual(tr.data_offset % 128, 0)
+                self.assertIn(f"{p}.ffn.shared_experts.w1.trellis", ds)  # NOT stacked
+            self.assertFalse([n for n in ds if re.search(r"\.experts\.\d+\.", n)])
+            self.assertEqual(meta["tensors"]["count"], h.num_tensors)
+
+    def test_descriptor_table_shrinks(self):
+        fx, res = self.pack()
+        h, ds, _ = read_bundle(res.paths[0])
+        per_expert = sum(1 for n in fx.t if EXPERT_RE.match(n))
+        self.assertEqual(per_expert, 6 * 4 * 12)
+        self.assertLess(h.num_tensors, len(fx.t) - per_expert + 6 * 12 + 1)
+
+    def test_scattered_experts_land_in_exact_slots_with_correct_bank_checksums(self):
+        cases = [(None, 4, 3), ("scatter", 4, 3), ("lexi", 12, 4), ("ordered", 12, 1), ("scatter", 12, 5)]
+        for i, (layout, E, shards) in enumerate(cases):
+            root = self.tmp / f"c{i}"
+            fx = Fx(root / "in", layers=2, mtp=2, E=E, shards=shards, layout=layout, seed=i)
+            res = pk.pack(root / "in", root / "out")
+            rs = self.load_ranks(res)
+            check_reconstruction(self, fx, res, rs)
+            for r, (h, ds, _) in enumerate(rs):
+                for n, d in ds.items():
+                    if re.search(r"\.ffn\.experts\.w[123]\.", n):
+                        self.assertEqual(d.checksum_xxh64, xxh(payload(res.paths[r], h, d)), (layout, n))
+            if layout == "ordered":
+                self.assertEqual(res.report["bank_rereads"], 0)  # in-order -> hashed on the fly, no re-read
+            else:
+                self.assertGreater(res.report["bank_rereads"], 0, layout)
+
+    def test_checksums_off_and_cli_flag(self):
+        Fx(self.tmp / "in", layers=1, mtp=1)
+        self.assertEqual(pk.main(["--input-dir", str(self.tmp / "in"), "--output-dir", str(self.tmp / "o"),
+                                  "--no-checksums"]), 0)
+        _, ds, _ = read_bundle(self.tmp / "o" / "rank0.stator")
+        self.assertTrue(all(d.checksum_xxh64 == 0 for d in ds.values()))
+
+    def test_tp1_and_replicated_override_banks(self):
+        fx = Fx(self.tmp / "in", layers=1, mtp=0)
+        res = pk.pack(self.tmp / "in", self.tmp / "o1", tp=1)
+        h, ds, _ = read_bundle(res.paths[0])
+        self.assertEqual(ds["layers.0.ffn.experts.w1.trellis"].shape, (4, 16, 16, 40))
+        self.assertEqual(ds["layers.0.ffn.experts.w2.suh"].shape, (4, 256))
+        res2 = pk.pack(self.tmp / "in", self.tmp / "o2", sharding_rules=[(r"layers\.0\.ffn\.experts\.w1$", "repl")])
+        rs = self.load_ranks(res2)
+        for _, ds, _ in rs:
+            self.assertEqual(ds["layers.0.ffn.experts.w1.trellis"].shape, (4, 16, 16, 40))  # bank-name override
+            self.assertEqual(ds["layers.0.ffn.experts.w3.trellis"].shape, (4, 16, 8, 40))
+        check_reconstruction(self, fx, res2, rs)
+        for r, (h, ds, _) in enumerate(rs):
+            d = ds["layers.0.ffn.experts.w1.trellis"]
+            self.assertEqual(d.checksum_xxh64, xxh(payload(res2.paths[r], h, d)))
+
+    def test_missing_expert_rejected(self):
+        def drop(t):
+            for k in [k for k in t if k.startswith("layers.0.ffn.experts.2.w1.")]:
+                del t[k]
+        Fx(self.tmp / "in", layers=1, mtp=0, tweak=drop)
+        with self.assertRaisesRegex(pk.PackError, r"missing \[2\]"):
+            pk.pack(self.tmp / "in", self.tmp / "o")
+
+    def test_incomplete_bank_rejected(self):
+        def drop(t):
+            for k in [k for k in t if ".ffn.experts." in k and ".w3." in k]:
+                del t[k]
+        Fx(self.tmp / "in", layers=1, mtp=0, tweak=drop)
+        with self.assertRaisesRegex(pk.PackError, "incomplete expert bank"):
+            pk.pack(self.tmp / "in", self.tmp / "o")
+
+    def test_mul1_mismatch_rejected_and_no_files_left(self):
+        def bad(t):
+            t["layers.0.ffn.experts.2.w1.mul1"] = ("I32", (), b"\x01\x02\x03\x04")
+        Fx(self.tmp / "in", layers=1, mtp=0, tweak=bad, layout="scatter")
+        with self.assertRaisesRegex(pk.PackError, "mul1"):
+            pk.pack(self.tmp / "in", self.tmp / "out")
+        self.assertFalse((self.tmp / "out").exists() and list((self.tmp / "out").glob("*")))
+
+    def test_expert_shape_mismatch_rejected(self):
+        Fx(self.tmp / "in", layers=1, mtp=0, override={"layers.0.ffn.experts.1.w1": (256, 512)})
+        with self.assertRaisesRegex(pk.PackError, "expert 1 has"):
+            pk.pack(self.tmp / "in", self.tmp / "o")
+
+    def test_mcg_on_experts_rejected(self):
+        def add(t):
+            t["layers.0.ffn.experts.0.w1.mcg"] = ("I32", (), bytes(4))
+        Fx(self.tmp / "in", layers=1, mtp=0, tweak=add)
+        with self.assertRaisesRegex(pk.PackError, "mcg"):
+            pk.pack(self.tmp / "in", self.tmp / "o")
+
+
 class PackTp1Tests(Base):
     def test_tp1_unsplit_all_slices_kept(self):
         fx, res = self.pack(tp=1)
@@ -558,8 +743,9 @@ class PackTp1Tests(Base):
         for name, (dt, shape, blob) in fx.t.items():
             if name in fx.skip_names or name.split(".")[0] in ("vision", "aligner"):
                 continue
-            self.assertEqual(payload(res.paths[0], h, ds[name]), blob, name)
-            self.assertEqual(ds[name].shape, shape or (1,))
+            got = lookup(res.paths[0], h, ds, name)
+            self.assertEqual(got[0], blob, name)
+            self.assertEqual(got[1], shape or (1,))
         self.assertIn("layers.0.attn.wo_a.slice.7.trellis", ds)
 
     def test_tp1_explicit_output_file(self):
@@ -672,15 +858,15 @@ class PropertyTests(Base):
             res = pk.pack(root / "in", root / "out", checksums=False, fingerprint=False)
             rs = self.load_ranks(res)
             for name, (dt, shape, blob) in fx.t.items():
-                present = [name in rs[r][1] for r in (0, 1)]
-                if not any(present):
+                got = [lookup(res.paths[r], rs[r][0], rs[r][1], name) for r in (0, 1)]
+                if not any(got):
                     self.assertTrue(name in fx.skip_names or name.split(".")[0] in ("vision", "aligner"), name)
                     continue
-                parts = [payload(res.paths[r], rs[r][0], rs[r][1][name]) for r in (0, 1) if present[r]]
+                parts = [g[0] for g in got if g]
                 if len(parts) == 1:
                     self.assertEqual(parts[0], blob, name)
                     continue
-                shp, s0 = shape or (1,), rs[0][1][name].shape
+                shp, s0 = shape or (1,), got[0][1]
                 if s0 == shp:
                     self.assertEqual(parts, [blob, blob], name)
                 else:
