@@ -1865,6 +1865,52 @@ void test_gpu_wave1_properties(GpuCtx& g) {
         report(total_diffs == 0u, "cast_f32_to_bf16 bit-exact across aligned/unaligned & IEEE edge values (diffs=%u)",
                total_diffs);
     }
+
+    // 6e. plain_linear_gemm L2-swizzle + ldmatrix.x4 property test (multi-group + partial tail N-group, even & odd N)
+    {
+        // M=135 (3 M-tiles), N in {1152 (9 N-tiles, vec2 store), 1157 (10 N-tiles, odd scalar store)}, K=192
+        constexpr uint32_t M = 135u, K = 192u;
+        const uint32_t ns[2] = {1152u, 1157u};
+        double max_f16 = 0.0, max_bf = 0.0;
+        for (uint32_t N : ns) {
+            auto x = g.alloc<uint16_t>(M * K);
+            auto w_f16 = g.alloc<uint16_t>(N * K);
+            auto w_bf = g.alloc<uint16_t>(N * K);
+            auto y_f16_bf = g.alloc<uint16_t>(M * N);
+            auto y_bf_f32 = g.alloc<float>(M * N);
+            auto y_ref_bf = g.alloc<uint16_t>(N);
+            auto y_ref_f32 = g.alloc<float>(N);
+            for (uint32_t i = 0u; i < M * K; ++i) ptr<uint16_t>(x)[i] = f2bf(nd(rng) * 0.25f);
+            for (uint32_t i = 0u; i < N * K; ++i) {
+                const float v = nd(rng) * 0.25f;
+                ptr<uint16_t>(w_f16)[i] = f2h(v);
+                ptr<uint16_t>(w_bf)[i] = f2bf(v);
+            }
+            CHECK_ST(plain_linear(*g.stream, x.view(0, M * K * 2u), w_f16.view(0, N * K * 2u),
+                                  y_f16_bf.view(0, M * N * 2u), M, K, N, true, false));
+            CHECK_ST(plain_linear(*g.stream, x.view(0, M * K * 2u), w_bf.view(0, N * K * 2u),
+                                  y_bf_f32.view(0, M * N * 4u), M, K, N, false, true));
+            const uint32_t chk_rows[] = {0u, 64u, 134u};
+            for (uint32_t r : chk_rows) {
+                CHECK_ST(plain_linear(*g.stream, x.view(uint64_t(r) * K * 2u, K * 2u), w_f16.view(0, N * K * 2u),
+                                      y_ref_bf.view(0, N * 2u), 1u, K, N, true, false));
+                CHECK_ST(plain_linear(*g.stream, x.view(uint64_t(r) * K * 2u, K * 2u), w_bf.view(0, N * K * 2u),
+                                      y_ref_f32.view(0, N * 4u), 1u, K, N, false, true));
+                g.sync();
+                for (uint32_t c = 0u; c < N; ++c) {
+                    max_f16 = std::max(max_f16,
+                                       std::fabs(static_cast<double>(bf2f(ptr<uint16_t>(y_f16_bf)[r * N + c])) -
+                                                 static_cast<double>(bf2f(ptr<uint16_t>(y_ref_bf)[c]))));
+                    max_bf = std::max(max_bf,
+                                      std::fabs(static_cast<double>(ptr<float>(y_bf_f32)[r * N + c]) -
+                                                static_cast<double>(ptr<float>(y_ref_f32)[c])));
+                }
+            }
+        }
+        report(max_f16 <= 2e-2 && max_bf <= 2e-3,
+               "plain_linear_gemm L2-swizzle+ldmatrix (M=135,K=192,N=1152/1157) f16_err=%.4e bf16_err=%.4e",
+               max_f16, max_bf);
+    }
 }
 
 // ============================================================================

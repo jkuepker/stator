@@ -144,6 +144,44 @@ __device__ __forceinline__ void ds41_store_y(void* y_out, uint64_t idx, float va
     }
 }
 
+template <bool OutIsF32>
+__device__ __forceinline__ void ds41_store_y2(void* y_out,
+                                              uint64_t idx0,
+                                              uint32_t c0,
+                                              uint32_t n,
+                                              float v0,
+                                              float v1,
+                                              bool vec2_ok) {
+    if (vec2_ok && (c0 + 1u < n)) {
+        if constexpr (OutIsF32) {
+            float2 p;
+            p.x = v0;
+            p.y = v1;
+            *reinterpret_cast<float2*>(static_cast<float*>(y_out) + idx0) = p;
+        } else {
+            const uint32_t p = static_cast<uint32_t>(ds41_f2bf(v0)) |
+                               (static_cast<uint32_t>(ds41_f2bf(v1)) << 16);
+            *reinterpret_cast<uint32_t*>(static_cast<uint16_t*>(y_out) + idx0) = p;
+        }
+        return;
+    }
+    if (c0 < n) ds41_store_y<OutIsF32>(y_out, idx0, v0);
+    if (c0 + 1u < n) ds41_store_y<OutIsF32>(y_out, idx0 + 1u, v1);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void ds41_ldmatrix_x4(uint32_t& r0,
+                                                 uint32_t& r1,
+                                                 uint32_t& r2,
+                                                 uint32_t& r3,
+                                                 const void* smem_addr) {
+    const uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(smem_addr));
+    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(sa));
+}
+#endif
+
 __device__ __forceinline__ void ds41_cp_async16(void* smem, const void* gmem, bool pred) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
@@ -231,6 +269,20 @@ __device__ __forceinline__ void ds41_mma_m16n8k16(float (&d)[4],
 __device__ __forceinline__ uint16_t ds41_bf16_to_f16_u16(uint16_t bf) {
     const __half h = __float2half_rn(ds41_bf2f(bf));
     return __half_as_ushort(h);
+}
+
+__device__ __forceinline__ uint32_t ds41_bf16x2_to_f16x2(uint32_t bf2) {
+    const float f0 = __uint_as_float(bf2 << 16);
+    const float f1 = __uint_as_float(bf2 & 0xFFFF0000u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t out;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(f0), "f"(f1));
+    return out;
+#else
+    const uint16_t h0 = __half_as_ushort(__float2half_rn(f0));
+    const uint16_t h1 = __half_as_ushort(__float2half_rn(f1));
+    return static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+#endif
 }
 
 } // namespace
@@ -519,7 +571,8 @@ __global__ void ds41_plain_linear_gemv_smalln(const uint16_t* __restrict__ x,
 // ============================================================================
 // 3. Plain F16/BF16 Linear Prefill Tensor Core MMA GEMM (rows > 8, sm_121a)
 //    Tile: BM=64, BN=128, BK=32, Stride=40 (80 B/row: 16B aligned + 0 bank conflicts).
-//    8 warps (2x4), each computes 32x32 via mma.sync.aligned.m16n8k16 (NO tcgen05/TMEM).
+//    8 warps (2x4), each computes 32x32 via ldmatrix.x4 + mma.sync.aligned.m16n8k16 (NO tcgen05/TMEM).
+//    L2-cache serpentine M-major CTA swizzling (group_n = 8 or 4 N-tiles resident in GB10 24 MB L2).
 //    Double-buffered SMEM (30 KiB) with cp.async for aligned loads + safe scalar tail.
 // ============================================================================
 template <bool WIsF16, bool OutIsF32>
@@ -546,8 +599,23 @@ __global__ void ds41_plain_linear_gemm(const uint16_t* __restrict__ x,
     const uint32_t g = lane >> 2;      // 0..7
     const uint32_t t = lane & 3u;      // 0..3
 
-    const uint32_t m0 = blockIdx.y * kBM;
-    const uint32_t n0 = blockIdx.x * kBN;
+    // L2-cache serpentine M-major CTA swizzle: keep `group_n` N-tiles of W <= 14 MB (hot in 24 MB L2)
+    // across all M-tiles so W is fetched from LPDDR5X once instead of M_tiles times.
+    const uint32_t m_tiles = (rows + kBM - 1u) / kBM;
+    const uint32_t n_tiles_n = (n + kBN - 1u) / kBN;
+    const uint32_t group_n = (uint64_t(k) * uint64_t(kBN) * 2u * 8u <= 14u * 1024u * 1024u) ? 8u : 4u;
+    const uint32_t bid = blockIdx.x;
+    const uint32_t group_size = group_n * m_tiles;
+    const uint32_t group_id = bid / group_size;
+    const uint32_t n_start = group_id * group_n;
+    const uint32_t g_width = (n_tiles_n - n_start < group_n) ? (n_tiles_n - n_start) : group_n;
+    const uint32_t in_group = bid - group_id * group_size;
+    const uint32_t n_tile = n_start + (in_group % g_width);
+    const uint32_t m_raw = in_group / g_width;
+    const uint32_t m_tile = ((group_id & 1u) != 0u) ? (m_tiles - 1u - m_raw) : m_raw;
+
+    const uint32_t m0 = m_tile * kBM;
+    const uint32_t n0 = n_tile * kBN;
 
     float acc[2][4][4];
 #pragma unroll
@@ -624,18 +692,10 @@ __global__ void ds41_plain_linear_gemm(const uint16_t* __restrict__ x,
                 uint4 out4 = {0u, 0u, 0u, 0u};
                 if (gm < rows && gk < k) {
                     const uint4 in4 = __ldg(reinterpret_cast<const uint4*>(x + uint64_t(gm) * k + gk));
-                    const uint16_t h0 = ds41_bf16_to_f16_u16(static_cast<uint16_t>(in4.x & 0xFFFFu));
-                    const uint16_t h1 = ds41_bf16_to_f16_u16(static_cast<uint16_t>(in4.x >> 16));
-                    const uint16_t h2 = ds41_bf16_to_f16_u16(static_cast<uint16_t>(in4.y & 0xFFFFu));
-                    const uint16_t h3 = ds41_bf16_to_f16_u16(static_cast<uint16_t>(in4.y >> 16));
-                    const uint16_t h4 = ds41_bf16_to_f16_u16(static_cast<uint16_t>(in4.z & 0xFFFFu));
-                    const uint16_t h5 = ds41_bf16_to_f16_u16(static_cast<uint16_t>(in4.z >> 16));
-                    const uint16_t h6 = ds41_bf16_to_f16_u16(static_cast<uint16_t>(in4.w & 0xFFFFu));
-                    const uint16_t h7 = ds41_bf16_to_f16_u16(static_cast<uint16_t>(in4.w >> 16));
-                    out4.x = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
-                    out4.y = static_cast<uint32_t>(h2) | (static_cast<uint32_t>(h3) << 16);
-                    out4.z = static_cast<uint32_t>(h4) | (static_cast<uint32_t>(h5) << 16);
-                    out4.w = static_cast<uint32_t>(h6) | (static_cast<uint32_t>(h7) << 16);
+                    out4.x = ds41_bf16x2_to_f16x2(in4.x);
+                    out4.y = ds41_bf16x2_to_f16x2(in4.y);
+                    out4.z = ds41_bf16x2_to_f16x2(in4.z);
+                    out4.w = ds41_bf16x2_to_f16x2(in4.w);
                 }
                 *reinterpret_cast<uint4*>(&sA[buf][bm * kStride + ck]) = out4;
             } else {
@@ -676,6 +736,24 @@ __global__ void ds41_plain_linear_gemm(const uint16_t* __restrict__ x,
         for (uint32_t ks = 0u; ks < 2u; ++ks) {
             const uint32_t koff = ks * 16u;
             uint32_t a_reg[2][4];
+            uint32_t b_reg[4][2];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            const uint32_t ld_sub = lane >> 3;
+            const uint32_t ld_row = lane & 7u;
+            const uint32_t ld_col_a = koff + ((ld_sub >> 1) << 3);
+            const uint32_t ld_row_a0 = wm * 32u + ((ld_sub & 1u) << 3) + ld_row;
+            ds41_ldmatrix_x4(a_reg[0][0], a_reg[0][1], a_reg[0][2], a_reg[0][3],
+                             &sA[cur][ld_row_a0 * kStride + ld_col_a]);
+            ds41_ldmatrix_x4(a_reg[1][0], a_reg[1][1], a_reg[1][2], a_reg[1][3],
+                             &sA[cur][(ld_row_a0 + 16u) * kStride + ld_col_a]);
+
+            const uint32_t ld_col_b = koff + ((ld_sub & 1u) << 3);
+            const uint32_t ld_row_b0 = wn * 32u + ((ld_sub >> 1) << 3) + ld_row;
+            ds41_ldmatrix_x4(b_reg[0][0], b_reg[0][1], b_reg[1][0], b_reg[1][1],
+                             &sB[cur][ld_row_b0 * kStride + ld_col_b]);
+            ds41_ldmatrix_x4(b_reg[2][0], b_reg[2][1], b_reg[3][0], b_reg[3][1],
+                             &sB[cur][(ld_row_b0 + 16u) * kStride + ld_col_b]);
+#else
 #pragma unroll
             for (uint32_t mi = 0u; mi < 2u; ++mi) {
                 const uint32_t mr = wm * 32u + mi * 16u + g;
@@ -684,13 +762,13 @@ __global__ void ds41_plain_linear_gemm(const uint16_t* __restrict__ x,
                 a_reg[mi][2] = *reinterpret_cast<const uint32_t*>(&sA[cur][mr * kStride + koff + 8u + 2u * t]);
                 a_reg[mi][3] = *reinterpret_cast<const uint32_t*>(&sA[cur][(mr + 8u) * kStride + koff + 8u + 2u * t]);
             }
-            uint32_t b_reg[4][2];
 #pragma unroll
             for (uint32_t ni = 0u; ni < 4u; ++ni) {
                 const uint32_t nr = wn * 32u + ni * 8u + g;
                 b_reg[ni][0] = *reinterpret_cast<const uint32_t*>(&sB[cur][nr * kStride + koff + 2u * t]);
                 b_reg[ni][1] = *reinterpret_cast<const uint32_t*>(&sB[cur][nr * kStride + koff + 8u + 2u * t]);
             }
+#endif
 #pragma unroll
             for (uint32_t mi = 0u; mi < 2u; ++mi) {
 #pragma unroll
@@ -704,6 +782,9 @@ __global__ void ds41_plain_linear_gemm(const uint16_t* __restrict__ x,
         __syncthreads();
     }
 
+    const uint32_t y_align_mask = OutIsF32 ? 7u : 3u;
+    const bool vec2_ok = ((n & 1u) == 0u) && ((reinterpret_cast<uintptr_t>(y) & y_align_mask) == 0u);
+
 #pragma unroll
     for (uint32_t mi = 0u; mi < 2u; ++mi) {
         const uint32_t r0 = m0 + wm * 32u + mi * 16u + g;
@@ -711,14 +792,11 @@ __global__ void ds41_plain_linear_gemm(const uint16_t* __restrict__ x,
 #pragma unroll
         for (uint32_t ni = 0u; ni < 4u; ++ni) {
             const uint32_t c0 = n0 + wn * 32u + ni * 8u + 2u * t;
-            const uint32_t c1 = c0 + 1u;
             if (r0 < rows) {
-                if (c0 < n) ds41_store_y<OutIsF32>(y, uint64_t(r0) * n + c0, acc[mi][ni][0]);
-                if (c1 < n) ds41_store_y<OutIsF32>(y, uint64_t(r0) * n + c1, acc[mi][ni][1]);
+                ds41_store_y2<OutIsF32>(y, uint64_t(r0) * n + c0, c0, n, acc[mi][ni][0], acc[mi][ni][1], vec2_ok);
             }
             if (r1 < rows) {
-                if (c0 < n) ds41_store_y<OutIsF32>(y, uint64_t(r1) * n + c0, acc[mi][ni][2]);
-                if (c1 < n) ds41_store_y<OutIsF32>(y, uint64_t(r1) * n + c1, acc[mi][ni][3]);
+                ds41_store_y2<OutIsF32>(y, uint64_t(r1) * n + c0, c0, n, acc[mi][ni][2], acc[mi][ni][3], vec2_ok);
             }
         }
     }
@@ -759,7 +837,9 @@ cudaError_t dispatch_plain_linear_typed(cudaStream_t s,
         case 7u: return dispatch_gemv_r<WIsF16, OutIsF32, 7u>(s, x, w, y, k, n);
         case 8u: return dispatch_gemv_r<WIsF16, OutIsF32, 8u>(s, x, w, y, k, n);
         default: {
-            const dim3 grid(ceil_div(n, 128u), ceil_div(rows, 64u));
+            const uint32_t m_tiles = ceil_div(rows, 64u);
+            const uint32_t n_tiles_n = ceil_div(n, 128u);
+            const dim3 grid(m_tiles * n_tiles_n);
             const dim3 block(256u);
             ds41_plain_linear_gemm<WIsF16, OutIsF32><<<grid, block, 0, s>>>(x, w, y, rows, k, n);
             return cudaGetLastError();
