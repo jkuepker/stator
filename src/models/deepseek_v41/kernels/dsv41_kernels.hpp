@@ -97,6 +97,19 @@ Status exl3_moe_shared(CudaStream& stream,
                        bool accum_y = false,
                        bool strict_exact = false);
 
+// Grouped EXL3 linear across `num_groups` (1..8) contiguous slices of row-major input
+// `x_bf16 [rows, num_groups, K]` -> `y_bf16 [rows, num_groups, N]` (all groups share K, N, k2, mul1).
+// Eliminates group-major transpose copies and runs all groups in one fused launch pair.
+Status exl3_grouped_linear(CudaStream& stream,
+                           const BufferView& x_bf16,
+                           const Exl3MatrixView* ws,
+                           uint32_t num_groups,
+                           const BufferView& y_bf16,
+                           const BufferView& scratch_f16,
+                           const BufferView& scratch_f32,
+                           uint32_t rows,
+                           bool strict_exact);
+
 // ============================================================================
 // 2. Single-Pass Delayed 4-Stream mHC & Exact RMSNorm (ds41_mhc_exact.cu)
 // ============================================================================

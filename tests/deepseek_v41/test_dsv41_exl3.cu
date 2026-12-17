@@ -2524,6 +2524,348 @@ void bench_moe_wave2a() {
     }
 }
 
+// =================================================================================================================
+// Wave 2C: exl3_grouped_linear (fused grouped wo_a)
+// =================================================================================================================
+std::vector<dsv::Exl3MatrixView> mat_views(const std::vector<DevMat>& ms) {
+    std::vector<dsv::Exl3MatrixView> v;
+    for (const DevMat& m : ms) {
+        v.push_back(m.v);
+    }
+    return v;
+}
+
+// Reference: G separate exl3_linear calls on the de-interleaved slices x[:, g, :] (BF16 out), scattered back into
+// row-major [rows, G, N].
+std::vector<uint16_t> grouped_ref(const std::vector<DevMat>& ms, const std::vector<uint16_t>& x, uint32_t rows,
+                                  bool strict, bool* ok) {
+    const uint32_t        G = uint32_t(ms.size());
+    const uint32_t        K = ms[0].v.k;
+    const uint32_t        N = ms[0].v.n;
+    std::vector<uint16_t> out(size_t(rows) * G * N);
+    *ok = true;
+    for (uint32_t g = 0; g < G; ++g) {
+        std::vector<uint16_t> xs(size_t(rows) * K);
+        for (uint32_t r = 0; r < rows; ++r) {
+            std::memcpy(xs.data() + size_t(r) * K, x.data() + (size_t(r) * G + g) * K, size_t(K) * 2u);
+        }
+        Buf          xb = upload(xs);
+        Buf          y  = make_buf(uint64_t(rows) * N * 2u);
+        Buf          sh = make_buf(uint64_t(rows) * K * 2u);
+        Buf          sf = make_buf(uint64_t(rows) * N * 4u);
+        const Status st = dk::exl3_linear(*g_gpu->stream, xb.view(), ms[g].v, y.view(), sh.view(), sf.view(), rows,
+                                          false, false, strict);
+        *ok             = st_ok(st, "grouped_ref exl3_linear") && *ok;
+        sync_or_die("grouped_ref");
+        for (uint32_t r = 0; r < rows; ++r) {
+            std::memcpy(out.data() + (size_t(r) * G + g) * N, y.as<uint16_t>() + size_t(r) * N, size_t(N) * 2u);
+        }
+    }
+    return out;
+}
+
+// One exl3_grouped_linear call; s32_bytes == 0 => rows * G * N * 4 (the graph's generous scratch).
+std::vector<uint16_t> grouped_call(const std::vector<DevMat>& ms, const std::vector<uint16_t>& x, uint32_t rows,
+                                   bool strict, bool* ok, const char* what, uint64_t s32_bytes = 0u) {
+    const uint32_t                         G     = uint32_t(ms.size());
+    const uint32_t                         K     = ms[0].v.k;
+    const uint32_t                         N     = ms[0].v.n;
+    const std::vector<dsv::Exl3MatrixView> views = mat_views(ms);
+    Buf                                    xb    = upload(x);
+    Buf                                    y     = make_buf(uint64_t(rows) * G * N * 2u);
+    Buf                                    sh    = make_buf(uint64_t(rows) * G * K * 2u);
+    Buf sf = make_buf(s32_bytes != 0u ? s32_bytes : uint64_t(rows) * G * N * 4u);
+    const Status st = dk::exl3_grouped_linear(*g_gpu->stream, xb.view(), views.data(), G, y.view(), sh.view(),
+                                              sf.view(), rows, strict);
+    *ok             = st_ok(st, what);
+    sync_or_die(what);
+    if (!guards_ok(y) || !guards_ok(sh) || !guards_ok(sf) || !guards_ok(xb)) {
+        report(false, "%s: canary overwritten", what);
+        *ok = false;
+    }
+    return std::vector<uint16_t>(y.as<uint16_t>(), y.as<uint16_t>() + size_t(rows) * G * N);
+}
+
+std::vector<DevMat> make_group_mats(Rng& r, uint32_t G, uint32_t K, uint32_t N, uint32_t k2) {
+    std::vector<DevMat> ms;
+    for (uint32_t g = 0; g < G; ++g) {
+        ms.push_back(upload_mat(make_mat(r, K, N, k2, 0.5, 1.5, 0.01, 0.1)));
+    }
+    return ms;
+}
+
+std::vector<double> bf16_to_d(const std::vector<uint16_t>& v) {
+    std::vector<double> d(v.size());
+    for (size_t i = 0; i < v.size(); ++i) {
+        d[i] = double(bf2f(v[i]));
+    }
+    return d;
+}
+
+std::vector<float> bf16_to_f(const std::vector<uint16_t>& v) {
+    std::vector<float> f(v.size());
+    for (size_t i = 0; i < v.size(); ++i) {
+        f[i] = bf2f(v[i]);
+    }
+    return f;
+}
+
+void test_grouped_linear_exact() {
+    section("Wave 2C exl3_grouped_linear exact path: 0-bit diff vs per-group exl3_linear (fused / rollback / sliced)");
+    struct Shape {
+        uint32_t k;
+        uint32_t n;
+        uint32_t k2;
+        bool     wo_a;
+    };
+    const Shape shapes[] = {{128u, 128u, 5u, false},
+                            {256u, 128u, 6u, false},
+                            {128u, 3072u, 10u, false},
+                            {256u, 256u, 12u, false},
+                            {4096u, 1024u, 10u, true}};
+    Rng r(0x2C0E7AC7ULL);
+    for (const Shape& sh : shapes) {
+        const std::vector<uint32_t> groups = sh.wo_a ? std::vector<uint32_t>{4u, 8u}
+                                                     : std::vector<uint32_t>{1u, 2u, 3u, 4u, 8u};
+        for (uint32_t G : groups) {
+            std::vector<DevMat>   ms = make_group_mats(r, G, sh.k, sh.n, sh.k2);
+            std::vector<uint16_t> x  = rand_bf16(r, size_t(33) * G * sh.k, -2.0, 2.0);
+            for (uint32_t i = 0; i < G * sh.k; ++i) {
+                x[size_t(1) * G * sh.k + i] = (i & 1u) != 0u ? 0x8000u : 0u;              // +-0 row
+                x[size_t(4) * G * sh.k + i] = f2bf(float(r.unif(-1.0, 1.0) * 3000.0));    // large row
+            }
+            bool ok = true;
+            bool eq = true;
+            for (uint32_t R : {1u, 2u, 4u, 5u, 6u, 8u, 17u, 33u}) {
+                const bool                  strict = R > 8u;
+                bool                        okr;
+                const std::vector<uint16_t> ref = grouped_ref(ms, x, R, strict, &okr);
+                bool                        ok1;
+                bool                        ok2;
+                bool                        ok3 = true;
+                const std::vector<uint16_t> a   = grouped_call(ms, x, R, strict, &ok1, "grouped default");
+                std::vector<uint16_t>       b;
+                std::vector<uint16_t>       c;
+                {
+                    EnvGuard g(kNoFusedEnv, "1");
+                    b = grouped_call(ms, x, R, strict, &ok2, "grouped rollback");
+                    // rollback with an 8-row scratch_f32: the unfused grouped path slices rows (8 per launch pair).
+                    // (G == 1 forwards to exl3_linear, whose unfused path needs the full rows * N * 4 bytes.)
+                    c = G == 1u ? b
+                                : grouped_call(ms, x, R, strict, &ok3, "grouped rollback sliced",
+                                               uint64_t(R < 8u ? R : 8u) * G * sh.n * 4u);
+                }
+                ok = ok && okr && ok1 && ok2 && ok3;
+                eq = eq && a == ref && b == ref && c == ref;
+            }
+            report(ok && eq,
+                   "K=%u N=%u K2=%u G=%u: R in {1,2,4,5,6,8} + strict {17,33}: default / rollback / 8-row-sliced "
+                   "rollback == per-group exl3_linear BITWISE (incl. +-0 / large rows)",
+                   sh.k, sh.n, sh.k2, G);
+        }
+    }
+    // G0 on the wo_a shape: row t of an R-row grouped call == the 1-row grouped call on row t.
+    {
+        const uint32_t        G = 4u, K = 4096u, N = 1024u;
+        std::vector<DevMat>   ms = make_group_mats(r, G, K, N, 10u);
+        std::vector<uint16_t> x  = rand_bf16(r, size_t(8) * G * K, -1.0, 1.0);
+        bool                  g0 = true;
+        std::vector<std::vector<uint16_t>> single(8);
+        for (uint32_t t = 0; t < 8u; ++t) {
+            bool                        ok1;
+            const std::vector<uint16_t> xr(x.begin() + std::ptrdiff_t(size_t(t) * G * K),
+                                           x.begin() + std::ptrdiff_t(size_t(t + 1u) * G * K));
+            single[t] = grouped_call(ms, xr, 1u, false, &ok1, "grouped G0 single");
+            g0        = g0 && ok1;
+        }
+        for (uint32_t R = 2; R <= 8u; ++R) {
+            bool                        okR;
+            const std::vector<uint16_t> yR = grouped_call(ms, x, R, false, &okR, "grouped G0 batch");
+            g0                             = g0 && okR;
+            for (uint32_t t = 0; t < R; ++t) {
+                g0 = g0 && std::memcmp(yR.data() + size_t(t) * G * N, single[t].data(), size_t(G) * N * 2u) == 0;
+            }
+        }
+        report(g0, "wo_a G=4 K=4096 N=1024 5bpw: G0 row t of R=1..8 == 1-row grouped call, 0-bit diff");
+    }
+}
+
+void test_grouped_linear_prefill() {
+    section("Wave 2C exl3_grouped_linear prefill: grouped MMA == per-group exl3_linear (FP8 / FP16), vs strict");
+    Rng r(0x2CF11ULL);
+    for (uint32_t k2 : {5u, 6u, 10u, 12u}) {
+        for (uint32_t G : {1u, 2u, 4u, 8u}) {
+            const uint32_t        K = 256u, N = 256u;
+            std::vector<DevMat>   ms = make_group_mats(r, G, K, N, k2);
+            std::vector<uint16_t> x  = rand_bf16(r, size_t(129) * G * K, -2.0, 2.0);
+            for (uint32_t i = 0; i < G * K; ++i) {
+                x[size_t(7) * G * K + i] = 0u;  // zero row (FP8 scale 0)
+            }
+            bool        ok   = true;
+            bool        eq   = true;
+            double      w8   = 0.0;
+            double      c8   = 1.0;
+            double      w16  = 0.0;
+            for (uint32_t rows : {16u, 33u, 64u, 129u}) {
+                bool                        oks;
+                const std::vector<uint16_t> ys = grouped_call(ms, x, rows, true, &oks, "grouped strict");
+                const std::vector<double>   sd = bf16_to_d(ys);
+                for (uint32_t mode = 0; mode < 2u; ++mode) {
+                    EnvGuard                    g(kNoFp8Env, mode == 0u ? nullptr : "1");
+                    bool                        okr;
+                    bool                        okg;
+                    const std::vector<uint16_t> ref = grouped_ref(ms, x, rows, false, &okr);
+                    const std::vector<uint16_t> yg  = grouped_call(ms, x, rows, false, &okg, "grouped prefill");
+                    ok = ok && oks && okr && okg;
+                    eq = eq && yg == ref;
+                    const std::vector<float> gf = bf16_to_f(yg);
+                    const Cmp                cm = compare(sd.data(), gf.data(), sd.size());
+                    if (mode == 0u) {
+                        w8 = std::max(w8, cm.rel_l2);
+                        c8 = std::min(c8, cosine(sd.data(), gf.data(), sd.size()));
+                    } else {
+                        w16 = std::max(w16, cm.rel_l2);
+                    }
+                }
+            }
+            report(ok && eq && w8 <= 6e-2 && c8 >= 0.998 && w16 <= 3e-3,
+                   "K2=%u G=%u rows {16,33,64,129}: grouped == per-group BITWISE (FP8 & FP16); vs strict FP8 rel_l2 "
+                   "%.3e cos %.5f, FP16 rel_l2 %.2e",
+                   k2, G, w8, c8, w16);
+        }
+    }
+    // K > 16384: FP8 operand prep not eligible -> FP16 grouped path (still bitwise == per-group exl3_linear).
+    {
+        const uint32_t        G = 2u, K = 16512u, N = 128u, rows = 16u;
+        std::vector<DevMat>   ms = make_group_mats(r, G, K, N, 5u);
+        std::vector<uint16_t> x  = rand_bf16(r, size_t(rows) * G * K, -1.0, 1.0);
+        bool                  okr;
+        bool                  okg;
+        bool                  oks;
+        const std::vector<uint16_t> ref = grouped_ref(ms, x, rows, false, &okr);
+        const std::vector<uint16_t> yg  = grouped_call(ms, x, rows, false, &okg, "grouped K=16512");
+        const std::vector<uint16_t> ys  = grouped_call(ms, x, rows, true, &oks, "grouped K=16512 strict");
+        const std::vector<double>   sd  = bf16_to_d(ys);
+        const std::vector<float>    gf  = bf16_to_f(yg);
+        const Cmp                   cm  = compare(sd.data(), gf.data(), sd.size());
+        report(okr && okg && oks && yg == ref && cm.rel_l2 <= 3e-3,
+               "K=16512 N=128 G=2 rows=16 (> FP8 K bound -> FP16): grouped == per-group BITWISE, vs strict rel_l2 %.2e",
+               cm.rel_l2);
+    }
+}
+
+void test_grouped_linear_args() {
+    section("Wave 2C exl3_grouped_linear argument validation (errors leave outputs and canaries untouched)");
+    Rng                 r(0x2CA265ULL);
+    const uint32_t      G = 2u, K = 256u, N = 128u, rows = 4u;
+    std::vector<DevMat> ms   = make_group_mats(r, G, K, N, 5u);
+    DevMat              wk   = upload_mat(make_mat(r, 128u, N, 5u, 0.5, 1.5, 0.01, 0.1));  // k mismatch
+    DevMat              wn   = upload_mat(make_mat(r, K, 256u, 5u, 0.5, 1.5, 0.01, 0.1));  // n mismatch
+    DevMat              wk2  = upload_mat(make_mat(r, K, N, 6u, 0.5, 1.5, 0.01, 0.1));     // k2 mismatch
+    Buf                 x    = upload(rand_bf16(r, size_t(rows) * G * K, -1.0, 1.0));
+    Buf                 y    = make_buf(uint64_t(rows) * G * N * 2u);
+    Buf                 sh   = make_buf(uint64_t(rows) * G * K * 2u);
+    Buf                 sf   = make_buf(uint64_t(rows) * G * N * 4u);
+    Buf                 tiny = make_buf(16u);
+    std::memset(y.as<uint8_t>(), 0x5A, size_t(y.bytes));
+    std::vector<dsv::Exl3MatrixView> v = mat_views(ms);
+    auto call = [&](const dsv::Exl3MatrixView* wsp, uint32_t g, const BufferView& xv, const BufferView& yv,
+                    const BufferView& s16, const BufferView& s32, uint32_t rr) {
+        return dk::exl3_grouped_linear(*g_gpu->stream, xv, wsp, g, yv, s16, s32, rr, false);
+    };
+    auto with = [&](uint32_t g, const dsv::Exl3MatrixView& w) {
+        std::vector<dsv::Exl3MatrixView> t = v;
+        t[g]                               = w;
+        return t;
+    };
+    dsv::Exl3MatrixView bad_mul1 = v[1];
+    bad_mul1.mul1                = 0xCBAC1FEDu;
+    const std::vector<dsv::Exl3MatrixView> vk  = with(1u, wk.v);
+    const std::vector<dsv::Exl3MatrixView> vn  = with(1u, wn.v);
+    const std::vector<dsv::Exl3MatrixView> vk2 = with(1u, wk2.v);
+    const std::vector<dsv::Exl3MatrixView> vm  = with(1u, bad_mul1);
+    bool                                   e   = true;
+    for (uint32_t rr : {rows, 0u}) {
+        e = e && !call(v.data(), 0u, x.view(), y.view(), sh.view(), sf.view(), rr).ok();
+        e = e && !call(v.data(), 9u, x.view(), y.view(), sh.view(), sf.view(), rr).ok();
+        e = e && !call(nullptr, G, x.view(), y.view(), sh.view(), sf.view(), rr).ok();
+        e = e && !call(vk.data(), G, x.view(), y.view(), sh.view(), sf.view(), rr).ok();
+        e = e && !call(vn.data(), G, x.view(), y.view(), sh.view(), sf.view(), rr).ok();
+        e = e && !call(vk2.data(), G, x.view(), y.view(), sh.view(), sf.view(), rr).ok();
+        e = e && !call(vm.data(), G, x.view(), y.view(), sh.view(), sf.view(), rr).ok();
+    }
+    const bool b1 = !call(v.data(), G, x.at(0, x.bytes - 2u), y.view(), sh.view(), sf.view(), rows).ok();
+    const bool b2 = !call(v.data(), G, x.view(), y.at(0, y.bytes - 2u), sh.view(), sf.view(), rows).ok();
+    const bool b3 = !call(v.data(), G, x.view(), y.view(), sh.at(0, sh.bytes - 2u), sf.view(), rows).ok();
+    bool       b4;
+    {
+        EnvGuard g(kNoFusedEnv, "1");  // unfused exact path needs >= min(rows, 8) * G * N * 4 bytes
+        b4 = !call(v.data(), G, x.view(), y.view(), sh.view(), tiny.view(), rows).ok();
+    }
+    const bool z0 = call(v.data(), G, x.view(), y.view(), sh.view(), sf.view(), 0u).ok();
+    sync_or_die("grouped args");
+    bool untouched = true;
+    for (uint64_t i = 0; i < y.bytes; ++i) {
+        untouched = untouched && y.as<uint8_t>()[i] == 0x5Au;
+    }
+    report(e && b1 && b2 && b3 && b4 && z0 && untouched && guards_ok(y) && guards_ok(tiny),
+           "num_groups 0 / 9, ws == nullptr, k / n / k2 / mul1 mismatch rejected (rows = 4 and rows = 0); short x / y "
+           "/ scratch_f16 and (rollback) short scratch_f32 rejected; valid rows = 0 OK; y + canaries untouched");
+    // Default fused path with a 16-byte scratch_f32 works (wo_a-like: scratch_f32 never touched).
+    {
+        bool                        ok1;
+        bool                        okr;
+        std::vector<uint16_t>       xx = rand_bf16(r, size_t(rows) * G * K, -1.0, 1.0);
+        const std::vector<uint16_t> a  = grouped_call(ms, xx, rows, false, &ok1, "grouped tiny s32", 16u);
+        const std::vector<uint16_t> rf = grouped_ref(ms, xx, rows, false, &okr);
+        report(ok1 && okr && a == rf, "default path with a 16-byte scratch_f32: accepted, canaries intact, == ref");
+    }
+}
+
+// --bench: exact TP=2 wo_a shape (G = 4, K = 4096, N = 1024, 5 bpw), grouped vs 4 separate exl3_linear calls on
+// pre-sliced inputs (the separate-call numbers EXCLUDE the two transpose launches the grouped path also removes).
+void bench_grouped_wo_a() {
+    const uint32_t G = 4u, K = 4096u, N = 1024u, k2 = 10u;
+    std::vector<DevMat> ms;
+    for (uint32_t g = 0; g < G; ++g) {
+        ms.push_back(bench_mat(K, N, k2, 1u, 0x2C00ULL + g));
+    }
+    const std::vector<dsv::Exl3MatrixView> views = mat_views(ms);
+    const double                           bytes = double(G) * K * N * k2 / 16.0;
+    Rng                                    r(0x2CB3ULL);
+    for (int pass = 0; pass < 2; ++pass) {
+        EnvGuard g(kNoFp8Env, pass == 0 ? nullptr : "1");
+        section(pass == 0 ? "--bench: grouped wo_a G=4 4096->1024 5bpw (prefill FP8 default)"
+                          : "--bench: grouped wo_a G=4 4096->1024 5bpw (prefill FP16, STATOR_NO_DS41_FP8_MMA=1)");
+        const std::vector<uint32_t> rl = pass == 0 ? std::vector<uint32_t>{1u, 6u, 4096u} : std::vector<uint32_t>{4096u};
+        for (uint32_t rows : rl) {
+            Buf          x  = upload(rand_bf16(r, size_t(rows) * G * K, -1.0, 1.0));
+            Buf          y  = make_buf(uint64_t(rows) * G * N * 2u);
+            Buf          sh = make_buf(uint64_t(rows) * G * K * 2u);
+            Buf          sf = make_buf(uint64_t(rows) * G * N * 4u);
+            const double ms_g = time_ms(
+                [&] {
+                    return dk::exl3_grouped_linear(*g_gpu->stream, x.view(), views.data(), G, y.view(), sh.view(),
+                                                   sf.view(), rows, false);
+                },
+                rows <= 8u ? 50u : 10u);
+            const double ms_s = time_ms(
+                [&] {
+                    Status st = Status::Ok();
+                    for (uint32_t gg = 0; gg < G && st.ok(); ++gg) {
+                        st = dk::exl3_linear(*g_gpu->stream, x.at(uint64_t(gg) * rows * K * 2u, uint64_t(rows) * K * 2u),
+                                             views[gg], y.at(uint64_t(gg) * rows * N * 2u, uint64_t(rows) * N * 2u),
+                                             sh.view(), sf.view(), rows, false, false, false);
+                    }
+                    return st;
+                },
+                rows <= 8u ? 50u : 10u);
+            bench_line("exl3_grouped_linear (1 launch pair)", rows, ms_g, bytes, 2.0 * rows * G * double(K) * N);
+            bench_line("4 x exl3_linear (no transposes)", rows, ms_s, bytes, 2.0 * rows * G * double(K) * N);
+        }
+    }
+}
+
 void run_bench() {
     section("--bench: EXL3 decode / verify (rows-exact tile-block GEMV)");
     bench_linear("linear 2.5bpw 5120->1152", 5120u, 1152u, 5u, {1u, 6u});
@@ -2543,6 +2885,7 @@ void run_bench() {
         bench_moe("moe_routed 2.5bpw E=32 top6 5120x1152", 32u, {512u});
     }
     bench_moe_wave2a();
+    bench_grouped_wo_a();
 }
 
 } // namespace
@@ -2608,6 +2951,9 @@ int main(int argc, char** argv) {
                     test_moe_fused_equivalence();
                     test_fp8_mma();
                     test_moe_bf16_scratch();
+                    test_grouped_linear_exact();
+                    test_grouped_linear_prefill();
+                    test_grouped_linear_args();
                 }
                 code = g_failures != 0 ? 1 : 0;
             }

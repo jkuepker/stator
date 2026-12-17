@@ -26,6 +26,9 @@
 // Wave 2A: ds41_exl3_moe_prerot_fp8_kernel fuses the MoE prerot(suh1 / suh3) with the per-row E4M3 quantisation
 // (shared device helpers with ds41_exl3_fp8_rows_kernel => identical bytes); mma_fp8_available() also checks that
 // the FP8 GEMM was compiled for an sm_89+ target.
+// Wave 2C grouped mode (exl3_grouped_linear, e.g. wo_a): num_groups != 0 -> tile id = g * tiles_m + tm, per-group
+// trellis / svh picked from a by-value pointer table, A of group g at a + g * rows * 2k, C written row-major
+// [rows, G, n] (ldc = G * n, column offset g * n). Same arithmetic per tile => bitwise == per-group exl3_linear.
 // Grouped MoE: tiles[0] = count, then (expert, start, count <= BM) records from the deterministic bucketing kernel in
 // ds41_exl3_exact.cu; A / C rows [start, start + count) are contiguous (buffers sorted by expert).
 
@@ -40,7 +43,24 @@
 
 namespace stator::deepseek_v41::kernels::detail::exl3 {
 
+// Per-group weight pointers for exl3_grouped_linear, passed BY VALUE in kernel arguments (no device pointer table,
+// CUDA-graph safe). Defined identically in ds41_exl3_exact.cu.
+struct Exl3GroupPtrs {
+    const uint32_t* trellis[8];
+    const __half*   suh[8];
+    const __half*   svh[8];
+};
+
 // Host launchers (declared identically in ds41_exl3_exact.cu).
+// Wave 2C grouped prefill: group g's prepared A rows ([rows] rows of 2k bytes, F16 or [scale | .. | e4m3]) live at
+// a + g * rows * 2k; y_bf16[r, g, n] (row-major, row stride num_groups * n) = postrot(A_g @ Wq_g, svh_g), BF16.
+cudaError_t launch_mma_gemm_grouped(cudaStream_t s, uint32_t k2, uint32_t fp8, const Exl3GroupPtrs& ptrs,
+                                    uint32_t num_groups, uint32_t k, uint32_t n, const void* a, uint32_t rows,
+                                    void* y_bf16);
+// x_bf16 [rows, num_groups, k] row-major -> group-major FP8 rows (g * rows + r) of 2k bytes, prerot with suh_g
+// (bytes identical to launch_fp8_rows on the de-interleaved group slice). Requires k <= max_k.
+cudaError_t launch_grouped_prerot_fp8(cudaStream_t s, const uint16_t* x_bf16, const Exl3GroupPtrs& ptrs,
+                                      uint32_t num_groups, uint32_t rows, uint32_t k, void* buf);
 cudaError_t launch_mma_gemm(cudaStream_t s, uint32_t k2, uint32_t fp8, const uint32_t* trellis,
                             uint64_t expert_stride_words, uint32_t k, uint32_t n, const void* a, uint32_t m_rows,
                             const int32_t* tiles, uint32_t max_tiles, const __half* svh, void* c, uint32_t c_f32,
@@ -93,7 +113,23 @@ struct MmaGemmArgs {
     uint32_t        m_rows;
     uint32_t        c_f32;
     uint32_t        c_accum;
+    uint32_t        ldc;          // C row stride in elements (n, or num_groups * n in grouped mode)
+    uint32_t        num_groups;   // 0: single / expert-tiled mode; 1..8: grouped mode (Wave 2C)
+    uint32_t        tiles_m;      // grouped: 64-row tiles per group; tile id = g * tiles_m + tm
+    Exl3GroupPtrs   grp;          // grouped: per-group trellis / svh (A of group g at a + g * m_rows * 2k bytes,
+                                  // C of group g at column offset g * n of every C row)
 };
+
+// arr[g] for a runtime g without dynamic indexing into the kernel parameter struct (no local-memory copy).
+template <typename T>
+__device__ __forceinline__ T mma_grp_pick(const T (&arr)[8], uint32_t g) {
+    T v = arr[0];
+#pragma unroll
+    for (uint32_t i = 1u; i < 8u; ++i) {
+        v = (i == g) ? arr[i] : v;
+    }
+    return v;
+}
 
 // ---- trellis geometry & decode (identical math to ds41_exl3_exact.cu, contract §1.2–§1.4) -------------------------
 __host__ __device__ constexpr uint32_t mma_end(uint32_t p, uint32_t k2) {
@@ -400,13 +436,26 @@ __global__ void ds41_exl3_mma_gemm_kernel(MmaGemmArgs p) {
     const uint32_t     a_off      = kFp8 ? p.k : 0u;           // operand byte offset inside the row
     const uint32_t     nchunks    = (kFp8 ? p.k : 2u * p.k) / kChunkBytes;
     const MmaLane      lc         = mma_lane<K2>(lane);
-    const uint32_t     n_tiles    = p.tiles != nullptr ? uint32_t(p.tiles[0]) : (p.m_rows + kBM - 1u) / kBM;
+    const uint32_t     n_tiles    = p.num_groups != 0u ? p.num_groups * p.tiles_m
+                                    : (p.tiles != nullptr ? uint32_t(p.tiles[0]) : (p.m_rows + kBM - 1u) / kBM);
 
     for (uint32_t tile = blockIdx.y; tile < n_tiles; tile += gridDim.y) {
-        uint32_t expert = 0u;
-        uint32_t start  = 0u;
-        uint32_t cnt    = 0u;
-        if (p.tiles != nullptr) {
+        uint32_t        expert = 0u;
+        uint32_t        start  = 0u;
+        uint32_t        cnt    = 0u;
+        const uint8_t*  abase  = p.a;
+        const uint32_t* tbase  = p.trellis;
+        const __half*   svhb   = p.svh;   // svh of expert 0 / of group g
+        uint64_t        c_off  = 0u;      // column offset of this group inside every C row
+        if (p.num_groups != 0u) {
+            const uint32_t grp = tile / p.tiles_m;
+            start              = (tile % p.tiles_m) * kBM;
+            cnt                = (p.m_rows - start) < kBM ? (p.m_rows - start) : kBM;
+            abase              = p.a + uint64_t(grp) * p.m_rows * a_stride;
+            tbase              = mma_grp_pick(p.grp.trellis, grp);
+            svhb               = mma_grp_pick(p.grp.svh, grp);
+            c_off              = uint64_t(grp) * p.n;
+        } else if (p.tiles != nullptr) {
             const int32_t* rec = p.tiles + 1u + 3u * uint64_t(tile);
             expert             = uint32_t(rec[0]);
             start              = uint32_t(rec[1]);
@@ -416,9 +465,9 @@ __global__ void ds41_exl3_mma_gemm_kernel(MmaGemmArgs p) {
             cnt   = (p.m_rows - start) < kBM ? (p.m_rows - start) : kBM;
         }
 
-        const uint8_t*  arow = p.a + uint64_t(start) * a_stride;
+        const uint8_t*  arow = abase + uint64_t(start) * a_stride;
         const uint8_t*  a0   = arow + a_off;
-        const uint32_t* tcol = p.trellis + uint64_t(expert) * p.expert_stride_words + uint64_t(nt) * kTileWords;
+        const uint32_t* tcol = tbase + uint64_t(expert) * p.expert_stride_words + uint64_t(nt) * kTileWords;
 
         float acc[4][2][4];
 #pragma unroll
@@ -525,11 +574,11 @@ __global__ void ds41_exl3_mma_gemm_kernel(MmaGemmArgs p) {
                     const uint32_t rl  = mi * 16u + g;
                     const uint64_t col = uint64_t(nt) * 16u + j * 8u + 2u * t;
                     if (rl < cnt) {
-                        *reinterpret_cast<float2*>(cf + uint64_t(start + rl) * p.n + col) =
+                        *reinterpret_cast<float2*>(cf + c_off + uint64_t(start + rl) * p.ldc + col) =
                             make_float2(__fmul_rn(acc[mi][j][0], sc[mi][0]), __fmul_rn(acc[mi][j][1], sc[mi][0]));
                     }
                     if (rl + 8u < cnt) {
-                        *reinterpret_cast<float2*>(cf + uint64_t(start + rl + 8u) * p.n + col) =
+                        *reinterpret_cast<float2*>(cf + c_off + uint64_t(start + rl + 8u) * p.ldc + col) =
                             make_float2(__fmul_rn(acc[mi][j][2], sc[mi][1]), __fmul_rn(acc[mi][j][3], sc[mi][1]));
                     }
                 }
@@ -539,7 +588,7 @@ __global__ void ds41_exl3_mma_gemm_kernel(MmaGemmArgs p) {
             // barrier), then warp w post-rotates rows 4 w .. 4 w + 3 of the sweep.
             float*         sC   = reinterpret_cast<float*>(smem);
             const uint64_t col0 = uint64_t(blockIdx.x) * kBN + 4u * lane;
-            const __half*  svh  = p.svh + uint64_t(expert) * p.n + col0;
+            const __half*  svh  = svhb + uint64_t(expert) * p.n + col0;
             float          sv[4];
             mma_load4_h(svh, sv);
 #pragma unroll
@@ -570,7 +619,7 @@ __global__ void ds41_exl3_mma_gemm_kernel(MmaGemmArgs p) {
                         for (uint32_t e = 0u; e < 4u; ++e) {
                             v[e] = __fmul_rn(__fmul_rn(v[e], kInvSqrt128), sv[e]);
                         }
-                        mma_store4(p.c, uint64_t(start + rl) * p.n + col0, p.c_f32, p.c_accum, v);
+                        mma_store4(p.c, c_off + uint64_t(start + rl) * p.ldc + col0, p.c_f32, p.c_accum, v);
                     }
                 }
                 __syncthreads();
@@ -739,6 +788,28 @@ __global__ void ds41_exl3_moe_prerot_fp8_kernel(MoePrerotFp8Args a) {
     }
 }
 
+// Wave 2C grouped operand prep: item q = g * rows + r reads row-major x[r, g, :], pre-rotates with suh_g and writes
+// the FP8 row (g * rows + r) of buf (2k bytes per row). Same helpers as ds41_exl3_fp8_rows_kernel => identical bytes
+// to launch_fp8_rows on the de-interleaved group slice. grid-stride over num_groups * rows, 256 threads.
+__launch_bounds__(256)
+__global__ void ds41_exl3_grouped_prerot_fp8_kernel(const uint16_t* x, Exl3GroupPtrs ptrs, uint32_t num_groups,
+                                                    uint32_t rows, uint32_t k, uint8_t* buf) {
+    __shared__ __align__(16) __half s_x[kFp8MaxK];  // 32 KiB
+    __shared__ float                s_red[kWarps];
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t warp  = tid >> 5;
+    const uint64_t items = uint64_t(rows) * num_groups;
+    for (uint64_t q = blockIdx.x; q < items; q += gridDim.x) {
+        const uint32_t g    = uint32_t(q / rows);
+        const uint32_t r    = uint32_t(q % rows);
+        const float    amax = mma_prerot_row_smem(x + (uint64_t(r) * num_groups + g) * k, mma_grp_pick(ptrs.suh, g), k,
+                                                  s_x, lane, warp);
+        mma_quant_row(buf + q * 2u * k, k, s_x, amax, s_red, tid);
+    }
+}
+
 template <uint32_t K2>
 cudaError_t launch_mma_k2(cudaStream_t s, bool fp8, dim3 grid, const MmaGemmArgs& p) {
     if (fp8) {
@@ -773,6 +844,9 @@ cudaError_t launch_mma_gemm(cudaStream_t s, uint32_t k2, uint32_t fp8, const uin
     p.m_rows              = m_rows;
     p.c_f32               = c_f32;
     p.c_accum             = c_accum;
+    p.ldc                 = n;
+    p.num_groups          = 0u;
+    p.tiles_m             = 0u;
     const dim3 grid(n / mma::kBN, max_tiles < mma::kMaxGridY ? max_tiles : mma::kMaxGridY);
     switch (k2) {
     case 5u:
@@ -798,6 +872,64 @@ cudaError_t launch_fp8_rows(cudaStream_t s, void* buf, uint32_t rows, uint32_t k
     }
     const uint32_t grid = rows < 65535u ? rows : 65535u;
     mma::ds41_exl3_fp8_rows_kernel<<<grid, mma::kThreads, 0, s>>>(static_cast<uint8_t*>(buf), rows, k, x_bf16, suh);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_mma_gemm_grouped(cudaStream_t s, uint32_t k2, uint32_t fp8, const Exl3GroupPtrs& ptrs,
+                                    uint32_t num_groups, uint32_t k, uint32_t n, const void* a, uint32_t rows,
+                                    void* y_bf16) {
+    if (k == 0u || n == 0u || (k % mma::kBN) != 0u || (n % mma::kBN) != 0u || num_groups == 0u ||
+        num_groups > 8u) {
+        return cudaErrorInvalidValue;
+    }
+    if (rows == 0u) {
+        return cudaSuccess;
+    }
+    const uint32_t   tiles_m = (rows + mma::kBM - 1u) / mma::kBM;
+    mma::MmaGemmArgs p{};
+    p.trellis             = ptrs.trellis[0];
+    p.expert_stride_words = 0u;
+    p.a                   = static_cast<const uint8_t*>(a);
+    p.tiles               = nullptr;
+    p.svh                 = ptrs.svh[0];  // non-null => fused postrot epilogue (per-group svh picked in-kernel)
+    p.c                   = y_bf16;
+    p.k                   = k;
+    p.n                   = n;
+    p.m_rows              = rows;
+    p.c_f32               = 0u;
+    p.c_accum             = 0u;
+    p.ldc                 = num_groups * n;
+    p.num_groups          = num_groups;
+    p.tiles_m             = tiles_m;
+    p.grp                 = ptrs;
+    const uint64_t ty = uint64_t(num_groups) * tiles_m;
+    const dim3     grid(n / mma::kBN, uint32_t(ty < mma::kMaxGridY ? ty : mma::kMaxGridY));
+    switch (k2) {
+    case 5u:
+        return mma::launch_mma_k2<5u>(s, fp8 != 0u, grid, p);
+    case 6u:
+        return mma::launch_mma_k2<6u>(s, fp8 != 0u, grid, p);
+    case 10u:
+        return mma::launch_mma_k2<10u>(s, fp8 != 0u, grid, p);
+    case 12u:
+        return mma::launch_mma_k2<12u>(s, fp8 != 0u, grid, p);
+    default:
+        return cudaErrorInvalidValue;
+    }
+}
+
+cudaError_t launch_grouped_prerot_fp8(cudaStream_t s, const uint16_t* x_bf16, const Exl3GroupPtrs& ptrs,
+                                      uint32_t num_groups, uint32_t rows, uint32_t k, void* buf) {
+    if (k == 0u || (k % 128u) != 0u || k > mma::kFp8MaxK || num_groups == 0u || num_groups > 8u) {
+        return cudaErrorInvalidValue;
+    }
+    const uint64_t items = uint64_t(rows) * num_groups;
+    if (items == 0u) {
+        return cudaSuccess;
+    }
+    const uint32_t grid = uint32_t(items < 65535u ? items : 65535u);
+    mma::ds41_exl3_grouped_prerot_fp8_kernel<<<grid, mma::kThreads, 0, s>>>(x_bf16, ptrs, num_groups, rows, k,
+                                                                            static_cast<uint8_t*>(buf));
     return cudaGetLastError();
 }
 

@@ -125,6 +125,19 @@ cudaError_t launch_fp8_rows(cudaStream_t s, void* buf, uint32_t rows, uint32_t k
 cudaError_t launch_moe_prerot_fp8(cudaStream_t s, const uint16_t* x_bf16, const int32_t* ids,
                                   const int32_t* pair_of_buf, uint32_t nbuf, uint32_t top_k, uint32_t num_experts,
                                   uint32_t k, const __half* suh1, const __half* suh3, void* xa, void* xb);
+// Per-group weight pointers for exl3_grouped_linear, passed BY VALUE in kernel arguments (no device pointer table,
+// CUDA-graph safe). Defined identically in ds41_exl3_mma.cu.
+struct Exl3GroupPtrs {
+    const uint32_t* trellis[8];
+    const __half*   suh[8];
+    const __half*   svh[8];
+};
+// Wave 2C grouped prefill (ds41_exl3_mma.cu): see the definitions for the operand / output layouts.
+cudaError_t launch_mma_gemm_grouped(cudaStream_t s, uint32_t k2, uint32_t fp8, const Exl3GroupPtrs& ptrs,
+                                    uint32_t num_groups, uint32_t k, uint32_t n, const void* a, uint32_t rows,
+                                    void* y_bf16);
+cudaError_t launch_grouped_prerot_fp8(cudaStream_t s, const uint16_t* x_bf16, const Exl3GroupPtrs& ptrs,
+                                      uint32_t num_groups, uint32_t rows, uint32_t k, void* buf);
 bool     mma_fp8_available() noexcept;
 uint32_t mma_fp8_max_k() noexcept;
 uint32_t mma_tile_rows() noexcept;
@@ -1168,6 +1181,117 @@ __global__ void ds41_exl3_moe_swiglu_bf16_kernel(SwigluBf16Args a) {
     }
 }
 
+// =================================================================================================================
+// Wave 2C grouped linear (exl3_grouped_linear): G <= 8 independent EXL3 matrices on interleaved row-major
+// x[r, g, K] -> y[r, g, N] (BF16). Every per-(row, group) value goes through the SAME helpers / reduction as
+// exl3_linear on the de-interleaved slice (prerot_store, gemv_columns, postrot_store), so the result is bitwise
+// identical to G separate exl3_linear calls.
+// =================================================================================================================
+template <typename T>
+__device__ __forceinline__ T grp_pick(const T (&arr)[8], uint32_t g) {
+    T v = arr[0];
+#pragma unroll
+    for (uint32_t i = 1u; i < 8u; ++i) {
+        v = (i == g) ? arr[i] : v;
+    }
+    return v;
+}
+
+// xt[g, r, :] = f16(FWHT(x[r, g, :] * suh_g) / sqrt(128)). One warp per (g, r, 128-block), grid-stride.
+__launch_bounds__(256)
+__global__ void ds41_exl3_grouped_prerot_kernel(const uint16_t* x, Exl3GroupPtrs ptrs, uint32_t num_groups,
+                                                uint32_t rows, uint32_t k, __half* xt) {
+    const uint32_t lane   = threadIdx.x & 31u;
+    const uint32_t nblk   = k / kHad;
+    const uint64_t items  = uint64_t(num_groups) * rows * nblk;
+    const uint64_t stride = uint64_t(gridDim.x) * kRotWarps;
+    for (uint64_t it = uint64_t(blockIdx.x) * kRotWarps + (threadIdx.x >> 5); it < items; it += stride) {
+        const uint64_t gr  = it / nblk;  // = g * rows + r
+        const uint32_t b   = uint32_t(it % nblk);
+        const uint32_t g   = uint32_t(gr / rows);
+        const uint32_t r   = uint32_t(gr % rows);
+        const uint64_t col = uint64_t(b) * kHad + 4u * lane;
+        float          v[4];
+        load4_act(x, 0u, (uint64_t(r) * num_groups + g) * k + col, v);
+        prerot_store(v, grp_pick(ptrs.suh, g) + col, xt + gr * k + col, lane);
+    }
+}
+
+struct GroupedGemvArgs {
+    Exl3GroupPtrs ptrs;
+    const __half* xt;          // F16 [G, rows_total, k] (group-major pre-rotated activations)
+    float*        raw;         // unfused: F32 [G, nrows, n] raw columns of this row slice
+    uint16_t*     y;           // fused: BF16 [rows_total, G, n]
+    uint32_t      k;
+    uint32_t      n;
+    uint32_t      num_groups;
+    uint32_t      rows_total;
+    uint32_t      row0;        // row slice [row0, row0 + nrows)
+    uint32_t      nrows;
+    uint32_t      ntpc;        // nt tiles per CTA (8 when fused)
+    uint32_t      fused;
+};
+
+// CTA (x, y): nt tiles [x ntpc, (x + 1) ntpc) of item y = g * row_tiles + tile (grid-stride over items), rows of
+// the tile = MR consecutive rows of the slice. Same gemv_columns call as ds41_exl3_gemv_exact_kernel.
+template <uint32_t K2, uint32_t MR>
+__launch_bounds__(256)
+__global__ void ds41_exl3_grouped_gemv_kernel(GroupedGemvArgs a) {
+    __shared__ float               red[kGemvWarps * GemvShape<MR>::kRed];
+    __shared__ __align__(16) float s_out[MR * kHad];
+
+    const GemvCtx   cx        = gemv_ctx(a.k, a.n, TileGeom<K2>::kWords);
+    const LaneCoord lc        = exl3_lane_coord<K2>(cx.lane);
+    const uint32_t  nt0       = blockIdx.x * a.ntpc;
+    const uint32_t  row_tiles = (a.nrows + MR - 1u) / MR;
+    const uint64_t  items     = uint64_t(a.num_groups) * row_tiles;
+    for (uint64_t it = blockIdx.y; it < items; it += gridDim.y) {
+        const uint32_t g    = uint32_t(it / row_tiles);
+        const uint32_t tile = uint32_t(it % row_tiles);
+        uint32_t       expert;
+        uint32_t       buf[MR];
+        const uint32_t cnt = gemv_group<MR>(nullptr, a.nrows, tile, expert, buf);  // buf = slice-local rows
+        (void)expert;
+        const uint32_t* tb  = grp_pick(a.ptrs.trellis, g) + uint64_t(nt0) * TileGeom<K2>::kWords;
+        const __half*   act = a.xt + (uint64_t(g) * a.rows_total + a.row0) * a.k;
+        float*          raw = a.fused != 0u ? nullptr : a.raw + uint64_t(g) * a.nrows * a.n;
+        gemv_columns<K2, MR>(tb, a.ntpc, cx, lc, act, buf, cnt, red, a.fused != 0u ? s_out : nullptr, raw,
+                             uint64_t(nt0) * 16u, a.n);
+        if (a.fused != 0u) {
+            if (cx.warp < cnt) {  // warp i finishes row i of the tile (warp-uniform)
+                const uint32_t r   = a.row0 + pick_buf<MR>(buf, cx.warp);
+                const uint64_t col = uint64_t(nt0) * 16u + 4u * cx.lane;
+                float          v[4];
+                load4_f32(s_out + cx.warp * kHad + 4u * cx.lane, v);
+                postrot_store(v, grp_pick(a.ptrs.svh, g) + col, a.y, (uint64_t(r) * a.num_groups + g) * a.n + col,
+                              0u, 0u, cx.lane);
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Unfused epilogue: y[row0 + i, g, :] = BF16(postrot(raw[g, i, :], svh_g)). One warp per (g, i, 128-block).
+__launch_bounds__(256)
+__global__ void ds41_exl3_grouped_postrot_kernel(const float* raw, Exl3GroupPtrs ptrs, uint32_t num_groups,
+                                                 uint32_t row0, uint32_t nrows, uint32_t n, uint16_t* y) {
+    const uint32_t lane   = threadIdx.x & 31u;
+    const uint32_t nblk   = n / kHad;
+    const uint64_t items  = uint64_t(num_groups) * nrows * nblk;
+    const uint64_t stride = uint64_t(gridDim.x) * kRotWarps;
+    for (uint64_t it = uint64_t(blockIdx.x) * kRotWarps + (threadIdx.x >> 5); it < items; it += stride) {
+        const uint64_t gi  = it / nblk;  // = g * nrows + i
+        const uint32_t b   = uint32_t(it % nblk);
+        const uint32_t g   = uint32_t(gi / nrows);
+        const uint32_t i   = uint32_t(gi % nrows);
+        const uint64_t col = uint64_t(b) * kHad + 4u * lane;
+        float          v[4];
+        load4_f32(raw + gi * n + col, v);
+        postrot_store(v, grp_pick(ptrs.svh, g) + col, y, (uint64_t(row0 + i) * num_groups + g) * n + col, 0u, 0u,
+                      lane);
+    }
+}
+
 } // namespace detail::exl3
 
 // =================================================================================================================
@@ -1377,6 +1501,62 @@ cudaError_t launch_gate_up(cudaStream_t s, uint32_t k2, uint32_t mr, const ex::G
     default:
         return cudaErrorInvalidValue;
     }
+}
+
+// ---- Wave 2C grouped linear launchers ------------------------------------------------------------------------------
+template <uint32_t K2>
+cudaError_t launch_grouped_gemv_k2(cudaStream_t s, uint32_t mr, dim3 grid, const ex::GroupedGemvArgs& a) {
+    switch (mr) {
+    case 1u:
+        ex::ds41_exl3_grouped_gemv_kernel<K2, 1u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+        break;
+    case 2u:
+        ex::ds41_exl3_grouped_gemv_kernel<K2, 2u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+        break;
+    case 4u:
+        ex::ds41_exl3_grouped_gemv_kernel<K2, 4u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+        break;
+    default:
+        ex::ds41_exl3_grouped_gemv_kernel<K2, 8u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+        break;
+    }
+    return cudaGetLastError();
+}
+
+cudaError_t launch_grouped_gemv(cudaStream_t s, uint32_t k2, uint32_t mr, const ex::GroupedGemvArgs& a) {
+    if (a.ntpc == 0u || ((a.n / 16u) % a.ntpc) != 0u || (a.fused != 0u && a.ntpc != ex::kTilesPerBlock)) {
+        return cudaErrorInvalidValue;
+    }
+    const uint64_t items = uint64_t(a.num_groups) * ((a.nrows + mr - 1u) / mr);
+    const dim3     grid((a.n / 16u) / a.ntpc, clamp_grid_y(items));
+    switch (k2) {
+    case 5u:
+        return launch_grouped_gemv_k2<5u>(s, mr, grid, a);
+    case 6u:
+        return launch_grouped_gemv_k2<6u>(s, mr, grid, a);
+    case 10u:
+        return launch_grouped_gemv_k2<10u>(s, mr, grid, a);
+    case 12u:
+        return launch_grouped_gemv_k2<12u>(s, mr, grid, a);
+    default:
+        return cudaErrorInvalidValue;
+    }
+}
+
+cudaError_t launch_grouped_prerot(cudaStream_t s, const uint16_t* x, const ex::Exl3GroupPtrs& ptrs,
+                                  uint32_t num_groups, uint32_t rows, uint32_t k, __half* xt) {
+    const uint64_t items = uint64_t(num_groups) * rows * (k / ex::kHad);
+    ex::ds41_exl3_grouped_prerot_kernel<<<grid_items(items, ex::kRotWarps), ex::kRotThreads, 0, s>>>(
+        x, ptrs, num_groups, rows, k, xt);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_grouped_postrot(cudaStream_t s, const float* raw, const ex::Exl3GroupPtrs& ptrs,
+                                   uint32_t num_groups, uint32_t row0, uint32_t nrows, uint32_t n, uint16_t* y) {
+    const uint64_t items = uint64_t(num_groups) * nrows * (n / ex::kHad);
+    ex::ds41_exl3_grouped_postrot_kernel<<<grid_items(items, ex::kRotWarps), ex::kRotThreads, 0, s>>>(
+        raw, ptrs, num_groups, row0, nrows, n, y);
+    return cudaGetLastError();
 }
 
 cudaError_t launch_unpack(cudaStream_t s, uint32_t k2, const uint32_t* trellis, uint16_t* out, uint32_t k,
@@ -2013,6 +2193,113 @@ Status exl3_moe_shared(CudaStream& stream, const BufferView& x_bf16, const Exl3M
     r.accum       = accum_y;
     r.mma         = rows > kMaxTokensPerStep && !strict_exact;
     return run_moe(fn, cu_stream(stream), r, single_mat(w1), single_mat(w3), single_mat(w2));
+}
+
+// Wave 2C. Bitwise identical to G separate exl3_linear(x[:, g, :], ws[g]) -> y[:, g, :] (BF16 out, no accum) on
+// every path: exact (rows <= 8 || strict_exact: grouped prerot + grouped tile-block GEMV with fused or unfused
+// postrot, the same per-column reduction / helpers), and prefill (grouped FP8 / FP16 operand prep + one grouped
+// 64 x 128 MMA launch with fused postrot straight into the row-major y).
+// Buffers: scratch_f16 >= rows * G * K * 2 (group-major operands); scratch_f32 only on the unfused exact path
+// (STATOR_NO_DS41_EXL3_FUSED_GEMV=1 or G * N / 128 < 24 with a large enough buffer), and then only
+// min(rows, 8) * G * N * 4 bytes are required (larger buffers just mean fewer row slices).
+Status exl3_grouped_linear(CudaStream& stream, const BufferView& x_bf16, const Exl3MatrixView* ws,
+                           uint32_t num_groups, const BufferView& y_bf16, const BufferView& scratch_f16,
+                           const BufferView& scratch_f32, uint32_t rows, bool strict_exact) {
+    constexpr const char* fn = "exl3_grouped_linear";
+    if (ws == nullptr) {
+        return bad_arg(fn, "ws is null");
+    }
+    if (num_groups == 0u || num_groups > 8u) {
+        return bad_arg(fn, "num_groups must be in [1, 8] (got " + std::to_string(num_groups) + ")");
+    }
+    const Exl3MatrixView& w0 = ws[0];
+    DS41_EXL3_TRY(check_exl3(fn, "ws[0]", w0.trellis, w0.suh, w0.svh, w0.k, w0.n, w0.k2, w0.mul1, 1u, ex::kHad, true));
+    for (uint32_t g = 1u; g < num_groups; ++g) {
+        const Exl3MatrixView& w = ws[g];
+        DS41_EXL3_TRY(check_exl3(fn, "ws[g]", w.trellis, w.suh, w.svh, w.k, w.n, w.k2, w.mul1, 1u, ex::kHad, true));
+        if (w.k != w0.k || w.n != w0.n || w.k2 != w0.k2 || w.mul1 != w0.mul1) {
+            return bad_arg(fn, "ws[" + std::to_string(g) + "] (k, n, k2, mul1) differs from ws[0]");
+        }
+    }
+    if (num_groups == 1u) {
+        return exl3_linear(stream, x_bf16, w0, y_bf16, scratch_f16, scratch_f32, rows, false, false, strict_exact);
+    }
+    if (rows == 0u) {
+        return Status::Ok();
+    }
+    const uint32_t G = num_groups;
+    const uint32_t K = w0.k;
+    const uint32_t N = w0.n;
+    DS41_EXL3_TRY(need_buf(fn, "x_bf16", x_bf16, uint64_t(rows) * G * K * 2u, 16u));
+    DS41_EXL3_TRY(need_buf(fn, "y_bf16", y_bf16, uint64_t(rows) * G * N * 2u, 16u));
+    DS41_EXL3_TRY(need_buf(fn, "scratch_f16", scratch_f16, uint64_t(rows) * G * K * 2u, 16u));
+
+    ex::Exl3GroupPtrs ptrs{};
+    for (uint32_t g = 0u; g < 8u; ++g) {
+        const Exl3MatrixView& w = ws[g < G ? g : 0u];  // unused slots alias group 0 (never selected)
+        ptrs.trellis[g]         = w.trellis.dev_ptr<const uint32_t>();
+        ptrs.suh[g]             = w.suh.dev_ptr<const __half>();
+        ptrs.svh[g]             = w.svh.dev_ptr<const __half>();
+    }
+    const cudaStream_t s  = cu_stream(stream);
+    const uint16_t*    x  = x_bf16.dev_ptr<const uint16_t>();
+    uint16_t*          y  = y_bf16.dev_ptr<uint16_t>();
+    __half*            xt = scratch_f16.dev_ptr<__half>();
+
+    if (rows > kMaxTokensPerStep && !strict_exact) {
+        // Prefill: group g's operand rows at scratch_f16 + g * rows * 2K bytes (FP8 rows [scale | .. | e4m3] use the
+        // same 2K-byte row stride as F16 rows, so G * rows * 2K == the scratch_f16 requirement exactly).
+        const bool fp8 = fp8_mma_ok(K);
+        if (fp8) {
+            DS41_EXL3_CUDA_TRY(fn, ex::launch_grouped_prerot_fp8(s, x, ptrs, G, rows, K, xt));
+        } else {
+            DS41_EXL3_CUDA_TRY(fn, launch_grouped_prerot(s, x, ptrs, G, rows, K, xt));
+        }
+        DS41_EXL3_CUDA_TRY(fn, ex::launch_mma_gemm_grouped(s, w0.k2, fp8 ? 1u : 0u, ptrs, G, K, N, xt, rows, y));
+        return Status::Ok();
+    }
+
+    // ---- exact (rows-exact, G0) ----
+    const uint64_t per_row   = uint64_t(G) * N * 4u;  // raw F32 bytes per row (all groups)
+    const bool     s32_ok    = scratch_f32.valid() && (scratch_f32.dev_addr % 16u) == 0u;
+    const uint64_t avail     = s32_ok ? scratch_f32.size / per_row : 0u;
+    const uint32_t min_slice = rows < 8u ? rows : 8u;
+    const bool     fused     = fused_gemv_enabled() &&
+                           (uint64_t(G) * (N / ex::kHad) >= ex::kFusedMinCtas || avail < min_slice);
+    if (!fused) {
+        DS41_EXL3_TRY(need_buf(fn, "scratch_f32", scratch_f32, uint64_t(min_slice) * per_row, 16u));
+    }
+    DS41_EXL3_CUDA_TRY(fn, launch_grouped_prerot(s, x, ptrs, G, rows, K, xt));
+    ex::GroupedGemvArgs ga{};
+    ga.ptrs       = ptrs;
+    ga.xt         = xt;
+    ga.k          = K;
+    ga.n          = N;
+    ga.num_groups = G;
+    ga.rows_total = rows;
+    if (fused) {
+        ga.raw   = nullptr;
+        ga.y     = y;
+        ga.row0  = 0u;
+        ga.nrows = rows;
+        ga.ntpc  = ex::kTilesPerBlock;
+        ga.fused = 1u;
+        DS41_EXL3_CUDA_TRY(fn, launch_grouped_gemv(s, w0.k2, rows_cap(rows), ga));
+        return Status::Ok();
+    }
+    const uint32_t slice = avail >= rows ? rows : uint32_t((avail / 8u) * 8u);  // >= 8 when rows > 8
+    ga.raw   = scratch_f32.dev_ptr<float>();
+    ga.y     = nullptr;
+    ga.ntpc  = pick_ntpc(N / 16u, G);
+    ga.fused = 0u;
+    for (uint32_t r0 = 0u; r0 < rows; r0 += slice) {
+        const uint32_t nr = (rows - r0) < slice ? (rows - r0) : slice;
+        ga.row0           = r0;
+        ga.nrows          = nr;
+        DS41_EXL3_CUDA_TRY(fn, launch_grouped_gemv(s, w0.k2, rows_cap(nr), ga));
+        DS41_EXL3_CUDA_TRY(fn, launch_grouped_postrot(s, ga.raw, ptrs, G, r0, nr, N, y));
+    }
+    return Status::Ok();
 }
 
 #undef DS41_EXL3_TRY
