@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
-"""Memory-safe GB10 online SoloSpec LoRA trainer for Qwen4-35B-A3B (and tiny-Qwen4 sanity tests).
+"""Memory-safe, vectorized GB10 online SoloSpec LoRA trainer for Qwen4-35B-A3B (and tiny-Qwen4 sanity tests).
 
 Built directly on `tools/eval/qwen4_reference.py`'s contract-exact Qwen4 architecture (since Qwen4-35B-A3B-FP8
 does not ship HF `modeling_qwen4_moe.py`), guaranteeing 100% architectural parity with `stator`'s C++/CUDA runtime:
-  - Frozen base weights kept compact on GB10 (~22 GiB total on CUDA!):
-      * 256 routed experts kept in native FP8 (`torch.float8_e4m3fn`) + block-128 FP32 scales on GPU (~15.5 GiB);
-        only active experts (8 in draft, union in verify) are dequantized on the fly per layer.
-      * Dense projections (HC, GDN, Full-Attn, shared expert, embed, lm_head) in BF16 on GPU (~4.5 GiB).
+  - Frozen base weights kept compact on GB10 (~35 GiB total on CUDA, leaving >40 GiB free alongside standing vLLM):
+      * 256 routed experts stacked per layer in native FP8 (`torch.float8_e4m3fn`, `[E, N, K]`) + block-128 FP32 scales;
+        draft pass gathers & dequantizes ONLY the K_e = 8 block-shared experts in ONE vectorized GPU op!
+      * Dense projections (HC, GDN, Full-Attn, shared expert, embed, lm_head) in BF16 on GPU.
       * 19.074 GiB PLE n-gram table stays unwired mmap on disk, gathered on CPU per step (~32 KiB/step).
+  - Vectorized chunked WY/UT GDN (`_gdn_chunk_gpu` via `torch.linalg.solve_triangular`) for fast prefix & draft passes.
+  - Single-pass multi-anchor verifier (`run_sequence_verify`): runs the frozen `no_grad` base model ONCE per sequence
+    and snapshots `PrefixCache` (K/V, GDN S/conv, PLE ring) + verifier logits at all `windows_per_seq` anchors!
   - Trainable BF16 LoRA adapters on all 10 Full-Attn (q, k, v, o) + 30 GDN (in_proj_qkv, in_proj_z, out_proj)
     projections (130 pairs, 228.1M params at r=256).
-  - Exact prefix state caching (`torch.no_grad` verifier pass caches prefix K/V, GDN S/conv, PLE ring at each anchor,
-    then differentiable draft pass backpropagates ONLY through the B-token draft block with per-layer checkpointing!).
   - Exact SoloSpec draft physics matching `stator`:
       * Row 0 = exact anchor token with exact PLE; rows 1..B-1 = top-K verifier soft-token carry (or MASK) + zero PLE
       * Bidirectional intra-block attention on full-attention layers (prefix causal + B x B unmasked block)
-      * Read-only causal GDN recurrence starting from committed prefix state
+      * Read-only causal GDN starting from committed prefix state
       * Block-shared MoE routing (Paper App. A.3, Eq. 9) selecting K_e = 8 shared experts per layer
   - Loss: 2.7 * L_EL + 0.3 * L_CE(decay=0.1) over active positions (accepted prefix + first mismatch, stop at EOS).
   - OOM Watchdog: polls /proc/meminfo MemAvailable every step; cleanly checkpoints & exits if < --min-free-gib.
@@ -25,6 +26,7 @@ does not ship HF `modeling_qwen4_moe.py`), guaranteeing 100% architectural parit
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import math
 import os
@@ -48,7 +50,7 @@ from tools.eval import qwen4_reference as qref  # noqa: E402
 from tools.packers.qwen4 import ple_pack  # noqa: E402
 from tools.packers.qwen4.pack_qwen4 import LM  # noqa: E402
 from tools.solospec.loss_and_routing import (  # noqa: E402
-    block_shared_moe_route_np,
+    block_shared_moe_route_torch,
     compute_active_mask_np,
     solospec_loss_torch,
     svd_compress_lora_pair,
@@ -69,10 +71,10 @@ def mem_available_gib() -> Optional[float]:
 
 
 def _dequant_fp8_block128_gpu(w_fp8: torch.Tensor, scale_inv: torch.Tensor) -> torch.Tensor:
-    """Dequantize a single [N, K] FP8-E4M3 tensor with [ceil(N/128), ceil(K/128)] FP32 block scales on GPU -> BF16."""
-    N, K = w_fp8.shape
+    """Dequantize [..., N, K] FP8-E4M3 tensor with [..., ceil(N/128), ceil(K/128)] FP32 block scales -> BF16."""
+    N, K = w_fp8.shape[-2], w_fp8.shape[-1]
     wf = w_fp8.to(torch.float32)
-    s = scale_inv.repeat_interleave(FP8_BLOCK, dim=0)[:N, :].repeat_interleave(FP8_BLOCK, dim=1)[:, :K]
+    s = scale_inv.repeat_interleave(FP8_BLOCK, dim=-2)[..., :N, :].repeat_interleave(FP8_BLOCK, dim=-1)[..., :, :K]
     return (wf * s).to(torch.bfloat16)
 
 
@@ -124,9 +126,7 @@ def _gdn_recurrent_gpu(
     beta: torch.Tensor,
     state: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Differentiable FP32 GDN recurrence matching `qwen4_reference.gdn_recurrent` on CUDA.
-    q, k: [T, Hv, dk], v: [T, Hv, dv], g, beta: [T, Hv], state: [Hv, dk, dv] or None.
-    """
+    """Reference token-by-token FP32 GDN recurrence on CUDA."""
     T, H, dk = k.shape
     dv = v.shape[-1]
     S = torch.zeros((H, dk, dv), device=q.device, dtype=torch.float32) if state is None else state.to(torch.float32)
@@ -135,12 +135,119 @@ def _gdn_recurrent_gpu(
     outs: List[torch.Tensor] = []
     for t in range(T):
         S = S * torch.exp(gf[t])[:, None, None]
-        kv_mem = (S * kf[t][:, :, None]).sum(dim=1)  # [H, dv]
+        kv_mem = (S * kf[t][:, :, None]).sum(dim=1)
         delta = (vf[t] - kv_mem) * bf[t][:, None]
         S = S + kf[t][:, :, None] * delta[:, None, :]
-        o_t = (S * qf[t][:, :, None]).sum(dim=1)  # [H, dv]
+        o_t = (S * qf[t][:, :, None]).sum(dim=1)
         outs.append(o_t.to(torch.bfloat16))
     return torch.stack(outs, dim=0), S
+
+
+def _gdn_chunk_gpu(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    state: Optional[torch.Tensor] = None,
+    chunk: int = 64,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Vectorized WY/UT chunked FP32 GDN on CUDA (matches `qwen4_reference.gdn_chunk` & `_gdn_recurrent_gpu`).
+    Uses `torch.linalg.solve_triangular` so there is ZERO per-token Python loop!
+    q, k: [T, H, dk], v: [T, H, dv], g, beta: [T, H], state: [H, dk, dv] or None.
+    """
+    T, H, dk = k.shape
+    dv = v.shape[-1]
+    dev = q.device
+    if T == 0:
+        S0 = torch.zeros((H, dk, dv), device=dev, dtype=torch.float32) if state is None else state.to(torch.float32)
+        return torch.empty((0, H, dv), device=dev, dtype=torch.bfloat16), S0
+
+    c_sz = min(chunk, T)
+    pad = (c_sz - T % c_sz) % c_sz
+    qh = F.pad(q.float().transpose(0, 1), (0, 0, 0, pad))  # [H, Tp, dk]
+    kh = F.pad(k.float().transpose(0, 1), (0, 0, 0, pad))
+    vh = F.pad(v.float().transpose(0, 1), (0, 0, 0, pad))
+    bh = F.pad(beta.float().transpose(0, 1), (0, pad))
+    gh = F.pad(g.float().transpose(0, 1), (0, pad))
+    Tp = T + pad
+    n = Tp // c_sz
+
+    v_beta = vh * bh[..., None]
+    k_beta = kh * bh[..., None]
+    qc = qh.reshape(H, n, c_sz, dk)
+    kc = kh.reshape(H, n, c_sz, dk)
+    kbc = k_beta.reshape(H, n, c_sz, dk)
+    vbc = v_beta.reshape(H, n, c_sz, dv)
+    gc = gh.reshape(H, n, c_sz).cumsum(-1)
+
+    mask_incl = torch.triu(torch.ones((c_sz, c_sz), device=dev, dtype=torch.bool), diagonal=0)
+    mask_strict = torch.triu(torch.ones((c_sz, c_sz), device=dev, dtype=torch.bool), diagonal=1)
+    decay = (gc[..., :, None] - gc[..., None, :]).tril().exp().tril()
+
+    # Exact (I + strictly-lower(kbc @ kc^T * decay))^{-1} in ONE GPU triangular solve!
+    L_mat = ((kbc @ kc.transpose(-1, -2)) * decay).masked_fill(mask_incl, 0.0)
+    eye = torch.eye(c_sz, device=dev, dtype=torch.float32).expand(H, n, c_sz, c_sz)
+    A_inv = torch.linalg.solve_triangular(eye + L_mat, eye, upper=False, unitriangular=True)
+
+    vnew_all = A_inv @ vbc
+    k_cumdecay = A_inv @ (kbc * gc.exp()[..., None])
+
+    S = torch.zeros((H, dk, dv), device=dev, dtype=torch.float32) if state is None else state.to(torch.float32)
+    out_chunks: List[torch.Tensor] = []
+    for i in range(n):
+        q_i = qc[:, i]
+        k_i = kc[:, i]
+        v_i = vnew_all[:, i]
+        a_i = (q_i @ k_i.transpose(-1, -2) * decay[:, i]).masked_fill(mask_strict, 0.0)
+        v_new = v_i - k_cumdecay[:, i] @ S
+        o_i = (q_i * gc[:, i, :, None].exp()) @ S + a_i @ v_new
+        out_chunks.append(o_i)
+        # Advance S to end of chunk (if last chunk was padded, advance only over valid rows T - i*c_sz).
+        valid_len = min(c_sz, T - i * c_sz)
+        if valid_len == c_sz:
+            g_end = gc[:, i, -1]
+            S = S * g_end[:, None, None].exp() + (k_i * (g_end[:, None] - gc[:, i]).exp()[..., None]).transpose(-1, -2) @ v_new
+        else:
+            g_end = gc[:, i, valid_len - 1]
+            k_v = k_i[:, :valid_len]
+            v_v = v_new[:, :valid_len]
+            g_v = gc[:, i, :valid_len]
+            S = S * g_end[:, None, None].exp() + (k_v * (g_end[:, None] - g_v).exp()[..., None]).transpose(-1, -2) @ v_v
+
+    o = torch.stack(out_chunks, dim=1).reshape(H, Tp, dv)[:, :T].transpose(0, 1).contiguous().to(torch.bfloat16)
+    return o, S
+
+
+def _gdn_chunk_with_snapshots_gpu(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    snap_positions: Sequence[int],
+    chunk: int = 64,
+) -> Tuple[torch.Tensor, Dict[int, torch.Tensor]]:
+    """Run vectorized `_gdn_chunk_gpu` across segments split at `snap_positions`, returning exact GDN state
+    `S` at every requested prefix boundary `p in snap_positions` with ZERO redundant passes!"""
+    T = q.shape[0]
+    cuts = sorted(set(p for p in snap_positions if 0 <= p <= T))
+    snaps: Dict[int, torch.Tensor] = {}
+    outs: List[torch.Tensor] = []
+    S: Optional[torch.Tensor] = None
+    prev = 0
+    for cut in cuts:
+        if cut > prev:
+            o_seg, S = _gdn_chunk_gpu(q[prev:cut], k[prev:cut], v[prev:cut], g[prev:cut], beta[prev:cut], state=S, chunk=chunk)
+            outs.append(o_seg)
+        if S is None:
+            S = torch.zeros((k.shape[1], k.shape[2], v.shape[2]), device=q.device, dtype=torch.float32)
+        snaps[cut] = S.detach()
+        prev = cut
+    if prev < T:
+        o_seg, S = _gdn_chunk_gpu(q[prev:T], k[prev:T], v[prev:T], g[prev:T], beta[prev:T], state=S, chunk=chunk)
+        outs.append(o_seg)
+    return torch.cat(outs, dim=0), snaps
 
 
 @dataclass
@@ -171,7 +278,7 @@ class SoloSpecLoraPair(nn.Module):
 
 
 class SoloSpecQwen4GPU(nn.Module):
-    """Compact FP8+BF16 GPU wrapper over Qwen4 checkpoint + 130 SoloSpec LoRA adapters."""
+    """Compact stacked-FP8 + BF16 GPU wrapper over Qwen4 checkpoint/bundle + 130 SoloSpec LoRA adapters."""
 
     def __init__(
         self,
@@ -194,18 +301,43 @@ class SoloSpecQwen4GPU(nn.Module):
         self.rank = int(rank)
         self.alpha = float(alpha)
 
-        # PLE stays unwired on disk; verify scale & buffers once.
         self.ple_scale = 0.0
+        self._ple_fd: Optional[int] = None
+        self._ple_base_off = 0
+        self._ple_row_bytes = 0
+        self._ple_hd = 0
+        self._ple_cache: Dict[int, bytes] = {}
+        self._ple_cache_max = 1_000_000  # <= 128 MB RAM for 1M cached FP8 PLE rows (128 B/row)
+        self._ple_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
         if self.cfg.ple is not None:
             lp = self.cfg.ple.layer_prefix()
             bufs = [self.ws.get(lp + s).astype(np.int64) for s in ple_pack.PLE_BUFFER_SUFFIXES]
             ple_pack.assert_ple_buffers(self.cfg.ple, *bufs)
             self.ple_scale = self.ws.ple_scale(lp)
+            if isinstance(self.ws, qref.BundleWeights):
+                d_ple = self.ws._table(lp)
+                if d_ple.dtype == qref.df.DTypeId.FP8_E4M3:
+                    self._ple_fd = os.open(str(self.ws.path), os.O_RDONLY)
+                    self._ple_base_off = self.ws._slab(d_ple) + d_ple.data_offset
+                    self._ple_hd = int(d_ple.shape[1])
+                    self._ple_row_bytes = self._ple_hd
+                    if hasattr(os, "posix_fadvise"):
+                        try:
+                            os.posix_fadvise(
+                                self._ple_fd, self._ple_base_off, d_ple.byte_length, os.POSIX_FADV_RANDOM
+                            )
+                        except OSError:
+                            pass
+                    self._ple_pool = concurrent.futures.ThreadPoolExecutor(max_workers=16)
 
-        # Load frozen weights compactly: dense -> BF16 on GPU, routed experts -> FP8 + block scales on GPU.
+        # Dense weights in BF16 on GPU; routed experts stacked per layer [E, N, K] in FP8 (+ scales [E, nb, kb]).
         self.dense: Dict[str, torch.Tensor] = {}
-        self.exp_w: Dict[str, torch.Tensor] = {}  # FP8-E4M3 or BF16 (tiny fixture)
-        self.exp_s: Dict[str, Optional[torch.Tensor]] = {}
+        self.exp_gate_w: List[torch.Tensor] = []
+        self.exp_gate_s: List[Optional[torch.Tensor]] = []
+        self.exp_up_w: List[torch.Tensor] = []
+        self.exp_up_s: List[Optional[torch.Tensor]] = []
+        self.exp_down_w: List[torch.Tensor] = []
+        self.exp_down_s: List[Optional[torch.Tensor]] = []
         self._load_weights()
 
         # Attach 130 trainable SoloSpec LoRA pairs (matching Qwen4SoloSpecAdapter::load names bit-for-bit!).
@@ -228,7 +360,6 @@ class SoloSpecQwen4GPU(nn.Module):
                     (f"layers.{li}.linear_attn.out_proj", c.lin_v_heads * c.lin_v_dim, D),
                 ]
             for name, k_in, n_out in specs:
-                # ModuleDict keys cannot contain '.', use '__' internally and restore '.' on export.
                 self.loras[name.replace(".", "__")] = SoloSpecLoraPair(k_in, n_out, rank, alpha, device)
 
     def _to_bf16(self, name: str) -> torch.Tensor:
@@ -238,109 +369,175 @@ class SoloSpecQwen4GPU(nn.Module):
             arr = self.ws.expert(name)
         else:
             arr = qref._decode(dt, shp, raw)
-        return torch.from_numpy(np.ascontiguousarray(arr)).to(device=self.device, dtype=torch.bfloat16)
+        return torch.from_numpy(np.array(arr, copy=True)).to(device=self.device, dtype=torch.bfloat16)
 
     def _to_f32(self, name: str) -> torch.Tensor:
         dt, shp, raw = self.ws._raw(name)
         arr = qref._decode(dt, shp, raw)
-        return torch.from_numpy(np.ascontiguousarray(arr)).to(device=self.device, dtype=torch.float32)
+        return torch.from_numpy(np.array(arr, copy=True)).to(device=self.device, dtype=torch.float32)
 
     def _load_dense(self, name: str, fp32: bool = False) -> None:
         self.dense[name] = self._to_f32(name) if fp32 else self._to_bf16(name)
 
-    def _load_expert(self, name: str) -> None:
-        if isinstance(self.ws, qref.BundleWeights):
-            d = self.ws.descs[name]
-            base = self.ws._slab(d)
-            if d.quant_kind == qref.df.QuantKind.FP8_BLOCK128:
-                N, K = d.shape
-                w_raw = self.ws.mm[base + d.data_offset : base + d.data_offset + d.byte_length]
-                s_raw = self.ws.mm[base + d.aux_offset : base + d.aux_offset + d.aux_bytes]
-                w_u8 = torch.from_numpy(np.array(w_raw, copy=True).reshape((N, K))).to(self.device)
-                s_shp = (-(-N // FP8_BLOCK), -(-K // FP8_BLOCK))
-                s_f32 = qref._decode("F32", s_shp, s_raw)
-                self.exp_w[name] = w_u8.view(torch.float8_e4m3fn)
-                self.exp_s[name] = torch.from_numpy(np.array(s_f32, copy=True)).to(device=self.device, dtype=torch.float32)
-            else:
-                self.exp_w[name] = self._to_bf16(name)
-                self.exp_s[name] = None
-            return
-        dt, shp, raw = self.ws._raw(name)
-        scale_name = name[: -len(".weight")] + ".weight_scale_inv"
-        if dt == "F8_E4M3" and self.ws.has(scale_name):
-            w_u8 = torch.from_numpy(np.array(raw, copy=True).reshape(shp)).to(self.device)
-            self.exp_w[name] = w_u8.view(torch.float8_e4m3fn)
-            self.exp_s[name] = self._to_f32(scale_name)
+    def _load_layer_experts(
+        self, mp: str, bundle_fd: Optional[int]
+    ) -> Tuple[
+        torch.Tensor, Optional[torch.Tensor],
+        torch.Tensor, Optional[torch.Tensor],
+        torch.Tensor, Optional[torch.Tensor],
+    ]:
+        """Load all 3 expert projections (gate, up, down) for one layer in strict ascending file-offset order.
+        Uses `os.pread` on `BundleWeights` + per-layer `POSIX_FADV_DONTNEED` to avoid random 4 KiB NFS page faults
+        and prevent page-cache double-buffering on GB10."""
+        E = self.cfg.num_experts
+        projs = ("gate_proj", "up_proj", "down_proj")
+        w_lists: List[List[Optional[torch.Tensor]]] = [[None] * E for _ in range(3)]
+        s_lists: List[List[Optional[torch.Tensor]]] = [[None] * E for _ in range(3)]
+        is_fp8 = [False, False, False]
+
+        if isinstance(self.ws, qref.BundleWeights) and bundle_fd is not None:
+            items = []
+            for p_i, proj in enumerate(projs):
+                for e in range(E):
+                    name = f"{mp}experts.{e}.{proj}.weight"
+                    d = self.ws.descs[name]
+                    base = self.ws._slab(d)
+                    items.append((base + d.data_offset, p_i, e, name, d, base))
+            items.sort(key=lambda x: x[0])
+            min_off = items[0][0]
+            max_end = min_off
+            for w_off, p_i, e, name, d, base in items:
+                if d.quant_kind == qref.df.QuantKind.FP8_BLOCK128:
+                    is_fp8[p_i] = True
+                    N, K = d.shape
+                    w_bytes = os.pread(bundle_fd, d.byte_length, w_off)
+                    s_off = base + d.aux_offset
+                    s_bytes = os.pread(bundle_fd, d.aux_bytes, s_off)
+                    max_end = max(max_end, w_off + d.byte_length, s_off + d.aux_bytes)
+                    w_np = np.frombuffer(w_bytes, dtype=np.uint8).copy().reshape((N, K))
+                    w_lists[p_i][e] = torch.from_numpy(w_np).view(torch.float8_e4m3fn)
+                    s_shp = (-(-N // FP8_BLOCK), -(-K // FP8_BLOCK))
+                    s_np = np.frombuffer(s_bytes, dtype=np.float32).copy().reshape(s_shp)
+                    s_lists[p_i][e] = torch.from_numpy(s_np)
+                else:
+                    w_lists[p_i][e] = self._to_bf16(name).cpu()
+                    max_end = max(max_end, w_off + d.byte_length)
+            if hasattr(os, "posix_fadvise") and max_end > min_off:
+                try:
+                    os.posix_fadvise(bundle_fd, min_off, max_end - min_off, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
         else:
-            self.exp_w[name] = self._to_bf16(name)
-            self.exp_s[name] = None
+            for e in range(E):
+                for p_i, proj in enumerate(projs):
+                    name = f"{mp}experts.{e}.{proj}.weight"
+                    dt, shp, raw = self.ws._raw(name)
+                    scale_name = name[: -len(".weight")] + ".weight_scale_inv"
+                    if dt == "F8_E4M3" and self.ws.has(scale_name):
+                        is_fp8[p_i] = True
+                        w_lists[p_i][e] = torch.from_numpy(np.array(raw, copy=True).reshape(shp)).view(torch.float8_e4m3fn)
+                        s_lists[p_i][e] = self._to_f32(scale_name).cpu()
+                    else:
+                        w_lists[p_i][e] = self._to_bf16(name).cpu()
+
+        out_w = [torch.stack(w_lists[p_i], dim=0).to(self.device) for p_i in range(3)]  # type: ignore[arg-type]
+        out_s = [torch.stack(s_lists[p_i], dim=0).to(self.device) if is_fp8[p_i] else None for p_i in range(3)]  # type: ignore[arg-type]
+        return out_w[0], out_s[0], out_w[1], out_s[1], out_w[2], out_s[2]
 
     def _load_weights(self) -> None:
         c = self.cfg
-        self._load_dense(LM + "embed_tokens.weight")
-        if self.ws.has("lm_head.weight"):
-            self._load_dense("lm_head.weight")
-        else:
-            self.dense["lm_head.weight"] = self.dense[LM + "embed_tokens.weight"]
-        for sfx in ("hc_norm.weight", "input_mix_weight_down.weight", "input_mix_weight_up.weight"):
-            self._load_dense(LM + "hyper_connection_mixer." + sfx)
-
-        if c.ple is not None:
-            p = c.ple.layer_prefix() + "ple."
-            for sfx in (
-                "key_proj.weight",
-                "value_proj.weight",
-                "norm_key.weight",
-                "norm_query.weight",
-                "norm_conv.weight",
-                "conv1d.weight",
-            ):
-                self._load_dense(p + sfx)
-
-        for li, lt in enumerate(c.layer_types):
-            lp = f"{LM}layers.{li}."
-            for hc in ("attn_hyper_connection.", "mlp_hyper_connection."):
-                for sfx in (
-                    "hc_norm.weight",
-                    "input_mix_weight_down.weight",
-                    "input_mix_weight_up.weight",
-                    "block_inject_weight.weight",
-                ):
-                    self._load_dense(lp + hc + sfx)
-            if lt in ("full_attention", "indexed_attention"):
-                ap = lp + "self_attn."
-                for sfx in ("q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight", "q_norm.weight", "k_norm.weight"):
-                    self._load_dense(ap + sfx)
+        bundle_fd: Optional[int] = None
+        if isinstance(self.ws, qref.BundleWeights):
+            bundle_fd = os.open(str(self.ws.path), os.O_RDONLY)
+            if hasattr(os, "posix_fadvise"):
+                try:
+                    wired_end = int(self.ws.header.unwired_data_offset or self.ws.mm.size)
+                    os.posix_fadvise(bundle_fd, 0, wired_end, os.POSIX_FADV_SEQUENTIAL)
+                except OSError:
+                    pass
+        try:
+            self._load_dense(LM + "embed_tokens.weight")
+            if self.ws.has("lm_head.weight"):
+                self._load_dense("lm_head.weight")
             else:
-                gp = lp + "linear_attn."
-                for sfx in (
-                    "in_proj_qkv.weight",
-                    "in_proj_z.weight",
-                    "in_proj_b.weight",
-                    "in_proj_a.weight",
-                    "conv1d.weight",
-                    "norm.weight",
-                    "out_proj.weight",
-                ):
-                    self._load_dense(gp + sfx)
-                self._load_dense(gp + "A_log", fp32=True)
-                self._load_dense(gp + "dt_bias", fp32=True)
-            mp = lp + "mlp."
-            for sfx in (
-                "gate.weight",
-                "shared_expert.gate_proj.weight",
-                "shared_expert.up_proj.weight",
-                "shared_expert.down_proj.weight",
-                "shared_expert_gate.weight",
-            ):
-                self._load_dense(mp + sfx)
-            for e in range(c.num_experts):
-                ep = f"{mp}experts.{e}."
-                self._load_expert(ep + "gate_proj.weight")
-                self._load_expert(ep + "up_proj.weight")
-                self._load_expert(ep + "down_proj.weight")
+                self.dense["lm_head.weight"] = self.dense[LM + "embed_tokens.weight"]
+            for sfx in ("hc_norm.weight", "input_mix_weight_down.weight", "input_mix_weight_up.weight"):
+                self._load_dense(LM + "hyper_connection_mixer." + sfx)
 
-        # Drop non-PLE safetensors mmaps / advise kernel to evict wired bundle slab from page cache (GB10 OOM safety).
+            if c.ple is not None:
+                p = c.ple.layer_prefix() + "ple."
+                for sfx in (
+                    "key_proj.weight",
+                    "value_proj.weight",
+                    "norm_key.weight",
+                    "norm_query.weight",
+                    "norm_conv.weight",
+                    "conv1d.weight",
+                ):
+                    self._load_dense(p + sfx)
+
+            t_load = time.monotonic()
+            for li, lt in enumerate(c.layer_types):
+                lp = f"{LM}layers.{li}."
+                for hc in ("attn_hyper_connection.", "mlp_hyper_connection."):
+                    for sfx in (
+                        "hc_norm.weight",
+                        "input_mix_weight_down.weight",
+                        "input_mix_weight_up.weight",
+                        "block_inject_weight.weight",
+                    ):
+                        self._load_dense(lp + hc + sfx)
+                if lt in ("full_attention", "indexed_attention"):
+                    ap = lp + "self_attn."
+                    for sfx in ("q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight", "q_norm.weight", "k_norm.weight"):
+                        self._load_dense(ap + sfx)
+                else:
+                    gp = lp + "linear_attn."
+                    for sfx in (
+                        "in_proj_qkv.weight",
+                        "in_proj_z.weight",
+                        "in_proj_b.weight",
+                        "in_proj_a.weight",
+                        "conv1d.weight",
+                        "norm.weight",
+                        "out_proj.weight",
+                    ):
+                        self._load_dense(gp + sfx)
+                    self._load_dense(gp + "A_log", fp32=True)
+                    self._load_dense(gp + "dt_bias", fp32=True)
+                mp = lp + "mlp."
+                for sfx in (
+                    "gate.weight",
+                    "shared_expert.gate_proj.weight",
+                    "shared_expert.up_proj.weight",
+                    "shared_expert.down_proj.weight",
+                    "shared_expert_gate.weight",
+                ):
+                    self._load_dense(mp + sfx)
+                gw, gs, uw, us, dw, ds = self._load_layer_experts(mp, bundle_fd)
+                self.exp_gate_w.append(gw)
+                self.exp_gate_s.append(gs)
+                self.exp_up_w.append(uw)
+                self.exp_up_s.append(us)
+                self.exp_down_w.append(dw)
+                self.exp_down_s.append(ds)
+                if (li + 1) % 10 == 0 or (li + 1) == len(c.layer_types):
+                    print(
+                        f"  loaded layer {li + 1}/{len(c.layer_types)} "
+                        f"({time.monotonic() - t_load:.1f}s, avail={mem_available_gib():.1f} GiB)",
+                        flush=True,
+                    )
+        finally:
+            if bundle_fd is not None:
+                if hasattr(os, "posix_fadvise"):
+                    try:
+                        wired_end = int(self.ws.header.unwired_data_offset or self.ws.mm.size)
+                        os.posix_fadvise(bundle_fd, 0, wired_end, os.POSIX_FADV_DONTNEED)
+                    except OSError:
+                        pass
+                os.close(bundle_fd)
+
+        # Evict wired weight pages from Linux page cache (GB10 OOM safety).
         if isinstance(self.ws, qref.SafetensorsWeights):
             ple_paths = set()
             if c.ple is not None:
@@ -349,20 +546,17 @@ class SoloSpecQwen4GPU(nn.Module):
             for p in list(self.ws._mm.keys()):
                 if p not in ple_paths:
                     del self.ws._mm[p]
-        elif isinstance(self.ws, qref.BundleWeights) and hasattr(os, "posix_fadvise"):
-            try:
-                wired_end = int(self.ws.header.unwired_data_offset or self.ws.mm.size)
-                with open(self.ws.path, "rb") as f:
-                    os.posix_fadvise(f.fileno(), 0, wired_end, os.POSIX_FADV_DONTNEED)
-            except OSError:
-                pass
 
-    def _expert_bf16(self, name: str) -> torch.Tensor:
-        w = self.exp_w[name]
-        s = self.exp_s[name]
-        if s is None:
-            return w
-        return _dequant_fp8_block128_gpu(w, s)
+    def _gather_experts_bf16(self, li: int, idx: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Vectorized GPU gather + FP8 block-128 dequant for a batch of expert indices `[M]` -> `[M, N, K]` BF16."""
+        gw = self.exp_gate_w[li][idx]
+        uw = self.exp_up_w[li][idx]
+        dw = self.exp_down_w[li][idx]
+        if self.exp_gate_s[li] is not None:
+            gw = _dequant_fp8_block128_gpu(gw, self.exp_gate_s[li][idx])  # type: ignore[index]
+            uw = _dequant_fp8_block128_gpu(uw, self.exp_up_s[li][idx])  # type: ignore[index]
+            dw = _dequant_fp8_block128_gpu(dw, self.exp_down_s[li][idx])  # type: ignore[index]
+        return gw, uw, dw
 
     def _lora(self, short_name: str) -> SoloSpecLoraPair:
         return self.loras[short_name.replace(".", "__")]  # type: ignore[return-value]
@@ -391,6 +585,34 @@ class SoloSpecQwen4GPU(nn.Module):
         g = self.cfg.ple
         assert g is not None
         rows = ple_pack.ple_row_ids(ids, g, ctx)
+        if self._ple_fd is not None and self._ple_pool is not None:
+            flat = np.asarray(rows, dtype=np.int64).ravel()
+            uniq, inv = np.unique(flat, return_inverse=True)
+            cache = self._ple_cache
+            missing = [int(r) for r in uniq.tolist() if int(r) not in cache]
+            if missing:
+                fd = self._ple_fd
+                base_off = self._ple_base_off
+                rb = self._ple_row_bytes
+
+                def _read_chunk(chunk: List[int]) -> List[Tuple[int, bytes]]:
+                    return [(r, os.pread(fd, rb, base_off + r * rb)) for r in chunk]
+
+                n_workers = min(16, len(missing))
+                step = max(1, (len(missing) + n_workers - 1) // n_workers)
+                chunks = [missing[i : i + step] for i in range(0, len(missing), step)]
+                if len(cache) + len(missing) > self._ple_cache_max:
+                    cache.clear()
+                for res in self._ple_pool.map(_read_chunk, chunks):
+                    for r_id, raw_b in res:
+                        cache[r_id] = raw_b
+
+            u_bytes = b"".join(cache[int(r)] for r in uniq.tolist())
+            u_u8 = np.frombuffer(u_bytes, dtype=np.uint8).copy().reshape((len(uniq), self._ple_hd))
+            u_gpu = torch.from_numpy(u_u8).to(device=self.device).view(torch.float8_e4m3fn).to(torch.float32) * self.ple_scale
+            inv_gpu = torch.from_numpy(inv.astype(np.int64)).to(device=self.device)
+            return u_gpu[inv_gpu].to(torch.bfloat16).reshape(len(ids), g.embed_dim)
+
         codes = self.ws.ple_rows(g.layer_prefix(), rows)
         prod = torch.from_numpy(np.ascontiguousarray(codes)).to(device=self.device, dtype=torch.float32) * self.ple_scale
         return prod.to(torch.bfloat16).reshape(len(ids), g.embed_dim)
@@ -402,20 +624,21 @@ class SoloSpecQwen4GPU(nn.Module):
         ctx: Optional[Sequence[int]],
         ring_in: Optional[torch.Tensor],
         zero_tail_rows: bool = False,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        snap_positions: Optional[Sequence[int]] = None,
+    ) -> Tuple[torch.Tensor, Dict[int, torch.Tensor]]:
         c = self.cfg
         g = c.ple
         assert g is not None
         T, hc, D = X.shape
         p = g.layer_prefix() + "ple."
-        wc = self.dense[p + "conv1d.weight"][:, 0, :]  # [W, Kc]
+        wc = self.dense[p + "conv1d.weight"][:, 0, :]
         Kc = wc.shape[1]
         dil = g.ngram_size
         lag_max = (Kc - 1) * dil
+        snaps: Dict[int, torch.Tensor] = {}
 
         if zero_tail_rows:
-            # Draft pass: exact PLE on row 0 ONLY (using ring_in read-only); rows 1..T-1 receive zero PLE delta!
-            E0 = self._ple_gather_gpu([ids[0]], ctx=ctx)  # [1, Pd]
+            E0 = self._ple_gather_gpu([ids[0]], ctx=ctx)
             X0 = X[:1]
             Kp = F.linear(E0, self.dense[p + "key_proj.weight"])
             Kn = _rms_norm_1pw(Kp, self.dense[p + "norm_key.weight"], c.eps, group=D).reshape(1, hc, D)
@@ -433,8 +656,7 @@ class SoloSpecQwen4GPU(nn.Module):
                 acc = acc + wc[:, j].float()[None, :] * pad[lag_max - lag : lag_max - lag + 1].float()
             C0 = F.silu(acc).to(torch.bfloat16)
             out0 = (G0.float() + C0.float()).to(torch.bfloat16).reshape(1, hc, D)
-            X_new = torch.cat([(X0.float() + out0.float()).to(torch.bfloat16), X[1:]], dim=0)
-            return X_new, ring_in
+            return torch.cat([(X0.float() + out0.float()).to(torch.bfloat16), X[1:]], dim=0), snaps
 
         E = self._ple_gather_gpu(ids, ctx=ctx)
         Kp = F.linear(E, self.dense[p + "key_proj.weight"])
@@ -453,39 +675,54 @@ class SoloSpecQwen4GPU(nn.Module):
             acc = acc + wc[:, j].float()[None, :] * pad[lag_max - lag : lag_max - lag + T].float()
         C_out = F.silu(acc).to(torch.bfloat16)
         out = (G.float() + C_out.float()).to(torch.bfloat16).reshape(T, hc, D)
-        ring_out = pad[-lag_max:].detach()
-        return (X.float() + out.float()).to(torch.bfloat16), ring_out
+        if snap_positions is not None:
+            for sp in snap_positions:
+                snaps[sp] = pad[sp : sp + lag_max].detach()
+        return (X.float() + out.float()).to(torch.bfloat16), snaps
 
-    def _moe_forward(self, x: torch.Tensor, mp: str, block_shared_k: Optional[int]) -> torch.Tensor:
+    def _moe_forward(self, li: int, x: torch.Tensor, mp: str, block_shared_k: Optional[int]) -> torch.Tensor:
         c = self.cfg
         logits = F.linear(x, self.dense[mp + "gate.weight"])
         probs = torch.softmax(logits.float(), dim=-1)
 
         if block_shared_k is not None:
-            # Draft pass: exact Paper Eq. 9 block-shared routing (shared K_e experts across all B rows).
-            shared_np, w_np = block_shared_moe_route_np(probs.detach().cpu().numpy(), k_e=block_shared_k, eta=0.8)
-            w_t = torch.from_numpy(w_np).to(device=self.device, dtype=torch.float32)  # [B, k_e]
-            acc = torch.zeros(x.shape, device=self.device, dtype=torch.float32)
-            for slot_i, e in enumerate(shared_np.tolist()):
-                ep = f"{mp}experts.{e}."
-                gp = F.linear(x, self._expert_bf16(ep + "gate_proj.weight"))
-                up = F.linear(x, self._expert_bf16(ep + "up_proj.weight"))
-                h = (F.silu(gp.float()).to(torch.bfloat16) * up).to(torch.bfloat16)
-                d = F.linear(h, self._expert_bf16(ep + "down_proj.weight"))
-                acc = acc + d.float() * w_t[:, slot_i : slot_i + 1]
+            # Draft pass: exact Paper Eq. 9 block-shared routing -> ZERO-SYNC pure-GPU gather + bmm!
+            idx, w_t = block_shared_moe_route_torch(probs, k_e=block_shared_k, eta=0.8)  # [K_e], [B, K_e]
+            gw, uw, dw = self._gather_experts_bf16(li, idx)  # [K_e, I, D], [K_e, I, D], [K_e, D, I]
+            # Broadcast x [B, D] against all K_e experts in ONE bmm each!
+            xb = x.unsqueeze(0).expand(idx.shape[0], -1, -1)  # [K_e, B, D]
+            gp = torch.bmm(xb, gw.transpose(1, 2))  # [K_e, B, I]
+            up = torch.bmm(xb, uw.transpose(1, 2))  # [K_e, B, I]
+            h = (F.silu(gp.float()).to(torch.bfloat16) * up).to(torch.bfloat16)
+            d = torch.bmm(h, dw.transpose(1, 2))  # [K_e, B, D]
+            acc = (d.float() * w_t.transpose(0, 1).unsqueeze(-1)).sum(dim=0)  # [B, D]
         else:
+            # Verifier pass (no_grad): sort once by expert id (1 sync/layer instead of 256 `.nonzero()` syncs!).
             topv, order = torch.topk(probs, k=c.top_k, dim=-1)
             w = (topv / topv.sum(dim=-1, keepdim=True)) if c.norm_topk_prob else topv
             acc = torch.zeros(x.shape, device=self.device, dtype=torch.float32)
-            for e in order.unique().tolist():
-                rows, slot = (order == e).nonzero(as_tuple=True)
-                xe = x[rows]
-                ep = f"{mp}experts.{e}."
-                gp = F.linear(xe, self._expert_bf16(ep + "gate_proj.weight"))
-                up = F.linear(xe, self._expert_bf16(ep + "up_proj.weight"))
-                h = (F.silu(gp.float()).to(torch.bfloat16) * up).to(torch.bfloat16)
-                d = F.linear(h, self._expert_bf16(ep + "down_proj.weight"))
-                acc.index_add_(0, rows, d.float() * w[rows, slot].unsqueeze(-1))
+            flat_e, perm = order.reshape(-1).sort()
+            tok_idx = torch.div(perm, c.top_k, rounding_mode="floor")
+            x_sorted = x[tok_idx]
+            w_sorted = w.reshape(-1)[perm]
+            counts = torch.bincount(flat_e, minlength=c.num_experts).cpu().tolist()
+            active_e: List[Tuple[int, int, int]] = []
+            off = 0
+            for e_id, cnt in enumerate(counts):
+                if cnt > 0:
+                    active_e.append((e_id, off, cnt))
+                    off += cnt
+            for c0 in range(0, len(active_e), 32):
+                grp = active_e[c0 : c0 + 32]
+                chunk_idx = torch.tensor([g[0] for g in grp], device=self.device, dtype=torch.long)
+                gw, uw, dw = self._gather_experts_bf16(li, chunk_idx)
+                for j, (_, g_off, g_cnt) in enumerate(grp):
+                    xe = x_sorted[g_off : g_off + g_cnt]
+                    gp = F.linear(xe, gw[j])
+                    up = F.linear(xe, uw[j])
+                    h = (F.silu(gp.float()).to(torch.bfloat16) * up).to(torch.bfloat16)
+                    d = F.linear(h, dw[j])
+                    acc.index_add_(0, tok_idx[g_off : g_off + g_cnt], d.float() * w_sorted[g_off : g_off + g_cnt, None])
 
         sg = F.linear(x, self.dense[mp + "shared_expert.gate_proj.weight"])
         su = F.linear(x, self.dense[mp + "shared_expert.up_proj.weight"])
@@ -495,42 +732,41 @@ class SoloSpecQwen4GPU(nn.Module):
         return (acc + sig * s.float()).to(torch.bfloat16)
 
     @torch.no_grad()
-    def run_prefix_and_verify(
+    def run_sequence_verify(
         self,
-        prefix_ids: Sequence[int],
-        block_ids: Sequence[int],
-    ) -> Tuple[PrefixCache, torch.Tensor]:
-        """Exact causal base forward (LoRA OFF): caches prefix states at `len(prefix_ids)` and returns
-        verifier logits `[len(block_ids), V]` (FP32) for `block_ids`."""
+        seq_ids: Sequence[int],
+        rel_anchors: Sequence[int],
+        block_size: int,
+    ) -> Tuple[Dict[int, PrefixCache], Dict[int, torch.Tensor]]:
+        """Run ONE single exact causal no-grad pass over `seq_ids`, snapshotting `PrefixCache` and verifier
+        logits `[block_size, V]` (FP32) at EVERY relative anchor `a in rel_anchors`!"""
         c = self.cfg
-        P = len(prefix_ids)
-        B = len(block_ids)
-        full_ids = list(prefix_ids) + list(block_ids)
-        T = P + B
+        T = len(seq_ids)
         pos = torch.arange(T, device=self.device, dtype=torch.long)
         cos, sin = _rope_cos_sin(pos, c.rotary_dim, c.rope_theta, self.device)
-
-        emb = F.embedding(torch.tensor(full_ids, device=self.device, dtype=torch.long), self.dense[LM + "embed_tokens.weight"])
+        emb = F.embedding(torch.tensor(seq_ids, device=self.device, dtype=torch.long), self.dense[LM + "embed_tokens.weight"])
         X = emb[:, None, :].repeat(1, c.hc_count, 1)
 
-        k_pref: Dict[int, torch.Tensor] = {}
-        v_pref: Dict[int, torch.Tensor] = {}
-        gdn_s: Dict[int, torch.Tensor] = {}
-        gdn_c: Dict[int, torch.Tensor] = {}
-        ple_ring: Optional[torch.Tensor] = None
+        uniq_a = sorted(set(int(a) for a in rel_anchors))
+        caches: Dict[int, PrefixCache] = {
+            a: PrefixCache(
+                k_prefix={},
+                v_prefix={},
+                gdn_state={},
+                gdn_conv={},
+                ple_ring=None,
+                ple_ctx=(seq_ids[a - 2] if a >= 2 else c.eos_id, seq_ids[a - 1] if a >= 1 else c.eos_id),
+            )
+            for a in uniq_a
+        }
         ple_layer = c.ple.ple_layer_id if c.ple is not None else -1
 
         for li, lt in enumerate(c.layer_types):
             lp = f"{LM}layers.{li}."
             if li == ple_layer:
-                # Run prefix PLE first to capture exact prefix ring, then block PLE from prefix ring!
-                X_p, ple_ring = self._ple_apply(X[:P], prefix_ids, ctx=None, ring_in=None, zero_tail_rows=False)
-                p_ctx = (
-                    prefix_ids[-2] if P >= 2 else c.eos_id,
-                    prefix_ids[-1] if P >= 1 else c.eos_id,
-                )
-                X_b, _ = self._ple_apply(X[P:], block_ids, ctx=p_ctx, ring_in=ple_ring, zero_tail_rows=False)
-                X = torch.cat([X_p, X_b], dim=0)
+                X, ple_snaps = self._ple_apply(X, seq_ids, ctx=None, ring_in=None, zero_tail_rows=False, snap_positions=uniq_a)
+                for a in uniq_a:
+                    caches[a].ple_ring = ple_snaps[a]
 
             x_in, inj = self._hc_read(X, lp + "attn_hyper_connection.", inject=True)
             assert inj is not None
@@ -543,31 +779,32 @@ class SoloSpecQwen4GPU(nn.Module):
                 v = F.linear(x_in, self.dense[ap + "v_proj.weight"]).reshape(T, Hkv, hd)
                 q = _apply_rope(_rms_norm_1pw(q, self.dense[ap + "q_norm.weight"], c.eps), cos, sin)
                 k = _apply_rope(_rms_norm_1pw(k, self.dense[ap + "k_norm.weight"], c.eps), cos, sin)
-                k_pref[li] = k[:P].detach()
-                v_pref[li] = v[:P].detach()
+                for a in uniq_a:
+                    caches[a].k_prefix[li] = k[:a].detach()
+                    caches[a].v_prefix[li] = v[:a].detach()
 
                 grp = Hq // Hkv
                 kx = k.repeat_interleave(grp, dim=1)
                 vx = v.repeat_interleave(grp, dim=1)
-                # Causal SDPA ([1, Hq, T, hd])
                 o = F.scaled_dot_product_attention(
                     q.transpose(0, 1).unsqueeze(0),
                     kx.transpose(0, 1).unsqueeze(0),
                     vx.transpose(0, 1).unsqueeze(0),
                     is_causal=True,
                 ).squeeze(0).transpose(0, 1)
-                a = (o.float() * torch.sigmoid(gate.float())).to(torch.bfloat16)
-                y = F.linear(a.reshape(T, Hq * hd), self.dense[ap + "o_proj.weight"])
+                a_out = (o.float() * torch.sigmoid(gate.float())).to(torch.bfloat16)
+                y = F.linear(a_out.reshape(T, Hq * hd), self.dense[ap + "o_proj.weight"])
             else:
                 gp = lp + "linear_attn."
                 Hk, Hv, dk, dv, K = c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim, c.conv_kernel
                 mixed = F.linear(x_in, self.dense[gp + "in_proj_qkv.weight"])
                 z = F.linear(x_in, self.dense[gp + "in_proj_z.weight"]).reshape(T, Hv, dv)
                 b = F.linear(x_in, self.dense[gp + "in_proj_b.weight"])
-                a = F.linear(x_in, self.dense[gp + "in_proj_a.weight"])
+                a_g = F.linear(x_in, self.dense[gp + "in_proj_a.weight"])
                 wc = self.dense[gp + "conv1d.weight"][:, 0, :]
                 pad = torch.cat([torch.zeros((K - 1, mixed.shape[1]), device=self.device, dtype=torch.bfloat16), mixed], dim=0)
-                gdn_c[li] = pad[P : P + K - 1].detach()  # last K-1 rows of prefix!
+                for a in uniq_a:
+                    caches[a].gdn_conv[li] = pad[a : a + K - 1].detach()
                 acc = torch.zeros_like(mixed, dtype=torch.float32)
                 for j in range(K):
                     acc = acc + wc[:, j].float()[None, :] * pad[j : j + T].float()
@@ -576,23 +813,25 @@ class SoloSpecQwen4GPU(nn.Module):
                 kk = _l2norm(conv[:, Hk * dk : 2 * Hk * dk].reshape(T, Hk, dk).float()).repeat_interleave(Hv // Hk, dim=1)
                 vv = conv[:, 2 * Hk * dk :].reshape(T, Hv, dv)
                 beta = torch.sigmoid(b.float())
-                g_gate = -self.dense[gp + "A_log"].exp() * F.softplus(a.float() + self.dense[gp + "dt_bias"])
-                o_p, S_p = _gdn_recurrent_gpu(q[:P], kk[:P], vv[:P], g_gate[:P], beta[:P], state=None)
-                gdn_s[li] = S_p.detach()
-                o_b, _ = _gdn_recurrent_gpu(q[P:], kk[P:], vv[P:], g_gate[P:], beta[P:], state=S_p)
-                o = torch.cat([o_p, o_b], dim=0)
+                g_gate = -self.dense[gp + "A_log"].exp() * F.softplus(a_g.float() + self.dense[gp + "dt_bias"])
+                o, gdn_snaps = _gdn_chunk_with_snapshots_gpu(q, kk, vv, g_gate, beta, uniq_a, chunk=64)
+                for a in uniq_a:
+                    caches[a].gdn_state[li] = gdn_snaps[a]
                 yn = _rms_norm_gated(o, z, self.dense[gp + "norm.weight"], c.eps)
                 y = F.linear(yn.reshape(T, Hv * dv), self.dense[gp + "out_proj.weight"])
 
             X = self._hc_write(X, y, inj)
             x_m, inj_m = self._hc_read(X, lp + "mlp_hyper_connection.", inject=True)
             assert inj_m is not None
-            X = self._hc_write(X, self._moe_forward(x_m, lp + "mlp.", block_shared_k=None), inj_m)
+            X = self._hc_write(X, self._moe_forward(li, x_m, lp + "mlp.", block_shared_k=None), inj_m)
 
-        h_b, _ = self._hc_read(X[P:], LM + "hyper_connection_mixer.", inject=False)
-        v_logits = F.linear(h_b.float(), self.dense["lm_head.weight"].float())  # [B, V] FP32
-        ple_ctx = (prefix_ids[-2] if P >= 2 else c.eos_id, prefix_ids[-1] if P >= 1 else c.eos_id)
-        return PrefixCache(k_pref, v_pref, gdn_s, gdn_c, ple_ring, ple_ctx), v_logits
+        # Compute lm_head ONLY on the required anchor block slices (saves computing lm_head on the prefix!).
+        v_logits_map: Dict[int, torch.Tensor] = {}
+        lm_w_f = self.dense["lm_head.weight"]
+        for a in uniq_a:
+            h_b, _ = self._hc_read(X[a : a + block_size], LM + "hyper_connection_mixer.", inject=False)
+            v_logits_map[a] = F.linear(h_b, lm_w_f).float()
+        return caches, v_logits_map
 
     def _draft_layer_fn(
         self,
@@ -624,7 +863,6 @@ class SoloSpecQwen4GPU(nn.Module):
             v = (F.linear(x_in, self.dense[ap + "v_proj.weight"]) + self._lora(f"layers.{li}.self_attn.v_proj").delta(x_in)).reshape(B, Hkv, hd)
             q = _apply_rope(_rms_norm_1pw(q, self.dense[ap + "q_norm.weight"], c.eps), cos, sin)
             k = _apply_rope(_rms_norm_1pw(k, self.dense[ap + "k_norm.weight"], c.eps), cos, sin)
-            # Bidirectional intra-block attention over [prefix, block]: every draft row attends ALL prefix + ALL B block rows!
             k_all = torch.cat([cache.k_prefix[li], k], dim=0)
             v_all = torch.cat([cache.v_prefix[li], v], dim=0)
             grp = Hq // Hkv
@@ -656,14 +894,14 @@ class SoloSpecQwen4GPU(nn.Module):
             vv = conv[:, 2 * Hk * dk :].reshape(B, Hv, dv)
             beta = torch.sigmoid(b.float())
             g_gate = -self.dense[gp + "A_log"].exp() * F.softplus(a.float() + self.dense[gp + "dt_bias"])
-            o, _ = _gdn_recurrent_gpu(q, kk, vv, g_gate, beta, state=cache.gdn_state[li])
+            o, _ = _gdn_chunk_gpu(q, kk, vv, g_gate, beta, state=cache.gdn_state[li], chunk=B)
             yn = _rms_norm_gated(o, z, self.dense[gp + "norm.weight"], c.eps).reshape(B, Hv * dv)
             y = F.linear(yn, self.dense[gp + "out_proj.weight"]) + self._lora(f"layers.{li}.linear_attn.out_proj").delta(yn)
 
         X = self._hc_write(X, y, inj)
         x_m, inj_m = self._hc_read(X, lp + "mlp_hyper_connection.", inject=True)
         assert inj_m is not None
-        return self._hc_write(X, self._moe_forward(x_m, lp + "mlp.", block_shared_k=draft_experts), inj_m)
+        return self._hc_write(X, self._moe_forward(li, x_m, lp + "mlp.", block_shared_k=draft_experts), inj_m)
 
     def run_draft_block(
         self,
@@ -692,7 +930,7 @@ class SoloSpecQwen4GPU(nn.Module):
             else:
                 X = self._draft_layer_fn(li, X, cos, sin, anchor_id, cache, draft_experts)
         h, _ = self._hc_read(X, LM + "hyper_connection_mixer.", inject=False)
-        return F.linear(h.float(), self.dense["lm_head.weight"].float())
+        return F.linear(h, self.dense["lm_head.weight"]).float()
 
     def export_peft(
         self,
@@ -770,10 +1008,10 @@ def load_corpus_records(path: Path) -> List[dict]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="OOM-safe GB10 Qwen4 SoloSpec LoRA online trainer (FP8 base + exact physics).")
-    ap.add_argument("--model-path", required=True, type=str, help="HF Qwen4 checkpoint dir (e.g. /mnt/models/stator/Qwen4-35B-A3B-FP8)")
+    ap = argparse.ArgumentParser(description="Vectorized GB10 Qwen4 SoloSpec LoRA online trainer.")
+    ap.add_argument("--model-path", required=True, type=str, help="HF Qwen4 dir or FP8 .dynamo/.stator bundle")
     ap.add_argument("--corpus", type=Path, default=None, help="Pre-tokenized greedy JSONL corpus from gen_corpus.py")
-    ap.add_argument("--synthetic-corpus", action="store_true", help="Use deterministic synthetic token sequences (Stage 0 smoke test)")
+    ap.add_argument("--synthetic-corpus", action="store_true", help="Use deterministic synthetic sequences (Stage 0 smoke)")
     ap.add_argument("--output-dir", required=True, type=Path)
     ap.add_argument("--rank", type=int, default=256)
     ap.add_argument("--serve-rank", type=int, default=256)
@@ -784,14 +1022,16 @@ def main() -> int:
     ap.add_argument("--draft-experts", type=int, default=8)
     ap.add_argument("--mask-token-id", type=int, default=248077)
     ap.add_argument("--eos-ids", type=str, default="248044,248046")
-    ap.add_argument("--max-prefix-len", type=int, default=512, help="Cap prefix length per window to bound memory & step time")
-    ap.add_argument("--steps", type=int, default=5000)
+    ap.add_argument("--max-seq-len", type=int, default=384, help="Max window span per sequence (bounds verifier time & RAM)")
+    ap.add_argument("--steps", type=int, default=1000)
     ap.add_argument("--windows-per-seq", type=int, default=4)
-    ap.add_argument("--lr", type=float, default=5e-5)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--warmup-steps", type=int, default=50)
     ap.add_argument("--el-weight", type=float, default=2.7)
     ap.add_argument("--ce-weight", type=float, default=0.3)
     ap.add_argument("--ce-decay", type=float, default=0.1)
-    ap.add_argument("--save-every", type=int, default=500)
+    ap.add_argument("--save-every", type=int, default=250)
+    ap.add_argument("--grad-checkpoint", action="store_true", help="Enable per-layer gradient checkpointing (saves ~2.5 GiB, 2x slower draft)")
     ap.add_argument("--min-free-gib", type=float, default=12.0, help="OOM watchdog floor on MemAvailable")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
@@ -833,7 +1073,7 @@ def main() -> int:
         records = [
             {
                 "prompt_ids": rng.integers(10, V_safe, size=48).tolist(),
-                "completion_ids": rng.integers(10, V_safe, size=96).tolist(),
+                "completion_ids": rng.integers(10, V_safe, size=144).tolist(),
             }
             for _ in range(8)
         ]
@@ -866,12 +1106,42 @@ def main() -> int:
             )
             return 2
 
+        # Cosine LR schedule with linear warmup.
+        if step <= args.warmup_steps:
+            lr_now = args.lr * float(step) / float(max(args.warmup_steps, 1))
+        else:
+            prog = float(step - args.warmup_steps) / float(max(args.steps - args.warmup_steps, 1))
+            lr_now = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0))))
+        for pg in opt.param_groups:
+            pg["lr"] = lr_now
+
         rec = records[int(rng.choice(len(records), p=weights))]
         full_ids = rec["prompt_ids"] + rec["completion_ids"]
         p_len = len(rec["prompt_ids"])
-        max_anchor = len(full_ids) - args.block_size - 1
-        if max_anchor <= p_len:
+        # Crop to a contiguous slice of length <= max_seq_len containing completion tokens.
+        if len(full_ids) > args.max_seq_len:
+            max_start = max(0, len(full_ids) - args.max_seq_len)
+            start = int(rng.integers(0, min(p_len, max_start) + 1)) if max_start > 0 else 0
+            seq_ids = full_ids[start : start + args.max_seq_len]
+            rel_p = max(2, p_len - start)
+        else:
+            seq_ids = full_ids
+            rel_p = max(2, p_len)
+
+        max_anchor = len(seq_ids) - args.block_size - 1
+        if max_anchor <= rel_p:
             continue
+
+        # Sample sorted anchors (with some close pairs so soft-token prediction carry is actively trained!).
+        rel_anchors = sorted(int(x) for x in rng.integers(rel_p, max_anchor, size=args.windows_per_seq))
+        rel_anchors = sorted(set(rel_anchors))
+
+        # 1. ONE single vectorized no-grad base pass over `seq_ids` -> PrefixCache & verifier logits for ALL anchors!
+        t_v0 = time.monotonic()
+        caches, v_logits_map = model.run_sequence_verify(seq_ids, rel_anchors, args.block_size)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        t_v = time.monotonic() - t_v0
 
         opt.zero_grad(set_to_none=True)
         step_loss_val = 0.0
@@ -881,23 +1151,17 @@ def main() -> int:
         n_win = 0
         prev_v_logits: Optional[torch.Tensor] = None
         prev_anchor = -1
+        t_df = 0.0
+        t_db = 0.0
 
-        anchors = sorted(rng.integers(p_len, max_anchor, size=args.windows_per_seq).tolist())
-        for anchor_pos in anchors:
-            start_pos = max(0, anchor_pos - args.max_prefix_len)
-            prefix = full_ids[start_pos:anchor_pos]
-            block_ids = full_ids[anchor_pos : anchor_pos + args.block_size]  # length B: block_ids[0] = anchor
-            if len(prefix) < 2 or len(block_ids) < args.block_size:
-                continue
-
-            # 1. Exact no-grad prefix cache + verifier logits on block_ids[0..B-1].
-            #    v_logits[j] (j=0..B-2) predicts block_ids[j+1] (matching stator's exact verify alignment!).
-            cache, v_logits_full = model.run_prefix_and_verify(prefix, block_ids)
+        for rel_a in rel_anchors:
+            block_ids = seq_ids[rel_a : rel_a + args.block_size]
+            v_logits_full = v_logits_map[rel_a]
             v_logits_pred = v_logits_full[:-1].unsqueeze(0)  # [1, B-1, V]
-            v_targets = torch.tensor([block_ids[1:]], device=device, dtype=torch.long)  # [1, B-1]
+            v_targets = torch.tensor([block_ids[1:]], device=device, dtype=torch.long)
 
-            # 2. Differentiable B-row SoloSpec draft pass (LoRA ON, bidirectional block, block-shared MoE, zero draft PLE).
-            shift = (anchor_pos - prev_anchor) if (prev_anchor >= 0 and anchor_pos > prev_anchor) else args.block_size
+            shift = (rel_a - prev_anchor) if (prev_anchor >= 0 and rel_a > prev_anchor) else args.block_size
+            t_f0 = time.monotonic()
             draft_emb = build_soft_carry_embeds(
                 embed_w,
                 anchor_id=block_ids[0],
@@ -910,20 +1174,19 @@ def main() -> int:
             d_logits_full = model.run_draft_block(
                 draft_emb,
                 anchor_id=block_ids[0],
-                pos0=len(prefix),
-                cache=cache,
+                pos0=rel_a,
+                cache=caches[rel_a],
                 draft_experts=draft_k,
-                use_checkpoint=True,
+                use_checkpoint=args.grad_checkpoint,
             )
-            d_logits_pred = d_logits_full[:-1].unsqueeze(0)  # [1, B-1, V]
+            d_logits_pred = d_logits_full[:-1].unsqueeze(0)
 
-            # Build [1, B] arrays with anchor in slot 0 and predictions in slots 1..B-1 for compute_active_mask_np.
             preds_np = np.concatenate(
                 [np.array([[block_ids[0]]], dtype=np.int64), d_logits_pred.detach().argmax(dim=-1).cpu().numpy()],
                 axis=1,
             )
             targs_np = np.array([block_ids], dtype=np.int64)
-            active_b = compute_active_mask_np(preds_np, targs_np, eos_ids)[:, 1:]  # [1, B-1]
+            active_b = compute_active_mask_np(preds_np, targs_np, eos_ids)[:, 1:]
             active = torch.from_numpy(active_b).to(device)
 
             loss, stats = solospec_loss_torch(
@@ -935,14 +1198,20 @@ def main() -> int:
                 ce_weight=args.ce_weight,
                 position_decay=args.ce_decay,
             )
-            (loss / float(args.windows_per_seq)).backward()
+            t_f1 = time.monotonic()
+            (loss / float(len(rel_anchors))).backward()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            t_b1 = time.monotonic()
+            t_df += t_f1 - t_f0
+            t_db += t_b1 - t_f1
             step_loss_val += stats["loss"]
             step_el_val += stats["el_loss"]
             step_ce_val += stats["ce_loss"]
             step_al_sum += float(active_b.sum())
             n_win += 1
             prev_v_logits = v_logits_full.detach()
-            prev_anchor = anchor_pos
+            prev_anchor = rel_a
 
         if n_win > 0:
             torch.nn.utils.clip_grad_norm_(trainable, 1.0)
@@ -953,10 +1222,10 @@ def main() -> int:
             mem_s = f"{avail:.1f}GiB" if avail is not None else "n/a"
             peak_g = torch.cuda.max_memory_allocated(device) / (1024.0 ** 3) if device.type == "cuda" else 0.0
             print(
-                f"step {step:5d}/{args.steps} | loss={step_loss_val/max(n_win,1):.4f} "
+                f"step {step:5d}/{args.steps} | lr={lr_now:.2e} | loss={step_loss_val/max(n_win,1):.4f} "
                 f"(el={step_el_val/max(n_win,1):.4f} ce={step_ce_val/max(n_win,1):.4f}) "
                 f"| active={step_al_sum/max(n_win,1):.2f} | peak_cuda={peak_g:.2f}GiB "
-                f"| avail={mem_s} | {step/dt:.2f} step/s",
+                f"| avail={mem_s} | {step/dt:.2f} step/s [v={t_v:.2f}s df={t_df:.2f}s db={t_db:.2f}s w={n_win}]",
                 flush=True,
             )
         if step % args.save_every == 0 or step == args.steps:

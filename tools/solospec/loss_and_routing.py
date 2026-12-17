@@ -154,6 +154,69 @@ def block_shared_moe_route_np(
     return shared, weights
 
 
+def block_shared_moe_route_torch(
+    router_probs: "torch.Tensor",
+    k_e: int = 8,
+    eta: float = 0.8,
+) -> Tuple["torch.Tensor", "torch.Tensor"]:
+    """Zero-sync pure-GPU PyTorch mirror of `block_shared_moe_route_np` (Paper App. A.3, Eq. 9).
+    router_probs: [rows, E] float32 softmax probabilities on GPU/CPU.
+    Returns (shared_experts [k_e] int64 sorted, weights [rows, k_e] float32 summing to 1).
+    """
+    probs = router_probs.detach().float()
+    rows, E = probs.shape
+    dev = probs.device
+    if rows == 1:
+        nu = torch.ones((1,), device=dev, dtype=torch.float32)
+    else:
+        nu_list = [0.0]
+        for r in range(1, rows):
+            if rows <= 8:
+                nu_list.append(10.0 if r == 1 else float(10 - r))
+            else:
+                nu_list.append(max(1.0, 10.0 - 9.0 * float(r - 1) / float(rows - 2)))
+        nu = torch.tensor(nu_list, device=dev, dtype=torch.float32)
+    nu_norm = nu / nu.sum().clamp_min(1e-12)
+    scores = (nu_norm[:, None] * probs).sum(dim=0)
+
+    chosen = torch.zeros((E,), device=dev, dtype=torch.bool)
+    selected: List["torch.Tensor"] = []
+    neg_inf = float("-inf")
+
+    def add_top(r: int, take: int) -> None:
+        if r >= rows or len(selected) >= k_e:
+            return
+        row_s = probs[r]
+        for _ in range(take):
+            if len(selected) >= k_e:
+                break
+            best = row_s.masked_fill(chosen, neg_inf).argmax()
+            chosen[best] = True
+            selected.append(best)
+
+    if rows >= 2:
+        add_top(1, 2)
+    add_top(0, 2)
+    if rows >= 3:
+        add_top(2, 1)
+    if rows >= 4:
+        add_top(3, 1)
+
+    rem = k_e - len(selected)
+    if rem > 0:
+        rest = scores.masked_fill(chosen, neg_inf).topk(rem, largest=True, sorted=False).indices
+        sel_t = torch.cat([torch.stack(selected), rest], dim=0) if selected else rest
+    else:
+        sel_t = torch.stack(selected)
+
+    shared, _ = torch.sort(sel_t.to(torch.long))
+    sub = probs[:, shared].clamp_min(0.0)
+    powed = torch.where(sub > 0.0, sub.pow(eta), torch.zeros_like(sub))
+    sums = powed.sum(dim=1, keepdim=True)
+    weights = torch.where(sums > 1e-12, powed / sums.clamp_min(1e-12), torch.full_like(powed, 1.0 / float(k_e)))
+    return shared, weights
+
+
 def svd_compress_lora_pair(
     lora_a: np.ndarray,
     lora_b: np.ndarray,

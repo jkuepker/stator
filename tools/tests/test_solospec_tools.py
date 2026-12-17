@@ -133,3 +133,99 @@ def test_fp8_block128_dequant_nonsquare() -> None:
         ref_bf16 = torch.from_numpy(ref).to(torch.bfloat16).to(torch.float32).numpy()
         assert got.shape == (N, K)
         assert np.array_equal(got, ref_bf16), f"mismatch on shape {(N, K)}"
+
+
+def test_gdn_chunk_matches_recurrent() -> None:
+    """Property test: vectorized `_gdn_chunk_gpu` + `_gdn_chunk_with_snapshots_gpu` match
+    `_gdn_recurrent_gpu` in forward output, final state, snapshots, and autograd backward."""
+    try:
+        import torch
+    except ImportError:
+        return
+    from tools.solospec.train_qwen4 import (
+        _gdn_chunk_gpu,
+        _gdn_chunk_with_snapshots_gpu,
+        _gdn_recurrent_gpu,
+    )
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gen = torch.Generator(device="cpu").manual_seed(20261217)
+
+    H, dk, dv = 4, 16, 16
+    for T in (1, 5, 16, 64, 95):
+        for has_init in (False, True):
+            q = (torch.randn((T, H, dk), generator=gen) * 0.25).to(dev)
+            k = (torch.randn((T, H, dk), generator=gen) * 0.25).to(dev)
+            k = k / (k.norm(dim=-1, keepdim=True) + 1e-6)
+            v = (torch.randn((T, H, dv), generator=gen) * 0.5).to(dev)
+            g = (-torch.rand((T, H), generator=gen) * 0.4 - 0.01).to(dev)
+            beta = (torch.rand((T, H), generator=gen) * 0.8 + 0.05).to(dev)
+            s0 = (torch.randn((H, dk, dv), generator=gen) * 0.2).to(dev) if has_init else None
+
+            # Forward + backward comparison (use float32 inputs for clean grad check; outputs cast to bf16).
+            q1, k1, v1, g1, b1 = [x.clone().detach().requires_grad_(True) for x in (q, k, v, g, beta)]
+            q2, k2, v2, g2, b2 = [x.clone().detach().requires_grad_(True) for x in (q, k, v, g, beta)]
+
+            o_rec, s_rec = _gdn_recurrent_gpu(q1, k1, v1, g1, b1, state=s0)
+            o_chk, s_chk = _gdn_chunk_gpu(q2, k2, v2, g2, b2, state=s0, chunk=32)
+
+            assert torch.allclose(o_rec.float(), o_chk.float(), atol=2e-2, rtol=2e-2), (
+                f"T={T} has_init={has_init} o max diff={(o_rec.float() - o_chk.float()).abs().max().item()}"
+            )
+            assert torch.allclose(s_rec, s_chk, atol=2e-4, rtol=2e-4), (
+                f"T={T} has_init={has_init} S max diff={(s_rec - s_chk).abs().max().item()}"
+            )
+
+            w_o = torch.randn_like(o_rec.float())
+            w_s = torch.randn_like(s_rec)
+            (o_rec.float() * w_o).sum().add((s_rec * w_s).sum()).backward()
+            (o_chk.float() * w_o).sum().add((s_chk * w_s).sum()).backward()
+            for name, x1, x2 in [("q", q1, q2), ("k", k1, k2), ("v", v1, v2), ("g", g1, g2), ("beta", b1, b2)]:
+                assert x1.grad is not None and x2.grad is not None
+                diff = (x1.grad - x2.grad).abs().max().item()
+                assert diff < 5e-2, f"T={T} has_init={has_init} grad {name} max diff={diff}"
+
+    # Snapshot boundary test across multiple non-aligned anchor points.
+    T = 113
+    q = (torch.randn((T, H, dk), generator=gen) * 0.25).to(dev)
+    k = (torch.randn((T, H, dk), generator=gen) * 0.25).to(dev)
+    k = k / (k.norm(dim=-1, keepdim=True) + 1e-6)
+    v = (torch.randn((T, H, dv), generator=gen) * 0.5).to(dev)
+    g = (-torch.rand((T, H), generator=gen) * 0.3 - 0.01).to(dev)
+    beta = (torch.rand((T, H), generator=gen) * 0.7 + 0.05).to(dev)
+    anchors = [0, 17, 64, 83, 113]
+    o_all, snaps = _gdn_chunk_with_snapshots_gpu(q, k, v, g, beta, snap_positions=anchors, chunk=32)
+    o_ref, _ = _gdn_recurrent_gpu(q, k, v, g, beta)
+    assert torch.allclose(o_all.float(), o_ref.float(), atol=2e-2, rtol=2e-2)
+    for a in anchors:
+        if a == 0:
+            assert torch.allclose(snaps[0], torch.zeros((H, dk, dv), device=dev))
+        else:
+            _, s_ref = _gdn_recurrent_gpu(q[:a], k[:a], v[:a], g[:a], beta[:a])
+            assert torch.allclose(snaps[a], s_ref, atol=2e-4, rtol=2e-4), (
+                f"anchor={a} snap max diff={(snaps[a] - s_ref).abs().max().item()}"
+            )
+
+
+def test_block_shared_moe_torch_matches_np() -> None:
+    """Property test: zero-sync GPU `block_shared_moe_route_torch` matches NumPy reference bit-for-bit."""
+    try:
+        import torch
+    except ImportError:
+        return
+    from tools.solospec.loss_and_routing import block_shared_moe_route_torch
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    rng = np.random.default_rng(20261217)
+    for _ in range(100):
+        rows = int(rng.integers(1, 33))
+        E = int(rng.integers(8, 257))
+        ke = int(rng.integers(min(6, E), min(16, E) + 1))
+        logits = rng.normal(0.0, 2.0, size=(rows, E)).astype(np.float32)
+        logits -= logits.max(axis=1, keepdims=True)
+        probs = np.exp(logits)
+        probs /= probs.sum(axis=1, keepdims=True)
+        sh_np, w_np = block_shared_moe_route_np(probs, k_e=ke, eta=0.8)
+        sh_t, w_t = block_shared_moe_route_torch(torch.from_numpy(probs).to(dev), k_e=ke, eta=0.8)
+        assert np.array_equal(sh_np, sh_t.cpu().numpy()), "shared expert mismatch"
+        assert np.allclose(w_np, w_t.cpu().numpy(), atol=1e-5), "weights mismatch"
