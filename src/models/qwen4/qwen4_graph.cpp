@@ -10,11 +10,13 @@
 #include "qwen4_batch_decode.hpp"
 #include "qwen4_constants.hpp"
 #include "qwen4_cuda_graph.hpp"
+#include "qwen4_dflash.hpp"
 #include "qwen4_mtp_opt.hpp"
 #include "qwen4_state_codec.hpp"
 #include "qwen4_tp.hpp"
 #include "qwen4_tree_spec.hpp"
 #include "qwen4_weights.hpp"
+#include "kernels/qw4_dflash_kernels.hpp"
 #include "kernels/qw4_fp8row_dispatch.hpp"
 #include "kernels/qw4_nvfp4_dense_dispatch.hpp"
 #include "kernels/qw4_nvfp4_dispatch.hpp"
@@ -37,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <deque>
 #include <initializer_list>
@@ -95,6 +98,7 @@ struct PassReq {
     bool             next_ids_ok = false;  // ids[rows] is a real prompt token (MTP prefill rows need the shifted ids)
     bool             need_logits = true;   // when false on greedy Decode R=1 / Verify, HeadScreen skips writing [R, V] logits
     bool             fuse_verdict = false; // Verify: greedy targets -> sc.mb_tok + device verdict inside the pass (graph)
+    bool             capture_dflash_taps = false; // Rank 0 DFlash2: capture AttnNext taps at target_layer_ids + 1
     VerifyOut*       verify_out  = nullptr; // Verify: filled by run_pass
     // Position plumbing (default: the trunk position buffer).
     BufferView       pos;
@@ -290,6 +294,7 @@ constexpr uint32_t kTpFlagFirst   = 1u; // kStepPrefill: first chunk of a reques
 constexpr uint32_t kTpFlagCancel  = 2u; // kStepPrefill / decode one: latched cancel flag
 constexpr uint32_t kTpFlagMtpElig = 4u; // decode one: Active::mtp_eligible
 constexpr uint32_t kTpFlagSpecRt  = 8u; // decode one: runtime spec A/B flag
+constexpr uint32_t kTpFlagDFlashSuffix = 16u; // kStepVerify: suffix-bypass DFlash2 verify (no GPU draft)
 constexpr uint32_t kTpFlagDebug   = 1u; // kPromptLogprobs: debug_forward instead of eval_prompt_logprobs
 constexpr uint32_t kTpReqMagic    = 0x51345251u; // "QR4Q"
 // Rows of the TP vocab-parallel lm_head scratch: prompt_logprobs blocks, verify R <= 8 and batch decode buckets.
@@ -299,12 +304,62 @@ static_assert(3u * kMaxBatchDecode <= kTpMaxCmdTokens, "decode-batch command car
 static_assert(kTpHeadRows >= kMaxHeadScreenBatch && kTpHeadRows >= kMaxBatchDecode && kTpHeadRows >= kRowsPerStepMax,
               "v24 mode-A scratch (tp_ids / tp_vals) covers verify R <= 8 and every batch-decode bucket");
 
+// v25 TP = 2 DFlash2 wire proposal (rank 0 -> rank 1 after select_chain, 40 B padding-free POD).
+struct TpDFlashWireProposal {
+    uint32_t magic;                  // kTpReqMagic
+    uint32_t k;                      // 0..kMaxSpecDraft (UINT32_MAX => rank 0 select_chain failed)
+    int32_t  ids[kMaxSpecDraft];     // valid [0..k)
+    uint32_t pad;                    // 0
+};
+static_assert(std::is_trivially_copyable_v<TpDFlashWireProposal> && sizeof(TpDFlashWireProposal) == 40,
+              "TpDFlashWireProposal is a padding-free 40 B POD struct");
+
+// v25 DFlash2 live rollback flags (re-read per call, never cached).
+bool dflash_graphs_disabled() noexcept { return qw4_env_flag_set("STATOR_NO_V25_DFLASH_GRAPHS"); }
+bool dflash_suffix_disabled() noexcept { return qw4_env_flag_set("STATOR_NO_V25_DFLASH_SUFFIX"); }
+bool dflash_headscreen_disabled() noexcept { return qw4_env_flag_set("STATOR_NO_V25_DFLASH_HEADSCREEN"); }
+
+std::string resolve_dflash_model_path(const std::string& explicit_path, const std::string& model_path) {
+    namespace fs = std::filesystem;
+    if (!explicit_path.empty()) return explicit_path;
+    if (const char* env = std::getenv("STATOR_DFLASH_DIR"); env != nullptr && env[0] != '\0') {
+        return std::string(env);
+    }
+    std::error_code ec;
+    const fs::path mp(model_path);
+    const fs::path dir = fs::is_directory(mp, ec) ? mp : mp.parent_path();
+    for (const fs::path& base : {dir, dir.parent_path()}) {
+        if (base.empty()) continue;
+        const fs::path cand = base / "Qwen4-35B-A3B-Dflash2";
+        if (fs::is_directory(cand, ec)) return cand.string();
+    }
+    return {};
+}
+
+Status parse_dflash_prec(const std::string& s, DFlashPrec* out) {
+    std::string v = s;
+    if (v.empty()) {
+        if (const char* env = std::getenv("STATOR_DFLASH_PREC"); env != nullptr && env[0] != '\0') v = env;
+    }
+    if (v.empty() || v == "nvfp4" || v == "nvfp4_g16") {
+        *out = DFlashPrec::Nvfp4;
+        return Status::Ok();
+    }
+    if (v == "bf16") {
+        *out = DFlashPrec::Bf16;
+        return Status::Ok();
+    }
+    return Status::Err(ErrorCode::InvalidArgument,
+                       "qwen4 dflash: invalid dflash_prec '" + v + "' (expected bf16 or nvfp4)");
+}
+
 // v24 TP = 2 graph-key bits (GraphKey::batch_bucket bits 8 / 9; OR-ed in ONLY when tp_size > 1, so every TP = 1 key is
 // byte-identical). The decode / verify / MTP draft / chain keys use batch_bucket values < 256 and their flags bytes are
 // full; Qwen4CudaGraphRunner never interprets batch_bucket (the batch-decode runner does, so its key carries
 // kTpBatchFlagRoceFast in its free flags bit instead).
 constexpr uint16_t kTpKeyScreen        = 0x100u; // sharded HeadScreen / NVFP4 draft head recorded (v24 TP2_HEADSCREEN)
 constexpr uint16_t kTpKeyRoceFast      = 0x200u; // STATOR_NO_V24_ROCE_FAST unset at record time
+constexpr uint16_t kDFlashKeyTaps      = 0x400u; // v25 DFlash2: pass captures AttnNext taps into sc.dflash_taps
 constexpr uint8_t  kTpBatchFlagRoceFast = 16u;   // batch-decode GraphKey::flags (bits 1 / 2 / 4 / 8 are taken)
 
 // STATOR_NO_V23_TP2_GRAPHS=1 (live): TP = 2 steps run eagerly (graphs stay on by default: the RoCE collectives are
@@ -425,6 +480,12 @@ struct Qwen4Engine::Impl {
     uint32_t V = 0, D = 0, W = 0, HC = 0;
     uint64_t scratch_bytes = 0;
     bool     mtp_on = false;            // SpecMode::Mtp requested AND the bundle carries mtp.layers.0
+    bool     dflash_on = false;         // SpecMode::DFlash requested (v25 external DFlash2 drafter)
+    DFlashPrec dflash_prec = DFlashPrec::Nvfp4;
+    std::unique_ptr<Qwen4DFlashDrafter> dflash; // Rank 0 only when dflash_on
+    uint32_t dflash_num_taps = 0;       // Rank 0 only: drafter->num_taps()
+    std::vector<int8_t> dflash_tap_slot; // Rank 0 only: [mc.num_layers], tap_idx at target_layer_ids[t] + 1, else -1
+    bool     dflash_lm_fp8_rejected = false; // fallback latch if qw4_df_lm_head_top16_exact declines FP8_PerRow
     uint32_t spec_k = 0;                // drafts per step (1..kMaxSpecDraft)
     std::atomic<bool> spec_rt{true};    // runtime A/B flag (set_runtime_ab_flags)
     Qwen4CudaGraphRunner graph_runner;  // Phase 2 (v0.2.0) CUDA Graph capture/replay (rollback: STATOR_NO_V02_GRAPHS=1)
@@ -479,6 +540,16 @@ struct Qwen4Engine::Impl {
         //   tp_vals F32 [kTpHeadRows]  their exact canonical logits (mode-A input)
         //   tp_draft_top2  16 B Qw4DraftTop2 of this rank's draft scan (qw4_tp_draft_top2_allreduce local_top2)
         CudaBuffer tp_ids, tp_vals, tp_draft_top2;
+        // v25 DFlash2 scratch (allocated only when dflash_on):
+        //   dflash_taps       Rank 0 only: BF16 [R, dflash_num_taps * D] captured AttnNext taps
+        //   df_h              BF16 [kMaxSpecDraft, D] DFlash2 final-normed rows (rank 0 output / rank 1 scratch)
+        //   df_top_ids/vals   I32 / F32 [kMaxSpecDraft, 16] per-rank lm_head top-16 candidates
+        //   df_h_gath         TP = 2: BF16 [2, kMaxSpecDraft, D] all-gather buffer for df_h broadcast
+        //   df_top_pack/gath  TP = 2: packed [ids|vals] (<= 896 B/rank) & gathered [2, <= 896 B]
+        //   df_top_merged_*   TP = 2: merged global top-16 (I32 / F32 [kMaxSpecDraft, 16]) on rank 0
+        //   df_tp_status      TP = 2: pinned mapped 64 B ([0..16) local ok flag, [16..32) peer status D2H)
+        CudaBuffer dflash_taps, df_h, df_top_ids, df_top_vals;
+        CudaBuffer df_h_gath, df_top_pack, df_top_gath, df_top_merged_ids, df_top_merged_vals, df_tp_status;
     } sc;
     uint32_t ple_stage = 0;
     std::vector<FullLayerKVViews> kvv;   // per KV plane (full layers [+ MTP]), refreshed per pass (no allocation)
@@ -565,6 +636,7 @@ struct Qwen4Engine::Impl {
 
     bool tp_leader() const noexcept { return tp && tp_rank == 0u; }
     bool tp_follower() const noexcept { return tp && tp_rank != 0u; }
+    bool dflash_leader() const noexcept { return dflash_on && dflash != nullptr && !tp_follower(); }
 
     // =========================================================================================================
     // Setup
@@ -760,33 +832,13 @@ struct Qwen4Engine::Impl {
             Q4_TRY(stream->synchronize()); // `inv` is stack memory
         }
         kvv.resize(mc.num_full() + (mtp_on ? 1u : 0u));
-        if (mtp_on) {
+        if (mtp_on || dflash_on) {
             const uint64_t K1 = kRowsPerStepMax + 1u;
-            Q4_TRY(alloc_host(r * 4, &sc.mtp_ids));
-            Q4_TRY(alloc_host(3 * r * 4, &sc.mtp_pos));
             Q4_TRY(alloc_host(K1 * 4, &sc.draft_tok));
             Q4_TRY(alloc_host(K1 * 4, &sc.mb_tok));
             Q4_TRY(alloc_host(sizeof(TokenFeedbackSlot), &sc.feedback));
-            Q4_TRY(alloc_host(uint64_t(kRowsPerStepMax) * V * 4, &sc.draft_logits));
             Q4_TRY(alloc_host(uint64_t(kRowsPerStepMax) * V * 4, &sc.draft_probs));
-            Q4_TRY(alloc_dev(r * D * 2, &sc.mtp_e));
-            Q4_TRY(alloc_dev(r * D * 2, &sc.mtp_en));
-            Q4_TRY(alloc_dev(r * D * 2, &sc.mtp_ehat));
-            Q4_TRY(alloc_dev(r * W * 2, &sc.mtp_n));
-            Q4_TRY(alloc_dev(r * HC * 2, &sc.mtp_ones));
-            Q4_TRY(alloc_dev(W * 2, &sc.mtp_yprime[0]));
-            Q4_TRY(alloc_dev(W * 2, &sc.mtp_yprime[1]));
-            Q4_TRY(alloc_dev(uint64_t(kRowsPerStepMax) * 128 * 2, &sc.mtp_krows));
-            Q4_TRY(alloc_dev(uint64_t(kQsaRatio) * kQsaDim * 2, &sc.mtp_tail_work));
             Q4_TRY(alloc_host(uint64_t(kMaxMtpK + 2u) * 4u, &sc.mtp_verdict));
-            Q4_TRY(alloc_dev(kMtpChainBlockBytes, &sc.mtp_chain_ctrl));
-            Q4_TRY(alloc_host(uint64_t(kMaxSpecDraft) * sizeof(float), &sc.draft_margin));
-            std::memset(sc.draft_margin.host_ptr, 0, size_t(kMaxSpecDraft) * sizeof(float));
-            // `mtp_ones` = BF16 1.0 for every (row, stream): HcWrite(X, y, ones) == rA(X + rA(y * 1)) == rA(X + y).
-            std::vector<uint16_t> ones(size_t(R) * HC, 0x3F80u);
-            Q4_TRY(stream->copy_h2d_async(sc.mtp_ones.view(), ones.data(), ones.size() * 2u));
-            Q4_TRY(stream->synchronize()); // `ones` is heap memory freed at scope exit
-            host_q.assign(V, 0.0f);
             // v0.7 (A): one immutable Qw4BatchCtrl per verify row count r = 0..kRowsPerStepMax (active_count = r).
             {
                 std::vector<Qw4BatchCtrl> vc(kRowsPerStepMax + 1u);
@@ -798,6 +850,49 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(alloc_dev(bytes, &verify_hs_ctrl));
                 Q4_TRY(stream->copy_h2d_async(verify_hs_ctrl.view(), vc.data(), bytes));
                 Q4_TRY(stream->synchronize()); // `vc` is heap memory freed at scope exit
+            }
+        }
+        if (mtp_on) {
+            Q4_TRY(alloc_host(r * 4, &sc.mtp_ids));
+            Q4_TRY(alloc_host(3 * r * 4, &sc.mtp_pos));
+            Q4_TRY(alloc_host(uint64_t(kRowsPerStepMax) * V * 4, &sc.draft_logits));
+            Q4_TRY(alloc_dev(r * D * 2, &sc.mtp_e));
+            Q4_TRY(alloc_dev(r * D * 2, &sc.mtp_en));
+            Q4_TRY(alloc_dev(r * D * 2, &sc.mtp_ehat));
+            Q4_TRY(alloc_dev(r * W * 2, &sc.mtp_n));
+            Q4_TRY(alloc_dev(r * HC * 2, &sc.mtp_ones));
+            Q4_TRY(alloc_dev(W * 2, &sc.mtp_yprime[0]));
+            Q4_TRY(alloc_dev(W * 2, &sc.mtp_yprime[1]));
+            Q4_TRY(alloc_dev(uint64_t(kRowsPerStepMax) * 128 * 2, &sc.mtp_krows));
+            Q4_TRY(alloc_dev(uint64_t(kQsaRatio) * kQsaDim * 2, &sc.mtp_tail_work));
+            Q4_TRY(alloc_dev(kMtpChainBlockBytes, &sc.mtp_chain_ctrl));
+            Q4_TRY(alloc_host(uint64_t(kMaxSpecDraft) * sizeof(float), &sc.draft_margin));
+            std::memset(sc.draft_margin.host_ptr, 0, size_t(kMaxSpecDraft) * sizeof(float));
+            // `mtp_ones` = BF16 1.0 for every (row, stream): HcWrite(X, y, ones) == rA(X + rA(y * 1)) == rA(X + y).
+            std::vector<uint16_t> ones(size_t(R) * HC, 0x3F80u);
+            Q4_TRY(stream->copy_h2d_async(sc.mtp_ones.view(), ones.data(), ones.size() * 2u));
+            Q4_TRY(stream->synchronize()); // `ones` is heap memory freed at scope exit
+            host_q.assign(V, 0.0f);
+        }
+        if (dflash_on) {
+            const uint64_t df_h_bytes   = uint64_t(kMaxSpecDraft) * D * 2u;
+            const uint64_t df_top_bytes = uint64_t(kMaxSpecDraft) * kTpDFlashTopK * 4u;
+            Q4_TRY(alloc_dev(df_h_bytes, &sc.df_h));
+            Q4_TRY(alloc_dev(df_top_bytes, &sc.df_top_ids));
+            Q4_TRY(alloc_dev(df_top_bytes, &sc.df_top_vals));
+            if (tp) {
+                Q4_TRY(alloc_dev(uint64_t(cfg.tp_size) * df_h_bytes, &sc.df_h_gath));
+                Q4_TRY(alloc_dev(tp_dflash_top16_pack_bytes(kMaxSpecDraft), &sc.df_top_pack));
+                Q4_TRY(alloc_dev(tp_dflash_top16_gathered_bytes(cfg.tp_size, kMaxSpecDraft), &sc.df_top_gath));
+                Q4_TRY(alloc_dev(df_top_bytes, &sc.df_top_merged_ids));
+                Q4_TRY(alloc_dev(df_top_bytes, &sc.df_top_merged_vals));
+                Q4_TRY(alloc_host(64u, &sc.df_tp_status));
+            }
+            if (dflash_leader() && dflash_num_taps > 0u) {
+                const uint64_t taps_bytes = r * uint64_t(dflash_num_taps) * D * 2u;
+                Q4_TRY(OomGuard::check_budget(taps_bytes, OomGuard::recommended_os_reserve_bytes(),
+                                              "qwen4 dflash taps scratch"));
+                Q4_TRY(alloc_dev(taps_bytes, &sc.dflash_taps));
             }
         }
         return stream->synchronize();
@@ -2073,6 +2168,13 @@ struct Qwen4Engine::Impl {
                           const Qw4StepCtrl* d_ctrl = nullptr) {
         const bool tc = p.mode == Mode::Prompt || p.mode == Mode::BatchDecode;
         Q4_TRY(hc_read(L.attn_hc, 0, p.rows, true, sc.x_in.view(), tc));
+        if (p.capture_dflash_taps && dflash_leader() && layer_idx < dflash_tap_slot.size()) {
+            const int8_t tidx = dflash_tap_slot[layer_idx];
+            if (tidx >= 0) {
+                Q4_TRY(dflash::qw4_df_capture_tap_exact(*stream, sc.x_in.view(), sc.dflash_taps.view(), p.rows, D,
+                                                        static_cast<uint32_t>(tidx), dflash_num_taps));
+            }
+        }
         Q4_TRY(L.full ? encode_attn<TP>(p, L, d_ctrl) : encode_gdn<TP>(p, L));
         Q4_TRY(hc_read(L.mlp_hc, 0, p.rows, true, sc.x_in.view(), tc));
         return encode_moe<TP>(p, L, layer_idx);
@@ -2407,7 +2509,8 @@ struct Qwen4Engine::Impl {
             return Status::Err(ErrorCode::InvalidArgument, "qwen4: tree pass needs Verify rows == plan nodes");
         }
         // v23 tree verify passes are eager: per-row tree positions / leaf QSA selections are recorded with host values.
-        const bool can_graph = p.tree == nullptr && (p.mode == Mode::Decode || p.mode == Mode::Verify) &&
+        const bool df_graph_block = dflash_on && p.mode == Mode::Verify && dflash_graphs_disabled();
+        const bool can_graph = p.tree == nullptr && !df_graph_block && (p.mode == Mode::Decode || p.mode == Mode::Verify) &&
                                p.rows <= kRowsPerStepMax &&
                                !p.collect && p.decisions == nullptr && graphs_on() &&
                                (p.mode == Mode::Verify || (p.rows == 1u && p.head == Head::Last && greedy_pick));
@@ -2416,7 +2519,7 @@ struct Qwen4Engine::Impl {
         const bool hs_ok = !tp || tp2_headscreen_v24_enabled();
         // v23 TP = 2 greedy head (the HeadScreen analogue): exact vocab-parallel argmax, no [R, V] logits. Same licence as
         // use_screen / verify_screen (need_logits == false, greedy, no logit_bias); everything else merges full logits.
-        const bool verify_logits_head = p.mode == Mode::Verify && p.head == Head::Logits && mtp_on;
+        const bool verify_logits_head = p.mode == Mode::Verify && p.head == Head::Logits && (mtp_on || dflash_on);
         const bool tp_top1 = tp && p.tree == nullptr && !p.need_logits && greedy_pick &&
                              ((p.head == Head::Last && (p.mode == Mode::Decode || p.mode == Mode::Prompt)) ||
                               (verify_logits_head && p.rows <= kRowsPerStepMax && sc.mb_tok.valid()));
@@ -2432,10 +2535,11 @@ struct Qwen4Engine::Impl {
                                 (!tp || tp_top1);
         // v0.7 (A). Verify passes get sp == nullptr, so `greedy_pick` is always true there: the caller's
         // `need_logits = false` (greedy spec step) is what licenses skipping the [R, V] logits (Mode B keeps them).
+        const bool df_hs_ok = !dflash_on || !dflash_headscreen_disabled();
         const bool verify_screen = verify_logits_head && !p.need_logits && greedy_pick && p.rows <= kRowsPerStepMax &&
                                    verify_hs_ctrl.valid() && head_screen.valid() &&
                                    Qwen4CudaGraphRunner::head_screen_enabled() && verify_head_screen_enabled() &&
-                                   hs_ok && (!tp || tp_top1);
+                                   df_hs_ok && hs_ok && (!tp || tp_top1);
         const bool fuse_verdict = verify_logits_head && p.fuse_verdict && !p.need_logits && greedy_pick &&
                                   p.rows >= 1u && p.rows - 1u <= kMaxMtpK;
         if (!can_graph) {
@@ -2472,8 +2576,9 @@ struct Qwen4Engine::Impl {
                                                        (p.ids_view.valid() ? 16u : 0u) | (sp != nullptr ? 32u : 0u) |
                                                        (verify_screen ? 64u : 0u) | (fuse_verdict ? 128u : 0u));
             const uint16_t tp_bits = tp_key_bits(use_screen || verify_screen);
+            const uint16_t df_bits = p.capture_dflash_taps ? kDFlashKeyTaps : 0u;
             GraphKey key = Qwen4CudaGraphRunner::make_decode_key(static_cast<uint16_t>(p.rows),
-                                                                 static_cast<uint16_t>(1u | tp_bits),
+                                                                 static_cast<uint16_t>(1u | tp_bits | df_bits),
                                                                  static_cast<uint8_t>(slot_idx & 0xFFu), flags);
             key.step_kind = (p.mode == Mode::Verify) ? 1u : 0u;
             const Qw4StepCtrl* d_ctrl = graph_runner.device_ctrl();
@@ -2610,7 +2715,8 @@ struct Qwen4Engine::Impl {
                             uint64_t seed, int32_t* tok, OnRows&& on_rows,
                             std::vector<std::vector<uint16_t>>* dumps = nullptr,
                             std::vector<uint16_t>* final_h = nullptr, DebugForwardResult* decisions = nullptr,
-                            bool need_logits = true) {
+                            bool need_logits = true, bool capture_dflash = false,
+                            uint32_t dflash_slot = UINT32_MAX) {
         uint32_t pos = *pos_io;
         if (pos >= P) return Status::Ok();
         const uint32_t ns = (P / kResumeGranularity) * kResumeGranularity;
@@ -2622,6 +2728,7 @@ struct Qwen4Engine::Impl {
         PassReq p{};
         p.kv = kv; p.st = st; p.ids = ids + pos; p.pos0 = pos; p.rows = end - pos; p.mode = Mode::Prompt;
         p.collect = collect; p.last_prompt = last; p.next_ids_ok = !last; p.decisions = decisions;
+        p.capture_dflash_taps = capture_dflash;
         if (collect && !sc.dump.valid()) Q4_TRY(alloc_dev(uint64_t(mc.num_layers) * R * W * 2u, &sc.dump));
         if (all_rows) {
             p.head = Head::All;
@@ -2641,6 +2748,11 @@ struct Qwen4Engine::Impl {
             Q4_TRY(pass_and_pick(p, sp, seed, tok));
         } else {
             Q4_TRY(run_pass(p, nullptr, 0, nullptr));
+        }
+        if (capture_dflash && dflash_leader()) {
+            const uint32_t slot = (dflash_slot != UINT32_MAX) ? dflash_slot : slot_index_of(st);
+            const uint64_t tap_bytes = uint64_t(p.rows) * dflash_num_taps * D * 2u;
+            Q4_TRY(dflash->ingest_rows(*stream, slot, sc.dflash_taps.view(0, tap_bytes), pos, p.rows));
         }
         if (collect && dumps != nullptr) {
             const uint64_t lb = uint64_t(p.rows) * W;
@@ -3784,6 +3896,256 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
+    // =========================================================================================================
+    // v25 DFlash2 speculative decoding (TP = 1 and TP = 2 lockstep)
+    // =========================================================================================================
+    Status dflash_lm_head_top16(const BufferView& h_view, uint32_t rows) {
+        if (Vl == 0u) return Status::Ok();
+        if (head_screen.valid() && !dflash_headscreen_disabled() && !dflash_lm_fp8_rejected &&
+            head_screen.vocab == Vl && head_screen.dim == D) {
+            DenseWeight fp8_dw{};
+            fp8_dw.w         = head_screen.w_fp8.view();
+            fp8_dw.row_scale = head_screen.row_scale.view();
+            fp8_dw.n_rows    = Vl;
+            fp8_dw.k_cols    = D;
+            fp8_dw.quant     = QuantKind::FP8_PerRow;
+            const Status st = dflash::qw4_df_lm_head_top16_exact(*stream, h_view, fp8_dw, w->vocab_offset, rows,
+                                                                 sc.df_top_ids.view(), sc.df_top_vals.view());
+            if (st.ok()) return Status::Ok();
+            if (st.code != ErrorCode::Unsupported && st.code != ErrorCode::InvalidArgument) return st;
+            dflash_lm_fp8_rejected = true;
+        }
+        DenseWeight bf16_dw{};
+        bf16_dw.w      = w->lm_head;
+        bf16_dw.n_rows = Vl;
+        bf16_dw.k_cols = D;
+        bf16_dw.quant  = QuantKind::None;
+        return dflash::qw4_df_lm_head_top16_exact(*stream, h_view, bf16_dw, w->vocab_offset, rows,
+                                                  sc.df_top_ids.view(), sc.df_top_vals.view());
+    }
+
+    // Verify [anchor, draft_ids[0..K_draft-1]] (R = 1 + K_draft) through the exact trunk verify pass, commit the
+    // accepted prefix (n_commit = accepted + 1), and ingest rows [0..n_commit) from sc.dflash_taps on rank 0 so
+    // dflash->slot_kv_len(slot) == a.kv->seq_len stays strictly synchronized (both GPU-drafted and suffix-bypassed).
+    Status dflash_verify_and_commit(Active& a, const int32_t* draft_ids, uint32_t K_draft, bool from_suffix,
+                                    std::vector<int32_t>* emitted) {
+        if (K_draft == 0u || K_draft > kMaxSpecDraft) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4 dflash: bad draft count");
+        }
+        for (uint32_t j = 0; j < K_draft; ++j) {
+            if (draft_ids[j] < 0 || static_cast<uint32_t>(draft_ids[j]) >= V) {
+                return Status::Err(ErrorCode::InvalidArgument, "qwen4 dflash: draft token id out of range");
+            }
+        }
+        const SamplingParams& sp = a.req.sampling;
+        const bool greedy = sp.temperature <= 0.0f && sp.logit_bias.empty();
+        const uint32_t P_c = a.kv->seq_len;
+        const int32_t anchor = a.toks.back();
+        const uint32_t R_verify = K_draft + 1u;
+
+        Q4_TRY(sync_async_commit());
+        Q4_TRY(mgr->ensure_capacity(*a.kv, P_c + R_verify));
+        for (uint32_t f = 0; f < kvv.size(); ++f) kvv[f] = get_full_layer_kv_views(*mgr, *a.kv, f);
+
+        auto* dtok = static_cast<int32_t*>(sc.draft_tok.host_ptr);
+        dtok[0] = anchor;
+        for (uint32_t j = 0; j < K_draft; ++j) dtok[j + 1u] = draft_ids[j];
+
+        Q4_TRY(mgr->open_verify(*a.kv, R_verify));
+        PassReq p{};
+        p.kv = a.kv; p.st = a.st; p.ids = dtok; p.ids_view = sc.draft_tok.view();
+        p.pos0 = P_c; p.rows = R_verify; p.mode = Mode::Verify; p.head = Head::Logits;
+        // Rank-symmetric graph key bit (both ranks hit/miss CudaGraphPool together); only rank 0 captures taps.
+        p.capture_dflash_taps = dflash_on;
+        VerifyOut vo{};
+        p.need_logits  = !greedy;
+        p.fuse_verdict = greedy;
+        p.verify_out   = &vo;
+        Q4_TRY(run_pass(p, nullptr, 0, nullptr));
+
+        uint32_t accepted = 0;
+        emitted->clear();
+        if (greedy) {
+            if (vo.verdict) {
+                MtpVerdict mv{};
+                Q4_TRY(Qwen4MtpOptimizer::decode_verdict(static_cast<const int32_t*>(sc.mtp_verdict.host_ptr), K_draft, &mv));
+                accepted = mv.accepted_drafts;
+                emitted->assign(mv.tokens, mv.tokens + mv.emitted_count);
+            } else {
+                if (!vo.targets) {
+                    const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), R_verify, sp, 0, 0);
+                    Q4_TRY(st_dispatch_sample_greedy(*stream, q));
+                    Q4_TRY(commit_wait());
+                }
+                const auto* mb = static_cast<const int32_t*>(sc.mb_tok.host_ptr);
+                while (accepted < K_draft && dtok[accepted + 1u] == mb[accepted]) ++accepted;
+                for (uint32_t i = 0; i < accepted; ++i) emitted->push_back(dtok[i + 1u]);
+                emitted->push_back(mb[accepted]);
+            }
+        } else {
+            // Exact Mode B (T > 0) rejection sampling with deterministic one-hot draft distribution q_j = delta_{d_j}.
+            auto* mb    = static_cast<int32_t*>(sc.mb_tok.host_ptr);
+            auto* q_all = static_cast<float*>(sc.draft_probs.host_ptr);
+            for (uint32_t j = 0; j < K_draft; ++j) {
+                mb[j] = dtok[j + 1u];
+                q_all[uint64_t(j) * V + uint32_t(dtok[j + 1u])] = 1.0f;
+            }
+            SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), R_verify, sp, a.seed, P_c);
+            q.draft_probs_f32 = sc.draft_probs.view();
+            q.out_feedback    = sc.feedback.view();
+            const Status ms = st_dispatch_sample_mode_b(*stream, q);
+            const Status ws = ms.ok() ? commit_wait() : ms;
+            for (uint32_t j = 0; j < K_draft; ++j) {
+                q_all[uint64_t(j) * V + uint32_t(dtok[j + 1u])] = 0.0f;
+            }
+            Q4_TRY(ws);
+            const auto* fb = static_cast<const TokenFeedbackSlot*>(sc.feedback.host_ptr);
+            const uint32_t n = fb->num_emitted;
+            if (n == 0u || n > R_verify) {
+                return Status::Err(ErrorCode::CudaError, "qwen4 dflash: Mode B returned a bad emitted count");
+            }
+            for (uint32_t i = 0; i < n; ++i) emitted->push_back(fb->token_ids[i]);
+            accepted = n - 1u;
+        }
+
+        const uint32_t n_commit = accepted + 1u;
+        Q4_TRY(commit_verify(a.kv, a.st, R_verify, n_commit, P_c, dtok,
+                             /*xprev_saved=*/true, /*skip_mtp_qsa_tail=*/true));
+        if (dflash_leader()) {
+            const uint64_t tap_bytes = uint64_t(n_commit) * dflash_num_taps * D * 2u;
+            Q4_TRY(dflash->ingest_rows(*stream, a.state_idx, sc.dflash_taps.view(0, tap_bytes), P_c, n_commit));
+        }
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            metrics.spec_draft_tokens_total += K_draft;
+            metrics.spec_accepted_total += accepted;
+            metrics.spec_drafts_total += 1;
+            if (from_suffix) {
+                metrics.suffix_draft_tokens_tot += K_draft;
+                metrics.suffix_accepted_tot += accepted;
+            }
+        }
+        a.m.spec_proposed += K_draft;
+        a.m.spec_accepted += accepted;
+        a.m.spec_steps += 1;
+        return Status::Ok();
+    }
+
+    // Run GPU DFlash2 proposal (rank 0 body -> TP=2 hidden broadcast -> per-rank lm_head top-16 -> TP=2 gather/merge ->
+    // rank 0 select_chain -> TP=2 proposal broadcast) followed by trunk verify, commit, and tap ingest.
+    // On TP = 2, once rank 0 has broadcast kStepDraft, NEITHER rank may early-return before completing all three
+    // collectives (broadcast_h, gather_top16, broadcast_bytes(&wire)): any rank-0 error is carried in wire.k=UINT32_MAX
+    // so both ranks abort the step in lockstep without hanging or desynchronising the control stream.
+    Status dflash_gpu_draft_and_verify(Active& a, uint32_t k_req, std::vector<int32_t>* emitted) {
+        const uint32_t P_c    = a.kv->seq_len;
+        const int32_t  anchor = a.toks.back();
+        Status         step_st = Status::Ok();
+        if (dflash_leader()) {
+            const uint32_t kv_len = dflash->slot_kv_len(a.state_idx);
+            if (kv_len > P_c) step_st = dflash->truncate_slot(a.state_idx, P_c);
+            if (step_st.ok()) {
+                step_st = dflash->propose_body(*stream, a.state_idx, w->embed, anchor, static_cast<int32_t>(P_c), k_req,
+                                               sc.df_h.view());
+            }
+            if (!tp && !step_st.ok()) return step_st;
+        }
+
+        BufferView h_for_lm{};
+        if (tp) {
+            TpDFlashBroadcastHArgs ba{};
+            ba.local_h  = sc.df_h.view();
+            ba.gathered = sc.df_h_gath.view();
+            ba.rows     = k_req;
+            Q4_TRY(qw4_tp_dflash_broadcast_h(*comm, *stream, w->tp_layout(), ba, &h_for_lm));
+        } else {
+            h_for_lm = sc.df_h.view(0, uint64_t(k_req) * D * 2u);
+        }
+
+        if (step_st.ok()) {
+            const Status lm_st = dflash_lm_head_top16(h_for_lm, k_req);
+            if (!lm_st.ok()) {
+                if (!tp) return lm_st;
+                step_st = lm_st;
+            }
+        }
+
+        Qwen4DFlashProposal prop{};
+        const float conf_cut = cfg.spec.adaptive_cut ? 0.0f : cfg.spec.fixed_cut;
+        if (tp) {
+            auto* st_words = static_cast<uint32_t*>(sc.df_tp_status.host_ptr);
+            st_words[0] = step_st.ok() ? 1u : 0u;
+            st_words[1] = st_words[2] = st_words[3] = 0u;
+            st_words[4] = 0u;
+            TpDFlashGatherTop16Args ga{};
+            ga.local_ids    = sc.df_top_ids.view();
+            ga.local_vals   = sc.df_top_vals.view();
+            ga.local_status = sc.df_tp_status.view(0, kTpDFlashStatusTrailerBytes);
+            ga.packed       = sc.df_top_pack.view();
+            ga.gathered     = sc.df_top_gath.view();
+            ga.rows         = k_req;
+            TpDFlashGatheredTop16 gt{};
+            Q4_TRY(qw4_tp_dflash_gather_top16(*comm, *stream, w->tp_layout(), ga, &gt));
+
+            TpDFlashWireProposal wire{};
+            if (dflash_leader()) {
+                // Stage rank 1's status trailer into pinned host memory before select_chain's stream sync (zero extra sync).
+                if (step_st.ok()) {
+                    step_st = stream->copy_d2h_async(st_words + 4, gt.status1, kTpDFlashStatusTrailerBytes);
+                }
+                BufferView sel_ids  = gt.ids0;
+                BufferView sel_vals = gt.vals0;
+                if (step_st.ok() && !w->tp_layout().vocab_range_of(1u).empty()) {
+                    step_st = dflash::qw4_df_merge_top16_exact(*stream, gt.ids0, gt.vals0, gt.ids1, gt.vals1, k_req,
+                                                               sc.df_top_merged_ids.view(), sc.df_top_merged_vals.view());
+                    sel_ids  = sc.df_top_merged_ids.view();
+                    sel_vals = sc.df_top_merged_vals.view();
+                }
+                if (step_st.ok()) {
+                    step_st = dflash->select_chain(*stream, sc.df_h.view(), sel_ids, sel_vals, anchor, k_req, conf_cut,
+                                                   /*keep_min_one=*/true, &prop);
+                }
+                if (step_st.ok() && st_words[4] == 0u) {
+                    step_st = Status::Err(ErrorCode::CudaError, "qwen4 tp dflash: rank 1 lm_head top-16 failed");
+                }
+                wire.magic = kTpReqMagic;
+                if (step_st.ok()) {
+                    wire.k = std::min<uint32_t>(prop.k, k_req);
+                    for (uint32_t i = 0; i < wire.k; ++i) wire.ids[i] = prop.ids[i];
+                } else {
+                    wire.k = UINT32_MAX;
+                }
+            }
+            Q4_TRY(comm->broadcast_bytes(&wire, sizeof(wire)));
+            if (!step_st.ok()) return step_st;
+            if (wire.magic != kTpReqMagic || wire.k == UINT32_MAX || wire.k > k_req) {
+                return Status::Err(ErrorCode::CudaError,
+                                   "qwen4 tp dflash: draft step failed or malformed wire proposal");
+            }
+            prop.k = wire.k;
+            for (uint32_t i = 0; i < prop.k; ++i) prop.ids[i] = wire.ids[i];
+        } else {
+            Q4_TRY(dflash->select_chain(*stream, sc.df_h.view(), sc.df_top_ids.view(), sc.df_top_vals.view(), anchor,
+                                        k_req, conf_cut, /*keep_min_one=*/true, &prop));
+            prop.k = std::min<uint32_t>(prop.k, k_req);
+        }
+
+        if (prop.k == 0u) {
+            PassReq p{};
+            p.kv = a.kv; p.st = a.st; p.ids = &a.toks.back(); p.pos0 = P_c; p.rows = 1u; p.mode = Mode::Decode;
+            p.need_logits = false;
+            p.capture_dflash_taps = dflash_on;
+            int32_t tok = 0;
+            Q4_TRY(pass_and_pick(p, &a.req.sampling, a.seed, &tok));
+            if (p.capture_dflash_taps && dflash_leader() && dflash->slot_kv_len(a.state_idx) == P_c) {
+                const uint64_t tap_bytes = uint64_t(dflash_num_taps) * D * 2u;
+                Q4_TRY(dflash->ingest_rows(*stream, a.state_idx, sc.dflash_taps.view(0, tap_bytes), P_c, 1u));
+            }
+            emitted->assign(1u, tok);
+            return Status::Ok();
+        }
+        return dflash_verify_and_commit(a, prop.ids, prop.k, /*from_suffix=*/false, emitted);
+    }
+
     // Tokens this request may still emit (UINT32_MAX when max_tokens == 0).
     static uint32_t remaining_tokens(const Active& a) {
         const uint32_t mt = a.req.sampling.max_tokens;
@@ -3792,9 +4154,18 @@ struct Qwen4Engine::Impl {
     }
 
     bool spec_eligible(const Active& a) const {
+        if (!a.mtp_eligible || !spec_rt.load(std::memory_order_relaxed) || a.st == nullptr ||
+            !a.req.sampling.logit_bias.empty()) {
+            return false;
+        }
+        if (dflash_on) {
+            if (spec_k == 0u) return false;
+            if (a.req.sampling.temperature > 0.0f && !cfg.spec.sampled_spec) return false;
+            if (dflash_leader() && a.kv != nullptr && dflash->slot_kv_len(a.state_idx) < a.kv->seq_len) return false;
+            return true;
+        }
         const uint32_t k_eff = mtp_opt.is_v02_enabled() ? mtp_opt.max_k() : spec_k;
-        return a.mtp_eligible && mtp_on && spec_rt.load(std::memory_order_relaxed) && a.st != nullptr &&
-               a.st->spec_xprev.valid() && a.req.sampling.logit_bias.empty() && k_eff > 0;
+        return mtp_on && a.st->spec_xprev.valid() && k_eff > 0;
     }
 
     // v0.8 rollback: STATOR_NO_V08_MTP_AUTO_BATCH=1 keeps every request on serial spec_step at any concurrency.
@@ -3942,6 +4313,9 @@ struct Qwen4Engine::Impl {
                 finish(a, FinishReason::Error, {}, st.message);
                 return;
             }
+            if (dflash_leader()) {
+                dflash->reset_slot(a.state_idx);
+            }
             PrefixMatch m;
             st = lookup(a.kv, a.req.prompt_tokens.data(), a.prompt_len, &m);
             if (!st.ok()) {
@@ -3964,7 +4338,7 @@ struct Qwen4Engine::Impl {
             a.kv, a.st, a.req.prompt_tokens.data(), a.prompt_len, &a.prefill_done, chunk,
             /*capture=*/true, /*all_rows=*/false, /*collect=*/false, &a.req.sampling, a.seed, &tok,
             [](uint32_t, uint32_t, const float*) {}, /*dumps=*/nullptr, /*final_h=*/nullptr, /*decisions=*/nullptr,
-            /*need_logits=*/false);
+            /*need_logits=*/false, /*capture_dflash=*/dflash_on, /*dflash_slot=*/a.state_idx);
         if (!st.ok()) {
             finish(a, FinishReason::Error, {}, st.message);
             return;
@@ -4011,8 +4385,9 @@ struct Qwen4Engine::Impl {
             finish(a, FinishReason::Cancelled, {});
             return;
         }
-        // Only one token left (or no room for a draft): plain R = 1 decode.
-        if (spec_eligible(a) && remaining_tokens(a) >= 2u && cfg.max_model_len > a.kv->seq_len + 2u) {
+        // Only one token left (or no room for a draft): plain R = 1 decode. (DFlash2 spec steps dispatch from
+        // decode_one_top / tp_execute so TP = 2 stays strictly lockstep.)
+        if (mtp_on && spec_eligible(a) && remaining_tokens(a) >= 2u && cfg.max_model_len > a.kv->seq_len + 2u) {
             std::vector<int32_t> out;
             Status st = spec_step(a, &out);
             if (!st.ok()) {
@@ -4024,14 +4399,24 @@ struct Qwen4Engine::Impl {
             }
             return;
         }
+        const uint32_t pos0 = a.kv->seq_len;
         PassReq p{};
-        p.kv = a.kv; p.st = a.st; p.ids = &a.toks.back(); p.pos0 = a.kv->seq_len; p.rows = 1; p.mode = Mode::Decode;
+        p.kv = a.kv; p.st = a.st; p.ids = &a.toks.back(); p.pos0 = pos0; p.rows = 1; p.mode = Mode::Decode;
         p.need_logits = false;
+        p.capture_dflash_taps = dflash_on;
         int32_t tok = 0;
         Status st = pass_and_pick(p, &a.req.sampling, a.seed, &tok);
         if (!st.ok()) {
             finish(a, FinishReason::Error, {}, st.message);
             return;
+        }
+        if (p.capture_dflash_taps && dflash_leader() && dflash->slot_kv_len(a.state_idx) == pos0) {
+            const uint64_t tap_bytes = uint64_t(dflash_num_taps) * D * 2u;
+            st = dflash->ingest_rows(*stream, a.state_idx, sc.dflash_taps.view(0, tap_bytes), pos0, 1u);
+            if (!st.ok()) {
+                finish(a, FinishReason::Error, {}, st.message);
+                return;
+            }
         }
         emit(a, tok);
     }
@@ -4596,10 +4981,11 @@ struct Qwen4Engine::Impl {
         // v24: the sharded HeadScreen / NVFP4 draft head state selects per-head collectives (mode-A top-1 vs draft
         // top-2 records), so it must agree across ranks (built from rank-symmetric inputs; checked here, not assumed).
         const uint32_t hs_state = (head_screen.valid() ? 1u : 0u) | (head_screen.draft_valid() ? 2u : 0u);
+        const uint32_t spec_bits = (mtp_on ? 1u : 0u) | (dflash_on ? 2u : 0u);
         // "kv pages" must stay LAST (the only entry that may differ, see below).
         const uint32_t mine[kN] = {kTpReqMagic,         V,         D,
                                    mc_global.num_layers, HC,        mc_global.num_full(),
-                                   mc_global.num_gdn(),  mtp_on ? 1u : 0u, spec_k,
+                                   mc_global.num_gdn(),  spec_bits, spec_k,
                                    R,                    pt,        cfg.max_model_len,
                                    static_cast<uint32_t>(states.size()), info.weight_tier, fp32,
                                    hs_state,             mgr->pages_total()};
@@ -4613,7 +4999,7 @@ struct Qwen4Engine::Impl {
         Q4_TRY(stream->copy_d2h_async(both, sc.tp_pg.view(), sizeof(both)));
         Q4_TRY(stream->synchronize());
         static const char* const kNames[kN] = {"magic", "vocab", "hidden", "layers", "hc", "full layers", "gdn layers",
-                                               "spec mtp", "spec k", "pass rows", "page tokens", "max_model_len",
+                                               "spec mode", "spec k", "pass rows", "page tokens", "max_model_len",
                                                "slots", "weight tier", "model fingerprint",
                                                "v24 head screen state", "kv pages"};
         for (uint32_t i = 0; i < kN; ++i) {
@@ -4640,6 +5026,81 @@ struct Qwen4Engine::Impl {
     // Top-level decode_one of the worker loop (rank 0 tells rank 1 first; internal decode_one calls never broadcast).
     void decode_one_top(Active& a) {
         if (a.done) return;
+        if (dflash_on) {
+            const bool cxl = tp_leader() ? cancel_flag_set(a) : cancelled(a);
+            if (tp_leader()) a.tp_cancel = cxl;
+            const bool can_df = !cxl && spec_eligible(a) && remaining_tokens(a) >= 2u &&
+                                cfg.max_model_len > a.kv->seq_len + 2u;
+            if (can_df) {
+                const uint32_t P_c    = a.kv->seq_len;
+                const int32_t  anchor = a.toks.back();
+                const uint32_t room   = cfg.max_model_len > P_c + 1u ? cfg.max_model_len - P_c - 1u : 0u;
+                const uint32_t budget = remaining_tokens(a);
+                const uint32_t cap    = std::min({room, spec_k, budget > 0u ? budget - 1u : 0u});
+                if (cap > 0u) {
+                    const bool greedy = a.req.sampling.temperature <= 0.0f && a.req.sampling.logit_bias.empty();
+                    Qwen4DFlashProposal sprop{};
+                    const bool use_suffix = greedy && cfg.spec.dflash_suffix_bypass && !dflash_suffix_disabled() &&
+                                            dflash_leader() && dflash->try_suffix_propose(a.toks, cap, &sprop) &&
+                                            sprop.k > 0u;
+                    if (use_suffix) {
+                        const uint32_t k_suf = std::min(sprop.k, cap);
+                        const uint32_t r_suf = k_suf + 1u;
+                        if (tp_leader()) {
+                            int32_t toks[kRowsPerStepMax]{};
+                            toks[0] = anchor;
+                            for (uint32_t i = 0; i < k_suf; ++i) toks[i + 1u] = sprop.ids[i];
+                            TpStepCommand cmd = make_step_command(TpCmdKind::kStepVerify, 0, a.seq_id, P_c, toks,
+                                                                  r_suf, k_suf, r_suf);
+                            cmd.flags = (a.tp_cancel ? kTpFlagCancel : 0u) | kTpFlagDFlashSuffix;
+                            const Status ts = tp_send(cmd);
+                            if (!ts.ok()) {
+                                finish(a, FinishReason::Error, {}, ts.message);
+                                return;
+                            }
+                        }
+                        std::vector<int32_t> out;
+                        const Status st = dflash_verify_and_commit(a, sprop.ids, k_suf, /*from_suffix=*/true, &out);
+                        if (!st.ok()) {
+                            finish(a, FinishReason::Error, {}, st.message);
+                            return;
+                        }
+                        for (int32_t t : out) {
+                            if (emit(a, t)) return;
+                        }
+                        return;
+                    }
+                    uint32_t k_req = std::min(cap, spec_k);
+                    if (dflash_leader() && dflash->config().block_size >= 2u) {
+                        k_req = std::min(k_req, dflash->config().block_size - 1u);
+                    }
+                    if (k_req > 0u) {
+                        if (tp_leader()) {
+                            const int32_t t0[1] = {anchor};
+                            TpStepCommand cmd = make_step_command(TpCmdKind::kStepDraft, 0, a.seq_id, P_c, t0, 1u,
+                                                                  k_req, k_req);
+                            cmd.flags = (a.tp_cancel ? kTpFlagCancel : 0u) | (a.mtp_eligible ? kTpFlagMtpElig : 0u) |
+                                        (spec_rt.load(std::memory_order_relaxed) ? kTpFlagSpecRt : 0u);
+                            const Status ts = tp_send(cmd);
+                            if (!ts.ok()) {
+                                finish(a, FinishReason::Error, {}, ts.message);
+                                return;
+                            }
+                        }
+                        std::vector<int32_t> out;
+                        const Status st = dflash_gpu_draft_and_verify(a, k_req, &out);
+                        if (!st.ok()) {
+                            finish(a, FinishReason::Error, {}, st.message);
+                            return;
+                        }
+                        for (int32_t t : out) {
+                            if (emit(a, t)) return;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         if (tp_leader()) {
             a.tp_cancel = cancel_flag_set(a);
             const int32_t t[3] = {static_cast<int32_t>(a.seq_id), a.toks.empty() ? -1 : a.toks.back(),
@@ -4780,6 +5241,52 @@ struct Qwen4Engine::Impl {
             }
             spec_rt.store(cmd.pos0 != 0u, std::memory_order_relaxed);
             decode_batch(cands);
+        } else if (kind == TpCmdKind::kStepVerify && dflash_on) {
+            Active* a = tp_find_mirror(cmd.slot_id);
+            if (a == nullptr || a->done || a->prefilling || a->kv == nullptr) {
+                return tp_desync("dflash verify of an unknown request");
+            }
+            if (cmd.k_draft == 0u || cmd.k_draft > kMaxSpecDraft || cmd.rows != cmd.k_draft + 1u ||
+                cmd.n_tokens < cmd.rows) {
+                return tp_desync("bad dflash verify dimensions");
+            }
+            if (a->kv->seq_len != cmd.pos0 || a->toks.back() != cmd.tokens[0]) {
+                return tp_desync("dflash verify anchor / position mismatch");
+            }
+            a->tp_cancel = (cmd.flags & kTpFlagCancel) != 0u;
+            std::vector<int32_t> out;
+            const Status st = dflash_verify_and_commit(*a, cmd.tokens + 1, cmd.k_draft,
+                                                       (cmd.flags & kTpFlagDFlashSuffix) != 0u, &out);
+            if (!st.ok()) {
+                finish(*a, FinishReason::Error, {}, st.message);
+            } else {
+                for (int32_t t : out) {
+                    if (emit(*a, t)) break;
+                }
+            }
+        } else if (kind == TpCmdKind::kStepDraft && dflash_on) {
+            Active* a = tp_find_mirror(cmd.slot_id);
+            if (a == nullptr || a->done || a->prefilling || a->kv == nullptr) {
+                return tp_desync("dflash draft of an unknown request");
+            }
+            if (cmd.k_draft == 0u || cmd.k_draft > kMaxSpecDraft || cmd.n_tokens < 1u) {
+                return tp_desync("bad dflash draft dimensions");
+            }
+            if (a->kv->seq_len != cmd.pos0 || a->toks.back() != cmd.tokens[0]) {
+                return tp_desync("dflash draft anchor / position mismatch");
+            }
+            a->tp_cancel = (cmd.flags & kTpFlagCancel) != 0u;
+            a->mtp_eligible = (cmd.flags & kTpFlagMtpElig) != 0u;
+            spec_rt.store((cmd.flags & kTpFlagSpecRt) != 0u, std::memory_order_relaxed);
+            std::vector<int32_t> out;
+            const Status st = dflash_gpu_draft_and_verify(*a, cmd.k_draft, &out);
+            if (!st.ok()) {
+                finish(*a, FinishReason::Error, {}, st.message);
+            } else {
+                for (int32_t t : out) {
+                    if (emit(*a, t)) break;
+                }
+            }
         } else if (kind == TpCmdKind::kPromptLogprobs) {
             std::vector<uint8_t> payload;
             Q4_TRY(tp_recv_payload(cmd.n_tokens >= 1u ? cmd.tokens[0] : 0, &payload));
@@ -4945,7 +5452,7 @@ struct Qwen4Engine::Impl {
                         ++batchable;
                     }
                 }
-                const bool auto_batch = batchable >= 2u && Qwen4BatchDecodeRunner::batch_decode_enabled() &&
+                const bool auto_batch = !dflash_on && batchable >= 2u && Qwen4BatchDecodeRunner::batch_decode_enabled() &&
                                         mtp_auto_batch_enabled();
                 for (Active* ap : decoding_reqs) {
                     Active& a = *ap;
@@ -5024,8 +5531,9 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     if (cfg_in.kv_dtype != KVDtype::BF16) {
         return Status::Err(ErrorCode::Unsupported, "qwen4: engine supports kv_dtype bf16 only");
     }
-    if (cfg_in.spec.mode != SpecMode::Off && cfg_in.spec.mode != SpecMode::Mtp) {
-        return Status::Err(ErrorCode::Unsupported, "qwen4: spec mode must be off or mtp");
+    if (cfg_in.spec.mode != SpecMode::Off && cfg_in.spec.mode != SpecMode::Mtp &&
+        cfg_in.spec.mode != SpecMode::DFlash) {
+        return Status::Err(ErrorCode::Unsupported, "qwen4: spec mode must be off, mtp, or dflash");
     }
     if (cfg_in.tp_size != 1u && cfg_in.tp_size != kTpMaxSize) {
         return Status::Err(ErrorCode::InvalidArgument,
@@ -5051,11 +5559,25 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.mc_global = I.mc;
     // `mc` aliases I.mc: global until the weights are loaded, then this rank's local view (TP = 2).
     const Qwen4Config& mc = I.mc;
-    I.mtp_on = cfg_in.spec.mode == SpecMode::Mtp;
+    I.mtp_on    = cfg_in.spec.mode == SpecMode::Mtp;
+    I.dflash_on = cfg_in.spec.mode == SpecMode::DFlash;
     if (I.mtp_on && !mc.mtp_usable()) {
         return Status::Err(ErrorCode::InvalidArgument, "qwen4: spec mode mtp requires a bundle packed with mtp.layers.0 (not --no-mtp)");
     }
-    I.spec_k = I.mtp_on ? std::clamp<uint32_t>(cfg_in.spec.max_draft_k, 1u, kMaxSpecDraft) : 0u;
+    std::string df_path;
+    if (I.dflash_on) {
+        // DFlash2 KV ring is not snapshotted in Qwen4StateCodec yet; prefill cold to keep the ring hole-free.
+        I.cfg.enable_prefix_cache = false;
+        Q4_TRY(parse_dflash_prec(I.cfg.spec.dflash_prec, &I.dflash_prec));
+        if (!I.tp_follower()) {
+            df_path = resolve_dflash_model_path(I.cfg.spec.dflash_model_path, I.cfg.model_path);
+            if (df_path.empty()) {
+                return Status::Err(ErrorCode::InvalidArgument,
+                                   "qwen4: --spec dflash requires --dflash-model <path> (or STATOR_DFLASH_DIR or sibling Qwen4-35B-A3B-Dflash2)");
+            }
+        }
+    }
+    I.spec_k = (I.mtp_on || I.dflash_on) ? std::clamp<uint32_t>(cfg_in.spec.max_draft_k, 1u, kMaxSpecDraft) : 0u;
     I.mtp_opt.apply(Qwen4MtpOptimizer::config_from_environment(I.spec_k));
     I.V = mc.vocab; I.D = mc.hidden; I.HC = mc.hc_count; I.W = mc.hc_width();
 
@@ -5162,6 +5684,29 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
             Q4_TRY(I.alloc_dev(uint64_t(kDefaultMtpCatchupCap) * I.W * 2u, &I.slot_lookup[i].xprev_ring));
         }
     }
+    if (I.dflash_on && !I.tp_follower()) {
+        const bool df_graphs = I.cfg.enable_cuda_graphs && !dflash_graphs_disabled();
+        Q4_TRY(Qwen4DFlashDrafter::create(*I.dev, *I.stream, df_path, I.dflash_prec, nslots, df_graphs, &I.dflash));
+        const Qwen4DFlashConfig& df_cfg = I.dflash->config();
+        if (df_cfg.hidden_size != I.D) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               "qwen4 dflash: hidden_size mismatch (" + std::to_string(df_cfg.hidden_size) +
+                                   " != " + std::to_string(I.D) + ")");
+        }
+        I.dflash_num_taps = I.dflash->num_taps();
+        if (I.dflash_num_taps == 0u || df_cfg.target_layer_ids.size() != I.dflash_num_taps) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4 dflash: invalid target_layer_ids / num_taps");
+        }
+        I.dflash_tap_slot.assign(I.mc.num_layers, int8_t{-1});
+        for (uint32_t t = 0; t < I.dflash_num_taps; ++t) {
+            const uint32_t cap_layer = df_cfg.target_layer_ids[t] + 1u;
+            if (cap_layer >= I.mc.num_layers) {
+                return Status::Err(ErrorCode::InvalidArgument,
+                                   "qwen4 dflash: target_layer_id + 1 exceeds trunk num_layers");
+            }
+            I.dflash_tap_slot[cap_layer] = static_cast<int8_t>(t);
+        }
+    }
     Q4_TRY(I.init_scratch());
     Q4_TRY(I.graph_runner.init(*I.dev));
     Q4_TRY(I.batch_runner.init(*I.dev));
@@ -5206,7 +5751,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
         I.status[i].id = i;
         I.status[i].n_ctx = I.cfg.max_model_len;
     }
-    I.metrics.spec_enabled = I.mtp_on;
+    I.metrics.spec_enabled = I.mtp_on || I.dflash_on;
     I.metrics.ple_gather_seconds = 0.0;
     if (I.tp) Q4_TRY(I.tp_check_peer());
     I.tp_created = true;
@@ -5317,7 +5862,7 @@ Status Qwen4Engine::eval_prompt_logprobs(const std::vector<int32_t>& ids, uint32
 Status Qwen4Engine::set_runtime_ab_flags(bool spec_enabled, bool, float) {
     impl_->spec_rt.store(spec_enabled, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(impl_->state_mu);
-    impl_->metrics.spec_enabled = impl_->mtp_on && spec_enabled;
+    impl_->metrics.spec_enabled = (impl_->mtp_on || impl_->dflash_on) && spec_enabled;
     return Status::Ok();
 }
 
@@ -5328,7 +5873,7 @@ PrometheusSnapshot Qwen4Engine::metrics_snapshot() const {
         std::lock_guard<std::mutex> lk(I.state_mu);
         s = I.metrics;
     }
-    s.spec_enabled = I.mtp_on && I.spec_rt.load(std::memory_order_relaxed);
+    s.spec_enabled = (I.mtp_on || I.dflash_on) && I.spec_rt.load(std::memory_order_relaxed);
     s.kv_pages_used = I.mgr->pages_used();
     s.kv_pages_total = I.mgr->pages_total();
     s.ssd_cache_hits_total = I.mgr->ssd_hits_total();
@@ -5351,9 +5896,12 @@ ServerInfo Qwen4Engine::server_info() const {
     s.model_root = I.cfg.model_path;
     s.system_fingerprint = "fp_" + format::hex_encode(I.build_fp).substr(0, 12);
     s.weight_tier = I.w->has_nvfp4_experts ? "bf16+nvfp4_g16" : "bf16+fp8_block128";
-    s.draft_tier = I.mtp_on ? "mtp.layers.0" : "none";
+    s.draft_tier = I.mtp_on
+                       ? "mtp.layers.0"
+                       : (I.dflash_on ? (I.dflash_prec == DFlashPrec::Bf16 ? "dflash2-bf16" : "dflash2-nvfp4")
+                                      : "none");
     s.kv_dtype = "bf16";
-    s.spec_mode = I.mtp_on ? "mtp" : "off";
+    s.spec_mode = I.mtp_on ? "mtp" : (I.dflash_on ? "dflash" : "off");
     s.model_family = "qwen4";
     s.bundle_format_version = I.info.format_version;
     s.max_model_len = I.cfg.max_model_len;
@@ -5404,6 +5952,7 @@ EngineMemoryReport Qwen4Engine::memory_report() const noexcept {
     r.pass_rows = impl_->R;
     r.slots = static_cast<uint32_t>(impl_->states.size());
     r.spec_mtp = impl_->mtp_on;
+    r.spec_dflash = impl_->dflash_on;
     return r;
 }
 

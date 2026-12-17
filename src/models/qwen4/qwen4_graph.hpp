@@ -16,6 +16,11 @@
 //   * T = 0  : accept the longest greedy-matching prefix (G1: output is bit-identical to spec off).
 //   * T > 0  : exact rejection sampling via `st_dispatch_sample_mode_b` (Philox4x32-10, residual norm(max(0, p - q))).
 //
+// External DFlash2 speculative decoding (`SpecMode::DFlash`, v25): a 5-layer block-diffusion drafter (`Qwen4DFlashDrafter`)
+// lives on rank 0 only, ingests 5 `AttnNext` trunk taps (`target_layer_ids + 1`), proposes K <= 7 drafts (or bypasses
+// via CPU suffix lookup), runs vocab-parallel `lm_head` top-16 (on TP = 2: broadcast `[k, H]` + gather `[k, 16]` over
+// RoCEv2, merge + `select_chain` on rank 0), and verifies `[anchor, d_1..d_K]` through the exact trunk verify pass.
+//
 // v23 tensor parallelism (EngineConfig::tp_size = 1 | 2, qwen4_tp.hpp sharding contract):
 //   * TP = 1: null collective, never called; the layer bodies are compiled without any TP branch.
 //   * TP = 2: each rank holds its head / d_ff shards (half the GDN / attention heads, KV heads, MoE and shared d_ff) and
@@ -86,6 +91,7 @@ struct EngineMemoryReport {
     uint32_t pass_rows           = 0;
     uint32_t slots               = 0;
     bool     spec_mtp            = false;
+    bool     spec_dflash         = false;
 };
 
 class Qwen4Engine final : public Engine {

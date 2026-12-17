@@ -143,6 +143,7 @@ SpecMode parse_spec_mode(const std::string& s) {
     if (s == "dspark") return SpecMode::DSpark;
     if (s == "cascade") return SpecMode::Cascade;
     if (s == "mtp") return SpecMode::Mtp;
+    if (s == "dflash" || s == "dflash2") return SpecMode::DFlash;
     throw std::invalid_argument("Unknown --spec: " + s);
 }
 
@@ -260,6 +261,10 @@ struct BenchCli {
     double                mem_gib = 1.0;         // microbench copy buffer
     uint32_t              iters = 20;            // microbench timed iterations
     bool                  explicit_prefill_chunk = false;
+    bool                  explicit_non_dflash_spec = false;
+    bool                  dflash_model_flag = false;
+    uint32_t              dflash_k_raw = 0;
+    std::string           dflash_prec_raw;
 };
 
 void print_usage() {
@@ -273,7 +278,8 @@ void print_usage() {
         << "  speed        --model <bundle> [--sizes 128,1024,4096] [--gen 128] [--reps 3] [--concurrency 1,4]\n"
         << "               [--temp 0] [--seed 42] [--json-out f]\n"
         << "Engine options: --family auto|inkling2|qwen4  --tokenizer-dir <dir>  --ssd-cache-dir <dir>\n"
-        << "  --kv-dtype bf16|q8|wht_q8|wht_q4  --spec off|suffix|dspark|cascade|mtp  --spec-k <n>\n"
+        << "  --kv-dtype bf16|q8|wht_q8|wht_q4  --spec off|suffix|dspark|cascade|mtp|dflash  --spec-k <n>\n"
+        << "  --dflash-model <path> --dflash-k <1..7> --dflash-prec bf16|nvfp4 --no-dflash-suffix\n"
         << "  --prefill-chunk <n> --busy-chunk <n> --max-model-len <n> --max-num-seqs <n> --kv-budget-gb <f>\n"
         << "  --no-wire --prefault-unwired --no-graphs --no-macro-fused --strict-rows-exact --no-prefix-cache\n"
         << "Tensor parallel: --tp <1|2> --tp-rank <0|1> --tp-master <host[:port]|[v6]:port> --tp-port <port>\n"
@@ -352,10 +358,33 @@ BenchCli parse_cli(int argc, char** argv) {
         } else if (a == "--kv-dtype") {
             c.engine_cfg.kv_dtype = parse_kv_dtype(need(i, "--kv-dtype"));
         } else if (a == "--spec") {
-            c.engine_cfg.spec.mode = parse_spec_mode(need(i, "--spec"));
+            const std::string sm = need(i, "--spec");
+            c.engine_cfg.spec.mode = parse_spec_mode(sm);
+            c.explicit_non_dflash_spec = (c.engine_cfg.spec.mode != SpecMode::DFlash);
         } else if (a == "--spec-k") {
             c.engine_cfg.spec.max_draft_k =
                 std::min<uint32_t>(static_cast<uint32_t>(std::stoul(need(i, "--spec-k"))), kMaxTokensPerStep - 1u);
+        } else if (a == "--dflash-model") {
+            c.engine_cfg.spec.dflash_model_path = need(i, "--dflash-model");
+            c.dflash_model_flag = true;
+            if (!c.explicit_non_dflash_spec && c.engine_cfg.spec.mode == SpecMode::Off) {
+                c.engine_cfg.spec.mode = SpecMode::DFlash;
+            }
+        } else if (a == "--dflash-k") {
+            const uint32_t dk = static_cast<uint32_t>(std::stoul(need(i, "--dflash-k")));
+            if (dk == 0u || dk > 16u) throw std::invalid_argument("Invalid --dflash-k (must be 1..16)");
+            c.dflash_k_raw = dk;
+            c.engine_cfg.spec.max_draft_k = std::min<uint32_t>(dk, kMaxTokensPerStep - 1u);
+        } else if (a == "--dflash-prec") {
+            const std::string p = need(i, "--dflash-prec");
+            if (p != "bf16" && p != "int8" && p != "mixed" && p != "mixed32" && p != "int4" && p != "int4_g64" &&
+                p != "int4_g32" && p != "int4_g32_kp8" && p != "int4_perrow" && p != "nvfp4" && p != "nvfp4_g16") {
+                throw std::invalid_argument("Invalid --dflash-prec: " + p);
+            }
+            c.dflash_prec_raw = p;
+            c.engine_cfg.spec.dflash_prec = (p == "nvfp4_g16") ? "nvfp4" : p;
+        } else if (a == "--no-dflash-suffix") {
+            c.engine_cfg.spec.dflash_suffix_bypass = false;
         } else if (a == "--prefill-chunk") {
             c.engine_cfg.prefill_chunk = static_cast<uint32_t>(std::stoul(need(i, "--prefill-chunk")));
             c.explicit_prefill_chunk = true;
@@ -443,6 +472,9 @@ BenchCli parse_cli(int argc, char** argv) {
         } else {
             throw std::invalid_argument("Unknown flag: " + a);
         }
+    }
+    if (c.dflash_model_flag && c.explicit_non_dflash_spec) {
+        throw std::invalid_argument("--dflash-model conflicts with an explicit non-dflash --spec mode");
     }
     const EngineConfig& e = c.engine_cfg;
     if (e.tp_rank >= e.tp_size) {
@@ -1123,14 +1155,40 @@ int main(int argc, char** argv) {
         }
         if (cli.mode == "info") return run_info_mode(cli.engine_cfg.model_path);
 
-        if (!cli.explicit_prefill_chunk) {
+        {
             const ModelBackend* backend = nullptr;
             BundleInfo          binfo;
             if (ModelRegistry::resolve(cli.engine_cfg.model_path, cli.engine_cfg.family, &backend, &binfo).ok() &&
                 backend != nullptr) {
-                ModelDefaults defaults;
-                if (backend->defaults(binfo, &defaults).ok()) {
-                    cli.engine_cfg.prefill_chunk = defaults.default_prefill_chunk;
+                if (!cli.explicit_prefill_chunk) {
+                    ModelDefaults defaults;
+                    if (backend->defaults(binfo, &defaults).ok()) {
+                        cli.engine_cfg.prefill_chunk = defaults.default_prefill_chunk;
+                    }
+                }
+                if (cli.engine_cfg.spec.mode == SpecMode::DFlash) {
+                    if (backend->family() == ModelFamily::Inkling2) {
+                        // Preserve Inkling2 DFlash2 mapping (SpecMode::Cascade + STATOR_DFLASH_* env).
+                        cli.engine_cfg.spec.mode = SpecMode::Cascade;
+                        ::setenv("STATOR_DFLASH_MODE", "dflash", 1);
+                        if (!cli.engine_cfg.spec.dflash_model_path.empty()) {
+                            ::setenv("STATOR_DFLASH_DIR", cli.engine_cfg.spec.dflash_model_path.c_str(), 1);
+                        }
+                        if (cli.dflash_k_raw > 0u) {
+                            const std::string ks = std::to_string(cli.dflash_k_raw);
+                            ::setenv("STATOR_DFLASH_K", ks.c_str(), 1);
+                        }
+                        if (!cli.dflash_prec_raw.empty()) {
+                            ::setenv("STATOR_DFLASH_PREC", cli.dflash_prec_raw.c_str(), 1);
+                        }
+                    } else if (backend->family() == ModelFamily::Qwen4) {
+                        if (!cli.dflash_prec_raw.empty() && cli.engine_cfg.spec.dflash_prec != "bf16" &&
+                            cli.engine_cfg.spec.dflash_prec != "nvfp4") {
+                            std::cerr << "Invalid --dflash-prec for qwen4 (expected bf16|nvfp4): "
+                                      << cli.dflash_prec_raw << "\n";
+                            return 2;
+                        }
+                    }
                 }
             }
         }

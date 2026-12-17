@@ -71,14 +71,15 @@ void print_usage(const char* argv0) {
         "  --prefault-unwired          Pre-fault unwired slabs (e.g. Qwen4 PLE) at startup (env STATOR_PREFAULT_UNWIRED)\n"
         "\n"
         "Speculative Decoding:\n"
-        "  --spec <mode>               off|suffix|dspark|cascade|mtp|dflash|dflash-tree|dflash-chain (default: family default)\n"
+        "  --spec <mode>               off|suffix|dspark|cascade|mtp|dflash|dflash2|dflash-tree|dflash-chain (default: family default)\n"
         "  --draft-tier <tier>         bf16|fp8|nvfp4 (Inkling2 only; default: bf16)\n"
-        "  --spec-k <N>                Max draft tokens (<= 7 for DSpark, <= 16 for DFlash2; default: 7)\n"
-        "  --dflash-model <path>       Explicit DFlash2 directory/bundle override (Inkling2 only)\n"
-        "  --dflash-k <N>              Max DFlash2 block-diffusion draft tokens (1..16)\n"
-        "  --dflash-prec <prec>        DFlash2 weight precision: bf16|int8|mixed|int4|int4_g32|nvfp4 (default: int4_g32)\n"
-        "  --dflash-tree [0|1]         Enable/disable DFlash2 multi-branch tree verification (env: STATOR_DFLASH_TREE)\n"
+        "  --spec-k <N>                Max draft tokens (<= 7 for DSpark/MTP/Qwen4-DFlash2, <= 16 for Inkling2-DFlash2; default: 7)\n"
+        "  --dflash-model <path>       Explicit DFlash2 directory/bundle override (Inkling2 / Qwen4)\n"
+        "  --dflash-k <N>              Max DFlash2 block-diffusion draft tokens (1..7 for Qwen4, 1..16 for Inkling2)\n"
+        "  --dflash-prec <prec>        DFlash2 weight precision: bf16|nvfp4 (Qwen4 default: nvfp4) or int8|mixed|int4|int4_g32 (Inkling2)\n"
+        "  --dflash-tree [0|1]         Enable/disable DFlash2 multi-branch tree verification (Inkling2; env: STATOR_DFLASH_TREE)\n"
         "  --no-dflash-tree            Disable DFlash2 tree verification (force linear chain)\n"
+        "  --no-dflash-suffix          Disable Qwen4 DFlash2 prompt-lookup/suffix bypass\n"
         "  --spec-cut <adaptive|float> Adaptive cutoff or fixed probability threshold (default: adaptive)\n"
         "  --no-head-screen            Disable greedy FP8 unembed screen\n"
         "\n"
@@ -203,6 +204,7 @@ const char* spec_mode_name(stator::SpecMode m) {
         case stator::SpecMode::DSpark:     return "dspark";
         case stator::SpecMode::Cascade:    return "cascade";
         case stator::SpecMode::Mtp:        return "mtp";
+        case stator::SpecMode::DFlash:     return "dflash";
     }
     return "?";
 }
@@ -297,6 +299,9 @@ int main(int argc, char** argv) {
     stator::ModelFamily forced_family = stator::ModelFamily::Unknown;
     std::string draft_tier_name;
     bool dflash_requested = false;
+    bool dflash_tree_explicit_on = false;
+    bool dflash_model_flag = false;
+    bool explicit_non_dflash_spec = false;
     uint32_t pending_spec_k = 0;
     bool has_pending_spec_k = false;
     bool tp_port_set = false;  // a rendezvous port came from --tp-port or --tp-master host:port
@@ -375,28 +380,37 @@ int main(int argc, char** argv) {
             if (val == "off" || val == "none") {
                 engine_cfg.spec.mode = stator::SpecMode::Off;
                 dflash_requested = false;
+                explicit_non_dflash_spec = true;
             } else if (val == "suffix" || val == "suffix-only") {
                 engine_cfg.spec.mode = stator::SpecMode::SuffixOnly;
                 dflash_requested = false;
+                explicit_non_dflash_spec = true;
             } else if (val == "dspark") {
                 engine_cfg.spec.mode = stator::SpecMode::DSpark;
                 dflash_requested = false;
+                explicit_non_dflash_spec = true;
             } else if (val == "cascade") {
                 engine_cfg.spec.mode = stator::SpecMode::Cascade;
                 dflash_requested = false;
+                explicit_non_dflash_spec = true;
             } else if (val == "mtp") {
                 engine_cfg.spec.mode = stator::SpecMode::Mtp;
                 dflash_requested = false;
+                explicit_non_dflash_spec = true;
             } else if (val == "dflash" || val == "dflash2" || val == "dflash-cascade") {
                 engine_cfg.spec.mode = stator::SpecMode::Cascade;
                 dflash_requested = true;
+                explicit_non_dflash_spec = false;
             } else if (val == "dflash-tree" || val == "dflash2-tree" || val == "tree") {
                 engine_cfg.spec.mode = stator::SpecMode::Cascade;
                 dflash_requested = true;
+                dflash_tree_explicit_on = true;
+                explicit_non_dflash_spec = false;
                 launch_meta.dflash_tree = 1;
             } else if (val == "dflash-chain" || val == "dflash2-chain") {
                 engine_cfg.spec.mode = stator::SpecMode::Cascade;
                 dflash_requested = true;
+                explicit_non_dflash_spec = false;
                 launch_meta.dflash_tree = 0;
             } else {
                 fmt::print(stderr, "Error: unknown --spec mode: {}\n", val);
@@ -414,20 +428,26 @@ int main(int argc, char** argv) {
             if (tval.empty() || tval == "1" || tval == "true" || tval == "on" || tval == "yes") {
                 launch_meta.dflash_tree = 1;
                 dflash_requested = true;
+                dflash_tree_explicit_on = true;
                 if (engine_cfg.spec.mode == stator::SpecMode::Off) {
                     engine_cfg.spec.mode = stator::SpecMode::Cascade;
                 }
                 explicit_flags.spec = true;
             } else if (tval == "0" || tval == "false" || tval == "off" || tval == "no") {
                 launch_meta.dflash_tree = 0;
+                dflash_tree_explicit_on = false;
             } else {
                 fmt::print(stderr, "Error: invalid --dflash-tree value (expected 0|1): {}\n", tval);
                 return 2;
             }
         } else if (flag == "--no-dflash-tree") {
             launch_meta.dflash_tree = 0;
+            dflash_tree_explicit_on = false;
+        } else if (flag == "--no-dflash-suffix") {
+            engine_cfg.spec.dflash_suffix_bypass = false;
         } else if (flag == "--dflash-model") {
             if (!next_val(i, flag, eq_val, &launch_meta.dflash_model)) return 2;
+            dflash_model_flag = true;
             dflash_requested = true;
             if (engine_cfg.spec.mode == stator::SpecMode::Off) {
                 engine_cfg.spec.mode = stator::SpecMode::Cascade;
@@ -665,6 +685,7 @@ int main(int argc, char** argv) {
     }
     const std::string family_name(backend->family_name());
     const bool is_inkling2 = (backend->family() == stator::ModelFamily::Inkling2);
+    const bool is_qwen4    = (backend->family() == stator::ModelFamily::Qwen4);
     engine_cfg.family = backend->family();
 
     // ------------------------------------------------------------------------------------------------
@@ -689,8 +710,42 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------------------------------
     // 4. Validate against the family (fail fast, listing the supported set)
     // ------------------------------------------------------------------------------------------------
+    if (is_qwen4 && dflash_model_flag && explicit_non_dflash_spec) {
+        fmt::print(stderr, "Error: --dflash-model conflicts with --spec {}\n",
+                   spec_mode_name(engine_cfg.spec.mode));
+        return 2;
+    }
+    if (dflash_requested && is_qwen4) {
+        if (dflash_tree_explicit_on) {
+            fmt::print(stderr, "Error: --spec dflash-tree / --dflash-tree are not supported for family {} "
+                               "(use --spec dflash or --spec dflash-chain)\n", family_name);
+            return 2;
+        }
+        engine_cfg.spec.mode = stator::SpecMode::DFlash;
+        if (!launch_meta.dflash_model.empty()) {
+            engine_cfg.spec.dflash_model_path = launch_meta.dflash_model;
+        }
+        if (launch_meta.dflash_prec.empty()) {
+            launch_meta.dflash_prec = "nvfp4";
+        } else if (launch_meta.dflash_prec == "nvfp4_g16") {
+            launch_meta.dflash_prec = "nvfp4";
+        } else if (launch_meta.dflash_prec != "bf16" && launch_meta.dflash_prec != "nvfp4") {
+            fmt::print(stderr, "Error: --dflash-prec {} is not supported for family {} (supported: bf16, nvfp4)\n",
+                       launch_meta.dflash_prec, family_name);
+            return 2;
+        }
+        engine_cfg.spec.dflash_prec = launch_meta.dflash_prec;
+        if (launch_meta.dflash_k > 0) {
+            launch_meta.dflash_k = std::clamp<uint32_t>(launch_meta.dflash_k, 1u, kMaxDraftK);
+            engine_cfg.spec.max_draft_k = launch_meta.dflash_k;
+        } else if (!has_pending_spec_k) {
+            engine_cfg.spec.max_draft_k = kMaxDraftK;
+            launch_meta.dflash_k = kMaxDraftK;
+        }
+        launch_meta.dflash_tree = 0; // Qwen4 DFlash2 uses linear chain verification
+    }
     const auto spec_bit = 1u << static_cast<uint32_t>(engine_cfg.spec.mode);
-    if (dflash_requested && !is_inkling2) {
+    if (dflash_requested && !is_inkling2 && !is_qwen4) {
         fmt::print(stderr, "Error: --spec dflash / --dflash-* are not supported for family {} (supported --spec: {})\n",
                    family_name, list_supported(defaults.supported_spec_mask, true));
         return 2;
@@ -722,18 +777,27 @@ int main(int argc, char** argv) {
     }
 
     if (has_pending_spec_k) {
-        if (!dflash_requested && pending_spec_k > kMaxDraftK) {
+        if ((!dflash_requested || is_qwen4) && pending_spec_k > kMaxDraftK) {
             fmt::print(stderr, "Error: invalid --spec-k (must be 0..{}): {}\n", kMaxDraftK, pending_spec_k);
             return 2;
         }
-        engine_cfg.spec.max_draft_k = std::min<uint32_t>(pending_spec_k, kMaxDraftK);
-        if (dflash_requested && launch_meta.dflash_k == 0) {
-            launch_meta.dflash_k = pending_spec_k;
+        if (dflash_requested && is_qwen4) {
+            if (launch_meta.dflash_k == 0) {
+                const uint32_t clamped = std::clamp<uint32_t>(pending_spec_k, 1u, kMaxDraftK);
+                engine_cfg.spec.max_draft_k = clamped;
+                launch_meta.dflash_k = clamped;
+            }
+            // If --dflash-k was also given, keep both engine_cfg.spec.max_draft_k and launch_meta.dflash_k synced to it.
+        } else {
+            engine_cfg.spec.max_draft_k = std::min<uint32_t>(pending_spec_k, kMaxDraftK);
+            if (dflash_requested && launch_meta.dflash_k == 0) {
+                launch_meta.dflash_k = pending_spec_k;
+            }
         }
     }
 
-    // Forward explicit DFlash2 CLI overrides to Inkling2Backend via env; all DFlash2 discovery lives in Inkling2Backend.
-    if (dflash_requested) {
+    // Forward explicit DFlash2 CLI overrides to Inkling2Backend via env; Qwen4 consumes EngineConfig::spec directly.
+    if (dflash_requested && is_inkling2) {
         ::setenv("STATOR_DFLASH_MODE", "dflash", 1);
         if (!launch_meta.dflash_model.empty()) {
             ::setenv("STATOR_DFLASH_DIR", launch_meta.dflash_model.c_str(), 1);
@@ -750,7 +814,7 @@ int main(int argc, char** argv) {
         } else if (launch_meta.dflash_tree == 0) {
             ::setenv("STATOR_DFLASH_TREE", "0", 1);
         }
-    } else {
+    } else if (!dflash_requested) {
         ::unsetenv("STATOR_DFLASH_MODE");
         if (launch_meta.dflash_tree == 0) {
             ::setenv("STATOR_DFLASH_TREE", "0", 1);

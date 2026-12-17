@@ -622,6 +622,49 @@ Status qw4_tp_draft_top2_allreduce(CollectiveBackend& comm, CudaStream& stream, 
 bool tp2_headscreen_v24_enabled() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------
+// v25 TP = 2 DFlash2 collectives: hidden-state broadcast (rank 0 -> all ranks) + per-rank lm_head top-16 gather
+// ---------------------------------------------------------------------------------------------------------------
+// Both helpers transport raw bit patterns over CollectiveBackend::all_gather_bf16 (no arithmetic, zero host sync,
+// CUDA-Graph capturable). tp_size == 1: no collective call.
+inline constexpr uint32_t kTpDFlashTopK              = 16u;
+inline constexpr uint64_t kTpDFlashStatusTrailerBytes = 16u;  // 16 B aligned per-rank status trailer (u32 ok flag + pad)
+inline constexpr uint64_t tp_dflash_top16_pack_bytes(uint32_t rows) noexcept {
+    // Per rank: rows * 16 * sizeof(int32_t) ids + rows * 16 * sizeof(float) vals (128 B/row) + 16 B status trailer.
+    return uint64_t(rows) * kTpDFlashTopK * 8u + kTpDFlashStatusTrailerBytes;
+}
+inline constexpr uint64_t tp_dflash_top16_gathered_bytes(uint32_t tp_size, uint32_t rows) noexcept {
+    return uint64_t(tp_size) * tp_dflash_top16_pack_bytes(rows);
+}
+
+// Broadcast rank 0's BF16 [rows, D] DFlash2 final-normed hidden rows to every rank (<= 28 KiB for rows <= 7).
+// tp_size == 1: *out_h aliases local_h; tp_size == 2: *out_h is rank 0's block inside gathered [0, rows*D*2).
+struct TpDFlashBroadcastHArgs {
+    BufferView local_h;   // BF16 [rows, D] (populated on rank 0; scratch on rank 1)
+    BufferView gathered;  // BF16 [tp_size, rows, D] (tp_size > 1)
+    uint32_t   rows = 1;
+};
+Status qw4_tp_dflash_broadcast_h(CollectiveBackend& comm, CudaStream& stream, const Qwen4TpLayout& L,
+                                 const TpDFlashBroadcastHArgs& a, BufferView* out_h);
+
+// Gather each rank's lm_head top-16 candidates (ids I32 [rows, 16], vals F32 [rows, 16], <= 912 B/rank for rows <= 7)
+// plus an optional 16 B status trailer (so rank 0 observes asymmetric rank-1 failures before broadcasting the proposal).
+// Packs [ids | vals | status] into `packed` and all-gathers into `gathered`; outputs rank-0 and rank-1 views.
+struct TpDFlashGatherTop16Args {
+    BufferView local_ids;     // I32 [rows, 16]
+    BufferView local_vals;    // F32 [rows, 16]
+    BufferView local_status;  // optional >= kTpDFlashStatusTrailerBytes (device/mapped); invalid => all-1s (OK)
+    BufferView packed;        // scratch >= tp_dflash_top16_pack_bytes(rows) (tp_size > 1)
+    BufferView gathered;      // scratch >= tp_dflash_top16_gathered_bytes(tp_size, rows) (tp_size > 1)
+    uint32_t   rows = 1;
+};
+struct TpDFlashGatheredTop16 {
+    BufferView ids0, vals0, status0;
+    BufferView ids1, vals1, status1;
+};
+Status qw4_tp_dflash_gather_top16(CollectiveBackend& comm, CudaStream& stream, const Qwen4TpLayout& L,
+                                  const TpDFlashGatherTop16Args& a, TpDFlashGatheredTop16* out);
+
+// ---------------------------------------------------------------------------------------------------------------
 // Lockstep step command (rank 0 -> every rank, once per engine step, over CollectiveBackend::broadcast_bytes)
 // ---------------------------------------------------------------------------------------------------------------
 enum class TpCmdKind : uint32_t {

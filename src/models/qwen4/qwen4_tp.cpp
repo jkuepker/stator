@@ -814,6 +814,74 @@ Status qw4_tp_draft_top2_allreduce(CollectiveBackend& comm, CudaStream& s, const
 bool tp2_headscreen_v24_enabled() noexcept { return !qw4_env_flag_set("STATOR_NO_V24_TP2_HEADSCREEN"); }
 
 // =================================================================================================================
+// v25 TP = 2 DFlash2 collectives
+// =================================================================================================================
+Status qw4_tp_dflash_broadcast_h(CollectiveBackend& comm, CudaStream& s, const Qwen4TpLayout& L,
+                                 const TpDFlashBroadcastHArgs& a, BufferView* out_h) {
+    if (out_h == nullptr) return inval("dflash_broadcast_h: null out_h");
+    QW4TPC_TRY(check_comm(comm, L, "dflash_broadcast_h"));
+    if (a.rows == 0u || a.rows > kMaxSpecDraft) return inval("dflash_broadcast_h: rows must be in 1..kMaxSpecDraft");
+    if (L.hidden == 0u) return inval("dflash_broadcast_h: hidden == 0");
+    const uint64_t bytes = uint64_t(a.rows) * L.hidden * 2u;
+    if (!a.local_h.valid() || a.local_h.size < bytes) return inval("dflash_broadcast_h: local_h view too small");
+    if (L.tp_size == 1u) {
+        *out_h = a.local_h.slice(0, bytes);
+        return Status::Ok();
+    }
+    if (!a.gathered.valid() || a.gathered.size < uint64_t(L.tp_size) * bytes) {
+        return inval("dflash_broadcast_h: gathered view too small");
+    }
+    QW4TPC_TRY(comm.all_gather_bf16(a.local_h.slice(0, bytes), a.gathered, bytes / 2u, s));
+    *out_h = a.gathered.slice(0, bytes);  // rank 0's block
+    return Status::Ok();
+}
+
+Status qw4_tp_dflash_gather_top16(CollectiveBackend& comm, CudaStream& s, const Qwen4TpLayout& L,
+                                  const TpDFlashGatherTop16Args& a, TpDFlashGatheredTop16* out) {
+    if (out == nullptr) return inval("dflash_gather_top16: null out");
+    QW4TPC_TRY(check_comm(comm, L, "dflash_gather_top16"));
+    if (a.rows == 0u || a.rows > kMaxSpecDraft) return inval("dflash_gather_top16: rows must be in 1..kMaxSpecDraft");
+    const uint64_t half       = uint64_t(a.rows) * kTpDFlashTopK * 4u;
+    const uint64_t pack_bytes = half * 2u + kTpDFlashStatusTrailerBytes;
+    if (!a.local_ids.valid() || a.local_ids.size < half) return inval("dflash_gather_top16: local_ids view too small");
+    if (!a.local_vals.valid() || a.local_vals.size < half) return inval("dflash_gather_top16: local_vals view too small");
+    if (L.tp_size == 1u) {
+        out->ids0    = a.local_ids.slice(0, half);
+        out->vals0   = a.local_vals.slice(0, half);
+        out->status0 = a.local_status;
+        out->ids1    = BufferView{};
+        out->vals1   = BufferView{};
+        out->status1 = BufferView{};
+        return Status::Ok();
+    }
+    if (!a.packed.valid() || a.packed.size < pack_bytes) return inval("dflash_gather_top16: packed view too small");
+    if (!a.gathered.valid() || a.gathered.size < uint64_t(L.tp_size) * pack_bytes) {
+        return inval("dflash_gather_top16: gathered view too small");
+    }
+    if (a.local_status.valid() && a.local_status.size < kTpDFlashStatusTrailerBytes) {
+        return inval("dflash_gather_top16: local_status view too small");
+    }
+    QW4TPC_TRY(s.copy_d2d_async(a.packed.slice(0, half), a.local_ids.slice(0, half), half));
+    QW4TPC_TRY(s.copy_d2d_async(a.packed.slice(half, half), a.local_vals.slice(0, half), half));
+    if (a.local_status.valid()) {
+        QW4TPC_TRY(s.copy_d2d_async(a.packed.slice(2u * half, kTpDFlashStatusTrailerBytes),
+                                    a.local_status.slice(0, kTpDFlashStatusTrailerBytes),
+                                    kTpDFlashStatusTrailerBytes));
+    } else {
+        QW4TPC_TRY(s.memset_async(a.packed.slice(2u * half, kTpDFlashStatusTrailerBytes), 1,
+                                  kTpDFlashStatusTrailerBytes));
+    }
+    QW4TPC_TRY(comm.all_gather_bf16(a.packed.slice(0, pack_bytes), a.gathered, pack_bytes / 2u, s));
+    out->ids0    = a.gathered.slice(0, half);
+    out->vals0   = a.gathered.slice(half, half);
+    out->status0 = a.gathered.slice(2u * half, kTpDFlashStatusTrailerBytes);
+    out->ids1    = a.gathered.slice(pack_bytes, half);
+    out->vals1   = a.gathered.slice(pack_bytes + half, half);
+    out->status1 = a.gathered.slice(pack_bytes + 2u * half, kTpDFlashStatusTrailerBytes);
+    return Status::Ok();
+}
+
+// =================================================================================================================
 // Lockstep step command
 // =================================================================================================================
 uint64_t tp_step_checksum(const TpStepCommand& cmd) noexcept {

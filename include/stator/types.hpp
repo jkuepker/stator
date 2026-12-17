@@ -67,6 +67,8 @@ enum class SpecMode : uint8_t {
     DSpark     = 2,
     Cascade    = 3,
     Mtp        = 4,  // Qwen4 built-in 1-layer MTP drafter
+    // Contract addition (v25): family-agnostic DFlash2 speculative mode (Qwen4 external drafter).
+    DFlash     = 5,  // Qwen4 external DFlash2 block-diffusion drafter
 };
 
 enum class FinishReason : uint8_t {
@@ -126,8 +128,12 @@ struct SpecConfig {
     uint32_t suffix_min_ngram       = 6;
     uint32_t suffix_confident_match = 24;
     uint32_t suffix_max_k           = 16;
-    uint32_t suffix_cooldown_steps  = 16;
-    bool     enable_head_screen     = true;
+    uint32_t    suffix_cooldown_steps  = 16;
+    bool        enable_head_screen     = true;
+    // Contract addition (v25): DFlash2 drafter path, weight precision ("bf16"|"nvfp4"), and suffix-bypass toggle.
+    std::string dflash_model_path;
+    std::string dflash_prec            = "nvfp4";
+    bool        dflash_suffix_bypass   = true;
 };
 
 struct EngineConfig {
