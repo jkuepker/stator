@@ -6463,7 +6463,7 @@ Status Qwen4Engine::eval_prompt_logprobs(const std::vector<int32_t>& ids, uint32
 Status Qwen4Engine::set_runtime_ab_flags(bool spec_enabled, bool, float) {
     impl_->spec_rt.store(spec_enabled, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(impl_->state_mu);
-    impl_->metrics.spec_enabled = impl_->mtp_on && spec_enabled;
+    impl_->metrics.spec_enabled = (impl_->mtp_on || impl_->solospec_on) && spec_enabled;
     return Status::Ok();
 }
 
@@ -6474,7 +6474,7 @@ PrometheusSnapshot Qwen4Engine::metrics_snapshot() const {
         std::lock_guard<std::mutex> lk(I.state_mu);
         s = I.metrics;
     }
-    s.spec_enabled = I.mtp_on && I.spec_rt.load(std::memory_order_relaxed);
+    s.spec_enabled = (I.mtp_on || I.solospec_on) && I.spec_rt.load(std::memory_order_relaxed);
     s.kv_pages_used = I.mgr->pages_used();
     s.kv_pages_total = I.mgr->pages_total();
     s.ssd_cache_hits_total = I.mgr->ssd_hits_total();

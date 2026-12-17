@@ -217,6 +217,17 @@ int main() {
     eng_ss_peft->start();
     eng_ss_synth->start();
 
+    // Regression: Prometheus spec_enabled must be false when off and true when SoloSpec is active.
+    if (eng_off->metrics_snapshot().spec_enabled || !eng_ss_peft->metrics_snapshot().spec_enabled ||
+        !eng_ss_synth->metrics_snapshot().spec_enabled) {
+        std::fprintf(stderr, "FAIL: Prometheus metrics_snapshot().spec_enabled mismatch\n");
+        eng_off->stop();
+        eng_ss_peft->stop();
+        eng_ss_synth->stop();
+        fs::remove_all(work);
+        return 1;
+    }
+
     // Prompt 1: short dense QSA crossing into sparse QSA (len 6 -> gen 32 crosses multiple 4-tok QSA groups!);
     // Prompt 2: starts deep in sparse QSA (len 38 > 8*4=32);
     // Prompt 3-4: misaligned QSA group boundaries (len 9, len 15) exercising multi-group off-chain QSA recompress.
