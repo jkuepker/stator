@@ -21,10 +21,11 @@ import hashlib
 import json
 import sys
 import time
+import types
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 MASK_TOKEN_ID = 248077
 
@@ -216,6 +217,23 @@ def post_json(url: str, payload: dict, timeout_s: float = 600.0) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def load_tokenizer(tok_path: str) -> Any:
+    """Load Qwen4Tokenizer directly when `tokenization_qwen4.py` is present (avoids `transformers`
+    static `check_imports` failing on optional `xgrammar`), else fall back to `AutoTokenizer`."""
+    tp = Path(tok_path)
+    if (tp / "tokenization_qwen4.py").is_file():
+        pkg_name = "_stator_qwen4_tok_pkg"
+        if pkg_name not in sys.modules:
+            pkg = types.ModuleType(pkg_name)
+            pkg.__path__ = [str(tp)]  # type: ignore[attr-defined]
+            sys.modules[pkg_name] = pkg
+        mod = __import__(f"{pkg_name}.tokenization_qwen4", fromlist=["Qwen4Tokenizer"])
+        return mod.Qwen4Tokenizer.from_pretrained(str(tp))
+    from transformers import AutoTokenizer  # local offline tooling only
+
+    return AutoTokenizer.from_pretrained(tok_path, trust_remote_code=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Generate exact greedy SoloSpec corpus from stator-serve.")
     ap.add_argument("--base-url", default="http://127.0.0.1:8091")
@@ -241,9 +259,7 @@ def main() -> int:
     if args.prompts is None and args.builtin_prompts <= 0:
         ap.error("Specify either --prompts <file> or --builtin-prompts <N>.")
 
-    from transformers import AutoTokenizer  # local offline tooling only
-
-    tok = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
+    tok = load_tokenizer(args.tokenizer)
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
     # Resume support: count already-written records & tokens.
@@ -310,6 +326,9 @@ def main() -> int:
             return None
         text = resp["choices"][0]["text"]
         comp_ids = tok.encode(text, add_special_tokens=False)
+        if resp["choices"][0].get("finish_reason") == "stop" and getattr(tok, "eos_id", None) is not None:
+            if not comp_ids or comp_ids[-1] != int(tok.eos_id):
+                comp_ids.append(int(tok.eos_id))
         if len(comp_ids) < args.min_completion_tokens or args.mask_token_id in comp_ids:
             return None
         return {
