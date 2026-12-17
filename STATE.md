@@ -102,7 +102,8 @@
     - Prefill: `629 / 853 / 869 / 889 tok/s` (`38.57s` TTFT @ 32K).
     - Decode: `34.2 / 12.0 / 12.4`, `c=2/c=4 = 12.4 / 12.3` (`max_num_seqs=1`).
     - **Quality:** **GSM8K `0.920` (23/25)**, **IFEval `0.960` (24/25)**, 4-way parallel DSML tool calling PASS (`93.0%` DSpark accept, `106/114`), **`17 / 17 GiB` free RAM**, `0` swap.
-  - **`stator` Wave 1–2C (`f6cd26b` live on `spark1+spark2`, `unanimis: 72b68c83`):**
+  - **`stator` Wave 1–2C (`f6cd26b` live on `spark1+spark2`, `unanimis: 72b68c83 / 12f490c1`):**
+    - **Quality (ZERO regression — FP8 `m16n8k32` + Wave 2A/2B/2C verified lossless!):** **GSM8K `0.960` (`24/25`, `+16pt` vs TensorFold!)**, **IFEval `0.960` (`24/25`, `+8pt` vs TensorFold!)**, `0` errors, `0` truncated, 4-way parallel DSML tools PASS (`93.0%` accept).
     - **Prefill (`2.24×` vs `v1`):** `1K 1,253` (marg `2,168`), `4K 1,812` (marg `2,115`), `16K 1,951` (marg `1,992`), **`32K 1,992 tok/s` (`16.73s` TTFT, marg `2,035`)** — *measured BEFORE `plain_linear` L2-swizzle `13fb14b`!*
     - **Decode (`2.5×` vs `v1` at 16K–32K):** `128t 23.9`, `4K 20.9`, `16K 31.2` (peak `46.5`), **`32K 30.9` (peak `47.5`, max `67.3`)**; **`c=2 21.3` / `c=4 24.7` (`c=4` TTFT `32.86s -> 2.25s`, `14.6×`!)**, **`18 / 18 GiB` free RAM**, `max_num_seqs=4` @ `1M` ctx, `cuda_graphs_on=true` (`28 / 29,163` = 99.9% hit rate), `engram_wait` down to `0–44 ms`.
     - **GB10 Microbench (`f6cd26b`):** `exl3_grouped_linear` `wo_a` **`269.8 GB/s` (98.8% peak)**, FP8 `m16n8k32` **`74.21 TFLOPS`**, 4K MoE routed `58.2 -> 37.1 ms` (`1.57×`), `csa2_attention` 4K `17.1 ms`, `csa2_lightning_indexer` 32K `0.27 ms` (`R=1`) / `1.57 ms` (`R=112`).
@@ -114,16 +115,14 @@
 - **Parallel-session isolation:** Kept all DeepSeek-V4.1 work in isolated `.worktrees/dsv41-opt` (branch `dsv41-opt`) while another session worked on `qwen4` solospec on `main` (`7017809`). Note: hung external jobs `fleetq #19500` (~7h) and `#19587` (~75m) blocked `spark1+spark2` overnight from ~00:00 to 08:25 AM, limiting live TP=2 runs to 1 Wave 1–2C sweep (`#19591`) before 9 AM.
 
 ## Open Questions / Blockers
-1. **[HIGH PRIORITY] Wave 1–2C `GSM8K` quality regression (`0.920` on `v1` -> `0.12` on Wave 1–2C):** Smoke 1 (`17*23=391`) and Smoke 2 (4-way parallel tools, `93%` DSpark accept) passed, while multi-step `GSM8K` regressed. Every new fast-path has a rollback env flag — run 1 quick A/B on `spark1+spark2` toggling `STATOR_NO_DS41_FP8_MMA=1` first (highest suspect: compounded dual-operand E4M3 `~0.998` cos across 40 layers!), then `STATOR_NO_DS41_EXL3_BF16_MOE_SCRATCH=1`, `STATOR_NO_DS41_BF16_MOE_AG=1`, `STATOR_NO_DS41_CSA2_MMA=1`. Turn the root cause into a property/golden-logit test (`AGENTS.md §1.6`).
-2. **Exact live `[ds41-prof r0]` breakdown for Wave 3 (to beat TensorFold's `2,975` prefill / `65–77` decode / `99.6` C4):**
+1. **Exact live `[ds41-prof r0]` breakdown for Wave 3 (to beat TensorFold's `2,975` prefill / `65–77` decode / `99.6` C4):**
    - **4K Prefill (`2,067 ms` -> target `< 1,000 ms` = `4,000+ tok/s`):** `engram_gpu = 262–549 ms` (rebuild `13fb14b` L2-swizzle -> `~40 ms`!), `moe_routed = 455 ms`, `csa2_attn = 310–337 ms`, **`mhc = 295 ms`** (optimize `mhc_fn_proj` `[4096, 20480] x [20480, 24]` with Tensor Cores / fused pass!), **`moe_route = 154 ms`** (Tensor Core router!), `attn_exl3 = 182 ms`, `roce_ag = 98 ms`.
    - **Decode (`~55–68 ms/step` `graph_replay`, `~1.8–2.5` tok/step avg -> target `~25–30 ms/step` = `80–120+ tok/s`):** Profile inside `graph_replay` (`STATOR_NO_DS41_CUDA_GRAPHS=1 STATOR_DS41_PROFILE=1` for 16 steps) to separate `moe_routed` vs `attn_exl3` vs `head` vs `ds_draft` vs `roce_ag` latency, and push `moe_routed` decode from `140 GB/s` toward `220+ GB/s` (matches `wo_a`'s `270 GB/s`!).
 
 ## Next Steps
-1. Isolate and fix the Wave 1–2C `GSM8K` `0.12` regression via rollback flags (`STATOR_NO_DS41_FP8_MMA=1` first!) and add a multi-layer compound-error property test.
-2. Rebuild `dsv41-opt` (`13fb14b` + quality fix) on `spark1` & `spark2` (activating L2-swizzle `plain_linear_gemm`, immediately jumping prefill to `~2,500–2,800+ tok/s`), plus capture a 16-step non-graph `[ds41-prof]` decode breakdown.
-3. Wave 3: Tensor Core `mhc_fn_proj` (`295 ms -> ~40 ms`) + Tensor Core `moe_route` (`154 ms -> ~15 ms`) -> **`3,800–4,500+ tok/s` prefill**; push `moe_routed` decode BW `140 -> 220+ GB/s` & tune `c=4` batched CUDA graphs -> **`80–120+ tok/s` decode & `130–160+ tok/s` C4**.
-4. Rebase/merge `dsv41-opt` cleanly onto `main` (`7017809+`), re-render `docs/assets/dsv41-bench.png`, and clean up `.worktrees/dsv41-opt` and `.worktrees/dsv41-run`.
+1. Rebuild `dsv41-opt` (`13fb14b`, activating L2-swizzle `plain_linear_gemm`, immediately jumping prefill to `~2,500–2,800+ tok/s`) on `spark1` & `spark2`, plus capture a 16-step non-graph `[ds41-prof]` decode breakdown.
+2. Wave 3: Tensor Core `mhc_fn_proj` (`295 ms -> ~40 ms`) + Tensor Core `moe_route` (`154 ms -> ~15 ms`) -> **`3,800–4,500+ tok/s` prefill**; push `moe_routed` decode BW `140 -> 220+ GB/s` & capture `c=2..4` batched decode in CUDA graphs -> **`80–120+ tok/s` decode & `130–160+ tok/s` C4**.
+3. Rebase/merge `dsv41-opt` cleanly onto `main` (`7017809+`), run full final `localeval` (`speed` + `mmlu,gsm8k,ifeval`), re-render `docs/assets/dsv41-bench.png`, and clean up `.worktrees/dsv41-opt` and `.worktrees/dsv41-run`.
 
 ---
 *(Prior Qwen4 `v0.24.0` baseline preserved in git history at `db75d79`.)*

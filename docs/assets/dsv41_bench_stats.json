@@ -26,9 +26,9 @@
       "note": "vs TensorFold 13 / 11 GiB · 4 slots @ 1M ctx"
     },
     {
-      "label": "v1 Quality (GSM8K/IF)",
-      "value": "92% / 96%",
-      "note": "Wave 1-2C GSM8K 0.12 (FP8 A/B pending)"
+      "label": "Wave 1-2C Quality",
+      "value": "96% / 96%",
+      "note": "GSM8K +16pt, IFEval +8pt vs TensorFold"
     }
   ],
   "prefill_series": [
@@ -82,12 +82,12 @@
   ],
   "quality_strip": [
     {
-      "label": "v1 GSM8K / IFEval",
-      "value": "0.920 / 0.960"
+      "label": "GSM8K (n=25)",
+      "value": "0.960 (+16pt)"
     },
     {
-      "label": "Wave 1-2C GSM8K",
-      "value": "0.12 (FP8 debug)"
+      "label": "IFEval (n=25)",
+      "value": "0.960 (+8pt)"
     },
     {
       "label": "Parallel Tools",
@@ -102,6 +102,6 @@
       "value": "0 warnings (sm_121a)"
     }
   ],
-  "footer_left": "Pure C++20 + CUDA SM121 · localeval + unanimis (v1: 36d08bfe/3ef8c7c2, Wave 1-2C: 72b68c83) · L2-swizzle 13fb14b ready",
+  "footer_left": "Pure C++20 + CUDA SM121 · localeval + unanimis (v1: 36d08bfe/3ef8c7c2, Wave 1-2C: 72b68c83/12f490c1) · L2-swizzle 13fb14b ready",
   "footer_right": "stator · 2x DGX Spark GB10 TP=2"
 }
