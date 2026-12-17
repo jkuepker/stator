@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -384,7 +385,11 @@ Status Dsv41EngramStore::open(const Dsv41Config& cfg, const Options& opts, std::
 
     for (Job& j : s->jobs_) j.ids.reserve(s->max_rows_);
     s->enabled_ = true;
-    const uint32_t nthreads = std::max<uint32_t>(1u, opts.io_threads);
+    // NVMe-backed: a deep pool (QD 24..32) of pread workers; synthetic (tests): a handful of threads.
+    const uint32_t nthreads = s->synthetic_
+                                  ? std::clamp<uint32_t>(opts.io_threads, 1u, 4u)
+                                  : std::clamp<uint32_t>(std::max<uint32_t>(kEngramFileThreads, opts.io_threads), 1u,
+                                                         kEngramMaxThreads);
     Dsv41EngramStore* raw = s.get();
     try {
         for (uint32_t i = 0; i < nthreads; ++i) s->workers_.emplace_back([raw] { raw->worker_main(); });
@@ -501,6 +506,10 @@ Status Dsv41EngramStore::open_files(const Dsv41Config& cfg, const Options& opts)
                 return io_err("mmap failed: " + fp.string());
             }
             (void)::madvise(base, static_cast<size_t>(size), MADV_RANDOM);
+#if defined(POSIX_FADV_RANDOM)
+            // Prefill gathers pread through this fd: no kernel readahead for 264 B random records.
+            (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
             Shard sh;
             sh.fd        = fd;
             sh.base      = static_cast<const uint8_t*>(base);
@@ -549,10 +558,58 @@ const uint8_t* Dsv41EngramStore::record_ptr(uint32_t slot, uint64_t global_row) 
     return nullptr;
 }
 
-Status Dsv41EngramStore::gather_rows(uint32_t slot, const int64_t* rows, uint32_t n, uint8_t* dst) const {
+Status Dsv41EngramStore::pread_record(uint32_t slot, uint64_t global_row, uint8_t* dst) const {
+    for (const Shard& s : layers_[slot].shards) {
+        if (global_row < s.lo || global_row >= s.hi) continue;
+        const uint64_t off = kEngramHeaderBytes + (global_row - s.lo) * kEngramRowBytes;
+        uint64_t got = 0;
+        while (got < kEngramRowBytes) {
+            const ssize_t r = ::pread(s.fd, dst + got, static_cast<size_t>(kEngramRowBytes - got),
+                                      static_cast<off_t>(off + got));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return io_err("pread failed on an Engram shard");
+            }
+            if (r == 0) return io_err("short read on an Engram shard (truncated file)");
+            got += static_cast<uint64_t>(r);
+        }
+        return Status::Ok();
+    }
+    return io_err("row outside local shards");
+}
+
+Status Dsv41EngramStore::gather_rows(uint32_t slot, const int64_t* rows, uint32_t n, uint8_t* dst, bool bulk,
+                                     GatherScratch* scratch) const {
     if (slot >= params_.size()) return arg_err("gather: bad Engram slot");
     const uint32_t lc    = local_cols();
     const uint64_t total = params_[slot].total_rows;
+    const bool use_pread = bulk && !synthetic_ && scratch != nullptr;
+    if (use_pread) {
+        // Dedup: sort (global row, destination) pairs, read each unique record once, scatter the duplicates.
+        std::vector<std::pair<uint64_t, uint32_t>>& keys = scratch->keys;
+        keys.clear();
+        for (uint32_t t = 0; t < n; ++t) {
+            for (uint32_t c = col_lo_; c < col_hi_; ++c) {
+                const int64_t g = rows[size_t(t) * kEngramTotalCols + c];
+                if (g < 0 || static_cast<uint64_t>(g) >= total) return fmt_err("hashed row outside [0, total)");
+                keys.emplace_back(static_cast<uint64_t>(g), t * lc + (c - col_lo_));
+            }
+        }
+        std::sort(keys.begin(), keys.end());
+        size_t i = 0;
+        while (i < keys.size()) {
+            uint8_t* first = dst + uint64_t(keys[i].second) * kEngramRowBytes;
+            DS41_TRY(pread_record(slot, keys[i].first, first));
+            ++scratch->pread_records;
+            size_t j = i + 1u;
+            for (; j < keys.size() && keys[j].first == keys[i].first; ++j) {
+                std::memcpy(dst + uint64_t(keys[j].second) * kEngramRowBytes, first, kEngramRowBytes);
+                ++scratch->dedup_saved;
+            }
+            i = j;
+        }
+        return Status::Ok();
+    }
     for (uint32_t t = 0; t < n; ++t) {
         for (uint32_t c = col_lo_; c < col_hi_; ++c) {
             const int64_t g = rows[size_t(t) * kEngramTotalCols + c];
@@ -564,6 +621,7 @@ Status Dsv41EngramStore::gather_rows(uint32_t slot, const int64_t* rows, uint32_
                 const uint8_t* src = record_ptr(slot, static_cast<uint64_t>(g));
                 if (src == nullptr) return io_err("row outside local shards");
                 std::memcpy(d, src, kEngramRowBytes);
+                if (scratch != nullptr) ++scratch->mmap_records;
             }
         }
     }
@@ -573,15 +631,36 @@ Status Dsv41EngramStore::gather_rows(uint32_t slot, const int64_t* rows, uint32_
 Status Dsv41EngramStore::gather_local(uint32_t slot, const int64_t* rows, uint32_t n, uint8_t* dst) const {
     if (!enabled_) return arg_err("gather_local on a disabled store");
     if (rows == nullptr || dst == nullptr) return arg_err("gather_local: null argument");
-    return gather_rows(slot, rows, n, dst);
+    GatherScratch scratch;
+    return gather_rows(slot, rows, n, dst, n >= kEngramPreadMinRows, &scratch);
+}
+
+EngramGatherStats Dsv41EngramStore::gather_stats() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return stats_;
 }
 
 Status Dsv41EngramStore::prefetch(uint32_t slot, const EngramLookback& lb, const int32_t* ids, uint32_t n, uint8_t* dst,
                                   uint64_t* ticket) {
+    EngramSegment seg{};
+    seg.lb = lb;
+    seg.ids = ids;
+    seg.n = n;
+    return prefetch_segments(slot, &seg, 1u, dst, ticket);
+}
+
+Status Dsv41EngramStore::prefetch_segments(uint32_t slot, const EngramSegment* segs, uint32_t nseg, uint8_t* dst,
+                                           uint64_t* ticket) {
     if (!enabled_) return arg_err("prefetch on a disabled store");
-    if (n == 0 || n > max_rows_) return arg_err("prefetch: n must be in [1, max_rows]");
+    if (segs == nullptr || nseg == 0u || nseg > kEngramMaxSegments) return arg_err("prefetch: bad segment list");
     if (slot >= params_.size()) return arg_err("prefetch: bad Engram slot");
-    if (ids == nullptr || dst == nullptr || ticket == nullptr) return arg_err("prefetch: null argument");
+    if (dst == nullptr || ticket == nullptr) return arg_err("prefetch: null argument");
+    uint32_t n = 0;
+    for (uint32_t s = 0; s < nseg; ++s) {
+        if (segs[s].n == 0u || segs[s].ids == nullptr) return arg_err("prefetch: empty segment");
+        n += segs[s].n;
+    }
+    if (n > max_rows_) return arg_err("prefetch: n must be in [1, max_rows]");
     {
         std::unique_lock<std::mutex> lk(mu_);
         Job* free_job = nullptr;
@@ -600,11 +679,19 @@ Status Dsv41EngramStore::prefetch(uint32_t slot, const EngramLookback& lb, const
         j.ticket = next_ticket_++;
         j.slot   = slot;
         j.n      = n;
-        j.lb     = lb;
-        j.ids.assign(ids, ids + n);
+        j.nseg   = nseg;
+        j.ids.clear();
+        j.seg_off[0] = 0;
+        for (uint32_t s = 0; s < nseg; ++s) {
+            j.seg_lb[s] = segs[s].lb;
+            j.ids.insert(j.ids.end(), segs[s].ids, segs[s].ids + segs[s].n);  // capacity reserved: no realloc
+            j.seg_off[s + 1u] = j.seg_off[s] + segs[s].n;
+        }
         j.dst    = dst;
         const uint32_t nw = static_cast<uint32_t>(std::max<size_t>(1u, workers_.size()));
-        j.stripes  = std::clamp<uint32_t>((n + 63u) / 64u, 1u, nw);
+        // Bulk (prefill) jobs: 16-row stripes so every worker issues preads (QD ~ worker count).
+        const uint32_t stripe_rows = n >= kEngramPreadMinRows ? 16u : 64u;
+        j.stripes  = std::clamp<uint32_t>((n + stripe_rows - 1u) / stripe_rows, 1u, nw);
         j.claimed  = 0;
         j.finished = 0;
         j.active   = true;
@@ -641,34 +728,47 @@ double Dsv41EngramStore::gather_seconds() const noexcept {
     return static_cast<double>(gather_ns_) * 1e-9;
 }
 
-void Dsv41EngramStore::process_stripe(Job& job, uint32_t stripe, std::vector<int64_t>* scratch) {
+void Dsv41EngramStore::process_stripe(Job& job, uint32_t stripe, GatherScratch* scratch) {
     const auto t_start = std::chrono::steady_clock::now();
     const uint32_t t0  = static_cast<uint32_t>((uint64_t(job.n) * stripe) / job.stripes);
     const uint32_t t1  = static_cast<uint32_t>((uint64_t(job.n) * (stripe + 1u)) / job.stripes);
     bool ok = true;
+    const uint64_t m0 = scratch->mmap_records, p0 = scratch->pread_records, d0 = scratch->dedup_saved;
     if (t1 > t0) {
-        // Lookback state after consuming ids[0 .. t0): only the last <= 3 ids matter.
-        EngramLookback lb = job.lb;
-        const uint32_t k0 = t0 > kEngramLookback ? t0 - kEngramLookback : 0u;
-        for (uint32_t k = k0; k < t0; ++k) lb.push(compress(job.ids[k]));
         const uint32_t len = t1 - t0;
-        scratch->resize(size_t(len) * (kEngramTotalCols + 1u));
-        int64_t* cur  = scratch->data();
-        int64_t* rows = cur + len;
-        for (uint32_t i = 0; i < len; ++i) cur[i] = compress(job.ids[t0 + i]);
-        engram_hash_rows(params_[job.slot], pad_c_, lb, cur, len, rows);
-        ok = gather_rows(job.slot, rows, len, job.dst + uint64_t(t0) * local_row_bytes()).ok();
+        scratch->cur.resize(len);
+        scratch->rows.resize(size_t(len) * kEngramTotalCols);
+        for (uint32_t i = 0; i < len; ++i) scratch->cur[i] = compress(job.ids[t0 + i]);
+        // Hash every segment piece overlapping [t0, t1) with that segment's own lookback (state after consuming the
+        // segment's ids before the piece: only the last <= 3 ids matter).
+        for (uint32_t s = 0; s < job.nseg; ++s) {
+            const uint32_t a = std::max(t0, job.seg_off[s]), b = std::min(t1, job.seg_off[s + 1u]);
+            if (a >= b) continue;
+            EngramLookback lb = job.seg_lb[s];
+            const uint32_t k0 = std::max(job.seg_off[s], a > kEngramLookback ? a - kEngramLookback : 0u);
+            for (uint32_t k = k0; k < a; ++k) lb.push(compress(job.ids[k]));
+            engram_hash_rows(params_[job.slot], pad_c_, lb, scratch->cur.data() + (a - t0), b - a,
+                             scratch->rows.data() + size_t(a - t0) * kEngramTotalCols);
+        }
+        ok = gather_rows(job.slot, scratch->rows.data(), len, job.dst + uint64_t(t0) * local_row_bytes(),
+                         job.n >= kEngramPreadMinRows, scratch)
+                 .ok();
     }
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_start);
     std::lock_guard<std::mutex> lk(mu_);
     if (!ok) job.failed = true;
     gather_ns_ += static_cast<uint64_t>(ns.count());
+    stats_.mmap_records += scratch->mmap_records - m0;
+    stats_.pread_records += scratch->pread_records - p0;
+    stats_.dedup_saved += scratch->dedup_saved - d0;
 }
 
 void Dsv41EngramStore::worker_main() {
-    std::vector<int64_t> scratch;
+    GatherScratch scratch;
     try {
-        scratch.reserve(size_t(max_rows_) * (kEngramTotalCols + 1u));
+        scratch.cur.reserve(max_rows_);
+        scratch.rows.reserve(size_t(max_rows_) * kEngramTotalCols);
+        scratch.keys.reserve(size_t(max_rows_) * local_cols());
     } catch (...) {
         // Falls back to growing on demand in process_stripe.
     }

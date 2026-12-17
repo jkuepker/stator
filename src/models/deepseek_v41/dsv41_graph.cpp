@@ -12,8 +12,10 @@
 //   * DSpark taps [3, R, D] -> [R, 3D] concat: same row gather.
 //   * AllGather results are rank-major [W, R, X]: the mHC kernels consume that layout natively (gathered_partials);
 //     TP = 2 Engram raw records [W, R, cols/W, 264] -> [R, 24, 264] are re-interleaved by ONE embed_lookup_sharded row
-//     gather (bit-exact uint16 copy of the FP8 / UE8M0 bytes, ids = md.eng_perm); full logits and DSpark candidates
-//     (F32 / I32) use per-(rank, row) D2D copies.
+//     gather (bit-exact uint16 copy of the FP8 / UE8M0 bytes, ids = md.eng_perm); DSpark candidates (F32 / I32 records)
+//     likewise through one gather each (constant md.d_cand_perm); full logits use per-(rank, row) D2D copies.
+//   * Host-written pinned metadata groups (pass / draft / commit) are guarded by recorded stream events (fence_*), not
+//     full stream synchronisations: a decode step syncs only at its host decision points (drafts, greedy targets).
 //   * TP = 2 embedding: the owning rank's row is non-zero, the other is zero: mhc_post_only(streams = 0, post = 1,
 //     comb = 0) sums the gathered halves rank-0-first straight into all 4 streams (exact).
 //   * MoE partials are F32 (exl3_moe_routed writes F32); they travel as raw 16-bit words through all_gather_bf16 and
@@ -84,13 +86,32 @@ inline constexpr uint32_t kDsCands         = 64;    // DSpark top candidates per
 inline constexpr uint32_t kCtxCommitRows   = 128;   // DSpark context rows per commit block (only the last 128 matter)
 inline constexpr uint32_t kMaxEngramSlots  = kDsv41MaxEngramLayers;  // == config bound == Engram store job slots
 inline constexpr uint64_t kIdxScratchCap   = 512ull << 20;  // lightning-indexer workspace cap (row-blocked)
-inline constexpr float    kDefaultDsparkCut = 0.50f;
+inline constexpr uint32_t kMaxBatchStreams = 4;     // decode streams batched into one target pass (R_total <= 8)
+// Adaptive DSpark confidence cut (per slot): starts at 0.40, EWMA of the accept rate moves it within [0.20, 0.75].
+inline constexpr float    kCutInit = 0.40f, kCutMin = 0.20f, kCutMax = 0.75f, kCutStep = 0.05f;
+inline constexpr float    kAccEwmaAlpha = 0.20f, kAccHigh = 0.75f, kAccLow = 0.35f;
+inline constexpr uint32_t kProfDecodeEvery = 16;   // STATOR_DS41_PROFILE=1: summary every 16 decode steps
+static_assert(kMaxBatchStreams <= kEngramMaxSegments, "one Engram segment per batched stream");
 
 enum class PassKind : uint8_t { Full = 0, Encoder = 1, Replay = 2 };
 enum class HeadKind : uint8_t { None = 0, Greedy = 1, Logits = 2 };
 enum class Phase : uint8_t { Encoder = 0, Replay = 1, FullPrefill = 2, Decode = 3 };
+enum class DraftSrc : uint8_t { None = 0, DSpark = 1, Suffix = 2 };
 
-// One target pass (prepare_pass writes its metadata, enqueue_pass records the device work).
+// One stream's contiguous row slice of a (possibly batched) target pass.
+struct PassSeg {
+    Dsv41KvState*  st     = nullptr;
+    uint32_t       slot   = 0;
+    const int32_t* ids    = nullptr;  // host token ids of the slice
+    const int64_t* hist_c = nullptr;  // compressed ids of the stream's positions [0, pos0) (Engram lookback)
+    uint32_t       pos0   = 0;        // position of the slice's first row
+    uint32_t       row0   = 0;        // first pass row of the slice
+    uint32_t       rows   = 0;
+};
+
+// One target pass (prepare_pass writes its metadata, enqueue_pass records the device work). Single-stream passes fill
+// the scalar fields (normalised into seg[0]); batched decode passes (B = 2..4 streams) fill seg[0 .. nseg) directly.
+// Everything row-wise runs once on all `rows`; only the KV-state-touching CSA2 steps loop over the segments.
 struct PassCtx {
     Dsv41KvState*  st        = nullptr;
     uint32_t       slot      = 0;
@@ -102,9 +123,38 @@ struct PassCtx {
     HeadKind       head      = HeadKind::None;
     bool           taps      = false;    // write DSpark taps at the target tap layers
     bool           exact     = true;     // rows-exact kernels
-    int32_t        min_swa   = 0;        // decoder SWA clamp (CED replay)
+    int32_t        min_swa   = 0;        // decoder SWA clamp (CED replay / CED-equivalent full prefill)
     uint64_t       eng_ticket[kMaxEngramSlots] = {};
+    uint32_t       nseg      = 0;        // 0 => single stream (scalar fields)
+    std::array<PassSeg, kMaxBatchStreams> seg{};
 };
+
+void normalize_segments(PassCtx& pc) noexcept {
+    if (pc.nseg != 0u) return;
+    pc.nseg = 1;
+    PassSeg& s = pc.seg[0];
+    s.st = pc.st;
+    s.slot = pc.slot;
+    s.ids = pc.ids;
+    s.hist_c = pc.hist_c;
+    s.pos0 = pc.pos0;
+    s.row0 = 0;
+    s.rows = pc.rows;
+}
+
+// Per-stage profiler buckets (STATOR_DS41_PROFILE=1).
+enum ProfBucket : uint32_t {
+    kPAttnExl3 = 0, kPCsa2Idx, kPCsa2Attn, kPMoeRoute, kPMoeShared, kPMoeRouted, kPMhc, kPEngramWait, kPEngramGpu,
+    kPRoceAg, kPHead, kPDsDraft, kPDsCommit, kPTpSync, kPGraphReplay, kPCount
+};
+constexpr const char* kProfNames[kPCount] = {"attn_exl3", "csa2_idx", "csa2_attn", "moe_route", "moe_shared",
+                                             "moe_routed", "mhc", "engram_wait", "engram_gpu", "roce_ag", "head",
+                                             "ds_draft", "ds_commit", "tp_sync", "graph_replay"};
+
+#define DS41_PROF_CAT2(a, b) a##b
+#define DS41_PROF_CAT(a, b) DS41_PROF_CAT2(a, b)
+// Scoped stage timer (no-op unless profiling; never inside a CUDA-graph capture). Only inside Impl member functions.
+#define DS41_PROF(bucket) ProfScope DS41_PROF_CAT(ds41_prof_, __LINE__)(this, (bucket))
 
 // Teacher-forced log-softmax row -> top-k entries (+ the actual token when outside the top-k).
 std::vector<LogprobEntry> logprob_row(const float* l, uint32_t V, uint32_t top_k, int32_t actual) {
@@ -162,6 +212,7 @@ enum class TpKind : uint32_t {
     Debug     = 5,  // payload = Dsv41DebugOptions + prompt ids
     Logprobs  = 6,  // payload = prompt ids
     Shutdown  = 7,
+    DecodeBatch = 8,  // one batched decode step; arg0 = B, payload = TpBatchEntry[B]; flags / arg1 = spec knobs
 };
 inline constexpr uint32_t kTpMagic = 0x44533431u;  // "DS41"
 inline constexpr uint32_t kTpFlagCancel = 1u;
@@ -189,10 +240,21 @@ struct TpDraftSync {
     uint32_t k;
     uint32_t seq_len;
     uint32_t gen;
+    uint32_t src;      // DraftSrc of rank 0's drafts (suffix bookkeeping / adaptive cut follow rank 0)
+    uint32_t reserved;
     int32_t  ids[kMaxTokensPerStep];
 };
-static_assert(std::is_trivially_copyable_v<TpDraftSync> && sizeof(TpDraftSync) == 16u + 4u * kMaxTokensPerStep,
+static_assert(std::is_trivially_copyable_v<TpDraftSync> && sizeof(TpDraftSync) == 24u + 4u * kMaxTokensPerStep,
               "TpDraftSync is a padding-free POD");
+
+// One stream of a TpKind::DecodeBatch command.
+struct TpBatchEntry {
+    uint32_t seq_id;
+    uint32_t seq_len;  // cross-check
+    uint32_t cancel;   // latched cancel flag
+    uint32_t reserved;
+};
+static_assert(std::is_trivially_copyable_v<TpBatchEntry> && sizeof(TpBatchEntry) == 16u, "TpBatchEntry is 16 B");
 
 uint64_t fnv1a(const void* p, size_t n) noexcept {
     const auto* b = static_cast<const uint8_t*>(p);
@@ -305,8 +367,10 @@ struct DeepSeekV41Engine::Impl {
     std::unique_ptr<Dsv41Weights>      w;
     std::unique_ptr<Dsv41EngramStore>  engram;
     std::vector<std::unique_ptr<Dsv41KvState>>    slots;
-    std::vector<std::unique_ptr<SuffixAutomaton>> sfx;   // one per slot (SpecMode::SuffixOnly)
+    std::vector<std::unique_ptr<SuffixAutomaton>> sfx;   // one per slot (SuffixOnly, and DSpark's zero-cost fallback)
     std::vector<uint8_t> slot_busy;
+    std::vector<float>   slot_cut;   // adaptive DSpark confidence cut per slot
+    std::vector<float>   slot_acc;   // EWMA of the DSpark accept rate per slot
 
     bool     tp = false;
     uint32_t W = 1, rank = 0;
@@ -327,6 +391,94 @@ struct DeepSeekV41Engine::Impl {
     std::atomic<bool>  spec_rt{true};
     std::atomic<float> cut_override{-1.0f};
     uint64_t graph_captures = 0, graph_launches = 0;
+    bool     draft_graphs_on = false;  // capture ds_draft / ds_commit (rollback STATOR_NO_DS41_DRAFT_GRAPHS=1)
+    bool     batch_on = false;         // batched multi-stream decode (rollback STATOR_NO_DS41_BATCH_DECODE=1)
+    std::atomic<uint64_t> batched_steps{0}, batched_rows{0};  // read by report() from other threads
+    uint64_t kv_regrows = 0;
+
+    // ---- stage profiler (STATOR_DS41_PROFILE=1; zero work otherwise) -----------------------------------------------
+    bool     profile_on = false;
+    bool     capturing  = false;       // inside a CUDA-graph capture: stage timers are no-ops
+    double   prof_ms[kPCount] = {};
+    uint64_t prof_n[kPCount]  = {};
+    uint32_t prof_decode_steps = 0;
+    Clock::time_point prof_t0{};
+
+    struct ProfScope {
+        Impl*             I;
+        uint32_t          b;
+        bool              live;
+        Clock::time_point t0{};
+        ProfScope(Impl* impl, uint32_t bucket) : I(impl), b(bucket), live(impl->profile_on && !impl->capturing) {
+            if (live) {
+                (void)I->stream->synchronize();
+                t0 = Clock::now();
+            }
+        }
+        ~ProfScope() {
+            if (!live) return;
+            (void)I->stream->synchronize();
+            I->prof_ms[b] += ms_since(t0);
+            I->prof_n[b] += 1u;
+        }
+        ProfScope(const ProfScope&) = delete;
+        ProfScope& operator=(const ProfScope&) = delete;
+    };
+
+    // One concise summary line (rank 0 only), then the window resets.
+    void prof_report(const char* what) {
+        if (!profile_on || rank != 0u) return;
+        std::string line = "[ds41-prof r0] ";
+        line += what;
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), " wall=%.1fms", ms_since(prof_t0));
+        line += buf;
+        for (uint32_t i = 0; i < kPCount; ++i) {
+            if (prof_n[i] == 0u) continue;
+            std::snprintf(buf, sizeof(buf), " %s=%.2fms/%llu", kProfNames[i], prof_ms[i],
+                          static_cast<unsigned long long>(prof_n[i]));
+            line += buf;
+        }
+        uint64_t prop = 0, acc = 0;
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            prop = metrics.spec_draft_tokens_total;
+            acc = metrics.spec_accepted_total;
+        }
+        std::snprintf(buf, sizeof(buf), " graphs=%llu/%llu accept=%llu/%llu(%.2f) batched=%llu",
+                      static_cast<unsigned long long>(graph_captures), static_cast<unsigned long long>(graph_launches),
+                      static_cast<unsigned long long>(acc), static_cast<unsigned long long>(prop),
+                      prop > 0u ? double(acc) / double(prop) : 0.0,
+                      static_cast<unsigned long long>(batched_steps.load(std::memory_order_relaxed)));
+        line += buf;
+        std::fprintf(stderr, "%s\n", line.c_str());
+        for (uint32_t i = 0; i < kPCount; ++i) {
+            prof_ms[i] = 0.0;
+            prof_n[i] = 0u;
+        }
+        prof_t0 = Clock::now();
+    }
+    void prof_decode_tick(uint32_t steps) {
+        if (!profile_on) return;
+        prof_decode_steps += steps;
+        if (prof_decode_steps >= kProfDecodeEvery) {
+            prof_decode_steps = 0;
+            prof_report("decode x16");
+        }
+    }
+
+    // ---- host-metadata fences: a pinned metadata group is rewritten only after the device work that read it is done
+    // (replaces full stream synchronisations between target pass -> commit -> ds_commit -> ds_draft).
+    uint64_t fence_pass = 0, fence_draft = 0, fence_commit = 0;
+    Status fence_wait(uint64_t& ev) {
+        if (ev != 0u) {
+            const uint64_t e = ev;
+            ev = 0;
+            DS41_TRY(stream->wait_event(e));
+        }
+        return Status::Ok();
+    }
+    Status fence_mark(uint64_t& ev) { return stream->record_event(&ev); }
 
     // ---- device scratch (all rows-major, Rmax rows) --------------------------------------------------------------
     struct Scratch {
@@ -347,6 +499,9 @@ struct DeepSeekV41Engine::Impl {
         // rows + 127 > ring size (review-csa2 M3), so passes wider than a slot ring (256) run every layer's SWA write +
         // attention on this ring, seeded from / written back to the slot ring (layers run sequentially: one ring).
         CudaBuffer big_ring;
+        // DSpark draft-block SWA ring: the 5 draft rows always sit at FIXED slots 0..4 (block_start_pos = 0, ring size 5),
+        // so csa2_attention's by-value block arguments are constant and the whole draft forward is graph-capturable.
+        CudaBuffer ds_block;
     } sc;
     uint32_t big_ring_size = 0;
     // ---- pinned-mapped host metadata (device-visible; written only while the stream is idle) ----------------------
@@ -354,6 +509,7 @@ struct DeepSeekV41Engine::Impl {
         CudaBuffer ids, pos, swa_slot, big_slot, keep, perm_in, perm_out, tap_perm, eng_perm;
         CudaBuffer d_ids, d_pos, d_slot, ctx_slots, c_pos, c_slot;
         CudaBuffer d_perm_in, d_perm_out;      // constant grouped-attention perms of a DSpark block (R = 5)
+        CudaBuffer d_cand_perm;                // constant [W, 5, kc] -> [5, W, kc] candidate re-interleave (TP = 2)
         std::vector<CudaBuffer> eng_stage;     // [engram layers] [Rmax, local_cols, 264]
         CudaBuffer h_vals, h_ids;              // greedy readback [W * Rh]
         CudaBuffer h_draft, h_conf;            // DSpark draft ids / confidences [5]
@@ -565,6 +721,7 @@ struct DeepSeekV41Engine::Impl {
             DS41_TRY(alloc(uint64_t(kCtxCommitRows) * 3u * D * B2, &s.taps_cat));
             DS41_TRY(alloc(uint64_t(kCtxCommitRows) * D * B2, &s.main_x));
             DS41_TRY(alloc(uint64_t(kCtxCommitRows) * kHeadDim * B2, &s.dskv));
+            DS41_TRY(alloc(uint64_t(kDsparkBlockSize) * kKvRecordBytes, &s.ds_block));
         }
         // Constant mHC coefficient blocks (embedding sum on TP = 2 and identity taps of stashed CED rows).
         {
@@ -615,7 +772,18 @@ struct DeepSeekV41Engine::Impl {
         // passes), so a draft never reads a previous target pass's (R, G) permutation.
         DS41_TRY(alloc_pinned(uint64_t(kDsparkBlockSize) * Gl * 4u, &m.d_perm_in));
         DS41_TRY(alloc_pinned(uint64_t(kDsparkBlockSize) * Gl * 4u, &m.d_perm_out));
-        if (!scratch_dry) write_group_perms(host<int32_t>(m.d_perm_in), host<int32_t>(m.d_perm_out), kDsparkBlockSize, Gl);
+        DS41_TRY(alloc_pinned(uint64_t(kDsparkBlockSize) * W * 4u, &m.d_cand_perm));
+        if (!scratch_dry) {
+            write_group_perms(host<int32_t>(m.d_perm_in), host<int32_t>(m.d_perm_out), kDsparkBlockSize, Gl);
+            // Draft-block KV rows live at the fixed block-ring slots 0..4 (see sc.ds_block).
+            int32_t* dsl = host<int32_t>(m.d_slot);
+            for (uint32_t i = 0; i < kDsparkBlockSize; ++i) dsl[i] = static_cast<int32_t>(i);
+            // all_gather result [W, 5, kc] (rank-major) -> [5, W, kc]: output row r * W + k <- rank k's row r.
+            int32_t* cp = host<int32_t>(m.d_cand_perm);
+            for (uint32_t o = 0; o < kDsparkBlockSize * W; ++o) {
+                cp[o] = static_cast<int32_t>((o % W) * kDsparkBlockSize + o / W);
+            }
+        }
         DS41_TRY(alloc_pinned(uint64_t(kDsparkBlockSize) * kIndexTopK * 4u, &m.ctx_slots));
         DS41_TRY(alloc_pinned(kCtxCommitRows * 4u, &m.c_pos));
         DS41_TRY(alloc_pinned(kCtxCommitRows * 4u, &m.c_slot));
@@ -652,19 +820,23 @@ struct DeepSeekV41Engine::Impl {
     // Pass metadata (stream idle) + Engram prefetch
     // =================================================================================================================
     Status prepare_pass(PassCtx& pc, bool wait_engram) {
+        normalize_segments(pc);
         const uint32_t R = pc.rows;
         int32_t* ids = host<int32_t>(md.ids);
         int32_t* pos = host<int32_t>(md.pos);
         int32_t* slot = host<int32_t>(md.swa_slot);
         int32_t* big = host<int32_t>(md.big_slot);
         uint8_t* keep = host<uint8_t>(md.keep);
-        for (uint32_t r = 0; r < R; ++r) {
-            const uint32_t p = pc.pos0 + r;
-            ids[r] = pc.ids[r];
-            pos[r] = static_cast<int32_t>(p);
-            slot[r] = static_cast<int32_t>(p % kSwaRingSize);
-            big[r] = static_cast<int32_t>(p % big_ring_size);
-            keep[r] = engram_on ? engram_keep(engram->compress(pc.ids[r])) : uint8_t{1};
+        for (uint32_t s = 0; s < pc.nseg; ++s) {
+            const PassSeg& g = pc.seg[s];
+            for (uint32_t j = 0; j < g.rows; ++j) {
+                const uint32_t r = g.row0 + j, p = g.pos0 + j;
+                ids[r] = g.ids[j];
+                pos[r] = static_cast<int32_t>(p);
+                slot[r] = static_cast<int32_t>(p % kSwaRingSize);
+                big[r] = static_cast<int32_t>(p % big_ring_size);
+                keep[r] = engram_on ? engram_keep(engram->compress(g.ids[j])) : uint8_t{1};
+            }
         }
         if (tp && engram_on) {
             // [W, R, cols/W, 264] -> [R, 24, 264] row gather: output row r * W + k <- rank k's row r.
@@ -674,16 +846,23 @@ struct DeepSeekV41Engine::Impl {
         if (R > 1u && Gl > 1u) write_group_perms(host<int32_t>(md.perm_in), host<int32_t>(md.perm_out), R, Gl);
         for (uint64_t& t : pc.eng_ticket) t = 0;
         if (engram_on) {
-            const uint32_t lb_lo = pc.pos0 > kEngramLookback ? pc.pos0 - kEngramLookback : 0u;
-            EngramLookback lb;
-            for (uint32_t p = lb_lo; p < pc.pos0; ++p) lb.push(pc.hist_c[p]);
+            // One Engram segment per stream: each hashes with ITS OWN 3-token lookback (no cross-stream N-grams).
+            std::array<EngramSegment, kMaxBatchStreams> es{};
+            for (uint32_t s = 0; s < pc.nseg; ++s) {
+                const PassSeg& g = pc.seg[s];
+                const uint32_t lb_lo = g.pos0 > kEngramLookback ? g.pos0 - kEngramLookback : 0u;
+                for (uint32_t p = lb_lo; p < g.pos0; ++p) es[s].lb.push(g.hist_c[p]);
+                es[s].ids = g.ids;
+                es[s].n = g.rows;
+            }
             // Replay starts AFTER layer E's attention site (applied by the encoder pass, Engram included).
             const uint32_t l_lo = pc.kind == PassKind::Replay ? E + 1u : 0u;
             const uint32_t l_hi = pc.kind == PassKind::Encoder ? E + 1u : L;
             for (uint32_t s = 0; s < mc.num_engram_layers() && s < kMaxEngramSlots; ++s) {
                 const uint32_t l = mc.engram_layer_ids[s];
                 if (l < l_lo || l >= l_hi) continue;
-                DS41_TRY(engram->prefetch(s, lb, pc.ids, R, host<uint8_t>(md.eng_stage[s]), &pc.eng_ticket[s]));
+                DS41_TRY(engram->prefetch_segments(s, es.data(), pc.nseg, host<uint8_t>(md.eng_stage[s]),
+                                                   &pc.eng_ticket[s]));
             }
             if (wait_engram) {
                 for (uint64_t& t : pc.eng_ticket) {
@@ -721,6 +900,7 @@ struct DeepSeekV41Engine::Impl {
             *out = part;
             return Status::Ok();
         }
+        DS41_PROF(kPRoceAg);
         const BufferView g = gath.view(0, uint64_t(W) * elems16 * 2u);
         DS41_TRY(comm->all_gather_bf16(part, g, elems16, *stream));
         *out = g;
@@ -742,92 +922,143 @@ struct DeepSeekV41Engine::Impl {
         return Status::Ok();
     }
 
-    // CSA2 attention block of `lw` on u [R, D] at positions [pos0, pos0 + R) -> rank partial gathered into *g_attn
-    // (BF16 [W, R, D]). `slot_ring` / `comp` / `ikeys` / `carry` come from the slot (target) or the DSpark rings (draft).
-    Status attention(const Dsv41LayerWeights& lw, const LayerTopology& T, Dsv41KvState* st,
-                     const BufferView& slot_ring, uint32_t pos0, uint32_t R, bool exact, int32_t min_swa,
-                     bool comp_done, bool draft, int32_t block_start, BufferView* g_attn) {
+    // CSA2 attention block of `lw` on u [R, D] -> rank partial gathered into *g_attn (BF16 [W, R, D]).
+    // Target passes: `segs[0 .. nseg)` are the streams' row slices; projections run once on all R rows, the
+    // KV-state-touching steps (SWA write, compressor store, lightning indexer, attention) loop over the segments with
+    // each stream's own rings / pools / carries. `ring_layer` = backbone layer (target) or DSpark block (draft).
+    // Draft blocks (nseg = 1, segs[0].st = the slot): the 5 rows write / attend the FIXED block ring (slots 0..4,
+    // block_start_pos = 0) and read the committed DSpark context through the "compressed-list" slots (§6.2).
+    Status attention(const Dsv41LayerWeights& lw, const LayerTopology& T, uint32_t ring_layer, const PassSeg* segs,
+                     uint32_t nseg, uint32_t R, bool exact, int32_t min_swa, bool comp_done, bool draft,
+                     BufferView* g_attn) {
         CudaStream& s = *stream;
         const Dsv41AttnWeights& a = lw.attn;
         const BufferView u = drows(sc.u, R);
-        const BufferView pos = draft ? md.d_pos.view(0, R * 4u) : md.pos.view(0, R * 4u);
-        // Causal passes wider than a slot ring (rows + 127 > 256; csa2_attention's wraparound guard) run on the shared
-        // big prefill ring: seed the <= 127 preceding positions, attend there, write the last 128 positions back.
-        const bool big = !draft && uint64_t(R) + (kSlidingWindow - 1u) > kSwaRingSize;
-        const BufferView ring = big ? sc.big_ring.view(0, uint64_t(big_ring_size) * kKvRecordBytes) : slot_ring;
-        const uint32_t ring_size = big ? big_ring_size : kSwaRingSize;
-        const BufferView dst = draft ? md.d_slot.view(0, R * 4u)
-                                     : (big ? md.big_slot.view(0, R * 4u) : md.swa_slot.view(0, R * 4u));
-        if (big && pos0 > 0u) {
-            const uint32_t lo = pos0 > kSlidingWindow - 1u ? pos0 - (kSlidingWindow - 1u) : 0u;
-            DS41_TRY(ring_copy(ring, ring_size, slot_ring, kSwaRingSize, lo, pos0));
-        }
         const BufferView inv = T.compress_ratio > 0u ? sc.inv_yarn.view(0, 128) : sc.inv_plain.view(0, 128);
         const uint32_t ql = mc.q_lora_rank;
         const BufferView qr = sc.qr.view(0, uint64_t(R) * ql * 2u);
         const BufferView kvx = sc.kvx.view(0, uint64_t(R) * kHeadDim * 2u);
         const uint64_t HD = uint64_t(Hl) * kHeadDim;
         const BufferView q = sc.q.view(0, uint64_t(R) * HD * 2u);
-        const BufferView s16 = sc.s16.view(), s32 = sc.s32.view();
-
-        DS41_TRY(kn::exl3_linear(s, u, a.wq_a, qr, s16, s32, R, false, false, exact));
-        DS41_TRY(kn::rmsnorm_fp64_exact(s, qr, a.q_norm, qr, R, ql));
-        DS41_TRY(kn::exl3_linear(s, u, a.wkv, kvx, s16, s32, R, false, false, exact));
-        DS41_TRY(kn::rmsnorm_fp64_exact(s, kvx, a.kv_norm, kvx, R, kHeadDim));
-        DS41_TRY(kn::exl3_linear(s, qr, a.wq_b, q, s16, s32, R, false, false, exact));
-        DS41_TRY(kn::apply_rope_gptj(s, q, inv, pos, R, Hl, kHeadDim, false));
-        DS41_TRY(kn::kv_rope_and_quantize_584(s, kvx, inv, pos, dst, ring, R));
-
-        BufferView comp, topk;
-        if (!draft && T.compress_ratio > 0u) {
-            const uint32_t ks = static_cast<uint32_t>(T.kv_slot);
-            comp = st->comp_pool(ks);
-            topk = sc.topk.view(0, uint64_t(R) * kIndexTopK * 4u);
-            // Compressor (kv-source layers; skipped on the CED replay of the first decoder layer: comp_done).
-            if (T.role == LayerAttnRole::Full && !comp_done) {
-                const BufferView kvc = sc.kvc[ks].view(0, uint64_t(R) * kHeadDim * 4u);
-                DS41_TRY(plain_rows(u, a.comp_wkv, kvc, R, D, kHeadDim, a.comp_wkv_f16, true, exact));
-                BufferView scc, carry;
-                if (T.compress_ratio == 2u) {
-                    scc = sc.scc[ks].view(0, uint64_t(R) * kHeadDim * 4u);
-                    DS41_TRY(plain_rows(u, a.comp_wgate, scc, R, D, kHeadDim, a.comp_wgate_f16, true, exact));
-                    carry = st->carry(static_cast<uint32_t>(mc.kv_slot_ratio2_index[ks]));
-                }
-                DS41_TRY(kn::csa2_compress_and_store(s, kvc, scc, carry, a.comp_norm, a.idx_wk, a.idx_knorm,
-                                                     sc.inv_yarn.view(0, 128), pos, comp, st->ikeys(ks), R,
-                                                     T.compress_ratio));
-            }
-            // Lightning indexer (index-source layers); reuse layers keep the last selection in sc.topk.
-            if (T.index_source == static_cast<int32_t>(T.layer_id)) {
-                const BufferView qidx = sc.qidx.view(0, uint64_t(R) * kIndexNumHeads * kIndexHeadDim * 2u);
-                const BufferView widx = sc.widx.view(0, uint64_t(R) * kIndexNumHeads * 2u);
-                DS41_TRY(kn::exl3_linear(s, qr, a.idx_wq_b, qidx, s16, s32, R, false, false, exact));
-                DS41_TRY(kn::apply_rope_gptj(s, qidx, sc.inv_yarn.view(0, 128), pos, R, kIndexNumHeads, kIndexHeadDim,
-                                             false));
-                DS41_TRY(plain_rows(u, a.idx_wproj, widx, R, D, kIndexNumHeads, false, false, exact));
-                for (uint32_t r0 = 0; r0 < R; r0 += idx_block) {
-                    const uint32_t n = std::min(idx_block, R - r0);
-                    DS41_TRY(kn::csa2_lightning_indexer(
-                        s, rows_of(sc.qidx, uint64_t(kIndexNumHeads) * kIndexHeadDim * 2u, r0, n),
-                        rows_of(sc.widx, uint64_t(kIndexNumHeads) * 2u, r0, n), st->ikeys(ks),
-                        md.pos.view(uint64_t(r0) * 4u, uint64_t(n) * 4u), rows_of(sc.topk, kIndexTopK * 4u, r0, n),
-                        rows_of(sc.cand, kCandTopKBlocks * 4u, r0, n), sc.idx_ws.view(0, uint64_t(n) * idx_row_bytes),
-                        n, T.compress_ratio,
-                        T.writes_cands, T.reads_cands));
-                }
-            }
-        } else if (draft) {
-            // DSpark non-causal block: committed context rows through the "compressed-list" slots (§6.2).
-            comp = ring;
-            topk = md.ctx_slots.view(0, uint64_t(R) * kIndexTopK * 4u);
-        }
         const BufferView attn = sc.attn.view(0, uint64_t(R) * HD * 2u);
-        DS41_TRY(kn::csa2_attention(s, q, ring, comp, topk, a.attn_sink, inv, pos, attn, R, Hl, ring_size,
-                                    min_swa, draft, draft ? block_start : 0, draft ? R : 0u, exact));
-        if (big) {
-            const uint32_t hi = pos0 + R;
-            const uint32_t lo = hi > kSlidingWindow ? hi - kSlidingWindow : 0u;
-            DS41_TRY(ring_copy(slot_ring, kSwaRingSize, ring, ring_size, lo, hi));
+        const BufferView s16 = sc.s16.view(), s32 = sc.s32.view();
+        const bool comp_layer = !draft && T.compress_ratio > 0u;
+        const bool do_compress = comp_layer && T.role == LayerAttnRole::Full && !comp_done;
+        const bool do_index = comp_layer && T.index_source == static_cast<int32_t>(T.layer_id);
+        const uint32_t ks = comp_layer ? static_cast<uint32_t>(T.kv_slot) : 0u;
+
+        // ---- row-wise projections (all R rows of all streams in one call each) -----------------------------------
+        {
+            DS41_PROF(kPAttnExl3);
+            const BufferView pos_all = draft ? md.d_pos.view(0, R * 4u) : md.pos.view(0, uint64_t(R) * 4u);
+            DS41_TRY(kn::exl3_linear(s, u, a.wq_a, qr, s16, s32, R, false, false, exact));
+            DS41_TRY(kn::rmsnorm_fp64_exact(s, qr, a.q_norm, qr, R, ql));
+            DS41_TRY(kn::exl3_linear(s, u, a.wkv, kvx, s16, s32, R, false, false, exact));
+            DS41_TRY(kn::rmsnorm_fp64_exact(s, kvx, a.kv_norm, kvx, R, kHeadDim));
+            DS41_TRY(kn::exl3_linear(s, qr, a.wq_b, q, s16, s32, R, false, false, exact));
+            DS41_TRY(kn::apply_rope_gptj(s, q, inv, pos_all, R, Hl, kHeadDim, false));  // per-row positions
+        }
+        if (do_compress || do_index) {
+            DS41_PROF(kPCsa2Idx);
+            const BufferView pos_all = md.pos.view(0, uint64_t(R) * 4u);
+            if (do_compress) {
+                DS41_TRY(plain_rows(u, a.comp_wkv, sc.kvc[ks].view(0, uint64_t(R) * kHeadDim * 4u), R, D, kHeadDim,
+                                    a.comp_wkv_f16, true, exact));
+                if (T.compress_ratio == 2u) {
+                    DS41_TRY(plain_rows(u, a.comp_wgate, sc.scc[ks].view(0, uint64_t(R) * kHeadDim * 4u), R, D,
+                                        kHeadDim, a.comp_wgate_f16, true, exact));
+                }
+            }
+            if (do_index) {
+                const BufferView qidx = sc.qidx.view(0, uint64_t(R) * kIndexNumHeads * kIndexHeadDim * 2u);
+                DS41_TRY(kn::exl3_linear(s, qr, a.idx_wq_b, qidx, s16, s32, R, false, false, exact));
+                DS41_TRY(kn::apply_rope_gptj(s, qidx, sc.inv_yarn.view(0, 128), pos_all, R, kIndexNumHeads,
+                                             kIndexHeadDim, false));
+                DS41_TRY(plain_rows(u, a.idx_wproj, sc.widx.view(0, uint64_t(R) * kIndexNumHeads * 2u), R, D,
+                                    kIndexNumHeads, false, false, exact));
+            }
+        }
+
+        // ---- KV-state-touching steps, per stream --------------------------------------------------------------------
+        for (uint32_t si = 0; si < nseg; ++si) {
+            const PassSeg& g = segs[si];
+            Dsv41KvState* st = g.st;
+            const uint32_t r0 = g.row0, n = g.rows;
+            const uint64_t ro4 = uint64_t(r0) * 4u, rn4 = uint64_t(n) * 4u;
+            const BufferView pos = draft ? md.d_pos.view(0, R * 4u) : md.pos.view(ro4, rn4);
+            // Causal single-stream passes wider than a slot ring (rows + 127 > 256; csa2_attention's wraparound
+            // guard) run on the shared big prefill ring: seed the <= 127 preceding positions, write back the last 128.
+            const bool big = !draft && nseg == 1u && uint64_t(n) + (kSlidingWindow - 1u) > kSwaRingSize;
+            const BufferView slot_ring = draft ? BufferView{} : st->swa_ring(ring_layer);
+            BufferView ring = slot_ring;
+            uint32_t ring_size = kSwaRingSize;
+            BufferView dst = md.swa_slot.view(ro4, rn4);
+            if (draft) {
+                ring = sc.ds_block.view(0, uint64_t(kDsparkBlockSize) * kKvRecordBytes);
+                ring_size = kDsparkBlockSize;
+                dst = md.d_slot.view(0, R * 4u);
+            } else if (big) {
+                ring = sc.big_ring.view(0, uint64_t(big_ring_size) * kKvRecordBytes);
+                ring_size = big_ring_size;
+                dst = md.big_slot.view(ro4, rn4);
+                if (g.pos0 > 0u) {
+                    const uint32_t lo = g.pos0 > kSlidingWindow - 1u ? g.pos0 - (kSlidingWindow - 1u) : 0u;
+                    DS41_TRY(ring_copy(ring, ring_size, slot_ring, kSwaRingSize, lo, g.pos0));
+                }
+            }
+            const BufferView kv_s = kvx.slice(uint64_t(r0) * kHeadDim * 2u, uint64_t(n) * kHeadDim * 2u);
+            BufferView comp, topk;
+            {
+                DS41_PROF(kPCsa2Idx);
+                DS41_TRY(kn::kv_rope_and_quantize_584(s, kv_s, inv, pos, dst, ring, n));
+                if (comp_layer) {
+                    comp = st->comp_pool(ks);
+                    topk = sc.topk.view(uint64_t(r0) * kIndexTopK * 4u, uint64_t(n) * kIndexTopK * 4u);
+                    if (do_compress) {
+                        const BufferView kvc = sc.kvc[ks].view(uint64_t(r0) * kHeadDim * 4u, uint64_t(n) * kHeadDim * 4u);
+                        BufferView scc, carry;
+                        if (T.compress_ratio == 2u) {
+                            scc = sc.scc[ks].view(uint64_t(r0) * kHeadDim * 4u, uint64_t(n) * kHeadDim * 4u);
+                            carry = st->carry(static_cast<uint32_t>(mc.kv_slot_ratio2_index[ks]));
+                        }
+                        DS41_TRY(kn::csa2_compress_and_store(s, kvc, scc, carry, a.comp_norm, a.idx_wk, a.idx_knorm,
+                                                             sc.inv_yarn.view(0, 128), pos, comp, st->ikeys(ks), n,
+                                                             T.compress_ratio));
+                    }
+                    // Lightning indexer (index-source layers); reuse layers keep the last selection in sc.topk.
+                    // In strict rows-exact mode, cap calls to <= 8 rows so the indexer stays on its IEEE-strict
+                    // exact scorer (rows > 8 dispatches the fast MMA prefill scorer).
+                    if (do_index) {
+                        const uint32_t idx_step = exact ? std::min<uint32_t>(idx_block, kMaxTokensPerStep) : idx_block;
+                        for (uint32_t b0 = 0; b0 < n; b0 += idx_step) {
+                            const uint32_t m = std::min(idx_step, n - b0);
+                            const uint32_t rr = r0 + b0;
+                            DS41_TRY(kn::csa2_lightning_indexer(
+                                s, rows_of(sc.qidx, uint64_t(kIndexNumHeads) * kIndexHeadDim * 2u, rr, m),
+                                rows_of(sc.widx, uint64_t(kIndexNumHeads) * 2u, rr, m), st->ikeys(ks),
+                                md.pos.view(uint64_t(rr) * 4u, uint64_t(m) * 4u), rows_of(sc.topk, kIndexTopK * 4u, rr, m),
+                                rows_of(sc.cand, kCandTopKBlocks * 4u, rr, m),
+                                sc.idx_ws.view(0, uint64_t(m) * idx_row_bytes), m, T.compress_ratio, T.writes_cands,
+                                T.reads_cands));
+                        }
+                    }
+                } else if (draft) {
+                    comp = st->ds_ring(ring_layer);
+                    topk = md.ctx_slots.view(0, uint64_t(R) * kIndexTopK * 4u);
+                }
+            }
+            {
+                DS41_PROF(kPCsa2Attn);
+                const uint64_t qo = uint64_t(r0) * HD * 2u, qn = uint64_t(n) * HD * 2u;
+                DS41_TRY(kn::csa2_attention(s, q.slice(qo, qn), ring, comp, topk, a.attn_sink, inv, pos,
+                                            attn.slice(qo, qn), n, Hl, ring_size, min_swa, draft, 0,
+                                            draft ? n : 0u, exact));
+            }
+            if (big) {
+                const uint32_t hi = g.pos0 + n;
+                const uint32_t lo = hi > kSlidingWindow ? hi - kSlidingWindow : 0u;
+                DS41_TRY(ring_copy(slot_ring, kSwaRingSize, ring, ring_size, lo, hi));
+            }
         }
 
         // Grouped output projection: [R, G, 4096] -> per-group wo_a -> [R, G * 1024] -> wo_b partial.
@@ -836,6 +1067,17 @@ struct DeepSeekV41Engine::Impl {
         if (draft && R != kDsparkBlockSize && !direct) {
             return Status::Err(ErrorCode::InvalidArgument, "deepseek_v41: DSpark draft block must have 5 rows");
         }
+        const BufferView part = drows(sc.part, R);
+        DS41_TRY(output_projection(a, R, direct, draft, exact, attn, q, part));
+        return gather_partial(part, sc.gattn, uint64_t(R) * D, g_attn);
+    }
+
+    // Grouped wo_a (per local group) + wo_b of the attention output `attn` ([R, Gl * 8 heads * 512]) into `part`.
+    Status output_projection(const Dsv41AttnWeights& a, uint32_t R, bool direct, bool draft, bool exact,
+                             const BufferView& attn, const BufferView& q, const BufferView& part) {
+        DS41_PROF(kPAttnExl3);
+        CudaStream& s = *stream;
+        const BufferView s16 = sc.s16.view(), s32 = sc.s32.view();
         const CudaBuffer& perm_in = draft ? md.d_perm_in : md.perm_in;
         const CudaBuffer& perm_out = draft ? md.d_perm_out : md.perm_out;
         BufferView gin = attn;
@@ -856,9 +1098,7 @@ struct DeepSeekV41Engine::Impl {
                                               sc.zg.view(0, uint64_t(R) * Gl * kOLoraRank * 2u), z, R * Gl, kOLoraRank,
                                               0, R * Gl));
         }
-        const BufferView part = drows(sc.part, R);
-        DS41_TRY(kn::exl3_linear(s, z, a.wo_b, part, s16, s32, R, false, false, exact));
-        return gather_partial(part, sc.gattn, uint64_t(R) * D, g_attn);
+        return kn::exl3_linear(s, z, a.wo_b, part, s16, s32, R, false, false, exact);
     }
 
     // MoE block on u [R, D] -> F32 rank partial gathered into *g_ffn ([W, R, D] F32).
@@ -869,19 +1109,32 @@ struct DeepSeekV41Engine::Impl {
         const BufferView ids = sc.rids.view(0, uint64_t(R) * k * 4u);
         const BufferView wts = sc.rwts.view(0, uint64_t(R) * k * 4u);
         const BufferView y = frows(sc.y, R, D);
-        DS41_TRY(kn::moe_route_sqrtsoftplus(s, u, mw.gate_w, mw.gate_b, ids, wts, R, mw.num_experts, k,
-                                            mc.routed_scaling_factor));
-        DS41_TRY(kn::exl3_moe_shared(s, u, mw.sh_w1, mw.sh_w3, mw.sh_w2, y, sc.moe_ws.view(), R, mc.swiglu_limit, false,
-                                     exact));
-        DS41_TRY(kn::exl3_moe_routed(s, u, ids, wts, mw.w1, mw.w3, mw.w2, y, sc.moe_ws.view(), R, k, mc.swiglu_limit,
-                                     true, exact));
+        {
+            DS41_PROF(kPMoeRoute);
+            DS41_TRY(kn::moe_route_sqrtsoftplus(s, u, mw.gate_w, mw.gate_b, ids, wts, R, mw.num_experts, k,
+                                                mc.routed_scaling_factor));
+        }
+        {
+            DS41_PROF(kPMoeShared);
+            DS41_TRY(kn::exl3_moe_shared(s, u, mw.sh_w1, mw.sh_w3, mw.sh_w2, y, sc.moe_ws.view(), R, mc.swiglu_limit,
+                                         false, exact));
+        }
+        {
+            DS41_PROF(kPMoeRouted);
+            DS41_TRY(kn::exl3_moe_routed(s, u, ids, wts, mw.w1, mw.w3, mw.w2, y, sc.moe_ws.view(), R, k,
+                                         mc.swiglu_limit, true, exact));
+        }
         return gather_partial(y, sc.gffn, uint64_t(R) * D * 2u, g_ffn);
     }
 
     // Engram (contract §5.3/§5.4) of Engram slot `es` on the streams of R rows.
     Status engram_apply(const Dsv41LayerWeights& lw, uint32_t es, uint32_t R, uint64_t ticket, bool exact) {
         CudaStream& s = *stream;
-        if (ticket != 0u) DS41_TRY(engram->wait(ticket));
+        if (ticket != 0u) {
+            DS41_PROF(kPEngramWait);
+            DS41_TRY(engram->wait(ticket));
+        }
+        DS41_PROF(kPEngramGpu);
         const CudaBuffer& stage = md.eng_stage[es];
         BufferView raw;
         if (!tp) {
@@ -928,10 +1181,16 @@ struct DeepSeekV41Engine::Impl {
     // =================================================================================================================
     // Target pass (pure device enqueue; graph-capturable for Full passes of R <= 8)
     // =================================================================================================================
+    // DSpark tap slots whose tap is produced by the CED ENCODER pass (tap layer <= E: the boundary entering layer t is
+    // computed from layers < t, so layer E's own entry tap comes from the encoder tail's attention site).
+    bool enc_tap(uint32_t t) const noexcept {
+        return mc.ced_enabled() && t < mc.dspark_target_layer_ids.size() && mc.dspark_target_layer_ids[t] <= E;
+    }
+
     Status enqueue_pass(const PassCtx& pc) {
         CudaStream& s = *stream;
         const uint32_t R = pc.rows;
-        Dsv41KvState* st = pc.st;
+        Dsv41KvState* st = pc.seg[0].st;
         const bool replay = pc.kind == PassKind::Replay;
         const uint32_t l_begin = replay ? E : 0u;
         const uint32_t l_end = pc.kind == PassKind::Encoder ? E : L;
@@ -939,6 +1198,14 @@ struct DeepSeekV41Engine::Impl {
 
         if (!replay) {
             DS41_TRY(embed_streams(md.ids.view(0, uint64_t(R) * 4u), R));
+            const int32_t t0 = mc.topo[0].dspark_tap_slot;
+            if (pc.taps && t0 >= 0) {
+                // Tap entering layer 0 = mean of the 4 replicated embedding streams (identity post update:
+                // post = 0, comb = I, zero partial; writes the stream mean into the tap).
+                DS41_PROF(kPMhc);
+                DS41_TRY(kn::mhc_post_only(s, xrows(R), drows(sc.zero_part, R), c4(sc.post_zero, R),
+                                           c16(sc.comb_eye, R), tap_view(static_cast<uint32_t>(t0), R), R, 1u, false));
+            }
         } else {
             // Rows entering the first decoder layer come from the CED stash (X', u, and the layer-E attention site).
             DS41_TRY(s.copy_d2d_async(xrows(R), st->stash_x(), uint64_t(R) * kHcFlatDim * 2u));
@@ -946,42 +1213,59 @@ struct DeepSeekV41Engine::Impl {
             DS41_TRY(s.copy_d2d_async(c4(sc.a_pre, R), st->stash_pre(), uint64_t(R) * 16u));
             DS41_TRY(s.copy_d2d_async(c4(sc.a_post, R), st->stash_post(), uint64_t(R) * 16u));
             DS41_TRY(s.copy_d2d_async(c16(sc.a_comb, R), st->stash_comb(), uint64_t(R) * 64u));
-            const int32_t tap = mc.topo[E].dspark_tap_slot;
-            if (pc.taps && tap >= 0) {
-                // Tap of the stashed X' (identity post update: post = 0, comb = I, zero partial -> X' == X exactly).
-                DS41_TRY(kn::mhc_post_only(s, xrows(R), drows(sc.zero_part, R), c4(sc.post_zero, R),
-                                           c16(sc.comb_eye, R), tap_view(static_cast<uint32_t>(tap), R), R, 1u, false));
+            if (pc.taps) {
+                // Encoder-layer taps (tap layer <= E) of the replay rows were stashed by the encoder pass: restore them
+                // so after the replay ALL tap slots hold the true taps of [R_0, n - 1) (review: CED tap poisoning).
+                for (uint32_t t = 0; t < kDsv41NumTaps; ++t) {
+                    if (!enc_tap(t)) continue;
+                    DS41_TRY(s.copy_d2d_async(tap_view(t, R), st->stash_enc_tap(t), uint64_t(R) * D * 2u));
+                }
             }
         }
 
         for (uint32_t l = l_begin; l < l_end; ++l) {
             const LayerTopology& T = mc.topo[l];
             const Dsv41LayerWeights& lw = w->layers[l];
-            const BufferView tap = (pc.taps && T.dspark_tap_slot >= 0)
+            const BufferView tap = (pc.taps && T.dspark_tap_slot >= 0 && l > 0u && !(replay && l == E))
                                        ? tap_view(static_cast<uint32_t>(T.dspark_tap_slot), R)
                                        : BufferView{};
             if (!(replay && l == E)) {
                 DS41_TRY(attn_site(lw, T, l, R, g_ffn, tap, pc));
             }
             const bool decoder = l >= E && mc.ced_enabled();
-            DS41_TRY(attention(lw, T, st, st->swa_ring(l), pc.pos0, R, pc.exact, decoder ? pc.min_swa : 0,
-                               replay && l == E, false, 0, &g_attn));
-            DS41_TRY(kn::mhc_boundary_fused(s, xrows(R), g_attn, c4(sc.a_pre, R), c4(sc.a_post, R), c16(sc.a_comb, R),
-                                            lw.ffn_norm, lw.hc_ffn.fn, lw.hc_ffn.base, lw.hc_ffn.scale, drows(sc.u, R),
-                                            c4(sc.f_pre, R), c4(sc.f_post, R), c16(sc.f_comb, R), BufferView{}, R, W,
-                                            false));
+            DS41_TRY(attention(lw, T, l, pc.seg.data(), pc.nseg, R, pc.exact, decoder ? pc.min_swa : 0,
+                               replay && l == E, false, &g_attn));
+            {
+                DS41_PROF(kPMhc);
+                DS41_TRY(kn::mhc_boundary_fused(s, xrows(R), g_attn, c4(sc.a_pre, R), c4(sc.a_post, R),
+                                                c16(sc.a_comb, R), lw.ffn_norm, lw.hc_ffn.fn, lw.hc_ffn.base,
+                                                lw.hc_ffn.scale, drows(sc.u, R), c4(sc.f_pre, R), c4(sc.f_post, R),
+                                                c16(sc.f_comb, R), BufferView{}, R, W, false));
+            }
             DS41_TRY(moe(lw.moe, R, pc.exact, &g_ffn));
         }
 
         if (pc.kind == PassKind::Encoder) {
-            // CED tail: the first decoder layer's attention site (X', u, coefficients) + its compressor; stash rows.
+            // CED tail: the first decoder layer's attention site (X', u, coefficients; and its entry tap when layer E is
+            // a tap layer) + its compressor; stash rows.
             const LayerTopology& T = mc.topo[E];
             const Dsv41LayerWeights& lw = w->layers[E];
-            DS41_TRY(attn_site(lw, T, E, R, g_ffn, BufferView{}, pc));
+            const BufferView tap_e = (pc.taps && T.dspark_tap_slot >= 0)
+                                         ? tap_view(static_cast<uint32_t>(T.dspark_tap_slot), R)
+                                         : BufferView{};
+            DS41_TRY(attn_site(lw, T, E, R, g_ffn, tap_e, pc));
             if (T.role == LayerAttnRole::Full) DS41_TRY(compressor_only(lw, T, st, R, pc.exact));
             uint32_t src = 0, dst = 0, n = 0;
             const CedPlan& plan = *ced_plan_cur;
             if (ced_stash_overlap(plan, pc.pos0, pc.pos0 + R, &src, &dst, &n)) {
+                if (pc.taps) {
+                    for (uint32_t t = 0; t < kDsv41NumTaps; ++t) {
+                        if (!enc_tap(t)) continue;
+                        DS41_TRY(s.copy_d2d_async(st->stash_enc_tap(t).slice(uint64_t(dst) * D * 2u, uint64_t(n) * D * 2u),
+                                                  tap_view(t, R).slice(uint64_t(src) * D * 2u, uint64_t(n) * D * 2u),
+                                                  uint64_t(n) * D * 2u));
+                    }
+                }
                 DS41_TRY(s.copy_d2d_async(st->stash_x().slice(uint64_t(dst) * kHcFlatDim * 2u, uint64_t(n) * kHcFlatDim * 2u),
                                           sc.X.view(uint64_t(src) * kHcFlatDim * 2u, uint64_t(n) * kHcFlatDim * 2u),
                                           uint64_t(n) * kHcFlatDim * 2u));
@@ -997,8 +1281,11 @@ struct DeepSeekV41Engine::Impl {
             return Status::Ok();
         }
         if (pc.kind == PassKind::Replay || pc.head == HeadKind::None) return Status::Ok();
-        DS41_TRY(kn::mhc_final_boundary(s, xrows(R), g_ffn, c4(sc.f_pre, R), c4(sc.f_post, R), c16(sc.f_comb, R),
-                                        w->final_norm, drows(sc.hidden, R), drows(sc.normed, R), R, W, true));
+        {
+            DS41_PROF(kPMhc);
+            DS41_TRY(kn::mhc_final_boundary(s, xrows(R), g_ffn, c4(sc.f_pre, R), c4(sc.f_post, R), c16(sc.f_comb, R),
+                                            w->final_norm, drows(sc.hidden, R), drows(sc.normed, R), R, W, true));
+        }
         if (R <= std::max<uint32_t>(kHeadRowBlock, kMaxTokensPerStep)) {
             DS41_TRY(enqueue_head(0, R, pc.head));
         }
@@ -1010,18 +1297,24 @@ struct DeepSeekV41Engine::Impl {
                      const BufferView& g_ffn, const BufferView& tap, const PassCtx& pc) {
         CudaStream& s = *stream;
         if (l == 0u) {
+            DS41_PROF(kPMhc);
             return kn::mhc_site_only(s, xrows(R), BufferView{}, lw.attn_norm, lw.hc_attn.fn, lw.hc_attn.base,
                                      lw.hc_attn.scale, drows(sc.u, R), c4(sc.a_pre, R), c4(sc.a_post, R),
                                      c16(sc.a_comb, R), R);
         }
         if (T.engram_slot >= 0 && engram_on) {
             const uint32_t es = static_cast<uint32_t>(T.engram_slot);
-            DS41_TRY(kn::mhc_post_only(s, xrows(R), g_ffn, c4(sc.f_post, R), c16(sc.f_comb, R), tap, R, W, true));
+            {
+                DS41_PROF(kPMhc);
+                DS41_TRY(kn::mhc_post_only(s, xrows(R), g_ffn, c4(sc.f_post, R), c16(sc.f_comb, R), tap, R, W, true));
+            }
             DS41_TRY(engram_apply(lw, es, R, es < kMaxEngramSlots ? pc.eng_ticket[es] : 0u, pc.exact));
+            DS41_PROF(kPMhc);
             return kn::mhc_site_only(s, xrows(R), c4(sc.f_pre, R), lw.attn_norm, lw.hc_attn.fn, lw.hc_attn.base,
                                      lw.hc_attn.scale, drows(sc.u, R), c4(sc.a_pre, R), c4(sc.a_post, R),
                                      c16(sc.a_comb, R), R);
         }
+        DS41_PROF(kPMhc);
         return kn::mhc_boundary_fused(s, xrows(R), g_ffn, c4(sc.f_pre, R), c4(sc.f_post, R), c16(sc.f_comb, R),
                                       lw.attn_norm, lw.hc_attn.fn, lw.hc_attn.base, lw.hc_attn.scale, drows(sc.u, R),
                                       c4(sc.a_pre, R), c4(sc.a_post, R), c16(sc.a_comb, R), tap, R, W, true);
@@ -1050,6 +1343,7 @@ struct DeepSeekV41Engine::Impl {
     // Vocab-parallel head of normed rows [row0, row0 + n): Greedy -> per-rank top-1 (gathered) into pinned h_vals /
     // h_ids [W, n]; Logits -> full F32 logits [n, V] (TP = 2 re-interleaved) left in logits_view(n).
     Status enqueue_head(uint32_t row0, uint32_t n, HeadKind kind) {
+        DS41_PROF(kPHead);
         CudaStream& s = *stream;
         const BufferView x = sc.normed.view(uint64_t(row0) * D * 2u, uint64_t(n) * D * 2u);
         const BufferView lg = sc.logits.view(0, uint64_t(n) * Vl * 4u);
@@ -1103,9 +1397,24 @@ struct DeepSeekV41Engine::Impl {
     }
 
     // Runs one target pass: metadata + Engram prefetch, then eager enqueue or a captured graph (Full, R <= 8).
+    // Grow a slot's compressed pools so positions [0, needed) fit (doubling, OomGuard-checked). Any reallocation drops
+    // every captured graph (they baked the old pool views); the next steps recapture.
+    Status grow_slot(Dsv41KvState* st, uint32_t needed) {
+        bool re = false;
+        DS41_TRY(st->ensure_capacity(*dev, *stream, std::min<uint32_t>(needed, cfg.max_model_len), &re));
+        if (re) {
+            stream->invalidate_graphs();
+            ++kv_regrows;
+        }
+        return Status::Ok();
+    }
+
     Status run_pass(PassCtx& pc) {
-        DS41_TRY(stream->synchronize());  // pinned metadata is rewritten below
-        const bool graph = graphs_on && pc.kind == PassKind::Full && pc.rows <= kMaxTokensPerStep &&
+        normalize_segments(pc);
+        for (uint32_t s = 0; s < pc.nseg; ++s) DS41_TRY(grow_slot(pc.seg[s].st, pc.seg[s].pos0 + pc.seg[s].rows));
+        // The pinned pass metadata is rewritten below: wait only for the last pass that read it (no full sync).
+        DS41_TRY(fence_wait(fence_pass));
+        const bool graph = graphs_on && pc.nseg == 1u && pc.kind == PassKind::Full && pc.rows <= kMaxTokensPerStep &&
                            pc.head != HeadKind::None && pc.exact;
         DS41_TRY(prepare_pass(pc, graph));
         if (!graph) {
@@ -1114,47 +1423,86 @@ struct DeepSeekV41Engine::Impl {
             for (uint64_t t : pc.eng_ticket) {
                 if (t != 0u) (void)engram->wait(t);
             }
-            return st;
+            DS41_TRY(st);
+            return fence_mark(fence_pass);
         }
+        DS41_TRY(launch_pass_graph(pc));
+        return fence_mark(fence_pass);
+    }
+
+    Status launch_pass_graph(const PassCtx& pc) {
         GraphKey key{};
         key.step_kind = pc.rows == 1u ? uint8_t{0} : uint8_t{1};
         key.rows = static_cast<uint16_t>(pc.rows);
         key.batch_bucket = static_cast<uint16_t>(pc.slot + 1u);
         key.spec_mode = static_cast<uint8_t>(cfg.spec.mode);
         key.flags = static_cast<uint8_t>((pc.head == HeadKind::Logits ? 1u : 0u) | (pc.taps ? 2u : 0u));
+        return launch_graph_or_capture(key, [this, cap = pc]() { return enqueue_pass(cap); });
+    }
+
+    // Replays the graph of `key`, or captures `fn` (BY VALUE: host-fallback streams keep the callable for later
+    // launch_graph() replays) and launches it. Every per-step input of a captured body reaches the device through pinned
+    // metadata buffers; by-value kernel scalars inside a body are constants of the key.
+    template <typename Fn>
+    Status launch_graph_or_capture(const GraphKey& key, Fn fn) {
         if (stream->has_graph(key)) {
+            DS41_PROF(kPGraphReplay);
             ++graph_launches;
             return stream->launch_graph(key);
         }
         ++graph_captures;
-        const PassCtx cap = pc;  // tickets already consumed (graph mode waits before capture)
-        // Capture BY VALUE: host-fallback streams keep the callable for later launch_graph() replays. PassCtx is a POD
-        // whose pointers are the persistent slot state (st) plus host ids / history read only by prepare_pass (never by
-        // enqueue_pass); positions / slots / ids reach the device through the pinned metadata buffers.
-        return stream->capture_and_launch(key, [this, cap]() { return enqueue_pass(cap); });
+        capturing = true;
+        const Status st = stream->capture_and_launch(key, fn);  // std::function holds a COPY of fn
+        capturing = false;
+        return st;
     }
 
     // =================================================================================================================
     // DSpark (contract §6)
     // =================================================================================================================
-    // Commit DSpark context rows [r_lo, r_hi) of the last pass (taps in sc.taps) at positions pos0 + r.
-    Status ds_commit(Dsv41KvState* st, uint32_t pos0, uint32_t r_lo, uint32_t r_hi, uint32_t pass_rows) {
-        if (!dspark_on || r_hi <= r_lo) return Status::Ok();
-        CudaStream& s = *stream;
+    // Commit DSpark context: tap rows [tap_row0, tap_row0 + n) of the last pass (sc.taps) are the committed positions
+    // [pos_first, pos_first + n) of slot `slot`. Graph-captured for n <= 8 (decode / verify commits).
+    Status ds_commit(Dsv41KvState* st, uint32_t slot, uint32_t pos_first, uint32_t tap_row0, uint32_t n) {
+        if (!dspark_on || n == 0u) return Status::Ok();
+        DS41_PROF(kPDsCommit);
         // Only the last 128 committed rows are ever read (§6.1).
-        if (r_hi - r_lo > kCtxCommitRows) r_lo = r_hi - kCtxCommitRows;
-        const uint32_t n = r_hi - r_lo;
-        DS41_TRY(s.synchronize());  // c_pos / c_slot / tap_perm are pinned metadata
+        if (n > kCtxCommitRows) {
+            const uint32_t skip = n - kCtxCommitRows;
+            tap_row0 += skip;
+            pos_first += skip;
+            n = kCtxCommitRows;
+        }
+        DS41_TRY(fence_wait(fence_commit));  // c_pos / c_slot / tap_perm are pinned metadata
         int32_t* cp = host<int32_t>(md.c_pos);
         int32_t* cs = host<int32_t>(md.c_slot);
         int32_t* tpm = host<int32_t>(md.tap_perm);
         for (uint32_t r = 0; r < n; ++r) {
-            const uint32_t p = pos0 + r_lo + r;
+            const uint32_t p = pos_first + r;
             cp[r] = static_cast<int32_t>(p);
             cs[r] = static_cast<int32_t>(p % kSwaRingSize);
-            for (uint32_t t = 0; t < 3u; ++t) tpm[r * 3u + t] = static_cast<int32_t>(t * Rmax + r_lo + r);
+            for (uint32_t t = 0; t < kDsv41NumTaps; ++t) tpm[r * 3u + t] = static_cast<int32_t>(t * Rmax + tap_row0 + r);
         }
-        (void)pass_rows;
+        if (draft_graphs_on && n <= kMaxTokensPerStep) {
+            GraphKey key{};
+            key.step_kind = 3;
+            key.rows = static_cast<uint16_t>(n);
+            key.batch_bucket = static_cast<uint16_t>(slot + 1u);
+            key.spec_mode = static_cast<uint8_t>(cfg.spec.mode);
+            DS41_TRY(launch_graph_or_capture(key, [this, st, n]() { return enqueue_ds_commit(st, n); }));
+        } else {
+            DS41_TRY(enqueue_ds_commit(st, n));
+        }
+        DS41_TRY(fence_mark(fence_commit));
+        Dsv41SeqCursor& c = st->cursor();
+        const uint32_t lo = pos_first, hi = pos_first + n;
+        if (c.ds_ctx_hi != lo) c.ds_ctx_lo = lo;  // non-contiguous history => restart the window
+        c.ds_ctx_hi = hi;
+        return Status::Ok();
+    }
+
+    // Device body of ds_commit (positions / ring slots / tap rows only through the pinned metadata).
+    Status enqueue_ds_commit(Dsv41KvState* st, uint32_t n) {
+        CudaStream& s = *stream;
         const BufferView cat = sc.taps_cat.view(0, uint64_t(n) * 3u * D * 2u);
         DS41_TRY(kn::embed_lookup_sharded(s, md.tap_perm.view(0, uint64_t(n) * 12u), sc.taps.view(), cat, n * 3u, D, 0,
                                           3u * Rmax));
@@ -1170,25 +1518,20 @@ struct DeepSeekV41Engine::Impl {
             DS41_TRY(kn::kv_rope_and_quantize_584(s, kv, sc.inv_plain.view(0, 128), md.c_pos.view(0, uint64_t(n) * 4u),
                                                   md.c_slot.view(0, uint64_t(n) * 4u), st->ds_ring(b), n));
         }
-        Dsv41SeqCursor& c = st->cursor();
-        const uint32_t lo = pos0 + r_lo, hi = pos0 + r_hi;
-        if (c.ds_ctx_hi != lo) c.ds_ctx_lo = lo;  // non-contiguous history => restart the window
-        c.ds_ctx_hi = hi;
         return Status::Ok();
     }
 
     // One DSpark draft block for the anchor at position P: fills drafts[0..5) and confidences.
-    Status ds_draft(Dsv41KvState* st, int32_t anchor, uint32_t P, int32_t* drafts, float* confs) {
+    Status ds_draft(Dsv41KvState* st, uint32_t slot, int32_t anchor, uint32_t P, int32_t* drafts, float* confs) {
+        DS41_PROF(kPDsDraft);
         CudaStream& s = *stream;
         const uint32_t N = kDsparkBlockSize;
-        DS41_TRY(s.synchronize());
+        DS41_TRY(fence_wait(fence_draft));  // d_ids / d_pos / ctx_slots are pinned metadata
         int32_t* di = host<int32_t>(md.d_ids);
         int32_t* dp = host<int32_t>(md.d_pos);
-        int32_t* ds = host<int32_t>(md.d_slot);
         for (uint32_t i = 0; i < N; ++i) {
             di[i] = i == 0u ? anchor : mc.dspark_noise_token_id;
             dp[i] = static_cast<int32_t>(P + i);
-            ds[i] = static_cast<int32_t>((P + i) % kSwaRingSize);
         }
         int32_t* cs = host<int32_t>(md.ctx_slots);
         const uint32_t lo = P > kSlidingWindow ? P - kSlidingWindow : 0u;
@@ -1198,10 +1541,41 @@ struct DeepSeekV41Engine::Impl {
             for (uint32_t p = lo; p < P; ++p) row[j++] = static_cast<int32_t>(p % kSwaRingSize);
             for (; j < kIndexTopK; ++j) row[j] = -1;
         }
+        // mtp.0..2 + head + candidate top-K (+ TP gather / re-interleave): one captured graph per slot. The Markov
+        // kernel takes the anchor BY VALUE, so it always runs eagerly after the (replayed) body.
+        if (draft_graphs_on) {
+            GraphKey key{};
+            key.step_kind = 2;
+            key.rows = static_cast<uint16_t>(N);
+            key.batch_bucket = static_cast<uint16_t>(slot + 1u);
+            key.spec_mode = static_cast<uint8_t>(cfg.spec.mode);
+            DS41_TRY(launch_graph_or_capture(key, [this, st]() { return enqueue_ds_draft(st); }));
+        } else {
+            DS41_TRY(enqueue_ds_draft(st));
+        }
+        const Dsv41DsparkWeights& dw = w->dspark;
+        const BufferView cv = tp ? sc.cand_vals.view(0, uint64_t(N) * W * kc * 4u) : sc.tk_vals.view(0, uint64_t(N) * kc * 4u);
+        const BufferView ci = tp ? sc.cand_ids.view(0, uint64_t(N) * W * kc * 4u) : sc.tk_ids.view(0, uint64_t(N) * kc * 4u);
+        DS41_TRY(kn::dspark_markov_draft(s, ci, cv, drows(sc.hidden, N), dw.markov_w1, dw.markov_w2, dw.conf_w,
+                                         md.h_draft.view(0, N * 4u), md.h_conf.view(0, N * 4u), anchor, N, W * kc));
+        DS41_TRY(fence_mark(fence_draft));
+        DS41_TRY(s.synchronize());  // the host decides the verify width from these drafts / confidences
+        std::memcpy(drafts, md.h_draft.host_ptr, N * 4u);
+        std::memcpy(confs, md.h_conf.host_ptr, N * 4u);
+        return Status::Ok();
+    }
+
+    // Device body of one DSpark draft block (all inputs device-indirect: d_ids, d_pos, ctx_slots, the slot's rings).
+    Status enqueue_ds_draft(Dsv41KvState* st) {
+        CudaStream& s = *stream;
+        const uint32_t N = kDsparkBlockSize;
         const Dsv41DsparkWeights& dw = w->dspark;
         DS41_TRY(embed_streams(md.d_ids.view(0, N * 4u), N));
         BufferView g_ffn, g_attn;
         LayerTopology swa{};
+        PassSeg seg{};
+        seg.st = st;
+        seg.rows = N;
         for (uint32_t b = 0; b < mc.dspark_num_layers; ++b) {
             const Dsv41LayerWeights& lw = dw.blocks[b];
             swa.layer_id = b;
@@ -1215,8 +1589,7 @@ struct DeepSeekV41Engine::Impl {
                                                 lw.hc_attn.scale, drows(sc.u, N), c4(sc.a_pre, N), c4(sc.a_post, N),
                                                 c16(sc.a_comb, N), BufferView{}, N, W, true));
             }
-            DS41_TRY(attention(lw, swa, st, st->ds_ring(b), P, N, true, 0, false, true, static_cast<int32_t>(P),
-                               &g_attn));
+            DS41_TRY(attention(lw, swa, b, &seg, 1u, N, true, 0, false, true, &g_attn));
             DS41_TRY(kn::mhc_boundary_fused(s, xrows(N), g_attn, c4(sc.a_pre, N), c4(sc.a_post, N), c16(sc.a_comb, N),
                                             lw.ffn_norm, lw.hc_ffn.fn, lw.hc_ffn.base, lw.hc_ffn.scale, drows(sc.u, N),
                                             c4(sc.f_pre, N), c4(sc.f_post, N), c16(sc.f_comb, N), BufferView{}, N, W,
@@ -1231,28 +1604,19 @@ struct DeepSeekV41Engine::Impl {
         const BufferView tv = sc.tk_vals.view(0, uint64_t(N) * kc * 4u);
         const BufferView ti = sc.tk_ids.view(0, uint64_t(N) * kc * 4u);
         DS41_TRY(kn::logits_topk_local(s, lg, tv, ti, N, Vl, vlo, kc));
-        BufferView cv = tv, ci = ti;
         if (tp) {
+            DS41_PROF(kPRoceAg);
             const BufferView gv = sc.tk_gvals.view(0, uint64_t(W) * N * kc * 4u);
             const BufferView gi = sc.tk_gids.view(0, uint64_t(W) * N * kc * 4u);
             DS41_TRY(comm->all_gather_bf16(tv, gv, uint64_t(N) * kc * 2u, s));
             DS41_TRY(comm->all_gather_bf16(ti, gi, uint64_t(N) * kc * 2u, s));
-            cv = sc.cand_vals.view(0, uint64_t(N) * W * kc * 4u);
-            ci = sc.cand_ids.view(0, uint64_t(N) * W * kc * 4u);
-            const uint64_t rb = uint64_t(kc) * 4u;
-            for (uint32_t r = 0; r < N; ++r) {
-                for (uint32_t k = 0; k < W; ++k) {
-                    const uint64_t d_off = (uint64_t(r) * W + k) * rb, s_off = (uint64_t(k) * N + r) * rb;
-                    DS41_TRY(s.copy_d2d_async(cv.slice(d_off, rb), gv.slice(s_off, rb), rb));
-                    DS41_TRY(s.copy_d2d_async(ci.slice(d_off, rb), gi.slice(s_off, rb), rb));
-                }
-            }
+            // [W, 5, kc] -> [5, W, kc] in ONE row gather each (raw uint16 copies: bit-exact for F32 / I32 records).
+            const uint32_t words = kc * 2u;  // 16-bit words per kc-record row
+            DS41_TRY(kn::embed_lookup_sharded(s, md.d_cand_perm.view(0, uint64_t(N) * W * 4u), gv,
+                                              sc.cand_vals.view(0, uint64_t(N) * W * kc * 4u), N * W, words, 0, N * W));
+            DS41_TRY(kn::embed_lookup_sharded(s, md.d_cand_perm.view(0, uint64_t(N) * W * 4u), gi,
+                                              sc.cand_ids.view(0, uint64_t(N) * W * kc * 4u), N * W, words, 0, N * W));
         }
-        DS41_TRY(kn::dspark_markov_draft(s, ci, cv, drows(sc.hidden, N), dw.markov_w1, dw.markov_w2, dw.conf_w,
-                                         md.h_draft.view(0, N * 4u), md.h_conf.view(0, N * 4u), anchor, N, W * kc));
-        DS41_TRY(s.synchronize());
-        std::memcpy(drafts, md.h_draft.host_ptr, N * 4u);
-        std::memcpy(confs, md.h_conf.host_ptr, N * 4u);
         return Status::Ok();
     }
 
@@ -1294,6 +1658,10 @@ struct DeepSeekV41Engine::Impl {
                 slot_busy[i] = 1u;
                 DS41_TRY(slots[i]->reset(*stream));
                 if (i < sfx.size() && sfx[i]) sfx[i]->reset();
+                if (i < slot_cut.size()) {
+                    slot_cut[i] = kCutInit;
+                    slot_acc[i] = 0.5f * (kAccHigh + kAccLow);  // neutral start: no immediate cut move
+                }
                 *out = i;
                 return Status::Ok();
             }
@@ -1378,6 +1746,15 @@ struct DeepSeekV41Engine::Impl {
             return false;
         }
         a.slot = slot;
+        {
+            // On-demand pool growth: room for the prompt + 1024 tokens now; past that the pools double only when the
+            // sequence actually approaches the capacity (a huge max_tokens never pre-grows to max_model_len).
+            const Status gs = grow_slot(slots[slot].get(), a.prompt_len + 1024u);
+            if (!gs.ok()) {
+                finish(a, FinishReason::Error, {}, gs.message);
+                return false;
+            }
+        }
         a.toks = a.req.prompt_tokens;
         a.toks.reserve(size_t(a.prompt_len) + std::min<uint32_t>(a.req.sampling.max_tokens, cfg.max_model_len) + 8u);
         a.comp.resize(a.toks.size());
@@ -1411,15 +1788,25 @@ struct DeepSeekV41Engine::Impl {
                 pc.kind = a.phase == Phase::Encoder ? PassKind::Encoder : PassKind::Full;
                 pc.head = HeadKind::None;
                 pc.exact = cfg.strict_rows_exact || n <= kMaxTokensPerStep;
-                // Full prefill: DSpark context for the last 128 prompt rows (the encoder pass has no taps).
-                const bool want_taps = dspark_on && pc.kind == PassKind::Full &&
-                                       a.prefill_done + n + kCtxCommitRows > plan.prefill_end;
+                // CED-equivalent full prefill: decoder layers clamp their SWA window at R_0 exactly like the replay.
+                if (pc.kind == PassKind::Full && mc.ced_enabled()) pc.min_swa = static_cast<int32_t>(plan.r0);
+                bool want_taps = false;
+                if (dspark_on && pc.kind == PassKind::Full) {
+                    // Full prefill: DSpark context for the last 128 prompt rows.
+                    want_taps = a.prefill_done + n + kCtxCommitRows > plan.prefill_end;
+                } else if (dspark_on) {
+                    // Encoder chunk overlapping the replay tail [R_0, n - 1): compute (and stash) the ENCODER-layer
+                    // taps of those rows -- the replay never visits layers < E (review: CED tap poisoning).
+                    uint32_t s0 = 0, d0 = 0, m0 = 0;
+                    want_taps = ced_stash_overlap(plan, a.prefill_done, a.prefill_done + n, &s0, &d0, &m0);
+                }
                 pc.taps = want_taps;
                 ced_plan_cur = &plan;
                 DS41_TRY(run_pass(pc));
-                if (want_taps) DS41_TRY(ds_commit(st, pc.pos0, 0, n, n));
+                if (want_taps && pc.kind == PassKind::Full) DS41_TRY(ds_commit(st, a.slot, pc.pos0, 0, n));
                 st->cursor().advance(n, a.comp.data() + a.prefill_done);
                 a.prefill_done += n;
+                prof_report("prefill chunk");
                 if (a.prefill_done < plan.prefill_end) return Status::Ok();
             }
             if (a.phase == Phase::Encoder && plan.keep > 0u) {
@@ -1440,9 +1827,11 @@ struct DeepSeekV41Engine::Impl {
             pc.min_swa = static_cast<int32_t>(plan.r0);
             pc.taps = dspark_on;
             DS41_TRY(run_pass(pc));
-            if (dspark_on) DS41_TRY(ds_commit(st, plan.r0, 0, plan.keep, plan.keep));
+            if (dspark_on) DS41_TRY(ds_commit(st, a.slot, plan.r0, 0, plan.keep));
+            prof_report("ced replay");
         }
-        st->cursor().r0 = a.phase == Phase::FullPrefill ? 0u : plan.r0;
+        // CED and the CED-equivalent full prefill both leave decoder rings valid from R_0 on.
+        st->cursor().r0 = mc.ced_enabled() ? plan.r0 : 0u;
         a.phase = Phase::Decode;
         a.m.prompt_ms = ms_since(a.t0);
         a.t_dec = Clock::now();
@@ -1535,105 +1924,230 @@ struct DeepSeekV41Engine::Impl {
         return Status::Ok();
     }
 
-    // One decode / speculative step of `a` (anchor = a.toks.back() at P = seq_len). Emits tokens.
-    Status decode_step(Active& a, Dsv41DebugResult* dbg = nullptr) {
-        Dsv41KvState* st = slots[a.slot].get();
-        Dsv41SeqCursor& cur = st->cursor();
-        const uint32_t P = cur.seq_len;
-        const int32_t anchor = a.toks.back();
-        const bool full = needs_full_logits(a);
-        int32_t rows_ids[kMaxTokensPerStep] = {};
-        int32_t drafts[kMaxTokensPerStep] = {};
-        uint32_t k = 0;
-        rows_ids[0] = anchor;
+    // ---- speculative drafting ---------------------------------------------------------------------------------------
+    // Draft budget of a stream: spec_k, the remaining tokens and the context room (minus the anchor row), <= 7.
+    uint32_t base_kcap(const Active& a) const {
+        const uint32_t P = slots[a.slot]->cursor().seq_len;
         const uint32_t rem = remaining(a);
         const uint32_t room = cfg.max_model_len > P + 1u ? cfg.max_model_len - P - 1u : 0u;
-        const uint32_t kcap = std::min({spec_k, rem > 0u ? rem - 1u : 0u, room > 0u ? room - 1u : 0u,
-                                        kMaxTokensPerStep - 1u});
+        return std::min({spec_k, rem > 0u ? rem - 1u : 0u, room > 0u ? room - 1u : 0u, kMaxTokensPerStep - 1u});
+    }
+
+    // DSpark confidence cut of a slot: the debug / A-B override, else the per-slot adaptive cut, else spec.fixed_cut.
+    float current_cut(uint32_t slot) const {
+        const float ov = cut_override.load(std::memory_order_relaxed);
+        if (ov >= 0.0f) return ov;
+        if (!cfg.spec.adaptive_cut) return cfg.spec.fixed_cut;
+        return slot < slot_cut.size() ? slot_cut[slot] : kCutInit;
+    }
+
+    // EWMA of the accept rate of DSpark-drafted verify steps steers the slot's cut: lower when drafts land (draft more),
+    // higher when they miss (hard prose: stop wasting verify rows). Inputs are lockstep on both TP ranks (rank 0's
+    // synced drafts + all-gathered greedy targets), and rank 0's (k, drafts) stay authoritative anyway.
+    void update_cut(uint32_t slot, uint32_t proposed, uint32_t accepted) {
+        if (!cfg.spec.adaptive_cut || proposed == 0u || slot >= slot_cut.size()) return;
+        const float rate = static_cast<float>(accepted) / static_cast<float>(proposed);
+        float& e = slot_acc[slot];
+        e = (1.0f - kAccEwmaAlpha) * e + kAccEwmaAlpha * rate;
+        float& c = slot_cut[slot];
+        if (e > kAccHigh) c = std::max(kCutMin, c - kCutStep);
+        else if (e < kAccLow) c = std::min(kCutMax, c + kCutStep);
+    }
+
+    struct StepDraft {
+        uint32_t P   = 0;
+        uint32_t k   = 0;
+        DraftSrc src = DraftSrc::None;
+        int32_t  rows_ids[kMaxTokensPerStep] = {};  // [anchor, drafts...]
+        int32_t  drafts[kMaxTokensPerStep] = {};
+    };
+
+    // Drafts up to `kcap` tokens for `a`: DSpark (when its context is complete) cut at the slot's confidence threshold,
+    // falling back to the zero-GPU-cost suffix automaton whenever DSpark yields nothing (also the SuffixOnly mode).
+    // TP = 2: one rank-0-authoritative sync whenever a drafting branch ran (both ranks take it together).
+    Status draft_for(Active& a, uint32_t kcap, StepDraft* d) {
+        Dsv41KvState* st = slots[a.slot].get();
+        Dsv41SeqCursor& cur = st->cursor();
+        d->P = cur.seq_len;
+        d->k = 0;
+        d->src = DraftSrc::None;
+        d->rows_ids[0] = a.toks.back();
         const bool spec_allowed = a.use_spec && spec_rt.load(std::memory_order_relaxed) && kcap > 0u;
+        SuffixAutomaton* sa = (a.slot < sfx.size() && sfx[a.slot]) ? sfx[a.slot].get() : nullptr;
         bool drafted = false;  // a drafting branch ran (identical on both TP ranks: lockstep inputs only)
-        if (spec_allowed && dspark_on && cur.dspark_ready(P)) {
+        if (spec_allowed && dspark_on && cur.dspark_ready(d->P)) {
             drafted = true;
             int32_t dd[kDsparkBlockSize] = {};
             float conf[kDsparkBlockSize] = {};
-            DS41_TRY(ds_draft(st, anchor, P, dd, conf));
-            const float ov = cut_override.load(std::memory_order_relaxed);
-            const float cut = ov >= 0.0f ? ov : (cfg.spec.adaptive_cut ? kDefaultDsparkCut : cfg.spec.fixed_cut);
+            DS41_TRY(ds_draft(st, a.slot, d->rows_ids[0], d->P, dd, conf));
+            const float cut = current_cut(a.slot);
             const uint32_t kmax = std::min<uint32_t>(kcap, kDsparkBlockSize);
-            while (k < kmax && conf[k] >= cut && dd[k] >= 0 && static_cast<uint32_t>(dd[k]) < V) {
-                drafts[k] = dd[k];
-                ++k;
+            while (d->k < kmax && conf[d->k] >= cut && dd[d->k] >= 0 && static_cast<uint32_t>(dd[d->k]) < V) {
+                d->drafts[d->k] = dd[d->k];
+                ++d->k;
             }
-        } else if (spec_allowed && suffix_on && a.slot < sfx.size() && sfx[a.slot]) {
+            if (d->k > 0u) d->src = DraftSrc::DSpark;
+        } else if (spec_allowed && sa != nullptr) {
             drafted = true;
-            k = sfx[a.slot]->propose(drafts, kcap);
-            k = std::min(k, kcap);
         }
-        // TP = 2: rank 0's draft decision is authoritative (one control-plane broadcast per drafting step).
-        if (tp && drafted) DS41_TRY(tp_sync_drafts(a, P, &k, drafts));
-        for (uint32_t i = 0; i < k; ++i) rows_ids[i + 1u] = drafts[i];
-        const uint32_t R = k + 1u;
-        const auto t_step = Clock::now();
-        DS41_TRY(target_rows(a, rows_ids, R, full, k > 0u));
+        if (drafted && d->k == 0u && sa != nullptr) {
+            d->k = std::min(sa->propose(d->drafts, kcap), kcap);
+            if (d->k > 0u) d->src = DraftSrc::Suffix;
+        }
+        if (tp && drafted) {
+            DS41_PROF(kPTpSync);
+            DS41_TRY(tp_sync_drafts(a, d->P, &d->k, d->drafts, &d->src));
+        }
+        for (uint32_t i = 0; i < d->k; ++i) d->rows_ids[i + 1u] = d->drafts[i];
+        return Status::Ok();
+    }
 
-        int32_t out[kMaxTokensPerStep] = {};
-        uint32_t n_emit = 0;
-        if (full) {
-            DS41_TRY(sample_full(a, R, drafts, out, &n_emit));
-        } else {
-            DS41_TRY(stream->synchronize());
-            for (uint32_t t = 0; t < R; ++t) {
-                out[t] = greedy_row(t, R);
-                ++n_emit;
-                if (t + 1u >= R || out[t] != drafts[t]) break;
-            }
-        }
+    // After the verify pass: commit the accepted prefix of stream `a` (pass rows [row0, row0 + k + 1)), update spec
+    // bookkeeping, the DSpark context, and emit the tokens `out[0 .. n_emit)`.
+    Status commit_stream(Active& a, const StepDraft& d, uint32_t row0, const int32_t* out, uint32_t n_emit,
+                         Dsv41DebugResult* dbg) {
+        Dsv41KvState* st = slots[a.slot].get();
+        const uint32_t k = d.k;
         const uint32_t n_commit = n_emit;  // anchor + accepted drafts (rows whose inputs were correct)
+        const uint32_t accepted = k > 0u ? n_commit - 1u : 0u;
         int64_t committed_c[kMaxTokensPerStep] = {};
         for (uint32_t i = 0; i < n_commit; ++i) {
-            committed_c[i] = engram_on ? engram->compress(rows_ids[i]) : kEngramDead;
+            committed_c[i] = engram_on ? engram->compress(d.rows_ids[i]) : kEngramDead;
         }
         if (k > 0u) {
+            // The stream's kv_c / sc_c rows of this pass start at row0 (exact M2 carry rebuild per stream).
             BufferView kt[kDsv41MaxRatio2], stt[kDsv41MaxRatio2];
             for (uint32_t ks = 0, i = 0; ks < mc.num_kv_sources(); ++ks) {
                 if (mc.kv_slot_ratio2_index[ks] < 0 || i >= kDsv41MaxRatio2) continue;
-                kt[i] = sc.kvc[ks].view();
-                stt[i] = sc.scc[ks].view();
+                kt[i] = sc.kvc[ks].view(uint64_t(row0) * kHeadDim * 4u);
+                stt[i] = sc.scc[ks].view(uint64_t(row0) * kHeadDim * 4u);
                 ++i;
             }
             DS41_TRY(st->commit_verify(*stream, n_commit, committed_c, kt, stt));
             std::lock_guard<std::mutex> lk(state_mu);
             metrics.spec_drafts_total += 1u;
             metrics.spec_draft_tokens_total += k;
-            metrics.spec_accepted_total += n_commit - 1u;
-            if (suffix_on) {
+            metrics.spec_accepted_total += accepted;
+            if (d.src == DraftSrc::Suffix) {
                 metrics.suffix_draft_tokens_tot += k;
-                metrics.suffix_accepted_tot += n_commit - 1u;
+                metrics.suffix_accepted_tot += accepted;
             }
         } else {
             st->cursor().advance(1u, committed_c);
         }
-        if (k > 0u && suffix_on && a.slot < sfx.size() && sfx[a.slot]) sfx[a.slot]->record_outcome(k, n_commit - 1u);
+        if (k > 0u && d.src == DraftSrc::Suffix && a.slot < sfx.size() && sfx[a.slot]) {
+            sfx[a.slot]->record_outcome(k, accepted);
+        }
+        if (k > 0u && d.src == DraftSrc::DSpark) update_cut(a.slot, k, accepted);
         a.m.spec_proposed += k;
-        a.m.spec_accepted += k > 0u ? n_commit - 1u : 0u;
+        a.m.spec_accepted += accepted;
         a.m.spec_steps += k > 0u ? 1u : 0u;
         if (dbg != nullptr) {
             dbg->spec_steps += k > 0u ? 1u : 0u;
             dbg->spec_drafted += k;
-            dbg->spec_accepted += k > 0u ? n_commit - 1u : 0u;
+            dbg->spec_accepted += accepted;
         }
-        // DSpark context for the committed rows [0, n_commit) (their taps are in sc.taps).
-        if (dspark_on) DS41_TRY(ds_commit(st, P, 0, n_commit, R));
-        {
-            std::lock_guard<std::mutex> lk(state_mu);
-            metrics.gpu_step_seconds_sum += ms_since(t_step) * 1e-3;
-            metrics.gpu_step_count += 1u;
-        }
+        // DSpark context for the committed positions [P, P + n_commit) (their taps are pass rows [row0, ...)).
+        if (dspark_on) DS41_TRY(ds_commit(st, a.slot, d.P, row0, n_commit));
         // Emit anchor successors: the accepted drafts then the corrected / bonus token (the next anchor).
         for (uint32_t i = 0; i < n_emit; ++i) {
             if (a.done) break;
             if (emit(a, out[i])) break;
         }
+        return Status::Ok();
+    }
+
+    void note_step(Clock::time_point t_step) {
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            metrics.gpu_step_seconds_sum += ms_since(t_step) * 1e-3;
+            metrics.gpu_step_count += 1u;
+        }
+        prof_decode_tick(1u);
+    }
+
+    // One decode / speculative step of `a` (anchor = a.toks.back() at P = seq_len). Emits tokens.
+    Status decode_step(Active& a, Dsv41DebugResult* dbg = nullptr) {
+        StepDraft d;
+        DS41_TRY(draft_for(a, base_kcap(a), &d));
+        const bool full = needs_full_logits(a);
+        const uint32_t R = d.k + 1u;
+        const auto t_step = Clock::now();
+        DS41_TRY(target_rows(a, d.rows_ids, R, full, d.k > 0u));
+        int32_t out[kMaxTokensPerStep] = {};
+        uint32_t n_emit = 0;
+        if (full) {
+            DS41_TRY(sample_full(a, R, d.drafts, out, &n_emit));
+        } else {
+            DS41_TRY(stream->synchronize());  // greedy targets readback (the single host decision point)
+            for (uint32_t t = 0; t < R; ++t) {
+                out[t] = greedy_row(t, R);
+                ++n_emit;
+                if (t + 1u >= R || out[t] != d.drafts[t]) break;
+            }
+        }
+        DS41_TRY(commit_stream(a, d, 0, out, n_emit, dbg));
+        note_step(t_step);
+        return Status::Ok();
+    }
+
+    // Batched decode of B = 2..4 greedy streams in ONE multi-row target pass (R = sum r_b <= 8): weights are read once
+    // for all streams; only the KV-state-touching CSA2 steps loop over the streams. Per-stream draft budget
+    // (8 / B) - 1 keeps R <= 8 (B = 2: 1 + 3 rows each; B = 3, 4: 1 + 1). Row-exact kernels make every stream's rows
+    // bit-identical to its isolated decode (G0), so the token streams equal serial execution at T = 0.
+    Status decode_batch(const std::vector<Active*>& v) {
+        const uint32_t B = static_cast<uint32_t>(v.size());
+        if (B < 2u || B > kMaxBatchStreams) return Status::Err(ErrorCode::InvalidArgument, "deepseek_v41: bad batch");
+        const uint32_t per = kMaxTokensPerStep / B - 1u;
+        std::array<StepDraft, kMaxBatchStreams> d{};
+        std::array<uint32_t, kMaxBatchStreams> row0{};
+        uint32_t rows = 0;
+        for (uint32_t b = 0; b < B; ++b) {
+            Active& a = *v[b];
+            DS41_TRY(draft_for(a, std::min(base_kcap(a), per), &d[b]));
+            row0[b] = rows;
+            rows += d[b].k + 1u;
+        }
+        PassCtx pc{};
+        pc.nseg = B;
+        for (uint32_t b = 0; b < B; ++b) {
+            Active& a = *v[b];
+            Dsv41KvState* st = slots[a.slot].get();
+            if (d[b].k > 0u) DS41_TRY(st->begin_verify(*stream, d[b].k + 1u));
+            PassSeg& g = pc.seg[b];
+            g.st = st;
+            g.slot = a.slot;
+            g.ids = d[b].rows_ids;
+            g.hist_c = a.comp.data();
+            g.pos0 = d[b].P;
+            g.row0 = row0[b];
+            g.rows = d[b].k + 1u;
+        }
+        pc.st = pc.seg[0].st;
+        pc.slot = pc.seg[0].slot;
+        pc.pos0 = pc.seg[0].pos0;
+        pc.rows = rows;
+        pc.kind = PassKind::Full;
+        pc.head = HeadKind::Greedy;
+        pc.taps = dspark_on;
+        pc.exact = true;
+        const auto t_step = Clock::now();
+        DS41_TRY(run_pass(pc));
+        DS41_TRY(stream->synchronize());  // greedy targets of every stream
+        for (uint32_t b = 0; b < B; ++b) {
+            const uint32_t R = d[b].k + 1u;
+            int32_t out[kMaxTokensPerStep] = {};
+            uint32_t n_emit = 0;
+            for (uint32_t t = 0; t < R; ++t) {
+                out[t] = greedy_row(row0[b] + t, rows);
+                ++n_emit;
+                if (t + 1u >= R || out[t] != d[b].drafts[t]) break;
+            }
+            DS41_TRY(commit_stream(*v[b], d[b], row0[b], out, n_emit, nullptr));
+        }
+        batched_steps.fetch_add(1u, std::memory_order_relaxed);
+        batched_rows.fetch_add(rows, std::memory_order_relaxed);
+        note_step(t_step);
         return Status::Ok();
     }
 
@@ -1743,8 +2257,8 @@ struct DeepSeekV41Engine::Impl {
     }
 
     // Test hook body (see DeepSeekV41Engine::debug_dspark_probe).
-    Status dspark_probe_body(const std::vector<int32_t>& prompt, uint32_t prior_rows, std::vector<int32_t>* drafts,
-                             std::vector<float>* confs) {
+    Status dspark_probe_body(const std::vector<int32_t>& prompt, const Dsv41DebugOptions& o, uint32_t prior_rows,
+                             std::vector<int32_t>* drafts, std::vector<float>* confs) {
         if (!dspark_on) return Status::Err(ErrorCode::Unsupported, "deepseek_v41 probe: spec mode is not dspark");
         if (prompt.empty() || prompt.size() + kDsparkBlockSize + 2u > cfg.max_model_len) {
             return Status::Err(ErrorCode::InvalidArgument, "deepseek_v41 probe: bad prompt length");
@@ -1762,6 +2276,13 @@ struct DeepSeekV41Engine::Impl {
         a.events = false;
         a.use_spec = false;
         a.seq_id = 0x20000000u | (next_seq_id++ & 0x1FFFFFFFu);
+        if (o.token_by_token) {
+            a.chunk = 1u;
+            a.phase = Phase::FullPrefill;
+        } else {
+            a.chunk = o.prefill_chunk > 0u ? std::min(o.prefill_chunk, chunk_rows) : chunk_rows;
+            a.phase = o.ced_prefill ? Phase::Encoder : Phase::FullPrefill;
+        }
         if (!admit_begin(std::move(a))) return Status::Err(ErrorCode::Busy, "deepseek_v41 probe: no free slot");
         Active& r = active.back();
         Status s = Status::Ok();
@@ -1782,7 +2303,7 @@ struct DeepSeekV41Engine::Impl {
                 }
                 int32_t dd[kDsparkBlockSize] = {};
                 float cf[kDsparkBlockSize] = {};
-                if (s.ok()) s = ds_draft(st, r.toks.back(), P, dd, cf);
+                if (s.ok()) s = ds_draft(st, r.slot, r.toks.back(), P, dd, cf);
                 if (s.ok()) {
                     drafts->assign(dd, dd + kDsparkBlockSize);
                     confs->assign(cf, cf + kDsparkBlockSize);
@@ -1820,17 +2341,18 @@ struct DeepSeekV41Engine::Impl {
     // (k, drafts); rank 1 adopts them. A mismatch on rank 1 is reported once (it would otherwise change rank 1's verify
     // width / accept count and desynchronise every later collective); a seq_len / gen mismatch is a hard desync.
     bool draft_mismatch_logged = false;
-    Status tp_sync_drafts(const Active& a, uint32_t seq_len, uint32_t* k, int32_t* drafts) {
+    Status tp_sync_drafts(const Active& a, uint32_t seq_len, uint32_t* k, int32_t* drafts, DraftSrc* src) {
         TpDraftSync d{};
         d.magic = kTpMagic;
         d.k = std::min<uint32_t>(*k, kMaxTokensPerStep - 1u);
         d.seq_len = seq_len;
         d.gen = a.gen;
+        d.src = static_cast<uint32_t>(*src);
         for (uint32_t i = 0; i < d.k; ++i) d.ids[i] = drafts[i];
         const TpDraftSync mine = d;
         DS41_TRY(comm->broadcast_bytes(&d, sizeof(d)));  // rank 0 sends, rank 1 receives rank 0's
         if (rank == 0u) return Status::Ok();
-        if (d.magic != kTpMagic || d.k > kMaxTokensPerStep - 1u) return desync("corrupt draft sync");
+        if (d.magic != kTpMagic || d.k > kMaxTokensPerStep - 1u || d.src > 2u) return desync("corrupt draft sync");
         if (d.seq_len != mine.seq_len || d.gen != mine.gen) {
             return desync("draft sync at seq_len " + std::to_string(mine.seq_len) + " / gen " +
                           std::to_string(mine.gen) + " but rank 0 is at " + std::to_string(d.seq_len) + " / " +
@@ -1844,6 +2366,7 @@ struct DeepSeekV41Engine::Impl {
                          rank, mine.k, d.k, seq_len);
         }
         *k = d.k;
+        *src = static_cast<DraftSrc>(d.src);
         for (uint32_t i = 0; i < d.k; ++i) drafts[i] = d.ids[i];
         return Status::Ok();
     }
@@ -1931,6 +2454,25 @@ struct DeepSeekV41Engine::Impl {
                     const Status s = decode_step(*a);
                     if (!s.ok()) finish(*a, FinishReason::Error, {}, s.message);
                 }
+                break;
+            }
+            case TpKind::DecodeBatch: {
+                const uint32_t B = cmd.arg0;
+                if (B == 0u || B > kMaxBatchStreams || payload.size() != size_t(B) * sizeof(TpBatchEntry)) {
+                    return desync("bad decode-batch payload");
+                }
+                std::vector<Active*> list;
+                for (uint32_t b = 0; b < B; ++b) {
+                    TpBatchEntry e{};
+                    std::memcpy(&e, payload.data() + size_t(b) * sizeof(e), sizeof(e));
+                    Active* a = find_active(e.seq_id);
+                    if (a == nullptr || a->phase != Phase::Decode) return desync("batched decode of an unknown request");
+                    if (slots[a->slot]->cursor().seq_len != e.seq_len) return desync("batched decode position mismatch");
+                    a->cancel_latched = e.cancel != 0u;
+                    list.push_back(a);
+                }
+                apply_spec_knobs(cmd);
+                run_decode_batch(list);
                 break;
             }
             case TpKind::Release: {
@@ -2101,6 +2643,50 @@ struct DeepSeekV41Engine::Impl {
         if (!s.ok()) lead_fail(a, s.message);
     }
 
+    // Both ranks: cancelled streams finish, the rest run one batched step (B >= 2) or a plain step (B == 1). The
+    // stream list and cancel flags come from the DecodeBatch command, so both ranks make identical choices.
+    void run_decode_batch(const std::vector<Active*>& list) {
+        std::vector<Active*> live;
+        live.reserve(list.size());
+        for (Active* a : list) {
+            if (a->cancel_latched) {
+                finish(*a, FinishReason::Cancelled, {});
+            } else {
+                live.push_back(a);
+            }
+        }
+        if (live.empty()) return;
+        const Status s = live.size() == 1u ? decode_step(*live[0]) : decode_batch(live);
+        if (!s.ok()) {
+            for (Active* a : live) {
+                if (!a->done) lead_fail(*a, s.message);
+            }
+        }
+    }
+
+    // Rank 0: one batched decode step of 2..4 greedy streams (broadcast to rank 1 first).
+    void lead_decode_batch(const std::vector<Active*>& group) {
+        std::vector<uint8_t> payload(group.size() * sizeof(TpBatchEntry));
+        for (size_t b = 0; b < group.size(); ++b) {
+            Active& a = *group[b];
+            a.cancel_latched = cancel_flag_set(a);
+            TpBatchEntry e{};
+            e.seq_id = a.seq_id;
+            e.seq_len = slots[a.slot]->cursor().seq_len;
+            e.cancel = a.cancel_latched ? 1u : 0u;
+            std::memcpy(payload.data() + b * sizeof(e), &e, sizeof(e));
+        }
+        if (tp_leader()) {
+            TpCmd c = make_cmd(TpKind::DecodeBatch, 0, static_cast<uint32_t>(group.size()));
+            stamp_spec_knobs(&c);
+            if (!tp_send(c, payload).ok()) {
+                for (Active* a : group) finish(*a, FinishReason::Error, {}, "deepseek_v41 tp: lockstep channel down");
+                return;
+            }
+        }
+        run_decode_batch(group);
+    }
+
     void worker_loop() {
         for (;;) {
             std::vector<Pending> admit_now;
@@ -2158,11 +2744,31 @@ struct DeepSeekV41Engine::Impl {
                 lead_prefill(a);
                 break;
             }
-            for (size_t i = 0; i < active.size(); ++i) {
-                Active& a = active[i];
+            // Decode: greedy, bias-free streams are batched (2..4 per pass, weights read once); the rest step serially.
+            std::vector<Active*> batchable, serial;
+            for (Active& a : active) {
                 if (a.done || a.phase != Phase::Decode) continue;
-                // (The first decode row P = n - 1 never drafts with DSpark: dspark_ready() needs the full context.)
-                lead_decode(a);
+                if (batch_on && !needs_full_logits(a)) {
+                    batchable.push_back(&a);
+                } else {
+                    serial.push_back(&a);
+                }
+            }
+            if (batchable.size() >= 2u) {
+                for (size_t i = 0; i < batchable.size(); i += kMaxBatchStreams) {
+                    const size_t n = std::min<size_t>(kMaxBatchStreams, batchable.size() - i);
+                    if (n == 1u) {
+                        lead_decode(*batchable[i]);
+                    } else {
+                        lead_decode_batch(std::vector<Active*>(batchable.begin() + static_cast<std::ptrdiff_t>(i),
+                                                               batchable.begin() + static_cast<std::ptrdiff_t>(i + n)));
+                    }
+                }
+            } else {
+                for (Active* a : batchable) lead_decode(*a);
+            }
+            for (Active* a : serial) {
+                if (!a->done) lead_decode(*a);
             }
             active.erase(std::remove_if(active.begin(), active.end(), [](const Active& a) { return a.done; }),
                          active.end());
@@ -2275,7 +2881,7 @@ Status DeepSeekV41Engine::create(const EngineConfig& cfg_in, const BundleInfo& i
         Dsv41EngramStore::Options eo{};
         eo.tp_rank = I.rank;
         eo.tp_size = I.W;
-        eo.io_threads = std::max<uint32_t>(1u, I.cfg.ssd_io_threads);
+        eo.io_threads = std::max<uint32_t>(1u, I.cfg.ssd_io_threads);  // NVMe stores raise this to >= 24 (QD)
         eo.max_rows = I.Rmax;
         const std::string& ep = I.cfg.engram_path;
         if (ep.rfind("synthetic:", 0) == 0) {
@@ -2308,17 +2914,25 @@ Status DeepSeekV41Engine::create(const EngineConfig& cfg_in, const BundleInfo& i
         std::unique_ptr<Dsv41KvState> s;
         DS41_TRY(Dsv41KvState::create(*I.dev, *I.stream, mc, I.cfg.max_model_len, I.dspark_on, &s));
         I.slots.push_back(std::move(s));
-        if (I.suffix_on) {
+        // Suffix automaton per slot: the SuffixOnly drafter, and DSpark's zero-GPU-cost fallback whenever DSpark
+        // proposes nothing (incomplete context on the first step, or every confidence below the cut).
+        if (I.suffix_on || I.dspark_on) {
             I.sfx.push_back(SuffixAutomaton::create(I.cfg.spec.suffix_min_ngram, I.cfg.spec.suffix_confident_match,
                                                     I.cfg.spec.suffix_max_k, I.cfg.spec.suffix_cooldown_steps));
         }
     }
     I.slot_busy.assign(nslots, 0u);
+    I.slot_cut.assign(nslots, kCutInit);
+    I.slot_acc.assign(nslots, 0.5f * (kAccHigh + kAccLow));
 
     // Graphs: TP = 1 and TP = 2 (RoCE collectives are graph-capturable); rollback STATOR_NO_DS41_CUDA_GRAPHS=1
-    // (all) / STATOR_NO_DS41_TP2_GRAPHS=1 (TP = 2 only).
+    // (all) / STATOR_NO_DS41_TP2_GRAPHS=1 (TP = 2 only) / STATOR_NO_DS41_DRAFT_GRAPHS=1 (ds_draft / ds_commit only).
     I.graphs_on = I.cfg.enable_cuda_graphs && !env_flag("STATOR_NO_DS41_CUDA_GRAPHS") &&
                   !(I.tp && env_flag("STATOR_NO_DS41_TP2_GRAPHS"));
+    I.draft_graphs_on = I.graphs_on && I.dspark_on && !env_flag("STATOR_NO_DS41_DRAFT_GRAPHS");
+    I.batch_on = !env_flag("STATOR_NO_DS41_BATCH_DECODE");
+    I.profile_on = env_flag("STATOR_DS41_PROFILE");
+    I.prof_t0 = Clock::now();
 
     {
         std::string buf = "stator.deepseek_v41.build_fp";
@@ -2513,6 +3127,12 @@ Status DeepSeekV41Engine::debug_generate(const std::vector<int32_t>& prompt, con
 
 Status DeepSeekV41Engine::debug_dspark_probe(const std::vector<int32_t>& prompt, uint32_t prior_rows,
                                              std::vector<int32_t>* drafts, std::vector<float>* confs) {
+    return debug_dspark_probe(prompt, Dsv41DebugOptions{}, prior_rows, drafts, confs);
+}
+
+Status DeepSeekV41Engine::debug_dspark_probe(const std::vector<int32_t>& prompt, const Dsv41DebugOptions& opts,
+                                             uint32_t prior_rows, std::vector<int32_t>* drafts,
+                                             std::vector<float>* confs) {
     if (drafts == nullptr || confs == nullptr) {
         return Status::Err(ErrorCode::InvalidArgument, "deepseek_v41 probe: null out");
     }
@@ -2521,7 +3141,7 @@ Status DeepSeekV41Engine::debug_dspark_probe(const std::vector<int32_t>& prompt,
     Impl& I = *impl_;
     if (I.tp) return Status::Err(ErrorCode::Unsupported, "deepseek_v41 probe: TP = 1 only");
     std::lock_guard<std::mutex> ex(I.exec_mu);
-    return I.dspark_probe_body(prompt, prior_rows, drafts, confs);
+    return I.dspark_probe_body(prompt, opts, prior_rows, drafts, confs);
 }
 
 const Dsv41Config& DeepSeekV41Engine::config() const noexcept { return impl_->mc; }
@@ -2539,6 +3159,15 @@ Dsv41EngineReport DeepSeekV41Engine::report() const noexcept {
     r.cuda_graphs_on = I.graphs_on;
     r.graph_captures = I.graph_captures;
     r.graph_launches = I.graph_launches;
+    r.draft_graphs_on = I.draft_graphs_on;
+    r.batch_decode_on = I.batch_on;
+    r.profile_on = I.profile_on;
+    r.batched_steps = I.batched_steps.load(std::memory_order_relaxed);
+    r.batched_rows = I.batched_rows.load(std::memory_order_relaxed);
+    r.kv_regrows = I.kv_regrows;
+    uint32_t cap = 0;
+    for (const auto& s : I.slots) cap = std::max(cap, s->capacity());
+    r.kv_cap_max = cap;
     return r;
 }
 

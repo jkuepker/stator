@@ -12,8 +12,10 @@
 // Prefill (§3.7 CED bounded replay): chunks over [0, n-1) run encoder layers [0, E) + the first decoder layer's mHC site
 //   and compressor only, stashing the last min(n-1, 127) rows entering layer E; one decoder replay over [R_0, n-1),
 //   R_0 = max(0, n-128), with comp_done and the decoder SWA clamp min_swa_pos = R_0 (collecting DSpark taps); token n-1
-//   is the first full R = 1 decode row. CED == token-by-token decode bit-for-bit only for n <= 128 (for n > 128 the
-//   decoder SWA clamp is the contract). prompt_logprobs runs every prompt row through all layers instead.
+//   is the first full R = 1 decode row. Encoder chunks overlapping [R_0, n-1) also compute + stash the DSpark taps of
+//   tap layers <= E, restored before the replay (the replay never visits layers < E). The non-CED "full" prefill
+//   clamps its decoder SWA window at R_0 as well, so CED == full == token-by-token prefill bit-for-bit for every n
+//   (strict_rows_exact). prompt_logprobs runs every prompt row through all layers unclamped instead.
 //
 // Speculative decoding: SpecMode::DSpark (3-layer mtp.0..2 5-token parallel block drafter + Markov / confidence head),
 //   SpecMode::SuffixOnly (prompt + output copy drafting), SpecMode::Off. Verify = one rows-exact pass of 1 + K rows
@@ -25,8 +27,17 @@
 //
 // CUDA graphs: steady-state R = 1 decode and R = 2..8 verify target passes are captured per (slot, R) when
 //   cfg.enable_cuda_graphs and STATOR_NO_DS41_CUDA_GRAPHS is unset; every per-step input lives in pinned-mapped
-//   metadata buffers written by the host before launch (zero recapture as context grows). DSpark draft passes run
-//   eagerly (the frozen csa2_attention takes the draft block start as a host scalar).
+//   metadata buffers written by the host before launch (zero recapture as context grows; a compressed-pool regrowth
+//   drops every graph). DSpark draft blocks (mtp.0..2 + head + candidate gather) and DSpark context commits (n <= 8)
+//   are captured too (STATOR_NO_DS41_DRAFT_GRAPHS=1 rollback): the draft block's SWA rows sit at fixed slots 0..4 of a
+//   dedicated 5-record ring (csa2_attention's by-value block_start_pos = 0), and the Markov kernel (anchor by value)
+//   runs eagerly after the replay. Batched decode passes run eagerly.
+//
+// Batched decode (STATOR_NO_DS41_BATCH_DECODE=1 rollback): 2..4 greedy streams share ONE target pass (R <= 8, per-stream
+//   draft budget 8 / B - 1); the KV-state-touching CSA2 steps loop over the streams, everything else runs once.
+//
+// Profiling: STATOR_DS41_PROFILE=1 prints per-stage ms ([ds41-prof r0]) after every prefill action and every 16 decode
+//   steps (stream-synchronised stage timers; disabled inside graph captures; zero work when unset).
 //
 // Hot path (AGENTS.md §3.1): no virtual calls, no std::function, no heap allocation or string lookups inside a pass.
 // Pure C++ header (no <cuda_runtime.h>).
@@ -47,7 +58,8 @@ namespace stator::deepseek_v41 {
 // Test-only synchronous generation hook (G1 / CED / parity suites). Runs under the engine's execution lock on a
 // dedicated scratch slot; never used by the serving path. On TP = 2 rank 0 broadcasts the call to rank 1.
 struct Dsv41DebugOptions {
-    bool     ced_prefill    = true;   // CED bounded replay (false: every prompt row through all layers)
+    bool     ced_prefill    = true;   // CED bounded replay (false: every prompt row through all layers, decoder SWA
+                                      // clamped at R_0 = CED-equivalent)
     bool     token_by_token = false;  // every prompt row as its own R = 1 full decode pass (reference path)
     uint32_t prefill_chunk  = 0;      // rows per encoder chunk (0: engine default)
     uint32_t new_tokens     = 1;      // greedy (T = 0) tokens to generate after the prompt (>= 1)
@@ -75,6 +87,13 @@ struct Dsv41EngineReport {
     bool     cuda_graphs_on   = false;
     uint64_t graph_captures   = 0;
     uint64_t graph_launches   = 0;
+    bool     draft_graphs_on  = false;
+    bool     batch_decode_on  = false;
+    bool     profile_on       = false;
+    uint64_t batched_steps    = 0;   // batched multi-stream decode passes
+    uint64_t batched_rows     = 0;
+    uint64_t kv_regrows       = 0;   // compressed-pool regrowths (each drops the captured graphs)
+    uint32_t kv_cap_max       = 0;   // largest compressed-pool capacity (positions) over the slots
 };
 
 class DeepSeekV41Engine final : public Engine {
@@ -104,6 +123,11 @@ public:
     // (regression for review-engine C1: draft blocks use their own constant R = 5 permutations).
     Status             debug_dspark_probe(const std::vector<int32_t>& prompt, uint32_t prior_rows,
                                           std::vector<int32_t>* drafts, std::vector<float>* confs);
+    // Same, with the prefill selected by `opts` (ced_prefill / token_by_token / prefill_chunk; other fields ignored).
+    // CED and the CED-equivalent full prefill (decoder SWA clamped at R_0) must give 0-bit-identical drafts (review:
+    // CED tap poisoning when a DSpark tap layer lies in the encoder).
+    Status             debug_dspark_probe(const std::vector<int32_t>& prompt, const Dsv41DebugOptions& opts,
+                                          uint32_t prior_rows, std::vector<int32_t>* drafts, std::vector<float>* confs);
     const Dsv41Config& config() const noexcept;
     Dsv41EngineReport  report() const noexcept;
 

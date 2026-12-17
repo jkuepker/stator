@@ -29,6 +29,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace stator::deepseek_v41 {
@@ -127,13 +128,33 @@ inline constexpr const char* kEngramTokenMapFile = "engram-token-map.bin";
 // =====================================================================================================================
 // Dsv41EngramStore
 // =====================================================================================================================
+// One independent token run of a (possibly multi-stream) gather: row j of the run hashes with `lb` + ids[0 .. j).
+struct EngramSegment {
+    EngramLookback lb;
+    const int32_t* ids = nullptr;
+    uint32_t       n   = 0;
+};
+
+inline constexpr uint32_t kEngramMaxSegments = 8;     // streams per batched pass (>= kMaxTokensPerStep rows of 1)
+inline constexpr uint32_t kEngramPreadMinRows = 32;   // file-backed jobs of >= 32 rows: dedup + pread (no mmap faults)
+inline constexpr uint32_t kEngramFileThreads  = 24;   // default worker floor for NVMe-backed stores (QD 24..32)
+inline constexpr uint32_t kEngramMaxThreads   = 32;
+
+struct EngramGatherStats {
+    uint64_t mmap_records  = 0;   // records copied from the mapping (decode / verify jobs, < 32 rows)
+    uint64_t pread_records = 0;   // unique records read with pread (prefill jobs)
+    uint64_t dedup_saved   = 0;   // duplicate (row) lookups served from a record already read in the same stripe
+};
+
 class Dsv41EngramStore {
 public:
     struct Options {
         std::string engram_path;            // directory (or a file inside it) holding the shards; "" => disabled
         uint32_t    tp_rank = 0;
         uint32_t    tp_size = 1;
-        uint32_t    io_threads = 4;         // persistent gather workers (>= 1)
+        // Persistent gather workers. File-backed stores use clamp(max(24, io_threads), 1, 32) (NVMe queue depth;
+        // mmap page-fault serialisation is avoided by pread); synthetic stores use clamp(io_threads, 1, 4).
+        uint32_t    io_threads = 4;
         uint32_t    max_rows = 4096;        // max rows per gather job (staging capacity contract)
         bool        synthetic = false;      // procedural records (tests); engram_path may be "" in this mode
         uint64_t    synthetic_seed = 0;
@@ -169,10 +190,15 @@ public:
     // must stay valid until wait()). `ids` are copied (no reference kept). Returns a ticket (> 0). n <= max_rows().
     Status prefetch(uint32_t slot, const EngramLookback& lb, const int32_t* ids, uint32_t n, uint8_t* dst,
                     uint64_t* ticket);
+    // Multi-stream variant: the segments' rows are concatenated in order into dst; each segment hashes with ITS OWN
+    // lookback (zero cross-stream N-gram contamination). Total rows <= max_rows(), nseg <= kEngramMaxSegments.
+    Status prefetch_segments(uint32_t slot, const EngramSegment* segs, uint32_t nseg, uint8_t* dst, uint64_t* ticket);
     Status wait(uint64_t ticket);
 
     // Cumulative wall time spent inside gathers (seconds; /metrics).
     double gather_seconds() const noexcept;
+    EngramGatherStats gather_stats() const noexcept;
+    uint32_t io_threads() const noexcept { return static_cast<uint32_t>(workers_.size()); }
 
 private:
     Dsv41EngramStore() = default;
@@ -194,7 +220,9 @@ private:
         uint64_t             ticket   = 0;
         uint32_t             slot     = 0;
         uint32_t             n        = 0;
-        EngramLookback       lb;
+        uint32_t             nseg     = 0;
+        std::array<EngramLookback, kEngramMaxSegments> seg_lb{};
+        std::array<uint32_t, kEngramMaxSegments + 1u>  seg_off{};  // segment s = rows [seg_off[s], seg_off[s + 1])
         std::vector<int32_t> ids;          // capacity max_rows (reserved once)
         uint8_t*             dst      = nullptr;
         uint32_t             stripes  = 0;
@@ -203,10 +231,21 @@ private:
         bool                 active   = false;
         bool                 failed   = false;
     };
+    // Per-worker reusable scratch (no per-stripe allocation once warmed up).
+    struct GatherScratch {
+        std::vector<int64_t>                       cur;
+        std::vector<int64_t>                       rows;
+        std::vector<std::pair<uint64_t, uint32_t>> keys;   // (global row, destination record index)
+        uint64_t mmap_records = 0, pread_records = 0, dedup_saved = 0;
+    };
 
     Status open_files(const Dsv41Config& cfg, const Options& opts);
-    Status gather_rows(uint32_t slot, const int64_t* rows, uint32_t n, uint8_t* dst) const;
-    void   process_stripe(Job& job, uint32_t stripe, std::vector<int64_t>* rows_scratch);
+    // Gathers this rank's columns of `n` hashed rows into dst. Jobs of >= kEngramPreadMinRows rows on file-backed
+    // shards deduplicate identical global rows and read each unique 264 B record once with pread.
+    Status gather_rows(uint32_t slot, const int64_t* rows, uint32_t n, uint8_t* dst, bool bulk,
+                       GatherScratch* scratch) const;
+    Status pread_record(uint32_t slot, uint64_t global_row, uint8_t* dst) const;
+    void   process_stripe(Job& job, uint32_t stripe, GatherScratch* scratch);
     void   worker_main();
     void   shutdown_workers() noexcept;
     const uint8_t* record_ptr(uint32_t slot, uint64_t global_row) const noexcept;
@@ -231,6 +270,7 @@ private:
     uint64_t next_ticket_ = 1;               // a ticket t is complete once no active job carries it (t < next_ticket_)
     bool     stop_ = false;
     uint64_t gather_ns_ = 0;
+    EngramGatherStats stats_;
 };
 
 } // namespace stator::deepseek_v41

@@ -184,7 +184,9 @@ std::string tiny_text_config(bool engram) {
         R"("kv_source_layer_ids":[2,3],"index_source_layer_ids":[2,3,5],"candidate_source_layer_id":3,)"
         R"("n_routed_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":256,"engram_layer_ids":[)";
     s += engram ? "1" : "";
-    s += R"(],"num_nextn_predict_layers":3,"dspark_target_layer_ids":[3,4,5],"dspark_n_routed_experts":4,)"
+    // Tap layers {1, E = 3, L - 1 = 5}: slot 0 lies in the CED ENCODER (regression: CED tap poisoning), slot 1 is the
+    // first decoder layer's entry tap (produced by the encoder tail), slot 2 a decoder tap.
+    s += R"(],"num_nextn_predict_layers":3,"dspark_target_layer_ids":[1,3,5],"dspark_n_routed_experts":4,)"
          R"("dspark_num_experts_per_tok":2,"dspark_noise_token_id":1000,"eos_token_id":1})";
     return s;
 }
@@ -299,7 +301,8 @@ void test_config(const fs::path& fixture_dir) {
         CHECK(y.topo[4].role == LayerAttnRole::Reuse && y.topo[4].kv_source == 3 && y.topo[4].index_source == 3);
         CHECK(y.topo[5].role == LayerAttnRole::Reindex && y.topo[5].kv_source == 3 && y.topo[5].index_source == 5 &&
               y.topo[5].reads_cands);
-        CHECK(y.topo[3].dspark_tap_slot == 0 && y.topo[4].dspark_tap_slot == 1 && y.topo[5].dspark_tap_slot == 2);
+        CHECK(y.topo[1].dspark_tap_slot == 0 && y.topo[3].dspark_tap_slot == 1 && y.topo[5].dspark_tap_slot == 2);
+        CHECK(y.topo[4].dspark_tap_slot == -1 && y.dspark_target_layer_ids[0] < y.num_encoder_layers);
         CHECK(y.topo[1].engram_slot == -1);
     }
     Dsv41Config ye;
@@ -726,7 +729,7 @@ void test_engram_store(const fs::path& fixture_dir) {
         o.tp_rank = rank;
         o.tp_size = tp;
         o.io_threads = 2;
-        o.max_rows = 64;
+        o.max_rows = 128;
         return Dsv41EngramStore::open(c, o, out);
     };
     std::unique_ptr<Dsv41EngramStore> s1, s1s, r0, r1;
@@ -804,6 +807,77 @@ void test_engram_store(const fs::path& fixture_dir) {
         CHECK(r0->gather_seconds() >= 0.0);
     }
 
+    // Wave 1 cold-NVMe path: prefill-sized gathers (>= 32 rows) deduplicate identical global rows and pread each unique
+    // 264 B record once (no mmap page faults); they must be bit-identical, row by row, to n = 1 gathers (mmap path) --
+    // TP = 1 from both shard layouts and TP = 2 on both ranks, with heavy duplicate N-grams.
+    {
+        constexpr uint32_t nb = 96;
+        std::vector<int32_t> bid(nb);
+        const int32_t pat[6] = {5, 17, 5, 17, 99, 3};
+        for (uint32_t t = 0; t < nb; ++t) {
+            bid[t] = t < 72u ? pat[t % 6u] : static_cast<int32_t>(rng() % kTinyVocab);
+        }
+        Dsv41EngramStore* stores[4] = {s1.get(), s1s.get(), r0.get(), r1.get()};
+        for (Dsv41EngramStore* st : stores) {
+            CHECK(st->io_threads() >= kEngramFileThreads && st->io_threads() <= kEngramMaxThreads);
+            const uint32_t lc = st->local_cols();
+            std::vector<int64_t> br(size_t(nb) * kEngramTotalCols);
+            st->hash(0, empty, bid.data(), nb, br.data());
+            std::vector<uint8_t> bulk(size_t(nb) * lc * rb, 0), one(size_t(lc) * rb, 0), async(bulk.size(), 0);
+            CHECK_OK(st->gather_local(0, br.data(), nb, bulk.data()));  // pread + dedup
+            bool rows_ok = true;
+            for (uint32_t t = 0; t < nb; ++t) {
+                const Status s = st->gather_local(0, br.data() + size_t(t) * kEngramTotalCols, 1, one.data());  // mmap
+                rows_ok = rows_ok && s.ok() && std::memcmp(one.data(), bulk.data() + size_t(t) * lc * rb, one.size()) == 0;
+            }
+            CHECK(rows_ok);
+            const EngramGatherStats before = st->gather_stats();
+            uint64_t tk = 0;
+            CHECK_OK(st->prefetch(0, empty, bid.data(), nb, async.data(), &tk));
+            CHECK_OK(st->wait(tk));
+            CHECK(async == bulk);
+            const EngramGatherStats after = st->gather_stats();
+            CHECK(after.pread_records > before.pread_records && after.dedup_saved > before.dedup_saved);
+            CHECK(after.pread_records - before.pread_records < uint64_t(nb) * lc);  // duplicates read once
+        }
+        // Decode-sized jobs keep the mmap path.
+        {
+            const EngramGatherStats before = r0->gather_stats();
+            std::vector<uint8_t> small(4u * 12u * rb);
+            uint64_t tk = 0;
+            CHECK_OK(r0->prefetch(0, empty, bid.data(), 4, small.data(), &tk));
+            CHECK_OK(r0->wait(tk));
+            const EngramGatherStats after = r0->gather_stats();
+            CHECK(after.mmap_records == before.mmap_records + 4u * 12u && after.pread_records == before.pread_records);
+        }
+    }
+
+    // Batched decode: a multi-segment job hashes every segment with ITS OWN lookback (no cross-stream N-grams) and
+    // equals separate single-stream jobs concatenated.
+    {
+        const uint32_t na = 3, nb2 = 4;  // stream b = ids[33 .. 37)
+        std::vector<int64_t> hist_b = {r0->compress(ids[30]), r0->compress(ids[31]), r0->compress(ids[32])};
+        EngramSegment seg[2]{};
+        seg[0].lb = empty;
+        seg[0].ids = ids.data();
+        seg[0].n = na;
+        seg[1].lb = make_lb(hist_b);
+        seg[1].ids = ids.data() + 33;
+        seg[1].n = nb2;
+        std::vector<uint8_t> joint((na + nb2) * 12u * rb, 0), sa(na * 12u * rb, 0), sb(nb2 * 12u * rb, 0);
+        uint64_t tj = 0, t1 = 0, t2 = 0;
+        CHECK_OK(r0->prefetch_segments(0, seg, 2, joint.data(), &tj));
+        CHECK_OK(r0->prefetch(0, empty, ids.data(), na, sa.data(), &t1));
+        CHECK_OK(r0->prefetch(0, seg[1].lb, ids.data() + 33, nb2, sb.data(), &t2));
+        CHECK_OK(r0->wait(tj));
+        CHECK_OK(r0->wait(t1));
+        CHECK_OK(r0->wait(t2));
+        CHECK(std::memcmp(joint.data(), sa.data(), sa.size()) == 0);
+        CHECK(std::memcmp(joint.data() + sa.size(), sb.data(), sb.size()) == 0);
+        // Stream b's rows equal the corresponding rows of the full-sequence gather (its lookback = ids[30..33)).
+        CHECK(std::memcmp(sb.data(), g0r.data() + 33u * 12u * rb, sb.size()) == 0);
+    }
+
     // Synthetic store (no files) and a disabled store.
     {
         Dsv41EngramStore::Options o;
@@ -870,6 +944,32 @@ void test_plan_slots() {
         if (n > std::max<uint32_t>(1u, want) || uint64_t(n) * slot > eff || n2 < n) ++bad;
     }
     CHECK(bad == 0u);
+
+    // Wave 1 on-demand KV pools: slots are sized at min(max_model_len, 65536) positions and grow by doubling.
+    {
+        const Dsv41Config c = make_dsv41_1214_config();
+        CHECK(dsv41_initial_kv_cap(1048576u) == 65536u && dsv41_initial_kv_cap(2048u) == 2048u);
+        const uint64_t b1m = dsv41_slot_state_bytes(c, 1048576u, true);
+        CHECK(b1m == dsv41_slot_state_bytes(c, 65536u, true));
+        CHECK(b1m < (200ull << 20));                  // ~150 MiB per 1M-context slot at creation
+        CHECK(4u * b1m < (1ull << 30));               // --kv-budget-gb 4 plans 4 slots @ 1M context
+        CHECK(dsv41_pool_bytes(c, 131072u) > dsv41_pool_bytes(c, 65536u));
+        CHECK(dsv41_grow_cap(65536u, 65536u, 1u << 20) == 65536u);
+        CHECK(dsv41_grow_cap(65536u, 65537u, 1u << 20) == 131072u);
+        CHECK(dsv41_grow_cap(65536u, 700000u, 1000000u) == 1000000u);  // clamped to max_model_len
+        CHECK(dsv41_grow_cap(65536u, (1u << 20) + 1u, 1u << 20) == 0u);
+        std::mt19937_64 grng(91);
+        uint32_t gbad = 0;
+        for (int it = 0; it < 2000; ++it) {
+            const uint32_t mx = 1u + static_cast<uint32_t>(grng() % (1u << 21));
+            const uint32_t cur = 1u + static_cast<uint32_t>(grng() % mx);
+            const uint32_t need = 1u + static_cast<uint32_t>(grng() % (mx + 8u));
+            const uint32_t g = dsv41_grow_cap(cur, need, mx);
+            const bool ok = need > mx ? g == 0u : (g >= need && g <= mx && g >= cur && (need <= cur ? g == cur : true));
+            if (!ok) ++gbad;
+        }
+        CHECK(gbad == 0u);
+    }
 
     // dsv41_plan_slots end to end (host-fallback or real device): explicit budgets are enforced.
     std::unique_ptr<CudaDevice> dev;
@@ -1325,7 +1425,7 @@ std::string read_text(const fs::path& p) {
 
 // Builds (or reuses) the tiny fixture. Base: tiny_tp1 + tiny_tp2_r{0,1}; engram variant: tiny_engram_tp1.
 bool ensure_fixture(const fs::path& dir, bool engram) {
-    const std::string stamp = std::string("dsv41-tiny-v2-packer-names-") + (engram ? "engram-" : "base-") +
+    const std::string stamp = std::string("dsv41-tiny-v3-enc-tap-") + (engram ? "engram-" : "base-") +
                               std::to_string(fnv1a(bundle_json(engram, 1, 0)));
     const fs::path stamp_file = dir / (engram ? "STAMP_engram" : "STAMP_base");
     std::vector<fs::path> files;
@@ -1431,6 +1531,18 @@ void test_ced_parity(const fs::path& bundle, const std::string& engram) {
         }
         CHECK(rs[0].tokens == rs[i].tokens);
         CHECK(same_logits(rs[0].first_logits, rs[i].first_logits));
+    }
+    // Wave 1: the non-CED full prefill clamps its decoder SWA window at R_0, so it (and token-by-token) == CED too.
+    for (const bool tbt : {false, true}) {
+        Dsv41DebugOptions o;
+        o.ced_prefill = false;
+        o.token_by_token = tbt;
+        o.prefill_chunk = 64;
+        o.new_tokens = 6;
+        o.keep_logits = true;
+        Dsv41DebugResult r;
+        CHECK_OK(e->debug_generate(p2, o, &r));
+        CHECK(r.r0 == 72 && r.tokens == rs[0].tokens && same_logits(rs[0].first_logits, r.first_logits));
     }
 }
 
@@ -1629,6 +1741,219 @@ void test_tp2(const fs::path& dir) {
     CHECK(!off.empty() && off == dsp);
 }
 
+// =====================================================================================================================
+// 7. Wave 1 regressions / properties
+// =====================================================================================================================
+// CED tap poisoning (CRITICAL): DSpark tap slot 0 of the fixture lies in the ENCODER (layer 1 < E = 3). CED prefill +
+// ds_draft must give 0-bit-identical (drafts, confidences) to the CED-equivalent full prefill (+ token-by-token) for
+// prompts longer than 128 (the replay tail [R_0, n - 1) never visits layers < E) under several chunkings.
+void test_ced_dspark_taps(const fs::path& bundle) {
+    std::printf("[7a] CED + DSpark encoder-tap property (n > 128)\n");
+    std::unique_ptr<DeepSeekV41Engine> e;
+    CHECK_OK(open_engine(engine_cfg(bundle, SpecMode::DSpark, false, ""), &e));
+    if (!e) return;
+    CHECK(e->config().dspark_target_layer_ids[0] < e->config().num_encoder_layers);
+    const uint32_t lens[4] = {129, 160, 200, 300};
+    for (const uint32_t n : lens) {
+        const std::vector<int32_t> p = rand_prompt(500 + n, n);
+        Dsv41DebugOptions full;
+        full.ced_prefill = false;
+        full.prefill_chunk = 64;
+        std::vector<int32_t> ref_d;
+        std::vector<float> ref_c;
+        CHECK_OK(e->debug_dspark_probe(p, full, 0, &ref_d, &ref_c));
+        CHECK(ref_d.size() == 5u && tokens_in_range(ref_d) && all_finite(ref_c));
+        std::vector<Dsv41DebugOptions> variants;
+        for (const uint32_t ch : {64u, 199u, 37u, 9u}) {
+            Dsv41DebugOptions o;
+            o.ced_prefill = true;
+            o.prefill_chunk = ch;
+            variants.push_back(o);
+        }
+        if (n == 129u) {
+            Dsv41DebugOptions t;
+            t.token_by_token = true;
+            variants.push_back(t);
+        }
+        for (const Dsv41DebugOptions& o : variants) {
+            std::vector<int32_t> d;
+            std::vector<float> c;
+            CHECK_OK(e->debug_dspark_probe(p, o, 0, &d, &c));
+            const bool same = d == ref_d && c.size() == ref_c.size() && !c.empty() &&
+                              std::memcmp(c.data(), ref_c.data(), c.size() * sizeof(float)) == 0;
+            if (!same) {
+                std::fprintf(stderr, "  DSpark drafts after CED (chunk %u, tbt %d) != full prefill (n = %u)\n",
+                             o.prefill_chunk, o.token_by_token ? 1 : 0, n);
+            }
+            CHECK(same);
+        }
+    }
+}
+
+// On-demand compressed-KV pools: growth preserves every existing row and respects max_model_len.
+void test_kv_growth() {
+    std::printf("[7b] Dsv41KvState::ensure_capacity growth + data preservation\n");
+    Dsv41Config c;
+    CHECK_OK(parse_dsv41_config_json(bundle_json(false, 1, 0), &c));
+    std::unique_ptr<CudaDevice> dev;
+    std::unique_ptr<CudaStream> st;
+    if (!CudaDevice::create(&dev).ok() || !dev || !CudaStream::create(*dev, &st).ok() || !st) {
+        CHECK(false);
+        return;
+    }
+    const uint32_t max_len = 1u << 17;
+    std::unique_ptr<Dsv41KvState> kv;
+    CHECK_OK(Dsv41KvState::create(*dev, *st, c, max_len, true, &kv));
+    if (!kv) return;
+    CHECK(kv->capacity() == 65536u && kv->max_len() == max_len);
+    const uint32_t rows0 = kv->comp_rows(0);
+    std::vector<uint8_t> pat(size_t(rows0) * kKvRecordBytes), ipat(size_t(rows0) * kIndexHeadDim * 2u);
+    std::mt19937_64 rng(4242);
+    for (auto& b : pat) b = static_cast<uint8_t>(rng());
+    for (auto& b : ipat) b = static_cast<uint8_t>(rng());
+    CHECK_OK(st->copy_h2d_async(kv->comp_pool(0), pat.data(), pat.size()));
+    CHECK_OK(st->copy_h2d_async(kv->ikeys(0), ipat.data(), ipat.size()));
+    CHECK_OK(st->synchronize());
+    bool re = true;
+    CHECK_OK(kv->ensure_capacity(*dev, *st, 60000u, &re));
+    CHECK(!re && kv->capacity() == 65536u);
+    CHECK_OK(kv->ensure_capacity(*dev, *st, 70000u, &re));
+    CHECK(re && kv->capacity() == 131072u && kv->comp_rows(0) > rows0);
+    std::vector<uint8_t> back(pat.size()), iback(ipat.size());
+    CHECK_OK(st->copy_d2h_async(back.data(), kv->comp_pool(0), back.size()));
+    CHECK_OK(st->copy_d2h_async(iback.data(), kv->ikeys(0), iback.size()));
+    CHECK_OK(st->synchronize());
+    CHECK(back == pat && iback == ipat);
+    CHECK_OK(kv->ensure_capacity(*dev, *st, max_len, &re));
+    CHECK(!re);
+    const Status over = kv->ensure_capacity(*dev, *st, max_len + 1u, &re);
+    CHECK(!over.ok() && over.code == ErrorCode::ContextOverflow && !re);
+    CHECK(kv->stash_enc_tap(0).valid() && kv->stash_enc_tap(2).valid() && !kv->stash_enc_tap(3).valid());
+}
+
+struct ReqOut {
+    std::vector<int32_t> toks;
+    bool                 done = false;
+    FinishReason         fr = FinishReason::None;
+};
+
+// Runs `prompts` through Engine::submit (T = 0, ignore_eos, max_tokens each): concurrently (all submitted at once) or
+// serially (one request at a time).
+std::vector<std::vector<int32_t>> run_requests(Engine& e, const std::vector<std::vector<int32_t>>& prompts,
+                                               uint32_t max_tokens, bool concurrent) {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<ReqOut> outs(prompts.size());
+    auto wait_for = [&](size_t i) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait_for(lk, std::chrono::seconds(300), [&] { return outs[i].done; });
+    };
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        GenerationRequest req;
+        req.request_id = 100u + i;
+        req.prompt_tokens = prompts[i];
+        req.sampling.temperature = 0.0f;
+        req.sampling.max_tokens = max_tokens;
+        req.sampling.ignore_eos = true;
+        TokenCallback cb = [&mu, &cv, &outs, i](const TokenStreamEvent& ev) {
+            std::lock_guard<std::mutex> lk(mu);
+            outs[i].toks.insert(outs[i].toks.end(), ev.token_ids.begin(), ev.token_ids.end());
+            if (ev.finish_reason != FinishReason::None) {
+                outs[i].fr = ev.finish_reason;
+                outs[i].done = true;
+            }
+            cv.notify_all();
+        };
+        CHECK_OK(e.submit(std::move(req), cb));
+        if (!concurrent) wait_for(i);
+    }
+    for (size_t i = 0; i < prompts.size(); ++i) wait_for(i);
+    std::vector<std::vector<int32_t>> r;
+    for (size_t i = 0; i < outs.size(); ++i) {
+        CHECK(outs[i].done && outs[i].fr == FinishReason::Length);
+        r.push_back(outs[i].toks);
+    }
+    return r;
+}
+
+std::vector<std::vector<int32_t>> batch_prompts(uint32_t B) {
+    const uint32_t lens[4] = {40, 23, 57, 31};
+    std::vector<std::vector<int32_t>> p;
+    for (uint32_t i = 0; i < B; ++i) p.push_back(rand_prompt(700 + i, lens[i]));
+    return p;
+}
+
+// Batched multi-stream decode (B = 2, 4): every request's tokens are 0-bit identical to isolated serial execution.
+void test_batched_decode(const fs::path& bundle, SpecMode m) {
+    std::printf("[7c] batched decode == serial (%s)\n", m == SpecMode::DSpark ? "dspark" : "off");
+    EngineConfig c = engine_cfg(bundle, m, false, "");
+    c.max_num_seqs = 4;
+    std::unique_ptr<DeepSeekV41Engine> e;
+    CHECK_OK(open_engine(c, &e));
+    if (!e) return;
+    CHECK(e->report().slots >= 4u && e->report().batch_decode_on);
+    if (m == SpecMode::DSpark) CHECK_OK(e->set_runtime_ab_flags(true, true, 0.0f));
+    CHECK_OK(e->start());
+    for (const uint32_t B : {2u, 4u}) {
+        const auto prompts = batch_prompts(B);
+        const auto serial = run_requests(*e, prompts, 16, false);
+        const uint64_t before = e->report().batched_steps;
+        const auto conc = run_requests(*e, prompts, 16, true);
+        const uint64_t batched = e->report().batched_steps - before;
+        std::printf("  B=%u batched_steps=%llu\n", B, static_cast<unsigned long long>(batched));
+        CHECK(batched > 0u);
+        for (uint32_t i = 0; i < B; ++i) {
+            if (serial[i] != conc[i]) std::fprintf(stderr, "  batched decode mismatch: B=%u request %u\n", B, i);
+            CHECK(serial[i].size() == 16u && serial[i] == conc[i]);
+        }
+    }
+    e->stop();
+}
+
+// Same on a TP = 2 loopback pair (DecodeBatch lockstep command).
+void test_batched_decode_tp2(const fs::path& dir, SpecMode m, uint16_t port) {
+    std::printf("[7d] TP=2 batched decode == serial (%s)\n", m == SpecMode::DSpark ? "dspark" : "off");
+    EngineConfig c0 = engine_cfg(dir / "tiny_tp2_r0.stator", m, false, "");
+    EngineConfig c1 = engine_cfg(dir / "tiny_tp2_r1.stator", m, false, "");
+    for (EngineConfig* c : {&c0, &c1}) {
+        c->tp_size = 2;
+        c->tp_loopback = true;
+        c->tp_master_addr = "127.0.0.1";
+        c->tp_master_port = port;
+        c->max_num_seqs = 4;
+    }
+    c0.tp_rank = 0;
+    c1.tp_rank = 1;
+    std::unique_ptr<DeepSeekV41Engine> e0, e1;
+    Status s1;
+    std::thread t([&] { s1 = open_engine(c1, &e1); });
+    const Status s0 = open_engine(c0, &e0);
+    t.join();
+    if (s0.code == ErrorCode::Unsupported || s1.code == ErrorCode::Unsupported) {
+        std::printf("  SKIP: TP=2 loopback unsupported in this build\n");
+        return;
+    }
+    CHECK_OK(s0);
+    CHECK_OK(s1);
+    if (e0 && e1) {
+        CHECK_OK(e1->start());
+        if (m == SpecMode::DSpark) CHECK_OK(e0->set_runtime_ab_flags(true, true, 0.0f));
+        CHECK_OK(e0->start());
+        for (const uint32_t B : {2u, 4u}) {
+            const auto prompts = batch_prompts(B);
+            const auto serial = run_requests(*e0, prompts, 12, false);
+            const uint64_t before = e0->report().batched_steps;
+            const auto conc = run_requests(*e0, prompts, 12, true);
+            CHECK(e0->report().batched_steps > before);
+            for (uint32_t i = 0; i < B; ++i) CHECK(serial[i].size() == 12u && serial[i] == conc[i]);
+        }
+        CHECK(e1->is_ready());
+        e0->stop();  // sends Shutdown to the follower
+    }
+    e0.reset();
+    e1.reset();
+}
+
 int run_real_bundle() {
     std::printf("[gpu] real-bundle variant\n");
     const char* b = std::getenv("STATOR_DSV41_BUNDLE");
@@ -1698,6 +2023,12 @@ int main(int argc, char** argv) {
             test_dspark_probe(tp1);
             test_serving(tp1);
             test_tp2(fixture_dir);
+            test_ced_dspark_taps(tp1);
+            test_kv_growth();
+            test_batched_decode(tp1, SpecMode::Off);
+            test_batched_decode(tp1, SpecMode::DSpark);
+            test_batched_decode_tp2(fixture_dir, SpecMode::Off, 29873);
+            test_batched_decode_tp2(fixture_dir, SpecMode::DSpark, 29874);
         }
         const char* e2e = std::getenv("STATOR_DSV41_TEST_ENGRAM_E2E");
         if (e2e != nullptr && e2e[0] == '1') {

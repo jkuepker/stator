@@ -16,25 +16,32 @@ namespace {
         if (!_st.ok()) return _st;        \
     } while (0)
 
-constexpr uint64_t kSubAlign  = 256;     // sub-buffer alignment inside the slot allocation
-constexpr uint64_t kSlotAlign = 4096;    // slot allocation alignment
+constexpr uint64_t kSubAlign  = 256;     // sub-buffer alignment inside an allocation
+constexpr uint64_t kSlotAlign = 4096;    // allocation alignment
 
 constexpr uint64_t align_up(uint64_t v, uint64_t a) noexcept { return (v + a - 1u) / a * a; }
 
-// Sub-buffer layout of one slot (offsets relative to the slot allocation).
-struct SlotLayout {
+// Fixed (capacity-independent) sub-buffers of one slot.
+struct FixedLayout {
     uint64_t swa = 0, swa_bytes = 0;
-    std::vector<uint64_t> comp, comp_bytes, ikeys, ikeys_bytes;
     uint64_t carry = 0, carry_bytes = 0, carry_backup = 0;
     uint64_t ds = 0, ds_bytes = 0;
     uint64_t stash_x = 0, stash_x_bytes = 0;
     uint64_t stash_u = 0, stash_u_bytes = 0;
     uint64_t stash_pre = 0, stash_post = 0, stash_comb = 0;
+    uint64_t stash_tap = 0, stash_tap_bytes = 0;
     uint64_t total = 0;
 };
 
-SlotLayout make_layout(const Dsv41Config& c, uint32_t max_model_len, bool dspark) {
-    SlotLayout L;
+// Capacity-dependent compressed KV / index-key pools of one slot (one allocation, regrown by ensure_capacity).
+struct PoolLayout {
+    std::vector<uint64_t> comp, comp_bytes, ikeys, ikeys_bytes;
+    std::vector<uint32_t> rows;
+    uint64_t total = 0;
+};
+
+FixedLayout make_fixed(const Dsv41Config& c, bool dspark) {
+    FixedLayout L;
     uint64_t off = 0;
     auto take = [&](uint64_t bytes) {
         const uint64_t at = off;
@@ -43,28 +50,19 @@ SlotLayout make_layout(const Dsv41Config& c, uint32_t max_model_len, bool dspark
     };
     L.swa_bytes = uint64_t(c.num_layers) * kSwaRingSize * kKvRecordBytes;
     L.swa = take(L.swa_bytes);
-    const uint32_t K = c.num_kv_sources();
-    L.comp.resize(K);
-    L.comp_bytes.resize(K);
-    L.ikeys.resize(K);
-    L.ikeys_bytes.resize(K);
-    for (uint32_t k = 0; k < K; ++k) {
-        const uint32_t rows = dsv41_comp_rows(max_model_len, static_cast<uint32_t>(c.kv_source_ratio[k]));
-        L.comp_bytes[k] = uint64_t(rows) * kKvRecordBytes;
-        L.comp[k] = take(L.comp_bytes[k]);
-        L.ikeys_bytes[k] = uint64_t(rows) * kIndexHeadDim * 2u;
-        L.ikeys[k] = take(L.ikeys_bytes[k]);
-    }
     L.carry_bytes = uint64_t(c.num_ratio2_sources) * kDsv41CarryFloats * 4u;
     if (L.carry_bytes > 0) {
         L.carry = take(L.carry_bytes);
         L.carry_backup = take(L.carry_bytes);
     }
+    const uint64_t D = c.hidden_size;
     if (dspark && c.dspark_num_layers > 0u) {
         L.ds_bytes = uint64_t(c.dspark_num_layers) * kSwaRingSize * kKvRecordBytes;
         L.ds = take(L.ds_bytes);
+        // CED stash of the ENCODER-layer DSpark taps (one [127, D] BF16 block per tap slot; 3.72 MiB @ 1214).
+        L.stash_tap_bytes = uint64_t(kDsv41NumTaps) * kDsv41CedKeepMax * D * 2u;
+        L.stash_tap = take(L.stash_tap_bytes);
     }
-    const uint64_t D = c.hidden_size;
     L.stash_x_bytes = uint64_t(kDsv41CedKeepMax) * kHcStreams * D * 2u;
     L.stash_x = take(L.stash_x_bytes);
     L.stash_u_bytes = uint64_t(kDsv41CedKeepMax) * D * 2u;
@@ -72,6 +70,29 @@ SlotLayout make_layout(const Dsv41Config& c, uint32_t max_model_len, bool dspark
     L.stash_pre = take(uint64_t(kDsv41CedKeepMax) * 4u * 4u);
     L.stash_post = take(uint64_t(kDsv41CedKeepMax) * 4u * 4u);
     L.stash_comb = take(uint64_t(kDsv41CedKeepMax) * 16u * 4u);
+    L.total = align_up(off, kSlotAlign);
+    return L;
+}
+
+PoolLayout make_pools(const Dsv41Config& c, uint32_t cap_len) {
+    PoolLayout L;
+    uint64_t off = 0;
+    const uint32_t K = c.num_kv_sources();
+    L.comp.resize(K);
+    L.comp_bytes.resize(K);
+    L.ikeys.resize(K);
+    L.ikeys_bytes.resize(K);
+    L.rows.resize(K);
+    for (uint32_t k = 0; k < K; ++k) {
+        const uint32_t rows = dsv41_comp_rows(cap_len, static_cast<uint32_t>(c.kv_source_ratio[k]));
+        L.rows[k] = rows;
+        L.comp_bytes[k] = uint64_t(rows) * kKvRecordBytes;
+        L.comp[k] = off;
+        off = align_up(off + L.comp_bytes[k], kSubAlign);
+        L.ikeys_bytes[k] = uint64_t(rows) * kIndexHeadDim * 2u;
+        L.ikeys[k] = off;
+        off = align_up(off + L.ikeys_bytes[k], kSubAlign);
+    }
     L.total = align_up(off, kSlotAlign);
     return L;
 }
@@ -159,8 +180,22 @@ uint32_t dsv41_comp_rows(uint32_t max_model_len, uint32_t ratio) noexcept {
     return (max_model_len + ratio - 1u) / ratio + 1u;
 }
 
+uint32_t dsv41_initial_kv_cap(uint32_t max_model_len) noexcept {
+    return std::min<uint32_t>(max_model_len, kDsv41InitialKvCap);
+}
+
+uint64_t dsv41_pool_bytes(const Dsv41Config& c, uint32_t cap_len) noexcept { return make_pools(c, cap_len).total; }
+
 uint64_t dsv41_slot_state_bytes(const Dsv41Config& c, uint32_t max_model_len, bool dspark) noexcept {
-    return make_layout(c, max_model_len, dspark).total;
+    return make_fixed(c, dspark).total + dsv41_pool_bytes(c, dsv41_initial_kv_cap(max_model_len));
+}
+
+uint32_t dsv41_grow_cap(uint32_t cur_cap, uint32_t needed_len, uint32_t max_len) noexcept {
+    if (needed_len <= cur_cap) return cur_cap;
+    if (needed_len > max_len) return 0u;
+    uint64_t c = std::max<uint32_t>(cur_cap, 1u);
+    while (c < needed_len) c *= 2u;
+    return static_cast<uint32_t>(std::min<uint64_t>(c, max_len));
 }
 
 uint32_t dsv41_slots_for_budget(bool meminfo_ok, uint64_t requested_budget, uint64_t effective_budget,
@@ -205,27 +240,23 @@ Status Dsv41KvState::create(CudaDevice& dev, CudaStream& stream, const Dsv41Conf
     if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "Dsv41KvState::create: null out");
     out->reset();
     if (max_model_len == 0u) return Status::Err(ErrorCode::InvalidArgument, "Dsv41KvState::create: max_model_len 0");
-    const SlotLayout L = make_layout(c, max_model_len, dspark);
+    const FixedLayout L = make_fixed(c, dspark);
     std::unique_ptr<Dsv41KvState> s(new Dsv41KvState());
     DS41K_TRY(dev.alloc_device(L.total, kSlotAlign, &s->buf_));
+    s->cfg_ = c;
+    s->max_len_ = max_model_len;
     s->num_layers_ = c.num_layers;
     s->num_r2_ = c.num_ratio2_sources;
     s->ds_layers_ = (dspark && L.ds_bytes > 0u) ? c.dspark_num_layers : 0u;
     s->swa_ = s->buf_.view(L.swa, L.swa_bytes);
-    const uint32_t K = c.num_kv_sources();
-    s->comp_.resize(K);
-    s->ikeys_.resize(K);
-    s->comp_rows_.resize(K);
-    for (uint32_t k = 0; k < K; ++k) {
-        s->comp_rows_[k] = dsv41_comp_rows(max_model_len, static_cast<uint32_t>(c.kv_source_ratio[k]));
-        s->comp_[k] = s->buf_.view(L.comp[k], L.comp_bytes[k]);
-        s->ikeys_[k] = s->buf_.view(L.ikeys[k], L.ikeys_bytes[k]);
-    }
     if (L.carry_bytes > 0u) {
         s->carry_ = s->buf_.view(L.carry, L.carry_bytes);
         s->carry_backup_ = s->buf_.view(L.carry_backup, L.carry_bytes);
     }
-    if (s->ds_layers_ > 0u) s->ds_ = s->buf_.view(L.ds, L.ds_bytes);
+    if (s->ds_layers_ > 0u) {
+        s->ds_ = s->buf_.view(L.ds, L.ds_bytes);
+        s->stash_tap_ = s->buf_.view(L.stash_tap, L.stash_tap_bytes);
+    }
     s->stash_x_ = s->buf_.view(L.stash_x, L.stash_x_bytes);
     s->stash_u_ = s->buf_.view(L.stash_u, L.stash_u_bytes);
     s->stash_pre_ = s->buf_.view(L.stash_pre, uint64_t(kDsv41CedKeepMax) * 16u);
@@ -233,8 +264,56 @@ Status Dsv41KvState::create(CudaDevice& dev, CudaStream& stream, const Dsv41Conf
     s->stash_comb_ = s->buf_.view(L.stash_comb, uint64_t(kDsv41CedKeepMax) * 64u);
     // Deterministic initial contents (stale rows are never read, but zeroed slabs keep dumps / tests reproducible).
     DS41K_TRY(stream.memset_async(s->buf_.view(0, L.total), 0, L.total));
+    DS41K_TRY(s->alloc_pools(dev, stream, dsv41_initial_kv_cap(max_model_len), /*preserve=*/false));
     s->cur_.reset();
     *out = std::move(s);
+    return Status::Ok();
+}
+
+Status Dsv41KvState::alloc_pools(CudaDevice& dev, CudaStream& stream, uint32_t cap_len, bool preserve) {
+    const PoolLayout P = make_pools(cfg_, cap_len);
+    CudaBuffer nb;
+    if (P.total > 0u) {
+        DS41K_TRY(dev.alloc_device(P.total, kSlotAlign, &nb));
+        DS41K_TRY(stream.memset_async(nb.view(0, P.total), 0, P.total));
+    }
+    const uint32_t K = static_cast<uint32_t>(P.rows.size());
+    std::vector<BufferView> comp(K), ikeys(K);
+    for (uint32_t k = 0; k < K; ++k) {
+        comp[k] = nb.view(P.comp[k], P.comp_bytes[k]);
+        ikeys[k] = nb.view(P.ikeys[k], P.ikeys_bytes[k]);
+        if (preserve && k < comp_.size()) {
+            // Old pools are a prefix of the new ones (rows only grow): copy every existing row.
+            const uint64_t cb = std::min<uint64_t>(comp_[k].size, P.comp_bytes[k]);
+            const uint64_t ib = std::min<uint64_t>(ikeys_[k].size, P.ikeys_bytes[k]);
+            if (cb > 0u) DS41K_TRY(stream.copy_d2d_async(comp[k].slice(0, cb), comp_[k].slice(0, cb), cb));
+            if (ib > 0u) DS41K_TRY(stream.copy_d2d_async(ikeys[k].slice(0, ib), ikeys_[k].slice(0, ib), ib));
+        }
+    }
+    // The old pool may still be read by queued work / the copies above: drain before it is freed.
+    if (pool_buf_.valid()) DS41K_TRY(stream.synchronize());
+    pool_buf_ = std::move(nb);
+    comp_ = std::move(comp);
+    ikeys_ = std::move(ikeys);
+    comp_rows_ = P.rows;
+    cap_len_ = cap_len;
+    return Status::Ok();
+}
+
+Status Dsv41KvState::ensure_capacity(CudaDevice& dev, CudaStream& stream, uint32_t needed_len, bool* reallocated) {
+    if (reallocated != nullptr) *reallocated = false;
+    if (needed_len <= cap_len_) return Status::Ok();
+    const uint32_t new_cap = dsv41_grow_cap(cap_len_, needed_len, max_len_);
+    if (new_cap == 0u) {
+        return Status::Err(ErrorCode::ContextOverflow,
+                           "dsv41 kv: " + std::to_string(needed_len) + " positions exceed max_model_len " +
+                               std::to_string(max_len_));
+    }
+    // The new pools coexist with the old ones until the copy completes: guard the full new allocation.
+    DS41K_TRY(OomGuard::check_budget(dsv41_pool_bytes(cfg_, new_cap), OomGuard::recommended_os_reserve_bytes(),
+                                     "dsv41 compressed-KV pool growth"));
+    DS41K_TRY(alloc_pools(dev, stream, new_cap, /*preserve=*/true));
+    if (reallocated != nullptr) *reallocated = true;
     return Status::Ok();
 }
 
@@ -300,6 +379,12 @@ BufferView Dsv41KvState::ds_ring(uint32_t block) const noexcept {
     if (block >= ds_layers_) return BufferView{};
     const uint64_t ring = uint64_t(kSwaRingSize) * kKvRecordBytes;
     return ds_.slice(uint64_t(block) * ring, ring);
+}
+
+BufferView Dsv41KvState::stash_enc_tap(uint32_t tap_slot) const noexcept {
+    if (tap_slot >= kDsv41NumTaps || !stash_tap_.valid()) return BufferView{};
+    const uint64_t b = uint64_t(kDsv41CedKeepMax) * cfg_.hidden_size * 2u;
+    return stash_tap_.slice(uint64_t(tap_slot) * b, b);
 }
 
 } // namespace stator::deepseek_v41

@@ -3,13 +3,15 @@
 // src/models/deepseek_v41/dsv41_kv_state.hpp — Per-sequence DeepSeek-V4.1 attention / compressor / Engram / DSpark state
 // and its speculative-verify transaction (contract §3.3, §3.6, §3.7, §5.2, §6.1, §6.4).
 //
-// Device state of one slot (all `cudaMalloc`, one allocation, page aligned sub-buffers):
+// Device state of one slot (all `cudaMalloc`; a fixed allocation + a growable pool allocation):
 //   swa_ring   U8   [num_layers, 256, 584]       per-layer SWA rings (slot = pos % 256)
-//   comp       U8   [kv sources][rows_k, 584]    compressed KV (rows_k = ceil(max_model_len / ratio_k) + 1)
-//   ikeys      BF16 [kv sources][rows_k, 128]    lightning-indexer keys
 //   carry      F32  [ratio-2 sources, 1024]      `[kv_c | sc_c]` of the open ratio-2 group (+ a verify backup copy)
 //   ds_ring    U8   [dspark layers, 256, 584]    DSpark context rings (committed positions, plain RoPE)
-//   stash_*                                       CED rows entering the first decoder layer (<= 127 rows)
+//   stash_*                                       CED rows entering the first decoder layer (<= 127 rows), incl. the
+//                                                 ENCODER-layer DSpark taps of those rows (stash_enc_tap, [3, 127, D])
+//   comp       U8   [kv sources][rows_k, 584]    compressed KV (rows_k = ceil(cap / ratio_k) + 1)   } growable pool:
+//   ikeys      BF16 [kv sources][rows_k, 128]    lightning-indexer keys                              } cap starts at
+// min(max_model_len, 65536) and doubles on demand (ensure_capacity) up to max_model_len, preserving existing rows.
 // Layer-20 candidate blocks and top-512 selections are per-pass scratch (never part of the slot state).
 //
 // Transaction semantics (G1: rejected drafts leave ZERO state mutation):
@@ -37,6 +39,8 @@
 namespace stator::deepseek_v41 {
 
 inline constexpr uint32_t kDsv41CarryFloats = 2u * kHeadDim;  // [kv_c | sc_c] = 1024 F32
+inline constexpr uint32_t kDsv41NumTaps     = 3;               // DSpark target tap slots (main_proj K = 3 * hidden)
+inline constexpr uint32_t kDsv41InitialKvCap = 65536;          // initial compressed-pool capacity (positions)
 // kDsv41MaxRatio2 (carry tape capacity, enforced by finalize_dsv41_config) lives in dsv41_config.hpp.
 
 // Where the ratio-2 carry of one kv source must come from after a commit.
@@ -88,10 +92,21 @@ struct Dsv41SeqCursor {
 // always Tape(n_commit - 1).
 CarryPlan dsv41_carry_plan(uint32_t pos0, uint32_t n_commit) noexcept;
 
-// Device bytes of one slot.
+// Device bytes of one slot AT CREATION: fixed state + compressed pools at dsv41_initial_kv_cap(max_model_len). The pools
+// grow on demand (Dsv41KvState::ensure_capacity, OomGuard-checked), so a 1M-context slot starts at ~150 MiB @ 1214.
 uint64_t dsv41_slot_state_bytes(const Dsv41Config& c, uint32_t max_model_len, bool dspark) noexcept;
 
-// Rows of the compressed KV / ikeys pool of a kv source with compress ratio `ratio`.
+// Initial compressed-pool capacity in positions: min(max_model_len, 65536).
+uint32_t dsv41_initial_kv_cap(uint32_t max_model_len) noexcept;
+
+// Bytes of the compressed KV + index-key pools of one slot at capacity `cap_len` positions.
+uint64_t dsv41_pool_bytes(const Dsv41Config& c, uint32_t cap_len) noexcept;
+
+// Next pool capacity: cur_cap when needed_len fits; else cur_cap doubled until >= needed_len, clamped to max_len;
+// 0 when needed_len > max_len.
+uint32_t dsv41_grow_cap(uint32_t cur_cap, uint32_t needed_len, uint32_t max_len) noexcept;
+
+// Rows of the compressed KV / ikeys pool of a kv source with compress ratio `ratio` for `max_model_len` positions.
 uint32_t dsv41_comp_rows(uint32_t max_model_len, uint32_t ratio) noexcept;
 
 // Pure slot-count rule (host-testable): min(max(1, requested_slots), effective_budget / slot_bytes), where
@@ -115,8 +130,16 @@ public:
     Dsv41SeqCursor&       cursor() noexcept { return cur_; }
     const Dsv41SeqCursor& cursor() const noexcept { return cur_; }
 
-    // New sequence: cursor reset + carries zeroed (stream-ordered).
+    // New sequence: cursor reset + carries zeroed (stream-ordered). The pools keep their (grown) capacity.
     Status reset(CudaStream& stream);
+
+    // Grow the compressed KV / index-key pools so positions [0, needed_len) fit (doubling from the current capacity,
+    // clamped to max_model_len; ContextOverflow beyond it). OomGuard-checked before allocating; existing rows are copied
+    // on `stream`, which is synchronised before the old pool is freed. *reallocated = true when the pool views changed
+    // (callers must drop every captured CUDA graph that baked the old views).
+    Status ensure_capacity(CudaDevice& dev, CudaStream& stream, uint32_t needed_len, bool* reallocated);
+    uint32_t capacity() const noexcept { return cap_len_; }
+    uint32_t max_len() const noexcept { return max_len_; }
 
     // Verify transaction (device side + cursor). `begin_verify` backs the ratio-2 carries up.
     Status begin_verify(CudaStream& stream, uint32_t rows);
@@ -136,14 +159,20 @@ public:
     BufferView stash_pre() const noexcept { return stash_pre_; }   // F32 [127, 4]
     BufferView stash_post() const noexcept { return stash_post_; } // F32 [127, 4]
     BufferView stash_comb() const noexcept { return stash_comb_; } // F32 [127, 16]
+    BufferView stash_enc_tap(uint32_t tap_slot) const noexcept;    // BF16 [127, D] (DSpark slots only; else empty)
     uint32_t   comp_rows(uint32_t kv_slot) const noexcept { return kv_slot < comp_rows_.size() ? comp_rows_[kv_slot] : 0u; }
-    uint64_t   bytes() const noexcept { return buf_.size; }
+    uint64_t   bytes() const noexcept { return buf_.size + pool_buf_.size; }
     const CudaBuffer& buffer() const noexcept { return buf_; }
 
 private:
     Dsv41KvState() = default;
+    Status alloc_pools(CudaDevice& dev, CudaStream& stream, uint32_t cap_len, bool preserve);
 
+    Dsv41Config             cfg_;
+    uint32_t                max_len_ = 0;
+    uint32_t                cap_len_ = 0;
     CudaBuffer              buf_;
+    CudaBuffer              pool_buf_;
     Dsv41SeqCursor          cur_;
     uint32_t                num_layers_ = 0;
     uint32_t                num_r2_     = 0;
@@ -155,7 +184,7 @@ private:
     BufferView              carry_;
     BufferView              carry_backup_;
     BufferView              ds_;
-    BufferView              stash_x_, stash_u_, stash_pre_, stash_post_, stash_comb_;
+    BufferView              stash_x_, stash_u_, stash_pre_, stash_post_, stash_comb_, stash_tap_;
 };
 
 } // namespace stator::deepseek_v41
