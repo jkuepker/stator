@@ -69,6 +69,7 @@ enum class SpecMode : uint8_t {
     Mtp        = 4,  // Qwen4 built-in 1-layer MTP drafter
     // Contract addition (v25): family-agnostic DFlash2 speculative mode (Qwen4 external drafter).
     DFlash     = 5,  // Qwen4 external DFlash2 block-diffusion drafter
+    SoloSpec   = 6,  // Qwen4 self-speculative LoRA block-diffusion drafter + tree verify
 };
 
 enum class FinishReason : uint8_t {
@@ -134,6 +135,15 @@ struct SpecConfig {
     std::string dflash_model_path;
     std::string dflash_prec            = "nvfp4";
     bool        dflash_suffix_bypass   = true;
+    // SoloSpec self-speculation (docs/plans/2026-12-16-qwen4-solospec.md).
+    std::string solospec_adapter_path;       // Adapter dir (adapter_model.safetensors + solospec_config.json [+ litetree/])
+    uint32_t    solospec_block_size    = 16; // Draft block width B in {8, 16, 32}
+    uint32_t    solospec_tree_nodes    = 16; // Verify tree nodes N in [1, 32]
+    uint32_t    solospec_carry_top_k   = 10; // Soft-token prediction carry top-k (0 = mask tokens only, <= 16)
+    uint32_t    solospec_draft_experts = 8;  // Block-shared draft MoE experts K_e (0 = native per-row routing)
+    bool        solospec_use_litetree  = true; // Use LiteTree 2-gram head when present in adapter dir
+    float       solospec_hedge_weight  = 0.5f; // Philox Gumbel-noise hedge weight in [0, 1] for T > 0
+    bool        solospec_one_pass      = false; // One-pass packed V+D (Phase 4; false = two-pass default)
 };
 
 struct EngineConfig {

@@ -88,7 +88,8 @@ public:
             d.tokenizer_dir_candidates.push_back(dir.string());
         }
         d.default_spec = SpecMode::Off;
-        d.supported_spec_mask = bit(SpecMode::Off) | bit(SpecMode::SuffixOnly) | bit(SpecMode::Mtp) | bit(SpecMode::DFlash);
+        d.supported_spec_mask = bit(SpecMode::Off) | bit(SpecMode::SuffixOnly) | bit(SpecMode::Mtp) | bit(SpecMode::DFlash) |
+                                bit(SpecMode::SoloSpec);
         d.default_kv_dtype = KVDtype::BF16;
         d.supported_kv_mask = bit(KVDtype::BF16);
         d.default_max_model_len = 65536;

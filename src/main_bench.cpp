@@ -144,6 +144,7 @@ SpecMode parse_spec_mode(const std::string& s) {
     if (s == "cascade") return SpecMode::Cascade;
     if (s == "mtp") return SpecMode::Mtp;
     if (s == "dflash" || s == "dflash2") return SpecMode::DFlash;
+    if (s == "solospec") return SpecMode::SoloSpec;
     throw std::invalid_argument("Unknown --spec: " + s);
 }
 
@@ -278,8 +279,10 @@ void print_usage() {
         << "  speed        --model <bundle> [--sizes 128,1024,4096] [--gen 128] [--reps 3] [--concurrency 1,4]\n"
         << "               [--temp 0] [--seed 42] [--json-out f]\n"
         << "Engine options: --family auto|inkling2|qwen4  --tokenizer-dir <dir>  --ssd-cache-dir <dir>\n"
-        << "  --kv-dtype bf16|q8|wht_q8|wht_q4  --spec off|suffix|dspark|cascade|mtp|dflash  --spec-k <n>\n"
+        << "  --kv-dtype bf16|q8|wht_q8|wht_q4  --spec off|suffix|dspark|cascade|mtp|dflash|solospec  --spec-k <n>\n"
         << "  --dflash-model <path> --dflash-k <1..7> --dflash-prec bf16|nvfp4 --no-dflash-suffix\n"
+        << "  --solospec-adapter <dir> --solospec-block <8|16|32> --solospec-tree <1..32> --solospec-carry-k <0..16>\n"
+        << "  --solospec-draft-experts <n>\n"
         << "  --prefill-chunk <n> --busy-chunk <n> --max-model-len <n> --max-num-seqs <n> --kv-budget-gb <f>\n"
         << "  --no-wire --prefault-unwired --no-graphs --no-macro-fused --strict-rows-exact --no-prefix-cache\n"
         << "Tensor parallel: --tp <1|2> --tp-rank <0|1> --tp-master <host[:port]|[v6]:port> --tp-port <port>\n"
@@ -385,6 +388,16 @@ BenchCli parse_cli(int argc, char** argv) {
             c.engine_cfg.spec.dflash_prec = (p == "nvfp4_g16") ? "nvfp4" : p;
         } else if (a == "--no-dflash-suffix") {
             c.engine_cfg.spec.dflash_suffix_bypass = false;
+        } else if (a == "--solospec-adapter") {
+            c.engine_cfg.spec.solospec_adapter_path = need(i, "--solospec-adapter");
+        } else if (a == "--solospec-block") {
+            c.engine_cfg.spec.solospec_block_size = static_cast<uint32_t>(std::stoul(need(i, "--solospec-block")));
+        } else if (a == "--solospec-tree") {
+            c.engine_cfg.spec.solospec_tree_nodes = static_cast<uint32_t>(std::stoul(need(i, "--solospec-tree")));
+        } else if (a == "--solospec-carry-k") {
+            c.engine_cfg.spec.solospec_carry_top_k = static_cast<uint32_t>(std::stoul(need(i, "--solospec-carry-k")));
+        } else if (a == "--solospec-draft-experts") {
+            c.engine_cfg.spec.solospec_draft_experts = static_cast<uint32_t>(std::stoul(need(i, "--solospec-draft-experts")));
         } else if (a == "--prefill-chunk") {
             c.engine_cfg.prefill_chunk = static_cast<uint32_t>(std::stoul(need(i, "--prefill-chunk")));
             c.explicit_prefill_chunk = true;

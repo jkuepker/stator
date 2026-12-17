@@ -71,7 +71,7 @@ void print_usage(const char* argv0) {
         "  --prefault-unwired          Pre-fault unwired slabs (e.g. Qwen4 PLE) at startup (env STATOR_PREFAULT_UNWIRED)\n"
         "\n"
         "Speculative Decoding:\n"
-        "  --spec <mode>               off|suffix|dspark|cascade|mtp|dflash|dflash2|dflash-tree|dflash-chain (default: family default)\n"
+        "  --spec <mode>               off|suffix|dspark|cascade|mtp|dflash|dflash2|dflash-tree|dflash-chain|solospec (default: family default)\n"
         "  --draft-tier <tier>         bf16|fp8|nvfp4 (Inkling2 only; default: bf16)\n"
         "  --spec-k <N>                Max draft tokens (<= 7 for DSpark/MTP/Qwen4-DFlash2, <= 16 for Inkling2-DFlash2; default: 7)\n"
         "  --dflash-model <path>       Explicit DFlash2 directory/bundle override (Inkling2 / Qwen4)\n"
@@ -80,6 +80,11 @@ void print_usage(const char* argv0) {
         "  --dflash-tree [0|1]         Enable/disable DFlash2 multi-branch tree verification (Inkling2; env: STATOR_DFLASH_TREE)\n"
         "  --no-dflash-tree            Disable DFlash2 tree verification (force linear chain)\n"
         "  --no-dflash-suffix          Disable Qwen4 DFlash2 prompt-lookup/suffix bypass\n"
+        "  --solospec-adapter <dir>    Qwen4 SoloSpec adapter dir (or 'synthetic'; required for --spec solospec)\n"
+        "  --solospec-block <B>        SoloSpec draft block width: 8|16|32 (default: 16)\n"
+        "  --solospec-tree <N>         SoloSpec verify tree nodes 1..32 (default: 16)\n"
+        "  --solospec-carry-k <k>      SoloSpec soft-token carry top-k, 0..16 (default: 10)\n"
+        "  --solospec-draft-experts <K> SoloSpec block-shared draft MoE experts (0 = native routing; default: 8)\n"
         "  --spec-cut <adaptive|float> Adaptive cutoff or fixed probability threshold (default: adaptive)\n"
         "  --no-head-screen            Disable greedy FP8 unembed screen\n"
         "\n"
@@ -205,6 +210,7 @@ const char* spec_mode_name(stator::SpecMode m) {
         case stator::SpecMode::Cascade:    return "cascade";
         case stator::SpecMode::Mtp:        return "mtp";
         case stator::SpecMode::DFlash:     return "dflash";
+        case stator::SpecMode::SoloSpec:   return "solospec";
     }
     return "?";
 }
@@ -397,6 +403,10 @@ int main(int argc, char** argv) {
                 engine_cfg.spec.mode = stator::SpecMode::Mtp;
                 dflash_requested = false;
                 explicit_non_dflash_spec = true;
+            } else if (val == "solospec") {
+                engine_cfg.spec.mode = stator::SpecMode::SoloSpec;
+                dflash_requested = false;
+                explicit_non_dflash_spec = true;
             } else if (val == "dflash" || val == "dflash2" || val == "dflash-cascade") {
                 engine_cfg.spec.mode = stator::SpecMode::Cascade;
                 dflash_requested = true;
@@ -488,6 +498,28 @@ int main(int argc, char** argv) {
                 return 2;
             }
             has_pending_spec_k = true;
+        } else if (flag == "--solospec-adapter") {
+            if (!next_val(i, flag, eq_val, &engine_cfg.spec.solospec_adapter_path)) return 2;
+        } else if (flag == "--solospec-block") {
+            if (!next_val(i, flag, eq_val, &val) || !parse_u32(val, &engine_cfg.spec.solospec_block_size)) {
+                fmt::print(stderr, "Error: invalid --solospec-block: {}\n", val);
+                return 2;
+            }
+        } else if (flag == "--solospec-tree") {
+            if (!next_val(i, flag, eq_val, &val) || !parse_u32(val, &engine_cfg.spec.solospec_tree_nodes)) {
+                fmt::print(stderr, "Error: invalid --solospec-tree: {}\n", val);
+                return 2;
+            }
+        } else if (flag == "--solospec-carry-k") {
+            if (!next_val(i, flag, eq_val, &val) || !parse_u32(val, &engine_cfg.spec.solospec_carry_top_k)) {
+                fmt::print(stderr, "Error: invalid --solospec-carry-k: {}\n", val);
+                return 2;
+            }
+        } else if (flag == "--solospec-draft-experts") {
+            if (!next_val(i, flag, eq_val, &val) || !parse_u32(val, &engine_cfg.spec.solospec_draft_experts)) {
+                fmt::print(stderr, "Error: invalid --solospec-draft-experts: {}\n", val);
+                return 2;
+            }
         } else if (flag == "--spec-cut") {
             if (!next_val(i, flag, eq_val, &val)) return 2;
             launch_meta.spec_cut = val;

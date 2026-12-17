@@ -12,6 +12,7 @@
 #include "qwen4_cuda_graph.hpp"
 #include "qwen4_dflash.hpp"
 #include "qwen4_mtp_opt.hpp"
+#include "qwen4_solospec.hpp"
 #include "qwen4_state_codec.hpp"
 #include "qwen4_tp.hpp"
 #include "qwen4_tree_spec.hpp"
@@ -21,6 +22,7 @@
 #include "kernels/qw4_nvfp4_dense_dispatch.hpp"
 #include "kernels/qw4_nvfp4_dispatch.hpp"
 #include "kernels/qw4_prefill_dispatch.hpp"
+#include "kernels/qw4_solospec_kernels.hpp"
 #include "kernels/qwen4_kernels.hpp" // Bf16GemvArgs, HcReadArgs, MoeLayerArgs, ... + qw4_* dispatchers (kernels lane)
 
 #include "cache/kv_pool_views.hpp"
@@ -767,6 +769,8 @@ struct Qwen4Engine::Impl {
     bool     dflash_prof_on = false;    // STATOR_DFLASH_PROFILE=1 at create() (opt-in phase profiler; latched once)
     DFlashPhaseProfiler df_prof;        // declared after dev / stream => its CUDA events are destroyed first
     uint32_t df_last_accepted = 0;      // accepted drafts of the last dflash_verify_and_commit (profiler)
+    bool     solospec_on = false;       // SpecMode::SoloSpec requested AND adapter loaded
+    std::unique_ptr<Qwen4SoloSpecAdapter> solospec_adapter;
     uint32_t spec_k = 0;                // drafts per step (1..kMaxSpecDraft)
     std::atomic<bool> spec_rt{true};    // runtime A/B flag (set_runtime_ab_flags)
     Qwen4CudaGraphRunner graph_runner;  // Phase 2 (v0.2.0) CUDA Graph capture/replay (rollback: STATOR_NO_V02_GRAPHS=1)
@@ -851,6 +855,26 @@ struct Qwen4Engine::Impl {
         uint64_t   bytes = 0;
     } tree;
 
+    // SoloSpec self-speculation scratch (allocated in create() only when solospec_on).
+    struct SoloSpecScratch {
+        bool       ready = false;
+        uint32_t   block_size    = 16;
+        uint32_t   tree_nodes    = 16;
+        uint32_t   carry_k       = 10;
+        uint32_t   draft_experts = 8;
+        int32_t    mask_token_id = kSoloSpecMaskTokenId;
+        CudaBuffer lora_tmp;                                  // F32  [kSoloSpecMaxBlock, max_rank]
+        CudaBuffer gdn_s[kSoloSpecGdnScratchSlots];           // 4 x F32 [Hv, 128, 128] (8 MiB on 35B)
+        CudaBuffer gdn_tape32;                                // [num_gdn, 32, trb]
+        CudaBuffer gdn_conv_junk;                             // BF16 [3, C] (draft discard)
+        CudaBuffer qk_keep32;                                 // BF16 [num_full, 32, (ih+1)*128]
+        CudaBuffer ple_ring, ple_junk;                        // BF16 [kPleConvLags, W]
+        CudaBuffer qsa_tail, qsa_save;                        // BF16 [4, 128] / [128]
+        CudaBuffer plan, draft_plan, verdict, carry;          // pinned zero-copy PODs
+        CudaBuffer draft_ids, draft_logp;                     // pinned [32, 20]
+        CudaBuffer verify_ids, verify_probs;                  // pinned [32, 16]
+    } ss;
+
     // ---- concurrency ---------------------------------------------------------------------------------------
     struct Active {
         GenerationRequest req;
@@ -892,6 +916,7 @@ struct Qwen4Engine::Impl {
         // so both ranks take every cancel decision at the same step; tp_announced = rank 1 already holds the request.
         bool                tp_cancel    = false;
         bool                tp_announced = false;
+        SoloSpecCarryBlock  ss_carry{};
     };
     struct Pending {
         GenerationRequest req;
@@ -1183,7 +1208,50 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(alloc_dev(taps_bytes, &sc.dflash_taps));
             }
         }
+        if (solospec_on) {
+            Q4_TRY(init_solospec_scratch());
+        }
         return stream->synchronize();
+    }
+
+    Status init_solospec_scratch() {
+        const uint32_t Hv   = mc.lin_v_heads;
+        const uint32_t Hk   = mc.lin_k_heads;
+        const uint32_t C    = mc.gdn_conv_dim();
+        const uint32_t ih   = mc.idx_heads;
+        const uint32_t qk_w = (ih + 1u) * 128u;
+        const uint32_t mr   = std::max<uint32_t>(solospec_adapter ? solospec_adapter->max_rank() : 16u, 16u);
+        Q4_TRY(alloc_dev(uint64_t(kSoloSpecMaxBlock) * mr * 4u, &ss.lora_tmp));
+        if (mc.num_gdn() > 0) {
+            const uint64_t sbytes = uint64_t(Hv) * 128u * 128u * 4u;
+            for (uint32_t i = 0; i < kSoloSpecGdnScratchSlots; ++i) {
+                Q4_TRY(alloc_dev(sbytes, &ss.gdn_s[i]));
+            }
+            const uint64_t trb = gdn_tape_row_bytes(Hk, Hv);
+            Q4_TRY(alloc_dev(uint64_t(mc.num_gdn()) * kSoloSpecMaxTreeNodes * trb, &ss.gdn_tape32));
+            Q4_TRY(alloc_dev(uint64_t(3u) * C * 2u, &ss.gdn_conv_junk));
+        }
+        if (mc.num_full() > 0) {
+            Q4_TRY(alloc_dev(uint64_t(mc.num_full()) * kSoloSpecMaxTreeNodes * qk_w * 2u, &ss.qk_keep32));
+            Q4_TRY(alloc_dev(uint64_t(kQsaRatio) * kQsaDim * 2u, &ss.qsa_tail));
+            // Up to ceil(32 / 4) + 1 = 9 QSA groups can be closed along a depth-31 off-chain branch.
+            Q4_TRY(alloc_dev(uint64_t(kSoloSpecMaxTreeNodes / kQsaRatio + 1u) * kQsaDim * 2u, &ss.qsa_save));
+        }
+        if (mc.ple.present) {
+            Q4_TRY(alloc_dev(uint64_t(kPleConvLags) * W * 2u, &ss.ple_ring));
+            Q4_TRY(alloc_dev(uint64_t(kPleConvLags) * W * 2u, &ss.ple_junk));
+        }
+        Q4_TRY(alloc_host(sizeof(TreePlan32), &ss.plan));
+        Q4_TRY(alloc_host(sizeof(TreePlan32), &ss.draft_plan));
+        Q4_TRY(alloc_host(sizeof(TreeVerdict32), &ss.verdict));
+        Q4_TRY(alloc_host(sizeof(SoloSpecCarryBlock), &ss.carry));
+        Q4_TRY(alloc_host(uint64_t(kSoloSpecMaxBlock) * kSoloSpecMaxTopK * 4u, &ss.draft_ids));
+        Q4_TRY(alloc_host(uint64_t(kSoloSpecMaxBlock) * kSoloSpecMaxTopK * 4u, &ss.draft_logp));
+        Q4_TRY(alloc_host(uint64_t(kSoloSpecMaxTreeNodes) * kSoloSpecMaxCarryK * 4u, &ss.verify_ids));
+        Q4_TRY(alloc_host(uint64_t(kSoloSpecMaxTreeNodes) * kSoloSpecMaxCarryK * 4u, &ss.verify_probs));
+        if (host_q.empty()) host_q.assign(V, 0.0f);
+        ss.ready = true;
+        return Status::Ok();
     }
 
     // =========================================================================================================
@@ -4718,6 +4786,9 @@ struct Qwen4Engine::Impl {
     }
 
     bool spec_eligible(const Active& a) const {
+        if (solospec_on) {
+            return solospec_eligible(a);
+        }
         if (!a.mtp_eligible || !spec_rt.load(std::memory_order_relaxed) || a.st == nullptr ||
             !a.req.sampling.logit_bias.empty()) {
             return false;
@@ -4730,6 +4801,1053 @@ struct Qwen4Engine::Impl {
         }
         const uint32_t k_eff = mtp_opt.is_v02_enabled() ? mtp_opt.max_k() : spec_k;
         return mtp_on && a.st->spec_xprev.valid() && k_eff > 0;
+    }
+
+    bool solospec_eligible(const Active& a) const {
+        return solospec_on && ss.ready && solospec_adapter != nullptr && spec_rt.load(std::memory_order_relaxed) &&
+               a.st != nullptr && a.kv != nullptr && ss.block_size >= 2u;
+    }
+
+    // ---- SoloSpec self-speculation (Two-pass LoRA block-diffusion draft + IEEE-strict TreePlan32 verify) -------
+    Status apply_solospec_lora(const SoloSpecLoraProj& lp, const BufferView& x, const BufferView& y, uint32_t rows) {
+        if (!lp.valid() || rows == 0u) return Status::Ok();
+        SoloSpecLoraAddArgs la{};
+        la.x         = x;
+        la.a         = lp.a;
+        la.b         = lp.b;
+        la.tmp       = ss.lora_tmp.view();
+        la.y         = y;
+        la.row_start = 0u;
+        la.row_count = rows;
+        la.k_in      = lp.k_in;
+        la.rank      = lp.rank;
+        la.n_out     = lp.n_out;
+        la.scale     = lp.scale;
+        return dispatch_solospec_lora_add(*stream, la);
+    }
+
+    template <bool TP>
+    Status encode_solospec_draft_moe(const LayerWeights& L, uint32_t rows) {
+        const MoeWeights& Mw    = L.moe;
+        const uint32_t    k_req = ss.draft_experts;
+        const bool        use_block =
+            solospec_detail::block_moe_enabled() && k_req > 0u && k_req <= mc.top_k && k_req < mc.num_experts &&
+            mc.num_experts <= 512u;
+        if (!use_block) {
+            PassReq fake{};
+            fake.rows = rows;
+            fake.mode = Mode::Verify;
+            return encode_moe<TP>(fake, L, UINT32_MAX);
+        }
+
+        // 1. Router logits for ALL draft rows -> block-shared Eq. 9 selection (one shared K_e expert set).
+        Bf16GemvArgs rg{};
+        rg.x    = sc.x_in.view();
+        rg.w    = Mw.router;
+        rg.y    = sc.m_logits.view();
+        rg.rows = rows;
+        rg.n    = mc.num_experts;
+        rg.k    = D;
+        Q4_TRY(k.bf16_gemv(*stream, rg));
+
+        SoloSpecBlockMoeRouteArgs br{};
+        br.logits      = sc.m_logits.view();
+        br.ids         = sc.m_ids.view();
+        br.weights     = sc.m_w.view();
+        br.probs       = sc.m_probs.view();
+        br.union_ids   = sc.m_union.view();
+        br.union_count = sc.m_ucount.view();
+        br.rows        = rows;
+        br.n_experts   = mc.num_experts;
+        br.k_e         = k_req;
+        br.eta         = kSoloSpecBlockMoeEta;
+        Q4_TRY(dispatch_solospec_block_moe_route(*stream, br));
+
+        // 2. Run routed + shared experts reusing the SAME shared K_e experts.
+        //    For NVFP4 with rows >= kMmaMinRows (8), run ONE single grouped nvfp4_moe_mma pass so all K_e shared
+        //    experts are read from DRAM ONCE across all B=8..16 draft rows instead of twice!
+        if (Mw.experts.is_nvfp4) {
+            auto fill_nv = [&](uint32_t r0, uint32_t n) {
+                nvfp4::Nvfp4MoeLayerArgs a{};
+                a.x                 = sc.x_in.view(uint64_t(r0) * D * 2u);
+                a.w_router          = Mw.router;
+                a.experts           = Mw.experts.nvfp4;
+                a.w_sh_gate         = Mw.sh_gate.w;
+                a.w_sh_up           = Mw.sh_up.w;
+                a.w_sh_down         = Mw.sh_down.w;
+                a.w_sh_gate_scalar  = Mw.sh_gate_scalar;
+                a.shared_ff         = mc.shared_inter;
+                a.sh_gate_quant     = Mw.sh_gate.quant;
+                a.sh_up_quant       = Mw.sh_up.quant;
+                a.sh_down_quant     = Mw.sh_down.quant;
+                a.sh_gate_aux1      = dense_aux1(Mw.sh_gate);
+                a.sh_gate_aux2      = dense_aux2(Mw.sh_gate);
+                a.sh_up_aux1        = dense_aux1(Mw.sh_up);
+                a.sh_up_aux2        = dense_aux2(Mw.sh_up);
+                a.sh_down_aux1      = dense_aux1(Mw.sh_down);
+                a.sh_down_aux2      = dense_aux2(Mw.sh_down);
+                a.sh_gate_fp8_w     = Mw.sh_gate.fp8_w;
+                a.sh_gate_fp8_scale = Mw.sh_gate.fp8_row_scale;
+                a.sh_up_fp8_w       = Mw.sh_up.fp8_w;
+                a.sh_up_fp8_scale   = Mw.sh_up.fp8_row_scale;
+                a.sh_down_fp8_w     = Mw.sh_down.fp8_w;
+                a.sh_down_fp8_scale = Mw.sh_down.fp8_row_scale;
+                a.sh_x_fp8          = sc.m_fp8_x.view();
+                a.sh_x_scale        = sc.m_fp8_xs.view();
+                a.sh_raw_f32        = sc.m_fp8_raw.view();
+                a.sh_w_fp8          = sc.m_nvfp4_wfp8.view();
+                a.sh_w_row_scale    = sc.m_nvfp4_wrs.view();
+                a.logits            = sc.m_logits.view(uint64_t(r0) * mc.num_experts * 2u);
+                a.ids               = sc.m_ids.view(uint64_t(r0) * k_req * 4u);
+                a.weights           = sc.m_w.view(uint64_t(r0) * k_req * 2u);
+                a.probs             = sc.m_probs.view(uint64_t(r0) * mc.num_experts * 4u);
+                a.union_ids         = sc.m_union.view();
+                a.union_count       = sc.m_ucount.view();
+                a.h                 = sc.m_h.view();
+                a.y_experts         = sc.m_ye.view();
+                a.sh_g              = sc.m_shg.view();
+                a.sh_u              = sc.m_shu.view();
+                a.sh_h              = sc.m_shh.view();
+                a.sh_out            = sc.m_sho.view();
+                a.sh_gate           = sc.m_shgate.view();
+                a.out               = sc.y.view(uint64_t(r0) * D * 2u);
+                a.hc_x              = sc.X.view(uint64_t(r0) * W * 2u);
+                a.hc_inj            = sc.inj.view(uint64_t(r0) * HC * 2u);
+                a.rows              = n;
+                a.top_k             = k_req;
+                a.hf_bitwise        = false;
+                a.hc_fuse           = !TP;
+                a.hc_count          = HC;
+                a.y_discard         = !TP;
+                a.skip_route        = true;
+                return a;
+            };
+            bool mma_done = false;
+            if (rows >= nvfp4::kMmaMinRows) {
+                Status ne;
+                mma_done = nvfp4::nvfp4_moe_mma(k, *stream, fill_nv(0u, rows), sc.m_group_ws.view(), &ne);
+                if (!mma_done && !ne.ok()) return ne;
+            }
+            if (!mma_done) {
+                for (uint32_t r0 = 0; r0 < rows; r0 += kMoeRowBlock) {
+                    const uint32_t n = std::min<uint32_t>(kMoeRowBlock, rows - r0);
+                    Q4_TRY(nvfp4::nvfp4_moe_exact(k, *stream, fill_nv(r0, n)));
+                }
+            }
+        } else {
+            const MoeExpertWeights experts = to_kernel_experts(Mw.experts);
+            for (uint32_t r0 = 0; r0 < rows; r0 += kMoeRowBlock) {
+                const uint32_t n = std::min<uint32_t>(kMoeRowBlock, rows - r0);
+                MoeLayerArgs   a{};
+                a.x                = sc.x_in.view(uint64_t(r0) * D * 2u);
+                a.w_router         = Mw.router;
+                a.experts          = experts;
+                a.w_sh_gate        = Mw.sh_gate.w;
+                a.w_sh_up          = Mw.sh_up.w;
+                a.w_sh_down        = Mw.sh_down.w;
+                a.w_sh_gate_scalar = Mw.sh_gate_scalar;
+                a.shared_ff        = mc.shared_inter;
+                a.logits           = sc.m_logits.view(uint64_t(r0) * mc.num_experts * 2u);
+                a.ids              = sc.m_ids.view(uint64_t(r0) * k_req * 4u);
+                a.weights          = sc.m_w.view(uint64_t(r0) * k_req * 2u);
+                a.probs            = sc.m_probs.view(uint64_t(r0) * mc.num_experts * 4u);
+                a.union_ids        = sc.m_union.view();
+                a.union_count      = sc.m_ucount.view();
+                a.h                = sc.m_h.view();
+                a.y_experts        = sc.m_ye.view();
+                a.sh_g             = sc.m_shg.view();
+                a.sh_u             = sc.m_shu.view();
+                a.sh_h             = sc.m_shh.view();
+                a.sh_out           = sc.m_sho.view();
+                a.sh_gate          = sc.m_shgate.view();
+                a.out              = sc.y.view(uint64_t(r0) * D * 2u);
+                a.hc_x             = sc.X.view(uint64_t(r0) * W * 2u);
+                a.hc_inj           = sc.inj.view(uint64_t(r0) * HC * 2u);
+                a.rows             = n;
+                a.top_k            = k_req;
+                a.hf_bitwise       = false;
+                a.hc_fuse          = !TP;
+                a.hc_count         = HC;
+                a.y_discard        = false;
+                a.skip_route       = true;
+                Q4_TRY(k.moe_layer(*stream, a));
+            }
+        }
+        if constexpr (TP) {
+            return tp_allreduce_hc_write(rows);
+        }
+        return Status::Ok();
+    }
+
+    template <bool TP>
+    Status solospec_draft_pass_t(Active& a, uint32_t P_c, uint32_t B, int32_t anchor, uint32_t top_k) {
+        Qwen4SlotState& st = *a.st;
+        // Prepare carry block: row 0 is ALWAYS exact pending anchor; rows 1..B-1 use carry or mask.
+        if (!solospec_detail::carry_enabled()) {
+            solospec_detail::carry_reset(&a.ss_carry, B, ss.carry_k, ss.mask_token_id);
+        }
+        a.ss_carry.block_size          = B;
+        a.ss_carry.rows[0].k_valid     = 0u;
+        a.ss_carry.rows[0].fallback_id = anchor;
+        std::memcpy(ss.carry.host_ptr, &a.ss_carry, sizeof(SoloSpecCarryBlock));
+
+        // Linear TreePlan32 for read-only causal GDN draft pass (keep_node = -1, state_out invalid => zero mutation).
+        TreePlan32 dp{};
+        solospec_detail::tree32_reset(&dp, anchor);
+        dp.num_nodes = static_cast<int32_t>(B);
+        for (uint32_t r = 1u; r < B; ++r) {
+            dp.parent[r]    = static_cast<int8_t>(r - 1u);
+            dp.token_ids[r] = ss.mask_token_id;
+        }
+        if (!solospec_detail::schedule_tree32_gdn(&dp, kTreeKeepNone)) {
+            return Status::Err(ErrorCode::InvalidArgument, "solospec: failed to build draft linear GDN plan");
+        }
+        std::memcpy(ss.draft_plan.host_ptr, &dp, sizeof(TreePlan32));
+
+        // mRoPE positions P_c + 0..B-1
+        auto* pos = static_cast<int32_t*>(sc.pos.host_ptr);
+        for (uint32_t ax = 0; ax < 3u; ++ax) {
+            for (uint32_t r = 0; r < B; ++r) pos[size_t(ax) * R + r] = static_cast<int32_t>(P_c + r);
+        }
+
+        // Exact PLE gather for row 0 ONLY (draft rows 1..B-1 have zero PLE residual, matching training contract).
+        BufferView ple_e0{};
+        if (mc.ple.present) {
+            const uint32_t stage = ple_stage;
+            ple_stage ^= 1u;
+            Q4_TRY(ple_gather_rows_cpu(w->ple, &anchor, 1u, st.ple_ctx, mc.eos_id, ple_row_ids.data(),
+                                       static_cast<uint16_t*>(sc.ple_host[stage].host_ptr)));
+            const uint64_t bytes = uint64_t(mc.ple.embed_dim) * 2u;
+            Q4_TRY(stream->copy_h2d_async(sc.ple_e[stage].view(0, bytes), sc.ple_host[stage].host_ptr, bytes));
+            ple_e0 = sc.ple_e[stage].view(0, bytes);
+        }
+
+        SoloSpecSoftEmbedArgs sea{};
+        sea.carry    = ss.carry.view();
+        sea.embed    = w->embed;
+        sea.x        = sc.X.view();
+        sea.rows     = B;
+        sea.d_model  = D;
+        sea.hc_count = HC;
+        sea.vocab    = V;
+        Q4_TRY(dispatch_solospec_soft_embed_hc_init(*stream, sea));
+
+        const auto&    lora_layers = solospec_adapter->layers();
+        const uint32_t Hq = mc.num_heads, Hk = mc.num_kv_heads, hd = mc.head_dim, ih = mc.idx_heads;
+        const uint32_t bg = mc.budget_groups(), qk_w = (ih + 1u) * 128u;
+        const uint32_t Hv = mc.lin_v_heads, Hk_gdn = mc.lin_k_heads, C = mc.gdn_conv_dim();
+        const uint64_t cs = uint64_t(3u) * C * 2u, ss_bytes = uint64_t(Hv) * 128u * 128u * 4u;
+
+        const bool draft_tc = B >= prefill::kTcMinRows;
+        for (uint32_t l = 0; l < mc.num_layers; ++l) {
+            const LayerWeights&      L  = w->layers[l];
+            const SoloSpecLayerLora& lo = lora_layers[l];
+
+            if (mc.ple.present && l == mc.ple.layer) {
+                // Row 0 exact PLE into sc.X[0] without mutating st.ple_ring (ring_out -> ss.ple_junk).
+                const PleWeights& P  = w->ple;
+                const uint32_t    Pd = mc.ple.embed_dim;
+                Q4_TRY(gemv(ple_e0, P.key, sc.ple_kp.view(), 1u, W, Pd, false, false, false));
+                Q4_TRY(gemv(ple_e0, P.value, sc.ple_v.view(), 1u, D, Pd, false, false, false));
+                RmsNormArgs nq{};
+                nq.x = sc.X.view(); nq.w = P.norm_query; nq.y = sc.ple_qn.view(); nq.rows = 1u; nq.n_seg = HC;
+                nq.seg_len = D; nq.w_len = W;
+                Q4_TRY(k.rmsnorm(*stream, nq));
+                RmsNormArgs nk = nq;
+                nk.x = sc.ple_kp.view(); nk.w = P.norm_key; nk.y = sc.ple_kn.view();
+                Q4_TRY(k.rmsnorm(*stream, nk));
+                PleGateArgs ga{};
+                ga.k = sc.ple_kn.view(); ga.q = sc.ple_qn.view(); ga.v = sc.ple_v.view(); ga.g = sc.ple_g.view();
+                ga.rows = 1u; ga.hc_count = HC; ga.d_model = D;
+                Q4_TRY(k.ple_gate(*stream, ga));
+                RmsNormArgs nc = nq;
+                nc.x = sc.ple_g.view(); nc.w = P.norm_conv; nc.y = sc.ple_gn.view();
+                Q4_TRY(k.rmsnorm(*stream, nc));
+                PleConvArgs ca{};
+                ca.gn = sc.ple_gn.view(); ca.ring_in = st.ple_ring[st.ple_cur]; ca.w = P.conv;
+                ca.g = sc.ple_g.view(); ca.x = sc.X.view(); ca.ring_out = ss.ple_junk.view();
+                ca.rows = 1u; ca.channels = W;
+                Q4_TRY(k.ple_conv(*stream, ca));
+            }
+
+            Q4_TRY(hc_read(L.attn_hc, 0, B, true, sc.x_in.view(), draft_tc));
+            if (L.full) {
+                const AttnWeights& A = L.attn;
+                const uint32_t     f = L.sub;
+                Q4_TRY(encode_siblings(B, draft_tc, true, true,
+                                       {{&A.q, sc.qg.view(), 2u * Hq * hd},
+                                        {&A.k, sc.kk.view(), Hk * hd},
+                                        {&A.v, sc.v.view(), Hk * hd},
+                                        {&A.idx_qk, sc.qk.view(), qk_w}}));
+                Q4_TRY(apply_solospec_lora(lo.q, sc.x_in.view(), sc.qg.view(), B));
+                Q4_TRY(apply_solospec_lora(lo.k, sc.x_in.view(), sc.kk.view(), B));
+                Q4_TRY(apply_solospec_lora(lo.v, sc.x_in.view(), sc.v.view(), B));
+
+                RmsNormArgs nq{};
+                nq.x = sc.qg.view(); nq.w = A.q_norm; nq.y = sc.q.view(); nq.rows = B; nq.n_seg = Hq; nq.seg_len = hd;
+                nq.x_seg_stride = 2u * hd; nq.x_row_stride = 2u * Hq * hd;
+                Q4_TRY(k.rmsnorm(*stream, nq));
+                RmsNormArgs nk{};
+                nk.x = sc.kk.view(); nk.w = A.k_norm; nk.y = sc.kn.view(); nk.rows = B; nk.n_seg = Hk; nk.seg_len = hd;
+                Q4_TRY(k.rmsnorm(*stream, nk));
+
+                RopeArgs ro{};
+                ro.positions = sc.pos.view(); ro.inv_freq = sc.inv_freq.view(); ro.rows = B; ro.pos_stride = R;
+                ro.sec_h = mc.mrope_section[1]; ro.sec_w = mc.mrope_section[2];
+                ro.x = sc.q.view(); ro.y = ro.x; ro.heads = Hq; ro.head_dim = hd;
+                Q4_TRY(k.rope64(*stream, ro));
+                ro.x = sc.kn.view(); ro.y = ro.x; ro.heads = Hk; ro.head_dim = hd;
+                Q4_TRY(k.rope64(*stream, ro));
+
+                // Write transient draft K/V into [P_c, P_c + B) — verify pass overwrites these slots.
+                const FullLayerKVViews& kv = kvv[f];
+                KvAppendArgs ka{};
+                ka.k = sc.kn.view(); ka.v = sc.v.view(); ka.page_table = a.kv->full_page_table_gpu;
+                ka.k_pool = kv.kv_cache_k; ka.v_pool = kv.kv_cache_v; ka.rows = B; ka.pos0 = P_c; ka.hk = Hk;
+                ka.head_dim = hd; ka.page_tokens = pt;
+                Q4_TRY(k.kv_append(*stream, ka));
+
+                const bool draft_sparse = solospec_detail::sparse_draft_enabled() && (P_c / kQsaRatio) > bg;
+                if (draft_sparse) {
+                    RmsNormArgs ni{};
+                    ni.x = sc.qk.view(); ni.w = A.idx_q_norm; ni.y = sc.qi.view(); ni.rows = B; ni.n_seg = ih;
+                    ni.seg_len = 128u; ni.x_row_stride = qk_w;
+                    Q4_TRY(k.rmsnorm(*stream, ni));
+                    ro.x = sc.qi.view(); ro.y = ro.x; ro.heads = ih; ro.head_dim = 128u;
+                    Q4_TRY(k.rope64(*stream, ro));
+                    // Score ONLY committed prefix groups [0, P_c / kQsaRatio) for every draft row r in 0..B-1.
+                    // Passing pos0 = (P_c / kQsaRatio) * kQsaRatio - 1 with rows = 1 ensures cg == P_c / kQsaRatio,
+                    // preventing reads of uninitialized st.qsa_keys slots >= P_c / kQsaRatio.
+                    const uint32_t prefix_last = (P_c / kQsaRatio) * kQsaRatio - 1u;
+                    for (uint32_t r = 0u; r < B; ++r) {
+                        QsaScoreArgs qs{};
+                        qs.q = sc.qi.view(uint64_t(r) * ih * 128u * 2u);
+                        qs.pool = st.qsa_keys[f];
+                        qs.scores = sc.scores.view(uint64_t(r) * Gcap * 4u);
+                        qs.rows = 1u;
+                        qs.pos0 = prefix_last;
+                        qs.n_heads = ih;
+                        qs.q_row_stride = ih * 128u;
+                        qs.q_head_stride = 128u;
+                        qs.score_stride = Gcap;
+                        Q4_TRY(k.qsa_score(*stream, qs));
+                        QsaTopkArgs tk{};
+                        tk.scores = qs.scores;
+                        tk.sel = sc.sel.view(uint64_t(r) * bg * 4u);
+                        tk.sel_count = sc.sel_count.view(uint64_t(r) * 4u);
+                        tk.rows = 1u;
+                        tk.pos0 = prefix_last;
+                        tk.budget_groups = bg;
+                        tk.score_stride = Gcap;
+                        tk.sel_stride = bg;
+                        Q4_TRY(k.qsa_topk(*stream, tk));
+                    }
+                }
+
+                SoloSpecBidirAttnArgs ba{};
+                ba.q = sc.q.view(); ba.gate = sc.qg.view(uint64_t(hd) * 2u);
+                ba.k_pool = kv.kv_cache_k; ba.v_pool = kv.kv_cache_v; ba.page_table = a.kv->full_page_table_gpu;
+                ba.sel = sc.sel.view(); ba.sel_count = sc.sel_count.view(); ba.out = sc.attn_out.view();
+                ba.rows = B; ba.kv_len = P_c; ba.heads = Hq; ba.hk = Hk; ba.head_dim = hd; ba.page_tokens = pt;
+                ba.q_row_stride = Hq * hd; ba.q_head_stride = hd; ba.g_row_stride = 2u * Hq * hd;
+                ba.g_head_stride = 2u * hd; ba.o_row_stride = Hq * hd; ba.o_head_stride = hd;
+                ba.sparse = draft_sparse; ba.sel_stride = bg;
+                Q4_TRY(dispatch_solospec_bidir_attn(*stream, ba));
+
+                // Out projection + row-parallel LoRA folded BEFORE HcWrite / TP AllReduce (0 extra RoCE barriers).
+                Q4_TRY(gemv(sc.attn_out.view(), A.o, sc.y.view(), B, D, Hq * hd, /*hc_fuse=*/false, false, draft_tc));
+                Q4_TRY(apply_solospec_lora(lo.o, sc.attn_out.view(), sc.y.view(), B));
+                if constexpr (TP) {
+                    Q4_TRY(tp_allreduce_hc_write(B));
+                } else {
+                    HcWriteArgs hw{};
+                    hw.x = sc.X.view(); hw.y = sc.y.view(); hw.inj = sc.inj.view(); hw.rows = B; hw.d_model = D;
+                    hw.hc_count = HC; hw.x_row_stride = W; hw.y_stride = D; hw.inj_stride = HC;
+                    Q4_TRY(k.hc_write(*stream, hw));
+                }
+            } else {
+                const GdnWeights& G = L.gdn;
+                Q4_TRY(encode_siblings(B, draft_tc, true, true,
+                                       {{&G.qkv, sc.mixed.view(), C}, {&G.z, sc.z.view(), Hv * 128u}}));
+                Q4_TRY(encode_gdn_ba(B, G, Hv, draft_tc));
+                Q4_TRY(apply_solospec_lora(lo.qkv, sc.x_in.view(), sc.mixed.view(), B));
+                Q4_TRY(apply_solospec_lora(lo.z, sc.x_in.view(), sc.z.view(), B));
+
+                // Conv reads committed state_in read-only, discards state_out into ss.gdn_conv_junk.
+                GdnConvArgs ca{};
+                ca.mixed = sc.mixed.view(); ca.state_in = st.gdn_conv[st.conv_cur].slice(L.sub * cs, cs);
+                ca.w = G.conv; ca.y = sc.conv_out.view(); ca.state_out = ss.gdn_conv_junk.view();
+                ca.rows = B; ca.channels = C;
+                Q4_TRY(k.gdn_conv(*stream, ca));
+
+                GdnGatesArgs gg{};
+                gg.a = sc.ga.view(); gg.b = sc.gb.view(); gg.a_log = G.a_log; gg.dt_bias = G.dt_bias;
+                gg.beta = sc.beta.view(); gg.g = sc.g.view(); gg.rows = B; gg.hv = Hv;
+                Q4_TRY(k.gdn_gates(*stream, gg));
+
+                // Read-only causal GDN pass (state_out invalid => committed state untouched).
+                SoloSpecTree32GdnArgs ga{};
+                ga.plan       = ss.draft_plan.view();
+                ga.qkv        = sc.conv_out.view();
+                ga.beta       = sc.beta.view();
+                ga.g          = sc.g.view();
+                ga.state_base = st.gdn_state[st.gdn_cur].slice(L.sub * ss_bytes, ss_bytes);
+                ga.state_out  = BufferView{};
+                ga.out        = sc.gout.view();
+                ga.rows       = B;
+                ga.hv         = Hv;
+                ga.hk         = Hk_gdn;
+                ga.write_out  = true;
+                ga.write_tape = false;
+                Q4_TRY(dispatch_solospec_tree32_gdn_recurrent_exact(*stream, ga));
+
+                GatedNormArgs gn{};
+                gn.x = sc.gout.view(); gn.z = sc.z.view(); gn.w = G.norm; gn.y = sc.gnorm.view();
+                gn.rows = B; gn.heads = Hv; gn.dim = 128u;
+                Q4_TRY(k.rmsnorm_gated(*stream, gn));
+
+                Q4_TRY(gemv(sc.gnorm.view(), G.out, sc.y.view(), B, D, Hv * 128u, /*hc_fuse=*/false, false, draft_tc));
+                Q4_TRY(apply_solospec_lora(lo.out, sc.gnorm.view(), sc.y.view(), B));
+                if constexpr (TP) {
+                    Q4_TRY(tp_allreduce_hc_write(B));
+                } else {
+                    HcWriteArgs hw{};
+                    hw.x = sc.X.view(); hw.y = sc.y.view(); hw.inj = sc.inj.view(); hw.rows = B; hw.d_model = D;
+                    hw.hc_count = HC; hw.x_row_stride = W; hw.y_stride = D; hw.inj_stride = HC;
+                    Q4_TRY(k.hc_write(*stream, hw));
+                }
+            }
+
+            Q4_TRY(hc_read(L.mlp_hc, 0, B, true, sc.x_in.view(), draft_tc));
+            Q4_TRY(encode_solospec_draft_moe<TP>(L, B));
+        }
+
+        // Draft head -> top-K candidate extraction (rows 0..B-1; rows 0..B-2 predict depths 1..B-1).
+        Q4_TRY(hc_read(w->mixer, 0, B, false, sc.h.view(), draft_tc));
+        if constexpr (TP) {
+            Q4_TRY(tp_head_logits(sc.h.view(), B, sc.logits.view(), draft_tc));
+        } else {
+            Q4_TRY(gemv(sc.h.view(), w->lm_head, sc.logits.view(), B, V, D, false, /*out_f32=*/true, draft_tc));
+        }
+        SoloSpecTopKArgs tka{};
+        tka.logits       = sc.logits.view();
+        tka.out_ids      = ss.draft_ids.view();
+        tka.out_logp     = ss.draft_logp.view();
+        tka.rows         = B;
+        tka.vocab        = V;
+        tka.logit_stride = V;
+        tka.k            = top_k;
+        tka.temperature  = 1.0f;
+        Q4_TRY(dispatch_solospec_logits_topk(*stream, tka));
+        return stream->synchronize();
+    }
+
+    template <bool TP>
+    Status solospec_verify_pass_t(Active& a, const TreePlan32& plan, uint32_t chain_len, uint32_t P_c,
+                                  const SamplingParams& sp, TreeVerdict32* out_verdict) {
+        Qwen4SlotState& st  = *a.st;
+        const uint32_t  R_t = static_cast<uint32_t>(plan.num_nodes);
+        std::memcpy(ss.plan.host_ptr, &plan, sizeof(TreePlan32));
+        std::memcpy(sc.ids.host_ptr, plan.token_ids, size_t(R_t) * 4u);
+        auto* pos = static_cast<int32_t*>(sc.pos.host_ptr);
+        for (uint32_t ax = 0; ax < 3u; ++ax) {
+            for (uint32_t r = 0; r < R_t; ++r) pos[size_t(ax) * R + r] = static_cast<int32_t>(P_c + plan.depth[r]);
+        }
+
+        // Exact tree-ancestry PLE gather for every node r in 0..R_t-1 (2-token n-gram history along root-to-r chain).
+        BufferView ple_E{};
+        if (mc.ple.present) {
+            const uint32_t stage  = ple_stage;
+            ple_stage ^= 1u;
+            const uint32_t Pd     = mc.ple.embed_dim;
+            auto*          h_dest = static_cast<uint16_t*>(sc.ple_host[stage].host_ptr);
+            for (uint32_t r = 0; r < R_t; ++r) {
+                int32_t ctx[2] = {st.ple_ctx[0], st.ple_ctx[1]};
+                const int32_t p1 = plan.parent[r];
+                if (p1 >= 0) {
+                    const int32_t p2 = plan.parent[p1];
+                    ctx[0]           = (p2 >= 0) ? plan.token_ids[p2] : st.ple_ctx[1];
+                    ctx[1]           = plan.token_ids[p1];
+                }
+                const int32_t tok = plan.token_ids[r];
+                Q4_TRY(ple_gather_rows_cpu(w->ple, &tok, 1u, ctx, mc.eos_id, ple_row_ids.data(),
+                                           h_dest + size_t(r) * Pd));
+            }
+            const uint64_t bytes = uint64_t(R_t) * Pd * 2u;
+            Q4_TRY(stream->copy_h2d_async(sc.ple_e[stage].view(0, bytes), sc.ple_host[stage].host_ptr, bytes));
+            ple_E = sc.ple_e[stage].view(0, bytes);
+        }
+
+        EmbedArgs ea{};
+        ea.ids = sc.ids.view(); ea.embed = w->embed; ea.x = sc.X.view(); ea.rows = R_t; ea.d_model = D;
+        ea.hc_count = HC; ea.vocab = V;
+        Q4_TRY(k.embed_hc_init(*stream, ea));
+
+        const uint32_t Hq = mc.num_heads, Hk = mc.num_kv_heads, hd = mc.head_dim, ih = mc.idx_heads;
+        const uint32_t bg = mc.budget_groups(), qk_w = (ih + 1u) * 128u;
+        const uint32_t Hv = mc.lin_v_heads, Hk_gdn = mc.lin_k_heads, C = mc.gdn_conv_dim();
+        const uint64_t cs = uint64_t(3u) * C * 2u, ss_bytes = uint64_t(Hv) * 128u * 128u * 4u;
+        const uint32_t trb = gdn_tape_row_bytes(Hk_gdn, Hv);
+        const uint64_t rb  = uint64_t(W) * 2u;
+        const uint64_t tail_bytes = uint64_t(kQsaRatio) * kQsaDim * 2u;
+
+        for (uint32_t l = 0; l < mc.num_layers; ++l) {
+            const LayerWeights& L = w->layers[l];
+
+            if (mc.ple.present && l == mc.ple.layer) {
+                const PleWeights& P  = w->ple;
+                const uint32_t    Pd = mc.ple.embed_dim;
+                Q4_TRY(gemv(ple_E, P.key, sc.ple_kp.view(), R_t, W, Pd, false, false, false));
+                Q4_TRY(gemv(ple_E, P.value, sc.ple_v.view(), R_t, D, Pd, false, false, false));
+                RmsNormArgs nq{};
+                nq.x = sc.X.view(); nq.w = P.norm_query; nq.y = sc.ple_qn.view(); nq.rows = R_t; nq.n_seg = HC;
+                nq.seg_len = D; nq.w_len = W;
+                Q4_TRY(k.rmsnorm(*stream, nq));
+                RmsNormArgs nk = nq;
+                nk.x = sc.ple_kp.view(); nk.w = P.norm_key; nk.y = sc.ple_kn.view();
+                Q4_TRY(k.rmsnorm(*stream, nk));
+                PleGateArgs ga{};
+                ga.k = sc.ple_kn.view(); ga.q = sc.ple_qn.view(); ga.v = sc.ple_v.view(); ga.g = sc.ple_g.view();
+                ga.rows = R_t; ga.hc_count = HC; ga.d_model = D;
+                Q4_TRY(k.ple_gate(*stream, ga));
+                RmsNormArgs nc = nq;
+                nc.x = sc.ple_g.view(); nc.w = P.norm_conv; nc.y = sc.ple_gn.view();
+                Q4_TRY(k.rmsnorm(*stream, nc));
+                // Main chain 0..chain_len-1 causal conv.
+                PleConvArgs ca{};
+                ca.gn = sc.ple_gn.view(); ca.ring_in = st.ple_ring[st.ple_cur]; ca.w = P.conv;
+                ca.g = sc.ple_g.view(); ca.x = sc.X.view(); ca.ring_out = st.ple_ring[st.ple_cur ^ 1u];
+                ca.rows = chain_len; ca.channels = W;
+                Q4_TRY(k.ple_conv(*stream, ca));
+                // Off-chain nodes r >= chain_len: reconstruct exact kPleConvLags=9 ring along root-to-parent[r].
+                const BufferView old_ring = st.ple_ring[st.ple_cur];
+                for (uint32_t r = chain_len; r < R_t; ++r) {
+                    const uint32_t d = plan.depth[r];
+                    uint32_t       anc[kSoloSpecMaxTreeNodes];
+                    uint32_t       na = 0;
+                    for (uint32_t i = 0; i < R_t; ++i) {
+                        if (((plan.anc_mask[r] >> i) & 1u) != 0u && i != r) anc[na++] = i;
+                    }
+                    // Last 9 rows of (old_ring[0..8] ++ anc[0..d-1])
+                    const uint32_t from_old = (d < kPleConvLags) ? (kPleConvLags - d) : 0u;
+                    if (from_old > 0u) {
+                        Q4_TRY(stream->copy_d2d_async(ss.ple_ring.view(),
+                                                      old_ring.slice(uint64_t(d) * rb, uint64_t(from_old) * rb),
+                                                      uint64_t(from_old) * rb));
+                    }
+                    const uint32_t anc_start = (d > kPleConvLags) ? (d - kPleConvLags) : 0u;
+                    for (uint32_t j = 0; j < d - anc_start; ++j) {
+                        const uint32_t src_row = anc[anc_start + j];
+                        Q4_TRY(stream->copy_d2d_async(ss.ple_ring.view(uint64_t(from_old + j) * rb),
+                                                      sc.ple_gn.view(uint64_t(src_row) * rb), rb));
+                    }
+                    PleConvArgs cr = ca;
+                    cr.gn = sc.ple_gn.view(uint64_t(r) * rb); cr.g = sc.ple_g.view(uint64_t(r) * rb);
+                    cr.x = sc.X.view(uint64_t(r) * rb); cr.ring_in = ss.ple_ring.view();
+                    cr.ring_out = ss.ple_junk.view(); cr.rows = 1u;
+                    Q4_TRY(k.ple_conv(*stream, cr));
+                }
+            }
+
+            Q4_TRY(hc_read(L.attn_hc, 0, R_t, true, sc.x_in.view(), false));
+            if (L.full) {
+                const AttnWeights& A      = L.attn;
+                const uint32_t     f      = L.sub;
+                const BufferView   qkbuf  = ss.qk_keep32.view(uint64_t(f) * kSoloSpecMaxTreeNodes * qk_w * 2u);
+                const BufferView   k_rows = qkbuf.slice(uint64_t(ih) * 128u * 2u, qkbuf.size - uint64_t(ih) * 128u * 2u);
+                const BufferView   tail   = st.qsa_tail.slice(uint64_t(f) * tail_bytes, tail_bytes);
+                Q4_TRY(encode_siblings(R_t, false, true, true,
+                                       {{&A.q, sc.qg.view(), 2u * Hq * hd},
+                                        {&A.k, sc.kk.view(), Hk * hd},
+                                        {&A.v, sc.v.view(), Hk * hd},
+                                        {&A.idx_qk, qkbuf, qk_w}}));
+                RmsNormArgs nq{};
+                nq.x = sc.qg.view(); nq.w = A.q_norm; nq.y = sc.q.view(); nq.rows = R_t; nq.n_seg = Hq; nq.seg_len = hd;
+                nq.x_seg_stride = 2u * hd; nq.x_row_stride = 2u * Hq * hd;
+                Q4_TRY(k.rmsnorm(*stream, nq));
+                RmsNormArgs nk{};
+                nk.x = sc.kk.view(); nk.w = A.k_norm; nk.y = sc.kn.view(); nk.rows = R_t; nk.n_seg = Hk; nk.seg_len = hd;
+                Q4_TRY(k.rmsnorm(*stream, nk));
+                RmsNormArgs ni{};
+                ni.x = qkbuf; ni.w = A.idx_q_norm; ni.y = sc.qi.view(); ni.rows = R_t; ni.n_seg = ih;
+                ni.seg_len = 128u; ni.x_row_stride = qk_w;
+                Q4_TRY(k.rmsnorm(*stream, ni));
+
+                QsaCompressArgs qc{};
+                qc.k_rows = k_rows; qc.tail = tail; qc.w_norm = A.idx_k_norm; qc.inv_freq = sc.inv_freq.view();
+                qc.pool = st.qsa_keys[f]; qc.pos0 = P_c; qc.rows = chain_len; qc.k_stride = qk_w;
+                Q4_TRY(k.qsa_compress(*stream, qc));
+
+                RopeArgs ro{};
+                ro.positions = sc.pos.view(); ro.inv_freq = sc.inv_freq.view(); ro.rows = R_t; ro.pos_stride = R;
+                ro.sec_h = mc.mrope_section[1]; ro.sec_w = mc.mrope_section[2];
+                ro.x = sc.q.view(); ro.y = ro.x; ro.heads = Hq; ro.head_dim = hd;
+                Q4_TRY(k.rope64(*stream, ro));
+                ro.x = sc.kn.view(); ro.y = ro.x; ro.heads = Hk; ro.head_dim = hd;
+                Q4_TRY(k.rope64(*stream, ro));
+                ro.x = sc.qi.view(); ro.y = ro.x; ro.heads = ih; ro.head_dim = 128u;
+                Q4_TRY(k.rope64(*stream, ro));
+
+                const FullLayerKVViews& kv = kvv[f];
+                KvAppendArgs ka{};
+                ka.k = sc.kn.view(); ka.v = sc.v.view(); ka.page_table = a.kv->full_page_table_gpu;
+                ka.k_pool = kv.kv_cache_k; ka.v_pool = kv.kv_cache_v; ka.rows = R_t; ka.pos0 = P_c; ka.hk = Hk;
+                ka.head_dim = hd; ka.page_tokens = pt;
+                Q4_TRY(k.kv_append(*stream, ka));
+
+                const bool sparse = (P_c + uint32_t(plan.max_depth) + 1u) / kQsaRatio > bg;
+                if (sparse) {
+                    QsaScoreArgs qs{};
+                    qs.q = sc.qi.view(); qs.pool = st.qsa_keys[f]; qs.scores = sc.scores.view(); qs.rows = chain_len;
+                    qs.pos0 = P_c; qs.n_heads = ih; qs.q_row_stride = ih * 128u; qs.q_head_stride = 128u;
+                    qs.score_stride = Gcap;
+                    Q4_TRY(k.qsa_score(*stream, qs));
+                    QsaTopkArgs tk{};
+                    tk.scores = sc.scores.view(); tk.sel = sc.sel.view(); tk.sel_count = sc.sel_count.view();
+                    tk.rows = chain_len; tk.pos0 = P_c; tk.budget_groups = bg; tk.score_stride = Gcap; tk.sel_stride = bg;
+                    Q4_TRY(k.qsa_topk(*stream, tk));
+                    const uint64_t gbytes = uint64_t(kQsaDim) * 2u;
+                    for (uint32_t r = chain_len; r < R_t; ++r) {
+                        const uint32_t d = plan.depth[r];
+                        const uint32_t t = P_c + d;
+                        // Collect exact root-to-r ancestry nodes anc[0..d] (sorted ascending by depth since parent < r).
+                        uint32_t anc[kSoloSpecMaxTreeNodes];
+                        uint32_t n_anc = 0u;
+                        for (uint32_t i = 0; i < R_t; ++i) {
+                            if (((plan.anc_mask[r] >> i) & 1u) != 0u) anc[n_anc++] = i;
+                        }
+                        // Find all closed QSA groups along [P_c .. t] that include at least one off-chain node
+                        // (anc[pos - P_c] != pos - P_c). Save & recompress every such group from r's exact ancestry
+                        // so multi-level off-chain branches see bit-identical compressed keys to R = 1 decode.
+                        const uint64_t g_first = P_c / kQsaRatio;
+                        const uint64_t g_last  = (t + 1u) / kQsaRatio; // exclusive: groups < g_last are closed
+                        uint64_t       saved_g[kSoloSpecMaxTreeNodes / kQsaRatio + 1u];
+                        uint32_t       n_saved = 0u;
+                        bool           need_recomp = false;
+                        for (uint64_t g_idx = g_first; g_idx < g_last; ++g_idx) {
+                            const uint32_t p_lo = std::max<uint32_t>(P_c, static_cast<uint32_t>(g_idx * kQsaRatio));
+                            const uint32_t p_hi = static_cast<uint32_t>(g_idx * kQsaRatio + kQsaRatio - 1u);
+                            bool           dirty = false;
+                            for (uint32_t p_pos = p_lo; p_pos <= p_hi; ++p_pos) {
+                                const uint32_t idx_d = p_pos - P_c;
+                                if (idx_d < n_anc && anc[idx_d] != idx_d) {
+                                    dirty = true;
+                                    break;
+                                }
+                            }
+                            if (dirty) {
+                                saved_g[n_saved] = g_idx;
+                                Q4_TRY(dispatch_solospec_qsa_key_copy_exact(
+                                    *stream, ss.qsa_save.view(uint64_t(n_saved) * gbytes, gbytes),
+                                    st.qsa_keys[f].slice(g_idx * gbytes, gbytes), kQsaDim));
+                                ++n_saved;
+                                need_recomp = true;
+                            }
+                        }
+                        if (need_recomp) {
+                            Q4_TRY(stream->copy_d2d_async(ss.qsa_tail.view(), tail, tail_bytes));
+                            for (uint32_t step_d = 0u; step_d < n_anc; ++step_d) {
+                                const uint32_t   nd     = anc[step_d];
+                                const uint32_t   p_pos  = P_c + step_d;
+                                const BufferView kr_row = k_rows.slice(uint64_t(nd) * qk_w * 2u,
+                                                                       k_rows.size - uint64_t(nd) * qk_w * 2u);
+                                if ((p_pos % kQsaRatio) == kQsaRatio - 1u) {
+                                    QsaCompressArgs qcl{};
+                                    qcl.k_rows   = kr_row;
+                                    qcl.tail     = ss.qsa_tail.view();
+                                    qcl.w_norm   = A.idx_k_norm;
+                                    qcl.inv_freq = sc.inv_freq.view();
+                                    qcl.pool     = st.qsa_keys[f];
+                                    qcl.pos0     = p_pos;
+                                    qcl.rows     = 1u;
+                                    qcl.k_stride = qk_w;
+                                    Q4_TRY(k.qsa_compress(*stream, qcl));
+                                }
+                                QsaTailCommitArgs tca{};
+                                tca.k_rows   = kr_row;
+                                tca.tail     = ss.qsa_tail.view();
+                                tca.pos0     = p_pos;
+                                tca.accepted = 1u;
+                                tca.k_stride = qk_w;
+                                Q4_TRY(k.qsa_tail_commit(*stream, tca));
+                            }
+                        }
+                        QsaScoreArgs ql = qs;
+                        ql.q = sc.qi.view(uint64_t(r) * ih * 128u * 2u);
+                        ql.scores = sc.scores.view(uint64_t(r) * Gcap * 4u);
+                        ql.rows = 1u; ql.pos0 = t;
+                        Q4_TRY(k.qsa_score(*stream, ql));
+                        QsaTopkArgs tl = tk;
+                        tl.scores = ql.scores; tl.sel = sc.sel.view(uint64_t(r) * bg * 4u);
+                        tl.sel_count = sc.sel_count.view(uint64_t(r) * 4u); tl.rows = 1u; tl.pos0 = t;
+                        Q4_TRY(k.qsa_topk(*stream, tl));
+                        for (uint32_t si = 0u; si < n_saved; ++si) {
+                            Q4_TRY(dispatch_solospec_qsa_key_copy_exact(
+                                *stream, st.qsa_keys[f].slice(saved_g[si] * gbytes, gbytes),
+                                ss.qsa_save.view(uint64_t(si) * gbytes, gbytes), kQsaDim));
+                        }
+                    }
+                }
+
+                SoloSpecTree32AttnArgs ta{};
+                ta.plan = ss.plan.view(); ta.q = sc.q.view(); ta.gate = sc.qg.view(uint64_t(hd) * 2u);
+                ta.k_pool = kv.kv_cache_k; ta.v_pool = kv.kv_cache_v; ta.page_table = a.kv->full_page_table_gpu;
+                ta.sel = sc.sel.view(); ta.sel_count = sc.sel_count.view(); ta.out = sc.attn_out.view();
+                ta.rows = R_t; ta.kv_len = P_c; ta.heads = Hq; ta.hk = Hk; ta.head_dim = hd; ta.page_tokens = pt;
+                ta.q_row_stride = Hq * hd; ta.q_head_stride = hd; ta.g_row_stride = 2u * Hq * hd;
+                ta.g_head_stride = 2u * hd; ta.o_row_stride = Hq * hd; ta.o_head_stride = hd;
+                ta.sparse = sparse; ta.sel_stride = bg;
+                ta.variant = Qwen4CudaGraphRunner::graphs_enabled() ? TreeAttnVariant::Auto : TreeAttnVariant::Streams8;
+                Q4_TRY(dispatch_solospec_tree32_attn_exact(*stream, ta));
+                Q4_TRY(out_proj<TP>(sc.attn_out.view(), A.o, R_t, Hq * hd, false, false, false));
+            } else {
+                const GdnWeights& G    = L.gdn;
+                const BufferView  tape = ss.gdn_tape32.view(uint64_t(L.sub) * kSoloSpecMaxTreeNodes * trb,
+                                                           uint64_t(R_t) * trb);
+                Q4_TRY(encode_siblings(R_t, false, true, true,
+                                       {{&G.qkv, sc.mixed.view(), C}, {&G.z, sc.z.view(), Hv * 128u}}));
+                Q4_TRY(encode_gdn_ba(R_t, G, Hv, false));
+
+                SoloSpecTree32GdnConvArgs ca{};
+                ca.plan = ss.plan.view(); ca.mixed = sc.mixed.view();
+                ca.state_in = st.gdn_conv[st.conv_cur].slice(L.sub * cs, cs); ca.w = G.conv; ca.y = sc.conv_out.view();
+                ca.tape = tape; ca.rows = R_t; ca.channels = C; ca.write_tape = true;
+                ca.tape_row_bytes = trb; ca.tape_mixed_off = gdn_tape_mixed_off(Hk_gdn, Hv);
+                Q4_TRY(dispatch_solospec_tree32_gdn_conv_exact(*stream, ca));
+
+                GdnGatesArgs gg{};
+                gg.a = sc.ga.view(); gg.b = sc.gb.view(); gg.a_log = G.a_log; gg.dt_bias = G.dt_bias;
+                gg.beta = sc.beta.view(); gg.g = sc.g.view(); gg.rows = R_t; gg.hv = Hv;
+                Q4_TRY(k.gdn_gates(*stream, gg));
+
+                SoloSpecTree32GdnArgs ra{};
+                ra.plan       = ss.plan.view();
+                ra.qkv        = sc.conv_out.view();
+                ra.beta       = sc.beta.view();
+                ra.g          = sc.g.view();
+                ra.state_base = st.gdn_state[st.gdn_cur].slice(L.sub * ss_bytes, ss_bytes);
+                ra.state_out  = st.gdn_state[st.gdn_cur ^ 1u].slice(L.sub * ss_bytes, ss_bytes);
+                for (uint32_t s = 0; s < kSoloSpecGdnScratchSlots; ++s) ra.scratch[s] = ss.gdn_s[s].view();
+                ra.out = sc.gout.view(); ra.tape = tape; ra.rows = R_t; ra.hv = Hv; ra.hk = Hk_gdn;
+                ra.write_out = true; ra.write_tape = true; ra.tape_row_bytes = trb;
+                Q4_TRY(dispatch_solospec_tree32_gdn_recurrent_exact(*stream, ra));
+
+                GatedNormArgs gn{};
+                gn.x = sc.gout.view(); gn.z = sc.z.view(); gn.w = G.norm; gn.y = sc.gnorm.view();
+                gn.rows = R_t; gn.heads = Hv; gn.dim = 128u;
+                Q4_TRY(k.rmsnorm_gated(*stream, gn));
+                Q4_TRY(out_proj<TP>(sc.gnorm.view(), G.out, R_t, Hv * 128u, false, false, false));
+            }
+
+            Q4_TRY(hc_read(L.mlp_hc, 0, R_t, true, sc.x_in.view(), false));
+            PassReq fake{};
+            fake.rows = R_t;
+            fake.mode = Mode::Verify;
+            Q4_TRY(encode_moe<TP>(fake, L, l));
+        }
+
+        // Exact verify logits (LoRA OFF, strict base weights).
+        Q4_TRY(hc_read(w->mixer, 0, R_t, false, sc.h.view(), false));
+        if constexpr (TP) {
+            Q4_TRY(tp_head_logits(sc.h.view(), R_t, sc.logits.view(), false));
+        } else {
+            Q4_TRY(gemv(sc.h.view(), w->lm_head, sc.logits.view(), R_t, V, D, false, /*out_f32=*/true, false));
+        }
+
+        // Export verifier top-k carry distributions for the next draft block.
+        if (ss.carry_k > 0u && solospec_detail::carry_enabled()) {
+            SoloSpecTopKArgs cka{};
+            cka.logits       = sc.logits.view();
+            cka.out_ids      = ss.verify_ids.view();
+            cka.out_probs    = ss.verify_probs.view();
+            cka.rows         = R_t;
+            cka.vocab        = V;
+            cka.logit_stride = V;
+            cka.k            = ss.carry_k;
+            cka.temperature  = (sp.temperature > 0.0f) ? sp.temperature : 1.0f;
+            Q4_TRY(dispatch_solospec_logits_topk(*stream, cka));
+        }
+
+        const bool has_filter =
+            !sp.logit_bias.empty() || (sp.temperature > 0.0f && (sp.top_k > 0 || sp.top_p < 1.0f || sp.min_p > 0.0f));
+        if (!has_filter) {
+            SoloSpecTree32VerdictArgs va{};
+            va.plan         = ss.plan.view();
+            va.logits       = sc.logits.view();
+            va.verdict      = ss.verdict.view();
+            va.rows         = R_t;
+            va.vocab        = V;
+            va.logit_stride = V;
+            va.temperature  = sp.temperature;
+            va.seed         = a.seed;
+            va.pos0         = P_c;
+            Q4_TRY(dispatch_solospec_tree32_verdict_exact(*stream, va));
+            Q4_TRY(stream->synchronize());
+            std::memcpy(out_verdict, ss.verdict.host_ptr, sizeof(TreeVerdict32));
+        } else {
+            // Host-filtered exact sample-and-match (honors logit_bias / top_k / top_p / min_p).
+            Q4_TRY(stream->synchronize());
+            const auto* lg = static_cast<const float*>(sc.logits.host_ptr);
+            TreeVerdict32 v{};
+            v.accepted_drafts = 0;
+            v.emitted_count   = 1;
+            v.win_end_node    = 0;
+            v.bonus_tok       = 0;
+            for (uint32_t i = 0; i < kSoloSpecMaxTreeNodes; ++i) {
+                v.node_ids[i] = kSoloSpecVerdictPad;
+                v.tokens[i]   = kSoloSpecVerdictPad;
+            }
+            v.node_ids[0] = 0;
+            uint32_t       cur = 0u;
+            const uint32_t k0  = static_cast<uint32_t>(a.seed & 0xFFFFFFFFull);
+            const uint32_t k1  = static_cast<uint32_t>(a.seed >> 32u);
+            for (uint32_t depth = 0u; depth < R_t; ++depth) {
+                const float* row = lg + size_t(cur) * V;
+                int32_t      tok = 0;
+                if (sp.temperature <= 0.0f) {
+                    std::vector<float> tmp(row, row + V);
+                    for (const auto& [id, b] : sp.logit_bias) {
+                        if (id >= 0 && uint32_t(id) < V) tmp[size_t(id)] += b;
+                    }
+                    float best = -std::numeric_limits<float>::infinity();
+                    for (uint32_t i = 0; i < V; ++i) {
+                        if (tmp[i] > best) {
+                            best = tmp[i];
+                            tok  = static_cast<int32_t>(i);
+                        }
+                    }
+                } else {
+                    filtered_probs(row, V, sp, host_q.data());
+                    float          best = -std::numeric_limits<float>::infinity();
+                    const uint32_t pos_d = P_c + plan.depth[cur];
+                    for (uint32_t i = 0; i < V; ++i) {
+                        if (host_q[i] <= 0.0f) continue;
+                        const auto  rnd = solospec_detail::philox4x32_10_host(i, pos_d, 0u, 0x53534847u, k0, k1);
+                        const float s   = std::log(host_q[i]) + solospec_detail::gumbel_host(rnd[0]);
+                        if (s > best) {
+                            best = s;
+                            tok  = static_cast<int32_t>(i);
+                        }
+                    }
+                }
+                int32_t hit = -1;
+                for (uint32_t r = cur + 1u; r < R_t; ++r) {
+                    if (int32_t(plan.parent[r]) == int32_t(cur) && plan.token_ids[r] == tok) {
+                        hit = int32_t(r);
+                        break;
+                    }
+                }
+                if (hit >= 0) {
+                    v.tokens[depth]        = tok;
+                    v.node_ids[depth + 1u] = hit;
+                    v.accepted_drafts      = int32_t(depth + 1u);
+                    v.emitted_count        = int32_t(depth + 2u);
+                    v.win_end_node         = hit;
+                    cur                    = uint32_t(hit);
+                } else {
+                    v.tokens[depth]   = tok;
+                    v.bonus_tok       = tok;
+                    v.accepted_drafts = int32_t(depth);
+                    v.emitted_count   = int32_t(depth + 1u);
+                    v.win_end_node    = int32_t(cur);
+                    break;
+                }
+            }
+            std::memcpy(ss.verdict.host_ptr, &v, sizeof(TreeVerdict32));
+            *out_verdict = v;
+        }
+        return Status::Ok();
+    }
+
+    Status solospec_step(Active& a, std::vector<int32_t>* emitted) {
+        Q4_TRY(sync_async_commit());
+        Qwen4SlotState*       st     = a.st;
+        const SamplingParams& sp     = a.req.sampling;
+        const uint32_t        P_c    = a.kv->seq_len;
+        const int32_t         anchor = a.toks.back();
+        const uint32_t        rem    = remaining_tokens(a);
+        const uint32_t        cap    = (cfg.max_model_len > P_c + 1u) ? (cfg.max_model_len - P_c - 1u) : 0u;
+        const uint32_t        B      = std::min<uint32_t>({ss.block_size, kSoloSpecMaxBlock, rem, cap});
+        if (B < 2u) {
+            return Status::Err(ErrorCode::InvalidArgument, "solospec: insufficient budget for draft block");
+        }
+
+        const uint32_t N_cap = std::min<uint32_t>({ss.tree_nodes, B, kSoloSpecMaxTreeNodes});
+        const uint32_t top_k = std::min<uint32_t>(8u, V);
+
+        Q4_TRY(mgr->ensure_capacity(*a.kv, P_c + std::max(B, N_cap)));
+        for (uint32_t f = 0; f < kvv.size(); ++f) kvv[f] = get_full_layer_kv_views(*mgr, *a.kv, f);
+
+        // 1. Draft pass (LoRA ON, bidirectional block, read-only GDN/conv/PLE, block-shared MoE).
+        Q4_TRY(tp ? solospec_draft_pass_t<true>(a, P_c, B, anchor, top_k)
+                  : solospec_draft_pass_t<false>(a, P_c, B, anchor, top_k));
+
+        // 2. Build best-first TreePlan32 from draft top-K (rows 0..B-2 predict depths 1..B-1) + canonicalize.
+        solospec_detail::MarginalTreeInput mti{};
+        mti.anchor       = anchor;
+        mti.depth        = B - 1u;
+        mti.top_k        = top_k;
+        mti.max_nodes    = N_cap;
+        mti.pos_ids      = static_cast<const int32_t*>(ss.draft_ids.host_ptr);
+        mti.pos_logp     = static_cast<const float*>(ss.draft_logp.host_ptr);
+        mti.temperature  = sp.temperature;
+        mti.hedge_weight = cfg.spec.solospec_hedge_weight;
+        mti.seed         = a.seed;
+        mti.pos0         = P_c;
+        mti.force_linear = false;
+
+        TreePlan32 built{};
+        TreePlan32 plan{};
+        uint32_t   chain_len = 0u;
+        if (!solospec_detail::build_solospec_marginal_tree(mti, &built) ||
+            !solospec_detail::tree32_canonicalize(built, &plan, &chain_len)) {
+            return Status::Err(ErrorCode::InvalidArgument, "solospec: failed to build verify TreePlan32");
+        }
+        const uint32_t R_t = static_cast<uint32_t>(plan.num_nodes);
+
+        // 3. Verify pass (LoRA OFF, 100% IEEE-strict base weights + exact TreePlan32 kernels).
+        Q4_TRY(mgr->open_verify(*a.kv, R_t));
+        TreeVerdict32 v{};
+        Q4_TRY(tp ? solospec_verify_pass_t<true>(a, plan, chain_len, P_c, sp, &v)
+                  : solospec_verify_pass_t<false>(a, plan, chain_len, P_c, sp, &v));
+
+        const int32_t mi = v.accepted_drafts;
+        if (mi < 0 || mi >= static_cast<int32_t>(R_t) || v.emitted_count != mi + 1 || v.node_ids[0] != 0 ||
+            v.win_end_node != v.node_ids[mi] || v.bonus_tok < 0 || static_cast<uint32_t>(v.bonus_tok) >= V) {
+            return Status::Err(ErrorCode::CudaError, "solospec: malformed TreeVerdict32");
+        }
+        const uint32_t m        = static_cast<uint32_t>(mi);
+        const uint32_t n_commit = m + 1u;
+        int32_t        path_tok[kSoloSpecMaxTreeNodes]  = {};
+        uint32_t       path_node[kSoloSpecMaxTreeNodes] = {};
+        path_tok[0] = anchor;
+        bool on_chain = true;
+        for (uint32_t d = 1u; d <= m; ++d) {
+            path_node[d] = static_cast<uint32_t>(v.node_ids[d]);
+            path_tok[d]  = plan.token_ids[path_node[d]];
+            if (path_node[d] != d) on_chain = false;
+        }
+        emitted->assign(v.tokens, v.tokens + n_commit);
+
+        // 4. Commit winning chain into committed KV, QSA, GDN, conv, and PLE state.
+        const uint64_t rb         = uint64_t(W) * 2u;
+        const uint32_t ih         = mc.idx_heads;
+        const uint32_t qk_w       = (ih + 1u) * 128u;
+        const uint64_t qrb        = uint64_t(qk_w) * 2u;
+        const uint64_t tail_bytes = uint64_t(kQsaRatio) * kQsaDim * 2u;
+        if (!on_chain) {
+            for (uint32_t d = 1u; d <= m; ++d) {
+                const uint32_t src = path_node[d];
+                if (src == d) continue;
+                if (mc.ple.present) {
+                    Q4_TRY(stream->copy_d2d_async(sc.ple_gn.view(uint64_t(d) * rb, rb),
+                                                  sc.ple_gn.view(uint64_t(src) * rb, rb), rb));
+                }
+                for (uint32_t f = 0; f < mc.num_full(); ++f) {
+                    const uint64_t base = uint64_t(f) * kSoloSpecMaxTreeNodes * qrb;
+                    Q4_TRY(stream->copy_d2d_async(ss.qk_keep32.view(base + d * qrb, qrb),
+                                                  ss.qk_keep32.view(base + src * qrb, qrb), qrb));
+                }
+            }
+            bool closes_group = false;
+            for (uint32_t d = 0; d <= m; ++d) closes_group = closes_group || ((P_c + d) % kQsaRatio) == kQsaRatio - 1u;
+            for (uint32_t l = 0; l < mc.num_layers; ++l) {
+                const LayerWeights& L = w->layers[l];
+                if (!L.full) continue;
+                const uint32_t f = L.sub;
+                SoloSpecTree32KvCompactArgs kc{};
+                kc.verdict = ss.verdict.view(); kc.k_pool = kvv[f].kv_cache_k; kc.v_pool = kvv[f].kv_cache_v;
+                kc.page_table = a.kv->full_page_table_gpu; kc.rows = R_t; kc.kv_len = P_c;
+                kc.hk = mc.num_kv_heads; kc.head_dim = mc.head_dim; kc.page_tokens = pt;
+                Q4_TRY(dispatch_solospec_tree32_kv_compact_exact(*stream, kc));
+                if (closes_group) {
+                    const BufferView keep =
+                        ss.qk_keep32.view(uint64_t(f) * kSoloSpecMaxTreeNodes * qrb + uint64_t(ih) * 128u * 2u);
+                    QsaCompressArgs qc{};
+                    qc.k_rows = keep; qc.tail = st->qsa_tail.slice(uint64_t(f) * tail_bytes, tail_bytes);
+                    qc.w_norm = L.attn.idx_k_norm; qc.inv_freq = sc.inv_freq.view(); qc.pool = st->qsa_keys[f];
+                    qc.pos0 = P_c; qc.rows = n_commit; qc.k_stride = qk_w;
+                    Q4_TRY(k.qsa_compress(*stream, qc));
+                }
+            }
+        }
+        // Commit QSA tails from ss.qk_keep32 (rows 0..m are now compacted in chain order).
+        for (uint32_t f = 0; f < mc.num_full(); ++f) {
+            const BufferView keep =
+                ss.qk_keep32.view(uint64_t(f) * kSoloSpecMaxTreeNodes * qrb + uint64_t(ih) * 128u * 2u);
+            QsaTailCommitArgs tca{};
+            tca.k_rows = keep; tca.tail = st->qsa_tail.slice(uint64_t(f) * tail_bytes, tail_bytes);
+            tca.pos0 = P_c; tca.accepted = n_commit; tca.k_stride = qk_w;
+            Q4_TRY(k.qsa_tail_commit(*stream, tca));
+        }
+        // Commit GDN conv + recurrent state from ss.gdn_tape32.
+        if (mc.num_gdn() > 0) {
+            const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim();
+            const uint64_t cs = uint64_t(3u) * C * 2u, ss_bytes = uint64_t(Hv) * 128u * 128u * 4u;
+            const uint32_t trb = gdn_tape_row_bytes(Hk, Hv);
+            for (uint32_t g = 0; g < mc.num_gdn(); ++g) {
+                const BufferView tape =
+                    ss.gdn_tape32.view(uint64_t(g) * kSoloSpecMaxTreeNodes * trb, uint64_t(R_t) * trb);
+                SoloSpecTree32GdnConvCommitArgs cc{};
+                cc.plan = ss.plan.view(); cc.verdict = ss.verdict.view();
+                cc.old_state = st->gdn_conv[st->conv_cur].slice(g * cs, cs); cc.src_rows = tape;
+                cc.new_state = st->gdn_conv[st->conv_cur ^ 1u].slice(g * cs, cs); cc.rows = R_t; cc.channels = C;
+                cc.src_row_bytes = trb; cc.src_off_bytes = gdn_tape_mixed_off(Hk, Hv);
+                Q4_TRY(dispatch_solospec_tree32_gdn_conv_commit_exact(*stream, cc));
+                if (v.win_end_node != plan.keep_node) {
+                    SoloSpecTree32GdnCommitArgs gc{};
+                    gc.plan = ss.plan.view(); gc.verdict = ss.verdict.view(); gc.tape = tape;
+                    gc.state_base = st->gdn_state[st->gdn_cur].slice(g * ss_bytes, ss_bytes);
+                    gc.state_out  = st->gdn_state[st->gdn_cur ^ 1u].slice(g * ss_bytes, ss_bytes);
+                    gc.rows = R_t; gc.hv = Hv; gc.hk = Hk; gc.tape_row_bytes = trb;
+                    Q4_TRY(dispatch_solospec_tree32_gdn_commit_exact(*stream, gc));
+                }
+            }
+            st->gdn_cur ^= 1u;
+            st->conv_cur ^= 1u;
+        }
+        // Commit PLE ring from compacted sc.ple_gn[0..m].
+        if (mc.ple.present) {
+            if (!on_chain || n_commit < chain_len) {
+                RingCommitArgs rc{};
+                rc.old_state = st->ple_ring[st->ple_cur]; rc.rows = sc.ple_gn.view();
+                rc.new_state = st->ple_ring[st->ple_cur ^ 1u]; rc.lags = kPleConvLags; rc.channels = W;
+                rc.accepted = n_commit; rc.src_row_bytes = W * 2u; rc.src_off_bytes = 0u;
+                Q4_TRY(k.ring_commit(*stream, rc));
+            }
+            st->ple_cur ^= 1u;
+            for (uint32_t i = 0; i < n_commit; ++i) {
+                st->ple_ctx[0] = st->ple_ctx[1];
+                st->ple_ctx[1] = path_tok[i];
+            }
+        }
+        mgr->commit_open(*a.kv, n_commit);
+        a.kv->seq_len = P_c + n_commit;
+        Q4_TRY(stream->synchronize());
+
+        // 5. Update prediction carry for next block from verifier top-k rejected suffix.
+        if (ss.carry_k > 0u && solospec_detail::carry_enabled()) {
+            int32_t src_nodes[kSoloSpecMaxBlock];
+            solospec_detail::compute_carry_source_nodes(plan, v, ss.block_size, src_nodes);
+            solospec_detail::carry_update_from_verify(
+                &a.ss_carry, v.bonus_tok, R_t, src_nodes, static_cast<const int32_t*>(ss.verify_ids.host_ptr),
+                static_cast<const float*>(ss.verify_probs.host_ptr), ss.carry_k);
+        } else {
+            solospec_detail::carry_reset(&a.ss_carry, ss.block_size, ss.carry_k, ss.mask_token_id);
+        }
+
+        // 6. Telemetry.
+        const uint32_t proposed = R_t - 1u;
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            metrics.spec_draft_tokens_total += proposed;
+            metrics.spec_accepted_total += m;
+            metrics.spec_drafts_total += 1;
+        }
+        a.m.spec_proposed += proposed;
+        a.m.spec_accepted += m;
+        a.m.spec_steps += 1;
+        return Status::Ok();
     }
 
     // v0.8 rollback: STATOR_NO_V08_MTP_AUTO_BATCH=1 keeps every request on serial spec_step at any concurrency.
@@ -4924,6 +6042,9 @@ struct Qwen4Engine::Impl {
         a.k3.configure(mtp_opt.k3_ceiling());
         a.confk.configure(mtp_opt.conf_ceiling()); // v0.19: likewise fresh per request
         a.mtp_steps = 0;
+        if (solospec_on) {
+            solospec_detail::carry_reset(&a.ss_carry, ss.block_size, ss.carry_k, ss.mask_token_id);
+        }
         if (mtp_on && a.state_idx < slot_lookup.size()) {
             SlotLookup& sl = slot_lookup[a.state_idx];
             sl.drafter.reset(cfg.max_model_len);
@@ -4954,9 +6075,10 @@ struct Qwen4Engine::Impl {
         }
         // Only one token left (or no room for a draft): plain R = 1 decode. (DFlash2 spec steps dispatch from
         // decode_one_top / tp_execute so TP = 2 stays strictly lockstep.)
-        if (mtp_on && spec_eligible(a) && remaining_tokens(a) >= 2u && cfg.max_model_len > a.kv->seq_len + 2u) {
+        if ((mtp_on || solospec_on) && spec_eligible(a) && remaining_tokens(a) >= 2u &&
+            cfg.max_model_len > a.kv->seq_len + 2u) {
             std::vector<int32_t> out;
-            Status st = spec_step(a, &out);
+            Status st = solospec_on ? solospec_step(a, &out) : spec_step(a, &out);
             if (!st.ok()) {
                 finish(a, FinishReason::Error, {}, st.message);
                 return;
@@ -5548,7 +6670,18 @@ struct Qwen4Engine::Impl {
         // v24: the sharded HeadScreen / NVFP4 draft head state selects per-head collectives (mode-A top-1 vs draft
         // top-2 records), so it must agree across ranks (built from rank-symmetric inputs; checked here, not assumed).
         const uint32_t hs_state = (head_screen.valid() ? 1u : 0u) | (head_screen.draft_valid() ? 2u : 0u);
-        const uint32_t spec_bits = (mtp_on ? 1u : 0u) | (dflash_on ? 2u : 0u);
+        // Bits 0..2 = mode (mtp 1, dflash 2, solospec 4). SoloSpec geometry is folded into the disjoint upper bits so
+        // mismatched --solospec-* flags across ranks fail fast: block [3,9) tree [9,15) experts [15,23) carry-k [23,28)
+        // litetree 28, one-pass 29 (each field masked to its width; zero when SoloSpec is off).
+        uint32_t spec_bits = (mtp_on ? 1u : 0u) | (dflash_on ? 2u : 0u) | (solospec_on ? 4u : 0u);
+        if (solospec_on) {
+            spec_bits |= (cfg.spec.solospec_block_size & 0x3Fu) << 3;
+            spec_bits |= (cfg.spec.solospec_tree_nodes & 0x3Fu) << 9;
+            spec_bits |= (cfg.spec.solospec_draft_experts & 0xFFu) << 15;
+            spec_bits |= (cfg.spec.solospec_carry_top_k & 0x1Fu) << 23;
+            spec_bits |= (cfg.spec.solospec_use_litetree ? 1u : 0u) << 28;
+            spec_bits |= (cfg.spec.solospec_one_pass ? 1u : 0u) << 29;
+        }
         // "kv pages" must stay LAST (the only entry that may differ, see below).
         const uint32_t mine[kN] = {kTpReqMagic,         V,         D,
                                    mc_global.num_layers, HC,        mc_global.num_full(),
@@ -6116,8 +7249,8 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
         return Status::Err(ErrorCode::Unsupported, "qwen4: engine supports kv_dtype bf16 only");
     }
     if (cfg_in.spec.mode != SpecMode::Off && cfg_in.spec.mode != SpecMode::Mtp &&
-        cfg_in.spec.mode != SpecMode::DFlash) {
-        return Status::Err(ErrorCode::Unsupported, "qwen4: spec mode must be off, mtp, or dflash");
+        cfg_in.spec.mode != SpecMode::DFlash && cfg_in.spec.mode != SpecMode::SoloSpec) {
+        return Status::Err(ErrorCode::Unsupported, "qwen4: spec mode must be off, mtp, dflash, or solospec");
     }
     if (cfg_in.tp_size != 1u && cfg_in.tp_size != kTpMaxSize) {
         return Status::Err(ErrorCode::InvalidArgument,
@@ -6143,12 +7276,17 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.mc_global = I.mc;
     // `mc` aliases I.mc: global until the weights are loaded, then this rank's local view (TP = 2).
     const Qwen4Config& mc = I.mc;
-    I.mtp_on    = cfg_in.spec.mode == SpecMode::Mtp;
-    I.dflash_on = cfg_in.spec.mode == SpecMode::DFlash;
+    I.mtp_on      = cfg_in.spec.mode == SpecMode::Mtp;
+    I.dflash_on   = cfg_in.spec.mode == SpecMode::DFlash;
+    I.solospec_on = cfg_in.spec.mode == SpecMode::SoloSpec;
     // v25 opt-in DFlash2 phase profiler: latched ONCE here (the hot path tests one bool; zero cost when unset).
     I.dflash_prof_on = I.dflash_on && qw4_env_flag_set("STATOR_DFLASH_PROFILE");
     if (I.mtp_on && !mc.mtp_usable()) {
         return Status::Err(ErrorCode::InvalidArgument, "qwen4: spec mode mtp requires a bundle packed with mtp.layers.0 (not --no-mtp)");
+    }
+    if (I.solospec_on && cfg_in.spec.solospec_adapter_path.empty()) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "qwen4: spec mode solospec requires --solospec-adapter <dir|synthetic>");
     }
     std::string df_path;
     if (I.dflash_on) {
@@ -6207,6 +7345,25 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     if (I.tp) I.mc = I.w->tp_layout().make_local_config(I.mc_global);
     I.Vl = I.w->vocab_local;
     if (I.Vl == 0u && !I.tp) I.Vl = I.V;
+
+    if (I.solospec_on) {
+        if (cfg_in.spec.solospec_adapter_path == "synthetic" || cfg_in.spec.solospec_adapter_path == "__synthetic__") {
+            Q4_TRY(Qwen4SoloSpecAdapter::create_synthetic(*I.dev, *I.stream, I.mc_global, /*rank=*/16u, /*alpha=*/32.0f,
+                                                          I.cfg.tp_size, I.cfg.tp_rank, /*seed=*/42ull,
+                                                          &I.solospec_adapter));
+        } else {
+            Q4_TRY(Qwen4SoloSpecAdapter::load(*I.dev, *I.stream, cfg_in.spec.solospec_adapter_path, I.mc_global,
+                                              I.cfg.tp_size, I.cfg.tp_rank, &I.solospec_adapter));
+        }
+        I.ss.block_size    = std::clamp<uint32_t>(cfg_in.spec.solospec_block_size, 2u, kSoloSpecMaxBlock);
+        I.ss.tree_nodes    = std::clamp<uint32_t>(cfg_in.spec.solospec_tree_nodes, 2u, I.ss.block_size);
+        I.ss.carry_k       = std::min<uint32_t>(cfg_in.spec.solospec_carry_top_k, kSoloSpecMaxCarryK);
+        I.ss.draft_experts = std::min<uint32_t>(cfg_in.spec.solospec_draft_experts, I.mc.num_experts);
+        I.ss.mask_token_id = I.solospec_adapter->config().mask_token_id;
+        if (I.ss.mask_token_id < 0 || static_cast<uint32_t>(I.ss.mask_token_id) >= I.V) {
+            I.ss.mask_token_id = (I.mc.eos_id >= 0 && static_cast<uint32_t>(I.mc.eos_id) < I.V) ? I.mc.eos_id : 0;
+        }
+    }
 
     // Paged KV pool: full-attention layers (+ the MTP layer as one extra plane when speculating).
     KVGeometrySpec gs{};
@@ -6341,7 +7498,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
         I.status[i].id = i;
         I.status[i].n_ctx = I.cfg.max_model_len;
     }
-    I.metrics.spec_enabled = I.mtp_on || I.dflash_on;
+    I.metrics.spec_enabled = I.mtp_on || I.dflash_on || I.solospec_on;
     I.metrics.ple_gather_seconds = 0.0;
     if (I.tp) Q4_TRY(I.tp_check_peer());
     I.tp_created = true;
@@ -6452,7 +7609,7 @@ Status Qwen4Engine::eval_prompt_logprobs(const std::vector<int32_t>& ids, uint32
 Status Qwen4Engine::set_runtime_ab_flags(bool spec_enabled, bool, float) {
     impl_->spec_rt.store(spec_enabled, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(impl_->state_mu);
-    impl_->metrics.spec_enabled = (impl_->mtp_on || impl_->dflash_on) && spec_enabled;
+    impl_->metrics.spec_enabled = (impl_->mtp_on || impl_->dflash_on || impl_->solospec_on) && spec_enabled;
     return Status::Ok();
 }
 
@@ -6463,7 +7620,7 @@ PrometheusSnapshot Qwen4Engine::metrics_snapshot() const {
         std::lock_guard<std::mutex> lk(I.state_mu);
         s = I.metrics;
     }
-    s.spec_enabled = (I.mtp_on || I.dflash_on) && I.spec_rt.load(std::memory_order_relaxed);
+    s.spec_enabled = (I.mtp_on || I.dflash_on || I.solospec_on) && I.spec_rt.load(std::memory_order_relaxed);
     s.kv_pages_used = I.mgr->pages_used();
     s.kv_pages_total = I.mgr->pages_total();
     s.ssd_cache_hits_total = I.mgr->ssd_hits_total();
@@ -6491,7 +7648,7 @@ ServerInfo Qwen4Engine::server_info() const {
                        : (I.dflash_on ? (I.dflash_prec == DFlashPrec::Bf16 ? "dflash2-bf16" : "dflash2-nvfp4")
                                       : "none");
     s.kv_dtype = "bf16";
-    s.spec_mode = I.mtp_on ? "mtp" : (I.dflash_on ? "dflash" : "off");
+    s.spec_mode = I.mtp_on ? "mtp" : (I.dflash_on ? "dflash" : (I.solospec_on ? "solospec" : "off"));
     s.model_family = "qwen4";
     s.bundle_format_version = I.info.format_version;
     s.max_model_len = I.cfg.max_model_len;
@@ -6543,6 +7700,7 @@ EngineMemoryReport Qwen4Engine::memory_report() const noexcept {
     r.slots = static_cast<uint32_t>(impl_->states.size());
     r.spec_mtp = impl_->mtp_on;
     r.spec_dflash = impl_->dflash_on;
+    r.spec_solospec = impl_->solospec_on;
     return r;
 }
 

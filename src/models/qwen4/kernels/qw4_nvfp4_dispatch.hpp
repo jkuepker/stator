@@ -554,6 +554,8 @@ struct Nvfp4MoeLayerArgs {
     BufferView sh_down_fp8_w, sh_down_fp8_scale;
     // v0.21.0: hc_fuse only — skip dead `out` store in combine when Prompt / BatchDecode caller never reads `out`.
     bool       y_discard = false;
+    // SoloSpec block-shared MoE: caller pre-populated ids / weights / union_ids / union_count.
+    bool       skip_route = false;
 };
 
 // ---------------------------------------------------------------------------------------------------------------

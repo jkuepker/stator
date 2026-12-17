@@ -689,23 +689,29 @@ Status Qwen4Kernels::moe_layer(CudaStream& s, const MoeLayerArgs& a) const {
     const uint32_t D = ew.d_model, E = ew.n_experts, Is = a.shared_ff;
 
     Bf16GemvArgs g{};
-    g.x = a.x; g.w = a.w_router; g.y = a.logits; g.rows = a.rows; g.n = E; g.k = D;
-    QW4_TRY(bf16_gemv(s, g));
+    if (!a.skip_route) {
+        g.x = a.x; g.w = a.w_router; g.y = a.logits; g.rows = a.rows; g.n = E; g.k = D;
+        QW4_TRY(bf16_gemv(s, g));
+    }
     // Shared expert gate/up and scalar gate are independent of routing.
-    g.w = a.w_sh_gate; g.y = a.sh_g; g.n = Is;
+    g.x = a.x; g.w = a.w_sh_gate; g.y = a.sh_g; g.rows = a.rows; g.n = Is; g.k = D;
     QW4_TRY(bf16_gemv(s, g));
     g.w = a.w_sh_up; g.y = a.sh_u;
     QW4_TRY(bf16_gemv(s, g));
     g.w = a.w_sh_gate_scalar; g.y = a.sh_gate; g.n = 1;
     QW4_TRY(bf16_gemv(s, g));
 
-    const MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, a.rows, E, a.top_k, E};
-    QW4_TRY(moe_route(s, ra));
+    if (!a.skip_route) {
+        const MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, a.rows, E, a.top_k, E};
+        QW4_TRY(moe_route(s, ra));
+    }
     const SwigluArgs sw{a.sh_g, a.sh_u, a.sh_h, a.rows, Is, 0, 0, 0};
     QW4_TRY(swiglu(s, sw));
 
-    const MoeUnionArgs ua{a.ids, a.union_ids, a.union_count, a.rows, a.top_k, E};
-    QW4_TRY(moe_union(s, ua));
+    if (!a.skip_route) {
+        const MoeUnionArgs ua{a.ids, a.union_ids, a.union_count, a.rows, a.top_k, E};
+        QW4_TRY(moe_union(s, ua));
+    }
     Bf16GemvArgs gd{};
     gd.x = a.sh_h; gd.w = a.w_sh_down; gd.y = a.sh_out; gd.rows = a.rows; gd.n = D; gd.k = Is;
     QW4_TRY(bf16_gemv(s, gd));

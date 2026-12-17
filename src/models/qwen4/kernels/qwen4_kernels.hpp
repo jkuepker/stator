@@ -846,6 +846,7 @@ struct MoeLayerArgs {
     bool       hc_fuse    = false;
     uint32_t   hc_count   = 4;
     bool       y_discard  = false;
+    bool       skip_route = false; // SoloSpec block-shared MoE: caller pre-populated ids/weights/union_ids/union_count
 };
 
 struct RmsNormArgs {
