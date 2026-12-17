@@ -1110,7 +1110,12 @@ struct DeepSeekV41Engine::Impl {
         // Wave 2C: ONE fused grouped launch pair reads attn [R, Gl, 4096] row-major and writes z [R, Gl, 1024] row-major
         // (no group-major transposes). F16 pre-rotation scratch = the dead q buffer (exactly R * Gl * 4096 BF16
         // elements: csa2_attention has consumed q); F32 scratch = s32 (>= R * Hl * 512 >= R * Gl * 1024 floats).
-        if (grouped_woa && Gl > 1u && Gl <= kOGroups && q.size >= uint64_t(R) * Gl * kOGroupInDim * 2u) {
+        bool woa_uniform = grouped_woa && Gl > 1u && Gl <= kOGroups &&
+                           q.size >= uint64_t(R) * Gl * kOGroupInDim * 2u;
+        for (uint32_t g = 1u; woa_uniform && g < Gl; ++g) {
+            if (a.wo_a[g].k2 != a.wo_a[0].k2 || a.wo_a[g].mul1 != a.wo_a[0].mul1) woa_uniform = false;
+        }
+        if (woa_uniform) {
             const BufferView z = sc.zg.view(0, uint64_t(R) * Gl * kOLoraRank * 2u);
             DS41_TRY(kn::exl3_grouped_linear(s, attn, a.wo_a.data(), Gl, z, q, s32, R, exact));
             return kn::exl3_linear(s, z, a.wo_b, part, s16, s32, R, false, false, exact);
