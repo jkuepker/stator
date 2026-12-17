@@ -1532,9 +1532,379 @@ void test_gpu_dspark(GpuCtx& g) {
     }
 }
 
+// ============================================================================
+// GPU Test 6: Wave 1 Optimization Property Tests
+//   (a) Hardware cvt.rn.f16x2.e4m3x2 == software e4m3fn for ALL 256 byte values
+//   (b) Radix top-512 & top-2048 == Bitonic BIT-EXACT (33K, heavy ties, all-equal, NaN, reindex)
+//   (c) Tensor Core plain_linear & Tensor Core MQA-32 csa2_attention_prefill + STATOR_NO_DS41_CSA2_MMA=1
+// ============================================================================
+
+void test_gpu_wave1_properties(GpuCtx& g) {
+    std::printf("[gpu] Wave 1 properties (HW E4M3FN 256-code, radix==bitonic, MMA prefill & fallback)\n");
+    std::mt19937 rng(202612171u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    // 6a. Hardware cvt.rn.f16x2.e4m3x2 == software e4m3fn_to_f32_cpu across ALL 256 byte codes (incl. NaN & subnormals)
+    {
+        auto raw = g.alloc<uint8_t>(1u * kEngramTotalCols * kEngramRowBytes, 0u);
+        auto out = g.alloc<uint16_t>(1u * kEngramEmbedDim, 0u);
+        uint8_t* rec0 = ptr<uint8_t>(raw);
+        for (uint32_t b = 0u; b < 256u; ++b) {
+            rec0[b] = static_cast<uint8_t>(b);
+        }
+        for (uint32_t g8 = 0u; g8 < 8u; ++g8) {
+            rec0[256u + g8] = 127u; // scale = 2^0 = 1.0f exact
+        }
+        CHECK_ST(engram_dequant_rows(*g.stream, raw.view(0, kEngramTotalCols * kEngramRowBytes),
+                                     out.view(0, kEngramEmbedDim * 2u), 1u));
+        g.sync();
+
+        uint32_t mismatches = 0u;
+        for (uint32_t b = 0u; b < 256u; ++b) {
+            const uint16_t got = ptr<uint16_t>(out)[b];
+            const uint16_t exp = f2bf(e4m3fn_to_f32_cpu(static_cast<uint8_t>(b)));
+            // Both NaN codes 0x7F and 0xFF must produce canonical quiet NaN 0x7FC0; all others bit-identical!
+            if (got != exp) {
+                ++mismatches;
+            }
+        }
+        report(mismatches == 0u,
+               "HW cvt.rn.f16x2.e4m3x2 == SW E4M3FN bit-exact across all 256 codes (mismatches=%u)", mismatches);
+    }
+
+    // 6b. Radix top-512 & top-2048 == Bitonic BIT-EXACT across random sizes up to 33K, ties, all-equal, NaNs
+    {
+        struct IdxCase { const char* label; uint32_t n_vis; int mode; }; // 0=rand, 1=heavy_ties, 2=all_equal, 3=nans
+        const IdxCase cases[] = {
+            {"rand_1025",       1025u,  0},
+            {"rand_4097",       4097u,  0},
+            {"heavy_ties_16500", 16500u, 1},
+            {"all_equal_4096",  4096u,  2},
+            {"nan_mix_16500",   16500u, 3},
+            {"rand_33000",      33000u, 0},
+        };
+        constexpr uint32_t MaxN = 33000u;
+        auto qi = g.alloc<uint16_t>(1u * kIndexNumHeads * kIndexHeadDim, 0u);
+        auto wi = g.alloc<uint16_t>(1u * kIndexNumHeads, 0u);
+        auto ik = g.alloc<uint16_t>(MaxN * kIndexHeadDim, 0u);
+        auto pos = g.alloc<int32_t>(1u);
+        auto topk_rad = g.alloc<int32_t>(kIndexTopK);
+        auto topk_bit = g.alloc<int32_t>(kIndexTopK);
+        auto cand_rad = g.alloc<int32_t>(kCandTopKBlocks);
+        auto cand_bit = g.alloc<int32_t>(kCandTopKBlocks);
+        auto re_rad = g.alloc<int32_t>(kIndexTopK);
+        auto re_bit = g.alloc<int32_t>(kIndexTopK);
+        auto scratch = g.alloc<float>(MaxN);
+
+        for (uint32_t h = 0u; h < kIndexNumHeads; ++h) {
+            ptr<uint16_t>(qi)[h * kIndexHeadDim + 0u] = f2bf(1.0f);
+            ptr<uint16_t>(wi)[h] = f2bf(1.0f);
+        }
+
+        for (const auto& tc : cases) {
+            std::memset(ptr<uint16_t>(ik), 0, tc.n_vis * kIndexHeadDim * 2u);
+            for (uint32_t j = 0u; j < tc.n_vis; ++j) {
+                uint16_t v = f2bf(0.0f);
+                if (tc.mode == 0) {
+                    v = f2bf(nd(rng) * 4.0f);
+                } else if (tc.mode == 1) {
+                    const float buckets[4] = {-1.0f, 0.5f, 2.0f, 5.0f};
+                    v = f2bf(buckets[rng() & 3u]);
+                } else if (tc.mode == 2) {
+                    v = ((j & 1u) != 0u) ? f2bf(-0.0f) : f2bf(+0.0f);
+                } else {
+                    if ((j % 17u) == 0u) {
+                        v = 0x7FC0u; // BF16 quiet NaN
+                    } else {
+                        v = f2bf(nd(rng) * 2.0f);
+                    }
+                }
+                ptr<uint16_t>(ik)[j * kIndexHeadDim] = v;
+            }
+            ptr<int32_t>(pos)[0] = static_cast<int32_t>(tc.n_vis - 1u);
+
+            setenv("STATOR_NO_DS41_RADIX_TOPK", "0", 1);
+            CHECK_ST(csa2_lightning_indexer(*g.stream, qi.view(0, 32u * 128u * 2u), wi.view(0, 32u * 2u),
+                                            ik.view(0, tc.n_vis * 128u * 2u), pos.view(0, 4u),
+                                            topk_rad.view(0, 512u * 4u), cand_rad.view(0, 2048u * 4u),
+                                            scratch.view(0, tc.n_vis * 4u), 1u, 1u, true, false));
+            CHECK_ST(csa2_lightning_indexer(*g.stream, qi.view(0, 32u * 128u * 2u), wi.view(0, 32u * 2u),
+                                            ik.view(0, tc.n_vis * 128u * 2u), pos.view(0, 4u),
+                                            re_rad.view(0, 512u * 4u), cand_rad.view(0, 2048u * 4u),
+                                            scratch.view(0, tc.n_vis * 4u), 1u, 1u, false, true));
+
+            setenv("STATOR_NO_DS41_RADIX_TOPK", "1", 1);
+            CHECK_ST(csa2_lightning_indexer(*g.stream, qi.view(0, 32u * 128u * 2u), wi.view(0, 32u * 2u),
+                                            ik.view(0, tc.n_vis * 128u * 2u), pos.view(0, 4u),
+                                            topk_bit.view(0, 512u * 4u), cand_bit.view(0, 2048u * 4u),
+                                            scratch.view(0, tc.n_vis * 4u), 1u, 1u, true, false));
+            CHECK_ST(csa2_lightning_indexer(*g.stream, qi.view(0, 32u * 128u * 2u), wi.view(0, 32u * 2u),
+                                            ik.view(0, tc.n_vis * 128u * 2u), pos.view(0, 4u),
+                                            re_bit.view(0, 512u * 4u), cand_bit.view(0, 2048u * 4u),
+                                            scratch.view(0, tc.n_vis * 4u), 1u, 1u, false, true));
+            unsetenv("STATOR_NO_DS41_RADIX_TOPK");
+            g.sync();
+
+            const bool eq_top = (std::memcmp(ptr<int32_t>(topk_rad), ptr<int32_t>(topk_bit), 512u * 4u) == 0);
+            const bool eq_cnd = (std::memcmp(ptr<int32_t>(cand_rad), ptr<int32_t>(cand_bit), 2048u * 4u) == 0);
+            const bool eq_re  = (std::memcmp(ptr<int32_t>(re_rad), ptr<int32_t>(re_bit), 512u * 4u) == 0);
+            report(eq_top && eq_cnd && eq_re,
+                   "radix_topk == bitonic bit-exact [%s] (top512=%d cands2048=%d reindex=%d)",
+                   tc.label, int(eq_top), int(eq_cnd), int(eq_re));
+        }
+
+        // Prefill MMA indexer scorer (rows=12 > 8) vs exact scorer (rows=1)
+        constexpr uint32_t R12 = 12u;
+        constexpr uint32_t NV = 2048u;
+        auto qi12 = g.alloc<uint16_t>(R12 * 32u * 128u);
+        auto wi12 = g.alloc<uint16_t>(R12 * 32u);
+        auto pos12 = g.alloc<int32_t>(R12);
+        auto topk12 = g.alloc<int32_t>(R12 * 512u);
+        auto topk1 = g.alloc<int32_t>(512u);
+        auto sc12 = g.alloc<float>(R12 * NV);
+        for (uint32_t i = 0u; i < R12 * 32u * 128u; ++i) ptr<uint16_t>(qi12)[i] = f2bf(nd(rng) * 0.3f);
+        for (uint32_t i = 0u; i < R12 * 32u; ++i) ptr<uint16_t>(wi12)[i] = f2bf(nd(rng) * 0.5f);
+        for (uint32_t i = 0u; i < NV * 128u; ++i) ptr<uint16_t>(ik)[i] = f2bf(nd(rng) * 0.3f);
+        for (uint32_t r = 0u; r < R12; ++r) ptr<int32_t>(pos12)[r] = static_cast<int32_t>(NV - 1u);
+
+        CHECK_ST(csa2_lightning_indexer(*g.stream, qi12.view(0, R12 * 32u * 128u * 2u), wi12.view(0, R12 * 32u * 2u),
+                                        ik.view(0, NV * 128u * 2u), pos12.view(0, R12 * 4u),
+                                        topk12.view(0, R12 * 512u * 4u), BufferView{},
+                                        sc12.view(0, R12 * NV * 4u), R12, 1u, false, false));
+        constexpr uint32_t kChk = 5u;
+        CHECK_ST(csa2_lightning_indexer(*g.stream, qi12.view(kChk * 32u * 128u * 2u, 32u * 128u * 2u),
+                                        wi12.view(kChk * 32u * 2u, 32u * 2u), ik.view(0, NV * 128u * 2u),
+                                        pos12.view(kChk * 4u, 4u), topk1.view(0, 512u * 4u), BufferView{},
+                                        sc12.view(0, NV * 4u), 1u, 1u, false, false));
+        g.sync();
+        // Count set overlap between MMA scorer and SIMT exact scorer (expect >= 510/512 identical)
+        uint32_t overlap = 0u;
+        const int32_t* p_mma = ptr<int32_t>(topk12) + kChk * 512u;
+        const int32_t* p_ref = ptr<int32_t>(topk1);
+        for (uint32_t i = 0u; i < 512u; ++i) {
+            if (std::binary_search(p_ref, p_ref + 512u, p_mma[i])) ++overlap;
+        }
+        report(overlap >= 510u, "csa2_lightning_indexer MMA prefill (R=12) vs exact overlap=%u/512", overlap);
+    }
+
+    // 6c. Tensor Core MQA-32 csa2_attention_prefill_mma (H=32, R=16, 512 comp + 128 SWA) + STATOR_NO_DS41_CSA2_MMA=1
+    {
+        constexpr uint32_t R = 16u;
+        constexpr uint32_t H = 32u;
+        constexpr uint32_t RingSz = 256u;
+        constexpr uint32_t NComp = 512u;
+
+        float h_inv[32];
+        compute_rope_inv_freq(true, h_inv);
+        auto d_inv = g.alloc<float>(32u);
+        std::memcpy(ptr<float>(d_inv), h_inv, 32u * 4u);
+
+        auto q = g.alloc<uint16_t>(R * H * 512u);
+        auto swa_raw = g.alloc<uint16_t>(160u * 512u);
+        auto comp_raw = g.alloc<uint16_t>(NComp * 512u);
+        auto swa_pos = g.alloc<int32_t>(160u);
+        auto swa_dst = g.alloc<int32_t>(160u);
+        auto comp_pos = g.alloc<int32_t>(NComp);
+        auto comp_dst = g.alloc<int32_t>(NComp);
+        auto swa_ring = g.alloc<uint8_t>(RingSz * kKvRecordBytes, 0u);
+        auto comp_pool = g.alloc<uint8_t>(NComp * kKvRecordBytes, 0u);
+        auto topk = g.alloc<int32_t>(R * kIndexTopK);
+        auto sink = g.alloc<float>(H);
+        auto q_pos = g.alloc<int32_t>(R);
+        auto out_exact = g.alloc<uint16_t>(R * H * 512u);
+        auto out_mma = g.alloc<uint16_t>(R * H * 512u);
+        auto out_simt = g.alloc<uint16_t>(R * H * 512u);
+
+        for (uint32_t i = 0u; i < R * H * 512u; ++i) ptr<uint16_t>(q)[i] = f2bf(nd(rng) * 0.25f);
+        for (uint32_t i = 0u; i < 160u * 512u; ++i) ptr<uint16_t>(swa_raw)[i] = f2bf(nd(rng) * 0.25f);
+        for (uint32_t i = 0u; i < NComp * 512u; ++i) ptr<uint16_t>(comp_raw)[i] = f2bf(nd(rng) * 0.25f);
+        for (uint32_t i = 0u; i < 160u; ++i) {
+            ptr<int32_t>(swa_pos)[i] = static_cast<int32_t>(i);
+            ptr<int32_t>(swa_dst)[i] = static_cast<int32_t>(i % RingSz);
+        }
+        for (uint32_t i = 0u; i < NComp; ++i) {
+            ptr<int32_t>(comp_pos)[i] = static_cast<int32_t>(i);
+            ptr<int32_t>(comp_dst)[i] = static_cast<int32_t>(i);
+        }
+        for (uint32_t h = 0u; h < H; ++h) ptr<float>(sink)[h] = -0.3f + 0.05f * static_cast<float>(h);
+        for (uint32_t r = 0u; r < R; ++r) {
+            ptr<int32_t>(q_pos)[r] = static_cast<int32_t>(140u + r);
+            for (uint32_t i = 0u; i < kIndexTopK; ++i) {
+                ptr<int32_t>(topk)[r * kIndexTopK + i] = static_cast<int32_t>(i);
+            }
+        }
+
+        CHECK_ST(kv_rope_and_quantize_584(*g.stream, swa_raw.view(0, 160u * 512u * 2u), d_inv.view(0, 128u),
+                                          swa_pos.view(0, 160u * 4u), swa_dst.view(0, 160u * 4u),
+                                          swa_ring.view(0, RingSz * kKvRecordBytes), 160u));
+        CHECK_ST(kv_rope_and_quantize_584(*g.stream, comp_raw.view(0, NComp * 512u * 2u), d_inv.view(0, 128u),
+                                          comp_pos.view(0, NComp * 4u), comp_dst.view(0, NComp * 4u),
+                                          comp_pool.view(0, NComp * kKvRecordBytes), NComp));
+
+        CHECK_ST(csa2_attention(*g.stream, q.view(0, R * H * 512u * 2u), swa_ring.view(0, RingSz * kKvRecordBytes),
+                                comp_pool.view(0, NComp * kKvRecordBytes), topk.view(0, R * kIndexTopK * 4u),
+                                sink.view(0, H * 4u), d_inv.view(0, 128u), q_pos.view(0, R * 4u),
+                                out_exact.view(0, R * H * 512u * 2u), R, H, RingSz, 0, false, 0, 0u, true));
+
+        setenv("STATOR_NO_DS41_CSA2_MMA", "0", 1);
+        CHECK_ST(csa2_attention(*g.stream, q.view(0, R * H * 512u * 2u), swa_ring.view(0, RingSz * kKvRecordBytes),
+                                comp_pool.view(0, NComp * kKvRecordBytes), topk.view(0, R * kIndexTopK * 4u),
+                                sink.view(0, H * 4u), d_inv.view(0, 128u), q_pos.view(0, R * 4u),
+                                out_mma.view(0, R * H * 512u * 2u), R, H, RingSz, 0, false, 0, 0u, false));
+
+        setenv("STATOR_NO_DS41_CSA2_MMA", "1", 1);
+        CHECK_ST(csa2_attention(*g.stream, q.view(0, R * H * 512u * 2u), swa_ring.view(0, RingSz * kKvRecordBytes),
+                                comp_pool.view(0, NComp * kKvRecordBytes), topk.view(0, R * kIndexTopK * 4u),
+                                sink.view(0, H * 4u), d_inv.view(0, 128u), q_pos.view(0, R * 4u),
+                                out_simt.view(0, R * H * 512u * 2u), R, H, RingSz, 0, false, 0, 0u, false));
+        unsetenv("STATOR_NO_DS41_CSA2_MMA");
+        g.sync();
+
+        double max_mma = 0.0, max_simt = 0.0;
+        for (uint32_t i = 0u; i < R * H * 512u; ++i) {
+            const double e = bf2f(ptr<uint16_t>(out_exact)[i]);
+            max_mma = std::max(max_mma, std::fabs(static_cast<double>(bf2f(ptr<uint16_t>(out_mma)[i])) - e));
+            max_simt = std::max(max_simt, std::fabs(static_cast<double>(bf2f(ptr<uint16_t>(out_simt)[i])) - e));
+        }
+        report(max_mma <= 2e-3 && max_simt <= 2e-3,
+               "csa2_attention_prefill_mma (H=32, R=16, 512+128) mma_err=%.4e simt_fallback_err=%.4e",
+               max_mma, max_simt);
+    }
+}
+
+// ============================================================================
+// Optional --bench Microbenchmark (NOT run during default ctest)
+// ============================================================================
+
+template <typename Fn>
+float bench_ms(GpuCtx& g, int warmup, int iters, Fn fn) {
+    for (int i = 0; i < warmup; ++i) {
+        const Status st = fn();
+        if (!st.ok()) {
+            std::fprintf(stderr, "bench warmup error: %s\n", st.message.c_str());
+            return -1.0f;
+        }
+    }
+    g.sync();
+    cudaEvent_t t0 = nullptr, t1 = nullptr;
+    cudaEventCreate(&t0);
+    cudaEventCreate(&t1);
+    cudaStream_t s = static_cast<cudaStream_t>(g.stream->raw_stream());
+    cudaEventRecord(t0, s);
+    for (int i = 0; i < iters; ++i) {
+        const Status st = fn();
+        if (!st.ok()) {
+            std::fprintf(stderr, "bench iter error: %s\n", st.message.c_str());
+            cudaEventDestroy(t0);
+            cudaEventDestroy(t1);
+            return -1.0f;
+        }
+    }
+    cudaEventRecord(t1, s);
+    cudaEventSynchronize(t1);
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, t0, t1);
+    cudaEventDestroy(t0);
+    cudaEventDestroy(t1);
+    return ms / static_cast<float>(iters);
+}
+
+void run_benchmarks(GpuCtx& g) {
+    std::printf("\n=== DeepSeek-V4.1 Kernel Microbenchmarks (--bench) ===\n");
+
+    // 1. plain_linear: Engram WKV 4096 x 6144 x 25600 (F16 -> BF16)
+    {
+        constexpr uint32_t R = 4096u, K = 6144u, N = 25600u;
+        auto x = g.alloc<uint16_t>(uint64_t(R) * K, 0x3Cu);
+        auto w = g.alloc<uint16_t>(uint64_t(N) * K, 0x3Cu);
+        auto y = g.alloc<uint16_t>(uint64_t(R) * N, 0u);
+        const float ms = bench_ms(g, 2, 5, [&]() {
+            return plain_linear(*g.stream, x.view(0, uint64_t(R) * K * 2u),
+                                w.view(0, uint64_t(N) * K * 2u), y.view(0, uint64_t(R) * N * 2u),
+                                R, K, N, true, false);
+        });
+        const double tflops = (2.0 * double(R) * double(K) * double(N)) / (double(ms) * 1e9);
+        std::printf("  plain_linear Engram WKV (%ux%ux%u F16->BF16): %.2f ms (%.2f TFLOPS)\n", R, K, N, ms, tflops);
+    }
+
+    // 2. csa2_lightning_indexer: R = 1, 6, 112 at 32K ctx (writes_cands=true)
+    {
+        constexpr uint32_t NVis = 32768u;
+        constexpr uint32_t MaxR = 112u;
+        auto qi = g.alloc<uint16_t>(uint64_t(MaxR) * 32u * 128u, 0x3Cu);
+        auto wi = g.alloc<uint16_t>(uint64_t(MaxR) * 32u, 0x3Cu);
+        auto ik = g.alloc<uint16_t>(uint64_t(NVis) * 128u, 0x3Cu);
+        auto pos = g.alloc<int32_t>(MaxR);
+        auto topk = g.alloc<int32_t>(uint64_t(MaxR) * 512u);
+        auto cands = g.alloc<int32_t>(uint64_t(MaxR) * 2048u);
+        auto scratch = g.alloc<float>(uint64_t(MaxR) * NVis);
+        for (uint32_t r = 0u; r < MaxR; ++r) ptr<int32_t>(pos)[r] = static_cast<int32_t>(NVis - 1u);
+
+        for (uint32_t R : {1u, 6u, 112u}) {
+            const float ms = bench_ms(g, 2, 10, [&]() {
+                return csa2_lightning_indexer(*g.stream, qi.view(0, uint64_t(R) * 32u * 128u * 2u),
+                                              wi.view(0, uint64_t(R) * 32u * 2u),
+                                              ik.view(0, uint64_t(NVis) * 128u * 2u),
+                                              pos.view(0, uint64_t(R) * 4u),
+                                              topk.view(0, uint64_t(R) * 512u * 4u),
+                                              cands.view(0, uint64_t(R) * 2048u * 4u),
+                                              scratch.view(0, uint64_t(R) * NVis * 4u),
+                                              R, 1u, true, false);
+            });
+            std::printf("  csa2_lightning_indexer (R=%3u, ctx=32K, writes_cands=1): %.3f ms\n", R, ms);
+        }
+    }
+
+    // 3. csa2_attention: R = 1, 6 (exact decode/verify) and R = 4096 (prefill MMA) at 512+128 KV, H=32
+    {
+        constexpr uint32_t MaxR = 4096u;
+        constexpr uint32_t H = 32u;
+        constexpr uint32_t RingSz = 4224u;
+        constexpr uint32_t NComp = 512u;
+        float h_inv[32];
+        compute_rope_inv_freq(true, h_inv);
+        auto d_inv = g.alloc<float>(32u);
+        std::memcpy(ptr<float>(d_inv), h_inv, 32u * 4u);
+
+        auto q = g.alloc<uint16_t>(uint64_t(MaxR) * H * 512u, 0x3Cu);
+        auto swa = g.alloc<uint8_t>(uint64_t(RingSz) * kKvRecordBytes, 0x3Cu);
+        auto comp = g.alloc<uint8_t>(uint64_t(NComp) * kKvRecordBytes, 0x3Cu);
+        auto topk = g.alloc<int32_t>(uint64_t(MaxR) * 512u);
+        auto sink = g.alloc<float>(H, 0u);
+        auto pos = g.alloc<int32_t>(MaxR);
+        auto out = g.alloc<uint16_t>(uint64_t(MaxR) * H * 512u, 0u);
+        for (uint32_t r = 0u; r < MaxR; ++r) {
+            ptr<int32_t>(pos)[r] = static_cast<int32_t>(128u + r);
+            for (uint32_t i = 0u; i < 512u; ++i) ptr<int32_t>(topk)[uint64_t(r) * 512u + i] = static_cast<int32_t>(i);
+        }
+
+        for (uint32_t R : {1u, 6u, 4096u}) {
+            const uint32_t ring = (R <= 8u) ? 256u : RingSz;
+            const int iters = (R <= 8u) ? 20 : 5;
+            const float ms = bench_ms(g, 2, iters, [&]() {
+                return csa2_attention(*g.stream, q.view(0, uint64_t(R) * H * 512u * 2u),
+                                      swa.view(0, uint64_t(ring) * kKvRecordBytes),
+                                      comp.view(0, uint64_t(NComp) * kKvRecordBytes),
+                                      topk.view(0, uint64_t(R) * 512u * 4u),
+                                      sink.view(0, H * 4u), d_inv.view(0, 128u),
+                                      pos.view(0, uint64_t(R) * 4u),
+                                      out.view(0, uint64_t(R) * H * 512u * 2u),
+                                      R, H, ring, 0, false, 0, 0u, false);
+            });
+            std::printf("  csa2_attention (R=%4u, H=32, 512+128 KV): %.3f ms\n", R, ms);
+        }
+    }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool do_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) {
+            do_bench = true;
+        }
+    }
     std::printf("=== stator DeepSeek-V4.1 kernel unit & property suite ===\n");
 
     // 1. Pure-CPU tests (always run)
@@ -1571,6 +1941,10 @@ int main() {
     test_gpu_csa2(g);
     test_gpu_engram(g);
     test_gpu_dspark(g);
+    test_gpu_wave1_properties(g);
+    if (do_bench) {
+        run_benchmarks(g);
+    }
 
     g.stream.reset();
     g.dev.reset();

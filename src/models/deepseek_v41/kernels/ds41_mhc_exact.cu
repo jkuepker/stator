@@ -1,5 +1,6 @@
 // src/models/deepseek_v41/kernels/ds41_mhc_exact.cu — DeepSeek-V4.1-Flash-1214 IEEE-strict
 // FP64 RMSNorm & Single-Pass Delayed 4-Stream mHC kernels (sm_121a).
+// Vectorized uint4/float4 aligned paths (8x fewer DRAM transactions) with exact G0 bit-invariance.
 // Authoritative contract: docs/plans/2026-12-16-deepseek-v41-math-contracts.md §2.
 
 #include "dsv41_kernels.hpp"
@@ -38,6 +39,26 @@ __device__ __forceinline__ uint16_t ds41_f2bf(float f) {
     }
     u += 0x7FFFu + ((u >> 16) & 1u);
     return uint16_t(u >> 16);
+}
+
+__device__ __forceinline__ void ds41_unpack8_bf16(uint4 q, float out[8]) {
+    out[0] = __uint_as_float(q.x << 16);
+    out[1] = __uint_as_float(q.x & 0xFFFF0000u);
+    out[2] = __uint_as_float(q.y << 16);
+    out[3] = __uint_as_float(q.y & 0xFFFF0000u);
+    out[4] = __uint_as_float(q.z << 16);
+    out[5] = __uint_as_float(q.z & 0xFFFF0000u);
+    out[6] = __uint_as_float(q.w << 16);
+    out[7] = __uint_as_float(q.w & 0xFFFF0000u);
+}
+
+__device__ __forceinline__ uint4 ds41_pack8_bf16(const uint16_t b[8]) {
+    uint4 q;
+    q.x = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 16);
+    q.y = static_cast<uint32_t>(b[2]) | (static_cast<uint32_t>(b[3]) << 16);
+    q.z = static_cast<uint32_t>(b[4]) | (static_cast<uint32_t>(b[5]) << 16);
+    q.w = static_cast<uint32_t>(b[6]) | (static_cast<uint32_t>(b[7]) << 16);
+    return q;
 }
 
 __device__ __forceinline__ float ds41_sigmoid(float x) {
@@ -92,10 +113,11 @@ __device__ __forceinline__ double ds41_block_sum256_f64(double v, double* red, u
     return s;
 }
 
-// Shared per-element mHC post update (contract §2.2 Step A):
-//   branch = bf16(sum_{w=0..tp_world-1} fp32(partials[w, r, d]))
-//   X'_j   = bf16(post[j] * branch + (((comb[0,j]*X_0 + comb[1,j]*X_1) + comb[2,j]*X_2) + comb[3,j]*X_3))
-// Updates `streams` in-place and returns the 4 updated BF16-rounded values in `x_out[0..3]`.
+__device__ __forceinline__ bool ds41_is_16b_aligned(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+
+// Scalar per-element mHC post update (contract §2.2 Step A).
 __device__ __forceinline__ void ds41_mhc_post_elem(uint16_t* streams,
                                                    const void* partials,
                                                    const float* prev_post,
@@ -157,6 +179,101 @@ __device__ __forceinline__ void ds41_mhc_post_elem(uint16_t* streams,
     }
 }
 
+// Vectorized 8-element mHC post update (bit-identical to 8x ds41_mhc_post_elem; 16B aligned).
+__device__ __forceinline__ void ds41_mhc_post_vec8(uint16_t* streams,
+                                                   const void* partials,
+                                                   const float* prev_post,
+                                                   const float* prev_comb,
+                                                   uint16_t* tap_out,
+                                                   uint32_t r,
+                                                   uint32_t v,
+                                                   uint32_t rows,
+                                                   uint32_t d_model,
+                                                   uint32_t tp_world,
+                                                   bool partials_f32,
+                                                   float x_out[4][8],
+                                                   uint16_t x_out_bf[4][8]) {
+    const uint32_t d0 = v << 3;
+    const uint64_t row_off = uint64_t(r) * d_model + d0;
+    const uint64_t rank_stride = uint64_t(rows) * d_model;
+    float g[8];
+    if (partials_f32) {
+        const float* pf = static_cast<const float*>(partials);
+        const float4 a0 = __ldg(reinterpret_cast<const float4*>(pf + row_off));
+        const float4 b0 = __ldg(reinterpret_cast<const float4*>(pf + row_off + 4u));
+        g[0] = a0.x; g[1] = a0.y; g[2] = a0.z; g[3] = a0.w;
+        g[4] = b0.x; g[5] = b0.y; g[6] = b0.z; g[7] = b0.w;
+        for (uint32_t w = 1u; w < tp_world; ++w) {
+            const uint64_t off = uint64_t(w) * rank_stride + row_off;
+            const float4 aw = __ldg(reinterpret_cast<const float4*>(pf + off));
+            const float4 bw = __ldg(reinterpret_cast<const float4*>(pf + off + 4u));
+            g[0] = __fadd_rn(g[0], aw.x); g[1] = __fadd_rn(g[1], aw.y);
+            g[2] = __fadd_rn(g[2], aw.z); g[3] = __fadd_rn(g[3], aw.w);
+            g[4] = __fadd_rn(g[4], bw.x); g[5] = __fadd_rn(g[5], bw.y);
+            g[6] = __fadd_rn(g[6], bw.z); g[7] = __fadd_rn(g[7], bw.w);
+        }
+    } else {
+        const uint16_t* pb = static_cast<const uint16_t*>(partials);
+        ds41_unpack8_bf16(__ldg(reinterpret_cast<const uint4*>(pb + row_off)), g);
+        for (uint32_t w = 1u; w < tp_world; ++w) {
+            float gw[8];
+            ds41_unpack8_bf16(__ldg(reinterpret_cast<const uint4*>(pb + uint64_t(w) * rank_stride + row_off)), gw);
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                g[e] = __fadd_rn(g[e], gw[e]);
+            }
+        }
+    }
+
+    float branch[8];
+#pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        branch[e] = ds41_bf2f(ds41_f2bf(g[e]));
+    }
+
+    const uint64_t s_base = uint64_t(r) * (4u * d_model) + d0;
+    float xs[4][8];
+#pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        ds41_unpack8_bf16(*reinterpret_cast<const uint4*>(streams + s_base + uint64_t(s) * d_model), xs[s]);
+    }
+
+    const float* post_r = prev_post + uint64_t(r) * 4u;
+    const float* comb_r = prev_comb + uint64_t(r) * 16u;
+
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        const float c0 = comb_r[0u * 4u + j];
+        const float c1 = comb_r[1u * 4u + j];
+        const float c2 = comb_r[2u * 4u + j];
+        const float c3 = comb_r[3u * 4u + j];
+        const float pj = post_r[j];
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            float acc = __fmul_rn(c0, xs[0][e]);
+            acc = __fadd_rn(acc, __fmul_rn(c1, xs[1][e]));
+            acc = __fadd_rn(acc, __fmul_rn(c2, xs[2][e]));
+            acc = __fadd_rn(acc, __fmul_rn(c3, xs[3][e]));
+            const uint16_t bf = ds41_f2bf(__fadd_rn(__fmul_rn(pj, branch[e]), acc));
+            x_out_bf[j][e] = bf;
+            x_out[j][e] = ds41_bf2f(bf);
+        }
+        *reinterpret_cast<uint4*>(streams + s_base + uint64_t(j) * d_model) = ds41_pack8_bf16(x_out_bf[j]);
+    }
+
+    if (tap_out != nullptr) {
+        uint16_t tap_bf[8];
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const float sum01 = __fadd_rn(x_out[0][e], x_out[1][e]);
+            const float sum012 = __fadd_rn(sum01, x_out[2][e]);
+            const float sum0123 = __fadd_rn(sum012, x_out[3][e]);
+            tap_bf[e] = ds41_f2bf(__fmul_rn(sum0123, 0.25f));
+        }
+        *reinterpret_cast<uint4*>(tap_out + row_off) = ds41_pack8_bf16(tap_bf);
+    }
+}
+
 __device__ __forceinline__ uint16_t ds41_mhc_collapse_elem(const float x_in[4],
                                                            const uint16_t x_in_bf[4],
                                                            const float* prev_pre_r) {
@@ -210,7 +327,7 @@ inline Status infer_d_for_post(const BufferView& streams_bf16,
 } // namespace
 
 // ============================================================================
-// 1. Exact FP64-accumulation RMSNorm (contract §2.3)
+// 1. Exact FP64-accumulation RMSNorm (contract §2.3, vectorized uint4/float4)
 // ============================================================================
 __launch_bounds__(256)
 __global__ void ds41_rmsnorm_fp64(const uint16_t* x,
@@ -226,6 +343,48 @@ __global__ void ds41_rmsnorm_fp64(const uint16_t* x,
 
     const uint16_t* x_row = x + uint64_t(r) * dim;
     uint16_t* y_row = y + uint64_t(r) * dim;
+
+    const bool vec_ok = (dim <= 8192u) && ((dim & 7u) == 0u) &&
+                        ds41_is_16b_aligned(x_row) && ds41_is_16b_aligned(y_row) && ds41_is_16b_aligned(w);
+    if (vec_ok) {
+        const uint32_t n_vec = dim >> 3; // <= 1024 -> <= 4 uint4 chunks/thread
+        float xv[4][8];
+        double ss = 0.0;
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t v = tid + i * 256u;
+            if (v < n_vec) {
+                ds41_unpack8_bf16(*reinterpret_cast<const uint4*>(x_row + (v << 3)), xv[i]);
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const double vd = static_cast<double>(xv[i][e]);
+                    ss = __dadd_rn(ss, __dmul_rn(vd, vd));
+                }
+            }
+        }
+        const double total = ds41_block_sum256_f64(ss, red, sg, lane);
+        const double mean = __ddiv_rn(total, static_cast<double>(dim));
+        const double inv_rms = __ddiv_rn(1.0, sqrt(__dadd_rn(mean, static_cast<double>(eps))));
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t v = tid + i * 256u;
+            if (v < n_vec) {
+                const float4 wa = __ldg(w4 + (v << 1));
+                const float4 wb = __ldg(w4 + (v << 1) + 1u);
+                const float wf[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+                uint16_t ob[8];
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const double norm_v = __dmul_rn(static_cast<double>(xv[i][e]), inv_rms);
+                    const double scaled = __dmul_rn(norm_v, static_cast<double>(wf[e]));
+                    ob[e] = ds41_f2bf(static_cast<float>(scaled));
+                }
+                *reinterpret_cast<uint4*>(y_row + (v << 3)) = ds41_pack8_bf16(ob);
+            }
+        }
+        return;
+    }
 
     if (dim <= 8192u) {
         float xv[32];
@@ -277,13 +436,26 @@ __launch_bounds__(256)
 __global__ void ds41_mhc_init_streams(const uint16_t* __restrict__ embed,
                                       uint16_t* __restrict__ streams,
                                       uint32_t d_model) {
-    const uint32_t d = blockIdx.x * 256u + threadIdx.x;
     const uint32_t r = blockIdx.y;
-    if (d >= d_model) {
+    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    if (((d_model & 7u) == 0u) && ds41_is_16b_aligned(embed) && ds41_is_16b_aligned(streams)) {
+        const uint32_t n_vec = d_model >> 3;
+        if (idx >= n_vec) {
+            return;
+        }
+        const uint4 val = __ldg(reinterpret_cast<const uint4*>(embed + uint64_t(r) * d_model) + idx);
+        uint4* dst = reinterpret_cast<uint4*>(streams + uint64_t(r) * (4u * d_model));
+        dst[0u * n_vec + idx] = val;
+        dst[1u * n_vec + idx] = val;
+        dst[2u * n_vec + idx] = val;
+        dst[3u * n_vec + idx] = val;
         return;
     }
-    const uint16_t val = embed[uint64_t(r) * d_model + d];
-    const uint64_t base = uint64_t(r) * (4u * d_model) + d;
+    if (idx >= d_model) {
+        return;
+    }
+    const uint16_t val = embed[uint64_t(r) * d_model + idx];
+    const uint64_t base = uint64_t(r) * (4u * d_model) + idx;
     streams[base + 0u * d_model] = val;
     streams[base + 1u * d_model] = val;
     streams[base + 2u * d_model] = val;
@@ -303,19 +475,32 @@ __global__ void ds41_mhc_post_only(uint16_t* __restrict__ streams,
                                    uint32_t d_model,
                                    uint32_t tp_world,
                                    bool partials_f32) {
-    const uint32_t d = blockIdx.x * 256u + threadIdx.x;
     const uint32_t r = blockIdx.y;
-    if (d >= d_model) {
+    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    const bool vec_ok = ((d_model & 7u) == 0u) && ds41_is_16b_aligned(streams) &&
+                        ds41_is_16b_aligned(partials) && (tap_out == nullptr || ds41_is_16b_aligned(tap_out));
+    if (vec_ok) {
+        const uint32_t n_vec = d_model >> 3;
+        if (idx >= n_vec) {
+            return;
+        }
+        float x_out[4][8];
+        uint16_t x_out_bf[4][8];
+        ds41_mhc_post_vec8(streams, partials, prev_post, prev_comb, tap_out,
+                           r, idx, rows, d_model, tp_world, partials_f32, x_out, x_out_bf);
+        return;
+    }
+    if (idx >= d_model) {
         return;
     }
     float x_out[4];
     uint16_t x_out_bf[4];
     ds41_mhc_post_elem(streams, partials, prev_post, prev_comb, tap_out,
-                       r, d, rows, d_model, tp_world, partials_f32, x_out, x_out_bf);
+                       r, idx, rows, d_model, tp_world, partials_f32, x_out, x_out_bf);
 }
 
 // ============================================================================
-// 4. Fused post + optional tap + delayed pre collapse + RMSNorm
+// 4. Fused post + optional tap + delayed pre collapse + RMSNorm (vectorized uint4/float4)
 //    Used by mhc_site_only (DoPost=false), mhc_boundary_fused (DoPost=true),
 //    and mhc_final_boundary (DoPost=true, WriteHidden=true, UseFp64Norm=true).
 // ============================================================================
@@ -344,6 +529,104 @@ __global__ void ds41_mhc_post_collapse_norm(uint16_t* __restrict__ streams,
     const float* pre_r = (prev_pre != nullptr) ? (prev_pre + uint64_t(r) * 4u) : nullptr;
     const uint64_t s_base = uint64_t(r) * (4u * d_model);
     const uint64_t r_base = uint64_t(r) * d_model;
+
+    const bool vec_ok = (d_model <= 8192u) && ((d_model & 7u) == 0u) &&
+                        ds41_is_16b_aligned(streams) && ds41_is_16b_aligned(norm_w) && ds41_is_16b_aligned(u_out) &&
+                        (!DoPost || (ds41_is_16b_aligned(partials) && (tap_out == nullptr || ds41_is_16b_aligned(tap_out)))) &&
+                        (!WriteHidden || ds41_is_16b_aligned(hidden_out));
+    if (vec_ok) {
+        const uint32_t n_vec = d_model >> 3; // <= 1024 -> <= 4 uint4 chunks/thread
+        float cv[4][8];
+        AccT ss = AccT(0);
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t v = tid + i * 256u;
+            if (v < n_vec) {
+                float xs[4][8];
+                uint16_t xs_bf[4][8];
+                if constexpr (DoPost) {
+                    ds41_mhc_post_vec8(streams, partials, prev_post, prev_comb, tap_out,
+                                       r, v, rows, d_model, tp_world, partials_f32, xs, xs_bf);
+                } else {
+#pragma unroll
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        const uint4 q = *reinterpret_cast<const uint4*>(streams + s_base + uint64_t(s) * d_model + (v << 3));
+                        xs_bf[s][0] = static_cast<uint16_t>(q.x & 0xFFFFu);
+                        xs_bf[s][1] = static_cast<uint16_t>(q.x >> 16);
+                        xs_bf[s][2] = static_cast<uint16_t>(q.y & 0xFFFFu);
+                        xs_bf[s][3] = static_cast<uint16_t>(q.y >> 16);
+                        xs_bf[s][4] = static_cast<uint16_t>(q.z & 0xFFFFu);
+                        xs_bf[s][5] = static_cast<uint16_t>(q.z >> 16);
+                        xs_bf[s][6] = static_cast<uint16_t>(q.w & 0xFFFFu);
+                        xs_bf[s][7] = static_cast<uint16_t>(q.w >> 16);
+                        ds41_unpack8_bf16(q, xs[s]);
+                    }
+                }
+                uint16_t c_bf_arr[8];
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const float xe[4] = {xs[0][e], xs[1][e], xs[2][e], xs[3][e]};
+                    const uint16_t xbe[4] = {xs_bf[0][e], xs_bf[1][e], xs_bf[2][e], xs_bf[3][e]};
+                    const uint16_t c_bf = ds41_mhc_collapse_elem(xe, xbe, pre_r);
+                    c_bf_arr[e] = c_bf;
+                    const float cf = ds41_bf2f(c_bf);
+                    cv[i][e] = cf;
+                    if constexpr (UseFp64Norm) {
+                        const double cd = static_cast<double>(cf);
+                        ss = __dadd_rn(ss, __dmul_rn(cd, cd));
+                    } else {
+                        ss = fmaf(cf, cf, ss);
+                    }
+                }
+                if constexpr (WriteHidden) {
+                    *reinterpret_cast<uint4*>(hidden_out + r_base + (v << 3)) = ds41_pack8_bf16(c_bf_arr);
+                }
+            }
+        }
+
+        const float4* w4 = reinterpret_cast<const float4*>(norm_w);
+        if constexpr (UseFp64Norm) {
+            const double total = ds41_block_sum256_f64(ss, red, sg, lane);
+            const double inv_rms = __ddiv_rn(1.0, sqrt(__dadd_rn(__ddiv_rn(total, static_cast<double>(d_model)),
+                                                                  static_cast<double>(kRmsNormEps))));
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t v = tid + i * 256u;
+                if (v < n_vec) {
+                    const float4 wa = __ldg(w4 + (v << 1));
+                    const float4 wb = __ldg(w4 + (v << 1) + 1u);
+                    const float wf[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+                    uint16_t ob[8];
+#pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        const double val = __dmul_rn(__dmul_rn(static_cast<double>(cv[i][e]), inv_rms),
+                                                     static_cast<double>(wf[e]));
+                        ob[e] = ds41_f2bf(static_cast<float>(val));
+                    }
+                    *reinterpret_cast<uint4*>(u_out + r_base + (v << 3)) = ds41_pack8_bf16(ob);
+                }
+            }
+        } else {
+            const float total = ds41_block_sum256_f32(ss, red, sg, lane);
+            const float inv_rms = rsqrtf(__fadd_rn(__fdiv_rn(total, static_cast<float>(d_model)), kRmsNormEps));
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t v = tid + i * 256u;
+                if (v < n_vec) {
+                    const float4 wa = __ldg(w4 + (v << 1));
+                    const float4 wb = __ldg(w4 + (v << 1) + 1u);
+                    const float wf[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+                    uint16_t ob[8];
+#pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        ob[e] = ds41_f2bf(__fmul_rn(__fmul_rn(cv[i][e], inv_rms), wf[e]));
+                    }
+                    *reinterpret_cast<uint4*>(u_out + r_base + (v << 3)) = ds41_pack8_bf16(ob);
+                }
+            }
+        }
+        return;
+    }
 
     if (d_model <= 8192u) {
         float cv[32];
@@ -456,10 +739,6 @@ __global__ void ds41_mhc_post_collapse_norm(uint16_t* __restrict__ streams,
 
 // ============================================================================
 // 5. Next-site coefficient projection: grid = (24, rows), block = (256)
-//    Computes mix[m] = (z . fn[m]) * rsqrt(mean(z^2) + eps) and writes:
-//      m in [0, 4)  -> next_pre[r, m]
-//      m in [4, 8)  -> next_post[r, m - 4]
-//      m in [8, 24) -> next_comb[r, m - 8] (raw logits C^{(0)}, refined in-place by Sinkhorn20)
 // ============================================================================
 __launch_bounds__(256)
 __global__ void ds41_mhc_fn_proj(const uint16_t* __restrict__ streams,
@@ -484,9 +763,7 @@ __global__ void ds41_mhc_fn_proj(const uint16_t* __restrict__ streams,
     float dot = 0.0f;
     float ss = 0.0f;
 
-    const bool vec_ok = ((four_d & 7u) == 0u) &&
-                        ((reinterpret_cast<uintptr_t>(z_row) & 15u) == 0u) &&
-                        ((reinterpret_cast<uintptr_t>(fn_row) & 15u) == 0u);
+    const bool vec_ok = ((four_d & 7u) == 0u) && ds41_is_16b_aligned(z_row) && ds41_is_16b_aligned(fn_row);
     if (vec_ok) {
         const uint32_t n_vec = four_d >> 3;
         const uint4* z8 = reinterpret_cast<const uint4*>(z_row);
@@ -551,7 +828,6 @@ __global__ void ds41_mhc_fn_proj(const uint16_t* __restrict__ streams,
 
 // ============================================================================
 // 6. Exact 20-step Sinkhorn-Knopp on 4x4 comb logits in-place (contract §2.2)
-//    Grid = (rows), Block = (32). Lanes 0..15 hold M[i, j] with i = lane >> 2, j = lane & 3.
 // ============================================================================
 __launch_bounds__(32)
 __global__ void ds41_mhc_sinkhorn20(float* __restrict__ comb) {
@@ -565,7 +841,6 @@ __global__ void ds41_mhc_sinkhorn20(float* __restrict__ comb) {
 
     float v = (lane < 16u) ? c_row[lane] : 0.0f;
 
-    // Iteration 1: row-softmax + hc_eps, then col-norm (+ hc_eps)
     const float r0 = __shfl_sync(kFullMask, v, row_base + 0u);
     const float r1 = __shfl_sync(kFullMask, v, row_base + 1u);
     const float r2 = __shfl_sync(kFullMask, v, row_base + 2u);
@@ -590,7 +865,6 @@ __global__ void ds41_mhc_sinkhorn20(float* __restrict__ comb) {
         m = __fdiv_rn(m, __fadd_rn(csum, kHcEps));
     }
 
-    // Iterations 2..20 (19 times): row-norm (+ hc_eps) then col-norm (+ hc_eps)
 #pragma unroll
     for (uint32_t it = 1u; it < kHcSinkhornIters; ++it) {
         const float m0 = __shfl_sync(kFullMask, m, row_base + 0u);
@@ -658,7 +932,10 @@ Status mhc_init_streams(CudaStream& stream,
         return Status::Err(ErrorCode::InvalidArgument, "mhc_init_streams: buffer too small");
     }
     cudaStream_t s = static_cast<cudaStream_t>(stream.raw_stream());
-    ds41_mhc_init_streams<<<dim3(ceil_div(d_model, 256u), rows), dim3(256u), 0, s>>>(
+    const bool vec_ok = ((d_model & 7u) == 0u) && ((embed_bf16.dev_addr & 15u) == 0u) &&
+                        ((streams_bf16.dev_addr & 15u) == 0u);
+    const uint32_t work = vec_ok ? (d_model >> 3) : d_model;
+    ds41_mhc_init_streams<<<dim3(ceil_div(work, 256u), rows), dim3(256u), 0, s>>>(
         embed_bf16.dev_ptr<uint16_t>(), streams_bf16.dev_ptr<uint16_t>(), d_model);
     const cudaError_t err = cudaGetLastError();
     return (err == cudaSuccess) ? Status::Ok() : cuda_err(err, "mhc_init_streams");
@@ -693,7 +970,11 @@ Status mhc_post_only(CudaStream& stream,
         return Status::Err(ErrorCode::InvalidArgument, "mhc_post_only: tap_out_bf16 too small");
     }
     cudaStream_t s = static_cast<cudaStream_t>(stream.raw_stream());
-    ds41_mhc_post_only<<<dim3(ceil_div(d_model, 256u), rows), dim3(256u), 0, s>>>(
+    const bool vec_ok = ((d_model & 7u) == 0u) && ((streams_bf16.dev_addr & 15u) == 0u) &&
+                        ((gathered_partials.dev_addr & 15u) == 0u) &&
+                        (!tap_out_bf16.valid() || ((tap_out_bf16.dev_addr & 15u) == 0u));
+    const uint32_t work = vec_ok ? (d_model >> 3) : d_model;
+    ds41_mhc_post_only<<<dim3(ceil_div(work, 256u), rows), dim3(256u), 0, s>>>(
         streams_bf16.dev_ptr<uint16_t>(),
         gathered_partials.dev_ptr<void>(),
         prev_post_f32.dev_ptr<float>(),
