@@ -501,8 +501,10 @@ __global__ void ds41_exl3_mma_gemm_kernel(MmaGemmArgs p) {
             for (uint32_t h = 0u; h < 2u; ++h) {
                 const uint32_t rl = mi * 16u + g + 8u * h;
                 sc[mi][h]         = 1.0f;
-                if (kFp8 && rl < cnt) {
-                    sc[mi][h] = *reinterpret_cast<const float*>(arow + uint64_t(rl) * a_stride);
+                if constexpr (kFp8) {
+                    if (rl < cnt) {
+                        sc[mi][h] = *reinterpret_cast<const float*>(arow + uint64_t(rl) * a_stride);
+                    }
                 }
             }
         }
@@ -733,7 +735,15 @@ bool mma_fp8_available() noexcept {
         (void)cudaGetLastError();
         return false;
     }
-    return major * 10 + minor >= 89;
+    if (major * 10 + minor < 89) {
+        return false;
+    }
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, mma::ds41_exl3_mma_gemm_kernel<5u, true>) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return attr.binaryVersion >= 89 || attr.ptxVersion >= 89;
 }
 
 uint32_t mma_fp8_max_k() noexcept {
