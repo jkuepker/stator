@@ -56,6 +56,10 @@ struct BundleLoadOptions {
     bool     prefault_unwired       = false;  // pre-fault the unwired slab instead of madvise(MADV_RANDOM)
     bool     allow_direct_io        = true;   // attempt O_DIRECT for the wired slab (Linux)
     uint64_t bounce_bytes           = kWiredBounceBytes;  // wired streaming chunk (rounded down to 4 KiB)
+    // Optional EXTERNAL unwired slab (e.g. a local-NVMe table kept beside a wired-only bundle): the whole file is
+    // demand-mapped read-only (mmap PROT_READ + MAP_PRIVATE, MADV_RANDOM or prefault_unwired) and never wired.
+    // Empty = none. A missing / empty / non-regular file fails the load. Kept LAST so aggregate init stays valid.
+    std::string external_unwired_path{};
 };
 
 struct BundleLoadStats {
@@ -110,6 +114,18 @@ public:
     BufferView wired_slice(uint64_t rel_offset, uint64_t byte_len) const noexcept;
     BufferView unwired_slice(uint64_t rel_offset, uint64_t byte_len) const noexcept;
 
+    // External unwired slab (BundleLoadOptions::external_unwired_path). When the bundle has NO internal unwired slab
+    // (unwired_data_bytes == 0) the external mapping IS the unwired slab, so unwired_host_ptr() / unwired_data_ptr() /
+    // unwired_mapped_bytes() / unwired_slice() serve it too. When the bundle also has an internal unwired slab, the
+    // external file is held separately and ONLY the external_unwired_* accessors reach it (the unwired_* accessors keep
+    // serving the internal slab). Descriptors never reference the external file (kTensorUnwired still requires an
+    // internal slab). release_wired() leaves it untouched.
+    bool               has_external_unwired() const noexcept { return has_external_; }
+    const std::string& external_unwired_path() const noexcept { return external_path_; }
+    const void*        external_unwired_ptr() const noexcept { return external_slab().ptr; }
+    uint64_t           external_unwired_bytes() const noexcept { return external_slab().len; }
+    BufferView         external_unwired_slice(uint64_t rel_offset, uint64_t byte_len) const noexcept;
+
     // Frees the WIRED slab (device allocation, host block or mmap) once a consumer has copied everything it still
     // needs out of it (e.g. per-rank TP shards). Every wired TensorEntry keeps its descriptor but its data / aux views
     // are reset to empty, so find_tensor never hands out a dangling view; wired_mapped_bytes() becomes 0 and
@@ -139,12 +155,18 @@ private:
     void       release() noexcept;
     static void free_slab(Slab* s) noexcept;
     BufferView slice(const Slab& slab, bool unwired, uint64_t rel_offset, uint64_t byte_len) const noexcept;
+    // Slab holding the external file: unwired_ when it doubles as the unwired slab, else ext_unwired_.
+    const Slab& external_slab() const noexcept { return external_is_unwired_ ? unwired_ : ext_unwired_; }
 
     StatorHeader             header_ = {};
     BundleInfo               info_;
     BundleLoadStats          stats_;
     Slab                     wired_;
     Slab                     unwired_;
+    Slab                     ext_unwired_;                // external file when an internal unwired slab exists
+    std::string              external_path_;
+    bool                     has_external_         = false;
+    bool                     external_is_unwired_  = false;  // external mapping lives in unwired_ (single owner)
     CudaBuffer               wired_dev_;  // backing allocation when wired_.mode == DeviceBuffer
     bool                     wired_released_ = false;  // release_wired() ran (wired views are empty)
     std::vector<TensorEntry> tensors_;

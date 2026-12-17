@@ -355,6 +355,9 @@ void BundleMmap::release() noexcept {
 
     free_slab(&wired_);
     free_slab(&unwired_);
+    free_slab(&ext_unwired_);
+    has_external_ = false;
+    external_is_unwired_ = false;
 }
 
 void BundleMmap::free_slab(Slab* s) noexcept {
@@ -413,6 +416,11 @@ BufferView BundleMmap::wired_slice(uint64_t rel_offset, uint64_t byte_len) const
 
 BufferView BundleMmap::unwired_slice(uint64_t rel_offset, uint64_t byte_len) const noexcept {
     return slice(unwired_, /*unwired=*/true, rel_offset, byte_len);
+}
+
+BufferView BundleMmap::external_unwired_slice(uint64_t rel_offset, uint64_t byte_len) const noexcept {
+    if (!has_external_) return BufferView{};
+    return slice(external_slab(), /*unwired=*/true, rel_offset, byte_len);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -500,19 +508,20 @@ Status BundleMmap::load(const std::string& path, CudaDevice* device, const Bundl
         b->tensors_.push_back(e);
     }
 
-    // Demand-paged read-only mapping of [file_off, +len) (offset rounded down to the OS page size).
-    auto map_slab = [&](uint64_t file_off, uint64_t len, Slab* slab, const char* what) -> Status {
+    // Demand-paged read-only mapping of [file_off, +len) of `map_fd` (offset rounded down to the OS page size).
+    auto map_slab = [&](int map_fd, const std::string& map_path, uint64_t file_off, uint64_t len, Slab* slab,
+                        const char* what) -> Status {
         const uint64_t page    = os_page_size();
         const uint64_t aligned = file_off & ~(page - 1);
         const uint64_t delta   = file_off - aligned;
         if (len > UINT64_MAX - delta || len + delta > static_cast<uint64_t>(SIZE_MAX)) {
-            return fmt_err(path, std::string(what) + " too large to map");
+            return fmt_err(map_path, std::string(what) + " too large to map");
         }
         const uint64_t map_len = len + delta;
-        void* p = ::mmap(nullptr, static_cast<size_t>(map_len), PROT_READ, MAP_PRIVATE, fd.get(),
+        void* p = ::mmap(nullptr, static_cast<size_t>(map_len), PROT_READ, MAP_PRIVATE, map_fd,
                          static_cast<off_t>(aligned));
         if (p == MAP_FAILED) {
-            return io_err(path, std::string("mmap failed for the ") + what);
+            return io_err(map_path, std::string("mmap failed for the ") + what);
         }
         slab->mode     = SlabMode::Mmap;
         slab->map_base = p;
@@ -520,6 +529,20 @@ Status BundleMmap::load(const std::string& path, CudaDevice* device, const Bundl
         slab->ptr      = static_cast<uint8_t*>(p) + delta;
         slab->len      = len;
         return Status::Ok();
+    };
+
+    // Pre-fault the slab or hint random access so the kernel can reclaim cold pages under memory pressure.
+    auto advise_unwired = [&](const Slab& slab) {
+        if (opts.prefault_unwired) {
+            (void)::madvise(slab.map_base, static_cast<size_t>(slab.map_len), MADV_WILLNEED);
+            const auto* bytes = static_cast<const volatile uint8_t*>(slab.ptr);
+            const uint64_t step = os_page_size();
+            uint8_t acc = 0;
+            for (uint64_t off = 0; off < slab.len; off += step) acc = static_cast<uint8_t>(acc ^ bytes[off]);
+            g_prefault_sink = acc;
+        } else {
+            (void)::madvise(slab.map_base, static_cast<size_t>(slab.map_len), MADV_RANDOM);
+        }
     };
 
     // 3. Wired slab: stream (O_DIRECT -> bounce -> device) or demand-map.
@@ -538,25 +561,42 @@ Status BundleMmap::load(const std::string& path, CudaDevice* device, const Bundl
                 b->wired_.mode = SlabMode::HostBuffer;
             }
         } else {
-            st = map_slab(b->info_.wired_data_offset, wired_bytes, &b->wired_, "wired slab");
+            st = map_slab(fd.get(), path, b->info_.wired_data_offset, wired_bytes, &b->wired_, "wired slab");
             if (!st.ok()) return st;
         }
     }
 
     // 4. Unwired slab: demand-paged, reclaimable, never wired.
     if (unwired_bytes > 0) {
-        st = map_slab(b->info_.unwired_data_offset, unwired_bytes, &b->unwired_, "unwired slab");
+        st = map_slab(fd.get(), path, b->info_.unwired_data_offset, unwired_bytes, &b->unwired_, "unwired slab");
         if (!st.ok()) return st;
-        if (opts.prefault_unwired) {
-            (void)::madvise(b->unwired_.map_base, static_cast<size_t>(b->unwired_.map_len), MADV_WILLNEED);
-            const auto* bytes = static_cast<const volatile uint8_t*>(b->unwired_.ptr);
-            const uint64_t step = os_page_size();
-            uint8_t acc = 0;
-            for (uint64_t off = 0; off < unwired_bytes; off += step) acc = static_cast<uint8_t>(acc ^ bytes[off]);
-            g_prefault_sink = acc;
-        } else {
-            (void)::madvise(b->unwired_.map_base, static_cast<size_t>(b->unwired_.map_len), MADV_RANDOM);
+        advise_unwired(b->unwired_);
+    }
+
+    // 4b. External unwired slab (separate file): the whole file, demand-paged read-only. It becomes the unwired slab
+    //     itself when the bundle has none (single owner => no double munmap), else it is held in ext_unwired_.
+    if (!opts.external_unwired_path.empty()) {
+        const std::string& epath = opts.external_unwired_path;
+        Fd efd(::open(epath.c_str(), O_RDONLY | O_CLOEXEC));
+        if (efd.get() < 0) return io_err(epath, "failed to open external unwired file");
+        struct stat esb{};
+        if (::fstat(efd.get(), &esb) != 0) return io_err(epath, "fstat failed on external unwired file");
+        if (!S_ISREG(esb.st_mode)) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               "external unwired path is not a regular file (" + epath + ")");
         }
+        if (esb.st_size <= 0) {
+            return Status::Err(ErrorCode::InvalidArgument, "external unwired file is empty (" + epath + ")");
+        }
+        const bool as_unwired = (unwired_bytes == 0);
+        Slab* target = as_unwired ? &b->unwired_ : &b->ext_unwired_;
+        st = map_slab(efd.get(), epath, 0, static_cast<uint64_t>(esb.st_size), target, "external unwired slab");
+        if (!st.ok()) return st;
+        advise_unwired(*target);
+        b->has_external_        = true;
+        b->external_is_unwired_ = as_unwired;
+        b->external_path_       = epath;
+        // efd closes here: the mapping stays valid after the descriptor is closed.
     }
 
     // 5. Bind every tensor's data / aux view into its slab.
