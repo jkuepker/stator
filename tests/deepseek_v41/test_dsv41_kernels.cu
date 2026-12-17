@@ -91,13 +91,13 @@ inline float rbf(float f) {
 inline uint16_t f2h(float f) {
     __half h = __float2half_rn(f);
     uint16_t u = 0;
-    std::memcpy(&u, &h, 2);
+    std::memcpy(&u, static_cast<const void*>(&h), 2);
     return u;
 }
 
 inline float h2f(uint16_t u) {
     __half h;
-    std::memcpy(&h, &u, 2);
+    std::memcpy(static_cast<void*>(&h), &u, 2);
     return __half2float(h);
 }
 
