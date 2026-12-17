@@ -160,7 +160,7 @@ __global__ void ds41_moe_route_sqrtsoftplus(const uint16_t* __restrict__ x,
                                             uint32_t num_experts,
                                             uint32_t top_k,
                                             float scaling_factor) {
-    __shared__ uint16_t s_x[kRouteMaxSmemK];
+    __shared__ __align__(16) uint16_t s_x[kRouteMaxSmemK];
     __shared__ float s_scores[kRouteMaxSmemExperts];
     __shared__ float s_choice[kRouteMaxSmemExperts];
     __shared__ uint8_t s_used[kRouteMaxSmemExperts];

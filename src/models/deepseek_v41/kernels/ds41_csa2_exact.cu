@@ -243,6 +243,7 @@ __device__ __forceinline__ float ds41_idx_score_key_warp(const uint16_t* q_smem,
     }
     const float relu_d = fmaxf(__fmul_rn(dot, kInvSqrt128), 0.0f);
     const float term = __fmul_rn(__fmul_rn(w_smem[lane], kInvSqrt32), relu_d);
+    __syncwarp(); // ensure all lanes finish reading k_smem_warp before caller reuses it
     return ds41_warp_sum_f32(term);
 }
 
@@ -456,6 +457,9 @@ __global__ void ds41_csa2_compress_and_store(const float* __restrict__ kv_c,
     const uint32_t d1 = tid + 256u;
     float p0;
     float p1;
+    // Note: updates carry_f32 to the final row (rows - 1) of this call. For speculative open-verify
+    // with partial acceptance (0..a committed, a < rows - 1), the engine snapshots carry_f32 or
+    // commits [kv_c[a] | sc_c[a]] into carry_f32 on commit_open(a + 1) to preserve G1 parity.
     if (compress_ratio == 2u) {
         const float* ka_ptr = (r == 0u) ? carry : (kv_c + uint64_t(r - 1u) * kHeadDim);
         const float* sa_ptr = (r == 0u) ? (carry + kHeadDim) : (sc_c + uint64_t(r - 1u) * kHeadDim);
@@ -732,8 +736,8 @@ __global__ void ds41_idx_select_full(const uint16_t* __restrict__ q_idx,
                 } else {
                     const uint32_t j0 = b * kCandBlockSize;
                     const uint32_t j1 = (j0 + kCandBlockSize < n_vis) ? (j0 + kCandBlockSize) : n_vis;
-                    bsc = row_scores[j0];
-                    for (uint32_t j = j0 + 1u; j < j1; ++j) {
+                    bsc = __uint_as_float(0xFF800000u);
+                    for (uint32_t j = j0; j < j1; ++j) {
                         bsc = fmaxf(bsc, row_scores[j]);
                     }
                 }
@@ -1102,6 +1106,7 @@ __global__ void ds41_csa2_attention_exact(const uint16_t* __restrict__ q_bf16,
                 }
             }
             __syncthreads();
+            const bool done = (s_cursor >= kIndexTopK);
             uint32_t valid_cnt = 0u;
 #pragma unroll
             for (uint32_t ki = 0u; ki < kBK; ++ki) {
@@ -1118,7 +1123,7 @@ __global__ void ds41_csa2_attention_exact(const uint16_t* __restrict__ q_bf16,
             __syncthreads();
             process_batch(valid_cnt);
             __syncthreads();
-            if (s_cursor >= kIndexTopK) {
+            if (done) {
                 break;
             }
         }
@@ -1269,7 +1274,9 @@ Status csa2_compress_and_store(CudaStream& stream,
         idx_wk_f16.size < uint64_t(kIndexHeadDim) * kHeadDim * sizeof(uint16_t) ||
         idx_knorm_f32.size < kIndexHeadDim * sizeof(float) ||
         inv_freq_f32.size < 32u * sizeof(float) ||
-        positions_i32.size < uint64_t(rows) * sizeof(int32_t)) {
+        positions_i32.size < uint64_t(rows) * sizeof(int32_t) ||
+        comp_kv_pool_u8.size < kKvRecordBytes ||
+        ikeys_bf16.size < kIndexHeadDim * sizeof(uint16_t)) {
         return Status::Err(ErrorCode::InvalidArgument, "csa2_compress_and_store: buffer too small");
     }
     if (compress_ratio == 2u &&
@@ -1296,6 +1303,9 @@ Status csa2_compress_and_store(CudaStream& stream,
         return cuda_err(err, "csa2_compress_and_store");
     }
 
+    // Note: updates carry_f32 to the final row (rows - 1) of this call. For speculative open-verify
+    // with partial acceptance (0..a committed, a < rows - 1), the engine snapshots carry_f32 or
+    // commits [kv_c[a] | sc_c[a]] into carry_f32 on commit_open(a + 1) to preserve G1 parity.
     if (compress_ratio == 2u) {
         const uint64_t last_off = uint64_t(rows - 1u) * kHeadDim;
         ds41_csa2_update_carry<<<dim3(1u), dim3(512u), 0, s>>>(
@@ -1434,6 +1444,10 @@ Status csa2_attention(CudaStream& stream,
     if (swa_ring_size == 0u || !q_bf16.valid() || !swa_ring_u8.valid() ||
         !attn_sink_f32.valid() || !inv_freq_f32.valid() || !positions_i32.valid() || !out_bf16.valid()) {
         return Status::Err(ErrorCode::InvalidArgument, "csa2_attention: invalid argument");
+    }
+    if (!non_causal_block && (uint64_t(rows) + (kSlidingWindow - 1u) > uint64_t(swa_ring_size))) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "csa2_attention: rows + kSlidingWindow - 1 exceeds swa_ring_size (ring wraparound)");
     }
     if (q_bf16.size < uint64_t(rows) * local_heads * kHeadDim * sizeof(uint16_t) ||
         out_bf16.size < uint64_t(rows) * local_heads * kHeadDim * sizeof(uint16_t) ||

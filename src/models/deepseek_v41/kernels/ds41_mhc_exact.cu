@@ -213,9 +213,9 @@ inline Status infer_d_for_post(const BufferView& streams_bf16,
 // 1. Exact FP64-accumulation RMSNorm (contract §2.3)
 // ============================================================================
 __launch_bounds__(256)
-__global__ void ds41_rmsnorm_fp64(const uint16_t* __restrict__ x,
+__global__ void ds41_rmsnorm_fp64(const uint16_t* x,
                                   const float* __restrict__ w,
-                                  uint16_t* __restrict__ y,
+                                  uint16_t* y,
                                   uint32_t dim,
                                   float eps) {
     __shared__ double red[8];

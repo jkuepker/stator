@@ -200,6 +200,7 @@ __global__ void ds41_csa2_attention_prefill(const uint16_t* __restrict__ q_bf16,
                 }
             }
             __syncthreads();
+            const bool done = (s_cursor >= kIndexTopK);
             uint32_t valid_cnt = 0u;
 #pragma unroll
             for (uint32_t ki = 0u; ki < kBK; ++ki) {
@@ -216,7 +217,7 @@ __global__ void ds41_csa2_attention_prefill(const uint16_t* __restrict__ q_bf16,
             __syncthreads();
             process_batch(valid_cnt);
             __syncthreads();
-            if (s_cursor >= kIndexTopK) {
+            if (done) {
                 break;
             }
         }
@@ -284,6 +285,10 @@ Status launch_csa2_attention_prefill(CudaStream& stream,
                                      bool non_causal_block,
                                      int32_t block_start_pos,
                                      uint32_t block_len) {
+    if (!non_causal_block && (uint64_t(rows) + (kSlidingWindow - 1u) > uint64_t(swa_ring_size))) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "csa2_attention_prefill: rows + kSlidingWindow - 1 exceeds swa_ring_size");
+    }
     const bool use_comp = comp_kv_pool_u8.valid() && topk_pos_i32.valid();
     cudaStream_t s = static_cast<cudaStream_t>(stream.raw_stream());
     const dim3 grid(ceil_div(local_heads, 8u), rows);

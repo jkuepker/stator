@@ -78,7 +78,8 @@ __device__ __forceinline__ float ds41_block_sum256_f32(float v, float* red, uint
 
 // ============================================================================
 // 1. Engram 264 B FP8_E4M3FN + 8 UE8M0 Record Dequantization (§5.3)
-//    raw_u8 [rows, 24, 264] -> out_bf16 [rows, 6144]. Grid = (24, rows), Block = (256).
+//    raw_u8 [rows, 24, 264] (per-row cols 0..11 from rank 0 followed by cols 12..23 from rank 1
+//    after TP=2 AllGather) -> out_bf16 [rows, 6144]. Grid = (24, rows), Block = (256).
 // ============================================================================
 __launch_bounds__(256)
 __global__ void ds41_engram_dequant_rows(const uint8_t* __restrict__ raw_u8,

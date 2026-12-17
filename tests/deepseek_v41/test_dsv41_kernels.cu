@@ -322,14 +322,19 @@ void test_gpu_rmsnorm_and_mhc(GpuCtx& g) {
             }
         }
 
-        // G0 bitwise check: row 3 in R=6 == row 3 in R=1
+        // G0 bitwise check: row 3 in R=6 == row 3 in R=1, plus in-place x == y check
         constexpr uint32_t kCheckRow = 3u;
         CHECK_ST(rmsnorm_fp64_exact(*g.stream, x.view(kCheckRow * dim * 2u, dim * 2u),
                                     w.view(0, dim * 4u), y_single.view(0, dim * 2u), 1u, dim, kRmsNormEps));
+        auto x_inplace = g.alloc<uint16_t>(dim);
+        std::memcpy(ptr<uint16_t>(x_inplace), ptr<uint16_t>(x) + kCheckRow * dim, dim * 2u);
+        CHECK_ST(rmsnorm_fp64_exact(*g.stream, x_inplace.view(0, dim * 2u),
+                                    w.view(0, dim * 4u), x_inplace.view(0, dim * 2u), 1u, dim, kRmsNormEps));
         g.sync();
         const bool g0_ok = (std::memcmp(ptr<uint16_t>(y_batch) + kCheckRow * dim,
-                                        ptr<uint16_t>(y_single), dim * 2u) == 0);
-        report(max_err <= 2e-2 && g0_ok, "rmsnorm_fp64_exact dim=%u max_err=%.3e g0_bit_exact=%d",
+                                        ptr<uint16_t>(y_single), dim * 2u) == 0) &&
+                           (std::memcmp(ptr<uint16_t>(x_inplace), ptr<uint16_t>(y_single), dim * 2u) == 0);
+        report(max_err <= 2e-2 && g0_ok, "rmsnorm_fp64_exact dim=%u max_err=%.3e g0_and_inplace_exact=%d",
                dim, max_err, int(g0_ok));
     }
 
@@ -391,21 +396,72 @@ void test_gpu_rmsnorm_and_mhc(GpuCtx& g) {
                            post0.view(0, R * 16u), comb0.view(0, R * 64u), R));
     g.sync();
 
-    // Check Sinkhorn-20 doubly-stochastic property on comb0
+    // Check Sinkhorn-20 doubly-stochastic property + standalone CPU oracle for pre0/post0/comb0
     float max_sink_err = 0.0f;
+    float max_coef_err = 0.0f;
     for (uint32_t r = 0u; r < R; ++r) {
+        double ss_z = 0.0;
+        for (uint32_t k = 0u; k < fourD; ++k) {
+            const double zv = bf2f(ptr<uint16_t>(streams_a)[r * fourD + k]);
+            ss_z += zv * zv;
+        }
+        const double rinv = 1.0 / std::sqrt(ss_z / static_cast<double>(fourD) + static_cast<double>(kRmsNormEps));
+        float mix[kHcMixDim];
+        for (uint32_t m = 0u; m < kHcMixDim; ++m) {
+            double dot = 0.0;
+            for (uint32_t k = 0u; k < fourD; ++k) {
+                dot += static_cast<double>(bf2f(ptr<uint16_t>(streams_a)[r * fourD + k])) *
+                       static_cast<double>(ptr<float>(fn)[m * fourD + k]);
+            }
+            mix[m] = static_cast<float>(dot * rinv);
+        }
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const float exp_pre = sigmoid_f32(mix[i] * ptr<float>(scale)[0] + ptr<float>(base)[i]) + kHcEps;
+            const float exp_post = kHcPostAlpha * sigmoid_f32(mix[4u + i] * ptr<float>(scale)[1] + ptr<float>(base)[4u + i]);
+            max_coef_err = std::max(max_coef_err, std::fabs(ptr<float>(pre0)[r * 4u + i] - exp_pre));
+            max_coef_err = std::max(max_coef_err, std::fabs(ptr<float>(post0)[r * 4u + i] - exp_post));
+        }
+        // Standalone CPU 20-step Sinkhorn-Knopp oracle
+        float M[4][4];
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            float rmax = -1e30f;
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                M[i][j] = mix[8u + i * 4u + j] * ptr<float>(scale)[2] + ptr<float>(base)[8u + i * 4u + j];
+                rmax = std::max(rmax, M[i][j]);
+            }
+            float esum = 0.0f;
+            for (uint32_t j = 0u; j < 4u; ++j) { M[i][j] = std::exp(M[i][j] - rmax); esum += M[i][j]; }
+            for (uint32_t j = 0u; j < 4u; ++j) M[i][j] = M[i][j] / esum + kHcEps;
+        }
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            float cs = M[0][j] + M[1][j] + M[2][j] + M[3][j] + kHcEps;
+            for (uint32_t i = 0u; i < 4u; ++i) M[i][j] /= cs;
+        }
+        for (uint32_t it = 1u; it < kHcSinkhornIters; ++it) {
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                float rs = M[i][0] + M[i][1] + M[i][2] + M[i][3] + kHcEps;
+                for (uint32_t j = 0u; j < 4u; ++j) M[i][j] /= rs;
+            }
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                float cs = M[0][j] + M[1][j] + M[2][j] + M[3][j] + kHcEps;
+                for (uint32_t i = 0u; i < 4u; ++i) M[i][j] /= cs;
+            }
+        }
         const float* c = ptr<float>(comb0) + r * 16u;
         for (uint32_t i = 0u; i < 4u; ++i) {
             float rs = 0.0f, cs = 0.0f;
             for (uint32_t j = 0u; j < 4u; ++j) {
                 rs += c[i * 4u + j];
                 cs += c[j * 4u + i];
+                max_coef_err = std::max(max_coef_err, std::fabs(c[i * 4u + j] - M[i][j]));
             }
             max_sink_err = std::max(max_sink_err, std::fabs(rs - 1.0f));
             max_sink_err = std::max(max_sink_err, std::fabs(cs - 1.0f));
         }
     }
-    report(max_sink_err < 1e-4f, "mhc_site_only Sinkhorn-20 doubly-stochastic err=%.3e", max_sink_err);
+    report(max_sink_err < 1e-4f && max_coef_err < 1e-4f,
+           "mhc_site_only CPU oracle (pre/post/Sinkhorn-20 comb) err=%.3e doubly_stoch_err=%.3e",
+           max_coef_err, max_sink_err);
 
     // Copy streams_a -> streams_b, compare (mhc_post_only + mhc_site_only) vs mhc_boundary_fused BIT-EXACT!
     std::memcpy(ptr<uint16_t>(streams_b), ptr<uint16_t>(streams_a), R * fourD * 2u);
@@ -805,6 +861,63 @@ void test_gpu_csa2(GpuCtx& g) {
                              (std::memcmp(ptr<uint16_t>(ik_batch), ptr<uint16_t>(ik_serial), 4u * 128u * 2u) == 0) &&
                              (std::memcmp(ptr<float>(carry_batch), ptr<float>(carry_serial), 1024u * 4u) == 0);
         report(g0_comp, "csa2_compress_and_store(ratio=2) G0 batch-8 == 8x serial-1 bit-exact");
+
+        // Odd-start (pos0=1 using prior carry) + partial-acceptance carry commit (M2 pattern: R=6 verify,
+        // accept a=2 rows 0..2, commit carry from unmutated kv_c[2]|sc_c[2], verify next odd row 3 matches serial!)
+        auto carry_verify = g.alloc<float>(1024u);
+        auto carry_ref = g.alloc<float>(1024u);
+        for (uint32_t i = 0u; i < 1024u; ++i) {
+            const float v = nd(rng);
+            ptr<float>(carry_verify)[i] = v;
+            ptr<float>(carry_ref)[i] = v;
+        }
+        std::vector<float> kv_c_orig(R * 512u), sc_c_orig(R * 512u);
+        std::memcpy(kv_c_orig.data(), ptr<float>(kv_c), R * 512u * 4u);
+        std::memcpy(sc_c_orig.data(), ptr<float>(sc_c), R * 512u * 4u);
+
+        auto pos_odd = g.alloc<int32_t>(R);
+        for (uint32_t r = 0u; r < R; ++r) ptr<int32_t>(pos_odd)[r] = static_cast<int32_t>(1u + r); // pos 1..8
+        auto comp_v = g.alloc<uint8_t>(8u * kKvRecordBytes, 0u);
+        auto ik_v = g.alloc<uint16_t>(8u * 128u, 0u);
+        auto comp_r = g.alloc<uint8_t>(8u * kKvRecordBytes, 0u);
+        auto ik_r = g.alloc<uint16_t>(8u * 128u, 0u);
+
+        // Speculative verify of 6 rows (pos 1..6) using scratch carry, then accept a=2 (rows 0..2 = pos 1,2,3)
+        // and commit carry = [kv_c[2] | sc_c[2]], then decode next row (pos 4, 5)
+        auto carry_scratch = g.alloc<float>(1024u);
+        std::memcpy(ptr<float>(carry_scratch), ptr<float>(carry_verify), 1024u * 4u);
+        CHECK_ST(csa2_compress_and_store(*g.stream, kv_c.view(0, 6u * 512u * 4u), sc_c.view(0, 6u * 512u * 4u),
+                                         carry_scratch.view(0, 1024u * 4u), cnorm.view(0, 512u * 4u),
+                                         wk.view(0, 128u * 512u * 2u), knorm.view(0, 128u * 4u),
+                                         d_inv_yarn.view(0, 128u), pos_odd.view(0, 6u * 4u),
+                                         comp_v.view(0, 8u * kKvRecordBytes), ik_v.view(0, 8u * 128u * 2u), 6u, 2u));
+        g.sync();
+        // Verify kv_c / sc_c were NOT mutated, commit row a=2 (pos=3) into carry_verify, then run rows 3..4 (pos 4,5)
+        const bool inputs_unmutated = (std::memcmp(ptr<float>(kv_c), kv_c_orig.data(), R * 512u * 4u) == 0) &&
+                                      (std::memcmp(ptr<float>(sc_c), sc_c_orig.data(), R * 512u * 4u) == 0);
+        std::memcpy(ptr<float>(carry_verify), ptr<float>(kv_c) + 2u * 512u, 512u * 4u);
+        std::memcpy(ptr<float>(carry_verify) + 512u, ptr<float>(sc_c) + 2u * 512u, 512u * 4u);
+        CHECK_ST(csa2_compress_and_store(*g.stream, kv_c.view(3u * 512u * 4u, 2u * 512u * 4u),
+                                         sc_c.view(3u * 512u * 4u, 2u * 512u * 4u),
+                                         carry_verify.view(0, 1024u * 4u), cnorm.view(0, 512u * 4u),
+                                         wk.view(0, 128u * 512u * 2u), knorm.view(0, 128u * 4u),
+                                         d_inv_yarn.view(0, 128u), pos_odd.view(3u * 4u, 2u * 4u),
+                                         comp_v.view(0, 8u * kKvRecordBytes), ik_v.view(0, 8u * 128u * 2u), 2u, 2u));
+        // Serial reference over pos 1..5
+        for (uint32_t r = 0u; r < 5u; ++r) {
+            CHECK_ST(csa2_compress_and_store(*g.stream, kv_c.view(r * 512u * 4u, 512u * 4u),
+                                             sc_c.view(r * 512u * 4u, 512u * 4u),
+                                             carry_ref.view(0, 1024u * 4u), cnorm.view(0, 512u * 4u),
+                                             wk.view(0, 128u * 512u * 2u), knorm.view(0, 128u * 4u),
+                                             d_inv_yarn.view(0, 128u), pos_odd.view(r * 4u, 4u),
+                                             comp_r.view(0, 8u * kKvRecordBytes), ik_r.view(0, 8u * 128u * 2u), 1u, 2u));
+        }
+        g.sync();
+        // Slots j = 0 (pos 1), j = 1 (pos 3), j = 2 (pos 5) must be bit-identical
+        const bool odd_partial_ok = inputs_unmutated &&
+                                    (std::memcmp(ptr<uint8_t>(comp_v), ptr<uint8_t>(comp_r), 3u * kKvRecordBytes) == 0) &&
+                                    (std::memcmp(ptr<uint16_t>(ik_v), ptr<uint16_t>(ik_r), 3u * 128u * 2u) == 0);
+        report(odd_partial_ok, "csa2_compress_and_store odd-start + M2 partial-accept carry rollback bit-exact");
     }
 
     // 3d. csa2_lightning_indexer: full scan + Layer-20 newest-block +inf pin + reindex + streaming equivalence
@@ -857,23 +970,44 @@ void test_gpu_csa2(GpuCtx& g) {
 
         const bool stream_eq = (std::memcmp(ptr<int32_t>(topk_a), ptr<int32_t>(topk_b), R * 512u * 4u) == 0) &&
                                (std::memcmp(ptr<int32_t>(cands_a), ptr<int32_t>(cands_b), R * 2048u * 4u) == 0);
-        // Verify newest block 2062 is pinned and sits at cands_a[0, 2047] (ascending sorted!)
-        const bool pinned_ok = (ptr<int32_t>(cands_a)[2047] == static_cast<int32_t>(last_blk));
-        bool asc_ok = true;
-        for (uint32_t i = 1u; i < 512u; ++i) {
-            if (ptr<int32_t>(topk_a)[i] <= ptr<int32_t>(topk_a)[i - 1u]) asc_ok = false;
+        // Verify exact CPU oracle for top-512 positions and top-2048 blocks (incl. newest block 2062 pin & tie-break)
+        std::vector<std::pair<double, int32_t>> cpu_pos(NVis);
+        const uint32_t nb = (NVis + kCandBlockSize - 1u) / kCandBlockSize;
+        std::vector<std::pair<double, int32_t>> cpu_blk(nb, {-std::numeric_limits<double>::infinity(), 0});
+        for (uint32_t j = 0u; j < NVis; ++j) {
+            const float kv0 = bf2f(ptr<uint16_t>(ik)[j * kIndexHeadDim]);
+            const double sc = 32.0 * (1.0 / std::sqrt(32.0)) * std::max(0.0, static_cast<double>(kv0) / std::sqrt(128.0));
+            cpu_pos[j] = {sc, static_cast<int32_t>(j)};
+            const uint32_t b = j / kCandBlockSize;
+            cpu_blk[b].second = static_cast<int32_t>(b);
+            cpu_blk[b].first = std::max(cpu_blk[b].first, sc);
         }
-        for (uint32_t i = 1u; i < 2048u; ++i) {
-            if (ptr<int32_t>(cands_a)[i] <= ptr<int32_t>(cands_a)[i - 1u]) asc_ok = false;
-        }
+        cpu_blk[last_blk].first = std::numeric_limits<double>::infinity();
+        auto cmp_desc = [](const std::pair<double, int32_t>& a, const std::pair<double, int32_t>& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        };
+        std::sort(cpu_pos.begin(), cpu_pos.end(), cmp_desc);
+        std::vector<int32_t> exp_top512(kIndexTopK);
+        for (uint32_t i = 0u; i < kIndexTopK; ++i) exp_top512[i] = cpu_pos[i].second;
+        std::sort(exp_top512.begin(), exp_top512.end());
+
+        std::sort(cpu_blk.begin(), cpu_blk.end(), cmp_desc);
+        std::vector<int32_t> exp_cands(kCandTopKBlocks);
+        for (uint32_t i = 0u; i < kCandTopKBlocks; ++i) exp_cands[i] = cpu_blk[i].second;
+        std::sort(exp_cands.begin(), exp_cands.end());
+
+        const bool cpu_top512_ok = (std::memcmp(ptr<int32_t>(topk_a), exp_top512.data(), kIndexTopK * 4u) == 0);
+        const bool cpu_cands_ok = (std::memcmp(ptr<int32_t>(cands_a), exp_cands.data(), kCandTopKBlocks * 4u) == 0);
         // Row 1 fast path: 0..200 then -1
         bool row1_ok = true;
         for (uint32_t i = 0u; i < 512u; ++i) {
             const int32_t exp_p = (i < 201u) ? static_cast<int32_t>(i) : -1;
             if (ptr<int32_t>(topk_a)[512u + i] != exp_p) row1_ok = false;
         }
-        report(stream_eq && pinned_ok && asc_ok && row1_ok,
-               "csa2_lightning_indexer newest-block(%u) +inf pin + scratch==streaming + ascending", last_blk);
+        report(stream_eq && cpu_top512_ok && cpu_cands_ok && (exp_cands.back() == static_cast<int32_t>(last_blk)) && row1_ok,
+               "csa2_lightning_indexer CPU oracle top-512 & top-2048 (newest-blk %u +inf pin) + scratch==streaming",
+               last_blk);
 
         // Reindex layer (reads_cands=true) using Layer 20's cands_a
         auto topk_re = g.alloc<int32_t>(R * kIndexTopK);
@@ -1014,20 +1148,118 @@ void test_gpu_csa2(GpuCtx& g) {
                "csa2_attention oracle_err=%.4f prefill_diff=%.4f g0_bit_exact=%d",
                max_oracle_err, max_prefill_diff, int(g0_ok));
 
-        // DSpark non-causal block check (5 rows at P=20..24 attend bidirectionally to [20..24]!)
-        auto out_nc = g.alloc<uint16_t>(5u * H * 512u);
-        auto pos_nc = g.alloc<int32_t>(5u);
-        for (uint32_t i = 0u; i < 5u; ++i) ptr<int32_t>(pos_nc)[i] = static_cast<int32_t>(20u + i);
-        CHECK_ST(csa2_attention(*g.stream, q.view(0, 5u * H * 512u * 2u), swa_ring.view(0, RingSz * kKvRecordBytes),
-                                BufferView{}, BufferView{}, sink.view(0, H * 4u), d_inv_yarn.view(0, 128u),
-                                pos_nc.view(0, 5u * 4u), out_nc.view(0, 5u * H * 512u * 2u),
-                                5u, H, RingSz, 0, true, 20, 5u, true));
-        g.sync();
-        bool nc_finite = true;
-        for (uint32_t i = 0u; i < 5u * H * 512u; ++i) {
-            if (!std::isfinite(bf2f(ptr<uint16_t>(out_nc)[i]))) nc_finite = false;
+        // M1 regression test: FULL 512 compressed keys (exact multiple of kBK=4 and kBK=8) on BOTH exact and prefill!
+        {
+            auto comp_512 = g.alloc<uint8_t>(kIndexTopK * kKvRecordBytes, 0u);
+            auto comp_raw512 = g.alloc<uint16_t>(kIndexTopK * 512u);
+            auto cpos512 = g.alloc<int32_t>(kIndexTopK);
+            auto cdst512 = g.alloc<int32_t>(kIndexTopK);
+            auto topk_full = g.alloc<int32_t>(R * kIndexTopK);
+            for (uint32_t i = 0u; i < kIndexTopK * 512u; ++i) ptr<uint16_t>(comp_raw512)[i] = f2bf(nd(rng) * 0.25f);
+            for (uint32_t i = 0u; i < kIndexTopK; ++i) {
+                ptr<int32_t>(cpos512)[i] = static_cast<int32_t>(i);
+                ptr<int32_t>(cdst512)[i] = static_cast<int32_t>(i);
+            }
+            for (uint32_t r = 0u; r < R; ++r) {
+                for (uint32_t i = 0u; i < kIndexTopK; ++i) ptr<int32_t>(topk_full)[r * kIndexTopK + i] = static_cast<int32_t>(i);
+            }
+            CHECK_ST(kv_rope_and_quantize_584(*g.stream, comp_raw512.view(0, kIndexTopK * 512u * 2u),
+                                              d_inv_yarn.view(0, 128u), cpos512.view(0, kIndexTopK * 4u),
+                                              cdst512.view(0, kIndexTopK * 4u),
+                                              comp_512.view(0, kIndexTopK * kKvRecordBytes), kIndexTopK));
+            CHECK_ST(csa2_attention(*g.stream, q.view(0, R * H * 512u * 2u), swa_ring.view(0, RingSz * kKvRecordBytes),
+                                    comp_512.view(0, kIndexTopK * kKvRecordBytes), topk_full.view(0, R * kIndexTopK * 4u),
+                                    sink.view(0, H * 4u), d_inv_yarn.view(0, 128u), q_pos.view(0, R * 4u),
+                                    out_exact.view(0, R * H * 512u * 2u), R, H, RingSz, 0, false, 0, 0u, true));
+            CHECK_ST(csa2_attention(*g.stream, q.view(0, R * H * 512u * 2u), swa_ring.view(0, RingSz * kKvRecordBytes),
+                                    comp_512.view(0, kIndexTopK * kKvRecordBytes), topk_full.view(0, R * kIndexTopK * 4u),
+                                    sink.view(0, H * 4u), d_inv_yarn.view(0, 128u), q_pos.view(0, R * 4u),
+                                    out_prefill.view(0, R * H * 512u * 2u), R, H, RingSz, 0, false, 0, 0u, false));
+            g.sync();
+            double m1_diff = 0.0;
+            for (uint32_t i = 0u; i < R * H * 512u; ++i) {
+                m1_diff = std::max(m1_diff, std::fabs(static_cast<double>(bf2f(ptr<uint16_t>(out_exact)[i]) -
+                                                                          bf2f(ptr<uint16_t>(out_prefill)[i]))));
+            }
+            report(m1_diff <= 2e-2, "csa2_attention M1 regression (full 512 comp keys, exact vs prefill) diff=%.4f", m1_diff);
         }
-        report(nc_finite, "csa2_attention(non_causal_block=true, P=20, N=5) finite output");
+
+        // M3 regression test: SWA ring wraparound guard (ring=256: rows=129 allowed, rows=130 rejected!)
+        {
+            constexpr uint32_t R129 = 129u, R130 = 130u;
+            auto q_big = g.alloc<uint16_t>(R130 * 1u * 512u, 0u);
+            auto pos_big = g.alloc<int32_t>(R130, 0u);
+            auto out_big = g.alloc<uint16_t>(R130 * 1u * 512u, 0u);
+            for (uint32_t r = 0u; r < R130; ++r) ptr<int32_t>(pos_big)[r] = static_cast<int32_t>(r);
+            const Status st_129 = csa2_attention(*g.stream, q_big.view(0, R129 * 512u * 2u),
+                                                 swa_ring.view(0, RingSz * kKvRecordBytes),
+                                                 BufferView{}, BufferView{}, sink.view(0, 4u), d_inv_yarn.view(0, 128u),
+                                                 pos_big.view(0, R129 * 4u), out_big.view(0, R129 * 512u * 2u),
+                                                 R129, 1u, RingSz, 0, false, 0, 0u, false);
+            const Status st_130 = csa2_attention(*g.stream, q_big.view(0, R130 * 512u * 2u),
+                                                 swa_ring.view(0, RingSz * kKvRecordBytes),
+                                                 BufferView{}, BufferView{}, sink.view(0, 4u), d_inv_yarn.view(0, 128u),
+                                                 pos_big.view(0, R130 * 4u), out_big.view(0, R130 * 512u * 2u),
+                                                 R130, 1u, RingSz, 0, false, 0, 0u, false);
+            g.sync();
+            report(st_129.ok() && !st_130.ok() && st_130.code == ErrorCode::InvalidArgument,
+                   "csa2_attention M3 SWA ring wraparound guard (ring=256: 129 ok=%d, 130 rejected=%d)",
+                   int(st_129.ok()), int(!st_130.ok()));
+        }
+
+        // DSpark non-causal block CPU FP64 oracle (row 0 at P=20 attends to context [12..19] + bidirectional [20..24]!)
+        {
+            auto out_nc = g.alloc<uint16_t>(5u * H * 512u);
+            auto pos_nc = g.alloc<int32_t>(5u);
+            auto ctx_topk = g.alloc<int32_t>(5u * kIndexTopK);
+            for (uint32_t r = 0u; r < 5u; ++r) {
+                ptr<int32_t>(pos_nc)[r] = static_cast<int32_t>(20u + r);
+                for (uint32_t i = 0u; i < kIndexTopK; ++i) {
+                    ptr<int32_t>(ctx_topk)[r * kIndexTopK + i] = (i < 8u) ? static_cast<int32_t>((12u + i) % RingSz) : -1;
+                }
+            }
+            CHECK_ST(csa2_attention(*g.stream, q.view(0, 5u * H * 512u * 2u), swa_ring.view(0, RingSz * kKvRecordBytes),
+                                    swa_ring.view(0, RingSz * kKvRecordBytes), ctx_topk.view(0, 5u * kIndexTopK * 4u),
+                                    sink.view(0, H * 4u), d_inv_yarn.view(0, 128u), pos_nc.view(0, 5u * 4u),
+                                    out_nc.view(0, 5u * H * 512u * 2u), 5u, H, RingSz, 0, true, 20, 5u, true));
+            g.sync();
+
+            // Verify row 0 (pos=20) against CPU FP64 oracle over keys [12..19] U [20..24]
+            std::vector<std::array<float, 512>> nc_keys;
+            for (uint32_t p = 12u; p <= 24u; ++p) {
+                std::array<float, 512> kv_dec{};
+                dequant_584_cpu(ptr<uint8_t>(swa_ring) + (p % RingSz) * kKvRecordBytes, kv_dec.data());
+                nc_keys.push_back(kv_dec);
+            }
+            double nc_err = 0.0;
+            for (uint32_t h = 0u; h < H; ++h) {
+                std::vector<double> sc(nc_keys.size());
+                double mx = static_cast<double>(ptr<float>(sink)[h]);
+                for (size_t ki = 0; ki < nc_keys.size(); ++ki) {
+                    double dot = 0.0;
+                    for (uint32_t d = 0u; d < 512u; ++d) {
+                        dot += static_cast<double>(bf2f(ptr<uint16_t>(q)[h * 512u + d])) * static_cast<double>(nc_keys[ki][d]);
+                    }
+                    sc[ki] = dot * scale;
+                    mx = std::max(mx, sc[ki]);
+                }
+                double den = std::exp(static_cast<double>(ptr<float>(sink)[h]) - mx);
+                std::array<double, 512> acc{};
+                for (size_t ki = 0; ki < nc_keys.size(); ++ki) {
+                    const double pe = std::exp(sc[ki] - mx);
+                    den += pe;
+                    for (uint32_t d = 0u; d < 512u; ++d) acc[d] += pe * static_cast<double>(nc_keys[ki][d]);
+                }
+                float out_ref[512];
+                for (uint32_t d = 0u; d < 512u; ++d) out_ref[d] = static_cast<float>(acc[d] / den);
+                apply_rope_cpu(out_ref, 512u, h_inv_yarn, 20, true);
+                for (uint32_t d = 0u; d < 512u; ++d) {
+                    const float got = bf2f(ptr<uint16_t>(out_nc)[h * 512u + d]);
+                    nc_err = std::max(nc_err, std::fabs(static_cast<double>(got - rbf(out_ref[d]))));
+                }
+            }
+            report(nc_err <= 2e-2, "csa2_attention(non_causal_block=true, ctx [12..19] + [20..24]) CPU oracle err=%.4f", nc_err);
+        }
     }
 }
 
