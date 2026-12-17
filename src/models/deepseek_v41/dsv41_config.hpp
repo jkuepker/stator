@@ -31,6 +31,8 @@ inline constexpr uint32_t kDsv41MaxTpSize           = 2;
 inline constexpr uint32_t kDsv41HeadsPerGroup       = kOGroupInDim / kHeadDim;  // 8 heads per wo_a group
 inline constexpr uint32_t kDsv41CedKeepMax          = kSlidingWindow - 1u;      // 127 stashed rows entering layer 20
 inline constexpr uint32_t kDsv41MaxTopK             = 16;                       // router top-k upper bound (sanity)
+inline constexpr uint32_t kDsv41MaxRatio2           = 8;   // ratio-2 kv sources (carry tapes per verify; 1214: 3)
+inline constexpr uint32_t kDsv41MaxEngramLayers     = 8;   // Engram layers prefetched per pass (1214: 2)
 
 struct Dsv41Config {
     // ---- trunk ----------------------------------------------------------------------------------------------------

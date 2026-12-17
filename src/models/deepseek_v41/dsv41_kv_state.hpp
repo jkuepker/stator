@@ -37,7 +37,7 @@
 namespace stator::deepseek_v41 {
 
 inline constexpr uint32_t kDsv41CarryFloats = 2u * kHeadDim;  // [kv_c | sc_c] = 1024 F32
-inline constexpr uint32_t kDsv41MaxRatio2   = 8;              // carry plan capacity (1214: 3)
+// kDsv41MaxRatio2 (carry tape capacity, enforced by finalize_dsv41_config) lives in dsv41_config.hpp.
 
 // Where the ratio-2 carry of one kv source must come from after a commit.
 enum class CarrySource : uint8_t {
@@ -94,8 +94,16 @@ uint64_t dsv41_slot_state_bytes(const Dsv41Config& c, uint32_t max_model_len, bo
 // Rows of the compressed KV / ikeys pool of a kv source with compress ratio `ratio`.
 uint32_t dsv41_comp_rows(uint32_t max_model_len, uint32_t ratio) noexcept;
 
-// Slots that fit: min(requested, budget / slot_bytes) with budget = cfg.kv_budget_bytes (0 => MemAvailable minus the OS
-// reserve, read through OomGuard::read_meminfo, AGENTS.md §2.3). Fails with OutOfMemory when not even one slot fits.
+// Pure slot-count rule (host-testable): min(max(1, requested_slots), effective_budget / slot_bytes), where
+// effective_budget = CudaDevice::kv_budget_bytes(requested_budget). Unbounded (requested_slots) ONLY when meminfo is
+// unreadable AND requested_budget == 0; a readable meminfo with zero headroom yields 0 (does not fit). 0 when
+// slot_bytes == 0.
+uint32_t dsv41_slots_for_budget(bool meminfo_ok, uint64_t requested_budget, uint64_t effective_budget,
+                                uint64_t slot_bytes, uint32_t requested_slots) noexcept;
+
+// Slots that fit (dsv41_slots_for_budget over OomGuard::read_meminfo + CudaDevice::kv_budget_bytes, AGENTS.md §2.3);
+// cfg.kv_budget_bytes 0 => MemAvailable minus the OS reserve. Fails with OutOfMemory when not even one slot fits.
+// Call AFTER the engine's scratch is allocated so MemAvailable already reflects it.
 Status dsv41_plan_slots(CudaDevice& dev, uint64_t kv_budget_bytes, uint64_t slot_bytes, uint32_t requested,
                         uint32_t* out_slots);
 

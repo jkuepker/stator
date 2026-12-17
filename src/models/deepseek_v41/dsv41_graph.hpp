@@ -98,6 +98,12 @@ public:
     // ---- test hooks -----------------------------------------------------------------------------------------------
     Status             debug_generate(const std::vector<int32_t>& prompt, const Dsv41DebugOptions& opts,
                                       Dsv41DebugResult* out);
+    // TP = 1, SpecMode::DSpark only: prefill `prompt` (CED), run one plain decode step, overwrite the TARGET-pass
+    // grouped-attention permutation metadata exactly as an R = `prior_rows` target pass leaves it (0 / 1 = untouched),
+    // then run ONE DSpark draft block at P = seq_len. The 5 drafts and confidences must not depend on `prior_rows`
+    // (regression for review-engine C1: draft blocks use their own constant R = 5 permutations).
+    Status             debug_dspark_probe(const std::vector<int32_t>& prompt, uint32_t prior_rows,
+                                          std::vector<int32_t>* drafts, std::vector<float>* confs);
     const Dsv41Config& config() const noexcept;
     Dsv41EngineReport  report() const noexcept;
 

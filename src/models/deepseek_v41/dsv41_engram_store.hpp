@@ -187,7 +187,9 @@ private:
     struct LayerShards {
         std::vector<Shard> shards;        // 1 (TP = 2 local or TP = 1 r0of1) or 2 (TP = 1 from r0of2 + r1of2)
     };
-    static constexpr uint32_t kMaxJobs = 4;
+    // >= the engine's Engram slots per pass (8): a pass prefetches every Engram layer before waiting on any of them.
+    static constexpr uint32_t kMaxJobs = 8;
+    static_assert(kMaxJobs >= kDsv41MaxEngramLayers, "one in-flight gather job per Engram layer of a pass");
     struct Job {
         uint64_t             ticket   = 0;
         uint32_t             slot     = 0;

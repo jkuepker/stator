@@ -163,19 +163,26 @@ uint64_t dsv41_slot_state_bytes(const Dsv41Config& c, uint32_t max_model_len, bo
     return make_layout(c, max_model_len, dspark).total;
 }
 
+uint32_t dsv41_slots_for_budget(bool meminfo_ok, uint64_t requested_budget, uint64_t effective_budget,
+                                uint64_t slot_bytes, uint32_t requested_slots) noexcept {
+    if (slot_bytes == 0u) return 0u;
+    const uint32_t want = std::max<uint32_t>(1u, requested_slots);
+    // Unbounded ONLY when nothing can be measured AND no explicit budget was given (e.g. a host without
+    // /proc/meminfo); a readable meminfo with zero headroom (MemAvailable <= OS reserve) is a hard "does not fit".
+    if (!meminfo_ok && requested_budget == 0u) return want;
+    return static_cast<uint32_t>(std::min<uint64_t>(want, effective_budget / slot_bytes));
+}
+
 Status dsv41_plan_slots(CudaDevice& dev, uint64_t kv_budget_bytes, uint64_t slot_bytes, uint32_t requested,
                         uint32_t* out_slots) {
     if (out_slots == nullptr || slot_bytes == 0u) {
         return Status::Err(ErrorCode::InvalidArgument, "dsv41_plan_slots: bad arguments");
     }
-    const uint32_t want = std::max<uint32_t>(1u, requested);
     // MemAvailable minus the OS reserve (OomGuard::read_meminfo, AGENTS.md §2.3), capped by --kv-budget-gb.
+    MemInfoSnapshot snap{};
+    const bool meminfo_ok = OomGuard::read_meminfo(&snap).ok();
     const uint64_t budget = dev.kv_budget_bytes(kv_budget_bytes);
-    uint32_t slots = want;
-    if (budget > 0u) {
-        const uint64_t fit = budget / slot_bytes;
-        slots = static_cast<uint32_t>(std::min<uint64_t>(want, fit));
-    }
+    const uint32_t slots = dsv41_slots_for_budget(meminfo_ok, kv_budget_bytes, budget, slot_bytes, requested);
     if (slots == 0u) {
         char buf[256];
         std::snprintf(buf, sizeof(buf),

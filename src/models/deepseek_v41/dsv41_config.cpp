@@ -239,6 +239,8 @@ Status finalize_dsv41_config(Dsv41Config* cp) {
         c.kv_source_ratio[k] = static_cast<int32_t>(r);
         if (r == 2u) c.kv_slot_ratio2_index[k] = static_cast<int32_t>(c.num_ratio2_sources++);
     }
+    DS41C_REQUIRE(c.num_ratio2_sources <= kDsv41MaxRatio2,
+                  "at most " + std::to_string(kDsv41MaxRatio2) + " ratio-2 kv sources (verify carry tape capacity)");
     for (uint32_t l = 0; l < c.num_layers; ++l) {
         LayerTopology t{};
         t.layer_id = l;
@@ -308,7 +310,8 @@ Status finalize_dsv41_config(Dsv41Config* cp) {
         DS41C_REQUIRE(c.engram_cols() % T == 0u, "Engram columns must split evenly across ranks");
         DS41C_REQUIRE(c.engram_compressed_vocab > 0u && c.engram_vocab_size >= 2u, "bad Engram vocab sizes");
         DS41C_REQUIRE(c.engram_pad_token_id < c.vocab_size, "engram_pad_token_id out of vocab");
-        DS41C_REQUIRE(c.engram_layer_ids.size() <= 64u, "at most 64 Engram layers");
+        DS41C_REQUIRE(c.engram_layer_ids.size() <= kDsv41MaxEngramLayers,
+                      "at most " + std::to_string(kDsv41MaxEngramLayers) + " Engram layers (per-pass prefetch slots)");
     }
 
     // ---- DSpark ------------------------------------------------------------------------------------------------------

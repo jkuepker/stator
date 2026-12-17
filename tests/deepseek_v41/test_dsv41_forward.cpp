@@ -320,12 +320,29 @@ void test_config(const fs::path& fixture_dir) {
         R"({"kv_source_layer_ids": [2, 8, 14, 40]})",
         R"({"compress_ratios": [0, 0, 2]})",
         R"({"vocab_size": 1000, "tp_size": 2})",
+        // review-engine m5: more ratio-2 kv sources than the verify carry tape holds (kDsv41MaxRatio2 = 8).
+        R"({"num_hidden_layers": 12, "num_encoder_layers": 12, "compress_ratios": [0,0,2,2,2,2,2,2,2,2,2,2],)"
+        R"( "kv_source_layer_ids": [2,3,4,5,6,7,8,9,10], "index_source_layer_ids": [2,3,4,5,6,7,8,9,10],)"
+        R"( "candidate_source_layer_id": -1, "engram_layer_ids": [1], "dspark_target_layer_ids": [9,10,11]})",
+        // review-engine m4: more Engram layers than per-pass prefetch slots / gather jobs (8).
+        R"({"engram_layer_ids": [1,2,3,4,5,6,7,8,9]})",
+        R"({"o_groups": 7})",
     };
     for (const char* j : bad) {
         Dsv41Config b;
         const Status s = parse_dsv41_config_json(j, &b);
         if (s.ok()) std::fprintf(stderr, "  unexpectedly accepted: %s\n", j);
         CHECK(!s.ok());
+    }
+    {
+        // Positive control at the bound: exactly kDsv41MaxRatio2 ratio-2 sources is accepted.
+        Dsv41Config b;
+        CHECK_OK(parse_dsv41_config_json(
+            R"({"num_hidden_layers": 12, "num_encoder_layers": 12, "compress_ratios": [0,0,2,2,2,2,2,2,2,2,2,2],)"
+            R"( "kv_source_layer_ids": [2,3,4,5,6,7,8,9], "index_source_layer_ids": [2,3,4,5,6,7,8,9],)"
+            R"( "candidate_source_layer_id": -1, "engram_layer_ids": [1], "dspark_target_layer_ids": [9,10,11]})",
+            &b));
+        CHECK(b.num_ratio2_sources == kDsv41MaxRatio2 && !b.ced_enabled());
     }
 
     // (e) shard identity.
@@ -824,6 +841,49 @@ void test_engram_store(const fs::path& fixture_dir) {
 // csa2_compress_and_store leaves carry = [kv_c | sc_c] of the LAST processed row (any parity): the linear carry after
 // processing positions [0, end) is the row of position end - 1 (floor_value when nothing was processed).
 int64_t last_row_below(int64_t end, int64_t floor_value) { return end > 0 ? end - 1 : floor_value; }
+
+// review-engine M2: KV slot planning never treats a measurable zero headroom as "unbounded".
+void test_plan_slots() {
+    std::printf("[4b] kv slot budget\n");
+    const uint64_t S = 1ull << 20;  // 1 MiB per slot
+    // meminfo readable: effective budget decides; zero / sub-slot headroom => 0 (does not fit).
+    CHECK(dsv41_slots_for_budget(true, 0, 0, S, 4) == 0u);
+    CHECK(dsv41_slots_for_budget(true, 0, S - 1u, S, 4) == 0u);
+    CHECK(dsv41_slots_for_budget(true, 0, 3u * S, S, 8) == 3u);
+    CHECK(dsv41_slots_for_budget(true, 0, 100u * S, S, 8) == 8u);
+    CHECK(dsv41_slots_for_budget(true, 5u * S, 5u * S, S, 8) == 5u);
+    CHECK(dsv41_slots_for_budget(true, 0, 100u * S, S, 0) == 1u);  // requested 0 => 1
+    // meminfo unreadable: unbounded only without an explicit budget; an explicit budget still caps.
+    CHECK(dsv41_slots_for_budget(false, 0, 0, S, 6) == 6u);
+    CHECK(dsv41_slots_for_budget(false, 2u * S, 2u * S, S, 6) == 2u);
+    CHECK(dsv41_slots_for_budget(false, S - 1u, S - 1u, S, 6) == 0u);
+    CHECK(dsv41_slots_for_budget(true, 0, 100u * S, 0, 4) == 0u);  // degenerate slot size
+    // Randomized: never more than requested, never more than the budget allows, monotone in the budget.
+    std::mt19937_64 rng(77);
+    uint32_t bad = 0;
+    for (int it = 0; it < 4000; ++it) {
+        const uint64_t slot = 1u + rng() % (64u << 20);
+        const uint64_t eff = rng() % (1ull << 34);
+        const uint32_t want = static_cast<uint32_t>(rng() % 20u);
+        const uint32_t n = dsv41_slots_for_budget(true, 0, eff, slot, want);
+        const uint32_t n2 = dsv41_slots_for_budget(true, 0, eff + slot, slot, want);
+        if (n > std::max<uint32_t>(1u, want) || uint64_t(n) * slot > eff || n2 < n) ++bad;
+    }
+    CHECK(bad == 0u);
+
+    // dsv41_plan_slots end to end (host-fallback or real device): explicit budgets are enforced.
+    std::unique_ptr<CudaDevice> dev;
+    if (CudaDevice::create(&dev).ok() && dev) {
+        uint32_t n = 0;
+        const Status ok3 = dsv41_plan_slots(*dev, 3u * S, S, 8, &n);
+        if (ok3.ok()) CHECK(n >= 1u && n <= 3u);  // <= 3 (less only if MemAvailable itself is that low)
+        uint32_t m = 99;
+        const Status small = dsv41_plan_slots(*dev, S - 1u, S, 8, &m);
+        CHECK(!small.ok() && small.code == ErrorCode::OutOfMemory);
+        uint32_t z = 0;
+        CHECK(!dsv41_plan_slots(*dev, 0, 0, 1, &z).ok());
+    }
+}
 
 void test_kv_cursor() {
     std::printf("[4] kv cursor transactions\n");
@@ -1351,9 +1411,11 @@ void test_ced_parity(const fs::path& bundle, const std::string& engram) {
 
     std::printf("[6b] CED chunk invariance (n = 200, R_0 = 72)\n");
     const std::vector<int32_t> p2 = rand_prompt(12, 200);
-    const uint32_t chunks[3] = {64, 199, 1};
-    std::vector<Dsv41DebugResult> rs(3);
-    for (size_t i = 0; i < 3; ++i) {
+    // 8 / 9 straddle plain_linear's GEMV (rows <= 8) / tiled-GEMM (rows > 8) switch: with strict_rows_exact the engine
+    // must slice every plain_linear into <= 8-row calls so all chunkings are bit-identical (GB10 regression).
+    const uint32_t chunks[5] = {64, 199, 1, 8, 9};
+    std::vector<Dsv41DebugResult> rs(5);
+    for (size_t i = 0; i < 5; ++i) {
         Dsv41DebugOptions o;
         o.ced_prefill = true;
         o.prefill_chunk = chunks[i];
@@ -1363,8 +1425,13 @@ void test_ced_parity(const fs::path& bundle, const std::string& engram) {
         CHECK(rs[i].r0 == 72);
         CHECK(rs[i].tokens.size() == 6 && tokens_in_range(rs[i].tokens) && all_finite(rs[i].first_logits));
     }
-    CHECK(rs[0].tokens == rs[1].tokens && rs[0].tokens == rs[2].tokens);
-    CHECK(same_logits(rs[0].first_logits, rs[1].first_logits) && same_logits(rs[0].first_logits, rs[2].first_logits));
+    for (size_t i = 1; i < 5; ++i) {
+        if (!same_logits(rs[0].first_logits, rs[i].first_logits)) {
+            std::fprintf(stderr, "  CED logits differ: chunk %u vs %u\n", chunks[0], chunks[i]);
+        }
+        CHECK(rs[0].tokens == rs[i].tokens);
+        CHECK(same_logits(rs[0].first_logits, rs[i].first_logits));
+    }
 }
 
 void test_spec_parity(const fs::path& bundle, const std::string& engram, bool all_modes) {
@@ -1417,6 +1484,43 @@ void test_spec_parity(const fs::path& bundle, const std::string& engram, bool al
             CHECK(e->report().dspark_on);
         }
         if (runs[i].mode == SpecMode::Off) CHECK(a.spec_drafted == 0 && b.spec_drafted == 0);
+    }
+}
+
+// review-engine C1 regression: a DSpark draft block (R = 5) must use its own grouped-attention permutations, never the
+// ones the previous TARGET pass left in the per-pass metadata. The tiny model has G = 2 groups at TP = 1 (non-direct
+// path), so before the fix the drafts below changed with the prior pass's row count (CED replay R = 127, verify R = 6).
+void test_dspark_probe(const fs::path& bundle) {
+    std::printf("[6c'] DSpark draft invariance to the prior target pass's row count (C1)\n");
+    std::unique_ptr<DeepSeekV41Engine> e;
+    CHECK_OK(open_engine(engine_cfg(bundle, SpecMode::DSpark, false, ""), &e));
+    if (!e) return;
+    CHECK(e->config().local_groups() > 1u);
+    const uint32_t prompt_lens[2] = {40, 200};  // n > 128 exercises the CED replay pass (R = 127) first
+    const uint32_t priors[4] = {0, 6, 127, 2};
+    for (const uint32_t n : prompt_lens) {
+        const std::vector<int32_t> p = rand_prompt(31 + n, n);
+        std::vector<int32_t> ref_d;
+        std::vector<float>   ref_c;
+        for (size_t i = 0; i < 4; ++i) {
+            std::vector<int32_t> d;
+            std::vector<float>   c;
+            CHECK_OK(e->debug_dspark_probe(p, priors[i], &d, &c));
+            CHECK(d.size() == 5u && c.size() == 5u && tokens_in_range(d) && all_finite(c));
+            if (i == 0) {
+                ref_d = d;
+                ref_c = c;
+                continue;
+            }
+            const bool same_d = d == ref_d;
+            const bool same_c = c.size() == ref_c.size() && !c.empty() &&
+                                std::memcmp(c.data(), ref_c.data(), c.size() * sizeof(float)) == 0;
+            if (!same_d || !same_c) {
+                std::fprintf(stderr, "  DSpark draft depends on prior target rows (n = %u, prior R = %u)\n", n,
+                             priors[i]);
+            }
+            CHECK(same_d && same_c);
+        }
     }
 }
 
@@ -1553,6 +1657,11 @@ int run_real_bundle() {
 } // namespace
 
 int main(int argc, char** argv) {
+    // Both TP = 2 loopback ranks run in THIS process on ONE GPU: a rank's RoCE collective kernel spins on the device
+    // until its peer posts the same sequence. With CUDA lazy module loading (default LAZY), the peer's FIRST launch of a
+    // not-yet-loaded kernel can block behind that spinning kernel, and the pair deadlocks into the 60 s op timeout.
+    // Load every module eagerly (must be set before the first CUDA call; an explicit user setting wins).
+    ::setenv("CUDA_MODULE_LOADING", "EAGER", 0);
     bool gpu_mode = false;
     for (int i = 1; i < argc; ++i) gpu_mode = gpu_mode || std::strcmp(argv[i], "--gpu") == 0;
 
@@ -1566,6 +1675,7 @@ int main(int argc, char** argv) {
     test_engram_pure();
     test_engram_store(fixture_dir);
     test_kv_cursor();
+    test_plan_slots();
 
     std::unique_ptr<CudaDevice> dev;
     if (!CudaDevice::create(&dev).ok() || !dev || dev->caps().sm_major == 0) {
@@ -1585,6 +1695,7 @@ int main(int argc, char** argv) {
             const fs::path tp1 = fixture_dir / "tiny_tp1.stator";
             test_ced_parity(tp1, "");
             test_spec_parity(tp1, "", true);
+            test_dspark_probe(tp1);
             test_serving(tp1);
             test_tp2(fixture_dir);
         }

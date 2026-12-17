@@ -2,9 +2,10 @@
 // geometry, engine / tokenizer / chat-template / reasoning-parser factories). `stator::deepseek_v41::backend()` is linked
 // by `src/models/registry.cpp`.
 //
-// The chat-template renderer and reasoning parser are owned by the tokenizer lane (`tok-dsml`), which adds
-// `create_deepseek_v41_chat_template` / `create_deepseek_v41_reasoning_parser` to src/tokenizer/tokenizer_internal.hpp.
-// Until that header lands in this tree their exact declarations (tokenizer_internal.hpp convention) are repeated below.
+// The chat-template renderer and reasoning parser are owned by the tokenizer lane (`tok-dsml`), which declares
+// `create_deepseek_v41_chat_template` / `create_deepseek_v41_reasoning_parser` in src/tokenizer/tokenizer_internal.hpp
+// (on `main`). That header is included AND their exact declarations are repeated below (an identical redeclaration),
+// so this TU compiles both on a branch whose tokenizer_internal.hpp predates `tok-dsml` and after the merge.
 
 #include "dsv41_config.hpp"
 #include "dsv41_constants.hpp"
@@ -16,6 +17,7 @@
 #include "stator/kv_cache.hpp"
 #include "stator/model_registry.hpp"
 #include "stator/tokenizer.hpp"
+#include "tokenizer/tokenizer_internal.hpp"  // create_deepseek_v41_chat_template / create_deepseek_v41_reasoning_parser
 
 #include <algorithm>
 #include <filesystem>
