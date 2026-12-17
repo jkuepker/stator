@@ -661,8 +661,16 @@ struct TpDFlashGatheredTop16 {
     BufferView ids0, vals0, status0;
     BufferView ids1, vals1, status1;
 };
+// v25 Wave 2: when local_ids / local_vals / local_status already ARE the packed slots (local_ids == packed[0, half),
+// local_vals == packed[half, 2 half), local_status == packed[2 half, +16)), the corresponding pack copy is skipped
+// (same bytes reach the all-gather); any other placement is copied exactly as before.
 Status qw4_tp_dflash_gather_top16(CollectiveBackend& comm, CudaStream& stream, const Qwen4TpLayout& L,
                                   const TpDFlashGatherTop16Args& a, TpDFlashGatheredTop16* out);
+
+// v25 Wave 2: the rank-0 / rank-1 views qw4_tp_dflash_gather_top16 reports for tp_size == 2 and `rows`, derived from
+// `gathered` alone (pure host arithmetic, no validation). Lets a captured gather be replayed without re-running the
+// helper: the views depend only on (gathered, rows).
+TpDFlashGatheredTop16 tp_dflash_gathered_top16_views(const BufferView& gathered, uint32_t rows) noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Lockstep step command (rank 0 -> every rank, once per engine step, over CollectiveBackend::broadcast_bytes)

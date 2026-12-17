@@ -861,24 +861,40 @@ Status qw4_tp_dflash_gather_top16(CollectiveBackend& comm, CudaStream& s, const 
     if (a.local_status.valid() && a.local_status.size < kTpDFlashStatusTrailerBytes) {
         return inval("dflash_gather_top16: local_status view too small");
     }
-    QW4TPC_TRY(s.copy_d2d_async(a.packed.slice(0, half), a.local_ids.slice(0, half), half));
-    QW4TPC_TRY(s.copy_d2d_async(a.packed.slice(half, half), a.local_vals.slice(0, half), half));
+    // Zero-copy when the caller already wrote a slot in place (exact alias of the packed slot); otherwise pack it.
+    const BufferView ids_slot  = a.packed.slice(0, half);
+    const BufferView vals_slot = a.packed.slice(half, half);
+    const BufferView st_slot   = a.packed.slice(2u * half, kTpDFlashStatusTrailerBytes);
+    if (a.local_ids.dev_addr != ids_slot.dev_addr) {
+        QW4TPC_TRY(s.copy_d2d_async(ids_slot, a.local_ids.slice(0, half), half));
+    }
+    if (a.local_vals.dev_addr != vals_slot.dev_addr) {
+        QW4TPC_TRY(s.copy_d2d_async(vals_slot, a.local_vals.slice(0, half), half));
+    }
     if (a.local_status.valid()) {
-        QW4TPC_TRY(s.copy_d2d_async(a.packed.slice(2u * half, kTpDFlashStatusTrailerBytes),
-                                    a.local_status.slice(0, kTpDFlashStatusTrailerBytes),
-                                    kTpDFlashStatusTrailerBytes));
+        if (a.local_status.dev_addr != st_slot.dev_addr) {
+            QW4TPC_TRY(s.copy_d2d_async(st_slot, a.local_status.slice(0, kTpDFlashStatusTrailerBytes),
+                                        kTpDFlashStatusTrailerBytes));
+        }
     } else {
-        QW4TPC_TRY(s.memset_async(a.packed.slice(2u * half, kTpDFlashStatusTrailerBytes), 1,
-                                  kTpDFlashStatusTrailerBytes));
+        QW4TPC_TRY(s.memset_async(st_slot, 1, kTpDFlashStatusTrailerBytes));
     }
     QW4TPC_TRY(comm.all_gather_bf16(a.packed.slice(0, pack_bytes), a.gathered, pack_bytes / 2u, s));
-    out->ids0    = a.gathered.slice(0, half);
-    out->vals0   = a.gathered.slice(half, half);
-    out->status0 = a.gathered.slice(2u * half, kTpDFlashStatusTrailerBytes);
-    out->ids1    = a.gathered.slice(pack_bytes, half);
-    out->vals1   = a.gathered.slice(pack_bytes + half, half);
-    out->status1 = a.gathered.slice(pack_bytes + 2u * half, kTpDFlashStatusTrailerBytes);
+    *out = tp_dflash_gathered_top16_views(a.gathered, a.rows);
     return Status::Ok();
+}
+
+TpDFlashGatheredTop16 tp_dflash_gathered_top16_views(const BufferView& gathered, uint32_t rows) noexcept {
+    const uint64_t half       = uint64_t(rows) * kTpDFlashTopK * 4u;
+    const uint64_t pack_bytes = tp_dflash_top16_pack_bytes(rows);
+    TpDFlashGatheredTop16 v{};
+    v.ids0    = gathered.slice(0, half);
+    v.vals0   = gathered.slice(half, half);
+    v.status0 = gathered.slice(2u * half, kTpDFlashStatusTrailerBytes);
+    v.ids1    = gathered.slice(pack_bytes, half);
+    v.vals1   = gathered.slice(pack_bytes + half, half);
+    v.status1 = gathered.slice(pack_bytes + 2u * half, kTpDFlashStatusTrailerBytes);
+    return v;
 }
 
 // =================================================================================================================

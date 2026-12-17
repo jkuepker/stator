@@ -4,7 +4,8 @@
 //
 // PURE C++20 (ZERO <cuda_runtime.h>, ZERO CUDA vector / bf16 types). Implemented by
 //   * qw4_dflash_exact.cu  (IEEE-strict: capture_tap, NVFP4 weight quantiser, BF16 linear, SwiGLU, RMSNorm, dynamic
-//                           conv, q/k-norm + RoPE + ring write, GQA block attention, lm_head top-16, merge, selector)
+//                           conv, fused dynamic conv + residual + RMSNorm, q/k-norm + RoPE + ring write, GQA block
+//                           attention, BF16 / FP8_PerRow / NVFP4_G16 lm_head top-16, merge, selector)
 //   * qw4_dflash_mma.cu    (fast-math TU: NVFP4 / BF16 W16A16 warp MMA linear + fused gate|up SwiGLU; the SM121
 //                           `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` path is guarded by
 //                           `__CUDA_ARCH__ >= 1200`, with a CUDA-core fallback below that)
@@ -27,6 +28,7 @@
 //   kernel                               | anchor_pos | kv_len_before | anchor_tok | split_kv | block_len
 //   -------------------------------------+------------+---------------+------------+----------+-----------
 //   qw4_df_dyn_conv_exact                |            |               |            |          |  seq_len (*)
+//   qw4_df_dyn_conv_rmsnorm_exact        |            |               |            |          |  seq_len (*)
 //   qw4_df_qk_norm_rope_ring_write_exact | if use_anchor_offset | else  |            |          |
 //   qw4_df_gqa_attn_exact                |     x      |               |            |    x     |
 //   qw4_df_candidate_selector_exact      |            |               |     x      |          |
@@ -42,6 +44,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace stator::qwen4::dflash {
@@ -77,6 +80,15 @@ inline constexpr uint32_t kDfMaxSplits      = 16;    // split-KV limit of the bl
 inline constexpr uint32_t kDfMaxNormDim     = 8192;  // RMSNorm dim limit (row staged in shared memory)
 inline constexpr uint32_t kDfLmHeadChunk    = 256;   // vocab rows per lm_head stage-1 tile
 inline constexpr uint32_t kDfLmHeadMaxChunk = 1024;  // stage-1 blocks (device scratch: 16 x 1024 x 16 pairs)
+// v25 fast lm_head stage 1 (rollback: STATOR_NO_V25_DFLASH_FAST_LMHEAD=1): h staged once per block in shared memory
+// ([8 rows x H <= 2048] BF16 = 32 KiB), row tiles of 8 on blockIdx.y, <= 288 vocab chunks (fewer h fills, fewer
+// stage-2 candidates). The global top-16 under qw4_df_better is independent of the chunking => bitwise == baseline.
+inline constexpr uint32_t kDfLmHeadFastMaxChunk = 288;
+inline constexpr uint32_t kDfLmHeadFastRows     = 8;
+inline constexpr uint32_t kDfLmHeadFastMaxH     = 2048;
+static_assert(kDfLmHeadFastMaxChunk >= 1u && kDfLmHeadFastMaxChunk <= kDfLmHeadMaxChunk,
+              "fast lm_head chunks must fit the stage-1 scratch");
+static_assert(kDfMaxHeadRows % kDfLmHeadFastRows == 0u, "fast lm_head row tiles must tile kDfMaxHeadRows");
 
 // Packed selector output (int32 words) == magneto `d_out_pack_`: [nk | ids[16] | probs[16] (float bits)].
 inline constexpr uint32_t kDfPackNkOff    = 0;
@@ -172,6 +184,14 @@ constexpr uint32_t qw4_df_lm_head_chunks(uint32_t V) noexcept {
     const uint32_t sz = (V + c - 1u) / c;
     return (V + sz - 1u) / sz;
 }
+// Stage-1 blocks of the v25 fast lm_head path: same recipe capped at kDfLmHeadFastMaxChunk (<= the baseline count).
+constexpr uint32_t qw4_df_lm_head_fast_chunks(uint32_t V) noexcept {
+    if (V == 0u) return 1u;
+    uint32_t c = (V + kDfLmHeadChunk - 1u) / kDfLmHeadChunk;
+    if (c > kDfLmHeadFastMaxChunk) c = kDfLmHeadFastMaxChunk;
+    const uint32_t sz = (V + c - 1u) / c;
+    return (V + sz - 1u) / sz;
+}
 // Strict total order of (logit, token id) candidates: larger logit first, exact ties -> smaller id first.
 constexpr bool qw4_df_better(float va, int32_t ia, float vb, int32_t ib) noexcept {
     return va > vb || (va == vb && ia < ib);
@@ -189,6 +209,116 @@ constexpr uint32_t qw4_df_e2m1_code(float x) noexcept {
     else if (!(a > 5.0f)) idx = 6u;      // [3.5, 5]        -> 4
     return (x < 0.0f && idx != 0u) ? (idx | 8u) : idx;  // NaN -> 0 (fails `a > 0.25`)
 }
+
+// Register-only IEEE-754 single-precision (sin, cos) pair (STACK:0 LOCAL:0 on sm_121a).
+// CUDA libdevice's sinf / cosf / sincosf embed a dynamically indexed local array inside their large-argument
+// Payne-Hanek slow path (__internal_trig_reduction_slowpathf), forcing a 32-byte stack frame (`STACK:32`) on
+// qw4_df_qk_rope_ring_kernel even when register pressure is tiny. This pure-register implementation uses:
+//   * |x| < 2^-12     : exact small-angle identity sin(x) = x (preserving +-0.0f), cos(x) = 1.0f (< 0.5 ULP);
+//   * |x| < 65536     : 3-part 105-bit FP64 Cody-Waite reduction (|q| <= 41722 => q * P1 and q * P2 are exact in FP64);
+//   * |x| >= 65536    : branchless scalar-selected 192-bit Payne-Hanek reduction over 2/pi (zero local arrays);
+//   * [-pi/4, pi/4]   : FP64 Taylor/Horner evaluation rounded once to IEEE FP32 (<= 1 ULP across all finite floats).
+// Shared by host tests and device kernels via --expt-relaxed-constexpr (caller passes float_bits = bit_cast<uint32_t>).
+constexpr void qw4_df_sincosf_bits_exact(float x, uint32_t u, float* out_sin, float* out_cos) noexcept {
+    const bool     neg = (u >> 31) != 0u;
+    const uint32_t ua  = u & 0x7FFFFFFFu;
+    if (ua >= 0x7F800000u) {  // +-Inf or NaN -> quiet NaN
+        *out_sin = x - x;
+        *out_cos = x - x;
+        return;
+    }
+    if (ua < 0x39800000u) {  // |x| < 2^-12 (incl. +-0 and subnormals)
+        *out_sin = x;
+        *out_cos = 1.0f;
+        return;
+    }
+    const double ax = neg ? -double(x) : double(x);
+    double       r  = 0.0;
+    uint32_t     qm = 0u;
+    if (ua < 0x47800000u) {  // |x| < 65536.0f: |q| <= 41722 (16 bits), P1 (27 bits) & P2 (25 bits) => q*P1, q*P2 exact
+        const int64_t q  = static_cast<int64_t>(ax * 0.63661977236758134308 + 0.5);
+        const double  qd = static_cast<double>(q);
+        constexpr double kPio2_1 = 0x1.921fb54p+0;              // exact 27 bits: 1.57079632580280303955078125
+        constexpr double kPio2_2 = 0x1.10b461p-30;              // exact 25 bits: 9.9209357395935170352458953857421875e-10
+        constexpr double kPio2_3 = 0x1.a62633145c06ep-58;       // remaining 53 bits: |pi/2 - (P1 + P2 + P3)| = 4.3e-35
+        r  = ((ax - qd * kPio2_1) - qd * kPio2_2) - qd * kPio2_3;
+        qm = static_cast<uint32_t>(q) & 3u;
+    } else {
+        // |x| >= 65536.0f (unbiased exponent e in [16, 127]): kp = (e - 23) + 32 = (ua >> 23) - 118 in [25, 136].
+        // 2/pi = sum_{i >= 0} kTwoOverPi[i] * 2^(-32 * (i + 1)); ext = [0, kTwoOverPi[0..7]] selected in registers.
+        constexpr uint32_t kW0 = 0x00000000u, kW1 = 0xA2F9836Eu, kW2 = 0x4E441529u, kW3 = 0xFC2757D1u;
+        constexpr uint32_t kW4 = 0xF534DDC0u, kW5 = 0xDB629599u, kW6 = 0x3C439041u, kW7 = 0xFE5163ABu;
+        constexpr uint32_t kW8 = 0xDEBBC561u;
+        const uint32_t     kp  = (ua >> 23) - 118u;
+        const uint64_t     m   = uint64_t(ua & 0x007FFFFFu) | 0x00800000ULL;
+        const uint32_t     idx = kp >> 5;   // 0..4
+        const uint32_t     sh  = kp & 31u;  // 0..31
+        const uint32_t wp    = (idx == 0u) ? 0u : (idx == 1u ? kW0 : (idx == 2u ? kW1 : (idx == 3u ? kW2 : kW3)));
+        const uint32_t w0    = (idx == 0u) ? kW0 : (idx == 1u ? kW1 : (idx == 2u ? kW2 : (idx == 3u ? kW3 : kW4)));
+        const uint32_t w1    = (idx == 0u) ? kW1 : (idx == 1u ? kW2 : (idx == 2u ? kW3 : (idx == 3u ? kW4 : kW5)));
+        const uint32_t w2    = (idx == 0u) ? kW2 : (idx == 1u ? kW3 : (idx == 2u ? kW4 : (idx == 3u ? kW5 : kW6)));
+        const uint32_t w3    = (idx == 0u) ? kW3 : (idx == 1u ? kW4 : (idx == 2u ? kW5 : (idx == 3u ? kW6 : kW7)));
+        const uint32_t w4    = (idx == 0u) ? kW4 : (idx == 1u ? kW5 : (idx == 2u ? kW6 : (idx == 3u ? kW7 : kW8)));
+        const uint64_t p4    = m * uint64_t(w4);
+        const uint64_t p3    = m * uint64_t(w3) + (p4 >> 32);
+        const uint64_t p2    = m * uint64_t(w2) + (p3 >> 32);
+        const uint64_t p1    = m * uint64_t(w1) + (p2 >> 32);
+        const uint64_t p0    = m * uint64_t(w0) + (p1 >> 32);
+        const uint64_t pp    = (m * uint64_t(wp) + (p0 >> 32)) & 0xFFFFFFFFULL;
+        const uint64_t top64 = (pp << 32) | (p0 & 0xFFFFFFFFULL);
+        const uint64_t mid64 = ((p1 & 0xFFFFFFFFULL) << 32) | (p2 & 0xFFFFFFFFULL);
+        const uint32_t b     = 32u - sh;  // in [1, 32] (64 - b in [32, 63]: all 64-bit shifts strictly < 64)
+        const uint64_t mask  = (uint64_t(1) << b) - 1ULL;
+        uint64_t       q_raw = top64 >> b;
+        const uint64_t frac  = ((top64 & mask) << (64u - b)) | (mid64 >> b);
+        int64_t        sfrac = 0;
+        if (frac >= 0x8000000000000000ULL) {
+            ++q_raw;
+            sfrac = static_cast<int64_t>(frac);  // two's-complement wrap == frac - 2^64
+        } else {
+            sfrac = static_cast<int64_t>(frac);
+        }
+        qm = static_cast<uint32_t>(q_raw) & 3u;
+        r  = static_cast<double>(sfrac) * 8.51530395021638647334e-20;  // (pi / 2) * 2^-64
+    }
+    const double r2 = r * r;
+    const double sp = r * (1.0 + r2 * (-1.66666666666666657415e-01 +
+                                       r2 * (8.33333333333333321769e-03 +
+                                             r2 * (-1.98412698412698412525e-04 +
+                                                   r2 * (2.75573192239858925156e-06 - r2 * 2.50521083854417202246e-08)))));
+    const double cp = 1.0 + r2 * (-0.5 + r2 * (4.16666666666666643537e-02 +
+                                               r2 * (-1.38888888888888894195e-03 +
+                                                     r2 * (2.48015873015873015664e-05 - r2 * 2.75573192239858882763e-07))));
+    double sv = 0.0, cv = 0.0;
+    if (qm == 0u) {
+        sv = sp;
+        cv = cp;
+    } else if (qm == 1u) {
+        sv = cp;
+        cv = -sp;
+    } else if (qm == 2u) {
+        sv = -sp;
+        cv = -cp;
+    } else {
+        sv = -cp;
+        cv = sp;
+    }
+    *out_sin = static_cast<float>(neg ? -sv : sv);
+    *out_cos = static_cast<float>(cv);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Rollback toggles (read on EVERY call, never cached, == qw4_graph_ctrl.cuh discipline): a flag is "set" when the
+// variable exists, is non-empty and is not exactly "0".
+// ---------------------------------------------------------------------------------------------------------------------
+inline bool qw4_df_env_flag_set(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+// v25 fast lm_head stage 1 (SMEM-staged h, row tiles, <= 288 chunks, skip of no-op top-16 merges).
+inline bool qw4_df_fast_lmhead_enabled() noexcept { return !qw4_df_env_flag_set("STATOR_NO_V25_DFLASH_FAST_LMHEAD"); }
+// v25 fused dyn_conv(side) + residual + RMSNorm (qw4_df_dyn_conv_rmsnorm_exact runs the unfused pair when disabled).
+inline bool qw4_df_fuse_enabled() noexcept { return !qw4_df_env_flag_set("STATOR_NO_V25_DFLASH_FUSE"); }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Launchers
@@ -242,6 +372,21 @@ Status qw4_df_dyn_conv_exact(const CudaStream& s, BufferView x_bf16, BufferView 
                              BufferView out_bf16, uint32_t rows, uint32_t hidden_size, uint32_t conv_k, uint32_t conv_g,
                              uint32_t side, const DFlashStepParamsDev* d_params = nullptr);
 
+// Fused qw4_df_dyn_conv_exact(x -> y) + qw4_df_rmsnorm_exact(y, norm, out, add_residual, res_inout) (magneto
+// dyn_conv_res_norm), BITWISE identical to the unfused pair: per row t, y = bf16(conv(t)) (the same RNE rounding the
+// unfused intermediate takes), h = y (+ res[t] when add_residual), res_inout[t] <- bf16(h), out[t] = bf16(h * rsqrt(
+// mean(h^2) + eps) * norm), with the identical per-thread fmaf chain + qw4_block_sum256 order. No intermediate buffer.
+//   out and res_inout must not overlap x (other rows read x[t - 1]); out MAY alias res_inout. hidden_size <=
+//   kDfMaxNormDim, rows <= 65535, conv_k in {1, 2}, side in {0, 1}; d_params as qw4_df_dyn_conv_exact (block_len).
+//   STATOR_NO_V25_DFLASH_FUSE=1 => the two unfused launches, with y = scratch_y_bf16 when valid (must not overlap x,
+//   out or res_inout), else y = out when out does not overlap res_inout; else (out aliases res_inout, no scratch) the
+//   fused kernel still runs (bitwise identical). Validation never depends on the toggle.
+Status qw4_df_dyn_conv_rmsnorm_exact(const CudaStream& s, BufferView x_bf16, BufferView kp_out_bf16,
+                                     BufferView base_kernel_bf16, BufferView norm_bf16, BufferView out_bf16,
+                                     uint32_t rows, uint32_t hidden_size, uint32_t conv_k, uint32_t conv_g, uint32_t side,
+                                     float eps, bool add_residual, BufferView res_inout_bf16,
+                                     const DFlashStepParamsDev* d_params = nullptr, BufferView scratch_y_bf16 = {});
+
 // Per-head q / k RMSNorm (shared [head_dim] weights) + NeoX half-split RoPE + KV ring write (magneto
 // k_dflash_qk_rope_write_ring):
 //   qkv_bf16 row layout [q heads | k heads | v heads], row stride (q_heads + 2 kv_heads) * head_dim. Callers holding
@@ -271,9 +416,20 @@ Status qw4_df_gqa_attn_exact(const CudaStream& s, BufferView q_bf16, BufferView 
                              uint32_t head_dim, uint32_t ring_cap, uint32_t window_size, uint32_t block_rows,
                              int32_t anchor_pos, const DFlashStepParamsDev* d_params, bool is_causal);
 
-// logits[r, v] = s * h[r, :] . W[v, :] (FP32; BF16 or NVFP4_G16 lm_head shard [V_shard, H]); per row the top-16 by
+// logits[r, v] = scale_v * (h[r, :] . W[v, :]) (FP32 lane-strided fmaf chains + qw4_warp_sum); per row the top-16 by
 // qw4_df_better (NaN -> -inf), descending: out_ids [rows, 16] = v + vocab_offset, out_vals [rows, 16] = logit.
-// rows <= 16. Uses a file-scope __device__ scratch: NOT reentrant across concurrent streams on the SAME device.
+// lm_head shard [V_shard, H] formats (selected by lm_head_shard.quant, NOT DenseWeight::is_fp8_row()):
+//   * QuantKind::None       : w BF16 [V, H]; row_scale must be absent (else Unsupported); scale 1 (no multiply).
+//   * QuantKind::FP8_PerRow : w E4M3 U8 [V, H] + row_scale F32 [V] (required, >= 4 V bytes, 4-byte aligned);
+//                             scale_v = row_scale[v] (== HeadScreenState w_fp8 / row_scale).
+//   * QuantKind::NVFP4_G16  : w U8 [V, H / 2] (element k at nibble k: low nibble = even k), s_block E4M3 U8
+//                             [V, H / 16], H % 16 == 0; optional row_scale F32 [V] (e.g. HeadScreenState draft_s_row)
+//                             and optional s_tensor F32 [1] (each validated when present). scale_v = row_scale[v] *
+//                             s_tensor (one FP32 multiply when both), row_scale[v], s_tensor, or 1.
+//   Other QuantKinds => Unsupported. Weights dequantise exactly (e2m1 * e4m3 / e4m3) before the FP32 fmaf.
+// rows <= 16. Every row is rows-exact, and the accumulation order depends only on (format, H, h / w alignment), so
+// the v25 fast stage 1 (default) and STATOR_NO_V25_DFLASH_FAST_LMHEAD=1 (baseline) are BITWISE identical.
+// Uses a file-scope __device__ scratch: NOT reentrant across concurrent streams on the SAME device.
 Status qw4_df_lm_head_top16_exact(const CudaStream& s, BufferView h_bf16, const DenseWeight& lm_head_shard,
                                   uint32_t vocab_offset, uint32_t rows, BufferView out_ids_i32, BufferView out_vals_f32);
 
@@ -298,5 +454,10 @@ Status qw4_df_candidate_selector_exact(const CudaStream& s, BufferView final_h_b
                                        const DFlashStepParamsDev* d_params, uint32_t k_draft, uint32_t vocab_size,
                                        uint32_t hidden_size, uint32_t sel_rank, uint32_t top_k, float output_mul,
                                        BufferView out_packed_i32);
+
+// Test-only resource audit: inspects cudaFuncGetAttributes across EVERY instantiated qw4_df_* kernel in
+// qw4_dflash_exact.cu and qw4_dflash_mma.cu, writing the maximum localSizeBytes (must be 0 => LOCAL:0 / spill-free),
+// maximum numRegs, and number of kernels inspected.
+Status qw4_df_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
 
 } // namespace stator::qwen4::dflash

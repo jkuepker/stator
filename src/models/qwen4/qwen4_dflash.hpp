@@ -43,12 +43,19 @@
 // Rollback flags (cached at create(); anything but unset / "" / "0" disables):
 //   STATOR_NO_V25_DFLASH_GRAPHS=1  eager block body (no CUDA graph capture / replay)
 //   STATOR_NO_V25_DFLASH_SUFFIX=1  `try_suffix_propose` always declines
+//   STATOR_NO_V25_DFLASH_SUFFIX_GATE=1  restore the ungated suffix bypass (any >= 1 token continuation preempts the DFlash2
+//                                  block). Default (gate ON): the suffix draft needs match_len >= 3 AND at least
+//                                  min(cap, 3) continuation tokens, else `try_suffix_propose` declines and the neural
+//                                  block drafts the full k. Read LIVE on every `try_suffix_propose` call.
 
 #include "stator/cuda_ctx.hpp"
 #include "stator/types.hpp"
 
 #include <cstddef>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <span>
 #include <string>
@@ -102,6 +109,7 @@ inline constexpr uint32_t kDFlashIngestRowsCap = 256;  // rows per ingest chunk 
 inline constexpr uint32_t kDFlashStepKind      = 6;    // GraphKey::step_kind (0..5 are taken by decode/verify/mtp/...)
 inline constexpr const char* kDFlashNoGraphsEnv = "STATOR_NO_V25_DFLASH_GRAPHS";
 inline constexpr const char* kDFlashNoSuffixEnv = "STATOR_NO_V25_DFLASH_SUFFIX";
+inline constexpr const char* kDFlashNoSuffixGateEnv = "STATOR_NO_V25_DFLASH_SUFFIX_GATE";
 
 // ---------------------------------------------------------------------------------------------------------------------
 // GPU-free logic (unit / property tested). Everything here is also what the drafter itself calls.
@@ -255,16 +263,194 @@ constexpr uint32_t adaptive_k(const float* conf, uint32_t n, uint32_t k_max, flo
     return conf_truncate(conf, cap, conf_cut, keep_min_one);
 }
 
+// ---- adaptive-k gate (EMA of the per-step acceptance rate) ----------------------------------------------------------
+// Pure, constexpr, zero-heap. `df_gate_choose_k` returns 0 iff k_max == 0, otherwise a value in [1, k_max], monotone
+// non-decreasing in ema_accept_rate, in full_streak and in k_max. `df_gate_update` is monotone in `accepted`.
+inline constexpr float kDfGateDefaultAlpha = 0.25f;
+inline constexpr float kDfGateInitRate     = 0.75f;
+inline constexpr float kDfGateLowRate      = 0.18f; // below: k = 1
+inline constexpr float kDfGateMidRate      = 0.40f; // [low, mid): k = 3, [mid, high): k = 5
+inline constexpr float kDfGateHighRate     = 0.62f; // at or above: k = k_max
+
+struct DfGateState {
+    float    ema_accept_rate = kDfGateInitRate; // in [0, 1]
+    uint32_t steps           = 0;               // observed speculative steps (proposed > 0), saturating
+    uint32_t full_streak     = 0;               // consecutive full-accept steps (accepted == proposed), saturating
+    friend constexpr bool operator==(const DfGateState&, const DfGateState&) = default;
+};
+static_assert(std::is_trivially_copyable_v<DfGateState>);
+
+// Folds one completed speculative step into `*st` (and returns the new state). `proposed == 0` is an exact no-op;
+// accepted is clamped to proposed, alpha to [0, 1] (NaN -> default), the EMA to [0, 1] and to the interval between the old
+// EMA and the observed rate (a constant rate is approached monotonically, never overshot).
+// EMA = (1 - alpha) * ema + alpha * rate: a sum of two non-negative monotone terms, hence bit-monotone in ema and rate.
+constexpr DfGateState df_gate_update(DfGateState* st, uint32_t accepted, uint32_t proposed,
+                                     float alpha = kDfGateDefaultAlpha) noexcept {
+    if (proposed == 0u) return *st;
+    const uint32_t acc = accepted < proposed ? accepted : proposed;
+    float          a   = (alpha == alpha) ? alpha : kDfGateDefaultAlpha;
+    a                  = a < 0.0f ? 0.0f : (a > 1.0f ? 1.0f : a);
+    float e            = st->ema_accept_rate;
+    e                  = (e >= 0.0f) ? (e > 1.0f ? 1.0f : e) : 0.0f; // NaN -> 0
+    const float rate   = float(acc) / float(proposed);
+    float       n      = (1.0f - a) * e + a * rate;
+    const float lo     = e < rate ? e : rate;
+    const float hi     = e < rate ? rate : e;
+    n                  = n < lo ? lo : (n > hi ? hi : n);
+    st->ema_accept_rate = n;
+    if (st->steps != 0xffffffffu) ++st->steps;
+    if (acc == proposed) {
+        if (st->full_streak != 0xffffffffu) ++st->full_streak;
+    } else {
+        st->full_streak = 0u;
+    }
+    return *st;
+}
+constexpr DfGateState df_gate_update(DfGateState st, uint32_t accepted, uint32_t proposed,
+                                     float alpha = kDfGateDefaultAlpha) noexcept {
+    return df_gate_update(&st, accepted, proposed, alpha);
+}
+
+// Draft depth for the next step: k_max after a full-accept step, when ema >= kDfGateHighRate, or on a periodic probe
+// (`probe_interval != 0 && steps != 0 && steps % probe_interval == 0`); otherwise {1, 3, 5} by EMA tier, clamped to k_max.
+constexpr uint32_t df_gate_choose_k(const DfGateState& st, uint32_t k_max, uint32_t probe_interval = 0u) noexcept {
+    if (k_max == 0u) return 0u;
+    const float e = (st.ema_accept_rate >= 0.0f) ? st.ema_accept_rate : 0.0f;
+    if (st.full_streak >= 1u || e >= kDfGateHighRate ||
+        (probe_interval != 0u && st.steps != 0u && (st.steps % probe_interval) == 0u)) {
+        return k_max;
+    }
+    uint32_t raw = 1u;
+    if (e >= kDfGateMidRate) raw = 5u;
+    else if (e >= kDfGateLowRate) raw = 3u;
+    return raw < k_max ? raw : k_max;
+}
+
+// Confidence cut for `conf_truncate`: max_cut at ema 0 down to min_cut at ema 1 (non-increasing in ema).
+constexpr float df_gate_conf_cut(const DfGateState& st, float min_cut = 0.0f, float max_cut = 0.35f) noexcept {
+    const float e = (st.ema_accept_rate >= 0.0f) ? (st.ema_accept_rate > 1.0f ? 1.0f : st.ema_accept_rate) : 0.0f;
+    return max_cut - (max_cut - min_cut) * e;
+}
+
+// ---- v25 reward-optimal verify depth (throughput-maximising k, replaces the {3, 7} probe controller) ---------------------
+// The drafter always runs at the full k_req (no pre-draft demotion, no probe stutter); AFTER the selector chain exists the
+// verify depth b* in {1, 2, 3, 5, 7} (verify rows R = 1 + b in {2, 3, 4, 6, 8}, all <= kRowsPerStepMax, so exactly five
+// verify CUDA graphs) maximises the expected tokens emitted per millisecond:
+//   cum_j = prod_{i<=j} clamp(gamma * p_i, 0, 1)   E(b) = 1 + sum_{j<b} cum_j   S(b) = E(b) / (t_base + t_row * b)
+// `gamma` is the per-request confidence calibration (real / predicted acceptance, see DFlashRewardCalib).
+inline constexpr float    kDFlashRewardBaseMs     = 11.2f;
+inline constexpr float    kDFlashRewardRowMs      = 2.15f;
+inline constexpr uint32_t kDFlashRewardBuckets[5] = {1u, 2u, 3u, 5u, 7u};
+
+// Per-request calibration of the selector confidences: EMAs of the predicted (uncalibrated) and the real accepted draft
+// length; gamma = sqrt((real + 0.25) / (pred + 0.25)) clamped to [0.55, 1.15] scales every confidence.
+struct DFlashRewardCalib {
+    float    pred_ema = 2.0f;
+    float    real_ema = 1.9f;
+    float    gamma    = 0.95f;
+    uint32_t steps    = 0;
+    friend constexpr bool operator==(const DFlashRewardCalib&, const DFlashRewardCalib&) = default;
+};
+static_assert(std::is_trivially_copyable_v<DFlashRewardCalib>);
+
+// NaN / negative -> 0, huge / +inf -> 1e6 (so gamma * p can never overflow to inf and inf * 0 never yields NaN).
+constexpr float finite_prob(float x) noexcept {
+    if (!(x > 0.0f)) return 0.0f; // also catches NaN
+    return x > 1.0e6f ? 1.0e6f : x;
+}
+
+// Reward-optimal verify depth for the first `nk` selector confidences, capped at `avail`. 0 iff min(nk, avail) == 0;
+// otherwise a bucket in {1, 2, 3, 5, 7} that is <= min(nk, avail) and strictly maximises S(b) (ties keep the smaller b).
+// A null `probs` reads as all-zero confidence; NaN / negative inputs read as 0. Never returns b > min(nk, avail).
+constexpr uint32_t dflash_reward_verify_k(const float* probs, uint32_t nk, uint32_t avail, float gamma,
+                                          float t_base_ms = kDFlashRewardBaseMs,
+                                          float t_row_ms = kDFlashRewardRowMs) noexcept {
+    const uint32_t m = nk < avail ? nk : avail;
+    if (m == 0u) return 0u;
+    const float    g      = finite_prob(gamma);
+    const uint32_t top    = m < 7u ? m : 7u;
+    float          cum    = 1.0f;
+    float          e      = 1.0f;
+    float          best_s = -1.0e30f;
+    uint32_t       best   = 1u; // bucket 1 always exists when m >= 1 (also the fallback for NaN timing constants)
+    uint32_t       bi     = 0u;
+    for (uint32_t b = 1u; b <= top; ++b) {
+        float f = g * (probs != nullptr ? finite_prob(probs[b - 1u]) : 0.0f);
+        f       = f > 1.0f ? 1.0f : f;
+        cum *= f;
+        e += cum;
+        if (b == kDFlashRewardBuckets[bi]) {
+            ++bi;
+            const float s = e / (t_base_ms + t_row_ms * float(b));
+            if (s > best_s) {
+                best_s = s;
+                best   = b;
+            }
+        }
+    }
+    return best;
+}
+
+// Folds one completed GPU-drafted verify (K_draft drafted rows with confidences probs[0..K_draft), `accepted` of them
+// accepted) into the calibration. Null `c` / K_draft == 0 is a no-op; accepted is clamped to K_draft.
+inline void dflash_reward_calib_update(DFlashRewardCalib* c, const float* probs, uint32_t K_draft,
+                                       uint32_t accepted) noexcept {
+    if (c == nullptr || K_draft == 0u) return;
+    accepted    = std::min(accepted, K_draft);
+    float cum   = 1.0f;
+    float e_raw = 0.0f;
+    for (uint32_t j = 0; j < K_draft; ++j) {
+        const float p = probs != nullptr ? finite_prob(probs[j]) : 0.0f;
+        cum *= std::min(p, 1.0f);
+        e_raw += cum;
+    }
+    c->pred_ema = 0.8f * c->pred_ema + 0.2f * e_raw;
+    c->real_ema = 0.8f * c->real_ema + 0.2f * float(accepted);
+    c->gamma    = std::clamp(std::sqrt((c->real_ema + 0.25f) / (c->pred_ema + 0.25f)), 0.55f, 1.15f);
+    ++c->steps;
+}
+
+// Rounds `k` DOWN into the 5-tier verify buckets {1, 2, 3, 5, 7} (0 -> 0; 3..4 -> 3; 5..6 -> 5; >= 7 -> 7).
+constexpr uint32_t dflash_bucket_5tier_down(uint32_t k) noexcept {
+    if (k >= 7u) return 7u;
+    if (k >= 5u) return 5u;
+    if (k >= 3u) return 3u;
+    return k; // 0, 1, 2
+}
+
 // ---- suffix / prompt-lookup bypass ---------------------------------------------------------------------------------
-inline constexpr uint32_t kSuffixMinMatch   = 6u;    // the last 6 accepted tokens must occur earlier in the history
+inline constexpr uint32_t kSuffixMinMatch  = 6u;    // the last 6 accepted tokens must occur earlier in the history
 inline constexpr uint32_t kSuffixMaxMatch   = 64u;   // backwards extension bound of match_len
 inline constexpr uint32_t kSuffixScanWindow = 4096u; // occurrences must END within the last 4096 tokens (O(window) miss)
+// Strong-suffix gate (default ON; STATOR_NO_V25_DFLASH_SUFFIX_GATE=1 rolls back): bypassing the DFlash2 block needs a common
+// suffix >= kSuffixStrongMinMatch AND min(cap, kSuffixStrongMinCont) continuation tokens, so a 1..2 token overlap (period
+// 1..2 runs, trivial repeats) never preempts a k = 7 neural draft (v25 reward-k: relaxed 4 -> 3; the verify depth is now
+// bucketed down to {1, 2, 3, 5, 7}, so a short strong match is cheap to verify).
+inline constexpr uint32_t kSuffixStrongMinMatch = 3u;
+inline constexpr uint32_t kSuffixStrongMinCont  = 3u;
 
 struct SuffixMatch {
     uint32_t n         = 0; // draft tokens written (0 = miss)
     uint32_t match_end = 0; // index of the last token of the matched earlier occurrence
     uint32_t match_len = 0; // common suffix length (>= kSuffixMinMatch on a hit, <= kSuffixMaxMatch)
 };
+
+// True when the strong-suffix gate is active (STATOR_NO_V25_DFLASH_SUFFIX_GATE unset / "" / "0"). Read live.
+inline bool suffix_gate_enabled() noexcept { return !env_flag_disables(std::getenv(kDFlashNoSuffixGateEnv)); }
+
+// Draft-length cap: min(k_max, block_size - 1, kDFlashMaxBlock - 1); 0 when nothing can be drafted.
+constexpr uint32_t suffix_cap(uint32_t k_max, uint32_t block_size) noexcept {
+    if (k_max == 0u || block_size < 2u) return 0u;
+    return std::min({k_max, block_size - 1u, kDFlashMaxBlock - 1u});
+}
+// Does match `m` justify bypassing the neural drafter? Ungated: any 1 <= n <= cap. Gated: match_len >= 3 and n >= min(cap, 3).
+constexpr bool suffix_gate_accepts(const SuffixMatch& m, uint32_t k_max, uint32_t block_size, bool gate_enabled = true) noexcept {
+    const uint32_t cap = suffix_cap(k_max, block_size);
+    if (m.n == 0u || cap == 0u || m.n > cap) return false;
+    if (!gate_enabled) return true;
+    const uint32_t min_cont = cap < kSuffixStrongMinCont ? cap : kSuffixStrongMinCont;
+    return m.match_len >= kSuffixStrongMinMatch && m.n >= min_cont;
+}
 // `hist` = accepted token history whose LAST token is the current anchor. The MOST RECENT earlier occurrence of the last
 // kSuffixMinMatch tokens decides; only tokens that really exist in `hist` are proposed (never extrapolated). The draft is
 // min(k_max, block_size - 1, match_len, available continuation, kDFlashMaxBlock - 1) tokens, copied to `out` (>= 16 ints)
@@ -272,8 +458,28 @@ struct SuffixMatch {
 // a longer common suffix (match_len up to kSuffixMaxMatch) the full block.
 // `enabled == false` (STATOR_NO_V25_DFLASH_SUFFIX), a history shorter than kSuffixMinMatch + 1, k_max == 0 or
 // block_size < 2 is a miss. `window` 0 = unlimited.
+// `require_strong`: the most recent occurrence still decides, but if it fails `suffix_gate_accepts(.., true)` the result is a
+// miss (n == 0, `out` untouched); an older occurrence is never substituted (it would be stale / phase-misaligned).
 SuffixMatch suffix_lookup(std::span<const int32_t> hist, uint32_t k_max, uint32_t block_size, bool enabled, int32_t* out,
-                          size_t window = kSuffixScanWindow) noexcept;
+                          size_t window = kSuffixScanWindow, bool require_strong = false) noexcept;
+
+// The exact host logic of Qwen4DFlashDrafter::try_suffix_propose. On a miss `*out` is a zeroed proposal and false is
+// returned; on a hit 1 <= out->k <= cap, ids[0..k) are real history tokens, probs[0..k) == 1, from_suffix == true.
+inline bool suffix_propose(std::span<const int32_t> hist, uint32_t k_max, uint32_t block_size, bool suffix_enabled,
+                           bool gate_enabled, Qwen4DFlashProposal* out, size_t window = kSuffixScanWindow) noexcept {
+    if (out == nullptr) return false;
+    *out = Qwen4DFlashProposal{};
+    int32_t           ids[kDFlashMaxBlock] = {};
+    const SuffixMatch r = suffix_lookup(hist, k_max, block_size, suffix_enabled, ids, window, gate_enabled);
+    if (!suffix_gate_accepts(r, k_max, block_size, gate_enabled)) return false;
+    out->k = r.n;
+    for (uint32_t i = 0; i < r.n; ++i) {
+        out->ids[i]   = ids[i];
+        out->probs[i] = 1.0f;
+    }
+    out->from_suffix = true;
+    return true;
+}
 
 // ---- config.json ---------------------------------------------------------------------------------------------------
 // Parses + validates a drafter config.json: top-level geometry keys (required: hidden_size, num_hidden_layers,

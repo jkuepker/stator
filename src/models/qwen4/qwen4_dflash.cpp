@@ -123,7 +123,7 @@ struct FdGuard {
 namespace dflash_detail {
 
 SuffixMatch suffix_lookup(std::span<const int32_t> hist, uint32_t k_max, uint32_t block_size, bool enabled, int32_t* out,
-                          size_t window) noexcept {
+                          size_t window, bool require_strong) noexcept {
     SuffixMatch    r{};
     constexpr size_t G = kSuffixMinMatch;
     const size_t   N   = hist.size();
@@ -147,10 +147,11 @@ SuffixMatch suffix_lookup(std::span<const int32_t> hist, uint32_t k_max, uint32_
                 while (L < kSuffixMaxMatch && L <= e && h[e - L] == h[N - 1u - L]) ++L;
                 const size_t   avail = N - 1u - e; // >= 1 real continuation tokens (never extrapolated)
                 const uint32_t n     = uint32_t(std::min<size_t>({size_t(cap), avail, L}));
-                for (uint32_t w = 0; w < n; ++w) out[w] = h[e + 1u + w];
                 r.n         = n;
                 r.match_end = uint32_t(e);
                 r.match_len = uint32_t(L);
+                if (require_strong && !suffix_gate_accepts(r, k_max, block_size, true)) return SuffixMatch{}; // weak: decline
+                for (uint32_t w = 0; w < n; ++w) out[w] = h[e + 1u + w];
                 return r; // the most recent occurrence decides
             }
         }
@@ -824,8 +825,9 @@ struct Qwen4DFlashDrafter::Impl {
                                                  hd, kDFlashRingCap, cfg.sliding_window, rows, anchor_pos, dp, cfg.is_causal));
             // o_proj + attention conv (side 1) + residual + post_attention_layernorm
             DF_TRY(lin(s, L.o, ar, orr, rows));
-            DF_TRY(dflash::qw4_df_dyn_conv_exact(s, orr, dr, L.a_base, yr, rows, H, cfg.conv_kernel_size, cfg.conv_group_size, 1u, dp));
-            DF_TRY(dflash::qw4_df_rmsnorm_exact(s, yr, L.ln2, nr, rows, H, eps, /*add_residual=*/true, xr));
+            // Fused (bitwise-identical) dyn_conv side 1 + residual + norm; `yr` is only the unfused-fallback scratch.
+            DF_TRY(dflash::qw4_df_dyn_conv_rmsnorm_exact(s, orr, dr, L.a_base, L.ln2, nr, rows, H, cfg.conv_kernel_size,
+                                                         cfg.conv_group_size, 1u, eps, /*add_residual=*/true, xr, dp, yr));
             // MLP conv (side 0) + SwiGLU MLP
             DF_TRY(lin(s, L.mkp, nr, dr, rows));
             DF_TRY(dflash::qw4_df_dyn_conv_exact(s, nr, dr, L.m_base, cr, rows, H, cfg.conv_kernel_size, cfg.conv_group_size, 0u, dp));
@@ -838,9 +840,9 @@ struct Qwen4DFlashDrafter::Impl {
             }
             DF_TRY(lin(s, L.down, mr, orr, rows));
             // MLP conv (side 1) + residual + next ln1 / final norm
-            DF_TRY(dflash::qw4_df_dyn_conv_exact(s, orr, dr, L.m_base, yr, rows, H, cfg.conv_kernel_size, cfg.conv_group_size, 1u, dp));
-            DF_TRY(dflash::qw4_df_rmsnorm_exact(s, yr, last ? final_norm : layers[l + 1u].ln1, last ? hf : nr, rows, H, eps,
-                                                /*add_residual=*/true, xr));
+            DF_TRY(dflash::qw4_df_dyn_conv_rmsnorm_exact(s, orr, dr, L.m_base, last ? final_norm : layers[l + 1u].ln1,
+                                                         last ? hf : nr, rows, H, cfg.conv_kernel_size, cfg.conv_group_size,
+                                                         1u, eps, /*add_residual=*/true, xr, dp, yr));
         }
         return Status::Ok();
     }
@@ -1034,19 +1036,8 @@ Status Qwen4DFlashDrafter::select_chain(const CudaStream& stream, BufferView hid
 }
 
 bool Qwen4DFlashDrafter::try_suffix_propose(const std::vector<int32_t>& history, uint32_t k_max, Qwen4DFlashProposal* out) const {
-    if (out == nullptr) return false;
-    *out = Qwen4DFlashProposal{};
-    int32_t ids[kDFlashMaxBlock] = {};
-    const dflash_detail::SuffixMatch r = dflash_detail::suffix_lookup(std::span<const int32_t>(history.data(), history.size()), k_max,
-                                                                       impl_->cfg.block_size, impl_->suffix_enabled, ids);
-    if (r.n == 0u) return false;
-    out->k = r.n;
-    for (uint32_t i = 0; i < r.n; ++i) {
-        out->ids[i]   = ids[i];
-        out->probs[i] = 1.0f;
-    }
-    out->from_suffix = true;
-    return true;
+    return dflash_detail::suffix_propose(std::span<const int32_t>(history.data(), history.size()), k_max, impl_->cfg.block_size,
+                                         impl_->suffix_enabled, dflash_detail::suffix_gate_enabled(), out);
 }
 
 } // namespace stator::qwen4

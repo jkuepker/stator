@@ -11,8 +11,12 @@
 #include "format/json_meta.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <span>
 #include <cstring>
 #include <string>
 #include <type_traits>
@@ -729,6 +733,203 @@ void test_suffix() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// strong suffix gate (STATOR_NO_V25_DFLASH_SUFFIX_GATE) + adaptive-k gate state
+// ---------------------------------------------------------------------------------------------------------------------
+struct GateEnvGuard {
+    std::string saved;
+    bool        had = false;
+    GateEnvGuard() {
+        const char* v = std::getenv(kDFlashNoSuffixGateEnv);
+        had           = v != nullptr;
+        if (had) saved = v;
+    }
+    ~GateEnvGuard() {
+        if (had) ::setenv(kDFlashNoSuffixGateEnv, saved.c_str(), 1);
+        else ::unsetenv(kDFlashNoSuffixGateEnv);
+    }
+};
+
+static_assert(dd::df_gate_choose_k(dd::DfGateState{}, 7) == 7 && dd::df_gate_choose_k(dd::DfGateState{}, 0) == 0);
+static_assert(dd::df_gate_choose_k(dd::DfGateState{0.0f, 0, 0}, 7) == 1 && dd::df_gate_choose_k(dd::DfGateState{0.3f, 0, 0}, 7) == 3);
+static_assert(dd::df_gate_choose_k(dd::DfGateState{0.5f, 0, 0}, 7) == 5 && dd::df_gate_choose_k(dd::DfGateState{0.5f, 0, 0}, 4) == 4);
+static_assert(dd::df_gate_choose_k(dd::DfGateState{0.0f, 8, 0}, 7, 8) == 7 && dd::df_gate_choose_k(dd::DfGateState{0.0f, 7, 0}, 7, 8) == 1);
+static_assert(dd::df_gate_update(dd::DfGateState{}, 0, 0) == dd::DfGateState{});
+static_assert(dd::df_gate_update(dd::DfGateState{0.0f, 0, 0}, 7, 7).full_streak == 1 && dd::df_gate_update(dd::DfGateState{0.0f, 0, 0}, 7, 7).steps == 1);
+static_assert(dd::df_gate_update(dd::DfGateState{0.5f, 3, 2}, 99, 4).ema_accept_rate > 0.5f);
+static_assert(dd::df_gate_update(dd::DfGateState{0.5f, 3, 2}, 1, 4).full_streak == 0);
+// v25 reward-k: the strong-suffix gate is relaxed to match_len >= 3 AND n >= min(cap, 3).
+static_assert(dd::kSuffixStrongMinMatch == 3u && dd::kSuffixStrongMinCont == 3u);
+static_assert(dd::suffix_gate_accepts({7, 0, 6}, 7, 8) && dd::suffix_gate_accepts({3, 0, 6}, 7, 8) && !dd::suffix_gate_accepts({2, 0, 6}, 7, 8) &&
+              dd::suffix_gate_accepts({2, 0, 6}, 7, 8, false));
+static_assert(dd::suffix_gate_accepts({3, 0, 6}, 3, 8) && !dd::suffix_gate_accepts({2, 0, 6}, 3, 8) && dd::suffix_gate_accepts({1, 0, 6}, 1, 8));
+static_assert(!dd::suffix_gate_accepts({4, 0, 2}, 7, 8) && dd::suffix_gate_accepts({4, 0, 3}, 7, 8) && dd::suffix_gate_accepts({4, 0, 4}, 7, 8) &&
+              !dd::suffix_gate_accepts({8, 0, 9}, 7, 8, false));
+static_assert(!dd::suffix_gate_accepts({0, 0, 9}, 7, 8, false) && !dd::suffix_gate_accepts({1, 0, 9}, 0, 8, false) && !dd::suffix_gate_accepts({1, 0, 9}, 7, 1, false));
+
+void test_suffix_gate_and_df_gate() {
+    GateEnvGuard guard;
+    // env semantics
+    ::unsetenv(kDFlashNoSuffixGateEnv);
+    CHECK(dd::suffix_gate_enabled());
+    ::setenv(kDFlashNoSuffixGateEnv, "", 1);
+    CHECK(dd::suffix_gate_enabled());
+    ::setenv(kDFlashNoSuffixGateEnv, "0", 1);
+    CHECK(dd::suffix_gate_enabled());
+    ::setenv(kDFlashNoSuffixGateEnv, "1", 1);
+    CHECK(!dd::suffix_gate_enabled());
+    ::setenv(kDFlashNoSuffixGateEnv, "yes", 1);
+    CHECK(!dd::suffix_gate_enabled());
+    ::unsetenv(kDFlashNoSuffixGateEnv);
+
+    const auto S = [](const std::vector<int32_t>& h) { return std::span<const int32_t>(h.data(), h.size()); };
+
+    // the 12-token phrase x3 + 8-gram case of prop_qwen4_dflash_parity: hit, k = 7, ids[0] = phrase[8]
+    {
+        const std::vector<int32_t> phrase = {101, 202, 303, 404, 505, 606, 707, 808, 909, 1010, 1111, 1212};
+        std::vector<int32_t>       h;
+        for (int r = 0; r < 3; ++r) h.insert(h.end(), phrase.begin(), phrase.end());
+        h.insert(h.end(), phrase.begin(), phrase.begin() + 8);
+        for (const bool gate : {true, false}) {
+            Qwen4DFlashProposal p{};
+            CHECK(dd::suffix_propose(S(h), 7, 8, true, gate, &p));
+            CHECK(p.from_suffix && p.k == 7 && p.ids[0] == 909 && p.ids[6] == 303 && p.ids[7] == 0 && p.probs[0] == 1.0f && p.probs[7] == 0.0f);
+        }
+        int32_t out[16] = {};
+        const auto r = dd::suffix_lookup(S(h), 7, 8, true, out, dd::kSuffixScanWindow, true);
+        CHECK(r.n == 7 && r.match_end == 31 && out[0] == 909);
+    }
+    // period-1 run x^7: the only earlier occurrence has avail == 1 -> gated: decline (DFlash2 k = 7 runs); ungated: 1 token
+    {
+        const std::vector<int32_t> h(7, 5);
+        Qwen4DFlashProposal        p{};
+        p.k = 99;
+        CHECK(!dd::suffix_propose(S(h), 7, 8, true, true, &p));
+        CHECK(p.k == 0 && !p.from_suffix && p.ids[0] == 0 && p.probs[0] == 0.0f);
+        CHECK(dd::suffix_propose(S(h), 7, 8, true, false, &p) && p.k == 1 && p.ids[0] == 5 && p.from_suffix);
+        int32_t out[16] = {};
+        out[0]          = 123;
+        CHECK(dd::suffix_lookup(S(h), 7, 8, true, out, dd::kSuffixScanWindow, true).n == 0 && out[0] == 123); // out untouched on decline
+        CHECK(dd::suffix_lookup(S(h), 7, 8, true, out, dd::kSuffixScanWindow, false).n == 1);
+    }
+    // avail == 2 (the P P overlap ... a period-3 run): the most recent occurrence decides, older ones are never substituted
+    {
+        // period-2 run: the most recent earlier occurrence ends 2 tokens before the end (avail == 2); the older one (avail 4)
+        // is never substituted
+        const std::vector<int32_t> h = {9, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2};
+        Qwen4DFlashProposal        p{};
+        CHECK(!dd::suffix_propose(S(h), 7, 8, true, true, &p) && p.k == 0);
+        CHECK(dd::suffix_propose(S(h), 7, 8, true, false, &p) && p.k == 2 && p.ids[0] == 1 && p.ids[1] == 2);
+        // cap 2 (k_max 2): n == cap == 2 is a strong hit even though 2 < 3
+        CHECK(dd::suffix_propose(S(h), 2, 8, true, true, &p) && p.k == 2 && p.ids[1] == 2);
+        CHECK(!dd::suffix_propose(S(h), 3, 8, true, true, &p)); // cap 3 -> needs 3, has 2
+    }
+    // v25 reward-k relaxed gate: a period-3 run (most recent earlier occurrence has avail == 3) now bypasses with k = 3,
+    // a period-2 run (avail == 2) still never does (needs min(cap, 3) = 3 continuation tokens)
+    {
+        const std::vector<int32_t> h = {9, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3};
+        Qwen4DFlashProposal        p{};
+        CHECK(dd::suffix_propose(S(h), 7, 8, true, true, &p) && p.k == 3 && p.from_suffix);
+        CHECK(p.ids[0] == 1 && p.ids[1] == 2 && p.ids[2] == 3 && p.ids[3] == 0);
+    }
+    // suffix disabled / bad args
+    {
+        std::vector<int32_t> h(30, 0);
+        for (size_t i = 0; i < h.size(); ++i) h[i] = int32_t(i % 12);
+        Qwen4DFlashProposal p{};
+        CHECK(dd::suffix_propose(S(h), 7, 8, true, true, &p) && p.k == 7);
+        CHECK(!dd::suffix_propose(S(h), 7, 8, false, true, &p) && p.k == 0);
+        CHECK(!dd::suffix_propose(S(h), 0, 8, true, true, &p) && !dd::suffix_propose(S(h), 7, 1, true, false, &p));
+        CHECK(!dd::suffix_propose(S(h), 7, 8, true, true, nullptr));
+    }
+
+    // DfGateState
+    {
+        dd::DfGateState st;
+        CHECK(st.ema_accept_rate == dd::kDfGateInitRate && st.steps == 0 && st.full_streak == 0);
+        CHECK(dd::df_gate_choose_k(st, 7) == 7);
+        for (int i = 0; i < 40; ++i) dd::df_gate_update(&st, 0, 7);
+        CHECK(st.ema_accept_rate >= 0.0f && st.ema_accept_rate < 0.01f && st.steps == 40 && st.full_streak == 0);
+        CHECK(dd::df_gate_choose_k(st, 7) == 1 && dd::df_gate_choose_k(st, 1) == 1);
+        st = dd::df_gate_update(st, 7, 7); // a single full accept ramps straight back to k_max
+        CHECK(st.full_streak == 1 && dd::df_gate_choose_k(st, 7) == 7);
+        dd::DfGateState s2;
+        s2 = dd::df_gate_update(s2, 3, 4, 0.5f);
+        CHECK(s2.ema_accept_rate == 0.75f && s2.steps == 1);
+        CHECK(dd::df_gate_update(s2, 5, 0) == s2); // proposed == 0: no-op
+        CHECK(dd::df_gate_conf_cut(dd::DfGateState{0.0f, 0, 0}) == 0.35f && dd::df_gate_conf_cut(dd::DfGateState{1.0f, 0, 0}) == 0.0f);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// v25 reward-optimal verify depth: dflash_reward_verify_k / dflash_reward_calib_update / dflash_bucket_5tier_down
+// ---------------------------------------------------------------------------------------------------------------------
+static_assert(std::is_trivially_copyable_v<dd::DFlashRewardCalib>);
+static_assert(dd::DFlashRewardCalib{}.pred_ema == 2.0f && dd::DFlashRewardCalib{}.real_ema == 1.9f && dd::DFlashRewardCalib{}.gamma == 0.95f &&
+              dd::DFlashRewardCalib{}.steps == 0u && dd::DFlashRewardCalib{} == dd::DFlashRewardCalib{});
+static_assert(dd::kDFlashRewardBaseMs == 11.2f && dd::kDFlashRewardRowMs == 2.15f);
+static_assert(dd::kDFlashRewardBuckets[0] == 1u && dd::kDFlashRewardBuckets[1] == 2u && dd::kDFlashRewardBuckets[2] == 3u &&
+              dd::kDFlashRewardBuckets[3] == 5u && dd::kDFlashRewardBuckets[4] == 7u);
+static_assert(dd::dflash_bucket_5tier_down(0) == 0 && dd::dflash_bucket_5tier_down(1) == 1 && dd::dflash_bucket_5tier_down(2) == 2 &&
+              dd::dflash_bucket_5tier_down(3) == 3 && dd::dflash_bucket_5tier_down(4) == 3 && dd::dflash_bucket_5tier_down(5) == 5 &&
+              dd::dflash_bucket_5tier_down(6) == 5 && dd::dflash_bucket_5tier_down(7) == 7 && dd::dflash_bucket_5tier_down(100) == 7);
+static_assert(dd::dflash_reward_verify_k(nullptr, 0, 7, 1.0f) == 0 && dd::dflash_reward_verify_k(nullptr, 7, 0, 1.0f) == 0 &&
+              dd::dflash_reward_verify_k(nullptr, 7, 7, 1.0f) == 1);
+
+void test_reward_k() {
+    const float ones[7] = {1, 1, 1, 1, 1, 1, 1};
+    const float zeros[7] = {};
+    const float p6[7]   = {0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f};
+    const float p9[7]   = {0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
+    // certain drafts verify the full depth, hopeless drafts the minimum, mid confidence an interior bucket
+    CHECK(dd::dflash_reward_verify_k(ones, 7, 7, 1.0f) == 7);
+    CHECK(dd::dflash_reward_verify_k(p9, 7, 7, 1.0f) == 7);
+    CHECK(dd::dflash_reward_verify_k(p6, 7, 7, 1.0f) == 2);
+    CHECK(dd::dflash_reward_verify_k(zeros, 7, 7, 1.0f) == 1);
+    // capped at min(nk, avail) and rounded DOWN into the buckets
+    CHECK(dd::dflash_reward_verify_k(ones, 7, 6, 1.0f) == 5 && dd::dflash_reward_verify_k(ones, 7, 4, 1.0f) == 3);
+    CHECK(dd::dflash_reward_verify_k(ones, 2, 7, 1.0f) == 2 && dd::dflash_reward_verify_k(ones, 1, 7, 1.0f) == 1);
+    CHECK(dd::dflash_reward_verify_k(ones, 0, 7, 1.0f) == 0 && dd::dflash_reward_verify_k(ones, 7, 0, 1.0f) == 0);
+    // null probs / NaN / negative / inf inputs are safe (read as zero confidence, or saturate at 1)
+    const float nanp[7] = {std::numeric_limits<float>::quiet_NaN(), 1, 1, 1, 1, 1, 1};
+    const float negp[7] = {-1, -1, -1, -1, -1, -1, -1};
+    const float infp[7] = {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(), 1, 1, 1, 1, 1};
+    CHECK(dd::dflash_reward_verify_k(nullptr, 7, 7, 1.0f) == 1 && dd::dflash_reward_verify_k(nanp, 7, 7, 1.0f) == 1);
+    CHECK(dd::dflash_reward_verify_k(negp, 7, 7, 1.0f) == 1);
+    CHECK(dd::dflash_reward_verify_k(infp, 7, 7, 1.0f) == 7);
+    CHECK(dd::dflash_reward_verify_k(ones, 7, 7, std::numeric_limits<float>::quiet_NaN()) == 1);
+    CHECK(dd::dflash_reward_verify_k(ones, 7, 7, -2.0f) == 1);
+    CHECK(dd::dflash_reward_verify_k(infp, 7, 7, 0.0f) == 1); // inf * 0 must not become NaN
+    // gamma scales confidences: low calibration shortens, high calibration (clamped per row at 1) lengthens
+    CHECK(dd::dflash_reward_verify_k(p9, 7, 7, 0.55f) <= dd::dflash_reward_verify_k(p9, 7, 7, 1.0f));
+    CHECK(dd::dflash_reward_verify_k(p6, 7, 7, 1.15f) >= dd::dflash_reward_verify_k(p6, 7, 7, 1.0f));
+    // ties keep the smaller b: with zero row cost and zero confidence every bucket scores identically
+    CHECK(dd::dflash_reward_verify_k(zeros, 7, 7, 1.0f, 10.0f, 0.0f) == 1);
+    CHECK(dd::dflash_reward_verify_k(ones, 7, 7, 1.0f, 10.0f, 0.0f) == 7); // free rows: deepest wins
+    // calibration
+    {
+        dd::DFlashRewardCalib c;
+        dd::dflash_reward_calib_update(nullptr, ones, 3, 3); // no crash
+        const dd::DFlashRewardCalib before = c;
+        dd::dflash_reward_calib_update(&c, ones, 0, 0); // K_draft == 0: no-op
+        CHECK(c == before);
+        dd::dflash_reward_calib_update(&c, nullptr, 3, 3); // null probs = zero predicted, 3 real
+        CHECK(c.steps == 1 && std::fabs(c.pred_ema - 1.6f) < 1e-6f && std::fabs(c.real_ema - 2.12f) < 1e-5f);
+        CHECK(std::fabs(c.gamma - std::sqrt(2.37f / 1.85f)) < 1e-5f);
+        dd::DFlashRewardCalib d = before;
+        dd::dflash_reward_calib_update(&d, nullptr, 3, 99); // accepted clamps to K_draft
+        CHECK(d == c);
+        // systematic over-confidence (probs 1, nothing accepted) drives gamma to the 0.55 floor; under-confidence to 1.15
+        dd::DFlashRewardCalib lo, hi;
+        for (int i = 0; i < 200; ++i) {
+            dd::dflash_reward_calib_update(&lo, ones, 7, 0);
+            dd::dflash_reward_calib_update(&hi, zeros, 7, 7);
+            CHECK(lo.gamma >= 0.55f && lo.gamma <= 1.15f && hi.gamma >= 0.55f && hi.gamma <= 1.15f);
+        }
+        CHECK(lo.gamma == 0.55f && hi.gamma == 1.15f && lo.steps == 200u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -738,6 +939,8 @@ int main() {
     test_ring_and_state();
     test_bucket_and_adaptive_k();
     test_suffix();
+    test_suffix_gate_and_df_gate();
+    test_reward_k();
     std::printf("test_qwen4_dflash_loader: %d checks, %d failures (json backend: %s)\n", g_checks, g_failures,
                 have_json() ? "yes" : "no");
     return g_failures == 0 ? 0 : 1;

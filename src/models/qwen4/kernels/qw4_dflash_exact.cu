@@ -1,11 +1,13 @@
 // src/models/qwen4/kernels/qw4_dflash_exact.cu — Qwen4 DFlash2 drafter kernels, IEEE-strict TU (sm_121a).
 //
 // Compiled WITHOUT fast math (CudaBlackwell.cmake: --ftz=false --prec-div=true --prec-sqrt=true). Transcendentals use
-// the accurate CUDA math library (expf, logf, exp2f, sinf, cosf, rsqrtf), never the approximate fast-math intrinsics.
+// the accurate CUDA math library (expf, logf, exp2f, rsqrtf) plus register-only IEEE-exact qw4_df_sincosf_bits_exact
+// (avoiding libdevice sinf/cosf local-array Payne-Hanek stack frames), never the approximate fast-math intrinsics.
 // Products that magneto writes as separately rounded terms use __fmul_rn / __fadd_rn (never contracted);
 // accumulations use explicit fmaf chains and the fixed-order qw4_warp_sum butterfly, so every row's result depends
 // only on its own inputs (rows-exact) and is identical for eager launches and CUDA-graph replays. CUDA cores only
-// (no datacenter-Blackwell tensor-memory instructions).
+// (no datacenter-Blackwell tensor-memory instructions); on SM120+ the lm_head FP8 / NVFP4 weight decode uses the
+// exact cvt.rn.f16x2.{e4m3x2,e2m1x2} PTX (guarded by __CUDA_ARCH__ >= 1200, software decode below that).
 //
 // Math reference: magneto core/kernels/dflash_ops.hip (k_dflash_*), models/qwen4/src/qwen4_dflash.cpp. See
 // qw4_dflash_kernels.hpp for the per-kernel contracts and the d_params field table.
@@ -22,6 +24,74 @@
 #include <string>
 
 namespace stator::qwen4::dflash {
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// SM120 / SM121 hardware FP8 / FP4 decode (named namespace, non-static: defined and used only under this guard).
+// Both are EXACT: every finite E4M3 is an FP16 normal / subnormal-free value, and an E2M1 x E4M3 product has <= 6
+// significant bits within [2^-10, 2688] (FP16 normal range), so cvt + mul.rn.f16x2 + cvt.f32.f16 == the software
+// decode for every finite code; NaN codes (0x7F / 0xFF) decode to NaN either way (=> the logit maps to -inf).
+namespace df_arch {
+
+// 4 E4M3 bytes (byte i -> out[i]) == qw4_head_screen.cu hs_decode4.
+__device__ __forceinline__ void df_e4m3x4(uint32_t word, float* out) {
+    asm("{\n\t"
+        ".reg .b16 b01, b23, h0, h1, h2, h3;\n\t"
+        ".reg .b32 p01, p23;\n\t"
+        "mov.b32 {b01, b23}, %4;\n\t"
+        "cvt.rn.f16x2.e4m3x2 p01, b01;\n\t"
+        "cvt.rn.f16x2.e4m3x2 p23, b23;\n\t"
+        "mov.b32 {h0, h1}, p01;\n\t"
+        "mov.b32 {h2, h3}, p23;\n\t"
+        "cvt.f32.f16 %0, h0;\n\t"
+        "cvt.f32.f16 %1, h1;\n\t"
+        "cvt.f32.f16 %2, h2;\n\t"
+        "cvt.f32.f16 %3, h3;\n\t"
+        "}\n"
+        : "=f"(out[0]), "=f"(out[1]), "=f"(out[2]), "=f"(out[3])
+        : "r"(word));
+}
+
+// 8 packed E2M1 nibbles (element e at nibble e) x one E4M3 block-scale byte -> 8 exact FP32 weights
+// (== qw4_head_screen.cu hs_nvfp4_dequant8: the "-0" nibble 0x8 is scrubbed to +0 first, like df_e2m1).
+__device__ __forceinline__ void df_nvfp4x8(uint32_t wpack, uint32_t sb_byte, float* wf) {
+    const uint32_t nz    = ((wpack & 0x77777777u) + 0x77777777u) & 0x88888888u;
+    const uint32_t clean = (wpack & 0x77777777u) | ((wpack & 0x88888888u) & nz);
+
+    uint32_t             h_sb;
+    const unsigned short sb2 = static_cast<unsigned short>((sb_byte & 0xFFu) | ((sb_byte & 0xFFu) << 8));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h_sb) : "h"(sb2));
+
+    uint32_t h0, h1, h2, h3;
+    asm("{\n"
+        "  .reg .b8 b0, b1, b2, b3;\n"
+        "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+        "  cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+        "}\n"
+        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+        : "r"(clean));
+
+    const uint32_t hh[4] = {h0, h1, h2, h3};
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        uint32_t prod;
+        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(prod) : "r"(hh[i]), "r"(h_sb));
+        asm("{\n"
+            "  .reg .b16 lo, hi;\n"
+            "  mov.b32 {lo, hi}, %2;\n"
+            "  cvt.f32.f16 %0, lo;\n"
+            "  cvt.f32.f16 %1, hi;\n"
+            "}\n"
+            : "=f"(wf[2u * i]), "=f"(wf[2u * i + 1u])
+            : "r"(prod));
+    }
+}
+
+} // namespace df_arch
+#endif
+
 namespace {
 
 using namespace stator::qwen4::detail;
@@ -66,20 +136,84 @@ __device__ __forceinline__ bool df_better(float va, int32_t ia, float vb, int32_
     return va > vb || (va == vb && ia < ib);
 }
 
-// acc[r] += x[r, :] . w[:] for r < nr (nr <= 16), BF16 weights. Lane-strided 8-element chunks (vec) or elements.
-__device__ __forceinline__ void df_dots_bf16(const uint16_t* __restrict__ x, uint32_t nr, uint32_t K,
+// ---- Weight loads (kStream: evict-first `ld.global.cs` for the lm_head weight stream; the bits are identical) ----
+template <bool kStream>
+__device__ __forceinline__ uint4 df_ld16(const void* p) {
+    const uint4* q = reinterpret_cast<const uint4*>(p);
+    uint4        v;
+    if constexpr (kStream) {
+        v = __ldcs(q);
+    } else {
+        v = *q;
+    }
+    return v;
+}
+
+template <bool kStream>
+__device__ __forceinline__ uint2 df_ld8(const void* p) {
+    const uint2* q = reinterpret_cast<const uint2*>(p);
+    uint2        v;
+    if constexpr (kStream) {
+        v = __ldcs(q);
+    } else {
+        v = *q;
+    }
+    return v;
+}
+
+// 16 E4M3 bytes (byte i of the 16-byte vector -> wf[i]), exact.
+__device__ __forceinline__ void df_e4m3x16(uint4 q, float (&wf)[16]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    df_arch::df_e4m3x4(q.x, &wf[0]);
+    df_arch::df_e4m3x4(q.y, &wf[4]);
+    df_arch::df_e4m3x4(q.z, &wf[8]);
+    df_arch::df_e4m3x4(q.w, &wf[12]);
+#else
+    const uint32_t wd[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+    for (uint32_t i = 0; i < 4u; ++i) {
+#pragma unroll
+        for (uint32_t b = 0; b < 4u; ++b) wf[4u * i + b] = qw4_e4m3_to_f32((wd[i] >> (8u * b)) & 0xFFu);
+    }
+#endif
+}
+
+// One NVFP4_G16 block: 16 E2M1 nibbles (element e at nibble e of the 8-byte vector) x E4M3 scale -> exact FP32.
+__device__ __forceinline__ void df_nvfp4x16(uint2 wq, uint32_t sb_byte, float (&wf)[16]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    df_arch::df_nvfp4x8(wq.x, sb_byte, &wf[0]);
+    df_arch::df_nvfp4x8(wq.y, sb_byte, &wf[8]);
+#else
+    const float sc = qw4_e4m3_to_f32(sb_byte & 0xFFu);
+#pragma unroll
+    for (uint32_t j = 0; j < 8u; ++j) {
+        wf[j]      = __fmul_rn(df_e2m1((wq.x >> (4u * j)) & 0xFu), sc);
+        wf[8u + j] = __fmul_rn(df_e2m1((wq.y >> (4u * j)) & 0xFu), sc);
+    }
+#endif
+}
+
+// The dot helpers below accumulate acc[r] += x[r, :] . w[:] for r < nr (nr <= kRT), x row r at x + r * xs (global
+// or shared memory: the FP32 operation sequence is identical). Each lane walks its lane-strided chunks in ascending
+// order and, per chunk, every row's fmaf chain in ascending element order; the caller reduces with df_reduce_rows.
+// `vec` selects chunked (16-byte weight vectors) vs element-strided order and is a pure function of the host's
+// (format, K, x / w base alignment) => any two kernels calling a helper with the same vec produce identical bits.
+
+// BF16 weights: lane-strided 8-element chunks (vec: K % 8 == 0, 16-byte aligned x and w) or elements.
+template <bool kStream = false, uint32_t kRT>
+__device__ __forceinline__ void df_dots_bf16(const uint16_t* __restrict__ x, uint32_t xs, uint32_t nr, uint32_t K,
                                              const uint16_t* __restrict__ w, bool vec, uint32_t lane,
-                                             float (&acc)[kRowTile]) {
+                                             float (&acc)[kRT]) {
     if (vec) {
         const uint32_t n8 = K >> 3;
         for (uint32_t c = lane; c < n8; c += 32u) {
             float wf[8];
-            qw4_unpack8(*reinterpret_cast<const uint4*>(w + uint64_t(c) * 8u), wf);
+            qw4_unpack8(df_ld16<kStream>(w + uint64_t(c) * 8u), wf);
 #pragma unroll
-            for (uint32_t r = 0; r < kRowTile; ++r) {
+            for (uint32_t r = 0; r < kRT; ++r) {
                 if (r < nr) {
                     float xf[8];
-                    qw4_unpack8(*reinterpret_cast<const uint4*>(x + uint64_t(r) * K + uint64_t(c) * 8u), xf);
+                    qw4_unpack8(*reinterpret_cast<const uint4*>(x + uint64_t(r) * xs + uint64_t(c) * 8u), xf);
 #pragma unroll
                     for (uint32_t j = 0; j < 8u; ++j) acc[r] = fmaf(xf[j], wf[j], acc[r]);
                 }
@@ -89,38 +223,70 @@ __device__ __forceinline__ void df_dots_bf16(const uint16_t* __restrict__ x, uin
         for (uint32_t k = lane; k < K; k += 32u) {
             const float wv = qw4_bf2f(w[k]);
 #pragma unroll
-            for (uint32_t r = 0; r < kRowTile; ++r) {
-                if (r < nr) acc[r] = fmaf(qw4_bf2f(x[uint64_t(r) * K + k]), wv, acc[r]);
+            for (uint32_t r = 0; r < kRT; ++r) {
+                if (r < nr) acc[r] = fmaf(qw4_bf2f(x[uint64_t(r) * xs + k]), wv, acc[r]);
             }
         }
     }
 }
 
-// acc[r] += x[r, :] . (e4m3(sb[k / 16]) * e2m1(q[k])) for r < nr (the s_tensor factor is applied by the caller).
-// Each dequantised weight is exact in FP32. vec: lane-strided 16-element blocks (8 weight bytes + 1 scale byte).
-__device__ __forceinline__ void df_dots_fp4(const uint16_t* __restrict__ x, uint32_t nr, uint32_t K,
+// FP8 E4M3 weights (the row scale is applied by the caller): lane-strided 16-element chunks (vec: K % 16 == 0,
+// 16-byte aligned x and w; == qw4_head_screen_pass1's lane mapping) or elements.
+template <bool kStream, uint32_t kRT>
+__device__ __forceinline__ void df_dots_fp8(const uint16_t* __restrict__ x, uint32_t xs, uint32_t nr, uint32_t K,
+                                            const uint8_t* __restrict__ w, bool vec, uint32_t lane, float (&acc)[kRT]) {
+    if (vec) {
+        const uint32_t n16 = K >> 4;
+        for (uint32_t b = lane; b < n16; b += 32u) {
+            float wf[16];
+            df_e4m3x16(df_ld16<kStream>(w + uint64_t(b) * 16u), wf);
+#pragma unroll
+            for (uint32_t r = 0; r < kRT; ++r) {
+                if (r < nr) {
+                    const uint16_t* xr = x + uint64_t(r) * xs + uint64_t(b) * 16u;
+                    float           xf[8];
+                    qw4_unpack8(*reinterpret_cast<const uint4*>(xr), xf);
+#pragma unroll
+                    for (uint32_t j = 0; j < 8u; ++j) acc[r] = fmaf(xf[j], wf[j], acc[r]);
+                    qw4_unpack8(*reinterpret_cast<const uint4*>(xr + 8), xf);
+#pragma unroll
+                    for (uint32_t j = 0; j < 8u; ++j) acc[r] = fmaf(xf[j], wf[8u + j], acc[r]);
+                }
+            }
+        }
+    } else {
+        for (uint32_t k = lane; k < K; k += 32u) {
+            const float wv = qw4_e4m3_to_f32(w[k]);
+#pragma unroll
+            for (uint32_t r = 0; r < kRT; ++r) {
+                if (r < nr) acc[r] = fmaf(qw4_bf2f(x[uint64_t(r) * xs + k]), wv, acc[r]);
+            }
+        }
+    }
+}
+
+// NVFP4_G16 weights: e4m3(sb[k / 16]) * e2m1(q[k]) (exact in FP32; the row / tensor scales are applied by the
+// caller). vec: lane-strided 16-element blocks (8 weight bytes + 1 scale byte; 8-byte aligned q, 16-byte aligned x).
+template <bool kStream, uint32_t kRT>
+__device__ __forceinline__ void df_dots_fp4(const uint16_t* __restrict__ x, uint32_t xs, uint32_t nr, uint32_t K,
                                             const uint8_t* __restrict__ q, const uint8_t* __restrict__ sb, bool vec,
-                                            uint32_t lane, float (&acc)[kRowTile]) {
+                                            uint32_t lane, float (&acc)[kRT]) {
     if (vec) {
         const uint32_t nb = K >> 4;
         for (uint32_t b = lane; b < nb; b += 32u) {
-            const uint2 wq = *reinterpret_cast<const uint2*>(q + uint64_t(b) * 8u);
-            const float sc = qw4_e4m3_to_f32(sb[b]);
-            float       wf[16];
+            float wf[16];
+            df_nvfp4x16(df_ld8<kStream>(q + uint64_t(b) * 8u), sb[b], wf);
 #pragma unroll
-            for (uint32_t j = 0; j < 8u; ++j) {
-                wf[j]      = __fmul_rn(df_e2m1((wq.x >> (4u * j)) & 0xFu), sc);
-                wf[8u + j] = __fmul_rn(df_e2m1((wq.y >> (4u * j)) & 0xFu), sc);
-            }
-#pragma unroll
-            for (uint32_t r = 0; r < kRowTile; ++r) {
+            for (uint32_t r = 0; r < kRT; ++r) {
                 if (r < nr) {
-                    const uint16_t* xr = x + uint64_t(r) * K + uint64_t(b) * 16u;
-                    float           xf[16];
+                    const uint16_t* xr = x + uint64_t(r) * xs + uint64_t(b) * 16u;
+                    float           xf[8];
                     qw4_unpack8(*reinterpret_cast<const uint4*>(xr), xf);
-                    qw4_unpack8(*reinterpret_cast<const uint4*>(xr + 8), xf + 8);
 #pragma unroll
-                    for (uint32_t j = 0; j < 16u; ++j) acc[r] = fmaf(xf[j], wf[j], acc[r]);
+                    for (uint32_t j = 0; j < 8u; ++j) acc[r] = fmaf(xf[j], wf[j], acc[r]);
+                    qw4_unpack8(*reinterpret_cast<const uint4*>(xr + 8), xf);
+#pragma unroll
+                    for (uint32_t j = 0; j < 8u; ++j) acc[r] = fmaf(xf[j], wf[8u + j], acc[r]);
                 }
             }
         }
@@ -130,17 +296,18 @@ __device__ __forceinline__ void df_dots_fp4(const uint16_t* __restrict__ x, uint
             const uint32_t nib  = (k & 1u) != 0u ? (byte >> 4) : (byte & 0xFu);
             const float    wv   = __fmul_rn(df_e2m1(nib), qw4_e4m3_to_f32(sb[k >> 4]));
 #pragma unroll
-            for (uint32_t r = 0; r < kRowTile; ++r) {
-                if (r < nr) acc[r] = fmaf(qw4_bf2f(x[uint64_t(r) * K + k]), wv, acc[r]);
+            for (uint32_t r = 0; r < kRT; ++r) {
+                if (r < nr) acc[r] = fmaf(qw4_bf2f(x[uint64_t(r) * xs + k]), wv, acc[r]);
             }
         }
     }
 }
 
 // Warp-uniform reduction of acc[r] for r < nr (every lane ends with the same bits).
-__device__ __forceinline__ void df_reduce_rows(uint32_t nr, float (&acc)[kRowTile]) {
+template <uint32_t kRT>
+__device__ __forceinline__ void df_reduce_rows(uint32_t nr, float (&acc)[kRT]) {
 #pragma unroll
-    for (uint32_t r = 0; r < kRowTile; ++r) {
+    for (uint32_t r = 0; r < kRT; ++r) {
         if (r < nr) acc[r] = qw4_warp_sum(acc[r]);
     }
 }
@@ -251,7 +418,7 @@ __global__ void qw4_df_linear_bf16_kernel(const uint16_t* __restrict__ x, const 
     float          acc[kRowTile];
 #pragma unroll
     for (uint32_t r = 0; r < kRowTile; ++r) acc[r] = 0.0f;
-    df_dots_bf16(x + uint64_t(r0) * K, nr, K, w + uint64_t(n) * K, vec != 0, lane, acc);
+    df_dots_bf16(x + uint64_t(r0) * K, K, nr, K, w + uint64_t(n) * K, vec != 0, lane, acc);
     df_reduce_rows(nr, acc);
     if (lane == 0u) {
 #pragma unroll
@@ -333,8 +500,74 @@ __global__ void qw4_df_dyn_conv_kernel(const uint16_t* __restrict__ x, const uin
 }
 
 // =====================================================================================================================
-// 7. q / k RMSNorm + NeoX RoPE + ring write (magneto k_dflash_qk_rope_write_ring); grid (heads, rows), block head_dim
+// 6b. Fused dynamic conv + residual + RMSNorm (magneto dyn_conv_res_norm). Grid rows, block 256 (one row per block).
+//     Per element the conv is qw4_df_dyn_conv_kernel's operation sequence, rounded through BF16 exactly like the
+//     unfused intermediate (qw4_rA), then qw4_df_rmsnorm_kernel's body with the same thread -> channel mapping
+//     (c = tid + 256 i) => fmaf chains and qw4_block_sum256 order identical => BITWISE == the unfused pair.
+//     out / res never overlap x (host-checked); out may alias res (each thread writes res[c] before out[c]).
 // =====================================================================================================================
+__launch_bounds__(256)
+__global__ void qw4_df_dyn_conv_rmsnorm_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ kp,
+                                               const uint16_t* __restrict__ base_k, const uint16_t* __restrict__ norm_w,
+                                               uint16_t* out, uint16_t* res, uint32_t H, uint32_t conv_k,
+                                               uint32_t conv_g, uint32_t side,
+                                               const DFlashStepParamsDev* __restrict__ d_params, float eps,
+                                               int add_residual) {
+    __shared__ float s_h[kDfMaxNormDim];
+    __shared__ float s_red[8];
+    const uint32_t   t         = blockIdx.x;
+    const uint32_t   tid       = threadIdx.x;
+    const uint32_t   G         = H / conv_g;
+    const uint64_t   kp_stride = 2ull * conv_k * G;
+    const uint64_t   base_off  = uint64_t(side) * conv_k * H;
+    const uint64_t   dyn_off   = uint64_t(t) * kp_stride + uint64_t(side) * conv_k * G;
+    const uint64_t   row       = uint64_t(t) * H;
+
+    uint32_t seq = 0u;
+    if (d_params != nullptr && d_params->block_len > 0) seq = uint32_t(d_params->block_len);
+    const uint32_t t_local  = seq > 0u ? t % seq : t;
+    const bool     has_prev = conv_k >= 2u && t_local > 0u;  // block-uniform
+
+    float ss = 0.0f;
+    for (uint32_t c = tid; c < H; c += 256u) {
+        const uint32_t g   = c / conv_g;
+        const float    v0  = qw4_bf2f(x[row + c]);
+        const float    bk0 = qw4_bf2f(base_k[base_off + c]);
+        const float    dk0 = qw4_bf2f(kp[dyn_off + g]);
+        float          acc = __fadd_rn(__fmul_rn(bk0, v0), __fmul_rn(dk0, v0));
+        if (has_prev) {
+            const float v1  = qw4_bf2f(x[uint64_t(t - 1u) * H + c]);
+            const float bk1 = qw4_bf2f(base_k[base_off + H + c]);
+            const float dk1 = qw4_bf2f(kp[dyn_off + G + g]);
+            acc             = __fadd_rn(acc, __fadd_rn(__fmul_rn(bk1, v1), __fmul_rn(dk1, v1)));
+        }
+        float h = qw4_rA(acc);  // == the unfused y = bf16(acc) read back by the RMSNorm
+        if (add_residual != 0) h = __fadd_rn(h, qw4_bf2f(res[row + c]));
+        s_h[c] = h;
+        ss     = fmaf(h, h, ss);
+    }
+    const float tot = qw4_block_sum256(ss, s_red, tid >> 5, tid & 31u);  // barriers order the s_h writes
+    const float inv = rsqrtf(__fadd_rn(__fdiv_rn(tot, float(H)), eps));
+    for (uint32_t c = tid; c < H; c += 256u) {
+        const float h = s_h[c];
+        if (add_residual != 0) res[row + c] = qw4_f2bf(h);
+        out[row + c] = qw4_f2bf(__fmul_rn(__fmul_rn(h, inv), qw4_bf2f(norm_w[c])));
+    }
+}
+
+// =====================================================================================================================
+// 7. q / k RMSNorm + NeoX RoPE + ring write (magneto k_dflash_qk_rope_write_ring); grid (heads, rows), block head_dim
+//
+// Resource notes (v25, STACK:0 LOCAL:0):
+//   * blockDim == head_dim <= kDfMaxHeadDim => __launch_bounds__(kDfMaxHeadDim);
+//   * fixed 8-step unrolled sum over s_ss (no dynamic shared-array loop), and x dies before the final RoPE barrier
+//     (xn / partner are re-read from s_vec after __syncthreads());
+//   * sin / cos use the register-only IEEE-754 single-precision qw4_df_sincosf_bits_exact (3-part 105-bit FP64
+//     Cody-Waite for |angle| < 65536, scalar-selected 192-bit Payne-Hanek for |angle| >= 65536, <= 1 ULP across all
+//     finite floats) instead of libdevice sinf / cosf, whose large-argument Payne-Hanek slow path keeps a dynamically
+//     indexed local array on the stack (causing ptxas STACK:32 on sm_121a).
+// =====================================================================================================================
+__launch_bounds__(kDfMaxHeadDim)
 __global__ void qw4_df_qk_rope_ring_kernel(const uint16_t* __restrict__ qkv, const uint16_t* __restrict__ q_norm,
                                            const uint16_t* __restrict__ k_norm, uint16_t* __restrict__ q_out,
                                            uint16_t* __restrict__ k_ring, uint16_t* __restrict__ v_ring,
@@ -371,13 +604,16 @@ __global__ void qw4_df_qk_rope_ring_kernel(const uint16_t* __restrict__ qkv, con
     if (lane == 0u) s_ss[wave] = ss;
     __syncthreads();
     if (tid == 0u) {
-        float tot = 0.0f;
-        for (uint32_t w = 0; w < (hd >> 5); ++w) tot = __fadd_rn(tot, s_ss[w]);
+        const uint32_t nw  = hd >> 5;
+        float          tot = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0; w < kDfMaxHeadDim / 32u; ++w) {
+            if (w < nw) tot = __fadd_rn(tot, s_ss[w]);  // same ascending order as the runtime-bounded loop
+        }
         s_inv = rsqrtf(__fadd_rn(__fdiv_rn(tot, float(hd)), eps));
     }
     __syncthreads();
-    const float xn = __fmul_rn(__fmul_rn(x, s_inv), qw4_bf2f(norm_w[tid]));
-    s_vec[tid]     = xn;
+    s_vec[tid] = __fmul_rn(__fmul_rn(x, s_inv), qw4_bf2f(norm_w[tid]));
     __syncthreads();
 
     const uint32_t half     = hd >> 1;
@@ -386,7 +622,10 @@ __global__ void qw4_df_qk_rope_ring_kernel(const uint16_t* __restrict__ qkv, con
     const float    sign     = tid < half ? -1.0f : 1.0f;
     const float    inv_freq = expf(__fdiv_rn(__fmul_rn(-logf(rope_theta), float(2u * pair)), float(hd)));
     const float    angle    = __fmul_rn(float(pos), inv_freq);
-    const float    rotated  = __fadd_rn(__fmul_rn(xn, cosf(angle)), __fmul_rn(__fmul_rn(sign, s_vec[partner]), sinf(angle)));
+    float          sn = 0.0f, cs = 0.0f;
+    qw4_df_sincosf_bits_exact(angle, __float_as_uint(angle), &sn, &cs);
+    const float xn      = s_vec[tid];
+    const float rotated = __fadd_rn(__fmul_rn(xn, cs), __fmul_rn(__fmul_rn(sign, s_vec[partner]), sn));
     if (is_q) {
         q_out[uint64_t(m) * (uint64_t(q_heads) * hd) + uint64_t(hs) * hd + tid] = qw4_f2bf(rotated);
     } else {
@@ -570,10 +809,90 @@ __global__ void qw4_df_attn_comb_kernel(const float* __restrict__ partial, uint1
 __device__ float   g_qw4_df_lm_vals[kDfMaxHeadRows * kDfLmHeadMaxChunk * kDfTopK];
 __device__ int32_t g_qw4_df_lm_ids[kDfMaxHeadRows * kDfLmHeadMaxChunk * kDfTopK];
 
-template <bool kFp4>
+// lm_head weight formats (template argument of the stage-1 kernels).
+constexpr int kLmBf16 = 0;  // QuantKind::None
+constexpr int kLmFp8  = 1;  // QuantKind::FP8_PerRow
+constexpr int kLmFp4  = 2;  // QuantKind::NVFP4_G16
+
+// acc[r] = h[r, :] . W[v, :] (unscaled) for r < nr, x rows at stride xs. ONE helper for both stage-1 kernels.
+template <int kFmt, bool kStream, uint32_t kRT>
+__device__ __forceinline__ void df_lm_dots(const uint16_t* __restrict__ x, uint32_t xs, uint32_t nr, uint32_t H,
+                                           const void* __restrict__ w, const uint8_t* __restrict__ sb, uint32_t v,
+                                           bool vec, uint32_t lane, float (&acc)[kRT]) {
+    if constexpr (kFmt == kLmFp4) {
+        df_dots_fp4<kStream>(x, xs, nr, H, static_cast<const uint8_t*>(w) + uint64_t(v) * (H >> 1),
+                             sb + uint64_t(v) * (H >> 4), vec, lane, acc);
+    } else if constexpr (kFmt == kLmFp8) {
+        df_dots_fp8<kStream>(x, xs, nr, H, static_cast<const uint8_t*>(w) + uint64_t(v) * H, vec, lane, acc);
+    } else {
+        df_dots_bf16<kStream>(x, xs, nr, H, static_cast<const uint16_t*>(w) + uint64_t(v) * H, vec, lane, acc);
+    }
+}
+
+// Logit epilogue shared by both stage-1 kernels (NaN -> -inf):
+//   BF16 : acc (no multiply).
+//   FP8  : row_scale[v] * acc.
+//   FP4  : sc * acc, sc = row_scale ? row_scale[v] * st : st (st = s_tensor, or 1 when absent; x * 1 == x exactly,
+//          so row_scale-only == one multiply by row_scale[v] and s_tensor-only == the pre-v25 st * acc).
+template <int kFmt>
+__device__ __forceinline__ float df_lm_logit(float acc, const float* __restrict__ row_scale, float st, uint32_t v) {
+    float l = acc;
+    if constexpr (kFmt == kLmFp8) {
+        l = __fmul_rn(row_scale[v], acc);
+    } else if constexpr (kFmt == kLmFp4) {
+        const float sc = row_scale != nullptr ? __fmul_rn(row_scale[v], st) : st;
+        l              = __fmul_rn(sc, acc);
+    }
+    return df_nan_to_ninf(l);
+}
+
+// Running top-16 merge of one row (one warp): (s_run_v / s_run_i [n_run]) U (tile logits [tile_n], ids t0 + c) ->
+// sorted top-min(16, n_run + tile_n) in s_run_v / s_run_i. 16 rounds of warp argbest (pre-v25 baseline merge).
+__device__ __forceinline__ void df_lm_merge_row(float* s_run_v, int32_t* s_run_i, const float* s_tile_r, uint32_t n_run,
+                                                uint32_t tile_n, uint32_t t0, uint32_t lane) {
+    const uint32_t n_tot = n_run + tile_n;
+    const uint32_t n_sel = min(kDfTopK, n_tot);
+    float          prev_v = 0.0f, my_v = -qw4_inf();
+    int32_t        prev_i = 0, my_i = -1;
+    bool           has_prev = false;
+    for (uint32_t j = 0; j < n_sel; ++j) {
+        float   bv = 0.0f;
+        int32_t bi = 0;
+        bool    ok = false;
+        for (uint32_t c = lane; c < n_tot; c += 32u) {
+            const float   cv = c < n_run ? s_run_v[c] : s_tile_r[c - n_run];
+            const int32_t ci = c < n_run ? s_run_i[c] : int32_t(t0 + (c - n_run));
+            if ((!has_prev || df_better(prev_v, prev_i, cv, ci)) && (!ok || df_better(cv, ci, bv, bi))) {
+                bv = cv;
+                bi = ci;
+                ok = true;
+            }
+        }
+        df_warp_best(bv, bi, ok);
+        if (lane == j) {
+            my_v = bv;
+            my_i = bi;
+        }
+        prev_v   = bv;
+        prev_i   = bi;
+        has_prev = true;
+    }
+    __syncwarp();
+    if (lane < n_sel) {
+        s_run_v[lane] = my_v;
+        s_run_i[lane] = my_i;
+    }
+    __syncwarp();
+}
+
+// Baseline stage 1 (STATOR_NO_V25_DFLASH_FAST_LMHEAD=1, or H > kDfLmHeadFastMaxH): one block per chunk, h read
+// from global memory per vocab row, 16-round merge after every tile.
+template <int kFmt>
+__launch_bounds__(256, 4)
 __global__ void qw4_df_lm_head_s1_kernel(const uint16_t* __restrict__ h, const void* __restrict__ w,
-                                         const uint8_t* __restrict__ sb, const float* __restrict__ st_ptr,
-                                         uint32_t rows, uint32_t V, uint32_t H, uint32_t nchunks, int vec) {
+                                         const uint8_t* __restrict__ sb, const float* __restrict__ row_scale,
+                                         const float* __restrict__ st_ptr, uint32_t rows, uint32_t V, uint32_t H,
+                                         uint32_t nchunks, int vec) {
     __shared__ float   s_tile[kRowTile][kDfLmHeadChunk];
     __shared__ float   s_run_v[kRowTile][kDfTopK];
     __shared__ int32_t s_run_i[kRowTile][kDfTopK];
@@ -583,7 +902,7 @@ __global__ void qw4_df_lm_head_s1_kernel(const uint16_t* __restrict__ h, const v
     const uint32_t chunk_sz = (V + nchunks - 1u) / nchunks;
     const uint32_t lo       = blk * chunk_sz;
     const uint32_t hi       = min(lo + chunk_sz, V);
-    const float    st       = (kFp4 && st_ptr != nullptr) ? *st_ptr : 1.0f;
+    const float    st       = st_ptr != nullptr ? *st_ptr : 1.0f;  // st_ptr is non-null only for NVFP4_G16
     uint32_t       n_run    = 0u;  // block-uniform
 
     for (uint32_t t0 = lo; t0 < hi; t0 += kDfLmHeadChunk) {
@@ -594,63 +913,111 @@ __global__ void qw4_df_lm_head_s1_kernel(const uint16_t* __restrict__ h, const v
             float          acc[kRowTile];
 #pragma unroll
             for (uint32_t r = 0; r < kRowTile; ++r) acc[r] = 0.0f;
-            if constexpr (kFp4) {
-                const uint8_t* q = static_cast<const uint8_t*>(w) + uint64_t(v) * (H >> 1);
-                df_dots_fp4(h, rows, H, q, sb + uint64_t(v) * (H >> 4), vec != 0, lane, acc);
-            } else {
-                df_dots_bf16(h, rows, H, static_cast<const uint16_t*>(w) + uint64_t(v) * H, vec != 0, lane, acc);
-            }
+            df_lm_dots<kFmt, false>(h, H, rows, H, w, sb, v, vec != 0, lane, acc);
             df_reduce_rows(rows, acc);
             if (lane == 0u) {
 #pragma unroll
                 for (uint32_t r = 0; r < kRowTile; ++r) {
-                    if (r < rows) s_tile[r][vi] = df_nan_to_ninf(kFp4 ? __fmul_rn(st, acc[r]) : acc[r]);
+                    if (r < rows) s_tile[r][vi] = df_lm_logit<kFmt>(acc[r], row_scale, st, v);
                 }
             }
         }
         __syncthreads();
-        // Running top-16 of row r (warp r % 8) over (running list, this tile): 16 rounds of warp argbest.
-        const uint32_t n_tot = n_run + tile_n;
-        const uint32_t n_sel = min(kDfTopK, n_tot);
+        // Running top-16 of row r (warp r % 8) over (running list, this tile).
         for (uint32_t r = warp; r < rows; r += 8u) {
-            float   prev_v = 0.0f, my_v = -qw4_inf();
-            int32_t prev_i = 0, my_i = -1;
-            bool    has_prev = false;
-            for (uint32_t j = 0; j < n_sel; ++j) {
-                float   bv = 0.0f;
-                int32_t bi = 0;
-                bool    ok = false;
-                for (uint32_t c = lane; c < n_tot; c += 32u) {
-                    const float   cv = c < n_run ? s_run_v[r][c] : s_tile[r][c - n_run];
-                    const int32_t ci = c < n_run ? s_run_i[r][c] : int32_t(t0 + (c - n_run));
-                    if ((!has_prev || df_better(prev_v, prev_i, cv, ci)) && (!ok || df_better(cv, ci, bv, bi))) {
-                        bv = cv;
-                        bi = ci;
-                        ok = true;
-                    }
-                }
-                df_warp_best(bv, bi, ok);
-                if (lane == j) {
-                    my_v = bv;
-                    my_i = bi;
-                }
-                prev_v   = bv;
-                prev_i   = bi;
-                has_prev = true;
-            }
-            __syncwarp();
-            if (lane < n_sel) {
-                s_run_v[r][lane] = my_v;
-                s_run_i[r][lane] = my_i;
-            }
-            __syncwarp();
+            df_lm_merge_row(s_run_v[r], s_run_i[r], s_tile[r], n_run, tile_n, t0, lane);
         }
-        n_run = n_sel;
+        n_run = min(kDfTopK, n_run + tile_n);
     }
     __syncthreads();
     if (threadIdx.x < rows * kDfTopK) {
         const uint32_t r = threadIdx.x / kDfTopK, j = threadIdx.x % kDfTopK;
         const uint64_t o = (uint64_t(r) * kDfLmHeadMaxChunk + blk) * kDfTopK + j;
+        g_qw4_df_lm_vals[o] = j < n_run ? s_run_v[r][j] : -qw4_inf();
+        g_qw4_df_lm_ids[o]  = j < n_run ? s_run_i[r][j] : int32_t(0x7FFFFFFF);  // padding (never < a real id)
+    }
+}
+
+// v25 fast stage 1. Grid (qw4_df_lm_head_fast_chunks(V), ceil(rows / 8)), block 256 (8 warps):
+//   * rows [r0, r0 + nr) (r0 = 8 blockIdx.y, nr <= 8) of h are staged ONCE into shared memory (H <= 2048: 32 KiB),
+//     instead of being re-read from global memory for every vocab row;
+//   * the weight stream uses evict-first loads (the 0.14 - 1 GB head never fits L2);
+//   * per vocab row the SAME df_lm_dots (same `vec`) + df_reduce_rows + df_lm_logit as the baseline => identical
+//     logit bits; each warp owns one row's running top-16 (nr <= 8 warps);
+//   * a tile merge is skipped when the running list is full and no tile candidate beats its 16th entry under the
+//     strict total order df_better (the merge would return the list unchanged) - after the first tile almost every
+//     merge is skipped;
+//   * <= 288 chunks: the global top-16 under a strict total order on distinct ids is independent of the chunking
+//     (a global top-16 member is in its own chunk's top-16), so stage 2 emits the same ids and value bits.
+template <int kFmt>
+__launch_bounds__(256)
+__global__ void qw4_df_lm_head_s1_fast_kernel(const uint16_t* __restrict__ h, const void* __restrict__ w,
+                                              const uint8_t* __restrict__ sb, const float* __restrict__ row_scale,
+                                              const float* __restrict__ st_ptr, uint32_t rows, uint32_t V, uint32_t H,
+                                              uint32_t nchunks, int vec) {
+    __shared__ __align__(16) uint16_t s_h[kDfLmHeadFastRows * kDfLmHeadFastMaxH];  // 32 KiB
+    __shared__ float                  s_tile[kDfLmHeadFastRows][kDfLmHeadChunk];   //  8 KiB
+    __shared__ float                  s_run_v[kDfLmHeadFastRows][kDfTopK];
+    __shared__ int32_t                s_run_i[kDfLmHeadFastRows][kDfTopK];
+
+    const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const uint32_t blk      = blockIdx.x;
+    const uint32_t r0       = blockIdx.y * kDfLmHeadFastRows;
+    const uint32_t nr       = min(kDfLmHeadFastRows, rows - r0);  // gridDim.y = ceil(rows / 8) => r0 < rows
+    const uint32_t chunk_sz = (V + nchunks - 1u) / nchunks;
+    const uint32_t lo       = blk * chunk_sz;
+    const uint32_t hi       = min(lo + chunk_sz, V);
+    const float    st       = st_ptr != nullptr ? *st_ptr : 1.0f;  // st_ptr is non-null only for NVFP4_G16
+
+    // Stage h rows [r0, r0 + nr) (row stride H). vec => H % 8 == 0 and a 16-byte aligned base: copy 16-byte vectors.
+    const uint16_t* hs   = h + uint64_t(r0) * H;
+    const uint32_t  n_el = nr * H;  // <= 8 * 2048
+    if (vec != 0) {
+        const uint4* src = reinterpret_cast<const uint4*>(hs);
+        uint4*       dst = reinterpret_cast<uint4*>(s_h);
+        for (uint32_t i = tid; i < (n_el >> 3); i += 256u) dst[i] = src[i];
+    } else {
+        for (uint32_t i = tid; i < n_el; i += 256u) s_h[i] = hs[i];
+    }
+
+    uint32_t n_run = 0u;  // block-uniform
+    for (uint32_t t0 = lo; t0 < hi; t0 += kDfLmHeadChunk) {
+        const uint32_t tile_n = min(kDfLmHeadChunk, hi - t0);
+        __syncthreads();  // h staged (first tile) / previous tile fully consumed
+        for (uint32_t vi = warp; vi < tile_n; vi += 8u) {
+            const uint32_t v = t0 + vi;
+            float          acc[kDfLmHeadFastRows];
+#pragma unroll
+            for (uint32_t r = 0; r < kDfLmHeadFastRows; ++r) acc[r] = 0.0f;
+            df_lm_dots<kFmt, true>(s_h, H, nr, H, w, sb, v, vec != 0, lane, acc);
+            df_reduce_rows(nr, acc);
+            if (lane == 0u) {
+#pragma unroll
+                for (uint32_t r = 0; r < kDfLmHeadFastRows; ++r) {
+                    if (r < nr) s_tile[r][vi] = df_lm_logit<kFmt>(acc[r], row_scale, st, v);
+                }
+            }
+        }
+        __syncthreads();
+        if (warp < nr) {  // warp-uniform: warp r owns row r
+            bool merge = true;
+            if (n_run == kDfTopK) {
+                const float   cut_v = s_run_v[warp][kDfTopK - 1u];
+                const int32_t cut_i = s_run_i[warp][kDfTopK - 1u];
+                bool          hit   = false;
+                for (uint32_t c = lane; c < tile_n; c += 32u) {
+                    hit = hit || df_better(s_tile[warp][c], int32_t(t0 + c), cut_v, cut_i);
+                }
+                merge = __any_sync(kQw4FullMask, hit) != 0;
+            }
+            if (merge) df_lm_merge_row(s_run_v[warp], s_run_i[warp], s_tile[warp], n_run, tile_n, t0, lane);
+        }
+        n_run = min(kDfTopK, n_run + tile_n);
+    }
+    __syncthreads();
+    if (tid < nr * kDfTopK) {
+        const uint32_t r = tid / kDfTopK, j = tid % kDfTopK;
+        const uint64_t o = (uint64_t(r0 + r) * kDfLmHeadMaxChunk + blk) * kDfTopK + j;
         g_qw4_df_lm_vals[o] = j < n_run ? s_run_v[r][j] : -qw4_inf();
         g_qw4_df_lm_ids[o]  = j < n_run ? s_run_i[r][j] : int32_t(0x7FFFFFFF);  // padding (never < a real id)
     }
@@ -781,7 +1148,7 @@ __global__ void qw4_df_cand_select_kernel(const uint16_t* __restrict__ final_h, 
         float acc[kRowTile];
 #pragma unroll
         for (uint32_t r = 0; r < kRowTile; ++r) acc[r] = 0.0f;
-        df_dots_bf16(final_h, k_draft, H, sel_proj + uint64_t(rk) * H, vec != 0, lane, acc);
+        df_dots_bf16(final_h, H, k_draft, H, sel_proj + uint64_t(rk) * H, vec != 0, lane, acc);
         df_reduce_rows(k_draft, acc);
         if (lane == 0u) {
 #pragma unroll
@@ -852,6 +1219,18 @@ __global__ void qw4_df_cand_select_kernel(const uint16_t* __restrict__ final_h, 
             s_prev                   = best_v;
         }
         __syncthreads();
+    }
+}
+
+// Stage-1 launch of one lm_head format (arguments validated by the caller). fast: grid (nchunks, row tiles of 8).
+template <int kFmt>
+void launch_lm_s1(cudaStream_t st, bool fast, uint32_t nchunks, const uint16_t* h, const void* w, const uint8_t* sb,
+                  const float* rs, const float* stp, uint32_t rows, uint32_t V, uint32_t H, int vec) {
+    if (fast) {
+        const dim3 grid(nchunks, (rows + kDfLmHeadFastRows - 1u) / kDfLmHeadFastRows);
+        qw4_df_lm_head_s1_fast_kernel<kFmt><<<grid, 256, 0, st>>>(h, w, sb, rs, stp, rows, V, H, nchunks, vec);
+    } else {
+        qw4_df_lm_head_s1_kernel<kFmt><<<nchunks, 256, 0, st>>>(h, w, sb, rs, stp, rows, V, H, nchunks, vec);
     }
 }
 
@@ -978,6 +1357,67 @@ Status qw4_df_dyn_conv_exact(const CudaStream& s, BufferView x_bf16, BufferView 
     return launch_status("qw4_df_dyn_conv_exact");
 }
 
+Status qw4_df_dyn_conv_rmsnorm_exact(const CudaStream& s, BufferView x_bf16, BufferView kp_out_bf16,
+                                     BufferView base_kernel_bf16, BufferView norm_bf16, BufferView out_bf16,
+                                     uint32_t rows, uint32_t hidden_size, uint32_t conv_k, uint32_t conv_g, uint32_t side,
+                                     float eps, bool add_residual, BufferView res_inout_bf16,
+                                     const DFlashStepParamsDev* d_params, BufferView scratch_y_bf16) {
+    if (rows == 0u) return Status::Ok();
+    // Union of the qw4_df_dyn_conv_exact and qw4_df_rmsnorm_exact contracts (independent of the fuse toggle).
+    if (hidden_size == 0u || hidden_size > kDfMaxNormDim) return bad_arg("dyn_conv_rmsnorm: H must be in 1..8192");
+    if (conv_g == 0u || (hidden_size % conv_g) != 0u) return bad_arg("dyn_conv_rmsnorm: H % conv_g != 0");
+    if (conv_k != 1u && conv_k != 2u) return unsupported("dyn_conv_rmsnorm: conv_k must be 1 or 2");
+    if (side > 1u) return bad_arg("dyn_conv_rmsnorm: side must be 0 or 1");
+    if (rows > 65535u) return bad_arg("dyn_conv_rmsnorm: rows > 65535");
+    const uint64_t H     = hidden_size;
+    const uint64_t G     = H / conv_g;
+    const uint64_t bytes = uint64_t(rows) * H * 2u;
+    if (!span_ok(x_bf16, bytes) || !span_ok(out_bf16, bytes)) return bad_arg("dyn_conv_rmsnorm: x / out too small");
+    if (!span_ok(kp_out_bf16, uint64_t(rows) * 2u * conv_k * G * 2u)) return bad_arg("dyn_conv_rmsnorm: kp_out too small");
+    if (!span_ok(base_kernel_bf16, 2u * conv_k * H * 2u)) return bad_arg("dyn_conv_rmsnorm: base_kernel too small");
+    if (!span_ok(norm_bf16, H * 2u)) return bad_arg("dyn_conv_rmsnorm: norm weight too small");
+    if (add_residual && !span_ok(res_inout_bf16, bytes)) return bad_arg("dyn_conv_rmsnorm: residual too small");
+    if (!aligned(x_bf16, 2u) || !aligned(out_bf16, 2u) || !aligned(kp_out_bf16, 2u) || !aligned(base_kernel_bf16, 2u) ||
+        !aligned(norm_bf16, 2u) || (add_residual && !aligned(res_inout_bf16, 2u))) {
+        return bad_arg("dyn_conv_rmsnorm: misaligned");
+    }
+    if (overlaps(out_bf16, bytes, x_bf16, bytes)) return bad_arg("dyn_conv_rmsnorm: out aliases x (reads row t - 1)");
+    if (add_residual && overlaps(res_inout_bf16, bytes, x_bf16, bytes)) {
+        return bad_arg("dyn_conv_rmsnorm: res_inout aliases x (reads row t - 1)");
+    }
+    if (scratch_y_bf16.valid()) {
+        if (!span_ok(scratch_y_bf16, bytes) || !aligned(scratch_y_bf16, 2u)) {
+            return bad_arg("dyn_conv_rmsnorm: scratch_y too small / misaligned");
+        }
+        if (overlaps(scratch_y_bf16, bytes, x_bf16, bytes) || overlaps(scratch_y_bf16, bytes, out_bf16, bytes) ||
+            (add_residual && overlaps(scratch_y_bf16, bytes, res_inout_bf16, bytes))) {
+            return bad_arg("dyn_conv_rmsnorm: scratch_y aliases x / out / res_inout");
+        }
+    }
+
+    if (!qw4_df_fuse_enabled()) {  // STATOR_NO_V25_DFLASH_FUSE=1: the unfused pair (live env read, never cached)
+        BufferView y{};
+        if (scratch_y_bf16.valid()) {
+            y = scratch_y_bf16;
+        } else if (!add_residual || !overlaps(out_bf16, bytes, res_inout_bf16, bytes)) {
+            y = out_bf16;  // conv into out, then RMSNorm in place (out never overlaps x)
+        }
+        if (y.valid()) {
+            const Status sc = qw4_df_dyn_conv_exact(s, x_bf16, kp_out_bf16, base_kernel_bf16, y, rows, hidden_size, conv_k,
+                                                    conv_g, side, d_params);
+            if (!sc.ok()) return sc;
+            return qw4_df_rmsnorm_exact(s, y, norm_bf16, out_bf16, rows, hidden_size, eps, add_residual, res_inout_bf16);
+        }
+        // out aliases res_inout and no scratch: fall through to the fused kernel (bitwise identical).
+    }
+    qw4_df_dyn_conv_rmsnorm_kernel<<<rows, 256, 0, raw(s)>>>(
+        x_bf16.dev_ptr<const uint16_t>(), kp_out_bf16.dev_ptr<const uint16_t>(), base_kernel_bf16.dev_ptr<const uint16_t>(),
+        norm_bf16.dev_ptr<const uint16_t>(), out_bf16.dev_ptr<uint16_t>(),
+        add_residual ? res_inout_bf16.dev_ptr<uint16_t>() : nullptr, hidden_size, conv_k, conv_g, side, d_params, eps,
+        add_residual ? 1 : 0);
+    return launch_status("qw4_df_dyn_conv_rmsnorm_exact");
+}
+
 Status qw4_df_qk_norm_rope_ring_write_exact(const CudaStream& s, BufferView qkv_bf16, BufferView q_norm_bf16,
                                             BufferView k_norm_bf16, BufferView q_out_bf16, BufferView k_ring_bf16,
                                             BufferView v_ring_bf16, uint32_t q_heads, uint32_t kv_heads,
@@ -1082,40 +1522,64 @@ Status qw4_df_lm_head_top16_exact(const CudaStream& s, BufferView h_bf16, const 
     if (rows > kDfMaxHeadRows) return bad_arg("lm_head_top16: rows > 16");
     const uint32_t V = lm_head_shard.n_rows, H = lm_head_shard.k_cols;
     if (V < kDfTopK || H == 0u) return bad_arg("lm_head_top16: shard needs >= 16 rows");
-    const bool fp4 = lm_head_shard.is_nvfp4();
-    if (!fp4 && (lm_head_shard.quant != QuantKind::None || lm_head_shard.row_scale.valid())) {
-        return unsupported("lm_head_top16: only BF16 / NVFP4_G16 heads");
+    // Format by `quant` (DenseWeight::is_fp8_row() is also true for an NVFP4_G16 weight carrying a row_scale).
+    int fmt = kLmBf16;
+    if (lm_head_shard.quant == QuantKind::NVFP4_G16) {
+        fmt = kLmFp4;
+    } else if (lm_head_shard.quant == QuantKind::FP8_PerRow) {
+        fmt = kLmFp8;
+    } else if (lm_head_shard.quant != QuantKind::None || lm_head_shard.row_scale.valid()) {
+        return unsupported("lm_head_top16: only BF16 / FP8_PerRow / NVFP4_G16 heads");
     }
     if (!span_ok(h_bf16, uint64_t(rows) * H * 2u) || !aligned(h_bf16, 2u)) return bad_arg("lm_head_top16: h invalid");
     if (!span_ok(out_ids_i32, uint64_t(rows) * kDfTopK * 4u) || !span_ok(out_vals_f32, uint64_t(rows) * kDfTopK * 4u) ||
         !aligned(out_ids_i32, 4u) || !aligned(out_vals_f32, 4u)) {
         return bad_arg("lm_head_top16: outputs invalid");
     }
-    const uint32_t nchunks = qw4_df_lm_head_chunks(V);
-    const cudaStream_t st  = raw(s);
-    if (fp4) {
+    const DenseWeight& dw  = lm_head_shard;
+    const float*       rs  = nullptr;  // row scale (FP8: required; NVFP4: optional)
+    const float*       stp = nullptr;  // NVFP4 s_tensor (optional)
+    const uint8_t*     sbp = nullptr;  // NVFP4 s_block
+    int                vec = 0;
+    if (fmt == kLmFp4) {
         if ((H % 16u) != 0u) return bad_arg("lm_head_top16: NVFP4 H % 16 != 0");
-        if (!span_ok(lm_head_shard.w, uint64_t(V) * H / 2u) || !span_ok(lm_head_shard.s_block, uint64_t(V) * H / 16u)) {
+        if (!span_ok(dw.w, uint64_t(V) * H / 2u) || !span_ok(dw.s_block, uint64_t(V) * H / 16u)) {
             return bad_arg("lm_head_top16: NVFP4 weight too small");
         }
-        if (lm_head_shard.s_tensor.valid() &&
-            (!span_ok(lm_head_shard.s_tensor, 4u) || !aligned(lm_head_shard.s_tensor, 4u))) {
+        if (dw.s_tensor.valid() && (!span_ok(dw.s_tensor, 4u) || !aligned(dw.s_tensor, 4u))) {
             return bad_arg("lm_head_top16: s_tensor must be >= 4 bytes and 4-byte aligned");
         }
-        const float* st_ptr = lm_head_shard.s_tensor.valid() ? lm_head_shard.s_tensor.dev_ptr<const float>() : nullptr;
-        const int vec = (aligned(h_bf16, 16u) && aligned(lm_head_shard.w, 8u)) ? 1 : 0;
-        qw4_df_lm_head_s1_kernel<true><<<nchunks, 256, 0, st>>>(h_bf16.dev_ptr<const uint16_t>(),
-                                                                lm_head_shard.w.dev_ptr<const void>(),
-                                                                lm_head_shard.s_block.dev_ptr<const uint8_t>(), st_ptr,
-                                                                rows, V, H, nchunks, vec);
-    } else {
-        if (!span_ok(lm_head_shard.w, uint64_t(V) * H * 2u) || !aligned(lm_head_shard.w, 2u)) {
-            return bad_arg("lm_head_top16: BF16 weight invalid");
+        if (dw.row_scale.valid() && (!span_ok(dw.row_scale, uint64_t(V) * 4u) || !aligned(dw.row_scale, 4u))) {
+            return bad_arg("lm_head_top16: NVFP4 row_scale must be >= 4 V bytes and 4-byte aligned");
         }
-        const int vec = ((H % 8u) == 0u && aligned(h_bf16, 16u) && aligned(lm_head_shard.w, 16u)) ? 1 : 0;
-        qw4_df_lm_head_s1_kernel<false><<<nchunks, 256, 0, st>>>(h_bf16.dev_ptr<const uint16_t>(),
-                                                                 lm_head_shard.w.dev_ptr<const void>(), nullptr, nullptr,
-                                                                 rows, V, H, nchunks, vec);
+        stp = dw.s_tensor.valid() ? dw.s_tensor.dev_ptr<const float>() : nullptr;
+        rs  = dw.row_scale.valid() ? dw.row_scale.dev_ptr<const float>() : nullptr;
+        sbp = dw.s_block.dev_ptr<const uint8_t>();
+        vec = (aligned(h_bf16, 16u) && aligned(dw.w, 8u)) ? 1 : 0;
+    } else if (fmt == kLmFp8) {
+        if (!span_ok(dw.w, uint64_t(V) * H)) return bad_arg("lm_head_top16: FP8 weight too small");
+        if (!span_ok(dw.row_scale, uint64_t(V) * 4u) || !aligned(dw.row_scale, 4u)) {
+            return bad_arg("lm_head_top16: FP8_PerRow row_scale must be >= 4 V bytes and 4-byte aligned");
+        }
+        rs  = dw.row_scale.dev_ptr<const float>();
+        vec = ((H % 16u) == 0u && aligned(h_bf16, 16u) && aligned(dw.w, 16u)) ? 1 : 0;
+    } else {
+        if (!span_ok(dw.w, uint64_t(V) * H * 2u) || !aligned(dw.w, 2u)) return bad_arg("lm_head_top16: BF16 weight invalid");
+        vec = ((H % 8u) == 0u && aligned(h_bf16, 16u) && aligned(dw.w, 16u)) ? 1 : 0;
+    }
+
+    // Validation above never depends on the rollback toggle (live env read, never cached).
+    const bool         fast    = qw4_df_fast_lmhead_enabled() && H <= kDfLmHeadFastMaxH;
+    const uint32_t     nchunks = fast ? qw4_df_lm_head_fast_chunks(V) : qw4_df_lm_head_chunks(V);
+    const cudaStream_t st      = raw(s);
+    const uint16_t*    hp      = h_bf16.dev_ptr<const uint16_t>();
+    const void*        wp      = dw.w.dev_ptr<const void>();
+    if (fmt == kLmFp4) {
+        launch_lm_s1<kLmFp4>(st, fast, nchunks, hp, wp, sbp, rs, stp, rows, V, H, vec);
+    } else if (fmt == kLmFp8) {
+        launch_lm_s1<kLmFp8>(st, fast, nchunks, hp, wp, sbp, rs, stp, rows, V, H, vec);
+    } else {
+        launch_lm_s1<kLmBf16>(st, fast, nchunks, hp, wp, sbp, rs, stp, rows, V, H, vec);
     }
     qw4_df_lm_head_s2_kernel<<<rows, 256, 0, st>>>(nchunks, vocab_offset, out_ids_i32.dev_ptr<int32_t>(),
                                                    out_vals_f32.dev_ptr<float>());
@@ -1184,6 +1648,61 @@ Status qw4_df_candidate_selector_exact(const CudaStream& s, BufferView final_h_b
         k_draft > 0u ? cand_vals_f32.dev_ptr<const float>() : nullptr, anchor_tok, d_params, k_draft, vocab_size,
         hidden_size, sel_rank, top_k, output_mul, vec, out_packed_i32.dev_ptr<int32_t>());
     return launch_status("qw4_df_candidate_selector_exact");
+}
+
+// Defined in qw4_dflash_mma.cu (internal linkage bridge across the two DFlash2 kernel TUs).
+Status qw4_dfm_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
+
+Status qw4_df_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels) {
+    if (max_local_bytes == nullptr || max_regs == nullptr || num_kernels == nullptr) {
+        return bad_arg("kernel_attrs: null output");
+    }
+    const void* const fns[] = {
+        reinterpret_cast<const void*>(qw4_df_capture_tap_kernel),
+        reinterpret_cast<const void*>(qw4_df_nvfp4_amax_kernel),
+        reinterpret_cast<const void*>(qw4_df_nvfp4_tensor_scale_kernel),
+        reinterpret_cast<const void*>(qw4_df_nvfp4_quant_kernel),
+        reinterpret_cast<const void*>(qw4_df_linear_bf16_kernel),
+        reinterpret_cast<const void*>(qw4_df_swiglu_bf16_kernel),
+        reinterpret_cast<const void*>(qw4_df_rmsnorm_kernel),
+        reinterpret_cast<const void*>(qw4_df_dyn_conv_kernel),
+        reinterpret_cast<const void*>(qw4_df_dyn_conv_rmsnorm_kernel),
+        reinterpret_cast<const void*>(qw4_df_qk_rope_ring_kernel),
+        reinterpret_cast<const void*>(qw4_df_attn_s1_kernel),
+        reinterpret_cast<const void*>(qw4_df_attn_comb_kernel),
+        reinterpret_cast<const void*>(qw4_df_lm_head_s1_kernel<kLmBf16>),
+        reinterpret_cast<const void*>(qw4_df_lm_head_s1_kernel<kLmFp8>),
+        reinterpret_cast<const void*>(qw4_df_lm_head_s1_kernel<kLmFp4>),
+        reinterpret_cast<const void*>(qw4_df_lm_head_s1_fast_kernel<kLmBf16>),
+        reinterpret_cast<const void*>(qw4_df_lm_head_s1_fast_kernel<kLmFp8>),
+        reinterpret_cast<const void*>(qw4_df_lm_head_s1_fast_kernel<kLmFp4>),
+        reinterpret_cast<const void*>(qw4_df_lm_head_s2_kernel),
+        reinterpret_cast<const void*>(qw4_df_merge_top16_kernel),
+        reinterpret_cast<const void*>(qw4_df_cand_select_kernel),
+    };
+    uint32_t mx_lb   = 0u;
+    uint32_t mx_regs = 0u;
+    uint32_t count   = 0u;
+    for (const void* fn : fns) {
+        cudaFuncAttributes fa{};
+        const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
+        if (e != cudaSuccess) {
+            (void)cudaGetLastError();
+            return Status::Err(ErrorCode::CudaError, std::string("qw4_df_kernel_attrs_for_test: ") + cudaGetErrorString(e));
+        }
+        const uint32_t lb   = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+        const uint32_t regs = fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u;
+        mx_lb               = std::max(mx_lb, lb);
+        mx_regs             = std::max(mx_regs, regs);
+        ++count;
+    }
+    uint32_t mma_lb = 0u, mma_regs = 0u, mma_n = 0u;
+    const Status st = qw4_dfm_kernel_attrs_for_test(&mma_lb, &mma_regs, &mma_n);
+    if (!st.ok()) return st;
+    *max_local_bytes = std::max(mx_lb, mma_lb);
+    *max_regs        = std::max(mx_regs, mma_regs);
+    *num_kernels     = count + mma_n;
+    return Status::Ok();
 }
 
 } // namespace stator::qwen4::dflash

@@ -1,28 +1,44 @@
 # `stator` — Working State
 
-**Updated:** 2026-12-16 (`v0.24.0` shipped — `TP=2` RoCE+`HcWrite` fusion, 4-slot pipelined `20.16 GB/s` RoCE, sharded `HeadScreen` + NVFP4 draft, & `MXF4` `d_ff=256`)
+**Updated:** 2026-12-17 (`v0.25.0` Stage 1 `Qwen4-35B-A3B-DFlash2` `NVFP4` + `TP=2` CUDA Graphs + 5-tier reward-optimal adaptive `K`)
 
 ## Current Focus
-- **`v0.24.0` shipped & verified** on `main` (`32ee84b` + docs/chart): eliminated the 4 primary `TP=2` & `1K` bottlenecks found in `v0.23.0` (`20.16 GB/s` 16 MB RoCE `2.09×` over `v23`, `12.67 µs` 4 KB AR, fused `uint4` RoCE+`HcWrite`, sharded FP8 `HeadScreen` + NVFP4 MTP draft top-2 + shortlist split, `K=256` `mxf4nvf4` `down_ares_bm64_v22` + `1K` `MXF4` window, and `L=32 MOE_EXACT_V2` at `d_ff=256`).
-- **Headline `v0.24.0` `2× GB10 TP=2` RoCEv2 (`spark1` Rank 0 + `spark2` Rank 1, `rocep1s0f0,roceP2p1s0f0`):**
-  - **RoCEv2 Microbench (`--bench-tp2`):** `4 KB` CUDA-Graph AllReduce **`12.67 µs`** (`13.18 µs` eager); `16 MB` 4-slot pipelined dual-HCA **`20.158 GB/s` (`0.832 ms`, `2.09×` `v23`)** (`3-HCA` `rocep1s0f0,roceP2p1s0f0,rocep1s0f1` measured `16.89 GB/s` / `12.99 µs` -> `2-HCA` kept default).
-  - **Raw `stator-bench speed` (`--spec off` / `--spec mtp`):**
-    - Prefill (`off` / `mtp`): `128` **`2,161.2`** / `2,100.6`, `1K` **`6,258.7`** / `6,193.0`, **`4K` `7,335.4` / `7,365.9 tok/s` (`+18.8%` vs `v23`)**, **`32K` `7,151.9` (`4.58 s` TTFT!) / `7,157.4 tok/s` (`+24.8%` / `-1.14 s` vs `v23`)**.
-    - Decode `c=1` (`mtp`, `eff=6.80–7.18`): `128` **`352.8`**, **`1K` `360.7` (`+18.0%` vs `v23`)**, **`4K` `325.4` (`+7.6%`)**, **`32K` `332.6` (`+15.8%`)** (`off`: `110.2 / 112.8 / 102.7 / 95.7 tok/s`).
-    - Batch (`c=4` / `c=16`, `128`): `c=4 mtp` `237.6`, `c=16 off` `355.4`, `c=16 mtp` `353.1` (`276.3 @ 1K`, `146.6 @ 4K off`).
-  - **Live HTTP `localeval` (`spark1:8091` + `spark2`, standing `vllm` UP):**
-    - `v24-tp2-off` (`unanimis: ea8c4088`): `124t` **`1,616 tok/s` (`0.08 s`)**, `1,002t` **`4,324` (`0.23 s`, `marg 5,664`)**, **`4,100t` `6,727` (`0.61 s`, `+21.7%` vs `v23`, `marg 8,153`)**, **`33,890t` `7,001` (`4.84 s` TTFT, `+23.1%` / `-1.12 s`)**; decode `121.6 / 102.3 / 102.7 / 131.1 tok/s`; streams `1/4/16 = 93.4 / 177.7 / 252.7`.
-    - `v24-tp2-mtp` (`unanimis: aa26c66d`): `122t` `1,454` (`0.09 s`) / `178.3` dec (`peak 261.0`), **`1,004t` `4,575` (`0.23 s`, `+30.0%`) / `217.0` dec (`+95.3%` vs `v23`, `peak 660.5`, `max 1,026.2`)**, `4,101t` `5,717` / **`119.3` dec (`+25.2%`)**, **`33,891t` `6,910` (`4.91 s`) / `122.8` dec**; streams `1/4/16 = 105.0 / 173.9 / 252.4`.
-    - **Quality & Parity:** **`TP=2` `GSM8K-50` = `0.960` (`48/50`, `0` err, `0.16 s` TTFT, `185.2 tok/s` inc. decode, `93.2 s` wall, `unanimis: 54e5d735`)**; `TP=2 KL21` **`short 0.202923` (`<= 0.215`) / `long 0.110569` (`<= 0.130`)**, `0` nonfinite; **`T=0` `off == mtp`: `4/4`** exact on both `TP=2` and `TP=1`.
-- **Headline `v0.24.0` `TP=1` (`1K MXF4` window):** `STATOR_NO_V24_MXF4_1K=1` A/B @ `1024`: **`4,062.9` vs `3,791.3` (`+7.2%` burst)** / `4,015.3` vs `3,827.8` (`+4.9%` sust); `KL21` `long 0.115128` / `short 0.222624`; `localeval` `v24-tp1-off` (`9066bd04`) / `v24-tp1-mtp` (`578dcfb5`).
+- **`v0.25.0` Stage 1 DFlash2 shipped & verified** on `main` (`spark1` Rank 0 + `spark2` Rank 1, `2× GB10 TP=2` RoCEv2):
+  - **Clean Standalone Zero-Override BetterBench (`--spec dflash --dflash-prec nvfp4 --spec-k 7`, `5 passes/cat`, greedy, cold nonce):**
+    - **Combined decode: `163.4 tok/s`**, **update p99: `29.3 ms`**, **TTFT p50: `66 ms`** (up **`+8.4%` / `+12.6 tok/s`** over Wave 3's `150.8 tok/s`; `-2.7%` vs `v0.24.0` MTP `167.9 tok/s`, `25.3 ms` p99, `66 ms` TTFT).
+    - **Category Breakdown vs `v0.24.0` (`MTP`):**
+      - `math`: **`209.9`** vs `176.0` (**`+19.3%`**, `4.08 tok/upd`)
+      - `file_edit`: **`195.2`** vs `183.7` (**`+6.3%`**, `4.22 tok/upd`)
+      - `json`: **`193.7`** vs `197.9` (`-2.1%`, `3.95 tok/upd`)
+      - `code`: **`183.6`** vs `166.6` (**`+10.2%`**, `3.42 tok/upd`)
+      - `summarization`: **`154.9`** vs `183.9` (`-15.8%`, `3.05 tok/upd`)
+      - `reasoning`: **`134.2`** vs `158.4` (`-15.3%`, `2.27 tok/upd`)
+      - `chat`: **`125.0`** vs `142.6` (`-12.3%`, `2.30 tok/upd`)
+      - `prose`: **`116.1`** vs `132.1` (`-12.1%`, `1.96 tok/upd`)
+    - `/metrics`: `8,840` drafts, `25,127` proposed, `16,311` accepted (`64.9%`, `2.845 tok/step`); suffix bypass `2,659` proposed / `1,433` accepted (`53.9%`); `stator_ple_gather_seconds = 0.316473 s` across `8,929` steps (`0.035 ms/step`); `spark1` `57 GiB` avail, `spark2` `min_avail = 54 GiB`.
+  - **Live `TP=2` `verify_dflash_parity.py` (`T=0`, `max_tokens=128`, 5 prompts × 2 endpoints):** **`10/10 PASS` (0-bit-diff `off == dflash`)**, `off = 51.92 tok/s`, `dflash = 133.69 tok/s` (**`2.57×`** speedup; `drafts=332`, `proposed=1,262`, `accepted=935`, `74.1%`, mean `3.82 tok/step`; peak `chat/math = 248.47 tok/s`, `4.37×`, `92.4%`, `7.06 tok/step`; suffix bypass `241` proposed / `156` accepted).
+  - **Build, Static & GPU Gates (`spark1` + `spark2` Release `-DSTATOR_WERROR=ON` `-j4`):**
+    - `0` host / `0` `nvcc` warnings on both Sparks; `./scripts/check_kernel_prefixes.sh` OK; `cuobjdump` shows `tcgen05_count=0` and `STACK:0 LOCAL:0` (`max numRegs=92`) across all `27` `qw4_df_*`/`qw4_dfm_*` kernels.
+    - `test_qwen4_dflash_kernels` `245/245`; `test_qwen4_dflash_loader` `1,445/1,445`; `prop_qwen4_dflash_kernels --gpu` `C1..C10` + `G1..G13` PASS; `prop_qwen4_dflash_ring --trials 1000` (`P1..P9c`) PASS; `prop_qwen4_dflash_parity --gpu` `61/61`; `prop_qwen4_tp2` `786/786` & `test_qwen4_forward` `317/317` (solo reruns after `31/33` parallel `ctest -L "common|qwen4|property" -j2`).
+  - **Deferred Gates:** Full `TP=2 KL21` (`short <= 0.215`, `long <= 0.130`) and `localeval GSM8K-50` were not re-run on `v0.25.0` (target weights/verify path unchanged from `v0.24.0`; live `T=0` parity verified `10/10` exact).
 
-## Completed & Key Decisions (`v0.24.0`)
-- **Landed Optimizations (live `STATOR_NO_V24_*=1` rollbacks):**
-  1. **`ROCE_FAST` (`STATOR_NO_V24_ROCE_FAST`):** Fused `CollectiveBackend::all_reduce_bf16_hc_write` (`st_roce_allreduce_bf16_hc_write_exact` `<= 64 KiB` & multi-CTA `st_roce_combine_hc_write_multi_exact`), `uint4`-vectorized `st_roce_hc_combine` (cutting `4K` prefill from `6,478 -> 7,335` raw / `6,727` HTTP), `kRoceSlots=4` (`4×4 MiB`) lookahead-1 multi-CTA (`<= 48` CTAs) pipeline hitting **`20.16 GB/s`** (`2.09×` `v23`), active-HCA polling + selective inline SQ completion signaling (`12.67 µs` 4 KB AR), `kRoceMaxHcas=4`, and strict **`tid == 0`-only `.sys` fence rule** (avoiding GB10's `~2.44 ms` 512-thread `fence.acq_rel.sys` C2C drain penalty).
-  2. **`TP2_HEADSCREEN` (`STATOR_NO_V24_TP2_HEADSCREEN`):** Per-rank FP8 `HeadScreen` + NVFP4 `draft_head` built over `I.Vl`, batched `qw4_head_screen_batch` logit export (`Mode A`), and sharded NVFP4 `top2` margin + exact `(head_rows, tail_rows)` shortlist split (`qw4_tp_draft_top2_allreduce`).
-  3. **`MXF4_TP2`, `MXF4_1K`, & `MOE_EXACT_TP2` (`STATOR_NO_V24_{MXF4_TP2,MXF4_1K,MOE_EXACT_TP2}`):** Generalized `mxf4nvf4` `down_ares_bm64_v22<T, K>` (`23.5 / 32.8 KiB` SMEM) and `w4a8_down_ares_bm64<K>` to `K=256` (`TP=2`), enabled `V22` `MXF4` on `rows in [512, 1024]`, and unlocked `L=32` `MOE_EXACT_V2` routed `gate_up` for `TP=2` (`d_ff=256`).
-- **Prior Baseline:** `v0.23.0` (`dd53e0a` / `e404ddb`).
+## Completed & Key Decisions (`v0.25.0`)
+- **Stage 1 `DFlash2 NVFP4` + `TP=2` Stack (rollback flags `STATOR_NO_V25_*=1`):**
+  1. **Wave 1 (`7017809`):** Native `sm_121a` `Qwen4-35B-A3B-Dflash2` (`NVFP4` / `FP8` / `BF16` loader, `tp=2` drafter sharding, GPU ring/verify graphs).
+  2. **Wave 2–3 (`GRAPHS`, `SUFFIX`, `HEADSCREEN`, `NVFP4_HEAD`, `HEAD_GRAPH`, `ADAPTIVE_K`, `FAST_LMHEAD`, `FUSE`, `COALESCED_MMA`):** Register-only `qw4_df_sincosf_bits_exact`, `qw4_df_lm_head_s1_fast_kernel` (`NVFP4_G16` / `FP8_PerRow` / `BF16`), fused `qw4_df_dyn_conv_rmsnorm_exact`, `qw4_dfm_coalesced_nvfp4_kernel`, `NVFP4_G16` draft head + DFlash2 head CUDA Graph (`kDFlashHeadStepKind=7`), and zero-copy `sc.df_top_pack` gather (`propose_body 5.18 ms -> 1.54 ms`, total DFlash overhead `~3.4 ms/step`).
+  3. **Wave 4 (`SUFFIX_GATE`, `REWARD_K`):** Relaxed suffix gate (`kSuffixStrongMinMatch = 3`, `kSuffixStrongMinCont = 3`) and reward-optimal 5-tier verify `k` (`DFlashRewardCalib` EMA calibration, `kDFlashRewardBaseMs = 11.2`, `kDFlashRewardRowMs = 2.15`, `kDFlashRewardBuckets = {1,2,3,5,7}`): drafts full `k_req=7` (zero pre-draft demotion stutters) and trims `prop.k` before `wire.k` broadcast (`+8.4%` BetterBench `150.8 -> 163.4 tok/s`).
+  - **Active `v0.25.0` rollback flags (`11`):** `STATOR_NO_V25_DFLASH_GRAPHS`, `STATOR_NO_V25_DFLASH_SUFFIX`, `STATOR_NO_V25_DFLASH_HEADSCREEN`, `STATOR_NO_V25_DFLASH_NVFP4_HEAD`, `STATOR_NO_V25_DFLASH_HEAD_GRAPH`, `STATOR_NO_V25_DFLASH_ADAPTIVE_K`, `STATOR_NO_V25_DFLASH_FAST_LMHEAD`, `STATOR_NO_V25_DFLASH_FUSE`, `STATOR_NO_V25_DFLASH_COALESCED_MMA`, `STATOR_NO_V25_DFLASH_SUFFIX_GATE`, `STATOR_NO_V25_DFLASH_REWARD_K`.
+
+## Reverted Losers
+- **`qw4_df_lm_head_s1_fp4_v2_kernel` (Wave 4 Lane B):** Compiled clean (`G14a`: `localSizeBytes=0, numRegs=80, staticSmem=42016 B`), but `G14` measured `1.131 ms` vs Wave-2 `qw4_df_lm_head_s1_fast_kernel` `1.053 ms` (`0.93×` over `143 MB/rank` NVFP4 shard). Reverted before commit.
+
+## Prior Verified Baselines (`v0.24.0`, `32ee84b`)
+- **RoCEv2 Microbench (`2-HCA` default):** `4 KB` AR `12.67 µs`; `16 MB` 4-slot pipeline `20.158 GB/s`.
+- **BetterBench (`TP=2 --spec mtp`):** Combined decode **`167.9 tok/s`**, upd p99 `25.3 ms`, TTFT p50 `66 ms`.
+- **Live HTTP `localeval` (`v24-tp2-off` / `v24-tp2-mtp`):** `4K/32K` prefill `6,727` (`0.61 s`) / `7,001 tok/s` (`4.84 s`), `1K` MTP `217.0 tok/s`, `GSM8K-50 = 0.960` (`48/50`), `TP=2 KL21` `short 0.202923 / long 0.110569`.
+- **Active `v0.24.0` rollbacks:** `STATOR_NO_V24_{ROCE_FAST,TP2_HEADSCREEN,MXF4_TP2,MXF4_1K,MOE_EXACT_TP2}`.
 
 ## Next Steps
-- **Closing toward `2x` end-to-end `c=1` `4K–32K` decode & `32K` prefill:**
-  - `32K` prefill now hits **`7,001–7,157 tok/s`** (`4.58–4.91 s` TTFT) and `1K` MTP decode hits **`217.0` HTTP / `360.7` raw** (`325–353` raw across `128..32K`), while `c=1 --spec off` HTTP decode (`102–131 tok/s`) remains bounded by `~80` sequential RoCEv2 RTT barriers (`~1 ms/step` network floor) plus CPU rank-0 scheduling/TCP step broadcast overhead, and `4K–32K` MTP HTTP decode (`119–123` vs `325–333` raw) reflects prompt-lookup cold prompts and single-layer `mtp.layers.0` acceptance. Next high-leverage avenues: RDMA/pinned-doorbell step-command broadcast (removing per-step TCP socket wakeup latency between Rank 0 & Rank 1) and speculative multi-token drafting (`EAGLE`/`DFlash` or tree verify tuned for `TP=2`).
+- **Breaking past `167.9 tok/s` overall (closing the `chat`/`prose`/`reasoning` gap vs `MTP`):**
+  - DFlash2 already beats `MTP` on high-acceptance domains (`math +19.3%` @ `209.9`, `code +10.2%` @ `183.6`, `file_edit +6.3%` @ `195.2`), while low-acceptance prose/chat/reasoning (`1.96–2.30 tok/update`) pays the `~3.4 ms` DFlash head/block+verify overhead on top of `~11.2 ms` base verify vs 1-step `mtp.layers.0`.
+  - **Stage 2 / High-leverage avenues:** `solospec` speculative adapter / task-trained DGX Spark drafter with higher acceptance on chat/prose/reasoning, tree verification on DFlash2 (`R > 7` branch paths), or further overlapping DFlash block compute with RoCE / PLE gather.

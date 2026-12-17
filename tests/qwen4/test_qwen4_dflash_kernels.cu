@@ -19,6 +19,19 @@
 //   * CUDA graph capture / replay invariance (rope + attention + selector reading d_params; replays after changing
 //     only the d_params contents == eager launches bitwise)
 //   * argument guards: rejected calls return non-Ok and write nothing
+//   * v25 lm_head: FP8_PerRow (E4M3 + row_scale) and NVFP4_G16 with row_scale / row_scale x s_tensor / s_tensor:
+//     (id, value bits) == a host FP32 replica of the lane order + butterfly, fast path == STATOR_NO_V25_DFLASH_FAST_LMHEAD
+//     baseline bitwise (incl. V = 80000 re-chunked to 288 chunks, rows 9 = two row tiles), R-row == 1-row launches,
+//     exact cross-chunk ties -> lowest id, +-0.0 / NaN -> -inf at V = 16, row_scale guards / unsupported kinds
+//   * v25 dyn_conv_rmsnorm_exact == dyn_conv_exact + rmsnorm_exact bitwise (side 0 / 1, residual on / off, d_params
+//     nullptr / block_len 0 / 8, out aliasing res_inout, STATOR_NO_V25_DFLASH_FUSE rollback with / without scratch),
+//     aliasing guards, CUDA graph replay with d_params block_len changes == eager
+//   * v25 coalesced NVFP4 MMA path (rows <= 8): rows 1..8 x K {16, 64, 512, 528, 2048, 2064, 6144, 10240} x N {1, 33,
+//     256, 2048, 6144}: exact-representable inputs => coalesced == STATOR_NO_V25_DFLASH_COALESCED_MMA=1 baseline
+//     bitwise (linear + SwiGLU); gaussian inputs => linear == host FP32 replica of the lane order bitwise, both paths vs
+//     FP64 within the FP32-reorder bound, fused == separate SwiGLU, 4-byte aligned x, R-row == 1-row; live toggle values,
+//     rows 9 / 16 and BF16 weights stay on the MMA kernel, misaligned codes fall back, absent s_tensor == 1.0f
+//   * kernel resource audit: 27 kernels, max localSizeBytes == 0
 //
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device (the CPU section still runs and can fail with 1).
 
@@ -306,6 +319,50 @@ void test_helpers_cpu() {
                qw4_df_rope_base_pos(9, &p, false) == 55,
            "rope base: pos0 (no params) / anchor_pos (use_anchor_offset) / kv_len_before");
     report(qw4_df_attn_partial_bytes(16u, 128u, 8u, 16u) == 16ull * 16u * 8u * 130u * 4u, "partial_f32 bytes");
+    // Register-only IEEE sincos (Cody-Waite + 192-bit Payne-Hanek): <= 1 ULP across small, medium, and huge angles.
+    auto ord_key = [](uint32_t u) -> uint32_t { return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u); };
+    auto ulp_d   = [&](float a, float b) -> uint32_t {
+        if (a == 0.0f && b == 0.0f) return 0u;
+        const uint32_t ka = ord_key(fbits(a)), kb = ord_key(fbits(b));
+        return ka >= kb ? (ka - kb) : (kb - ka);
+    };
+    bool     sc_ok  = true;
+    uint32_t max_us = 0u, max_uc = 0u;
+    const float probes[] = {0.0f, -0.0f, 1e-42f, -1e-7f, 0.5f, 1.57079637f, 32767.998f, 32768.0f, 52516.4336f,
+                            65535.996f, 65536.0f, 105616.0f, 1.0e7f, -1.0e7f, 1.0e20f, -1.0e30f, 3.4e38f};
+    auto check_ang = [&](float ang) {
+        float sn = 0.0f, cs = 0.0f;
+        qw4_df_sincosf_bits_exact(ang, fbits(ang), &sn, &cs);
+        if (ang == 0.0f) sc_ok = sc_ok && fbits(sn) == fbits(ang) && cs == 1.0f;
+        max_us = std::max(max_us, ulp_d(sn, float(std::sin(double(ang)))));
+        max_uc = std::max(max_uc, ulp_d(cs, float(std::cos(double(ang)))));
+    };
+    for (float ang : probes) check_ang(ang);
+    // Exhaustive near-multiple scan over q * (pi / 2) across the Cody-Waite domain (q = 1..41722, +/-1 ULP neighbors)
+    // plus Payne-Hanek near-multiples (catches catastrophic cancellation near zeros of sin/cos, e.g. 0x474d246f).
+    constexpr double kPiHalf = 1.570796326794896619231321691639751442;
+    for (uint32_t q = 1u; q <= 41722u; ++q) {
+        const uint32_t ub = fbits(static_cast<float>(double(q) * kPiHalf));
+        for (int d = -1; d <= 1; ++d) {
+            const uint32_t u = uint32_t(int32_t(ub) + d);
+            float          a = 0.0f;
+            std::memcpy(&a, &u, 4);
+            check_ang(a);
+            check_ang(-a);
+        }
+    }
+    for (uint32_t e = 16u; e <= 60u; ++e) {
+        const uint64_t q = uint64_t((1ULL << e) / kPiHalf) | 1ULL;
+        const float    a = static_cast<float>(double(q) * kPiHalf);
+        check_ang(a);
+        check_ang(-a);
+    }
+    float nan_s = 0.0f, nan_c = 0.0f;
+    const float inf_f = std::numeric_limits<float>::infinity();
+    qw4_df_sincosf_bits_exact(inf_f, fbits(inf_f), &nan_s, &nan_c);
+    sc_ok = sc_ok && std::isnan(nan_s) && std::isnan(nan_c) && max_us <= 1u && max_uc <= 1u;
+    report(sc_ok, "qw4_df_sincosf_bits_exact: +-0, subnormals, Cody-Waite & Payne-Hanek up to 3.4e38 <= 1 ULP (max %u / %u)",
+           max_us, max_uc);
 }
 
 // =================================================================================================================
@@ -889,7 +946,7 @@ void test_lm_head() {
             }
             ok = check_top16("big", ids.as<int32_t>() + r * kDfTopK, vals.as<float>() + r * kDfTopK, lg, V2, 0u, 1e-4);
         }
-        report(ok, "V = 300000 (1024 chunks x 2 tiles) top-16 vs FP64");
+        report(ok, "V = 300000 (fast: 288 chunks x 5 tiles; baseline: 1024 chunks x 2 tiles) top-16 vs FP64");
     }
     report(!qw4_df_lm_head_top16_exact(*g_gpu->stream, h.view(), bf16_weight(w, V, H), 0u, 17u, ids.view(), vals.view()).ok(),
            "rows > 16 rejected");
@@ -1103,6 +1160,838 @@ void test_guards() {
            "capture_tap: misaligned x / taps -> InvalidArgument, taps untouched");
 }
 
+// ---- v25: lm_head FP8_PerRow / NVFP4_G16 scales, fast == baseline, fused dyn_conv + RMSNorm ---------------------------
+constexpr const char* kFastLmEnv = "STATOR_NO_V25_DFLASH_FAST_LMHEAD";
+constexpr const char* kFuseEnv   = "STATOR_NO_V25_DFLASH_FUSE";
+
+// Sets (value != nullptr) or unsets an environment variable for one scope and restores the previous state.
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const char* value) : name_(name) {
+        const char* old = std::getenv(name);
+        had_            = old != nullptr;
+        if (had_) old_ = old;
+        if (value != nullptr) {
+            ::setenv(name, value, 1);
+        } else {
+            ::unsetenv(name);
+        }
+    }
+    ~ScopedEnv() {
+        if (had_) {
+            ::setenv(name_.c_str(), old_.c_str(), 1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+    ScopedEnv(const ScopedEnv&)            = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    std::string name_;
+    std::string old_;
+    bool        had_ = false;
+};
+
+// Host FP32 replica of the kernels' per-(row, vocab) dot: lane l accumulates chunks c = l, l + 32, ... (chunk = 8 / 16
+// elements in the vectorised order, 1 element otherwise) with fmaf, then the xor butterfly of qw4_warp_sum.
+float replica_dot(const float* x, const float* w, uint32_t H, uint32_t chunk) {
+    float          acc[32] = {};
+    const uint32_t n       = H / chunk;
+    for (uint32_t l = 0; l < 32u; ++l) {
+        for (uint32_t c = l; c < n; c += 32u) {
+            for (uint32_t j = 0; j < chunk; ++j) acc[l] = std::fma(x[c * chunk + j], w[c * chunk + j], acc[l]);
+        }
+    }
+    for (uint32_t o = 16u; o > 0u; o >>= 1) {
+        float nx[32];
+        for (uint32_t l = 0; l < 32u; ++l) nx[l] = acc[l] + acc[l ^ o];
+        std::memcpy(acc, nx, sizeof(acc));
+    }
+    return acc[0];
+}
+
+enum class HeadFmt { Bf16, Fp8, Fp4 };
+
+// Host view of an lm_head shard (managed buffers, 16-byte aligned => the kernels take the vectorised order).
+struct HostHead {
+    HeadFmt        fmt = HeadFmt::Bf16;
+    uint32_t       V = 0, H = 0;
+    const uint8_t* w  = nullptr;  // BF16 bits / E4M3 bytes / packed E2M1
+    const uint8_t* sb = nullptr;  // NVFP4 block scales
+    const float*   rs = nullptr;  // row scale (FP8 required, NVFP4 optional)
+    const float*   st = nullptr;  // NVFP4 s_tensor (optional)
+
+    uint32_t chunk() const {
+        if (fmt == HeadFmt::Bf16) return (H % 8u) == 0u ? 8u : 1u;
+        return (H % 16u) == 0u ? 16u : 1u;
+    }
+    void row(uint32_t v, float* out) const {
+        for (uint32_t k = 0; k < H; ++k) {
+            const uint64_t i = uint64_t(v) * H + k;
+            if (fmt == HeadFmt::Bf16) {
+                uint16_t b;
+                std::memcpy(&b, w + 2u * i, 2);
+                out[k] = bf2f(b);
+            } else if (fmt == HeadFmt::Fp8) {
+                out[k] = e4m3_f(w[i]);
+            } else {
+                const uint8_t  byte = w[i / 2u];
+                const uint32_t nib  = (k & 1u) != 0u ? uint32_t(byte >> 4) : uint32_t(byte & 0xFu);
+                out[k]              = e2m1_f(nib) * e4m3_f(sb[i / 16u]);  // exact
+            }
+        }
+    }
+    float logit(uint32_t v, float acc) const {
+        float l = acc;
+        if (fmt == HeadFmt::Fp8) {
+            l = rs[v] * acc;
+        } else if (fmt == HeadFmt::Fp4) {
+            const float stv = st != nullptr ? st[0] : 1.0f;
+            const float sc  = rs != nullptr ? rs[v] * stv : stv;
+            l               = sc * acc;
+        }
+        return std::isnan(l) ? -std::numeric_limits<float>::infinity() : l;
+    }
+};
+
+// Exact host top-16 of row x (H floats) under (logit desc, id asc).
+void replica_top16(const HostHead& hh, const float* x, uint32_t off, int32_t* ids, float* vals) {
+    std::vector<std::pair<float, int32_t>> all(hh.V);
+    std::vector<float>                     wr(hh.H);
+    for (uint32_t v = 0; v < hh.V; ++v) {
+        hh.row(v, wr.data());
+        all[v] = {hh.logit(v, replica_dot(x, wr.data(), hh.H, hh.chunk())), int32_t(v)};
+    }
+    std::partial_sort(all.begin(), all.begin() + kDfTopK, all.end(),
+                      [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+                          return a.first > b.first || (a.first == b.first && a.second < b.second);
+                      });
+    for (uint32_t j = 0; j < kDfTopK; ++j) {
+        ids[j]  = int32_t(uint32_t(all[j].second) + off);
+        vals[j] = all[j].first;
+    }
+}
+
+struct TopOut {
+    std::vector<int32_t> ids;
+    std::vector<float>   vals;
+};
+
+bool same_top(const TopOut& a, const TopOut& b) {
+    return a.ids == b.ids && a.vals.size() == b.vals.size() &&
+           std::memcmp(a.vals.data(), b.vals.data(), a.vals.size() * sizeof(float)) == 0;
+}
+
+// lm_head_top16 on the fast path (toggle unset) or the baseline (STATOR_NO_V25_DFLASH_FAST_LMHEAD=1).
+bool run_head(BufferView hv, const DenseWeight& dw, uint32_t off, uint32_t R, bool fast, TopOut* o) {
+    Buf    ids = make_buf(uint64_t(R) * kDfTopK * 4u), vals = make_buf(uint64_t(R) * kDfTopK * 4u);
+    Status st;
+    {
+        ScopedEnv env(kFastLmEnv, fast ? nullptr : "1");
+        st = qw4_df_lm_head_top16_exact(*g_gpu->stream, hv, dw, off, R, ids.view(), vals.view());
+    }
+    if (!st.ok()) return report(false, "lm_head (%s): %s", fast ? "fast" : "baseline", st.message.c_str());
+    if (!sync_ok(fast ? "lm_head fast" : "lm_head baseline")) return false;
+    o->ids.assign(ids.as<int32_t>(), ids.as<int32_t>() + uint64_t(R) * kDfTopK);
+    o->vals.assign(vals.as<float>(), vals.as<float>() + uint64_t(R) * kDfTopK);
+    return guards_ok(ids) && guards_ok(vals);
+}
+
+// Fast == baseline bitwise, every row == the host FP32 replica bitwise, and every row == its own 1-row launch.
+bool check_head(const char* what, const Buf& h, const DenseWeight& dw, const HostHead& hh, uint32_t off, uint32_t R) {
+    const uint32_t H = dw.k_cols;
+    TopOut         fast, base;
+    bool           ok = run_head(h.at(0, uint64_t(R) * H * 2u), dw, off, R, true, &fast) &&
+              run_head(h.at(0, uint64_t(R) * H * 2u), dw, off, R, false, &base);
+    report(ok && same_top(fast, base), "%s: fast == STATOR_NO_V25_DFLASH_FAST_LMHEAD=1 baseline bitwise (rows %u)", what, R);
+    if (!ok) return false;
+    const std::vector<float> hf = to_f(h, uint64_t(R) * H);
+    bool                     rep = true;
+    for (uint32_t r = 0; r < R && rep; ++r) {
+        int32_t ids[kDfTopK];
+        float   vals[kDfTopK];
+        replica_top16(hh, hf.data() + uint64_t(r) * H, off, ids, vals);
+        rep = std::memcmp(ids, fast.ids.data() + uint64_t(r) * kDfTopK, sizeof(ids)) == 0 &&
+              std::memcmp(vals, fast.vals.data() + uint64_t(r) * kDfTopK, sizeof(vals)) == 0;
+        if (!rep) report(false, "%s: row %u differs from the host FP32 replica", what, r);
+    }
+    report(rep, "%s: (id, value bits) == host FP32 replica (lane order + butterfly) for every row", what);
+    bool rows_exact = true;
+    for (uint32_t r = 0; r < R && rows_exact; ++r) {
+        TopOut one;
+        rows_exact = run_head(h.at(uint64_t(r) * H * 2u, uint64_t(H) * 2u), dw, off, 1u, true, &one) &&
+                     std::memcmp(one.ids.data(), fast.ids.data() + uint64_t(r) * kDfTopK, kDfTopK * 4u) == 0 &&
+                     std::memcmp(one.vals.data(), fast.vals.data() + uint64_t(r) * kDfTopK, kDfTopK * 4u) == 0;
+    }
+    report(rows_exact, "%s: %u-row launch == %u one-row launches bitwise", what, R, R);
+    return rep && rows_exact && same_top(fast, base);
+}
+
+uint8_t rand_e4m3(uint32_t e_lo, uint32_t e_hi) {  // finite E4M3 with exponent field in [e_lo, e_hi] (<= 14)
+    return uint8_t((g_rng.below(2) << 7) | ((e_lo + g_rng.below(e_hi - e_lo + 1u)) << 3) | g_rng.below(8));
+}
+
+void test_lm_head_fp8() {
+    section("v25 lm_head_top16_exact FP8_PerRow (E4M3 [V, H] + row_scale [V])");
+    // V > 288 x 256: the fast path re-chunks (288 chunks vs 313 baseline); rows 9 => two fast row tiles.
+    const uint32_t V = 80000, H = 64, R = 9, off = 124160, ta = 5, tb = 79000;
+    Buf            w = make_buf(uint64_t(V) * H), rs = make_buf(uint64_t(V) * 4u), h = make_buf(uint64_t(R) * H * 2u);
+    fill_bf16(h, uint64_t(R) * H, 1.0);
+    uint8_t* wp  = w.as<uint8_t>();
+    float*   rsp = rs.as<float>();
+    for (uint64_t i = 0; i < uint64_t(V) * H; ++i) wp[i] = rand_e4m3(4u, 10u);
+    for (uint32_t v = 0; v < V; ++v) rsp[v] = 0.01f + 0.04f * float(g_rng.below(1000)) / 1000.0f;
+    // Exact cross-chunk tie at the top of row 0: rows ta and tb identical, sign-aligned with h row 0, max magnitude.
+    for (uint32_t c = 0; c < H; ++c) {
+        const uint8_t b = uint8_t((bf2f(h.as<uint16_t>()[c]) < 0.0f ? 0x80u : 0u) | (10u << 3) | 7u);
+        wp[uint64_t(ta) * H + c] = b;
+        wp[uint64_t(tb) * H + c] = b;
+    }
+    rsp[ta] = rsp[tb] = 0.0625f;
+    rsp[77]                 = std::nanf("");  // NaN row scale -> -inf
+    wp[uint64_t(78) * H + 3] = 0x7Fu;         // NaN weight -> -inf
+    std::memset(wp + uint64_t(79) * H, 0, H); // zero row, negative scale -> -0.0 logit
+    rsp[79] = -0.03f;
+
+    DenseWeight dw{};
+    dw.w         = w.at(0, uint64_t(V) * H);
+    dw.row_scale = rs.at(0, uint64_t(V) * 4u);
+    dw.n_rows    = V;
+    dw.k_cols    = H;
+    dw.quant     = QuantKind::FP8_PerRow;
+    HostHead hh;
+    hh.fmt = HeadFmt::Fp8;
+    hh.V   = V;
+    hh.H   = H;
+    hh.w   = wp;
+    hh.rs  = rsp;
+    check_head("FP8_PerRow V 80000 H 64", h, dw, hh, off, R);
+
+    TopOut fast;
+    bool   ok = run_head(h.view(), dw, off, R, true, &fast);
+    report(ok && fast.ids[0] == int32_t(off + ta) && fast.ids[1] == int32_t(off + tb) && fbits(fast.vals[0]) == fbits(fast.vals[1]),
+           "FP8_PerRow: exact cross-chunk tie -> lowest global id first, identical value bits");
+    // FP64 semantics check (row scale applied once, NaN -> -inf never selected).
+    const std::vector<float> hf = to_f(h, uint64_t(R) * H);
+    for (uint32_t r = 0; r < R && ok; ++r) {
+        std::vector<double> lg(V);
+        for (uint32_t v = 0; v < V; ++v) {
+            double a = 0.0;
+            for (uint32_t c = 0; c < H; ++c) a += double(hf[uint64_t(r) * H + c]) * double(e4m3_f(wp[uint64_t(v) * H + c]));
+            a     = double(rsp[v]) * a;
+            lg[v] = std::isnan(a) ? -std::numeric_limits<double>::infinity() : a;
+        }
+        ok = check_top16("fp8", fast.ids.data() + uint64_t(r) * kDfTopK, fast.vals.data() + uint64_t(r) * kDfTopK, lg, V, off, 2e-3);
+    }
+    report(ok, "FP8_PerRow: top-16 ids / logits / order vs FP64 (row_scale[v] * dot)");
+}
+
+void test_lm_head_nvfp4_scales() {
+    section("v25 lm_head_top16_exact NVFP4_G16 row_scale (HeadScreenState layout) / row_scale + s_tensor / s_tensor");
+    const uint32_t V = 6000, H = 128, R = 7, off = 1000, ta = 17, tb = 5900;
+    Buf q = make_buf(uint64_t(V) * H / 2u), sb = make_buf(uint64_t(V) * H / 16u), rs = make_buf(uint64_t(V) * 4u);
+    Buf stb = make_buf(4), h = make_buf(uint64_t(R) * H * 2u);
+    fill_bf16(h, uint64_t(R) * H, 1.0);
+    uint8_t* qp  = q.as<uint8_t>();
+    uint8_t* sbp = sb.as<uint8_t>();
+    float*   rsp = rs.as<float>();
+    for (uint64_t i = 0; i < uint64_t(V) * H / 2u; ++i) qp[i] = uint8_t(g_rng.below(256));  // includes "-0" nibbles
+    for (uint64_t i = 0; i < uint64_t(V) * H / 16u; ++i) sbp[i] = rand_e4m3(5u, 9u);           // includes negative scales
+    for (uint32_t v = 0; v < V; ++v) rsp[v] = 0.5f + 1.5f * float(g_rng.below(1000)) / 1000.0f;
+    stb.as<float>()[0] = 0.75f;
+    // Element k sits at nibble k (byte k / 2, low nibble = even k) == qw4_head_screen_draft_quant / the quantiser.
+    for (uint32_t c = 0; c < H; c += 2u) {
+        const uint32_t lo = bf2f(h.as<uint16_t>()[c]) < 0.0f ? 0xFu : 0x7u;       // +-6 aligned with h row 0
+        const uint32_t hi = bf2f(h.as<uint16_t>()[c + 1u]) < 0.0f ? 0xFu : 0x7u;
+        qp[(uint64_t(ta) * H + c) / 2u] = uint8_t(lo | (hi << 4));
+        qp[(uint64_t(tb) * H + c) / 2u] = uint8_t(lo | (hi << 4));
+    }
+    for (uint32_t b = 0; b < H / 16u; ++b) sbp[uint64_t(ta) * (H / 16u) + b] = sbp[uint64_t(tb) * (H / 16u) + b] = uint8_t((9u << 3) | 7u);
+    rsp[ta] = rsp[tb] = 2.0f;
+    std::memset(qp + uint64_t(10) * H / 2u, 0x88, H / 2u);  // all "-0" nibbles -> +0 weights
+    std::memset(qp + uint64_t(11) * H / 2u, 0x38, H / 2u);  // "-0" (even k) mixed with 1.5 (odd k)
+    rsp[12] = std::nanf("");                                 // NaN row scale -> -inf
+
+    const char* names[3] = {"NVFP4 row_scale (s_tensor = {})", "NVFP4 row_scale x s_tensor", "NVFP4 s_tensor only"};
+    for (int variant = 0; variant < 3; ++variant) {
+        DenseWeight dw{};
+        dw.w       = q.at(0, uint64_t(V) * H / 2u);
+        dw.s_block = sb.at(0, uint64_t(V) * H / 16u);
+        if (variant != 2) dw.row_scale = rs.at(0, uint64_t(V) * 4u);
+        if (variant != 0) dw.s_tensor = stb.at(0, 4);
+        dw.n_rows = V;
+        dw.k_cols = H;
+        dw.quant  = QuantKind::NVFP4_G16;
+        HostHead hh;
+        hh.fmt = HeadFmt::Fp4;
+        hh.V   = V;
+        hh.H   = H;
+        hh.w   = qp;
+        hh.sb  = sbp;
+        hh.rs  = variant != 2 ? rsp : nullptr;
+        hh.st  = variant != 0 ? stb.as<float>() : nullptr;
+        check_head(names[variant], h, dw, hh, off, R);
+        TopOut fast;
+        const bool ok = run_head(h.view(), dw, off, R, true, &fast);
+        report(ok && fast.ids[0] == int32_t(off + ta) && fast.ids[1] == int32_t(off + tb) &&
+                   fbits(fast.vals[0]) == fbits(fast.vals[1]),
+               "%s: exact tie -> smaller id first", names[variant]);
+    }
+}
+
+// V == 16: every logit is emitted, so the value bits of +-0 rows, "-0" nibbles and NaN -> -inf are all visible.
+void test_lm_head_edge_values() {
+    section("v25 lm_head_top16_exact edge values (V = 16: +-0.0 ties, NaN -> -inf, '-0' E2M1 nibbles)");
+    const uint32_t V = kDfTopK, H = 32, R = 2;
+    Buf            h = make_buf(uint64_t(R) * H * 2u), rs = make_buf(uint64_t(V) * 4u), w8 = make_buf(uint64_t(V) * H);
+    Buf            q = make_buf(uint64_t(V) * H / 2u), sb = make_buf(uint64_t(V) * H / 16u);
+    for (uint32_t i = 0; i < R * H; ++i) h.as<uint16_t>()[i] = f2bf(0.25f + float(g_rng.below(100)) / 50.0f);  // > 0
+    // Even rows: negative weights x scale +0.5; odd rows: positive weights x scale -0.5 => every non-zero logit < 0.
+    float* rsp = rs.as<float>();
+    for (uint32_t v = 0; v < V; ++v) {
+        const bool even = (v % 2u) == 0u;
+        rsp[v]          = even ? 0.5f : -0.5f;
+        for (uint32_t c = 0; c < H; ++c) {
+            w8.as<uint8_t>()[uint64_t(v) * H + c] = uint8_t((even ? 0x80u : 0u) | (6u << 3) | g_rng.below(8));
+        }
+        for (uint32_t c = 0; c < H / 2u; ++c) {
+            q.as<uint8_t>()[uint64_t(v) * H / 2u + c] = uint8_t((even ? 0x99u : 0x11u) + g_rng.below(6) * 0x11u);
+        }
+        for (uint32_t b = 0; b < H / 16u; ++b) sb.as<uint8_t>()[uint64_t(v) * H / 16u + b] = uint8_t(7u << 3);  // 1.0
+    }
+    for (uint32_t v = 3; v < 9u; ++v) {  // zero rows: +0 (even v, scale > 0) / -0 (odd v, scale < 0) logits, tied
+        std::memset(w8.as<uint8_t>() + uint64_t(v) * H, (v % 3u) == 0u ? 0x80 : 0x00, H);  // +-0 E4M3 codes
+        std::memset(q.as<uint8_t>() + uint64_t(v) * H / 2u, (v % 3u) == 0u ? 0x88 : 0x80, H / 2u);
+    }
+    rsp[13] = std::nanf("");  // -> -inf, emitted last among real candidates
+    for (int fp4 = 0; fp4 < 2; ++fp4) {
+        DenseWeight dw{};
+        HostHead    hh;
+        hh.V = V;
+        hh.H = H;
+        hh.rs = rsp;
+        if (fp4 != 0) {
+            dw.w       = q.at(0, uint64_t(V) * H / 2u);
+            dw.s_block = sb.at(0, uint64_t(V) * H / 16u);
+            dw.quant   = QuantKind::NVFP4_G16;
+            hh.fmt     = HeadFmt::Fp4;
+            hh.w       = q.as<uint8_t>();
+            hh.sb      = sb.as<uint8_t>();
+        } else {
+            dw.w   = w8.at(0, uint64_t(V) * H);
+            dw.quant = QuantKind::FP8_PerRow;
+            hh.fmt = HeadFmt::Fp8;
+            hh.w   = w8.as<uint8_t>();
+        }
+        dw.row_scale = rs.at(0, uint64_t(V) * 4u);
+        dw.n_rows    = V;
+        dw.k_cols    = H;
+        const char* nm = fp4 != 0 ? "NVFP4 V 16" : "FP8_PerRow V 16";
+        check_head(nm, h, dw, hh, 7u, R);
+        TopOut fast;
+        bool   ok = run_head(h.view(), dw, 7u, R, true, &fast);
+        // Expected order: the six zero rows (ids 3..8 ascending; +0 for even v, -0 for odd v), the nine negative
+        // logits, then row 13 (-inf).
+        for (uint32_t j = 0; j < 6u && ok; ++j) {
+            const uint32_t v = 3u + j;
+            ok = fast.ids[j] == int32_t(7u + v) && fbits(fast.vals[j]) == ((v % 2u) == 0u ? 0x00000000u : 0x80000000u);
+        }
+        ok = ok && fast.ids[kDfTopK - 1u] == int32_t(7u + 13u) && std::isinf(fast.vals[kDfTopK - 1u]) && fast.vals[kDfTopK - 1u] < 0.0f;
+        report(ok, "%s: +0 / -0 logits tie in id order with their sign bits kept; NaN row scale -> -inf last", nm);
+    }
+}
+
+void test_lm_head_guards_v25() {
+    section("v25 lm_head_top16_exact argument guards (FP8_PerRow / NVFP4_G16 row_scale, unsupported kinds)");
+    const uint32_t V = 32, H = 64, R = 2;
+    Buf w8 = make_buf(uint64_t(V) * H), rs = make_buf(uint64_t(V) * 4u + 16u), q = make_buf(uint64_t(V) * H / 2u);
+    Buf sb = make_buf(uint64_t(V) * H / 16u), wb = make_buf(uint64_t(V) * H * 2u), h = make_buf(uint64_t(R) * H * 2u);
+    Buf ids = make_buf(uint64_t(R) * kDfTopK * 4u), vals = make_buf(uint64_t(R) * kDfTopK * 4u);
+    fill_bf16(h, uint64_t(R) * H, 1.0);
+    std::memset(ids.as<uint8_t>(), 0x6B, size_t(ids.bytes));
+    std::memset(vals.as<uint8_t>(), 0x6B, size_t(vals.bytes));
+    DenseWeight f8{};
+    f8.w         = w8.at(0, uint64_t(V) * H);
+    f8.row_scale = rs.at(0, uint64_t(V) * 4u);
+    f8.n_rows    = V;
+    f8.k_cols    = H;
+    f8.quant     = QuantKind::FP8_PerRow;
+    DenseWeight f4{};
+    f4.w       = q.at(0, uint64_t(V) * H / 2u);
+    f4.s_block = sb.at(0, uint64_t(V) * H / 16u);
+    f4.n_rows  = V;
+    f4.k_cols  = H;
+    f4.quant   = QuantKind::NVFP4_G16;
+    auto run = [&](const DenseWeight& d) {
+        return qw4_df_lm_head_top16_exact(*g_gpu->stream, h.view(), d, 0u, R, ids.view(), vals.view()).code;
+    };
+    DenseWeight a = f8, b = f8, c = f8, d = f8, e = f4, f = f4, g = bf16_weight(wb, V, H), k = f8;
+    a.row_scale   = BufferView{};
+    b.row_scale   = rs.at(0, uint64_t(V) * 4u - 4u);
+    c.row_scale   = rs.at(2, uint64_t(V) * 4u);
+    d.w           = w8.at(0, uint64_t(V) * H - 1u);
+    e.row_scale   = rs.at(0, uint64_t(V) * 4u - 4u);
+    f.row_scale   = rs.at(2, uint64_t(V) * 4u);
+    g.row_scale   = rs.at(0, uint64_t(V) * 4u);
+    k.quant       = QuantKind::FP8_Block128;
+    const bool inv = run(a) == ErrorCode::InvalidArgument && run(b) == ErrorCode::InvalidArgument &&
+                     run(c) == ErrorCode::InvalidArgument && run(d) == ErrorCode::InvalidArgument;
+    report(inv, "FP8_PerRow: missing / undersized / misaligned row_scale, undersized w -> InvalidArgument");
+    report(run(e) == ErrorCode::InvalidArgument && run(f) == ErrorCode::InvalidArgument,
+           "NVFP4_G16: undersized / misaligned row_scale -> InvalidArgument");
+    report(run(g) == ErrorCode::Unsupported && run(k) == ErrorCode::Unsupported,
+           "QuantKind::None + row_scale and FP8_Block128 -> Unsupported");
+    report(sync_ok("lm_head guards v25") && all_bytes(ids, 0x6Bu) && all_bytes(vals, 0x6Bu) && guards_ok(ids) && guards_ok(vals),
+           "rejected lm_head calls wrote nothing");
+}
+
+void test_dyn_conv_rmsnorm() {
+    section("v25 dyn_conv_rmsnorm_exact (fused conv + residual + RMSNorm) == unfused pair bitwise");
+    const uint32_t R = 16, H = 2048, Kc = 2, Cg = 16, G = H / Cg;
+    const float    eps = kDfRmsEps;
+    const uint64_t hb  = uint64_t(R) * H * 2u;
+    Buf x = make_buf(hb), kp = make_buf(uint64_t(R) * 2u * Kc * G * 2u), base = make_buf(2u * Kc * H * 2u), nw = make_buf(uint64_t(H) * 2u);
+    Buf res0 = make_buf(hb), y = make_buf(hb), out_ref = make_buf(hb), res_ref = make_buf(hb), out_f = make_buf(hb), res_f = make_buf(hb);
+    Buf scr = make_buf(hb), dp = make_buf(sizeof(DFlashStepParamsDev));
+    fill_bf16(x, uint64_t(R) * H, 1.0);
+    fill_bf16(kp, uint64_t(R) * 2u * Kc * G, 0.5);
+    fill_bf16(base, 2u * Kc * H, 0.5);
+    fill_bf16(nw, H, 1.0);
+    fill_bf16(res0, uint64_t(R) * H, 2.0);
+    const char* vnm[3] = {"fused", "rollback + scratch", "rollback (out as scratch)"};
+    for (uint32_t side = 0; side < 2u; ++side) {
+        for (int add = 0; add < 2; ++add) {
+            for (int pm = 0; pm < 3; ++pm) {
+                const DFlashStepParamsDev p = pm == 2 ? make_params(0, 0, 0, 0u, 8) : make_params(5, 6, 7, 0u, 0);
+                std::memcpy(dp.as<uint8_t>(), &p, sizeof(p));
+                const DFlashStepParamsDev* d = pm == 0 ? nullptr : dev_params(dp);
+                std::memcpy(res_ref.as<uint8_t>(), res0.as<uint8_t>(), size_t(hb));
+                Status st = qw4_df_dyn_conv_exact(*g_gpu->stream, x.view(), kp.view(), base.view(), y.view(), R, H, Kc, Cg, side, d);
+                if (st.ok()) st = qw4_df_rmsnorm_exact(*g_gpu->stream, y.view(), nw.view(), out_ref.view(), R, H, eps, add != 0, res_ref.view());
+                bool ok = st.ok() && sync_ok("dyn_conv_rmsnorm reference");
+                for (int variant = 0; variant < 3 && ok; ++variant) {
+                    ScopedEnv env(kFuseEnv, variant == 0 ? nullptr : "1");
+                    std::memcpy(res_f.as<uint8_t>(), res0.as<uint8_t>(), size_t(hb));
+                    std::memset(out_f.as<uint8_t>(), 0x5A, size_t(hb));
+                    st = qw4_df_dyn_conv_rmsnorm_exact(*g_gpu->stream, x.view(), kp.view(), base.view(), nw.view(), out_f.view(), R, H, Kc,
+                                                       Cg, side, eps, add != 0, add != 0 ? res_f.view() : BufferView{}, d,
+                                                       variant == 1 ? scr.view() : BufferView{});
+                    ok = st.ok() && sync_ok("dyn_conv_rmsnorm") && bytes_eq(out_f, out_ref, hb) &&
+                         (add == 0 || bytes_eq(res_f, res_ref, hb)) && guards_ok(out_f) && guards_ok(res_f);
+                    if (!ok) report(false, "%s differs (%s)", vnm[variant], st.message.c_str());
+                }
+                report(ok, "side %u, add_residual %d, %s: fused / rollback == dyn_conv_exact + rmsnorm_exact bitwise", side, add,
+                       pm == 0 ? "d_params nullptr" : (pm == 1 ? "d_params block_len 0" : "d_params block_len 8"));
+            }
+        }
+    }
+    // out aliasing res_inout (fused; rollback without scratch falls back to the fused kernel; rollback with scratch).
+    std::memcpy(res_ref.as<uint8_t>(), res0.as<uint8_t>(), size_t(hb));
+    Status st = qw4_df_dyn_conv_exact(*g_gpu->stream, x.view(), kp.view(), base.view(), y.view(), R, H, Kc, Cg, 1u, nullptr);
+    if (st.ok()) st = qw4_df_rmsnorm_exact(*g_gpu->stream, y.view(), nw.view(), res_ref.view(), R, H, eps, true, res_ref.view());
+    bool ok = st.ok() && sync_ok("alias reference");
+    for (int variant = 0; variant < 3 && ok; ++variant) {
+        ScopedEnv env(kFuseEnv, variant == 0 ? nullptr : "1");
+        std::memcpy(res_f.as<uint8_t>(), res0.as<uint8_t>(), size_t(hb));
+        st = qw4_df_dyn_conv_rmsnorm_exact(*g_gpu->stream, x.view(), kp.view(), base.view(), nw.view(), res_f.view(), R, H, Kc, Cg, 1u,
+                                           eps, true, res_f.view(), nullptr, variant == 2 ? scr.view() : BufferView{});
+        ok = st.ok() && sync_ok("alias") && bytes_eq(res_f, res_ref, hb);
+    }
+    report(ok, "out aliasing res_inout == unfused (out aliasing res_inout) bitwise (fused / rollback / rollback + scratch)");
+    // Rejections write nothing.
+    std::memset(out_f.as<uint8_t>(), 0x6B, size_t(hb));
+    std::memcpy(res_f.as<uint8_t>(), res0.as<uint8_t>(), size_t(hb));
+    const Status r1 = qw4_df_dyn_conv_rmsnorm_exact(*g_gpu->stream, x.view(), kp.view(), base.view(), nw.view(), x.view(), R, H, Kc, Cg,
+                                                    1u, eps, true, res_f.view());
+    const Status r2 = qw4_df_dyn_conv_rmsnorm_exact(*g_gpu->stream, x.view(), kp.view(), base.view(), nw.view(), out_f.view(), R, H, Kc,
+                                                    Cg, 1u, eps, true, x.view());
+    const Status r3 = qw4_df_dyn_conv_rmsnorm_exact(*g_gpu->stream, x.view(), kp.view(), base.view(), nw.view(), out_f.view(), R, H, Kc,
+                                                    Cg, 1u, eps, true, res_f.view(), nullptr, out_f.view());
+    report(r1.code == ErrorCode::InvalidArgument && r2.code == ErrorCode::InvalidArgument && r3.code == ErrorCode::InvalidArgument &&
+               sync_ok("dyn_conv_rmsnorm guards") && all_bytes(out_f, 0x6Bu) && bytes_eq(res_f, res0, hb),
+           "out / res_inout aliasing x and scratch aliasing out -> InvalidArgument, nothing written");
+
+    // CUDA graph capture / replay: block_len read from d_params at replay time.
+    const int32_t bl[3] = {8, 0, 4};
+    std::vector<std::vector<uint8_t>> eager_out, eager_res;
+    auto body = [&]() -> Status {
+        return qw4_df_dyn_conv_rmsnorm_exact(*g_gpu->stream, x.view(), kp.view(), base.view(), nw.view(), out_f.view(), R, H, Kc, Cg, 1u,
+                                             eps, true, res_f.view(), dev_params(dp));
+    };
+    ScopedEnv env(kFuseEnv, nullptr);
+    ok = true;
+    for (int i = 0; i < 3 && ok; ++i) {
+        const DFlashStepParamsDev p = make_params(0, 0, 0, 0u, bl[i]);
+        std::memcpy(dp.as<uint8_t>(), &p, sizeof(p));
+        std::memcpy(res_f.as<uint8_t>(), res0.as<uint8_t>(), size_t(hb));
+        ok = body().ok() && sync_ok("fused eager");
+        eager_out.emplace_back(out_f.as<uint8_t>(), out_f.as<uint8_t>() + hb);
+        eager_res.emplace_back(res_f.as<uint8_t>(), res_f.as<uint8_t>() + hb);
+    }
+    GraphKey key{};
+    key.step_kind = 2;
+    key.rows      = uint16_t(R);
+    key.flags     = 0x5Bu;
+    g_gpu->stream->invalidate_graphs();
+    const DFlashStepParamsDev p0 = make_params(0, 0, 0, 0u, bl[0]);
+    std::memcpy(dp.as<uint8_t>(), &p0, sizeof(p0));
+    std::memcpy(res_f.as<uint8_t>(), res0.as<uint8_t>(), size_t(hb));
+    st = g_gpu->stream->capture_and_launch(key, body);
+    ok = ok && st.ok() && sync_ok("fused capture");
+    for (int i = 0; i < 3 && ok; ++i) {
+        const DFlashStepParamsDev p = make_params(0, 0, 0, 0u, bl[i]);
+        std::memcpy(dp.as<uint8_t>(), &p, sizeof(p));
+        std::memcpy(res_f.as<uint8_t>(), res0.as<uint8_t>(), size_t(hb));
+        ok = g_gpu->stream->launch_graph(key).ok() && sync_ok("fused replay") &&
+             std::memcmp(out_f.as<uint8_t>(), eager_out[size_t(i)].data(), size_t(hb)) == 0 &&
+             std::memcmp(res_f.as<uint8_t>(), eager_res[size_t(i)].data(), size_t(hb)) == 0;
+    }
+    report(ok, "CUDA graph replay (block_len 8 / 0 / 4 via d_params) == eager bitwise: %s", st.message.c_str());
+    g_gpu->stream->invalidate_graphs();
+}
+
+// ---- v25: coalesced warp-per-row NVFP4 linear / SwiGLU (rows <= 8) -----------------------------------------------------
+constexpr const char* kCoEnv  = "STATOR_NO_V25_DFLASH_COALESCED_MMA";
+constexpr uint32_t    kCoMaxR = 8u;
+
+// IEEE BF16 ULP distance on the ordered-integer line (+0 and -0 are 0 ULP apart).
+uint32_t bf16_ulp(uint16_t a, uint16_t b) {
+    if ((a & 0x7FFFu) == 0u && (b & 0x7FFFu) == 0u) return 0u;
+    auto key = [](uint16_t v) -> uint32_t {
+        return (v & 0x8000u) != 0u ? (~uint32_t(v) & 0xFFFFu) : (uint32_t(v) | 0x8000u);
+    };
+    const uint32_t ka = key(a), kb = key(b);
+    return ka >= kb ? ka - kb : kb - ka;
+}
+
+// NVFP4_G16 weight [n, k] written directly (no quantiser): random codes (every nibble, incl. the "-0" code 0x8) and
+// finite block scales. Exact mode: block scales in {0.5, 1, 2, -1} and s_tensor 0.5, so with x = i / 8 (|i| <= 8)
+// every product and every partial sum is an exact FP32 value => any summation order gives identical bits.
+struct CoW {
+    Buf      q, sb, st;
+    uint32_t n = 0, k = 0;
+    DenseWeight dw(uint32_t row0, uint32_t rows, bool with_st) const {
+        DenseWeight d{};
+        d.w       = q.at(uint64_t(row0) * k / 2u, uint64_t(rows) * k / 2u);
+        d.s_block = sb.at(uint64_t(row0) * k / 16u, uint64_t(rows) * k / 16u);
+        if (with_st) d.s_tensor = st.at(0, 4);
+        d.n_rows = rows;
+        d.k_cols = k;
+        d.quant  = QuantKind::NVFP4_G16;
+        return d;
+    }
+    float stv() const { return st.as<float>()[0]; }
+    // Exact dequantised rows [row0, row0 + rows) without s_tensor.
+    std::vector<float> rows_f(uint32_t row0, uint32_t rows) const {
+        std::vector<float> o(uint64_t(rows) * k);
+        const uint8_t*     qp = q.as<uint8_t>();
+        const uint8_t*     sp = sb.as<uint8_t>();
+        for (uint64_t i = 0; i < o.size(); ++i) {
+            const uint64_t e    = uint64_t(row0) * k + i;
+            const uint32_t nib  = (e & 1u) != 0u ? uint32_t(qp[e / 2u] >> 4) : uint32_t(qp[e / 2u] & 0xFu);
+            o[i]                = e2m1_f(nib) * e4m3_f(sp[e / 16u]);  // exact
+        }
+        return o;
+    }
+};
+
+CoW co_weight(uint32_t n, uint32_t k, bool exact) {
+    static constexpr uint8_t kPow2Sb[4] = {0x30u, 0x38u, 0x40u, 0xB8u};  // 0.5, 1, 2, -1
+    CoW f;
+    f.n               = n;
+    f.k               = k;
+    f.q               = make_buf(uint64_t(n) * k / 2u);
+    f.sb              = make_buf(uint64_t(n) * k / 16u);
+    f.st              = make_buf(4);
+    uint8_t* qp       = f.q.as<uint8_t>();
+    uint8_t* sp       = f.sb.as<uint8_t>();
+    for (uint64_t i = 0; i < uint64_t(n) * k / 2u; ++i) qp[i] = uint8_t(g_rng.next());
+    for (uint64_t i = 0; i < uint64_t(n) * k / 16u; ++i) sp[i] = exact ? kPow2Sb[g_rng.below(4)] : rand_e4m3(4u, 8u);
+    f.st.as<float>()[0] = exact ? 0.5f : float(0.5 + 0.001 * double(g_rng.below(1000)));
+    return f;
+}
+
+// Rows [row0, row0 + rows) of `src` copied into separate allocations (distinct gate / up pointers).
+CoW co_slice(const CoW& src, uint32_t row0, uint32_t rows) {
+    CoW f;
+    f.n  = rows;
+    f.k  = src.k;
+    f.q  = make_buf(uint64_t(rows) * src.k / 2u);
+    f.sb = make_buf(uint64_t(rows) * src.k / 16u);
+    f.st = make_buf(4);
+    std::memcpy(f.q.as<uint8_t>(), src.q.as<uint8_t>() + uint64_t(row0) * src.k / 2u, size_t(uint64_t(rows) * src.k / 2u));
+    std::memcpy(f.sb.as<uint8_t>(), src.sb.as<uint8_t>() + uint64_t(row0) * src.k / 16u, size_t(uint64_t(rows) * src.k / 16u));
+    f.st.as<float>()[0] = src.stv();
+    return f;
+}
+
+// One launch with the rollback toggle = env (nullptr = unset) into a fresh canaried output; *out = the BF16 bits.
+// The payload tail beyond n_out elements (payloads are >= 16 bytes) must stay untouched too.
+template <class F>
+bool co_run(const char* what, const char* env, uint64_t n_out, std::vector<uint16_t>* out, F&& launch) {
+    Buf y = make_buf(n_out * 2u);
+    std::memset(y.as<uint8_t>(), 0x6B, size_t(y.bytes));
+    Status st;
+    {
+        ScopedEnv e(kCoEnv, env);
+        st = launch(y.at(0, n_out * 2u));
+    }
+    if (!st.ok()) return report(false, "%s: %s", what, st.message.c_str());
+    if (!sync_ok(what)) return false;
+    bool tail_ok = true;
+    for (uint64_t i = n_out * 2u; i < y.bytes; ++i) tail_ok = tail_ok && y.as<uint8_t>()[i] == 0x6Bu;
+    if (!guards_ok(y) || !tail_ok) return report(false, "%s: canary / payload tail overwritten", what);
+    out->assign(y.as<uint16_t>(), y.as<uint16_t>() + n_out);
+    return true;
+}
+
+// FP32 bound of a K-term dot in any of the two orders (lane-strided + butterfly, or k16 tensor-core steps).
+double co_fp32_err(uint32_t K, double s_abs) { return (double(K) / 8.0 + 64.0) * 0x1p-24 * s_abs; }
+// |bf16(fp32 dot) - FP64 dot| bound: FP32 error e plus the BF16 rounding (half ULP <= 2^-8 relative).
+double co_lin_tol(double ref, double e) { return 0x1p-8 * (std::fabs(ref) + e) + e; }
+// SwiGLU: FP32 errors eg / eu of g / u through silu (|silu'| <= 1.1, |silu(g)| <= max(|g|, 0.28)), the fast-math
+// sigmoid (approximate exp / reciprocal), and the BF16 rounding.
+double co_swi_tol(double g, double u, double eg, double eu, double ref) {
+    const double e = 1.1 * eg * (std::fabs(u) + eu) + (std::max(std::fabs(g), 0.28) + eg) * eu +
+                     (0x1p-18 + std::fabs(g) * 0x1p-21) * std::fabs(ref);
+    return 0x1p-8 * (std::fabs(ref) + e) + e;
+}
+
+void fill_x_exact(uint16_t* p, uint64_t n) {
+    for (uint64_t i = 0; i < n; ++i) p[i] = f2bf(float(int32_t(g_rng.below(17)) - 8) / 8.0f);
+}
+void fill_x_gauss(uint16_t* p, uint64_t n, uint32_t K) {
+    const double sc = 0.5 / std::sqrt(double(K));
+    for (uint64_t i = 0; i < n; ++i) p[i] = f2bf(float(g_rng.normal() * sc));
+}
+
+// One (N, K) shape, rows 1..8: exact-representable inputs (coalesced == baseline bitwise), then gaussian inputs
+// (linear == host FP32 replica of the lane order bitwise, both paths vs FP64, fused == separate, 4-byte aligned x,
+// R-row == 1-row).
+void co_shape(uint32_t N, uint32_t K) {
+    auto lin = [](BufferView xv, const DenseWeight& w, uint32_t R) {
+        return [xv, &w, R](BufferView y) { return qw4_df_linear_nvfp4_mma(*g_gpu->stream, xv, w, y, BufferView{}, R); };
+    };
+    auto swi = [](BufferView xv, const DenseWeight& g, const DenseWeight& u, uint32_t R) {
+        return [xv, &g, &u, R](BufferView y) { return qw4_df_swiglu_nvfp4_mma(*g_gpu->stream, xv, g, u, y, R); };
+    };
+    const DenseWeight none{};
+    // ---- exact-representable inputs: coalesced and baseline must agree bit for bit (0 ULP <= 1 ULP) ----
+    {
+        const CoW         wl = co_weight(N, K, true), wgu = co_weight(2u * N, K, true);
+        const DenseWeight dl = wl.dw(0, N, true), dgu = wgu.dw(0, 2u * N, true);
+        Buf               x  = make_buf(uint64_t(kCoMaxR) * K * 2u);
+        fill_x_exact(x.as<uint16_t>(), uint64_t(kCoMaxR) * K);
+        bool     ok      = true;
+        uint32_t max_ulp = 0u;
+        for (uint32_t R = 1u; R <= kCoMaxR && ok; ++R) {
+            const BufferView      xv = x.at(0, uint64_t(R) * K * 2u);
+            const uint64_t        no = uint64_t(R) * N;
+            std::vector<uint16_t> lc, lb, sc, sbs;
+            ok = co_run("co exact linear", nullptr, no, &lc, lin(xv, dl, R)) && co_run("co exact linear base", "1", no, &lb, lin(xv, dl, R)) &&
+                 co_run("co exact swiglu", nullptr, no, &sc, swi(xv, dgu, none, R)) &&
+                 co_run("co exact swiglu base", "1", no, &sbs, swi(xv, dgu, none, R));
+            for (uint64_t i = 0; i < no && ok; ++i) max_ulp = std::max({max_ulp, bf16_ulp(lc[i], lb[i]), bf16_ulp(sc[i], sbs[i])});
+            ok = ok && lc == lb && sc == sbs;
+        }
+        report(ok && max_ulp == 0u, "N %u K %u exact-representable x / W: coalesced == baseline bitwise, linear + SwiGLU, rows 1..8 (max %u ULP)",
+               N, K, max_ulp);
+    }
+    // ---- gaussian inputs ----
+    const CoW         wl = co_weight(N, K, false), wgu = co_weight(2u * N, K, false);
+    const CoW         wg = co_slice(wgu, 0, N), wu = co_slice(wgu, N, N);
+    const DenseWeight dl = wl.dw(0, N, true), dgu = wgu.dw(0, 2u * N, true), dg = wg.dw(0, N, true), du = wu.dw(0, N, true);
+    const uint64_t    xb = uint64_t(kCoMaxR) * K * 2u;
+    Buf               x = make_buf(xb), xm = make_buf(xb + 16u);
+    fill_x_gauss(x.as<uint16_t>(), uint64_t(kCoMaxR) * K, K);
+    std::memcpy(xm.as<uint8_t>() + 4, x.as<uint8_t>(), size_t(xb));  // 4-byte (not 16-byte) aligned copy
+    const std::vector<float> xf = to_f(x, uint64_t(kCoMaxR) * K), wlf = wl.rows_f(0, N), wgf = wgu.rows_f(0, N),
+                             wuf = wgu.rows_f(N, N);
+    const double stl = wl.stv(), stg = wgu.stv();
+    const uint64_t no8 = uint64_t(kCoMaxR) * N;
+    std::vector<uint16_t> rep(no8);
+    std::vector<double>   lref(no8), ltol(no8), sref(no8), stol(no8);
+    for (uint32_t r = 0; r < kCoMaxR; ++r) {
+        const float* xr = xf.data() + uint64_t(r) * K;
+        for (uint32_t n = 0; n < N; ++n) {
+            const uint64_t i  = uint64_t(r) * N + n;
+            rep[i]            = f2bf(float(stl) * replica_dot(xr, wlf.data() + uint64_t(n) * K, K, 16u));
+            double d = 0.0, sd = 0.0, g = 0.0, sg = 0.0, u = 0.0, su = 0.0;
+            for (uint32_t c = 0; c < K; ++c) {
+                const double xv = xr[c], a = xv * wlf[uint64_t(n) * K + c], b = xv * wgf[uint64_t(n) * K + c],
+                             e = xv * wuf[uint64_t(n) * K + c];
+                d += a;
+                sd += std::fabs(a);
+                g += b;
+                sg += std::fabs(b);
+                u += e;
+                su += std::fabs(e);
+            }
+            lref[i]          = stl * d;
+            ltol[i]          = co_lin_tol(lref[i], co_fp32_err(K, stl * sd) + 0x1p-23 * std::fabs(lref[i]));
+            g *= stg;
+            u *= stg;
+            sref[i]          = g / (1.0 + std::exp(-g)) * u;
+            stol[i]          = co_swi_tol(g, u, co_fp32_err(K, stg * sg) + 0x1p-23 * std::fabs(g),
+                                          co_fp32_err(K, stg * su) + 0x1p-23 * std::fabs(u), sref[i]);
+        }
+    }
+    bool     launched = true, rep_ok = true, tol_co = true, tol_base = true, fused_eq = true, mis_ok = true, rows_exact = true;
+    uint32_t max_ulp_l = 0u, max_ulp_s = 0u;
+    uint64_t gt1 = 0u;
+    for (uint32_t R = 1u; R <= kCoMaxR && launched; ++R) {
+        const BufferView      xv = x.at(0, uint64_t(R) * K * 2u);
+        const uint64_t        no = uint64_t(R) * N;
+        std::vector<uint16_t> lc, lb, sf, ss, sbs;
+        launched = co_run("co linear", nullptr, no, &lc, lin(xv, dl, R)) && co_run("co linear base", "1", no, &lb, lin(xv, dl, R)) &&
+                   co_run("co swiglu fused", nullptr, no, &sf, swi(xv, dgu, none, R)) &&
+                   co_run("co swiglu separate", nullptr, no, &ss, swi(xv, dg, du, R)) &&
+                   co_run("co swiglu base", "1", no, &sbs, swi(xv, dgu, none, R));
+        for (uint64_t i = 0; i < no && launched; ++i) {
+            rep_ok   = rep_ok && lc[i] == rep[i];
+            tol_co   = tol_co && std::fabs(bf2f(lc[i]) - lref[i]) <= ltol[i] && std::fabs(bf2f(sf[i]) - sref[i]) <= stol[i];
+            tol_base = tol_base && std::fabs(bf2f(lb[i]) - lref[i]) <= ltol[i] && std::fabs(bf2f(sbs[i]) - sref[i]) <= stol[i];
+            const uint32_t ul = bf16_ulp(lc[i], lb[i]), us = bf16_ulp(sf[i], sbs[i]);
+            max_ulp_l         = std::max(max_ulp_l, ul);
+            max_ulp_s         = std::max(max_ulp_s, us);
+            gt1 += uint64_t(ul > 1u) + uint64_t(us > 1u);
+        }
+        fused_eq = fused_eq && launched && sf == ss;
+        if (launched && (R == 3u || R == kCoMaxR)) {  // 4-byte aligned x: uint32 staging path, same bits
+            const BufferView      xmv = xm.at(4, uint64_t(R) * K * 2u);
+            std::vector<uint16_t> lm, sm;
+            mis_ok = mis_ok && co_run("co linear x+4", nullptr, no, &lm, lin(xmv, dl, R)) &&
+                     co_run("co swiglu x+4", nullptr, no, &sm, swi(xmv, dgu, none, R)) && lm == lc && sm == sf;
+        }
+        if (launched && R == kCoMaxR) {  // every row of the 8-row launch == its own 1-row launch
+            for (uint32_t r = 0; r < R && rows_exact; ++r) {
+                const BufferView      x1 = x.at(uint64_t(r) * K * 2u, uint64_t(K) * 2u);
+                std::vector<uint16_t> l1, s1;
+                rows_exact = co_run("co linear 1-row", nullptr, N, &l1, lin(x1, dl, 1u)) &&
+                             co_run("co swiglu 1-row", nullptr, N, &s1, swi(x1, dgu, none, 1u)) &&
+                             std::memcmp(l1.data(), lc.data() + uint64_t(r) * N, uint64_t(N) * 2u) == 0 &&
+                             std::memcmp(s1.data(), sf.data() + uint64_t(r) * N, uint64_t(N) * 2u) == 0;
+            }
+        }
+    }
+    report(launched && rep_ok, "N %u K %u linear rows 1..8: coalesced == host FP32 replica (lane-strided fmaf + butterfly) bitwise", N, K);
+    report(launched && tol_co && tol_base,
+           "N %u K %u coalesced and baseline vs FP64 within the FP32-reorder + BF16 bound (max ULP co vs base: linear %u, SwiGLU %u; "
+           "%" PRIu64 " elements > 1 ULP, all explained by cancellation)",
+           N, K, max_ulp_l, max_ulp_s, gt1);
+    report(launched && fused_eq, "N %u K %u fused [2N, K] gate|up == separate (gate, up) allocations bitwise", N, K);
+    report(launched && mis_ok, "N %u K %u 4-byte aligned x (x + 4) == 16-byte aligned x bitwise (rows 3 / 8)", N, K);
+    report(launched && rows_exact, "N %u K %u 8-row launch == 8 one-row launches bitwise (linear + SwiGLU)", N, K);
+}
+
+void test_coalesced_mma_v25() {
+    section("v25 coalesced NVFP4 linear / SwiGLU (rows <= 8) vs STATOR_NO_V25_DFLASH_COALESCED_MMA baseline");
+    // Every rows 1..8, K in {16, 64, 512, 2048, 6144, 10240} (+ 528: 33 blocks, 2064: 2-chunk remainder) and
+    // N in {1, 33, 256, 2048, 6144} for linear and SwiGLU, without the 6144 x 10240 host-reference cost.
+    const uint32_t shapes[][2] = {{33u, 16u},    {1u, 64u},      {6144u, 64u},  {2048u, 512u}, {6144u, 528u},
+                                  {2048u, 2048u}, {256u, 2064u}, {256u, 6144u}, {33u, 10240u}, {1u, 10240u}};
+    for (const auto& s : shapes) co_shape(s[0], s[1]);
+
+    auto lin = [](BufferView xv, const DenseWeight& w, uint32_t R) {
+        return [xv, &w, R](BufferView y) { return qw4_df_linear_nvfp4_mma(*g_gpu->stream, xv, w, y, BufferView{}, R); };
+    };
+    auto swi = [](BufferView xv, const DenseWeight& g, const DenseWeight& u, uint32_t R) {
+        return [xv, &g, &u, R](BufferView y) { return qw4_df_swiglu_nvfp4_mma(*g_gpu->stream, xv, g, u, y, R); };
+    };
+    const DenseWeight none{};
+    const uint32_t    N = 256u, K = 6144u, R = 8u;
+    const CoW         wl = co_weight(N, K, false), wgu = co_weight(2u * N, K, false);
+    const DenseWeight dl = wl.dw(0, N, true), dgu = wgu.dw(0, 2u * N, true);
+    Buf               x  = make_buf(uint64_t(16u) * K * 2u);
+    fill_x_gauss(x.as<uint16_t>(), uint64_t(16u) * K, K);
+    const BufferView xv = x.at(0, uint64_t(R) * K * 2u);
+    const uint64_t   no = uint64_t(R) * N;
+
+    // Live rollback values: unset / "" / "0" => coalesced bits, "1" / "yes" / "00" => baseline bits.
+    std::vector<uint16_t> lc, lb, sc, sbs;
+    bool ok = co_run("toggle linear", nullptr, no, &lc, lin(xv, dl, R)) && co_run("toggle linear base", "1", no, &lb, lin(xv, dl, R)) &&
+              co_run("toggle swiglu", nullptr, no, &sc, swi(xv, dgu, none, R)) && co_run("toggle swiglu base", "1", no, &sbs, swi(xv, dgu, none, R));
+    uint64_t ndiff = 0u;
+    for (uint64_t i = 0; i < no && ok; ++i) ndiff += uint64_t(lc[i] != lb[i]) + uint64_t(sc[i] != sbs[i]);
+    const char* const on_vals[]  = {"", "0"};
+    const char* const off_vals[] = {"yes", "00"};
+    for (const char* v : on_vals) {
+        std::vector<uint16_t> l, s;
+        ok = ok && co_run("toggle on", v, no, &l, lin(xv, dl, R)) && co_run("toggle on swiglu", v, no, &s, swi(xv, dgu, none, R)) && l == lc &&
+             s == sc;
+    }
+    for (const char* v : off_vals) {
+        std::vector<uint16_t> l, s;
+        ok = ok && co_run("toggle off", v, no, &l, lin(xv, dl, R)) && co_run("toggle off swiglu", v, no, &s, swi(xv, dgu, none, R)) &&
+             l == lb && s == sbs;
+    }
+    report(ok, "STATOR_NO_V25_DFLASH_COALESCED_MMA read live: unset / \"\" / \"0\" == coalesced bits, \"1\" / \"yes\" / \"00\" == "
+               "baseline bits (N 256, K 6144, rows 8; %" PRIu64 " of %" PRIu64 " outputs differ between the two paths)",
+           ndiff, 2u * no);
+
+    // rows 9 / 16 always take the MMA kernel: the toggle changes nothing.
+    ok = true;
+    for (uint32_t Rb : {9u, 16u}) {
+        const BufferView      xb = x.at(0, uint64_t(Rb) * K * 2u);
+        std::vector<uint16_t> a, b, c, d;
+        ok = ok && co_run("rows > 8", nullptr, uint64_t(Rb) * N, &a, lin(xb, dl, Rb)) &&
+             co_run("rows > 8 base", "1", uint64_t(Rb) * N, &b, lin(xb, dl, Rb)) &&
+             co_run("rows > 8 swiglu", nullptr, uint64_t(Rb) * N, &c, swi(xb, dgu, none, Rb)) &&
+             co_run("rows > 8 swiglu base", "1", uint64_t(Rb) * N, &d, swi(xb, dgu, none, Rb)) && a == b && c == d &&
+             std::memcmp(a.data(), lb.data(), size_t(no) * 2u) == 0 && std::memcmp(c.data(), sbs.data(), size_t(no) * 2u) == 0;
+    }
+    report(ok, "rows 9 / 16 stay on the MMA kernel (unset == STATOR_NO_V25_DFLASH_COALESCED_MMA=1 bitwise; first 8 rows == the "
+               "8-row baseline)");
+
+    // BF16 weights never take the coalesced path.
+    {
+        const uint32_t Nb = 64u, Kb = 512u;
+        Buf            wb = make_buf(uint64_t(Nb) * Kb * 2u), xb = make_buf(uint64_t(R) * Kb * 2u);
+        fill_bf16(wb, uint64_t(Nb) * Kb, 0.1);
+        fill_bf16(xb, uint64_t(R) * Kb, 1.0);
+        const DenseWeight     db = bf16_weight(wb, Nb, Kb);
+        std::vector<uint16_t> a, b;
+        report(co_run("bf16 weight", nullptr, uint64_t(R) * Nb, &a, lin(xb.view(), db, R)) &&
+                   co_run("bf16 weight base", "1", uint64_t(R) * Nb, &b, lin(xb.view(), db, R)) && a == b,
+               "BF16 DenseWeight rows 8: MMA kernel regardless of the toggle (bitwise)");
+    }
+
+    // Codes not 8-byte aligned (q + 4): safe fallback to the MMA kernel (== rollback bitwise, no fault).
+    {
+        Buf qm = make_buf(uint64_t(N) * K / 2u + 16u);
+        std::memcpy(qm.as<uint8_t>() + 4, wl.q.as<uint8_t>(), size_t(uint64_t(N) * K / 2u));
+        DenseWeight dm = dl;
+        dm.w           = qm.at(4, uint64_t(N) * K / 2u);
+        std::vector<uint16_t> a, b;
+        report(co_run("q+4", nullptr, no, &a, lin(xv, dm, R)) && co_run("q+4 base", "1", no, &b, lin(xv, dm, R)) && a == b && b == lb,
+               "misaligned NVFP4 codes (q + 4) fall back to the MMA kernel (== rollback == aligned baseline, bitwise)");
+    }
+
+    // Absent s_tensor (scale 1) == an explicit s_tensor of 1.0f, == the host replica, linear + SwiGLU (rows 5).
+    {
+        const uint32_t R5 = 5u;
+        Buf            one = make_buf(4);
+        one.as<float>()[0] = 1.0f;
+        DenseWeight dl_no = wl.dw(0, N, false), dl_one = wl.dw(0, N, false), dgu_no = wgu.dw(0, 2u * N, false),
+                    dgu_one = wgu.dw(0, 2u * N, false);
+        dl_one.s_tensor  = one.at(0, 4);
+        dgu_one.s_tensor = one.at(0, 4);
+        const BufferView      x5 = x.at(0, uint64_t(R5) * K * 2u);
+        std::vector<uint16_t> a, b, c, d;
+        ok = co_run("no st", nullptr, uint64_t(R5) * N, &a, lin(x5, dl_no, R5)) && co_run("st 1", nullptr, uint64_t(R5) * N, &b, lin(x5, dl_one, R5)) &&
+             co_run("no st swiglu", nullptr, uint64_t(R5) * N, &c, swi(x5, dgu_no, none, R5)) &&
+             co_run("st 1 swiglu", nullptr, uint64_t(R5) * N, &d, swi(x5, dgu_one, none, R5)) && a == b && c == d;
+        const std::vector<float> xf = to_f(x, uint64_t(R5) * K), wf = wl.rows_f(0, N);
+        for (uint32_t r = 0; r < R5 && ok; ++r) {
+            for (uint32_t n = 0; n < N && ok; ++n) {
+                ok = a[uint64_t(r) * N + n] == f2bf(replica_dot(xf.data() + uint64_t(r) * K, wf.data() + uint64_t(n) * K, K, 16u));
+            }
+        }
+        report(ok, "absent s_tensor (scale 1) == s_tensor 1.0f bitwise (linear + SwiGLU) and == host replica (rows 5)");
+    }
+}
+
 // ---- CUDA graph capture / replay -------------------------------------------------------------------------------------
 void test_graph() {
     section("CUDA graph capture / replay (d_params-driven rope ring write + attention + selector)");
@@ -1239,7 +2128,22 @@ int main() {
                 test_lm_head();
                 test_selector();
                 test_guards();
+                test_lm_head_fp8();
+                test_lm_head_nvfp4_scales();
+                test_lm_head_edge_values();
+                test_lm_head_guards_v25();
+                test_dyn_conv_rmsnorm();
+                test_coalesced_mma_v25();
                 test_graph();
+                {
+                    // 21 qw4_dflash_exact.cu kernels + 4 qw4_dfm_mma_kernel + 2 qw4_dfm_coalesced_nvfp4_kernel.
+                    section("kernel resource audit (LOCAL:0 / spill-free across all 27 qw4_df_* / qw4_dfm_* kernels)");
+                    uint32_t max_lb = 1u, max_regs = 0u, nk = 0u;
+                    const Status ka = qw4_df_kernel_attrs_for_test(&max_lb, &max_regs, &nk);
+                    report(ka.ok() && nk == 27u && max_lb == 0u && max_regs > 0u && max_regs <= 255u,
+                           "all %u qw4_df_* / qw4_dfm_* kernels: max localSizeBytes = %u (== 0), max numRegs = %u (%s)",
+                           nk, max_lb, max_regs, ka.message.c_str());
+                }
                 code = g_failures != 0 ? 1 : 0;
             }
             gpu.stream.reset();

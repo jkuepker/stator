@@ -13,6 +13,12 @@
 //
 // Tiling: block = 4 warps, warp tile = 16 rows x 8 output columns over the full K (K % 16 == 0), grid = (ceil(N / 32),
 // ceil(rows / 16)). Each output element's FP32 accumulation depends only on its own row and column => rows-exact.
+//
+// v25 coalesced small-batch path (NVFP4 weights, rows <= 8, 8-byte aligned codes): qw4_dfm_coalesced_nvfp4_kernel
+// streams each weight row contiguously with one warp per output row (the m16n8k16 B-fragment reads 2 bytes per lane
+// from 8 different rows, ~8x DRAM amplification at rows <= 8), against x staged in shared memory, with exact NVFP4
+// decode, lane-strided fmaf + qw4_warp_sum and the same dfm_store epilogue. Live rollback (read per launch):
+// STATOR_NO_V25_DFLASH_COALESCED_MMA set (non-empty, != "0") => qw4_dfm_mma_kernel.
 
 #include "qw4_dflash_kernels.hpp"
 
@@ -105,6 +111,80 @@ __device__ __forceinline__ void dfm_mma_bf16_16816(float* c, const uint32_t* a, 
 }
 #endif
 
+// ---- v25 coalesced warp-per-row NVFP4 path (rows <= 8) ---------------------------------------------------------------
+constexpr uint32_t kCoRows    = 8u;               // max activation rows of the coalesced path
+constexpr uint32_t kCoWarps   = 4u;               // warps per block == output rows per block
+constexpr uint32_t kCoThreads = kCoWarps * 32u;   // 128
+constexpr uint32_t kCoChunkK  = 2048u;            // K columns of x staged in shared memory per pass
+constexpr uint32_t kCoChunkU4 = kCoChunkK / 8u;   // 256 uint4 (8 BF16 each) per staged row => 8 x 4 KiB = 32 KiB
+
+// XOR swizzle of a uint4 slot (bit 3 -> bit 0). A lane reading NVFP4 block b touches slots 2 b + h; within every
+// quarter-warp phase (8 lanes x 16 B) the swizzled slots cover all 32 banks once => conflict-free 128-bit reads.
+// It only swaps 2 m <-> 2 m + 1 inside one 16-element block, so it is a bijection on [0, n_u4) for every even n_u4
+// (k_len % 16 == 0 => n_u4 = k_len / 8 is even).
+__device__ __forceinline__ uint32_t dfm_swz(uint32_t q) { return q ^ ((q >> 3) & 1u); }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// Block scale byte -> packed f16x2 (both halves == the E4M3 value; exact, every finite E4M3 is an FP16 normal).
+__device__ __forceinline__ uint32_t dfm_block_scale(uint32_t sb_byte) {
+    uint32_t             h_sb;
+    const unsigned short sb2 = static_cast<unsigned short>((sb_byte & 0xFFu) | ((sb_byte & 0xFFu) << 8));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h_sb) : "h"(sb2));
+    return h_sb;
+}
+
+// 8 packed E2M1 nibbles (element e at nibble e) x one block scale -> 8 exact FP32 weights (== df_arch::df_nvfp4x8 in
+// qw4_dflash_exact.cu; the "-0" nibble 0x8 is scrubbed to +0 first, like dfm_e2m1). Every E2M1 x E4M3 product has
+// <= 6 significant bits inside [2^-10, 2688] (FP16 normal range), so mul.rn.f16x2 is exact and fast-math immune.
+__device__ __forceinline__ void dfm_nvfp4x8_f32(uint32_t wpack, uint32_t h_sb, float* wf) {
+    const uint32_t nz    = ((wpack & 0x77777777u) + 0x77777777u) & 0x88888888u;
+    const uint32_t clean = (wpack & 0x77777777u) | ((wpack & 0x88888888u) & nz);
+    uint32_t       h0, h1, h2, h3;
+    asm("{\n"
+        "  .reg .b8 b0, b1, b2, b3;\n"
+        "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+        "  cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+        "}\n"
+        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+        : "r"(clean));
+    const uint32_t hh[4] = {h0, h1, h2, h3};
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        uint32_t prod;
+        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(prod) : "r"(hh[i]), "r"(h_sb));
+        asm("{\n"
+            "  .reg .b16 lo, hi;\n"
+            "  mov.b32 {lo, hi}, %2;\n"
+            "  cvt.f32.f16 %0, lo;\n"
+            "  cvt.f32.f16 %1, hi;\n"
+            "}\n"
+            : "=f"(wf[2u * i]), "=f"(wf[2u * i + 1u])
+            : "r"(prod));
+    }
+}
+#else
+// Software decode (< SM120 and the host pass): FP32 bits of the E4M3 block scale.
+__device__ __forceinline__ uint32_t dfm_block_scale(uint32_t sb_byte) { return __float_as_uint(qw4_e4m3_to_f32(sb_byte & 0xFFu)); }
+
+// Same 8 exact weights via dfm_e2m1 and __fmul_rn (under #if defined(__CUDA_ARCH__), PTX mul.rn.f32 avoids ftz;
+// products are normal FP32 in [2^-10, 2688] anyway, and the #else makes the host nvcc pass compile cleanly).
+__device__ __forceinline__ void dfm_nvfp4x8_f32(uint32_t wpack, uint32_t sc_bits, float* wf) {
+    const float sc = __uint_as_float(sc_bits);
+#pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        const float v = dfm_e2m1((wpack >> (4u * e)) & 0xFu);
+#if defined(__CUDA_ARCH__)
+        asm("mul.rn.f32 %0, %1, %2;" : "=f"(wf[e]) : "f"(v), "f"(sc));
+#else
+        wf[e] = __fmul_rn(v, sc);
+#endif
+    }
+}
+#endif
+
 } // namespace stator::qwen4::dflash::dfm_detail
 
 namespace stator::qwen4::dflash {
@@ -189,6 +269,118 @@ __global__ void qw4_dfm_mma_kernel(const uint16_t* __restrict__ x, uint32_t rows
 #endif
 }
 
+// v25 coalesced NVFP4 path for small batches (1 <= rows <= 8): one warp per output row n = blockIdx.x * 4 + warp.
+// The m16n8k16 kernel above spreads 8 output rows over a warp and reads 2 bytes per lane per row (8 cache lines per
+// warp load); here the 32 lanes stream ONE weight row contiguously (lane l -> NVFP4 blocks l, l + 32, ...: 256 B of
+// codes + 32 B of block scales per warp load, evict-first). x[0 .. rows) is staged per 2048-column K chunk in a
+// swizzled 32 KiB shared tile by all 128 threads (every thread reaches every barrier; warps with n >= N only skip
+// the weight stream and the store). Per lane: sequential fmaf over elements 0..15 of each block (blocks in increasing
+// order, accumulators carried across chunks), then the qw4_warp_sum butterfly and the shared dfm_store epilogue.
+// Each output depends only on x row r and weight row n through a fixed order => rows-exact for any rows in 1..8.
+template <bool kSwiglu>
+__launch_bounds__(kCoThreads)
+__global__ void qw4_dfm_coalesced_nvfp4_kernel(const uint16_t* __restrict__ x, uint32_t rows, uint32_t K, uint32_t N,
+                                               const uint8_t* __restrict__ q0, const uint8_t* __restrict__ sb0,
+                                               const float* __restrict__ st0p, const uint8_t* __restrict__ q1,
+                                               const uint8_t* __restrict__ sb1, const float* __restrict__ st1p,
+                                               uint16_t* __restrict__ out) {
+    __shared__ uint4 sx[kCoRows][kCoChunkU4];  // 32768 B static
+
+    const uint32_t warp    = threadIdx.x >> 5;
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t n       = blockIdx.x * kCoWarps + warp;
+    const bool     valid_n = n < N;             // warp-uniform
+    const uint32_t ncl     = valid_n ? n : 0u;  // in-range row; never streamed when !valid_n
+    const uint32_t kb_row  = K >> 4;            // NVFP4 blocks per weight row (K % 16 == 0)
+    const uint2*   w0r     = reinterpret_cast<const uint2*>(q0 + uint64_t(ncl) * (K >> 1));
+    const uint8_t* s0r     = sb0 + uint64_t(ncl) * kb_row;
+    [[maybe_unused]] const uint2*   w1r = kSwiglu ? reinterpret_cast<const uint2*>(q1 + uint64_t(ncl) * (K >> 1)) : nullptr;
+    [[maybe_unused]] const uint8_t* s1r = kSwiglu ? sb1 + uint64_t(ncl) * kb_row : nullptr;
+    // x rows are K * 2 bytes (a multiple of 32), so 16-byte alignment of x is the same for every row / chunk / slot.
+    const bool x16 = (reinterpret_cast<uintptr_t>(x) & 15u) == 0u;
+
+    float a0[kCoRows];
+    float a1[kCoRows];
+#pragma unroll
+    for (uint32_t r = 0u; r < kCoRows; ++r) {
+        a0[r] = 0.0f;
+        a1[r] = 0.0f;
+    }
+
+    for (uint32_t k_base = 0u; k_base < K; k_base += kCoChunkK) {
+        if (k_base != 0u) __syncthreads();  // every warp is done reading the previous chunk
+        const uint32_t k_len = (K - k_base < kCoChunkK) ? (K - k_base) : kCoChunkK;
+        const uint32_t n_u4  = k_len >> 3;  // even (k_len % 16 == 0)
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const uint16_t* xr = x + uint64_t(r) * K + k_base;
+            for (uint32_t qi = threadIdx.x; qi < n_u4; qi += kCoThreads) {
+                uint4 v;
+                if (x16) {
+                    v = *reinterpret_cast<const uint4*>(xr + qi * 8u);
+                } else {  // 4-byte aligned x (mma_check_x_out minimum): four 32-bit loads
+                    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(xr + qi * 8u);
+                    v                   = make_uint4(p32[0], p32[1], p32[2], p32[3]);
+                }
+                sx[r][dfm_swz(qi)] = v;
+            }
+        }
+        __syncthreads();
+        if (valid_n) {
+            const uint32_t nb     = k_len >> 4;
+            const uint32_t b_base = k_base >> 4;  // kCoChunkK / 16 = 128 is a multiple of 32: lane l owns blocks == l mod 32
+#pragma unroll 4
+            for (uint32_t b = lane; b < nb; b += 32u) {
+                const uint32_t   g   = b_base + b;
+                const uint2      wq0 = __ldcs(w0r + g);
+                const uint32_t   sc0 = dfm_block_scale(s0r[g]);
+                [[maybe_unused]] uint2    wq1 = make_uint2(0u, 0u);
+                [[maybe_unused]] uint32_t sc1 = 0u;
+                if constexpr (kSwiglu) {
+                    wq1 = __ldcs(w1r + g);
+                    sc1 = dfm_block_scale(s1r[g]);
+                }
+#pragma unroll
+                for (uint32_t h = 0u; h < 2u; ++h) {  // elements 8 h .. 8 h + 7 of block g
+                    float                  w0f[8];
+                    [[maybe_unused]] float w1f[8];
+                    dfm_nvfp4x8_f32(h == 0u ? wq0.x : wq0.y, sc0, w0f);
+                    if constexpr (kSwiglu) dfm_nvfp4x8_f32(h == 0u ? wq1.x : wq1.y, sc1, w1f);
+                    const uint32_t slot = dfm_swz(2u * b + h);
+#pragma unroll
+                    for (uint32_t r = 0u; r < kCoRows; ++r) {
+                        if (r < rows) {  // warp-uniform; r is a compile-time index after unrolling (no local memory)
+                            float xf[8];
+                            qw4_unpack8(sx[r][slot], xf);
+#pragma unroll
+                            for (uint32_t j = 0u; j < 8u; ++j) {
+                                a0[r] = fmaf(xf[j], w0f[j], a0[r]);
+                                if constexpr (kSwiglu) a1[r] = fmaf(xf[j], w1f[j], a1[r]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!valid_n) return;  // after the last barrier; warp-uniform, so the butterflies below see full warps
+#pragma unroll
+    for (uint32_t r = 0u; r < kCoRows; ++r) {
+        if (r < rows) {
+            a0[r] = qw4_warp_sum(a0[r]);
+            if constexpr (kSwiglu) a1[r] = qw4_warp_sum(a1[r]);
+        }
+    }
+    if (lane == 0u) {
+        const float st0 = st0p != nullptr ? *st0p : 1.0f;
+        const float st1 = (kSwiglu && st1p != nullptr) ? *st1p : 1.0f;
+#pragma unroll
+        for (uint32_t r = 0u; r < kCoRows; ++r) {
+            if (r < rows) dfm_store<kSwiglu>(out, rows, N, r, n, a0[r], a1[r], st0, st1);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Host helpers
 // ---------------------------------------------------------------------------------------------------------------------
@@ -255,6 +447,27 @@ void mma_launch(cudaStream_t st, const uint16_t* x, uint32_t rows, uint32_t K, u
                                                                         w1.sb, w1.bf, w1.st, out);
 }
 
+// Live rollback of the v25 coalesced NVFP4 path (read on EVERY launch, never cached): set => qw4_dfm_mma_kernel.
+constexpr const char* kCoalescedEnv = "STATOR_NO_V25_DFLASH_COALESCED_MMA";
+
+bool mma_q_aligned8(const MmaW& w) { return (reinterpret_cast<uintptr_t>(w.q) & 7u) == 0u; }
+
+// NVFP4 weights, 1 <= rows <= 8 (rows == 0 returned earlier), rollback unset, and 8-byte aligned code rows for the
+// uint2 weight stream (K % 16 == 0 => every row stride K / 2 is a multiple of 8, so only the base matters; any
+// misaligned sub-view falls back to the MMA kernel instead of faulting).
+bool use_coalesced(uint32_t rows, const MmaW& w0, const MmaW* w1) {
+    if (rows > kCoRows || qw4_df_env_flag_set(kCoalescedEnv)) return false;
+    return mma_q_aligned8(w0) && (w1 == nullptr || mma_q_aligned8(*w1));
+}
+
+template <bool kSwiglu>
+void coalesced_launch(cudaStream_t st, const uint16_t* x, uint32_t rows, uint32_t K, uint32_t N, const MmaW& w0,
+                      const MmaW& w1, uint16_t* out) {
+    const dim3 grid((N + kCoWarps - 1u) / kCoWarps, 1u, 1u);
+    qw4_dfm_coalesced_nvfp4_kernel<kSwiglu><<<grid, kCoThreads, 0, st>>>(x, rows, K, N, w0.q, w0.sb, w0.st, w1.q, w1.sb,
+                                                                         w1.st, out);
+}
+
 } // namespace
 
 Status qw4_df_linear_nvfp4_mma(const CudaStream& s, BufferView x_bf16, const DenseWeight& w, BufferView out_bf16,
@@ -269,7 +482,9 @@ Status qw4_df_linear_nvfp4_mma(const CudaStream& s, BufferView x_bf16, const Den
     if (!(st = mma_weight(w, 0u, N, K, &fp4, &w0)).ok()) return st;
     const MmaW         none{};
     const cudaStream_t cs = static_cast<cudaStream_t>(s.raw_stream());
-    if (fp4) {
+    if (fp4 && use_coalesced(rows, w0, nullptr)) {
+        coalesced_launch<false>(cs, x_bf16.dev_ptr<const uint16_t>(), rows, K, N, w0, none, out_bf16.dev_ptr<uint16_t>());
+    } else if (fp4) {
         mma_launch<true, false>(cs, x_bf16.dev_ptr<const uint16_t>(), rows, K, N, w0, none, out_bf16.dev_ptr<uint16_t>());
     } else {
         mma_launch<false, false>(cs, x_bf16.dev_ptr<const uint16_t>(), rows, K, N, w0, none, out_bf16.dev_ptr<uint16_t>());
@@ -300,12 +515,45 @@ Status qw4_df_swiglu_nvfp4_mma(const CudaStream& s, BufferView x_bf16, const Den
     if (!(st = mma_weight(fused ? w_gate : w_up, fused ? I : 0u, I, K, &fp4_u, &wu)).ok()) return st;
     if (fp4_g != fp4_u) return mma_bad("dflash swiglu: gate / up format mismatch");
     const cudaStream_t cs = static_cast<cudaStream_t>(s.raw_stream());
-    if (fp4_g) {
+    if (fp4_g && use_coalesced(rows, wg, &wu)) {
+        coalesced_launch<true>(cs, x_bf16.dev_ptr<const uint16_t>(), rows, K, I, wg, wu, out_bf16.dev_ptr<uint16_t>());
+    } else if (fp4_g) {
         mma_launch<true, true>(cs, x_bf16.dev_ptr<const uint16_t>(), rows, K, I, wg, wu, out_bf16.dev_ptr<uint16_t>());
     } else {
         mma_launch<false, true>(cs, x_bf16.dev_ptr<const uint16_t>(), rows, K, I, wg, wu, out_bf16.dev_ptr<uint16_t>());
     }
     return mma_launch_status("qw4_df_swiglu_nvfp4_mma");
+}
+
+Status qw4_dfm_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels) {
+    const void* const fns[] = {
+        reinterpret_cast<const void*>(qw4_dfm_mma_kernel<false, false>),
+        reinterpret_cast<const void*>(qw4_dfm_mma_kernel<true, false>),
+        reinterpret_cast<const void*>(qw4_dfm_mma_kernel<false, true>),
+        reinterpret_cast<const void*>(qw4_dfm_mma_kernel<true, true>),
+        reinterpret_cast<const void*>(qw4_dfm_coalesced_nvfp4_kernel<false>),
+        reinterpret_cast<const void*>(qw4_dfm_coalesced_nvfp4_kernel<true>),
+    };
+    uint32_t mx_lb   = 0u;
+    uint32_t mx_regs = 0u;
+    uint32_t count   = 0u;
+    for (const void* fn : fns) {
+        cudaFuncAttributes fa{};
+        const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
+        if (e != cudaSuccess) {
+            (void)cudaGetLastError();
+            return Status::Err(ErrorCode::CudaError, std::string("qw4_dfm_kernel_attrs_for_test: ") + cudaGetErrorString(e));
+        }
+        const uint32_t lb   = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+        const uint32_t regs = fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u;
+        mx_lb               = std::max(mx_lb, lb);
+        mx_regs             = std::max(mx_regs, regs);
+        ++count;
+    }
+    *max_local_bytes = mx_lb;
+    *max_regs        = mx_regs;
+    *num_kernels     = count;
+    return Status::Ok();
 }
 
 } // namespace stator::qwen4::dflash

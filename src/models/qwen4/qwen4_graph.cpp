@@ -52,6 +52,22 @@
 #include <utility>
 #include <vector>
 
+// CUDA events for the opt-in DFlash2 phase profiler only (STATOR_DFLASH_PROFILE=1); same guard as qwen4_cuda_graph.cpp.
+// Host fallback builds (no CUDA toolkit) time the phases with the host clock instead.
+#if !defined(STATOR_HAS_CUDA)
+#  if defined(__has_include)
+#    if __has_include(<cuda_runtime.h>)
+#      define STATOR_HAS_CUDA 1
+#    endif
+#  endif
+#endif
+#if !defined(STATOR_HAS_CUDA)
+#  define STATOR_HAS_CUDA 0
+#endif
+#if STATOR_HAS_CUDA
+#  include <cuda_runtime.h>
+#endif
+
 namespace stator::qwen4 {
 
 namespace {
@@ -318,6 +334,263 @@ static_assert(std::is_trivially_copyable_v<TpDFlashWireProposal> && sizeof(TpDFl
 bool dflash_graphs_disabled() noexcept { return qw4_env_flag_set("STATOR_NO_V25_DFLASH_GRAPHS"); }
 bool dflash_suffix_disabled() noexcept { return qw4_env_flag_set("STATOR_NO_V25_DFLASH_SUFFIX"); }
 bool dflash_headscreen_disabled() noexcept { return qw4_env_flag_set("STATOR_NO_V25_DFLASH_HEADSCREEN"); }
+// v25 Wave 2 (Lane B) live rollback flags (re-read per call, never cached):
+//   STATOR_NO_V25_DFLASH_NVFP4_HEAD=1  DFlash2 lm_head top-16 skips the NVFP4_G16 head_screen draft head (FP8 / BF16)
+//   STATOR_NO_V25_DFLASH_HEAD_GRAPH=1  DFlash2 head path (TP: broadcast_h + lm_head top-16 + gather / merge) runs
+//                                      eagerly and every verify syncs the in-flight async commit (exact Wave 1 flow)
+//   STATOR_NO_V25_DFLASH_ADAPTIVE_K=1  fixed k_req = min(cap, spec_k) and the Wave 1 selector cut
+bool dflash_nvfp4_head_disabled() noexcept { return qw4_env_flag_set("STATOR_NO_V25_DFLASH_NVFP4_HEAD"); }
+bool dflash_head_graph_disabled() noexcept { return qw4_env_flag_set("STATOR_NO_V25_DFLASH_HEAD_GRAPH"); }
+bool dflash_adaptive_k_disabled() noexcept { return qw4_env_flag_set("STATOR_NO_V25_DFLASH_ADAPTIVE_K"); }
+//   STATOR_NO_V25_DFLASH_REWARD_K=1    restore the {3, 7} probe controller (dflash_adapt_pick_k / dflash_adapt_trim) instead
+//                                      of full-depth drafting + reward-optimal verify depth in {1, 2, 3, 5, 7}
+bool dflash_reward_k_disabled() noexcept { return qw4_env_flag_set("STATOR_NO_V25_DFLASH_REWARD_K"); }
+
+// v25 DFlash2 head graph: GraphKey::step_kind of the captured draft-head pipeline (engine-global df_* scratch only, so
+// one graph per (k_req, head mode, TP key bits) serves every slot). 0 decode, 1 verify, 2 MTP draft, 3 batch decode,
+// 4 commit_verify, 5 MTP chain, 6 Qwen4DFlashDrafter block (same stream).
+constexpr uint8_t kDFlashHeadStepKind = 7u;
+static_assert(kDFlashHeadStepKind > 2u && kDFlashHeadStepKind != kBatchDecodeStepKind &&
+                  kDFlashHeadStepKind != kMtpChainStepKind && uint32_t(kDFlashHeadStepKind) != kDFlashStepKind,
+              "DFlash2 head GraphKey::step_kind must not collide with decode/verify/draft/batch/chain/dflash block");
+// DFlash2 lm_head top-16 formats (GraphKey::flags bits 0..1 of the head graph).
+constexpr uint8_t kDFlashHeadBf16  = 0u;
+constexpr uint8_t kDFlashHeadFp8   = 1u;
+constexpr uint8_t kDFlashHeadNvfp4 = 2u;
+
+// v25 Spark adaptive k (per-request controller, rank 0 only; carried to rank 1 by TpStepCommand::k_draft / the wire
+// proposal). Two verify buckets only: k in {3, 7} (R_verify in {4, 8}) whenever the step allows k >= 3, so the trunk
+// verify / commit_verify CUDA graphs (one per R_verify x cursor state) never thrash across k = 1 / 2 / 4 / 5 / 6.
+// Starts optimistic at k = 7; a low acceptance EMA demotes to k = 3, full / strong accepts ramp straight back to 7,
+// and a demoted stream probes k = 7 every kDFlashProbeEvery GPU steps.
+struct DFlashAdaptState {
+    float    acc_ema     = 0.75f; // EMA of accepted / K_draft over GPU-drafted steps
+    uint32_t k_target    = 7u;    // current depth target in {3, 7} (clamped to the step's max_k)
+    uint32_t steps       = 0u;    // GPU-drafted steps observed
+    uint32_t since_probe = 0u;    // GPU steps since the last full-depth probe while demoted
+    bool     probing     = false; // the current step is a full-depth probe (permissive selector cut)
+};
+constexpr uint32_t kDFlashProbeEvery = 12u;
+
+// Rounds a draft depth to the 2-tier verify buckets {3, 7} without ever exceeding `avail` (the number of valid
+// candidates / the step cap): avail < 3 => avail (near max_tokens / context end); else raw <= 3 => 3; else 7 when 7
+// candidates exist, otherwise 3 (never an odd transient R graph such as k = 5 right at EOS). 0 stays 0.
+constexpr uint32_t dflash_bucket_2tier_k(uint32_t raw_k, uint32_t avail) noexcept {
+    if (raw_k == 0u || avail == 0u) return 0u;
+    if (avail < 3u) return avail;
+    if (raw_k <= 3u) return 3u;
+    return avail >= 7u ? 7u : 3u;
+}
+
+// Choose k_req in {3, 7} (clamped to max_k). max_k < 3 => max_k (nothing to adapt).
+inline uint32_t dflash_adapt_pick_k(DFlashAdaptState* s, uint32_t max_k) noexcept {
+    s->probing = false;
+    if (max_k < 3u) return max_k;
+    const uint32_t max_b = max_k >= 7u ? 7u : 3u;
+    uint32_t       k     = (s->k_target >= 7u) ? max_b : 3u;
+    if (k < max_b) {
+        if (++s->since_probe >= kDFlashProbeEvery) {
+            s->since_probe = 0u;
+            s->probing     = true;
+            k              = max_b;
+        }
+    } else {
+        s->since_probe = 0u;
+    }
+    return k;
+}
+
+// Cumulative selector-confidence cut for the current step: permissive on high-acceptance streams (and probes), so a
+// k = 7 chain is only trimmed (down to the k = 3 bucket, never below) when its cumulative confidence collapses.
+inline float dflash_adapt_conf_cut(const DFlashAdaptState& s) noexcept {
+    if (s.probing || s.acc_ema >= 0.55f) return 0.03f;
+    if (s.acc_ema >= 0.45f) return 0.08f;
+    return 0.18f;
+}
+
+// Feed one GPU-drafted verify outcome (K_draft = verified draft length, accepted <= K_draft).
+inline void dflash_adapt_update(DFlashAdaptState* s, uint32_t K_draft, uint32_t accepted) noexcept {
+    if (K_draft == 0u) return;
+    const float r = float(std::min(accepted, K_draft)) / float(K_draft);
+    // Responsive EMA; a (rare, near-EOS) K_draft < 3 outcome says little about deeper chains: scale by K_draft / 3.
+    const float alpha = 0.35f * std::min(1.0f, float(K_draft) / 3.0f);
+    s->acc_ema = (1.0f - alpha) * s->acc_ema + alpha * r;
+    s->steps += 1u;
+    if ((K_draft >= 3u && accepted == K_draft) || accepted >= 4u) {
+        s->k_target    = 7u; // immediate ramp back to the full depth
+        s->acc_ema     = std::max(s->acc_ema, 0.65f);
+        s->since_probe = 0u;
+        return;
+    }
+    if (s->steps < 2u) return; // cold transient: never demote on the very first step
+    s->k_target = (s->acc_ema >= 0.45f) ? 7u : 3u;
+}
+
+// v25 opt-in DFlash2 phase profiler (STATOR_DFLASH_PROFILE=1, latched at create()). Zero cost when off: the engine only
+// tests one bool. When on, CUDA events are recorded on the engine stream at phase boundaries -- always OUTSIDE graph
+// capture (the fused head graph is timed as one launch and attributed to lm_head_top16) -- and resolved at the end of
+// every step (one extra event sync: opt-in diagnostics only). wire_bcast is a host-side TCP call (host clock).
+class DFlashPhaseProfiler {
+public:
+    enum Mark : uint32_t {
+        kMStart = 0, kMPropose, kMBcastH, kMLmHead, kMGather, kMSelect, kMVerify0, kMVerifyPass1, kMCommit1, kMVerify1,
+        kMarkCount
+    };
+    // verify_and_commit is split into kVerifyPass (trunk verify forward + verdict decode), kCommitVerify and kIngestRows.
+    enum Phase : uint32_t {
+        kPropose = 0, kBcastH, kLmHead, kGather, kSelect, kWire, kVerifyPass, kCommitVerify, kIngestRows, kPhaseCount
+    };
+
+    DFlashPhaseProfiler() = default;
+    DFlashPhaseProfiler(const DFlashPhaseProfiler&)            = delete;
+    DFlashPhaseProfiler& operator=(const DFlashPhaseProfiler&) = delete;
+    ~DFlashPhaseProfiler() { release(); }
+
+    void begin_step() noexcept {
+        recorded_  = 0u;
+        wire_ms_   = 0.0;
+        ver_hit_   = false;
+        has_com_   = false;
+        com_hit_   = false;
+    }
+    // Records whether this step's trunk verify pass / commit_verify replayed an already-captured CUDA graph.
+    void note_graphs(bool ver_hit, bool has_commit, bool com_hit) noexcept {
+        ver_hit_ = ver_hit;
+        has_com_ = has_commit;
+        com_hit_ = com_hit;
+    }
+    // Records boundary `m` on `s` (never inside a capture). A failure disables the profiler (never fails the step).
+    void mark(CudaStream& s, uint32_t m) noexcept {
+        if (broken_ || m >= kMarkCount) return;
+#if STATOR_HAS_CUDA
+        if (!created_) {
+            for (uint32_t i = 0; i < kMarkCount; ++i) {
+                if (cudaEventCreate(&ev_[i]) != cudaSuccess) {
+                    broken_ = true;
+                    release();
+                    return;
+                }
+                n_created_ = i + 1u;
+            }
+            created_ = true;
+        }
+        if (cudaEventRecord(ev_[m], static_cast<cudaStream_t>(s.raw_stream())) != cudaSuccess) {
+            broken_ = true;
+            return;
+        }
+#else
+        (void)s;
+        host_[m] = Clock::now();
+#endif
+        recorded_ |= 1u << m;
+    }
+    void add_wire_ms(double ms) noexcept { wire_ms_ += ms; }
+
+    // Resolves the step's events (event sync on the verify end mark) and accumulates; logs every kLogEvery steps.
+    void end_step(uint32_t rank, uint32_t k_req, uint32_t k_ver, uint32_t accepted, bool head_graph,
+                  uint8_t head_mode) noexcept {
+        if (broken_) return;
+        constexpr uint32_t kNeed = (1u << kMarkCount) - 1u;
+        if ((recorded_ & kNeed) != kNeed) return; // an aborted step: nothing accumulated
+        float ms[kPhaseCount] = {};
+        if (!elapsed(kMStart, kMPropose, &ms[kPropose]) || !elapsed(kMPropose, kMBcastH, &ms[kBcastH]) ||
+            !elapsed(kMBcastH, kMLmHead, &ms[kLmHead]) || !elapsed(kMLmHead, kMGather, &ms[kGather]) ||
+            !elapsed(kMGather, kMSelect, &ms[kSelect]) || !elapsed(kMVerify0, kMVerifyPass1, &ms[kVerifyPass]) ||
+            !elapsed(kMVerifyPass1, kMCommit1, &ms[kCommitVerify]) || !elapsed(kMCommit1, kMVerify1, &ms[kIngestRows])) {
+            return;
+        }
+        ms[kWire] = static_cast<float>(wire_ms_);
+        for (uint32_t p = 0; p < kPhaseCount; ++p) sum_ms_[p] += double(ms[p]);
+        steps_ += 1u;
+        sum_kreq_ += k_req;
+        sum_kver_ += k_ver;
+        sum_acc_ += accepted;
+        graph_steps_ += head_graph ? 1u : 0u;
+        verify_graph_steps_ += ver_hit_ ? 1u : 0u;
+        commit_steps_ += has_com_ ? 1u : 0u;
+        commit_graph_steps_ += (has_com_ && com_hit_) ? 1u : 0u;
+        head_mode_ = head_mode;
+        if (steps_ >= kLogEvery) flush(rank);
+    }
+
+    // Prints the mean per-phase ms since the last log line (no-op when nothing accumulated).
+    void flush(uint32_t rank) noexcept {
+        if (steps_ == 0u) return;
+        const double n = double(steps_);
+        static const char* const kNames[kPhaseCount] = {"propose_body", "broadcast_h",  "lm_head_top16",
+                                                         "gather_top16", "select_chain", "wire_bcast",
+                                                         "verify_pass",  "commit_verify", "ingest_rows"};
+        static const char* const kHead[3] = {"bf16", "fp8", "nvfp4"};
+        double tot = 0.0;
+        for (uint32_t p = 0; p < kPhaseCount; ++p) tot += sum_ms_[p];
+        const double vac = sum_ms_[kVerifyPass] + sum_ms_[kCommitVerify] + sum_ms_[kIngestRows]; // aggregate (not re-added)
+        const double ver_pct = 100.0 * double(verify_graph_steps_) / n;
+        const double com_pct = commit_steps_ != 0u ? 100.0 * double(commit_graph_steps_) / double(commit_steps_) : 0.0;
+        std::fprintf(stderr,
+                     "[qwen4 dflash profile] rank=%u steps=%llu head=%s head_graph=%llu/%llu "
+                     "verify_graphs=%llu/%llu(%.1f%%) commit_graphs=%llu/%llu(%.1f%%) mean_ms: %s=%.4f %s=%.4f "
+                     "%s=%.4f %s=%.4f %s=%.4f %s=%.4f %s=%.4f %s=%.4f %s=%.4f verify_and_commit=%.4f total=%.4f | "
+                     "k_req=%.2f k_ver=%.2f accepted=%.2f\n",
+                     rank, static_cast<unsigned long long>(steps_), kHead[std::min<uint32_t>(head_mode_, 2u)],
+                     static_cast<unsigned long long>(graph_steps_), static_cast<unsigned long long>(steps_),
+                     static_cast<unsigned long long>(verify_graph_steps_), static_cast<unsigned long long>(steps_), ver_pct,
+                     static_cast<unsigned long long>(commit_graph_steps_), static_cast<unsigned long long>(commit_steps_),
+                     com_pct, kNames[0], sum_ms_[0] / n, kNames[1], sum_ms_[1] / n, kNames[2], sum_ms_[2] / n, kNames[3],
+                     sum_ms_[3] / n, kNames[4], sum_ms_[4] / n, kNames[5], sum_ms_[5] / n, kNames[6], sum_ms_[6] / n,
+                     kNames[7], sum_ms_[7] / n, kNames[8], sum_ms_[8] / n, vac / n, tot / n, double(sum_kreq_) / n,
+                     double(sum_kver_) / n, double(sum_acc_) / n);
+        std::fflush(stderr);
+        for (double& v : sum_ms_) v = 0.0;
+        steps_ = sum_kreq_ = sum_kver_ = sum_acc_ = graph_steps_ = 0u;
+        verify_graph_steps_ = commit_steps_ = commit_graph_steps_ = 0u;
+    }
+
+private:
+    static constexpr uint64_t kLogEvery = 32u;
+
+    bool elapsed(uint32_t a, uint32_t b, float* out) noexcept {
+#if STATOR_HAS_CUDA
+        if (cudaEventSynchronize(ev_[b]) != cudaSuccess || cudaEventElapsedTime(out, ev_[a], ev_[b]) != cudaSuccess) {
+            broken_ = true;
+            return false;
+        }
+#else
+        *out = static_cast<float>(std::chrono::duration<double, std::milli>(host_[b] - host_[a]).count());
+#endif
+        return true;
+    }
+    void release() noexcept {
+#if STATOR_HAS_CUDA
+        for (uint32_t i = 0; i < n_created_; ++i) (void)cudaEventDestroy(ev_[i]);
+        n_created_ = 0u;
+        created_   = false;
+#endif
+    }
+
+#if STATOR_HAS_CUDA
+    cudaEvent_t ev_[kMarkCount]{};
+    uint32_t    n_created_ = 0u;
+    bool        created_   = false;
+#else
+    Clock::time_point host_[kMarkCount]{};
+#endif
+    bool     broken_      = false;
+    uint32_t recorded_    = 0u;
+    double   wire_ms_     = 0.0;
+    double   sum_ms_[kPhaseCount]{};
+    uint64_t steps_       = 0u;
+    uint64_t sum_kreq_    = 0u;
+    uint64_t sum_kver_    = 0u;
+    uint64_t sum_acc_     = 0u;
+    uint64_t graph_steps_ = 0u;
+    uint64_t verify_graph_steps_ = 0u; // steps whose trunk verify pass replayed a captured graph
+    uint64_t commit_steps_       = 0u; // steps that ran commit_verify (k_ver > 0)
+    uint64_t commit_graph_steps_ = 0u; // ... of which commit_verify replayed a captured graph
+    bool     ver_hit_  = false;        // current step (reset by begin_step)
+    bool     has_com_  = false;
+    bool     com_hit_  = false;
+    uint8_t  head_mode_   = 0u;
+};
 
 std::string resolve_dflash_model_path(const std::string& explicit_path, const std::string& model_path) {
     namespace fs = std::filesystem;
@@ -486,6 +759,14 @@ struct Qwen4Engine::Impl {
     uint32_t dflash_num_taps = 0;       // Rank 0 only: drafter->num_taps()
     std::vector<int8_t> dflash_tap_slot; // Rank 0 only: [mc.num_layers], tap_idx at target_layer_ids[t] + 1, else -1
     bool     dflash_lm_fp8_rejected = false; // fallback latch if qw4_df_lm_head_top16_exact declines FP8_PerRow
+    bool     dflash_lm_nvfp4_rejected = false; // fallback latch if qw4_df_lm_head_top16_exact declines NVFP4_G16
+    // v25 DFlash2 head graph warm-up state, [k_req][ROCE_FAST key bit][head mode]: 0 cold, 1 eager warm-up done,
+    // 2 captured. Advanced identically on both TP ranks (same kStepDraft sequence / env / startup-symmetric head_screen).
+    uint8_t  df_head_warm[kMaxSpecDraft + 1u][2][3]{};
+    bool     df_head_graph = true;      // TP = 1 only: cleared if head graph capture fails (falls back to eager)
+    bool     dflash_prof_on = false;    // STATOR_DFLASH_PROFILE=1 at create() (opt-in phase profiler; latched once)
+    DFlashPhaseProfiler df_prof;        // declared after dev / stream => its CUDA events are destroyed first
+    uint32_t df_last_accepted = 0;      // accepted drafts of the last dflash_verify_and_commit (profiler)
     uint32_t spec_k = 0;                // drafts per step (1..kMaxSpecDraft)
     std::atomic<bool> spec_rt{true};    // runtime A/B flag (set_runtime_ab_flags)
     Qwen4CudaGraphRunner graph_runner;  // Phase 2 (v0.2.0) CUDA Graph capture/replay (rollback: STATOR_NO_V02_GRAPHS=1)
@@ -600,6 +881,13 @@ struct Qwen4Engine::Impl {
         // v0.19: per-request confidence-gated K = 1..5 controller (rollback STATOR_NO_V19_MTP_CONF_DEPTH => k3).
         AdaptiveConfKTracker confk;
         uint64_t            mtp_steps = 0;
+        // v25 Spark adaptive k: per-request DFlash2 depth / selector-cut controller (rank 0 decides; fresh per request).
+        DFlashAdaptState    df_adapt;
+        // v25 reward-optimal k: per-request confidence calibration (gamma) + the selector confidences of the step that is
+        // being verified (df_last_probs[0..df_last_k)); value-initialised fresh for every admitted request.
+        dflash_detail::DFlashRewardCalib df_calib{};
+        float                            df_last_probs[kMaxSpecDraft]{};
+        uint32_t                         df_last_k = 0;
         // v23 TP = 2: cancel flag latched by rank 0 when it issues a command for this request (and carried to rank 1),
         // so both ranks take every cancel decision at the same step; tp_announced = rank 1 already holds the request.
         bool                tp_cancel    = false;
@@ -1630,6 +1918,8 @@ struct Qwen4Engine::Impl {
                   "commit_verify GraphKey::step_kind must not collide with batch_decode");
     static_assert(kCommitVerifyStepKind > 2u,
                   "commit_verify GraphKey::step_kind must not collide with decode/verify/draft");
+    static_assert(kDFlashHeadStepKind != kCommitVerifyStepKind,
+                  "DFlash2 head GraphKey::step_kind must not collide with commit_verify");
 
     Status encode_gdn_ba(uint32_t rows, const GdnWeights& G, uint32_t Hv, bool tc) {
         if (tc && rows >= 32u && !qw4_env_flag_set("STATOR_NO_V16_GDN_BA_TC") && (Hv % 16u) == 0u &&
@@ -3899,36 +4189,166 @@ struct Qwen4Engine::Impl {
     // =========================================================================================================
     // v25 DFlash2 speculative decoding (TP = 1 and TP = 2 lockstep)
     // =========================================================================================================
-    Status dflash_lm_head_top16(const BufferView& h_view, uint32_t rows) {
-        if (Vl == 0u) return Status::Ok();
-        if (head_screen.valid() && !dflash_headscreen_disabled() && !dflash_lm_fp8_rejected &&
-            head_screen.vocab == Vl && head_screen.dim == D) {
-            DenseWeight fp8_dw{};
-            fp8_dw.w         = head_screen.w_fp8.view();
-            fp8_dw.row_scale = head_screen.row_scale.view();
-            fp8_dw.n_rows    = Vl;
-            fp8_dw.k_cols    = D;
-            fp8_dw.quant     = QuantKind::FP8_PerRow;
-            const Status st = dflash::qw4_df_lm_head_top16_exact(*stream, h_view, fp8_dw, w->vocab_offset, rows,
-                                                                 sc.df_top_ids.view(), sc.df_top_vals.view());
-            if (st.ok()) return Status::Ok();
-            if (st.code != ErrorCode::Unsupported && st.code != ErrorCode::InvalidArgument) return st;
-            dflash_lm_fp8_rejected = true;
+    // Head format the next DFlash2 lm_head top-16 takes (priority NVFP4_G16 head_screen draft head > FP8_PerRow
+    // head_screen > BF16 lm_head), from live env reads + the rejection latches. Rank-symmetric on TP = 2: head_screen
+    // state is startup-symmetric (tp_check_peer hs_state), env is process-wide, and both equal shards see the kernel
+    // accept / reject a format identically (the eager path probes it on BOTH ranks, see dflash_gpu_draft_and_verify).
+    // CROSS-LANE CAVEAT: the NVFP4_G16 weight carries the per-row draft_s_row in `row_scale`; that needs the Lane A
+    // qw4_df_lm_head_top16_exact. The Wave 1 kernel ACCEPTS NVFP4_G16 and ignores row_scale (unscaled ranking: drafts
+    // only, T = 0 parity intact, acceptance degraded), so the rejection latch does NOT fire there: run pre-merge builds
+    // with STATOR_NO_V25_DFLASH_NVFP4_HEAD=1.
+    uint8_t dflash_head_mode() const noexcept {
+        if (head_screen.draft_valid() && head_screen.draft_vocab == Vl && head_screen.draft_dim == D &&
+            !dflash_nvfp4_head_disabled() && !dflash_lm_nvfp4_rejected) {
+            return kDFlashHeadNvfp4;
         }
-        DenseWeight bf16_dw{};
-        bf16_dw.w      = w->lm_head;
-        bf16_dw.n_rows = Vl;
-        bf16_dw.k_cols = D;
-        bf16_dw.quant  = QuantKind::None;
-        return dflash::qw4_df_lm_head_top16_exact(*stream, h_view, bf16_dw, w->vocab_offset, rows,
-                                                  sc.df_top_ids.view(), sc.df_top_vals.view());
+        if (head_screen.valid() && !dflash_headscreen_disabled() && Qwen4CudaGraphRunner::head_screen_enabled() &&
+            (!tp || tp2_headscreen_v24_enabled()) && !dflash_lm_fp8_rejected && head_screen.vocab == Vl &&
+            head_screen.dim == D) {
+            return kDFlashHeadFp8;
+        }
+        return kDFlashHeadBf16;
+    }
+
+    DenseWeight dflash_head_weight(uint8_t mode) const noexcept {
+        DenseWeight dw{};
+        dw.n_rows = Vl;
+        dw.k_cols = D;
+        if (mode == kDFlashHeadNvfp4) {
+            dw.w         = head_screen.draft_w_q.view();
+            dw.s_block   = head_screen.draft_sb.view();
+            dw.row_scale = head_screen.draft_s_row.view(); // per-row F32 [Vl] global scale
+            dw.quant     = QuantKind::NVFP4_G16;
+        } else if (mode == kDFlashHeadFp8) {
+            dw.w         = head_screen.w_fp8.view();
+            dw.row_scale = head_screen.row_scale.view();
+            dw.quant     = QuantKind::FP8_PerRow;
+        } else {
+            dw.w     = w->lm_head;
+            dw.quant = QuantKind::None;
+        }
+        return dw;
+    }
+
+    // ONE fixed-format lm_head top-16 (no fallback): the graph-capturable body.
+    Status dflash_lm_head_run(const BufferView& h_view, uint32_t rows, uint8_t mode, const BufferView& out_ids,
+                              const BufferView& out_vals) {
+        if (Vl == 0u) return Status::Ok();
+        return dflash::qw4_df_lm_head_top16_exact(*stream, h_view, dflash_head_weight(mode), w->vocab_offset, rows,
+                                                  out_ids, out_vals);
+    }
+
+    // Eager lm_head top-16 with the format fallback chain: a format the kernel declines (Unsupported /
+    // InvalidArgument: validated before anything is launched) is latched off and the next one is tried. (A format the
+    // kernel accepts but mis-handles is NOT caught here -- see the dflash_head_mode caveat.)
+    Status dflash_lm_head_top16(const BufferView& h_view, uint32_t rows, const BufferView& out_ids,
+                                const BufferView& out_vals) {
+        if (Vl == 0u) return Status::Ok();
+        for (;;) {
+            const uint8_t mode = dflash_head_mode();
+            const Status  st   = dflash_lm_head_run(h_view, rows, mode, out_ids, out_vals);
+            if (st.ok()) return Status::Ok();
+            if (mode == kDFlashHeadBf16 || (st.code != ErrorCode::Unsupported && st.code != ErrorCode::InvalidArgument)) {
+                return st;
+            }
+            if (mode == kDFlashHeadNvfp4) {
+                dflash_lm_nvfp4_rejected = true;
+            } else {
+                dflash_lm_fp8_rejected = true;
+            }
+        }
+    }
+
+    // v25 DFlash2 head graph gate (live): every input is rank-symmetric (env, config), never a per-rank latch.
+    bool dflash_head_graphs_on() const noexcept {
+        return (tp || df_head_graph) && graphs_on() && cfg.enable_cuda_graphs && !dflash_graphs_disabled() &&
+               !dflash_head_graph_disabled();
+    }
+
+    // This rank's lm_head top-16 output slots for k_req rows: TP = 2 writes straight into the packed gather slots
+    // (qw4_tp_dflash_gather_top16 then skips the two pack copies); TP = 1 uses df_top_ids / df_top_vals.
+    BufferView dflash_local_ids(uint32_t k_req) const noexcept {
+        return tp ? sc.df_top_pack.view(0, uint64_t(k_req) * kTpDFlashTopK * 4u) : sc.df_top_ids.view();
+    }
+    BufferView dflash_local_vals(uint32_t k_req) const noexcept {
+        const uint64_t half = uint64_t(k_req) * kTpDFlashTopK * 4u;
+        return tp ? sc.df_top_pack.view(half, half) : sc.df_top_vals.view();
+    }
+
+    // The whole draft head for k_req rows with a FIXED format `mode` (captured as ONE graph): TP = 2 broadcast_h ->
+    // lm_head top-16 (into the packed slots) -> gather_top16 (packs the live mapped status word) -> rank 0: rank-1
+    // status trailer D2H into st_words[4..8) + global top-16 merge. Every address depends only on (k_req, mode) and the
+    // engine-global df_* scratch, so the graph serves every slot; captures `this` and values only (host-fallback
+    // replays call it again).
+    Status dflash_head_record(uint32_t k_req, uint8_t mode, bool merge) {
+        BufferView h = sc.df_h.view(0, uint64_t(k_req) * D * 2u);
+        if (tp) {
+            TpDFlashBroadcastHArgs ba{};
+            ba.local_h  = sc.df_h.view();
+            ba.gathered = sc.df_h_gath.view();
+            ba.rows     = k_req;
+            Q4_TRY(qw4_tp_dflash_broadcast_h(*comm, *stream, w->tp_layout(), ba, &h));
+        }
+        Q4_TRY(dflash_lm_head_run(h, k_req, mode, dflash_local_ids(k_req), dflash_local_vals(k_req)));
+        if (!tp) return Status::Ok();
+        TpDFlashGatherTop16Args ga{};
+        ga.local_ids    = dflash_local_ids(k_req);
+        ga.local_vals   = dflash_local_vals(k_req);
+        ga.local_status = sc.df_tp_status.view(0, kTpDFlashStatusTrailerBytes);
+        ga.packed       = sc.df_top_pack.view();
+        ga.gathered     = sc.df_top_gath.view();
+        ga.rows         = k_req;
+        TpDFlashGatheredTop16 gt{};
+        Q4_TRY(qw4_tp_dflash_gather_top16(*comm, *stream, w->tp_layout(), ga, &gt));
+        if (dflash_leader()) {
+            auto* st_words = static_cast<uint32_t*>(sc.df_tp_status.host_ptr);
+            Q4_TRY(stream->copy_d2h_async(st_words + 4, gt.status1, kTpDFlashStatusTrailerBytes));
+            if (merge) {
+                Q4_TRY(dflash::qw4_df_merge_top16_exact(*stream, gt.ids0, gt.vals0, gt.ids1, gt.vals1, k_req,
+                                                        sc.df_top_merged_ids.view(), sc.df_top_merged_vals.view()));
+            }
+        }
+        return Status::Ok();
+    }
+
+    // Adaptive-k trim of a full-depth selector chain (select_chain ran with conf_cut = 0): cumulative confidence cut of
+    // the request's controller, then rounded to the 2-tier verify buckets {3, 7} using only real candidates (nk).
+    static void dflash_adapt_trim(const DFlashAdaptState& s, uint32_t k_req, Qwen4DFlashProposal* prop) noexcept {
+        if (prop->k == 0u) return;
+        const uint32_t nk  = std::min(prop->k, k_req);
+        const uint32_t raw = dflash_detail::adaptive_k(prop->probs, nk, k_req, dflash_adapt_conf_cut(s),
+                                                       /*keep_min_one=*/true);
+        prop->k = dflash_bucket_2tier_k(raw, nk);
+    }
+
+    // v25 reward-optimal k: the full-depth selector chain (drafted at k_req, conf_cut = 0) is trimmed to the verify depth
+    // in {1, 2, 3, 5, 7} maximising expected tokens / ms under the request's calibration; the chain's confidences are kept
+    // on `a` for dflash_reward_calib_update after the verify. Only real candidates (nk) are ever verified.
+    static void dflash_reward_trim(Active& a, uint32_t k_req, Qwen4DFlashProposal* prop) noexcept {
+        const uint32_t nk = std::min(prop->k, k_req);
+        a.df_last_k       = nk;
+        if (nk == 0u) {
+            prop->k = 0u;
+            return;
+        }
+        for (uint32_t i = 0; i < nk; ++i) a.df_last_probs[i] = prop->probs[i];
+        prop->k = dflash_detail::dflash_reward_verify_k(prop->probs, nk, k_req, a.df_calib.gamma);
+    }
+
+    // Adaptive-k dispatch of dflash_gpu_draft_and_verify: reward-optimal trim (default) or the {3, 7} probe controller.
+    static void dflash_adaptive_trim(Active& a, uint32_t k_req, Qwen4DFlashProposal* prop) noexcept {
+        if (!dflash_reward_k_disabled()) dflash_reward_trim(a, k_req, prop);
+        else dflash_adapt_trim(a.df_adapt, k_req, prop);
     }
 
     // Verify [anchor, draft_ids[0..K_draft-1]] (R = 1 + K_draft) through the exact trunk verify pass, commit the
     // accepted prefix (n_commit = accepted + 1), and ingest rows [0..n_commit) from sc.dflash_taps on rank 0 so
     // dflash->slot_kv_len(slot) == a.kv->seq_len stays strictly synchronized (both GPU-drafted and suffix-bypassed).
+    // `prof_marks` (only dflash_gpu_draft_and_verify with STATOR_DFLASH_PROFILE=1, inside a df_prof step bracket) records
+    // the verify_pass / commit_verify boundary marks and the graph-replay hits; false => no profiler work at all.
     Status dflash_verify_and_commit(Active& a, const int32_t* draft_ids, uint32_t K_draft, bool from_suffix,
-                                    std::vector<int32_t>* emitted) {
+                                    std::vector<int32_t>* emitted, bool prof_marks = false) {
+        using Prof = DFlashPhaseProfiler;
         if (K_draft == 0u || K_draft > kMaxSpecDraft) {
             return Status::Err(ErrorCode::InvalidArgument, "qwen4 dflash: bad draft count");
         }
@@ -3943,7 +4363,20 @@ struct Qwen4Engine::Impl {
         const int32_t anchor = a.toks.back();
         const uint32_t R_verify = K_draft + 1u;
 
-        Q4_TRY(sync_async_commit());
+        if (dflash_head_graph_disabled()) {
+            Q4_TRY(sync_async_commit()); // Wave 1: unconditional drain of the previous step's async commit
+        } else {
+            // spec_step's guard: only an allocation / CoW in ensure_capacity may mutate the mapped page table under the
+            // in-flight commit_verify / ingest_rows. Nothing else here touches what they read: draft_tok / mb_tok /
+            // draft_probs / ple staging were last read by GPU work drained at the previous verify's commit_wait, and
+            // every new GPU write below is stream-ordered after them. (Rank 0 GPU-drafted steps: select_chain's stream
+            // sync already cleared the in-flight flags.)
+            const uint32_t needed_pages = (P_c + R_verify + pt - 1u) / pt;
+            if (async_commit_inflight &&
+                (a.kv->full_page_ids.size() < needed_pages || P_c <= a.m.cached_tokens)) {
+                Q4_TRY(commit_wait());
+            }
+        }
         Q4_TRY(mgr->ensure_capacity(*a.kv, P_c + R_verify));
         for (uint32_t f = 0; f < kvv.size(); ++f) kvv[f] = get_full_layer_kv_views(*mgr, *a.kv, f);
 
@@ -3961,7 +4394,9 @@ struct Qwen4Engine::Impl {
         p.need_logits  = !greedy;
         p.fuse_verdict = greedy;
         p.verify_out   = &vo;
+        const uint64_t rep0 = prof_marks ? graph_runner.graph_replays() : 0u;
         Q4_TRY(run_pass(p, nullptr, 0, nullptr));
+        const bool ver_graph_hit = prof_marks && graph_runner.graph_replays() > rep0;
 
         uint32_t accepted = 0;
         emitted->clear();
@@ -4009,8 +4444,17 @@ struct Qwen4Engine::Impl {
         }
 
         const uint32_t n_commit = accepted + 1u;
+        uint64_t       rep1     = 0u;
+        if (prof_marks) {
+            df_prof.mark(*stream, Prof::kMVerifyPass1);
+            rep1 = graph_runner.graph_replays();
+        }
         Q4_TRY(commit_verify(a.kv, a.st, R_verify, n_commit, P_c, dtok,
                              /*xprev_saved=*/true, /*skip_mtp_qsa_tail=*/true));
+        if (prof_marks) {
+            df_prof.mark(*stream, Prof::kMCommit1);
+            df_prof.note_graphs(ver_graph_hit, /*has_commit=*/true, graph_runner.graph_replays() > rep1);
+        }
         if (dflash_leader()) {
             const uint64_t tap_bytes = uint64_t(n_commit) * dflash_num_taps * D * 2u;
             Q4_TRY(dflash->ingest_rows(*stream, a.state_idx, sc.dflash_taps.view(0, tap_bytes), P_c, n_commit));
@@ -4025,6 +4469,18 @@ struct Qwen4Engine::Impl {
                 metrics.suffix_accepted_tot += accepted;
             }
         }
+        // Spark adaptive k: only GPU-drafted outcomes describe the drafter (suffix hits are history copies). Rank 0
+        // owns the decision; rank 1 receives k_req / the trimmed proposal over the command channel / wire.
+        if (!from_suffix && dflash_leader()) {
+            if (cfg.spec.adaptive_cut && !dflash_adaptive_k_disabled() && !dflash_reward_k_disabled()) {
+                // K_draft <= df_last_k whenever the trim saved this step's confidences (min() only guards a live flag flip).
+                dflash_detail::dflash_reward_calib_update(&a.df_calib, a.df_last_probs, std::min(K_draft, a.df_last_k),
+                                                          accepted);
+            } else {
+                dflash_adapt_update(&a.df_adapt, K_draft, accepted);
+            }
+        }
+        df_last_accepted = accepted;
         a.m.spec_proposed += K_draft;
         a.m.spec_accepted += accepted;
         a.m.spec_steps += 1;
@@ -4036,10 +4492,23 @@ struct Qwen4Engine::Impl {
     // On TP = 2, once rank 0 has broadcast kStepDraft, NEITHER rank may early-return before completing all three
     // collectives (broadcast_h, gather_top16, broadcast_bytes(&wire)): any rank-0 error is carried in wire.k=UINT32_MAX
     // so both ranks abort the step in lockstep without hanging or desynchronising the control stream.
+    // v25 Wave 2 head path: with head graphs on (dflash_head_graphs_on), the first use of a (k_req, ROCE_FAST bit, head
+    // format) runs eagerly (settles the format latches, warms lazy kernel setup outside capture), the second captures
+    // dflash_head_record as ONE graph (TP = 2: after the tp_before_capture rendezvous) and later uses replay it. The
+    // warm-up counters advance identically on both ranks (same kStepDraft k_req sequence, process-wide env, symmetric
+    // startup head_screen; the eager step probes the format on BOTH ranks even when rank 0's body failed), so both
+    // ranks reach tp_before_capture / capture on the same step. The graph path runs the head even after a rank-0 body
+    // failure (df_h is valid scratch; the result is discarded): rank 1 cannot know, and the collectives must pair up.
     Status dflash_gpu_draft_and_verify(Active& a, uint32_t k_req, std::vector<int32_t>* emitted) {
+        using Prof = DFlashPhaseProfiler;
         const uint32_t P_c    = a.kv->seq_len;
         const int32_t  anchor = a.toks.back();
+        const bool     prof   = dflash_prof_on;
         Status         step_st = Status::Ok();
+        if (prof) {
+            df_prof.begin_step();
+            df_prof.mark(*stream, Prof::kMStart);
+        }
         if (dflash_leader()) {
             const uint32_t kv_len = dflash->slot_kv_len(a.state_idx);
             if (kv_len > P_c) step_st = dflash->truncate_slot(a.state_idx, P_c);
@@ -4049,64 +4518,133 @@ struct Qwen4Engine::Impl {
             }
             if (!tp && !step_st.ok()) return step_st;
         }
+        if (prof) df_prof.mark(*stream, Prof::kMPropose);
 
-        BufferView h_for_lm{};
-        if (tp) {
-            TpDFlashBroadcastHArgs ba{};
-            ba.local_h  = sc.df_h.view();
-            ba.gathered = sc.df_h_gath.view();
-            ba.rows     = k_req;
-            Q4_TRY(qw4_tp_dflash_broadcast_h(*comm, *stream, w->tp_layout(), ba, &h_for_lm));
-        } else {
-            h_for_lm = sc.df_h.view(0, uint64_t(k_req) * D * 2u);
+        // ---- draft head: [TP: broadcast_h] -> lm_head top-16 -> [TP: gather_top16 -> rank 0 status D2H + merge] ----
+        const uint8_t hmode = dflash_head_mode();
+        const bool    merge = tp && !w->tp_layout().vocab_range_of(1u).empty();
+        auto* const   st_words = tp ? static_cast<uint32_t*>(sc.df_tp_status.host_ptr) : nullptr;
+        bool          head_graph = false;
+        uint8_t*      warm = nullptr;
+        if (dflash_head_graphs_on() && k_req <= kMaxSpecDraft) {
+            warm = &df_head_warm[k_req][(tp && roce_fast_v24_enabled()) ? 1u : 0u][hmode];
         }
-
-        if (step_st.ok()) {
-            const Status lm_st = dflash_lm_head_top16(h_for_lm, k_req);
-            if (!lm_st.ok()) {
-                if (!tp) return lm_st;
-                step_st = lm_st;
+        if (warm != nullptr && *warm >= 1u) {
+            // Live status word, packed by the captured gather from mapped memory on every replay (its previous reader,
+            // the last step's gather, was drained by that step's verify commit_wait / finish()).
+            if (tp) {
+                st_words[0] = step_st.ok() ? 1u : 0u;
+                st_words[1] = st_words[2] = st_words[3] = 0u;
+                st_words[4] = 0u;
             }
+            GraphKey key{};
+            key.step_kind    = kDFlashHeadStepKind;
+            key.rows         = static_cast<uint16_t>(k_req);
+            key.batch_bucket = static_cast<uint16_t>(1u | tp_key_bits(hmode != kDFlashHeadBf16));
+            key.spec_mode    = 0u;
+            key.flags        = static_cast<uint8_t>(hmode | (merge ? 4u : 0u));
+            if (prof) df_prof.mark(*stream, Prof::kMBcastH); // fused graph: attributed to lm_head_top16
+            if (*warm == 2u && stream->has_graph(key)) {
+                Q4_TRY(stream->launch_graph(key));
+            } else {
+                Q4_TRY(tp_before_capture(key, true));
+                const Status cs = stream->capture_and_launch(
+                    key, [this, k_req, hmode, merge]() { return dflash_head_record(k_req, hmode, merge); });
+                if (!cs.ok()) {
+                    if (!tp) {
+                        *warm         = 0u;
+                        df_head_graph = false; // single-device fallback to eager (like Qwen4DFlashDrafter::propose_body)
+                        Q4_TRY(dflash_head_record(k_req, hmode, merge));
+                    } else {
+                        return cs;
+                    }
+                } else {
+                    *warm      = 2u;
+                    head_graph = true;
+                }
+            }
+            if (*warm == 2u) head_graph = true;
+            if (prof) {
+                df_prof.mark(*stream, Prof::kMLmHead);
+                df_prof.mark(*stream, Prof::kMGather);
+            }
+        } else {
+            if (warm != nullptr) *warm = 1u;
+            // Eager (exact Wave 1 order): broadcast_h, lm_head top-16 with the format fallback chain, gather + merge.
+            BufferView h_for_lm{};
+            if (tp) {
+                TpDFlashBroadcastHArgs ba{};
+                ba.local_h  = sc.df_h.view();
+                ba.gathered = sc.df_h_gath.view();
+                ba.rows     = k_req;
+                Q4_TRY(qw4_tp_dflash_broadcast_h(*comm, *stream, w->tp_layout(), ba, &h_for_lm));
+            } else {
+                h_for_lm = sc.df_h.view(0, uint64_t(k_req) * D * 2u);
+            }
+            if (prof) df_prof.mark(*stream, Prof::kMBcastH);
+            // TP = 2 runs the head even after a rank-0 body failure so both ranks probe the format latches alike.
+            if (step_st.ok() || tp) {
+                const Status lm_st = dflash_lm_head_top16(h_for_lm, k_req, dflash_local_ids(k_req),
+                                                          dflash_local_vals(k_req));
+                if (!lm_st.ok()) {
+                    if (!tp) return lm_st;
+                    if (step_st.ok()) step_st = lm_st;
+                }
+            }
+            if (prof) df_prof.mark(*stream, Prof::kMLmHead);
+            if (tp) {
+                st_words[0] = step_st.ok() ? 1u : 0u;
+                st_words[1] = st_words[2] = st_words[3] = 0u;
+                st_words[4] = 0u;
+                TpDFlashGatherTop16Args ga{};
+                ga.local_ids    = dflash_local_ids(k_req);
+                ga.local_vals   = dflash_local_vals(k_req);
+                ga.local_status = sc.df_tp_status.view(0, kTpDFlashStatusTrailerBytes);
+                ga.packed       = sc.df_top_pack.view();
+                ga.gathered     = sc.df_top_gath.view();
+                ga.rows         = k_req;
+                TpDFlashGatheredTop16 gt{};
+                Q4_TRY(qw4_tp_dflash_gather_top16(*comm, *stream, w->tp_layout(), ga, &gt));
+                if (dflash_leader()) {
+                    // Stage rank 1's status trailer into pinned host memory before select_chain's stream sync.
+                    if (step_st.ok()) {
+                        step_st = stream->copy_d2h_async(st_words + 4, gt.status1, kTpDFlashStatusTrailerBytes);
+                    }
+                    if (step_st.ok() && merge) {
+                        step_st = dflash::qw4_df_merge_top16_exact(*stream, gt.ids0, gt.vals0, gt.ids1, gt.vals1, k_req,
+                                                                   sc.df_top_merged_ids.view(),
+                                                                   sc.df_top_merged_vals.view());
+                    }
+                }
+            }
+            if (prof) df_prof.mark(*stream, Prof::kMGather);
         }
 
+        // ---- rank 0 selector (+ Spark adaptive k trim) -> TP = 2 wire proposal -------------------------------------
         Qwen4DFlashProposal prop{};
         const float conf_cut = cfg.spec.adaptive_cut ? 0.0f : cfg.spec.fixed_cut;
+        const bool  adaptive = cfg.spec.adaptive_cut && !dflash_adaptive_k_disabled();
+        const bool  elide    = !dflash_head_graph_disabled();
         if (tp) {
-            auto* st_words = static_cast<uint32_t*>(sc.df_tp_status.host_ptr);
-            st_words[0] = step_st.ok() ? 1u : 0u;
-            st_words[1] = st_words[2] = st_words[3] = 0u;
-            st_words[4] = 0u;
-            TpDFlashGatherTop16Args ga{};
-            ga.local_ids    = sc.df_top_ids.view();
-            ga.local_vals   = sc.df_top_vals.view();
-            ga.local_status = sc.df_tp_status.view(0, kTpDFlashStatusTrailerBytes);
-            ga.packed       = sc.df_top_pack.view();
-            ga.gathered     = sc.df_top_gath.view();
-            ga.rows         = k_req;
-            TpDFlashGatheredTop16 gt{};
-            Q4_TRY(qw4_tp_dflash_gather_top16(*comm, *stream, w->tp_layout(), ga, &gt));
-
             TpDFlashWireProposal wire{};
             if (dflash_leader()) {
-                // Stage rank 1's status trailer into pinned host memory before select_chain's stream sync (zero extra sync).
-                if (step_st.ok()) {
-                    step_st = stream->copy_d2h_async(st_words + 4, gt.status1, kTpDFlashStatusTrailerBytes);
-                }
-                BufferView sel_ids  = gt.ids0;
-                BufferView sel_vals = gt.vals0;
-                if (step_st.ok() && !w->tp_layout().vocab_range_of(1u).empty()) {
-                    step_st = dflash::qw4_df_merge_top16_exact(*stream, gt.ids0, gt.vals0, gt.ids1, gt.vals1, k_req,
-                                                               sc.df_top_merged_ids.view(), sc.df_top_merged_vals.view());
-                    sel_ids  = sc.df_top_merged_ids.view();
-                    sel_vals = sc.df_top_merged_vals.view();
-                }
+                const TpDFlashGatheredTop16 gt = tp_dflash_gathered_top16_views(sc.df_top_gath.view(), k_req);
+                const BufferView sel_ids  = merge ? sc.df_top_merged_ids.view() : gt.ids0;
+                const BufferView sel_vals = merge ? sc.df_top_merged_vals.view() : gt.vals0;
                 if (step_st.ok()) {
                     step_st = dflash->select_chain(*stream, sc.df_h.view(), sel_ids, sel_vals, anchor, k_req, conf_cut,
                                                    /*keep_min_one=*/true, &prop);
+                    if (step_st.ok() && elide) {
+                        // select_chain synchronised the stream: the previous step's async commit / ingest are done.
+                        async_commit_inflight = false;
+                        async_tail_inflight   = false;
+                    }
                 }
+                if (prof) df_prof.mark(*stream, Prof::kMSelect);
                 if (step_st.ok() && st_words[4] == 0u) {
                     step_st = Status::Err(ErrorCode::CudaError, "qwen4 tp dflash: rank 1 lm_head top-16 failed");
                 }
+                if (step_st.ok() && adaptive) dflash_adaptive_trim(a, k_req, &prop);
                 wire.magic = kTpReqMagic;
                 if (step_st.ok()) {
                     wire.k = std::min<uint32_t>(prop.k, k_req);
@@ -4114,8 +4652,12 @@ struct Qwen4Engine::Impl {
                 } else {
                     wire.k = UINT32_MAX;
                 }
+            } else if (prof) {
+                df_prof.mark(*stream, Prof::kMSelect);
             }
+            const auto tw = prof ? Clock::now() : Clock::time_point{};
             Q4_TRY(comm->broadcast_bytes(&wire, sizeof(wire)));
+            if (prof) df_prof.add_wire_ms(ms_since(tw));
             if (!step_st.ok()) return step_st;
             if (wire.magic != kTpReqMagic || wire.k == UINT32_MAX || wire.k > k_req) {
                 return Status::Err(ErrorCode::CudaError,
@@ -4126,24 +4668,46 @@ struct Qwen4Engine::Impl {
         } else {
             Q4_TRY(dflash->select_chain(*stream, sc.df_h.view(), sc.df_top_ids.view(), sc.df_top_vals.view(), anchor,
                                         k_req, conf_cut, /*keep_min_one=*/true, &prop));
+            if (elide) {
+                async_commit_inflight = false; // select_chain synchronised the stream
+                async_tail_inflight   = false;
+            }
+            if (prof) df_prof.mark(*stream, Prof::kMSelect);
             prop.k = std::min<uint32_t>(prop.k, k_req);
+            if (adaptive) dflash_adaptive_trim(a, k_req, &prop);
         }
 
+        // ---- trunk verify + commit + tap ingest ---------------------------------------------------------------------
+        if (prof) df_prof.mark(*stream, Prof::kMVerify0);
+        uint32_t accepted = 0u;
         if (prop.k == 0u) {
             PassReq p{};
             p.kv = a.kv; p.st = a.st; p.ids = &a.toks.back(); p.pos0 = P_c; p.rows = 1u; p.mode = Mode::Decode;
             p.need_logits = false;
             p.capture_dflash_taps = dflash_on;
-            int32_t tok = 0;
+            int32_t        tok  = 0;
+            const uint64_t rep0 = prof ? graph_runner.graph_replays() : 0u;
             Q4_TRY(pass_and_pick(p, &a.req.sampling, a.seed, &tok));
+            if (prof) {
+                // No commit_verify here: both boundary marks are still recorded so every step resolves kNeed.
+                df_prof.mark(*stream, Prof::kMVerifyPass1);
+                df_prof.mark(*stream, Prof::kMCommit1);
+                df_prof.note_graphs(graph_runner.graph_replays() > rep0, /*has_commit=*/false, false);
+            }
             if (p.capture_dflash_taps && dflash_leader() && dflash->slot_kv_len(a.state_idx) == P_c) {
                 const uint64_t tap_bytes = uint64_t(dflash_num_taps) * D * 2u;
                 Q4_TRY(dflash->ingest_rows(*stream, a.state_idx, sc.dflash_taps.view(0, tap_bytes), P_c, 1u));
             }
             emitted->assign(1u, tok);
-            return Status::Ok();
+        } else {
+            Q4_TRY(dflash_verify_and_commit(a, prop.ids, prop.k, /*from_suffix=*/false, emitted, /*prof_marks=*/prof));
+            accepted = df_last_accepted;
         }
-        return dflash_verify_and_commit(a, prop.ids, prop.k, /*from_suffix=*/false, emitted);
+        if (prof) {
+            df_prof.mark(*stream, Prof::kMVerify1);
+            df_prof.end_step(tp_rank, k_req, prop.k, accepted, head_graph, hmode);
+        }
+        return Status::Ok();
     }
 
     // Tokens this request may still emit (UINT32_MAX when max_tokens == 0).
@@ -4202,6 +4766,7 @@ struct Qwen4Engine::Impl {
 
     void finish(Active& a, FinishReason fr, const std::vector<int32_t>& last_tokens, std::string err = {}) {
         if (stream) (void)commit_wait();
+        if (dflash_prof_on) df_prof.flush(tp_rank); // per-request summary of the opt-in DFlash2 phase profiler
         a.m.completion_tokens = a.gen;
         a.m.decode_ms = a.gen > 0 ? ms_since(a.t_dec) : 0.0;
         TokenStreamEvent ev;
@@ -4246,6 +4811,8 @@ struct Qwen4Engine::Impl {
 
     bool admit_begin(Pending&& pd) {
         Active a;
+        a.df_calib  = {}; // v25 reward-k: fresh per-request calibration (never shared / carried across requests)
+        a.df_last_k = 0;
         a.req = std::move(pd.req);
         a.cb = std::move(pd.cb);
         a.t0 = Clock::now();
@@ -5044,7 +5611,15 @@ struct Qwen4Engine::Impl {
                                             dflash_leader() && dflash->try_suffix_propose(a.toks, cap, &sprop) &&
                                             sprop.k > 0u;
                     if (use_suffix) {
-                        const uint32_t k_suf = std::min(sprop.k, cap);
+                        uint32_t k_suf = std::min(sprop.k, cap);
+                        // v25: round DOWN (only sprop.k tokens are valid) to the verify buckets so a suffix match never
+                        // captures a one-off R graph: {1, 2, 3, 5, 7} (reward-k) or the legacy {3, 7}. Rollbacks:
+                        // REWARD_K=1 (legacy buckets), ADAPTIVE_K=1 (no rounding).
+                        if (!dflash_adaptive_k_disabled()) {
+                            k_suf = !dflash_reward_k_disabled()
+                                        ? dflash_detail::dflash_bucket_5tier_down(k_suf)
+                                        : (k_suf >= 3u ? (k_suf >= 7u ? 7u : 3u) : k_suf);
+                        }
                         const uint32_t r_suf = k_suf + 1u;
                         if (tp_leader()) {
                             int32_t toks[kRowsPerStepMax]{};
@@ -5073,6 +5648,15 @@ struct Qwen4Engine::Impl {
                     uint32_t k_req = std::min(cap, spec_k);
                     if (dflash_leader() && dflash->config().block_size >= 2u) {
                         k_req = std::min(k_req, dflash->config().block_size - 1u);
+                    }
+                    // v25 Spark adaptive k (rank 0 decides; rank 1 follows cmd.k_draft). Rollback
+                    // STATOR_NO_V25_DFLASH_ADAPTIVE_K=1 or a fixed selector cut keeps the fixed k_req above. With the
+                    // reward-optimal k (default) k_req is NOT demoted before drafting: the block + head graphs always run
+                    // at the full k_req (zero probe stutter) and dflash_gpu_draft_and_verify trims the verify depth to
+                    // {1, 2, 3, 5, 7}. STATOR_NO_V25_DFLASH_REWARD_K=1 restores the {3, 7} probe controller here.
+                    if (k_req > 0u && dflash_leader() && cfg.spec.adaptive_cut && !dflash_adaptive_k_disabled() &&
+                        dflash_reward_k_disabled()) {
+                        k_req = dflash_adapt_pick_k(&a.df_adapt, k_req);
                     }
                     if (k_req > 0u) {
                         if (tp_leader()) {
@@ -5561,6 +6145,8 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     const Qwen4Config& mc = I.mc;
     I.mtp_on    = cfg_in.spec.mode == SpecMode::Mtp;
     I.dflash_on = cfg_in.spec.mode == SpecMode::DFlash;
+    // v25 opt-in DFlash2 phase profiler: latched ONCE here (the hot path tests one bool; zero cost when unset).
+    I.dflash_prof_on = I.dflash_on && qw4_env_flag_set("STATOR_DFLASH_PROFILE");
     if (I.mtp_on && !mc.mtp_usable()) {
         return Status::Err(ErrorCode::InvalidArgument, "qwen4: spec mode mtp requires a bundle packed with mtp.layers.0 (not --no-mtp)");
     }
@@ -5731,8 +6317,12 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     // STATOR_NO_V07_NVFP4_DRAFT_HEAD) or MTP drafting can use it as the v0.7 draft head. Read at startup; the per-step
     // record-time checks still fall back to the FP8 screen. (head_screen.valid() implies D % 16, D <= kHeadScreenMaxDim
     // and a 16 B aligned lm_head.)
+    // v25 Wave 2: DFlash2 also builds it as its lm_head top-16 draft head unless STATOR_NO_V25_DFLASH_NVFP4_HEAD=1
+    // (so STATOR_NO_V08_NVFP4_HEAD_SCREEN=1 A/B runs keep the DFlash2 NVFP4 head). Rank-symmetric: dflash_on and the
+    // process env agree on both ranks, and tp_check_peer cross-checks the resulting hs_state / spec_bits.
     if (I.head_screen.valid() && (I.D % 32u) == 0u &&
-        (nvfp4_head_screen_enabled() || (I.mtp_on && nvfp4_draft_head_enabled()))) {
+        (nvfp4_head_screen_enabled() || (I.mtp_on && nvfp4_draft_head_enabled()) ||
+         (I.dflash_on && !dflash_nvfp4_head_disabled()))) {
         Q4_TRY(head_screen_build_draft_nvfp4(*I.dev, *I.stream, I.w->lm_head, hs_vocab, I.D, &I.head_screen));
     }
     Q4_TRY(I.w->build_dense_fp8_cache(*I.dev, *I.stream));

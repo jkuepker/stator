@@ -23,9 +23,11 @@
 #include "models/qwen4/qwen4_dflash.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -572,6 +574,387 @@ std::string show_sfx(const SfxInput& s) {
     return b;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// P7: strong suffix gate + suffix_propose (STATOR_NO_V25_DFLASH_SUFFIX_GATE)
+// ---------------------------------------------------------------------------------------------------------------------
+struct GateEnvGuard {
+    std::string saved;
+    bool        had = false;
+    GateEnvGuard() {
+        const char* v = std::getenv(stator::qwen4::kDFlashNoSuffixGateEnv);
+        had           = v != nullptr;
+        if (had) saved = v;
+    }
+    ~GateEnvGuard() {
+        if (had) ::setenv(stator::qwen4::kDFlashNoSuffixGateEnv, saved.c_str(), 1);
+        else ::unsetenv(stator::qwen4::kDFlashNoSuffixGateEnv);
+    }
+};
+
+bool check_gate(const SfxInput& in, std::string* why) {
+    const std::vector<int32_t> h = sfx_history(in);
+    const std::span<const int32_t> hs(h.data(), h.size());
+    int32_t                    out[16] = {};
+    const dd::SuffixMatch      ung     = dd::suffix_lookup(hs, in.k_max, in.block, in.enabled, out, in.window); // ungated
+    const uint32_t             cap     = dd::suffix_cap(in.k_max, in.block);
+    const uint32_t             need    = std::min<uint32_t>(cap, dd::kSuffixStrongMinCont);
+    const bool                 strong  = ung.n >= 1u && ung.n >= need && ung.match_len >= dd::kSuffixStrongMinMatch;
+
+    for (const bool gate : {true, false}) {
+        stator::qwen4::Qwen4DFlashProposal p;
+        p.k = 77; // must be reset
+        const bool hit = dd::suffix_propose(hs, in.k_max, in.block, in.enabled, gate, &p, in.window);
+        const bool want = ung.n >= 1u && (!gate || strong);
+        if (hit != want) SIM_FAIL("gate=%d hit=%d want=%d (n=%u len=%u cap=%u)", gate ? 1 : 0, hit ? 1 : 0, want ? 1 : 0, ung.n, ung.match_len, cap);
+        if (!hit) {
+            if (p.k != 0u || p.from_suffix) SIM_FAIL("miss left k=%u from_suffix=%d", p.k, p.from_suffix ? 1 : 0);
+            for (uint32_t i = 0; i < 16u; ++i)
+                if (p.ids[i] != 0 || p.probs[i] != 0.0f) SIM_FAIL("miss left data at %u", i);
+            continue;
+        }
+        if (!p.from_suffix || p.k != ung.n || p.k < 1u || p.k > cap || p.k > 15u) SIM_FAIL("hit k=%u (n=%u cap=%u)", p.k, ung.n, cap);
+        if (gate && (p.k < need || ung.match_len < dd::kSuffixStrongMinMatch)) SIM_FAIL("gated hit is weak (k=%u need=%u)", p.k, need);
+        if (size_t(ung.match_end) + p.k > h.size() - 1u) SIM_FAIL("out-of-history proposal");
+        for (uint32_t i = 0; i < 16u; ++i) {
+            if (i < p.k) {
+                if (p.ids[i] != h[ung.match_end + 1u + i] || p.probs[i] != 1.0f) SIM_FAIL("token %u mismatch", i);
+            } else if (p.ids[i] != 0 || p.probs[i] != 0.0f) {
+                SIM_FAIL("tail %u not zero", i);
+            }
+        }
+    }
+    // Live env toggle STATOR_NO_V25_DFLASH_SUFFIX_GATE=1 restores ungated behavior, unset / "0" enables strong gate.
+    {
+        GateEnvGuard eg;
+        ::unsetenv(stator::qwen4::kDFlashNoSuffixGateEnv);
+        if (!dd::suffix_gate_enabled()) SIM_FAIL("unset env should enable gate");
+        stator::qwen4::Qwen4DFlashProposal pg, pu;
+        const bool hit_on = dd::suffix_propose(hs, in.k_max, in.block, in.enabled, dd::suffix_gate_enabled(), &pg, in.window);
+        if (hit_on != (ung.n >= 1u && strong)) SIM_FAIL("live gated hit mismatch");
+        ::setenv(stator::qwen4::kDFlashNoSuffixGateEnv, "0", 1);
+        if (!dd::suffix_gate_enabled()) SIM_FAIL("'0' env should enable gate");
+        ::setenv(stator::qwen4::kDFlashNoSuffixGateEnv, "1", 1);
+        if (dd::suffix_gate_enabled()) SIM_FAIL("'1' env should disable gate");
+        const bool hit_off = dd::suffix_propose(hs, in.k_max, in.block, in.enabled, dd::suffix_gate_enabled(), &pu, in.window);
+        if (hit_off != (ung.n >= 1u) || (hit_off && pu.k != ung.n)) SIM_FAIL("rollback env did not restore ungated behavior");
+    }
+    // suffix_lookup(require_strong): same as the ungated lookup when strong, otherwise a clean miss with `out` untouched
+    int32_t      o2[16];
+    for (int32_t& v : o2) v = -12345;
+    const dd::SuffixMatch g = dd::suffix_lookup(hs, in.k_max, in.block, in.enabled, o2, in.window, true);
+    if (strong) {
+        if (g.n != ung.n || g.match_end != ung.match_end || g.match_len != ung.match_len) SIM_FAIL("strong lookup differs from ungated");
+        for (uint32_t i = 0; i < g.n; ++i)
+            if (o2[i] != out[i]) SIM_FAIL("strong token %u differs", i);
+    } else {
+        if (g.n != 0u) SIM_FAIL("weak match (n=%u) not declined", ung.n);
+        for (const int32_t v : o2)
+            if (v != -12345) SIM_FAIL("declined lookup wrote to out");
+    }
+    // suffix_gate_accepts agrees with the lookup-level decision
+    if (dd::suffix_gate_accepts(ung, in.k_max, in.block, true) != strong) SIM_FAIL("suffix_gate_accepts disagrees");
+    if (dd::suffix_gate_accepts(ung, in.k_max, in.block, false) != (ung.n >= 1u)) SIM_FAIL("ungated accept disagrees");
+    return true;
+}
+
+// Short continuations (period 1..3 runs) are declined when gated if shorter than min(cap, kSuffixStrongMinCont = 3) and
+// accepted when ungated.
+struct RunInput {
+    uint64_t seed;
+    uint32_t period, reps, k_max;
+};
+RunInput gen_run(prop::Rng& r) {
+    RunInput x{};
+    x.seed   = r.next_u64();
+    x.period = uint32_t(r.range(1, 3));
+    x.reps   = uint32_t(r.range(7, 12));
+    x.k_max  = uint32_t(r.range(1, 15));
+    return x;
+}
+bool check_run(const RunInput& in, std::string* why) {
+    prop::Rng            r(in.seed);
+    std::vector<int32_t> h = {-1}; // unique prefix
+    std::vector<int32_t> motif;
+    for (uint32_t i = 0; i < in.period; ++i) motif.push_back(int32_t(r.below(1000))); // may coincide; only the period bound <= 3 matters
+    for (uint32_t i = 0; i < in.reps * in.period; ++i) h.push_back(motif[i % in.period]);
+    const std::span<const int32_t> hs(h.data(), h.size());
+    stator::qwen4::Qwen4DFlashProposal gp, up;
+    const bool ghit = dd::suffix_propose(hs, in.k_max, 8, true, true, &gp);
+    const bool uhit = dd::suffix_propose(hs, in.k_max, 8, true, false, &up);
+    if (!uhit || up.k < 1u || up.k > in.period || up.k > dd::suffix_cap(in.k_max, 8))
+        SIM_FAIL("ungated period-%u run expected 1..%u tokens, got hit=%d k=%u", in.period, in.period, uhit ? 1 : 0, up.k);
+    const uint32_t need = std::min<uint32_t>(dd::suffix_cap(in.k_max, 8), dd::kSuffixStrongMinCont);
+    // a continuation shorter than min(cap, kSuffixStrongMinCont) (period 1..2 runs for cap >= 3) never bypasses the gate
+    if (up.k < need && ghit)
+        SIM_FAIL("period-%u run (avail=%u) bypassed gate when cap=%u needs %u (k=%u)", in.period, up.k, dd::suffix_cap(in.k_max, 8), need, gp.k);
+    if (ghit && gp.k < need) SIM_FAIL("gated hit with k=%u < need %u", gp.k, need);
+    if (ghit && gp.k != up.k) SIM_FAIL("gated hit k=%u != ungated k=%u", gp.k, up.k);
+    return true;
+}
+std::string show_run(const RunInput& x) {
+    char b[100];
+    std::snprintf(b, sizeof(b), "{seed=%llu period=%u reps=%u k_max=%u}", static_cast<unsigned long long>(x.seed), x.period, x.reps, x.k_max);
+    return b;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// P8: DfGateState bounds / monotonicity / EMA convergence
+// ---------------------------------------------------------------------------------------------------------------------
+struct GateInput {
+    uint64_t seed;
+};
+GateInput gen_gate(prop::Rng& r) { return GateInput{r.next_u64()}; }
+std::string show_gate(const GateInput& g) {
+    char b[48];
+    std::snprintf(b, sizeof(b), "{seed=%llu}", static_cast<unsigned long long>(g.seed));
+    return b;
+}
+float rand_rate(prop::Rng& r) {
+    static const float kEdge[] = {0.0f, 1.0f, -0.5f, 2.0f, 0.18f, 0.40f, 0.62f, 0.75f};
+    if (r.chance(1, 3)) return kEdge[r.below(8)];
+    return float(r.below(10001)) / 10000.0f;
+}
+dd::DfGateState rand_state(prop::Rng& r) {
+    dd::DfGateState s;
+    s.ema_accept_rate = rand_rate(r);
+    s.steps           = uint32_t(r.below(40));
+    s.full_streak     = uint32_t(r.below(4));
+    return s;
+}
+
+bool check_gate_state(const GateInput& in, std::string* why) {
+    prop::Rng                r(in.seed);
+    static const uint32_t    kProbe[] = {0, 1, 4, 8, 16};
+    for (int it = 0; it < 24; ++it) {
+        const dd::DfGateState s  = rand_state(r);
+        const uint32_t        km = uint32_t(r.range(1, 15));
+        const uint32_t        pi = kProbe[r.below(5)];
+        const uint32_t        k  = dd::df_gate_choose_k(s, km, pi);
+        if (k < 1u || k > km) SIM_FAIL("k=%u outside [1,%u]", k, km);
+        if (dd::df_gate_choose_k(s, 0, pi) != 0u) SIM_FAIL("k_max 0 -> nonzero");
+        // monotone in ema
+        dd::DfGateState hi = s;
+        hi.ema_accept_rate = std::max(s.ema_accept_rate, rand_rate(r));
+        if (dd::df_gate_choose_k(hi, km, pi) < k) SIM_FAIL("not monotone in ema (%g -> %g)", double(s.ema_accept_rate), double(hi.ema_accept_rate));
+        // monotone in k_max
+        const uint32_t km2 = uint32_t(r.range(km, 15));
+        if (dd::df_gate_choose_k(s, km2, pi) < k) SIM_FAIL("not monotone in k_max (%u -> %u)", km, km2);
+        // monotone in full_streak
+        dd::DfGateState fs = s;
+        fs.full_streak += 1u;
+        if (dd::df_gate_choose_k(fs, km, pi) < k) SIM_FAIL("not monotone in full_streak");
+        // conf cut non-increasing in ema
+        if (dd::df_gate_conf_cut(hi) > dd::df_gate_conf_cut(s)) SIM_FAIL("conf_cut not antitone");
+        // update: proposed == 0 is a no-op; monotone in accepted
+        const uint32_t acc0 = uint32_t(r.below(20));
+        if (!(dd::df_gate_update(s, acc0, 0) == s)) SIM_FAIL("proposed == 0 changed the state");
+        const uint32_t prop_n = uint32_t(r.range(1, 15));
+        const uint32_t a1 = uint32_t(r.below(prop_n + 1)), a2 = uint32_t(r.range(a1, prop_n));
+        const float    alpha = 0.05f + 0.9f * float(r.below(1001)) / 1000.0f;
+        const dd::DfGateState u1 = dd::df_gate_update(s, a1, prop_n, alpha), u2 = dd::df_gate_update(s, a2, prop_n, alpha);
+        if (u1.ema_accept_rate > u2.ema_accept_rate || u1.full_streak > u2.full_streak || u1.steps != u2.steps || u1.steps != s.steps + 1u)
+            SIM_FAIL("update not monotone in accepted (%u <= %u of %u)", a1, a2, prop_n);
+        if (u1.ema_accept_rate < 0.0f || u2.ema_accept_rate > 1.0f) SIM_FAIL("ema left [0,1]");
+        if (dd::df_gate_choose_k(u1, km, pi) > dd::df_gate_choose_k(u2, km, pi)) SIM_FAIL("choose_k not monotone after update");
+    }
+    // convergence under a constant ratio
+    {
+        const uint32_t  p     = uint32_t(r.range(1, 15));
+        const uint32_t  a     = uint32_t(r.below(p + 1));
+        const float     rate  = float(a) / float(p);
+        const float     alpha = 0.1f + 0.8f * float(r.below(1001)) / 1000.0f;
+        dd::DfGateState s;
+        s.ema_accept_rate = float(r.below(1001)) / 1000.0f;
+        float prev        = s.ema_accept_rate;
+        for (int i = 0; i < 300; ++i) {
+            dd::df_gate_update(&s, a, p, alpha);
+            const float e = s.ema_accept_rate;
+            if (e < 0.0f || e > 1.0f) SIM_FAIL("ema %g left [0,1]", double(e));
+            const bool toward = prev <= rate ? (e >= prev && e <= rate) : (e <= prev && e >= rate);
+            if (!toward) SIM_FAIL("ema %g -> %g not monotone toward %g", double(prev), double(e), double(rate));
+            prev = e;
+        }
+        if (std::fabs(s.ema_accept_rate - rate) >= 1e-3f) SIM_FAIL("no convergence: %g vs %g", double(s.ema_accept_rate), double(rate));
+        if (a == 0u && dd::df_gate_choose_k(s, 7) != 1u) SIM_FAIL("0/%u acceptance did not throttle to k=1", p);
+        if (a == p && dd::df_gate_choose_k(s, 7) != 7u) SIM_FAIL("full acceptance did not reach k_max");
+    }
+    // 7/7 ramps to k_max immediately, even from the throttled floor
+    {
+        dd::DfGateState s;
+        s.ema_accept_rate = 0.0f;
+        if (dd::df_gate_choose_k(dd::df_gate_update(s, 7, 7), 7) != 7u) SIM_FAIL("7/7 did not ramp to 7");
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// P9: v25 reward-optimal verify depth (dflash_reward_verify_k), calibration (dflash_reward_calib_update) and
+//     dflash_bucket_5tier_down
+// ---------------------------------------------------------------------------------------------------------------------
+bool is_reward_bucket(uint32_t k) { return k == 0u || k == 1u || k == 2u || k == 3u || k == 5u || k == 7u; }
+
+// Independent double-precision reference of S(b) = E(b) / (t_base + t_row * b) (same input sanitisation, no early exits).
+double ref_score(const float* probs, uint32_t b, float gamma, double t_base, double t_row) {
+    const auto fin = [](double x) { return !(x > 0.0) ? 0.0 : (x > 1.0e6 ? 1.0e6 : x); };
+    double     cum = 1.0, e = 1.0;
+    for (uint32_t j = 0; j < b; ++j) {
+        double f = fin(double(gamma)) * (probs != nullptr ? fin(double(probs[j])) : 0.0);
+        f        = f > 1.0 ? 1.0 : f;
+        cum *= f;
+        e += cum;
+    }
+    return e / (t_base + t_row * double(b));
+}
+
+float rand_unit(prop::Rng& r) { return float(r.below(10001)) / 10000.0f; }
+float rand_edge_prob(prop::Rng& r) {
+    static const float kE[] = {std::numeric_limits<float>::quiet_NaN(), -1.0f, -0.0f, 0.0f, 1.0f, 2.5f,
+                               std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(), 1.0e-30f};
+    return r.chance(1, 4) ? kE[r.below(9)] : rand_unit(r);
+}
+
+bool check_reward_k(const GateInput& in, std::string* why) {
+    prop::Rng r(in.seed);
+    for (int it = 0; it < 32; ++it) {
+        float probs[8]; // [7] stays as a guard value: the function must read only probs[0..min(nk, 7))
+        for (uint32_t i = 0; i < 7u; ++i) probs[i] = rand_edge_prob(r);
+        probs[7]          = std::numeric_limits<float>::quiet_NaN();
+        const uint32_t nk = uint32_t(r.range(0, 8)), avail = uint32_t(r.range(0, 9));
+        const float    gamma = r.chance(1, 5) ? rand_edge_prob(r) : 0.55f + 0.6f * rand_unit(r);
+        const float*   pp    = r.chance(1, 12) ? nullptr : probs;
+        const uint32_t m     = std::min(nk, avail);
+        const uint32_t k     = dd::dflash_reward_verify_k(pp, nk, avail, gamma);
+        if (!is_reward_bucket(k)) SIM_FAIL("k=%u outside {0,1,2,3,5,7}", k);
+        if (k > m || (k == 0u) != (m == 0u)) SIM_FAIL("k=%u vs min(nk=%u, avail=%u)", k, nk, avail);
+        if (dd::dflash_reward_verify_k(pp, nk, avail, gamma) != k) SIM_FAIL("not deterministic");
+        if (m == 0u) continue;
+        // optimality vs brute force over the buckets <= m (relative tolerance: float vs double, near ties)
+        double best = -1.0;
+        for (const uint32_t b : {1u, 2u, 3u, 5u, 7u})
+            if (b <= m) best = std::max(best, ref_score(pp, b, gamma, double(dd::kDFlashRewardBaseMs), double(dd::kDFlashRewardRowMs)));
+        const double got = ref_score(pp, k, gamma, double(dd::kDFlashRewardBaseMs), double(dd::kDFlashRewardRowMs));
+        if (got < best * (1.0 - 1e-4)) SIM_FAIL("k=%u S=%.9g < best %.9g (nk=%u avail=%u gamma=%g)", k, got, best, nk, avail, double(gamma));
+        // more candidates (larger avail / nk) never shrink the chosen depth: candidate sets are nested and scores identical
+        const uint32_t k_av = dd::dflash_reward_verify_k(pp, nk, avail + uint32_t(r.range(0, 4)), gamma);
+        const uint32_t k_nk = dd::dflash_reward_verify_k(pp, nk + uint32_t(r.range(0, 4)), avail, gamma);
+        if (k_av < k || k_nk < k) SIM_FAIL("not monotone in avail / nk (k=%u avail->%u nk->%u)", k, k_av, k_nk);
+        // strict '>' tie-break: free rows and zero confidence tie every bucket -> smallest
+        const float zeros[7] = {};
+        if (dd::dflash_reward_verify_k(zeros, nk, avail, 1.0f, 10.0f, 0.0f) != 1u) SIM_FAIL("tie did not keep the smallest bucket");
+    }
+    // monotonicity (no clamp active: probs and gamma in [0, 1]); a flip is only excused when the two choices score within
+    // float noise of each other
+    for (int it = 0; it < 32; ++it) {
+        float          probs[7];
+        for (float& p : probs) p = rand_unit(r);
+        const uint32_t nk = uint32_t(r.range(1, 7));
+        const float    g1 = 0.3f + 0.7f * rand_unit(r);
+        const float    g2 = g1 + (1.0f - g1) * rand_unit(r);
+        const auto     check_pair = [&](const float* pa, float ga, const float* pb, float gb, const char* what) -> bool {
+            const uint32_t ka = dd::dflash_reward_verify_k(pa, nk, nk, ga), kb = dd::dflash_reward_verify_k(pb, nk, nk, gb);
+            if (kb >= ka) return true;
+            const double sa = ref_score(pb, ka, gb, double(dd::kDFlashRewardBaseMs), double(dd::kDFlashRewardRowMs)),
+                         sb = ref_score(pb, kb, gb, double(dd::kDFlashRewardBaseMs), double(dd::kDFlashRewardRowMs));
+            return sa >= sb * (1.0 - 1e-5); // ka scores (nearly) as well as kb under the raised input: a float-noise tie
+        };
+        if (!check_pair(probs, g1, probs, g2, "gamma")) SIM_FAIL("not monotone in gamma (%g -> %g)", double(g1), double(g2));
+        float scaled[7];
+        const float s = 0.3f + 0.7f * rand_unit(r);
+        for (uint32_t i = 0; i < 7u; ++i) scaled[i] = probs[i] * s; // probs * s <= probs: raise from scaled back to probs
+        if (!check_pair(scaled, g1, probs, g1, "probs")) SIM_FAIL("not monotone in uniformly scaled probs (s=%g)", double(s));
+        float p0up[7];
+        std::copy(probs, probs + 7, p0up);
+        p0up[0] = probs[0] + (1.0f - probs[0]) * rand_unit(r); // raising only the first confidence scales every cum_j
+        if (!check_pair(probs, g1, p0up, g1, "p0")) SIM_FAIL("not monotone in p0 (%g -> %g)", double(probs[0]), double(p0up[0]));
+    }
+    return true;
+}
+
+bool check_reward_calib(const GateInput& in, std::string* why) {
+    prop::Rng r(in.seed);
+    // random trajectory: gamma always inside [0.55, 1.15] and the EMAs stay finite, whatever the inputs
+    {
+        dd::DFlashRewardCalib c;
+        uint32_t              expect_steps = 0;
+        for (int step = 0; step < 60; ++step) {
+            float probs[7];
+            for (float& p : probs) p = rand_edge_prob(r);
+            const uint32_t K   = uint32_t(r.range(0, 7));
+            const uint32_t acc = uint32_t(r.range(0, 10));
+            const bool     np  = r.chance(1, 10);
+            const dd::DFlashRewardCalib before = c;
+            dd::dflash_reward_calib_update(&c, np ? nullptr : probs, K, acc);
+            if (K == 0u) {
+                if (!(c == before)) SIM_FAIL("K_draft == 0 changed the calibration");
+                continue;
+            }
+            ++expect_steps;
+            if (c.steps != expect_steps) SIM_FAIL("steps %u != %u", c.steps, expect_steps);
+            if (!std::isfinite(c.pred_ema) || !std::isfinite(c.real_ema) || c.pred_ema < 0.0f || c.real_ema < 0.0f)
+                SIM_FAIL("ema left finite / non-negative (pred=%g real=%g)", double(c.pred_ema), double(c.real_ema));
+            if (!(c.gamma >= 0.55f && c.gamma <= 1.15f)) SIM_FAIL("gamma %g outside [0.55, 1.15]", double(c.gamma));
+            if (c.real_ema > float(std::max(before.real_ema, float(std::min(acc, K)))) + 1e-5f)
+                SIM_FAIL("real_ema overshot (%g)", double(c.real_ema));
+        }
+        dd::dflash_reward_calib_update(nullptr, nullptr, 3, 3); // null calibration is a no-op
+    }
+    // systematic over-confidence (high confidences, nothing accepted): gamma never rises and reaches the floor
+    {
+        dd::DFlashRewardCalib c;
+        float                 probs[7];
+        for (float& p : probs) p = 0.8f + 0.2f * rand_unit(r);
+        float prev = c.gamma;
+        for (int i = 0; i < 80; ++i) {
+            dd::dflash_reward_calib_update(&c, probs, 7, 0);
+            if (c.gamma > prev + 1e-6f) SIM_FAIL("over-confidence: gamma rose %g -> %g", double(prev), double(c.gamma));
+            prev = c.gamma;
+        }
+        if (c.gamma != 0.55f) SIM_FAIL("over-confidence: gamma %g did not reach the 0.55 floor", double(c.gamma));
+    }
+    // systematic under-confidence (low confidences, everything accepted): gamma never falls and reaches the ceiling
+    {
+        dd::DFlashRewardCalib c;
+        float                 probs[7];
+        for (float& p : probs) p = 0.3f * rand_unit(r);
+        float prev = c.gamma;
+        for (int i = 0; i < 80; ++i) {
+            dd::dflash_reward_calib_update(&c, probs, 7, 7);
+            if (c.gamma < prev - 1e-6f) SIM_FAIL("under-confidence: gamma fell %g -> %g", double(prev), double(c.gamma));
+            prev = c.gamma;
+        }
+        if (c.gamma != 1.15f) SIM_FAIL("under-confidence: gamma %g did not reach the 1.15 ceiling", double(c.gamma));
+    }
+    // calibrated stream (accepted == round(predicted)) stays strictly inside the clamp
+    {
+        dd::DFlashRewardCalib c;
+        const float           p = 0.4f + 0.4f * rand_unit(r);
+        float                 probs[7];
+        for (float& v : probs) v = p;
+        for (int i = 0; i < 80; ++i) dd::dflash_reward_calib_update(&c, probs, 7, 2);
+        if (!(c.gamma >= 0.55f && c.gamma <= 1.15f)) SIM_FAIL("calibrated stream gamma %g", double(c.gamma));
+    }
+    return true;
+}
+
+bool check_bucket_5tier(const GateInput& in, std::string* why) {
+    prop::Rng r(in.seed);
+    uint32_t  prev = 0;
+    for (uint32_t k = 0; k <= 40u; ++k) {
+        const uint32_t d = dd::dflash_bucket_5tier_down(k);
+        if (!is_reward_bucket(d) || d > k || (d == 0u) != (k == 0u)) SIM_FAIL("down(%u) = %u", k, d);
+        uint32_t want = 0;
+        for (const uint32_t b : {1u, 2u, 3u, 5u, 7u})
+            if (b <= k) want = b;
+        if (d != want) SIM_FAIL("down(%u) = %u != brute force %u", k, d, want);
+        if (dd::dflash_bucket_5tier_down(d) != d) SIM_FAIL("not idempotent at %u", k);
+        if (d < prev) SIM_FAIL("not monotone at %u", k);
+        prev = d;
+    }
+    const uint32_t k = uint32_t(r.next_u32());
+    if (dd::dflash_bucket_5tier_down(k) != (k == 0u ? 0u : 7u) && k >= 7u) SIM_FAIL("huge k %u not capped at 7", k);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -616,6 +999,13 @@ int main(int argc, char** argv) {
     ok &= prop::check<FirstRowInput>("ingest_first_row skips exactly the rows overwritten later", cfg, gen_first_row, check_first_row, show_first_row);
     ok &= prop::check<KInput>("adaptive-k monotonicity + bucket math", cfg, gen_k, check_k, show_k);
     ok &= prop::check<SfxInput>("suffix lookup == brute force; catch-up keeps the match", cfg, gen_sfx, check_sfx, show_sfx);
+    ok &= prop::check<SfxInput>("P7 strong suffix gate: weak matches declined, strong match == ungated, suffix_propose bounds", cfg, gen_sfx, check_gate, show_sfx);
+    ok &= prop::check<RunInput>("P7b short (< min(cap, 3)) period runs never bypass when gated", cfg, gen_run, check_run, show_run);
+    ok &= prop::check<GateInput>("P8 DfGateState: bounds, monotonicity, EMA convergence", cfg, gen_gate, check_gate_state, show_gate);
+
+    ok &= prop::check<GateInput>("P9a reward-k: buckets, caps, brute-force optimality, monotonicity, NaN / null safety", cfg, gen_gate, check_reward_k, show_gate);
+    ok &= prop::check<GateInput>("P9b reward calibration: gamma in [0.55, 1.15], over / under-confidence convergence", cfg, gen_gate, check_reward_calib, show_gate);
+    ok &= prop::check<GateInput>("P9c dflash_bucket_5tier_down: largest bucket <= k, idempotent, monotone", cfg, gen_gate, check_bucket_5tier, show_gate);
 
     std::printf("[prop] prop_qwen4_dflash_ring: %s\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
