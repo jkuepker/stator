@@ -108,6 +108,7 @@ const char* family_name(ModelFamily f) {
         case ModelFamily::Inkling2:    return "inkling2";
         case ModelFamily::Qwen4:       return "qwen4";
         case ModelFamily::DeepSeekV41: return "deepseek_v41";
+        case ModelFamily::MuseGlimmer: return "muse_glimmer";
         case ModelFamily::Unknown:     return "unknown";
     }
     return "unknown";
@@ -120,6 +121,7 @@ const char* tokenizer_kind_name(TokenizerKind k) {
         case TokenizerKind::Qwen4Tiktoken:        return "qwen4_tiktoken";
         case TokenizerKind::Qwen4HfTokenizerJson: return "qwen4_hf_tokenizer_json";
         case TokenizerKind::DeepSeekV41HfJson:    return "deepseek_v41_hf_json";
+        case TokenizerKind::MuseGlimmerHfJson:    return "muse_glimmer_hf_json";
     }
     return "unknown";
 }
@@ -351,6 +353,7 @@ BenchCli parse_cli(int argc, char** argv) {
             else if (f == "inkling2") c.engine_cfg.family = ModelFamily::Inkling2;
             else if (f == "qwen4") c.engine_cfg.family = ModelFamily::Qwen4;
             else if (f == "deepseek_v41" || f == "dsv41") c.engine_cfg.family = ModelFamily::DeepSeekV41;
+            else if (f == "muse_glimmer" || f == "muse-glimmer") c.engine_cfg.family = ModelFamily::MuseGlimmer;
             else throw std::invalid_argument("Unknown --family: " + f);
         } else if (a == "--engram-path") {
             c.engine_cfg.engram_path = need(i, "--engram-path");

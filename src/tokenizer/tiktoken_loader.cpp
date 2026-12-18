@@ -412,6 +412,8 @@ Status Tokenizer::load(const TokenizerLoadSpec& spec, std::unique_ptr<Tokenizer>
             return load_qwen4_tokenizer(spec.kind, spec.dir, out);
         case TokenizerKind::DeepSeekV41HfJson:
             return load_deepseek_v41_tokenizer(spec.dir, out);
+        case TokenizerKind::MuseGlimmerHfJson:
+            return Status::Err(ErrorCode::Unsupported, "MuseGlimmer tokenizer not yet wired");
         case TokenizerKind::Unknown:
             break;
     }

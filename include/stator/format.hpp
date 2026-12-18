@@ -25,6 +25,7 @@ enum class TokenizerKind : uint8_t {
     Qwen4Tiktoken        = 2,
     Qwen4HfTokenizerJson = 3,
     DeepSeekV41HfJson    = 4,
+    MuseGlimmerHfJson    = 5,
 };
 
 inline constexpr char     kStatorMagic[8]        = {'S', 'T', 'A', 'T', 'O', 'R', '0', '1'};

@@ -57,7 +57,7 @@ void print_usage(const char* argv0) {
         "\n"
         "Model & Runtime:\n"
         "  --model <path>              Path to packed .stator / .dynamo bundle (v1 or v2) (required)\n"
-        "  --family <f>                auto|inkling2|qwen4 (default: auto = from bundle header)\n"
+        "  --family <f>                auto|inkling2|qwen4|deepseek_v41|muse_glimmer (default: auto = from bundle header)\n"
         "  --tokenizer-dir <path>      Tokenizer directory (default: family candidates next to the bundle, then HF cache)\n"
         "  --served-model-name <name>  Model ID reported on /v1/models (default: family default)\n"
         "  --quant <tier>              Weight tier label: native|p12|fp8|nvfp4|turbo (default: fp8)\n"
@@ -357,8 +357,10 @@ int main(int argc, char** argv) {
                 forced_family = stator::ModelFamily::Qwen4;
             } else if (val == "deepseek_v41" || val == "dsv41") {
                 forced_family = stator::ModelFamily::DeepSeekV41;
+            } else if (val == "muse_glimmer" || val == "muse-glimmer") {
+                forced_family = stator::ModelFamily::MuseGlimmer;
             } else {
-                fmt::print(stderr, "Error: unknown --family (expected auto|inkling2|qwen4|deepseek_v41): {}\n", val);
+                fmt::print(stderr, "Error: unknown --family (expected auto|inkling2|qwen4|deepseek_v41|muse_glimmer): {}\n", val);
                 return 2;
             }
         } else if (flag == "--engram-path") {

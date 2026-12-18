@@ -92,6 +92,8 @@ class ModelFamily(IntEnum):
     QWEN4 = 2
     DEEPSEEK_V41 = 3
     DeepSeekV41 = 3
+    MUSE_GLIMMER = 4
+    MuseGlimmer = 4
 
 
 class TokenizerKind(IntEnum):
@@ -101,6 +103,8 @@ class TokenizerKind(IntEnum):
     QWEN4_HF_TOKENIZER_JSON = 3
     DEEPSEEK_V41_HF_JSON = 4
     DeepSeekV41HfJson = 4
+    MUSE_GLIMMER_HF_JSON = 5
+    MuseGlimmerHfJson = 5
 
 
 class DTypeId(IntEnum):

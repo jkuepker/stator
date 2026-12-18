@@ -37,6 +37,10 @@ namespace deepseek_v41 {
 const ModelBackend& backend() noexcept; // src/models/deepseek_v41/dsv41_backend.cpp
 } // namespace deepseek_v41
 
+namespace muse_glimmer {
+const ModelBackend& backend() noexcept; // src/models/muse_glimmer/mg_backend.cpp
+} // namespace muse_glimmer
+
 namespace {
 
 constexpr uint64_t kMaxJsonMetaBytes = 64ULL * 1024 * 1024;
@@ -52,6 +56,7 @@ const char* family_label(ModelFamily f) noexcept {
         case ModelFamily::Inkling2:    return "inkling2";
         case ModelFamily::Qwen4:       return "qwen4";
         case ModelFamily::DeepSeekV41: return "deepseek_v41";
+        case ModelFamily::MuseGlimmer: return "muse_glimmer";
     }
     return "unknown";
 }
@@ -164,6 +169,7 @@ const ModelBackend* ModelRegistry::find(ModelFamily family) noexcept {
         case ModelFamily::Inkling2:    return &inkling2::backend();
         case ModelFamily::Qwen4:       return &qwen4::backend();
         case ModelFamily::DeepSeekV41: return &deepseek_v41::backend();
+        case ModelFamily::MuseGlimmer: return &muse_glimmer::backend();
         case ModelFamily::Unknown:     return nullptr;
     }
     return nullptr; // out-of-range integer cast (e.g. static_cast<ModelFamily>(99))

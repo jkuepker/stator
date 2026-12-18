@@ -385,6 +385,7 @@ Status load_qwen4_tokenizer(TokenizerKind kind,
             break;
         case TokenizerKind::InklingTiktokenO200k:
         case TokenizerKind::DeepSeekV41HfJson:
+        case TokenizerKind::MuseGlimmerHfJson:
         case TokenizerKind::Unknown:
             return Status::Err(ErrorCode::InvalidArgument, "load_qwen4_tokenizer requires a Qwen4 TokenizerKind");
     }
