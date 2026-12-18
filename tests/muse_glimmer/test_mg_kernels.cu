@@ -832,7 +832,11 @@ void test_elementwise() {
            tsw.bad, tsw.n, tsw.worst);
 
     // Residual add: bitwise vs host FP32 add (inf + finite, overflow to inf, -0 + -0).
-    for (size_t i = 0; i < n; ++i) bf.p[i] = float(g_rng.normal() * 3.0);
+    // Reset g.p completely (previous SwiGLU test left quiet NaN at g.p[9], whose payload differs across CPU/GPU).
+    for (size_t i = 0; i < n; ++i) {
+        g.p[i]  = f2bf(float(g_rng.normal() * 3.0));
+        bf.p[i] = float(g_rng.normal() * 3.0);
+    }
     a.p[0]  = f2bf(3.0e38f);
     g.p[0]  = f2bf(3.0e38f);
     bf.p[0] = 3.0e38f;
