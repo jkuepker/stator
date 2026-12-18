@@ -1,0 +1,563 @@
+// src/models/muse_glimmer/kernels/mg_mma.cu — Muse-Glimmer-1.5 prefill kernels (sm_121a, fast-math TU).
+//
+//   * mg_nvfp4_gemm_prefill: per N tile, mg_nvfp4_dequant_bf16_kernel writes the EXACT BF16 e2m1 * e4m3 weights
+//     (<= 6 significant bits => no rounding) into the caller's scratch, then one cuBLASLt BF16 x BF16 -> FP32-compute
+//     matmul with alpha = scalar_scale (the single scalar rounding point shared with the exact GEMV).
+//   * mg_prefill_attn_kernel<kPaged>: flash-style causal attention with warp-level
+//     `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (NO tcgen05 / TMEM). Block = 4 warps x 16 query rows of
+//     one q head; keys in tiles of 32 (K tile row-major, V tile transposed in shared memory); online softmax in FP32
+//     with the row statistics shared by the 4 lanes of a quad. Probabilities are rounded to BF16 for P @ V.
+// Tolerance-checked against the exact paths (not bitwise).
+
+#include "mg_kernels.hpp"
+
+#include <cublasLt.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <string>
+
+namespace stator::muse_glimmer::kernels {
+
+namespace {
+
+Status bad(const char* fn, const char* what) {
+    return Status::Err(ErrorCode::InvalidArgument, std::string(fn) + ": " + what);
+}
+Status unsupported(const char* fn, const char* what) {
+    return Status::Err(ErrorCode::Unsupported, std::string(fn) + ": " + what);
+}
+Status launch_status(const char* fn) {
+    const cudaError_t e = cudaGetLastError();
+    if (e == cudaSuccess) return Status::Ok();
+    return Status::Err(ErrorCode::CudaError, std::string(fn) + ": " + cudaGetErrorString(e));
+}
+Status lt_status(cublasStatus_t s, const char* fn, const char* what) {
+    if (s == CUBLAS_STATUS_SUCCESS) return Status::Ok();
+    return Status::Err(ErrorCode::CudaError,
+                       std::string(fn) + ": " + what + " failed (cublasStatus " + std::to_string(int(s)) + ")");
+}
+bool aligned(const void* p, uintptr_t a) noexcept { return (reinterpret_cast<uintptr_t>(p) & (a - 1u)) == 0u; }
+uint32_t align_of(const void* p) noexcept {
+    const uintptr_t v = reinterpret_cast<uintptr_t>(p);
+    uint32_t        a = 256u;
+    while (a > 1u && (v & (a - 1u)) != 0u) a >>= 1;
+    return a;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Device helpers (duplicated from mg_exact.cu: separate TU, exact bit manipulations unaffected by fast math)
+// ---------------------------------------------------------------------------------------------------------------------
+__device__ __forceinline__ uint16_t f2bf(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return uint16_t((u >> 16) | 0x40u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+__device__ __forceinline__ uint32_t pack_bf2(float lo, float hi) { return uint32_t(f2bf(lo)) | (uint32_t(f2bf(hi)) << 16); }
+__device__ __forceinline__ float e2m1f(uint32_t c) {
+    const uint32_t mag  = c & 7u;
+    uint32_t       bits = mag < 2u ? (mag != 0u ? 0x3F000000u : 0u) : ((((mag >> 1) + 126u) << 23) | ((mag & 1u) << 22));
+    bits |= (c & 8u) << 28;
+    return __uint_as_float(bits);
+}
+// Integer-only E4M3 decode (subnormals m * 2^-9 are normal FP32 values, so FTZ never applies).
+__device__ __forceinline__ float e4m3f(uint32_t b) {
+    const uint32_t e = (b >> 3) & 15u, m = b & 7u, s = (b & 0x80u) << 24;
+    if (e == 15u && m == 7u) return __uint_as_float(0x7FC00000u | s);
+    if (e == 0u) {
+        if (m == 0u) return __uint_as_float(s);
+        // m * 2^-9 with m in 1..7: normalise the 3-bit mantissa.
+        uint32_t ex = 118u, mm = m;  // 2^-9 => biased exponent 118 for mantissa 1.xxx
+        while ((mm & 4u) == 0u) {
+            mm <<= 1;
+            --ex;
+        }
+        return __uint_as_float(s | ((ex + 2u) << 23) | ((mm & 3u) << 21));
+    }
+    return __uint_as_float(s | ((e + 120u) << 23) | (m << 20));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// NVFP4 -> exact BF16 weight tile
+// ---------------------------------------------------------------------------------------------------------------------
+// out (BF16 pairs) [nt, K / 2] for weight rows [n0, n0 + nt).
+__global__ void mg_nvfp4_dequant_bf16_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ sb, uint32_t K,
+                                             uint32_t n0, uint32_t nt, uint32_t* __restrict__ out) {
+    const uint32_t half  = K / 2u;
+    const uint64_t total = uint64_t(nt) * half;
+    for (uint64_t idx = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += uint64_t(gridDim.x) * blockDim.x) {
+        const uint64_t n    = idx / half;
+        const uint32_t j    = uint32_t(idx % half);
+        const uint64_t row  = uint64_t(n0) + n;
+        const uint32_t byte = w[row * half + j];
+        const float    sc   = e4m3f(sb[row * (K / 16u) + j / 8u]);
+        // e2m1 * e4m3 is exact in FP32 and in BF16 (both operands are exactly representable, <= 6 significant bits).
+        out[idx] = pack_bf2(e2m1f(byte & 15u) * sc, e2m1f(byte >> 4) * sc);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Warp MMA (BF16 m16n8k16, FP32 accumulate)
+// ---------------------------------------------------------------------------------------------------------------------
+__device__ __forceinline__ void mma_bf16(float* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
+                                         uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+        "{%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d;
+    (void)a0;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)b0;
+    (void)b1;
+    __trap();
+#endif
+}
+
+constexpr uint32_t kPThreads  = 128;  // 4 warps
+constexpr uint32_t kPQ        = 64;   // query rows per block (16 per warp)
+constexpr uint32_t kPK        = 32;   // keys per tile
+constexpr uint32_t kQStride   = 136;  // bf16 per Q row in smem (128 + 8 pad => conflict-free A fragments)
+constexpr uint32_t kKStride   = 136;  // bf16 per K row in smem
+constexpr uint32_t kVtStride  = 40;   // bf16 per transposed V row (32 keys + 8 pad)
+constexpr uint32_t kDTiles    = kMgHeadDim / 8u;   // 16 output n-tiles
+constexpr uint32_t kKTiles    = kPK / 8u;          // 4 score n-tiles
+
+struct PrefillArgs {
+    const uint16_t* q;
+    const uint16_t* k_chunk;
+    const uint16_t* v_chunk;
+    const uint16_t* k_ring;
+    const uint16_t* v_ring;
+    MgPagedKv       kv;
+    uint16_t*       out;
+    uint32_t        T;
+    int64_t         base;  // SWA: hist_len (chunk row t has position base + t); full: pos0
+    uint32_t        q_heads;
+    uint32_t        kv_heads;
+    uint32_t        ring_cap;
+    uint32_t        window;
+    float           scale;
+};
+
+// Lowest visible key of query position qp.
+template <bool kPaged>
+__device__ __forceinline__ int64_t key_lo(const PrefillArgs& a, int64_t qp) {
+    if (kPaged) return 0;
+    int64_t lo = 0;
+    if (a.window != 0u && qp + 1 > int64_t(a.window)) lo = qp + 1 - int64_t(a.window);
+    if (a.base - int64_t(a.ring_cap) > lo) lo = a.base - int64_t(a.ring_cap);
+    return lo;
+}
+
+template <bool kPaged>
+__device__ __forceinline__ const uint16_t* prefill_key_row(const PrefillArgs& a, int64_t p, uint32_t g, bool v) {
+    const uint32_t width = a.kv_heads * kMgHeadDim;
+    if (kPaged) {
+        if (p < 0) return nullptr;
+        const int64_t page = p / int64_t(a.kv.page_tokens);
+        if (page >= int64_t(a.kv.max_blocks)) return nullptr;
+        const int32_t ent = a.kv.block_table[page];
+        if (ent < 0 || uint32_t(ent) >= a.kv.num_pages) return nullptr;
+        const int64_t slot = p - page * int64_t(a.kv.page_tokens);
+        const int64_t off  = (int64_t(ent) * a.kv.page_tokens + slot) * int64_t(width) + int64_t(g) * kMgHeadDim;
+        return static_cast<const uint16_t*>(v ? a.kv.v_pool : a.kv.k_pool) + off;
+    }
+    if (p < 0) return nullptr;
+    if (p < a.base) return (v ? a.v_ring : a.k_ring) + (uint64_t(p) % a.ring_cap) * width + uint64_t(g) * kMgHeadDim;
+    return (v ? a.v_chunk : a.k_chunk) + uint64_t(p - a.base) * width + uint64_t(g) * kMgHeadDim;
+}
+
+// grid (ceil(T / 64), q_heads), 128 threads.
+template <bool kPaged>
+__global__ void mg_prefill_attn_kernel(PrefillArgs a) {
+    __shared__ __align__(16) uint16_t q_s[kPQ * kQStride];
+    __shared__ __align__(16) uint16_t k_s[kPK * kKStride];
+    __shared__ __align__(16) uint16_t vt_s[kMgHeadDim * kVtStride];
+    __shared__ const uint32_t*        krow_s[kPK];
+    __shared__ const uint32_t*        vrow_s[kPK];
+
+    const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const uint32_t grp = lane >> 2, tig = lane & 3u;
+    const uint32_t h = blockIdx.y, G = a.q_heads / a.kv_heads, g = h / G;
+    const uint32_t row0 = blockIdx.x * kPQ;
+    const uint64_t q_ld = uint64_t(a.q_heads) * kMgHeadDim;
+
+    // ---- Q tile (zero rows beyond T)
+    for (uint32_t idx = tid; idx < kPQ * 64u; idx += kPThreads) {
+        const uint32_t rr = idx >> 6, wd = idx & 63u;
+        uint32_t       v  = 0u;
+        if (row0 + rr < a.T)
+            v = reinterpret_cast<const uint32_t*>(a.q + uint64_t(row0 + rr) * q_ld + uint64_t(h) * kMgHeadDim)[wd];
+        *reinterpret_cast<uint32_t*>(&q_s[rr * kQStride + 2u * wd]) = v;
+    }
+
+    const uint32_t last_row = (row0 + kPQ - 1u < a.T) ? row0 + kPQ - 1u : a.T - 1u;
+    const int64_t  blk_lo   = key_lo<kPaged>(a, a.base + row0);
+    const int64_t  blk_hi   = a.base + last_row + 1;  // exclusive
+
+    const uint32_t rA = row0 + warp * 16u + grp, rB = rA + 8u;
+    const int64_t  pA = a.base + rA, pB = a.base + rB;
+    const int64_t  loA = key_lo<kPaged>(a, pA), loB = key_lo<kPaged>(a, pB);
+    const bool     vA = rA < a.T, vB = rB < a.T;
+
+    float o[kDTiles][4];
+#pragma unroll
+    for (uint32_t i = 0; i < kDTiles; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float mA = -INFINITY, mB = -INFINITY, lA = 0.0f, lB = 0.0f;
+
+    for (int64_t t0 = blk_lo; t0 < blk_hi; t0 += kPK) {
+        __syncthreads();  // previous tile consumed; Q tile visible on the first pass
+        if (tid < kPK) {
+            const int64_t   p  = t0 + tid;
+            const uint16_t* kr = nullptr;
+            const uint16_t* vr = nullptr;
+            if (p < blk_hi) {
+                kr = prefill_key_row<kPaged>(a, p, g, false);
+                vr = prefill_key_row<kPaged>(a, p, g, true);
+            }
+            const bool ok = kr != nullptr && vr != nullptr;
+            krow_s[tid]   = ok ? reinterpret_cast<const uint32_t*>(kr) : nullptr;
+            vrow_s[tid]   = ok ? reinterpret_cast<const uint32_t*>(vr) : nullptr;
+        }
+        __syncthreads();
+        for (uint32_t idx = tid; idx < kPK * 64u; idx += kPThreads) {
+            const uint32_t  j  = idx >> 6, wd = idx & 63u;
+            const uint32_t* kr = krow_s[j];
+            uint32_t        kw = 0u, vw = 0u;
+            if (kr != nullptr) {
+                kw = kr[wd];
+                vw = vrow_s[j][wd];
+            }
+            *reinterpret_cast<uint32_t*>(&k_s[j * kKStride + 2u * wd]) = kw;
+            vt_s[(2u * wd) * kVtStride + j]                             = uint16_t(vw & 0xFFFFu);
+            vt_s[(2u * wd + 1u) * kVtStride + j]                        = uint16_t(vw >> 16);
+        }
+        __syncthreads();
+
+        // ---- S = Q K^T (16 rows x 32 keys per warp)
+        float s[kKTiles][4];
+#pragma unroll
+        for (uint32_t i = 0; i < kKTiles; ++i) s[i][0] = s[i][1] = s[i][2] = s[i][3] = 0.0f;
+        const uint16_t* qa = q_s + (warp * 16u + grp) * kQStride + tig * 2u;
+#pragma unroll
+        for (uint32_t kk = 0; kk < kMgHeadDim / 16u; ++kk) {
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(qa + kk * 16u);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(qa + 8u * kQStride + kk * 16u);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(qa + kk * 16u + 8u);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(qa + 8u * kQStride + kk * 16u + 8u);
+#pragma unroll
+            for (uint32_t nt = 0; nt < kKTiles; ++nt) {
+                const uint16_t* kb = k_s + (nt * 8u + grp) * kKStride + kk * 16u + tig * 2u;
+                mma_bf16(s[nt], a0, a1, a2, a3, *reinterpret_cast<const uint32_t*>(kb),
+                         *reinterpret_cast<const uint32_t*>(kb + 8u));
+            }
+        }
+        // ---- mask + scale; row maxima over the quad
+        float mxA = -INFINITY, mxB = -INFINITY;
+#pragma unroll
+        for (uint32_t nt = 0; nt < kKTiles; ++nt) {
+#pragma unroll
+            for (uint32_t c = 0; c < 4u; ++c) {
+                const uint32_t j   = nt * 8u + tig * 2u + (c & 1u);
+                const int64_t  kp  = t0 + j;
+                const bool     isA = c < 2u;
+                const bool     vis = krow_s[j] != nullptr && (isA ? (vA && kp <= pA && kp >= loA)
+                                                                  : (vB && kp <= pB && kp >= loB));
+                s[nt][c]           = vis ? s[nt][c] * a.scale : -INFINITY;
+                if (isA) mxA = fmaxf(mxA, s[nt][c]);
+                else mxB = fmaxf(mxB, s[nt][c]);
+            }
+        }
+        mxA = fmaxf(mxA, __shfl_xor_sync(0xFFFFFFFFu, mxA, 1));
+        mxA = fmaxf(mxA, __shfl_xor_sync(0xFFFFFFFFu, mxA, 2));
+        mxB = fmaxf(mxB, __shfl_xor_sync(0xFFFFFFFFu, mxB, 1));
+        mxB = fmaxf(mxB, __shfl_xor_sync(0xFFFFFFFFu, mxB, 2));
+        const float nA = fmaxf(mA, mxA), nB = fmaxf(mB, mxB);
+        const float uA = nA == -INFINITY ? 0.0f : nA, uB = nB == -INFINITY ? 0.0f : nB;
+        const float alA = expf(mA - uA), alB = expf(mB - uB);  // mX == -inf => 0
+        mA = nA;
+        mB = nB;
+        float sumA = 0.0f, sumB = 0.0f;
+#pragma unroll
+        for (uint32_t nt = 0; nt < kKTiles; ++nt) {
+            s[nt][0] = s[nt][0] == -INFINITY ? 0.0f : expf(s[nt][0] - uA);
+            s[nt][1] = s[nt][1] == -INFINITY ? 0.0f : expf(s[nt][1] - uA);
+            s[nt][2] = s[nt][2] == -INFINITY ? 0.0f : expf(s[nt][2] - uB);
+            s[nt][3] = s[nt][3] == -INFINITY ? 0.0f : expf(s[nt][3] - uB);
+            sumA += s[nt][0] + s[nt][1];
+            sumB += s[nt][2] + s[nt][3];
+        }
+        lA = lA * alA + sumA;  // per-lane partial (alpha is uniform over the quad)
+        lB = lB * alB + sumB;
+#pragma unroll
+        for (uint32_t dn = 0; dn < kDTiles; ++dn) {
+            o[dn][0] *= alA;
+            o[dn][1] *= alA;
+            o[dn][2] *= alB;
+            o[dn][3] *= alB;
+        }
+        // ---- O += P V (P re-packed from the score accumulators as A fragments)
+#pragma unroll
+        for (uint32_t kk = 0; kk < kPK / 16u; ++kk) {
+            const uint32_t pa0 = pack_bf2(s[2u * kk][0], s[2u * kk][1]);
+            const uint32_t pa1 = pack_bf2(s[2u * kk][2], s[2u * kk][3]);
+            const uint32_t pa2 = pack_bf2(s[2u * kk + 1u][0], s[2u * kk + 1u][1]);
+            const uint32_t pa3 = pack_bf2(s[2u * kk + 1u][2], s[2u * kk + 1u][3]);
+#pragma unroll
+            for (uint32_t dn = 0; dn < kDTiles; ++dn) {
+                const uint16_t* vb = vt_s + (dn * 8u + grp) * kVtStride + kk * 16u + tig * 2u;
+                mma_bf16(o[dn], pa0, pa1, pa2, pa3, *reinterpret_cast<const uint32_t*>(vb),
+                         *reinterpret_cast<const uint32_t*>(vb + 8u));
+            }
+        }
+    }
+
+    lA += __shfl_xor_sync(0xFFFFFFFFu, lA, 1);
+    lA += __shfl_xor_sync(0xFFFFFFFFu, lA, 2);
+    lB += __shfl_xor_sync(0xFFFFFFFFu, lB, 1);
+    lB += __shfl_xor_sync(0xFFFFFFFFu, lB, 2);
+    const float iA = lA > 0.0f ? 1.0f / lA : 0.0f, iB = lB > 0.0f ? 1.0f / lB : 0.0f;
+#pragma unroll
+    for (uint32_t dn = 0; dn < kDTiles; ++dn) {
+        const uint32_t d = dn * 8u + tig * 2u;
+        if (vA)
+            *reinterpret_cast<uint32_t*>(a.out + uint64_t(rA) * q_ld + uint64_t(h) * kMgHeadDim + d) =
+                pack_bf2(o[dn][0] * iA, o[dn][1] * iA);
+        if (vB)
+            *reinterpret_cast<uint32_t*>(a.out + uint64_t(rB) * q_ld + uint64_t(h) * kMgHeadDim + d) =
+                pack_bf2(o[dn][2] * iB, o[dn][3] * iB);
+    }
+}
+
+Status check_prefill_common(const char* fn, uint32_t t_rows, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim,
+                            const void* q, const void* out) {
+    if (t_rows > kMgMaxPrefillRows) return bad(fn, "t_rows > kMgMaxPrefillRows");
+    if (head_dim != kMgHeadDim) return unsupported(fn, "head_dim must be 128");
+    if (q_heads == 0u || kv_heads == 0u || q_heads % kv_heads != 0u || q_heads > 65535u)
+        return bad(fn, "bad q_heads / kv_heads");
+    if (q == nullptr || out == nullptr) return bad(fn, "null q / out");
+    if (!aligned(q, 4u) || !aligned(out, 4u)) return bad(fn, "q / out must be 4-byte aligned");
+    return Status::Ok();
+}
+
+// RAII holder of the per-call cuBLASLt descriptors (host objects; no stream work => capture-safe).
+struct LtDescs {
+    cublasLtMatmulDesc_t       op   = nullptr;
+    cublasLtMatrixLayout_t     a    = nullptr;
+    cublasLtMatrixLayout_t     b    = nullptr;
+    cublasLtMatrixLayout_t     c    = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    LtDescs()                       = default;
+    LtDescs(const LtDescs&)         = delete;
+    LtDescs& operator=(const LtDescs&) = delete;
+    ~LtDescs() {
+        if (pref != nullptr) cublasLtMatmulPreferenceDestroy(pref);
+        if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
+        if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
+        if (a != nullptr) cublasLtMatrixLayoutDestroy(a);
+        if (op != nullptr) cublasLtMatmulDescDestroy(op);
+    }
+};
+
+// C[nt x T, ld ldo] (column-major view of row-major out[T, ldo] at column n0) = alpha * Wt^T (nt x K) * X^T (K x T).
+Status lt_gemm_tile(const char* fn, cublasLtHandle_t h, cudaStream_t stream, const uint16_t* wt, const uint16_t* x,
+                    void* c, bool c_f32, uint32_t nt, uint32_t T, uint32_t K, uint32_t ldo, float alpha, void* ws,
+                    uint64_t ws_bytes) {
+    LtDescs d;
+    if (Status st = lt_status(cublasLtMatmulDescCreate(&d.op, CUBLAS_COMPUTE_32F, CUDA_R_32F), fn, "MatmulDescCreate");
+        !st.ok())
+        return st;
+    const cublasOperation_t op_t = CUBLAS_OP_T, op_n = CUBLAS_OP_N;
+    if (Status st = lt_status(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t)),
+                              fn, "TRANSA");
+        !st.ok())
+        return st;
+    if (Status st = lt_status(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)),
+                              fn, "TRANSB");
+        !st.ok())
+        return st;
+    if (Status st = lt_status(cublasLtMatrixLayoutCreate(&d.a, CUDA_R_16BF, K, nt, int64_t(K)), fn, "layout A");
+        !st.ok())
+        return st;
+    if (Status st = lt_status(cublasLtMatrixLayoutCreate(&d.b, CUDA_R_16BF, K, T, int64_t(K)), fn, "layout B");
+        !st.ok())
+        return st;
+    if (Status st = lt_status(cublasLtMatrixLayoutCreate(&d.c, c_f32 ? CUDA_R_32F : CUDA_R_16BF, nt, T, int64_t(ldo)),
+                              fn, "layout C");
+        !st.ok())
+        return st;
+    if (Status st = lt_status(cublasLtMatmulPreferenceCreate(&d.pref), fn, "PreferenceCreate"); !st.ok()) return st;
+    const uint64_t ws_b = ws != nullptr ? ws_bytes : 0u;
+    const uint32_t al_a = align_of(wt), al_b = align_of(x), al_c = align_of(c);
+    if (Status st = lt_status(cublasLtMatmulPreferenceSetAttribute(d.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                                   &ws_b, sizeof(ws_b)),
+                              fn, "pref workspace");
+        !st.ok())
+        return st;
+    if (Status st = lt_status(cublasLtMatmulPreferenceSetAttribute(d.pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES,
+                                                                   &al_a, sizeof(al_a)),
+                              fn, "pref align A");
+        !st.ok())
+        return st;
+    if (Status st = lt_status(cublasLtMatmulPreferenceSetAttribute(d.pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+                                                                   &al_b, sizeof(al_b)),
+                              fn, "pref align B");
+        !st.ok())
+        return st;
+    if (Status st = lt_status(cublasLtMatmulPreferenceSetAttribute(d.pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,
+                                                                   &al_c, sizeof(al_c)),
+                              fn, "pref align C");
+        !st.ok())
+        return st;
+    if (Status st = lt_status(cublasLtMatmulPreferenceSetAttribute(d.pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES,
+                                                                   &al_c, sizeof(al_c)),
+                              fn, "pref align D");
+        !st.ok())
+        return st;
+    cublasLtMatmulHeuristicResult_t res{};
+    int                             found = 0;
+    if (Status st = lt_status(cublasLtMatmulAlgoGetHeuristic(h, d.op, d.a, d.b, d.c, d.c, d.pref, 1, &res, &found), fn,
+                              "AlgoGetHeuristic");
+        !st.ok())
+        return st;
+    if (found < 1) return unsupported(fn, "cuBLASLt found no algorithm for this shape / alignment");
+    const float beta = 0.0f;
+    return lt_status(cublasLtMatmul(h, d.op, &alpha, wt, d.a, x, d.b, &beta, c, d.c, c, d.c, &res.algo,
+                                    ws_b != 0u ? ws : nullptr, ws_b, stream),
+                     fn, "cublasLtMatmul");
+}
+
+} // namespace
+
+namespace detail {
+uint32_t mg_mma_kernel_fns(const void** out, uint32_t cap) noexcept {
+    const void* fns[3] = {
+        reinterpret_cast<const void*>(&mg_nvfp4_dequant_bf16_kernel),
+        reinterpret_cast<const void*>(&mg_prefill_attn_kernel<false>),
+        reinterpret_cast<const void*>(&mg_prefill_attn_kernel<true>),
+    };
+    const uint32_t n = cap < 3u ? cap : 3u;
+    for (uint32_t i = 0; i < n; ++i) out[i] = fns[i];
+    return n;
+}
+} // namespace detail
+
+// =====================================================================================================================
+// Launchers
+// =====================================================================================================================
+Status mg_nvfp4_gemm_prefill(cudaStream_t stream, void* cublaslt_handle, const uint16_t* x_bf16,
+                             const MgNvfp4Weight& w, void* out, DType out_dtype, uint32_t t_rows,
+                             uint16_t* w_scratch_bf16, uint64_t w_scratch_bytes, void* lt_workspace,
+                             uint64_t lt_workspace_bytes, uint32_t ldo) {
+    constexpr const char* fn = "mg_nvfp4_gemm_prefill";
+    if (t_rows == 0u) return Status::Ok();
+    if (t_rows > kMgMaxPrefillRows) return bad(fn, "t_rows > kMgMaxPrefillRows");
+    if (out_dtype != DType::BF16 && out_dtype != DType::F32) return unsupported(fn, "out_dtype must be BF16 or F32");
+    if (cublaslt_handle == nullptr) return bad(fn, "null cuBLASLt handle");
+    if (x_bf16 == nullptr || out == nullptr || w.w == nullptr || w.s_block == nullptr || w_scratch_bf16 == nullptr)
+        return bad(fn, "null pointer");
+    if (w.n == 0u || w.k == 0u || w.k % 16u != 0u) return bad(fn, "w.n == 0 or w.k % 16 != 0");
+    if (!aligned(w_scratch_bf16, 4u)) return bad(fn, "w_scratch_bf16 must be 4-byte aligned");
+    if (ldo == 0u) ldo = w.n;
+    if (ldo < w.n) return bad(fn, "ldo < w.n");
+    const uint64_t cap_rows = w_scratch_bytes / mg_nvfp4_gemm_prefill_scratch_bytes(1u, w.k);
+    uint32_t       n_tile   = 0u;
+    if (cap_rows >= w.n) n_tile = w.n;
+    else n_tile = static_cast<uint32_t>(cap_rows / 16u) * 16u;
+    if (n_tile == 0u || (n_tile < 16u && n_tile < w.n)) return bad(fn, "w_scratch_bytes holds < 16 weight rows");
+    const auto     h  = static_cast<cublasLtHandle_t>(cublaslt_handle);
+    const bool     f32 = out_dtype == DType::F32;
+    const uint64_t es = f32 ? 4u : 2u;
+    for (uint32_t n0 = 0; n0 < w.n; n0 += n_tile) {
+        const uint32_t nt    = std::min(n_tile, w.n - n0);
+        const uint64_t pairs = uint64_t(nt) * (w.k / 2u);
+        const uint32_t grid  = static_cast<uint32_t>(std::min<uint64_t>((pairs + 255u) / 256u, 65535ull * 8ull));
+        mg_nvfp4_dequant_bf16_kernel<<<grid, 256u, 0, stream>>>(w.w, w.s_block, w.k, n0, nt,
+                                                               reinterpret_cast<uint32_t*>(w_scratch_bf16));
+        if (Status st = launch_status(fn); !st.ok()) return st;
+        void* c = static_cast<uint8_t*>(out) + uint64_t(n0) * es;
+        if (Status st = lt_gemm_tile(fn, h, stream, w_scratch_bf16, x_bf16, c, f32, nt, t_rows, w.k, ldo,
+                                     w.scalar_scale, lt_workspace, lt_workspace_bytes);
+            !st.ok())
+            return st;
+    }
+    return Status::Ok();
+}
+
+Status mg_prefill_swa_attn(cudaStream_t stream, const uint16_t* q_bf16, const uint16_t* k_chunk_bf16,
+                           const uint16_t* v_chunk_bf16, const uint16_t* k_ring_bf16, const uint16_t* v_ring_bf16,
+                           uint16_t* out_bf16, uint32_t t_rows, int32_t hist_len, uint32_t q_heads, uint32_t kv_heads,
+                           uint32_t head_dim, uint32_t ring_cap, uint32_t window, float softmax_scale) {
+    constexpr const char* fn = "mg_prefill_swa_attn";
+    if (t_rows == 0u) return Status::Ok();
+    if (Status st = check_prefill_common(fn, t_rows, q_heads, kv_heads, head_dim, q_bf16, out_bf16); !st.ok())
+        return st;
+    if (hist_len < 0) return bad(fn, "hist_len < 0");
+    if (int64_t(hist_len) + t_rows > int64_t(INT32_MAX)) return bad(fn, "hist_len + t_rows overflows int32");
+    if (ring_cap == 0u || ring_cap < window) return bad(fn, "ring_cap must be >= window and > 0");
+    if (k_chunk_bf16 == nullptr || v_chunk_bf16 == nullptr || k_ring_bf16 == nullptr || v_ring_bf16 == nullptr)
+        return bad(fn, "null K / V pointer");
+    if (!aligned(k_chunk_bf16, 4u) || !aligned(v_chunk_bf16, 4u) || !aligned(k_ring_bf16, 4u) ||
+        !aligned(v_ring_bf16, 4u))
+        return bad(fn, "K / V pointers must be 4-byte aligned");
+    PrefillArgs a{};
+    a.q        = q_bf16;
+    a.k_chunk  = k_chunk_bf16;
+    a.v_chunk  = v_chunk_bf16;
+    a.k_ring   = k_ring_bf16;
+    a.v_ring   = v_ring_bf16;
+    a.out      = out_bf16;
+    a.T        = t_rows;
+    a.base     = hist_len;
+    a.q_heads  = q_heads;
+    a.kv_heads = kv_heads;
+    a.ring_cap = ring_cap;
+    a.window   = window;
+    a.scale    = softmax_scale;
+    const dim3 grid((t_rows + kPQ - 1u) / kPQ, q_heads);
+    mg_prefill_attn_kernel<false><<<grid, kPThreads, 0, stream>>>(a);
+    return launch_status(fn);
+}
+
+Status mg_prefill_full_attn(cudaStream_t stream, const uint16_t* q_bf16, const MgPagedKv& kv, uint16_t* out_bf16,
+                            uint32_t t_rows, int32_t pos0, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim,
+                            float softmax_scale) {
+    constexpr const char* fn = "mg_prefill_full_attn";
+    if (t_rows == 0u) return Status::Ok();
+    if (Status st = check_prefill_common(fn, t_rows, q_heads, kv_heads, head_dim, q_bf16, out_bf16); !st.ok())
+        return st;
+    if (pos0 < 0) return bad(fn, "pos0 < 0");
+    if (int64_t(pos0) + t_rows > int64_t(INT32_MAX)) return bad(fn, "pos0 + t_rows overflows int32");
+    if (kv.kv_dtype == KVDtype::FP4_E2M1_G16) return unsupported(fn, "FP4_E2M1_G16 KV is a reserved hook");
+    if (kv.kv_dtype != KVDtype::BF16) return unsupported(fn, "kv_dtype must be BF16");
+    if (kv.k_scale != nullptr || kv.v_scale != nullptr) return bad(fn, "BF16 pool takes no k_scale / v_scale");
+    if (kv.k_pool == nullptr || kv.v_pool == nullptr || kv.block_table == nullptr) return bad(fn, "null pool / table");
+    if (kv.page_tokens == 0u || kv.num_pages == 0u || kv.max_blocks == 0u) return bad(fn, "empty pool geometry");
+    if (!aligned(kv.k_pool, 4u) || !aligned(kv.v_pool, 4u)) return bad(fn, "K / V pools must be 4-byte aligned");
+    PrefillArgs a{};
+    a.q        = q_bf16;
+    a.kv       = kv;
+    a.out      = out_bf16;
+    a.T        = t_rows;
+    a.base     = pos0;
+    a.q_heads  = q_heads;
+    a.kv_heads = kv_heads;
+    a.ring_cap = 1u;
+    a.window   = 0u;
+    a.scale    = softmax_scale;
+    const dim3 grid((t_rows + kPQ - 1u) / kPQ, q_heads);
+    mg_prefill_attn_kernel<true><<<grid, kPThreads, 0, stream>>>(a);
+    return launch_status(fn);
+}
+
+} // namespace stator::muse_glimmer::kernels
