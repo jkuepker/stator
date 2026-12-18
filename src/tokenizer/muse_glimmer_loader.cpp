@@ -119,7 +119,10 @@ public:
             return Status::Err(ErrorCode::FormatError, "Muse-Glimmer tokenizer.json model.type must be BPE");
         }
         bool ignore_merges = false;
-        (void)model["ignore_merges"].get_bool().get(ignore_merges);
+        bool im_val = false;
+        if (model["ignore_merges"].get_bool().get(im_val) == simdjson::SUCCESS) {
+            ignore_merges = im_val;
+        }
         simdjson::dom::array merges_arr;
         const bool has_merges = model["merges"].get_array().get(merges_arr) == simdjson::SUCCESS;
         if (!has_merges && !ignore_merges) {

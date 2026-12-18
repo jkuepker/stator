@@ -620,7 +620,15 @@ struct MuseGlimmerEngine::Impl {
             }
         }
         float* full = logits_full(n).dev_ptr<float>();
-        return kn::mg_logit_softcap_exact(s, full, DType::F32, full, n, V, mc.output_multiplier, mc.final_logit_softcap);
+        if (mc.final_logit_softcap > 0.0f) {
+            return kn::mg_logit_softcap_exact(s, full, DType::F32, full, n, V, mc.output_multiplier,
+                                              mc.final_logit_softcap);
+        }
+        if (mc.output_multiplier != 1.0f) {
+            return Status::Err(ErrorCode::Unsupported,
+                               "muse_glimmer: non-unit output_multiplier requires final_logit_softcap > 0");
+        }
+        return Status::Ok();
     }
 
     Status enqueue_exact(uint32_t slot, uint32_t R, Head head) {
@@ -907,6 +915,10 @@ struct MuseGlimmerEngine::Impl {
 
     // One decode step: anchor a.toks.back() at P = seq_len. Emits one token. `logits_out` (debug) receives [V].
     Status decode_step(Active& a, std::vector<float>* logits_out = nullptr) {
+        if (remaining(a) == 0u) {
+            finish(a, FinishReason::Length, {});
+            return Status::Ok();
+        }
         MgSlotState& st = *slots[a.slot];
         const uint32_t P = st.cursor.seq_len;
         const int32_t anchor = a.toks.back();
@@ -1445,8 +1457,10 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     I.pt = I.cfg.kv_page_tokens > 0u ? I.cfg.kv_page_tokens : kv_page_tokens;
     I.odt = I.tp ? DType::F32 : DType::BF16;
     I.sm_scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(mc.head_dim)));
-    if (I.cfg.max_model_len == 0u || I.cfg.max_model_len > mc.max_position_embeddings) {
-        I.cfg.max_model_len = std::min<uint32_t>(std::max<uint32_t>(I.cfg.max_model_len, 1u), mc.max_position_embeddings);
+    if (I.cfg.max_model_len == 0u) {
+        I.cfg.max_model_len = std::min<uint32_t>(65536u, mc.max_position_embeddings);
+    } else if (I.cfg.max_model_len > mc.max_position_embeddings) {
+        I.cfg.max_model_len = mc.max_position_embeddings;
     }
     I.max_blocks = (I.cfg.max_model_len + I.pt - 1u) / I.pt;
     I.chunk_rows = std::clamp<uint32_t>(I.cfg.prefill_chunk, kRows, kMaxChunk);

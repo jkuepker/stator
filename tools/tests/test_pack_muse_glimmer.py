@@ -376,6 +376,23 @@ class PackerTests(unittest.TestCase):
             self.assertEqual(df.read_bundle_header(out).model_family, 4)
             self.assertEqual(pk.main([str(Path(tmp) / "nope"), "-o", str(out)]), 2)
 
+    def test_json_meta_geometry_roundtrip(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "c"
+            make_checkpoint(root, 7)
+            out = Path(tmp) / "g.stator"
+            pk.pack(root, out)
+            hdr = df.read_bundle_header(out)
+            with out.open("rb") as f:
+                f.seek(hdr.json_meta_offset)
+                meta = json.loads(f.read(hdr.json_meta_bytes))
+            for key in ("vocab_size", "hidden_size", "num_attention_heads", "num_key_value_heads",
+                        "head_dim", "sliding_window", "intermediate_size", "dflash_mask_token_id"):
+                self.assertIn(key, meta, f"missing json_meta key {key}")
+            self.assertEqual(meta["num_layers"], L)
+            self.assertEqual(meta["dflash_mask_token_id"], 201818)
+
 
 if __name__ == "__main__":
     unittest.main()
