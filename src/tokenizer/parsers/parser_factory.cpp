@@ -74,7 +74,7 @@ std::unique_ptr<ReasoningStreamParser> ReasoningStreamParser::create(const Token
         case TokenizerKind::DeepSeekV41HfJson:
             return create_deepseek_v41_reasoning_parser(tokenizer, starts_in_reasoning);
         case TokenizerKind::MuseGlimmerHfJson:
-            break;
+            return create_muse_glimmer_reasoning_parser(tokenizer, starts_in_reasoning);
         case TokenizerKind::Unknown:
             break;
     }

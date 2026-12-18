@@ -87,6 +87,27 @@ Status create_deepseek_v41_chat_template(const Tokenizer& tokenizer, std::unique
 std::unique_ptr<ReasoningStreamParser> create_deepseek_v41_reasoning_parser(const Tokenizer& tokenizer,
                                                                             bool starts_in_reasoning);
 
+// Muse-Glimmer-1.5 (`src/tokenizer/muse_glimmer_loader.cpp`, `TokenizerKind::MuseGlimmerHfJson`): `path` is a directory
+// holding `tokenizer.json` (also probed under `<path>/tokenizer/`) or the `.json` file itself. Byte-level BPE with the
+// o200k `Split` pre-tokenizer and `ignore_merges` semantics (whole-pre-token vocab hit first, then rank-merge); every
+// `added_tokens` entry is split out of the BPE ranks and recognised by `encode(…, allow_special=true)`. `encode` never
+// adds BOS/EOS (the chat template emits `<|begin_of_text|>` itself). `require_canonical_vocab` enforces the shipped
+// 202,048-id vocabulary and the contract's control ids; synthetic fixtures pass false. Target of `Tokenizer::load`.
+Status load_muse_glimmer_tokenizer(const std::string& path,
+                                   std::unique_ptr<Tokenizer>* out,
+                                   bool require_canonical_vocab = true);
+
+// Muse-Glimmer `glimmer_1_5` chat template (`templates/muse_glimmer_template.cpp`) bound to `tokenizer` (which must
+// outlive the renderer). Fails with InvalidArgument if a protocol literal is missing from `tokenizer`.
+Status create_muse_glimmer_chat_template(const Tokenizer& tokenizer, std::unique_ptr<ChatTemplateRenderer>* out);
+
+// Muse-Glimmer streaming `to=self` / `to=user` / `to=commentary` / `<atem:function_calls>` parser
+// (`parsers/muse_glimmer_parser.cpp`) bound to `tokenizer` (which must outlive the parser). `starts_in_reasoning` = the
+// stream starts directly inside a `to=self` message body (no header); otherwise it starts at a message header. Never
+// nullptr. The returned object also implements `detail::ByteFeedable`.
+std::unique_ptr<ReasoningStreamParser> create_muse_glimmer_reasoning_parser(const Tokenizer& tokenizer,
+                                                                            bool starts_in_reasoning);
+
 namespace detail {
 
 // ============================================================================
