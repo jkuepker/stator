@@ -3,10 +3,12 @@
 // plus a micro-benchmark on the TP = 1 / TP = 2 Muse-Glimmer-1.5 decode shapes.
 //
 //   The reference "r16" below is mg_nvfp4_w4a16_r16_mma run in passes of <= 16 rows (single m16 tile only), so every
-//   R = 17..32 check (dual-m16 pass, weights streamed once) is against an independent 2-chunk reference; the direct
-//   r16 call at R = 17..32 (its own dual-m16 path) is checked against it too.
-//   * mg_nvfp4_w4a16_single_mma == r16 (BF16 / F32, ldo / ldx padding, every tiling incl. K % 128 tails, rows 37 =
-//     32 + 5 passes vs 16 + 16 + 5); R-row == 1-row for R in {1, 2, 3, 7, 8, 9, 15, 16, 17, 24, 32}
+//   R = 17..32 check (dual-m16 pass) and R = 33..64 check (quad-m16 kM64 pass, weights streamed once) is against an
+//   independent <= 4-chunk reference; the direct r16 call at R = 17..64 (its own dual / quad-m16 path) is checked
+//   against it too.
+//   * mg_nvfp4_w4a16_single_mma == r16 (BF16 / F32, ldo / ldx padding, every tiling incl. K % 128 tails, rows 133 =
+//     64 + 64 + 5 passes vs 16-row passes); R-row == 1-row for R in {1, 2, 3, 7, 8, 9, 15, 16, 17, 24, 32, 33, 46, 48,
+//     60, 61, 64}
 //   * block scales: coalesced uint2 + quad-transpose path (K % 128 == 0, 8-byte aligned s_block) == per-lane u16
 //     fallback (the same scale bytes at a 2 / 4-byte aligned address) for r16, single, qkvg, gate_up_swiglu, lm_head
 //   * mg_nvfp4_qkvg_w4a16_mma == 4 x r16 (TP = 1: 4096 / 256, TP = 2: 2048 / 128, small odd shapes); R-row == 1-row
@@ -17,8 +19,9 @@
 //     all-NaN rows (id vocab_offset, NaN), all-zero rows (+-0 ties), every tiling (K split 8 / 4 / 2 / 1),
 //     vocab_offset; R-row == 1-row
 //   * guards (rows 0 no-op, Unsupported / InvalidArgument codes, nothing enqueued), resource audit (LOCAL 0)
-//   * micro-benchmark (informational): fused vs unfused at R = 1, 16 and 32 on TP = 1 and TP = 2 shapes (ms, GB/s),
-//     plus R = 32 single-pass vs two 16-row passes
+//   * micro-benchmark (informational): fused vs unfused at R = 1, 16, 32, 46, 61 and 64 on TP = 1 and TP = 2 shapes
+//     (ms, GB/s), R = 32 single-pass vs two 16-row passes, R > 32 single kM64 pass vs a 32 + (R - 32) split, and the
+//     +ms cost of R = 46 / 61 / 64 over R = 32 for qkvg, o_proj, gate_up_swiglu, mlp_down and lm_head+argmax
 //
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device.
 
@@ -33,6 +36,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <utility>
 #include <vector>
 
 using namespace stator;
@@ -118,8 +123,9 @@ bool st_ok(const Status& st, const char* what) {
     return st.ok();
 }
 
-const uint32_t kRs[] = {1u, 2u, 3u, 7u, 8u, 9u, 15u, 16u, 17u, 24u, 32u};
-constexpr uint32_t kXRows = kMgW4fMaxRows;  // 32: rows of every x / output test buffer
+const uint32_t kRs[] = {1u, 2u, 3u, 7u, 8u, 9u, 15u, 16u, 17u, 24u, 32u, 33u, 46u, 48u, 60u, 61u, 64u};
+constexpr uint32_t kXRows = kMgW4fPassRows;  // 64: rows of every x / output test buffer
+constexpr uint32_t kR32   = 2u * kMgMaxRows;  // 32: the dual-m16 pass (bench baseline row count)
 
 // Reference: mg_nvfp4_w4a16_r16_mma in passes of <= 16 rows (single m16 tile only, never the dual-m16 path).
 Status r16_by16(const uint16_t* x, const MgNvfp4Weight& w, void* out, DType dt, uint32_t R, uint32_t ldo = 0,
@@ -198,22 +204,22 @@ void test_single_case(uint32_t N, uint32_t K, uint32_t ldo_pad, uint32_t ldx_pad
     }
     report(all && ones && dual,
            "single N %u K %u ldo +%u ldx +%u: == r16 (<= 16-row passes) bitwise (BF16 / F32, padding untouched) %s, "
-           "r16 R 17..32 dual-m16 == 2 x 16-row r16 %s, R-row == 1-row (R <= 32) %s",
+           "r16 R 17..64 dual / quad-m16 == 16-row r16 passes %s, R-row == 1-row (R <= 64) %s",
            N, K, ldo_pad, ldx_pad, all ? "ok" : "MISMATCH", dual ? "ok" : "MISMATCH", ones ? "ok" : "MISMATCH");
 }
 
 void test_single_many_rows() {
-    const uint32_t N = 300, K = 256, T = 37;
+    const uint32_t N = 300, K = 256, T = 133;  // 64 + 64 + 5
     HostWeight     hw(N, K, 1.25f);
     DBuf<uint16_t> x(size_t(T) * K);
     for (size_t i = 0; i < x.n; ++i) x.p[i] = f2bf(float(g_rng.normal()));
     DBuf<float> a(size_t(T) * N), b(size_t(T) * N), c(size_t(T) * N);
-    const bool  ok = st_ok(mg_nvfp4_w4a16_r16_mma(g_s, x.p, hw.W, a.p, DType::F32, T), "r16 37") &&
-                    st_ok(mg_nvfp4_w4a16_single_mma(g_s, x.p, hw.W, b.p, DType::F32, T), "single 37") &&
-                    st_ok(r16_by16(x.p, hw.W, c.p, DType::F32, T), "r16 by 16 37") && sync_ok("single 37");
+    const bool  ok = st_ok(mg_nvfp4_w4a16_r16_mma(g_s, x.p, hw.W, a.p, DType::F32, T), "r16 133") &&
+                    st_ok(mg_nvfp4_w4a16_single_mma(g_s, x.p, hw.W, b.p, DType::F32, T), "single 133") &&
+                    st_ok(r16_by16(x.p, hw.W, c.p, DType::F32, T), "r16 by 16 133") && sync_ok("single 133");
     if (ok)
         report(std::memcmp(a.p, b.p, a.bytes()) == 0 && std::memcmp(a.p, c.p, a.bytes()) == 0,
-               "rows 37: single (32 + 5) == r16 (32 + 5) == r16 (16 + 16 + 5) bitwise");
+               "rows 133: single (64 + 64 + 5) == r16 (64 + 64 + 5) == r16 (8 x 16 + 5) bitwise");
 }
 
 // =====================================================================================================================
@@ -231,13 +237,13 @@ void test_scale_paths(uint32_t N, uint32_t K, uint32_t sb_off) {
     u2.s_block       = su2.p + sb_off;
     DBuf<uint16_t> x(size_t(kXRows) * K);
     fill_x(x.p, K, K);
-    const uint64_t wsb = mg_nvfp4_lm_head_argmax_workspace_bytes(N);
+    const uint64_t wsb = mg_nvfp4_lm_head_argmax_workspace_bytes(N, kXRows);
     DBuf<uint8_t>  ws(wsb);
     DBuf<float>    fa(size_t(kXRows) * N), fb(fa.n);
     DBuf<uint16_t> ha(size_t(kXRows) * N * 4u), hb(ha.n);
     DBuf<int32_t>  ia(kXRows), ib(kXRows);
     DBuf<float>    va(kXRows), vb(kXRows);
-    const uint32_t Rs[] = {1u, 5u, 16u, 17u, 32u};
+    const uint32_t Rs[] = {1u, 5u, 16u, 17u, 32u, 33u, 48u, 61u, 64u};
     bool           r16 = true, sgl = true, qkvg = true, swi = true, lmh = true, ok = true;
     for (const uint32_t R : Rs) {
         const size_t o = size_t(kXRows) * N;  // qkvg output slot stride
@@ -283,7 +289,7 @@ void test_scale_paths(uint32_t N, uint32_t K, uint32_t sb_off) {
     if (ok)
         report(r16 && sgl && qkvg && swi && lmh,
                "scale paths N %u K %u: coalesced uint2 == u16 fallback (s_block +%u) bitwise: r16 %s, single %s, "
-               "qkvg %s, gate_up_swiglu %s, lm_head %s (R 1 / 5 / 16 / 17 / 32)",
+               "qkvg %s, gate_up_swiglu %s, lm_head %s (R 1 / 5 / 16 / 17 / 32 / 33 / 48 / 61 / 64)",
                N, K, sb_off, r16 ? "ok" : "MISMATCH", sgl ? "ok" : "MISMATCH", qkvg ? "ok" : "MISMATCH",
                swi ? "ok" : "MISMATCH", lmh ? "ok" : "MISMATCH");
 }
@@ -333,7 +339,7 @@ void test_qkvg_case(uint32_t Nq, uint32_t Nkv, uint32_t K, uint32_t ldx_pad) {
     }
     if (ok)
         report(all && ones,
-               "qkvg q/gate %u k/v %u K %u ldx +%u: == 4 x r16 (<= 16-row passes) bitwise %s, R-row == 1-row (R <= 32) "
+               "qkvg q/gate %u k/v %u K %u ldx +%u: == 4 x r16 (<= 16-row passes) bitwise %s, R-row == 1-row (R <= 64) "
                "%s",
                Nq, Nkv, K, ldx_pad, all ? "ok" : "MISMATCH", ones ? "ok" : "MISMATCH");
 }
@@ -371,7 +377,7 @@ void test_swiglu_case(uint32_t N, uint32_t K, uint32_t ldo_pad, uint32_t ldx_pad
     if (ok)
         report(all && ones && pad,
                "gate_up_swiglu N %u K %u ldo +%u ldx +%u: == r16 -> r16 -> mg_swiglu_exact bitwise %s, R-row == 1-row "
-               "(R <= 32) %s, padding untouched %s",
+               "(R <= 64) %s, padding untouched %s",
                N, K, ldo_pad, ldx_pad, all ? "ok" : "MISMATCH", ones ? "ok" : "MISMATCH", pad ? "ok" : "WRITTEN");
 }
 
@@ -425,10 +431,15 @@ void test_lmhead_case(uint32_t N, uint32_t K, int32_t off, int mode) {
         const uint32_t nanrows[] = {5u, N / 2u};
         for (const uint32_t r : nanrows)
             if (r < N && std::find(hot.begin(), hot.end(), r) == hot.end()) hw.sb.p[size_t(r) * K / 16u] = 0x7Fu;
-        for (uint32_t c = 0; c < K; ++c) x.p[size_t(2) * K + c] = (c & 1u) != 0u ? 0x8000u : 0x0000u;
-        x.p[size_t(4) * K + K / 3u] = 0x7FC0u;
+        // +-0 rows 2 and 34 (tile 0 / tile 2), all-NaN rows 4 and 52 (tile 0 / tile 3 of a kM64 pass).
+        for (uint32_t c = 0; c < K; ++c) {
+            x.p[size_t(2) * K + c]  = (c & 1u) != 0u ? 0x8000u : 0x0000u;
+            x.p[size_t(34) * K + c] = (c & 1u) != 0u ? 0x0000u : 0x8000u;
+        }
+        x.p[size_t(4) * K + K / 3u]  = 0x7FC0u;
+        x.p[size_t(52) * K + K / 5u] = 0x7FC0u;
     }
-    const uint64_t ws_bytes = mg_nvfp4_lm_head_argmax_workspace_bytes(N);
+    const uint64_t ws_bytes = mg_nvfp4_lm_head_argmax_workspace_bytes(N, kXRows);
     DBuf<uint8_t>  ws(ws_bytes);
     DBuf<float>    logits(size_t(kXRows) * N);
     DBuf<int32_t>  id_ref(kXRows), id_got(kXRows), id_one(kXRows);
@@ -453,16 +464,17 @@ void test_lmhead_case(uint32_t N, uint32_t K, int32_t off, int mode) {
         if (mode == 1) {
             const int32_t want = off + int32_t(*std::min_element(hot.begin(), hot.end()));
             for (uint32_t t = 0; t < R; ++t) {
-                if (t == 2u || t == 4u) continue;
+                if (t == 2u || t == 4u || t == 34u || t == 52u) continue;
                 lowest = lowest && id_got.p[t] == want;
             }
             if (R > 4u) lowest = lowest && id_got.p[4] == off && std::isnan(v_got.p[4]);
+            if (R > 52u) lowest = lowest && id_got.p[52] == off && std::isnan(v_got.p[52]);
         }
     }
     if (ok)
         report(all && ones && lowest,
                "lm_head_argmax N %u K %u off %d mode %d: == mg_argmax_exact(r16 F32) ids + value bits %s, R-row == "
-               "1-row (R <= 32) %s%s",
+               "1-row (R <= 64) %s%s",
                N, K, off, mode, all ? "ok" : "MISMATCH", ones ? "ok" : "MISMATCH",
                mode == 1 ? (lowest ? ", exact ties -> lowest id, all-NaN row -> (offset, NaN) ok" : ", TIE-BREAK WRONG")
                          : "");
@@ -485,7 +497,7 @@ void test_guards() {
     const Status s4 = mg_nvfp4_w4a16_single_mma(g_s, x.p, W, x.p + 64, DType::BF16, 2);
     const Status s5 = mg_nvfp4_qkvg_w4a16_mma(g_s, x.p, W, W, W, W32, o.p, o.p + 1024, o.p + 2048, o.p + 3072, 1);
     const Status s6 = mg_nvfp4_gate_up_swiglu_w4a16_mma(g_s, x.p, W, W32, o.p, 1);
-    const Status s7 = mg_nvfp4_lm_head_argmax_w4a16_mma(g_s, x.p, W, ids.p, nullptr, 33, 0, ws.p, ws.bytes());
+    const Status s7 = mg_nvfp4_lm_head_argmax_w4a16_mma(g_s, x.p, W, ids.p, nullptr, 65, 0, ws.p, ws.bytes());
     const Status s8 = mg_nvfp4_lm_head_argmax_w4a16_mma(g_s, x.p, W, ids.p, nullptr, 1, 0, ws.p, 8);
     const Status s9 = mg_nvfp4_gate_up_swiglu_w4a16_mma(g_s, x.p, W, W, o.p, 2, 32);
     report(s0.ok() && s1.code == ErrorCode::Unsupported && s2.code == ErrorCode::Unsupported &&
@@ -494,27 +506,31 @@ void test_guards() {
                s7.code == ErrorCode::InvalidArgument && s8.code == ErrorCode::InvalidArgument &&
                s9.code == ErrorCode::InvalidArgument && sync_ok("guards"),
            "rows 0 no-op; K %% 32 / misaligned x / I32 out / q.n != gate.n / gate.n != up.n -> Unsupported; out "
-           "aliases x / lm_head rows 33 / short workspace / ldo < N -> InvalidArgument");
-    // lm_head: a workspace sized for 16 rows serves R <= 16 but not R = 17 (the [rows][G] partial layout).
+           "aliases x / lm_head rows 65 / short workspace / ldo < N -> InvalidArgument");
+    // lm_head: a workspace sized for 16 rows serves R <= 16 but not R = 17 (the [rows][G] partial layout); the default
+    // (32-row) workspace does not serve R = 33.
     DBuf<uint8_t> ws16(mg_nvfp4_lm_head_argmax_workspace_bytes(64u, 16u));
+    DBuf<uint8_t> ws32(mg_nvfp4_lm_head_argmax_workspace_bytes(64u));
     const Status  s10 = mg_nvfp4_lm_head_argmax_w4a16_mma(g_s, x.p, W, ids.p, nullptr, 17, 0, ws16.p, ws16.bytes());
-    report(s10.code == ErrorCode::InvalidArgument && sync_ok("guards ws16"),
-           "lm_head rows 17 with a 16-row workspace -> InvalidArgument");
+    const Status  s11 = mg_nvfp4_lm_head_argmax_w4a16_mma(g_s, x.p, W, ids.p, nullptr, 33, 0, ws32.p, ws32.bytes());
+    report(s10.code == ErrorCode::InvalidArgument && s11.code == ErrorCode::InvalidArgument && sync_ok("guards ws16"),
+           "lm_head rows 17 with a 16-row workspace / rows 33 with the default 32-row workspace -> InvalidArgument");
     report(mg_nvfp4_lm_head_argmax_workspace_bytes(101024u) == 8ull * 32u * 1579u &&
                mg_nvfp4_lm_head_argmax_workspace_bytes(202048u) == 8ull * 32u * 3157u &&
                mg_nvfp4_lm_head_argmax_workspace_bytes(101024u, 16u) == 8ull * 16u * 1579u &&
+               mg_nvfp4_lm_head_argmax_workspace_bytes(202048u, kMgW4fPassRows) == 8ull * 64u * 3157u &&
                mg_w4f_cfg_wn(9984u) == 4u && mg_w4f_cfg_wn(2048u) == 2u && mg_w4f_cfg_wn(128u) == 1u &&
-               mg_w4f_cfg_wn(12288u) == 8u && kMgW4fMaxRows == 32u,
-           "tiling / workspace helpers (lm_head TP=2 1579 CTAs, TP=1 3157; 32-row default workspace)");
+               mg_w4f_cfg_wn(12288u) == 8u && kMgW4fMaxRows == 32u && kMgW4fPassRows == 64u,
+           "tiling / workspace helpers (lm_head TP=2 1579 CTAs, TP=1 3157; 32-row default workspace, 64-row passes)");
 }
 
 void test_attrs() {
     section("kernel resource audit");
     uint32_t     lb = 0, regs = 0, nk = 0;
     const Status st = mg_decode_fused_kernel_attrs_for_test(&lb, &regs, &nk);
-    report(st.ok() && lb == 0u && nk == 18u,
-           "mg_decode_fused_kernel_attrs_for_test: %u kernels (want 18 = 14 fused + 4 r16 dual-m16), max "
-           "localSizeBytes %u (want 0), max regs %u%s%s",
+    report(st.ok() && lb == 0u && nk == 26u,
+           "mg_decode_fused_kernel_attrs_for_test: %u kernels (want 26 = 14 fused + 4 fused quad-m16 + 4 r16 dual-m16 "
+           "+ 4 r16 quad-m16), max localSizeBytes %u (want 0), max regs %u%s%s",
            nk, lb, regs, st.ok() ? "" : " -- ", st.ok() ? "" : st.message.c_str());
 }
 
@@ -576,7 +592,8 @@ void bench() {
            cudaMalloc(reinterpret_cast<void**>(&b.t1), size_t(kXRows) * kMgInterSize * 2u) == cudaSuccess &&
            cudaMalloc(reinterpret_cast<void**>(&b.t2), size_t(kXRows) * kMgInterSize * 2u) == cudaSuccess &&
            cudaMalloc(reinterpret_cast<void**>(&b.t3), size_t(kXRows) * kMgInterSize * 2u) == cudaSuccess &&
-           cudaMalloc(reinterpret_cast<void**>(&b.ws), mg_nvfp4_lm_head_argmax_workspace_bytes(Vmax)) == cudaSuccess &&
+           cudaMalloc(reinterpret_cast<void**>(&b.ws), mg_nvfp4_lm_head_argmax_workspace_bytes(Vmax, kXRows)) ==
+               cudaSuccess &&
            cudaMalloc(reinterpret_cast<void**>(&b.ids), 4u * kXRows) == cudaSuccess &&
            cudaMalloc(reinterpret_cast<void**>(&b.vals), 4u * kXRows) == cudaSuccess &&
            cudaEventCreate(&b.e0) == cudaSuccess && cudaEventCreate(&b.e1) == cudaSuccess;
@@ -595,7 +612,22 @@ void bench() {
     };
     const Tp       tps[2] = {{"TP=1", 32u, 2u, kMgInterSize, kMgVocabSize}, {"TP=2", 16u, 1u, kMgInterSize / 2u,
                                                                          kMgVocabSize / 2u}};
-    const uint32_t Rs[3]  = {1u, 16u, 32u};
+    const uint32_t Rs[6]  = {1u, 16u, 32u, 46u, 61u, 64u};
+    // +ms cost of R = 46 / 61 / 64 (one kM64 pass) over R = 32 (one dual-m16 pass), per (TP, op).
+    std::vector<std::pair<std::string, double>> r32_ms;
+    auto track = [&](const char* tpn, const char* what, uint32_t R, double ms) {
+        if (!b.ok) return;
+        const std::string key = std::string(tpn) + " " + what;
+        if (R == kR32) {
+            r32_ms.emplace_back(key, ms);
+            return;
+        }
+        if (R < kR32) return;
+        for (const auto& e : r32_ms)
+            if (e.first == key && e.second > 0.0)
+                std::printf("    [%s] %-30s R %2u vs R 32: %+8.4f ms (%+6.1f%%)\n", tpn, what, R, ms - e.second,
+                            100.0 * (ms - e.second) / e.second);
+    };
     for (const Tp& tp : tps) {
         const uint32_t Nq = tp.qh * 128u, Nkv = tp.kvh * 128u, I = tp.inter, V = tp.vocab;
         // Disjoint weight regions (byte offsets in units of the packed array; scales follow at offset / 8).
@@ -625,11 +657,26 @@ void bench() {
                 const double bytes =
                     2.0 * wbytes(Nq, K) + 2.0 * wbytes(Nkv, K) + xb + double(R) * (2.0 * Nq + 2.0 * Nkv) * 2.0;
                 if (b.ok) bench_line(tp.name, "qkvg", R, "4 x r16", base, fused, bytes);
-                if (R == kXRows) {  // one dual-m16 pass vs two 16-row passes
+                track(tp.name, "qkvg fused", R, fused);
+                if (R > kR32) {  // one quad-m16 pass vs a dual-m16 pass + a (R - 32)-row pass
+                    const double split = b.time_ms(
+                        [&]() {
+                            Status s = mg_nvfp4_qkvg_w4a16_mma(g_s, b.x, wq, wk, wv, wg, b.t0, b.t1, b.t2, b.t3, kR32);
+                            if (s.ok())
+                                s = mg_nvfp4_qkvg_w4a16_mma(g_s, b.x + size_t(kR32) * K, wq, wk, wv, wg,
+                                                            b.t0 + size_t(kR32) * Nq, b.t1 + size_t(kR32) * Nkv,
+                                                            b.t2 + size_t(kR32) * Nkv, b.t3 + size_t(kR32) * Nq,
+                                                            R - kR32);
+                            return s;
+                        },
+                        50);
+                    if (b.ok) bench_line(tp.name, "qkvg", R, "32 + rest fused", split, fused, bytes);
+                }
+                if (R == kR32) {  // one dual-m16 pass vs two 16-row passes
                     const double two = b.time_ms(
                         [&]() {
                             Status s = Status::Ok();
-                            for (uint32_t r0 = 0; r0 < kXRows && s.ok(); r0 += kMgMaxRows)
+                            for (uint32_t r0 = 0; r0 < kR32 && s.ok(); r0 += kMgMaxRows)
                                 s = mg_nvfp4_qkvg_w4a16_mma(g_s, b.x + size_t(r0) * K, wq, wk, wv, wg,
                                                             b.t0 + size_t(r0) * Nq, b.t1 + size_t(r0) * Nkv,
                                                             b.t2 + size_t(r0) * Nkv, b.t3 + size_t(r0) * Nq,
@@ -654,11 +701,24 @@ void bench() {
                     b.time_ms([&]() { return mg_nvfp4_gate_up_swiglu_w4a16_mma(g_s, b.x, wgate, wup, b.t2, R); }, 50);
                 const double bytes = 2.0 * wbytes(I, K) + xb + double(R) * I * 2.0;
                 if (b.ok) bench_line(tp.name, "gate_up_swiglu", R, "2 x r16 + swiglu", base, fused, bytes);
-                if (R == kXRows) {
+                track(tp.name, "gate_up_swiglu fused", R, fused);
+                if (R > kR32) {
+                    const double split = b.time_ms(
+                        [&]() {
+                            Status s = mg_nvfp4_gate_up_swiglu_w4a16_mma(g_s, b.x, wgate, wup, b.t2, kR32);
+                            if (s.ok())
+                                s = mg_nvfp4_gate_up_swiglu_w4a16_mma(g_s, b.x + size_t(kR32) * K, wgate, wup,
+                                                                      b.t2 + size_t(kR32) * I, R - kR32);
+                            return s;
+                        },
+                        50);
+                    if (b.ok) bench_line(tp.name, "gate_up_swiglu", R, "32 + rest fused", split, fused, bytes);
+                }
+                if (R == kR32) {
                     const double two = b.time_ms(
                         [&]() {
                             Status s = Status::Ok();
-                            for (uint32_t r0 = 0; r0 < kXRows && s.ok(); r0 += kMgMaxRows)
+                            for (uint32_t r0 = 0; r0 < kR32 && s.ok(); r0 += kMgMaxRows)
                                 s = mg_nvfp4_gate_up_swiglu_w4a16_mma(g_s, b.x + size_t(r0) * K, wgate, wup,
                                                                       b.t2 + size_t(r0) * I, kMgMaxRows);
                             return s;
@@ -669,7 +729,7 @@ void bench() {
             }
             // lm_head + argmax
             {
-                const uint64_t wsb  = mg_nvfp4_lm_head_argmax_workspace_bytes(V);
+                const uint64_t wsb  = mg_nvfp4_lm_head_argmax_workspace_bytes(V, kXRows);
                 const double   base = b.time_ms(
                     [&]() {
                         Status s = mg_nvfp4_w4a16_r16_mma(g_s, b.x, wl, b.out, DType::F32, R);
@@ -683,11 +743,27 @@ void bench() {
                 if (b.ok)
                     bench_line(tp.name, "lm_head+argmax", R, "r16 F32 + argmax", base, fused,
                                wbytes(V, K) + xb + double(R) * 8.0);
-                if (R == kXRows) {
+                track(tp.name, "lm_head+argmax fused", R, fused);
+                if (R > kR32) {
+                    const double split = b.time_ms(
+                        [&]() {
+                            Status s =
+                                mg_nvfp4_lm_head_argmax_w4a16_mma(g_s, b.x, wl, b.ids, b.vals, kR32, 0, b.ws, wsb);
+                            if (s.ok())
+                                s = mg_nvfp4_lm_head_argmax_w4a16_mma(g_s, b.x + size_t(kR32) * K, wl, b.ids + kR32,
+                                                                      b.vals + kR32, R - kR32, 0, b.ws, wsb);
+                            return s;
+                        },
+                        10);
+                    if (b.ok)
+                        bench_line(tp.name, "lm_head+argmax", R, "32 + rest fused", split, fused,
+                                   wbytes(V, K) + xb + double(R) * 8.0);
+                }
+                if (R == kR32) {
                     const double two = b.time_ms(
                         [&]() {
                             Status s = Status::Ok();
-                            for (uint32_t r0 = 0; r0 < kXRows && s.ok(); r0 += kMgMaxRows)
+                            for (uint32_t r0 = 0; r0 < kR32 && s.ok(); r0 += kMgMaxRows)
                                 s = mg_nvfp4_lm_head_argmax_w4a16_mma(g_s, b.x + size_t(r0) * K, wl, b.ids + r0,
                                                                       b.vals + r0, kMgMaxRows, 0, b.ws, wsb);
                             return s;
@@ -733,7 +809,38 @@ void bench() {
                 const double bytes =
                     wbytes(sgl.w->n, sgl.w->k) + double(R) * sgl.w->k * 2.0 + double(R) * sgl.w->n * es;
                 if (b.ok) bench_line(tp.name, label, R, "r16", base, fused, bytes);
-                if (R == kXRows) {  // r16 / single: one dual-m16 pass vs two 16-row passes of the same launcher
+                {
+                    const std::string kr = std::string(sgl.name) + " r16";
+                    const std::string ks = std::string(sgl.name) + " fused";
+                    track(tp.name, kr.c_str(), R, base);
+                    track(tp.name, ks.c_str(), R, fused);
+                }
+                if (R > kR32) {  // r16 / single: one quad-m16 pass vs a dual-m16 pass + a (R - 32)-row pass
+                    const size_t ob = size_t(kR32) * sgl.w->n * (sgl.dt == DType::F32 ? 4u : 2u);
+                    const double split_r16 = b.time_ms(
+                        [&]() {
+                            Status s = mg_nvfp4_w4a16_r16_mma(g_s, b.x, *sgl.w, o16, sgl.dt, kR32);
+                            if (s.ok())
+                                s = mg_nvfp4_w4a16_r16_mma(g_s, b.x + size_t(kR32) * sgl.w->k, *sgl.w,
+                                                           static_cast<uint8_t*>(b.out) + ob, sgl.dt, R - kR32);
+                            return s;
+                        },
+                        it);
+                    const double split_sgl = b.time_ms(
+                        [&]() {
+                            Status s = mg_nvfp4_w4a16_single_mma(g_s, b.x, *sgl.w, o16, sgl.dt, kR32);
+                            if (s.ok())
+                                s = mg_nvfp4_w4a16_single_mma(g_s, b.x + size_t(kR32) * sgl.w->k, *sgl.w,
+                                                              static_cast<uint8_t*>(b.out) + ob, sgl.dt, R - kR32);
+                            return s;
+                        },
+                        it);
+                    if (b.ok) {
+                        bench_line(tp.name, label, R, "32 + rest r16", split_r16, base, bytes);
+                        bench_line(tp.name, label, R, "32 + rest single", split_sgl, fused, bytes);
+                    }
+                }
+                if (R == kR32) {  // r16 / single: one dual-m16 pass vs two 16-row passes of the same launcher
                     const size_t ob = size_t(kMgMaxRows) * sgl.w->n * (sgl.dt == DType::F32 ? 4u : 2u);
                     const double two_r16 = b.time_ms(
                         [&]() {
@@ -768,7 +875,7 @@ void bench() {
     for (void* p : bufs)
         if (p != nullptr) (void)cudaFree(p);
     (void)cudaGetLastError();
-    if (have) report(ran, "fused decode micro-benchmark ran (TP=1 / TP=2 shapes, R in {1, 16, 32})");
+    if (have) report(ran, "fused decode micro-benchmark ran (TP=1 / TP=2 shapes, R in {1, 16, 32, 46, 61, 64})");
 }
 
 } // namespace

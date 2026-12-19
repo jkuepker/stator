@@ -6,8 +6,12 @@
 //   C0 tiling helpers: kWN * kWK == 8, kWN monotone in N, CTAs exactly cover N, workspace == 8 * 16 * CTAs; rollback
 //      env names + mg_env_flag_set ("" / "0" / unset => off, anything else => on)
 // GPU properties (exit 77 when no CUDA device and the CPU properties passed; min(trials, 12) each):
-//   F1 single_mma: BITWISE == mg_nvfp4_w4a16_r16_mma (every tiling, K % 128 tails, ldo / ldx padding, BF16 / F32,
-//      edge E2M1 / E4M3 codes) and R-row == R 1-row launches (memcmp), R = 1..16
+//   Rows: half the trials draw R = 1..16, half R = 17..64 (dual-m16 and quad-m16 kM64 passes; 33 / 46 / 48 / 60 / 61 /
+//   64 favoured). The bitwise reference "r16" is mg_nvfp4_w4a16_r16_mma run in passes of <= 16 rows (single m16 tile
+//   only), so the R > 16 paths are checked against an independent chain; mg_nvfp4_gemv_exact (rows <= 16) runs in
+//   16-row chunks.
+//   F1 single_mma: BITWISE == r16 and == a direct mg_nvfp4_w4a16_r16_mma call (every tiling, K % 128 tails, ldo / ldx
+//      padding, BF16 / F32, edge E2M1 / E4M3 codes) and R-row == R 1-row launches (memcmp)
 //   F2 qkvg: BITWISE == 4 x r16 (BF16) and R-row == 1-row; numerical parity vs mg_nvfp4_gemv_exact (FP64 bound)
 //   F3 gate_up_swiglu: BITWISE == r16(gate) -> r16(up) -> mg_swiglu_exact and R-row == 1-row; numerical parity of the
 //      fused output AND of the exact chain (gemv_exact -> gemv_exact -> mg_swiglu_exact) vs FP64 silu(g) * u
@@ -233,6 +237,54 @@ void ref_dot(const WBuf& w, const uint16_t* xh, uint32_t ldx, uint32_t t, uint32
     *ref = s * w.W.scalar_scale;
     *mag = m * std::fabs(double(w.W.scalar_scale));
 }
+// Bitwise reference: mg_nvfp4_w4a16_r16_mma in passes of <= 16 rows (single m16 tile only — never the dual / quad-m16
+// paths under test). out [R, ldo] (ldo == 0 => N), x [R, ldx] (ldx == 0 => K).
+Status r16_by16(const uint16_t* x, const MgNvfp4Weight& w, void* out, DType dt, uint32_t R, uint32_t ldo = 0,
+                uint32_t ldx = 0) {
+    const uint64_t lo = ldo == 0u ? w.n : ldo;
+    const uint64_t lx = ldx == 0u ? w.k : ldx;
+    const uint64_t es = dt == DType::F32 ? 4u : 2u;
+    for (uint32_t r0 = 0; r0 < R; r0 += kMgMaxRows) {
+        const uint32_t n = std::min(kMgMaxRows, R - r0);
+        const Status   s =
+            mg_nvfp4_w4a16_r16_mma(st(), x + r0 * lx, w, static_cast<uint8_t*>(out) + r0 * lo * es, dt, n, ldo, ldx);
+        if (!s.ok()) return s;
+    }
+    return Status::Ok();
+}
+
+// mg_nvfp4_gemv_exact (rows <= 16 per call) over R dense rows, in 16-row chunks (its rows-exact contract => same bits).
+Status gemv_exact_by16(const uint16_t* x, const MgNvfp4Weight& w, void* out, DType dt, uint32_t R) {
+    const uint64_t es = dt == DType::F32 ? 4u : 2u;
+    for (uint32_t r0 = 0; r0 < R; r0 += kMgMaxRows) {
+        const uint32_t n = std::min(kMgMaxRows, R - r0);
+        const Status   s = mg_nvfp4_gemv_exact(st(), x + uint64_t(r0) * w.k, w,
+                                               static_cast<uint8_t*>(out) + uint64_t(r0) * w.n * es, dt, n);
+        if (!s.ok()) return s;
+    }
+    return Status::Ok();
+}
+
+// R for the bitwise properties: half 1..16 (single m16), half 17..64 (dual / quad m16, kM64 edges favoured).
+uint32_t pick_rows(prop::Rng& r) {
+    static const uint32_t kBig[] = {17u, 24u, 32u, 33u, 46u, 48u, 60u, 61u, 64u};
+    if (r.chance(1, 2)) return uint32_t(r.range(1, kMgMaxRows));
+    return r.chance(1, 2) ? pick(r, kBig) : uint32_t(r.range(kMgMaxRows + 1u, kMgW4fPassRows));
+}
+
+// Keep R * (n0 + n1) * K <= budget: re-pick K from `ks` (as before), then fall back to the smallest K and halve N.
+template <size_t M>
+void fit_budget(prop::Rng& r, uint32_t R, uint32_t* n0, uint32_t* n1, uint32_t* k, const uint32_t (&ks)[M],
+                uint64_t budget) {
+    auto cost = [&]() { return uint64_t(R) * (uint64_t(*n0) + (n1 != nullptr ? *n1 : 0u)) * *k; };
+    for (int i = 0; i < 16 && cost() > budget; ++i) *k = pick(r, ks);
+    if (cost() > budget) *k = ks[0];
+    while (cost() > budget && (*n0 > 1u || (n1 != nullptr && *n1 > 1u))) {
+        *n0 = std::max(1u, *n0 / 2u);
+        if (n1 != nullptr) *n1 = std::max(1u, *n1 / 2u);
+    }
+}
+
 // FP32 tensor-core / CUDA-core accumulation bound (loose, == prop_mg_kernels G9) for one GEMV output.
 double acc_tol(double mag, uint32_t K) { return mag * (1e-6 + double(K) * 1.2e-7) + 1e-30; }
 
@@ -246,16 +298,19 @@ bool g_single(const GIn& in, std::string* why) {
     const uint64_t es  = f32 ? 4u : 2u;
     const DType    dt  = f32 ? DType::F32 : DType::BF16;
     WBuf           w;
-    HBuf           x, o1, o2, o3;
+    HBuf           x, o1, o2, o3, o4;
     if (!make_weight(r, N, K, unif(r, 0.01f, 2.0f), in.g, &w) || !alloc(uint64_t(R) * ldx * 2u, &x) ||
-        !alloc(uint64_t(R) * ldo * es, &o1) || !alloc(uint64_t(R) * ldo * es, &o2) || !alloc(uint64_t(R) * ldo * es, &o3))
+        !alloc(uint64_t(R) * ldo * es, &o1) || !alloc(uint64_t(R) * ldo * es, &o2) ||
+        !alloc(uint64_t(R) * ldo * es, &o3) || !alloc(uint64_t(R) * ldo * es, &o4))
         return *why = "alloc", false;
     fill_x(r, x.h<uint16_t>(), R, K, ldx, false);
     std::memset(o1.h<uint8_t>(), 0xA5, size_t(o1.bytes));
     std::memset(o2.h<uint8_t>(), 0xA5, size_t(o2.bytes));
     std::memset(o3.h<uint8_t>(), 0xA5, size_t(o3.bytes));
-    if (!ok_or(mg_nvfp4_w4a16_r16_mma(st(), x.d<const uint16_t>(), w.W, o1.d<void>(), dt, R, ldo, ldx), why) ||
-        !ok_or(mg_nvfp4_w4a16_single_mma(st(), x.d<const uint16_t>(), w.W, o2.d<void>(), dt, R, ldo, ldx), why))
+    std::memset(o4.h<uint8_t>(), 0xA5, size_t(o4.bytes));
+    if (!ok_or(r16_by16(x.d<const uint16_t>(), w.W, o1.d<void>(), dt, R, ldo, ldx), why) ||
+        !ok_or(mg_nvfp4_w4a16_single_mma(st(), x.d<const uint16_t>(), w.W, o2.d<void>(), dt, R, ldo, ldx), why) ||
+        !ok_or(mg_nvfp4_w4a16_r16_mma(st(), x.d<const uint16_t>(), w.W, o4.d<void>(), dt, R, ldo, ldx), why))
         return false;
     for (uint32_t t = 0; t < R; ++t)
         if (!ok_or(mg_nvfp4_w4a16_single_mma(st(), x.d<const uint16_t>() + uint64_t(t) * ldx, w.W,
@@ -263,7 +318,8 @@ bool g_single(const GIn& in, std::string* why) {
                    why))
             return false;
     if (!sync(why)) return false;
-    if (!same(o1, o2)) return *why = "single != r16 (bitwise)", false;
+    if (!same(o1, o2)) return *why = "single != r16 16-row passes (bitwise)", false;
+    if (!same(o1, o4)) return *why = "r16 R-row pass != r16 16-row passes (bitwise)", false;
     if (!same(o2, o3)) return *why = "R-row != 1-row launches (bitwise)", false;
     return true;
 }
@@ -288,8 +344,7 @@ bool g_qkvg(const GIn& in, std::string* why) {
     fill_x(r, xh, R, K, ldx, false);
     const uint16_t* xd = x.d<const uint16_t>();
     for (uint32_t i = 0; i < 4u; ++i)
-        if (!ok_or(mg_nvfp4_w4a16_r16_mma(st(), xd, w[i].W, ref[i].d<void>(), DType::BF16, R, 0, ldx), why))
-            return false;
+        if (!ok_or(r16_by16(xd, w[i].W, ref[i].d<void>(), DType::BF16, R, 0, ldx), why)) return false;
     if (!ok_or(mg_nvfp4_qkvg_w4a16_mma(st(), xd, w[0].W, w[1].W, w[2].W, w[3].W, got[0].d<uint16_t>(),
                                        got[1].d<uint16_t>(), got[2].d<uint16_t>(), got[3].d<uint16_t>(), R, ldx),
                why))
@@ -304,7 +359,7 @@ bool g_qkvg(const GIn& in, std::string* why) {
     const bool dense = ldx == K;  // mg_nvfp4_gemv_exact takes dense x
     if (dense)
         for (uint32_t i = 0; i < 4u; ++i)
-            if (!ok_or(mg_nvfp4_gemv_exact(st(), xd, w[i].W, ex[i].d<void>(), DType::BF16, R), why)) return false;
+            if (!ok_or(gemv_exact_by16(xd, w[i].W, ex[i].d<void>(), DType::BF16, R), why)) return false;
     if (!sync(why)) return false;
     static const char* kName[4] = {"q", "k", "v", "gate"};
     for (uint32_t i = 0; i < 4u; ++i) {
@@ -351,8 +406,8 @@ bool g_swiglu(const GIn& in, std::string* why) {
     std::memset(got.h<uint8_t>(), 0xA5, size_t(got.bytes));
     std::memset(one.h<uint8_t>(), 0xA5, size_t(one.bytes));
     const uint16_t* xd = x.d<const uint16_t>();
-    if (!ok_or(mg_nvfp4_w4a16_r16_mma(st(), xd, wg.W, mg.d<void>(), DType::BF16, R, 0, ldx), why) ||
-        !ok_or(mg_nvfp4_w4a16_r16_mma(st(), xd, wu.W, mu.d<void>(), DType::BF16, R, 0, ldx), why) ||
+    if (!ok_or(r16_by16(xd, wg.W, mg.d<void>(), DType::BF16, R, 0, ldx), why) ||
+        !ok_or(r16_by16(xd, wu.W, mu.d<void>(), DType::BF16, R, 0, ldx), why) ||
         !ok_or(mg_swiglu_exact(st(), mg.d<const uint16_t>(), mu.d<const uint16_t>(), ref.d<uint16_t>(), R, N), why) ||
         !ok_or(mg_nvfp4_gate_up_swiglu_w4a16_mma(st(), xd, wg.W, wu.W, got.d<uint16_t>(), R, ldo, ldx), why))
         return false;
@@ -363,8 +418,8 @@ bool g_swiglu(const GIn& in, std::string* why) {
             return false;
     const bool dense = ldx == K;
     if (dense &&
-        (!ok_or(mg_nvfp4_gemv_exact(st(), xd, wg.W, eg.d<void>(), DType::BF16, R), why) ||
-         !ok_or(mg_nvfp4_gemv_exact(st(), xd, wu.W, eu.d<void>(), DType::BF16, R), why) ||
+        (!ok_or(gemv_exact_by16(xd, wg.W, eg.d<void>(), DType::BF16, R), why) ||
+         !ok_or(gemv_exact_by16(xd, wu.W, eu.d<void>(), DType::BF16, R), why) ||
          !ok_or(mg_swiglu_exact(st(), eg.d<const uint16_t>(), eu.d<const uint16_t>(), eo.d<uint16_t>(), R, N), why)))
         return false;
     if (!sync(why)) return false;
@@ -407,7 +462,7 @@ bool g_lmhead(const GIn& in, std::string* why) {
     const int32_t  off = int32_t(in.d);
     WBuf           w;
     HBuf           x, lg, ws, i1, v1, i2, v2, i3, v3, le, ie, ve;
-    const uint64_t wsb = mg_nvfp4_lm_head_argmax_workspace_bytes(N);
+    const uint64_t wsb = mg_nvfp4_lm_head_argmax_workspace_bytes(N, R);
     if (!make_weight(r, N, K, unif(r, 0.05f, 1.0f), mode == 1u ? 0u : uint32_t(r.below(2)), &w) ||
         !alloc(uint64_t(R) * K * 2u, &x) || !alloc(uint64_t(R) * N * 4u, &lg) || !alloc(wsb, &ws) ||
         !alloc(R * 4u, &i1) || !alloc(R * 4u, &v1) || !alloc(R * 4u, &i2) || !alloc(R * 4u, &v2) ||
@@ -444,12 +499,12 @@ bool g_lmhead(const GIn& in, std::string* why) {
     std::memset(i2.h<uint8_t>(), 0xA5, size_t(i2.bytes));
     std::memset(v2.h<uint8_t>(), 0xA5, size_t(v2.bytes));
     const uint16_t* xd = x.d<const uint16_t>();
-    if (!ok_or(mg_nvfp4_w4a16_r16_mma(st(), xd, w.W, lg.d<void>(), DType::F32, R), why) ||
+    if (!ok_or(r16_by16(xd, w.W, lg.d<void>(), DType::F32, R), why) ||
         !ok_or(mg_argmax_exact(st(), lg.d<const void>(), DType::F32, i1.d<int32_t>(), v1.d<float>(), R, N, off), why) ||
         !ok_or(mg_nvfp4_lm_head_argmax_w4a16_mma(st(), xd, w.W, i2.d<int32_t>(), v2.d<float>(), R, off,
                                                  ws.d<void>(), wsb),
                why) ||
-        !ok_or(mg_nvfp4_gemv_exact(st(), xd, w.W, le.d<void>(), DType::F32, R), why) ||
+        !ok_or(gemv_exact_by16(xd, w.W, le.d<void>(), DType::F32, R), why) ||
         !ok_or(mg_argmax_exact(st(), le.d<const void>(), DType::F32, ie.d<int32_t>(), ve.d<float>(), R, N, off), why))
         return false;
     for (uint32_t t = 0; t < R; ++t)
@@ -550,7 +605,7 @@ bool gpu_props(const prop::Config& base) {
               [](prop::Rng& r) {
                   GIn in;
                   in.seed = r.next_u64();
-                  in.a    = uint32_t(r.range(1, kMgMaxRows));
+                  in.a    = pick_rows(r);
                   switch (r.below(4)) {
                       case 0: in.b = uint32_t(r.range(1, 9)); break;
                       case 1: in.b = uint32_t(r.range(1, 300)); break;
@@ -558,7 +613,7 @@ bool gpu_props(const prop::Config& base) {
                       default: in.b = uint32_t(r.range(12280, 12420)); break;
                   }
                   in.c = pick(r, kK);
-                  while (uint64_t(in.a) * in.b * in.c > (uint64_t(1) << 26)) in.c = pick(r, kKs);
+                  fit_budget(r, in.a, &in.b, nullptr, &in.c, kKs, uint64_t(1) << 26);
                   in.d = uint32_t(r.below(2));
                   in.e = uint32_t(r.below(4));
                   in.f = r.chance(1, 2) ? 0u : 8u * uint32_t(r.range(1, 3));
@@ -575,11 +630,11 @@ bool gpu_props(const prop::Config& base) {
                   static const uint32_t kKv[] = {128, 256, 24, 8, 1000};
                   GIn                   in;
                   in.seed = r.next_u64();
-                  in.a    = uint32_t(r.range(1, kMgMaxRows));
+                  in.a    = pick_rows(r);
                   in.b    = r.chance(1, 3) ? uint32_t(r.range(1, 400)) : pick(r, kQ);
                   in.d    = r.chance(1, 3) ? uint32_t(r.range(1, 200)) : pick(r, kKv);
                   in.c    = pick(r, kK);
-                  while (uint64_t(in.a) * (in.b + in.d) * in.c > (uint64_t(1) << 24)) in.c = pick(r, kKs);
+                  fit_budget(r, in.a, &in.b, &in.d, &in.c, kKs, uint64_t(1) << 24);
                   in.f = r.chance(2, 3) ? 0u : 8u * uint32_t(r.range(1, 2));
                   return in;
               },
@@ -591,14 +646,15 @@ bool gpu_props(const prop::Config& base) {
               [](prop::Rng& r) {
                   GIn in;
                   in.seed = r.next_u64();
-                  in.a    = uint32_t(r.range(1, kMgMaxRows));
+                  in.a    = pick_rows(r);
                   switch (r.below(3)) {
                       case 0: in.b = uint32_t(r.range(1, 300)); break;
                       case 1: in.b = pick(r, kN); break;
                       default: in.b = uint32_t(r.range(12280, 12420)); break;
                   }
                   in.c = pick(r, kK);
-                  while (uint64_t(in.a) * in.b * in.c > (uint64_t(1) << 24)) in.c = pick(r, kKs);
+                  // 2^25: keeps the 8x1 tiling (N >= 12288) at R = 64 with the smallest K.
+                  fit_budget(r, in.a, &in.b, nullptr, &in.c, kKs, uint64_t(1) << 25);
                   in.e = uint32_t(r.below(4));
                   in.f = r.chance(2, 3) ? 0u : 8u * uint32_t(r.range(1, 2));
                   return in;
@@ -612,7 +668,7 @@ bool gpu_props(const prop::Config& base) {
                   static const uint32_t kOff[] = {0u, 101024u, 7u};
                   GIn                   in;
                   in.seed = r.next_u64();
-                  in.a    = uint32_t(r.range(1, kMgMaxRows));
+                  in.a    = pick_rows(r);
                   switch (r.below(4)) {
                       case 0: in.b = uint32_t(r.range(1, 100)); break;
                       case 1: in.b = uint32_t(r.range(700, 1200)); break;   // 2x4

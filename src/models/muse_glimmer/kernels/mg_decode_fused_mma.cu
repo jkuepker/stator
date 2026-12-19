@@ -22,6 +22,11 @@
 //                    same lanes => same bits (see mg_mma.cu "Block scales").
 //   * kEpi         : Store (BF16 / F32 out), SwiGLU (kP = 2: gate, up -> silu(g) * u, BF16 out), Argmax (kP = 1:
 //                    per-CTA (value, id) partials; mg_w4f_argmax_final_kernel reduces them per row).
+// R = 33..64 runs a SEPARATE kernel, mg_w4f_m64_kernel<kEpi, kP, kD> (quad m16, kM64): same segment / chunk / scale
+// / K-split / epilogue arithmetic with FOUR accumulator tiles; every own chunk's weights are decoded ONCE into the B
+// fragments of its 8 MMA steps and fed to every live tile, whose x fragments (rows 16 t + g, 16 t + g + 8) are loaded
+// right before its MMAs, and the K-split partials go tile by tile through ONE tile-sized shared buffer. The R <= 32
+// kernels above are untouched.
 // Each CTA belongs to one "segment" (a weight pair / single weight with its own N and (kWN, kWK) = tiling of
 // mg_nvfp4_w4a16_r16_mma for that N), so one launch can mix q / gate CTAs with k / v CTAs. Per n8 tile the arithmetic
 // is EXACTLY mg_mma.cu's mg_nvfp4_w4a16_mma_kernel<kWN, kWK> (fragment layout, chunk -> warp map, step order, the
@@ -51,6 +56,8 @@ namespace detail {
 // mg_mma.cu: the dual-m16 (R = 17..32) mg_nvfp4_w4a16_r16_mma kernels (audited here, outside mg_kernel_attrs_for_test's
 // fixed kernel count).
 uint32_t mg_mma_m32_kernel_fns(const void** out, uint32_t cap) noexcept;
+// mg_mma.cu: the quad-m16 (R = 33..64) mg_nvfp4_w4a16_r16_mma kernels (audited here as well).
+uint32_t mg_mma_m64_kernel_fns(const void** out, uint32_t cap) noexcept;
 } // namespace detail
 
 namespace {
@@ -254,7 +261,7 @@ struct FArgs {
     const uint16_t* x;
     uint32_t        ldx;
     uint32_t        K;
-    uint32_t        R;        // 1..32 (17..32 only with kM32)
+    uint32_t        R;        // 1..64 (17..32 only with kM32, 33..64 only with mg_w4f_m64_kernel)
     uint32_t        nseg;     // 1 or 2 (CTAs >= seg1.cta0 belong to seg1)
     int             out_f32;  // kEpiStore: 1 => F32 outputs, 0 => BF16
     FSeg            seg0;
@@ -605,6 +612,252 @@ __global__ void mg_w4f_kernel(const FArgs a) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Quad-m16 (kM64, R = 33..64) fused kernel — weights streamed / decoded ONCE for up to 64 rows
+// ---------------------------------------------------------------------------------------------------------------------
+constexpr uint32_t kM64Tiles = 4;  // m16 tiles (rows 16 tt .. 16 tt + 15)
+
+// Weight prefetch depth of the kM64 kernel: no x ring (x fragments are loaded tile by tile right before the MMAs), so
+// the register budget goes to 4 (kP = 1: 16 floats) / 8 (kP = 2: 32 floats) accumulator tiles + decoded B fragments.
+constexpr uint32_t w4f_m64_depth(uint32_t p) { return p == 1u ? 3u : 2u; }
+
+// One chunk's weight uint4 + u16 scale pair -> B fragments of MMA steps 0..7 (b[4 q + 0, 1] = step 2 q, b[4 q + 2, 3]
+// = step 2 q + 1) — exactly the per-q w4_decode8 of w4f_compute, done once for all tiles.
+__device__ __forceinline__ void w4f_decode_chunk(const uint4& wq, uint32_t s, uint32_t (&b)[16]) {
+    const uint32_t e0 = w4_e4m3_bf16(s & 0xFFu);
+    const uint32_t e1 = w4_e4m3_bf16((s >> 8) & 0xFFu);
+    const uint32_t s0 = e0 | (e0 << 16);
+    const uint32_t s1 = e1 | (e1 << 16);
+    w4_decode8(wq.x, s0, b + 0);
+    w4_decode8(wq.y, s0, b + 4);
+    w4_decode8(wq.z, s1, b + 8);
+    w4_decode8(wq.w, s1, b + 12);
+}
+
+// grid = sum of the segments' CTAs, 256 threads, R = 33..64 (any R <= 64 is correct). Per tile tt the MMA operands,
+// the step / chunk order and the K-split reduction are those of mg_w4f_kernel on x + 16 tt ldx => BITWISE equal.
+template <int kEpi, uint32_t kP, uint32_t kD>
+__launch_bounds__(kThreads, 1)
+__global__ void mg_w4f_m64_kernel(const FArgs a) {
+    static_assert(kP == 1u || kP == 2u, "1 or 2 tiles per warp");
+    static_assert(kEpi != kEpiSwiglu || kP == 2u, "SwiGLU pairs gate + up");
+    static_assert(kEpi != kEpiArgmax || kP == 1u, "argmax runs on one weight");
+    static_assert(kD >= 1u, "prefetch depth");
+    constexpr uint32_t kT = kM64Tiles;
+    // ONE tile's K-split partials (reused tile after tile): <= 7 KB.
+    __shared__ __align__(16) float red[kRedSlots * kP * 128u];
+
+    const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    const bool     sg     = a.nseg > 1u && blockIdx.x >= a.seg1.cta0;
+    const uint32_t N      = sg ? a.seg1.N : a.seg0.N;
+    const uint32_t wn_cnt = sg ? a.seg1.wn : a.seg0.wn;
+    const uint32_t wk_cnt = 8u / wn_cnt;
+    const uint32_t cta    = blockIdx.x - (sg ? a.seg1.cta0 : a.seg0.cta0);
+    const uint32_t wn = warp % wn_cnt, wk = warp / wn_cnt;
+    const uint32_t n0 = cta * (8u * wn_cnt) + 8u * wn;
+    const uint32_t n  = n0 + g;
+    const bool     n_ok = n < N;
+    const uint32_t K = a.K, C = (K + kChunk - 1u) / kChunk, R = a.R;
+    const uint32_t nt = (R + 15u) / 16u;  // live m16 tiles (CTA-uniform)
+
+    WPtr<kP>       P;
+    const uint64_t nr = n_ok ? n : 0u;
+    P.w[0] = reinterpret_cast<const uint4*>((sg ? a.seg1.w0 : a.seg0.w0) + nr * (K / 2u));
+    P.s[0] = reinterpret_cast<const uint16_t*>((sg ? a.seg1.s0 : a.seg0.s0) + nr * (K / 16u));
+    if constexpr (kP == 2u) {
+        P.w[1] = reinterpret_cast<const uint4*>((sg ? a.seg1.w1 : a.seg0.w1) + nr * (K / 2u));
+        P.s[1] = reinterpret_cast<const uint16_t*>((sg ? a.seg1.s1 : a.seg0.s1) + nr * (K / 16u));
+    }
+    const uint4*   xv  = reinterpret_cast<const uint4*>(a.x);  // row r, chunk c, lane t, q: r ldx4 + 16 c + 4 t + q
+    const uint64_t ld4 = a.ldx / 8u;
+    uintptr_t      sa  = 0u;
+#pragma unroll
+    for (uint32_t p = 0; p < kP; ++p) sa |= reinterpret_cast<uintptr_t>(P.s[p]);
+    const bool s8 = (K % kChunk) == 0u && (sa & 7u) == 0u;
+
+    float acc[kT][kP][4];
+#pragma unroll
+    for (uint32_t tt = 0; tt < kT; ++tt) {
+#pragma unroll
+        for (uint32_t p = 0; p < kP; ++p) acc[tt][p][0] = acc[tt][p][1] = acc[tt][p][2] = acc[tt][p][3] = 0.0f;
+    }
+
+    const uint32_t nmy = wk < C ? (C - wk + wk_cnt - 1u) / wk_cnt : 0u;
+    WSt<kP>        ring[kD];
+#pragma unroll
+    for (uint32_t d = 0; d < kD; ++d) w4f_wload(ring[d], P, n_ok, wk + d * wk_cnt, t, C, K);
+    uint2 sraw[kP], sgrp[kP];
+    w4f_sload<kP>(sraw, P, n_ok, s8, wk, wk_cnt, 0u, t, C, K);
+#pragma unroll
+    for (uint32_t p = 0; p < kP; ++p) sgrp[p] = make_uint2(0u, 0u);
+    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+    for (uint32_t i0 = 0; i0 < nmy; i0 += kD) {
+#pragma unroll
+        for (uint32_t d = 0; d < kD; ++d) {
+            const uint32_t i = i0 + d;
+            if (i < nmy) {  // warp-uniform
+                const uint32_t c = wk + i * wk_cnt;
+                if ((i & 3u) == 0u) {  // warp-uniform: new scale group (all 32 lanes shuffle)
+#pragma unroll
+                    for (uint32_t p = 0; p < kP; ++p) sgrp[p] = s8 ? w4_scale_xpose(sraw[p], t) : sraw[p];
+                    w4f_sload<kP>(sraw, P, n_ok, s8, wk, wk_cnt, i + 4u, t, C, K);  // 4 own chunks ahead
+                }
+                uint32_t bq[kP][16];  // decoded ONCE, fed to every live tile
+#pragma unroll
+                for (uint32_t p = 0; p < kP; ++p)
+                    w4f_decode_chunk(ring[d].w[p], w4_group_scale(sgrp[p], i & 3u), bq[p]);
+                w4f_wload(ring[d], P, n_ok, c + kD * wk_cnt, t, C, K);  // refill: kD chunks ahead
+                const bool     seg = c * kChunk + 32u * t < K;          // lane's 32 elements exist (c < C here)
+                const uint64_t xo  = 16u * uint64_t(c) + 4u * t;
+#pragma unroll
+                for (uint32_t tt = 0; tt < kT; ++tt) {
+                    if (tt < nt) {  // CTA-uniform
+                        const uint32_t ra = 16u * tt + g, rb = ra + 8u;
+                        const bool     oa = seg && ra < R, ob = seg && rb < R;
+                        uint4          xa[4], xb[4];  // A rows 16 tt + g / 16 tt + g + 8 (L1 / L2 resident)
+#pragma unroll
+                        for (uint32_t q = 0; q < 4u; ++q) {
+                            xa[q] = oa ? __ldg(xv + uint64_t(ra) * ld4 + xo + q) : z;
+                            xb[q] = ob ? __ldg(xv + uint64_t(rb) * ld4 + xo + q) : z;
+                        }
+#pragma unroll
+                        for (uint32_t p = 0; p < kP; ++p) {
+#pragma unroll
+                            for (uint32_t q = 0; q < 4u; ++q) {
+                                mma_bf16(acc[tt][p], xa[q].x, xb[q].x, xa[q].y, xb[q].y, bq[p][4u * q],
+                                         bq[p][4u * q + 1u]);  // step 2q
+                                mma_bf16(acc[tt][p], xa[q].z, xb[q].z, xa[q].w, xb[q].w, bq[p][4u * q + 2u],
+                                         bq[p][4u * q + 3u]);  // step 2q + 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fixed-order K reduction (acc_0 + p_1 + p_2 + ..., non-ftz) tile by tile through ONE tile-sized buffer.
+    if (wk_cnt > 1u) {  // CTA-uniform
+#pragma unroll
+        for (uint32_t tt = 0; tt < kT; ++tt) {
+            if (tt < nt) {  // CTA-uniform: every thread reaches both barriers
+                if (wk != 0u) {
+#pragma unroll
+                    for (uint32_t p = 0; p < kP; ++p) {
+                        float* q = red + (((wk - 1u) * wn_cnt + wn) * kP + p) * 128u + lane * 4u;
+                        *reinterpret_cast<float4*>(q) =
+                            make_float4(acc[tt][p][0], acc[tt][p][1], acc[tt][p][2], acc[tt][p][3]);
+                    }
+                }
+                __syncthreads();
+                if (wk == 0u) {
+                    for (uint32_t j = 1; j < wk_cnt; ++j) {
+#pragma unroll
+                        for (uint32_t p = 0; p < kP; ++p) {
+                            const float4 v = *reinterpret_cast<const float4*>(
+                                red + (((j - 1u) * wn_cnt + wn) * kP + p) * 128u + lane * 4u);
+                            acc[tt][p][0] = w4_add_rn(acc[tt][p][0], v.x);
+                            acc[tt][p][1] = w4_add_rn(acc[tt][p][1], v.y);
+                            acc[tt][p][2] = w4_add_rn(acc[tt][p][2], v.z);
+                            acc[tt][p][3] = w4_add_rn(acc[tt][p][3], v.w);
+                        }
+                    }
+                }
+                __syncthreads();  // buffer free for the next tile
+            }
+        }
+    }
+    const bool live = wk == 0u;
+
+    if constexpr (kEpi == kEpiStore || kEpi == kEpiSwiglu) {
+        const uint32_t ldo = sg ? a.seg1.ldo : a.seg0.ldo;
+        void* const    o0  = sg ? a.seg1.o0 : a.seg0.o0;
+        const float    sc0 = sg ? a.seg1.sc0 : a.seg0.sc0;
+        if (live) {
+#pragma unroll
+            for (uint32_t tt = 0; tt < kT; ++tt) {
+#pragma unroll
+                for (uint32_t i = 0; i < 4u; ++i) {
+                    const uint32_t r  = 16u * tt + (i < 2u ? g : g + 8u);
+                    const uint32_t cn = n0 + 2u * t + (i & 1u);
+                    if (r < R && cn < N) {
+                        const uint64_t o = uint64_t(r) * ldo + cn;
+                        if constexpr (kEpi == kEpiSwiglu) {
+                            const float    sc1 = sg ? a.seg1.sc1 : a.seg0.sc1;
+                            const uint16_t gb  = f2bf(w4_mul_rn(acc[tt][0][i], sc0));
+                            const uint16_t ub  = f2bf(w4_mul_rn(acc[tt][kP - 1u][i], sc1));
+                            static_cast<uint16_t*>(o0)[o] = w4f_swiglu(gb, ub);
+                        } else {
+#pragma unroll
+                            for (uint32_t p = 0; p < kP; ++p) {
+                                void* const op = p == 0u ? o0 : (sg ? a.seg1.o1 : a.seg0.o1);
+                                const float y =
+                                    w4_mul_rn(acc[tt][p][i], p == 0u ? sc0 : (sg ? a.seg1.sc1 : a.seg0.sc1));
+                                if (a.out_f32 != 0) static_cast<float*>(op)[o] = y;
+                                else static_cast<uint16_t*>(op)[o] = f2bf(y);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if constexpr (kEpi == kEpiArgmax) {
+        constexpr uint32_t  kAmRows = 16u * kT;  // 64 rows per CTA partial table
+        __shared__ uint32_t am_v[8u * kAmRows];
+        __shared__ int32_t  am_i[8u * kAmRows];
+        const float         sc0 = a.seg0.sc0;
+        uint32_t            bv[2u * kT];  // slot s = rows 16 (s >> 1) + g + 8 (s & 1)
+        int32_t             bi[2u * kT];
+#pragma unroll
+        for (uint32_t s = 0; s < 2u * kT; ++s) {
+            bv[s] = kNoneBits;
+            bi[s] = kNoId;
+        }
+#pragma unroll
+        for (uint32_t tt = 0; tt < kT; ++tt) {
+#pragma unroll
+            for (uint32_t i = 0; i < 4u; ++i) {
+                const uint32_t s  = 2u * tt + (i < 2u ? 0u : 1u);
+                const uint32_t r  = 16u * tt + (i < 2u ? g : g + 8u);
+                const uint32_t cn = n0 + 2u * t + (i & 1u);
+                if (live && r < R && cn < N) {
+                    const uint32_t yb = __float_as_uint(w4_mul_rn(acc[tt][0][i], sc0));  // == the r16 F32 logit bits
+                    if (!am_is_nan(yb)) am_take(yb, int32_t(cn), &bv[s], &bi[s]);
+                }
+            }
+        }
+#pragma unroll
+        for (int off = 1; off <= 2; off <<= 1) {
+#pragma unroll
+            for (uint32_t s = 0; s < 2u * kT; ++s) {
+                const uint32_t ov = __shfl_xor_sync(0xFFFFFFFFu, bv[s], off);
+                const int32_t  oi = __shfl_xor_sync(0xFFFFFFFFu, bi[s], off);
+                am_take(ov, oi, &bv[s], &bi[s]);
+            }
+        }
+        if (live && t == 0u) {
+#pragma unroll
+            for (uint32_t s = 0; s < 2u * kT; ++s) {
+                const uint32_t row       = 16u * (s >> 1) + g + 8u * (s & 1u);
+                am_v[wn * kAmRows + row] = bv[s];
+                am_i[wn * kAmRows + row] = bi[s];
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x < R) {
+            const uint32_t row = threadIdx.x;
+            uint32_t       v   = kNoneBits;
+            int32_t        id  = kNoId;
+            for (uint32_t w = 0; w < wn_cnt; ++w) am_take(am_v[w * kAmRows + row], am_i[w * kAmRows + row], &v, &id);
+            a.pv[uint64_t(row) * a.G + blockIdx.x] = v;
+            a.pi[uint64_t(row) * a.G + blockIdx.x] = id;
+        }
+    }
+}
+
 // Per-row reduction of the CTA partials: grid rows, 256 threads. Same "none" semantics as mg_argmax_exact.
 constexpr uint32_t kFinThreads = 256;
 __global__ void mg_w4f_argmax_final_kernel(const uint32_t* __restrict__ pv, const int32_t* __restrict__ pi,
@@ -654,8 +907,10 @@ void w4f_launch(cudaStream_t st, const FArgs& a, uint32_t grid) {
         mg_w4f_kernel<kEpi, kP, w4f_depth(kP, true, false), true, false><<<grid, kThreads, 0, st>>>(a);
     } else if (a.R <= kMgMaxRows) {
         mg_w4f_kernel<kEpi, kP, w4f_depth(kP, false, false), false, false><<<grid, kThreads, 0, st>>>(a);
-    } else {  // 17..32 rows: dual m16, weights streamed once
+    } else if (a.R <= kMgW4fMaxRows) {  // 17..32 rows: dual m16, weights streamed once
         mg_w4f_kernel<kEpi, kP, w4f_depth(kP, false, true), false, true><<<grid, kThreads, 0, st>>>(a);
+    } else {  // 33..64 rows: quad m16 (kM64), weights streamed once
+        mg_w4f_m64_kernel<kEpi, kP, w4f_m64_depth(kP)><<<grid, kThreads, 0, st>>>(a);
     }
 }
 
@@ -717,9 +972,9 @@ Status mg_nvfp4_w4a16_single_mma(cudaStream_t stream, const uint16_t* x_bf16, co
     a.nseg    = 1u;
     a.out_f32 = out_dtype == DType::F32 ? 1 : 0;
     const uint32_t grid = mg_w4f_ctas(w.n);
-    for (uint32_t r0 = 0; r0 < rows; r0 += kMgW4fMaxRows) {
+    for (uint32_t r0 = 0; r0 < rows; r0 += kMgW4fPassRows) {
         a.x    = x_bf16 + uint64_t(r0) * ldx;
-        a.R    = std::min(kMgW4fMaxRows, rows - r0);
+        a.R    = std::min(kMgW4fPassRows, rows - r0);
         a.seg0 = make_seg(w, nullptr, static_cast<uint8_t*>(out) + uint64_t(r0) * ldo * es, nullptr, ldo, 0u);
         w4f_launch<kEpiStore, 1u>(stream, a, grid);
         if (Status s = launch_status(fn); !s.ok()) return s;
@@ -756,9 +1011,9 @@ Status mg_nvfp4_qkvg_w4a16_mma(cudaStream_t stream, const uint16_t* x_bf16, cons
     a.nseg    = 2u;
     a.out_f32 = 0;
     const uint32_t c0 = mg_w4f_ctas(wq.n), c1 = mg_w4f_ctas(wk.n);
-    for (uint32_t r0 = 0; r0 < rows; r0 += kMgW4fMaxRows) {
+    for (uint32_t r0 = 0; r0 < rows; r0 += kMgW4fPassRows) {
         a.x    = x_bf16 + uint64_t(r0) * ldx;
-        a.R    = std::min(kMgW4fMaxRows, rows - r0);
+        a.R    = std::min(kMgW4fPassRows, rows - r0);
         a.seg0 = make_seg(wq, &wg, q_out_bf16 + uint64_t(r0) * wq.n, g_out_bf16 + uint64_t(r0) * wg.n, wq.n, 0u);
         a.seg1 = make_seg(wk, &wv, k_out_bf16 + uint64_t(r0) * wk.n, v_out_bf16 + uint64_t(r0) * wv.n, wk.n, c0);
         w4f_launch<kEpiStore, 2u>(stream, a, c0 + c1);
@@ -790,9 +1045,9 @@ Status mg_nvfp4_gate_up_swiglu_w4a16_mma(cudaStream_t stream, const uint16_t* x_
     a.nseg    = 1u;
     a.out_f32 = 0;
     const uint32_t grid = mg_w4f_ctas(w_gate.n);
-    for (uint32_t r0 = 0; r0 < rows; r0 += kMgW4fMaxRows) {
+    for (uint32_t r0 = 0; r0 < rows; r0 += kMgW4fPassRows) {
         a.x    = x_bf16 + uint64_t(r0) * ldx;
-        a.R    = std::min(kMgW4fMaxRows, rows - r0);
+        a.R    = std::min(kMgW4fPassRows, rows - r0);
         a.seg0 = make_seg(w_gate, &w_up, out_bf16 + uint64_t(r0) * ldo, nullptr, ldo, 0u);
         w4f_launch<kEpiSwiglu, 2u>(stream, a, grid);
         if (Status s = launch_status(fn); !s.ok()) return s;
@@ -806,7 +1061,7 @@ Status mg_nvfp4_lm_head_argmax_w4a16_mma(cudaStream_t stream, const uint16_t* x_
                                          uint32_t ldx) {
     constexpr const char* fn = "mg_nvfp4_lm_head_argmax_w4a16_mma";
     if (rows == 0u) return Status::Ok();
-    if (rows > kMgW4fMaxRows) return bad(fn, "rows > kMgW4fMaxRows (32)");
+    if (rows > kMgW4fPassRows) return bad(fn, "rows > kMgW4fPassRows (64)");
     if (x_bf16 == nullptr || out_ids_i32 == nullptr || workspace == nullptr) return bad(fn, "null pointer");
     if (ldx == 0u) ldx = w.k;
     if (Status s = check_weight(fn, x_bf16, w, ldx); !s.ok()) return s;
@@ -851,8 +1106,9 @@ Status mg_decode_fused_swiglu_epilogue_for_test(cudaStream_t stream, const uint1
 Status mg_decode_fused_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels) {
     constexpr const char* fn = "mg_decode_fused_kernel_attrs_for_test";
     if (max_local_bytes == nullptr || max_regs == nullptr || num_kernels == nullptr) return bad(fn, "null out");
-    // 14 kernels of this TU + the 4 dual-m16 mg_nvfp4_w4a16_r16_mma kernels of mg_mma.cu = 18.
-    const void* fns[18] = {
+    // 14 + 4 quad-m16 kernels of this TU + the 4 dual-m16 and 4 quad-m16 mg_nvfp4_w4a16_r16_mma kernels of mg_mma.cu
+    // = 26.
+    const void* fns[26] = {
         reinterpret_cast<const void*>(&mg_w4f_kernel<kEpiStore, 1u, w4f_depth(1u, false, false), false, false>),
         reinterpret_cast<const void*>(&mg_w4f_kernel<kEpiStore, 1u, w4f_depth(1u, true, false), true, false>),
         reinterpret_cast<const void*>(&mg_w4f_kernel<kEpiStore, 1u, w4f_depth(1u, false, true), false, true>),
@@ -867,9 +1123,16 @@ Status mg_decode_fused_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t
         reinterpret_cast<const void*>(&mg_w4f_kernel<kEpiArgmax, 1u, w4f_depth(1u, false, true), false, true>),
         reinterpret_cast<const void*>(&mg_w4f_argmax_final_kernel),
         reinterpret_cast<const void*>(&mg_w4f_swiglu_test_kernel),
+        reinterpret_cast<const void*>(&mg_w4f_m64_kernel<kEpiStore, 1u, w4f_m64_depth(1u)>),
+        reinterpret_cast<const void*>(&mg_w4f_m64_kernel<kEpiStore, 2u, w4f_m64_depth(2u)>),
+        reinterpret_cast<const void*>(&mg_w4f_m64_kernel<kEpiSwiglu, 2u, w4f_m64_depth(2u)>),
+        reinterpret_cast<const void*>(&mg_w4f_m64_kernel<kEpiArgmax, 1u, w4f_m64_depth(1u)>),
+        nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr,
     };
-    const uint32_t nfns = 14u + detail::mg_mma_m32_kernel_fns(fns + 14, 4u);
+    uint32_t nfns = 18u;
+    nfns += detail::mg_mma_m32_kernel_fns(fns + nfns, 4u);
+    nfns += detail::mg_mma_m64_kernel_fns(fns + nfns, 4u);
     uint32_t       mx_lb = 0u, mx_regs = 0u, count = 0u;
     for (uint32_t k = 0; k < nfns; ++k) {
         const void*        f = fns[k];
