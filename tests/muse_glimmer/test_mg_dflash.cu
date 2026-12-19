@@ -13,11 +13,16 @@
 //   * BF16 linear (bitwise host replica of the lane order) and the warp-MMA BF16 linear (vs FP64); W4A16 NVFP4 GEMV as
 //     the drafter uses it (R = 15 rows == 15 x R = 1 bitwise, vs FP64)
 //   * top-16 (NaN, ties -> lowest id, vocab offset) and the two-list TP merge — exact vs a host sort
+//   * fused W4A16 drafter kernels: Q|K|V (bitwise == 3 W4A16 GEMVs, every tiling, Q-absent ingest mode), gate + up +
+//     SwiGLU (<= 1 BF16 ulp vs W4A16 + mg_swiglu_exact), lm_head -> top-16 (bitwise == W4A16 F32 logits +
+//     mg_df_top16_exact for N >= 12288 incl. ties / NaN / two-level merge; consistent for small N / N < 16)
+//   * microbench at the real TP = 1 shapes (fused vs unfused; printed only) + the all-ties fused-head id order
 //   * candidate selector (softcapped candidate logits + codebook pair scores, chain from the anchor, d_params anchor)
 //   * spill audit: every mg_df_* / mg_dfm_* kernel has localSizeBytes == 0
 //   * drafter runtime on a synthetic 2-layer DFlash-2 checkpoint (U8 / F8_E4M3 / F32 / BF16 tensors, "model." prefix,
 //     two safetensors files): load, chunked ingest, propose (graphs on == off == repeated replays, bitwise), skip_to /
-//     ingest_append window rules, ingest refusals, suffix bypass.
+//     ingest_append window rules, ingest refusals, suffix bypass; fused paths on by default, and a fused-off drafter
+//     (STATOR_NO_MG_DFLASH_FUSED=1 + STATOR_NO_MG_DF_FUSED_HEAD=1) still proposes in-vocab chains.
 //
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device (the CPU section still runs and can fail with 1).
 
@@ -35,9 +40,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -547,6 +554,289 @@ void test_top16() {
     CHECK(!kn::mg_df_top16_exact(nullptr, dl.p, R, V, ld, off, scr.p, 16u, dids.p, dvals.p).ok());
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Fused W4A16 drafter kernels (mg_dflash_mma.cu) vs the unfused reference launchers
+// ---------------------------------------------------------------------------------------------------------------------
+struct NvW {
+    std::unique_ptr<Dev<uint8_t>> w, s;
+    kn::MgNvfp4Weight             v{};
+};
+NvW make_nvw(const std::vector<uint8_t>& wq, const std::vector<uint8_t>& ws, uint32_t N, uint32_t K, float s2) {
+    NvW o;
+    o.w = std::make_unique<Dev<uint8_t>>(wq.size());
+    o.s = std::make_unique<Dev<uint8_t>>(ws.size());
+    o.w->up(wq);
+    o.s->up(ws);
+    o.v.w            = o.w->p;
+    o.v.s_block      = o.s->p;
+    o.v.scalar_scale = s2;
+    o.v.n            = N;
+    o.v.k            = K;
+    return o;
+}
+void rand_nvfp4(Rng& r, uint32_t N, uint32_t K, std::vector<uint8_t>* wq, std::vector<uint8_t>* ws) {
+    wq->assign(size_t(N) * K / 2u, 0u);
+    ws->assign(size_t(N) * K / 16u, 0u);
+    for (auto& b : *wq) b = uint8_t(r.below(256));
+    for (auto& b : *ws) b = uint8_t(0x30u + r.below(9));
+}
+NvW rand_nvw(Rng& r, uint32_t N, uint32_t K, float s2) {
+    std::vector<uint8_t> wq, ws;
+    rand_nvfp4(r, N, K, &wq, &ws);
+    return make_nvw(wq, ws, N, K, s2);
+}
+
+// Q | K | V in one launch == three mg_nvfp4_w4a16_r16_mma(BF16) calls, BITWISE (every per-segment tiling: N >= 12288
+// (8, 1), >= 3072 (4, 2), >= 768 (2, 4), small (1, 8); N tails; R = 15 and R = 1; Q absent == context ingest).
+void test_fused_qkv() {
+    Rng            r(81);
+    const uint32_t K = 256;
+    struct Case {
+        uint32_t nq, nk, nv;
+    };
+    for (const Case cs : {Case{12296u, 3080u, 776u}, Case{0u, 100u, 136u}, Case{4096u, 1024u, 1024u}}) {
+        for (const uint32_t R : {15u, 1u}) {
+            const auto    x = rand_bf(r, size_t(R) * K, 1.0f);
+            Dev<uint16_t> dx(x.size());
+            dx.up(x);
+            const uint32_t ns[3] = {cs.nq, cs.nk, cs.nv};
+            NvW            w[3];
+            std::unique_ptr<Dev<uint16_t>> of[3], ou[3];
+            for (int i = 0; i < 3; ++i) {
+                if (ns[i] == 0u) continue;
+                w[i]  = rand_nvw(r, ns[i], K, 0.02f + 0.01f * float(i));
+                of[i] = std::make_unique<Dev<uint16_t>>(size_t(R) * ns[i]);
+                ou[i] = std::make_unique<Dev<uint16_t>>(size_t(R) * ns[i]);
+                CHECK_OK(kn::mg_nvfp4_w4a16_r16_mma(nullptr, dx.p, w[i].v, ou[i]->p, DType::BF16, R));
+            }
+            const kn::MgNvfp4Weight none{};
+            CHECK_OK(kn::mg_df_qkv_w4a16_mma(nullptr, dx.p, ns[0] ? w[0].v : none, ns[0] ? of[0]->p : nullptr,
+                                             w[1].v, of[1]->p, w[2].v, of[2]->p, R));
+            bool same = true;
+            for (int i = 0; i < 3; ++i) {
+                if (ns[i] != 0u) same = same && of[i]->down() == ou[i]->down();
+            }
+            CHECK(same);
+        }
+    }
+    // Refusals: mismatched K, aliasing, rows > 16.
+    NvW            a = rand_nvw(r, 64u, K, 1.0f), b = rand_nvw(r, 64u, 2u * K, 1.0f);
+    Dev<uint16_t>  dx(size_t(16) * 2u * K), o1(16u * 64u), o2(16u * 64u);
+    CHECK(!kn::mg_df_qkv_w4a16_mma(nullptr, dx.p, a.v, o1.p, b.v, o2.p, a.v, o2.p, 4u).ok());
+    CHECK(!kn::mg_df_qkv_w4a16_mma(nullptr, dx.p, a.v, dx.p, a.v, o1.p, a.v, o2.p, 4u).ok());
+    CHECK(!kn::mg_df_qkv_w4a16_mma(nullptr, dx.p, a.v, o1.p, a.v, o2.p, a.v, o2.p, 17u).ok());
+}
+
+// gate + up + SwiGLU fused vs W4A16 gate / up (BF16) -> mg_swiglu_exact: within 1 BF16 ulp (fast-math exp).
+void test_fused_gate_up() {
+    Rng            r(83);
+    const uint32_t K = 256;
+    for (const uint32_t N : {12304u, 3080u, 520u}) {
+        for (const uint32_t R : {15u, 1u}) {
+            const auto    x = rand_bf(r, size_t(R) * K, 1.0f);
+            Dev<uint16_t> dx(x.size()), dg(size_t(R) * N), du(size_t(R) * N), dref(size_t(R) * N), dout(size_t(R) * N);
+            dx.up(x);
+            NvW wg = rand_nvw(r, N, K, 0.05f), wu = rand_nvw(r, N, K, 0.04f);
+            CHECK_OK(kn::mg_nvfp4_w4a16_r16_mma(nullptr, dx.p, wg.v, dg.p, DType::BF16, R));
+            CHECK_OK(kn::mg_nvfp4_w4a16_r16_mma(nullptr, dx.p, wu.v, du.p, DType::BF16, R));
+            CHECK_OK(kn::mg_swiglu_exact(nullptr, dg.p, du.p, dref.p, R, N));
+            CHECK_OK(kn::mg_df_gate_up_swiglu_w4a16_mma(nullptr, dx.p, wg.v, wu.v, dout.p, R));
+            const auto ref = dref.down(), got = dout.down();
+            bool       ok  = true;
+            size_t     eq  = 0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const float a = bf2f(got[i]), b = bf2f(ref[i]);
+                eq += got[i] == ref[i] ? 1u : 0u;
+                ok = ok && std::fabs(double(a) - double(b)) <= std::ldexp(std::fmax(std::fabs(double(a)), std::fabs(double(b))), -7) + 1e-30;
+            }
+            CHECK(ok);
+            if (R == 15u) {
+                std::printf("[mg_dflash] fused gate/up/SwiGLU N=%u: %.4f%% bitwise == unfused (rest <= 1 BF16 ulp)\n", N,
+                            100.0 * double(eq) / double(ref.size()));
+            }
+        }
+    }
+    NvW           a = rand_nvw(r, 64u, K, 1.0f), b = rand_nvw(r, 72u, K, 1.0f);
+    Dev<uint16_t> dx(size_t(16) * K), o(16u * 72u);
+    CHECK(!kn::mg_df_gate_up_swiglu_w4a16_mma(nullptr, dx.p, a.v, b.v, o.p, 4u).ok());  // gate / up shape mismatch
+    CHECK(!kn::mg_df_gate_up_swiglu_w4a16_mma(nullptr, dx.p, a.v, a.v, dx.p, 4u).ok());  // out aliases x
+}
+
+// Fused lm_head -> top-16 vs mg_nvfp4_w4a16_r16_mma(F32) + mg_df_top16_exact: BITWISE for N >= 12288 (incl. the
+// > 64-list two-level merge, exact-tie duplicate rows, a NaN column, a zero tile, vocab offset); sorted / consistent
+// with the unfused logits for small N (incl. N < 16 => (-1, -inf) slots).
+void test_fused_head() {
+    Rng            r(87);
+    const uint32_t K = 256, R = 15;
+    const int32_t  off = 101024;
+    const auto     x   = rand_bf(r, size_t(R) * K, 1.0f);
+    Dev<uint16_t>  dx(x.size());
+    dx.up(x);
+    {
+        const uint32_t       N = 12328;  // 193 tiles => 96 CTAs => two-level merge; N % 64 tail
+        std::vector<uint8_t> wq, ws;
+        rand_nvfp4(r, N, K, &wq, &ws);
+        const size_t rb = K / 2u, sbn = K / 16u;
+        for (const uint32_t big : {5u, 9000u, 12327u}) {  // identical heavy rows => exact ties among top candidates
+            for (size_t j = 0; j < rb; ++j) wq[big * rb + j] = wq[5u * rb + j];
+            for (size_t j = 0; j < sbn; ++j) ws[big * sbn + j] = 0x7Eu;  // 448
+        }
+        ws[77u * sbn] = 0x7Fu;                                                  // NaN scale => NaN logit (-> -inf)
+        for (size_t n = 640; n < 704; ++n) std::fill_n(wq.begin() + n * rb, rb, uint8_t(0u));  // zero tile
+        NvW            w = make_nvw(wq, ws, N, K, 0.03f);
+        Dev<float>     lg(size_t(R) * N);
+        Dev<uint8_t>   scr(kn::mg_df_top16_scratch_bytes(R)), hscr(kn::mg_df_lm_head_top16_scratch_bytes(R));
+        Dev<int32_t>   ri(R * 16u), fi(R * 16u), f1(16u);
+        Dev<float>     rv(R * 16u), fv(R * 16u), v1(16u);
+        CHECK_OK(kn::mg_nvfp4_w4a16_r16_mma(nullptr, dx.p, w.v, lg.p, DType::F32, R));
+        CHECK_OK(kn::mg_df_top16_exact(nullptr, lg.p, R, N, 0u, off, scr.p, scr.n, ri.p, rv.p));
+        CHECK_OK(kn::mg_df_lm_head_top16_mma(nullptr, dx.p, w.v, R, off, hscr.p, hscr.n, fi.p, fv.p));
+        const auto gi = fi.down(), gv = fv.down(), ei = ri.down(), ev = rv.down();
+        bool       same = true;
+        for (size_t i = 0; i < gi.size(); ++i) same = same && gi[i] == ei[i] && fbits(gv[i]) == fbits(ev[i]);
+        CHECK(same);
+        bool tie_seen = false;  // the duplicate rows tie exactly: lower id first wherever two of them are adjacent
+        for (uint32_t row = 0; row < R; ++row) {
+            for (uint32_t j = 1; j < 16u; ++j) {
+                if (fbits(gv[row * 16u + j]) == fbits(gv[row * 16u + j - 1u])) {
+                    tie_seen = true;
+                    same     = same && gi[row * 16u + j] > gi[row * 16u + j - 1u];
+                }
+            }
+        }
+        CHECK(same);
+        CHECK(tie_seen);
+        // R = 1 == row 0 of the R = 15 call (rows-exact).
+        CHECK_OK(kn::mg_df_lm_head_top16_mma(nullptr, dx.p, w.v, 1u, off, hscr.p, hscr.n, f1.p, v1.p));
+        const auto g1 = f1.down(), gv1 = v1.down();
+        bool       r1 = true;
+        for (uint32_t j = 0; j < 16u; ++j) r1 = r1 && g1[j] == gi[j] && fbits(gv1[j]) == fbits(gv[j]);
+        CHECK(r1);
+        CHECK(!kn::mg_df_lm_head_top16_mma(nullptr, dx.p, w.v, R, off, hscr.p, 64u, fi.p, fv.p).ok());   // scratch
+        CHECK(!kn::mg_df_lm_head_top16_mma(nullptr, dx.p, w.v, 17u, off, hscr.p, hscr.n, fi.p, fv.p).ok());  // rows
+    }
+    for (const uint32_t N : {200u, 8u}) {  // small N (single-level merge; N < 16 leaves absent slots)
+        NvW          w = rand_nvw(r, N, K, 0.03f);
+        Dev<float>   lg(size_t(R) * N);
+        Dev<uint8_t> hscr(kn::mg_df_lm_head_top16_scratch_bytes(R));
+        Dev<int32_t> fi(R * 16u);
+        Dev<float>   fv(R * 16u);
+        CHECK_OK(kn::mg_nvfp4_w4a16_r16_mma(nullptr, dx.p, w.v, lg.p, DType::F32, R));
+        CHECK_OK(kn::mg_df_lm_head_top16_mma(nullptr, dx.p, w.v, R, 7, hscr.p, hscr.n, fi.p, fv.p));
+        const auto l = lg.down(), gi = fi.down(), gv = fv.down();
+        bool       ok = true;
+        for (uint32_t row = 0; row < R; ++row) {
+            std::vector<float> s(l.begin() + row * N, l.begin() + (row + 1u) * N);
+            std::sort(s.begin(), s.end(), std::greater<float>());
+            for (uint32_t j = 0; j < 16u; ++j) {
+                const int32_t id = gi[row * 16u + j];
+                const float   v  = gv[row * 16u + j];
+                if (j >= N) {
+                    ok = ok && id == -1 && std::isinf(v) && v < 0.0f;
+                    continue;
+                }
+                ok = ok && id >= 7 && id < int32_t(N) + 7;
+                if (id < 7 || id >= int32_t(N) + 7) break;
+                const float ref = l[size_t(row) * N + uint32_t(id - 7)];
+                ok = ok && close_bf(v, ref, 1e-4, 1e-5) && close_bf(v, s[j], 1e-4, 1e-5);  // value + rank
+                if (j > 0u) ok = ok && kn::mg_df_better(gv[row * 16u + j - 1u], gi[row * 16u + j - 1u], v, id);
+            }
+        }
+        CHECK(ok);
+    }
+}
+
+// Drafter microbench at the real Muse-Glimmer-1.5 TP = 1 layer shapes (H 6656, I 19968, 32 / 8 heads; head = one
+// 101024-row vocab shard, i.e. the TP = 2 shard / half of the TP = 1 head,
+// B - 1 = 15 head rows, 16 body rows): fused vs unfused, printed only. Constant weights => every logit ties: the fused
+// head must return ids vocab_offset + 0..15 (exact-tie rule at scale).
+void test_bench() {
+    const uint32_t H = 6656, I = 19968, QD = 4096, KVD = 1024, V = 101024, R = 16, Hr = 15;
+    const int32_t  off = 101024;
+    const auto     mk = [](uint32_t N, uint32_t K) {
+        NvW o;
+        o.w = std::make_unique<Dev<uint8_t>>(size_t(N) * K / 2u);
+        o.s = std::make_unique<Dev<uint8_t>>(size_t(N) * K / 16u);
+        (void)cudaMemset(o.w->p, 0x22, o.w->n);  // E2M1 1.0 everywhere
+        (void)cudaMemset(o.s->p, 0x38, o.s->n);  // E4M3 1.0
+        o.v.w = o.w->p;
+        o.v.s_block = o.s->p;
+        o.v.scalar_scale = 1.0f / 1024.0f;
+        o.v.n = N;
+        o.v.k = K;
+        return o;
+    };
+    NvW q = mk(QD, H), k = mk(KVD, H), v = mk(KVD, H), gt = mk(I, H), up = mk(I, H), lm = mk(V, H);
+    if (q.w->p == nullptr || gt.w->p == nullptr || lm.w->p == nullptr) {
+        std::printf("[mg_dflash] SKIP microbench (allocation failed)\n");
+        return;
+    }
+    std::vector<uint16_t> xh(size_t(R) * H, f2bf(0.5f));
+    Dev<uint16_t> x(xh.size()), qo(size_t(R) * QD), ko(size_t(R) * KVD), vo(size_t(R) * KVD), go(size_t(R) * I),
+        uo(size_t(R) * I);
+    x.up(xh);
+    Dev<float>   lg(size_t(Hr) * V);
+    Dev<uint8_t> scr(kn::mg_df_top16_scratch_bytes(Hr)), hscr(kn::mg_df_lm_head_top16_scratch_bytes(Hr));
+    Dev<int32_t> ids(Hr * 16u);
+    Dev<float>   vals(Hr * 16u);
+    cudaEvent_t  e0, e1;
+    (void)cudaEventCreate(&e0);
+    (void)cudaEventCreate(&e1);
+    const auto time_us = [&](auto&& fn) {
+        constexpr int kIters = 20;
+        fn();  // warm-up
+        (void)cudaEventRecord(e0);
+        for (int i = 0; i < kIters; ++i) fn();
+        (void)cudaEventRecord(e1);
+        (void)cudaEventSynchronize(e1);
+        float ms = 0.0f;
+        (void)cudaEventElapsedTime(&ms, e0, e1);
+        return double(ms) * 1000.0 / kIters;
+    };
+    const auto gbs = [](double bytes, double us) { return bytes / (us * 1e3); };
+    const double qkv_b = double(QD + 2u * KVD) * H * (0.5 + 1.0 / 16.0);
+    const double gu_b  = double(2u * I) * H * (0.5 + 1.0 / 16.0);
+    const double lm_b  = double(V) * H * (0.5 + 1.0 / 16.0);
+    const double t_qkv_u = time_us([&] {
+        (void)kn::mg_nvfp4_w4a16_r16_mma(nullptr, x.p, q.v, qo.p, DType::BF16, R);
+        (void)kn::mg_nvfp4_w4a16_r16_mma(nullptr, x.p, k.v, ko.p, DType::BF16, R);
+        (void)kn::mg_nvfp4_w4a16_r16_mma(nullptr, x.p, v.v, vo.p, DType::BF16, R);
+    });
+    const double t_qkv_f = time_us([&] { (void)kn::mg_df_qkv_w4a16_mma(nullptr, x.p, q.v, qo.p, k.v, ko.p, v.v, vo.p, R); });
+    const double t_gu_u  = time_us([&] {
+        (void)kn::mg_nvfp4_w4a16_r16_mma(nullptr, x.p, gt.v, go.p, DType::BF16, R);
+        (void)kn::mg_nvfp4_w4a16_r16_mma(nullptr, x.p, up.v, uo.p, DType::BF16, R);
+        (void)kn::mg_swiglu_exact(nullptr, go.p, uo.p, go.p, R, I);
+    });
+    const double t_gu_f  = time_us([&] { (void)kn::mg_df_gate_up_swiglu_w4a16_mma(nullptr, x.p, gt.v, up.v, go.p, R); });
+    const double t_lm_u  = time_us([&] {
+        (void)kn::mg_nvfp4_w4a16_r16_mma(nullptr, x.p + H, lm.v, lg.p, DType::F32, Hr);
+        (void)kn::mg_df_top16_exact(nullptr, lg.p, Hr, V, 0u, off, scr.p, scr.n, ids.p, vals.p);
+    });
+    const double t_lm_f  = time_us([&] {
+        (void)kn::mg_df_lm_head_top16_mma(nullptr, x.p + H, lm.v, Hr, off, hscr.p, hscr.n, ids.p, vals.p);
+    });
+    CHECK(cudaGetLastError() == cudaSuccess);
+    const auto gi  = ids.down();
+    bool       tie = true;
+    for (uint32_t row = 0; row < Hr; ++row) {
+        for (uint32_t j = 0; j < 16u; ++j) tie = tie && gi[row * 16u + j] == off + int32_t(j);
+    }
+    CHECK(tie);
+    std::printf("[mg_dflash] microbench (TP=1 layer shapes, head = one 101024-row vocab shard (TP=2 / half of TP=1), "
+                "us; eff. GB/s of the weight stream):\n");
+    std::printf("[mg_dflash]   q|k|v   unfused %8.1f (%6.1f)  fused %8.1f (%6.1f)\n", t_qkv_u, gbs(qkv_b, t_qkv_u),
+                t_qkv_f, gbs(qkv_b, t_qkv_f));
+    std::printf("[mg_dflash]   gate/up unfused %8.1f (%6.1f)  fused %8.1f (%6.1f)\n", t_gu_u, gbs(gu_b, t_gu_u), t_gu_f,
+                gbs(gu_b, t_gu_f));
+    std::printf("[mg_dflash]   lm+top16 unfused %7.1f (%6.1f)  fused %8.1f (%6.1f)\n", t_lm_u, gbs(lm_b, t_lm_u), t_lm_f,
+                gbs(lm_b, t_lm_f));
+    std::printf("[mg_dflash]   est. 5-layer + one-shard head saving %.1f us / step\n",
+                5.0 * ((t_qkv_u - t_qkv_f) + (t_gu_u - t_gu_f)) + (t_lm_u - t_lm_f));
+    (void)cudaEventDestroy(e0);
+    (void)cudaEventDestroy(e1);
+}
+
 void test_selector() {
     Rng            r(71);
     const uint32_t K = 15, V = 200, rank = 32;
@@ -631,7 +921,7 @@ void test_audit() {
     uint32_t lb = 99, regs = 0, n = 0;
     CHECK_OK(kn::mg_df_kernel_attrs_for_test(&lb, &regs, &n));
     CHECK(lb == 0u);
-    CHECK(n == 10u);
+    CHECK(n == 13u);  // 9 exact + 4 mma (linear, fused qkv, fused gate/up/SwiGLU, fused lm_head -> top-16)
     std::printf("[mg_dflash] kernel audit: %u kernels, max localSizeBytes %u, max regs %u\n", n, lb, regs);
 }
 
@@ -788,6 +1078,13 @@ void test_drafter() {
         CHECK_OK(mg::MgDFlashDrafter::create(*dev, *st, dir, o, t, &d));
         if (!d) return;
         CHECK(d->num_taps() == T && d->config().block_size == 16u);
+        {
+            const bool w4 = !dd::env_flag_disables(std::getenv(kn::kMgNoW4a16MmaEnv)) &&
+                            !dd::env_flag_disables(std::getenv(mg::kMgDfNoMmaEnv));
+            CHECK(d->fused_enabled() == (w4 && !dd::env_flag_disables(std::getenv(mg::kMgDfNoFusedEnv))));
+            CHECK(d->fused_head_enabled() == (w4 && !dd::env_flag_disables(std::getenv(mg::kMgDfNoFusedHeadEnv))));
+            CHECK(!d->bf16_allreduce_enabled());  // TP = 1
+        }
         CHECK_OK(d->ingest(*st, 0u, 0u, 40u, 0u));  // 3 chunks (16, 16, 8)
         CHECK(d->slot_kv_len(0u) == 40u);
         // graphs on: eager warm-up, capture, replay (same state each time => identical proposals).
@@ -837,6 +1134,35 @@ void test_drafter() {
     CHECK(same);  // eager warm-up == capture == replay
     CHECK(props[3].k == props[0].k && std::memcmp(props[3].ids, props[0].ids, sizeof(props[0].ids)) == 0 &&
           std::memcmp(props[3].probs, props[0].probs, sizeof(props[0].probs)) == 0);  // graphs on == off
+
+    // Rollback flags (cached at create()): fused q|k|v + gate/up and the fused head off => per-projection GEMVs, the
+    // logits buffer and mg_df_top16_exact. Not bitwise vs fused (fast-math SwiGLU; the V = 96 head's K order).
+    {
+        const char* prev_f = std::getenv(mg::kMgDfNoFusedEnv);
+        const char* prev_h = std::getenv(mg::kMgDfNoFusedHeadEnv);
+        const std::string keep_f = prev_f != nullptr ? prev_f : "", keep_h = prev_h != nullptr ? prev_h : "";
+        setenv(mg::kMgDfNoFusedEnv, "1", 1);
+        setenv(mg::kMgDfNoFusedHeadEnv, "1", 1);
+        mg::MgDFlashOptions o{};
+        o.num_slots = 1;
+        std::unique_ptr<mg::MgDFlashDrafter> d;
+        CHECK_OK(mg::MgDFlashDrafter::create(*dev, *st, dir, o, t, &d));
+        if (d) {
+            CHECK(!d->fused_enabled() && !d->fused_head_enabled());
+            CHECK_OK(d->ingest(*st, 0u, 0u, 40u, 0u));
+            mg::MgDFlashProposal a{}, b{};
+            CHECK_OK(d->propose(*st, 0u, 7, 40u, 15u, &a));  // eager warm-up
+            CHECK_OK(d->propose(*st, 0u, 7, 40u, 15u, &b));  // capture
+            bool in_vocab = a.k <= 15u;
+            for (uint32_t j = 0; j < a.k; ++j) in_vocab = in_vocab && a.ids[j] >= 0 && uint32_t(a.ids[j]) < V;
+            CHECK(in_vocab);
+            CHECK(a.k == b.k && std::memcmp(a.ids, b.ids, sizeof(a.ids)) == 0);
+        }
+        if (prev_f != nullptr) setenv(mg::kMgDfNoFusedEnv, keep_f.c_str(), 1);
+        else unsetenv(mg::kMgDfNoFusedEnv);
+        if (prev_h != nullptr) setenv(mg::kMgDfNoFusedHeadEnv, keep_h.c_str(), 1);
+        else unsetenv(mg::kMgDfNoFusedHeadEnv);
+    }
 }
 
 } // namespace
@@ -856,9 +1182,13 @@ int main() {
     test_block_attn();
     test_linear();
     test_top16();
+    test_fused_qkv();
+    test_fused_gate_up();
+    test_fused_head();
     test_selector();
     test_audit();
     test_drafter();
+    test_bench();
     std::printf("[mg_dflash] %d checks, %d failures\n", g_checks, g_fail);
     return g_fail != 0 ? 1 : 0;
 }

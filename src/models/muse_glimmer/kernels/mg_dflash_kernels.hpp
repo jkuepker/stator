@@ -14,7 +14,9 @@
 //     (+ fused residual add), weighted per-head q/k RMSNorm + NeoX RoPE + KV-ring write, split-KV block attention over the
 //     ring, BF16 linear, two-stage top-16 + list merge, candidate selector.
 //   * mg_dflash_mma.cu (fast-math TU, CMake filename rule): BF16 W16A16 warp MMA m16n8k16 linear for the drafter's BF16
-//     projections. Rollback: STATOR_NO_MG_DFLASH_MMA=1 (exact CUDA-core linear).
+//     projections (rollback STATOR_NO_MG_DFLASH_MMA=1 => exact CUDA-core linear), and the fused W4A16 drafter kernels:
+//     Q | K | V in one launch, gate + up + SwiGLU (rollback STATOR_NO_MG_DFLASH_FUSED=1) and lm_head -> top-16
+//     without materialising the logits (rollback STATOR_NO_MG_DF_FUSED_HEAD=1).
 //
 // Reused from mg_kernels.hpp (NOT re-implemented): mg_rmsnorm_exact (standard x * w RMSNorm — every DFlash-2 norm is
 // STANDARD, never 1 + w), mg_nvfp4_gemv_exact (W4A16 rows <= 16), mg_embed_nvfp4_exact (apply_embed_norm = false: the
@@ -46,6 +48,8 @@ inline constexpr uint32_t kMgDfMaxSelRank    = 256;   // selector rank limit
 inline constexpr uint32_t kMgDfMaxMergeLists = 64;    // lists of one merge call (stage 2 / TP gather)
 inline constexpr uint32_t kMgDfHeadDim       = 128;
 inline constexpr uint32_t kMgDfPackInts      = 1u + 2u * kMgDfTopK;  // [nk | ids[16] | probs[16] (float bits)]
+inline constexpr uint32_t kMgDfHeadCtas      = 96;    // persistent CTAs of the fused lm_head -> top-16 (2 x 48 GB10 SMs)
+static_assert(kMgDfHeadCtas <= 2u * kMgDfMaxMergeLists, "fused head lists merge in <= 2 groups + 1 final merge");
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Device step parameters (fixed address; ONE async H2D per propose / graph-captured ingest)
@@ -93,6 +97,10 @@ constexpr bool mg_df_better(float va, int32_t ia, float vb, int32_t ib) noexcept
 // Stage-1 scratch of mg_df_top16_exact (ids I32 + vals F32): kMgDfTopChunks * rows * 16 entries each.
 constexpr uint64_t mg_df_top16_scratch_bytes(uint32_t rows) noexcept {
     return 8ull * kMgDfTopChunks * rows * kMgDfTopK;
+}
+// Scratch of mg_df_lm_head_top16_mma (ids I32 + vals F32): (kMgDfHeadCtas + 2) lists of rows * 16 entries each.
+constexpr uint64_t mg_df_lm_head_top16_scratch_bytes(uint32_t rows) noexcept {
+    return 8ull * (kMgDfHeadCtas + 2u) * rows * kMgDfTopK;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -194,5 +202,38 @@ Status mg_df_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs
 // rows 1..16, k_cols % 16 == 0, x / w 4-byte aligned, out must not alias x.
 Status mg_dfm_linear_bf16_mma(cudaStream_t stream, const uint16_t* x_bf16, const uint16_t* w_bf16, void* out,
                               DType out_dtype, uint32_t rows, uint32_t n_rows, uint32_t k_cols, uint32_t ldo = 0);
+
+// Fused drafter Q | K | V NVFP4 projections (ONE launch, shared x): segment i (out_i != nullptr; a nullptr out skips
+// the segment, e.g. Q during context ingest) gets out_i[r * w_i.n + n] = BF16 of the W4A16 warp MMA. Every segment uses
+// the tiling mg_nvfp4_w4a16_r16_mma would pick for its own N (same K permutation, chunk -> warp map, left-to-right
+// intra-CTA K reduction and non-ftz scalar-scale multiply) => BITWISE equal to three mg_nvfp4_w4a16_r16_mma(BF16)
+// calls. Zero scratch, register-only fragments, STACK:0 LOCAL:0, NO tcgen05. rows 1..16; all present segments share
+// w.k; each must be mg_nvfp4_w4a16_r16_mma_eligible(x, w) (else Unsupported: use the per-projection path); outputs
+// must not alias x. Rollback (drafter): STATOR_NO_MG_DFLASH_FUSED=1.
+Status mg_df_qkv_w4a16_mma(cudaStream_t stream, const uint16_t* x_bf16, const MgNvfp4Weight& wq, uint16_t* q_out_bf16,
+                           const MgNvfp4Weight& wk, uint16_t* k_out_bf16, const MgNvfp4Weight& wv,
+                           uint16_t* v_out_bf16, uint32_t rows);
+
+// Fused drafter gate + up + SwiGLU (ONE launch; every warp streams the gate AND up rows of the same 8 columns with
+// shared x fragments, tiling of mg_nvfp4_w4a16_r16_mma for N = wg.n): g = bf16(W4A16(gate)), u = bf16(W4A16(up))
+// (BITWISE the unfused BF16 intermediates), out[r * wg.n + n] = bf16((g * (1 / (1 + exp(-g)))) * u) — fast-math
+// exp / reciprocal (this TU) => within ~1 BF16 ulp of mg_swiglu_exact, NOT bitwise. No [rows, I] gate / up round
+// trip. rows 1..16; wg / wu share [N, K]; both eligible; out must not alias x. Rollback: STATOR_NO_MG_DFLASH_FUSED=1.
+Status mg_df_gate_up_swiglu_w4a16_mma(cudaStream_t stream, const uint16_t* x_bf16, const MgNvfp4Weight& wg,
+                                      const MgNvfp4Weight& wu, uint16_t* out_bf16, uint32_t rows);
+
+// Fused target lm_head shard -> per-row top-16 (the [rows, w.n] F32 logits are NEVER materialised):
+//   logits[r, n] = W4A16 warp MMA of x row r with weight row n in the K order of mg_nvfp4_w4a16_mma_kernel<8, 1>
+//   (64-column CTA tiles, no K split, non-ftz `mul.rn` by w.scalar_scale) => bitwise the unfused
+//   mg_nvfp4_w4a16_r16_mma(F32) logits whenever w.n >= 12288 (every real vocab shard; smaller N picks a K-split tiling
+//   there). A persistent grid of min(kMgDfHeadCtas, ceil(w.n / 64)) CTAs keeps a running per-row top-16 in shared
+//   memory (FTZ-proof integer sort key: NaN -> -inf, -0 == +0, exact ties -> smaller id) and writes one list per CTA to
+//   the scratch; mg_df_top16_merge_exact (<= 64 lists per call, one extra level above 64) merges them. Output ==
+//   mg_df_top16_exact over those logits: out_ids [rows, 16] = vocab_offset + n, out_vals [rows, 16] (sanitized value
+//   bits), descending; missing slots (-1, -inf). scratch >= mg_df_lm_head_top16_scratch_bytes(rows), 4-byte aligned.
+//   rows 1..16, w eligible for mg_nvfp4_w4a16_r16_mma (else Unsupported). Rollback: STATOR_NO_MG_DF_FUSED_HEAD=1.
+Status mg_df_lm_head_top16_mma(cudaStream_t stream, const uint16_t* x_bf16, const MgNvfp4Weight& w, uint32_t rows,
+                               int32_t vocab_offset, void* scratch, uint64_t scratch_bytes, int32_t* out_ids_i32,
+                               float* out_vals_f32);
 
 } // namespace stator::muse_glimmer::kernels

@@ -11,18 +11,25 @@
 //     kp  = attention_conv.kernel_projection(n)                            (BF16 linear)
 //     c   = dyn_conv(n, kp, attention_conv.base, side 0)
 //     q|k|v = NVFP4 GEMV(c); q/k RMS(w) + RoPE; K / V -> ring at anchor_pos + r
-//     a   = block_attn(q, ring)  ;  o = o_proj(a) (TP = 2: FP32 AllReduce)
+//     a   = block_attn(q, ring)  ;  o = o_proj(a) (TP = 2: BF16 / FP32 AllReduce)
 //     x  += dyn_conv(o, kp, attention_conv.base, side 1)                    (BF16 residual)
 //     n   = RMS(x, post_attention_layernorm)
 //     kp  = mlp_conv.kernel_projection(n) ; c = dyn_conv(n, kp, mlp_conv.base, side 0)
-//     o   = down(silu(gate(c)) * up(c)) (TP = 2: FP32 AllReduce)
+//     o   = down(silu(gate(c)) * up(c)) (TP = 2: BF16 / FP32 AllReduce)
 //     x  += dyn_conv(o, kp, mlp_conv.base, side 1)
 //     n   = RMS(x, ln1[l + 1])   |  h = RMS(x, norm) after the last layer
 //   head (rows 1 .. B - 1): logits = target lm_head shard(h) -> top-16 (TP = 2: all_gather + merge)
 //   selector: hp = hidden_projection(h) (F32) -> chain of B - 1 tokens from the anchor (prob = pick's softmax share).
 // Context ingest: taps [n, T * H] -> fc (NVFP4) -> RMS(hidden_norm) -> per layer {k|v GEMV -> k_norm + RoPE -> ring}.
 // Every NVFP4 GEMV is mg_nvfp4_gemv_or_mma (W4A16 warp MMA; rollback STATOR_NO_MG_W4A16_MMA=1 or
-// STATOR_NO_MG_DFLASH_MMA=1 => exact CUDA-core GEMV), chosen once at load.
+// STATOR_NO_MG_DFLASH_MMA=1 => exact CUDA-core GEMV), chosen once at load. With the W4A16 MMA on (and every weight
+// eligible) the drafter additionally fuses (each chosen once at load):
+//   q|k|v (and the ingest's k|v)  -> mg_df_qkv_w4a16_mma            (bitwise == 3 GEMVs; STATOR_NO_MG_DFLASH_FUSED=1)
+//   gate, up, swiglu              -> mg_df_gate_up_swiglu_w4a16_mma (~1 BF16 ulp;     STATOR_NO_MG_DFLASH_FUSED=1)
+//   lm_head + top-16              -> mg_df_lm_head_top16_mma        (no logits buffer; STATOR_NO_MG_DF_FUSED_HEAD=1)
+// TP = 2: o_proj / down write BF16 partials reduced by comm->all_reduce_bf16 (STATOR_NO_MG_BF16_AR=1 => F32 + FP32 AR).
+// Host syncs (audited): load-time uploads only (pageable temporaries) + ONE per propose (pinned D2H of the selector
+// pack); ingest / ingest_append enqueue only.
 
 #include "mg_dflash.hpp"
 
@@ -506,6 +513,9 @@ struct MgDFlashDrafter::Impl {
     bool            suffix = true;
     bool            use_mma = true;
     bool            w4a16   = true;  // NVFP4 linears: W4A16 warp MMA (rollback STATOR_NO_MG_W4A16_MMA / _DFLASH_MMA)
+    bool            fused   = true;  // fused q|k|v + gate/up/SwiGLU (STATOR_NO_MG_DFLASH_FUSED; needs w4a16 + eligible)
+    bool            fused_head = true;  // fused lm_head -> top-16 (STATOR_NO_MG_DF_FUSED_HEAD; needs w4a16 + eligible)
+    bool            bf16_ar = false;    // TP = 2 BF16 AllReduce of the o_proj / down partials (STATOR_NO_MG_BF16_AR)
     uint32_t        H = 0, Il = 0, Hql = 0, Hkvl = 0, QDl = 0, KVl = 0, G = 0, kp_n = 0, B = 0, T = 0, Hr = 0, V = 0;
     uint32_t        W = 1, rank = 0;
     DType           odt = DType::BF16;
@@ -643,6 +653,9 @@ struct MgDFlashDrafter::Impl {
         suffix  = !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoSuffixEnv));
         use_mma = !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoMmaEnv));
         w4a16   = use_mma && !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoW4a16MmaEnv));
+        fused   = w4a16 && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoFusedEnv));
+        fused_head = w4a16 && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoFusedHeadEnv));
+        bf16_ar = opt.tp_size > 1u && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoBf16ArEnv));
         inst    = g_next_inst.fetch_add(1u, std::memory_order_relaxed);
         if (inst > 0xffu) graphs = false;  // key space exhausted: a stale-graph collision must be impossible
         W       = opt.tp_size;
@@ -706,7 +719,7 @@ struct MgDFlashDrafter::Impl {
         QDl  = Hql * cfg.head_dim;
         KVl  = Hkvl * cfg.head_dim;
         Il   = cfg.intermediate_size / W;
-        odt  = W > 1u ? DType::F32 : DType::BF16;
+        odt  = (W > 1u && !bf16_ar) ? DType::F32 : DType::BF16;
         sm_scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(cfg.head_dim)));
 
         // ---- safetensors headers ----
@@ -788,8 +801,26 @@ struct MgDFlashDrafter::Impl {
         MDF_TRY(alloc(Bu * Il * 2u, &u));
         MDF_TRY(alloc(Bu * hb, &hf));
         MDF_TRY(alloc(kn::mg_df_attn_partial_bytes(Hql, B), &partial));
-        MDF_TRY(alloc(uint64_t(Hr) * tgt.vocab_local * 4u, &logits));
-        MDF_TRY(alloc(kn::mg_df_top16_scratch_bytes(Hr), &top_scr));
+        MDF_TRY(alloc(uint64_t(kMgDfChunkRows) * hb, &hc));
+        // ---- fused-path eligibility (fixed for the drafter's lifetime: weights / workspace never move) ----
+        if (fused) {
+            const uint16_t* const cx = dptr<const uint16_t>(cr);
+            const uint16_t* const ix = dptr<const uint16_t>(hc);
+            for (const Layer& L : layers) {
+                for (const Lin* li : {&L.q, &L.k, &L.v, &L.gate, &L.up}) {
+                    fused = fused && kn::mg_nvfp4_w4a16_r16_mma_eligible(cx, li->w());
+                }
+                fused = fused && kn::mg_nvfp4_w4a16_r16_mma_eligible(ix, L.k.w()) &&
+                        kn::mg_nvfp4_w4a16_r16_mma_eligible(ix, L.v.w());
+            }
+        }
+        if (fused_head) fused_head = kn::mg_nvfp4_w4a16_r16_mma_eligible(dptr<const uint16_t>(hf, hb), lm_weight());
+        if (fused_head) {
+            MDF_TRY(alloc(kn::mg_df_lm_head_top16_scratch_bytes(Hr), &top_scr));  // no [Hr, V_local] logits buffer
+        } else {
+            MDF_TRY(alloc(uint64_t(Hr) * tgt.vocab_local * 4u, &logits));
+            MDF_TRY(alloc(kn::mg_df_top16_scratch_bytes(Hr), &top_scr));
+        }
         MDF_TRY(alloc(uint64_t(Hr) * kMgDfTopK * 4u, &top_ids));
         MDF_TRY(alloc(uint64_t(Hr) * kMgDfTopK * 4u, &top_vals));
         MDF_TRY(alloc(uint64_t(Hr) * kMgDfTopK * 8u, &tp_send));
@@ -797,7 +828,6 @@ struct MgDFlashDrafter::Impl {
         MDF_TRY(alloc(uint64_t(Hr) * cfg.selector_rank * 4u, &hp));
         MDF_TRY(alloc(uint64_t(kn::kMgDfPackInts) * 4u, &pack));
         MDF_TRY(alloc(sizeof(kn::MgDfStepParamsDev), &params));
-        MDF_TRY(alloc(uint64_t(kMgDfChunkRows) * hb, &hc));
         MDF_TRY(alloc(uint64_t(kMgDfChunkRows) * KVl * 2u, &kc));
         MDF_TRY(alloc(uint64_t(kMgDfChunkRows) * KVl * 2u, &vc));
         float inv[64] = {};
@@ -835,9 +865,36 @@ struct MgDFlashDrafter::Impl {
     Status lin(cudaStream_t s, const uint16_t* xin, const kn::MgNvfp4Weight& w, void* out, DType dt, uint32_t rows) {
         return kn::mg_nvfp4_gemv_or_mma(s, xin, w, out, dt, rows, w4a16);
     }
+    // Sum of the TP partials in `o` ([rows, H], odt): BF16 (default at TP = 2) or F32 (STATOR_NO_MG_BF16_AR=1).
     Status allreduce(CudaStream& s, uint32_t rows) {
         if (W == 1u) return Status::Ok();
+        if (bf16_ar) return opt.comm->all_reduce_bf16(o.view(0, uint64_t(rows) * H * 2u), size_t(rows) * H, s);
         return opt.comm->all_reduce_f32(o.view(0, uint64_t(rows) * H * 4u), size_t(rows) * H, s);
+    }
+    // The target's (vocab-sharded) NVFP4 lm_head.
+    kn::MgNvfp4Weight lm_weight() const noexcept {
+        kn::MgNvfp4Weight lm{};
+        lm.w            = tgt.lm_w;
+        lm.s_block      = tgt.lm_s;
+        lm.scalar_scale = tgt.lm_scale2;
+        lm.n            = tgt.vocab_local;
+        lm.k            = H;
+        return lm;
+    }
+    // q|k|v (q_out == nullptr: k|v only, context ingest): one fused launch or the per-projection GEMVs.
+    Status qkv(cudaStream_t s, const uint16_t* xin, const Layer& L, uint16_t* q_out, uint16_t* k_out, uint16_t* v_out,
+               uint32_t rows) {
+        if (fused) return kn::mg_df_qkv_w4a16_mma(s, xin, L.q.w(), q_out, L.k.w(), k_out, L.v.w(), v_out, rows);
+        if (q_out != nullptr) MDF_TRY(lin(s, xin, L.q.w(), q_out, DType::BF16, rows));
+        MDF_TRY(lin(s, xin, L.k.w(), k_out, DType::BF16, rows));
+        return lin(s, xin, L.v.w(), v_out, DType::BF16, rows);
+    }
+    // silu(gate(x)) * up(x) -> out ([rows, Il] BF16); the unfused path uses `tmp` for up(x).
+    Status gate_up(cudaStream_t s, const uint16_t* xin, const Layer& L, uint16_t* out, uint16_t* tmp, uint32_t rows) {
+        if (fused) return kn::mg_df_gate_up_swiglu_w4a16_mma(s, xin, L.gate.w(), L.up.w(), out, rows);
+        MDF_TRY(lin(s, xin, L.gate.w(), out, DType::BF16, rows));
+        MDF_TRY(lin(s, xin, L.up.w(), tmp, DType::BF16, rows));
+        return kn::mg_swiglu_exact(s, out, tmp, out, rows, Il);
     }
 
     // Block body + head + selector for `slot` (graph-capturable: every per-step scalar lives in `params`).
@@ -877,9 +934,7 @@ struct MgDFlashDrafter::Impl {
             MDF_TRY(proj(s, np, L.a_kp, dk, DType::BF16, R, kp_n));
             MDF_TRY(kn::mg_df_dyn_conv_exact(s, np, DType::BF16, dk, dptr<const uint16_t>(L.a_base), cp, nullptr, R, H,
                                              cfg.conv_kernel_size, cfg.conv_group_size, 0u));
-            MDF_TRY(lin(s, cp, L.q.w(), qp, DType::BF16, R));
-            MDF_TRY(lin(s, cp, L.k.w(), kp, DType::BF16, R));
-            MDF_TRY(lin(s, cp, L.v.w(), vp, DType::BF16, R));
+            MDF_TRY(qkv(s, cp, L, qp, kp, vp, R));
             MDF_TRY(kn::mg_df_qk_norm_rope_ring_exact(s, qp, kp, vp, dptr<const uint16_t>(L.q_norm),
                                                       dptr<const uint16_t>(L.k_norm), dptr<const float>(inv_freq), qrp,
                                                       k_ring(slot, l), v_ring(slot, l), R, 0u, Hql, Hkvl, kMgDfRingCap,
@@ -896,9 +951,7 @@ struct MgDFlashDrafter::Impl {
             MDF_TRY(proj(s, np, L.m_kp, dk, DType::BF16, R, kp_n));
             MDF_TRY(kn::mg_df_dyn_conv_exact(s, np, DType::BF16, dk, dptr<const uint16_t>(L.m_base), cp, nullptr, R, H,
                                              cfg.conv_kernel_size, cfg.conv_group_size, 0u));
-            MDF_TRY(lin(s, cp, L.gate.w(), gp, DType::BF16, R));
-            MDF_TRY(lin(s, cp, L.up.w(), up, DType::BF16, R));
-            MDF_TRY(kn::mg_swiglu_exact(s, gp, up, gp, R, Il));
+            MDF_TRY(gate_up(s, cp, L, gp, up, R));
             MDF_TRY(lin(s, gp, L.down.w(), op, odt, R));
             MDF_TRY(allreduce(stream, R));
             MDF_TRY(kn::mg_df_dyn_conv_exact(s, op, odt, dk, dptr<const uint16_t>(L.m_base), nullptr, xp, R, H,
@@ -910,29 +963,30 @@ struct MgDFlashDrafter::Impl {
             }
         }
         // ---- head over the draft rows 1 .. B - 1 ----
-        const uint16_t* hd = hp_ + H;  // row 1
-        kn::MgNvfp4Weight lm{};
-        lm.w            = tgt.lm_w;
-        lm.s_block      = tgt.lm_s;
-        lm.scalar_scale = tgt.lm_scale2;
-        lm.n            = tgt.vocab_local;
-        lm.k            = H;
+        const uint16_t*         hd = hp_ + H;  // row 1
+        const kn::MgNvfp4Weight lm = lm_weight();
         // All Hr = B - 1 draft rows, even when the step's k_req < Hr: the body is ONE CUDA graph per (slot, B) whose
         // k_req varies per step (propose() truncates to k_req on the host), the TP = 2 top-16 all_gather sizes /
         // offsets (ne = Hr * 16) are baked into that graph, and the selector consumes the full chain. Passing
         // min(k_req, Hr) would need a graph per k and a k-dependent gather layout for no gain: the W4A16 MMA head
         // streams the lm_head shard once for ANY row count 1..16 (memory-bound), so the extra rows are ~free.
-        MDF_TRY(lin(s, hd, lm, dptr<void>(logits), DType::F32, Hr));
         const uint64_t ne = uint64_t(Hr) * kMgDfTopK;
+        // Local top-16 of this rank's vocab shard -> (ids, vals): fused (no logits buffer) or GEMV + two-stage top-16.
+        const auto local_top16 = [&](int32_t* ids_out, float* vals_out) -> Status {
+            const int32_t off = static_cast<int32_t>(tgt.vocab_lo);
+            if (fused_head) {
+                return kn::mg_df_lm_head_top16_mma(s, hd, lm, Hr, off, dptr<void>(top_scr), top_scr.size, ids_out,
+                                                   vals_out);
+            }
+            MDF_TRY(lin(s, hd, lm, dptr<void>(logits), DType::F32, Hr));
+            return kn::mg_df_top16_exact(s, dptr<const float>(logits), Hr, tgt.vocab_local, 0u, off, dptr<void>(top_scr),
+                                         top_scr.size, ids_out, vals_out);
+        };
         if (W == 1u) {
-            MDF_TRY(kn::mg_df_top16_exact(s, dptr<const float>(logits), Hr, tgt.vocab_local, 0u,
-                                          static_cast<int32_t>(tgt.vocab_lo), dptr<void>(top_scr), top_scr.size,
-                                          dptr<int32_t>(top_ids), dptr<float>(top_vals)));
+            MDF_TRY(local_top16(dptr<int32_t>(top_ids), dptr<float>(top_vals)));
         } else {
             // local top-16 -> [ids | vals] send block -> all_gather (rank-major) -> merge of W lists.
-            MDF_TRY(kn::mg_df_top16_exact(s, dptr<const float>(logits), Hr, tgt.vocab_local, 0u,
-                                          static_cast<int32_t>(tgt.vocab_lo), dptr<void>(top_scr), top_scr.size,
-                                          dptr<int32_t>(tp_send), dptr<float>(tp_send, ne * 4u)));
+            MDF_TRY(local_top16(dptr<int32_t>(tp_send), dptr<float>(tp_send, ne * 4u)));
             MDF_TRY(opt.comm->all_gather_bf16(tp_send.view(0, ne * 8u), tp_recv.view(0, uint64_t(W) * ne * 8u),
                                               size_t(ne) * 4u, stream));
             MDF_TRY(kn::mg_df_top16_merge_exact(s, dptr<const int32_t>(tp_recv), dptr<const float>(tp_recv, ne * 4u), W,
@@ -962,8 +1016,7 @@ struct MgDFlashDrafter::Impl {
         MDF_TRY(kn::mg_rmsnorm_exact(s, hcp, dptr<const uint16_t>(hidden_norm), hcp, rows, H, eps));
         for (uint32_t l = 0; l < cfg.num_layers; ++l) {
             const Layer& L = layers[l];
-            MDF_TRY(lin(s, hcp, L.k.w(), dptr<void>(kc), DType::BF16, rows));
-            MDF_TRY(lin(s, hcp, L.v.w(), dptr<void>(vc), DType::BF16, rows));
+            MDF_TRY(qkv(s, hcp, L, nullptr, dptr<uint16_t>(kc), dptr<uint16_t>(vc), rows));
             MDF_TRY(kn::mg_df_qk_norm_rope_ring_exact(s, nullptr, dptr<const uint16_t>(kc), dptr<const uint16_t>(vc),
                                                       nullptr, dptr<const uint16_t>(L.k_norm), dptr<const float>(inv_freq),
                                                       nullptr, k_ring(slot, l), v_ring(slot, l), rows, 0u, 0u, Hkvl,
@@ -1009,6 +1062,9 @@ uint32_t MgDFlashDrafter::num_taps() const noexcept { return impl_->T; }
 uint64_t MgDFlashDrafter::device_bytes() const noexcept { return impl_->dev_bytes; }
 bool     MgDFlashDrafter::graphs_enabled() const noexcept { return impl_->graphs; }
 bool     MgDFlashDrafter::suffix_enabled() const noexcept { return impl_->suffix; }
+bool     MgDFlashDrafter::fused_enabled() const noexcept { return impl_->fused; }
+bool     MgDFlashDrafter::fused_head_enabled() const noexcept { return impl_->fused_head; }
+bool     MgDFlashDrafter::bf16_allreduce_enabled() const noexcept { return impl_->bf16_ar; }
 uint64_t MgDFlashDrafter::graph_captures() const noexcept { return impl_->captures; }
 uint64_t MgDFlashDrafter::graph_launches() const noexcept { return impl_->launches; }
 
