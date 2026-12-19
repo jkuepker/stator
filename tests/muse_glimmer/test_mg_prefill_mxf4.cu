@@ -26,11 +26,18 @@
 //     mg_post_norm_res_add_norm_mxf4_quant_rows (BF16 / F32 o, next centered / standard) BITWISE == the unfused
 //     mg_rmsnorm_exact / mg_centered_rmsnorm_exact / mg_centered_rmsnorm_res_add_exact + quant_rows (whole scratch,
 //     h_inout, BF16 x copy), incl. M % 128 != 0, zero / huge / +Inf / NaN rows, 1 and 2 blocks per thread.
-//   * argument guards (nothing written on rejection), kernel resource audit (33 kernels, localSizeBytes == 0).
+//   * fused gate + quant (A''): mg_swiglu_mxf4_quant_rows / mg_attn_gate_mxf4_quant_rows BITWISE == mg_swiglu_exact /
+//     mg_attn_gate_exact + quant_rows (whole scratch, BF16 copy, in place on either input) over T {1, 2} x rows
+//     {1, 7, 128, 130} x K {64, 256, 2048, 9984} + K {4096, 8192, 19968, 24576} (every quantizer variant), with
+//     zero / -0 / subnormal / +-100 / exp-overflow / +-Inf / NaN inputs, plus all 65536 BF16 gate bit patterns.
+//   * GEMM tile-selection audit: auto tile of the MG-1.5 TP=2 shapes x M {1024, 2048, 4096} x T (BM 128 for N >= 2048
+//     asserted on a 48-SM GB10).
+//   * argument guards (nothing written on rejection), kernel resource audit (53 kernels, localSizeBytes == 0).
 //   * micro-benchmark (skip with --no-bench): MXF4 T = 1 / T = 2 (quantizer + GEMM) vs mg_nvfp4_gemm_prefill
 //     (dequant + per-call-heuristic cuBLASLt) and mg_nvfp4_prefill_cublaslt_cached on the Muse-Glimmer TP=1 / TP=2
 //     shapes [N, K] = [4096, 6656], [19968, 6656], [9984, 6656], [6656, 19968], [6656, 9984], [6656, 2048] x
-//     M {128, 512, 2048} (BF16 out; ms, TFLOPS). ~650 MB of device buffers, low iteration counts.
+//     M {128, 512, 2048} (BF16 out; ms, TFLOPS). ~650 MB of device buffers, low iteration counts. Plus fused vs
+//     unfused gate + quant at M 2048: SwiGLU K 9984 (TP=2 I_local), attention gate K 2048 (TP=2 QD_local).
 //
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device / device < sm_120 (the CPU section still runs and can fail).
 
@@ -42,6 +49,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <climits>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -922,6 +930,236 @@ void test_fused_guards() {
 }
 
 // =====================================================================================================================
+// Fused gate + quant (A'') vs the unfused exact elementwise launch + quant_rows (BITWISE)
+// =====================================================================================================================
+// BF16 bit patterns: finite edges (+-0, +-subnormal, +-1, +-100, exp(-g) over / underflow region |g| 87 .. 104) and
+// non-finite / extreme ones (+-Inf, quiet / negative / signalling NaN payloads, +-max finite).
+const uint16_t kGluFiniteEdges[] = {0x0000u, 0x8000u, 0x0001u, 0x807Fu, 0x0040u, 0x8005u, 0x3F80u, 0xBF80u,
+                                    0x42C8u /* 100 */, 0xC2C8u /* -100 */, 0x42AEu /* 87 */, 0xC2AEu,
+                                    0x42B1u /* 88.5 */, 0xC2B1u, 0x42D0u /* 104 */, 0xC2D0u};
+const uint16_t kGluExtremeEdges[] = {0x7F80u, 0xFF80u, 0x7FC0u, 0xFFC1u, 0x7F81u, 0xFFFFu, 0x7F7Fu, 0xFF7Fu};
+constexpr uint32_t kGluNumFinite  = sizeof(kGluFiniteEdges) / sizeof(kGluFiniteEdges[0]);
+constexpr uint32_t kGluNumExtreme = sizeof(kGluExtremeEdges) / sizeof(kGluExtremeEdges[0]);
+
+// One input element of row mode `mode` (rows cycle through the modes: row r uses r % 6).
+uint16_t glu_value(uint32_t mode) {
+    switch (mode) {
+        case 0u:  // Gaussian + 1 / 8 finite edges
+            return g_rng.below(8) == 0u ? kGluFiniteEdges[g_rng.below(kGluNumFinite)] : f2bf(float(g_rng.normal() * 2.5));
+        case 1u:  // large magnitudes (exp(-g) overflow / underflow, +-100 scale)
+            return f2bf(float(g_rng.normal() * 60.0));
+        case 2u:  // Gaussian + 1 / 16 Inf / NaN / max finite (non-finite quantizer row)
+            return g_rng.below(16) == 0u ? kGluExtremeEdges[g_rng.below(kGluNumExtreme)] : f2bf(float(g_rng.normal()));
+        case 3u:  // +0 / -0 only (all-zero row)
+            return g_rng.below(2) == 0u ? uint16_t(0x0000u) : uint16_t(0x8000u);
+        case 4u:  // BF16 subnormals only
+            return uint16_t((g_rng.below(2) << 15) | (1u + g_rng.below(0x7Fu)));
+        default:  // small Gaussian + occasional +-100
+            return g_rng.below(32) == 0u ? (g_rng.below(2) == 0u ? uint16_t(0x42C8u) : uint16_t(0xC2C8u))
+                                         : f2bf(float(g_rng.normal() * 0.5));
+    }
+}
+// exhaustive: the gate operand (SwiGLU gate / attention g) of element i is BF16 pattern i % 65536.
+void fill_glu_inputs(bool swiglu, uint16_t* a, uint16_t* b, uint32_t M, uint32_t K, bool exhaustive) {
+    for (uint32_t r = 0; r < M; ++r) {
+        for (uint32_t c = 0; c < K; ++c) {
+            const size_t i = size_t(r) * K + c;
+            if (exhaustive) {
+                const uint16_t pat   = uint16_t(i & 0xFFFFu);
+                const uint16_t other = f2bf(float(g_rng.normal() * 1.5));
+                a[i]                 = swiglu ? pat : other;
+                b[i]                 = swiglu ? other : pat;
+            } else {
+                a[i] = glu_value(r % 6u);
+                b[i] = glu_value(r % 6u);
+            }
+        }
+    }
+}
+
+Status glu_fused(bool swiglu, const uint16_t* a, const uint16_t* b, uint32_t M, uint32_t K, uint32_t T, void* scr,
+                 uint64_t sbytes, MgMxf4Rows* out, uint16_t* xo) {
+    return swiglu ? mg_swiglu_mxf4_quant_rows(g_s, a, b, M, K, T, scr, sbytes, out, xo)
+                  : mg_attn_gate_mxf4_quant_rows(g_s, a, b, M, K, T, scr, sbytes, out, xo);
+}
+Status glu_exact(bool swiglu, const uint16_t* a, const uint16_t* b, uint16_t* v, uint32_t M, uint32_t K) {
+    return swiglu ? mg_swiglu_exact(g_s, a, b, v, M, K) : mg_attn_gate_exact(g_s, a, b, v, M, K);
+}
+
+// Fused == unfused, bitwise: whole scratch (same 0xCD stale fill => untouched gaps compare too), layout, BF16 copy,
+// and in place on either input. Returns "" on success, else a description.
+std::string glu_case(bool swiglu, uint32_t M, uint32_t K, uint32_t T, bool exhaustive) {
+    const size_t   n = size_t(M) * K;
+    DBuf<uint16_t> a(n), b(n), v(n), xo(n), ia(n), ib(n);
+    fill_glu_inputs(swiglu, a.p, b.p, M, K, exhaustive);
+    std::memcpy(ia.p, a.p, a.bytes());
+    std::memcpy(ib.p, b.p, b.bytes());
+    std::memset(xo.p, 0xEE, xo.bytes());
+    const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, K, T);
+    DBuf<uint8_t>  s_ref(sbytes), s_fu(sbytes), s_nc(sbytes), s_ia(sbytes), s_ib(sbytes);
+    for (DBuf<uint8_t>* s : {&s_ref, &s_fu, &s_nc, &s_ia, &s_ib}) std::memset(s->p, 0xCD, s->bytes());
+    MgMxf4Rows ar{}, af{}, an{}, aa{}, ab{};
+    char       buf[256];
+    auto fail = [&](const char* what, const Status& st) {
+        std::snprintf(buf, sizeof(buf), "%s M %u K %u T %u: %s %s", swiglu ? "swiglu" : "attn_gate", M, K, T, what,
+                      st.message.c_str());
+        return std::string(buf);
+    };
+    if (Status st = glu_exact(swiglu, a.p, b.p, v.p, M, K); !st.ok()) return fail("exact", st);
+    if (Status st = mg_nvfp4_prefill_mxf4_quant_rows(g_s, v.p, M, K, T, s_ref.p, sbytes, &ar); !st.ok())
+        return fail("quant_rows", st);
+    if (Status st = glu_fused(swiglu, a.p, b.p, M, K, T, s_fu.p, sbytes, &af, xo.p); !st.ok()) return fail("fused", st);
+    if (Status st = glu_fused(swiglu, a.p, b.p, M, K, T, s_nc.p, sbytes, &an, nullptr); !st.ok())
+        return fail("fused (no copy)", st);
+    if (Status st = glu_fused(swiglu, ia.p, b.p, M, K, T, s_ia.p, sbytes, &aa, ia.p); !st.ok())
+        return fail("fused (in place on input 0)", st);
+    if (Status st = glu_fused(swiglu, a.p, ib.p, M, K, T, s_ib.p, sbytes, &ab, ib.p); !st.ok())
+        return fail("fused (in place on input 1)", st);
+    if (!sync_ok("fused gate + quant")) return fail("sync", Status::Ok());
+    const bool lay = af.layout.total == ar.layout.total && af.layout.rows_padded == ar.layout.rows_padded &&
+                     af.layout.q_row_bytes == ar.layout.q_row_bytes && af.layout.terms == ar.layout.terms &&
+                     an.layout.total == ar.layout.total && aa.layout.total == ar.layout.total &&
+                     ab.layout.total == ar.layout.total && af.scratch == s_fu.p && an.scratch == s_nc.p;
+    const bool scr = std::memcmp(s_ref.p, s_fu.p, sbytes) == 0 && std::memcmp(s_ref.p, s_nc.p, sbytes) == 0 &&
+                     std::memcmp(s_ref.p, s_ia.p, sbytes) == 0 && std::memcmp(s_ref.p, s_ib.p, sbytes) == 0;
+    const bool copy = std::memcmp(v.p, xo.p, v.bytes()) == 0;
+    const bool inpl = std::memcmp(v.p, ia.p, v.bytes()) == 0 && std::memcmp(v.p, ib.p, v.bytes()) == 0;
+    if (lay && scr && copy && inpl) return std::string();
+    size_t first = n;
+    for (size_t i = 0; i < n && first == n; ++i)
+        if (v.p[i] != xo.p[i]) first = i;
+    std::snprintf(buf, sizeof(buf), "%s M %u K %u T %u: scratch %s, BF16 copy %s (first diff %zu), in place %s, layout %s",
+                  swiglu ? "swiglu" : "attn_gate", M, K, T, scr ? "==" : "DIFFERS", copy ? "==" : "DIFFERS", first,
+                  inpl ? "==" : "DIFFERS", lay ? "ok" : "BAD");
+    return std::string(buf);
+}
+
+void test_glu_quant() {
+    const uint32_t rows_l[] = {1u, 7u, 128u, 130u};
+    const uint32_t ks_l[]   = {64u, 256u, 2048u, 9984u};
+    for (const bool swiglu : {true, false}) {
+        const char* name = swiglu ? "mg_swiglu_mxf4_quant_rows" : "mg_attn_gate_mxf4_quant_rows";
+        for (uint32_t T = 1; T <= 2; ++T) {
+            uint32_t    cases = 0, fails = 0;
+            std::string first;
+            for (const uint32_t M : rows_l) {
+                for (const uint32_t K : ks_l) {
+                    const std::string e = glu_case(swiglu, M, K, T, false);
+                    ++cases;
+                    if (!e.empty()) {
+                        ++fails;
+                        if (first.empty()) first = e;
+                    }
+                }
+            }
+            report(fails == 0u,
+                   "%s T %u: rows {1, 7, 128, 130} x K {64, 256, 2048, 9984}, zero / -0 / subnormal / +-100 / "
+                   "exp-overflow / Inf / NaN rows: %u / %u cases BITWISE == unfused (scratch, BF16 copy, in place)%s%s",
+                   name, T, cases - fails, cases, first.empty() ? "" : "; first failure: ", first.c_str());
+        }
+        // Every other register-resident quantizer variant: (128 x 2), (128 x 4), (512 x 3) incl. the k limit.
+        const uint32_t extra[][3] = {{37u, 4096u, 1u}, {33u, 8192u, 2u}, {70u, kMgInterSize, 2u}, {130u, kMgMxf4MaxRegK, 1u}};
+        for (const auto& c : extra) {
+            const std::string e = glu_case(swiglu, c[0], c[1], c[2], false);
+            report(e.empty(), "%s M %u K %u T %u (quantizer variant %s): BITWISE == unfused%s%s", name, c[0], c[1], c[2],
+                   c[1] <= 4096u ? "128 x 2" : (c[1] <= 8192u ? "128 x 4" : "512 x 3"), e.empty() ? "" : ": ",
+                   e.c_str());
+        }
+        for (uint32_t T = 1; T <= 2; ++T) {
+            const std::string e = glu_case(swiglu, 8u, 8192u, T, true);
+            report(e.empty(), "%s T %u: all 65536 BF16 %s bit patterns (8 x 8192): BITWISE == unfused%s%s", name, T,
+                   swiglu ? "gate" : "g", e.empty() ? "" : ": ", e.c_str());
+        }
+    }
+}
+
+// Argument guards of (A''): nothing enqueued on rejection (BF16 copy / scratch untouched).
+void test_glu_guards() {
+    const uint32_t M = 8, K = 256, T = 2;
+    DBuf<uint16_t> a(size_t(M) * K + 64u), b(size_t(M) * K + 64u), xo(size_t(M) * K + 16u);
+    fill_x(a.p, a.n, 1.0);
+    fill_x(b.p, b.n, 1.0);
+    std::memset(xo.p, 0xEE, xo.bytes());
+    const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, K, T);
+    DBuf<uint8_t>  scr(sbytes + 256u);
+    std::memset(scr.p, 0xCD, scr.bytes());
+    const ErrorCode IA = ErrorCode::InvalidArgument;
+    const ErrorCode UN = ErrorCode::Unsupported;
+    for (const bool swiglu : {true, false}) {
+        MgMxf4Rows o{};
+        auto       call = [&](const uint16_t* ap, const uint16_t* bp, uint32_t rows, uint32_t k, uint32_t terms, void* sp,
+                        uint64_t sb, MgMxf4Rows* out, uint16_t* xop) {
+            return glu_fused(swiglu, ap, bp, rows, k, terms, sp, sb, out, xop).code;
+        };
+        bool ok = true;
+        ok = ok && call(a.p, b.p, 0u, K, T, scr.p, sbytes, &o, nullptr) == ErrorCode::Ok && o.layout.rows == 0u;
+        ok = ok && call(a.p, b.p, M, K, 3u, scr.p, sbytes, &o, nullptr) == IA;
+        ok = ok && call(a.p, b.p, M, K, T, scr.p, sbytes, nullptr, nullptr) == IA;
+        ok = ok && call(nullptr, b.p, M, K, T, scr.p, sbytes, &o, nullptr) == IA;
+        ok = ok && call(a.p, nullptr, M, K, T, scr.p, sbytes, &o, nullptr) == IA;
+        ok = ok && call(a.p, b.p, M, K, T, nullptr, sbytes, &o, nullptr) == IA;
+        ok = ok && call(a.p, b.p, kMgMaxPrefillRows + 1u, K, T, scr.p, sbytes, &o, nullptr) == IA;
+        ok = ok && call(a.p, b.p, M, K, T, scr.p, sbytes - 1u, &o, nullptr) == IA;
+        ok = ok && call(a.p, b.p, M, K, T, scr.p + 8, sbytes, &o, nullptr) == IA;
+        ok = ok && call(a.p, b.p, M, K, T, scr.p, sbytes, &o, xo.p + 1) == IA;   // misaligned BF16 copy
+        ok = ok && call(a.p, b.p, M, K, T, a.p, sbytes, &o, nullptr) == IA;      // scratch overlaps an input
+        ok = ok && call(a.p, b.p, M, K, T, scr.p, sbytes, &o, reinterpret_cast<uint16_t*>(scr.p)) == IA;  // copy on scratch
+        ok = ok && call(a.p, b.p, M, K, T, scr.p, sbytes, &o, a.p + 8) == IA;    // partial overlap with input 0
+        ok = ok && call(a.p, b.p, M, K, T, scr.p, sbytes, &o, b.p + 8) == IA;    // partial overlap with input 1
+        ok = ok && call(a.p, b.p, M, K + 16u, T, scr.p, sbytes * 2u, &o, nullptr) == UN;  // K % 64
+        ok = ok && call(a.p, b.p, M, 0u, T, scr.p, sbytes, &o, nullptr) == UN;            // K 0
+        ok = ok && call(a.p, b.p, 1u, kMgMxf4MaxRegK + 64u, T, scr.p, sbytes, &o, nullptr) == UN;  // K > reg limit
+        ok = ok && call(a.p + 4, b.p, M, K, T, scr.p, sbytes, &o, nullptr) == UN;  // 8-byte aligned input 0
+        ok = ok && call(a.p, b.p + 4, M, K, T, scr.p, sbytes, &o, nullptr) == UN;  // 8-byte aligned input 1
+        ok = ok && sync_ok("fused gate guards");
+        uint64_t touched = 0;
+        for (size_t i = 0; i < xo.n; ++i) touched += xo.p[i] != 0xEEEEu;
+        for (size_t i = 0; i < scr.n; ++i) touched += scr.p[i] != 0xCDu;
+        report(ok && touched == 0u,
+               "%s guards: rows 0 Ok; terms 3 / null out / inputs / scratch / rows > max / small or misaligned scratch / "
+               "misaligned BF16 copy / scratch or partial input overlap => InvalidArgument; K %% 64 / K 0 / K > %u / "
+               "misaligned inputs => Unsupported; copy / scratch untouched (%" PRIu64 " touched)",
+               swiglu ? "mg_swiglu_mxf4_quant_rows" : "mg_attn_gate_mxf4_quant_rows", kMgMxf4MaxRegK, touched);
+    }
+}
+
+// GEMM tile-selection audit: what the automatic selection picks for the MG-1.5 TP=2 shapes. On a 48-SM GB10 the
+// makespan model (see mg_prefill_mxf4.cu) must pick BM 128 (cfg 0) for every N >= 2048 at M 1024 .. 4096, both T.
+void test_tile_audit() {
+    int sms = 0, dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        report(false, "tile audit: device query failed");
+        return;
+    }
+    struct Shape {
+        uint32_t    N, K;
+        const char* what;
+    };
+    const Shape    shapes[] = {{6656u, 6656u, "[6656, 6656]"}, {2048u, 6656u, "[2048, 6656]"}, {128u, 6656u, "[128, 6656]"},
+                               {6656u, 2048u, "[6656, 2048]"}, {9984u, 6656u, "[9984, 6656]"}, {6656u, 9984u, "[6656, 9984]"}};
+    const uint32_t Ms[]     = {1024u, 2048u, 4096u};
+    static const char* const kBM[] = {"128", " 64", " 32"};
+    bool                     big_ok = true;
+    std::printf("  %-14s %5s | %-17s | %-17s   (BM picked by mg_nvfp4_prefill_mxf4_auto_tile, BF16 out, %d SMs)\n",
+                "[N, K]", "M", "T = 1", "T = 2", sms);
+    for (const Shape& sh : shapes) {
+        for (const uint32_t M : Ms) {
+            const uint32_t t1 = mg_nvfp4_prefill_mxf4_auto_tile(M, sh.N, 1u, DType::BF16);
+            const uint32_t t2 = mg_nvfp4_prefill_mxf4_auto_tile(M, sh.N, 2u, DType::BF16);
+            std::printf("  %-14s %5u | BM %s (cfg %u)    | BM %s (cfg %u)\n", sh.what, M, kBM[t1 < 3u ? t1 : 1u], t1,
+                        kBM[t2 < 3u ? t2 : 1u], t2);
+            if (sh.N >= 2048u && (t1 != 0u || t2 != 0u)) big_ok = false;
+        }
+    }
+    if (sms == 48) {
+        report(big_ok, "tile audit (GB10, 48 SMs): BM 128 for every N >= 2048 shape at M {1024, 2048, 4096}, T {1, 2}");
+    } else {
+        std::printf("  (BM 128 for N >= 2048: %s — only asserted on a 48-SM GB10)\n", big_ok ? "yes" : "NO");
+    }
+}
+
+// =====================================================================================================================
 // Guards + resource audit
 // =====================================================================================================================
 void test_guards() {
@@ -1074,6 +1312,76 @@ void bench(cublasLtHandle_t lt) {
     if (have) report(ok, "micro-benchmark ran (6 Muse-Glimmer TP=1 / TP=2 shapes x M {128, 512, 2048})");
 }
 
+// Fused gate + quant (A'') vs unfused (exact elementwise launch + quant_rows) at M 2048: SwiGLU K 9984 (TP=2 I_local),
+// attention gate K 2048 (TP=2 QD_local). Inputs are not modified (out-of-place BF16 copy / unfused intermediate).
+void bench_glu() {
+    section("micro-benchmark: fused gate + quant (A'') vs unfused exact elementwise + quant_rows");
+    const uint32_t M = 2048u, Kmax = 9984u;
+    const size_t   n = size_t(M) * Kmax;
+    uint16_t *     a = nullptr, *b = nullptr, *v = nullptr;
+    uint8_t*       scr = nullptr;
+    cudaEvent_t    e0 = nullptr, e1 = nullptr;
+    const uint64_t sb = mg_nvfp4_prefill_mxf4_scratch_bytes(M, Kmax, 2u);
+    const bool have = cudaMalloc(reinterpret_cast<void**>(&a), n * 2u) == cudaSuccess &&
+                      cudaMalloc(reinterpret_cast<void**>(&b), n * 2u) == cudaSuccess &&
+                      cudaMalloc(reinterpret_cast<void**>(&v), n * 2u) == cudaSuccess &&
+                      cudaMalloc(reinterpret_cast<void**>(&scr), sb) == cudaSuccess &&
+                      cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess;
+    bool ok = have;
+    if (!have) std::printf("  SKIP: could not allocate the ~150 MB benchmark buffers\n");
+    if (ok) {
+        std::vector<uint16_t> h(n);
+        for (auto& x : h) x = f2bf(float(g_rng.normal() * 2.0));
+        ok = cudaMemcpyAsync(a, h.data(), n * 2u, cudaMemcpyHostToDevice, g_s) == cudaSuccess;
+        for (auto& x : h) x = f2bf(float(g_rng.normal() * 2.0));
+        ok = ok && cudaMemcpyAsync(b, h.data(), n * 2u, cudaMemcpyHostToDevice, g_s) == cudaSuccess &&
+             cudaStreamSynchronize(g_s) == cudaSuccess;
+    }
+    auto time_ms = [&](int iters, auto&& fn) -> float {
+        for (int i = 0; i < 2 && ok; ++i) ok = fn().ok();
+        float ms = 0.0f;
+        ok       = ok && cudaEventRecord(e0, g_s) == cudaSuccess;
+        for (int i = 0; i < iters && ok; ++i) ok = fn().ok();
+        ok = ok && cudaEventRecord(e1, g_s) == cudaSuccess && cudaEventSynchronize(e1) == cudaSuccess &&
+             cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess;
+        return ok ? ms / float(iters) : 0.0f;
+    };
+    struct Case {
+        bool        swiglu;
+        uint32_t    K;
+        const char* what;
+    };
+    const Case cases[] = {{true, 9984u, "SwiGLU (TP=2 I_local)"}, {false, 2048u, "attn gate (TP=2 QD_local)"}};
+    std::printf("  %-27s %4s %5s %2s | %9s %9s %9s | %9s %9s | %7s %7s\n", "op", "M", "K", "T", "exact", "quant",
+                "unfused", "fused", "fused+cp", "x", "x(+cp)");
+    for (const Case& c : cases) {
+        for (uint32_t T = 1; T <= 2 && ok; ++T) {
+            const int   iters = 20;
+            MgMxf4Rows  r{};
+            const float te = time_ms(iters, [&] { return glu_exact(c.swiglu, a, b, v, M, c.K); });
+            const float tq = time_ms(iters, [&] { return mg_nvfp4_prefill_mxf4_quant_rows(g_s, v, M, c.K, T, scr, sb, &r); });
+            const float tu = time_ms(iters, [&] {
+                const Status st = glu_exact(c.swiglu, a, b, v, M, c.K);
+                return st.ok() ? mg_nvfp4_prefill_mxf4_quant_rows(g_s, v, M, c.K, T, scr, sb, &r) : st;
+            });
+            const float tf = time_ms(iters, [&] { return glu_fused(c.swiglu, a, b, M, c.K, T, scr, sb, &r, nullptr); });
+            const float tc = time_ms(iters, [&] { return glu_fused(c.swiglu, a, b, M, c.K, T, scr, sb, &r, v); });
+            if (!ok) break;
+            std::printf("  %-27s %4u %5u %2u | %9.4f %9.4f %9.4f | %9.4f %9.4f | %6.2fx %6.2fx\n", c.what, M, c.K, T,
+                        double(te), double(tq), double(tu), double(tf), double(tc), double(tu) / double(tf),
+                        double(tu) / double(tc));
+        }
+    }
+    std::printf("  (ms per call; unfused = exact elementwise + quant_rows back to back; fused+cp also writes the BF16 "
+                "copy; x = unfused / fused)\n");
+    if (e0 != nullptr) (void)cudaEventDestroy(e0);
+    if (e1 != nullptr) (void)cudaEventDestroy(e1);
+    for (void* p : {static_cast<void*>(a), static_cast<void*>(b), static_cast<void*>(v), static_cast<void*>(scr)})
+        if (p != nullptr) (void)cudaFree(p);
+    (void)cudaGetLastError();
+    if (have) report(ok, "fused gate + quant micro-benchmark ran (SwiGLU M 2048 K 9984, attn gate M 2048 K 2048, T 1 / 2)");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1144,6 +1452,13 @@ int main(int argc, char** argv) {
     test_fused_res_norm_quant(33, kMgMaxNormDim, 2, false, true);
     test_fused_guards();
 
+    section("fused gate + quant (A'') vs unfused mg_swiglu_exact / mg_attn_gate_exact + quant_rows (BITWISE)");
+    test_glu_quant();
+    test_glu_guards();
+
+    section("GEMM tile-selection audit (MG-1.5 TP=2 shapes)");
+    test_tile_audit();
+
     section("cuBLASLt cached fallback");
     cublasLtHandle_t lt = nullptr;
     if (cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS) {
@@ -1156,6 +1471,7 @@ int main(int argc, char** argv) {
     section("resource audit");
     test_attrs();
     if (do_bench && lt != nullptr) bench(lt);
+    if (do_bench) bench_glu();
     if (lt != nullptr) (void)cublasLtDestroy(lt);
 
     (void)cudaStreamDestroy(g_s);

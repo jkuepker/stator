@@ -12,6 +12,7 @@
 //   * a 512-thread quantizer variant (K <= 24576: TP=1 down_proj K = 19968) and a looping 256-thread "wide" variant
 //     (K <= 49152: the DFlash-2 drafter fc, K = 33280),
 //   * fused RMSNorm / post-norm residual + next norm -> quantizer kernels (bitwise == the mg_exact.cu norm + quant),
+//   * fused SwiGLU / attention gate -> quantizer kernels (bitwise == mg_swiglu_exact / mg_attn_gate_exact + quant),
 //   * any N (B rows >= n are zero-filled, per-element output guards), F32 / BF16 output with ldo, scalar_scale epilogue.
 //
 // Fragment / scale operand map of mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64 (gid = lane / 4,
@@ -37,6 +38,11 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+// libdevice IEEE expf: the entry point mg_exact.cu's `expf` lowers to (IEEE-strict TU). Called directly (as
+// mg_decode_fused_mma.cu does) so the fused gate kernels never depend on the TU flags: under --use_fast_math `expf`
+// would become __expf, while __nv_expf could only flush a subnormal RESULT (g > ~87.3, where 1 + e == 1 anyway).
+extern "C" __device__ float __nv_expf(float);
 
 namespace stator::muse_glimmer::kernels {
 
@@ -65,6 +71,16 @@ static_assert(Tile<kCfg128>::kBM == 128u && Tile<kCfg64>::kBM == 64u && Tile<kCf
 
 // Ring depth (GB10-calibrated in qw4 v23): 4 stages only where the extra stage stays below the occupancy cliff
 // (BM 128, T = 1: 36 KiB x 2 CTAs); otherwise 3.
+//
+// Wave D audit (sm_121a: 100 KiB SMEM / SM, 99 KiB / CTA, 1 KiB reserved per CTA; stage bytes from Smem below):
+//   cfg       T=1 stage  T=2 stage   ring (stages)                    CTAs / SM allowed by SMEM (T1 / T2)
+//   BM 128     9216 B    13824 B     T1 4 x = 36864, T2 3 x = 41472    2 / 2 (2 CTAs: 75776 / 84992 B)
+//   BM  64     6912 B     9216 B     3 x = 20736 / 27648               4 / 3 (residency decided by registers)
+//   BM  32     5888 B     7168 B     3 x = 17664 / 21504               5 / 4 (4 CTAs: 74752 / 90112 B)
+//   T = 2, BM 128 with 4 stages = 55296 B: exceeds the 48 KiB static-SMEM limit, and even with a dynamic opt-in
+//   2 x (55296 + 1024) = 112640 B > 102400 B => 1 CTA / SM (8 warps: the occupancy cliff the 3-stage ring avoids).
+//   => kept at 3 stages (asserted below). BM 32, T = 2 with 4 stages would also drop 4 -> 3 CTAs / SM; BM 64 could
+//   hold 4 stages but its residency is register-bound — no change without a GB10 measurement.
 template <uint32_t kTileCfg, uint32_t kTerms>
 inline constexpr uint32_t kStagesOf = (kTileCfg == kCfg128 && kTerms == 1u) ? 4u : 3u;
 
@@ -80,6 +96,13 @@ struct Smem {
     static constexpr uint32_t kStages = kStagesOf<kTileCfg, kTerms>;
     static constexpr uint32_t kBytes  = kStages * kStage;
 };
+static_assert(Smem<kCfg128, 1u>::kStage == 9216u && Smem<kCfg128, 2u>::kStage == 13824u, "audit table (BM 128)");
+static_assert(Smem<kCfg64, 1u>::kStage == 6912u && Smem<kCfg64, 2u>::kStage == 9216u, "audit table (BM 64)");
+static_assert(Smem<kCfg32, 1u>::kStage == 5888u && Smem<kCfg32, 2u>::kStage == 7168u, "audit table (BM 32)");
+static_assert(4u * Smem<kCfg128, 2u>::kStage > 48u * 1024u &&
+                  2u * (4u * Smem<kCfg128, 2u>::kStage + 1024u) > 100u * 1024u,
+              "T = 2, BM 128: a 4-stage ring cannot keep 2 CTAs / SM on sm_12x => 3 stages");
+static_assert(Smem<kCfg128, 1u>::kStages == 4u && Smem<kCfg128, 2u>::kStages == 3u, "audited ring depths");
 
 struct MgxQuantParams {
     const uint16_t* x;
@@ -124,6 +147,16 @@ struct MgxNormQuantParams {
     float           next_eps;  // res kernel
     uint32_t        x_f32;     // 1 => x is F32
     uint32_t        centered;  // mode of the norm that produces the quantized activation: 1 => (1 + w), 0 => w
+};
+
+// Fused elementwise gate + quant (A''). q.x / q.ldx are unused; inputs / out are dense [rows, q.k].
+constexpr uint32_t kGluSwiglu   = 0u;  // v = bf16(mul(mul(a, sig(a)), b)), a = gate, b = up      (== mg_swiglu_kernel)
+constexpr uint32_t kGluAttnGate = 1u;  // v = bf16(mul(a, sig(b))),          a = attn, b = g      (== mg_attn_gate_kernel)
+struct MgxGluQuantParams {
+    MgxQuantParams  q;
+    const uint16_t* a;    // gate (SwiGLU) / attn (attention gate)
+    const uint16_t* b;    // up (SwiGLU) / g (attention gate)
+    uint16_t*       out;  // optional BF16 copy of v (nullptr => none); may be EXACTLY a or b (in place)
 };
 
 // =====================================================================================================================
@@ -690,6 +723,109 @@ __global__ void mg_nvfp4_mxf4_res_norm_quant_kernel(MgxNormQuantParams p) {
 }
 
 // =====================================================================================================================
+// (A'') Fused elementwise gate + quant: the (A) register-resident quantizer with the BF16 row produced in registers
+// from TWO inputs. Per element EXACTLY mg_exact.cu (sigmoid_exact + mg_swiglu_kernel / mg_attn_gate_kernel):
+//   sig(g) = div.rn(1, add.rn(1, expf(-g)));  SwiGLU v = f2bf(mul.rn(mul.rn(g, sig(g)), u));  gate v = f2bf(mul.rn(a,
+//   sig(g))). The values are then handed to mgx_quant_finish (the same code as mg_nvfp4_mxf4_quant_kernel) => the same
+//   scratch bits as mg_swiglu_exact / mg_attn_gate_exact + mg_nvfp4_prefill_mxf4_quant_rows.
+// In place (out == a or b): thread t reads ALL its blocks of both inputs before it writes any of them, and no other
+// thread touches those elements => safe (plain coherent ld.global.cs loads, no __restrict__ / .nc).
+// =====================================================================================================================
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// == mg_exact.cu sigmoid_exact (the sign flip of -g as a bit XOR: exact, NaN-agnostic — == mg_decode_fused_mma.cu
+// w4f_swiglu, exhaustively verified against mg_swiglu_exact).
+__device__ __forceinline__ float mgx_sigmoid_exact(float g) {
+    const float e = __nv_expf(__uint_as_float(__float_as_uint(g) ^ 0x80000000u));
+    return mgx_div_rn(1.0f, mgx_add_rn(1.0f, e));
+}
+// One element -> BF16 bits (low 16).
+template <uint32_t kOp>
+__device__ __forceinline__ uint32_t mgx_glu1(float a, float b) {
+    const float s = mgx_sigmoid_exact(kOp == kGluSwiglu ? a : b);
+    const float v = kOp == kGluSwiglu ? mgx_mul_rn(mgx_mul_rn(a, s), b) : mgx_mul_rn(a, s);
+    return mgx_f2bf(v);
+}
+// One packed BF16 pair of each input (low half = even element) -> packed BF16 pair of v.
+template <uint32_t kOp>
+__device__ __forceinline__ uint32_t mgx_glu_pair(uint32_t wa, uint32_t wb) {
+    const uint32_t lo = mgx_glu1<kOp>(__uint_as_float(wa << 16), __uint_as_float(wb << 16));
+    const uint32_t hi = mgx_glu1<kOp>(__uint_as_float(wa & 0xFFFF0000u), __uint_as_float(wb & 0xFFFF0000u));
+    return lo | (hi << 16);
+}
+template <uint32_t kOp>
+__device__ __forceinline__ uint4 mgx_glu_vec(uint4 a, uint4 b) {
+    return make_uint4(mgx_glu_pair<kOp>(a.x, b.x), mgx_glu_pair<kOp>(a.y, b.y), mgx_glu_pair<kOp>(a.z, b.z),
+                      mgx_glu_pair<kOp>(a.w, b.w));
+}
+#endif
+
+template <uint32_t kOp, uint32_t kTerms, uint32_t kThreads, uint32_t kBPT>
+__launch_bounds__(kThreads, (512u / kThreads) > 0u ? (512u / kThreads) : 1u)
+__global__ void mg_nvfp4_mxf4_glu_quant_kernel(MgxGluQuantParams p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    static_assert(kOp == kGluSwiglu || kOp == kGluAttnGate, "SwiGLU or attention gate");
+    static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
+    static_assert(kThreads % 32u == 0u && kThreads >= 64u && kThreads <= 512u, "whole warps");
+    static_assert(kBPT >= 1u && kBPT <= 4u, "<= 4 register-resident blocks per thread");
+    __shared__ uint32_t red[kThreads / 32u];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t row  = blockIdx.x;
+    const uint32_t nblk = p.q.k >> 4;  // multiple of 4
+    if (row >= p.q.rows) {
+        mgx_quant_zero_row<kTerms>(p.q, row, tid, kThreads);  // padded row: never touches out; no barrier below
+        return;
+    }
+
+    // Pass 1 (the only DRAM read): every owned block of both inputs in flight before any arithmetic / store.
+    const uint64_t        base = uint64_t(row) * p.q.k;
+    const uint16_t* const arow = p.a + base;
+    const uint16_t* const brow = p.b + base;
+    uint4                 xr[kBPT][2];
+    uint4                 yr[kBPT][2];
+#pragma unroll
+    for (uint32_t i = 0u; i < kBPT; ++i) {
+        const uint32_t b = tid + i * kThreads;
+        if (b < nblk) {
+            xr[i][0] = __ldcs(reinterpret_cast<const uint4*>(arow + uint64_t(b) * 16u));
+            xr[i][1] = __ldcs(reinterpret_cast<const uint4*>(arow + uint64_t(b) * 16u + 8u));
+            yr[i][0] = __ldcs(reinterpret_cast<const uint4*>(brow + uint64_t(b) * 16u));
+            yr[i][1] = __ldcs(reinterpret_cast<const uint4*>(brow + uint64_t(b) * 16u + 8u));
+        } else {
+            xr[i][0] = make_uint4(0u, 0u, 0u, 0u);
+            xr[i][1] = make_uint4(0u, 0u, 0u, 0u);
+            yr[i][0] = make_uint4(0u, 0u, 0u, 0u);
+            yr[i][1] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    // Pass 2 (registers): v = BF16 gate value, optional BF16 copy, running |v| max bits.
+    uint16_t* const orow = p.out != nullptr ? p.out + base : nullptr;
+    uint32_t        am   = 0u;
+#pragma unroll
+    for (uint32_t i = 0u; i < kBPT; ++i) {
+        const uint32_t b = tid + i * kThreads;
+        if (b < nblk) {
+            xr[i][0] = mgx_glu_vec<kOp>(xr[i][0], yr[i][0]);
+            xr[i][1] = mgx_glu_vec<kOp>(xr[i][1], yr[i][1]);
+            if (orow != nullptr) {
+                uint4* const dst = reinterpret_cast<uint4*>(orow + uint64_t(b) * 16u);
+                dst[0]           = xr[i][0];
+                dst[1]           = xr[i][1];
+            }
+        }
+        am = mgx_absmax_block(am, xr[i][0], xr[i][1]);
+    }
+    // Pass 3 (registers only): the shared (A) row scale + per-block code.
+    mgx_quant_finish<kTerms, kThreads, kBPT>(p.q, row, am, xr, red);
+#else
+    (void)p;
+#if defined(__CUDA_ARCH__)
+    __trap();  // unreachable: the host dispatch is gated on mg_nvfp4_prefill_mxf4_device_ok() (sm_120+)
+#endif
+#endif
+}
+
+// =====================================================================================================================
 // (B) GEMM: kWM (M) x 4 (N) warps, warp tile (16 kMT) rows x 32 cols (kMT x m16, 4 x n8) = 16 kMT FP32 accumulators
 // per thread. kStages-deep cp.async ring, one commit group per k-tile slot (empty groups keep the count uniform), ONE
 // barrier per k-tile: iteration kt waits for group kt, the barrier publishes stage kt % kStages and retires every
@@ -1146,6 +1282,74 @@ Status launch_norm_quant(const char* fn, cudaStream_t stream, bool res, const vo
     return Status::Ok();
 }
 
+// Fused gate + quant (A''): the SAME (threads, blocks / thread) variant quant_variant(k) picks for the plain quantizer
+// (0..4; k <= kMgMxf4MaxRegK is validated before, so the looping wide variant 5 never applies).
+template <uint32_t kOp, uint32_t kTerms>
+void enqueue_glu_quant_t(cudaStream_t st, const MgxGluQuantParams& p, uint32_t variant, uint32_t grid) {
+    const dim3 g(grid);
+    switch (variant) {
+        case 0u: mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 128u, 1u><<<g, dim3(128u), 0, st>>>(p); break;
+        case 1u: mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 128u, 2u><<<g, dim3(128u), 0, st>>>(p); break;
+        case 2u: mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 128u, 4u><<<g, dim3(128u), 0, st>>>(p); break;
+        case 3u: mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 256u, 4u><<<g, dim3(256u), 0, st>>>(p); break;
+        default: mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 512u, 3u><<<g, dim3(512u), 0, st>>>(p); break;
+    }
+}
+
+// Shared host validation + launch of (A''). Nothing is enqueued on rejection.
+Status launch_glu_quant(const char* fn, uint32_t op, cudaStream_t stream, const uint16_t* a, const uint16_t* b,
+                        uint32_t rows, uint32_t k, uint32_t terms, void* scratch, uint64_t scratch_bytes,
+                        MgMxf4Rows* out, uint16_t* bf16_out) {
+    if (out == nullptr) return bad(fn, "null out");
+    if (terms != 1u && terms != 2u) return bad(fn, "terms must be 1 or 2");
+    if (rows == 0u) {
+        *out = MgMxf4Rows{static_cast<const uint8_t*>(scratch), mg_nvfp4_prefill_mxf4_layout(0u, k, terms)};
+        return Status::Ok();
+    }
+    if (rows > kMgMaxPrefillRows) return bad(fn, "rows > kMgMaxPrefillRows");
+    if (a == nullptr || b == nullptr || scratch == nullptr) return bad(fn, "null input / scratch");
+    if (!mg_mxf4_glu_quant_k_ok(k)) return unsupported(fn, "needs 64 <= k <= kMgMxf4MaxRegK (24576), k % 64 == 0");
+    if (!aligned(a, 16u) || !aligned(b, 16u)) return unsupported(fn, "inputs must be 16-byte aligned");
+    const MgMxf4Layout l = mg_nvfp4_prefill_mxf4_layout(rows, k, terms);
+    if (!aligned(scratch, 16u)) return bad(fn, "scratch must be 16-byte aligned");
+    if (scratch_bytes < l.total) return bad(fn, "scratch_bytes < mg_nvfp4_prefill_mxf4_layout(rows, k, terms).total");
+    if (bf16_out != nullptr && !aligned(bf16_out, 16u)) return bad(fn, "bf16_out must be 16-byte aligned");
+    const uint64_t eb = uint64_t(rows) * k * 2u;
+    if (overlap(a, eb, scratch, l.total) || overlap(b, eb, scratch, l.total) || overlap(bf16_out, eb, scratch, l.total))
+        return bad(fn, "scratch overlaps an input / bf16_out");
+    // In place is fine (each element is read before the same thread writes it); a partial overlap is a race.
+    if ((bf16_out != a && overlap(bf16_out, eb, a, eb)) || (bf16_out != b && overlap(bf16_out, eb, b, eb)))
+        return bad(fn, "bf16_out partially overlaps an input (only exact in-place aliasing is allowed)");
+    if (!mg_nvfp4_prefill_mxf4_device_ok()) return unsupported(fn, "device lacks mxf4nvf4 mma.sync (needs sm_120+)");
+
+    uint8_t* const    base = static_cast<uint8_t*>(scratch);
+    MgxGluQuantParams p{};
+    p.q.x         = nullptr;
+    p.q.q         = base + l.q_off;
+    p.q.s         = reinterpret_cast<uint32_t*>(base + l.s_off);
+    p.q.row_scale = reinterpret_cast<float*>(base + l.r_off);
+    p.q.q_row     = l.q_row_bytes;
+    p.q.s_term    = l.s_term_bytes / 4u;
+    p.q.s_kt      = l.s_kt_bytes / 4u;
+    p.q.ldx       = k;
+    p.q.rows      = rows;
+    p.q.k         = k;
+    p.a           = a;
+    p.b           = b;
+    p.out         = bf16_out;
+    const uint32_t variant = quant_variant(k);
+    if (op == kGluSwiglu) {
+        if (terms == 1u) enqueue_glu_quant_t<kGluSwiglu, 1u>(stream, p, variant, l.rows_padded);
+        else enqueue_glu_quant_t<kGluSwiglu, 2u>(stream, p, variant, l.rows_padded);
+    } else {
+        if (terms == 1u) enqueue_glu_quant_t<kGluAttnGate, 1u>(stream, p, variant, l.rows_padded);
+        else enqueue_glu_quant_t<kGluAttnGate, 2u>(stream, p, variant, l.rows_padded);
+    }
+    if (Status st = launch_status(fn); !st.ok()) return st;
+    *out = MgMxf4Rows{base, l};
+    return Status::Ok();
+}
+
 // ---- GEMM tile selection --------------------------------------------------------------------------------------------
 template <uint32_t kCfg, uint32_t kTerms, bool kF32>
 int occ_query() noexcept {
@@ -1183,6 +1387,17 @@ int occupancy(int dev, uint32_t cfg, uint32_t terms, bool f32) noexcept {
 // Makespan model (relative units; == qw4 v23 tile_cost, GB10-calibrated): the busiest SM runs n = ceil(ctas / sms)
 // CTAs in rounds of occ concurrent CTAs; a round of k CTAs (w = k * warps) costs k / sat(w), sat = 1 (>= 16 warps),
 // 0.8 (>= 8), 0.6 (fewer). Per CTA: BM / eff(cfg), eff = {1.0, 0.62, 0.38} for BM {128, 64, 32}.
+//
+// Wave D audit (GB10: 48 SMs; occ BM 128 = 2 for T = 1 and 2 — SMEM table above, <= 128 regs by launch bounds;
+// BM 64 = 2..3; BM 32 = 4). Costs (BM 128 | BM 64 | BM 32), MG-1.5 TP=2 [N, K]:
+//   gx 52 ([6656, 6656] / [6656, 2048] / [6656, 9984]): M 1024 1184 | 1858 | 3010, M 2048 2304 | 3639 | ...,
+//                                                       M 4096 4512 | 7226 | ...                      => BM 128
+//   gx 78 ([9984, 6656]):                               M 1024 1696 | 2684, M 2048 3328 | 5368          => BM 128
+//   gx 16 ([2048, 6656]):                               M 1024  416 |  619 | 989, M 2048 768 | 1161     => BM 128
+//   gx  1 ([128, 6656]):                                M 1024 / 2048  160 | 129 | 140 / 210 => BM 64 (16 / 32 CTAs
+//                                                       on 48 SMs beat 8 / 16), M 4096 160 | 206        => BM 128
+// BM 64 is therefore never picked for [6656, 9984] or [2048, 6656] at M = 1024..2048 (it is picked only for the tiny
+// gx = 1 grid, where it doubles the busy SMs), and T does not change any pick => no retune (selection unchanged).
 double tile_cost(uint32_t cfg, uint64_t ctas, int occ, int sms) noexcept {
     static constexpr double   kEff[kMgMxf4NumTileCfgs]   = {1.0, 0.62, 0.38};
     static constexpr uint32_t kBMs[kMgMxf4NumTileCfgs]   = {128u, 64u, 32u};
@@ -1421,6 +1636,14 @@ void probe_quant(AttrAcc* a) {
     probe(mg_nvfp4_mxf4_res_norm_quant_kernel<kTerms, 1u>, "mg_nvfp4_mxf4_res_norm_quant_kernel<1>", a);
     probe(mg_nvfp4_mxf4_res_norm_quant_kernel<kTerms, 2u>, "mg_nvfp4_mxf4_res_norm_quant_kernel<2>", a);
 }
+template <uint32_t kOp, uint32_t kTerms>
+void probe_glu(AttrAcc* a) {
+    probe(mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 128u, 1u>, "mg_nvfp4_mxf4_glu_quant_kernel<128x1>", a);
+    probe(mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 128u, 2u>, "mg_nvfp4_mxf4_glu_quant_kernel<128x2>", a);
+    probe(mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 128u, 4u>, "mg_nvfp4_mxf4_glu_quant_kernel<128x4>", a);
+    probe(mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 256u, 4u>, "mg_nvfp4_mxf4_glu_quant_kernel<256x4>", a);
+    probe(mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 512u, 3u>, "mg_nvfp4_mxf4_glu_quant_kernel<512x3>", a);
+}
 template <uint32_t kCfg>
 void probe_gemm(AttrAcc* a) {
     probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 1u, false>, "mg_nvfp4_mxf4_gemm_kernel<T1,bf16>", a);
@@ -1507,6 +1730,20 @@ Status mg_post_norm_res_add_norm_mxf4_quant_rows(cudaStream_t stream, const void
     return mxf4_impl::launch_norm_quant("mg_post_norm_res_add_norm_mxf4_quant_rows", stream, true, o, o_dtype,
                                         post_w_bf16, h_inout_bf16, next_w_bf16, post_eps, next_eps, next_centered, rows,
                                         k, terms, scratch, scratch_bytes, out, x_bf16_out);
+}
+
+Status mg_swiglu_mxf4_quant_rows(cudaStream_t stream, const uint16_t* gate_bf16, const uint16_t* up_bf16, uint32_t rows,
+                                 uint32_t k, uint32_t terms, void* scratch, uint64_t scratch_bytes, MgMxf4Rows* out,
+                                 uint16_t* bf16_out) {
+    return mxf4_impl::launch_glu_quant("mg_swiglu_mxf4_quant_rows", mxf4_impl::kGluSwiglu, stream, gate_bf16, up_bf16,
+                                       rows, k, terms, scratch, scratch_bytes, out, bf16_out);
+}
+
+Status mg_attn_gate_mxf4_quant_rows(cudaStream_t stream, const uint16_t* attn_bf16, const uint16_t* g_bf16,
+                                    uint32_t rows, uint32_t k, uint32_t terms, void* scratch, uint64_t scratch_bytes,
+                                    MgMxf4Rows* out, uint16_t* bf16_out) {
+    return mxf4_impl::launch_glu_quant("mg_attn_gate_mxf4_quant_rows", mxf4_impl::kGluAttnGate, stream, attn_bf16,
+                                       g_bf16, rows, k, terms, scratch, scratch_bytes, out, bf16_out);
 }
 
 Status mg_nvfp4_prefill_mxf4_gemm(cudaStream_t stream, const MgMxf4Rows& a, const MgNvfp4Weight& w, void* out,
@@ -1706,6 +1943,10 @@ Status mg_prefill_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t
     mxf4_impl::AttrAcc a;
     mxf4_impl::probe_quant<1u>(&a);
     mxf4_impl::probe_quant<2u>(&a);
+    mxf4_impl::probe_glu<mxf4_impl::kGluSwiglu, 1u>(&a);
+    mxf4_impl::probe_glu<mxf4_impl::kGluSwiglu, 2u>(&a);
+    mxf4_impl::probe_glu<mxf4_impl::kGluAttnGate, 1u>(&a);
+    mxf4_impl::probe_glu<mxf4_impl::kGluAttnGate, 2u>(&a);
     mxf4_impl::probe_gemm<mxf4_impl::kCfg128>(&a);
     mxf4_impl::probe_gemm<mxf4_impl::kCfg64>(&a);
     mxf4_impl::probe_gemm<mxf4_impl::kCfg32>(&a);
