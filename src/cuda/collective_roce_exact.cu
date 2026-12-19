@@ -78,6 +78,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <type_traits>
 
@@ -291,6 +292,9 @@ __device__ __forceinline__ void st_roce_stage(uint8_t* __restrict__ dst, const u
     const T*       s  = reinterpret_cast<const T*>(src + done);
     T*             d  = reinterpret_cast<T*>(dst + done);
     const uint64_t ne = (nbytes - done) / sizeof(T);
+    // STACK:0 rule: element tail kept rolled. A runtime-unrolled grid-stride loop needs its 64-bit trip count
+    // ceil((ne - tid) / stride) with a runtime stride => nvcc's udiv64 ABI subroutine => a stack frame.
+#pragma unroll 1
     for (uint64_t i = tid; i < ne; i += stride) st_roce_st_cg(d + i, s[i]);
 }
 
@@ -355,6 +359,10 @@ __device__ __forceinline__ void st_roce_combine(uint8_t* dst, const uint8_t* loc
     const T*       p  = reinterpret_cast<const T*>(peer + done);
     T*             d  = reinterpret_cast<T*>(dst + done);
     const uint64_t ne = (nbytes - done) / sizeof(T);
+    // STACK:0 rule (REG:40 STACK:8 on the two F32 kernels, the only instantiation whose tiny 4-byte body invites a
+    // runtime unroll here): pinned rolled like the two vector loops above — an unrolled grid-stride loop computes its
+    // 64-bit trip count with a runtime stride via the udiv64 ABI subroutine (stack frame). Same element -> thread map.
+#pragma unroll 1
     for (uint64_t i = tid; i < ne; i += stride) {
         d[i] = st_roce_sum_elem<kOp, T>(l[i], st_roce_ld_cv(p + i), rank0);
     }
@@ -915,28 +923,34 @@ Status roce_kernel_attrs_for_test(uint64_t* max_local_bytes, uint64_t* max_stati
     *max_local_bytes       = 0;
     *max_static_smem_bytes = 0;
     cudaError_t e          = cudaSuccess;
-    auto        probe      = [&](auto* kernel) {
+    // Every kernel with a non-zero local frame (STACK or LOCAL) is named on stderr, so a failing audit points at the
+    // culprit without a cuobjdump round trip. The returned maxima (the strict test contract) are unchanged.
+    auto probe = [&](const char* name, auto* kernel) {
         if (e != cudaSuccess) return;
         cudaFuncAttributes attr{};
         e = cudaFuncGetAttributes(&attr, kernel);
         if (e != cudaSuccess) return;
         const uint64_t local = static_cast<uint64_t>(attr.localSizeBytes);
         const uint64_t smem  = static_cast<uint64_t>(attr.sharedSizeBytes);
+        if (local != 0u) {
+            std::fprintf(stderr, "[roce audit] %s: localSizeBytes %llu (regs %d)\n", name,
+                         static_cast<unsigned long long>(local), attr.numRegs);
+        }
         if (local > *max_local_bytes) *max_local_bytes = local;
         if (smem > *max_static_smem_bytes) *max_static_smem_bytes = smem;
     };
-    probe(st_roce_allreduce_bf16_exact);
-    probe(st_roce_allreduce_f32_exact);
-    probe(st_roce_allgather_bf16_exact);
-    probe(st_roce_allreduce_bf16_hc_write_exact);
-    probe(st_roce_stage_multi_exact);
-    probe(st_roce_wait_ack_exact);
-    probe(st_roce_combine_bf16_multi_exact);
-    probe(st_roce_combine_f32_multi_exact);
-    probe(st_roce_combine_gather_bf16_multi_exact);
-    probe(st_roce_combine_hc_write_multi_exact);
-    probe(st_roce_allreduce_bf16_res_norm_exact);
-    probe(st_roce_combine_res_norm_multi_exact);
+    probe("st_roce_allreduce_bf16_exact", st_roce_allreduce_bf16_exact);
+    probe("st_roce_allreduce_f32_exact", st_roce_allreduce_f32_exact);
+    probe("st_roce_allgather_bf16_exact", st_roce_allgather_bf16_exact);
+    probe("st_roce_allreduce_bf16_hc_write_exact", st_roce_allreduce_bf16_hc_write_exact);
+    probe("st_roce_stage_multi_exact", st_roce_stage_multi_exact);
+    probe("st_roce_wait_ack_exact", st_roce_wait_ack_exact);
+    probe("st_roce_combine_bf16_multi_exact", st_roce_combine_bf16_multi_exact);
+    probe("st_roce_combine_f32_multi_exact", st_roce_combine_f32_multi_exact);
+    probe("st_roce_combine_gather_bf16_multi_exact", st_roce_combine_gather_bf16_multi_exact);
+    probe("st_roce_combine_hc_write_multi_exact", st_roce_combine_hc_write_multi_exact);
+    probe("st_roce_allreduce_bf16_res_norm_exact", st_roce_allreduce_bf16_res_norm_exact);
+    probe("st_roce_combine_res_norm_multi_exact", st_roce_combine_res_norm_multi_exact);
     if (e != cudaSuccess) {
         return Status::Err(ErrorCode::CudaError, std::string("st_roce kernel attributes: ") + cudaGetErrorString(e));
     }
