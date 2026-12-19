@@ -14,9 +14,11 @@
 
 #include "mg_graph.hpp"
 
+#include "kernels/mg_dflash_kernels.hpp"
 #include "kernels/mg_kernels.hpp"
 #include "mg_config.hpp"
 #include "mg_constants.hpp"
+#include "mg_dflash.hpp"
 #include "mg_kv_state.hpp"
 #include "mg_weights.hpp"
 
@@ -36,10 +38,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <random>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -138,9 +144,23 @@ enum class TpKind : uint32_t {
     Debug     = 5,  // payload = MgDebugOptions + prompt ids
     Logprobs  = 6,  // payload = prompt ids
     Shutdown  = 7,
+    SpecStep  = 8,  // one DFlash-2 speculative step of seq_id (as Decode); the step itself exchanges TpSpecWire records
 };
 inline constexpr uint32_t kTpMagic      = 0x4D474C31u;  // "MGL1"
 inline constexpr uint32_t kTpFlagCancel = 1u;
+
+// DFlash-2 step records (rank 0 -> rank 1 broadcast_bytes inside spec_step, so serving and debug share one protocol):
+//   plan     : n = k_req (0 => plain decode), flags bit0 = suffix proposal (aux = k, ids = drafts)
+//   proposal : n = drafted k (UINT32_MAX => rank 0's propose failed), ids = drafts
+//   outcome  : n = emitted tokens (1..k + 1), aux = accepted drafts, ids = emitted tokens
+struct TpSpecWire {
+    uint32_t magic;
+    uint32_t n;
+    uint32_t flags;
+    uint32_t aux;
+    int32_t  ids[16];
+};
+static_assert(std::is_trivially_copyable_v<TpSpecWire> && sizeof(TpSpecWire) == 80, "TpSpecWire is an 80 B POD");
 constexpr auto kTpHeartbeat = std::chrono::milliseconds(500);
 
 struct TpCmd {
@@ -269,6 +289,45 @@ kn::MgNvfp4Weight w4(const MgNvfp4View& v) noexcept {
     return w;
 }
 
+// DFlash-2 drafter location: --dflash-model (SpecConfig::dflash_model_path), else STATOR_MG_DFLASH_DIR, else
+// "<bundle dir>/Muse-Glimmer-1.5-30B-NVFP4-assistant" or the same name next to the bundle directory.
+Status df_resolve_path(const EngineConfig& c, const BundleInfo& info, std::string* out) {
+    namespace fs = std::filesystem;
+    std::error_code          ec;
+    std::vector<std::string> cand;
+    if (!c.spec.dflash_model_path.empty()) {
+        cand.push_back(c.spec.dflash_model_path);
+    } else {
+        if (const char* e = std::getenv(kMgDfDirEnv); e != nullptr && e[0] != '\0') cand.emplace_back(e);
+        const fs::path bp(info.path.empty() ? c.model_path : info.path);
+        const fs::path bd = fs::is_directory(bp, ec) ? bp : bp.parent_path();
+        if (!bd.empty()) {
+            cand.push_back((bd / kMgDfDefaultDirName).string());
+            cand.push_back((bd.parent_path() / kMgDfDefaultDirName).string());
+        }
+    }
+    for (const std::string& p : cand) {
+        if (fs::exists(p, ec)) {
+            *out = p;
+            return Status::Ok();
+        }
+    }
+    return Status::Err(ErrorCode::InvalidArgument,
+                       "muse_glimmer dflash: drafter not found (pass --dflash-model <dir> or set STATOR_MG_DFLASH_DIR)");
+}
+
+// Parses the drafter's config.json (directory, or the directory of a *.safetensors path).
+Status df_read_config(const std::string& path, MgDFlashConfig* out) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path  p(path);
+    const fs::path  cfgp = fs::is_directory(p, ec) ? p / "config.json" : p.parent_path() / "config.json";
+    std::ifstream   f(cfgp, std::ios::binary);
+    if (!f) return Status::Err(ErrorCode::IoError, "muse_glimmer dflash: cannot open " + cfgp.string());
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return mg_df_detail::parse_config_json(text, out);
+}
+
 } // namespace
 
 // =====================================================================================================================
@@ -284,6 +343,7 @@ struct MuseGlimmerEngine::Impl {
     std::unique_ptr<CudaStream>        stream;
     std::unique_ptr<CollectiveBackend> comm;  // destroyed before stream / dev
     std::unique_ptr<MgWeights>         w;
+    std::unique_ptr<MgDFlashDrafter>   df;    // DFlash-2 drafter (SpecMode::DFlash); destroyed before comm / stream / dev
     std::unique_ptr<MgSwaRingPool>     rings;
     std::vector<std::unique_ptr<MgSlotState>> slots;
     std::vector<uint8_t>               slot_busy;
@@ -300,14 +360,26 @@ struct MuseGlimmerEngine::Impl {
     bool     graphs_on = false, taps_on = false, rope_any = false;
     uint64_t graph_captures = 0, graph_launches = 0;
 
+    // ---- DFlash-2 ------------------------------------------------------------------------------------------------
+    bool                df_on = false;      // SpecMode::DFlash
+    bool                df_graphs = false;  // spec verify / commit graphs (graphs_on && !STATOR_NO_MG_DFLASH_GRAPHS)
+    bool                df_suffix = false;  // --no-dflash-suffix / STATOR_NO_MG_DFLASH_SUFFIX roll the bypass back
+    uint32_t            df_k = 0;           // max draft length 1..15
+    uint32_t            df_T = 0;           // taps per row
+    std::vector<int8_t> df_tap_slot;        // [L] tap index exported after layer l, -1 otherwise
+    std::string         df_path;
+    std::atomic<bool>   spec_rt{true};      // set_runtime_ab_flags A/B toggle (rank 0 decides; rank 1 follows the plan)
+
     // ---- device buffers -------------------------------------------------------------------------------------------
     struct Scratch {
         CudaBuffer h, x, q, k, v, g, attn, o, mg, mu, partial, gemm, lt;
         CudaBuffer logits, am_send, am_recv, lgath, lfull;
         CudaBuffer step, pids, inv_freq, taps;
+        CudaBuffer spec_k, spec_v;  // DFlash-2 deferred SWA commit: [num_swa][16][KDl] BF16 each
     } sc;
     struct Pinned {
         CudaBuffer step, pids, am, logits, sample_out;
+        CudaBuffer dprobs;  // DFlash-2 Mode B one-hot draft distributions [kMaxTokensPerStep - 1][V] F32
     } md;
     CudaBuffer kv_pool;   // [num_full][K | V][pages_total, pt, Hkv_l, 128] BF16
     CudaBuffer blk_tab;   // I32 [slots, max_blocks]
@@ -419,7 +491,12 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(alloc(sizeof(StepIn), &sc.step));
         MGE_TRY(alloc(R * 4u, &sc.pids));
         MGE_TRY(alloc(uint64_t(head_dim / 2u) * 4u, &sc.inv_freq));
-        if (taps_on) MGE_TRY(alloc(uint64_t(mc.tap_layer_ids.size()) * R * D * 2u, &sc.taps));
+        if (taps_on) MGE_TRY(alloc(uint64_t(df_T) * R * D * 2u, &sc.taps));  // interleaved [Rmax, T * D]
+        if (df_on) {
+            MGE_TRY(alloc(uint64_t(mc.num_swa_layers) * kRows * KDl * 2u, &sc.spec_k));
+            MGE_TRY(alloc(uint64_t(mc.num_swa_layers) * kRows * KDl * 2u, &sc.spec_v));
+            MGE_TRY(alloc_pinned(uint64_t(kMaxTokensPerStep - 1u) * V * 4u, &md.dprobs));
+        }
         MGE_TRY(alloc_pinned(sizeof(StepIn), &md.step));
         MGE_TRY(alloc_pinned(R * 4u, &md.pids));
         MGE_TRY(alloc_pinned(uint64_t(W) * kRows * 8u, &md.am));
@@ -496,16 +573,24 @@ struct MuseGlimmerEngine::Impl {
         return comm->all_reduce_f32(sc.o.view(0, uint64_t(R) * D * 4u), size_t(R) * D, *stream);
     }
 
-    // DFlash-2 tap export (Wave 2): post-layer residual h of the tap layers. No-op while spec is off.
+    // DFlash-2 tap export: post-layer residual h of the drafter's tap layers -> sc.taps[r, t * D + c] (the fc input
+    // column order). No-op while spec is off.
     Status tap_hook(uint32_t l, uint32_t R) {
-        if (!taps_on || !sc.taps.valid() || mc.tap_slot[l] < 0) return Status::Ok();
-        const uint64_t b = uint64_t(R) * D * 2u;
-        return stream->copy_d2d_async(sc.taps.view(uint64_t(mc.tap_slot[l]) * Rmax * D * 2u, b), sc.h.view(0, b), b);
+        if (!taps_on || !sc.taps.valid() || l >= df_tap_slot.size() || df_tap_slot[l] < 0) return Status::Ok();
+        return kn::mg_df_capture_tap_exact(cs(), dptr<const uint16_t>(sc.h), dptr<uint16_t>(sc.taps), R, D,
+                                           static_cast<uint32_t>(df_tap_slot[l]), df_T);
+    }
+
+    // Deferred-commit step K / V of SWA layer `si` (spec verify): [16, KDl] BF16.
+    uint16_t* spec_kv(uint32_t which, uint32_t si) const noexcept {
+        return dptr<uint16_t>(which == 0u ? sc.spec_k : sc.spec_v, uint64_t(si) * kRows * KDl * 2u);
     }
 
     // All layers of one pass. exact: R <= 16 rows, positions from the device step block (d_meta) — capture-safe.
     // !exact: prefill chunk of R rows at host position pos0 (mg_mma GEMM + flash prefill attention).
-    Status enqueue_layers(uint32_t slot, uint32_t R, bool exact, int32_t pos0) {
+    // defer (DFlash-2 verify, exact only): SWA layers keep their step K / V in spec_kv(., si) and do NOT write the
+    // rings; run_spec_commit writes the accepted rows afterwards (rows-exact: attention reads the same bits).
+    Status enqueue_layers(uint32_t slot, uint32_t R, bool exact, int32_t pos0, bool defer = false) {
         const cudaStream_t s = cs();
         const kn::MgStepMetaDev* dm = exact ? dptr<const kn::MgStepMetaDev>(sc.step) : nullptr;
         const int32_t* ids = exact ? dptr<const int32_t>(sc.step, offsetof(StepIn, ids)) : dptr<const int32_t>(sc.pids);
@@ -513,8 +598,8 @@ struct MuseGlimmerEngine::Impl {
         uint16_t* h = dptr<uint16_t>(sc.h);
         uint16_t* x = dptr<uint16_t>(sc.x);
         uint16_t* q = dptr<uint16_t>(sc.q);
-        uint16_t* k = dptr<uint16_t>(sc.k);
-        uint16_t* v = dptr<uint16_t>(sc.v);
+        uint16_t* k_step = dptr<uint16_t>(sc.k);
+        uint16_t* v_step = dptr<uint16_t>(sc.v);
         uint16_t* g = dptr<uint16_t>(sc.g);
         uint16_t* at = dptr<uint16_t>(sc.attn);
         uint16_t* mgp = dptr<uint16_t>(sc.mg);
@@ -529,6 +614,9 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(kn::mg_centered_rmsnorm_exact(s, h, w->layers[0].input_norm.dev_ptr<const uint16_t>(), x, R, D, eps));
         for (uint32_t l = 0; l < L; ++l) {
             const MgLayerWeights& lw = w->layers[l];
+            const bool swa_defer = defer && exact && !mc.is_full(l);
+            uint16_t* const k = swa_defer ? spec_kv(0u, static_cast<uint32_t>(mc.swa_index[l])) : k_step;
+            uint16_t* const v = swa_defer ? spec_kv(1u, static_cast<uint32_t>(mc.swa_index[l])) : v_step;
             MGE_TRY(linear(x, lw.q, q, DType::BF16, R, exact));
             MGE_TRY(linear(x, lw.k, k, DType::BF16, R, exact));
             MGE_TRY(linear(x, lw.v, v, DType::BF16, R, exact));
@@ -555,8 +643,9 @@ struct MuseGlimmerEngine::Impl {
                 } else {
                     MGE_TRY(kn::mg_prefill_swa_attn(s, q, k, v, kr, vr, at, R, p0, Hql, Hkvl, head_dim, cap, win, sm_scale));
                 }
-                // Commit AFTER attention (SWA ring protocol). Speculative verify (Wave 2) moves this after acceptance.
-                MGE_TRY(kn::mg_swa_kv_write_exact(s, k, v, kr, vr, R, Hkvl, head_dim, cap, dm, p0));
+                // Commit AFTER attention (SWA ring protocol). DFlash-2 verify defers it to run_spec_commit (accepted
+                // rows only).
+                if (!swa_defer) MGE_TRY(kn::mg_swa_kv_write_exact(s, k, v, kr, vr, R, Hkvl, head_dim, cap, dm, p0));
             }
             MGE_TRY(kn::mg_attn_gate_exact(s, at, g, at, R, QDl));
             MGE_TRY(linear(at, lw.o, o, odt, R, exact));
@@ -631,41 +720,92 @@ struct MuseGlimmerEngine::Impl {
         return Status::Ok();
     }
 
-    Status enqueue_exact(uint32_t slot, uint32_t R, Head head) {
-        MGE_TRY(enqueue_layers(slot, R, true, 0));
+    Status enqueue_exact(uint32_t slot, uint32_t R, Head head, bool defer = false) {
+        MGE_TRY(enqueue_layers(slot, R, true, 0, defer));
         if (head == Head::Greedy) return enqueue_head_greedy(0, R);
         if (head == Head::Logits) return enqueue_head_logits(0, R);
         return Status::Ok();
     }
 
-    // One exact pass of R (1..16) rows at positions pos0 .. pos0 + R - 1 (all committed). Single H2D of the step block,
-    // then eager enqueue or a CUDA graph keyed by (slot, R, head).
-    Status run_exact(uint32_t slot, const int32_t* ids, uint32_t R, uint32_t pos0, Head head) {
-        if (R == 0u || R > kRows) return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: exact pass rows must be 1..16");
+    // Stages the step block for an exact pass / spec commit of R rows at pos0 (n_commit rows to commit) and uploads
+    // it with ONE async H2D.
+    Status upload_step(const int32_t* ids, uint32_t R, uint32_t pos0, uint32_t n_commit) {
         MGE_TRY(stream->synchronize());  // the pinned step block is rewritten below
         StepIn* si = host<StepIn>(md.step);
         std::memset(si, 0, sizeof(StepIn));
         si->meta.hist_len = static_cast<int32_t>(pos0);
-        si->meta.n_commit = static_cast<int32_t>(R);
+        si->meta.n_commit = static_cast<int32_t>(n_commit);
         for (uint32_t r = 0; r < kRows; ++r) {
             si->meta.pos[r] = r < R ? static_cast<int32_t>(pos0 + r) : -1;
             si->meta.kv_len[r] = r < R ? static_cast<int32_t>(pos0 + r + 1u) : 0;
-            si->ids[r] = r < R ? ids[r] : 0;
+            si->ids[r] = (r < R && ids != nullptr) ? ids[r] : 0;
         }
-        MGE_TRY(stream->copy_h2d_async(sc.step.view(0, sizeof(StepIn)), si, sizeof(StepIn)));
-        if (!graphs_on) return enqueue_exact(slot, R, head);
+        return stream->copy_h2d_async(sc.step.view(0, sizeof(StepIn)), si, sizeof(StepIn));
+    }
+
+    // One exact pass of R (1..16) rows at positions pos0 .. pos0 + R - 1. Single H2D of the step block, then eager
+    // enqueue or a CUDA graph keyed by (slot, R, head). spec (DFlash-2 verify): SWA commit deferred (enqueue_layers
+    // `defer`), graph step kind kMgDfStepVerify; the rows are committed by run_spec_commit.
+    Status run_exact(uint32_t slot, const int32_t* ids, uint32_t R, uint32_t pos0, Head head, bool spec = false) {
+        if (R == 0u || R > kRows) return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: exact pass rows must be 1..16");
+        if (spec && !df_on) return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: spec verify without DFlash-2");
+        MGE_TRY(upload_step(ids, R, pos0, spec ? 0u : R));
+        if (!(spec ? df_graphs : graphs_on)) return enqueue_exact(slot, R, head, spec);
         GraphKey key{};
-        key.step_kind = R == 1u ? uint8_t{0} : uint8_t{1};
+        key.step_kind = spec ? static_cast<uint8_t>(kMgDfStepVerify) : (R == 1u ? uint8_t{0} : uint8_t{1});
         key.rows = static_cast<uint16_t>(R);
         key.batch_bucket = static_cast<uint16_t>(slot + 1u);
-        key.spec_mode = static_cast<uint8_t>(SpecMode::Off);
+        key.spec_mode = static_cast<uint8_t>(spec ? SpecMode::DFlash : SpecMode::Off);
         key.flags = static_cast<uint8_t>(head);
         if (stream->has_graph(key)) {
             ++graph_launches;
             return stream->launch_graph(key);
         }
         ++graph_captures;
-        return stream->capture_and_launch(key, [this, slot, R, head]() { return enqueue_exact(slot, R, head); });
+        return stream->capture_and_launch(key,
+                                          [this, slot, R, head, spec]() { return enqueue_exact(slot, R, head, spec); });
+    }
+
+    // DFlash-2 commit: the first n (1..R) rows of the last spec verify pass at pos0 -> SWA rings of `slot`
+    // (mg_swa_kv_write_exact reads n_commit / hist_len from the step block). Full layers were written by the verify.
+    Status enqueue_spec_commit(uint32_t slot, uint32_t R) {
+        const kn::MgStepMetaDev* dm = dptr<const kn::MgStepMetaDev>(sc.step);
+        const MgSlotState&       st = *slots[slot];
+        for (uint32_t l = 0; l < L; ++l) {
+            if (mc.is_full(l)) continue;
+            const uint32_t si = static_cast<uint32_t>(mc.swa_index[l]);
+            MGE_TRY(kn::mg_swa_kv_write_exact(cs(), spec_kv(0u, si), spec_kv(1u, si), st.plane(si, 0).dev_ptr<uint16_t>(),
+                                              st.plane(si, 1).dev_ptr<uint16_t>(), R, Hkvl, head_dim, cap, dm, 0));
+        }
+        return Status::Ok();
+    }
+    Status run_spec_commit(uint32_t slot, uint32_t R, uint32_t n, uint32_t pos0) {
+        if (R == 0u || R > kRows || n == 0u || n > R) return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: bad spec commit");
+        MGE_TRY(upload_step(nullptr, R, pos0, n));
+        if (!df_graphs) return enqueue_spec_commit(slot, R);
+        GraphKey key{};
+        key.step_kind = static_cast<uint8_t>(kMgDfStepCommit);
+        key.rows = static_cast<uint16_t>(R);
+        key.batch_bucket = static_cast<uint16_t>(slot + 1u);
+        key.spec_mode = static_cast<uint8_t>(SpecMode::DFlash);
+        key.flags = 0u;
+        if (stream->has_graph(key)) {
+            ++graph_launches;
+            return stream->launch_graph(key);
+        }
+        ++graph_captures;
+        return stream->capture_and_launch(key, [this, slot, R]() { return enqueue_spec_commit(slot, R); });
+    }
+
+    // DFlash-2 prefill ingest of the pass that just ran (rows [p, p + m), taps rows [0, m)): only positions >= lo (the
+    // window of the first anchor) are ingested; earlier ones are skipped (skip_to), later chunks append.
+    Status df_ingest_prefill(uint32_t slot, uint32_t p, uint32_t m, uint32_t lo) {
+        if (df == nullptr || lo == UINT32_MAX) return Status::Ok();
+        const uint32_t a = std::max(p, lo), e = p + m;
+        if (a >= e) return Status::Ok();
+        if (df->slot_kv_len(slot) > a) MGE_TRY(df->truncate_slot(slot, a));
+        if (df->slot_kv_len(slot) < a) MGE_TRY(df->skip_to(slot, a));
+        return df->ingest_append(*stream, slot, a, e - a, a - p);
     }
 
     // Prefill chunk of n rows at pos0 (mg_mma path, eager).
@@ -677,15 +817,19 @@ struct MuseGlimmerEngine::Impl {
     }
 
     // Commit n prompt rows at pos0 == the slot's seq_len (exact sub-passes of <= 16 rows or one prefill chunk).
-    Status run_rows(uint32_t slot, const int32_t* ids, uint32_t n, uint32_t pos0, bool exact) {
+    // df_lo != UINT32_MAX: DFlash-2 ingest of each pass's rows >= df_lo (df_ingest_prefill).
+    Status run_rows(uint32_t slot, const int32_t* ids, uint32_t n, uint32_t pos0, bool exact,
+                    uint32_t df_lo = UINT32_MAX) {
         if (exact || n <= kRows) {
             for (uint32_t o = 0; o < n; o += kRows) {
                 const uint32_t m = std::min(kRows, n - o);
                 MGE_TRY(run_exact(slot, ids + o, m, pos0 + o, Head::None));
+                MGE_TRY(df_ingest_prefill(slot, pos0 + o, m, df_lo));
             }
             return Status::Ok();
         }
-        return run_prefill(slot, ids, n, pos0);
+        MGE_TRY(run_prefill(slot, ids, n, pos0));
+        return df_ingest_prefill(slot, pos0, n, df_lo);
     }
 
     // Read back the greedy tokens of the last head (n rows) and merge the per-rank records.
@@ -756,6 +900,7 @@ struct MuseGlimmerEngine::Impl {
             if (slot_busy[i] == 0u) {
                 slot_busy[i] = 1u;
                 slots[i]->reset();
+                if (df) df->reset_slot(i);
                 *out = i;
                 return Status::Ok();
             }
@@ -860,7 +1005,10 @@ struct MuseGlimmerEngine::Impl {
         if (a.prefill_done < a.prefill_end) {
             const uint32_t n = std::min(a.chunk, a.prefill_end - a.prefill_done);
             if (st.cursor.seq_len != a.prefill_done) return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: prefill cursor");
-            MGE_TRY(run_rows(a.slot, a.toks.data() + a.prefill_done, n, a.prefill_done, a.exact_prefill));
+            // DFlash-2: only the drafter window before the first anchor (position prefill_end) is ingested.
+            const uint32_t df_lo =
+                df ? mg_df_detail::skip_target(a.prefill_end, df->config().sliding_window) : UINT32_MAX;
+            MGE_TRY(run_rows(a.slot, a.toks.data() + a.prefill_done, n, a.prefill_done, a.exact_prefill, df_lo));
             st.cursor.advance(n);
             a.prefill_done += n;
             if (a.prefill_done < a.prefill_end) return Status::Ok();
@@ -925,6 +1073,8 @@ struct MuseGlimmerEngine::Impl {
         const bool full = needs_full_logits(a) || logits_out != nullptr;
         MGE_TRY(run_exact(a.slot, &anchor, 1u, P, full ? Head::Logits : Head::Greedy));
         st.cursor.advance(1u);
+        // DFlash-2: keep the drafter context in step with the target (the anchor's taps of this pass).
+        if (df && df->slot_kv_len(a.slot) == P) MGE_TRY(df->ingest(*stream, a.slot, P, 1u, 0u));
         int32_t tok = -1;
         if (logits_out != nullptr) {
             logits_out->assign(V, 0.0f);
@@ -944,6 +1094,204 @@ struct MuseGlimmerEngine::Impl {
         }
         (void)emit(a, tok);
         return Status::Ok();
+    }
+
+    // =================================================================================================================
+    // DFlash-2 speculative step. Runs on BOTH TP ranks in lockstep (rank 0: lead_decode / debug_body; rank 1:
+    // TpKind::SpecStep / debug_body): rank 0 decides, rank 1 adopts the TpSpecWire records, so the token stream, the
+    // committed rows and the drafter state stay identical on both ranks.
+    // =================================================================================================================
+    Status bcast_wire(TpSpecWire* wire) {
+        if (!tp) return Status::Ok();
+        return comm->broadcast_bytes(wire, sizeof(*wire));
+    }
+
+    // Exact Mode B (T > 0) over the gathered softcapped logits of an R-row spec verify (R <= kMaxTokensPerStep): the
+    // drafter's chain is deterministic, so q_t = delta(d_t) => accept d_t with probability p_t(d_t), else sample the
+    // residual norm(max(0, p_t - q_t)); all accepted => bonus from p_{R-1}. Philox4x32-10 (seed, offset = P).
+    Status sample_spec(Active& a, uint32_t R, uint32_t P, const int32_t* d, int32_t* out, uint32_t* n_out) {
+        const uint32_t k = R - 1u;
+        if (R < 2u || R > kMaxTokensPerStep || !md.dprobs.valid()) {
+            return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer dflash: Mode B verify rows out of range");
+        }
+        MGE_TRY(stream->synchronize());  // pinned draft / token buffers are rewritten below
+        float*   q  = host<float>(md.dprobs);
+        int32_t* so = host<int32_t>(md.sample_out);
+        for (uint32_t j = 0; j < k; ++j) {
+            q[uint64_t(j) * V + uint32_t(d[j])] = 1.0f;
+            so[j] = d[j];
+        }
+        for (uint32_t j = k; j < R; ++j) so[j] = -1;
+        const SamplingParams& sp = a.req.sampling;
+        SamplerDispatchParams p{};
+        p.logits_f32      = logits_full(R);
+        p.draft_probs_f32 = md.dprobs.view(0, uint64_t(kMaxTokensPerStep - 1u) * V * 4u);
+        p.out_tokens_i32  = md.sample_out.view(0, uint64_t(R) * 4u);
+        p.rows            = R;
+        p.vocab_real      = V;
+        p.vocab_stride    = V;
+        p.temperature     = sp.temperature;
+        p.top_p           = sp.top_p;
+        p.top_k           = sp.top_k;
+        p.min_p           = sp.min_p;
+        p.logit_softcap   = 0.0f;  // output_multiplier + softcap already applied by enqueue_head_logits
+        p.philox_seed     = a.seed;
+        p.philox_offset   = P;
+        const Status ds = st_dispatch_sample_mode_b(*stream, p);
+        const Status ws = ds.ok() ? stream->synchronize() : ds;
+        for (uint32_t j = 0; j < k; ++j) q[uint64_t(j) * V + uint32_t(d[j])] = 0.0f;
+        MGE_TRY(ws);
+        uint32_t n = 0;
+        while (n < R && so[n] >= 0) ++n;
+        if (n == 0u) return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: Mode B emitted no token");
+        for (uint32_t i = 0; i < n; ++i) {
+            if (static_cast<uint32_t>(so[i]) >= V) return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: bad token");
+            out[i] = so[i];
+        }
+        *n_out = n;
+        return Status::Ok();
+    }
+
+    Status spec_step(Active& a) {
+        if (remaining(a) == 0u) {
+            finish(a, FinishReason::Length, {});
+            return Status::Ok();
+        }
+        const uint32_t        slot   = a.slot;
+        MgSlotState&          st     = *slots[slot];
+        const uint32_t        P      = st.cursor.seq_len;
+        const int32_t         anchor = a.toks.back();
+        const SamplingParams& sp     = a.req.sampling;
+        const bool            greedy = !(sp.temperature > 0.0f);
+
+        // ---- plan (rank 0): k_req = min(spec_k, remaining - 1) [T > 0: <= 7], gated suffix bypass ----------------
+        TpSpecWire plan{};
+        plan.magic = kTpMagic;
+        if (!tp_follower()) {
+            uint32_t k = 0u;
+            if (spec_rt.load(std::memory_order_relaxed) && sp.logit_bias.empty() && (greedy || cfg.spec.sampled_spec) &&
+                df->slot_kv_len(slot) == P) {
+                k = mg_df_detail::step_k_cap(df_k, remaining(a));
+                if (!greedy) k = std::min<uint32_t>(k, kMaxTokensPerStep - 1u);
+            }
+            plan.n = k;
+            MgDFlashProposal sprop{};
+            if (k > 0u && df_suffix && df->try_suffix_propose(a.toks, k, &sprop)) {
+                plan.flags = 1u;
+                plan.aux   = sprop.k;
+                for (uint32_t i = 0; i < sprop.k; ++i) plan.ids[i] = sprop.ids[i];
+            }
+        }
+        MGE_TRY(bcast_wire(&plan));
+        if (plan.magic != kTpMagic || plan.n > kMgDfMaxK ||
+            ((plan.flags & 1u) != 0u && (plan.aux == 0u || plan.aux > plan.n))) {
+            return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer dflash: malformed step plan");
+        }
+        if (plan.n == 0u) return decode_step(a);
+
+        // ---- proposal: suffix copy or the drafter (TP = 2: its collectives run on both ranks) -----------------------
+        const bool from_suffix          = (plan.flags & 1u) != 0u;
+        uint32_t   k                    = 0u;
+        int32_t    draft[kMgDfMaxBlock] = {};
+        if (from_suffix) {
+            k = plan.aux;
+            for (uint32_t i = 0; i < k; ++i) draft[i] = plan.ids[i];
+        } else {
+            MgDFlashProposal prop{};
+            const Status     ps = df->propose(*stream, slot, anchor, P, plan.n, &prop);
+            TpSpecWire       pw{};
+            pw.magic = kTpMagic;
+            pw.n     = ps.ok() ? std::min(prop.k, plan.n) : UINT32_MAX;
+            for (uint32_t i = 0; i < kMgDfMaxBlock; ++i) pw.ids[i] = prop.ids[i];
+            MGE_TRY(bcast_wire(&pw));
+            if (!ps.ok()) return ps;
+            if (pw.magic != kTpMagic || pw.n == UINT32_MAX || pw.n > plan.n) {
+                return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: rank 0 draft step failed");
+            }
+            k = pw.n;
+            for (uint32_t i = 0; i < k; ++i) draft[i] = pw.ids[i];
+        }
+        for (uint32_t i = 0; i < k; ++i) {
+            if (draft[i] < 0 || static_cast<uint32_t>(draft[i]) >= V) {
+                return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer dflash: draft token out of vocab");
+            }
+        }
+        if (k == 0u) return decode_step(a);  // the drafter declined (empty chain)
+
+        // ---- verify: ONE rows-exact pass of [anchor, d_0 .. d_{k-1}], SWA commit deferred --------------------------
+        const uint32_t R                     = k + 1u;
+        int32_t        vids[kMgDfMaxBlock]   = {};
+        vids[0] = anchor;
+        for (uint32_t i = 0; i < k; ++i) vids[i + 1u] = draft[i];
+        // A verify failure is carried in the outcome record (n = UINT32_MAX) so TP = 2 never leaves the peer blocked.
+        Status vs = st.cursor.open_verify(R);
+        if (vs.ok()) vs = run_exact(slot, vids, R, P, greedy ? Head::Greedy : Head::Logits, /*spec=*/true);
+
+        // ---- acceptance (rank 0) -> outcome record ------------------------------------------------------------------
+        TpSpecWire ow{};
+        ow.magic  = kTpMagic;
+        Status os = vs;
+        if (!vs.ok()) {
+            ow.n = UINT32_MAX;
+        } else if (!tp_follower()) {
+            if (greedy) {
+                int32_t tgt[kRows] = {};
+                os = read_greedy(R, tgt);
+                if (os.ok()) {
+                    const uint32_t acc = mg_df_detail::accept_len(draft, k, tgt);
+                    ow.n               = acc + 1u;
+                    ow.aux             = acc;
+                    for (uint32_t i = 0; i <= acc; ++i) ow.ids[i] = tgt[i];
+                }
+            } else {
+                uint32_t n = 0;
+                os = sample_spec(a, R, P, draft, ow.ids, &n);
+                if (os.ok()) {
+                    ow.n   = n;
+                    ow.aux = n - 1u;
+                }
+            }
+            if (!os.ok()) ow.n = UINT32_MAX;
+        } else {
+            os = stream->synchronize();
+        }
+        MGE_TRY(bcast_wire(&ow));
+        MGE_TRY(os);
+        if (ow.magic != kTpMagic || ow.n == 0u || ow.n > R || ow.aux + 1u != ow.n) {
+            return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: malformed verify outcome");
+        }
+        for (uint32_t i = 0; i < ow.n; ++i) {
+            const bool tok_ok = ow.ids[i] >= 0 && static_cast<uint32_t>(ow.ids[i]) < V;
+            if (!tok_ok || (i < ow.aux && ow.ids[i] != draft[i])) {
+                return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: inconsistent verify outcome");
+            }
+        }
+
+        // ---- emit with the --spec off per-token rules (stop-in-block / max_tokens / max_model_len) -----------------
+        const uint32_t n_acc = ow.aux;
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            metrics.spec_drafts_total += 1u;
+            metrics.spec_draft_tokens_total += k;
+            metrics.spec_accepted_total += n_acc;
+            if (from_suffix) {
+                metrics.suffix_draft_tokens_tot += k;
+                metrics.suffix_accepted_tot += n_acc;
+            }
+        }
+        a.m.spec_proposed += k;
+        a.m.spec_accepted += n_acc;
+        a.m.spec_steps += 1u;
+        const uint32_t emitted = mg_df_detail::emit_block(ow.ids, n_acc, [&](int32_t t) {
+            st.cursor.seq_len += 1u;  // == decode_step's advance-before-emit: remaining() sees the same length
+            return emit(a, t);
+        });
+        if (a.done) return Status::Ok();  // finished inside the block: slot released (cursor / drafter reset on acquire)
+
+        // ---- commit exactly the emitted rows: SWA rings, cursor, drafter context -----------------------------------
+        MGE_TRY(run_spec_commit(slot, R, emitted, P));
+        MGE_TRY(st.cursor.commit_open(emitted));
+        return df->ingest(*stream, slot, P, emitted, 0u);
     }
 
     // =================================================================================================================
@@ -1043,15 +1391,28 @@ struct MuseGlimmerEngine::Impl {
             r.prefill_done = r.prefill_end;
         } else {
             while (s.ok() && !r.done && !r.decoding) s = prefill_step(r);
-            bool first = true;
+            bool       first   = true;
+            const bool spec    = o.use_spec != 0u && df != nullptr;
+            uint64_t   base[3] = {};
+            {
+                std::lock_guard<std::mutex> lk(state_mu);
+                base[0] = metrics.spec_drafts_total;
+                base[1] = metrics.spec_draft_tokens_total;
+                base[2] = metrics.spec_accepted_total;
+            }
             while (s.ok() && !r.done) {
                 const size_t before = r.toks.size();
                 std::vector<float> lgt;
-                s = decode_step(r, (first && o.keep_logits != 0u) ? &lgt : nullptr);
-                if (s.ok() && first && o.keep_logits != 0u) out->first_logits = std::move(lgt);
+                const bool keep = first && o.keep_logits != 0u;
+                s = (spec && !keep) ? spec_step(r) : decode_step(r, keep ? &lgt : nullptr);
+                if (s.ok() && keep) out->first_logits = std::move(lgt);
                 for (size_t i = before; i < r.toks.size(); ++i) out->tokens.push_back(r.toks[i]);
                 first = false;
             }
+            std::lock_guard<std::mutex> lk(state_mu);
+            out->spec_drafts       = metrics.spec_drafts_total - base[0];
+            out->spec_draft_tokens = metrics.spec_draft_tokens_total - base[1];
+            out->spec_accepted     = metrics.spec_accepted_total - base[2];
         }
         if (!r.done) finish(r, s.ok() ? FinishReason::Stop : FinishReason::Error, {});
         active.pop_back();
@@ -1136,15 +1497,18 @@ struct MuseGlimmerEngine::Impl {
                 if (!s.ok()) finish(*a, FinishReason::Error, {}, s.message);
                 break;
             }
-            case TpKind::Decode: {
+            case TpKind::Decode:
+            case TpKind::SpecStep: {
+                const bool spec = static_cast<TpKind>(cmd.kind) == TpKind::SpecStep;
                 Active* a = find_active(cmd.seq_id);
                 if (a == nullptr || !a->decoding) return desync("decode of an unknown request");
                 if (slots[a->slot]->cursor.seq_len != cmd.arg0) return desync("decode position mismatch");
+                if (spec && df == nullptr) return desync("spec step without a DFlash-2 drafter");
                 a->cancel_latched = (cmd.flags & kTpFlagCancel) != 0u;
                 if (a->cancel_latched) {
                     finish(*a, FinishReason::Cancelled, {});
                 } else {
-                    const Status s = decode_step(*a);
+                    const Status s = spec ? spec_step(*a) : decode_step(*a);
                     if (!s.ok()) finish(*a, FinishReason::Error, {}, s.message);
                 }
                 break;
@@ -1238,7 +1602,8 @@ struct MuseGlimmerEngine::Impl {
         uint32_t fp32 = 0;
         std::memcpy(&fp32, build_fp.data(), sizeof(fp32));
         const uint32_t mine[kN] = {kTpMagic, V, D, L, mc.num_q_heads, Rmax, chunk_rows, cfg.max_model_len,
-                                   static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u), fp32};
+                                   static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u) |
+                                       (df_graphs ? 0x20000u : 0u) | (df_k << 20), fp32};
         uint32_t both[2 * kN] = {};
         static_assert(sizeof(mine) <= kRows * 8u, "fits the argmax record buffer");
         MGE_TRY(stream->copy_h2d_async(sc.am_send.view(0, sizeof(mine)), mine, sizeof(mine)));
@@ -1290,8 +1655,9 @@ struct MuseGlimmerEngine::Impl {
 
     void lead_decode(Active& a) {
         a.cancel_latched = cancel_flag_set(a);
+        const bool spec  = df != nullptr;  // spec_step itself falls back to a plain decode when k == 0
         if (tp_leader()) {
-            const TpCmd c = make_cmd(TpKind::Decode, a.seq_id, slots[a.slot]->cursor.seq_len,
+            const TpCmd c = make_cmd(spec ? TpKind::SpecStep : TpKind::Decode, a.seq_id, slots[a.slot]->cursor.seq_len,
                                      a.cancel_latched ? kTpFlagCancel : 0u);
             if (!tp_send(c).ok()) {
                 finish(a, FinishReason::Error, {}, "muse_glimmer tp: lockstep channel down");
@@ -1302,7 +1668,7 @@ struct MuseGlimmerEngine::Impl {
             finish(a, FinishReason::Cancelled, {});
             return;
         }
-        const Status s = decode_step(a);
+        const Status s = spec ? spec_step(a) : decode_step(a);
         if (!s.ok()) lead_fail(a, s.message);
     }
 
@@ -1409,9 +1775,8 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     if (info.family != ModelFamily::MuseGlimmer || info.format_version != kFormatVersionV2) {
         return Status::Err(ErrorCode::Unsupported, "muse_glimmer: engine requires a MuseGlimmer v2 bundle");
     }
-    if (cfg_in.spec.mode != SpecMode::Off) {
-        return Status::Err(ErrorCode::Unsupported,
-                           "muse_glimmer: spec mode must be off (the DFlash-2 drafter lands in Wave 2)");
+    if (cfg_in.spec.mode != SpecMode::Off && cfg_in.spec.mode != SpecMode::DFlash) {
+        return Status::Err(ErrorCode::Unsupported, "muse_glimmer: spec mode must be off or dflash");
     }
     if (cfg_in.kv_dtype != KVDtype::BF16) {
         return Status::Err(ErrorCode::Unsupported, "muse_glimmer: only BF16 KV is supported (FP4 KV is a kernel hook)");
@@ -1465,7 +1830,46 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     I.max_blocks = (I.cfg.max_model_len + I.pt - 1u) / I.pt;
     I.chunk_rows = std::clamp<uint32_t>(I.cfg.prefill_chunk, kRows, kMaxChunk);
     I.Rmax = std::max<uint32_t>(I.chunk_rows, kRows);
-    I.taps_on = false;  // DFlash-2 (Wave 2)
+    I.taps_on = false;
+    I.df_on   = cfg_in.spec.mode == SpecMode::DFlash;
+    if (I.df_on) {
+        // Drafter directory + config.json first: the tap layers size the engine's tap buffer (init_scratch below).
+        MGE_TRY(df_resolve_path(I.cfg, info, &I.df_path));
+        MgDFlashConfig dc;
+        MGE_TRY(df_read_config(I.df_path, &dc));
+        bool          off_ok = true;
+        const int32_t off    = mg_df_detail::parse_tap_offset(std::getenv(kMgDfTapOffsetEnv), &off_ok);
+        if (!off_ok) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               "muse_glimmer dflash: STATOR_MG_DFLASH_TAP_OFFSET must be an integer in [-8, 8]");
+        }
+        I.df_T = static_cast<uint32_t>(dc.target_layer_ids.size());
+        I.df_tap_slot.assign(I.L, int8_t{-1});
+        for (uint32_t t = 0; t < I.df_T; ++t) {
+            uint32_t l = 0;
+            if (!mg_df_detail::tap_capture_layer(dc.target_layer_ids[t], off, I.L, &l)) {
+                return Status::Err(ErrorCode::InvalidArgument,
+                                   "muse_glimmer dflash: target_layer_id " + std::to_string(dc.target_layer_ids[t]) +
+                                       " + tap offset is outside the target's layers");
+            }
+            if (I.df_tap_slot[l] >= 0) {
+                return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer dflash: two taps map to one target layer");
+            }
+            I.df_tap_slot[l] = static_cast<int8_t>(t);
+        }
+        uint32_t kreq = cfg_in.spec.max_draft_k;
+        if (const char* ek = std::getenv(kMgDfKEnv); ek != nullptr && ek[0] != '\0') {
+            char*               end = nullptr;
+            const unsigned long v   = std::strtoul(ek, &end, 10);
+            if (end == ek || *end != '\0' || v < 1ul || v > kMgDfMaxK) {
+                return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer dflash: STATOR_MG_DFLASH_K must be 1..15");
+            }
+            kreq = static_cast<uint32_t>(v);
+        }
+        I.df_k = mg_df_detail::clamp_spec_k(kreq, dc.block_size);
+        if (I.df_k == 0u) return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer dflash: block_size leaves no draft");
+        I.taps_on = true;
+    }
     {
         const uint64_t maxk = std::max<uint64_t>({I.D, I.QDl, I.Il});
         const uint64_t max_nk = std::max<uint64_t>(uint64_t(I.QDl) * I.D, uint64_t(I.Il) * I.D);
@@ -1499,6 +1903,39 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     // Scratch + pinned metadata FIRST so the KV auto-budget below sees the memory the engine already holds.
     MGE_TRY(I.init_scratch());
 
+    // Graphs (rollback STATOR_NO_MG_CUDA_GRAPHS=1, TP = 2 only: STATOR_NO_MG_TP2_GRAPHS=1; DFlash-2 drafter body / spec
+    // verify / commit: STATOR_NO_MG_DFLASH_GRAPHS=1).
+    I.graphs_on = I.cfg.enable_cuda_graphs && !env_flag("STATOR_NO_MG_CUDA_GRAPHS") &&
+                  !(I.tp && env_flag("STATOR_NO_MG_TP2_GRAPHS"));
+    I.df_graphs = I.graphs_on && !env_flag(kMgDfNoGraphsEnv);
+
+    // DFlash-2 drafter (before the KV auto-budget, sized for max_num_seqs slots >= the slots planned below).
+    if (I.df_on) {
+        MgDFlashTarget t{};
+        t.embed_w             = I.w->embed.data.dev_ptr<const uint8_t>();
+        t.embed_s             = I.w->embed.scales.dev_ptr<const uint8_t>();
+        t.embed_scale2        = I.w->embed.scale2;
+        t.lm_w                = I.w->lm_head.data.dev_ptr<const uint8_t>();
+        t.lm_s                = I.w->lm_head.scales.dev_ptr<const uint8_t>();
+        t.lm_scale2           = I.w->lm_head.scale2;
+        t.vocab_size          = I.V;
+        t.vocab_local         = I.w->lm_head.n;
+        t.vocab_lo            = mc.vocab_lo();
+        t.hidden_size         = I.D;
+        t.output_multiplier   = mc.output_multiplier;
+        t.final_logit_softcap = mc.final_logit_softcap;
+        t.taps                = dptr<const uint16_t>(I.sc.taps);
+        t.taps_rows           = I.Rmax;
+        MgDFlashOptions o{};
+        o.num_slots          = std::max<uint32_t>(1u, I.cfg.max_num_seqs);
+        o.enable_cuda_graphs = I.df_graphs;
+        o.tp_size            = I.W;
+        o.tp_rank            = I.rank;
+        o.comm               = I.tp ? I.comm.get() : nullptr;
+        MGE_TRY(MgDFlashDrafter::create(*I.dev, *I.stream, I.df_path, o, t, &I.df));
+        I.df_suffix = I.cfg.spec.dflash_suffix_bypass && I.df->suffix_enabled();
+    }
+
     // Slots: SWA rings + this slot's full-attention pages, within the KV budget.
     const uint64_t page_slot_bytes = uint64_t(mc.num_full_layers) * 2u * I.max_blocks * I.pt * I.Hkvl * head_dim * 2u;
     I.slot_bytes = mg_slot_state_bytes(mc) + page_slot_bytes;
@@ -1512,10 +1949,6 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     }
     I.slot_busy.assign(nslots, 0u);
     MGE_TRY(I.init_kv(nslots));
-
-    // Graphs (rollback STATOR_NO_MG_CUDA_GRAPHS=1, TP = 2 only: STATOR_NO_MG_TP2_GRAPHS=1).
-    I.graphs_on = I.cfg.enable_cuda_graphs && !env_flag("STATOR_NO_MG_CUDA_GRAPHS") &&
-                  !(I.tp && env_flag("STATOR_NO_MG_TP2_GRAPHS"));
     {
         std::string buf = "stator.muse_glimmer.build_fp";
         const uint32_t fields[] = {kMgFamilyConfigVersion, static_cast<uint32_t>(ModelFamily::MuseGlimmer),
@@ -1531,7 +1964,7 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
         I.status[i].id = i;
         I.status[i].n_ctx = I.cfg.max_model_len;
     }
-    I.metrics.spec_enabled = false;
+    I.metrics.spec_enabled = I.df_on;
     if (I.tp) MGE_TRY(I.tp_check_peer());
     I.tp_created = true;
     *out = std::move(e);
@@ -1634,9 +2067,11 @@ Status MuseGlimmerEngine::eval_prompt_logprobs(const std::vector<int32_t>& ids, 
     return s;
 }
 
-Status MuseGlimmerEngine::set_runtime_ab_flags(bool, bool, float) {
+Status MuseGlimmerEngine::set_runtime_ab_flags(bool spec_enabled, bool, float) {
+    // DFlash-2 A/B: rank 0's plan carries the decision to rank 1 (spec_step), so only rank 0's flag matters.
+    impl_->spec_rt.store(spec_enabled, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(impl_->state_mu);
-    impl_->metrics.spec_enabled = false;  // no drafter in v1
+    impl_->metrics.spec_enabled = impl_->df_on && spec_enabled;
     return Status::Ok();
 }
 
@@ -1651,7 +2086,7 @@ PrometheusSnapshot MuseGlimmerEngine::metrics_snapshot() const {
             if (I.status[i].is_processing) used += I.max_blocks;
         }
     }
-    s.spec_enabled = false;
+    s.spec_enabled = I.df_on && I.spec_rt.load(std::memory_order_relaxed);  // vllm:spec_decode_* only when on
     s.kv_pages_used = used;
     s.kv_pages_total = uint64_t(I.slots.size()) * I.max_blocks;
     s.ple_gather_seconds = -1.0;
@@ -1670,16 +2105,16 @@ ServerInfo MuseGlimmerEngine::server_info() const {
     s.model_root = I.cfg.model_path;
     s.system_fingerprint = "fp_" + format::hex_encode(I.build_fp).substr(0, 12);
     s.weight_tier = "nvfp4";
-    s.draft_tier = "none";
+    s.draft_tier = I.df_on ? "dflash2" : "none";
     s.kv_dtype = "bf16";
-    s.spec_mode = "off";
+    s.spec_mode = I.df_on ? "dflash" : "off";  // /server_info spec_method "dflash", draft_tier "dflash2"
     s.model_family = "muse_glimmer";
     s.bundle_format_version = I.info.format_version;
     s.max_model_len = I.cfg.max_model_len;
     s.max_num_seqs = static_cast<uint32_t>(I.slots.size());
     s.prefill_chunk = I.chunk_rows;
     s.busy_chunk = I.cfg.busy_chunk;
-    s.spec_max_k = 0;
+    s.spec_max_k = I.df_on ? I.df_k : 0u;
     s.tp_size = I.cfg.tp_size;
     s.ssd_cache_on = false;
     s.cuda_graphs_on = I.graphs_on;
@@ -1712,7 +2147,13 @@ MgEngineReport MuseGlimmerEngine::report() const noexcept {
     r.paged_kv_bytes = I.paged_bytes;
     r.scratch_bytes = I.scratch_bytes;
     r.max_pass_rows = I.chunk_rows;
-    r.dflash_on = false;
+    r.dflash_on = I.df_on;
+    r.spec_k = I.df_on ? I.df_k : 0u;
+    if (I.df) {
+        r.dflash_bytes          = I.df->device_bytes();
+        r.dflash_graph_captures = I.df->graph_captures();
+        r.dflash_graph_launches = I.df->graph_launches();
+    }
     r.cuda_graphs_on = I.graphs_on;
     r.graph_captures = I.graph_captures;
     r.graph_launches = I.graph_launches;
