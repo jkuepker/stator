@@ -5,6 +5,7 @@
 
 #include "mg_dflash.hpp"
 
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -38,12 +39,41 @@ void add_node(MgSpecTree* t, uint32_t n, int32_t parent, int32_t id, int32_t alt
     t->prob[n]           = prob;
 }
 
-} // namespace
+// Pads the unused rows n .. 31 (ids / parent / depth / pos / alt_of -1, mask 0, prob 0) and writes the device image
+// (n_commit 0, commit_nodes -1, unused node_pos / ids -1, unused masks 0).
+void finish_tree(MgSpecTree* t, uint32_t n) noexcept {
+    t->n_nodes = n;
+    for (uint32_t r = n; r < kMgTreeMaxNodes; ++r) {
+        t->ids[r]           = -1;
+        t->parent[r]        = -1;
+        t->depth[r]         = -1;
+        t->pos[r]           = -1;
+        t->ancestor_mask[r] = 0u;
+        t->alt_of[r]        = -1;
+        t->prob[r]          = 0.0f;
+    }
+    MgTreeMetaDev& m = t->meta;
+    m.hist_len       = t->hist_pos;
+    m.n_nodes        = int32_t(n);
+    m.n_commit       = 0;
+    for (uint32_t r = 0; r < kMgTreeMaxNodes; ++r) {
+        m.node_pos[r]      = t->pos[r];
+        m.ancestor_mask[r] = r < n ? t->ancestor_mask[r] : 0u;
+        m.commit_nodes[r]  = -1;
+        m.ids[r]           = t->ids[r];
+    }
+}
 
-bool mg_tree_verify_enabled() noexcept {
-    const char* e = std::getenv(kMgNoTreeVerifyEnv);
+bool env_flag_unset(const char* name) noexcept {
+    const char* e = std::getenv(name);
     return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") == 0;
 }
+
+} // namespace
+
+bool mg_tree_verify_enabled() noexcept { return env_flag_unset(kMgNoTreeVerifyEnv); }
+
+bool mg_smart_tree_enabled() noexcept { return env_flag_unset(kMgNoSmartTreeEnv); }
 
 Status mg_tree_build(int32_t anchor, const int32_t* draft, uint32_t k, const int32_t* alt_ids, const float* alt_probs,
                      int32_t hist_pos, MgSpecTree* out, const MgTreeBuildOptions& opt) {
@@ -99,26 +129,49 @@ Status mg_tree_build(int32_t anchor, const int32_t* draft, uint32_t k, const int
         add_node(&t, n, int32_t(i), alt_ids[i], int32_t(i), alt_probs != nullptr ? alt_probs[i] : 1.0f);
         ++n;
     }
-    t.n_nodes = n;
-    t.n_alt   = n - 1u - k;
-    for (uint32_t r = n; r < kMgTreeMaxNodes; ++r) {
-        t.ids[r]    = -1;
-        t.parent[r] = -1;
-        t.depth[r]  = -1;
-        t.pos[r]    = -1;
-        t.alt_of[r] = -1;
-    }
+    t.n_alt     = n - 1u - k;
+    t.max_depth = k;
+    finish_tree(&t, n);
+    *out = t;
+    return Status::Ok();
+}
 
-    MgTreeMetaDev& m = t.meta;
-    m.hist_len       = hist_pos;
-    m.n_nodes        = int32_t(n);
-    m.n_commit       = 0;
-    for (uint32_t r = 0; r < kMgTreeMaxNodes; ++r) {
-        m.node_pos[r]      = t.pos[r];
-        m.ancestor_mask[r] = r < n ? t.ancestor_mask[r] : 0u;
-        m.commit_nodes[r]  = -1;
-        m.ids[r]           = t.ids[r];
+Status mg_tree_build_general(int32_t anchor, uint32_t n_nodes, const int32_t* ids, const int32_t* parents,
+                             int32_t hist_pos, MgSpecTree* out, const MgTreeBuildOptions& opt) {
+    if (out == nullptr) return bad("out == nullptr");
+    if (opt.vocab == 0u) return bad("vocab == 0");
+    if (ids == nullptr || parents == nullptr) return bad("ids / parents == nullptr");
+    if (n_nodes == 0u || n_nodes > kMgTreeMaxNodes) return bad("n_nodes outside [1, 32]");
+    if (opt.max_nodes > kMgTreeMaxNodes) return bad("max_nodes > 32");
+    if (n_nodes > opt.max_nodes) return bad("n_nodes > max_nodes");
+    if (!in_vocab(anchor, opt.vocab)) return bad("anchor id outside [0, vocab)");
+    if (ids[0] != anchor) return bad("ids[0] != anchor");
+    if (parents[0] != -1) return bad("parents[0] != -1");
+    if (hist_pos < 0) return bad("hist_pos < 0");
+
+    // ---- validate shape (strict topological order => no cycles, path_nodes[j] >= j)
+    int32_t  depth[kMgTreeMaxNodes] = {};
+    uint32_t max_depth              = 0;
+    for (uint32_t i = 1; i < n_nodes; ++i) {
+        const int32_t p = parents[i];
+        if (p < 0 || p >= int32_t(i)) return bad("parents[i] outside [0, i) (not strictly topological)");
+        if (!in_vocab(ids[i], opt.vocab)) return bad("node id outside [0, vocab)");
+        depth[i] = depth[p] + 1;
+        if (depth[i] > int32_t(kMgTreeMaxDraft)) return bad("depth > 15");
+        for (uint32_t s = 1; s < i; ++s)
+            if (parents[s] == p && ids[s] == ids[i]) return bad("duplicate sibling (same parent, same id)");
+        if (uint32_t(depth[i]) > max_depth) max_depth = uint32_t(depth[i]);
     }
+    if (int64_t(hist_pos) + int64_t(max_depth) > int64_t(INT32_MAX)) return bad("hist_pos + max_depth overflows int32");
+
+    // ---- assemble (max_depth <= n_nodes - 1: each depth level needs its own node => n_alt never underflows)
+    MgSpecTree t{};
+    t.hist_pos = hist_pos;
+    for (uint32_t i = 0; i < n_nodes; ++i) add_node(&t, i, i == 0u ? -1 : parents[i], ids[i], -1, 1.0f);
+    t.k         = max_depth;
+    t.max_depth = max_depth;
+    t.n_alt     = n_nodes - 1u - max_depth;
+    finish_tree(&t, n_nodes);
     *out = t;
     return Status::Ok();
 }
@@ -135,7 +188,9 @@ uint32_t mg_tree_accept_greedy(const MgSpecTree& tree, const int32_t* tgt, uint3
     if (out == nullptr) return 0u;
     *out = MgTreeAccept{};
     if (tgt == nullptr || remaining == 0u || tree.n_nodes == 0u || tree.n_nodes > kMgTreeMaxNodes) return 0u;
-    const uint32_t k        = tree.k < kMgTreeMaxDraft ? tree.k : kMgTreeMaxDraft;
+    // Depth cap: max(k, max_depth) — both builders keep k == max_depth; hand-made trees may set only k (do NOT drop k).
+    const uint32_t kd       = tree.k > tree.max_depth ? tree.k : tree.max_depth;
+    const uint32_t k        = kd < kMgTreeMaxDraft ? kd : kMgTreeMaxDraft;
     const uint32_t max_emit = remaining < k + 1u ? remaining : k + 1u;
     uint32_t       cur      = 0u;
     uint32_t       n        = 1u;
