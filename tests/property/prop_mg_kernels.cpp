@@ -14,6 +14,8 @@
 //      NaN codes, every e2m1 * e4m3 product exact in FP32 AND in BF16, |product| in [2^-10, 2688]
 //   C5 mg_sincosf_bits_exact: <= 1 ulp vs FP64 sin / cos (|x| up to 2e6, RoPE angles, near k pi / 2, tiny),
 //      odd / even symmetry bitwise, sin^2 + cos^2 ~ 1
+//   C6 DFlash-2 config.json sliding_window (#682): absent / null => 2048, u32 integer taken as-is (0 / > 2048 =>
+//      Unsupported), string / fraction / bool / negative / object / array / > u32 => FormatError (no silent default)
 // GPU properties (skipped with exit 77 when no CUDA device and every CPU property passed; min(trials, 12) each).
 // G0 rows-exact: an R-row launch (R = 1..16) is BITWISE identical to R one-row launches of the same rows:
 //   G1 / G2 mg_nvfp4_gemv_exact (vec K % 32 == 0 / scalar K % 32 == 16 paths, BF16 / F32 out, ldo padding untouched)
@@ -29,12 +31,19 @@
 //   G7 mg_logit_softcap_exact: R-row == per-row (BF16 / F32 in, F32 in-place), vs FP64 tanh within 4 ulp, NaN / inf
 //   G8 mg_argmax_exact: injected exact ties (incl. -0 / +0), NaNs, all-NaN rows, ld padding of huge values => lowest
 //      tied id + vocab_offset and the winner's value bits; R-row == 1-row
+//   G9 mg_nvfp4_w4a16_r16_mma (W4A16 warp MMA): randomized N (1..12420, every BN 8 / 16 / 32 / 64 tile config incl.
+//      partial tiles), K % 32 == 0 incl. K % 128 != 0 (96, 160, 224, 352, 1056, 3360), R 1..16, ldx >= K (NaN
+//      padding never read), ldo >= N (padding untouched), BF16 / F32 out, scalar_scale 0.01..2, edge E2M1 codes
+//      (+-0, +-6) and E4M3 scales (zero, subnormal, negative, 448): (a) R-row == R 1-row launches BITWISE (and ==
+//      mg_nvfp4_gemv_or_mma(use_mma) for dense x), (b) FP64 bound
 //
 // Seed: --seed N / --seed=N / STATOR_PROP_SEED; trials: --trials N / STATOR_PROP_TRIALS (prop_runner.hpp).
 // Exit code: 0 = pass, 1 = failure, 77 = no usable CUDA device (CPU properties passed).
 
 #include "models/muse_glimmer/kernels/mg_kernels.hpp"
+#include "models/muse_glimmer/mg_dflash.hpp"
 
+#include "format/json_meta.hpp"
 #include "stator/cuda_ctx.hpp"
 #include "stator/types.hpp"
 
@@ -162,9 +171,64 @@ struct OrdIn {
     int32_t id[3] = {0, 0, 0};
 };
 
+// C6 DFlash-2 config.json `sliding_window` (#682 review): absent / null => the 2048 default; a u32 integer is taken
+// as-is (then 1..2048 else Unsupported); every other JSON value (string, fraction, bool, negative, object, array,
+// > u32) => FormatError (it used to fall back to 2048 silently).
+bool dflash_cfg_props(const prop::Config& cfg) {
+    if (!format::json_meta_backend_available()) {
+        std::printf("[prop] SKIP C6 dflash config sliding_window (no JSON backend)\n");
+        return true;
+    }
+    return prop::check<U64In>(
+        "C6 dflash config sliding_window: null / integer / FormatError", cfg,
+        [](prop::Rng& r) {
+            U64In in;
+            in.a = r.below(12);
+            in.b = r.range(1, 2048);
+            return in;
+        },
+        [](const U64In& in, std::string* why) {
+            const std::string v = std::to_string(in.b);
+            std::string       sw;  // the "sliding_window" member (empty => absent)
+            uint32_t          want_win = 2048u;
+            ErrorCode         want     = ErrorCode::Ok;
+            switch (in.a) {
+                case 0: break;
+                case 1: sw = "null"; break;
+                case 2: sw = v; want_win = uint32_t(in.b); break;
+                case 3: sw = "0"; want = ErrorCode::Unsupported; break;
+                case 4: sw = std::to_string(2048u + in.b); want = ErrorCode::Unsupported; break;
+                case 5: sw = "\"" + v + "\""; want = ErrorCode::FormatError; break;
+                case 6: sw = v + ".5"; want = ErrorCode::FormatError; break;
+                case 7: sw = (in.b & 1u) != 0u ? "true" : "false"; want = ErrorCode::FormatError; break;
+                case 8: sw = "-" + v; want = ErrorCode::FormatError; break;
+                case 9: sw = "{\"w\":" + v + "}"; want = ErrorCode::FormatError; break;
+                case 10: sw = "[" + v + "]"; want = ErrorCode::FormatError; break;
+                default: sw = std::to_string(4294967296ull + in.b); want = ErrorCode::FormatError; break;
+            }
+            const std::string json =
+                std::string(R"({"model_type":"qwen3","hidden_size":256,"num_hidden_layers":1,"num_attention_heads":2,)") +
+                R"("num_key_value_heads":2,"head_dim":128,"intermediate_size":512,"rms_norm_eps":1e-05,)" +
+                R"("rope_theta":500000.0,"is_causal":false,"vocab_size":96,)" +
+                (sw.empty() ? std::string() : "\"sliding_window\":" + sw + ",") +
+                R"("dflash_config":{"block_size":16,"mask_token_id":95,"target_layer_ids":[0],"conv_kernel_size":2,)" +
+                R"("conv_group_size":16,"selector_rank":32,"selector_top_k":16}})";
+            muse_glimmer::MgDFlashConfig c;
+            const Status st = muse_glimmer::mg_df_detail::parse_config_json(json, &c);
+            if (st.code != want)
+                return *why = "status " + std::to_string(int(st.code)) + " (want " + std::to_string(int(want)) +
+                              "): " + st.message,
+                       false;
+            if (want == ErrorCode::Ok && c.sliding_window != want_win) return *why = "window value", false;
+            return true;
+        },
+        show_u);
+}
+
 bool cpu_props(const prop::Config& cfg) {
     bool all = layout_props();
     all      = decode_props() && all;
+    all      = dflash_cfg_props(cfg) && all;
 
     all = prop::check<U64In>(
               "C1 split-KV schedule", cfg,
@@ -800,6 +864,84 @@ bool g_softcap(const GIn& in, std::string* why) {
     return true;
 }
 
+// G9: in.a R, in.b N, in.c K, in.d F32 out, in.e ldo padding, in.f ldx padding (% 8 == 0), in.g scale mode
+// (0 typical, 1 full non-NaN range incl. negatives / subnormals, 2 edge set), in.h weight mode (0 random, 1 edges).
+bool g_w4a16(const GIn& in, std::string* why) {
+    prop::Rng      r(in.seed);
+    const uint32_t R = in.a, N = in.b, K = in.c, ldo = in.b + in.e, ldx = in.c + in.f;
+    const bool     f32 = in.d != 0u;
+    const uint64_t es  = f32 ? 4u : 2u;
+    HBuf           x, w, sb, o1, o2, o3;
+    if (!alloc(uint64_t(R) * ldx * 2u, &x) || !alloc(uint64_t(N) * K / 2u, &w) || !alloc(uint64_t(N) * K / 16u, &sb) ||
+        !alloc(uint64_t(R) * ldo * es, &o1) || !alloc(uint64_t(R) * ldo * es, &o2) || !alloc(uint64_t(R) * ldo * es, &o3))
+        return *why = "alloc", false;
+    uint16_t* xh = x.h<uint16_t>();
+    for (uint64_t i = 0; i < uint64_t(R) * ldx; ++i) {
+        const uint64_t c = i % ldx;
+        if (c >= K) xh[i] = 0x7FC0u;  // NaN padding: never read
+        else if (r.chance(1, 16)) xh[i] = r.chance(1, 2) ? uint16_t(0x8000u) : uint16_t(0u);
+        else xh[i] = f2bf(gauss(r) * (r.chance(1, 32) ? 64.0f : 1.0f));
+    }
+    r.fill(w.h<uint8_t>(), size_t(uint64_t(N) * K / 2u));
+    if (in.h != 0u) {
+        static const uint8_t kW[] = {0x77u, 0xFFu, 0x88u, 0x00u, 0x7Fu, 0xF7u, 0x80u, 0x08u};
+        for (uint64_t i = 0; i < uint64_t(N) * K / 2u; ++i)
+            if (r.chance(1, 3)) w.h<uint8_t>()[i] = kW[r.below(8)];
+    }
+    static const uint8_t kS[] = {0x00u, 0x80u, 0x01u, 0x81u, 0x07u, 0x08u, 0x38u, 0x7Eu, 0xFEu, 0xB8u};
+    for (uint64_t i = 0; i < uint64_t(N) * K / 16u; ++i) {
+        uint32_t c = 0x28u + uint32_t(r.below(0x20));
+        if (in.g == 1u) c = uint32_t(r.below(0x7F)) | (r.chance(1, 4) ? 0x80u : 0u);  // never a NaN code
+        else if (in.g == 2u && r.chance(1, 2)) c = kS[r.below(10)];
+        sb.h<uint8_t>()[i] = uint8_t(c);
+    }
+    std::memset(o1.h<uint8_t>(), 0xA5, size_t(o1.bytes));
+    std::memset(o2.h<uint8_t>(), 0xA5, size_t(o2.bytes));
+    std::memset(o3.h<uint8_t>(), 0xA5, size_t(o3.bytes));
+    const float         s2 = unif(r, 0.01f, 2.0f);
+    const MgNvfp4Weight wt{w.d<const uint8_t>(), sb.d<const uint8_t>(), s2, N, K};
+    const DType         dt = f32 ? DType::F32 : DType::BF16;
+    if (!ok_or(mg_nvfp4_w4a16_r16_mma(st(), x.d<const uint16_t>(), wt, o1.d<void>(), dt, R, ldo, ldx), why)) return false;
+    for (uint32_t t = 0; t < R; ++t) {
+        if (!ok_or(mg_nvfp4_w4a16_r16_mma(st(), x.d<const uint16_t>() + uint64_t(t) * ldx, wt,
+                                          o2.d<uint8_t>() + uint64_t(t) * ldo * es, dt, 1, ldo),
+                   why))
+            return false;
+    }
+    // Dense x: the decode / verify dispatcher (use_mma) must pick the same kernel => the same bits.
+    if (ldx == K && !ok_or(mg_nvfp4_gemv_or_mma(st(), x.d<const uint16_t>(), wt, o3.d<void>(), dt, R, true, ldo), why))
+        return false;
+    if (!sync(why)) return false;
+    if (!same(o1, o2)) return *why = "(a) R-row != 1-row launches (bitwise)", false;
+    if (ldx == K && !same(o1, o3)) return *why = "mg_nvfp4_gemv_or_mma(use_mma) != mg_nvfp4_w4a16_r16_mma", false;
+    for (uint32_t t = 0; t < R; ++t) {
+        for (uint64_t bt = uint64_t(N) * es; bt < uint64_t(ldo) * es; ++bt)
+            if (o1.h<uint8_t>()[uint64_t(t) * ldo * es + bt] != 0xA5u) return *why = "ldo padding written", false;
+        for (uint32_t n = 0; n < N; ++n) {
+            double ref = 0.0, mag = 0.0;
+            for (uint32_t k = 0; k < K; ++k) {
+                const uint32_t byte = w.h<uint8_t>()[uint64_t(n) * K / 2u + k / 2u];
+                const double   wv   = double(mg_e2m1_value((k & 1u) ? (byte >> 4) : (byte & 15u))) *
+                                  mg_e4m3_value(sb.h<uint8_t>()[uint64_t(n) * K / 16u + k / 16u]);
+                const double p = double(bf2f(xh[uint64_t(t) * ldx + k])) * wv;
+                ref += p;
+                mag += std::fabs(p);
+            }
+            ref *= s2;
+            mag *= s2;
+            const uint64_t i   = uint64_t(t) * ldo + n;
+            const double   got = f32 ? double(o1.h<float>()[i]) : double(bf2f(o1.h<uint16_t>()[i]));
+            // FP32 tensor-core accumulation over K / 16 MMAs: <= ~K ulp of the running magnitude (loose, like G1).
+            const double tol = mag * (1e-6 + double(K) * 1.2e-7) + (f32 ? 0.0 : std::fabs(ref) / 256.0) + 1e-30;
+            if (!(std::fabs(got - ref) <= tol))
+                return *why = "(b) w4a16 vs FP64: row " + std::to_string(t) + " n " + std::to_string(n) + " got " +
+                              std::to_string(got) + " ref " + std::to_string(ref),
+                       false;
+        }
+    }
+    return true;
+}
+
 // G8: in.a R, in.b V, in.c F32, in.d vocab_offset, in.e ld padding, in.f mode (0 ties, 1 zero ties, 2 all-NaN rows).
 bool g_argmax(const GIn& in, std::string* why) {
     prop::Rng      r(in.seed);
@@ -1010,6 +1152,34 @@ bool gpu_props(const prop::Config& base) {
                   return in;
               },
               g_argmax, show_g) &&
+          all;
+
+    all = prop::check<GIn>(
+              "G9 w4a16_r16_mma rows-exact (R-row == 1-row bitwise) + FP64 bound", cfg,
+              [](prop::Rng& r) {
+                  static const uint32_t kK[]  = {32, 64, 96, 160, 224, 256, 352, 1056, 3360, kMgHiddenSize};
+                  static const uint32_t kKs[] = {32, 64, 96, 160};
+                  static const uint32_t kN[]  = {96, 128, 160, 224, 256, 352, 767, 768, 1056, 3071, 3072, 3360};
+                  GIn                   in;
+                  in.seed = r.next_u64();
+                  in.a    = uint32_t(r.range(1, kMgMaxRows));
+                  switch (r.below(4)) {
+                      case 0: in.b = uint32_t(r.range(1, 9)); break;
+                      case 1: in.b = uint32_t(r.range(1, 300)); break;
+                      case 2: in.b = pick(r, kN); break;
+                      default: in.b = uint32_t(r.range(12280, 12420)); break;  // BN 64 tiles (+ partial)
+                  }
+                  in.c = pick(r, kK);
+                  // Bound the FP64 reference work (R * N * K MACs).
+                  while (uint64_t(in.a) * in.b * in.c > (uint64_t(1) << 25)) in.c = pick(r, kKs);
+                  in.d = uint32_t(r.below(2));
+                  in.e = uint32_t(r.below(4));
+                  in.f = r.chance(1, 2) ? 0u : 8u * uint32_t(r.range(1, 3));
+                  in.g = uint32_t(r.below(3));
+                  in.h = uint32_t(r.below(2));
+                  return in;
+              },
+              g_w4a16, show_g) &&
           all;
     return all;
 }
