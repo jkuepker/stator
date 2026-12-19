@@ -383,7 +383,7 @@ void test_cpu() {
     el = el && mg_nvfp4_prefill_mxf4_x_eligible(xd, 6656) && mg_nvfp4_prefill_mxf4_x_eligible(xd, 6656, 6664) &&
          !mg_nvfp4_prefill_mxf4_x_eligible(xd, 6656, 6660) && !mg_nvfp4_prefill_mxf4_x_eligible(xd + 4, 6656) &&
          !mg_nvfp4_prefill_mxf4_x_eligible(xd, 6656, 64) && !mg_nvfp4_prefill_mxf4_x_eligible(xd, 32);
-    report(el, "eligibility predicates (k % 64, k <= %u incl. K = 19968, w 16 B / s_block 4 B / x 16 B, ldx)", kMgMxf4MaxK);
+    report(el, "eligibility predicates (k %% 64, k <= %u incl. K = 19968, w 16 B / s_block 4 B / x 16 B, ldx)", kMgMxf4MaxK);
 
     const char* saved = std::getenv(kMgNoMxf4PrefillEnv);
     std::string saved_v = saved != nullptr ? saved : "";
