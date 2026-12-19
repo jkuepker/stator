@@ -28,7 +28,7 @@
 
 namespace stator::muse_glimmer::kernels {
 
-static_assert(kMgDfTreeMaxNodes == kMgTreeMaxNodes, "tree selector rows == tree verify rows");
+static_assert(kMgDfTreeMaxNodes <= kMgTreeMaxNodes, "tree selector nodes fit the tree verify rows (32 <= 64)");
 static_assert(kMgDfTreeMaxDepth == kMgTreeMaxDraft, "tree selector depth == DFlash-2 max draft");
 static_assert(kMgDfTreeMaxDepth < kMgDfMaxBlock, "hp / candidate rows exist for every expanded depth");
 static_assert(kMgDfTreeFrontierCap >= (kMgDfTreeMaxNodes - 1u) + kMgDfTopK, "frontier holds survivors + one row");

@@ -47,14 +47,16 @@
 //                                 longer bitwise those of the F32 path. MUST be set identically on both ranks (an
 //                                 F32 vs BF16 collective mismatch hangs / corrupts the step).
 //   Wave D (latched once at load, never re-decided per call):
-//   STATOR_NO_MG_DF_HEAD_SCREEN=1 lm_head top-16 over the full shard (fused head / GEMV) instead of the 2-stage SVD screen
-//                                 mg_df_head_screen_top16 (exact (id, value) pairs, approximate recall; rank / shortlist
-//                                 via STATOR_MG_DF_SCREEN_RANK / STATOR_MG_DF_SCREEN_M). A failed screen build falls back.
+//   STATOR_MG_DF_HEAD_SCREEN=1    OPT-IN (default off): the 2-stage SVD screen mg_df_head_screen_top16 (exact (id, value)
+//                                 pairs, approximate recall; rank / shortlist via STATOR_MG_DF_SCREEN_RANK /
+//                                 STATOR_MG_DF_SCREEN_M) instead of the lm_head top-16 over the full shard (fused head /
+//                                 GEMV). A failed screen build falls back to the full shard.
 //   STATOR_NO_MG_DF_FUSED_CONV=1  unfused kp projection + side-0 conv and side-1 conv + RMSNorm pairs instead of
 //                                 mg_df_kp_dyn_conv_side0_exact / mg_df_dyn_conv_side1_rmsnorm_exact. The side-1 fusion
 //                                 is bit-transparent; the kp fusion is bitwise vs the EXACT CUDA-core linear, so with the
 //                                 default warp-MMA projection it changes the drafter's kp bits (acceptance only).
-//   STATOR_NO_MG_SMART_TREE=1     no best-first general tree (mg_df_tree_selector_exact) in the proposal
+//   STATOR_MG_SMART_TREE=1        OPT-IN (default off since Wave E-C): best-first general tree (mg_df_tree_selector_exact,
+//                                 <= kMgDfMaxTreeNodes = 32 nodes) in the proposal; STATOR_NO_MG_SMART_TREE=1 kill switch
 // The fused / BF16-AR paths are chosen once at create() (eligibility of every weight checked at load), never per call.
 // Tuning: STATOR_MG_DFLASH_TAP_OFFSET (default 0, see tap_capture_layer), STATOR_MG_DFLASH_DIR (drafter directory
 // fallback), STATOR_MG_DFLASH_K (override of the max draft length, 1..15).
@@ -97,7 +99,8 @@ struct MgDFlashConfig {
     std::vector<uint32_t> target_layer_ids = {1, 13, 25, 37, 49};
 };
 
-inline constexpr uint32_t kMgDfMaxTreeNodes = 32;  // == kMgTreeMaxNodes (mg_tree_spec.hpp)
+// Smart-tree selector / pack capacity (== kernels::kMgDfTreeMaxNodes; <= kMgTreeMaxNodes = 64 verify rows).
+inline constexpr uint32_t kMgDfMaxTreeNodes = 32;
 
 struct MgDFlashProposal {
     uint32_t k = 0;  // 0..15
@@ -110,6 +113,12 @@ struct MgDFlashProposal {
     // 0 when alt_ids[i] < 0). Diagnostics / tree ranking only — never part of the emitted token stream.
     int32_t  alt_ids[16]   = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     float    alt_probs[16] = {};
+    // #3 / #4 candidates per chain position i < k (Wave E-C comb64 hedges, mg_tree_build_comb64): alt2_ids[i] = the next
+    // entry of the same merged top-16 row (descending, same validity rules as alt_ids) distinct from ids[i] and
+    // alt_ids[i]; alt3_ids[i] additionally distinct from alt2_ids[i]. -1 = none. Read from the already-copied pinned
+    // top-16 lists (no extra D2H / GPU work); never part of the emitted token stream.
+    int32_t  alt2_ids[16]  = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    int32_t  alt3_ids[16]  = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     // Best-first general draft tree (Wave D2 smart tree, mg_tree_build_general contract; drafter proposals only):
     // node 0 = the anchor (parent -1), strict topological order (0 <= tree_parents[i] < i), every id in [0, V), pruned
     // to depth <= k (tree_max_depth <= k). has_tree only when tree_n_nodes >= 2; unused slots hold -1.
@@ -147,6 +156,7 @@ inline constexpr const char* kMgDfKEnv        = "STATOR_MG_DFLASH_K";
 inline constexpr const char* kMgDfDefaultDirName = "Muse-Glimmer-1.5-30B-NVFP4-assistant";
 
 static_assert(kMgDfRingCap == 2048u + kMgDfRingSlack, "ring = window + slack");
+static_assert(kMgDfMaxBlock == 16u, "MgDFlashProposal per-position arrays (ids / alt*_ids) hold kMgDfMaxBlock entries");
 
 // ---------------------------------------------------------------------------------------------------------------------
 // GPU-free logic (unit / property tested; the drafter and the engine call exactly these functions)

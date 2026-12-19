@@ -100,7 +100,9 @@ constexpr const char* kMgDfNoShardFcEnv    = "STATOR_NO_MG_DF_SHARD_FC";     // 
 // Rows per batched ingest tile: fc is streamed once per tile (2 x for a 2048-row window) while the tile buffers stay
 // bounded (TP = 1: ~38 MB MXF4 scratch for K = 33280 + 13.6 MB fc output + 4 MB k|v).
 constexpr uint32_t kMgDfIngestTile  = 1024;
-constexpr uint32_t kMgDfIngestTerms = kn::kMgMxf4DefaultTerms;  // T = 2 residual activation terms (accuracy)
+// T = 2 residual activation terms: high-precision drafter KV ingest, pinned here independently of the engine's prefill
+// default (MuseGlimmerEngine runs T = 1 since Wave E-C; the drafter context keeps T = 2).
+constexpr uint32_t kMgDfIngestTerms = 2u;
 static_assert(kMgDfIngestTile > kMgDfChunkRows && kMgDfIngestTile + kMgDfRingSlack <= kMgDfRingCap,
               "an ingest tile is a whole-tile ring write (rows <= ring_cap)");
 
@@ -143,11 +145,10 @@ constexpr uint64_t kPinTreeBytes   = 512;
 constexpr uint64_t kPinBytes       = kPinTreeOff + kPinTreeBytes;
 static_assert(sizeof(kn::MgDfStepParamsDev) <= kPinParamBytes, "param slot holds MgDfStepParamsDev");
 static_assert(sizeof(kn::MgDfTreePackDev) <= kPinTreeBytes && kPinTreeOff % 8u == 0u, "tree pack fits its pinned slot");
-static_assert(kMgDfMaxTreeNodes == kn::kMgDfTreeMaxNodes && kMgDfMaxTreeNodes == kMgTreeMaxNodes,
-              "proposal tree capacity == selector / verify tree capacity");
+static_assert(kMgDfMaxTreeNodes == kn::kMgDfTreeMaxNodes && kMgDfMaxTreeNodes <= kMgTreeMaxNodes,
+              "proposal tree capacity == selector capacity (32) <= verify tree capacity (64)");
 // Off-chain branch threshold (Phase 2 only; the main chain is always kept): 0 => the selector fills the whole node budget
-// (STATOR_MG_TREE_NODES, default 32; one dual-m16 verify pass costs about the same for any R <= 32); propose() prunes
-// nodes deeper than the step's k.
+// (STATOR_MG_TREE_NODES clamped to the selector's 32 nodes); propose() prunes nodes deeper than the step's k.
 constexpr float kMgDfTreeMinBranchProb = 0.0f;
 static_assert(kn::kMgDfPackInts * 4u <= 256u, "selector pack fits the pinned output slot");
 
@@ -581,8 +582,8 @@ struct MgDFlashDrafter::Impl {
     bool            df_head_screen = false;  // SVD lm_head screen (opt-in STATOR_MG_DF_HEAD_SCREEN=1; build ok)
     bool            df_fused_conv  = false;  // side-1 conv + RMSNorm fused (STATOR_NO_MG_DF_FUSED_CONV)
     bool            df_kp_conv     = false;  // kp projection + side-0 conv fused (df_fused_conv && shape fusable)
-    bool            df_smart_tree  = false;  // best-first tree selector (opt.smart_tree && !STATOR_NO_MG_SMART_TREE)
-    uint32_t        df_tree_nodes  = kMgDfMaxTreeNodes;  // selector node budget (STATOR_MG_TREE_NODES, [1, 32])
+    bool            df_smart_tree  = false;  // best-first tree selector (opt.smart_tree && STATOR_MG_SMART_TREE opt-in)
+    uint32_t        df_tree_nodes  = kMgDfMaxTreeNodes;  // selector budget (STATOR_MG_TREE_NODES clamped to [1, 32])
     uint32_t        screen_M       = 0;      // screen shortlist size (STATOR_MG_DF_SCREEN_M)
     uint32_t        fc_col0 = 0;        // first taps column of this rank's fc K slice (0 unless shard_fc)
     uint32_t        ing_tile = 0;       // rows per batched ingest tile (0 while df_mxf4 is off)
@@ -947,8 +948,9 @@ struct MgDFlashDrafter::Impl {
         // D2 best-first tree: the selector takes k_draft <= 15 and sel_rank <= 256.
         df_smart_tree = opt.smart_tree && mg_smart_tree_enabled() && Hr >= 1u && Hr <= kn::kMgDfTreeMaxDepth &&
                         cfg.selector_rank >= 1u && cfg.selector_rank <= 256u;
-        // Node budget (Wave E-A): anchor + full greedy main chain first, off-chain branches with the rest.
-        df_tree_nodes = mg_tree_nodes_from_env();
+        // Node budget (Wave E-A): anchor + full greedy main chain first, off-chain branches with the rest. Wave E-C:
+        // STATOR_MG_TREE_NODES now ranges up to 64 (comb64 verify rows) but the selector / MgDfTreePackDev hold 32.
+        df_tree_nodes = std::min(mg_tree_nodes_from_env(), kn::kMgDfTreeMaxNodes);
         if (df_smart_tree) MDF_TRY(alloc(sizeof(kn::MgDfTreePackDev), &tree_pack));
         // D3a SVD head screen (per rank, over this rank's shard; NOT capturable => built here). Any failure (build
         // Unsupported / OOM, scratch allocation) falls back cleanly to the full-shard top-16 path allocated above.
@@ -1504,6 +1506,8 @@ Status MgDFlashDrafter::propose(CudaStream& stream, uint32_t slot, int32_t ancho
     }
     // alt_ids[i] = first top-16 entry of row i != ids[i] (lists are descending, missing slots -1); alt_probs[i] = its
     // share of the row's softcapped top-16 softmax (output_multiplier + final_logit_softcap, as the selector).
+    // Wave E-C comb64: alt2_ids[i] / alt3_ids[i] = the next valid entries distinct from ids[i], alt_ids[i] (and
+    // alt2_ids[i]) — read from the same pinned lists (zero extra D2H / GPU work).
     static_assert(kPinTopBytes == uint64_t(kMgDfMaxK) * kMgDfTopK * sizeof(int32_t), "pinned top-16 slot");
     const float mult = m.tgt.output_multiplier, capv = m.tgt.final_logit_softcap;
     for (uint32_t i = 0; i < kk && i < m.Hr; ++i) {
@@ -1518,16 +1522,27 @@ Status MgDFlashDrafter::propose(CudaStream& stream, uint32_t slot, int32_t ancho
             zv[j]          = capv > 0.0f ? double(capv) * std::tanh(x / double(capv)) : x;
             if (tid[j] >= 0 && std::isfinite(zv[j]) && zv[j] > zmax) zmax = zv[j];
         }
-        int32_t alt = -1;
-        double  za  = 0.0, zsum = 0.0;
+        int32_t alt  = -1;
+        int32_t alt2 = -1;
+        int32_t alt3 = -1;
+        double  za   = 0.0;
+        double  zsum = 0.0;
         for (uint32_t j = 0; j < kMgDfTopK; ++j) {
             if (tid[j] < 0 || uint32_t(tid[j]) >= m.V || !std::isfinite(zv[j])) continue;
             zsum += std::exp(zv[j] - zmax);
-            if (alt < 0 && tid[j] != out->ids[i]) {
-                alt = tid[j];
+            const int32_t c = tid[j];
+            if (c == out->ids[i]) continue;
+            if (alt < 0) {
+                alt = c;
                 za  = zv[j];
+            } else if (alt2 < 0 && c != alt) {
+                alt2 = c;
+            } else if (alt3 < 0 && alt2 >= 0 && c != alt && c != alt2) {
+                alt3 = c;
             }
         }
+        out->alt2_ids[i] = alt2;
+        out->alt3_ids[i] = alt3;
         if (alt < 0) continue;
         out->alt_ids[i]   = alt;
         out->alt_probs[i] = zsum > 0.0 ? static_cast<float>(std::exp(za - zmax) / zsum) : 0.0f;

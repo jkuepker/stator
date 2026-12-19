@@ -57,7 +57,9 @@
 
 namespace stator::muse_glimmer::kernels {
 
-inline constexpr uint32_t kMgDfTreeMaxNodes     = 32;  // == kMgTreeMaxNodes (mg_tree_spec.hpp)
+// Selector node budget (pack pinned at 392 B). Wave E-C raised the verify side to kMgTreeMaxNodes = 64 rows; the
+// selector stays at 32 nodes and callers clamp max_nodes to kMgDfTreeMaxNodes (mg_dflash.cpp).
+inline constexpr uint32_t kMgDfTreeMaxNodes     = 32;  // <= kMgTreeMaxNodes (mg_tree_spec.hpp)
 inline constexpr uint32_t kMgDfTreeMaxDepth     = 15;  // == kMgTreeMaxDraft
 inline constexpr uint32_t kMgDfTreeFrontierCap  = 64;  // per frontier buffer (live entries never exceed 31 + 16)
 
