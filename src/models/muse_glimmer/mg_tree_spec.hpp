@@ -29,6 +29,15 @@
 // parallel-block continuations below the #2 hedges + #3 / #4 hedges at every depth (contract at the builder below).
 // 1 + 15 + 15 + 14 + 15 = 60, + 4 #4 hedges = 64 = kMgTreeMaxNodes.
 //
+// Depth-63 chains (mg_tree_build_chain64): anchor + a linear suffix-bypass chain of k <= 63 tokens (1 + k <= 64 nodes,
+// depth 0 .. 63, node i + 1 = chain[i], parent i). Depth 63 is the deepest an R <= 64 / u64-mask tree can go.
+//
+// Value-ranked hybrid64 trees (mg_tree_build_hybrid64): anchor + #1 chain (k <= 63) + the off-chain hedges / depth-2
+// continuations that maximise EXPECTED accepted tokens under the budget (candidates scored by prefix-survival x
+// alternative probability, DFlash hedges only at chain depths < 15) + suffix-match graft continuations attached to
+// existing nodes (shared prefixes extend existing nodes) in the remaining slots. Opt-in STATOR_MG_HYBRID_TREE=1;
+// kill switch STATOR_NO_MG_HYBRID_TREE=1 wins (contract at the builder below).
+//
 // Verify pass (ONE target forward over the n_nodes tree rows):
 //   * every tree row r is a query at absolute position node_pos[r]; its keys are the committed history (SWA ring /
 //     paged pool, positions < hist_len) plus its own root-to-r path (rows of the step K / V buffer selected by
@@ -72,15 +81,20 @@ struct MgDFlashProposal;  // mg_dflash.hpp
 // ---------------------------------------------------------------------------------------------------------------------
 inline constexpr uint32_t    kMgTreeMaxNodes    = 64;  // R <= 64 tree rows (one ancestor bit per node in a u64 mask)
 inline constexpr uint32_t    kMgTreeMaxDraft    = 15;  // main chain length k (DFlash-2 block_size 16 => max_draft_k 15)
-inline constexpr uint32_t    kMgTreeMaxEmit     = kMgTreeMaxDraft + 1u;  // accepted drafts + the bonus token
+inline constexpr uint32_t    kMgTreeMaxChain    = kMgTreeMaxNodes - 1u;  // deepest chain / depth: 63 (suffix-bypass chains, grafts)
+inline constexpr uint32_t    kMgTreeMaxEmit     = kMgTreeMaxChain + 1u;  // accepted chain tokens + the bonus token (64)
+inline constexpr uint32_t    kMgMaxSuffixGrafts = 4;                     // hybrid64: suffix graft continuations per tree
 inline constexpr const char* kMgNoTreeVerifyEnv = "STATOR_NO_MG_TREE_VERIFY";
 inline constexpr const char* kMgSmartTreeEnv    = "STATOR_MG_SMART_TREE";     // smart-tree opt-in (default off)
 inline constexpr const char* kMgNoSmartTreeEnv  = "STATOR_NO_MG_SMART_TREE";  // smart-tree kill switch
+inline constexpr const char* kMgHybridTreeEnv   = "STATOR_MG_HYBRID_TREE";     // hybrid64 opt-in (default off)
+inline constexpr const char* kMgNoHybridTreeEnv = "STATOR_NO_MG_HYBRID_TREE";  // hybrid64 kill switch
 inline constexpr const char* kMgTreeNodesEnv    = "STATOR_MG_TREE_NODES";  // smart-tree node budget (1 .. 64)
 
 static_assert(1u + 2u * kMgTreeMaxDraft <= kMgTreeMaxNodes, "anchor + full main chain + one alt per depth fits R");
 static_assert(1u + kMgTreeMaxDraft + kMgTreeMaxDraft + (kMgTreeMaxDraft - 1u) + kMgTreeMaxDraft <= kMgTreeMaxNodes,
               "comb64: anchor + chain + #2 hedges + depth-2 continuations + #3 hedges fits R");
+static_assert(kMgTreeMaxEmit == kMgTreeMaxNodes && kMgTreeMaxChain + 1u == kMgTreeMaxNodes, "chain64: 64 nodes, depth 0..63");
 static_assert(kMgTreeMaxNodes <= 64u, "ancestor_mask is one u64 per node");
 
 // True unless STATOR_NO_MG_TREE_VERIFY is set to a value other than "" / "0". Read ONCE at engine init (getenv).
@@ -89,6 +103,10 @@ bool mg_tree_verify_enabled() noexcept;
 // Best-first general tree selector (Wave E-C: default OFF). True ONLY when STATOR_MG_SMART_TREE is set to a value other
 // than "" / "0" AND STATOR_NO_MG_SMART_TREE is NOT set to a value other than "" / "0" (the kill switch wins).
 bool mg_smart_tree_enabled() noexcept;
+
+// hybrid64 builder opt-in (coordinator A/B comb64 vs hybrid64; default OFF). True ONLY when STATOR_MG_HYBRID_TREE is set to
+// a value other than "" / "0" AND STATOR_NO_MG_HYBRID_TREE is NOT set to a value other than "" / "0" (kill switch wins).
+bool mg_hybrid_tree_enabled() noexcept;
 
 // Smart-tree / comb tree node budget: STATOR_MG_TREE_NODES as a plain decimal integer (optional sign, whole string
 // consumed), clamped to [1, kMgTreeMaxNodes]; unset / empty / non-numeric => kMgTreeDefaultNodes (31: flat #1 + #2
@@ -145,7 +163,7 @@ struct MgSpecTree {
     int32_t       alt_of[kMgTreeMaxNodes]        = {};  // alternate / hedge of draft[i] => i; anchor / chain => -1
     float         prob[kMgTreeMaxNodes]          = {};  // alt_probs[i] of alternates (1.0f without probabilities)
     MgTreeMetaDev meta                           = {};  // device image (n_commit = 0, commit_nodes = -1)
-    uint32_t      max_depth                      = 0;   // deepest node's depth (all builders: == k, <= 15)
+    uint32_t      max_depth                      = 0;   // deepest node's depth (== k; chain64 / hybrid64: <= 63)
 };
 
 // Builds the tree (contract above) into *out. draft[0 .. k-1] (k in 0 .. 15; k == 0 => anchor-only tree), alt_ids:
@@ -193,6 +211,49 @@ Status mg_tree_build_comb64(int32_t anchor, const int32_t* draft, uint32_t k, co
                             const int32_t* alt3, int32_t hist_pos, MgSpecTree* out,
                             const MgTreeBuildOptions& opt = {});
 
+// Depth-63 linear chain (suffix-bypass proposal): node 0 = anchor, node i + 1 = chain[i] (parent i, depth i + 1, pos
+// hist_pos + i + 1), ancestor_mask[i + 1] = ancestor_mask[i] | bit (i + 1) (bit 63 for k = 63; no 1ull << 64). k in 0 .. 63,
+// k == max_depth, n_alt == 0, alt_of -1, prob 1.0f.
+// InvalidArgument (out untouched) on: out == nullptr, k > 63, chain == nullptr with k > 0, vocab == 0, anchor / chain id
+// outside [0, vocab), hist_pos < 0, hist_pos + k overflowing int32, max_nodes outside [1 + k, 64]. opt.min_alt_prob ignored.
+Status mg_tree_build_chain64(int32_t anchor, const int32_t* chain, uint32_t k, int32_t hist_pos, MgSpecTree* out,
+                             const MgTreeBuildOptions& opt = {});
+
+// Suffix-match graft continuation: after the main-chain node `match_depth` (node index == depth, 0 .. k) the history
+// suggests the tokens ids[0 .. len-1]. Grafted below node match_depth, REUSING existing children with the same token
+// (shared prefixes extend existing nodes, never duplicate siblings). Entries with ids == nullptr, len == 0 or
+// match_depth > k are skipped; a graft stops at its first out-of-vocab id, at depth 63 or when the node budget is full.
+struct MgSuffixGraft {
+    int32_t        match_depth = 0;
+    const int32_t* ids         = nullptr;
+    uint32_t       len         = 0;
+};
+
+// Value-ranked hybrid tree. draft[0 .. k-1] = #1 chain (k in 0 .. 63: DFlash block + suffix tail); every per-depth array
+// has min(k, 15) entries (hedges exist only at chain depths < 15), each optional (nullptr => prior):
+//   probs[i]      confidence p_main(i) of draft[i] (prior 0.78; NaN / out of [0, 1] => prior / clamped),
+//   alt1 / alt1_probs  #2 candidate + its probability (prior: 0.5 * (1 - p_main(i))),
+//   alt2 / alt3   #3 / #4 candidates (prior shares 0.25 / 0.125 of the miss mass, relative to the #2 estimate).
+// Candidates (valid id in [0, vocab), not a duplicate sibling) with expected marginal accepted tokens score > 0:
+//   #2 hedge(i)               surv(i) * a2(i)                          parent i,           depth i + 1
+//   #2 -> #1_{i+1}            score(#2 hedge i) * p_main(i + 1)        parent = #2 hedge,  depth i + 2
+//   #2 -> #2_{i+1}            score(#2 hedge i) * a2(i + 1)            parent = #2 hedge,  depth i + 2
+//   #3 hedge(i) / #4 hedge(i) surv(i) * a3(i) / surv(i) * a4(i)        parent i
+//   #3 -> #1_{i+1}            score(#3 hedge i) * p_main(i + 1)        parent = #3 hedge
+// with surv(i) = prod_{j < i} p_main(j) (=> 0.78^i without probs: deterministic depth-biased comb order). Nodes 0 .. k
+// are placed first (anchor + #1 chain, always fits), then candidates in descending score (ties: shallower depth, hedge
+// tier, lower i), so a parent is always placed before its continuation, until opt.max_nodes is full; a continuation
+// whose hedge was dropped / deduplicated is skipped. Then every valid graft (at most kMgMaxSuffixGrafts, in order) is
+// attached in the remaining slots. Output: strictly topological, unique siblings, k == max_depth (deepest node's depth,
+// >= chain length: a graft may extend past the chain), n_alt == n_nodes - 1 - k, alt_of = i for hedges (-1 else),
+// prob = the candidate score (1.0f for the chain / grafts).
+// InvalidArgument (out untouched) on the mg_tree_build_comb64 conditions (k <= 63 here) plus n_grafts > 4, grafts == nullptr
+// with n_grafts > 0, and hist_pos + 63 overflowing int32 when n_grafts > 0.
+Status mg_tree_build_hybrid64(int32_t anchor, const int32_t* draft, uint32_t k, const float* probs, const int32_t* alt1,
+                              const float* alt1_probs, const int32_t* alt2, const int32_t* alt3,
+                              const MgSuffixGraft* grafts, uint32_t n_grafts, int32_t hist_pos, MgSpecTree* out,
+                              const MgTreeBuildOptions& opt = {});
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Exact T = 0 greedy acceptance
 // ---------------------------------------------------------------------------------------------------------------------
@@ -204,13 +265,13 @@ struct MgTreeAccept {
 };
 
 // tgt[0 .. tree.n_nodes-1]: target argmax of every tree row. max_emit = min(D + 1, remaining) with
-// D = min(max(tree.k, tree.max_depth), 15). All builders set k == max_depth; the max() keeps hand-made trees that only
+// D = min(max(tree.k, tree.max_depth), 63). All builders set k == max_depth; the max() keeps hand-made trees that only
 // set k (max_depth left 0) working — do NOT cap by max_depth alone.
 //   cur = 0; emit tgt[0]; while n_emit < max_emit and the last emitted token is not a stop id: the child c of cur
 //   with ids[c] == tgt[cur] (lowest node index => the main-chain child first) — none => stop; else cur = c, append c to
 //   path_nodes and tgt[c] to out_ids.
 // Invariants: out_ids[i] == ids[path_nodes[i + 1]] for i < n_emit - 1, depth(path_nodes[i]) == i, n_emit in
-// [1, k + 1] (remaining > 0). Equivalent to plain greedy AR decode (see the header comment).
+// [1, D + 1] (remaining > 0; <= 64). Equivalent to plain greedy AR decode (see the header comment).
 // stop_ids: nullptr / n_stop == 0 => no stop tokens.
 uint32_t mg_tree_accept_greedy(const MgSpecTree& tree, const int32_t* tgt, uint32_t remaining, MgTreeAccept* out,
                                const int32_t* stop_ids = kStopTokenIds.data(),

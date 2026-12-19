@@ -5,8 +5,10 @@
 
 #include "mg_dflash.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -85,6 +87,8 @@ bool mg_tree_verify_enabled() noexcept { return env_flag_unset(kMgNoTreeVerifyEn
 // Wave E-C: default OFF (live TP=2 A/B: flat #1 + #2 comb beat smart32 by +4.95 tok/s). Opt-in STATOR_MG_SMART_TREE;
 // the kill switch STATOR_NO_MG_SMART_TREE wins.
 bool mg_smart_tree_enabled() noexcept { return !env_flag_unset(kMgSmartTreeEnv) && env_flag_unset(kMgNoSmartTreeEnv); }
+
+bool mg_hybrid_tree_enabled() noexcept { return !env_flag_unset(kMgHybridTreeEnv) && env_flag_unset(kMgNoHybridTreeEnv); }
 
 uint32_t mg_tree_nodes_from_env() noexcept {
     const char* e = std::getenv(kMgTreeNodesEnv);
@@ -259,6 +263,185 @@ Status mg_tree_build_comb64(int32_t anchor, const int32_t* draft, uint32_t k, co
     return Status::Ok();
 }
 
+Status mg_tree_build_chain64(int32_t anchor, const int32_t* chain, uint32_t k, int32_t hist_pos, MgSpecTree* out,
+                             const MgTreeBuildOptions& opt) {
+    if (out == nullptr) return bad("out == nullptr");
+    if (k > kMgTreeMaxChain) return bad("k > 63");
+    if (k > 0u && chain == nullptr) return bad("chain == nullptr with k > 0");
+    if (opt.vocab == 0u) return bad("vocab == 0");
+    if (!in_vocab(anchor, opt.vocab)) return bad("anchor id outside [0, vocab)");
+    for (uint32_t i = 0; i < k; ++i)
+        if (!in_vocab(chain[i], opt.vocab)) return bad("chain id outside [0, vocab)");
+    if (hist_pos < 0) return bad("hist_pos < 0");
+    if (int64_t(hist_pos) + int64_t(k) > int64_t(INT32_MAX)) return bad("hist_pos + k overflows int32");
+    if (opt.max_nodes < 1u + k || opt.max_nodes > kMgTreeMaxNodes) return bad("max_nodes outside [1 + k, 64]");
+
+    MgSpecTree t{};
+    t.hist_pos = hist_pos;
+    add_node(&t, 0u, -1, anchor, -1, 1.0f);  // mask built incrementally from the parent: bit n <= 63, never 1ull << 64
+    for (uint32_t i = 0; i < k; ++i) add_node(&t, i + 1u, int32_t(i), chain[i], -1, 1.0f);
+    t.k         = k;
+    t.max_depth = k;
+    t.n_alt     = 0;
+    finish_tree(&t, 1u + k);
+    *out = t;
+    return Status::Ok();
+}
+
+namespace {
+
+constexpr double   kHybridPriorMain = 0.78;  // prior p_main(i) without probabilities
+constexpr uint32_t kHybridMaxHedge  = kMgTreeMaxDraft;
+
+double clamp01(double v) noexcept { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
+
+enum HybridKind : uint8_t { kH2 = 0, kH3 = 1, kH4 = 2, kC21 = 3, kC22 = 4, kC31 = 5 };
+
+struct HybridCand {
+    double   score;
+    uint32_t depth;  // depth of the candidate node
+    uint8_t  kind;
+    uint8_t  i;      // chain index of the hedge's parent (hedges) / of the hedge (continuations)
+    int32_t  id;
+};
+
+bool hybrid_before(const HybridCand& a, const HybridCand& b) noexcept {
+    if (a.score != b.score) return a.score > b.score;
+    if (a.depth != b.depth) return a.depth < b.depth;
+    if (a.kind != b.kind) return a.kind < b.kind;
+    return a.i < b.i;
+}
+
+// Child of `parent` with token `id` among nodes [1, n), -1 if none.
+int32_t find_child(const MgSpecTree& t, uint32_t n, int32_t parent, int32_t id) noexcept {
+    for (uint32_t c = 1; c < n; ++c)
+        if (t.parent[c] == parent && t.ids[c] == id) return int32_t(c);
+    return -1;
+}
+
+}  // namespace
+
+Status mg_tree_build_hybrid64(int32_t anchor, const int32_t* draft, uint32_t k, const float* probs, const int32_t* alt1,
+                              const float* alt1_probs, const int32_t* alt2, const int32_t* alt3,
+                              const MgSuffixGraft* grafts, uint32_t n_grafts, int32_t hist_pos, MgSpecTree* out,
+                              const MgTreeBuildOptions& opt) {
+    if (out == nullptr) return bad("out == nullptr");
+    if (k > kMgTreeMaxChain) return bad("k > 63");
+    if (k > 0u && draft == nullptr) return bad("draft == nullptr with k > 0");
+    if (opt.vocab == 0u) return bad("vocab == 0");
+    if (!in_vocab(anchor, opt.vocab)) return bad("anchor id outside [0, vocab)");
+    for (uint32_t i = 0; i < k; ++i)
+        if (!in_vocab(draft[i], opt.vocab)) return bad("draft id outside [0, vocab)");
+    if (n_grafts > kMgMaxSuffixGrafts) return bad("n_grafts > 4");
+    if (n_grafts > 0u && grafts == nullptr) return bad("grafts == nullptr with n_grafts > 0");
+    if (hist_pos < 0) return bad("hist_pos < 0");
+    if (int64_t(hist_pos) + int64_t(n_grafts > 0u ? kMgTreeMaxChain : k) > int64_t(INT32_MAX))
+        return bad("hist_pos + depth overflows int32");
+    if (opt.max_nodes < 1u + k || opt.max_nodes > kMgTreeMaxNodes) return bad("max_nodes outside [1 + k, 64]");
+
+    MgSpecTree t{};
+    t.hist_pos = hist_pos;
+    add_node(&t, 0u, -1, anchor, -1, 1.0f);
+    for (uint32_t i = 0; i < k; ++i) add_node(&t, i + 1u, int32_t(i), draft[i], -1, 1.0f);
+    uint32_t       n   = 1u + k;
+    const uint32_t cap = opt.max_nodes;
+    const uint32_t kh  = k < kHybridMaxHedge ? k : kHybridMaxHedge;  // hedge depths 0 .. kh - 1
+
+    // ---- per-depth probability model
+    double p_main[kHybridMaxHedge] = {};
+    double surv[kHybridMaxHedge]   = {};
+    double a2[kHybridMaxHedge]     = {};
+    double a3[kHybridMaxHedge]     = {};
+    double a4[kHybridMaxHedge]     = {};
+    double run                     = 1.0;
+    for (uint32_t i = 0; i < kh; ++i) {
+        double p = kHybridPriorMain;
+        if (probs != nullptr && !std::isnan(probs[i])) p = clamp01(double(probs[i]));
+        p_main[i] = p;
+        surv[i]   = run;
+        run *= p;
+        const double miss = 1.0 - p;
+        double       q2   = 0.5 * miss;
+        if (alt1_probs != nullptr && !std::isnan(alt1_probs[i])) q2 = clamp01(double(alt1_probs[i]));
+        const double rem = std::max(miss - q2, 0.25 * miss);
+        a2[i]            = q2;
+        a3[i]            = 0.5 * rem;
+        a4[i]            = 0.25 * rem;
+    }
+
+    // ---- candidates
+    HybridCand cand[3u * kHybridMaxHedge + 3u * kHybridMaxHedge];
+    uint32_t   nc = 0;
+    auto       push = [&](double score, uint32_t depth, HybridKind kind, uint32_t i, int32_t id) {
+        if (!(score > 0.0)) return;
+        cand[nc++] = HybridCand{score, depth, uint8_t(kind), uint8_t(i), id};
+    };
+    for (uint32_t i = 0; i < kh; ++i) {
+        const double s2 = surv[i] * a2[i];
+        const double s3 = surv[i] * a3[i];
+        if (alt1 != nullptr && in_vocab(alt1[i], opt.vocab) && alt1[i] != draft[i]) {
+            push(s2, i + 1u, kH2, i, alt1[i]);
+            if (i + 1u < kh) {
+                push(s2 * p_main[i + 1u], i + 2u, kC21, i, draft[i + 1u]);
+                if (in_vocab(alt1[i + 1u], opt.vocab) && alt1[i + 1u] != draft[i + 1u])
+                    push(s2 * a2[i + 1u], i + 2u, kC22, i, alt1[i + 1u]);
+            }
+        }
+        if (alt2 != nullptr && in_vocab(alt2[i], opt.vocab) && alt2[i] != draft[i]) {
+            push(s3, i + 1u, kH3, i, alt2[i]);
+            if (i + 1u < kh) push(s3 * p_main[i + 1u], i + 2u, kC31, i, draft[i + 1u]);
+        }
+        if (alt3 != nullptr && in_vocab(alt3[i], opt.vocab) && alt3[i] != draft[i])
+            push(surv[i] * a4[i], i + 1u, kH4, i, alt3[i]);
+    }
+    std::sort(cand, cand + nc, hybrid_before);
+
+    int32_t h2_idx[kHybridMaxHedge];
+    int32_t h3_idx[kHybridMaxHedge];
+    for (uint32_t i = 0; i < kHybridMaxHedge; ++i) h2_idx[i] = h3_idx[i] = -1;
+    for (uint32_t c = 0; c < nc && n < cap; ++c) {
+        const HybridCand& x      = cand[c];
+        int32_t           parent = int32_t(x.i);
+        if (x.kind == kC21 || x.kind == kC22) parent = h2_idx[x.i];
+        if (x.kind == kC31) parent = h3_idx[x.i];
+        if (parent < 0) continue;  // its hedge was dropped / deduplicated
+        if (has_child(t, n, parent, x.id)) continue;
+        add_node(&t, n, parent, x.id, x.kind <= kH4 ? int32_t(x.i) : -1, float(x.score));
+        if (x.kind == kH2) h2_idx[x.i] = int32_t(n);
+        if (x.kind == kH3) h3_idx[x.i] = int32_t(n);
+        ++n;
+    }
+
+    // ---- suffix grafts into the remaining slots (shared prefixes extend existing nodes)
+    for (uint32_t g = 0; g < n_grafts; ++g) {
+        const MgSuffixGraft& sg = grafts[g];
+        if (sg.ids == nullptr || sg.len == 0u || sg.match_depth < 0 || uint32_t(sg.match_depth) > k) continue;
+        int32_t cur = sg.match_depth;  // chain node index == depth
+        for (uint32_t j = 0; j < sg.len; ++j) {
+            const int32_t id = sg.ids[j];
+            if (!in_vocab(id, opt.vocab)) break;
+            const int32_t existing = find_child(t, n, cur, id);
+            if (existing >= 0) {
+                cur = existing;
+                continue;
+            }
+            if (n >= cap || t.depth[cur] >= int32_t(kMgTreeMaxChain)) break;
+            add_node(&t, n, cur, id, -1, 1.0f);
+            cur = int32_t(n);
+            ++n;
+        }
+    }
+
+    uint32_t md = 0;
+    for (uint32_t c = 0; c < n; ++c) md = std::max<uint32_t>(md, uint32_t(t.depth[c]));
+    t.k         = md;
+    t.max_depth = md;
+    t.n_alt     = n - 1u - md;
+    finish_tree(&t, n);
+    *out = t;
+    return Status::Ok();
+}
+
 Status mg_tree_build_from_proposal(int32_t anchor, const MgDFlashProposal& p, const int32_t* alt_ids,
                                    const float* alt_probs, int32_t hist_pos, MgSpecTree* out,
                                    const MgTreeBuildOptions& opt) {
@@ -271,9 +454,10 @@ uint32_t mg_tree_accept_greedy(const MgSpecTree& tree, const int32_t* tgt, uint3
     if (out == nullptr) return 0u;
     *out = MgTreeAccept{};
     if (tgt == nullptr || remaining == 0u || tree.n_nodes == 0u || tree.n_nodes > kMgTreeMaxNodes) return 0u;
-    // Depth cap: max(k, max_depth) — both builders keep k == max_depth; hand-made trees may set only k (do NOT drop k).
+    // Depth cap: max(k, max_depth) — all builders keep k == max_depth; hand-made trees may set only k (do NOT drop k).
+    // Capped at kMgTreeMaxChain = 63 (chain64 / hybrid64 depths reach 63 => n_emit up to 64 = kMgTreeMaxEmit).
     const uint32_t kd       = tree.k > tree.max_depth ? tree.k : tree.max_depth;
-    const uint32_t k        = kd < kMgTreeMaxDraft ? kd : kMgTreeMaxDraft;
+    const uint32_t k        = kd < kMgTreeMaxChain ? kd : kMgTreeMaxChain;
     const uint32_t max_emit = remaining < k + 1u ? remaining : k + 1u;
     uint32_t       cur      = 0u;
     uint32_t       n        = 1u;
