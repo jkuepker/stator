@@ -718,8 +718,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     const std::string family_name(backend->family_name());
-    const bool is_inkling2 = (backend->family() == stator::ModelFamily::Inkling2);
-    const bool is_qwen4    = (backend->family() == stator::ModelFamily::Qwen4);
+    const bool is_inkling2     = (backend->family() == stator::ModelFamily::Inkling2);
+    const bool is_qwen4        = (backend->family() == stator::ModelFamily::Qwen4);
+    const bool is_muse_glimmer = (backend->family() == stator::ModelFamily::MuseGlimmer);
     engine_cfg.family = backend->family();
 
     // ------------------------------------------------------------------------------------------------
@@ -744,12 +745,12 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------------------------------
     // 4. Validate against the family (fail fast, listing the supported set)
     // ------------------------------------------------------------------------------------------------
-    if (is_qwen4 && dflash_model_flag && explicit_non_dflash_spec) {
+    if ((is_qwen4 || is_muse_glimmer) && dflash_model_flag && explicit_non_dflash_spec) {
         fmt::print(stderr, "Error: --dflash-model conflicts with --spec {}\n",
                    spec_mode_name(engine_cfg.spec.mode));
         return 2;
     }
-    if (dflash_requested && is_qwen4) {
+    if (dflash_requested && (is_qwen4 || is_muse_glimmer)) {
         if (dflash_tree_explicit_on) {
             fmt::print(stderr, "Error: --spec dflash-tree / --dflash-tree are not supported for family {} "
                                "(use --spec dflash or --spec dflash-chain)\n", family_name);
@@ -769,17 +770,18 @@ int main(int argc, char** argv) {
             return 2;
         }
         engine_cfg.spec.dflash_prec = launch_meta.dflash_prec;
+        const uint32_t dflash_k_cap = is_muse_glimmer ? 15u : kMaxDraftK;
         if (launch_meta.dflash_k > 0) {
-            launch_meta.dflash_k = std::clamp<uint32_t>(launch_meta.dflash_k, 1u, kMaxDraftK);
+            launch_meta.dflash_k = std::clamp<uint32_t>(launch_meta.dflash_k, 1u, dflash_k_cap);
             engine_cfg.spec.max_draft_k = launch_meta.dflash_k;
         } else if (!has_pending_spec_k) {
-            engine_cfg.spec.max_draft_k = kMaxDraftK;
-            launch_meta.dflash_k = kMaxDraftK;
+            engine_cfg.spec.max_draft_k = dflash_k_cap;
+            launch_meta.dflash_k = dflash_k_cap;
         }
-        launch_meta.dflash_tree = 0; // Qwen4 DFlash2 uses linear chain verification
+        launch_meta.dflash_tree = 0; // Linear chain verification
     }
     const auto spec_bit = 1u << static_cast<uint32_t>(engine_cfg.spec.mode);
-    if (dflash_requested && !is_inkling2 && !is_qwen4) {
+    if (dflash_requested && !is_inkling2 && !is_qwen4 && !is_muse_glimmer) {
         fmt::print(stderr, "Error: --spec dflash / --dflash-* are not supported for family {} (supported --spec: {})\n",
                    family_name, list_supported(defaults.supported_spec_mask, true));
         return 2;
@@ -811,13 +813,14 @@ int main(int argc, char** argv) {
     }
 
     if (has_pending_spec_k) {
-        if ((!dflash_requested || is_qwen4) && pending_spec_k > kMaxDraftK) {
-            fmt::print(stderr, "Error: invalid --spec-k (must be 0..{}): {}\n", kMaxDraftK, pending_spec_k);
+        const uint32_t k_cap = (dflash_requested && is_muse_glimmer) ? 15u : kMaxDraftK;
+        if ((!dflash_requested || is_qwen4 || is_muse_glimmer) && pending_spec_k > k_cap) {
+            fmt::print(stderr, "Error: invalid --spec-k (must be 0..{}): {}\n", k_cap, pending_spec_k);
             return 2;
         }
-        if (dflash_requested && is_qwen4) {
+        if (dflash_requested && (is_qwen4 || is_muse_glimmer)) {
             if (launch_meta.dflash_k == 0) {
-                const uint32_t clamped = std::clamp<uint32_t>(pending_spec_k, 1u, kMaxDraftK);
+                const uint32_t clamped = std::clamp<uint32_t>(pending_spec_k, 1u, k_cap);
                 engine_cfg.spec.max_draft_k = clamped;
                 launch_meta.dflash_k = clamped;
             }
