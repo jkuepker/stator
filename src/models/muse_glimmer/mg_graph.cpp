@@ -18,11 +18,12 @@
 // tp_check_peer; the hot path never calls getenv):
 //   * prefill GEMMs (chunks): native sm_121a MXF4 W4A4 (mg_prefill_mxf4.hpp) — each activation (x for q / k / v /
 //     gate, x for mlp gate / up, attn for o_proj, swiglu for down) is quantized ONCE into sc.mxf4 and reused by every
-//     consumer; ineligible shapes => the cached-descriptor cuBLASLt path. T = 2 terms by default (the header's
-//     kMgMxf4DefaultTerms: ~10x lower activation error, rel-Frobenius <= 0.05 vs W4A16 where T = 1 is only bounded
-//     by 0.20 — too loose to compound over every layer),
-//     STATOR_MG_MXF4_TERMS=1 opts into the faster single-term quantizer. STATOR_NO_MG_MXF4_PREFILL=1 => the legacy
-//     mg_nvfp4_gemm_prefill everywhere (exact pre-Wave-A behaviour).
+//     consumer; ineligible shapes => the cached-descriptor cuBLASLt path. T = 1 term by default since Wave E-C
+//     (kMgMxf4EngineDefaultTerms below; live TP = 2 GSM8K n = 50 scored 49/50 = 0.980, an exact tie with T = 2, at
+//     3,812 tok/s 8K / 3,612 tok/s 32K prefill). STATOR_MG_MXF4_TERMS=2 opts back into the high-precision two-term
+//     quantizer (the header's kMgMxf4DefaultTerms: ~10x lower activation error, rel-Frobenius <= 0.05 vs W4A16 where
+//     T = 1 is bounded by 0.20). The DFlash-2 drafter's KV ingest keeps T = 2 regardless (mg_dflash.cpp).
+//     STATOR_NO_MG_MXF4_PREFILL=1 => the legacy mg_nvfp4_gemm_prefill everywhere (exact pre-Wave-A behaviour).
 //   * prefill attention: GQA-grouped flash kernels (mg_prefill_attn.hpp); STATOR_NO_MG_GQA_PREFILL_ATTN=1 => legacy.
 //   * exact passes (w4a16_mma only; BITWISE == the r16 MMA path, so G0 / G1 hold with the flags on or off):
 //     fused q|k|v|gate, fused gate+up+SwiGLU (STATOR_NO_MG_DECODE_FUSED=1), fused greedy lm_head + argmax
@@ -41,7 +42,7 @@
 //     fused W4A16 MMA lm_head + argmax); R > 1 keeps the fused MMA head. NOTE: the two kernels are NOT bitwise equal
 //     (different FP32 summation order), so a T = 0 argmax near-tie can resolve differently in an R = 1 decode step
 //     than in a verify row => strict spec-on == spec-off (G1) token parity needs STATOR_NO_MG_LMHEAD_R1_GEMV=1.
-//   * multi-branch DFlash-2 tree verify (mg_tree_spec.hpp, R = 1 + k + n_alt <= 32 rows, T = 0 only, drafter proposals
+//   * multi-branch DFlash-2 tree verify (mg_tree_spec.hpp, R = 1 + k + n_alt <= 64 rows, T = 0 only, drafter proposals
 //     only): ONE target pass over the tree with tree-masked exact attention (kernels/mg_tree_attn_exact.hpp), the step
 //     K / V of every layer kept in spec_{k,v} (SWA) / spec_f{k,v} (Full) until acceptance, then
 //     mg_tree_kv_commit_{swa,paged}_exact write ONLY the accepted path. Verify + commit are CUDA graphs keyed by
@@ -52,12 +53,16 @@
 //   * D1 fused RoCE AllReduce + post norm + residual + next norm (roce_fuse = tp && bf16_ar && !STATOR_NO_MG_ROCE_FUSE):
 //     every exact / tree-verify o_proj / down AllReduce goes through comm->all_reduce_bf16_res_norm (bitwise == the
 //     unfused all_reduce_bf16 + mg_centered_rmsnorm_res_add_exact; Unsupported => that pair). Prefill keeps the pair.
-//   * D2 smart tree (smart_tree = tree_verify && the drafter's best-first selector, !STATOR_NO_MG_SMART_TREE): rank 0
-//     broadcasts the drafter's general tree (TpTreeWire, pruned to depth <= k) after the proposal record; both ranks
-//     build it with mg_tree_build_general, falling back to the Wave C chain + alternates tree.
-//   * E-A tree node budget (tree_nodes = STATOR_MG_TREE_NODES, default 32, clamped [1, 32]): bounds the drafter's
-//     chain-preserving tree AND both tree builders (bo.max_nodes); 16 => pure 1 + 15 chain (linear verify), 24 =>
-//     1 + 15 + 8, 32 => 1 + 15 + 16. Below 1 + k the Wave C fallback builder rejects => linear verify.
+//   * D2 smart tree (smart_tree = tree_verify && the drafter's best-first selector; OPT-IN STATOR_MG_SMART_TREE=1 since
+//     Wave E-C, kill switch STATOR_NO_MG_SMART_TREE=1): rank 0 broadcasts the drafter's general tree (TpTreeWire, <= 32
+//     nodes, pruned to depth <= k) after the proposal record; both ranks build it with mg_tree_build_general, falling
+//     back to the comb64 tree below (without #3 / #4 hedges).
+//   * E-C comb64 tree (default; tree_verify && !smart_tree): rank 0 broadcasts the drafter's #3 / #4 candidates per
+//     depth (a second TpSpecWire, ids = alt2, ext = alt3) after the proposal record; both ranks build anchor + chain +
+//     #2 hedges + depth-2 continuations + #3 / #4 hedges with mg_tree_build_comb64 (R <= 64: ONE kM64 quad-m16 pass).
+//   * E-A tree node budget (tree_nodes = STATOR_MG_TREE_NODES, default 64, clamped [1, 64]): bounds both tree builders
+//     (bo.max_nodes; the drafter's selector additionally clamps to 32); 16 => pure 1 + 15 chain (linear verify),
+//     31 => chain + #2 hedges, 64 => full comb. Below 1 + k the comb64 builder rejects => linear verify.
 //   * D3d tree verify: ONE mg_tree_qk_norm_rope_exact over all R rows, attention gate fused into the tree attentions.
 //   * D4 prefill: attention gate / SwiGLU fused with the MXF4 quantizer (mg_*_mxf4_quant_rows, prefill_fused_quant).
 //   * TP = 2 prefill microbatch overlap (prefill_overlap, !STATOR_NO_MG_PREFILL_OVERLAP): chunks >= kOverlapMinRows
@@ -164,8 +169,10 @@ struct StepIn {
 static_assert(std::is_trivially_copyable_v<StepIn> && sizeof(StepIn) == 144u + 4u * kRows, "StepIn is a POD");
 static_assert(offsetof(StepIn, ids) == sizeof(kn::MgStepMetaDev), "ids follow the step metadata");
 
-// ---- multi-branch tree verify (R <= 32) -------------------------------------------------------------------------------
-inline constexpr uint32_t kTreeRows = kMgTreeMaxNodes;  // tree verify rows (one dual-m16 W4A16 pass)
+// ---- multi-branch tree verify (R <= 64) -------------------------------------------------------------------------------
+inline constexpr uint32_t kTreeRows = kMgTreeMaxNodes;  // tree verify rows (one kM64 quad-m16 W4A16 pass)
+// MXF4 prefill activation terms when STATOR_MG_MXF4_TERMS is unset (Wave E-C: T = 1; see the file header).
+inline constexpr uint32_t kMgMxf4EngineDefaultTerms = 1;
 inline constexpr uint32_t kTreeStepVerify = 4;  // GraphKey::step_kind of the tree verify pass
 inline constexpr uint32_t kTreeStepCommit = 5;  // ... of the accepted-path KV commit
 inline constexpr const char* kMgNoLmHeadR1GemvEnv = "STATOR_NO_MG_LMHEAD_R1_GEMV";
@@ -177,7 +184,8 @@ inline constexpr const char* kMgNoPrefillOverlapEnv = "STATOR_NO_MG_PREFILL_OVER
 inline constexpr uint32_t    kOverlapMinRows        = 1024;  // prefill chunks split into two microbatches from here
 inline constexpr uint32_t    kOverlapAlign          = 128;   // microbatch boundary granularity (rows)
 inline constexpr bool        kHasCudaRuntime        = STATOR_HAS_CUDA != 0;  // stream events available (overlap)
-static_assert(kTreeRows == 2u * kRows && kTreeRows == kn::kMgW4fMaxRows, "tree pass = two 16-row step-meta halves");
+static_assert(kTreeRows == 4u * kRows && kTreeRows == kn::kMgW4fPassRows, "tree pass = ONE kM64 quad-m16 W4A16 pass");
+static_assert(kMgDfMaxTreeNodes <= kTreeRows, "the drafter's smart tree fits the tree verify rows");
 static_assert(kTreeStepVerify != kMgDfStepVerify && kTreeStepVerify != kMgDfStepCommit &&
                   kTreeStepVerify != kMgDfStepBody && kTreeStepVerify != kMgDfStepIngest &&
                   kTreeStepCommit != kMgDfStepVerify && kTreeStepCommit != kMgDfStepCommit &&
@@ -186,9 +194,9 @@ static_assert(kTreeStepVerify != kMgDfStepVerify && kTreeStepVerify != kMgDfStep
               "tree GraphKey::step_kind must not collide with decode / verify / DFlash-2 graphs on the same stream");
 
 // Device tree block: ONE async H2D before the tree verify graph and one before the commit graph. half[h] is the
-// MgStepMetaDev of tree rows [16 h, 16 h + 16) (pos = node_pos; layout kept, no longer read since D3d's single
-// mg_tree_qk_norm_rope_exact reads node_pos from `tree`), `tree` feeds the QK norm + RoPE, tree attentions / commits and
-// its ids[] are the embedding input.
+// MgStepMetaDev of tree rows [16 h, 16 h + 16), h < 2 (pos = node_pos; legacy layout kept but NO LONGER READ since D3d's
+// single mg_tree_qk_norm_rope_exact reads node_pos from `tree`, so rows 32 .. 63 of an R <= 64 comb64 tree need no
+// half), `tree` feeds the QK norm + RoPE, tree attentions / commits and its ids[] are the embedding input.
 struct TreeIn {
     kn::MgStepMetaDev half[2];
     MgTreeMetaDev     tree;
@@ -261,9 +269,12 @@ inline constexpr uint32_t kTpFlagCancel = 1u;
 // DFlash-2 step records (rank 0 -> rank 1 broadcast_bytes inside spec_step, so serving and debug share one protocol):
 //   plan     : n = k_req (0 => plain decode), flags bit0 = suffix proposal (aux = k, ids = drafts)
 //   proposal : n = drafted k (UINT32_MAX => rank 0's propose failed), ids = drafts, ext = runner-up alt ids (tree)
+//   hedges   : (Wave E-C comb64, iff tree_verify && !smart_tree && T = 0 && drafter proposal; right after the proposal)
+//              n = drafted k (UINT32_MAX => rank 0's propose failed), ids = #3 candidates (alt2_ids), ext = #4
+//              candidates (alt3_ids); -1 = none
 //   outcome  : n = emitted tokens (1..k + 1), aux = accepted drafts, ids = emitted tokens, ext = accepted tree path
-//              nodes (tree verify; path_nodes[0] = 0 = anchor)
-// Both ranks build the tree from (anchor, P, proposal ids, proposal ext) => identical trees, no extra collective.
+//              nodes (tree verify; path_nodes[0] = 0 = anchor; node indices < 64)
+// Both ranks build the tree from (anchor, P, proposal ids / ext, hedges ids / ext) => identical trees.
 struct TpSpecWire {
     uint32_t magic;
     uint32_t n;
@@ -277,14 +288,15 @@ static_assert(std::is_trivially_copyable_v<TpSpecWire> && sizeof(TpSpecWire) == 
 // Smart-tree record (Wave D2): rank 0 -> rank 1 right after the proposal TpSpecWire, sent iff smart_tree && T = 0 &&
 // drafter proposal (identical conditions on both ranks). n_nodes < 2 => no general tree this step (Wave C tree / linear
 // verify). ids / parents: the drafter's best-first tree pruned to depth <= k (mg_tree_build_general contract; both
-// ranks build it from these bytes only => identical trees); unused slots -1. flags: reserved (0).
+// ranks build it from these bytes only => identical trees); unused slots -1. flags: reserved (0). Sized by the drafter's
+// selector capacity (kMgDfMaxTreeNodes = 32), NOT kTreeRows (64): the smart tree never exceeds 32 nodes.
 struct TpTreeWire {
     uint32_t magic;
     uint32_t n_nodes;
     uint32_t max_depth;
     uint32_t flags;
-    int32_t  ids[kTreeRows];
-    int32_t  parents[kTreeRows];
+    int32_t  ids[kMgDfMaxTreeNodes];
+    int32_t  parents[kMgDfMaxTreeNodes];
 };
 static_assert(std::is_trivially_copyable_v<TpTreeWire> && sizeof(TpTreeWire) == 272, "TpTreeWire is a 272 B POD");
 
@@ -565,7 +577,7 @@ struct MuseGlimmerEngine::Impl {
     // Wave A / B routing (latched ONCE in create(), before init_scratch; see the file header):
     bool     prefill_legacy   = false;  // STATOR_NO_MG_MXF4_PREFILL=1: mg_nvfp4_gemm_prefill (pre-Wave-A path)
     bool     mxf4_prefill     = false;  // MXF4 W4A4 prefill GEMM (!prefill_legacy && sm_120+ && !strict)
-    uint32_t mxf4_terms       = kn::kMgMxf4DefaultTerms;  // STATOR_MG_MXF4_TERMS=1|2 (default 2)
+    uint32_t mxf4_terms       = kMgMxf4EngineDefaultTerms;  // STATOR_MG_MXF4_TERMS=1|2 (default 1 since Wave E-C)
     bool     gqa_prefill_attn = false;  // GQA-grouped flash prefill attention (!STATOR_NO_MG_GQA_PREFILL_ATTN)
     bool     decode_fused     = false;  // w4a16_mma && !STATOR_NO_MG_DECODE_FUSED
     bool     fused_lmhead     = false;  // w4a16_mma && !STATOR_NO_MG_FUSED_LMHEAD
@@ -577,9 +589,9 @@ struct MuseGlimmerEngine::Impl {
     bool     profile_on          = false;  // STATOR_MG_PROFILE=1
     // Wave D routing (latched ONCE in create(); see the file header; cross-checked by tp_check_peer):
     bool     roce_fuse           = false;  // tp && bf16_ar && !STATOR_NO_MG_ROCE_FUSE: fused AR + res + norms (exact)
-    bool     smart_tree          = false;  // tree_verify && drafter best-first tree (!STATOR_NO_MG_SMART_TREE)
+    bool     smart_tree          = false;  // tree_verify && drafter best-first tree (opt-in STATOR_MG_SMART_TREE=1)
     bool     prefill_overlap     = false;  // tp && !STATOR_NO_MG_PREFILL_OVERLAP (+ CUDA, ring_cap >= window, aux ok)
-    uint32_t tree_nodes          = kTreeRows;  // tree node budget (STATOR_MG_TREE_NODES, [1, 32]; buffers keep kTreeRows)
+    uint32_t tree_nodes          = kTreeRows;  // tree node budget (STATOR_MG_TREE_NODES, [1, 64]; buffers keep kTreeRows)
     uint32_t xrows               = kRows;  // exact-pass row capacity: kTreeRows with tree_verify, else kRows
     uint64_t graph_captures = 0, graph_launches = 0;
     // STATOR_MG_PROFILE accumulators (ms; reset after every summary line).
@@ -606,7 +618,7 @@ struct MuseGlimmerEngine::Impl {
         CudaBuffer logits, am_send, am_recv, lgath, lfull;
         CudaBuffer step, pids, inv_freq, taps;
         CudaBuffer spec_k, spec_v;    // DFlash-2 deferred SWA commit: [num_swa][xrows][KDl] BF16 each
-        CudaBuffer spec_fk, spec_fv;  // tree verify deferred paged commit: [num_full][32][KDl] BF16 each
+        CudaBuffer spec_fk, spec_fv;  // tree verify deferred paged commit: [num_full][kTreeRows = 64][KDl] BF16 each
         CudaBuffer tree;              // TreeIn (tree_verify)
     } sc;
     struct Pinned {
@@ -698,7 +710,7 @@ struct MuseGlimmerEngine::Impl {
     }
 
     // Activation buffers hold Rmax = max(chunk_rows, xrows) rows; the per-exact-pass buffers (attention partials, argmax
-    // records, deferred step K / V) hold xrows = 32 rows when tree verify is on (else 16). The prefill-only GEMM / MXF4
+    // records, deferred step K / V) hold xrows = 64 rows when tree verify is on (else 16). The prefill-only GEMM / MXF4
     // scratch exists only when prefill chunks (> 16 rows) run at all.
     Status build_scratch() {
         const uint64_t R = Rmax;
@@ -724,7 +736,11 @@ struct MuseGlimmerEngine::Impl {
                 MGE_TRY(alloc(kn::mg_nvfp4_prefill_mxf4_scratch_bytes(static_cast<uint32_t>(R), mk), &sc.mxf4));
             }
         }
-        if (fused_lmhead) MGE_TRY(alloc(kn::mg_nvfp4_lm_head_argmax_workspace_bytes(w->lm_head.n), &sc.lmhead_ws));
+        // Sized for kTreeRows (64): the default `rows` (kMgW4fMaxRows = 32) would make an R = 33..64 tree head fail
+        // with InvalidArgument (not Unsupported => no fallback).
+        if (fused_lmhead) {
+            MGE_TRY(alloc(kn::mg_nvfp4_lm_head_argmax_workspace_bytes(w->lm_head.n, kTreeRows), &sc.lmhead_ws));
+        }
         MGE_TRY(alloc(uint64_t(kRows) * Vl * 4u, &sc.logits));
         MGE_TRY(alloc(X * 8u, &sc.am_send));
         MGE_TRY(alloc(uint64_t(W) * X * 8u, &sc.am_recv));
@@ -813,7 +829,7 @@ struct MuseGlimmerEngine::Impl {
     // =================================================================================================================
     // Rows-exact decode / verify linear [R <= 16, K] -> [R, N]: W4A16 warp MMA or the CUDA-core exact GEMV (w4a16_mma,
     // fixed at init — never a function of R).
-    // Tree verify (R = 17..32): ONE dual-m16 r16 MMA pass when eligible, else rows-exact 16-row chunks of the same
+    // Tree verify (R = 17..64): ONE dual- / quad-m16 r16 MMA pass when eligible, else rows-exact 16-row chunks of the same
     // dispatch (the CUDA-core GEMV caps at 16 rows) — every row keeps the bits of a 1-row call either way.
     Status gemv(const uint16_t* x, const kn::MgNvfp4Weight& w, void* out, DType out_dt, uint32_t R) {
         if (R <= kRows) return kn::mg_nvfp4_gemv_or_mma(cs(), x, w, out, out_dt, R, w4a16_mma);
@@ -1043,7 +1059,7 @@ struct MuseGlimmerEngine::Impl {
     uint16_t* spec_kv(uint32_t which, uint32_t si) const noexcept {
         return dptr<uint16_t>(which == 0u ? sc.spec_k : sc.spec_v, uint64_t(si) * xrows * KDl * 2u);
     }
-    // Deferred-commit step K / V of Full layer `fi` (tree verify): [32, KDl] BF16.
+    // Deferred-commit step K / V of Full layer `fi` (tree verify): [kTreeRows = 64, KDl] BF16.
     uint16_t* spec_fkv(uint32_t which, uint32_t fi) const noexcept {
         return dptr<uint16_t>(which == 0u ? sc.spec_fk : sc.spec_fv, uint64_t(fi) * kTreeRows * KDl * 2u);
     }
@@ -1293,7 +1309,7 @@ struct MuseGlimmerEngine::Impl {
         // R = 1 (lmhead_r1_gemv): CUDA-core exact GEMV + argmax — measured faster than the fused MMA head at R = 1
         // (GB10 TP = 2: 1.7076 vs 2.0495 ms); NOT bitwise equal to the MMA head of the R > 1 verify rows (file header).
         // fused_lmhead: lm_head W4A16 MMA + argmax in ONE pass (no [n, Vl] F32 logits round trip; sc.logits is NOT
-        // written — only Head::Logits passes read it). ids / value bits == mg_argmax_exact(r16 logits). Rows 1..32.
+        // written — only Head::Logits passes read it). ids / value bits == mg_argmax_exact(r16 logits). Rows 1..64.
         bool done = false;
         if (n == 1u && lmhead_r1_gemv) {
             float* lg = dptr<float>(sc.logits);
@@ -1441,10 +1457,10 @@ struct MuseGlimmerEngine::Impl {
     }
 
     // =================================================================================================================
-    // Multi-branch DFlash-2 tree verify (tree_verify; R = tree.n_nodes <= 32 rows, T = 0 greedy head only)
+    // Multi-branch DFlash-2 tree verify (tree_verify; R = tree.n_nodes <= 64 rows, T = 0 greedy head only)
     // =================================================================================================================
-    // TreeIn::half[] (MgStepMetaDev images of rows [0, 16) / [16, 32)) is still uploaded but no longer read: the single
-    // mg_tree_qk_norm_rope_exact (D3d) takes node_pos from the tree metadata (bitwise == the two half-meta calls).
+    // TreeIn::half[] (MgStepMetaDev images of rows [0, 16) / [16, 32) only) is still uploaded but no longer read: the
+    // single mg_tree_qk_norm_rope_exact (D3d) takes node_pos for all R <= 64 rows from the tree metadata.
     const MgTreeMetaDev* tree_meta() const noexcept { return dptr<const MgTreeMetaDev>(sc.tree, offsetof(TreeIn, tree)); }
 
     // Stages the TreeIn block (acc != nullptr: the accepted path as n_commit / commit_nodes) and uploads it with ONE
@@ -1470,7 +1486,7 @@ struct MuseGlimmerEngine::Impl {
     }
 
     // ONE target pass over the R tree rows (order: kernels/mg_tree_attn_exact.hpp):
-    //   embed(tree ids) -> per layer: q | k | v | gate of ALL R rows in ONE (dual-m16) launch -> QK norm + RoPE at
+    //   embed(tree ids) -> per layer: q | k | v | gate of ALL R rows in ONE (dual / quad-m16) launch -> QK norm + RoPE at
     //   node_pos (ONE launch over all R rows) -> tree-masked attention over committed history + the row's root path
     //   with the output gate fused (step K / V kept in spec_kv / spec_fkv; NO ring / pool write) -> o_proj (r16) -> AR
     //   + residual + pre_ff norm (fused under roce_fuse) -> gate_up_swiglu -> down (r16) -> AR + residual + next norm
@@ -1569,7 +1585,7 @@ struct MuseGlimmerEngine::Impl {
     Status run_tree_verify(uint32_t slot, const MgSpecTree& t) {
         const uint32_t R = t.n_nodes;
         if (!tree_verify || R == 0u || R > kTreeRows) {
-            return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: tree verify rows must be 1..32");
+            return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: tree verify rows must be 1..64");
         }
         MGE_TRY(upload_tree(t, nullptr));
         return run_tree_graph(kTreeStepVerify, slot, R, [this, slot, R]() { return enqueue_tree_verify(slot, R); });
@@ -1586,7 +1602,7 @@ struct MuseGlimmerEngine::Impl {
     // df->ingest reads tap rows [0, n): move the accepted path's rows there (row j <- row path[j]). Both tree builders
     // number nodes in strict topological order (parent < child), so path[] is strictly increasing from path[0] = 0 =>
     // path[j] >= j and path[j] > every row < j already written: an ascending in-place copy never reads a row it
-    // overwrote (chain + alternates trees AND general smart trees).
+    // overwrote (comb64 trees — mg_tree_build_comb64 appends every node after its parent — AND general smart trees).
     Status compact_tree_taps(const int32_t* path, uint32_t n) {
         if (!taps_on || !sc.taps.valid()) return Status::Ok();
         const uint64_t rb = uint64_t(df_T) * D * 2u;
@@ -2051,8 +2067,12 @@ struct MuseGlimmerEngine::Impl {
         const bool from_suffix          = (plan.flags & 1u) != 0u;
         uint32_t   k                    = 0u;
         int32_t    draft[kMgDfMaxBlock] = {};
-        int32_t    alts[kMgDfMaxBlock];  // runner-up per chain position (tree verify), -1 = none
+        int32_t    alts[kMgDfMaxBlock];  // runner-up (#2) per chain position (tree verify), -1 = none
+        int32_t    alt2[kMgDfMaxBlock];  // #3 candidate per chain position (comb64 hedges), -1 = none
+        int32_t    alt3[kMgDfMaxBlock];  // #4 candidate per chain position (comb64 hedges), -1 = none
         std::fill(std::begin(alts), std::end(alts), int32_t{-1});
+        std::fill(std::begin(alt2), std::end(alt2), int32_t{-1});
+        std::fill(std::begin(alt3), std::end(alt3), int32_t{-1});
         TpTreeWire tw{};                 // smart tree (D2): rank 0's drafter tree, adopted by both ranks
         if (from_suffix) {
             k = plan.aux;
@@ -2076,7 +2096,7 @@ struct MuseGlimmerEngine::Impl {
                 std::fill(std::begin(tw.ids), std::end(tw.ids), int32_t{-1});
                 std::fill(std::begin(tw.parents), std::end(tw.parents), int32_t{-1});
                 if (!tp_follower() && ps.ok() && prop.has_tree && prop.tree_n_nodes >= 2u &&
-                    prop.tree_n_nodes <= kTreeRows) {
+                    prop.tree_n_nodes <= kMgDfMaxTreeNodes) {
                     tw.n_nodes   = prop.tree_n_nodes;
                     tw.max_depth = prop.tree_max_depth;
                     for (uint32_t i = 0; i < prop.tree_n_nodes; ++i) {
@@ -2085,6 +2105,21 @@ struct MuseGlimmerEngine::Impl {
                     }
                 }
                 MGE_TRY(bcast_tree(&tw));
+            }
+            // Comb64 hedges (Wave E-C): fixed 144 B TpSpecWire (ids = #3, ext = #4 per depth), sent iff tree_verify &&
+            // !smart_tree && T = 0 (drafter proposal) — identical on both ranks (tree_verify / smart_tree cross-checked
+            // at create, sampling from the shared request), also when rank 0's propose failed (n = UINT32_MAX, all -1),
+            // so the broadcast sequence never diverges. Zero extra drafter work: read from the pinned top-16 lists.
+            TpSpecWire hw{};
+            const bool want_hedges = tree_verify && !smart_tree && greedy;
+            if (want_hedges) {
+                hw.magic = kTpMagic;
+                hw.n     = pw.n;
+                for (uint32_t i = 0; i < kMgDfMaxBlock; ++i) {
+                    hw.ids[i] = prop.alt2_ids[i];
+                    hw.ext[i] = prop.alt3_ids[i];
+                }
+                MGE_TRY(bcast_wire(&hw));
             }
             // NOT redundant (kept on purpose): the broadcast above only carries rank 0's status to rank 1. Rank 1's
             // propose can fail on its own AFTER the drafter's collectives completed (its D2H / synchronize, a local
@@ -2099,9 +2134,16 @@ struct MuseGlimmerEngine::Impl {
                 return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: rank 0 draft step failed");
             }
             k = pw.n;
+            // Hedges only from a well-formed record for THIS proposal (else -1 => comb without #3 / #4 hedges; the
+            // check reads broadcast bytes only, so both ranks decide identically).
+            const bool hedges_ok = want_hedges && hw.magic == kTpMagic && hw.n == pw.n;
             for (uint32_t i = 0; i < k; ++i) {
                 draft[i] = pw.ids[i];
                 alts[i]  = pw.ext[i];  // rank 0's record on BOTH ranks => identical trees
+                if (hedges_ok) {
+                    alt2[i] = hw.ids[i];
+                    alt3[i] = hw.ext[i];
+                }
             }
         }
         for (uint32_t i = 0; i < k; ++i) {
@@ -2112,23 +2154,24 @@ struct MuseGlimmerEngine::Impl {
         if (k == 0u) return decode_step(a);  // the drafter declined (empty chain)
         MGE_TRY(lap(0u));
 
-        // ---- tree (T = 0 drafter proposals with >= 1 valid runner-up): built from wire data only, so both TP ranks
-        // hold the same tree (and a build rejection is just as deterministic => both take the linear verify). The
-        // drafter's alt_probs stay rank-local and are not used: with R <= 32 the node budget (31 - k >= 16) never
-        // binds, so there is nothing to rank. Out-of-vocab / duplicate alternates are dropped by mg_tree_build.
-        // Smart tree (D2): the drafter's best-first general tree from the TpTreeWire (wire data only => identical on both
-        // ranks), used when it builds, is no deeper than k (so open_verify(k + 1) / max_emit k + 1 / the outcome checks
-        // below hold unchanged; mg_tree_accept_greedy caps at max_depth + 1) and actually branches; otherwise the Wave C
-        // chain + alternates tree below.
+        // ---- tree (T = 0 drafter proposals with >= 1 valid hedge): built from wire data only, so both TP ranks hold the
+        // same tree (and a build rejection is just as deterministic => both take the linear verify). The drafter's
+        // alt_probs stay rank-local and are not used: the comb64 order is fixed (chain, #2 hedges, depth-2
+        // continuations, #3 hedges, #4 hedges) and the default budget (64) fits the full comb for k = 15.
+        // Out-of-vocab / duplicate candidates are dropped by mg_tree_build_comb64.
+        // Smart tree (D2, opt-in): the drafter's best-first general tree from the TpTreeWire (wire data only =>
+        // identical on both ranks), used when it builds, is no deeper than k (so open_verify(k + 1) / max_emit k + 1 /
+        // the outcome checks below hold unchanged; mg_tree_accept_greedy caps at max_depth + 1) and actually branches;
+        // otherwise the comb64 tree below (alt2 / alt3 stay -1 under smart_tree: chain + #2 hedges + continuations).
         MgSpecTree tree{};
         bool       use_tree  = false;
         bool       use_smart = false;
         if (tree_verify && greedy && !from_suffix) {
             MgTreeBuildOptions bo{};
-            bo.max_nodes = tree_nodes;  // STATOR_MG_TREE_NODES (<= kTreeRows; < 1 + k => fallback rejects => linear)
+            bo.max_nodes = tree_nodes;  // STATOR_MG_TREE_NODES (<= kTreeRows; < 1 + k => comb64 rejects => linear)
             bo.vocab     = V;
             if (smart_tree && tw.magic == kTpMagic && tw.n_nodes >= 2u && tw.n_nodes <= tree_nodes &&
-                tw.max_depth >= 1u && tw.max_depth <= k) {
+                tw.n_nodes <= kMgDfMaxTreeNodes && tw.max_depth >= 1u && tw.max_depth <= k) {
                 MgSpecTree gt{};
                 if (mg_tree_build_general(anchor, tw.n_nodes, tw.ids, tw.parents, static_cast<int32_t>(P), &gt, bo).ok() &&
                     gt.max_depth >= 1u && gt.max_depth <= k && gt.k == gt.max_depth && gt.n_nodes > gt.max_depth + 1u) {
@@ -2138,7 +2181,8 @@ struct MuseGlimmerEngine::Impl {
                 }
             }
             if (!use_tree) {
-                use_tree = mg_tree_build(anchor, draft, k, alts, nullptr, static_cast<int32_t>(P), &tree, bo).ok() &&
+                use_tree = mg_tree_build_comb64(anchor, draft, k, alts, alt2, alt3, static_cast<int32_t>(P), &tree, bo)
+                               .ok() &&
                            tree.n_alt > 0u && tree.k == k;
             }
         }
@@ -2588,11 +2632,13 @@ struct MuseGlimmerEngine::Impl {
         // counts) | R = 1 GEMV lm_head 30. Both ranks latch their own env: any disagreement is refused here.
         // Word 9 (Wave D): roce_fuse 0 (fused vs unfused AR op) | smart_tree 1 (extra TpTreeWire broadcast) |
         // prefill_overlap 2 (AR order / stream) | drafter head screen 3 | drafter fused conv 4 (replicated drafter bits) |
-        // Wave E-A tree node budget [8, 14) (tree_nodes 1 .. 32: the tree row count / builder budget must agree).
+        // Wave E-A tree node budget [8, 15) (tree_nodes 1 .. 64 needs 7 bits: 64 = 0x40 would wrap to 0 under a 6-bit
+        // mask; the tree row count / builder budget must agree). Bits [5, 8) and [15, 32) are unused.
         const bool     df_screen = df != nullptr && df->head_screen_enabled();
         const bool     df_fconv  = df != nullptr && df->fused_conv_enabled();
+        static_assert(kMgTreeMaxNodes <= 0x7Fu, "tree_nodes fits the 7-bit word-9 field");
         const uint32_t wave_d    = (roce_fuse ? 0x1u : 0u) | (smart_tree ? 0x2u : 0u) | (prefill_overlap ? 0x4u : 0u) |
-                                (df_screen ? 0x8u : 0u) | (df_fconv ? 0x10u : 0u) | ((tree_nodes & 0x3Fu) << 8);
+                                (df_screen ? 0x8u : 0u) | (df_fconv ? 0x10u : 0u) | ((tree_nodes & 0x7Fu) << 8);
         const uint32_t mine[kN] = {kTpMagic, V, D, L, mc.num_q_heads, Rmax, chunk_rows, cfg.max_model_len,
                                    static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u) |
                                        (df_graphs ? 0x20000u : 0u) | (w4a16_mma ? 0x40000u : 0u) |
@@ -2933,10 +2979,11 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     //   STATOR_NO_MG_MXF4_PREFILL=1 => legacy mg_nvfp4_gemm_prefill; enabled but ineligible => cached cuBLASLt.
     I.prefill_legacy = !kn::mg_nvfp4_prefill_mxf4_enabled();
     I.mxf4_prefill = !I.prefill_legacy && !I.cfg.strict_rows_exact && kn::mg_nvfp4_prefill_mxf4_device_ok();
-    //   Terms: T = 2 by default (kMgMxf4DefaultTerms; ~10x lower activation-quantization error than T = 1, which the
-    //   header bounds at rel-Frobenius 0.20 per GEMM — too loose to compound over every layer). STATOR_MG_MXF4_TERMS=1
-    //   trades that accuracy for a smaller quantized operand / one MMA chain per k-tile.
-    I.mxf4_terms = kn::kMgMxf4DefaultTerms;
+    //   Terms: T = 1 by default since Wave E-C (kMgMxf4EngineDefaultTerms; live TP = 2 GSM8K n = 50: 49/50 = 0.980,
+    //   an exact tie with T = 2, at 3,812 / 3,612 tok/s 8K / 32K prefill, 3,774 tok/s peak chunk). STATOR_MG_MXF4_TERMS=2
+    //   opts into the high-precision two-term quantizer (kMgMxf4DefaultTerms: ~10x lower activation-quantization error;
+    //   the header bounds T = 1 at rel-Frobenius 0.20 per GEMM vs 0.05 for T = 2).
+    I.mxf4_terms = kMgMxf4EngineDefaultTerms;
     if (const char* et = std::getenv("STATOR_MG_MXF4_TERMS"); et != nullptr && et[0] != '\0') {
         if ((et[0] != '1' && et[0] != '2') || et[1] != '\0') {
             return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: STATOR_MG_MXF4_TERMS must be 1 or 2");
@@ -2947,10 +2994,10 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     I.prefill_fused_quant = I.mxf4_prefill && kn::mg_prefill_fused_quant_enabled();
     I.lmhead_r1_gemv      = I.w4a16_mma && !kn::mg_env_flag_set(kMgNoLmHeadR1GemvEnv);
     I.tree_verify         = I.df_on && I.w4a16_mma && mg_tree_verify_enabled();
-    I.tree_nodes          = mg_tree_nodes_from_env();  // smart-tree node budget (STATOR_MG_TREE_NODES, [1, 32])
+    I.tree_nodes          = mg_tree_nodes_from_env();  // tree node budget (STATOR_MG_TREE_NODES, [1, 64], default 64)
     I.profile_on          = env_flag(kMgProfileEnv);
     I.xrows               = I.tree_verify ? kTreeRows : kRows;
-    I.Rmax                = std::max(I.Rmax, I.xrows);  // activation buffers hold a 32-row tree pass
+    I.Rmax                = std::max(I.Rmax, I.xrows);  // activation buffers hold a 64-row tree pass
 
     // Scratch + pinned metadata FIRST so the KV auto-budget below sees the memory the engine already holds.
     MGE_TRY(I.init_scratch());
