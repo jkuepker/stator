@@ -46,6 +46,15 @@
 //                                 rank-0-first BF16 sum keeps both ranks bit-identical, but the TP = 2 proposals are no
 //                                 longer bitwise those of the F32 path. MUST be set identically on both ranks (an
 //                                 F32 vs BF16 collective mismatch hangs / corrupts the step).
+//   Wave D (latched once at load, never re-decided per call):
+//   STATOR_NO_MG_DF_HEAD_SCREEN=1 lm_head top-16 over the full shard (fused head / GEMV) instead of the 2-stage SVD screen
+//                                 mg_df_head_screen_top16 (exact (id, value) pairs, approximate recall; rank / shortlist
+//                                 via STATOR_MG_DF_SCREEN_RANK / STATOR_MG_DF_SCREEN_M). A failed screen build falls back.
+//   STATOR_NO_MG_DF_FUSED_CONV=1  unfused kp projection + side-0 conv and side-1 conv + RMSNorm pairs instead of
+//                                 mg_df_kp_dyn_conv_side0_exact / mg_df_dyn_conv_side1_rmsnorm_exact. The side-1 fusion
+//                                 is bit-transparent; the kp fusion is bitwise vs the EXACT CUDA-core linear, so with the
+//                                 default warp-MMA projection it changes the drafter's kp bits (acceptance only).
+//   STATOR_NO_MG_SMART_TREE=1     no best-first general tree (mg_df_tree_selector_exact) in the proposal
 // The fused / BF16-AR paths are chosen once at create() (eligibility of every weight checked at load), never per call.
 // Tuning: STATOR_MG_DFLASH_TAP_OFFSET (default 0, see tap_capture_layer), STATOR_MG_DFLASH_DIR (drafter directory
 // fallback), STATOR_MG_DFLASH_K (override of the max draft length, 1..15).
@@ -88,6 +97,8 @@ struct MgDFlashConfig {
     std::vector<uint32_t> target_layer_ids = {1, 13, 25, 37, 49};
 };
 
+inline constexpr uint32_t kMgDfMaxTreeNodes = 32;  // == kMgTreeMaxNodes (mg_tree_spec.hpp)
+
 struct MgDFlashProposal {
     uint32_t k = 0;  // 0..15
     int32_t  ids[16]   = {};
@@ -99,6 +110,14 @@ struct MgDFlashProposal {
     // 0 when alt_ids[i] < 0). Diagnostics / tree ranking only — never part of the emitted token stream.
     int32_t  alt_ids[16]   = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     float    alt_probs[16] = {};
+    // Best-first general draft tree (Wave D2 smart tree, mg_tree_build_general contract; drafter proposals only):
+    // node 0 = the anchor (parent -1), strict topological order (0 <= tree_parents[i] < i), every id in [0, V), pruned
+    // to depth <= k (tree_max_depth <= k). has_tree only when tree_n_nodes >= 2; unused slots hold -1.
+    bool     has_tree       = false;
+    uint32_t tree_n_nodes   = 0;
+    uint32_t tree_max_depth = 0;
+    int32_t  tree_ids[kMgDfMaxTreeNodes]     = {};
+    int32_t  tree_parents[kMgDfMaxTreeNodes] = {};
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -432,6 +451,7 @@ struct MgDFlashOptions {
     uint32_t           tp_size            = 1;
     uint32_t           tp_rank            = 0;
     CollectiveBackend* comm               = nullptr;  // required when tp_size > 1
+    bool               smart_tree         = true;     // run the best-first tree selector (engine: tree verify on)
 };
 
 class MgDFlashDrafter final {
@@ -451,6 +471,9 @@ public:
     bool     fused_enabled() const noexcept;       // fused Q|K|V + gate/up/SwiGLU in use (create()-time decision)
     bool     fused_head_enabled() const noexcept;  // fused lm_head -> top-16 in use
     bool     bf16_allreduce_enabled() const noexcept;  // TP = 2 BF16 AllReduce in use (always false at TP = 1)
+    bool     head_screen_enabled() const noexcept;  // SVD lm_head screen built and in use (Wave D3a)
+    bool     fused_conv_enabled() const noexcept;   // fused conv / norm launches in use (Wave D3b)
+    bool     smart_tree_enabled() const noexcept;   // best-first general tree in every proposal (Wave D2)
     uint64_t graph_captures() const noexcept;
     uint64_t graph_launches() const noexcept;
 
