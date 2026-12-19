@@ -1,0 +1,1320 @@
+// src/models/muse_glimmer/kernels/mg_prefill_mxf4.cu — Muse-Glimmer-1.5 native SM121 (`sm_121a`) W4A4 prefill GEMM:
+// 1-pass T-term NVFP4 activation quantizer + mma.sync mxf4nvf4 block_scale m16n8k64 GEMM over the raw MgNvfp4Weight
+// bytes + cached-descriptor cuBLASLt fallback. Contract / layout documentation: mg_prefill_mxf4.hpp.
+//
+// Compilation: the file name does not match `(_mma|_prefill|_screen)$`, so CudaBlackwell.cmake builds it IEEE-strict.
+// Every value-defining FP operation is an integer bit operation or explicit non-ftz PTX (mul.rn / div.rn / fma.rn .f32)
+// and comparisons are done on bit patterns, so the results are BITWISE identical with or without --use_fast_math.
+//
+// Design = qw4_nvfp4_dense_mma_v23 (Qwen4 v0.23 W4A4_DENSE, GB10-calibrated) restricted to the Plain epilogue, with:
+//   * an ftz-immune row scale (integer |x| max, exponent arithmetic clamped so s_row and 1 / s_row are normal),
+//   * correctly rounded block quotients (div.rn) and exact residuals (fma.rn),
+//   * a 512-thread quantizer variant (K <= 24576: TP=1 down_proj K = 19968),
+//   * any N (B rows >= n are zero-filled, per-element output guards), F32 / BF16 output with ldo, scalar_scale epilogue.
+//
+// Fragment / scale operand map of mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64 (gid = lane / 4,
+// tig = lane % 4):
+//   a[0] = A[gid][k 8 tig .. +7], a[1] = A[gid + 8][same], a[2] = A[gid][32 + 8 tig ..], a[3] = A[gid + 8][32 + ..]
+//   b[0] = B[col gid][k 8 tig .. +7], b[1] = B[col gid][32 + 8 tig ..]
+//   scale-a = UE4M3 x4 word of row gid + 8 (tig & 1), scale-b = word of column gid; byte j of a word = scale of the
+//   16-element block j of the 64-wide k-tile.
+// One SMEM operand row = 32 B (one k-tile); its 16 B halves are XOR-swizzled by bit 2 of the row, so the 8 rows of
+// every ldmatrix 8x16 B matrix and every warp's cp.async 16 B writes hit 32 distinct banks with zero padding.
+
+#include "mg_prefill_mxf4.hpp"
+
+#include <cublasLt.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace stator::muse_glimmer::kernels {
+
+namespace mxf4_impl {
+
+constexpr uint32_t kBN     = kMgMxf4BN;  // weight rows per CTA tile
+constexpr uint32_t kGroupM = 8u;         // grouped CTA raster (consecutive CTAs share W / A tiles in L2)
+constexpr uint32_t kCfg128 = 0u;         // BM 128: 2 (M) x 4 (N) warps of 64 x 32 (4 x m16), 256 thr, (256, 2)
+constexpr uint32_t kCfg64  = 1u;         // BM  64: 2 (M) x 4 (N) warps of 32 x 32 (2 x m16), 256 thr, (256, 2)
+constexpr uint32_t kCfg32  = 2u;         // BM  32: 1 (M) x 4 (N) warps of 32 x 32 (2 x m16), 128 thr, (128, 4)
+
+static_assert(kMgMxf4RowAlign == 128u && kMgMxf4KAlign == 64u, "rows_padded multiple of the largest BM; k-tile 64");
+static_assert(kMgMxf4NumTileCfgs == 3u && kBN == 128u, "three tile configs, BN 128");
+
+template <uint32_t kTileCfg>
+struct Tile {
+    static_assert(kTileCfg <= kCfg32, "tile config 0 (BM 128), 1 (BM 64) or 2 (BM 32)");
+    static constexpr uint32_t kWM      = (kTileCfg == kCfg32) ? 1u : 2u;   // M warps
+    static constexpr uint32_t kMT      = (kTileCfg == kCfg128) ? 4u : 2u;  // m16 tiles per warp
+    static constexpr uint32_t kThreads = 128u * kWM;
+    static constexpr uint32_t kBM      = kWM * 16u * kMT;
+    static constexpr uint32_t kMinCtas = (kTileCfg == kCfg32) ? 4u : 2u;   // 512 threads / SM => <= 128 regs / thread
+    static constexpr uint32_t kSAW     = kBM < 64u ? 64u : kBM;            // A-scale words staged per term
+};
+static_assert(Tile<kCfg128>::kBM == 128u && Tile<kCfg64>::kBM == 64u && Tile<kCfg32>::kBM == 32u, "BM 128 / 64 / 32");
+
+// Ring depth (GB10-calibrated in qw4 v23): 4 stages only where the extra stage stays below the occupancy cliff
+// (BM 128, T = 1: 36 KiB x 2 CTAs); otherwise 3.
+template <uint32_t kTileCfg, uint32_t kTerms>
+inline constexpr uint32_t kStagesOf = (kTileCfg == kCfg128 && kTerms == 1u) ? 4u : 3u;
+
+// Per-stage SMEM: A E2M1 [T][BM][32 B] | B E2M1 [BN][32 B] | A scales [T][kSAW] words | B scales [BN] words.
+template <uint32_t kTileCfg, uint32_t kTerms>
+struct Smem {
+    static constexpr uint32_t kBM     = Tile<kTileCfg>::kBM;
+    static constexpr uint32_t kSAW    = Tile<kTileCfg>::kSAW;
+    static constexpr uint32_t kBQOff  = kTerms * kBM * 32u;
+    static constexpr uint32_t kASOff  = kBQOff + kBN * 32u;
+    static constexpr uint32_t kBSOff  = kASOff + kTerms * kSAW * 4u;
+    static constexpr uint32_t kStage  = kBSOff + kBN * 4u;
+    static constexpr uint32_t kStages = kStagesOf<kTileCfg, kTerms>;
+    static constexpr uint32_t kBytes  = kStages * kStage;
+};
+
+struct MgxQuantParams {
+    const uint16_t* x;
+    uint8_t*        q;          // scratch E2M1 base: (row, kt, t) at row * q_row + (kt * T + t) * 32
+    uint32_t*       s;          // scratch scale words: (kt, t, row) at kt * s_kt + t * s_term + slot(row)
+    float*          row_scale;  // scratch F32 [rows_padded]
+    uint64_t        q_row;      // bytes
+    uint64_t        s_term;     // words (= rows_padded)
+    uint64_t        s_kt;       // words (= T * rows_padded)
+    uint32_t        ldx;
+    uint32_t        rows;
+    uint32_t        k;
+};
+
+struct MgxGemmParams {
+    const uint8_t* aq;       // scratch E2M1 base
+    const uint8_t* as;       // scratch scale words base (bytes)
+    const float*   a_row;    // scratch s_row [rows_padded]
+    const uint8_t* w;        // [n, k / 2]
+    const uint8_t* sb;       // [n, k / 16]
+    void*          out;      // BF16 / F32 [rows, ldo]
+    uint64_t       aq_row;   // E2M1 row stride, bytes
+    uint64_t       as_term;  // bytes between activation terms of one k-tile (= rows_padded * 4)
+    uint64_t       as_kt;    // bytes between k-tiles of the scale words (= T * rows_padded * 4)
+    float          scalar_scale;
+    uint32_t       rows;
+    uint32_t       n;
+    uint32_t       k;
+    uint32_t       ldo;
+    uint32_t       out_pair;  // 1 => out + r * ldo + c (c even) is aligned for a 2-element store
+};
+
+// =====================================================================================================================
+// Device helpers (mgx_ prefix, external linkage in a named namespace => unused helpers never warn)
+// =====================================================================================================================
+__host__ __device__ __forceinline__ uint32_t mgx_minu(uint32_t a, uint32_t b) { return a < b ? a : b; }
+__host__ __device__ __forceinline__ uint32_t mgx_ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
+// == mg_mxf4_scale_slot (header, host constexpr) — duplicated so no --expt-relaxed-constexpr dependency.
+__host__ __device__ __forceinline__ uint32_t mgx_slot(uint32_t r) {
+    return (r & ~63u) | ((((r & 7u) << 1) | ((r >> 3) & 1u)) << 2) | ((r >> 4) & 3u);
+}
+
+__device__ __forceinline__ float mgx_mul_rn(float a, float b) {
+    float d;
+    asm("mul.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+    return d;
+}
+__device__ __forceinline__ float mgx_div_rn(float a, float b) {
+    float d;
+    asm("div.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+    return d;
+}
+__device__ __forceinline__ float mgx_fma_rn(float a, float b, float c) {
+    float d;
+    asm("fma.rn.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c));
+    return d;
+}
+// FP32 -> BF16 bits, round-to-nearest-even, NaN quietened (== mg_mma.cu / mg_exact.cu f2bf).
+__device__ __forceinline__ uint32_t mgx_f2bf(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ((u >> 16) | 0x40u) & 0xFFFFu;
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return u >> 16;
+}
+// E2M1 nibble -> FP32 (integer only; code 8 = -0.0f).
+__device__ __forceinline__ float mgx_e2m1f(uint32_t c) {
+    const uint32_t mag  = c & 7u;
+    uint32_t       bits = mag < 2u ? (mag != 0u ? 0x3F000000u : 0u) : ((((mag >> 1) + 126u) << 23) | ((mag & 1u) << 22));
+    bits |= (c & 8u) << 28;
+    return __uint_as_float(bits);
+}
+// float8_e4m3fn byte -> FP32 (integer only; subnormals m * 2^-9 are normal FP32 values; 0x7F / 0xFF => NaN).
+__device__ __forceinline__ float mgx_e4m3f(uint32_t b) {
+    const uint32_t e = (b >> 3) & 15u, m = b & 7u, s = (b & 0x80u) << 24;
+    if (e == 15u && m == 7u) return __uint_as_float(0x7FC00000u | s);
+    if (e == 0u) {
+        if (m == 0u) return __uint_as_float(s);
+        uint32_t ex = 118u, mm = m;
+        while ((mm & 4u) == 0u) {
+            mm <<= 1;
+            --ex;
+        }
+        return __uint_as_float(s | ((ex + 2u) << 23) | ((mm & 3u) << 21));
+    }
+    return __uint_as_float(s | ((e + 120u) << 23) | (m << 20));
+}
+// Running max of the |BF16| bit patterns of one packed BF16 pair; non-finite (>= 0x7F80) saturates at 0x7F80 (= Inf).
+__device__ __forceinline__ uint32_t mgx_absmax_pair(uint32_t acc, uint32_t w) {
+    const uint32_t lo = mgx_minu(w & 0x7FFFu, 0x7F80u);
+    const uint32_t hi = mgx_minu((w >> 16) & 0x7FFFu, 0x7F80u);
+    const uint32_t m  = lo > hi ? lo : hi;
+    return acc > m ? acc : m;
+}
+// s_row = 2^e, e = max(-126, ceil(log2(amax)) - 10) from the |BF16| max bits; 0 (zero row) / qNaN (non-finite row).
+// inv_row = 2^-e (normal: e in [-126, 118]) or 0 when the row produces all-zero codes.
+__device__ __forceinline__ void mgx_row_scale(uint32_t am16, float* s_row, float* inv_row) {
+    if (am16 >= 0x7F80u) {
+        *s_row   = __uint_as_float(0x7FC00000u);
+        *inv_row = 0.0f;
+        return;
+    }
+    if (am16 == 0u) {
+        *s_row   = 0.0f;
+        *inv_row = 0.0f;
+        return;
+    }
+    const uint32_t ab = am16 << 16;
+    int            e  = int(ab >> 23) - 127 + ((ab & 0x007FFFFFu) != 0u ? 1 : 0) - 10;
+    if (e < -126) e = -126;
+    *s_row   = __uint_as_float(uint32_t(e + 127) << 23);
+    *inv_row = __uint_as_float(uint32_t(127 - e) << 23);
+}
+// UE4M3 code of a block with |.| max bits `amb` (finite): 0 iff amb == 0, else the smallest normal code 8..126 whose
+// value is >= div.rn(amax, 6), clamped to [2^-6, 448]. Integer only (ftz-immune).
+__device__ __forceinline__ uint32_t mgx_block_code(uint32_t amb) {
+    if (amb == 0u) return 0u;
+    const uint32_t vb = __float_as_uint(mgx_div_rn(__uint_as_float(amb), 6.0f));
+    if (vb <= 0x3C800000u) return 8u;    // <= 2^-6 (incl. a quotient that underflowed to 0)
+    if (vb >= 0x43E00000u) return 126u;  // >= 448
+    const uint32_t c = ((vb + 0x000FFFFFu) >> 20) - 960u;
+    return c > 126u ? 126u : c;
+}
+__device__ __forceinline__ float mgx_ue4m3_f32(uint32_t c) { return c == 0u ? 0.0f : __uint_as_float((c + 960u) << 20); }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// 8 residuals r[0..7] -> 8 packed E2M1 nibbles of r / s_blk (low nibble = even element); with compute_res,
+// r[j] = fma.rn(-q[j], s_blk, r[j]) (exact). live == false (all-zero block, s_blk == 0) => zero codes, r unchanged.
+__device__ __forceinline__ uint32_t mgx_quant8(float* r, float s_blk, bool live, bool compute_res) {
+    float v[8];
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) v[j] = live ? mgx_div_rn(r[j], s_blk) : 0.0f;
+    uint32_t packed;
+    asm("{\n"
+        "  .reg .b8 q0, q1, q2, q3;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 q0, %2, %1;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 q1, %4, %3;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 q2, %6, %5;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 q3, %8, %7;\n"
+        "  mov.b32 %0, {q0, q1, q2, q3};\n"
+        "}\n"
+        : "=r"(packed)
+        : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
+    if (compute_res && live) {
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) r[j] = mgx_fma_rn(-mgx_e2m1f((packed >> (4u * j)) & 0xFu), s_blk, r[j]);
+    }
+    return packed;
+}
+
+// T residual E2M1 terms of one 16-element block xs[0..15] (finite, |.| <= 1024; consumed): q[t][0 | 1] = elements
+// 0..7 | 8..15, sc[t] = UE4M3 code (0 for an all-zero residual block).
+template <uint32_t kTerms>
+__device__ __forceinline__ void mgx_quant_block(float (&xs)[16], uint32_t (&q)[kTerms][2], uint32_t (&sc)[kTerms]) {
+#pragma unroll
+    for (uint32_t t = 0u; t < kTerms; ++t) {
+        uint32_t amb = 0u;
+#pragma unroll
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const uint32_t a = __float_as_uint(xs[j]) & 0x7FFFFFFFu;
+            amb              = amb > a ? amb : a;
+        }
+        const uint32_t c      = mgx_block_code(amb);
+        const float    s_blk  = mgx_ue4m3_f32(c);
+        const bool     do_res = (t + 1u < kTerms);
+        q[t][0]               = mgx_quant8(&xs[0], s_blk, c != 0u, do_res);
+        q[t][1]               = mgx_quant8(&xs[8], s_blk, c != 0u, do_res);
+        sc[t]                 = c;
+    }
+}
+
+// D += A (16 x 64 E2M1, row) * B (64 x 8 E2M1, col) with UE4M3 block-16 scales, FP32 accumulate.
+__device__ __forceinline__ void mgx_mma(float* d, const uint32_t* a, uint32_t b0, uint32_t b1, uint32_t sa,
+                                        uint32_t sb) {
+    asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+}
+__device__ __forceinline__ void mgx_ldsm4(uint32_t saddr, uint32_t* r) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(saddr));
+}
+__device__ __forceinline__ uint2 mgx_lds64(uint32_t saddr) {
+    uint2 v;
+    asm volatile("ld.shared.v2.b32 {%0, %1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "r"(saddr));
+    return v;
+}
+__device__ __forceinline__ uint4 mgx_lds128(uint32_t saddr) {
+    uint4 v;
+    asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(saddr));
+    return v;
+}
+// 16 B cp.async (L2 only) with zero fill: src_bytes = 0 reads nothing and writes 16 zero bytes.
+__device__ __forceinline__ void mgx_cp16(uint32_t saddr, const void* gmem, uint32_t src_bytes) {
+    const uint64_t g = static_cast<uint64_t>(__cvta_generic_to_global(gmem));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(saddr), "l"(g), "r"(src_bytes) : "memory");
+}
+// 4 B cp.async (.ca: L1-cached, the other 7 words of the 32 B scale sector are re-read by the next 7 k-tiles).
+__device__ __forceinline__ void mgx_cp4(uint32_t saddr, const void* gmem, uint32_t src_bytes) {
+    const uint64_t g = static_cast<uint64_t>(__cvta_generic_to_global(gmem));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(saddr), "l"(g), "r"(src_bytes) : "memory");
+}
+__device__ __forceinline__ void mgx_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int kPending>
+__device__ __forceinline__ void mgx_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(kPending) : "memory");
+}
+#endif
+
+// =====================================================================================================================
+// (A) Quantizer: one CTA per padded row. Thread t owns the 16-element blocks b = t + i * kThreads (i < kBPT); their
+// BF16 bits stay in registers between the row-max pass and the quantization pass (ONE DRAM read of x). Lanes
+// 4 j .. 4 j + 3 own the 4 blocks of one k-tile, so the k-tile's 4 UE4M3 codes are OR-merged by two xor shuffles
+// into one coalesced 32-bit word store.
+// =====================================================================================================================
+template <uint32_t kTerms, uint32_t kThreads, uint32_t kBPT>
+__launch_bounds__(kThreads, (512u / kThreads) > 0u ? (512u / kThreads) : 1u)
+__global__ void mg_nvfp4_mxf4_quant_kernel(MgxQuantParams p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
+    static_assert(kThreads % 32u == 0u && kThreads >= 64u && kThreads <= 512u, "whole warps");
+    static_assert(kBPT >= 1u && kBPT <= 4u, "<= 4 register-resident blocks per thread");
+    __shared__ uint32_t red[kThreads / 32u];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t row  = blockIdx.x;
+    const uint32_t nblk = p.k >> 4;  // multiple of 4
+    const uint32_t nkt  = p.k >> 6;
+    const uint32_t slot = mgx_slot(row);
+    uint8_t* const qrow = p.q + uint64_t(row) * p.q_row;
+    // Block b (k-tile b / 4, quarter b % 4) of term t: (kt * T + t) * 32 + (b % 4) * 8.
+    auto q_at = [qrow](uint32_t b, uint32_t t) -> uint2* {
+        return reinterpret_cast<uint2*>(qrow + (uint64_t(b >> 2) * kTerms + t) * 32u + (b & 3u) * 8u);
+    };
+
+    if (row >= p.rows) {
+        // Padded row (block-uniform branch, no barrier below): exact zeros.
+        for (uint32_t b = tid; b < nblk; b += kThreads) {
+#pragma unroll
+            for (uint32_t t = 0u; t < kTerms; ++t) *q_at(b, t) = make_uint2(0u, 0u);
+        }
+        for (uint32_t j = tid; j < nkt; j += kThreads) {
+#pragma unroll
+            for (uint32_t t = 0u; t < kTerms; ++t) p.s[uint64_t(j) * p.s_kt + t * p.s_term + slot] = 0u;
+        }
+        if (tid == 0u) p.row_scale[row] = 0.0f;
+        return;
+    }
+
+    // Pass 1 (the only DRAM read): load the owned blocks, |x| max on the BF16 bit patterns.
+    const uint16_t* const xrow = p.x + uint64_t(row) * p.ldx;
+    uint4                 xr[kBPT][2];
+    uint32_t              am = 0u;
+#pragma unroll
+    for (uint32_t i = 0u; i < kBPT; ++i) {
+        const uint32_t b = tid + i * kThreads;
+        if (b < nblk) {
+            xr[i][0] = __ldcs(reinterpret_cast<const uint4*>(xrow + uint64_t(b) * 16u));
+            xr[i][1] = __ldcs(reinterpret_cast<const uint4*>(xrow + uint64_t(b) * 16u + 8u));
+        } else {
+            xr[i][0] = make_uint4(0u, 0u, 0u, 0u);
+            xr[i][1] = make_uint4(0u, 0u, 0u, 0u);
+        }
+#pragma unroll
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            am = mgx_absmax_pair(am, xr[i][h].x);
+            am = mgx_absmax_pair(am, xr[i][h].y);
+            am = mgx_absmax_pair(am, xr[i][h].z);
+            am = mgx_absmax_pair(am, xr[i][h].w);
+        }
+    }
+    am = __reduce_max_sync(0xffffffffu, am);
+    if (lane == 0u) red[warp] = am;
+    __syncthreads();
+    uint32_t rmax = red[0];
+#pragma unroll
+    for (uint32_t w = 1u; w < kThreads / 32u; ++w) rmax = rmax > red[w] ? rmax : red[w];
+    float s_row   = 0.0f;
+    float inv_row = 0.0f;
+    mgx_row_scale(rmax, &s_row, &inv_row);
+    const bool live = rmax != 0u && rmax < 0x7F80u;  // finite, non-zero row
+
+    // Pass 2 (registers only). Every lane runs every iteration (the shuffles need the full warp).
+    const uint32_t sub = lane & 3u;  // == b & 3 (kThreads % 4 == 0)
+#pragma unroll
+    for (uint32_t i = 0u; i < kBPT; ++i) {
+        const uint32_t b   = tid + i * kThreads;
+        const bool     act = (b < nblk);  // 4-aligned lane groups are all active or all inactive (nblk % 4 == 0)
+        const uint32_t wv[8] = {xr[i][0].x, xr[i][0].y, xr[i][0].z, xr[i][0].w,
+                                xr[i][1].x, xr[i][1].y, xr[i][1].z, xr[i][1].w};
+        float          xs[16];
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            xs[2u * j]      = live ? mgx_mul_rn(__uint_as_float(wv[j] << 16), inv_row) : 0.0f;
+            xs[2u * j + 1u] = live ? mgx_mul_rn(__uint_as_float(wv[j] & 0xFFFF0000u), inv_row) : 0.0f;
+        }
+        uint32_t q[kTerms][2];
+        uint32_t sc[kTerms];
+        mgx_quant_block<kTerms>(xs, q, sc);
+        const uint32_t kt = b >> 2;
+#pragma unroll
+        for (uint32_t t = 0u; t < kTerms; ++t) {
+            uint32_t w = (sc[t] & 0xFFu) << (8u * sub);
+            w |= __shfl_xor_sync(0xffffffffu, w, 1);
+            w |= __shfl_xor_sync(0xffffffffu, w, 2);
+            if (act) {
+                *q_at(b, t) = make_uint2(q[t][0], q[t][1]);
+                if (sub == 0u) p.s[uint64_t(kt) * p.s_kt + t * p.s_term + slot] = w;
+            }
+        }
+    }
+    if (tid == 0u) p.row_scale[row] = s_row;
+#else
+    (void)p;
+#if defined(__CUDA_ARCH__)
+    __trap();  // unreachable: the host dispatch is gated on mg_nvfp4_prefill_mxf4_device_ok() (sm_120+)
+#endif
+#endif
+}
+
+// =====================================================================================================================
+// (B) GEMM: kWM (M) x 4 (N) warps, warp tile (16 kMT) rows x 32 cols (kMT x m16, 4 x n8) = 16 kMT FP32 accumulators
+// per thread. kStages-deep cp.async ring, one commit group per k-tile slot (empty groups keep the count uniform), ONE
+// barrier per k-tile: iteration kt waits for group kt, the barrier publishes stage kt % kStages and retires every
+// warp's reads of stage (kt - 1) % kStages, which is then refilled with k-tile kt + kStages - 1. Per k-tile and warp:
+// 2 ldmatrix.x4 (B, 4 subtiles) + 1 ld.shared.v4 (B scales) once, then per term 1 ld.shared.v4 / .v2 (A scales of
+// all kMT m16 tiles) and per (m16, term) 1 ldmatrix.x4 (A) + 4 MMAs into the SAME accumulators.
+// =====================================================================================================================
+template <uint32_t kTileCfg, uint32_t kTerms, bool kF32>
+__launch_bounds__(Tile<kTileCfg>::kThreads, Tile<kTileCfg>::kMinCtas)
+__global__ void mg_nvfp4_mxf4_gemm_kernel(MgxGemmParams p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    using TC = Tile<kTileCfg>;
+    using SM = Smem<kTileCfg, kTerms>;
+    constexpr uint32_t kThreads = TC::kThreads;
+    constexpr uint32_t kBM      = TC::kBM;
+    constexpr uint32_t kMT      = TC::kMT;
+    constexpr uint32_t kSAW     = TC::kSAW;
+    constexpr uint32_t kStages  = SM::kStages;
+    constexpr uint32_t kAQc     = kTerms * kBM * 2u;  // 16 B A E2M1 chunks / stage
+    constexpr uint32_t kAQi     = (kAQc + kThreads - 1u) / kThreads;
+    constexpr uint32_t kASc     = kTerms * kSAW / 4u;  // 16 B A scale chunks / stage
+    constexpr uint32_t kBQi     = (kBN * 2u) / kThreads;  // 16 B B E2M1 chunks / thread
+    static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
+    static_assert(kMT == 2u || kMT == 4u, "2 or 4 m16 tiles per warp");
+    static_assert(kASc <= kThreads && kBN <= kThreads && (kBN * 2u) % kThreads == 0u, "loader coverage");
+    static_assert(SM::kStage % 128u == 0u, "stages stay 128 B aligned");
+    static_assert(kStages >= 2u && SM::kBytes <= 48u * 1024u, "static SMEM <= 48 KiB (no opt-in)");
+    static_assert(TC::kMinCtas * (SM::kBytes + 1024u) <= 100u * 1024u,
+                  "minBlocksPerMultiprocessor CTAs (+ 1 KiB reserved each) fit 100 KiB SMEM / SM (sm_12x)");
+    __shared__ __align__(128) uint8_t smem[SM::kBytes];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t wn   = warp & 3u;
+    const uint32_t wm   = warp >> 2;
+    const uint32_t gid  = lane >> 2;
+    const uint32_t tig  = lane & 3u;
+
+    // Grouped CTA raster: kGroupM consecutive M-tiles sweep the N-tiles together (bijective over the grid).
+    const uint32_t num_n     = gridDim.x;
+    const uint32_t num_m     = gridDim.y;
+    const uint32_t pid       = blockIdx.y * num_n + blockIdx.x;
+    const uint32_t per_group = kGroupM * num_n;
+    const uint32_t group_id  = pid / per_group;
+    const uint32_t first_m   = group_id * kGroupM;
+    const uint32_t group_m   = mgx_minu(num_m - first_m, kGroupM);
+    const uint32_t in_group  = pid - group_id * per_group;
+    const uint32_t m0        = (first_m + in_group % group_m) * kBM;  // m0 < rows, m0 + kBM <= rows_padded
+    const uint32_t c0        = (in_group / group_m) * kBN;            // weight row base
+
+    const uint32_t nk = p.k >> 6;
+    const uint64_t kh = p.k >> 1;  // weight E2M1 bytes per row
+    const uint64_t kb = p.k >> 4;  // block-scale bytes per weight row (% 4 == 0)
+
+    // ---- cp.async producers. A rows m0 .. m0 + kBM - 1 < rows_padded always exist (zero-padded by the quantizer).
+    // Thread mapping term-outer (chunk idx -> term idx / 2 BM, row, half): every 8-thread cp.async phase writes 128
+    // distinct-bank SMEM bytes.
+    const uint8_t* aq_src[kAQi];
+    uint32_t       aq_dst[kAQi];
+    bool           aq_on[kAQi];
+#pragma unroll
+    for (uint32_t i = 0u; i < kAQi; ++i) {
+        const uint32_t idx  = tid + i * kThreads;
+        aq_on[i]            = idx < kAQc;
+        const uint32_t ii   = aq_on[i] ? idx : 0u;
+        const uint32_t t    = ii / (kBM * 2u);
+        const uint32_t rem  = ii % (kBM * 2u);
+        const uint32_t row  = rem >> 1;
+        const uint32_t half = rem & 1u;
+        aq_src[i]           = p.aq + uint64_t(m0 + row) * p.aq_row + t * 32u + half * 16u;
+        aq_dst[i]           = t * (kBM * 32u) + row * 32u + ((half ^ ((row >> 2) & 1u)) << 4);
+    }
+    // A scales: the kSAW (>= 64) slot-permuted words of the 64-row block(s) starting at m0 & ~63 (BM 32 stages its whole
+    // 64-row block; rows_padded % 128 == 0 so it always exists), copied verbatim in 16 B chunks.
+    const uint32_t       ma     = m0 & ~63u;
+    const bool           as_on  = tid < kASc;
+    const uint32_t       as_t   = as_on ? tid / (kSAW / 4u) : 0u;
+    const uint32_t       as_j   = as_on ? tid % (kSAW / 4u) : 0u;
+    const uint8_t* const as_src = p.as + as_t * p.as_term + uint64_t(ma + 4u * as_j) * 4u;
+    const uint32_t       as_dst = SM::kASOff + as_t * (kSAW * 4u) + as_j * 16u;
+    const uint64_t       as_kt  = p.as_kt;
+
+    // B (raw weight rows): SMEM row br <- weight row c0 + br (zero-filled beyond n).
+    const uint8_t* bq_src[kBQi];
+    uint32_t       bq_dst[kBQi];
+    uint32_t       bq_bytes[kBQi];
+#pragma unroll
+    for (uint32_t i = 0u; i < kBQi; ++i) {
+        const uint32_t idx  = tid + i * kThreads;
+        const uint32_t br   = idx >> 1;
+        const uint32_t half = idx & 1u;
+        const uint32_t grow = c0 + br;
+        const bool     ok   = grow < p.n;
+        bq_src[i]           = p.w + (ok ? uint64_t(grow) * kh : 0u) + half * 16u;
+        bq_dst[i]           = SM::kBQOff + br * 32u + ((half ^ ((br >> 2) & 1u)) << 4);
+        bq_bytes[i]         = ok ? 16u : 0u;
+    }
+    // B block scales: thread tid < kBN copies the word of SMEM row br = tid into slot (br % 8) * 16 + (wn of br) * 4 +
+    // (subtile of br), so lane gid of warp column wn reads its 4 subtile words with ONE ld.shared.v4.
+    const bool           bs_on    = tid < kBN;
+    const uint32_t       bs_br    = tid & (kBN - 1u);
+    const uint32_t       bs_grow  = c0 + bs_br;
+    const bool           bs_ok    = bs_grow < p.n;
+    const uint32_t       bs_slot  = (bs_br & 7u) * 16u + ((bs_br >> 3) & 3u) + (bs_br >> 5) * 4u;
+    const uint8_t* const bs_src   = p.sb + (bs_ok ? uint64_t(bs_grow) * kb : 0u);
+    const uint32_t       bs_dst   = SM::kBSOff + bs_slot * 4u;
+    const uint32_t       bs_bytes = bs_ok ? 4u : 0u;
+
+    const uint32_t s_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    // By-value captures only (no address of the kernel parameter / register arrays escapes => LOCAL 0).
+    auto issue = [=](uint32_t kt, uint32_t stage) {
+        const uint32_t sb = s_base + stage * SM::kStage;
+        const uint64_t ko = uint64_t(kt) * 32u;             // B: 32 B per row and k-tile
+        const uint64_t ka = uint64_t(kt) * (kTerms * 32u);  // A: T x 32 B per row and k-tile (term-interleaved)
+#pragma unroll
+        for (uint32_t i = 0u; i < kAQi; ++i) {
+            if (aq_on[i]) mgx_cp16(sb + aq_dst[i], aq_src[i] + ka, 16u);
+        }
+        if (as_on) mgx_cp16(sb + as_dst, as_src + uint64_t(kt) * as_kt, 16u);
+#pragma unroll
+        for (uint32_t i = 0u; i < kBQi; ++i) mgx_cp16(sb + bq_dst[i], bq_src[i] + ko, bq_bytes[i]);
+        if (bs_on) mgx_cp4(sb + bs_dst, bs_src + uint64_t(kt) * 4u, bs_bytes);
+    };
+
+    // ---- ldmatrix / ld.shared consumer addressing (every 8-row group starts at a multiple of 8, so the swizzle bit of
+    // row base + r8 is (r8 >> 2) & 1).
+    const uint32_t q8  = lane >> 3;
+    const uint32_t r8  = lane & 7u;
+    const uint32_t swz = (r8 >> 2) & 1u;
+    // A fragment of m16 tile mt: matrices 0 / 1 = rows +0..7 / +8..15 at half 0, matrices 2 / 3 = same rows at half 1.
+    const uint32_t a_ld = (wm * (16u * kMT) + ((q8 & 1u) << 3) + r8) * 32u + (((q8 >> 1) ^ swz) << 4);
+    // A scales: this lane's rows are rb + gid + 8 (tig & 1) + 16 mt, rb = the warp's first row relative to m0 & ~63.
+    const uint32_t a_rb = (m0 & 63u) + wm * (16u * kMT);
+    const uint32_t a_sc = SM::kASOff + ((a_rb >> 6) * 64u + ((gid << 1) | (tig & 1u)) * 4u + ((a_rb & 63u) >> 4)) * 4u;
+    uint32_t       b_ld[2];
+#pragma unroll
+    for (uint32_t pp = 0u; pp < 2u; ++pp) {
+        // matrices 0 / 1: subtile 2 pp at half 0 / 1; matrices 2 / 3: subtile 2 pp + 1 at half 0 / 1.
+        const uint32_t j    = 2u * pp + (q8 >> 1);
+        const uint32_t base = wn * 32u + j * 8u;
+        b_ld[pp]            = SM::kBQOff + (base + r8) * 32u + (((q8 & 1u) ^ swz) << 4);
+    }
+    const uint32_t b_sc = SM::kBSOff + (gid * 16u + wn * 4u) * 4u;
+
+    float acc[kMT][4][4];
+#pragma unroll
+    for (uint32_t mt = 0u; mt < kMT; ++mt) {
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) acc[mt][j][e] = 0.0f;
+        }
+    }
+
+#pragma unroll
+    for (uint32_t s = 0u; s + 1u < kStages; ++s) {
+        if (s < nk) issue(s, s);
+        mgx_commit();
+    }
+    uint32_t rd = 0u;
+    uint32_t wr = kStages - 1u;
+#pragma unroll 1
+    for (uint32_t kt = 0u; kt < nk; ++kt) {
+        mgx_wait<int(kStages) - 2>();  // k-tile kt landed (this thread's copies)
+        __syncthreads();               // ... and every thread's; stage wr (k-tile kt - 1) fully consumed
+        const uint32_t sb = s_base + rd * SM::kStage;
+        rd                = (rd + 1u == kStages) ? 0u : rd + 1u;
+
+        // B fragments, B scales and term-0 A scales in flight FIRST (latency hidden behind the next issue()).
+        uint32_t bf[2][4];
+        mgx_ldsm4(sb + b_ld[0], bf[0]);
+        mgx_ldsm4(sb + b_ld[1], bf[1]);
+        const uint4 sbv = mgx_lds128(sb + b_sc);
+        uint32_t    saw0[kMT];
+        if constexpr (kMT == 4u) {
+            const uint4 v = mgx_lds128(sb + a_sc);
+            saw0[0]       = v.x;
+            saw0[1]       = v.y;
+            saw0[2]       = v.z;
+            saw0[3]       = v.w;
+        } else {
+            const uint2 v = mgx_lds64(sb + a_sc);
+            saw0[0]       = v.x;
+            saw0[1]       = v.y;
+        }
+
+        if (kt + kStages - 1u < nk) issue(kt + kStages - 1u, wr);
+        mgx_commit();
+        wr = (wr + 1u == kStages) ? 0u : wr + 1u;
+
+        const uint32_t sbw[4] = {sbv.x, sbv.y, sbv.z, sbv.w};
+        // Per element the accumulation order is fixed: k-tile ascending, term 0 then term 1.
+#pragma unroll
+        for (uint32_t t = 0u; t < kTerms; ++t) {
+            uint32_t saw[kMT];
+            if (t == 0u) {
+#pragma unroll
+                for (uint32_t mt = 0u; mt < kMT; ++mt) saw[mt] = saw0[mt];
+            } else if constexpr (kMT == 4u) {
+                const uint4 v = mgx_lds128(sb + a_sc + t * (kSAW * 4u));
+                saw[0]        = v.x;
+                saw[1]        = v.y;
+                saw[2]        = v.z;
+                saw[3]        = v.w;
+            } else {
+                const uint2 v = mgx_lds64(sb + a_sc + t * (kSAW * 4u));
+                saw[0]        = v.x;
+                saw[1]        = v.y;
+            }
+#pragma unroll
+            for (uint32_t mt = 0u; mt < kMT; ++mt) {
+                uint32_t af[4];
+                mgx_ldsm4(sb + t * (kBM * 32u) + a_ld + mt * 512u, af);
+#pragma unroll
+                for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                    mgx_mma(acc[mt][nt], af, bf[nt >> 1][(nt & 1u) * 2u], bf[nt >> 1][(nt & 1u) * 2u + 1u], saw[mt],
+                            sbw[nt]);
+                }
+            }
+        }
+    }
+    mgx_wait<0>();  // drain the trailing (empty) groups: nothing may be in flight at exit
+
+    // ---- Epilogue: acc[mt][j][2 h + e] = D[row m0 + wm * 16 kMT + mt * 16 + 8 h + gid][subtile j, col 2 tig + e].
+    //      y = mul.rn(mul.rn(acc, s_row), scalar_scale): acc * s_row is exact (power of 2) => ONE rounding at the
+    //      scalar scale, the same rounding point as the exact GEMV's acc * scalar_scale.
+    const float ss = p.scalar_scale;
+#pragma unroll
+    for (uint32_t mt = 0u; mt < kMT; ++mt) {
+#pragma unroll
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            const uint32_t r = m0 + wm * (16u * kMT) + mt * 16u + h * 8u + gid;
+            if (r >= p.rows) continue;
+            const float srow = __ldg(&p.a_row[r]);
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t c = c0 + wn * 32u + j * 8u + 2u * tig;  // even
+                if (c >= p.n) continue;
+                const bool     two  = c + 1u < p.n;
+                const float    y0   = mgx_mul_rn(mgx_mul_rn(acc[mt][j][2u * h], srow), ss);
+                const float    y1   = mgx_mul_rn(mgx_mul_rn(acc[mt][j][2u * h + 1u], srow), ss);
+                const uint64_t base = uint64_t(r) * p.ldo + c;
+                if constexpr (kF32) {
+                    float* o = static_cast<float*>(p.out) + base;
+                    if (two && p.out_pair != 0u) {
+                        *reinterpret_cast<float2*>(o) = make_float2(y0, y1);
+                    } else {
+                        o[0] = y0;
+                        if (two) o[1] = y1;
+                    }
+                } else {
+                    uint16_t*      o  = static_cast<uint16_t*>(p.out) + base;
+                    const uint32_t b0 = mgx_f2bf(y0);
+                    const uint32_t b1 = mgx_f2bf(y1);
+                    if (two && p.out_pair != 0u) {
+                        *reinterpret_cast<uint32_t*>(o) = b0 | (b1 << 16);
+                    } else {
+                        o[0] = static_cast<uint16_t>(b0);
+                        if (two) o[1] = static_cast<uint16_t>(b1);
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)p;
+#if defined(__CUDA_ARCH__)
+    __trap();  // unreachable: the host dispatch is gated on mg_nvfp4_prefill_mxf4_device_ok() (sm_120+)
+#endif
+#endif
+}
+
+// =====================================================================================================================
+// (C) Fallback: NVFP4 -> exact BF16 weight tile (out BF16 pairs [nt, K / 2] for weight rows [n0, n0 + nt)).
+// e2m1 * e4m3 is exact in FP32 and in BF16 (<= 6 significant bits; e4m3 subnormals are normal FP32 values).
+// =====================================================================================================================
+__global__ void mg_nvfp4_mxf4_fb_dequant_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ sb,
+                                                uint32_t K, uint32_t n0, uint32_t nt, uint32_t* __restrict__ out) {
+    const uint32_t half  = K / 2u;
+    const uint64_t total = uint64_t(nt) * half;
+    for (uint64_t idx = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += uint64_t(gridDim.x) * blockDim.x) {
+        const uint64_t n    = idx / half;
+        const uint32_t j    = uint32_t(idx % half);
+        const uint64_t row  = uint64_t(n0) + n;
+        const uint32_t byte = w[row * half + j];
+        const float    sc   = mgx_e4m3f(sb[row * (K / 16u) + j / 8u]);
+        out[idx] = mgx_f2bf(mgx_mul_rn(mgx_e2m1f(byte & 15u), sc)) | (mgx_f2bf(mgx_mul_rn(mgx_e2m1f(byte >> 4), sc)) << 16);
+    }
+}
+
+// =====================================================================================================================
+// Host side
+// =====================================================================================================================
+Status bad(const char* fn, const char* what) { return Status::Err(ErrorCode::InvalidArgument, std::string(fn) + ": " + what); }
+Status unsupported(const char* fn, const char* what) {
+    return Status::Err(ErrorCode::Unsupported, std::string(fn) + ": " + what);
+}
+Status launch_status(const char* fn) {
+    const cudaError_t e = cudaGetLastError();
+    if (e == cudaSuccess) return Status::Ok();
+    return Status::Err(ErrorCode::CudaError, std::string(fn) + ": " + cudaGetErrorString(e));
+}
+Status lt_status(cublasStatus_t s, const char* fn, const char* what) {
+    if (s == CUBLAS_STATUS_SUCCESS) return Status::Ok();
+    return Status::Err(ErrorCode::CudaError,
+                       std::string(fn) + ": " + what + " failed (cublasStatus " + std::to_string(int(s)) + ")");
+}
+bool aligned(const void* p, uintptr_t a) noexcept { return (reinterpret_cast<uintptr_t>(p) & (a - 1u)) == 0u; }
+uint32_t align_of(const void* p) noexcept {
+    const uintptr_t v = reinterpret_cast<uintptr_t>(p);
+    uint32_t        a = 256u;
+    while (a > 1u && (v & (a - 1u)) != 0u) a >>= 1;
+    return a;
+}
+// True iff [a, a + a_bytes) and [b, b + b_bytes) intersect (empty ranges never overlap).
+bool overlap(const void* a, uint64_t a_bytes, const void* b, uint64_t b_bytes) noexcept {
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(a), pb = reinterpret_cast<uintptr_t>(b);
+    if (pa == 0u || pb == 0u || a_bytes == 0u || b_bytes == 0u) return false;
+    return pa < pb + b_bytes && pb < pa + a_bytes;
+}
+uint64_t span_bytes(uint32_t rows, uint32_t ld, uint32_t width, uint32_t es) noexcept {
+    return rows == 0u ? 0u : (uint64_t(rows - 1u) * ld + width) * es;
+}
+
+// Compute capability (major * 10 + minor) and SM count of the current device; cached per device id.
+constexpr int kMaxCachedDevs = 16;
+
+bool device_info(int* cc, int* sms, int* dev_out) noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (dev_out != nullptr) *dev_out = dev;
+    static std::atomic<int> s_cc_plus_one[kMaxCachedDevs]{};
+    static std::atomic<int> s_sms[kMaxCachedDevs]{};
+    if (dev >= 0 && dev < kMaxCachedDevs) {
+        const int cached = s_cc_plus_one[dev].load(std::memory_order_relaxed);
+        if (cached > 0) {
+            *cc  = cached - 1;
+            *sms = s_sms[dev].load(std::memory_order_relaxed);
+            return true;
+        }
+    }
+    int maj = 0, mnr = 0, nsm = 0;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    *cc  = maj * 10 + mnr;
+    *sms = nsm > 0 ? nsm : 1;
+    if (dev >= 0 && dev < kMaxCachedDevs) {
+        s_sms[dev].store(*sms, std::memory_order_relaxed);
+        s_cc_plus_one[dev].store(*cc + 1, std::memory_order_relaxed);
+    }
+    return true;
+}
+
+// ---- Quantizer ------------------------------------------------------------------------------------------------------
+// Variant by block count: 0 (128, 1) <= 128 blocks, 1 (128, 2) <= 256, 2 (128, 4) <= 512, 3 (256, 4) <= 1024,
+// 4 (512, 3) <= 1536 (k <= kMgMxf4MaxK).
+static_assert(512u * 3u * 16u == kMgMxf4MaxK, "largest quantizer variant covers kMgMxf4MaxK");
+uint32_t quant_variant(uint32_t k) noexcept {
+    const uint32_t nblk = k / 16u;
+    return nblk <= 128u ? 0u : nblk <= 256u ? 1u : nblk <= 512u ? 2u : nblk <= 1024u ? 3u : 4u;
+}
+
+template <uint32_t kTerms>
+void enqueue_quant_t(cudaStream_t st, const MgxQuantParams& p, uint32_t variant, uint32_t grid) {
+    const dim3 g(grid);
+    switch (variant) {
+        case 0u: mg_nvfp4_mxf4_quant_kernel<kTerms, 128u, 1u><<<g, dim3(128u), 0, st>>>(p); break;
+        case 1u: mg_nvfp4_mxf4_quant_kernel<kTerms, 128u, 2u><<<g, dim3(128u), 0, st>>>(p); break;
+        case 2u: mg_nvfp4_mxf4_quant_kernel<kTerms, 128u, 4u><<<g, dim3(128u), 0, st>>>(p); break;
+        case 3u: mg_nvfp4_mxf4_quant_kernel<kTerms, 256u, 4u><<<g, dim3(256u), 0, st>>>(p); break;
+        default: mg_nvfp4_mxf4_quant_kernel<kTerms, 512u, 3u><<<g, dim3(512u), 0, st>>>(p); break;
+    }
+}
+
+// ---- GEMM tile selection --------------------------------------------------------------------------------------------
+template <uint32_t kCfg, uint32_t kTerms, bool kF32>
+int occ_query() noexcept {
+    int n = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, mg_nvfp4_mxf4_gemm_kernel<kCfg, kTerms, kF32>,
+                                                      int(Tile<kCfg>::kThreads), 0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return n;
+}
+template <uint32_t kTerms, bool kF32>
+int occ_cfg(uint32_t cfg) noexcept {
+    switch (cfg) {
+        case kCfg128: return occ_query<kCfg128, kTerms, kF32>();
+        case kCfg64: return occ_query<kCfg64, kTerms, kF32>();
+        default: return occ_query<kCfg32, kTerms, kF32>();
+    }
+}
+// Resident CTAs / SM (registers AND static SMEM), cached per (device, cfg, terms, out dtype).
+int occupancy(int dev, uint32_t cfg, uint32_t terms, bool f32) noexcept {
+    static std::atomic<int> s_occ_plus_one[kMaxCachedDevs][kMgMxf4NumTileCfgs][2][2]{};
+    const bool cacheable = dev >= 0 && dev < kMaxCachedDevs && cfg < kMgMxf4NumTileCfgs && (terms == 1u || terms == 2u);
+    if (cacheable) {
+        const int c = s_occ_plus_one[dev][cfg][terms - 1u][f32 ? 1 : 0].load(std::memory_order_relaxed);
+        if (c > 0) return c - 1;
+    }
+    int n = 0;
+    if (terms == 1u) n = f32 ? occ_cfg<1u, true>(cfg) : occ_cfg<1u, false>(cfg);
+    else n = f32 ? occ_cfg<2u, true>(cfg) : occ_cfg<2u, false>(cfg);
+    if (cacheable) s_occ_plus_one[dev][cfg][terms - 1u][f32 ? 1 : 0].store(n + 1, std::memory_order_relaxed);
+    return n;
+}
+
+// Makespan model (relative units; == qw4 v23 tile_cost, GB10-calibrated): the busiest SM runs n = ceil(ctas / sms)
+// CTAs in rounds of occ concurrent CTAs; a round of k CTAs (w = k * warps) costs k / sat(w), sat = 1 (>= 16 warps),
+// 0.8 (>= 8), 0.6 (fewer). Per CTA: BM / eff(cfg), eff = {1.0, 0.62, 0.38} for BM {128, 64, 32}.
+double tile_cost(uint32_t cfg, uint64_t ctas, int occ, int sms) noexcept {
+    static constexpr double   kEff[kMgMxf4NumTileCfgs]   = {1.0, 0.62, 0.38};
+    static constexpr uint32_t kBMs[kMgMxf4NumTileCfgs]   = {128u, 64u, 32u};
+    static constexpr uint32_t kWarps[kMgMxf4NumTileCfgs] = {8u, 8u, 4u};
+    const uint64_t            o = uint64_t(occ < 1 ? 1 : occ);
+    const uint64_t            s = uint64_t(sms < 1 ? 1 : sms);
+    const uint64_t            n = (ctas + s - 1u) / s;
+    auto                      sat = [&](uint64_t k) -> double {
+        const uint64_t w = k * kWarps[cfg];
+        return w >= 16u ? 1.0 : (w >= 8u ? 0.8 : 0.6);
+    };
+    const uint64_t full = n / o;
+    const uint64_t rem  = n % o;
+    double         u    = double(full * o) / sat(o);
+    if (rem != 0u) u += double(rem) / sat(rem);
+    return u * double(kBMs[cfg]) / kEff[cfg];
+}
+
+uint32_t choose_cfg(uint32_t terms, bool f32, uint32_t gx, uint32_t rows, int dev, int sms) noexcept {
+    static constexpr uint32_t kBMs[kMgMxf4NumTileCfgs] = {128u, 64u, 32u};
+    uint32_t                  best                     = kCfg64;
+    double                    best_cost                = 0.0;
+    bool                      have                     = false;
+    for (uint32_t c = 0u; c < kMgMxf4NumTileCfgs; ++c) {
+        const int occ = occupancy(dev, c, terms, f32);
+        if (occ <= 0) continue;
+        const uint64_t ctas = uint64_t(gx) * ((uint64_t(rows) + kBMs[c] - 1u) / kBMs[c]);
+        const double   cost = tile_cost(c, ctas, occ, sms);
+        if (!have || cost < best_cost) {
+            best      = c;
+            best_cost = cost;
+            have      = true;
+        }
+    }
+    return best;
+}
+
+template <uint32_t kTerms, bool kF32>
+void enqueue_gemm_tf(cudaStream_t st, const MgxGemmParams& p, uint32_t cfg, dim3 grid) {
+    if (cfg == kCfg128) {
+        mg_nvfp4_mxf4_gemm_kernel<kCfg128, kTerms, kF32><<<grid, dim3(Tile<kCfg128>::kThreads), 0, st>>>(p);
+    } else if (cfg == kCfg64) {
+        mg_nvfp4_mxf4_gemm_kernel<kCfg64, kTerms, kF32><<<grid, dim3(Tile<kCfg64>::kThreads), 0, st>>>(p);
+    } else {
+        mg_nvfp4_mxf4_gemm_kernel<kCfg32, kTerms, kF32><<<grid, dim3(Tile<kCfg32>::kThreads), 0, st>>>(p);
+    }
+}
+
+// ---- cuBLASLt plan cache --------------------------------------------------------------------------------------------
+struct LtKey {
+    uintptr_t handle = 0;
+    int       dev    = 0;
+    uint32_t  nt = 0, T = 0, K = 0, ldx = 0, ldo = 0, f32 = 0, al_a = 0, al_b = 0, al_c = 0;
+    uint64_t  ws = 0;
+    bool      same(const LtKey& o) const noexcept {
+        return handle == o.handle && dev == o.dev && nt == o.nt && T == o.T && K == o.K && ldx == o.ldx && ldo == o.ldo &&
+               f32 == o.f32 && al_a == o.al_a && al_b == o.al_b && al_c == o.al_c && ws == o.ws;
+    }
+};
+
+// Immutable after construction (host objects only: shared by concurrent callers, destroyed with the last reference).
+struct LtPlan {
+    cublasLtMatmulDesc_t   op = nullptr;
+    cublasLtMatrixLayout_t a  = nullptr;
+    cublasLtMatrixLayout_t b  = nullptr;
+    cublasLtMatrixLayout_t c  = nullptr;
+    cublasLtMatmulAlgo_t   algo{};
+    LtPlan()                         = default;
+    LtPlan(const LtPlan&)            = delete;
+    LtPlan& operator=(const LtPlan&) = delete;
+    ~LtPlan() {
+        if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
+        if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
+        if (a != nullptr) cublasLtMatrixLayoutDestroy(a);
+        if (op != nullptr) cublasLtMatmulDescDestroy(op);
+    }
+};
+
+struct LtPref {
+    cublasLtMatmulPreference_t p = nullptr;
+    LtPref()                         = default;
+    LtPref(const LtPref&)            = delete;
+    LtPref& operator=(const LtPref&) = delete;
+    ~LtPref() {
+        if (p != nullptr) cublasLtMatmulPreferenceDestroy(p);
+    }
+};
+
+constexpr size_t kLtCacheCap = 256;
+
+class LtPlanCache {
+public:
+    std::shared_ptr<const LtPlan> find(const LtKey& k) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (Entry& e : entries_) {
+            if (e.key.same(k)) {
+                e.tick = ++tick_;
+                return e.plan;
+            }
+        }
+        return nullptr;
+    }
+    void insert(const LtKey& k, std::shared_ptr<const LtPlan> plan) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const Entry& e : entries_) {
+            if (e.key.same(k)) return;  // a concurrent miss already inserted an equivalent plan
+        }
+        if (entries_.size() < kLtCacheCap) {
+            entries_.push_back(Entry{k, std::move(plan), ++tick_});
+            return;
+        }
+        size_t lru = 0;
+        for (size_t i = 1; i < entries_.size(); ++i) {
+            if (entries_[i].tick < entries_[lru].tick) lru = i;
+        }
+        entries_[lru] = Entry{k, std::move(plan), ++tick_};  // in-flight users keep their shared_ptr
+    }
+    uint64_t size() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return entries_.size();
+    }
+
+private:
+    struct Entry {
+        LtKey                         key;
+        std::shared_ptr<const LtPlan> plan;
+        uint64_t                      tick = 0;
+    };
+    std::mutex         mu_;
+    std::vector<Entry> entries_;
+    uint64_t           tick_ = 0;
+};
+
+// Intentionally leaked (no static-destruction-order hazard against the cuBLASLt library at exit).
+LtPlanCache& lt_cache() {
+    static LtPlanCache* c = new LtPlanCache();
+    return *c;
+}
+std::atomic<uint64_t> g_lt_hits{0u};
+std::atomic<uint64_t> g_lt_misses{0u};
+
+// C[nt x T, ld ldo] (column-major view of row-major out[T, ldo] at column n0) = alpha * Wt^T (nt x K) * X^T (K x T).
+Status lt_make_plan(const char* fn, cublasLtHandle_t h, const LtKey& k, std::shared_ptr<const LtPlan>* out) {
+    auto p = std::make_shared<LtPlan>();
+    if (Status st = lt_status(cublasLtMatmulDescCreate(&p->op, CUBLAS_COMPUTE_32F, CUDA_R_32F), fn, "MatmulDescCreate");
+        !st.ok())
+        return st;
+    const cublasOperation_t op_t = CUBLAS_OP_T, op_n = CUBLAS_OP_N;
+    if (Status st = lt_status(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t)),
+                              fn, "TRANSA");
+        !st.ok())
+        return st;
+    if (Status st = lt_status(cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)),
+                              fn, "TRANSB");
+        !st.ok())
+        return st;
+    if (Status st = lt_status(cublasLtMatrixLayoutCreate(&p->a, CUDA_R_16BF, k.K, k.nt, int64_t(k.K)), fn, "layout A");
+        !st.ok())
+        return st;
+    if (Status st = lt_status(cublasLtMatrixLayoutCreate(&p->b, CUDA_R_16BF, k.K, k.T, int64_t(k.ldx)), fn, "layout B");
+        !st.ok())
+        return st;
+    if (Status st = lt_status(
+            cublasLtMatrixLayoutCreate(&p->c, k.f32 != 0u ? CUDA_R_32F : CUDA_R_16BF, k.nt, k.T, int64_t(k.ldo)), fn,
+            "layout C");
+        !st.ok())
+        return st;
+    LtPref pref;
+    if (Status st = lt_status(cublasLtMatmulPreferenceCreate(&pref.p), fn, "PreferenceCreate"); !st.ok()) return st;
+    const uint64_t ws_b = k.ws;
+    if (Status st = lt_status(cublasLtMatmulPreferenceSetAttribute(pref.p, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                                   &ws_b, sizeof(ws_b)),
+                              fn, "pref workspace");
+        !st.ok())
+        return st;
+    const uint32_t als[4] = {k.al_a, k.al_b, k.al_c, k.al_c};
+    const cublasLtMatmulPreferenceAttributes_t attrs[4] = {
+        CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+        CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES};
+    for (uint32_t i = 0; i < 4u; ++i) {
+        if (Status st = lt_status(cublasLtMatmulPreferenceSetAttribute(pref.p, attrs[i], &als[i], sizeof(als[i])), fn,
+                                  "pref alignment");
+            !st.ok())
+            return st;
+    }
+    cublasLtMatmulHeuristicResult_t res{};
+    int                             found = 0;
+    if (Status st = lt_status(cublasLtMatmulAlgoGetHeuristic(h, p->op, p->a, p->b, p->c, p->c, pref.p, 1, &res, &found),
+                              fn, "AlgoGetHeuristic");
+        !st.ok())
+        return st;
+    if (found < 1) return unsupported(fn, "cuBLASLt found no algorithm for this shape / alignment");
+    p->algo = res.algo;
+    *out    = std::move(p);
+    return Status::Ok();
+}
+
+// ---- Test-only attribute probe --------------------------------------------------------------------------------------
+struct AttrAcc {
+    uint32_t max_local = 0, max_regs = 0, n = 0;
+    Status   st        = Status::Ok();
+};
+template <typename F>
+void probe(F* fn, const char* name, AttrAcc* acc) {
+    cudaFuncAttributes fa{};
+    const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (acc->st.ok()) acc->st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+    } else {
+        acc->max_local = std::max<uint32_t>(acc->max_local, static_cast<uint32_t>(fa.localSizeBytes));
+        acc->max_regs  = std::max<uint32_t>(acc->max_regs, static_cast<uint32_t>(fa.numRegs));
+    }
+    ++acc->n;
+}
+template <uint32_t kTerms>
+void probe_quant(AttrAcc* a) {
+    probe(mg_nvfp4_mxf4_quant_kernel<kTerms, 128u, 1u>, "mg_nvfp4_mxf4_quant_kernel<128x1>", a);
+    probe(mg_nvfp4_mxf4_quant_kernel<kTerms, 128u, 2u>, "mg_nvfp4_mxf4_quant_kernel<128x2>", a);
+    probe(mg_nvfp4_mxf4_quant_kernel<kTerms, 128u, 4u>, "mg_nvfp4_mxf4_quant_kernel<128x4>", a);
+    probe(mg_nvfp4_mxf4_quant_kernel<kTerms, 256u, 4u>, "mg_nvfp4_mxf4_quant_kernel<256x4>", a);
+    probe(mg_nvfp4_mxf4_quant_kernel<kTerms, 512u, 3u>, "mg_nvfp4_mxf4_quant_kernel<512x3>", a);
+}
+template <uint32_t kCfg>
+void probe_gemm(AttrAcc* a) {
+    probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 1u, false>, "mg_nvfp4_mxf4_gemm_kernel<T1,bf16>", a);
+    probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 1u, true>, "mg_nvfp4_mxf4_gemm_kernel<T1,f32>", a);
+    probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 2u, false>, "mg_nvfp4_mxf4_gemm_kernel<T2,bf16>", a);
+    probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 2u, true>, "mg_nvfp4_mxf4_gemm_kernel<T2,f32>", a);
+}
+
+}  // namespace mxf4_impl
+
+// =====================================================================================================================
+// Public entry points
+// =====================================================================================================================
+bool mg_nvfp4_prefill_mxf4_enabled() noexcept {
+    const char* v = std::getenv(kMgNoMxf4PrefillEnv);
+    return !(v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0'));
+}
+
+bool mg_nvfp4_prefill_mxf4_device_ok() noexcept {
+    int cc = 0, sms = 0;
+    return mxf4_impl::device_info(&cc, &sms, nullptr) && cc >= 120;
+}
+
+Status mg_nvfp4_prefill_mxf4_quant_rows(cudaStream_t stream, const uint16_t* x_bf16, uint32_t rows, uint32_t k,
+                                        uint32_t terms, void* scratch, uint64_t scratch_bytes, MgMxf4Rows* out,
+                                        uint32_t ldx) {
+    using namespace mxf4_impl;
+    constexpr const char* fn = "mg_nvfp4_prefill_mxf4_quant_rows";
+    if (out == nullptr) return bad(fn, "null out");
+    if (terms != 1u && terms != 2u) return bad(fn, "terms must be 1 or 2");
+    if (rows == 0u) {
+        *out = MgMxf4Rows{static_cast<const uint8_t*>(scratch), mg_nvfp4_prefill_mxf4_layout(0u, k, terms)};
+        return Status::Ok();
+    }
+    if (rows > kMgMaxPrefillRows) return bad(fn, "rows > kMgMaxPrefillRows");
+    if (x_bf16 == nullptr || scratch == nullptr) return bad(fn, "null x / scratch");
+    if (!mg_nvfp4_prefill_mxf4_x_eligible(x_bf16, k, ldx))
+        return unsupported(fn, "needs 64 <= k <= kMgMxf4MaxK, k % 64 == 0, 16-byte aligned x, ldx >= k, ldx % 8 == 0");
+    const uint32_t     lx = ldx == 0u ? k : ldx;
+    const MgMxf4Layout l  = mg_nvfp4_prefill_mxf4_layout(rows, k, terms);
+    if (!aligned(scratch, 16u)) return bad(fn, "scratch must be 16-byte aligned");
+    if (scratch_bytes < l.total) return bad(fn, "scratch_bytes < mg_nvfp4_prefill_mxf4_layout(rows, k, terms).total");
+    if (overlap(x_bf16, span_bytes(rows, lx, k, 2u), scratch, l.total)) return bad(fn, "x overlaps scratch");
+    if (!mg_nvfp4_prefill_mxf4_device_ok()) return unsupported(fn, "device lacks mxf4nvf4 mma.sync (needs sm_120+)");
+
+    uint8_t* const base = static_cast<uint8_t*>(scratch);
+    MgxQuantParams p{};
+    p.x         = x_bf16;
+    p.q         = base + l.q_off;
+    p.s         = reinterpret_cast<uint32_t*>(base + l.s_off);
+    p.row_scale = reinterpret_cast<float*>(base + l.r_off);
+    p.q_row     = l.q_row_bytes;
+    p.s_term    = l.s_term_bytes / 4u;
+    p.s_kt      = l.s_kt_bytes / 4u;
+    p.ldx       = lx;
+    p.rows      = rows;
+    p.k         = k;
+    const uint32_t variant = quant_variant(k);
+    if (terms == 1u) enqueue_quant_t<1u>(stream, p, variant, l.rows_padded);
+    else enqueue_quant_t<2u>(stream, p, variant, l.rows_padded);
+    if (Status st = launch_status(fn); !st.ok()) return st;
+    *out = MgMxf4Rows{base, l};
+    return Status::Ok();
+}
+
+Status mg_nvfp4_prefill_mxf4_gemm(cudaStream_t stream, const MgMxf4Rows& a, const MgNvfp4Weight& w, void* out,
+                                  DType out_dtype, uint32_t ldo, int tile_cfg) {
+    using namespace mxf4_impl;
+    constexpr const char* fn = "mg_nvfp4_prefill_mxf4_gemm";
+    const MgMxf4Layout&   l  = a.layout;
+    if (l.rows == 0u) return Status::Ok();
+    if (l.rows > kMgMaxPrefillRows) return bad(fn, "rows > kMgMaxPrefillRows");
+    if (out_dtype != DType::BF16 && out_dtype != DType::F32) return unsupported(fn, "out_dtype must be BF16 or F32");
+    if (a.scratch == nullptr || out == nullptr || w.w == nullptr || w.s_block == nullptr) return bad(fn, "null pointer");
+    if (tile_cfg < -1 || tile_cfg >= int(kMgMxf4NumTileCfgs)) return bad(fn, "tile_cfg must be -1, 0, 1 or 2");
+    {
+        const MgMxf4Layout r = mg_nvfp4_prefill_mxf4_layout(l.rows, l.k, l.terms);
+        if ((l.terms != 1u && l.terms != 2u) || r.rows_padded != l.rows_padded || r.q_row_bytes != l.q_row_bytes ||
+            r.s_off != l.s_off || r.r_off != l.r_off || r.total != l.total || r.nkt != l.nkt ||
+            r.s_kt_bytes != l.s_kt_bytes || r.s_term_bytes != l.s_term_bytes)
+            return bad(fn, "MgMxf4Rows layout is inconsistent (not produced by mg_nvfp4_prefill_mxf4_quant_rows?)");
+    }
+    if (!aligned(a.scratch, 16u)) return bad(fn, "scratch must be 16-byte aligned");
+    if (w.k != l.k) return bad(fn, "w.k != quantized activation k");
+    if (!mg_nvfp4_prefill_mxf4_eligible(w))
+        return unsupported(fn, "needs 64 <= w.k <= kMgMxf4MaxK, w.k % 64 == 0, 16-byte aligned w.w, 4-byte aligned s_block");
+    if (ldo == 0u) ldo = w.n;
+    if (ldo < w.n) return bad(fn, "ldo < w.n");
+    const bool     f32 = out_dtype == DType::F32;
+    const uint32_t es  = f32 ? 4u : 2u;
+    if (!aligned(out, es)) return bad(fn, "out must be aligned to its element size");
+    const uint64_t ob = span_bytes(l.rows, ldo, w.n, es);
+    if (overlap(out, ob, a.scratch, l.total) || overlap(out, ob, w.w, uint64_t(w.n) * (w.k / 2u)) ||
+        overlap(out, ob, w.s_block, uint64_t(w.n) * (w.k / 16u)))
+        return bad(fn, "out overlaps the scratch or the weights");
+    int cc = 0, sms = 0, dev = 0;
+    if (!device_info(&cc, &sms, &dev) || cc < 120) return unsupported(fn, "device lacks mxf4nvf4 mma.sync (needs sm_120+)");
+
+    MgxGemmParams p{};
+    p.aq           = a.scratch + l.q_off;
+    p.as           = a.scratch + l.s_off;
+    p.a_row        = reinterpret_cast<const float*>(a.scratch + l.r_off);
+    p.w            = w.w;
+    p.sb           = w.s_block;
+    p.out          = out;
+    p.aq_row       = l.q_row_bytes;
+    p.as_term      = l.s_term_bytes;
+    p.as_kt        = l.s_kt_bytes;
+    p.scalar_scale = w.scalar_scale;
+    p.rows         = l.rows;
+    p.n            = w.n;
+    p.k            = w.k;
+    p.ldo          = ldo;
+    p.out_pair     = (aligned(out, 2u * es) && (ldo % 2u) == 0u) ? 1u : 0u;
+    const uint32_t gx  = mgx_ceil_div(w.n, kBN);
+    const uint32_t cfg = tile_cfg >= 0 ? uint32_t(tile_cfg) : choose_cfg(l.terms, f32, gx, l.rows, dev, sms);
+    const uint32_t bm  = cfg == kCfg128 ? 128u : (cfg == kCfg64 ? 64u : 32u);
+    const dim3     grid(gx, mgx_ceil_div(l.rows, bm));
+    if (l.terms == 1u) {
+        if (f32) enqueue_gemm_tf<1u, true>(stream, p, cfg, grid);
+        else enqueue_gemm_tf<1u, false>(stream, p, cfg, grid);
+    } else {
+        if (f32) enqueue_gemm_tf<2u, true>(stream, p, cfg, grid);
+        else enqueue_gemm_tf<2u, false>(stream, p, cfg, grid);
+    }
+    return launch_status(fn);
+}
+
+Status mg_nvfp4_prefill_mxf4(cudaStream_t stream, const uint16_t* x_bf16, const MgNvfp4Weight& w, void* out,
+                             DType out_dtype, uint32_t rows, uint32_t terms, void* scratch, uint64_t scratch_bytes,
+                             uint32_t ldo, uint32_t ldx) {
+    constexpr const char* fn = "mg_nvfp4_prefill_mxf4";
+    if (rows == 0u) return Status::Ok();
+    // Validate the GEMM side up front so a rejected call enqueues nothing (not even the quantizer).
+    if (out_dtype != DType::BF16 && out_dtype != DType::F32) return mxf4_impl::unsupported(fn, "out_dtype must be BF16 or F32");
+    if (out == nullptr || w.w == nullptr || w.s_block == nullptr) return mxf4_impl::bad(fn, "null pointer");
+    if (!mg_nvfp4_prefill_mxf4_eligible(w)) return mxf4_impl::unsupported(fn, "weight not MXF4-eligible");
+    const uint32_t lo = ldo == 0u ? w.n : ldo;
+    const uint32_t es = out_dtype == DType::F32 ? 4u : 2u;
+    if (lo < w.n) return mxf4_impl::bad(fn, "ldo < w.n");
+    if (!mxf4_impl::aligned(out, es)) return mxf4_impl::bad(fn, "out must be aligned to its element size");
+    if (rows <= kMgMaxPrefillRows && scratch != nullptr) {
+        const uint64_t ob = mxf4_impl::span_bytes(rows, lo, w.n, es);
+        if (mxf4_impl::overlap(out, ob, scratch, mg_nvfp4_prefill_mxf4_layout(rows, w.k, terms).total) ||
+            mxf4_impl::overlap(out, ob, w.w, uint64_t(w.n) * (w.k / 2u)) ||
+            mxf4_impl::overlap(out, ob, w.s_block, uint64_t(w.n) * (w.k / 16u)))
+            return mxf4_impl::bad(fn, "out overlaps the scratch or the weights");
+    }
+    MgMxf4Rows a{};
+    if (Status st = mg_nvfp4_prefill_mxf4_quant_rows(stream, x_bf16, rows, w.k, terms, scratch, scratch_bytes, &a, ldx);
+        !st.ok())
+        return st;
+    return mg_nvfp4_prefill_mxf4_gemm(stream, a, w, out, out_dtype, ldo, -1);
+}
+
+uint32_t mg_nvfp4_prefill_mxf4_auto_tile(uint32_t rows, uint32_t n, uint32_t terms, DType out_dtype) noexcept {
+    int cc = 0, sms = 0, dev = 0;
+    if (rows == 0u || n == 0u || (terms != 1u && terms != 2u) || !mxf4_impl::device_info(&cc, &sms, &dev) || cc < 120)
+        return mxf4_impl::kCfg64;
+    return mxf4_impl::choose_cfg(terms, out_dtype == DType::F32, mxf4_impl::mgx_ceil_div(n, mxf4_impl::kBN), rows, dev,
+                                 sms);
+}
+
+Status mg_nvfp4_prefill_cublaslt_cached(cudaStream_t stream, void* cublaslt_handle, const uint16_t* x_bf16,
+                                        const MgNvfp4Weight& w, void* out, DType out_dtype, uint32_t t_rows,
+                                        uint16_t* w_scratch_bf16, uint64_t w_scratch_bytes, void* lt_workspace,
+                                        uint64_t lt_workspace_bytes, uint32_t ldo, uint32_t ldx) {
+    using namespace mxf4_impl;
+    constexpr const char* fn = "mg_nvfp4_prefill_cublaslt_cached";
+    if (t_rows == 0u) return Status::Ok();
+    if (t_rows > kMgMaxPrefillRows) return bad(fn, "t_rows > kMgMaxPrefillRows");
+    if (out_dtype != DType::BF16 && out_dtype != DType::F32) return unsupported(fn, "out_dtype must be BF16 or F32");
+    if (cublaslt_handle == nullptr) return bad(fn, "null cuBLASLt handle");
+    if (x_bf16 == nullptr || out == nullptr || w.w == nullptr || w.s_block == nullptr || w_scratch_bf16 == nullptr)
+        return bad(fn, "null pointer");
+    if (w.n == 0u || w.k == 0u || w.k % 16u != 0u) return bad(fn, "w.n == 0 or w.k % 16 != 0");
+    if (!aligned(w_scratch_bf16, 4u)) return bad(fn, "w_scratch_bf16 must be 4-byte aligned");
+    if (!aligned(x_bf16, 2u)) return bad(fn, "x must be 2-byte aligned");
+    if (ldx == 0u) ldx = w.k;
+    if (ldx < w.k) return bad(fn, "ldx < w.k");
+    if (ldo == 0u) ldo = w.n;
+    if (ldo < w.n) return bad(fn, "ldo < w.n");
+    const bool     f32 = out_dtype == DType::F32;
+    const uint32_t es  = f32 ? 4u : 2u;
+    if (!aligned(out, es)) return bad(fn, "out must be aligned to its element size");
+    const uint64_t cap_rows = w_scratch_bytes / mg_nvfp4_gemm_prefill_scratch_bytes(1u, w.k);
+    uint32_t       n_tile   = 0u;
+    if (cap_rows >= w.n) n_tile = w.n;
+    else n_tile = static_cast<uint32_t>(cap_rows / 16u) * 16u;
+    if (n_tile == 0u || (n_tile < 16u && n_tile < w.n)) return bad(fn, "w_scratch_bytes holds < 16 weight rows");
+    {
+        const uint64_t ob = span_bytes(t_rows, ldo, w.n, es);
+        if (overlap(out, ob, x_bf16, span_bytes(t_rows, ldx, w.k, 2u)) ||
+            overlap(out, ob, w_scratch_bf16, mg_nvfp4_gemm_prefill_scratch_bytes(n_tile, w.k)) ||
+            overlap(w_scratch_bf16, mg_nvfp4_gemm_prefill_scratch_bytes(n_tile, w.k), x_bf16,
+                    span_bytes(t_rows, ldx, w.k, 2u)))
+            return bad(fn, "out / x / w_scratch overlap");
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return Status::Err(ErrorCode::CudaError, std::string(fn) + ": cudaGetDevice failed");
+    }
+    const auto     h    = static_cast<cublasLtHandle_t>(cublaslt_handle);
+    const uint64_t ws_b = lt_workspace != nullptr ? lt_workspace_bytes : 0u;
+    for (uint32_t n0 = 0; n0 < w.n; n0 += n_tile) {
+        const uint32_t nt    = mgx_minu(n_tile, w.n - n0);
+        const uint64_t pairs = uint64_t(nt) * (w.k / 2u);
+        const uint64_t blk   = (pairs + 255u) / 256u;
+        const uint32_t grid  = static_cast<uint32_t>(blk < 65535ull * 8ull ? blk : 65535ull * 8ull);
+        mg_nvfp4_mxf4_fb_dequant_kernel<<<grid, 256u, 0, stream>>>(w.w, w.s_block, w.k, n0, nt,
+                                                                    reinterpret_cast<uint32_t*>(w_scratch_bf16));
+        if (Status st = launch_status(fn); !st.ok()) return st;
+        void*  c = static_cast<uint8_t*>(out) + uint64_t(n0) * es;
+        LtKey  key{};
+        key.handle = reinterpret_cast<uintptr_t>(cublaslt_handle);
+        key.dev    = dev;
+        key.nt     = nt;
+        key.T      = t_rows;
+        key.K      = w.k;
+        key.ldx    = ldx;
+        key.ldo    = ldo;
+        key.f32    = f32 ? 1u : 0u;
+        key.al_a   = align_of(w_scratch_bf16);
+        key.al_b   = align_of(x_bf16);
+        key.al_c   = align_of(c);
+        key.ws     = ws_b;
+        std::shared_ptr<const LtPlan> plan = lt_cache().find(key);
+        if (plan != nullptr) {
+            g_lt_hits.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            g_lt_misses.fetch_add(1u, std::memory_order_relaxed);
+            if (Status st = lt_make_plan(fn, h, key, &plan); !st.ok()) return st;
+            lt_cache().insert(key, plan);
+        }
+        const float alpha = w.scalar_scale, beta = 0.0f;
+        if (Status st = lt_status(cublasLtMatmul(h, plan->op, &alpha, w_scratch_bf16, plan->a, x_bf16, plan->b, &beta, c,
+                                                 plan->c, c, plan->c, &plan->algo, ws_b != 0u ? lt_workspace : nullptr,
+                                                 ws_b, stream),
+                                  fn, "cublasLtMatmul");
+            !st.ok())
+            return st;
+    }
+    return Status::Ok();
+}
+
+void mg_nvfp4_prefill_cublaslt_cache_stats(uint64_t* hits, uint64_t* misses, uint64_t* entries) noexcept {
+    if (hits != nullptr) *hits = mxf4_impl::g_lt_hits.load(std::memory_order_relaxed);
+    if (misses != nullptr) *misses = mxf4_impl::g_lt_misses.load(std::memory_order_relaxed);
+    if (entries != nullptr) {
+        try {
+            *entries = mxf4_impl::lt_cache().size();
+        } catch (...) {
+            *entries = 0u;
+        }
+    }
+}
+
+Status mg_prefill_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels) {
+    mxf4_impl::AttrAcc a;
+    mxf4_impl::probe_quant<1u>(&a);
+    mxf4_impl::probe_quant<2u>(&a);
+    mxf4_impl::probe_gemm<mxf4_impl::kCfg128>(&a);
+    mxf4_impl::probe_gemm<mxf4_impl::kCfg64>(&a);
+    mxf4_impl::probe_gemm<mxf4_impl::kCfg32>(&a);
+    mxf4_impl::probe(mxf4_impl::mg_nvfp4_mxf4_fb_dequant_kernel, "mg_nvfp4_mxf4_fb_dequant_kernel", &a);
+    if (max_local_bytes != nullptr) *max_local_bytes = a.max_local;
+    if (max_regs != nullptr) *max_regs = a.max_regs;
+    if (num_kernels != nullptr) *num_kernels = a.n;
+    return a.st;
+}
+
+}  // namespace stator::muse_glimmer::kernels

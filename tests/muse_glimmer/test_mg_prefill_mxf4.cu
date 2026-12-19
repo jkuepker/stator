@@ -1,0 +1,904 @@
+// tests/muse_glimmer/test_mg_prefill_mxf4.cu — Muse-Glimmer-1.5 native sm_121a W4A4 prefill GEMM (mg_prefill_mxf4.cu):
+// mg_nvfp4_prefill_mxf4_quant_rows (1-pass T = 1 / 2 activation quantizer), mg_nvfp4_prefill_mxf4_gemm (mma.sync
+// mxf4nvf4 block_scale m16n8k64) and the cached-descriptor cuBLASLt fallback, against FP64 CPU references and
+// mg_nvfp4_gemv_exact.
+//
+// CPU section (always runs): scratch layout arithmetic (odd-128 B q row stride, 256 B section alignment, T = 1 never
+//   larger than T = 2), scale-slot bijection, eligibility predicates, STATOR_NO_MG_MXF4_PREFILL parsing.
+// GPU section:
+//   * quantizer (read back from the scratch): s_row 0 / power of 2 with amax / s_row in (512, 1024] (or clamped at
+//     2^-126) / NaN for a non-finite row; codes 0 or 8..126; |x - x_hat| <= s_row * s_{T-1} per element; padded rows
+//     exact zeros. Edge rows: zero, BF16-subnormal, huge (1e38), single spike, +Inf, NaN.
+//   * GEMM vs the EXACT W4A4 math (x_hat from the scratch, FP64): |y - ref| <= 2^-8 |ref| (BF16) + 2^-14 sum |x_hat w|
+//     s; F32 / BF16 out, ldo gap untouched, N % 8 != 0 / N < 128 / partial tiles, K 64 .. 19968, M 1 .. 300.
+//   * every tile config (BM 128 / 64 / 32) BITWISE identical; row-prefix / row-subset invariance (bitwise).
+//   * quantize-once reuse: Q / K / V / Gate GEMMs on one MgMxf4Rows == the convenience launcher, bitwise.
+//   * non-finite activation row => all-NaN output row, other rows unaffected (bitwise).
+//   * subnormal E4M3 weight block scales (0x01..0x07, read as UE4M3 by the tensor core) vs the exact math.
+//   * accuracy vs mg_nvfp4_gemv_exact (16-row chunks): T1 rel <= 0.20 / cos >= 0.98, T2 rel <= 0.05 / cos >= 0.998,
+//     T2 < T1.
+//   * cuBLASLt cached fallback: ineligible K % 64 != 0 shape vs FP64, cache hit on the second call (no new miss),
+//     bitwise repeatable.
+//   * argument guards (nothing written on rejection), kernel resource audit (23 kernels, localSizeBytes == 0).
+//   * micro-benchmark (skip with --no-bench): MXF4 T = 1 / T = 2 (quantizer + GEMM) vs mg_nvfp4_gemm_prefill
+//     (dequant + per-call-heuristic cuBLASLt) and mg_nvfp4_prefill_cublaslt_cached on the Muse-Glimmer TP=1 / TP=2
+//     shapes [N, K] = [4096, 6656], [19968, 6656], [9984, 6656], [6656, 19968], [6656, 9984], [6656, 2048] x
+//     M {128, 512, 2048} (BF16 out; ms, TFLOPS). ~650 MB of device buffers, low iteration counts.
+//
+// Exit code: 0 = pass, 1 = failure, 77 = no CUDA device / device < sm_120 (the CPU section still runs and can fail).
+
+#include "models/muse_glimmer/kernels/mg_kernels.hpp"
+#include "models/muse_glimmer/kernels/mg_prefill_mxf4.hpp"
+
+#include <cublasLt.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cinttypes>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace stator;
+using namespace stator::muse_glimmer::kernels;
+
+namespace {
+
+// =====================================================================================================================
+// Reporting
+// =====================================================================================================================
+int g_checks   = 0;
+int g_failures = 0;
+
+__attribute__((format(printf, 2, 3))) bool report(bool ok, const char* f, ...) {
+    ++g_checks;
+    if (!ok) ++g_failures;
+    std::printf("  [%s] ", ok ? "PASS" : "FAIL");
+    va_list ap;
+    va_start(ap, f);
+    std::vprintf(f, ap);
+    va_end(ap);
+    std::printf("\n");
+    return ok;
+}
+void section(const char* title) { std::printf("\n== %s ==\n", title); }
+void print_summary() { std::printf("\n=== test_mg_prefill_mxf4: %d checks, %d failures ===\n", g_checks, g_failures); }
+
+// =====================================================================================================================
+// RNG + numerics
+// =====================================================================================================================
+struct Rng {
+    uint64_t s = 0;
+    uint64_t next() {
+        uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+        z          = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z          = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    uint32_t below(uint32_t n) { return n == 0u ? 0u : uint32_t(next() % n); }
+    double   normal() {
+        const double u1 = (double(next() >> 11) + 1.0) / 9007199254740993.0;
+        const double u2 = double(next() >> 11) / 9007199254740992.0;
+        return std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+    }
+};
+Rng g_rng{0x3E5E6113F4F12026ULL};
+
+uint16_t f2bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return uint16_t((u >> 16) | 0x40u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+float bf2f(uint16_t b) {
+    const uint32_t u = uint32_t(b) << 16;
+    float          f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+uint32_t fbits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+// Independent references (NOT the header helpers under test).
+float e2m1_ref(uint32_t c) {
+    static const float kMag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float        m       = kMag[c & 7u];
+    return (c & 8u) != 0u ? -m : m;
+}
+float e4m3_ref(uint32_t v) {
+    const uint32_t s = (v >> 7) & 1u, e = (v >> 3) & 15u, m = v & 7u;
+    if (e == 15u && m == 7u) return std::nanf("");
+    const float mag = (e == 0u) ? float(m) * 0.001953125f : std::ldexp(float(8u + m), int(e) - 10);
+    return s != 0u ? -mag : mag;
+}
+
+// =====================================================================================================================
+// GPU harness (managed memory, one stream)
+// =====================================================================================================================
+cudaStream_t g_s = nullptr;
+
+template <typename T>
+struct DBuf {
+    T*     p = nullptr;
+    size_t n = 0;
+    explicit DBuf(size_t count) : n(count) {
+        const size_t bytes = std::max<size_t>(count, 1u) * sizeof(T);
+        if (cudaMallocManaged(reinterpret_cast<void**>(&p), bytes) != cudaSuccess) {
+            std::printf("cudaMallocManaged(%zu) failed\n", bytes);
+            std::exit(1);
+        }
+        std::memset(static_cast<void*>(p), 0, bytes);
+    }
+    ~DBuf() {
+        if (p != nullptr) (void)cudaFree(p);
+    }
+    DBuf(const DBuf&)            = delete;
+    DBuf& operator=(const DBuf&) = delete;
+    size_t bytes() const { return n * sizeof(T); }
+};
+
+bool sync_ok(const char* what) {
+    cudaError_t e = cudaStreamSynchronize(g_s);
+    if (e == cudaSuccess) e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        report(false, "%s: CUDA error: %s", what, cudaGetErrorString(e));
+        return false;
+    }
+    return true;
+}
+bool st_ok(const Status& st, const char* what) {
+    if (!st.ok()) report(false, "%s: %s", what, st.message.c_str());
+    return st.ok();
+}
+
+// Random NVFP4 weights: every E2M1 code; block scales normal UE4M3 0x28..0x4F ([2^-2, 2^2 * 1.875]) or, with
+// `subnormal_scales`, 1 / 4 of them subnormal 0x01..0x07 (and 1 / 16 zero).
+void fill_w(uint8_t* w, uint8_t* sb, uint32_t N, uint32_t K, bool subnormal_scales) {
+    for (size_t i = 0; i < size_t(N) * K / 2u; ++i) w[i] = uint8_t(g_rng.next() & 0xFFu);
+    for (size_t i = 0; i < size_t(N) * K / 16u; ++i) {
+        const uint32_t r = g_rng.below(16);
+        if (subnormal_scales && r < 4u) sb[i] = uint8_t(1u + g_rng.below(7));
+        else if (subnormal_scales && r == 4u) sb[i] = 0u;
+        else sb[i] = uint8_t(0x28u + g_rng.below(0x28));
+    }
+}
+void fill_x(uint16_t* x, size_t n, double scale) {
+    for (size_t i = 0; i < n; ++i) x[i] = f2bf(float(g_rng.normal() * scale));
+}
+// Exact FP32 weight e2m1 * e4m3 (no scalar scale), [N][K].
+std::vector<float> dequant_w(const uint8_t* w, const uint8_t* sb, uint32_t N, uint32_t K) {
+    std::vector<float> wf(size_t(N) * K);
+    for (size_t n = 0; n < N; ++n) {
+        for (uint32_t k = 0; k < K; ++k) {
+            const uint8_t  byte = w[n * (K / 2u) + k / 2u];
+            const uint32_t nib  = (k & 1u) != 0u ? uint32_t(byte >> 4) : uint32_t(byte & 15u);
+            wf[n * K + k]       = e2m1_ref(nib) * e4m3_ref(sb[n * (K / 16u) + k / 16u]);
+        }
+    }
+    return wf;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Scratch decode: x_hat[r][k] = s_row * sum_t e2m1(q_t) * ue4m3(s_t) (FP64) and the per-element residual bound
+// s_row * s_{T-1}. Also validates the scratch invariants (codes, s_row form, padded rows). Returns "" on success.
+// ---------------------------------------------------------------------------------------------------------------------
+std::string decode_scratch(const uint8_t* scr, const MgMxf4Layout& l, std::vector<double>* xhat,
+                           std::vector<double>* ebound, std::vector<float>* srow) {
+    const uint32_t T = l.terms, K = l.k;
+    xhat->assign(size_t(l.rows) * K, 0.0);
+    ebound->assign(size_t(l.rows) * K, 0.0);
+    srow->assign(l.rows, 0.0f);
+    for (uint32_t r = 0; r < l.rows_padded; ++r) {
+        float s_row;
+        std::memcpy(&s_row, scr + mg_mxf4_r_offset(l, r), 4);
+        const bool pad = r >= l.rows;
+        if (pad && fbits(s_row) != 0u) return "padded row s_row != +0 at row " + std::to_string(r);
+        if (!pad) (*srow)[r] = s_row;
+        const bool row_nan = std::isnan(s_row);
+        if (!pad && !row_nan && s_row != 0.0f) {
+            int        ex = 0;
+            const float m = std::frexp(s_row, &ex);
+            if (m != 0.5f || s_row < 0x1p-126f) return "s_row not a normal power of 2 at row " + std::to_string(r);
+        }
+        for (uint32_t kt = 0; kt < l.nkt; ++kt) {
+            for (uint32_t t = 0; t < T; ++t) {
+                const uint8_t* sw = scr + mg_mxf4_s_offset(l, r, kt, t);
+                const uint8_t* qb = scr + mg_mxf4_q_offset(l, r, kt, t);
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    const uint32_t code = sw[j];
+                    if (code != 0u && (code < 8u || code > 126u))
+                        return "scale code " + std::to_string(code) + " outside {0, 8..126} at row " + std::to_string(r);
+                    if ((pad || row_nan || s_row == 0.0f) && code != 0u)
+                        return "non-zero scale code on a padded / zero / non-finite row " + std::to_string(r);
+                    for (uint32_t e = 0; e < 16u; ++e) {
+                        const uint8_t  byte = qb[j * 8u + e / 2u];
+                        const uint32_t nib  = (e & 1u) != 0u ? uint32_t(byte >> 4) : uint32_t(byte & 15u);
+                        if ((pad || row_nan || s_row == 0.0f) && (nib & 7u) != 0u)
+                            return "non-zero E2M1 code on a padded / zero / non-finite row " + std::to_string(r);
+                        if (pad || row_nan) continue;
+                        const size_t i = size_t(r) * K + kt * 64u + j * 16u + e;
+                        (*xhat)[i] += double(s_row) * double(e2m1_ref(nib)) * double(mg_mxf4_ue4m3_value(code));
+                        if (t + 1u == T)
+                            (*ebound)[i] = double(s_row) * double(mg_mxf4_ue4m3_value(code)) * (1.0 + 0x1p-20) +
+                                           double(s_row) * 0x1p-140;
+                    }
+                }
+            }
+        }
+    }
+    return "";
+}
+
+// Quantizer invariants vs the original BF16 x [rows, ldx].
+std::string check_quant(const uint16_t* x, uint32_t ldx, const MgMxf4Layout& l, const std::vector<double>& xhat,
+                        const std::vector<double>& eb, const std::vector<float>& srow, double* worst_ratio) {
+    *worst_ratio = 0.0;
+    for (uint32_t r = 0; r < l.rows; ++r) {
+        double amax = 0.0;
+        bool   nonfinite = false;
+        for (uint32_t k = 0; k < l.k; ++k) {
+            const float v = bf2f(x[size_t(r) * ldx + k]);
+            if (!std::isfinite(v)) nonfinite = true;
+            else amax = std::max(amax, double(std::fabs(v)));
+        }
+        const float s = srow[r];
+        if (nonfinite) {
+            if (!std::isnan(s)) return "non-finite row " + std::to_string(r) + " without NaN s_row";
+            continue;
+        }
+        if (amax == 0.0) {
+            if (fbits(s) != 0u) return "zero row " + std::to_string(r) + " with s_row != 0";
+            continue;
+        }
+        const double ratio = amax / double(s);
+        if (!(ratio <= 1024.0) || (!(ratio > 512.0) && s != 0x1p-126f))
+            return "amax / s_row = " + std::to_string(ratio) + " outside (512, 1024] at row " + std::to_string(r);
+        for (uint32_t k = 0; k < l.k; ++k) {
+            const size_t i   = size_t(r) * l.k + k;
+            const double err = std::fabs(double(bf2f(x[size_t(r) * ldx + k])) - xhat[i]);
+            if (!(err <= eb[i]))
+                return "|x - x_hat| = " + std::to_string(err) + " > s_row * s_{T-1} = " + std::to_string(eb[i]) +
+                       " at (" + std::to_string(r) + ", " + std::to_string(k) + ")";
+            if (eb[i] > 0.0) *worst_ratio = std::max(*worst_ratio, err / eb[i]);
+        }
+    }
+    return "";
+}
+
+// GEMM output vs the exact W4A4 math on x_hat (FP64); rows / cols subsampled by `stride` (>= 1).
+struct GemmCheck {
+    uint64_t n = 0, bad = 0, gap_bad = 0;
+    double   worst = 0.0;  // max |err| / tol
+};
+// {0, stride, 2 stride, ...} plus the last index n - 1.
+std::vector<uint32_t> sample_idx(uint32_t n, uint32_t stride) {
+    std::vector<uint32_t> v;
+    for (uint32_t i = 0; i < n; i += std::max(stride, 1u)) v.push_back(i);
+    if (n != 0u && v.back() != n - 1u) v.push_back(n - 1u);
+    return v;
+}
+
+GemmCheck check_gemm(const void* out, bool f32, uint32_t ldo, const std::vector<double>& xhat,
+                     const std::vector<float>& srow, const std::vector<float>& wf, float ss, uint32_t M, uint32_t N,
+                     uint32_t K, uint32_t stride, uint32_t gap_canary_bits) {
+    GemmCheck                   g;
+    const std::vector<uint32_t> cols = sample_idx(N, stride);
+    for (const uint32_t r : sample_idx(M, stride)) {
+        const bool row_nan = std::isnan(srow[r]);
+        for (const uint32_t n : cols) {
+            const size_t i   = size_t(r) * ldo + n;
+            const double got = f32 ? double(static_cast<const float*>(out)[i]) : double(bf2f(static_cast<const uint16_t*>(out)[i]));
+            ++g.n;
+            if (row_nan) {
+                if (!std::isnan(got)) ++g.bad;
+            } else {
+                double s = 0.0, sa = 0.0;
+                for (uint32_t k = 0; k < K; ++k) {
+                    const double p = xhat[size_t(r) * K + k] * double(wf[size_t(n) * K + k]);
+                    s += p;
+                    sa += std::fabs(p);
+                }
+                const double ref = s * double(ss);
+                const double tol = std::ldexp(std::fabs(ref), f32 ? -20 : -8) + std::ldexp(sa * std::fabs(double(ss)), -14) + 1e-37;
+                const double d   = std::fabs(got - ref);
+                if (!(d <= tol)) ++g.bad;
+                g.worst = std::max(g.worst, std::isfinite(d) ? d / tol : std::numeric_limits<double>::infinity());
+            }
+        }
+        for (uint32_t c = N; c < ldo; ++c) {
+            const size_t   i    = size_t(r) * ldo + c;
+            const uint32_t bits = f32 ? fbits(static_cast<const float*>(out)[i])
+                                      : uint32_t(static_cast<const uint16_t*>(out)[i]);
+            g.gap_bad += bits != (f32 ? gap_canary_bits : (gap_canary_bits & 0xFFFFu));
+        }
+    }
+    return g;
+}
+
+// =====================================================================================================================
+// CPU section
+// =====================================================================================================================
+void test_cpu() {
+    section("CPU: scratch layout / predicates / rollback flag");
+    bool     lay_ok = true;
+    uint32_t odd_bad = 0;
+    for (uint32_t k = 64; k <= kMgMxf4MaxK; k += 64) {
+        for (uint32_t T = 1; T <= 2; ++T) {
+            const uint32_t q = mg_mxf4_q_row_bytes(k, T), raw = T * k / 2u;
+            if (q < raw || (raw >= 512u && (q % 128u != 0u || ((q / 128u) & 1u) == 0u || q - raw >= 256u)) ||
+                (raw < 512u && q != raw))
+                ++odd_bad;
+        }
+        for (uint32_t rows : {1u, 2u, 127u, 128u, 129u, 2048u, kMgMaxPrefillRows}) {
+            const MgMxf4Layout l1 = mg_nvfp4_prefill_mxf4_layout(rows, k, 1), l2 = mg_nvfp4_prefill_mxf4_layout(rows, k, 2);
+            lay_ok = lay_ok && l1.total <= l2.total && l2.rows_padded % 128u == 0u && l2.rows_padded >= rows &&
+                     l2.rows_padded < rows + 128u && l2.s_off % 256u == 0u && l2.r_off % 256u == 0u &&
+                     l2.total % 256u == 0u && l2.s_off >= uint64_t(l2.rows_padded) * l2.q_row_bytes &&
+                     l2.r_off >= l2.s_off + uint64_t(l2.nkt) * 2u * l2.rows_padded * 4u &&
+                     mg_nvfp4_prefill_mxf4_scratch_bytes(rows, k) == l2.total;
+        }
+    }
+    report(odd_bad == 0u && lay_ok, "layout: q_row_bytes dense (< 512 B) / odd multiple of 128 B, sections 256 B aligned, "
+                                    "T1 <= T2 (%u stride violations)", odd_bad);
+    bool bij = true;
+    for (uint32_t blk = 0; blk < 4u; ++blk) {
+        std::vector<int> seen(64, 0);
+        for (uint32_t j = 0; j < 64u; ++j) {
+            const uint32_t s = mg_mxf4_scale_slot(blk * 64u + j);
+            bij              = bij && s / 64u == blk;
+            ++seen[s % 64u];
+        }
+        for (int c : seen) bij = bij && c == 1;
+    }
+    // The 4 m16 rows of one MMA lane (j, j + 16, j + 32, j + 48) are 4 consecutive slots.
+    for (uint32_t j = 0; j < 16u; ++j)
+        for (uint32_t mt = 1; mt < 4u; ++mt) bij = bij && mg_mxf4_scale_slot(j + 16u * mt) == mg_mxf4_scale_slot(j) + mt;
+    report(bij, "mg_mxf4_scale_slot is a bijection per 64-row block, lane rows contiguous");
+
+    alignas(16) static uint8_t dummy[64];
+    MgNvfp4Weight w{dummy, dummy, 1.0f, 100, 6656};
+    bool          el = mg_nvfp4_prefill_mxf4_eligible(w);
+    w.k              = 6656 + 16;
+    el               = el && !mg_nvfp4_prefill_mxf4_eligible(w);
+    w.k              = kMgMxf4MaxK + 64;
+    el               = el && !mg_nvfp4_prefill_mxf4_eligible(w);
+    w.k              = kMgInterSize;
+    el               = el && mg_nvfp4_prefill_mxf4_eligible(w);
+    w.w              = dummy + 8;
+    el               = el && !mg_nvfp4_prefill_mxf4_eligible(w);
+    w.w              = dummy;
+    w.s_block        = dummy + 2;
+    el               = el && !mg_nvfp4_prefill_mxf4_eligible(w);
+    const uint16_t* xd = reinterpret_cast<const uint16_t*>(dummy);
+    el = el && mg_nvfp4_prefill_mxf4_x_eligible(xd, 6656) && mg_nvfp4_prefill_mxf4_x_eligible(xd, 6656, 6664) &&
+         !mg_nvfp4_prefill_mxf4_x_eligible(xd, 6656, 6660) && !mg_nvfp4_prefill_mxf4_x_eligible(xd + 4, 6656) &&
+         !mg_nvfp4_prefill_mxf4_x_eligible(xd, 6656, 64) && !mg_nvfp4_prefill_mxf4_x_eligible(xd, 32);
+    report(el, "eligibility predicates (k % 64, k <= %u incl. K = 19968, w 16 B / s_block 4 B / x 16 B, ldx)", kMgMxf4MaxK);
+
+    const char* saved = std::getenv(kMgNoMxf4PrefillEnv);
+    std::string saved_v = saved != nullptr ? saved : "";
+    struct Case {
+        const char* v;
+        bool        enabled;
+    };
+    const Case cases[] = {{nullptr, true}, {"", true}, {"0", true}, {"1", false}, {"true", false}, {"00", false}};
+    bool       env_ok  = true;
+    for (const Case& c : cases) {
+        if (c.v == nullptr) unsetenv(kMgNoMxf4PrefillEnv);
+        else setenv(kMgNoMxf4PrefillEnv, c.v, 1);
+        env_ok = env_ok && mg_nvfp4_prefill_mxf4_enabled() == c.enabled;
+    }
+    if (saved != nullptr) setenv(kMgNoMxf4PrefillEnv, saved_v.c_str(), 1);
+    else unsetenv(kMgNoMxf4PrefillEnv);
+    report(env_ok, "%s: unset / \"\" / \"0\" => enabled, \"1\" / \"true\" / \"00\" => disabled", kMgNoMxf4PrefillEnv);
+}
+
+// =====================================================================================================================
+// GPU: quantizer + GEMM vs exact math, tile / row invariance
+// =====================================================================================================================
+// Row kinds injected at the top of x (when M is large enough): 0 zero, 1 BF16-subnormal, 2 huge, 3 single spike,
+// 4 +Inf (if nonfinite), 5 NaN (if nonfinite).
+void inject_edge_rows(uint16_t* x, uint32_t M, uint32_t K, uint32_t ldx, bool nonfinite) {
+    if (M > 6u) {
+        for (uint32_t k = 0; k < K; ++k) x[0u * ldx + k] = (k % 3u == 0u) ? 0x8000u : 0u;  // +-0
+        for (uint32_t k = 0; k < K; ++k) x[1u * ldx + k] = uint16_t((g_rng.next() & 0x807Fu) | 1u);  // subnormal
+        for (uint32_t k = 0; k < K; ++k) x[2u * ldx + k] = f2bf(float(g_rng.normal() * 1e30));  // sums stay finite
+        for (uint32_t k = 0; k < K; ++k) x[3u * ldx + k] = f2bf(float(g_rng.normal() * 1e-3));
+        x[3u * ldx + K / 2u] = f2bf(300.0f);
+        if (nonfinite) {
+            x[4u * ldx + K / 3u] = 0x7F80u;  // +Inf
+            x[5u * ldx + 1u]     = 0x7FC1u;  // NaN
+        }
+    }
+}
+
+void test_gemm_case(uint32_t M, uint32_t N, uint32_t K, uint32_t T, bool nonfinite, uint32_t stride) {
+    const uint32_t ldx = K + 64u, ldo = N + 6u;
+    const float    ss  = 0.0371f;
+    DBuf<uint8_t>  w(size_t(N) * K / 2u), sb(size_t(N) * K / 16u);
+    fill_w(w.p, sb.p, N, K, false);
+    DBuf<uint16_t> x(size_t(M) * ldx);
+    fill_x(x.p, x.n, 1.0);
+    for (uint32_t r = 0; r < M; ++r)
+        for (uint32_t k = K; k < ldx; ++k) x.p[size_t(r) * ldx + k] = 0x7FC0u;  // NaN padding never read
+    inject_edge_rows(x.p, M, K, ldx, nonfinite);
+    const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, K, T);
+    DBuf<uint8_t>  scr(sbytes);
+    std::memset(scr.p, 0xCD, scr.bytes());  // stale bytes: padded rows must be rewritten
+    DBuf<float>    oF(size_t(M) * ldo);
+    DBuf<uint16_t> oB(size_t(M) * ldo);
+    DBuf<uint16_t> oT0(size_t(M) * ldo), oT1(size_t(M) * ldo), oT2(size_t(M) * ldo);
+    DBuf<uint16_t>* oT[3] = {&oT0, &oT1, &oT2};
+    std::memset(oF.p, 0xFF, oF.bytes());
+    std::memset(oB.p, 0xEE, oB.bytes());
+    for (DBuf<uint16_t>* t : oT) std::memset(t->p, 0xEE, t->bytes());
+    const MgNvfp4Weight W{w.p, sb.p, ss, N, K};
+    MgMxf4Rows          a{};
+    if (!st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, K, T, scr.p, sbytes, &a, ldx), "quant") ||
+        !st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a, W, oF.p, DType::F32, ldo), "gemm F32") ||
+        !st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a, W, oB.p, DType::BF16, ldo), "gemm BF16"))
+        return;
+    for (int c = 0; c < 3; ++c)
+        if (!st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a, W, oT[c]->p, DType::BF16, ldo, c), "gemm forced tile")) return;
+    if (!sync_ok("gemm case")) return;
+
+    std::vector<double> xhat, eb;
+    std::vector<float>  srow;
+    std::string         why = decode_scratch(scr.p, a.layout, &xhat, &eb, &srow);
+    double              wr  = 0.0;
+    if (why.empty()) why = check_quant(x.p, ldx, a.layout, xhat, eb, srow, &wr);
+    report(why.empty(), "quant M %u K %u T %u%s: s_row / codes / |x - x_hat| <= s_row s_{T-1} (worst %.3f) / pad rows%s%s",
+           M, K, T, nonfinite ? " (+Inf / NaN rows)" : "", wr, why.empty() ? "" : ": ", why.c_str());
+    if (!why.empty()) return;
+    const std::vector<float> wf = dequant_w(w.p, sb.p, N, K);
+    const GemmCheck          gf = check_gemm(oF.p, true, ldo, xhat, srow, wf, ss, M, N, K, stride, 0xFFFFFFFFu);
+    const GemmCheck          gb = check_gemm(oB.p, false, ldo, xhat, srow, wf, ss, M, N, K, stride, 0xEEEEu);
+    report(gf.bad == 0u && gb.bad == 0u && gf.gap_bad == 0u && gb.gap_bad == 0u,
+           "gemm M %u N %u K %u T %u vs exact W4A4 (FP64, %" PRIu64 " elems): F32 bad %" PRIu64 " (worst %.3f tol) / "
+           "BF16 bad %" PRIu64 " (worst %.3f), ldo gap untouched",
+           M, N, K, T, gf.n, gf.bad, gf.worst, gb.bad, gb.worst);
+    bool tiles_same = true;
+    for (int c = 0; c < 3; ++c) tiles_same = tiles_same && std::memcmp(oT[c]->p, oB.p, oB.bytes()) == 0;
+    report(tiles_same, "gemm M %u N %u K %u T %u: BM 128 / 64 / 32 BITWISE identical to auto (tile %u)", M, N, K, T,
+           mg_nvfp4_prefill_mxf4_auto_tile(M, N, T, DType::BF16));
+
+    // Row-prefix / row-subset invariance: rows [r0, r0 + m) quantized + multiplied on their own == the full call.
+    if (M >= 3u) {
+        const uint32_t subs[3][2] = {{0u, 1u}, {0u, std::min(M, 17u)}, {M / 3u, M - M / 3u}};
+        bool           same       = true;
+        for (const auto& s : subs) {
+            const uint32_t r0 = s[0], m = s[1];
+            DBuf<uint8_t>  scr2(mg_nvfp4_prefill_mxf4_scratch_bytes(m, K, T));
+            DBuf<uint16_t> o2(size_t(m) * ldo);
+            std::memset(o2.p, 0xEE, o2.bytes());
+            MgMxf4Rows a2{};
+            if (!st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p + size_t(r0) * ldx, m, K, T, scr2.p, scr2.bytes(), &a2, ldx),
+                       "quant subset") ||
+                !st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a2, W, o2.p, DType::BF16, ldo), "gemm subset") || !sync_ok("subset"))
+                return;
+            for (uint32_t r = 0; r < m; ++r) {
+                for (uint32_t n = 0; n < N; ++n) {
+                    const uint16_t u = o2.p[size_t(r) * ldo + n], v = oB.p[size_t(r0 + r) * ldo + n];
+                    same = same && (u == v || (std::isnan(bf2f(u)) && std::isnan(bf2f(v))));
+                }
+            }
+        }
+        report(same, "gemm M %u N %u K %u T %u: row subsets [0,1) / [0,17) / [M/3, M) BITWISE == full call", M, N, K, T);
+    }
+}
+
+// Non-finite rows => all-NaN output rows; every other row bitwise unchanged vs the run with those rows zeroed.
+void test_nonfinite_isolation() {
+    const uint32_t M = 40, N = 136, K = 256, T = 2;
+    DBuf<uint8_t>  w(size_t(N) * K / 2u), sb(size_t(N) * K / 16u);
+    fill_w(w.p, sb.p, N, K, false);
+    DBuf<uint16_t> x(size_t(M) * K), xz(size_t(M) * K);
+    fill_x(x.p, x.n, 1.0);
+    const uint32_t bad_rows[3] = {3u, 17u, 39u};
+    std::memcpy(xz.p, x.p, x.bytes());
+    x.p[3u * K + 5u]    = 0x7F80u;  // +Inf
+    x.p[17u * K + 200u] = 0xFF80u;  // -Inf
+    x.p[39u * K + 0u]   = 0x7FC0u;  // NaN
+    for (uint32_t r : bad_rows)
+        for (uint32_t k = 0; k < K; ++k) xz.p[size_t(r) * K + k] = 0u;
+    const uint64_t      sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, K);
+    DBuf<uint8_t>       s1(sbytes), s2(sbytes);
+    DBuf<float>         o1(size_t(M) * N), o2(size_t(M) * N);
+    const MgNvfp4Weight W{w.p, sb.p, 1.0f, N, K};
+    if (!st_ok(mg_nvfp4_prefill_mxf4(g_s, x.p, W, o1.p, DType::F32, M, T, s1.p, sbytes), "nonfinite run") ||
+        !st_ok(mg_nvfp4_prefill_mxf4(g_s, xz.p, W, o2.p, DType::F32, M, T, s2.p, sbytes), "zeroed run") ||
+        !sync_ok("nonfinite"))
+        return;
+    bool ok = true;
+    for (uint32_t r = 0; r < M; ++r) {
+        const bool bad = r == 3u || r == 17u || r == 39u;
+        for (uint32_t n = 0; n < N; ++n) {
+            const float u = o1.p[size_t(r) * N + n], v = o2.p[size_t(r) * N + n];
+            ok = ok && (bad ? (std::isnan(u) && v == 0.0f) : fbits(u) == fbits(v));
+        }
+    }
+    report(ok, "non-finite activation rows (+Inf / -Inf / NaN) => all-NaN output rows, other rows bitwise unaffected");
+}
+
+// Quantize once, 4 projections (Q / K / V / Gate shapes, TP=2 local) == the convenience launcher per projection.
+void test_quant_once_reuse() {
+    const uint32_t M = 96, K = 6656, T = 2;
+    const uint32_t Ns[4] = {2048u, 128u, 128u, 2048u};
+    DBuf<uint16_t> x(size_t(M) * K);
+    fill_x(x.p, x.n, 0.7);
+    const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, K);
+    DBuf<uint8_t>  shared(sbytes), own(sbytes);
+    MgMxf4Rows     a{};
+    if (!st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, K, T, shared.p, sbytes, &a), "quant once")) return;
+    bool ok = true;
+    for (uint32_t i = 0; i < 4u && ok; ++i) {
+        DBuf<uint8_t> w(size_t(Ns[i]) * K / 2u), sb(size_t(Ns[i]) * K / 16u);
+        fill_w(w.p, sb.p, Ns[i], K, false);
+        DBuf<uint16_t>      o1(size_t(M) * Ns[i]), o2(size_t(M) * Ns[i]);
+        const MgNvfp4Weight W{w.p, sb.p, 0.5f + 0.1f * float(i), Ns[i], K};
+        ok = st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a, W, o1.p, DType::BF16), "gemm shared") &&
+             st_ok(mg_nvfp4_prefill_mxf4(g_s, x.p, W, o2.p, DType::BF16, M, T, own.p, sbytes), "convenience") &&
+             sync_ok("reuse") && std::memcmp(o1.p, o2.p, o1.bytes()) == 0;
+    }
+    report(ok, "quantize-once reuse: Q / K / V / Gate (N 2048 / 128 / 128 / 2048, K 6656) on ONE MgMxf4Rows == fresh "
+               "quantization per projection (bitwise)");
+}
+
+// Subnormal E4M3 weight block scales (UE4M3 subnormals on the tensor core) + zero scales vs the exact math.
+void test_subnormal_scales() {
+    const uint32_t M = 33, N = 200, K = 512, T = 2;
+    DBuf<uint8_t>  w(size_t(N) * K / 2u), sb(size_t(N) * K / 16u);
+    fill_w(w.p, sb.p, N, K, true);
+    DBuf<uint16_t> x(size_t(M) * K);
+    fill_x(x.p, x.n, 1.0);
+    const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, K, T);
+    DBuf<uint8_t>  scr(sbytes);
+    DBuf<float>    o(size_t(M) * N);
+    const MgNvfp4Weight W{w.p, sb.p, 3.0f, N, K};
+    MgMxf4Rows          a{};
+    if (!st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, K, T, scr.p, sbytes, &a), "quant") ||
+        !st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a, W, o.p, DType::F32), "gemm") || !sync_ok("subnormal scales"))
+        return;
+    std::vector<double> xhat, eb;
+    std::vector<float>  srow;
+    const std::string   why = decode_scratch(scr.p, a.layout, &xhat, &eb, &srow);
+    if (!report(why.empty(), "subnormal-scale case scratch decode%s%s", why.empty() ? "" : ": ", why.c_str())) return;
+    const GemmCheck g = check_gemm(o.p, true, N, xhat, srow, dequant_w(w.p, sb.p, N, K), 3.0f, M, N, K, 1, 0u);
+    report(g.bad == 0u, "SUBNORMAL E4M3 weight block scales (0x01..0x07, 25%%) + zero scales: tensor-core UE4M3 decode == "
+                        "exact math (%" PRIu64 " / %" PRIu64 " bad, worst %.3f tol)",
+           g.bad, g.n, g.worst);
+}
+
+// =====================================================================================================================
+// Accuracy vs mg_nvfp4_gemv_exact (the W4A16 contract)
+// =====================================================================================================================
+struct Acc {
+    double e2 = 0.0, r2 = 0.0, y2 = 0.0, yr = 0.0;
+    void   add(double y, double r) {
+        e2 += (y - r) * (y - r);
+        r2 += r * r;
+        y2 += y * y;
+        yr += y * r;
+    }
+    double rel() const { return r2 > 0.0 ? std::sqrt(e2 / r2) : 0.0; }
+    double cosine() const { return (y2 > 0.0 && r2 > 0.0) ? yr / std::sqrt(y2 * r2) : 1.0; }
+};
+
+void test_accuracy_vs_gemv(uint32_t M, uint32_t N, uint32_t K) {
+    DBuf<uint8_t> w(size_t(N) * K / 2u), sb(size_t(N) * K / 16u);
+    fill_w(w.p, sb.p, N, K, false);
+    DBuf<uint16_t> x(size_t(M) * K);
+    fill_x(x.p, x.n, 1.0);
+    const MgNvfp4Weight W{w.p, sb.p, 0.02f, N, K};
+    DBuf<float>         ref(size_t(M) * N), y1(size_t(M) * N), y2(size_t(M) * N);
+    const uint64_t      sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, K);
+    DBuf<uint8_t>       scr(sbytes);
+    for (uint32_t r0 = 0; r0 < M; r0 += kMgMaxRows) {
+        const uint32_t R = std::min(kMgMaxRows, M - r0);
+        if (!st_ok(mg_nvfp4_gemv_exact(g_s, x.p + size_t(r0) * K, W, ref.p + size_t(r0) * N, DType::F32, R), "gemv_exact"))
+            return;
+    }
+    if (!st_ok(mg_nvfp4_prefill_mxf4(g_s, x.p, W, y1.p, DType::F32, M, 1, scr.p, sbytes), "mxf4 T1") ||
+        !sync_ok("T1") || !st_ok(mg_nvfp4_prefill_mxf4(g_s, x.p, W, y2.p, DType::F32, M, 2, scr.p, sbytes), "mxf4 T2") ||
+        !sync_ok("T2"))
+        return;
+    Acc a1, a2;
+    for (size_t i = 0; i < size_t(M) * N; ++i) {
+        a1.add(y1.p[i], ref.p[i]);
+        a2.add(y2.p[i], ref.p[i]);
+    }
+    const bool ok = a2.rel() < a1.rel() && a1.rel() <= 0.20 && a2.rel() <= 0.05 && a1.cosine() >= 0.98 &&
+                    a2.cosine() >= 0.998;
+    report(ok, "accuracy vs mg_nvfp4_gemv_exact M %u N %u K %u: T1 rel %.4f cos %.6f | T2 rel %.4f cos %.6f (T2 < T1, "
+               "<= 0.20 / 0.05)",
+           M, N, K, a1.rel(), a1.cosine(), a2.rel(), a2.cosine());
+}
+
+// =====================================================================================================================
+// cuBLASLt cached fallback
+// =====================================================================================================================
+void test_cublaslt_cached(cublasLtHandle_t lt) {
+    const uint32_t N = 100, K = 272, T = 37, ldo = 104, tile_rows = 32;  // K % 64 != 0 => MXF4-ineligible
+    const float    s2 = 0.0123f;
+    DBuf<uint8_t>  w(size_t(N) * K / 2u), sb(size_t(N) * K / 16u), ws(4u << 20);
+    fill_w(w.p, sb.p, N, K, true);
+    sb.p[3] = 0xB8;  // negative scale: fine on the fallback (BF16 dequant)
+    DBuf<uint16_t> x(size_t(T) * K), scr(size_t(tile_rows) * K);
+    DBuf<float>    o1(size_t(T) * ldo), o2(size_t(T) * ldo);
+    fill_x(x.p, x.n, 1.0);
+    std::memset(o1.p, 0xFF, o1.bytes());
+    std::memset(o2.p, 0xFF, o2.bytes());
+    const MgNvfp4Weight W{w.p, sb.p, s2, N, K};
+    report(!mg_nvfp4_prefill_mxf4_eligible(W), "K %u is MXF4-ineligible (fallback shape)", K);
+    const uint64_t sbytes = mg_nvfp4_gemm_prefill_scratch_bytes(tile_rows, K);
+    uint64_t       h0 = 0, m0 = 0, h1 = 0, m1 = 0, h2 = 0, m2 = 0, ent = 0;
+    mg_nvfp4_prefill_cublaslt_cache_stats(&h0, &m0, nullptr);
+    if (!st_ok(mg_nvfp4_prefill_cublaslt_cached(g_s, lt, x.p, W, o1.p, DType::F32, T, scr.p, sbytes, ws.p, ws.n, ldo),
+               "cached #1") ||
+        !sync_ok("cached #1"))
+        return;
+    mg_nvfp4_prefill_cublaslt_cache_stats(&h1, &m1, nullptr);
+    if (!st_ok(mg_nvfp4_prefill_cublaslt_cached(g_s, lt, x.p, W, o2.p, DType::F32, T, scr.p, sbytes, ws.p, ws.n, ldo),
+               "cached #2") ||
+        !sync_ok("cached #2"))
+        return;
+    mg_nvfp4_prefill_cublaslt_cache_stats(&h2, &m2, &ent);
+    double   worst = 0.0;
+    uint64_t bad = 0, gap = 0;
+    for (uint32_t r = 0; r < T; ++r) {
+        for (uint32_t n = 0; n < N; ++n) {
+            double s = 0.0, sa = 0.0;
+            for (uint32_t k = 0; k < K; ++k) {
+                const uint8_t  byte = w.p[size_t(n) * (K / 2u) + k / 2u];
+                const double   wv   = double(e2m1_ref((k & 1u) ? (byte >> 4) : (byte & 15u))) *
+                                  double(e4m3_ref(sb.p[size_t(n) * (K / 16u) + k / 16u]));
+                const double p = double(bf2f(x.p[size_t(r) * K + k])) * wv;
+                s += p;
+                sa += std::fabs(p);
+            }
+            const double ref = s * double(s2), tol = 1e-30 + sa * double(s2) * double(K) * 1.2e-7 + std::fabs(ref) * 1e-6;
+            const double d   = std::fabs(double(o1.p[size_t(r) * ldo + n]) - ref);
+            if (!(d <= tol)) ++bad;
+            worst = std::max(worst, d / tol);
+        }
+        for (uint32_t c = N; c < ldo; ++c) gap += fbits(o1.p[size_t(r) * ldo + c]) != 0xFFFFFFFFu;
+    }
+    report(bad == 0u && gap == 0u, "cublaslt_cached N %u K %u T %u (4 N tiles, ldo %u) vs FP64: %" PRIu64
+                                   " bad (worst %.3f tol), ldo gap untouched",
+           N, K, T, ldo, bad, worst);
+    report(m2 == m1 && h2 >= h1 + 4u && m1 >= m0 && ent >= 1u && std::memcmp(o1.p, o2.p, o1.bytes()) == 0,
+           "cublaslt_cached: 2nd call is all cache hits (hits +%" PRIu64 ", misses +%" PRIu64 "), %" PRIu64
+           " cached plans, bitwise repeatable",
+           h2 - h1, m2 - m1, ent);
+}
+
+// =====================================================================================================================
+// Guards + resource audit
+// =====================================================================================================================
+void test_guards() {
+    section("argument guards (nothing enqueued on rejection)");
+    const uint32_t M = 8, N = 64, K = 128;
+    DBuf<uint8_t>  w(size_t(N) * K / 2u + 64u), sb(size_t(N) * K / 16u + 64u);
+    fill_w(w.p, sb.p, N, K, false);
+    DBuf<uint16_t> x(size_t(M) * K + 64u);
+    fill_x(x.p, size_t(M) * K, 1.0);
+    const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, K);
+    DBuf<uint8_t>  scr(sbytes + 256u);
+    DBuf<float>    o(size_t(M) * N + 16u);
+    std::memset(o.p, 0xFF, o.bytes());
+    const MgNvfp4Weight W{w.p, sb.p, 1.0f, N, K};
+    MgMxf4Rows          a{};
+    auto                code = [](const Status& s) { return s.code; };
+    bool                ok   = true;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, 0, K, 2, scr.p, sbytes, &a)) == ErrorCode::Ok && a.layout.rows == 0u;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_gemm(g_s, a, W, o.p, DType::F32)) == ErrorCode::Ok;  // rows 0 no-op
+    ok = ok && code(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, K, 3, scr.p, sbytes, &a)) == ErrorCode::InvalidArgument;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, kMgMaxPrefillRows + 1u, K, 2, scr.p, sbytes, &a)) ==
+                   ErrorCode::InvalidArgument;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, K, 2, scr.p, sbytes - 1u, &a)) == ErrorCode::InvalidArgument;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, K, 2, scr.p + 8, sbytes, &a)) == ErrorCode::InvalidArgument;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, K + 16u, 2, scr.p, sbytes * 2u, &a)) == ErrorCode::Unsupported;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p + 4, M, K, 2, scr.p, sbytes, &a)) == ErrorCode::Unsupported;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, K, 2, scr.p, sbytes, nullptr)) == ErrorCode::InvalidArgument;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, K, 2, x.p, sbytes, &a)) != ErrorCode::Ok;  // x overlaps
+    report(ok, "quant_rows guards: rows 0 Ok, terms 3 / rows > max / small / misaligned scratch / null out => "
+               "InvalidArgument, K %% 64 / misaligned x => Unsupported, overlap rejected");
+    ok = st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, K, 2, scr.p, sbytes, &a), "quant") && sync_ok("quant");
+    MgNvfp4Weight Wk = W;
+    Wk.k             = 2u * K;
+    MgNvfp4Weight Wa = W;
+    Wa.w             = w.p + 8;
+    MgNvfp4Weight Ws = W;
+    Ws.s_block       = sb.p + 2;
+    MgMxf4Rows bad_l = a;
+    bad_l.layout.q_row_bytes += 16u;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wk, o.p, DType::F32)) == ErrorCode::InvalidArgument;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wa, o.p, DType::F32)) == ErrorCode::Unsupported;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_gemm(g_s, a, Ws, o.p, DType::F32)) == ErrorCode::Unsupported;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_gemm(g_s, a, W, o.p, DType::F16)) == ErrorCode::Unsupported;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_gemm(g_s, a, W, o.p, DType::F32, N - 1u)) == ErrorCode::InvalidArgument;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_gemm(g_s, a, W, o.p, DType::F32, 0, 3)) == ErrorCode::InvalidArgument;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_gemm(g_s, a, W, o.p, DType::F32, 0, -2)) == ErrorCode::InvalidArgument;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_gemm(g_s, a, W, reinterpret_cast<uint8_t*>(o.p) + 2, DType::F32)) ==
+                   ErrorCode::InvalidArgument;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_gemm(g_s, a, W, scr.p, DType::F32)) == ErrorCode::InvalidArgument;
+    ok = ok && code(mg_nvfp4_prefill_mxf4_gemm(g_s, bad_l, W, o.p, DType::F32)) == ErrorCode::InvalidArgument;
+    ok = ok && code(mg_nvfp4_prefill_mxf4(g_s, x.p, Wa, o.p, DType::F32, M, 2, scr.p, sbytes)) == ErrorCode::Unsupported;
+    ok = ok && sync_ok("guards");
+    uint64_t touched = 0;
+    for (size_t i = 0; i < o.n; ++i) touched += fbits(o.p[i]) != 0xFFFFFFFFu;
+    report(ok && touched == 0u, "gemm guards: k mismatch / ldo < n / bad tile_cfg / misaligned or overlapping out / "
+                                "inconsistent layout => InvalidArgument, misaligned w / s_block / F16 => Unsupported; "
+                                "output untouched (%" PRIu64 " touched)",
+           touched);
+}
+
+void test_attrs() {
+    uint32_t     loc = 0, regs = 0, n = 0;
+    const Status st  = mg_prefill_mxf4_kernel_attrs_for_test(&loc, &regs, &n);
+    report(st.ok() && loc == 0u && regs <= 128u && n == kMgMxf4NumKernels,
+           "resource audit: %u kernels (want %u), max localSizeBytes %u (want 0), max regs %u (<= 128)%s%s", n,
+           kMgMxf4NumKernels, loc, regs, st.ok() ? "" : ": ", st.message.c_str());
+}
+
+// =====================================================================================================================
+// Micro-benchmark (informational; never fails unless a launch fails)
+// =====================================================================================================================
+void bench(cublasLtHandle_t lt) {
+    section("micro-benchmark: MXF4 W4A4 (T = 1 / 2) vs mg_nvfp4_gemm_prefill / cublaslt_cached (BF16 out)");
+    struct Shape {
+        uint32_t    N, K;
+        const char* what;
+    };
+    const Shape    shapes[] = {{4096, 6656, "q/gate_proj TP1 (fused QG TP2)"}, {19968, 6656, "mlp gate/up TP1"},
+                               {9984, 6656, "mlp gate/up TP2"},                {6656, 19968, "down_proj TP1"},
+                               {6656, 9984, "down_proj TP2"},                  {6656, 2048, "o_proj TP2"}};
+    const uint32_t Ms[]     = {128u, 512u, 2048u};
+    const uint32_t Mmax = 2048u, NKmax = 19968u * 6656u, Kmax = 19968u, Nmax = 19968u;
+    uint8_t *      w = nullptr, *sb = nullptr, *mscr = nullptr, *lws = nullptr;
+    uint16_t *     x = nullptr, *out = nullptr, *wscr = nullptr;
+    cudaEvent_t    e0 = nullptr, e1 = nullptr;
+    const uint64_t mscr_b = mg_nvfp4_prefill_mxf4_scratch_bytes(Mmax, Kmax), wscr_b = uint64_t(NKmax) * 2u,
+                   lws_b  = 32ull << 20;
+    const bool have = cudaMalloc(reinterpret_cast<void**>(&w), NKmax / 2u) == cudaSuccess &&
+                      cudaMalloc(reinterpret_cast<void**>(&sb), NKmax / 16u) == cudaSuccess &&
+                      cudaMalloc(reinterpret_cast<void**>(&x), size_t(Mmax) * Kmax * 2u) == cudaSuccess &&
+                      cudaMalloc(reinterpret_cast<void**>(&out), size_t(Mmax) * Nmax * 2u) == cudaSuccess &&
+                      cudaMalloc(reinterpret_cast<void**>(&mscr), mscr_b) == cudaSuccess &&
+                      cudaMalloc(reinterpret_cast<void**>(&wscr), wscr_b) == cudaSuccess &&
+                      cudaMalloc(reinterpret_cast<void**>(&lws), lws_b) == cudaSuccess &&
+                      cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess;
+    bool ok = have;
+    if (!have) std::printf("  SKIP: could not allocate the ~650 MB benchmark buffers\n");
+    if (ok) {
+        std::vector<uint16_t> hx(size_t(Mmax) * Kmax);
+        for (auto& v : hx) v = f2bf(float(g_rng.normal()));
+        ok = cudaMemsetAsync(w, 0x5A, NKmax / 2u, g_s) == cudaSuccess &&
+             cudaMemsetAsync(sb, 0x38, NKmax / 16u, g_s) == cudaSuccess &&
+             cudaMemcpyAsync(x, hx.data(), hx.size() * 2u, cudaMemcpyHostToDevice, g_s) == cudaSuccess &&
+             cudaStreamSynchronize(g_s) == cudaSuccess;
+    }
+    auto time_ms = [&](int iters, auto&& fn) -> float {
+        for (int i = 0; i < 2 && ok; ++i) ok = fn().ok();
+        float ms = 0.0f;
+        ok       = ok && cudaEventRecord(e0, g_s) == cudaSuccess;
+        for (int i = 0; i < iters && ok; ++i) ok = fn().ok();
+        ok = ok && cudaEventRecord(e1, g_s) == cudaSuccess && cudaEventSynchronize(e1) == cudaSuccess &&
+             cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess;
+        return ok ? ms / float(iters) : 0.0f;
+    };
+    std::printf("  %-31s %5s %5s %4s | %8s %8s %8s %5s | %8s %8s %5s | %9s %9s | %6s %6s\n", "shape", "N", "K", "M",
+                "q T1", "gemm T1", "TFLOPS", "tile", "q T2", "gemm T2", "tile", "lt-prefil", "lt-cached", "xT1", "xT2");
+    for (const Shape& sh : shapes) {
+        const MgNvfp4Weight W{w, sb, 1.0f, sh.N, sh.K};
+        for (const uint32_t M : Ms) {
+            if (!ok) break;
+            const int  iters = M >= 2048u ? 5 : 10;
+            MgMxf4Rows a1{}, a2{};
+            const float q1 = time_ms(iters, [&] { return mg_nvfp4_prefill_mxf4_quant_rows(g_s, x, M, sh.K, 1, mscr, mscr_b, &a1); });
+            const float g1 = time_ms(iters, [&] { return mg_nvfp4_prefill_mxf4_gemm(g_s, a1, W, out, DType::BF16); });
+            const float q2 = time_ms(iters, [&] { return mg_nvfp4_prefill_mxf4_quant_rows(g_s, x, M, sh.K, 2, mscr, mscr_b, &a2); });
+            const float g2 = time_ms(iters, [&] { return mg_nvfp4_prefill_mxf4_gemm(g_s, a2, W, out, DType::BF16); });
+            const float lp = time_ms(iters, [&] {
+                return mg_nvfp4_gemm_prefill(g_s, lt, x, W, out, DType::BF16, M, wscr, wscr_b, lws, lws_b);
+            });
+            const float lc = time_ms(iters, [&] {
+                return mg_nvfp4_prefill_cublaslt_cached(g_s, lt, x, W, out, DType::BF16, M, wscr, wscr_b, lws, lws_b);
+            });
+            if (!ok) break;
+            const double flop = 2.0 * double(M) * sh.N * sh.K;
+            const double base = double(std::min(lp, lc));
+            std::printf("  %-31s %5u %5u %4u | %8.4f %8.4f %8.1f %5u | %8.4f %8.4f %5u | %9.4f %9.4f | %5.2fx %5.2fx\n",
+                        sh.what, sh.N, sh.K, M, double(q1), double(g1), flop / (double(g1) * 1e9),
+                        mg_nvfp4_prefill_mxf4_auto_tile(M, sh.N, 1, DType::BF16), double(q2), double(g2),
+                        mg_nvfp4_prefill_mxf4_auto_tile(M, sh.N, 2, DType::BF16), double(lp), double(lc),
+                        base / double(q1 + g1), base / double(q2 + g2));
+        }
+    }
+    std::printf("  (q = activation quantizer, amortised over every projection sharing x; xT = best cuBLASLt / (q + gemm))\n");
+    if (e0 != nullptr) (void)cudaEventDestroy(e0);
+    if (e1 != nullptr) (void)cudaEventDestroy(e1);
+    for (void* p : {static_cast<void*>(w), static_cast<void*>(sb), static_cast<void*>(x), static_cast<void*>(out),
+                    static_cast<void*>(mscr), static_cast<void*>(wscr), static_cast<void*>(lws)})
+        if (p != nullptr) (void)cudaFree(p);
+    (void)cudaGetLastError();
+    if (have) report(ok, "micro-benchmark ran (6 Muse-Glimmer TP=1 / TP=2 shapes x M {128, 512, 2048})");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    bool do_bench = true;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--no-bench") == 0) do_bench = false;
+    std::printf("=== stator Muse-Glimmer MXF4 prefill (tests/muse_glimmer/test_mg_prefill_mxf4) ===\n");
+    test_cpu();
+
+    int               n_dev = 0;
+    const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
+    if (pe != cudaSuccess || n_dev == 0) {
+        std::printf("\nSKIP: no CUDA device (%s) -- GPU tests not run\n", cudaGetErrorString(pe));
+        (void)cudaGetLastError();
+        print_summary();
+        return g_failures != 0 ? 1 : 77;
+    }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess)
+        std::printf("Device: %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
+    if (!mg_nvfp4_prefill_mxf4_device_ok()) {
+        std::printf("\nSKIP: device < sm_120 (no mxf4nvf4 mma.sync) -- GPU tests not run\n");
+        print_summary();
+        return g_failures != 0 ? 1 : 77;
+    }
+    if (cudaStreamCreate(&g_s) != cudaSuccess) {
+        report(false, "cudaStreamCreate failed");
+        print_summary();
+        return 1;
+    }
+
+    section("quantizer + GEMM vs exact W4A4 math, tile / row invariance");
+    for (uint32_t T = 1; T <= 2; ++T) {
+        test_gemm_case(1, 128, 64, T, false, 1);
+        test_gemm_case(37, 100, 128, T, true, 1);       // N % 8 != 0, single partial N tile, edge rows
+        test_gemm_case(129, 256, 6656, T, true, 3);     // KV shape, M tail across a 128-row tile
+        test_gemm_case(300, 1000, 2048, T, false, 7);   // o_proj K (TP=2), partial last N tile
+        test_gemm_case(70, 136, kMgInterSize, T, true, 5);  // K 19968: 512-thread quantizer variant
+    }
+    test_gemm_case(64, 2056, 9984, 2, false, 11);
+    test_nonfinite_isolation();
+    test_quant_once_reuse();
+    test_subnormal_scales();
+
+    section("accuracy vs mg_nvfp4_gemv_exact (W4A16 contract)");
+    test_accuracy_vs_gemv(64, 512, kMgHiddenSize);
+    test_accuracy_vs_gemv(40, 256, 9984);
+    test_accuracy_vs_gemv(33, 128, 2048);
+
+    section("cuBLASLt cached fallback");
+    cublasLtHandle_t lt = nullptr;
+    if (cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS) {
+        report(false, "cublasLtCreate failed");
+        lt = nullptr;
+    }
+    if (lt != nullptr) test_cublaslt_cached(lt);
+
+    test_guards();
+    section("resource audit");
+    test_attrs();
+    if (do_bench && lt != nullptr) bench(lt);
+    if (lt != nullptr) (void)cublasLtDestroy(lt);
+
+    (void)cudaStreamDestroy(g_s);
+    print_summary();
+    return g_failures != 0 ? 1 : 0;
+}
