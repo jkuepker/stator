@@ -17,6 +17,9 @@
 //   G2 Full paged vs mg_full_attn_exact: random G, page_tokens {1, 3, 16, 64, 256}, shuffled block table with spare
 //      pages, masked entries (-1 / >= num_pages) on blocks > 0, max_blocks sometimes shorter than needed (trailing
 //      keys masked), pos0 0..5000, T 1..700; reference blocks as G1 (pos0 + t0); + legacy, repeat bitwise.
+//   G > 16 (G1 / G2): the exact kernels support q_heads / kv_heads <= 16 only, so the reference blocks are checked
+//      against an FP64 host softmax-attention reference instead (first / last head of every kv group + 2 random
+//      heads, same tolerance); GQA vs legacy on every element and repeat bitwise still apply.
 //
 // Seed: --seed N / --seed=N / STATOR_PROP_SEED; trials: --trials N / STATOR_PROP_TRIALS (prop_runner.hpp).
 // Exit code: 0 = pass, 1 = failure, 77 = no usable CUDA device (CPU properties passed).
@@ -187,8 +190,83 @@ std::vector<uint32_t> ref_blocks(prop::Rng& r, uint32_t T) {
     return b;
 }
 
-// GQA output rows [t0, t0 + R) vs the exact reference rows; whole tensor vs legacy; repeat bitwise.
-bool compare(const HBuf& gqa, const HBuf& gqa2, const HBuf& leg, const HBuf& ref, uint32_t t0, uint32_t R, uint64_t sq,
+// mg_swa_attn_exact / mg_full_attn_exact hold the G q heads of one kv head in shared memory and reject
+// q_heads / kv_heads > 16 (Unsupported). Larger groups (G = 32: beyond the model's G = 16, kept for GQA-kernel
+// coverage) are checked against the FP64 host reference below instead (plus legacy + repeat, as for every G).
+constexpr uint32_t kExactMaxG = 16;
+
+// Heads compared against the FP64 reference: first / last head of every kv group + 2 random (bounds the host cost).
+std::vector<uint32_t> ref_heads(prop::Rng& r, uint32_t qh, uint32_t G) {
+    std::vector<uint32_t> h;
+    for (uint32_t g0 = 0; g0 < qh; g0 += G) {
+        h.push_back(g0);
+        h.push_back(g0 + G - 1u);
+    }
+    h.push_back(uint32_t(r.below(qh)));
+    h.push_back(uint32_t(r.below(qh)));
+    std::sort(h.begin(), h.end());
+    h.erase(std::unique(h.begin(), h.end()), h.end());
+    return h;
+}
+
+// FP64 reference of one output (row, q head): s_j = (q . k_j) * kMgSoftmaxScale over the visible keys p in [lo, hi)
+// that `at(p, &k, &v)` resolves (false => masked key), o = sum_j softmax(s)_j v_j; no visible key => +0.
+template <typename At>
+void ref64_head(const uint16_t* qv, int64_t lo, int64_t hi, const At& at, double* o) {
+    std::vector<double>          s;
+    std::vector<const uint16_t*> vr;
+    double                       m = -std::numeric_limits<double>::infinity();
+    for (int64_t p = lo; p < hi; ++p) {
+        const uint16_t* kp = nullptr;
+        const uint16_t* vp = nullptr;
+        if (!at(p, &kp, &vp)) continue;
+        double d = 0.0;
+        for (uint32_t e = 0; e < kMgHeadDim; ++e) d += double(bf2f(qv[e])) * double(bf2f(kp[e]));
+        d *= double(kMgSoftmaxScale);
+        s.push_back(d);
+        vr.push_back(vp);
+        m = std::max(m, d);
+    }
+    for (uint32_t e = 0; e < kMgHeadDim; ++e) o[e] = 0.0;
+    if (s.empty()) return;
+    double l = 0.0;
+    for (size_t j = 0; j < s.size(); ++j) {
+        const double w = std::exp(s[j] - m);
+        l += w;
+        for (uint32_t e = 0; e < kMgHeadDim; ++e) o[e] += w * double(bf2f(vr[j][e]));
+    }
+    for (uint32_t e = 0; e < kMgHeadDim; ++e) o[e] /= l;
+}
+
+// GQA rows [t0, t0 + R), sampled heads, vs the FP64 reference (same tolerance as vs exact). range(t, &lo, &hi) gives
+// row t's visible key positions; at(p, kv_head, &k, &v) resolves one key.
+template <typename Range, typename At>
+bool compare_f64(const HBuf& gqa, const uint16_t* qh_host, uint32_t t0, uint32_t R, uint32_t G, uint64_t sq,
+                 const std::vector<uint32_t>& heads, const Range& range, const At& at, std::string* why) {
+    double ref[kMgHeadDim];
+    for (uint32_t t = t0; t < t0 + R; ++t) {
+        int64_t lo = 0, hi = 0;
+        range(t, &lo, &hi);
+        for (const uint32_t h : heads) {
+            const uint32_t kvh = h / G;
+            ref64_head(qh_host + uint64_t(t) * sq + uint64_t(h) * kMgHeadDim, lo, hi,
+                       [&](int64_t p, const uint16_t** k, const uint16_t** v) { return at(p, kvh, k, v); }, ref);
+            for (uint32_t e = 0; e < kMgHeadDim; ++e) {
+                const double a = bf2f(gqa.h<uint16_t>()[uint64_t(t) * sq + uint64_t(h) * kMgHeadDim + e]);
+                if (!(std::fabs(a - ref[e]) <= 1.5e-2 + 2e-2 * std::fabs(ref[e])))
+                    return *why = "GQA vs FP64 reference (G " + std::to_string(G) + "): row " + std::to_string(t) +
+                                  " head " + std::to_string(h) + " dim " + std::to_string(e) + " gqa " +
+                                  std::to_string(a) + " fp64 " + std::to_string(ref[e]),
+                           false;
+            }
+        }
+    }
+    return true;
+}
+
+// GQA output rows [t0, t0 + R) vs the exact reference rows (ref == nullptr => skipped: G > kExactMaxG, checked by
+// compare_f64); whole tensor vs legacy; repeat bitwise.
+bool compare(const HBuf& gqa, const HBuf& gqa2, const HBuf& leg, const HBuf* ref, uint32_t t0, uint32_t R, uint64_t sq,
              std::string* why) {
     if (std::memcmp(gqa.h<uint8_t>(), gqa2.h<uint8_t>(), size_t(gqa.bytes)) != 0)
         return *why = "GQA repeat launch not bitwise identical", false;
@@ -201,7 +279,8 @@ bool compare(const HBuf& gqa, const HBuf& gqa2, const HBuf& leg, const HBuf& ref
                           " legacy " + std::to_string(b),
                    false;
     }
-    const uint16_t* x = ref.h<uint16_t>();
+    if (ref == nullptr) return true;
+    const uint16_t* x = ref->h<uint16_t>();
     for (uint64_t i = uint64_t(t0) * sq; i < uint64_t(t0 + R) * sq; ++i) {
         const double a = bf2f(g[i]), b = bf2f(x[i]);
         if (!(std::fabs(a - b) <= 1.5e-2 + 2e-2 * std::fabs(b)))
@@ -259,6 +338,28 @@ bool g_swa(const GIn& in, std::string* why) {
         !sync(why))
         return false;
     const std::vector<uint32_t> blocks = ref_blocks(r, T);
+    if (G > kExactMaxG) {
+        // Row t (position p = hist + t) sees keys [key_lo(p + 1, window), p]; ring_cap >= window keeps all of them at
+        // positions >= p_lo, i.e. in the host K / V history (ring + chunk rows hold exactly these bits).
+        if (!sync(why)) return false;
+        const std::vector<uint32_t> heads = ref_heads(r, qh, G);
+        const auto range = [&](uint32_t t, int64_t* lo, int64_t* hi) {
+            *hi = int64_t(hist) + t + 1;
+            *lo = mg_attn_key_lo(int32_t(*hi), window);
+        };
+        const auto at = [&](int64_t p, uint32_t kvh, const uint16_t** k, const uint16_t** v) {
+            *k = khs.h<uint16_t>() + uint64_t(p) * width + uint64_t(kvh) * kMgHeadDim;
+            *v = vhs.h<uint16_t>() + uint64_t(p) * width + uint64_t(kvh) * kMgHeadDim;
+            return true;
+        };
+        for (const uint32_t t0 : blocks) {
+            const uint32_t R = std::min<uint32_t>(kMgMaxRows, T - t0);
+            if (!compare(o_gqa, o_gqa2, o_leg, nullptr, t0, R, sq, why) ||
+                !compare_f64(o_gqa, q.h<uint16_t>(), t0, R, G, sq, heads, range, at, why))
+                return false;
+        }
+        return true;
+    }
     for (const uint32_t t0 : blocks) {
         const uint32_t R = std::min<uint32_t>(kMgMaxRows, T - t0);
         // Ring for hist' = hist + t0: committed history + chunk rows [0, t0) (later writes win).
@@ -276,7 +377,7 @@ bool g_swa(const GIn& in, std::string* why) {
             return false;
     }
     for (const uint32_t t0 : blocks) {
-        if (!compare(o_gqa, o_gqa2, o_leg, o_ref, t0, std::min<uint32_t>(kMgMaxRows, T - t0), sq, why)) return false;
+        if (!compare(o_gqa, o_gqa2, o_leg, &o_ref, t0, std::min<uint32_t>(kMgMaxRows, T - t0), sq, why)) return false;
     }
     return true;
 }
@@ -339,6 +440,31 @@ bool g_full(const GIn& in, std::string* why) {
                why))
         return false;
     const std::vector<uint32_t> blocks = ref_blocks(r, T);
+    if (G > kExactMaxG) {
+        // Row t sees keys [0, min(pos0 + t + 1, max_blocks * pt)); a key is masked when its block's table entry is
+        // invalid (-1 / >= pages), otherwise the pool holds exactly the host history bits of that position.
+        if (!sync(why)) return false;
+        const std::vector<uint32_t> heads = ref_heads(r, qh, G);
+        const int64_t               cap   = int64_t(max_blocks) * pt;
+        const auto range = [&](uint32_t t, int64_t* lo, int64_t* hi) {
+            *lo = 0;
+            *hi = std::min<int64_t>(int64_t(pos0) + t + 1, cap);
+        };
+        const auto at = [&](int64_t p, uint32_t kvh, const uint16_t** k, const uint16_t** v) {
+            const uint64_t b = uint64_t(p) / pt;
+            if (b >= max_blocks || tb[b] < 0 || uint32_t(tb[b]) >= pages) return false;
+            *k = kh_.h<uint16_t>() + uint64_t(p) * width + uint64_t(kvh) * kMgHeadDim;
+            *v = vh_.h<uint16_t>() + uint64_t(p) * width + uint64_t(kvh) * kMgHeadDim;
+            return true;
+        };
+        for (const uint32_t t0 : blocks) {
+            const uint32_t R = std::min<uint32_t>(kMgMaxRows, T - t0);
+            if (!compare(o_gqa, o_gqa2, o_leg, nullptr, t0, R, sq, why) ||
+                !compare_f64(o_gqa, q.h<uint16_t>(), t0, R, G, sq, heads, range, at, why))
+                return false;
+        }
+        return true;
+    }
     for (const uint32_t t0 : blocks) {
         const uint32_t R = std::min<uint32_t>(kMgMaxRows, T - t0);
         if (!ok_or(mg_full_attn_exact(st(), q.d<const uint16_t>() + t0 * sq, kv, o_ref.d<uint16_t>() + t0 * sq,
@@ -348,7 +474,7 @@ bool g_full(const GIn& in, std::string* why) {
     }
     if (!sync(why)) return false;
     for (const uint32_t t0 : blocks) {
-        if (!compare(o_gqa, o_gqa2, o_leg, o_ref, t0, std::min<uint32_t>(kMgMaxRows, T - t0), sq, why)) return false;
+        if (!compare(o_gqa, o_gqa2, o_leg, &o_ref, t0, std::min<uint32_t>(kMgMaxRows, T - t0), sq, why)) return false;
     }
     return true;
 }

@@ -160,6 +160,16 @@ bool ok_or(const Status& s, std::string* why) {
 bool same(const HBuf& a, const HBuf& b) {
     return std::memcmp(a.h<uint8_t>(), b.h<uint8_t>(), size_t(std::min(a.bytes, b.bytes))) == 0;
 }
+// First n bytes equal (buffers whose alloc() was rounded up past the written extent).
+bool same_n(const HBuf& a, const HBuf& b, uint64_t n) {
+    return n <= a.bytes && n <= b.bytes && std::memcmp(a.h<uint8_t>(), b.h<uint8_t>(), size_t(n)) == 0;
+}
+// Bytes [from, bytes) still hold the canary `c` (nothing written past the logical extent).
+bool tail_is(const HBuf& a, uint64_t from, uint8_t c) {
+    for (uint64_t i = from; i < a.bytes; ++i)
+        if (a.h<uint8_t>()[i] != c) return false;
+    return true;
+}
 
 struct GIn {
     uint64_t seed = 0;
@@ -448,8 +458,13 @@ bool g_lmhead(const GIn& in, std::string* why) {
                    why))
             return false;
     if (!sync(why)) return false;
-    if (!same(i1, i2) || !same(v1, v2)) return *why = "fused != mg_argmax_exact(r16 F32) (ids / value bits)", false;
-    if (!same(i2, i3) || !same(v2, v3)) return *why = "R-row != 1-row launches (bitwise)", false;
+    // Compare exactly the R written records: alloc() rounds R * 4 up to >= 16 bytes, and i2 / v2 carry a 0xA5 canary
+    // while i1 / v1 / i3 / v3 are zero-filled, so a whole-buffer memcmp fails for every R <= 3 on the unwritten tail.
+    const uint64_t rb = uint64_t(R) * 4u;
+    if (!same_n(i1, i2, rb) || !same_n(v1, v2, rb))
+        return *why = "fused != mg_argmax_exact(r16 F32) (ids / value bits)", false;
+    if (!same_n(i2, i3, rb) || !same_n(v2, v3, rb)) return *why = "R-row != 1-row launches (bitwise)", false;
+    if (!tail_is(i2, rb, 0xA5u) || !tail_is(v2, rb, 0xA5u)) return *why = "fused wrote past rows", false;
     const int32_t* ids = i2.h<int32_t>();
     const float*   vs  = v2.h<float>();
     for (uint32_t t = 0; t < R; ++t) {

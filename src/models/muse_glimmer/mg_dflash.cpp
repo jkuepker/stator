@@ -25,7 +25,8 @@
 // STATOR_NO_MG_DFLASH_MMA=1 => exact CUDA-core GEMV), chosen once at load. With the W4A16 MMA on (and every weight
 // eligible) the drafter additionally fuses (each chosen once at load):
 //   q|k|v (and the ingest's k|v)  -> mg_df_qkv_w4a16_mma            (bitwise == 3 GEMVs; STATOR_NO_MG_DFLASH_FUSED=1)
-//   gate, up, swiglu              -> mg_df_gate_up_swiglu_w4a16_mma (~1 BF16 ulp;     STATOR_NO_MG_DFLASH_FUSED=1)
+//   gate, up, swiglu              -> mg_df_gate_up_swiglu_w4a16_mma (~1 BF16 ulp; OPT-IN STATOR_MG_DFLASH_FUSED_MLP=1:
+//                                    GB10 microbench: unfused 739.8 us beat fused 756.8 us, so unfused by default)
 //   lm_head + top-16              -> mg_df_lm_head_top16_mma        (no logits buffer; STATOR_NO_MG_DF_FUSED_HEAD=1)
 // TP = 2: o_proj / down write BF16 partials reduced by comm->all_reduce_bf16 (STATOR_NO_MG_BF16_AR=1 => F32 + FP32 AR).
 // Host syncs (audited): load-time uploads only (pageable temporaries) + ONE per propose (pinned D2H of the selector
@@ -60,6 +61,11 @@ namespace {
 Status err(ErrorCode c, std::string m) { return Status::Err(c, "mg dflash: " + std::move(m)); }
 Status bad(std::string m) { return err(ErrorCode::InvalidArgument, std::move(m)); }
 Status fmt_err(std::string m) { return err(ErrorCode::FormatError, std::move(m)); }
+
+// Opt-in (not a rollback): set, non-empty and not exactly "0" => fused gate + up + SwiGLU. Default off: on GB10 the
+// unfused gate GEMV -> up GEMV -> mg_swiglu_exact chain measured faster (739.8 us vs 756.8 us).
+constexpr const char* kMgDfFusedMlpEnv = "STATOR_MG_DFLASH_FUSED_MLP";
+bool env_flag_enables(const char* v) noexcept { return mg_df_detail::env_flag_disables(v); }  // same "set" rule
 
 #define MDF_TRY(expr)                 \
     do {                              \
@@ -513,7 +519,8 @@ struct MgDFlashDrafter::Impl {
     bool            suffix = true;
     bool            use_mma = true;
     bool            w4a16   = true;  // NVFP4 linears: W4A16 warp MMA (rollback STATOR_NO_MG_W4A16_MMA / _DFLASH_MMA)
-    bool            fused   = true;  // fused q|k|v + gate/up/SwiGLU (STATOR_NO_MG_DFLASH_FUSED; needs w4a16 + eligible)
+    bool            fused   = true;  // fused q|k|v (STATOR_NO_MG_DFLASH_FUSED; needs w4a16 + eligible)
+    bool            fused_mlp = false;  // fused gate/up/SwiGLU: fused && opt-in STATOR_MG_DFLASH_FUSED_MLP=1
     bool            fused_head = true;  // fused lm_head -> top-16 (STATOR_NO_MG_DF_FUSED_HEAD; needs w4a16 + eligible)
     bool            bf16_ar = false;    // TP = 2 BF16 AllReduce of the o_proj / down partials (STATOR_NO_MG_BF16_AR)
     uint32_t        H = 0, Il = 0, Hql = 0, Hkvl = 0, QDl = 0, KVl = 0, G = 0, kp_n = 0, B = 0, T = 0, Hr = 0, V = 0;
@@ -814,6 +821,7 @@ struct MgDFlashDrafter::Impl {
                         kn::mg_nvfp4_w4a16_r16_mma_eligible(ix, L.v.w());
             }
         }
+        fused_mlp = fused && env_flag_enables(std::getenv(kMgDfFusedMlpEnv));
         if (fused_head) fused_head = kn::mg_nvfp4_w4a16_r16_mma_eligible(dptr<const uint16_t>(hf, hb), lm_weight());
         if (fused_head) {
             MDF_TRY(alloc(kn::mg_df_lm_head_top16_scratch_bytes(Hr), &top_scr));  // no [Hr, V_local] logits buffer
@@ -891,7 +899,7 @@ struct MgDFlashDrafter::Impl {
     }
     // silu(gate(x)) * up(x) -> out ([rows, Il] BF16); the unfused path uses `tmp` for up(x).
     Status gate_up(cudaStream_t s, const uint16_t* xin, const Layer& L, uint16_t* out, uint16_t* tmp, uint32_t rows) {
-        if (fused) return kn::mg_df_gate_up_swiglu_w4a16_mma(s, xin, L.gate.w(), L.up.w(), out, rows);
+        if (fused_mlp) return kn::mg_df_gate_up_swiglu_w4a16_mma(s, xin, L.gate.w(), L.up.w(), out, rows);
         MDF_TRY(lin(s, xin, L.gate.w(), out, DType::BF16, rows));
         MDF_TRY(lin(s, xin, L.up.w(), tmp, DType::BF16, rows));
         return kn::mg_swiglu_exact(s, out, tmp, out, rows, Il);

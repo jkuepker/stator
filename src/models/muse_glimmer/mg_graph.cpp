@@ -25,8 +25,9 @@
 //     mg_nvfp4_gemm_prefill everywhere (exact pre-Wave-A behaviour).
 //   * prefill attention: GQA-grouped flash kernels (mg_prefill_attn.hpp); STATOR_NO_MG_GQA_PREFILL_ATTN=1 => legacy.
 //   * exact passes (w4a16_mma only; BITWISE == the r16 MMA path, so G0 / G1 hold with the flags on or off):
-//     fused q|k|v|gate, fused gate+up+SwiGLU, deeper-prefetch single MMA for o_proj / down
-//     (STATOR_NO_MG_DECODE_FUSED=1), fused greedy lm_head + argmax (STATOR_NO_MG_FUSED_LMHEAD=1). A fused launcher
+//     fused q|k|v|gate, fused gate+up+SwiGLU (STATOR_NO_MG_DECODE_FUSED=1), fused greedy lm_head + argmax
+//     (STATOR_NO_MG_FUSED_LMHEAD=1); o_proj / down stay on the r16 MMA (measured faster than the single MMA on GB10
+//     at R = 16: 1.24x / 1.04x). A fused launcher
 //     returning Unsupported (shape / alignment, never a function of R) falls back to the unfused calls.
 //   * TP = 2: o_proj / down partials are BF16 and reduced by comm->all_reduce_bf16 (half the AR bytes);
 //     STATOR_NO_MG_BF16_AR=1 => F32 partials + FP32 AllReduce (same flag as the DFlash-2 drafter).
@@ -615,12 +616,10 @@ struct MuseGlimmerEngine::Impl {
     // which then pick the same kernel per weight as before. decode_fused / fused_lmhead imply w4a16_mma.
     static bool unsupported(const Status& st) noexcept { return st.code == ErrorCode::Unsupported; }
 
-    // Single linear (o_proj / down): deeper-prefetch, R = 1 specialised W4A16 MMA.
+    // Single linear (o_proj / down): stays on mg_nvfp4_w4a16_r16_mma (via gemv) even when decode_fused. GB10 microbench
+    // (R = 16): r16 beat mg_nvfp4_w4a16_single_mma on o_proj [6656, 2048] (0.0341 vs 0.0424 ms, 1.24x) and on mlp_down
+    // [6656, 9984] (0.1899 vs 0.1969 ms, 1.04x). Both are BITWISE equal, so this is a pure scheduling choice.
     Status exact_linear(const uint16_t* x, const MgNvfp4View& wv, void* out, DType out_dt, uint32_t R) {
-        if (decode_fused) {
-            const Status st = kn::mg_nvfp4_w4a16_single_mma(cs(), x, w4(wv), out, out_dt, R);
-            if (!unsupported(st)) return st;
-        }
         return gemv(x, w4(wv), out, out_dt, R);
     }
 
