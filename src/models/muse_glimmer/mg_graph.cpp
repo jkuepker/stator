@@ -47,6 +47,19 @@
 //     mg_tree_kv_commit_{swa,paged}_exact write ONLY the accepted path. Verify + commit are CUDA graphs keyed by
 //     (kTreeStepVerify | kTreeStepCommit, R). T > 0, suffix proposals and chains without a runner-up keep the linear
 //     R <= 16 verify. Rollback STATOR_NO_MG_TREE_VERIFY=1.
+//
+// Wave D routing (latched once in create(), cross-checked by tp_check_peer, logged in ONE startup line per rank):
+//   * D1 fused RoCE AllReduce + post norm + residual + next norm (roce_fuse = tp && bf16_ar && !STATOR_NO_MG_ROCE_FUSE):
+//     every exact / tree-verify o_proj / down AllReduce goes through comm->all_reduce_bf16_res_norm (bitwise == the
+//     unfused all_reduce_bf16 + mg_centered_rmsnorm_res_add_exact; Unsupported => that pair). Prefill keeps the pair.
+//   * D2 smart tree (smart_tree = tree_verify && the drafter's best-first selector, !STATOR_NO_MG_SMART_TREE): rank 0
+//     broadcasts the drafter's general tree (TpTreeWire, pruned to depth <= k) after the proposal record; both ranks
+//     build it with mg_tree_build_general, falling back to the Wave C chain + alternates tree.
+//   * D3d tree verify: ONE mg_tree_qk_norm_rope_exact over all R rows, attention gate fused into the tree attentions.
+//   * D4 prefill: attention gate / SwiGLU fused with the MXF4 quantizer (mg_*_mxf4_quant_rows, prefill_fused_quant).
+//   * TP = 2 prefill microbatch overlap (prefill_overlap, !STATOR_NO_MG_PREFILL_OVERLAP): chunks >= kOverlapMinRows
+//     split in two; compute stays on the main stream, the AllReduces run on an aux stream (enqueue_prefill_overlap
+//     documents the event DAG). The only raw CUDA runtime calls of this file (stream events) live in PrefillOverlap.
 //   * STATOR_MG_PROFILE=1: per-phase wall-clock timing (draft / verify / commit / ingest every 64 spec steps, every
 //     prefill chunk) to stderr; adds a stream sync per timed phase, so it is a diagnostics mode only.
 
@@ -76,6 +89,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <climits>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -94,6 +108,22 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+// CUDA stream events for the TP = 2 prefill microbatch overlap only (PrefillOverlap); same guard as qwen4_graph.cpp.
+// Host fallback builds (no CUDA toolkit) keep the overlap off.
+#if !defined(STATOR_HAS_CUDA)
+#  if defined(__has_include)
+#    if __has_include(<cuda_runtime.h>)
+#      define STATOR_HAS_CUDA 1
+#    endif
+#  endif
+#endif
+#if !defined(STATOR_HAS_CUDA)
+#  define STATOR_HAS_CUDA 0
+#endif
+#if STATOR_HAS_CUDA
+#  include <cuda_runtime.h>
+#endif
 
 namespace stator::muse_glimmer {
 
@@ -138,6 +168,12 @@ inline constexpr uint32_t kTreeStepCommit = 5;  // ... of the accepted-path KV c
 inline constexpr const char* kMgNoLmHeadR1GemvEnv = "STATOR_NO_MG_LMHEAD_R1_GEMV";
 inline constexpr const char* kMgProfileEnv        = "STATOR_MG_PROFILE";
 inline constexpr uint64_t kProfileEvery           = 64;  // spec steps per profile summary line
+// Wave D rollback flags (latched once in create(); any value but "" / "0" disables).
+inline constexpr const char* kMgNoRoceFuseEnv       = "STATOR_NO_MG_ROCE_FUSE";
+inline constexpr const char* kMgNoPrefillOverlapEnv = "STATOR_NO_MG_PREFILL_OVERLAP";
+inline constexpr uint32_t    kOverlapMinRows        = 1024;  // prefill chunks split into two microbatches from here
+inline constexpr uint32_t    kOverlapAlign          = 128;   // microbatch boundary granularity (rows)
+inline constexpr bool        kHasCudaRuntime        = STATOR_HAS_CUDA != 0;  // stream events available (overlap)
 static_assert(kTreeRows == 2u * kRows && kTreeRows == kn::kMgW4fMaxRows, "tree pass = two 16-row step-meta halves");
 static_assert(kTreeStepVerify != kMgDfStepVerify && kTreeStepVerify != kMgDfStepCommit &&
                   kTreeStepVerify != kMgDfStepBody && kTreeStepVerify != kMgDfStepIngest &&
@@ -147,8 +183,9 @@ static_assert(kTreeStepVerify != kMgDfStepVerify && kTreeStepVerify != kMgDfStep
               "tree GraphKey::step_kind must not collide with decode / verify / DFlash-2 graphs on the same stream");
 
 // Device tree block: ONE async H2D before the tree verify graph and one before the commit graph. half[h] is the
-// MgStepMetaDev of tree rows [16 h, 16 h + 16) (pos = node_pos; mg_qk_norm_rope_exact takes <= 16 meta rows), `tree`
-// feeds the tree attentions / commits and its ids[] are the embedding input.
+// MgStepMetaDev of tree rows [16 h, 16 h + 16) (pos = node_pos; layout kept, no longer read since D3d's single
+// mg_tree_qk_norm_rope_exact reads node_pos from `tree`), `tree` feeds the QK norm + RoPE, tree attentions / commits and
+// its ids[] are the embedding input.
 struct TreeIn {
     kn::MgStepMetaDev half[2];
     MgTreeMetaDev     tree;
@@ -233,6 +270,94 @@ struct TpSpecWire {
     int32_t  ext[16];
 };
 static_assert(std::is_trivially_copyable_v<TpSpecWire> && sizeof(TpSpecWire) == 144, "TpSpecWire is a 144 B POD");
+
+// Smart-tree record (Wave D2): rank 0 -> rank 1 right after the proposal TpSpecWire, sent iff smart_tree && T = 0 &&
+// drafter proposal (identical conditions on both ranks). n_nodes < 2 => no general tree this step (Wave C tree / linear
+// verify). ids / parents: the drafter's best-first tree pruned to depth <= k (mg_tree_build_general contract; both
+// ranks build it from these bytes only => identical trees); unused slots -1. flags: reserved (0).
+struct TpTreeWire {
+    uint32_t magic;
+    uint32_t n_nodes;
+    uint32_t max_depth;
+    uint32_t flags;
+    int32_t  ids[kTreeRows];
+    int32_t  parents[kTreeRows];
+};
+static_assert(std::is_trivially_copyable_v<TpTreeWire> && sizeof(TpTreeWire) == 272, "TpTreeWire is a 272 B POD");
+
+// TP = 2 prefill microbatch overlap resources: the aux stream (AllReduces) and the cross-stream events. Event ids:
+// kEvO / kEvA / kEvF / kEvG + microbatch (0 / 1), fork, join. Destruction synchronizes the aux stream first (CudaStream
+// destructor) and then releases the events; owned by Impl after `df`, so it goes before comm / stream / dev.
+struct PrefillOverlap {
+    static constexpr uint32_t kEvO = 0, kEvA = 2, kEvF = 4, kEvG = 6, kEvFork = 8, kEvJoin = 9, kNumEv = 10;
+    std::unique_ptr<CudaStream> aux;
+    void*                       ev[kNumEv] = {};  // cudaEvent_t (kept opaque so the host fallback build compiles)
+
+    PrefillOverlap() = default;
+    PrefillOverlap(const PrefillOverlap&)            = delete;
+    PrefillOverlap& operator=(const PrefillOverlap&) = delete;
+    ~PrefillOverlap() { release(); }
+
+    bool ready() const noexcept { return aux != nullptr && ev[kNumEv - 1u] != nullptr; }
+
+    void release() noexcept {
+        aux.reset();  // synchronizes the aux stream
+#if STATOR_HAS_CUDA
+        for (void*& e : ev) {
+            if (e != nullptr) (void)cudaEventDestroy(static_cast<cudaEvent_t>(e));
+            e = nullptr;
+        }
+#endif
+    }
+
+    Status init(CudaDevice& dev) {
+#if STATOR_HAS_CUDA
+        MGE_TRY(CudaStream::create(dev, &aux));
+        for (void*& e : ev) {
+            cudaEvent_t       x = nullptr;
+            const cudaError_t r = cudaEventCreateWithFlags(&x, cudaEventDisableTiming);
+            if (r != cudaSuccess) {
+                release();
+                return Status::Err(ErrorCode::CudaError,
+                                   std::string("muse_glimmer prefill overlap: cudaEventCreateWithFlags: ") +
+                                       cudaGetErrorString(r));
+            }
+            e = x;
+        }
+        return Status::Ok();
+#else
+        (void)dev;
+        return Status::Err(ErrorCode::Unsupported, "muse_glimmer prefill overlap: built without the CUDA runtime");
+#endif
+    }
+
+    // Device-side ordering only (no host sync): record event i on `on` / make `on` wait for the latest record of i.
+    Status record(uint32_t i, CudaStream& on) {
+#if STATOR_HAS_CUDA
+        const cudaError_t r = cudaEventRecord(static_cast<cudaEvent_t>(ev[i]), static_cast<cudaStream_t>(on.raw_stream()));
+        if (r == cudaSuccess) return Status::Ok();
+        return Status::Err(ErrorCode::CudaError,
+                           std::string("muse_glimmer prefill overlap: cudaEventRecord: ") + cudaGetErrorString(r));
+#else
+        (void)i;
+        (void)on;
+        return Status::Err(ErrorCode::Unsupported, "muse_glimmer prefill overlap: built without the CUDA runtime");
+#endif
+    }
+    Status wait(CudaStream& on, uint32_t i) {
+#if STATOR_HAS_CUDA
+        const cudaError_t r =
+            cudaStreamWaitEvent(static_cast<cudaStream_t>(on.raw_stream()), static_cast<cudaEvent_t>(ev[i]), 0);
+        if (r == cudaSuccess) return Status::Ok();
+        return Status::Err(ErrorCode::CudaError,
+                           std::string("muse_glimmer prefill overlap: cudaStreamWaitEvent: ") + cudaGetErrorString(r));
+#else
+        (void)i;
+        (void)on;
+        return Status::Err(ErrorCode::Unsupported, "muse_glimmer prefill overlap: built without the CUDA runtime");
+#endif
+    }
+};
 constexpr auto kTpHeartbeat = std::chrono::milliseconds(500);
 
 struct TpCmd {
@@ -416,6 +541,7 @@ struct MuseGlimmerEngine::Impl {
     std::unique_ptr<CollectiveBackend> comm;  // destroyed before stream / dev
     std::unique_ptr<MgWeights>         w;
     std::unique_ptr<MgDFlashDrafter>   df;    // DFlash-2 drafter (SpecMode::DFlash); destroyed before comm / stream / dev
+    PrefillOverlap                     ovl;   // prefill_overlap aux stream + events; destroyed before df / comm / stream
     std::unique_ptr<MgSwaRingPool>     rings;
     std::vector<std::unique_ptr<MgSlotState>> slots;
     std::vector<uint8_t>               slot_busy;
@@ -446,11 +572,15 @@ struct MuseGlimmerEngine::Impl {
     bool     lmhead_r1_gemv      = false;  // w4a16_mma && !STATOR_NO_MG_LMHEAD_R1_GEMV: R = 1 greedy head on the GEMV
     bool     tree_verify         = false;  // df_on && w4a16_mma && !STATOR_NO_MG_TREE_VERIFY
     bool     profile_on          = false;  // STATOR_MG_PROFILE=1
+    // Wave D routing (latched ONCE in create(); see the file header; cross-checked by tp_check_peer):
+    bool     roce_fuse           = false;  // tp && bf16_ar && !STATOR_NO_MG_ROCE_FUSE: fused AR + res + norms (exact)
+    bool     smart_tree          = false;  // tree_verify && drafter best-first tree (!STATOR_NO_MG_SMART_TREE)
+    bool     prefill_overlap     = false;  // tp && !STATOR_NO_MG_PREFILL_OVERLAP (+ CUDA, ring_cap >= window, aux ok)
     uint32_t xrows               = kRows;  // exact-pass row capacity: kTreeRows with tree_verify, else kRows
     uint64_t graph_captures = 0, graph_launches = 0;
     // STATOR_MG_PROFILE accumulators (ms; reset after every summary line).
     struct Prof {
-        uint64_t steps = 0, tree_steps = 0, tokens = 0, drafts = 0, accepted = 0;
+        uint64_t steps = 0, tree_steps = 0, smart_steps = 0, tokens = 0, drafts = 0, accepted = 0;
         double   draft = 0.0, verify = 0.0, commit = 0.0, ingest = 0.0;
     } prof;
 
@@ -775,12 +905,46 @@ struct MuseGlimmerEngine::Impl {
         return prefill_act(x, D, R, a);
     }
 
-    // Post-sublayer residual + next centered norm + MXF4 quant on the (all-reduced) sc.o: h += post_norm(o),
-    // x = next_norm(h), a->q = quant(x) — BITWISE == mg_centered_rmsnorm_res_add_exact(next_w) + prefill_act.
-    Status prefill_res_norm_act(const uint16_t* post_w, const uint16_t* next_w, uint32_t R, PAct* a) {
-        uint16_t* const h = dptr<uint16_t>(sc.h);
-        uint16_t* const x = dptr<uint16_t>(sc.x);
-        const void*     o = dptr<const void>(sc.o);
+    // Row slices of the buffers a prefill microbatch keeps across streams / blocks: residual h, next-norm output x and
+    // the AllReduce operand o (odt). Every other activation is consumed on the main stream before the next block.
+    uint64_t  o_esz() const noexcept { return odt == DType::F32 ? 4u : 2u; }
+    uint16_t* h_rows(uint32_t r0) const noexcept { return dptr<uint16_t>(sc.h, uint64_t(r0) * D * 2u); }
+    uint16_t* x_rows(uint32_t r0) const noexcept { return dptr<uint16_t>(sc.x, uint64_t(r0) * D * 2u); }
+    void*     o_rows(uint32_t r0) const noexcept { return dptr<void>(sc.o, uint64_t(r0) * D * o_esz()); }
+
+    // Fused elementwise gate + MXF4 quant (prefill_fused_quant, Wave D4): v = attn_gate(a, b) | swiglu(a, b) written IN
+    // PLACE to a (cuBLASLt fallback consumers read out->x) and quantized by the same launch — BITWISE ==
+    // mg_attn_gate_exact / mg_swiglu_exact + prefill_act. Unsupported (nothing enqueued) => exactly that pair.
+    enum class Glu : uint8_t { AttnGate, SwiGlu };
+    Status prefill_glu_act(Glu op, uint16_t* a_io, const uint16_t* b, uint32_t k, uint32_t R, PAct* out) {
+        if (prefill_fused_quant && sc.mxf4.valid()) {
+            out->x = a_io;
+            out->R = R;
+            out->q = kn::MgMxf4Rows{};
+            const Status st =
+                op == Glu::AttnGate
+                    ? kn::mg_attn_gate_mxf4_quant_rows(cs(), a_io, b, R, k, mxf4_terms, dptr<void>(sc.mxf4), sc.mxf4.size,
+                                                       &out->q, a_io)
+                    : kn::mg_swiglu_mxf4_quant_rows(cs(), a_io, b, R, k, mxf4_terms, dptr<void>(sc.mxf4), sc.mxf4.size,
+                                                    &out->q, a_io);
+            if (!unsupported(st)) return st;
+            out->q = kn::MgMxf4Rows{};
+        }
+        if (op == Glu::AttnGate) {
+            MGE_TRY(kn::mg_attn_gate_exact(cs(), a_io, b, a_io, R, k));
+        } else {
+            MGE_TRY(kn::mg_swiglu_exact(cs(), a_io, b, a_io, R, k));
+        }
+        return prefill_act(a_io, k, R, out);
+    }
+
+    // Post-sublayer residual + next centered norm + MXF4 quant on the (all-reduced) sc.o rows [r0, r0 + R):
+    // h += post_norm(o), x = next_norm(h), a->q = quant(x) — BITWISE == mg_centered_rmsnorm_res_add_exact(next_w) +
+    // prefill_act.
+    Status prefill_res_norm_act(const uint16_t* post_w, const uint16_t* next_w, uint32_t r0, uint32_t R, PAct* a) {
+        uint16_t* const h = h_rows(r0);
+        uint16_t* const x = x_rows(r0);
+        const void*     o = o_rows(r0);
         if (prefill_fused_quant && sc.mxf4.valid()) {
             a->x = x;
             a->R = R;
@@ -821,12 +985,50 @@ struct MuseGlimmerEngine::Impl {
         if (bf16_ar) return comm->all_reduce_bf16(sc.o.view(0, uint64_t(R) * D * 2u), size_t(R) * D, *stream);
         return comm->all_reduce_f32(sc.o.view(0, uint64_t(R) * D * 4u), size_t(R) * D, *stream);
     }
+    // Same over sc.o rows [r0, r0 + n) on `on` (prefill overlap: the aux stream).
+    Status allreduce_o_rows(uint32_t r0, uint32_t n, CudaStream& on) {
+        const uint64_t off = uint64_t(r0) * D * o_esz();
+        const uint64_t nb  = uint64_t(n) * D * o_esz();
+        if (bf16_ar) return comm->all_reduce_bf16(sc.o.view(off, nb), size_t(n) * D, on);
+        return comm->all_reduce_f32(sc.o.view(off, nb), size_t(n) * D, on);
+    }
+
+    // Exact passes (decode / linear verify / tree verify): sum of the TP partials in sc.o, then h += post_norm(o) and
+    // x = next_norm(h) (centered post norm; next norm centered or — final norm — standard). roce_fuse (Wave D1): ONE
+    // fused collective, bitwise == the unfused pair; y_discard is safe because nothing reads sc.o afterwards (the next
+    // o_proj / down overwrites it). Unsupported (rollback / d_model / staging slot — decided identically on both ranks
+    // before anything is rung) => allreduce_o + mg_centered_rmsnorm_res_add_exact.
+    Status allreduce_o_res_norm(uint32_t R, const BufferView& post_w, const BufferView& next_w, bool next_centered,
+                                bool y_discard = true) {
+        if (roce_fuse) {
+            const uint64_t    nb = uint64_t(R) * D * 2u;
+            CollectiveResNorm rn{};
+            rn.post_w        = post_w;
+            rn.h_inout       = sc.h.view(0, nb);
+            rn.next_w        = next_w;
+            rn.x_out         = sc.x.view(0, nb);
+            rn.rows          = R;
+            rn.d_model       = D;
+            rn.post_eps      = mc.post_norm_eps;
+            rn.next_eps      = mc.rms_norm_eps;
+            rn.post_centered = true;
+            rn.next_centered = next_centered;
+            rn.y_discard     = y_discard;
+            const Status st  = comm->all_reduce_bf16_res_norm(sc.o.view(0, nb), rn, *stream);
+            if (!unsupported(st)) return st;
+        }
+        MGE_TRY(allreduce_o(R));
+        return kn::mg_centered_rmsnorm_res_add_exact(cs(), dptr<const void>(sc.o), odt, post_w.dev_ptr<const uint16_t>(),
+                                                     dptr<uint16_t>(sc.h), R, D, mc.post_norm_eps,
+                                                     next_w.dev_ptr<const uint16_t>(), dptr<uint16_t>(sc.x),
+                                                     mc.rms_norm_eps, next_centered);
+    }
 
     // DFlash-2 tap export: post-layer residual h of the drafter's tap layers -> sc.taps[r, t * D + c] (the fc input
-    // column order). No-op while spec is off.
-    Status tap_hook(uint32_t l, uint32_t R) {
+    // column order), rows [r0, r0 + R) of the pass. No-op while spec is off.
+    Status tap_hook(uint32_t l, uint32_t R, uint32_t r0 = 0) {
         if (!taps_on || !sc.taps.valid() || l >= df_tap_slot.size() || df_tap_slot[l] < 0) return Status::Ok();
-        return kn::mg_df_capture_tap_exact(cs(), dptr<const uint16_t>(sc.h), dptr<uint16_t>(sc.taps), R, D,
+        return kn::mg_df_capture_tap_exact(cs(), h_rows(r0), dptr<uint16_t>(sc.taps, uint64_t(r0) * df_T * D * 2u), R, D,
                                            static_cast<uint32_t>(df_tap_slot[l]), df_T);
     }
 
@@ -839,15 +1041,182 @@ struct MuseGlimmerEngine::Impl {
         return dptr<uint16_t>(which == 0u ? sc.spec_fk : sc.spec_fv, uint64_t(fi) * kTreeRows * KDl * 2u);
     }
 
+    // ---- prefill chunk blocks (rows [r0, r0 + n) of the chunk at positions pos0 + r0 ..; main stream) --------------
+    // Attention block: q | k | v | gate of ax -> QK norm + RoPE -> KV write / attention (Full: pool write BEFORE the
+    // attention; SWA: ring write AFTER it) -> fused attn gate + quant -> o_proj into sc.o rows [r0, r0 + n).
+    Status prefill_attn_block(uint32_t slot, uint32_t l, uint32_t r0, uint32_t n, int32_t pos0, const PAct& ax) {
+        const cudaStream_t    s   = cs();
+        const MgLayerWeights& lw  = w->layers[l];
+        const int32_t         p0  = pos0 + static_cast<int32_t>(r0);
+        uint16_t* const       q   = dptr<uint16_t>(sc.q);
+        uint16_t* const       k   = dptr<uint16_t>(sc.k);
+        uint16_t* const       v   = dptr<uint16_t>(sc.v);
+        uint16_t* const       g   = dptr<uint16_t>(sc.g);
+        uint16_t* const       at  = dptr<uint16_t>(sc.attn);
+        const float*          inv = rope_any ? dptr<const float>(sc.inv_freq) : nullptr;
+        MGE_TRY(prefill_linear(ax, lw.q, q, DType::BF16));
+        MGE_TRY(prefill_linear(ax, lw.k, k, DType::BF16));
+        MGE_TRY(prefill_linear(ax, lw.v, v, DType::BF16));
+        MGE_TRY(prefill_linear(ax, lw.gate, g, DType::BF16));
+        const bool rope = mc.uses_rope(l);
+        MGE_TRY(kn::mg_qk_norm_rope_exact(s, q, k, q, k, rope ? inv : nullptr, n, Hql, Hkvl, head_dim, nullptr, p0, rope,
+                                          mc.qk_scale_factor, 1.0f, mc.rms_norm_eps));
+        if (mc.is_full(l)) {
+            const kn::MgPagedKv kv = paged(static_cast<uint32_t>(mc.full_index[l]), slot);
+            MGE_TRY(kn::mg_paged_kv_write_exact(s, k, v, kv, n, Hkvl, head_dim, nullptr, p0));
+            MGE_TRY(kn::mg_prefill_full_attn_or_gqa(s, q, kv, at, n, p0, Hql, Hkvl, head_dim, gqa_prefill_attn, sm_scale));
+        } else {
+            const MgSlotState& st = *slots[slot];
+            const uint32_t     si = static_cast<uint32_t>(mc.swa_index[l]);
+            uint16_t*          kr = st.plane(si, 0).dev_ptr<uint16_t>();
+            uint16_t*          vr = st.plane(si, 1).dev_ptr<uint16_t>();
+            // NOTE argument order: use_gqa comes BEFORE window / softmax_scale.
+            MGE_TRY(kn::mg_prefill_swa_attn_or_gqa(s, q, k, v, kr, vr, at, n, p0, Hql, Hkvl, head_dim, cap,
+                                                   gqa_prefill_attn, win, sm_scale));
+            // Commit AFTER attention (SWA ring protocol).
+            MGE_TRY(kn::mg_swa_kv_write_exact(s, k, v, kr, vr, n, Hkvl, head_dim, cap, nullptr, p0));
+        }
+        PAct aa;
+        MGE_TRY(prefill_glu_act(Glu::AttnGate, at, g, QDl, n, &aa));
+        return prefill_linear(aa, lw.o, o_rows(r0), odt);
+    }
+    // MLP block (after the attention AllReduce of rows r0..): post_attn residual + pre_ff norm + quant -> mlp gate / up
+    // -> fused SwiGLU + quant -> mlp_down into sc.o rows [r0, r0 + n).
+    Status prefill_mlp_block(uint32_t l, uint32_t r0, uint32_t n) {
+        const MgLayerWeights& lw  = w->layers[l];
+        uint16_t* const       mgp = dptr<uint16_t>(sc.mg);
+        uint16_t* const       mup = dptr<uint16_t>(sc.mu);
+        PAct                  am;  // x quantized ONCE for mlp gate / up (fused with the post_attn residual + pre_ff norm)
+        MGE_TRY(prefill_res_norm_act(lw.post_attn_norm.dev_ptr<const uint16_t>(), lw.pre_ff_norm.dev_ptr<const uint16_t>(),
+                                     r0, n, &am));
+        MGE_TRY(prefill_linear(am, lw.mlp_gate, mgp, DType::BF16));
+        MGE_TRY(prefill_linear(am, lw.mlp_up, mup, DType::BF16));
+        PAct ad;
+        MGE_TRY(prefill_glu_act(Glu::SwiGlu, mgp, mup, Il, n, &ad));
+        return prefill_linear(ad, lw.mlp_down, o_rows(r0), odt);
+    }
+    // Layer tail (after the mlp AllReduce): post_ff residual + next input_layernorm + quant into *ax (non-final layer)
+    // or the final standard norm (x * w) into x rows; then the drafter taps of rows [r0, r0 + n).
+    Status prefill_layer_tail(uint32_t l, uint32_t r0, uint32_t n, PAct* ax) {
+        const MgLayerWeights& lw = w->layers[l];
+        if (l + 1u < L) {
+            MGE_TRY(prefill_res_norm_act(lw.post_ff_norm.dev_ptr<const uint16_t>(),
+                                         w->layers[l + 1u].input_norm.dev_ptr<const uint16_t>(), r0, n, ax));
+        } else {
+            MGE_TRY(kn::mg_centered_rmsnorm_res_add_exact(cs(), o_rows(r0), odt, lw.post_ff_norm.dev_ptr<const uint16_t>(),
+                                                          h_rows(r0), n, D, mc.post_norm_eps,
+                                                          w->final_norm.dev_ptr<const uint16_t>(), x_rows(r0),
+                                                          mc.rms_norm_eps, false));
+        }
+        return tap_hook(l, n, r0);
+    }
+
+    // Prefill chunk of R rows at host position pos0 (MXF4 / cuBLASLt GEMMs + flash prefill attention).
+    Status enqueue_prefill(uint32_t slot, uint32_t R, int32_t pos0) {
+        MGE_TRY(kn::mg_embed_nvfp4_exact(cs(), dptr<const int32_t>(sc.pids), w4(w->embed), h_rows(0), R, 0, true,
+                                         mc.rms_norm_eps));
+        uint32_t mb0 = 0;
+        if (overlap_split(R, &mb0)) return enqueue_prefill_overlap(slot, R, mb0, pos0);
+        // ax = x quantized ONCE for q / k / v / gate — produced by the (fused) norm + quant before layer 0 and by the
+        // (fused) post_ff residual + next input_layernorm + quant at the end of every non-final layer.
+        PAct ax;
+        MGE_TRY(prefill_norm_act(h_rows(0), w->layers[0].input_norm.dev_ptr<const uint16_t>(), x_rows(0), R, &ax));
+        for (uint32_t l = 0; l < L; ++l) {
+            MGE_TRY(prefill_attn_block(slot, l, 0u, R, pos0, ax));
+            MGE_TRY(allreduce_o(R));
+            MGE_TRY(prefill_mlp_block(l, 0u, R));
+            MGE_TRY(allreduce_o(R));
+            MGE_TRY(prefill_layer_tail(l, 0u, R, &ax));
+        }
+        return Status::Ok();
+    }
+
+    // Microbatch split of a prefill chunk (prefill_overlap): mb0 = floor(R / 2) rounded down to kOverlapAlign rows, both
+    // microbatches >= kOverlapAlign. A pure function of R => both TP ranks split (and sequence collectives) identically.
+    bool overlap_split(uint32_t R, uint32_t* mb0) const noexcept {
+        if (!prefill_overlap || !ovl.ready() || R < kOverlapMinRows) return false;
+        const uint32_t m = (R / 2u) / kOverlapAlign * kOverlapAlign;
+        if (m < kOverlapAlign || R - m < kOverlapAlign) return false;
+        *mb0 = m;
+        return true;
+    }
+
+    // TP = 2 two-microbatch prefill (rows [0, mb0) = mb 0, [mb0, R) = mb 1). EVERY compute block runs on the MAIN stream
+    // M in causal order (mb 1's attention after mb 0's KV write: SWA rings are written after attention, the Full pool
+    // before it — both precede mb 1 in M's program order), and EVERY o_proj / mlp_down AllReduce runs on the AUX stream A
+    // in ONE fixed order per layer: attn(0), attn(1), ffn(0), ffn(1) — identical on both ranks, one communicator used
+    // from one stream at a time (fork: A waits for M's earlier collectives; join: M waits for A on every exit).
+    // Event DAG per layer l (row-sliced o / h / x; q / k / v / g / attn / mg / mu / sc.mxf4 / GEMM scratch stay on M):
+    //   M: pre(l, 0) -> attn(l, 0) -> rec O0          A: wait O0 -> AR_attn(0) -> rec A0
+    //   M: pre(l, 1) -> attn(l, 1) -> rec O1          A: wait O1 -> AR_attn(1) -> rec A1
+    //   M: wait A0 -> mlp(l, 0) -> rec F0             A: wait F0 -> AR_ffn(0)  -> rec G0
+    //   M: wait A1 -> mlp(l, 1) -> rec F1             A: wait F1 -> AR_ffn(1)  -> rec G1
+    //   pre(0, b) = input norm + quant of mb b; pre(l > 0, b) = M: wait G_b -> layer l - 1 tail of mb b (post_ff residual
+    //   + next norm + quant + taps); after the last layer M waits G_b -> final norm + taps of mb b.
+    // Overlap: AR_attn(0) || attn(1); AR_attn(1) || mlp(0); AR_ffn(0) || mlp(1); AR_ffn(1) || pre + attn of the next mb 0.
+    // Hazards: A reads / writes o[mb b] only after M's producer of it (O_b / F_b); M overwrites o[mb b] (o_proj / down) or
+    // reads it (residual) only after A's previous AR of it (G_b in pre, A_b before mlp). Every wait is enqueued after
+    // its record (cudaStreamWaitEvent binds the latest record), so re-recording the events per layer is safe.
+    // NOT bitwise == the single-pass chunk: mb 1 reads mb 0's keys from the ring / pool instead of the chunk tiles (other
+    // flash accumulation order) — deterministic and identical on both ranks. Rollback STATOR_NO_MG_PREFILL_OVERLAP=1.
+    Status enqueue_prefill_overlap(uint32_t slot, uint32_t R, uint32_t mb0, int32_t pos0) {
+        using PO = PrefillOverlap;
+        CudaStream& M = *stream;
+        CudaStream& A = *ovl.aux;
+        // Join on EVERY exit (also errors): the main stream's synchronize() then covers all aux work.
+        struct Join {
+            PrefillOverlap& o;
+            CudaStream&     m;
+            ~Join() {
+                if (o.record(PO::kEvJoin, *o.aux).ok()) (void)o.wait(m, PO::kEvJoin);
+            }
+        } join{ovl, M};
+        MGE_TRY(ovl.record(PO::kEvFork, M));
+        MGE_TRY(ovl.wait(A, PO::kEvFork));
+        const uint32_t r0s[2] = {0u, mb0};
+        const uint32_t ns[2]  = {mb0, R - mb0};
+        PAct           ax;
+        for (uint32_t l = 0; l < L; ++l) {
+            for (uint32_t b = 0; b < 2u; ++b) {
+                if (l == 0u) {
+                    MGE_TRY(prefill_norm_act(h_rows(r0s[b]), w->layers[0].input_norm.dev_ptr<const uint16_t>(),
+                                             x_rows(r0s[b]), ns[b], &ax));
+                } else {
+                    MGE_TRY(ovl.wait(M, PO::kEvG + b));
+                    MGE_TRY(prefill_layer_tail(l - 1u, r0s[b], ns[b], &ax));
+                }
+                MGE_TRY(prefill_attn_block(slot, l, r0s[b], ns[b], pos0, ax));
+                MGE_TRY(ovl.record(PO::kEvO + b, M));
+                MGE_TRY(ovl.wait(A, PO::kEvO + b));
+                MGE_TRY(allreduce_o_rows(r0s[b], ns[b], A));
+                MGE_TRY(ovl.record(PO::kEvA + b, A));
+            }
+            for (uint32_t b = 0; b < 2u; ++b) {
+                MGE_TRY(ovl.wait(M, PO::kEvA + b));
+                MGE_TRY(prefill_mlp_block(l, r0s[b], ns[b]));
+                MGE_TRY(ovl.record(PO::kEvF + b, M));
+                MGE_TRY(ovl.wait(A, PO::kEvF + b));
+                MGE_TRY(allreduce_o_rows(r0s[b], ns[b], A));
+                MGE_TRY(ovl.record(PO::kEvG + b, A));
+            }
+        }
+        for (uint32_t b = 0; b < 2u; ++b) {
+            MGE_TRY(ovl.wait(M, PO::kEvG + b));
+            MGE_TRY(prefill_layer_tail(L - 1u, r0s[b], ns[b], &ax));
+        }
+        return Status::Ok();
+    }
+
     // All layers of one pass. exact: R <= 16 rows, positions from the device step block (d_meta) — capture-safe.
-    // !exact: prefill chunk of R rows at host position pos0 (mg_mma GEMM + flash prefill attention).
+    // !exact: prefill chunk of R rows at host position pos0 (enqueue_prefill).
     // defer (DFlash-2 verify, exact only): SWA layers keep their step K / V in spec_kv(., si) and do NOT write the
     // rings; run_spec_commit writes the accepted rows afterwards (rows-exact: attention reads the same bits).
     Status enqueue_layers(uint32_t slot, uint32_t R, bool exact, int32_t pos0, bool defer = false) {
+        if (!exact) return enqueue_prefill(slot, R, pos0);
         const cudaStream_t s = cs();
-        const kn::MgStepMetaDev* dm = exact ? dptr<const kn::MgStepMetaDev>(sc.step) : nullptr;
-        const int32_t* ids = exact ? dptr<const int32_t>(sc.step, offsetof(StepIn, ids)) : dptr<const int32_t>(sc.pids);
-        const int32_t p0 = exact ? 0 : pos0;
+        const kn::MgStepMetaDev* dm = dptr<const kn::MgStepMetaDev>(sc.step);
+        const int32_t* ids = dptr<const int32_t>(sc.step, offsetof(StepIn, ids));
+        const int32_t p0 = 0;
         uint16_t* h = dptr<uint16_t>(sc.h);
         uint16_t* x = dptr<uint16_t>(sc.x);
         uint16_t* q = dptr<uint16_t>(sc.q);
@@ -861,97 +1230,44 @@ struct MuseGlimmerEngine::Impl {
         float* part = dptr<float>(sc.partial);
         const uint64_t pbytes = sc.partial.size;
         const float* inv = rope_any ? dptr<const float>(sc.inv_freq) : nullptr;
-        const float eps = mc.rms_norm_eps, peps = mc.post_norm_eps;
+        const float eps = mc.rms_norm_eps;
 
         MGE_TRY(kn::mg_embed_nvfp4_exact(s, ids, w4(w->embed), h, R, 0, true, eps));
-        // !exact: ax = x quantized ONCE for q / k / v / gate — produced by the (fused) norm + quant before layer 0 and
-        // by the (fused) post_ff residual + next input_layernorm + quant at the end of every non-final layer.
-        PAct ax;
-        if (exact) {
-            MGE_TRY(kn::mg_centered_rmsnorm_exact(s, h, w->layers[0].input_norm.dev_ptr<const uint16_t>(), x, R, D, eps));
-        } else {
-            MGE_TRY(prefill_norm_act(h, w->layers[0].input_norm.dev_ptr<const uint16_t>(), x, R, &ax));
-        }
+        MGE_TRY(kn::mg_centered_rmsnorm_exact(s, h, w->layers[0].input_norm.dev_ptr<const uint16_t>(), x, R, D, eps));
         for (uint32_t l = 0; l < L; ++l) {
             const MgLayerWeights& lw = w->layers[l];
-            const bool swa_defer = defer && exact && !mc.is_full(l);
+            const bool swa_defer = defer && !mc.is_full(l);
             uint16_t* const k = swa_defer ? spec_kv(0u, static_cast<uint32_t>(mc.swa_index[l])) : k_step;
             uint16_t* const v = swa_defer ? spec_kv(1u, static_cast<uint32_t>(mc.swa_index[l])) : v_step;
-            if (exact) {
-                MGE_TRY(exact_qkvg(x, lw, q, k, v, g, R));
-            } else {
-                MGE_TRY(prefill_linear(ax, lw.q, q, DType::BF16));
-                MGE_TRY(prefill_linear(ax, lw.k, k, DType::BF16));
-                MGE_TRY(prefill_linear(ax, lw.v, v, DType::BF16));
-                MGE_TRY(prefill_linear(ax, lw.gate, g, DType::BF16));
-            }
+            MGE_TRY(exact_qkvg(x, lw, q, k, v, g, R));
             const bool rope = mc.uses_rope(l);
             MGE_TRY(kn::mg_qk_norm_rope_exact(s, q, k, q, k, rope ? inv : nullptr, R, Hql, Hkvl, head_dim, dm, p0, rope,
                                               mc.qk_scale_factor, 1.0f, eps));
             if (mc.is_full(l)) {
                 const kn::MgPagedKv kv = paged(static_cast<uint32_t>(mc.full_index[l]), slot);
                 MGE_TRY(kn::mg_paged_kv_write_exact(s, k, v, kv, R, Hkvl, head_dim, dm, p0));
-                if (exact) {
-                    MGE_TRY(kn::mg_full_attn_exact(s, q, kv, at, part, pbytes, R, Hql, Hkvl, head_dim, dm, p0, sm_scale));
-                } else {
-                    MGE_TRY(kn::mg_prefill_full_attn_or_gqa(s, q, kv, at, R, p0, Hql, Hkvl, head_dim, gqa_prefill_attn,
-                                                            sm_scale));
-                }
+                MGE_TRY(kn::mg_full_attn_exact(s, q, kv, at, part, pbytes, R, Hql, Hkvl, head_dim, dm, p0, sm_scale));
             } else {
                 const MgSlotState& st = *slots[slot];
                 const uint32_t si = static_cast<uint32_t>(mc.swa_index[l]);
                 uint16_t* kr = st.plane(si, 0).dev_ptr<uint16_t>();
                 uint16_t* vr = st.plane(si, 1).dev_ptr<uint16_t>();
-                if (exact) {
-                    MGE_TRY(kn::mg_swa_attn_exact(s, q, k, v, kr, vr, at, part, pbytes, R, Hql, Hkvl, head_dim, cap, win,
-                                                  dm, p0, sm_scale));
-                } else {
-                    // NOTE argument order: use_gqa comes BEFORE window / softmax_scale.
-                    MGE_TRY(kn::mg_prefill_swa_attn_or_gqa(s, q, k, v, kr, vr, at, R, p0, Hql, Hkvl, head_dim, cap,
-                                                           gqa_prefill_attn, win, sm_scale));
-                }
+                MGE_TRY(kn::mg_swa_attn_exact(s, q, k, v, kr, vr, at, part, pbytes, R, Hql, Hkvl, head_dim, cap, win, dm,
+                                              p0, sm_scale));
                 // Commit AFTER attention (SWA ring protocol). DFlash-2 verify defers it to run_spec_commit (accepted
                 // rows only).
                 if (!swa_defer) MGE_TRY(kn::mg_swa_kv_write_exact(s, k, v, kr, vr, R, Hkvl, head_dim, cap, dm, p0));
             }
             MGE_TRY(kn::mg_attn_gate_exact(s, at, g, at, R, QDl));
-            if (exact) {
-                MGE_TRY(exact_linear(at, lw.o, o, odt, R));
-            } else {
-                PAct aa;
-                MGE_TRY(prefill_act(at, QDl, R, &aa));
-                MGE_TRY(prefill_linear(aa, lw.o, o, odt));
-            }
-            MGE_TRY(allreduce_o(R));
-            if (exact) {
-                MGE_TRY(kn::mg_centered_rmsnorm_res_add_exact(s, o, odt, lw.post_attn_norm.dev_ptr<const uint16_t>(), h,
-                                                              R, D, peps, lw.pre_ff_norm.dev_ptr<const uint16_t>(), x,
-                                                              eps, true));
-                MGE_TRY(exact_gate_up(x, lw, mgp, mup, R));
-                MGE_TRY(exact_linear(mgp, lw.mlp_down, o, odt, R));
-            } else {
-                PAct am;  // x quantized ONCE for mlp gate / up (fused with the post_attn residual + pre_ff norm)
-                MGE_TRY(prefill_res_norm_act(lw.post_attn_norm.dev_ptr<const uint16_t>(),
-                                             lw.pre_ff_norm.dev_ptr<const uint16_t>(), R, &am));
-                MGE_TRY(prefill_linear(am, lw.mlp_gate, mgp, DType::BF16));
-                MGE_TRY(prefill_linear(am, lw.mlp_up, mup, DType::BF16));
-                MGE_TRY(kn::mg_swiglu_exact(s, mgp, mup, mgp, R, Il));
-                PAct ad;
-                MGE_TRY(prefill_act(mgp, Il, R, &ad));
-                MGE_TRY(prefill_linear(ad, lw.mlp_down, o, odt));
-            }
-            MGE_TRY(allreduce_o(R));
-            const bool last = l + 1u == L;
-            const uint16_t* next_w = last ? w->final_norm.dev_ptr<const uint16_t>()
-                                          : w->layers[l + 1u].input_norm.dev_ptr<const uint16_t>();
-            if (!exact && !last) {
-                // Prefill: post_ff residual + next input_layernorm + quant of the next layer's q / k / v / gate input.
-                MGE_TRY(prefill_res_norm_act(lw.post_ff_norm.dev_ptr<const uint16_t>(), next_w, R, &ax));
-            } else {
-                // Fused next norm: next layer's centered input_layernorm, or the final standard norm (x * w).
-                MGE_TRY(kn::mg_centered_rmsnorm_res_add_exact(s, o, odt, lw.post_ff_norm.dev_ptr<const uint16_t>(), h, R,
-                                                              D, peps, next_w, x, eps, !last));
-            }
+            MGE_TRY(exact_linear(at, lw.o, o, odt, R));
+            // AR + post_attn residual + pre_ff norm (D1: one fused collective under roce_fuse).
+            MGE_TRY(allreduce_o_res_norm(R, lw.post_attn_norm, lw.pre_ff_norm, true));
+            MGE_TRY(exact_gate_up(x, lw, mgp, mup, R));
+            MGE_TRY(exact_linear(mgp, lw.mlp_down, o, odt, R));
+            // AR + post_ff residual + next layer's centered input_layernorm, or the final standard norm (x * w).
+            const bool       last   = l + 1u == L;
+            const BufferView next_w = last ? w->final_norm : w->layers[l + 1u].input_norm;
+            MGE_TRY(allreduce_o_res_norm(R, lw.post_ff_norm, next_w, !last));
             MGE_TRY(tap_hook(l, R));
         }
         return Status::Ok();
@@ -1118,9 +1434,8 @@ struct MuseGlimmerEngine::Impl {
     // =================================================================================================================
     // Multi-branch DFlash-2 tree verify (tree_verify; R = tree.n_nodes <= 32 rows, T = 0 greedy head only)
     // =================================================================================================================
-    const kn::MgStepMetaDev* tree_half(uint32_t hf) const noexcept {
-        return dptr<const kn::MgStepMetaDev>(sc.tree, offsetof(TreeIn, half) + uint64_t(hf) * sizeof(kn::MgStepMetaDev));
-    }
+    // TreeIn::half[] (MgStepMetaDev images of rows [0, 16) / [16, 32)) is still uploaded but no longer read: the single
+    // mg_tree_qk_norm_rope_exact (D3d) takes node_pos from the tree metadata (bitwise == the two half-meta calls).
     const MgTreeMetaDev* tree_meta() const noexcept { return dptr<const MgTreeMetaDev>(sc.tree, offsetof(TreeIn, tree)); }
 
     // Stages the TreeIn block (acc != nullptr: the accepted path as n_commit / commit_nodes) and uploads it with ONE
@@ -1147,9 +1462,10 @@ struct MuseGlimmerEngine::Impl {
 
     // ONE target pass over the R tree rows (order: kernels/mg_tree_attn_exact.hpp):
     //   embed(tree ids) -> per layer: q | k | v | gate of ALL R rows in ONE (dual-m16) launch -> QK norm + RoPE at
-    //   node_pos (MgStepMetaDev halves: rows [0, 16) and [16, R)) -> tree-masked attention over committed history +
-    //   the row's root path (step K / V kept in spec_kv / spec_fkv; NO ring / pool write) -> gate -> o_proj (r16) -> AR
-    //   -> residual + pre_ff norm -> gate_up_swiglu -> down (r16) -> AR -> residual + next norm -> taps; greedy head
+    //   node_pos (ONE launch over all R rows) -> tree-masked attention over committed history + the row's root path
+    //   with the output gate fused (step K / V kept in spec_kv / spec_fkv; NO ring / pool write) -> o_proj (r16) -> AR
+    //   + residual + pre_ff norm (fused under roce_fuse) -> gate_up_swiglu -> down (r16) -> AR + residual + next norm
+    //   -> taps; greedy head
     //   over all R rows. Embed / norms / gate / residual / argmax / taps are meta-free row-wise kernels (<= 16384 rows)
     //   and every launcher is rows-exact => tree row r == a sequential 1-row decode along r's path, bitwise.
     Status enqueue_tree_verify(uint32_t slot, uint32_t R) {
@@ -1167,7 +1483,7 @@ struct MuseGlimmerEngine::Impl {
         float*               part = dptr<float>(sc.partial);  // non-null: the same split-KV mode as decode / linear verify
         const uint64_t       pbytes = sc.partial.size;
         const float*         inv    = rope_any ? dptr<const float>(sc.inv_freq) : nullptr;
-        const float          eps = mc.rms_norm_eps, peps = mc.post_norm_eps;
+        const float          eps    = mc.rms_norm_eps;
 
         MGE_TRY(kn::mg_embed_nvfp4_exact(s, ids, w4(w->embed), h, R, 0, true, eps));
         MGE_TRY(kn::mg_centered_rmsnorm_exact(s, h, w->layers[0].input_norm.dev_ptr<const uint16_t>(), x, R, D, eps));
@@ -1179,35 +1495,26 @@ struct MuseGlimmerEngine::Impl {
             uint16_t* const       v    = full ? spec_fkv(1u, li) : spec_kv(1u, li);
             MGE_TRY(exact_qkvg(x, lw, q, k, v, g, R));
             const bool rope = mc.uses_rope(l);
-            for (uint32_t r0 = 0; r0 < R; r0 += kRows) {
-                const uint32_t  m  = std::min(kRows, R - r0);
-                uint16_t* const qh = q + uint64_t(r0) * QDl;
-                uint16_t* const kh = k + uint64_t(r0) * KDl;
-                MGE_TRY(kn::mg_qk_norm_rope_exact(s, qh, kh, qh, kh, rope ? inv : nullptr, m, Hql, Hkvl, head_dim,
-                                                  tree_half(r0 / kRows), 0, rope, mc.qk_scale_factor, 1.0f, eps));
-            }
+            // D3d: ONE launch over all R rows at node_pos (bitwise == the two 16-row half-meta calls).
+            MGE_TRY(kn::mg_tree_qk_norm_rope_exact(s, q, k, q, k, rope ? inv : nullptr, R, Hql, Hkvl, head_dim, tm, rope,
+                                                   mc.qk_scale_factor, 1.0f, eps));
+            // Output gate fused into the tree attentions (gate_bf16 = g; bitwise == attention + mg_attn_gate_exact).
             if (full) {
                 MGE_TRY(kn::mg_full_attn_tree_exact(s, q, k, v, paged(li, slot), at, part, pbytes, R, Hql, Hkvl, head_dim,
-                                                    tm, sm_scale));
+                                                    tm, sm_scale, g));
             } else {
                 const MgSlotState& st = *slots[slot];
                 MGE_TRY(kn::mg_swa_attn_tree_exact(s, q, k, v, st.plane(li, 0).dev_ptr<uint16_t>(),
                                                    st.plane(li, 1).dev_ptr<uint16_t>(), at, part, pbytes, R, Hql, Hkvl,
-                                                   head_dim, cap, win, tm, sm_scale));
+                                                   head_dim, cap, win, tm, sm_scale, g));
             }
-            MGE_TRY(kn::mg_attn_gate_exact(s, at, g, at, R, QDl));
             MGE_TRY(exact_linear(at, lw.o, o, odt, R));
-            MGE_TRY(allreduce_o(R));
-            MGE_TRY(kn::mg_centered_rmsnorm_res_add_exact(s, o, odt, lw.post_attn_norm.dev_ptr<const uint16_t>(), h, R, D,
-                                                          peps, lw.pre_ff_norm.dev_ptr<const uint16_t>(), x, eps, true));
+            MGE_TRY(allreduce_o_res_norm(R, lw.post_attn_norm, lw.pre_ff_norm, true));
             MGE_TRY(exact_gate_up(x, lw, mgp, mup, R));
             MGE_TRY(exact_linear(mgp, lw.mlp_down, o, odt, R));
-            MGE_TRY(allreduce_o(R));
-            const bool      last   = l + 1u == L;
-            const uint16_t* next_w = last ? w->final_norm.dev_ptr<const uint16_t>()
-                                          : w->layers[l + 1u].input_norm.dev_ptr<const uint16_t>();
-            MGE_TRY(kn::mg_centered_rmsnorm_res_add_exact(s, o, odt, lw.post_ff_norm.dev_ptr<const uint16_t>(), h, R, D,
-                                                          peps, next_w, x, eps, !last));
+            const bool       last   = l + 1u == L;
+            const BufferView next_w = last ? w->final_norm : w->layers[l + 1u].input_norm;
+            MGE_TRY(allreduce_o_res_norm(R, lw.post_ff_norm, next_w, !last));
             MGE_TRY(tap_hook(l, R));
         }
         return enqueue_head_greedy(0, R);
@@ -1267,9 +1574,10 @@ struct MuseGlimmerEngine::Impl {
         return run_tree_graph(kTreeStepCommit, slot, R, [this, slot, R]() { return enqueue_tree_commit(slot, R); });
     }
 
-    // df->ingest reads tap rows [0, n): move the accepted path's rows there (row j <- row path[j]). Alternates are
-    // leaves, so at most the LAST accepted node is off the main chain (main-chain node j == row j); path[j] >= j, so an
-    // ascending in-place copy never reads a row it already overwrote.
+    // df->ingest reads tap rows [0, n): move the accepted path's rows there (row j <- row path[j]). Both tree builders
+    // number nodes in strict topological order (parent < child), so path[] is strictly increasing from path[0] = 0 =>
+    // path[j] >= j and path[j] > every row < j already written: an ascending in-place copy never reads a row it
+    // overwrote (chain + alternates trees AND general smart trees).
     Status compact_tree_taps(const int32_t* path, uint32_t n) {
         if (!taps_on || !sc.taps.valid()) return Status::Ok();
         const uint64_t rb = uint64_t(df_T) * D * 2u;
@@ -1284,9 +1592,10 @@ struct MuseGlimmerEngine::Impl {
     void prof_report() {
         const double n = prof.steps > 0u ? double(prof.steps) : 1.0;
         std::fprintf(stderr,
-                     "[muse_glimmer prof] rank %u: %llu spec steps (%llu tree) draft %.3f verify %.3f commit %.3f ingest "
-                     "%.3f ms/step | %.2f tok/step, %.1f%% drafts accepted\n",
+                     "[muse_glimmer prof] rank %u: %llu spec steps (%llu tree, %llu smart) draft %.3f verify %.3f commit "
+                     "%.3f ingest %.3f ms/step | %.2f tok/step, %.1f%% drafts accepted\n",
                      rank, static_cast<unsigned long long>(prof.steps), static_cast<unsigned long long>(prof.tree_steps),
+                     static_cast<unsigned long long>(prof.smart_steps),
                      prof.draft / n, prof.verify / n, prof.commit / n, prof.ingest / n, double(prof.tokens) / n,
                      prof.drafts > 0u ? 100.0 * double(prof.accepted) / double(prof.drafts) : 0.0);
         prof = Prof{};
@@ -1608,6 +1917,10 @@ struct MuseGlimmerEngine::Impl {
         if (!tp) return Status::Ok();
         return comm->broadcast_bytes(wire, sizeof(*wire));
     }
+    Status bcast_tree(TpTreeWire* wire) {
+        if (!tp) return Status::Ok();
+        return comm->broadcast_bytes(wire, sizeof(*wire));
+    }
 
     // TP = 2 status agreement: every rank contributes {magic, ok} to ONE tiny all-gather and learns whether ALL ranks
     // succeeded, so a failure on only one rank (e.g. rank 1's drafter step) can never leave the peer alone inside the
@@ -1731,6 +2044,7 @@ struct MuseGlimmerEngine::Impl {
         int32_t    draft[kMgDfMaxBlock] = {};
         int32_t    alts[kMgDfMaxBlock];  // runner-up per chain position (tree verify), -1 = none
         std::fill(std::begin(alts), std::end(alts), int32_t{-1});
+        TpTreeWire tw{};                 // smart tree (D2): rank 0's drafter tree, adopted by both ranks
         if (from_suffix) {
             k = plan.aux;
             for (uint32_t i = 0; i < k; ++i) draft[i] = plan.ids[i];
@@ -1745,6 +2059,24 @@ struct MuseGlimmerEngine::Impl {
                 pw.ext[i] = prop.alt_ids[i];
             }
             MGE_TRY(bcast_wire(&pw));
+            // Smart tree (D2): fixed 272 B record, sent iff smart_tree && T = 0 (drafter proposal) — the same condition
+            // on both ranks (smart_tree cross-checked at create, sampling from the shared request), also when rank 0's
+            // propose failed (n_nodes 0), so the broadcast sequence never diverges.
+            if (smart_tree && greedy) {
+                tw.magic = kTpMagic;
+                std::fill(std::begin(tw.ids), std::end(tw.ids), int32_t{-1});
+                std::fill(std::begin(tw.parents), std::end(tw.parents), int32_t{-1});
+                if (!tp_follower() && ps.ok() && prop.has_tree && prop.tree_n_nodes >= 2u &&
+                    prop.tree_n_nodes <= kTreeRows) {
+                    tw.n_nodes   = prop.tree_n_nodes;
+                    tw.max_depth = prop.tree_max_depth;
+                    for (uint32_t i = 0; i < prop.tree_n_nodes; ++i) {
+                        tw.ids[i]     = prop.tree_ids[i];
+                        tw.parents[i] = prop.tree_parents[i];
+                    }
+                }
+                MGE_TRY(bcast_tree(&tw));
+            }
             // NOT redundant (kept on purpose): the broadcast above only carries rank 0's status to rank 1. Rank 1's
             // propose can fail on its own AFTER the drafter's collectives completed (its D2H / synchronize, a local
             // launch error), and without this agreement rank 1 would return while rank 0 enters the verify's AllReduce
@@ -1775,14 +2107,31 @@ struct MuseGlimmerEngine::Impl {
         // hold the same tree (and a build rejection is just as deterministic => both take the linear verify). The
         // drafter's alt_probs stay rank-local and are not used: with R <= 32 the node budget (31 - k >= 16) never
         // binds, so there is nothing to rank. Out-of-vocab / duplicate alternates are dropped by mg_tree_build.
+        // Smart tree (D2): the drafter's best-first general tree from the TpTreeWire (wire data only => identical on both
+        // ranks), used when it builds, is no deeper than k (so open_verify(k + 1) / max_emit k + 1 / the outcome checks
+        // below hold unchanged; mg_tree_accept_greedy caps at max_depth + 1) and actually branches; otherwise the Wave C
+        // chain + alternates tree below.
         MgSpecTree tree{};
-        bool       use_tree = false;
+        bool       use_tree  = false;
+        bool       use_smart = false;
         if (tree_verify && greedy && !from_suffix) {
             MgTreeBuildOptions bo{};
             bo.max_nodes = kTreeRows;
             bo.vocab     = V;
-            use_tree     = mg_tree_build(anchor, draft, k, alts, nullptr, static_cast<int32_t>(P), &tree, bo).ok() &&
-                       tree.n_alt > 0u && tree.k == k;
+            if (smart_tree && tw.magic == kTpMagic && tw.n_nodes >= 2u && tw.n_nodes <= kTreeRows &&
+                tw.max_depth >= 1u && tw.max_depth <= k) {
+                MgSpecTree gt{};
+                if (mg_tree_build_general(anchor, tw.n_nodes, tw.ids, tw.parents, static_cast<int32_t>(P), &gt, bo).ok() &&
+                    gt.max_depth >= 1u && gt.max_depth <= k && gt.k == gt.max_depth && gt.n_nodes > gt.max_depth + 1u) {
+                    tree      = gt;
+                    use_tree  = true;
+                    use_smart = true;
+                }
+            }
+            if (!use_tree) {
+                use_tree = mg_tree_build(anchor, draft, k, alts, nullptr, static_cast<int32_t>(P), &tree, bo).ok() &&
+                           tree.n_alt > 0u && tree.k == k;
+            }
         }
 
         // ---- verify: ONE rows-exact pass of [anchor, d_0 .. d_{k-1}] (+ alternates: tree), cache commit deferred -----
@@ -1810,7 +2159,7 @@ struct MuseGlimmerEngine::Impl {
                 os = read_greedy(R, tgt);
                 if (os.ok() && use_tree) {
                     // Pure argmax walk (no stop ids): emit_block below applies the request's stop / length rules
-                    // exactly as on the linear path. max_emit = k + 1.
+                    // exactly as on the linear path. max_emit = min(max_depth + 1, k + 1) (smart tree: max_depth <= k).
                     MgTreeAccept   tacc{};
                     const uint32_t ne = mg_tree_accept_greedy(tree, tgt, k + 1u, &tacc, nullptr, 0u);
                     if (ne == 0u || ne > k + 1u) {
@@ -1904,6 +2253,7 @@ struct MuseGlimmerEngine::Impl {
             MGE_TRY(lap(3u));
             prof.steps += 1u;
             prof.tree_steps += use_tree ? 1u : 0u;
+            prof.smart_steps += use_smart ? 1u : 0u;
             prof.tokens += emitted;
             prof.drafts += k;
             prof.accepted += n_acc;
@@ -2220,13 +2570,19 @@ struct MuseGlimmerEngine::Impl {
 
     // Geometry / build cross-check of both ranks (one tiny all-gather after a barrier).
     Status tp_check_peer() {
-        constexpr uint32_t kN = 10;
+        constexpr uint32_t kN = 11;
         uint32_t fp32 = 0;
         std::memcpy(&fp32, build_fp.data(), sizeof(fp32));
         // Word 8: slots [0, 16) | graphs 16 | df graphs 17 | w4a16 18 | BF16 AR 19 (a mismatch would pair a BF16 with an
         // FP32 AllReduce) | df_k [20, 24) | MXF4 prefill 24 | MXF4 T = 1 25 | GQA prefill attn 26 | decode fused 27 |
         // fused lm_head 28 | tree verify 29 (a mismatch would pair a tree pass with a linear one: different collective
         // counts) | R = 1 GEMV lm_head 30. Both ranks latch their own env: any disagreement is refused here.
+        // Word 9 (Wave D): roce_fuse 0 (fused vs unfused AR op) | smart_tree 1 (extra TpTreeWire broadcast) |
+        // prefill_overlap 2 (AR order / stream) | drafter head screen 3 | drafter fused conv 4 (replicated drafter bits).
+        const bool     df_screen = df != nullptr && df->head_screen_enabled();
+        const bool     df_fconv  = df != nullptr && df->fused_conv_enabled();
+        const uint32_t wave_d    = (roce_fuse ? 0x1u : 0u) | (smart_tree ? 0x2u : 0u) | (prefill_overlap ? 0x4u : 0u) |
+                                (df_screen ? 0x8u : 0u) | (df_fconv ? 0x10u : 0u);
         const uint32_t mine[kN] = {kTpMagic, V, D, L, mc.num_q_heads, Rmax, chunk_rows, cfg.max_model_len,
                                    static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u) |
                                        (df_graphs ? 0x20000u : 0u) | (w4a16_mma ? 0x40000u : 0u) |
@@ -2234,6 +2590,7 @@ struct MuseGlimmerEngine::Impl {
                                        (mxf4_terms == 1u ? 0x2000000u : 0u) | (gqa_prefill_attn ? 0x4000000u : 0u) |
                                        (decode_fused ? 0x8000000u : 0u) | (fused_lmhead ? 0x10000000u : 0u) |
                                        (tree_verify ? 0x20000000u : 0u) | (lmhead_r1_gemv ? 0x40000000u : 0u),
+                                   wave_d,
                                    fp32};
         uint32_t both[2 * kN] = {};
         static_assert(sizeof(mine) <= kRows * 8u, "fits the argmax record buffer");
@@ -2246,6 +2603,8 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(stream->synchronize());
         static const char* const kNames[kN] = {"magic", "vocab", "hidden", "layers", "heads", "scratch rows",
                                                "prefill chunk", "max_model_len", "slots / graphs / kernel routing flags",
+                                               "Wave D routing flags (roce_fuse / smart_tree / prefill_overlap / "
+                                               "drafter head screen / fused conv)",
                                                "build fingerprint"};
         for (uint32_t i = 0; i < kN; ++i) {
             if (both[i] == both[kN + i]) continue;
@@ -2456,6 +2815,9 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     // flag the DFlash-2 drafter reads). mg_centered_rmsnorm_res_add_exact consumes either dtype.
     I.bf16_ar = I.tp && !env_flag(kMgDfNoBf16ArEnv);
     I.odt = (I.tp && !I.bf16_ar) ? DType::F32 : DType::BF16;
+    // Wave D1: fused RoCE AllReduce + residual + norms on the exact passes (BF16 AR only; rollback
+    // STATOR_NO_MG_ROCE_FUSE=1 — the backend reads the same flag and declines with Unsupported).
+    I.roce_fuse = I.tp && I.bf16_ar && !env_flag(kMgNoRoceFuseEnv);
     I.sm_scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(mc.head_dim)));
     if (I.cfg.max_model_len == 0u) {
         I.cfg.max_model_len = std::min<uint32_t>(65536u, mc.max_position_embeddings);
@@ -2531,6 +2893,19 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
             return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer tp: collective rank / world size mismatch");
         }
     }
+    // TP = 2 prefill microbatch overlap (rollback STATOR_NO_MG_PREFILL_OVERLAP=1): needs the CUDA runtime (stream
+    // events), chunks that can split, and ring_cap >= sliding_window (mb 1 reads mb 0's last window rows from the SWA
+    // ring). Aux stream / event creation failure => off (tp_check_peer then refuses a one-sided state).
+    I.prefill_overlap = I.tp && kHasCudaRuntime && !env_flag(kMgNoPrefillOverlapEnv) && I.cap >= I.win &&
+                        I.chunk_rows >= kOverlapMinRows;
+    if (I.prefill_overlap) {
+        const Status os = I.ovl.init(*I.dev);
+        if (!os.ok()) {
+            std::fprintf(stderr, "[muse_glimmer] rank %u: prefill overlap disabled (%s)\n", I.rank, os.message.c_str());
+            I.ovl.release();
+            I.prefill_overlap = false;
+        }
+    }
 
     MgWeightOptions wo{};
     MGE_TRY(MgWeights::load(*I.dev, *I.stream, I.cfg.model_path, mc, wo, &I.w));
@@ -2598,8 +2973,11 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
         o.tp_size            = I.W;
         o.tp_rank            = I.rank;
         o.comm               = I.tp ? I.comm.get() : nullptr;
+        o.smart_tree         = I.tree_verify;  // the best-first tree only feeds the tree verify
         MGE_TRY(MgDFlashDrafter::create(*I.dev, *I.stream, I.df_path, o, t, &I.df));
         I.df_suffix = I.cfg.spec.dflash_suffix_bypass && I.df->suffix_enabled();
+        // Wave D2: smart tree iff the drafter latched its best-first selector (!STATOR_NO_MG_SMART_TREE).
+        I.smart_tree = I.tree_verify && I.df->smart_tree_enabled();
     }
 
     // Slots: SWA rings + this slot's full-attention pages, within the KV budget.
@@ -2633,6 +3011,20 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     I.metrics.spec_enabled = I.df_on;
     if (I.tp) MGE_TRY(I.tp_check_peer());
     I.tp_created = true;
+    {
+        // ONE startup line per rank with every latched routing flag (live A/B benches show the exact active set).
+        const bool df_screen = I.df != nullptr && I.df->head_screen_enabled();
+        const bool df_fconv  = I.df != nullptr && I.df->fused_conv_enabled();
+        std::fprintf(stderr,
+                     "[muse_glimmer] rank %u/%u flags: w4a16=%d decode_fused=%d fused_lmhead=%d lmhead_r1_gemv=%d "
+                     "bf16_ar=%d mxf4_prefill=%d mxf4_terms=%u prefill_fused_quant=%d gqa_prefill_attn=%d graphs=%d "
+                     "df=%d df_graphs=%d tree_verify=%d smart_tree=%d roce_fuse=%d prefill_overlap=%d "
+                     "df_head_screen=%d df_fused_conv=%d\n",
+                     I.rank, I.W, int(I.w4a16_mma), int(I.decode_fused), int(I.fused_lmhead), int(I.lmhead_r1_gemv),
+                     int(I.bf16_ar), int(I.mxf4_prefill), I.mxf4_terms, int(I.prefill_fused_quant),
+                     int(I.gqa_prefill_attn), int(I.graphs_on), int(I.df_on), int(I.df_graphs), int(I.tree_verify),
+                     int(I.smart_tree), int(I.roce_fuse), int(I.prefill_overlap), int(df_screen), int(df_fconv));
+    }
     *out = std::move(e);
     return Status::Ok();
 }

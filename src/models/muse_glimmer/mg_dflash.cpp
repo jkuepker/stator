@@ -29,6 +29,11 @@
 //                                    GB10 microbench: unfused 739.8 us beat fused 756.8 us, so unfused by default)
 //   lm_head + top-16              -> mg_df_lm_head_top16_mma        (no logits buffer; STATOR_NO_MG_DF_FUSED_HEAD=1)
 // TP = 2: o_proj / down write BF16 partials reduced by comm->all_reduce_bf16 (STATOR_NO_MG_BF16_AR=1 => F32 + FP32 AR).
+// Wave D (each latched once at load, see mg_dflash.hpp rollback flags):
+//   D3a  local top-16 -> mg_df_head_screen_top16 (SVD screen built per rank at load; TP = 2 merge unchanged)
+//   D3b  kp + side-0 conv -> mg_df_kp_dyn_conv_side0_exact; side-1 conv + RMSNorm -> mg_df_dyn_conv_side1_rmsnorm_exact
+//   D2   after the candidate selector (kept: main chain for linear / T > 0 / fallback): mg_df_tree_selector_exact ->
+//        tree_pack, copied on the same propose() sync, validated and pruned to depth <= k into MgDFlashProposal::tree_*
 // Host syncs (audited): load-time uploads only (pageable temporaries) + ONE per propose (pinned D2H of the selector
 // pack); ingest / ingest_append enqueue only.
 //
@@ -50,9 +55,13 @@
 #include "mg_dflash.hpp"
 
 #include "format/json_meta.hpp"
+#include "kernels/mg_dflash_fused_exact.hpp"
 #include "kernels/mg_dflash_kernels.hpp"
+#include "kernels/mg_dflash_screen.hpp"
+#include "kernels/mg_dflash_tree_exact.hpp"
 #include "kernels/mg_kernels.hpp"
 #include "kernels/mg_prefill_mxf4.hpp"
+#include "mg_tree_spec.hpp"
 #include "mg_weights.hpp"
 
 #include <fcntl.h>
@@ -62,9 +71,11 @@
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <system_error>
 #include <utility>
 
@@ -126,8 +137,17 @@ constexpr uint64_t kPinOutOff      = kPinParamSlots * kPinParamBytes;
 constexpr uint64_t kPinTopBytes    = uint64_t(kMgDfMaxK) * kMgDfTopK * 4u;
 constexpr uint64_t kPinTopIdsOff   = kPinOutOff + 256u;
 constexpr uint64_t kPinTopValsOff  = kPinTopIdsOff + kPinTopBytes;
-constexpr uint64_t kPinBytes       = kPinTopValsOff + kPinTopBytes;
+// Smart-tree pack (Wave D2): MgDfTreePackDev, copied on the SAME synchronize.
+constexpr uint64_t kPinTreeOff     = kPinTopValsOff + kPinTopBytes;
+constexpr uint64_t kPinTreeBytes   = 512;
+constexpr uint64_t kPinBytes       = kPinTreeOff + kPinTreeBytes;
 static_assert(sizeof(kn::MgDfStepParamsDev) <= kPinParamBytes, "param slot holds MgDfStepParamsDev");
+static_assert(sizeof(kn::MgDfTreePackDev) <= kPinTreeBytes && kPinTreeOff % 8u == 0u, "tree pack fits its pinned slot");
+static_assert(kMgDfMaxTreeNodes == kn::kMgDfTreeMaxNodes && kMgDfMaxTreeNodes == kMgTreeMaxNodes,
+              "proposal tree capacity == selector / verify tree capacity");
+// Best-first selector branch threshold: 0 => the selector fills the whole 32-node budget (one dual-m16 verify pass costs
+// about the same for any R <= 32); propose() prunes nodes deeper than the step's k.
+constexpr float kMgDfTreeMinBranchProb = 0.0f;
 static_assert(kn::kMgDfPackInts * 4u <= 256u, "selector pack fits the pinned output slot");
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1u) / a * a; }
@@ -556,6 +576,12 @@ struct MgDFlashDrafter::Impl {
     bool            bf16_ar = false;    // TP = 2 BF16 AllReduce of the o_proj / down partials (STATOR_NO_MG_BF16_AR)
     bool            df_mxf4 = false;    // batched MXF4 prefill ingest (STATOR_NO_MG_DF_MXF4_INGEST; eligibility at load)
     bool            shard_fc = false;   // TP = 2 K-sharded fc + AllReduce (STATOR_NO_MG_DF_SHARD_FC; needs w4a16)
+    // Wave D (latched ONCE at load; body() / propose() never re-decide):
+    bool            df_head_screen = false;  // SVD lm_head screen (STATOR_NO_MG_DF_HEAD_SCREEN; build succeeded)
+    bool            df_fused_conv  = false;  // side-1 conv + RMSNorm fused (STATOR_NO_MG_DF_FUSED_CONV)
+    bool            df_kp_conv     = false;  // kp projection + side-0 conv fused (df_fused_conv && shape fusable)
+    bool            df_smart_tree  = false;  // best-first tree selector (opt.smart_tree && !STATOR_NO_MG_SMART_TREE)
+    uint32_t        screen_M       = 0;      // screen shortlist size (STATOR_MG_DF_SCREEN_M)
     uint32_t        fc_col0 = 0;        // first taps column of this rank's fc K slice (0 unless shard_fc)
     uint32_t        ing_tile = 0;       // rows per batched ingest tile (0 while df_mxf4 is off)
     uint32_t        H = 0, Il = 0, Hql = 0, Hkvl = 0, QDl = 0, KVl = 0, G = 0, kp_n = 0, B = 0, T = 0, Hr = 0, V = 0;
@@ -595,6 +621,9 @@ struct MgDFlashDrafter::Impl {
     CudaBuffer ing_scr, ing_x;  // batched ingest: MXF4 scratch [tile, max(fc.k, H)] | fc output tile [tile, H]
     CudaBuffer fc_zero;         // [16, H] BF16 zeros: F32 -> BF16 of the sharded-fc sum (FP32 AllReduce, chunk path)
     CudaBuffer kv_slab;
+    CudaBuffer screen_scr;  // mg_df_head_screen_top16 scratch (df_head_screen)
+    CudaBuffer tree_pack;   // MgDfTreePackDev (df_smart_tree)
+    kn::MgDfHeadScreen head_screen;  // device-resident SVD screen of this rank's lm_head shard (df_head_screen)
     uint64_t   plane_bytes = 0, slot_bytes = 0;
     CudaBuffer pin;  // pinned: param ring | selector pack
     uint32_t   param_ring = 0;
@@ -815,6 +844,15 @@ struct MgDFlashDrafter::Impl {
         plane_bytes = uint64_t(kMgDfRingCap) * KVl * 2u;
         slot_bytes  = uint64_t(cfg.num_layers) * 2u * plane_bytes;
         est += slot_bytes * opt.num_slots + (64ull << 20) + ing_bytes;
+        // Wave D3a SVD lm_head screen: resident W_proj (FP8 [Vl, S]) + row scales + basis P (BF16 [S, H]) + the bounded
+        // build temporaries (freed before load returns). Its exact rescore needs H % 32 == 0 and a 16-byte aligned
+        // lm_head shard (the launcher's Unsupported conditions) — checked here so the captured body never falls back.
+        const bool     want_screen = kn::mg_df_head_screen_enabled() && H % 32u == 0u &&
+                                 (reinterpret_cast<uintptr_t>(tgt.lm_w) & 15u) == 0u;
+        const uint32_t screen_S    = want_screen ? kn::mg_df_screen_rank_from_env() : 0u;
+        if (want_screen) {
+            est += uint64_t(tgt.vocab_local) * (screen_S + 4u) + uint64_t(screen_S) * H * 2u + kn::kMgDfScreenBuildTempMax;
+        }
         MDF_TRY(OomGuard::check_budget(est, OomGuard::recommended_os_reserve_bytes(), "muse_glimmer dflash drafter"));
 
         // ---- weights ----
@@ -897,6 +935,37 @@ struct MgDFlashDrafter::Impl {
         MDF_TRY(alloc(uint64_t(Hr) * cfg.selector_rank * 4u, &hp));
         MDF_TRY(alloc(uint64_t(kn::kMgDfPackInts) * 4u, &pack));
         MDF_TRY(alloc(sizeof(kn::MgDfStepParamsDev), &params));
+        // ---- Wave D (latched ONCE; the captured body never re-decides) ----
+        // D3b fused conv / norm. Side-1 conv + RMSNorm: conv_k in {1, 2}, H % conv_g == 0 (H <= kMgMaxNormDim checked
+        // above). kp + side-0 conv additionally needs the fusable kp shape. Launchers still fall back on Unsupported.
+        const uint32_t Kc = cfg.conv_kernel_size, Cg = cfg.conv_group_size;
+        df_fused_conv = !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfFusedConvEnv)) && (Kc == 1u || Kc == 2u) &&
+                        Cg != 0u && H % Cg == 0u;
+        df_kp_conv    = df_fused_conv && kn::mg_df_kp_conv_fusable(B, H, kp_n, Kc, Cg);
+        // D2 best-first tree: the selector takes k_draft <= 15 and sel_rank <= 256.
+        df_smart_tree = opt.smart_tree && mg_smart_tree_enabled() && Hr >= 1u && Hr <= kn::kMgDfTreeMaxDepth &&
+                        cfg.selector_rank >= 1u && cfg.selector_rank <= 256u;
+        if (df_smart_tree) MDF_TRY(alloc(sizeof(kn::MgDfTreePackDev), &tree_pack));
+        // D3a SVD head screen (per rank, over this rank's shard; NOT capturable => built here). Any failure (build
+        // Unsupported / OOM, scratch allocation) falls back cleanly to the full-shard top-16 path allocated above.
+        if (want_screen) {
+            const uint32_t sm = kn::mg_df_screen_m_from_env();
+            Status         ss = screen_S <= H ? kn::mg_df_head_screen_build(cs(s), dev->cublaslt_handle(), lm_weight(),
+                                                                            screen_S, &head_screen)
+                                              : bad("screen rank exceeds hidden_size");
+            if (ss.ok() && !head_screen.valid()) ss = err(ErrorCode::Unsupported, "screen build returned an empty screen");
+            if (ss.ok()) ss = alloc(kn::mg_df_head_screen_scratch_bytes(Hr, screen_S, sm), &screen_scr);
+            if (ss.ok()) {
+                df_head_screen = true;
+                screen_M       = sm;
+                dev_bytes += uint64_t(head_screen.vocab_local) * (head_screen.rank_S + 4u) +
+                             uint64_t(head_screen.rank_S) * head_screen.d_model * 2u;
+            } else {
+                std::fprintf(stderr, "[muse_glimmer dflash] rank %u: lm_head screen disabled (%s); full top-16 head\n",
+                             rank, ss.message.c_str());
+                head_screen.free();  // screen_scr is the last fallible step: never allocated on this path
+            }
+        }
         // ---- batched MXF4 ingest: every weight / view eligible (checked ONCE; the call path never re-decides) ----
         df_mxf4 = want_mxf4 && kn::mg_nvfp4_prefill_mxf4_eligible(fc.w()) && fc.k == fck;
         for (const Layer& L : layers) {
@@ -981,6 +1050,36 @@ struct MgDFlashDrafter::Impl {
         MDF_TRY(lin(s, xin, L.up.w(), tmp, DType::BF16, rows));
         return kn::mg_swiglu_exact(s, out, tmp, out, rows, Il);
     }
+    // kp = kernel_projection(nin) -> kp_out [rows, kp_n] (ALL taps: side 1 reads it later) and conv_out = side-0 dyn conv.
+    // df_kp_conv: ONE launch, bitwise == the EXACT CUDA-core linear + conv (NOT the default warp-MMA projection: the
+    // drafter's kp bits change deterministically). Unsupported (nothing enqueued) => the unfused pair.
+    Status kp_conv0(cudaStream_t s, const uint16_t* nin, const CudaBuffer& kp_w, const CudaBuffer& base, uint16_t* kp_out,
+                    uint16_t* conv_out, uint32_t rows) {
+        if (df_kp_conv) {
+            const Status st = kn::mg_df_kp_dyn_conv_side0_exact(s, nin, dptr<const uint16_t>(kp_w), dptr<const uint16_t>(base),
+                                                                kp_out, conv_out, rows, H, kp_n, cfg.conv_kernel_size,
+                                                                cfg.conv_group_size);
+            if (st.code != ErrorCode::Unsupported) return st;
+        }
+        MDF_TRY(proj(s, nin, kp_w, kp_out, DType::BF16, rows, kp_n));
+        return kn::mg_df_dyn_conv_exact(s, nin, DType::BF16, kp_out, dptr<const uint16_t>(base), conv_out, nullptr, rows, H,
+                                        cfg.conv_kernel_size, cfg.conv_group_size, 0u);
+    }
+    // res += side-1 dyn conv(o (odt), kp) then norm_out = RMS(res, norm_w): ONE launch when df_fused_conv (bitwise ==
+    // the unfused pair on every path). Unsupported => the unfused pair.
+    Status conv1_norm(cudaStream_t s, const void* oin, const uint16_t* kp_in, const CudaBuffer& base, uint16_t* res,
+                      const uint16_t* norm_w, uint16_t* norm_out, uint32_t rows) {
+        const float eps = cfg.rms_norm_eps;
+        if (df_fused_conv) {
+            const Status st = kn::mg_df_dyn_conv_side1_rmsnorm_exact(s, oin, odt, kp_in, dptr<const uint16_t>(base), res,
+                                                                     norm_w, norm_out, rows, H, cfg.conv_kernel_size,
+                                                                     cfg.conv_group_size, eps);
+            if (st.code != ErrorCode::Unsupported) return st;
+        }
+        MDF_TRY(kn::mg_df_dyn_conv_exact(s, oin, odt, kp_in, dptr<const uint16_t>(base), nullptr, res, rows, H,
+                                         cfg.conv_kernel_size, cfg.conv_group_size, 1u));
+        return kn::mg_rmsnorm_exact(s, res, norm_w, norm_out, rows, H, eps);
+    }
 
     // Block body + head + selector for `slot` (graph-capturable: every per-step scalar lives in `params`).
     Status body(CudaStream& stream, uint32_t slot) {
@@ -1016,9 +1115,7 @@ struct MgDFlashDrafter::Impl {
             const Layer& L    = layers[l];
             const bool   last = l + 1u == cfg.num_layers;
             // ---- attention ----
-            MDF_TRY(proj(s, np, L.a_kp, dk, DType::BF16, R, kp_n));
-            MDF_TRY(kn::mg_df_dyn_conv_exact(s, np, DType::BF16, dk, dptr<const uint16_t>(L.a_base), cp, nullptr, R, H,
-                                             cfg.conv_kernel_size, cfg.conv_group_size, 0u));
+            MDF_TRY(kp_conv0(s, np, L.a_kp, L.a_base, dk, cp, R));
             MDF_TRY(qkv(s, cp, L, qp, kp, vp, R));
             MDF_TRY(kn::mg_df_qk_norm_rope_ring_exact(s, qp, kp, vp, dptr<const uint16_t>(L.q_norm),
                                                       dptr<const uint16_t>(L.k_norm), dptr<const float>(inv_freq), qrp,
@@ -1029,23 +1126,15 @@ struct MgDFlashDrafter::Impl {
                                                cfg.is_causal, dp, 0, sm_scale));
             MDF_TRY(lin(s, ap, L.o.w(), op, odt, R));
             MDF_TRY(allreduce(stream, R));
-            MDF_TRY(kn::mg_df_dyn_conv_exact(s, op, odt, dk, dptr<const uint16_t>(L.a_base), nullptr, xp, R, H,
-                                             cfg.conv_kernel_size, cfg.conv_group_size, 1u));
-            MDF_TRY(kn::mg_rmsnorm_exact(s, xp, dptr<const uint16_t>(L.ln2), np, R, H, eps));
+            MDF_TRY(conv1_norm(s, op, dk, L.a_base, xp, dptr<const uint16_t>(L.ln2), np, R));
             // ---- MLP ----
-            MDF_TRY(proj(s, np, L.m_kp, dk, DType::BF16, R, kp_n));
-            MDF_TRY(kn::mg_df_dyn_conv_exact(s, np, DType::BF16, dk, dptr<const uint16_t>(L.m_base), cp, nullptr, R, H,
-                                             cfg.conv_kernel_size, cfg.conv_group_size, 0u));
+            MDF_TRY(kp_conv0(s, np, L.m_kp, L.m_base, dk, cp, R));
             MDF_TRY(gate_up(s, cp, L, gp, up, R));
             MDF_TRY(lin(s, gp, L.down.w(), op, odt, R));
             MDF_TRY(allreduce(stream, R));
-            MDF_TRY(kn::mg_df_dyn_conv_exact(s, op, odt, dk, dptr<const uint16_t>(L.m_base), nullptr, xp, R, H,
-                                             cfg.conv_kernel_size, cfg.conv_group_size, 1u));
-            if (last) {
-                MDF_TRY(kn::mg_rmsnorm_exact(s, xp, dptr<const uint16_t>(final_norm), hp_, R, H, eps));
-            } else {
-                MDF_TRY(kn::mg_rmsnorm_exact(s, xp, dptr<const uint16_t>(layers[l + 1u].ln1), np, R, H, eps));
-            }
+            // Next layer's input norm into nrm, or (last layer) the final norm into hf (head input).
+            const uint16_t* const next_w = last ? dptr<const uint16_t>(final_norm) : dptr<const uint16_t>(layers[l + 1u].ln1);
+            MDF_TRY(conv1_norm(s, op, dk, L.m_base, xp, next_w, last ? hp_ : np, R));
         }
         // ---- head over the draft rows 1 .. B - 1 ----
         const uint16_t*         hd = hp_ + H;  // row 1
@@ -1059,6 +1148,13 @@ struct MgDFlashDrafter::Impl {
         // Local top-16 of this rank's vocab shard -> (ids, vals): fused (no logits buffer) or GEMV + two-stage top-16.
         const auto local_top16 = [&](int32_t* ids_out, float* vals_out) -> Status {
             const int32_t off = static_cast<int32_t>(tgt.vocab_lo);
+            // D3a: SVD screen over THIS rank's shard (exact (id, value) pairs, screened recall); at TP = 2 the local
+            // lists feed the unchanged all_gather + merge below.
+            if (df_head_screen) {
+                const Status st = kn::mg_df_head_screen_top16(s, hd, head_screen, lm, Hr, off, screen_M,
+                                                              dptr<void>(screen_scr), screen_scr.size, ids_out, vals_out);
+                if (st.code != ErrorCode::Unsupported) return st;
+            }
             if (fused_head) {
                 return kn::mg_df_lm_head_top16_mma(s, hd, lm, Hr, off, dptr<void>(top_scr), top_scr.size, ids_out,
                                                    vals_out);
@@ -1078,11 +1174,59 @@ struct MgDFlashDrafter::Impl {
                                                 2u * ne, Hr, dptr<int32_t>(top_ids), dptr<float>(top_vals)));
         }
         MDF_TRY(proj(s, hd, sel_proj, dptr<void>(hp), DType::F32, Hr, cfg.selector_rank));
-        return kn::mg_df_candidate_selector_exact(s, dptr<const float>(hp), dptr<const uint16_t>(pred_cb),
+        // Main chain (ids / probs / alt_ids): ALWAYS (linear verify, T > 0, smart-tree fallback, TP = 2 parity).
+        MDF_TRY(kn::mg_df_candidate_selector_exact(s, dptr<const float>(hp), dptr<const uint16_t>(pred_cb),
+                                                   dptr<const uint16_t>(succ_cb), dptr<const int32_t>(top_ids),
+                                                   dptr<const float>(top_vals), 0, Hr, V, cfg.selector_rank,
+                                                   tgt.output_multiplier, tgt.final_logit_softcap,
+                                                   dptr<int32_t>(pack), dp));
+        // D2: best-first general tree over the same top-16 lists (one CTA; root id from the step params).
+        if (df_smart_tree) {
+            MDF_TRY(kn::mg_df_tree_selector_exact(s, dptr<const float>(hp), dptr<const uint16_t>(pred_cb),
                                                   dptr<const uint16_t>(succ_cb), dptr<const int32_t>(top_ids),
-                                                  dptr<const float>(top_vals), 0, Hr, V, cfg.selector_rank,
-                                                  tgt.output_multiplier, tgt.final_logit_softcap,
-                                                  dptr<int32_t>(pack), dp);
+                                                  dptr<const float>(top_vals), 0, Hr, kMgDfMaxTreeNodes, V,
+                                                  cfg.selector_rank, tgt.output_multiplier, tgt.final_logit_softcap,
+                                                  kMgDfTreeMinBranchProb, dptr<kn::MgDfTreePackDev>(tree_pack), dp));
+        }
+        return Status::Ok();
+    }
+
+    // Validates the selector's tree pack and keeps the nodes of depth <= out->k (re-indexed; parents precede children,
+    // so the order stays topological). Any malformed entry => no tree (the engine keeps the chain + alternates tree).
+    void tree_from_pack(const kn::MgDfTreePackDev& pk, int32_t anchor_tok, MgDFlashProposal* out) const noexcept {
+        if (pk.n_nodes < 1 || pk.n_nodes > static_cast<int32_t>(kMgDfMaxTreeNodes)) return;
+        if (pk.ids[0] != anchor_tok || pk.parents[0] != -1) return;
+        const uint32_t n = static_cast<uint32_t>(pk.n_nodes);
+        int32_t        ids[kMgDfMaxTreeNodes];
+        int32_t        par[kMgDfMaxTreeNodes];
+        int32_t        depth[kMgDfMaxTreeNodes] = {};
+        int32_t        remap[kMgDfMaxTreeNodes] = {};
+        std::fill(std::begin(ids), std::end(ids), int32_t{-1});
+        std::fill(std::begin(par), std::end(par), int32_t{-1});
+        ids[0]          = anchor_tok;
+        uint32_t kept   = 1u;
+        uint32_t max_d  = 0u;
+        for (uint32_t i = 1; i < n; ++i) {
+            const int32_t id = pk.ids[i];
+            const int32_t p  = pk.parents[i];
+            if (id < 0 || uint32_t(id) >= V || p < 0 || p >= static_cast<int32_t>(i)) return;
+            depth[i] = depth[p] + 1;
+            if (static_cast<uint32_t>(depth[i]) > out->k || remap[p] < 0) {
+                remap[i] = -1;
+                continue;
+            }
+            remap[i]  = static_cast<int32_t>(kept);
+            ids[kept] = id;
+            par[kept] = remap[p];
+            max_d     = std::max(max_d, static_cast<uint32_t>(depth[i]));
+            ++kept;
+        }
+        if (kept < 2u) return;
+        out->has_tree       = true;
+        out->tree_n_nodes   = kept;
+        out->tree_max_depth = max_d;
+        std::memcpy(out->tree_ids, ids, sizeof(ids));
+        std::memcpy(out->tree_parents, par, sizeof(par));
     }
 
     Status upload_params(CudaStream& s, const kn::MgDfStepParamsDev& sp) {
@@ -1226,6 +1370,9 @@ bool     MgDFlashDrafter::suffix_enabled() const noexcept { return impl_->suffix
 bool     MgDFlashDrafter::fused_enabled() const noexcept { return impl_->fused; }
 bool     MgDFlashDrafter::fused_head_enabled() const noexcept { return impl_->fused_head; }
 bool     MgDFlashDrafter::bf16_allreduce_enabled() const noexcept { return impl_->bf16_ar; }
+bool     MgDFlashDrafter::head_screen_enabled() const noexcept { return impl_->df_head_screen; }
+bool     MgDFlashDrafter::fused_conv_enabled() const noexcept { return impl_->df_fused_conv; }
+bool     MgDFlashDrafter::smart_tree_enabled() const noexcept { return impl_->df_smart_tree; }
 uint64_t MgDFlashDrafter::graph_captures() const noexcept { return impl_->captures; }
 uint64_t MgDFlashDrafter::graph_launches() const noexcept { return impl_->launches; }
 
@@ -1322,6 +1469,11 @@ Status MgDFlashDrafter::propose(CudaStream& stream, uint32_t slot, int32_t ancho
     uint8_t* const pin_base  = static_cast<uint8_t*>(m.pin.host_ptr);
     MDF_TRY(stream.copy_d2h_async(pin_base + kPinTopIdsOff, m.top_ids.view(0, top_bytes), top_bytes));
     MDF_TRY(stream.copy_d2h_async(pin_base + kPinTopValsOff, m.top_vals.view(0, top_bytes), top_bytes));
+    // Smart tree (D2): the best-first tree pack rides the same synchronize.
+    if (m.df_smart_tree) {
+        MDF_TRY(stream.copy_d2h_async(pin_base + kPinTreeOff, m.tree_pack.view(0, sizeof(kn::MgDfTreePackDev)),
+                                      sizeof(kn::MgDfTreePackDev)));
+    }
     MDF_TRY(stream.synchronize());
     mg_df_detail::propose_commit(&st, anchor_pos, m.B);
 
@@ -1339,6 +1491,12 @@ Status MgDFlashDrafter::propose(CudaStream& stream, uint32_t slot, int32_t ancho
     }
     out->k           = kk;
     out->from_suffix = false;
+    // Best-first general tree (validated, pruned to depth <= k): the engine's smart-tree verify shape.
+    if (m.df_smart_tree) {
+        kn::MgDfTreePackDev pk{};
+        std::memcpy(&pk, pin_base + kPinTreeOff, sizeof(pk));
+        m.tree_from_pack(pk, anchor_tok, out);
+    }
     // alt_ids[i] = first top-16 entry of row i != ids[i] (lists are descending, missing slots -1); alt_probs[i] = its
     // share of the row's softcapped top-16 softmax (output_multiplier + final_logit_softcap, as the selector).
     static_assert(kPinTopBytes == uint64_t(kMgDfMaxK) * kMgDfTopK * sizeof(int32_t), "pinned top-16 slot");
