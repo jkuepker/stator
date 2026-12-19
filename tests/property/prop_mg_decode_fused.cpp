@@ -114,7 +114,7 @@ bool cpu_props(const prop::Config& cfg) {
                   if (wn * wk != 8u) return *why = "kWN * kWK != 8", false;
                   if (mg_w4f_cfg_wn(n + 1u) < wn) return *why = "kWN not monotone", false;
                   if (uint64_t(c) * 8u * wn < n || uint64_t(c - 1u) * 8u * wn >= n) return *why = "CTAs do not cover N", false;
-                  if (mg_nvfp4_lm_head_argmax_workspace_bytes(n) != 8ull * kMgMaxRows * c) return *why = "workspace", false;
+                  if (mg_nvfp4_lm_head_argmax_workspace_bytes(n) != 8ull * kMgW4fMaxRows * c) return *why = "workspace", false;
                   return true;
               },
               [](const NIn& in) { return fmt_u("n", in.n); }) &&
