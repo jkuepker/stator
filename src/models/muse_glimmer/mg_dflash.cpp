@@ -121,7 +121,12 @@ constexpr uint64_t kMaxConfigBytes = 16ULL << 20;
 constexpr uint32_t kPinParamSlots  = 8;
 constexpr uint64_t kPinParamBytes  = 128;
 constexpr uint64_t kPinOutOff      = kPinParamSlots * kPinParamBytes;
-constexpr uint64_t kPinBytes       = kPinOutOff + 256u;
+// Merged top-16 lists of the draft rows (tree-verify runner-up candidates): [Hr <= 15][16] I32 ids, then F32 values,
+// copied by propose() on the SAME synchronize as the selector pack (2 x 960 B).
+constexpr uint64_t kPinTopBytes    = uint64_t(kMgDfMaxK) * kMgDfTopK * 4u;
+constexpr uint64_t kPinTopIdsOff   = kPinOutOff + 256u;
+constexpr uint64_t kPinTopValsOff  = kPinTopIdsOff + kPinTopBytes;
+constexpr uint64_t kPinBytes       = kPinTopValsOff + kPinTopBytes;
 static_assert(sizeof(kn::MgDfStepParamsDev) <= kPinParamBytes, "param slot holds MgDfStepParamsDev");
 static_assert(kn::kMgDfPackInts * 4u <= 256u, "selector pack fits the pinned output slot");
 
@@ -1312,6 +1317,11 @@ Status MgDFlashDrafter::propose(CudaStream& stream, uint32_t slot, int32_t ancho
 
     uint8_t* const host = static_cast<uint8_t*>(m.pin.host_ptr) + kPinOutOff;
     MDF_TRY(stream.copy_d2h_async(host, m.pack.view(0, uint64_t(kn::kMgDfPackInts) * 4u), uint64_t(kn::kMgDfPackInts) * 4u));
+    // Runner-up candidates for the engine's tree verify: the merged top-16 of every draft row (same sync as the pack).
+    const uint64_t top_bytes = uint64_t(m.Hr) * kMgDfTopK * 4u;
+    uint8_t* const pin_base  = static_cast<uint8_t*>(m.pin.host_ptr);
+    MDF_TRY(stream.copy_d2h_async(pin_base + kPinTopIdsOff, m.top_ids.view(0, top_bytes), top_bytes));
+    MDF_TRY(stream.copy_d2h_async(pin_base + kPinTopValsOff, m.top_vals.view(0, top_bytes), top_bytes));
     MDF_TRY(stream.synchronize());
     mg_df_detail::propose_commit(&st, anchor_pos, m.B);
 
@@ -1329,6 +1339,36 @@ Status MgDFlashDrafter::propose(CudaStream& stream, uint32_t slot, int32_t ancho
     }
     out->k           = kk;
     out->from_suffix = false;
+    // alt_ids[i] = first top-16 entry of row i != ids[i] (lists are descending, missing slots -1); alt_probs[i] = its
+    // share of the row's softcapped top-16 softmax (output_multiplier + final_logit_softcap, as the selector).
+    static_assert(kPinTopBytes == uint64_t(kMgDfMaxK) * kMgDfTopK * sizeof(int32_t), "pinned top-16 slot");
+    const float mult = m.tgt.output_multiplier, capv = m.tgt.final_logit_softcap;
+    for (uint32_t i = 0; i < kk && i < m.Hr; ++i) {
+        int32_t tid[kMgDfTopK];
+        float   tval[kMgDfTopK];
+        std::memcpy(tid, pin_base + kPinTopIdsOff + uint64_t(i) * kMgDfTopK * 4u, sizeof(tid));
+        std::memcpy(tval, pin_base + kPinTopValsOff + uint64_t(i) * kMgDfTopK * 4u, sizeof(tval));
+        double zv[kMgDfTopK] = {};
+        double zmax          = -INFINITY;
+        for (uint32_t j = 0; j < kMgDfTopK; ++j) {
+            const double x = double(tval[j]) * double(mult);
+            zv[j]          = capv > 0.0f ? double(capv) * std::tanh(x / double(capv)) : x;
+            if (tid[j] >= 0 && std::isfinite(zv[j]) && zv[j] > zmax) zmax = zv[j];
+        }
+        int32_t alt = -1;
+        double  za  = 0.0, zsum = 0.0;
+        for (uint32_t j = 0; j < kMgDfTopK; ++j) {
+            if (tid[j] < 0 || uint32_t(tid[j]) >= m.V || !std::isfinite(zv[j])) continue;
+            zsum += std::exp(zv[j] - zmax);
+            if (alt < 0 && tid[j] != out->ids[i]) {
+                alt = tid[j];
+                za  = zv[j];
+            }
+        }
+        if (alt < 0) continue;
+        out->alt_ids[i]   = alt;
+        out->alt_probs[i] = zsum > 0.0 ? static_cast<float>(std::exp(za - zmax) / zsum) : 0.0f;
+    }
     return Status::Ok();
 }
 

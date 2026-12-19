@@ -31,6 +31,24 @@
 //     returning Unsupported (shape / alignment, never a function of R) falls back to the unfused calls.
 //   * TP = 2: o_proj / down partials are BF16 and reduced by comm->all_reduce_bf16 (half the AR bytes);
 //     STATOR_NO_MG_BF16_AR=1 => F32 partials + FP32 AllReduce (same flag as the DFlash-2 drafter).
+//
+// Wave C routing (latched once in create(); the hot path never calls getenv):
+//   * prefill fused norm + quant: the input / pre_feedforward / next-layer norms of a prefill chunk write the MXF4
+//     activation rows directly (mg_centered_rmsnorm_mxf4_quant_rows before layer 0, mg_post_norm_res_add_norm_mxf4_
+//     quant_rows after the o_proj and mlp_down AllReduce) — BITWISE == norm + mg_nvfp4_prefill_mxf4_quant_rows. sc.x
+//     is still written (cuBLASLt fallback consumers). Rollback STATOR_NO_MG_PREFILL_FUSED_QUANT=1.
+//   * R = 1 greedy lm_head: CUDA-core mg_nvfp4_gemv_exact + mg_argmax_exact (GB10 TP = 2: 1.7076 vs 2.0495 ms for the
+//     fused W4A16 MMA lm_head + argmax); R > 1 keeps the fused MMA head. NOTE: the two kernels are NOT bitwise equal
+//     (different FP32 summation order), so a T = 0 argmax near-tie can resolve differently in an R = 1 decode step
+//     than in a verify row => strict spec-on == spec-off (G1) token parity needs STATOR_NO_MG_LMHEAD_R1_GEMV=1.
+//   * multi-branch DFlash-2 tree verify (mg_tree_spec.hpp, R = 1 + k + n_alt <= 32 rows, T = 0 only, drafter proposals
+//     only): ONE target pass over the tree with tree-masked exact attention (kernels/mg_tree_attn_exact.hpp), the step
+//     K / V of every layer kept in spec_{k,v} (SWA) / spec_f{k,v} (Full) until acceptance, then
+//     mg_tree_kv_commit_{swa,paged}_exact write ONLY the accepted path. Verify + commit are CUDA graphs keyed by
+//     (kTreeStepVerify | kTreeStepCommit, R). T > 0, suffix proposals and chains without a runner-up keep the linear
+//     R <= 16 verify. Rollback STATOR_NO_MG_TREE_VERIFY=1.
+//   * STATOR_MG_PROFILE=1: per-phase wall-clock timing (draft / verify / commit / ingest every 64 spec steps, every
+//     prefill chunk) to stderr; adds a stream sync per timed phase, so it is a diagnostics mode only.
 
 #include "mg_graph.hpp"
 
@@ -39,10 +57,12 @@
 #include "kernels/mg_kernels.hpp"
 #include "kernels/mg_prefill_attn.hpp"
 #include "kernels/mg_prefill_mxf4.hpp"
+#include "kernels/mg_tree_attn_exact.hpp"
 #include "mg_config.hpp"
 #include "mg_constants.hpp"
 #include "mg_dflash.hpp"
 #include "mg_kv_state.hpp"
+#include "mg_tree_spec.hpp"
 #include "mg_weights.hpp"
 
 #include "format/hash.hpp"
@@ -63,6 +83,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <mutex>
@@ -109,6 +130,31 @@ struct StepIn {
 };
 static_assert(std::is_trivially_copyable_v<StepIn> && sizeof(StepIn) == 144u + 4u * kRows, "StepIn is a POD");
 static_assert(offsetof(StepIn, ids) == sizeof(kn::MgStepMetaDev), "ids follow the step metadata");
+
+// ---- multi-branch tree verify (R <= 32) -------------------------------------------------------------------------------
+inline constexpr uint32_t kTreeRows = kMgTreeMaxNodes;  // tree verify rows (one dual-m16 W4A16 pass)
+inline constexpr uint32_t kTreeStepVerify = 4;  // GraphKey::step_kind of the tree verify pass
+inline constexpr uint32_t kTreeStepCommit = 5;  // ... of the accepted-path KV commit
+inline constexpr const char* kMgNoLmHeadR1GemvEnv = "STATOR_NO_MG_LMHEAD_R1_GEMV";
+inline constexpr const char* kMgProfileEnv        = "STATOR_MG_PROFILE";
+inline constexpr uint64_t kProfileEvery           = 64;  // spec steps per profile summary line
+static_assert(kTreeRows == 2u * kRows && kTreeRows == kn::kMgW4fMaxRows, "tree pass = two 16-row step-meta halves");
+static_assert(kTreeStepVerify != kMgDfStepVerify && kTreeStepVerify != kMgDfStepCommit &&
+                  kTreeStepVerify != kMgDfStepBody && kTreeStepVerify != kMgDfStepIngest &&
+                  kTreeStepCommit != kMgDfStepVerify && kTreeStepCommit != kMgDfStepCommit &&
+                  kTreeStepCommit != kMgDfStepBody && kTreeStepCommit != kMgDfStepIngest && kTreeStepVerify > 1u &&
+                  kTreeStepCommit > 1u,
+              "tree GraphKey::step_kind must not collide with decode / verify / DFlash-2 graphs on the same stream");
+
+// Device tree block: ONE async H2D before the tree verify graph and one before the commit graph. half[h] is the
+// MgStepMetaDev of tree rows [16 h, 16 h + 16) (pos = node_pos; mg_qk_norm_rope_exact takes <= 16 meta rows), `tree`
+// feeds the tree attentions / commits and its ids[] are the embedding input.
+struct TreeIn {
+    kn::MgStepMetaDev half[2];
+    MgTreeMetaDev     tree;
+};
+static_assert(std::is_trivially_copyable_v<TreeIn> && offsetof(TreeIn, tree) == 2u * sizeof(kn::MgStepMetaDev),
+              "TreeIn is a POD");
 
 enum class Head : uint8_t { None = 0, Greedy = 1, Logits = 2 };
 
@@ -174,16 +220,19 @@ inline constexpr uint32_t kTpFlagCancel = 1u;
 
 // DFlash-2 step records (rank 0 -> rank 1 broadcast_bytes inside spec_step, so serving and debug share one protocol):
 //   plan     : n = k_req (0 => plain decode), flags bit0 = suffix proposal (aux = k, ids = drafts)
-//   proposal : n = drafted k (UINT32_MAX => rank 0's propose failed), ids = drafts
-//   outcome  : n = emitted tokens (1..k + 1), aux = accepted drafts, ids = emitted tokens
+//   proposal : n = drafted k (UINT32_MAX => rank 0's propose failed), ids = drafts, ext = runner-up alt ids (tree)
+//   outcome  : n = emitted tokens (1..k + 1), aux = accepted drafts, ids = emitted tokens, ext = accepted tree path
+//              nodes (tree verify; path_nodes[0] = 0 = anchor)
+// Both ranks build the tree from (anchor, P, proposal ids, proposal ext) => identical trees, no extra collective.
 struct TpSpecWire {
     uint32_t magic;
     uint32_t n;
     uint32_t flags;
     uint32_t aux;
     int32_t  ids[16];
+    int32_t  ext[16];
 };
-static_assert(std::is_trivially_copyable_v<TpSpecWire> && sizeof(TpSpecWire) == 80, "TpSpecWire is an 80 B POD");
+static_assert(std::is_trivially_copyable_v<TpSpecWire> && sizeof(TpSpecWire) == 144, "TpSpecWire is a 144 B POD");
 constexpr auto kTpHeartbeat = std::chrono::milliseconds(500);
 
 struct TpCmd {
@@ -392,7 +441,18 @@ struct MuseGlimmerEngine::Impl {
     bool     decode_fused     = false;  // w4a16_mma && !STATOR_NO_MG_DECODE_FUSED
     bool     fused_lmhead     = false;  // w4a16_mma && !STATOR_NO_MG_FUSED_LMHEAD
     bool     bf16_ar          = false;  // tp && !STATOR_NO_MG_BF16_AR
+    // Wave C routing (latched ONCE in create(), before init_scratch; see the file header):
+    bool     prefill_fused_quant = false;  // mxf4_prefill && !STATOR_NO_MG_PREFILL_FUSED_QUANT
+    bool     lmhead_r1_gemv      = false;  // w4a16_mma && !STATOR_NO_MG_LMHEAD_R1_GEMV: R = 1 greedy head on the GEMV
+    bool     tree_verify         = false;  // df_on && w4a16_mma && !STATOR_NO_MG_TREE_VERIFY
+    bool     profile_on          = false;  // STATOR_MG_PROFILE=1
+    uint32_t xrows               = kRows;  // exact-pass row capacity: kTreeRows with tree_verify, else kRows
     uint64_t graph_captures = 0, graph_launches = 0;
+    // STATOR_MG_PROFILE accumulators (ms; reset after every summary line).
+    struct Prof {
+        uint64_t steps = 0, tree_steps = 0, tokens = 0, drafts = 0, accepted = 0;
+        double   draft = 0.0, verify = 0.0, commit = 0.0, ingest = 0.0;
+    } prof;
 
     // ---- DFlash-2 ------------------------------------------------------------------------------------------------
     bool                df_on = false;      // SpecMode::DFlash
@@ -411,10 +471,13 @@ struct MuseGlimmerEngine::Impl {
         CudaBuffer lmhead_ws;  // fused lm_head + argmax partials (fused_lmhead)
         CudaBuffer logits, am_send, am_recv, lgath, lfull;
         CudaBuffer step, pids, inv_freq, taps;
-        CudaBuffer spec_k, spec_v;  // DFlash-2 deferred SWA commit: [num_swa][16][KDl] BF16 each
+        CudaBuffer spec_k, spec_v;    // DFlash-2 deferred SWA commit: [num_swa][xrows][KDl] BF16 each
+        CudaBuffer spec_fk, spec_fv;  // tree verify deferred paged commit: [num_full][32][KDl] BF16 each
+        CudaBuffer tree;              // TreeIn (tree_verify)
     } sc;
     struct Pinned {
         CudaBuffer step, pids, am, logits, sample_out;
+        CudaBuffer tree;    // TreeIn staging (tree_verify)
         CudaBuffer dprobs;  // DFlash-2 Mode B one-hot draft distributions [kMaxTokensPerStep - 1][V] F32
     } md;
     CudaBuffer kv_pool;   // [num_full][K | V][pages_total, pt, Hkv_l, 128] BF16
@@ -500,8 +563,12 @@ struct MuseGlimmerEngine::Impl {
         return Status::Ok();
     }
 
+    // Activation buffers hold Rmax = max(chunk_rows, xrows) rows; the per-exact-pass buffers (attention partials, argmax
+    // records, deferred step K / V) hold xrows = 32 rows when tree verify is on (else 16). The prefill-only GEMM / MXF4
+    // scratch exists only when prefill chunks (> 16 rows) run at all.
     Status build_scratch() {
         const uint64_t R = Rmax;
+        const uint64_t X = xrows;
         MGE_TRY(alloc(R * D * 2u, &sc.h));
         MGE_TRY(alloc(R * D * 2u, &sc.x));
         MGE_TRY(alloc(R * QDl * 2u, &sc.q));
@@ -512,8 +579,8 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(alloc(R * D * 4u, &sc.o));  // odt: BF16 (TP = 1 / BF16 AR) or F32 (TP = 2 FP32 AR)
         MGE_TRY(alloc(R * Il * 2u, &sc.mg));
         MGE_TRY(alloc(R * Il * 2u, &sc.mu));
-        MGE_TRY(alloc(kn::mg_attn_partial_bytes(kRows, Hql, head_dim), &sc.partial));
-        if (R > kRows) {
+        MGE_TRY(alloc(kn::mg_attn_partial_bytes(xrows, Hql, head_dim), &sc.partial));
+        if (chunk_rows > kRows) {
             MGE_TRY(alloc(gemm_scratch_bytes, &sc.gemm));
             MGE_TRY(alloc(kLtWorkspace, &sc.lt));
             // ONE reusable quantized-activation buffer for every prefill projection: sized for the widest K (q / k /
@@ -525,8 +592,8 @@ struct MuseGlimmerEngine::Impl {
         }
         if (fused_lmhead) MGE_TRY(alloc(kn::mg_nvfp4_lm_head_argmax_workspace_bytes(w->lm_head.n), &sc.lmhead_ws));
         MGE_TRY(alloc(uint64_t(kRows) * Vl * 4u, &sc.logits));
-        MGE_TRY(alloc(uint64_t(kRows) * 8u, &sc.am_send));
-        MGE_TRY(alloc(uint64_t(W) * kRows * 8u, &sc.am_recv));
+        MGE_TRY(alloc(X * 8u, &sc.am_send));
+        MGE_TRY(alloc(uint64_t(W) * X * 8u, &sc.am_recv));
         if (tp) {
             MGE_TRY(alloc(uint64_t(W) * kRows * Vl * 4u, &sc.lgath));
             MGE_TRY(alloc(uint64_t(kRows) * V * 4u, &sc.lfull));
@@ -536,13 +603,19 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(alloc(uint64_t(head_dim / 2u) * 4u, &sc.inv_freq));
         if (taps_on) MGE_TRY(alloc(uint64_t(df_T) * R * D * 2u, &sc.taps));  // interleaved [Rmax, T * D]
         if (df_on) {
-            MGE_TRY(alloc(uint64_t(mc.num_swa_layers) * kRows * KDl * 2u, &sc.spec_k));
-            MGE_TRY(alloc(uint64_t(mc.num_swa_layers) * kRows * KDl * 2u, &sc.spec_v));
+            MGE_TRY(alloc(uint64_t(mc.num_swa_layers) * X * KDl * 2u, &sc.spec_k));
+            MGE_TRY(alloc(uint64_t(mc.num_swa_layers) * X * KDl * 2u, &sc.spec_v));
             MGE_TRY(alloc_pinned(uint64_t(kMaxTokensPerStep - 1u) * V * 4u, &md.dprobs));
+        }
+        if (tree_verify) {
+            MGE_TRY(alloc(uint64_t(mc.num_full_layers) * kTreeRows * KDl * 2u, &sc.spec_fk));
+            MGE_TRY(alloc(uint64_t(mc.num_full_layers) * kTreeRows * KDl * 2u, &sc.spec_fv));
+            MGE_TRY(alloc(sizeof(TreeIn), &sc.tree));
+            MGE_TRY(alloc_pinned(sizeof(TreeIn), &md.tree));
         }
         MGE_TRY(alloc_pinned(sizeof(StepIn), &md.step));
         MGE_TRY(alloc_pinned(R * 4u, &md.pids));
-        MGE_TRY(alloc_pinned(uint64_t(W) * kRows * 8u, &md.am));
+        MGE_TRY(alloc_pinned(uint64_t(W) * X * 8u, &md.am));
         MGE_TRY(alloc_pinned(uint64_t(kRows) * V * 4u, &md.logits));
         MGE_TRY(alloc_pinned(uint64_t(kRows) * 4u, &md.sample_out));
         return Status::Ok();
@@ -606,8 +679,21 @@ struct MuseGlimmerEngine::Impl {
     // =================================================================================================================
     // Rows-exact decode / verify linear [R <= 16, K] -> [R, N]: W4A16 warp MMA or the CUDA-core exact GEMV (w4a16_mma,
     // fixed at init — never a function of R).
+    // Tree verify (R = 17..32): ONE dual-m16 r16 MMA pass when eligible, else rows-exact 16-row chunks of the same
+    // dispatch (the CUDA-core GEMV caps at 16 rows) — every row keeps the bits of a 1-row call either way.
     Status gemv(const uint16_t* x, const kn::MgNvfp4Weight& w, void* out, DType out_dt, uint32_t R) {
-        return kn::mg_nvfp4_gemv_or_mma(cs(), x, w, out, out_dt, R, w4a16_mma);
+        if (R <= kRows) return kn::mg_nvfp4_gemv_or_mma(cs(), x, w, out, out_dt, R, w4a16_mma);
+        if (w4a16_mma && kn::mg_nvfp4_w4a16_r16_mma_eligible(x, w)) {
+            return kn::mg_nvfp4_w4a16_r16_mma(cs(), x, w, out, out_dt, R);
+        }
+        const uint64_t esz = out_dt == DType::F32 ? 4u : 2u;
+        for (uint32_t r0 = 0; r0 < R; r0 += kRows) {
+            const uint32_t m = std::min(kRows, R - r0);
+            MGE_TRY(kn::mg_nvfp4_gemv_or_mma(cs(), x + uint64_t(r0) * w.k, w,
+                                             static_cast<uint8_t*>(out) + uint64_t(r0) * w.n * esz, out_dt, m,
+                                             w4a16_mma));
+        }
+        return Status::Ok();
     }
 
     // ---- exact passes (R <= 16) ------------------------------------------------------------------------------------
@@ -672,6 +758,44 @@ struct MuseGlimmerEngine::Impl {
         return st;
     }
 
+    // Fused centered norm + MXF4 quant (prefill_fused_quant): x = bf16(norm(h)) is still written (sc.x feeds the
+    // cuBLASLt fallback consumers through a->x) and a->q holds its MXF4 rows — BITWISE == mg_centered_rmsnorm_exact +
+    // prefill_act. Unsupported (nothing enqueued) => exactly that unfused pair.
+    Status prefill_norm_act(const uint16_t* h, const uint16_t* w_norm, uint16_t* x, uint32_t R, PAct* a) {
+        if (prefill_fused_quant && sc.mxf4.valid()) {
+            a->x = x;
+            a->R = R;
+            a->q = kn::MgMxf4Rows{};
+            const Status st = kn::mg_centered_rmsnorm_mxf4_quant_rows(cs(), h, w_norm, R, D, mc.rms_norm_eps, mxf4_terms,
+                                                                      dptr<void>(sc.mxf4), sc.mxf4.size, &a->q, x);
+            if (!unsupported(st)) return st;
+            a->q = kn::MgMxf4Rows{};
+        }
+        MGE_TRY(kn::mg_centered_rmsnorm_exact(cs(), h, w_norm, x, R, D, mc.rms_norm_eps));
+        return prefill_act(x, D, R, a);
+    }
+
+    // Post-sublayer residual + next centered norm + MXF4 quant on the (all-reduced) sc.o: h += post_norm(o),
+    // x = next_norm(h), a->q = quant(x) — BITWISE == mg_centered_rmsnorm_res_add_exact(next_w) + prefill_act.
+    Status prefill_res_norm_act(const uint16_t* post_w, const uint16_t* next_w, uint32_t R, PAct* a) {
+        uint16_t* const h = dptr<uint16_t>(sc.h);
+        uint16_t* const x = dptr<uint16_t>(sc.x);
+        const void*     o = dptr<const void>(sc.o);
+        if (prefill_fused_quant && sc.mxf4.valid()) {
+            a->x = x;
+            a->R = R;
+            a->q = kn::MgMxf4Rows{};
+            const Status st = kn::mg_post_norm_res_add_norm_mxf4_quant_rows(
+                cs(), o, odt, post_w, h, next_w, R, D, mc.post_norm_eps, mc.rms_norm_eps, true, mxf4_terms,
+                dptr<void>(sc.mxf4), sc.mxf4.size, &a->q, x);
+            if (!unsupported(st)) return st;
+            a->q = kn::MgMxf4Rows{};
+        }
+        MGE_TRY(kn::mg_centered_rmsnorm_res_add_exact(cs(), o, odt, post_w, h, R, D, mc.post_norm_eps, next_w, x,
+                                                      mc.rms_norm_eps, true));
+        return prefill_act(x, D, R, a);
+    }
+
     // out [R, N] = a.x @ W^T: MXF4 W4A4 GEMM when the activation was quantized and W is eligible, else the cached
     // cuBLASLt BF16 GEMM (exact weight dequant; also every GEMM on a pre-sm_120 device);
     // STATOR_NO_MG_MXF4_PREFILL=1 (prefill_legacy) => the legacy mg_nvfp4_gemm_prefill everywhere.
@@ -706,9 +830,13 @@ struct MuseGlimmerEngine::Impl {
                                            static_cast<uint32_t>(df_tap_slot[l]), df_T);
     }
 
-    // Deferred-commit step K / V of SWA layer `si` (spec verify): [16, KDl] BF16.
+    // Deferred-commit step K / V of SWA layer `si` (spec verify): [xrows, KDl] BF16.
     uint16_t* spec_kv(uint32_t which, uint32_t si) const noexcept {
-        return dptr<uint16_t>(which == 0u ? sc.spec_k : sc.spec_v, uint64_t(si) * kRows * KDl * 2u);
+        return dptr<uint16_t>(which == 0u ? sc.spec_k : sc.spec_v, uint64_t(si) * xrows * KDl * 2u);
+    }
+    // Deferred-commit step K / V of Full layer `fi` (tree verify): [32, KDl] BF16.
+    uint16_t* spec_fkv(uint32_t which, uint32_t fi) const noexcept {
+        return dptr<uint16_t>(which == 0u ? sc.spec_fk : sc.spec_fv, uint64_t(fi) * kTreeRows * KDl * 2u);
     }
 
     // All layers of one pass. exact: R <= 16 rows, positions from the device step block (d_meta) — capture-safe.
@@ -736,7 +864,14 @@ struct MuseGlimmerEngine::Impl {
         const float eps = mc.rms_norm_eps, peps = mc.post_norm_eps;
 
         MGE_TRY(kn::mg_embed_nvfp4_exact(s, ids, w4(w->embed), h, R, 0, true, eps));
-        MGE_TRY(kn::mg_centered_rmsnorm_exact(s, h, w->layers[0].input_norm.dev_ptr<const uint16_t>(), x, R, D, eps));
+        // !exact: ax = x quantized ONCE for q / k / v / gate — produced by the (fused) norm + quant before layer 0 and
+        // by the (fused) post_ff residual + next input_layernorm + quant at the end of every non-final layer.
+        PAct ax;
+        if (exact) {
+            MGE_TRY(kn::mg_centered_rmsnorm_exact(s, h, w->layers[0].input_norm.dev_ptr<const uint16_t>(), x, R, D, eps));
+        } else {
+            MGE_TRY(prefill_norm_act(h, w->layers[0].input_norm.dev_ptr<const uint16_t>(), x, R, &ax));
+        }
         for (uint32_t l = 0; l < L; ++l) {
             const MgLayerWeights& lw = w->layers[l];
             const bool swa_defer = defer && exact && !mc.is_full(l);
@@ -745,8 +880,6 @@ struct MuseGlimmerEngine::Impl {
             if (exact) {
                 MGE_TRY(exact_qkvg(x, lw, q, k, v, g, R));
             } else {
-                PAct ax;  // x quantized ONCE for q / k / v / gate
-                MGE_TRY(prefill_act(x, D, R, &ax));
                 MGE_TRY(prefill_linear(ax, lw.q, q, DType::BF16));
                 MGE_TRY(prefill_linear(ax, lw.k, k, DType::BF16));
                 MGE_TRY(prefill_linear(ax, lw.v, v, DType::BF16));
@@ -790,14 +923,16 @@ struct MuseGlimmerEngine::Impl {
                 MGE_TRY(prefill_linear(aa, lw.o, o, odt));
             }
             MGE_TRY(allreduce_o(R));
-            MGE_TRY(kn::mg_centered_rmsnorm_res_add_exact(s, o, odt, lw.post_attn_norm.dev_ptr<const uint16_t>(), h, R, D,
-                                                          peps, lw.pre_ff_norm.dev_ptr<const uint16_t>(), x, eps, true));
             if (exact) {
+                MGE_TRY(kn::mg_centered_rmsnorm_res_add_exact(s, o, odt, lw.post_attn_norm.dev_ptr<const uint16_t>(), h,
+                                                              R, D, peps, lw.pre_ff_norm.dev_ptr<const uint16_t>(), x,
+                                                              eps, true));
                 MGE_TRY(exact_gate_up(x, lw, mgp, mup, R));
                 MGE_TRY(exact_linear(mgp, lw.mlp_down, o, odt, R));
             } else {
-                PAct am;  // x quantized ONCE for mlp gate / up
-                MGE_TRY(prefill_act(x, D, R, &am));
+                PAct am;  // x quantized ONCE for mlp gate / up (fused with the post_attn residual + pre_ff norm)
+                MGE_TRY(prefill_res_norm_act(lw.post_attn_norm.dev_ptr<const uint16_t>(),
+                                             lw.pre_ff_norm.dev_ptr<const uint16_t>(), R, &am));
                 MGE_TRY(prefill_linear(am, lw.mlp_gate, mgp, DType::BF16));
                 MGE_TRY(prefill_linear(am, lw.mlp_up, mup, DType::BF16));
                 MGE_TRY(kn::mg_swiglu_exact(s, mgp, mup, mgp, R, Il));
@@ -809,15 +944,20 @@ struct MuseGlimmerEngine::Impl {
             const bool last = l + 1u == L;
             const uint16_t* next_w = last ? w->final_norm.dev_ptr<const uint16_t>()
                                           : w->layers[l + 1u].input_norm.dev_ptr<const uint16_t>();
-            // Fused next norm: next layer's centered input_layernorm, or the final standard norm (x * w).
-            MGE_TRY(kn::mg_centered_rmsnorm_res_add_exact(s, o, odt, lw.post_ff_norm.dev_ptr<const uint16_t>(), h, R, D,
-                                                          peps, next_w, x, eps, !last));
+            if (!exact && !last) {
+                // Prefill: post_ff residual + next input_layernorm + quant of the next layer's q / k / v / gate input.
+                MGE_TRY(prefill_res_norm_act(lw.post_ff_norm.dev_ptr<const uint16_t>(), next_w, R, &ax));
+            } else {
+                // Fused next norm: next layer's centered input_layernorm, or the final standard norm (x * w).
+                MGE_TRY(kn::mg_centered_rmsnorm_res_add_exact(s, o, odt, lw.post_ff_norm.dev_ptr<const uint16_t>(), h, R,
+                                                              D, peps, next_w, x, eps, !last));
+            }
             MGE_TRY(tap_hook(l, R));
         }
         return Status::Ok();
     }
 
-    // Greedy head over final-normed rows [r0, r0 + n) of sc.x (n <= 16): per-rank argmax records -> sc.am_send
+    // Greedy head over final-normed rows [r0, r0 + n) of sc.x (n <= xrows): per-rank argmax records -> sc.am_send
     // ([n] F32 values | [n] I32 global ids); TP = 2 gathers them rank-major into sc.am_recv.
     Status enqueue_head_greedy(uint32_t r0, uint32_t n) {
         const cudaStream_t s = cs();
@@ -825,21 +965,31 @@ struct MuseGlimmerEngine::Impl {
         float* vals = dptr<float>(sc.am_send);                            // [n] F32 at byte 0
         int32_t* ids = dptr<int32_t>(sc.am_send, uint64_t(n) * 4u);       // [n] I32 at byte n * 4
         // T = 0 argmax on raw logits: 20 * tanh(x * m / 20) is strictly monotonic (contract §3.3).
+        // R = 1 (lmhead_r1_gemv): CUDA-core exact GEMV + argmax — measured faster than the fused MMA head at R = 1
+        // (GB10 TP = 2: 1.7076 vs 2.0495 ms); NOT bitwise equal to the MMA head of the R > 1 verify rows (file header).
         // fused_lmhead: lm_head W4A16 MMA + argmax in ONE pass (no [n, Vl] F32 logits round trip; sc.logits is NOT
-        // written — only Head::Logits passes read it). ids / value bits == mg_argmax_exact(r16 logits).
-        bool fused = false;
-        if (fused_lmhead) {
+        // written — only Head::Logits passes read it). ids / value bits == mg_argmax_exact(r16 logits). Rows 1..32.
+        bool done = false;
+        if (n == 1u && lmhead_r1_gemv) {
+            float* lg = dptr<float>(sc.logits);
+            MGE_TRY(kn::mg_nvfp4_gemv_exact(s, xr, w4(w->lm_head), lg, DType::F32, 1u));
+            MGE_TRY(kn::mg_argmax_exact(s, lg, DType::F32, ids, vals, 1u, Vl, vlo));
+            done = true;
+        }
+        if (!done && fused_lmhead) {
             const Status st = kn::mg_nvfp4_lm_head_argmax_w4a16_mma(s, xr, w4(w->lm_head), ids, vals, n, vlo,
                                                                     dptr<void>(sc.lmhead_ws), sc.lmhead_ws.size);
             if (!unsupported(st)) {
                 MGE_TRY(st);
-                fused = true;
+                done = true;
             }
         }
-        if (!fused) {
-            float* lg = dptr<float>(sc.logits);
-            MGE_TRY(gemv(xr, w4(w->lm_head), lg, DType::F32, n));
-            MGE_TRY(kn::mg_argmax_exact(s, lg, DType::F32, ids, vals, n, Vl, vlo));
+        // Unfused: sc.logits holds 16 rows => 16-row chunks for a tree verify head (rows-exact, same bits).
+        for (uint32_t c0 = 0; !done && c0 < n; c0 += kRows) {
+            const uint32_t m  = std::min(kRows, n - c0);
+            float*         lg = dptr<float>(sc.logits);
+            MGE_TRY(gemv(xr + uint64_t(c0) * D, w4(w->lm_head), lg, DType::F32, m));
+            MGE_TRY(kn::mg_argmax_exact(s, lg, DType::F32, ids + c0, vals + c0, m, Vl, vlo));
         }
         if (tp) {
             MGE_TRY(comm->all_gather_bf16(sc.am_send.view(0, uint64_t(n) * 8u), sc.am_recv.view(0, uint64_t(W) * n * 8u),
@@ -963,6 +1113,183 @@ struct MuseGlimmerEngine::Impl {
         }
         ++graph_captures;
         return stream->capture_and_launch(key, [this, slot, R]() { return enqueue_spec_commit(slot, R); });
+    }
+
+    // =================================================================================================================
+    // Multi-branch DFlash-2 tree verify (tree_verify; R = tree.n_nodes <= 32 rows, T = 0 greedy head only)
+    // =================================================================================================================
+    const kn::MgStepMetaDev* tree_half(uint32_t hf) const noexcept {
+        return dptr<const kn::MgStepMetaDev>(sc.tree, offsetof(TreeIn, half) + uint64_t(hf) * sizeof(kn::MgStepMetaDev));
+    }
+    const MgTreeMetaDev* tree_meta() const noexcept { return dptr<const MgTreeMetaDev>(sc.tree, offsetof(TreeIn, tree)); }
+
+    // Stages the TreeIn block (acc != nullptr: the accepted path as n_commit / commit_nodes) and uploads it with ONE
+    // async H2D (fixed device address => graph replay == eager).
+    Status upload_tree(const MgSpecTree& t, const MgTreeAccept* acc) {
+        MGE_TRY(stream->synchronize());  // the pinned block is rewritten below
+        TreeIn* ti = host<TreeIn>(md.tree);
+        std::memset(ti, 0, sizeof(TreeIn));
+        for (uint32_t hf = 0; hf < 2u; ++hf) {
+            kn::MgStepMetaDev& sm = ti->half[hf];
+            sm.hist_len = t.hist_pos;
+            sm.n_commit = 0;
+            for (uint32_t r = 0; r < kRows; ++r) {
+                const uint32_t node = hf * kRows + r;
+                const bool     live = node < t.n_nodes;
+                sm.pos[r]    = live ? t.meta.node_pos[node] : -1;
+                sm.kv_len[r] = live ? t.meta.node_pos[node] + 1 : 0;
+            }
+        }
+        ti->tree = t.meta;
+        if (acc != nullptr) mg_tree_meta_set_commit(&ti->tree, *acc);
+        return stream->copy_h2d_async(sc.tree.view(0, sizeof(TreeIn)), ti, sizeof(TreeIn));
+    }
+
+    // ONE target pass over the R tree rows (order: kernels/mg_tree_attn_exact.hpp):
+    //   embed(tree ids) -> per layer: q | k | v | gate of ALL R rows in ONE (dual-m16) launch -> QK norm + RoPE at
+    //   node_pos (MgStepMetaDev halves: rows [0, 16) and [16, R)) -> tree-masked attention over committed history +
+    //   the row's root path (step K / V kept in spec_kv / spec_fkv; NO ring / pool write) -> gate -> o_proj (r16) -> AR
+    //   -> residual + pre_ff norm -> gate_up_swiglu -> down (r16) -> AR -> residual + next norm -> taps; greedy head
+    //   over all R rows. Embed / norms / gate / residual / argmax / taps are meta-free row-wise kernels (<= 16384 rows)
+    //   and every launcher is rows-exact => tree row r == a sequential 1-row decode along r's path, bitwise.
+    Status enqueue_tree_verify(uint32_t slot, uint32_t R) {
+        const cudaStream_t   s    = cs();
+        const MgTreeMetaDev* tm   = tree_meta();
+        const int32_t*       ids  = dptr<const int32_t>(sc.tree, offsetof(TreeIn, tree) + offsetof(MgTreeMetaDev, ids));
+        uint16_t*            h    = dptr<uint16_t>(sc.h);
+        uint16_t*            x    = dptr<uint16_t>(sc.x);
+        uint16_t*            q    = dptr<uint16_t>(sc.q);
+        uint16_t*            g    = dptr<uint16_t>(sc.g);
+        uint16_t*            at   = dptr<uint16_t>(sc.attn);
+        uint16_t*            mgp  = dptr<uint16_t>(sc.mg);
+        uint16_t*            mup  = dptr<uint16_t>(sc.mu);
+        void*                o    = dptr<void>(sc.o);
+        float*               part = dptr<float>(sc.partial);  // non-null: the same split-KV mode as decode / linear verify
+        const uint64_t       pbytes = sc.partial.size;
+        const float*         inv    = rope_any ? dptr<const float>(sc.inv_freq) : nullptr;
+        const float          eps = mc.rms_norm_eps, peps = mc.post_norm_eps;
+
+        MGE_TRY(kn::mg_embed_nvfp4_exact(s, ids, w4(w->embed), h, R, 0, true, eps));
+        MGE_TRY(kn::mg_centered_rmsnorm_exact(s, h, w->layers[0].input_norm.dev_ptr<const uint16_t>(), x, R, D, eps));
+        for (uint32_t l = 0; l < L; ++l) {
+            const MgLayerWeights& lw   = w->layers[l];
+            const bool            full = mc.is_full(l);
+            const uint32_t        li   = static_cast<uint32_t>(full ? mc.full_index[l] : mc.swa_index[l]);
+            uint16_t* const       k    = full ? spec_fkv(0u, li) : spec_kv(0u, li);
+            uint16_t* const       v    = full ? spec_fkv(1u, li) : spec_kv(1u, li);
+            MGE_TRY(exact_qkvg(x, lw, q, k, v, g, R));
+            const bool rope = mc.uses_rope(l);
+            for (uint32_t r0 = 0; r0 < R; r0 += kRows) {
+                const uint32_t  m  = std::min(kRows, R - r0);
+                uint16_t* const qh = q + uint64_t(r0) * QDl;
+                uint16_t* const kh = k + uint64_t(r0) * KDl;
+                MGE_TRY(kn::mg_qk_norm_rope_exact(s, qh, kh, qh, kh, rope ? inv : nullptr, m, Hql, Hkvl, head_dim,
+                                                  tree_half(r0 / kRows), 0, rope, mc.qk_scale_factor, 1.0f, eps));
+            }
+            if (full) {
+                MGE_TRY(kn::mg_full_attn_tree_exact(s, q, k, v, paged(li, slot), at, part, pbytes, R, Hql, Hkvl, head_dim,
+                                                    tm, sm_scale));
+            } else {
+                const MgSlotState& st = *slots[slot];
+                MGE_TRY(kn::mg_swa_attn_tree_exact(s, q, k, v, st.plane(li, 0).dev_ptr<uint16_t>(),
+                                                   st.plane(li, 1).dev_ptr<uint16_t>(), at, part, pbytes, R, Hql, Hkvl,
+                                                   head_dim, cap, win, tm, sm_scale));
+            }
+            MGE_TRY(kn::mg_attn_gate_exact(s, at, g, at, R, QDl));
+            MGE_TRY(exact_linear(at, lw.o, o, odt, R));
+            MGE_TRY(allreduce_o(R));
+            MGE_TRY(kn::mg_centered_rmsnorm_res_add_exact(s, o, odt, lw.post_attn_norm.dev_ptr<const uint16_t>(), h, R, D,
+                                                          peps, lw.pre_ff_norm.dev_ptr<const uint16_t>(), x, eps, true));
+            MGE_TRY(exact_gate_up(x, lw, mgp, mup, R));
+            MGE_TRY(exact_linear(mgp, lw.mlp_down, o, odt, R));
+            MGE_TRY(allreduce_o(R));
+            const bool      last   = l + 1u == L;
+            const uint16_t* next_w = last ? w->final_norm.dev_ptr<const uint16_t>()
+                                          : w->layers[l + 1u].input_norm.dev_ptr<const uint16_t>();
+            MGE_TRY(kn::mg_centered_rmsnorm_res_add_exact(s, o, odt, lw.post_ff_norm.dev_ptr<const uint16_t>(), h, R, D,
+                                                          peps, next_w, x, eps, !last));
+            MGE_TRY(tap_hook(l, R));
+        }
+        return enqueue_head_greedy(0, R);
+    }
+
+    // Accepted-path commit (after acceptance; TreeIn carries n_commit / commit_nodes): SWA rings via
+    // mg_tree_kv_commit_swa_exact, Full layers' paged pool via mg_tree_kv_commit_paged_exact. Rejected rows never
+    // touch a cache.
+    Status enqueue_tree_commit(uint32_t slot, uint32_t R) {
+        const MgTreeMetaDev* tm = tree_meta();
+        const MgSlotState&   st = *slots[slot];
+        for (uint32_t l = 0; l < L; ++l) {
+            if (mc.is_full(l)) {
+                const uint32_t fi = static_cast<uint32_t>(mc.full_index[l]);
+                MGE_TRY(kn::mg_tree_kv_commit_paged_exact(cs(), spec_fkv(0u, fi), spec_fkv(1u, fi), paged(fi, slot), R,
+                                                          Hkvl, head_dim, tm));
+            } else {
+                const uint32_t si = static_cast<uint32_t>(mc.swa_index[l]);
+                MGE_TRY(kn::mg_tree_kv_commit_swa_exact(cs(), spec_kv(0u, si), spec_kv(1u, si),
+                                                        st.plane(si, 0).dev_ptr<uint16_t>(),
+                                                        st.plane(si, 1).dev_ptr<uint16_t>(), R, Hkvl, head_dim, cap, tm));
+            }
+        }
+        return Status::Ok();
+    }
+
+    // Eager enqueue, or the CUDA graph keyed by (kind, R, slot) like the linear DFlash-2 verify / commit graphs.
+    Status run_tree_graph(uint32_t kind, uint32_t slot, uint32_t R, const std::function<Status()>& fn) {
+        if (!df_graphs) return fn();
+        GraphKey key{};
+        key.step_kind    = static_cast<uint8_t>(kind);
+        key.rows         = static_cast<uint16_t>(R);
+        key.batch_bucket = static_cast<uint16_t>(slot + 1u);
+        key.spec_mode    = static_cast<uint8_t>(SpecMode::DFlash);
+        key.flags        = static_cast<uint8_t>(kind == kTreeStepVerify ? Head::Greedy : Head::None);
+        if (stream->has_graph(key)) {
+            ++graph_launches;
+            return stream->launch_graph(key);
+        }
+        ++graph_captures;
+        return stream->capture_and_launch(key, fn);
+    }
+    Status run_tree_verify(uint32_t slot, const MgSpecTree& t) {
+        const uint32_t R = t.n_nodes;
+        if (!tree_verify || R == 0u || R > kTreeRows) {
+            return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: tree verify rows must be 1..32");
+        }
+        MGE_TRY(upload_tree(t, nullptr));
+        return run_tree_graph(kTreeStepVerify, slot, R, [this, slot, R]() { return enqueue_tree_verify(slot, R); });
+    }
+    Status run_tree_commit(uint32_t slot, const MgSpecTree& t, const MgTreeAccept& acc) {
+        const uint32_t R = t.n_nodes;
+        if (!tree_verify || R == 0u || R > kTreeRows || acc.n_emit == 0u || acc.n_emit > t.k + 1u) {
+            return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: bad tree commit");
+        }
+        MGE_TRY(upload_tree(t, &acc));
+        return run_tree_graph(kTreeStepCommit, slot, R, [this, slot, R]() { return enqueue_tree_commit(slot, R); });
+    }
+
+    // df->ingest reads tap rows [0, n): move the accepted path's rows there (row j <- row path[j]). Alternates are
+    // leaves, so at most the LAST accepted node is off the main chain (main-chain node j == row j); path[j] >= j, so an
+    // ascending in-place copy never reads a row it already overwrote.
+    Status compact_tree_taps(const int32_t* path, uint32_t n) {
+        if (!taps_on || !sc.taps.valid()) return Status::Ok();
+        const uint64_t rb = uint64_t(df_T) * D * 2u;
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint32_t src = static_cast<uint32_t>(path[j]);
+            if (src == j) continue;
+            MGE_TRY(stream->copy_d2d_async(sc.taps.view(uint64_t(j) * rb, rb), sc.taps.view(uint64_t(src) * rb, rb), rb));
+        }
+        return Status::Ok();
+    }
+
+    void prof_report() {
+        const double n = prof.steps > 0u ? double(prof.steps) : 1.0;
+        std::fprintf(stderr,
+                     "[muse_glimmer prof] rank %u: %llu spec steps (%llu tree) draft %.3f verify %.3f commit %.3f ingest "
+                     "%.3f ms/step | %.2f tok/step, %.1f%% drafts accepted\n",
+                     rank, static_cast<unsigned long long>(prof.steps), static_cast<unsigned long long>(prof.tree_steps),
+                     prof.draft / n, prof.verify / n, prof.commit / n, prof.ingest / n, double(prof.tokens) / n,
+                     prof.drafts > 0u ? 100.0 * double(prof.accepted) / double(prof.drafts) : 0.0);
+        prof = Prof{};
     }
 
     // DFlash-2 prefill ingest of the pass that just ran (rows [p, p + m), taps rows [0, m)): only positions >= lo (the
@@ -1176,7 +1503,15 @@ struct MuseGlimmerEngine::Impl {
             // DFlash-2: only the drafter window before the first anchor (position prefill_end) is ingested.
             const uint32_t df_lo =
                 df ? mg_df_detail::skip_target(a.prefill_end, df->config().sliding_window) : UINT32_MAX;
+            const Clock::time_point t_pf = profile_on ? Clock::now() : Clock::time_point{};
             MGE_TRY(run_rows(a.slot, a.toks.data() + a.prefill_done, n, a.prefill_done, a.exact_prefill, df_lo));
+            if (profile_on) {  // incl. the DFlash-2 drafter ingest of the chunk
+                MGE_TRY(stream->synchronize());
+                const double ms = ms_since(t_pf);
+                std::fprintf(stderr, "[muse_glimmer prof] rank %u: prefill %u rows @ %u: %.3f ms (%.0f tok/s)%s\n", rank, n,
+                             a.prefill_done, ms, ms > 0.0 ? 1000.0 * double(n) / ms : 0.0,
+                             a.exact_prefill ? " [exact]" : "");
+            }
             st.cursor.advance(n);
             a.prefill_done += n;
             if (a.prefill_done < a.prefill_end) return Status::Ok();
@@ -1378,10 +1713,24 @@ struct MuseGlimmerEngine::Impl {
         }
         if (plan.n == 0u) return decode_step(a);
 
+        // STATOR_MG_PROFILE: phase wall clock (draft / verify / commit / ingest), each closed by a stream sync.
+        double            ph[4] = {};
+        Clock::time_point pt    = profile_on ? Clock::now() : Clock::time_point{};
+        const auto        lap   = [&](uint32_t i) -> Status {
+            if (!profile_on) return Status::Ok();
+            const Status            s   = stream->synchronize();
+            const Clock::time_point now = Clock::now();
+            ph[i] += std::chrono::duration<double, std::milli>(now - pt).count();
+            pt = now;
+            return s;
+        };
+
         // ---- proposal: suffix copy or the drafter (TP = 2: its collectives run on both ranks) -----------------------
         const bool from_suffix          = (plan.flags & 1u) != 0u;
         uint32_t   k                    = 0u;
         int32_t    draft[kMgDfMaxBlock] = {};
+        int32_t    alts[kMgDfMaxBlock];  // runner-up per chain position (tree verify), -1 = none
+        std::fill(std::begin(alts), std::end(alts), int32_t{-1});
         if (from_suffix) {
             k = plan.aux;
             for (uint32_t i = 0; i < k; ++i) draft[i] = plan.ids[i];
@@ -1391,10 +1740,16 @@ struct MuseGlimmerEngine::Impl {
             TpSpecWire       pw{};
             pw.magic = kTpMagic;
             pw.n     = ps.ok() ? std::min(prop.k, plan.n) : UINT32_MAX;
-            for (uint32_t i = 0; i < kMgDfMaxBlock; ++i) pw.ids[i] = prop.ids[i];
+            for (uint32_t i = 0; i < kMgDfMaxBlock; ++i) {
+                pw.ids[i] = prop.ids[i];
+                pw.ext[i] = prop.alt_ids[i];
+            }
             MGE_TRY(bcast_wire(&pw));
-            // rank 0's record only carries rank 0's status: agree on BOTH ranks' propose status before either rank
-            // returns or enters run_exact (an asymmetric failure used to leave rank 0 alone in the verify AllReduce).
+            // NOT redundant (kept on purpose): the broadcast above only carries rank 0's status to rank 1. Rank 1's
+            // propose can fail on its own AFTER the drafter's collectives completed (its D2H / synchronize, a local
+            // launch error), and without this agreement rank 1 would return while rank 0 enters the verify's AllReduce
+            // alone (hang until the transport times out). ONE tiny all-gather (8 B per rank) gives both ranks the same
+            // verdict before either can diverge; at TP = 1 it is a no-op without device work.
             bool all_ok = true;
             MGE_TRY(tp_all_ok(ps.ok(), &all_ok));
             if (!ps.ok()) return ps;
@@ -1403,7 +1758,10 @@ struct MuseGlimmerEngine::Impl {
                 return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: rank 0 draft step failed");
             }
             k = pw.n;
-            for (uint32_t i = 0; i < k; ++i) draft[i] = pw.ids[i];
+            for (uint32_t i = 0; i < k; ++i) {
+                draft[i] = pw.ids[i];
+                alts[i]  = pw.ext[i];  // rank 0's record on BOTH ranks => identical trees
+            }
         }
         for (uint32_t i = 0; i < k; ++i) {
             if (draft[i] < 0 || static_cast<uint32_t>(draft[i]) >= V) {
@@ -1411,15 +1769,34 @@ struct MuseGlimmerEngine::Impl {
             }
         }
         if (k == 0u) return decode_step(a);  // the drafter declined (empty chain)
+        MGE_TRY(lap(0u));
 
-        // ---- verify: ONE rows-exact pass of [anchor, d_0 .. d_{k-1}], SWA commit deferred --------------------------
-        const uint32_t R                     = k + 1u;
+        // ---- tree (T = 0 drafter proposals with >= 1 valid runner-up): built from wire data only, so both TP ranks
+        // hold the same tree (and a build rejection is just as deterministic => both take the linear verify). The
+        // drafter's alt_probs stay rank-local and are not used: with R <= 32 the node budget (31 - k >= 16) never
+        // binds, so there is nothing to rank. Out-of-vocab / duplicate alternates are dropped by mg_tree_build.
+        MgSpecTree tree{};
+        bool       use_tree = false;
+        if (tree_verify && greedy && !from_suffix) {
+            MgTreeBuildOptions bo{};
+            bo.max_nodes = kTreeRows;
+            bo.vocab     = V;
+            use_tree     = mg_tree_build(anchor, draft, k, alts, nullptr, static_cast<int32_t>(P), &tree, bo).ok() &&
+                       tree.n_alt > 0u && tree.k == k;
+        }
+
+        // ---- verify: ONE rows-exact pass of [anchor, d_0 .. d_{k-1}] (+ alternates: tree), cache commit deferred -----
+        const uint32_t R                     = use_tree ? tree.n_nodes : k + 1u;
         int32_t        vids[kMgDfMaxBlock]   = {};
         vids[0] = anchor;
         for (uint32_t i = 0; i < k; ++i) vids[i + 1u] = draft[i];
         // A verify failure is carried in the outcome record (n = UINT32_MAX) so TP = 2 never leaves the peer blocked.
-        Status vs = st.cursor.open_verify(R);
-        if (vs.ok()) vs = run_exact(slot, vids, R, P, greedy ? Head::Greedy : Head::Logits, /*spec=*/true);
+        // The cursor tracks POSITIONS (P .. P + k), not tree rows: at most k + 1 rows are ever committed.
+        Status vs = st.cursor.open_verify(k + 1u);
+        if (vs.ok()) {
+            vs = use_tree ? run_tree_verify(slot, tree)
+                          : run_exact(slot, vids, R, P, greedy ? Head::Greedy : Head::Logits, /*spec=*/true);
+        }
 
         // ---- acceptance (rank 0) -> outcome record ------------------------------------------------------------------
         TpSpecWire ow{};
@@ -1429,9 +1806,24 @@ struct MuseGlimmerEngine::Impl {
             ow.n = UINT32_MAX;
         } else if (!tp_follower()) {
             if (greedy) {
-                int32_t tgt[kRows] = {};
+                int32_t tgt[kTreeRows] = {};
                 os = read_greedy(R, tgt);
-                if (os.ok()) {
+                if (os.ok() && use_tree) {
+                    // Pure argmax walk (no stop ids): emit_block below applies the request's stop / length rules
+                    // exactly as on the linear path. max_emit = k + 1.
+                    MgTreeAccept   tacc{};
+                    const uint32_t ne = mg_tree_accept_greedy(tree, tgt, k + 1u, &tacc, nullptr, 0u);
+                    if (ne == 0u || ne > k + 1u) {
+                        os = Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: tree acceptance emitted nothing");
+                    } else {
+                        ow.n   = ne;
+                        ow.aux = ne - 1u;
+                        for (uint32_t i = 0; i < ne; ++i) {
+                            ow.ids[i] = tacc.out_ids[i];
+                            ow.ext[i] = tacc.path_nodes[i];
+                        }
+                    }
+                } else if (os.ok()) {
                     const uint32_t acc = mg_df_detail::accept_len(draft, k, tgt);
                     ow.n               = acc + 1u;
                     ow.aux             = acc;
@@ -1451,15 +1843,25 @@ struct MuseGlimmerEngine::Impl {
         }
         MGE_TRY(bcast_wire(&ow));
         MGE_TRY(os);
-        if (ow.magic != kTpMagic || ow.n == 0u || ow.n > R || ow.aux + 1u != ow.n) {
+        if (ow.magic != kTpMagic || ow.n == 0u || ow.n > k + 1u || ow.aux + 1u != ow.n) {
             return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: malformed verify outcome");
         }
+        // Linear: accepted tokens are the drafts. Tree: the path starts at the anchor, every node is a child of the
+        // previous one and carries the previous verified token (alternates included).
+        const auto tree_step_ok = [&](uint32_t i) {
+            const int32_t node = ow.ext[i];
+            if (i == 0u) return node == 0;
+            return node > 0 && static_cast<uint32_t>(node) < tree.n_nodes && tree.parent[node] == ow.ext[i - 1u] &&
+                   tree.ids[node] == ow.ids[i - 1u];
+        };
         for (uint32_t i = 0; i < ow.n; ++i) {
-            const bool tok_ok = ow.ids[i] >= 0 && static_cast<uint32_t>(ow.ids[i]) < V;
-            if (!tok_ok || (i < ow.aux && ow.ids[i] != draft[i])) {
+            const bool tok_ok  = ow.ids[i] >= 0 && static_cast<uint32_t>(ow.ids[i]) < V;
+            const bool path_ok = use_tree ? tree_step_ok(i) : !(i < ow.aux && ow.ids[i] != draft[i]);
+            if (!tok_ok || !path_ok) {
                 return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: inconsistent verify outcome");
             }
         }
+        MGE_TRY(lap(1u));
 
         // ---- emit with the --spec off per-token rules (stop-in-block / max_tokens / max_model_len) -----------------
         const uint32_t n_acc = ow.aux;
@@ -1482,10 +1884,36 @@ struct MuseGlimmerEngine::Impl {
         });
         if (a.done) return Status::Ok();  // finished inside the block: slot released (cursor / drafter reset on acquire)
 
-        // ---- commit exactly the emitted rows: SWA rings, cursor, drafter context -----------------------------------
-        MGE_TRY(run_spec_commit(slot, R, emitted, P));
-        MGE_TRY(st.cursor.commit_open(emitted));
-        return df->ingest(*stream, slot, P, emitted, 0u);
+        // ---- commit exactly the emitted rows: SWA rings (+ paged pool: tree), cursor, drafter context ---------------
+        if (use_tree) {
+            MgTreeAccept tacc{};
+            tacc.n_emit = emitted;
+            for (uint32_t j = 0; j < emitted; ++j) tacc.path_nodes[j] = ow.ext[j];
+            MGE_TRY(run_tree_commit(slot, tree, tacc));
+            MGE_TRY(st.cursor.commit_open(emitted));
+            MGE_TRY(lap(2u));
+            // The drafter ingests the taps of the ACCEPTED path only (T = 0 parity of its context K / V).
+            MGE_TRY(compact_tree_taps(tacc.path_nodes, emitted));
+        } else {
+            MGE_TRY(run_spec_commit(slot, R, emitted, P));
+            MGE_TRY(st.cursor.commit_open(emitted));
+            MGE_TRY(lap(2u));
+        }
+        MGE_TRY(df->ingest(*stream, slot, P, emitted, 0u));
+        if (profile_on) {
+            MGE_TRY(lap(3u));
+            prof.steps += 1u;
+            prof.tree_steps += use_tree ? 1u : 0u;
+            prof.tokens += emitted;
+            prof.drafts += k;
+            prof.accepted += n_acc;
+            prof.draft += ph[0];
+            prof.verify += ph[1];
+            prof.commit += ph[2];
+            prof.ingest += ph[3];
+            if (prof.steps >= kProfileEvery) prof_report();
+        }
+        return Status::Ok();
     }
 
     // =================================================================================================================
@@ -1797,13 +2225,15 @@ struct MuseGlimmerEngine::Impl {
         std::memcpy(&fp32, build_fp.data(), sizeof(fp32));
         // Word 8: slots [0, 16) | graphs 16 | df graphs 17 | w4a16 18 | BF16 AR 19 (a mismatch would pair a BF16 with an
         // FP32 AllReduce) | df_k [20, 24) | MXF4 prefill 24 | MXF4 T = 1 25 | GQA prefill attn 26 | decode fused 27 |
-        // fused lm_head 28. Both ranks latch their own env: any disagreement is refused here.
+        // fused lm_head 28 | tree verify 29 (a mismatch would pair a tree pass with a linear one: different collective
+        // counts) | R = 1 GEMV lm_head 30. Both ranks latch their own env: any disagreement is refused here.
         const uint32_t mine[kN] = {kTpMagic, V, D, L, mc.num_q_heads, Rmax, chunk_rows, cfg.max_model_len,
                                    static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u) |
                                        (df_graphs ? 0x20000u : 0u) | (w4a16_mma ? 0x40000u : 0u) |
                                        (bf16_ar ? 0x80000u : 0u) | (df_k << 20) | (mxf4_prefill ? 0x1000000u : 0u) |
                                        (mxf4_terms == 1u ? 0x2000000u : 0u) | (gqa_prefill_attn ? 0x4000000u : 0u) |
-                                       (decode_fused ? 0x8000000u : 0u) | (fused_lmhead ? 0x10000000u : 0u),
+                                       (decode_fused ? 0x8000000u : 0u) | (fused_lmhead ? 0x10000000u : 0u) |
+                                       (tree_verify ? 0x20000000u : 0u) | (lmhead_r1_gemv ? 0x40000000u : 0u),
                                    fp32};
         uint32_t both[2 * kN] = {};
         static_assert(sizeof(mine) <= kRows * 8u, "fits the argmax record buffer");
@@ -2128,6 +2558,13 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
         }
         I.mxf4_terms = static_cast<uint32_t>(et[0] - '0');
     }
+    // Wave C (latched BEFORE init_scratch: xrows sizes the exact-pass buffers, tree_verify the tree buffers).
+    I.prefill_fused_quant = I.mxf4_prefill && kn::mg_prefill_fused_quant_enabled();
+    I.lmhead_r1_gemv      = I.w4a16_mma && !kn::mg_env_flag_set(kMgNoLmHeadR1GemvEnv);
+    I.tree_verify         = I.df_on && I.w4a16_mma && mg_tree_verify_enabled();
+    I.profile_on          = env_flag(kMgProfileEnv);
+    I.xrows               = I.tree_verify ? kTreeRows : kRows;
+    I.Rmax                = std::max(I.Rmax, I.xrows);  // activation buffers hold a 32-row tree pass
 
     // Scratch + pinned metadata FIRST so the KV auto-budget below sees the memory the engine already holds.
     MGE_TRY(I.init_scratch());
