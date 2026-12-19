@@ -22,6 +22,19 @@
 // non-ftz `mul.rn` scalar-scale epilogue => identical per-output bits to mg_nvfp4_w4a16_r16_mma for the same (N, K).
 // Every comparison of the top-16 is done on an integer sort key (NaN -> -inf, -0 == +0) so the TU's FTZ / fast math can
 // never change the order vs mg_df_top16_exact.
+//
+// Block scales (Wave E-A lane E2, == mg_mma.cu "Block scales" / mg_decode_fused_mma.cu): fused Q | K | V and fused
+// lm_head take the warp's OWN chunks (chunk wk + i kWK) in groups of 4:
+//   * coalesced (K % 128 == 0 and s_block 8-byte aligned => every row's scales 8-byte aligned, no partial chunk): lane
+//     (g, t) loads ONE uint2 = the 8 scale bytes of weight row n0 + g for group chunk t (kWK == 1, e.g. lm_head: the 4
+//     lanes of a row read one contiguous 32-byte sector), then the quad 4 x 4 u16 transpose (2 shfl.xor + prmt,
+//     w4_scale_xpose) leaves lane t holding u16 t of chunks 0..3 — exactly what the per-chunk load srow[4 c + t] returns.
+//   * fallback (K % 128 != 0, or s_block only 2 / 4-byte aligned): lane t loads its 4 u16 directly (original loads).
+//   Both deliver the same scale bytes to the same lanes for the same chunks (0 for missing rows / chunks) => the MMA
+//   operands, accumulation order, K-split reduction and top-16 selection (and every output bit) are unchanged. The
+//   next group is prefetched one group (4 own chunks) ahead. gate + up + SwiGLU keeps its per-chunk u16 loads.
+// lm_head additionally streams its weights through a kHeadD-deep register ring (ld.global.nc.L1::no_allocate.v4,
+// refilled kHeadD chunks ahead == mg_w4f_kernel's p = 1 generic depth) with x one chunk ahead: loads are only reordered.
 
 #include "mg_dflash_kernels.hpp"
 
@@ -208,40 +221,99 @@ __device__ __forceinline__ float w4_add_rn(float a, float b) {
     return d;
 }
 
-// One warp chunk's operands (registers only: every index below is a compile-time constant after unrolling).
+// One warp chunk's x operands (registers only: every index below is a compile-time constant after unrolling).
+struct W4X {
+    uint4 a[4];  // x row g,     elements 32 t + 8 q .. + 7 (q = 0..3)
+    uint4 b[4];  // x row g + 8, same elements
+};
+// One warp chunk's weight + x operands (block scales live in the per-group registers, see w4_sload).
 struct W4Frag {
-    uint4    w;     // 32 E2M1 nibbles of weight row n0 + g, elements 32 t .. 32 t + 31 of the chunk
-    uint32_t s;     // their 2 E4M3 block scales (low byte: elements 0..15, high byte: 16..31)
-    uint4    a[4];  // x row g,     elements 32 t + 8 q .. + 7 (q = 0..3)
-    uint4    b[4];  // x row g + 8, same elements
+    uint4 w;  // 32 E2M1 nibbles of weight row n0 + g, elements 32 t .. 32 t + 31 of the chunk
+    W4X   x;
 };
 
 struct W4Lane {
     const uint4*    wrow;  // weight row n0 + g as uint4 (chunk c, lane t: index 4 c + t)
-    const uint16_t* srow;  // its block scales as u16 (chunk c, lane t: index 4 c + t)
+    const uint16_t* srow;  // its block scales as u16 (chunk c, lane t: index 4 c + t; as uint2: index c)
     const uint4*    xa;    // x row g as uint4 (chunk c, lane t, q: index 16 c + 4 t + q)
     const uint4*    xb;    // x row g + 8
     uint32_t        t;
     uint32_t        K;
     uint32_t        C;     // chunks = ceil(K / 128)
     bool            n_ok, ra, rb;
+    bool            s8;    // coalesced uint2 scale path (warp-uniform: depends on K and s_block only)
 };
 
-__device__ __forceinline__ void w4_load(W4Frag& f, const W4Lane& L, uint32_t c) {
-    const uint4 z   = make_uint4(0u, 0u, 0u, 0u);
-    const bool  seg = c < L.C && c * kW4Chunk + 32u * L.t < L.K;  // this lane's 32 elements exist (K % 32 == 0)
-    f.w             = z;
-    f.s             = 0u;
-    if (seg && L.n_ok) {
-        f.w = w4_ld_stream(L.wrow + 4u * c + L.t);
-        f.s = __ldg(L.srow + 4u * c + L.t);
-    }
-    const uint32_t xo = 16u * c + 4u * L.t;
+// This lane's 32 elements of chunk c exist (K % 32 == 0).
+__device__ __forceinline__ bool w4_seg(const W4Lane& L, uint32_t c) {
+    return c < L.C && c * kW4Chunk + 32u * L.t < L.K;
+}
+
+// Weight uint4 of chunk c (zero past the last chunk / rows >= N: no memory access).
+__device__ __forceinline__ uint4 w4_wload(const W4Lane& L, uint32_t c) {
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (w4_seg(L, c) && L.n_ok) v = w4_ld_stream(L.wrow + 4u * c + L.t);
+    return v;
+}
+
+__device__ __forceinline__ void w4_xload(W4X& f, const W4Lane& L, uint32_t c) {
+    const uint4    z   = make_uint4(0u, 0u, 0u, 0u);
+    const bool     seg = w4_seg(L, c);
+    const uint32_t xo  = 16u * c + 4u * L.t;
 #pragma unroll
     for (uint32_t q = 0; q < 4u; ++q) {
         f.a[q] = (seg && L.ra) ? __ldg(L.xa + xo + q) : z;
         f.b[q] = (seg && L.rb) ? __ldg(L.xb + xo + q) : z;
     }
+}
+
+__device__ __forceinline__ void w4_load(W4Frag& f, const W4Lane& L, uint32_t c) {
+    f.w = w4_wload(L, c);
+    w4_xload(f.x, L, c);
+}
+
+// Raw block scales of the warp's own chunks i0 .. i0 + 3 (chunk wk + i kWK) == mg_mma.cu w4_sload. Coalesced: lane t's
+// uint2 = the 8 scale bytes of own chunk i0 + t (made per-lane by w4_scale_xpose). Fallback: lane t's own u16 of chunks
+// i0 .. i0 + 3, already in the layout {x: chunk 0 | chunk 1 << 16, y: chunk 2 | chunk 3 << 16}. Missing chunks / rows
+// => 0 (the quad shares g, hence n_ok).
+__device__ __forceinline__ uint2 w4_sload(const W4Lane& L, uint32_t wk, uint32_t kwk, uint32_t i0) {
+    if (L.s8) {
+        const uint32_t c = wk + (i0 + L.t) * kwk;
+        return (L.n_ok && c < L.C) ? __ldg(reinterpret_cast<const uint2*>(L.srow) + c) : make_uint2(0u, 0u);
+    }
+    uint32_t h[4];
+#pragma unroll
+    for (uint32_t j = 0; j < 4u; ++j) {
+        const uint32_t c = wk + (i0 + j) * kwk;
+        h[j] = (L.n_ok && c < L.C && c * kW4Chunk + 32u * L.t < L.K) ? uint32_t(__ldg(L.srow + 4u * c + L.t)) : 0u;
+    }
+    return make_uint2(h[0] | (h[1] << 16), h[2] | (h[3] << 16));
+}
+
+// 4 x 4 u16 transpose inside each quad (== mg_mma.cu w4_scale_xpose; full-warp shuffles at warp-uniform call sites).
+// In : lane t holds row t = A[t][0..3] (A[j][k] = u16 k of group chunk j) as {x: A[t][0] | A[t][1] << 16, y: A[t][2..3]}.
+// Out: lane t holds column t = {x: A[0][t] | A[1][t] << 16, y: A[2][t] | A[3][t] << 16}.
+__device__ __forceinline__ uint2 w4_scale_xpose(uint2 v, uint32_t t) {
+    // Stage 1 (xor 2): swap the off-diagonal 2 x 2 blocks => lane t: P = A[t & 1][2 (t >> 1) ..], Q = A[(t & 1) + 2][..].
+    const bool     hi2 = (t & 2u) != 0u;
+    const uint32_t r1  = __shfl_xor_sync(kFull, hi2 ? v.x : v.y, 2);
+    const uint32_t P   = hi2 ? r1 : v.x;
+    const uint32_t Q   = hi2 ? v.y : r1;
+    // Stage 2 (xor 1): keep the halves of column t, send the partner's column halves.
+    const bool     odd  = (t & 1u) != 0u;
+    const uint32_t lo2  = w4_prmt(P, Q, 0x5410u);  // {P.lo, Q.lo}: column 2 (t >> 1)
+    const uint32_t hi2w = w4_prmt(P, Q, 0x7632u);  // {P.hi, Q.hi}: column 2 (t >> 1) + 1
+    const uint32_t r2   = __shfl_xor_sync(kFull, odd ? lo2 : hi2w, 1);
+    const uint32_t keep = odd ? hi2w : lo2;  // rows (t & 1), (t & 1) + 2 of column t
+    const uint32_t ev   = odd ? r2 : keep;   // rows 0, 2
+    const uint32_t od   = odd ? keep : r2;   // rows 1, 3
+    return make_uint2(w4_prmt(ev, od, 0x5410u), w4_prmt(ev, od, 0x7632u));
+}
+
+// u16 scale pair of group chunk j (compile-time j after unrolling, or two selects).
+__device__ __forceinline__ uint32_t w4_group_scale(uint2 sg, uint32_t j) {
+    const uint32_t v = j < 2u ? sg.x : sg.y;
+    return (j & 1u) != 0u ? (v >> 16) : (v & 0xFFFFu);
 }
 
 // acc[0..3] += A(f.a, f.b) x B(decode(w, s)) over the chunk's 8 MMA steps (same step order as mg_mma.cu).
@@ -257,7 +329,9 @@ __device__ __forceinline__ void w4_compute_ws(float* acc, const uint4& wq, uint3
         mma_bf16(acc[0], acc[1], acc[2], acc[3], a[q].z, b[q].z, a[q].w, b[q].w, bq[2], bq[3]);
     }
 }
-__device__ __forceinline__ void w4_compute(float* acc, const W4Frag& f) { w4_compute_ws(acc, f.w, f.s, f.a, f.b); }
+__device__ __forceinline__ void w4_compute(float* acc, const W4Frag& f, uint32_t s) {
+    w4_compute_ws(acc, f.w, s, f.x.a, f.x.b);
+}
 
 // Lane setup shared by every W4A16 kernel below (x rows g / g + 8 of an R-row block).
 __device__ __forceinline__ void w4_lane_init(W4Lane& L, const uint16_t* x, uint32_t ldx, uint32_t K, uint32_t R,
@@ -274,6 +348,9 @@ __device__ __forceinline__ void w4_lane_row(W4Lane& L, const uint8_t* w, const u
     L.n_ok = n < N;
     L.wrow = reinterpret_cast<const uint4*>(w + uint64_t(L.n_ok ? n : 0u) * (L.K / 2u));
     L.srow = reinterpret_cast<const uint16_t*>(sb + uint64_t(L.n_ok ? n : 0u) * (L.K / 16u));
+    // Coalesced uint2 scale loads need every scale row 8-byte aligned and no partial chunk: K % 128 == 0 (row stride
+    // K / 16 is then a multiple of 8, so the test is the same for every row => warp-uniform) and an 8-byte aligned base.
+    L.s8 = (L.K % kW4Chunk) == 0u && (reinterpret_cast<uintptr_t>(sb) & 7u) == 0u;
 }
 
 // Fixed-order intra-CTA K reduction (acc_0 + p_1 + p_2 + ..., left to right) == mg_mma.cu's. Block-uniform kWK.
@@ -345,13 +422,24 @@ __global__ void mg_dfm_qkv_w4a16_kernel(const uint16_t* __restrict__ x, uint32_t
     w4_lane_init(L, x, K, K, R, g, t);
     w4_lane_row(L, sg.w, sg.sb, n0 + g, sg.n);
 
-    float  acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    W4Frag cur, nxt;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // Own chunks c_i = wk + i kWK, i < nmy (== the former `for (c = wk; c < C; c += kWK)`), in groups of 4 scales.
+    const uint32_t nmy  = wk < L.C ? (L.C - wk + kWK - 1u) / kWK : 0u;
+    uint2          sraw = w4_sload(L, wk, kWK, 0u);
+    W4Frag         cur, nxt;
     w4_load(cur, L, wk);
-    for (uint32_t c = wk; c < L.C; c += kWK) {
-        w4_load(nxt, L, c + kWK);  // prefetch (zero fragments past the last chunk, no memory access)
-        w4_compute(acc, cur);
-        cur = nxt;
+    for (uint32_t i0 = 0; i0 < nmy; i0 += 4u) {  // warp-uniform trip count
+        uint2 sgrp = sraw;
+        if (L.s8) sgrp = w4_scale_xpose(sraw, t);  // grid-uniform branch: all 32 lanes shuffle
+        sraw = w4_sload(L, wk, kWK, i0 + 4u);      // next group, 4 own chunks ahead
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) {
+            if (i0 + j < nmy) {  // warp-uniform
+                w4_load(nxt, L, wk + (i0 + j + 1u) * kWK);  // prefetch (zero fragments past the last chunk, no access)
+                w4_compute(acc, cur, w4_group_scale(sgrp, j));
+                cur = nxt;
+            }
+        }
     }
     if (!w4_reduce(acc, red, kWN, kWK, wn, wk, lane)) return;
 #pragma unroll
@@ -445,6 +533,9 @@ __global__ void mg_dfm_gate_up_swiglu_kernel(const uint16_t* __restrict__ x, con
 // =====================================================================================================================
 constexpr uint32_t kHeadBN     = 64;  // columns per CTA tile (8 warps x n8; == the unfused <8,1> tiling)
 constexpr uint32_t kHeadStride = kHeadBN + 4u;
+// Weight prefetch depth of the fused head (register ring; == mg_decode_fused_mma.cu w4f_depth(1, false, false), proven
+// STACK:0 LOCAL:0 under __launch_bounds__(256, 2)). Lower to 2 if ptxas ever reports a spill — never raise MIN_BLOCKS.
+constexpr uint32_t kHeadD = 3;
 
 __device__ __forceinline__ float dfm_neg_inf() { return __uint_as_float(0xFF800000u); }
 // NaN -> -inf by bits (independent of fast-math NaN handling).
@@ -537,14 +628,32 @@ __global__ void mg_dfm_lm_head_top16_kernel(const uint16_t* __restrict__ x, cons
     for (uint32_t ti = blockIdx.x; ti < tiles; ti += gridDim.x) {
         const uint32_t col0 = ti * kHeadBN;
         const uint32_t n0   = col0 + 8u * warp;
-        w4_lane_row(L, w, sb, n0 + g, N);
-        float  acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        W4Frag cur, nxt;
-        w4_load(cur, L, 0u);
-        for (uint32_t c = 0; c < L.C; ++c) {  // kWK = 1: chunks 0 .. C - 1 in order (== mg_nvfp4_w4a16_mma_kernel<8, 1>)
-            w4_load(nxt, L, c + 1u);
-            w4_compute(acc, cur);
-            cur = nxt;
+        w4_lane_row(L, w, sb, n0 + g, N);  // new weight / scale rows every tile => reload the ring and the scale group
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        uint4 ring[kHeadD];  // weights of chunks c .. c + kHeadD - 1 (slot c % kHeadD)
+#pragma unroll
+        for (uint32_t d = 0; d < kHeadD; ++d) ring[d] = w4_wload(L, d);
+        uint2 sraw = w4_sload(L, 0u, 1u, 0u);  // scales: next group (raw)
+        uint2 sgrp = make_uint2(0u, 0u);       // current group (per-lane, chunks c & ~3 .. + 3)
+        W4X   xc;
+        w4_xload(xc, L, 0u);
+        // kWK = 1: chunks 0 .. C - 1 in order (== mg_nvfp4_w4a16_mma_kernel<8, 1>); only the loads run ahead.
+        for (uint32_t i0 = 0; i0 < L.C; i0 += kHeadD) {
+#pragma unroll
+            for (uint32_t d = 0; d < kHeadD; ++d) {
+                const uint32_t c = i0 + d;
+                if (c < L.C) {             // warp-uniform
+                    if ((c & 3u) == 0u) {  // warp-uniform: new scale group (all 32 lanes shuffle)
+                        sgrp = L.s8 ? w4_scale_xpose(sraw, t) : sraw;
+                        sraw = w4_sload(L, 0u, 1u, c + 4u);  // 4 chunks ahead
+                    }
+                    W4X xn;
+                    w4_xload(xn, L, c + 1u);  // x one chunk ahead
+                    w4_compute_ws(acc, ring[d], w4_group_scale(sgrp, c & 3u), xc.a, xc.b);
+                    ring[d] = w4_wload(L, c + kHeadD);  // refill: kHeadD chunks ahead (zero past the end, no access)
+                    xc      = xn;
+                }
+            }
         }
         __syncthreads();  // the previous tile's merge finished reading `tile` (and the list init is visible)
 #pragma unroll

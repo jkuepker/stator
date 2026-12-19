@@ -1725,13 +1725,16 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    // STACK:0 LOCAL:0 audit of every st_roce kernel (incl. the Wave D res_norm pair with its 16 KB static s_row).
+    // STACK:0 LOCAL:0 audit of EVERY st_roce kernel — BF16 / F32 / gather / hc_write / res_norm / stage / wait, no
+    // exemptions (incl. the Wave D res_norm pair with its 16 KB static s_row). Offending kernels are named on stderr
+    // by roce_kernel_attrs_for_test ("[roce audit] <kernel>: localSizeBytes N").
     {
         uint64_t     max_local = 0, max_smem = 0;
         const Status as        = roce::roce_kernel_attrs_for_test(&max_local, &max_smem);
         if (!as.ok() || max_local != 0 || max_smem > 48 * kKiB) {
             std::fprintf(stderr,
-                         "[PROP FAIL] st_roce kernel attributes: %s localSizeBytes max %llu, static smem max %llu\n",
+                         "[PROP FAIL] st_roce kernel attributes: %s localSizeBytes max %llu (must be 0; offenders listed "
+                         "as [roce audit] above), static smem max %llu\n",
                          as.ok() ? "" : as.message.c_str(), static_cast<unsigned long long>(max_local),
                          static_cast<unsigned long long>(max_smem));
             return 1;
