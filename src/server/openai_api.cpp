@@ -844,6 +844,8 @@ void OpenAiApiHandler::handle_server_info(HttpResponse* resp) {
     detail::append_json_string(launch_meta_.cuda_toolchain, &out);
     out.append(",\"cuda_graphs_on\":");
     out.append(info.cuda_graphs_on ? "true" : "false");
+    out.append(",\"tp_size\":");
+    out.append(std::to_string(info.tp_size));
     out.append(",\"model_family\":");
     detail::append_json_string(resolved_model_family(info), &out);
     out.append(",\"bundle_format_version\":");
