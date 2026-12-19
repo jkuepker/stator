@@ -211,18 +211,20 @@ __device__ __forceinline__ void unpack8(uint4 u, float* f) {
 // e2m1 * e4m3 is exact in FP32 and BF16 (<= 6 significant bits, |.| >= 2^-10 or 0 => never subnormal).
 __global__ void mg_df_screen_dequant_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ sb, uint32_t K,
                                             uint32_t n0, uint32_t nt, uint32_t* __restrict__ out) {
-    const uint32_t half  = K / 2u;
-    const uint64_t total = uint64_t(nt) * half;
-    for (uint64_t idx = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
-         idx += uint64_t(gridDim.x) * blockDim.x) {
-        const uint64_t n    = idx / half;
-        const uint32_t j    = uint32_t(idx - n * half);
+    const uint32_t half = K / 2u;
+    const uint32_t sb_k = K / 16u;
+    for (uint32_t n = blockIdx.x; n < nt; n += gridDim.x) {
         const uint64_t row  = uint64_t(n0) + n;
-        const uint32_t byte = w[row * half + j];
-        const float    sc   = e4m3f(sb[row * (K / 16u) + j / 8u]);
-        const float    lo   = mul_rn(e2m1f(byte & 15u), sc);
-        const float    hi   = mul_rn(e2m1f(byte >> 4), sc);
-        out[idx]            = uint32_t(f2bf(lo)) | (uint32_t(f2bf(hi)) << 16);
+        const uint8_t* wr   = w + row * half;
+        const uint8_t* sbr  = sb + row * sb_k;
+        uint32_t*      outr = out + uint64_t(n) * half;
+        for (uint32_t j = threadIdx.x; j < half; j += blockDim.x) {
+            const uint32_t byte = wr[j];
+            const float    sc   = e4m3f(sbr[j >> 3]);
+            const float    lo   = mul_rn(e2m1f(byte & 15u), sc);
+            const float    hi   = mul_rn(e2m1f(byte >> 4), sc);
+            outr[j]             = uint32_t(f2bf(lo)) | (uint32_t(f2bf(hi)) << 16);
+        }
     }
 }
 
