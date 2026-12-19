@@ -21,13 +21,16 @@
 //     * mg_nvfp4_gate_up_swiglu_w4a16_mma(gate, up)       == r16(gate, BF16) -> r16(up, BF16) -> mg_swiglu_exact
 //                                                            (BITWISE; see the exp note below)
 //     * mg_nvfp4_lm_head_argmax_w4a16_mma(w)              == mg_argmax_exact(r16(w, F32)) ids AND value bits
-//   and every row r of an R-row call (R = 1..32) is BITWISE identical to a 1-row call on that row (the MMA computes
+//   and every row r of an R-row call (R = 1..64) is BITWISE identical to a 1-row call on that row (the MMA computes
 //   D row m from A row m only; nothing in the schedule depends on R). The engine therefore keeps G0 / G1 whether the
 //   fused paths are on or off, and the rollback flags are bit-transparent.
 //
-//   Rows are processed in passes of up to kMgW4fMaxRows = 32: R = 17..32 is ONE dual-m16 pass (two accumulator tiles
-//   fed by the same decoded weight registers => the NVFP4 weights stream once for 32 rows; rows 16..31 == a separate
-//   16-row pass on x + 16 ldx, bitwise). mg_nvfp4_w4a16_r16_mma (mg_mma.cu) uses the same 32-row passes.
+//   Rows are processed in passes of up to kMgW4fPassRows = 64: R = 17..32 is ONE dual-m16 pass (two accumulator
+//   tiles fed by the same decoded weight registers => the NVFP4 weights stream once for 32 rows; rows 16..31 == a
+//   separate 16-row pass on x + 16 ldx, bitwise); R = 33..64 is ONE quad-m16 pass (kM64: four accumulator tiles, the
+//   weights decoded once per chunk and fed to every live tile, x fragments loaded tile by tile; rows 16 t .. 16 t + 15
+//   == a separate 16-row pass on x + 16 t ldx, bitwise). mg_nvfp4_w4a16_r16_mma (mg_mma.cu) uses the same 64-row
+//   passes.
 //   Block scales are loaded per group of 4 chunks as one uint2 per lane + a quad transpose when w.k % 128 == 0 and
 //   w.s_block is 8-byte aligned (else the per-lane u16 loads) — a load-schedule change only, never a bit.
 //
@@ -53,8 +56,12 @@
 
 namespace stator::muse_glimmer::kernels {
 
-// Rows of one W4A16 MMA pass: 1..16 = one m16 tile, 17..32 = dual m16 (weights streamed once).
+// Tree-verify row budget (== mg_graph.cpp kTreeRows; the default lm_head workspace size): one dual-m16 pass.
 inline constexpr uint32_t kMgW4fMaxRows = 2u * kMgMaxRows;
+// Rows of one W4A16 MMA pass: 1..16 = one m16 tile, 17..32 = dual m16, 33..64 = quad m16 (kM64; weights streamed
+// once per pass). Every launcher below (and mg_nvfp4_w4a16_r16_mma) accepts R = 33..64 as ONE pass.
+inline constexpr uint32_t kMgW4fPassRows = 4u * kMgMaxRows;
+static_assert(kMgW4fPassRows == 64u && kMgW4fMaxRows <= kMgW4fPassRows, "kM64 pass = 4 m16 tiles");
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Rollback flags (any value but "" / "0" disables; read ONCE at engine init, never in the hot path)
@@ -88,7 +95,7 @@ constexpr uint32_t mg_w4f_ctas(uint32_t n) noexcept {
 // out[r * ldo + n] = bf16(y) / y, y = mul.rn(acc[r, n], w.scalar_scale) — BITWISE == mg_nvfp4_w4a16_r16_mma for every
 // argument set it accepts. Schedule: weights prefetched kD chunks deep (ld.global.nc.L1::no_allocate.v4, register
 // ring), x fragments one chunk ahead; R == 1 launches a specialisation that drops the rows-8..15 fragments and
-// doubles the weight prefetch depth (same MMA operands => same bits). rows 1..kMgMaxPrefillRows (32-row passes).
+// doubles the weight prefetch depth (same MMA operands => same bits). rows 1..kMgMaxPrefillRows (64-row passes).
 // out_dtype BF16 or F32; ldo == 0 => w.n (>= w.n otherwise; columns [w.n, ldo) untouched).
 Status mg_nvfp4_w4a16_single_mma(cudaStream_t stream, const uint16_t* x_bf16, const MgNvfp4Weight& w, void* out,
                                  DType out_dtype, uint32_t rows, uint32_t ldo = 0, uint32_t ldx = 0);
@@ -100,7 +107,7 @@ Status mg_nvfp4_w4a16_single_mma(cudaStream_t stream, const uint16_t* x_bf16, co
 // Paired n8 tiles: every warp computes the SAME n8 rows of (wq, wg) — or of (wk, wv) — from ONE set of x fragments
 // (x read once per pair), each with its own r16 accumulation chain. Requires wq.n == wg.n, wk.n == wv.n and all four
 // .k equal (Muse-Glimmer: q / gate = q_heads * 128, k / v = kv_heads * 128); scalar scales may differ.
-// BITWISE == 4 x mg_nvfp4_w4a16_r16_mma(., BF16). rows 1..kMgMaxPrefillRows (32-row passes).
+// BITWISE == 4 x mg_nvfp4_w4a16_r16_mma(., BF16). rows 1..kMgMaxPrefillRows (64-row passes).
 Status mg_nvfp4_qkvg_w4a16_mma(cudaStream_t stream, const uint16_t* x_bf16, const MgNvfp4Weight& wq,
                                const MgNvfp4Weight& wk, const MgNvfp4Weight& wv, const MgNvfp4Weight& wg,
                                uint16_t* q_out_bf16, uint16_t* k_out_bf16, uint16_t* v_out_bf16, uint16_t* g_out_bf16,
@@ -114,7 +121,7 @@ Status mg_nvfp4_qkvg_w4a16_mma(cudaStream_t stream, const uint16_t* x_bf16, cons
 //   g  = float(gb), u = float(ub)
 //   out[r * ldo + n] = bf16(mul.rn(mul.rn(g, div.rn(1, add.rn(1, expf(-g)))), u))                  (== mg_swiglu_exact)
 // all non-ftz, libdevice expf. No mgp / mup round trip. Requires w_gate.n == w_up.n, w_gate.k == w_up.k.
-// ldo == 0 => w_gate.n. rows 1..kMgMaxPrefillRows (32-row passes).
+// ldo == 0 => w_gate.n. rows 1..kMgMaxPrefillRows (64-row passes).
 Status mg_nvfp4_gate_up_swiglu_w4a16_mma(cudaStream_t stream, const uint16_t* x_bf16, const MgNvfp4Weight& w_gate,
                                          const MgNvfp4Weight& w_up, uint16_t* out_bf16, uint32_t rows,
                                          uint32_t ldo = 0, uint32_t ldx = 0);
@@ -129,8 +136,9 @@ Status mg_nvfp4_gate_up_swiglu_w4a16_mma(cudaStream_t stream, const uint16_t* x_
 //                     -0.0 == +0.0; NaN ignored), out_vals_f32[r] = that y (bits; optional, nullptr => not written).
 //   all-NaN row => id vocab_offset, value quiet NaN 0x7FC00000 (== mg_argmax_exact).
 // Comparisons are integer-keyed (no ftz compare in this fast-math TU => subnormal logits order exactly).
-// rows 1..kMgW4fMaxRows (32; 17..32 = one dual-m16 pass); workspace >= mg_nvfp4_lm_head_argmax_workspace_bytes(w.n,
-// rows) bytes (the default `rows` = 32 covers every call), 4-byte aligned, exclusively owned by this call until it
+// rows 1..kMgW4fPassRows (64; 17..32 = one dual-m16 pass, 33..64 = one quad-m16 pass); workspace >=
+// mg_nvfp4_lm_head_argmax_workspace_bytes(w.n, rows) bytes (the default `rows` = kMgW4fMaxRows = 32 covers calls with
+// rows <= 32; pass rows = kMgW4fPassRows for up to 64), 4-byte aligned, exclusively owned by this call until it
 // completes on `stream` (reuse across calls on the same stream is fine).
 // T = 0 greedy only: the softcap 20 * tanh(x * m / 20) is strictly monotonic, so argmax on raw logits == argmax on
 // softcapped logits (contract §3.3). TP = 2: each rank passes its vocab shard + vocab_offset; the records merge with
@@ -151,9 +159,9 @@ Status mg_nvfp4_lm_head_argmax_w4a16_mma(cudaStream_t stream, const uint16_t* x_
 Status mg_decode_fused_swiglu_epilogue_for_test(cudaStream_t stream, const uint16_t* gate_bf16, const uint16_t* up_bf16,
                                                 uint16_t* out_bf16, uint32_t n);
 
-// Resource audit over every kernel instantiated in mg_decode_fused_mma.cu (14) plus mg_mma.cu's 4 dual-m16
-// mg_nvfp4_w4a16_r16_mma kernels (kept out of mg_kernel_attrs_for_test's fixed count) (cudaFuncGetAttributes): max
-// localSizeBytes (must be 0), max numRegs, number of kernels inspected (18).
+// Resource audit over every kernel instantiated in mg_decode_fused_mma.cu (14 + 4 quad-m16 kM64) plus mg_mma.cu's 4
+// dual-m16 and 4 quad-m16 mg_nvfp4_w4a16_r16_mma kernels (kept out of mg_kernel_attrs_for_test's fixed count)
+// (cudaFuncGetAttributes): max localSizeBytes (must be 0), max numRegs, number of kernels inspected (26).
 Status mg_decode_fused_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
 
 } // namespace stator::muse_glimmer::kernels
