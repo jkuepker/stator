@@ -69,6 +69,7 @@ inline constexpr uint32_t    kMgTreeMaxDraft    = 15;  // main chain length k (D
 inline constexpr uint32_t    kMgTreeMaxEmit     = kMgTreeMaxDraft + 1u;  // accepted drafts + the bonus token
 inline constexpr const char* kMgNoTreeVerifyEnv = "STATOR_NO_MG_TREE_VERIFY";
 inline constexpr const char* kMgNoSmartTreeEnv  = "STATOR_NO_MG_SMART_TREE";
+inline constexpr const char* kMgTreeNodesEnv    = "STATOR_MG_TREE_NODES";  // smart-tree node budget (1 .. 32)
 
 static_assert(1u + 2u * kMgTreeMaxDraft <= kMgTreeMaxNodes, "anchor + full main chain + one alt per depth fits R");
 
@@ -77,6 +78,13 @@ bool mg_tree_verify_enabled() noexcept;
 
 // True unless STATOR_NO_MG_SMART_TREE is set to a value other than "" / "0" (best-first general tree selector on).
 bool mg_smart_tree_enabled() noexcept;
+
+// Smart-tree node budget (Wave E-A): STATOR_MG_TREE_NODES as a plain decimal integer (optional sign, whole string
+// consumed), clamped to [1, kMgTreeMaxNodes]; unset / empty / non-numeric => kMgTreeMaxNodes (32); out-of-range
+// magnitudes clamp (negative => 1, overflow => 32). The best-first selector always spends 1 + k_draft rows on the anchor
+// + full greedy main chain first: 16 => a 1 + 15 linear tree, 24 => 1 + 15 + 8 branches, 32 => 1 + 15 + 16.
+// Read ONCE at init (drafter create / engine create), cross-checked between TP ranks by tp_check_peer.
+uint32_t mg_tree_nodes_from_env() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Device tree metadata (fixed device address; ONE async H2D before the verify graph, one more for the commit)

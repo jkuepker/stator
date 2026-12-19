@@ -24,6 +24,8 @@
 //      partially following the prefix-hash oracle): emits EXACTLY the plain AR greedy sequence; every accepted path
 //      satisfies path_nodes[j] >= j (in-place compact_tree_taps) and n_emit <= max_depth + 1
 //   T8 smart-tree flag STATOR_NO_MG_SMART_TREE ("" / "0" keep, anything else disables)
+//   T9 smart-tree node budget STATOR_MG_TREE_NODES (mg_tree_nodes_from_env): unset / "" / non-numeric / trailing
+//      garbage => 32, numeric values clamped to [1, 32] (0 / negative / underflow => 1, 33+ / overflow => 32)
 // GPU properties (skipped with exit 77 when no CUDA device and every CPU property passed; min(trials, 24) each):
 //   G1 mg_swa_attn_tree_exact (random builder / general trees up to 32 rows, padding rows, ring wrap at hist ~2048 /
 //      ~4096, window 2048 / small windows with ring_cap > window / window 0, split on / off, G 1..16) == BITWISE the
@@ -869,6 +871,35 @@ bool t8_smart_env() {
     return ok;
 }
 
+bool t9_tree_nodes_env() {
+    const char* old   = std::getenv(mg::kMgTreeNodesEnv);
+    std::string saved = old != nullptr ? old : "";
+    struct Case {
+        const char* v;  // nullptr => unset
+        uint32_t    want;
+    };
+    static const Case kCases[] = {{nullptr, 32u}, {"", 32u},     {"abc", 32u}, {"12x", 32u}, {"16 ", 32u},
+                                  {"16", 16u},    {"24", 24u},   {"32", 32u},  {"1", 1u},    {"+8", 8u},
+                                  {"0", 1u},      {"-3", 1u},    {"33", 32u},  {"99999999999999999999", 32u},
+                                  {"-99999999999999999999", 1u}};
+    bool ok = kMgTreeMaxNodes == 32u;
+    for (const Case& c : kCases) {
+        if (c.v == nullptr) ::unsetenv(mg::kMgTreeNodesEnv);
+        else ::setenv(mg::kMgTreeNodesEnv, c.v, 1);
+        const uint32_t got = mg::mg_tree_nodes_from_env();
+        if (got != c.want) {
+            ok = false;
+            std::printf("  %s='%s' -> %u (want %u)\n", mg::kMgTreeNodesEnv, c.v != nullptr ? c.v : "<unset>", got,
+                        c.want);
+        }
+    }
+    if (old != nullptr) ::setenv(mg::kMgTreeNodesEnv, saved.c_str(), 1);
+    else ::unsetenv(mg::kMgTreeNodesEnv);
+    std::printf("[prop] %s T9 tree node budget %s (default 32, clamp [1, 32])\n", ok ? "PASS" : "FAIL",
+                mg::kMgTreeNodesEnv);
+    return ok;
+}
+
 bool cpu_props(const prop::Config& cfg) {
     bool all = true;
     auto gen = [](prop::Rng& r) {
@@ -902,6 +933,7 @@ bool cpu_props(const prop::Config& cfg) {
               t7_general_greedy, [](const GreedyIn& in) { return fmt_u("seed", in.seed); }) &&
           all;
     all = t8_smart_env() && all;
+    all = t9_tree_nodes_env() && all;
     return all;
 }
 

@@ -145,8 +145,9 @@ static_assert(sizeof(kn::MgDfStepParamsDev) <= kPinParamBytes, "param slot holds
 static_assert(sizeof(kn::MgDfTreePackDev) <= kPinTreeBytes && kPinTreeOff % 8u == 0u, "tree pack fits its pinned slot");
 static_assert(kMgDfMaxTreeNodes == kn::kMgDfTreeMaxNodes && kMgDfMaxTreeNodes == kMgTreeMaxNodes,
               "proposal tree capacity == selector / verify tree capacity");
-// Best-first selector branch threshold: 0 => the selector fills the whole 32-node budget (one dual-m16 verify pass costs
-// about the same for any R <= 32); propose() prunes nodes deeper than the step's k.
+// Off-chain branch threshold (Phase 2 only; the main chain is always kept): 0 => the selector fills the whole node budget
+// (STATOR_MG_TREE_NODES, default 32; one dual-m16 verify pass costs about the same for any R <= 32); propose() prunes
+// nodes deeper than the step's k.
 constexpr float kMgDfTreeMinBranchProb = 0.0f;
 static_assert(kn::kMgDfPackInts * 4u <= 256u, "selector pack fits the pinned output slot");
 
@@ -577,10 +578,11 @@ struct MgDFlashDrafter::Impl {
     bool            df_mxf4 = false;    // batched MXF4 prefill ingest (STATOR_NO_MG_DF_MXF4_INGEST; eligibility at load)
     bool            shard_fc = false;   // TP = 2 K-sharded fc + AllReduce (STATOR_NO_MG_DF_SHARD_FC; needs w4a16)
     // Wave D (latched ONCE at load; body() / propose() never re-decide):
-    bool            df_head_screen = false;  // SVD lm_head screen (STATOR_NO_MG_DF_HEAD_SCREEN; build succeeded)
+    bool            df_head_screen = false;  // SVD lm_head screen (opt-in STATOR_MG_DF_HEAD_SCREEN=1; build ok)
     bool            df_fused_conv  = false;  // side-1 conv + RMSNorm fused (STATOR_NO_MG_DF_FUSED_CONV)
     bool            df_kp_conv     = false;  // kp projection + side-0 conv fused (df_fused_conv && shape fusable)
     bool            df_smart_tree  = false;  // best-first tree selector (opt.smart_tree && !STATOR_NO_MG_SMART_TREE)
+    uint32_t        df_tree_nodes  = kMgDfMaxTreeNodes;  // selector node budget (STATOR_MG_TREE_NODES, [1, 32])
     uint32_t        screen_M       = 0;      // screen shortlist size (STATOR_MG_DF_SCREEN_M)
     uint32_t        fc_col0 = 0;        // first taps column of this rank's fc K slice (0 unless shard_fc)
     uint32_t        ing_tile = 0;       // rows per batched ingest tile (0 while df_mxf4 is off)
@@ -945,6 +947,8 @@ struct MgDFlashDrafter::Impl {
         // D2 best-first tree: the selector takes k_draft <= 15 and sel_rank <= 256.
         df_smart_tree = opt.smart_tree && mg_smart_tree_enabled() && Hr >= 1u && Hr <= kn::kMgDfTreeMaxDepth &&
                         cfg.selector_rank >= 1u && cfg.selector_rank <= 256u;
+        // Node budget (Wave E-A): anchor + full greedy main chain first, off-chain branches with the rest.
+        df_tree_nodes = mg_tree_nodes_from_env();
         if (df_smart_tree) MDF_TRY(alloc(sizeof(kn::MgDfTreePackDev), &tree_pack));
         // D3a SVD head screen (per rank, over this rank's shard; NOT capturable => built here). Any failure (build
         // Unsupported / OOM, scratch allocation) falls back cleanly to the full-shard top-16 path allocated above.
@@ -1180,11 +1184,12 @@ struct MgDFlashDrafter::Impl {
                                                    dptr<const float>(top_vals), 0, Hr, V, cfg.selector_rank,
                                                    tgt.output_multiplier, tgt.final_logit_softcap,
                                                    dptr<int32_t>(pack), dp));
-        // D2: best-first general tree over the same top-16 lists (one CTA; root id from the step params).
+        // D2 / E-A: chain-preserving general tree over the same top-16 lists (one CTA; root id from the step params):
+        // nodes 1 .. min(Hr, df_tree_nodes - 1) == the greedy main chain above, best-first branches with the rest.
         if (df_smart_tree) {
             MDF_TRY(kn::mg_df_tree_selector_exact(s, dptr<const float>(hp), dptr<const uint16_t>(pred_cb),
                                                   dptr<const uint16_t>(succ_cb), dptr<const int32_t>(top_ids),
-                                                  dptr<const float>(top_vals), 0, Hr, kMgDfMaxTreeNodes, V,
+                                                  dptr<const float>(top_vals), 0, Hr, df_tree_nodes, V,
                                                   cfg.selector_rank, tgt.output_multiplier, tgt.final_logit_softcap,
                                                   kMgDfTreeMinBranchProb, dptr<kn::MgDfTreePackDev>(tree_pack), dp));
         }

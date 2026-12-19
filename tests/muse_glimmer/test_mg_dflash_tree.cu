@@ -1,21 +1,24 @@
-// tests/muse_glimmer/test_mg_dflash_tree.cu — Muse-Glimmer-1.5 DFlash-2 best-first tree selector (Wave D2,
-// kernels/mg_dflash_tree_exact.{hpp,cu}) against a CPU reference, plus end-to-end validity through mg_tree_build_general.
+// tests/muse_glimmer/test_mg_dflash_tree.cu — Muse-Glimmer-1.5 DFlash-2 chain-preserving best-first tree selector (Wave
+// D2 / E-A, kernels/mg_dflash_tree_exact.{hpp,cu}) against a CPU reference, plus end-to-end validity through
+// mg_tree_build_general.
 //
 // CPU section (always runs): MgDfTreePackDev layout, mg_df_tree_better strict order.
 // GPU section:
-//   * 0-bit-diff sweep: k_draft {1, 4, 8, 15} x max_nodes {1, 2, 16, 32} x sel_rank {16, 64, 256} x min_branch_prob
-//     {0, 0.05} x 2 seeds (random hp / codebooks / candidate rows incl. absent / out-of-vocab / duplicate ids, NaN / inf
-//     values, softcap on / off, d_params on / off): GPU pack == CPU reference pack (memcmp). The CPU reference is an
-//     UNBOUNDED-frontier best-first search (independently checks the device frontier trimming) replicating every rounding
-//     with single-rounded host ops (std::fma, volatile mul / add / sub / div) and the 32-lane fma + xor-butterfly order;
-//     its transcendentals (softcap tanhf, expf) come from tiny device oracle kernels compiled with the same strict flags
-//     (host libm is not bitwise libdevice).
+//   * 0-bit-diff sweep: k_draft {1, 4, 8, 15} x max_nodes {1, 2, 16, 24, 32} x sel_rank {16, 64, 256} x
+//     min_branch_prob {0, 0.05} x 2 seeds (random hp / codebooks / candidate rows incl. absent / out-of-vocab /
+//     duplicate ids, NaN / inf values, softcap on / off, d_params on / off): GPU pack == CPU reference pack (memcmp).
+//     The CPU reference is the same TWO-PHASE algorithm (Phase 1 greedy main chain, Phase 2 best-first off-chain
+//     branches) with an UNBOUNDED frontier (independently checks the device frontier trimming), replicating every
+//     rounding with single-rounded host ops (std::fma, volatile mul / add / sub / div) and the 32-lane fma +
+//     xor-butterfly order; its transcendentals (softcap tanhf, expf) come from tiny device oracle kernels compiled with
+//     the same strict flags (host libm is not bitwise libdevice).
 //   * every pack passes mg_tree_build_general (topological, unique siblings, depth <= k_draft, n <= max_nodes), its
-//     max_depth matches, probabilities never increase along a path nor in pop (node index) order
-//   * root's best child == mg_df_candidate_selector_exact (k_draft 1) pick and probability, bitwise (exact probability
-//     ties among root children skipped: slot order vs the selector's id order)
-//   * shapes: peaked drafter => one 15-deep chain (min_branch_prob 0.05 => chain only); uncertain early depths =>
-//     branching at depth 0..3, no node at depth >= 10
+//     max_depth matches, probabilities never increase along a path, nor in node order within Phase 2
+//   * Phase 1 main chain == mg_df_candidate_selector_exact (k_draft = K) BITWISE: chain length == min(nk, max_nodes - 1),
+//     ids[s + 1] == selector id s, parents[s + 1] == s, probs[s + 1] == probs[s] * selector prob s (__fmul_rn)
+//   * shapes: peaked drafter => full 15-deep chain (+ improbable branches, or chain only with min_branch_prob 0.05);
+//     uncertain early depths => the FULL 15-token chain is still kept and the 16 extra slots branch at depths 0..3;
+//     node budgets 8 / 16 / 24 => 7-deep chain / pure 15-chain / 15-chain + 8 branches
 //   * duplicate candidate ids (one child per id, best occurrence kept), single-node trees (root out of vocab, k_draft 0,
 //     max_nodes 1, no valid candidate), d_params root == host root, argument rejection (pack untouched)
 //   * resource audit: 1 kernel, localSizeBytes == 0
@@ -227,15 +230,18 @@ struct Ent {
     int32_t par, j, id;
 };
 
-// Unbounded-frontier best-first reference (contract: mg_dflash_tree_exact.hpp).
-MgDfTreePackDev cpu_ref(const Problem& P, int32_t root, ExpOracle* ex) {
+// Unbounded-frontier two-phase reference (contract: mg_dflash_tree_exact.hpp). *chain_len (optional) = Phase 1 length c.
+MgDfTreePackDev cpu_ref(const Problem& P, int32_t root, ExpOracle* ex, uint32_t* chain_len = nullptr) {
     std::vector<int32_t> nid{root}, npar{-1}, ndep{0};
     std::vector<float>   np{1.0f};
+    uint32_t             chain = 0;
     const bool grow = root >= 0 && uint32_t(root) < P.V && P.K > 0u && P.max_nodes > 1u;
     if (grow) {
         const std::vector<float> sc = dev_softcap(P.cv, P.mult, P.cap);  // [K, 16]
         std::vector<Ent>         fr;
-        auto expand = [&](uint32_t e) {
+        // Scores row ndep[e] from node e, pushes the qualifying children (Phase 1: minus the greedy winner's id) and
+        // returns the winner id (-1: no valid candidate) with its probability 1 / sum.
+        auto expand = [&](uint32_t e, bool phase1, float* win_prob) -> int32_t {
             const int32_t      idu = nid[e];
             const uint32_t     dep = uint32_t(ndep[e]);
             std::vector<float> ph(P.rank);
@@ -293,6 +299,7 @@ MgDfTreePackDev cpu_ref(const Problem& P, int32_t root, ExpOracle* ex) {
                 if (lid[j] >= 0) sum = fadd(sum, le[j]);
             for (uint32_t j = 0; j < 16u; ++j) {
                 if (lid[j] < 0) continue;
+                if (phase1 && lid[j] == bi) continue;  // the winner becomes the next main-chain node
                 const float p = fmul(np[e], fdiv(le[j], sum));
                 if (!(p > 0.0f)) continue;
                 bool dup = false;
@@ -302,23 +309,42 @@ MgDfTreePackDev cpu_ref(const Problem& P, int32_t root, ExpOracle* ex) {
                 }
                 if (!dup) fr.push_back(Ent{p, int32_t(e), int32_t(j), lid[j]});
             }
+            *win_prob = bi >= 0 ? fdiv(1.0f, sum) : 0.0f;
+            return bi;
         };
-        expand(0u);
+        // Phase 1: the greedy main chain (node s has depth s; its row-s winner becomes node s + 1).
+        for (uint32_t s = 0;; ++s) {
+            float         pr = 0.0f;
+            const int32_t bi = expand(s, true, &pr);
+            if (bi < 0) break;
+            nid.push_back(bi);
+            npar.push_back(int32_t(s));
+            ndep.push_back(int32_t(s + 1u));
+            np.push_back(fmul(np[s], pr));
+            ++chain;
+            if (!(s + 1u < P.K && nid.size() < P.max_nodes)) break;
+        }
+        // Phase 2: best-first off-chain branches with the remaining budget.
         while (nid.size() < P.max_nodes && !fr.empty()) {
             size_t b = 0;
             for (size_t k = 1; k < fr.size(); ++k)
                 if (kn::mg_df_tree_better(fr[k].p, fr[k].par, fr[k].j, fr[b].p, fr[b].par, fr[b].j)) b = k;
             const Ent best = fr[b];
-            if (nid.size() > 1u && best.p < P.min_p) break;
+            if (best.p < P.min_p) break;
             fr.erase(fr.begin() + std::ptrdiff_t(b));
+            bool dup = false;
+            for (size_t i = 1; i < nid.size(); ++i) dup = dup || (npar[i] == best.par && nid[i] == best.id);
+            if (dup) continue;
             nid.push_back(best.id);
             npar.push_back(best.par);
             ndep.push_back(ndep[size_t(best.par)] + 1);
             np.push_back(best.p);
             const uint32_t nn = uint32_t(nid.size()) - 1u;
-            if (uint32_t(ndep[nn]) < P.K && nid.size() < P.max_nodes) expand(nn);
+            float          unused = 0.0f;
+            if (uint32_t(ndep[nn]) < P.K && nid.size() < P.max_nodes) (void)expand(nn, false, &unused);
         }
     }
+    if (chain_len != nullptr) *chain_len = chain;
     MgDfTreePackDev pk = empty_pack();
     pk.n_nodes         = int32_t(nid.size());
     for (size_t i = 0; i < nid.size(); ++i) {
@@ -368,6 +394,13 @@ Status run_gpu(const Problem& P, const DevProblem& D, bool use_dp, MgDfTreePackD
     return Status::Ok();
 }
 
+// Length of the maximal prefix 1 .. c with parents[i] == i - 1 (the Phase 1 main chain).
+uint32_t chain_prefix(const MgDfTreePackDev& pk) {
+    uint32_t c = 0;
+    while (int32_t(c + 1u) < pk.n_nodes && pk.parents[c + 1u] == int32_t(c)) ++c;
+    return c;
+}
+
 // Structural validity (independent of the reference): mg_tree_build_general accepts it, depth / size / prob monotonicity.
 bool pack_valid(const Problem& P, const MgDfTreePackDev& pk, std::string* why) {
     const uint32_t n = uint32_t(pk.n_nodes);
@@ -386,10 +419,13 @@ bool pack_valid(const Problem& P, const MgDfTreePackDev& pk, std::string* why) {
     const Status   s = mg::mg_tree_build_general(pk.ids[0], n, pk.ids, pk.parents, 0, &t, opt);
     if (!s.ok()) return *why = "mg_tree_build_general rejects the pack: " + s.message, false;
     if (t.max_depth != uint32_t(pk.max_depth) || t.max_depth > P.K) return *why = "max_depth", false;
+    // Phase 1 main chain = the maximal prefix with parents[i] == i - 1 (Phase 1 ends with no child of its last node:
+    // no valid candidate, depth k_draft, or a full budget => node c + 1 is never a child of node c).
+    const uint32_t c = chain_prefix(pk);
     for (uint32_t i = 1; i < n; ++i) {
         if (!(pk.probs[i] > 0.0f) || pk.probs[i] > pk.probs[pk.parents[i]]) return *why = "child prob > parent", false;
-        if (i >= 2u && pk.probs[i] > pk.probs[i - 1u]) return *why = "pop order not best-first", false;
-        if (i >= 2u && pk.probs[i] < P.min_p) return *why = "branch below min_branch_prob", false;
+        if (i >= c + 2u && pk.probs[i] > pk.probs[i - 1u]) return *why = "Phase 2 pop order not best-first", false;
+        if (i > c && pk.probs[i] < P.min_p) return *why = "branch below min_branch_prob", false;
     }
     return true;
 }
@@ -458,11 +494,11 @@ void test_cpu() {
 
 void test_sweep() {
     static const uint32_t kK[]     = {1, 4, 8, 15};
-    static const uint32_t kNodes[] = {1, 2, 16, 32};
+    static const uint32_t kNodes[] = {1, 2, 16, 24, 32};
     static const uint32_t kRank[]  = {16, 64, 256};
     static const float    kMinP[]  = {0.0f, 0.05f};
     ExpOracle             ex;
-    uint32_t              cases = 0, bad_ref = 0, bad_valid = 0, bad_sel = 0, sel_ties = 0, branched = 0;
+    uint32_t              cases = 0, bad_ref = 0, bad_valid = 0, bad_sel = 0, full_chain = 0, branched = 0;
     uint32_t              total_nodes = 0;
     uint64_t              seed  = 1000;
     for (uint32_t K : kK) {
@@ -482,7 +518,8 @@ void test_sweep() {
                             std::fprintf(stderr, "  launch failed: %s\n", s.message.c_str());
                             continue;
                         }
-                        const MgDfTreePackDev ref = cpu_ref(P, P.anchor, &ex);
+                        uint32_t              ref_chain = 0;
+                        const MgDfTreePackDev ref       = cpu_ref(P, P.anchor, &ex, &ref_chain);
                         if (std::memcmp(&g, &ref, sizeof(g)) != 0) {
                             ++bad_ref;
                             if (bad_ref <= 3u)
@@ -499,27 +536,34 @@ void test_sweep() {
                         uint32_t root_children = 0;
                         for (int32_t i = 1; i < g.n_nodes; ++i) root_children += g.parents[i] == 0 ? 1u : 0u;
                         if (root_children >= 2u) ++branched;
-                        // Root's best child == the greedy chain selector's step-0 probability (bitwise, always: every
-                        // max-logit child has e == 1 => p == 1 / sum) and pick. An exact probability tie among root
-                        // children (equal logits, or expf rounding to 1) is broken by slot here but by id in the
-                        // selector: the id check is skipped then. With max_nodes >= 3 any such tie is visible as a
-                        // second root child (a tied sibling beats node 1's children on the parent tie-break); with
-                        // max_nodes 2 it is invisible => id checked only for max_nodes >= 3.
-                        bool tie = false;
-                        for (int32_t i = 2; i < g.n_nodes; ++i)
-                            tie = tie || (g.parents[i] == 0 && fbits(g.probs[i]) == fbits(g.probs[1]));
-                        if (tie) ++sel_ties;
-                        if (g.n_nodes >= 2) {
+                        // Phase 1 main chain == mg_df_candidate_selector_exact (k_draft = K) BITWISE: chain length
+                        // min(nk, max_nodes - 1) (the anchor is always in vocab here), ids, parents, and cumulative
+                        // probabilities probs[s + 1] == probs[s] * prob_s (__fmul_rn). Both pick the winner by
+                        // (value, lower id), so no tie exemption is needed.
+                        {
                             Dev<int32_t> dout(kn::kMgDfPackInts);
                             const Status s2 = kn::mg_df_candidate_selector_exact(
-                                nullptr, D.hp.p, D.pcb.p, D.scb.p, D.cid.p, D.cv.p, P.anchor, 1u, P.V, P.rank, P.mult,
+                                nullptr, D.hp.p, D.pcb.p, D.scb.p, D.cid.p, D.cv.p, P.anchor, P.K, P.V, P.rank, P.mult,
                                 P.cap, dout.p);
                             (void)cudaDeviceSynchronize();
-                            const std::vector<int32_t> o = dout.down();
-                            const bool check_id = P.max_nodes >= 3u && !tie;
-                            if (!s2.ok() || o[0] != 1 || uint32_t(o[17]) != fbits(g.probs[1]) ||
-                                (check_id && o[1] != g.ids[1]))
+                            const std::vector<int32_t> o  = dout.down();
+                            const uint32_t             nk = s2.ok() && o[0] >= 0 ? uint32_t(o[0]) : 0u;
+                            const uint32_t want_c = std::min(nk, P.max_nodes - 1u);
+                            const uint32_t c      = chain_prefix(g);
+                            bool           chain_ok = s2.ok() && c == want_c && ref_chain == want_c;
+                            for (uint32_t st = 0; chain_ok && st < c; ++st) {
+                                float prob = 0.0f;
+                                std::memcpy(&prob, &o[1u + kn::kMgDfTopK + st], 4);
+                                chain_ok = g.ids[st + 1u] == o[1u + st] && g.parents[st + 1u] == int32_t(st) &&
+                                           fbits(g.probs[st + 1u]) == fbits(fmul(g.probs[st], prob));
+                            }
+                            if (!chain_ok) {
                                 ++bad_sel;
+                                if (bad_sel <= 3u)
+                                    std::fprintf(stderr, "  chain != selector: K %u max_nodes %u nk %u c %u: %s\n", K,
+                                                 mn, nk, c, pack_str(g).c_str());
+                            }
+                            if (c == P.K) ++full_chain;
                         }
                     }
                 }
@@ -530,9 +574,10 @@ void test_sweep() {
     CHECK(bad_valid == 0u);
     CHECK(bad_sel == 0u);
     CHECK(branched > 0u);
-    std::printf("[mg_dflash_tree] sweep: %u cases, %u GPU != CPU, %u invalid, %u selector mismatches (%u tie skips), "
-                "%u branched at root, avg %.1f nodes\n",
-                cases, bad_ref, bad_valid, bad_sel, sel_ties, branched, double(total_nodes) / double(cases));
+    CHECK(full_chain > 0u);
+    std::printf("[mg_dflash_tree] sweep: %u cases, %u GPU != CPU, %u invalid, %u chain != selector, %u full k_draft "
+                "chains, %u branched at root, avg %.1f nodes\n",
+                cases, bad_ref, bad_valid, bad_sel, full_chain, branched, double(total_nodes) / double(cases));
 }
 
 // Zero codebooks => pair scores exactly 0, logits == softcap(values) (cap 0, mult 1 => the values themselves).
@@ -577,7 +622,8 @@ void test_shapes() {
         CHECK(g.n_nodes == (mp > 0.0f ? 16 : 32));
         std::printf("[mg_dflash_tree] peaked (min_p %.2f): %s\n", double(mp), pack_str(g).c_str());
     }
-    // Uncertain early depths 0..3: the budget goes to shallow branches, never to depth >= 10.
+    // Uncertain early depths 0..3 (4 equally likely tokens per row): the FULL 15-token greedy chain is still kept
+    // (chain-preserving, Wave E-A) and the 16 extra slots branch at shallow depths 0..3.
     {
         const Problem    P = shaped_problem(15, 4, 0.0f);
         const DevProblem D(P);
@@ -585,7 +631,7 @@ void test_shapes() {
         CHECK_OK(run_gpu(P, D, false, &g));
         const MgDfTreePackDev ref = cpu_ref(P, P.anchor, &ex);
         CHECK(std::memcmp(&g, &ref, sizeof(g)) == 0);
-        uint32_t root_children = 0, shallow_branch = 0;
+        uint32_t root_children = 0, shallow_branch = 0, off_chain = 0;
         int32_t  depth[32]     = {};
         uint32_t kids[32]      = {};
         for (int32_t i = 1; i < g.n_nodes; ++i) {
@@ -593,17 +639,48 @@ void test_shapes() {
             ++kids[g.parents[i]];
             root_children += g.parents[i] == 0 ? 1u : 0u;
         }
-        bool deep = false;
+        bool chain = true, shallow = true;
+        for (int32_t i = 1; i <= 15 && i < g.n_nodes; ++i)  // ties broken by lower id == slot 0 in every row
+            chain = chain && g.parents[i] == i - 1 && g.ids[i] == P.cid[size_t(i - 1) * 16u];
         for (int32_t i = 0; i < g.n_nodes; ++i) {
             if (depth[i] <= 3 && kids[i] >= 2u) ++shallow_branch;
-            deep = deep || depth[i] >= 10;
+            if (i > 15) {
+                ++off_chain;
+                shallow = shallow && depth[i] <= 3;
+            }
         }
         CHECK(g.n_nodes == 32);
-        CHECK(root_children == 4u);
-        CHECK(shallow_branch >= 5u);  // the root and its 4 children all branch
-        CHECK(!deep);
-        CHECK(g.max_depth <= 4);
+        CHECK(g.max_depth == 15);
+        CHECK(chain);
+        CHECK(chain_prefix(g) == 15u);
+        CHECK(off_chain == 16u);
+        CHECK(shallow);                // every off-chain branch sits at depth 1..3
+        CHECK(root_children == 4u);    // chain node 1 + the 3 tied runner-ups
+        CHECK(shallow_branch >= 4u);   // the root, chain node 1 and popped depth-1 branches all branch
         std::printf("[mg_dflash_tree] uncertain early: %s\n", pack_str(g).c_str());
+    }
+    // Node budgets (STATOR_MG_TREE_NODES): 8 => 7-deep chain only; 16 => pure 1 + 15 chain; 24 => 1 + 15 + 8 branches.
+    for (uint32_t mn : {8u, 16u, 24u}) {
+        Problem P   = shaped_problem(15, 4, 0.0f);
+        P.max_nodes = mn;
+        const DevProblem D(P);
+        MgDfTreePackDev  g{};
+        CHECK_OK(run_gpu(P, D, false, &g));
+        const MgDfTreePackDev ref = cpu_ref(P, P.anchor, &ex);
+        CHECK(std::memcmp(&g, &ref, sizeof(g)) == 0);
+        const uint32_t want_chain = std::min(15u, mn - 1u);
+        CHECK(g.n_nodes == int32_t(mn));
+        CHECK(chain_prefix(g) == want_chain);
+        CHECK(g.max_depth == int32_t(want_chain));
+        bool chain = true;
+        for (uint32_t i = 1; i <= want_chain; ++i) chain = chain && g.ids[i] == P.cid[size_t(i - 1u) * 16u];
+        CHECK(chain);
+        uint32_t off_root = 0;
+        for (int32_t i = 1; i < g.n_nodes; ++i) off_root += (g.parents[i] == 0 && i != 1) ? 1u : 0u;
+        CHECK(off_root == (mn == 24u ? 3u : 0u));  // 24: the 3 root runner-ups come first (p 0.25)
+        std::string why;
+        CHECK(pack_valid(P, g, &why));
+        std::printf("[mg_dflash_tree] budget %u: %s\n", mn, pack_str(g).c_str());
     }
 }
 

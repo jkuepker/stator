@@ -678,7 +678,10 @@ void host_mgs(std::vector<double>& Q, uint32_t S, uint32_t D) {
 // =====================================================================================================================
 // Env helpers
 // =====================================================================================================================
-bool mg_df_head_screen_enabled() noexcept { return !env_flag_set(kMgNoDfHeadScreenEnv); }
+// Opt-in (Wave E-A: default OFF, the real lm_head is full-rank); the legacy kill switch still wins.
+bool mg_df_head_screen_enabled() noexcept {
+    return env_flag_set(kMgDfHeadScreenEnv) && !env_flag_set(kMgNoDfHeadScreenEnv);
+}
 
 uint32_t mg_df_screen_rank_from_env() noexcept {
     const uint32_t v = env_u32(kMgDfScreenRankEnv, kMgDfScreenDefaultRank);
