@@ -93,6 +93,12 @@ struct MgDFlashProposal {
     int32_t  ids[16]   = {};
     float    probs[16] = {};
     bool     from_suffix = false;
+    // Runner-up candidate per chain position i < k (multi-branch tree verify, mg_tree_spec.hpp): the first entry of the
+    // drafter's merged top-16 of row i that differs from ids[i] (-1 = none / i >= k / suffix proposal). alt_probs[i] =
+    // its probability renormalised over that row's softcapped top-16 (an upper bound of the full-vocab probability;
+    // 0 when alt_ids[i] < 0). Diagnostics / tree ranking only — never part of the emitted token stream.
+    int32_t  alt_ids[16]   = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    float    alt_probs[16] = {};
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
