@@ -8,6 +8,11 @@
 //
 // The candidate scoring below is a verbatim copy of mg_df_selector_kernel's (mg_dflash_exact.cu) helpers and lane order,
 // so the best child of a node is bitwise the greedy selector's pick / probability for the same predecessor.
+//
+// Wave E-A: STRICTLY CHAIN-PRESERVING. Phase 1 appends the greedy main chain (nodes 1 .. c, bitwise
+// mg_df_selector_kernel) while every runner-up of every chain row enters the frontier; Phase 2 spends the remaining
+// budget best-first on off-chain branches. (The D2 pure best-first order let uncalibrated p_parent * p_j cut the main
+// chain 15 -> 6..8 in favour of +1-token depth-1 alternates: -21% acceptance on TP = 2.)
 
 #include "mg_dflash_tree_exact.hpp"
 
@@ -103,6 +108,7 @@ __global__ void mg_df_tree_selector_kernel(const float* __restrict__ hp, const u
     __shared__ int32_t cok[kMgDfTopK];
     // ---- block-uniform scalars (written by thread 0, read after a barrier)
     __shared__ int32_t n_s, fr_n_s, fr_head_s, fr_buf_s, exp_s;
+    __shared__ int32_t chain_s, bi_s;  // Phase 1 active (expanding main-chain node e == its depth); greedy winner id
     __shared__ float   bv_s, sum_s;
 
     const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
@@ -117,6 +123,8 @@ __global__ void mg_df_tree_selector_kernel(const float* __restrict__ hp, const u
         fr_head_s          = 0;
         fr_buf_s           = 0;
         exp_s              = (root >= 0 && uint32_t(root) < V && K > 0u && max_nodes > 1u) ? 0 : -1;
+        chain_s            = 1;
+        bi_s               = -1;
     }
     __syncthreads();
 
@@ -161,6 +169,7 @@ __global__ void mg_df_tree_selector_kernel(const float* __restrict__ hp, const u
                 }
             }
             bv_s = bv;
+            bi_s = bi;  // == mg_df_selector_kernel's pick for this row / predecessor (-1: no valid candidate)
         }
         __syncthreads();
         if (tid < kMgDfTopK) {
@@ -179,10 +188,11 @@ __global__ void mg_df_tree_selector_kernel(const float* __restrict__ hp, const u
         }
         __syncthreads();
 
-        // ---- children: cumulative probability, invalid / zero / duplicate-id filter
+        // ---- children: cumulative probability, invalid / zero / duplicate-id filter. Phase 1: every slot carrying the
+        // greedy winner's id is excluded (the winner becomes the next main-chain node directly, below).
         if (tid < kMgDfTopK) {
             const int32_t c  = lid[tid];
-            bool          ok = c >= 0;
+            bool          ok = c >= 0 && !(chain_s != 0 && c == bi_s);
             float         p  = 0.0f;
             if (ok) {  // sum >= e_tid >= 0 and sum >= 1 (the max's own term) whenever a valid slot exists
                 p  = __fmul_rn(nd_p[e], __fdiv_rn(le[tid], sum_s));
@@ -203,7 +213,9 @@ __global__ void mg_df_tree_selector_kernel(const float* __restrict__ hp, const u
         const uint32_t b     = uint32_t(fr_buf_s);
         const uint32_t o     = 1u - b;
         const uint32_t total = nf + kMgDfTopK;                  // <= 31 + 16 <= kTreeThreads
-        const uint32_t room  = max_nodes - uint32_t(n_s);       // >= 1 (expansion only while n < max_nodes)
+        // >= 1 (expansion only while n < max_nodes) and >= the number of entries that can still be popped (Phase 1's
+        // pending chain node only consumes budget) => trimming to `room` is exact.
+        const uint32_t room  = max_nodes - uint32_t(n_s);
         bool           mine  = false;
         float          my_p  = 0.0f;
         int32_t        my_par = 0, my_j = 0, my_id = -1;
@@ -255,25 +267,46 @@ __global__ void mg_df_tree_selector_kernel(const float* __restrict__ hp, const u
         }
         __syncthreads();
 
-        // ---- pop best-first until an expandable node is appended (or the tree is complete)
+        // ---- Phase 1: append the greedy winner as main-chain node n (== dep + 1) and continue the chain from it.
+        // ---- Phase 2: pop best-first until an expandable node is appended (or the tree is complete).
         if (tid == 0u) {
-            uint32_t n   = uint32_t(n_s);
-            uint32_t nfr = nv < room ? nv : room;
-            uint32_t hd  = 0;
-            int32_t  nxt = -1;
-            while (nfr > 0u && n < max_nodes) {
+            uint32_t n     = uint32_t(n_s);
+            uint32_t nfr   = nv < room ? nv : room;
+            uint32_t hd    = 0;
+            int32_t  nxt   = -1;
+            int32_t  chain = chain_s;
+            if (chain != 0) {
+                const int32_t bi = bi_s;
+                chain            = 0;
+                if (bi >= 0) {  // p == p_parent * (1 / sum): the winner's e is exactly 1 => bitwise the selector's prob
+                    nd_id[n]  = bi;
+                    nd_par[n] = e;
+                    nd_dep[n] = int32_t(dep + 1u);
+                    nd_p[n]   = __fmul_rn(nd_p[e], __fdiv_rn(1.0f, sum_s));
+                    ++n;
+                    if (dep + 1u < K && n < max_nodes) {
+                        chain = 1;
+                        nxt   = int32_t(n - 1u);
+                    }
+                }
+            }
+            while (chain == 0 && nfr > 0u && n < max_nodes) {
                 const float pp = fr_p[o][hd];
-                if (n > 1u && pp < min_p) {  // every remaining / future entry is <= pp: done
+                if (pp < min_p) {  // off-chain branch threshold: every remaining / future entry is <= pp => done
                     nfr = 0;
                     break;
                 }
                 const int32_t par = fr_par[o][hd];
-                nd_id[n]          = fr_id[o][hd];
-                nd_par[n]         = par;
-                nd_dep[n]         = nd_dep[par] + 1;
-                nd_p[n]           = pp;
+                const int32_t tok = fr_id[o][hd];
                 ++hd;
                 --nfr;
+                bool dup = false;  // defensive (rows are de-duplicated, the chain winner excluded): unique siblings
+                for (uint32_t i = 1; i < n; ++i) dup = dup || (nd_par[i] == par && nd_id[i] == tok);
+                if (dup) continue;
+                nd_id[n]  = tok;
+                nd_par[n] = par;
+                nd_dep[n] = nd_dep[par] + 1;
+                nd_p[n]   = pp;
                 ++n;
                 if (uint32_t(nd_dep[n - 1u]) < K && n < max_nodes) {
                     nxt = int32_t(n - 1u);
@@ -285,6 +318,7 @@ __global__ void mg_df_tree_selector_kernel(const float* __restrict__ hp, const u
             fr_head_s = int32_t(hd);
             fr_buf_s  = int32_t(o);
             exp_s     = nxt;
+            chain_s   = chain;
         }
         __syncthreads();
     }

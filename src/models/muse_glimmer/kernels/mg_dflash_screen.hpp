@@ -46,7 +46,10 @@
 // -------------------------------------------------------------------------------------------------------------------
 // Rollback / tuning (read ONCE at drafter init by the caller; launchers never call getenv)
 // -------------------------------------------------------------------------------------------------------------------
-//   STATOR_NO_MG_DF_HEAD_SCREEN=1     => mg_df_head_screen_enabled() == false (use mg_df_lm_head_top16_mma)
+//   STATOR_MG_DF_HEAD_SCREEN=1        => opt-in: mg_df_head_screen_enabled() == true. DEFAULT OFF since Wave E-A: the
+//                                       real Muse-Glimmer-1.5 lm_head is full-rank, S = 256 dropped TP = 2 acceptance
+//                                       4.92 -> 1.97 tok/step. Off => mg_df_lm_head_top16_mma (full shard).
+//   STATOR_NO_MG_DF_HEAD_SCREEN=1     => kill switch: false even with the opt-in set (backwards-safe)
 //   STATOR_MG_DF_SCREEN_RANK=128|256|512 (default 256; anything else => default)
 //   STATOR_MG_DF_SCREEN_M=64..1024       (default 256; anything else => default)
 
@@ -56,6 +59,7 @@
 
 namespace stator::muse_glimmer::kernels {
 
+inline constexpr const char* kMgDfHeadScreenEnv   = "STATOR_MG_DF_HEAD_SCREEN";  // opt-in (default OFF)
 inline constexpr const char* kMgNoDfHeadScreenEnv = "STATOR_NO_MG_DF_HEAD_SCREEN";
 inline constexpr const char* kMgDfScreenRankEnv   = "STATOR_MG_DF_SCREEN_RANK";
 inline constexpr const char* kMgDfScreenMEnv      = "STATOR_MG_DF_SCREEN_M";
@@ -72,7 +76,8 @@ inline constexpr uint32_t kMgDfScreenPool        = kMgDfScreenCtas * kMgDfScreen
 inline constexpr uint64_t kMgDfScreenBuildTempMax = 64ull << 20;  // build temporary device memory bound
 static_assert(kMgDfScreenPool >= kMgDfScreenMaxM, "candidate pool must cover the largest shortlist");
 
-// True unless STATOR_NO_MG_DF_HEAD_SCREEN is set to a value other than "" / "0". Call ONCE at init.
+// True iff STATOR_MG_DF_HEAD_SCREEN is set to a value other than "" / "0" AND STATOR_NO_MG_DF_HEAD_SCREEN is not
+// (unset / "" / "0"). Default OFF. Call ONCE at init.
 bool mg_df_head_screen_enabled() noexcept;
 // STATOR_MG_DF_SCREEN_RANK in {128, 256, 512}, else kMgDfScreenDefaultRank. Call ONCE at init.
 uint32_t mg_df_screen_rank_from_env() noexcept;

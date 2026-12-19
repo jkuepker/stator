@@ -55,6 +55,9 @@
 //   * D2 smart tree (smart_tree = tree_verify && the drafter's best-first selector, !STATOR_NO_MG_SMART_TREE): rank 0
 //     broadcasts the drafter's general tree (TpTreeWire, pruned to depth <= k) after the proposal record; both ranks
 //     build it with mg_tree_build_general, falling back to the Wave C chain + alternates tree.
+//   * E-A tree node budget (tree_nodes = STATOR_MG_TREE_NODES, default 32, clamped [1, 32]): bounds the drafter's
+//     chain-preserving tree AND both tree builders (bo.max_nodes); 16 => pure 1 + 15 chain (linear verify), 24 =>
+//     1 + 15 + 8, 32 => 1 + 15 + 16. Below 1 + k the Wave C fallback builder rejects => linear verify.
 //   * D3d tree verify: ONE mg_tree_qk_norm_rope_exact over all R rows, attention gate fused into the tree attentions.
 //   * D4 prefill: attention gate / SwiGLU fused with the MXF4 quantizer (mg_*_mxf4_quant_rows, prefill_fused_quant).
 //   * TP = 2 prefill microbatch overlap (prefill_overlap, !STATOR_NO_MG_PREFILL_OVERLAP): chunks >= kOverlapMinRows
@@ -576,6 +579,7 @@ struct MuseGlimmerEngine::Impl {
     bool     roce_fuse           = false;  // tp && bf16_ar && !STATOR_NO_MG_ROCE_FUSE: fused AR + res + norms (exact)
     bool     smart_tree          = false;  // tree_verify && drafter best-first tree (!STATOR_NO_MG_SMART_TREE)
     bool     prefill_overlap     = false;  // tp && !STATOR_NO_MG_PREFILL_OVERLAP (+ CUDA, ring_cap >= window, aux ok)
+    uint32_t tree_nodes          = kTreeRows;  // tree node budget (STATOR_MG_TREE_NODES, [1, 32]; buffers keep kTreeRows)
     uint32_t xrows               = kRows;  // exact-pass row capacity: kTreeRows with tree_verify, else kRows
     uint64_t graph_captures = 0, graph_launches = 0;
     // STATOR_MG_PROFILE accumulators (ms; reset after every summary line).
@@ -2121,9 +2125,9 @@ struct MuseGlimmerEngine::Impl {
         bool       use_smart = false;
         if (tree_verify && greedy && !from_suffix) {
             MgTreeBuildOptions bo{};
-            bo.max_nodes = kTreeRows;
+            bo.max_nodes = tree_nodes;  // STATOR_MG_TREE_NODES (<= kTreeRows; < 1 + k => fallback rejects => linear)
             bo.vocab     = V;
-            if (smart_tree && tw.magic == kTpMagic && tw.n_nodes >= 2u && tw.n_nodes <= kTreeRows &&
+            if (smart_tree && tw.magic == kTpMagic && tw.n_nodes >= 2u && tw.n_nodes <= tree_nodes &&
                 tw.max_depth >= 1u && tw.max_depth <= k) {
                 MgSpecTree gt{};
                 if (mg_tree_build_general(anchor, tw.n_nodes, tw.ids, tw.parents, static_cast<int32_t>(P), &gt, bo).ok() &&
@@ -2583,11 +2587,12 @@ struct MuseGlimmerEngine::Impl {
         // fused lm_head 28 | tree verify 29 (a mismatch would pair a tree pass with a linear one: different collective
         // counts) | R = 1 GEMV lm_head 30. Both ranks latch their own env: any disagreement is refused here.
         // Word 9 (Wave D): roce_fuse 0 (fused vs unfused AR op) | smart_tree 1 (extra TpTreeWire broadcast) |
-        // prefill_overlap 2 (AR order / stream) | drafter head screen 3 | drafter fused conv 4 (replicated drafter bits).
+        // prefill_overlap 2 (AR order / stream) | drafter head screen 3 | drafter fused conv 4 (replicated drafter bits) |
+        // Wave E-A tree node budget [8, 14) (tree_nodes 1 .. 32: the tree row count / builder budget must agree).
         const bool     df_screen = df != nullptr && df->head_screen_enabled();
         const bool     df_fconv  = df != nullptr && df->fused_conv_enabled();
         const uint32_t wave_d    = (roce_fuse ? 0x1u : 0u) | (smart_tree ? 0x2u : 0u) | (prefill_overlap ? 0x4u : 0u) |
-                                (df_screen ? 0x8u : 0u) | (df_fconv ? 0x10u : 0u);
+                                (df_screen ? 0x8u : 0u) | (df_fconv ? 0x10u : 0u) | ((tree_nodes & 0x3Fu) << 8);
         const uint32_t mine[kN] = {kTpMagic, V, D, L, mc.num_q_heads, Rmax, chunk_rows, cfg.max_model_len,
                                    static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u) |
                                        (df_graphs ? 0x20000u : 0u) | (w4a16_mma ? 0x40000u : 0u) |
@@ -2609,7 +2614,7 @@ struct MuseGlimmerEngine::Impl {
         static const char* const kNames[kN] = {"magic", "vocab", "hidden", "layers", "heads", "scratch rows",
                                                "prefill chunk", "max_model_len", "slots / graphs / kernel routing flags",
                                                "Wave D routing flags (roce_fuse / smart_tree / prefill_overlap / "
-                                               "drafter head screen / fused conv)",
+                                               "drafter head screen / fused conv / tree node budget)",
                                                "build fingerprint"};
         for (uint32_t i = 0; i < kN; ++i) {
             if (both[i] == both[kN + i]) continue;
@@ -2942,6 +2947,7 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     I.prefill_fused_quant = I.mxf4_prefill && kn::mg_prefill_fused_quant_enabled();
     I.lmhead_r1_gemv      = I.w4a16_mma && !kn::mg_env_flag_set(kMgNoLmHeadR1GemvEnv);
     I.tree_verify         = I.df_on && I.w4a16_mma && mg_tree_verify_enabled();
+    I.tree_nodes          = mg_tree_nodes_from_env();  // smart-tree node budget (STATOR_MG_TREE_NODES, [1, 32])
     I.profile_on          = env_flag(kMgProfileEnv);
     I.xrows               = I.tree_verify ? kTreeRows : kRows;
     I.Rmax                = std::max(I.Rmax, I.xrows);  // activation buffers hold a 32-row tree pass
@@ -3023,12 +3029,13 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
         std::fprintf(stderr,
                      "[muse_glimmer] rank %u/%u flags: w4a16=%d decode_fused=%d fused_lmhead=%d lmhead_r1_gemv=%d "
                      "bf16_ar=%d mxf4_prefill=%d mxf4_terms=%u prefill_fused_quant=%d gqa_prefill_attn=%d graphs=%d "
-                     "df=%d df_graphs=%d tree_verify=%d smart_tree=%d roce_fuse=%d prefill_overlap=%d "
+                     "df=%d df_graphs=%d tree_verify=%d smart_tree=%d tree_nodes=%u roce_fuse=%d prefill_overlap=%d "
                      "df_head_screen=%d df_fused_conv=%d\n",
                      I.rank, I.W, int(I.w4a16_mma), int(I.decode_fused), int(I.fused_lmhead), int(I.lmhead_r1_gemv),
                      int(I.bf16_ar), int(I.mxf4_prefill), I.mxf4_terms, int(I.prefill_fused_quant),
                      int(I.gqa_prefill_attn), int(I.graphs_on), int(I.df_on), int(I.df_graphs), int(I.tree_verify),
-                     int(I.smart_tree), int(I.roce_fuse), int(I.prefill_overlap), int(df_screen), int(df_fconv));
+                     int(I.smart_tree), I.tree_nodes, int(I.roce_fuse), int(I.prefill_overlap), int(df_screen),
+                     int(df_fconv));
     }
     *out = std::move(e);
     return Status::Ok();

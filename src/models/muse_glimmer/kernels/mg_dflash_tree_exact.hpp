@@ -2,9 +2,10 @@
 
 // src/models/muse_glimmer/kernels/mg_dflash_tree_exact.hpp — Muse-Glimmer-1.5 DFlash-2 best-first expected-token tree
 // selector (Wave D2 "smart tree", sm_121a). Grows a general R <= 32 draft tree (mg_tree_build_general contract,
-// mg_tree_spec.hpp) from the drafter's per-depth top-16 candidate lists, expanding the leaf with the highest cumulative
-// draft probability first: a confident drafter yields a deep chain, an uncertain one branches at shallow depths instead
-// of spending rows on improbable deep tokens.
+// mg_tree_spec.hpp) from the drafter's per-depth top-16 candidate lists. Wave E-A: STRICTLY CHAIN-PRESERVING — the full
+// greedy main chain (bitwise mg_df_candidate_selector_exact) is always laid down first, then the remaining budget goes
+// best-first (highest cumulative draft probability) to off-chain branches. (The D2 pure best-first order truncated the
+// chain 15 -> 6..8 for low-reward depth-1 alternates: 4.92 -> 3.88 accepted tok/step on TP = 2.)
 //
 // Compiled IEEE-strict (mg_dflash_tree_exact.cu, `_exact` filename rule: --ftz=false --prec-div=true --prec-sqrt=true),
 // explicit __f*_rn intrinsics, libdevice expf / tanhf, NO tcgen05, all state in __shared__ (STACK:0 LOCAL:0, audited by
@@ -24,18 +25,26 @@
 //   (c_j = cand_ids[d, j]; c_j outside [0, vocab) => absent)
 //   bv     = max valid l_j by mg_df_better; e_j = (l_j == bv) ? 1 : expf(l_j - bv); sum = serial j-order sum of valid e_j
 //   prob_j = e_j / sum (__fdiv_rn);  child_p_j = p_u * prob_j (__fmul_rn)
-// (the best child's prob_j is BITWISE mg_df_candidate_selector_exact's prob_s). A candidate becomes a frontier entry
-// (parent u, candidate slot j, token c_j, child_p_j) iff c_j is valid, child_p_j > 0 and no other valid slot j' of the
-// same row carries the same token with a better (l, slot) (higher l, ties lower slot) — duplicate ids collapse to their
-// best occurrence (all valid slots still contribute to `sum`).
+// A candidate becomes a frontier entry (parent u, candidate slot j, token c_j, child_p_j) iff c_j is valid, child_p_j > 0,
+// no other valid slot j' of the same row carries the same token with a better (l, slot) (higher l, ties lower slot) —
+// duplicate ids collapse to their best occurrence (all valid slots still contribute to `sum`) — and (Phase 1 only)
+// c_j != the row's greedy winner.
 // Frontier order (strict total order, shared bitwise by the CPU reference in tests/muse_glimmer/test_mg_dflash_tree.cu):
 //   higher child_p first; ties => lower parent node index; ties => lower candidate slot j.
-// Best-first loop: pop the best frontier entry; stop when the frontier is empty, n_nodes == max_nodes, or
-// (n_nodes > 1 && child_p < min_branch_prob) (the root's best child is always taken). The popped entry becomes node
-// n_nodes (parent < index => strict topological order) and is expanded at once when its depth < k_draft.
-// Since child_p <= p_parent (sum >= e_j under round-to-nearest) and the order is fixed, at most max_nodes - n_nodes
-// further entries can ever be popped: the device frontier keeps exactly the best max_nodes - n_nodes entries (<= 31)
-// after every expansion, which is EXACT (identical result to an unbounded frontier).
+// Phase 1 (guaranteed main chain): for s = 0, 1, ..: expand chain node s (node index == depth == s) at row s; when the
+//   row has a valid candidate, its winner bi (max l by mg_df_better: value, then lower id — the selector's tie-break)
+//   becomes node s + 1 (parent s, depth s + 1, p = p_s * (1 / sum) == p_s * the selector's prob_s, all __f*_rn); every
+//   other qualifying candidate enters the frontier. Phase 1 ends when the row has no valid candidate, s + 1 == k_draft or
+//   n_nodes == max_nodes. => nodes 1 .. c (c = min(nk, max_nodes - 1), nk = mg_df_candidate_selector_exact's chain
+//   length for the same inputs) are BITWISE its ids, and probs[s + 1] == probs[s] * its prob_s.
+// Phase 2 (best-first off-chain branches): pop the best frontier entry; stop when the frontier is empty,
+//   n_nodes == max_nodes, or child_p < min_branch_prob (applies to off-chain branches only). An entry whose token
+//   already is a child of its parent is skipped (defensive, unreachable: rows are de-duplicated). The popped entry
+//   becomes node n_nodes (parent < index => strict topological order) and is expanded at once when depth < k_draft and
+//   n_nodes < max_nodes. Node probabilities are non-increasing in node order WITHIN Phase 2 (not across the phases).
+// Since child_p <= p_parent (sum >= e_j under round-to-nearest), the order is fixed and Phase 1 only consumes budget, at
+// most max_nodes - n_nodes further entries can ever be popped: the device frontier keeps the best max_nodes - n_nodes
+// entries (<= 31) after every expansion, which is EXACT (identical result to an unbounded frontier).
 // Output (MgDfTreePackDev): n_nodes, max_depth, ids / parents / probs of nodes 0 .. n_nodes - 1 (probs[i] = cumulative
 // child_p, root 1.0f); unused slots ids / parents -1, probs 0.0f. The tree always satisfies mg_tree_build_general
 // (topological, unique siblings, depth <= k_draft <= 15, n_nodes <= max_nodes).
@@ -73,7 +82,7 @@ constexpr bool mg_df_tree_better(float pa, int32_t para, int32_t ja, float pb, i
     return pa > pb || (pa == pb && (para < parb || (para == parb && ja < jb)));
 }
 
-// Best-first tree selector (contract above). hp: F32 [k_draft, sel_rank]; pred_cb / succ_cb: BF16 [vocab, sel_rank];
+// Chain-preserving best-first tree selector (contract above). hp: F32 [k_draft, sel_rank]; pred_cb / succ_cb: BF16 [vocab, sel_rank];
 // cand_ids / cand_vals: [k_draft, 16]; out_pack: DEVICE MgDfTreePackDev. d_params: optional DEVICE step params
 // (ids[0] overrides anchor_tok; bitwise identical results for identical values).
 // InvalidArgument (nothing enqueued) on: out_pack == nullptr, k_draft > 15, max_nodes outside [1, 32], sel_rank outside

@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -248,13 +249,43 @@ void recall(const int32_t* ids, const Ref& ref, uint32_t rows, double* top1, dou
 // =====================================================================================================================
 void test_env() {
     section("rollback / tuning env helpers");
-    ::setenv(kMgNoDfHeadScreenEnv, "1", 1);
-    const bool off = !mg_df_head_screen_enabled();
-    ::setenv(kMgNoDfHeadScreenEnv, "0", 1);
-    const bool on0 = mg_df_head_screen_enabled();
-    ::unsetenv(kMgNoDfHeadScreenEnv);
-    const bool on = mg_df_head_screen_enabled();
-    report(off && on0 && on, "STATOR_NO_MG_DF_HEAD_SCREEN: 1 => off, 0 / unset => on");
+    {
+        // Opt-in STATOR_MG_DF_HEAD_SCREEN (default OFF since Wave E-A); STATOR_NO_MG_DF_HEAD_SCREEN still kills it.
+        const char*       o_in  = std::getenv(kMgDfHeadScreenEnv);
+        const char*       o_no  = std::getenv(kMgNoDfHeadScreenEnv);
+        const std::string s_in  = o_in != nullptr ? o_in : "";
+        const std::string s_no  = o_no != nullptr ? o_no : "";
+        const bool        had_in = o_in != nullptr;
+        const bool        had_no = o_no != nullptr;
+        ::unsetenv(kMgDfHeadScreenEnv);
+        ::unsetenv(kMgNoDfHeadScreenEnv);
+        const bool def_off = !mg_df_head_screen_enabled();
+        ::setenv(kMgDfHeadScreenEnv, "1", 1);
+        const bool in1_on = mg_df_head_screen_enabled();
+        ::setenv(kMgDfHeadScreenEnv, "0", 1);
+        const bool in0_off = !mg_df_head_screen_enabled();
+        ::setenv(kMgDfHeadScreenEnv, "", 1);
+        const bool inE_off = !mg_df_head_screen_enabled();
+        ::setenv(kMgDfHeadScreenEnv, "yes", 1);
+        const bool inY_on = mg_df_head_screen_enabled();
+        ::setenv(kMgDfHeadScreenEnv, "1", 1);
+        ::setenv(kMgNoDfHeadScreenEnv, "1", 1);
+        const bool kill_off = !mg_df_head_screen_enabled();
+        ::setenv(kMgNoDfHeadScreenEnv, "0", 1);
+        const bool kill0_on = mg_df_head_screen_enabled();
+        ::setenv(kMgNoDfHeadScreenEnv, "", 1);
+        const bool killE_on = mg_df_head_screen_enabled();
+        ::unsetenv(kMgDfHeadScreenEnv);
+        ::setenv(kMgNoDfHeadScreenEnv, "1", 1);
+        const bool kill_only_off = !mg_df_head_screen_enabled();
+        if (had_in) ::setenv(kMgDfHeadScreenEnv, s_in.c_str(), 1);
+        else ::unsetenv(kMgDfHeadScreenEnv);
+        if (had_no) ::setenv(kMgNoDfHeadScreenEnv, s_no.c_str(), 1);
+        else ::unsetenv(kMgNoDfHeadScreenEnv);
+        report(def_off && in1_on && in0_off && inE_off && inY_on && kill_off && kill0_on && killE_on && kill_only_off,
+               "STATOR_MG_DF_HEAD_SCREEN opt-in: unset / 0 / '' => off, 1 / yes => on; STATOR_NO_MG_DF_HEAD_SCREEN=1 "
+               "=> off even with opt-in, 0 / '' => opt-in wins");
+    }
 
     ::setenv(kMgDfScreenRankEnv, "512", 1);
     const uint32_t r512 = mg_df_screen_rank_from_env();
