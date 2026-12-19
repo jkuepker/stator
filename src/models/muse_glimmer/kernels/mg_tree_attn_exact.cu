@@ -1,5 +1,5 @@
 // src/models/muse_glimmer/kernels/mg_tree_attn_exact.cu — Muse-Glimmer-1.5 tree-masked exact verify attention (SWA ring
-// + paged full) and accepted-path KV compaction for multi-branch DFlash-2 tree speculation (R <= 32, sm_121a).
+// + paged full) and accepted-path KV compaction for multi-branch DFlash-2 tree speculation (R <= 64, sm_121a).
 //
 // Compiled WITHOUT fast math (--ftz=false --prec-div=true --prec-sqrt=true, CMake filename rule: no
 // (_mma|_prefill|_screen) suffix). Every rounding step is an explicit __*_rn intrinsic (never contracted / reassociated);
@@ -133,7 +133,8 @@ __device__ __forceinline__ void tree_range(const TreeArgs& a, uint32_t r, int64_
 }
 
 // Key row (kv head g) at position p, or nullptr when masked. p < hist: committed history (ring slot / paged pool);
-// p >= hist: the step row of the path ancestor at depth p - hist (anc: shared [kMgTreeMaxNodes] table, -1 = none).
+// p >= hist: the step row of the path ancestor at depth p - hist (anc: shared [kMgTreeMaxNodes] table, -1 = none;
+// resolved from the u64 ancestor_mask by mg_tree_ancestor_at).
 template <bool kPaged>
 __device__ __forceinline__ const uint16_t* tree_key_row(const TreeArgs& a, int64_t p, int64_t hist,
                                                         const int32_t* anc, uint32_t g, bool v) {
@@ -508,7 +509,7 @@ Status mg_swa_attn_tree_exact(cudaStream_t stream, const uint16_t* q_bf16, const
                               const uint16_t* gate_bf16) {
     constexpr const char* fn = "mg_swa_attn_tree_exact";
     if (rows == 0u) return Status::Ok();
-    if (rows > kMgTreeMaxNodes) return bad(fn, "rows > 32");
+    if (rows > kMgTreeMaxNodes) return bad(fn, "rows > 64");
     if (Status st = check_heads(fn, q_heads, kv_heads, head_dim); !st.ok()) return st;
     if (q_bf16 == nullptr || k_step_bf16 == nullptr || v_step_bf16 == nullptr || k_ring_bf16 == nullptr ||
         v_ring_bf16 == nullptr || out_bf16 == nullptr || d_meta == nullptr)
@@ -517,7 +518,7 @@ Status mg_swa_attn_tree_exact(cudaStream_t stream, const uint16_t* q_bf16, const
     if (!aligned(k_step_bf16, 4u) || !aligned(v_step_bf16, 4u) || !aligned(k_ring_bf16, 4u) ||
         !aligned(v_ring_bf16, 4u))
         return bad(fn, "K / V pointers must be 4-byte aligned");
-    if (!aligned(d_meta, 4u)) return bad(fn, "d_meta must be 4-byte aligned");
+    if (!aligned(d_meta, 8u)) return bad(fn, "d_meta must be 8-byte aligned");
     if (Status st = check_gate(fn, gate_bf16, q_bf16, rows, q_heads); !st.ok()) return st;
     TreeArgs a{};
     a.q        = q_bf16;
@@ -544,7 +545,7 @@ Status mg_full_attn_tree_exact(cudaStream_t stream, const uint16_t* q_bf16, cons
                                const uint16_t* gate_bf16) {
     constexpr const char* fn = "mg_full_attn_tree_exact";
     if (rows == 0u) return Status::Ok();
-    if (rows > kMgTreeMaxNodes) return bad(fn, "rows > 32");
+    if (rows > kMgTreeMaxNodes) return bad(fn, "rows > 64");
     if (Status st = check_heads(fn, q_heads, kv_heads, head_dim); !st.ok()) return st;
     if (Status st = check_paged(fn, kv); !st.ok()) return st;
     if (q_bf16 == nullptr || k_step_bf16 == nullptr || v_step_bf16 == nullptr || out_bf16 == nullptr ||
@@ -552,7 +553,7 @@ Status mg_full_attn_tree_exact(cudaStream_t stream, const uint16_t* q_bf16, cons
         return bad(fn, "null pointer");
     if (!aligned(kv.k_pool, 4u) || !aligned(kv.v_pool, 4u) || !aligned(k_step_bf16, 4u) || !aligned(v_step_bf16, 4u))
         return bad(fn, "K / V pointers must be 4-byte aligned");
-    if (!aligned(d_meta, 4u)) return bad(fn, "d_meta must be 4-byte aligned");
+    if (!aligned(d_meta, 8u)) return bad(fn, "d_meta must be 8-byte aligned");
     if (Status st = check_gate(fn, gate_bf16, q_bf16, rows, q_heads); !st.ok()) return st;
     TreeArgs a{};
     a.q        = q_bf16;
@@ -576,13 +577,13 @@ Status mg_tree_kv_commit_swa_exact(cudaStream_t stream, const uint16_t* k_step_b
                                    uint32_t head_dim, uint32_t ring_cap, const MgTreeMetaDev* d_meta) {
     constexpr const char* fn = "mg_tree_kv_commit_swa_exact";
     if (rows == 0u) return Status::Ok();
-    if (rows > kMgTreeMaxNodes) return bad(fn, "rows > 32");
+    if (rows > kMgTreeMaxNodes) return bad(fn, "rows > 64");
     if (head_dim != kMgHeadDim) return unsupported(fn, "head_dim must be 128");
     if (kv_heads == 0u || ring_cap == 0u) return bad(fn, "kv_heads / ring_cap == 0");
     if (k_step_bf16 == nullptr || v_step_bf16 == nullptr || k_ring_bf16 == nullptr || v_ring_bf16 == nullptr ||
         d_meta == nullptr)
         return bad(fn, "null pointer");
-    if (!aligned(d_meta, 4u)) return bad(fn, "d_meta must be 4-byte aligned");
+    if (!aligned(d_meta, 8u)) return bad(fn, "d_meta must be 8-byte aligned");
     const uint32_t width = kv_heads * kMgHeadDim;
     mg_tree_kv_commit_swa_kernel<<<grid_1d(uint64_t(rows) * width, 256u), 256u, 0, stream>>>(
         k_step_bf16, v_step_bf16, k_ring_bf16, v_ring_bf16, rows, width, ring_cap, d_meta);
@@ -594,12 +595,12 @@ Status mg_tree_kv_commit_paged_exact(cudaStream_t stream, const uint16_t* k_step
                                      const MgTreeMetaDev* d_meta) {
     constexpr const char* fn = "mg_tree_kv_commit_paged_exact";
     if (rows == 0u) return Status::Ok();
-    if (rows > kMgTreeMaxNodes) return bad(fn, "rows > 32");
+    if (rows > kMgTreeMaxNodes) return bad(fn, "rows > 64");
     if (head_dim != kMgHeadDim) return unsupported(fn, "head_dim must be 128");
     if (kv_heads == 0u) return bad(fn, "kv_heads == 0");
     if (Status st = check_paged(fn, kv); !st.ok()) return st;
     if (k_step_bf16 == nullptr || v_step_bf16 == nullptr || d_meta == nullptr) return bad(fn, "null pointer");
-    if (!aligned(d_meta, 4u)) return bad(fn, "d_meta must be 4-byte aligned");
+    if (!aligned(d_meta, 8u)) return bad(fn, "d_meta must be 8-byte aligned");
     const uint32_t width = kv_heads * kMgHeadDim;
     mg_tree_kv_commit_paged_kernel<<<grid_1d(uint64_t(rows) * width, 256u), 256u, 0, stream>>>(
         k_step_bf16, v_step_bf16, kv, rows, width, d_meta);
@@ -643,14 +644,14 @@ Status mg_tree_qk_norm_rope_exact(cudaStream_t stream, const uint16_t* q_in, con
                                   float q_scale, float k_scale, float eps) {
     constexpr const char* fn = "mg_tree_qk_norm_rope_exact";
     if (rows == 0u) return Status::Ok();
-    if (rows > kMgTreeMaxNodes) return bad(fn, "rows > 32");
+    if (rows > kMgTreeMaxNodes) return bad(fn, "rows > 64");
     if (head_dim != kMgHeadDim) return unsupported(fn, "head_dim must be 128");
     if (q_heads + kv_heads == 0u || q_heads + kv_heads > 65535u) return bad(fn, "bad head counts");
     if ((q_heads != 0u && (q_in == nullptr || q_out == nullptr)) ||
         (kv_heads != 0u && (k_in == nullptr || k_out == nullptr)))
         return bad(fn, "null q / k pointer");
     if (use_rope && (inv_freq == nullptr || d_tree == nullptr)) return bad(fn, "use_rope needs inv_freq and d_tree");
-    if (d_tree != nullptr && !aligned(d_tree, 4u)) return bad(fn, "d_tree must be 4-byte aligned");
+    if (d_tree != nullptr && !aligned(d_tree, 8u)) return bad(fn, "d_tree must be 8-byte aligned");
     const dim3 grid(rows, q_heads + kv_heads);
     mg_tree_qk_norm_rope_kernel<<<grid, 64, 0, stream>>>(q_in, k_in, q_out, k_out, inv_freq, rows, q_heads, kv_heads,
                                                          d_tree, use_rope ? 1 : 0, q_scale, k_scale, eps);
