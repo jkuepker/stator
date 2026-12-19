@@ -1,9 +1,38 @@
 # `stator` — Working State
 
-**Updated:** 2026-12-17 (`v0.25.0` Stage 1 `Qwen4-35B-A3B-DFlash2` `NVFP4` + `TP=2` CUDA Graphs + 5-tier reward-optimal adaptive `K`)
+**Updated:** 2026-12-18 (`Muse-Glimmer-1.5-30B-NVFP4` + `DFlash-2` + `TP=2` + `W4A16 m16n8k16` MMA integrated & verified on `main @ a7a6bbb`)
 
 ## Current Focus
-- **`v0.25.0` Stage 1 DFlash2 shipped & verified** on `main` (`spark1` Rank 0 + `spark2` Rank 1, `2× GB10 TP=2` RoCEv2):
+- **`Muse-Glimmer-1.5-30B-NVFP4` (`ModelFamily::MuseGlimmer`, `mg_*`) + `DFlash-2` (`--spec-k 15`) + `TP=2` RoCEv2 shipped & verified** on `main @ a7a6bbb` (`spark1` Rank 0 + `spark2` Rank 1, `2× GB10`):
+  - **Clean Standalone Zero-Override `TP=2` BetterBench (`--spec dflash --dflash-prec nvfp4 --spec-k 15`, `5 passes/cat`, greedy, cold nonce, `#20064`):**
+    - **Combined decode: `57.1 tok/s`**, **update p99: `69.2 ms`** (`p50 64.3–65.8 ms`), **TTFT p50: `424 ms`** (`GB10 2450 MHz, 47.10 W, 65 C`).
+    - **Category Breakdown (`decode med`, `tok/upd`, `TTFT p50`):**
+      - `file_edit`: **`78.7 tok/s`** (`4.60 tok/upd`, `421.8 ms`)
+      - `summarization`: **`66.4 tok/s`** (`4.31 tok/upd`, `407.6 ms`)
+      - `json`: **`63.2 tok/s`** (`3.79 tok/upd`, `427.4 ms`)
+      - `code`: **`62.5 tok/s`** (`3.48 tok/upd`, `424.6 ms`)
+      - `math`: **`61.3 tok/s`** (`4.14 tok/upd`, `369.0 ms`)
+      - `chat`: **`42.9 tok/s`** (`2.74 tok/upd`, `374.6 ms`)
+      - `reasoning`: **`41.7 tok/s`** (`2.29 tok/upd`, `431.4 ms`)
+      - `prose`: **`40.2 tok/s`** (`2.63 tok/upd`, `421.5 ms`)
+    - `/metrics`: `8,513` drafts, `124,506` proposed, `18,421` accepted (`14.8%`, `3.16 tok/step`); suffix bypass `2,361/3,873` (`61.0%`). Note: `37/40` runs hit `max_tokens` (reasoning share `92–100%`).
+  - **Live `T=0` `verify_dflash_parity.py` (`10/10 PASS`, `0-bit-diff`, `max_tokens=128`, 5 prompts × 2 endpoints):**
+    - **`TP=2` (`#20064`):** `off = 20.58 tok/s` (`1.89×` `TP=1`), **`dflash = 51.69 tok/s` (`2.51×` vs `off`, `1.71×` `TP=1`)**; `drafts=347`, `proposed=4,839`, `accepted=930` (`19.2%`, `mean=3.68 tok/step`); suffix bypass `98/242`. Peaks: `chat/math = 88.22 tok/s` (`4.27×`, `6.74 tok/step`), `completions/code = 83.91 tok/s` (`4.08×`, `6.40 tok/step`). RAM avail with both `TP=2` servers loaded: `spark1 59 GiB`, `spark2 56 GiB`.
+    - **`TP=1` (`#20056`, Wave 3):** `off = 10.88 tok/s`, **`dflash = 30.19 tok/s` (`2.77×` vs `off`, `2.69×` vs pre-Wave-3 `11.24 tok/s`)**; `drafts=342`, `proposed=4,823`, `accepted=936` (`19.4%`, `mean=3.74 tok/step`); suffix bypass `101/239`. Peaks: `chat/math = 49.70 tok/s` (`4.56×`), `completions/code = 47.77 tok/s` (`4.39×`). `GB10 2450 MHz, 54.82 W, 68 C`.
+  - **Wave 3 `mg_nvfp4_w4a16_r16_mma` Microbench (`#20054`, `R=16`, F32 out vs `mg_nvfp4_gemv_exact`):**
+    - `[6656, 6656]`: **`0.0747 ms` (`342.2 GB/s`)** vs `0.4547 ms` (`56.2 GB/s`) → **`6.09×`**
+    - `[19968, 6656]`: **`0.3679 ms` (`207.2 GB/s`)** vs `1.3747 ms` (`55.5 GB/s`) → **`3.74×`**
+    - `[202048, 6656]` (`lm_head`): **`4.3257 ms` (`177.9 GB/s`)** vs `13.5164 ms` (`56.9 GB/s`) → **`3.12×`**
+    - *(At `R=1`, `exact gemv` is slightly faster: `lm_head` `3.4128` vs `4.1324 ms` → `off` dipped `12.49 → 10.88 tok/s` on `TP=1`.)*
+  - **Build, Static & GPU Gates (`spark1` `#20054` + `spark2` `#20058`, Release `-DSTATOR_WERROR=ON -j4`):**
+    - `0` host / `0` `nvcc` warnings on both Sparks; `./scripts/check_kernel_prefixes.sh` OK; `cuobjdump` `tcgen05_count=0`, `STACK:0 LOCAL:0` (`32` target kernels max regs `128`; `10` DFlash kernels max regs `72`).
+    - `test_mg_kernels 100/100`; `prop_mg_kernels C0..C6 + G1..G9` PASS; `test_mg_forward 331/331` (`gpu vs ref max |d| = 0.01544`, `prefill(mma) 0.01327`); `test_mg_dflash 800/800`; `prop_mg_dflash 50/50`; `test_pack_muse_glimmer 19/19`.
+  - **Active `MuseGlimmer` rollback flags:** `STATOR_NO_MG_CUDA_GRAPHS`, `STATOR_NO_MG_TP2_GRAPHS`, `STATOR_NO_MG_DFLASH_GRAPHS`, `STATOR_NO_MG_W4A16_MMA`.
+  - **Known operational / minor notes:**
+    - `spark2` `/mnt/models` NFS mount (`10.100.152.9`) is still wedged (`SPARK2_NFS_HUNG`, `lease_expired=3802`) and needs an admin remount.
+    - `/server_info` currently reports `tp_size=1` even when launched with `--tp 2` (cosmetic metadata bug).
+
+## Prior Milestone: `v0.25.0` Stage 1 `Qwen4-35B-A3B-DFlash2` (`spark1` + `spark2`, `2× GB10 TP=2` RoCEv2):
   - **Clean Standalone Zero-Override BetterBench (`--spec dflash --dflash-prec nvfp4 --spec-k 7`, `5 passes/cat`, greedy, cold nonce):**
     - **Combined decode: `163.4 tok/s`**, **update p99: `29.3 ms`**, **TTFT p50: `66 ms`** (up **`+8.4%` / `+12.6 tok/s`** over Wave 3's `150.8 tok/s`; `-2.7%` vs `v0.24.0` MTP `167.9 tok/s`, `25.3 ms` p99, `66 ms` TTFT).
     - **Category Breakdown vs `v0.24.0` (`MTP`):**
