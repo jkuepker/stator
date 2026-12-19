@@ -26,14 +26,27 @@
 //   propose: block [anchor, mask x 15] at anchor_pos -> 5 layers (NON-causal block attention over [window | block]) ->
 //            final norm -> target lm_head (local vocab) -> top-16 (TP = 2: all_gather + merge) -> selector chain of
 //            k_req tokens. ONE CUDA graph per slot (fixed-address MgDfStepParamsDev, one H2D), ONE pinned D2H + sync.
-// TP = 2: each rank holds 16 Q / 4 KV heads and I / 2 MLP columns (q/k/v/gate/up row-sharded, o/down K-sharded with an
-// FP32 AllReduce); fc / norms / conv / selector are replicated. Both ranks run ingest / propose in lockstep (the engine's
+// TP = 2: each rank holds 16 Q / 4 KV heads and I / 2 MLP columns (q/k/v/gate/up row-sharded, o/down K-sharded with a
+// BF16 AllReduce, or FP32 under STATOR_NO_MG_BF16_AR=1); fc / norms / conv / selector are replicated. Both ranks run ingest / propose in lockstep (the engine's
 // TP command stream) and compute bit-identical proposals.
 //
 // Rollback flags (cached at create(); unset / "" / "0" keep the feature):
 //   STATOR_NO_MG_DFLASH_GRAPHS=1  eager drafter body / ingest (and eager spec verify / commit in the engine)
 //   STATOR_NO_MG_DFLASH_SUFFIX=1  the suffix / prompt-lookup bypass always declines (also --no-dflash-suffix)
 //   STATOR_NO_MG_DFLASH_MMA=1     BF16 conv / selector projections use the exact CUDA-core linear instead of warp MMA
+//                                 (also disables every W4A16 MMA path below, like STATOR_NO_MG_W4A16_MMA=1)
+//   STATOR_NO_MG_DFLASH_FUSED=1   per-projection q / k / v and gate / up + mg_swiglu_exact instead of the fused
+//                                 mg_df_qkv_w4a16_mma (bitwise identical) / mg_df_gate_up_swiglu_w4a16_mma (fast-math
+//                                 SwiGLU, ~1 BF16 ulp) in the 5 drafter layers and the k|v ingest
+//   STATOR_NO_MG_DF_FUSED_HEAD=1  lm_head -> F32 logits [B - 1, V_local] -> mg_df_top16_exact instead of the fused
+//                                 mg_df_lm_head_top16_mma (no 6-12 MB logits round trip; bitwise the same top-16 for
+//                                 V_local >= 12288)
+//   STATOR_NO_MG_BF16_AR=1        TP = 2 only: o_proj / down partials stay F32 with an FP32 AllReduce (default: BF16
+//                                 partials + comm->all_reduce_bf16, half the bytes of the 10 drafter ARs / step). The
+//                                 rank-0-first BF16 sum keeps both ranks bit-identical, but the TP = 2 proposals are no
+//                                 longer bitwise those of the F32 path. MUST be set identically on both ranks (an
+//                                 F32 vs BF16 collective mismatch hangs / corrupts the step).
+// The fused / BF16-AR paths are chosen once at create() (eligibility of every weight checked at load), never per call.
 // Tuning: STATOR_MG_DFLASH_TAP_OFFSET (default 0, see tap_capture_layer), STATOR_MG_DFLASH_DIR (drafter directory
 // fallback), STATOR_MG_DFLASH_K (override of the max draft length, 1..15).
 
@@ -100,6 +113,9 @@ inline constexpr uint32_t kMgDfStepIngest = 7;     // ... of a <= 16-row drafter
 inline constexpr const char* kMgDfNoGraphsEnv = "STATOR_NO_MG_DFLASH_GRAPHS";
 inline constexpr const char* kMgDfNoSuffixEnv = "STATOR_NO_MG_DFLASH_SUFFIX";
 inline constexpr const char* kMgDfNoMmaEnv    = "STATOR_NO_MG_DFLASH_MMA";
+inline constexpr const char* kMgDfNoFusedEnv  = "STATOR_NO_MG_DFLASH_FUSED";
+inline constexpr const char* kMgDfNoFusedHeadEnv = "STATOR_NO_MG_DF_FUSED_HEAD";
+inline constexpr const char* kMgDfNoBf16ArEnv = "STATOR_NO_MG_BF16_AR";
 inline constexpr const char* kMgDfTapOffsetEnv = "STATOR_MG_DFLASH_TAP_OFFSET";
 inline constexpr const char* kMgDfDirEnv      = "STATOR_MG_DFLASH_DIR";
 inline constexpr const char* kMgDfKEnv        = "STATOR_MG_DFLASH_K";
@@ -291,6 +307,9 @@ constexpr uint32_t conf_truncate(const float* conf, uint32_t n, float conf_cut) 
 inline constexpr uint32_t kSuffixMinMatch       = 6u;
 inline constexpr uint32_t kSuffixMaxMatch       = 64u;
 inline constexpr uint32_t kSuffixScanWindow     = 4096u;
+// Gate == stator v0.25.0 (match_len >= 3, >= min(cap, 3) continuation tokens). Audited for k = 15: the lookup itself
+// already requires a kSuffixMinMatch (6)-gram, so the match_len gate is a defensive floor (never binding); the
+// continuation floor of 3 is what declines weak 1-2 token bypasses in favour of the 15-token drafter block.
 inline constexpr uint32_t kSuffixStrongMinMatch = 3u;  // gate: match_len >= 3
 inline constexpr uint32_t kSuffixStrongMinCont  = 3u;  // gate: >= min(cap, 3) continuation tokens
 
@@ -423,6 +442,9 @@ public:
     uint64_t device_bytes() const noexcept;
     bool     graphs_enabled() const noexcept;
     bool     suffix_enabled() const noexcept;
+    bool     fused_enabled() const noexcept;       // fused Q|K|V + gate/up/SwiGLU in use (create()-time decision)
+    bool     fused_head_enabled() const noexcept;  // fused lm_head -> top-16 in use
+    bool     bf16_allreduce_enabled() const noexcept;  // TP = 2 BF16 AllReduce in use (always false at TP = 1)
     uint64_t graph_captures() const noexcept;
     uint64_t graph_launches() const noexcept;
 
