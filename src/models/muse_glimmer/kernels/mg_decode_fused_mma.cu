@@ -28,6 +28,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <string>
 
@@ -688,6 +689,7 @@ Status mg_nvfp4_lm_head_argmax_w4a16_mma(cudaStream_t stream, const uint16_t* x_
     if (ldx == 0u) ldx = w.k;
     if (Status s = check_weight(fn, x_bf16, w, ldx); !s.ok()) return s;
     if (w.n > uint32_t(INT32_MAX) - 1u) return bad(fn, "w.n too large for int32 ids");
+    if (vocab_offset < 0) return bad(fn, "vocab_offset < 0");
     if (int64_t(vocab_offset) + int64_t(w.n) > int64_t(INT32_MAX)) return bad(fn, "vocab_offset + w.n overflows int32");
     if (!aligned(workspace, 4u) || !aligned(out_ids_i32, 4u) || (out_vals_f32 != nullptr && !aligned(out_vals_f32, 4u)))
         return bad(fn, "workspace / outputs must be 4-byte aligned");

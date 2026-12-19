@@ -13,11 +13,31 @@
 //   * exact-pass linears + heads use mg_nvfp4_gemv_or_mma (W4A16 warp MMA, rows-exact; the exact CUDA-core GEMV under
 //     strict_rows_exact / STATOR_NO_MG_W4A16_MMA=1) — one kernel choice for every R, so spec off == on (G1);
 //   * FP4 KV is not supported (BF16 pool only).
+//
+// Wave A / B kernel routing (every flag latched ONCE in create() before init_scratch, cross-checked across TP ranks by
+// tp_check_peer; the hot path never calls getenv):
+//   * prefill GEMMs (chunks): native sm_121a MXF4 W4A4 (mg_prefill_mxf4.hpp) — each activation (x for q / k / v /
+//     gate, x for mlp gate / up, attn for o_proj, swiglu for down) is quantized ONCE into sc.mxf4 and reused by every
+//     consumer; ineligible shapes => the cached-descriptor cuBLASLt path. T = 2 terms by default (the header's
+//     kMgMxf4DefaultTerms: ~10x lower activation error, rel-Frobenius <= 0.05 vs W4A16 where T = 1 is only bounded
+//     by 0.20 — too loose to compound over every layer),
+//     STATOR_MG_MXF4_TERMS=1 opts into the faster single-term quantizer. STATOR_NO_MG_MXF4_PREFILL=1 => the legacy
+//     mg_nvfp4_gemm_prefill everywhere (exact pre-Wave-A behaviour).
+//   * prefill attention: GQA-grouped flash kernels (mg_prefill_attn.hpp); STATOR_NO_MG_GQA_PREFILL_ATTN=1 => legacy.
+//   * exact passes (w4a16_mma only; BITWISE == the r16 MMA path, so G0 / G1 hold with the flags on or off):
+//     fused q|k|v|gate, fused gate+up+SwiGLU, deeper-prefetch single MMA for o_proj / down
+//     (STATOR_NO_MG_DECODE_FUSED=1), fused greedy lm_head + argmax (STATOR_NO_MG_FUSED_LMHEAD=1). A fused launcher
+//     returning Unsupported (shape / alignment, never a function of R) falls back to the unfused calls.
+//   * TP = 2: o_proj / down partials are BF16 and reduced by comm->all_reduce_bf16 (half the AR bytes);
+//     STATOR_NO_MG_BF16_AR=1 => F32 partials + FP32 AllReduce (same flag as the DFlash-2 drafter).
 
 #include "mg_graph.hpp"
 
+#include "kernels/mg_decode_fused_mma.hpp"
 #include "kernels/mg_dflash_kernels.hpp"
 #include "kernels/mg_kernels.hpp"
+#include "kernels/mg_prefill_attn.hpp"
+#include "kernels/mg_prefill_mxf4.hpp"
 #include "mg_config.hpp"
 #include "mg_constants.hpp"
 #include "mg_dflash.hpp"
@@ -357,12 +377,20 @@ struct MuseGlimmerEngine::Impl {
     uint32_t cap = 0, win = 0, pt = 0, max_blocks = 0;
     uint32_t chunk_rows = 0, Rmax = 0;
     float    sm_scale = 0.0f;
-    DType    odt = DType::BF16;  // o_proj / down_proj output dtype (F32 at TP = 2: AllReduce in FP32)
+    DType    odt = DType::BF16;  // o_proj / down_proj output dtype (F32 only at TP = 2 with STATOR_NO_MG_BF16_AR=1)
     uint64_t scratch_bytes = 0, slot_bytes = 0, paged_bytes = 0, gemm_scratch_bytes = 0;
     bool     graphs_on = false, taps_on = false, rope_any = false;
     // Exact-pass linears (decode R = 1, verify R = 2..16, strict prefill, heads): W4A16 warp MMA unless
     // strict_rows_exact or STATOR_NO_MG_W4A16_MMA=1. Fixed at init => every R takes the same kernel (G1 off == on).
     bool     w4a16_mma = false;
+    // Wave A / B routing (latched ONCE in create(), before init_scratch; see the file header):
+    bool     prefill_legacy   = false;  // STATOR_NO_MG_MXF4_PREFILL=1: mg_nvfp4_gemm_prefill (pre-Wave-A path)
+    bool     mxf4_prefill     = false;  // MXF4 W4A4 prefill GEMM (!prefill_legacy && sm_120+ && !strict)
+    uint32_t mxf4_terms       = kn::kMgMxf4DefaultTerms;  // STATOR_MG_MXF4_TERMS=1|2 (default 2)
+    bool     gqa_prefill_attn = false;  // GQA-grouped flash prefill attention (!STATOR_NO_MG_GQA_PREFILL_ATTN)
+    bool     decode_fused     = false;  // w4a16_mma && !STATOR_NO_MG_DECODE_FUSED
+    bool     fused_lmhead     = false;  // w4a16_mma && !STATOR_NO_MG_FUSED_LMHEAD
+    bool     bf16_ar          = false;  // tp && !STATOR_NO_MG_BF16_AR
     uint64_t graph_captures = 0, graph_launches = 0;
 
     // ---- DFlash-2 ------------------------------------------------------------------------------------------------
@@ -378,6 +406,8 @@ struct MuseGlimmerEngine::Impl {
     // ---- device buffers -------------------------------------------------------------------------------------------
     struct Scratch {
         CudaBuffer h, x, q, k, v, g, attn, o, mg, mu, partial, gemm, lt;
+        CudaBuffer mxf4;       // MgMxf4Rows scratch: [Rmax, max K] quantized prefill activations (mxf4_prefill)
+        CudaBuffer lmhead_ws;  // fused lm_head + argmax partials (fused_lmhead)
         CudaBuffer logits, am_send, am_recv, lgath, lfull;
         CudaBuffer step, pids, inv_freq, taps;
         CudaBuffer spec_k, spec_v;  // DFlash-2 deferred SWA commit: [num_swa][16][KDl] BF16 each
@@ -478,14 +508,21 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(alloc(R * KDl * 2u, &sc.v));
         MGE_TRY(alloc(R * QDl * 2u, &sc.g));
         MGE_TRY(alloc(R * QDl * 2u, &sc.attn));
-        MGE_TRY(alloc(R * D * 4u, &sc.o));  // BF16 at TP = 1, F32 at TP = 2
+        MGE_TRY(alloc(R * D * 4u, &sc.o));  // odt: BF16 (TP = 1 / BF16 AR) or F32 (TP = 2 FP32 AR)
         MGE_TRY(alloc(R * Il * 2u, &sc.mg));
         MGE_TRY(alloc(R * Il * 2u, &sc.mu));
         MGE_TRY(alloc(kn::mg_attn_partial_bytes(kRows, Hql, head_dim), &sc.partial));
         if (R > kRows) {
             MGE_TRY(alloc(gemm_scratch_bytes, &sc.gemm));
             MGE_TRY(alloc(kLtWorkspace, &sc.lt));
+            // ONE reusable quantized-activation buffer for every prefill projection: sized for the widest K (q / k /
+            // v / gate / mlp gate / up read D, o_proj reads QDl, down reads Il) and kMgMxf4MaxTerms (fits T = 1 too).
+            if (mxf4_prefill) {
+                const uint32_t mk = std::max<uint32_t>({D, QDl, Il});
+                MGE_TRY(alloc(kn::mg_nvfp4_prefill_mxf4_scratch_bytes(static_cast<uint32_t>(R), mk), &sc.mxf4));
+            }
         }
+        if (fused_lmhead) MGE_TRY(alloc(kn::mg_nvfp4_lm_head_argmax_workspace_bytes(w->lm_head.n), &sc.lmhead_ws));
         MGE_TRY(alloc(uint64_t(kRows) * Vl * 4u, &sc.logits));
         MGE_TRY(alloc(uint64_t(kRows) * 8u, &sc.am_send));
         MGE_TRY(alloc(uint64_t(W) * kRows * 8u, &sc.am_recv));
@@ -572,15 +609,93 @@ struct MuseGlimmerEngine::Impl {
         return kn::mg_nvfp4_gemv_or_mma(cs(), x, w, out, out_dt, R, w4a16_mma);
     }
 
-    // Linear [R, K] -> [R, N]: rows-exact GEMV (exact passes) or the mg_mma prefill GEMM (chunks).
-    Status linear(const uint16_t* x, const MgNvfp4View& wv, void* out, DType out_dt, uint32_t R, bool exact) {
-        if (exact) return gemv(x, w4(wv), out, out_dt, R);
-        return kn::mg_nvfp4_gemm_prefill(cs(), dev->cublaslt_handle(), x, w4(wv), out, out_dt, R,
-                                         dptr<uint16_t>(sc.gemm), sc.gemm.size, dptr<void>(sc.lt), sc.lt.size);
+    // ---- exact passes (R <= 16) ------------------------------------------------------------------------------------
+    // Every fused launcher validates on the host before launching and is BITWISE == the r16 MMA calls it replaces;
+    // Unsupported (shape / alignment of the weights — never a function of R) falls back to the unfused gemv() calls,
+    // which then pick the same kernel per weight as before. decode_fused / fused_lmhead imply w4a16_mma.
+    static bool unsupported(const Status& st) noexcept { return st.code == ErrorCode::Unsupported; }
+
+    // Single linear (o_proj / down): deeper-prefetch, R = 1 specialised W4A16 MMA.
+    Status exact_linear(const uint16_t* x, const MgNvfp4View& wv, void* out, DType out_dt, uint32_t R) {
+        if (decode_fused) {
+            const Status st = kn::mg_nvfp4_w4a16_single_mma(cs(), x, w4(wv), out, out_dt, R);
+            if (!unsupported(st)) return st;
+        }
+        return gemv(x, w4(wv), out, out_dt, R);
     }
 
+    // q | k | v | gate projections of x (ONE launch when decode_fused).
+    Status exact_qkvg(const uint16_t* x, const MgLayerWeights& lw, uint16_t* q, uint16_t* k, uint16_t* v, uint16_t* g,
+                      uint32_t R) {
+        if (decode_fused) {
+            const Status st =
+                kn::mg_nvfp4_qkvg_w4a16_mma(cs(), x, w4(lw.q), w4(lw.k), w4(lw.v), w4(lw.gate), q, k, v, g, R);
+            if (!unsupported(st)) return st;
+        }
+        MGE_TRY(gemv(x, w4(lw.q), q, DType::BF16, R));
+        MGE_TRY(gemv(x, w4(lw.k), k, DType::BF16, R));
+        MGE_TRY(gemv(x, w4(lw.v), v, DType::BF16, R));
+        return gemv(x, w4(lw.gate), g, DType::BF16, R);
+    }
+
+    // silu(mlp_gate(x)) * mlp_up(x) -> mgp (ONE launch, no mgp / mup round trip, when decode_fused).
+    Status exact_gate_up(const uint16_t* x, const MgLayerWeights& lw, uint16_t* mgp, uint16_t* mup, uint32_t R) {
+        if (decode_fused) {
+            const Status st = kn::mg_nvfp4_gate_up_swiglu_w4a16_mma(cs(), x, w4(lw.mlp_gate), w4(lw.mlp_up), mgp, R);
+            if (!unsupported(st)) return st;
+        }
+        MGE_TRY(gemv(x, w4(lw.mlp_gate), mgp, DType::BF16, R));
+        MGE_TRY(gemv(x, w4(lw.mlp_up), mup, DType::BF16, R));
+        return kn::mg_swiglu_exact(cs(), mgp, mup, mgp, R, Il);
+    }
+
+    // ---- prefill chunks (R <= Rmax) ---------------------------------------------------------------------------------
+    // One activation operand of the prefill GEMMs: x BF16 [R, k] and (mxf4_prefill) its MXF4 quantization in sc.mxf4,
+    // produced ONCE and consumed by every projection reading x. The single scratch is reused by the next prefill_act:
+    // safe because every consumer GEMM is enqueued on the same stream before the next quantizer (stream order).
+    struct PAct {
+        const uint16_t* x = nullptr;
+        uint32_t        R = 0;
+        kn::MgMxf4Rows  q{};  // q.scratch == nullptr => BF16 cuBLASLt path for every consumer
+    };
+
+    Status prefill_act(const uint16_t* x, uint32_t k, uint32_t R, PAct* a) {
+        a->x = x;
+        a->R = R;
+        a->q = kn::MgMxf4Rows{};
+        if (!mxf4_prefill || !sc.mxf4.valid()) return Status::Ok();
+        const Status st = kn::mg_nvfp4_prefill_mxf4_quant_rows(cs(), x, R, k, mxf4_terms, dptr<void>(sc.mxf4),
+                                                               sc.mxf4.size, &a->q);
+        if (unsupported(st)) {  // k / alignment not MXF4-eligible: nothing was enqueued
+            a->q = kn::MgMxf4Rows{};
+            return Status::Ok();
+        }
+        return st;
+    }
+
+    // out [R, N] = a.x @ W^T: MXF4 W4A4 GEMM when the activation was quantized and W is eligible, else the cached
+    // cuBLASLt BF16 GEMM (exact weight dequant; also every GEMM on a pre-sm_120 device);
+    // STATOR_NO_MG_MXF4_PREFILL=1 (prefill_legacy) => the legacy mg_nvfp4_gemm_prefill everywhere.
+    // Weight precondition of the MXF4 path (not checked on the device): UE4M3 block-scale codes 0x00..0x7E (ModelOpt).
+    Status prefill_linear(const PAct& a, const MgNvfp4View& wv, void* out, DType out_dt) {
+        const kn::MgNvfp4Weight wt = w4(wv);
+        if (prefill_legacy) {
+            return kn::mg_nvfp4_gemm_prefill(cs(), dev->cublaslt_handle(), a.x, wt, out, out_dt, a.R,
+                                             dptr<uint16_t>(sc.gemm), sc.gemm.size, dptr<void>(sc.lt), sc.lt.size);
+        }
+        if (a.q.scratch != nullptr && a.q.layout.k == wt.k && kn::mg_nvfp4_prefill_mxf4_eligible(wt)) {
+            const Status st = kn::mg_nvfp4_prefill_mxf4_gemm(cs(), a.q, wt, out, out_dt);
+            if (!unsupported(st)) return st;
+        }
+        return kn::mg_nvfp4_prefill_cublaslt_cached(cs(), dev->cublaslt_handle(), a.x, wt, out, out_dt, a.R,
+                                                    dptr<uint16_t>(sc.gemm), sc.gemm.size, dptr<void>(sc.lt),
+                                                    sc.lt.size);
+    }
+
+    // Sum of the TP partials in sc.o ([R, D], odt): BF16 AllReduce (default) or FP32 (STATOR_NO_MG_BF16_AR=1).
     Status allreduce_o(uint32_t R) {
         if (!tp) return Status::Ok();
+        if (bf16_ar) return comm->all_reduce_bf16(sc.o.view(0, uint64_t(R) * D * 2u), size_t(R) * D, *stream);
         return comm->all_reduce_f32(sc.o.view(0, uint64_t(R) * D * 4u), size_t(R) * D, *stream);
     }
 
@@ -628,10 +743,16 @@ struct MuseGlimmerEngine::Impl {
             const bool swa_defer = defer && exact && !mc.is_full(l);
             uint16_t* const k = swa_defer ? spec_kv(0u, static_cast<uint32_t>(mc.swa_index[l])) : k_step;
             uint16_t* const v = swa_defer ? spec_kv(1u, static_cast<uint32_t>(mc.swa_index[l])) : v_step;
-            MGE_TRY(linear(x, lw.q, q, DType::BF16, R, exact));
-            MGE_TRY(linear(x, lw.k, k, DType::BF16, R, exact));
-            MGE_TRY(linear(x, lw.v, v, DType::BF16, R, exact));
-            MGE_TRY(linear(x, lw.gate, g, DType::BF16, R, exact));
+            if (exact) {
+                MGE_TRY(exact_qkvg(x, lw, q, k, v, g, R));
+            } else {
+                PAct ax;  // x quantized ONCE for q / k / v / gate
+                MGE_TRY(prefill_act(x, D, R, &ax));
+                MGE_TRY(prefill_linear(ax, lw.q, q, DType::BF16));
+                MGE_TRY(prefill_linear(ax, lw.k, k, DType::BF16));
+                MGE_TRY(prefill_linear(ax, lw.v, v, DType::BF16));
+                MGE_TRY(prefill_linear(ax, lw.gate, g, DType::BF16));
+            }
             const bool rope = mc.uses_rope(l);
             MGE_TRY(kn::mg_qk_norm_rope_exact(s, q, k, q, k, rope ? inv : nullptr, R, Hql, Hkvl, head_dim, dm, p0, rope,
                                               mc.qk_scale_factor, 1.0f, eps));
@@ -641,7 +762,8 @@ struct MuseGlimmerEngine::Impl {
                 if (exact) {
                     MGE_TRY(kn::mg_full_attn_exact(s, q, kv, at, part, pbytes, R, Hql, Hkvl, head_dim, dm, p0, sm_scale));
                 } else {
-                    MGE_TRY(kn::mg_prefill_full_attn(s, q, kv, at, R, p0, Hql, Hkvl, head_dim, sm_scale));
+                    MGE_TRY(kn::mg_prefill_full_attn_or_gqa(s, q, kv, at, R, p0, Hql, Hkvl, head_dim, gqa_prefill_attn,
+                                                            sm_scale));
                 }
             } else {
                 const MgSlotState& st = *slots[slot];
@@ -652,21 +774,38 @@ struct MuseGlimmerEngine::Impl {
                     MGE_TRY(kn::mg_swa_attn_exact(s, q, k, v, kr, vr, at, part, pbytes, R, Hql, Hkvl, head_dim, cap, win,
                                                   dm, p0, sm_scale));
                 } else {
-                    MGE_TRY(kn::mg_prefill_swa_attn(s, q, k, v, kr, vr, at, R, p0, Hql, Hkvl, head_dim, cap, win, sm_scale));
+                    // NOTE argument order: use_gqa comes BEFORE window / softmax_scale.
+                    MGE_TRY(kn::mg_prefill_swa_attn_or_gqa(s, q, k, v, kr, vr, at, R, p0, Hql, Hkvl, head_dim, cap,
+                                                           gqa_prefill_attn, win, sm_scale));
                 }
                 // Commit AFTER attention (SWA ring protocol). DFlash-2 verify defers it to run_spec_commit (accepted
                 // rows only).
                 if (!swa_defer) MGE_TRY(kn::mg_swa_kv_write_exact(s, k, v, kr, vr, R, Hkvl, head_dim, cap, dm, p0));
             }
             MGE_TRY(kn::mg_attn_gate_exact(s, at, g, at, R, QDl));
-            MGE_TRY(linear(at, lw.o, o, odt, R, exact));
+            if (exact) {
+                MGE_TRY(exact_linear(at, lw.o, o, odt, R));
+            } else {
+                PAct aa;
+                MGE_TRY(prefill_act(at, QDl, R, &aa));
+                MGE_TRY(prefill_linear(aa, lw.o, o, odt));
+            }
             MGE_TRY(allreduce_o(R));
             MGE_TRY(kn::mg_centered_rmsnorm_res_add_exact(s, o, odt, lw.post_attn_norm.dev_ptr<const uint16_t>(), h, R, D,
                                                           peps, lw.pre_ff_norm.dev_ptr<const uint16_t>(), x, eps, true));
-            MGE_TRY(linear(x, lw.mlp_gate, mgp, DType::BF16, R, exact));
-            MGE_TRY(linear(x, lw.mlp_up, mup, DType::BF16, R, exact));
-            MGE_TRY(kn::mg_swiglu_exact(s, mgp, mup, mgp, R, Il));
-            MGE_TRY(linear(mgp, lw.mlp_down, o, odt, R, exact));
+            if (exact) {
+                MGE_TRY(exact_gate_up(x, lw, mgp, mup, R));
+                MGE_TRY(exact_linear(mgp, lw.mlp_down, o, odt, R));
+            } else {
+                PAct am;  // x quantized ONCE for mlp gate / up
+                MGE_TRY(prefill_act(x, D, R, &am));
+                MGE_TRY(prefill_linear(am, lw.mlp_gate, mgp, DType::BF16));
+                MGE_TRY(prefill_linear(am, lw.mlp_up, mup, DType::BF16));
+                MGE_TRY(kn::mg_swiglu_exact(s, mgp, mup, mgp, R, Il));
+                PAct ad;
+                MGE_TRY(prefill_act(mgp, Il, R, &ad));
+                MGE_TRY(prefill_linear(ad, lw.mlp_down, o, odt));
+            }
             MGE_TRY(allreduce_o(R));
             const bool last = l + 1u == L;
             const uint16_t* next_w = last ? w->final_norm.dev_ptr<const uint16_t>()
@@ -684,12 +823,25 @@ struct MuseGlimmerEngine::Impl {
     Status enqueue_head_greedy(uint32_t r0, uint32_t n) {
         const cudaStream_t s = cs();
         const uint16_t* xr = dptr<const uint16_t>(sc.x, uint64_t(r0) * D * 2u);
-        float* lg = dptr<float>(sc.logits);
-        MGE_TRY(gemv(xr, w4(w->lm_head), lg, DType::F32, n));
-        float* vals = dptr<float>(sc.am_send);
-        int32_t* ids = dptr<int32_t>(sc.am_send, uint64_t(n) * 4u);
+        float* vals = dptr<float>(sc.am_send);                            // [n] F32 at byte 0
+        int32_t* ids = dptr<int32_t>(sc.am_send, uint64_t(n) * 4u);       // [n] I32 at byte n * 4
         // T = 0 argmax on raw logits: 20 * tanh(x * m / 20) is strictly monotonic (contract §3.3).
-        MGE_TRY(kn::mg_argmax_exact(s, lg, DType::F32, ids, vals, n, Vl, vlo));
+        // fused_lmhead: lm_head W4A16 MMA + argmax in ONE pass (no [n, Vl] F32 logits round trip; sc.logits is NOT
+        // written — only Head::Logits passes read it). ids / value bits == mg_argmax_exact(r16 logits).
+        bool fused = false;
+        if (fused_lmhead) {
+            const Status st = kn::mg_nvfp4_lm_head_argmax_w4a16_mma(s, xr, w4(w->lm_head), ids, vals, n, vlo,
+                                                                    dptr<void>(sc.lmhead_ws), sc.lmhead_ws.size);
+            if (!unsupported(st)) {
+                MGE_TRY(st);
+                fused = true;
+            }
+        }
+        if (!fused) {
+            float* lg = dptr<float>(sc.logits);
+            MGE_TRY(gemv(xr, w4(w->lm_head), lg, DType::F32, n));
+            MGE_TRY(kn::mg_argmax_exact(s, lg, DType::F32, ids, vals, n, Vl, vlo));
+        }
         if (tp) {
             MGE_TRY(comm->all_gather_bf16(sc.am_send.view(0, uint64_t(n) * 8u), sc.am_recv.view(0, uint64_t(W) * n * 8u),
                                           size_t(n) * 4u, *stream));
@@ -740,6 +892,12 @@ struct MuseGlimmerEngine::Impl {
 
     // Stages the step block for an exact pass / spec commit of R rows at pos0 (n_commit rows to commit) and uploads
     // it with ONE async H2D.
+    // Kept single-slot on purpose (no kStepSlots ring): (1) the DEVICE block must stay at one fixed address because
+    // every captured graph bakes sc.step in (a device ring would multiply graphs by the slot count or need per-launch
+    // node updates); (2) a pinned-only ring would need a host event per slot (CudaStream::record_event creates a
+    // cudaEvent per call) to know when a slot's H2D has drained, and (3) the decode / verify loops synchronize every
+    // step anyway (read_greedy / sample_full need the token before the next anchor), so the ring would only remove the
+    // sync between back-to-back headless exact passes (strict prefill sub-passes, spec commit).
     Status upload_step(const int32_t* ids, uint32_t R, uint32_t pos0, uint32_t n_commit) {
         MGE_TRY(stream->synchronize());  // the pinned step block is rewritten below
         StepIn* si = host<StepIn>(md.step);
@@ -1638,9 +1796,15 @@ struct MuseGlimmerEngine::Impl {
         constexpr uint32_t kN = 10;
         uint32_t fp32 = 0;
         std::memcpy(&fp32, build_fp.data(), sizeof(fp32));
+        // Word 8: slots [0, 16) | graphs 16 | df graphs 17 | w4a16 18 | BF16 AR 19 (a mismatch would pair a BF16 with an
+        // FP32 AllReduce) | df_k [20, 24) | MXF4 prefill 24 | MXF4 T = 1 25 | GQA prefill attn 26 | decode fused 27 |
+        // fused lm_head 28. Both ranks latch their own env: any disagreement is refused here.
         const uint32_t mine[kN] = {kTpMagic, V, D, L, mc.num_q_heads, Rmax, chunk_rows, cfg.max_model_len,
                                    static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u) |
-                                       (df_graphs ? 0x20000u : 0u) | (w4a16_mma ? 0x40000u : 0u) | (df_k << 20),
+                                       (df_graphs ? 0x20000u : 0u) | (w4a16_mma ? 0x40000u : 0u) |
+                                       (bf16_ar ? 0x80000u : 0u) | (df_k << 20) | (mxf4_prefill ? 0x1000000u : 0u) |
+                                       (mxf4_terms == 1u ? 0x2000000u : 0u) | (gqa_prefill_attn ? 0x4000000u : 0u) |
+                                       (decode_fused ? 0x8000000u : 0u) | (fused_lmhead ? 0x10000000u : 0u),
                                    fp32};
         uint32_t both[2 * kN] = {};
         static_assert(sizeof(mine) <= kRows * 8u, "fits the argmax record buffer");
@@ -1652,7 +1816,8 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(stream->copy_d2h_async(both, sc.am_recv.view(0, sizeof(both)), sizeof(both)));
         MGE_TRY(stream->synchronize());
         static const char* const kNames[kN] = {"magic", "vocab", "hidden", "layers", "heads", "scratch rows",
-                                               "prefill chunk", "max_model_len", "slots / graphs", "build fingerprint"};
+                                               "prefill chunk", "max_model_len", "slots / graphs / kernel routing flags",
+                                               "build fingerprint"};
         for (uint32_t i = 0; i < kN; ++i) {
             if (both[i] == both[kN + i]) continue;
             if (i == kN - 1u) continue;  // the build fingerprint salts the rank
@@ -1858,7 +2023,10 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     I.cap = mc.ring_cap();
     I.win = mc.sliding_window;
     I.pt = I.cfg.kv_page_tokens > 0u ? I.cfg.kv_page_tokens : kv_page_tokens;
-    I.odt = I.tp ? DType::F32 : DType::BF16;
+    // TP = 2 BF16 AllReduce of the o_proj / down partials (rollback STATOR_NO_MG_BF16_AR=1 => F32 + FP32 AR; the same
+    // flag the DFlash-2 drafter reads). mg_centered_rmsnorm_res_add_exact consumes either dtype.
+    I.bf16_ar = I.tp && !env_flag(kMgDfNoBf16ArEnv);
+    I.odt = (I.tp && !I.bf16_ar) ? DType::F32 : DType::BF16;
     I.sm_scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(mc.head_dim)));
     if (I.cfg.max_model_len == 0u) {
         I.cfg.max_model_len = std::min<uint32_t>(65536u, mc.max_position_embeddings);
@@ -1938,6 +2106,30 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     MgWeightOptions wo{};
     MGE_TRY(MgWeights::load(*I.dev, *I.stream, I.cfg.model_path, mc, wo, &I.w));
 
+    // W4A16 warp-MMA decode / verify linears (rollback STATOR_NO_MG_W4A16_MMA=1; strict_rows_exact keeps the IEEE fmaf
+    // CUDA-core GEMV). Read ONCE here: the hot path never calls getenv.
+    I.w4a16_mma = !I.cfg.strict_rows_exact && !env_flag(kn::kMgNoW4a16MmaEnv);
+    // Wave A / B routing — latched BEFORE init_scratch (sc.mxf4 / sc.lmhead_ws are sized from these flags).
+    //   decode_fused / fused_lmhead: bit-identical to the r16 MMA path, so they require w4a16_mma (never the exact
+    //   CUDA-core GEMV, whose bits differ).
+    I.decode_fused = I.w4a16_mma && !kn::mg_env_flag_set(kn::kMgNoDecodeFusedEnv);
+    I.fused_lmhead = I.w4a16_mma && !kn::mg_env_flag_set(kn::kMgNoFusedLmHeadEnv) && I.w->lm_head.n == I.Vl;
+    I.gqa_prefill_attn = kn::mg_gqa_prefill_attn_enabled_from_env();
+    //   MXF4 W4A4 prefill: never under strict_rows_exact (every pass is exact there); sm_120+ only.
+    //   STATOR_NO_MG_MXF4_PREFILL=1 => legacy mg_nvfp4_gemm_prefill; enabled but ineligible => cached cuBLASLt.
+    I.prefill_legacy = !kn::mg_nvfp4_prefill_mxf4_enabled();
+    I.mxf4_prefill = !I.prefill_legacy && !I.cfg.strict_rows_exact && kn::mg_nvfp4_prefill_mxf4_device_ok();
+    //   Terms: T = 2 by default (kMgMxf4DefaultTerms; ~10x lower activation-quantization error than T = 1, which the
+    //   header bounds at rel-Frobenius 0.20 per GEMM — too loose to compound over every layer). STATOR_MG_MXF4_TERMS=1
+    //   trades that accuracy for a smaller quantized operand / one MMA chain per k-tile.
+    I.mxf4_terms = kn::kMgMxf4DefaultTerms;
+    if (const char* et = std::getenv("STATOR_MG_MXF4_TERMS"); et != nullptr && et[0] != '\0') {
+        if ((et[0] != '1' && et[0] != '2') || et[1] != '\0') {
+            return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: STATOR_MG_MXF4_TERMS must be 1 or 2");
+        }
+        I.mxf4_terms = static_cast<uint32_t>(et[0] - '0');
+    }
+
     // Scratch + pinned metadata FIRST so the KV auto-budget below sees the memory the engine already holds.
     MGE_TRY(I.init_scratch());
 
@@ -1946,9 +2138,6 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     I.graphs_on = I.cfg.enable_cuda_graphs && !env_flag("STATOR_NO_MG_CUDA_GRAPHS") &&
                   !(I.tp && env_flag("STATOR_NO_MG_TP2_GRAPHS"));
     I.df_graphs = I.graphs_on && !env_flag(kMgDfNoGraphsEnv);
-    // W4A16 warp-MMA decode / verify linears (rollback STATOR_NO_MG_W4A16_MMA=1; strict_rows_exact keeps the IEEE fmaf
-    // CUDA-core GEMV). Read ONCE here: the hot path never calls getenv.
-    I.w4a16_mma = !I.cfg.strict_rows_exact && !env_flag(kn::kMgNoW4a16MmaEnv);
 
     // DFlash-2 drafter (before the KV auto-budget, sized for max_num_seqs slots >= the slots planned below).
     if (I.df_on) {
