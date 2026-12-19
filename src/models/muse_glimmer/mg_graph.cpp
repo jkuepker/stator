@@ -916,19 +916,22 @@ struct MuseGlimmerEngine::Impl {
     // PLACE to a (cuBLASLt fallback consumers read out->x) and quantized by the same launch — BITWISE ==
     // mg_attn_gate_exact / mg_swiglu_exact + prefill_act. Unsupported (nothing enqueued) => exactly that pair.
     enum class Glu : uint8_t { AttnGate, SwiGlu };
-    Status prefill_glu_act(Glu op, uint16_t* a_io, const uint16_t* b, uint32_t k, uint32_t R, PAct* out) {
+    Status prefill_glu_act(Glu op, uint16_t* a_io, const uint16_t* b, uint32_t k, uint32_t R, PAct* out,
+                           bool need_bf16) {
         if (prefill_fused_quant && sc.mxf4.valid()) {
-            out->x = a_io;
-            out->R = R;
-            out->q = kn::MgMxf4Rows{};
-            const Status st =
+            out->x          = need_bf16 ? a_io : nullptr;
+            out->R          = R;
+            out->q          = kn::MgMxf4Rows{};
+            uint16_t* const bo = need_bf16 ? a_io : nullptr;
+            const Status    st =
                 op == Glu::AttnGate
                     ? kn::mg_attn_gate_mxf4_quant_rows(cs(), a_io, b, R, k, mxf4_terms, dptr<void>(sc.mxf4), sc.mxf4.size,
-                                                       &out->q, a_io)
+                                                       &out->q, bo)
                     : kn::mg_swiglu_mxf4_quant_rows(cs(), a_io, b, R, k, mxf4_terms, dptr<void>(sc.mxf4), sc.mxf4.size,
-                                                    &out->q, a_io);
+                                                    &out->q, bo);
             if (!unsupported(st)) return st;
             out->q = kn::MgMxf4Rows{};
+            out->x = a_io;
         }
         if (op == Glu::AttnGate) {
             MGE_TRY(kn::mg_attn_gate_exact(cs(), a_io, b, a_io, R, k));
@@ -1077,7 +1080,8 @@ struct MuseGlimmerEngine::Impl {
             MGE_TRY(kn::mg_swa_kv_write_exact(s, k, v, kr, vr, n, Hkvl, head_dim, cap, nullptr, p0));
         }
         PAct aa;
-        MGE_TRY(prefill_glu_act(Glu::AttnGate, at, g, QDl, n, &aa));
+        const bool need_o_bf16 = prefill_legacy || !kn::mg_nvfp4_prefill_mxf4_eligible(w4(lw.o));
+        MGE_TRY(prefill_glu_act(Glu::AttnGate, at, g, QDl, n, &aa, need_o_bf16));
         return prefill_linear(aa, lw.o, o_rows(r0), odt);
     }
     // MLP block (after the attention AllReduce of rows r0..): post_attn residual + pre_ff norm + quant -> mlp gate / up
@@ -1092,7 +1096,8 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(prefill_linear(am, lw.mlp_gate, mgp, DType::BF16));
         MGE_TRY(prefill_linear(am, lw.mlp_up, mup, DType::BF16));
         PAct ad;
-        MGE_TRY(prefill_glu_act(Glu::SwiGlu, mgp, mup, Il, n, &ad));
+        const bool need_d_bf16 = prefill_legacy || !kn::mg_nvfp4_prefill_mxf4_eligible(w4(lw.mlp_down));
+        MGE_TRY(prefill_glu_act(Glu::SwiGlu, mgp, mup, Il, n, &ad, need_d_bf16));
         return prefill_linear(ad, lw.mlp_down, o_rows(r0), odt);
     }
     // Layer tail (after the mlp AllReduce): post_ff residual + next input_layernorm + quant into *ax (non-final layer)

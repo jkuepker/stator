@@ -799,7 +799,7 @@ __global__ void st_roce_combine_hc_write_multi_exact(RoceKernelParams p, uint64_
 // ---- Kernels: Wave D lane D1 fused all-reduce + RMSNorm + res_add + next RMSNorm (one chunk, see file header) -------
 // Single CTA x 256 (payload <= 64 KiB, or no device ticket): stage -> ring -> spin -> rows 0..R-1.
 __launch_bounds__(kRoceResNormThreads)
-__global__ void st_roce_allreduce_bf16_res_norm_exact(RoceKernelParams p) {
+__global__ void st_roce_allreduce_bf16_res_norm_exact(RoceKernelParams p, RoceResNormParams rn) {
     __shared__ __align__(16) uint16_t s_row[kRoceResNormMaxDim];
     __shared__ float                  s_red[8];
     __shared__ uint32_t               s_go;
@@ -835,7 +835,6 @@ __global__ void st_roce_allreduce_bf16_res_norm_exact(RoceKernelParams p) {
     // tid 0's ld.acquire.sys of ack_seq + the bar.sync above order every thread's __ldcv stage_recv loads.
 
     // 4. rows (stage_recv[slot] stays untouched by the peer until this rank rings seq + 2 — invariant R2)
-    const RoceResNormParams& rn    = p.rn;
     const uint64_t           dm    = rn.d_model;
     const uint16_t*          local = static_cast<const uint16_t*>(p.src);
     const uint16_t*          peer  = reinterpret_cast<const uint16_t*>(srecv);
@@ -853,7 +852,7 @@ __global__ void st_roce_allreduce_bf16_res_norm_exact(RoceKernelParams p) {
 // Multi-CTA combine (payload > 64 KiB): grid = rows, CTA r owns row r. Runs after st_roce_wait_ack_exact advanced
 // dev_seq to the (single) chunk's seq; thread 0 re-acquires ack_seq and checks the sticky fault flag. Never spins.
 __launch_bounds__(kRoceResNormThreads)
-__global__ void st_roce_combine_res_norm_multi_exact(RoceKernelParams p) {
+__global__ void st_roce_combine_res_norm_multi_exact(RoceKernelParams p, RoceResNormParams rn) {
     __shared__ __align__(16) uint16_t s_row[kRoceResNormMaxDim];
     __shared__ float                  s_red[8];
     __shared__ uint32_t               s_go;
@@ -870,7 +869,6 @@ __global__ void st_roce_combine_res_norm_multi_exact(RoceKernelParams p) {
     __syncthreads();
     if (s_go == 0u) return;  // the wait for this chunk failed (sticky fault): outputs untouched, host reports
     // tid 0's ld.acquire.sys of ack_seq + the bar.sync above order every thread's __ldcv stage_recv loads.
-    const RoceResNormParams& rn    = p.rn;
     const uint64_t           slot  = static_cast<uint64_t>(s_seq) & kRoceSlotMask;
     const uint64_t           off   = static_cast<uint64_t>(blockIdx.x) * rn.d_model;
     const uint16_t*          local = static_cast<const uint16_t*>(p.src);
@@ -994,23 +992,23 @@ Status st_roce_launch_pipeline(const RoceKernelParams& p, cudaStream_t s) {
 
 // Fused res_norm (exactly one chunk, host-validated): pipeline stage -> wait_ack -> per-row combine for payloads
 // > 64 KiB when a device ticket exists, else the single-CTA kernel. seq = dev_seq + 1 on both paths.
-Status st_roce_launch_res_norm(const RoceKernelParams& p, cudaStream_t s) {
+Status st_roce_launch_res_norm(const RoceKernelParams& p, const RoceResNormParams& rn, cudaStream_t s) {
     const uint64_t nbytes = p.count * 2u;
     if (use_pipeline(nbytes, p.fast != 0u) && p.ticket != nullptr) {
         st_roce_stage_multi_exact<<<pipeline_ctas(nbytes), kRoceThreads, 0, s>>>(p, uint64_t{0}, nbytes, 0u, 1u, 1u);
         Status st = st_roce_launch_status("res_norm stage_multi");
         if (!st.ok()) return st;
         st_roce_wait_ack_exact<<<1, kRoceWaitThreads, 0, s>>>(p);
-        st_roce_combine_res_norm_multi_exact<<<p.rn.rows, kRoceResNormThreads, 0, s>>>(p);
+        st_roce_combine_res_norm_multi_exact<<<rn.rows, kRoceResNormThreads, 0, s>>>(p, rn);
         return st_roce_launch_status("res_norm pipeline");
     }
-    st_roce_allreduce_bf16_res_norm_exact<<<1, kRoceResNormThreads, 0, s>>>(p);
+    st_roce_allreduce_bf16_res_norm_exact<<<1, kRoceResNormThreads, 0, s>>>(p, rn);
     return st_roce_launch_status("res_norm");
 }
 
 } // namespace
 
-Status launch_roce_collective(const RoceKernelParams& p, void* stream) {
+Status launch_roce_collective(const RoceKernelParams& p, void* stream, const RoceResNormParams* rn) {
     if (p.count == 0) return Status::Ok();
     if (p.ctrl == nullptr || p.stage_send == nullptr || p.stage_recv == nullptr || p.src == nullptr ||
         p.dst == nullptr) {
@@ -1024,10 +1022,9 @@ Status launch_roce_collective(const RoceKernelParams& p, void* stream) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: unknown op");
     }
     if (p.op == kRoceOpResNormBF16) {
-        const RoceResNormParams& rn = p.rn;
-        if (rn.post_w == nullptr || rn.h == nullptr || rn.rows == 0u || rn.d_model == 0u ||
-            rn.d_model > kRoceResNormMaxDim || (rn.next_w == nullptr) != (rn.x_out == nullptr) ||
-            p.count != static_cast<uint64_t>(rn.rows) * rn.d_model || p.count * 2u > p.slot_bytes) {
+        if (rn == nullptr || rn->post_w == nullptr || rn->h == nullptr || rn->rows == 0u || rn->d_model == 0u ||
+            rn->d_model > kRoceResNormMaxDim || (rn->next_w == nullptr) != (rn->x_out == nullptr) ||
+            p.count != static_cast<uint64_t>(rn->rows) * rn->d_model || p.count * 2u > p.slot_bytes) {
             return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: bad res_norm parameters");
         }
     }
@@ -1047,7 +1044,7 @@ Status launch_roce_collective(const RoceKernelParams& p, void* stream) {
 
     const cudaStream_t s      = static_cast<cudaStream_t>(stream);
     const uint64_t     nbytes = q.count * elem;
-    if (q.op == kRoceOpResNormBF16) return st_roce_launch_res_norm(q, s);  // nchunks == 1 (validated above)
+    if (q.op == kRoceOpResNormBF16) return st_roce_launch_res_norm(q, *rn, s);  // nchunks == 1 (validated above)
     if (use_pipeline(nbytes, q.fast != 0u)) {
         if (q.ticket == nullptr) {
             return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: pipeline needs a device ticket");

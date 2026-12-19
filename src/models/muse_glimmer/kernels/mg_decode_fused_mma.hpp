@@ -56,18 +56,6 @@ namespace stator::muse_glimmer::kernels {
 // Rows of one W4A16 MMA pass: 1..16 = one m16 tile, 17..32 = dual m16 (weights streamed once).
 inline constexpr uint32_t kMgW4fMaxRows = 2u * kMgMaxRows;
 
-// Wave D (3c): minimum resident CTAs per SM (__launch_bounds__ second argument) of the dual-m16 (R = 17..32) kernels
-// that stream x per MMA step pair ("q-streamed": the single-weight fused kernels of this TU — single / lm_head argmax —
-// and mg_mma.cu's 4 dual-m16 mg_nvfp4_w4a16_r16_mma kernels). 2 => <= 128 registers / thread, 16 warps / SM. Build-time
-// fallback if nvcc ever reports spills (localSizeBytes != 0) or a regression on GB10: -DSTATOR_MG_W4_M32_MIN_BLOCKS=1
-// (the pre-Wave-D occupancy; same bits either way — launch bounds never change the arithmetic). The paired-weight
-// dual-m16 kernels (qkvg, gate_up_swiglu: kP = 2) keep 1 CTA / SM. mg_mma.cu reads the same macro (same default).
-#ifndef STATOR_MG_W4_M32_MIN_BLOCKS
-#define STATOR_MG_W4_M32_MIN_BLOCKS 2
-#endif
-inline constexpr uint32_t kMgW4M32MinBlocks = STATOR_MG_W4_M32_MIN_BLOCKS;
-static_assert(kMgW4M32MinBlocks == 1u || kMgW4M32MinBlocks == 2u, "STATOR_MG_W4_M32_MIN_BLOCKS must be 1 or 2");
-
 // ---------------------------------------------------------------------------------------------------------------------
 // Rollback flags (any value but "" / "0" disables; read ONCE at engine init, never in the hot path)
 // ---------------------------------------------------------------------------------------------------------------------
@@ -167,13 +155,5 @@ Status mg_decode_fused_swiglu_epilogue_for_test(cudaStream_t stream, const uint1
 // mg_nvfp4_w4a16_r16_mma kernels (kept out of mg_kernel_attrs_for_test's fixed count) (cudaFuncGetAttributes): max
 // localSizeBytes (must be 0), max numRegs, number of kernels inspected (18).
 Status mg_decode_fused_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
-
-// Wave D (3c) occupancy audit of the q-streamed dual-m16 kernels: the 2 fused single-weight kernels (Store kP = 1,
-// Argmax kP = 1) + mg_mma.cu's 4 dual-m16 r16 kernels (6): min over kernels of
-// cudaOccupancyMaxActiveBlocksPerMultiprocessor(256 threads, 0 dynamic smem) (want >= kMgW4M32MinBlocks), max numRegs,
-// max localSizeBytes (must be 0), number of kernels inspected.
-inline constexpr uint32_t kMgW4M32QsNumKernels = 6;
-Status mg_decode_fused_m32_occupancy_for_test(uint32_t* min_ctas_per_sm, uint32_t* max_regs, uint32_t* max_local_bytes,
-                                              uint32_t* num_kernels);
 
 } // namespace stator::muse_glimmer::kernels

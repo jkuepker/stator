@@ -1116,8 +1116,8 @@ float host_norm_apply(float x, float inv, uint16_t w_bits, uint32_t centered) no
 
 // One chunk == the whole collective (host-validated). y_out may alias local (in place): element i is read before it
 // is written.
-void host_res_norm(const roce::RoceKernelParams& p, const uint8_t* local, const uint8_t* peer, uint8_t* y_out) {
-    const roce::RoceResNormParams& rn = p.rn;
+void host_res_norm(const roce::RoceKernelParams& p, const roce::RoceResNormParams& rn, const uint8_t* local,
+                   const uint8_t* peer, uint8_t* y_out) {
     const uint32_t                 dm = rn.d_model;
     std::vector<float>             xs(dm);
     for (uint32_t r = 0; r < rn.rows; ++r) {
@@ -1148,7 +1148,7 @@ void host_res_norm(const roce::RoceKernelParams& p, const uint8_t* local, const 
     }
 }
 
-Status host_collective(const roce::RoceKernelParams& p) {
+Status host_collective(const roce::RoceKernelParams& p, const roce::RoceResNormParams* rn = nullptr) {
     roce::DoorbellCtrl* c = p.ctrl;
     if ((load_relaxed_u32(&c->fault_flag) | load_relaxed_u32(&c->abort_flag) | load_relaxed_u32(&c->shutdown)) != 0) {
         return Status::Err(ErrorCode::IoError, "RoceCollective: communicator faulted");
@@ -1206,7 +1206,8 @@ Status host_collective(const roce::RoceKernelParams& p) {
             continue;
         }
         if (p.op == roce::kRoceOpResNormBF16) {  // single chunk (e0 == 0, n == count): host-validated
-            host_res_norm(p, local, srecv, dst);
+            if (rn == nullptr) return Status::Err(ErrorCode::InvalidArgument, "host_collective: missing res_norm params");
+            host_res_norm(p, *rn, local, srecv, dst);
             continue;
         }
         uint8_t* out = dst + e0 * elem;
@@ -1856,12 +1857,11 @@ Status RoceCollective::submit(uint32_t op, const BufferView& src, const BufferVi
     // CUDA-graph capture it is read once at capture time). Both paths obey R1, so ranks may even disagree.
     p.fast = (impl_->ticket_dev != nullptr && roce::roce_v24_fast_enabled()) ? 1u : 0u;
     if (hc != nullptr) p.hc = *hc;
-    if (rn != nullptr) p.rn = *rn;
 #if STATOR_HAS_CUDA
-    return roce::launch_roce_collective(p, stream.raw_stream());
+    return roce::launch_roce_collective(p, stream.raw_stream(), rn);
 #else
     (void)stream;
-    return host_collective(p);
+    return host_collective(p, rn);
 #endif
 }
 

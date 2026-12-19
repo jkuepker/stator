@@ -218,7 +218,6 @@ struct RoceKernelParams {
                                           // (device code never performs a runtime 64-bit division: those compile to
                                           // an ABI subroutine call that forces a stack frame -> STACK != 0)
     RoceHcParams   hc{};                  // kRoceOpHcWriteBF16 only (count = rows * d_model must be < 2^32)
-    RoceResNormParams rn{};               // kRoceOpResNormBF16 only (count = rows * d_model, one chunk)
 };
 
 // Element size of an op's wire payload (F32: 4, BF16 / gather / hc_write / res_norm: 2).
@@ -234,7 +233,7 @@ constexpr uint32_t pipeline_ctas(uint64_t nbytes) noexcept {
 // Launches the collective on `stream` (cudaStream_t): the single-CTA `st_roce_*_exact` kernel, or (p.fast and
 // payload > 64 KiB) the multi-CTA pipeline. No sync / copy / allocation: CUDA-graph capturable. Defined in
 // collective_roce_exact.cu (CUDA builds only).
-Status launch_roce_collective(const RoceKernelParams& p, void* stream);
+Status launch_roce_collective(const RoceKernelParams& p, void* stream, const RoceResNormParams* rn = nullptr);
 
 // Forces every (lazily loaded) st_roce_* kernel — v23 single-CTA and v24 pipeline — to load now
 // (cudaFuncGetAttributes). Called by RoceCollective::create before the rendezvous so no first-launch module load can

@@ -14,10 +14,8 @@
 //   * kM32         : R = 17..32 dual-m16 pass — a second accumulator tile (rows 16..31, A rows g + 16 / g + 24) fed
 //                    by the SAME decoded B fragments, so the weights stream ONCE for 32 rows; tile 1 is reduced in the
 //                    same fixed order => rows 16..31 == a separate 16-row pass on x + 16 ldx (bitwise). kM32 = false
-//                    compiles exactly the single-tile kernel (no extra registers for R <= 16). kM32 with kP = 2 runs
-//                    at __launch_bounds__(256, 1) (cur + next x fragments of 32 rows = 128 registers); kM32 with kP = 1
-//                    (single / lm_head argmax) streams x per MMA step pair (XQ, Wave D) and runs at
-//                    __launch_bounds__(256, kMgW4M32MinBlocks = 2). STACK 0 / LOCAL 0 everywhere.
+//                    compiles exactly the single-tile kernel (no extra registers for R <= 16); kM32 = true runs at
+//                    __launch_bounds__(256, 1) (cur + next x fragments of 32 rows = 128 registers; STACK 0 / LOCAL 0).
 //   * block scales : loaded per group of 4 own chunks — coalesced uint2 (8 bytes = one chunk of one row per lane; 4
 //                    lanes = 32 contiguous bytes when kWK == 1) + a quad 4 x 4 u16 transpose (2 shfl.xor), or the
 //                    original per-lane u16 loads when K % 128 != 0 / s_block is not 8-byte aligned. Same bytes to the
@@ -230,9 +228,8 @@ constexpr int kEpiSwiglu = 1;
 constexpr int kEpiArgmax = 2;
 
 // Weight prefetch depth (chunks in the register ring). Generic: x fragments of 16 rows take 64 registers (cur + next),
-// so the ring stays shallow; R == 1 frees 32 of them. M32 kP = 2 (32 rows: 128 x registers) runs one CTA per SM with up
-// to 255 registers; M32 kP = 1 holds only 2 x 16 q-streamed x registers (<= 128 regs, 2 CTAs / SM) and keeps the 4-deep
-// weight ring. Starting points — tune with test_mg_decode_fused{,_mma}'s bench.
+// so the ring stays shallow; R == 1 frees 32 of them. M32 (32 rows: 128 x registers) runs one CTA per SM with up to
+// 255 registers. Starting points — tune with test_mg_decode_fused's bench.
 constexpr uint32_t w4f_depth(uint32_t p, bool r1, bool m32) {
     return r1 ? (p == 1u ? 6u : 4u) : (m32 ? (p == 1u ? 4u : 2u) : (p == 1u ? 3u : 2u));
 }
@@ -394,49 +391,9 @@ __device__ __forceinline__ void w4f_compute(float (&acc)[kM32 ? 2 : 1][kP][4], c
     }
 }
 
-// ---- Wave D (3c) q-streamed x for the dual-m16 single-weight kernels (kM32 && kP == 1) ----
-// Instead of holding the 32-row x fragments of the current AND the next chunk (2 x 64 registers), the warp keeps only
-// the 4 rows' uint4 of ONE step pair q (16 registers) plus the next one in flight: q + 1 of the same chunk, or q = 0 of
-// the warp's next chunk while q = 3 computes. The MMA operands (A = XFr::x[j][q], B = the decoded weights) and the
-// per-accumulator step order (chunk ascending, q = 0..3, steps 2q, 2q + 1, tile tt independent) are EXACTLY those of
-// w4f_compute => bitwise identical; only the load schedule changes. The freed registers let the kernel run at
-// __launch_bounds__(256, kMgW4M32MinBlocks = 2) => 16 warps / SM to hide LPDDR5X latency.
-struct XQ {
-    uint4 x[4];  // x row g + 8 j (j = 0..3), elements 32 t + 8 q .. + 7 of one chunk
-};
-
-template <bool kR1, bool kM32>
-__device__ __forceinline__ void w4f_xload_q(XQ& f, const XPtr<kR1, kM32>& X, uint32_t c, uint32_t q, uint32_t t,
-                                            uint32_t C, uint32_t K) {
-    static_assert(w4f_xrows(kR1, kM32) == 4u, "q-streamed x is the dual-m16 path");
-    const uint4    z   = make_uint4(0u, 0u, 0u, 0u);
-    const bool     seg = c < C && c * kChunk + 32u * t < K;  // == w4f_xload
-    const uint32_t xo  = 16u * c + 4u * t + q;
-#pragma unroll
-    for (uint32_t j = 0; j < 4u; ++j) f.x[j] = (seg && X.ok[j]) ? __ldg(X.p[j] + xo) : z;
-}
-
-// Steps 2q, 2q + 1 of one chunk for both m16 tiles (== w4f_compute's q iteration, kP = 1).
-__device__ __forceinline__ void w4f_mma_q32(float (&acc)[2][1][4], uint32_t wq, uint32_t s2, const XQ& f) {
-    uint32_t bq[4];
-    w4_decode8(wq, s2, bq);
-#pragma unroll
-    for (uint32_t tt = 0; tt < 2u; ++tt) {
-        const uint4& a = f.x[2u * tt];       // A rows 16 tt + g
-        const uint4& b = f.x[2u * tt + 1u];  // A rows 16 tt + g + 8
-        mma_bf16(acc[tt][0], a.x, b.x, a.y, b.y, bq[0], bq[1]);  // step 2q
-        mma_bf16(acc[tt][0], a.z, b.z, a.w, b.w, bq[2], bq[3]);  // step 2q + 1
-    }
-}
-
-// Minimum resident CTAs per SM of a kernel instantiation (launch bounds): R <= 16 => 2; dual m16 with one weight per
-// warp (q-streamed x) => kMgW4M32MinBlocks (2; -DSTATOR_MG_W4_M32_MIN_BLOCKS=1 restores the old 1); dual m16 paired
-// weights (kP = 2: full-chunk x fragments for two tiles) => 1.
-constexpr int w4f_min_blocks(uint32_t p, bool m32) { return m32 ? (p == 1u ? int(kMgW4M32MinBlocks) : 1) : 2; }
-
 // grid = sum of the segments' CTAs, 256 threads.
 template <int kEpi, uint32_t kP, uint32_t kD, bool kR1, bool kM32>
-__launch_bounds__(kThreads, w4f_min_blocks(kP, kM32))
+__launch_bounds__(kThreads, kM32 ? 1 : 2)
 __global__ void mg_w4f_kernel(const FArgs a) {
     static_assert(kP == 1u || kP == 2u, "1 or 2 tiles per warp");
     static_assert(kEpi != kEpiSwiglu || kP == 2u, "SwiGLU pairs gate + up");
@@ -499,59 +456,27 @@ __global__ void mg_w4f_kernel(const FArgs a) {
     w4f_sload<kP>(sraw, P, n_ok, s8, wk, wk_cnt, 0u, t, C, K);
 #pragma unroll
     for (uint32_t p = 0; p < kP; ++p) sgrp[p] = make_uint2(0u, 0u);
-    if constexpr (kM32 && kP == 1u) {
-        // q-streamed x (see XQ): weights kD chunks ahead in the ring, x one step pair ahead.
-        XQ xq;
-        w4f_xload_q(xq, X, wk, 0u, t, C, K);
-        for (uint32_t i0 = 0; i0 < nmy; i0 += kD) {
+    XFr<kR1, kM32> xc;
+    w4f_xload(xc, X, wk, t, C, K);
+    for (uint32_t i0 = 0; i0 < nmy; i0 += kD) {
 #pragma unroll
-            for (uint32_t d = 0; d < kD; ++d) {
-                const uint32_t i = i0 + d;
-                if (i < nmy) {  // warp-uniform
-                    const uint32_t c = wk + i * wk_cnt;
-                    if ((i & 3u) == 0u) {  // warp-uniform: new scale group (all 32 lanes shuffle)
-                        sgrp[0] = s8 ? w4_scale_xpose(sraw[0], t) : sraw[0];
-                        w4f_sload<kP>(sraw, P, n_ok, s8, wk, wk_cnt, i + 4u, t, C, K);  // 4 own chunks ahead
-                    }
-                    const uint32_t sc = w4_group_scale(sgrp[0], i & 3u);
-                    const uint32_t e0 = w4_e4m3_bf16(sc & 0xFFu), e1 = w4_e4m3_bf16((sc >> 8) & 0xFFu);
-                    const uint32_t s0 = e0 | (e0 << 16), s1 = e1 | (e1 << 16);
-                    const uint32_t wv[4] = {ring[d].w[0].x, ring[d].w[0].y, ring[d].w[0].z, ring[d].w[0].w};
-                    w4f_wload(ring[d], P, n_ok, c + kD * wk_cnt, t, C, K);  // refill: kD chunks ahead
+        for (uint32_t d = 0; d < kD; ++d) {
+            const uint32_t i = i0 + d;
+            if (i < nmy) {  // warp-uniform
+                const uint32_t c = wk + i * wk_cnt;
+                if ((i & 3u) == 0u) {  // warp-uniform: new scale group (all 32 lanes shuffle)
 #pragma unroll
-                    for (uint32_t q = 0; q < 4u; ++q) {
-                        XQ xn;
-                        if (q < 3u) w4f_xload_q(xn, X, c, q + 1u, t, C, K);  // next step pair of this chunk
-                        else w4f_xload_q(xn, X, c + wk_cnt, 0u, t, C, K);    // first step pair of the next chunk
-                        w4f_mma_q32(acc, wv[q], q < 2u ? s0 : s1, xq);
-                        xq = xn;
-                    }
+                    for (uint32_t p = 0; p < kP; ++p) sgrp[p] = s8 ? w4_scale_xpose(sraw[p], t) : sraw[p];
+                    w4f_sload<kP>(sraw, P, n_ok, s8, wk, wk_cnt, i + 4u, t, C, K);  // 4 own chunks ahead
                 }
-            }
-        }
-    } else {
-        XFr<kR1, kM32> xc;
-        w4f_xload(xc, X, wk, t, C, K);
-        for (uint32_t i0 = 0; i0 < nmy; i0 += kD) {
+                uint32_t sc[kP];
 #pragma unroll
-            for (uint32_t d = 0; d < kD; ++d) {
-                const uint32_t i = i0 + d;
-                if (i < nmy) {  // warp-uniform
-                    const uint32_t c = wk + i * wk_cnt;
-                    if ((i & 3u) == 0u) {  // warp-uniform: new scale group (all 32 lanes shuffle)
-#pragma unroll
-                        for (uint32_t p = 0; p < kP; ++p) sgrp[p] = s8 ? w4_scale_xpose(sraw[p], t) : sraw[p];
-                        w4f_sload<kP>(sraw, P, n_ok, s8, wk, wk_cnt, i + 4u, t, C, K);  // 4 own chunks ahead
-                    }
-                    uint32_t sc[kP];
-#pragma unroll
-                    for (uint32_t p = 0; p < kP; ++p) sc[p] = w4_group_scale(sgrp[p], i & 3u);
-                    XFr<kR1, kM32> xn;
-                    w4f_xload(xn, X, c + wk_cnt, t, C, K);                     // x one chunk ahead
-                    w4f_compute<kP, kR1, kM32>(acc, ring[d], xc, sc);
-                    w4f_wload(ring[d], P, n_ok, c + kD * wk_cnt, t, C, K);   // refill: kD chunks ahead
-                    xc = xn;
-                }
+                for (uint32_t p = 0; p < kP; ++p) sc[p] = w4_group_scale(sgrp[p], i & 3u);
+                XFr<kR1, kM32> xn;
+                w4f_xload(xn, X, c + wk_cnt, t, C, K);                     // x one chunk ahead
+                w4f_compute<kP, kR1, kM32>(acc, ring[d], xc, sc);
+                w4f_wload(ring[d], P, n_ok, c + kD * wk_cnt, t, C, K);   // refill: kD chunks ahead
+                xc = xn;
             }
         }
     }
@@ -961,38 +886,6 @@ Status mg_decode_fused_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t
     *max_local_bytes = mx_lb;
     *max_regs        = mx_regs;
     *num_kernels     = count;
-    return Status::Ok();
-}
-
-Status mg_decode_fused_m32_occupancy_for_test(uint32_t* min_ctas_per_sm, uint32_t* max_regs, uint32_t* max_local_bytes,
-                                              uint32_t* num_kernels) {
-    constexpr const char* fn = "mg_decode_fused_m32_occupancy_for_test";
-    if (min_ctas_per_sm == nullptr || max_regs == nullptr || max_local_bytes == nullptr || num_kernels == nullptr)
-        return bad(fn, "null out");
-    const void* fns[kMgW4M32QsNumKernels] = {
-        reinterpret_cast<const void*>(&mg_w4f_kernel<kEpiStore, 1u, w4f_depth(1u, false, true), false, true>),
-        reinterpret_cast<const void*>(&mg_w4f_kernel<kEpiArgmax, 1u, w4f_depth(1u, false, true), false, true>),
-        nullptr, nullptr, nullptr, nullptr,
-    };
-    const uint32_t nfns = 2u + detail::mg_mma_m32_kernel_fns(fns + 2, 4u);
-    uint32_t       mn = 0xFFFFFFFFu, mx_regs = 0u, mx_lb = 0u;
-    for (uint32_t k = 0; k < nfns; ++k) {
-        cudaFuncAttributes fa{};
-        cudaError_t        e = cudaFuncGetAttributes(&fa, fns[k]);
-        int                nb = 0;
-        if (e == cudaSuccess) e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fns[k], int(kThreads), 0);
-        if (e != cudaSuccess) {
-            (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError, std::string(fn) + ": " + cudaGetErrorString(e));
-        }
-        mn      = std::min(mn, nb > 0 ? static_cast<uint32_t>(nb) : 0u);
-        mx_regs = std::max(mx_regs, static_cast<uint32_t>(fa.numRegs));
-        mx_lb   = std::max(mx_lb, static_cast<uint32_t>(fa.localSizeBytes));
-    }
-    *min_ctas_per_sm = nfns != 0u ? mn : 0u;
-    *max_regs        = mx_regs;
-    *max_local_bytes = mx_lb;
-    *num_kernels     = nfns;
     return Status::Ok();
 }
 
