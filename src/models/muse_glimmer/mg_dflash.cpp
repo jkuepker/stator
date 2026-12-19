@@ -658,8 +658,10 @@ struct MgDFlashDrafter::Impl {
     uint32_t        df_tree_nodes  = kMgDfMaxTreeNodes;  // selector budget (STATOR_MG_TREE_NODES clamped to [1, 32])
     uint32_t        screen_M       = 0;      // screen shortlist size (STATOR_MG_DF_SCREEN_M)
     // Wave F3 (latched ONCE at load; body() / ingest never re-decide):
-    bool            df_mxf4_body   = false;  // native W4A4 drafter body (STATOR_NO_MG_DF_MXF4_BODY; eligibility at load)
-    bool            df_mxf4_head   = false;  // native W4A4 lm_head top-16 (STATOR_NO_MG_DF_MXF4_HEAD; needs the body)
+    bool            df_mxf4_body   = false;  // native W4A4 drafter body (OPT-IN STATOR_MG_DF_MXF4_BODY=1, kill switch
+                                             // STATOR_NO_MG_DF_MXF4_BODY; eligibility at load)
+    bool            df_mxf4_head   = false;  // native W4A4 lm_head top-16 (OPT-IN STATOR_MG_DF_MXF4_HEAD=1, kill switch
+                                             // STATOR_NO_MG_DF_MXF4_HEAD; needs the body)
     bool            df_mxf4_chunk  = false;  // W4A4 <= 16-row ingest chunks (body && !STATOR_NO_MG_DF_MXF4_INGEST)
     bool            df_kp_nvfp4    = false;  // a_kp / m_kp quantized to NVFP4 at load (STATOR_NO_MG_DF_KP_NVFP4)
     uint32_t        df_mxf4_terms  = 0;      // body activation terms (STATOR_MG_DF_MXF4_TERMS: 1 default, or 2)
@@ -851,7 +853,10 @@ struct MgDFlashDrafter::Impl {
         fused_head = w4a16 && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoFusedHeadEnv));
         bf16_ar = opt.tp_size > 1u && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoBf16ArEnv));
         // Wave F3 flags (eligibility re-checked once the weights are resident).
-        const bool want_mxf4_body = use_mma && !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfMxf4BodyEnv)) &&
+        // W4A4 body / head are OPT-IN (GB10: W4A16 + NVFP4 kp 7.78 ms vs W4A4 body 10.19 ms; W4A4 head 2.89 vs
+        // 2.16 ms): STATOR_MG_DF_MXF4_{BODY,HEAD}=1 enables, STATOR_NO_MG_DF_MXF4_{BODY,HEAD}=1 kill switch wins.
+        const bool want_mxf4_body = use_mma && env_flag_enables(std::getenv(kMgDfMxf4BodyEnv)) &&
+                                    !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfMxf4BodyEnv)) &&
                                     kn::mg_df_mxf4_device_ok();
         df_kp_nvfp4   = !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfKpNvfp4Env));
         {
@@ -1061,7 +1066,8 @@ struct MgDFlashDrafter::Impl {
             if (df_kp_nvfp4)
                 df_mxf4_body = df_mxf4_body && kn::mg_df_mxf4_w_eligible(L.a_kpq.w()) && kn::mg_df_mxf4_w_eligible(L.m_kpq.w());
         }
-        df_mxf4_head  = df_mxf4_body && Hr >= 1u && !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfMxf4HeadEnv)) &&
+        df_mxf4_head  = df_mxf4_body && Hr >= 1u && env_flag_enables(std::getenv(kMgDfMxf4HeadEnv)) &&
+                       !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfMxf4HeadEnv)) &&
                        kn::mg_df_mxf4_w_eligible(lm_weight()) && kn::mg_df_mxf4_x_eligible(dptr<const uint16_t>(hf, hb), H);
         df_mxf4_chunk = df_mxf4_body && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoMxf4IngestEnv)) &&
                         kn::mg_df_mxf4_w_eligible(fc.w()) && fc.k == fck &&

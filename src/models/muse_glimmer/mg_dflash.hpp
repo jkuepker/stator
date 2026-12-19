@@ -57,17 +57,24 @@
 //                                 default warp-MMA projection it changes the drafter's kp bits (acceptance only).
 //   STATOR_MG_SMART_TREE=1        OPT-IN (default off since Wave E-C): best-first general tree (mg_df_tree_selector_exact,
 //                                 <= kMgDfMaxTreeNodes = 32 nodes) in the proposal; STATOR_NO_MG_SMART_TREE=1 kill switch
-//   Wave F3 (latched once at load; kernels/mg_dflash_mxf4.hpp):
-//   STATOR_NO_MG_DF_MXF4_BODY=1   the 5 drafter layers (q|k|v, o_proj, gate/up/SwiGLU, down, NVFP4 kp) and the <= 16-row
-//                                 ingest chunks (fc, k|v) keep the W4A16 kernels instead of the native sm_121a W4A4
-//                                 mxf4nvf4 m16 path (T = STATOR_MG_DF_MXF4_TERMS = 1 | 2 activation terms, default 1;
-//                                 ingest chunks always T = 2; chunks also follow STATOR_NO_MG_DF_MXF4_INGEST=1). Also off
-//                                 on devices < sm_120, under STATOR_NO_MG_DFLASH_MMA=1, or when any weight is ineligible.
-//   STATOR_NO_MG_DF_MXF4_HEAD=1   the target lm_head top-16 keeps the W4A16 fused head / GEMV (the W4A4 head is only used
-//                                 with the W4A4 body)
-//   STATOR_NO_MG_DF_KP_NVFP4=1    a_kp / m_kp stay BF16 (221.5 MB / step); default: quantized ONCE at load to NVFP4_G16
-//                                 (62.3 MB; the BF16 never reaches the device) and run as an NVFP4 linear (W4A4 with the
-//                                 body, else W4A16 / exact GEMV) + mg_df_dyn_conv_exact side 0
+//   Wave F3 (latched once at load; kernels/mg_dflash_mxf4.hpp). GB10 microbench (test_mg_dflash_mxf4 --bench): W4A16 body
+//   + NVFP4 kp 7.78 ms (1.20x vs 9.37 ms with BF16 kp), W4A4 T1/T2 body 10.19 ms, W4A4 lm_head top-16 2.89 vs 2.16 ms
+//   W4A16 => the W4A4 body / head are OPT-IN, the NVFP4 kp stays ON by default:
+//   STATOR_MG_DF_MXF4_BODY=1      OPT-IN (default OFF): the 5 drafter layers (q|k|v, o_proj, gate/up/SwiGLU, down, NVFP4
+//                                 kp) and the <= 16-row ingest chunks (fc, k|v) run the native sm_121a W4A4 mxf4nvf4 m16
+//                                 path instead of the W4A16 kernels (T = STATOR_MG_DF_MXF4_TERMS = 1 | 2 activation
+//                                 terms, default 1; ingest chunks always T = 2; chunks also follow
+//                                 STATOR_NO_MG_DF_MXF4_INGEST=1). Enabled ONLY when STATOR_MG_DF_MXF4_BODY is set (any
+//                                 value but "" / "0") AND the kill switch STATOR_NO_MG_DF_MXF4_BODY is NOT set (the kill
+//                                 switch wins). Also off on devices < sm_120, under STATOR_NO_MG_DFLASH_MMA=1, or when
+//                                 any weight is ineligible.
+//   STATOR_MG_DF_MXF4_HEAD=1      OPT-IN (default OFF): the target lm_head top-16 runs the W4A4 head instead of the W4A16
+//                                 fused head / GEMV. Enabled ONLY when STATOR_MG_DF_MXF4_HEAD is set AND the kill switch
+//                                 STATOR_NO_MG_DF_MXF4_HEAD is NOT set AND the W4A4 body is enabled (the head reuses the
+//                                 body's quantized activations / scratch).
+//   STATOR_NO_MG_DF_KP_NVFP4=1    rollback (default ON): a_kp / m_kp stay BF16 (221.5 MB / step); default: quantized ONCE
+//                                 at load to NVFP4_G16 (62.3 MB; the BF16 never reaches the device) and run as an NVFP4
+//                                 linear (W4A4 with the opt-in body, else W4A16 / exact GEMV) + mg_df_dyn_conv_exact side 0
 //   STATOR_MG_SUFFIX_MAX_K=N      longest extended suffix continuation (try_suffix_propose_ext / suffix_candidates;
 //                                 default 48, clamped to [1, 63]); never changes MgDFlashProposal::k (<= 15)
 // The fused / BF16-AR paths are chosen once at create() (eligibility of every weight checked at load), never per call.
@@ -175,6 +182,10 @@ inline constexpr const char* kMgDfDirEnv      = "STATOR_MG_DFLASH_DIR";
 inline constexpr const char* kMgDfKEnv        = "STATOR_MG_DFLASH_K";
 inline constexpr const char* kMgDfDefaultDirName = "Muse-Glimmer-1.5-30B-NVFP4-assistant";
 inline constexpr const char* kMgDfSuffixMaxKEnv  = "STATOR_MG_SUFFIX_MAX_K";
+// Wave F3 W4A4 drafter opt-ins (default OFF; the STATOR_NO_MG_DF_MXF4_{BODY,HEAD} kill switches of
+// kernels/mg_dflash_mxf4.hpp win). NVFP4 kp stays default ON (rollback STATOR_NO_MG_DF_KP_NVFP4=1).
+inline constexpr const char* kMgDfMxf4BodyEnv    = "STATOR_MG_DF_MXF4_BODY";
+inline constexpr const char* kMgDfMxf4HeadEnv    = "STATOR_MG_DF_MXF4_HEAD";
 inline constexpr uint32_t    kMgDfSuffixMaxExtK  = 63;  // == size of MgDFlashProposal::ext_ids
 inline constexpr uint32_t    kMgDfSuffixDefaultMaxK = 48;
 static_assert(sizeof(MgDFlashProposal::ext_ids) / sizeof(int32_t) == kMgDfSuffixMaxExtK, "ext_ids holds 63 tokens");
@@ -546,9 +557,9 @@ public:
     bool     head_screen_enabled() const noexcept;  // SVD lm_head screen built and in use (Wave D3a)
     bool     fused_conv_enabled() const noexcept;   // fused conv / norm launches in use (Wave D3b)
     bool     smart_tree_enabled() const noexcept;   // best-first general tree in every proposal (Wave D2)
-    bool     mxf4_body_enabled() const noexcept;    // native W4A4 drafter body / ingest chunks (Wave F3)
-    bool     mxf4_head_enabled() const noexcept;    // native W4A4 lm_head top-16 (Wave F3)
-    bool     kp_nvfp4_enabled() const noexcept;     // a_kp / m_kp quantized to NVFP4 at load (Wave F3)
+    bool     mxf4_body_enabled() const noexcept;    // native W4A4 drafter body / ingest chunks (Wave F3; OPT-IN)
+    bool     mxf4_head_enabled() const noexcept;    // native W4A4 lm_head top-16 (Wave F3; OPT-IN, needs the body)
+    bool     kp_nvfp4_enabled() const noexcept;     // a_kp / m_kp quantized to NVFP4 at load (Wave F3; default ON)
     uint32_t mxf4_terms() const noexcept;           // body activation terms (1 | 2; 0 while the W4A4 body is off)
     uint32_t suffix_max_k() const noexcept;         // STATOR_MG_SUFFIX_MAX_K (latched at create(), 1..63)
     uint64_t graph_captures() const noexcept;
