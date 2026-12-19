@@ -25,8 +25,8 @@
 //                                     (the GPU may ring up to kRoceMaxInFlight = 2 ahead of ack_seq), acq_rel fences
 //                                     around doorbell reads and before the ack_seq release store.
 //   * STATOR_HAS_CUDA == 0 .......... host emulation of the single-CTA st_roce kernels (same doorbell protocol,
-//                                     synchronous, incl. the fused hc_write), so the whole proxy / loopback path runs
-//                                     in the host-fallback build (macOS / CPU CI).
+//                                     synchronous, incl. the fused hc_write / res_norm), so the whole proxy /
+//                                     loopback path runs in the host-fallback build (macOS / CPU CI).
 
 #include "cuda/collective_roce.hpp"
 #include "cuda/cuda_internal.hpp"
@@ -50,6 +50,7 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -200,6 +201,7 @@ bool env_flag_set(const char* name) noexcept {
 bool roce_v23_enabled() noexcept { return !env_flag_set("STATOR_NO_V23_ROCE"); }
 bool roce_stripe_enabled() noexcept { return !env_flag_set("STATOR_NO_V23_ROCE_STRIPE"); }
 bool roce_v24_fast_enabled() noexcept { return !env_flag_set("STATOR_NO_V24_ROCE_FAST"); }
+bool roce_mg_fuse_enabled() noexcept { return !env_flag_set("STATOR_NO_MG_ROCE_FUSE"); }
 
 RoceOptions options_from_env() {
     RoceOptions o;
@@ -1076,6 +1078,76 @@ uint16_t host_hc_elem(uint16_t x_bits, float y, float inj) noexcept {
     return host_f32_to_bf16_q(host_bf16_to_f32(x_bits) + t);
 }
 
+// ---- Fused res_norm (kRoceOpResNormBF16): lane-by-lane emulation of the 256-thread st_roce res_norm row ----------
+// Sum of squares: thread t accumulates i = t, t + 256, ... with fmaf(x, x, acc); warp xor butterfly 16, 8, 4, 2, 1
+// (lane l: v[l] + v[l ^ off]); warp partials (lane 0) summed 0..7 in order. No step multiplies-then-adds outside the
+// explicit std::fma, so host FP contraction cannot change the bits.
+float host_row_sumsq(const float* xs, uint32_t dim) noexcept {
+    constexpr uint32_t kT = roce::kRoceResNormThreads;
+    float              s  = 0.0f;
+    for (uint32_t w = 0; w < kT / 32u; ++w) {
+        float v[32];
+        for (uint32_t l = 0; l < 32u; ++l) {
+            float acc = 0.0f;
+            for (uint32_t i = w * 32u + l; i < dim; i += kT) acc = std::fma(xs[i], xs[i], acc);
+            v[l] = acc;
+        }
+        for (uint32_t off = 16u; off > 0u; off >>= 1) {
+            float nv[32];
+            for (uint32_t l = 0; l < 32u; ++l) nv[l] = v[l] + v[l ^ off];
+            std::memcpy(v, nv, sizeof(v));
+        }
+        s = (w == 0u) ? v[0] : s + v[0];
+    }
+    return s;
+}
+
+// inv = 1 / sqrt(ss / dim + eps), every step correctly rounded (IEEE single on aarch64 / x86-64 SSE).
+float host_rms_inv(float ss, uint32_t dim, float eps) noexcept {
+    return 1.0f / std::sqrt(ss / static_cast<float>(dim) + eps);
+}
+
+// x * inv * w (standard) or x * inv * (1 + w) (centered); products only, never contracted.
+float host_norm_apply(float x, float inv, uint16_t w_bits, uint32_t centered) noexcept {
+    const float y = x * inv;
+    const float w = host_bf16_to_f32(w_bits);
+    return centered != 0u ? y * (1.0f + w) : y * w;
+}
+
+// One chunk == the whole collective (host-validated). y_out may alias local (in place): element i is read before it
+// is written.
+void host_res_norm(const roce::RoceKernelParams& p, const uint8_t* local, const uint8_t* peer, uint8_t* y_out) {
+    const roce::RoceResNormParams& rn = p.rn;
+    const uint32_t                 dm = rn.d_model;
+    std::vector<float>             xs(dm);
+    for (uint32_t r = 0; r < rn.rows; ++r) {
+        const uint64_t base = static_cast<uint64_t>(r) * dm;
+        for (uint32_t i = 0; i < dm; ++i) {
+            uint16_t a, b;
+            std::memcpy(&a, local + (base + i) * 2, 2);
+            std::memcpy(&b, peer + (base + i) * 2, 2);
+            const float    v0 = host_bf16_to_f32((p.rank == 0) ? a : b);
+            const float    v1 = host_bf16_to_f32((p.rank == 0) ? b : a);
+            const uint16_t ys = host_f32_to_bf16_rn(v0 + v1);
+            if (rn.y_discard == 0u) std::memcpy(y_out + (base + i) * 2, &ys, 2);
+            xs[i] = host_bf16_to_f32(ys);
+        }
+        const float inv = host_rms_inv(host_row_sumsq(xs.data(), dm), dm, rn.post_eps);
+        for (uint32_t i = 0; i < dm; ++i) {
+            const float n =
+                host_bf16_to_f32(host_f32_to_bf16_q(host_norm_apply(xs[i], inv, rn.post_w[i], rn.post_centered)));
+            const uint16_t hb = host_f32_to_bf16_q(host_bf16_to_f32(rn.h[base + i]) + n);
+            rn.h[base + i]    = hb;
+            xs[i]             = host_bf16_to_f32(hb);
+        }
+        if (rn.next_w == nullptr || rn.x_out == nullptr) continue;
+        const float inv2 = host_rms_inv(host_row_sumsq(xs.data(), dm), dm, rn.next_eps);
+        for (uint32_t i = 0; i < dm; ++i) {
+            rn.x_out[base + i] = host_f32_to_bf16_q(host_norm_apply(xs[i], inv2, rn.next_w[i], rn.next_centered));
+        }
+    }
+}
+
 Status host_collective(const roce::RoceKernelParams& p) {
     roce::DoorbellCtrl* c = p.ctrl;
     if ((load_relaxed_u32(&c->fault_flag) | load_relaxed_u32(&c->abort_flag) | load_relaxed_u32(&c->shutdown)) != 0) {
@@ -1131,6 +1203,10 @@ Status host_collective(const roce::RoceKernelParams& p) {
             uint8_t* theirs = dst + (static_cast<uint64_t>(1 - p.rank) * p.count + e0) * elem;
             std::memmove(mine, local, static_cast<size_t>(nbytes));
             std::memcpy(theirs, srecv, static_cast<size_t>(nbytes));
+            continue;
+        }
+        if (p.op == roce::kRoceOpResNormBF16) {  // single chunk (e0 == 0, n == count): host-validated
+            host_res_norm(p, local, srecv, dst);
             continue;
         }
         uint8_t* out = dst + e0 * elem;
@@ -1433,7 +1509,7 @@ void RoceCollective::Impl::proxy_main() {
         const uint32_t       slot   = load_relaxed_u32(&cmd.slot);
         const uint32_t       op     = load_relaxed_u32(&cmd.op);
         if (cseq != seq || nbytes == 0 || nbytes > slot_bytes || slot != static_cast<uint32_t>(seq % roce::kRoceSlots) ||
-            op < roce::kRoceOpSumBF16 || op > roce::kRoceOpHcWriteBF16) {
+            op < roce::kRoceOpSumBF16 || op > roce::kRoceOpMax) {  // ops 4 / 5 carry a plain BF16 payload
             fail("invalid doorbell command at seq " + std::to_string(seq) + " (cmd seq " + std::to_string(cseq) +
                  ", nbytes " + std::to_string(nbytes) + ", slot " + std::to_string(slot) + ", op " +
                  std::to_string(op) + ")");
@@ -1724,13 +1800,17 @@ std::string RoceCollective::last_error() const {
 }
 
 Status RoceCollective::submit(uint32_t op, const BufferView& src, const BufferView& dst, size_t count,
-                              CudaStream& stream, const roce::RoceHcParams* hc) {
-    const char* what = (op == roce::kRoceOpSumF32)       ? "all_reduce_f32"
-                       : (op == roce::kRoceOpSumBF16)    ? "all_reduce_bf16"
+                              CudaStream& stream, const roce::RoceHcParams* hc, const roce::RoceResNormParams* rn) {
+    const char* what = (op == roce::kRoceOpSumF32)        ? "all_reduce_f32"
+                       : (op == roce::kRoceOpSumBF16)     ? "all_reduce_bf16"
                        : (op == roce::kRoceOpHcWriteBF16) ? "all_reduce_bf16_hc_write"
+                       : (op == roce::kRoceOpResNormBF16) ? "all_reduce_bf16_res_norm"
                                                           : "all_gather_bf16";
     if ((op == roce::kRoceOpHcWriteBF16) != (hc != nullptr)) {
         return Status::Err(ErrorCode::InvalidArgument, std::string(what) + ": hc_write parameters mismatch");
+    }
+    if ((op == roce::kRoceOpResNormBF16) != (rn != nullptr)) {
+        return Status::Err(ErrorCode::InvalidArgument, std::string(what) + ": res_norm parameters mismatch");
     }
     const uint64_t elem     = roce::op_elem_bytes(op);
     const uint64_t out_mult = (op == roce::kRoceOpGatherBF16) ? 2 : 1;
@@ -1776,6 +1856,7 @@ Status RoceCollective::submit(uint32_t op, const BufferView& src, const BufferVi
     // CUDA-graph capture it is read once at capture time). Both paths obey R1, so ranks may even disagree.
     p.fast = (impl_->ticket_dev != nullptr && roce::roce_v24_fast_enabled()) ? 1u : 0u;
     if (hc != nullptr) p.hc = *hc;
+    if (rn != nullptr) p.rn = *rn;
 #if STATOR_HAS_CUDA
     return roce::launch_roce_collective(p, stream.raw_stream());
 #else
@@ -1867,6 +1948,83 @@ Status RoceCollective::all_reduce_bf16_hc_write(const BufferView& y, const Colle
     hp.inj_stride   = static_cast<uint32_t>(inj_s);
     hp.y_discard    = hc.y_discard ? 1u : 0u;
     return submit(roce::kRoceOpHcWriteBF16, y, y, static_cast<size_t>(n), stream, &hp);
+}
+
+// Fused in-place BF16 all-reduce of y + RMSNorm / res_add / next RMSNorm (Wave D lane D1). Order of checks: rollback
+// (Unsupported even for empty shapes, so callers always take the unfused pair) -> empty no-op (no doorbell on either
+// rank) -> fit (Unsupported: d_model > 8192 or the payload exceeds ONE staging slot; slot_bytes is identical on both
+// ranks, so both fall back together) -> buffers / alignment / extents / aliasing (InvalidArgument). Every failure is
+// returned before anything is rung (one-sided safe).
+Status RoceCollective::all_reduce_bf16_res_norm(const BufferView& y, const CollectiveResNorm& rn, CudaStream& stream) {
+    if (!roce::roce_mg_fuse_enabled() || !roce::roce_v24_fast_enabled()) {
+        return Status::Err(ErrorCode::Unsupported,
+                           "all_reduce_bf16_res_norm: disabled by STATOR_NO_MG_ROCE_FUSE=1 / STATOR_NO_V24_ROCE_FAST=1 "
+                           "(use all_reduce_bf16 + rmsnorm_res_add)");
+    }
+    const std::string what = "all_reduce_bf16_res_norm";
+    if (rn.rows == 0 || rn.d_model == 0) return Status::Ok();
+    if (rn.d_model > roce::kRoceResNormMaxDim) {
+        return Status::Err(ErrorCode::Unsupported, what + ": d_model > 8192 (use the unfused pair)");
+    }
+    const uint64_t dm     = rn.d_model;
+    const uint64_t n      = static_cast<uint64_t>(rn.rows) * dm;  // < 2^45: no overflow below
+    const uint64_t nbytes = n * 2;
+    const uint64_t wbytes = dm * 2;
+    if (nbytes > impl_->slot_bytes) {
+        return Status::Err(ErrorCode::Unsupported,
+                           what + ": rows * d_model * 2 exceeds one staging slot (use the unfused pair)");
+    }
+    const bool has_next = rn.next_w.valid();
+    if (!y.valid() || !rn.post_w.valid() || !rn.h_inout.valid()) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": invalid buffer");
+    }
+    if (has_next != rn.x_out.valid()) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": next_w and x_out must both be set or both be empty");
+    }
+    if (y.dev_addr % 2 != 0 || rn.post_w.dev_addr % 2 != 0 || rn.h_inout.dev_addr % 2 != 0 ||
+        (has_next && (rn.next_w.dev_addr % 2 != 0 || rn.x_out.dev_addr % 2 != 0))) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": buffer not BF16-aligned");
+    }
+    if (y.size < nbytes) return Status::Err(ErrorCode::InvalidArgument, what + ": y smaller than rows * d_model");
+    if (rn.h_inout.size < nbytes) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": h_inout smaller than rows * d_model");
+    }
+    if (rn.post_w.size < wbytes) return Status::Err(ErrorCode::InvalidArgument, what + ": post_w smaller than d_model");
+    if (has_next && rn.next_w.size < wbytes) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": next_w smaller than d_model");
+    }
+    if (has_next && rn.x_out.size < nbytes) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": x_out smaller than rows * d_model");
+    }
+    // h_inout is read-modify-written and x_out written row-wise while y (and the weights) are read: any aliasing would
+    // race or diverge from the unfused reference. y itself is only written when !y_discard (then the weights must not
+    // alias it either). post_w / next_w may alias each other (both read-only).
+    const uint64_t ya = y.dev_addr, ha = rn.h_inout.dev_addr, pa = rn.post_w.dev_addr;
+    const uint64_t na = rn.next_w.dev_addr, xa = rn.x_out.dev_addr;
+    const bool     y_written = !rn.y_discard;
+    bool           overlap   = ranges_overlap(ya, nbytes, ha, nbytes) || ranges_overlap(ha, nbytes, pa, wbytes) ||
+                       (y_written && ranges_overlap(ya, nbytes, pa, wbytes));
+    if (has_next) {
+        overlap = overlap || ranges_overlap(ya, nbytes, xa, nbytes) || ranges_overlap(ha, nbytes, xa, nbytes) ||
+                  ranges_overlap(ha, nbytes, na, wbytes) || ranges_overlap(xa, nbytes, pa, wbytes) ||
+                  ranges_overlap(xa, nbytes, na, wbytes) || (y_written && ranges_overlap(ya, nbytes, na, wbytes));
+    }
+    if (overlap) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": y / h_inout / x_out / weight buffers overlap");
+    }
+    roce::RoceResNormParams rp;
+    rp.post_w        = rn.post_w.dev_ptr<const uint16_t>();
+    rp.h             = rn.h_inout.dev_ptr<uint16_t>();
+    rp.next_w        = has_next ? rn.next_w.dev_ptr<const uint16_t>() : nullptr;
+    rp.x_out         = has_next ? rn.x_out.dev_ptr<uint16_t>() : nullptr;
+    rp.rows          = rn.rows;
+    rp.d_model       = rn.d_model;
+    rp.post_eps      = rn.post_eps;
+    rp.next_eps      = rn.next_eps;
+    rp.post_centered = rn.post_centered ? 1u : 0u;
+    rp.next_centered = rn.next_centered ? 1u : 0u;
+    rp.y_discard     = rn.y_discard ? 1u : 0u;
+    return submit(roce::kRoceOpResNormBF16, y, y, static_cast<size_t>(n), stream, nullptr, &rp);
 }
 
 Status RoceCollective::all_reduce_f32(const BufferView& buf, size_t count, CudaStream& stream) {

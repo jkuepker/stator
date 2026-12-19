@@ -30,6 +30,9 @@
 //                   the chunk just acknowledged); skipped after a sticky GPU fault.
 //  Only the 1-CTA kernels ever spin (both loopback ranks may share one GPU; a spinning multi-CTA grid could starve the
 //  peer's kernels).
+//  Fused res_norm (kRoceOpResNormBF16, Wave D lane D1) is always ONE chunk (host-validated: payload <= slot_bytes,
+//  d_model <= 8192): <= 64 KiB -> st_roce_allreduce_bf16_res_norm_exact (1 CTA x 256), else stage_multi ->
+//  wait_ack -> st_roce_combine_res_norm_multi_exact<<<rows, 256>>> (one CTA per row, never spins).
 //
 // ---- Slot-reuse invariants (kRoceSlots = 4, lookahead 1 => kRoceMaxInFlight = 2) ---------------------------------------
 //  R1 (GPU ring rule)  : a rank rings seq k only after its stream completed wait_ack(k-2) AND combine(k-2) (pipeline)
@@ -96,6 +99,15 @@ inline constexpr uint32_t kRoceOpSumBF16     = 1;
 inline constexpr uint32_t kRoceOpSumF32      = 2;
 inline constexpr uint32_t kRoceOpGatherBF16  = 3;
 inline constexpr uint32_t kRoceOpHcWriteBF16 = 4;  // BF16 sum + fused Hyper-Connection write (wire == kRoceOpSumBF16)
+inline constexpr uint32_t kRoceOpResNormBF16 = 5;  // BF16 sum + fused RMSNorm / res_add / next norm (wire == SumBF16)
+// Highest valid op code (the proxy range-checks cmd.op against [kRoceOpSumBF16, kRoceOpMax]; the payload of ops 4 / 5
+// is a plain BF16 vector, so the proxy treats them exactly like kRoceOpSumBF16).
+inline constexpr uint32_t kRoceOpMax         = kRoceOpResNormBF16;
+
+// Fused res_norm geometry: one CTA of kRoceResNormThreads per row (== mg_rmsnorm_res_add_kernel's kNormThreads, so the
+// thread-strided sum-of-squares order is identical), the whole row staged in a 16 KB BF16 shared buffer.
+inline constexpr uint32_t kRoceResNormThreads = 256;
+inline constexpr uint32_t kRoceResNormMaxDim  = 8192;
 
 // DoorbellCtrl::fault_code values (set by the GPU together with the sticky fault_flag).
 inline constexpr uint32_t kRoceFaultTimeout = 1;  // ack_seq did not arrive within the bounded timeout
@@ -166,6 +178,28 @@ struct RoceHcParams {
     uint32_t        reserved     = 0;
 };
 
+// Fused all-reduce + RMSNorm + res_add + next RMSNorm (kRoceOpResNormBF16). count == rows * d_model and the whole
+// payload fits ONE staging slot (host-validated), so the collective is exactly one chunk. Per row r (one 256-thread CTA
+// pass, bitwise == mg_rmsnorm_res_add_kernel on the unfused all_reduce_bf16 output):
+//   y_red = rank-0-first BF16 sum (__float2bfloat16_rn), written to y unless y_discard
+//   n     = rA(norm(y_red, post_w, post_eps, post_mode)); h = rA(h + n)
+//   x_out = rA(norm(h, next_w, next_eps, next_mode))   (next_w != nullptr only)
+// with norm(x) = x * inv [* w | * (1 + w)], inv = 1 / sqrt(ss / d + eps), rA = RNE with NaN quieting.
+struct RoceResNormParams {
+    const uint16_t* post_w        = nullptr;  // BF16 [d_model]
+    uint16_t*       h             = nullptr;  // BF16 [rows, d_model], updated in place
+    const uint16_t* next_w        = nullptr;  // BF16 [d_model] or nullptr (then x_out == nullptr)
+    uint16_t*       x_out         = nullptr;  // BF16 [rows, d_model] or nullptr
+    uint32_t        rows          = 0;
+    uint32_t        d_model       = 0;        // 1 .. kRoceResNormMaxDim
+    float           post_eps      = 0.0f;
+    float           next_eps      = 0.0f;
+    uint32_t        post_centered = 0;        // 1: x * inv * (1 + w), 0: x * inv * w
+    uint32_t        next_centered = 0;
+    uint32_t        y_discard     = 0;        // 1: the reduced y is not written back
+    uint32_t        reserved      = 0;
+};
+
 // Fixed kernel arguments (identical on every CUDA-graph replay; the sequence lives in DoorbellCtrl::dev_seq).
 struct RoceKernelParams {
     const void*    src        = nullptr;  // local input (count elements)
@@ -184,9 +218,10 @@ struct RoceKernelParams {
                                           // (device code never performs a runtime 64-bit division: those compile to
                                           // an ABI subroutine call that forces a stack frame -> STACK != 0)
     RoceHcParams   hc{};                  // kRoceOpHcWriteBF16 only (count = rows * d_model must be < 2^32)
+    RoceResNormParams rn{};               // kRoceOpResNormBF16 only (count = rows * d_model, one chunk)
 };
 
-// Element size of an op's wire payload (F32: 4, BF16 / gather / hc_write: 2).
+// Element size of an op's wire payload (F32: 4, BF16 / gather / hc_write / res_norm: 2).
 constexpr uint64_t op_elem_bytes(uint32_t op) noexcept { return op == kRoceOpSumF32 ? 4u : 2u; }
 // v24 path selection: multi-CTA pipeline iff fast mode is on and the per-rank payload exceeds 64 KiB.
 constexpr bool use_pipeline(uint64_t nbytes, bool fast) noexcept { return fast && nbytes > kRoceFastMinBytes; }
@@ -205,6 +240,10 @@ Status launch_roce_collective(const RoceKernelParams& p, void* stream);
 // (cudaFuncGetAttributes). Called by RoceCollective::create before the rendezvous so no first-launch module load can
 // ever happen while a peer kernel spins in the same context. Defined in collective_roce_exact.cu (CUDA builds only).
 Status preload_roce_kernels();
+
+// Test hook (STACK:0 LOCAL:0 audit): the maximum cudaFuncAttributes::localSizeBytes and ::sharedSizeBytes (static
+// SMEM) over every st_roce_* kernel. Defined in collective_roce_exact.cu (CUDA builds only).
+Status roce_kernel_attrs_for_test(uint64_t* max_local_bytes, uint64_t* max_static_smem_bytes);
 
 // Extra knobs not carried by RoceConfig (create_roce uses options_from_env()).
 struct RoceOptions {
@@ -225,6 +264,9 @@ bool roce_stripe_enabled() noexcept;
 // Live rollback (re-read on every collective call, never cached): STATOR_NO_V24_ROCE_FAST=1 restores the v23 1-CTA
 // synchronous kernel for every payload size and makes all_reduce_bf16_hc_write return Unsupported.
 bool roce_v24_fast_enabled() noexcept;
+// Live rollback (re-read on every call): STATOR_NO_MG_ROCE_FUSE=1 makes all_reduce_bf16_res_norm return Unsupported
+// (callers fall back to all_reduce_bf16 + the unfused norm / res_add kernel). STATOR_NO_V24_ROCE_FAST=1 does too.
+bool roce_mg_fuse_enabled() noexcept;
 // Defaults overridden by STATOR_ROCE_STAGING_BYTES, STATOR_ROCE_TIMEOUT_MS, STATOR_ROCE_CONNECT_TIMEOUT_MS,
 // STATOR_ROCE_GID_INDEX and STATOR_NO_V23_ROCE_STRIPE.
 RoceOptions options_from_env();
@@ -304,6 +346,12 @@ public:
     // identical to all_reduce_bf16(y, rows * d_model) followed by qw4_hc_write. Unsupported under
     // STATOR_NO_V24_ROCE_FAST=1 (callers fall back to the unfused pair). rows == 0 or d_model == 0: no-op.
     Status all_reduce_bf16_hc_write(const BufferView& y, const CollectiveHcWrite& hc, CudaStream& stream) override;
+    // Fused in-place BF16 all-reduce of y [rows, d_model] + post RMSNorm + res_add into h_inout + optional next RMSNorm
+    // into x_out (Wave D lane D1), bitwise identical to all_reduce_bf16(y, rows * d_model) followed by
+    // mg_centered_rmsnorm_res_add_exact. One collective chunk (seq advances by exactly 1). Unsupported under
+    // STATOR_NO_MG_ROCE_FUSE=1 / STATOR_NO_V24_ROCE_FAST=1, for d_model > 8192 or rows * d_model * 2 > slot_bytes()
+    // (callers fall back to the unfused pair). rows == 0 or d_model == 0: no-op.
+    Status all_reduce_bf16_res_norm(const BufferView& y, const CollectiveResNorm& rn, CudaStream& stream) override;
     Status all_reduce_f32(const BufferView& buf, size_t count, CudaStream& stream) override;
     Status all_gather_bf16(const BufferView& send_buf, const BufferView& recv_buf, size_t send_count,
                            CudaStream& stream) override;
@@ -331,7 +379,7 @@ public:
 private:
     explicit RoceCollective(std::unique_ptr<Impl> impl);
     Status submit(uint32_t op, const BufferView& src, const BufferView& dst, size_t count, CudaStream& stream,
-                  const roce::RoceHcParams* hc = nullptr);
+                  const roce::RoceHcParams* hc = nullptr, const roce::RoceResNormParams* rn = nullptr);
 
     std::unique_ptr<Impl> impl_;
 };

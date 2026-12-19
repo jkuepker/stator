@@ -12,7 +12,9 @@
 // suite (fused hc_write bitwise == all_reduce_bf16 + qw4_hc_write reference for hc_count 1..4, odd / padded shapes,
 // y_discard, rows 0..40, single-CTA <= 64 KiB and multi-CTA pipeline > 64 KiB with up to 49 chunks on a 4-slot ring;
 // STATOR_NO_V24_ROCE_FAST=1 rollback bitwise parity) when a CudaDevice is available; otherwise the binary exits 77
-// after the host sections passed.
+// after the host sections passed. Section 10 (Wave D lane D1) checks the fused all_reduce_bf16_res_norm bitwise against
+// all_reduce_bf16 + a host replica of mg_rmsnorm_res_add_kernel (GPU; host-fallback builds run 10h over host memory),
+// and its STATOR_NO_MG_ROCE_FUSE / STATOR_NO_V24_ROCE_FAST rollbacks; section 6 covers its argument contract.
 
 #include "cuda/collective_roce.hpp"
 #include "cuda/cuda_internal.hpp"
@@ -20,6 +22,7 @@
 #include "stator/cuda_ctx.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -283,6 +286,10 @@ void test_pure_helpers() {
     CHECK(roce::pipeline_ctas(4 * kMiB) == roce::kRoceMaxCtas && roce::pipeline_ctas(UINT64_MAX / 2) == 48);
     CHECK(roce::op_elem_bytes(roce::kRoceOpSumF32) == 4 && roce::op_elem_bytes(roce::kRoceOpSumBF16) == 2 &&
           roce::op_elem_bytes(roce::kRoceOpGatherBF16) == 2 && roce::op_elem_bytes(roce::kRoceOpHcWriteBF16) == 2);
+    // Wave D lane D1: fused res_norm is a plain BF16 payload on the wire (proxy range [1, kRoceOpMax]).
+    CHECK(roce::kRoceOpResNormBF16 == 5 && roce::kRoceOpMax == roce::kRoceOpResNormBF16 &&
+          roce::op_elem_bytes(roce::kRoceOpResNormBF16) == 2);
+    CHECK(roce::kRoceResNormThreads == 256 && roce::kRoceResNormMaxDim == 8192);
 
     // DoorbellCtrl: value-initialized doorbell is all zero (alloc_staging placement-news it into a memset page).
     {
@@ -361,6 +368,17 @@ void test_pure_helpers() {
     {
         EnvGuard g("STATOR_NO_V24_ROCE_FAST", "");
         CHECK(roce::roce_v24_fast_enabled());
+    }
+    // STATOR_NO_MG_ROCE_FUSE (fused res_norm rollback) is re-read on every call as well.
+    {
+        EnvGuard g("STATOR_NO_MG_ROCE_FUSE", nullptr);
+        CHECK(roce::roce_mg_fuse_enabled());
+        ::setenv("STATOR_NO_MG_ROCE_FUSE", "1", 1);
+        CHECK(!roce::roce_mg_fuse_enabled());
+        ::setenv("STATOR_NO_MG_ROCE_FUSE", "0", 1);
+        CHECK(roce::roce_mg_fuse_enabled());
+        ::setenv("STATOR_NO_MG_ROCE_FUSE", "", 1);
+        CHECK(roce::roce_mg_fuse_enabled());
     }
     {
         EnvGuard a("STATOR_ROCE_STAGING_BYTES", "65536");
@@ -794,7 +812,93 @@ void test_no_gpu_contract() {
             CHECK(hcw(BufferView{}, empty).code == ErrorCode::Unsupported);
             CHECK(hcw(y, bad_hw).code == ErrorCode::Unsupported);
         }
+
+        // all_reduce_bf16_res_norm argument contract (Wave D lane D1; every failure returned before anything is rung).
+        // Valid base: rows 2, d_model 8 -> y [3072, 3104), h [0, 32), post_w [256, 272), next_w [512, 528),
+        // x_out [1024, 1056). test_opts(): 16 KiB slots.
+        CollectiveResNorm rn;
+        rn.post_w  = fake.slice(256, 16);
+        rn.h_inout = fake.slice(0, 64);
+        rn.next_w  = fake.slice(512, 16);
+        rn.x_out   = fake.slice(1024, 64);
+        rn.rows    = 2;
+        rn.d_model = 8;
+        auto rnc   = [&](const BufferView& yv, const CollectiveResNorm& w) {
+            return cb.all_reduce_bf16_res_norm(yv, w, ns);
+        };
+        auto bad_rn = [&](auto&& mutate) {
+            CollectiveResNorm b = rn;
+            mutate(b);
+            return rnc(y, b).code;
+        };
+        CHECK(rnc(BufferView{}, rn).code == ErrorCode::InvalidArgument);                  // y invalid
+        CHECK(bad_rn([](CollectiveResNorm& b) { b.post_w = BufferView{}; }) == ErrorCode::InvalidArgument);
+        CHECK(bad_rn([](CollectiveResNorm& b) { b.h_inout = BufferView{}; }) == ErrorCode::InvalidArgument);
+        CHECK(bad_rn([](CollectiveResNorm& b) { b.x_out = BufferView{}; }) == ErrorCode::InvalidArgument);  // unpaired
+        CHECK(bad_rn([](CollectiveResNorm& b) { b.next_w = BufferView{}; }) == ErrorCode::InvalidArgument);
+        CHECK(rnc(fake.slice(3073, 64), rn).code == ErrorCode::InvalidArgument);          // y misaligned
+        CHECK(bad_rn([&](CollectiveResNorm& b) { b.h_inout = fake.slice(1, 64); }) == ErrorCode::InvalidArgument);
+        CHECK(bad_rn([&](CollectiveResNorm& b) { b.post_w = fake.slice(257, 16); }) == ErrorCode::InvalidArgument);
+        CHECK(bad_rn([&](CollectiveResNorm& b) { b.next_w = fake.slice(513, 16); }) == ErrorCode::InvalidArgument);
+        CHECK(bad_rn([&](CollectiveResNorm& b) { b.x_out = fake.slice(1025, 64); }) == ErrorCode::InvalidArgument);
+        CHECK(rnc(fake.slice(3072, 30), rn).code == ErrorCode::InvalidArgument);          // y < rows * d_model
+        CHECK(bad_rn([&](CollectiveResNorm& b) { b.h_inout = fake.slice(0, 30); }) == ErrorCode::InvalidArgument);
+        CHECK(bad_rn([&](CollectiveResNorm& b) { b.post_w = fake.slice(256, 14); }) == ErrorCode::InvalidArgument);
+        CHECK(bad_rn([&](CollectiveResNorm& b) { b.next_w = fake.slice(512, 14); }) == ErrorCode::InvalidArgument);
+        CHECK(bad_rn([&](CollectiveResNorm& b) { b.x_out = fake.slice(1024, 30); }) == ErrorCode::InvalidArgument);
+        // Aliasing: y / h / x_out pairwise, h / x_out vs either weight, y vs a weight while y is written back.
+        CHECK(rnc(fake.slice(16, 64), rn).code == ErrorCode::InvalidArgument);            // y overlaps h
+        CHECK(rnc(fake.slice(1040, 64), rn).code == ErrorCode::InvalidArgument);          // y overlaps x_out
+        CHECK(bad_rn([&](CollectiveResNorm& b) { b.post_w = fake.slice(24, 16); }) == ErrorCode::InvalidArgument);
+        CHECK(bad_rn([&](CollectiveResNorm& b) { b.next_w = fake.slice(16, 16); }) == ErrorCode::InvalidArgument);
+        CHECK(bad_rn([&](CollectiveResNorm& b) { b.x_out = fake.slice(16, 64); }) == ErrorCode::InvalidArgument);
+        CHECK(bad_rn([&](CollectiveResNorm& b) { b.post_w = fake.slice(1030, 16); }) == ErrorCode::InvalidArgument);
+        CHECK(bad_rn([&](CollectiveResNorm& b) { b.next_w = fake.slice(1030, 16); }) == ErrorCode::InvalidArgument);
+        CHECK(bad_rn([&](CollectiveResNorm& b) { b.post_w = fake.slice(3080, 16); }) == ErrorCode::InvalidArgument);
+        CHECK(bad_rn([&](CollectiveResNorm& b) { b.next_w = fake.slice(3080, 16); }) == ErrorCode::InvalidArgument);
+        // Fit: d_model > 8192 or a payload above ONE slot -> Unsupported (checked before the buffers; both ranks share
+        // slot_bytes, so both fall back to the unfused pair together).
+        CHECK(bad_rn([](CollectiveResNorm& b) {
+                  b.rows    = 1;
+                  b.d_model = 8193;
+              }) == ErrorCode::Unsupported);
+        CHECK(bad_rn([](CollectiveResNorm& b) {
+                  b.rows    = 2;
+                  b.d_model = 8192;  // 32 KiB > 16 KiB slot
+              }) == ErrorCode::Unsupported);
+        CHECK(bad_rn([](CollectiveResNorm& b) {
+                  b.rows    = 1025;
+                  b.d_model = 8;  // 16400 B > 16384 B slot
+              }) == ErrorCode::Unsupported);
+        // Empty shapes: no-op (no doorbell), even with empty buffers.
+        CollectiveResNorm rn_empty;
+        rn_empty.d_model = 6656;
+        CHECK_OK(rnc(BufferView{}, rn_empty));  // rows == 0
+        rn_empty.rows    = 4;
+        rn_empty.d_model = 0;
+        CHECK_OK(rnc(BufferView{}, rn_empty));  // d_model == 0
+        // Live rollbacks: Unsupported before any other check.
+        {
+            EnvGuard g("STATOR_NO_MG_ROCE_FUSE", "1");
+            CHECK(rnc(y, rn).code == ErrorCode::Unsupported);
+            CHECK(rnc(BufferView{}, rn_empty).code == ErrorCode::Unsupported);
+            CHECK(rnc(BufferView{}, rn).code == ErrorCode::Unsupported);
+        }
+        {
+            EnvGuard g("STATOR_NO_V24_ROCE_FAST", "1");
+            CHECK(rnc(y, rn).code == ErrorCode::Unsupported);
+            CHECK(rnc(BufferView{}, rn_empty).code == ErrorCode::Unsupported);
+        }
         CHECK(c.healthy() && c.completed_seq() == 0);
+    }
+    // The CollectiveBackend default (backends without a fused path) reports Unsupported.
+    {
+        std::unique_ptr<CollectiveBackend> nc;
+        CHECK_OK(CollectiveBackend::create_null(&nc));
+        CollectiveResNorm rn;
+        rn.rows    = 1;
+        rn.d_model = 8;
+        CHECK(nc->all_reduce_bf16_res_norm(fake.slice(0, 16), rn, ns).code == ErrorCode::Unsupported);
     }
     if (p.c[0]->gpu_ready()) {
         std::printf("  -> PASS (GPU-mapped staging available)\n");
@@ -813,6 +917,12 @@ void test_no_gpu_contract() {
         hw.d_model  = 8;
         hw.hc_count = 4;
         CHECK(p.c[1]->all_reduce_bf16_hc_write(fake.slice(3072, 64), hw, ns).code == ErrorCode::Unsupported);
+        CollectiveResNorm rn;
+        rn.post_w  = fake.slice(256, 16);
+        rn.h_inout = fake.slice(0, 64);
+        rn.rows    = 2;
+        rn.d_model = 8;
+        CHECK(p.c[0]->all_reduce_bf16_res_norm(fake.slice(3072, 64), rn, ns).code == ErrorCode::Unsupported);
     }
     std::printf("  -> PASS (staging not GPU-mapped: collectives report Unsupported)\n");
 }
@@ -1276,6 +1386,297 @@ void test_loopback_gpu_v24_wave3(CudaDevice& dev) {
     std::printf("  -> PASS\n");
 }
 
+// ================================================================================================
+// 10. Wave D lane D1: fused all_reduce_bf16_res_norm == all_reduce_bf16 + mg_centered_rmsnorm_res_add_exact
+// ================================================================================================
+// Host replica of mg_rmsnorm_res_add_kernel (256 threads / row): thread t accumulates i = t, t + 256, ... with
+// fma(x, x, acc); warp xor butterfly 16..1 (lane l: v[l] + v[l ^ off]); warp partials 0..7 in order. Every other step is
+// a single IEEE op (no multiply feeding an add outside std::fma), so FP contraction cannot change the bits. Finite
+// inputs only (host and GPU NaN payload propagation differ; the property suite covers NaN with a GPU replica).
+float rn_row_sumsq(const float* xs, uint32_t dim) {
+    float s = 0.0f;
+    for (uint32_t w = 0; w < 8u; ++w) {
+        float v[32];
+        for (uint32_t l = 0; l < 32u; ++l) {
+            float acc = 0.0f;
+            for (uint32_t i = w * 32u + l; i < dim; i += 256u) acc = std::fma(xs[i], xs[i], acc);
+            v[l] = acc;
+        }
+        for (uint32_t off = 16u; off > 0u; off >>= 1) {
+            float nv[32];
+            for (uint32_t l = 0; l < 32u; ++l) nv[l] = v[l] + v[l ^ off];
+            std::memcpy(v, nv, sizeof(v));
+        }
+        s = (w == 0u) ? v[0] : s + v[0];
+    }
+    return s;
+}
+float rn_inv(float ss, uint32_t dim, float eps) { return 1.0f / std::sqrt(ss / static_cast<float>(dim) + eps); }
+float rn_apply(float x, float inv, uint16_t w_bits, bool centered) {
+    const float y = x * inv;
+    const float w = h_bf2f(w_bits);
+    return centered ? y * (1.0f + w) : y * w;
+}
+// h <- rA(h + rA(norm(y_red))), x_out <- rA(next_norm(h)) when next_w != nullptr.
+void rn_reference(const std::vector<uint16_t>& y_red, const std::vector<uint16_t>& post_w, std::vector<uint16_t>* h,
+                  const std::vector<uint16_t>* next_w, std::vector<uint16_t>* x_out, uint32_t rows, uint32_t dm,
+                  float post_eps, float next_eps, bool post_c, bool next_c) {
+    std::vector<float> xs(dm);
+    for (uint32_t r = 0; r < rows; ++r) {
+        const uint64_t base = static_cast<uint64_t>(r) * dm;
+        for (uint32_t i = 0; i < dm; ++i) xs[i] = h_bf2f(y_red[base + i]);
+        const float inv = rn_inv(rn_row_sumsq(xs.data(), dm), dm, post_eps);
+        for (uint32_t i = 0; i < dm; ++i) {
+            const float    n  = h_bf2f(h_f2bf_q(rn_apply(xs[i], inv, post_w[i], post_c)));
+            const uint16_t hb = h_f2bf_q(h_bf2f((*h)[base + i]) + n);
+            (*h)[base + i]    = hb;
+            xs[i]             = h_bf2f(hb);
+        }
+        if (next_w == nullptr) continue;
+        const float inv2 = rn_inv(rn_row_sumsq(xs.data(), dm), dm, next_eps);
+        for (uint32_t i = 0; i < dm; ++i) (*x_out)[base + i] = h_f2bf_q(rn_apply(xs[i], inv2, (*next_w)[i], next_c));
+    }
+}
+
+struct RnCase {
+    uint32_t rows;
+    uint32_t d_model;
+    bool     post_centered;
+    bool     next_centered;
+    bool     next;
+    bool     y_discard;
+};
+
+struct RnValues {
+    std::vector<uint16_t> y[2], h0, pw, nw;
+    float                 post_eps = 1e-6f, next_eps = 1e-5f;
+};
+
+RnValues rn_values(const RnCase& c, uint32_t salt) {
+    const uint64_t n = static_cast<uint64_t>(c.rows) * c.d_model;
+    Xs             rng{0x3C6EF372u ^ (salt * 0x9E3779B9u)};
+    RnValues       v;
+    for (int r = 0; r < 2; ++r) {
+        v.y[r].resize(n);
+        for (auto& e : v.y[r]) e = rand_bf16(rng);
+    }
+    v.h0.resize(n);
+    v.pw.resize(c.d_model);
+    v.nw.resize(c.d_model);
+    for (auto& e : v.h0) e = rand_bf16(rng);
+    for (auto& e : v.pw) e = rand_bf16(rng);
+    for (auto& e : v.nw) e = rand_bf16(rng);
+    v.post_eps = (salt & 1u) != 0u ? 1e-8f : 1e-6f;
+    v.next_eps = (salt & 2u) != 0u ? 1e-5f : 1e-6f;
+    return v;
+}
+
+CollectiveResNorm rn_desc(const RnCase& c, const RnValues& v, const BufferView& pw, const BufferView& h,
+                          const BufferView& nw, const BufferView& x) {
+    CollectiveResNorm d;
+    d.post_w        = pw;
+    d.h_inout       = h;
+    d.next_w        = c.next ? nw : BufferView{};
+    d.x_out         = c.next ? x : BufferView{};
+    d.rows          = c.rows;
+    d.d_model       = c.d_model;
+    d.post_eps      = v.post_eps;
+    d.next_eps      = v.next_eps;
+    d.post_centered = c.post_centered;
+    d.next_centered = c.next_centered;
+    d.y_discard     = c.y_discard;
+    return d;
+}
+
+// Fused outputs (per rank) vs the unfused all_reduce_bf16 output + the host replica, bitwise.
+void rn_check(const RnCase& c, const RnValues& v, const std::vector<uint16_t> y_unfused[2],
+              const std::vector<uint16_t> y_f[2], const std::vector<uint16_t> h_f[2],
+              const std::vector<uint16_t> x_f[2]) {
+    const uint64_t        n = static_cast<uint64_t>(c.rows) * c.d_model;
+    std::vector<uint16_t> y_red(n);
+    for (uint64_t i = 0; i < n; ++i) y_red[i] = h_bf16_sum(v.y[0][i], v.y[1][i]);
+    CHECK(same_bits(y_unfused[0], y_red) && same_bits(y_unfused[1], y_red));
+    std::vector<uint16_t> h_ref = v.h0, x_ref(n, 0);
+    rn_reference(y_red, v.pw, &h_ref, c.next ? &v.nw : nullptr, &x_ref, c.rows, c.d_model, v.post_eps, v.next_eps,
+                 c.post_centered, c.next_centered);
+    for (int r = 0; r < 2; ++r) {
+        if (!same_bits(h_f[r], h_ref)) {
+            for (uint64_t i = 0; i < n; ++i) {
+                if (h_f[r][i] != h_ref[i]) {
+                    std::fprintf(stderr, "RES_NORM h MISMATCH rank %d rows=%u d=%u h[%llu] got 0x%04x ref 0x%04x\n",
+                                 r, c.rows, c.d_model, static_cast<unsigned long long>(i),
+                                 static_cast<unsigned>(h_f[r][i]), static_cast<unsigned>(h_ref[i]));
+                    break;
+                }
+            }
+            CHECK(same_bits(h_f[r], h_ref));
+        }
+        if (c.next) CHECK(same_bits(x_f[r], x_ref));
+        CHECK(same_bits(y_f[r], c.y_discard ? v.y[r] : y_red));
+    }
+}
+
+struct RnRank {
+    std::unique_ptr<CudaStream> s;
+    CudaBuffer                  y, y2, h, x, pw, nw;
+};
+
+void run_rn_case(Pair& p, RnRank rk[2], const RnCase& c, uint32_t salt) {
+    const uint64_t n  = static_cast<uint64_t>(c.rows) * c.d_model;
+    const uint64_t nb = n * 2;
+    const uint64_t wb = static_cast<uint64_t>(c.d_model) * 2;
+    CHECK(n > 0 && nb <= rk[0].y.size && nb <= p.c[0]->slot_bytes());
+    const RnValues        v = rn_values(c, salt);
+    std::vector<uint16_t> y_f[2], h_f[2], x_f[2], y_u[2];
+    uint64_t              seq0[2] = {0, 0}, seq1[2] = {0, 0}, seq_mid[2] = {0, 0};
+    on_both([&](int r) {
+        RnRank&         k  = rk[r];
+        RoceCollective& cm = *p.c[r];
+        y_f[r].assign(n, 0);
+        h_f[r].assign(n, 0);
+        x_f[r].assign(n, 0);
+        y_u[r].assign(n, 0);
+        seq0[r] = cm.completed_seq();
+        CHECK_OK(k.s->copy_h2d_async(k.y.view(), v.y[r].data(), nb));
+        CHECK_OK(k.s->copy_h2d_async(k.h.view(), v.h0.data(), nb));
+        CHECK_OK(k.s->copy_h2d_async(k.pw.view(), v.pw.data(), wb));
+        CHECK_OK(k.s->copy_h2d_async(k.nw.view(), v.nw.data(), wb));
+        CHECK_OK(k.s->memset_async(k.x.view(), 0, nb));
+        const CollectiveResNorm d = rn_desc(c, v, k.pw.view(0, wb), k.h.view(0, nb), k.nw.view(0, wb), k.x.view(0, nb));
+        CHECK_OK(cm.all_reduce_bf16_res_norm(k.y.view(0, nb), d, *k.s));
+        CHECK_OK(k.s->synchronize());
+        CHECK_HEALTHY(cm);
+        seq_mid[r] = cm.completed_seq();
+        CHECK_OK(k.s->copy_d2h_async(y_f[r].data(), k.y.view(), nb));
+        CHECK_OK(k.s->copy_d2h_async(h_f[r].data(), k.h.view(), nb));
+        CHECK_OK(k.s->copy_d2h_async(x_f[r].data(), k.x.view(), nb));
+        // Unfused reference collective: all_reduce_bf16 of the same partial y.
+        CHECK_OK(k.s->copy_h2d_async(k.y2.view(), v.y[r].data(), nb));
+        CHECK_OK(cm.all_reduce_bf16(k.y2.view(0, nb), static_cast<size_t>(n), *k.s));
+        CHECK_OK(k.s->copy_d2h_async(y_u[r].data(), k.y2.view(), nb));
+        CHECK_OK(k.s->synchronize());
+        CHECK_HEALTHY(cm);
+        seq1[r] = cm.completed_seq();
+    });
+    for (int r = 0; r < 2; ++r) CHECK(seq_mid[r] - seq0[r] == 1 && seq1[r] - seq_mid[r] == 1);  // one chunk each
+    rn_check(c, v, y_u, y_f, h_f, x_f);
+    std::printf("  res_norm rows=%u d=%u post_c=%d next_c=%d next=%d discard=%d path=%s: OK\n", c.rows, c.d_model,
+                c.post_centered ? 1 : 0, c.next_centered ? 1 : 0, c.next ? 1 : 0, c.y_discard ? 1 : 0,
+                roce::use_pipeline(nb, true) ? "pipeline" : "single-CTA");
+}
+
+void test_loopback_gpu_res_norm(CudaDevice& dev) {
+    std::printf("[TEST 10] Wave D lane D1 fused all_reduce_bf16_res_norm (single-CTA + per-row pipeline) + "
+                "STATOR_NO_MG_ROCE_FUSE rollback...\n");
+    Pair p = make_pair(40700, test_opts(roce::kRoceDefaultStaging));  // 4 MiB slots: up to R = 32 at d = 8192
+    RnRank rk[2];
+    on_both([&](int r) {
+        RnRank& k = rk[r];
+        CHECK_OK(CudaStream::create(dev, &k.s));
+        CHECK_OK(dev.alloc_device(1 * kMiB, 256, &k.y));
+        CHECK_OK(dev.alloc_device(1 * kMiB, 256, &k.y2));
+        CHECK_OK(dev.alloc_device(1 * kMiB, 256, &k.h));
+        CHECK_OK(dev.alloc_device(1 * kMiB, 256, &k.x));
+        CHECK_OK(dev.alloc_device(64 * kKiB, 256, &k.pw));
+        CHECK_OK(dev.alloc_device(64 * kKiB, 256, &k.nw));
+        CHECK_OK(p.c[r]->barrier());  // both ranks allocated before either launches a spinning doorbell kernel
+    });
+    // rows x d sweep (d 999: scalar sum path; 1000 / 6656 / 8192: uint4 path). <= 64 KiB: single CTA; larger: the
+    // multi-CTA pipeline with one combine CTA per row. The flag tuple rotates with the case index.
+    const uint32_t rows_list[] = {1, 2, 4, 5, 8, 16, 31, 32};
+    const uint32_t dms[]       = {256, 999, 1024, 6656};
+    uint32_t       salt        = 1;
+    for (const uint32_t rows : rows_list) {
+        for (const uint32_t dm : dms) {
+            const RnCase c{rows, dm, (salt & 1u) != 0u, (salt & 2u) != 0u, (salt & 4u) == 0u, (salt & 8u) != 0u};
+            run_rn_case(p, rk, c, salt++);
+        }
+    }
+    // Full flag cross product on one single-CTA and one pipeline shape, plus the d_model = 8192 ceiling.
+    for (uint32_t f = 0; f < 16u; ++f) {
+        const bool pc = (f & 1u) != 0u, nc = (f & 2u) != 0u, nx = (f & 4u) != 0u, yd = (f & 8u) != 0u;
+        run_rn_case(p, rk, RnCase{4, 1024, pc, nc, nx, yd}, 100 + f);
+        run_rn_case(p, rk, RnCase{32, 6656, pc, nc, nx, yd}, 200 + f);
+    }
+    run_rn_case(p, rk, RnCase{1, 8192, true, true, true, false}, 300);
+    run_rn_case(p, rk, RnCase{32, 8192, true, false, true, true}, 301);
+
+    // Live rollbacks: Unsupported with nothing rung; the fused path resumes afterwards.
+    for (const char* flag : {"STATOR_NO_MG_ROCE_FUSE", "STATOR_NO_V24_ROCE_FAST"}) {
+        EnvGuard g(flag, "1");
+        uint64_t seq0[2] = {0, 0}, seq1[2] = {0, 0};
+        on_both([&](int r) {
+            RnRank&           k = rk[r];
+            CollectiveResNorm d;
+            d.post_w  = k.pw.view(0, 2048);
+            d.h_inout = k.h.view();
+            d.rows    = 4;
+            d.d_model = 1024;
+            seq0[r]   = p.c[r]->completed_seq();
+            CHECK(p.c[r]->all_reduce_bf16_res_norm(k.y.view(), d, *k.s).code == ErrorCode::Unsupported);
+            seq1[r] = p.c[r]->completed_seq();
+        });
+        CHECK(seq0[0] == seq1[0] && seq0[1] == seq1[1]);
+        std::printf("  %s=1: res_norm Unsupported, nothing rung: OK\n", flag);
+    }
+    run_rn_case(p, rk, RnCase{8, 6656, true, true, true, false}, 400);
+    run_rn_case(p, rk, RnCase{3, 1024, false, true, true, true}, 401);
+    on_both([&](int r) {
+        CHECK(p.c[r]->healthy());
+        CHECK_OK(rk[r].s->synchronize());
+        CHECK_OK(p.c[r]->barrier());  // both ranks idle before the CudaBuffer destructors run synchronous cudaFree
+    });
+    std::printf("  -> PASS\n");
+}
+
+#if !STATOR_HAS_CUDA
+// Host-fallback build: the "device" pointers are host pointers and RoceCollective emulates the kernels synchronously,
+// so the fused res_norm runs end to end over the loopback proxy without a GPU.
+BufferView host_view(std::vector<uint16_t>& v) {
+    BufferView b;
+    b.size     = static_cast<uint64_t>(v.size()) * 2;
+    b.host_ptr = v.data();
+    b.dev_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(v.data()));
+    return b;
+}
+
+void test_host_res_norm() {
+    std::printf("[TEST 10h] host-fallback fused all_reduce_bf16_res_norm vs all_reduce_bf16 + reference...\n");
+    Pair p = make_pair(40710, test_opts(256 * kKiB));  // 64 KiB slots
+    const RnCase cases[] = {
+        {1, 256, true, true, true, false}, {3, 999, false, true, true, true}, {4, 1024, true, false, false, false},
+        {2, 6656, false, false, true, false}, {4, 8192, true, true, true, true},  // 64 KiB: exactly one slot
+    };
+    uint32_t salt = 7;
+    for (const RnCase& c : cases) {
+        const uint64_t        n = static_cast<uint64_t>(c.rows) * c.d_model;
+        const RnValues        v = rn_values(c, salt++);
+        std::vector<uint16_t> y_f[2], h_f[2], x_f[2], y_u[2], pw[2], nw[2];
+        uint64_t              seq0[2] = {0, 0}, seq1[2] = {0, 0};
+        on_both([&](int r) {
+            NullStream ns;
+            y_f[r] = v.y[r];
+            h_f[r] = v.h0;
+            x_f[r].assign(n, 0);
+            y_u[r] = v.y[r];
+            pw[r]  = v.pw;
+            nw[r]  = v.nw;
+            seq0[r] = p.c[r]->completed_seq();
+            const CollectiveResNorm d =
+                rn_desc(c, v, host_view(pw[r]), host_view(h_f[r]), host_view(nw[r]), host_view(x_f[r]));
+            CHECK_OK(p.c[r]->all_reduce_bf16_res_norm(host_view(y_f[r]), d, ns));
+            CHECK_OK(p.c[r]->all_reduce_bf16(host_view(y_u[r]), static_cast<size_t>(n), ns));
+            seq1[r] = p.c[r]->completed_seq();
+        });
+        for (int r = 0; r < 2; ++r) CHECK(seq1[r] - seq0[r] == 2);
+        rn_check(c, v, y_u, y_f, h_f, x_f);
+        std::printf("  host res_norm rows=%u d=%u: OK\n", c.rows, c.d_model);
+    }
+    on_both([&](int r) { CHECK_OK(p.c[r]->barrier()); });
+    std::printf("  -> PASS\n");
+}
+#endif // !STATOR_HAS_CUDA
+
 } // namespace
 
 int main() {
@@ -1291,6 +1692,9 @@ int main() {
     test_loopback_control();
     test_loopback_lifecycle();
     test_no_gpu_contract();
+#if !STATOR_HAS_CUDA
+    test_host_res_norm();
+#endif
 
     std::unique_ptr<CudaDevice> dev;
     const Status                st = CudaDevice::create(&dev, 0);
@@ -1302,6 +1706,7 @@ int main() {
     test_loopback_gpu(*dev);
     test_loopback_gpu_v24(*dev);
     test_loopback_gpu_v24_wave3(*dev);
+    test_loopback_gpu_res_norm(*dev);
     std::printf("=== ALL test_collective_roce SUITES PASSED ===\n");
     return 0;
 }
