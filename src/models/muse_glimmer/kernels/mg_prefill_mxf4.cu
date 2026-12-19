@@ -997,6 +997,16 @@ Status lt_make_plan(const char* fn, cublasLtHandle_t h, const LtKey& k, std::sha
                               fn, "pref workspace");
         !st.ok())
         return st;
+    // ONE output rounding: split-K partials must be reduced in the FP32 compute type. Without this mask the heuristic
+    // may pick INPLACE / OUTPUT_TYPE split-K for small-N tall-K tiles, summing partials in BF16 (several BF16
+    // roundings: breaks the FP32-accumulate contract vs mg_nvfp4_gemv_exact) and, for INPLACE, using atomics (breaks
+    // bitwise repeatability). NONE (no split-K) is 0 and stays allowed.
+    const uint32_t red_mask = static_cast<uint32_t>(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE);
+    if (Status st = lt_status(cublasLtMatmulPreferenceSetAttribute(pref.p, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                                                                   &red_mask, sizeof(red_mask)),
+                              fn, "pref reduction scheme");
+        !st.ok())
+        return st;
     const uint32_t als[4] = {k.al_a, k.al_b, k.al_c, k.al_c};
     const cublasLtMatmulPreferenceAttributes_t attrs[4] = {
         CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
