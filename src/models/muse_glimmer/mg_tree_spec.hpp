@@ -90,11 +90,11 @@ bool mg_tree_verify_enabled() noexcept;
 // than "" / "0" AND STATOR_NO_MG_SMART_TREE is NOT set to a value other than "" / "0" (the kill switch wins).
 bool mg_smart_tree_enabled() noexcept;
 
-// Smart-tree node budget (Wave E-A): STATOR_MG_TREE_NODES as a plain decimal integer (optional sign, whole string
-// consumed), clamped to [1, kMgTreeMaxNodes]; unset / empty / non-numeric => kMgTreeMaxNodes (64); out-of-range
-// magnitudes clamp (negative => 1, overflow => 64). The best-first selector always spends 1 + k_draft rows on the anchor
-// + full greedy main chain first: 16 => a 1 + 15 linear tree, 24 => 1 + 15 + 8 branches, 32 => 1 + 15 + 16.
-// Read ONCE at init (drafter create / engine create), cross-checked between TP ranks by tp_check_peer.
+// Smart-tree / comb tree node budget: STATOR_MG_TREE_NODES as a plain decimal integer (optional sign, whole string
+// consumed), clamped to [1, kMgTreeMaxNodes]; unset / empty / non-numeric => kMgTreeDefaultNodes (31: flat #1 + #2
+// comb, measured optimal on 2x DGX Spark GB10 vs 45/60/64 which turn compute-bound); out-of-range magnitudes clamp
+// (negative => 1, overflow => 64). Read ONCE at init (drafter create / engine create), cross-checked by tp_check_peer.
+inline constexpr uint32_t kMgTreeDefaultNodes = 31;
 uint32_t mg_tree_nodes_from_env() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------------

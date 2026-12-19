@@ -88,12 +88,12 @@ bool mg_smart_tree_enabled() noexcept { return !env_flag_unset(kMgSmartTreeEnv) 
 
 uint32_t mg_tree_nodes_from_env() noexcept {
     const char* e = std::getenv(kMgTreeNodesEnv);
-    if (e == nullptr || e[0] == '\0') return kMgTreeMaxNodes;
+    if (e == nullptr || e[0] == '\0') return kMgTreeDefaultNodes;
     errno = 0;
     char*           end = nullptr;
     const long long v   = std::strtoll(e, &end, 10);
-    if (end == e || end == nullptr || *end != '\0') return kMgTreeMaxNodes;  // empty digits / trailing garbage
-    if (errno == ERANGE) return v < 0 ? 1u : kMgTreeMaxNodes;                // saturated magnitude: clamp
+    if (end == e || end == nullptr || *end != '\0') return kMgTreeDefaultNodes;  // empty digits / trailing garbage
+    if (errno == ERANGE) return v < 0 ? 1u : kMgTreeMaxNodes;                    // saturated magnitude: clamp
     if (v < 1) return 1u;
     if (v > static_cast<long long>(kMgTreeMaxNodes)) return kMgTreeMaxNodes;
     return static_cast<uint32_t>(v);

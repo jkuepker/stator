@@ -26,7 +26,7 @@
 //   T8 smart-tree flags (Wave E-C, default OFF): enabled iff STATOR_MG_SMART_TREE is set (not "" / "0") AND the kill
 //      switch STATOR_NO_MG_SMART_TREE is not set (not "" / "0")
 //   T9 smart-tree node budget STATOR_MG_TREE_NODES (mg_tree_nodes_from_env): unset / "" / non-numeric / trailing
-//      garbage => 64, numeric values clamped to [1, 64] (0 / negative / underflow => 1, 65+ / overflow => 64)
+//      garbage => 31 (kMgTreeDefaultNodes), numeric values clamped to [1, 64] (0 / negative / underflow => 1, 65+ / overflow => 64)
 //   T10 mg_tree_build_comb64 (Wave E-C): random #1 chains + #2 / #3 / #4 tiers (valid / == draft / duplicate of an
 //      earlier tier / negative / out of vocab / null tier) at budgets R = 64 / 60 / 45 / 31 / 16 / random => node
 //      count == an independent tier model, exact tier order and parents, 0 <= parent[i] < i, unique siblings,
@@ -909,7 +909,7 @@ bool t9_tree_nodes_env() {
         const char* v;  // nullptr => unset
         uint32_t    want;
     };
-    static const Case kCases[] = {{nullptr, 64u}, {"", 64u},   {"abc", 64u}, {"12x", 64u}, {"16 ", 64u},
+    static const Case kCases[] = {{nullptr, 31u}, {"", 31u},   {"abc", 31u}, {"12x", 31u}, {"16 ", 31u},
                                   {"16", 16u},    {"24", 24u}, {"32", 32u},  {"33", 33u},  {"48", 48u},
                                   {"64", 64u},    {"1", 1u},   {"+8", 8u},   {"0", 1u},    {"-3", 1u},
                                   {"65", 64u},    {"99999999999999999999", 64u},           {"-99999999999999999999", 1u}};
