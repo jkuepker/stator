@@ -19,7 +19,14 @@
 //     T2 < T1.
 //   * cuBLASLt cached fallback: ineligible K % 64 != 0 shape vs FP64, cache hit on the second call (no new miss),
 //     bitwise repeatable.
-//   * argument guards (nothing written on rejection), kernel resource audit (23 kernels, localSizeBytes == 0).
+//   * wide quantizer (kMgMxf4MaxRegK < K <= kMgMxf4MaxK, e.g. the DFlash-2 drafter fc K = 33280) vs the exact math.
+//   * drafter fc K-split (TP = 2 shard emulation): the two K-half GEMMs (x + r * K / 2, ldx = K) summed == accuracy of
+//     the full-K GEMM vs mg_nvfp4_gemv_exact.
+//   * fused norm + quant (A'): mg_rmsnorm_mxf4_quant_rows (BF16 / F32 x, standard / centered) and
+//     mg_post_norm_res_add_norm_mxf4_quant_rows (BF16 / F32 o, next centered / standard) BITWISE == the unfused
+//     mg_rmsnorm_exact / mg_centered_rmsnorm_exact / mg_centered_rmsnorm_res_add_exact + quant_rows (whole scratch,
+//     h_inout, BF16 x copy), incl. M % 128 != 0, zero / huge / +Inf / NaN rows, 1 and 2 blocks per thread.
+//   * argument guards (nothing written on rejection), kernel resource audit (33 kernels, localSizeBytes == 0).
 //   * micro-benchmark (skip with --no-bench): MXF4 T = 1 / T = 2 (quantizer + GEMM) vs mg_nvfp4_gemm_prefill
 //     (dequant + per-call-heuristic cuBLASLt) and mg_nvfp4_prefill_cublaslt_cached on the Muse-Glimmer TP=1 / TP=2
 //     shapes [N, K] = [4096, 6656], [19968, 6656], [9984, 6656], [6656, 19968], [6656, 9984], [6656, 2048] x
@@ -374,6 +381,10 @@ void test_cpu() {
     el               = el && !mg_nvfp4_prefill_mxf4_eligible(w);
     w.k              = kMgInterSize;
     el               = el && mg_nvfp4_prefill_mxf4_eligible(w);
+    w.k              = 5u * kMgHiddenSize;  // DFlash-2 drafter fc (wide quantizer)
+    el               = el && mg_nvfp4_prefill_mxf4_eligible(w);
+    w.k              = 5u * kMgHiddenSize / 2u;  // its TP = 2 K shard
+    el               = el && mg_nvfp4_prefill_mxf4_eligible(w);
     w.w              = dummy + 8;
     el               = el && !mg_nvfp4_prefill_mxf4_eligible(w);
     w.w              = dummy;
@@ -383,24 +394,39 @@ void test_cpu() {
     el = el && mg_nvfp4_prefill_mxf4_x_eligible(xd, 6656) && mg_nvfp4_prefill_mxf4_x_eligible(xd, 6656, 6664) &&
          !mg_nvfp4_prefill_mxf4_x_eligible(xd, 6656, 6660) && !mg_nvfp4_prefill_mxf4_x_eligible(xd + 4, 6656) &&
          !mg_nvfp4_prefill_mxf4_x_eligible(xd, 6656, 64) && !mg_nvfp4_prefill_mxf4_x_eligible(xd, 32);
-    report(el, "eligibility predicates (k %% 64, k <= %u incl. K = 19968, w 16 B / s_block 4 B / x 16 B, ldx)", kMgMxf4MaxK);
+    report(el, "eligibility predicates (k %% 64, k <= %u incl. K = 19968 / 33280 / 16640, w 16 B / s_block 4 B / x 16 B, "
+               "ldx)",
+           kMgMxf4MaxK);
+    const bool nk = mg_mxf4_norm_quant_k_ok(64u) && mg_mxf4_norm_quant_k_ok(kMgHiddenSize) &&
+                    mg_mxf4_norm_quant_k_ok(kMgMaxNormDim) && !mg_mxf4_norm_quant_k_ok(0u) &&
+                    !mg_mxf4_norm_quant_k_ok(32u) && !mg_mxf4_norm_quant_k_ok(kMgHiddenSize + 16u) &&
+                    !mg_mxf4_norm_quant_k_ok(kMgMaxNormDim + 64u);
+    report(nk, "fused norm + quant row predicate: 64 <= k <= %u, k %% 64 == 0", kMgMxf4MaxNormK);
 
-    const char* saved = std::getenv(kMgNoMxf4PrefillEnv);
-    std::string saved_v = saved != nullptr ? saved : "";
     struct Case {
         const char* v;
         bool        enabled;
     };
     const Case cases[] = {{nullptr, true}, {"", true}, {"0", true}, {"1", false}, {"true", false}, {"00", false}};
-    bool       env_ok  = true;
-    for (const Case& c : cases) {
-        if (c.v == nullptr) unsetenv(kMgNoMxf4PrefillEnv);
-        else setenv(kMgNoMxf4PrefillEnv, c.v, 1);
-        env_ok = env_ok && mg_nvfp4_prefill_mxf4_enabled() == c.enabled;
+    struct Flag {
+        const char* name;
+        bool (*fn)() noexcept;
+    };
+    const Flag flags[] = {{kMgNoMxf4PrefillEnv, &mg_nvfp4_prefill_mxf4_enabled},
+                          {kMgNoPrefillFusedQuantEnv, &mg_prefill_fused_quant_enabled}};
+    for (const Flag& f : flags) {
+        const char*       saved   = std::getenv(f.name);
+        const std::string saved_v = saved != nullptr ? saved : "";
+        bool              env_ok  = true;
+        for (const Case& c : cases) {
+            if (c.v == nullptr) unsetenv(f.name);
+            else setenv(f.name, c.v, 1);
+            env_ok = env_ok && f.fn() == c.enabled;
+        }
+        if (saved != nullptr) setenv(f.name, saved_v.c_str(), 1);
+        else unsetenv(f.name);
+        report(env_ok, "%s: unset / \"\" / \"0\" => enabled, \"1\" / \"true\" / \"00\" => disabled", f.name);
     }
-    if (saved != nullptr) setenv(kMgNoMxf4PrefillEnv, saved_v.c_str(), 1);
-    else unsetenv(kMgNoMxf4PrefillEnv);
-    report(env_ok, "%s: unset / \"\" / \"0\" => enabled, \"1\" / \"true\" / \"00\" => disabled", kMgNoMxf4PrefillEnv);
 }
 
 // =====================================================================================================================
@@ -683,6 +709,219 @@ void test_cublaslt_cached(cublasLtHandle_t lt) {
 }
 
 // =====================================================================================================================
+// DFlash-2 drafter fc K-split (TP = 2 shard emulation on one device)
+// =====================================================================================================================
+// Host copy of weight columns [c0, c0 + kc) of an NVFP4 [N, K] matrix (E2M1 bytes + E4M3 block scales).
+void slice_w_cols(const uint8_t* w, const uint8_t* sb, uint32_t N, uint32_t K, uint32_t c0, uint32_t kc, uint8_t* w_out,
+                  uint8_t* sb_out) {
+    for (size_t n = 0; n < N; ++n) {
+        std::memcpy(w_out + n * (kc / 2u), w + n * (K / 2u) + c0 / 2u, kc / 2u);
+        std::memcpy(sb_out + n * (kc / 16u), sb + n * (K / 16u) + c0 / 16u, kc / 16u);
+    }
+}
+
+// fc [N, K = 5 x 6656] on 48 rows: full-K GEMM (wide quantizer) and the sum of the two K-half GEMMs (rank r reads
+// x + r * K / 2 with ldx = K, exactly as the K-sharded drafter does) are both within the T = 2 W4A4 tolerance of the
+// W4A16 GEMV reference.
+void test_fc_kshard() {
+    const uint32_t M = 48, N = 256, K = 5u * kMgHiddenSize, Kh = K / 2u, T = 2;
+    DBuf<uint8_t>  w(size_t(N) * K / 2u), sb(size_t(N) * K / 16u);
+    fill_w(w.p, sb.p, N, K, false);
+    DBuf<uint8_t> w0(size_t(N) * Kh / 2u), sb0(size_t(N) * Kh / 16u), w1(size_t(N) * Kh / 2u), sb1(size_t(N) * Kh / 16u);
+    slice_w_cols(w.p, sb.p, N, K, 0u, Kh, w0.p, sb0.p);
+    slice_w_cols(w.p, sb.p, N, K, Kh, Kh, w1.p, sb1.p);
+    DBuf<uint16_t> x(size_t(M) * K);
+    fill_x(x.p, x.n, 1.0);
+    const float         s2 = 0.0173f;
+    const MgNvfp4Weight Wf{w.p, sb.p, s2, N, K};
+    const MgNvfp4Weight W0{w0.p, sb0.p, s2, N, Kh};
+    const MgNvfp4Weight W1{w1.p, sb1.p, s2, N, Kh};
+    DBuf<float>         ref(size_t(M) * N), yf(size_t(M) * N), p0(size_t(M) * N), p1(size_t(M) * N);
+    for (uint32_t r0 = 0; r0 < M; r0 += kMgMaxRows) {
+        const uint32_t R = std::min(kMgMaxRows, M - r0);
+        if (!st_ok(mg_nvfp4_gemv_exact(g_s, x.p + size_t(r0) * K, Wf, ref.p + size_t(r0) * N, DType::F32, R), "gemv ref"))
+            return;
+    }
+    const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, K, T);
+    DBuf<uint8_t>  scr(sbytes);
+    MgMxf4Rows     a{}, a0{}, a1{};
+    if (!st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, K, T, scr.p, sbytes, &a), "quant full K") ||
+        !st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wf, yf.p, DType::F32), "gemm full K") ||
+        !st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, Kh, T, scr.p, sbytes, &a0, K), "quant rank 0") ||
+        !st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a0, W0, p0.p, DType::F32), "gemm rank 0") ||
+        !st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p + Kh, M, Kh, T, scr.p, sbytes, &a1, K), "quant rank 1") ||
+        !st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a1, W1, p1.p, DType::F32), "gemm rank 1") || !sync_ok("fc K-split"))
+        return;
+    Acc af, as;
+    for (size_t i = 0; i < size_t(M) * N; ++i) {
+        af.add(yf.p[i], ref.p[i]);
+        as.add(double(p0.p[i]) + double(p1.p[i]), ref.p[i]);
+    }
+    report(af.rel() <= 0.05 && as.rel() <= 0.05 && af.cosine() >= 0.998 && as.cosine() >= 0.998,
+           "drafter fc K %u (wide quantizer) rel %.4f cos %.6f | K-split 2 x %u (x + r K / 2, ldx K) summed rel %.4f "
+           "cos %.6f (T2 <= 0.05 / >= 0.998)",
+           K, af.rel(), af.cosine(), Kh, as.rel(), as.cosine());
+}
+
+// =====================================================================================================================
+// Fused norm + quant (A') vs the unfused exact norm launch + quant_rows (BITWISE)
+// =====================================================================================================================
+// Edge rows at the top (M > 4): 0 all zero, 1 huge (sum of squares overflows: inv = 0), 2 one +Inf, 3 one NaN.
+void inject_norm_edge_rows(float* xf, uint32_t M, uint32_t K) {
+    if (M <= 4u) return;
+    for (uint32_t k = 0; k < K; ++k) xf[0u * K + k] = 0.0f;
+    for (uint32_t k = 0; k < K; ++k) xf[1u * K + k] = float(g_rng.normal() * 1e30);
+    xf[2u * K + K / 2u] = std::numeric_limits<float>::infinity();
+    xf[3u * K + 7u]     = std::numeric_limits<float>::quiet_NaN();
+}
+
+// mg_rmsnorm_mxf4_quant_rows (and the centered wrapper) == {mg_rmsnorm_exact | mg_centered_rmsnorm_exact}(bf16(x)) +
+// mg_nvfp4_prefill_mxf4_quant_rows, bitwise: the whole scratch (both paths start from the same stale fill, so untouched
+// alignment gaps compare equal too), the layout and the optional BF16 copy.
+void test_fused_norm_quant(uint32_t M, uint32_t K, uint32_t T, bool x_f32, bool centered) {
+    const float    eps = centered ? kMgRmsEps : 1e-6f;
+    DBuf<uint16_t> w(K), xb(size_t(M) * K), xn(size_t(M) * K), xo(size_t(M) * K);
+    DBuf<float>    xf(size_t(M) * K);
+    for (uint32_t k = 0; k < K; ++k) w.p[k] = f2bf(float(g_rng.normal() * 0.3));
+    for (size_t i = 0; i < xf.n; ++i) xf.p[i] = float(g_rng.normal() * 2.5);
+    inject_norm_edge_rows(xf.p, M, K);
+    for (size_t i = 0; i < xf.n; ++i) xb.p[i] = f2bf(xf.p[i]);  // == the fused launcher's F32 -> BF16 first rule
+    std::memset(xo.p, 0xEE, xo.bytes());
+    const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, K, T);
+    DBuf<uint8_t>  s_ref(sbytes), s_fu(sbytes), s_fu2(sbytes);
+    for (DBuf<uint8_t>* b : {&s_ref, &s_fu, &s_fu2}) std::memset(b->p, 0xCD, b->bytes());
+    MgMxf4Rows   ar{}, af{}, af2{};
+    const DType  dt = x_f32 ? DType::F32 : DType::BF16;
+    const void*  xin = x_f32 ? static_cast<const void*>(xf.p) : static_cast<const void*>(xb.p);
+    const Status sn  = centered ? mg_centered_rmsnorm_exact(g_s, xb.p, w.p, xn.p, M, K, eps)
+                                : mg_rmsnorm_exact(g_s, xb.p, w.p, xn.p, M, K, eps);
+    if (!st_ok(sn, "unfused norm") ||
+        !st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, xn.p, M, K, T, s_ref.p, sbytes, &ar), "unfused quant") ||
+        !st_ok(mg_rmsnorm_mxf4_quant_rows(g_s, xin, dt, w.p, eps, centered, M, K, T, s_fu.p, sbytes, &af, xo.p),
+               "fused norm + quant"))
+        return;
+    const Status s2 = (centered && !x_f32)
+                          ? mg_centered_rmsnorm_mxf4_quant_rows(g_s, xb.p, w.p, M, K, eps, T, s_fu2.p, sbytes, &af2)
+                          : mg_rmsnorm_mxf4_quant_rows(g_s, xin, dt, w.p, eps, centered, M, K, T, s_fu2.p, sbytes, &af2);
+    if (!st_ok(s2, "fused norm + quant (no BF16 copy)") || !sync_ok("fused norm + quant")) return;
+    const bool lay = af.layout.total == ar.layout.total && af.layout.rows_padded == ar.layout.rows_padded &&
+                     af.layout.q_row_bytes == ar.layout.q_row_bytes && af.layout.terms == ar.layout.terms &&
+                     af2.layout.total == ar.layout.total && af.scratch == s_fu.p && af2.scratch == s_fu2.p;
+    const bool scr  = std::memcmp(s_ref.p, s_fu.p, sbytes) == 0 && std::memcmp(s_ref.p, s_fu2.p, sbytes) == 0;
+    const bool copy = std::memcmp(xn.p, xo.p, xn.bytes()) == 0;
+    report(lay && scr && copy,
+           "fused %s norm + quant M %u K %u T %u (%s x%s): scratch %s, BF16 copy %s, layout %s (BITWISE == unfused)",
+           centered ? "centered" : "standard", M, K, T, x_f32 ? "F32" : "BF16", M > 4u ? ", zero / huge / Inf / NaN rows" : "",
+           scr ? "==" : "DIFFERS", copy ? "==" : "DIFFERS", lay ? "ok" : "BAD");
+}
+
+// mg_post_norm_res_add_norm_mxf4_quant_rows (and the next-norm alias) == mg_centered_rmsnorm_res_add_exact(next_w) +
+// quant_rows, bitwise: h_inout, the BF16 next-norm output and the whole scratch.
+void test_fused_res_norm_quant(uint32_t M, uint32_t K, uint32_t T, bool o_f32, bool next_centered) {
+    const float    peps = kMgPostNormEps, eps = kMgRmsEps;
+    DBuf<uint16_t> pw(K), nw(K), ob(size_t(M) * K), h_ref(size_t(M) * K), h_fu(size_t(M) * K), h_fu2(size_t(M) * K);
+    DBuf<uint16_t> xn(size_t(M) * K), xo(size_t(M) * K);
+    DBuf<float>    of(size_t(M) * K);
+    for (uint32_t k = 0; k < K; ++k) {
+        pw.p[k] = f2bf(float(g_rng.normal() * 0.2));
+        nw.p[k] = f2bf(float(g_rng.normal() * 0.2 + (next_centered ? 0.0 : 1.0)));
+    }
+    for (size_t i = 0; i < of.n; ++i) of.p[i] = float(g_rng.normal() * 0.8);
+    inject_norm_edge_rows(of.p, M, K);
+    for (size_t i = 0; i < of.n; ++i) ob.p[i] = f2bf(of.p[i]);
+    fill_x(h_ref.p, h_ref.n, 3.0);
+    std::memcpy(h_fu.p, h_ref.p, h_ref.bytes());
+    std::memcpy(h_fu2.p, h_ref.p, h_ref.bytes());
+    std::memset(xo.p, 0xEE, xo.bytes());
+    const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, K, T);
+    DBuf<uint8_t>  s_ref(sbytes), s_fu(sbytes), s_fu2(sbytes);
+    for (DBuf<uint8_t>* b : {&s_ref, &s_fu, &s_fu2}) std::memset(b->p, 0xCD, b->bytes());
+    MgMxf4Rows  ar{}, af{}, af2{};
+    const DType dt = o_f32 ? DType::F32 : DType::BF16;
+    const void* oin = o_f32 ? static_cast<const void*>(of.p) : static_cast<const void*>(ob.p);
+    if (!st_ok(mg_centered_rmsnorm_res_add_exact(g_s, oin, dt, pw.p, h_ref.p, M, K, peps, nw.p, xn.p, eps, next_centered),
+               "unfused res add + next norm") ||
+        !st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, xn.p, M, K, T, s_ref.p, sbytes, &ar), "unfused quant") ||
+        !st_ok(mg_post_norm_res_add_norm_mxf4_quant_rows(g_s, oin, dt, pw.p, h_fu.p, nw.p, M, K, peps, eps, next_centered,
+                                                         T, s_fu.p, sbytes, &af, xo.p),
+               "fused res add + norm + quant") ||
+        !st_ok(mg_post_norm_res_add_next_norm_mxf4_quant_rows(g_s, oin, dt, pw.p, h_fu2.p, nw.p, M, K, peps, eps,
+                                                              next_centered, T, s_fu2.p, sbytes, &af2),
+               "fused (alias, no BF16 copy)") ||
+        !sync_ok("fused res add + norm + quant"))
+        return;
+    const bool h_ok = std::memcmp(h_ref.p, h_fu.p, h_ref.bytes()) == 0 && std::memcmp(h_ref.p, h_fu2.p, h_ref.bytes()) == 0;
+    const bool scr  = std::memcmp(s_ref.p, s_fu.p, sbytes) == 0 && std::memcmp(s_ref.p, s_fu2.p, sbytes) == 0;
+    const bool copy = std::memcmp(xn.p, xo.p, xn.bytes()) == 0;
+    const bool lay  = af.layout.total == ar.layout.total && af2.layout.total == ar.layout.total &&
+                      af.layout.rows_padded == ar.layout.rows_padded;
+    report(h_ok && scr && copy && lay,
+           "fused post-norm res add + %s next norm + quant M %u K %u T %u (%s o): h %s, scratch %s, BF16 copy %s "
+           "(BITWISE == unfused)",
+           next_centered ? "centered" : "standard", M, K, T, o_f32 ? "F32" : "BF16", h_ok ? "==" : "DIFFERS",
+           scr ? "==" : "DIFFERS", copy ? "==" : "DIFFERS");
+}
+
+// Argument guards of (A'): nothing enqueued on rejection (h / x copy / scratch untouched).
+void test_fused_guards() {
+    const uint32_t M = 8, K = 256, T = 2;
+    DBuf<uint16_t> x(size_t(M) * K + 64u), w(K), h(size_t(M) * K), xo(size_t(M) * K + 16u);
+    fill_x(x.p, x.n, 1.0);
+    fill_x(w.p, w.n, 0.1);
+    fill_x(h.p, h.n, 1.0);
+    std::vector<uint16_t> h0(h.p, h.p + h.n);
+    std::memset(xo.p, 0xEE, xo.bytes());
+    const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, K, T);
+    DBuf<uint8_t>  scr(sbytes + 256u);
+    std::memset(scr.p, 0xCD, scr.bytes());
+    MgMxf4Rows a{};
+    auto       code = [](const Status& s) { return s.code; };
+    auto       norm = [&](const void* xp, DType dt, const uint16_t* wp, uint32_t rows, uint32_t k, uint32_t terms,
+                    void* sp, uint64_t sb, MgMxf4Rows* out, uint16_t* xop) {
+        return code(mg_rmsnorm_mxf4_quant_rows(g_s, xp, dt, wp, kMgRmsEps, true, rows, k, terms, sp, sb, out, xop));
+    };
+    auto res = [&](const void* op, uint16_t* hp, const uint16_t* nwp, uint32_t k, void* sp, uint16_t* xop) {
+        return code(mg_post_norm_res_add_norm_mxf4_quant_rows(g_s, op, DType::BF16, w.p, hp, nwp, M, k, kMgPostNormEps,
+                                                              kMgRmsEps, true, T, sp, sbytes, &a, xop));
+    };
+    bool ok = true;
+    ok = ok && norm(x.p, DType::BF16, w.p, 0u, K, T, scr.p, sbytes, &a, nullptr) == ErrorCode::Ok && a.layout.rows == 0u;
+    ok = ok && norm(x.p, DType::BF16, w.p, M, K, 3u, scr.p, sbytes, &a, nullptr) == ErrorCode::InvalidArgument;
+    ok = ok && norm(x.p, DType::BF16, w.p, M, K, T, scr.p, sbytes, nullptr, nullptr) == ErrorCode::InvalidArgument;
+    ok = ok && norm(x.p, DType::BF16, nullptr, M, K, T, scr.p, sbytes, &a, nullptr) == ErrorCode::InvalidArgument;
+    ok = ok && norm(x.p, DType::BF16, w.p, kMgMaxPrefillRows + 1u, K, T, scr.p, sbytes, &a, nullptr) ==
+                   ErrorCode::InvalidArgument;
+    ok = ok && norm(x.p, DType::BF16, w.p, M, K, T, scr.p, sbytes - 1u, &a, nullptr) == ErrorCode::InvalidArgument;
+    ok = ok && norm(x.p, DType::BF16, w.p, M, K, T, scr.p + 8, sbytes, &a, nullptr) == ErrorCode::InvalidArgument;
+    ok = ok && norm(x.p + 1, DType::BF16, w.p, M, K, T, scr.p, sbytes, &a, nullptr) == ErrorCode::InvalidArgument;
+    ok = ok && norm(x.p, DType::BF16, w.p, M, K, T, scr.p, sbytes, &a, xo.p + 1) == ErrorCode::InvalidArgument;
+    ok = ok && norm(x.p, DType::BF16, w.p, M, K, T, scr.p, sbytes, &a, x.p) == ErrorCode::InvalidArgument;  // x copy == x
+    ok = ok && norm(x.p, DType::BF16, w.p, M, K, T, x.p, sbytes, &a, nullptr) != ErrorCode::Ok;  // scratch overlaps x
+    ok = ok && norm(x.p, DType::F16, w.p, M, K, T, scr.p, sbytes, &a, nullptr) == ErrorCode::Unsupported;
+    ok = ok && norm(x.p, DType::BF16, w.p, M, K + 16u, T, scr.p, sbytes * 2u, &a, nullptr) == ErrorCode::Unsupported;
+    ok = ok && norm(x.p, DType::BF16, w.p, 1u, kMgMaxNormDim + 64u, T, scr.p, sbytes, &a, nullptr) == ErrorCode::Unsupported;
+    report(ok, "mg_rmsnorm_mxf4_quant_rows guards: rows 0 Ok; terms 3 / null out / null w / rows > max / small or "
+               "misaligned scratch / misaligned x / misaligned or aliasing BF16 copy => InvalidArgument; F16 / K %% 64 / "
+               "K > 8192 => Unsupported");
+    bool rok = true;
+    rok = rok && res(x.p, nullptr, w.p, K, scr.p, nullptr) == ErrorCode::InvalidArgument;     // null h
+    rok = rok && res(x.p, h.p, nullptr, K, scr.p, nullptr) == ErrorCode::InvalidArgument;     // null next_w
+    rok = rok && res(h.p, h.p, w.p, K, scr.p, nullptr) == ErrorCode::InvalidArgument;         // o aliases h
+    rok = rok && res(x.p, h.p, w.p, K, scr.p, h.p) == ErrorCode::InvalidArgument;             // copy aliases h
+    rok = rok && res(x.p, h.p, w.p, K, h.p, nullptr) == ErrorCode::InvalidArgument;           // scratch overlaps h
+    rok = rok && res(x.p, h.p, w.p, K + 16u, scr.p, nullptr) == ErrorCode::Unsupported;       // K % 64
+    rok = rok && sync_ok("fused guards");
+    uint64_t touched = 0;
+    for (size_t i = 0; i < h.n; ++i) touched += h.p[i] != h0[i];
+    for (size_t i = 0; i < xo.n; ++i) touched += xo.p[i] != 0xEEEEu;
+    for (size_t i = 0; i < scr.n; ++i) touched += scr.p[i] != 0xCDu;
+    report(rok && touched == 0u,
+           "mg_post_norm_res_add_norm_mxf4_quant_rows guards: null h / next_w, o / BF16 copy / scratch aliasing h => "
+           "InvalidArgument, K %% 64 => Unsupported; h / copy / scratch untouched (%" PRIu64 " touched)",
+           touched);
+}
+
+// =====================================================================================================================
 // Guards + resource audit
 // =====================================================================================================================
 void test_guards() {
@@ -875,6 +1114,8 @@ int main(int argc, char** argv) {
         test_gemm_case(70, 136, kMgInterSize, T, true, 5);  // K 19968: 512-thread quantizer variant
     }
     test_gemm_case(64, 2056, 9984, 2, false, 11);
+    for (uint32_t T = 1; T <= 2; ++T) test_gemm_case(40, 136, 5u * kMgHiddenSize, T, true, 9);  // wide quantizer
+    test_gemm_case(130, 64, kMgMxf4MaxK, 2, false, 37);  // largest K (wide), M tail across a 128-row tile
     test_nonfinite_isolation();
     test_quant_once_reuse();
     test_subnormal_scales();
@@ -883,6 +1124,25 @@ int main(int argc, char** argv) {
     test_accuracy_vs_gemv(64, 512, kMgHiddenSize);
     test_accuracy_vs_gemv(40, 256, 9984);
     test_accuracy_vs_gemv(33, 128, 2048);
+    test_fc_kshard();
+
+    section("fused norm + quant (A') vs unfused norm + quant_rows (BITWISE)");
+    // (M, K, T, F32 x, centered): 1 / 2 blocks per thread (K <= 4096 / > 4096), M % 128 != 0, edge rows at M > 4.
+    test_fused_norm_quant(1, 64, 1, false, true);
+    test_fused_norm_quant(37, 2048, 2, true, false);
+    test_fused_norm_quant(65, 4096, 2, false, false);
+    test_fused_norm_quant(40, 4160, 1, false, true);
+    test_fused_norm_quant(130, kMgHiddenSize, 2, false, true);
+    test_fused_norm_quant(130, kMgHiddenSize, 1, true, true);
+    test_fused_norm_quant(33, kMgHiddenSize, 2, true, false);  // DFlash-2 hidden_norm of a TP = 2 FP32 fc sum
+    test_fused_norm_quant(17, kMgMaxNormDim, 2, true, false);
+    // (M, K, T, F32 o, next centered)
+    test_fused_res_norm_quant(1, 64, 2, false, true);
+    test_fused_res_norm_quant(37, kMgHiddenSize, 2, true, true);
+    test_fused_res_norm_quant(130, kMgHiddenSize, 1, false, false);
+    test_fused_res_norm_quant(20, 4096, 1, true, false);
+    test_fused_res_norm_quant(33, kMgMaxNormDim, 2, false, true);
+    test_fused_guards();
 
     section("cuBLASLt cached fallback");
     cublasLtHandle_t lt = nullptr;

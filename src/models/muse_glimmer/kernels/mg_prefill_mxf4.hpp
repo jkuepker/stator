@@ -11,7 +11,10 @@
 // __CUDA_ARCH__ >= 1200 (sm_120a / sm_121a), other archs trap and the host gate (CC >= 12.0) never launches them)
 // -------------------------------------------------------------------------------------------------------------------
 //   (A) mg_nvfp4_prefill_mxf4_quant_rows -> mg_nvfp4_mxf4_quant_kernel<T, threads, blocks/thread>: ONE CTA per padded
-//       row, ONE DRAM read of the BF16 row (register resident: K <= kMgMxf4MaxK = 512 threads x 3 blocks x 16), then
+//       row, ONE DRAM read of the BF16 row (register resident: K <= kMgMxf4MaxRegK = 512 threads x 3 blocks x 16;
+//       kMgMxf4MaxRegK < K <= kMgMxf4MaxK => mg_nvfp4_mxf4_quant_wide_kernel<T>: 256 threads loop over the row, max
+//       pass + quantization pass re-reading the row from L2 — e.g. the DFlash-2 drafter fc, K = 5 x 6656 = 33280;
+//       bitwise the same scratch as the register-resident variants would produce), then
 //       T (= 1 | 2) residual E2M1 + UE4M3 block-16 terms:
 //         amax   = max_k |x[k]|                     (integer max of the |x| bit patterns: ftz-immune; Inf / NaN => Inf)
 //         s_row  = 2^e, e = max(-126, ceil(log2(amax)) - 10)   (amax / s_row in (512, 1024] unless clamped; 0 for an
@@ -46,6 +49,15 @@
 //       on activation row r (row-prefix invariant: an M-row call == the first rows of a larger call, bitwise).
 //       Auto selection: occupancy-aware makespan model (cudaOccupancyMaxActiveBlocksPerMultiprocessor, cached per
 //       device), calibrated on GB10 like qw4_nvfp4_dense_mma_v23.
+//   (A') Fused norm + quantizer (ONE launch, the normalised BF16 activation never round-trips DRAM unless asked for):
+//       mg_rmsnorm_mxf4_quant_rows -> mg_nvfp4_mxf4_norm_quant_kernel<T, blocks/thread> and
+//       mg_post_norm_res_add_norm_mxf4_quant_rows -> mg_nvfp4_mxf4_res_norm_quant_kernel<T, blocks/thread>: 256 threads
+//       per padded row, the row staged in SMEM as FP32, the RMS sum of squares in EXACTLY the order of mg_exact.cu
+//       (thread t: i = t, t + 256, ... fma.rn; warp xor butterfly 16 .. 1 add.rn; 8 warp partials summed in order;
+//       inv = div.rn(1, sqrt.rn(add.rn(div.rn(ss, dim), eps)))), the normalised value rounded to BF16 (RNE) and then
+//       quantized by the SAME per-block code as (A). => BITWISE identical to the unfused mg_rmsnorm_exact /
+//       mg_centered_rmsnorm_exact / mg_centered_rmsnorm_res_add_exact launch followed by
+//       mg_nvfp4_prefill_mxf4_quant_rows (scratch, h_inout and the optional BF16 x copy).
 //   (C) mg_nvfp4_prefill_cublaslt_cached: exact NVFP4 -> BF16 weight dequant tile + cuBLASLt BF16 x BF16 -> FP32
 //       matmul (alpha = scalar_scale) — the SAME math as mg_nvfp4_gemm_prefill (mg_mma.cu), but the matmul descriptors,
 //       layouts and heuristic algo are cached per (handle, device, shape, ld, dtype, alignment, workspace) in a
@@ -75,6 +87,9 @@
 //   STATOR_NO_MG_MXF4_PREFILL (kMgNoMxf4PrefillEnv): any value but unset / "" / "0" disables. The launchers NEVER read
 //   the environment (no getenv in the hot path): callers latch mg_nvfp4_prefill_mxf4_enabled() ONCE at engine init
 //   and route to mg_nvfp4_gemm_prefill / mg_nvfp4_prefill_cublaslt_cached when it is false.
+//   STATOR_NO_MG_PREFILL_FUSED_QUANT (kMgNoPrefillFusedQuantEnv): same rule; callers latch
+//   mg_prefill_fused_quant_enabled() ONCE and use the unfused norm launch + mg_nvfp4_prefill_mxf4_quant_rows instead
+//   of (A') when it is false (bitwise the same results — the flag only exists to isolate the fused kernels).
 //
 // -------------------------------------------------------------------------------------------------------------------
 // Scratch layout (one device buffer, 16 B aligned; mg_nvfp4_prefill_mxf4_layout(rows, k, T))
@@ -97,14 +112,21 @@
 namespace stator::muse_glimmer::kernels {
 
 inline constexpr const char* kMgNoMxf4PrefillEnv = "STATOR_NO_MG_MXF4_PREFILL";  // rollback flag
+inline constexpr const char* kMgNoPrefillFusedQuantEnv = "STATOR_NO_MG_PREFILL_FUSED_QUANT";  // rollback flag of (A')
 inline constexpr uint32_t    kMgMxf4DefaultTerms = 2;      // T = 2: exact-FMA residual term (high accuracy)
 inline constexpr uint32_t    kMgMxf4MaxTerms     = 2;
 inline constexpr uint32_t    kMgMxf4NumTileCfgs  = 3;      // BM 128 | 64 | 32
 inline constexpr uint32_t    kMgMxf4RowAlign     = 128;    // rows_padded multiple (largest BM)
 inline constexpr uint32_t    kMgMxf4KAlign       = 64;     // k % 64 == 0 (one m16n8k64 k-tile)
-inline constexpr uint32_t    kMgMxf4MaxK         = 24576;  // register-resident 1-pass quantizer: 512 thr x 3 x 16
+inline constexpr uint32_t    kMgMxf4MaxRegK      = 24576;  // register-resident 1-pass quantizer: 512 thr x 3 x 16
+inline constexpr uint32_t    kMgMxf4MaxK         = 49152;  // looping (L2 re-read) quantizer beyond kMgMxf4MaxRegK
 inline constexpr uint32_t    kMgMxf4BN           = 128;    // weight rows per CTA
-static_assert(kMgMxf4MaxK >= kMgInterSize, "TP=1 down_proj (K = 19968) must be MXF4-eligible");
+inline constexpr uint32_t    kMgMxf4NormThreads  = 256;    // fused norm + quant CTA (== mg_exact.cu norm order)
+inline constexpr uint32_t    kMgMxf4MaxNormK     = 8192;   // fused norm + quant row limit (== kMgMaxNormDim)
+static_assert(kMgMxf4MaxRegK >= kMgInterSize, "TP=1 down_proj (K = 19968) must use the 1-pass quantizer");
+static_assert(kMgMxf4MaxK >= 5u * kMgHiddenSize, "DFlash-2 drafter fc (K = 5 x 6656 = 33280) must be MXF4-eligible");
+static_assert(kMgMxf4MaxK % kMgMxf4KAlign == 0u && kMgMxf4MaxRegK % kMgMxf4KAlign == 0u, "k-tile multiples");
+static_assert(kMgMxf4MaxNormK == kMgMaxNormDim && kMgMxf4MaxNormK <= kMgMxf4MaxRegK, "fused norm row limit");
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Scratch layout (pure arithmetic; tests decode the quantized activations with it)
@@ -199,6 +221,9 @@ static_assert(std::is_trivially_copyable_v<MgMxf4Rows>, "MgMxf4Rows must be triv
 // ONCE at init (never per launch).
 bool mg_nvfp4_prefill_mxf4_enabled() noexcept;
 
+// STATOR_NO_MG_PREFILL_FUSED_QUANT: same rule (unset / "" / "0" => fused norm + quant enabled). Call ONCE at init.
+bool mg_prefill_fused_quant_enabled() noexcept;
+
 // Current device has native mxf4nvf4 mma.sync (compute capability >= 12.0)? Hardware property, cached per device id.
 bool mg_nvfp4_prefill_mxf4_device_ok() noexcept;
 
@@ -217,6 +242,11 @@ inline bool mg_nvfp4_prefill_mxf4_x_eligible(const uint16_t* x_bf16, uint32_t k,
     const uintptr_t xa = reinterpret_cast<uintptr_t>(x_bf16);
     return x_bf16 != nullptr && k >= kMgMxf4KAlign && k % kMgMxf4KAlign == 0u && k <= kMgMxf4MaxK && lx >= k &&
            lx % 8u == 0u && (xa & 15u) == 0u;
+}
+
+// Row-width requirement of the fused norm + quant launchers (A'): 64 <= k <= kMgMxf4MaxNormK, k % 64 == 0.
+constexpr bool mg_mxf4_norm_quant_k_ok(uint32_t k) noexcept {
+    return k >= kMgMxf4KAlign && k % kMgMxf4KAlign == 0u && k <= kMgMxf4MaxNormK;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -242,6 +272,64 @@ Status mg_nvfp4_prefill_mxf4_quant_rows(cudaStream_t stream, const uint16_t* x_b
 Status mg_nvfp4_prefill_mxf4_gemm(cudaStream_t stream, const MgMxf4Rows& a, const MgNvfp4Weight& w, void* out,
                                   DType out_dtype, uint32_t ldo = 0, int tile_cfg = -1);
 
+// ---- (A') fused norm + quant (ONE launch each; dense rows: x / h / x_bf16_out have row stride k) ----------------------
+// RMSNorm(x) -> BF16 -> MXF4 activation rows:
+//   xb[r, i]  = x_dtype == BF16 ? x[r, i] : bf16_rne(x[r, i])     (an F32 x — e.g. a TP = 2 FP32 AllReduce sum — is
+//                                                                  rounded to BF16 FIRST, == the TP = 1 BF16 output)
+//   y[r, i]   = bf16((float(xb) * (1 / sqrt(mean(float(xb)^2) + eps))) * (centered ? (1 + float(w)) : float(w)))
+//   *out      = mg_nvfp4_prefill_mxf4_quant_rows(y, rows, k, terms)      (bitwise, incl. padded rows / NaN rows)
+//   x_bf16_out (optional, may be nullptr) = y — e.g. for a cuBLASLt fallback consumer or a tap.
+// == mg_centered_rmsnorm_exact (centered) / mg_rmsnorm_exact (!centered) of xb, then quant_rows — BITWISE.
+//   x BF16 / F32 [rows, k] (4-byte aligned), w_bf16 [k] (any 2-byte alignment), x_bf16_out 16-byte aligned [rows, k].
+//   scratch >= mg_nvfp4_prefill_mxf4_layout(rows, k, terms).total, 16 B aligned; scratch / x / x_bf16_out pairwise
+//   disjoint.
+//   InvalidArgument: null out / x / w / scratch, terms not 1 | 2, rows > kMgMaxPrefillRows, scratch too small /
+//                    misaligned, x misaligned, x_bf16_out misaligned, overlaps.
+//   Unsupported    : !mg_mxf4_norm_quant_k_ok(k), x_dtype not BF16 / F32, device < sm_120.
+Status mg_rmsnorm_mxf4_quant_rows(cudaStream_t stream, const void* x, DType x_dtype, const uint16_t* w_bf16, float eps,
+                                  bool centered, uint32_t rows, uint32_t k, uint32_t terms, void* scratch,
+                                  uint64_t scratch_bytes, MgMxf4Rows* out, uint16_t* x_bf16_out = nullptr);
+
+// Centered (Gemma-style, 1 + w) input_layernorm / pre_feedforward_layernorm + quant: == mg_centered_rmsnorm_exact(x ->
+// x_norm) + mg_nvfp4_prefill_mxf4_quant_rows(x_norm), BITWISE. Replaces the first-layer norm launch of a prefill chunk.
+inline Status mg_centered_rmsnorm_mxf4_quant_rows(cudaStream_t stream, const uint16_t* x_bf16, const uint16_t* w_bf16,
+                                                  uint32_t rows, uint32_t k, float eps, uint32_t terms, void* scratch,
+                                                  uint64_t scratch_bytes, MgMxf4Rows* out,
+                                                  uint16_t* x_bf16_out = nullptr) {
+    return mg_rmsnorm_mxf4_quant_rows(stream, x_bf16, DType::BF16, w_bf16, eps, true, rows, k, terms, scratch,
+                                      scratch_bytes, out, x_bf16_out);
+}
+
+// Post-sublayer residual + next norm + quant (the prefill twin of mg_centered_rmsnorm_res_add_exact with next_w):
+//   n          = bf16(CenteredRMSNorm(o, post_w, post_eps))        (o BF16 or F32 read AS-IS, == the exact launcher)
+//   h_inout    = bf16(float(h) + float(n))                          (written back)
+//   y          = bf16(next norm of the BF16 h: centered (1 + next_w) when next_centered, else standard (x * next_w),
+//                with next_eps)
+//   *out       = quant_rows(y, rows, k, terms); x_bf16_out (optional) = y.
+// == mg_centered_rmsnorm_res_add_exact(o, o_dtype, post_w, h, rows, k, post_eps, next_w, y, next_eps, next_centered)
+// followed by mg_nvfp4_prefill_mxf4_quant_rows(y) — BITWISE (h_inout, y and the scratch).
+//   o [rows, k] BF16 / F32 (4-byte aligned), h_inout BF16 [rows, k] (4-byte aligned), post_w / next_w [k]; o, h_inout,
+//   x_bf16_out (16-byte aligned) and scratch pairwise disjoint. Padded rows never touch h_inout / x_bf16_out.
+//   Errors as mg_rmsnorm_mxf4_quant_rows (null h_inout / post_w / next_w => InvalidArgument).
+Status mg_post_norm_res_add_norm_mxf4_quant_rows(cudaStream_t stream, const void* o, DType o_dtype,
+                                                 const uint16_t* post_w_bf16, uint16_t* h_inout_bf16,
+                                                 const uint16_t* next_w_bf16, uint32_t rows, uint32_t k, float post_eps,
+                                                 float next_eps, bool next_centered, uint32_t terms, void* scratch,
+                                                 uint64_t scratch_bytes, MgMxf4Rows* out,
+                                                 uint16_t* x_bf16_out = nullptr);
+
+// Alias (same contract) under the "next norm" name used by the wiring plan.
+inline Status mg_post_norm_res_add_next_norm_mxf4_quant_rows(cudaStream_t stream, const void* o, DType o_dtype,
+                                                             const uint16_t* post_w_bf16, uint16_t* h_inout_bf16,
+                                                             const uint16_t* next_w_bf16, uint32_t rows, uint32_t k,
+                                                             float post_eps, float next_eps, bool next_centered,
+                                                             uint32_t terms, void* scratch, uint64_t scratch_bytes,
+                                                             MgMxf4Rows* out, uint16_t* x_bf16_out = nullptr) {
+    return mg_post_norm_res_add_norm_mxf4_quant_rows(stream, o, o_dtype, post_w_bf16, h_inout_bf16, next_w_bf16, rows,
+                                                     k, post_eps, next_eps, next_centered, terms, scratch,
+                                                     scratch_bytes, out, x_bf16_out);
+}
+
 // Convenience: quant_rows + gemm (2 launches). Prefer quantizing once and calling the GEMM per projection.
 Status mg_nvfp4_prefill_mxf4(cudaStream_t stream, const uint16_t* x_bf16, const MgNvfp4Weight& w, void* out,
                              DType out_dtype, uint32_t rows, uint32_t terms, void* scratch, uint64_t scratch_bytes,
@@ -265,9 +353,10 @@ Status mg_nvfp4_prefill_cublaslt_cached(cudaStream_t stream, void* cublaslt_hand
 // cuBLASLt plan cache counters (monotonic since process start) and current entry count. Any pointer may be null.
 void mg_nvfp4_prefill_cublaslt_cache_stats(uint64_t* hits, uint64_t* misses, uint64_t* entries) noexcept;
 
-// Test-only resource audit over every instantiated kernel of mg_prefill_mxf4.cu (2 x 5 quantizers + 3 x 2 x 2 GEMMs
-// + 1 dequant = 23): max localSizeBytes (must be 0), max numRegs, number of kernels inspected.
-inline constexpr uint32_t kMgMxf4NumKernels = 23;
+// Test-only resource audit over every instantiated kernel of mg_prefill_mxf4.cu (2 x 5 register-resident quantizers +
+// 2 wide quantizers + 3 x 2 x 2 GEMMs + 1 dequant + 2 x 2 x 2 fused norm + quant = 33): max localSizeBytes (must be 0),
+// max numRegs, number of kernels inspected.
+inline constexpr uint32_t kMgMxf4NumKernels = 33;
 Status mg_prefill_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
 
 }  // namespace stator::muse_glimmer::kernels

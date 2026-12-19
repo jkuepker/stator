@@ -9,7 +9,9 @@
 // Design = qw4_nvfp4_dense_mma_v23 (Qwen4 v0.23 W4A4_DENSE, GB10-calibrated) restricted to the Plain epilogue, with:
 //   * an ftz-immune row scale (integer |x| max, exponent arithmetic clamped so s_row and 1 / s_row are normal),
 //   * correctly rounded block quotients (div.rn) and exact residuals (fma.rn),
-//   * a 512-thread quantizer variant (K <= 24576: TP=1 down_proj K = 19968),
+//   * a 512-thread quantizer variant (K <= 24576: TP=1 down_proj K = 19968) and a looping 256-thread "wide" variant
+//     (K <= 49152: the DFlash-2 drafter fc, K = 33280),
+//   * fused RMSNorm / post-norm residual + next norm -> quantizer kernels (bitwise == the mg_exact.cu norm + quant),
 //   * any N (B rows >= n are zero-filled, per-element output guards), F32 / BF16 output with ldo, scalar_scale epilogue.
 //
 // Fragment / scale operand map of mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64 (gid = lane / 4,
@@ -110,6 +112,20 @@ struct MgxGemmParams {
     uint32_t       out_pair;  // 1 => out + r * ldo + c (c even) is aligned for a 2-element store
 };
 
+// Fused norm + quant (A'). q.x / q.ldx are unused (the activation is produced in SMEM); q.k == row width == norm dim.
+struct MgxNormQuantParams {
+    MgxQuantParams  q;
+    const void*     x;         // norm input (norm kernel) / sub-layer output o (res kernel), [rows, k], dense
+    const uint16_t* w;         // norm weight (norm kernel) / post-norm weight, always centered (res kernel)
+    uint16_t*       h;         // res kernel: residual stream [rows, k], updated in place
+    const uint16_t* next_w;    // res kernel: next norm weight
+    uint16_t*       x_out;     // optional BF16 copy of the quantized activation [rows, k] (nullptr => none)
+    float           eps;       // norm eps (norm kernel) / post-norm eps (res kernel)
+    float           next_eps;  // res kernel
+    uint32_t        x_f32;     // 1 => x is F32
+    uint32_t        centered;  // mode of the norm that produces the quantized activation: 1 => (1 + w), 0 => w
+};
+
 // =====================================================================================================================
 // Device helpers (mgx_ prefix, external linkage in a named namespace => unused helpers never warn)
 // =====================================================================================================================
@@ -135,6 +151,17 @@ __device__ __forceinline__ float mgx_fma_rn(float a, float b, float c) {
     asm("fma.rn.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c));
     return d;
 }
+__device__ __forceinline__ float mgx_add_rn(float a, float b) {
+    float d;
+    asm("add.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+    return d;
+}
+__device__ __forceinline__ float mgx_sqrt_rn(float a) {
+    float d;
+    asm("sqrt.rn.f32 %0, %1;" : "=f"(d) : "f"(a));
+    return d;
+}
+__device__ __forceinline__ float mgx_bf2f(uint32_t b) { return __uint_as_float((b & 0xFFFFu) << 16); }
 // FP32 -> BF16 bits, round-to-nearest-even, NaN quietened (== mg_mma.cu / mg_exact.cu f2bf).
 __device__ __forceinline__ uint32_t mgx_f2bf(float f) {
     uint32_t u = __float_as_uint(f);
@@ -292,8 +319,107 @@ __device__ __forceinline__ void mgx_wait() {
 // (A) Quantizer: one CTA per padded row. Thread t owns the 16-element blocks b = t + i * kThreads (i < kBPT); their
 // BF16 bits stay in registers between the row-max pass and the quantization pass (ONE DRAM read of x). Lanes
 // 4 j .. 4 j + 3 own the 4 blocks of one k-tile, so the k-tile's 4 UE4M3 codes are OR-merged by two xor shuffles
-// into one coalesced 32-bit word store.
+// into one coalesced 32-bit word store. The per-block code (mgx_quant_emit) is shared by every quantizer variant and
+// by the fused norm + quant kernels (A'), so they all produce the same scratch bits for the same BF16 row.
 // =====================================================================================================================
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// Padded row (row >= rows; block-uniform caller branch, no barrier): exact zeros (q = 0, scale words 0, s_row +0).
+template <uint32_t kTerms>
+__device__ __forceinline__ void mgx_quant_zero_row(MgxQuantParams p, uint32_t row, uint32_t tid, uint32_t nthr) {
+    const uint32_t nblk = p.k >> 4;  // multiple of 4
+    const uint32_t nkt  = p.k >> 6;
+    const uint32_t slot = mgx_slot(row);
+    uint8_t* const qrow = p.q + uint64_t(row) * p.q_row;
+    for (uint32_t b = tid; b < nblk; b += nthr) {
+#pragma unroll
+        for (uint32_t t = 0u; t < kTerms; ++t)
+            *reinterpret_cast<uint2*>(qrow + (uint64_t(b >> 2) * kTerms + t) * 32u + (b & 3u) * 8u) = make_uint2(0u, 0u);
+    }
+    for (uint32_t j = tid; j < nkt; j += nthr) {
+#pragma unroll
+        for (uint32_t t = 0u; t < kTerms; ++t) p.s[uint64_t(j) * p.s_kt + t * p.s_term + slot] = 0u;
+    }
+    if (tid == 0u) p.row_scale[row] = 0.0f;
+}
+
+// |BF16| max bits of one 16-element block held as 8 packed BF16 pairs.
+__device__ __forceinline__ uint32_t mgx_absmax_block(uint32_t am, uint4 x0, uint4 x1) {
+    am = mgx_absmax_pair(am, x0.x);
+    am = mgx_absmax_pair(am, x0.y);
+    am = mgx_absmax_pair(am, x0.z);
+    am = mgx_absmax_pair(am, x0.w);
+    am = mgx_absmax_pair(am, x1.x);
+    am = mgx_absmax_pair(am, x1.y);
+    am = mgx_absmax_pair(am, x1.z);
+    return mgx_absmax_pair(am, x1.w);
+}
+
+// Block-wide max of the per-thread |BF16| max bits (red: [kThreads / 32] shared words, written once per kernel).
+template <uint32_t kThreads>
+__device__ __forceinline__ uint32_t mgx_block_max(uint32_t am, uint32_t* red) {
+    am = __reduce_max_sync(0xffffffffu, am);
+    if ((threadIdx.x & 31u) == 0u) red[threadIdx.x >> 5] = am;
+    __syncthreads();
+    uint32_t rmax = red[0];
+#pragma unroll
+    for (uint32_t w = 1u; w < kThreads / 32u; ++w) rmax = rmax > red[w] ? rmax : red[w];
+    return rmax;
+}
+
+// Quantize block b of `row` (BF16 pairs x0 | x1, low half = even element) and store its E2M1 bytes and (lane
+// sub == 0) the OR-merged k-tile scale word. EVERY lane of the warp must call it (shuffles); act = b < nblk (4-aligned
+// lane groups are all active or all inactive since nblk % 4 == 0); inactive lanes pass zeros and store nothing.
+template <uint32_t kTerms>
+__device__ __forceinline__ void mgx_quant_emit(MgxQuantParams p, uint8_t* qrow, uint32_t slot, uint32_t b, bool act,
+                                               uint4 x0, uint4 x1, bool live, float inv_row, uint32_t sub) {
+    const uint32_t wv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+    float          xs[16];
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        xs[2u * j]      = live ? mgx_mul_rn(__uint_as_float(wv[j] << 16), inv_row) : 0.0f;
+        xs[2u * j + 1u] = live ? mgx_mul_rn(__uint_as_float(wv[j] & 0xFFFF0000u), inv_row) : 0.0f;
+    }
+    uint32_t q[kTerms][2];
+    uint32_t sc[kTerms];
+    mgx_quant_block<kTerms>(xs, q, sc);
+    const uint32_t kt = b >> 2;
+#pragma unroll
+    for (uint32_t t = 0u; t < kTerms; ++t) {
+        uint32_t w = (sc[t] & 0xFFu) << (8u * sub);
+        w |= __shfl_xor_sync(0xffffffffu, w, 1);
+        w |= __shfl_xor_sync(0xffffffffu, w, 2);
+        if (act) {
+            *reinterpret_cast<uint2*>(qrow + (uint64_t(kt) * kTerms + t) * 32u + (b & 3u) * 8u) =
+                make_uint2(q[t][0], q[t][1]);
+            if (sub == 0u) p.s[uint64_t(kt) * p.s_kt + t * p.s_term + slot] = w;
+        }
+    }
+}
+
+// Row max -> s_row, then quantize the kBPT register-resident blocks b = tid + i * kThreads and store s_row.
+template <uint32_t kTerms, uint32_t kThreads, uint32_t kBPT>
+__device__ __forceinline__ void mgx_quant_finish(MgxQuantParams p, uint32_t row, uint32_t am,
+                                                 const uint4 (&xr)[kBPT][2], uint32_t* red) {
+    const uint32_t rmax    = mgx_block_max<kThreads>(am, red);
+    float          s_row   = 0.0f;
+    float          inv_row = 0.0f;
+    mgx_row_scale(rmax, &s_row, &inv_row);
+    const bool     live = rmax != 0u && rmax < 0x7F80u;  // finite, non-zero row
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t nblk = p.k >> 4;
+    const uint32_t slot = mgx_slot(row);
+    const uint32_t sub  = tid & 3u;  // == b & 3 (kThreads % 4 == 0)
+    uint8_t* const qrow = p.q + uint64_t(row) * p.q_row;
+    // Registers only. Every lane runs every iteration (the shuffles need the full warp).
+#pragma unroll
+    for (uint32_t i = 0u; i < kBPT; ++i) {
+        const uint32_t b = tid + i * kThreads;
+        mgx_quant_emit<kTerms>(p, qrow, slot, b, b < nblk, xr[i][0], xr[i][1], live, inv_row, sub);
+    }
+    if (tid == 0u) p.row_scale[row] = s_row;
+}
+#endif
+
 template <uint32_t kTerms, uint32_t kThreads, uint32_t kBPT>
 __launch_bounds__(kThreads, (512u / kThreads) > 0u ? (512u / kThreads) : 1u)
 __global__ void mg_nvfp4_mxf4_quant_kernel(MgxQuantParams p) {
@@ -304,29 +430,10 @@ __global__ void mg_nvfp4_mxf4_quant_kernel(MgxQuantParams p) {
     __shared__ uint32_t red[kThreads / 32u];
 
     const uint32_t tid  = threadIdx.x;
-    const uint32_t lane = tid & 31u;
-    const uint32_t warp = tid >> 5;
     const uint32_t row  = blockIdx.x;
     const uint32_t nblk = p.k >> 4;  // multiple of 4
-    const uint32_t nkt  = p.k >> 6;
-    const uint32_t slot = mgx_slot(row);
-    uint8_t* const qrow = p.q + uint64_t(row) * p.q_row;
-    // Block b (k-tile b / 4, quarter b % 4) of term t: (kt * T + t) * 32 + (b % 4) * 8.
-    auto q_at = [qrow](uint32_t b, uint32_t t) -> uint2* {
-        return reinterpret_cast<uint2*>(qrow + (uint64_t(b >> 2) * kTerms + t) * 32u + (b & 3u) * 8u);
-    };
-
     if (row >= p.rows) {
-        // Padded row (block-uniform branch, no barrier below): exact zeros.
-        for (uint32_t b = tid; b < nblk; b += kThreads) {
-#pragma unroll
-            for (uint32_t t = 0u; t < kTerms; ++t) *q_at(b, t) = make_uint2(0u, 0u);
-        }
-        for (uint32_t j = tid; j < nkt; j += kThreads) {
-#pragma unroll
-            for (uint32_t t = 0u; t < kTerms; ++t) p.s[uint64_t(j) * p.s_kt + t * p.s_term + slot] = 0u;
-        }
-        if (tid == 0u) p.row_scale[row] = 0.0f;
+        mgx_quant_zero_row<kTerms>(p, row, tid, kThreads);  // padded row: block-uniform branch, no barrier below
         return;
     }
 
@@ -344,55 +451,236 @@ __global__ void mg_nvfp4_mxf4_quant_kernel(MgxQuantParams p) {
             xr[i][0] = make_uint4(0u, 0u, 0u, 0u);
             xr[i][1] = make_uint4(0u, 0u, 0u, 0u);
         }
-#pragma unroll
-        for (uint32_t h = 0u; h < 2u; ++h) {
-            am = mgx_absmax_pair(am, xr[i][h].x);
-            am = mgx_absmax_pair(am, xr[i][h].y);
-            am = mgx_absmax_pair(am, xr[i][h].z);
-            am = mgx_absmax_pair(am, xr[i][h].w);
-        }
+        am = mgx_absmax_block(am, xr[i][0], xr[i][1]);
     }
-    am = __reduce_max_sync(0xffffffffu, am);
-    if (lane == 0u) red[warp] = am;
-    __syncthreads();
-    uint32_t rmax = red[0];
-#pragma unroll
-    for (uint32_t w = 1u; w < kThreads / 32u; ++w) rmax = rmax > red[w] ? rmax : red[w];
-    float s_row   = 0.0f;
-    float inv_row = 0.0f;
-    mgx_row_scale(rmax, &s_row, &inv_row);
-    const bool live = rmax != 0u && rmax < 0x7F80u;  // finite, non-zero row
+    // Pass 2 (registers only).
+    mgx_quant_finish<kTerms, kThreads, kBPT>(p, row, am, xr, red);
+#else
+    (void)p;
+#if defined(__CUDA_ARCH__)
+    __trap();  // unreachable: the host dispatch is gated on mg_nvfp4_prefill_mxf4_device_ok() (sm_120+)
+#endif
+#endif
+}
 
-    // Pass 2 (registers only). Every lane runs every iteration (the shuffles need the full warp).
-    const uint32_t sub = lane & 3u;  // == b & 3 (kThreads % 4 == 0)
-#pragma unroll
-    for (uint32_t i = 0u; i < kBPT; ++i) {
-        const uint32_t b   = tid + i * kThreads;
-        const bool     act = (b < nblk);  // 4-aligned lane groups are all active or all inactive (nblk % 4 == 0)
-        const uint32_t wv[8] = {xr[i][0].x, xr[i][0].y, xr[i][0].z, xr[i][0].w,
-                                xr[i][1].x, xr[i][1].y, xr[i][1].z, xr[i][1].w};
-        float          xs[16];
-#pragma unroll
-        for (uint32_t j = 0u; j < 8u; ++j) {
-            xs[2u * j]      = live ? mgx_mul_rn(__uint_as_float(wv[j] << 16), inv_row) : 0.0f;
-            xs[2u * j + 1u] = live ? mgx_mul_rn(__uint_as_float(wv[j] & 0xFFFF0000u), inv_row) : 0.0f;
+// Wide rows (kMgMxf4MaxRegK < k <= kMgMxf4MaxK): 256 threads loop over the row. Pass 1 reads x with default caching
+// (one row is <= 96 KiB, so the pass-2 re-read of a resident CTA's row hits L2), pass 2 re-reads each block
+// (evict-first) and quantizes it with the shared per-block code => the same scratch bits a register-resident variant
+// would write. Register-light (no row in registers): no spill risk at any k.
+template <uint32_t kTerms>
+__launch_bounds__(256u, 2u)
+__global__ void mg_nvfp4_mxf4_quant_wide_kernel(MgxQuantParams p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
+    constexpr uint32_t  kThreads = 256u;
+    __shared__ uint32_t red[kThreads / 32u];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t row  = blockIdx.x;
+    const uint32_t nblk = p.k >> 4;  // multiple of 4
+    if (row >= p.rows) {
+        mgx_quant_zero_row<kTerms>(p, row, tid, kThreads);
+        return;
+    }
+    const uint16_t* const xrow = p.x + uint64_t(row) * p.ldx;
+    uint32_t              am   = 0u;
+    for (uint32_t b = tid; b < nblk; b += kThreads) {
+        const uint4 x0 = *reinterpret_cast<const uint4*>(xrow + uint64_t(b) * 16u);
+        const uint4 x1 = *reinterpret_cast<const uint4*>(xrow + uint64_t(b) * 16u + 8u);
+        am             = mgx_absmax_block(am, x0, x1);
+    }
+    const uint32_t rmax    = mgx_block_max<kThreads>(am, red);
+    float          s_row   = 0.0f;
+    float          inv_row = 0.0f;
+    mgx_row_scale(rmax, &s_row, &inv_row);
+    const bool     live = rmax != 0u && rmax < 0x7F80u;
+    const uint32_t slot = mgx_slot(row);
+    const uint32_t sub  = tid & 3u;
+    uint8_t* const qrow = p.q + uint64_t(row) * p.q_row;
+    // Uniform trip count (nblk is block-uniform): every lane runs every iteration (shuffles).
+    for (uint32_t b0 = 0u; b0 < nblk; b0 += kThreads) {
+        const uint32_t b   = b0 + tid;
+        const bool     act = b < nblk;
+        uint4          x0  = make_uint4(0u, 0u, 0u, 0u);
+        uint4          x1  = make_uint4(0u, 0u, 0u, 0u);
+        if (act) {
+            x0 = __ldcs(reinterpret_cast<const uint4*>(xrow + uint64_t(b) * 16u));
+            x1 = __ldcs(reinterpret_cast<const uint4*>(xrow + uint64_t(b) * 16u + 8u));
         }
-        uint32_t q[kTerms][2];
-        uint32_t sc[kTerms];
-        mgx_quant_block<kTerms>(xs, q, sc);
-        const uint32_t kt = b >> 2;
-#pragma unroll
-        for (uint32_t t = 0u; t < kTerms; ++t) {
-            uint32_t w = (sc[t] & 0xFFu) << (8u * sub);
-            w |= __shfl_xor_sync(0xffffffffu, w, 1);
-            w |= __shfl_xor_sync(0xffffffffu, w, 2);
-            if (act) {
-                *q_at(b, t) = make_uint2(q[t][0], q[t][1]);
-                if (sub == 0u) p.s[uint64_t(kt) * p.s_kt + t * p.s_term + slot] = w;
-            }
-        }
+        mgx_quant_emit<kTerms>(p, qrow, slot, b, act, x0, x1, live, inv_row, sub);
     }
     if (tid == 0u) p.row_scale[row] = s_row;
+#else
+    (void)p;
+#if defined(__CUDA_ARCH__)
+    __trap();  // unreachable: the host dispatch is gated on mg_nvfp4_prefill_mxf4_device_ok() (sm_120+)
+#endif
+#endif
+}
+
+// =====================================================================================================================
+// (A') Fused norm + quant: 256 threads per padded row, the row staged in SMEM (FP32), RMS statistics in EXACTLY the
+// order / rounding of mg_exact.cu (row_sumsq + block_sum256 + rms_inv + norm_apply), the normalised value rounded to
+// BF16 (RNE) and handed to the shared quantizer code in registers (thread t owns blocks t, t + 256).
+// =====================================================================================================================
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// == mg_exact.cu row_sumsq + block_sum256 (256 threads): thread t accumulates xs[t], xs[t + 256], ... with fma.rn,
+// warp xor butterfly 16, 8, 4, 2, 1 (add.rn), warp partials 0..7 summed in order. Identical bits in every thread;
+// `red` [8] is safe for back-to-back calls (barrier before the write).
+__device__ __forceinline__ float mgx_row_sumsq256(const float* xs, uint32_t dim, float* red) {
+    float acc = 0.0f;
+    for (uint32_t i = threadIdx.x; i < dim; i += kMgMxf4NormThreads) acc = mgx_fma_rn(xs[i], xs[i], acc);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc = mgx_add_rn(acc, __shfl_xor_sync(0xffffffffu, acc, off));
+    __syncthreads();
+    if ((threadIdx.x & 31u) == 0u) red[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    float s = red[0];
+#pragma unroll
+    for (uint32_t i = 1u; i < kMgMxf4NormThreads / 32u; ++i) s = mgx_add_rn(s, red[i]);
+    return s;
+}
+// == mg_exact.cu rms_inv: 1 / sqrt(ss / dim + eps), every step correctly rounded.
+__device__ __forceinline__ float mgx_rms_inv(float ss, uint32_t dim, float eps) {
+    return mgx_div_rn(1.0f, mgx_sqrt_rn(mgx_add_rn(mgx_div_rn(ss, float(dim)), eps)));
+}
+// == mg_exact.cu norm_apply modes 1 (standard: * w) / 2 (centered: * (1 + w)).
+__device__ __forceinline__ float mgx_norm_apply(float x, float inv, uint32_t w_bits, bool centered) {
+    const float y  = mgx_mul_rn(x, inv);
+    const float wf = mgx_bf2f(w_bits);
+    return mgx_mul_rn(y, centered ? mgx_add_rn(1.0f, wf) : wf);
+}
+
+// The kBPT owned blocks b = tid + i * 256 of the normalised row: y = bf16(norm(xs)), packed as the BF16 row in memory
+// (low half = even element) into xr, optional BF16 copy to xo_row, returns the running |y| max bits. SMEM reads are
+// float4 (16 B aligned rows); w goes through the read-only path (any 2-byte alignment).
+template <uint32_t kBPT>
+__device__ __forceinline__ uint32_t mgx_norm_blocks(const float* xs, const uint16_t* __restrict__ w, float inv,
+                                                    bool centered, uint32_t nblk, uint16_t* xo_row,
+                                                    uint4 (&xr)[kBPT][2]) {
+    uint32_t am = 0u;
+#pragma unroll
+    for (uint32_t i = 0u; i < kBPT; ++i) {
+        const uint32_t b = threadIdx.x + i * kMgMxf4NormThreads;
+        if (b < nblk) {
+            uint32_t pk[8];
+#pragma unroll
+            for (uint32_t qd = 0u; qd < 4u; ++qd) {
+                const float4   v  = reinterpret_cast<const float4*>(xs)[b * 4u + qd];
+                const uint32_t e  = b * 16u + qd * 4u;
+                const uint32_t y0 = mgx_f2bf(mgx_norm_apply(v.x, inv, __ldg(w + e), centered));
+                const uint32_t y1 = mgx_f2bf(mgx_norm_apply(v.y, inv, __ldg(w + e + 1u), centered));
+                const uint32_t y2 = mgx_f2bf(mgx_norm_apply(v.z, inv, __ldg(w + e + 2u), centered));
+                const uint32_t y3 = mgx_f2bf(mgx_norm_apply(v.w, inv, __ldg(w + e + 3u), centered));
+                pk[2u * qd]       = y0 | (y1 << 16);
+                pk[2u * qd + 1u]  = y2 | (y3 << 16);
+            }
+            xr[i][0] = make_uint4(pk[0], pk[1], pk[2], pk[3]);
+            xr[i][1] = make_uint4(pk[4], pk[5], pk[6], pk[7]);
+            if (xo_row != nullptr) {
+                uint4* const dst = reinterpret_cast<uint4*>(xo_row + uint64_t(b) * 16u);
+                dst[0]           = xr[i][0];
+                dst[1]           = xr[i][1];
+            }
+        } else {
+            xr[i][0] = make_uint4(0u, 0u, 0u, 0u);
+            xr[i][1] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        am = mgx_absmax_block(am, xr[i][0], xr[i][1]);
+    }
+    return am;
+}
+#endif
+
+// RMSNorm (standard / centered) of x (BF16, or F32 rounded to BF16 first) -> BF16 -> MXF4 rows.
+// == mg_rmsnorm_kernel (mg_exact.cu) + mg_nvfp4_mxf4_quant_kernel, bitwise.
+template <uint32_t kTerms, uint32_t kBPT>
+__launch_bounds__(kMgMxf4NormThreads, 2u)
+__global__ void mg_nvfp4_mxf4_norm_quant_kernel(MgxNormQuantParams p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
+    static_assert(kBPT == 1u || kBPT == 2u, "kMgMxf4MaxNormK / 16 <= 2 x 256 blocks");
+    static_assert(kMgMxf4MaxNormK <= 2u * 16u * kMgMxf4NormThreads, "two blocks per thread cover the row");
+    constexpr uint32_t kThreads = kMgMxf4NormThreads;
+    __shared__ __align__(16) float xs[kMgMxf4MaxNormK];
+    __shared__ float               red[kThreads / 32u];
+    __shared__ uint32_t            redm[kThreads / 32u];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t row  = blockIdx.x;
+    const uint32_t dim  = p.q.k;
+    const uint32_t nblk = dim >> 4;
+    if (row >= p.q.rows) {
+        mgx_quant_zero_row<kTerms>(p.q, row, tid, kThreads);  // block-uniform, before any barrier
+        return;
+    }
+    const uint64_t base = uint64_t(row) * dim;
+    if (p.x_f32 != 0u) {
+        const float* const xf = static_cast<const float*>(p.x) + base;  // rounded to BF16 first
+        for (uint32_t i = tid; i < dim; i += kThreads) xs[i] = mgx_bf2f(mgx_f2bf(xf[i]));
+    } else {
+        const uint16_t* const xb = static_cast<const uint16_t*>(p.x) + base;
+        for (uint32_t i = tid; i < dim; i += kThreads) xs[i] = mgx_bf2f(xb[i]);
+    }
+    __syncthreads();
+    const float    inv = mgx_rms_inv(mgx_row_sumsq256(xs, dim, red), dim, p.eps);
+    uint4          xr[kBPT][2];
+    const uint32_t am =
+        mgx_norm_blocks<kBPT>(xs, p.w, inv, p.centered != 0u, nblk, p.x_out != nullptr ? p.x_out + base : nullptr, xr);
+    mgx_quant_finish<kTerms, kThreads, kBPT>(p.q, row, am, xr, redm);
+#else
+    (void)p;
+#if defined(__CUDA_ARCH__)
+    __trap();  // unreachable: the host dispatch is gated on mg_nvfp4_prefill_mxf4_device_ok() (sm_120+)
+#endif
+#endif
+}
+
+// h = bf16(h + bf16(CenteredRMSNorm(o, post_w, post_eps))); y = bf16(next norm of h); MXF4 rows of y.
+// == mg_rmsnorm_res_add_kernel (mg_exact.cu, with next_w) + mg_nvfp4_mxf4_quant_kernel, bitwise.
+template <uint32_t kTerms, uint32_t kBPT>
+__launch_bounds__(kMgMxf4NormThreads, 2u)
+__global__ void mg_nvfp4_mxf4_res_norm_quant_kernel(MgxNormQuantParams p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
+    static_assert(kBPT == 1u || kBPT == 2u, "kMgMxf4MaxNormK / 16 <= 2 x 256 blocks");
+    constexpr uint32_t kThreads = kMgMxf4NormThreads;
+    __shared__ __align__(16) float xs[kMgMxf4MaxNormK];
+    __shared__ float               red[kThreads / 32u];
+    __shared__ uint32_t            redm[kThreads / 32u];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t row  = blockIdx.x;
+    const uint32_t dim  = p.q.k;
+    const uint32_t nblk = dim >> 4;
+    if (row >= p.q.rows) {
+        mgx_quant_zero_row<kTerms>(p.q, row, tid, kThreads);  // never touches h / x_out
+        return;
+    }
+    const uint64_t base = uint64_t(row) * dim;
+    if (p.x_f32 != 0u) {
+        const float* const xf = static_cast<const float*>(p.x) + base;  // FP32 read as-is (== the exact launcher)
+        for (uint32_t i = tid; i < dim; i += kThreads) xs[i] = xf[i];
+    } else {
+        const uint16_t* const xb = static_cast<const uint16_t*>(p.x) + base;
+        for (uint32_t i = tid; i < dim; i += kThreads) xs[i] = mgx_bf2f(xb[i]);
+    }
+    __syncthreads();
+    const float inv = mgx_rms_inv(mgx_row_sumsq256(xs, dim, red), dim, p.eps);
+    // Thread t owns i = t + 256 j: reads xs[i] and h[i], then overwrites xs[i] with the new BF16 h.
+    uint16_t* const hrow = p.h + base;
+    for (uint32_t i = tid; i < dim; i += kThreads) {
+        const float    n  = mgx_bf2f(mgx_f2bf(mgx_norm_apply(xs[i], inv, __ldg(p.w + i), true)));
+        const uint32_t hb = mgx_f2bf(mgx_add_rn(mgx_bf2f(hrow[i]), n));
+        hrow[i]           = static_cast<uint16_t>(hb);
+        xs[i]             = mgx_bf2f(hb);
+    }
+    __syncthreads();
+    const float    inv2 = mgx_rms_inv(mgx_row_sumsq256(xs, dim, red), dim, p.next_eps);
+    uint4          xr[kBPT][2];
+    const uint32_t am   = mgx_norm_blocks<kBPT>(xs, p.next_w, inv2, p.centered != 0u, nblk,
+                                                p.x_out != nullptr ? p.x_out + base : nullptr, xr);
+    mgx_quant_finish<kTerms, kThreads, kBPT>(p.q, row, am, xr, redm);
 #else
     (void)p;
 #if defined(__CUDA_ARCH__)
@@ -766,11 +1054,11 @@ bool device_info(int* cc, int* sms, int* dev_out) noexcept {
 
 // ---- Quantizer ------------------------------------------------------------------------------------------------------
 // Variant by block count: 0 (128, 1) <= 128 blocks, 1 (128, 2) <= 256, 2 (128, 4) <= 512, 3 (256, 4) <= 1024,
-// 4 (512, 3) <= 1536 (k <= kMgMxf4MaxK).
-static_assert(512u * 3u * 16u == kMgMxf4MaxK, "largest quantizer variant covers kMgMxf4MaxK");
+// 4 (512, 3) <= 1536 (k <= kMgMxf4MaxRegK), 5 = the looping wide kernel (k <= kMgMxf4MaxK).
+static_assert(512u * 3u * 16u == kMgMxf4MaxRegK, "largest register-resident quantizer variant covers kMgMxf4MaxRegK");
 uint32_t quant_variant(uint32_t k) noexcept {
     const uint32_t nblk = k / 16u;
-    return nblk <= 128u ? 0u : nblk <= 256u ? 1u : nblk <= 512u ? 2u : nblk <= 1024u ? 3u : 4u;
+    return nblk <= 128u ? 0u : nblk <= 256u ? 1u : nblk <= 512u ? 2u : nblk <= 1024u ? 3u : nblk <= 1536u ? 4u : 5u;
 }
 
 template <uint32_t kTerms>
@@ -781,8 +1069,81 @@ void enqueue_quant_t(cudaStream_t st, const MgxQuantParams& p, uint32_t variant,
         case 1u: mg_nvfp4_mxf4_quant_kernel<kTerms, 128u, 2u><<<g, dim3(128u), 0, st>>>(p); break;
         case 2u: mg_nvfp4_mxf4_quant_kernel<kTerms, 128u, 4u><<<g, dim3(128u), 0, st>>>(p); break;
         case 3u: mg_nvfp4_mxf4_quant_kernel<kTerms, 256u, 4u><<<g, dim3(256u), 0, st>>>(p); break;
-        default: mg_nvfp4_mxf4_quant_kernel<kTerms, 512u, 3u><<<g, dim3(512u), 0, st>>>(p); break;
+        case 4u: mg_nvfp4_mxf4_quant_kernel<kTerms, 512u, 3u><<<g, dim3(512u), 0, st>>>(p); break;
+        default: mg_nvfp4_mxf4_quant_wide_kernel<kTerms><<<g, dim3(256u), 0, st>>>(p); break;
     }
+}
+
+// Fused norm + quant: blocks per thread 1 (k <= 4096) | 2 (k <= kMgMxf4MaxNormK).
+template <uint32_t kTerms>
+void enqueue_norm_quant_t(cudaStream_t st, const MgxNormQuantParams& p, bool res, uint32_t grid) {
+    const dim3 g(grid), b(kMgMxf4NormThreads);
+    const bool one = (p.q.k / 16u) <= kMgMxf4NormThreads;
+    if (res) {
+        if (one) mg_nvfp4_mxf4_res_norm_quant_kernel<kTerms, 1u><<<g, b, 0, st>>>(p);
+        else mg_nvfp4_mxf4_res_norm_quant_kernel<kTerms, 2u><<<g, b, 0, st>>>(p);
+    } else {
+        if (one) mg_nvfp4_mxf4_norm_quant_kernel<kTerms, 1u><<<g, b, 0, st>>>(p);
+        else mg_nvfp4_mxf4_norm_quant_kernel<kTerms, 2u><<<g, b, 0, st>>>(p);
+    }
+}
+
+// Shared host validation + launch of (A'). res == false: x / w / eps / centered; res == true: o / post_w / h /
+// next_w / eps (post) / next_eps / centered (next mode). Nothing is enqueued on rejection.
+Status launch_norm_quant(const char* fn, cudaStream_t stream, bool res, const void* x, DType x_dtype,
+                         const uint16_t* w, uint16_t* h, const uint16_t* next_w, float eps, float next_eps,
+                         bool centered, uint32_t rows, uint32_t k, uint32_t terms, void* scratch,
+                         uint64_t scratch_bytes, MgMxf4Rows* out, uint16_t* x_out) {
+    if (out == nullptr) return bad(fn, "null out");
+    if (terms != 1u && terms != 2u) return bad(fn, "terms must be 1 or 2");
+    if (rows == 0u) {
+        *out = MgMxf4Rows{static_cast<const uint8_t*>(scratch), mg_nvfp4_prefill_mxf4_layout(0u, k, terms)};
+        return Status::Ok();
+    }
+    if (rows > kMgMaxPrefillRows) return bad(fn, "rows > kMgMaxPrefillRows");
+    if (x == nullptr || w == nullptr || scratch == nullptr) return bad(fn, "null x / w / scratch");
+    if (res && (h == nullptr || next_w == nullptr)) return bad(fn, "null h_inout / next_w");
+    if (x_dtype != DType::BF16 && x_dtype != DType::F32) return unsupported(fn, "x dtype must be BF16 or F32");
+    if (!mg_mxf4_norm_quant_k_ok(k)) return unsupported(fn, "needs 64 <= k <= kMgMxf4MaxNormK (8192), k % 64 == 0");
+    const uint32_t     xes = x_dtype == DType::F32 ? 4u : 2u;
+    const MgMxf4Layout l   = mg_nvfp4_prefill_mxf4_layout(rows, k, terms);
+    if (!aligned(scratch, 16u)) return bad(fn, "scratch must be 16-byte aligned");
+    if (scratch_bytes < l.total) return bad(fn, "scratch_bytes < mg_nvfp4_prefill_mxf4_layout(rows, k, terms).total");
+    if (!aligned(x, 4u) || (h != nullptr && !aligned(h, 4u))) return bad(fn, "x / h_inout must be 4-byte aligned");
+    if (x_out != nullptr && !aligned(x_out, 16u)) return bad(fn, "x_bf16_out must be 16-byte aligned");
+    const uint64_t xb = uint64_t(rows) * k * xes, hb = uint64_t(rows) * k * 2u;
+    if (overlap(x, xb, scratch, l.total) || overlap(h, res ? hb : 0u, scratch, l.total) ||
+        overlap(x_out, hb, scratch, l.total) || overlap(x_out, hb, x, xb) || overlap(x, xb, h, res ? hb : 0u) ||
+        overlap(x_out, hb, h, res ? hb : 0u))
+        return bad(fn, "scratch / x / h_inout / x_bf16_out overlap");
+    if (!mg_nvfp4_prefill_mxf4_device_ok()) return unsupported(fn, "device lacks mxf4nvf4 mma.sync (needs sm_120+)");
+
+    uint8_t* const     base = static_cast<uint8_t*>(scratch);
+    MgxNormQuantParams p{};
+    p.q.x         = nullptr;
+    p.q.q         = base + l.q_off;
+    p.q.s         = reinterpret_cast<uint32_t*>(base + l.s_off);
+    p.q.row_scale = reinterpret_cast<float*>(base + l.r_off);
+    p.q.q_row     = l.q_row_bytes;
+    p.q.s_term    = l.s_term_bytes / 4u;
+    p.q.s_kt      = l.s_kt_bytes / 4u;
+    p.q.ldx       = k;
+    p.q.rows      = rows;
+    p.q.k         = k;
+    p.x           = x;
+    p.w           = w;
+    p.h           = res ? h : nullptr;
+    p.next_w      = res ? next_w : nullptr;
+    p.x_out       = x_out;
+    p.eps         = eps;
+    p.next_eps    = next_eps;
+    p.x_f32       = x_dtype == DType::F32 ? 1u : 0u;
+    p.centered    = centered ? 1u : 0u;
+    if (terms == 1u) enqueue_norm_quant_t<1u>(stream, p, res, l.rows_padded);
+    else enqueue_norm_quant_t<2u>(stream, p, res, l.rows_padded);
+    if (Status st = launch_status(fn); !st.ok()) return st;
+    *out = MgMxf4Rows{base, l};
+    return Status::Ok();
 }
 
 // ---- GEMM tile selection --------------------------------------------------------------------------------------------
@@ -1054,6 +1415,11 @@ void probe_quant(AttrAcc* a) {
     probe(mg_nvfp4_mxf4_quant_kernel<kTerms, 128u, 4u>, "mg_nvfp4_mxf4_quant_kernel<128x4>", a);
     probe(mg_nvfp4_mxf4_quant_kernel<kTerms, 256u, 4u>, "mg_nvfp4_mxf4_quant_kernel<256x4>", a);
     probe(mg_nvfp4_mxf4_quant_kernel<kTerms, 512u, 3u>, "mg_nvfp4_mxf4_quant_kernel<512x3>", a);
+    probe(mg_nvfp4_mxf4_quant_wide_kernel<kTerms>, "mg_nvfp4_mxf4_quant_wide_kernel", a);
+    probe(mg_nvfp4_mxf4_norm_quant_kernel<kTerms, 1u>, "mg_nvfp4_mxf4_norm_quant_kernel<1>", a);
+    probe(mg_nvfp4_mxf4_norm_quant_kernel<kTerms, 2u>, "mg_nvfp4_mxf4_norm_quant_kernel<2>", a);
+    probe(mg_nvfp4_mxf4_res_norm_quant_kernel<kTerms, 1u>, "mg_nvfp4_mxf4_res_norm_quant_kernel<1>", a);
+    probe(mg_nvfp4_mxf4_res_norm_quant_kernel<kTerms, 2u>, "mg_nvfp4_mxf4_res_norm_quant_kernel<2>", a);
 }
 template <uint32_t kCfg>
 void probe_gemm(AttrAcc* a) {
@@ -1070,6 +1436,11 @@ void probe_gemm(AttrAcc* a) {
 // =====================================================================================================================
 bool mg_nvfp4_prefill_mxf4_enabled() noexcept {
     const char* v = std::getenv(kMgNoMxf4PrefillEnv);
+    return !(v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0'));
+}
+
+bool mg_prefill_fused_quant_enabled() noexcept {
+    const char* v = std::getenv(kMgNoPrefillFusedQuantEnv);
     return !(v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0'));
 }
 
@@ -1118,6 +1489,24 @@ Status mg_nvfp4_prefill_mxf4_quant_rows(cudaStream_t stream, const uint16_t* x_b
     if (Status st = launch_status(fn); !st.ok()) return st;
     *out = MgMxf4Rows{base, l};
     return Status::Ok();
+}
+
+Status mg_rmsnorm_mxf4_quant_rows(cudaStream_t stream, const void* x, DType x_dtype, const uint16_t* w_bf16, float eps,
+                                  bool centered, uint32_t rows, uint32_t k, uint32_t terms, void* scratch,
+                                  uint64_t scratch_bytes, MgMxf4Rows* out, uint16_t* x_bf16_out) {
+    return mxf4_impl::launch_norm_quant("mg_rmsnorm_mxf4_quant_rows", stream, false, x, x_dtype, w_bf16, nullptr,
+                                        nullptr, eps, eps, centered, rows, k, terms, scratch, scratch_bytes, out,
+                                        x_bf16_out);
+}
+
+Status mg_post_norm_res_add_norm_mxf4_quant_rows(cudaStream_t stream, const void* o, DType o_dtype,
+                                                 const uint16_t* post_w_bf16, uint16_t* h_inout_bf16,
+                                                 const uint16_t* next_w_bf16, uint32_t rows, uint32_t k, float post_eps,
+                                                 float next_eps, bool next_centered, uint32_t terms, void* scratch,
+                                                 uint64_t scratch_bytes, MgMxf4Rows* out, uint16_t* x_bf16_out) {
+    return mxf4_impl::launch_norm_quant("mg_post_norm_res_add_norm_mxf4_quant_rows", stream, true, o, o_dtype,
+                                        post_w_bf16, h_inout_bf16, next_w_bf16, post_eps, next_eps, next_centered, rows,
+                                        k, terms, scratch, scratch_bytes, out, x_bf16_out);
 }
 
 Status mg_nvfp4_prefill_mxf4_gemm(cudaStream_t stream, const MgMxf4Rows& a, const MgNvfp4Weight& w, void* out,

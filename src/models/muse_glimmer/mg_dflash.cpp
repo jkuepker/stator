@@ -31,12 +31,28 @@
 // TP = 2: o_proj / down write BF16 partials reduced by comm->all_reduce_bf16 (STATOR_NO_MG_BF16_AR=1 => F32 + FP32 AR).
 // Host syncs (audited): load-time uploads only (pageable temporaries) + ONE per propose (pinned D2H of the selector
 // pack); ingest / ingest_append enqueue only.
+//
+// Prefill ingest (TTFT): an ingest with more than kMgDfChunkRows live rows runs BATCHED on the sm_121a MXF4 W4A4 path
+// (mg_prefill_mxf4.hpp) in tiles of up to kMgDfIngestTile rows instead of 16-row GEMV chunks (which re-streamed fc
+// (124.6 MB) + 5 x k|v (38 MB) once per 16 rows: ~20.8 GB for a 2048-row window vs ~0.33 GB batched):
+//   taps tile -> ONE quant (T = 2) -> ONE fc GEMM -> [TP = 2 K-sharded fc: ONE AllReduce] -> fused hidden_norm + quant
+//   (mg_rmsnorm_mxf4_quant_rows, no BF16 round trip) -> per layer ONE k GEMM + ONE v GEMM on the shared MXF4 rows ->
+//   k_norm + RoPE + ring write of the whole tile.
+// W4A4 changes the drafter's context K / V numerics (acceptance rate, never target correctness: verify is exact). The
+// path, its tile buffers (bounded, allocated at load) and every weight's eligibility are fixed at create().
+// Rollback: STATOR_NO_MG_DF_MXF4_INGEST=1 (or STATOR_NO_MG_MXF4_PREFILL=1) => 16-row GEMV chunks.
+// TP = 2 fc K-shard: fc [H, T * H] is split along K (rank r holds tap columns [r * T H / 2, (r + 1) * T H / 2), 62.3 MB
+// instead of 124.6 MB); every ingest path reads its column slice of the taps (x + rank * T H / 2, ldx = T H) and sums
+// the [rows, H] partials with ONE AllReduce per chunk / tile (BF16, or FP32 under STATOR_NO_MG_BF16_AR=1). Needs the
+// W4A16 MMA (the exact GEMV has no ldx). Rollback: STATOR_NO_MG_DF_SHARD_FC=1 (replicated fc, no collective).
+// Both flags MUST be set identically on both ranks (they change the collective sequence).
 
 #include "mg_dflash.hpp"
 
 #include "format/json_meta.hpp"
 #include "kernels/mg_dflash_kernels.hpp"
 #include "kernels/mg_kernels.hpp"
+#include "kernels/mg_prefill_mxf4.hpp"
 #include "mg_weights.hpp"
 
 #include <fcntl.h>
@@ -66,6 +82,16 @@ Status fmt_err(std::string m) { return err(ErrorCode::FormatError, std::move(m))
 // unfused gate GEMV -> up GEMV -> mg_swiglu_exact chain measured faster (739.8 us vs 756.8 us).
 constexpr const char* kMgDfFusedMlpEnv = "STATOR_MG_DFLASH_FUSED_MLP";
 bool env_flag_enables(const char* v) noexcept { return mg_df_detail::env_flag_disables(v); }  // same "set" rule
+
+// Prefill-ingest rollback flags (local to the drafter TU; cached at create()).
+constexpr const char* kMgDfNoMxf4IngestEnv = "STATOR_NO_MG_DF_MXF4_INGEST";  // batched MXF4 ingest -> 16-row chunks
+constexpr const char* kMgDfNoShardFcEnv    = "STATOR_NO_MG_DF_SHARD_FC";     // TP = 2 K-sharded fc -> replicated
+// Rows per batched ingest tile: fc is streamed once per tile (2 x for a 2048-row window) while the tile buffers stay
+// bounded (TP = 1: ~38 MB MXF4 scratch for K = 33280 + 13.6 MB fc output + 4 MB k|v).
+constexpr uint32_t kMgDfIngestTile  = 1024;
+constexpr uint32_t kMgDfIngestTerms = kn::kMgMxf4DefaultTerms;  // T = 2 residual activation terms (accuracy)
+static_assert(kMgDfIngestTile > kMgDfChunkRows && kMgDfIngestTile + kMgDfRingSlack <= kMgDfRingCap,
+              "an ingest tile is a whole-tile ring write (rows <= ring_cap)");
 
 #define MDF_TRY(expr)                 \
     do {                              \
@@ -523,6 +549,10 @@ struct MgDFlashDrafter::Impl {
     bool            fused_mlp = false;  // fused gate/up/SwiGLU: fused && opt-in STATOR_MG_DFLASH_FUSED_MLP=1
     bool            fused_head = true;  // fused lm_head -> top-16 (STATOR_NO_MG_DF_FUSED_HEAD; needs w4a16 + eligible)
     bool            bf16_ar = false;    // TP = 2 BF16 AllReduce of the o_proj / down partials (STATOR_NO_MG_BF16_AR)
+    bool            df_mxf4 = false;    // batched MXF4 prefill ingest (STATOR_NO_MG_DF_MXF4_INGEST; eligibility at load)
+    bool            shard_fc = false;   // TP = 2 K-sharded fc + AllReduce (STATOR_NO_MG_DF_SHARD_FC; needs w4a16)
+    uint32_t        fc_col0 = 0;        // first taps column of this rank's fc K slice (0 unless shard_fc)
+    uint32_t        ing_tile = 0;       // rows per batched ingest tile (0 while df_mxf4 is off)
     uint32_t        H = 0, Il = 0, Hql = 0, Hkvl = 0, QDl = 0, KVl = 0, G = 0, kp_n = 0, B = 0, T = 0, Hr = 0, V = 0;
     uint32_t        W = 1, rank = 0;
     DType           odt = DType::BF16;
@@ -557,6 +587,8 @@ struct MgDFlashDrafter::Impl {
     // ---- workspace ----
     CudaBuffer x, nrm, cr, dr, q, k, v, qr, attn, o, g, u, hf, partial, logits, top_scr, top_ids, top_vals, tp_send,
         tp_recv, hp, pack, params, inv_freq, hc, kc, vc;
+    CudaBuffer ing_scr, ing_x;  // batched ingest: MXF4 scratch [tile, max(fc.k, H)] | fc output tile [tile, H]
+    CudaBuffer fc_zero;         // [16, H] BF16 zeros: F32 -> BF16 of the sharded-fc sum (FP32 AllReduce, chunk path)
     CudaBuffer kv_slab;
     uint64_t   plane_bytes = 0, slot_bytes = 0;
     CudaBuffer pin;  // pinned: param ring | selector pack
@@ -729,6 +761,27 @@ struct MgDFlashDrafter::Impl {
         odt  = (W > 1u && !bf16_ar) ? DType::F32 : DType::BF16;
         sm_scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(cfg.head_dim)));
 
+        // ---- prefill-ingest plan (fixed for the drafter's lifetime; identical on both ranks for identical env) ----
+        // fc K-shard: K_local = T H / 2 must be a whole MXF4 k-tile multiple (=> also % 32 for the W4A16 MMA) and the
+        // rank's taps column slice 16-byte aligned with a % 8 row stride (5 x 6656: K_local = 16640 = 260 x 64).
+        const uint32_t TH = T * H;
+        shard_fc = W == 2u && w4a16 && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoShardFcEnv)) &&
+                   TH % (2u * kn::kMgMxf4KAlign) == 0u && TH % 8u == 0u &&
+                   (reinterpret_cast<uintptr_t>(tgt.taps) & 15u) == 0u;
+        fc_col0 = shard_fc ? rank * (TH / W) : 0u;
+        const uint32_t fck = shard_fc ? TH / W : TH;
+        // Batched MXF4 ingest: weight / activation eligibility is re-checked after the weights are resident.
+        const bool want_mxf4 = !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoMxf4IngestEnv)) &&
+                               kn::mg_nvfp4_prefill_mxf4_enabled() && kn::mg_nvfp4_prefill_mxf4_device_ok() &&
+                               kn::mg_mxf4_norm_quant_k_ok(H) && fck % kn::kMgMxf4KAlign == 0u &&
+                               fck <= kn::kMgMxf4MaxK && kn::mg_nvfp4_prefill_mxf4_x_eligible(tgt.taps + fc_col0, fck, TH);
+        const DType    fc_dt     = shard_fc ? odt : DType::BF16;  // fc output tile dtype (BF16 at W = 1)
+        const uint64_t ing_bytes = want_mxf4 ? kn::mg_nvfp4_prefill_mxf4_scratch_bytes(kMgDfIngestTile, std::max(fck, H),
+                                                                                        kMgDfIngestTerms) +
+                                                   uint64_t(kMgDfIngestTile) * H * (fc_dt == DType::F32 ? 4u : 2u) +
+                                                   2u * uint64_t(kMgDfIngestTile) * KVl * 2u
+                                             : 0u;
+
         // ---- safetensors headers ----
         std::vector<std::string> headers;
         std::vector<uint64_t>    doff, dbytes;
@@ -756,12 +809,14 @@ struct MgDFlashDrafter::Impl {
         for (const auto& l : locs) est += l.bytes;
         plane_bytes = uint64_t(kMgDfRingCap) * KVl * 2u;
         slot_bytes  = uint64_t(cfg.num_layers) * 2u * plane_bytes;
-        est += slot_bytes * opt.num_slots + (64ull << 20);
+        est += slot_bytes * opt.num_slots + (64ull << 20) + ing_bytes;
         MDF_TRY(OomGuard::check_budget(est, OomGuard::recommended_os_reserve_bytes(), "muse_glimmer dflash drafter"));
 
         // ---- weights ----
         const uint32_t I = cfg.intermediate_size, qd = cfg.num_q_heads * cfg.head_dim, kvd = cfg.num_kv_heads * cfg.head_dim;
-        MDF_TRY(load_lin(s, "fc", H, T * H, Shard::Rep, &fc));
+        MDF_TRY(load_lin(s, "fc", H, TH, shard_fc ? Shard::Cols : Shard::Rep, &fc));
+        if (shard_fc && !kn::mg_nvfp4_w4a16_r16_mma_eligible(tgt.taps + fc_col0, fc.w(), TH))
+            return err(ErrorCode::Unsupported, "K-sharded fc is not W4A16-MMA eligible (set STATOR_NO_MG_DF_SHARD_FC=1)");
         MDF_TRY(load_bf16(s, "hidden_norm.weight", uint64_t(H) * 2u, &hidden_norm));
         MDF_TRY(load_bf16(s, "norm.weight", uint64_t(H) * 2u, &final_norm));
         MDF_TRY(load_bf16(s, "candidate_selector.hidden_projection.weight", uint64_t(cfg.selector_rank) * H * 2u, &sel_proj));
@@ -803,7 +858,8 @@ struct MgDFlashDrafter::Impl {
         MDF_TRY(alloc(Bu * KVl * 2u, &v));
         MDF_TRY(alloc(Bu * QDl * 2u, &qr));
         MDF_TRY(alloc(Bu * QDl * 2u, &attn));
-        MDF_TRY(alloc(Bu * H * 4u, &o));
+        // o also holds the F32 partials of a K-sharded fc chunk (up to kMgDfChunkRows rows, block_size may be smaller).
+        MDF_TRY(alloc(std::max<uint64_t>(Bu, kMgDfChunkRows) * H * 4u, &o));
         MDF_TRY(alloc(Bu * Il * 2u, &g));
         MDF_TRY(alloc(Bu * Il * 2u, &u));
         MDF_TRY(alloc(Bu * hb, &hf));
@@ -836,8 +892,24 @@ struct MgDFlashDrafter::Impl {
         MDF_TRY(alloc(uint64_t(Hr) * cfg.selector_rank * 4u, &hp));
         MDF_TRY(alloc(uint64_t(kn::kMgDfPackInts) * 4u, &pack));
         MDF_TRY(alloc(sizeof(kn::MgDfStepParamsDev), &params));
-        MDF_TRY(alloc(uint64_t(kMgDfChunkRows) * KVl * 2u, &kc));
-        MDF_TRY(alloc(uint64_t(kMgDfChunkRows) * KVl * 2u, &vc));
+        // ---- batched MXF4 ingest: every weight / view eligible (checked ONCE; the call path never re-decides) ----
+        df_mxf4 = want_mxf4 && kn::mg_nvfp4_prefill_mxf4_eligible(fc.w()) && fc.k == fck;
+        for (const Layer& L : layers) {
+            df_mxf4 = df_mxf4 && kn::mg_nvfp4_prefill_mxf4_eligible(L.k.w()) && kn::mg_nvfp4_prefill_mxf4_eligible(L.v.w());
+        }
+        ing_tile = df_mxf4 ? kMgDfIngestTile : 0u;
+        if (df_mxf4) {
+            MDF_TRY(alloc(kn::mg_nvfp4_prefill_mxf4_scratch_bytes(ing_tile, std::max(fc.k, H), kMgDfIngestTerms),
+                          &ing_scr));
+            MDF_TRY(alloc(uint64_t(ing_tile) * H * (fc_dt == DType::F32 ? 4u : 2u), &ing_x));
+        }
+        const uint64_t kv_rows = std::max<uint64_t>(kMgDfChunkRows, ing_tile);
+        MDF_TRY(alloc(kv_rows * KVl * 2u, &kc));
+        MDF_TRY(alloc(kv_rows * KVl * 2u, &vc));
+        if (shard_fc && !bf16_ar) {
+            MDF_TRY(alloc(uint64_t(kMgDfChunkRows) * hb, &fc_zero));
+            MDF_TRY(s.memset_async(fc_zero.view(0, uint64_t(kMgDfChunkRows) * hb), 0, uint64_t(kMgDfChunkRows) * hb));
+        }
         float inv[64] = {};
         kn::mg_rope_inv_freq_host(cfg.rope_theta, cfg.head_dim, inv);
         MDF_TRY(upload(s, inv, sizeof(inv), &inv_freq));
@@ -1014,13 +1086,71 @@ struct MgDFlashDrafter::Impl {
         return s.copy_h2d_async(params.view(0, sizeof(sp)), p, sizeof(sp));
     }
 
+    // Sum of the TP partials [rows, H] held in `b` (BF16 or F32 per dt). ONE collective; no-op at W = 1.
+    Status allreduce_buf(CudaStream& s, const CudaBuffer& b, uint32_t rows, DType dt) {
+        if (W == 1u) return Status::Ok();
+        if (dt == DType::BF16) return opt.comm->all_reduce_bf16(b.view(0, uint64_t(rows) * H * 2u), size_t(rows) * H, s);
+        return opt.comm->all_reduce_f32(b.view(0, uint64_t(rows) * H * 4u), size_t(rows) * H, s);
+    }
+
+    // hc[rows, H] (BF16) = fc(taps rows starting at tx), rows <= 16. Replicated fc: one GEMV / W4A16 MMA. K-sharded
+    // fc (TP = 2): W4A16 MMA over this rank's column slice (ldx = T H) -> partials -> ONE AllReduce (BF16 in place in
+    // hc, or F32 in `o` then bf16(0 + sum) into hc).
+    Status fc_chunk(CudaStream& stream, const uint16_t* tx, uint32_t rows) {
+        const cudaStream_t s   = cs(stream);
+        uint16_t* const    hcp = dptr<uint16_t>(hc);
+        if (!shard_fc) return lin(s, tx, fc.w(), hcp, DType::BF16, rows);
+        const uint16_t* const xs  = tx + fc_col0;
+        const uint32_t        ldx = T * H;
+        if (bf16_ar) {
+            MDF_TRY(kn::mg_nvfp4_w4a16_r16_mma(s, xs, fc.w(), hcp, DType::BF16, rows, 0u, ldx));
+            return allreduce_buf(stream, hc, rows, DType::BF16);
+        }
+        MDF_TRY(kn::mg_nvfp4_w4a16_r16_mma(s, xs, fc.w(), dptr<void>(o), DType::F32, rows, 0u, ldx));
+        MDF_TRY(allreduce_buf(stream, o, rows, DType::F32));
+        return kn::mg_residual_add_exact(s, dptr<const uint16_t>(fc_zero), dptr<const void>(o), DType::F32, hcp, rows, H);
+    }
+
+    // Batched ingest tile (rows <= ing_tile, MXF4 W4A4): taps -> ONE quant -> ONE fc GEMM (fc streamed once per tile)
+    // -> [K-sharded fc: ONE AllReduce] -> fused hidden_norm (standard x * w) + quant -> per layer ONE k GEMM + ONE v GEMM
+    // on the shared MXF4 rows -> k_norm + RoPE + ring write of all rows. The MXF4 scratch is reused by the second
+    // quantization: stream order puts the fc GEMM (its only reader) before it.
+    Status ingest_tile_mxf4(CudaStream& stream, uint32_t slot, uint32_t tap_row, uint32_t pos0, uint32_t rows) {
+        const cudaStream_t    s     = cs(stream);
+        const float           eps   = cfg.rms_norm_eps;
+        const uint32_t        TH    = T * H;
+        const uint16_t* const tx    = tgt.taps + uint64_t(tap_row) * TH + fc_col0;
+        void* const           scr   = dptr<void>(ing_scr);
+        const uint64_t        scr_b = ing_scr.size;
+        const DType           fdt   = shard_fc ? odt : DType::BF16;
+        kn::MgMxf4Rows        a{};
+        MDF_TRY(kn::mg_nvfp4_prefill_mxf4_quant_rows(s, tx, rows, fc.k, kMgDfIngestTerms, scr, scr_b, &a, TH));
+        MDF_TRY(kn::mg_nvfp4_prefill_mxf4_gemm(s, a, fc.w(), dptr<void>(ing_x), fdt));
+        if (shard_fc) MDF_TRY(allreduce_buf(stream, ing_x, rows, fdt));
+        kn::MgMxf4Rows hq{};
+        MDF_TRY(kn::mg_rmsnorm_mxf4_quant_rows(s, dptr<const void>(ing_x), fdt, dptr<const uint16_t>(hidden_norm), eps,
+                                               /*centered=*/false, rows, H, kMgDfIngestTerms, scr, scr_b, &hq));
+        uint16_t* const kcp = dptr<uint16_t>(kc);
+        uint16_t* const vcp = dptr<uint16_t>(vc);
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            const Layer& L = layers[l];
+            MDF_TRY(kn::mg_nvfp4_prefill_mxf4_gemm(s, hq, L.k.w(), kcp, DType::BF16));
+            MDF_TRY(kn::mg_nvfp4_prefill_mxf4_gemm(s, hq, L.v.w(), vcp, DType::BF16));
+            MDF_TRY(kn::mg_df_qk_norm_rope_ring_exact(s, nullptr, kcp, vcp, nullptr, dptr<const uint16_t>(L.k_norm),
+                                                      dptr<const float>(inv_freq), nullptr, k_ring(slot, l),
+                                                      v_ring(slot, l), rows, 0u, 0u, Hkvl, kMgDfRingCap, eps, nullptr,
+                                                      static_cast<int32_t>(pos0)));
+        }
+        return Status::Ok();
+    }
+
     // One ingest chunk (<= 16 rows): fc -> hidden_norm -> per layer k|v -> k_norm + RoPE -> ring.
     Status ingest_chunk(CudaStream& stream, uint32_t slot, uint32_t tap_row, uint32_t pos0, uint32_t rows) {
         const cudaStream_t s   = cs(stream);
         const float        eps = cfg.rms_norm_eps;
         const uint16_t*    tx  = tgt.taps + uint64_t(tap_row) * T * H;
         uint16_t* const    hcp = dptr<uint16_t>(hc);
-        MDF_TRY(lin(s, tx, fc.w(), hcp, DType::BF16, rows));
+        MDF_TRY(fc_chunk(stream, tx, rows));
         MDF_TRY(kn::mg_rmsnorm_exact(s, hcp, dptr<const uint16_t>(hidden_norm), hcp, rows, H, eps));
         for (uint32_t l = 0; l < cfg.num_layers; ++l) {
             const Layer& L = layers[l];
@@ -1035,9 +1165,27 @@ struct MgDFlashDrafter::Impl {
 
     // Writes tap rows [tap_row0, tap_row0 + n) as positions [pos0, pos0 + n) (rows a later row of the same call would
     // overwrite are skipped) and commits the slot bookkeeping. Callers checked the precondition.
+    // More than kMgDfChunkRows live rows + df_mxf4 => batched MXF4 tiles (the collective sequence depends only on
+    // (n, pos0, ing_tile), identical on both ranks); otherwise 16-row chunks.
     Status ingest_rows(CudaStream& stream, uint32_t slot, uint32_t pos0, uint32_t n, uint32_t tap_row0) {
         const uint32_t first = mg_df_detail::ingest_first_row(pos0, n);
-        for (uint32_t off = first; off < n; off += kMgDfChunkRows) {
+        uint32_t       off   = first;
+        if (df_mxf4 && n - first > kMgDfChunkRows) {
+            while (off < n) {
+                const uint32_t c  = std::min<uint32_t>(ing_tile, n - off);
+                const Status   st = ingest_tile_mxf4(stream, slot, tap_row0 + off, pos0 + off, c);
+                if (!st.ok()) {
+                    // Eligibility was fixed at load, so this is not expected. A W = 1 drafter re-runs the tile (and the
+                    // rest) on the 16-row path — every buffer / ring row the tile touched is rewritten — and stays
+                    // there; TP = 2 must keep both ranks' collective sequences identical, so it fails instead.
+                    if (W > 1u || st.code != ErrorCode::Unsupported) return st;
+                    df_mxf4 = false;
+                    break;
+                }
+                off += c;
+            }
+        }
+        for (; off < n; off += kMgDfChunkRows) {
             const uint32_t c = std::min<uint32_t>(kMgDfChunkRows, n - off);
             MDF_TRY(ingest_chunk(stream, slot, tap_row0 + off, pos0 + off, c));
         }
