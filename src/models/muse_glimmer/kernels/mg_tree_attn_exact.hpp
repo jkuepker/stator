@@ -1,7 +1,7 @@
 #pragma once
 
 // src/models/muse_glimmer/kernels/mg_tree_attn_exact.hpp — Muse-Glimmer-1.5 tree-masked exact verify attention and
-// accepted-path KV compaction for multi-branch DFlash-2 tree speculation (R <= 32, sm_121a).
+// accepted-path KV compaction for multi-branch DFlash-2 tree speculation (R <= 64, sm_121a).
 //
 // Implemented by mg_tree_attn_exact.cu: IEEE-strict TU (no (_mma|_prefill|_screen) suffix => --ftz=false
 // --prec-div=true --prec-sqrt=true, NO --use_fast_math), explicit __*_rn intrinsics + libdevice expf, NO tcgen05 / TMEM,
@@ -30,14 +30,16 @@
 //       the path rows to positions hist_len .. node_pos[r] with mg_paged_kv_write_exact (same split mode).
 //   Split mode: partial_f32 != nullptr (>= mg_attn_partial_bytes(rows, q_heads, 128) bytes) <=> split-KV — must match
 //   the mode of the decode / linear-verify path of the same model (the two modes differ in the last bits).
-//   Rows r >= n_nodes (and malformed rows: node_pos[r] < hist_len, depth >= 32, hist_len < 0) write +0.0 BF16.
-//   A key whose ancestor is missing from ancestor_mask[r] is masked (never an out-of-bounds read).
+//   Rows r >= n_nodes (and malformed rows: node_pos[r] < hist_len, depth >= 64, hist_len < 0) write +0.0 BF16.
+//   A key whose ancestor is missing from ancestor_mask[r] (u64, one bit per node) is masked (never an out-of-bounds
+//   read). Every launcher requires d_meta / d_tree 8-byte aligned (MgTreeMetaDev holds u64 masks).
 //
 // Order per verify step and layer (tree rows never touch a cache before acceptance):
 //   SWA  layer: qk_norm_rope (MgStepMetaDev pos[] = node_pos) -> mg_swa_attn_tree_exact -> ... ;
 //   Full layer: qk_norm_rope (NoPE)                            -> mg_full_attn_tree_exact -> ... ;
-//   (MgStepMetaDev / mg_nvfp4_gemv_exact take <= 16 rows: for R > 16 the row-wise launchers run on rows [0, 16) and
-//   [16, R) with their own MgStepMetaDev — row-wise kernels are rows-exact, so the split does not change any bit.)
+//   (MgStepMetaDev / mg_nvfp4_gemv_exact take <= 16 rows: for R > 16 the row-wise launchers run on 16-row chunks
+//   [16 h, min(16 h + 16, R)) with their own MgStepMetaDev — row-wise kernels are rows-exact, so the split does not
+//   change any bit.)
 //   after mg_tree_accept_greedy + mg_tree_meta_set_commit + H2D: mg_tree_kv_commit_swa_exact /
 //   mg_tree_kv_commit_paged_exact on every layer's saved step K / V.
 
@@ -48,7 +50,7 @@
 
 namespace stator::muse_glimmer::kernels {
 
-// Partial workspace of the tree attentions (== mg_attn_partial_bytes(rows, q_heads, 128), rows <= 32).
+// Partial workspace of the tree attentions (== mg_attn_partial_bytes(rows, q_heads, 128), rows <= 64).
 constexpr uint64_t mg_tree_attn_partial_bytes(uint32_t rows, uint32_t q_heads) noexcept {
     return mg_attn_partial_bytes(rows, q_heads, kMgHeadDim);
 }
@@ -56,8 +58,9 @@ constexpr uint64_t mg_tree_attn_partial_bytes(uint32_t rows, uint32_t q_heads) n
 // Tree-masked sliding-window GQA attention (SWA layers, BF16 KV, head_dim 128):
 //   q_bf16 [rows, q_heads * 128] (post QK norm + RoPE at node_pos), k_step / v_step [rows, kv_heads * 128] (tree rows),
 //   k_ring / v_ring [ring_cap, kv_heads * 128] holding committed positions [max(0, hist_len - ring_cap), hist_len),
-//   out [rows, q_heads * 128]. rows 1..32 (>= n_nodes), ring_cap >= window and > 0 (window 0 => unbounded, ring-
-//   limited), d_meta: DEVICE MgTreeMetaDev (required). K / V pointers 4-byte aligned. q_heads / kv_heads <= 16.
+//   out [rows, q_heads * 128]. rows 1..64 (>= n_nodes), ring_cap >= window and > 0 (window 0 => unbounded, ring-
+//   limited), d_meta: DEVICE MgTreeMetaDev (required, 8-byte aligned). K / V pointers 4-byte aligned.
+//   q_heads / kv_heads <= 16.
 // Fused output gate (gate_bf16 != nullptr, BF16 [rows, q_heads * 128], same layout as out; may alias out, must not
 //   alias q): out[i] = bf16(float(bf16(o_i)) * (1 / (1 + expf(-float(gate[i]))))) — the attention output is rounded
 //   to BF16 FIRST, then gated with IEEE-strict FP32 ops and rounded again: BITWISE identical to the ungated call
@@ -82,14 +85,14 @@ Status mg_full_attn_tree_exact(cudaStream_t stream, const uint16_t* q_bf16, cons
                                uint32_t head_dim, const MgTreeMetaDev* d_meta, float softmax_scale = kMgSoftmaxScale,
                                const uint16_t* gate_bf16 = nullptr);
 
-// Single-launch tree QK norm + RoPE over ALL rows 1..32 (replaces the two half-split mg_qk_norm_rope_exact launches on
-// rows [0, 16) / [16, R) with MgStepMetaDev halves pos[] = node_pos). Per (row, head) EXACTLY mg_qk_norm_rope_exact's
-// math (weightless per-head RMSNorm, q_scale / k_scale, NeoX RoPE via mg_sincosf_bits_exact, ONE BF16 rounding) with
+// Single-launch tree QK norm + RoPE over ALL rows 1..64 (replaces the two half-split mg_qk_norm_rope_exact launches on
+// 16-row chunks [16 h, min(16 h + 16, R)) with MgStepMetaDev chunk images pos[] = node_pos). Per (row, head)
+// EXACTLY mg_qk_norm_rope_exact's math (weightless per-head RMSNorm, q_scale / k_scale, NeoX RoPE via mg_sincosf_bits_exact, ONE BF16 rounding) with
 //   pos(r) = r < mg_tree_live_rows(*d_tree, rows) ? d_tree->node_pos[r] : -1, negative => 0 (padding row)
 // == the half-meta image the engine uploads (live ? node_pos : -1) => BITWISE identical to the two half calls.
 // use_rope == false (Full / NoPE layers): y = normalised * scale; inv_freq / d_tree are not read (may be nullptr).
 // q_in [rows, q_heads * 128] -> q_out, k_in [rows, kv_heads * 128] -> k_out (out may alias in). head_dim 128.
-// d_tree: DEVICE MgTreeMetaDev (required when use_rope, 4-byte aligned).
+// d_tree: DEVICE MgTreeMetaDev (required when use_rope, 8-byte aligned).
 Status mg_tree_qk_norm_rope_exact(cudaStream_t stream, const uint16_t* q_in, const uint16_t* k_in, uint16_t* q_out,
                                   uint16_t* k_out, const float* inv_freq, uint32_t rows, uint32_t q_heads,
                                   uint32_t kv_heads, uint32_t head_dim, const MgTreeMetaDev* d_tree, bool use_rope,
@@ -98,7 +101,7 @@ Status mg_tree_qk_norm_rope_exact(cudaStream_t stream, const uint16_t* q_in, con
 // Accepted-path SWA ring commit (AFTER acceptance): n = clamp(d_meta->n_commit, 0, rows), hist = d_meta->hist_len
 //   (< 0 => nothing); for j in [max(0, n - ring_cap), n) with node = commit_nodes[j] in [0, min(n_nodes, rows)):
 //   k_ring[(hist + j) % ring_cap, :] = k_step[node, :], v likewise (raw BF16 copy). Other (rejected) tree rows never
-//   touch the ring. rows 1..32, ring_cap >= 1, d_meta required.
+//   touch the ring. rows 1..64, ring_cap >= 1, d_meta required (8-byte aligned).
 Status mg_tree_kv_commit_swa_exact(cudaStream_t stream, const uint16_t* k_step_bf16, const uint16_t* v_step_bf16,
                                    uint16_t* k_ring_bf16, uint16_t* v_ring_bf16, uint32_t rows, uint32_t kv_heads,
                                    uint32_t head_dim, uint32_t ring_cap, const MgTreeMetaDev* d_meta);

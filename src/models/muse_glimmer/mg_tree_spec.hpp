@@ -1,7 +1,7 @@
 #pragma once
 
-// src/models/muse_glimmer/mg_tree_spec.hpp — Muse-Glimmer-1.5 multi-branch DFlash-2 tree speculation (R <= 32):
-// host tree builder, device tree metadata (MgTreeMetaDev), exact T = 0 greedy tree acceptance and the pure key-range /
+// src/models/muse_glimmer/mg_tree_spec.hpp — Muse-Glimmer-1.5 multi-branch DFlash-2 tree speculation (R <= 64):
+// host tree builders, device tree metadata (MgTreeMetaDev), exact T = 0 greedy tree acceptance and the pure key-range /
 // ancestor helpers shared BITWISE by the tree attention kernels (kernels/mg_tree_attn_exact.{hpp,cu}) and the tests.
 //
 // PURE C++20 header (ZERO <cuda_runtime.h>): host-compilable from property tests. The MG_TREE_HD helpers below are
@@ -15,15 +15,19 @@
 //   Nodes 1 .. k  : main chain draft[i] (i = 0 .. k-1) at node i + 1, parent i, depth i + 1, pos P + i + 1.
 //   Nodes k+1 ..  : alternates. A valid alt_ids[i] (in [0, vocab), != draft[i], probability filter passed) becomes a
 //                   node with parent i (the sibling of draft[i]), depth i + 1, pos P + i + 1. Alternates are leaves.
-//                   They are numbered in increasing chain index i. 1 + 15 + 15 = 31 <= kMgTreeMaxNodes (32).
-//   ancestor_mask[n] = ancestor_mask[parent(n)] | (1u << n)  (bit n itself included; anchor: 1u).
+//                   They are numbered in increasing chain index i. 1 + 15 + 15 = 31 <= kMgTreeMaxNodes (64).
+//   ancestor_mask[n] = ancestor_mask[parent(n)] | (1ull << n)  (u64; bit n itself included; anchor: 1ull).
 //   P = hist_pos = the number of positions already committed to every KV cache (== MgTreeMetaDev::hist_len).
 //
-// General trees (mg_tree_build_general, Wave D2 "smart tree"): ANY rooted tree of 1 .. 32 nodes given in strict
+// General trees (mg_tree_build_general, Wave D2 "smart tree"): ANY rooted tree of 1 .. 64 nodes given in strict
 // topological order (0 <= parent[i] < i), depth <= 15, no two siblings with the same token id. Same node / position /
 // mask recurrences as above; k == max_depth (the deepest node's depth), n_alt == n_nodes - 1 - max_depth, alt_of == -1,
 // prob == 1.0f. Strict topological order guarantees path_nodes[j] >= j for every accepted path (the in-place tap
 // compaction relies on it). Shapes come from the GPU best-first selector (kernels/mg_dflash_tree_exact.hpp).
+//
+// Flat comb trees (mg_tree_build_comb64, Wave E-C): anchor + main chain + #2 hedge at every depth + depth-2
+// parallel-block continuations below the #2 hedges + #3 / #4 hedges at every depth (contract at the builder below).
+// 1 + 15 + 15 + 14 + 15 = 60, + 4 #4 hedges = 64 = kMgTreeMaxNodes.
 //
 // Verify pass (ONE target forward over the n_nodes tree rows):
 //   * every tree row r is a query at absolute position node_pos[r]; its keys are the committed history (SWA ring /
@@ -40,7 +44,9 @@
 // path was accepted (each path id == the previous verified target token).
 //
 // Rollback: STATOR_NO_MG_TREE_VERIFY=1 (any value but "" / "0") => the engine keeps the linear-chain R <= 16 verify.
-//           STATOR_NO_MG_SMART_TREE=1 (any value but "" / "0") => no best-first general tree (chain + alternates shape).
+// Opt-in:   STATOR_MG_SMART_TREE=1 (any value but "" / "0") => best-first general tree (default OFF since Wave E-C: the
+//           live TP=2 A/B had the flat #1 + #2 comb +4.95 tok/s ahead of smart32). Kill switch
+//           STATOR_NO_MG_SMART_TREE=1 (any value but "" / "0") forces it off even when opted in.
 
 #include "mg_constants.hpp"
 
@@ -64,24 +70,29 @@ struct MgDFlashProposal;  // mg_dflash.hpp
 // ---------------------------------------------------------------------------------------------------------------------
 // Limits / flags
 // ---------------------------------------------------------------------------------------------------------------------
-inline constexpr uint32_t    kMgTreeMaxNodes    = 32;  // R <= 32 tree rows (one ancestor bit per node in a u32 mask)
+inline constexpr uint32_t    kMgTreeMaxNodes    = 64;  // R <= 64 tree rows (one ancestor bit per node in a u64 mask)
 inline constexpr uint32_t    kMgTreeMaxDraft    = 15;  // main chain length k (DFlash-2 block_size 16 => max_draft_k 15)
 inline constexpr uint32_t    kMgTreeMaxEmit     = kMgTreeMaxDraft + 1u;  // accepted drafts + the bonus token
 inline constexpr const char* kMgNoTreeVerifyEnv = "STATOR_NO_MG_TREE_VERIFY";
-inline constexpr const char* kMgNoSmartTreeEnv  = "STATOR_NO_MG_SMART_TREE";
-inline constexpr const char* kMgTreeNodesEnv    = "STATOR_MG_TREE_NODES";  // smart-tree node budget (1 .. 32)
+inline constexpr const char* kMgSmartTreeEnv    = "STATOR_MG_SMART_TREE";     // smart-tree opt-in (default off)
+inline constexpr const char* kMgNoSmartTreeEnv  = "STATOR_NO_MG_SMART_TREE";  // smart-tree kill switch
+inline constexpr const char* kMgTreeNodesEnv    = "STATOR_MG_TREE_NODES";  // smart-tree node budget (1 .. 64)
 
 static_assert(1u + 2u * kMgTreeMaxDraft <= kMgTreeMaxNodes, "anchor + full main chain + one alt per depth fits R");
+static_assert(1u + kMgTreeMaxDraft + kMgTreeMaxDraft + (kMgTreeMaxDraft - 1u) + kMgTreeMaxDraft <= kMgTreeMaxNodes,
+              "comb64: anchor + chain + #2 hedges + depth-2 continuations + #3 hedges fits R");
+static_assert(kMgTreeMaxNodes <= 64u, "ancestor_mask is one u64 per node");
 
 // True unless STATOR_NO_MG_TREE_VERIFY is set to a value other than "" / "0". Read ONCE at engine init (getenv).
 bool mg_tree_verify_enabled() noexcept;
 
-// True unless STATOR_NO_MG_SMART_TREE is set to a value other than "" / "0" (best-first general tree selector on).
+// Best-first general tree selector (Wave E-C: default OFF). True ONLY when STATOR_MG_SMART_TREE is set to a value other
+// than "" / "0" AND STATOR_NO_MG_SMART_TREE is NOT set to a value other than "" / "0" (the kill switch wins).
 bool mg_smart_tree_enabled() noexcept;
 
 // Smart-tree node budget (Wave E-A): STATOR_MG_TREE_NODES as a plain decimal integer (optional sign, whole string
-// consumed), clamped to [1, kMgTreeMaxNodes]; unset / empty / non-numeric => kMgTreeMaxNodes (32); out-of-range
-// magnitudes clamp (negative => 1, overflow => 32). The best-first selector always spends 1 + k_draft rows on the anchor
+// consumed), clamped to [1, kMgTreeMaxNodes]; unset / empty / non-numeric => kMgTreeMaxNodes (64); out-of-range
+// magnitudes clamp (negative => 1, overflow => 64). The best-first selector always spends 1 + k_draft rows on the anchor
 // + full greedy main chain first: 16 => a 1 + 15 linear tree, 24 => 1 + 15 + 8 branches, 32 => 1 + 15 + 16.
 // Read ONCE at init (drafter create / engine create), cross-checked between TP ranks by tp_check_peer.
 uint32_t mg_tree_nodes_from_env() noexcept;
@@ -89,22 +100,26 @@ uint32_t mg_tree_nodes_from_env() noexcept;
 // ---------------------------------------------------------------------------------------------------------------------
 // Device tree metadata (fixed device address; ONE async H2D before the verify graph, one more for the commit)
 // ---------------------------------------------------------------------------------------------------------------------
+// 8-byte aligned (u64 masks): device images must sit at 8-byte aligned addresses. Zero internal padding.
 struct MgTreeMetaDev {
     int32_t  hist_len;                        // committed positions before this step (== P); < 0 => no-op rows
-    int32_t  n_nodes;                         // tree rows (1 .. 32), clamped on device to [0, rows]
+    int32_t  n_nodes;                         // tree rows (1 .. 64), clamped on device to [0, rows]
     int32_t  n_commit;                        // accepted path rows to commit (clamped on device to [0, rows])
+    int32_t  reserved;                        // 0 (keeps ancestor_mask 8-byte aligned)
+    uint64_t ancestor_mask[kMgTreeMaxNodes];  // bit a set <=> node a is on the root-to-r path (incl. r itself)
     int32_t  node_pos[kMgTreeMaxNodes];       // absolute position of node r (hist_len + depth); unused => -1
-    uint32_t ancestor_mask[kMgTreeMaxNodes];  // bit a set <=> node a is on the root-to-r path (incl. r itself)
     int32_t  commit_nodes[kMgTreeMaxNodes];   // accepted path: commit_nodes[j] (depth j) -> position hist_len + j
     int32_t  ids[kMgTreeMaxNodes];            // token id of node r (anchor, drafts, alternates); unused => -1
 };
-static_assert(sizeof(MgTreeMetaDev) == 524u, "MgTreeMetaDev is 524 bytes");
-static_assert(alignof(MgTreeMetaDev) == 4u, "MgTreeMetaDev is 4-byte aligned");
+static_assert(sizeof(MgTreeMetaDev) == 1296u, "MgTreeMetaDev is 1296 bytes");
+static_assert(alignof(MgTreeMetaDev) == 8u, "MgTreeMetaDev is 8-byte aligned");
 static_assert(offsetof(MgTreeMetaDev, hist_len) == 0u && offsetof(MgTreeMetaDev, n_nodes) == 4u &&
-                  offsetof(MgTreeMetaDev, n_commit) == 8u && offsetof(MgTreeMetaDev, node_pos) == 12u &&
-                  offsetof(MgTreeMetaDev, ancestor_mask) == 140u && offsetof(MgTreeMetaDev, commit_nodes) == 268u &&
-                  offsetof(MgTreeMetaDev, ids) == 396u,
+                  offsetof(MgTreeMetaDev, n_commit) == 8u && offsetof(MgTreeMetaDev, reserved) == 12u &&
+                  offsetof(MgTreeMetaDev, ancestor_mask) == 16u && offsetof(MgTreeMetaDev, node_pos) == 528u &&
+                  offsetof(MgTreeMetaDev, commit_nodes) == 784u && offsetof(MgTreeMetaDev, ids) == 1040u,
               "MgTreeMetaDev layout is pinned");
+static_assert(16u + 8u * kMgTreeMaxNodes + 3u * 4u * kMgTreeMaxNodes == sizeof(MgTreeMetaDev),
+              "MgTreeMetaDev has zero internal / tail padding");
 static_assert(std::is_trivially_copyable_v<MgTreeMetaDev> && std::is_standard_layout_v<MgTreeMetaDev>,
               "MgTreeMetaDev must be a POD");
 
@@ -112,7 +127,7 @@ static_assert(std::is_trivially_copyable_v<MgTreeMetaDev> && std::is_standard_la
 // Host tree
 // ---------------------------------------------------------------------------------------------------------------------
 struct MgTreeBuildOptions {
-    uint32_t max_nodes    = kMgTreeMaxNodes;  // R budget, in [1 + k, 32]; alternates beyond it are dropped
+    uint32_t max_nodes    = kMgTreeMaxNodes;  // R budget, in [1 + k, 64]; alternates beyond it are dropped
     uint32_t vocab        = vocab_size;       // ids must lie in [0, vocab)
     float    min_alt_prob = 0.0f;             // with alt_probs: alt i kept iff alt_probs[i] >= min_alt_prob (NaN drops)
 };
@@ -120,17 +135,17 @@ struct MgTreeBuildOptions {
 struct MgSpecTree {
     uint32_t      n_nodes  = 0;  // 1 + k + n_alt
     uint32_t      k        = 0;  // main chain length (nodes 1 .. k); general trees: == max_depth
-    uint32_t      n_alt    = 0;  // alternates (nodes k + 1 .. n_nodes - 1); general trees: n_nodes - 1 - max_depth
+    uint32_t      n_alt    = 0;  // off-chain nodes (k + 1 .. n_nodes - 1); general trees: n_nodes - 1 - max_depth
     int32_t       hist_pos = 0;  // P
     int32_t       ids[kMgTreeMaxNodes]           = {};
     int32_t       parent[kMgTreeMaxNodes]        = {};
     int32_t       depth[kMgTreeMaxNodes]         = {};
     int32_t       pos[kMgTreeMaxNodes]           = {};
-    uint32_t      ancestor_mask[kMgTreeMaxNodes] = {};
-    int32_t       alt_of[kMgTreeMaxNodes]        = {};  // alternate of draft[i] => i; anchor / main chain => -1
+    uint64_t      ancestor_mask[kMgTreeMaxNodes] = {};
+    int32_t       alt_of[kMgTreeMaxNodes]        = {};  // alternate / hedge of draft[i] => i; anchor / chain => -1
     float         prob[kMgTreeMaxNodes]          = {};  // alt_probs[i] of alternates (1.0f without probabilities)
     MgTreeMetaDev meta                           = {};  // device image (n_commit = 0, commit_nodes = -1)
-    uint32_t      max_depth                      = 0;   // deepest node's depth (both builders: == k, <= 15)
+    uint32_t      max_depth                      = 0;   // deepest node's depth (all builders: == k, <= 15)
 };
 
 // Builds the tree (contract above) into *out. draft[0 .. k-1] (k in 0 .. 15; k == 0 => anchor-only tree), alt_ids:
@@ -138,7 +153,7 @@ struct MgSpecTree {
 // When more alternates are valid than opt.max_nodes - 1 - k allows, the highest-probability ones are kept (ties and
 // no-probability input => lowest chain index first); kept alternates are numbered by increasing chain index.
 // InvalidArgument (out untouched) on: out == nullptr, k > 15, draft == nullptr with k > 0, anchor / draft id outside
-// [0, vocab), hist_pos < 0, hist_pos + k overflowing int32, max_nodes outside [1 + k, 32], vocab == 0.
+// [0, vocab), hist_pos < 0, hist_pos + k overflowing int32, max_nodes outside [1 + k, 64], vocab == 0.
 Status mg_tree_build(int32_t anchor, const int32_t* draft, uint32_t k, const int32_t* alt_ids, const float* alt_probs,
                      int32_t hist_pos, MgSpecTree* out, const MgTreeBuildOptions& opt = {});
 
@@ -149,12 +164,34 @@ Status mg_tree_build_from_proposal(int32_t anchor, const MgDFlashProposal& p, co
 
 // General tree (contract above, Wave D2): node i has token ids[i] and parent parents[i] (i < n_nodes).
 // opt.max_nodes is an upper bound on n_nodes; opt.min_alt_prob is ignored.
-// InvalidArgument (out untouched) on: out == nullptr, vocab == 0, ids / parents == nullptr, n_nodes outside [1, 32],
-// opt.max_nodes > 32, n_nodes > opt.max_nodes, ids[0] != anchor, parents[0] != -1, any id outside [0, vocab),
+// InvalidArgument (out untouched) on: out == nullptr, vocab == 0, ids / parents == nullptr, n_nodes outside [1, 64],
+// opt.max_nodes > 64, n_nodes > opt.max_nodes, ids[0] != anchor, parents[0] != -1, any id outside [0, vocab),
 // hist_pos < 0, parents[i] outside [0, i) (cycles / forward references / self loops), depth > 15, two siblings with the
 // same id (same parent), hist_pos + max_depth overflowing int32.
 Status mg_tree_build_general(int32_t anchor, uint32_t n_nodes, const int32_t* ids, const int32_t* parents,
                              int32_t hist_pos, MgSpecTree* out, const MgTreeBuildOptions& opt = {});
+
+// Flat comb tree (Wave E-C): draft[0 .. k-1] = DFlash-2 #1 (greedy) chain, alt1 / alt2 / alt3 = per-depth #2 / #3 / #4
+// candidates ([k] each, nullptr => tier skipped). Nodes are appended in this order until opt.max_nodes is reached:
+//   1. node 0: anchor (parent -1, depth 0);
+//   2. nodes 1 .. k: draft[i] (parent i, depth i + 1, alt_of -1);
+//   3. #2 hedges, i = 0 .. k-1: alt1[i] in [0, vocab) and != draft[i] => parent i, depth i + 1, alt_of i
+//      (a1_idx[i] = its node index);
+//   4. depth-2 parallel-block continuations, i = 0 .. k-2: a1_idx[i] exists => draft[i + 1] under parent a1_idx[i],
+//      depth i + 2, alt_of -1 (DFlash-2 predicts positions in parallel: after a #2 hit at depth i, draft[i + 1] often
+//      still hits, turning the dead-end hedge leaf into a 2-token branch);
+//   5. #3 hedges, i = 0 .. k-1: alt2[i] in [0, vocab) and no existing child of node i has that id => parent i,
+//      depth i + 1, alt_of i;
+//   6. #4 hedges, i = 0 .. k-1: alt3[i], same rule as #3 (in practice they fill the slots left over).
+// Invalid / duplicate candidates are skipped silently. Every node's parent precedes it (strict topological order) and
+// no two siblings share an id. k == max_depth == k (continuations stop at depth k), n_alt = n_nodes - 1 - k, prob 1.0f.
+// Full size for k = 15: 1 + 15 + 15 + 14 + 15 = 60, + 4 #4 hedges = 64.
+// InvalidArgument (out untouched) on: out == nullptr, k > 15, draft == nullptr with k > 0, vocab == 0, anchor / draft
+// id outside [0, vocab), hist_pos < 0, hist_pos + k overflowing int32, max_nodes outside [1 + k, 64].
+// opt.min_alt_prob is ignored.
+Status mg_tree_build_comb64(int32_t anchor, const int32_t* draft, uint32_t k, const int32_t* alt1, const int32_t* alt2,
+                            const int32_t* alt3, int32_t hist_pos, MgSpecTree* out,
+                            const MgTreeBuildOptions& opt = {});
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Exact T = 0 greedy acceptance
@@ -167,7 +204,7 @@ struct MgTreeAccept {
 };
 
 // tgt[0 .. tree.n_nodes-1]: target argmax of every tree row. max_emit = min(D + 1, remaining) with
-// D = min(max(tree.k, tree.max_depth), 15). Both builders set k == max_depth; the max() keeps hand-made trees that only
+// D = min(max(tree.k, tree.max_depth), 15). All builders set k == max_depth; the max() keeps hand-made trees that only
 // set k (max_depth left 0) working — do NOT cap by max_depth alone.
 //   cur = 0; emit tgt[0]; while n_emit < max_emit and the last emitted token is not a stop id: the child c of cur
 //   with ids[c] == tgt[cur] (lowest node index => the main-chain child first) — none => stop; else cur = c, append c to
@@ -191,14 +228,14 @@ struct MgTreeKeyRange {
     int64_t hi = 0;
 };
 
-// Number of tree rows the kernels treat as live: clamp(n_nodes, 0, min(rows, 32)).
+// Number of tree rows the kernels treat as live: clamp(n_nodes, 0, min(rows, 64)).
 MG_TREE_HD constexpr uint32_t mg_tree_live_rows(const MgTreeMetaDev& m, uint32_t rows) noexcept {
     const uint32_t cap = rows < kMgTreeMaxNodes ? rows : kMgTreeMaxNodes;
     const int32_t  n   = m.n_nodes;
     return n <= 0 ? 0u : (uint32_t(n) < cap ? uint32_t(n) : cap);
 }
 
-// Key range of tree row r. Valid row: r < live rows, hist_len >= 0, 0 <= node_pos[r] - hist_len < 32.
+// Key range of tree row r. Valid row: r < live rows, hist_len >= 0, 0 <= node_pos[r] - hist_len < 64.
 //   SWA (paged == false): hi = node_pos[r] + 1; lo = max(0, window != 0 && hi > window ? hi - window : 0,
 //     node_pos[r] - ring_cap) — EXACTLY the range of a 1-row mg_swa_attn_exact at pos0 = hist = node_pos[r] after the
 //     ancestors were committed one by one (with ring_cap >= window the ring clamp never binds).
@@ -229,9 +266,9 @@ MG_TREE_HD constexpr MgTreeKeyRange mg_tree_key_range(const MgTreeMetaDev& m, ui
 MG_TREE_HD constexpr int32_t mg_tree_ancestor_at(const MgTreeMetaDev& m, uint32_t r, int64_t p, uint32_t rows) noexcept {
     const uint32_t n = mg_tree_live_rows(m, rows);
     if (r >= n) return -1;
-    const uint32_t mask = m.ancestor_mask[r];
+    const uint64_t mask = m.ancestor_mask[r];
     for (uint32_t a = 0; a < n; ++a) {
-        if (((mask >> a) & 1u) != 0u && int64_t(m.node_pos[a]) == p) return int32_t(a);
+        if (((mask >> a) & 1ull) != 0ull && int64_t(m.node_pos[a]) == p) return int32_t(a);
     }
     return -1;
 }

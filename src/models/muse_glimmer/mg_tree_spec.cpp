@@ -29,18 +29,18 @@ bool is_stop(int32_t id, const int32_t* stop_ids, uint32_t n_stop) noexcept {
 
 // Appends node `n` with the given parent / token to the tree (positions & masks derived from the parent).
 void add_node(MgSpecTree* t, uint32_t n, int32_t parent, int32_t id, int32_t alt_of, float prob) noexcept {
-    const uint32_t pmask = parent < 0 ? 0u : t->ancestor_mask[parent];
+    const uint64_t pmask = parent < 0 ? 0ull : t->ancestor_mask[parent];
     const int32_t  dep   = parent < 0 ? 0 : t->depth[parent] + 1;
     t->ids[n]            = id;
     t->parent[n]         = parent;
     t->depth[n]          = dep;
     t->pos[n]            = t->hist_pos + dep;
-    t->ancestor_mask[n]  = pmask | (1u << n);
+    t->ancestor_mask[n]  = pmask | (1ull << n);
     t->alt_of[n]         = alt_of;
     t->prob[n]           = prob;
 }
 
-// Pads the unused rows n .. 31 (ids / parent / depth / pos / alt_of -1, mask 0, prob 0) and writes the device image
+// Pads the unused rows n .. 63 (ids / parent / depth / pos / alt_of -1, mask 0, prob 0) and writes the device image
 // (n_commit 0, commit_nodes -1, unused node_pos / ids -1, unused masks 0).
 void finish_tree(MgSpecTree* t, uint32_t n) noexcept {
     t->n_nodes = n;
@@ -49,7 +49,7 @@ void finish_tree(MgSpecTree* t, uint32_t n) noexcept {
         t->parent[r]        = -1;
         t->depth[r]         = -1;
         t->pos[r]           = -1;
-        t->ancestor_mask[r] = 0u;
+        t->ancestor_mask[r] = 0ull;
         t->alt_of[r]        = -1;
         t->prob[r]          = 0.0f;
     }
@@ -57,9 +57,10 @@ void finish_tree(MgSpecTree* t, uint32_t n) noexcept {
     m.hist_len       = t->hist_pos;
     m.n_nodes        = int32_t(n);
     m.n_commit       = 0;
+    m.reserved       = 0;
     for (uint32_t r = 0; r < kMgTreeMaxNodes; ++r) {
         m.node_pos[r]      = t->pos[r];
-        m.ancestor_mask[r] = r < n ? t->ancestor_mask[r] : 0u;
+        m.ancestor_mask[r] = r < n ? t->ancestor_mask[r] : 0ull;
         m.commit_nodes[r]  = -1;
         m.ids[r]           = t->ids[r];
     }
@@ -70,11 +71,20 @@ bool env_flag_unset(const char* name) noexcept {
     return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") == 0;
 }
 
+// True iff a node of the tree (nodes [1, n)) hangs below `parent` with token `id` (sibling dedup).
+bool has_child(const MgSpecTree& t, uint32_t n, int32_t parent, int32_t id) noexcept {
+    for (uint32_t c = 1; c < n; ++c)
+        if (t.parent[c] == parent && t.ids[c] == id) return true;
+    return false;
+}
+
 } // namespace
 
 bool mg_tree_verify_enabled() noexcept { return env_flag_unset(kMgNoTreeVerifyEnv); }
 
-bool mg_smart_tree_enabled() noexcept { return env_flag_unset(kMgNoSmartTreeEnv); }
+// Wave E-C: default OFF (live TP=2 A/B: flat #1 + #2 comb beat smart32 by +4.95 tok/s). Opt-in STATOR_MG_SMART_TREE;
+// the kill switch STATOR_NO_MG_SMART_TREE wins.
+bool mg_smart_tree_enabled() noexcept { return !env_flag_unset(kMgSmartTreeEnv) && env_flag_unset(kMgNoSmartTreeEnv); }
 
 uint32_t mg_tree_nodes_from_env() noexcept {
     const char* e = std::getenv(kMgTreeNodesEnv);
@@ -100,7 +110,7 @@ Status mg_tree_build(int32_t anchor, const int32_t* draft, uint32_t k, const int
         if (!in_vocab(draft[i], opt.vocab)) return bad("draft id outside [0, vocab)");
     if (hist_pos < 0) return bad("hist_pos < 0");
     if (int64_t(hist_pos) + int64_t(k) > int64_t(INT32_MAX)) return bad("hist_pos + k overflows int32");
-    if (opt.max_nodes < 1u + k || opt.max_nodes > kMgTreeMaxNodes) return bad("max_nodes outside [1 + k, 32]");
+    if (opt.max_nodes < 1u + k || opt.max_nodes > kMgTreeMaxNodes) return bad("max_nodes outside [1 + k, 64]");
 
     // ---- candidate alternates (chain index order), then the budget cut by probability
     bool     keep[kMgTreeMaxDraft] = {};
@@ -155,8 +165,8 @@ Status mg_tree_build_general(int32_t anchor, uint32_t n_nodes, const int32_t* id
     if (out == nullptr) return bad("out == nullptr");
     if (opt.vocab == 0u) return bad("vocab == 0");
     if (ids == nullptr || parents == nullptr) return bad("ids / parents == nullptr");
-    if (n_nodes == 0u || n_nodes > kMgTreeMaxNodes) return bad("n_nodes outside [1, 32]");
-    if (opt.max_nodes > kMgTreeMaxNodes) return bad("max_nodes > 32");
+    if (n_nodes == 0u || n_nodes > kMgTreeMaxNodes) return bad("n_nodes outside [1, 64]");
+    if (opt.max_nodes > kMgTreeMaxNodes) return bad("max_nodes > 64");
     if (n_nodes > opt.max_nodes) return bad("n_nodes > max_nodes");
     if (!in_vocab(anchor, opt.vocab)) return bad("anchor id outside [0, vocab)");
     if (ids[0] != anchor) return bad("ids[0] != anchor");
@@ -186,6 +196,65 @@ Status mg_tree_build_general(int32_t anchor, uint32_t n_nodes, const int32_t* id
     t.max_depth = max_depth;
     t.n_alt     = n_nodes - 1u - max_depth;
     finish_tree(&t, n_nodes);
+    *out = t;
+    return Status::Ok();
+}
+
+Status mg_tree_build_comb64(int32_t anchor, const int32_t* draft, uint32_t k, const int32_t* alt1, const int32_t* alt2,
+                            const int32_t* alt3, int32_t hist_pos, MgSpecTree* out, const MgTreeBuildOptions& opt) {
+    if (out == nullptr) return bad("out == nullptr");
+    if (k > kMgTreeMaxDraft) return bad("k > 15");
+    if (k > 0u && draft == nullptr) return bad("draft == nullptr with k > 0");
+    if (opt.vocab == 0u) return bad("vocab == 0");
+    if (!in_vocab(anchor, opt.vocab)) return bad("anchor id outside [0, vocab)");
+    for (uint32_t i = 0; i < k; ++i)
+        if (!in_vocab(draft[i], opt.vocab)) return bad("draft id outside [0, vocab)");
+    if (hist_pos < 0) return bad("hist_pos < 0");
+    if (int64_t(hist_pos) + int64_t(k) > int64_t(INT32_MAX)) return bad("hist_pos + k overflows int32");
+    if (opt.max_nodes < 1u + k || opt.max_nodes > kMgTreeMaxNodes) return bad("max_nodes outside [1 + k, 64]");
+
+    // ---- anchor + #1 main chain (always fits: max_nodes >= 1 + k)
+    MgSpecTree t{};
+    t.k        = k;
+    t.hist_pos = hist_pos;
+    add_node(&t, 0u, -1, anchor, -1, 1.0f);
+    for (uint32_t i = 0; i < k; ++i) add_node(&t, i + 1u, int32_t(i), draft[i], -1, 1.0f);
+    uint32_t       n   = 1u + k;
+    const uint32_t cap = opt.max_nodes;
+
+    // ---- #2 hedges (sibling of draft[i] below node i); a1_idx[i] = node index of the depth i + 1 hedge, -1 = none
+    int32_t a1_idx[kMgTreeMaxDraft];
+    for (uint32_t i = 0; i < kMgTreeMaxDraft; ++i) a1_idx[i] = -1;
+    if (alt1 != nullptr) {
+        for (uint32_t i = 0; i < k && n < cap; ++i) {
+            const int32_t a = alt1[i];
+            if (!in_vocab(a, opt.vocab) || a == draft[i]) continue;
+            add_node(&t, n, int32_t(i), a, int32_t(i), 1.0f);
+            a1_idx[i] = int32_t(n);
+            ++n;
+        }
+    }
+    // ---- depth-2 parallel-block continuations: draft[i + 1] below the #2 hedge of depth i + 1. a1_idx[i] < n keeps
+    // strict topological order; the hedge is a fresh leaf, so the continuation is never a duplicate sibling.
+    for (uint32_t i = 0; i + 1u < k && n < cap; ++i) {
+        if (a1_idx[i] < 0) continue;
+        add_node(&t, n, a1_idx[i], draft[i + 1u], -1, 1.0f);
+        ++n;
+    }
+    // ---- #3 then #4 hedges, deduplicated against every existing child of node i
+    const int32_t* const tiers[2] = {alt2, alt3};
+    for (const int32_t* alt : tiers) {
+        if (alt == nullptr) continue;
+        for (uint32_t i = 0; i < k && n < cap; ++i) {
+            const int32_t a = alt[i];
+            if (!in_vocab(a, opt.vocab) || has_child(t, n, int32_t(i), a)) continue;
+            add_node(&t, n, int32_t(i), a, int32_t(i), 1.0f);
+            ++n;
+        }
+    }
+    t.n_alt     = n - 1u - k;
+    t.max_depth = k;  // continuations sit at depth i + 2 <= k
+    finish_tree(&t, n);
     *out = t;
     return Status::Ok();
 }

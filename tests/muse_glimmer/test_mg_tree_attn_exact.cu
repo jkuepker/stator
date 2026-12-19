@@ -1,10 +1,14 @@
 // tests/muse_glimmer/test_mg_tree_attn_exact.cu — Wave D additions of kernels/mg_tree_attn_exact.{hpp,cu}:
-//   * mg_tree_qk_norm_rope_exact (ONE launch, R <= 32) == BITWISE the engine's two half-split mg_qk_norm_rope_exact
-//     calls (rows [0, 16) / [16, R), MgStepMetaDev halves pos = live ? node_pos : -1), RoPE on / off, padding rows,
+//   * mg_tree_qk_norm_rope_exact (ONE launch, R <= 64) == BITWISE per-16-row-chunk mg_qk_norm_rope_exact calls
+//     (rows [16 h, 16 h + 16), MgStepMetaDev chunk images pos = live ? node_pos : -1), RoPE on / off, padding rows,
 //     in place and out of place, small and ~1M positions (Payne-Hanek path of the RoPE sin / cos)
 //   * fused attn_gate (gate_bf16 != nullptr) of mg_swa_attn_tree_exact / mg_full_attn_tree_exact == BITWISE the ungated
 //     call followed by mg_attn_gate_exact, split on / off, padding rows, gate aliasing out
-//   * argument guards, resource audits (Wave D ext audit: 5 kernels, localSizeBytes == 0; base audit still 6)
+//   * Wave E-C comb64 trees (R = 32 / 46 / 61 / 64, u64 ancestor masks): tree QK norm + RoPE == chunked calls; SWA /
+//     paged tree attention == BITWISE sequential 1-row decode along every root-to-leaf path (ring wrap, small windows,
+//     page boundaries, split on / off); accepted #2-hedge + depth-2-continuation path committed exactly
+//   * argument guards (rows > 64, d_meta / d_tree not 8-byte aligned), resource audits (Wave D ext audit: 5 kernels,
+//     localSizeBytes == 0; base audit still 6)
 //
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device.
 
@@ -22,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 using namespace stator;
@@ -118,9 +123,46 @@ MgSpecTree make_tree(Rng& r, int32_t hist, uint32_t k, uint32_t alt_every) {
     return t;
 }
 
-// The engine's half-meta image (mg_graph.cpp upload_tree): half h covers tree rows [16 h, 16 h + 16).
-void half_metas(const MgSpecTree& t, mgk::MgStepMetaDev* half) {
-    for (uint32_t hf = 0; hf < 2u; ++hf) {
+// Wave E-C flat comb (k = 15, all tiers distinct and valid): exactly min(cap, 64) nodes —
+// chain 1..15, #2 hedges 16..30, depth-2 continuations 31..44, #3 hedges 45..59, #4 hedges 60..63.
+MgSpecTree comb_tree(Rng& r, int32_t hist, uint32_t cap, int32_t* draft, int32_t* a1) {
+    int32_t a2[kMgTreeMaxDraft] = {};
+    int32_t a3[kMgTreeMaxDraft] = {};
+    for (uint32_t i = 0; i < kMgTreeMaxDraft; ++i) {
+        draft[i] = int32_t(r.below(250));
+        a1[i]    = int32_t(250 + r.below(250));
+        a2[i]    = int32_t(500 + r.below(250));
+        a3[i]    = int32_t(750 + r.below(250));
+    }
+    mg::MgTreeBuildOptions opt;
+    opt.vocab     = 1000;
+    opt.max_nodes = cap;
+    MgSpecTree   t{};
+    const Status s =
+        mg::mg_tree_build_comb64(int32_t(r.below(1000)), draft, kMgTreeMaxDraft, a1, a2, a3, hist, &t, opt);
+    if (!s.ok()) std::printf("  comb_tree: %s\n", s.message.c_str());
+    return t;
+}
+
+uint32_t path_of(const MgSpecTree& t, uint32_t node, int32_t* path) {
+    const uint32_t len = uint32_t(t.depth[node]) + 1u;
+    int32_t        c   = int32_t(node);
+    for (uint32_t d = len; d-- > 0;) {
+        path[d] = c;
+        c       = t.parent[c];
+    }
+    return len;
+}
+
+bool is_leaf(const MgSpecTree& t, uint32_t node) {
+    for (uint32_t c = 0; c < t.n_nodes; ++c)
+        if (t.parent[c] == int32_t(node)) return false;
+    return true;
+}
+
+// The engine's per-16-row step-meta images (mg_graph.cpp upload_tree): chunk h covers tree rows [16 h, 16 h + 16).
+void half_metas(const MgSpecTree& t, mgk::MgStepMetaDev* half, uint32_t n_half) {
+    for (uint32_t hf = 0; hf < n_half; ++hf) {
         mgk::MgStepMetaDev& sm = half[hf];
         std::memset(&sm, 0, sizeof(sm));
         sm.hist_len = t.hist_pos;
@@ -137,16 +179,35 @@ void half_metas(const MgSpecTree& t, mgk::MgStepMetaDev* half) {
 // =====================================================================================================================
 // 1. Single-launch tree QK norm + RoPE
 // =====================================================================================================================
+void qk_run(const MgSpecTree& t, Rng& r, int32_t hist, uint32_t rows, uint32_t qh, uint32_t kh, bool rope,
+            bool in_place);
+
 void qk_case(int32_t hist, uint32_t k, uint32_t alt_every, uint32_t rows, uint32_t qh, uint32_t kh, bool rope,
              bool in_place, uint64_t seed) {
     Rng              r(seed);
-    const MgSpecTree t  = make_tree(r, hist, k, alt_every);
-    const size_t     sq = size_t(qh) * mgk::kMgHeadDim, sk = size_t(kh) * mgk::kMgHeadDim;
+    const MgSpecTree t = make_tree(r, hist, k, alt_every);
+    qk_run(t, r, hist, rows, qh, kh, rope, in_place);
+}
+
+// comb64 tree with budget `cap` (R = cap rows of live nodes) + `pad` padding rows.
+void qk_comb_case(int32_t hist, uint32_t cap, uint32_t pad, uint32_t qh, uint32_t kh, bool rope, bool in_place,
+                  uint64_t seed) {
+    Rng              r(seed);
+    int32_t          draft[kMgTreeMaxDraft] = {};
+    int32_t          a1[kMgTreeMaxDraft]    = {};
+    const MgSpecTree t                      = comb_tree(r, hist, cap, draft, a1);
+    qk_run(t, r, hist, std::min<uint32_t>(kMgTreeMaxNodes, t.n_nodes + pad), qh, kh, rope, in_place);
+}
+
+void qk_run(const MgSpecTree& t, Rng& r, int32_t hist, uint32_t rows, uint32_t qh, uint32_t kh, bool rope,
+            bool in_place) {
+    const size_t sq = size_t(qh) * mgk::kMgHeadDim, sk = size_t(kh) * mgk::kMgHeadDim;
+    const uint32_t n_half = (rows + mgk::kMgMaxRows - 1u) / mgk::kMgMaxRows;  // 16-row step-meta chunks
     Managed<uint16_t>           qi(rows * sq), ki(rows * sk), qa(rows * sq), ka(rows * sk), qb(rows * sq),
         kb(rows * sk);
     Managed<float>              inv(64);
     Managed<MgTreeMetaDev>      tm(1);
-    Managed<mgk::MgStepMetaDev> hm(2);
+    Managed<mgk::MgStepMetaDev> hm(n_half);
     if (qi.p == nullptr || kb.p == nullptr || inv.p == nullptr || tm.p == nullptr || hm.p == nullptr) {
         report(false, "qk case alloc");
         return;
@@ -155,10 +216,10 @@ void qk_case(int32_t hist, uint32_t k, uint32_t alt_every, uint32_t rows, uint32
     fill_bf16(ki.p, ki.n, r, 3.0f);
     mgk::mg_rope_inv_freq_host(mgk::kMgRopeTheta, mgk::kMgHeadDim, inv.p);
     *tm.p = t.meta;
-    half_metas(t, hm.p);
+    half_metas(t, hm.p, n_half);
     std::memset(qa.p, 0xA5, qa.bytes());
     std::memset(ka.p, 0xA5, ka.bytes());
-    // Reference: two half calls (out of place into qa / ka).
+    // Reference: one mg_qk_norm_rope_exact call per 16-row chunk (out of place into qa / ka).
     bool ok = true;
     for (uint32_t r0 = 0; ok && r0 < rows; r0 += mgk::kMgMaxRows) {
         const uint32_t m = std::min(mgk::kMgMaxRows, rows - r0);
@@ -185,9 +246,139 @@ void qk_case(int32_t hist, uint32_t k, uint32_t alt_every, uint32_t rows, uint32
     ok = ok && s.ok() && dev_sync();
     const bool same = ok && std::memcmp(qa.p, qb.p, qa.bytes()) == 0 && std::memcmp(ka.p, kb.p, ka.bytes()) == 0;
     report(same,
-           "tree qk_norm_rope (n %u, rows %u, hist %d, %u/%u heads, rope %d, %s) == 2 half-split mg_qk_norm_rope_exact "
-           "(bitwise)",
-           t.n_nodes, rows, hist, qh, kh, rope ? 1 : 0, in_place ? "in place" : "out of place");
+           "tree qk_norm_rope (n %u, rows %u, hist %d, %u/%u heads, rope %d, %s) == %u 16-row mg_qk_norm_rope_exact "
+           "chunks (bitwise)",
+           t.n_nodes, rows, hist, qh, kh, rope ? 1 : 0, in_place ? "in place" : "out of place", n_half);
+}
+
+// =====================================================================================================================
+// 1b. comb64 tree attention (R = 32 / 46 / 61 / 64) == sequential 1-row decode along every path + accepted commit
+// =====================================================================================================================
+struct CombCase {
+    bool     paged;
+    int32_t  hist;
+    uint32_t R;      // comb64 node budget == live rows
+    uint32_t kh, G;
+    bool     split;
+    uint32_t window, cap;  // SWA: window / ring_cap; paged: cap = page_tokens
+};
+
+void comb_attn_case(const CombCase& c, uint64_t seed) {
+    Rng              r(seed);
+    int32_t          draft[kMgTreeMaxDraft] = {};
+    int32_t          a1[kMgTreeMaxDraft]    = {};
+    const MgSpecTree t                      = comb_tree(r, c.hist, c.R, draft, a1);
+    const uint32_t   rows                   = t.n_nodes;
+    const uint32_t   qh                     = c.kh * c.G;
+    const uint32_t   width                  = c.kh * mgk::kMgHeadDim;
+    const size_t     sq                     = size_t(qh) * mgk::kMgHeadDim;
+    const uint32_t   pt                     = c.cap;
+    const uint32_t   nblk  = c.paged ? uint32_t((uint64_t(c.hist) + kMgTreeMaxNodes + pt - 1u) / pt) : 1u;
+    const uint32_t   pages = nblk + 2u;
+    const size_t     nkv   = c.paged ? size_t(pages) * pt * width : size_t(c.cap) * width;
+    Managed<uint16_t> q(rows * sq), ks(size_t(rows) * width), vs(size_t(rows) * width), kk(nkv), vv(nkv), kk2(nkv),
+        vv2(nkv), o1(rows * sq), o2(rows * sq);
+    Managed<int32_t>       table(nblk);
+    Managed<float>         part(mgk::mg_tree_attn_partial_bytes(rows, qh) / 4u);
+    Managed<MgTreeMetaDev> meta(1);
+    if (q.p == nullptr || vv2.p == nullptr || o2.p == nullptr || table.p == nullptr || part.p == nullptr ||
+        meta.p == nullptr) {
+        report(false, "comb case alloc");
+        return;
+    }
+    if (t.n_nodes != c.R) {
+        report(false, "comb64 R = %u built %u nodes", c.R, t.n_nodes);
+        return;
+    }
+    fill_bf16(q.p, q.n, r, 2.0f);
+    fill_bf16(ks.p, ks.n, r, 1.0f);
+    fill_bf16(vs.p, vs.n, r, 1.0f);
+    std::vector<uint16_t> ek(nkv), ev(nkv);
+    fill_bf16(ek.data(), nkv, r, 1.0f);
+    fill_bf16(ev.data(), nkv, r, 1.0f);
+    std::vector<int32_t> perm(pages);
+    for (uint32_t i = 0; i < pages; ++i) perm[i] = int32_t(i);
+    for (uint32_t i = pages; i > 1u; --i) std::swap(perm[i - 1u], perm[r.below(i)]);
+    for (uint32_t i = 0; i < nblk; ++i) table.p[i] = perm[i];
+    std::memcpy(kk.p, ek.data(), nkv * 2u);
+    std::memcpy(vv.p, ev.data(), nkv * 2u);
+    std::memset(o1.p, 0xA5, o1.bytes());
+    *meta.p = t.meta;
+    const mgk::MgPagedKv kv{kk.p, vv.p, nullptr, nullptr, table.p, pt, pages, nblk, KVDtype::BF16};
+    const mgk::MgPagedKv kv2{kk2.p, vv2.p, nullptr, nullptr, table.p, pt, pages, nblk, KVDtype::BF16};
+    float*               pp = c.split ? part.p : nullptr;
+    const uint64_t       pb = c.split ? part.bytes() : 0u;
+    Status               s  = c.paged ? mgk::mg_full_attn_tree_exact(nullptr, q.p, ks.p, vs.p, kv, o1.p, pp, pb, rows,
+                                                                     qh, c.kh, mgk::kMgHeadDim, meta.p)
+                                      : mgk::mg_swa_attn_tree_exact(nullptr, q.p, ks.p, vs.p, kk.p, vv.p, o1.p, pp, pb,
+                                                                    rows, qh, c.kh, mgk::kMgHeadDim, c.cap, c.window,
+                                                                    meta.p);
+    bool       ok        = s.ok() && dev_sync();
+    const bool kv_intact =
+        ok && std::memcmp(kk.p, ek.data(), nkv * 2u) == 0 && std::memcmp(vv.p, ev.data(), nkv * 2u) == 0;
+    // Sequential 1-row reference along every root-to-leaf path (fresh KV copy per path).
+    for (uint32_t leaf = 0; ok && leaf < t.n_nodes; ++leaf) {
+        if (!is_leaf(t, leaf)) continue;
+        int32_t        path[kMgTreeMaxNodes] = {};
+        const uint32_t len                   = path_of(t, leaf, path);
+        std::memcpy(kk2.p, ek.data(), nkv * 2u);
+        std::memcpy(vv2.p, ev.data(), nkv * 2u);
+        for (uint32_t d = 0; ok && d < len; ++d) {
+            const size_t  node = size_t(path[d]);
+            const int32_t pos  = c.hist + int32_t(d);
+            if (c.paged) {
+                ok = mgk::mg_paged_kv_write_exact(nullptr, ks.p + node * width, vs.p + node * width, kv2, 1, c.kh,
+                                                  mgk::kMgHeadDim, nullptr, pos)
+                         .ok() &&
+                     mgk::mg_full_attn_exact(nullptr, q.p + node * sq, kv2, o2.p + node * sq, pp, pb, 1, qh, c.kh,
+                                             mgk::kMgHeadDim, nullptr, pos)
+                         .ok();
+            } else {
+                ok = mgk::mg_swa_attn_exact(nullptr, q.p + node * sq, ks.p + node * width, vs.p + node * width, kk2.p,
+                                            vv2.p, o2.p + node * sq, pp, pb, 1, qh, c.kh, mgk::kMgHeadDim, c.cap,
+                                            c.window, nullptr, pos)
+                         .ok() &&
+                     mgk::mg_swa_kv_write_exact(nullptr, ks.p + node * width, vs.p + node * width, kk2.p, vv2.p, 1,
+                                                c.kh, mgk::kMgHeadDim, c.cap, nullptr, pos)
+                         .ok();
+            }
+        }
+        ok = ok && dev_sync();
+    }
+    bool same = ok;
+    for (uint32_t n = 0; same && n < t.n_nodes; ++n) same = std::memcmp(o1.p + n * sq, o2.p + n * sq, sq * 2u) == 0;
+    report(ok && same && kv_intact,
+           "comb64 %s tree (R %u, hist %d, %u/%u heads, split %d) == sequential 1-row path decode (bitwise); KV "
+           "untouched by attention",
+           c.paged ? "full" : "SWA", rows, c.hist, qh, c.kh, c.split ? 1 : 0);
+
+    // Accept anchor -> #2 hedge of depth 1 (node 16) -> depth-2 continuation draft[1] (node 31) -> main-chain-like
+    // tail beyond it is absent => bonus token; commit those 3 rows and compare with the host KV model.
+    int32_t tgt[kMgTreeMaxNodes] = {};
+    for (uint32_t n = 0; n < kMgTreeMaxNodes; ++n) tgt[n] = -3;
+    tgt[0]  = a1[0];
+    tgt[16] = draft[1];
+    tgt[31] = 5;
+    mg::MgTreeAccept acc;
+    const uint32_t   ne = mg::mg_tree_accept_greedy(t, tgt, 64, &acc, nullptr, 0);
+    MgTreeMetaDev    cm = t.meta;
+    mg::mg_tree_meta_set_commit(&cm, acc);
+    *meta.p = cm;
+    s = c.paged ? mgk::mg_tree_kv_commit_paged_exact(nullptr, ks.p, vs.p, kv, rows, c.kh, mgk::kMgHeadDim, meta.p)
+                : mgk::mg_tree_kv_commit_swa_exact(nullptr, ks.p, vs.p, kk.p, vv.p, rows, c.kh, mgk::kMgHeadDim, c.cap,
+                                                   meta.p);
+    ok = s.ok() && dev_sync();
+    for (uint32_t j = 0; j < ne; ++j) {
+        const int64_t p   = int64_t(c.hist) + j;
+        const size_t  off = c.paged ? (size_t(table.p[p / pt]) * pt + size_t(p % pt)) * width
+                                    : size_t(p % int64_t(c.cap)) * width;
+        std::memcpy(ek.data() + off, ks.p + size_t(acc.path_nodes[j]) * width, size_t(width) * 2u);
+        std::memcpy(ev.data() + off, vs.p + size_t(acc.path_nodes[j]) * width, size_t(width) * 2u);
+    }
+    report(ok && ne == 3u && acc.path_nodes[1] == 16 && acc.path_nodes[2] == 31 &&
+               std::memcmp(kk.p, ek.data(), nkv * 2u) == 0 && std::memcmp(vv.p, ev.data(), nkv * 2u) == 0,
+           "comb64 %s commit: #2 hedge + depth-2 continuation path (%u rows) written, rejected rows absent",
+           c.paged ? "paged" : "SWA ring", ne);
 }
 
 // =====================================================================================================================
@@ -282,7 +473,7 @@ void guard_tests() {
     Managed<MgTreeMetaDev> meta(1);
     uint16_t*              b  = buf.p;
     bool                   ok = true;
-    ok = ok && mgk::mg_tree_qk_norm_rope_exact(nullptr, b, b, b, b, inv.p, 33, 2, 2, 128, meta.p, true).code ==
+    ok = ok && mgk::mg_tree_qk_norm_rope_exact(nullptr, b, b, b, b, inv.p, 65, 2, 2, 128, meta.p, true).code ==
                    ErrorCode::InvalidArgument;
     ok = ok && mgk::mg_tree_qk_norm_rope_exact(nullptr, b, b, b, b, inv.p, 4, 2, 2, 128, nullptr, true).code ==
                    ErrorCode::InvalidArgument;
@@ -295,7 +486,16 @@ void guard_tests() {
     ok = ok && mgk::mg_swa_attn_tree_exact(nullptr, b, b, b, b, b, b + 4096, nullptr, 0, 2, 2, 2, 128, 2048, 2048,
                                            meta.p, mgk::kMgSoftmaxScale, b + 128)
                        .code == ErrorCode::InvalidArgument;
-    report(ok, "guards: rows > 32, rope without d_tree / inv_freq, head_dim 64, rows 0 no-op, gate aliasing q");
+    // MgTreeMetaDev holds u64 masks: a 4-byte (not 8-byte) aligned device image is rejected by every launcher.
+    const MgTreeMetaDev* mis = reinterpret_cast<const MgTreeMetaDev*>(reinterpret_cast<const char*>(meta.p) + 4);
+    ok = ok && mgk::mg_tree_qk_norm_rope_exact(nullptr, b, b, b, b, inv.p, 4, 2, 2, 128, mis, true).code ==
+                   ErrorCode::InvalidArgument;
+    ok = ok && mgk::mg_swa_attn_tree_exact(nullptr, b, b, b, b, b, b, nullptr, 0, 4, 2, 2, 128, 2048, 2048, mis).code ==
+                   ErrorCode::InvalidArgument;
+    ok = ok && mgk::mg_tree_kv_commit_swa_exact(nullptr, b, b, b, b, 4, 2, 128, 2048, mis).code ==
+                   ErrorCode::InvalidArgument;
+    report(ok, "guards: rows > 64, rope without d_tree / inv_freq, head_dim 64, rows 0 no-op, gate aliasing q, "
+               "d_meta / d_tree not 8-byte aligned");
 
     uint32_t lb = 0, regs = 0, nk = 0;
     Status   st = mgk::mg_tree_attn_ext_kernel_attrs_for_test(&lb, &regs, &nk);
@@ -310,7 +510,8 @@ void guard_tests() {
 } // namespace
 
 int main() {
-    std::printf("test_mg_tree_attn_exact — single-launch tree QK norm + RoPE, fused tree attn_gate (R <= 32)\n");
+    std::printf("test_mg_tree_attn_exact — single-launch tree QK norm + RoPE, fused tree attn_gate, comb64 "
+                "(R <= 64)\n");
     int               n_dev = 0;
     const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
     if (pe != cudaSuccess || n_dev == 0) {
@@ -319,7 +520,7 @@ int main() {
         return 77;
     }
 
-    section("mg_tree_qk_norm_rope_exact == two half-split mg_qk_norm_rope_exact calls");
+    section("mg_tree_qk_norm_rope_exact == 16-row-chunk mg_qk_norm_rope_exact calls");
     uint64_t seed = 11;
     // (hist, k, alt_every, rows, q_heads, kv_heads, rope, in_place)
     qk_case(0, 0, 0, 1, 32, 4, true, false, seed++);          // anchor only
@@ -345,6 +546,27 @@ int main() {
         {true, 511, 15, 1, 0, 1, 16, false, true},
     };
     for (const GateCase& c : gc) gate_case(c, seed++);
+
+    section("comb64 (R = 32 / 46 / 61 / 64): tree qk_norm_rope == 16-row chunks, tree attention == sequential decode");
+    // (hist, R, padding rows, q_heads, kv_heads, rope, in_place)
+    qk_comb_case(2040, 32u, 0u, 32, 4, true, false, seed++);
+    qk_comb_case(4100, 46u, 1u, 32, 4, true, true, seed++);
+    qk_comb_case(1048000, 61u, 2u, 32, 4, true, false, seed++);  // ~1M positions, padding rows 61 / 62
+    qk_comb_case(300, 64u, 0u, 32, 4, true, true, seed++);
+    qk_comb_case(300, 64u, 0u, 32, 4, false, false, seed++);  // NoPE
+    // (paged, hist, R, kv_heads, G, split, window, ring_cap | page_tokens)
+    const CombCase cc[] = {
+        {false, 2030, 32u, 2, 16, false, 2048u, 2048u},  // ring wrap inside the paths
+        {false, 5, 46u, 2, 16, true, 2048u, 2048u},
+        {false, 300, 61u, 1, 8, false, 7u, 9u},       // window < depth, ring_cap > window
+        {false, 4100, 64u, 2, 16, true, 2048u, 2048u},
+        {false, 3000, 64u, 2, 2, false, 0u, 2048u},   // unbounded window, ring-limited
+        {true, 0, 32u, 2, 16, false, 0u, 16u},
+        {true, 37, 46u, 2, 16, true, 0u, 3u},         // page boundaries every 3 positions
+        {true, 1000, 61u, 2, 8, true, 0u, 1u},        // one token per page
+        {true, 511, 64u, 1, 16, false, 0u, 256u},     // crosses the 512 page boundary
+    };
+    for (const CombCase& c : cc) comb_attn_case(c, seed++);
 
     guard_tests();
 
