@@ -691,7 +691,10 @@ void test_fused_head() {
         CHECK_OK(kn::mg_nvfp4_w4a16_r16_mma(nullptr, dx.p, w.v, lg.p, DType::F32, R));
         CHECK_OK(kn::mg_df_top16_exact(nullptr, lg.p, R, N, 0u, off, scr.p, scr.n, ri.p, rv.p));
         CHECK_OK(kn::mg_df_lm_head_top16_mma(nullptr, dx.p, w.v, R, off, hscr.p, hscr.n, fi.p, fv.p));
-        const auto gi = fi.down(), gv = fv.down(), ei = ri.down(), ev = rv.down();
+        const auto gi = fi.down();
+        const auto gv = fv.down();
+        const auto ei = ri.down();
+        const auto ev = rv.down();
         bool       same = true;
         for (size_t i = 0; i < gi.size(); ++i) same = same && gi[i] == ei[i] && fbits(gv[i]) == fbits(ev[i]);
         CHECK(same);
@@ -708,7 +711,8 @@ void test_fused_head() {
         CHECK(tie_seen);
         // R = 1 == row 0 of the R = 15 call (rows-exact).
         CHECK_OK(kn::mg_df_lm_head_top16_mma(nullptr, dx.p, w.v, 1u, off, hscr.p, hscr.n, f1.p, v1.p));
-        const auto g1 = f1.down(), gv1 = v1.down();
+        const auto g1 = f1.down();
+        const auto gv1 = v1.down();
         bool       r1 = true;
         for (uint32_t j = 0; j < 16u; ++j) r1 = r1 && g1[j] == gi[j] && fbits(gv1[j]) == fbits(gv[j]);
         CHECK(r1);
@@ -723,7 +727,9 @@ void test_fused_head() {
         Dev<float>   fv(R * 16u);
         CHECK_OK(kn::mg_nvfp4_w4a16_r16_mma(nullptr, dx.p, w.v, lg.p, DType::F32, R));
         CHECK_OK(kn::mg_df_lm_head_top16_mma(nullptr, dx.p, w.v, R, 7, hscr.p, hscr.n, fi.p, fv.p));
-        const auto l = lg.down(), gi = fi.down(), gv = fv.down();
+        const auto l = lg.down();
+        const auto gi = fi.down();
+        const auto gv = fv.down();
         bool       ok = true;
         for (uint32_t row = 0; row < R; ++row) {
             std::vector<float> s(l.begin() + row * N, l.begin() + (row + 1u) * N);
