@@ -58,21 +58,42 @@ constexpr uint64_t mg_tree_attn_partial_bytes(uint32_t rows, uint32_t q_heads) n
 //   k_ring / v_ring [ring_cap, kv_heads * 128] holding committed positions [max(0, hist_len - ring_cap), hist_len),
 //   out [rows, q_heads * 128]. rows 1..32 (>= n_nodes), ring_cap >= window and > 0 (window 0 => unbounded, ring-
 //   limited), d_meta: DEVICE MgTreeMetaDev (required). K / V pointers 4-byte aligned. q_heads / kv_heads <= 16.
+// Fused output gate (gate_bf16 != nullptr, BF16 [rows, q_heads * 128], same layout as out; may alias out, must not
+//   alias q): out[i] = bf16(float(bf16(o_i)) * (1 / (1 + expf(-float(gate[i]))))) — the attention output is rounded
+//   to BF16 FIRST, then gated with IEEE-strict FP32 ops and rounded again: BITWISE identical to the ungated call
+//   followed by mg_attn_gate_exact(out, gate, out, rows, q_heads * 128) (padding rows included), in both split modes.
+//   gate_bf16 == nullptr => ungated (unchanged behaviour).
 Status mg_swa_attn_tree_exact(cudaStream_t stream, const uint16_t* q_bf16, const uint16_t* k_step_bf16,
                               const uint16_t* v_step_bf16, const uint16_t* k_ring_bf16, const uint16_t* v_ring_bf16,
                               uint16_t* out_bf16, float* partial_f32, uint64_t partial_bytes, uint32_t rows,
                               uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, uint32_t ring_cap,
-                              uint32_t window, const MgTreeMetaDev* d_meta, float softmax_scale = kMgSoftmaxScale);
+                              uint32_t window, const MgTreeMetaDev* d_meta, float softmax_scale = kMgSoftmaxScale,
+                              const uint16_t* gate_bf16 = nullptr);
 
 // Tree-masked full causal GQA attention (Full / NoPE layers): history keys p < hist_len gathered from the paged pool
 //   (MgPagedKv, BF16 only; FP4 => Unsupported hook), path keys p >= hist_len from k_step / v_step — the step rows are
 //   NOT written to the pool before attention. A path key whose pool slot would be unmapped (page >= max_blocks or a
 //   table entry outside [0, num_pages)) is masked exactly like the reference write-then-attend would mask it; keys are
-//   limited to p < max_blocks * page_tokens. Other arguments as mg_swa_attn_tree_exact.
+//   limited to p < max_blocks * page_tokens. Other arguments (incl. the optional fused gate_bf16) as
+//   mg_swa_attn_tree_exact.
 Status mg_full_attn_tree_exact(cudaStream_t stream, const uint16_t* q_bf16, const uint16_t* k_step_bf16,
                                const uint16_t* v_step_bf16, const MgPagedKv& kv, uint16_t* out_bf16, float* partial_f32,
                                uint64_t partial_bytes, uint32_t rows, uint32_t q_heads, uint32_t kv_heads,
-                               uint32_t head_dim, const MgTreeMetaDev* d_meta, float softmax_scale = kMgSoftmaxScale);
+                               uint32_t head_dim, const MgTreeMetaDev* d_meta, float softmax_scale = kMgSoftmaxScale,
+                               const uint16_t* gate_bf16 = nullptr);
+
+// Single-launch tree QK norm + RoPE over ALL rows 1..32 (replaces the two half-split mg_qk_norm_rope_exact launches on
+// rows [0, 16) / [16, R) with MgStepMetaDev halves pos[] = node_pos). Per (row, head) EXACTLY mg_qk_norm_rope_exact's
+// math (weightless per-head RMSNorm, q_scale / k_scale, NeoX RoPE via mg_sincosf_bits_exact, ONE BF16 rounding) with
+//   pos(r) = r < mg_tree_live_rows(*d_tree, rows) ? d_tree->node_pos[r] : -1, negative => 0 (padding row)
+// == the half-meta image the engine uploads (live ? node_pos : -1) => BITWISE identical to the two half calls.
+// use_rope == false (Full / NoPE layers): y = normalised * scale; inv_freq / d_tree are not read (may be nullptr).
+// q_in [rows, q_heads * 128] -> q_out, k_in [rows, kv_heads * 128] -> k_out (out may alias in). head_dim 128.
+// d_tree: DEVICE MgTreeMetaDev (required when use_rope, 4-byte aligned).
+Status mg_tree_qk_norm_rope_exact(cudaStream_t stream, const uint16_t* q_in, const uint16_t* k_in, uint16_t* q_out,
+                                  uint16_t* k_out, const float* inv_freq, uint32_t rows, uint32_t q_heads,
+                                  uint32_t kv_heads, uint32_t head_dim, const MgTreeMetaDev* d_tree, bool use_rope,
+                                  float q_scale = kMgQScale, float k_scale = kMgKScale, float eps = kMgRmsEps);
 
 // Accepted-path SWA ring commit (AFTER acceptance): n = clamp(d_meta->n_commit, 0, rows), hist = d_meta->hist_len
 //   (< 0 => nothing); for j in [max(0, n - ring_cap), n) with node = commit_nodes[j] in [0, min(n_nodes, rows)):
@@ -91,5 +112,10 @@ Status mg_tree_kv_commit_paged_exact(cudaStream_t stream, const uint16_t* k_step
 // Test-only resource audit over every mg_* kernel in mg_tree_attn_exact.cu (cudaFuncGetAttributes): max
 // localSizeBytes (must be 0), max numRegs, number of kernels inspected (6).
 Status mg_tree_attn_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
+
+// Test-only resource audit of the Wave D additions (kept separate so the 6-kernel audit above stays pinned):
+// mg_tree_qk_norm_rope_kernel + the 4 attention kernels carrying the fused-gate epilogue (5).
+inline constexpr uint32_t kMgTreeAttnExtNumKernels = 5;
+Status mg_tree_attn_ext_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
 
 } // namespace stator::muse_glimmer::kernels
