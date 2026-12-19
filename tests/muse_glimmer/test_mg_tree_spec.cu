@@ -1,0 +1,684 @@
+// tests/muse_glimmer/test_mg_tree_spec.cu — Muse-Glimmer-1.5 multi-branch DFlash-2 tree speculation (R <= 32):
+// mg_tree_spec.{hpp,cpp} (builder, greedy acceptance, key-range helpers) and kernels/mg_tree_attn_exact.{hpp,cu}.
+//
+// CPU section (always runs):
+//   * tree build: k = 1 (no alt), k = 15 with an alternate at every depth (31 nodes), no alternates (nullptr / all -1),
+//     duplicate (== draft) / negative / out-of-vocab alternates dropped, probability filter + R budget (top
+//     probability kept, numbered by chain index), MgDFlashProposal overload, invalid arguments (out untouched),
+//     MgTreeMetaDev layout + image
+//   * greedy acceptance: full main-chain hit (n_emit k + 1), reject -> alternate hit, reject -> alternate miss, stop
+//     token in the middle of the chain / on an alternate, remaining (max_tokens) truncation, remaining 0, commit image
+//   * mg_tree_key_range / mg_tree_ancestor_at spot checks, rollback flag
+// GPU section:
+//   * mg_swa_attn_tree_exact == BITWISE sequential 1-row mg_swa_attn_exact + mg_swa_kv_write_exact along every
+//     root-to-leaf path (hist 0 / 5 / 2040 ring wrap / 4100, window 2048 and small windows with ring_cap > window,
+//     window 0, split on / off, 32/2 and 16/1 heads, padding rows +0.0, ring untouched by attention)
+//   * mg_full_attn_tree_exact == BITWISE sequential mg_paged_kv_write_exact + 1-row mg_full_attn_exact (shuffled table,
+//     page_tokens 16 / 3 / 1 so paths cross pages, pool untouched by attention)
+//   * KV compaction: mg_tree_kv_commit_{swa,paged}_exact write exactly the accepted path rows (rejected rows absent)
+//   * argument guards, resource audit (6 kernels, localSizeBytes == 0)
+//
+// Exit code: 0 = pass, 1 = failure, 77 = no CUDA device (the CPU section still runs and can fail with 1).
+
+#include "models/muse_glimmer/kernels/mg_kernels.hpp"
+#include "models/muse_glimmer/kernels/mg_tree_attn_exact.hpp"
+#include "models/muse_glimmer/mg_dflash.hpp"
+#include "models/muse_glimmer/mg_tree_spec.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace stator;
+namespace mg  = stator::muse_glimmer;
+namespace mgk = stator::muse_glimmer::kernels;
+
+using mg::kMgTreeMaxDraft;
+using mg::kMgTreeMaxNodes;
+using mg::MgSpecTree;
+using mg::MgTreeAccept;
+using mg::MgTreeMetaDev;
+
+namespace {
+
+// =====================================================================================================================
+// Reporting
+// =====================================================================================================================
+int g_checks   = 0;
+int g_failures = 0;
+
+__attribute__((format(printf, 2, 3))) bool report(bool ok, const char* f, ...) {
+    ++g_checks;
+    if (!ok) ++g_failures;
+    std::printf("  [%s] ", ok ? "PASS" : "FAIL");
+    va_list ap;
+    va_start(ap, f);
+    std::vprintf(f, ap);
+    va_end(ap);
+    std::printf("\n");
+    return ok;
+}
+
+void section(const char* title) { std::printf("\n== %s ==\n", title); }
+
+// =====================================================================================================================
+// RNG + BF16
+// =====================================================================================================================
+struct Rng {
+    uint64_t s;
+    explicit Rng(uint64_t seed) : s(seed) {}
+    uint64_t next() {
+        uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+        z          = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z          = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    uint32_t below(uint32_t n) { return n == 0u ? 0u : uint32_t(next() % n); }
+    float    gauss() {
+        const double u1 = (double(next() >> 11) + 1.0) / 9007199254740993.0;
+        const double u2 = double(next() >> 11) / 9007199254740992.0;
+        return float(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+    }
+};
+
+uint16_t f2bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return uint16_t((u >> 16) | 0x40u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+
+void fill_bf16(uint16_t* p, size_t n, Rng& r, float scale) {
+    for (size_t i = 0; i < n; ++i) p[i] = f2bf(r.gauss() * scale);
+}
+
+// Managed (unified) buffer: host-visible after cudaDeviceSynchronize.
+template <typename T>
+struct Managed {
+    T*     p = nullptr;
+    size_t n = 0;
+    explicit Managed(size_t count) : n(count) {
+        void* q = nullptr;
+        if (cudaMallocManaged(&q, std::max<size_t>(count, 1u) * sizeof(T)) == cudaSuccess) {
+            p = static_cast<T*>(q);
+            std::memset(q, 0, std::max<size_t>(count, 1u) * sizeof(T));
+        }
+    }
+    ~Managed() {
+        if (p != nullptr) cudaFree(p);
+    }
+    Managed(const Managed&)            = delete;
+    Managed& operator=(const Managed&) = delete;
+    size_t   bytes() const { return n * sizeof(T); }
+};
+
+bool dev_sync() { return cudaDeviceSynchronize() == cudaSuccess; }
+
+// =====================================================================================================================
+// Tree helpers
+// =====================================================================================================================
+uint32_t popcount32(uint32_t v) {
+    uint32_t c = 0;
+    for (; v != 0u; v &= v - 1u) ++c;
+    return c;
+}
+
+uint32_t path_of(const MgSpecTree& t, uint32_t node, int32_t* path) {
+    const uint32_t len = uint32_t(t.depth[node]) + 1u;
+    int32_t        c   = int32_t(node);
+    for (uint32_t d = len; d-- > 0;) {
+        path[d] = c;
+        c       = t.parent[c];
+    }
+    return len;
+}
+
+bool is_leaf(const MgSpecTree& t, uint32_t node) {
+    for (uint32_t c = 0; c < t.n_nodes; ++c)
+        if (t.parent[c] == int32_t(node)) return false;
+    return true;
+}
+
+// Builder tree of the GPU scenarios: k drafts, an alternate at every `alt_every`-th depth (0 => none).
+MgSpecTree make_tree(Rng& r, int32_t hist, uint32_t k, uint32_t alt_every) {
+    int32_t draft[kMgTreeMaxDraft] = {};
+    int32_t alt[kMgTreeMaxDraft]   = {};
+    for (uint32_t i = 0; i < k; ++i) {
+        draft[i] = int32_t(r.below(1000));
+        alt[i]   = (alt_every != 0u && i % alt_every == 0u) ? (draft[i] + 1) % 1000 : -1;
+    }
+    mg::MgTreeBuildOptions opt;
+    opt.vocab = 1000;
+    MgSpecTree   t{};
+    const Status s = mg::mg_tree_build(int32_t(r.below(1000)), draft, k, alt, nullptr, hist, &t, opt);
+    if (!s.ok()) std::printf("  make_tree: %s\n", s.message.c_str());
+    return t;
+}
+
+// A hand-made deep general tree (a 31-deep chain with a side branch), exercising depth > 15 in the kernels.
+MgSpecTree deep_tree(int32_t hist) {
+    MgSpecTree t{};
+    t.hist_pos = hist;
+    t.n_nodes  = kMgTreeMaxNodes;
+    for (uint32_t c = 0; c < 31u; ++c) t.parent[c] = int32_t(c) - 1;  // chain 0 .. 30
+    t.parent[31] = 7;                                                  // side leaf at depth 8
+    for (uint32_t c = 0; c < kMgTreeMaxNodes; ++c) {
+        const int32_t p   = t.parent[c];
+        t.depth[c]        = p < 0 ? 0 : t.depth[p] + 1;
+        t.pos[c]          = hist + t.depth[c];
+        t.ancestor_mask[c] = (p < 0 ? 0u : t.ancestor_mask[p]) | (1u << c);
+        t.ids[c]          = int32_t(c);
+        t.alt_of[c]       = -1;
+    }
+    t.k              = kMgTreeMaxDraft;
+    MgTreeMetaDev& m = t.meta;
+    m.hist_len       = hist;
+    m.n_nodes        = int32_t(t.n_nodes);
+    for (uint32_t c = 0; c < kMgTreeMaxNodes; ++c) {
+        m.node_pos[c]      = t.pos[c];
+        m.ancestor_mask[c] = t.ancestor_mask[c];
+        m.commit_nodes[c]  = -1;
+        m.ids[c]           = t.ids[c];
+    }
+    return t;
+}
+
+// =====================================================================================================================
+// CPU section
+// =====================================================================================================================
+void cpu_build_tests() {
+    section("tree build");
+    report(sizeof(MgTreeMetaDev) == 524u && offsetof(MgTreeMetaDev, node_pos) == 12u &&
+               offsetof(MgTreeMetaDev, ancestor_mask) == 140u && offsetof(MgTreeMetaDev, commit_nodes) == 268u &&
+               offsetof(MgTreeMetaDev, ids) == 396u && kMgTreeMaxNodes == 32u,
+           "MgTreeMetaDev layout (524 B) and kMgTreeMaxNodes == 32");
+    {
+        const int32_t draft[1] = {42};
+        MgSpecTree    t{};
+        const Status  s = mg::mg_tree_build(7, draft, 1, nullptr, nullptr, 100, &t);
+        report(s.ok() && t.n_nodes == 2u && t.k == 1u && t.n_alt == 0u && t.ids[0] == 7 && t.ids[1] == 42 &&
+                   t.parent[0] == -1 && t.parent[1] == 0 && t.pos[0] == 100 && t.pos[1] == 101 &&
+                   t.ancestor_mask[0] == 1u && t.ancestor_mask[1] == 3u && t.meta.hist_len == 100 &&
+                   t.meta.n_nodes == 2 && t.meta.n_commit == 0 && t.meta.node_pos[2] == -1 &&
+                   t.meta.ancestor_mask[2] == 0u && t.meta.ids[1] == 42 && t.meta.commit_nodes[0] == -1,
+               "k = 1, no alternates: 2 nodes, masks {1, 3}, pos {P, P + 1}, meta image");
+    }
+    {
+        int32_t draft[kMgTreeMaxDraft] = {};
+        int32_t alt[kMgTreeMaxDraft]   = {};
+        for (uint32_t i = 0; i < kMgTreeMaxDraft; ++i) {
+            draft[i] = int32_t(1000 + i);
+            alt[i]   = int32_t(2000 + i);
+        }
+        MgSpecTree   t{};
+        const Status s  = mg::mg_tree_build(5, draft, kMgTreeMaxDraft, alt, nullptr, 3000, &t);
+        bool         ok = s.ok() && t.n_nodes == 31u && t.n_alt == 15u;
+        for (uint32_t i = 0; ok && i < kMgTreeMaxDraft; ++i) {
+            const uint32_t m = i + 1u, a = 16u + i;
+            ok = t.parent[m] == int32_t(i) && t.ids[m] == draft[i] && t.depth[m] == int32_t(i + 1u) &&
+                 t.pos[m] == 3000 + int32_t(i + 1u) && t.ancestor_mask[m] == ((2u << m) - 1u) &&
+                 t.parent[a] == int32_t(i) && t.ids[a] == alt[i] && t.depth[a] == int32_t(i + 1u) &&
+                 t.pos[a] == t.pos[m] && t.alt_of[a] == int32_t(i) &&
+                 t.ancestor_mask[a] == (t.ancestor_mask[i] | (1u << a)) &&
+                 popcount32(t.ancestor_mask[a]) == i + 2u;
+        }
+        report(ok && t.meta.n_nodes == 31 && t.meta.node_pos[31] == -1,
+               "k = 15, alternate at every depth: 31 nodes (<= 32), alt i -> node 16 + i, parent i, same pos");
+    }
+    {
+        int32_t draft[6]  = {1, 2, 3, 4, 5, 6};
+        int32_t none[6]   = {-1, -1, -1, -1, -1, -1};
+        MgSpecTree   a{}, b{};
+        const Status sa = mg::mg_tree_build(0, draft, 6, nullptr, nullptr, 0, &a);
+        const Status sb = mg::mg_tree_build(0, draft, 6, none, nullptr, 0, &b);
+        report(sa.ok() && sb.ok() && a.n_nodes == 7u && b.n_nodes == 7u && a.n_alt == 0u && b.n_alt == 0u &&
+                   std::memcmp(&a.meta, &b.meta, sizeof(MgTreeMetaDev)) == 0,
+               "no alternates (nullptr == all -1): main chain only");
+    }
+    {
+        int32_t draft[6] = {10, 11, 12, 13, 14, 15};
+        int32_t alt[6]   = {10, 99, -5, 202048, 11, 13};  // dup, ok, negative, out of vocab, ok (dup elsewhere), ok
+        MgSpecTree   t{};
+        const Status s = mg::mg_tree_build(0, draft, 6, alt, nullptr, 50, &t);
+        report(s.ok() && t.n_nodes == 10u && t.n_alt == 3u && t.ids[7] == 99 && t.parent[7] == 1 && t.ids[8] == 11 &&
+                   t.parent[8] == 4 && t.ids[9] == 13 && t.parent[9] == 5 && t.alt_of[9] == 5,
+               "duplicate (== draft) / negative / out-of-vocab alternates dropped; kept ones numbered by depth");
+    }
+    {
+        int32_t draft[5] = {1, 2, 3, 4, 5};
+        int32_t alt[5]   = {11, 12, 13, 14, 15};
+        float   pr[5]    = {0.1f, 0.9f, 0.5f, 0.9f, 0.05f};
+        mg::MgTreeBuildOptions opt;
+        opt.max_nodes = 1u + 5u + 2u;  // room for two alternates
+        MgSpecTree   t{};
+        const Status s = mg::mg_tree_build(0, draft, 5, alt, pr, 0, &t, opt);
+        report(s.ok() && t.n_nodes == 8u && t.ids[6] == 12 && t.ids[7] == 14,
+               "R budget keeps the 2 most probable alternates (0.9 @1, 0.9 @3), numbered by depth");
+        opt.max_nodes    = kMgTreeMaxNodes;
+        opt.min_alt_prob = 0.5f;
+        const Status s2  = mg::mg_tree_build(0, draft, 5, alt, pr, 0, &t, opt);
+        report(s2.ok() && t.n_nodes == 9u && t.ids[6] == 12 && t.ids[7] == 13 && t.ids[8] == 14,
+               "min_alt_prob 0.5 keeps alternates with p >= 0.5");
+        opt.max_nodes = 1u + 5u + 1u;
+        float tie[5]  = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+        const Status s3 = mg::mg_tree_build(0, draft, 5, alt, tie, 0, &t, opt);
+        report(s3.ok() && t.n_nodes == 7u && t.ids[6] == 11, "probability ties keep the lowest depth");
+    }
+    {
+        mg::MgDFlashProposal p;
+        p.k      = 3;
+        p.ids[0] = 4;
+        p.ids[1] = 5;
+        p.ids[2] = 6;
+        const int32_t alt[3] = {-1, 9, -1};
+        MgSpecTree    t{};
+        const Status  s = mg::mg_tree_build_from_proposal(3, p, alt, nullptr, 10, &t);
+        report(s.ok() && t.n_nodes == 5u && t.ids[3] == 6 && t.ids[4] == 9 && t.parent[4] == 1,
+               "MgDFlashProposal overload");
+    }
+    {
+        int32_t       draft[16] = {};
+        MgSpecTree    t{};
+        t.n_nodes               = 77u;
+        mg::MgTreeBuildOptions o;
+        bool          ok = true;
+        ok = ok && mg::mg_tree_build(0, draft, 16, nullptr, nullptr, 0, &t).code == ErrorCode::InvalidArgument;
+        ok = ok && mg::mg_tree_build(-1, draft, 3, nullptr, nullptr, 0, &t).code == ErrorCode::InvalidArgument;
+        ok = ok && mg::mg_tree_build(202048, draft, 3, nullptr, nullptr, 0, &t).code == ErrorCode::InvalidArgument;
+        ok = ok && mg::mg_tree_build(0, draft, 3, nullptr, nullptr, -1, &t).code == ErrorCode::InvalidArgument;
+        ok = ok && mg::mg_tree_build(0, nullptr, 3, nullptr, nullptr, 0, &t).code == ErrorCode::InvalidArgument;
+        ok = ok && mg::mg_tree_build(0, draft, 3, nullptr, nullptr, INT32_MAX - 1, &t).code ==
+                       ErrorCode::InvalidArgument;
+        o.max_nodes = 3u;
+        ok = ok && mg::mg_tree_build(0, draft, 3, nullptr, nullptr, 0, &t, o).code == ErrorCode::InvalidArgument;
+        draft[2] = 202048;
+        ok = ok && mg::mg_tree_build(0, draft, 3, nullptr, nullptr, 0, &t).code == ErrorCode::InvalidArgument;
+        ok = ok && mg::mg_tree_build(0, draft, 3, nullptr, nullptr, 0, nullptr).code == ErrorCode::InvalidArgument;
+        report(ok && t.n_nodes == 77u, "invalid arguments => InvalidArgument, out untouched");
+        MgSpecTree   z{};
+        const Status sz = mg::mg_tree_build(0, nullptr, 0, nullptr, nullptr, 0, &z);
+        report(sz.ok() && z.n_nodes == 1u && z.k == 0u, "k = 0 => anchor-only tree");
+    }
+}
+
+void cpu_accept_tests() {
+    section("greedy acceptance");
+    // Tree: anchor 100, main 1..5 = {11, 12, 13, 14, 15}, alternates at depth 1 (21, parent 0) and 3 (23, parent 2).
+    const int32_t draft[5] = {11, 12, 13, 14, 15};
+    const int32_t alt[5]   = {21, -1, 23, -1, -1};
+    MgSpecTree    t{};
+    const Status  s = mg::mg_tree_build(100, draft, 5, alt, nullptr, 40, &t);
+    report(s.ok() && t.n_nodes == 8u && t.ids[6] == 21 && t.parent[6] == 0 && t.ids[7] == 23 && t.parent[7] == 2,
+           "acceptance fixture tree");
+    const int32_t none[1] = {-7};
+    {
+        int32_t tgt[8] = {11, 12, 13, 14, 15, 77, 0, 0};
+        MgTreeAccept a;
+        const uint32_t n = mg::mg_tree_accept_greedy(t, tgt, 100, &a, none, 1);
+        bool ok = n == 6u && a.n_emit == 6u && !a.stopped;
+        for (uint32_t i = 0; ok && i < 6u; ++i) ok = a.path_nodes[i] == int32_t(i) && a.out_ids[i] == tgt[i];
+        report(ok, "full main-chain hit: n_emit = k + 1 (bonus 77)");
+        MgTreeMetaDev m = t.meta;
+        mg::mg_tree_meta_set_commit(&m, a);
+        bool cm = m.n_commit == 6;
+        for (uint32_t j = 0; j < kMgTreeMaxNodes; ++j) cm = cm && m.commit_nodes[j] == (j < 6u ? int32_t(j) : -1);
+        report(cm, "commit image: n_commit 6, commit_nodes 0..5, -1 after");
+    }
+    {
+        int32_t tgt[8] = {21, 0, 0, 0, 0, 0, 55, 0};  // draft[0] = 11 rejected, alternate 21 verified
+        MgTreeAccept a;
+        const uint32_t n = mg::mg_tree_accept_greedy(t, tgt, 100, &a, none, 1);
+        report(n == 2u && a.path_nodes[1] == 6 && a.out_ids[0] == 21 && a.out_ids[1] == 55,
+               "reject draft[0] -> alternate hit: emits 21 + bonus 55 from the alternate row");
+    }
+    {
+        int32_t tgt[8] = {11, 12, 23, 0, 0, 0, 0, 66};  // draft[2] = 13 rejected at node 2, alternate 23 (node 7) hit
+        MgTreeAccept a;
+        const uint32_t n = mg::mg_tree_accept_greedy(t, tgt, 100, &a, none, 1);
+        report(n == 4u && a.path_nodes[3] == 7 && a.out_ids[2] == 23 && a.out_ids[3] == 66,
+               "accept 2 drafts, reject draft[2] -> alternate hit at depth 3");
+    }
+    {
+        int32_t tgt[8] = {11, 30, 0, 0, 0, 0, 0, 0};  // draft[1] = 12 rejected, no alternate at depth 2
+        MgTreeAccept a;
+        const uint32_t n = mg::mg_tree_accept_greedy(t, tgt, 100, &a, none, 1);
+        report(n == 2u && a.path_nodes[1] == 1 && a.out_ids[1] == 30, "reject without alternate: correction token");
+        int32_t tgt2[8] = {31, 0, 0, 0, 0, 0, 0, 0};  // draft[0] and alternate 21 both rejected
+        const uint32_t n2 = mg::mg_tree_accept_greedy(t, tgt2, 100, &a, none, 1);
+        report(n2 == 1u && a.out_ids[0] == 31 && a.path_nodes[0] == 0, "reject -> alternate miss: 1 token");
+    }
+    {
+        const int32_t stops[2] = {13, 200008};
+        int32_t       tgt[8]   = {11, 12, 13, 14, 15, 77, 0, 0};  // the verified token 13 is a stop id
+        MgTreeAccept  a;
+        const uint32_t n = mg::mg_tree_accept_greedy(t, tgt, 100, &a, stops, 2);
+        report(n == 3u && a.stopped && a.out_ids[2] == 13, "stop token in the middle: emission ends at the stop id");
+        const int32_t stop21[1] = {21};
+        int32_t       tgt2[8]   = {21, 0, 0, 0, 0, 0, 9, 0};
+        const uint32_t n2 = mg::mg_tree_accept_greedy(t, tgt2, 100, &a, stop21, 1);
+        report(n2 == 1u && a.stopped && a.out_ids[0] == 21, "stop token == alternate id: never walks into the stop");
+    }
+    {
+        int32_t      tgt[8] = {11, 12, 13, 14, 15, 77, 0, 0};
+        MgTreeAccept a;
+        const uint32_t n3 = mg::mg_tree_accept_greedy(t, tgt, 3, &a, none, 1);
+        report(n3 == 3u && a.out_ids[2] == 13, "remaining (max_tokens) truncation: n_emit == remaining");
+        const uint32_t n0 = mg::mg_tree_accept_greedy(t, tgt, 0, &a, none, 1);
+        report(n0 == 0u && a.n_emit == 0u, "remaining 0 => nothing emitted");
+    }
+}
+
+void cpu_helper_tests() {
+    section("key-range / ancestor helpers, rollback flag");
+    Rng        r(7);
+    MgSpecTree t = make_tree(r, 5000, 15, 1);
+    bool       ok = true;
+    for (uint32_t c = 0; c < t.n_nodes; ++c) {
+        const mg::MgTreeKeyRange s = mg::mg_tree_key_range(t.meta, c, 32, false, 2048, 2048, 0);
+        const mg::MgTreeKeyRange f = mg::mg_tree_key_range(t.meta, c, 32, true, 1, 0, 1u << 20);
+        ok = ok && s.hi == t.pos[c] + 1 && s.lo == t.pos[c] + 1 - 2048 && f.lo == 0 && f.hi == t.pos[c] + 1;
+        int32_t        path[kMgTreeMaxNodes] = {};
+        const uint32_t len                   = path_of(t, c, path);
+        for (uint32_t d = 0; d < len; ++d) ok = ok && mg::mg_tree_ancestor_at(t.meta, c, 5000 + d, 32) == path[d];
+    }
+    const mg::MgTreeKeyRange pad = mg::mg_tree_key_range(t.meta, t.n_nodes, 32, false, 2048, 2048, 0);
+    const mg::MgTreeKeyRange cut = mg::mg_tree_key_range(t.meta, 3, 2, false, 2048, 2048, 0);
+    report(ok && pad.lo == 0 && pad.hi == 0 && cut.hi == 0, "SWA / full ranges, path ancestors, padding rows empty");
+    const mg::MgTreeKeyRange w0 = mg::mg_tree_key_range(t.meta, 4, 32, false, 100, 0, 0);
+    report(w0.lo == t.pos[4] - 100 && w0.hi == t.pos[4] + 1, "window 0: ring-limited lo = node_pos - ring_cap");
+
+    ::setenv(mg::kMgNoTreeVerifyEnv, "1", 1);
+    const bool off = !mg::mg_tree_verify_enabled();
+    ::setenv(mg::kMgNoTreeVerifyEnv, "0", 1);
+    const bool on0 = mg::mg_tree_verify_enabled();
+    ::unsetenv(mg::kMgNoTreeVerifyEnv);
+    report(off && on0 && mg::mg_tree_verify_enabled(), "STATOR_NO_MG_TREE_VERIFY rollback flag");
+}
+
+// =====================================================================================================================
+// GPU section
+// =====================================================================================================================
+struct SwaCase {
+    int32_t  hist;
+    uint32_t window, cap, kh, G, k, alt_every;
+    bool     split, deep;
+    uint32_t pad;
+};
+
+// Tree attention vs sequential 1-row decode along every path + ring commit of the accepted path.
+void gpu_swa_case(const SwaCase& c, uint64_t seed) {
+    Rng            r(seed);
+    MgSpecTree     t     = c.deep ? deep_tree(c.hist) : make_tree(r, c.hist, c.k, c.alt_every);
+    const uint32_t rows  = std::min<uint32_t>(kMgTreeMaxNodes, t.n_nodes + c.pad);
+    const uint32_t qh    = c.kh * c.G, width = c.kh * mgk::kMgHeadDim;
+    const size_t   sq    = size_t(qh) * mgk::kMgHeadDim;
+    const size_t   nring = size_t(c.cap) * width;
+    Managed<uint16_t> q(rows * sq), ks(size_t(rows) * width), vs(size_t(rows) * width), kr(nring), vr(nring),
+        kr2(nring), vr2(nring), o1(rows * sq), o2(rows * sq);
+    Managed<float>         part(mgk::mg_tree_attn_partial_bytes(rows, qh) / 4u);
+    Managed<MgTreeMetaDev> meta(1);
+    if (q.p == nullptr || kr2.p == nullptr || part.p == nullptr || meta.p == nullptr || o2.p == nullptr) {
+        report(false, "SWA case alloc");
+        return;
+    }
+    fill_bf16(q.p, q.n, r, 2.0f);
+    fill_bf16(ks.p, ks.n, r, 1.0f);
+    fill_bf16(vs.p, vs.n, r, 1.0f);
+    std::vector<uint16_t> ek(nring), ev(nring);
+    fill_bf16(ek.data(), nring, r, 1.0f);
+    fill_bf16(ev.data(), nring, r, 1.0f);
+    std::memcpy(kr.p, ek.data(), nring * 2u);
+    std::memcpy(vr.p, ev.data(), nring * 2u);
+    std::memset(o1.p, 0xA5, o1.bytes());
+    *meta.p             = t.meta;
+    float*         pp   = c.split ? part.p : nullptr;
+    const uint64_t pb   = c.split ? part.bytes() : 0u;
+    Status         s    = mgk::mg_swa_attn_tree_exact(nullptr, q.p, ks.p, vs.p, kr.p, vr.p, o1.p, pp, pb, rows, qh, c.kh,
+                                                      mgk::kMgHeadDim, c.cap, c.window, meta.p);
+    bool ok = s.ok() && dev_sync();
+    const bool ring_same = ok && std::memcmp(kr.p, ek.data(), nring * 2u) == 0 &&
+                           std::memcmp(vr.p, ev.data(), nring * 2u) == 0;
+    bool pad_zero = ok;
+    for (size_t i = size_t(t.n_nodes) * sq; pad_zero && i < size_t(rows) * sq; ++i) pad_zero = o1.p[i] == 0u;
+    for (uint32_t leaf = 0; ok && leaf < t.n_nodes; ++leaf) {
+        if (!is_leaf(t, leaf)) continue;
+        int32_t        path[kMgTreeMaxNodes] = {};
+        const uint32_t len                   = path_of(t, leaf, path);
+        std::memcpy(kr2.p, ek.data(), nring * 2u);
+        std::memcpy(vr2.p, ev.data(), nring * 2u);
+        for (uint32_t d = 0; ok && d < len; ++d) {
+            const size_t  node = size_t(path[d]);
+            const int32_t pos  = c.hist + int32_t(d);
+            ok = mgk::mg_swa_attn_exact(nullptr, q.p + node * sq, ks.p + node * width, vs.p + node * width, kr2.p,
+                                        vr2.p, o2.p + node * sq, pp, pb, 1, qh, c.kh, mgk::kMgHeadDim, c.cap, c.window,
+                                        nullptr, pos)
+                     .ok() &&
+                 mgk::mg_swa_kv_write_exact(nullptr, ks.p + node * width, vs.p + node * width, kr2.p, vr2.p, 1, c.kh,
+                                            mgk::kMgHeadDim, c.cap, nullptr, pos)
+                     .ok();
+        }
+        ok = ok && dev_sync();
+    }
+    bool same = ok;
+    for (uint32_t n = 0; same && n < t.n_nodes; ++n) same = std::memcmp(o1.p + n * sq, o2.p + n * sq, sq * 2u) == 0;
+    report(ok && same && ring_same && pad_zero,
+           "SWA tree (n %u, rows %u, hist %d, window %u, cap %u, %u/%u heads, split %d%s) == sequential 1-row path "
+           "decode (bitwise); ring untouched; padding +0.0",
+           t.n_nodes, rows, c.hist, c.window, c.cap, qh, c.kh, c.split ? 1 : 0, c.deep ? ", depth 30" : "");
+
+    // Accept a path that takes the alternate at depth 1 when present (else the main chain) and commit it.
+    int32_t tgt[kMgTreeMaxNodes] = {};
+    for (uint32_t n = 0; n < t.n_nodes; ++n) tgt[n] = -3;
+    for (uint32_t n = 0; n < t.n_nodes; ++n) {
+        const int32_t p = t.parent[n];
+        if (p >= 0 && tgt[p] == -3) tgt[p] = t.ids[n];  // lowest-index child (main chain)
+    }
+    for (uint32_t n = 0; n < t.n_nodes; ++n)
+        if (t.alt_of[n] == 0) tgt[0] = t.ids[n];  // prefer the depth-1 alternate
+    MgTreeAccept   acc;
+    const uint32_t ne = mg::mg_tree_accept_greedy(t, tgt, 64, &acc, nullptr, 0);
+    MgTreeMetaDev  cm = t.meta;
+    mg::mg_tree_meta_set_commit(&cm, acc);
+    *meta.p = cm;
+    s       = mgk::mg_tree_kv_commit_swa_exact(nullptr, ks.p, vs.p, kr.p, vr.p, rows, c.kh, mgk::kMgHeadDim, c.cap,
+                                               meta.p);
+    ok      = s.ok() && dev_sync();
+    const int32_t j0 = std::max<int32_t>(0, int32_t(ne) - int32_t(c.cap));
+    for (int32_t j = j0; j < int32_t(ne); ++j) {
+        const size_t slot = size_t((int64_t(c.hist) + j) % int64_t(c.cap));
+        std::memcpy(ek.data() + slot * width, ks.p + size_t(acc.path_nodes[j]) * width, size_t(width) * 2u);
+        std::memcpy(ev.data() + slot * width, vs.p + size_t(acc.path_nodes[j]) * width, size_t(width) * 2u);
+    }
+    report(ok && ne >= 1u && std::memcmp(kr.p, ek.data(), nring * 2u) == 0 &&
+               std::memcmp(vr.p, ev.data(), nring * 2u) == 0,
+           "SWA commit compaction: %u accepted path rows -> ring slots (hist + j) %% cap, rejected rows absent", ne);
+}
+
+struct FullCase {
+    int32_t  hist;
+    uint32_t pt, kh, G, k, alt_every;
+    bool     split, deep;
+};
+
+void gpu_full_case(const FullCase& c, uint64_t seed) {
+    Rng            r(seed);
+    MgSpecTree     t     = c.deep ? deep_tree(c.hist) : make_tree(r, c.hist, c.k, c.alt_every);
+    const uint32_t rows  = t.n_nodes;
+    const uint32_t qh    = c.kh * c.G, width = c.kh * mgk::kMgHeadDim;
+    const size_t   sq    = size_t(qh) * mgk::kMgHeadDim;
+    const uint32_t nblk  = uint32_t((uint64_t(c.hist) + kMgTreeMaxNodes + c.pt - 1u) / c.pt);
+    const uint32_t pages = nblk + 2u;
+    const size_t   npool = size_t(pages) * c.pt * width;
+    Managed<uint16_t> q(rows * sq), ks(size_t(rows) * width), vs(size_t(rows) * width), kp(npool), vp(npool),
+        kp2(npool), vp2(npool), o1(rows * sq), o2(rows * sq);
+    Managed<int32_t>       table(nblk);
+    Managed<float>         part(mgk::mg_tree_attn_partial_bytes(rows, qh) / 4u);
+    Managed<MgTreeMetaDev> meta(1);
+    if (q.p == nullptr || vp2.p == nullptr || table.p == nullptr || part.p == nullptr || meta.p == nullptr ||
+        o2.p == nullptr) {
+        report(false, "full case alloc");
+        return;
+    }
+    fill_bf16(q.p, q.n, r, 2.0f);
+    fill_bf16(ks.p, ks.n, r, 1.0f);
+    fill_bf16(vs.p, vs.n, r, 1.0f);
+    std::vector<uint16_t> pk(npool), pv(npool);
+    fill_bf16(pk.data(), npool, r, 1.0f);
+    fill_bf16(pv.data(), npool, r, 1.0f);
+    std::vector<int32_t> perm(pages);
+    for (uint32_t i = 0; i < pages; ++i) perm[i] = int32_t(i);
+    for (uint32_t i = pages; i > 1u; --i) std::swap(perm[i - 1u], perm[r.below(i)]);
+    for (uint32_t i = 0; i < nblk; ++i) table.p[i] = perm[i];
+    std::memcpy(kp.p, pk.data(), npool * 2u);
+    std::memcpy(vp.p, pv.data(), npool * 2u);
+    std::memcpy(kp2.p, pk.data(), npool * 2u);
+    std::memcpy(vp2.p, pv.data(), npool * 2u);
+    *meta.p = t.meta;
+    const mgk::MgPagedKv kv{kp.p, vp.p, nullptr, nullptr, table.p, c.pt, pages, nblk, KVDtype::BF16};
+    const mgk::MgPagedKv kv2{kp2.p, vp2.p, nullptr, nullptr, table.p, c.pt, pages, nblk, KVDtype::BF16};
+    float*               pp = c.split ? part.p : nullptr;
+    const uint64_t       pb = c.split ? part.bytes() : 0u;
+    Status s = mgk::mg_full_attn_tree_exact(nullptr, q.p, ks.p, vs.p, kv, o1.p, pp, pb, rows, qh, c.kh,
+                                            mgk::kMgHeadDim, meta.p);
+    bool ok  = s.ok() && dev_sync();
+    const bool pool_same = ok && std::memcmp(kp.p, pk.data(), npool * 2u) == 0 &&
+                           std::memcmp(vp.p, pv.data(), npool * 2u) == 0;
+    for (uint32_t leaf = 0; ok && leaf < t.n_nodes; ++leaf) {
+        if (!is_leaf(t, leaf)) continue;
+        int32_t        path[kMgTreeMaxNodes] = {};
+        const uint32_t len                   = path_of(t, leaf, path);
+        for (uint32_t d = 0; ok && d < len; ++d) {
+            const size_t  node = size_t(path[d]);
+            const int32_t pos  = c.hist + int32_t(d);
+            ok = mgk::mg_paged_kv_write_exact(nullptr, ks.p + node * width, vs.p + node * width, kv2, 1, c.kh,
+                                              mgk::kMgHeadDim, nullptr, pos)
+                     .ok() &&
+                 mgk::mg_full_attn_exact(nullptr, q.p + node * sq, kv2, o2.p + node * sq, pp, pb, 1, qh, c.kh,
+                                         mgk::kMgHeadDim, nullptr, pos)
+                     .ok();
+        }
+    }
+    ok        = ok && dev_sync();
+    bool same = ok;
+    for (uint32_t n = 0; same && n < t.n_nodes; ++n) same = std::memcmp(o1.p + n * sq, o2.p + n * sq, sq * 2u) == 0;
+    report(ok && same && pool_same,
+           "full tree (n %u, hist %d, page_tokens %u, %u/%u heads, split %d%s) == sequential write + 1-row full "
+           "attention (bitwise); pool untouched by attention",
+           t.n_nodes, c.hist, c.pt, qh, c.kh, c.split ? 1 : 0, c.deep ? ", depth 30" : "");
+
+    // Commit the main chain up to depth 2 (or less), then compare the whole pool with the host model.
+    int32_t tgt[kMgTreeMaxNodes] = {};
+    for (uint32_t n = 0; n < t.n_nodes; ++n) tgt[n] = -3;
+    if (t.n_nodes > 1u) tgt[0] = t.ids[1];
+    if (t.n_nodes > 2u && t.parent[2] == 1) tgt[1] = t.ids[2];
+    MgTreeAccept   acc;
+    const uint32_t ne = mg::mg_tree_accept_greedy(t, tgt, 64, &acc, nullptr, 0);
+    MgTreeMetaDev  cm = t.meta;
+    mg::mg_tree_meta_set_commit(&cm, acc);
+    *meta.p = cm;
+    s       = mgk::mg_tree_kv_commit_paged_exact(nullptr, ks.p, vs.p, kv, rows, c.kh, mgk::kMgHeadDim, meta.p);
+    ok      = s.ok() && dev_sync();
+    for (uint32_t j = 0; j < ne; ++j) {
+        const int64_t p   = int64_t(c.hist) + j;
+        const size_t  off = (size_t(table.p[p / c.pt]) * c.pt + size_t(p % c.pt)) * width;
+        std::memcpy(pk.data() + off, ks.p + size_t(acc.path_nodes[j]) * width, size_t(width) * 2u);
+        std::memcpy(pv.data() + off, vs.p + size_t(acc.path_nodes[j]) * width, size_t(width) * 2u);
+    }
+    report(ok && std::memcmp(kp.p, pk.data(), npool * 2u) == 0 && std::memcmp(vp.p, pv.data(), npool * 2u) == 0,
+           "paged commit compaction: %u accepted path rows at hist + j, nothing else written", ne);
+}
+
+void gpu_guard_tests() {
+    section("argument guards + resource audit");
+    Managed<uint16_t>      buf(32u * 32u * 128u);
+    Managed<MgTreeMetaDev> meta(1);
+    Managed<int32_t>       table(4);
+    uint16_t*              b = buf.p;
+    const mgk::MgPagedKv   kv{b, b, nullptr, nullptr, table.p, 16, 4, 4, KVDtype::BF16};
+    bool                   ok = true;
+    ok = ok && mgk::mg_swa_attn_tree_exact(nullptr, b, b, b, b, b, b, nullptr, 0, 33, 2, 2, 128, 2048, 2048, meta.p)
+                       .code == ErrorCode::InvalidArgument;
+    ok = ok && mgk::mg_swa_attn_tree_exact(nullptr, b, b, b, b, b, b, nullptr, 0, 4, 2, 2, 128, 2048, 2048, nullptr)
+                       .code == ErrorCode::InvalidArgument;
+    ok = ok && mgk::mg_swa_attn_tree_exact(nullptr, b, b, b, b, b, b, nullptr, 0, 4, 34, 2, 128, 2048, 2048, meta.p)
+                       .code == ErrorCode::Unsupported;
+    ok = ok && mgk::mg_swa_attn_tree_exact(nullptr, b, b, b, b, b, b, nullptr, 0, 4, 2, 2, 128, 100, 2048, meta.p)
+                       .code == ErrorCode::InvalidArgument;
+    ok = ok && mgk::mg_swa_attn_tree_exact(nullptr, b, b, b, b, b, b, reinterpret_cast<float*>(b), 16, 4, 2, 2, 128,
+                                           2048, 2048, meta.p)
+                       .code == ErrorCode::InvalidArgument;
+    ok = ok && mgk::mg_full_attn_tree_exact(nullptr, b, b, b, kv, b, nullptr, 0, 4, 2, 2, 64, meta.p).code ==
+                   ErrorCode::Unsupported;
+    ok = ok && mgk::mg_tree_kv_commit_swa_exact(nullptr, b, b, b, b, 4, 2, 128, 0, meta.p).code ==
+                   ErrorCode::InvalidArgument;
+    ok = ok && mgk::mg_tree_kv_commit_paged_exact(nullptr, b, b, kv, 4, 2, 128, nullptr).code ==
+                   ErrorCode::InvalidArgument;
+    ok = ok && mgk::mg_swa_attn_tree_exact(nullptr, b, b, b, b, b, b, nullptr, 0, 0, 2, 2, 128, 2048, 2048, nullptr)
+                   .ok();  // rows 0 => no-op
+    report(ok, "guards: rows > 32, null d_meta, G > 16, ring_cap < window, short partial, head_dim, ring_cap 0");
+
+    uint32_t     lb = 0, regs = 0, nk = 0;
+    const Status st = mgk::mg_tree_attn_kernel_attrs_for_test(&lb, &regs, &nk);
+    report(st.ok() && lb == 0u && nk == 6u, "mg_tree_attn_kernel_attrs_for_test: %u kernels (want 6), max "
+                                             "localSizeBytes %u (want 0), max regs %u",
+           nk, lb, regs);
+}
+
+} // namespace
+
+int main() {
+    std::printf("test_mg_tree_spec — Muse-Glimmer-1.5 multi-branch DFlash-2 tree verify (R <= 32)\n");
+    cpu_build_tests();
+    cpu_accept_tests();
+    cpu_helper_tests();
+
+    int               n_dev = 0;
+    const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
+    if (pe != cudaSuccess || n_dev == 0) {
+        (void)cudaGetLastError();
+        std::printf("\nSKIP GPU section: no CUDA device\n");
+        std::printf("\n=== test_mg_tree_spec: %d checks, %d failures ===\n", g_checks, g_failures);
+        return g_failures != 0 ? 1 : 77;
+    }
+
+    section("SWA tree attention == sequential 1-row decode");
+    const SwaCase swa[] = {
+        {0, 2048, 2048, 2, 16, 15, 1, false, false, 0},
+        {5, 2048, 2048, 2, 16, 15, 1, true, false, 1},
+        {2040, 2048, 2048, 1, 16, 12, 2, false, false, 2},  // ring wrap inside the path
+        {4100, 2048, 2048, 2, 16, 15, 3, true, false, 0},
+        {300, 7, 9, 2, 4, 15, 1, false, false, 1},           // window < depth, ring_cap > window
+        {300, 7, 9, 1, 8, 15, 1, true, false, 0},
+        {3000, 0, 2048, 2, 2, 9, 1, false, false, 0},        // unbounded window, ring-limited
+        {2030, 2048, 2048, 2, 16, 0, 0, true, true, 0},      // 32-node deep general tree crossing the ring wrap
+        {17, 5, 5, 1, 1, 1, 1, false, false, 3},             // k = 1 + padding rows
+    };
+    uint64_t seed = 1;
+    for (const SwaCase& c : swa) gpu_swa_case(c, seed++);
+
+    section("full (paged) tree attention == sequential write + 1-row decode");
+    const FullCase full[] = {
+        {0, 16, 2, 16, 15, 1, false, false},
+        {37, 16, 2, 16, 15, 2, true, false},
+        {250, 3, 1, 16, 15, 1, false, false},  // page boundaries every 3 positions
+        {1000, 1, 2, 8, 13, 1, true, false},   // one token per page
+        {511, 256, 2, 16, 0, 0, false, true},  // deep tree crossing the 512 page boundary
+    };
+    for (const FullCase& c : full) gpu_full_case(c, seed++);
+
+    gpu_guard_tests();
+
+    std::printf("\n=== test_mg_tree_spec: %d checks, %d failures ===\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
