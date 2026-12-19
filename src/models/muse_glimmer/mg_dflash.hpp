@@ -57,6 +57,19 @@
 //                                 default warp-MMA projection it changes the drafter's kp bits (acceptance only).
 //   STATOR_MG_SMART_TREE=1        OPT-IN (default off since Wave E-C): best-first general tree (mg_df_tree_selector_exact,
 //                                 <= kMgDfMaxTreeNodes = 32 nodes) in the proposal; STATOR_NO_MG_SMART_TREE=1 kill switch
+//   Wave F3 (latched once at load; kernels/mg_dflash_mxf4.hpp):
+//   STATOR_NO_MG_DF_MXF4_BODY=1   the 5 drafter layers (q|k|v, o_proj, gate/up/SwiGLU, down, NVFP4 kp) and the <= 16-row
+//                                 ingest chunks (fc, k|v) keep the W4A16 kernels instead of the native sm_121a W4A4
+//                                 mxf4nvf4 m16 path (T = STATOR_MG_DF_MXF4_TERMS = 1 | 2 activation terms, default 1;
+//                                 ingest chunks always T = 2; chunks also follow STATOR_NO_MG_DF_MXF4_INGEST=1). Also off
+//                                 on devices < sm_120, under STATOR_NO_MG_DFLASH_MMA=1, or when any weight is ineligible.
+//   STATOR_NO_MG_DF_MXF4_HEAD=1   the target lm_head top-16 keeps the W4A16 fused head / GEMV (the W4A4 head is only used
+//                                 with the W4A4 body)
+//   STATOR_NO_MG_DF_KP_NVFP4=1    a_kp / m_kp stay BF16 (221.5 MB / step); default: quantized ONCE at load to NVFP4_G16
+//                                 (62.3 MB; the BF16 never reaches the device) and run as an NVFP4 linear (W4A4 with the
+//                                 body, else W4A16 / exact GEMV) + mg_df_dyn_conv_exact side 0
+//   STATOR_MG_SUFFIX_MAX_K=N      longest extended suffix continuation (try_suffix_propose_ext / suffix_candidates;
+//                                 default 48, clamped to [1, 63]); never changes MgDFlashProposal::k (<= 15)
 // The fused / BF16-AR paths are chosen once at create() (eligibility of every weight checked at load), never per call.
 // Tuning: STATOR_MG_DFLASH_TAP_OFFSET (default 0, see tap_capture_layer), STATOR_MG_DFLASH_DIR (drafter directory
 // fallback), STATOR_MG_DFLASH_K (override of the max draft length, 1..15).
@@ -127,6 +140,13 @@ struct MgDFlashProposal {
     uint32_t tree_max_depth = 0;
     int32_t  tree_ids[kMgDfMaxTreeNodes]     = {};
     int32_t  tree_parents[kMgDfMaxTreeNodes] = {};
+    // Extended suffix continuation (Wave F3; suffix proposals only, 0 for drafter proposals): ext_ids[0 .. ext_k) are
+    // the real history tokens following the matched occurrence (ext_k <= kMgDfSuffixMaxExtK = 63). Invariant: ext_k >= k
+    // and ext_ids[i] == ids[i] for i < k, so `k` / `ids` (<= 15, read by mg_graph.cpp) are unchanged. try_suffix_propose
+    // mirrors k / ids (ext_k == k); try_suffix_propose_ext extends up to min(k_max_ext, STATOR_MG_SUFFIX_MAX_K) — the
+    // engine must clamp ext_k to its own remaining - 1 / verify capacity before using the tail.
+    uint32_t ext_k        = 0;
+    int32_t  ext_ids[63]  = {};
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -154,6 +174,10 @@ inline constexpr const char* kMgDfTapOffsetEnv = "STATOR_MG_DFLASH_TAP_OFFSET";
 inline constexpr const char* kMgDfDirEnv      = "STATOR_MG_DFLASH_DIR";
 inline constexpr const char* kMgDfKEnv        = "STATOR_MG_DFLASH_K";
 inline constexpr const char* kMgDfDefaultDirName = "Muse-Glimmer-1.5-30B-NVFP4-assistant";
+inline constexpr const char* kMgDfSuffixMaxKEnv  = "STATOR_MG_SUFFIX_MAX_K";
+inline constexpr uint32_t    kMgDfSuffixMaxExtK  = 63;  // == size of MgDFlashProposal::ext_ids
+inline constexpr uint32_t    kMgDfSuffixDefaultMaxK = 48;
+static_assert(sizeof(MgDFlashProposal::ext_ids) / sizeof(int32_t) == kMgDfSuffixMaxExtK, "ext_ids holds 63 tokens");
 
 static_assert(kMgDfRingCap == 2048u + kMgDfRingSlack, "ring = window + slack");
 static_assert(kMgDfMaxBlock == 16u, "MgDFlashProposal per-position arrays (ids / alt*_ids) hold kMgDfMaxBlock entries");
@@ -380,8 +404,46 @@ inline bool suffix_propose(std::span<const int32_t> hist, uint32_t k_max, uint32
         out->probs[i] = 1.0f;
     }
     out->from_suffix = true;
+    out->ext_k       = r.n;
+    for (uint32_t i = 0; i < r.n; ++i) out->ext_ids[i] = ids[i];
     return true;
 }
+
+// ---- extended / multi-match suffix bypass (Wave F3) ----------------------------------------------------------------
+// STATOR_MG_SUFFIX_MAX_K parser: unset / "" / not a plain decimal => kMgDfSuffixDefaultMaxK (48); else clamped to
+// [1, kMgDfSuffixMaxExtK] (0 => 1, > 63 => 63; at most 9 digits are read).
+constexpr uint32_t parse_suffix_max_k(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return kMgDfSuffixDefaultMaxK;
+    uint64_t n = 0;
+    uint32_t d = 0;
+    for (const char* p = v; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9' || ++d > 9u) return kMgDfSuffixDefaultMaxK;
+        n = n * 10u + uint64_t(*p - '0');
+    }
+    return n < 1u ? 1u : (n > kMgDfSuffixMaxExtK ? kMgDfSuffixMaxExtK : uint32_t(n));
+}
+
+// One earlier occurrence of the current kSuffixMinMatch-gram and its real continuation.
+struct SuffixMultiMatch {
+    uint32_t n         = 0;  // continuation tokens in ids (1 .. max_k)
+    uint32_t match_end = 0;  // index of the last token of the earlier occurrence
+    uint32_t match_len = 0;  // common suffix length (kSuffixMinMatch .. kSuffixMaxMatch)
+    int32_t  ids[kMgDfSuffixMaxExtK] = {};
+};
+// Up to `max_matches` DISTINCT continuations of the earlier occurrences of the last kSuffixMinMatch tokens of `hist`
+// (ends with the current anchor), most recent occurrence first, scanned over the same window as suffix_lookup. Each
+// continuation has n = min(max_k, real tokens after the occurrence, match_len) tokens (max_k clamped to [1, 63]); an
+// occurrence is skipped when n < min(max_k, kSuffixStrongMinCont) (the strong gate's continuation floor) or when its
+// continuation agrees with an already collected one over their common length (it would add no new tree node). Hence
+// every pair of results diverges at some position < min(n_i, n_j). For mg-f4's hybrid64 grafting into spare tree slots.
+// Returns the number written to out[0 ..); 0 when disabled / out == nullptr / max_matches == 0 / no match.
+uint32_t suffix_lookup_multi(std::span<const int32_t> hist, uint32_t max_k, uint32_t max_matches, bool enabled,
+                             SuffixMultiMatch* out, size_t window = kSuffixScanWindow) noexcept;
+// Gated suffix proposal (EXACTLY suffix_propose for k / ids / probs / from_suffix: same occurrence, same gate) whose
+// continuation is additionally extended into ext_ids up to ext_k = max(k, min(k_max_ext, max_k_ext, real tokens after
+// the occurrence, match_len)) tokens (k_max_ext / max_k_ext clamped to <= 63). False (zeroed *out) when the gate declines.
+bool suffix_propose_ext(std::span<const int32_t> hist, uint32_t k_max_ext, uint32_t max_k_ext, uint32_t block_size,
+                        bool enabled, MgDFlashProposal* out, size_t window = kSuffixScanWindow) noexcept;
 
 // ---- config.json ---------------------------------------------------------------------------------------------------
 // Required top-level: hidden_size, num_hidden_layers, num_attention_heads, num_key_value_heads, intermediate_size.
@@ -484,6 +546,11 @@ public:
     bool     head_screen_enabled() const noexcept;  // SVD lm_head screen built and in use (Wave D3a)
     bool     fused_conv_enabled() const noexcept;   // fused conv / norm launches in use (Wave D3b)
     bool     smart_tree_enabled() const noexcept;   // best-first general tree in every proposal (Wave D2)
+    bool     mxf4_body_enabled() const noexcept;    // native W4A4 drafter body / ingest chunks (Wave F3)
+    bool     mxf4_head_enabled() const noexcept;    // native W4A4 lm_head top-16 (Wave F3)
+    bool     kp_nvfp4_enabled() const noexcept;     // a_kp / m_kp quantized to NVFP4 at load (Wave F3)
+    uint32_t mxf4_terms() const noexcept;           // body activation terms (1 | 2; 0 while the W4A4 body is off)
+    uint32_t suffix_max_k() const noexcept;         // STATOR_MG_SUFFIX_MAX_K (latched at create(), 1..63)
     uint64_t graph_captures() const noexcept;
     uint64_t graph_launches() const noexcept;
 
@@ -504,6 +571,14 @@ public:
                      MgDFlashProposal* out);
     // Gated suffix bypass over the accepted history (last token = anchor); false when disabled / no strong match.
     bool     try_suffix_propose(const std::vector<int32_t>& history, uint32_t k_max, MgDFlashProposal* out) const;
+    // Same gate / k / ids as try_suffix_propose(history, min(k_max_ext, 15)), plus ext_k / ext_ids extended up to
+    // min(k_max_ext, suffix_max_k()) tokens (mg_df_detail::suffix_propose_ext). The caller clamps k_max_ext to its
+    // remaining - 1 and verify capacity.
+    bool     try_suffix_propose_ext(const std::vector<int32_t>& history, uint32_t k_max_ext, MgDFlashProposal* out) const;
+    // Up to max_matches distinct suffix continuations (mg_df_detail::suffix_lookup_multi) of at most
+    // min(max_k, suffix_max_k()) tokens; 0 when the bypass is disabled.
+    uint32_t suffix_candidates(const std::vector<int32_t>& history, uint32_t max_k, uint32_t max_matches,
+                               mg_df_detail::SuffixMultiMatch* out) const;
 
     struct Impl;
 

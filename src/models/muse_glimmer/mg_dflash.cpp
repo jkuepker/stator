@@ -51,12 +51,25 @@
 // the [rows, H] partials with ONE AllReduce per chunk / tile (BF16, or FP32 under STATOR_NO_MG_BF16_AR=1). Needs the
 // W4A16 MMA (the exact GEMV has no ldx). Rollback: STATOR_NO_MG_DF_SHARD_FC=1 (replicated fc, no collective).
 // Both flags MUST be set identically on both ranks (they change the collective sequence).
+//
+// Wave F3 (each latched once at load; kernels/mg_dflash_mxf4.hpp, rollback flags in mg_dflash.hpp):
+//   W4A4 body : every NVFP4 projection of the 5 layers on the native sm_121a mxf4nvf4 m16 path: activation quant (T =
+//               STATOR_MG_DF_MXF4_TERMS, default 1) into ONE pre-allocated scratch (mxf4_scr, reused by every call) ->
+//               mg_df_mxf4_qkv | mg_df_mxf4_linear (o_proj, down, NVFP4 kp) | mg_df_mxf4_gate_up_swiglu; the target
+//               lm_head top-16 -> mg_df_mxf4_lm_head_top16 (no logits buffer). <= 16-row ingest chunks: fc + k|v on the
+//               same kernels with T = 2. Norms / conv / attention / selector are unchanged.
+//   kp NVFP4  : a_kp / m_kp [kp_n, H] BF16 (10 x 22.15 MB = 221.5 MB read per draft step) are quantized ONCE on the
+//               host at load to NVFP4_G16 (10 x 6.23 MB = 62.3 MB; the BF16 never reaches the device) and run as an
+//               NVFP4 linear (W4A4 with the body, else W4A16 / exact GEMV) + mg_df_dyn_conv_exact side 0 (the BF16
+//               fused kp + side-0 conv needs BF16 weights; the side-1 conv + RMSNorm fusion is unaffected).
+//   W4A4 changes the drafter's numerics only (acceptance), never target correctness; both ranks stay bit-identical.
 
 #include "mg_dflash.hpp"
 
 #include "format/json_meta.hpp"
 #include "kernels/mg_dflash_fused_exact.hpp"
 #include "kernels/mg_dflash_kernels.hpp"
+#include "kernels/mg_dflash_mxf4.hpp"
 #include "kernels/mg_dflash_screen.hpp"
 #include "kernels/mg_dflash_tree_exact.hpp"
 #include "kernels/mg_kernels.hpp"
@@ -77,6 +90,7 @@
 #include <filesystem>
 #include <iterator>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 namespace stator::muse_glimmer {
@@ -223,6 +237,64 @@ SuffixMatch suffix_lookup(std::span<const int32_t> hist, uint32_t k_max, uint32_
         if (e == e_min) break;
     }
     return r;
+}
+
+uint32_t suffix_lookup_multi(std::span<const int32_t> hist, uint32_t max_k, uint32_t max_matches, bool enabled,
+                             SuffixMultiMatch* out, size_t window) noexcept {
+    constexpr size_t G = kSuffixMinMatch;
+    const size_t     N = hist.size();
+    if (!enabled || out == nullptr || max_matches == 0u || N < G + 1u) return 0u;
+    const uint32_t       kmax     = std::clamp<uint32_t>(max_k, 1u, kMgDfSuffixMaxExtK);
+    const uint32_t       min_cont = std::min(kmax, kSuffixStrongMinCont);
+    const int32_t* const h        = hist.data();
+    size_t               e_min    = G - 1u;  // same scan range as suffix_lookup
+    if (window != 0u && N > window + G) e_min = std::max<size_t>(e_min, N - 1u - window);
+    uint32_t cnt = 0;
+    for (size_t e = N - 2u;; --e) {
+        bool eq = true;
+        for (size_t j = 0; j < G && eq; ++j) eq = (h[e - j] == h[N - 1u - j]);
+        if (eq) {
+            size_t L = G;
+            while (L < kSuffixMaxMatch && L <= e && h[e - L] == h[N - 1u - L]) ++L;
+            const size_t   avail = N - 1u - e;
+            const uint32_t n     = uint32_t(std::min<size_t>({size_t(kmax), avail, L}));
+            bool           keep  = n >= min_cont;
+            for (uint32_t m = 0; m < cnt && keep; ++m) {  // subsumed by an earlier (more recent) continuation?
+                const uint32_t c    = std::min(n, out[m].n);
+                bool           same = true;
+                for (uint32_t w = 0; w < c && same; ++w) same = (out[m].ids[w] == h[e + 1u + w]);
+                keep = !same;
+            }
+            if (keep) {
+                SuffixMultiMatch& o = out[cnt++];
+                o                   = SuffixMultiMatch{};
+                o.n                 = n;
+                o.match_end         = uint32_t(e);
+                o.match_len         = uint32_t(L);
+                for (uint32_t w = 0; w < n; ++w) o.ids[w] = h[e + 1u + w];
+                if (cnt == max_matches) break;
+            }
+        }
+        if (e == e_min) break;
+    }
+    return cnt;
+}
+
+bool suffix_propose_ext(std::span<const int32_t> hist, uint32_t k_max_ext, uint32_t max_k_ext, uint32_t block_size,
+                        bool enabled, MgDFlashProposal* out, size_t window) noexcept {
+    if (out == nullptr) return false;
+    const uint32_t k15 = std::min(k_max_ext, kMgDfMaxK);
+    if (!suffix_propose(hist, k15, block_size, enabled, out, window)) return false;  // same occurrence + gate
+    // Re-derive the decided occurrence (suffix_lookup is deterministic) for its end index / match length.
+    int32_t           tmp[kMgDfMaxBlock] = {};
+    const SuffixMatch r                  = suffix_lookup(hist, k15, block_size, enabled, tmp, window);
+    const size_t      N                  = hist.size();
+    const size_t      avail              = N - 1u - size_t(r.match_end);
+    const uint32_t    want = std::min({k_max_ext, max_k_ext, kMgDfSuffixMaxExtK});
+    const uint32_t    n    = std::max<uint32_t>(out->k, uint32_t(std::min<size_t>({size_t(want), avail, size_t(r.match_len)})));
+    for (uint32_t w = 0; w < n; ++w) out->ext_ids[w] = hist[size_t(r.match_end) + 1u + w];
+    out->ext_k = n;
+    return true;
 }
 
 // =====================================================================================================================
@@ -585,6 +657,13 @@ struct MgDFlashDrafter::Impl {
     bool            df_smart_tree  = false;  // best-first tree selector (opt.smart_tree && STATOR_MG_SMART_TREE opt-in)
     uint32_t        df_tree_nodes  = kMgDfMaxTreeNodes;  // selector budget (STATOR_MG_TREE_NODES clamped to [1, 32])
     uint32_t        screen_M       = 0;      // screen shortlist size (STATOR_MG_DF_SCREEN_M)
+    // Wave F3 (latched ONCE at load; body() / ingest never re-decide):
+    bool            df_mxf4_body   = false;  // native W4A4 drafter body (STATOR_NO_MG_DF_MXF4_BODY; eligibility at load)
+    bool            df_mxf4_head   = false;  // native W4A4 lm_head top-16 (STATOR_NO_MG_DF_MXF4_HEAD; needs the body)
+    bool            df_mxf4_chunk  = false;  // W4A4 <= 16-row ingest chunks (body && !STATOR_NO_MG_DF_MXF4_INGEST)
+    bool            df_kp_nvfp4    = false;  // a_kp / m_kp quantized to NVFP4 at load (STATOR_NO_MG_DF_KP_NVFP4)
+    uint32_t        df_mxf4_terms  = 0;      // body activation terms (STATOR_MG_DF_MXF4_TERMS: 1 default, or 2)
+    uint32_t        suffix_max_k   = kMgDfSuffixDefaultMaxK;  // STATOR_MG_SUFFIX_MAX_K (1..63)
     uint32_t        fc_col0 = 0;        // first taps column of this rank's fc K slice (0 unless shard_fc)
     uint32_t        ing_tile = 0;       // rows per batched ingest tile (0 while df_mxf4 is off)
     uint32_t        H = 0, Il = 0, Hql = 0, Hkvl = 0, QDl = 0, KVl = 0, G = 0, kp_n = 0, B = 0, T = 0, Hr = 0, V = 0;
@@ -611,8 +690,9 @@ struct MgDFlashDrafter::Impl {
         }
     };
     struct Layer {
-        CudaBuffer ln1, ln2, q_norm, k_norm, a_base, a_kp, m_base, m_kp;
+        CudaBuffer ln1, ln2, q_norm, k_norm, a_base, a_kp, m_base, m_kp;  // a_kp / m_kp: BF16 (empty when df_kp_nvfp4)
         Lin        q, k, v, o, gate, up, down;
+        Lin        a_kpq, m_kpq;  // NVFP4 kernel projections [kp_n, H] (df_kp_nvfp4)
     };
     std::vector<Layer> layers;
     Lin                fc;
@@ -626,6 +706,7 @@ struct MgDFlashDrafter::Impl {
     CudaBuffer kv_slab;
     CudaBuffer screen_scr;  // mg_df_head_screen_top16 scratch (df_head_screen)
     CudaBuffer tree_pack;   // MgDfTreePackDev (df_smart_tree)
+    CudaBuffer mxf4_scr;    // W4A4 activation rows (ONE buffer reused by every quant: stream-ordered consumers)
     kn::MgDfHeadScreen head_screen;  // device-resident SVD screen of this rank's lm_head shard (df_head_screen)
     uint64_t   plane_bytes = 0, slot_bytes = 0;
     CudaBuffer pin;  // pinned: param ring | selector pack
@@ -678,6 +759,43 @@ struct MgDFlashDrafter::Impl {
         std::vector<uint8_t> h(bytes);
         MDF_TRY(read_at(*l, 0u, bytes, h.data()));
         return upload(s, h.data(), bytes, out);
+    }
+    // Conv kernel projection [kp_n, H] BF16: as-is (load_bf16) or, df_kp_nvfp4, quantized ONCE on the host to NVFP4_G16
+    // (mg_df_quant_bf16_to_nvfp4_host, rows split over <= 16 threads; deterministic) and uploaded as an NVFP4 Lin — the
+    // 22.15 MB BF16 never reaches the device (no double buffer in GB10 unified memory).
+    Status load_kp(CudaStream& s, const std::string& name, CudaBuffer* bf16_out, Lin* q_out) {
+        const uint64_t bytes = uint64_t(kp_n) * H * 2u;
+        if (!df_kp_nvfp4) return load_bf16(s, name, bytes, bf16_out);
+        const mg_df_detail::StLoc* l = find(name);
+        if (l == nullptr) return fmt_err("internal: tensor '" + name + "' not located");
+        std::vector<uint16_t> h(size_t(kp_n) * H);
+        MDF_TRY(read_at(*l, 0u, bytes, h.data()));
+        bool        fin = true;
+        const float s2  = kn::mg_df_nvfp4_scale2_host(h.data(), h.size(), &fin);
+        if (!fin) return fmt_err(name + " holds non-finite values (set " + std::string(kn::kMgNoDfKpNvfp4Env) + "=1)");
+        std::vector<uint8_t> q(size_t(kp_n) * (H / 2u)), sc(size_t(kp_n) * (H / 16u));
+        const uint32_t           nt  = std::clamp<uint32_t>(std::thread::hardware_concurrency(), 1u, 16u);
+        const uint32_t           per = (kp_n + nt - 1u) / nt;
+        std::vector<std::thread> th;
+        uint32_t                 r0 = 0;
+        for (; r0 < kp_n; r0 += per) {
+            const uint32_t nr = std::min(per, kp_n - r0);
+            try {
+                th.emplace_back([&h, &q, &sc, s2, r0, nr, this] {
+                    kn::mg_df_quant_bf16_to_nvfp4_host(h.data(), H, s2, q.data(), sc.data(), r0, nr);
+                });
+            } catch (...) {
+                break;  // no thread: the remaining rows run inline below
+            }
+        }
+        if (r0 < kp_n) kn::mg_df_quant_bf16_to_nvfp4_host(h.data(), H, s2, q.data(), sc.data(), r0, kp_n - r0);
+        for (std::thread& t : th) t.join();
+        MDF_TRY(upload(s, q.data(), q.size(), &q_out->data));
+        MDF_TRY(upload(s, sc.data(), sc.size(), &q_out->scales));
+        q_out->s2 = s2;
+        q_out->n  = kp_n;
+        q_out->k  = H;
+        return Status::Ok();
     }
     // NVFP4 linear stem -> rank-local block (Rows: output rows split; Cols: K split; Rep: whole).
     Status load_lin(CudaStream& s, const std::string& stem, uint32_t N, uint32_t K, Shard sh, Lin* out) {
@@ -732,6 +850,15 @@ struct MgDFlashDrafter::Impl {
         fused   = w4a16 && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoFusedEnv));
         fused_head = w4a16 && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoFusedHeadEnv));
         bf16_ar = opt.tp_size > 1u && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoBf16ArEnv));
+        // Wave F3 flags (eligibility re-checked once the weights are resident).
+        const bool want_mxf4_body = use_mma && !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfMxf4BodyEnv)) &&
+                                    kn::mg_df_mxf4_device_ok();
+        df_kp_nvfp4   = !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfKpNvfp4Env));
+        {
+            const char* tv = std::getenv(kn::kMgDfMxf4TermsEnv);
+            df_mxf4_terms  = (tv != nullptr && tv[0] == '2' && tv[1] == '\0') ? 2u : 1u;
+        }
+        suffix_max_k = mg_df_detail::parse_suffix_max_k(std::getenv(kMgDfSuffixMaxKEnv));
         inst    = g_next_inst.fetch_add(1u, std::memory_order_relaxed);
         if (inst > 0xffu) graphs = false;  // key space exhausted: a stale-graph collision must be impossible
         W       = opt.tp_size;
@@ -790,6 +917,7 @@ struct MgDFlashDrafter::Impl {
             return bad("drafter geometry is not shardable over tp_size");
         if (H > kn::kMgMaxNormDim) return err(ErrorCode::Unsupported, "hidden_size exceeds the norm kernel limit");
         if ((kp_n % 16u) != 0u) return err(ErrorCode::Unsupported, "kernel projection rows must be % 16");
+        df_kp_nvfp4 = df_kp_nvfp4 && H % 32u == 0u;  // NVFP4 linear (W4A16 MMA needs K % 32; W4A4 re-checked below)
         Hql  = cfg.num_q_heads / W;
         Hkvl = cfg.num_kv_heads / W;
         QDl  = Hql * cfg.head_dim;
@@ -885,9 +1013,9 @@ struct MgDFlashDrafter::Impl {
             MDF_TRY(load_lin(s, p + "mlp.down_proj", H, I, Shard::Cols, &L.down));
             const uint64_t base_b = 2u * uint64_t(cfg.conv_kernel_size) * H * 2u;
             MDF_TRY(load_bf16(s, p + "attention_conv.base_kernel", base_b, &L.a_base));
-            MDF_TRY(load_bf16(s, p + "attention_conv.kernel_projection.weight", uint64_t(kp_n) * H * 2u, &L.a_kp));
+            MDF_TRY(load_kp(s, p + "attention_conv.kernel_projection.weight", &L.a_kp, &L.a_kpq));
             MDF_TRY(load_bf16(s, p + "mlp_conv.base_kernel", base_b, &L.m_base));
-            MDF_TRY(load_bf16(s, p + "mlp_conv.kernel_projection.weight", uint64_t(kp_n) * H * 2u, &L.m_kp));
+            MDF_TRY(load_kp(s, p + "mlp_conv.kernel_projection.weight", &L.m_kp, &L.m_kpq));
         }
         files.clear();
         specs.clear();
@@ -925,11 +1053,31 @@ struct MgDFlashDrafter::Impl {
         }
         fused_mlp = fused && env_flag_enables(std::getenv(kMgDfFusedMlpEnv));
         if (fused_head) fused_head = kn::mg_nvfp4_w4a16_r16_mma_eligible(dptr<const uint16_t>(hf, hb), lm_weight());
+        // ---- Wave F3: native W4A4 body / head / ingest chunks (every weight checked ONCE; never re-decided) ----
+        df_mxf4_body = want_mxf4_body;
+        for (const Layer& L : layers) {
+            for (const Lin* li : {&L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down})
+                df_mxf4_body = df_mxf4_body && kn::mg_df_mxf4_w_eligible(li->w());
+            if (df_kp_nvfp4)
+                df_mxf4_body = df_mxf4_body && kn::mg_df_mxf4_w_eligible(L.a_kpq.w()) && kn::mg_df_mxf4_w_eligible(L.m_kpq.w());
+        }
+        df_mxf4_head  = df_mxf4_body && Hr >= 1u && !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfMxf4HeadEnv)) &&
+                       kn::mg_df_mxf4_w_eligible(lm_weight()) && kn::mg_df_mxf4_x_eligible(dptr<const uint16_t>(hf, hb), H);
+        df_mxf4_chunk = df_mxf4_body && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoMxf4IngestEnv)) &&
+                        kn::mg_df_mxf4_w_eligible(fc.w()) && fc.k == fck &&
+                        kn::mg_df_mxf4_x_eligible(tgt.taps + fc_col0, fc.k, TH);
+        if (!df_mxf4_body) df_mxf4_terms = 0u;
+        if (df_mxf4_body) {
+            const uint32_t scr_k = std::max({H, QDl, Il, df_mxf4_chunk ? fc.k : 0u});
+            MDF_TRY(alloc(kn::mg_df_mxf4_scratch_bytes(scr_k, kn::kMgDfMxf4MaxTerms), &mxf4_scr));
+        }
+        uint64_t top_need = fused_head ? kn::mg_df_lm_head_top16_scratch_bytes(Hr) : kn::mg_df_top16_scratch_bytes(Hr);
+        if (df_mxf4_head) top_need = std::max(top_need, kn::mg_df_lm_head_top16_scratch_bytes(Hr));
         if (fused_head) {
-            MDF_TRY(alloc(kn::mg_df_lm_head_top16_scratch_bytes(Hr), &top_scr));  // no [Hr, V_local] logits buffer
+            MDF_TRY(alloc(top_need, &top_scr));  // no [Hr, V_local] logits buffer
         } else {
             MDF_TRY(alloc(uint64_t(Hr) * tgt.vocab_local * 4u, &logits));
-            MDF_TRY(alloc(kn::mg_df_top16_scratch_bytes(Hr), &top_scr));
+            MDF_TRY(alloc(top_need, &top_scr));
         }
         MDF_TRY(alloc(uint64_t(Hr) * kMgDfTopK * 4u, &top_ids));
         MDF_TRY(alloc(uint64_t(Hr) * kMgDfTopK * 4u, &top_vals));
@@ -1087,6 +1235,51 @@ struct MgDFlashDrafter::Impl {
         return kn::mg_rmsnorm_exact(s, res, norm_w, norm_out, rows, H, eps);
     }
 
+    // ---- Wave F3 W4A4 wrappers: quantize the BF16 rows into mxf4_scr, then the mxf4nvf4 kernel. Eligibility was fixed
+    // at load, so Unsupported (enqueued nothing, or only the harmless quant) only ever falls back to the W4A16 path.
+    Status mq(cudaStream_t s, const uint16_t* xin, uint32_t rows, uint32_t k, uint32_t terms, kn::MgDfMxf4Act* a,
+              uint32_t ldx = 0u) {
+        return kn::mg_df_mxf4_quant(s, xin, rows, k, terms, dptr<void>(mxf4_scr), mxf4_scr.size, a, ldx);
+    }
+    // NVFP4 linear of the block body (o_proj, down, NVFP4 kp): W4A4 when df_mxf4_body, else lin().
+    Status body_lin(cudaStream_t s, const uint16_t* xin, const kn::MgNvfp4Weight& w, void* out, DType dt, uint32_t rows) {
+        if (df_mxf4_body) {
+            kn::MgDfMxf4Act a{};
+            Status          st = mq(s, xin, rows, w.k, df_mxf4_terms, &a);
+            if (st.ok()) st = kn::mg_df_mxf4_linear(s, a, w, out, dt);
+            if (st.code != ErrorCode::Unsupported) return st;
+        }
+        return lin(s, xin, w, out, dt, rows);
+    }
+    Status body_qkv(cudaStream_t s, const uint16_t* xin, const Layer& L, uint16_t* q_out, uint16_t* k_out,
+                    uint16_t* v_out, uint32_t rows) {
+        if (df_mxf4_body) {
+            kn::MgDfMxf4Act a{};
+            Status          st = mq(s, xin, rows, H, df_mxf4_terms, &a);
+            if (st.ok()) st = kn::mg_df_mxf4_qkv(s, a, L.q.w(), q_out, L.k.w(), k_out, L.v.w(), v_out);
+            if (st.code != ErrorCode::Unsupported) return st;
+        }
+        return qkv(s, xin, L, q_out, k_out, v_out, rows);
+    }
+    Status body_gate_up(cudaStream_t s, const uint16_t* xin, const Layer& L, uint16_t* out, uint16_t* tmp, uint32_t rows) {
+        if (df_mxf4_body) {
+            kn::MgDfMxf4Act a{};
+            Status          st = mq(s, xin, rows, H, df_mxf4_terms, &a);
+            if (st.ok()) st = kn::mg_df_mxf4_gate_up_swiglu(s, a, L.gate.w(), L.up.w(), out);
+            if (st.code != ErrorCode::Unsupported) return st;
+        }
+        return gate_up(s, xin, L, out, tmp, rows);
+    }
+    // kp projection + side-0 conv: BF16 kp => kp_conv0 (fused / unfused, unchanged); NVFP4 kp => NVFP4 linear (W4A4 or
+    // W4A16 / exact GEMV) -> kp_out [rows, kp_n] BF16 (side 1 reads it later) -> mg_df_dyn_conv_exact side 0.
+    Status kp_side0(cudaStream_t s, const uint16_t* nin, const CudaBuffer& kp_w, const Lin& kpq, const CudaBuffer& base,
+                    uint16_t* kp_out, uint16_t* conv_out, uint32_t rows) {
+        if (!df_kp_nvfp4) return kp_conv0(s, nin, kp_w, base, kp_out, conv_out, rows);
+        MDF_TRY(body_lin(s, nin, kpq.w(), kp_out, DType::BF16, rows));
+        return kn::mg_df_dyn_conv_exact(s, nin, DType::BF16, kp_out, dptr<const uint16_t>(base), conv_out, nullptr, rows, H,
+                                        cfg.conv_kernel_size, cfg.conv_group_size, 0u);
+    }
+
     // Block body + head + selector for `slot` (graph-capturable: every per-step scalar lives in `params`).
     Status body(CudaStream& stream, uint32_t slot) {
         const cudaStream_t           s   = cs(stream);
@@ -1121,8 +1314,8 @@ struct MgDFlashDrafter::Impl {
             const Layer& L    = layers[l];
             const bool   last = l + 1u == cfg.num_layers;
             // ---- attention ----
-            MDF_TRY(kp_conv0(s, np, L.a_kp, L.a_base, dk, cp, R));
-            MDF_TRY(qkv(s, cp, L, qp, kp, vp, R));
+            MDF_TRY(kp_side0(s, np, L.a_kp, L.a_kpq, L.a_base, dk, cp, R));
+            MDF_TRY(body_qkv(s, cp, L, qp, kp, vp, R));
             MDF_TRY(kn::mg_df_qk_norm_rope_ring_exact(s, qp, kp, vp, dptr<const uint16_t>(L.q_norm),
                                                       dptr<const uint16_t>(L.k_norm), dptr<const float>(inv_freq), qrp,
                                                       k_ring(slot, l), v_ring(slot, l), R, 0u, Hql, Hkvl, kMgDfRingCap,
@@ -1130,13 +1323,13 @@ struct MgDFlashDrafter::Impl {
             MDF_TRY(kn::mg_df_block_attn_exact(s, qrp, k_ring(slot, l), v_ring(slot, l), ap, dptr<float>(partial),
                                                partial.size, R, Hql, Hkvl, kMgDfRingCap, cfg.sliding_window,
                                                cfg.is_causal, dp, 0, sm_scale));
-            MDF_TRY(lin(s, ap, L.o.w(), op, odt, R));
+            MDF_TRY(body_lin(s, ap, L.o.w(), op, odt, R));
             MDF_TRY(allreduce(stream, R));
             MDF_TRY(conv1_norm(s, op, dk, L.a_base, xp, dptr<const uint16_t>(L.ln2), np, R));
             // ---- MLP ----
-            MDF_TRY(kp_conv0(s, np, L.m_kp, L.m_base, dk, cp, R));
-            MDF_TRY(gate_up(s, cp, L, gp, up, R));
-            MDF_TRY(lin(s, gp, L.down.w(), op, odt, R));
+            MDF_TRY(kp_side0(s, np, L.m_kp, L.m_kpq, L.m_base, dk, cp, R));
+            MDF_TRY(body_gate_up(s, cp, L, gp, up, R));
+            MDF_TRY(body_lin(s, gp, L.down.w(), op, odt, R));
             MDF_TRY(allreduce(stream, R));
             // Next layer's input norm into nrm, or (last layer) the final norm into hf (head input).
             const uint16_t* const next_w = last ? dptr<const uint16_t>(final_norm) : dptr<const uint16_t>(layers[l + 1u].ln1);
@@ -1159,6 +1352,14 @@ struct MgDFlashDrafter::Impl {
             if (df_head_screen) {
                 const Status st = kn::mg_df_head_screen_top16(s, hd, head_screen, lm, Hr, off, screen_M,
                                                               dptr<void>(screen_scr), screen_scr.size, ids_out, vals_out);
+                if (st.code != ErrorCode::Unsupported) return st;
+            }
+            // F3: native W4A4 head over the quantized draft rows (exact top-16 of the W4A4 logits, no logits buffer).
+            if (df_mxf4_head) {
+                kn::MgDfMxf4Act a{};
+                Status          st = mq(s, hd, Hr, H, df_mxf4_terms, &a);
+                if (st.ok())
+                    st = kn::mg_df_mxf4_lm_head_top16(s, a, lm, off, dptr<void>(top_scr), top_scr.size, ids_out, vals_out);
                 if (st.code != ErrorCode::Unsupported) return st;
             }
             if (fused_head) {
@@ -1255,6 +1456,25 @@ struct MgDFlashDrafter::Impl {
     Status fc_chunk(CudaStream& stream, const uint16_t* tx, uint32_t rows) {
         const cudaStream_t s   = cs(stream);
         uint16_t* const    hcp = dptr<uint16_t>(hc);
+        // F3 W4A4 chunk: ONE T = 2 quant of this rank's taps slice (ldx = T H) -> mxf4 fc (replicated: BF16 into hc;
+        // K-sharded: partials -> the same AllReduce sequence as below). Unsupported (nothing but the quant enqueued, no
+        // collective yet) => the W4A16 path; identical on both ranks.
+        if (df_mxf4_chunk) {
+            kn::MgDfMxf4Act a{};
+            Status          st = mq(s, tx + fc_col0, rows, fc.k, kMgDfIngestTerms, &a, T * H);
+            if (!shard_fc || bf16_ar) {
+                if (st.ok()) st = kn::mg_df_mxf4_linear(s, a, fc.w(), hcp, DType::BF16);
+                if (st.ok()) return shard_fc ? allreduce_buf(stream, hc, rows, DType::BF16) : Status::Ok();
+            } else {
+                if (st.ok()) st = kn::mg_df_mxf4_linear(s, a, fc.w(), dptr<void>(o), DType::F32);
+                if (st.ok()) {
+                    MDF_TRY(allreduce_buf(stream, o, rows, DType::F32));
+                    return kn::mg_residual_add_exact(s, dptr<const uint16_t>(fc_zero), dptr<const void>(o), DType::F32,
+                                                     hcp, rows, H);
+                }
+            }
+            if (st.code != ErrorCode::Unsupported) return st;
+        }
         if (!shard_fc) return lin(s, tx, fc.w(), hcp, DType::BF16, rows);
         const uint16_t* const xs  = tx + fc_col0;
         const uint32_t        ldx = T * H;
@@ -1308,9 +1528,21 @@ struct MgDFlashDrafter::Impl {
         uint16_t* const    hcp = dptr<uint16_t>(hc);
         MDF_TRY(fc_chunk(stream, tx, rows));
         MDF_TRY(kn::mg_rmsnorm_exact(s, hcp, dptr<const uint16_t>(hidden_norm), hcp, rows, H, eps));
+        // F3 W4A4 chunk: hidden rows quantized ONCE (T = 2) and reused by the 5 k|v GEMMs (only they and the ring
+        // writes run until the last one, so the scratch is never overwritten in between).
+        kn::MgDfMxf4Act ha{};
+        bool            w4a4 = df_mxf4_chunk && mq(s, hcp, rows, H, kMgDfIngestTerms, &ha).ok();
         for (uint32_t l = 0; l < cfg.num_layers; ++l) {
             const Layer& L = layers[l];
-            MDF_TRY(qkv(s, hcp, L, nullptr, dptr<uint16_t>(kc), dptr<uint16_t>(vc), rows));
+            if (w4a4) {
+                const Status st = kn::mg_df_mxf4_qkv(s, ha, L.q.w(), nullptr, L.k.w(), dptr<uint16_t>(kc), L.v.w(),
+                                                     dptr<uint16_t>(vc));
+                if (st.code != ErrorCode::Unsupported && !st.ok()) return st;
+                w4a4 = st.ok();
+                if (!w4a4) MDF_TRY(qkv(s, hcp, L, nullptr, dptr<uint16_t>(kc), dptr<uint16_t>(vc), rows));
+            } else {
+                MDF_TRY(qkv(s, hcp, L, nullptr, dptr<uint16_t>(kc), dptr<uint16_t>(vc), rows));
+            }
             MDF_TRY(kn::mg_df_qk_norm_rope_ring_exact(s, nullptr, dptr<const uint16_t>(kc), dptr<const uint16_t>(vc),
                                                       nullptr, dptr<const uint16_t>(L.k_norm), dptr<const float>(inv_freq),
                                                       nullptr, k_ring(slot, l), v_ring(slot, l), rows, 0u, 0u, Hkvl,
@@ -1380,6 +1612,11 @@ bool     MgDFlashDrafter::bf16_allreduce_enabled() const noexcept { return impl_
 bool     MgDFlashDrafter::head_screen_enabled() const noexcept { return impl_->df_head_screen; }
 bool     MgDFlashDrafter::fused_conv_enabled() const noexcept { return impl_->df_fused_conv; }
 bool     MgDFlashDrafter::smart_tree_enabled() const noexcept { return impl_->df_smart_tree; }
+bool     MgDFlashDrafter::mxf4_body_enabled() const noexcept { return impl_->df_mxf4_body; }
+bool     MgDFlashDrafter::mxf4_head_enabled() const noexcept { return impl_->df_mxf4_head; }
+bool     MgDFlashDrafter::kp_nvfp4_enabled() const noexcept { return impl_->df_kp_nvfp4; }
+uint32_t MgDFlashDrafter::mxf4_terms() const noexcept { return impl_->df_mxf4_terms; }
+uint32_t MgDFlashDrafter::suffix_max_k() const noexcept { return impl_->suffix_max_k; }
 uint64_t MgDFlashDrafter::graph_captures() const noexcept { return impl_->captures; }
 uint64_t MgDFlashDrafter::graph_launches() const noexcept { return impl_->launches; }
 
@@ -1553,6 +1790,18 @@ Status MgDFlashDrafter::propose(CudaStream& stream, uint32_t slot, int32_t ancho
 bool MgDFlashDrafter::try_suffix_propose(const std::vector<int32_t>& history, uint32_t k_max, MgDFlashProposal* out) const {
     return mg_df_detail::suffix_propose(std::span<const int32_t>(history.data(), history.size()), k_max, impl_->cfg.block_size,
                                         impl_->suffix, out);
+}
+
+bool MgDFlashDrafter::try_suffix_propose_ext(const std::vector<int32_t>& history, uint32_t k_max_ext,
+                                             MgDFlashProposal* out) const {
+    return mg_df_detail::suffix_propose_ext(std::span<const int32_t>(history.data(), history.size()), k_max_ext,
+                                            impl_->suffix_max_k, impl_->cfg.block_size, impl_->suffix, out);
+}
+
+uint32_t MgDFlashDrafter::suffix_candidates(const std::vector<int32_t>& history, uint32_t max_k, uint32_t max_matches,
+                                            mg_df_detail::SuffixMultiMatch* out) const {
+    return mg_df_detail::suffix_lookup_multi(std::span<const int32_t>(history.data(), history.size()),
+                                             std::min(max_k, impl_->suffix_max_k), max_matches, impl_->suffix, out);
 }
 
 } // namespace stator::muse_glimmer
