@@ -150,8 +150,8 @@ __device__ __forceinline__ void mma_bf16(float* d, uint32_t a0, uint32_t a1, uin
 // issues the same 8 MMA steps on it with the SAME B fragments (bq) — the NVFP4 weights are streamed and decoded ONCE for
 // 32 rows. Tile 1 is K-split-reduced in the same fixed order, so rows 16..31 carry exactly the bits of a separate 16-row
 // pass on x + 16 ldx (and of 1-row calls). kM32 = false (R <= 16) compiles exactly the single-tile kernel (no extra
-// registers); kM32 = true trades occupancy for registers (__launch_bounds__(256, 1): STACK 0 / LOCAL 0 with the 128
-// x-fragment registers of cur + next).
+// registers); kM32 = true streams x per MMA step pair (w4_compute_qs, Wave D: 2 x 16 x registers instead of the 128 of
+// cur + next) and runs at __launch_bounds__(256, STATOR_MG_W4_M32_MIN_BLOCKS = 2), STACK 0 / LOCAL 0.
 //
 // Block scales (cold DRAM, one u16 per lane per chunk): the warp's OWN chunks are taken in groups of 4 (own index
 // i = 4 G .. 4 G + 3, chunk wk + i kWK):
@@ -352,9 +352,63 @@ __device__ __forceinline__ void w4_compute(float (&acc)[kM32 ? 2 : 1][4], const 
     }
 }
 
+// ---- Wave D (3c): q-streamed x for the dual-m16 kernels (kM32) ----
+// The kM32 kernels no longer hold the 32-row x fragments of the current AND next chunk (2 x 64 registers): a lane keeps
+// the 4 rows' uint4 of ONE step pair q (== W4Frag::x[j][q], 16 registers) plus the next one in flight (q + 1 of the same
+// chunk, or q = 0 of the warp's next chunk during q = 3), and the weight uint4 two own chunks ahead. Same MMA operands,
+// same per-accumulator step order (chunk ascending, q = 0..3, steps 2q, 2q + 1; tiles independent), same K-split
+// reduction => BITWISE identical; only the load schedule changes. Runs at __launch_bounds__(256,
+// STATOR_MG_W4_M32_MIN_BLOCKS = 2) (16 warps / SM; -DSTATOR_MG_W4_M32_MIN_BLOCKS=1 restores the old 1 CTA / SM). The
+// macro is shared with mg_decode_fused_mma.hpp (same default).
+#ifndef STATOR_MG_W4_M32_MIN_BLOCKS
+#define STATOR_MG_W4_M32_MIN_BLOCKS 2
+#endif
+static_assert(STATOR_MG_W4_M32_MIN_BLOCKS == 1 || STATOR_MG_W4_M32_MIN_BLOCKS == 2, "M32 min blocks must be 1 or 2");
+
+// Weight uint4 of own chunk c (zero past the end / for rows >= N; == w4_load's f.w).
+__device__ __forceinline__ uint4 w4_wload(const W4Lane<true>& L, uint32_t c) {
+    const bool seg = c < L.C && c * kW4Chunk + 32u * L.t < L.K;
+    return (seg && L.n_ok) ? w4_ld_stream(L.wrow + 4u * c + L.t) : make_uint4(0u, 0u, 0u, 0u);
+}
+
+// x rows g + 8 j (j = 0..3), step pair q of chunk c (== w4_load's f.x[j][q]).
+__device__ __forceinline__ void w4_xload_q(uint4 (&xq)[4], const W4Lane<true>& L, uint32_t c, uint32_t q) {
+    const uint4    z   = make_uint4(0u, 0u, 0u, 0u);
+    const bool     seg = c < L.C && c * kW4Chunk + 32u * L.t < L.K;
+    const uint32_t xo  = 16u * c + 4u * L.t + q;
+#pragma unroll
+    for (uint32_t j = 0; j < 4u; ++j) xq[j] = (seg && L.rx[j]) ? __ldg(L.x[j] + xo) : z;
+}
+
+// One chunk of the dual-m16 tile pair with q-streamed x: on entry xq = step pair 0 of chunk c, on exit xq = step pair
+// 0 of chunk c + kwk (the warp's next own chunk). Arithmetic == w4_compute<true>.
+__device__ __forceinline__ void w4_compute_qs(float (&acc)[2][4], uint4 w, uint32_t s, uint4 (&xq)[4],
+                                              const W4Lane<true>& L, uint32_t c, uint32_t kwk) {
+    const uint32_t e0 = w4_e4m3_bf16(s & 0xFFu), e1 = w4_e4m3_bf16((s >> 8) & 0xFFu);
+    const uint32_t s0 = e0 | (e0 << 16), s1 = e1 | (e1 << 16);
+    const uint32_t wv[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+    for (uint32_t q = 0; q < 4u; ++q) {
+        uint4 xn[4];
+        if (q < 3u) w4_xload_q(xn, L, c, q + 1u);
+        else w4_xload_q(xn, L, c + kwk, 0u);
+        uint32_t bq[4];
+        w4_decode8(wv[q], q < 2u ? s0 : s1, bq);
+#pragma unroll
+        for (uint32_t tt = 0; tt < 2u; ++tt) {
+            const uint4& a = xq[2u * tt];       // x row 16 tt + g
+            const uint4& b = xq[2u * tt + 1u];  // x row 16 tt + g + 8
+            mma_bf16(acc[tt], a.x, b.x, a.y, b.y, bq[0], bq[1]);  // step 2q
+            mma_bf16(acc[tt], a.z, b.z, a.w, b.w, bq[2], bq[3]);  // step 2q + 1
+        }
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) xq[j] = xn[j];
+    }
+}
+
 // grid ceil(N / (8 kWN)), 256 threads. x [R, ldx] BF16 (R <= 16, or 17..32 with kM32), out [R, ldo] (F32 or BF16).
 template <uint32_t kWN, uint32_t kWK, bool kM32>
-__launch_bounds__(kW4Threads, kM32 ? 1 : 2)
+__launch_bounds__(kW4Threads, kM32 ? STATOR_MG_W4_M32_MIN_BLOCKS : 2)
 __global__ void mg_nvfp4_w4a16_mma_kernel(const uint16_t* __restrict__ x, uint32_t ldx, const uint8_t* __restrict__ w,
                                           const uint8_t* __restrict__ sb, float s2, void* __restrict__ out,
                                           int out_f32, uint32_t N, uint32_t K, uint32_t R, uint32_t ldo) {
@@ -389,18 +443,41 @@ __global__ void mg_nvfp4_w4a16_mma_kernel(const uint16_t* __restrict__ x, uint32
     // Own chunks c_i = wk + i kWK, i < nmy (== `for (c = wk; c < C; c += kWK)`), in groups of 4 for the scales.
     const uint32_t nmy  = wk < L.C ? (L.C - wk + kWK - 1u) / kWK : 0u;
     uint2          sraw = w4_sload(L, wk, kWK, 0u);
-    W4Frag<kM32>   cur, nxt;
-    w4_load(cur, L, wk);
-    for (uint32_t i0 = 0; i0 < nmy; i0 += 4u) {  // warp-uniform trip count
-        uint2 sg = sraw;
-        if (L.s8) sg = w4_scale_xpose(sraw, t);  // grid-uniform branch: all 32 lanes shuffle
-        sraw = w4_sload(L, wk, kWK, i0 + 4u);    // next group, 4 own chunks ahead
+    if constexpr (kM32) {
+        // q-streamed x, weights two own chunks ahead (see w4_compute_qs).
+        uint4 w0 = w4_wload(L, wk);
+        uint4 w1 = w4_wload(L, wk + kWK);
+        uint4 xq[4];
+        w4_xload_q(xq, L, wk, 0u);
+        for (uint32_t i0 = 0; i0 < nmy; i0 += 4u) {  // warp-uniform trip count
+            uint2 sg = sraw;
+            if (L.s8) sg = w4_scale_xpose(sraw, t);  // grid-uniform branch: all 32 lanes shuffle
+            sraw = w4_sload(L, wk, kWK, i0 + 4u);    // next group, 4 own chunks ahead
 #pragma unroll
-        for (uint32_t j = 0; j < 4u; ++j) {
-            if (i0 + j < nmy) {  // warp-uniform
-                w4_load(nxt, L, wk + (i0 + j + 1u) * kWK);  // prefetch (zero fragments past the last chunk, no access)
-                w4_compute<kM32>(acc, cur, w4_group_scale(sg, j));
-                cur = nxt;
+            for (uint32_t j = 0; j < 4u; ++j) {
+                if (i0 + j < nmy) {  // warp-uniform
+                    const uint32_t c  = wk + (i0 + j) * kWK;
+                    const uint4    w2 = w4_wload(L, c + 2u * kWK);  // zero past the last chunk, no access
+                    w4_compute_qs(acc, w0, w4_group_scale(sg, j), xq, L, c, kWK);
+                    w0 = w1;
+                    w1 = w2;
+                }
+            }
+        }
+    } else {
+        W4Frag<kM32> cur, nxt;
+        w4_load(cur, L, wk);
+        for (uint32_t i0 = 0; i0 < nmy; i0 += 4u) {  // warp-uniform trip count
+            uint2 sg = sraw;
+            if (L.s8) sg = w4_scale_xpose(sraw, t);  // grid-uniform branch: all 32 lanes shuffle
+            sraw = w4_sload(L, wk, kWK, i0 + 4u);    // next group, 4 own chunks ahead
+#pragma unroll
+            for (uint32_t j = 0; j < 4u; ++j) {
+                if (i0 + j < nmy) {  // warp-uniform
+                    w4_load(nxt, L, wk + (i0 + j + 1u) * kWK);  // prefetch (zero fragments past the last chunk)
+                    w4_compute<kM32>(acc, cur, w4_group_scale(sg, j));
+                    cur = nxt;
+                }
             }
         }
     }

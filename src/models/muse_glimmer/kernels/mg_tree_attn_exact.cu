@@ -57,6 +57,30 @@ __device__ __forceinline__ uint16_t f2bf(float f) {
     return uint16_t(u >> 16);
 }
 
+constexpr uint32_t kFull = 0xFFFFFFFFu;
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = __fadd_rn(v, __shfl_xor_sync(kFull, v, off));
+    return v;
+}
+
+// inv = 1 / sqrt(ss / dim + eps), correctly rounded (== mg_exact.cu rms_inv).
+__device__ __forceinline__ float rms_inv(float ss, uint32_t dim, float eps) {
+    return __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, float(dim)), eps)));
+}
+
+// == mg_exact.cu sigmoid_exact (libdevice expf, IEEE add / divide).
+__device__ __forceinline__ float sigmoid_exact(float g) { return __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-g))); }
+
+// Attention output element o (FP32) -> BF16, optionally gated: == f2bf(o) followed by mg_attn_gate_exact's
+// f2bf(bf2f(attn) * sigmoid_exact(bf2f(gate))) (two RNE roundings, identical operations => identical bits).
+__device__ __forceinline__ uint16_t tree_out_bf16(float o, const uint16_t* gate, uint64_t idx) {
+    const uint16_t ab = f2bf(o);
+    if (gate == nullptr) return ab;
+    return f2bf(__fmul_rn(bf2f(ab), sigmoid_exact(bf2f(gate[idx]))));
+}
+
 // Paged pool element offset of (position p, element e) or -1 when masked (device guards of MgPagedKv).
 __device__ __forceinline__ int64_t paged_off(const MgPagedKv& kv, int64_t p, uint32_t width, uint32_t e) {
     if (p < 0) return -1;
@@ -86,6 +110,7 @@ struct TreeArgs {
     const uint16_t*      v_ring;
     MgPagedKv            kv;
     uint16_t*            out;
+    const uint16_t*      gate;  // optional fused attn_gate (same layout as out); nullptr => ungated
     float*               partial;
     const MgTreeMetaDev* meta;
     uint32_t             rows;
@@ -286,9 +311,10 @@ __global__ void mg_tree_attn_decode_kernel(TreeArgs a) {
 #pragma unroll
     for (uint32_t h = 0; h < kAttnMaxG; ++h) {
         if (h < G) {
-            const float l = l_s[h];
-            const float o = l > 0.0f ? __fdiv_rn(acc[h], l) : 0.0f;
-            a.out[uint64_t(r) * a.q_heads * kMgHeadDim + uint64_t(g * G + h) * kMgHeadDim + tid] = f2bf(o);
+            const float    l   = l_s[h];
+            const float    o   = l > 0.0f ? __fdiv_rn(acc[h], l) : 0.0f;
+            const uint64_t idx = uint64_t(r) * a.q_heads * kMgHeadDim + uint64_t(g * G + h) * kMgHeadDim + tid;
+            a.out[idx]         = tree_out_bf16(o, a.gate, idx);
         }
     }
 }
@@ -314,8 +340,54 @@ __global__ void mg_tree_attn_combine_kernel(TreeArgs a) {
             o             = __fmaf_rn(part[2u + d], w, o);
         }
     }
-    const float y = L > 0.0f ? __fdiv_rn(o, L) : 0.0f;
-    a.out[uint64_t(r) * a.q_heads * kMgHeadDim + uint64_t(hq) * kMgHeadDim + d] = f2bf(y);
+    const float    y   = L > 0.0f ? __fdiv_rn(o, L) : 0.0f;
+    const uint64_t idx = uint64_t(r) * a.q_heads * kMgHeadDim + uint64_t(hq) * kMgHeadDim + d;
+    a.out[idx]         = tree_out_bf16(y, a.gate, idx);
+}
+
+// =====================================================================================================================
+// Single-launch tree QK norm + RoPE (== mg_exact.cu mg_qk_norm_rope_kernel with pos from the tree image)
+// =====================================================================================================================
+// grid (rows, q_heads + kv_heads), 64 threads: thread i owns the RoPE pair (i, i + 64) of one head.
+__global__ void mg_tree_qk_norm_rope_kernel(const uint16_t* q_in, const uint16_t* k_in, uint16_t* q_out,
+                                            uint16_t* k_out, const float* __restrict__ inv_freq, uint32_t rows,
+                                            uint32_t q_heads, uint32_t kv_heads,
+                                            const MgTreeMetaDev* __restrict__ meta, int apply_rope, float q_scale,
+                                            float k_scale, float eps) {
+    __shared__ float red[2];
+    const uint32_t   r    = blockIdx.x;
+    const uint32_t   hh   = blockIdx.y;
+    const bool       is_q = hh < q_heads;
+    const uint32_t   h    = is_q ? hh : hh - q_heads;
+    const uint64_t   off  = uint64_t(r) * ((is_q ? q_heads : kv_heads) * kMgHeadDim) + uint64_t(h) * kMgHeadDim;
+    const uint16_t*  src  = (is_q ? q_in : k_in) + off;
+    uint16_t*        dst  = (is_q ? q_out : k_out) + off;
+    const uint32_t   i    = threadIdx.x;
+    const float      x0   = bf2f(src[i]);
+    const float      x1   = bf2f(src[i + 64u]);
+    float            ss   = warp_sum(__fmaf_rn(x1, x1, __fmul_rn(x0, x0)));
+    if ((i & 31u) == 0u) red[i >> 5] = ss;
+    __syncthreads();
+    ss                  = __fadd_rn(red[0], red[1]);
+    const float inv     = rms_inv(ss, kMgHeadDim, eps);
+    const float sc      = is_q ? q_scale : k_scale;
+    const float xs0     = __fmul_rn(__fmul_rn(x0, inv), sc);
+    const float xs1     = __fmul_rn(__fmul_rn(x1, inv), sc);
+    float       y0      = xs0;
+    float       y1      = xs1;
+    if (apply_rope != 0) {
+        // == the engine's half-meta image: pos[r] = live ? node_pos[r] : -1, negative => 0.
+        int32_t pos = r < mg_tree_live_rows(*meta, rows) ? meta->node_pos[r] : -1;
+        if (pos < 0) pos = 0;
+        const float ang = __fmul_rn(float(pos), inv_freq[i]);
+        float       s   = 0.0f;
+        float       c   = 0.0f;
+        mg_sincosf_bits_exact(ang, __float_as_uint(ang), &s, &c);
+        y0 = __fsub_rn(__fmul_rn(xs0, c), __fmul_rn(xs1, s));
+        y1 = __fadd_rn(__fmul_rn(xs1, c), __fmul_rn(xs0, s));
+    }
+    dst[i]       = f2bf(y0);
+    dst[i + 64u] = f2bf(y1);
 }
 
 // =====================================================================================================================
@@ -394,6 +466,15 @@ Status check_paged(const char* fn, const MgPagedKv& kv) {
     return Status::Ok();
 }
 
+// Optional fused gate: nullptr => ungated; else must not overlap q (q is read by other blocks while out is written).
+Status check_gate(const char* fn, const uint16_t* gate, const uint16_t* q, uint32_t rows, uint32_t q_heads) {
+    if (gate == nullptr) return Status::Ok();
+    const uint64_t  bytes = uint64_t(rows) * q_heads * kMgHeadDim * 2u;
+    const uintptr_t ga = reinterpret_cast<uintptr_t>(gate), qa = reinterpret_cast<uintptr_t>(q);
+    if (ga < qa + bytes && qa < ga + bytes) return bad(fn, "gate_bf16 must not alias q_bf16");
+    return Status::Ok();
+}
+
 Status tree_attn_common(const char* fn, cudaStream_t stream, const TreeArgs& a, bool paged, float* partial,
                         uint64_t partial_bytes) {
     const bool split = partial != nullptr;
@@ -423,7 +504,8 @@ Status mg_swa_attn_tree_exact(cudaStream_t stream, const uint16_t* q_bf16, const
                               const uint16_t* v_step_bf16, const uint16_t* k_ring_bf16, const uint16_t* v_ring_bf16,
                               uint16_t* out_bf16, float* partial_f32, uint64_t partial_bytes, uint32_t rows,
                               uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, uint32_t ring_cap,
-                              uint32_t window, const MgTreeMetaDev* d_meta, float softmax_scale) {
+                              uint32_t window, const MgTreeMetaDev* d_meta, float softmax_scale,
+                              const uint16_t* gate_bf16) {
     constexpr const char* fn = "mg_swa_attn_tree_exact";
     if (rows == 0u) return Status::Ok();
     if (rows > kMgTreeMaxNodes) return bad(fn, "rows > 32");
@@ -436,6 +518,7 @@ Status mg_swa_attn_tree_exact(cudaStream_t stream, const uint16_t* q_bf16, const
         !aligned(v_ring_bf16, 4u))
         return bad(fn, "K / V pointers must be 4-byte aligned");
     if (!aligned(d_meta, 4u)) return bad(fn, "d_meta must be 4-byte aligned");
+    if (Status st = check_gate(fn, gate_bf16, q_bf16, rows, q_heads); !st.ok()) return st;
     TreeArgs a{};
     a.q        = q_bf16;
     a.k_step   = k_step_bf16;
@@ -443,6 +526,7 @@ Status mg_swa_attn_tree_exact(cudaStream_t stream, const uint16_t* q_bf16, const
     a.k_ring   = k_ring_bf16;
     a.v_ring   = v_ring_bf16;
     a.out      = out_bf16;
+    a.gate     = gate_bf16;
     a.meta     = d_meta;
     a.rows     = rows;
     a.q_heads  = q_heads;
@@ -456,7 +540,8 @@ Status mg_swa_attn_tree_exact(cudaStream_t stream, const uint16_t* q_bf16, const
 Status mg_full_attn_tree_exact(cudaStream_t stream, const uint16_t* q_bf16, const uint16_t* k_step_bf16,
                                const uint16_t* v_step_bf16, const MgPagedKv& kv, uint16_t* out_bf16, float* partial_f32,
                                uint64_t partial_bytes, uint32_t rows, uint32_t q_heads, uint32_t kv_heads,
-                               uint32_t head_dim, const MgTreeMetaDev* d_meta, float softmax_scale) {
+                               uint32_t head_dim, const MgTreeMetaDev* d_meta, float softmax_scale,
+                               const uint16_t* gate_bf16) {
     constexpr const char* fn = "mg_full_attn_tree_exact";
     if (rows == 0u) return Status::Ok();
     if (rows > kMgTreeMaxNodes) return bad(fn, "rows > 32");
@@ -468,12 +553,14 @@ Status mg_full_attn_tree_exact(cudaStream_t stream, const uint16_t* q_bf16, cons
     if (!aligned(kv.k_pool, 4u) || !aligned(kv.v_pool, 4u) || !aligned(k_step_bf16, 4u) || !aligned(v_step_bf16, 4u))
         return bad(fn, "K / V pointers must be 4-byte aligned");
     if (!aligned(d_meta, 4u)) return bad(fn, "d_meta must be 4-byte aligned");
+    if (Status st = check_gate(fn, gate_bf16, q_bf16, rows, q_heads); !st.ok()) return st;
     TreeArgs a{};
     a.q        = q_bf16;
     a.k_step   = k_step_bf16;
     a.v_step   = v_step_bf16;
     a.kv       = kv;
     a.out      = out_bf16;
+    a.gate     = gate_bf16;
     a.meta     = d_meta;
     a.rows     = rows;
     a.q_heads  = q_heads;
@@ -539,6 +626,58 @@ Status mg_tree_attn_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* m
             (void)cudaGetLastError();
             return Status::Err(ErrorCode::CudaError,
                                std::string("mg_tree_attn_kernel_attrs_for_test: ") + cudaGetErrorString(e));
+        }
+        const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
+        mx_lb             = std::max(mx_lb, lb);
+        mx_regs           = std::max(mx_regs, fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u);
+    }
+    *max_local_bytes = mx_lb;
+    *max_regs        = mx_regs;
+    *num_kernels     = count;
+    return Status::Ok();
+}
+
+Status mg_tree_qk_norm_rope_exact(cudaStream_t stream, const uint16_t* q_in, const uint16_t* k_in, uint16_t* q_out,
+                                  uint16_t* k_out, const float* inv_freq, uint32_t rows, uint32_t q_heads,
+                                  uint32_t kv_heads, uint32_t head_dim, const MgTreeMetaDev* d_tree, bool use_rope,
+                                  float q_scale, float k_scale, float eps) {
+    constexpr const char* fn = "mg_tree_qk_norm_rope_exact";
+    if (rows == 0u) return Status::Ok();
+    if (rows > kMgTreeMaxNodes) return bad(fn, "rows > 32");
+    if (head_dim != kMgHeadDim) return unsupported(fn, "head_dim must be 128");
+    if (q_heads + kv_heads == 0u || q_heads + kv_heads > 65535u) return bad(fn, "bad head counts");
+    if ((q_heads != 0u && (q_in == nullptr || q_out == nullptr)) ||
+        (kv_heads != 0u && (k_in == nullptr || k_out == nullptr)))
+        return bad(fn, "null q / k pointer");
+    if (use_rope && (inv_freq == nullptr || d_tree == nullptr)) return bad(fn, "use_rope needs inv_freq and d_tree");
+    if (d_tree != nullptr && !aligned(d_tree, 4u)) return bad(fn, "d_tree must be 4-byte aligned");
+    const dim3 grid(rows, q_heads + kv_heads);
+    mg_tree_qk_norm_rope_kernel<<<grid, 64, 0, stream>>>(q_in, k_in, q_out, k_out, inv_freq, rows, q_heads, kv_heads,
+                                                         d_tree, use_rope ? 1 : 0, q_scale, k_scale, eps);
+    return launch_status(fn);
+}
+
+Status mg_tree_attn_ext_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels) {
+    if (max_local_bytes == nullptr || max_regs == nullptr || num_kernels == nullptr)
+        return bad("mg_tree_attn_ext_kernel_attrs_for_test", "null out");
+    const void* fns[] = {
+        reinterpret_cast<const void*>(&mg_tree_qk_norm_rope_kernel),
+        reinterpret_cast<const void*>(&mg_tree_attn_decode_kernel<false>),
+        reinterpret_cast<const void*>(&mg_tree_attn_decode_kernel<true>),
+        reinterpret_cast<const void*>(&mg_tree_attn_combine_kernel<false>),
+        reinterpret_cast<const void*>(&mg_tree_attn_combine_kernel<true>),
+    };
+    constexpr uint32_t count = static_cast<uint32_t>(sizeof(fns) / sizeof(fns[0]));
+    static_assert(count == kMgTreeAttnExtNumKernels, "ext audit list");
+    uint32_t mx_lb   = 0u;
+    uint32_t mx_regs = 0u;
+    for (uint32_t i = 0; i < count; ++i) {
+        cudaFuncAttributes fa{};
+        const cudaError_t  e = cudaFuncGetAttributes(&fa, fns[i]);
+        if (e != cudaSuccess) {
+            (void)cudaGetLastError();
+            return Status::Err(ErrorCode::CudaError,
+                               std::string("mg_tree_attn_ext_kernel_attrs_for_test: ") + cudaGetErrorString(e));
         }
         const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
         mx_lb             = std::max(mx_lb, lb);
