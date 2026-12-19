@@ -32,6 +32,26 @@ struct CollectiveHcWrite {
     bool       y_discard    = false;  // when true, reduced y output writeback may be skipped
 };
 
+// Fused BF16 all-reduce of y [rows, d_model] + post RMSNorm + residual add + optional next RMSNorm, bitwise identical to
+// all_reduce_bf16(y, rows * d_model) followed by the IEEE-strict "rmsnorm + res_add (+ next norm)" of
+// mg_centered_rmsnorm_res_add_exact (post_centered = true; false selects the standard x * inv * w post norm):
+//   y_red  = rank-0-first BF16 sum (written back to y unless y_discard)
+//   h      = bf16(h + bf16(post_norm(y_red)))                     (h_inout updated in place)
+//   x_out  = bf16(next_norm(h))                                    (only when next_w / x_out are valid)
+struct CollectiveResNorm {
+    BufferView post_w;                 // BF16 [d_model]
+    BufferView h_inout;                // BF16 [rows, d_model] residual stream, updated in place
+    BufferView next_w;                 // BF16 [d_model] (optional; valid iff x_out is valid)
+    BufferView x_out;                  // BF16 [rows, d_model] (optional)
+    uint32_t   rows          = 0;
+    uint32_t   d_model       = 0;
+    float      post_eps      = 1e-8f;
+    float      next_eps      = 1e-5f;
+    bool       post_centered = true;   // x * inv * (1 + w) (true) or x * inv * w (false)
+    bool       next_centered = true;
+    bool       y_discard     = false;  // when true, the reduced y is not written back
+};
+
 class CollectiveBackend {
 public:
     virtual ~CollectiveBackend() = default;
@@ -48,6 +68,11 @@ public:
     virtual Status all_reduce_bf16_hc_write(const BufferView& /*y*/, const CollectiveHcWrite& /*hc*/,
                                             CudaStream& /*stream*/) {
         return Status::Err(ErrorCode::Unsupported, "CollectiveBackend: fused all_reduce_bf16_hc_write unsupported");
+    }
+    // Unsupported => callers fall back to all_reduce_bf16 + the unfused norm / res_add kernel.
+    virtual Status all_reduce_bf16_res_norm(const BufferView& /*y*/, const CollectiveResNorm& /*rn*/,
+                                            CudaStream& /*stream*/) {
+        return Status::Err(ErrorCode::Unsupported, "CollectiveBackend: fused all_reduce_bf16_res_norm unsupported");
     }
     virtual Status all_reduce_f32(const BufferView& buf, size_t count, CudaStream& stream) = 0;
     virtual Status all_gather_bf16(const BufferView& send_buf, const BufferView& recv_buf,

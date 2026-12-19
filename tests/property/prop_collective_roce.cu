@@ -27,6 +27,12 @@
 //      Run on both fabrics (4 MiB slots: one chunk; 16 KiB slots: up to 64 chunks, rows split across chunk boundaries).
 //   6. STATOR_NO_V24_ROCE_FAST=1 live rollback: all_reduce_bf16_hc_write -> Unsupported with nothing rung, and the
 //      fixed multi-chunk shapes still pass through the v23 1-CTA kernel; the fast path resumes after unsetenv.
+//   7. Wave D lane D1 fused all_reduce_bf16_res_norm: y / h_inout / x_out 0-bit equal to all_reduce_bf16 +
+//      st_test_res_norm_ref (replica of mg_rmsnorm_res_add_kernel) on both ranks for rows {1,2,4,8,16,31,32} x d_model
+//      {256,1024,2048,6656} x every (post_centered, next_centered, next_w, y_discard) combination + random shapes
+//      (d 1..8192, odd / non-uint4 rows) with NaN payloads / inf / subnormals / cancellation; single-CTA (<= 64 KiB)
+//      and per-row pipeline (> 64 KiB) paths; each fused call advances seq by exactly 1. d_model > 8192, payloads
+//      above one slot, STATOR_NO_MG_ROCE_FUSE=1 and STATOR_NO_V24_ROCE_FAST=1 -> Unsupported with nothing rung.
 //
 // CLI benchmark (2 Sparks, one process per Spark; or both ranks in-process with hcas == "loopback" / --loopback):
 //   prop_collective_roce --bench-tp2 <rank> <master_ip> <port> <hcas> [--loopback] [--iters-small N]
@@ -88,6 +94,70 @@ __global__ void st_test_hc_write_ref(uint16_t* hx, const uint16_t* y, const uint
         const float    t  = st_test_bf2f(st_test_f2bf(__fmul_rn(yv, st_test_bf2f(inj[static_cast<uint64_t>(r) *
                                                                                        inj_stride + s]))));
         hx[xi] = st_test_f2bf(__fadd_rn(st_test_bf2f(hx[xi]), t));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// GPU replica of mg_rmsnorm_res_add_kernel (src/models/muse_glimmer/kernels/mg_exact.cu, the kernel behind
+// mg_centered_rmsnorm_res_add_exact; family headers are off limits here): the unfused reference the fused
+// all_reduce_bf16_res_norm must match bit for bit. Line-for-line copy except that the post-norm mode is a parameter
+// (the MG launcher hardcodes 2 = centered; 1 = standard). Grid rows x 256, x = the all_reduce_bf16 output.
+// ---------------------------------------------------------------------------------------------------------------------
+static __device__ __forceinline__ float st_test_warp_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    return v;
+}
+
+static __device__ __forceinline__ float st_test_block_sum256(float v, float* red) {
+    v = st_test_warp_sum(v);
+    __syncthreads();
+    if ((threadIdx.x & 31u) == 0u) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float s = red[0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i) s = __fadd_rn(s, red[i]);
+    return s;
+}
+
+static __device__ __forceinline__ float st_test_rms_inv(float ss, uint32_t dim, float eps) {
+    return __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, float(dim)), eps)));
+}
+
+static __device__ __forceinline__ float st_test_norm_apply(float x, float inv, const uint16_t* w, uint32_t i,
+                                                           int mode) {
+    float y = __fmul_rn(x, inv);
+    if (mode == 1) y = __fmul_rn(y, st_test_bf2f(w[i]));
+    else if (mode == 2) y = __fmul_rn(y, __fadd_rn(1.0f, st_test_bf2f(w[i])));
+    return y;
+}
+
+static __device__ __forceinline__ float st_test_row_sumsq(const float* xs, uint32_t dim, float* red) {
+    float acc = 0.0f;
+    for (uint32_t i = threadIdx.x; i < dim; i += 256u) acc = __fmaf_rn(xs[i], xs[i], acc);
+    return st_test_block_sum256(acc, red);
+}
+
+__global__ void st_test_res_norm_ref(const uint16_t* x, const uint16_t* __restrict__ w, uint16_t* h, uint32_t dim,
+                                     float eps, int post_mode, const uint16_t* __restrict__ next_w,
+                                     uint16_t* __restrict__ next_out, float next_eps, int next_mode) {
+    __shared__ float xs[8192];
+    __shared__ float red[8];
+    const uint64_t   base = uint64_t(blockIdx.x) * dim;
+    for (uint32_t i = threadIdx.x; i < dim; i += 256u) xs[i] = st_test_bf2f(x[base + i]);
+    __syncthreads();
+    const float inv = st_test_rms_inv(st_test_row_sumsq(xs, dim, red), dim, eps);
+    for (uint32_t i = threadIdx.x; i < dim; i += 256u) {
+        const float    n  = st_test_bf2f(st_test_f2bf(st_test_norm_apply(xs[i], inv, w, i, post_mode)));
+        const uint16_t hb = st_test_f2bf(__fadd_rn(st_test_bf2f(h[base + i]), n));
+        h[base + i]       = hb;
+        xs[i]             = st_test_bf2f(hb);
+    }
+    if (next_w == nullptr) return;
+    __syncthreads();
+    const float inv2 = st_test_rms_inv(st_test_row_sumsq(xs, dim, red), dim, next_eps);
+    for (uint32_t i = threadIdx.x; i < dim; i += 256u) {
+        next_out[base + i] = st_test_f2bf(st_test_norm_apply(xs[i], inv2, next_w, i, next_mode));
     }
 }
 
@@ -1099,6 +1169,307 @@ bool prop_rollback(Fabric& f, uint64_t seed, const std::vector<uint64_t>& counts
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Property 7 (Wave D lane D1): fused all_reduce_bf16_res_norm == all_reduce_bf16 + st_test_res_norm_ref (a replica of
+// mg_rmsnorm_res_add_kernel), 0-bit diff on y / h_inout / x_out on both ranks, for every flag combination
+// (post_centered, next_centered, next_w null / valid, y_discard), value modes 0..3 (NaN payloads, inf, subnormals,
+// huge, cancellation in y / h / weights) and both the single-CTA (<= 64 KiB) and per-row pipeline (> 64 KiB) paths.
+// ---------------------------------------------------------------------------------------------------------------------
+struct RnTrial {
+    uint32_t              rows          = 1;
+    uint32_t              d_model       = 1;
+    bool                  post_centered = true;
+    bool                  next_centered = true;
+    bool                  next          = true;
+    bool                  y_discard     = false;
+    uint32_t              mode          = 0;
+    float                 post_eps      = 1e-8f;
+    float                 next_eps      = 1e-5f;
+    std::vector<uint8_t>  y[2];         // per-rank BF16 partials
+    std::vector<uint16_t> h, pw, nw;    // replicated residual stream / weights
+};
+
+std::string show_rn(const RnTrial& t) {
+    char buf[240];
+    std::snprintf(buf, sizeof(buf),
+                  "rows=%u d_model=%u post_centered=%d next_centered=%d next=%d y_discard=%d mode=%u post_eps=%g "
+                  "next_eps=%g",
+                  t.rows, t.d_model, t.post_centered ? 1 : 0, t.next_centered ? 1 : 0, t.next ? 1 : 0,
+                  t.y_discard ? 1 : 0, t.mode, static_cast<double>(t.post_eps), static_cast<double>(t.next_eps));
+    return buf;
+}
+
+void fill_rn_values(prop::Rng& r, RnTrial* t) {
+    const uint64_t n    = uint64_t(t->rows) * t->d_model;
+    const bool     edge = t->mode == 1;
+    gen_inputs(r, roce::kRoceOpSumBF16, n, t->mode, t->y);
+    t->h.resize(n);
+    t->pw.resize(t->d_model);
+    t->nw.resize(t->d_model);
+    for (auto& v : t->h) v = gen_bf16(r, edge);
+    for (auto& v : t->pw) v = gen_bf16(r, edge);
+    for (auto& v : t->nw) v = gen_bf16(r, edge);
+    t->post_eps = r.chance(1, 2) ? 1e-8f : 1e-6f;
+    t->next_eps = r.chance(1, 2) ? 1e-5f : 1e-6f;
+}
+
+RnTrial gen_rn(prop::Rng& r, uint64_t slot_bytes) {
+    static const std::vector<uint64_t> dms       = {1, 7, 8, 9, 256, 999, 1000, 1024, 2048, 4096, 6656, 8192};
+    static const std::vector<uint64_t> rows_list = {1, 2, 4, 8, 16, 31, 32};
+    RnTrial                            t;
+    t.d_model               = static_cast<uint32_t>(r.chance(2, 3) ? r.pick(dms) : r.range(1, 8192));
+    const uint64_t max_rows = slot_bytes / (2 * uint64_t(t.d_model));  // >= 1: slots are >= 16 KiB
+    const uint64_t rows     = r.chance(2, 3) ? r.pick(rows_list) : r.range(1, 32);
+    t.rows                  = static_cast<uint32_t>(std::min(rows, max_rows));
+    t.post_centered         = r.chance(1, 2);
+    t.next_centered         = r.chance(1, 2);
+    t.next                  = r.chance(2, 3);
+    t.y_discard             = r.chance(1, 3);
+    t.mode                  = static_cast<uint32_t>(r.below(4));
+    fill_rn_values(r, &t);
+    return t;
+}
+
+// Buffers (all within scratch / 2): fused y = a[0], h = x[0], x_out = c[0]; unfused y = b[0], h = xr[0],
+// x_out = c[half]; post_w = inj[0], next_w = inj[half].
+bool run_rn_trial(Fabric& f, const RnTrial& t, std::string* why) {
+    const uint64_t n    = uint64_t(t.rows) * t.d_model;
+    const uint64_t nb   = n * 2;
+    const uint64_t wb   = uint64_t(t.d_model) * 2;
+    const uint64_t half = f.scratch / 2;
+    if (n == 0 || nb > half || wb > half) {
+        *why = "res_norm trial does not fit the scratch layout";
+        return false;
+    }
+    std::vector<uint16_t> y_f[2], h_f[2], x_f[2], y_u[2], h_u[2], x_u[2];
+    uint64_t              seq0[2] = {0, 0}, seq_mid[2] = {0, 0}, seq1[2] = {0, 0};
+    Status                st[2];
+    on_both([&](int r) {
+        Endpoint&          e  = f.ep[r];
+        const cudaStream_t cs = static_cast<cudaStream_t>(e.stream->raw_stream());
+        for (auto* v : {&y_f[r], &h_f[r], &x_f[r], &y_u[r], &h_u[r], &x_u[r]}) v->assign(n, 0);
+        const BufferView y   = e.a.view(0, nb);
+        const BufferView h   = e.x.view(0, nb);
+        const BufferView xo  = e.c.view(0, nb);
+        const BufferView yu  = e.b.view(0, nb);
+        const BufferView hu  = e.xr.view(0, nb);
+        const BufferView xu  = e.c.view(half, nb);
+        const BufferView pwv = e.inj.view(0, wb);
+        const BufferView nwv = e.inj.view(half, wb);
+        CollectiveResNorm d;
+        d.post_w        = pwv;
+        d.h_inout       = h;
+        d.next_w        = t.next ? nwv : BufferView{};
+        d.x_out         = t.next ? xo : BufferView{};
+        d.rows          = t.rows;
+        d.d_model       = t.d_model;
+        d.post_eps      = t.post_eps;
+        d.next_eps      = t.next_eps;
+        d.post_centered = t.post_centered;
+        d.next_centered = t.next_centered;
+        d.y_discard     = t.y_discard;
+        seq0[r]         = e.comm->completed_seq();
+        Status s        = e.stream->copy_h2d_async(y, t.y[r].data(), nb);
+        if (s.ok()) s = e.stream->copy_h2d_async(h, t.h.data(), nb);
+        if (s.ok()) s = e.stream->copy_h2d_async(hu, t.h.data(), nb);
+        if (s.ok()) s = e.stream->copy_h2d_async(pwv, t.pw.data(), wb);
+        if (s.ok()) s = e.stream->copy_h2d_async(nwv, t.nw.data(), wb);
+        if (s.ok()) s = e.stream->memset_async(xo, 0, nb);
+        if (s.ok()) s = e.stream->memset_async(xu, 0, nb);
+        if (s.ok()) s = e.comm->all_reduce_bf16_res_norm(y, d, *e.stream);  // fused
+        if (s.ok()) s = e.stream->synchronize();
+        seq_mid[r] = e.comm->completed_seq();
+        // Unfused reference: all_reduce_bf16 + the mg_rmsnorm_res_add_kernel replica on identical inputs.
+        if (s.ok()) s = e.stream->copy_h2d_async(yu, t.y[r].data(), nb);
+        if (s.ok()) s = e.comm->all_reduce_bf16(yu, static_cast<size_t>(n), *e.stream);
+        if (s.ok()) {
+            st_test_res_norm_ref<<<t.rows, 256, 0, cs>>>(
+                yu.dev_ptr<const uint16_t>(), pwv.dev_ptr<const uint16_t>(), hu.dev_ptr<uint16_t>(), t.d_model,
+                t.post_eps, t.post_centered ? 2 : 1, t.next ? nwv.dev_ptr<const uint16_t>() : nullptr,
+                t.next ? xu.dev_ptr<uint16_t>() : nullptr, t.next_eps, t.next_centered ? 2 : 1);
+            const cudaError_t ce = cudaGetLastError();
+            if (ce != cudaSuccess) s = Status::Err(ErrorCode::CudaError, cudaGetErrorString(ce));
+        }
+        if (s.ok()) s = e.stream->copy_d2h_async(y_f[r].data(), y, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(h_f[r].data(), h, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(x_f[r].data(), xo, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(y_u[r].data(), yu, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(h_u[r].data(), hu, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(x_u[r].data(), xu, nb);
+        if (s.ok()) s = e.stream->synchronize();
+        seq1[r] = e.comm->completed_seq();
+        st[r]   = s;
+    });
+    for (int r = 0; r < 2; ++r) {
+        if (!st[r].ok()) {
+            *why = "rank " + std::to_string(r) + ": " + st[r].message;
+            return false;
+        }
+        if (!f.ep[r].comm->healthy()) {
+            *why = "rank " + std::to_string(r) + " unhealthy: " + f.ep[r].comm->last_error();
+            return false;
+        }
+        if (seq_mid[r] - seq0[r] != 1 || seq1[r] - seq_mid[r] != 1) {
+            *why = "rank " + std::to_string(r) + ": seq advanced by " + std::to_string(seq_mid[r] - seq0[r]) +
+                   " (fused) / " + std::to_string(seq1[r] - seq_mid[r]) + " (unfused), expected 1 / 1";
+            return false;
+        }
+    }
+    std::vector<uint8_t> yu_bytes(nb);
+    std::memcpy(yu_bytes.data(), y_u[0].data(), nb);
+    if (y_u[0] != y_u[1]) {
+        *why = "unfused all_reduce_bf16 differs across ranks";
+        return false;
+    }
+    if (!check_reference(roce::kRoceOpSumBF16, n, t.y, yu_bytes, why)) return false;
+    auto first_diff = [&](const char* what, int r, const std::vector<uint16_t>& got, const std::vector<uint16_t>& ref) {
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (got[i] != ref[i]) {
+                char buf[200];
+                std::snprintf(buf, sizeof(buf), "rank %d %s[%zu] (row %zu): fused %04x != unfused %04x", r, what, i,
+                              i / t.d_model, static_cast<unsigned>(got[i]), static_cast<unsigned>(ref[i]));
+                *why = buf;
+                return true;
+            }
+        }
+        return false;
+    };
+    for (int r = 0; r < 2; ++r) {
+        if (first_diff("h_inout", r, h_f[r], h_u[r])) return false;
+        if (t.next && first_diff("x_out", r, x_f[r], x_u[r])) return false;
+        if (!t.next && first_diff("x_out(untouched)", r, x_f[r], std::vector<uint16_t>(n, 0))) return false;
+        std::vector<uint16_t> y_expect(n);
+        if (t.y_discard) {
+            std::memcpy(y_expect.data(), t.y[r].data(), nb);  // y keeps the rank's own partial
+        } else {
+            y_expect = y_u[r];
+        }
+        if (first_diff(t.y_discard ? "y(discard)" : "y", r, y_f[r], y_expect)) return false;
+    }
+    if (h_f[0] != h_f[1] || (t.next && x_f[0] != x_f[1])) {
+        *why = "fused h / x_out differ across ranks";
+        return false;
+    }
+    return true;
+}
+
+// Deterministic sweep: rows x d_model x the full flag cross product (16 combos) on the given fabric, every shape that
+// fits ONE slot; value mode rotates with the index.
+bool prop_res_norm_sweep(Fabric& f, uint64_t seed, const char* name) {
+    const uint64_t slot        = f.ep[0].comm->slot_bytes();
+    const uint32_t rows_list[] = {1, 2, 4, 8, 16, 31, 32};
+    const uint32_t dms[]       = {256, 1024, 2048, 6656};
+    uint32_t       idx         = 0;
+    for (const uint32_t rows : rows_list) {
+        for (const uint32_t dm : dms) {
+            if (uint64_t(rows) * dm * 2 > slot) continue;
+            for (uint32_t flags = 0; flags < 16u; ++flags, ++idx) {
+                prop::Rng rng(prop::trial_seed(seed, idx));
+                RnTrial   t;
+                t.rows          = rows;
+                t.d_model       = dm;
+                t.post_centered = (flags & 1u) != 0u;
+                t.next_centered = (flags & 2u) != 0u;
+                t.next          = (flags & 4u) != 0u;
+                t.y_discard     = (flags & 8u) != 0u;
+                t.mode          = idx % 4u;
+                fill_rn_values(rng, &t);
+                std::string why;
+                if (!run_rn_trial(f, t, &why)) {
+                    std::fprintf(stderr, "[PROP FAIL] %s\n  input  : %s\n  reason : %s\n", name, show_rn(t).c_str(),
+                                 why.c_str());
+                    return false;
+                }
+            }
+        }
+    }
+    std::printf("[prop] PASS %s (%u fixed shapes)\n", name, idx);
+    return true;
+}
+
+bool prop_res_norm(Fabric& f, const prop::Config& cfg, const char* name) {
+    const uint64_t slot = f.ep[0].comm->slot_bytes();
+    return prop::check<RnTrial>(
+        name, cfg, [&](prop::Rng& r) { return gen_rn(r, slot); },
+        [&](const RnTrial& t, std::string* why) { return run_rn_trial(f, t, why); },
+        [](const RnTrial& t) { return show_rn(t); });
+}
+
+// Fit limits + live rollbacks: Unsupported with nothing rung on either rank (callers then run the unfused pair); the
+// fused path resumes afterwards on the same communicator.
+bool prop_res_norm_unsupported(Fabric& f, uint64_t seed) {
+    const uint64_t slot = f.ep[0].comm->slot_bytes();
+    struct Probe {
+        const char* env;  // rollback flag to set, or nullptr
+        uint32_t    rows;
+        uint32_t    d_model;
+    };
+    const uint32_t over_rows = static_cast<uint32_t>(slot / (2 * 256)) + 1;  // one row past one slot at d 256
+    const Probe    probes[]  = {
+        {nullptr, 1, 8193},                        // d_model > 8192
+        {nullptr, over_rows, 256},                 // > one staging slot
+        {"STATOR_NO_MG_ROCE_FUSE", 4, 1024},       // rollback
+        {"STATOR_NO_V24_ROCE_FAST", 4, 1024},      // v24 rollback also disables the fused path
+    };
+    bool ok = true;
+    for (const Probe& pr : probes) {
+        std::string saved;
+        bool        had = false;
+        if (pr.env != nullptr) {  // set from the main thread only (no concurrent getenv writers)
+            const char* old = std::getenv(pr.env);
+            had             = old != nullptr;
+            if (had) saved = old;
+            ::setenv(pr.env, "1", 1);
+        }
+        Status   st[2];
+        uint64_t seq0[2] = {0, 0}, seq1[2] = {0, 0};
+        on_both([&](int r) {
+            Endpoint&         e = f.ep[r];
+            CollectiveResNorm d;
+            d.post_w  = e.inj.view(0, 2 * 8192);
+            d.h_inout = e.x.view();
+            d.rows    = pr.rows;
+            d.d_model = pr.d_model;
+            seq0[r]   = e.comm->completed_seq();
+            st[r]     = e.comm->all_reduce_bf16_res_norm(e.a.view(), d, *e.stream);
+            seq1[r]   = e.comm->completed_seq();
+        });
+        if (pr.env != nullptr) {
+            if (had) {
+                ::setenv(pr.env, saved.c_str(), 1);
+            } else {
+                ::unsetenv(pr.env);
+            }
+        }
+        for (int r = 0; r < 2; ++r) {
+            if (st[r].code != ErrorCode::Unsupported || seq0[r] != seq1[r]) {
+                std::fprintf(stderr, "[PROP FAIL] res_norm %s rows=%u d=%u: rank %d code %d (seq %llu -> %llu)\n",
+                             pr.env != nullptr ? pr.env : "fit", pr.rows, pr.d_model, r, static_cast<int>(st[r].code),
+                             static_cast<unsigned long long>(seq0[r]), static_cast<unsigned long long>(seq1[r]));
+                ok = false;
+            }
+        }
+    }
+    // The fused path resumes (flags unset again).
+    if (ok) {
+        prop::Rng rng(prop::trial_seed(seed, 0xD1u));
+        RnTrial   t;
+        t.rows    = static_cast<uint32_t>(std::min<uint64_t>(4, slot / (2 * 1024)));
+        t.d_model = 1024;
+        fill_rn_values(rng, &t);
+        std::string why;
+        if (!run_rn_trial(f, t, &why)) {
+            std::fprintf(stderr, "[PROP FAIL] res_norm after rollback: %s (%s)\n", why.c_str(), show_rn(t).c_str());
+            ok = false;
+        }
+    }
+    if (ok) {
+        std::printf("[prop] PASS res_norm Unsupported (d > 8192, > 1 slot, STATOR_NO_MG_ROCE_FUSE=1, "
+                    "STATOR_NO_V24_ROCE_FAST=1) with nothing rung; fused path resumes\n");
+    }
+    return ok;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // --bench-tp2
 // ---------------------------------------------------------------------------------------------------------------------
 struct LatStats {
@@ -1343,11 +1714,30 @@ int main(int argc, char** argv) {
     // roce::preload_roce_kernels() for the library kernels.
     {
         cudaFuncAttributes attr{};
-        const cudaError_t  le = cudaFuncGetAttributes(&attr, st_test_hc_write_ref);
+        cudaError_t        le = cudaFuncGetAttributes(&attr, st_test_hc_write_ref);
         if (le != cudaSuccess) {
             std::fprintf(stderr, "preload st_test_hc_write_ref: %s\n", cudaGetErrorString(le));
             return 1;
         }
+        le = cudaFuncGetAttributes(&attr, st_test_res_norm_ref);  // Wave D lane D1 replica: same lazy-load rule
+        if (le != cudaSuccess) {
+            std::fprintf(stderr, "preload st_test_res_norm_ref: %s\n", cudaGetErrorString(le));
+            return 1;
+        }
+    }
+    // STACK:0 LOCAL:0 audit of every st_roce kernel (incl. the Wave D res_norm pair with its 16 KB static s_row).
+    {
+        uint64_t     max_local = 0, max_smem = 0;
+        const Status as        = roce::roce_kernel_attrs_for_test(&max_local, &max_smem);
+        if (!as.ok() || max_local != 0 || max_smem > 48 * kKiB) {
+            std::fprintf(stderr,
+                         "[PROP FAIL] st_roce kernel attributes: %s localSizeBytes max %llu, static smem max %llu\n",
+                         as.ok() ? "" : as.message.c_str(), static_cast<unsigned long long>(max_local),
+                         static_cast<unsigned long long>(max_smem));
+            return 1;
+        }
+        std::printf("[prop] PASS st_roce kernel attributes (localSizeBytes 0, static smem max %llu B)\n",
+                    static_cast<unsigned long long>(max_smem));
     }
 
     bool ok = true;
@@ -1361,6 +1751,11 @@ int main(int argc, char** argv) {
         ok = prop_parity(big, cfg, "parity: rank0 == rank1 == FP32 reference (16 MiB staging)", counts, 200000) && ok;
         ok = prop_hc_regressions(big, cfg.seed, "16 MiB staging") && ok;
         ok = prop_hc_write(big, cfg, "fused hc_write == all_reduce_bf16 + qw4_hc_write (16 MiB staging)") && ok;
+        ok = prop_res_norm_sweep(big, cfg.seed ^ 0xD1D1ULL,
+                                 "fused res_norm == all_reduce_bf16 + mg_rmsnorm_res_add (16 MiB staging, R <= 32, "
+                                 "single-CTA + per-row pipeline, 16 flag combos)") &&
+             ok;
+        ok = prop_res_norm(big, cfg, "fused res_norm random shapes / values (16 MiB staging)") && ok;
         ok = prop_broadcast(big, cfg) && ok;
         ok = prop_slice_overlap(big, cfg) && ok;
     }
@@ -1385,6 +1780,12 @@ int main(int argc, char** argv) {
              ok;
         ok = prop_graph(small, cfg) && ok;
         ok = prop_rollback(small, small_cfg.seed ^ 0xB0B0ULL, counts) && ok;
+        ok = prop_res_norm_sweep(small, small_cfg.seed ^ 0xD1D1ULL,
+                                 "fused res_norm fixed shapes fitting one 16 KiB slot (64 KiB staging)") &&
+             ok;
+        ok = prop_res_norm(small, small_cfg, "fused res_norm random shapes (64 KiB staging, rows clipped to 1 slot)") &&
+             ok;
+        ok = prop_res_norm_unsupported(small, small_cfg.seed ^ 0xD1ULL) && ok;
         for (int r = 0; r < 2; ++r) {
             if (!small.ep[r].comm->healthy()) {
                 std::fprintf(stderr, "[PROP FAIL] rank %d unhealthy after suite: %s\n", r,
