@@ -1,36 +1,57 @@
 # `stator` — Working State
 
-**Updated:** 2026-12-18 (`Muse-Glimmer-1.5-30B-NVFP4` + `DFlash-2` + `TP=2` + `W4A16 m16n8k16` MMA integrated & verified on `main @ a7a6bbb`)
+**Updated:** 2026-12-19 (`Muse-Glimmer-1.5-30B-NVFP4` Intelligence Bench vs `Qwen4-35B` + Wave A/B/C Prefill/Decode/Tree-Verify Push on `main @ bd31b92`)
 
 ## Current Focus
-- **`Muse-Glimmer-1.5-30B-NVFP4` (`ModelFamily::MuseGlimmer`, `mg_*`) + `DFlash-2` (`--spec-k 15`) + `TP=2` RoCEv2 shipped & verified** on `main @ a7a6bbb` (`spark1` Rank 0 + `spark2` Rank 1, `2× GB10`):
-  - **Clean Standalone Zero-Override `TP=2` BetterBench (`--spec dflash --dflash-prec nvfp4 --spec-k 15`, `5 passes/cat`, greedy, cold nonce, `#20064`):**
-    - **Combined decode: `57.1 tok/s`**, **update p99: `69.2 ms`** (`p50 64.3–65.8 ms`), **TTFT p50: `424 ms`** (`GB10 2450 MHz, 47.10 W, 65 C`).
-    - **Category Breakdown (`decode med`, `tok/upd`, `TTFT p50`):**
-      - `file_edit`: **`78.7 tok/s`** (`4.60 tok/upd`, `421.8 ms`)
-      - `summarization`: **`66.4 tok/s`** (`4.31 tok/upd`, `407.6 ms`)
-      - `json`: **`63.2 tok/s`** (`3.79 tok/upd`, `427.4 ms`)
-      - `code`: **`62.5 tok/s`** (`3.48 tok/upd`, `424.6 ms`)
-      - `math`: **`61.3 tok/s`** (`4.14 tok/upd`, `369.0 ms`)
-      - `chat`: **`42.9 tok/s`** (`2.74 tok/upd`, `374.6 ms`)
-      - `reasoning`: **`41.7 tok/s`** (`2.29 tok/upd`, `431.4 ms`)
-      - `prose`: **`40.2 tok/s`** (`2.63 tok/upd`, `421.5 ms`)
-    - `/metrics`: `8,513` drafts, `124,506` proposed, `18,421` accepted (`14.8%`, `3.16 tok/step`); suffix bypass `2,361/3,873` (`61.0%`). Note: `37/40` runs hit `max_tokens` (reasoning share `92–100%`).
+- **`Muse-Glimmer-1.5-30B-NVFP4` (`ModelFamily::MuseGlimmer`, `mg_*`) Wave A+B+C shipped & verified** on `main @ bd31b92` (`spark1` Rank 0 + `spark2` Rank 1, `2× GB10 TP=2` RoCEv2):
+  - **Headline Overnight Progression (`TP=2` unless noted):**
+    - **Standalone Zero-Override BetterBench (`5 passes/cat`, greedy, cold nonce):**
+      - Wave 3 baseline: **`57.1 tok/s`** | upd p99 `69.2 ms` | TTFT p50 **`424 ms`** (`8,513` drafts, `3.16 tok/step`)
+      - Wave A+B (`BF16 AR`, fused `qkvg`/`gate_up_swiglu`/`lm_head`, fused DFlash head): **`61.1 tok/s` (`+7.0%`)** | upd p99 **`66.7 ms`** | TTFT p50 **`219 ms` (`1.94×` faster)**
+      - **Wave C (`Tree Verify R<=32`, `uint2` coalesced scales, dual-`m16`, batched MXF4 ingest, `fc` K-shard, fused norm+quant):** **`63.4 tok/s` (`+11.0%` vs Wave 3)** | upd p99 `72.3 ms` | TTFT p50 **`222 ms` (`1.91×` faster)** | **`7,165` drafts (`-15.8%`), `19,714/104,522` (`18.9%`, `3.75 tok/step`)** | `GB10 2424 MHz, 50.32 W, 66 C`.
+      - **Wave C Category Breakdown (`decode med`, `tok/upd`, `TTFT p50`):**
+        - `file_edit`: **`76.2 tok/s`** (`5.19 tok/upd`, `229.5 ms`)
+        - `summarization`: **`74.0 tok/s`** (`4.74 tok/upd`, `182.0 ms`)
+        - `json`: **`72.0 tok/s`** (`4.78 tok/upd`, `227.1 ms`) *(+13.9% vs Wave 3)*
+        - `code`: **`69.2 tok/s`** (`4.17 tok/upd`, `227.5 ms`)
+        - `math`: **`68.9 tok/s`** (`4.72 tok/upd`, `220.9 ms`)
+        - `chat`: **`49.0 tok/s`** (`3.31 tok/upd`, `167.4 ms`) *(+14.2% vs Wave 3)*
+        - `reasoning`: **`48.1 tok/s`** (`2.90 tok/upd`, `224.9 ms`) *(+19.4% vs Wave A+B)*
+        - `prose`: **`48.1 tok/s`** (`2.91 tok/upd`, `220.9 ms`) *(+19.7% vs Wave 3)*
+    - **Prefill (`localeval speed`, uncached prompt tok/s):**
+      - `TP=1` baseline (`20261219-002729`, unanimis `6989c7df`): `1K 845 (marg 2,171)` | `4K 1,013 (1,086)` | `16K 996 (990)`
+      - `TP=1` Wave A+B `T=2` (`20261219-034707`): `1K 1,485 (3,119)` | `4K 1,650 (1,710)` | `16K 1,759 (1,800)`
+      - `TP=1` Wave A+B `T=1` (`20261219-035023`): `1K 1,533 (3,055)` | `4K 2,103 (2,403)` | `16K 2,325 (2,411)` (`+133.5%` / `+143.4%` marg!)
+      - `TP=2` Wave C `T=2` default (`20261219-052324`, unanimis `c58bf18e`): `1K 2,359` | `4K 2,524` | `16K 2,655` | `32K 2,593` (`118t` dec `173.9 tok/s`, peak `585.5–746.4`)
+      - **`TP=2` Wave C `T=1` MXF4 (`20261219-052605`, unanimis `1644e3f2`):** **`1K 2,749` (marg `7,087`, srv `6,439`)** | **`4K 3,213` (marg `3,404`, srv `4,150`)** | **`16K 3,186` (marg `3,174`, srv `3,458` — `3.20×` vs TP=1 base!)** | **`32K 3,066` (srv `3,203`, TTFT `10.87 s`)** | `119t` dec `104.6 tok/s` (peak `220.0`).
   - **Live `T=0` `verify_dflash_parity.py` (`10/10 PASS`, `0-bit-diff`, `max_tokens=128`, 5 prompts × 2 endpoints):**
-    - **`TP=2` (`#20064`):** `off = 20.58 tok/s` (`1.89×` `TP=1`), **`dflash = 51.69 tok/s` (`2.51×` vs `off`, `1.71×` `TP=1`)**; `drafts=347`, `proposed=4,839`, `accepted=930` (`19.2%`, `mean=3.68 tok/step`); suffix bypass `98/242`. Peaks: `chat/math = 88.22 tok/s` (`4.27×`, `6.74 tok/step`), `completions/code = 83.91 tok/s` (`4.08×`, `6.40 tok/step`). RAM avail with both `TP=2` servers loaded: `spark1 59 GiB`, `spark2 56 GiB`.
-    - **`TP=1` (`#20056`, Wave 3):** `off = 10.88 tok/s`, **`dflash = 30.19 tok/s` (`2.77×` vs `off`, `2.69×` vs pre-Wave-3 `11.24 tok/s`)**; `drafts=342`, `proposed=4,823`, `accepted=936` (`19.4%`, `mean=3.74 tok/step`); suffix bypass `101/239`. Peaks: `chat/math = 49.70 tok/s` (`4.56×`), `completions/code = 47.77 tok/s` (`4.39×`). `GB10 2450 MHz, 54.82 W, 68 C`.
-  - **Wave 3 `mg_nvfp4_w4a16_r16_mma` Microbench (`#20054`, `R=16`, F32 out vs `mg_nvfp4_gemv_exact`):**
-    - `[6656, 6656]`: **`0.0747 ms` (`342.2 GB/s`)** vs `0.4547 ms` (`56.2 GB/s`) → **`6.09×`**
-    - `[19968, 6656]`: **`0.3679 ms` (`207.2 GB/s`)** vs `1.3747 ms` (`55.5 GB/s`) → **`3.74×`**
-    - `[202048, 6656]` (`lm_head`): **`4.3257 ms` (`177.9 GB/s`)** vs `13.5164 ms` (`56.9 GB/s`) → **`3.12×`**
-    - *(At `R=1`, `exact gemv` is slightly faster: `lm_head` `3.4128` vs `4.1324 ms` → `off` dipped `12.49 → 10.88 tok/s` on `TP=1`.)*
-  - **Build, Static & GPU Gates (`spark1` `#20054` + `spark2` `#20058`, Release `-DSTATOR_WERROR=ON -j4`):**
-    - `0` host / `0` `nvcc` warnings on both Sparks; `./scripts/check_kernel_prefixes.sh` OK; `cuobjdump` `tcgen05_count=0`, `STACK:0 LOCAL:0` (`32` target kernels max regs `128`; `10` DFlash kernels max regs `72`).
-    - `test_mg_kernels 100/100`; `prop_mg_kernels C0..C6 + G1..G9` PASS; `test_mg_forward 331/331` (`gpu vs ref max |d| = 0.01544`, `prefill(mma) 0.01327`); `test_mg_dflash 800/800`; `prop_mg_dflash 50/50`; `test_pack_muse_glimmer 19/19`.
-  - **Active `MuseGlimmer` rollback flags:** `STATOR_NO_MG_CUDA_GRAPHS`, `STATOR_NO_MG_TP2_GRAPHS`, `STATOR_NO_MG_DFLASH_GRAPHS`, `STATOR_NO_MG_W4A16_MMA`.
+    - **Wave C `TP=2` Tree Verify `R<=32` (`#20134`, `STATOR_NO_MG_LMHEAD_R1_GEMV=1`):** `off = 21.80 tok/s`, **`dflash = 62.44 tok/s` (`2.86×` vs `off`, `4.18 tok/step`, `22.9%` accept)**; peaks **`chat/math 116.20 tok/s` (`5.34×`, `8.00 tok/step`)**, **`completions/code 102.91 tok/s` (`4.72×`, `7.11 tok/step`)**, `chat/chat 41.07 tok/s` (`+13.7%` vs Linear).
+    - **Wave C `TP=2` Linear `R=16` A/B (`#20134`, `STATOR_NO_MG_TREE_VERIFY=1`):** `off = 21.82 tok/s`, `dflash = 60.23 tok/s` (`2.76×`, `3.75 tok/step`, `19.3%`).
+    - **Wave A+B `TP=2` zero-override (`#20126`):** `off = 21.35 tok/s`, `dflash = 59.73 tok/s` (`2.80×`, `3.70 tok/step`); `chat/math 110.13 tok/s`.
+    - **Wave 3 `TP=2` baseline (`#20064`):** `off = 20.58 tok/s`, `dflash = 51.69 tok/s` (`2.51×`, `3.68 tok/step`).
+    - **Wave 3 `TP=1` (`#20056`):** `off = 10.88 tok/s`, `dflash = 30.19 tok/s` (`2.77×` vs `off`, `2.69×` vs pre-Wave-3 `11.24 tok/s`).
+  - **`STATOR_MG_PROFILE=1` Step Breakdown (`TP=2`, `#20135`):**
+    - Linear `R=16`: `draft 9.0 + verify 48.3 + commit 0.10 + ingest 0.85 = 58.3 ms/step` (`3.75 tok/step`)
+    - Tree `R<=32`: `draft 8.7 + verify 53.5 + commit 0.13 + ingest 0.81 = 63.1 ms/step` (`+8.2%` time for **`+11.5%` accept** -> `4.18 tok/step`!)
+  - **Head-to-Head Intelligence Benchmark (`Muse-Glimmer-1.5-30B-NVFP4` vs `Qwen4-35B-A3B-NVFP4`, `spark1 TP=1`, `#20093`):**
+    - Report: [docs/plans/2026-12-19-mg15-vs-qwen4-intelligence.md](docs/plans/2026-12-19-mg15-vs-qwen4-intelligence.md) | unanimis `2609e800-f563-4d60-9205-e8cc276f0b85`.
+    - **Thinking ON tie:** HumanEval `1.000 vs 1.000` (`n=25`), BBH `0.963 vs 0.963` (`n=27`, Qwen4 used `3.5×` fewer tokens: `108 vs 384`).
+    - **GSM8K flexible (`n=50`):** `0.980 vs 0.960` (noise). **Caveat:** `Muse-Glimmer-1.5` ignored `--thinking off` (always emitted reasoning), truncating `15/50` IFEval responses at `2048` tok (`0.820 vs 0.880`, noise) and explaining the `kb` gap vs non-thinking Qwen4 (`bbh 0.963 vs 0.222`, `mmlu 0.956 vs 0.719`).
+  - **Key Microbenches & Static/GPU Gates (`spark1` `#20132` + `spark2` `#20104/#20105/#20129/#20130/#20131/#20133`, `-DSTATOR_WERROR=ON -j4`):**
+    - `0` host / `0` `nvcc` warnings; `./scripts/check_kernel_prefixes.sh` OK; `cuobjdump` **`tcgen05_count=0`**, **`non_zero_local_or_stack=0`**.
+    - `mg_prefill_mxf4` (`T=1`, `186–189 TFLOPS`): `10.55×` (`q/gate M=128`), `4.27×` (`mlp M=512`), `3.63×` (`down M=512`), `2.62×` (`TP=2 M=2048`).
+    - `mg_prefill_attn_gqa`: `3.3×–5.52×` (`full T=128 hist=16384: 4.370 → 0.792 ms`).
+    - `mg_decode_fused_mma` (`TP=2 R=32` dual-`m16` vs `2×16-row`): `qkvg 0.0767 ms` (`1.90×`, `221.5 GB/s`), `gate_up_swiglu 0.3624 ms` (`1.92×`, `209.2 GB/s`), `lm_head+argmax 2.4517 ms` (`1.64×`, `154.4 GB/s`).
+    - Suites ALL PASS: `test_mg_kernels 100/100`, `prop_mg_kernels`, `test_mg_forward 331/331`, `test_mg_dflash 894/894`, `prop_mg_dflash 50/50`, `test_mg_prefill_mxf4 89/89` (`33` kernels, max regs `122`), `prop_mg_prefill_mxf4 C1,C2,G1..G6`, `test_mg_prefill_attn`, `prop_mg_prefill_attn C0,G1,G2`, `test_mg_decode_fused 33/33`, `prop_mg_decode_fused C0b,C0,F1..F5`, `test_mg_tree_spec 55/55`, `prop_mg_tree_spec T1..T5,G1..G3` (`6` kernels, max regs `65`).
+  - **Active `MuseGlimmer` env flags:**
+    - Rollbacks: `STATOR_NO_MG_{CUDA_GRAPHS,TP2_GRAPHS,DFLASH_GRAPHS,W4A16_MMA,MXF4_PREFILL,GQA_PREFILL_ATTN,DECODE_FUSED,FUSED_LMHEAD,DFLASH_FUSED,DF_FUSED_HEAD,BF16_AR,DF_MXF4_INGEST,DF_SHARD_FC,PREFILL_FUSED_QUANT,LMHEAD_R1_GEMV,TREE_VERIFY}=1`
+    - Tuning/opt-in: `STATOR_MG_MXF4_TERMS=1|2` (default `2`), `STATOR_MG_DFLASH_FUSED_MLP=1` (opt-in; unfused `739.8` beat fused `756.8 µs`), `STATOR_MG_PROFILE=1`.
   - **Known operational / minor notes:**
-    - `spark2` `/mnt/models` NFS mount (`10.100.152.9`) is still wedged (`SPARK2_NFS_HUNG`, `lease_expired=3802`) and needs an admin remount.
-    - `/server_info` currently reports `tp_size=1` even when launched with `--tp 2` (cosmetic metadata bug).
+    - `spark2` `/mnt/models` NFS mount (`10.100.152.9`) remains wedged (`SPARK2_NFS_HUNG`, `lease_expired=3802`) and needs an admin remount.
+    - `/server_info` now accurately emits `"tp_size":2` (`73a81da`).
+    - For strict `T=0` `spec-off == spec-on` bitwise parity under `lm_head`, pass `STATOR_NO_MG_LMHEAD_R1_GEMV=1` (exact GEMV vs MMA head accumulate in different orders on near-ties).
+    - `enable_thinking=false` is currently ignored by `Muse-Glimmer-1.5` (`muse_glimmer_template.cpp`); fixing it would cut non-thinking latency `3.5–5×`.
+    - `o_proj`/`mlp_down` stay on `mg_nvfp4_w4a16_r16_mma` (beat `single_mma` `1.24×`/`1.04×` at `R=16`).
 
 ## Prior Milestone: `v0.25.0` Stage 1 `Qwen4-35B-A3B-DFlash2` (`spark1` + `spark2`, `2× GB10 TP=2` RoCEv2):
   - **Clean Standalone Zero-Override BetterBench (`--spec dflash --dflash-prec nvfp4 --spec-k 7`, `5 passes/cat`, greedy, cold nonce):**
