@@ -83,7 +83,6 @@ struct Rng {
         return z ^ (z >> 31);
     }
     uint32_t below(uint32_t n) { return n == 0u ? 0u : uint32_t(next() % n); }
-    float    uni() { return float(next() >> 40) * (1.0f / 16777216.0f); }
     float    gauss() {
         const double u1 = (double(next() >> 11) + 1.0) / 9007199254740993.0;
         const double u2 = double(next() >> 11) / 9007199254740992.0;
