@@ -10,6 +10,8 @@
 //   * SWA layers: qk_norm_rope -> swa_attn (ring history + step K/V) -> swa_kv_write (commits n_commit rows);
 //   * Full layers: qk_norm_rope -> paged_kv_write -> full_attn;
 //   * scalar_scale (weight_scale_2) is passed in MgNvfp4Weight and applied once by the GEMV / GEMM epilogue;
+//   * exact-pass linears + heads use mg_nvfp4_gemv_or_mma (W4A16 warp MMA, rows-exact; the exact CUDA-core GEMV under
+//     strict_rows_exact / STATOR_NO_MG_W4A16_MMA=1) — one kernel choice for every R, so spec off == on (G1);
 //   * FP4 KV is not supported (BF16 pool only).
 
 #include "mg_graph.hpp"
@@ -358,6 +360,9 @@ struct MuseGlimmerEngine::Impl {
     DType    odt = DType::BF16;  // o_proj / down_proj output dtype (F32 at TP = 2: AllReduce in FP32)
     uint64_t scratch_bytes = 0, slot_bytes = 0, paged_bytes = 0, gemm_scratch_bytes = 0;
     bool     graphs_on = false, taps_on = false, rope_any = false;
+    // Exact-pass linears (decode R = 1, verify R = 2..16, strict prefill, heads): W4A16 warp MMA unless
+    // strict_rows_exact or STATOR_NO_MG_W4A16_MMA=1. Fixed at init => every R takes the same kernel (G1 off == on).
+    bool     w4a16_mma = false;
     uint64_t graph_captures = 0, graph_launches = 0;
 
     // ---- DFlash-2 ------------------------------------------------------------------------------------------------
@@ -561,9 +566,15 @@ struct MuseGlimmerEngine::Impl {
     // =================================================================================================================
     // Forward
     // =================================================================================================================
+    // Rows-exact decode / verify linear [R <= 16, K] -> [R, N]: W4A16 warp MMA or the CUDA-core exact GEMV (w4a16_mma,
+    // fixed at init — never a function of R).
+    Status gemv(const uint16_t* x, const kn::MgNvfp4Weight& w, void* out, DType out_dt, uint32_t R) {
+        return kn::mg_nvfp4_gemv_or_mma(cs(), x, w, out, out_dt, R, w4a16_mma);
+    }
+
     // Linear [R, K] -> [R, N]: rows-exact GEMV (exact passes) or the mg_mma prefill GEMM (chunks).
     Status linear(const uint16_t* x, const MgNvfp4View& wv, void* out, DType out_dt, uint32_t R, bool exact) {
-        if (exact) return kn::mg_nvfp4_gemv_exact(cs(), x, w4(wv), out, out_dt, R);
+        if (exact) return gemv(x, w4(wv), out, out_dt, R);
         return kn::mg_nvfp4_gemm_prefill(cs(), dev->cublaslt_handle(), x, w4(wv), out, out_dt, R,
                                          dptr<uint16_t>(sc.gemm), sc.gemm.size, dptr<void>(sc.lt), sc.lt.size);
     }
@@ -674,7 +685,7 @@ struct MuseGlimmerEngine::Impl {
         const cudaStream_t s = cs();
         const uint16_t* xr = dptr<const uint16_t>(sc.x, uint64_t(r0) * D * 2u);
         float* lg = dptr<float>(sc.logits);
-        MGE_TRY(kn::mg_nvfp4_gemv_exact(s, xr, w4(w->lm_head), lg, DType::F32, n));
+        MGE_TRY(gemv(xr, w4(w->lm_head), lg, DType::F32, n));
         float* vals = dptr<float>(sc.am_send);
         int32_t* ids = dptr<int32_t>(sc.am_send, uint64_t(n) * 4u);
         // T = 0 argmax on raw logits: 20 * tanh(x * m / 20) is strictly monotonic (contract §3.3).
@@ -694,7 +705,7 @@ struct MuseGlimmerEngine::Impl {
         const cudaStream_t s = cs();
         const uint16_t* xr = dptr<const uint16_t>(sc.x, uint64_t(r0) * D * 2u);
         float* lg = dptr<float>(sc.logits);
-        MGE_TRY(kn::mg_nvfp4_gemv_exact(s, xr, w4(w->lm_head), lg, DType::F32, n));
+        MGE_TRY(gemv(xr, w4(w->lm_head), lg, DType::F32, n));
         if (tp) {
             const uint64_t shard = uint64_t(n) * Vl * 4u;
             MGE_TRY(comm->all_gather_bf16(sc.logits.view(0, shard), sc.lgath.view(0, uint64_t(W) * shard), size_t(n) * Vl * 2u,
@@ -1106,6 +1117,27 @@ struct MuseGlimmerEngine::Impl {
         return comm->broadcast_bytes(wire, sizeof(*wire));
     }
 
+    // TP = 2 status agreement: every rank contributes {magic, ok} to ONE tiny all-gather and learns whether ALL ranks
+    // succeeded, so a failure on only one rank (e.g. rank 1's drafter step) can never leave the peer alone inside the
+    // next collective (run_exact's AllReduce / head all-gather). TP = 1: *all_ok = ok_local, no device work.
+    Status tp_all_ok(bool ok_local, bool* all_ok) {
+        *all_ok = ok_local;
+        if (!tp) return Status::Ok();
+        const uint32_t        mine[2] = {kTpMagic, ok_local ? 1u : 0u};
+        std::vector<uint32_t> all(size_t(W) * 2u, 0u);
+        const uint64_t        rb = uint64_t(W) * sizeof(mine);
+        static_assert(sizeof(mine) <= kRows * 8u, "fits the argmax record buffer");
+        MGE_TRY(stream->copy_h2d_async(sc.am_send.view(0, sizeof(mine)), mine, sizeof(mine)));
+        MGE_TRY(comm->all_gather_bf16(sc.am_send.view(0, sizeof(mine)), sc.am_recv.view(0, rb), sizeof(mine) / 2u,
+                                      *stream));
+        MGE_TRY(stream->copy_d2h_async(all.data(), sc.am_recv.view(0, rb), rb));
+        MGE_TRY(stream->synchronize());
+        for (uint32_t r = 0; r < W; ++r) {
+            if (all[size_t(r) * 2u] != kTpMagic || all[size_t(r) * 2u + 1u] != 1u) *all_ok = false;
+        }
+        return Status::Ok();
+    }
+
     // Exact Mode B (T > 0) over the gathered softcapped logits of an R-row spec verify (R <= kMaxTokensPerStep): the
     // drafter's chain is deterministic, so q_t = delta(d_t) => accept d_t with probability p_t(d_t), else sample the
     // residual norm(max(0, p_t - q_t)); all accepted => bonus from p_{R-1}. Philox4x32-10 (seed, offset = P).
@@ -1204,7 +1236,12 @@ struct MuseGlimmerEngine::Impl {
             pw.n     = ps.ok() ? std::min(prop.k, plan.n) : UINT32_MAX;
             for (uint32_t i = 0; i < kMgDfMaxBlock; ++i) pw.ids[i] = prop.ids[i];
             MGE_TRY(bcast_wire(&pw));
+            // rank 0's record only carries rank 0's status: agree on BOTH ranks' propose status before either rank
+            // returns or enters run_exact (an asymmetric failure used to leave rank 0 alone in the verify AllReduce).
+            bool all_ok = true;
+            MGE_TRY(tp_all_ok(ps.ok(), &all_ok));
             if (!ps.ok()) return ps;
+            if (!all_ok) return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: peer rank's draft step failed");
             if (pw.magic != kTpMagic || pw.n == UINT32_MAX || pw.n > plan.n) {
                 return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: rank 0 draft step failed");
             }
@@ -1603,7 +1640,8 @@ struct MuseGlimmerEngine::Impl {
         std::memcpy(&fp32, build_fp.data(), sizeof(fp32));
         const uint32_t mine[kN] = {kTpMagic, V, D, L, mc.num_q_heads, Rmax, chunk_rows, cfg.max_model_len,
                                    static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u) |
-                                       (df_graphs ? 0x20000u : 0u) | (df_k << 20), fp32};
+                                       (df_graphs ? 0x20000u : 0u) | (w4a16_mma ? 0x40000u : 0u) | (df_k << 20),
+                                   fp32};
         uint32_t both[2 * kN] = {};
         static_assert(sizeof(mine) <= kRows * 8u, "fits the argmax record buffer");
         MGE_TRY(stream->copy_h2d_async(sc.am_send.view(0, sizeof(mine)), mine, sizeof(mine)));
@@ -1908,6 +1946,9 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     I.graphs_on = I.cfg.enable_cuda_graphs && !env_flag("STATOR_NO_MG_CUDA_GRAPHS") &&
                   !(I.tp && env_flag("STATOR_NO_MG_TP2_GRAPHS"));
     I.df_graphs = I.graphs_on && !env_flag(kMgDfNoGraphsEnv);
+    // W4A16 warp-MMA decode / verify linears (rollback STATOR_NO_MG_W4A16_MMA=1; strict_rows_exact keeps the IEEE fmaf
+    // CUDA-core GEMV). Read ONCE here: the hot path never calls getenv.
+    I.w4a16_mma = !I.cfg.strict_rows_exact && !env_flag(kn::kMgNoW4a16MmaEnv);
 
     // DFlash-2 drafter (before the KV auto-budget, sized for max_num_seqs slots >= the slots planned below).
     if (I.df_on) {

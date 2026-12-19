@@ -11,7 +11,8 @@
 //                  RoPE, SWA ring / paged KV writes, decode / verify attention, attention gate, SwiGLU, NVFP4 GEMV,
 //                  softcap, argmax, residual add, test-only resource audit.
 //   * mg_mma.cu    (fast-math TU permitted by contract §6): NVFP4 -> BF16 dequant + cuBLASLt prefill GEMM, BF16
-//                  warp-MMA flash prefill attention (SWA ring + paged full).
+//                  warp-MMA flash prefill attention (SWA ring + paged full), W4A16 warp-MMA decode / verify GEMV
+//                  (mg_nvfp4_w4a16_r16_mma, rows-exact; explicit non-ftz RN epilogue).
 //
 // PURE C++20 header (ZERO <cuda_runtime.h>, ZERO CUDA vector / bf16 types) so host-only C++ tests can include it.
 // `cudaStream_t` is forward-declared below exactly as CUDA's driver_types.h declares it (a legal identical redeclaration).
@@ -454,6 +455,46 @@ Status mg_swiglu_exact(cudaStream_t stream, const uint16_t* gate_bf16, const uin
 //   The optional ModelOpt `input_scale` (W4A4) is NOT applied (W4A16 contract).
 Status mg_nvfp4_gemv_exact(cudaStream_t stream, const uint16_t* x_bf16, const MgNvfp4Weight& w, void* out,
                            DType out_dtype, uint32_t rows, uint32_t ldo = 0);
+
+// ---------------------------------------------------------------------------------------------------------------------
+// W4A16 warp-MMA NVFP4 GEMV (mg_mma.cu): decode / verify linear with `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.
+// f32` (NO tcgen05 / TMEM; sm_80+ PTX, built for sm_121a). Rollback: STATOR_NO_MG_W4A16_MMA=1 (engine + drafter) or
+// strict_rows_exact (engine) select mg_nvfp4_gemv_exact.
+//   B = e2m1(w[n, k]) * e4m3(s_block[n, k / 16]) decoded in registers to BF16 — EXACT (<= 6 significant bits,
+//   |.| in [2^-10, 2688] or 0 / NaN); A = x rows (BF16, rows >= R are +0.0 and never read); FP32 MMA accumulation;
+//   y = acc * w.scalar_scale (one IEEE RN multiply, non-ftz); out[r * ldo + n] = bf16(y) (BF16, RNE) or y (F32).
+//   Rows-exact (G0 / G1): output row r depends only on x row r, the weights and (N, K) — the K split, the K order
+//   inside every MMA and the fixed intra-CTA warp reduction ((p0 + p1) + p2) + ... are selected by (N, K) alone, never
+//   by `rows`; the MMA computes every D row from its own A row => an R-row call (R = 1..16) is BITWISE identical to R
+//   one-row calls. Rows > 16 are processed in independent 16-row chunks (same per-row bits). NOT bitwise equal to
+//   mg_nvfp4_gemv_exact (different FP32 summation order / tensor-core accumulation): use ONE of the two for every R of
+//   a model (G1 T = 0 spec off == on), as mg_nvfp4_gemv_or_mma does.
+//   Requirements (else Unsupported => use mg_nvfp4_gemv_exact, see mg_nvfp4_w4a16_r16_mma_eligible): w.k % 32 == 0,
+//   x 16-byte aligned with ldx % 8 == 0, w.w 16-byte aligned, w.s_block 2-byte aligned. ldx == 0 => w.k (>= w.k
+//   otherwise); ldo == 0 => w.n (>= w.n otherwise; columns [w.n, ldo) are never written). out must not alias x.
+//   Zero global scratch, no atomics, CUDA-graph capture safe, STACK:0 LOCAL:0 (mg_kernel_attrs_for_test).
+Status mg_nvfp4_w4a16_r16_mma(cudaStream_t stream, const uint16_t* x_bf16, const MgNvfp4Weight& w, void* out,
+                              DType out_dtype, uint32_t rows, uint32_t ldo = 0, uint32_t ldx = 0);
+
+// Host predicate of the mg_nvfp4_w4a16_r16_mma shape / alignment requirements (independent of `rows`).
+inline bool mg_nvfp4_w4a16_r16_mma_eligible(const uint16_t* x_bf16, const MgNvfp4Weight& w, uint32_t ldx = 0) noexcept {
+    const uint32_t  lx = ldx == 0u ? w.k : ldx;
+    const uintptr_t xa = reinterpret_cast<uintptr_t>(x_bf16);
+    const uintptr_t wa = reinterpret_cast<uintptr_t>(w.w);
+    const uintptr_t sa = reinterpret_cast<uintptr_t>(w.s_block);
+    return w.k != 0u && w.k % 32u == 0u && lx >= w.k && lx % 8u == 0u && (xa & 15u) == 0u && (wa & 15u) == 0u &&
+           (sa & 1u) == 0u;
+}
+
+// Decode / verify linear dispatch: use_mma && mg_nvfp4_w4a16_r16_mma_eligible(x, w) => mg_nvfp4_w4a16_r16_mma, else
+// mg_nvfp4_gemv_exact. The choice never depends on `rows` (callers compute use_mma ONCE at init from
+// strict_rows_exact / STATOR_NO_MG_W4A16_MMA; no getenv in the hot path), so every R of a call site takes the same
+// kernel and the same per-row bits.
+Status mg_nvfp4_gemv_or_mma(cudaStream_t stream, const uint16_t* x_bf16, const MgNvfp4Weight& w, void* out,
+                            DType out_dtype, uint32_t rows, bool use_mma, uint32_t ldo = 0);
+
+// Rollback environment flag of the W4A16 MMA linear (any value but "" / "0" disables it).
+inline constexpr const char* kMgNoW4a16MmaEnv = "STATOR_NO_MG_W4A16_MMA";
 
 // Final logit softcap (contract §3.3): out[r, v] = cap * tanhf((x * mult) / cap), x = float(logits[r, v]) (IEEE mul,
 //   IEEE divide — NOT a multiply by 1/cap — and libdevice tanhf, never __tanhf). in_dtype BF16 or F32 [rows, vocab_local];

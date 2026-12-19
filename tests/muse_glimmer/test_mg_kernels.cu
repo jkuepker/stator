@@ -22,7 +22,11 @@
 //     all -inf, -0 / +0 tie, ld > vocab, vocab_offset)
 //   * prefill: NVFP4 GEMM (cuBLASLt, scratch forcing several N tiles, BF16 / F32 out), SWA (hist 0 / ring wrap, window)
 //     and paged full attention vs FP64 (loose tolerance: P is rounded to BF16 for the MMA)
-//   * argument guards, kernel resource audit (28 kernels, localSizeBytes == 0)
+//   * W4A16 warp-MMA GEMV (mg_nvfp4_w4a16_r16_mma): every tile config (N 37..12296, K 96..9984 incl. K % 128 tails),
+//     vs FP64; R in {1,2,4,7,8,15,16} rows == 1-row bitwise (F32 / BF16, ldo > N gap untouched, NaN ldx padding
+//     never read); R = 37 chunking; NaN block scale isolation; guards / eligibility; mg_nvfp4_gemv_or_mma dispatch
+//   * argument guards, kernel resource audit (32 kernels incl. the 4 W4A16 MMA instantiations, localSizeBytes == 0)
+//   * micro-benchmark: W4A16 MMA vs exact GEMV, N {6656, 19968, 202048} x K 6656 x R {1, 4, 8, 16} (ms, GB/s)
 //
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device (the CPU section still runs and can fail with 1).
 
@@ -1015,6 +1019,247 @@ void test_gemv_case(uint32_t N, uint32_t K) {
 }
 
 // =====================================================================================================================
+// W4A16 warp-MMA GEMV (mg_mma.cu)
+// =====================================================================================================================
+// fill_fp4 plus the extreme codes (+-6, +-0) and block scales (448, -448, 2^-9, -2^-9, +-0, 2^-6, 1, negatives).
+void fill_fp4_edge(uint8_t* w, uint8_t* sb, uint32_t N, uint32_t K) {
+    fill_fp4(w, sb, N, K);
+    static const uint8_t kW[] = {0x77u, 0xFFu, 0x88u, 0x00u, 0x7Fu, 0xF7u};
+    static const uint8_t kS[] = {0x7Eu, 0xFEu, 0x01u, 0x81u, 0x00u, 0x80u, 0x08u, 0x38u};
+    for (size_t i = 0; i < size_t(N) * K / 2u; i += 1u + g_rng.below(61)) w[i] = kW[g_rng.below(6)];
+    for (size_t i = 0; i < size_t(N) * K / 16u; ++i) {
+        if (g_rng.below(8) == 0u) sb[i] = kS[g_rng.below(8)];
+        else if (g_rng.below(4) == 0u) sb[i] = uint8_t(sb[i] | 0x80u);
+    }
+}
+
+// FP64 reference of one output (no scalar scale): returns sum, *abs_sum = sum of |terms|.
+double w4_ref(const uint16_t* xrow, const uint8_t* w, const uint8_t* sb, uint32_t K, uint32_t n, double* abs_sum) {
+    double s = 0.0, sa = 0.0;
+    for (uint32_t k = 0; k < K; ++k) {
+        const double term = double(bf2f(xrow[k])) * double(wval(w, sb, K, n, k));
+        s += term;
+        sa += std::fabs(term);
+    }
+    *abs_sum = sa;
+    return s;
+}
+
+// N / K cover every tile config (BN 8 / 16 / 32 / 64 => N < 768 / < 3072 / < 12288 / >= 12288), K tails
+// (K % 128 != 0) and N % 8 != 0. x has ldx = K + 8 with NaN padding columns (must never be read); out has ldo = N + 17.
+void test_w4a16_case(uint32_t N, uint32_t K) {
+    constexpr uint32_t RM  = kMgMaxRows;
+    const uint32_t     ldx = K + 8u, ldo = N + 17u;
+    const float        s2  = 0.0123f;
+    DBuf<uint8_t>      w(size_t(N) * K / 2u), sb(size_t(N) * K / 16u);
+    fill_fp4_edge(w.p, sb.p, N, K);
+    DBuf<uint16_t> x(size_t(RM) * ldx);
+    fill_bf16(x.p, x.n, 1.0);
+    for (uint32_t r = 0; r < RM; ++r)
+        for (uint32_t c = K; c < ldx; ++c) x.p[size_t(r) * ldx + c] = 0x7FC0u;
+    const MgNvfp4Weight W{w.p, sb.p, s2, N, K};
+    DBuf<float>         o1(size_t(RM) * N), oF(size_t(RM) * ldo);
+    DBuf<uint16_t>      oB(size_t(RM) * ldo);
+    bool                ok = true;
+    for (uint32_t r = 0; r < RM && ok; ++r)
+        ok = st_ok(mg_nvfp4_w4a16_r16_mma(g_s, x.p + size_t(r) * ldx, W, o1.p + size_t(r) * N, DType::F32, 1),
+                   "w4a16 1-row");
+    if (!ok || !sync_ok("w4a16 1-row")) return;
+    Tally          t;
+    const uint32_t cstep = N > 1024u ? 13u : 1u;  // FP64 on a column sample for the big shapes (+ the last 8)
+    for (uint32_t r = 0; r < RM; ++r) {
+        for (uint32_t n = 0; n < N; ++n) {
+            if (n % cstep != 0u && n + 8u < N) continue;
+            double       sa  = 0.0;
+            const double ref = w4_ref(x.p + size_t(r) * ldx, w.p, sb.p, K, n, &sa);
+            t.add(o1.p[size_t(r) * N + n], ref * double(s2), 1e-30 + sa * double(s2) * double(K) * 1.2e-7, 1e-6);
+        }
+    }
+    uint64_t       row_bad = 0, gap_bad = 0, bf_bad = 0;
+    const uint32_t Rs[]    = {1u, 2u, 4u, 7u, 8u, 15u, 16u};
+    for (const uint32_t R : Rs) {
+        std::memset(oF.p, 0xFF, oF.bytes());
+        std::memset(oB.p, 0xFF, oB.bytes());
+        if (!st_ok(mg_nvfp4_w4a16_r16_mma(g_s, x.p, W, oF.p, DType::F32, R, ldo, ldx), "w4a16 F32") ||
+            !st_ok(mg_nvfp4_w4a16_r16_mma(g_s, x.p, W, oB.p, DType::BF16, R, ldo, ldx), "w4a16 BF16") ||
+            !sync_ok("w4a16 R"))
+            return;
+        for (uint32_t r = 0; r < RM; ++r) {
+            for (uint32_t c = 0; c < ldo; ++c) {
+                const size_t   i  = size_t(r) * ldo + c;
+                const uint32_t gf = fbits(oF.p[i]);
+                if (r < R && c < N) {
+                    row_bad += gf != fbits(o1.p[size_t(r) * N + c]);
+                    bf_bad += oB.p[i] != f2bf(o1.p[size_t(r) * N + c]);
+                } else {
+                    gap_bad += (gf != 0xFFFFFFFFu) + (oB.p[i] != 0xFFFFu);
+                }
+            }
+        }
+    }
+    const char* cfg = N >= 12288u ? "BN64" : (N >= 3072u ? "BN32/2K" : (N >= 768u ? "BN16/4K" : "BN8/8K"));
+    report(t.bad == 0u, "w4a16 N %u K %u (%s) vs FP64: %" PRIu64 "/%" PRIu64 " bad, worst %.3g", N, K, cfg, t.bad, t.n,
+           t.worst);
+    report(row_bad == 0u && gap_bad == 0u && bf_bad == 0u,
+           "w4a16 N %u K %u: R in {1,2,4,7,8,15,16} rows == 1-row bitwise (F32 ldo %u ldx %u, BF16 == bf16(F32)), "
+           "NaN ldx padding never read, ldo gap and rows >= R untouched (%" PRIu64 " / %" PRIu64 " / %" PRIu64 " bad)",
+           N, K, ldo, ldx, row_bad, gap_bad, bf_bad);
+}
+
+// R > 16 is processed in 16-row chunks: rows 16.. of a 37-row call == 1-row calls (and the chunk seams are clean).
+void test_w4a16_many_rows() {
+    const uint32_t N = 72, K = 320, T = 37;
+    DBuf<uint8_t>  w(size_t(N) * K / 2u), sb(size_t(N) * K / 16u);
+    fill_fp4_edge(w.p, sb.p, N, K);
+    DBuf<uint16_t> x(size_t(T) * K);
+    fill_bf16(x.p, x.n, 2.0);
+    const MgNvfp4Weight W{w.p, sb.p, 0.5f, N, K};
+    DBuf<float>         oT(size_t(T) * N), o1(size_t(T) * N);
+    bool                ok = st_ok(mg_nvfp4_w4a16_r16_mma(g_s, x.p, W, oT.p, DType::F32, T), "w4a16 37 rows");
+    for (uint32_t r = 0; r < T && ok; ++r)
+        ok = st_ok(mg_nvfp4_w4a16_r16_mma(g_s, x.p + size_t(r) * K, W, o1.p + size_t(r) * N, DType::F32, 1), "w4a16 1");
+    if (!ok || !sync_ok("w4a16 37 rows")) return;
+    report(std::memcmp(oT.p, o1.p, oT.bytes()) == 0, "w4a16 rows 37 (16 + 16 + 5 chunks) == 37 1-row calls bitwise");
+}
+
+// A NaN block scale (0x7F) poisons exactly its output column; every other column keeps its bits.
+void test_w4a16_nan_scale() {
+    const uint32_t N = 24, K = 64, R = 5;
+    DBuf<uint8_t>  w(size_t(N) * K / 2u), sb(size_t(N) * K / 16u);
+    fill_fp4(w.p, sb.p, N, K);
+    DBuf<uint16_t> x(size_t(R) * K);
+    fill_bf16(x.p, x.n, 1.0);
+    const MgNvfp4Weight W{w.p, sb.p, 1.0f, N, K};
+    DBuf<float>         a(size_t(R) * N), b(size_t(R) * N);
+    if (!st_ok(mg_nvfp4_w4a16_r16_mma(g_s, x.p, W, a.p, DType::F32, R), "w4a16 nan base") || !sync_ok("nan base"))
+        return;
+    sb.p[size_t(3) * (K / 16u) + 2u] = 0x7Fu;
+    if (!st_ok(mg_nvfp4_w4a16_r16_mma(g_s, x.p, W, b.p, DType::F32, R), "w4a16 nan") || !sync_ok("nan")) return;
+    uint64_t bad = 0;
+    for (uint32_t r = 0; r < R; ++r) {
+        for (uint32_t n = 0; n < N; ++n) {
+            const size_t i = size_t(r) * N + n;
+            bad += n == 3u ? !std::isnan(b.p[i]) : fbits(a.p[i]) != fbits(b.p[i]);
+        }
+    }
+    report(bad == 0u, "w4a16 NaN E4M3 block scale (0x7F) -> NaN column, other columns bitwise unchanged (%" PRIu64
+                      " bad)", bad);
+}
+
+void test_w4a16_guards() {
+    DBuf<uint16_t>      buf(size_t(64) * 1024);
+    DBuf<uint8_t>       wb(8192);
+    const MgNvfp4Weight W{wb.p, wb.p, 1.0f, 16, 128};
+    const MgNvfp4Weight W272{wb.p, wb.p, 1.0f, 16, 272};
+    const Status s0 = mg_nvfp4_w4a16_r16_mma(g_s, nullptr, W, nullptr, DType::F32, 0);
+    const Status s1 = mg_nvfp4_w4a16_r16_mma(g_s, buf.p, W272, buf.p + 32768, DType::F32, 1);
+    const Status s2 = mg_nvfp4_w4a16_r16_mma(g_s, buf.p + 1, W, buf.p + 32768, DType::F32, 1);
+    const Status s3 = mg_nvfp4_w4a16_r16_mma(g_s, buf.p, W, buf.p + 32768, DType::F32, 2, 0, 64);
+    const Status s4 = mg_nvfp4_w4a16_r16_mma(g_s, buf.p, W, buf.p + 32768, DType::I32, 1);
+    const Status s5 = mg_nvfp4_w4a16_r16_mma(g_s, buf.p, W, buf.p + 32768, DType::F32, 2, 0, 132);
+    const Status s6 = mg_nvfp4_w4a16_r16_mma(g_s, buf.p, W, buf.p + 64, DType::F32, 1);
+    const Status s7 = mg_nvfp4_w4a16_r16_mma(g_s, nullptr, W, buf.p + 32768, DType::F32, 1);
+    const Status s8 = mg_nvfp4_w4a16_r16_mma(g_s, buf.p, W, buf.p + 32768, DType::F32, 2, 8);
+    report(s0.ok() && s1.code == ErrorCode::Unsupported && s2.code == ErrorCode::Unsupported &&
+               s3.code == ErrorCode::InvalidArgument && s4.code == ErrorCode::Unsupported &&
+               s5.code == ErrorCode::Unsupported && s6.code == ErrorCode::InvalidArgument &&
+               s7.code == ErrorCode::InvalidArgument && s8.code == ErrorCode::InvalidArgument && sync_ok("w4a16 guards"),
+           "w4a16 guards: rows 0 no-op, K %% 32 != 0 / misaligned x / ldx %% 8 != 0 / I32 out -> Unsupported, ldx < K / "
+           "out aliasing x / null x / ldo < N -> InvalidArgument");
+    report(!mg_nvfp4_w4a16_r16_mma_eligible(buf.p, W272) && !mg_nvfp4_w4a16_r16_mma_eligible(buf.p + 4, W) &&
+               mg_nvfp4_w4a16_r16_mma_eligible(buf.p + 8, W) && !mg_nvfp4_w4a16_r16_mma_eligible(buf.p, W, 132) &&
+               mg_nvfp4_w4a16_r16_mma_eligible(buf.p, W, 136) && !mg_nvfp4_w4a16_r16_mma_eligible(buf.p, W, 120),
+           "mg_nvfp4_w4a16_r16_mma_eligible: K %% 32, 16-byte x, ldx %% 8");
+
+    // Dispatcher: K % 32 == 16 falls back to the exact GEMV (bitwise); use_mma == false is the exact GEMV; use_mma ==
+    // true on an eligible shape is the MMA kernel (bitwise).
+    const uint32_t N = 40, R = 3;
+    for (const uint32_t K : {272u, 256u}) {
+        DBuf<uint8_t> w(size_t(N) * K / 2u), sb(size_t(N) * K / 16u);
+        fill_fp4(w.p, sb.p, N, K);
+        DBuf<uint16_t> x(size_t(R) * K);
+        fill_bf16(x.p, x.n, 1.0);
+        const MgNvfp4Weight Wk{w.p, sb.p, 0.25f, N, K};
+        DBuf<float>         d1(size_t(R) * N), d0(size_t(R) * N), ex(size_t(R) * N), mm(size_t(R) * N);
+        if (!st_ok(mg_nvfp4_gemv_or_mma(g_s, x.p, Wk, d1.p, DType::F32, R, true), "dispatch mma") ||
+            !st_ok(mg_nvfp4_gemv_or_mma(g_s, x.p, Wk, d0.p, DType::F32, R, false), "dispatch exact") ||
+            !st_ok(mg_nvfp4_gemv_exact(g_s, x.p, Wk, ex.p, DType::F32, R), "exact") || !sync_ok("dispatch"))
+            return;
+        bool mma_ok = true;
+        if (K % 32u == 0u) {
+            mma_ok = st_ok(mg_nvfp4_w4a16_r16_mma(g_s, x.p, Wk, mm.p, DType::F32, R), "mma") && sync_ok("mma");
+        }
+        const bool same_exact = std::memcmp(d0.p, ex.p, ex.bytes()) == 0;
+        const bool same_on    = std::memcmp(d1.p, K % 32u == 0u ? mm.p : ex.p, ex.bytes()) == 0;
+        report(mma_ok && same_exact && same_on, "mg_nvfp4_gemv_or_mma K %u: use_mma -> %s (bitwise), !use_mma -> exact",
+               K, K % 32u == 0u ? "W4A16 MMA" : "exact fallback");
+    }
+}
+
+// Micro-benchmark (informational; never fails unless a launch fails): effective bytes = packed FP4 + E4M3 scales +
+// x (R x K BF16) + out (R x N F32). One 202048 x 6656 weight allocation (~760 MB) reused for every N.
+void bench_w4a16() {
+    section("micro-benchmark: mg_nvfp4_w4a16_r16_mma vs mg_nvfp4_gemv_exact (F32 out)");
+    const uint32_t K = kMgHiddenSize, Nmax = kMgVocabSize;
+    const size_t   wbytes = size_t(Nmax) * K / 2u, sbytes = size_t(Nmax) * K / 16u;
+    uint8_t*       w      = nullptr;
+    uint8_t*       sb     = nullptr;
+    uint16_t*      x      = nullptr;
+    float*         out    = nullptr;
+    cudaEvent_t    e0 = nullptr, e1 = nullptr;
+    const bool     have = cudaMalloc(reinterpret_cast<void**>(&w), wbytes) == cudaSuccess &&
+                      cudaMalloc(reinterpret_cast<void**>(&sb), sbytes) == cudaSuccess &&
+                      cudaMalloc(reinterpret_cast<void**>(&x), size_t(kMgMaxRows) * K * 2u) == cudaSuccess &&
+                      cudaMalloc(reinterpret_cast<void**>(&out), size_t(kMgMaxRows) * Nmax * 4u) == cudaSuccess &&
+                      cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess;
+    bool ok = have;
+    if (!have) std::printf("  SKIP: could not allocate the ~770 MB benchmark buffers\n");
+    if (ok) {
+        std::vector<uint16_t> hx(size_t(kMgMaxRows) * K);
+        fill_vec(hx, 1.0);
+        ok = cudaMemsetAsync(w, 0x5A, wbytes, g_s) == cudaSuccess && cudaMemsetAsync(sb, 0x38, sbytes, g_s) == cudaSuccess &&
+             cudaMemcpyAsync(x, hx.data(), hx.size() * 2u, cudaMemcpyHostToDevice, g_s) == cudaSuccess &&
+             cudaStreamSynchronize(g_s) == cudaSuccess;
+    }
+    const uint32_t Ns[] = {kMgHiddenSize, kMgInterSize, kMgVocabSize};
+    const uint32_t Rs[] = {1u, 4u, 8u, 16u};
+    for (const uint32_t N : Ns) {
+        const MgNvfp4Weight W{w, sb, 1.0f, N, K};
+        const int           iters = N >= 100000u ? 10 : 50;
+        for (const uint32_t R : Rs) {
+            if (!ok) break;
+            float ms[2] = {0.0f, 0.0f};
+            for (int mode = 0; mode < 2 && ok; ++mode) {
+                auto run = [&]() {
+                    return mode == 0 ? mg_nvfp4_w4a16_r16_mma(g_s, x, W, out, DType::F32, R)
+                                     : mg_nvfp4_gemv_exact(g_s, x, W, out, DType::F32, R);
+                };
+                for (int i = 0; i < 2 && ok; ++i) ok = run().ok();
+                ok = ok && cudaEventRecord(e0, g_s) == cudaSuccess;
+                for (int i = 0; i < iters && ok; ++i) ok = run().ok();
+                ok = ok && cudaEventRecord(e1, g_s) == cudaSuccess && cudaEventSynchronize(e1) == cudaSuccess &&
+                     cudaEventElapsedTime(&ms[mode], e0, e1) == cudaSuccess;
+                ms[mode] /= float(iters);
+            }
+            if (!ok) break;
+            const double bytes = double(N) * K / 2.0 + double(N) * K / 16.0 + double(R) * K * 2.0 + double(R) * N * 4.0;
+            std::printf("  N %6u K %u R %2u: w4a16 mma %8.4f ms (%6.1f GB/s) | exact gemv %8.4f ms (%6.1f GB/s) | "
+                        "speedup %5.2fx\n",
+                        N, K, R, double(ms[0]), bytes / (double(ms[0]) * 1e6), double(ms[1]),
+                        bytes / (double(ms[1]) * 1e6), double(ms[1]) / double(ms[0]));
+        }
+    }
+    if (e0 != nullptr) (void)cudaEventDestroy(e0);
+    if (e1 != nullptr) (void)cudaEventDestroy(e1);
+    if (out != nullptr) (void)cudaFree(out);
+    if (x != nullptr) (void)cudaFree(x);
+    if (sb != nullptr) (void)cudaFree(sb);
+    if (w != nullptr) (void)cudaFree(w);
+    (void)cudaGetLastError();
+    if (have) report(ok, "w4a16 micro-benchmark ran (N {6656, 19968, 202048} x K 6656 x R {1, 4, 8, 16})");
+}
+
+// =====================================================================================================================
 // Prefill (mg_mma.cu)
 // =====================================================================================================================
 void test_gemm_prefill(cublasLtHandle_t lt) {
@@ -1173,7 +1418,8 @@ void test_attrs() {
     section("kernel resource audit");
     uint32_t     lb = 0, regs = 0, nk = 0;
     const Status st = mg_kernel_attrs_for_test(&lb, &regs, &nk);
-    report(st.ok() && lb == 0u && nk == 28u, "mg_kernel_attrs_for_test: %u kernels (want 28), max localSizeBytes %u "
+    // 25 mg_exact.cu + 3 prefill + 4 mg_nvfp4_w4a16_mma_kernel<kWN, kWK> instantiations (8x1, 4x2, 2x4, 1x8).
+    report(st.ok() && lb == 0u && nk == 32u, "mg_kernel_attrs_for_test: %u kernels (want 32), max localSizeBytes %u "
                                              "(want 0), max regs %u%s%s",
            nk, lb, regs, st.ok() ? "" : " -- ", st.ok() ? "" : st.message.c_str());
 }
@@ -1228,6 +1474,22 @@ int main() {
     test_gemv_case(37, 272);
     test_gemv_case(64, kMgHiddenSize);
 
+    section("mg_nvfp4_w4a16_r16_mma (W4A16 warp MMA)");
+    test_w4a16_case(128, 256);
+    test_w4a16_case(128, kMgHiddenSize);
+    test_w4a16_case(256, 256);
+    test_w4a16_case(256, 9984);
+    test_w4a16_case(37, 96);   // K % 128 == 96 tail, N % 8 != 0
+    test_w4a16_case(100, 160);
+    test_w4a16_case(1024, kMgHiddenSize);
+    test_w4a16_case(kMgHiddenSize, 256);
+    test_w4a16_case(kMgHiddenSize, kMgHiddenSize);
+    test_w4a16_case(kMgHiddenSize, 9984);
+    test_w4a16_case(12296, 256);  // BN 64, partial last tile
+    test_w4a16_many_rows();
+    test_w4a16_nan_scale();
+    test_w4a16_guards();
+
     cublasLtHandle_t lt = nullptr;
     if (cublasLtCreate(&lt) == CUBLAS_STATUS_SUCCESS) {
         test_gemm_prefill(lt);
@@ -1247,6 +1509,7 @@ int main() {
 
     test_guards();
     test_attrs();
+    bench_w4a16();
 
     (void)cudaStreamDestroy(g_s);
     print_summary();
