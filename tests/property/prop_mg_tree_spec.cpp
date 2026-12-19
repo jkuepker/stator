@@ -1286,6 +1286,559 @@ bool t11_comb_greedy(const GreedyIn& in, std::string* why) {
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// T12 chain64 / T13 hybrid64 / T14 hybrid64 T = 0 greedy (deeper chains up to depth 63, value-ranked hybrid trees)
+// ---------------------------------------------------------------------------------------------------------------------
+using mg::MgSuffixGraft;
+using mg::kMgTreeMaxChain;
+
+// Structural invariants shared by every tree: strictly topological, unique siblings, depth / pos / mask recurrences,
+// popcount(mask) == depth + 1, meta image mirrors the tree, padding rows, every path recovered by mg_tree_ancestor_at.
+bool check_tree_common(const MgSpecTree& t, int32_t hist, uint32_t max_nodes, std::string* why) {
+    if (t.n_nodes < 1u || t.n_nodes > kMgTreeMaxNodes || t.n_nodes > max_nodes) return *why = "n_nodes bound", false;
+    if (t.ids[0] < 0 || t.parent[0] != -1 || t.depth[0] != 0 || t.ancestor_mask[0] != 1ull) return *why = "anchor", false;
+    uint32_t md = 0;
+    for (uint32_t c = 0; c < t.n_nodes; ++c) {
+        if (c > 0u) {
+            const int32_t p = t.parent[c];
+            if (p < 0 || p >= int32_t(c)) return *why = "parent[i] >= i at node " + std::to_string(c), false;
+            if (t.depth[c] != t.depth[p] + 1) return *why = "depth recurrence", false;
+            if (t.ancestor_mask[c] != (t.ancestor_mask[p] | (1ull << c))) return *why = "mask recurrence", false;
+            for (uint32_t s = 1; s < c; ++s)
+                if (t.parent[s] == p && t.ids[s] == t.ids[c]) return *why = "duplicate sibling", false;
+        }
+        if (t.depth[c] > int32_t(kMgTreeMaxChain)) return *why = "depth > 63", false;
+        if (t.pos[c] != hist + t.depth[c]) return *why = "pos", false;
+        if (popcount64(t.ancestor_mask[c]) != uint32_t(t.depth[c]) + 1u) return *why = "popcount(mask) != depth + 1", false;
+        if (((t.ancestor_mask[c] >> c) & 1ull) == 0ull || (c < 63u && (t.ancestor_mask[c] >> (c + 1u)) != 0ull))
+            return *why = "mask has bits beyond the node itself", false;
+        md = std::max<uint32_t>(md, uint32_t(t.depth[c]));
+    }
+    if (t.max_depth != md || t.k != md || t.n_alt != t.n_nodes - 1u - md) return *why = "k / max_depth / n_alt", false;
+    const MgTreeMetaDev& m = t.meta;
+    if (m.hist_len != hist || m.n_nodes != int32_t(t.n_nodes) || m.n_commit != 0 || m.reserved != 0)
+        return *why = "meta header", false;
+    for (uint32_t c = 0; c < kMgTreeMaxNodes; ++c) {
+        const bool live = c < t.n_nodes;
+        if (m.node_pos[c] != (live ? t.pos[c] : -1) || m.ids[c] != (live ? t.ids[c] : -1) ||
+            m.ancestor_mask[c] != (live ? t.ancestor_mask[c] : 0ull) || m.commit_nodes[c] != -1)
+            return *why = "meta image row " + std::to_string(c), false;
+    }
+    for (uint32_t c = 0; c < t.n_nodes; ++c) {
+        int32_t        path[kMgTreeMaxNodes] = {};
+        const uint32_t len                   = uint32_t(t.depth[c]) + 1u;
+        int32_t        n                     = int32_t(c);
+        for (uint32_t d = len; d-- > 0u;) {
+            path[d] = n;
+            n       = t.parent[n];
+        }
+        for (uint32_t d = 0; d < len; ++d)
+            if (mg::mg_tree_ancestor_at(m, c, int64_t(hist) + d, kMgTreeMaxNodes) != path[d])
+                return *why = "ancestor_at != parent walk", false;
+    }
+    return true;
+}
+
+// Chain tgt[] following `match` accepted chain tokens, then a mismatch; returns the expected n_emit.
+bool t12_chain_deterministic() {
+    bool ok = true;
+    auto fail = [&](const char* w) {
+        std::printf("[prop] FAIL T12 chain64 k = 63 exact: %s\n", w);
+        ok = false;
+    };
+    int32_t chain[63];
+    for (uint32_t i = 0; i < 63; ++i) chain[i] = int32_t(100 + i);
+    MgSpecTree   t{};
+    const Status s = mg::mg_tree_build_chain64(7, chain, 63, 1000, &t);
+    if (!s.ok() || t.n_nodes != 64u || t.k != 63u || t.max_depth != 63u || t.n_alt != 0u) {
+        fail("build k = 63 shape");
+        return ok;
+    }
+    std::string why;
+    if (!check_tree_common(t, 1000, 64u, &why)) fail(why.c_str());
+    for (uint32_t c = 0; c < 64u; ++c) {
+        const uint64_t want = c == 63u ? ~0ull : ((1ull << (c + 1u)) - 1ull);
+        if (t.ancestor_mask[c] != want || t.meta.ancestor_mask[c] != want) fail("ancestor_mask prefix-ones");
+        if (t.parent[c] != int32_t(c) - 1 || t.depth[c] != int32_t(c) || t.pos[c] != 1000 + int32_t(c)) fail("chain recurrences");
+    }
+    if (t.ancestor_mask[63] >> 63 != 1ull) fail("bit 63");
+    // Full acceptance: tgt[c] = chain[c] (the token after node c is node c + 1's id), tgt[63] = bonus.
+    int32_t tgt[64];
+    for (uint32_t c = 0; c < 63u; ++c) tgt[c] = chain[c];
+    tgt[63] = 555;
+    MgTreeAccept acc;
+    uint32_t     ne = mg::mg_tree_accept_greedy(t, tgt, 1000u, &acc, nullptr, 0u);
+    if (ne != 64u || acc.n_emit != 64u || acc.stopped) fail("full accept n_emit != 64");
+    for (uint32_t j = 0; j < 64u; ++j)
+        if (acc.path_nodes[j] != int32_t(j) || acc.out_ids[j] != tgt[j]) fail("full accept path / ids");
+    mg::mg_tree_meta_set_commit(&t.meta, acc);
+    if (t.meta.n_commit != 64) fail("n_commit != 64");
+    for (uint32_t j = 0; j < 64u; ++j)
+        if (t.meta.commit_nodes[j] != int32_t(j)) fail("commit_nodes");
+    // remaining caps
+    ne = mg::mg_tree_accept_greedy(t, tgt, 40u, &acc, nullptr, 0u);
+    if (ne != 40u) fail("remaining cap");
+    // stop at emitted index 50
+    const int32_t stop = tgt[50];
+    ne = mg::mg_tree_accept_greedy(t, tgt, 1000u, &acc, &stop, 1u);
+    if (ne != 51u || !acc.stopped) fail("stop at 50");
+    // mismatch after 62 accepted chain tokens => emit 63
+    tgt[62] = 999;
+    ne = mg::mg_tree_accept_greedy(t, tgt, 1000u, &acc, nullptr, 0u);
+    if (ne != 63u || acc.out_ids[62] != 999) fail("partial accept");
+    // k = 64 / max_nodes bounds / null
+    MgSpecTree sentinel{};
+    sentinel.n_nodes = 0xABCDu;
+    int32_t big[64] = {};
+    mg::MgTreeBuildOptions o2;
+    o2.max_nodes = 63u;
+    if (mg::mg_tree_build_chain64(7, big, 64, 0, &sentinel).ok() || sentinel.n_nodes != 0xABCDu) fail("k = 64 accepted");
+    if (mg::mg_tree_build_chain64(7, chain, 63, 0, &sentinel, o2).ok()) fail("max_nodes < 1 + k accepted");
+    if (mg::mg_tree_build_chain64(7, nullptr, 3, 0, &sentinel).ok() || mg::mg_tree_build_chain64(7, chain, 1, -1, &sentinel).ok() ||
+        mg::mg_tree_build_chain64(7, chain, 63, INT32_MAX - 62, &sentinel).ok() ||
+        mg::mg_tree_build_chain64(-1, chain, 1, 0, &sentinel).ok() || mg::mg_tree_build_chain64(7, chain, 1, 0, nullptr).ok())
+        fail("invalid arguments accepted");
+    if (!mg::mg_tree_build_chain64(7, chain, 63, INT32_MAX - 63, &sentinel).ok()) fail("exact int32 fit rejected");
+    if (!mg::mg_tree_build_chain64(7, nullptr, 0, 0, &sentinel).ok() || sentinel.n_nodes != 1u) fail("k = 0");
+    std::printf("[prop] %s T12 chain64 k = 63: 64 nodes, mask bit 63, accept n_emit 64, commit_nodes, rejections\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool t12_chain_random(const BIn& in, std::string* why) {
+    prop::Rng      r(in.seed);
+    const uint32_t k = r.chance(1, 4) ? uint32_t(r.range(60, 63)) : uint32_t(r.range(0, 63));
+    int32_t        chain[kMgTreeMaxChain] = {};
+    for (uint32_t i = 0; i < k; ++i) chain[i] = int32_t(r.below(1000));
+    const int32_t hist = int32_t(r.below(100000));
+    mg::MgTreeBuildOptions opt;
+    opt.vocab     = 1000;
+    opt.max_nodes = r.chance(1, 2) ? kMgTreeMaxNodes : uint32_t(r.range(1u + k, kMgTreeMaxNodes));
+    MgSpecTree   t{};
+    const Status s = mg::mg_tree_build_chain64(int32_t(r.below(1000)), chain, k, hist, &t, opt);
+    if (!s.ok()) return *why = s.message, false;
+    if (t.n_nodes != 1u + k || t.k != k) return *why = "shape", false;
+    if (!check_tree_common(t, hist, opt.max_nodes, why)) return false;
+    for (uint32_t i = 0; i < k; ++i)
+        if (t.ids[i + 1u] != chain[i] || t.parent[i + 1u] != int32_t(i)) return *why = "chain ids / parents", false;
+    // random accepted prefix
+    const uint32_t m = uint32_t(r.range(0, k));
+    int32_t        tgt[kMgTreeMaxNodes] = {};
+    for (uint32_t c = 0; c <= k; ++c) tgt[c] = c < m ? chain[c] : (c == k ? 3 : (chain[c] + 1) % 1000);
+    const uint32_t remaining = uint32_t(r.range(1, 70));
+    MgTreeAccept   acc;
+    const uint32_t ne = mg::mg_tree_accept_greedy(t, tgt, remaining, &acc, nullptr, 0u);
+    if (ne != std::min(m + 1u, remaining)) return *why = "n_emit " + std::to_string(ne) + " != min(m + 1, remaining)", false;
+    for (uint32_t j = 0; j < ne; ++j)
+        if (acc.path_nodes[j] != int32_t(j) || acc.out_ids[j] != tgt[j]) return *why = "path / out_ids", false;
+    mg::mg_tree_meta_set_commit(&t.meta, acc);
+    for (uint32_t j = 0; j < kMgTreeMaxNodes; ++j)
+        if (t.meta.commit_nodes[j] != (j < ne ? int32_t(j) : -1)) return *why = "commit_nodes", false;
+    return true;
+}
+
+// Sanity helper: a hybrid input pack.
+struct HybridArgs {
+    int32_t              anchor = 1;
+    std::vector<int32_t> draft;
+    std::vector<float>   probs, a1p;
+    std::vector<int32_t> a1, a2, a3;
+    bool                 use_probs = true, use_a1p = true, use_a1 = true, use_a2 = true, use_a3 = true;
+    std::vector<MgSuffixGraft> grafts;
+    int32_t              hist = 50;
+    mg::MgTreeBuildOptions opt;
+    Status build(MgSpecTree* t) const {
+        const uint32_t k = uint32_t(draft.size());
+        return mg::mg_tree_build_hybrid64(anchor, draft.data(), k, use_probs ? probs.data() : nullptr,
+                                          use_a1 ? a1.data() : nullptr, use_a1p ? a1p.data() : nullptr,
+                                          use_a2 ? a2.data() : nullptr, use_a3 ? a3.data() : nullptr,
+                                          grafts.empty() ? nullptr : grafts.data(), uint32_t(grafts.size()), hist, t, opt);
+    }
+};
+
+HybridArgs hybrid_alts(uint32_t k, int32_t base) {  // distinct ids everywhere: draft base + i, alts 10000 + 100 * tier + i
+    HybridArgs a;
+    a.opt.vocab = 100000;
+    for (uint32_t i = 0; i < k; ++i) a.draft.push_back(base + int32_t(i));
+    const uint32_t kh = std::min<uint32_t>(k, kMgTreeMaxDraft);
+    for (uint32_t i = 0; i < kh; ++i) {
+        a.probs.push_back(0.8f);
+        a.a1p.push_back(0.1f);
+        a.a1.push_back(10000 + int32_t(i));
+        a.a2.push_back(20000 + int32_t(i));
+        a.a3.push_back(30000 + int32_t(i));
+    }
+    return a;
+}
+
+bool t13_hybrid_deterministic() {
+    bool ok = true;
+    auto fail = [&](const char* w) {
+        std::printf("[prop] FAIL T13 hybrid64 deterministic: %s\n", w);
+        ok = false;
+    };
+    std::string why;
+    MgSpecTree  t{};
+    // (a) low-confidence early prefix concentrates a tight budget on depths 0 .. 2.
+    {
+        HybridArgs a = hybrid_alts(15, 500);
+        for (uint32_t i = 0; i < 15u; ++i) a.probs[i] = i < 3u ? 0.3f : 0.99f;
+        a.opt.max_nodes = 1u + 15u + 6u;
+        if (!a.build(&t).ok() || t.n_nodes != 22u) fail("(a) build / size");
+        else {
+            if (!check_tree_common(t, 50, 22u, &why)) fail(why.c_str());
+            for (uint32_t c = 16u; c < t.n_nodes; ++c) {
+                const int32_t hedge_depth = t.alt_of[c] >= 0 ? t.alt_of[c] : t.alt_of[t.parent[c]];
+                if (hedge_depth < 0 || hedge_depth > 2) fail("(a) off-chain node deeper than the low-confidence prefix");
+            }
+        }
+        // The same budget on a uniformly confident chain and prior-less => the highest-weight node is the #2 hedge at depth 0.
+        a.use_probs = false;
+        a.use_a1p   = false;
+        if (!a.build(&t).ok() || t.parent[16] != 0 || t.ids[16] != 10000 || t.alt_of[16] != 0) fail("(a2) first hedge != #2 @ depth 0");
+        // prior-only budget order covers #2 -> #1 continuation before the deep #2 hedges
+        bool seen_cont = false;
+        for (uint32_t c = 16u; c < t.n_nodes; ++c)
+            if (t.alt_of[c] < 0 && t.parent[c] >= 16) seen_cont = true;
+        if (!seen_cont) fail("(a2) no #2 -> #1 continuation in a 6-slot prior comb");
+    }
+    // (b) descending score order (no grafts) for a full budget.
+    {
+        HybridArgs a = hybrid_alts(15, 500);
+        for (uint32_t i = 0; i < 15u; ++i) a.probs[i] = 0.4f + 0.04f * float(i);
+        if (!a.build(&t).ok() || t.n_nodes != 64u) fail("(b) full budget != 64 nodes");
+        else {
+            if (!check_tree_common(t, 50, 64u, &why)) fail(why.c_str());
+            for (uint32_t c = 17u; c < t.n_nodes; ++c)
+                if (t.prob[c] > t.prob[c - 1u]) fail("(b) score order not descending");
+        }
+    }
+    // (c) suffix grafts: shared prefix extends existing nodes (no duplicates), new tail appended.
+    {
+        HybridArgs a = hybrid_alts(5, 500);  // chain 500..504 at nodes 1..5; no hedges
+        a.use_a1 = a.use_a2 = a.use_a3 = false;
+        const int32_t g1[] = {502, 503, 900, 901};  // after node 2: 502 (= node 3), 503 (= node 4) exist, 900, 901 new
+        const int32_t g2[] = {502, 503, 900, 902};  // shares 502, 503, 900 with g1; only 902 is new
+        a.grafts           = {MgSuffixGraft{2, g1, 4}, MgSuffixGraft{2, g2, 4}};
+        if (!a.build(&t).ok() || t.n_nodes != 6u + 3u) fail("(c) node count");
+        else {
+            if (!check_tree_common(t, 50, 64u, &why)) fail(why.c_str());
+            if (t.ids[6] != 900 || t.parent[6] != 4 || t.ids[7] != 901 || t.parent[7] != 6 || t.ids[8] != 902 ||
+                t.parent[8] != 6)
+                fail("(c) graft nodes");
+            if (t.max_depth != 6u || t.k != 6u || t.n_alt != 2u) fail("(c) max_depth / n_alt");
+        }
+        // budget: only one spare slot
+        a.opt.max_nodes = 7u;
+        if (!a.build(&t).ok() || t.n_nodes != 7u || t.ids[6] != 900) fail("(c2) budget-limited graft");
+        // graft whose first token equals a hedge id reuses the hedge node
+        HybridArgs b = hybrid_alts(4, 500);
+        const int32_t g3[] = {10001, 777};  // alt1 at depth 1 is node (1 + 4 + ...) under parent 1
+        b.grafts           = {MgSuffixGraft{1, g3, 2}};
+        if (!b.build(&t).ok()) fail("(c3) build");
+        else {
+            if (!check_tree_common(t, 50, 64u, &why)) fail(why.c_str());
+            uint32_t n1 = 0;
+            for (uint32_t c = 1; c < t.n_nodes; ++c) n1 += (t.parent[c] == 1 && t.ids[c] == 10001);
+            if (n1 != 1u) fail("(c3) hedge duplicated by graft");
+        }
+    }
+    // (d) graft depth limit 63 and invalid grafts / arguments.
+    {
+        HybridArgs a = hybrid_alts(55, 500);  // chain nodes 1 .. 55 (56 nodes)
+        a.use_a1 = a.use_a2 = a.use_a3 = false;
+        int32_t ids[10];
+        for (int i = 0; i < 10; ++i) ids[i] = 7000 + i;
+        a.grafts = {MgSuffixGraft{55, ids, 10}};  // depths 56 .. 63 => 8 of the 10 ids fit
+        if (!a.build(&t).ok() || t.max_depth != 63u || t.n_nodes != 64u || t.depth[t.n_nodes - 1u] != 63)
+            fail("(d) graft not clamped at depth 63");
+        else if (!check_tree_common(t, 50, 64u, &why)) fail(why.c_str());
+        a.grafts = {MgSuffixGraft{56, ids, 3}, MgSuffixGraft{-1, ids, 3}, MgSuffixGraft{0, nullptr, 3}, MgSuffixGraft{0, ids, 0}};
+        if (!a.build(&t).ok() || t.n_nodes != 56u) fail("(d) invalid grafts not skipped");
+        int32_t bad_ids[3] = {7000, 999999, 7002};  // out of vocab (vocab 100000) stops the graft
+        a.grafts           = {MgSuffixGraft{0, bad_ids, 3}};
+        if (!a.build(&t).ok() || t.n_nodes != 57u) fail("(d) out-of-vocab graft id not truncated");
+        MgSpecTree sentinel{};
+        sentinel.n_nodes = 0xABCDu;
+        a.grafts.assign(5, MgSuffixGraft{0, ids, 1});
+        if (a.build(&sentinel).ok() || sentinel.n_nodes != 0xABCDu) fail("(d) 5 grafts accepted");
+        a.grafts.clear();
+        HybridArgs z = hybrid_alts(3, 500);
+        z.hist = -1;
+        if (z.build(&sentinel).ok()) fail("(d) hist < 0 accepted");
+        z.hist = 0;
+        z.opt.max_nodes = 3u;
+        if (z.build(&sentinel).ok()) fail("(d) max_nodes < 1 + k accepted");
+        z.opt.max_nodes = 64u;
+        z.draft[1]      = -4;
+        if (z.build(&sentinel).ok() || sentinel.n_nodes != 0xABCDu) fail("(d) bad draft id accepted");
+    }
+    // (e) k = 63 full-chain + hedges + grafts fill exactly the budget.
+    {
+        HybridArgs a = hybrid_alts(63, 500);
+        if (!a.build(&t).ok() || t.n_nodes != 64u || t.k != 63u) fail("(e) k = 63 build");
+        else if (!check_tree_common(t, 50, 64u, &why)) fail(why.c_str());
+        a.opt.max_nodes = 64u;
+        a.draft.resize(0);
+        HybridArgs b;
+        b.opt.vocab = 100000;
+        if (!b.build(&t).ok() || t.n_nodes != 1u) fail("(e) k = 0");
+    }
+    std::printf("[prop] %s T13 hybrid64 deterministic: probability-ranked early-depth concentration, grafts, limits\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool t13_hybrid_random(const BIn& in, std::string* why) {
+    prop::Rng      r(in.seed);
+    const uint32_t k = r.chance(1, 3) ? uint32_t(r.range(0, 15)) : uint32_t(r.range(0, 63));
+    HybridArgs     a;
+    a.opt.vocab = 400;
+    a.anchor    = int32_t(r.below(400));
+    a.hist      = int32_t(r.below(50000));
+    for (uint32_t i = 0; i < k; ++i) a.draft.push_back(int32_t(r.below(400)));
+    const uint32_t kh = std::min<uint32_t>(k, kMgTreeMaxDraft);
+    auto           altid = [&](int32_t d) -> int32_t {
+        switch (r.below(8)) {
+            case 0: return -1;
+            case 1: return d;       // duplicate of the draft => dropped
+            case 2: return 400 + 5;  // out of vocab
+            default: return int32_t(r.below(8) == 0 ? d : r.below(400));
+        }
+    };
+    for (uint32_t i = 0; i < kh; ++i) {
+        a.probs.push_back(r.chance(1, 12) ? std::nanf("") : float(r.below(1001)) / 1000.0f);
+        a.a1p.push_back(r.chance(1, 12) ? std::nanf("") : float(r.below(1001)) / 1000.0f);
+        a.a1.push_back(altid(a.draft[i]));
+        a.a2.push_back(altid(a.draft[i]));
+        a.a3.push_back(altid(a.draft[i]));
+    }
+    a.use_probs = r.chance(3, 4);
+    a.use_a1p   = r.chance(3, 4);
+    a.use_a1    = r.chance(7, 8);
+    a.use_a2    = r.chance(7, 8);
+    a.use_a3    = r.chance(7, 8);
+    std::vector<std::vector<int32_t>> gstore;
+    const uint32_t ng = uint32_t(r.range(0, 4));
+    for (uint32_t g = 0; g < ng; ++g) {
+        std::vector<int32_t> ids;
+        const uint32_t       len = uint32_t(r.range(0, 12));
+        for (uint32_t j = 0; j < len; ++j) ids.push_back(r.chance(1, 40) ? 400 : int32_t(r.below(400)));
+        if (r.chance(1, 2) && k > 0u && len > 0u) ids[0] = a.draft[std::min<uint32_t>(k - 1u, uint32_t(r.below(k)))];
+        gstore.push_back(ids);
+    }
+    for (uint32_t g = 0; g < ng; ++g)
+        a.grafts.push_back(MgSuffixGraft{int32_t(r.range(0, k + (r.chance(1, 10) ? 1u : 0u))), gstore[g].data(),
+                                         uint32_t(gstore[g].size())});
+    a.opt.max_nodes = r.chance(1, 3) ? kMgTreeMaxNodes : uint32_t(r.range(1u + k, kMgTreeMaxNodes));
+    MgSpecTree   t{};
+    const Status s = a.build(&t);
+    if (!s.ok()) return *why = s.message, false;
+    if (!check_tree_common(t, a.hist, a.opt.max_nodes, why)) return false;
+    if (t.n_nodes < 1u + k) return *why = "chain dropped", false;
+    for (uint32_t i = 0; i < k; ++i)
+        if (t.ids[i + 1u] != a.draft[i] || t.parent[i + 1u] != int32_t(i)) return *why = "main chain != draft", false;
+    if (t.ids[0] != a.anchor) return *why = "anchor", false;
+    // hedges (alt_of >= 0): parent == alt_of < min(k, 15), depth == alt_of + 1; non-graft extras exist only below
+    // the hedge region unless grafted: with no grafts every extra node sits within depth <= 16.
+    for (uint32_t c = 1u + k; c < t.n_nodes; ++c) {
+        if (t.alt_of[c] >= 0 && (t.parent[c] != t.alt_of[c] || uint32_t(t.alt_of[c]) >= kh || t.ids[c] == a.draft[t.alt_of[c]]))
+            return *why = "hedge parent / draft duplicate", false;
+        if (ng == 0u && t.depth[c] > int32_t(kh) + 1) return *why = "extra node beyond the hedge region", false;
+        if (ng == 0u && c > 1u + k && t.prob[c] > t.prob[c - 1u] && c - 1u >= 1u + k) return *why = "score order", false;
+    }
+    // acceptance on random targets stays in bounds and follows a root path
+    int32_t tgt[kMgTreeMaxNodes] = {};
+    for (uint32_t c = 0; c < t.n_nodes; ++c) {
+        const uint32_t child = uint32_t(r.below(t.n_nodes));
+        tgt[c] = r.chance(2, 3) && child > 0u ? t.ids[child] : int32_t(r.below(400));
+    }
+    const uint32_t remaining = uint32_t(r.range(1, 70));
+    MgTreeAccept   acc;
+    const uint32_t ne = mg::mg_tree_accept_greedy(t, tgt, remaining, &acc, nullptr, 0u);
+    if (ne < 1u || ne > std::min(t.max_depth + 1u, remaining)) return *why = "n_emit bounds", false;
+    for (uint32_t j = 0; j < ne; ++j) {
+        if (acc.path_nodes[j] < int32_t(j) || t.depth[acc.path_nodes[j]] != int32_t(j) || acc.out_ids[j] != tgt[acc.path_nodes[j]])
+            return *why = "accept path", false;
+        if (j + 1u < ne && (acc.path_nodes[j + 1u] <= acc.path_nodes[j] || t.parent[acc.path_nodes[j + 1u]] != acc.path_nodes[j] || t.ids[acc.path_nodes[j + 1u]] != acc.out_ids[j]))
+            return *why = "accept path linkage", false;
+    }
+    mg::mg_tree_meta_set_commit(&t.meta, acc);
+    if (t.meta.n_commit != int32_t(ne)) return *why = "commit", false;
+    // determinism + rejection leaves *out untouched
+    MgSpecTree t2{};
+    if (!a.build(&t2).ok() || std::memcmp(&t2.meta.ids, &t.meta.ids, sizeof(t.meta.ids)) != 0 || t2.n_nodes != t.n_nodes)
+        return *why = "non-deterministic", false;
+    return true;
+}
+
+bool t14_hybrid_greedy(const GreedyIn& in, std::string* why) {
+    prop::Rng r(in.seed);
+    Oracle    o;
+    o.salt                    = r.next_u64();
+    o.vocab                   = int32_t(r.range(4, 64));
+    o.stop_den                = r.chance(1, 3) ? 0u : uint32_t(r.range(3, 80));
+    o.stops[0]                = int32_t(r.below(uint64_t(o.vocab)));
+    o.stops[1]                = r.chance(1, 2) ? o.stops[0] : int32_t(r.below(uint64_t(o.vocab)));
+    const uint32_t max_tokens = uint32_t(r.range(1, 260));
+    const uint32_t prompt_len = uint32_t(r.range(1, 20));
+    uint64_t       h0         = 0x9ABCu;
+    for (uint32_t i = 0; i < prompt_len; ++i) h0 = o.step(h0, int32_t(r.below(uint64_t(o.vocab))));
+    auto           stop     = [&](int32_t t) { return o.stop_den != 0u && (t == o.stops[0] || t == o.stops[1]); };
+    const int32_t* stop_ids = o.stop_den != 0u ? o.stops : nullptr;
+    const uint32_t n_stop   = o.stop_den != 0u ? 2u : 0u;
+    std::vector<int32_t> ar;
+    {
+        uint64_t h = h0;
+        while (ar.size() < max_tokens) {
+            const int32_t t = o.next(h);
+            ar.push_back(t);
+            h = o.step(h, t);
+            if (stop(t)) break;
+        }
+    }
+    std::vector<int32_t> sp;
+    uint64_t             h = h0;
+    {
+        const int32_t t = o.next(h);
+        sp.push_back(t);
+        h = o.step(h, t);
+    }
+    int32_t  hist  = int32_t(prompt_len);
+    uint32_t steps = 0;
+    auto     wrong = [&](int32_t truth) {
+        int32_t x = int32_t(r.below(uint64_t(o.vocab)));
+        if (x == truth && r.chance(3, 4)) x = (truth + 1) % o.vocab;
+        return x;
+    };
+    while (sp.size() < max_tokens && !stop(sp.back())) {
+        if (++steps > 4u * max_tokens + 8u) return *why = "no progress", false;
+        HybridArgs a;
+        a.opt.vocab = uint32_t(o.vocab);
+        a.anchor    = sp.back();
+        a.hist      = hist;
+        const uint32_t k       = uint32_t(r.range(0, 63));
+        const uint32_t correct = r.chance(1, 5) ? k : uint32_t(r.range(0, k));
+        uint64_t       sh[kMgTreeMaxNodes] = {};  // state at chain node i
+        sh[0]                              = h;
+        for (uint32_t i = 0; i < k; ++i) {
+            const int32_t truth = o.next(sh[i]);
+            const int32_t d     = i < correct ? truth : wrong(truth);
+            a.draft.push_back(d);
+            sh[i + 1u] = o.step(sh[i], d);
+        }
+        const uint32_t kh = std::min<uint32_t>(k, kMgTreeMaxDraft);
+        for (uint32_t i = 0; i < kh; ++i) {
+            const int32_t truth = o.next(sh[i]);
+            auto          alt   = [&]() -> int32_t {
+                switch (r.below(5)) {
+                    case 0: return -1;
+                    case 1: return truth;  // a hit hedge (may equal the draft => dropped)
+                    case 2: return truth;
+                    case 3: return o.vocab + 2;
+                    default: return int32_t(r.below(uint64_t(o.vocab)));
+                }
+            };
+            a.a1.push_back(alt());
+            a.a2.push_back(alt());
+            a.a3.push_back(alt());
+            a.probs.push_back(float(r.below(1001)) / 1000.0f);
+            a.a1p.push_back(float(r.below(1001)) / 1000.0f);
+        }
+        a.use_probs = r.chance(3, 4);
+        a.use_a1p   = r.chance(1, 2);
+        a.use_a1    = r.chance(7, 8);
+        a.use_a2    = r.chance(7, 8);
+        a.use_a3    = r.chance(7, 8);
+        std::vector<std::vector<int32_t>> gs;
+        const uint32_t ng = uint32_t(r.range(0, 4));
+        for (uint32_t g = 0; g < ng; ++g) {
+            const uint32_t m   = uint32_t(r.range(0, k));
+            const uint32_t len = uint32_t(r.range(1, 20));
+            std::vector<int32_t> ids;
+            uint64_t             cur = sh[m];
+            const uint32_t       bad_at = uint32_t(r.below(30));
+            for (uint32_t j = 0; j < len; ++j) {
+                const int32_t truth = o.next(cur);
+                const int32_t tok   = j == bad_at ? wrong(truth) : truth;
+                ids.push_back(tok);
+                cur = o.step(cur, tok);
+            }
+            gs.push_back(ids);
+            a.grafts.push_back(MgSuffixGraft{int32_t(m), nullptr, 0u});
+        }
+        for (uint32_t g = 0; g < ng; ++g) {
+            a.grafts[g].ids = gs[g].data();
+            a.grafts[g].len = uint32_t(gs[g].size());
+        }
+        static const uint32_t kR[] = {64u, 64u, 48u, 31u, 16u};
+        a.opt.max_nodes            = std::max<uint32_t>(1u + k, kR[r.below(5)]);
+        MgSpecTree   t{};
+        const Status s = a.build(&t);
+        if (!s.ok()) return *why = "build_hybrid64: " + s.message, false;
+        if (!check_tree_common(t, hist, a.opt.max_nodes, why)) return false;
+        uint64_t st[kMgTreeMaxNodes]  = {};
+        int32_t  tgt[kMgTreeMaxNodes] = {};
+        for (uint32_t c = 0; c < t.n_nodes; ++c) {
+            st[c]  = c == 0u ? h : o.step(st[t.parent[c]], t.ids[c]);
+            tgt[c] = o.next(st[c]);
+        }
+        const uint32_t remaining = max_tokens - uint32_t(sp.size());
+        MgTreeAccept   acc;
+        const uint32_t ne = mg::mg_tree_accept_greedy(t, tgt, remaining, &acc, stop_ids, n_stop);
+        if (ne == 0u || ne != acc.n_emit || ne > std::min(t.max_depth + 1u, remaining)) return *why = "n_emit bounds", false;
+        for (uint32_t j = 0; j < ne; ++j) {
+            if (acc.path_nodes[j] < int32_t(j)) return *why = "path_nodes[j] < j", false;
+            if (j > 0u && acc.path_nodes[j] <= acc.path_nodes[j - 1u]) return *why = "path not increasing", false;
+            if (t.depth[acc.path_nodes[j]] != int32_t(j)) return *why = "path depth", false;
+        }
+        for (uint32_t i = 0; i < ne; ++i) {
+            sp.push_back(acc.out_ids[i]);
+            if (i + 1u < ne && stop(acc.out_ids[i])) return *why = "emitted past a stop token", false;
+        }
+        h = st[acc.path_nodes[ne - 1u]];
+        h = o.step(h, acc.out_ids[ne - 1u]);
+        hist += int32_t(ne);
+    }
+    if (sp != ar) {
+        size_t i = 0;
+        while (i < sp.size() && i < ar.size() && sp[i] == ar[i]) ++i;
+        return *why = "hybrid64 decode diverges from AR greedy at token " + std::to_string(i), false;
+    }
+    return true;
+}
+
+bool t15_hybrid_env() {
+    bool ok = true;
+    auto chk = [&](const char* on, const char* kill, bool want, const char* what) {
+        auto set = [](const char* n, const char* v) {
+            if (v == nullptr) unsetenv(n);
+            else setenv(n, v, 1);
+        };
+        set(mg::kMgHybridTreeEnv, on);
+        set(mg::kMgNoHybridTreeEnv, kill);
+        if (mg::mg_hybrid_tree_enabled() != want) {
+            std::printf("[prop] FAIL T15 hybrid env: %s\n", what);
+            ok = false;
+        }
+    };
+    chk(nullptr, nullptr, false, "default off");
+    chk("", nullptr, false, "empty off");
+    chk("0", nullptr, false, "0 off");
+    chk("1", nullptr, true, "1 on");
+    chk("1", "1", false, "kill switch wins");
+    chk("1", "0", true, "kill 0 ignored");
+    chk("yes", "", true, "any value on");
+    unsetenv(mg::kMgHybridTreeEnv);
+    unsetenv(mg::kMgNoHybridTreeEnv);
+    if (mg::kMgTreeDefaultNodes != 31u) {
+        std::printf("[prop] FAIL T15 default nodes changed\n");
+        ok = false;
+    }
+    std::printf("[prop] %s T15 hybrid64 flags STATOR_MG_HYBRID_TREE / STATOR_NO_MG_HYBRID_TREE\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 bool cpu_props(const prop::Config& cfg) {
     bool all = true;
     auto gen = [](prop::Rng& r) {
@@ -1333,6 +1886,28 @@ bool cpu_props(const prop::Config& cfg) {
               },
               t11_comb_greedy, [](const GreedyIn& in) { return fmt_u("seed", in.seed); }) &&
           all;
+    {
+        prop::Config c500 = cfg;
+        c500.trials       = std::max<uint32_t>(cfg.trials, 500u);  // >= 500 seeds for the deeper-tree builders
+        all               = t12_chain_deterministic() && all;
+        all = prop::check<BIn>("T12 chain64 random k = 0..63: shape, masks, greedy accept, commit", c500, gen,
+                               t12_chain_random, show_b) &&
+              all;
+        all = t13_hybrid_deterministic() && all;
+        all = prop::check<BIn>("T13 hybrid64 invariants (topological, unique siblings, depth <= 63, budget, grafts)", c500,
+                               gen, t13_hybrid_random, show_b) &&
+              all;
+        all = prop::check<GreedyIn>(
+                  "T14 T=0 hybrid64 decode (chains to depth 63, hedges, grafts) == plain AR greedy", c500,
+                  [](prop::Rng& r) {
+                      GreedyIn in;
+                      in.seed = r.next_u64();
+                      return in;
+                  },
+                  t14_hybrid_greedy, [](const GreedyIn& in) { return fmt_u("seed", in.seed); }) &&
+              all;
+        all = t15_hybrid_env() && all;
+    }
     return all;
 }
 
