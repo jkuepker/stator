@@ -1,0 +1,1100 @@
+// src/models/muse_glimmer/mg_dflash.cpp — Muse-Glimmer DFlash-2 drafter: config.json + multi-file safetensors loader
+// (pread, never mmap; pre-quantised NVFP4 loaded as-is and TP-sliced on the host), per-slot KV rings, context ingest,
+// block body + target head + candidate selector as ONE CUDA graph per slot, and the gated suffix bypass.
+// Host-only translation unit: every device op is a launcher of kernels/mg_dflash_kernels.hpp / kernels/mg_kernels.hpp,
+// a CollectiveBackend collective, or a CudaStream copy. Contract: mg_dflash.hpp.
+//
+// Block body (rows B = block_size = 16, NON-causal, all norms STANDARD x * w):
+//   x   = raw_embed([anchor, mask x 15])                                   (mg_embed_nvfp4_exact, no embed_norm)
+//   n   = RMS(x, ln1[0])
+//   per layer l:
+//     kp  = attention_conv.kernel_projection(n)                            (BF16 linear)
+//     c   = dyn_conv(n, kp, attention_conv.base, side 0)
+//     q|k|v = NVFP4 GEMV(c); q/k RMS(w) + RoPE; K / V -> ring at anchor_pos + r
+//     a   = block_attn(q, ring)  ;  o = o_proj(a) (TP = 2: FP32 AllReduce)
+//     x  += dyn_conv(o, kp, attention_conv.base, side 1)                    (BF16 residual)
+//     n   = RMS(x, post_attention_layernorm)
+//     kp  = mlp_conv.kernel_projection(n) ; c = dyn_conv(n, kp, mlp_conv.base, side 0)
+//     o   = down(silu(gate(c)) * up(c)) (TP = 2: FP32 AllReduce)
+//     x  += dyn_conv(o, kp, mlp_conv.base, side 1)
+//     n   = RMS(x, ln1[l + 1])   |  h = RMS(x, norm) after the last layer
+//   head (rows 1 .. B - 1): logits = target lm_head shard(h) -> top-16 (TP = 2: all_gather + merge)
+//   selector: hp = hidden_projection(h) (F32) -> chain of B - 1 tokens from the anchor (prob = pick's softmax share).
+// Context ingest: taps [n, T * H] -> fc (NVFP4) -> RMS(hidden_norm) -> per layer {k|v GEMV -> k_norm + RoPE -> ring}.
+
+#include "mg_dflash.hpp"
+
+#include "format/json_meta.hpp"
+#include "kernels/mg_dflash_kernels.hpp"
+#include "kernels/mg_kernels.hpp"
+#include "mg_weights.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <system_error>
+#include <utility>
+
+namespace stator::muse_glimmer {
+
+namespace kn = ::stator::muse_glimmer::kernels;
+
+namespace {
+
+Status err(ErrorCode c, std::string m) { return Status::Err(c, "mg dflash: " + std::move(m)); }
+Status bad(std::string m) { return err(ErrorCode::InvalidArgument, std::move(m)); }
+Status fmt_err(std::string m) { return err(ErrorCode::FormatError, std::move(m)); }
+
+#define MDF_TRY(expr)                 \
+    do {                              \
+        Status _mdf_s = (expr);       \
+        if (!_mdf_s.ok()) return _mdf_s; \
+    } while (0)
+
+bool mul_ovf(uint64_t a, uint64_t b, uint64_t* r) {
+    if (a != 0u && b > UINT64_MAX / a) return true;
+    *r = a * b;
+    return false;
+}
+
+std::string json_ptr_escape(std::string_view s) {
+    std::string o;
+    o.reserve(s.size());
+    for (const char c : s) {
+        if (c == '~') o += "~0";
+        else if (c == '/') o += "~1";
+        else o += c;
+    }
+    return o;
+}
+
+constexpr uint64_t kMaxHeaderBytes = 64ULL << 20;
+constexpr uint64_t kMaxConfigBytes = 16ULL << 20;
+constexpr uint32_t kPinParamSlots  = 8;
+constexpr uint64_t kPinParamBytes  = 128;
+constexpr uint64_t kPinOutOff      = kPinParamSlots * kPinParamBytes;
+constexpr uint64_t kPinBytes       = kPinOutOff + 256u;
+static_assert(sizeof(kn::MgDfStepParamsDev) <= kPinParamBytes, "param slot holds MgDfStepParamsDev");
+static_assert(kn::kMgDfPackInts * 4u <= 256u, "selector pack fits the pinned output slot");
+
+uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1u) / a * a; }
+
+// Per-instance GraphKey::flags id: a drafter must never replay a graph captured by another (destroyed) instance on the
+// same stream. 8 bits; once 256 instances were created further ones run eager.
+std::atomic<uint32_t> g_next_inst{0};
+
+bool pread_exact(int fd, void* dst, uint64_t n, uint64_t off) {
+    auto* p = static_cast<uint8_t*>(dst);
+    while (n > 0) {
+        const ssize_t r = ::pread(fd, p, static_cast<size_t>(std::min<uint64_t>(n, 1ull << 30)), static_cast<off_t>(off));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        p += r;
+        off += static_cast<uint64_t>(r);
+        n -= static_cast<uint64_t>(r);
+    }
+    return true;
+}
+
+struct FdGuard {
+    int fd = -1;
+    explicit FdGuard(int f) : fd(f) {}
+    ~FdGuard() {
+        if (fd >= 0) ::close(fd);
+    }
+    FdGuard(FdGuard&& o) noexcept : fd(o.fd) { o.fd = -1; }
+    FdGuard(const FdGuard&)            = delete;
+    FdGuard& operator=(const FdGuard&) = delete;
+    FdGuard& operator=(FdGuard&&)      = delete;
+};
+
+template <class T>
+T* dptr(const CudaBuffer& b, uint64_t byte_off = 0) noexcept {
+    return reinterpret_cast<T*>(static_cast<uintptr_t>(b.dev_addr + byte_off));
+}
+
+} // namespace
+
+// =====================================================================================================================
+// mg_df_detail: suffix lookup
+// =====================================================================================================================
+namespace mg_df_detail {
+
+SuffixMatch suffix_lookup(std::span<const int32_t> hist, uint32_t k_max, uint32_t block_size, bool enabled, int32_t* out,
+                          size_t window) noexcept {
+    SuffixMatch      r{};
+    constexpr size_t G = kSuffixMinMatch;
+    const size_t     N = hist.size();
+    if (!enabled || out == nullptr || k_max == 0u || block_size < 2u || N < G + 1u) return r;
+    const uint32_t       cap = suffix_cap(k_max, block_size);
+    const int32_t* const h   = hist.data();
+    // e = index of the LAST token of an earlier occurrence, e in [e_min, N - 2], most recent first.
+    size_t e_min = G - 1u;
+    if (window != 0u && N > window + G) e_min = std::max<size_t>(e_min, N - 1u - window);
+    for (size_t e = N - 2u;; --e) {
+        bool eq = true;
+        for (size_t j = 0; j < G && eq; ++j) eq = (h[e - j] == h[N - 1u - j]);
+        if (eq) {
+            size_t L = G;  // backwards extension, bounded
+            while (L < kSuffixMaxMatch && L <= e && h[e - L] == h[N - 1u - L]) ++L;
+            const size_t   avail = N - 1u - e;  // >= 1 real continuation tokens (never extrapolated)
+            const uint32_t n     = uint32_t(std::min<size_t>({size_t(cap), avail, L}));
+            r.n                  = n;
+            r.match_end          = uint32_t(e);
+            r.match_len          = uint32_t(L);
+            for (uint32_t w = 0; w < n; ++w) out[w] = h[e + 1u + w];
+            return r;  // the most recent occurrence decides
+        }
+        if (e == e_min) break;
+    }
+    return r;
+}
+
+// =====================================================================================================================
+// mg_df_detail: config.json
+// =====================================================================================================================
+namespace {
+
+using format::JsonMeta;
+
+Status get_u32(const JsonMeta& j, const std::string& ptr, uint32_t* out) {
+    uint64_t v  = 0;
+    Status   st = j.get_u64(ptr, &v);
+    if (!st.ok()) return fmt_err("config: " + st.message);
+    if (v > 0xffffffffULL) return fmt_err("config: '" + ptr + "' out of range");
+    *out = static_cast<uint32_t>(v);
+    return Status::Ok();
+}
+
+// `dflash_config` first, then the top level. Returns the pointer that exists ("" when neither does).
+std::string df_ptr(const JsonMeta& j, std::string_view key) {
+    std::string p = "/dflash_config/" + std::string(key);
+    if (j.has(p)) return p;
+    p = "/" + std::string(key);
+    return j.has(p) ? p : std::string();
+}
+
+Status opt_u32_df(const JsonMeta& j, std::string_view key, uint32_t* out) {
+    const std::string p = df_ptr(j, key);
+    return p.empty() ? Status::Ok() : get_u32(j, p, out);
+}
+
+Status req_u32_top(const JsonMeta& j, std::string_view key, uint32_t* out) {
+    const std::string p = "/" + std::string(key);
+    if (!j.has(p)) return fmt_err("config: missing required key '" + std::string(key) + "'");
+    return get_u32(j, p, out);
+}
+
+Status opt_f32(const JsonMeta& j, const std::string& p, float* out) {
+    if (!j.has(p)) return Status::Ok();
+    double v  = 0.0;
+    Status st = j.get_double(p, &v);
+    if (!st.ok()) return fmt_err("config: " + st.message);
+    if (!std::isfinite(v) || std::fabs(v) > 3.0e38) return fmt_err("config: '" + p + "' is not a finite float");
+    *out = static_cast<float>(v);
+    return Status::Ok();
+}
+
+} // namespace
+
+Status parse_config_json(std::string_view json, MgDFlashConfig* out) {
+    if (out == nullptr) return bad("parse_config_json: null out");
+    if (!format::json_meta_backend_available()) return err(ErrorCode::Unsupported, "JSON backend (simdjson) not built in");
+    JsonMeta j;
+    MDF_TRY(JsonMeta::parse(json, &j));
+    if (!j.is_object("")) return fmt_err("config: root must be a JSON object");
+
+    MgDFlashConfig c;
+    if (j.has("/model_type")) {
+        std::string mt;
+        if (!j.get_string("/model_type", &mt).ok() || mt != "qwen3")
+            return err(ErrorCode::Unsupported, "config: model_type must be \"qwen3\"");
+    }
+    MDF_TRY(req_u32_top(j, "hidden_size", &c.hidden_size));
+    MDF_TRY(req_u32_top(j, "num_hidden_layers", &c.num_layers));
+    MDF_TRY(req_u32_top(j, "num_attention_heads", &c.num_q_heads));
+    MDF_TRY(req_u32_top(j, "num_key_value_heads", &c.num_kv_heads));
+    MDF_TRY(req_u32_top(j, "intermediate_size", &c.intermediate_size));
+    if (j.has("/head_dim")) MDF_TRY(get_u32(j, "/head_dim", &c.head_dim));
+    if (j.has("/vocab_size")) MDF_TRY(get_u32(j, "/vocab_size", &c.vocab_size));
+    if (j.has("/sliding_window")) {
+        // `null` (use_sliding_window false) keeps the contract window; a number must be a valid u32.
+        uint64_t v = 0;
+        if (j.get_u64("/sliding_window", &v).ok()) {
+            if (v > 0xffffffffULL) return fmt_err("config: sliding_window out of range");
+            c.sliding_window = static_cast<uint32_t>(v);
+        }
+    }
+    MDF_TRY(opt_u32_df(j, "block_size", &c.block_size));
+    MDF_TRY(opt_u32_df(j, "conv_kernel_size", &c.conv_kernel_size));
+    MDF_TRY(opt_u32_df(j, "conv_group_size", &c.conv_group_size));
+    MDF_TRY(opt_u32_df(j, "selector_rank", &c.selector_rank));
+    MDF_TRY(opt_u32_df(j, "selector_top_k", &c.selector_top_k));
+    if (const std::string p = df_ptr(j, "mask_token_id"); !p.empty()) {
+        int64_t v  = 0;
+        Status  st = j.get_i64(p, &v);
+        if (!st.ok()) return fmt_err("config: " + st.message);
+        if (v < 0 || v > 0x7fffffffLL) return fmt_err("config: mask_token_id out of range");
+        c.mask_token_id = static_cast<int32_t>(v);
+    }
+    MDF_TRY(opt_f32(j, "/rms_norm_eps", &c.rms_norm_eps));
+    if (j.has("/rope_theta")) MDF_TRY(opt_f32(j, "/rope_theta", &c.rope_theta));
+    else MDF_TRY(opt_f32(j, "/rope_parameters/rope_theta", &c.rope_theta));
+    for (const char* p : {"/partial_rotary_factor", "/rope_parameters/partial_rotary_factor"}) {
+        if (!j.has(p)) continue;
+        double v  = 0.0;
+        Status st = j.get_double(p, &v);
+        if (!st.ok() || std::fabs(v - 1.0) > 1e-9) return err(ErrorCode::Unsupported, "partial_rotary_factor != 1.0");
+    }
+    // Block mask: the contract says non-causal; a present key must be a JSON bool (first hit wins, top level first).
+    bool causal_set = false;
+    for (const char* key : {"is_causal", "causal"}) {
+        for (const char* base : {"/", "/dflash_config/"}) {
+            const std::string p = std::string(base) + key;
+            if (!j.has(p)) continue;
+            bool   flag = false;
+            Status st   = j.get_bool(p, &flag);
+            if (!st.ok()) return fmt_err("config: '" + p + "' must be true / false");
+            if (!causal_set) {
+                c.is_causal = flag;
+                causal_set  = true;
+            }
+        }
+    }
+    // target_layer_ids: array of non-negative integers (JsonMeta cannot enumerate: probe "/.../0", "/.../1", ...).
+    const std::string ids_ptr = df_ptr(j, "target_layer_ids");
+    if (ids_ptr.empty()) return fmt_err("config: missing dflash_config.target_layer_ids");
+    c.target_layer_ids.clear();
+    for (uint32_t i = 0; j.has(ids_ptr + "/" + std::to_string(i)); ++i) {
+        if (i >= kMgDfMaxTaps) return fmt_err("config: too many target_layer_ids");
+        uint32_t v = 0;
+        MDF_TRY(get_u32(j, ids_ptr + "/" + std::to_string(i), &v));
+        c.target_layer_ids.push_back(v);
+    }
+    if (c.target_layer_ids.empty()) return fmt_err("config: empty / invalid target_layer_ids");
+
+    // Geometry the kernels support.
+    if (!(c.rope_theta > 1.0f) || !std::isfinite(c.rope_theta)) return fmt_err("config: rope_theta must be > 1");
+    if (!(c.rms_norm_eps > 0.0f) || !std::isfinite(c.rms_norm_eps)) return fmt_err("config: rms_norm_eps must be > 0");
+    if (c.num_layers == 0u || c.num_layers > kMgDfMaxLayers) return fmt_err("config: num_hidden_layers out of range");
+    if (c.hidden_size == 0u || c.intermediate_size == 0u || c.vocab_size == 0u) return fmt_err("config: zero dimension");
+    if (c.head_dim != 128u) return err(ErrorCode::Unsupported, "head_dim != 128");
+    if (c.num_kv_heads == 0u || c.num_q_heads == 0u || c.num_q_heads % c.num_kv_heads != 0u)
+        return fmt_err("config: q heads % kv heads != 0");
+    if (c.conv_group_size == 0u || c.hidden_size % c.conv_group_size != 0u) return fmt_err("config: hidden % conv_group != 0");
+    if ((c.hidden_size % 16u) != 0u || (c.intermediate_size % 16u) != 0u) return fmt_err("config: H / I must be % 16");
+    if (c.block_size < 2u || c.block_size > kMgDfMaxBlock) return fmt_err("config: block_size out of range (2..16)");
+    if (c.conv_kernel_size < 1u || c.conv_kernel_size > 2u) return err(ErrorCode::Unsupported, "conv_kernel_size must be 1 or 2");
+    if (c.selector_rank == 0u || c.selector_rank > 256u) return err(ErrorCode::Unsupported, "selector_rank must be 1..256");
+    if (c.selector_top_k != kMgDfTopK) return err(ErrorCode::Unsupported, "selector_top_k != 16");
+    if (c.sliding_window == 0u || c.sliding_window + kMgDfRingSlack > kMgDfRingCap)
+        return err(ErrorCode::Unsupported, "sliding_window must be in 1..2048");
+    if (c.mask_token_id < 0 || uint32_t(c.mask_token_id) >= c.vocab_size) return fmt_err("config: mask_token_id out of vocab");
+    *out = std::move(c);
+    return Status::Ok();
+}
+
+// =====================================================================================================================
+// mg_df_detail: safetensors
+// =====================================================================================================================
+const char* st_dtype_name(StDtype d) noexcept {
+    switch (d) {
+        case StDtype::BF16: return "BF16";
+        case StDtype::U8: return "U8";
+        case StDtype::F8E4M3: return "F8_E4M3";
+        case StDtype::F32: return "F32";
+    }
+    return "?";
+}
+
+std::vector<StSpec> expected_tensors(const MgDFlashConfig& c, uint32_t target_vocab) {
+    const uint64_t H = c.hidden_size, I = c.intermediate_size, hd = c.head_dim;
+    const uint64_t qd = uint64_t(c.num_q_heads) * hd, kvd = uint64_t(c.num_kv_heads) * hd;
+    const uint64_t Kc = c.conv_kernel_size;
+    const uint64_t G  = c.conv_group_size != 0u ? H / c.conv_group_size : 0u;
+    const uint64_t kp = 2u * Kc * G;
+    const uint64_t T  = c.target_layer_ids.size();
+    const uint64_t R  = c.selector_rank;
+    std::vector<StSpec> v;
+    v.reserve(8u + size_t(c.num_layers) * 29u);
+    const auto add = [&](std::string name, StDtype dt, StRole role, StLin lin, uint32_t layer, uint32_t rank, uint64_t d0,
+                         uint64_t d1 = 0, uint64_t d2 = 0, bool min_rows = false) {
+        StSpec s;
+        s.name     = std::move(name);
+        s.dtype    = dt;
+        s.role     = role;
+        s.lin      = lin;
+        s.layer    = layer;
+        s.rank     = rank;
+        s.dims[0]  = d0;
+        s.dims[1]  = d1;
+        s.dims[2]  = d2;
+        s.min_rows = min_rows;
+        v.push_back(std::move(s));
+    };
+    const auto lin = [&](const std::string& stem, StLin l, uint32_t layer, uint64_t n, uint64_t k) {
+        add(stem + ".weight", StDtype::U8, StRole::LinW, l, layer, 2u, n, k / 2u);
+        add(stem + ".weight_scale", StDtype::F8E4M3, StRole::LinScale, l, layer, 2u, n, k / 16u);
+        add(stem + ".weight_scale_2", StDtype::F32, StRole::LinScale2, l, layer, 0u, 0u);
+    };
+    lin("fc", StLin::Fc, 0u, H, T * H);
+    add("hidden_norm.weight", StDtype::BF16, StRole::HiddenNorm, StLin::None, 0u, 1u, H);
+    add("norm.weight", StDtype::BF16, StRole::FinalNorm, StLin::None, 0u, 1u, H);
+    add("candidate_selector.hidden_projection.weight", StDtype::BF16, StRole::SelProj, StLin::None, 0u, 2u, R, H);
+    add("candidate_selector.predecessor_codebook", StDtype::BF16, StRole::PredCb, StLin::None, 0u, 2u, target_vocab, R, 0u,
+        true);
+    add("candidate_selector.successor_codebook", StDtype::BF16, StRole::SuccCb, StLin::None, 0u, 2u, target_vocab, R, 0u,
+        true);
+    for (uint32_t l = 0; l < c.num_layers; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        add(p + "input_layernorm.weight", StDtype::BF16, StRole::Ln1, StLin::None, l, 1u, H);
+        add(p + "post_attention_layernorm.weight", StDtype::BF16, StRole::Ln2, StLin::None, l, 1u, H);
+        add(p + "self_attn.q_norm.weight", StDtype::BF16, StRole::QNorm, StLin::None, l, 1u, hd);
+        add(p + "self_attn.k_norm.weight", StDtype::BF16, StRole::KNorm, StLin::None, l, 1u, hd);
+        lin(p + "self_attn.q_proj", StLin::Q, l, qd, H);
+        lin(p + "self_attn.k_proj", StLin::K, l, kvd, H);
+        lin(p + "self_attn.v_proj", StLin::V, l, kvd, H);
+        lin(p + "self_attn.o_proj", StLin::O, l, H, qd);
+        lin(p + "mlp.gate_proj", StLin::Gate, l, I, H);
+        lin(p + "mlp.up_proj", StLin::Up, l, I, H);
+        lin(p + "mlp.down_proj", StLin::Down, l, H, I);
+        add(p + "attention_conv.base_kernel", StDtype::BF16, StRole::ABase, StLin::None, l, 3u, 2u, Kc, H);
+        add(p + "attention_conv.kernel_projection.weight", StDtype::BF16, StRole::AKp, StLin::None, l, 2u, kp, H);
+        add(p + "mlp_conv.base_kernel", StDtype::BF16, StRole::MBase, StLin::None, l, 3u, 2u, Kc, H);
+        add(p + "mlp_conv.kernel_projection.weight", StDtype::BF16, StRole::MKp, StLin::None, l, 2u, kp, H);
+    }
+    return v;
+}
+
+Status parse_st_prefix(const uint8_t* prefix8, uint64_t file_size, uint64_t* header_len) {
+    if (prefix8 == nullptr || header_len == nullptr) return bad("parse_st_prefix: null argument");
+    if (file_size < 8u) return fmt_err("safetensors: file smaller than the 8-byte header prefix");
+    uint64_t len = 0;
+    for (int i = 7; i >= 0; --i) len = (len << 8) | prefix8[i];  // little endian
+    if (len == 0u) return fmt_err("safetensors: empty header");
+    if (len > kMaxHeaderBytes) return fmt_err("safetensors: header larger than 64 MiB");
+    if (len > file_size - 8u) return fmt_err("safetensors: header length exceeds the file size");
+    *header_len = len;
+    return Status::Ok();
+}
+
+Status validate_st_headers(const std::vector<std::string>& headers, const std::vector<uint64_t>& data_off,
+                           const std::vector<uint64_t>& data_bytes, const std::vector<StSpec>& specs,
+                           std::vector<StLoc>* out) {
+    if (out == nullptr) return bad("validate_st_headers: null out");
+    if (headers.empty() || data_off.size() != headers.size() || data_bytes.size() != headers.size())
+        return bad("validate_st_headers: header / offset lists disagree");
+    if (!format::json_meta_backend_available()) return err(ErrorCode::Unsupported, "JSON backend (simdjson) not built in");
+    std::vector<JsonMeta> js(headers.size());
+    for (size_t f = 0; f < headers.size(); ++f) {
+        MDF_TRY(JsonMeta::parse(headers[f], &js[f]));
+        if (!js[f].is_object("")) return fmt_err("safetensors: header " + std::to_string(f) + " is not a JSON object");
+    }
+    std::vector<StLoc> locs;
+    locs.reserve(specs.size());
+    for (const StSpec& sp : specs) {
+        const std::string what = "safetensors: tensor '" + sp.name + "'";
+        int32_t           file = -1;
+        std::string       base;
+        for (size_t f = 0; f < js.size(); ++f) {
+            for (const char* pre : {"", "model."}) {
+                const std::string p = "/" + json_ptr_escape(std::string(pre) + sp.name);
+                if (!js[f].has(p)) continue;
+                if (file >= 0) return fmt_err(what + " is present more than once");
+                file = static_cast<int32_t>(f);
+                base = p;
+            }
+        }
+        if (file < 0) return fmt_err(what + " missing");
+        const JsonMeta& j = js[size_t(file)];
+        std::string     dtype;
+        if (Status st = j.get_string(base + "/dtype", &dtype); !st.ok()) return fmt_err(what + ": " + st.message);
+        if (dtype != st_dtype_name(sp.dtype)) return fmt_err(what + " is " + dtype + ", expected " + st_dtype_name(sp.dtype));
+        uint64_t dims[4] = {};
+        uint32_t rank    = 0;
+        while (j.has(base + "/shape/" + std::to_string(rank))) {
+            if (rank >= 4u) return fmt_err(what + ": rank > 4");
+            if (Status st = j.get_u64(base + "/shape/" + std::to_string(rank), &dims[rank]); !st.ok())
+                return fmt_err(what + ": bad shape entry");
+            ++rank;
+        }
+        bool ok = false;
+        if (sp.rank == 0u) {
+            ok = rank == 0u || (rank == 1u && dims[0] == 1u);
+        } else if (rank == sp.rank) {
+            ok = true;
+            for (uint32_t d = 0; d < rank; ++d) {
+                ok = ok && ((sp.min_rows && d == 0u) ? dims[d] >= sp.dims[d] : dims[d] == sp.dims[d]) && dims[d] > 0u;
+            }
+        }
+        if (!ok) return fmt_err(what + ": shape mismatch (rank " + std::to_string(rank) + ")");
+        uint64_t numel = 1;
+        for (uint32_t d = 0; d < rank; ++d) {
+            if (mul_ovf(numel, dims[d], &numel)) return fmt_err(what + ": element count overflows");
+        }
+        uint64_t nbytes = 0;
+        if (mul_ovf(numel, st_dtype_bytes(sp.dtype), &nbytes)) return fmt_err(what + ": byte size overflows");
+        if (!j.has(base + "/data_offsets/0") || !j.has(base + "/data_offsets/1") || j.has(base + "/data_offsets/2"))
+            return fmt_err(what + ": data_offsets must be [begin, end]");
+        uint64_t b = 0, e = 0;
+        if (!j.get_u64(base + "/data_offsets/0", &b).ok() || !j.get_u64(base + "/data_offsets/1", &e).ok())
+            return fmt_err(what + ": bad data_offsets");
+        if (b > e) return fmt_err(what + ": data_offsets begin > end");
+        if (e > data_bytes[size_t(file)]) return fmt_err(what + ": data_offsets exceed the data section");
+        if (e - b != nbytes) return fmt_err(what + ": data_offsets span != numel * dtype bytes");
+        StLoc loc;
+        loc.file  = static_cast<uint32_t>(file);
+        loc.begin = data_off[size_t(file)] + b;
+        loc.bytes = nbytes;
+        loc.dim0  = rank > 0u ? dims[0] : 1u;
+        locs.push_back(loc);
+    }
+    // No overlap between required tensors of one file.
+    std::vector<size_t> order(locs.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b2) {
+        return locs[a].file != locs[b2].file ? locs[a].file < locs[b2].file : locs[a].begin < locs[b2].begin;
+    });
+    for (size_t i = 1; i < order.size(); ++i) {
+        const StLoc& p = locs[order[i - 1]];
+        const StLoc& q = locs[order[i]];
+        if (p.file == q.file && q.begin < p.begin + p.bytes) {
+            return fmt_err("safetensors: tensors '" + specs[order[i - 1]].name + "' and '" + specs[order[i]].name +
+                           "' overlap");
+        }
+    }
+    *out = std::move(locs);
+    return Status::Ok();
+}
+
+} // namespace mg_df_detail
+
+// =====================================================================================================================
+// Drafter implementation
+// =====================================================================================================================
+struct MgDFlashDrafter::Impl {
+    // ---- configuration ----
+    MgDFlashConfig  cfg;
+    MgDFlashTarget  tgt;
+    MgDFlashOptions opt;
+    CudaDevice*     dev  = nullptr;
+    bool            graphs = false;
+    bool            suffix = true;
+    bool            use_mma = true;
+    uint32_t        H = 0, Il = 0, Hql = 0, Hkvl = 0, QDl = 0, KVl = 0, G = 0, kp_n = 0, B = 0, T = 0, Hr = 0, V = 0;
+    uint32_t        W = 1, rank = 0;
+    DType           odt = DType::BF16;
+    float           sm_scale = 0.0f;
+    uint64_t        dev_bytes = 0;
+    uint64_t        captures = 0, launches = 0;
+    uint32_t        inst = 0;  // GraphKey::flags instance id
+
+    // ---- weights ----
+    struct Lin {
+        CudaBuffer data, scales;
+        float      s2 = 1.0f;
+        uint32_t   n = 0, k = 0;
+        kn::MgNvfp4Weight w() const noexcept {
+            kn::MgNvfp4Weight x{};
+            x.w            = dptr<const uint8_t>(data);
+            x.s_block      = dptr<const uint8_t>(scales);
+            x.scalar_scale = s2;
+            x.n            = n;
+            x.k            = k;
+            return x;
+        }
+    };
+    struct Layer {
+        CudaBuffer ln1, ln2, q_norm, k_norm, a_base, a_kp, m_base, m_kp;
+        Lin        q, k, v, o, gate, up, down;
+    };
+    std::vector<Layer> layers;
+    Lin                fc;
+    CudaBuffer         hidden_norm, final_norm, sel_proj, pred_cb, succ_cb;
+
+    // ---- workspace ----
+    CudaBuffer x, nrm, cr, dr, q, k, v, qr, attn, o, g, u, hf, partial, logits, top_scr, top_ids, top_vals, tp_send,
+        tp_recv, hp, pack, params, inv_freq, hc, kc, vc;
+    CudaBuffer kv_slab;
+    uint64_t   plane_bytes = 0, slot_bytes = 0;
+    CudaBuffer pin;  // pinned: param ring | selector pack
+    uint32_t   param_ring = 0;
+
+    // ---- per-slot state ----
+    std::vector<mg_df_detail::SlotKv> slots;
+    std::vector<uint8_t>              warm;  // 0 cold, 1 eager warm-up done, 2 captured
+
+    cudaStream_t cs(CudaStream& s) const noexcept { return static_cast<cudaStream_t>(s.raw_stream()); }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // allocation
+    // ---------------------------------------------------------------------------------------------------------------
+    Status alloc(uint64_t bytes, CudaBuffer* out) {
+        const uint64_t b = align_up(std::max<uint64_t>(bytes, 256u), 256u);
+        MDF_TRY(dev->alloc_device(b, 256u, out));
+        dev_bytes += out->size;
+        return Status::Ok();
+    }
+    Status upload(CudaStream& s, const void* src, uint64_t bytes, CudaBuffer* out) {
+        MDF_TRY(alloc(bytes, out));
+        MDF_TRY(s.copy_h2d_async(out->view(0, bytes), src, bytes));
+        return s.synchronize();  // `src` is a pageable temporary
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // loading
+    // ---------------------------------------------------------------------------------------------------------------
+    enum class Shard : uint8_t { Rep, Rows, Cols };
+
+    std::vector<FdGuard>                files;
+    std::vector<mg_df_detail::StSpec>   specs;
+    std::vector<mg_df_detail::StLoc>    locs;
+
+    const mg_df_detail::StLoc* find(const std::string& name) const {
+        for (size_t i = 0; i < specs.size(); ++i) {
+            if (specs[i].name == name) return &locs[i];
+        }
+        return nullptr;
+    }
+    Status read_at(const mg_df_detail::StLoc& l, uint64_t rel, uint64_t n, void* dst) {
+        if (rel + n > l.bytes) return fmt_err("internal: read beyond a tensor");
+        if (!pread_exact(files[l.file].fd, dst, n, l.begin + rel)) return err(ErrorCode::IoError, "short read of a drafter tensor");
+        return Status::Ok();
+    }
+    Status load_bf16(CudaStream& s, const std::string& name, uint64_t bytes, CudaBuffer* out) {
+        const mg_df_detail::StLoc* l = find(name);
+        if (l == nullptr) return fmt_err("internal: tensor '" + name + "' not located");
+        std::vector<uint8_t> h(bytes);
+        MDF_TRY(read_at(*l, 0u, bytes, h.data()));
+        return upload(s, h.data(), bytes, out);
+    }
+    // NVFP4 linear stem -> rank-local block (Rows: output rows split; Cols: K split; Rep: whole).
+    Status load_lin(CudaStream& s, const std::string& stem, uint32_t N, uint32_t K, Shard sh, Lin* out) {
+        const mg_df_detail::StLoc* lw = find(stem + ".weight");
+        const mg_df_detail::StLoc* ls = find(stem + ".weight_scale");
+        const mg_df_detail::StLoc* l2 = find(stem + ".weight_scale_2");
+        if (lw == nullptr || ls == nullptr || l2 == nullptr) return fmt_err("internal: NVFP4 '" + stem + "' not located");
+        float s2 = 0.0f;
+        MDF_TRY(read_at(*l2, 0u, 4u, &s2));
+        if (!std::isfinite(s2) || !(s2 > 0.0f)) return fmt_err(stem + ".weight_scale_2 must be finite and > 0");
+        const uint64_t rb = K / 2u, sb = K / 16u;
+        std::vector<uint8_t> d, sc;
+        uint32_t             n = N, k = K;
+        if (sh == Shard::Rep || W == 1u) {
+            d.resize(uint64_t(N) * rb);
+            sc.resize(uint64_t(N) * sb);
+            MDF_TRY(read_at(*lw, 0u, d.size(), d.data()));
+            MDF_TRY(read_at(*ls, 0u, sc.size(), sc.data()));
+        } else if (sh == Shard::Rows) {
+            n = N / W;
+            const uint64_t r0 = uint64_t(rank) * n;
+            d.resize(uint64_t(n) * rb);
+            sc.resize(uint64_t(n) * sb);
+            MDF_TRY(read_at(*lw, r0 * rb, d.size(), d.data()));
+            MDF_TRY(read_at(*ls, r0 * sb, sc.size(), sc.data()));
+        } else {
+            k = K / W;
+            const uint64_t c0 = uint64_t(rank) * k;
+            std::vector<uint8_t> full(uint64_t(N) * rb);
+            MDF_TRY(read_at(*lw, 0u, full.size(), full.data()));
+            d.resize(uint64_t(N) * (k / 2u));
+            mg_gather_byte_cols(full.data(), N, rb, c0 / 2u, k / 2u, d.data());
+            full.assign(uint64_t(N) * sb, 0u);
+            MDF_TRY(read_at(*ls, 0u, full.size(), full.data()));
+            sc.resize(uint64_t(N) * (k / 16u));
+            mg_gather_byte_cols(full.data(), N, sb, c0 / 16u, k / 16u, sc.data());
+        }
+        MDF_TRY(upload(s, d.data(), d.size(), &out->data));
+        MDF_TRY(upload(s, sc.data(), sc.size(), &out->scales));
+        out->s2 = s2;
+        out->n  = n;
+        out->k  = k;
+        return Status::Ok();
+    }
+
+    Status load(CudaStream& s, const std::string& path) {
+        namespace fs = std::filesystem;
+        graphs  = opt.enable_cuda_graphs && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoGraphsEnv));
+        suffix  = !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoSuffixEnv));
+        use_mma = !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoMmaEnv));
+        inst    = g_next_inst.fetch_add(1u, std::memory_order_relaxed);
+        if (inst > 0xffu) graphs = false;  // key space exhausted: a stale-graph collision must be impossible
+        W       = opt.tp_size;
+        rank    = opt.tp_rank;
+        if (W != 1u && W != 2u) return bad("tp_size must be 1 or 2");
+        if (rank >= W) return bad("tp_rank out of range");
+        if (W > 1u && opt.comm == nullptr) return bad("TP = 2 needs a CollectiveBackend");
+        if (opt.num_slots == 0u || opt.num_slots > 4096u) return bad("num_slots must be in 1..4096");
+
+        // ---- locate config.json + *.safetensors ----
+        std::error_code       ec;
+        const fs::path        pp(path);
+        fs::path              dir;
+        std::vector<fs::path> wfiles;
+        if (fs::is_directory(pp, ec)) {
+            dir = pp;
+            for (const fs::directory_entry& e : fs::directory_iterator(pp, ec)) {
+                if (e.is_regular_file(ec) && e.path().extension() == ".safetensors") wfiles.push_back(e.path());
+            }
+            std::sort(wfiles.begin(), wfiles.end());
+        } else if (fs::is_regular_file(pp, ec) && pp.extension() == ".safetensors") {
+            dir = pp.parent_path();
+            wfiles.push_back(pp);
+        } else {
+            return err(ErrorCode::IoError, "no drafter directory / .safetensors file at: " + path);
+        }
+        if (wfiles.empty()) return err(ErrorCode::IoError, "no *.safetensors in " + dir.string());
+        const fs::path cfgp = dir / "config.json";
+        {
+            FdGuard fd(::open(cfgp.c_str(), O_RDONLY));
+            if (fd.fd < 0) return err(ErrorCode::IoError, "cannot open " + cfgp.string());
+            const off_t sz = ::lseek(fd.fd, 0, SEEK_END);
+            if (sz <= 0 || uint64_t(sz) > kMaxConfigBytes) return fmt_err("config.json empty or too large");
+            std::string text(static_cast<size_t>(sz), '\0');
+            if (!pread_exact(fd.fd, text.data(), uint64_t(sz), 0)) return err(ErrorCode::IoError, "cannot read config.json");
+            MDF_TRY(mg_df_detail::parse_config_json(text, &cfg));
+        }
+
+        // ---- geometry vs target / TP ----
+        V = tgt.vocab_size;
+        if (V == 0u || tgt.embed_w == nullptr || tgt.embed_s == nullptr || tgt.lm_w == nullptr || tgt.lm_s == nullptr ||
+            tgt.taps == nullptr || tgt.taps_rows == 0u || tgt.vocab_local == 0u)
+            return bad("incomplete target views");
+        if (cfg.hidden_size != tgt.hidden_size) return bad("hidden_size mismatch with the target");
+        if (cfg.vocab_size != V) return bad("vocab_size mismatch with the target");
+        if (uint32_t(cfg.mask_token_id) >= V) return bad("mask_token_id outside the target vocab");
+        if (cfg.is_causal) return err(ErrorCode::Unsupported, "causal DFlash-2 blocks are not supported (contract: non-causal)");
+        H    = cfg.hidden_size;
+        B    = cfg.block_size;
+        Hr   = B - 1u;
+        T    = static_cast<uint32_t>(cfg.target_layer_ids.size());
+        G    = H / cfg.conv_group_size;
+        kp_n = 2u * cfg.conv_kernel_size * G;
+        if (cfg.num_q_heads % W != 0u || cfg.num_kv_heads % W != 0u || cfg.intermediate_size % W != 0u ||
+            ((cfg.intermediate_size / W) % 16u) != 0u || ((cfg.num_q_heads / W) * cfg.head_dim) % 16u != 0u)
+            return bad("drafter geometry is not shardable over tp_size");
+        if (H > kn::kMgMaxNormDim) return err(ErrorCode::Unsupported, "hidden_size exceeds the norm kernel limit");
+        if ((kp_n % 16u) != 0u) return err(ErrorCode::Unsupported, "kernel projection rows must be % 16");
+        Hql  = cfg.num_q_heads / W;
+        Hkvl = cfg.num_kv_heads / W;
+        QDl  = Hql * cfg.head_dim;
+        KVl  = Hkvl * cfg.head_dim;
+        Il   = cfg.intermediate_size / W;
+        odt  = W > 1u ? DType::F32 : DType::BF16;
+        sm_scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(cfg.head_dim)));
+
+        // ---- safetensors headers ----
+        std::vector<std::string> headers;
+        std::vector<uint64_t>    doff, dbytes;
+        for (const fs::path& wp : wfiles) {
+            FdGuard fd(::open(wp.c_str(), O_RDONLY));
+            if (fd.fd < 0) return err(ErrorCode::IoError, "cannot open " + wp.string());
+            const off_t fsz = ::lseek(fd.fd, 0, SEEK_END);
+            if (fsz < 8) return fmt_err("safetensors file too small: " + wp.string());
+            uint8_t prefix[8] = {};
+            if (!pread_exact(fd.fd, prefix, 8u, 0u)) return err(ErrorCode::IoError, "cannot read the safetensors prefix");
+            uint64_t hlen = 0;
+            MDF_TRY(mg_df_detail::parse_st_prefix(prefix, uint64_t(fsz), &hlen));
+            std::string header(static_cast<size_t>(hlen), '\0');
+            if (!pread_exact(fd.fd, header.data(), hlen, 8u)) return err(ErrorCode::IoError, "cannot read the safetensors header");
+            headers.push_back(std::move(header));
+            doff.push_back(8u + hlen);
+            dbytes.push_back(uint64_t(fsz) - 8u - hlen);
+            files.push_back(std::move(fd));
+        }
+        specs = mg_df_detail::expected_tensors(cfg, V);
+        MDF_TRY(mg_df_detail::validate_st_headers(headers, doff, dbytes, specs, &locs));
+
+        // ---- budget: weights (upper bound) + KV rings + workspace ----
+        uint64_t est = 0;
+        for (const auto& l : locs) est += l.bytes;
+        plane_bytes = uint64_t(kMgDfRingCap) * KVl * 2u;
+        slot_bytes  = uint64_t(cfg.num_layers) * 2u * plane_bytes;
+        est += slot_bytes * opt.num_slots + (64ull << 20);
+        MDF_TRY(OomGuard::check_budget(est, OomGuard::recommended_os_reserve_bytes(), "muse_glimmer dflash drafter"));
+
+        // ---- weights ----
+        const uint32_t I = cfg.intermediate_size, qd = cfg.num_q_heads * cfg.head_dim, kvd = cfg.num_kv_heads * cfg.head_dim;
+        MDF_TRY(load_lin(s, "fc", H, T * H, Shard::Rep, &fc));
+        MDF_TRY(load_bf16(s, "hidden_norm.weight", uint64_t(H) * 2u, &hidden_norm));
+        MDF_TRY(load_bf16(s, "norm.weight", uint64_t(H) * 2u, &final_norm));
+        MDF_TRY(load_bf16(s, "candidate_selector.hidden_projection.weight", uint64_t(cfg.selector_rank) * H * 2u, &sel_proj));
+        MDF_TRY(load_bf16(s, "candidate_selector.predecessor_codebook", uint64_t(V) * cfg.selector_rank * 2u, &pred_cb));
+        MDF_TRY(load_bf16(s, "candidate_selector.successor_codebook", uint64_t(V) * cfg.selector_rank * 2u, &succ_cb));
+        layers.assign(cfg.num_layers, Layer{});
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            Layer&            L = layers[l];
+            const std::string p = "layers." + std::to_string(l) + ".";
+            MDF_TRY(load_bf16(s, p + "input_layernorm.weight", uint64_t(H) * 2u, &L.ln1));
+            MDF_TRY(load_bf16(s, p + "post_attention_layernorm.weight", uint64_t(H) * 2u, &L.ln2));
+            MDF_TRY(load_bf16(s, p + "self_attn.q_norm.weight", uint64_t(cfg.head_dim) * 2u, &L.q_norm));
+            MDF_TRY(load_bf16(s, p + "self_attn.k_norm.weight", uint64_t(cfg.head_dim) * 2u, &L.k_norm));
+            MDF_TRY(load_lin(s, p + "self_attn.q_proj", qd, H, Shard::Rows, &L.q));
+            MDF_TRY(load_lin(s, p + "self_attn.k_proj", kvd, H, Shard::Rows, &L.k));
+            MDF_TRY(load_lin(s, p + "self_attn.v_proj", kvd, H, Shard::Rows, &L.v));
+            MDF_TRY(load_lin(s, p + "self_attn.o_proj", H, qd, Shard::Cols, &L.o));
+            MDF_TRY(load_lin(s, p + "mlp.gate_proj", I, H, Shard::Rows, &L.gate));
+            MDF_TRY(load_lin(s, p + "mlp.up_proj", I, H, Shard::Rows, &L.up));
+            MDF_TRY(load_lin(s, p + "mlp.down_proj", H, I, Shard::Cols, &L.down));
+            const uint64_t base_b = 2u * uint64_t(cfg.conv_kernel_size) * H * 2u;
+            MDF_TRY(load_bf16(s, p + "attention_conv.base_kernel", base_b, &L.a_base));
+            MDF_TRY(load_bf16(s, p + "attention_conv.kernel_projection.weight", uint64_t(kp_n) * H * 2u, &L.a_kp));
+            MDF_TRY(load_bf16(s, p + "mlp_conv.base_kernel", base_b, &L.m_base));
+            MDF_TRY(load_bf16(s, p + "mlp_conv.kernel_projection.weight", uint64_t(kp_n) * H * 2u, &L.m_kp));
+        }
+        files.clear();
+        specs.clear();
+        locs.clear();
+
+        // ---- workspace ----
+        const uint64_t Bu = B, hb = uint64_t(H) * 2u;
+        MDF_TRY(alloc(Bu * hb, &x));
+        MDF_TRY(alloc(Bu * hb, &nrm));
+        MDF_TRY(alloc(Bu * hb, &cr));
+        MDF_TRY(alloc(Bu * kp_n * 2u, &dr));
+        MDF_TRY(alloc(Bu * QDl * 2u, &q));
+        MDF_TRY(alloc(Bu * KVl * 2u, &k));
+        MDF_TRY(alloc(Bu * KVl * 2u, &v));
+        MDF_TRY(alloc(Bu * QDl * 2u, &qr));
+        MDF_TRY(alloc(Bu * QDl * 2u, &attn));
+        MDF_TRY(alloc(Bu * H * 4u, &o));
+        MDF_TRY(alloc(Bu * Il * 2u, &g));
+        MDF_TRY(alloc(Bu * Il * 2u, &u));
+        MDF_TRY(alloc(Bu * hb, &hf));
+        MDF_TRY(alloc(kn::mg_df_attn_partial_bytes(Hql, B), &partial));
+        MDF_TRY(alloc(uint64_t(Hr) * tgt.vocab_local * 4u, &logits));
+        MDF_TRY(alloc(kn::mg_df_top16_scratch_bytes(Hr), &top_scr));
+        MDF_TRY(alloc(uint64_t(Hr) * kMgDfTopK * 4u, &top_ids));
+        MDF_TRY(alloc(uint64_t(Hr) * kMgDfTopK * 4u, &top_vals));
+        MDF_TRY(alloc(uint64_t(Hr) * kMgDfTopK * 8u, &tp_send));
+        MDF_TRY(alloc(uint64_t(W) * Hr * kMgDfTopK * 8u, &tp_recv));
+        MDF_TRY(alloc(uint64_t(Hr) * cfg.selector_rank * 4u, &hp));
+        MDF_TRY(alloc(uint64_t(kn::kMgDfPackInts) * 4u, &pack));
+        MDF_TRY(alloc(sizeof(kn::MgDfStepParamsDev), &params));
+        MDF_TRY(alloc(uint64_t(kMgDfChunkRows) * hb, &hc));
+        MDF_TRY(alloc(uint64_t(kMgDfChunkRows) * KVl * 2u, &kc));
+        MDF_TRY(alloc(uint64_t(kMgDfChunkRows) * KVl * 2u, &vc));
+        float inv[64] = {};
+        kn::mg_rope_inv_freq_host(cfg.rope_theta, cfg.head_dim, inv);
+        MDF_TRY(upload(s, inv, sizeof(inv), &inv_freq));
+        MDF_TRY(dev->alloc_device(slot_bytes * opt.num_slots, 4096u, &kv_slab));
+        dev_bytes += kv_slab.size;
+        MDF_TRY(s.memset_async(kv_slab.view(0, slot_bytes * opt.num_slots), 0, slot_bytes * opt.num_slots));
+        MDF_TRY(s.memset_async(params.view(0, sizeof(kn::MgDfStepParamsDev)), 0, sizeof(kn::MgDfStepParamsDev)));
+        MDF_TRY(dev->alloc_pinned_mapped(kPinBytes, &pin));
+        std::memset(pin.host_ptr, 0, kPinBytes);
+        MDF_TRY(s.synchronize());
+        slots.assign(opt.num_slots, mg_df_detail::SlotKv{});
+        warm.assign(opt.num_slots, 0u);
+        return Status::Ok();
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // device flow
+    // ---------------------------------------------------------------------------------------------------------------
+    uint16_t* k_ring(uint32_t slot, uint32_t l) const {
+        return dptr<uint16_t>(kv_slab, uint64_t(slot) * slot_bytes + uint64_t(l) * 2u * plane_bytes);
+    }
+    uint16_t* v_ring(uint32_t slot, uint32_t l) const {
+        return dptr<uint16_t>(kv_slab, uint64_t(slot) * slot_bytes + (uint64_t(l) * 2u + 1u) * plane_bytes);
+    }
+    const kn::MgDfStepParamsDev* dparams() const { return dptr<const kn::MgDfStepParamsDev>(params); }
+
+    // BF16 projection (conv kernel projections, selector hidden projection): warp MMA or the exact CUDA-core linear.
+    Status proj(cudaStream_t s, const uint16_t* xin, const CudaBuffer& w, void* out, DType dt, uint32_t rows, uint32_t n) {
+        if (use_mma) return kn::mg_dfm_linear_bf16_mma(s, xin, dptr<const uint16_t>(w), out, dt, rows, n, H);
+        return kn::mg_df_linear_bf16_exact(s, xin, dptr<const uint16_t>(w), out, dt, rows, n, H);
+    }
+    Status allreduce(CudaStream& s, uint32_t rows) {
+        if (W == 1u) return Status::Ok();
+        return opt.comm->all_reduce_f32(o.view(0, uint64_t(rows) * H * 4u), size_t(rows) * H, s);
+    }
+
+    // Block body + head + selector for `slot` (graph-capturable: every per-step scalar lives in `params`).
+    Status body(CudaStream& stream, uint32_t slot) {
+        const cudaStream_t           s   = cs(stream);
+        const kn::MgDfStepParamsDev* dp  = dparams();
+        const float                  eps = cfg.rms_norm_eps;
+        const uint32_t               R   = B;
+        uint16_t* const xp = dptr<uint16_t>(x);
+        uint16_t* const np = dptr<uint16_t>(nrm);
+        uint16_t* const cp = dptr<uint16_t>(cr);
+        uint16_t* const dk = dptr<uint16_t>(dr);
+        uint16_t* const qp = dptr<uint16_t>(q);
+        uint16_t* const kp = dptr<uint16_t>(k);
+        uint16_t* const vp = dptr<uint16_t>(v);
+        uint16_t* const qrp = dptr<uint16_t>(qr);
+        uint16_t* const ap = dptr<uint16_t>(attn);
+        void* const     op = dptr<void>(o);
+        uint16_t* const gp = dptr<uint16_t>(g);
+        uint16_t* const up = dptr<uint16_t>(u);
+        uint16_t* const hp_ = dptr<uint16_t>(hf);
+
+        kn::MgNvfp4Weight emb{};
+        emb.w            = tgt.embed_w;
+        emb.s_block      = tgt.embed_s;
+        emb.scalar_scale = tgt.embed_scale2;
+        emb.n            = V;
+        emb.k            = H;
+        const int32_t* ids = reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(dp) +
+                                                              offsetof(kn::MgDfStepParamsDev, ids));
+        MDF_TRY(kn::mg_embed_nvfp4_exact(s, ids, emb, xp, R, 0, /*apply_embed_norm=*/false, eps));
+        MDF_TRY(kn::mg_rmsnorm_exact(s, xp, dptr<const uint16_t>(layers[0].ln1), np, R, H, eps));
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            const Layer& L    = layers[l];
+            const bool   last = l + 1u == cfg.num_layers;
+            // ---- attention ----
+            MDF_TRY(proj(s, np, L.a_kp, dk, DType::BF16, R, kp_n));
+            MDF_TRY(kn::mg_df_dyn_conv_exact(s, np, DType::BF16, dk, dptr<const uint16_t>(L.a_base), cp, nullptr, R, H,
+                                             cfg.conv_kernel_size, cfg.conv_group_size, 0u));
+            MDF_TRY(kn::mg_nvfp4_gemv_exact(s, cp, L.q.w(), qp, DType::BF16, R));
+            MDF_TRY(kn::mg_nvfp4_gemv_exact(s, cp, L.k.w(), kp, DType::BF16, R));
+            MDF_TRY(kn::mg_nvfp4_gemv_exact(s, cp, L.v.w(), vp, DType::BF16, R));
+            MDF_TRY(kn::mg_df_qk_norm_rope_ring_exact(s, qp, kp, vp, dptr<const uint16_t>(L.q_norm),
+                                                      dptr<const uint16_t>(L.k_norm), dptr<const float>(inv_freq), qrp,
+                                                      k_ring(slot, l), v_ring(slot, l), R, 0u, Hql, Hkvl, kMgDfRingCap,
+                                                      eps, dp, 0));
+            MDF_TRY(kn::mg_df_block_attn_exact(s, qrp, k_ring(slot, l), v_ring(slot, l), ap, dptr<float>(partial),
+                                               partial.size, R, Hql, Hkvl, kMgDfRingCap, cfg.sliding_window,
+                                               cfg.is_causal, dp, 0, sm_scale));
+            MDF_TRY(kn::mg_nvfp4_gemv_exact(s, ap, L.o.w(), op, odt, R));
+            MDF_TRY(allreduce(stream, R));
+            MDF_TRY(kn::mg_df_dyn_conv_exact(s, op, odt, dk, dptr<const uint16_t>(L.a_base), nullptr, xp, R, H,
+                                             cfg.conv_kernel_size, cfg.conv_group_size, 1u));
+            MDF_TRY(kn::mg_rmsnorm_exact(s, xp, dptr<const uint16_t>(L.ln2), np, R, H, eps));
+            // ---- MLP ----
+            MDF_TRY(proj(s, np, L.m_kp, dk, DType::BF16, R, kp_n));
+            MDF_TRY(kn::mg_df_dyn_conv_exact(s, np, DType::BF16, dk, dptr<const uint16_t>(L.m_base), cp, nullptr, R, H,
+                                             cfg.conv_kernel_size, cfg.conv_group_size, 0u));
+            MDF_TRY(kn::mg_nvfp4_gemv_exact(s, cp, L.gate.w(), gp, DType::BF16, R));
+            MDF_TRY(kn::mg_nvfp4_gemv_exact(s, cp, L.up.w(), up, DType::BF16, R));
+            MDF_TRY(kn::mg_swiglu_exact(s, gp, up, gp, R, Il));
+            MDF_TRY(kn::mg_nvfp4_gemv_exact(s, gp, L.down.w(), op, odt, R));
+            MDF_TRY(allreduce(stream, R));
+            MDF_TRY(kn::mg_df_dyn_conv_exact(s, op, odt, dk, dptr<const uint16_t>(L.m_base), nullptr, xp, R, H,
+                                             cfg.conv_kernel_size, cfg.conv_group_size, 1u));
+            if (last) {
+                MDF_TRY(kn::mg_rmsnorm_exact(s, xp, dptr<const uint16_t>(final_norm), hp_, R, H, eps));
+            } else {
+                MDF_TRY(kn::mg_rmsnorm_exact(s, xp, dptr<const uint16_t>(layers[l + 1u].ln1), np, R, H, eps));
+            }
+        }
+        // ---- head over the draft rows 1 .. B - 1 ----
+        const uint16_t* hd = hp_ + H;  // row 1
+        kn::MgNvfp4Weight lm{};
+        lm.w            = tgt.lm_w;
+        lm.s_block      = tgt.lm_s;
+        lm.scalar_scale = tgt.lm_scale2;
+        lm.n            = tgt.vocab_local;
+        lm.k            = H;
+        MDF_TRY(kn::mg_nvfp4_gemv_exact(s, hd, lm, dptr<void>(logits), DType::F32, Hr));
+        const uint64_t ne = uint64_t(Hr) * kMgDfTopK;
+        if (W == 1u) {
+            MDF_TRY(kn::mg_df_top16_exact(s, dptr<const float>(logits), Hr, tgt.vocab_local, 0u,
+                                          static_cast<int32_t>(tgt.vocab_lo), dptr<void>(top_scr), top_scr.size,
+                                          dptr<int32_t>(top_ids), dptr<float>(top_vals)));
+        } else {
+            // local top-16 -> [ids | vals] send block -> all_gather (rank-major) -> merge of W lists.
+            MDF_TRY(kn::mg_df_top16_exact(s, dptr<const float>(logits), Hr, tgt.vocab_local, 0u,
+                                          static_cast<int32_t>(tgt.vocab_lo), dptr<void>(top_scr), top_scr.size,
+                                          dptr<int32_t>(tp_send), dptr<float>(tp_send, ne * 4u)));
+            MDF_TRY(opt.comm->all_gather_bf16(tp_send.view(0, ne * 8u), tp_recv.view(0, uint64_t(W) * ne * 8u),
+                                              size_t(ne) * 4u, stream));
+            MDF_TRY(kn::mg_df_top16_merge_exact(s, dptr<const int32_t>(tp_recv), dptr<const float>(tp_recv, ne * 4u), W,
+                                                2u * ne, Hr, dptr<int32_t>(top_ids), dptr<float>(top_vals)));
+        }
+        MDF_TRY(proj(s, hd, sel_proj, dptr<void>(hp), DType::F32, Hr, cfg.selector_rank));
+        return kn::mg_df_candidate_selector_exact(s, dptr<const float>(hp), dptr<const uint16_t>(pred_cb),
+                                                  dptr<const uint16_t>(succ_cb), dptr<const int32_t>(top_ids),
+                                                  dptr<const float>(top_vals), 0, Hr, V, cfg.selector_rank,
+                                                  tgt.output_multiplier, tgt.final_logit_softcap,
+                                                  dptr<int32_t>(pack), dp);
+    }
+
+    Status upload_params(CudaStream& s, const kn::MgDfStepParamsDev& sp) {
+        uint8_t* const p = static_cast<uint8_t*>(pin.host_ptr) + uint64_t(param_ring++ % kPinParamSlots) * kPinParamBytes;
+        std::memcpy(p, &sp, sizeof(sp));
+        return s.copy_h2d_async(params.view(0, sizeof(sp)), p, sizeof(sp));
+    }
+
+    // One ingest chunk (<= 16 rows): fc -> hidden_norm -> per layer k|v -> k_norm + RoPE -> ring.
+    Status ingest_chunk(CudaStream& stream, uint32_t slot, uint32_t tap_row, uint32_t pos0, uint32_t rows) {
+        const cudaStream_t s   = cs(stream);
+        const float        eps = cfg.rms_norm_eps;
+        const uint16_t*    tx  = tgt.taps + uint64_t(tap_row) * T * H;
+        uint16_t* const    hcp = dptr<uint16_t>(hc);
+        MDF_TRY(kn::mg_nvfp4_gemv_exact(s, tx, fc.w(), hcp, DType::BF16, rows));
+        MDF_TRY(kn::mg_rmsnorm_exact(s, hcp, dptr<const uint16_t>(hidden_norm), hcp, rows, H, eps));
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            const Layer& L = layers[l];
+            MDF_TRY(kn::mg_nvfp4_gemv_exact(s, hcp, L.k.w(), dptr<void>(kc), DType::BF16, rows));
+            MDF_TRY(kn::mg_nvfp4_gemv_exact(s, hcp, L.v.w(), dptr<void>(vc), DType::BF16, rows));
+            MDF_TRY(kn::mg_df_qk_norm_rope_ring_exact(s, nullptr, dptr<const uint16_t>(kc), dptr<const uint16_t>(vc),
+                                                      nullptr, dptr<const uint16_t>(L.k_norm), dptr<const float>(inv_freq),
+                                                      nullptr, k_ring(slot, l), v_ring(slot, l), rows, 0u, 0u, Hkvl,
+                                                      kMgDfRingCap, eps, nullptr, static_cast<int32_t>(pos0)));
+        }
+        return Status::Ok();
+    }
+
+    // Writes tap rows [tap_row0, tap_row0 + n) as positions [pos0, pos0 + n) (rows a later row of the same call would
+    // overwrite are skipped) and commits the slot bookkeeping. Callers checked the precondition.
+    Status ingest_rows(CudaStream& stream, uint32_t slot, uint32_t pos0, uint32_t n, uint32_t tap_row0) {
+        const uint32_t first = mg_df_detail::ingest_first_row(pos0, n);
+        for (uint32_t off = first; off < n; off += kMgDfChunkRows) {
+            const uint32_t c = std::min<uint32_t>(kMgDfChunkRows, n - off);
+            MDF_TRY(ingest_chunk(stream, slot, tap_row0 + off, pos0 + off, c));
+        }
+        mg_df_detail::ingest_commit(&slots[slot], pos0, n);
+        return Status::Ok();
+    }
+};
+
+// =====================================================================================================================
+// Public API
+// =====================================================================================================================
+MgDFlashDrafter::MgDFlashDrafter() : impl_(std::make_unique<Impl>()) {}
+MgDFlashDrafter::~MgDFlashDrafter() = default;
+
+Status MgDFlashDrafter::create(CudaDevice& dev, CudaStream& stream, const std::string& path, const MgDFlashOptions& opts,
+                               const MgDFlashTarget& target, std::unique_ptr<MgDFlashDrafter>* out) {
+    if (out == nullptr) return bad("create: null out");
+    out->reset();
+    std::unique_ptr<MgDFlashDrafter> d(new MgDFlashDrafter());
+    d->impl_->dev = &dev;
+    d->impl_->opt = opts;
+    d->impl_->tgt = target;
+    MDF_TRY(d->impl_->load(stream, path));
+    *out = std::move(d);
+    return Status::Ok();
+}
+
+const MgDFlashConfig& MgDFlashDrafter::config() const noexcept { return impl_->cfg; }
+uint32_t MgDFlashDrafter::num_taps() const noexcept { return impl_->T; }
+uint64_t MgDFlashDrafter::device_bytes() const noexcept { return impl_->dev_bytes; }
+bool     MgDFlashDrafter::graphs_enabled() const noexcept { return impl_->graphs; }
+bool     MgDFlashDrafter::suffix_enabled() const noexcept { return impl_->suffix; }
+uint64_t MgDFlashDrafter::graph_captures() const noexcept { return impl_->captures; }
+uint64_t MgDFlashDrafter::graph_launches() const noexcept { return impl_->launches; }
+
+void MgDFlashDrafter::reset_slot(uint32_t slot) noexcept {
+    if (slot < impl_->slots.size()) impl_->slots[slot] = mg_df_detail::SlotKv{};
+}
+uint32_t MgDFlashDrafter::slot_kv_len(uint32_t slot) const noexcept {
+    return slot < impl_->slots.size() ? impl_->slots[slot].kv_len : 0u;
+}
+Status MgDFlashDrafter::truncate_slot(uint32_t slot, uint32_t new_kv_len) {
+    if (slot >= impl_->slots.size()) return bad("truncate_slot: slot out of range");
+    (void)mg_df_detail::truncate_kv(&impl_->slots[slot], new_kv_len, impl_->cfg.sliding_window);
+    return Status::Ok();
+}
+Status MgDFlashDrafter::skip_to(uint32_t slot, uint32_t pos) {
+    if (slot >= impl_->slots.size()) return bad("skip_to: slot out of range");
+    if (!mg_df_detail::skip_to(&impl_->slots[slot], pos)) return bad("skip_to: position below kv_len");
+    return Status::Ok();
+}
+
+Status MgDFlashDrafter::ingest(CudaStream& stream, uint32_t slot, uint32_t pos0, uint32_t n, uint32_t tap_row0) {
+    Impl& m = *impl_;
+    if (slot >= m.slots.size()) return bad("ingest: slot out of range");
+    if (n == 0u) return Status::Ok();
+    if (uint64_t(tap_row0) + n > m.tgt.taps_rows) return bad("ingest: tap rows beyond the target tap buffer");
+    if (!mg_df_detail::ingest_ok(m.slots[slot], pos0, n, m.cfg.sliding_window))
+        return bad("ingest: pos0 > kv_len (hole), position overflow, or ring lost rows below pos0 (re-ingest from 0)");
+    return m.ingest_rows(stream, slot, pos0, n, tap_row0);
+}
+
+Status MgDFlashDrafter::ingest_append(CudaStream& stream, uint32_t slot, uint32_t pos0, uint32_t n, uint32_t tap_row0) {
+    Impl& m = *impl_;
+    if (slot >= m.slots.size()) return bad("ingest_append: slot out of range");
+    if (n == 0u) return Status::Ok();
+    if (uint64_t(tap_row0) + n > m.tgt.taps_rows) return bad("ingest_append: tap rows beyond the target tap buffer");
+    if (!mg_df_detail::ingest_append_ok(m.slots[slot], pos0, n)) return bad("ingest_append: pos0 != kv_len");
+    return m.ingest_rows(stream, slot, pos0, n, tap_row0);
+}
+
+Status MgDFlashDrafter::propose(CudaStream& stream, uint32_t slot, int32_t anchor_tok, uint32_t anchor_pos, uint32_t k_req,
+                                MgDFlashProposal* out) {
+    Impl& m = *impl_;
+    if (out == nullptr) return bad("propose: null out");
+    *out = MgDFlashProposal{};
+    if (slot >= m.slots.size()) return bad("propose: slot out of range");
+    if (k_req == 0u || k_req > m.Hr) return bad("propose: k_req must be in 1..block_size - 1");
+    if (anchor_tok < 0 || uint32_t(anchor_tok) >= m.V) return bad("propose: anchor token out of vocab");
+    if (uint64_t(anchor_pos) + m.B > 0x7fffffffULL) return bad("propose: anchor_pos out of range");
+    mg_df_detail::SlotKv& st = m.slots[slot];
+    if (!mg_df_detail::propose_ok(st, anchor_pos, m.cfg.sliding_window))
+        return bad("propose: draft KV does not cover the window before anchor_pos");
+
+    kn::MgDfStepParamsDev sp{};
+    sp.anchor_pos = static_cast<int32_t>(anchor_pos);
+    sp.rows       = static_cast<int32_t>(m.B);
+    sp.ids[0]     = anchor_tok;
+    for (uint32_t r = 1; r < kn::kMgDfMaxBlock; ++r) sp.ids[r] = m.cfg.mask_token_id;
+    MDF_TRY(m.upload_params(stream, sp));
+
+    bool ran = false;
+    if (m.graphs) {
+        GraphKey key{};
+        key.step_kind    = static_cast<uint8_t>(kMgDfStepBody);
+        key.rows         = static_cast<uint16_t>(m.B);
+        key.batch_bucket = static_cast<uint16_t>(slot + 1u);
+        key.spec_mode    = static_cast<uint8_t>(SpecMode::DFlash);
+        key.flags        = static_cast<uint8_t>(m.inst & 0xffu);
+        uint8_t& w = m.warm[slot];
+        if (w == 2u && stream.has_graph(key)) {
+            MDF_TRY(stream.launch_graph(key));
+            ++m.launches;
+            ran = true;
+        } else if (w >= 1u) {
+            const Status cs = stream.capture_and_launch(key, [&m, &stream, slot]() { return m.body(stream, slot); });
+            if (cs.ok()) {
+                w = 2u;
+                ++m.captures;
+                ran = true;
+            } else if (m.W > 1u) {
+                return cs;  // TP = 2: the peer is inside the same capture; never fall back asymmetrically
+            } else {
+                m.graphs = false;
+            }
+        } else {
+            w = 1u;  // first use: eager warm-up (lazy kernel setup must not happen inside a capture)
+        }
+    }
+    if (!ran) MDF_TRY(m.body(stream, slot));
+
+    uint8_t* const host = static_cast<uint8_t*>(m.pin.host_ptr) + kPinOutOff;
+    MDF_TRY(stream.copy_d2h_async(host, m.pack.view(0, uint64_t(kn::kMgDfPackInts) * 4u), uint64_t(kn::kMgDfPackInts) * 4u));
+    MDF_TRY(stream.synchronize());
+    mg_df_detail::propose_commit(&st, anchor_pos, m.B);
+
+    int32_t words[kn::kMgDfPackInts];
+    std::memcpy(words, host, sizeof(words));
+    const uint32_t nk = words[0] < 0 ? 0u : std::min<uint32_t>(uint32_t(words[0]), k_req);
+    uint32_t       kk = 0;
+    for (; kk < nk; ++kk) {
+        const int32_t id = words[1u + kk];
+        if (id < 0 || uint32_t(id) >= m.V) break;  // defensive: never propose an out-of-vocab id
+        float pr = 0.0f;
+        std::memcpy(&pr, &words[1u + kn::kMgDfTopK + kk], 4u);
+        out->ids[kk]   = id;
+        out->probs[kk] = pr;
+    }
+    out->k           = kk;
+    out->from_suffix = false;
+    return Status::Ok();
+}
+
+bool MgDFlashDrafter::try_suffix_propose(const std::vector<int32_t>& history, uint32_t k_max, MgDFlashProposal* out) const {
+    return mg_df_detail::suffix_propose(std::span<const int32_t>(history.data(), history.size()), k_max, impl_->cfg.block_size,
+                                        impl_->suffix, out);
+}
+
+} // namespace stator::muse_glimmer

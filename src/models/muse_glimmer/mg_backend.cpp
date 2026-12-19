@@ -97,7 +97,8 @@ public:
             d.tokenizer_dir_candidates.push_back(dir.parent_path().string());
         }
         d.default_spec = SpecMode::Off;
-        d.supported_spec_mask = bit(SpecMode::Off);           // DFlash-2 drafter: Wave 2
+        // DFlash-2 drafter (Muse-Glimmer-1.5-30B-NVFP4-assistant, --spec dflash --dflash-model <dir>, k 1..15).
+        d.supported_spec_mask = bit(SpecMode::Off) | bit(SpecMode::DFlash);
         d.default_kv_dtype = KVDtype::BF16;
         d.supported_kv_mask = bit(KVDtype::BF16);             // FP4_E2M1_G16 is a reserved kernel hook
         d.default_max_model_len = 65536;

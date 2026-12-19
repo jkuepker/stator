@@ -24,9 +24,13 @@
 //   T > 0 / prompt_logprobs: logits = 20 * tanh(logits * 0.19611613513818404 / 20) on the gathered full vocab.
 // AllReduces per token: 2 per layer (o_proj, down_proj) + the vocab merge.
 //
-// Speculative decoding: SpecMode::Off only in v1. The DFlash-2 drafter (Wave 2) attaches through the tap hook
-//   (layers {1, 13, 25, 37, 49}, a no-op while spec is off) and the rows-exact R <= 16 verify pass (exercised today by
-//   MgDebugOptions::verify_rows); spec verify will move mg_swa_kv_write_exact after acceptance (n_commit).
+// Speculative decoding: SpecMode::Off or SpecMode::DFlash (DFlash-2 drafter, mg_dflash.hpp). With DFlash the tap hook
+//   exports the post-layer residual of the drafter's target_layer_ids (+ STATOR_MG_DFLASH_TAP_OFFSET) interleaved as
+//   [rows, T * D]. One speculative step = drafter propose (k <= 15) -> ONE rows-exact verify pass of R = k + 1 rows
+//   whose SWA K / V go to per-layer step buffers (deferred commit: rings untouched) -> greedy acceptance (T = 0) or
+//   exact Mode B rejection sampling (T > 0, k <= 7) -> per-token emit with the --spec off stop / cancel / length rules
+//   -> commit pass writing ONLY the emitted rows into the SWA rings (mg_swa_kv_write_exact n_commit) -> drafter ingest
+//   of those rows' taps. Verify / commit passes are CUDA graphs keyed (step 2 | 3, R, slot), refreshed by one H2D.
 //
 // CUDA graphs: every exact pass is captured per (slot, R, head kind); positions / extents / token ids live in ONE
 //   device MgStepMetaDev + ids block refreshed by a single async H2D before cudaGraphLaunch (zero recapture).
@@ -59,6 +63,7 @@ struct MgDebugOptions {
     uint32_t keep_logits          = 0;  // 1: record the full softcapped logits of the first generated token
     uint32_t verify_rows          = 0;  // > 0: run the last `verify_rows` (<= 16) prompt rows as ONE exact pass
     uint32_t record_prompt_logits = 0;  // 1 (with token_by_token): softcapped logits of every prompt row
+    uint32_t use_spec             = 0;  // 1: generate with DFlash-2 speculative steps (engine in SpecMode::DFlash)
 };
 static_assert(std::is_trivially_copyable_v<MgDebugOptions>, "MgDebugOptions travels as raw bytes to TP rank 1");
 
@@ -67,6 +72,9 @@ struct MgDebugResult {
     std::vector<float>   first_logits;   // [V] softcapped logits that produced tokens[0] (keep_logits)
     std::vector<float>   verify_logits;  // [verify_rows, V] softcapped logits of the verify pass rows
     std::vector<float>   prompt_logits;  // [P, V] softcapped logits of every prompt row (record_prompt_logits)
+    uint64_t             spec_drafts       = 0;  // use_spec: verify passes with >= 1 draft token
+    uint64_t             spec_draft_tokens = 0;  // use_spec: draft tokens proposed
+    uint64_t             spec_accepted     = 0;  // use_spec: draft tokens accepted
 };
 
 struct MgEngineReport {
@@ -80,6 +88,10 @@ struct MgEngineReport {
     bool     cuda_graphs_on = false;
     uint64_t graph_captures = 0;
     uint64_t graph_launches = 0;
+    uint32_t spec_k         = 0;  // DFlash-2 max draft length (1..15; 0 when off)
+    uint64_t dflash_bytes   = 0;  // drafter device bytes (weights + KV rings + workspace)
+    uint64_t dflash_graph_captures = 0;
+    uint64_t dflash_graph_launches = 0;
 };
 
 class MuseGlimmerEngine final : public Engine {
