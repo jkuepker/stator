@@ -58,6 +58,16 @@
 //       quantized by the SAME per-block code as (A). => BITWISE identical to the unfused mg_rmsnorm_exact /
 //       mg_centered_rmsnorm_exact / mg_centered_rmsnorm_res_add_exact launch followed by
 //       mg_nvfp4_prefill_mxf4_quant_rows (scratch, h_inout and the optional BF16 x copy).
+//   (A'') Fused elementwise gate + quantizer (ONE launch; the gated BF16 activation never round-trips DRAM unless asked):
+//       mg_swiglu_mxf4_quant_rows / mg_attn_gate_mxf4_quant_rows -> mg_nvfp4_mxf4_glu_quant_kernel<op, T, threads,
+//       blocks/thread> (the SAME 5 register-resident (threads, blocks/thread) variants as (A), k <= kMgMxf4MaxRegK:
+//       TP=2 I_local 9984, TP=1 I 19968, QD_local 2048, TP=1 QD 4096). Per element, EXACTLY mg_exact.cu:
+//         sig(g)  = div.rn(1, add.rn(1, expf(-g)))   (libdevice __nv_expf == what the strict TU's expf lowers to)
+//         swiglu  = bf16_rne(mul.rn(mul.rn(g, sig(g)), u))      attn_gate = bf16_rne(mul.rn(attn, sig(g)))
+//       then the per-row amax / s_row / per-block code of (A) on the BF16 bits held in registers (ONE DRAM read of
+//       both inputs). => BITWISE == mg_swiglu_exact / mg_attn_gate_exact followed by mg_nvfp4_prefill_mxf4_quant_rows
+//       (scratch incl. padded rows, and the optional BF16 copy). In-place use (bf16_out == gate / up / attn / g, as
+//       the unfused graph does) is supported: every element is read before it is written by the same thread.
 //   (C) mg_nvfp4_prefill_cublaslt_cached: exact NVFP4 -> BF16 weight dequant tile + cuBLASLt BF16 x BF16 -> FP32
 //       matmul (alpha = scalar_scale) — the SAME math as mg_nvfp4_gemm_prefill (mg_mma.cu), but the matmul descriptors,
 //       layouts and heuristic algo are cached per (handle, device, shape, ld, dtype, alignment, workspace) in a
@@ -249,6 +259,15 @@ constexpr bool mg_mxf4_norm_quant_k_ok(uint32_t k) noexcept {
     return k >= kMgMxf4KAlign && k % kMgMxf4KAlign == 0u && k <= kMgMxf4MaxNormK;
 }
 
+// Row-width requirement of the fused gate + quant launchers (A''): 64 <= k <= kMgMxf4MaxRegK, k % 64 == 0.
+constexpr bool mg_mxf4_glu_quant_k_ok(uint32_t k) noexcept {
+    return k >= kMgMxf4KAlign && k % kMgMxf4KAlign == 0u && k <= kMgMxf4MaxRegK;
+}
+static_assert(mg_mxf4_glu_quant_k_ok(kMgInterSize) && mg_mxf4_glu_quant_k_ok(kMgInterSize / 2u),
+              "SwiGLU rows (TP=1 I 19968 / TP=2 I_local 9984) must take the fused 1-pass path");
+static_assert(mg_mxf4_glu_quant_k_ok(32u * kMgHeadDim) && mg_mxf4_glu_quant_k_ok(16u * kMgHeadDim),
+              "attn-gate rows (TP=1 QD 4096 / TP=2 QD_local 2048) must take the fused 1-pass path");
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Launchers (CUDA-Graph capture safe: no allocation, no sync, no host read of device memory; arguments validated on
 // the host BEFORE any launch — a rejected call enqueues NOTHING. rows == 0 => Ok no-op.)
@@ -330,6 +349,29 @@ inline Status mg_post_norm_res_add_next_norm_mxf4_quant_rows(cudaStream_t stream
                                                      scratch_bytes, out, x_bf16_out);
 }
 
+// ---- (A'') fused elementwise gate + quant (ONE launch each; dense rows: inputs / bf16_out row stride k) ------------
+// SwiGLU + quant: v[r, c] = bf16((g * (1 / (1 + expf(-g)))) * u), g = float(gate[r, c]), u = float(up[r, c]);
+//   *out = mg_nvfp4_prefill_mxf4_quant_rows(v, rows, k, terms); bf16_out (optional, may be nullptr) = v.
+//   == mg_swiglu_exact(gate, up -> v) + mg_nvfp4_prefill_mxf4_quant_rows(v) — BITWISE (scratch and bf16_out).
+// Attention gate + quant: v[r, c] = bf16(float(attn[r, c]) * (1 / (1 + expf(-float(g[r, c]))))), same contract;
+//   == mg_attn_gate_exact(attn, g -> v) + mg_nvfp4_prefill_mxf4_quant_rows(v) — BITWISE.
+// Inputs BF16 [rows, k], 16-byte aligned. bf16_out BF16 [rows, k], 16-byte aligned; it may be EXACTLY equal to either
+// input (in-place) but must not partially overlap one. scratch >= mg_nvfp4_prefill_mxf4_layout(rows, k, terms).total,
+// 16 B aligned, disjoint from both inputs and bf16_out. Padded rows never touch bf16_out. Callers latch
+// mg_prefill_fused_quant_enabled() (STATOR_NO_MG_PREFILL_FUSED_QUANT) and fall back to the unfused pair on false or on
+// Unsupported (bitwise same results).
+//   InvalidArgument: null out / inputs / scratch, terms not 1 | 2, rows > kMgMaxPrefillRows, scratch too small /
+//                    misaligned, bf16_out misaligned, scratch overlapping an input / bf16_out, bf16_out partially
+//                    overlapping an input.
+//   Unsupported    : !mg_mxf4_glu_quant_k_ok(k) (k > kMgMxf4MaxRegK: use the unfused pair => wide quantizer),
+//                    inputs not 16-byte aligned, device < sm_120.
+Status mg_swiglu_mxf4_quant_rows(cudaStream_t stream, const uint16_t* gate_bf16, const uint16_t* up_bf16, uint32_t rows,
+                                 uint32_t k, uint32_t terms, void* scratch, uint64_t scratch_bytes, MgMxf4Rows* out,
+                                 uint16_t* bf16_out = nullptr);
+Status mg_attn_gate_mxf4_quant_rows(cudaStream_t stream, const uint16_t* attn_bf16, const uint16_t* g_bf16,
+                                    uint32_t rows, uint32_t k, uint32_t terms, void* scratch, uint64_t scratch_bytes,
+                                    MgMxf4Rows* out, uint16_t* bf16_out = nullptr);
+
 // Convenience: quant_rows + gemm (2 launches). Prefer quantizing once and calling the GEMM per projection.
 Status mg_nvfp4_prefill_mxf4(cudaStream_t stream, const uint16_t* x_bf16, const MgNvfp4Weight& w, void* out,
                              DType out_dtype, uint32_t rows, uint32_t terms, void* scratch, uint64_t scratch_bytes,
@@ -354,9 +396,9 @@ Status mg_nvfp4_prefill_cublaslt_cached(cudaStream_t stream, void* cublaslt_hand
 void mg_nvfp4_prefill_cublaslt_cache_stats(uint64_t* hits, uint64_t* misses, uint64_t* entries) noexcept;
 
 // Test-only resource audit over every instantiated kernel of mg_prefill_mxf4.cu (2 x 5 register-resident quantizers +
-// 2 wide quantizers + 3 x 2 x 2 GEMMs + 1 dequant + 2 x 2 x 2 fused norm + quant = 33): max localSizeBytes (must be 0),
-// max numRegs, number of kernels inspected.
-inline constexpr uint32_t kMgMxf4NumKernels = 33;
+// 2 wide quantizers + 3 x 2 x 2 GEMMs + 1 dequant + 2 x 2 x 2 fused norm + quant + 2 ops x 2 T x 5 fused gate + quant
+// = 53): max localSizeBytes (must be 0), max numRegs, number of kernels inspected.
+inline constexpr uint32_t kMgMxf4NumKernels = 53;
 Status mg_prefill_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
 
 }  // namespace stator::muse_glimmer::kernels
