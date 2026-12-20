@@ -11,6 +11,10 @@
 //   * Wave G5b hybrid_v2 (R = 31: no / echo-only grafts == comb31_v2 bit for bit; graft => core #2 i0..5 +
 //     continuations i0..2 + 6 graft nodes, accept through the graft; depth cap 15 + tail refill; k = 10 chain extension;
 //     comb64 v1 at R = 16 / 64; invalid arguments), STATOR_MG_HYBRID_TREE_V2 flags
+//   * Wave G6b adaptive32 (R = 31: p = 0.25 exact layout with #2 -> #1 -> #1 / #2 -> #2 / #3 -> #1 and k = 5 < 15, accept
+//     through #2 -> #1 -> #1; p = 0.96 depth-15 chain; graft => spine + core #2 i0..3 + 6 graft nodes; draft-echo graft
+//     adopted by the chain (k = 15); echo-only grafts == no-graft tree; R = 15 ignores grafts; invalid arguments),
+//     STATOR_MG_ADAPTIVE_TREE32 flags
 //   * greedy acceptance: full main-chain hit (n_emit k + 1), reject -> alternate hit, reject -> alternate miss, stop
 //     token in the middle of the chain / on an alternate, remaining (max_tokens) truncation, remaining 0, commit image
 //   * mg_tree_key_range / mg_tree_ancestor_at spot checks, rollback flag
@@ -492,6 +496,190 @@ void cpu_build_tests() {
         report(rej, "hybrid_v2 invalid arguments rejected (out untouched); hist_pos + 15 fits with grafts");
     }
     {
+        // Wave G6b adaptive32 (spine 4 + one expected-gain queue + <= 6 graft nodes) at R = 31, k = 15.
+        int32_t draft[kMgTreeMaxDraft] = {};
+        int32_t a1[kMgTreeMaxDraft]    = {};
+        int32_t a2[kMgTreeMaxDraft]    = {};
+        int32_t a3[kMgTreeMaxDraft]    = {};
+        float   lo[kMgTreeMaxDraft]    = {};
+        float   hi[kMgTreeMaxDraft]    = {};
+        for (uint32_t i = 0; i < kMgTreeMaxDraft; ++i) {
+            draft[i] = int32_t(1000 + i);
+            a1[i]    = int32_t(2000 + i);
+            a2[i]    = int32_t(3000 + i);
+            a3[i]    = int32_t(4000 + i);
+            lo[i]    = 0.25f;
+            hi[i]    = 0.96f;
+        }
+        auto topo_ok = [](const MgSpecTree& t) {
+            bool ok = t.n_nodes >= 1u && t.max_depth == t.k && t.n_alt == t.n_nodes - 1u - t.k && t.k <= 15u;
+            for (uint32_t c = 1; ok && c < t.n_nodes; ++c) {
+                ok = t.parent[c] >= 0 && t.parent[c] < int32_t(c) && t.depth[c] == t.depth[t.parent[c]] + 1 &&
+                     t.depth[c] <= int32_t(t.k) && t.ancestor_mask[c] == (t.ancestor_mask[t.parent[c]] | (1ull << c));
+                for (uint32_t d = 1; ok && d < c; ++d) ok = !(t.parent[d] == t.parent[c] && t.ids[d] == t.ids[c]);
+            }
+            return ok;
+        };
+        auto same = [](const MgSpecTree& x, const MgSpecTree& y) {
+            return x.n_nodes == y.n_nodes && x.k == y.k && x.n_alt == y.n_alt && x.max_depth == y.max_depth &&
+                   std::memcmp(&x.meta, &y.meta, sizeof(MgTreeMetaDev)) == 0 &&
+                   std::memcmp(x.parent, y.parent, sizeof(x.parent)) == 0 &&
+                   std::memcmp(x.alt_of, y.alt_of, sizeof(x.alt_of)) == 0 &&
+                   std::memcmp(x.prob, y.prob, sizeof(x.prob)) == 0;
+        };
+        mg::MgTreeBuildOptions o;
+        o.max_nodes = 31u;
+        auto spine_ok = [&](const MgSpecTree& t) {
+            bool ok = true;
+            for (uint32_t i = 0; ok && i < mg::kMgAdaptiveMinSpine; ++i)
+                ok = t.parent[i + 1u] == int32_t(i) && t.ids[i + 1u] == draft[i];
+            return ok;
+        };
+
+        // (a) uncertain (p = 0.25, #2 prior 0.5 * miss): scores are exact binary fractions =>
+        //   5 #2 i0 | 6 #3 i0 | 7 #4 i0 | 8 #2 i1 | 9 #2->#2 i0 | 10 #2->#1 i0 | 11 #3 i1 | 12 #3->#1 i0 | 13 #4 i1 |
+        //   14 #2 i2 | 15 #2->#2 i1 | 16 #2->#1 i1 | 17 #2->#1->#1 i0 | 18 #3 i2 | 19 #3->#1 i1 | 20 #4 i2 | 21 #2 i3 |
+        //   22 #2->#2 i2 | 23 #2->#1 i2 | 24 draft[4] | 25 #2->#1->#1 i1 | 26 #3 i3 | 27 #3->#1 i2 | 28 #4 i3 |
+        //   29 #2 i4 (sibling of 24) | 30 #2->#2 i3 => max depth 5: the deep chain 6 .. 15 traded for shallow branches.
+        //   Ties (#4 i0 / #2 i1, #4 i1 / #2 i2, #4 i2 / #2 i3, #4 i3 / #2 i4) break by the shallower depth.
+        MgSpecTree   u{};
+        const Status su = mg::mg_tree_build_adaptive32(5, draft, kMgTreeMaxDraft, lo, a1, nullptr, a2, a3, nullptr, 0,
+                                                       3000, &u, o);
+        bool ok = su.ok() && u.n_nodes == 31u && u.k == 5u && u.max_depth == 5u && u.n_alt == 25u && topo_ok(u) &&
+                  spine_ok(u);
+        struct Want {
+            uint32_t node;
+            int32_t  parent, id, alt_of;
+        };
+        const Want wu[] = {
+            {5, 0, a1[0], 0},         {6, 0, a2[0], 0},         {7, 0, a3[0], 0},        {8, 1, a1[1], 1},
+            {9, 5, a1[1], -1},        {10, 5, draft[1], -1},    {11, 1, a2[1], 1},       {12, 6, draft[1], -1},
+            {13, 1, a3[1], 1},        {14, 2, a1[2], 2},        {15, 8, a1[2], -1},      {16, 8, draft[2], -1},
+            {17, 10, draft[2], -1},   {18, 2, a2[2], 2},        {19, 11, draft[2], -1},  {20, 2, a3[2], 2},
+            {21, 3, a1[3], 3},        {22, 14, a1[3], -1},      {23, 14, draft[3], -1},  {24, 4, draft[4], -1},
+            {25, 16, draft[3], -1},   {26, 3, a2[3], 3},        {27, 18, draft[3], -1},  {28, 3, a3[3], 3},
+            {29, 4, a1[4], 4},        {30, 21, a1[4], -1},
+        };
+        for (const Want& w : wu)
+            ok = ok && u.parent[w.node] == w.parent && u.ids[w.node] == w.id && u.alt_of[w.node] == w.alt_of;
+        for (uint32_t c = 6; ok && c < u.n_nodes; ++c) ok = u.prob[c] <= u.prob[c - 1u];  // queue order
+        report(ok, "adaptive32 p = 0.25: #2 / #3 / #4 + #2->#1 + #2->#1->#1 + #2->#2 + #3->#1 replace the deep chain "
+                   "(k = 5 < 15, 31 nodes, exact layout)");
+        int32_t tgt[kMgTreeMaxNodes] = {};
+        for (uint32_t c = 0; c < kMgTreeMaxNodes; ++c) tgt[c] = -9;
+        tgt[0]  = a1[0];     // reject draft[0], take #2 (node 5)
+        tgt[5]  = draft[1];  // #2 -> #1 (node 10)
+        tgt[10] = draft[2];  // #2 -> #1 -> #1 (node 17)
+        tgt[17] = 77;        // bonus
+        MgTreeAccept   acc;
+        const uint32_t ne = mg::mg_tree_accept_greedy(u, tgt, 100, &acc, nullptr, 0);
+        report(ne == 4u && acc.path_nodes[1] == 5 && acc.path_nodes[2] == 10 && acc.path_nodes[3] == 17 &&
+                   acc.out_ids[3] == 77,
+               "adaptive32 accept: #2 -> #1 -> #1 -> bonus = 4 tokens (comb31_v2 stops after 3)");
+
+        // (b) confident (p = 0.96): the full depth-15 chain first (nodes 1 .. 15), then hedges (#2 i0 at 16)
+        MgSpecTree   c{};
+        const Status sc = mg::mg_tree_build_adaptive32(5, draft, kMgTreeMaxDraft, hi, a1, nullptr, a2, a3, nullptr, 0,
+                                                       3000, &c, o);
+        ok = sc.ok() && c.n_nodes == 31u && c.k == 15u && c.max_depth == 15u && c.n_alt == 15u && topo_ok(c);
+        for (uint32_t i = 0; ok && i < kMgTreeMaxDraft; ++i)
+            ok = c.parent[i + 1u] == int32_t(i) && c.ids[i + 1u] == draft[i] && c.alt_of[i + 1u] == -1;
+        ok = ok && c.parent[16] == 0 && c.ids[16] == a1[0] && c.alt_of[16] == 0;
+        report(ok, "adaptive32 p = 0.96: deep main chain to depth 15 (nodes 1 .. 15), hedges after it");
+        for (uint32_t i = 0; i < kMgTreeMaxNodes; ++i) tgt[i] = i < kMgTreeMaxDraft ? draft[i] : -9;
+        tgt[15] = 88;
+        report(mg::mg_tree_accept_greedy(c, tgt, 100, &acc, nullptr, 0) == 16u && acc.out_ids[15] == 88,
+               "adaptive32 p = 0.96 accept: full chain + bonus = 16 tokens");
+        MgSpecTree nul{};  // probs == nullptr => prior 0.78 for every depth (still a valid tree)
+        report(mg::mg_tree_build_adaptive32(5, draft, kMgTreeMaxDraft, nullptr, a1, nullptr, a2, a3, nullptr, 0, 3000,
+                                            &nul, o)
+                       .ok() &&
+                   nul.n_nodes == 31u && topo_ok(nul) && spine_ok(nul),
+               "adaptive32 probs == nullptr => prior model, 31 nodes");
+
+        // (c) grafts at p = 0.25: core = spine + #2 i0..3 (5 .. 8), 6 graft nodes 9 .. 14 (5000 .. 5005 below node 2),
+        // the queue fills 15 .. 30 (core #2 hedges adopted, no slot burned).
+        const int32_t gid[10] = {draft[0], draft[1], 5000, 5001, 5002, 5003, 5004, 5005, 5006, 5007};
+        const mg::MgSuffixGraft gb[1] = {{0, gid, 10}};
+        MgSpecTree   g{};
+        const Status sg = mg::mg_tree_build_adaptive32(5, draft, kMgTreeMaxDraft, lo, a1, nullptr, a2, a3, gb, 1, 3000,
+                                                       &g, o);
+        ok = sg.ok() && g.n_nodes == 31u && g.k == 8u && topo_ok(g) && spine_ok(g);
+        for (uint32_t i = 0; ok && i < 4u; ++i)
+            ok = g.parent[5u + i] == int32_t(i) && g.ids[5u + i] == a1[i] && g.alt_of[5u + i] == int32_t(i);
+        for (uint32_t j = 0; ok && j < 6u; ++j)
+            ok = g.ids[9u + j] == 5000 + int32_t(j) && g.parent[9u + j] == (j == 0u ? 2 : int32_t(8u + j)) &&
+                 g.depth[9u + j] == int32_t(3u + j) && g.alt_of[9u + j] == -1 && g.prob[9u + j] == 1.0f;
+        ok = ok && g.parent[15] == 0 && g.ids[15] == a2[0] && g.ids[30] == draft[4] && g.parent[30] == 4;
+        report(ok, "adaptive32 graft: spine + core #2 i0..3 @5, 6 graft nodes @9 (budget 6), queue fills 15 .. 30");
+        // confident + a graft retracing the whole draft: the graft lays draft[4 .. 9], the queue adopts them => k = 15
+        const mg::MgSuffixGraft gd[1] = {{0, draft, kMgTreeMaxDraft}};
+        MgSpecTree   d{};
+        const Status sd = mg::mg_tree_build_adaptive32(5, draft, kMgTreeMaxDraft, hi, a1, nullptr, a2, a3, gd, 1, 3000,
+                                                       &d, o);
+        for (uint32_t i = 0; i < kMgTreeMaxNodes; ++i) tgt[i] = -9;
+        {
+            int32_t cur = 0;  // follow the draft chain through the tree
+            for (uint32_t i = 0; i < kMgTreeMaxDraft && cur >= 0; ++i) {
+                tgt[cur]     = draft[i];
+                int32_t next = -1;
+                for (uint32_t x = 1; x < d.n_nodes; ++x)
+                    if (d.parent[x] == cur && d.ids[x] == draft[i]) next = int32_t(x);
+                cur = next;
+            }
+            if (cur >= 0) tgt[cur] = 99;
+        }
+        report(sd.ok() && d.n_nodes == 31u && d.k == 15u && topo_ok(d) &&
+                   mg::mg_tree_accept_greedy(d, tgt, 100, &acc, nullptr, 0) == 16u && acc.out_ids[15] == 99,
+               "adaptive32 p = 0.96 + graft echoing the draft: chain nodes adopted, still depth 15 (16 tokens)");
+        // echo-only grafts (spine / core #2 / out-of-vocab / below an unplaced chain node) => no-graft tree bit for bit
+        const int32_t echo[3] = {a1[0], 999999, 6000};
+        const mg::MgSuffixGraft ge[3] = {{0, draft, 4}, {0, echo, 3}, {6, gid, 3}};
+        MgSpecTree   e{};
+        const Status se = mg::mg_tree_build_adaptive32(5, draft, kMgTreeMaxDraft, lo, a1, nullptr, a2, a3, ge, 3, 3000,
+                                                       &e, o);
+        report(se.ok() && same(e, u), "adaptive32 echo-only grafts == the no-graft tree bit for bit");
+        // R = 15 (< kMgAdaptiveGraftMinNodes, k = 10): grafts ignored
+        mg::MgTreeBuildOptions o15 = o;
+        o15.max_nodes              = 15u;
+        MgSpecTree x15{}, y15{};
+        int32_t    sd10[10];
+        for (uint32_t i = 0; i < 10u; ++i) sd10[i] = draft[i];
+        report(mg::mg_tree_build_adaptive32(5, sd10, 10, lo, a1, nullptr, a2, a3, gb, 1, 3000, &x15, o15).ok() &&
+                   mg::mg_tree_build_adaptive32(5, sd10, 10, lo, a1, nullptr, a2, a3, nullptr, 0, 3000, &y15, o15).ok() &&
+                   same(x15, y15) && x15.n_nodes == 15u,
+               "adaptive32 R = 15: grafts ignored");
+
+        // (d) invalid arguments => InvalidArgument, out untouched
+        MgSpecTree w{};
+        w.n_nodes = 77u;
+        const mg::MgSuffixGraft g5[5] = {gb[0], gb[0], gb[0], gb[0], gb[0]};
+        mg::MgTreeBuildOptions  o65 = o;
+        o65.max_nodes               = 65u;
+        mg::MgTreeBuildOptions o0   = o;
+        o0.vocab                    = 0u;
+        auto inv = [&](const Status& s) { return s.code == ErrorCode::InvalidArgument; };
+        constexpr uint32_t K = kMgTreeMaxDraft;
+        bool rej = inv(mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, g5, 5, 3000, &w, o)) &&
+                   inv(mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, nullptr, 1, 3000, &w, o)) &&
+                   inv(mg::mg_tree_build_adaptive32(5, draft, 16, lo, a1, nullptr, a2, a3, gb, 1, 3000, &w, o)) &&
+                   inv(mg::mg_tree_build_adaptive32(5, nullptr, 3, lo, a1, nullptr, a2, a3, gb, 1, 3000, &w, o)) &&
+                   inv(mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, gb, 1, 3000, &w, o65)) &&
+                   inv(mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, gb, 1, 3000, &w, o0)) &&
+                   inv(mg::mg_tree_build_adaptive32(-1, draft, K, lo, a1, nullptr, a2, a3, gb, 1, 3000, &w, o)) &&
+                   inv(mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, gb, 1, -1, &w, o)) &&
+                   inv(mg::mg_tree_build_adaptive32(5, draft, 3, lo, a1, nullptr, a2, a3, gb, 1, INT32_MAX - 14, &w, o)) &&
+                   inv(mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, gb, 1, 3000, nullptr, o)) &&
+                   w.n_nodes == 77u;
+        mg::MgTreeBuildOptions o3 = o;
+        o3.max_nodes              = 3u;  // < 1 + k
+        rej = rej && inv(mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, nullptr, 0, 3000, &w, o3)) &&
+              w.n_nodes == 77u &&
+              mg::mg_tree_build_adaptive32(5, draft, 3, lo, a1, nullptr, a2, a3, gb, 1, INT32_MAX - 15, &w, o).ok() &&
+              mg::mg_tree_build_adaptive32(5, draft, 3, lo, a1, nullptr, a2, a3, nullptr, 0, INT32_MAX - 3, &w, o).ok();
+        report(rej, "adaptive32 invalid arguments rejected (out untouched); hist_pos + 15 fits with grafts");
+    }
+    {
         int32_t draft[6]  = {1, 2, 3, 4, 5, 6};
         int32_t none[6]   = {-1, -1, -1, -1, -1, -1};
         MgSpecTree   a{}, b{};
@@ -712,6 +900,30 @@ void cpu_helper_tests() {
                std::strcmp(mg::kMgNoHybridTreeV2Env, "STATOR_NO_MG_HYBRID_TREE_V2") == 0,
            "hybrid_v2 default OFF, STATOR_MG_HYBRID_TREE_V2=1 opt-in (independent of STATOR_MG_HYBRID_TREE), "
            "STATOR_NO_MG_HYBRID_TREE_V2=1 kill switch wins");
+
+    ::unsetenv(mg::kMgAdaptiveTree32Env);
+    ::unsetenv(mg::kMgNoAdaptiveTree32Env);
+    ::unsetenv(mg::kMgHybridTreeV2Env);
+    const bool a_def_off = !mg::mg_adaptive_tree32_enabled();
+    ::setenv(mg::kMgHybridTreeV2Env, "1", 1);  // hybrid_v2's opt-in does not enable adaptive32 (and vice versa)
+    const bool a_indep = !mg::mg_adaptive_tree32_enabled();
+    ::unsetenv(mg::kMgHybridTreeV2Env);
+    ::setenv(mg::kMgAdaptiveTree32Env, "0", 1);
+    const bool a_zero_off = !mg::mg_adaptive_tree32_enabled();
+    ::setenv(mg::kMgAdaptiveTree32Env, "1", 1);
+    const bool a_opt_in = mg::mg_adaptive_tree32_enabled() && !mg::mg_hybrid_tree_v2_enabled();
+    ::setenv(mg::kMgNoAdaptiveTree32Env, "0", 1);
+    const bool a_kill0 = mg::mg_adaptive_tree32_enabled();
+    ::setenv(mg::kMgNoAdaptiveTree32Env, "1", 1);
+    const bool a_killed = !mg::mg_adaptive_tree32_enabled();
+    ::unsetenv(mg::kMgAdaptiveTree32Env);
+    const bool a_kill_only = !mg::mg_adaptive_tree32_enabled();
+    ::unsetenv(mg::kMgNoAdaptiveTree32Env);
+    report(a_def_off && a_indep && a_zero_off && a_opt_in && a_kill0 && a_killed && a_kill_only &&
+               std::strcmp(mg::kMgAdaptiveTree32Env, "STATOR_MG_ADAPTIVE_TREE32") == 0 &&
+               std::strcmp(mg::kMgNoAdaptiveTree32Env, "STATOR_NO_MG_ADAPTIVE_TREE32") == 0,
+           "adaptive32 default OFF, STATOR_MG_ADAPTIVE_TREE32=1 opt-in (independent of STATOR_MG_HYBRID_TREE_V2), "
+           "STATOR_NO_MG_ADAPTIVE_TREE32=1 kill switch wins");
 }
 
 // =====================================================================================================================

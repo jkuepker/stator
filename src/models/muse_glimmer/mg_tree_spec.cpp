@@ -179,6 +179,10 @@ bool mg_hybrid_tree_v2_enabled() noexcept {
     return !env_flag_unset(kMgHybridTreeV2Env) && env_flag_unset(kMgNoHybridTreeV2Env);
 }
 
+bool mg_adaptive_tree32_enabled() noexcept {
+    return !env_flag_unset(kMgAdaptiveTree32Env) && env_flag_unset(kMgNoAdaptiveTree32Env);
+}
+
 bool mg_comb31_v2_enabled() noexcept { return !env_flag_unset(kMgComb31V2Env) && env_flag_unset(kMgNoComb31V2Env); }
 
 bool mg_comb31_v2_latched() noexcept {
@@ -613,6 +617,184 @@ Status mg_tree_build_hybrid_v2(int32_t anchor, const int32_t* draft, uint32_t k,
     // ---- the rest of comb31_v2 into the unused tail slots (dedup'd against graft nodes)
     n = comb_v2_fill(&t, n, cap, kHybridV2Tail, uint32_t(std::size(kHybridV2Tail)), h2_idx, draft, k, alt1, alt2, alt3,
                      opt.vocab);
+
+    uint32_t md = 0;
+    for (uint32_t c = 0; c < n; ++c) md = std::max<uint32_t>(md, uint32_t(t.depth[c]));
+    t.k         = md;
+    t.max_depth = md;
+    t.n_alt     = n - 1u - md;
+    finish_tree(&t, n);
+    *out = t;
+    return Status::Ok();
+}
+
+namespace {
+
+// adaptive32 candidate tiers (Wave G6b); the enum order is the tie-break after score and depth. Separate from HybridKind
+// on purpose: hybrid64's tie-break order must not change.
+enum AdaptiveKind : uint8_t { kAMain = 0, kAH2 = 1, kAC21 = 2, kAC211 = 3, kAC22 = 4, kAH3 = 5, kAC31 = 6, kAH4 = 7 };
+constexpr uint32_t kAdaptiveKinds    = 8;
+constexpr double   kAdaptiveC21      = 0.75;  // #2 -> #1:        S2 * p(i+1) * 0.75
+constexpr double   kAdaptiveC211     = 0.80;  // #2 -> #1 -> #1:  S21 * p(i+2) * 0.80 (== S2 * p(i+1) * p(i+2) * 0.60)
+constexpr double   kAdaptiveC22      = 0.65;  // #2 -> #2:        S2 * a2(i+1) * 0.65
+constexpr double   kAdaptiveC31      = 0.70;  // #3 -> #1:        S3 * p(i+1) * 0.70
+static_assert(kAdaptiveC21 > 0.0 && kAdaptiveC21 <= 1.0 && kAdaptiveC211 > 0.0 && kAdaptiveC211 <= 1.0 &&
+                  kAdaptiveC22 > 0.0 && kAdaptiveC22 <= 1.0 && kAdaptiveC31 > 0.0 && kAdaptiveC31 <= 1.0,
+              "adaptive32 continuation factors in (0, 1] => child score <= parent score");
+
+}  // namespace
+
+Status mg_tree_build_adaptive32(int32_t anchor, const int32_t* draft, uint32_t k, const float* probs, const int32_t* alt1,
+                                const float* alt1_probs, const int32_t* alt2, const int32_t* alt3,
+                                const MgSuffixGraft* grafts, uint32_t n_grafts, int32_t hist_pos, MgSpecTree* out,
+                                const MgTreeBuildOptions& opt) {
+    if (out == nullptr) return bad("out == nullptr");
+    if (k > kMgTreeMaxDraft) return bad("k > 15");
+    if (k > 0u && draft == nullptr) return bad("draft == nullptr with k > 0");
+    if (opt.vocab == 0u) return bad("vocab == 0");
+    if (!in_vocab(anchor, opt.vocab)) return bad("anchor id outside [0, vocab)");
+    for (uint32_t i = 0; i < k; ++i)
+        if (!in_vocab(draft[i], opt.vocab)) return bad("draft id outside [0, vocab)");
+    if (n_grafts > kMgMaxSuffixGrafts) return bad("n_grafts > 4");
+    if (n_grafts > 0u && grafts == nullptr) return bad("grafts == nullptr with n_grafts > 0");
+    if (hist_pos < 0) return bad("hist_pos < 0");
+    if (int64_t(hist_pos) + int64_t(n_grafts > 0u ? kMgAdaptiveMaxDepth : k) > int64_t(INT32_MAX))
+        return bad("hist_pos + depth overflows int32");
+    if (opt.max_nodes < 1u + k || opt.max_nodes > kMgTreeMaxNodes) return bad("max_nodes outside [1 + k, 64]");
+
+    const uint32_t cap = opt.max_nodes;
+    const uint32_t s   = k < kMgAdaptiveMinSpine ? k : kMgAdaptiveMinSpine;
+
+    // ---- per-depth probability model (== mg_tree_build_hybrid64)
+    double p_main[kMgTreeMaxDraft] = {};
+    double surv[kMgTreeMaxDraft]   = {};
+    double a2[kMgTreeMaxDraft]     = {};
+    double a3[kMgTreeMaxDraft]     = {};
+    double a4[kMgTreeMaxDraft]     = {};
+    double run                     = 1.0;
+    for (uint32_t i = 0; i < k; ++i) {
+        double p = kHybridPriorMain;
+        if (probs != nullptr && !std::isnan(probs[i])) p = clamp01(double(probs[i]));
+        p_main[i] = p;
+        surv[i]   = run;
+        run *= p;
+        const double miss = 1.0 - p;
+        double       q2   = 0.5 * miss;
+        if (alt1_probs != nullptr && !std::isnan(alt1_probs[i])) q2 = clamp01(double(alt1_probs[i]));
+        const double rem = std::max(miss - q2, 0.25 * miss);
+        a2[i]            = q2;
+        a3[i]            = 0.5 * rem;
+        a4[i]            = 0.25 * rem;
+    }
+
+    // ---- ranked candidates. A child's score is its parent's (computed) score times a factor in [0, 1] — float
+    // rounding is monotone, so child <= parent exactly — and it is one level deeper => the order places every parent
+    // first (the placement loop still skips a child whose parent never landed).
+    HybridCand cand[kAdaptiveKinds * kMgTreeMaxDraft];
+    uint32_t   nc   = 0;
+    auto       push = [&](double score, uint32_t depth, AdaptiveKind kind, uint32_t i, int32_t id) {
+        if (!(score > 0.0)) return;
+        cand[nc++] = HybridCand{score, depth, uint8_t(kind), uint8_t(i), id};
+    };
+    const auto hedge_ok = [&](const int32_t* a, uint32_t i) {
+        return a != nullptr && in_vocab(a[i], opt.vocab) && a[i] != draft[i];
+    };
+    for (uint32_t i = 0; i < k; ++i) {
+        if (i >= s) push(surv[i], i + 1u, kAMain, i, draft[i]);
+        if (hedge_ok(alt1, i)) {
+            const double s2 = surv[i] * a2[i];
+            push(s2, i + 1u, kAH2, i, alt1[i]);
+            if (i + 1u < k) {
+                const double s21 = s2 * (p_main[i + 1u] * kAdaptiveC21);
+                push(s21, i + 2u, kAC21, i, draft[i + 1u]);
+                if (i + 2u < k) push(s21 * (p_main[i + 2u] * kAdaptiveC211), i + 3u, kAC211, i, draft[i + 2u]);
+                if (hedge_ok(alt1, i + 1u)) push(s2 * (a2[i + 1u] * kAdaptiveC22), i + 2u, kAC22, i, alt1[i + 1u]);
+            }
+        }
+        if (hedge_ok(alt2, i)) {
+            const double s3 = surv[i] * a3[i];
+            push(s3, i + 1u, kAH3, i, alt2[i]);
+            if (i + 1u < k) push(s3 * (p_main[i + 1u] * kAdaptiveC31), i + 2u, kAC31, i, draft[i + 1u]);
+        }
+        if (hedge_ok(alt3, i)) push(surv[i] * a4[i], i + 1u, kAH4, i, alt3[i]);
+    }
+    std::sort(cand, cand + nc, hybrid_before);
+
+    // ---- assembly. graft_phase: core #2 hedges (i < s) + grafts before the queue; returns the graft node count.
+    MgSpecTree t{};
+    // Node index tables (-1 = none; reset by assemble): chain[d] = the #1 token node at depth d (chain[0] = anchor),
+    // h2[i] / c21[i] / h3[i] = the #2 hedge / #2 -> #1 / #3 hedge node of chain index i.
+    int32_t    chain[kMgTreeMaxDraft + 1u] = {};
+    int32_t    h2[kMgTreeMaxDraft]         = {};
+    int32_t    c21[kMgTreeMaxDraft]        = {};
+    int32_t    h3[kMgTreeMaxDraft]         = {};
+    uint32_t   n = 0;
+    // Places candidate x (parent from the index tables); an existing same-token child of the parent is adopted.
+    auto place = [&](const HybridCand& x, uint32_t limit) {
+        int32_t parent = -1;
+        switch (x.kind) {
+            case kAC21:
+            case kAC22: parent = h2[x.i]; break;
+            case kAC211: parent = c21[x.i]; break;
+            case kAC31: parent = h3[x.i]; break;
+            default: parent = chain[x.i]; break;  // deep chain / #2 / #3 / #4 hedges hang below chain(i)
+        }
+        if (parent < 0) return;  // its parent was dropped (budget) / never placed
+        int32_t node = find_child(t, n, parent, x.id);
+        if (node < 0) {
+            if (n >= limit) return;
+            const bool hedge = x.kind == kAH2 || x.kind == kAH3 || x.kind == kAH4;
+            add_node(&t, n, parent, x.id, hedge ? int32_t(x.i) : -1, float(x.score));
+            node = int32_t(n++);
+        }
+        if (x.kind == kAMain) chain[x.i + 1u] = node;
+        if (x.kind == kAH2) h2[x.i] = node;
+        if (x.kind == kAC21) c21[x.i] = node;
+        if (x.kind == kAH3) h3[x.i] = node;
+    };
+    auto assemble = [&](bool graft_phase) -> uint32_t {
+        t          = MgSpecTree{};
+        t.hist_pos = hist_pos;
+        for (int32_t& x : chain) x = -1;
+        for (uint32_t i = 0; i < kMgTreeMaxDraft; ++i) h2[i] = c21[i] = h3[i] = -1;
+        add_node(&t, 0u, -1, anchor, -1, 1.0f);
+        chain[0] = 0;
+        for (uint32_t i = 0; i < s; ++i) {
+            add_node(&t, i + 1u, int32_t(i), draft[i], -1, 1.0f);
+            chain[i + 1u] = int32_t(i + 1u);
+        }
+        n                 = 1u + s;
+        uint32_t n_graft = 0;
+        if (graft_phase) {
+            for (uint32_t c = 0; c < nc; ++c)
+                if (cand[c].kind == kAH2 && uint32_t(cand[c].i) < s) place(cand[c], cap);
+            const uint32_t room = cap - n;
+            const uint32_t gcap = n + (room < kMgAdaptiveGraftCap ? room : kMgAdaptiveGraftCap);
+            for (uint32_t g = 0; g < n_grafts && n < gcap; ++g) {
+                const MgSuffixGraft& sg = grafts[g];
+                if (sg.ids == nullptr || sg.len == 0u || sg.match_depth < 0 || uint32_t(sg.match_depth) > k) continue;
+                int32_t cur = chain[sg.match_depth];
+                if (cur < 0) continue;  // deeper than the spine: not placed yet
+                for (uint32_t j = 0; j < sg.len; ++j) {
+                    const int32_t id = sg.ids[j];
+                    if (!in_vocab(id, opt.vocab)) break;
+                    const int32_t existing = find_child(t, n, cur, id);
+                    if (existing >= 0) {
+                        cur = existing;
+                        continue;
+                    }
+                    if (n >= gcap || t.depth[cur] >= int32_t(kMgAdaptiveMaxDepth)) break;
+                    add_node(&t, n, cur, id, -1, 1.0f);
+                    cur = int32_t(n++);
+                    ++n_graft;
+                }
+            }
+        }
+        for (uint32_t c = 0; c < nc && n < cap; ++c) place(cand[c], cap);
+        return n_graft;
+    };
+    const bool want_grafts = n_grafts > 0u && cap >= kMgAdaptiveGraftMinNodes;
+    if (assemble(want_grafts) == 0u && want_grafts) assemble(false);  // no graft node landed => the no-graft tree
 
     uint32_t md = 0;
     for (uint32_t c = 0; c < n; ++c) md = std::max<uint32_t>(md, uint32_t(t.depth[c]));
