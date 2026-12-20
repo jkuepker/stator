@@ -131,7 +131,7 @@
 //   ST_ROCE_FP8_LOCAL_DEV      : 1 (default) the FP8 stage mirrors its wire rows into RoceKernelParams::local_fp8 and
 //                                the FP8 combine reads its own row from there; 0 ignores local_fp8 (stage_send path).
 #ifndef ST_ROCE_FP8_STAGE_MAX_CTAS
-#  define ST_ROCE_FP8_STAGE_MAX_CTAS kRoceFp8StageCtas
+#  define ST_ROCE_FP8_STAGE_MAX_CTAS 12u
 #endif
 #ifndef ST_ROCE_FP8_LOCAL_DEV
 #  define ST_ROCE_FP8_LOCAL_DEV 1
@@ -1390,19 +1390,19 @@ __device__ __forceinline__ void st_roce_fp8_res_norm_row(const RoceResNormParams
     uint4           pc[kRoceFp8Chunks];
     uint32_t        lsw[kRoceFp8Chunks];
     uint32_t        psw[kRoceFp8Chunks];
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t leader = lane & ~7u;
 #pragma unroll
     for (uint32_t u = 0u; u < kRoceFp8Chunks; ++u) {
-        const uint32_t v = threadIdx.x + u * kRoceResNormThreads;
-        lc[u]            = make_uint4(0u, 0u, 0u, 0u);
-        pc[u]            = make_uint4(0u, 0u, 0u, 0u);
-        lsw[u]           = 0u;
-        psw[u]           = 0u;
-        if (v < nv) {
-            lc[u]  = st_roce_ld_cg(lc4 + v);
-            pc[u]  = st_roce_ld_cv(pc4 + v);
-            lsw[u] = st_roce_ld_cg(ls + (v >> 3));
-            psw[u] = st_roce_ld_cv(ps + (v >> 3));
-        }
+        const uint32_t v  = threadIdx.x + u * kRoceResNormThreads;
+        const bool     ok = v < nv;
+        lc[u]             = ok ? st_roce_ld_cg(lc4 + v) : make_uint4(0u, 0u, 0u, 0u);
+        pc[u]             = ok ? st_roce_ld_cv(pc4 + v) : make_uint4(0u, 0u, 0u, 0u);
+        // One lane per 8-lane 128-group loads the scale word (8x fewer uncached .cv PCIe reads), then broadcasts.
+        uint32_t l_one = (ok && (lane & 7u) == 0u) ? st_roce_ld_cg(ls + (v >> 3)) : 0u;
+        uint32_t p_one = (ok && (lane & 7u) == 0u) ? st_roce_ld_cv(ps + (v >> 3)) : 0u;
+        lsw[u]         = __shfl_sync(0xFFFFFFFFu, l_one, leader);
+        psw[u]         = __shfl_sync(0xFFFFFFFFu, p_one, leader);
     }
 #pragma unroll
     for (uint32_t u = 0u; u < kRoceFp8Chunks; ++u) {
