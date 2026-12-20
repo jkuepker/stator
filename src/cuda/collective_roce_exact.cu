@@ -1192,7 +1192,7 @@ __global__ void st_roce_combine_res_norm_multi_exact(RoceKernelParams p, RoceRes
 //                so the padding overlaps the network round trip instead of serializing ~T * d / 2 B x (128 - R) rows
 //                of stores behind it on one SM. Skipped (like CTA 0) when the communicator is already dead at entry.
 template <uint32_t kTerms>
-__launch_bounds__(kRoceResNormThreads)
+__launch_bounds__(kRoceResNormThreads, 2)
 __global__ void st_roce_allreduce_bf16_res_norm_mxf4_exact(RoceKernelParams p, RoceResNormParams rn,
                                                            RoceResNormMxf4Params mx) {
     static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
