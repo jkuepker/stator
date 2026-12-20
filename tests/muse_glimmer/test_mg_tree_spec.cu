@@ -14,7 +14,9 @@
 //   * Wave G6b adaptive32 (R = 31: p = 0.25 exact layout with #2 -> #1 -> #1 / #2 -> #2 / #3 -> #1 and k = 5 < 15, accept
 //     through #2 -> #1 -> #1; p = 0.96 depth-15 chain; graft => spine + core #2 i0..3 + 6 graft nodes; draft-echo graft
 //     adopted by the chain (k = 15); echo-only grafts == no-graft tree; R = 15 ignores grafts; invalid arguments),
-//     STATOR_MG_ADAPTIVE_TREE32 flags
+//     STATOR_MG_ADAPTIVE_TREE32 flags; Wave G7b knobs (explicit defaults == G6b, exact_chain_gain R = 31 / 32 layouts,
+//     sharp_cont promotions, min_spine = 2, graft_cap = 0 / 2 + out_graft_nodes, out-of-range knobs rejected,
+//     parent.score >= child.score), mg_adaptive_parse_knob / STATOR_MG_ADAP_* environment reader
 //   * greedy acceptance: full main-chain hit (n_emit k + 1), reject -> alternate hit, reject -> alternate miss, stop
 //     token in the middle of the chain / on an alternate, remaining (max_tokens) truncation, remaining 0, commit image
 //   * mg_tree_key_range / mg_tree_ancestor_at spot checks, rollback flag
@@ -678,6 +680,136 @@ void cpu_build_tests() {
               mg::mg_tree_build_adaptive32(5, draft, 3, lo, a1, nullptr, a2, a3, gb, 1, INT32_MAX - 15, &w, o).ok() &&
               mg::mg_tree_build_adaptive32(5, draft, 3, lo, a1, nullptr, a2, a3, nullptr, 0, INT32_MAX - 3, &w, o).ok();
         report(rej, "adaptive32 invalid arguments rejected (out untouched); hist_pos + 15 fits with grafts");
+
+        // ---- Wave G7b knobs (MgTreeBuildOptions::adaptive). p = 0.25: scores in units of 4^-4 (exact binary fractions
+        // for every tie): H2(i) 96 / 4^i, H3 48, H4 24, C21 18, C22 23.4, C31 8.4, C211 3.6 (sharp: C21 21.6, C22 28.8,
+        // C31 10.2, C211 4.86), deep chain draft[4] 1.0 (exact: 0.25).
+        auto mono = [](const MgSpecTree& t) {  // parent.score >= child.score on every edge (anchor / spine 1.0f)
+            bool ok = true;
+            for (uint32_t x = 1; ok && x < t.n_nodes; ++x) ok = t.prob[t.parent[x]] >= t.prob[x];
+            return ok;
+        };
+        auto has_node = [](const MgSpecTree& t, int32_t parent, int32_t id) {
+            for (uint32_t x = 1; x < t.n_nodes; ++x)
+                if (t.parent[x] == parent && t.ids[x] == id) return int32_t(x);
+            return -1;
+        };
+        // (e) explicit default knobs == the G6b trees bit for bit (+ out_graft_nodes)
+        {
+            mg::MgTreeBuildOptions od = o;
+            od.adaptive               = mg::MgAdaptiveTreeParams{};
+            MgSpecTree x{}, y{};
+            uint32_t   gx = 77u, gy = 77u;
+            report(mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, nullptr, 0, 3000, &x, od, &gx).ok() &&
+                       mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, gb, 1, 3000, &y, od, &gy).ok() &&
+                       same(x, u) && same(y, g) && gx == 0u && gy == 6u && mono(u),
+                   "adaptive32 default knobs == G6b bit for bit; out_graft_nodes 0 / 6");
+        }
+        // (f) exact_chain_gain: draft[4] scores surv(4) * p(4) = 0.25 units (was 1.0) => at R = 31 it drops out (nodes
+        //     5 .. 23 unchanged, 24 .. 29 = the G6b nodes 25 .. 30, node 30 = #2 -> #1 of i3 (0.28125)); at R = 32 it is
+        //     node 31 with prob 4^-5.
+        {
+            mg::MgTreeBuildOptions ox = o;
+            ox.adaptive.exact_chain_gain = true;
+            MgSpecTree x{};
+            const Status sx = mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, nullptr, 0, 3000, &x, ox);
+            bool ok = sx.ok() && x.n_nodes == 31u && x.k == 5u && topo_ok(x) && spine_ok(x) && mono(x) &&
+                      has_node(x, 4, draft[4]) < 0;
+            for (uint32_t c = 5; ok && c < 24u; ++c)
+                ok = x.parent[c] == u.parent[c] && x.ids[c] == u.ids[c] && x.alt_of[c] == u.alt_of[c] && x.prob[c] == u.prob[c];
+            for (uint32_t c = 24; ok && c < 30u; ++c)
+                ok = x.ids[c] == u.ids[c + 1u] && x.alt_of[c] == u.alt_of[c + 1u] && x.prob[c] == u.prob[c + 1u];
+            ok = ok && x.parent[24] == 16 && x.parent[25] == 3 && x.parent[26] == 18 && x.parent[27] == 3 &&
+                 x.parent[28] == 4 && x.parent[29] == 21;
+            ok = ok && x.parent[30] == 21 && x.ids[30] == draft[4] && x.alt_of[30] == -1;
+            for (uint32_t c = 6; ok && c < x.n_nodes; ++c) ok = x.prob[c] <= x.prob[c - 1u];
+            report(ok, "adaptive32 exact_chain_gain p = 0.25: draft[4] (0.25 units) ranks below #2 -> #1 i3, R = 31 layout");
+            mg::MgTreeBuildOptions ox32 = ox;
+            ox32.max_nodes              = 32u;
+            MgSpecTree x32{};
+            ok = mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, nullptr, 0, 3000, &x32, ox32).ok() &&
+                 x32.n_nodes == 32u && topo_ok(x32) && mono(x32) && x32.parent[31] == 4 && x32.ids[31] == draft[4] &&
+                 x32.prob[31] == 0.0009765625f;
+            for (uint32_t c = 0; ok && c < 31u; ++c) ok = x32.parent[c] == x.parent[c] && x32.ids[c] == x.ids[c];
+            report(ok, "adaptive32 exact_chain_gain R = 32: draft[4] = node 31, prob 4^-5 (its own acceptance)");
+            // confident steps keep the full chain (every chain node still outranks every hedge)
+            MgSpecTree xc{};
+            ok = mg::mg_tree_build_adaptive32(5, draft, K, hi, a1, nullptr, a2, a3, nullptr, 0, 3000, &xc, ox).ok() &&
+                 xc.n_nodes == 31u && xc.k == 15u && topo_ok(xc) && mono(xc);
+            for (uint32_t i = 0; ok && i < kMgTreeMaxDraft; ++i) ok = xc.parent[i + 1u] == int32_t(i) && xc.ids[i + 1u] == draft[i];
+            report(ok, "adaptive32 exact_chain_gain p = 0.96: full depth-15 chain, parent.score >= child.score");
+        }
+        // (g) sharp_cont: #2 -> #2 i0 (28.8) now outranks #4 i0 (24): 5 #2 i0 | 6 #3 i0 | 7 #2->#2 i0 | 8 #4 i0 |
+        //     9 #2 i1 | 10 #2->#1 i0 | ... 17 #2->#1->#1 i0 | ... 25 draft[4]; k = 5.
+        {
+            mg::MgTreeBuildOptions os = o;
+            os.adaptive.sharp_cont    = true;
+            MgSpecTree x{};
+            const Status sx = mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, nullptr, 0, 3000, &x, os);
+            bool ok = sx.ok() && x.n_nodes == 31u && x.k == 5u && topo_ok(x) && spine_ok(x) && mono(x);
+            struct Want {
+                uint32_t node;
+                int32_t  parent, id, alt_of;
+            };
+            const Want ws[] = {
+                {5, 0, a1[0], 0},      {6, 0, a2[0], 0},         {7, 5, a1[1], -1},        {8, 0, a3[0], 0},
+                {9, 1, a1[1], 1},      {10, 5, draft[1], -1},    {17, 10, draft[2], -1},   {25, 4, draft[4], -1},
+            };
+            for (const Want& w : ws)
+                ok = ok && x.parent[w.node] == w.parent && x.ids[w.node] == w.id && x.alt_of[w.node] == w.alt_of;
+            for (uint32_t c = 6; ok && c < x.n_nodes; ++c) ok = x.prob[c] <= x.prob[c - 1u];
+            // #2 -> #1 -> #1 = 0.90 * 0.90 = 0.81 of S2 * p(1) * p(2): node 17 vs its #2 hedge (node 5)
+            ok = ok && x.prob[17] == float(double(u.prob[5]) * (0.25 * 0.90) * (0.25 * 0.90)) && x.prob[17] < x.prob[10] &&
+                 x.prob[10] < x.prob[5];
+            report(ok, "adaptive32 sharp_cont p = 0.25: #2->#2 / #2->#1 / #2->#1->#1 promoted (0.80 / 0.90 / 0.81)");
+        }
+        // (h) min_spine = 2: only draft[0 .. 1] are fixed; draft[2] joins the queue (16 units, after #2->#1 i0 = 18)
+        {
+            mg::MgTreeBuildOptions o2 = o;
+            o2.adaptive.min_spine     = 2u;
+            MgSpecTree x{};
+            bool ok = mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, nullptr, 0, 3000, &x, o2).ok() &&
+                      x.n_nodes == 31u && topo_ok(x) && mono(x) && x.parent[1] == 0 && x.ids[1] == draft[0] &&
+                      x.parent[2] == 1 && x.ids[2] == draft[1] && x.parent[3] == 0 && x.ids[3] == a1[0] &&
+                      x.parent[9] == 2 && x.ids[9] == draft[2] && x.alt_of[9] == -1 && x.prob[9] == 0.0625f;
+            MgSpecTree xc{};  // confident: same chain shape, but draft[2 .. 3] now carry their queue scores
+            ok = ok && mg::mg_tree_build_adaptive32(5, draft, K, hi, a1, nullptr, a2, a3, nullptr, 0, 3000, &xc, o2).ok() &&
+                 xc.k == 15u && topo_ok(xc) && mono(xc) && xc.prob[1] == 1.0f && xc.prob[2] == 1.0f &&
+                 xc.prob[3] < 1.0f && xc.prob[4] < xc.prob[3];
+            for (uint32_t i = 0; ok && i < kMgTreeMaxDraft; ++i) ok = xc.parent[i + 1u] == int32_t(i) && xc.ids[i + 1u] == draft[i];
+            report(ok, "adaptive32 min_spine = 2: spine draft[0 .. 1], draft[2] ranked by the queue (node 9 at p = 0.25)");
+        }
+        // (i) graft_cap: 0 => the no-graft tree bit for bit (out 0); 2 => exactly 2 graft nodes (5000 / 5001 @ 9 / 10)
+        {
+            mg::MgTreeBuildOptions og = o;
+            og.adaptive.graft_cap     = 0u;
+            MgSpecTree x{};
+            uint32_t   gx = 77u;
+            bool ok = mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, gb, 1, 3000, &x, og, &gx).ok() &&
+                      same(x, u) && gx == 0u;
+            og.adaptive.graft_cap = 2u;
+            MgSpecTree y{};
+            uint32_t   gy = 77u;
+            ok = ok && mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, gb, 1, 3000, &y, og, &gy).ok() &&
+                 gy == 2u && y.n_nodes == 31u && topo_ok(y) && spine_ok(y) && y.ids[9] == 5000 && y.parent[9] == 2 &&
+                 y.ids[10] == 5001 && y.parent[10] == 9 && has_node(y, 10, 5002) < 0 && y.prob[9] == 1.0f;
+            report(ok, "adaptive32 graft_cap = 0 => no-graft tree bit for bit; graft_cap = 2 => 2 graft nodes");
+        }
+        // (j) knobs out of range => InvalidArgument, out / out_graft_nodes untouched; the range ends are accepted
+        {
+            MgSpecTree x{};
+            x.n_nodes = 77u;
+            uint32_t gx = 55u;
+            auto with = [&](uint32_t spine, uint32_t gcap) {
+                mg::MgTreeBuildOptions ov = o;
+                ov.adaptive.min_spine     = spine;
+                ov.adaptive.graft_cap     = gcap;
+                return mg::mg_tree_build_adaptive32(5, draft, K, lo, a1, nullptr, a2, a3, gb, 1, 3000, &x, ov, &gx);
+            };
+            bool ok = inv(with(0u, 6u)) && inv(with(16u, 6u)) && inv(with(4u, 17u)) && x.n_nodes == 77u && gx == 55u;
+            ok = ok && with(1u, 0u).ok() && with(15u, 16u).ok() && x.n_nodes == 31u && topo_ok(x);
+            report(ok, "adaptive32 knobs: min_spine 0 / 16, graft_cap 17 rejected (out untouched); 1 / 15 / 0 / 16 ok");
+        }
     }
     {
         int32_t draft[6]  = {1, 2, 3, 4, 5, 6};
@@ -924,6 +1056,47 @@ void cpu_helper_tests() {
                std::strcmp(mg::kMgNoAdaptiveTree32Env, "STATOR_NO_MG_ADAPTIVE_TREE32") == 0,
            "adaptive32 default OFF, STATOR_MG_ADAPTIVE_TREE32=1 opt-in (independent of STATOR_MG_HYBRID_TREE_V2), "
            "STATOR_NO_MG_ADAPTIVE_TREE32=1 kill switch wins");
+
+    // Wave G7b adaptive32 knobs: pure parser + environment reader (defaults == G6b).
+    {
+        auto pk = [](const char* s) { return mg::mg_adaptive_parse_knob(s, 1u, 15u, 4u); };
+        const bool parse_ok = pk(nullptr) == 4u && pk("") == 4u && pk("abc") == 4u && pk("7x") == 4u &&
+                              pk(" ") == 4u && pk("+") == 4u && pk("7") == 7u && pk("+7") == 7u && pk("1") == 1u &&
+                              pk("15") == 15u && pk("0") == 1u && pk("-3") == 1u && pk("16") == 15u &&
+                              pk("99999999999999999999999") == 15u && pk("-99999999999999999999999") == 1u &&
+                              mg::mg_adaptive_parse_knob("0", 0u, 16u, 6u) == 0u &&
+                              mg::mg_adaptive_parse_knob("17", 0u, 16u, 6u) == 16u &&
+                              mg::mg_adaptive_parse_knob("x", 0u, 16u, 6u) == 6u;
+        report(parse_ok, "adaptive32 knob parser: unset / empty / garbage => default, numeric clamped to [lo, hi]");
+
+        const char* const names[4] = {mg::kMgAdapMinSpineEnv, mg::kMgAdapGraftCapEnv, mg::kMgAdapExactChainEnv,
+                                      mg::kMgAdapSharpContEnv};
+        for (const char* n : names) ::unsetenv(n);
+        const mg::MgAdaptiveTreeParams d = mg::mg_adaptive_tree_params_from_env();
+        const mg::MgAdaptiveTreeParams b{};
+        const bool def_ok = d.min_spine == 4u && d.graft_cap == 6u && !d.exact_chain_gain && !d.sharp_cont &&
+                            b.min_spine == mg::kMgAdaptiveMinSpine && b.graft_cap == mg::kMgAdaptiveGraftCap &&
+                            !b.exact_chain_gain && !b.sharp_cont && mg::MgTreeBuildOptions{}.adaptive.min_spine == 4u &&
+                            mg::MgTreeBuildOptions{}.adaptive.graft_cap == 6u;
+        ::setenv(mg::kMgAdapMinSpineEnv, "2", 1);
+        ::setenv(mg::kMgAdapGraftCapEnv, "0", 1);
+        ::setenv(mg::kMgAdapExactChainEnv, "1", 1);
+        ::setenv(mg::kMgAdapSharpContEnv, "yes", 1);
+        const mg::MgAdaptiveTreeParams e = mg::mg_adaptive_tree_params_from_env();
+        const bool set_ok = e.min_spine == 2u && e.graft_cap == 0u && e.exact_chain_gain && e.sharp_cont;
+        ::setenv(mg::kMgAdapMinSpineEnv, "40", 1);
+        ::setenv(mg::kMgAdapGraftCapEnv, "99", 1);
+        ::setenv(mg::kMgAdapExactChainEnv, "0", 1);
+        ::setenv(mg::kMgAdapSharpContEnv, "", 1);
+        const mg::MgAdaptiveTreeParams c = mg::mg_adaptive_tree_params_from_env();
+        const bool clamp_ok = c.min_spine == 15u && c.graft_cap == 16u && !c.exact_chain_gain && !c.sharp_cont;
+        for (const char* n : names) ::unsetenv(n);
+        report(def_ok && set_ok && clamp_ok && std::strcmp(mg::kMgAdapMinSpineEnv, "STATOR_MG_ADAP_MIN_SPINE") == 0 &&
+                   std::strcmp(mg::kMgAdapGraftCapEnv, "STATOR_MG_ADAP_GRAFT_CAP") == 0 &&
+                   std::strcmp(mg::kMgAdapExactChainEnv, "STATOR_MG_ADAP_EXACT_CHAIN") == 0 &&
+                   std::strcmp(mg::kMgAdapSharpContEnv, "STATOR_MG_ADAP_SHARP_CONT") == 0,
+               "adaptive32 knobs from env: defaults 4 / 6 / off / off, STATOR_MG_ADAP_* set / clamped / \"\" / \"0\"");
+    }
 }
 
 // =====================================================================================================================
