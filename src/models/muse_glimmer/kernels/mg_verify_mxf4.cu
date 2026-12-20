@@ -91,7 +91,7 @@ static_assert(WCfg<32u>::kStage == 1152u && WCfg<32u>::kBytes == 18432u && WCfg<
               "audit table");
 #endif
 
-// BM 32 / 64 CTA ring (A staged once per CTA; see the header). MGV_CGKT / MGV_CS32 / MGV_CS64 are tuning overrides
+// BM 64 CTA ring (A staged once per CTA; see the header). MGV_CGKT / MGV_CS32 / MGV_CS64 are tuning overrides
 // (the header arithmetic is pinned to the defaults below; every override is re-checked by the static_asserts).
 #ifndef MGV_CGKT
 #define MGV_CGKT 2
@@ -118,7 +118,7 @@ __host__ __device__ constexpr uint32_t mgv_ccfg_stages(uint32_t stage_bytes, uin
 }
 template <uint32_t kBM, uint32_t kBNW, uint32_t kTerms>
 struct CCfg {
-    static_assert(kBM == 32u || kBM == 64u, "CTA ring serves BM 32 / 64");
+    static_assert(kBM == 64u, "CTA ring serves BM 64 (BM 16 / 32: warp ring)");
     static_assert(kBNW == 32u || kBNW == 64u, "BNW 32 / 64");
     static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
     static constexpr uint32_t kPerKt   = 32u * kBM * kTerms + 256u * kTerms + 36u * kBNW;  // stage bytes per k-tile
@@ -167,31 +167,23 @@ constexpr bool ccfg_matches_header() {
            C::kStages == mg_verify_mxf4_cta_stages(kBNW) && C::kBytes == mg_verify_mxf4_smem_bytes(kBNW, kBM, kTerms) &&
            C::kMinCtas == mg_verify_mxf4_min_ctas(kBNW, kBM, kTerms);
 }
-static_assert(ccfg_matches_header<32u, 32u, 1u>() && ccfg_matches_header<32u, 32u, 2u>() &&
-                  ccfg_matches_header<64u, 32u, 1u>() && ccfg_matches_header<64u, 32u, 2u>() &&
-                  ccfg_matches_header<32u, 64u, 1u>() && ccfg_matches_header<32u, 64u, 2u>() &&
+static_assert(ccfg_matches_header<64u, 32u, 1u>() && ccfg_matches_header<64u, 32u, 2u>() &&
                   ccfg_matches_header<64u, 64u, 1u>() && ccfg_matches_header<64u, 64u, 2u>(),
               "CTA-ring tiles == mg_verify_mxf4.hpp arithmetic");
 // Audit: (BM, BNW, T): stage x stages = SMEM, min CTAs / SM.
-static_assert(CCfg<32u, 32u, 1u>::kStage == 4864u && CCfg<32u, 32u, 1u>::kBytes == 19456u &&
-                  CCfg<32u, 32u, 1u>::kMinCtas == 5u && CCfg<32u, 32u, 2u>::kStage == 7424u &&
-                  CCfg<32u, 32u, 2u>::kBytes == 29696u && CCfg<32u, 32u, 2u>::kMinCtas == 3u &&
-                  CCfg<64u, 32u, 1u>::kStage == 6912u && CCfg<64u, 32u, 1u>::kBytes == 27648u &&
+static_assert(CCfg<64u, 32u, 1u>::kStage == 6912u && CCfg<64u, 32u, 1u>::kBytes == 27648u &&
                   CCfg<64u, 32u, 1u>::kMinCtas == 3u && CCfg<64u, 32u, 2u>::kStage == 11520u &&
                   CCfg<64u, 32u, 2u>::kBytes == 46080u && CCfg<64u, 32u, 2u>::kMinCtas == 2u &&
-                  CCfg<32u, 64u, 1u>::kStage == 7168u && CCfg<32u, 64u, 1u>::kBytes == 21504u &&
-                  CCfg<32u, 64u, 1u>::kMinCtas == 4u && CCfg<32u, 64u, 2u>::kStage == 9728u &&
-                  CCfg<32u, 64u, 2u>::kBytes == 29184u && CCfg<32u, 64u, 2u>::kMinCtas == 3u &&
                   CCfg<64u, 64u, 1u>::kStage == 9216u && CCfg<64u, 64u, 1u>::kBytes == 27648u &&
                   CCfg<64u, 64u, 1u>::kMinCtas == 3u && CCfg<64u, 64u, 2u>::kStage == 13824u &&
                   CCfg<64u, 64u, 2u>::kBytes == 41472u && CCfg<64u, 64u, 2u>::kMinCtas == 2u,
               "CTA-ring audit table");
 #endif
 
-// The configuration serving (BM, BNW, T): BM 16 => warp ring (WCfg), BM 32 / 64 => CTA ring (CCfg). std::conditional
+// The configuration serving (BM, BNW, T): BM 16 / 32 => warp ring (WCfg), BM 64 => CTA ring (CCfg). std::conditional
 // only names the unused alternative (never instantiates its body).
 template <uint32_t kBM, uint32_t kBNW, uint32_t kTerms>
-using KCfg = std::conditional_t<kBM == 16u, WCfg<kBNW>, CCfg<kBM, kBNW, kTerms>>;
+using KCfg = std::conditional_t<kBM == 64u, CCfg<kBM, kBNW, kTerms>, WCfg<kBNW>>;
 
 
 // One weight segment of a launch (Store: up to 4 back-to-back segments; Swiglu: seg 0 = gate, seg 1 = up; Argmax: 1).
@@ -351,8 +343,8 @@ __device__ __forceinline__ void mgv_wait() {
 // row lr at chunk slot c ^ (lr & 7)) + scale words [8 kNT rows][4]. One commit group per ring slot (empty groups keep
 // the count uniform); iteration g waits for group g (wait_group kStages - 2), __syncwarp publishes it to the warp and
 // retires the warp's reads of stage (g - 1) % kStages, which is then refilled with group g + kStages - 1.
-// A fragments / A scale words come straight from global memory (L1). (BM 16 only.)
-// BM 32 / 64 — CTA ring (CCfg; group g = k-tiles GKt g .. GKt g + GKt - 1): the whole CTA stages A (E2M1 rows [0, BM)
+// A fragments / A scale words come straight from global memory (L1). (BM 16 / 32.)
+// BM 64 — CTA ring (CCfg; group g = k-tiles GKt g .. GKt g + GKt - 1): the whole CTA stages A (E2M1 rows [0, BM)
 // + the 64-word scale slot blocks) and the BNW weight rows of group g into ONE shared stage; wait_group + __syncthreads
 // publish it and retire stage (g - 1) % kStages. A fragments: ldmatrix .x4 (mg_prefill_mxf4.cu's fragment map).
 // Per element the MMA chain is k-tile ascending, term 0 then term 1 — exactly mg_prefill_mxf4.cu.
@@ -400,9 +392,9 @@ __global__ void mg_verify_mxf4_kernel(MgvParams p) {
         }
     }
 
-    if constexpr (kBM == 16u) {
+    if constexpr (kBM != 64u) {
     // =================================================================================================================
-    // BM 16: per-warp weight ring, A from global (L1), no CTA barrier
+    // BM 16 / 32: per-warp weight ring, A from global (L1), no CTA barrier
     // =================================================================================================================
     using W                    = WCfg<kBNW>;
     constexpr uint32_t kRows   = W::kRows;
@@ -550,10 +542,10 @@ __global__ void mg_verify_mxf4_kernel(MgvParams p) {
     mgv_wait<0>();  // drain the trailing (empty) groups: nothing may be in flight at exit / before the ring reuse
     } else {
     // =================================================================================================================
-    // BM 32 / 64: CTA ring. Stage layout (CCfg): [A E2M1 BM x kRBA][A scales GKt T x 256][W E2M1 BNW x kRBW][W scales
+    // BM 64: CTA ring. Stage layout (CCfg): [A E2M1 BM x kRBA][A scales GKt T x 256][W E2M1 BNW x kRBW][W scales
     // BNW x GKt words]. SMEM weight row br (consumed by warp br / kRows, warp-local row lr = br % kRows) is weight row
     //   Store / Argmax: c0 + br;   Swiglu: c0 + (br / 16) * 8 + (br & 7) of gate ((br & 8) == 0) / up ((br & 8) != 0)
-    // (== the BM 16 warp-local map). A row r chunk c of a stage = global bytes [r * aq_row + g * kRBA + 16 c, + 16):
+    // (== the warp-ring warp-local map). A row r chunk c of a stage = global bytes [r * aq_row + g * kRBA + 16 c, + 16):
     // k-tile g GKt + c / (2 T), term (c / 2) % T, half c & 1.
     // =================================================================================================================
     using C                     = CCfg<kBM, kBNW, kTerms>;

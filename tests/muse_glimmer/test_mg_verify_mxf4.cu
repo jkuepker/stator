@@ -692,7 +692,7 @@ int main(int argc, char** argv) {
         test_linear(64, 136, 9984, T, true, 0, true, true);      // TP=2 mlp_down K, subnormal weight scales
         test_linear(7, 64, 64, T, false, 1, false, false);       // smallest K
         test_linear(33, 200, 320, T, true, 0, false, false);     // BM 64 CTA ring: odd nk (partial last group)
-        test_linear(20, 72, 64, T, false, 0, false, false);      // BM 32 CTA ring: nk 1 (single partial group)
+        test_linear(20, 72, 64, T, false, 0, false, false);      // BM 32 warp ring: nk 1 (single partial group)
     }
 
     section("qkvg == 4 x prefill MXF4 GEMM (bitwise)");
