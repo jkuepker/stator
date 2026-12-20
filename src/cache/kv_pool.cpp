@@ -471,6 +471,8 @@ public:
             ident.family         = (codec_ != nullptr) ? codec_->family() : ModelFamily::Unknown;
             ident.layout_version = (codec_ != nullptr) ? codec_->layout_version() : 0;
             ident.spec           = geom_.spec;
+            ident.page_tokens    = geom_.page_tokens;
+            ident.kv_dtype       = geom_.kv_dtype;
             st = ssd_.init(cfg_.ssd_cache_dir, build_fp_, cfg_.ssd_cache_max_bytes, cfg_.ssd_io_threads, ident);
             if (!st.ok()) return st;
 

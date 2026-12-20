@@ -3,32 +3,24 @@
 // src/cache/scheduler.hpp — Continuous Batching Scheduler (`max_batch=16`, `busy_chunk=2048`),
 // Request Lifecycle State Machine, Prefix Match & Async SSD Prefetch Scheduling,
 // and Live Prometheus / Slot Telemetry for `stator-serve`.
+//
+// Thin adapter over `armature::cache::ContinuousBatchScheduler`: the lifecycle / chunking / metrics logic lives
+// in armature; this layer binds it to stator's `KVCacheManager` (via a private `SchedulerKVBackend` that maps
+// logical `seq_id`s to `SequenceKVState`) and keeps stator's task / plan / hooks types (incl. `kv_slot`).
 
 #include "stator/engine.hpp"
 #include "stator/kv_cache.hpp"
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <cstdint>
-#include <deque>
-#include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace stator::cache {
 
-enum class SeqPhase : uint8_t {
-    Idle       = 0,
-    Waiting    = 1,
-    Prefilling = 2,
-    Decoding   = 3,
-    Finished   = 4,
-};
+using SeqPhase = armature::cache::SeqPhase;
 
 // Describes one prefill chunk scheduled for the current GPU step.
 struct PrefillTask {
@@ -88,7 +80,7 @@ public:
                              KVCacheManager& kv_mgr,
                              CudaStream& stream,
                              SchedulerFamilyHooks hooks = {});
-    ~ContinuousBatchScheduler() = default;
+    ~ContinuousBatchScheduler();
 
     ContinuousBatchScheduler(const ContinuousBatchScheduler&) = delete;
     ContinuousBatchScheduler& operator=(const ContinuousBatchScheduler&) = delete;
@@ -99,6 +91,7 @@ public:
     // Admit waiting requests into free slots (running prefix cache lookup & SSD restore),
     // handle cancellations, and build the next continuous-batching step plan
     // (respecting `max_num_seqs=16`, `prefill_chunk=2048`, and `busy_chunk=2048` when decode slots are active).
+    // Callbacks are invoked AFTER the internal lock is released.
     Status schedule_next_step(SchedulerStepPlan* out_plan);
 
     // Record completion of a prefill chunk (`chunk_tokens` processed).
@@ -129,52 +122,8 @@ public:
     bool     has_work() const noexcept;
 
 private:
-    struct ActiveSlot {
-        uint32_t          slot_id        = 0;
-        bool              occupied       = false;
-        SeqPhase          phase          = SeqPhase::Idle;
-        uint32_t          seq_id         = 0;
-        GenerationRequest req{};
-        TokenCallback     on_event{};
-        SequenceKVState*  kv_slot        = nullptr;
-        uint32_t          prefill_cursor = 0;
-        int32_t           last_token     = 0;
-        std::vector<int32_t> generated_tokens;
-        RequestMetrics    metrics{};
-        std::chrono::steady_clock::time_point t_admit{};
-        std::chrono::steady_clock::time_point t_prefill_done{};
-    };
-
-    struct WaitingEntry {
-        GenerationRequest req;
-        TokenCallback     on_event;
-    };
-
-    bool is_stop_token(const SamplingParams& sp, int32_t tok, uint32_t cur_gen_len) const noexcept;
-    void finish_slot_locked(ActiveSlot& s, FinishReason reason, const std::string& err_msg = "");
-
-    EngineConfig         cfg_;
-    KVCacheManager&      kv_mgr_;
-    CudaStream&          stream_;
-    SchedulerFamilyHooks hooks_;
-
-    mutable std::mutex         mu_;
-    std::vector<ActiveSlot>    slots_;
-    std::deque<WaitingEntry>   waiting_queue_;
-    uint32_t                   next_seq_id_ = 1;
-
-    // Global Prometheus counters
-    std::atomic<uint64_t> prompt_tokens_total_{0};
-    std::atomic<uint64_t> generation_tokens_total_{0};
-    std::atomic<uint64_t> prefix_cache_hits_total_{0};
-    std::atomic<uint64_t> prefix_cache_queries_tot_{0};
-    std::atomic<uint64_t> spec_draft_tokens_total_{0};
-    std::atomic<uint64_t> spec_accepted_total_{0};
-    std::atomic<uint64_t> spec_drafts_total_{0};
-    std::atomic<uint64_t> suffix_draft_tokens_tot_{0};
-    std::atomic<uint64_t> suffix_accepted_tot_{0};
-    std::atomic<uint64_t> gpu_step_ns_sum_{0};
-    std::atomic<uint64_t> gpu_step_count_{0};
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace stator::cache
