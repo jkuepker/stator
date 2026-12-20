@@ -92,7 +92,7 @@
 #error "MG_W4F_M32_P2_DEPTH must be 1..4"
 #endif
 #ifndef MG_W4F_M32_2CTA
-#define MG_W4F_M32_2CTA 1
+#define MG_W4F_M32_2CTA 0
 #endif
 #if !(MG_W4F_M32_2CTA == 0 || MG_W4F_M32_2CTA == 1)
 #error "MG_W4F_M32_2CTA must be 0 or 1"
