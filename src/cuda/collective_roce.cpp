@@ -1281,8 +1281,10 @@ struct RoceCollective::Impl {
     // memory). nullptr -> the v24 pipeline is unavailable and every payload takes the single-CTA kernel.
     uint32_t*           ticket_dev  = nullptr;
     // Compute-capability major of the current device, queried ONCE in alloc_staging (0: unknown / no device). Gates the
-    // fused MXF4 res_norm (sm_120+ E2M1 cvt) without any per-call device query.
+    // fused MXF4 res_norm (sm_120+ E2M1 cvt) without any per-call device query; cc_minor (same query) gates the FP8
+    // res_norm wire (CC >= 8.9 E4M3 cvt).
     int                 cc_major    = 0;
+    int                 cc_minor    = 0;
 
     roce::TcpControl                 tcp;      // control plane (IB path)
     std::shared_ptr<LoopbackSession> session;  // control + data plane (loopback)
@@ -1412,12 +1414,14 @@ Status RoceCollective::Impl::alloc_staging() {
             }
         }
         if (ticket_dev == nullptr) (void)cudaGetLastError();
-        int dev = 0, major = 0;
+        int dev = 0, major = 0, minor = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
             cc_major = major;
+            cc_minor = minor;
         } else {
-            (void)cudaGetLastError();  // unknown CC: the fused MXF4 res_norm reports Unsupported
+            (void)cudaGetLastError();  // unknown CC: the fused MXF4 / FP8 res_norm report Unsupported
         }
     }
 #endif
@@ -1520,7 +1524,7 @@ void RoceCollective::Impl::proxy_main() {
         const uint32_t       slot   = load_relaxed_u32(&cmd.slot);
         const uint32_t       op     = load_relaxed_u32(&cmd.op);
         if (cseq != seq || nbytes == 0 || nbytes > slot_bytes || slot != static_cast<uint32_t>(seq % roce::kRoceSlots) ||
-            op < roce::kRoceOpSumBF16 || op > roce::kRoceOpMax) {  // ops 4 / 5 carry a plain BF16 payload
+            op < roce::kRoceOpSumBF16 || op > roce::kRoceOpMax) {  // payload bytes are opaque here (ops 4..6 too)
             fail("invalid doorbell command at seq " + std::to_string(seq) + " (cmd seq " + std::to_string(cseq) +
                  ", nbytes " + std::to_string(nbytes) + ", slot " + std::to_string(slot) + ", op " +
                  std::to_string(op) + ")");
@@ -1816,16 +1820,16 @@ Status RoceCollective::submit(uint32_t op, const BufferView& src, const BufferVi
     const char* what = (op == roce::kRoceOpSumF32)        ? "all_reduce_f32"
                        : (op == roce::kRoceOpSumBF16)     ? "all_reduce_bf16"
                        : (op == roce::kRoceOpHcWriteBF16) ? "all_reduce_bf16_hc_write"
-                       : (op == roce::kRoceOpResNormBF16) ? "all_reduce_bf16_res_norm"
+                       : roce::is_res_norm_op(op)          ? "all_reduce_bf16_res_norm"
                                                           : "all_gather_bf16";
     if ((op == roce::kRoceOpHcWriteBF16) != (hc != nullptr)) {
         return Status::Err(ErrorCode::InvalidArgument, std::string(what) + ": hc_write parameters mismatch");
     }
-    if ((op == roce::kRoceOpResNormBF16) != (rn != nullptr)) {
+    if (roce::is_res_norm_op(op) != (rn != nullptr)) {
         return Status::Err(ErrorCode::InvalidArgument, std::string(what) + ": res_norm parameters mismatch");
     }
     const bool mx_on = mx != nullptr && mx->terms != 0u;
-    if (mx_on && op != roce::kRoceOpResNormBF16) {
+    if (mx_on && !roce::is_res_norm_op(op)) {
         return Status::Err(ErrorCode::InvalidArgument, std::string(what) + ": mxf4 parameters mismatch");
     }
     const uint64_t elem     = roce::op_elem_bytes(op);
@@ -1876,8 +1880,9 @@ Status RoceCollective::submit(uint32_t op, const BufferView& src, const BufferVi
     return roce::launch_roce_collective(p, stream.raw_stream(), rn, mx_on ? mx : nullptr);
 #else
     (void)stream;
-    if (mx_on) {  // never reached through all_reduce_bf16_res_norm (Unsupported earlier); no host MXF4 emulation
-        return Status::Err(ErrorCode::Unsupported, std::string(what) + ": fused MXF4 needs a CUDA build");
+    if (mx_on || op == roce::kRoceOpResNormFP8) {  // never reached through all_reduce_bf16_res_norm (Unsupported
+                                                   // earlier); no host MXF4 / FP8 emulation
+        return Status::Err(ErrorCode::Unsupported, std::string(what) + ": fused MXF4 / FP8 needs a CUDA build");
     }
     return host_collective(p, rn);
 #endif
@@ -1978,8 +1983,9 @@ Status RoceCollective::all_reduce_bf16_hc_write(const BufferView& y, const Colle
 // Fused in-place BF16 all-reduce of y + RMSNorm / res_add / next RMSNorm (Wave D lane D1). Order of checks: rollback
 // (Unsupported even for empty shapes, so callers always take the unfused pair) -> empty no-op (no doorbell on either
 // rank) -> fit (Unsupported: d_model > 8192 or the payload exceeds ONE staging slot; slot_bytes is identical on both
-// ranks, so both fall back together) -> buffers / alignment / extents / aliasing (InvalidArgument). Every failure is
-// returned before anything is rung (one-sided safe).
+// ranks, so both fall back together; with fp8_ar: d_model % 128 and the FP8 wire size instead) -> buffers / alignment /
+// extents / aliasing (InvalidArgument) -> capability gates (Unsupported: MXF4 CC >= 12.0, FP8 CC >= 8.9, host-fallback
+// builds). Every failure is returned before anything is rung (one-sided safe).
 Status RoceCollective::all_reduce_bf16_res_norm(const BufferView& y, const CollectiveResNorm& rn, CudaStream& stream) {
     if (!roce::roce_mg_fuse_enabled() || !roce::roce_v24_fast_enabled()) {
         return Status::Err(ErrorCode::Unsupported,
@@ -1995,7 +2001,15 @@ Status RoceCollective::all_reduce_bf16_res_norm(const BufferView& y, const Colle
     const uint64_t n      = static_cast<uint64_t>(rn.rows) * dm;  // < 2^45: no overflow below
     const uint64_t nbytes = n * 2;
     const uint64_t wbytes = dm * 2;
-    if (nbytes > impl_->slot_bytes) {
+    if (rn.fp8_ar) {  // Wave G2b fit: group-128 FP8 rows; the wire (not the BF16 vector) must fit ONE slot
+        if (dm % roce::kRoceFp8Group != 0) {
+            return Status::Err(ErrorCode::Unsupported, what + ": fp8_ar needs d_model % 128 == 0 (use fp8_ar = false)");
+        }
+        if (static_cast<uint64_t>(rn.rows) * roce::fp8_row_wire_bytes(rn.d_model) > impl_->slot_bytes) {
+            return Status::Err(ErrorCode::Unsupported,
+                               what + ": FP8 wire rows exceed one staging slot (use the unfused pair)");
+        }
+    } else if (nbytes > impl_->slot_bytes) {
         return Status::Err(ErrorCode::Unsupported,
                            what + ": rows * d_model * 2 exceeds one staging slot (use the unfused pair)");
     }
@@ -2136,6 +2150,17 @@ Status RoceCollective::all_reduce_bf16_res_norm(const BufferView& y, const Colle
         mp.rows_padded = mo.rows_padded;
         mp.terms       = mo.terms;
     }
+    // FP8 wire capability gate (Wave G2b): after every structural check, before anything is rung (one-sided safe).
+    if (rn.fp8_ar) {
+#if STATOR_HAS_CUDA
+        if (impl_->cc_major < 8 || (impl_->cc_major == 8 && impl_->cc_minor < 9)) {
+            return Status::Err(ErrorCode::Unsupported,
+                               what + ": fp8_ar needs a CC >= 8.9 device (e4m3 cvt); use fp8_ar = false");
+        }
+#else
+        return Status::Err(ErrorCode::Unsupported, what + ": fp8_ar needs a CUDA build (use fp8_ar = false)");
+#endif
+    }
 
     roce::RoceResNormParams rp;
     rp.post_w        = rn.post_w.dev_ptr<const uint16_t>();
@@ -2149,8 +2174,8 @@ Status RoceCollective::all_reduce_bf16_res_norm(const BufferView& y, const Colle
     rp.post_centered = rn.post_centered ? 1u : 0u;
     rp.next_centered = rn.next_centered ? 1u : 0u;
     rp.y_discard     = rn.y_discard ? 1u : 0u;
-    return submit(roce::kRoceOpResNormBF16, y, y, static_cast<size_t>(n), stream, nullptr, &rp,
-                  mx_on ? &mp : nullptr);
+    return submit(rn.fp8_ar ? roce::kRoceOpResNormFP8 : roce::kRoceOpResNormBF16, y, y, static_cast<size_t>(n), stream,
+                  nullptr, &rp, mx_on ? &mp : nullptr);
 }
 
 Status RoceCollective::all_reduce_f32(const BufferView& buf, size_t count, CudaStream& stream) {

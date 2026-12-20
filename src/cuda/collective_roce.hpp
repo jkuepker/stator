@@ -37,6 +37,10 @@
 //  st_roce_allreduce_bf16_res_norm_mxf4_exact<T><<<1 + rows_padded - rows, 256>>> (CTA 0 = the single spinning CTA,
 //  CTAs >= 1 zero-fill one padded row each and never wait), else stage_multi -> wait_ack ->
 //  st_roce_combine_res_norm_mxf4_multi_exact<T><<<rows_padded, 256>>> (CTA r < rows: row r, r >= rows: zero row).
+//  FP8 wire (Wave G2b, kRoceOpResNormFP8, one chunk of rows * fp8_row_wire_bytes(d) <= slot_bytes, host-validated):
+//  rows > 1 or wire > 64 KiB (with a device ticket) -> st_roce_stage_fp8_multi_exact<<<rows, 256>>> (CTA r quantizes
+//  row r, the last CTA rings) -> wait_ack -> st_roce_combine_res_norm_fp8_multi_exact<T><<<rows | rows_padded, 256>>>;
+//  else st_roce_allreduce_fp8_res_norm_exact<T><<<1 (+ rows_padded - rows), 256>>> (T = 0: no MXF4).
 //
 // ---- Slot-reuse invariants (kRoceSlots = 4, lookahead 1 => kRoceMaxInFlight = 2) ---------------------------------------
 //  R1 (GPU ring rule)  : a rank rings seq k only after its stream completed wait_ack(k-2) AND combine(k-2) (pipeline)
@@ -104,14 +108,25 @@ inline constexpr uint32_t kRoceOpSumF32      = 2;
 inline constexpr uint32_t kRoceOpGatherBF16  = 3;
 inline constexpr uint32_t kRoceOpHcWriteBF16 = 4;  // BF16 sum + fused Hyper-Connection write (wire == kRoceOpSumBF16)
 inline constexpr uint32_t kRoceOpResNormBF16 = 5;  // BF16 sum + fused RMSNorm / res_add / next norm (wire == SumBF16)
-// Highest valid op code (the proxy range-checks cmd.op against [kRoceOpSumBF16, kRoceOpMax]; the payload of ops 4 / 5
-// is a plain BF16 vector, so the proxy treats them exactly like kRoceOpSumBF16).
-inline constexpr uint32_t kRoceOpMax         = kRoceOpResNormBF16;
+inline constexpr uint32_t kRoceOpResNormFP8  = 6;  // Wave G2b: same fused tail, FP8 E4M3 group-128 wire (see below)
+// Highest valid op code (the proxy range-checks cmd.op against [kRoceOpSumBF16, kRoceOpMax] and otherwise only moves
+// cmd.nbytes opaque bytes: ops 4 / 5 carry a plain BF16 vector, op 6 rows * fp8_row_wire_bytes(d_model) bytes).
+inline constexpr uint32_t kRoceOpMax         = kRoceOpResNormFP8;
 
 // Fused res_norm geometry: one CTA of kRoceResNormThreads per row (== mg_rmsnorm_res_add_kernel's kNormThreads, so the
 // thread-strided sum-of-squares order is identical), the whole row staged in a 16 KB BF16 shared buffer.
 inline constexpr uint32_t kRoceResNormThreads = 256;
 inline constexpr uint32_t kRoceResNormMaxDim  = 8192;
+
+// Wave G2b FP8 wire (kRoceOpResNormFP8): per row [e4m3 codes, d | f32 group scales, d / 128 | zero pad to 16 B] with
+// one scale per kRoceFp8Group elements (d % 128 == 0, host-validated). Codes and scales both start 16 B aligned.
+inline constexpr uint32_t kRoceFp8Group = 128;
+constexpr uint64_t fp8_row_wire_bytes(uint32_t d_model) noexcept {
+    return (static_cast<uint64_t>(d_model) + (d_model >> 5) + 15u) & ~uint64_t{15};
+}
+static_assert(fp8_row_wire_bytes(6656) == 6864 && fp8_row_wire_bytes(128) == 144 && fp8_row_wire_bytes(8192) == 8448,
+              "FP8 wire row = d + 4 * d / 128 rounded up to 16 B");
+constexpr bool is_res_norm_op(uint32_t op) noexcept { return op == kRoceOpResNormBF16 || op == kRoceOpResNormFP8; }
 
 // DoorbellCtrl::fault_code values (set by the GPU together with the sticky fault_flag).
 inline constexpr uint32_t kRoceFaultTimeout = 1;  // ack_seq did not arrive within the bounded timeout
@@ -189,6 +204,9 @@ struct RoceHcParams {
 //   n     = rA(norm(y_red, post_w, post_eps, post_mode)); h = rA(h + n)
 //   x_out = rA(norm(h, next_w, next_eps, next_mode))   (next_w != nullptr only)
 // with norm(x) = x * inv [* w | * (1 + w)], inv = 1 / sqrt(ss / d + eps), rA = RNE with NaN quieting.
+// kRoceOpResNormFP8 (Wave G2b) uses the same parameters (host-validated d_model % 128 == 0 and rows *
+// fp8_row_wire_bytes(d_model) <= slot_bytes); only y_red changes: y_red = __float2bfloat16_rn(add.rn(dec(rank 0 row),
+// dec(rank 1 row))) where dec decodes the FP8 wire row (each rank decodes its OWN staged row too).
 struct RoceResNormParams {
     const uint16_t* post_w        = nullptr;  // BF16 [d_model]
     uint16_t*       h             = nullptr;  // BF16 [rows, d_model], updated in place
@@ -249,7 +267,8 @@ struct RoceKernelParams {
     RoceHcParams   hc{};                  // kRoceOpHcWriteBF16 only (count = rows * d_model must be < 2^32)
 };
 
-// Element size of an op's wire payload (F32: 4, BF16 / gather / hc_write / res_norm: 2).
+// Element size of an op's SOURCE elements (F32: 4, BF16 / gather / hc_write / res_norm BF16 + FP8: 2). For
+// kRoceOpResNormFP8 the wire payload is rows * fp8_row_wire_bytes(d_model) instead of count * 2.
 constexpr uint64_t op_elem_bytes(uint32_t op) noexcept { return op == kRoceOpSumF32 ? 4u : 2u; }
 // v24 path selection: multi-CTA pipeline iff fast mode is on and the per-rank payload exceeds 64 KiB.
 constexpr bool use_pipeline(uint64_t nbytes, bool fast) noexcept { return fast && nbytes > kRoceFastMinBytes; }
@@ -261,8 +280,9 @@ constexpr uint32_t pipeline_ctas(uint64_t nbytes) noexcept {
 
 // Launches the collective on `stream` (cudaStream_t): the single-CTA `st_roce_*_exact` kernel, or (p.fast and
 // payload > 64 KiB) the multi-CTA pipeline. No sync / copy / allocation: CUDA-graph capturable. Defined in
-// collective_roce_exact.cu (CUDA builds only). `mx` (kRoceOpResNormBF16 only, nullptr or terms == 0: disabled) selects
+// collective_roce_exact.cu (CUDA builds only). `mx` (res_norm ops only, nullptr or terms == 0: disabled) selects
 // the fused MXF4 res_norm kernels; the caller guarantees a CC >= 12.0 device (the kernels trap below sm_120).
+// kRoceOpResNormFP8 needs `rn` and a CC >= 8.9 device (e4m3 cvt; the kernels trap below sm_89).
 Status launch_roce_collective(const RoceKernelParams& p, void* stream, const RoceResNormParams* rn = nullptr,
                               const RoceResNormMxf4Params* mx = nullptr);
 
@@ -383,6 +403,10 @@ public:
     // (callers fall back to the unfused pair). rows == 0 or d_model == 0: no-op.
     // Optional rn.mxf4 (Wave G2a): the next-norm output is also quantized to MXF4 (T = 1 / 2) in the same kernel (rows
     // [rows, rows_padded) zero-filled), x_out optional; Unsupported on host-fallback builds and CC < 12.0 devices.
+    // Optional rn.fp8_ar (Wave G2b): lossy FP8 E4M3 group-128 wire (kRoceOpResNormFP8, ~51.6 % of the BF16 bytes; the
+    // slot-fit check is rows * fp8_row_wire_bytes(d_model) <= slot_bytes() instead of rows * d_model * 2);
+    // Unsupported for d_model % 128 != 0, a wire payload above one slot, host-fallback builds and CC < 8.9 devices
+    // (callers retry with fp8_ar = false).
     Status all_reduce_bf16_res_norm(const BufferView& y, const CollectiveResNorm& rn, CudaStream& stream) override;
     Status all_reduce_f32(const BufferView& buf, size_t count, CudaStream& stream) override;
     Status all_gather_bf16(const BufferView& send_buf, const BufferView& recv_buf, size_t send_count,

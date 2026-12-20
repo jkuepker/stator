@@ -19,6 +19,10 @@
 // padded rows [rows, rows_padded) zero, stride padding untouched, NaN / zero rows) bitwise against the unfused
 // res_norm + a host MXF4 quantizer replica (skipped when the device reports Unsupported, CC < 12.0); section 6 covers
 // the MXF4 argument contract (InvalidArgument before the Unsupported capability gate).
+// Section 10c (Wave G2b) checks the FP8 E4M3 group-128 wire (fp8_ar, T = 0 / 1 / 2, x_out written / empty / discarded,
+// single CTA + pipeline, FP8-only slot fit, NaN / Inf / zero rows) bitwise against a host FP8 encode / decode replica
+// feeding the BF16 fused res_norm, plus per-element error bounds and tensor cosine >= 0.999 vs the exact sum; section 6
+// covers the fp8_ar argument / fit contract (d_model % 128, wire > slot -> Unsupported).
 
 #include "cuda/collective_roce.hpp"
 #include "cuda/cuda_internal.hpp"
@@ -292,9 +296,17 @@ void test_pure_helpers() {
     CHECK(roce::op_elem_bytes(roce::kRoceOpSumF32) == 4 && roce::op_elem_bytes(roce::kRoceOpSumBF16) == 2 &&
           roce::op_elem_bytes(roce::kRoceOpGatherBF16) == 2 && roce::op_elem_bytes(roce::kRoceOpHcWriteBF16) == 2);
     // Wave D lane D1: fused res_norm is a plain BF16 payload on the wire (proxy range [1, kRoceOpMax]).
-    CHECK(roce::kRoceOpResNormBF16 == 5 && roce::kRoceOpMax == roce::kRoceOpResNormBF16 &&
-          roce::op_elem_bytes(roce::kRoceOpResNormBF16) == 2);
+    CHECK(roce::kRoceOpResNormBF16 == 5 && roce::op_elem_bytes(roce::kRoceOpResNormBF16) == 2);
     CHECK(roce::kRoceResNormThreads == 256 && roce::kRoceResNormMaxDim == 8192);
+    // Wave G2b: FP8 wire res_norm = op 6, the new proxy ceiling; BF16 source elements; group-128 wire rows 16 B aligned
+    // (d + d / 32 rounded up to 16: 6656 -> 6864 = 51.6 % of the BF16 row).
+    CHECK(roce::kRoceOpResNormFP8 == 6 && roce::kRoceOpMax == roce::kRoceOpResNormFP8 &&
+          roce::op_elem_bytes(roce::kRoceOpResNormFP8) == 2 && roce::kRoceFp8Group == 128);
+    CHECK(roce::is_res_norm_op(5) && roce::is_res_norm_op(6) && !roce::is_res_norm_op(1) && !roce::is_res_norm_op(4));
+    CHECK(roce::fp8_row_wire_bytes(128) == 144 && roce::fp8_row_wire_bytes(256) == 272 &&
+          roce::fp8_row_wire_bytes(384) == 400 && roce::fp8_row_wire_bytes(512) == 528 &&
+          roce::fp8_row_wire_bytes(6656) == 6864 && roce::fp8_row_wire_bytes(8192) == 8448);
+    CHECK(31 * roce::fp8_row_wire_bytes(6656) == 212784 && 64 * roce::fp8_row_wire_bytes(6656) == 439296);
 
     // DoorbellCtrl: value-initialized doorbell is all zero (alloc_staging placement-news it into a memset page).
     {
@@ -752,6 +764,20 @@ CollectiveResNorm mx_contract_base(const BufferView& fake) {
     return b;
 }
 
+// Structurally valid fused FP8-wire res_norm descriptor (Wave G2b) over the never-dereferenced `fake` view: rows 2,
+// d_model 128 -> h [0, 512), post_w [512, 768), next_w [768, 1024), x_out [1024, 1536) (y = [3072, 3584)).
+CollectiveResNorm fp8_contract_base(const BufferView& fake) {
+    CollectiveResNorm b;
+    b.post_w  = fake.slice(512, 256);
+    b.h_inout = fake.slice(0, 512);
+    b.next_w  = fake.slice(768, 256);
+    b.x_out   = fake.slice(1024, 512);
+    b.rows    = 2;
+    b.d_model = 128;
+    b.fp8_ar  = true;
+    return b;
+}
+
 void test_no_gpu_contract() {
     std::printf("[TEST 6] one-sided argument checks + no-GPU contract...\n");
     Pair       p = make_pair(40300, test_opts());
@@ -980,6 +1006,49 @@ void test_no_gpu_contract() {
         CHECK(mx_code([](CollectiveResNorm& b) { b.x_discard = true; }) == ErrorCode::Unsupported);
         CHECK(mx_code([](CollectiveResNorm& b) { b.mxf4.terms = 1; }) == ErrorCode::Unsupported);
 #endif
+
+        // Wave G2b: fp8_ar contract. Fit (Unsupported, before the buffers): d_model % 128 != 0 and FP8 wire rows above
+        // ONE slot; the BF16 slot fit no longer applies (FP8 rows that only fit as FP8 proceed to buffer validation).
+        // Structural checks stay InvalidArgument; the capability gate (CC < 8.9 / host build) comes last.
+        const CollectiveResNorm f8 = fp8_contract_base(fake);
+        const BufferView        fy = fake.slice(3072, 512);
+        auto f8_code = [&](auto&& mutate) {
+            CollectiveResNorm b = f8;
+            mutate(b);
+            return rnc(fy, b).code;
+        };
+        CHECK(bad_rn([](CollectiveResNorm& b) { b.fp8_ar = true; }) == ErrorCode::Unsupported);  // d 8: % 128 != 0
+        CHECK(f8_code([](CollectiveResNorm& b) { b.d_model = 64; }) == ErrorCode::Unsupported);
+        CHECK(f8_code([](CollectiveResNorm& b) { b.d_model = 192; }) == ErrorCode::Unsupported);
+        CHECK(mx_code([](CollectiveResNorm& b) { b.fp8_ar = true; }) == ErrorCode::Unsupported);  // + mxf4, d 64
+        CHECK(f8_code([](CollectiveResNorm& b) {
+                  b.rows    = 2;
+                  b.d_model = 8192;  // 2 x 8448 B > 16 KiB slot
+              }) == ErrorCode::Unsupported);
+        CHECK(f8_code([](CollectiveResNorm& b) { b.rows = 114; }) == ErrorCode::Unsupported);  // 114 x 144 > 16384
+        CHECK(f8_code([](CollectiveResNorm& b) { b.rows = 113; }) ==  // 16272 B fits as FP8 (BF16: 28.9 KiB would
+              ErrorCode::InvalidArgument);                              // not): reaches the (too small) buffers
+        CHECK(bad_rn([](CollectiveResNorm& b) {  // the same shape over the BF16 wire: 28.9 KiB > one slot
+                  b.rows    = 113;
+                  b.d_model = 128;
+              }) == ErrorCode::Unsupported);
+        CHECK(rnc(fake.slice(3073, 512), f8).code == ErrorCode::InvalidArgument);        // y misaligned
+        CHECK(rnc(fake.slice(3072, 510), f8).code == ErrorCode::InvalidArgument);        // y < rows * d_model
+        CHECK(rnc(fake.slice(256, 512), f8).code == ErrorCode::InvalidArgument);         // y overlaps h
+        CHECK(f8_code([](CollectiveResNorm& b) { b.x_out = BufferView{}; }) == ErrorCode::InvalidArgument);
+        CHECK(f8_code([](CollectiveResNorm& b) { b.x_discard = true; }) == ErrorCode::InvalidArgument);  // no mxf4
+        {
+            CollectiveResNorm e = f8;  // empty shapes stay a no-op with fp8_ar too
+            e.rows              = 0;
+            CHECK_OK(rnc(BufferView{}, e));
+            EnvGuard g("STATOR_NO_MG_ROCE_FUSE", "1");  // live rollback wins over fp8_ar
+            CHECK(rnc(fy, f8).code == ErrorCode::Unsupported);
+        }
+#if !STATOR_HAS_CUDA
+        // Host-fallback build: structurally valid FP8 (with / without MXF4) -> Unsupported (no host FP8 emulation).
+        CHECK(rnc(fy, f8).code == ErrorCode::Unsupported);
+        CHECK(f8_code([](CollectiveResNorm& b) { b.y_discard = true; }) == ErrorCode::Unsupported);
+#endif
         CHECK(c.healthy() && c.completed_seq() == 0);
     }
     // The CollectiveBackend default (backends without a fused path) reports Unsupported.
@@ -1016,6 +1085,9 @@ void test_no_gpu_contract() {
         CHECK(p.c[0]->all_reduce_bf16_res_norm(fake.slice(3072, 64), rn, ns).code == ErrorCode::Unsupported);
         // Structurally valid fused MXF4 without a mapped device: Unsupported (CC unknown), never a launch.
         CHECK(p.c[1]->all_reduce_bf16_res_norm(fake.slice(3072, 256), mx_contract_base(fake), ns).code ==
+              ErrorCode::Unsupported);
+        // Structurally valid FP8 wire without a mapped device: Unsupported (CC unknown), never a launch.
+        CHECK(p.c[0]->all_reduce_bf16_res_norm(fake.slice(3072, 512), fp8_contract_base(fake), ns).code ==
               ErrorCode::Unsupported);
     }
     std::printf("  -> PASS (staging not GPU-mapped: collectives report Unsupported)\n");
@@ -2035,6 +2107,438 @@ void test_loopback_gpu_res_norm_mxf4(CudaDevice& dev) {
     std::printf("  -> PASS\n");
 }
 
+// ================================================================================================
+// 10c. Wave G2b: fused res_norm over the FP8 E4M3 group-128 wire (fp8_ar), T = 0 / 1 / 2
+// ================================================================================================
+// Host FP8 replica, bit exact vs the kernels: e4m3fn grid, RNE + satfinite encode (== cvt.rn.satfinite.e4m3x2.f32; the
+// property suite cross-checks the raw PTX incl. its byte order), the group-128 scale rule, the reserved 0x7F code and
+// the exact decode. Every value-defining FP step is ONE IEEE single op in its own statement (x / s, e4m3 * |s|,
+// v0 + v1), so host contraction cannot change the bits.
+// Reference for everything downstream of y_red: the (validated) BF16 fused res_norm fed rank 0 = host y_red8 and
+// rank 1 = all -0 (x + -0 == x for every BF16 x; NaN stays the canonical 0x7FFF), so y / h / x_out / MXF4 references
+// are bit exact on NaN / Inf rows too.
+const std::vector<float>& fp8_grid() {  // |value| of codes 0 .. 126 (ascending)
+    static const std::vector<float> g = [] {
+        std::vector<float> v(127);
+        for (uint32_t c = 0; c < 127u; ++c) {
+            const uint32_t e = c >> 3, m = c & 7u;
+            v[c] = e != 0u ? h_f32(((e + 120u) << 23) | (m << 20)) : static_cast<float>(m) * 0.001953125f;
+        }
+        return v;
+    }();
+    return g;
+}
+
+uint32_t fp8_e4m3_rne(float v) {  // finite v -> e4m3fn code (RNE, |v| >= 448 -> 448, sign kept for zeros)
+    const uint32_t            sign = (h_f32_bits(v) >> 24) & 0x80u;
+    const float               a    = std::fabs(v);
+    const std::vector<float>& g    = fp8_grid();
+    if (a >= 448.0f) return sign | 0x7Eu;
+    const uint32_t lo  = static_cast<uint32_t>(std::upper_bound(g.begin(), g.end(), a) - g.begin()) - 1u;  // g[lo] <= a
+    const float    dlo = a - g[lo];      // exact (Sterbenz, or g[lo] == 0)
+    const float    dhi = g[lo + 1] - a;  // exact whenever it can tie
+    const uint32_t c   = dlo < dhi ? lo : (dhi < dlo ? lo + 1u : ((lo & 1u) == 0u ? lo : lo + 1u));
+    return sign | c;
+}
+
+float fp8_dec_ref(uint32_t c, uint32_t sw) {
+    if ((c & 0x7Fu) == 0x7Fu) return h_f32((sw >> 31) != 0u ? 0x7FC00000u : (0x7F800000u | ((c & 0x80u) << 24)));
+    const float mag = fp8_grid()[c & 0x7Fu];
+    const float v   = (c & 0x80u) != 0u ? -mag : mag;
+    const float p   = v * h_f32(sw & 0x7FFFFFFFu);
+    return p;
+}
+
+// One BF16 row -> codes [d] + scale words [d / 128].
+void fp8_quant_row_ref(const uint16_t* x, uint32_t d, uint8_t* codes, uint32_t* scales) {
+    for (uint32_t g = 0; g < d / 128u; ++g) {
+        const uint16_t* xg = x + g * 128u;
+        uint32_t        am = 0, nan = 0;
+        for (uint32_t i = 0; i < 128u; ++i) {
+            const uint32_t a = xg[i] & 0x7FFFu;
+            if (a < 0x7F80u) am = std::max(am, a);
+            if (a > 0x7F80u) nan = 1;
+        }
+        const float s = am == 0u ? 0.0f : h_bf2f(static_cast<uint16_t>(am)) / 448.0f;
+        for (uint32_t i = 0; i < 128u; ++i) {
+            if ((xg[i] & 0x7FFFu) >= 0x7F80u) {
+                codes[g * 128u + i] = static_cast<uint8_t>(0x7Fu | ((xg[i] >> 8) & 0x80u));
+                continue;
+            }
+            const float xv = h_bf2f(xg[i]);
+            const float q  = am == 0u ? xv : xv / s;
+            codes[g * 128u + i] = static_cast<uint8_t>(fp8_e4m3_rne(q));
+        }
+        scales[g] = h_f32_bits(s) | (nan << 31);
+    }
+}
+
+struct Fp8Ref {
+    std::vector<uint16_t> y;          // y_red8 (rank-0-first sum of the decoded partials)
+    std::vector<uint32_t> scale[2];   // per rank, [rows * d / 128] scale words (global group index = elem / 128)
+};
+
+Fp8Ref fp8_reduce_ref(const std::vector<uint16_t> part[2], uint32_t rows, uint32_t d) {
+    const uint64_t       n = uint64_t(rows) * d;
+    std::vector<uint8_t> codes[2];
+    Fp8Ref               ref;
+    for (int r = 0; r < 2; ++r) {
+        codes[r].assign(n, 0);
+        ref.scale[r].assign(n / 128u, 0);
+        for (uint32_t row = 0; row < rows; ++row) {
+            fp8_quant_row_ref(part[r].data() + uint64_t(row) * d, d, codes[r].data() + uint64_t(row) * d,
+                              ref.scale[r].data() + uint64_t(row) * (d / 128u));
+        }
+    }
+    ref.y.assign(n, 0);
+    for (uint64_t i = 0; i < n; ++i) {
+        const float v0  = fp8_dec_ref(codes[0][i], ref.scale[0][i / 128u]);
+        const float v1  = fp8_dec_ref(codes[1][i], ref.scale[1][i / 128u]);
+        const float sum = v0 + v1;
+        ref.y[i]        = h_f2bf_rn(sum);
+    }
+    return ref;
+}
+
+// |x| log-uniform in [2^-14, 2^10) (~6e-5 .. 1e3) with random sign, plus +-(512 .. 1024) outlier channels every 61st
+// element: small and huge values share 128-groups.
+uint16_t fp8_outlier_bf16(Xs& rng, uint64_t i) {
+    const uint32_t v    = rng.next();
+    const uint32_t sign = (v >> 31) << 15;
+    const uint32_t ex   = (i % 61u == 7u) ? 136u : 113u + (v >> 8) % 24u;
+    return static_cast<uint16_t>(sign | (ex << 7) | ((v >> 16) & 0x7Fu));
+}
+
+struct Fp8Case {
+    uint32_t rows, d_model, terms, rows_padded;
+    uint32_t x_mode;  // 0: x_out written, 1: no x_out (T 0: no next norm at all), 2: x_out valid + x_discard (T >= 1)
+    bool     post_centered, next_centered, y_discard;
+    uint32_t vmode;   // 0: rand_bf16, 1: heavy outliers, 2: specials (NaN / +-Inf groups, all-zero row)
+};
+
+// vmode 2 (per row index, if present): row 0 NaN in rank 1's group 0; row 1 +Inf (rank 0) / -Inf (rank 1) in different
+// groups; row 2 all zeros (partials and h); row 3 +Inf + -Inf on the same element (NaN sum); row 4 NaN and +Inf in the
+// same group of rank 0 (the Inf decodes as NaN). Every other row stays finite.
+void fp8_apply_specials(RnValues* v, uint32_t rows, uint32_t d) {
+    auto at = [&](uint32_t row, uint32_t i) { return uint64_t(row) * d + (i % d); };
+    if (rows > 0) v->y[1][at(0, 5)] = 0x7FC3u;
+    if (rows > 1) {
+        v->y[0][at(1, 3)]   = 0x7F80u;
+        v->y[1][at(1, 300)] = 0xFF80u;
+    }
+    if (rows > 2) {
+        for (uint32_t i = 0; i < d; ++i) v->y[0][at(2, i)] = v->y[1][at(2, i)] = v->h0[at(2, i)] = 0;
+    }
+    if (rows > 3) {
+        v->y[0][at(3, 77)] = 0x7F80u;
+        v->y[1][at(3, 77)] = 0xFF80u;
+    }
+    if (rows > 4) {
+        v->y[0][at(4, 10)] = 0xFFC0u;
+        v->y[0][at(4, 11)] = 0x7F80u;
+    }
+}
+
+bool h_bf16_finite(uint16_t b) { return (b & 0x7F80u) != 0x7F80u; }
+
+// Returns false (SKIP) when the fused FP8 path reports Unsupported (CC < 8.9, or MXF4 on CC < 12.0) on both ranks.
+// pf runs the fused FP8 call, pr the BF16 reference (may differ: an FP8-only slot fit). *min_cos tracks accuracy.
+bool run_fp8_case(Pair& pf, Pair& pr, MxRank rk[2], const Fp8Case& c, uint32_t salt, double* min_cos) {
+    const uint32_t d    = c.d_model;
+    const uint64_t n    = uint64_t(c.rows) * d;
+    const uint64_t nb   = n * 2;
+    const uint64_t wb   = uint64_t(d) * 2;
+    const bool     mx   = c.terms != 0u;
+    const bool     next = mx || c.x_mode != 1u;
+    const bool     x_wr = c.x_mode == 0u;  // x_out written by the fused call
+    MxLayout       L;
+    L.terms       = mx ? c.terms : 1u;
+    L.rows_padded = c.rows_padded;
+    L.q_row       = uint64_t(L.terms) * d / 2u;
+    L.s_term      = uint64_t(c.rows_padded) * 4u;
+    L.s_kt        = uint64_t(L.terms) * L.s_term;
+    const uint64_t q_bytes = mx ? L.q_bytes() : 0;
+    const uint64_t s_bytes = mx ? uint64_t(d / 64u) * L.s_kt : 0;
+    const uint64_t r_bytes = mx ? uint64_t(c.rows_padded) * 4u : 0;
+    CHECK(nb <= rk[0].y.size && q_bytes <= rk[0].q.size && s_bytes <= rk[0].sc.size && r_bytes <= rk[0].rs.size);
+    const RnCase rc{c.rows, d, c.post_centered, c.next_centered, next, c.y_discard};
+    RnValues     v = rn_values(rc, salt);
+    if (c.vmode == 1u) {
+        Xs rng{0x51ED270Bu ^ (salt * 0x9E3779B9u)};
+        for (int r = 0; r < 2; ++r) {
+            for (uint64_t i = 0; i < n; ++i) v.y[r][i] = fp8_outlier_bf16(rng, i + uint64_t(r) * 13u);
+        }
+    } else if (c.vmode == 2u) {
+        fp8_apply_specials(&v, c.rows, d);
+    }
+    const Fp8Ref                ref = fp8_reduce_ref(v.y, c.rows, d);
+    const std::vector<uint16_t> ref_part[2] = {ref.y, std::vector<uint16_t>(n, 0x8000u)};  // y_red8 + (-0)
+    std::vector<uint16_t>       y_f[2], h_f[2], x_f[2], y_u[2], h_u[2], x_u[2];
+    std::vector<uint8_t>        q_f[2], s_f[2];
+    std::vector<float>          r_f[2];
+    Status                      st[2];
+    uint64_t                    f0[2] = {0, 0}, f1[2] = {0, 0}, r0[2] = {0, 0}, r1[2] = {0, 0};
+    on_both([&](int r) {
+        MxRank&         k  = rk[r];
+        RoceCollective& cf = *pf.c[r];
+        RoceCollective& cr = *pr.c[r];
+        for (auto* vec : {&y_f[r], &h_f[r], &x_f[r], &y_u[r], &h_u[r], &x_u[r]}) vec->assign(n, 0);
+        q_f[r].assign(q_bytes, 0);
+        s_f[r].assign(s_bytes, 0);
+        r_f[r].assign(mx ? c.rows_padded : 0u, 0.0f);
+        f0[r] = cf.completed_seq();
+        r0[r] = cr.completed_seq();
+        CHECK_OK(k.s->copy_h2d_async(k.y.view(), v.y[r].data(), nb));
+        CHECK_OK(k.s->copy_h2d_async(k.h.view(), v.h0.data(), nb));
+        CHECK_OK(k.s->copy_h2d_async(k.pw.view(), v.pw.data(), wb));
+        CHECK_OK(k.s->copy_h2d_async(k.nw.view(), v.nw.data(), wb));
+        CHECK_OK(k.s->memset_async(k.x.view(), kXPoison, nb));
+        CollectiveResNorm f = rn_desc(rc, v, k.pw.view(0, wb), k.h.view(0, nb), k.nw.view(0, wb), k.x.view(0, nb));
+        f.fp8_ar            = true;
+        if (mx) {
+            CHECK_OK(k.s->memset_async(k.q.view(), kMxPoison, q_bytes));
+            CHECK_OK(k.s->memset_async(k.sc.view(), kMxPoison, s_bytes));
+            CHECK_OK(k.s->memset_async(k.rs.view(), kMxPoison, r_bytes));
+            if (c.x_mode == 1u) f.x_out = BufferView{};
+            f.x_discard          = c.x_mode == 2u;
+            f.mxf4.q_out         = k.q.view().dev_ptr<uint8_t>();
+            f.mxf4.s_out         = k.sc.view().dev_ptr<uint32_t>();
+            f.mxf4.row_scale_out = k.rs.view().dev_ptr<float>();
+            f.mxf4.q_row_bytes   = L.q_row;
+            f.mxf4.s_term_bytes  = L.s_term;
+            f.mxf4.s_kt_bytes    = L.s_kt;
+            f.mxf4.rows_padded   = c.rows_padded;
+            f.mxf4.terms         = c.terms;
+        }
+        st[r] = cf.all_reduce_bf16_res_norm(k.y.view(0, nb), f, *k.s);
+        if (st[r].code == ErrorCode::Unsupported) return;  // nothing rung (checked below)
+        CHECK_OK(st[r]);
+        CHECK_OK(k.s->synchronize());
+        CHECK_HEALTHY(cf);
+        f1[r] = cf.completed_seq();
+        CHECK_OK(k.s->copy_d2h_async(y_f[r].data(), k.y.view(), nb));
+        CHECK_OK(k.s->copy_d2h_async(h_f[r].data(), k.h.view(), nb));
+        CHECK_OK(k.s->copy_d2h_async(x_f[r].data(), k.x.view(), nb));
+        if (mx) {
+            CHECK_OK(k.s->copy_d2h_async(q_f[r].data(), k.q.view(), q_bytes));
+            CHECK_OK(k.s->copy_d2h_async(s_f[r].data(), k.sc.view(), s_bytes));
+            CHECK_OK(k.s->copy_d2h_async(r_f[r].data(), k.rs.view(), r_bytes));
+        }
+        // Reference: BF16 fused res_norm (no MXF4, x_out written whenever there is a next norm) on (y_red8, -0).
+        CHECK_OK(k.s->copy_h2d_async(k.y2.view(), ref_part[r].data(), nb));
+        CHECK_OK(k.s->copy_h2d_async(k.h2.view(), v.h0.data(), nb));
+        CHECK_OK(k.s->memset_async(k.x2.view(), 0, nb));
+        const CollectiveResNorm u = rn_desc(RnCase{c.rows, d, c.post_centered, c.next_centered, next, false}, v,
+                                            k.pw.view(0, wb), k.h2.view(0, nb), k.nw.view(0, wb), k.x2.view(0, nb));
+        CHECK_OK(cr.all_reduce_bf16_res_norm(k.y2.view(0, nb), u, *k.s));
+        CHECK_OK(k.s->copy_d2h_async(y_u[r].data(), k.y2.view(), nb));
+        CHECK_OK(k.s->copy_d2h_async(h_u[r].data(), k.h2.view(), nb));
+        CHECK_OK(k.s->copy_d2h_async(x_u[r].data(), k.x2.view(), nb));
+        CHECK_OK(k.s->synchronize());
+        CHECK_HEALTHY(cr);
+        r1[r] = cr.completed_seq();
+    });
+    if (st[0].code == ErrorCode::Unsupported || st[1].code == ErrorCode::Unsupported) {
+        CHECK(st[0].code == st[1].code);
+        CHECK(pf.c[0]->completed_seq() == f0[0] && pf.c[1]->completed_seq() == f0[1]);  // nothing rung
+        return false;
+    }
+    for (int r = 0; r < 2; ++r) {
+        CHECK(f1[r] - f0[r] == 1);                                // one chunk per fused FP8 call
+        CHECK(r1[r] - r0[r] == (&pf == &pr ? 2u : 1u));           // + the reference call
+    }
+    CHECK(same_bits(y_u[0], ref.y) && same_bits(y_u[1], ref.y));  // (y_red8 + -0) == y_red8
+    const std::vector<uint16_t> x_poison(n, static_cast<uint16_t>(kXPoison | (kXPoison << 8)));
+    for (int r = 0; r < 2; ++r) {
+        CHECK(same_bits(y_f[r], c.y_discard ? v.y[r] : ref.y));
+        if (!same_bits(h_f[r], h_u[r])) {
+            for (uint64_t i = 0; i < n; ++i) {
+                if (h_f[r][i] != h_u[r][i]) {
+                    std::fprintf(stderr, "FP8 h MISMATCH rank %d rows=%u d=%u h[%llu] got 0x%04x ref 0x%04x\n", r,
+                                 c.rows, d, static_cast<unsigned long long>(i), static_cast<unsigned>(h_f[r][i]),
+                                 static_cast<unsigned>(h_u[r][i]));
+                    break;
+                }
+            }
+            CHECK(same_bits(h_f[r], h_u[r]));
+        }
+        CHECK(same_bits(x_f[r], x_wr && next ? x_u[r] : x_poison));
+    }
+    CHECK(same_bits(h_f[0], h_f[1]) && same_bits(x_f[0], x_f[1]));  // TP ranks never diverge
+    if (mx) {
+        std::vector<uint8_t> q_ref(q_bytes, kMxPoison), s_ref(s_bytes, kMxPoison);
+        std::vector<float>   r_ref(c.rows_padded);
+        {
+            std::vector<uint8_t> poison(r_bytes, kMxPoison);
+            std::memcpy(r_ref.data(), poison.data(), r_bytes);
+        }
+        for (uint32_t row = 0; row < c.rows_padded; ++row) {
+            mx_quant_row_ref(row < c.rows ? x_u[0].data() + uint64_t(row) * d : nullptr, d, row, L, &q_ref, &s_ref,
+                             &r_ref);
+        }
+        for (int r = 0; r < 2; ++r) {
+            CHECK(same_bits(q_f[r], q_ref));
+            CHECK(same_bits(s_f[r], s_ref));
+            CHECK(std::memcmp(r_f[r].data(), r_ref.data(), r_bytes) == 0);
+        }
+    }
+    // Accuracy of y_red8 vs the exact sum of the BF16 partials (finite value modes): per element
+    // |y8 - ex| <= 1.01 (2^-4 (|a| + |b|) + 2^-10 (s_a + s_b)) + 2^-8 |ex| + 1e-37, tensor cosine >= 0.999.
+    double worst_cos = 1.0;
+    if (c.vmode != 2u) {
+        double dot = 0, n8 = 0, nx = 0;
+        for (uint32_t row = 0; row < c.rows; ++row) {
+            for (uint32_t j = 0; j < d; ++j) {
+                const uint64_t i   = uint64_t(row) * d + j;
+                const double   a   = h_bf2f(v.y[0][i]), b = h_bf2f(v.y[1][i]);
+                const double   ex  = a + b;
+                const double   y8  = h_bf2f(ref.y[i]);
+                const double   sa  = h_f32(ref.scale[0][i / 128u] & 0x7FFFFFFFu);
+                const double   sb  = h_f32(ref.scale[1][i / 128u] & 0x7FFFFFFFu);
+                const double   tol = 1.01 * (0.0625 * (std::fabs(a) + std::fabs(b)) + (sa + sb) / 1024.0) +
+                                   std::fabs(ex) / 256.0 + 1e-37;
+                if (!(std::fabs(y8 - ex) <= tol)) {
+                    std::fprintf(stderr, "FP8 bound rows=%u d=%u elem %llu: a=%g b=%g y8=%g tol=%g\n", c.rows, d,
+                                 static_cast<unsigned long long>(i), a, b, y8, tol);
+                    CHECK(std::fabs(y8 - ex) <= tol);
+                }
+                dot += y8 * ex;
+                n8 += y8 * y8;
+                nx += ex * ex;
+            }
+        }
+        if (nx > 0) worst_cos = dot / std::sqrt(n8 * nx);
+        CHECK(worst_cos >= 0.999);
+        *min_cos = std::min(*min_cos, worst_cos);
+    } else {
+        // Non-finite stays local: exact finite => FP8 finite; exact NaN => NaN; exact +-Inf => same Inf (or NaN when
+        // that rank's group also holds a NaN). Rows without specials (>= 5, and row 2 = zeros) stay finite in h too.
+        for (uint64_t i = 0; i < n; ++i) {
+            const uint16_t ex = h_f2bf_rn(h_bf2f(v.y[0][i]) + h_bf2f(v.y[1][i]));
+            const uint16_t y8 = ref.y[i];
+            if (h_bf16_finite(ex)) {
+                CHECK(h_bf16_finite(y8));
+            } else if ((ex & 0x7FFFu) > 0x7F80u) {
+                CHECK(y8 == 0x7FFFu);
+            } else {
+                const bool nan_grp = ((ref.scale[0][i / 128u] | ref.scale[1][i / 128u]) >> 31) != 0u;
+                CHECK(y8 == ex || (nan_grp && y8 == 0x7FFFu));
+            }
+        }
+        for (uint32_t row = 2; row < c.rows; ++row) {
+            if (row == 3 || row == 4) continue;
+            for (uint32_t j = 0; j < d; ++j) CHECK(h_bf16_finite(h_f[0][uint64_t(row) * d + j]));
+        }
+        if (c.rows > 2) {
+            for (uint32_t j = 0; j < d; ++j) CHECK((ref.y[2u * uint64_t(d) + j] & 0x7FFFu) == 0u);  // zero row exact
+        }
+    }
+    const uint64_t wire = c.rows * roce::fp8_row_wire_bytes(d);
+    std::printf("  fp8 res_norm rows=%u d=%u T=%u x_mode=%u vmode=%u discard=%d path=%s wire=%llu B (bf16 %llu B) "
+                "cos=%.6f: OK\n",
+                c.rows, d, c.terms, c.x_mode, c.vmode, c.y_discard ? 1 : 0,
+                (c.rows > 1u || wire > 64 * kKiB) ? "pipeline" : "single-CTA", static_cast<unsigned long long>(wire),
+                static_cast<unsigned long long>(nb), worst_cos);
+    return true;
+}
+
+void test_loopback_gpu_res_norm_fp8(CudaDevice& dev) {
+    std::printf("[TEST 10c] Wave G2b fused res_norm over the FP8 E4M3 group-128 wire (T = 0 / 1 / 2) vs host FP8 "
+                "replica + BF16 fused res_norm...\n");
+    Pair   p     = make_pair(40740, test_opts(roce::kRoceDefaultStaging));  // 4 MiB slots
+    Pair   small = make_pair(40750, test_opts());                           // 16 KiB slots
+    MxRank rk[2];
+    on_both([&](int r) {
+        MxRank& k = rk[r];
+        CHECK_OK(CudaStream::create(dev, &k.s));
+        for (CudaBuffer* b : {&k.y, &k.y2, &k.h, &k.h2, &k.x, &k.x2}) CHECK_OK(dev.alloc_device(1 * kMiB, 256, b));
+        CHECK_OK(dev.alloc_device(64 * kKiB, 256, &k.pw));
+        CHECK_OK(dev.alloc_device(64 * kKiB, 256, &k.nw));
+        CHECK_OK(dev.alloc_device(4 * kMiB, 256, &k.q));
+        CHECK_OK(dev.alloc_device(512 * kKiB, 256, &k.sc));
+        CHECK_OK(dev.alloc_device(4 * kKiB, 256, &k.rs));
+        CHECK_OK(p.c[r]->barrier());  // both ranks allocated before either launches a spinning doorbell kernel
+    });
+    double   min_cos = 1.0;
+    uint32_t salt    = 1;
+    bool     ran     = true;
+    // Sweep: R 1 (single CTA) / 2+ (stage_multi -> wait -> per-row combine) x d (one group .. Muse-Glimmer 6656);
+    // T, x mode, rows_padded, value mode and the norm flags rotate with the salt.
+    const uint32_t rows_list[] = {1, 2, 4, 5, 16, 31, 64};
+    const uint32_t dms[]       = {128, 1024, 6656};
+    for (const uint32_t rows : rows_list) {
+        for (const uint32_t dm : dms) {
+            const uint32_t T = salt % 3u;
+            const Fp8Case  c{rows,
+                             dm,
+                             T,
+                             (salt & 8u) != 0u ? 256u : 128u,
+                             T == 0u ? (salt / 3u) % 2u : (salt / 3u) % 3u,
+                             (salt & 2u) != 0u,
+                             (salt & 4u) != 0u,
+                             (salt & 16u) != 0u,
+                             (salt / 7u) % 3u};
+            ran = run_fp8_case(p, p, rk, c, salt++, &min_cos) && ran;
+            if (!ran) break;
+        }
+        if (!ran) break;
+    }
+    if (ran) {
+        // Full T x x_mode cross product on the single-CTA (R 1) and pipeline (R 8) decode shapes at d 6656, specials on
+        // both paths, the d = 8192 ceiling and the production prefill shapes (R 31 / 64, T 2, x discarded).
+        for (uint32_t T = 0; T <= 2u; ++T) {
+            for (uint32_t xm = 0; xm < (T == 0u ? 2u : 3u); ++xm) {
+                run_fp8_case(p, p, rk, Fp8Case{1, 6656, T, 128, xm, true, true, xm == 1u, 1}, 800 + T * 4 + xm,
+                             &min_cos);
+                run_fp8_case(p, p, rk, Fp8Case{8, 6656, T, 128, xm, true, false, false, xm % 2u}, 820 + T * 4 + xm,
+                             &min_cos);
+            }
+            run_fp8_case(p, p, rk, Fp8Case{1, 6656, T, 128, 0, true, true, false, 2}, 840 + T, &min_cos);
+            run_fp8_case(p, p, rk, Fp8Case{6, 1024, T, 256, 0, false, true, false, 2}, 850 + T, &min_cos);
+            run_fp8_case(p, p, rk, Fp8Case{1, 8192, T, 128, 0, true, true, false, 0}, 860 + T, &min_cos);
+        }
+        run_fp8_case(p, p, rk, Fp8Case{31, 6656, 2, 128, 2, true, true, true, 1}, 870, &min_cos);
+        run_fp8_case(p, p, rk, Fp8Case{64, 6656, 2, 128, 2, true, true, true, 0}, 871, &min_cos);
+        run_fp8_case(p, p, rk, Fp8Case{64, 6656, 0, 128, 0, true, true, false, 1}, 872, &min_cos);
+        // FP8-only slot fit (16 KiB slots): 15 x 1056 B fits as FP8 while 15 x 2048 B BF16 does not (the BF16 reference
+        // runs on the 4 MiB pair).
+        run_fp8_case(small, p, rk, Fp8Case{15, 1024, 0, 128, 0, true, true, false, 1}, 880, &min_cos);
+        run_fp8_case(small, p, rk, Fp8Case{15, 1024, 2, 128, 2, false, false, true, 0}, 881, &min_cos);
+        // Unsupported -> nothing rung on either rank (callers retry with fp8_ar = false): d % 128 != 0, FP8 wire above
+        // one slot. The communicator stays usable (next case).
+        struct Probe {
+            uint32_t rows, d_model;
+        };
+        for (const Probe pr : {Probe{1, 64}, Probe{1, 6720}, Probe{16, 1024}}) {  // d % 128, d % 128, 16 x 1056 B
+            uint64_t s0[2] = {0, 0}, s1[2] = {0, 0};
+            on_both([&](int r) {
+                CollectiveResNorm d;
+                d.post_w  = rk[r].pw.view();
+                d.h_inout = rk[r].h.view();
+                d.rows    = pr.rows;
+                d.d_model = pr.d_model;
+                d.fp8_ar  = true;
+                s0[r]     = small.c[r]->completed_seq();
+                CHECK(small.c[r]->all_reduce_bf16_res_norm(rk[r].y.view(), d, *rk[r].s).code ==
+                      ErrorCode::Unsupported);
+                s1[r] = small.c[r]->completed_seq();
+            });
+            CHECK(s0[0] == s1[0] && s0[1] == s1[1]);
+        }
+        run_fp8_case(small, p, rk, Fp8Case{1, 6656, 1, 128, 1, true, true, false, 0}, 890, &min_cos);
+        std::printf("  min tensor cosine(y_red8, exact sum) over finite cases: %.6f\n", min_cos);
+    } else {
+        std::printf("  SKIP: fused FP8 res_norm Unsupported on this device (CC < 8.9 / MXF4 CC < 12.0)\n");
+    }
+    on_both([&](int r) {
+        CHECK(p.c[r]->healthy() && small.c[r]->healthy());
+        CHECK_OK(rk[r].s->synchronize());
+        CHECK_OK(small.c[r]->barrier());
+        CHECK_OK(p.c[r]->barrier());  // both ranks idle before the CudaBuffer destructors run synchronous cudaFree
+    });
+    std::printf("  -> PASS\n");
+}
+
 #if !STATOR_HAS_CUDA
 // Host-fallback build: the "device" pointers are host pointers and RoceCollective emulates the kernels synchronously,
 // so the fused res_norm runs end to end over the loopback proxy without a GPU.
@@ -2147,6 +2651,7 @@ int main() {
     test_loopback_gpu_v24_wave3(*dev);
     test_loopback_gpu_res_norm(*dev);
     test_loopback_gpu_res_norm_mxf4(*dev);
+    test_loopback_gpu_res_norm_fp8(*dev);
     std::printf("=== ALL test_collective_roce SUITES PASSED ===\n");
     return 0;
 }
