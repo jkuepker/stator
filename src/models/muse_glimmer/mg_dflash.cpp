@@ -55,9 +55,11 @@
 // Wave F3 (each latched once at load; kernels/mg_dflash_mxf4.hpp, rollback flags in mg_dflash.hpp):
 //   W4A4 body : every NVFP4 projection of the 5 layers on the native sm_121a mxf4nvf4 m16 path: activation quant (T =
 //               STATOR_MG_DF_MXF4_TERMS, default 1) into ONE pre-allocated scratch (mxf4_scr, reused by every call) ->
-//               mg_df_mxf4_qkv | mg_df_mxf4_linear (o_proj, down, NVFP4 kp) | mg_df_mxf4_gate_up_swiglu; the target
-//               lm_head top-16 -> mg_df_mxf4_lm_head_top16 (no logits buffer). <= 16-row ingest chunks: fc + k|v on the
-//               same kernels with T = 2. Norms / conv / attention / selector are unchanged.
+//               mg_df_mxf4_qkv | mg_df_mxf4_linear (o_proj, down, NVFP4 kp) | mg_df_mxf4_gate_up_swiglu. <= 16-row
+//               ingest chunks: fc + k|v on the same kernels with T = 2. Norms / conv / attention / selector unchanged.
+//   W4A4 head : (Wave G4a: independent of the body, e.g. W4A16 body + W4A4 head) the target lm_head top-16 ->
+//               mg_df_mxf4_quant of the final-normed draft rows (T = STATOR_MG_DF_MXF4_HEAD_TERMS, default 2) into the
+//               same mxf4_scr (sized max(body, head)) -> mg_df_mxf4_lm_head_top16 (no logits buffer).
 //   kp NVFP4  : a_kp / m_kp [kp_n, H] BF16 (10 x 22.15 MB = 221.5 MB read per draft step) are quantized ONCE on the
 //               host at load to NVFP4_G16 (10 x 6.23 MB = 62.3 MB; the BF16 never reaches the device) and run as an
 //               NVFP4 linear (W4A4 with the body, else W4A16 / exact GEMV) + mg_df_dyn_conv_exact side 0 (the BF16
@@ -111,6 +113,9 @@ bool env_flag_enables(const char* v) noexcept { return mg_df_detail::env_flag_di
 // Prefill-ingest rollback flags (local to the drafter TU; cached at create()).
 constexpr const char* kMgDfNoMxf4IngestEnv = "STATOR_NO_MG_DF_MXF4_INGEST";  // batched MXF4 ingest -> 16-row chunks
 constexpr const char* kMgDfNoShardFcEnv    = "STATOR_NO_MG_DF_SHARD_FC";     // TP = 2 K-sharded fc -> replicated
+// W4A4 lm_head activation terms (latched at load): exactly "1" => T = 1, anything else => T = 2 (GB10 T = 2 head
+// 2.016 ms beat T = 1 2.144 ms and the W4A16 fused head 2.201 ms, and keeps the top-16 closest to BF16).
+constexpr const char* kMgDfMxf4HeadTermsEnv = "STATOR_MG_DF_MXF4_HEAD_TERMS";
 // Rows per batched ingest tile: fc is streamed once per tile (2 x for a 2048-row window) while the tile buffers stay
 // bounded (TP = 1: ~38 MB MXF4 scratch for K = 33280 + 13.6 MB fc output + 4 MB k|v).
 constexpr uint32_t kMgDfIngestTile  = 1024;
@@ -661,10 +666,11 @@ struct MgDFlashDrafter::Impl {
     bool            df_mxf4_body   = false;  // native W4A4 drafter body (OPT-IN STATOR_MG_DF_MXF4_BODY=1, kill switch
                                              // STATOR_NO_MG_DF_MXF4_BODY; eligibility at load)
     bool            df_mxf4_head   = false;  // native W4A4 lm_head top-16 (OPT-IN STATOR_MG_DF_MXF4_HEAD=1, kill switch
-                                             // STATOR_NO_MG_DF_MXF4_HEAD; needs the body)
+                                             // STATOR_NO_MG_DF_MXF4_HEAD; independent of the body)
     bool            df_mxf4_chunk  = false;  // W4A4 <= 16-row ingest chunks (body && !STATOR_NO_MG_DF_MXF4_INGEST)
     bool            df_kp_nvfp4    = false;  // a_kp / m_kp quantized to NVFP4 at load (STATOR_NO_MG_DF_KP_NVFP4)
     uint32_t        df_mxf4_terms  = 0;      // body activation terms (STATOR_MG_DF_MXF4_TERMS: 1 default, or 2)
+    uint32_t        df_mxf4_head_terms = 0;  // head activation terms (STATOR_MG_DF_MXF4_HEAD_TERMS: 2 default, or 1)
     uint32_t        suffix_max_k   = kMgDfSuffixDefaultMaxK;  // STATOR_MG_SUFFIX_MAX_K (1..63)
     uint32_t        fc_col0 = 0;        // first taps column of this rank's fc K slice (0 unless shard_fc)
     uint32_t        ing_tile = 0;       // rows per batched ingest tile (0 while df_mxf4 is off)
@@ -853,15 +859,22 @@ struct MgDFlashDrafter::Impl {
         fused_head = w4a16 && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoFusedHeadEnv));
         bf16_ar = opt.tp_size > 1u && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoBf16ArEnv));
         // Wave F3 flags (eligibility re-checked once the weights are resident).
-        // W4A4 body / head are OPT-IN (GB10: W4A16 + NVFP4 kp 7.78 ms vs W4A4 body 10.19 ms; W4A4 head 2.89 vs
-        // 2.16 ms): STATOR_MG_DF_MXF4_{BODY,HEAD}=1 enables, STATOR_NO_MG_DF_MXF4_{BODY,HEAD}=1 kill switch wins.
+        // W4A4 body / head are OPT-IN and INDEPENDENT: STATOR_MG_DF_MXF4_{BODY,HEAD}=1 enables,
+        // STATOR_NO_MG_DF_MXF4_{BODY,HEAD}=1 kill switch wins. The W4A4 body costs drafter acceptance (GB10 tok/upd
+        // -12..-20 %) for ~0.4 ms; the W4A4 head alone (T = 2) beats the W4A16 fused head (2.016 vs 2.201 ms) at
+        // top-16 overlap 0.988, so W4A16 body + W4A4 head is a valid split.
         const bool want_mxf4_body = use_mma && env_flag_enables(std::getenv(kMgDfMxf4BodyEnv)) &&
                                     !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfMxf4BodyEnv)) &&
+                                    kn::mg_df_mxf4_device_ok();
+        const bool want_mxf4_head = use_mma && env_flag_enables(std::getenv(kMgDfMxf4HeadEnv)) &&
+                                    !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfMxf4HeadEnv)) &&
                                     kn::mg_df_mxf4_device_ok();
         df_kp_nvfp4   = !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfKpNvfp4Env));
         {
             const char* tv = std::getenv(kn::kMgDfMxf4TermsEnv);
             df_mxf4_terms  = (tv != nullptr && tv[0] == '2' && tv[1] == '\0') ? 2u : 1u;
+            const char* hv = std::getenv(kMgDfMxf4HeadTermsEnv);
+            df_mxf4_head_terms = (hv != nullptr && hv[0] == '1' && hv[1] == '\0') ? 1u : 2u;
         }
         suffix_max_k = mg_df_detail::parse_suffix_max_k(std::getenv(kMgDfSuffixMaxKEnv));
         inst    = g_next_inst.fetch_add(1u, std::memory_order_relaxed);
@@ -1066,17 +1079,23 @@ struct MgDFlashDrafter::Impl {
             if (df_kp_nvfp4)
                 df_mxf4_body = df_mxf4_body && kn::mg_df_mxf4_w_eligible(L.a_kpq.w()) && kn::mg_df_mxf4_w_eligible(L.m_kpq.w());
         }
-        df_mxf4_head  = df_mxf4_body && Hr >= 1u && env_flag_enables(std::getenv(kMgDfMxf4HeadEnv)) &&
-                       !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfMxf4HeadEnv)) &&
+        // Head: independent of the body (a W4A16 body + W4A4 head is the intended split). The quant reads the final-
+        // normed draft rows hf[1 .. Hr] ([Hr, H] BF16, k = H, ldx = H).
+        df_mxf4_head  = want_mxf4_head && Hr >= 1u && Hr <= kn::kMgDfMxf4Rows &&
                        kn::mg_df_mxf4_w_eligible(lm_weight()) && kn::mg_df_mxf4_x_eligible(dptr<const uint16_t>(hf, hb), H);
         df_mxf4_chunk = df_mxf4_body && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoMxf4IngestEnv)) &&
                         kn::mg_df_mxf4_w_eligible(fc.w()) && fc.k == fck &&
                         kn::mg_df_mxf4_x_eligible(tgt.taps + fc_col0, fc.k, TH);
         if (!df_mxf4_body) df_mxf4_terms = 0u;
+        if (!df_mxf4_head) df_mxf4_head_terms = 0u;
+        // ONE scratch shared by every quant (stream-ordered): max(body layout, head layout).
+        uint64_t mxf4_bytes = 0;
         if (df_mxf4_body) {
             const uint32_t scr_k = std::max({H, QDl, Il, df_mxf4_chunk ? fc.k : 0u});
-            MDF_TRY(alloc(kn::mg_df_mxf4_scratch_bytes(scr_k, kn::kMgDfMxf4MaxTerms), &mxf4_scr));
+            mxf4_bytes = kn::mg_df_mxf4_scratch_bytes(scr_k, kn::kMgDfMxf4MaxTerms);
         }
+        if (df_mxf4_head) mxf4_bytes = std::max(mxf4_bytes, kn::mg_df_mxf4_scratch_bytes(H, df_mxf4_head_terms));
+        if (mxf4_bytes != 0u) MDF_TRY(alloc(mxf4_bytes, &mxf4_scr));
         uint64_t top_need = fused_head ? kn::mg_df_lm_head_top16_scratch_bytes(Hr) : kn::mg_df_top16_scratch_bytes(Hr);
         if (df_mxf4_head) top_need = std::max(top_need, kn::mg_df_lm_head_top16_scratch_bytes(Hr));
         if (fused_head) {
@@ -1360,10 +1379,11 @@ struct MgDFlashDrafter::Impl {
                                                               dptr<void>(screen_scr), screen_scr.size, ids_out, vals_out);
                 if (st.code != ErrorCode::Unsupported) return st;
             }
-            // F3: native W4A4 head over the quantized draft rows (exact top-16 of the W4A4 logits, no logits buffer).
+            // F3 / G4a: native W4A4 head over the quantized draft rows (exact top-16 of the W4A4 logits, no logits
+            // buffer), T = df_mxf4_head_terms, independent of the body path (W4A16 or W4A4).
             if (df_mxf4_head) {
                 kn::MgDfMxf4Act a{};
-                Status          st = mq(s, hd, Hr, H, df_mxf4_terms, &a);
+                Status          st = mq(s, hd, Hr, H, df_mxf4_head_terms, &a);
                 if (st.ok())
                     st = kn::mg_df_mxf4_lm_head_top16(s, a, lm, off, dptr<void>(top_scr), top_scr.size, ids_out, vals_out);
                 if (st.code != ErrorCode::Unsupported) return st;
