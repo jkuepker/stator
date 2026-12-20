@@ -26,7 +26,7 @@
 //   T8 smart-tree flags (Wave E-C, default OFF): enabled iff STATOR_MG_SMART_TREE is set (not "" / "0") AND the kill
 //      switch STATOR_NO_MG_SMART_TREE is not set (not "" / "0")
 //   T9 smart-tree node budget STATOR_MG_TREE_NODES (mg_tree_nodes_from_env): unset / "" / non-numeric / trailing
-//      garbage => 31 (kMgTreeDefaultNodes), numeric values clamped to [1, 64] (0 / negative / underflow => 1, 65+ / overflow => 64)
+//      garbage => 32 (kMgTreeDefaultNodes), numeric values clamped to [1, 64] (0 / negative / underflow => 1, 65+ / overflow => 64)
 //   T10 mg_tree_build_comb64 (Wave E-C): random #1 chains + #2 / #3 / #4 tiers (valid / == draft / duplicate of an
 //      earlier tier / negative / out of vocab / null tier) at budgets R = 64 / 60 / 45 / 31 / 16 / random => node
 //      count == an independent tier model, exact tier order and parents, 0 <= parent[i] < i, unique siblings,

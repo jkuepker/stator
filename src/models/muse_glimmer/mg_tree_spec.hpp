@@ -108,7 +108,7 @@ inline constexpr const char* kMgComb31V2Env     = "STATOR_MG_COMB31_V2";     // 
 inline constexpr const char* kMgNoComb31V2Env   = "STATOR_NO_MG_COMB31_V2";  // comb64 v2 slot layout kill switch
 inline constexpr const char* kMgHybridTreeV2Env   = "STATOR_MG_HYBRID_TREE_V2";     // hybrid_v2 opt-in (default off)
 inline constexpr const char* kMgNoHybridTreeV2Env = "STATOR_NO_MG_HYBRID_TREE_V2";  // hybrid_v2 kill switch
-inline constexpr const char* kMgAdaptiveTree32Env   = "STATOR_MG_ADAPTIVE_TREE32";     // adaptive32 opt-in (default off)
+inline constexpr const char* kMgAdaptiveTree32Env   = "STATOR_MG_ADAPTIVE_TREE32";     // adaptive32 (Wave G10 default ON; =0 disables)
 inline constexpr const char* kMgNoAdaptiveTree32Env = "STATOR_NO_MG_ADAPTIVE_TREE32";  // adaptive32 kill switch
 
 // comb64 v2 slot layout (Wave G3b, mg_tree_build_comb64): applies iff enabled AND max_nodes in [17, 63]; tier sizes.
@@ -192,10 +192,9 @@ bool mg_comb31_v2_latched() noexcept;
 // never reads the environment.
 bool mg_hybrid_tree_v2_enabled() noexcept;
 
-// adaptive32 builder opt-in (Wave G6b; default OFF). True ONLY when STATOR_MG_ADAPTIVE_TREE32 is set to a value other
-// than "" / "0" AND STATOR_NO_MG_ADAPTIVE_TREE32 is NOT set to a value other than "" / "0" (kill switch wins). Reads the
-// environment on every call: the engine latches it ONCE in create() (tp_check_peer word 9 bit 25); the builder itself
-// never reads the environment.
+// adaptive32 builder (Wave G10 default ON). False when STATOR_MG_ADAPTIVE_TREE32=0 or STATOR_NO_MG_ADAPTIVE_TREE32
+// is set to a value other than "" / "0" (kill switch wins). Reads the environment on every call: the engine latches it
+// ONCE in create() (tp_check_peer word 9 bit 25); the builder itself never reads the environment.
 bool mg_adaptive_tree32_enabled() noexcept;
 
 // adaptive32 knob parser (pure, no environment): s as a plain decimal integer (optional sign, whole string consumed),

@@ -61,7 +61,7 @@
 //
 // Wave F3 (each latched once at load; kernels/mg_dflash_mxf4.hpp, rollback flags in mg_dflash.hpp):
 //   W4A4 body : every NVFP4 projection of the 5 layers on the native sm_121a mxf4nvf4 m16 path: activation quant (T =
-//               STATOR_MG_DF_MXF4_TERMS, default 1) into ONE pre-allocated scratch (mxf4_scr, reused by every call) ->
+//               STATOR_MG_DF_MXF4_TERMS, default 2) into ONE pre-allocated scratch (mxf4_scr, reused by every call) ->
 //               mg_df_mxf4_qkv | mg_df_mxf4_linear (o_proj, down, NVFP4 kp) | mg_df_mxf4_gate_up_swiglu. <= 16-row
 //               ingest chunks: fc + k|v on the same kernels with T = 2. Norms / conv / attention / selector unchanged.
 //   W4A4 head : (Wave G4a: independent of the body, e.g. W4A16 body + W4A4 head) the target lm_head top-16 ->
@@ -683,7 +683,7 @@ struct MgDFlashDrafter::Impl {
                                              // STATOR_NO_MG_DF_MXF4_HEAD; independent of the body)
     bool            df_mxf4_chunk  = false;  // W4A4 <= 16-row ingest chunks (body && !STATOR_NO_MG_DF_MXF4_INGEST)
     bool            df_kp_nvfp4    = false;  // a_kp / m_kp quantized to NVFP4 at load (STATOR_NO_MG_DF_KP_NVFP4)
-    uint32_t        df_mxf4_terms  = 0;      // body activation terms (STATOR_MG_DF_MXF4_TERMS: 1 default, or 2)
+    uint32_t        df_mxf4_terms  = 0;      // body activation terms (STATOR_MG_DF_MXF4_TERMS: 2 default, or 1)
     uint32_t        df_mxf4_head_terms = 0;  // head activation terms (STATOR_MG_DF_MXF4_HEAD_TERMS: 2 default, or 1)
     uint32_t        suffix_max_k   = kMgDfSuffixDefaultMaxK;  // STATOR_MG_SUFFIX_MAX_K (1..63)
     // Wave G6a (latched ONCE at load; both need w4a16: they are bitwise == the r16 MMA, NOT the exact GEMV):
@@ -885,10 +885,10 @@ struct MgDFlashDrafter::Impl {
         const bool  body_off      = (be != nullptr && be[0] == '0' && be[1] == '\0');
         const char* he            = std::getenv(kMgDfMxf4HeadEnv);
         const bool  head_off      = (he != nullptr && he[0] == '0' && he[1] == '\0');
-        const bool want_mxf4_body = use_mma && !body_off &&
+        const bool want_mxf4_body = w4a16 && !body_off &&
                                     !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfMxf4BodyEnv)) &&
                                     kn::mg_df_mxf4_device_ok();
-        const bool want_mxf4_head = use_mma && !head_off &&
+        const bool want_mxf4_head = w4a16 && !head_off &&
                                     !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfMxf4HeadEnv)) &&
                                     kn::mg_df_mxf4_device_ok();
         df_kp_nvfp4   = !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfKpNvfp4Env));
@@ -1829,7 +1829,7 @@ Status MgDFlashDrafter::propose(CudaStream& stream, uint32_t slot, int32_t ancho
     static_assert(kPinTopBytes == uint64_t(kMgDfMaxK) * kMgDfTopK * sizeof(int32_t), "pinned top-16 slot");
     // Wave G10c: F32 (std::tanh / std::exp float overloads) instead of F64 — this loop sits on the GPU-idle critical
     // path between the drafter's selector and the target's tree-verify embed (up to 15 x 16 tanh + exp per step).
-    // alt_probs only ranks / thresholds alternates in mg_tree_build (and is rank-local, not used by comb64), so the
+    // alt_probs ranks / thresholds alternates in adaptive32 (default ON since Wave G10; rank-local in comb64), so the
     // ~1e-7 relative change never touches target T = 0 parity. Same zmax / isfinite / zsum structure as before; the only
     // semantic difference is that with final_logit_softcap == 0 a |tval x mult| > FLT_MAX now overflows to inf and is
     // dropped from the softmax like any other non-finite logit.
@@ -1844,7 +1844,7 @@ Status MgDFlashDrafter::propose(CudaStream& stream, uint32_t slot, int32_t ancho
         for (uint32_t j = 0; j < kMgDfTopK; ++j) {
             const float x = tval[j] * mult;
             zv[j]         = capv > 0.0f ? capv * std::tanh(x / capv) : x;
-            if (tid[j] >= 0 && std::isfinite(zv[j]) && zv[j] > zmax) zmax = zv[j];
+            if (tid[j] >= 0 && uint32_t(tid[j]) < m.V && std::isfinite(zv[j]) && zv[j] > zmax) zmax = zv[j];
         }
         int32_t alt  = -1;
         int32_t alt2 = -1;

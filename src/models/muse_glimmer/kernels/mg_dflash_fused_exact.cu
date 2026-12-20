@@ -308,10 +308,16 @@ Status mg_df_dyn_conv_side1_rmsnorm_exact(cudaStream_t stream, const void* x_in,
     const uint64_t bytes = uint64_t(rows) * hidden * 2u;
     const uint64_t xb    = bytes * (x_dtype == DType::F32 ? 2u : 1u);
     const uint64_t kpb   = uint64_t(rows) * 2u * conv_k * G * 2u;
+    const uint64_t baseb = uint64_t(2u * conv_k) * hidden * 2u;
+    const uint64_t nwb   = uint64_t(hidden) * 2u;
     if (overlap(x_in, xb, res_inout_bf16, bytes) || overlap(x_in, xb, norm_out_bf16, bytes))
         return bad(fn, "x must not alias res_inout / norm_out");
     if (overlap(norm_out_bf16, bytes, res_inout_bf16, bytes) || overlap(norm_out_bf16, bytes, kp_bf16, kpb))
         return bad(fn, "norm_out must not alias res_inout / kp");
+    if (overlap(kp_bf16, kpb, res_inout_bf16, bytes) || overlap(base_bf16, baseb, res_inout_bf16, bytes) ||
+        overlap(norm_w_bf16, nwb, res_inout_bf16, bytes) || overlap(base_bf16, baseb, norm_out_bf16, bytes) ||
+        overlap(norm_w_bf16, nwb, norm_out_bf16, bytes))
+        return bad(fn, "kp / base / norm_w must not alias res_inout / norm_out");
     mg_df_conv1_rmsnorm_kernel<<<rows, kThreads, 0, stream>>>(x_in, x_dtype == DType::F32 ? 1 : 0, kp_bf16, base_bf16,
                                                               res_inout_bf16, norm_w_bf16, norm_out_bf16, hidden,
                                                               conv_k, G, conv_g, eps);

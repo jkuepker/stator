@@ -60,7 +60,7 @@
 //   * E-C comb64 tree (default; tree_verify && !smart_tree): rank 0 broadcasts the drafter's #3 / #4 candidates per
 //     depth (a second TpSpecWire, ids = alt2, ext = alt3) after the proposal record; both ranks build anchor + chain +
 //     #2 hedges + depth-2 continuations + #3 / #4 hedges with mg_tree_build_comb64 (R <= 64: ONE kM64 quad-m16 pass).
-//   * E-A tree node budget (tree_nodes = STATOR_MG_TREE_NODES, default 64, clamped [1, 64]): bounds both tree builders
+//   * E-A tree node budget (tree_nodes = STATOR_MG_TREE_NODES, default 32, clamped [1, 64]): bounds both tree builders
 //     (bo.max_nodes; the drafter's selector additionally clamps to 32); 16 => pure 1 + 15 chain (linear verify),
 //     31 => chain + #2 hedges, 64 => full comb. Below 1 + k the comb64 builder rejects => linear verify.
 //   * D3d tree verify: ONE mg_tree_qk_norm_rope_exact over all R rows, attention gate fused into the tree attentions.
@@ -136,8 +136,8 @@
 //
 // Wave G6b routing (latched once in create(), cross-checked by tp_check_peer word 9 bit 25, logged in the startup line;
 // the step path never calls getenv):
-//   * adaptive32 (adaptive_tree32 = tree_verify && !smart_tree && STATOR_MG_ADAPTIVE_TREE32=1, kill switch
-//     STATOR_NO_MG_ADAPTIVE_TREE32=1; supersedes hybrid_v2 / hybrid64 — both are forced off): the same hybrid wire data
+//   * adaptive32 (adaptive_tree32 = tree_verify && !smart_tree; Wave G10 default ON, disable with
+//     STATOR_MG_ADAPTIVE_TREE32=0 or STATOR_NO_MG_ADAPTIVE_TREE32=1; supersedes hybrid_v2 / hybrid64 unless those are explicitly opted in): the same hybrid wire data
 //     as F4 (its chain / #2 probabilities drive the ranking); both ranks build mg_tree_build_adaptive32 = anchor + 4-token #1
 //     spine + ONE expected-gain queue over the deep #1 chain and every hedge / continuation tier + <= 6 suffix-graft
 //     nodes, depth <= 15, budget tree_nodes (fallback: comb64). tree.k may be < k (uncertain steps trade the deep chain
@@ -772,7 +772,7 @@ struct MuseGlimmerEngine::Impl {
     bool     hybrid_tree         = false;  // tree_verify && !smart_tree && STATOR_MG_HYBRID_TREE=1 (kill switch wins)
     bool     commit_overlap      = false;  // df_on && CUDA && !STATOR_NO_MG_COMMIT_OVERLAP (+ aux stream ok)
     // Wave G2a routing (latched ONCE in create() after verify_mxf4; cross-checked by tp_check_peer word 9 bit 20):
-    bool     roce_quant_fuse     = false;  // roce_fuse && verify_mxf4 && STATOR_MG_ROCE_QUANT_FUSE=1 (kill switch wins)
+    bool     roce_quant_fuse     = false;  // roce_fuse && verify_mxf4 (Wave G10 default ON; =0 / NO_ disables)
     // Wave G2b routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bits 21 / 22):
     bool     fp8_ar              = false;  // roce_fuse && STATOR_MG_FP8_AR=1 && !STATOR_NO_MG_FP8_AR
     bool     hybrid_w4a16_guq    = false;  // verify_mxf4 && STATOR_MG_HYBRID_W4A16_GUQ=1 (kill switch wins)
@@ -782,7 +782,7 @@ struct MuseGlimmerEngine::Impl {
     bool     comb31_v2           = false;  // tree_verify && mg_comb31_v2_latched() (=> MgTreeBuildOptions::comb31_v2)
     bool     hybrid_tree_v2      = false;  // tree_verify && !smart_tree && STATOR_MG_HYBRID_TREE_V2=1 (kill switch wins)
     // Wave G6b routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bit 25):
-    bool     adaptive_tree32     = false;  // tree_verify && !smart_tree && STATOR_MG_ADAPTIVE_TREE32=1 (kill switch wins)
+    bool     adaptive_tree32     = false;  // tree_verify && !smart_tree (Wave G10 default ON; =0 / NO_ disables)
     // Wave G7b (latched ONCE in create() iff adaptive_tree32, else defaults; cross-checked by tp_check_peer word 10):
     MgAdaptiveTreeParams adap{};  // => MgTreeBuildOptions::adaptive of every adaptive32 build
     uint32_t tree_nodes          = kTreeRows;  // tree node budget (STATOR_MG_TREE_NODES, [1, 64]; buffers keep kTreeRows)
@@ -1924,7 +1924,7 @@ struct MuseGlimmerEngine::Impl {
     // =================================================================================================================
     // Multi-branch DFlash-2 tree verify (tree_verify; R = tree.n_nodes <= 64 rows, T = 0 greedy head only)
     // =================================================================================================================
-    // TreeIn::half[] (MgStepMetaDev images of rows [0, 16) / [16, 32) only) is still uploaded but no longer read: the
+    // TreeIn::half[] is unused and no longer staged or uploaded (Wave G10c); only `tree` is copied.
     // single mg_tree_qk_norm_rope_exact (D3d) takes node_pos for all R <= 64 rows from the tree metadata.
     const MgTreeMetaDev* tree_meta() const noexcept { return dptr<const MgTreeMetaDev>(sc.tree, offsetof(TreeIn, tree)); }
 
@@ -3768,7 +3768,7 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     I.prefill_fused_quant = I.mxf4_prefill && kn::mg_prefill_fused_quant_enabled();
     I.lmhead_r1_gemv      = I.w4a16_mma && !kn::mg_env_flag_set(kMgNoLmHeadR1GemvEnv);
     I.tree_verify         = I.df_on && I.w4a16_mma && mg_tree_verify_enabled();
-    I.tree_nodes          = mg_tree_nodes_from_env();  // tree node budget (STATOR_MG_TREE_NODES, [1, 64], default 64)
+    I.tree_nodes          = mg_tree_nodes_from_env();  // tree node budget (STATOR_MG_TREE_NODES, [1, 64], default 32)
     I.profile_on          = env_flag(kMgProfileEnv);
     I.xrows               = I.tree_verify ? kTreeRows : kRows;
     I.Rmax                = std::max(I.Rmax, I.xrows);  // activation buffers hold a 64-row tree pass
