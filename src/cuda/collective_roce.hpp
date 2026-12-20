@@ -38,10 +38,11 @@
 //  CTAs >= 1 zero-fill one padded row each and never wait), else stage_multi -> wait_ack ->
 //  st_roce_combine_res_norm_mxf4_multi_exact<T><<<rows_padded, 256>>> (CTA r < rows: row r, r >= rows: zero row).
 //  FP8 wire (Wave G2b, kRoceOpResNormFP8, one chunk of rows * fp8_row_wire_bytes(d) <= slot_bytes, host-validated):
-//  rows > 1 or wire > 64 KiB (with a device ticket) -> st_roce_stage_fp8_multi_exact<<<rows * split, 256>>> (split =
-//  fp8_stage_split(rows, d) CTAs quantize disjoint 16 B-aligned group ranges of each row, Wave G5c; the last CTA
-//  rings) -> wait_ack -> st_roce_combine_res_norm_fp8_multi_exact<T><<<rows | rows_padded, 256>>>;
-//  else st_roce_allreduce_fp8_res_norm_exact<T><<<1 (+ rows_padded - rows), 256>>> (T = 0: no MXF4).
+//  rows > 1 or wire > 64 KiB (with a device ticket) -> st_roce_stage_fp8_multi_exact<<<fp8_stage_ctas(rows), 256>>>
+//  (Wave G7a: <= 8 CTAs, CTA b quantizes the WHOLE rows b, b + grid, ... into stage_send and, when
+//  RoceKernelParams::local_fp8 is set, into the device-memory mirror; ONE fence + ticket per CTA, the last CTA rings)
+//  -> wait_ack -> st_roce_combine_res_norm_fp8_multi_exact<T><<<rows | rows_padded, 256>>> (own row from local_fp8,
+//  else stage_send); else st_roce_allreduce_fp8_res_norm_exact<T><<<1 (+ rows_padded - rows), 256>>> (T = 0: no MXF4).
 //
 // ---- Slot-reuse invariants (kRoceSlots = 4, lookahead 1 => kRoceMaxInFlight = 2) ---------------------------------------
 //  R1 (GPU ring rule)  : a rank rings seq k only after its stream completed wait_ack(k-2) AND combine(k-2) (pipeline)
@@ -143,32 +144,28 @@ constexpr uint64_t fp8_row_wire_bytes(uint32_t d_model) noexcept {
 static_assert(fp8_row_wire_bytes(6656) == 6864 && fp8_row_wire_bytes(128) == 144 && fp8_row_wire_bytes(8192) == 8448,
               "FP8 wire row = d + 4 * d / 128 rounded up to 16 B");
 
-// Wave G5c: multi-CTA FP8 stage geometry. A wire row's tail [d, wire_row) is `fp8_tail_words(ng)` 32-bit words (ng =
-// d / 128 group scales + zero pad to 16 B). With split == 2 the row is quantized by TWO CTAs (grid = rows * 2, CTA
-// 2 r + h): h = 0 owns groups [0, hg) (codes [0, 128 hg), tail words [0, hg)), h = 1 owns groups [hg, ng) (codes
-// [128 hg, d), tail words [hg, tail_words) incl. the pad), hg = fp8_split_half_groups(ng). hg is a multiple of 4, so
-// the two CTAs' tail stores never share a 16 B word, and every group's scale word lives in its owner CTA's tail range.
-// Each half holds <= 32 groups = <= 256 chunks of 16 elements: ONE chunk per thread of a 256-thread CTA. split == 1
-// (ng < 8, rows > kRoceMaxCtas, or anything not host-valid) is the Wave G4b one-CTA-per-row map (2 chunks / thread).
-inline constexpr uint32_t kRoceFp8SplitMinGroups = 8;  // d >= 1024: both halves non-empty and 16 B aligned
+// A wire row's tail [d, wire_row) is `fp8_tail_words(ng)` 32-bit words (ng = d / 128 group scales + zero pad to 16 B).
 constexpr uint32_t fp8_tail_words(uint32_t ng) noexcept { return (ng + 3u) & ~3u; }
-constexpr uint32_t fp8_split_half_groups(uint32_t ng) noexcept { return ((ng >> 1) + 3u) & ~3u; }
-constexpr uint32_t fp8_stage_split(uint32_t rows, uint32_t d_model) noexcept {
-    return (rows >= 1u && rows <= kRoceMaxCtas && d_model % kRoceFp8Group == 0u && d_model <= kRoceResNormMaxDim &&
-            d_model / kRoceFp8Group >= kRoceFp8SplitMinGroups)
-               ? 2u
-               : 1u;
-}
 static_assert(fp8_tail_words(6656 / 128) * 4 == fp8_row_wire_bytes(6656) - 6656 &&
                   fp8_tail_words(1) * 4 == fp8_row_wire_bytes(128) - 128 &&
                   fp8_tail_words(64) * 4 == fp8_row_wire_bytes(8192) - 8192,
               "tail words == (wire_row - d) / 4");
-static_assert(fp8_split_half_groups(52) == 28 && fp8_split_half_groups(8) == 4 && fp8_split_half_groups(9) == 4 &&
-                  fp8_split_half_groups(63) == 32 && fp8_split_half_groups(64) == 32,
-              "half split: 4-group (16 B) aligned, each half <= 32 groups");
-static_assert(fp8_stage_split(31, 6656) == 2 && fp8_stage_split(31, 896) == 1 && fp8_stage_split(49, 6656) == 1 &&
-                  fp8_stage_split(48, 1024) == 2,
-              "split only for d >= 1024 and rows <= kRoceMaxCtas");
+
+// Wave G7a: multi-CTA FP8 stage geometry. Every CTA's thread 0 executes a fence.sc.sys + device ticket before the last
+// CTA rings, and those per-CTA .sys drains dominated the Wave G5c 2-CTAs-per-row map (R = 32: 64 CTAs, 38.4 us vs 21.1
+// us at 31 CTAs). So the stage runs FEW CTAs, each owning WHOLE rows b, b + grid, b + 2 grid, ... (grid =
+// fp8_stage_ctas(rows) = min(rows, max_ctas), every CTA >= 1 row; R = 32 at d = 6656: 8 CTAs x 4 rows = 27 KiB of wire
+// per CTA, ~ the BF16 stage's 32 KiB granule). collective_roce_exact.cu passes ST_ROCE_FP8_STAGE_MAX_CTAS (compile-time
+// A/B knob, default kRoceFp8StageCtas) as max_ctas.
+inline constexpr uint32_t kRoceFp8StageCtas = 8;
+constexpr uint32_t fp8_stage_ctas(uint32_t rows, uint32_t max_ctas = kRoceFp8StageCtas) noexcept {
+    const uint32_t m = max_ctas == 0u ? 1u : (max_ctas > kRoceMaxCtas ? kRoceMaxCtas : max_ctas);
+    return rows == 0u ? 1u : (rows < m ? rows : m);
+}
+static_assert(fp8_stage_ctas(32) == 8 && fp8_stage_ctas(31) == 8 && fp8_stage_ctas(2) == 2 && fp8_stage_ctas(1) == 1 &&
+                  fp8_stage_ctas(64, 12) == 12 && fp8_stage_ctas(5, 12) == 5 &&
+                  fp8_stage_ctas(100, 64) == kRoceMaxCtas && fp8_stage_ctas(7, 0) == 1,
+              "FP8 stage grid = min(rows, max_ctas) clamped to [1, kRoceMaxCtas]");
 constexpr bool is_res_norm_op(uint32_t op) noexcept { return op == kRoceOpResNormBF16 || op == kRoceOpResNormFP8; }
 
 // DoorbellCtrl::fault_code values (set by the GPU together with the sticky fault_flag).
@@ -299,6 +296,13 @@ struct RoceKernelParams {
     const uint8_t* stage_recv = nullptr;  // device-mapped stage_recv base
     DoorbellCtrl*  ctrl       = nullptr;  // device-mapped doorbell
     uint32_t*      ticket     = nullptr;  // device-memory last-CTA ticket (0 between launches); pipeline only
+    // Wave G7a: device-memory (cudaMalloc, >= slot_bytes, 16 B aligned) mirror of this rank's own FP8 wire rows, or
+    // nullptr. The multi-CTA FP8 stage writes every wire byte to stage_send AND here (row r at
+    // local_fp8 + r * wire_row, no slot offset); the FP8 combine then decodes its own row from L2-resident device
+    // memory instead of re-reading mapped stage_send. One buffer suffices: the FP8 res_norm is ONE chunk, so
+    // stage(k) -> wait_ack(k) -> combine(k) -> the next FP8 call's stage are strictly stream ordered (the same
+    // argument as the single `ticket`).
+    uint8_t*       local_fp8  = nullptr;
     uint64_t       slot_bytes = 0;        // bytes per slot (multiple of 4096)
     uint64_t       timeout_ns = 0;        // bounded ack wait
     uint32_t       op         = 0;        // kRoceOp*
@@ -345,6 +349,10 @@ struct RoceOptions {
     uint32_t op_timeout_ms      = 60000;                // GPU ack wait + proxy peer wait
     bool     stripe             = true;                 // multi-HCA striping (> 16 KiB)
     int      gid_index          = -1;                   // RoCEv2 GID index override (-1 = auto)
+    // Wave G7a: allocate the device-memory FP8 local-row mirror (RoceKernelParams::local_fp8, slot_bytes). false (or
+    // a failed cudaMalloc) keeps the stage_send fallback; the wire bytes and both ranks' outputs are identical either
+    // way, so ranks may disagree (tests run one rank with and one without). Not read from the environment.
+    bool     fp8_local_dev      = true;
 };
 
 // ---- Env / pure helpers (unit-tested) -------------------------------------------------------------------------------
@@ -550,6 +558,7 @@ public:
     bool                     gpu_ready() const noexcept;       // mapped staging available to the GPU
     bool                     healthy() const noexcept;         // no proxy / GPU fault recorded
     bool                     r3_pipe() const noexcept;         // Wave G5c pipelined R3 active (IB plane, no rollback)
+    bool                     fp8_local_dev() const noexcept;   // Wave G7a device FP8 local-row mirror allocated
     std::string              last_error() const;
 
     struct Impl;
