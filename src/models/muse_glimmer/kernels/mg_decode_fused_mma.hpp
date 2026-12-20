@@ -30,7 +30,8 @@
 //   separate 16-row pass on x + 16 ldx, bitwise); R = 33..64 is ONE quad-m16 pass (kM64: four accumulator tiles, the
 //   weights decoded once per chunk and fed to every live tile, x fragments loaded tile by tile; rows 16 t .. 16 t + 15
 //   == a separate 16-row pass on x + 16 t ldx, bitwise). mg_nvfp4_w4a16_r16_mma (mg_mma.cu) uses the same 64-row
-//   passes.
+//   passes. The dual-m16 pass runs 2 CTAs / SM with x pipelined one MMA q-step ahead by default (MG_W4F_M32_2CTA=1 in
+//   the CUDA TU; 0 = the 1-CTA / SM one-chunk x ring) — a schedule change only, never a bit.
 //   Block scales are loaded per group of 4 chunks as one uint2 per lane + a quad transpose when w.k % 128 == 0 and
 //   w.s_block is 8-byte aligned (else the per-lane u16 loads) — a load-schedule change only, never a bit.
 //
@@ -44,7 +45,8 @@
 // Common requirements (else Unsupported — use the r16 / exact paths)
 // -------------------------------------------------------------------------------------------------------------------
 //   w.k % 32 == 0, x 16-byte aligned with ldx % 8 == 0 and ldx >= w.k (ldx == 0 => w.k), w.w 16-byte aligned,
-//   w.s_block 2-byte aligned (== mg_nvfp4_w4a16_r16_mma_eligible). Outputs must not alias x (checked) or each other
+//   w.s_block 2-byte aligned (== mg_nvfp4_w4a16_r16_mma_eligible), ldx <= 2^30 (32-bit x offsets of the dual-m16
+//   pass). Outputs must not alias x (checked) or each other
 //   (caller contract). Validation happens before any launch; rows == 0 is a no-op. CUDA-graph capture safe: zero
 //   cudaMalloc, zero host sync, zero getenv in launchers (env flags are read ONCE at init by the caller).
 //   STACK:0 LOCAL:0 for every kernel (mg_decode_fused_kernel_attrs_for_test).
@@ -163,6 +165,25 @@ Status mg_decode_fused_swiglu_epilogue_for_test(cudaStream_t stream, const uint1
 // dual-m16 and 4 quad-m16 mg_nvfp4_w4a16_r16_mma kernels (kept out of mg_kernel_attrs_for_test's fixed count)
 // (cudaFuncGetAttributes): max localSizeBytes (must be 0), max numRegs, number of kernels inspected (26).
 Status mg_decode_fused_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
+
+// Per-kernel audit of the dual-m16 (kM32, R = 17..32) fused kernels, index order: 0 = single (store kP 1), 1 = qkvg
+// (store kP 2), 2 = gate_up_swiglu, 3 = lm_head argmax. The schedule is a compile-time switch of the CUDA TU
+// (MG_W4F_M32_2CTA, default 1), so it is reported here at run time rather than mirrored by a header constant (host-only
+// TUs including this header never see that -D):
+//   q_pipe = 1 => __launch_bounds__(256, 2) (<= 128 registers) + x pipelined one q-step ahead; 0 => the pre-G6c
+//   __launch_bounds__(256, 1) kernel with a one-chunk x ring. min_ctas = that launch-bounds minimum (2 | 1);
+//   ctas_per_sm = cudaOccupancyMaxActiveBlocksPerMultiprocessor(256 threads, 0 dynamic smem) (want >= min_ctas);
+//   local_bytes must be 0.
+inline constexpr uint32_t kMgW4fM32Kernels = 4u;
+struct MgW4fM32Attrs {
+    uint32_t two_cta = 0;  // MG_W4F_M32_2CTA the TU was built with
+    uint32_t q_pipe[kMgW4fM32Kernels]      = {};
+    uint32_t min_ctas[kMgW4fM32Kernels]    = {};
+    uint32_t regs[kMgW4fM32Kernels]        = {};
+    uint32_t local_bytes[kMgW4fM32Kernels] = {};
+    uint32_t ctas_per_sm[kMgW4fM32Kernels] = {};
+};
+Status mg_decode_fused_m32_attrs_for_test(MgW4fM32Attrs* out);
 
 // The compile-time load-schedule switches this TU was built with ("MG_W4F_L2_EVICT_FIRST=1 MG_W4F_L2_256B=0 ...";
 // static string), so bench / attrs logs record which A/B variant ran. Never changes a bit of any output.
