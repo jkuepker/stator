@@ -2652,10 +2652,10 @@ bool t19_hybrid_v2_env() {
         bool        want;
     };
     static const Case kCases[] = {
-        {nullptr, nullptr, nullptr, true},  {"", nullptr, nullptr, true},    {"0", nullptr, nullptr, false},
+        {nullptr, nullptr, nullptr, false}, {"", nullptr, nullptr, false},   {"0", nullptr, nullptr, false},
         {"1", nullptr, nullptr, true},      {"yes", nullptr, nullptr, true}, {"1", "", nullptr, true},
         {"1", "0", nullptr, true},          {"1", "1", nullptr, false},      {"yes", "yes", nullptr, false},
-        {nullptr, "1", nullptr, false},     {nullptr, nullptr, "1", true},   {"1", nullptr, "1", true},
+        {nullptr, "1", nullptr, false},     {nullptr, nullptr, "1", false},  {"1", nullptr, "1", true},
         {"1", "1", "1", false},             {"0", nullptr, "1", false},
     };
     bool ok = std::strcmp(mg::kMgHybridTreeV2Env, "STATOR_MG_HYBRID_TREE_V2") == 0 &&
