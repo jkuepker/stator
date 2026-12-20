@@ -45,7 +45,13 @@ struct CollectiveHcWrite {
 //                                                   slot(r) = (r & ~63) | ((((r & 7) << 1) | ((r >> 3) & 1)) << 2) |
 //                                                             ((r >> 4) & 3)
 //   row_scale_out : F32 [rows_padded]                per-row power-of-two scale s_row (0: zero row, qNaN: non-finite)
-// Rows [rows, rows_padded) are written as exact zeros (q = 0, scale words 0, row_scale +0).
+// Rows [rows, rows_zero) are written as exact zeros (q = 0, scale words 0, row_scale +0), where rows_zero == 0 (the
+// default: every existing caller unchanged) means rows_padded. Contract change (Wave G10b): a caller whose consumers
+// provably never read rows >= R' may pass rows_zero = R' (rows <= R' <= rows_padded, else InvalidArgument); rows
+// [rows_zero, rows_padded) of q_out / s_out (their slot words) / row_scale_out are then left UNTOUCHED (stale), and
+// the q_out / s_out / row_scale_out extents are still validated over the full rows_padded layout. (Muse-Glimmer's
+// W4A4 verify GEMMs, R <= 64, read q rows < BM <= 64, scale slot block 0 only and row_scale[r < R]: rows_zero =
+// round_up(R, 64).)
 struct CollectiveMxf4Out {
     uint8_t*  q_out         = nullptr;  // device, 16 B aligned
     uint32_t* s_out         = nullptr;  // device, 4 B aligned
@@ -55,6 +61,7 @@ struct CollectiveMxf4Out {
     uint64_t  s_kt_bytes    = 0;        // >= terms * s_term_bytes, multiple of 4
     uint32_t  rows_padded   = 0;        // >= rows, multiple of 128
     uint32_t  terms         = 0;        // 0 = disabled, 1 or 2
+    uint32_t  rows_zero     = 0;        // 0 = rows_padded, else rows <= rows_zero <= rows_padded (zero-fill bound)
 };
 
 // Fused BF16 all-reduce of y [rows, d_model] + post RMSNorm + residual add + optional next RMSNorm (+ optional MXF4

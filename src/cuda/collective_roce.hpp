@@ -34,15 +34,17 @@
 //  d_model <= 8192): <= 64 KiB -> st_roce_allreduce_bf16_res_norm_exact (1 CTA x 256), else stage_multi ->
 //  wait_ack -> st_roce_combine_res_norm_multi_exact<<<rows, 256>>> (one CTA per row, never spins).
 //  With fused MXF4 quantization (Wave G2a, RoceResNormMxf4Params): <= 64 KiB ->
-//  st_roce_allreduce_bf16_res_norm_mxf4_exact<T><<<1 + rows_padded - rows, 256>>> (CTA 0 = the single spinning CTA,
+//  st_roce_allreduce_bf16_res_norm_mxf4_exact<T><<<1 + rows_zero - rows, 256>>> (CTA 0 = the single spinning CTA,
 //  CTAs >= 1 zero-fill one padded row each and never wait), else stage_multi -> wait_ack ->
-//  st_roce_combine_res_norm_mxf4_multi_exact<T><<<rows_padded, 256>>> (CTA r < rows: row r, r >= rows: zero row).
+//  st_roce_combine_res_norm_mxf4_multi_exact<T><<<rows + ceil((rows_zero - rows) / 32), 256>>> (CTA r < rows: row r,
+//  r >= rows: 32 zero rows; Wave G10b). rows_zero = RoceResNormMxf4Params::rows_zero (0 -> rows_padded).
 //  FP8 wire (Wave G2b, kRoceOpResNormFP8, one chunk of rows * fp8_row_wire_bytes(d) <= slot_bytes, host-validated):
 //  rows > 1 or wire > 64 KiB (with a device ticket) -> st_roce_stage_fp8_multi_exact<<<fp8_stage_ctas(rows), 256>>>
 //  (Wave G7a: <= 8 CTAs, CTA b quantizes the WHOLE rows b, b + grid, ... into stage_send and, when
 //  RoceKernelParams::local_fp8 is set, into the device-memory mirror; ONE fence + ticket per CTA, the last CTA rings)
-//  -> wait_ack -> st_roce_combine_res_norm_fp8_multi_exact<T><<<rows | rows_padded, 256>>> (own row from local_fp8,
-//  else stage_send); else st_roce_allreduce_fp8_res_norm_exact<T><<<1 (+ rows_padded - rows), 256>>> (T = 0: no MXF4).
+//  -> wait_ack -> st_roce_combine_res_norm_fp8_multi_exact<T><<<rows | rows + pad CTAs, 256>>> (own row from
+//  local_fp8, else stage_send); else st_roce_allreduce_fp8_res_norm_exact<T><<<1 (+ rows_zero - rows), 256>>> (T = 0:
+//  no MXF4).
 //
 // ---- Slot-reuse invariants (kRoceSlots = 4, lookahead 1 => kRoceMaxInFlight = 2) ---------------------------------------
 //  R1 (GPU ring rule)  : a rank rings seq k only after its stream completed wait_ack(k-2) AND combine(k-2) (pipeline)
@@ -275,7 +277,9 @@ struct RoceResNormParams {
 //   per 16-element block, term t: xs = mul.rn(x, 2^-e) (term 0) or the exact fma.rn residual (term 1);
 //     code = smallest UE4M3 >= div.rn(|xs| max, 6) in [2^-6, 448] (0 for an all-zero block); nibble =
 //     cvt.rn.satfinite.e2m1(div.rn(xs, code value))
-// Rows [rows, rows_padded) are exact zeros (q = 0, scale words 0, row_scale +0).
+// Rows [rows, rows_zero) are exact zeros (q = 0, scale words 0, row_scale +0); rows [rows_zero, rows_padded) are never
+// written (Wave G10b, CollectiveMxf4Out::rows_zero). rows_zero == 0 means rows_padded (legacy); else host-validated
+// rows <= rows_zero <= rows_padded. launch_roce_collective resolves 0 -> rows_padded before any launcher / kernel.
 struct RoceResNormMxf4Params {
     uint8_t*  q           = nullptr;  // E2M1 [rows_padded][q_row]
     uint32_t* s           = nullptr;  // UE4M3 words [d / 64][T][rows_padded] (slot-permuted rows)
@@ -285,6 +289,7 @@ struct RoceResNormMxf4Params {
     uint64_t  s_kt        = 0;        // WORDS between k-tiles
     uint32_t  rows_padded = 0;
     uint32_t  terms       = 0;        // 0 (disabled), 1, 2
+    uint32_t  rows_zero   = 0;        // zero-fill bound (0: rows_padded)
 };
 
 // Fixed kernel arguments (identical on every CUDA-graph replay; the sequence lives in DoorbellCtrl::dev_seq).
@@ -582,7 +587,8 @@ public:
     // STATOR_NO_MG_ROCE_FUSE=1 / STATOR_NO_V24_ROCE_FAST=1, for d_model > 8192 or rows * d_model * 2 > slot_bytes()
     // (callers fall back to the unfused pair). rows == 0 or d_model == 0: no-op.
     // Optional rn.mxf4 (Wave G2a): the next-norm output is also quantized to MXF4 (T = 1 / 2) in the same kernel (rows
-    // [rows, rows_padded) zero-filled), x_out optional; Unsupported on host-fallback builds and CC < 12.0 devices.
+    // [rows, rows_zero) zero-filled, rows_zero 0 -> rows_padded), x_out optional; Unsupported on host-fallback builds
+    // and CC < 12.0 devices.
     // Optional rn.fp8_ar (Wave G2b): lossy FP8 E4M3 group-128 wire (kRoceOpResNormFP8, ~51.6 % of the BF16 bytes; the
     // slot-fit check is rows * fp8_row_wire_bytes(d_model) <= slot_bytes() instead of rows * d_model * 2);
     // Unsupported for d_model % 128 != 0, a wire payload above one slot, host-fallback builds and CC < 8.9 devices
