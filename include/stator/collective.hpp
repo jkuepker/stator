@@ -68,6 +68,25 @@ struct CollectiveMxf4Out {
 // Pairing rules: x_out valid => next_w valid; next_w valid => x_out valid or mxf4 enabled; x_discard requires mxf4
 // (then x_out is never written, even when valid). mxf4 needs d_model % 64 == 0 and a CC >= 12.0 device (Unsupported
 // otherwise, so callers fall back to the unfused pair).
+//
+// fp8_ar (Wave G2b, default false = the exact BF16 all-reduce above, every existing caller unchanged): the all-reduce
+// itself is LOSSY — each rank sends its partial y as FP8 E4M3 (e4m3fn, max 448) with one FP32 scale per 128-element
+// group, halving wire / staging bytes. Everything after y_red (post norm, res_add, next norm, MXF4) is unchanged.
+//   Wire row (bytes): [e4m3 codes, d_model | f32 group scales, d_model / 128 | 0 pad] = (d_model + d_model / 32 + 15)
+//   & ~15 (6656 -> 6864 B = 51.6 % of the 13312 B BF16 row); total wire = rows * wire row.
+//   Encode, per group g of 128 BF16 elements x (amax = max |x| over the FINITE elements of g):
+//     s_g = amax == 0 ? 0 : div.rn(amax, 448); code = cvt.rn.satfinite.e4m3(div.rn(x, s_g)) (x itself when s_g == 0,
+//     so +-0 keeps its sign); a +-Inf / NaN element gets the reserved code 0x7F | sign (never produced by a finite
+//     value) and a group containing any NaN carries its scale with the sign bit set.
+//   Decode: reserved code -> NaN (group has a NaN) or +-Inf (by the code's sign); else e4m3 value * |s_g| (mul.rn).
+//   y_red = bf16_rn(add.rn(dec(rank 0), dec(rank 1))): EVERY rank decodes its own quantized partial too, so y_red /
+//   h_inout / x_out / mxf4 are bit-identical on both ranks. Per element |dec(x) - x| <= 2^-4 |x| + 2^-10 s_g (+ FP32
+//   rounding); elements below ~amax * 2^-10 / 448 of their own 128-group flush to +-0 (group scaling confines an
+//   outlier channel's damage to its group). All-zero groups / rows stay exact zeros; non-finite values never touch
+//   other groups or rows (a NaN group also turns its +-Inf into NaN; the row's norms then go NaN exactly as in BF16).
+//   y (unless y_discard) receives this y_red. Both ranks MUST pass the same fp8_ar (like counts: the wire sizes differ).
+//   Unsupported (call again with fp8_ar = false, or use the unfused pair): d_model % 128 != 0, wire > one staging slot,
+//   CC < 8.9 device (hardware e4m3 cvt), host-fallback build. Combines with mxf4 (terms 1 / 2) and x_discard.
 struct CollectiveResNorm {
     BufferView        post_w;                 // BF16 [d_model]
     BufferView        h_inout;                // BF16 [rows, d_model] residual stream, updated in place
@@ -82,6 +101,7 @@ struct CollectiveResNorm {
     bool              y_discard     = false;  // when true, the reduced y is not written back
     bool              x_discard     = false;  // mxf4 only: when true, x_out is not written (quantized output only)
     CollectiveMxf4Out mxf4{};                 // optional fused MXF4 quantization (terms == 0: disabled)
+    bool              fp8_ar        = false;  // Wave G2b: lossy FP8 E4M3 group-128 all-reduce (see above)
 };
 
 class CollectiveBackend {

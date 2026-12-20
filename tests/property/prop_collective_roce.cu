@@ -38,6 +38,13 @@
 //      equal to the unfused res_norm + st_test_mxf4_quant_ref (replica of the stand-alone 1-pass row quantizer with
 //      the hardware E2M1 cvt) on both ranks; d_model multiples of 64 up to 8192, rows_padded 128 / 256, NaN / inf /
 //      zero rows; single launch and rows_padded pipeline paths. SKIPPED when the device reports Unsupported (CC < 12).
+//   9. Wave G2b FP8 E4M3 group-128 wire (CollectiveResNorm::fp8_ar, T = 0 / 1 / 2): (a) the raw hardware
+//      cvt.rn.satfinite.e4m3x2.f32 == the host RNE / satfinite encoder with a -> bits [15:8], b -> [7:0] (boundary,
+//      tie, saturation, signed-zero, fp32-subnormal, dense and random inputs); (b) y / h_inout / x_out / MXF4 images
+//      0-bit equal on both ranks to the BF16 fused res_norm fed (host FP8 replica y_red8, -0) for R {1,4,16,31,64} x
+//      d {256,512,1024,6656} + random d % 128 == 0 shapes, value modes 0..3 + heavy outliers (|x| ~1e-4 .. 1e3 in one
+//      row); y_red8 per-element error bound vs the exact sum, non-finite locality (NaN / Inf never leak to other
+//      elements, groups or rows), tensor cosine >= 0.999; each fused call advances seq by exactly 1.
 //
 // CLI benchmark (2 Sparks, one process per Spark; or both ranks in-process with hcas == "loopback" / --loopback):
 //   prop_collective_roce --bench-tp2 <rank> <master_ip> <port> <hcas> [--loopback] [--iters-small N]
@@ -399,6 +406,23 @@ __global__ void st_test_mxf4_quant_ref(StTestMxParams p) {
 #  if defined(__CUDA_ARCH__)
     __trap();  // sm_120+ only (the property is skipped when the fused path reports Unsupported)
 #  endif
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Raw hardware E4M3 cvt (Wave G2b): out[i] = cvt.rn.satfinite.e4m3x2.f32 d, a = in[2 i], b = in[2 i + 1]. The host
+// checks d[15:8] == e4m3(a) and d[7:0] == e4m3(b) against its RNE / satfinite replica — pinning both the PTX operand
+// order (FIRST source -> UPPER byte, which the library packing relies on) and the encoder. sm_89+ (skipped below).
+// ---------------------------------------------------------------------------------------------------------------------
+__global__ void st_test_e4m3x2_cvt(const float* in, uint16_t* out, uint32_t n_pairs) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_pairs) return;
+    uint16_t d;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(d) : "f"(in[2u * i]), "f"(in[2u * i + 1u]));
+    out[i] = d;
+#else
+    (void)in, (void)out, (void)n_pairs;
 #endif
 }
 
@@ -2063,6 +2087,514 @@ bool prop_res_norm_mxf4(CudaDevice& dev, Fabric& f, const prop::Config& cfg, con
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Property 9 (Wave G2b): FP8 E4M3 group-128 wire (CollectiveResNorm::fp8_ar). Host replica of the wire (RNE +
+// satfinite e4m3fn encode == cvt.rn.satfinite.e4m3x2.f32, group scale div(amax, 448), reserved 0x7F code, NaN-flagged
+// scale sign, exact decode, rank-0-first sum, __float2bfloat16_rn) -> y_red8. Each FP step is one IEEE single op in its
+// own statement (no host contraction).
+// ---------------------------------------------------------------------------------------------------------------------
+const std::vector<float>& f8_grid() {  // |value| of e4m3fn codes 0 .. 126 (ascending)
+    static const std::vector<float> g = [] {
+        std::vector<float> v(127);
+        for (uint32_t c = 0; c < 127u; ++c) {
+            const uint32_t e = c >> 3, m = c & 7u;
+            v[c] = e != 0u ? bits_f32(((e + 120u) << 23) | (m << 20)) : static_cast<float>(m) * 0.001953125f;
+        }
+        return v;
+    }();
+    return g;
+}
+
+uint32_t f8_rne(float v) {  // finite v -> e4m3fn code (RNE ties-to-even code, |v| >= 448 -> 448, -0 -> 0x80)
+    const uint32_t            sign = (f32_bits(v) >> 24) & 0x80u;
+    const float               a    = std::fabs(v);
+    const std::vector<float>& g    = f8_grid();
+    if (a >= 448.0f) return sign | 0x7Eu;
+    const uint32_t lo  = static_cast<uint32_t>(std::upper_bound(g.begin(), g.end(), a) - g.begin()) - 1u;
+    const float    dlo = a - g[lo];
+    const float    dhi = g[lo + 1] - a;
+    return sign | (dlo < dhi ? lo : (dhi < dlo ? lo + 1u : ((lo & 1u) == 0u ? lo : lo + 1u)));
+}
+
+float f8_dec(uint32_t c, uint32_t sw) {
+    if ((c & 0x7Fu) == 0x7Fu) return bits_f32((sw >> 31) != 0u ? 0x7FC00000u : (0x7F800000u | ((c & 0x80u) << 24)));
+    const float mag = f8_grid()[c & 0x7Fu];
+    const float v   = (c & 0x80u) != 0u ? -mag : mag;
+    const float p   = v * bits_f32(sw & 0x7FFFFFFFu);
+    return p;
+}
+
+uint16_t f8_f2bf_rn(float f) {  // __float2bfloat16_rn: RNE, canonical NaN
+    uint32_t u = f32_bits(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FFFu;
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+struct F8Ref {
+    std::vector<uint16_t> y;         // y_red8
+    std::vector<uint32_t> scale[2];  // per rank scale words, index = element / 128
+};
+
+// part[r]: rank r's BF16 partials as bytes (RnTrial::y layout), rows * d elements, d % 128 == 0.
+F8Ref f8_reduce(const std::vector<uint8_t> part[2], uint64_t n) {
+    F8Ref                ref;
+    std::vector<uint8_t> code[2];
+    for (int r = 0; r < 2; ++r) {
+        code[r].assign(n, 0);
+        ref.scale[r].assign(n / 128u, 0);
+        for (uint64_t g = 0; g < n / 128u; ++g) {
+            uint16_t x[128];
+            std::memcpy(x, part[r].data() + g * 256u, 256);
+            uint32_t am = 0, nan = 0;
+            for (uint32_t i = 0; i < 128u; ++i) {
+                const uint32_t a = x[i] & 0x7FFFu;
+                if (a < 0x7F80u) am = std::max(am, a);
+                if (a > 0x7F80u) nan = 1;
+            }
+            const float s = am == 0u ? 0.0f : bf2f(static_cast<uint16_t>(am)) / 448.0f;
+            for (uint32_t i = 0; i < 128u; ++i) {
+                uint8_t& c = code[r][g * 128u + i];
+                if ((x[i] & 0x7FFFu) >= 0x7F80u) {
+                    c = static_cast<uint8_t>(0x7Fu | ((x[i] >> 8) & 0x80u));
+                    continue;
+                }
+                const float xv = bf2f(x[i]);
+                const float q  = am == 0u ? xv : xv / s;
+                c              = static_cast<uint8_t>(f8_rne(q));
+            }
+            ref.scale[r][g] = f32_bits(s) | (nan << 31);
+        }
+    }
+    ref.y.assign(n, 0);
+    for (uint64_t i = 0; i < n; ++i) {
+        const float v0  = f8_dec(code[0][i], ref.scale[0][i / 128u]);
+        const float v1  = f8_dec(code[1][i], ref.scale[1][i / 128u]);
+        const float sum = v0 + v1;
+        ref.y[i]        = f8_f2bf_rn(sum);
+    }
+    return ref;
+}
+
+// Property 9a: the raw hardware cvt (st_test_e4m3x2_cvt) == the host encoder, byte order included, over boundary
+// values (448 / 464 saturation, e4m3 subnormal ties 2^-10, 1.5 2^-9, normal ties, signed zeros, fp32 subnormals, huge)
+// plus a dense dyadic sweep and random log-uniform values. Run before any fabric exists (no spinning peer).
+bool prop_fp8_cvt(uint64_t seed) {
+    std::vector<float> v = {0.0f,      -0.0f,        448.0f,      -448.0f,      449.0f,     463.99f,    464.0f,
+                            465.0f,    1e6f,         -1e6f,       3e38f,        0.015625f,  0.0078125f, 0.001953125f,
+                            0.0009765625f, 0.0029296875f, 0.0048828125f, 0.0068359375f, 0.00048828125f, 1e-40f,
+                            -1e-40f,   1.0625f,      1.1875f,     -1.0625f,     248.0f,     -248.0f,    240.0f,
+                            232.0f,    0.01416015625f};
+    for (uint32_t k = 0; k <= 16384u; ++k) v.push_back(static_cast<float>(k) * 0.0001220703125f);  // k 2^-13
+    for (uint32_t k = 0; k <= 4000u; ++k) v.push_back(static_cast<float>(k) * -0.125f);
+    prop::Rng rng(prop::trial_seed(seed, 0xF8u));
+    for (uint32_t k = 0; k < 60000u; ++k) {
+        const uint32_t sign = rng.chance(1, 2) ? 0x80000000u : 0u;
+        const uint32_t ex   = static_cast<uint32_t>(rng.range(100, 137));  // 2^-27 .. 2^10
+        v.push_back(bits_f32(sign | (ex << 23) | (rng.next_u32() & 0x7FFFFFu)));
+    }
+    if (v.size() % 2u != 0u) v.push_back(0.5f);
+    const uint32_t        pairs = static_cast<uint32_t>(v.size() / 2u);
+    std::vector<uint16_t> got(pairs, 0);
+    float*                d_in  = nullptr;
+    uint16_t*             d_out = nullptr;
+    bool                  ok    = cudaMalloc(&d_in, v.size() * sizeof(float)) == cudaSuccess &&
+               cudaMalloc(&d_out, pairs * sizeof(uint16_t)) == cudaSuccess &&
+               cudaMemcpy(d_in, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+    if (ok) {
+        st_test_e4m3x2_cvt<<<(pairs + 255u) / 256u, 256>>>(d_in, d_out, pairs);
+        ok = cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess &&
+             cudaMemcpy(got.data(), d_out, pairs * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    (void)cudaFree(d_in);
+    (void)cudaFree(d_out);
+    if (!ok) {
+        std::fprintf(stderr, "[PROP FAIL] e4m3x2 cvt kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
+        return false;
+    }
+    for (uint32_t i = 0; i < pairs; ++i) {
+        const uint32_t hi = f8_rne(v[2u * i]), lo = f8_rne(v[2u * i + 1u]);
+        if (got[i] != ((hi << 8) | lo)) {
+            std::fprintf(stderr,
+                         "[PROP FAIL] cvt.rn.satfinite.e4m3x2.f32 d, a=%a, b=%a -> 0x%04x, host expects 0x%02x%02x "
+                         "(a -> [15:8], b -> [7:0])\n",
+                         static_cast<double>(v[2u * i]), static_cast<double>(v[2u * i + 1u]),
+                         static_cast<unsigned>(got[i]), hi, lo);
+            return false;
+        }
+    }
+    std::printf("[prop] PASS e4m3x2 cvt == host RNE / satfinite encoder, a -> upper byte (%u pairs)\n", pairs);
+    return true;
+}
+
+struct F8Trial {
+    RnTrial  rn;                 // rows / d_model / flags / values (rn.mode 0..3 = gen_inputs modes)
+    uint32_t terms       = 0;    // 0: no MXF4, 1 / 2
+    uint32_t rows_padded = 128;
+    uint32_t x_mode      = 0;    // 0: x_out written, 1: no x_out (T 0: no next norm), 2: x_discard (T >= 1)
+    bool     outliers    = false;  // partials |x| log-uniform in ~[1.2e-4, 1e3] with sign, same rows / groups
+};
+
+std::string show_f8(const F8Trial& t) {
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), " fp8 terms=%u rows_padded=%u x_mode=%u outliers=%d", t.terms, t.rows_padded,
+                  t.x_mode, t.outliers ? 1 : 0);
+    return show_rn(t.rn) + buf;
+}
+
+void fill_f8_values(prop::Rng& r, F8Trial* t) {
+    fill_rn_values(r, &t->rn);
+    if (!t->outliers) return;
+    for (int k = 0; k < 2; ++k) {
+        for (size_t i = 0; i + 1 < t->rn.y[k].size(); i += 2) {
+            const uint32_t sign = r.chance(1, 2) ? 0x8000u : 0u;
+            const uint32_t ex   = static_cast<uint32_t>(r.range(114, 136));  // 2^-13 .. < 2^10
+            const uint16_t b    = static_cast<uint16_t>(sign | (ex << 7) | (r.next_u32() & 0x7Fu));
+            std::memcpy(&t->rn.y[k][i], &b, 2);
+        }
+    }
+}
+
+// Rows clipped so the trial fits ONE slot as FP8 AND as BF16 (the reference is the BF16 fused res_norm) and the
+// scratch layout.
+F8Trial gen_f8(prop::Rng& r, uint64_t slot_bytes, uint64_t half_scratch) {
+    static const std::vector<uint64_t> dms       = {256, 512, 1024, 6656};
+    static const std::vector<uint64_t> rows_list = {1, 4, 16, 31, 64};
+    F8Trial                            t;
+    t.rn.d_model            = static_cast<uint32_t>(r.chance(3, 4) ? r.pick(dms) : 128u * r.range(1, 64));
+    const uint64_t row_b    = 2 * uint64_t(t.rn.d_model);
+    const uint64_t max_rows = std::min(slot_bytes / row_b, half_scratch / row_b);  // >= 1
+    t.rn.rows               = static_cast<uint32_t>(std::min<uint64_t>(r.pick(rows_list), max_rows));
+    t.rn.post_centered      = r.chance(1, 2);
+    t.rn.next_centered      = r.chance(1, 2);
+    t.rn.y_discard          = r.chance(1, 3);
+    t.rn.mode               = static_cast<uint32_t>(r.below(4));
+    t.terms                 = static_cast<uint32_t>(r.below(3));
+    t.rows_padded           = r.chance(3, 4) ? 128u : 256u;
+    t.x_mode                = static_cast<uint32_t>(r.below(t.terms == 0u ? 2 : 3));
+    t.rn.next               = t.terms != 0u || t.x_mode == 0u;
+    t.outliers              = r.chance(1, 3);
+    fill_f8_values(r, &t);
+    return t;
+}
+
+// Buffers as run_mx_trial (fused y = a[0], h = x[0], x_out = c[0]; reference y = b[0], h = xr[0], x_out = c[half];
+// post_w = inj[0], next_w = inj[half]; MXF4 fused q / s / r, reference qr / sr / rr). Reference = the BF16 fused
+// res_norm (+ MXF4, x_out written) fed rank 0 = host y_red8, rank 1 = -0. Checks: every output 0-bit equal to the
+// reference on both ranks, seq + 1 per fused call, y_red8 error bound / non-finite locality vs the exact BF16 partials,
+// tensor cosine >= 0.999 for the outlier and ordinary value modes.
+bool run_f8_trial(Fabric& f, MxBufs mb[2], const F8Trial& t, std::string* why, bool* unsupported, double* min_cos) {
+    const RnTrial& rt   = t.rn;
+    const uint32_t d    = rt.d_model;
+    const uint64_t n    = uint64_t(rt.rows) * d;
+    const uint64_t nb   = n * 2;
+    const uint64_t wb   = uint64_t(d) * 2;
+    const uint64_t half = f.scratch / 2;
+    const bool     mx   = t.terms != 0u;
+    const bool     x_wr = rt.next && t.x_mode == 0u;
+    const uint32_t T    = mx ? t.terms : 1u;
+    const uint64_t q_row = uint64_t(T) * d / 2u, s_term = uint64_t(t.rows_padded) * 4u, s_kt = uint64_t(T) * s_term;
+    const uint64_t qb = mx ? uint64_t(t.rows_padded) * q_row : 0, sb = mx ? uint64_t(d / 64u) * s_kt : 0;
+    const uint64_t rb = mx ? uint64_t(t.rows_padded) * 4u : 0;
+    *unsupported      = false;
+    if (n == 0 || d % 128u != 0u || nb > half || wb > half || qb > kMxQBytes || sb > kMxSBytes || rb > kMxRBytes) {
+        *why = "fp8 trial does not fit the scratch layout";
+        return false;
+    }
+    const F8Ref          ref = f8_reduce(rt.y, n);
+    std::vector<uint8_t> ref_part[2];
+    ref_part[0].resize(nb);
+    std::memcpy(ref_part[0].data(), ref.y.data(), nb);
+    ref_part[1].assign(nb, 0);
+    for (uint64_t i = 0; i < n; ++i) ref_part[1][2 * i + 1] = 0x80u;  // -0 (little endian)
+    std::vector<uint16_t> y_f[2], h_f[2], x_f[2], y_u[2], h_u[2], x_u[2];
+    std::vector<uint8_t>  q_f[2], s_f[2], r_f[2], q_u[2], s_u[2], r_u[2];
+    uint64_t              seq0[2] = {0, 0}, seq_mid[2] = {0, 0}, seq1[2] = {0, 0};
+    Status                st[2], fused[2];
+    on_both([&](int r) {
+        Endpoint& e = f.ep[r];
+        MxBufs&   m = mb[r];
+        for (auto* v : {&y_f[r], &h_f[r], &x_f[r], &y_u[r], &h_u[r], &x_u[r]}) v->assign(n, 0);
+        for (auto* v : {&q_f[r], &q_u[r]}) v->assign(qb, 0);
+        for (auto* v : {&s_f[r], &s_u[r]}) v->assign(sb, 0);
+        for (auto* v : {&r_f[r], &r_u[r]}) v->assign(rb, 0);
+        const BufferView y   = e.a.view(0, nb);
+        const BufferView h   = e.x.view(0, nb);
+        const BufferView xo  = e.c.view(0, nb);
+        const BufferView yu  = e.b.view(0, nb);
+        const BufferView hu  = e.xr.view(0, nb);
+        const BufferView xu  = e.c.view(half, nb);
+        const BufferView pwv = e.inj.view(0, wb);
+        const BufferView nwv = e.inj.view(half, wb);
+        CollectiveResNorm df;
+        df.post_w        = pwv;
+        df.h_inout       = h;
+        df.next_w        = rt.next ? nwv : BufferView{};
+        df.x_out         = rt.next && t.x_mode != 1u ? xo : BufferView{};
+        df.rows          = rt.rows;
+        df.d_model       = d;
+        df.post_eps      = rt.post_eps;
+        df.next_eps      = rt.next_eps;
+        df.post_centered = rt.post_centered;
+        df.next_centered = rt.next_centered;
+        df.y_discard     = rt.y_discard;
+        CollectiveResNorm du = df;  // reference: BF16 wire, y written, x_out written whenever there is a next norm
+        du.h_inout           = hu;
+        du.x_out             = rt.next ? xu : BufferView{};
+        du.y_discard         = false;
+        df.fp8_ar            = true;
+        if (mx) {
+            df.x_discard          = t.x_mode == 2u;
+            df.mxf4.q_out         = m.q.view().dev_ptr<uint8_t>();
+            df.mxf4.s_out         = m.s.view().dev_ptr<uint32_t>();
+            df.mxf4.row_scale_out = m.r.view().dev_ptr<float>();
+            df.mxf4.q_row_bytes   = q_row;
+            df.mxf4.s_term_bytes  = s_term;
+            df.mxf4.s_kt_bytes    = s_kt;
+            df.mxf4.rows_padded   = t.rows_padded;
+            df.mxf4.terms         = t.terms;
+            du.mxf4               = df.mxf4;
+            du.mxf4.q_out         = m.qr.view().dev_ptr<uint8_t>();
+            du.mxf4.s_out         = m.sr.view().dev_ptr<uint32_t>();
+            du.mxf4.row_scale_out = m.rr.view().dev_ptr<float>();
+        }
+        seq0[r]  = e.comm->completed_seq();
+        Status s = e.stream->copy_h2d_async(y, rt.y[r].data(), nb);
+        if (s.ok()) s = e.stream->copy_h2d_async(h, rt.h.data(), nb);
+        if (s.ok()) s = e.stream->copy_h2d_async(hu, rt.h.data(), nb);
+        if (s.ok()) s = e.stream->copy_h2d_async(pwv, rt.pw.data(), wb);
+        if (s.ok()) s = e.stream->copy_h2d_async(nwv, rt.nw.data(), wb);
+        if (s.ok()) s = e.stream->memset_async(xo, kMxXPoison, nb);
+        if (s.ok()) s = e.stream->memset_async(xu, 0, nb);
+        if (mx) {
+            for (const CudaBuffer* b : {&m.q, &m.qr}) {
+                if (s.ok()) s = e.stream->memset_async(b->view(), kMxPoison, qb);
+            }
+            for (const CudaBuffer* b : {&m.s, &m.sr}) {
+                if (s.ok()) s = e.stream->memset_async(b->view(), kMxPoison, sb);
+            }
+            for (const CudaBuffer* b : {&m.r, &m.rr}) {
+                if (s.ok()) s = e.stream->memset_async(b->view(), kMxPoison, rb);
+            }
+        }
+        if (s.ok()) {
+            fused[r] = e.comm->all_reduce_bf16_res_norm(y, df, *e.stream);  // fused FP8 wire
+            if (fused[r].code == ErrorCode::Unsupported) {
+                seq1[r] = e.comm->completed_seq();
+                st[r]   = e.stream->synchronize();
+                return;
+            }
+            s = fused[r];
+        }
+        if (s.ok()) s = e.stream->synchronize();
+        seq_mid[r] = e.comm->completed_seq();
+        if (s.ok()) s = e.stream->copy_h2d_async(yu, ref_part[r].data(), nb);
+        if (s.ok()) s = e.comm->all_reduce_bf16_res_norm(yu, du, *e.stream);  // BF16 reference on (y_red8, -0)
+        if (s.ok()) s = e.stream->copy_d2h_async(y_f[r].data(), y, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(h_f[r].data(), h, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(x_f[r].data(), xo, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(y_u[r].data(), yu, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(h_u[r].data(), hu, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(x_u[r].data(), xu, nb);
+        if (mx) {
+            if (s.ok()) s = e.stream->copy_d2h_async(q_f[r].data(), m.q.view(), qb);
+            if (s.ok()) s = e.stream->copy_d2h_async(s_f[r].data(), m.s.view(), sb);
+            if (s.ok()) s = e.stream->copy_d2h_async(r_f[r].data(), m.r.view(), rb);
+            if (s.ok()) s = e.stream->copy_d2h_async(q_u[r].data(), m.qr.view(), qb);
+            if (s.ok()) s = e.stream->copy_d2h_async(s_u[r].data(), m.sr.view(), sb);
+            if (s.ok()) s = e.stream->copy_d2h_async(r_u[r].data(), m.rr.view(), rb);
+        }
+        if (s.ok()) s = e.stream->synchronize();
+        seq1[r] = e.comm->completed_seq();
+        st[r]   = s;
+    });
+    if (fused[0].code == ErrorCode::Unsupported || fused[1].code == ErrorCode::Unsupported) {
+        if (fused[0].code != fused[1].code || seq1[0] != seq0[0] || seq1[1] != seq0[1]) {
+            *why = "fused FP8 Unsupported on one rank only, or something was rung";
+            return false;
+        }
+        *unsupported = true;
+        return true;
+    }
+    for (int r = 0; r < 2; ++r) {
+        if (!st[r].ok()) {
+            *why = "rank " + std::to_string(r) + ": " + st[r].message;
+            return false;
+        }
+        if (!f.ep[r].comm->healthy()) {
+            *why = "rank " + std::to_string(r) + " unhealthy: " + f.ep[r].comm->last_error();
+            return false;
+        }
+        if (seq_mid[r] - seq0[r] != 1 || seq1[r] - seq_mid[r] != 1) {
+            *why = "rank " + std::to_string(r) + ": seq advanced by " + std::to_string(seq_mid[r] - seq0[r]) +
+                   " (fused FP8) / " + std::to_string(seq1[r] - seq_mid[r]) + " (reference), expected 1 / 1";
+            return false;
+        }
+    }
+    auto diff16 = [&](const char* what, int r, const std::vector<uint16_t>& got, const std::vector<uint16_t>& want) {
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (got[i] != want[i]) {
+                char buf[200];
+                std::snprintf(buf, sizeof(buf), "rank %d %s[%zu] (row %zu): fused FP8 %04x != reference %04x", r, what,
+                              i, i / d, static_cast<unsigned>(got[i]), static_cast<unsigned>(want[i]));
+                *why = buf;
+                return true;
+            }
+        }
+        return false;
+    };
+    const std::vector<uint16_t> x_poison(n, static_cast<uint16_t>(kMxXPoison | (kMxXPoison << 8)));
+    for (int r = 0; r < 2; ++r) {
+        std::vector<uint16_t> part(n);
+        std::memcpy(part.data(), rt.y[r].data(), nb);
+        if (diff16("y_ref(y_red8 + -0)", r, y_u[r], ref.y)) return false;
+        if (diff16(rt.y_discard ? "y(discard)" : "y", r, y_f[r], rt.y_discard ? part : ref.y)) return false;
+        if (diff16("h_inout", r, h_f[r], h_u[r])) return false;
+        if (diff16(x_wr ? "x_out" : "x_out(untouched)", r, x_f[r], x_wr ? x_u[r] : x_poison)) return false;
+        if (mx && (q_f[r] != q_u[r] || s_f[r] != s_u[r] || r_f[r] != r_u[r])) {
+            *why = "rank " + std::to_string(r) + ": fused FP8 MXF4 images != BF16 reference images";
+            return false;
+        }
+    }
+    if (h_f[0] != h_f[1] || x_f[0] != x_f[1] || (mx && q_f[0] != q_f[1])) {
+        *why = "fused FP8 outputs differ across ranks";
+        return false;
+    }
+    // y_red8 vs the exact BF16 partials. Finite a, b: |y8 - (a + b)| <= 1.01 (2^-4 (|a| + |b|) + 2^-10 (s_a + s_b)) +
+    // 2^-8 |a + b| + 1e-37 unless the perturbed sum legitimately overflows BF16. Non-finite: NaN -> NaN, +-Inf -> the
+    // same Inf (or NaN when that rank's group also holds a NaN); never leaks into other elements.
+    // Cosine over every all-finite row of the tensor (many energy-carrying elements, so the 0.999 floor is never a
+    // statistical fluke; the per-element bound above is the strict check).
+    constexpr double kBf16Overflow = 3.3961775292304e38;  // (0x7F7F + 0x7F80) / 2 in BF16 units
+    const bool       cos_mode      = t.outliers || (rt.mode == 0u && n >= 1024u);
+    double           dot_t = 0, n8_t = 0, nx_t = 0;
+    for (uint32_t row = 0; row < rt.rows; ++row) {
+        double dot = 0, n8 = 0, nx = 0;
+        bool   finite_row = true;
+        for (uint32_t j = 0; j < d; ++j) {
+            const uint64_t i = uint64_t(row) * d + j;
+            uint16_t       ab, bb;
+            std::memcpy(&ab, rt.y[0].data() + 2 * i, 2);
+            std::memcpy(&bb, rt.y[1].data() + 2 * i, 2);
+            const uint16_t y8   = ref.y[i];
+            const bool     fa   = (ab & 0x7F80u) != 0x7F80u, fb = (bb & 0x7F80u) != 0x7F80u;
+            const bool     f8ok = (y8 & 0x7F80u) != 0x7F80u;
+            char           buf[220];
+            if (fa && fb) {
+                const double a = bf2f(ab), b = bf2f(bb), ex = a + b, yv = bf2f(y8);
+                const double sa  = bits_f32(ref.scale[0][i / 128u] & 0x7FFFFFFFu);
+                const double sbs = bits_f32(ref.scale[1][i / 128u] & 0x7FFFFFFFu);
+                const double tol = 1.01 * (0.0625 * (std::fabs(a) + std::fabs(b)) + (sa + sbs) / 1024.0) +
+                                   std::fabs(ex) / 256.0 + 1e-37;
+                const bool ok = f8ok ? std::fabs(yv - ex) <= tol : std::fabs(ex) + tol >= kBf16Overflow;
+                if (!ok) {
+                    std::snprintf(buf, sizeof(buf), "y_red8[%llu]: a=%g b=%g -> %04x (tol %g)",
+                                  static_cast<unsigned long long>(i), a, b, static_cast<unsigned>(y8), tol);
+                    *why = buf;
+                    return false;
+                }
+                if (f8ok) {
+                    dot += yv * ex;
+                    n8 += yv * yv;
+                    nx += ex * ex;
+                } else {
+                    finite_row = false;
+                }
+                continue;
+            }
+            finite_row             = false;
+            const uint16_t exact   = f8_f2bf_rn(bf2f(ab) + bf2f(bb));
+            const bool     nan_grp = ((ref.scale[0][i / 128u] | ref.scale[1][i / 128u]) >> 31) != 0u;
+            const bool     ok      = bf16_nan(exact) ? y8 == 0x7FFFu : (y8 == exact || (nan_grp && y8 == 0x7FFFu));
+            if (!ok) {
+                std::snprintf(buf, sizeof(buf), "y_red8[%llu]: non-finite %04x + %04x -> %04x (exact %04x)",
+                              static_cast<unsigned long long>(i), static_cast<unsigned>(ab), static_cast<unsigned>(bb),
+                              static_cast<unsigned>(y8), static_cast<unsigned>(exact));
+                *why = buf;
+                return false;
+            }
+        }
+        if (finite_row) {
+            dot_t += dot;
+            n8_t += n8;
+            nx_t += nx;
+        }
+    }
+    if (cos_mode && nx_t > 0) {
+        const double c = dot_t / std::sqrt(n8_t * nx_t);
+        *min_cos       = std::min(*min_cos, c);
+        if (!(c >= 0.999)) {
+            char buf[120];
+            std::snprintf(buf, sizeof(buf), "cosine(y_red8, exact) %.6f < 0.999 over the finite rows", c);
+            *why = buf;
+            return false;
+        }
+    }
+    return true;
+}
+
+// Deterministic sweep (R {1, 4, 16, 31, 64} x d {256, 512, 1024, 6656} x T {0, 1, 2}, rotating x mode / value mode /
+// outliers / flags; rows clipped to the fabric) then random trials. SKIPPED when the device reports Unsupported.
+bool prop_res_norm_fp8(CudaDevice& dev, Fabric& f, const prop::Config& cfg, const char* name) {
+    const uint64_t slot = f.ep[0].comm->slot_bytes();
+    const uint64_t half = f.scratch / 2;
+    MxBufs         mb[2];
+    if (!alloc_mx_bufs(dev, f, mb)) return false;
+    bool        ok          = true;
+    bool        unsupported = false;
+    uint32_t    idx         = 0;
+    double      min_cos     = 1.0;
+    std::string why;
+    const uint32_t rows_list[] = {1, 4, 16, 31, 64};
+    const uint32_t dms[]       = {256, 512, 1024, 6656};
+    for (const uint32_t rows0 : rows_list) {
+        for (const uint32_t dm : dms) {
+            const uint64_t max_rows = std::min(slot, half) / (2u * uint64_t(dm));
+            if (max_rows == 0) continue;
+            const uint32_t rows = static_cast<uint32_t>(std::min<uint64_t>(rows0, max_rows));
+            for (uint32_t T = 0; T < 3u && ok && !unsupported; ++T, ++idx) {
+                prop::Rng rng(prop::trial_seed(cfg.seed ^ 0xF8F8ULL, idx));
+                F8Trial   t;
+                t.rn.rows          = rows;
+                t.rn.d_model       = dm;
+                t.rn.post_centered = (idx & 1u) != 0u;
+                t.rn.next_centered = (idx & 2u) != 0u;
+                t.rn.y_discard     = (idx & 4u) != 0u;
+                t.rn.mode          = idx % 4u;
+                t.terms            = T;
+                t.x_mode           = idx % (T == 0u ? 2u : 3u);
+                t.rn.next          = T != 0u || t.x_mode == 0u;
+                t.rows_padded      = (idx % 5u == 0u) ? 256u : 128u;
+                t.outliers         = (idx % 3u) == 1u;
+                fill_f8_values(rng, &t);
+                if (!run_f8_trial(f, mb, t, &why, &unsupported, &min_cos)) {
+                    std::fprintf(stderr, "[PROP FAIL] %s (sweep)\n  input  : %s\n  reason : %s\n", name,
+                                 show_f8(t).c_str(), why.c_str());
+                    ok = false;
+                }
+            }
+        }
+    }
+    if (ok && !unsupported) {
+        std::printf("[prop] PASS %s: %u fixed shapes\n", name, idx);
+        bool skip = false;
+        ok        = prop::check<F8Trial>(
+            name, cfg, [&](prop::Rng& r) { return gen_f8(r, slot, half); },
+            [&](const F8Trial& t, std::string* w) {
+                bool u = false;
+                if (!run_f8_trial(f, mb, t, w, &u, &min_cos)) return false;
+                skip = skip || u;
+                return true;
+            },
+            [](const F8Trial& t) { return show_f8(t); });
+        if (skip) unsupported = true;
+        if (ok) std::printf("[prop] %s: min tensor cosine(y_red8, exact) %.6f\n", name, min_cos);
+    }
+    if (unsupported) std::printf("[prop] SKIP %s: fused FP8 res_norm Unsupported on this device\n", name);
+    on_both([&](int r) { (void)f.ep[r].comm->barrier(); });  // both idle before the synchronous cudaFree
+    return ok;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // --bench-tp2
 // ---------------------------------------------------------------------------------------------------------------------
 struct LatStats {
@@ -2344,6 +2876,17 @@ int main(int argc, char** argv) {
 
     bool ok = true;
     {
+        // Wave G2b: hardware E4M3 cvt == host encoder (byte order pinned), before any fabric / doorbell kernel exists.
+        int major = 0, minor = 0;
+        (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
+        (void)cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0);
+        if (major > 8 || (major == 8 && minor >= 9)) {
+            ok = prop_fp8_cvt(cfg.seed) && ok;
+        } else {
+            std::printf("[prop] SKIP e4m3x2 cvt: CC %d.%d < 8.9\n", major, minor);
+        }
+    }
+    {
         // Default geometry: 16 MiB staging (4 x 4 MiB slots); 1M f32 elements (4 MiB, > 64 KiB: multi-CTA pipeline)
         // fit one chunk.
         Fabric big;
@@ -2361,6 +2904,10 @@ int main(int argc, char** argv) {
         ok = prop_res_norm_mxf4(*dev, big, cfg,
                                 "fused res_norm + MXF4 == res_norm + stand-alone quantizer (16 MiB staging, T 1 / 2, "
                                 "single launch + rows_padded pipeline)") &&
+             ok;
+        ok = prop_res_norm_fp8(*dev, big, cfg,
+                               "fused res_norm over the FP8 E4M3 group-128 wire == host FP8 replica + BF16 fused "
+                               "res_norm (16 MiB staging, R <= 64, T 0 / 1 / 2)") &&
              ok;
         ok = prop_broadcast(big, cfg) && ok;
         ok = prop_slice_overlap(big, cfg) && ok;
@@ -2394,6 +2941,9 @@ int main(int argc, char** argv) {
         ok = prop_res_norm_unsupported(small, small_cfg.seed ^ 0xD1ULL) && ok;
         ok = prop_res_norm_mxf4(*dev, small, small_cfg,
                                 "fused res_norm + MXF4 (64 KiB staging, single launch only, rows clipped to 1 slot)") &&
+             ok;
+        ok = prop_res_norm_fp8(*dev, small, small_cfg,
+                               "fused res_norm FP8 wire (64 KiB staging, rows clipped to one BF16 slot)") &&
              ok;
         for (int r = 0; r < 2; ++r) {
             if (!small.ep[r].comm->healthy()) {

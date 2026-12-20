@@ -81,6 +81,18 @@
 //   <= 64 KiB: st_roce_allreduce_bf16_res_norm_mxf4_exact<T><<<1 + rows_padded - rows, 256>>> (CTA 0 spins + rows).
 //   >  64 KiB: stage_multi -> wait_ack -> st_roce_combine_res_norm_mxf4_multi_exact<T><<<rows_padded, 256>>>.
 // The E2M1 cvt is sm_120+ PTX (guarded; traps below sm_120 — the host returns Unsupported for CC < 12.0).
+//
+// ---- Wave G2b: FP8 E4M3 group-128 wire (kRoceOpResNormFP8, CollectiveResNorm::fp8_ar) -------------------------------
+// Same fused tail (st_roce_res_norm_tail<kTerms>, kTerms 0 / 1 / 2), different step 1. Wire row = [e4m3 codes, d | f32
+// group scales, d / 128 | zero pad to 16 B]. Stage: one warp per 128-group, lane = 4 elements: finite |x| max bits
+// (shfl butterfly), NaN vote, s = div.rn(amax, 448) (0 for an all-zero group), codes cvt.rn.satfinite.e4m3x2(div.rn(x,
+// s)), +-Inf / NaN elements -> reserved code 0x7F | sign, scale sign bit = "group has a NaN". Combine: decode BOTH
+// wire rows (our own staged row from stage_send, the peer's from stage_recv) exactly (integer e4m3 -> f32, mul.rn by
+// |s|) and y_red = __float2bfloat16_rn(__fadd_rn(rank 0, rank 1)), so both ranks are bit-identical. Paths:
+//   rows > 1 or wire > 64 KiB: st_roce_stage_fp8_multi_exact<<<rows>>> -> st_roce_wait_ack_exact ->
+//              st_roce_combine_res_norm_fp8_multi_exact<T><<<rows | rows_padded>>> (never spins).
+//   else     : st_roce_allreduce_fp8_res_norm_exact<T><<<1 | 1 + rows_padded - rows>>> (CTA 0 spins).
+// The E4M3 cvt is sm_89+ PTX (guarded; traps below — the host returns Unsupported for CC < 8.9).
 
 #include "cuda/collective_roce.hpp"
 
@@ -781,6 +793,44 @@ __device__ __forceinline__ void st_roce_mx_zero_row(const RoceResNormMxf4Params&
     if (tid == 0u) mx.row_scale[row] = 0.0f;
 }
 
+// Steps 2-4 (+ MXF4) of a row whose y_red is staged in s_row (shared by the BF16 and the FP8 wire rows; the caller
+// publishes s_row with bar.sync first). kTerms as in st_roce_res_norm_row below.
+template <uint32_t kTerms>
+__device__ __forceinline__ void st_roce_res_norm_tail(const RoceResNormParams& rn, uint16_t* h_row, uint16_t* x_row,
+                                                      uint16_t* s_row, float* s_red, const RoceResNormMxf4Params* mx,
+                                                      uint32_t row, uint32_t* s_redm) {
+    const uint32_t dm  = rn.d_model;
+    const uint32_t tid = threadIdx.x;
+    // Post norm + residual add: n = rA(norm(y_red)); h = rA(h + n). Each thread owns i = t + 256 k from here on.
+    const float inv = st_roce_rms_inv(st_roce_row_sumsq(s_row, dm, s_red), dm, rn.post_eps);
+#pragma unroll 1
+    for (uint32_t i = tid; i < dm; i += kRoceResNormThreads) {
+        const float    n  = st_roce_bf2f(st_roce_f2bf_q(st_roce_norm_apply(st_roce_bf2f(s_row[i]), inv, rn.post_w[i],
+                                                                           rn.post_centered)));
+        const uint16_t hb = st_roce_f2bf_q(__fadd_rn(st_roce_bf2f(h_row[i]), n));
+        h_row[i]          = hb;
+        s_row[i]          = hb;
+    }
+    if (rn.next_w == nullptr) return;  // block-uniform
+    __syncthreads();
+    const float inv2 = st_roce_rms_inv(st_roce_row_sumsq(s_row, dm, s_red), dm, rn.next_eps);
+#pragma unroll 1
+    for (uint32_t i = tid; i < dm; i += kRoceResNormThreads) {
+        const uint16_t xb =
+            st_roce_f2bf_q(st_roce_norm_apply(st_roce_bf2f(s_row[i]), inv2, rn.next_w[i], rn.next_centered));
+        if constexpr (kTerms == 0u) {
+            x_row[i] = xb;
+        } else {
+            if (x_row != nullptr) x_row[i] = xb;  // block-uniform (x_out optional / x_discard)
+            s_row[i] = xb;
+        }
+    }
+    if constexpr (kTerms != 0u) {
+        __syncthreads();  // the strided x writes above vs the block-owned uint4 reads of the quantizer
+        st_roce_mx_quant_row<kTerms>(*mx, row, s_row, dm, s_redm);
+    }
+}
+
 // One row: rank-0-first BF16 sum of (local, peer) -> s_row (and y unless y_discard), post norm + res_add into h (and
 // s_row), optional next norm -> x_out. Must be called by all 256 threads (contains bar.sync); every branch is
 // block-uniform. y_row may alias local_row (in place): the sum step reads and writes each element in one thread.
@@ -788,7 +838,8 @@ __device__ __forceinline__ void st_roce_mx_zero_row(const RoceResNormMxf4Params&
 // the caller separates consecutive rows with __syncthreads().
 // kTerms == 0: the legacy res_norm row (mx / row / s_redm unused). kTerms == 1 / 2 (Wave G2a, next_w host-guaranteed):
 // the next-norm BF16 x is also written back into s_row (same-thread read-then-write), x_out only when x_row != nullptr,
-// then MXF4 row `row` of x is quantized from s_row (st_roce_mx_quant_row).
+// then MXF4 row `row` of x is quantized from s_row (st_roce_mx_quant_row). Steps 2-4 live in st_roce_res_norm_tail
+// (above), shared with the FP8 wire row (st_roce_fp8_res_norm_row).
 template <uint32_t kTerms = 0u>
 __device__ __forceinline__ void st_roce_res_norm_row(const RoceResNormParams& rn, uint16_t* y_row,
                                                      const uint16_t* local_row, const uint16_t* peer_row,
@@ -821,35 +872,180 @@ __device__ __forceinline__ void st_roce_res_norm_row(const RoceResNormParams& rn
         s_row[i] = ys;
     }
     __syncthreads();
+    st_roce_res_norm_tail<kTerms>(rn, h_row, x_row, s_row, s_red, mx, row, s_redm);
+}
 
-    // Post norm + residual add: n = rA(norm(y_red)); h = rA(h + n). Each thread owns i = t + 256 k from here on.
-    const float inv = st_roce_rms_inv(st_roce_row_sumsq(s_row, dm, s_red), dm, rn.post_eps);
-#pragma unroll 1
-    for (uint32_t i = tid; i < dm; i += kRoceResNormThreads) {
-        const float    n  = st_roce_bf2f(st_roce_f2bf_q(st_roce_norm_apply(st_roce_bf2f(s_row[i]), inv, rn.post_w[i],
-                                                                           rn.post_centered)));
-        const uint16_t hb = st_roce_f2bf_q(__fadd_rn(st_roce_bf2f(h_row[i]), n));
-        h_row[i]          = hb;
-        s_row[i]          = hb;
+// ---- Wave G2b: FP8 E4M3 group-128 wire (kRoceOpResNormFP8, see include/stator/collective.hpp fp8_ar) ---------------
+// Warp w of the 256-thread CTA owns groups g = w, w + 8, ... of a row; lane l owns elements 128 g + 4 l .. + 3 (one
+// 32-bit word of codes). Every value-defining step is integer bit logic or explicit non-ftz PTX (div.rn / mul.rn), the
+// encode cvt is the hardware cvt.rn.satfinite.e4m3x2.f32 (sm_89+), the decode is exact integer / power-of-two math, so
+// the bits never depend on the TU flags and a host replica is bit exact. Registers only (no local arrays).
+static_assert(kRoceFp8Group == 128u && kRoceResNormThreads == 256u, "one warp per 128-group (4 elements per lane)");
+constexpr uint32_t kRoceFp8Special = 0x7Fu;  // reserved E4M3 code (e4m3fn NaN pattern): +-Inf / NaN element
+
+__device__ __forceinline__ uint32_t st_roce_fp8_wire_row(uint32_t dm) { return (dm + (dm >> 5) + 15u) & ~15u; }
+
+// 4 consecutive BF16 (x = elements 0 | 1 << 16, y = 2 | 3 << 16); one 64-bit access when 8 B aligned (block-uniform:
+// rows are 256 B multiples apart, so only the base of y decides).
+__device__ __forceinline__ uint2 st_roce_ld_bf16x4(const uint16_t* p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 7u) == 0u) return *reinterpret_cast<const uint2*>(p);
+    return make_uint2(uint32_t(p[0]) | (uint32_t(p[1]) << 16), uint32_t(p[2]) | (uint32_t(p[3]) << 16));
+}
+
+__device__ __forceinline__ void st_roce_st_bf16x4(uint16_t* p, uint2 v) {
+    if ((reinterpret_cast<uintptr_t>(p) & 7u) == 0u) {
+        *reinterpret_cast<uint2*>(p) = v;
+        return;
     }
-    if (rn.next_w == nullptr) return;  // block-uniform
-    __syncthreads();
-    const float inv2 = st_roce_rms_inv(st_roce_row_sumsq(s_row, dm, s_red), dm, rn.next_eps);
+    p[0] = static_cast<uint16_t>(v.x & 0xFFFFu);
+    p[1] = static_cast<uint16_t>(v.x >> 16);
+    p[2] = static_cast<uint16_t>(v.y & 0xFFFFu);
+    p[3] = static_cast<uint16_t>(v.y >> 16);
+}
+
+// 4 FP32 -> 4 packed E4M3 bytes (byte j = v_j), cvt.rn.satfinite: RNE, |v| > 448 -> +-448, -0 -> 0x80. PTX packs the
+// FIRST source into the UPPER byte of the .b16 result, so each pair is passed (odd, even); mov.b32 {lo, hi} puts the
+// first .b16 into bits [15:0]. sm_89+ PTX only.
+__device__ __forceinline__ uint32_t st_roce_fp8_cvt_e4m3x4(float v0, float v1, float v2, float v3) {
+    uint32_t packed = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    asm("{\n"
+        "  .reg .b16 p01, p23;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 p01, %2, %1;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 p23, %4, %3;\n"
+        "  mov.b32 %0, {p01, p23};\n"
+        "}\n"
+        : "=r"(packed)
+        : "f"(v0), "f"(v1), "f"(v2), "f"(v3));
+#else
+    (void)v0, (void)v1, (void)v2, (void)v3;
+#  if defined(__CUDA_ARCH__)
+    __trap();  // unreachable: all_reduce_bf16_res_norm rejects fp8_ar on CC < 8.9 devices (Unsupported)
+#  endif
+#endif
+    return packed;
+}
+
+// Encode input of BF16 element b (bits) of a group with finite |max| bits am and scale s: 0 for a non-finite element
+// (its byte is replaced by the reserved code), x itself when am == 0 (+-0 keeps its sign, no 0 / 0), else div.rn(x, s).
+__device__ __forceinline__ float st_roce_fp8_pre(uint32_t b, uint32_t am, float s) {
+    if ((b & 0x7FFFu) >= 0x7F80u) return 0.0f;
+    const float x = st_roce_bf2f(static_cast<uint16_t>(b));
+    return am == 0u ? x : st_roce_mx_div_rn(x, s);
+}
+
+// Byte j of w := 0x7F | sign(b) when BF16 b is +-Inf / NaN.
+__device__ __forceinline__ uint32_t st_roce_fp8_special(uint32_t w, uint32_t b, uint32_t j) {
+    if ((b & 0x7FFFu) < 0x7F80u) return w;
+    const uint32_t code = kRoceFp8Special | ((b >> 8) & 0x80u);
+    return (w & ~(0xFFu << (8u * j))) | (code << (8u * j));
+}
+
+// Group g of the BF16 row `src` -> codes at wire[128 g + 4 lane ..] and (lane 0) the scale word at wire[d + 4 g].
+// All 32 lanes call it (shuffles / vote). amax = max |x| bits over the FINITE elements (order-free integer max);
+// s = amax == 0 ? +0 : div.rn(amax, 448) (>= 2^-142 > 0 for any nonzero BF16); scale word = bits(s) | (any NaN) << 31.
+__device__ __forceinline__ void st_roce_fp8_quant_group(const uint16_t* src, uint8_t* wire, uint32_t dm, uint32_t g,
+                                                        uint32_t lane) {
+    const uint32_t e0 = g * kRoceFp8Group + lane * 4u;
+    const uint2    x  = st_roce_ld_bf16x4(src + e0);
+    const uint32_t b0 = x.x & 0xFFFFu, b1 = x.x >> 16, b2 = x.y & 0xFFFFu, b3 = x.y >> 16;
+    const uint32_t a0 = b0 & 0x7FFFu, a1 = b1 & 0x7FFFu, a2 = b2 & 0x7FFFu, a3 = b3 & 0x7FFFu;
+    uint32_t       am = 0u;
+    am                = (a0 < 0x7F80u && a0 > am) ? a0 : am;
+    am                = (a1 < 0x7F80u && a1 > am) ? a1 : am;
+    am                = (a2 < 0x7F80u && a2 > am) ? a2 : am;
+    am                = (a3 < 0x7F80u && a3 > am) ? a3 : am;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint32_t o = __shfl_xor_sync(0xFFFFFFFFu, am, off);
+        am               = am > o ? am : o;
+    }
+    const uint32_t nan = __any_sync(0xFFFFFFFFu, a0 > 0x7F80u || a1 > 0x7F80u || a2 > 0x7F80u || a3 > 0x7F80u) ? 1u
+                                                                                                             : 0u;
+    const float s = am == 0u ? 0.0f : st_roce_mx_div_rn(st_roce_bf2f(static_cast<uint16_t>(am)), 448.0f);
+    uint32_t    w = st_roce_fp8_cvt_e4m3x4(st_roce_fp8_pre(b0, am, s), st_roce_fp8_pre(b1, am, s),
+                                           st_roce_fp8_pre(b2, am, s), st_roce_fp8_pre(b3, am, s));
+    w = st_roce_fp8_special(w, b0, 0u);
+    w = st_roce_fp8_special(w, b1, 1u);
+    w = st_roce_fp8_special(w, b2, 2u);
+    w = st_roce_fp8_special(w, b3, 3u);
+    st_roce_st_cg(reinterpret_cast<uint32_t*>(wire + e0), w);
+    if (lane == 0u) st_roce_st_cg(reinterpret_cast<uint32_t*>(wire + dm + 4u * g), __float_as_uint(s) | (nan << 31));
+}
+
+// One BF16 row -> its FP8 wire row (all 256 threads; no barrier). The 0..12 pad bytes are zeroed (deterministic wire).
+__device__ __forceinline__ void st_roce_fp8_stage_row(const uint16_t* src, uint8_t* wire, uint32_t dm) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t ng   = dm / kRoceFp8Group;
 #pragma unroll 1
-    for (uint32_t i = tid; i < dm; i += kRoceResNormThreads) {
-        const uint16_t xb =
-            st_roce_f2bf_q(st_roce_norm_apply(st_roce_bf2f(s_row[i]), inv2, rn.next_w[i], rn.next_centered));
-        if constexpr (kTerms == 0u) {
-            x_row[i] = xb;
-        } else {
-            if (x_row != nullptr) x_row[i] = xb;  // block-uniform (x_out optional / x_discard)
-            s_row[i] = xb;
+    for (uint32_t g = threadIdx.x >> 5; g < ng; g += kRoceResNormThreads / 32u) {
+        st_roce_fp8_quant_group(src, wire, dm, g, lane);
+    }
+    if (threadIdx.x == 0u) {
+#pragma unroll 1
+        for (uint32_t o = dm + (dm >> 5); o < st_roce_fp8_wire_row(dm); o += 4u) {
+            st_roce_st_cg(reinterpret_cast<uint32_t*>(wire + o), 0u);
         }
     }
-    if constexpr (kTerms != 0u) {
-        __syncthreads();  // the strided x writes above vs the block-owned uint4 reads of the quantizer
-        st_roce_mx_quant_row<kTerms>(*mx, row, s_row, dm, s_redm);
+}
+
+// E4M3 code (not reserved) -> exact FP32: e != 0: (1 + m / 8) 2^(e - 7) by bits; e == 0: m * 2^-9 (exact cvt + mul).
+__device__ __forceinline__ float st_roce_fp8_e4m3f(uint32_t c) {
+    const uint32_t e    = (c >> 3) & 15u;
+    const uint32_t m    = c & 7u;
+    const uint32_t sign = (c & 0x80u) << 24;
+    if (e != 0u) return __uint_as_float(sign | ((e + 120u) << 23) | (m << 20));
+    return __uint_as_float(sign | __float_as_uint(st_roce_mx_mul_rn(static_cast<float>(m), 0.001953125f)));
+}
+
+// Decode byte c with group scale word sw: reserved code -> qNaN (group has a NaN) or +-Inf; else mul.rn(e4m3, |s|).
+__device__ __forceinline__ float st_roce_fp8_dec(uint32_t c, uint32_t sw) {
+    if ((c & 0x7Fu) == kRoceFp8Special) {
+        return __uint_as_float((sw >> 31) != 0u ? 0x7FC00000u : (0x7F800000u | ((c & 0x80u) << 24)));
     }
+    return st_roce_mx_mul_rn(st_roce_fp8_e4m3f(c), __uint_as_float(sw & 0x7FFFFFFFu));
+}
+
+// y_red byte j of the packed codes: __float2bfloat16_rn(add.rn(dec(rank 0), dec(rank 1))) (rank-0-first on both ranks).
+__device__ __forceinline__ uint32_t st_roce_fp8_sum_elem(uint32_t c0, uint32_t s0, uint32_t c1, uint32_t s1,
+                                                         uint32_t j) {
+    const float v0 = st_roce_fp8_dec((c0 >> (8u * j)) & 0xFFu, s0);
+    const float v1 = st_roce_fp8_dec((c1 >> (8u * j)) & 0xFFu, s1);
+    return static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(__fadd_rn(v0, v1))));
+}
+
+// FP8 row: y_red = sum of the decoded local (our own staged wire row) and peer wire rows -> s_row (+ y unless
+// y_discard), then steps 2-4 (+ MXF4). All 256 threads (bar.sync inside). Both wire rows are mapped staging memory
+// read with ld.global.cv (the local one was written by this or an earlier stream-ordered kernel and stays untouched
+// until this rank's next ring, invariant R3).
+template <uint32_t kTerms>
+__device__ __forceinline__ void st_roce_fp8_res_norm_row(const RoceResNormParams& rn, uint16_t* y_row,
+                                                         const uint8_t* local_w, const uint8_t* peer_w, uint16_t* h_row,
+                                                         uint16_t* x_row, bool rank0, uint16_t* s_row, float* s_red,
+                                                         const RoceResNormMxf4Params* mx, uint32_t row,
+                                                         uint32_t* s_redm) {
+    const uint32_t dm      = rn.d_model;
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t ng      = dm / kRoceFp8Group;
+    const bool     write_y = rn.y_discard == 0u;
+    const uint8_t* w0      = rank0 ? local_w : peer_w;
+    const uint8_t* w1      = rank0 ? peer_w : local_w;
+#pragma unroll 1
+    for (uint32_t g = threadIdx.x >> 5; g < ng; g += kRoceResNormThreads / 32u) {
+        const uint32_t e0 = g * kRoceFp8Group + lane * 4u;
+        const uint32_t c0 = st_roce_ld_cv(reinterpret_cast<const uint32_t*>(w0 + e0));
+        const uint32_t c1 = st_roce_ld_cv(reinterpret_cast<const uint32_t*>(w1 + e0));
+        const uint32_t s0 = st_roce_ld_cv(reinterpret_cast<const uint32_t*>(w0 + dm + 4u * g));
+        const uint32_t s1 = st_roce_ld_cv(reinterpret_cast<const uint32_t*>(w1 + dm + 4u * g));
+        const uint2    ys = make_uint2(st_roce_fp8_sum_elem(c0, s0, c1, s1, 0u) |
+                                           (st_roce_fp8_sum_elem(c0, s0, c1, s1, 1u) << 16),
+                                       st_roce_fp8_sum_elem(c0, s0, c1, s1, 2u) |
+                                           (st_roce_fp8_sum_elem(c0, s0, c1, s1, 3u) << 16));
+        *reinterpret_cast<uint2*>(s_row + e0) = ys;
+        if (write_y) st_roce_st_bf16x4(y_row + e0, ys);
+    }
+    __syncthreads();
+    st_roce_res_norm_tail<kTerms>(rn, h_row, x_row, s_row, s_red, mx, row, s_redm);
 }
 
 // Writes the per-slot descriptor and rings req_seq (one thread).
@@ -896,6 +1092,25 @@ __device__ __forceinline__ uint32_t st_roce_wait_ack(DoorbellCtrl* ctrl, uint64_
             }
         }
         if (spins > kRoceSpinHot) __nanosleep(128u);
+    }
+}
+
+// Thread 0 of EVERY CTA of a multi-CTA stage grid, after the CTA's staging stores + bar.sync (always called, even when
+// the CTA skipped its work after a fault, so the ticket can never wedge). Ordering chain to the CPU proxy / NIC
+// (system scope), .sys fences on tid 0 only (FENCE RULE):
+//   CTA      : writer __stcg stores -> bar.sync -> thread 0 fence.sc.sys (one per CTA)
+//   ticket   : atom.acq_rel.gpu (releases this CTA's history; the last CTA acquires every earlier CTA's)
+//   last CTA : fence.sc.sys -> reset ticket -> cmd[slot] (relaxed.sys) -> fence.sc.sys -> st.release.sys req_seq
+__device__ __forceinline__ void st_roce_stage_ticket_ring(const RoceKernelParams& p, uint64_t seq, uint64_t nbytes,
+                                                          uint32_t chunk_idx, uint32_t nchunks, bool go) {
+    __threadfence_system();
+    const uint32_t prev = st_roce_atom_add_acq_rel_gpu_u32(p.ticket, 1u);
+    if (prev == gridDim.x - 1u) {
+        __threadfence_system();
+        // Every other CTA already took its ticket and touches it no more; the next stream-ordered launch starts only
+        // after this grid retires, so the reset cannot race.
+        (void)atomicExch(p.ticket, 0u);
+        if (go && st_roce_flags_bad(p.ctrl) == 0u) st_roce_ring(p.ctrl, seq, nbytes, p.op, chunk_idx, nchunks);
     }
 }
 
@@ -1051,22 +1266,8 @@ __global__ void st_roce_stage_multi_exact(RoceKernelParams p, uint64_t src_off, 
         st_roce_stage<uint16_t>(p.stage_send + (seq & kRoceSlotMask) * p.slot_bytes,
                                 static_cast<const uint8_t*>(p.src) + src_off, nbytes, gtid, stride);
     }
-    // Ordering chain to the CPU proxy / NIC (system scope), .sys fences on tid 0 only (FENCE RULE):
-    //   CTA      : writer __stcg stores -> bar.sync -> thread 0 fence.sc.sys (one per CTA, <= 48 per grid)
-    //   ticket   : atom.acq_rel.gpu (releases this CTA's history; the last CTA acquires every earlier CTA's)
-    //   last CTA : fence.sc.sys -> reset ticket -> cmd[slot] (relaxed.sys) -> fence.sc.sys -> st.release.sys req_seq
     __syncthreads();
-    if (tid == 0u) {
-        __threadfence_system();
-        const uint32_t prev = st_roce_atom_add_acq_rel_gpu_u32(p.ticket, 1u);
-        if (prev == gridDim.x - 1u) {
-            __threadfence_system();
-            // Every other CTA already took its ticket and touches it no more; the next stream-ordered launch starts
-            // only after this grid retires, so the reset cannot race.
-            (void)atomicExch(p.ticket, 0u);
-            if (s_go != 0u && st_roce_flags_bad(ctrl) == 0u) st_roce_ring(ctrl, seq, nbytes, p.op, chunk_idx, nchunks);
-        }
-    }
+    if (tid == 0u) st_roce_stage_ticket_ring(p, seq, nbytes, chunk_idx, nchunks, s_go != 0u);
 }
 
 // Waits for ack_seq >= dev_seq + 1 and advances dev_seq (1 warp; only thread 0 spins).
@@ -1291,6 +1492,137 @@ __global__ void st_roce_combine_res_norm_mxf4_multi_exact(RoceKernelParams p, Ro
                                  s_redm);
 }
 
+// ---- Kernels: Wave G2b fused FP8-wire all-reduce + RMSNorm + res_add + next RMSNorm (+ MXF4 for kTerms 1 / 2) -------
+// One chunk of rows * wire_row bytes (host-validated <= slot_bytes, d_model % 128 == 0). kTerms == 0: mx unused.
+// Single launch (rows == 1 with <= 64 KiB, or no device ticket), grid 1 (kTerms 0) or 1 + rows_padded - rows:
+//   CTA 0      : quantize rows 0..R-1 into stage_send[slot] -> ring -> spin -> FP8 rows 0..R-1 (the ONLY spinning CTA).
+//   CTA b >= 1 : zero-fills padded row rows + b - 1 and exits (kTerms 1 / 2 only; never waits on the doorbell).
+template <uint32_t kTerms>
+__launch_bounds__(kRoceResNormThreads)
+__global__ void st_roce_allreduce_fp8_res_norm_exact(RoceKernelParams p, RoceResNormParams rn,
+                                                     RoceResNormMxf4Params mx) {
+    static_assert(kTerms <= 2u, "0 (no MXF4), 1 or 2 activation terms");
+    __shared__ __align__(16) uint16_t s_row[kRoceResNormMaxDim];
+    __shared__ float                  s_red[8];
+    __shared__ uint32_t               s_redm[8];
+    __shared__ uint32_t               s_go;
+    __shared__ unsigned long long     s_base;
+    DoorbellCtrl*  ctrl = p.ctrl;
+    const uint32_t tid  = threadIdx.x;
+    if (tid == 0u) {
+        s_go   = (st_roce_flags_bad(ctrl) == 0u) ? 1u : 0u;
+        s_base = static_cast<unsigned long long>(st_roce_ld_relaxed_sys_u64(&ctrl->dev_seq));
+    }
+    __syncthreads();
+    if (s_go == 0u) return;  // dead communicator: skip (host reports the fault)
+    if constexpr (kTerms != 0u) {
+        if (blockIdx.x != 0u) {  // padded-row CTA (block-uniform): rows_padded - rows of them, host-validated
+            st_roce_mx_zero_row<kTerms>(mx, rn.rows + (blockIdx.x - 1u), rn.d_model);
+            return;
+        }
+    }
+    const uint32_t  dm    = rn.d_model;
+    const uint64_t  wrow  = st_roce_fp8_wire_row(dm);
+    const uint64_t  seq   = static_cast<uint64_t>(s_base) + 1u;
+    const uint64_t  slot  = seq & kRoceSlotMask;
+    const uint16_t* local = static_cast<const uint16_t*>(p.src);
+    uint8_t*        ssend = p.stage_send + slot * p.slot_bytes;
+    const uint8_t*  srecv = p.stage_recv + slot * p.slot_bytes;
+
+    // 1. quantize the local y rows into the FP8 wire (no per-thread .sys fence: see FENCE RULE)
+#pragma unroll 1
+    for (uint32_t r = 0u; r < rn.rows; ++r) {
+        st_roce_fp8_stage_row(local + static_cast<uint64_t>(r) * dm, ssend + r * wrow, dm);
+    }
+    __syncthreads();
+    // 2 + 3. ring (tid 0: fence.sc.sys + st.release.sys) and wait for the peer's wire rows of the same seq
+    if (tid == 0u) {
+        st_roce_ring(ctrl, seq, static_cast<uint64_t>(rn.rows) * wrow, p.op, 0u, 1u);
+        const uint32_t ok = st_roce_wait_ack(ctrl, seq, p.timeout_ns);
+        if (ok != 0u) st_roce_st_relaxed_sys_u64(&ctrl->dev_seq, seq);
+        __threadfence_system();
+        s_go = ok;
+    }
+    __syncthreads();
+    if (s_go == 0u) return;  // timeout / abort: sticky fault recorded, outputs left untouched
+    // tid 0's ld.acquire.sys of ack_seq + the bar.sync above order every thread's __ldcv stage_recv loads.
+
+    // 4. rows (stage_recv[slot] stays untouched by the peer until this rank rings seq + 2 — invariant R2)
+    uint16_t*  y     = static_cast<uint16_t*>(p.dst);
+    const bool rank0 = p.rank == 0;
+#pragma unroll 1
+    for (uint32_t r = 0u; r < rn.rows; ++r) {
+        const uint64_t off = static_cast<uint64_t>(r) * dm;
+        st_roce_fp8_res_norm_row<kTerms>(rn, y + off, ssend + r * wrow, srecv + r * wrow, rn.h + off,
+                                         rn.x_out != nullptr ? rn.x_out + off : nullptr, rank0, s_row, s_red, &mx, r,
+                                         s_redm);
+        __syncthreads();  // s_row / s_red / s_redm of row r fully consumed before row r + 1 overwrites them
+    }
+}
+
+// Multi-CTA FP8 stage (rows > 1 or wire > 64 KiB): grid = rows, CTA r quantizes row r into stage_send[slot(seq)],
+// seq = dev_seq + 1; the last CTA (device-memory ticket, st_roce_stage_ticket_ring) rings rows * wire_row bytes.
+__launch_bounds__(kRoceResNormThreads)
+__global__ void st_roce_stage_fp8_multi_exact(RoceKernelParams p, RoceResNormParams rn) {
+    __shared__ uint32_t           s_go;
+    __shared__ unsigned long long s_seq;
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) {
+        s_go  = (st_roce_flags_bad(p.ctrl) == 0u) ? 1u : 0u;
+        s_seq = static_cast<unsigned long long>(st_roce_ld_relaxed_sys_u64(&p.ctrl->dev_seq) + 1u);
+    }
+    __syncthreads();
+    const uint64_t seq  = static_cast<uint64_t>(s_seq);
+    const uint32_t dm   = rn.d_model;
+    const uint64_t wrow = st_roce_fp8_wire_row(dm);
+    if (s_go != 0u) {
+        st_roce_fp8_stage_row(static_cast<const uint16_t*>(p.src) + static_cast<uint64_t>(blockIdx.x) * dm,
+                              p.stage_send + (seq & kRoceSlotMask) * p.slot_bytes + blockIdx.x * wrow, dm);
+    }
+    __syncthreads();
+    if (tid == 0u) st_roce_stage_ticket_ring(p, seq, static_cast<uint64_t>(rn.rows) * wrow, 0u, 1u, s_go != 0u);
+}
+
+// Multi-CTA FP8 combine: grid = rows (kTerms 0) or rows_padded, after st_roce_wait_ack_exact advanced dev_seq to the
+// chunk's seq. Every CTA re-acquires ack_seq and checks the sticky fault flag first; CTA r < rows runs FP8 row r,
+// r >= rows zero-fills padded row r (kTerms 1 / 2). Never spins.
+template <uint32_t kTerms>
+__launch_bounds__(kRoceResNormThreads)
+__global__ void st_roce_combine_res_norm_fp8_multi_exact(RoceKernelParams p, RoceResNormParams rn,
+                                                         RoceResNormMxf4Params mx) {
+    static_assert(kTerms <= 2u, "0 (no MXF4), 1 or 2 activation terms");
+    __shared__ __align__(16) uint16_t s_row[kRoceResNormMaxDim];
+    __shared__ float                  s_red[8];
+    __shared__ uint32_t               s_redm[8];
+    __shared__ uint32_t               s_go;
+    __shared__ unsigned long long     s_seq;
+    DoorbellCtrl*  ctrl = p.ctrl;
+    const uint32_t tid  = threadIdx.x;
+    if (tid == 0u) {
+        const uint64_t seq = st_roce_ld_relaxed_sys_u64(&ctrl->dev_seq);
+        const uint64_t ack = st_roce_ld_acquire_sys_u64(&ctrl->ack_seq);
+        const uint32_t ok  = (st_roce_ld_relaxed_sys_u32(&ctrl->fault_flag) == 0u && seq != 0u && ack >= seq) ? 1u : 0u;
+        s_go  = ok;
+        s_seq = static_cast<unsigned long long>(seq);
+    }
+    __syncthreads();
+    if (s_go == 0u) return;  // the wait for this chunk failed (sticky fault): outputs untouched, host reports
+    const uint32_t row = blockIdx.x;
+    if constexpr (kTerms != 0u) {
+        if (row >= rn.rows) {  // padded row (block-uniform)
+            st_roce_mx_zero_row<kTerms>(mx, row, rn.d_model);
+            return;
+        }
+    }
+    // tid 0's ld.acquire.sys of ack_seq + the bar.sync above order every thread's __ldcv stage_recv loads.
+    const uint64_t slot = static_cast<uint64_t>(s_seq) & kRoceSlotMask;
+    const uint64_t wofs = slot * p.slot_bytes + static_cast<uint64_t>(row) * st_roce_fp8_wire_row(rn.d_model);
+    const uint64_t off  = static_cast<uint64_t>(row) * rn.d_model;
+    st_roce_fp8_res_norm_row<kTerms>(rn, static_cast<uint16_t*>(p.dst) + off, p.stage_send + wofs,
+                                     p.stage_recv + wofs, rn.h + off, rn.x_out != nullptr ? rn.x_out + off : nullptr,
+                                     p.rank == 0, s_row, s_red, &mx, row, s_redm);
+}
+
 // ---- Eager kernel load -------------------------------------------------------------------------------------------
 // Under CUDA_MODULE_LOADING=LAZY (the default) the first launch of a function loads it, and loading may require a
 // context synchronization. With two ranks in one context (loopback on one GPU) a first launch on one rank while the
@@ -1319,6 +1651,13 @@ Status preload_roce_kernels() {
     load(st_roce_allreduce_bf16_res_norm_mxf4_exact<2u>);
     load(st_roce_combine_res_norm_mxf4_multi_exact<1u>);
     load(st_roce_combine_res_norm_mxf4_multi_exact<2u>);
+    load(st_roce_allreduce_fp8_res_norm_exact<0u>);
+    load(st_roce_allreduce_fp8_res_norm_exact<1u>);
+    load(st_roce_allreduce_fp8_res_norm_exact<2u>);
+    load(st_roce_stage_fp8_multi_exact);
+    load(st_roce_combine_res_norm_fp8_multi_exact<0u>);
+    load(st_roce_combine_res_norm_fp8_multi_exact<1u>);
+    load(st_roce_combine_res_norm_fp8_multi_exact<2u>);
     if (e != cudaSuccess) {
         return Status::Err(ErrorCode::CudaError, std::string("st_roce kernel preload: ") + cudaGetErrorString(e));
     }
@@ -1364,6 +1703,13 @@ Status roce_kernel_attrs_for_test(uint64_t* max_local_bytes, uint64_t* max_stati
     probe("st_roce_allreduce_bf16_res_norm_mxf4_exact<2>", st_roce_allreduce_bf16_res_norm_mxf4_exact<2u>);
     probe("st_roce_combine_res_norm_mxf4_multi_exact<1>", st_roce_combine_res_norm_mxf4_multi_exact<1u>);
     probe("st_roce_combine_res_norm_mxf4_multi_exact<2>", st_roce_combine_res_norm_mxf4_multi_exact<2u>);
+    probe("st_roce_allreduce_fp8_res_norm_exact<0>", st_roce_allreduce_fp8_res_norm_exact<0u>);
+    probe("st_roce_allreduce_fp8_res_norm_exact<1>", st_roce_allreduce_fp8_res_norm_exact<1u>);
+    probe("st_roce_allreduce_fp8_res_norm_exact<2>", st_roce_allreduce_fp8_res_norm_exact<2u>);
+    probe("st_roce_stage_fp8_multi_exact", st_roce_stage_fp8_multi_exact);
+    probe("st_roce_combine_res_norm_fp8_multi_exact<0>", st_roce_combine_res_norm_fp8_multi_exact<0u>);
+    probe("st_roce_combine_res_norm_fp8_multi_exact<1>", st_roce_combine_res_norm_fp8_multi_exact<1u>);
+    probe("st_roce_combine_res_norm_fp8_multi_exact<2>", st_roce_combine_res_norm_fp8_multi_exact<2u>);
     if (e != cudaSuccess) {
         return Status::Err(ErrorCode::CudaError, std::string("st_roce kernel attributes: ") + cudaGetErrorString(e));
     }
@@ -1452,6 +1798,40 @@ Status st_roce_launch_res_norm(const RoceKernelParams& p, const RoceResNormParam
     return st_roce_launch_status("res_norm");
 }
 
+// FP8 wire res_norm (Wave G2b, exactly one chunk of rows * wire_row bytes, host-validated): rows > 1 or wire > 64 KiB
+// with a device ticket -> stage_fp8_multi (grid rows) -> wait_ack -> combine_fp8_multi (grid rows | rows_padded); else
+// the single launch (grid 1 | 1 + rows_padded - rows). seq = dev_seq + 1 on both paths. mx: nullptr or terms 1 / 2.
+Status st_roce_launch_res_norm_fp8(const RoceKernelParams& p, const RoceResNormParams& rn,
+                                   const RoceResNormMxf4Params* mx, cudaStream_t s) {
+    const uint64_t              wire  = static_cast<uint64_t>(rn.rows) * fp8_row_wire_bytes(rn.d_model);
+    const uint32_t              terms = mx != nullptr ? mx->terms : 0u;
+    const RoceResNormMxf4Params m     = mx != nullptr ? *mx : RoceResNormMxf4Params{};
+    const uint32_t              rows  = rn.rows;
+    if (p.fast != 0u && p.ticket != nullptr && (rows > 1u || wire > kRoceFastMinBytes)) {
+        st_roce_stage_fp8_multi_exact<<<rows, kRoceResNormThreads, 0, s>>>(p, rn);
+        Status st = st_roce_launch_status("res_norm fp8 stage_multi");
+        if (!st.ok()) return st;
+        st_roce_wait_ack_exact<<<1, kRoceWaitThreads, 0, s>>>(p);
+        if (terms == 1u) {
+            st_roce_combine_res_norm_fp8_multi_exact<1u><<<m.rows_padded, kRoceResNormThreads, 0, s>>>(p, rn, m);
+        } else if (terms == 2u) {
+            st_roce_combine_res_norm_fp8_multi_exact<2u><<<m.rows_padded, kRoceResNormThreads, 0, s>>>(p, rn, m);
+        } else {
+            st_roce_combine_res_norm_fp8_multi_exact<0u><<<rows, kRoceResNormThreads, 0, s>>>(p, rn, m);
+        }
+        return st_roce_launch_status("res_norm fp8 pipeline");
+    }
+    const uint32_t grid = terms != 0u ? 1u + (m.rows_padded - rows) : 1u;  // rows <= rows_padded (validated)
+    if (terms == 1u) {
+        st_roce_allreduce_fp8_res_norm_exact<1u><<<grid, kRoceResNormThreads, 0, s>>>(p, rn, m);
+    } else if (terms == 2u) {
+        st_roce_allreduce_fp8_res_norm_exact<2u><<<grid, kRoceResNormThreads, 0, s>>>(p, rn, m);
+    } else {
+        st_roce_allreduce_fp8_res_norm_exact<0u><<<grid, kRoceResNormThreads, 0, s>>>(p, rn, m);
+    }
+    return st_roce_launch_status("res_norm fp8");
+}
+
 // Device-side contract of the fused MXF4 parameters (all_reduce_bf16_res_norm validates the user-facing form and
 // returns InvalidArgument / Unsupported first; this is the last line of defence before a launch).
 bool st_roce_mxf4_params_ok(const RoceResNormParams& rn, const RoceResNormMxf4Params& mx) {
@@ -1470,7 +1850,7 @@ Status launch_roce_collective(const RoceKernelParams& p, void* stream, const Roc
                               const RoceResNormMxf4Params* mx) {
     if (p.count == 0) return Status::Ok();
     const bool mx_on = mx != nullptr && mx->terms != 0u;
-    if (mx_on && p.op != kRoceOpResNormBF16) {
+    if (mx_on && !is_res_norm_op(p.op)) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: mxf4 parameters need the res_norm op");
     }
     if (p.ctrl == nullptr || p.stage_send == nullptr || p.stage_recv == nullptr || p.src == nullptr ||
@@ -1481,16 +1861,21 @@ Status launch_roce_collective(const RoceKernelParams& p, void* stream, const Roc
         return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: bad slot size / rank");
     }
     if (p.op != kRoceOpSumBF16 && p.op != kRoceOpSumF32 && p.op != kRoceOpGatherBF16 && p.op != kRoceOpHcWriteBF16 &&
-        p.op != kRoceOpResNormBF16) {
+        !is_res_norm_op(p.op)) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: unknown op");
     }
-    if (p.op == kRoceOpResNormBF16) {
+    if (is_res_norm_op(p.op)) {
         // Pairing: legacy next_w <=> x_out; with mxf4 next_w is required and x_out optional (x_out => next_w).
+        // One chunk: the BF16 vector (op 5) or the FP8 wire rows (op 6, d_model % 128 == 0) fit ONE slot.
+        const bool fp8 = p.op == kRoceOpResNormFP8;
         if (rn == nullptr || rn->post_w == nullptr || rn->h == nullptr || rn->rows == 0u || rn->d_model == 0u ||
             rn->d_model > kRoceResNormMaxDim ||
             (mx_on ? (rn->x_out != nullptr && rn->next_w == nullptr)
                    : ((rn->next_w == nullptr) != (rn->x_out == nullptr))) ||
-            p.count != static_cast<uint64_t>(rn->rows) * rn->d_model || p.count * 2u > p.slot_bytes) {
+            p.count != static_cast<uint64_t>(rn->rows) * rn->d_model ||
+            (fp8 ? (rn->d_model % kRoceFp8Group != 0u ||
+                    static_cast<uint64_t>(rn->rows) * fp8_row_wire_bytes(rn->d_model) > p.slot_bytes)
+                 : p.count * 2u > p.slot_bytes)) {
             return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: bad res_norm parameters");
         }
         if (mx_on && !st_roce_mxf4_params_ok(*rn, *mx)) {
@@ -1513,6 +1898,7 @@ Status launch_roce_collective(const RoceKernelParams& p, void* stream, const Roc
 
     const cudaStream_t s      = static_cast<cudaStream_t>(stream);
     const uint64_t     nbytes = q.count * elem;
+    if (q.op == kRoceOpResNormFP8) return st_roce_launch_res_norm_fp8(q, *rn, mx_on ? mx : nullptr, s);  // one chunk
     if (q.op == kRoceOpResNormBF16) {  // nchunks == 1 (validated above)
         return st_roce_launch_res_norm(q, *rn, mx_on ? mx : nullptr, s);
     }
