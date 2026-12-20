@@ -1690,8 +1690,8 @@ __global__ void st_roce_combine_res_norm_mxf4_multi_exact(RoceKernelParams p, Ro
     __syncthreads();
     if (s_go == 0u) return;  // the wait for this chunk failed (sticky fault): outputs untouched, host reports
     const uint32_t row = blockIdx.x;
-    if (row >= rn.rows) {  // padded row (block-uniform)
-        st_roce_mx_zero_row<kTerms>(mx, row, rn.d_model);
+    if (row >= rn.rows) {  // padded rows (block-uniform; 8 rows per extra CTA)
+        st_roce_mx_zero_pad_rows<kTerms>(mx, rn.rows, row - rn.rows, rn.d_model);
         return;
     }
     // tid 0's ld.acquire.sys of ack_seq + the bar.sync above order every thread's __ldcv stage_recv loads.
@@ -1822,8 +1822,8 @@ __global__ void st_roce_combine_res_norm_fp8_multi_exact(RoceKernelParams p, Roc
     if (s_go == 0u) return;  // the wait for this chunk failed (sticky fault): outputs untouched, host reports
     const uint32_t row = blockIdx.x;
     if constexpr (kTerms != 0u) {
-        if (row >= rn.rows) {  // padded row (block-uniform)
-            st_roce_mx_zero_row<kTerms>(mx, row, rn.d_model);
+        if (row >= rn.rows) {  // padded rows (block-uniform; 8 rows per extra CTA)
+            st_roce_mx_zero_pad_rows<kTerms>(mx, rn.rows, row - rn.rows, rn.d_model);
             return;
         }
     }
@@ -1990,9 +1990,11 @@ Status st_roce_launch_res_norm(const RoceKernelParams& p, const RoceResNormParam
         if (!st.ok()) return st;
         st_roce_wait_ack_exact<<<1, kRoceWaitThreads, 0, s>>>(p);
         if (terms == 1u) {
-            st_roce_combine_res_norm_mxf4_multi_exact<1u><<<mx->rows_padded, kRoceResNormThreads, 0, s>>>(p, rn, *mx);
+            const uint32_t g = rn.rows + st_roce_pad_ctas(rn.rows, mx->rows_padded);
+            st_roce_combine_res_norm_mxf4_multi_exact<1u><<<g, kRoceResNormThreads, 0, s>>>(p, rn, *mx);
         } else if (terms == 2u) {
-            st_roce_combine_res_norm_mxf4_multi_exact<2u><<<mx->rows_padded, kRoceResNormThreads, 0, s>>>(p, rn, *mx);
+            const uint32_t g = rn.rows + st_roce_pad_ctas(rn.rows, mx->rows_padded);
+            st_roce_combine_res_norm_mxf4_multi_exact<2u><<<g, kRoceResNormThreads, 0, s>>>(p, rn, *mx);
         } else {
             st_roce_combine_res_norm_multi_exact<<<rn.rows, kRoceResNormThreads, 0, s>>>(p, rn);
         }
@@ -2026,9 +2028,11 @@ Status st_roce_launch_res_norm_fp8(const RoceKernelParams& p, const RoceResNormP
         if (!st.ok()) return st;
         st_roce_wait_ack_exact<<<1, kRoceWaitThreads, 0, s>>>(p);
         if (terms == 1u) {
-            st_roce_combine_res_norm_fp8_multi_exact<1u><<<m.rows_padded, kRoceResNormThreads, 0, s>>>(p, rn, m);
+            const uint32_t g = rows + st_roce_pad_ctas(rows, m.rows_padded);
+            st_roce_combine_res_norm_fp8_multi_exact<1u><<<g, kRoceResNormThreads, 0, s>>>(p, rn, m);
         } else if (terms == 2u) {
-            st_roce_combine_res_norm_fp8_multi_exact<2u><<<m.rows_padded, kRoceResNormThreads, 0, s>>>(p, rn, m);
+            const uint32_t g = rows + st_roce_pad_ctas(rows, m.rows_padded);
+            st_roce_combine_res_norm_fp8_multi_exact<2u><<<g, kRoceResNormThreads, 0, s>>>(p, rn, m);
         } else {
             st_roce_combine_res_norm_fp8_multi_exact<0u><<<rows, kRoceResNormThreads, 0, s>>>(p, rn, m);
         }
