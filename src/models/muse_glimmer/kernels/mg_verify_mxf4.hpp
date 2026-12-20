@@ -274,21 +274,21 @@ constexpr uint32_t mg_verify_mxf4_smem_bytes(MgVerifyMxf4Op op, uint32_t bm, uin
 constexpr uint32_t mg_verify_mxf4_min_ctas(MgVerifyMxf4Op op, uint32_t bm, uint32_t terms) noexcept {
     return mg_verify_mxf4_min_ctas_for_smem(mg_verify_mxf4_smem_bytes(op, bm, terms));
 }
-// Default BM 32 routing (Wave G8b): linear + gate_up on the CTA ring, lm_head + qkvg on the warp ring.
+// Default BM 32 routing (Wave G9c): every op on the 128 B/row CTA ring (0xFF).
 static_assert(mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::Store, 32u, 1u) &&
                   mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::Store, 32u, 2u) &&
                   mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::GateUpSwiglu, 32u, 1u) &&
                   mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::GateUpSwiglu, 32u, 2u) &&
-                  !mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::LmHeadArgmax, 32u, 1u) &&
-                  !mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::LmHeadArgmax, 32u, 2u) &&
-                  !mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::Qkvg, 32u, 1u) &&
-                  !mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::Qkvg, 32u, 2u),
-              "BM 32 routing == kMgVerifyMxf4Bm32CtaMask 0x0F");
-// gate_up at BM 32 == the o_proj / mlp_down CTA-ring tile: 19456 B / 5 CTAs (T 1), 29696 B / 3 CTAs (T 2).
-static_assert(mg_verify_mxf4_smem_bytes(MgVerifyMxf4Op::GateUpSwiglu, 32u, 1u) == 19456u &&
-                  mg_verify_mxf4_min_ctas(MgVerifyMxf4Op::GateUpSwiglu, 32u, 1u) == 5u &&
-                  mg_verify_mxf4_smem_bytes(MgVerifyMxf4Op::GateUpSwiglu, 32u, 2u) == 29696u &&
-                  mg_verify_mxf4_min_ctas(MgVerifyMxf4Op::GateUpSwiglu, 32u, 2u) == 3u &&
+                  mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::LmHeadArgmax, 32u, 1u) &&
+                  mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::LmHeadArgmax, 32u, 2u) &&
+                  mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::Qkvg, 32u, 1u) &&
+                  mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::Qkvg, 32u, 2u),
+              "BM 32 routing == kMgVerifyMxf4Bm32CtaMask 0xFF");
+// gate_up at BM 32 == the o_proj / mlp_down CTA-ring tile: 29184 B / 3 CTAs (T 1), 44544 B / 2 CTAs (T 2).
+static_assert(mg_verify_mxf4_smem_bytes(MgVerifyMxf4Op::GateUpSwiglu, 32u, 1u) == 29184u &&
+                  mg_verify_mxf4_min_ctas(MgVerifyMxf4Op::GateUpSwiglu, 32u, 1u) == 3u &&
+                  mg_verify_mxf4_smem_bytes(MgVerifyMxf4Op::GateUpSwiglu, 32u, 2u) == 44544u &&
+                  mg_verify_mxf4_min_ctas(MgVerifyMxf4Op::GateUpSwiglu, 32u, 2u) == 2u &&
                   mg_verify_mxf4_smem_bytes(MgVerifyMxf4Op::GateUpSwiglu, 32u, 1u) ==
                       mg_verify_mxf4_smem_bytes(MgVerifyMxf4Op::Store, 32u, 1u),
               "gate_up BM 32 CTA-ring residency");

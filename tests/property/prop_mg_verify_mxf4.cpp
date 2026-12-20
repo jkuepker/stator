@@ -202,6 +202,7 @@ bool prop_smem() {
         ok = ok && t_ok;
     }
     // CTA-ring groups: ceil(nk / GKt), the last group holds 1..GKt k-tiles.
+    const uint32_t gk = kMgVerifyMxf4CtaGroupKt;
     for (uint32_t k = 64; k <= 64u * 800u; k += 64u) {
         const uint32_t nk = k / 64u, g = mg_verify_mxf4_cta_groups(k);
         ok = ok && g >= 1u && gk * g >= nk && gk * (g - 1u) < nk;
