@@ -98,11 +98,26 @@
 //
 // Wave G2a routing (latched once in create() after verify_mxf4, cross-checked by tp_check_peer word 9 bit 20):
 //   * fused RoCE AR + residual + next norm + MXF4 quant (roce_quant_fuse = roce_fuse && verify_mxf4 &&
-//     !STATOR_NO_MG_ROCE_QUANT_FUSE): the exact / tree-verify o_proj AR (pre_ff norm) and the non-final mlp_down AR
+//     STATOR_MG_ROCE_QUANT_FUSE=1 && !STATOR_NO_MG_ROCE_QUANT_FUSE; OPT-IN: live nsys at R = 31 measured the fused AR
+//     at 89.2 vs 42.2 us, +4.65 ms/step, from the 97 padded CTAs polling ctrl->ack_seq with ld.acquire.sys; the kill
+//     switch wins): the exact / tree-verify o_proj AR (pre_ff norm) and the non-final mlp_down AR
 //     (next input norm) write the W4A4 activation rows (CollectiveResNorm::mxf4, sc.mxf4 in the
 //     mg_nvfp4_prefill_mxf4_layout) directly — bitwise == the D1 collective + mg_nvfp4_prefill_mxf4_quant_rows, one
 //     quantizer launch fewer per AR. x_discard (sc.x not written) only when every consumer weight is W4A4-eligible
 //     (shape / alignment => the W4A16 fallback over sc.x can never run). The final norm keeps the unfused head path.
+//
+// Wave G2b routing (latched once in create(), cross-checked by tp_check_peer word 9 bits 21 / 22):
+//   * FP8 E4M3 group-128 scaled RoCE AllReduce (fp8_ar = roce_fuse && STATOR_MG_FP8_AR=1 && !STATOR_NO_MG_FP8_AR;
+//     opt-in until GSM8K n = 50 >= 48 / 50; the kill switch wins): every exact / tree-verify D1 collective sets
+//     CollectiveResNorm::fp8_ar (LOSSY wire, see collective.hpp). Unsupported (d_model % 128, CC < 8.9, staging slot;
+//     identical on both ranks, returned before anything is rung) => the same call with plain BF16, then the unfused
+//     pair.
+//   * hybrid W4A16 gate_up + qkvg / W4A4 o_proj + mlp_down + lm_head at R <= 32 (hybrid_w4a16_guq = verify_mxf4 &&
+//     STATOR_MG_HYBRID_W4A16_GUQ=1 && !STATOR_NO_MG_HYBRID_W4A16_GUQ; opt-in until benchmarked): live nsys at R = 32
+//     gate_up_swiglu W4A16 0.343 vs W4A4 0.429 ms (-4.4 ms/step), qkvg 0.077 vs 0.083 ms; the post-AR / layer-0 MXF4
+//     quantizers feeding them are skipped (-0.52 ms/step) and sc.x is always written. R = 1 decode and R = 2 .. 32
+//     verify share the path (G1). R > 32 (chain64 / tree64) keeps full W4A4 (1.7x faster there) — NOT bitwise == the
+//     R = 1 decode for qkvg / gate_up under the flag.
 
 #include "mg_graph.hpp"
 
@@ -216,8 +231,17 @@ inline constexpr uint64_t kProfileEvery           = 64;  // spec steps per profi
 // Wave D rollback flags (latched once in create(); any value but "" / "0" disables).
 inline constexpr const char* kMgNoRoceFuseEnv       = "STATOR_NO_MG_ROCE_FUSE";
 inline constexpr const char* kMgNoPrefillOverlapEnv = "STATOR_NO_MG_PREFILL_OVERLAP";
-// Wave G2a rollback flag (latched once in create(); any value but "" / "0" disables): MXF4 quant fused into the RoCE AR.
+// Wave G2a opt-in / rollback flags (latched once in create(); any value but "" / "0" sets): MXF4 quant fused into the
+// RoCE AR (opt-in; the kill switch wins).
+inline constexpr const char* kMgRoceQuantFuseEnv    = "STATOR_MG_ROCE_QUANT_FUSE";
 inline constexpr const char* kMgNoRoceQuantFuseEnv  = "STATOR_NO_MG_ROCE_QUANT_FUSE";
+// Wave G2b opt-in / rollback flags (latched once in create(); the kill switches win): FP8 group-128 RoCE AllReduce and
+// the hybrid W4A16 gate_up + qkvg routing at R <= 32.
+inline constexpr const char* kMgFp8ArEnv            = "STATOR_MG_FP8_AR";
+inline constexpr const char* kMgNoFp8ArEnv          = "STATOR_NO_MG_FP8_AR";
+inline constexpr const char* kMgHybridW4a16GuqEnv   = "STATOR_MG_HYBRID_W4A16_GUQ";
+inline constexpr const char* kMgNoHybridW4a16GuqEnv = "STATOR_NO_MG_HYBRID_W4A16_GUQ";
+inline constexpr uint32_t    kMgHybridW4a16GuqMaxR  = 32;  // hybrid_w4a16_guq applies to R <= 32 (decode included)
 inline constexpr uint32_t    kOverlapMinRows        = 1024;  // prefill chunks split into two microbatches from here
 inline constexpr uint32_t    kOverlapAlign          = 128;   // microbatch boundary granularity (rows)
 inline constexpr bool        kHasCudaRuntime        = STATOR_HAS_CUDA != 0;  // stream events available (overlap)
@@ -685,7 +709,10 @@ struct MuseGlimmerEngine::Impl {
     bool     hybrid_tree         = false;  // tree_verify && !smart_tree && STATOR_MG_HYBRID_TREE=1 (kill switch wins)
     bool     commit_overlap      = false;  // df_on && CUDA && !STATOR_NO_MG_COMMIT_OVERLAP (+ aux stream ok)
     // Wave G2a routing (latched ONCE in create() after verify_mxf4; cross-checked by tp_check_peer word 9 bit 20):
-    bool     roce_quant_fuse     = false;  // roce_fuse && verify_mxf4 && !STATOR_NO_MG_ROCE_QUANT_FUSE
+    bool     roce_quant_fuse     = false;  // roce_fuse && verify_mxf4 && STATOR_MG_ROCE_QUANT_FUSE=1 (kill switch wins)
+    // Wave G2b routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bits 21 / 22):
+    bool     fp8_ar              = false;  // roce_fuse && STATOR_MG_FP8_AR=1 && !STATOR_NO_MG_FP8_AR
+    bool     hybrid_w4a16_guq    = false;  // verify_mxf4 && STATOR_MG_HYBRID_W4A16_GUQ=1 (kill switch wins)
     uint32_t tree_nodes          = kTreeRows;  // tree node budget (STATOR_MG_TREE_NODES, [1, 64]; buffers keep kTreeRows)
     uint32_t xrows               = kRows;  // exact-pass row capacity: kTreeRows with tree_verify, else kRows
     uint64_t graph_captures = 0, graph_launches = 0;
@@ -1146,9 +1173,21 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(kn::mg_centered_rmsnorm_exact(cs(), h, w_norm, x, R, D, mc.rms_norm_eps));
         return verify_act(x, D, R, a);
     }
+    // Layer-0 q | k | v | gate operand: verify_act_from_norm, or (use_w4a16_guq(R): exact_qkvg reads only the BF16 x)
+    // the norm alone — the same x bits as above, one quantizer launch fewer.
+    Status qkvg_act_from_norm(const uint16_t* h, const uint16_t* w_norm, uint16_t* x, uint32_t R, PAct* a) {
+        if (!use_w4a16_guq(R)) return verify_act_from_norm(h, w_norm, x, R, a);
+        a->x = x;
+        a->R = R;
+        a->q = kn::MgMxf4Rows{};
+        return kn::mg_centered_rmsnorm_exact(cs(), h, w_norm, x, R, D, mc.rms_norm_eps);
+    }
     bool verify_q_ok(const PAct& a, const kn::MgNvfp4Weight& wt) const noexcept {
         return verify_mxf4 && a.q.scratch != nullptr && a.q.layout.k == wt.k;
     }
+    // G2b hybrid: q | k | v | gate and gate_up take W4A16 over the BF16 x at R <= 32 (R = 1 decode included => G1 with
+    // R = 2 .. 32 verify); o_proj / mlp_down / lm_head stay W4A4. A function of R only => identical on both ranks.
+    bool use_w4a16_guq(uint32_t R) const noexcept { return hybrid_w4a16_guq && R <= kMgHybridW4a16GuqMaxR; }
     Status verify_linear(const PAct& a, const MgNvfp4View& wv, void* out, DType out_dt) {
         const kn::MgNvfp4Weight wt = w4(wv);
         if (verify_q_ok(a, wt)) {
@@ -1158,6 +1197,7 @@ struct MuseGlimmerEngine::Impl {
         return exact_linear(a.x, wv, out, out_dt, a.R);
     }
     Status verify_qkvg(const PAct& a, const MgLayerWeights& lw, uint16_t* q, uint16_t* k, uint16_t* v, uint16_t* g) {
+        if (use_w4a16_guq(a.R)) return exact_qkvg(a.x, lw, q, k, v, g, a.R);
         if (verify_q_ok(a, w4(lw.q))) {
             const Status st = kn::mg_verify_mxf4_qkvg(cs(), a.q, w4(lw.q), w4(lw.k), w4(lw.v), w4(lw.gate), q, k, v, g);
             if (!unsupported(st)) return st;
@@ -1166,6 +1206,7 @@ struct MuseGlimmerEngine::Impl {
     }
     // silu(mlp_gate(x)) * mlp_up(x) -> mgp (mup: scratch of the unfused fallback only).
     Status verify_gate_up(const PAct& a, const MgLayerWeights& lw, uint16_t* mgp, uint16_t* mup) {
+        if (use_w4a16_guq(a.R)) return exact_gate_up(a.x, lw, mgp, mup, a.R);
         if (verify_q_ok(a, w4(lw.mlp_gate))) {
             const Status st = kn::mg_verify_mxf4_gate_up_swiglu(cs(), a.q, w4(lw.mlp_gate), w4(lw.mlp_up), mgp);
             if (!unsupported(st)) return st;
@@ -1216,9 +1257,13 @@ struct MuseGlimmerEngine::Impl {
     // check_rows of the verify GEMMs re-derives) — bitwise == D1 + verify_act. x_discard (caller-proven: every consumer
     // weight W4A4-eligible, see w4a4_sure) skips the sc.x write. Unsupported (CC < 12 / host build: identical on both
     // ranks since verify_mxf4 is cross-checked; returned before anything is rung) => the plain D1 call + verify_act.
+    // fp8_ar (G2b): every D1 attempt sets rn.fp8_ar; Unsupported => the same attempt again with plain BF16 first.
+    // use_w4a16_guq(R) (G2b hybrid; both callers' out_act feed only gate_up / q | k | v | gate, which then read the
+    // BF16 sc.x): no MXF4 output, x_discard ignored (sc.x MUST be written), no verify_act — *out_act = {sc.x, R, {}}.
     Status allreduce_o_res_norm(uint32_t R, const BufferView& post_w, const BufferView& next_w, bool next_centered,
                                 bool y_discard = true, PAct* out_act = nullptr, bool x_discard = false) {
-        bool done = false;
+        const bool guq  = out_act != nullptr && use_w4a16_guq(R);
+        bool       done = false;
         if (roce_fuse) {
             const uint64_t    nb = uint64_t(R) * D * 2u;
             CollectiveResNorm rn{};
@@ -1233,10 +1278,20 @@ struct MuseGlimmerEngine::Impl {
             rn.post_centered = true;
             rn.next_centered = next_centered;
             rn.y_discard     = y_discard;
+            rn.fp8_ar        = fp8_ar;
+            // One D1 attempt; fp8_ar Unsupported => the same attempt with the plain BF16 all-reduce.
+            const auto res_norm = [&]() -> Status {
+                Status st = comm->all_reduce_bf16_res_norm(sc.o.view(0, nb), rn, *stream);
+                if (unsupported(st) && rn.fp8_ar) {
+                    rn.fp8_ar = false;
+                    st        = comm->all_reduce_bf16_res_norm(sc.o.view(0, nb), rn, *stream);
+                }
+                return st;
+            };
             kn::MgMxf4Rows q{};
-            if (out_act != nullptr && roce_quant_fuse && fused_mxf4_out(R, &rn.mxf4, &q)) {
+            if (out_act != nullptr && !guq && roce_quant_fuse && fused_mxf4_out(R, &rn.mxf4, &q)) {
                 rn.x_discard    = x_discard;
-                const Status st = comm->all_reduce_bf16_res_norm(sc.o.view(0, nb), rn, *stream);
+                const Status st = res_norm();
                 if (!unsupported(st)) {
                     MGE_TRY(st);
                     out_act->x = dptr<const uint16_t>(sc.x);
@@ -1246,8 +1301,9 @@ struct MuseGlimmerEngine::Impl {
                 }
                 rn.mxf4      = CollectiveMxf4Out{};  // x_discard without mxf4 is InvalidArgument: clear both
                 rn.x_discard = false;
+                rn.fp8_ar    = fp8_ar;  // an mxf4-caused Unsupported must not drop FP8 for the plain call
             }
-            const Status st = comm->all_reduce_bf16_res_norm(sc.o.view(0, nb), rn, *stream);
+            const Status st = res_norm();
             if (!unsupported(st)) {
                 MGE_TRY(st);
                 done = true;
@@ -1259,6 +1315,12 @@ struct MuseGlimmerEngine::Impl {
                                                           post_w.dev_ptr<const uint16_t>(), dptr<uint16_t>(sc.h), R, D,
                                                           mc.post_norm_eps, next_w.dev_ptr<const uint16_t>(),
                                                           dptr<uint16_t>(sc.x), mc.rms_norm_eps, next_centered));
+        }
+        if (guq) {
+            out_act->x = dptr<const uint16_t>(sc.x);
+            out_act->R = R;
+            out_act->q = kn::MgMxf4Rows{};
+            return Status::Ok();
         }
         if (out_act != nullptr) return verify_act(dptr<const uint16_t>(sc.x), D, R, out_act);
         return Status::Ok();
@@ -1514,7 +1576,7 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(kn::mg_embed_nvfp4_exact(s, ids, w4(w->embed), h, R, 0, true, eps));
         // ax: x (input norm) quantized ONCE for q | k | v | gate (verify_mxf4; else a BF16 pass-through).
         PAct ax;
-        MGE_TRY(verify_act_from_norm(h, w->layers[0].input_norm.dev_ptr<const uint16_t>(), x, R, &ax));
+        MGE_TRY(qkvg_act_from_norm(h, w->layers[0].input_norm.dev_ptr<const uint16_t>(), x, R, &ax));
         for (uint32_t l = 0; l < L; ++l) {
             const MgLayerWeights& lw = w->layers[l];
             const bool swa_defer = defer && !mc.is_full(l);
@@ -1824,7 +1886,7 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(kn::mg_embed_nvfp4_exact(s, ids, w4(w->embed), h, R, 0, true, eps));
         // Same activation / GEMM routing as enqueue_layers (verify_mxf4 => W4A4, rows-exact => tree row r == 1-row call).
         PAct ax;
-        MGE_TRY(verify_act_from_norm(h, w->layers[0].input_norm.dev_ptr<const uint16_t>(), x, R, &ax));
+        MGE_TRY(qkvg_act_from_norm(h, w->layers[0].input_norm.dev_ptr<const uint16_t>(), x, R, &ax));
         for (uint32_t l = 0; l < L; ++l) {
             const MgLayerWeights& lw   = w->layers[l];
             const bool            full = mc.is_full(l);
@@ -3182,7 +3244,8 @@ struct MuseGlimmerEngine::Impl {
         // activations => both ranks must quantize alike) | hybrid_tree 15 (extra TpHybridWire broadcast) |
         // commit_overlap 16 (stream-local only; checked for a uniform A/B set) | drafter W4A4 body 17 / head 18 / NVFP4
         // kp 19 (replicated drafter bits) | Wave G2a roce_quant_fuse 20 (RoCE res_norm mxf4 on vs off: both ranks must
-        // agree on the fused op's parameters). Bits [21, 32) are unused.
+        // agree on the fused op's parameters) | Wave G2b fp8_ar 21 (FP8 vs BF16 wire: different sizes) |
+        // hybrid_w4a16_guq 22 (replicated activations => both ranks must route alike). Bits [23, 32) are unused.
         const bool     df_screen = df != nullptr && df->head_screen_enabled();
         const bool     df_fconv  = df != nullptr && df->fused_conv_enabled();
         const bool     df_mbody  = df != nullptr && df->mxf4_body_enabled();
@@ -3195,7 +3258,8 @@ struct MuseGlimmerEngine::Impl {
                                 ((tree_nodes & 0x7Fu) << 8) | (hybrid_tree ? 0x8000u : 0u) |
                                 (commit_overlap ? 0x10000u : 0u) | (df_mbody ? 0x20000u : 0u) |
                                 (df_mhead ? 0x40000u : 0u) | (df_kpq ? 0x80000u : 0u) |
-                                (roce_quant_fuse ? 0x100000u : 0u);
+                                (roce_quant_fuse ? 0x100000u : 0u) | (fp8_ar ? 0x200000u : 0u) |
+                                (hybrid_w4a16_guq ? 0x400000u : 0u);
         const uint32_t mine[kN] = {kTpMagic, V, D, L, mc.num_q_heads, Rmax, chunk_rows, cfg.max_model_len,
                                    static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u) |
                                        (df_graphs ? 0x20000u : 0u) | (w4a16_mma ? 0x40000u : 0u) |
@@ -3219,7 +3283,8 @@ struct MuseGlimmerEngine::Impl {
                                                "Wave D / F routing flags (roce_fuse / smart_tree / prefill_overlap / "
                                                "drafter head screen / fused conv / tree_attn_mma / verify_mxf4 / "
                                                "verify terms / tree node budget / hybrid_tree / commit_overlap / "
-                                               "drafter W4A4 body / head / NVFP4 kp / roce_quant_fuse)",
+                                               "drafter W4A4 body / head / NVFP4 kp / roce_quant_fuse / fp8_ar / "
+                                               "hybrid_w4a16_guq)",
                                                "build fingerprint"};
         for (uint32_t i = 0; i < kN; ++i) {
             if (both[i] == both[kN + i]) continue;
@@ -3570,7 +3635,13 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                     kn::mg_nvfp4_prefill_mxf4_device_ok();
     I.verify_mxf4_terms = kn::mg_verify_mxf4_terms_from_env();
     //   G2a: MXF4 quant of the next-norm output fused into the D1 RoCE collective (needs both D1 and the W4A4 GEMMs).
-    I.roce_quant_fuse = I.roce_fuse && I.verify_mxf4 && !env_flag(kMgNoRoceQuantFuseEnv);
+    //   Opt-in (R = 31 nsys: +4.65 ms/step from the padded CTAs' ld.acquire.sys polling); the kill switch wins.
+    I.roce_quant_fuse =
+        I.roce_fuse && I.verify_mxf4 && env_flag(kMgRoceQuantFuseEnv) && !env_flag(kMgNoRoceQuantFuseEnv);
+    //   G2b: FP8 E4M3 group-128 RoCE AllReduce (opt-in until GSM8K n = 50 >= 48 / 50; the kill switch wins).
+    I.fp8_ar = I.roce_fuse && env_flag(kMgFp8ArEnv) && !env_flag(kMgNoFp8ArEnv);
+    //   G2b: hybrid W4A16 gate_up + qkvg / W4A4 o_proj + mlp_down + lm_head at R <= 32 (opt-in until benchmarked).
+    I.hybrid_w4a16_guq = I.verify_mxf4 && env_flag(kMgHybridW4a16GuqEnv) && !env_flag(kMgNoHybridW4a16GuqEnv);
     //   The R = 1 GEMV head is not the W4A4 head: R = 1 decode must take the same lm_head + argmax as R = 2..64 verify.
     if (I.verify_mxf4) I.lmhead_r1_gemv = false;
     //   commit || ingest: only tree steps overlap (aux stream + events of `ovl`, created here when prefill_overlap did
@@ -3670,13 +3741,14 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      "df=%d df_graphs=%d tree_verify=%d smart_tree=%d tree_nodes=%u roce_fuse=%d prefill_overlap=%d "
                      "df_head_screen=%d df_fused_conv=%d tree_attn_mma=%d verify_mxf4=%d verify_mxf4_terms=%u "
                      "hybrid_tree=%d commit_overlap=%d df_mxf4_body=%d df_mxf4_head=%d df_kp_nvfp4=%d "
-                     "roce_quant_fuse=%d\n",
+                     "roce_quant_fuse=%d fp8_ar=%d hybrid_w4a16_guq=%d\n",
                      I.rank, I.W, int(I.w4a16_mma), int(I.decode_fused), int(I.fused_lmhead), int(I.lmhead_r1_gemv),
                      int(I.bf16_ar), int(I.mxf4_prefill), I.mxf4_terms, int(I.prefill_fused_quant),
                      int(I.gqa_prefill_attn), int(I.graphs_on), int(I.df_on), int(I.df_graphs), int(I.tree_verify),
                      int(I.smart_tree), I.tree_nodes, int(I.roce_fuse), int(I.prefill_overlap), int(df_screen),
                      int(df_fconv), int(I.tree_attn_mma), int(I.verify_mxf4), I.verify_mxf4_terms, int(I.hybrid_tree),
-                     int(I.commit_overlap), int(df_mbody), int(df_mhead), int(df_kpq), int(I.roce_quant_fuse));
+                     int(I.commit_overlap), int(df_mbody), int(df_mhead), int(df_kpq), int(I.roce_quant_fuse),
+                     int(I.fp8_ar), int(I.hybrid_w4a16_guq));
     }
     *out = std::move(e);
     return Status::Ok();
