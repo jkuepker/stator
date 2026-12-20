@@ -1419,6 +1419,14 @@ struct MuseGlimmerEngine::Impl {
         mo->s_kt_bytes    = l.s_kt_bytes;
         mo->rows_padded   = l.rows_padded;
         mo->terms         = l.terms;
+        // Wave G10b: zero-fill only rows [R, round_up(R, 64)) (<= rows_padded: R <= 64 <= 128 <= rows_padded). The
+        // ONLY consumers of *q are the W4A4 verify GEMMs (verify_qkvg / verify_gate_up; their fallbacks read the BF16
+        // x, the lm_head and prefill quantize their own rows), and mg_verify_mxf4_kernel reads, for BM =
+        // mg_verify_mxf4_bm(R) in {16, 32, 64} <= round_up(R, 64): q rows [0, BM) (warp ring: gid + 8 h + 16 mt;
+        // CTA ring: the BM-row A loader), scale words of 64-row slot block 0 only (warp ring: rows < BM; CTA ring:
+        // the whole 64-word block) and row_scale[r] only for r < R. So every byte it reads is identical to the
+        // full rows_padded zero-fill; rows >= 64 are never read.
+        mo->rows_zero     = (R + 63u) & ~63u;
         q->scratch        = base;
         q->layout         = l;
         return true;

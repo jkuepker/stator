@@ -36,8 +36,12 @@
 //   8. Wave G2a fused all_reduce_bf16_res_norm + MXF4 (T = 1 / 2): y / h_inout / x_out (or x_out untouched when empty /
 //      discarded) and the WHOLE poisoned q / s / row_scale images (padded rows zero, stride padding untouched) 0-bit
 //      equal to the unfused res_norm + st_test_mxf4_quant_ref (replica of the stand-alone 1-pass row quantizer with
-//      the hardware E2M1 cvt) on both ranks; d_model multiples of 64 up to 8192, rows_padded 128 / 256, NaN / inf /
-//      zero rows; single launch and rows_padded pipeline paths. SKIPPED when the device reports Unsupported (CC < 12).
+//      the hardware E2M1 cvt) on both ranks; d_model multiples of 64 up to 8192, rows 1..64, rows_padded 128 / 256,
+//      NaN / inf / zero rows; single launch and rows_padded pipeline paths. SKIPPED when the device reports
+//      Unsupported (CC < 12). Wave G10b (fused row max in step 4, 32 padded rows per combine CTA, rows_zero):
+//      rows_zero in {0, rows, round_up(rows, 64), rows_padded, rows + 1 / 31 / 32 / 33 / 96 / 127, random} — padded
+//      rows [rows, rows_zero) explicitly exact zeros, rows [rows_zero, rows_padded) still poisoned (untouched), plus a
+//      fixed pad-CTA sweep (rows_zero - rows in {0, 1, 31, 32, 33, 96, 123, 127}) on both launch paths.
 //   9. Wave G2b FP8 E4M3 group-128 wire (CollectiveResNorm::fp8_ar, T = 0 / 1 / 2): (a) the raw hardware
 //      cvt.rn.satfinite.e4m3x2.f32 == the host RNE / satfinite encoder with a -> bits [15:8], b -> [7:0] (boundary,
 //      tie, saturation, signed-zero, fp32-subnormal, dense and random inputs); (a') Wave G5c: the hardware decode
@@ -48,13 +52,19 @@
 //      FP8 local-row mirror on both ranks / rank 0 only) + random d % 128 == 0
 //      shapes, value modes 0..3 + heavy outliers (|x| ~1e-4 .. 1e3 in one
 //      row); y_red8 per-element error bound vs the exact sum, non-finite locality (NaN / Inf never leak to other
-//      elements, groups or rows), tensor cosine >= 0.999; each fused call advances seq by exactly 1.
+//      elements, groups or rows), tensor cosine >= 0.999; each fused call advances seq by exactly 1. Wave G10b: the
+//      FP8 call takes a random rows_zero while its BF16 reference runs with rows_zero = 0 (legacy full zero-fill,
+//      rows >= rows_zero re-poisoned on the host), so the FP8 combine's 32-row pad CTAs / rows_zero bound and the
+//      fused row max are checked against an independent image.
 //
 // CLI benchmark (2 Sparks, one process per Spark; or both ranks in-process with hcas == "loopback" / --loopback):
 //   prop_collective_roce --bench-tp2 <rank> <master_ip> <port> <hcas> [--loopback] [--iters-small N]
-//                        [--iters-large N] [--staging BYTES]
+//                        [--iters-large N] [--staging BYTES] [--res-norm] [--iters-rn N]
 //   Prints `BENCH_TP2 ...` lines (eager + CUDA graph BF16 all_reduce at 4 KB / 64 KB / 1 MB / 16 MB) and one
-//   `BENCH_TP2_SUMMARY ...` line per rank (4 KB latency in us, 16 MB bandwidth in GB/s).
+//   `BENCH_TP2_SUMMARY ...` line per rank (4 KB latency in us, 16 MB bandwidth in GB/s). Wave G10b --res-norm adds
+//   `BENCH_TP2 ... size=res_norm_{bf16|fp8}_R32_d6656_T{0,1,2}_rz{128,64}` lines: the fused all_reduce_bf16_res_norm
+//   (+ MXF4, x_discard) at the Muse-Glimmer verify shape (426 KB BF16 payload: stage_multi + wait_ack + combine),
+//   for sweeping -DST_ROCE_BF16_STAGE_MAX_CTAS=4|6|8|13 / -DST_ROCE_FP8_STAGE_MAX_CTAS builds.
 //
 // Exit code: 0 = all pass, 1 = failure, 77 = no CUDA device.
 
@@ -1814,6 +1824,8 @@ struct MxTrial {
     uint32_t x_mode      = 0;    // 0: x_out written, 1: x_out empty, 2: x_out valid + x_discard
     uint32_t pad         = 0;    // extra stride bytes (q_row + 16 pad, s_term / s_kt + 4 pad)
     uint32_t zero_row    = ~0u;  // row forced to exact zeros (y on both ranks and h), ~0u: none
+    uint32_t rows_zero   = 0;    // Wave G10b CollectiveMxf4Out::rows_zero (0: rows_padded)
+    uint32_t rz() const { return rows_zero == 0u ? rows_padded : rows_zero; }
     uint64_t q_row() const { return uint64_t(terms) * rn.d_model / 2u + uint64_t(pad) * 16u; }
     uint64_t s_term() const { return uint64_t(rows_padded) * 4u + uint64_t(pad) * 4u; }
     uint64_t s_kt() const { return uint64_t(terms) * s_term() + uint64_t(pad) * 4u; }
@@ -1833,10 +1845,78 @@ struct MxBufs {
 };
 
 std::string show_mx(const MxTrial& t) {
-    char buf[160];
-    std::snprintf(buf, sizeof(buf), " terms=%u rows_padded=%u x_mode=%u pad=%u zero_row=%d", t.terms, t.rows_padded,
-                  t.x_mode, t.pad, t.zero_row == ~0u ? -1 : static_cast<int>(t.zero_row));
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), " terms=%u rows_padded=%u rows_zero=%u x_mode=%u pad=%u zero_row=%d", t.terms,
+                  t.rows_padded, t.rows_zero, t.x_mode, t.pad, t.zero_row == ~0u ? -1 : static_cast<int>(t.zero_row));
     return show_rn(t.rn) + buf;
+}
+
+// ---- Wave G10b: CollectiveMxf4Out::rows_zero helpers (host) ----------------------------------------------------------
+// A fused call with rows_zero = rz writes rows [0, rows) (quantized), zero-fills [rows, rz) and must leave [rz,
+// rows_padded) untouched. Every reference below quantizes / zero-fills ALL rows_padded rows over a kMxPoison image, so
+// mx_repoison_rows turns it into the exact expected image of an rz call by re-poisoning the bytes a row owns: q bytes
+// [r * q_row, + T * d / 2) (stride padding is never written by anyone), its T * d / 64 scale words (slot-permuted) and
+// row_scale[r]. q_row / s_term / s_kt in BYTES.
+uint32_t mx_slot_host(uint32_t r) {  // == st_roce_mx_slot / CollectiveMxf4Out's slot(r)
+    return (r & ~63u) | ((((r & 7u) << 1) | ((r >> 3) & 1u)) << 2) | ((r >> 4) & 3u);
+}
+
+void mx_repoison_rows(std::vector<uint8_t>* q, std::vector<uint8_t>* s, std::vector<uint8_t>* rs, uint32_t terms,
+                      uint32_t d, uint64_t q_row, uint64_t s_term, uint64_t s_kt, uint32_t rz, uint32_t rows_padded) {
+    for (uint32_t r = rz; r < rows_padded; ++r) {
+        std::memset(q->data() + uint64_t(r) * q_row, kMxPoison, uint64_t(terms) * d / 2u);
+        for (uint32_t kt = 0; kt < d / 64u; ++kt) {
+            for (uint32_t t = 0; t < terms; ++t) {
+                std::memset(s->data() + uint64_t(kt) * s_kt + uint64_t(t) * s_term + uint64_t(mx_slot_host(r)) * 4u,
+                            kMxPoison, 4);
+            }
+        }
+        std::memset(rs->data() + uint64_t(r) * 4u, kMxPoison, 4);
+    }
+}
+
+// Explicit (reference-independent) check that rows [rows, rz) of a fused image are exact zeros. "" when they are.
+std::string mx_pad_rows_zero(const std::vector<uint8_t>& q, const std::vector<uint8_t>& s,
+                             const std::vector<uint8_t>& rs, uint32_t terms, uint32_t d, uint64_t q_row,
+                             uint64_t s_term, uint64_t s_kt, uint32_t rows, uint32_t rz) {
+    char buf[160];
+    for (uint32_t r = rows; r < rz; ++r) {
+        for (uint64_t i = 0; i < uint64_t(terms) * d / 2u; ++i) {
+            if (q[uint64_t(r) * q_row + i] != 0) {
+                std::snprintf(buf, sizeof(buf), "padded row %u: q byte %llu != 0", r,
+                              static_cast<unsigned long long>(i));
+                return buf;
+            }
+        }
+        for (uint32_t kt = 0; kt < d / 64u; ++kt) {
+            for (uint32_t t = 0; t < terms; ++t) {
+                const uint64_t o = uint64_t(kt) * s_kt + uint64_t(t) * s_term + uint64_t(mx_slot_host(r)) * 4u;
+                if ((s[o] | s[o + 1] | s[o + 2] | s[o + 3]) != 0) {
+                    std::snprintf(buf, sizeof(buf), "padded row %u: scale word (kt %u, t %u) != 0", r, kt, t);
+                    return buf;
+                }
+            }
+        }
+        if ((rs[4u * r] | rs[4u * r + 1] | rs[4u * r + 2] | rs[4u * r + 3]) != 0) {
+            std::snprintf(buf, sizeof(buf), "padded row %u: row_scale != +0", r);
+            return buf;
+        }
+    }
+    return "";
+}
+
+// rows_zero choice: 0 (legacy), rows (no padding), round_up(rows, 64) (the Muse-Glimmer value), rows_padded, rows +
+// {1, 31, 32, 33, 96, 127} (32-row pad-CTA boundaries) and uniform [rows, rows_padded]; always <= rows_padded.
+uint32_t pick_rows_zero(prop::Rng& r, uint32_t rows, uint32_t rows_padded) {
+    static const uint32_t kAdd[] = {1, 31, 32, 33, 96, 127};
+    switch (r.below(6)) {
+        case 0: return 0u;
+        case 1: return rows;
+        case 2: return std::min(rows_padded, (rows + 63u) & ~63u);
+        case 3: return rows_padded;
+        case 4: return std::min(rows_padded, rows + kAdd[r.below(6)]);
+        default: return rows + static_cast<uint32_t>(r.below(uint64_t(rows_padded - rows) + 1u));
+    }
 }
 
 void mx_apply_zero_row(MxTrial* t) {
@@ -1850,7 +1930,7 @@ void mx_apply_zero_row(MxTrial* t) {
 
 MxTrial gen_mx(prop::Rng& r, uint64_t slot_bytes, uint64_t half_scratch) {
     static const std::vector<uint64_t> dms       = {64, 128, 1024, 2048, 4096, 6656, 8192};
-    static const std::vector<uint64_t> rows_list = {1, 2, 3, 4, 5, 8, 16, 31, 32};
+    static const std::vector<uint64_t> rows_list = {1, 2, 3, 4, 5, 8, 16, 31, 32, 33, 47, 63, 64};  // G10b: to 64
     MxTrial                            t;
     t.rn.d_model            = static_cast<uint32_t>(r.chance(2, 3) ? r.pick(dms) : 64u * r.range(1, 128));
     const uint64_t row_b    = 2 * uint64_t(t.rn.d_model);
@@ -1866,6 +1946,7 @@ MxTrial gen_mx(prop::Rng& r, uint64_t slot_bytes, uint64_t half_scratch) {
     t.x_mode                = static_cast<uint32_t>(r.below(3));
     t.pad                   = r.chance(1, 3) ? 1u : 0u;
     t.zero_row              = r.chance(1, 4) ? static_cast<uint32_t>(r.below(t.rn.rows)) : ~0u;
+    t.rows_zero             = pick_rows_zero(r, t.rn.rows, t.rows_padded);
     fill_rn_values(r, &t.rn);
     mx_apply_zero_row(&t);
     return t;
@@ -1931,6 +2012,7 @@ bool run_mx_trial(Fabric& f, MxBufs mb[2], const MxTrial& t, std::string* why, b
         df.mxf4.s_kt_bytes    = t.s_kt();
         df.mxf4.rows_padded   = t.rows_padded;
         df.mxf4.terms         = t.terms;
+        df.mxf4.rows_zero     = t.rows_zero;
         seq0[r]  = e.comm->completed_seq();
         Status s = e.stream->copy_h2d_async(y, rt.y[r].data(), nb);
         if (s.ok()) s = e.stream->copy_h2d_async(h, rt.h.data(), nb);
@@ -2057,6 +2139,16 @@ bool run_mx_trial(Fabric& f, MxBufs mb[2], const MxTrial& t, std::string* why, b
         if (diff16(t.x_mode == 0u ? "x_out" : "x_out(untouched)", r, x_f[r], t.x_mode == 0u ? x_u[r] : x_poison)) {
             return false;
         }
+        // Wave G10b: padded rows [rows, rz) exact zeros (explicit), rows [rz, rows_padded) untouched (the reference
+        // zero-fills every padded row, so its rows >= rz are re-poisoned before the whole-image comparison).
+        const std::string pz = mx_pad_rows_zero(q_f[r], s_f[r], r_f[r], t.terms, d, t.q_row(), t.s_term(), t.s_kt(),
+                                                rt.rows, t.rz());
+        if (!pz.empty()) {
+            *why = "rank " + std::to_string(r) + ": " + pz;
+            return false;
+        }
+        mx_repoison_rows(&q_u[r], &s_u[r], &r_u[r], t.terms, d, t.q_row(), t.s_term(), t.s_kt(), t.rz(),
+                         t.rows_padded);
         if (diff8("q", r, q_f[r], q_u[r], t.q_row())) return false;
         if (diff8("s", r, s_f[r], s_u[r], 0)) return false;
         if (diff8("row_scale", r, r_f[r], r_u[r], 4)) return false;
@@ -2102,7 +2194,7 @@ bool prop_res_norm_mxf4(CudaDevice& dev, Fabric& f, const prop::Config& cfg, con
     bool        unsupported = false;
     uint32_t    idx         = 0;
     std::string why;
-    const uint32_t rows_list[] = {1, 2, 4, 5, 8, 31, 32};
+    const uint32_t rows_list[] = {1, 2, 4, 5, 8, 31, 32, 33, 63, 64};
     const uint32_t dms[]       = {64, 1024, 6656, 8192};
     for (const uint32_t rows : rows_list) {
         for (const uint32_t dm : dms) {
@@ -2122,6 +2214,9 @@ bool prop_res_norm_mxf4(CudaDevice& dev, Fabric& f, const prop::Config& cfg, con
                 t.rows_padded      = (idx % 5u == 0u) ? 256u : 128u;
                 t.pad              = idx % 2u;
                 t.zero_row         = (idx % 3u == 0u) ? rows / 2u : ~0u;
+                // Wave G10b rows_zero rotation: 0 (legacy), round_up(rows, 64), rows, rows_padded.
+                const uint32_t rz_opts[] = {0u, (rows + 63u) & ~63u, rows, t.rows_padded};
+                t.rows_zero        = rz_opts[(idx / 3u) % 4u];
                 fill_rn_values(rng, &t.rn);
                 mx_apply_zero_row(&t);
                 if (!run_mx_trial(f, mb, t, &why, &unsupported)) {
@@ -2129,6 +2224,43 @@ bool prop_res_norm_mxf4(CudaDevice& dev, Fabric& f, const prop::Config& cfg, con
                                  show_mx(t).c_str(), why.c_str());
                     ok = false;
                 }
+            }
+        }
+    }
+    // Wave G10b pad-CTA geometry (kRocePadRowsPerCta = 32): rows_zero - rows in {1, 31, 32, 33, 96, 127} (+ 0 and
+    // 123) on the single launch (<= 64 KiB: one CTA per padded row) and the multi-CTA combine (> 64 KiB: 32 rows per
+    // extra CTA, partial last CTA), T 1 / 2 each.
+    struct PadCase {
+        uint32_t rows, d, rows_padded, rows_zero;
+    };
+    const PadCase pads[] = {
+        {1, 1024, 128, 2},     {1, 1024, 128, 32},    {1, 1024, 128, 33},   {1, 1024, 128, 34},
+        {1, 1024, 128, 128},   {32, 1024, 128, 128},  {32, 6656, 128, 128}, {32, 6656, 128, 64},
+        {32, 6656, 128, 63},   {32, 6656, 128, 65},   {63, 1024, 128, 64},  {33, 2048, 256, 160},
+        {64, 2048, 128, 64},   {5, 8192, 128, 128},   {31, 6656, 256, 127}, {64, 1024, 256, 160},
+    };
+    for (const PadCase& pc : pads) {
+        if (uint64_t(pc.rows) * pc.d * 2 > std::min(slot, half)) continue;
+        for (uint32_t T = 1; T <= 2u && ok && !unsupported; ++T, ++idx) {
+            prop::Rng rng(prop::trial_seed(cfg.seed ^ 0x6A2BULL, idx));
+            MxTrial   t;
+            t.rn.rows          = pc.rows;
+            t.rn.d_model       = pc.d;
+            t.rn.post_centered = (idx & 1u) != 0u;
+            t.rn.next_centered = (idx & 2u) != 0u;
+            t.rn.next          = true;
+            t.rn.y_discard     = (idx & 4u) != 0u;
+            t.rn.mode          = idx % 4u;
+            t.terms            = T;
+            t.x_mode           = idx % 3u;
+            t.rows_padded      = pc.rows_padded;
+            t.pad              = idx % 2u;
+            t.rows_zero        = pc.rows_zero;
+            fill_rn_values(rng, &t.rn);
+            if (!run_mx_trial(f, mb, t, &why, &unsupported)) {
+                std::fprintf(stderr, "[PROP FAIL] %s (pad sweep)\n  input  : %s\n  reason : %s\n", name,
+                             show_mx(t).c_str(), why.c_str());
+                ok = false;
             }
         }
     }
@@ -2382,12 +2514,14 @@ struct F8Trial {
     uint32_t rows_padded = 128;
     uint32_t x_mode      = 0;    // 0: x_out written, 1: no x_out (T 0: no next norm), 2: x_discard (T >= 1)
     bool     outliers    = false;  // partials |x| log-uniform in ~[1.2e-4, 1e3] with sign, same rows / groups
+    uint32_t rows_zero   = 0;    // Wave G10b CollectiveMxf4Out::rows_zero (0: rows_padded; T >= 1 only)
+    uint32_t rz() const { return rows_zero == 0u ? rows_padded : rows_zero; }
 };
 
 std::string show_f8(const F8Trial& t) {
-    char buf[160];
-    std::snprintf(buf, sizeof(buf), " fp8 terms=%u rows_padded=%u x_mode=%u outliers=%d", t.terms, t.rows_padded,
-                  t.x_mode, t.outliers ? 1 : 0);
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), " fp8 terms=%u rows_padded=%u rows_zero=%u x_mode=%u outliers=%d", t.terms,
+                  t.rows_padded, t.rows_zero, t.x_mode, t.outliers ? 1 : 0);
     return show_rn(t.rn) + buf;
 }
 
@@ -2408,7 +2542,7 @@ void fill_f8_values(prop::Rng& r, F8Trial* t) {
 // scratch layout.
 F8Trial gen_f8(prop::Rng& r, uint64_t slot_bytes, uint64_t half_scratch) {
     static const std::vector<uint64_t> dms       = {256, 512, 1024, 1152, 2048, 6656, 8192};
-    static const std::vector<uint64_t> rows_list = {1, 2, 3, 4, 16, 31, 47, 48, 49, 64};
+    static const std::vector<uint64_t> rows_list = {1, 2, 3, 4, 16, 31, 32, 33, 47, 48, 49, 63, 64};
     F8Trial                            t;
     t.rn.d_model            = static_cast<uint32_t>(r.chance(3, 4) ? r.pick(dms) : 128u * r.range(1, 64));
     const uint64_t row_b    = 2 * uint64_t(t.rn.d_model);
@@ -2423,6 +2557,7 @@ F8Trial gen_f8(prop::Rng& r, uint64_t slot_bytes, uint64_t half_scratch) {
     t.x_mode                = static_cast<uint32_t>(r.below(t.terms == 0u ? 2 : 3));
     t.rn.next               = t.terms != 0u || t.x_mode == 0u;
     t.outliers              = r.chance(1, 3);
+    t.rows_zero             = t.terms != 0u ? pick_rows_zero(r, t.rn.rows, t.rows_padded) : 0u;
     fill_f8_values(r, &t);
     return t;
 }
@@ -2502,7 +2637,9 @@ bool run_f8_trial(Fabric& f, MxBufs mb[2], const F8Trial& t, std::string* why, b
             df.mxf4.s_kt_bytes    = s_kt;
             df.mxf4.rows_padded   = t.rows_padded;
             df.mxf4.terms         = t.terms;
+            df.mxf4.rows_zero     = t.rows_zero;
             du.mxf4               = df.mxf4;
+            du.mxf4.rows_zero     = 0u;  // independent reference: legacy full zero-fill, re-poisoned on the host
             du.mxf4.q_out         = m.qr.view().dev_ptr<uint8_t>();
             du.mxf4.s_out         = m.sr.view().dev_ptr<uint32_t>();
             du.mxf4.row_scale_out = m.rr.view().dev_ptr<float>();
@@ -2600,6 +2737,15 @@ bool run_f8_trial(Fabric& f, MxBufs mb[2], const F8Trial& t, std::string* why, b
         if (diff16(rt.y_discard ? "y(discard)" : "y", r, y_f[r], rt.y_discard ? part : ref.y)) return false;
         if (diff16("h_inout", r, h_f[r], h_u[r])) return false;
         if (diff16(x_wr ? "x_out" : "x_out(untouched)", r, x_f[r], x_wr ? x_u[r] : x_poison)) return false;
+        if (mx) {  // Wave G10b: [rows, rz) exact zeros, [rz, rows_padded) untouched (reference rows >= rz re-poisoned)
+            const std::string pz =
+                mx_pad_rows_zero(q_f[r], s_f[r], r_f[r], T, d, q_row, s_term, s_kt, rt.rows, t.rz());
+            if (!pz.empty()) {
+                *why = "rank " + std::to_string(r) + ": fused FP8 MXF4 " + pz;
+                return false;
+            }
+            mx_repoison_rows(&q_u[r], &s_u[r], &r_u[r], T, d, q_row, s_term, s_kt, t.rz(), t.rows_padded);
+        }
         if (mx && (q_f[r] != q_u[r] || s_f[r] != s_u[r] || r_f[r] != r_u[r])) {
             *why = "rank " + std::to_string(r) + ": fused FP8 MXF4 images != BF16 reference images";
             return false;
@@ -2720,6 +2866,9 @@ bool prop_res_norm_fp8(CudaDevice& dev, Fabric& f, const prop::Config& cfg, cons
                 t.rn.next          = T != 0u || t.x_mode == 0u;
                 t.rows_padded      = (idx % 5u == 0u) ? 256u : 128u;
                 t.outliers         = (idx % 3u) == 1u;
+                // Wave G10b rows_zero rotation (T >= 1): 0, round_up(rows, 64), rows, rows + 33 (<= rows_padded).
+                const uint32_t rz_opts[] = {0u, (rows + 63u) & ~63u, rows, std::min(t.rows_padded, rows + 33u)};
+                t.rows_zero        = T != 0u ? rz_opts[(idx / 3u) % 4u] : 0u;
                 fill_f8_values(rng, &t);
                 if (!run_f8_trial(f, mb, t, &why, &unsupported, &min_cos)) {
                     std::fprintf(stderr, "[PROP FAIL] %s (sweep)\n  input  : %s\n  reason : %s\n", name,
@@ -2778,6 +2927,8 @@ struct BenchArgs {
     uint32_t    iters_small = 1000;
     uint32_t    iters_large = 100;
     uint64_t    staging     = 0;  // 0 = options_from_env()
+    bool        res_norm    = false;  // Wave G10b --res-norm: fused res_norm (+ MXF4 / FP8) at R 32 x d 6656
+    uint32_t    iters_rn    = 300;
 };
 
 double now_us() {
@@ -2820,6 +2971,21 @@ bool bench_rank(CudaDevice& dev, const BenchArgs& a, int rank) {
     st = CudaStream::create(dev, &s);
     CudaBuffer buf;
     if (st.ok()) st = dev.alloc_device(16 * kMiB, 256, &buf);
+    // Wave G10b --res-norm buffers (allocated BEFORE the first collective: no synchronous cudaMalloc can ever overlap
+    // the peer's spinning doorbell kernel on the loopback plane). Muse-Glimmer verify shape: R 32, d 6656 (426 KB BF16
+    // payload), rows_padded 128, T <= 2 (q_row = T * d / 2, s_term = rows_padded * 4 B, s_kt = T * s_term).
+    constexpr uint32_t kRnRows = 32, kRnDim = 6656, kRnPad = 128;
+    constexpr uint64_t kRnBytes = uint64_t(kRnRows) * kRnDim * 2;
+    CudaBuffer         rn_y, rn_h, rn_x, rn_w, rn_q, rn_s, rn_r;
+    if (a.res_norm) {
+        for (CudaBuffer* b : {&rn_y, &rn_h, &rn_x}) {
+            if (st.ok()) st = dev.alloc_device(kRnBytes, 256, b);
+        }
+        if (st.ok()) st = dev.alloc_device(4u * kRnDim, 256, &rn_w);  // post_w | next_w
+        if (st.ok()) st = dev.alloc_device(uint64_t(kRnPad) * kRnDim, 256, &rn_q);
+        if (st.ok()) st = dev.alloc_device(uint64_t(kRnDim / 64u) * 2u * kRnPad * 4u, 256, &rn_s);
+        if (st.ok()) st = dev.alloc_device(uint64_t(kRnPad) * 4u, 256, &rn_r);
+    }
     if (!st.ok()) {
         std::fprintf(stderr, "BENCH_TP2 rank=%d setup failed: %s\n", rank, st.message.c_str());
         return false;
@@ -2899,6 +3065,109 @@ bool bench_rank(CudaDevice& dev, const BenchArgs& a, int rank) {
         }
         if (!ok) break;
     }
+    // Wave G10b --res-norm: fused all_reduce_bf16_res_norm at R 32 x d 6656 (BF16 wire: stage_multi -> wait_ack ->
+    // combine; FP8 wire: stage_fp8_multi -> wait_ack -> combine) x MXF4 T 0 / 1 / 2 x rows_zero rows_padded / 64,
+    // eager + CUDA graph, timed per call (host sync). Sweep the stage grids by rebuilding with
+    // -DST_ROCE_BF16_STAGE_MAX_CTAS=4|6|8|13 (default 48 = uncapped) or -DST_ROCE_FP8_STAGE_MAX_CTAS=N. A shape the
+    // device rejects (Unsupported: CC < 12.0 for MXF4, < 8.9 for FP8) prints a SKIP line on both ranks.
+    auto time_call = [&](const char* label, uint64_t bytes, uint32_t iters, auto&& call) -> bool {
+        const Status w0 = call();
+        if (w0.code == ErrorCode::Unsupported) {
+            std::printf("BENCH_TP2 rank=%d size=%s SKIP (%s)\n", rank, label, w0.message.c_str());
+            return true;
+        }
+        if (!w0.ok() || cudaStreamSynchronize(cs) != cudaSuccess) return false;
+        for (int mode = 0; mode < 2; ++mode) {
+            cudaGraphExec_t exec = nullptr;
+            if (mode == 1) {
+                cudaGraph_t g = nullptr;
+                if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
+                const Status      cst = call();
+                const cudaError_t ee  = cudaStreamEndCapture(cs, &g);
+                if (!cst.ok() || ee != cudaSuccess || g == nullptr ||
+                    cudaGraphInstantiate(&exec, g, 0ULL) != cudaSuccess) {
+                    if (g != nullptr) (void)cudaGraphDestroy(g);
+                    std::fprintf(stderr, "BENCH_TP2 rank=%d %s graph capture failed\n", rank, label);
+                    return false;
+                }
+                (void)cudaGraphDestroy(g);
+            }
+            auto one = [&]() -> bool {
+                if (mode == 0) return call().ok();
+                return cudaGraphLaunch(exec, cs) == cudaSuccess;
+            };
+            bool good = true;
+            for (int w = 0; w < 10 && good; ++w) good = one() && cudaStreamSynchronize(cs) == cudaSuccess;
+            if (good) good = c->barrier().ok();  // align both ranks before timing
+            std::vector<double> us;
+            us.reserve(iters);
+            for (uint32_t i = 0; i < iters && good; ++i) {
+                const double t0 = now_us();
+                good            = one() && cudaStreamSynchronize(cs) == cudaSuccess;
+                us.push_back(now_us() - t0);
+            }
+            if (exec != nullptr) (void)cudaGraphExecDestroy(exec);
+            if (!good) {
+                std::fprintf(stderr, "BENCH_TP2 rank=%d %s %s failed (%s)\n", rank, mode ? "graph" : "eager", label,
+                             c->last_error().c_str());
+                return false;
+            }
+            print_line(rank, mode ? "graph" : "eager", label, bytes, iters, summarize(us));
+        }
+        return true;
+    };
+    if (ok && a.res_norm) {
+        // Finite inputs: y (constant: y_discard), h (accumulates a bounded n per call), small weights.
+        std::vector<uint16_t> yv(kRnBytes / 2), hv(kRnBytes / 2), wv(2u * kRnDim);
+        for (size_t i = 0; i < yv.size(); ++i) {
+            yv[i] = f2bf(0.03125f * static_cast<float>(static_cast<int>((i * 7u + static_cast<size_t>(rank)) % 17u) - 8));
+            hv[i] = f2bf(0.015625f * static_cast<float>(static_cast<int>(i % 13u) - 6));
+        }
+        for (size_t i = 0; i < wv.size(); ++i) {
+            wv[i] = f2bf(0.0078125f * static_cast<float>(static_cast<int>(i % 5u) - 2));
+        }
+        st = s->copy_h2d_async(rn_y.view(), yv.data(), kRnBytes);
+        if (st.ok()) st = s->copy_h2d_async(rn_h.view(), hv.data(), kRnBytes);
+        if (st.ok()) st = s->copy_h2d_async(rn_w.view(), wv.data(), wv.size() * 2u);
+        if (st.ok()) st = s->synchronize();
+        ok = st.ok();
+        const BufferView y = rn_y.view(0, kRnBytes);
+        for (uint32_t wire = 0; wire < 2u && ok; ++wire) {  // 0: BF16 (exact), 1: FP8 (fp8_ar)
+            for (uint32_t T = 0; T <= 2u && ok; ++T) {
+                for (const uint32_t rz : {0u, 64u}) {
+                    if (!ok || (T == 0u && rz != 0u)) continue;
+                    CollectiveResNorm rn;
+                    rn.post_w        = rn_w.view(0, uint64_t(kRnDim) * 2u);
+                    rn.h_inout       = rn_h.view(0, kRnBytes);
+                    rn.next_w        = rn_w.view(uint64_t(kRnDim) * 2u, uint64_t(kRnDim) * 2u);
+                    rn.x_out         = rn_x.view(0, kRnBytes);
+                    rn.rows          = kRnRows;
+                    rn.d_model       = kRnDim;
+                    rn.post_centered = true;
+                    rn.next_centered = true;
+                    rn.y_discard     = true;
+                    rn.fp8_ar        = wire == 1u;
+                    if (T != 0u) {  // the Muse-Glimmer fused verify operand: x_discard + MXF4
+                        rn.x_discard          = true;
+                        rn.mxf4.q_out         = rn_q.view().dev_ptr<uint8_t>();
+                        rn.mxf4.s_out         = rn_s.view().dev_ptr<uint32_t>();
+                        rn.mxf4.row_scale_out = rn_r.view().dev_ptr<float>();
+                        rn.mxf4.q_row_bytes   = uint64_t(T) * kRnDim / 2u;
+                        rn.mxf4.s_term_bytes  = uint64_t(kRnPad) * 4u;
+                        rn.mxf4.s_kt_bytes    = uint64_t(T) * kRnPad * 4u;
+                        rn.mxf4.rows_padded   = kRnPad;
+                        rn.mxf4.terms         = T;
+                        rn.mxf4.rows_zero     = rz;
+                    }
+                    char label[64];
+                    std::snprintf(label, sizeof(label), "res_norm_%s_R32_d6656_T%u_rz%u", wire ? "fp8" : "bf16", T,
+                                  rz == 0u ? kRnPad : rz);
+                    ok = time_call(label, kRnBytes, a.iters_rn,
+                                   [&]() { return c->all_reduce_bf16_res_norm(y, rn, *s); });
+                }
+            }
+        }
+    }
     auto gbps = [](const LatStats& l) { return l.median_us > 0 ? 16.0 * kMiB / (l.median_us * 1e-6) / 1e9 : 0.0; };
     std::printf("BENCH_TP2_SUMMARY rank=%d loopback=%d active_hcas=%u lat4k_eager_us=%.2f lat4k_graph_us=%.2f "
                 "lat4k_eager_p99_us=%.2f lat16m_eager_ms=%.3f lat16m_graph_ms=%.3f bw16m_eager_GBps=%.3f "
@@ -2913,7 +3182,8 @@ bool bench_rank(CudaDevice& dev, const BenchArgs& a, int rank) {
 int run_bench(int argc, char** argv, int at) {
     if (at + 4 >= argc) {
         std::fprintf(stderr, "usage: %s --bench-tp2 <rank> <master_ip> <port> <hcas|loopback> [--loopback] "
-                             "[--iters-small N] [--iters-large N] [--staging BYTES]\n", argv[0]);
+                             "[--iters-small N] [--iters-large N] [--staging BYTES] [--res-norm] [--iters-rn N]\n",
+                     argv[0]);
         return 2;
     }
     BenchArgs a;
@@ -2932,9 +3202,14 @@ int run_bench(int argc, char** argv, int at) {
             a.iters_large = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (f == "--staging" && i + 1 < argc) {
             a.staging = std::strtoull(argv[++i], nullptr, 0);
+        } else if (f == "--res-norm") {
+            a.res_norm = true;
+        } else if (f == "--iters-rn" && i + 1 < argc) {
+            a.iters_rn = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         }
     }
-    if ((a.rank != 0 && a.rank != 1) || port <= 0 || port > 65535 || a.iters_small == 0 || a.iters_large == 0) {
+    if ((a.rank != 0 && a.rank != 1) || port <= 0 || port > 65535 || a.iters_small == 0 || a.iters_large == 0 ||
+        a.iters_rn == 0) {
         std::fprintf(stderr, "--bench-tp2: invalid rank / port / iteration count\n");
         return 2;
     }

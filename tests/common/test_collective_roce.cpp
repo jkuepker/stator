@@ -21,7 +21,10 @@
 // Section 10b (Wave G2a) checks the optional fused MXF4 quantization (T = 1 / 2, x_out written / empty / discarded,
 // padded rows [rows, rows_padded) zero, stride padding untouched, NaN / zero rows) bitwise against the unfused
 // res_norm + a host MXF4 quantizer replica (skipped when the device reports Unsupported, CC < 12.0); section 6 covers
-// the MXF4 argument contract (InvalidArgument before the Unsupported capability gate).
+// the MXF4 argument contract (InvalidArgument before the Unsupported capability gate). Wave G10b: rows_zero cases
+// (R 32 / rows_zero 64 = the Muse-Glimmer verify shape, rows_zero = rows, 33 / 96 padded rows, single launch) check
+// rows [rows, rows_zero) zero and [rows_zero, rows_padded) untouched; section 6 rejects rows_zero outside
+// {0} u [rows, rows_padded].
 // Section 10c (Wave G2b) checks the FP8 E4M3 group-128 wire (fp8_ar, T = 0 / 1 / 2, x_out written / empty / discarded,
 // single CTA + pipeline, FP8-only slot fit, NaN / Inf / zero rows) bitwise against a host FP8 encode / decode replica
 // feeding the BF16 fused res_norm, plus per-element error bounds and tensor cosine >= 0.999 vs the exact sum; section 6
@@ -1493,6 +1496,14 @@ void test_no_gpu_contract() {
         CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.rows_padded = 0; }));                    // < rows
         CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.rows_padded = 64; }));                   // % 128 != 0
         CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.rows_padded = 130; }));
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.rows_zero = 1; }));                     // G10b: < rows
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.rows_zero = 129; }));                   // > rows_padded
+        CHECK(mx_bad([](CollectiveResNorm& b) {                                                // > rows_padded 256
+                  b.mxf4.rows_padded  = 256;
+                  b.mxf4.s_term_bytes = 1024;
+                  b.mxf4.s_kt_bytes   = 2048;
+                  b.mxf4.rows_zero    = 257;
+              }));
         CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.q_row_bytes = 48; }));                   // < T * d / 2
         CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.q_row_bytes = 72; }));                   // % 16 != 0
         CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.s_term_bytes = 508; }));                 // < rows_padded * 4
@@ -1524,6 +1535,9 @@ void test_no_gpu_contract() {
         // Host-fallback build: structurally valid fused MXF4 -> Unsupported (no host emulation; callers use the pair).
         // (Valid descriptors are only probed here: on a CUDA build with a CC >= 12 device they would launch on `fake`.)
         CHECK(rnc(my, mxr).code == ErrorCode::Unsupported);
+        for (const uint32_t rz : {2u, 3u, 64u, 128u}) {  // G10b: rows_zero in [rows, rows_padded] passes validation
+            CHECK(mx_code([rz](CollectiveResNorm& b) { b.mxf4.rows_zero = rz; }) == ErrorCode::Unsupported);
+        }
         CHECK(mx_code([&](CollectiveResNorm& b) {  // a discarded x_out is ignored entirely (here: misaligned)
                   b.x_discard = true;
                   b.x_out     = fake.slice(1025, 256);
@@ -2450,8 +2464,11 @@ struct MxRank {
 constexpr uint8_t kMxPoison = 0xA5;  // q / s / row_scale poison (padding bytes must stay untouched)
 constexpr int     kXPoison  = 0x7B;  // x_out poison when it must not be written
 
-// Returns false (SKIP) when the fused MXF4 path reports Unsupported (CC < 12.0) on both ranks.
-bool run_mx_case(Pair& p, MxRank rk[2], const MxCase& c, uint32_t salt) {
+// Returns false (SKIP) when the fused MXF4 path reports Unsupported (CC < 12.0) on both ranks. rows_zero (Wave G10b,
+// CollectiveMxf4Out::rows_zero; 0 = rows_padded): rows [rows, rows_zero) must be exact zeros and rows [rows_zero,
+// rows_padded) keep the poison.
+bool run_mx_case(Pair& p, MxRank rk[2], const MxCase& c, uint32_t salt, uint32_t rows_zero = 0) {
+    const uint32_t rz = rows_zero == 0u ? c.rows_padded : rows_zero;
     const uint32_t d  = c.d_model;
     const uint64_t n  = uint64_t(c.rows) * d;
     const uint64_t nb = n * 2;
@@ -2507,6 +2524,7 @@ bool run_mx_case(Pair& p, MxRank rk[2], const MxCase& c, uint32_t salt) {
         f.mxf4.s_kt_bytes    = L.s_kt;
         f.mxf4.rows_padded   = c.rows_padded;
         f.mxf4.terms         = c.terms;
+        f.mxf4.rows_zero     = rows_zero;
         st[r] = cm.all_reduce_bf16_res_norm(k.y.view(0, nb), f, *k.s);
         if (st[r].code == ErrorCode::Unsupported) return;  // CC < 12.0: nothing rung (checked below)
         CHECK_OK(st[r]);
@@ -2540,14 +2558,15 @@ bool run_mx_case(Pair& p, MxRank rk[2], const MxCase& c, uint32_t salt) {
     }
     for (int r = 0; r < 2; ++r) CHECK(seq_mid[r] - seq0[r] == 1 && seq1[r] - seq_mid[r] == 1);  // one chunk each
     CHECK(same_bits(x_u[0], x_u[1]) && same_bits(h_u[0], h_u[1]));
-    // Host MXF4 image of the unfused x_out over the poisoned layout (padded rows -> zeros).
+    // Host MXF4 image of the unfused x_out over the poisoned layout (padded rows [rows, rz) -> zeros, rows [rz,
+    // rows_padded) untouched -> poison).
     std::vector<uint8_t> q_ref(q_bytes, kMxPoison), s_ref(s_bytes, kMxPoison);
     std::vector<float>   r_ref(c.rows_padded);
     {
         std::vector<uint8_t> poison(r_bytes, kMxPoison);
         std::memcpy(r_ref.data(), poison.data(), r_bytes);
     }
-    for (uint32_t row = 0; row < c.rows_padded; ++row) {
+    for (uint32_t row = 0; row < rz; ++row) {
         mx_quant_row_ref(row < c.rows ? x_u[0].data() + uint64_t(row) * d : nullptr, d, row, L, &q_ref, &s_ref, &r_ref);
     }
     const std::vector<uint16_t> x_poison(n, static_cast<uint16_t>(kXPoison | (kXPoison << 8)));
@@ -2570,8 +2589,9 @@ bool run_mx_case(Pair& p, MxRank rk[2], const MxCase& c, uint32_t salt) {
         CHECK(same_bits(s_f[r], s_ref));
         CHECK(std::memcmp(r_f[r].data(), r_ref.data(), r_bytes) == 0);
     }
-    std::printf("  res_norm+mxf4 rows=%u d=%u T=%u rows_padded=%u x_mode=%u pad=%u special=%d path=%s: OK\n", c.rows, d,
-                c.terms, c.rows_padded, c.x_mode, c.pad, c.special ? 1 : 0,
+    std::printf("  res_norm+mxf4 rows=%u d=%u T=%u rows_padded=%u rows_zero=%u x_mode=%u pad=%u special=%d "
+                "path=%s: OK\n",
+                c.rows, d, c.terms, c.rows_padded, rz, c.x_mode, c.pad, c.special ? 1 : 0,
                 roce::use_pipeline(nb, true) ? "pipeline" : "single-CTA");
     return true;
 }
@@ -2620,6 +2640,14 @@ void test_loopback_gpu_res_norm_mxf4(CudaDevice& dev) {
             run_mx_case(p, rk, MxCase{16, 6656, T, 256, 1, 1, false, true, true, true}, 710 + T);
             run_mx_case(p, rk, MxCase{1, 8192, T, 128, 2, 0, true, true, false, false}, 720 + T);
             run_mx_case(p, rk, MxCase{32, 8192, T, 128, 0, 1, true, true, false, true}, 730 + T);
+            // Wave G10b rows_zero (32 padded rows per combine CTA): the Muse-Glimmer verify shape (R 32, d 6656,
+            // rows_zero = round_up(R, 64) = 64: one full pad CTA) on the pipeline, rows_zero = rows (no pad CTA),
+            // partial / multi pad CTAs (33 and 96 padded rows), and the single launch (R 4) with rows_zero 64.
+            run_mx_case(p, rk, MxCase{32, 6656, T, 128, 2, 0, true, true, true, false}, 740 + T, 64);
+            run_mx_case(p, rk, MxCase{32, 6656, T, 128, 0, 1, true, false, false, true}, 742 + T, 32);
+            run_mx_case(p, rk, MxCase{31, 6656, T, 128, 1, 0, false, true, true, false}, 744 + T, 64);
+            run_mx_case(p, rk, MxCase{63, 1024, T, 256, 0, 0, true, true, false, true}, 746 + T, 159);
+            run_mx_case(p, rk, MxCase{4, 6656, T, 128, 0, 1, true, true, false, true}, 748 + T, 64);
         }
         // (Every case interleaves the fused MXF4 call with a legacy mxf4-off res_norm call on the same communicator.)
     } else {

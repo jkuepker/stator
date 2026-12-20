@@ -2650,6 +2650,10 @@ Status RoceCollective::all_reduce_bf16_res_norm(const BufferView& y, const Colle
             return Status::Err(ErrorCode::InvalidArgument,
                                what + ": mxf4 rows_padded must be >= rows and a multiple of 128");
         }
+        if (mo.rows_zero != 0 && (mo.rows_zero < rn.rows || mo.rows_zero > mo.rows_padded)) {  // Wave G10b
+            return Status::Err(ErrorCode::InvalidArgument,
+                               what + ": mxf4 rows_zero must be 0 (= rows_padded) or in [rows, rows_padded]");
+        }
         if (mo.q_row_bytes % 16 != 0 || mo.q_row_bytes < T * (dm / 2)) {
             return Status::Err(ErrorCode::InvalidArgument,
                                what + ": mxf4 q_row_bytes must be a multiple of 16 and >= terms * d_model / 2");
@@ -2703,6 +2707,7 @@ Status RoceCollective::all_reduce_bf16_res_norm(const BufferView& y, const Colle
         mp.s_kt        = mo.s_kt_bytes / 4;
         mp.rows_padded = mo.rows_padded;
         mp.terms       = mo.terms;
+        mp.rows_zero   = mo.rows_zero;  // 0 (= rows_padded) resolved by launch_roce_collective
     }
     // FP8 wire capability gate (Wave G2b): after every structural check, before anything is rung (one-sided safe).
     if (rn.fp8_ar) {
