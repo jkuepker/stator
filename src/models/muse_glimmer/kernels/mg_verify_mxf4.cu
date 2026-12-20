@@ -40,10 +40,11 @@ constexpr int      kEpiArgmax  = 2;
 constexpr uint32_t kNoneBits   = 0xFF800000u;  // -inf: the "no candidate" value (loses to every real -inf by id)
 constexpr int32_t  kNoId       = 0x7FFFFFFF;
 constexpr uint32_t kBNStore    = mg_verify_mxf4_bnw(MgVerifyMxf4Op::Store);         // 32
-constexpr uint32_t kBNPair     = mg_verify_mxf4_bnw(MgVerifyMxf4Op::GateUpSwiglu);  // 64 (32 gate + 32 up)
+constexpr uint32_t kBNPair     = mg_verify_mxf4_bnw(MgVerifyMxf4Op::GateUpSwiglu);  // 32 (16 gate + 16 up)
 constexpr uint32_t kBNLm       = mg_verify_mxf4_bnw(MgVerifyMxf4Op::LmHeadArgmax);  // 64
 
-static_assert(kThreads == 128u && kBNStore == 32u && kBNPair == 64u && kBNLm == 64u, "tile constants");
+static_assert(kThreads == 128u && kBNStore == 32u && kBNPair == 32u && kBNLm == 64u, "tile constants");
+static_assert(kBNPair == 2u * kMgVerifyMxf4GateUpBN, "gate_up: 16 gate + 16 up weight rows per 16 output columns");
 static_assert(kMgMxf4KAlign == 64u && kMgMxf4RowAlign >= 64u, "k-tile 64; rows_padded covers the 64-row slot block");
 
 // Static tile description (plain in-class arithmetic: no host constexpr call in device code). The namespace-scope
@@ -75,6 +76,7 @@ struct WCfg {
     static_assert(kMinCtas * (kBytes + kMgVerifyMxf4SmemReservedCta) <= kMgVerifyMxf4SmemPerSm,
                   "minBlocksPerMultiprocessor CTAs (+ 1 KiB reserved each) fit 100 KiB SMEM / SM (sm_12x)");
     static_assert(kBytes >= 8u * 4u * kMgVerifyMxf4MaxRows, "the argmax epilogue reuses the rings: [4 warps][64]");
+    static_assert(kBytes >= kMgVerifyMxf4MaxRows * 32u, "the SwiGLU epilogue reuses the rings: [2][64][4] BF16-pair words");
 };
 #if MGV_SW32 == 4 && MGV_SW64 == 3
 static_assert(WCfg<32u>::kStage == mg_verify_mxf4_warp_stage_bytes(32u) &&
@@ -158,6 +160,7 @@ struct CCfg {
     static_assert(kMinCtas * (kBytes + kMgVerifyMxf4SmemReservedCta) <= kMgVerifyMxf4SmemPerSm,
                   "minBlocksPerMultiprocessor CTAs (+ 1 KiB reserved each) fit 100 KiB SMEM / SM (sm_12x)");
     static_assert(kBytes >= 8u * 4u * kMgVerifyMxf4MaxRows, "the argmax epilogue reuses the ring: [4 warps][64] x 2");
+    static_assert(kBytes >= kMgVerifyMxf4MaxRows * 32u, "the SwiGLU epilogue reuses the ring: [2][64][4] BF16-pair words");
 };
 #if MGV_CGKT == 2 && MGV_CS32 == 4 && MGV_CS64 == 3
 template <uint32_t kBM, uint32_t kBNW, uint32_t kTerms>
@@ -196,13 +199,14 @@ template <uint32_t kBM, uint32_t kBNW, uint32_t kTerms, bool kCta>
 using KCfg = std::conditional_t<kCta, CCfg<kBM, kBNW, kTerms>, WCfg<kBNW>>;
 
 // BM 32 schedule per (op, T): bit 2 op + T - 1 set => CTA ring (mg_verify_mxf4_cta_ring_mask). MGV_BM32_CTA is a Spark
-// A/B override (e.g. -DMGV_BM32_CTA=0x00: every BM 32 op on the warp ring == Wave F; 0xFF: all on the CTA ring == Wave
-// G1); the header arithmetic (tests, occupancy expectations, kMgVerifyMxf4NumKernels) is pinned to the default.
+// A/B override (e.g. -DMGV_BM32_CTA=0x00: every BM 32 op on the warp ring; 0x03: gate_up back on the warp ring ==
+// Wave G7 routing; 0xFF: all on the CTA ring); the header arithmetic (tests, occupancy expectations,
+// kMgVerifyMxf4NumKernels) is pinned to the default 0x0F (linear + gate_up T 1 / T 2).
 #ifndef MGV_BM32_CTA
-#define MGV_BM32_CTA 0x03
+#define MGV_BM32_CTA 0x0F
 #endif
 constexpr uint32_t kBm32CtaMask = MGV_BM32_CTA;
-#if MGV_BM32_CTA == 0x03
+#if MGV_BM32_CTA == 0x0F
 static_assert(kBm32CtaMask == kMgVerifyMxf4Bm32CtaMask, "default BM 32 routing == mg_verify_mxf4.hpp");
 #endif
 
@@ -357,9 +361,10 @@ __device__ __forceinline__ void mgv_wait() {
 // =====================================================================================================================
 // The verify GEMM. 4 independent warps along N, warp wn: BM x (8 kNT) outputs = kMT x kNT m16n8 accumulator tiles.
 // Warp-local weight row lr = nt * 8 + i (subtile nt, i < 8) is weight row
-//   Store / Argmax: c0 + wn * 8 kNT + lr                      (c0 = (blockIdx.x - seg.cta0) * BNW)
-//   Swiglu        : c0 + wn * 8 + i of gate (nt 0) / up (nt 1)  (c0 = blockIdx.x * 32)
-// so in the Swiglu tile a lane's gate and up accumulators hold the SAME output element.
+//   Store / Argmax: c0 + wn * 8 kNT + lr                                (c0 = (blockIdx.x - seg.cta0) * BNW)
+//   Swiglu (kNT 1): c0 + (wn / 2) * 8 + lr of gate (wn even) / up (wn odd)  (c0 = blockIdx.x * 16)
+// so in the Swiglu tile lane (gid, tig) of warp 2 p (gate) and of warp 2 p + 1 (up) hold the SAME output elements;
+// the epilogue pairs them through SMEM.
 // Per-warp ring (kStages groups; group g = k-tiles 4 g .. 4 g + 3): stage = E2M1 [8 kNT rows][128 B] (16 B chunk c of
 // row lr at chunk slot c ^ (lr & 7)) + scale words [8 kNT rows][4]. One commit group per ring slot (empty groups keep
 // the count uniform); iteration g waits for group g (wait_group kStages - 2), __syncwarp publishes it to the warp and
@@ -380,7 +385,7 @@ __global__ void mg_verify_mxf4_kernel(MgvParams p) {
     static_assert(kCta ? kBM >= 32u : kBM <= 32u, "warp ring: BM 16 / 32; CTA ring: BM 32 / 64");
     static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
     static_assert(kEpi == kEpiStore || kEpi == kEpiSwiglu || kEpi == kEpiArgmax, "epilogue");
-    static_assert(kEpi != kEpiSwiglu || kNT == 2u, "gate + up pair = 2 subtiles per warp");
+    static_assert(kEpi != kEpiSwiglu || (kBNW == 32u && kNT == 1u), "gate + up pair = 2 warps x 1 subtile (BNW 32)");
     static_assert(kEpi != kEpiArgmax || !kF32, "argmax has no output dtype");
     __shared__ __align__(128) uint8_t smem[KCfg<kBM, kBNW, kTerms, kCta>::kBytes];
 
@@ -438,9 +443,9 @@ __global__ void mg_verify_mxf4_kernel(MgvParams p) {
         const uint32_t ch  = idx & 7u;
         uint32_t       grow;
         const uint8_t* wb;
-        if constexpr (kEpi == kEpiSwiglu) {
-            grow = c0 + wn * 8u + (lr & 7u);
-            wb   = (lr >> 3) != 0u ? p.seg[1].w : sg.w;
+        if constexpr (kEpi == kEpiSwiglu) {  // kRows == 8 => lr < 8; warp pair wn / 2, up iff wn odd
+            grow = c0 + (wn >> 1) * 8u + lr;
+            wb   = (wn & 1u) != 0u ? p.seg[1].w : sg.w;
         } else {
             grow = c0 + wn * kRows + lr;
             wb   = sg.w;
@@ -461,9 +466,9 @@ __global__ void mg_verify_mxf4_kernel(MgvParams p) {
         const uint32_t j   = idx & 3u;
         uint32_t       grow;
         const uint8_t* sbp;
-        if constexpr (kEpi == kEpiSwiglu) {
-            grow = c0 + wn * 8u + (lr & 7u);
-            sbp  = (lr >> 3) != 0u ? p.seg[1].sb : sg.sb;
+        if constexpr (kEpi == kEpiSwiglu) {  // == the E2M1 map above
+            grow = c0 + (wn >> 1) * 8u + lr;
+            sbp  = (wn & 1u) != 0u ? p.seg[1].sb : sg.sb;
         } else {
             grow = c0 + wn * kRows + lr;
             sbp  = sg.sb;
@@ -566,7 +571,8 @@ __global__ void mg_verify_mxf4_kernel(MgvParams p) {
     // =================================================================================================================
     // CTA ring (BM 32 / 64). Stage layout (CCfg): [A E2M1 BM x kRBA][A scales GKt T x 256][W E2M1 BNW x kRBW][W scales
     // BNW x GKt words]. SMEM weight row br (consumed by warp br / kRows, warp-local row lr = br % kRows) is weight row
-    //   Store / Argmax: c0 + br;   Swiglu: c0 + (br / 16) * 8 + (br & 7) of gate ((br & 8) == 0) / up ((br & 8) != 0)
+    //   Store / Argmax: c0 + br;   Swiglu (BNW 32, br = wn * 8 + lr): c0 + (br / 16) * 8 + (br & 7) of gate
+    //   ((br & 8) == 0, wn even) / up ((br & 8) != 0, wn odd) — br / 16 == wn / 2, br & 7 == lr
     // (== the warp-ring warp-local map). A row r chunk c of a stage = global bytes [r * aq_row + g * kRBA + 16 c, + 16):
     // k-tile g GKt + c / (2 T), term (c / 2) % T, half c & 1.
     // =================================================================================================================
@@ -745,7 +751,8 @@ __global__ void mg_verify_mxf4_kernel(MgvParams p) {
     }
 
 
-    // ---- Epilogues: acc[mt][nt][2 h + e] = D[row mt * 16 + 8 h + gid][subtile wn * kNT + nt, col 2 tig + e].
+    // ---- Epilogues: acc[mt][nt][2 h + e] = D[row mt * 16 + 8 h + gid][subtile wn * kNT + nt, col 2 tig + e]
+    //      (Swiglu: subtile wn / 2 of gate (wn even) / up (wn odd)).
     //      y = mul.rn(mul.rn(acc, s_row), scalar_scale): acc * s_row is exact (power of 2) => ONE rounding.
     if constexpr (kEpi == kEpiStore) {
         const float ss = sg.ss;
@@ -787,31 +794,56 @@ __global__ void mg_verify_mxf4_kernel(MgvParams p) {
             }
         }
     } else if constexpr (kEpi == kEpiSwiglu) {
-        const float ss_g = sg.ss;
-        const float ss_u = p.seg[1].ss;
+        // Gate warp 2 p and up warp 2 p + 1 (p = wn / 2) hold the SAME output elements: lane (gid, tig), acc[mt][0][2 h
+        // + e] = row mt * 16 + 8 h + gid, column c0 + 8 p + 2 tig + e. The up warps publish their bf16(y_up) pairs
+        // through the drained ring — words [pair][BM][4 tig] (2 x BM x 16 B <= 2 KiB): for a fixed (mt, h) a warp's 32
+        // lanes touch 32 consecutive words => bank-conflict free — and the gate warps apply SwiGLU and store. Both
+        // barriers are unconditional (warp-uniform branches only between them).
+        __syncthreads();  // every warp finished reading the ring (+ drained its cp.async groups) before it is reused
+        uint32_t* const up_bf16_pair = reinterpret_cast<uint32_t*>(smem);
+        const uint32_t  pair         = wn >> 1;
+        const bool      is_up        = (wn & 1u) != 0u;
+        const uint32_t  slot0        = pair * (kBM * 4u) + tig;  // word of row r: slot0 + 4 r
+        if (is_up) {
+            const float ss_u = p.seg[1].ss;
 #pragma unroll
-        for (uint32_t mt = 0u; mt < kMT; ++mt) {
+            for (uint32_t mt = 0u; mt < kMT; ++mt) {
 #pragma unroll
-            for (uint32_t h = 0u; h < 2u; ++h) {
-                const uint32_t r = mt * 16u + h * 8u + gid;
-                if (r >= p.rows) continue;
-                const uint32_t c = c0 + wn * 8u + 2u * tig;  // even
-                if (c >= n) continue;
-                const bool     two  = c + 1u < n;
-                const float    srow = __ldg(&p.a_row[r]);
-                uint32_t       v[2];
-#pragma unroll
-                for (uint32_t e = 0u; e < 2u; ++e) {
-                    const uint32_t gb = mgv_f2bf(mgv_mul_rn(mgv_mul_rn(acc[mt][0][2u * h + e], srow), ss_g));
-                    const uint32_t ub = mgv_f2bf(mgv_mul_rn(mgv_mul_rn(acc[mt][1][2u * h + e], srow), ss_u));
-                    v[e]              = mgv_swiglu_bf16(gb, ub);
+                for (uint32_t h = 0u; h < 2u; ++h) {
+                    const uint32_t r = mt * 16u + h * 8u + gid;
+                    if (r >= p.rows) continue;
+                    const float    srow = __ldg(&p.a_row[r]);
+                    const uint32_t ub0  = mgv_f2bf(mgv_mul_rn(mgv_mul_rn(acc[mt][0][2u * h], srow), ss_u));
+                    const uint32_t ub1  = mgv_f2bf(mgv_mul_rn(mgv_mul_rn(acc[mt][0][2u * h + 1u], srow), ss_u));
+                    up_bf16_pair[slot0 + 4u * r] = ub0 | (ub1 << 16);
                 }
-                uint16_t* o = static_cast<uint16_t*>(sg.out) + uint64_t(r) * sg.ldo + c;
-                if (two && sg.out_pair != 0u) {
-                    *reinterpret_cast<uint32_t*>(o) = v[0] | (v[1] << 16);
-                } else {
-                    o[0] = static_cast<uint16_t>(v[0]);
-                    if (two) o[1] = static_cast<uint16_t>(v[1]);
+            }
+        }
+        __syncthreads();  // up pairs published
+        if (!is_up) {
+            const float ss_g = sg.ss;
+#pragma unroll
+            for (uint32_t mt = 0u; mt < kMT; ++mt) {
+#pragma unroll
+                for (uint32_t h = 0u; h < 2u; ++h) {
+                    const uint32_t r = mt * 16u + h * 8u + gid;
+                    if (r >= p.rows) continue;
+                    const uint32_t c = c0 + pair * 8u + 2u * tig;  // even
+                    if (c >= n) continue;
+                    const bool     two  = c + 1u < n;
+                    const float    srow = __ldg(&p.a_row[r]);
+                    const uint32_t up2  = up_bf16_pair[slot0 + 4u * r];
+                    const uint32_t gb0  = mgv_f2bf(mgv_mul_rn(mgv_mul_rn(acc[mt][0][2u * h], srow), ss_g));
+                    const uint32_t gb1  = mgv_f2bf(mgv_mul_rn(mgv_mul_rn(acc[mt][0][2u * h + 1u], srow), ss_g));
+                    const uint32_t v0   = mgv_swiglu_bf16(gb0, up2 & 0xFFFFu);
+                    const uint32_t v1   = mgv_swiglu_bf16(gb1, up2 >> 16);
+                    uint16_t*      o    = static_cast<uint16_t*>(sg.out) + uint64_t(r) * sg.ldo + c;
+                    if (two && sg.out_pair != 0u) {
+                        *reinterpret_cast<uint32_t*>(o) = v0 | (v1 << 16);
+                    } else {
+                        o[0] = static_cast<uint16_t>(v0);
+                        if (two) o[1] = static_cast<uint16_t>(v1);
+                    }
                 }
             }
         }
