@@ -15,15 +15,18 @@
 //     K-split reordering tolerance; accuracy vs mg_nvfp4_w4a16_r16_mma (T1 rel <= 0.20 / cos >= 0.98, T2 <= 0.05 /
 //     0.998);
 //   * mg_df_mxf4_qkv BITWISE == per-segment linear (every cfg, Q|K|V and K|V-only);
-//   * mg_df_mxf4_gate_up_swiglu BITWISE == linear(gate) + linear(up) + mg_swiglu_exact; tolerance vs
-//     mg_df_gate_up_swiglu_w4a16_mma;
-//   * mg_df_mxf4_lm_head_top16 BITWISE == linear(F32, cfg 0) + mg_df_top16_exact (planted exact ties, Inf row,
-//     vocab_offset, G <= 64 and two-level merge); overlap vs mg_df_lm_head_top16_mma;
-//   * device weight quantizer BITWISE == host; argument guards (nothing written); STACK:0 LOCAL:0 audit.
-//   * GB10 micro-benchmark (skip with --no-bench): full 5-layer drafter projection chain (kp_a, q|k|v, o, kp_m,
-//     gate/up/SwiGLU, down at R = 16, TP = 1 shapes, CUDA-graph replay) for W4A16 + BF16 kp (current default),
-//     W4A16 + NVFP4 kp, W4A4 T1 / T2 + NVFP4 kp, W4A4 T1 + BF16 kp; and the lm_head top-16 (V_local 101024 = TP = 2
-//     shard; --head-full: 202048) W4A16 fused vs W4A4 T1 / T2.
+//   * mg_df_mxf4_gate_up_swiglu BITWISE == linear(gate) + linear(up) + mg_swiglu_exact (cfg 0 / 1 / 2); tolerance
+//     vs mg_df_gate_up_swiglu_w4a16_mma;
+//   * mg_df_mxf4_lm_head_top16 BITWISE == linear(F32, cfg 0) + mg_df_top16_exact (planted exact ties, every column
+//     tied (fast-reject threshold), Inf row, vocab_offset, half-empty subtile pairs, idle warps, G <= 64 and two-level
+//     merge); overlap vs mg_df_lm_head_top16_mma;
+//   * device weight quantizer BITWISE == host; argument guards (nothing written); tile / launch-bounds audit (warp-ring
+//     SMEM -> CTAs / SM) and STACK:0 LOCAL:0 audit.
+//   * GB10 micro-benchmark (default / --bench; skip with --no-bench): full 5-layer drafter projection chain (kp_a,
+//     q|k|v, o, kp_m, gate/up/SwiGLU, down at R = 16, TP = 1 shapes, CUDA-graph replay) for W4A16 + BF16 kp (current
+//     default), W4A16 + NVFP4 kp, W4A4 T1 / T2 + NVFP4 kp, W4A4 T1 + BF16 kp, in ms and weight GB/s per op; the
+//     activation quantizer alone; a forced-cfg sweep; and the lm_head top-16 at R = 16 (V_local 101024 = TP = 2 shard;
+//     --head-full: 202048) W4A16 fused vs W4A4 T1 / T2 (head kernel alone and with the quantizer).
 //
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device / device < sm_120 (the CPU section still runs and can fail).
 
@@ -597,7 +600,7 @@ void test_swiglu(uint32_t rows, uint32_t N, uint32_t K, uint32_t T) {
     MgDfMxf4Act   a{};
     if (!st_ok(mg_df_mxf4_quant(g_s, x.p, rows, K, T, ms.p, ms.bytes(), &a), "quant")) return;
     bool ok = true;
-    for (int c = 1; c < 3 && ok; ++c) {
+    for (int c = 0; c < 3 && ok; ++c) {
         DBuf<uint16_t> o(size_t(rows) * N), g(o.n), u(o.n), r(o.n);
         ok = st_ok(mg_df_mxf4_gate_up_swiglu(g_s, a, wg.v, wu.v, o.p, c), "swiglu") &&
              st_ok(mg_df_mxf4_linear(g_s, a, wg.v, g.p, DType::BF16, 0, c), "lg") &&
@@ -605,7 +608,8 @@ void test_swiglu(uint32_t rows, uint32_t N, uint32_t K, uint32_t T) {
              st_ok(mg_swiglu_exact(g_s, g.p, u.p, r.p, rows, N), "swiglu exact") && sync_ok("swiglu");
         ok = ok && bits_eq(o.p, r.p, o.bytes());
     }
-    report(ok, "gate_up_swiglu rows %u N %u K %u T %u: BITWISE == linear(gate) + linear(up) + mg_swiglu_exact (cfg 1 / 2)",
+    report(ok,
+           "gate_up_swiglu rows %u N %u K %u T %u: BITWISE == linear(gate) + linear(up) + mg_swiglu_exact (cfg 0 / 1 / 2)",
            rows, N, K, T);
     DBuf<uint16_t> o(size_t(rows) * N), r(o.n);
     if (!st_ok(mg_df_mxf4_gate_up_swiglu(g_s, a, wg.v, wu.v, o.p), "swiglu auto") ||
@@ -622,13 +626,20 @@ void test_swiglu(uint32_t rows, uint32_t N, uint32_t K, uint32_t T) {
            rel, cs);
 }
 
-void test_head(uint32_t rows, uint32_t N, uint32_t T, int32_t off, bool ties, bool inf_row) {
+// ties: 0 none, 1 planted identical weight rows (exact logit ties, smaller id first), 2 EVERY weight row identical
+// (every logit of a row ties: the per-warp key-only fast-reject threshold must keep exactly the 16 smallest ids).
+void test_head(uint32_t rows, uint32_t N, uint32_t T, int32_t off, int ties, bool inf_row) {
     const uint32_t K = 1024;
     W              w(N, K, 0.05f);
-    if (ties) {  // identical weight rows => exact logit ties (smaller id first)
+    if (ties == 1) {
         for (uint32_t j = 0; j + 9u < N; j += 997u) {
             std::memcpy(w.w.p + size_t(j + 9u) * K / 2u, w.w.p + size_t(j) * K / 2u, K / 2u);
             std::memcpy(w.s.p + size_t(j + 9u) * K / 16u, w.s.p + size_t(j) * K / 16u, K / 16u);
+        }
+    } else if (ties == 2) {
+        for (uint32_t j = 1; j < N; ++j) {
+            std::memcpy(w.w.p + size_t(j) * K / 2u, w.w.p, K / 2u);
+            std::memcpy(w.s.p + size_t(j) * K / 16u, w.s.p, K / 16u);
         }
     }
     DBuf<uint16_t> x(size_t(16) * K);
@@ -648,7 +659,7 @@ void test_head(uint32_t rows, uint32_t N, uint32_t T, int32_t off, bool ties, bo
         return;
     report(bits_eq(ids.p, rids.p, ids.bytes()) && bits_eq(vals.p, rvals.p, vals.bytes()),
            "head rows %u N %u T %u off %d%s%s (G %u): BITWISE == linear(F32) + mg_df_top16_exact", rows, N, T, off,
-           ties ? " +ties" : "", inf_row ? " +Inf row" : "", std::min(kMgDfMxf4HeadCtas, (N + 63u) / 64u));
+           ties == 1 ? " +ties" : (ties == 2 ? " +all-tied" : ""), inf_row ? " +Inf row" : "", mg_df_mxf4_head_ctas(N));
 }
 
 void test_head_vs_w4a16(uint32_t N, uint32_t K, uint32_t T) {
@@ -731,10 +742,22 @@ void test_guards() {
 }
 
 void test_attrs() {
+    // Tiling / launch-bounds arithmetic (Wave G2c warp rings; == the .cu static_asserts): n8 body 4 x 4 x 1152 B ->
+    // 5 CTAs / SM, n8 pair (SwiGLU) 4 x 3 x 2304 B -> 3, head 4 x (4 x 2304 + 2 x 1088) B -> 2 (all 96 CTAs resident).
+    const uint32_t sb = mg_df_mxf4_gemm_smem_bytes(false), sp = mg_df_mxf4_gemm_smem_bytes(true);
+    const uint32_t sh = mg_df_mxf4_head_smem_bytes();
+    const uint32_t mb = mg_df_mxf4_min_ctas_for_smem(sb), mp = mg_df_mxf4_min_ctas_for_smem(sp);
+    const uint32_t mh = mg_df_mxf4_min_ctas_for_smem(sh);
+    report(sb == 18432u && mb == 5u && sp == 27648u && mp == 3u && sh == 45568u && mh == 2u &&
+               sh <= kMgDfMxf4StaticSmemMax && mh * 48u >= kMgDfMxf4HeadCtas,
+           "tile audit: body %u B -> %u CTAs/SM, SwiGLU %u B -> %u, head %u B -> %u (x 48 SMs >= %u CTAs)", sb, mb, sp,
+           mp, sh, mh, kMgDfMxf4HeadCtas);
+    // LOCAL 0 also proves every __launch_bounds__ register cap (<= 65536 / (128 x min CTAs)) is met without spills.
     uint32_t lb = 99, regs = 0, nk = 0;
     if (!st_ok(mg_df_mxf4_kernel_attrs_for_test(&lb, &regs, &nk), "attrs")) return;
     report(lb == 0u && nk == kMgDfMxf4NumKernels && regs > 0u && regs <= 255u,
-           "resource audit: %u kernels, max localSizeBytes %u (STACK:0 LOCAL:0), max regs %u", nk, lb, regs);
+           "resource audit: %u kernels, max localSizeBytes %u (STACK:0 LOCAL:0, launch bounds met), max regs %u", nk, lb,
+           regs);
 }
 
 // =====================================================================================================================
@@ -902,6 +925,21 @@ void bench(bool head_full) {
         };
     };
     const char* names[5] = {"kp x2", "q|k|v", "o_proj", "gate/up/swiglu", "down"};
+    // Weight bytes streamed per op over the 5 layers (NVFP4: k / 2 E2M1 + k / 16 scale bytes per row; BF16 kp: 2 B).
+    constexpr double kNv = 0.5 + 1.0 / 16.0;
+    auto op_bytes = [&](int op, int kpm) -> double {
+        const double h = H;
+        double       b = 0.0;
+        switch (op) {
+            case 0: b = 2.0 * KP * h * (kpm == 0 ? 2.0 : kNv); break;
+            case 1: b = double(QD + 2u * KVD) * h * kNv; break;
+            case 2: b = h * QD * kNv; break;
+            case 3: b = 2.0 * double(I) * h * kNv; break;
+            default: b = h * double(I) * kNv; break;
+        }
+        return b * L;
+    };
+    auto gbs = [](double bytes, float us) { return us > 0.0f ? bytes / (double(us) * 1e3) : 0.0; };
     struct Cfg {
         const char* name;
         int         mode, kpm;
@@ -910,51 +948,88 @@ void bench(bool head_full) {
                          {"W4A4 T2 + NVFP4 kp", 2, 1},        {"W4A4 T1 + BF16 kp", 1, 0}};
     float     base = 0.0f;
     for (const Cfg& c : cfgs) {
-        const float tot = time_graph(chain(c.mode, c.kpm, -1), 20);
+        const float  tot = time_graph(chain(c.mode, c.kpm, -1), 20);
+        double       tb  = 0.0;
+        for (int op = 0; op < 5; ++op) tb += op_bytes(op, c.kpm);
         if (c.mode == 0 && c.kpm == 0) base = tot;
-        std::printf("  %-28s total %8.1f us / step (5 layers)%s", c.name, double(tot), base > 0.0f ? "" : "\n");
-        if (base > 0.0f) std::printf("   x%.3f vs current\n", double(base / tot));
-        std::printf("      per op (5 layers):");
-        for (int op = 0; op < 5; ++op) std::printf(" %s %.1f", names[op], double(time_graph(chain(c.mode, c.kpm, op), 20)));
-        std::printf(" us\n");
+        std::printf("  %-28s total %8.4f ms / step (5 layers, %6.1f GB/s weights)", c.name, double(tot) / 1e3,
+                    gbs(tb, tot));
+        if (base > 0.0f) std::printf("   x%.3f vs current", double(base / tot));
+        std::printf("\n      per op (5 layers%s):\n", c.mode == 0 ? "" : ", incl. the activation quantizer");
+        for (int op = 0; op < 5; ++op) {
+            const float t = time_graph(chain(c.mode, c.kpm, op), 20);
+            std::printf("        %-15s %8.4f ms  %6.1f GB/s\n", names[op], double(t) / 1e3, gbs(op_bytes(op, c.kpm), t));
+        }
     }
-    // Tile-config sweep (W4A4 T1, forced cfg; recalibrates mg_df_mxf4_auto_cfg). cfg 0 of the paired SwiGLU maps to 1.
-    std::printf("  cfg sweep W4A4 T1 (5 layers, us):\n");
+    // Activation quantizer alone (W4A4 T1 + NVFP4 kp chain: 6 launches per layer = 30 per step).
+    for (uint32_t T = 1; T <= 2; ++T) {
+        const float tq = time_graph(
+            [&, T](cudaStream_t s) -> Status {
+                for (uint32_t l = 0; l < L; ++l) {
+                    MgDfMxf4Act a{};
+                    for (int i = 0; i < 4; ++i) BT(mq(s, xn.p, H, T, &a));  // kp a / kp m / q|k|v / gate-up
+                    BT(mq(s, xa.p, QD, T, &a));
+                    BT(mq(s, xg.p, I, T, &a));
+                }
+                return Status::Ok();
+            },
+            20);
+        std::printf("  activation quantizer T%u alone: %8.4f ms / step (30 launches)\n", T, double(tq) / 1e3);
+    }
+    // Tile-config sweep (W4A4 T1, forced cfg; recalibrates mg_df_mxf4_auto_cfg). Paired SwiGLU cfg 0 = BN 32.
+    std::printf("  cfg sweep W4A4 T1 (5 layers, ms | GB/s):\n");
     for (int op = 0; op < 5; ++op) {
         std::printf("      %-15s", names[op]);
-        for (int c = -1; c < 3; ++c) std::printf(" cfg %2d %7.1f", c, double(time_graph(chain(1, 1, op, c), 20)));
+        for (int c = -1; c < 3; ++c) {
+            const float t = time_graph(chain(1, 1, op, c), 20);
+            std::printf(" cfg %2d %7.4f | %5.1f", c, double(t) / 1e3, gbs(op_bytes(op, 1), t));
+        }
         std::printf("\n");
     }
-    // Head.
-    const uint32_t Vl = head_full ? 202048u : 101024u;
-    BW             lm(Vl, H);
-    GBuf<uint8_t>  hs(mg_df_lm_head_top16_scratch_bytes(15));
-    GBuf<int32_t>  ids(15u * 16u);
-    GBuf<float>    vals(15u * 16u);
+    // Head: R = 16 drafter rows (one m16 tile), V_local = TP = 2 shard (--head-full: 202048).
+    constexpr uint32_t HR = 16;
+    const uint32_t     Vl = head_full ? 202048u : 101024u;
+    BW                 lm(Vl, H);
+    GBuf<uint8_t>      hs(mg_df_lm_head_top16_scratch_bytes(HR));
+    GBuf<int32_t>      ids(HR * 16u);
+    GBuf<float>        vals(HR * 16u);
     if (!lm.ok() || !hs.ok || !ids.ok || !vals.ok) {
         std::printf("  SKIP head: allocation failed\n");
         return;
     }
-    const uint16_t* hd = xn.p + H;
-    const float     th = time_graph(
+    const double    hbytes = double(Vl) * H * kNv;
+    const uint16_t* hd     = xn.p;
+    const float     th     = time_graph(
         [&](cudaStream_t s) {
-            return mg_df_lm_head_top16_mma(s, hd, lm.v, 15, 0, hs.p, mg_df_lm_head_top16_scratch_bytes(15), ids.p, vals.p);
+            return mg_df_lm_head_top16_mma(s, hd, lm.v, HR, 0, hs.p, mg_df_lm_head_top16_scratch_bytes(HR), ids.p, vals.p);
         },
         10);
-    std::printf("  lm_head top-16 V_local %u: W4A16 fused %.1f us", Vl, double(th));
+    std::printf("  lm_head top-16 R %u V_local %u (G %u): W4A16 fused %.4f ms (%.1f GB/s)\n", HR, Vl,
+                mg_df_mxf4_head_ctas(Vl), double(th) / 1e3, gbs(hbytes, th));
     for (uint32_t T = 1; T <= 2; ++T) {
-        const float t4 = time_graph(
-            [&, T](cudaStream_t s) -> Status {
-                MgDfMxf4Act a{};
-                BT(mg_df_mxf4_quant(s, hd, 15, H, T, scr.p, mg_df_mxf4_scratch_bytes(I, 2), &a));
-                return mg_df_mxf4_lm_head_top16(s, a, lm.v, 0, hs.p, mg_df_lm_head_top16_scratch_bytes(15), ids.p,
+        MgDfMxf4Act ha{};
+        if (!st_ok(mg_df_mxf4_quant(g_s, hd, HR, H, T, scr.p, mg_df_mxf4_scratch_bytes(I, 2), &ha), "head quant") ||
+            !sync_ok("head quant"))
+            return;
+        const float tk = time_graph(  // head kernel + list merges only (activation already quantized)
+            [&](cudaStream_t s) {
+                return mg_df_mxf4_lm_head_top16(s, ha, lm.v, 0, hs.p, mg_df_lm_head_top16_scratch_bytes(HR), ids.p,
                                                 vals.p);
             },
             10);
-        std::printf(" | W4A4 T%u %.1f us (x%.3f)", T, double(t4), double(th / t4));
+        const float t4 = time_graph(
+            [&, T](cudaStream_t s) -> Status {
+                MgDfMxf4Act a{};
+                BT(mg_df_mxf4_quant(s, hd, HR, H, T, scr.p, mg_df_mxf4_scratch_bytes(I, 2), &a));
+                return mg_df_mxf4_lm_head_top16(s, a, lm.v, 0, hs.p, mg_df_lm_head_top16_scratch_bytes(HR), ids.p,
+                                                vals.p);
+            },
+            10);
+        std::printf("    W4A4 T%u: head %.4f ms (%.1f GB/s) | + quant %.4f ms (%.1f GB/s, x%.3f vs W4A16)\n", T,
+                    double(tk) / 1e3, gbs(hbytes, tk), double(t4) / 1e3, gbs(hbytes, t4), double(th / t4));
     }
-    std::printf("\n  kp bytes / step: BF16 %.1f MB -> NVFP4 %.1f MB (10 tensors)\n",
-                10.0 * KP * H * 2.0 / 1e6, 10.0 * (KP * H / 2.0 + KP * H / 16.0) / 1e6);
+    std::printf("  kp bytes / step: BF16 %.1f MB -> NVFP4 %.1f MB (10 tensors)\n", 10.0 * KP * H * 2.0 / 1e6,
+                10.0 * (KP * H / 2.0 + KP * H / 16.0) / 1e6);
 #undef BT
 }
 
@@ -964,6 +1039,7 @@ int main(int argc, char** argv) {
     bool do_bench = true, head_full = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--no-bench") == 0) do_bench = false;
+        if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;  // explicit (the default)
         if (std::strcmp(argv[i], "--head-full") == 0) head_full = true;
     }
     test_encoders();
@@ -1008,9 +1084,11 @@ int main(int argc, char** argv) {
     }
     section("mg_df_mxf4_lm_head_top16");
     for (uint32_t T = 1; T <= 2; ++T) {
-        test_head(15, 12345, T, 0, true, false);
-        test_head(16, 70001, T, 1000, true, true);
-        test_head(3, 64, T, 7, false, false);
+        test_head(15, 12345, T, 0, 1, false);
+        test_head(16, 70001, T, 1000, 1, true);
+        test_head(3, 64, T, 7, 0, false);
+        test_head(16, 9001, T, 3, 2, false);  // every column ties; odd subtile counts per warp (half-empty last pair)
+        test_head(1, 1, T, 0, 0, false);      // one column: 3 of 4 warps idle, 15 missing slots
         test_head_vs_w4a16(24576, 6656, T);
     }
     section("weight quantizer / guards / audit");

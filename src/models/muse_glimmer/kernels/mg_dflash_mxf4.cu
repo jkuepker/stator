@@ -12,10 +12,18 @@
 //   a[0] = A[gid][k 8 tig .. +7], a[1] = A[gid + 8][same], a[2] = A[gid][32 + 8 tig ..], a[3] = A[gid + 8][32 + ..]
 //   b[0] = B[col gid][k 8 tig .. +7], b[1] = B[col gid][32 + 8 tig ..]
 //   scale-a = UE4M3 x4 word of row gid + 8 (tig & 1), scale-b = word of column gid; byte j = block j of the k-tile.
-// SMEM operand rows are 32 B (one k-tile); their 16 B halves are XOR-swizzled by bit 2 of the row (conflict-free
-// ldmatrix and cp.async). One cp.async stage = kKS = 4 k-tiles:
-//   A E2M1 [T][4][16][32 B] | A scale words [4][T][16] | B E2M1 [4][rows_b][32 B] | B scale words [rows_b][4]
-// (the B scale words of a weight row for 4 consecutive k-tiles are ONE 16 B chunk: k % 256 == 0, 16 B aligned s_block).
+//
+// Wave G2c structure (== mg_verify_mxf4.cu BM 16, the 202-218 GB/s GB10 pattern; Wave F3's CTA-ring version ran at
+// ~140-155 GB/s because (a) every 256-k stage ended in a __syncthreads, so the CTA advanced at the pace of its slowest
+// warp with only 2 stages in flight, (b) each CTA re-staged the quantized activation through cp.async + SMEM per stage
+// (50 % of the weight bytes at BN 32, 2x at BN 8), and (c) the head merged into SMEM lists behind two CTA barriers per
+// 64-column tile):
+//   * every warp owns a PRIVATE ring of 256-k weight groups: stage = E2M1 [rows][128 B] (16 B chunk c of row lr at
+//     slot c ^ (lr & 7): conflict-free cp.async + ldmatrix) + block-scale chunks [rows][16 B] (the 4 scale words of a
+//     weight row for the group: k % 256 == 0 and a 16 B aligned s_block). wait_group + __syncwarp publish group i and
+//     retire the warp's reads of the slot refilled next; NO CTA barrier in the main loop.
+//   * A fragments / scale words: 32-bit ld.global.nc straight from the compact activation scratch (L1 / L2 resident).
+//   * the only CTA barrier of a GEMM is the end-of-kernel K-split reduction (cfgs 1 / 2); the head has one at its end.
 
 #include "mg_dflash_mxf4.hpp"
 
@@ -36,31 +44,62 @@ namespace stator::muse_glimmer::kernels {
 
 namespace mg_dfx {
 
-constexpr uint32_t kThreads    = 128;  // 4 warps
-constexpr uint32_t kKS         = 4;    // k-tiles per cp.async stage
-constexpr uint32_t kStages     = 3;    // ring depth
-constexpr uint32_t kQThreads   = 256;  // quantizer CTA
+constexpr uint32_t kThreads    = kMgDfMxf4Threads;  // 4 independent warps
+constexpr uint32_t kGroupKt    = kMgDfMxf4GroupKt;  // k-tiles per weight group (warp-ring stage)
+constexpr uint32_t kQThreads   = 256;               // quantizer CTA
 constexpr uint32_t kHeadBN     = kMgDfMxf4HeadBN;
-constexpr uint32_t kHeadStride = kHeadBN + 4u;
+constexpr uint32_t kLS         = kMgDfMxf4ListStride;
 constexpr uint32_t kFull       = 0xFFFFFFFFu;
 constexpr uint32_t kModeBf16   = 0u;
 constexpr uint32_t kModeF32    = 1u;
 constexpr uint32_t kModeSwiglu = 2u;
-static_assert(kMgDfMxf4KAlign == 64u * kKS, "k-stage == 4 k-tiles");
+static_assert(kThreads == 32u * kMgDfMxf4Warps && kMgDfMxf4Warps == 4u, "4 warps");
+static_assert(kMgDfMxf4KAlign == 64u * kGroupKt && kGroupKt == 4u, "weight group == 4 k-tiles == 8 x 16 B per row");
 static_assert(kMgDfMxf4HeadCtas == kMgDfHeadCtas, "same list count / scratch formula as the W4A16 fused head");
+static_assert(kHeadBN == 16u * kMgDfMxf4Warps, "head CTA round = 4 warps x 2 n8 subtiles");
+static_assert(kMgDfTopK == 16u && kLS >= kMgDfTopK && kLS % 2u == 1u, "odd list stride: conflict-free per-row lists");
 
-template <uint32_t kRowsB, uint32_t kTerms>
-struct Sm {
-    static constexpr uint32_t kAQ    = 0u;
-    static constexpr uint32_t kAS    = kTerms * kKS * 16u * 32u;
-    static constexpr uint32_t kBQ    = kAS + kTerms * kKS * 16u * 4u;
-    static constexpr uint32_t kBS    = kBQ + kKS * kRowsB * 32u;
-    static constexpr uint32_t kStage = kBS + kRowsB * kKS * 4u;
-    static constexpr uint32_t kRing  = kStages * kStage;
+// Warp-ring tile of kRows weight rows (8 = n8, 16 = n8 pair) and kStages groups (plain in-class arithmetic; pinned to
+// the mg_dflash_mxf4.hpp helpers by the static_asserts below).
+template <uint32_t kRows, uint32_t kStages>
+struct Ring {
+    static_assert(kRows == 8u || kRows == 16u, "n8 / n8 pair");
+    static constexpr uint32_t kQBytes = kRows * kGroupKt * 32u;    // E2M1 [rows][128 B]
+    static constexpr uint32_t kStage  = kQBytes + kRows * 16u;     // + scale chunks [rows][16 B]
+    static constexpr uint32_t kBytes  = kStages * kStage;          // one warp
+    static constexpr uint32_t kQi     = kRows * 8u / 32u;          // 16 B E2M1 chunks per lane per group
+    static_assert(kStage % 128u == 0u && kQBytes % 128u == 0u, "stages / sections stay 128 B aligned");
+    static_assert(kStages >= 2u && kQi * 32u == kRows * 8u, "ring depth / loader coverage");
 };
-static_assert(Sm<32u, 1u>::kStage == 6912u && Sm<8u, 1u>::kStage == 3456u && Sm<64u, 1u>::kStage == 11520u,
-              "stage audit (T = 1)");
-static_assert(Sm<32u, 2u>::kStage == 9216u && Sm<64u, 2u>::kStage == 13824u, "stage audit (T = 2)");
+template <uint32_t kNT>
+struct GemmCfg {
+    static constexpr uint32_t kStages  = kNT == 2u ? kMgDfMxf4PairStages : kMgDfMxf4BodyStages;
+    using R                            = Ring<8u * kNT, kStages>;
+    static constexpr uint32_t kBytes   = kMgDfMxf4Warps * R::kBytes;
+    static constexpr uint32_t kMinCtas = mg_df_mxf4_min_ctas_for_smem(kBytes);
+    static_assert(kBytes == mg_df_mxf4_gemm_smem_bytes(kNT == 2u), "kernel tile == header arithmetic");
+    static_assert(kBytes <= kMgDfMxf4StaticSmemMax, "static SMEM <= 48 KiB (no opt-in)");
+    static_assert(kMinCtas * (kBytes + kMgDfMxf4SmemResCta) <= kMgDfMxf4SmemPerSm, "min CTAs fit 100 KiB / SM");
+    static_assert(3u * 4u * 32u * 4u * kNT <= kBytes, "K-split partials (<= 3 warps x kNT x 4 x 32 words) fit");
+};
+struct HeadCfg {
+    using R                             = Ring<16u, kMgDfMxf4HeadStages>;
+    static constexpr uint32_t kListB    = kMgDfMxf4Rows * kLS * 4u;  // one array (values or ids) of one warp
+    static constexpr uint32_t kWarpB    = R::kBytes + 2u * kListB;
+    static constexpr uint32_t kBytes    = kMgDfMxf4Warps * kWarpB;
+    static constexpr uint32_t kMinCtas  = mg_df_mxf4_min_ctas_for_smem(kBytes);
+    static_assert(kListB == mg_df_mxf4_head_list_bytes() && kWarpB == mg_df_mxf4_head_warp_bytes() &&
+                      kBytes == mg_df_mxf4_head_smem_bytes(),
+                  "kernel tile == header arithmetic");
+    static_assert(kBytes <= kMgDfMxf4StaticSmemMax, "static SMEM <= 48 KiB (no opt-in)");
+    static_assert(kMinCtas * (kBytes + kMgDfMxf4SmemResCta) <= kMgDfMxf4SmemPerSm, "min CTAs fit 100 KiB / SM");
+    static_assert(kMinCtas * 48u >= kMgDfMxf4HeadCtas, "every persistent CTA resident at once on 48 SMs");
+    static_assert(R::kBytes % 16u == 0u && kListB % 16u == 0u && kWarpB % 128u == 0u, "aligned warp regions");
+};
+// Audit: n8 18432 B (4 x 4 x 1152) -> 5 CTAs / SM; n8 pair 27648 B (4 x 3 x 2304) -> 3; head 45568 B -> 2.
+static_assert(GemmCfg<1u>::kBytes == 18432u && GemmCfg<1u>::kMinCtas == 5u && GemmCfg<2u>::kBytes == 27648u &&
+                  GemmCfg<2u>::kMinCtas == 3u && HeadCfg::kBytes == 45568u && HeadCfg::kMinCtas == 2u,
+              "audit table");
 
 struct DfxQuantParams {
     const uint16_t* x;
@@ -288,6 +327,9 @@ __device__ __forceinline__ void dfx_cp16(uint32_t saddr, const void* gmem, uint3
     const uint64_t g = static_cast<uint64_t>(__cvta_generic_to_global(gmem));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(saddr), "l"(g), "r"(src_bytes) : "memory");
 }
+// Read-only global load of a 32-bit activation fragment / scale word (ld.global.nc: L1-allocating; the scratch is
+// produced by an earlier kernel on the stream).
+__device__ __forceinline__ uint32_t dfx_ldg32(const uint8_t* p) { return __ldg(reinterpret_cast<const uint32_t*>(p)); }
 __device__ __forceinline__ void dfx_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int kPending>
 __device__ __forceinline__ void dfx_wait() {
@@ -322,52 +364,32 @@ __device__ __forceinline__ bool dfx_better(float va, int32_t ia, float vb, int32
     const uint32_t ka = dfx_key(va), kb = dfx_key(vb);
     return ka > kb || (ka == kb && ia < ib);
 }
-// Merges tile row (kHeadBN candidates, ids vocab_offset + col0 + j) into the sorted running list lv / li (one warp).
-__device__ __forceinline__ void dfx_merge_row(const float* tile_row, float* lv, int32_t* li, uint32_t lane,
-                                              uint32_t col0, uint32_t N, int32_t vocab_offset) {
-    float          v0 = tile_row[lane], v1 = tile_row[lane + 32u];
-    const uint32_t c0 = col0 + lane, c1 = col0 + lane + 32u;
-    int32_t        i0 = c0 < N ? int32_t(c0) + vocab_offset : -1;
-    int32_t        i1 = c1 < N ? int32_t(c1) + vocab_offset : -1;
-    const float    tv = lv[kMgDfTopK - 1u];
-    const int32_t  ti = li[kMgDfTopK - 1u];
-    if (!dfx_better(v0, i0, tv, ti)) i0 = -1;
-    if (!dfx_better(v1, i1, tv, ti)) i1 = -1;
-    if (__ballot_sync(kFull, i0 >= 0 || i1 >= 0) == 0u) return;
-    float   ev = lane < kMgDfTopK ? lv[lane] : dfx_neg_inf();
-    int32_t ei = lane < kMgDfTopK ? li[lane] : -1;
-    __syncwarp();
-    for (uint32_t j = 0; j < kMgDfTopK; ++j) {
-        float   bv = ev;
-        int32_t bi = ei;
-        if (dfx_better(v0, i0, bv, bi)) {
-            bv = v0;
-            bi = i0;
-        }
-        if (dfx_better(v1, i1, bv, bi)) {
-            bv = v1;
-            bi = i1;
-        }
-#pragma unroll
-        for (uint32_t off = 16u; off > 0u; off >>= 1) {
-            const float   ov = __shfl_xor_sync(kFull, bv, off);
-            const int32_t oi = __shfl_xor_sync(kFull, bi, off);
-            if (dfx_better(ov, oi, bv, bi)) {
-                bv = ov;
-                bi = oi;
-            }
-        }
-        if (bi >= 0) {
-            if (ei == bi) ei = -1;
-            else if (i0 == bi) i0 = -1;
-            else if (i1 == bi) i1 = -1;
-        }
-        if (lane == 0u) {
-            lv[j] = bi >= 0 ? bv : dfx_neg_inf();
-            li[j] = bi;
-        }
+// Exact insertion of candidate (v, id) (id >= 0, v sanitized) into the sorted running list lv / li of one row
+// (descending under dfx_better; empty slots (id -1) at the tail). One lane per row; the list is dropped past slot 15.
+__device__ __forceinline__ void dfx_list_insert(float* lv, int32_t* li, float v, int32_t id) {
+    if (!dfx_better(v, id, lv[kMgDfTopK - 1u], li[kMgDfTopK - 1u])) return;
+    uint32_t j = kMgDfTopK - 1u;
+    while (j > 0u && dfx_better(v, id, lv[j - 1u], li[j - 1u])) {
+        lv[j] = lv[j - 1u];
+        li[j] = li[j - 1u];
+        --j;
     }
-    __syncwarp();
+    lv[j] = v;
+    li[j] = id;
+}
+// Fast-reject threshold of a row list: key of its 16th entry, or 0 (below every key: key(-inf) = 0x007FFFFF) while
+// the list has an empty slot. A candidate of a LATER column (larger id) enters iff dfx_key(v) > threshold.
+__device__ __forceinline__ uint32_t dfx_list_thr(const float* lv, const int32_t* li) {
+    return li[kMgDfTopK - 1u] >= 0 ? dfx_key(lv[kMgDfTopK - 1u]) : 0u;
+}
+// Number of entries of the sorted list (lv, li) that are better than (v, id) (lower bound, 5 fixed steps over 16).
+__device__ __forceinline__ uint32_t dfx_list_rank(const float* lv, const int32_t* li, float v, int32_t id) {
+    uint32_t pos = 0u;
+#pragma unroll
+    for (uint32_t s = kMgDfTopK; s > 0u; s >>= 1) {
+        if (pos + s <= kMgDfTopK && dfx_better(lv[pos + s - 1u], li[pos + s - 1u], v, id)) pos += s;
+    }
+    return pos;
 }
 
 // =====================================================================================================================
@@ -428,26 +450,72 @@ __global__ void mg_df_mxf4_quant_kernel(DfxQuantParams p) {
 }
 
 // =====================================================================================================================
-// (2) Linear / Q|K|V / paired gate+up+SwiGLU: one m16 tile, BN = 8 kWN output columns per CTA (per weight), 4 warps =
-// kWN (N) x kWK (K). Warp (wn, wk) computes columns [c0 + 8 wn, +8) (and, paired, the same up columns) over the
-// k-tiles kk == wk (mod kWK) of every stage, ascending; the kWK partial accumulators are summed in fixed order.
+// (2) Shared warp-ring consumer: one landed 256-k weight group (ring stage `sb`) x the m16 activation tile.
+// Per k-tile j (ascending): the kNT B fragments (ldmatrix from the swizzled rows; matrix q8 = subtile
+// (kNT == 2 ? q8 >> 1 : 0) at half q8 & 1, chunk 2 j + half at slot (2 j + half) ^ r8) and scale words, then per term
+// t (ascending) the A fragment + scale word straight from global memory and one MMA per subtile. Per element: k-tile
+// ascending, term 0 then term 1 (== mg_prefill_mxf4.cu). A: row gid (+8) bytes 4 tig (+16) of the (k-tile, term) 32 B;
+// A scale word of row gid + 8 (tig & 1) at byte ((kt T + t) 16 + row) 4 (natural row order, NOT verify's slot blocks).
+// Every group is full (k % 256 == 0): no k-tile guard, so the 4 k-tiles' global loads can be hoisted for ILP.
+// =====================================================================================================================
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+template <uint32_t kNT, uint32_t kTerms, uint32_t kQBytes>
+__device__ __forceinline__ void dfx_group_mma(float (&acc)[kNT][4], uint32_t sb, uint32_t b_ld, uint32_t b_half,
+                                              uint32_t r8, uint32_t s_rd, const uint8_t* a_base, uint64_t a_r8,
+                                              const uint8_t* as_base, uint32_t g) {
+#pragma unroll
+    for (uint32_t j = 0u; j < kGroupKt; ++j) {
+        const uint32_t kt = g * kGroupKt + j;
+        uint32_t       bf[2u * kNT];
+        const uint32_t baddr = sb + b_ld + (((2u * j + b_half) ^ r8) << 4);
+        if constexpr (kNT == 2u) {
+            dfx_ldsm4(baddr, bf);
+        } else {
+            dfx_ldsm2(baddr, bf);
+        }
+        uint32_t sbw[kNT];
+#pragma unroll
+        for (uint32_t nt = 0u; nt < kNT; ++nt) sbw[nt] = dfx_lds32(sb + kQBytes + s_rd + nt * 128u + j * 4u);
+        const uint8_t* const ak  = a_base + uint64_t(kt) * (kTerms * 32u);
+        const uint8_t* const ask = as_base + uint64_t(kt) * (kTerms * 64u);
+#pragma unroll
+        for (uint32_t t = 0u; t < kTerms; ++t) {
+            const uint8_t* const am = ak + t * 32u;
+            uint32_t             af[4];
+            af[0]             = dfx_ldg32(am);
+            af[1]             = dfx_ldg32(am + a_r8);
+            af[2]             = dfx_ldg32(am + 16u);
+            af[3]             = dfx_ldg32(am + a_r8 + 16u);
+            const uint32_t sa = dfx_ldg32(ask + t * 64u);
+#pragma unroll
+            for (uint32_t nt = 0u; nt < kNT; ++nt) dfx_mma(acc[nt], af, bf[2u * nt], bf[2u * nt + 1u], sa, sbw[nt]);
+        }
+    }
+}
+#endif
+
+// =====================================================================================================================
+// (3) Linear / Q|K|V / paired gate+up+SwiGLU: one m16 tile, BN = 8 kWN output columns per CTA (per weight), 4
+// independent warps = kWN (N) x kWK (K). Warp (wn, wk) streams the weight rows of columns [c0 + 8 wn, +8) (paired:
+// warp-local rows 0..7 = gate, 8..15 = up of the same columns) over the 256-k groups g == wk (mod kWK), ascending,
+// through its private ring (lane chunk i = warp-local row (lane >> 3) + 4 i, 16 B chunk lane & 7; lane lr < rows copies
+// the row's 16 B scale chunk). The kWK partial accumulators are summed in fixed order after ONE CTA barrier.
 // =====================================================================================================================
 template <uint32_t kWN, uint32_t kTerms, uint32_t kMode>
-__launch_bounds__(kThreads, 4)
+__launch_bounds__(kThreads, GemmCfg<(kMode == kModeSwiglu ? 2u : 1u)>::kMinCtas)
 __global__ void mg_df_mxf4_gemm_kernel(DfxGemmParams p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    constexpr bool     kPair  = kMode == kModeSwiglu;
-    constexpr uint32_t kWK    = 4u / kWN;
-    constexpr uint32_t kNT    = kPair ? 2u : 1u;
-    constexpr uint32_t kRowsB = 8u * kWN * kNT;
-    constexpr uint32_t kBN    = 8u * kWN;
-    using S                   = Sm<kRowsB, kTerms>;
+    constexpr bool     kPair   = kMode == kModeSwiglu;
+    constexpr uint32_t kWK     = 4u / kWN;
+    constexpr uint32_t kNT     = kPair ? 2u : 1u;
+    constexpr uint32_t kRows   = 8u * kNT;
+    constexpr uint32_t kBN     = 8u * kWN;
+    using C                    = GemmCfg<kNT>;
+    using R                    = typename C::R;
+    constexpr uint32_t kStages = C::kStages;
     static_assert(kWN * kWK == 4u && (kWN == 1u || kWN == 2u || kWN == 4u), "4 warps");
     static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
-    static_assert(S::kRing <= 48u * 1024u, "static SMEM");
-    static_assert(kTerms == 2u || 4u * (S::kRing + 1024u) <= 100u * 1024u, "T = 1: 4 CTAs / SM fit 100 KiB SMEM");
-    static_assert((kWK - 1u) * kWN * kNT * 4u * 32u * 4u <= S::kRing, "K-split partials fit the drained ring");
-    __shared__ __align__(128) uint8_t smem[S::kRing];
+    __shared__ __align__(128) uint8_t smem[C::kBytes];
 
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31u;
@@ -470,89 +538,55 @@ __global__ void mg_df_mxf4_gemm_kernel(DfxGemmParams p) {
             }
         }
     }
-    const DfxSeg   su  = p.seg[1];  // paired: up weight
-    const uint32_t c0  = t * kBN;
-    const uint32_t nks = p.k >> 8;
-    const uint64_t kh  = p.k >> 1;
-    const uint64_t kb  = p.k >> 4;
+    const DfxSeg   su = p.seg[1];  // paired: up weight
+    const uint32_t c0 = t * kBN;
+    const uint32_t cw = c0 + wn * 8u;                              // first output column of this warp
+    const uint32_t ng = p.k >> 8;                                  // 256-k groups (k % 256 == 0: all full)
+    const uint32_t nl = ng > wk ? (ng - 1u - wk) / kWK + 1u : 0u;  // this warp's groups: wk + i kWK, i < nl
+    const uint64_t kh = p.k >> 1;
+    const uint64_t kb = p.k >> 4;
 
-    // ---- cp.async producers ----------------------------------------------------------------------------------------
-    // A E2M1: 128 T 16-B chunks per stage (T per thread); chunk c of a row's 128 T stage bytes = (k-tile c / 2T, term
-    // (c / 2) % T, half c % 2).
-    uint32_t aq_src[kTerms];
-    uint32_t aq_dst[kTerms];
+    // ---- per-warp producers (rows past n: zero-filled from a valid address inside row 0) -------------------------
+    const uint8_t* q_src[R::kQi];
+    uint32_t       q_dst[R::kQi];
+    uint32_t       q_bytes[R::kQi];
 #pragma unroll
-    for (uint32_t i = 0u; i < kTerms; ++i) {
-        const uint32_t idx  = tid + i * kThreads;
-        const uint32_t row  = idx / (8u * kTerms);
-        const uint32_t c    = idx % (8u * kTerms);
-        const uint32_t kk   = c / (2u * kTerms);
-        const uint32_t tt   = (c >> 1) % kTerms;
-        const uint32_t half = c & 1u;
-        aq_src[i]           = row * p.a_qrow + c * 16u;
-        aq_dst[i]           = S::kAQ + ((tt * kKS + kk) * 16u + row) * 32u + ((half ^ ((row >> 2) & 1u)) << 4);
+    for (uint32_t i = 0u; i < R::kQi; ++i) {
+        const uint32_t lr   = (lane >> 3) + 4u * i;
+        const uint32_t ch   = lane & 7u;
+        const bool     up   = kPair && lr >= 8u;
+        const uint32_t grow = cw + (lr & 7u);
+        const bool     ok   = grow < (up ? su.n : sg.n);
+        q_src[i]            = (up ? su.w : sg.w) + (ok ? uint64_t(grow) * kh : 0u) + ch * 16u;
+        q_dst[i]            = lr * 128u + ((ch ^ (lr & 7u)) << 4);
+        q_bytes[i]          = ok ? 16u : 0u;
     }
-    const bool as_on = tid < kTerms * kKS * 4u;  // A scale words: 16 T chunks per stage, copied verbatim
-    // B E2M1: rows_b x 4 k-tiles x 2 halves.
-    constexpr uint32_t kBQc = kRowsB * kKS * 2u;
-    constexpr uint32_t kBQi = (kBQc + kThreads - 1u) / kThreads;
-    const uint8_t*     bq_src[kBQi];
-    uint32_t           bq_dst[kBQi];
-    uint32_t           bq_bytes[kBQi];
-    bool               bq_on[kBQi];
-#pragma unroll
-    for (uint32_t i = 0u; i < kBQi; ++i) {
-        const uint32_t idx  = tid + i * kThreads;
-        bq_on[i]            = idx < kBQc;
-        const uint32_t ii   = bq_on[i] ? idx : 0u;
-        const uint32_t br   = ii >> 3;
-        const uint32_t c    = ii & 7u;
-        const uint32_t kk   = c >> 1;
-        const uint32_t half = c & 1u;
-        const bool     up   = kPair && br >= kRowsB / 2u;
-        const uint32_t grow = c0 + (up ? br - kRowsB / 2u : br);
-        const bool     ok   = bq_on[i] && grow < (up ? su.n : sg.n);
-        bq_src[i]           = (up ? su.w : sg.w) + (ok ? uint64_t(grow) * kh : 0u) + c * 16u;
-        bq_dst[i]           = S::kBQ + (kk * kRowsB + br) * 32u + ((half ^ ((br >> 2) & 1u)) << 4);
-        bq_bytes[i]         = ok ? 16u : 0u;
-    }
-    // B scale words: one 16 B chunk (4 k-tiles) per weight row and stage.
-    const bool           bs_on   = tid < kRowsB;
-    const uint32_t       bs_br   = bs_on ? tid : 0u;
-    const bool           bs_up   = kPair && bs_br >= kRowsB / 2u;
-    const uint32_t       bs_grow = c0 + (bs_up ? bs_br - kRowsB / 2u : bs_br);
-    const bool           bs_ok   = bs_on && bs_grow < (bs_up ? su.n : sg.n);
-    const uint8_t* const bs_src  = (bs_up ? su.sb : sg.sb) + (bs_ok ? uint64_t(bs_grow) * kb : 0u);
-    const uint32_t       bs_dst  = S::kBS + bs_br * 16u;
-    const uint32_t       bs_b    = bs_ok ? 16u : 0u;
+    const bool           s_on   = lane < kRows;
+    const bool           s_up   = kPair && lane >= 8u;
+    const uint32_t       s_grow = cw + (lane & 7u);
+    const bool           s_ok   = s_on && s_grow < (s_up ? su.n : sg.n);
+    const uint8_t* const s_src  = (s_up ? su.sb : sg.sb) + (s_ok ? uint64_t(s_grow) * kb : 0u);
+    const uint32_t       s_dst  = R::kQBytes + lane * 16u;
+    const uint32_t       s_b    = s_ok ? 16u : 0u;
 
-    const uint32_t s_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    const uint32_t s_warp = static_cast<uint32_t>(__cvta_generic_to_shared(smem)) + warp * R::kBytes;
     // By-value captures only (no address of the parameter / register arrays escapes => LOCAL 0).
-    auto issue = [=](uint32_t st, uint32_t stage) {
-        const uint32_t sb  = s_base + stage * S::kStage;
-        const uint32_t kt0 = st * kKS;
+    auto issue = [=](uint32_t g, uint32_t stage) {
+        const uint32_t sb = s_warp + stage * R::kStage;
 #pragma unroll
-        for (uint32_t i = 0u; i < kTerms; ++i)
-            dfx_cp16(sb + aq_dst[i], p.aq + aq_src[i] + uint64_t(kt0) * (kTerms * 32u), 16u);
-        if (as_on) dfx_cp16(sb + S::kAS + tid * 16u, p.as + uint64_t(kt0) * (kTerms * 64u) + tid * 16u, 16u);
-#pragma unroll
-        for (uint32_t i = 0u; i < kBQi; ++i) {
-            if (bq_on[i]) dfx_cp16(sb + bq_dst[i], bq_src[i] + uint64_t(kt0) * 32u, bq_bytes[i]);
-        }
-        if (bs_on) dfx_cp16(sb + bs_dst, bs_src + uint64_t(kt0) * 4u, bs_b);
+        for (uint32_t i = 0u; i < R::kQi; ++i) dfx_cp16(sb + q_dst[i], q_src[i] + uint64_t(g) * 128u, q_bytes[i]);
+        if (s_on) dfx_cp16(sb + s_dst, s_src + uint64_t(g) * 16u, s_b);
     };
 
     // ---- consumer addressing ---------------------------------------------------------------------------------------
-    const uint32_t q8   = lane >> 3;
-    const uint32_t r8   = lane & 7u;
-    const uint32_t swz  = (r8 >> 2) & 1u;
-    const uint32_t a_ld = ((((q8 & 1u) << 3) + r8) << 5) + (((q8 >> 1) ^ swz) << 4);
-    const uint32_t a_sc = (gid + ((tig & 1u) << 3)) << 2;
-    uint32_t       b_row[kNT];
-#pragma unroll
-    for (uint32_t j = 0u; j < kNT; ++j) b_row[j] = kPair ? j * (kRowsB / 2u) + wn * 8u : wn * 8u;
-    const uint32_t b_sel = (kNT == 2u && (q8 >> 1) != 0u) ? b_row[kNT - 1u] : b_row[0];
-    const uint32_t b_ld  = ((b_sel + r8) << 5) + (((q8 & 1u) ^ swz) << 4);
+    const uint32_t       q8      = lane >> 3;
+    const uint32_t       r8      = lane & 7u;
+    const uint32_t       b_ld    = ((kNT == 2u ? (q8 >> 1) * 8u : 0u) + r8) * 128u;
+    const uint32_t       b_half  = q8 & 1u;
+    const uint32_t       s_rd    = gid * 16u;
+    const uint8_t* const a_base  = p.aq + uint64_t(gid) * p.a_qrow + 4u * tig;
+    const uint64_t       a_r8    = 8ull * p.a_qrow;
+    const uint8_t* const as_base = p.as + (gid + 8u * (tig & 1u)) * 4u;
 
     float acc[kNT][4];
 #pragma unroll
@@ -561,54 +595,31 @@ __global__ void mg_df_mxf4_gemm_kernel(DfxGemmParams p) {
         for (uint32_t e = 0u; e < 4u; ++e) acc[j][e] = 0.0f;
     }
 
+    // One commit group per ring slot (empty groups keep the count uniform): iteration i waits for its group
+    // (wait_group kStages - 2), __syncwarp publishes it to the warp and retires the warp's reads of the slot consumed
+    // in iteration i - 1, which is refilled with group i + kStages - 1. No CTA barrier.
 #pragma unroll
     for (uint32_t s = 0u; s + 1u < kStages; ++s) {
-        if (s < nks) issue(s, s);
+        if (s < nl) issue(wk + s * kWK, s);
         dfx_commit();
     }
     uint32_t rd = 0u;
     uint32_t wr = kStages - 1u;
 #pragma unroll 1
-    for (uint32_t st = 0u; st < nks; ++st) {
-        dfx_wait<int(kStages) - 2>();  // stage st landed (this thread's copies)
-        __syncthreads();               // ... and every thread's; stage wr (st - 1) fully consumed
-        const uint32_t sb = s_base + rd * S::kStage;
+    for (uint32_t i = 0u; i < nl; ++i) {
+        dfx_wait<int(kStages) - 2>();  // group i landed (this lane's copies)
+        __syncwarp();                  // ... and every lane's; slot wr (group i - 1) fully consumed by the warp
+        const uint32_t sb = s_warp + rd * R::kStage;
         rd                = (rd + 1u == kStages) ? 0u : rd + 1u;
-        if (st + kStages - 1u < nks) issue(st + kStages - 1u, wr);
+        if (i + kStages - 1u < nl) issue(wk + (i + kStages - 1u) * kWK, wr);
         dfx_commit();
         wr = (wr + 1u == kStages) ? 0u : wr + 1u;
-#pragma unroll
-        for (uint32_t kq = 0u; kq < kKS / kWK; ++kq) {
-            const uint32_t kk = kq * kWK + wk;
-            uint32_t       bf[kNT][2];
-            if constexpr (kNT == 1u) {
-                dfx_ldsm2(sb + S::kBQ + kk * (kRowsB * 32u) + b_ld, bf[0]);
-            } else {
-                uint32_t r4[4];
-                dfx_ldsm4(sb + S::kBQ + kk * (kRowsB * 32u) + b_ld, r4);
-                bf[0][0] = r4[0];
-                bf[0][1] = r4[1];
-                bf[kNT - 1u][0] = r4[2];
-                bf[kNT - 1u][1] = r4[3];
-            }
-            uint32_t sbw[kNT];
-#pragma unroll
-            for (uint32_t j = 0u; j < kNT; ++j) sbw[j] = dfx_lds32(sb + S::kBS + ((b_row[j] + gid) << 4) + (kk << 2));
-            // Per element: k-tile ascending (within the warp's k-group), term 0 then term 1.
-#pragma unroll
-            for (uint32_t tt = 0u; tt < kTerms; ++tt) {
-                uint32_t af[4];
-                dfx_ldsm4(sb + S::kAQ + (tt * kKS + kk) * 512u + a_ld, af);
-                const uint32_t sa = dfx_lds32(sb + S::kAS + (kk * kTerms + tt) * 64u + a_sc);
-#pragma unroll
-                for (uint32_t j = 0u; j < kNT; ++j) dfx_mma(acc[j], af, bf[j][0], bf[j][1], sa, sbw[j]);
-            }
-        }
+        dfx_group_mma<kNT, kTerms, R::kQBytes>(acc, sb, b_ld, b_half, r8, s_rd, a_base, a_r8, as_base, wk + i * kWK);
     }
     dfx_wait<0>();  // nothing in flight at exit / before the ring is reused
 
     if constexpr (kWK > 1u) {
-        __syncthreads();  // every warp finished reading the ring
+        __syncthreads();  // every warp finished reading its ring
         float* const red = reinterpret_cast<float*>(smem);
         if (wk > 0u) {
 #pragma unroll
@@ -634,14 +645,14 @@ __global__ void mg_df_mxf4_gemm_kernel(DfxGemmParams p) {
     if (wk != 0u) return;
 
     // ---- epilogue: acc[j][2 h + e] = D[row gid + 8 h][col 2 tig + e] of subtile j ----------------------------------
-    const uint32_t c = c0 + wn * 8u + 2u * tig;  // even
+    const uint32_t c = cw + 2u * tig;  // even
     if (c >= sg.n) return;
     const bool two = c + 1u < sg.n;
 #pragma unroll
     for (uint32_t h = 0u; h < 2u; ++h) {
         const uint32_t r = gid + 8u * h;
         if (r >= p.rows) continue;
-        const float    srow = p.ar[r];
+        const float    srow = __ldg(&p.ar[r]);
         const uint64_t o    = uint64_t(r) * sg.ldo + c;
         const float    y0   = dfx_mul_rn(dfx_mul_rn(acc[0][2u * h], srow), sg.ss);
         const float    y1   = dfx_mul_rn(dfx_mul_rn(acc[0][2u * h + 1u], srow), sg.ss);
@@ -682,109 +693,106 @@ __global__ void mg_df_mxf4_gemm_kernel(DfxGemmParams p) {
 }
 
 // =====================================================================================================================
-// (3) Persistent lm_head -> per-CTA top-16. CTA b owns the 64-column tiles b, b + G, ...; the (tile, k-stage) pairs are
-// flattened into ONE cp.async stream so the next tile's weights are in flight while the current tile merges. 4 warps x
-// 2 n8 subtiles (16 columns) over the full K, ascending k-tiles (== cfg 0 per element).
+// (4) Persistent lm_head -> per-CTA top-16. Global warp gw = 4 b + w owns the n8 subtiles s = gw + m W (W = 4 G,
+// m = 0, 1, ...: ascending columns); pair i = subtiles m = 2 i (warp-local rows 0..7) and 2 i + 1 (rows 8..15). The
+// (pair, group) stream is flattened into the warp ring (the next pair's weights load while a pair finishes). After the
+// last group of a pair each lane holds rows gid / gid + 8 x columns 2 tig + {0, 1} of both subtiles = 8 logits, BITWISE
+// the cfg 0 linear chain + epilogue, sanitized. Fast reject: a candidate survives iff dfx_key(v) > thr of its row (ONE
+// register per row and lane: key of the warp list's 16th entry, 0 while the list has an empty slot). Exact because
+// every list entry has a smaller id (earlier pair) than every new candidate, so a key tie loses, and key(-inf) > 0.
+// Only when a lane of the warp holds a survivor: 4 rounds (tig = 0..3) in which each lane inserts its survivors into
+// rows gid / gid + 8 (distinct gid => distinct rows) with the full (key, id) order, then every lane refreshes its two
+// thresholds. End: ONE CTA barrier; warp w ranks the 64 entries of rows w, w + 4, ... over the 4 sorted warp lists.
 // =====================================================================================================================
 template <uint32_t kTerms>
-__launch_bounds__(kThreads, 2)
+__launch_bounds__(kThreads, HeadCfg::kMinCtas)
 __global__ void mg_df_mxf4_head_kernel(DfxHeadParams p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    constexpr uint32_t kRowsB = kHeadBN;
-    using S                   = Sm<kRowsB, kTerms>;
-    constexpr uint32_t kTileOff = S::kRing;
-    constexpr uint32_t kLvOff   = kTileOff + kMgDfMxf4Rows * kHeadStride * 4u;
-    constexpr uint32_t kLiOff   = kLvOff + kMgDfMxf4Rows * kMgDfTopK * 4u;
-    constexpr uint32_t kBytes   = kLiOff + kMgDfMxf4Rows * kMgDfTopK * 4u;
-    static_assert(kBytes <= 48u * 1024u, "static SMEM");
-    static_assert(2u * (kBytes + 1024u) <= 100u * 1024u, "2 CTAs / SM (kMgDfMxf4HeadCtas = 2 x 48)");
-    __shared__ __align__(128) uint8_t smem[kBytes];
-    float* const   tile = reinterpret_cast<float*>(smem + kTileOff);
-    float* const   lv   = reinterpret_cast<float*>(smem + kLvOff);
-    int32_t* const li   = reinterpret_cast<int32_t*>(smem + kLiOff);
+    using R                    = HeadCfg::R;
+    constexpr uint32_t kStages = kMgDfMxf4HeadStages;
+    constexpr uint32_t kListB  = HeadCfg::kListB;
+    constexpr uint32_t kWarpB  = HeadCfg::kWarpB;
+    static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
+    static_assert(R::kQi == 4u, "16 rows x 8 chunks / 32 lanes");
+    __shared__ __align__(128) uint8_t smem[HeadCfg::kBytes];
 
-    const uint32_t tid  = threadIdx.x;
-    const uint32_t lane = tid & 31u;
-    const uint32_t warp = tid >> 5;
-    const uint32_t gid  = lane >> 2;
-    const uint32_t tig  = lane & 3u;
-    for (uint32_t i = tid; i < kMgDfMxf4Rows * kMgDfTopK; i += kThreads) {
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t warp  = tid >> 5;
+    const uint32_t gid   = lane >> 2;
+    const uint32_t tig   = lane & 3u;
+    uint8_t* const wbase = smem + warp * kWarpB;
+    float* const   lv    = reinterpret_cast<float*>(wbase + R::kBytes);             // [16][kLS] sanitized values
+    int32_t* const li    = reinterpret_cast<int32_t*>(wbase + R::kBytes + kListB);  // [16][kLS] ids (-1: empty)
+    for (uint32_t i = lane; i < kMgDfMxf4Rows * kLS; i += 32u) {
         lv[i] = dfx_neg_inf();
         li[i] = -1;
     }
+    __syncwarp();
 
-    const uint32_t G        = gridDim.x;
-    const uint32_t b        = blockIdx.x;
-    const uint32_t tiles    = (p.n + kHeadBN - 1u) / kHeadBN;
-    const uint32_t my_tiles = b < tiles ? (tiles - 1u - b) / G + 1u : 0u;
-    const uint32_t nks      = p.k >> 8;
-    const uint32_t n_it     = my_tiles * nks;
-    const uint64_t kh       = p.k >> 1;
-    const uint64_t kb       = p.k >> 4;
+    const uint32_t W    = gridDim.x * kMgDfMxf4Warps;
+    const uint32_t gw   = blockIdx.x * kMgDfMxf4Warps + warp;
+    const uint32_t s8   = (p.n + 7u) >> 3;                         // n8 subtiles of the shard
+    const uint32_t cnt  = gw < s8 ? (s8 - 1u - gw) / W + 1u : 0u;  // subtiles of this warp
+    const uint32_t npr  = (cnt + 1u) >> 1;                         // subtile pairs (the last may be half empty)
+    const uint32_t ng   = p.k >> 8;
+    const uint32_t n_it = npr * ng;
+    const uint64_t kh   = p.k >> 1;
+    const uint64_t kb   = p.k >> 4;
 
-    uint32_t aq_src[kTerms];
-    uint32_t aq_dst[kTerms];
+    // ---- producers: lane chunk i -> warp-local row lr = (lane >> 3) + 4 i (subtile i >> 1), 16 B chunk lane & 7;
+    //      lane < 16 copies the scale chunk of row lane (subtile lane >> 3). Dead rows: zero fill, valid address.
+    uint32_t q_dst[R::kQi];
+    uint32_t q_r[R::kQi];
 #pragma unroll
-    for (uint32_t i = 0u; i < kTerms; ++i) {
-        const uint32_t idx  = tid + i * kThreads;
-        const uint32_t row  = idx / (8u * kTerms);
-        const uint32_t c    = idx % (8u * kTerms);
-        const uint32_t kk   = c / (2u * kTerms);
-        const uint32_t tt   = (c >> 1) % kTerms;
-        const uint32_t half = c & 1u;
-        aq_src[i]           = row * p.a_qrow + c * 16u;
-        aq_dst[i]           = S::kAQ + ((tt * kKS + kk) * 16u + row) * 32u + ((half ^ ((row >> 2) & 1u)) << 4);
+    for (uint32_t i = 0u; i < R::kQi; ++i) {
+        const uint32_t lr = (lane >> 3) + 4u * i;
+        q_r[i]            = lr & 7u;
+        q_dst[i]          = lr * 128u + (((lane & 7u) ^ (lr & 7u)) << 4);
     }
-    const bool         as_on = tid < kTerms * kKS * 4u;
-    constexpr uint32_t kBQi  = (kRowsB * kKS * 2u) / kThreads;  // 4
-    static_assert(kBQi * kThreads == kRowsB * kKS * 2u, "B chunk coverage");
-    uint32_t bq_off[kBQi];  // c * 16 (within the row's stage bytes)
-    uint32_t bq_row[kBQi];
-    uint32_t bq_dst[kBQi];
+    const uint32_t q_ch   = (lane & 7u) * 16u;
+    const bool     s_on   = lane < 16u;
+    const uint32_t s_m    = lane >> 3;
+    const uint32_t s_r    = lane & 7u;
+    const uint32_t s_warp = static_cast<uint32_t>(__cvta_generic_to_shared(wbase));
+    // By-value captures only (LOCAL 0).
+    auto issue = [=](uint32_t pr, uint32_t g, uint32_t stage) {
+        const uint32_t sb = s_warp + stage * R::kStage;
 #pragma unroll
-    for (uint32_t i = 0u; i < kBQi; ++i) {
-        const uint32_t idx  = tid + i * kThreads;
-        const uint32_t br   = idx >> 3;
-        const uint32_t c    = idx & 7u;
-        bq_off[i]           = c * 16u;
-        bq_row[i]           = br;
-        bq_dst[i]           = S::kBQ + ((c >> 1) * kRowsB + br) * 32u + (((c & 1u) ^ ((br >> 2) & 1u)) << 4);
-    }
-    const bool     bs_on  = tid < kRowsB;
-    const uint32_t s_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
-    auto issue = [=](uint32_t it, uint32_t stage) {
-        const uint32_t tl  = it / nks;
-        const uint32_t st  = it - tl * nks;
-        const uint32_t col = (b + tl * G) * kHeadBN;
-        const uint32_t sb  = s_base + stage * S::kStage;
-        const uint32_t kt0 = st * kKS;
-#pragma unroll
-        for (uint32_t i = 0u; i < kTerms; ++i)
-            dfx_cp16(sb + aq_dst[i], p.aq + aq_src[i] + uint64_t(kt0) * (kTerms * 32u), 16u);
-        if (as_on) dfx_cp16(sb + S::kAS + tid * 16u, p.as + uint64_t(kt0) * (kTerms * 64u) + tid * 16u, 16u);
-#pragma unroll
-        for (uint32_t i = 0u; i < kBQi; ++i) {
-            const uint32_t grow = col + bq_row[i];
-            const bool     ok   = grow < p.n;
-            dfx_cp16(sb + bq_dst[i], p.w + (ok ? uint64_t(grow) * kh : 0u) + uint64_t(kt0) * 32u + bq_off[i],
-                     ok ? 16u : 0u);
+        for (uint32_t i = 0u; i < R::kQi; ++i) {
+            const uint32_t m    = 2u * pr + (i >> 1);
+            const uint32_t grow = (gw + m * W) * 8u + q_r[i];
+            const bool     ok   = m < cnt && grow < p.n;
+            dfx_cp16(sb + q_dst[i], p.w + (ok ? uint64_t(grow) * kh + uint64_t(g) * 128u : 0u) + q_ch, ok ? 16u : 0u);
         }
-        if (bs_on) {
-            const uint32_t grow = col + tid;
-            const bool     ok   = grow < p.n;
-            dfx_cp16(sb + S::kBS + tid * 16u, p.sb + (ok ? uint64_t(grow) * kb : 0u) + uint64_t(kt0) * 4u, ok ? 16u : 0u);
+        if (s_on) {
+            const uint32_t m    = 2u * pr + s_m;
+            const uint32_t grow = (gw + m * W) * 8u + s_r;
+            const bool     ok   = m < cnt && grow < p.n;
+            dfx_cp16(sb + R::kQBytes + lane * 16u, p.sb + (ok ? uint64_t(grow) * kb + uint64_t(g) * 16u : 0u),
+                     ok ? 16u : 0u);
         }
     };
 
-    const uint32_t q8   = lane >> 3;
-    const uint32_t r8   = lane & 7u;
-    const uint32_t swz  = (r8 >> 2) & 1u;
-    const uint32_t a_ld = ((((q8 & 1u) << 3) + r8) << 5) + (((q8 >> 1) ^ swz) << 4);
-    const uint32_t a_sc = (gid + ((tig & 1u) << 3)) << 2;
-    const uint32_t b_r0 = warp * 16u;  // subtiles warp * 16 + {0, 8}
-    const uint32_t b_ld = ((b_r0 + (q8 >> 1) * 8u + r8) << 5) + (((q8 & 1u) ^ swz) << 4);
-    const float    srow0 = gid < p.rows ? p.ar[gid] : 0.0f;
-    const float    srow1 = gid + 8u < p.rows ? p.ar[gid + 8u] : 0.0f;
+    // ---- consumer addressing (== the GEMM with kNT = 2) --------------------------------------------------------------
+    const uint32_t       q8      = lane >> 3;
+    const uint32_t       r8      = lane & 7u;
+    const uint32_t       b_ld    = ((q8 >> 1) * 8u + r8) * 128u;
+    const uint32_t       b_half  = q8 & 1u;
+    const uint32_t       s_rd    = gid * 16u;
+    const uint8_t* const a_base  = p.aq + uint64_t(gid) * p.a_qrow + 4u * tig;
+    const uint64_t       a_r8    = 8ull * p.a_qrow;
+    const uint8_t* const as_base = p.as + (gid + 8u * (tig & 1u)) * 4u;
+    const bool           live0   = gid < p.rows;
+    const bool           live1   = gid + 8u < p.rows;
+    const float          srow0   = live0 ? __ldg(&p.ar[gid]) : 0.0f;
+    const float          srow1   = live1 ? __ldg(&p.ar[gid + 8u]) : 0.0f;
+    float* const         lv0     = lv + gid * kLS;
+    int32_t* const       li0     = li + gid * kLS;
+    float* const         lv1     = lv + (gid + 8u) * kLS;
+    int32_t* const       li1     = li + (gid + 8u) * kLS;
+    uint32_t             thr0    = 0u;  // fast-reject thresholds of rows gid / gid + 8 (lists empty)
+    uint32_t             thr1    = 0u;
 
     float acc[2][4];
 #pragma unroll
@@ -792,62 +800,118 @@ __global__ void mg_df_mxf4_head_kernel(DfxHeadParams p) {
 #pragma unroll
         for (uint32_t e = 0u; e < 4u; ++e) acc[j][e] = 0.0f;
     }
+    uint32_t ipr = 0u, ig = 0u;  // issue cursor (pair, group)
 #pragma unroll
     for (uint32_t s = 0u; s + 1u < kStages; ++s) {
-        if (s < n_it) issue(s, s);
+        if (s < n_it) {
+            issue(ipr, ig, s);
+            if (++ig == ng) {
+                ig = 0u;
+                ++ipr;
+            }
+        }
         dfx_commit();
     }
-    uint32_t rd = 0u, wr = kStages - 1u, st_c = 0u, tl_c = 0u;
+    uint32_t rd = 0u, wr = kStages - 1u, cpr = 0u, cg = 0u;  // ring slots, consume cursor (pair, group)
 #pragma unroll 1
     for (uint32_t it = 0u; it < n_it; ++it) {
         dfx_wait<int(kStages) - 2>();
-        __syncthreads();  // stage landed for all threads; previous stage consumed; previous tile merge visible
-        const uint32_t sb = s_base + rd * S::kStage;
+        __syncwarp();
+        const uint32_t sb = s_warp + rd * R::kStage;
         rd                = (rd + 1u == kStages) ? 0u : rd + 1u;
-        if (it + kStages - 1u < n_it) issue(it + kStages - 1u, wr);
+        if (it + kStages - 1u < n_it) {
+            issue(ipr, ig, wr);
+            if (++ig == ng) {
+                ig = 0u;
+                ++ipr;
+            }
+        }
         dfx_commit();
         wr = (wr + 1u == kStages) ? 0u : wr + 1u;
+        dfx_group_mma<2u, kTerms, R::kQBytes>(acc, sb, b_ld, b_half, r8, s_rd, a_base, a_r8, as_base, cg);
+        if (++cg != ng) continue;
+        // ---- pair cpr complete (warp-uniform): logits, single-register fast reject, rare exact insertion ----------
+        cg = 0u;
+        float    y[2][4];
+        uint32_t pass = 0u;
 #pragma unroll
-        for (uint32_t kk = 0u; kk < kKS; ++kk) {
-            uint32_t r4[4];
-            dfx_ldsm4(sb + S::kBQ + kk * (kRowsB * 32u) + b_ld, r4);
-            const uint32_t sb0 = dfx_lds32(sb + S::kBS + ((b_r0 + gid) << 4) + (kk << 2));
-            const uint32_t sb1 = dfx_lds32(sb + S::kBS + ((b_r0 + 8u + gid) << 4) + (kk << 2));
+        for (uint32_t nt = 0u; nt < 2u; ++nt) {
+            const uint32_t m  = 2u * cpr + nt;
+            const uint32_t cb = (gw + m * W) * 8u + 2u * tig;
 #pragma unroll
-            for (uint32_t tt = 0u; tt < kTerms; ++tt) {
-                uint32_t af[4];
-                dfx_ldsm4(sb + S::kAQ + (tt * kKS + kk) * 512u + a_ld, af);
-                const uint32_t sa = dfx_lds32(sb + S::kAS + (kk * kTerms + tt) * 64u + a_sc);
-                dfx_mma(acc[0], af, r4[0], r4[1], sa, sb0);
-                dfx_mma(acc[1], af, r4[2], r4[3], sa, sb1);
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                const bool  hi  = (e >> 1) != 0u;
+                const float v   = dfx_sanitize(dfx_mul_rn(dfx_mul_rn(acc[nt][e], hi ? srow1 : srow0), p.ss));
+                y[nt][e]        = v;
+                acc[nt][e]      = 0.0f;
+                const bool live = (hi ? live1 : live0) && m < cnt && cb + (e & 1u) < p.n;
+                if (live && dfx_key(v) > (hi ? thr1 : thr0)) pass |= 1u << (nt * 4u + e);
             }
         }
-        if (++st_c == nks) {  // block-uniform: tile finished -> logits into SMEM -> per-row merge
-            const uint32_t col0 = (b + tl_c * G) * kHeadBN;
+        if (__ballot_sync(kFull, pass != 0u) != 0u) {
 #pragma unroll
-            for (uint32_t j = 0u; j < 2u; ++j) {
+            for (uint32_t rnd = 0u; rnd < 4u; ++rnd) {
+                if (tig == rnd && pass != 0u) {
 #pragma unroll
-                for (uint32_t e = 0u; e < 4u; ++e) {
-                    const uint32_t r = gid + ((e >> 1) << 3);
-                    const float    y = dfx_mul_rn(dfx_mul_rn(acc[j][e], (e >> 1) != 0u ? srow1 : srow0), p.ss);
-                    tile[r * kHeadStride + b_r0 + 8u * j + 2u * tig + (e & 1u)] = dfx_sanitize(y);
-                    acc[j][e] = 0.0f;
+                    for (uint32_t nt = 0u; nt < 2u; ++nt) {
+                        const uint32_t cb = (gw + (2u * cpr + nt) * W) * 8u + 2u * tig;
+#pragma unroll
+                        for (uint32_t e = 0u; e < 4u; ++e) {
+                            if (((pass >> (nt * 4u + e)) & 1u) != 0u) {
+                                const int32_t id = int32_t(cb + (e & 1u)) + p.vocab_offset;
+                                if ((e >> 1) != 0u) dfx_list_insert(lv1, li1, y[nt][e], id);
+                                else dfx_list_insert(lv0, li0, y[nt][e], id);
+                            }
+                        }
+                    }
                 }
+                __syncwarp();
             }
-            __syncthreads();
-            for (uint32_t r = warp; r < p.rows; r += 4u)
-                dfx_merge_row(tile + r * kHeadStride, lv + r * kMgDfTopK, li + r * kMgDfTopK, lane, col0, p.n,
-                              p.vocab_offset);
-            st_c = 0u;
-            ++tl_c;
+            thr0 = dfx_list_thr(lv0, li0);
+            thr1 = dfx_list_thr(lv1, li1);
         }
+        ++cpr;
     }
     dfx_wait<0>();
-    __syncthreads();
-    const uint64_t lbase = uint64_t(b) * p.rows * kMgDfTopK;
-    for (uint32_t i = tid; i < p.rows * kMgDfTopK; i += kThreads) {
-        p.lid[lbase + i]  = li[i];
-        p.lval[lbase + i] = lv[i];
+    __syncthreads();  // every warp list final and visible
+
+    // ---- CTA list: rank of each of the 64 (warp list, slot) entries of row r over the 4 sorted lists (strict total
+    //      order, unique ids => the real entries get the distinct ranks 0 .. nreal - 1); slots >= nreal: (-1, -inf).
+    const uint64_t lbase = uint64_t(blockIdx.x) * p.rows * kMgDfTopK;
+    for (uint32_t r = warp; r < p.rows; r += kMgDfMxf4Warps) {
+        float    v[2];
+        int32_t  id[2];
+        uint32_t rk[2];
+#pragma unroll
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            const uint8_t* const lb = smem + ((lane >> 4) + 2u * h) * kWarpB + R::kBytes;
+            v[h]                    = reinterpret_cast<const float*>(lb)[r * kLS + (lane & 15u)];
+            id[h]                   = reinterpret_cast<const int32_t*>(lb + kListB)[r * kLS + (lane & 15u)];
+            rk[h]                   = 0u;
+            if (id[h] >= 0) {
+#pragma unroll
+                for (uint32_t w = 0u; w < kMgDfMxf4Warps; ++w) {
+                    const uint8_t* const ob = smem + w * kWarpB + R::kBytes;
+                    rk[h] += dfx_list_rank(reinterpret_cast<const float*>(ob) + r * kLS,
+                                           reinterpret_cast<const int32_t*>(ob + kListB) + r * kLS, v[h], id[h]);
+                }
+            }
+        }
+        const uint32_t nreal = uint32_t(__popc(__ballot_sync(kFull, id[0] >= 0))) +
+                               uint32_t(__popc(__ballot_sync(kFull, id[1] >= 0)));
+        int32_t* const oi = p.lid + lbase + uint64_t(r) * kMgDfTopK;
+        float* const   ov = p.lval + lbase + uint64_t(r) * kMgDfTopK;
+#pragma unroll
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            if (id[h] >= 0 && rk[h] < kMgDfTopK) {
+                oi[rk[h]] = id[h];
+                ov[rk[h]] = v[h];
+            }
+        }
+        if (lane < kMgDfTopK && lane >= nreal) {
+            oi[lane] = -1;
+            ov[lane] = dfx_neg_inf();
+        }
     }
 #else
     (void)p;
@@ -858,7 +922,7 @@ __global__ void mg_df_mxf4_head_kernel(DfxHeadParams p) {
 }
 
 // =====================================================================================================================
-// (4) BF16 -> NVFP4_G16 weight quantizer (one thread per 16-element block; BITWISE == mg_df_quant_bf16_to_nvfp4_host).
+// (5) BF16 -> NVFP4_G16 weight quantizer (one thread per 16-element block; BITWISE == mg_df_quant_bf16_to_nvfp4_host).
 // =====================================================================================================================
 __global__ void mg_df_nvfp4_wquant_kernel(const uint16_t* __restrict__ w, uint32_t n, uint32_t k, float scale2,
                                           uint8_t* __restrict__ q, uint8_t* __restrict__ s) {
@@ -984,16 +1048,12 @@ void launch_gemm_t(uint32_t terms, uint32_t grid, cudaStream_t s, const DfxGemmP
     if (terms == 1u) mg_df_mxf4_gemm_kernel<kWN, 1u, kMode><<<grid, kThreads, 0, s>>>(p);
     else mg_df_mxf4_gemm_kernel<kWN, 2u, kMode><<<grid, kThreads, 0, s>>>(p);
 }
+// cfg 0 / 1 / 2 => kWN 4 / 2 / 1 (BN 32 / 16 / 8) for every mode (the paired kernel included).
 template <uint32_t kMode>
 void launch_gemm(uint32_t cfg, uint32_t terms, uint32_t grid, cudaStream_t s, const DfxGemmParams& p) {
-    if constexpr (kMode == kModeSwiglu) {
-        if (cfg == 2u) launch_gemm_t<1u, kMode>(terms, grid, s, p);
-        else launch_gemm_t<2u, kMode>(terms, grid, s, p);
-    } else {
-        if (cfg == 0u) launch_gemm_t<4u, kMode>(terms, grid, s, p);
-        else if (cfg == 1u) launch_gemm_t<2u, kMode>(terms, grid, s, p);
-        else launch_gemm_t<1u, kMode>(terms, grid, s, p);
-    }
+    if (cfg == 0u) launch_gemm_t<4u, kMode>(terms, grid, s, p);
+    else if (cfg == 1u) launch_gemm_t<2u, kMode>(terms, grid, s, p);
+    else launch_gemm_t<1u, kMode>(terms, grid, s, p);
 }
 
 } // namespace
@@ -1065,8 +1125,8 @@ Status mg_df_quant_bf16_to_nvfp4(cudaStream_t stream, const uint16_t* w_bf16, ui
 bool mg_df_mxf4_device_ok() noexcept { return dev_info().ok; }
 
 namespace {
-// Resident CTAs per SM of every GEMM config ([paired][cfg][T - 1]; BF16-out variants; 0 = not instantiated). Queried
-// once (host-only occupancy API, no stream work).
+// Resident CTAs per SM of every GEMM config ([paired][cfg][T - 1]; BF16-out variants). Queried once (host-only
+// occupancy API, no stream work).
 struct OccTable {
     uint32_t occ[2][kMgDfMxf4NumCfgs][2] = {};
 };
@@ -1089,8 +1149,10 @@ const OccTable& occ_table() noexcept {
         o.occ[0][0][1] = occ_of<4u, 2u, kModeBf16>();
         o.occ[0][1][1] = occ_of<2u, 2u, kModeBf16>();
         o.occ[0][2][1] = occ_of<1u, 2u, kModeBf16>();
+        o.occ[1][0][0] = occ_of<4u, 1u, kModeSwiglu>();
         o.occ[1][1][0] = occ_of<2u, 1u, kModeSwiglu>();
         o.occ[1][2][0] = occ_of<1u, 1u, kModeSwiglu>();
+        o.occ[1][0][1] = occ_of<4u, 2u, kModeSwiglu>();
         o.occ[1][1][1] = occ_of<2u, 2u, kModeSwiglu>();
         o.occ[1][2][1] = occ_of<1u, 2u, kModeSwiglu>();
         return o;
@@ -1102,9 +1164,9 @@ const OccTable& occ_table() noexcept {
 uint32_t mg_df_mxf4_auto_cfg(uint32_t n_cols, uint32_t k, uint32_t terms, bool paired) noexcept {
     const uint32_t T     = terms == 2u ? 2u : 1u;
     const uint64_t a_cta = uint64_t(kMgDfMxf4Rows) * T * (k / 2u) + uint64_t(k / 64u) * T * 64u;  // L2 re-read
-    uint32_t       best  = paired ? 1u : 0u;
+    uint32_t       best  = 0u;
     double         bestc = 1e300;
-    for (uint32_t c = paired ? 1u : 0u; c < kMgDfMxf4NumCfgs; ++c) {
+    for (uint32_t c = 0u; c < kMgDfMxf4NumCfgs; ++c) {
         const uint64_t bn    = bn_of(c);
         const uint64_t tiles = (uint64_t(n_cols) + bn - 1u) / bn;
         const uint64_t slots = std::max<uint64_t>(1u, uint64_t(dev_info().sms) * occ_table().occ[paired ? 1 : 0][c][T - 1u]);
@@ -1236,9 +1298,8 @@ Status mg_df_mxf4_gate_up_swiglu(cudaStream_t stream, const MgDfMxf4Act& a, cons
     if (cfg < -1 || cfg >= int(kMgDfMxf4NumCfgs)) return bad(fn, "cfg must be -1, 0, 1 or 2");
     if (overlap(out_bf16, uint64_t(a.rows) * wg.n * 2u, a.scratch, a.layout.total)) return bad(fn, "out overlaps the scratch");
     if (!dev_info().ok) return unsupported(fn, "needs sm_120+ (mxf4nvf4)");
-    uint32_t c = cfg < 0 ? mg_df_mxf4_auto_cfg(wg.n, a.layout.k, a.layout.terms, true) : uint32_t(cfg);
-    if (c == 0u) c = 1u;  // paired BN 32 would need 64 weight rows per stage (2 CTAs / SM): use BN 16
-    DfxGemmParams p{};
+    const uint32_t c = cfg < 0 ? mg_df_mxf4_auto_cfg(wg.n, a.layout.k, a.layout.terms, true) : uint32_t(cfg);
+    DfxGemmParams  p{};
     fill_act(p, a);
     DfxSeg& g = p.seg[0];
     g.w       = wg.w;
@@ -1274,8 +1335,7 @@ Status mg_df_mxf4_lm_head_top16(cudaStream_t stream, const MgDfMxf4Act& a, const
     const uint64_t slots = uint64_t(kMgDfMxf4HeadCtas) + 2u;
     auto* const    ids   = static_cast<int32_t*>(scratch);
     auto* const    vals  = reinterpret_cast<float*>(ids + slots * ls);
-    const uint32_t tiles = (w.n + kHeadBN - 1u) / kHeadBN;
-    const uint32_t G     = std::min(kMgDfMxf4HeadCtas, tiles);
+    const uint32_t G     = mg_df_mxf4_head_ctas(w.n);
     DfxHeadParams  p{};
     p.aq           = a.scratch + a.layout.q_off;
     p.as           = a.scratch + a.layout.s_off;
@@ -1310,7 +1370,7 @@ Status mg_df_mxf4_lm_head_top16(cudaStream_t stream, const MgDfMxf4Act& a, const
 Status mg_df_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels) {
     if (max_local_bytes == nullptr || max_regs == nullptr || num_kernels == nullptr)
         return bad("mg_df_mxf4_kernel_attrs_for_test", "null out");
-    const void* fns[kMgDfMxf4NumKernels] = {
+    const void* const fns[] = {
         reinterpret_cast<const void*>(&mg_df_mxf4_gemm_kernel<4u, 1u, kModeBf16>),
         reinterpret_cast<const void*>(&mg_df_mxf4_gemm_kernel<2u, 1u, kModeBf16>),
         reinterpret_cast<const void*>(&mg_df_mxf4_gemm_kernel<1u, 1u, kModeBf16>),
@@ -1323,8 +1383,10 @@ Status mg_df_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max
         reinterpret_cast<const void*>(&mg_df_mxf4_gemm_kernel<4u, 2u, kModeF32>),
         reinterpret_cast<const void*>(&mg_df_mxf4_gemm_kernel<2u, 2u, kModeF32>),
         reinterpret_cast<const void*>(&mg_df_mxf4_gemm_kernel<1u, 2u, kModeF32>),
+        reinterpret_cast<const void*>(&mg_df_mxf4_gemm_kernel<4u, 1u, kModeSwiglu>),
         reinterpret_cast<const void*>(&mg_df_mxf4_gemm_kernel<2u, 1u, kModeSwiglu>),
         reinterpret_cast<const void*>(&mg_df_mxf4_gemm_kernel<1u, 1u, kModeSwiglu>),
+        reinterpret_cast<const void*>(&mg_df_mxf4_gemm_kernel<4u, 2u, kModeSwiglu>),
         reinterpret_cast<const void*>(&mg_df_mxf4_gemm_kernel<2u, 2u, kModeSwiglu>),
         reinterpret_cast<const void*>(&mg_df_mxf4_gemm_kernel<1u, 2u, kModeSwiglu>),
         reinterpret_cast<const void*>(&mg_df_mxf4_head_kernel<1u>),
@@ -1333,6 +1395,7 @@ Status mg_df_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max
         reinterpret_cast<const void*>(&mg_df_mxf4_quant_kernel<2u>),
         reinterpret_cast<const void*>(&mg_df_nvfp4_wquant_kernel),
     };
+    static_assert(sizeof(fns) / sizeof(fns[0]) == kMgDfMxf4NumKernels, "audit covers every instantiated kernel");
     uint32_t mx_lb = 0u, mx_regs = 0u;
     for (const void* f : fns) {
         cudaFuncAttributes at{};
