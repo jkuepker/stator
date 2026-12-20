@@ -1,7 +1,8 @@
 // tests/muse_glimmer/test_mg_verify_mxf4.cu — Muse-Glimmer-1.5 native sm_121a small-M (R = 1..64) W4A4 verify GEMMs
 // (src/models/muse_glimmer/kernels/mg_verify_mxf4.cu) against the prefill MXF4 GEMM and the exact epilogues.
 //
-// CPU section (always runs): tile / stage / occupancy arithmetic, TP=2 CTA counts, eligibility, env parsing.
+// CPU section (always runs): tile / stage / occupancy arithmetic, per-(op, BM, T) warp-ring / CTA-ring routing, TP=2
+// CTA counts, eligibility, env parsing.
 // GPU section:
 //   * mg_verify_mxf4_linear BITWISE == mg_nvfp4_prefill_mxf4_gemm (BF16 / F32 out, ldo gap untouched, N % 32 != 0,
 //     N % 8 != 0, K 64 .. 9984, R 1 .. 64, T 1 / 2, edge rows: zero / BF16-subnormal / huge / non-finite).
@@ -12,8 +13,8 @@
 //     duplicated weight rows => exact ties, all-NaN row, zero row, negative scalar_scale (-0 logits), vocab_offset).
 //   * strict rows-exact: rows of R = 1 / 16 / 31 / 64 calls (each on its own quantized prefix) are memcmp-identical
 //     to the same rows of an R = 64 call, for every launcher and T.
-//   * argument guards (nothing written on rejection), kernel resource audit (25 kernels, localSizeBytes == 0, static
-//     SMEM <= 48 KiB), occupancy report.
+//   * argument guards (nothing written on rejection), kernel resource audit (27 distinct kernels, localSizeBytes == 0,
+//     static SMEM <= 48 KiB), occupancy report (every (op, BM, T) incl. qkvg's own BM 32 warp-ring kernel).
 //   * micro-benchmark (skip with --no-bench): every MG-1.5 TP=2 verify shape (qkvg, o_proj, gate_up_swiglu, mlp_down,
 //     lm_head + argmax) x T {1, 2} x R {1, 16, 31, 64}: verify launcher vs prefill MXF4 GEMM(s) on the same quantized
 //     activations vs the W4A16 fused decode kernels (mg_decode_fused_mma.hpp); plus the activation quantizer. Weights
@@ -211,7 +212,29 @@ void test_cpu() {
         std::printf("    BNW %2u: warp stage %4u B x %u stages x 4 warps = %5u B, min CTAs / SM %u\n", bnw,
                     mg_verify_mxf4_warp_stage_bytes(bnw), mg_verify_mxf4_stages(bnw), smem, mc);
     }
-    report(resident, "every tile: static SMEM <= 48 KiB, min CTAs x (SMEM + 1 KiB) <= 100 KiB, >= 3 CTAs / SM");
+    report(resident, "every warp-ring tile: static SMEM <= 48 KiB, min CTAs x (SMEM + 1 KiB) <= 100 KiB, >= 3 CTAs / SM");
+    // Schedule routing (Wave G3c): BM 16 warp ring, BM 64 CTA ring; BM 32: CTA ring for linear (T 1 / 2) + lm_head
+    // T 1, warp ring for qkvg / gate_up / lm_head T 2.
+    using Op = MgVerifyMxf4Op;
+    bool route = kMgVerifyMxf4Bm32CtaMask == 0x13u;
+    for (Op op : {Op::Store, Op::GateUpSwiglu, Op::LmHeadArgmax, Op::Qkvg}) {
+        for (uint32_t T = 1; T <= 2; ++T) {
+            const bool want32 = op == Op::Store || (op == Op::LmHeadArgmax && T == 1u);
+            route = route && !mg_verify_mxf4_cta_ring(op, 16u, T) && mg_verify_mxf4_cta_ring(op, 64u, T) &&
+                    mg_verify_mxf4_cta_ring(op, 32u, T) == want32;
+        }
+    }
+    report(route, "schedule routing: BM 16 warp / BM 64 CTA ring; BM 32 CTA ring = linear T1+T2, lm_head T1 only");
+    const uint32_t o32t1 = mg_verify_mxf4_min_ctas(Op::Store, 32u, 1u), o32t2 = mg_verify_mxf4_min_ctas(Op::Store, 32u, 2u);
+    const uint32_t l32t1 = mg_verify_mxf4_min_ctas(Op::LmHeadArgmax, 32u, 1u);
+    const uint32_t q32t2 = mg_verify_mxf4_min_ctas(Op::Qkvg, 32u, 2u);
+    report(o32t1 == 5u && o32t2 == 3u && l32t1 == 4u && q32t2 == 5u &&
+               mg_verify_mxf4_smem_bytes(Op::Store, 32u, 1u) == 19456u &&
+               mg_verify_mxf4_smem_bytes(Op::LmHeadArgmax, 32u, 1u) == 21504u &&
+               mg_verify_mxf4_smem_bytes(Op::LmHeadArgmax, 32u, 2u) == mg_verify_mxf4_smem_bytes(64u) &&
+               mg_verify_mxf4_smem_bytes(Op::Qkvg, 32u, 1u) == mg_verify_mxf4_smem_bytes(32u),
+           "BM 32 residency: linear T1 %u (5) / T2 %u (3) CTAs / SM, lm_head T1 %u (4), qkvg T2 %u (5)", o32t1, o32t2,
+           l32t1, q32t2);
     report(mg_verify_mxf4_groups(64) == 1u && mg_verify_mxf4_groups(256) == 1u && mg_verify_mxf4_groups(320) == 2u &&
                mg_verify_mxf4_groups(kMgHiddenSize) == 26u && mg_verify_mxf4_groups(kMgInterSize / 2u) == 39u,
            "weight groups (4 k-tiles = 128 B per row)");
@@ -421,10 +444,11 @@ void test_attrs() {
     report(st.ok() && ml == 0u && nk == kMgVerifyMxf4NumKernels && ms <= kMgVerifyMxf4StaticSmemMax,
            "resource audit: %u kernels, max localSizeBytes %u (STACK:0 LOCAL:0), max regs %u, max static SMEM %u B", nk,
            ml, mr, ms);
-    const char*           names[3] = {"store (linear/qkvg)", "gate_up_swiglu", "lm_head_argmax"};
-    const MgVerifyMxf4Op  ops[3]   = {MgVerifyMxf4Op::Store, MgVerifyMxf4Op::GateUpSwiglu, MgVerifyMxf4Op::LmHeadArgmax};
+    const char*           names[4] = {"store (linear)", "gate_up_swiglu", "lm_head_argmax", "qkvg"};
+    const MgVerifyMxf4Op  ops[4]   = {MgVerifyMxf4Op::Store, MgVerifyMxf4Op::GateUpSwiglu, MgVerifyMxf4Op::LmHeadArgmax,
+                                      MgVerifyMxf4Op::Qkvg};
     bool                  occ_ok   = true;
-    for (uint32_t o = 0; o < 3; ++o) {
+    for (uint32_t o = 0; o < 4; ++o) {
         for (uint32_t T = 1; T <= 2; ++T) {
             for (uint32_t R : {16u, 32u, 64u}) {
                 uint32_t ctas = 0, regs = 0, smem = 0;
@@ -432,15 +456,15 @@ void test_attrs() {
                     occ_ok = false;
                     continue;
                 }
-                const uint32_t bnw = mg_verify_mxf4_bnw(ops[o]);
-                const uint32_t bm  = mg_verify_mxf4_bm(R);
-                std::printf("    %-20s T%u BM %2u: %u CTAs / SM (min %u), %3u regs, %5u B SMEM\n", names[o], T, bm, ctas,
-                            mg_verify_mxf4_min_ctas(bnw, bm, T), regs, smem);
-                occ_ok = occ_ok && ctas >= mg_verify_mxf4_min_ctas(bnw, bm, T);
+                const uint32_t bm = mg_verify_mxf4_bm(R);
+                const uint32_t mc = mg_verify_mxf4_min_ctas(ops[o], bm, T);
+                std::printf("    %-20s T%u BM %2u (%s ring): %u CTAs / SM (min %u), %3u regs, %5u B SMEM\n", names[o], T,
+                            bm, mg_verify_mxf4_cta_ring(ops[o], bm, T) ? "CTA " : "warp", ctas, mc, regs, smem);
+                occ_ok = occ_ok && ctas >= mc && smem == mg_verify_mxf4_smem_bytes(ops[o], bm, T);
             }
         }
     }
-    report(occ_ok, "occupancy >= __launch_bounds__ minimum for every kernel");
+    report(occ_ok, "occupancy >= __launch_bounds__ minimum and static SMEM == header arithmetic for every (op, BM, T)");
 }
 
 // =====================================================================================================================
@@ -692,13 +716,16 @@ int main(int argc, char** argv) {
         test_linear(64, 136, 9984, T, true, 0, true, true);      // TP=2 mlp_down K, subnormal weight scales
         test_linear(7, 64, 64, T, false, 1, false, false);       // smallest K
         test_linear(33, 200, 320, T, true, 0, false, false);     // BM 64 CTA ring: odd nk (partial last group)
-        test_linear(20, 72, 64, T, false, 0, false, false);      // BM 32 warp ring: nk 1 (single partial group)
+        test_linear(20, 72, 64, T, false, 0, false, false);      // BM 32 CTA ring: nk 1 (single partial group)
+        test_linear(20, 200, 320, T, true, 0, true, false);      // BM 32 CTA ring: odd nk, F32, non-finite rows
+        test_linear(31, kMgHiddenSize, kMgInterSize / 2u, T, false, 0, false, false);  // TP=2 mlp_down (BM 32)
     }
 
     section("qkvg == 4 x prefill MXF4 GEMM (bitwise)");
     for (uint32_t T = 1; T <= 2; ++T) {
         for (uint32_t R : {1u, 16u, 31u, 64u}) test_qkvg(R, 200, 40, 24, 136, 512, T);
         test_qkvg(31, 2048, 128, 128, 2048, kMgHiddenSize, T);  // MG-1.5 TP=2
+        test_qkvg(20, 72, 8, 16, 40, 320, T);                   // BM 32 warp ring: odd nk (partial last group)
     }
 
     section("gate_up_swiglu == 2 x prefill GEMM + mg_swiglu_exact (bitwise)");

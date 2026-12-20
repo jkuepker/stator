@@ -91,7 +91,7 @@ static_assert(WCfg<32u>::kStage == 1152u && WCfg<32u>::kBytes == 18432u && WCfg<
               "audit table");
 #endif
 
-// BM 64 CTA ring (A staged once per CTA; see the header). MGV_CGKT / MGV_CS32 / MGV_CS64 are tuning overrides
+// BM 32 / 64 CTA ring (A staged once per CTA; see the header). MGV_CGKT / MGV_CS32 / MGV_CS64 are tuning overrides
 // (the header arithmetic is pinned to the defaults below; every override is re-checked by the static_asserts).
 #ifndef MGV_CGKT
 #define MGV_CGKT 2
@@ -118,7 +118,7 @@ __host__ __device__ constexpr uint32_t mgv_ccfg_stages(uint32_t stage_bytes, uin
 }
 template <uint32_t kBM, uint32_t kBNW, uint32_t kTerms>
 struct CCfg {
-    static_assert(kBM == 64u, "CTA ring serves BM 64 (BM 16 / 32: warp ring)");
+    static_assert(kBM == 32u || kBM == 64u, "CTA ring serves BM 32 / 64 (BM 16: warp ring)");
     static_assert(kBNW == 32u || kBNW == 64u, "BNW 32 / 64");
     static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
     static constexpr uint32_t kPerKt   = 32u * kBM * kTerms + 256u * kTerms + 36u * kBNW;  // stage bytes per k-tile
@@ -164,13 +164,23 @@ template <uint32_t kBM, uint32_t kBNW, uint32_t kTerms>
 constexpr bool ccfg_matches_header() {
     using C = CCfg<kBM, kBNW, kTerms>;
     return C::kGKt == kMgVerifyMxf4CtaGroupKt && C::kStage == mg_verify_mxf4_cta_stage_bytes(kBNW, kBM, kTerms) &&
-           C::kStages == mg_verify_mxf4_cta_stages(kBNW) && C::kBytes == mg_verify_mxf4_smem_bytes(kBNW, kBM, kTerms) &&
-           C::kMinCtas == mg_verify_mxf4_min_ctas(kBNW, kBM, kTerms);
+           C::kStages == mg_verify_mxf4_cta_stages(kBNW) &&
+           C::kBytes == mg_verify_mxf4_cta_smem_bytes(kBNW, kBM, kTerms) &&
+           C::kMinCtas == mg_verify_mxf4_cta_min_ctas(kBNW, kBM, kTerms);
 }
-static_assert(ccfg_matches_header<64u, 32u, 1u>() && ccfg_matches_header<64u, 32u, 2u>() &&
+static_assert(ccfg_matches_header<32u, 32u, 1u>() && ccfg_matches_header<32u, 32u, 2u>() &&
+                  ccfg_matches_header<32u, 64u, 1u>() && ccfg_matches_header<32u, 64u, 2u>() &&
+                  ccfg_matches_header<64u, 32u, 1u>() && ccfg_matches_header<64u, 32u, 2u>() &&
                   ccfg_matches_header<64u, 64u, 1u>() && ccfg_matches_header<64u, 64u, 2u>(),
               "CTA-ring tiles == mg_verify_mxf4.hpp arithmetic");
 // Audit: (BM, BNW, T): stage x stages = SMEM, min CTAs / SM.
+static_assert(CCfg<32u, 32u, 1u>::kStage == 4864u && CCfg<32u, 32u, 1u>::kBytes == 19456u &&
+                  CCfg<32u, 32u, 1u>::kMinCtas == 5u && CCfg<32u, 32u, 2u>::kStage == 7424u &&
+                  CCfg<32u, 32u, 2u>::kBytes == 29696u && CCfg<32u, 32u, 2u>::kMinCtas == 3u &&
+                  CCfg<32u, 64u, 1u>::kStage == 7168u && CCfg<32u, 64u, 1u>::kBytes == 21504u &&
+                  CCfg<32u, 64u, 1u>::kMinCtas == 4u && CCfg<32u, 64u, 2u>::kStage == 9728u &&
+                  CCfg<32u, 64u, 2u>::kBytes == 29184u && CCfg<32u, 64u, 2u>::kMinCtas == 3u,
+              "CTA-ring audit table (BM 32)");
 static_assert(CCfg<64u, 32u, 1u>::kStage == 6912u && CCfg<64u, 32u, 1u>::kBytes == 27648u &&
                   CCfg<64u, 32u, 1u>::kMinCtas == 3u && CCfg<64u, 32u, 2u>::kStage == 11520u &&
                   CCfg<64u, 32u, 2u>::kBytes == 46080u && CCfg<64u, 32u, 2u>::kMinCtas == 2u &&
@@ -180,10 +190,21 @@ static_assert(CCfg<64u, 32u, 1u>::kStage == 6912u && CCfg<64u, 32u, 1u>::kBytes 
               "CTA-ring audit table");
 #endif
 
-// The configuration serving (BM, BNW, T): BM 16 / 32 => warp ring (WCfg), BM 64 => CTA ring (CCfg). std::conditional
+// The configuration serving (BM, BNW, T, schedule): kCta => CTA ring (CCfg), else warp ring (WCfg). std::conditional
 // only names the unused alternative (never instantiates its body).
-template <uint32_t kBM, uint32_t kBNW, uint32_t kTerms>
-using KCfg = std::conditional_t<kBM == 64u, CCfg<kBM, kBNW, kTerms>, WCfg<kBNW>>;
+template <uint32_t kBM, uint32_t kBNW, uint32_t kTerms, bool kCta>
+using KCfg = std::conditional_t<kCta, CCfg<kBM, kBNW, kTerms>, WCfg<kBNW>>;
+
+// BM 32 schedule per (op, T): bit 2 op + T - 1 set => CTA ring (mg_verify_mxf4_cta_ring_mask). MGV_BM32_CTA is a Spark
+// A/B override (e.g. -DMGV_BM32_CTA=0x00: every BM 32 op on the warp ring == Wave F; 0xFF: all on the CTA ring == Wave
+// G1); the header arithmetic (tests, occupancy expectations, kMgVerifyMxf4NumKernels) is pinned to the default.
+#ifndef MGV_BM32_CTA
+#define MGV_BM32_CTA 0x13
+#endif
+constexpr uint32_t kBm32CtaMask = MGV_BM32_CTA;
+#if MGV_BM32_CTA == 0x13
+static_assert(kBm32CtaMask == kMgVerifyMxf4Bm32CtaMask, "default BM 32 routing == mg_verify_mxf4.hpp");
+#endif
 
 
 // One weight segment of a launch (Store: up to 4 back-to-back segments; Swiglu: seg 0 = gate, seg 1 = up; Argmax: 1).
@@ -343,24 +364,25 @@ __device__ __forceinline__ void mgv_wait() {
 // row lr at chunk slot c ^ (lr & 7)) + scale words [8 kNT rows][4]. One commit group per ring slot (empty groups keep
 // the count uniform); iteration g waits for group g (wait_group kStages - 2), __syncwarp publishes it to the warp and
 // retires the warp's reads of stage (g - 1) % kStages, which is then refilled with group g + kStages - 1.
-// A fragments / A scale words come straight from global memory (L1). (BM 16 / 32.)
-// BM 64 — CTA ring (CCfg; group g = k-tiles GKt g .. GKt g + GKt - 1): the whole CTA stages A (E2M1 rows [0, BM)
+// A fragments / A scale words come straight from global memory (L1). (!kCta: BM 16 / 32.)
+// kCta — CTA ring (CCfg, BM 32 / 64; group g = k-tiles GKt g .. GKt g + GKt - 1): the whole CTA stages A (rows [0, BM)
 // + the 64-word scale slot blocks) and the BNW weight rows of group g into ONE shared stage; wait_group + __syncthreads
 // publish it and retire stage (g - 1) % kStages. A fragments: ldmatrix .x4 (mg_prefill_mxf4.cu's fragment map).
 // Per element the MMA chain is k-tile ascending, term 0 then term 1 — exactly mg_prefill_mxf4.cu.
 // =====================================================================================================================
-template <uint32_t kBM, uint32_t kBNW, uint32_t kTerms, int kEpi, bool kF32>
-__launch_bounds__(kThreads, KCfg<kBM, kBNW, kTerms>::kMinCtas)
+template <uint32_t kBM, uint32_t kBNW, uint32_t kTerms, int kEpi, bool kF32, bool kCta>
+__launch_bounds__(kThreads, KCfg<kBM, kBNW, kTerms, kCta>::kMinCtas)
 __global__ void mg_verify_mxf4_kernel(MgvParams p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     constexpr uint32_t kMT     = kBM / 16u;
     constexpr uint32_t kNT     = kBNW / 32u;
     static_assert(kBM == 16u || kBM == 32u || kBM == 64u, "BM 16 / 32 / 64");
+    static_assert(kCta ? kBM >= 32u : kBM <= 32u, "warp ring: BM 16 / 32; CTA ring: BM 32 / 64");
     static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
     static_assert(kEpi == kEpiStore || kEpi == kEpiSwiglu || kEpi == kEpiArgmax, "epilogue");
     static_assert(kEpi != kEpiSwiglu || kNT == 2u, "gate + up pair = 2 subtiles per warp");
     static_assert(kEpi != kEpiArgmax || !kF32, "argmax has no output dtype");
-    __shared__ __align__(128) uint8_t smem[KCfg<kBM, kBNW, kTerms>::kBytes];
+    __shared__ __align__(128) uint8_t smem[KCfg<kBM, kBNW, kTerms, kCta>::kBytes];
 
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31u;
@@ -392,9 +414,9 @@ __global__ void mg_verify_mxf4_kernel(MgvParams p) {
         }
     }
 
-    if constexpr (kBM != 64u) {
+    if constexpr (!kCta) {
     // =================================================================================================================
-    // BM 16 / 32: per-warp weight ring, A from global (L1), no CTA barrier
+    // Warp ring (BM 16 / 32): per-warp weight ring, A from global (L1), no CTA barrier
     // =================================================================================================================
     using W                    = WCfg<kBNW>;
     constexpr uint32_t kRows   = W::kRows;
@@ -542,7 +564,7 @@ __global__ void mg_verify_mxf4_kernel(MgvParams p) {
     mgv_wait<0>();  // drain the trailing (empty) groups: nothing may be in flight at exit / before the ring reuse
     } else {
     // =================================================================================================================
-    // BM 64: CTA ring. Stage layout (CCfg): [A E2M1 BM x kRBA][A scales GKt T x 256][W E2M1 BNW x kRBW][W scales
+    // CTA ring (BM 32 / 64). Stage layout (CCfg): [A E2M1 BM x kRBA][A scales GKt T x 256][W E2M1 BNW x kRBW][W scales
     // BNW x GKt words]. SMEM weight row br (consumed by warp br / kRows, warp-local row lr = br % kRows) is weight row
     //   Store / Argmax: c0 + br;   Swiglu: c0 + (br / 16) * 8 + (br & 7) of gate ((br & 8) == 0) / up ((br & 8) != 0)
     // (== the warp-ring warp-local map). A row r chunk c of a stage = global bytes [r * aq_row + g * kRBA + 16 c, + 16):
@@ -965,38 +987,64 @@ MgvSeg make_seg(const MgNvfp4Weight& w, void* out, uint32_t ldo, uint32_t es, ui
     return s;
 }
 
-template <uint32_t kBNW, int kEpi, bool kF32>
+// The kernel serving (op, BM, T, F32 out): tiles / epilogue of the op, schedule per mg_verify_mxf4_cta_ring_mask
+// (qkvg == linear's BF16 kernel except at BM 32, where it keeps its own warp-ring schedule).
+constexpr int op_epi(MgVerifyMxf4Op op) {
+    return op == MgVerifyMxf4Op::GateUpSwiglu   ? kEpiSwiglu
+           : op == MgVerifyMxf4Op::LmHeadArgmax ? kEpiArgmax
+                                                : kEpiStore;
+}
+template <MgVerifyMxf4Op kOp, uint32_t kBM, uint32_t kT, bool kF32>
+struct OpKernel {
+    static constexpr uint32_t kBNW = mg_verify_mxf4_bnw(kOp);
+    static constexpr int      kEpi = op_epi(kOp);
+    static constexpr bool     kCta = mg_verify_mxf4_cta_ring_mask(kBm32CtaMask, kOp, kBM, kT);
+    static_assert(!kF32 || kOp == MgVerifyMxf4Op::Store, "F32 out: linear only");
+    static void launch(cudaStream_t st, const MgvParams& p, uint32_t grid) {
+        mg_verify_mxf4_kernel<kBM, kBNW, kT, kEpi, kF32, kCta><<<dim3(grid), dim3(kThreads), 0, st>>>(p);
+    }
+    static const void* ptr() {
+        return reinterpret_cast<const void*>(&mg_verify_mxf4_kernel<kBM, kBNW, kT, kEpi, kF32, kCta>);
+    }
+};
+static_assert(!OpKernel<MgVerifyMxf4Op::Store, 16u, 1u, false>::kCta &&
+                  OpKernel<MgVerifyMxf4Op::Store, 64u, 2u, false>::kCta &&
+                  OpKernel<MgVerifyMxf4Op::GateUpSwiglu, 64u, 1u, false>::kCta,
+              "BM 16 => warp ring, BM 64 => CTA ring for every override");
+
+template <MgVerifyMxf4Op kOp, bool kF32>
 void enqueue(cudaStream_t st, const MgvParams& p, uint32_t grid, uint32_t bm, uint32_t terms) {
-    const dim3 g(grid), b(kThreads);
     if (terms == 1u) {
-        if (bm == 16u) mg_verify_mxf4_kernel<16u, kBNW, 1u, kEpi, kF32><<<g, b, 0, st>>>(p);
-        else if (bm == 32u) mg_verify_mxf4_kernel<32u, kBNW, 1u, kEpi, kF32><<<g, b, 0, st>>>(p);
-        else mg_verify_mxf4_kernel<64u, kBNW, 1u, kEpi, kF32><<<g, b, 0, st>>>(p);
+        if (bm == 16u) OpKernel<kOp, 16u, 1u, kF32>::launch(st, p, grid);
+        else if (bm == 32u) OpKernel<kOp, 32u, 1u, kF32>::launch(st, p, grid);
+        else OpKernel<kOp, 64u, 1u, kF32>::launch(st, p, grid);
     } else {
-        if (bm == 16u) mg_verify_mxf4_kernel<16u, kBNW, 2u, kEpi, kF32><<<g, b, 0, st>>>(p);
-        else if (bm == 32u) mg_verify_mxf4_kernel<32u, kBNW, 2u, kEpi, kF32><<<g, b, 0, st>>>(p);
-        else mg_verify_mxf4_kernel<64u, kBNW, 2u, kEpi, kF32><<<g, b, 0, st>>>(p);
+        if (bm == 16u) OpKernel<kOp, 16u, 2u, kF32>::launch(st, p, grid);
+        else if (bm == 32u) OpKernel<kOp, 32u, 2u, kF32>::launch(st, p, grid);
+        else OpKernel<kOp, 64u, 2u, kF32>::launch(st, p, grid);
     }
 }
 
 // Kernel function pointer of (op, bm, terms, f32) — attrs / occupancy hooks.
-template <uint32_t kBNW, int kEpi, bool kF32>
+template <MgVerifyMxf4Op kOp, bool kF32>
 const void* kernel_ptr(uint32_t bm, uint32_t terms) {
     if (terms == 1u) {
-        if (bm == 16u) return reinterpret_cast<const void*>(&mg_verify_mxf4_kernel<16u, kBNW, 1u, kEpi, kF32>);
-        if (bm == 32u) return reinterpret_cast<const void*>(&mg_verify_mxf4_kernel<32u, kBNW, 1u, kEpi, kF32>);
-        return reinterpret_cast<const void*>(&mg_verify_mxf4_kernel<64u, kBNW, 1u, kEpi, kF32>);
+        if (bm == 16u) return OpKernel<kOp, 16u, 1u, kF32>::ptr();
+        if (bm == 32u) return OpKernel<kOp, 32u, 1u, kF32>::ptr();
+        return OpKernel<kOp, 64u, 1u, kF32>::ptr();
     }
-    if (bm == 16u) return reinterpret_cast<const void*>(&mg_verify_mxf4_kernel<16u, kBNW, 2u, kEpi, kF32>);
-    if (bm == 32u) return reinterpret_cast<const void*>(&mg_verify_mxf4_kernel<32u, kBNW, 2u, kEpi, kF32>);
-    return reinterpret_cast<const void*>(&mg_verify_mxf4_kernel<64u, kBNW, 2u, kEpi, kF32>);
+    if (bm == 16u) return OpKernel<kOp, 16u, 2u, kF32>::ptr();
+    if (bm == 32u) return OpKernel<kOp, 32u, 2u, kF32>::ptr();
+    return OpKernel<kOp, 64u, 2u, kF32>::ptr();
 }
 const void* op_kernel_ptr(MgVerifyMxf4Op op, uint32_t bm, uint32_t terms, bool f32) {
     switch (op) {
         case MgVerifyMxf4Op::Store:
-            return f32 ? kernel_ptr<kBNStore, kEpiStore, true>(bm, terms) : kernel_ptr<kBNStore, kEpiStore, false>(bm, terms);
-        case MgVerifyMxf4Op::GateUpSwiglu: return kernel_ptr<kBNPair, kEpiSwiglu, false>(bm, terms);
-        case MgVerifyMxf4Op::LmHeadArgmax: return kernel_ptr<kBNLm, kEpiArgmax, false>(bm, terms);
+            return f32 ? kernel_ptr<MgVerifyMxf4Op::Store, true>(bm, terms)
+                       : kernel_ptr<MgVerifyMxf4Op::Store, false>(bm, terms);
+        case MgVerifyMxf4Op::GateUpSwiglu: return kernel_ptr<MgVerifyMxf4Op::GateUpSwiglu, false>(bm, terms);
+        case MgVerifyMxf4Op::LmHeadArgmax: return kernel_ptr<MgVerifyMxf4Op::LmHeadArgmax, false>(bm, terms);
+        case MgVerifyMxf4Op::Qkvg: return kernel_ptr<MgVerifyMxf4Op::Qkvg, false>(bm, terms);
     }
     return nullptr;
 }
@@ -1027,8 +1075,8 @@ Status mg_verify_mxf4_linear(cudaStream_t stream, const MgMxf4Rows& a, const MgN
     p.seg[0]       = make_seg(w, out, ldo, es, 0u);
     const uint32_t grid = mg_verify_mxf4_ctas(w.n, MgVerifyMxf4Op::Store);
     const uint32_t bm   = mg_verify_mxf4_bm(l.rows);
-    if (f32) enqueue<kBNStore, kEpiStore, true>(stream, p, grid, bm, l.terms);
-    else enqueue<kBNStore, kEpiStore, false>(stream, p, grid, bm, l.terms);
+    if (f32) enqueue<MgVerifyMxf4Op::Store, true>(stream, p, grid, bm, l.terms);
+    else enqueue<MgVerifyMxf4Op::Store, false>(stream, p, grid, bm, l.terms);
     return launch_status(fn);
 }
 
@@ -1061,9 +1109,9 @@ Status mg_verify_mxf4_qkvg(cudaStream_t stream, const MgMxf4Rows& a, const MgNvf
     uint32_t c  = 0u;
     for (uint32_t s = 0u; s < 4u; ++s) {
         p.seg[s] = make_seg(*ws[s], outs[s], ws[s]->n, 2u, c);
-        c += mg_verify_mxf4_ctas(ws[s]->n, MgVerifyMxf4Op::Store);
+        c += mg_verify_mxf4_ctas(ws[s]->n, MgVerifyMxf4Op::Qkvg);
     }
-    enqueue<kBNStore, kEpiStore, false>(stream, p, c, mg_verify_mxf4_bm(l.rows), l.terms);
+    enqueue<MgVerifyMxf4Op::Qkvg, false>(stream, p, c, mg_verify_mxf4_bm(l.rows), l.terms);
     return launch_status(fn);
 }
 
@@ -1089,8 +1137,8 @@ Status mg_verify_mxf4_gate_up_swiglu(cudaStream_t stream, const MgMxf4Rows& a, c
     p.nseg      = 2u;
     p.seg[0]    = make_seg(w_gate, out_bf16, ldo, 2u, 0u);
     p.seg[1]    = make_seg(w_up, nullptr, ldo, 2u, UINT32_MAX);
-    enqueue<kBNPair, kEpiSwiglu, false>(stream, p, mg_verify_mxf4_ctas(w_gate.n, MgVerifyMxf4Op::GateUpSwiglu),
-                                         mg_verify_mxf4_bm(l.rows), l.terms);
+    enqueue<MgVerifyMxf4Op::GateUpSwiglu, false>(stream, p, mg_verify_mxf4_ctas(w_gate.n, MgVerifyMxf4Op::GateUpSwiglu),
+                                                  mg_verify_mxf4_bm(l.rows), l.terms);
     return launch_status(fn);
 }
 
@@ -1122,7 +1170,7 @@ Status mg_verify_mxf4_lm_head_argmax(cudaStream_t stream, const MgMxf4Rows& a, c
     p.pv             = static_cast<uint32_t*>(workspace);
     p.pi             = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(workspace) + 4ull * l.rows * G);
     p.G              = G;
-    enqueue<kBNLm, kEpiArgmax, false>(stream, p, G, mg_verify_mxf4_bm(l.rows), l.terms);
+    enqueue<MgVerifyMxf4Op::LmHeadArgmax, false>(stream, p, G, mg_verify_mxf4_bm(l.rows), l.terms);
     if (Status st = launch_status(fn); !st.ok()) return st;
     mg_verify_mxf4_argmax_final_kernel<<<l.rows, kFinThreads, 0, stream>>>(p.pv, p.pi, G, vocab_offset, out_ids_i32,
                                                                           out_vals_f32);
@@ -1133,17 +1181,26 @@ Status mg_verify_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t*
                                             uint32_t* max_static_smem) {
     using namespace mgv_impl;
     constexpr const char* fn = "mg_verify_mxf4_kernel_attrs_for_test";
-    const void*           fns[kMgVerifyMxf4NumKernels] = {};
-    uint32_t              nf                           = 0u;
+    // Every (op, BM, T, out dtype) launch target, each DISTINCT kernel once (qkvg shares linear's BF16 kernels at BM
+    // 16 / 64).
+    constexpr uint32_t kTargets = 2u * 3u * 5u + 1u;
+    const void*        fns[kTargets] = {};
+    uint32_t           nf            = 0u;
+    auto add = [&](const void* f) {
+        for (uint32_t i = 0u; i < nf; ++i)
+            if (fns[i] == f) return;
+        fns[nf++] = f;
+    };
     for (uint32_t terms = 1u; terms <= 2u; ++terms) {
         for (uint32_t bm = 16u; bm <= 64u; bm *= 2u) {
-            fns[nf++] = op_kernel_ptr(MgVerifyMxf4Op::Store, bm, terms, false);
-            fns[nf++] = op_kernel_ptr(MgVerifyMxf4Op::Store, bm, terms, true);
-            fns[nf++] = op_kernel_ptr(MgVerifyMxf4Op::GateUpSwiglu, bm, terms, false);
-            fns[nf++] = op_kernel_ptr(MgVerifyMxf4Op::LmHeadArgmax, bm, terms, false);
+            add(op_kernel_ptr(MgVerifyMxf4Op::Store, bm, terms, false));
+            add(op_kernel_ptr(MgVerifyMxf4Op::Store, bm, terms, true));
+            add(op_kernel_ptr(MgVerifyMxf4Op::GateUpSwiglu, bm, terms, false));
+            add(op_kernel_ptr(MgVerifyMxf4Op::LmHeadArgmax, bm, terms, false));
+            add(op_kernel_ptr(MgVerifyMxf4Op::Qkvg, bm, terms, false));
         }
     }
-    fns[nf++] = reinterpret_cast<const void*>(&mg_verify_mxf4_argmax_final_kernel);
+    add(reinterpret_cast<const void*>(&mg_verify_mxf4_argmax_final_kernel));
     uint32_t ml = 0u, mr = 0u, ms = 0u, n = 0u;
     Status   st = Status::Ok();
     for (uint32_t i = 0u; i < nf; ++i) {
@@ -1172,7 +1229,8 @@ Status mg_verify_mxf4_occupancy_for_test(MgVerifyMxf4Op op, uint32_t rows, uint3
     constexpr const char* fn = "mg_verify_mxf4_occupancy_for_test";
     const uint32_t        bm = mg_verify_mxf4_bm(rows);
     if (bm == 0u || (terms != 1u && terms != 2u)) return bad(fn, "rows must be 1..64 and terms 1 | 2");
-    if (op != MgVerifyMxf4Op::Store && op != MgVerifyMxf4Op::GateUpSwiglu && op != MgVerifyMxf4Op::LmHeadArgmax)
+    if (op != MgVerifyMxf4Op::Store && op != MgVerifyMxf4Op::GateUpSwiglu && op != MgVerifyMxf4Op::LmHeadArgmax &&
+        op != MgVerifyMxf4Op::Qkvg)
         return bad(fn, "unknown op");
     const void*        f = op_kernel_ptr(op, bm, terms, f32_out && op == MgVerifyMxf4Op::Store);
     cudaFuncAttributes fa{};

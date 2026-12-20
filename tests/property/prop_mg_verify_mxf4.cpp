@@ -5,7 +5,8 @@
 //   P1 eligibility: mg_verify_mxf4_eligible(rows, terms, w) == its documented definition for random rows / terms /
 //      n / k / pointer alignments
 //   P2 tile selection: BM(R) is the smallest of {16, 32, 64} >= R (0 outside 1..64), monotone in R; one M tile
-//   P3 SMEM / occupancy: for every (BM, BNW, T) (BM 16 / 32 warp ring, BM 64 CTA ring): stage bytes == the section
+//   P3 SMEM / occupancy: for every (op, BM, T) (routing: BM 16 warp ring, BM 64 CTA ring, BM 32 CTA ring for linear
+//      T 1 / 2 + lm_head T 1, warp ring for qkvg / gate_up / lm_head T 2): pinned schedule, stage bytes == the section
 //      sum, 128 B aligned; stages in {2, 3, 4}; static SMEM <= 48 KiB; min CTAs (>= 2) x (SMEM + 1 KiB) <= 100 KiB and
 //      maximal; pinned audit table; the argmax ring reuse fits; TP=2 projection grid counts
 //   P4 grid / segment mapping: for random segment widths n_s, the qkvg CTA ranges tile [0, total) exactly, every
@@ -117,7 +118,7 @@ bool prop_bm() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// P3 SMEM / occupancy (exhaustive over the 12 tiles)
+// P3 SMEM / occupancy (exhaustive over the 24 (op, BM, T) launch targets)
 // ---------------------------------------------------------------------------------------------------------------------
 bool prop_smem() {
     bool ok = true;
@@ -139,37 +140,55 @@ bool prop_smem() {
     // Pinned audit numbers (== the .cu static_asserts).
     ok = ok && mg_verify_mxf4_smem_bytes(32) == 18432u && mg_verify_mxf4_min_ctas(32) == 5u &&
          mg_verify_mxf4_smem_bytes(64) == 27648u && mg_verify_mxf4_min_ctas(64) == 3u;
-    // Per-kernel table over the 12 (BM, BNW, T) tiles: BM 16 / 32 == the warp ring above; BM 64 == the CTA ring
-    // (stage = GKt x (A E2M1 BM T 32 B + A slot blocks T 256 B + weights BNW 36 B), 128 B aligned sections, 2..4
-    // stages, <= 48 KiB static, >= 2 CTAs / SM, min CTAs maximal, argmax ring reuse fits).
+    // Per-kernel table over the 24 (op, BM, T) launch targets (Wave G3c routing, mg_verify_mxf4_cta_ring): BM 16 =>
+    // warp ring; BM 64 => CTA ring; BM 32 => CTA ring for linear (Store) T 1 / 2 and lm_head T 1, warp ring for qkvg,
+    // gate_up and lm_head T 2. Warp ring == the table above; CTA ring: stage = GKt x (A E2M1 BM T 32 B + A slot blocks
+    // T 256 B + weights BNW 36 B), 128 B aligned sections, 2..4 stages, <= 48 KiB static, >= 2 CTAs / SM, min CTAs
+    // maximal, argmax ring reuse fits.
+    using Op = MgVerifyMxf4Op;
     struct Pin {
-        uint32_t bm, bnw, t, smem, mc;
+        Op       op;
+        uint32_t bm, t;
+        bool     cta;
+        uint32_t smem, mc;
     };
-    const Pin pins[12] = {{16, 32, 1, 18432, 5}, {16, 32, 2, 18432, 5}, {16, 64, 1, 27648, 3}, {16, 64, 2, 27648, 3},
-                          {32, 32, 1, 18432, 5}, {32, 32, 2, 18432, 5}, {64, 32, 1, 27648, 3}, {64, 32, 2, 46080, 2},
-                          {32, 64, 1, 27648, 3}, {32, 64, 2, 27648, 3}, {64, 64, 1, 27648, 3}, {64, 64, 2, 41472, 2}};
+    const Pin pins[24] = {
+        {Op::Store, 16, 1, false, 18432, 5},        {Op::Store, 16, 2, false, 18432, 5},
+        {Op::Store, 32, 1, true, 19456, 5},         {Op::Store, 32, 2, true, 29696, 3},
+        {Op::Store, 64, 1, true, 27648, 3},         {Op::Store, 64, 2, true, 46080, 2},
+        {Op::Qkvg, 16, 1, false, 18432, 5},         {Op::Qkvg, 16, 2, false, 18432, 5},
+        {Op::Qkvg, 32, 1, false, 18432, 5},         {Op::Qkvg, 32, 2, false, 18432, 5},
+        {Op::Qkvg, 64, 1, true, 27648, 3},          {Op::Qkvg, 64, 2, true, 46080, 2},
+        {Op::GateUpSwiglu, 16, 1, false, 27648, 3}, {Op::GateUpSwiglu, 16, 2, false, 27648, 3},
+        {Op::GateUpSwiglu, 32, 1, false, 27648, 3}, {Op::GateUpSwiglu, 32, 2, false, 27648, 3},
+        {Op::GateUpSwiglu, 64, 1, true, 27648, 3},  {Op::GateUpSwiglu, 64, 2, true, 41472, 2},
+        {Op::LmHeadArgmax, 16, 1, false, 27648, 3}, {Op::LmHeadArgmax, 16, 2, false, 27648, 3},
+        {Op::LmHeadArgmax, 32, 1, true, 21504, 4},  {Op::LmHeadArgmax, 32, 2, false, 27648, 3},
+        {Op::LmHeadArgmax, 64, 1, true, 27648, 3},  {Op::LmHeadArgmax, 64, 2, true, 41472, 2}};
     const uint32_t gk = kMgVerifyMxf4CtaGroupKt;
+    ok = ok && kMgVerifyMxf4Bm32CtaMask == 0x13u;
     for (const Pin& pn : pins) {
-        const uint32_t sm = mg_verify_mxf4_smem_bytes(pn.bnw, pn.bm, pn.t);
-        const uint32_t mc = mg_verify_mxf4_min_ctas(pn.bnw, pn.bm, pn.t);
-        bool           t_ok = sm == pn.smem && mc == pn.mc && sm <= 48u * 1024u && mc >= 2u &&
-                    mc <= kMgVerifyMxf4MaxMinCtas && mc * (sm + 1024u) <= 100u * 1024u &&
+        const uint32_t bnw = mg_verify_mxf4_bnw(pn.op);
+        const uint32_t sm  = mg_verify_mxf4_smem_bytes(pn.op, pn.bm, pn.t);
+        const uint32_t mc  = mg_verify_mxf4_min_ctas(pn.op, pn.bm, pn.t);
+        bool           t_ok = mg_verify_mxf4_cta_ring(pn.op, pn.bm, pn.t) == pn.cta && sm == pn.smem && mc == pn.mc &&
+                    sm <= 48u * 1024u && mc >= 2u && mc <= kMgVerifyMxf4MaxMinCtas && mc * (sm + 1024u) <= 100u * 1024u &&
                     (mc == kMgVerifyMxf4MaxMinCtas || (mc + 1u) * (sm + 1024u) > 100u * 1024u) &&
                     sm >= 32u * kMgVerifyMxf4MaxRows;
-        if (pn.bm <= 32u) {
-            t_ok = t_ok && sm == mg_verify_mxf4_smem_bytes(pn.bnw) && mc == mg_verify_mxf4_min_ctas(pn.bnw);
+        if (!pn.cta) {
+            t_ok = t_ok && pn.bm <= 32u && sm == mg_verify_mxf4_smem_bytes(bnw) && mc == mg_verify_mxf4_min_ctas(bnw);
         } else {
-            const uint32_t stage = mg_verify_mxf4_cta_stage_bytes(pn.bnw, pn.bm, pn.t);
-            const uint32_t st    = mg_verify_mxf4_cta_stages(pn.bnw);
-            const uint32_t aq = pn.bm * gk * pn.t * 32u, as = gk * pn.t * 256u, wq = pn.bnw * gk * 32u,
-                           ws = pn.bnw * gk * 4u;
-            t_ok = t_ok && (gk == 2u || gk == 4u) && stage == aq + as + wq + ws && aq % 128u == 0u &&
+            const uint32_t stage = mg_verify_mxf4_cta_stage_bytes(bnw, pn.bm, pn.t);
+            const uint32_t st    = mg_verify_mxf4_cta_stages(bnw);
+            const uint32_t aq = pn.bm * gk * pn.t * 32u, as = gk * pn.t * 256u, wq = bnw * gk * 32u, ws = bnw * gk * 4u;
+            t_ok = t_ok && pn.bm >= 32u && (gk == 2u || gk == 4u) && stage == aq + as + wq + ws && aq % 128u == 0u &&
                    as % 128u == 0u && wq % 128u == 0u && ws % 128u == 0u && st >= 2u && st <= 4u &&
-                   sm == st * stage && gk * pn.t * 16u <= kMgVerifyMxf4Threads;
+                   sm == st * stage && sm == mg_verify_mxf4_cta_smem_bytes(bnw, pn.bm, pn.t) &&
+                   mc == mg_verify_mxf4_cta_min_ctas(bnw, pn.bm, pn.t) && gk * pn.t * 16u <= kMgVerifyMxf4Threads;
         }
         if (!t_ok)
-            std::fprintf(stderr, "[PROP FAIL] P3 BM %u BNW %u T %u: smem %u (want %u) min %u (want %u)\n", pn.bm,
-                         pn.bnw, pn.t, sm, pn.smem, mc, pn.mc);
+            std::fprintf(stderr, "[PROP FAIL] P3 op %u BM %u BNW %u T %u: cta %d smem %u (want %u) min %u (want %u)\n",
+                         uint32_t(pn.op), pn.bm, bnw, pn.t, int(pn.cta), sm, pn.smem, mc, pn.mc);
         ok = ok && t_ok;
     }
     // CTA-ring groups: ceil(nk / GKt), the last group holds 1..GKt k-tiles.

@@ -1161,8 +1161,26 @@ const OccTable& occ_table() noexcept {
 }
 } // namespace
 
+// Wave G3c recalibration (GB10, test_mg_dflash_mxf4 --bench cfg sweep, W4A4 T 1, 5 layers, ms):
+//   op (n_cols, k)              cfg 0    cfg 1    cfg 2    old model (cfg -1)   new pick vs old auto
+//   kp x2 (1664, 6656)          0.3533   0.3563   0.3587   2 (0.3584)           0: -1.4 %
+//   q|k|v (6144, 6656)          0.5997   0.6175   0.5649   0 (0.5993)           2: -5.7 %
+//   o_proj (6656, 4096)         0.3984   0.3856   0.3744   0 (0.3984)           2: -6.0 %
+//   gate/up pair (19968, 6656)  3.7469   3.6334   3.4971   1 (3.6471)           2: -4.1 %
+//   down (6656, 19968)          1.9628   1.9309   1.9428   0 (1.9604)           2: -0.9 % (cfg 1 within noise)
+// The makespan model (waves x per-CTA bytes) is inverted on GB10: every config of these shapes moves the same weight
+// bytes, and the time is set by how many independent per-warp weight streams keep the LPDDR5X queue full — cfg 2 (one
+// n8 strip per CTA, 4 warps splitting k => 4x the CTAs of cfg 0) wins every shape whose cfg 0 grid already gives each
+// SM >= 2 CTAs, while kp (52 cfg 0 CTAs on 48 SMs) is the one shape where cfg 0 leads. Rule (T = 1):
+//   cfg 2 iff ceil(n_cols / 32) >= 2 x SMs (n_cols >= 3072 on 48 SMs), else cfg 0.
+// The TP = 2 body shapes (q|k|v 3072 — exactly on the boundary, NOT measured —, o_proj / down 6656, gate/up 9984)
+// therefore take cfg 2 and kp (1664) cfg 0. T = 2 (the ingest chunks: fc, K|V) was not swept: it keeps the model.
 uint32_t mg_df_mxf4_auto_cfg(uint32_t n_cols, uint32_t k, uint32_t terms, bool paired) noexcept {
     const uint32_t T     = terms == 2u ? 2u : 1u;
+    if (T == 1u) {
+        const uint64_t tiles0 = (uint64_t(n_cols) + bn_of(0u) - 1u) / bn_of(0u);
+        return tiles0 >= 2ull * dev_info().sms ? 2u : 0u;
+    }
     const uint64_t a_cta = uint64_t(kMgDfMxf4Rows) * T * (k / 2u) + uint64_t(k / 64u) * T * 64u;  // L2 re-read
     uint32_t       best  = 0u;
     double         bestc = 1e300;
