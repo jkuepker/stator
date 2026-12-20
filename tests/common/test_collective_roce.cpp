@@ -2112,8 +2112,8 @@ void test_loopback_gpu_res_norm_mxf4(CudaDevice& dev) {
 // ================================================================================================
 // Host FP8 replica, bit exact vs the kernels: e4m3fn grid, RNE + satfinite encode (== cvt.rn.satfinite.e4m3x2.f32; the
 // property suite cross-checks the raw PTX incl. its byte order), the group-128 scale rule, the reserved 0x7F code and
-// the exact decode. Every value-defining FP step is ONE IEEE single op in its own statement (x / s, e4m3 * |s|,
-// v0 + v1), so host contraction cannot change the bits.
+// the exact decode. Every value-defining FP step is ONE IEEE single op in its own statement (1 / s, x * inv — or x / s
+// where 1 / s overflows (Wave G4b) —, e4m3 * |s|, v0 + v1), so host contraction cannot change the bits.
 // Reference for everything downstream of y_red: the (validated) BF16 fused res_norm fed rank 0 = host y_red8 and
 // rank 1 = all -0 (x + -0 == x for every BF16 x; NaN stays the canonical 0x7FFF), so y / h / x_out / MXF4 references
 // are bit exact on NaN / Inf rows too.
@@ -2159,14 +2159,16 @@ void fp8_quant_row_ref(const uint16_t* x, uint32_t d, uint8_t* codes, uint32_t* 
             if (a < 0x7F80u) am = std::max(am, a);
             if (a > 0x7F80u) nan = 1;
         }
-        const float s = am == 0u ? 0.0f : h_bf2f(static_cast<uint16_t>(am)) / 448.0f;
+        const float s   = am == 0u ? 0.0f : h_bf2f(static_cast<uint16_t>(am)) / 448.0f;
+        const float inv = am == 0u ? 0.0f : 1.0f / s;  // Wave G4b: one reciprocal per group (div.rn(1, s))
+        const bool  rcp = std::isfinite(inv);          // 1 / s overflows below amax ~ 448 * 2^-128: x / s instead
         for (uint32_t i = 0; i < 128u; ++i) {
             if ((xg[i] & 0x7FFFu) >= 0x7F80u) {
                 codes[g * 128u + i] = static_cast<uint8_t>(0x7Fu | ((xg[i] >> 8) & 0x80u));
                 continue;
             }
             const float xv = h_bf2f(xg[i]);
-            const float q  = am == 0u ? xv : xv / s;
+            const float q  = am == 0u ? xv : (rcp ? xv * inv : xv / s);
             codes[g * 128u + i] = static_cast<uint8_t>(fp8_e4m3_rne(q));
         }
         scales[g] = h_f32_bits(s) | (nan << 31);
@@ -2218,7 +2220,8 @@ struct Fp8Case {
 
 // vmode 2 (per row index, if present): row 0 NaN in rank 1's group 0; row 1 +Inf (rank 0) / -Inf (rank 1) in different
 // groups; row 2 all zeros (partials and h); row 3 +Inf + -Inf on the same element (NaN sum); row 4 NaN and +Inf in the
-// same group of rank 0 (the Inf decodes as NaN). Every other row stays finite.
+// same group of rank 0 (the Inf decodes as NaN); row 5 tiny groups (1 / s overflow fallback, subnormal scale). Every
+// other row stays finite.
 void fp8_apply_specials(RnValues* v, uint32_t rows, uint32_t d) {
     auto at = [&](uint32_t row, uint32_t i) { return uint64_t(row) * d + (i % d); };
     if (rows > 0) v->y[1][at(0, 5)] = 0x7FC3u;
@@ -2236,6 +2239,15 @@ void fp8_apply_specials(RnValues* v, uint32_t rows, uint32_t d) {
     if (rows > 4) {
         v->y[0][at(4, 10)] = 0xFFC0u;
         v->y[0][at(4, 11)] = 0x7F80u;
+    }
+    if (rows > 5) {  // Wave G4b reciprocal edge: tiny groups
+        for (uint32_t i = 0; i < 128u; ++i) {
+            // rank 0 group 0: BF16 subnormals and +-0 (amax 127 * 2^-133): 1 / s overflows -> the x / s fallback
+            v->y[0][at(5, i)] = static_cast<uint16_t>(((i & 1u) << 15) | ((i * 37u) % 128u));
+            // rank 1 group 1: |x| in [2^-119, 2^-118) (amax ~ 2^-118): s ~ 2^-126.8 is an f32 subnormal but 1 / s
+            // ~ 2^126.8 is finite -> x * (1 / s)
+            v->y[1][at(5, 128u + i)] = static_cast<uint16_t>(((i & 2u) << 14) | (8u << 7) | ((i * 53u) & 0x7Fu));
+        }
     }
 }
 

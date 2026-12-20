@@ -20,7 +20,8 @@
 //                                     the plan's HCAs are polled; ack once the peer's recv CQE(s) of the seq arrived
 //                                     and (non-inline only) the local send CQE(s) of the seq completed (R3). Recv
 //                                     CQEs of seq + 1 on any HCA are banked per HCA (R5: the peer is <= 1 seq ahead).
-//   * CPU proxy thread .............. polls DoorbellCtrl::req_seq (hot spin 65536 polls -> yield -> 50 us sleep),
+//   * CPU proxy thread .............. polls DoorbellCtrl::req_seq (hot spin 65536 polls [+ 50 ms by time on the IB
+//                                     plane, pinned to a big core: STATOR_ROCE_PROXY_CPU] -> yield -> 50 us sleep),
 //                                     processes seqs strictly in order from the per-slot descriptors cmd[seq % 4]
 //                                     (the GPU may ring up to kRoceMaxInFlight = 2 ahead of ack_seq), acq_rel fences
 //                                     around doorbell reads and before the ack_seq release store.
@@ -44,6 +45,11 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#if defined(__linux__)
+#  include <pthread.h>
+#  include <sched.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -112,6 +118,44 @@ bool env_u64(const char* name, uint64_t* out) {
 }
 
 uint32_t clamp_u32(uint64_t v) noexcept { return v > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(v); }
+
+// Wave G4b: CPU for the IB-plane proxy thread (it busy-polls the doorbell and the CQs; its wake-up latency and the
+// speed of its ibv_post_send / ibv_poll_cq path sit on every collective's critical path). Read ONCE at create.
+//   STATOR_ROCE_PROXY_CPU = N    : pin to CPU N
+//   STATOR_ROCE_PROXY_CPU = off  : (or -1, or anything malformed) no pinning
+//   unset                        : among the CPUs this process may run on, ordered by /sys cpu_capacity (descending,
+//                                  then CPU index descending), take entry `rank` — a big core on heterogeneous parts
+//                                  (GB10: X925 + A725 clusters), and distinct CPUs for two ranks sharing one host.
+// Returns -1 for "no pinning" (non-Linux, fewer than 2 allowed CPUs, disabled).
+int proxy_cpu_choice(int rank) {
+#if defined(__linux__)
+    const char* v = std::getenv("STATOR_ROCE_PROXY_CPU");
+    if (v != nullptr && v[0] != '\0') {
+        uint64_t c = 0;
+        if (env_u64("STATOR_ROCE_PROXY_CPU", &c) && c < static_cast<uint64_t>(CPU_SETSIZE)) return static_cast<int>(c);
+        return -1;
+    }
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0 || CPU_COUNT(&allowed) < 2) return -1;
+    std::vector<std::pair<long, int>> cand;  // (capacity, cpu)
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (!CPU_ISSET(c, &allowed)) continue;
+        long          cap = 0;  // no capacity file (homogeneous CPUs): all equal
+        std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpu_capacity");
+        if (!(f && (f >> cap))) cap = 0;
+        cand.emplace_back(cap, c);
+    }
+    if (cand.size() < 2) return -1;
+    std::sort(cand.begin(), cand.end(), [](const std::pair<long, int>& a, const std::pair<long, int>& b) {
+        return a.first != b.first ? a.first > b.first : a.second > b.second;
+    });
+    return cand[static_cast<size_t>(rank < 0 ? 0 : rank) % cand.size()].second;
+#else
+    (void)rank;
+    return -1;
+#endif
+}
 
 // Control-plane frame tags.
 constexpr uint32_t kFrameMagic   = 0x434F5253u;  // "SROC"
@@ -1294,6 +1338,7 @@ struct RoceCollective::Impl {
     std::vector<std::string> hca_names;
 
     std::thread        proxy;
+    int                proxy_cpu = -1;  // IB plane only: CPU the proxy pins itself to (-1: none, proxy_cpu_choice)
     std::atomic<bool>  stop{false};
     std::atomic<bool>  proxy_failed{false};
     mutable std::mutex err_mu;
@@ -1487,11 +1532,32 @@ Status RoceCollective::Impl::exchange(uint64_t seq, uint32_t slot, uint64_t nbyt
 // CPU proxy: req_seq (GPU) -> transport exchange -> ack_seq (GPU), strictly in seq order (R5). The GPU pipeline may
 // ring up to kRoceMaxInFlight seqs past ack_seq (R1); each seq's descriptor lives in its own slot cmd[seq % 4] (R4),
 // so ringing seq + 1 while seq is still on the wire never clobbers seq's command.
+//
+// Idle policy (Wave G4b). First kHotSpins back-to-back polls — on aarch64 an L1-hit acquire load + the `yield` hint is
+// only a few ns, so that is ~0.1-0.3 ms, LESS than the ~0.5 ms of GEMMs between two collectives of a decode / verify
+// step. The IB data plane (one proxy per node) therefore keeps spinning hot by TIME for kIbHotWindow after the last
+// doorbell before the sched_yield phase (a yield may hand the core to another runnable thread for a whole timeslice)
+// and the 50 us sleeps: the core is burned either way, only the wake-up path changes. Loopback (two proxies in one
+// process, possibly on a CI host with few cores) keeps the short count-based window and its 2 ms yield phase.
 void RoceCollective::Impl::proxy_main() {
-    constexpr uint32_t kHotSpins  = 65536;  // back-to-back 80-layer decode stays on the hot path
-    uint64_t           done       = load_acquire_u64(&ctrl->ack_seq);
-    uint32_t           spins      = 0;
-    auto               idle_start = Clock::now();
+    constexpr uint32_t kHotSpins     = 65536;
+    constexpr auto     kIbHotWindow  = std::chrono::milliseconds(50);
+    constexpr auto     kIbYieldUntil = std::chrono::milliseconds(200);
+    constexpr auto     kLbYieldUntil = std::chrono::milliseconds(2);
+    const bool         ib_plane      = !session;
+    const auto         hot_window    = ib_plane ? kIbHotWindow : std::chrono::milliseconds(0);
+    const auto         yield_until   = ib_plane ? kIbYieldUntil : kLbYieldUntil;
+#if defined(__linux__)
+    if (ib_plane && proxy_cpu >= 0) {  // best effort: a failure (cgroup / offline CPU) leaves the scheduler in charge
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(proxy_cpu, &set);
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    }
+#endif
+    uint64_t done       = load_acquire_u64(&ctrl->ack_seq);
+    uint32_t spins      = 0;
+    auto     idle_start = Clock::now();
     while (!stop.load(std::memory_order_acquire)) {
         const uint64_t req = load_acquire_u64(&ctrl->req_seq);
         if (req == done) {
@@ -1504,7 +1570,10 @@ void RoceCollective::Impl::proxy_main() {
                 ++spins;
                 idle_start = Clock::now();
             }
-            if (Clock::now() - idle_start < std::chrono::milliseconds(2)) {
+            const auto idle = Clock::now() - idle_start;
+            if (idle < hot_window) {
+                cpu_relax();
+            } else if (idle < yield_until) {
                 std::this_thread::yield();
             } else {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
@@ -1790,6 +1859,7 @@ Status RoceCollective::create(const RoceConfig& cfg, const roce::RoceOptions& op
 #endif
     st = impl->connect();
     if (!st.ok()) return st;
+    if (!cfg.loopback) impl->proxy_cpu = proxy_cpu_choice(cfg.rank);  // IB plane only (see proxy_main)
     try {
         Impl* raw   = impl.get();
         impl->proxy = std::thread([raw] { raw->proxy_main(); });
