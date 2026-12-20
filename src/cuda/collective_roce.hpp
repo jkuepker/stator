@@ -371,6 +371,10 @@ bool roce_mg_fuse_enabled() noexcept;
 // Wave G5c rollback, read ONCE at create: STATOR_NO_ROCE_R3_PIPE=1 restores the legacy R3 ack gate (ack(j) waits for
 // the local send CQEs of j itself). Default: pipelined R3 on the IB plane (the loopback plane has no send CQEs).
 bool roce_r3_pipe_enabled() noexcept;
+// Wave G9b rollback, read ONCE at create: STATOR_NO_ROCE_RDMA_CTL=1 keeps the small control exchanges (barrier,
+// broadcast_bytes, exchange_host_bytes with both payloads <= kRoceCtlSmallMax) on TCP instead of the dedicated RC
+// control QP on HCA 0. Either rank opting out (or failing to build / connect its control QP) keeps BOTH on TCP.
+bool roce_rdma_ctl_enabled() noexcept;
 // Defaults overridden by STATOR_ROCE_STAGING_BYTES, STATOR_ROCE_TIMEOUT_MS, STATOR_ROCE_CONNECT_TIMEOUT_MS,
 // STATOR_ROCE_GID_INDEX and STATOR_NO_V23_ROCE_STRIPE.
 RoceOptions options_from_env();
@@ -397,6 +401,44 @@ bool use_inline(uint64_t nbytes, uint32_t max_inline_data) noexcept;
 inline constexpr uint32_t kRoceR3PipeLag = 1;
 static_assert(kRoceR3PipeLag + kRoceMaxInFlight <= kRoceSlots, "R3 pipe: slot k % 4 send-complete before stage(k + 4)");
 static_assert(kRoceR3PipeLag + 1 <= kRoceSlots, "R3 pipe: outstanding send seqs fit the tracker ring");
+
+// ---- Wave G9b: RDMA control QP (IB plane) -----------------------------------------------------------------------------
+// Each small control exchange (seq = 1, 2, ... per communicator, identical on both ranks because both route a matched
+// call the same way) is ONE signaled IBV_WR_RDMA_WRITE of the first kRoceCtlWriteBytes of the local send slot
+// [seq % 2] into the peer's recv slot [seq % 2]; the receiver spins on the slot's tail_seq (the last 8 B of the write),
+// then re-checks head_seq and the frame header (magic / tag / aux / bytes, exactly as TCP does). Every call reaps its
+// own send CQE before returning. Slot reuse (seq k overwrites the slot of seq k - 2):
+//   * local send slot: the send CQE of k - 2 was reaped inside call k - 2.
+//   * peer recv slot:  call k - 1 only returned after the peer's write of k - 1 landed, which the peer posts only after
+//                      it returned from k - 2 (i.e. after it copied the k - 2 payload out of that slot).
+// The fixed tail offset makes the receiver independent of the payload size (a peer frame of the wrong size still
+// completes, then fails the header check instead of hanging).
+inline constexpr uint32_t kRoceCtlSlots    = 2;
+inline constexpr uint64_t kRoceCtlSmallMax = 4096;  // payload cap per direction (== the TCP single-packet path)
+static_assert((kRoceCtlSlots & (kRoceCtlSlots - 1)) == 0, "ctl slot = seq & (kRoceCtlSlots - 1)");
+
+struct alignas(64) RoceCtlSlot {
+    uint64_t head_seq;                    // first 8 B of the write
+    uint32_t magic;
+    uint32_t tag;
+    uint64_t aux;
+    uint64_t bytes;
+    uint8_t  payload[kRoceCtlSmallMax];
+    uint64_t tail_seq;                    // last 8 B of the write: completion sentinel
+};
+inline constexpr uint64_t kRoceCtlWriteBytes = offsetof(RoceCtlSlot, tail_seq) + sizeof(uint64_t);
+static_assert(offsetof(RoceCtlSlot, head_seq) == 0 && offsetof(RoceCtlSlot, magic) == 8 &&
+                  offsetof(RoceCtlSlot, tag) == 12 && offsetof(RoceCtlSlot, aux) == 16 &&
+                  offsetof(RoceCtlSlot, bytes) == 24 && offsetof(RoceCtlSlot, payload) == 32 &&
+                  offsetof(RoceCtlSlot, tail_seq) == 4128,
+              "RoceCtlSlot wire layout");
+static_assert(kRoceCtlWriteBytes == 4136 && sizeof(RoceCtlSlot) == 4160 && alignof(RoceCtlSlot) == 64 &&
+                  sizeof(RoceCtlSlot) % 64 == 0 && offsetof(RoceCtlSlot, tail_seq) % 8 == 0,
+              "RoceCtlSlot: 65 cache lines, 8 B-aligned sentinels");
+// A matched call has (send, recv) on one rank == (recv, send) on the other, so this predicate routes it identically.
+constexpr bool rdma_ctl_eligible(uint64_t send_bytes, uint64_t recv_bytes) noexcept {
+    return send_bytes <= kRoceCtlSmallMax && recv_bytes <= kRoceCtlSmallMax;
+}
 
 // Per-seq outstanding NON-inline send WRs, one bit per HCA (each seq posts at most one WR per HCA), for the seqs
 // (done, posted] (<= kRoceSlots of them, ring index seq % kRoceSlots). Proxy-thread only; pure (unit-tested). Usage per
@@ -498,6 +540,11 @@ public:
 
     void close() noexcept;
     bool connected() const noexcept { return fd_ >= 0; }
+    // Non-blocking probe (poll with 0 timeout): true when the socket is closed locally or is readable / hung up /
+    // in error. Never consumes data. While an RDMA control exchange still waits for the peer's frame, the peer cannot
+    // have sent anything on TCP yet, so any of these means it left (process exit, or its teardown Bye) — the RDMA wait
+    // then fails fast instead of timing out.
+    bool peer_signaled() const noexcept;
 
 private:
     Status duplex(const uint8_t* sbuf, uint64_t sbytes, uint8_t* rbuf, uint64_t rbytes, uint32_t timeout_ms);

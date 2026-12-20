@@ -22,6 +22,10 @@
 //                                     CQE(s) of seq - kRoceR3PipeLag (pipelined, Wave G5c default) or of the seq
 //                                     itself (STATOR_NO_ROCE_R3_PIPE=1) completed (RoceSendTracker). Recv CQEs of
 //                                     seq + 1 on any HCA are banked per HCA (R5: the peer is <= 1 seq ahead).
+//   * RDMA control QP (Wave G9b) .... dedicated RC QP + CQ + 2-slot MRs on HCA 0 (kTagCtlQp handshake, both ranks
+//                                     agree or both stay on TCP): barrier / broadcast_bytes / exchange_host_bytes with
+//                                     payloads <= 4 KiB are one 4136 B RDMA write each way, polled on the slot's
+//                                     tail_seq (see RoceCtlSlot). STATOR_NO_ROCE_RDMA_CTL=1: TCP control plane.
 //   * CPU proxy thread .............. polls DoorbellCtrl::req_seq (hot spin 65536 polls [+ 50 ms by time on the IB
 //                                     plane, pinned to a big core: STATOR_ROCE_PROXY_CPU] -> yield -> 50 us sleep),
 //                                     processes seqs strictly in order from the per-slot descriptors cmd[seq % 4]
@@ -73,6 +77,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -253,6 +258,7 @@ bool roce_stripe_enabled() noexcept { return !env_flag_set("STATOR_NO_V23_ROCE_S
 bool roce_v24_fast_enabled() noexcept { return !env_flag_set("STATOR_NO_V24_ROCE_FAST"); }
 bool roce_mg_fuse_enabled() noexcept { return !env_flag_set("STATOR_NO_MG_ROCE_FUSE"); }
 bool roce_r3_pipe_enabled() noexcept { return !env_flag_set("STATOR_NO_ROCE_R3_PIPE"); }
+bool roce_rdma_ctl_enabled() noexcept { return !env_flag_set("STATOR_NO_ROCE_RDMA_CTL"); }
 
 RoceOptions options_from_env() {
     RoceOptions o;
@@ -396,6 +402,15 @@ void TcpControl::close() noexcept {
         (void)::close(listen_fd_);
         listen_fd_ = -1;
     }
+}
+
+bool TcpControl::peer_signaled() const noexcept {
+    if (fd_ < 0) return true;
+    pollfd p{};
+    p.fd     = fd_;
+    p.events = POLLIN;
+    const int r = ::poll(&p, 1, 0);
+    return r > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0;
 }
 
 Status TcpControl::listen_on(uint16_t port, uint16_t* bound_port) {
@@ -935,6 +950,15 @@ constexpr uint32_t kTagConfig       = 0x43464721u;
 constexpr uint32_t kTagHcaCount     = 0x4843414Eu;
 constexpr uint32_t kTagIbInfo       = 0x49424E46u;
 constexpr uint32_t kTagBye          = 0x42594521u;
+constexpr uint32_t kTagCtlQp        = 0x43544C51u;  // "CTLQ": Wave G9b control QP (aux 0: CtlQpWire, aux 1: RTS ok)
+// Wave G9b control QP on HCA 0: one signaled RDMA write per call, its CQE reaped before the call returns, so the SQ
+// holds <= 1 WR and the CQ <= 1 CQE. No recv WRs are ever consumed (plain RDMA_WRITE); max_recv_wr only keeps the
+// QP init attributes conventional. Every write is kRoceCtlWriteBytes (4136 B): never inline (max_inline_data = 0).
+constexpr int      kIbCtlCqDepth    = 16;
+constexpr uint32_t kIbCtlSendDepth  = 8;
+constexpr uint32_t kIbCtlRecvDepth  = 2;
+constexpr auto     kIbCtlHotSpin    = std::chrono::milliseconds(5);  // hot spin, then 50 us sleeps
+constexpr auto     kIbCtlPeerGrace  = std::chrono::milliseconds(2);  // tail re-check before "peer left"
 
 struct IbHca {
     std::string  name;
@@ -973,9 +997,37 @@ struct IbWire {
 };
 static_assert(sizeof(IbWire) == 48, "IbWire wire layout");
 
+// Wave G9b control-QP metadata (kTagCtlQp, aux 0). LID / GID / MTU are HCA 0's, already exchanged in IbWire.
+// enabled == 0: STATOR_NO_ROCE_RDMA_CTL=1 or local creation failed (the other fields are then zero).
+struct CtlQpWire {
+    uint32_t enabled;
+    uint32_t qpn;
+    uint32_t psn;
+    uint32_t rkey;
+    uint64_t recv_addr;
+};
+static_assert(sizeof(CtlQpWire) == 24 && std::is_trivially_copyable_v<CtlQpWire>, "CtlQpWire wire layout");
+
+// Wave G9b control QP + its own CQ (send AND recv) and two kRoceCtlSlots-slot MRs on HCA 0's PD. Its own CQ keeps
+// its CQEs away from ib_poll / ib_drain_sends (which reject foreign opcodes / wr_ids).
+struct IbCtl {
+    ibv_cq*            cq          = nullptr;
+    ibv_qp*            qp          = nullptr;
+    ibv_mr*            send_mr     = nullptr;
+    ibv_mr*            recv_mr     = nullptr;
+    roce::RoceCtlSlot* send        = nullptr;  // kRoceCtlSlots slots, posix_memalign(4096), zeroed
+    roce::RoceCtlSlot* recv        = nullptr;  // kRoceCtlSlots slots, remote-writable by the peer
+    uint64_t           remote_addr = 0;        // peer's recv slots
+    uint32_t           remote_rkey = 0;
+    uint32_t           psn         = 0;
+    uint64_t           seq         = 0;        // last control seq (both ranks advance in lock step)
+};
+constexpr size_t kIbCtlRegionBytes = roce::kRoceCtlSlots * sizeof(roce::RoceCtlSlot);
+
 struct IbState {
     std::vector<IbHca> hcas;
     IbWire             remote[roce::kRoceMaxHcas] = {};
+    IbCtl              ctl;
 };
 
 bool gid_is_rocev2(const std::string& dev, int idx) {
@@ -1087,6 +1139,24 @@ Status ib_post_recv(IbHca& h, uint64_t wr_id) {
     return Status::Ok();
 }
 
+// RESET -> INIT on port kIbPort, remote-writable (h names the HCA in errors).
+Status ib_qp_to_init(const IbHca& h, ibv_qp* qp) {
+    ibv_qp_attr a;
+    std::memset(&a, 0, sizeof(a));
+    a.qp_state        = IBV_QPS_INIT;
+    a.pkey_index      = 0;
+    a.port_num        = kIbPort;
+    a.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+    const int rc = ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+    if (rc != 0) return ib_err(h, "ibv_modify_qp(INIT)", rc);
+    return Status::Ok();
+}
+
+uint32_t ib_random_psn() {
+    std::random_device rd;
+    return static_cast<uint32_t>(rd()) & 0xFFFFFFu;
+}
+
 // PD, MRs, CQ, RC QP (RESET -> INIT) and the pre-posted recv ring (posted before RTR: no RNR window).
 Status ib_create(IbHca& h, uint8_t* send_base, uint8_t* recv_base, uint64_t region_bytes) {
     h.pd = ibv_alloc_pd(h.ctx);
@@ -1118,26 +1188,72 @@ Status ib_create(IbHca& h, uint8_t* send_base, uint8_t* recv_base, uint64_t regi
     if (h.qp == nullptr) return ib_err(h, "ibv_create_qp", errno);
     h.max_inline = ia.cap.max_inline_data;  // actual value written back by the provider
 
-    ibv_qp_attr a;
-    std::memset(&a, 0, sizeof(a));
-    a.qp_state        = IBV_QPS_INIT;
-    a.pkey_index      = 0;
-    a.port_num        = kIbPort;
-    a.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
-    int rc = ibv_modify_qp(h.qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
-    if (rc != 0) return ib_err(h, "ibv_modify_qp(INIT)", rc);
-
+    Status st = ib_qp_to_init(h, h.qp);
+    if (!st.ok()) return st;
     for (uint32_t i = 0; i < kIbRecvDepth; ++i) {
-        Status st = ib_post_recv(h, i);
+        st = ib_post_recv(h, i);
         if (!st.ok()) return st;
     }
-    std::random_device rd;
-    h.psn = static_cast<uint32_t>(rd()) & 0xFFFFFFu;
+    h.psn = ib_random_psn();
     return Status::Ok();
 }
 
-// INIT -> RTR -> RTS with a RoCEv2 global route.
-Status ib_connect_qp(IbHca& h, const IbWire& r, int mtu) {
+// Wave G9b: releases the control QP's resources (any subset may exist; QP before CQ, both before the MRs, all before
+// HCA 0's PD is deallocated by ib_destroy). Idempotent.
+void ib_ctl_destroy(IbCtl& c) noexcept {
+    if (c.qp != nullptr) (void)ibv_destroy_qp(c.qp);
+    if (c.cq != nullptr) (void)ibv_destroy_cq(c.cq);
+    if (c.send_mr != nullptr) (void)ibv_dereg_mr(c.send_mr);
+    if (c.recv_mr != nullptr) (void)ibv_dereg_mr(c.recv_mr);
+    std::free(c.send);
+    std::free(c.recv);
+    c = IbCtl{};
+}
+
+// Wave G9b: control slots + MRs on HCA 0's PD, a dedicated CQ and an RC QP in INIT (remote-writable recv slots). On
+// failure the partial state is left in `c` for ib_ctl_destroy.
+Status ib_ctl_create(const IbHca& h, IbCtl& c) {
+    void* p = nullptr;
+    if (::posix_memalign(&p, 4096, kIbCtlRegionBytes) != 0 || p == nullptr) {
+        return Status::Err(ErrorCode::OutOfMemory, h.name + ": control slot allocation failed");
+    }
+    std::memset(p, 0, kIbCtlRegionBytes);
+    c.send = static_cast<roce::RoceCtlSlot*>(p);
+    p      = nullptr;
+    if (::posix_memalign(&p, 4096, kIbCtlRegionBytes) != 0 || p == nullptr) {
+        return Status::Err(ErrorCode::OutOfMemory, h.name + ": control slot allocation failed");
+    }
+    std::memset(p, 0, kIbCtlRegionBytes);
+    c.recv = static_cast<roce::RoceCtlSlot*>(p);
+    // Plain ibv_reg_mr (no IBV_ACCESS_RELAXED_ORDERING): the tail_seq sentinel relies on in-order placement.
+    c.send_mr = ibv_reg_mr(h.pd, c.send, kIbCtlRegionBytes, IBV_ACCESS_LOCAL_WRITE);
+    if (c.send_mr == nullptr) return ib_err(h, "ibv_reg_mr(ctl_send)", errno);
+    c.recv_mr = ibv_reg_mr(h.pd, c.recv, kIbCtlRegionBytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+    if (c.recv_mr == nullptr) return ib_err(h, "ibv_reg_mr(ctl_recv)", errno);
+    c.cq = ibv_create_cq(h.ctx, kIbCtlCqDepth, nullptr, nullptr, 0);
+    if (c.cq == nullptr) return ib_err(h, "ibv_create_cq(ctl)", errno);
+
+    ibv_qp_init_attr ia;
+    std::memset(&ia, 0, sizeof(ia));
+    ia.send_cq             = c.cq;
+    ia.recv_cq             = c.cq;
+    ia.qp_type             = IBV_QPT_RC;
+    ia.sq_sig_all          = 0;
+    ia.cap.max_send_wr     = kIbCtlSendDepth;
+    ia.cap.max_recv_wr     = kIbCtlRecvDepth;
+    ia.cap.max_send_sge    = 1;
+    ia.cap.max_recv_sge    = 1;
+    ia.cap.max_inline_data = 0;
+    c.qp = ibv_create_qp(h.pd, &ia);
+    if (c.qp == nullptr) return ib_err(h, "ibv_create_qp(ctl)", errno);
+    const Status st = ib_qp_to_init(h, c.qp);
+    if (!st.ok()) return st;
+    c.psn = ib_random_psn();
+    return Status::Ok();
+}
+
+// INIT -> RTR -> RTS with a RoCEv2 global route (source GID index / name from h, which owns qp's PD).
+Status ib_connect_qp(const IbHca& h, ibv_qp* qp, uint32_t sq_psn, const IbWire& r, int mtu) {
     ibv_qp_attr a;
     std::memset(&a, 0, sizeof(a));
     a.qp_state                  = IBV_QPS_RTR;
@@ -1156,7 +1272,7 @@ Status ib_connect_qp(IbHca& h, const IbWire& r, int mtu) {
     a.ah_attr.sl                = 0;
     a.ah_attr.src_path_bits     = 0;
     a.ah_attr.port_num          = kIbPort;
-    int rc = ibv_modify_qp(h.qp, &a,
+    int rc = ibv_modify_qp(qp, &a,
                            IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
                                IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER);
     if (rc != 0) return ib_err(h, "ibv_modify_qp(RTR)", rc);
@@ -1166,9 +1282,9 @@ Status ib_connect_qp(IbHca& h, const IbWire& r, int mtu) {
     a.timeout       = 14;
     a.retry_cnt     = 7;
     a.rnr_retry     = 7;
-    a.sq_psn        = h.psn;
+    a.sq_psn        = sq_psn;
     a.max_rd_atomic = 1;
-    rc = ibv_modify_qp(h.qp, &a,
+    rc = ibv_modify_qp(qp, &a,
                        IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
                            IBV_QP_MAX_QP_RD_ATOMIC);
     if (rc != 0) return ib_err(h, "ibv_modify_qp(RTS)", rc);
@@ -1442,6 +1558,10 @@ struct RoceCollective::Impl {
     // Wave G5c: pipelined R3 ack gate (IB plane, STATOR_NO_ROCE_R3_PIPE unset; read once at create). Loopback: false
     // (its exchange is a synchronous memcpy, there are no send completions to pipeline).
     bool               r3_pipe   = false;
+    // Wave G9b: small control exchanges ride the RDMA control QP (ib.ctl). Agreed by both ranks at create (both built
+    // and reached RTS); guarded by ctl_mu afterwards. Cleared (and tcp closed) on the first RDMA control error, so every
+    // later control call fails like a closed TCP control plane would — a rank never falls back to TCP on its own.
+    bool               rdma_ctl  = false;
 #if defined(STATOR_HAS_IBVERBS)
     roce::RoceSendTracker r3;  // outstanding non-inline send WRs; proxy thread only (the destructor after the join)
 #endif
@@ -1469,6 +1589,9 @@ struct RoceCollective::Impl {
     Status ib_poll(uint32_t i, uint64_t seq, uint32_t* got);
     Status ib_exchange(uint64_t seq, uint64_t offset, uint64_t nbytes);
     void   ib_drain_sends(std::chrono::milliseconds budget);
+    Status ib_ctl_connect(uint32_t tmo);
+    Status rdma_ctl_sendrecv(uint32_t tag, uint64_t aux, const void* s, uint64_t sn, void* r, uint64_t rn);
+    Status rdma_ctl_error(Status st, bool fatal);
 #endif
 };
 
@@ -1485,6 +1608,7 @@ RoceCollective::Impl::~Impl() {
     // the ack). Reap them (bounded) while the QPs are alive, before the Bye / ib_destroy.
     if (!ib.hcas.empty() && !proxy_failed.load(std::memory_order_acquire)) ib_drain_sends(std::chrono::milliseconds(200));
     if (tcp.connected()) (void)tcp.sendrecv(kTagBye, 0, nullptr, 0, nullptr, 0, 2000);  // peer proxy stopped too
+    ib_ctl_destroy(ib.ctl);  // before HCA 0's PD goes (its QP / CQ / MRs live on it)
     for (IbHca& h : ib.hcas) ib_destroy(h);
     ib.hcas.clear();
 #endif
@@ -1629,6 +1753,9 @@ Status RoceCollective::Impl::health() const {
 Status RoceCollective::Impl::ctl_sendrecv(uint32_t tag, uint64_t aux, const void* s, uint64_t sn, void* r,
                                           uint64_t rn) {
     if (session) return loopback_sendrecv(*session, rank, tag, aux, s, sn, r, rn, ctl_timeout_ms());
+#if defined(STATOR_HAS_IBVERBS)
+    if (rdma_ctl && roce::rdma_ctl_eligible(sn, rn)) return rdma_ctl_sendrecv(tag, aux, s, sn, r, rn);
+#endif
     return tcp.sendrecv(tag, aux, s, sn, r, rn, ctl_timeout_ms());
 }
 
@@ -1816,12 +1943,203 @@ Status RoceCollective::Impl::ib_connect() {
     if (!st.ok()) return st;
     for (uint32_t i = 0; i < n; ++i) {
         const int mtu = std::min({ib.hcas[i].active_mtu, static_cast<int>(remote[i].mtu), static_cast<int>(IBV_MTU_4096)});
-        st = ib_connect_qp(ib.hcas[i], remote[i], mtu);
+        st = ib_connect_qp(ib.hcas[i], ib.hcas[i].qp, ib.hcas[i].psn, remote[i], mtu);
         if (!st.ok()) return st;
         ib.remote[i] = remote[i];
         hca_names.push_back(ib.hcas[i].name);
     }
-    return tcp.barrier(tmo);  // both sides at RTS (recv rings posted) before the first RDMA write
+    st = ib_ctl_connect(tmo);
+    if (!st.ok()) return st;
+    return tcp.barrier(tmo);  // both sides at RTS (recv rings posted, control QP up) before the first RDMA write
+}
+
+// Wave G9b: the control QP on HCA 0 (after the data QPs reached RTS, before the final barrier of ib_connect). Two TCP
+// rounds that BOTH ranks always run, whatever happens locally, so the stream never desyncs:
+//   aux 0: CtlQpWire (enabled = 0 when STATOR_NO_ROCE_RDMA_CTL=1 or the local QP / MRs could not be built);
+//   aux 1: uint32 "my control QP reached RTS" (attempted only when both sides are enabled).
+// rdma_ctl = both RTS. A local failure is never an error (TCP control plane), only a TCP failure is. Called with
+// ib.hcas non-empty (ib_connect returned earlier otherwise).
+Status RoceCollective::Impl::ib_ctl_connect(uint32_t tmo) {
+    const IbHca& h0 = ib.hcas[0];
+    CtlQpWire    mine{};
+    CtlQpWire theirs{};
+    if (roce::roce_rdma_ctl_enabled()) {
+        const Status cs = ib_ctl_create(h0, ib.ctl);
+        if (cs.ok()) {
+            mine.enabled   = 1;
+            mine.qpn       = ib.ctl.qp->qp_num;
+            mine.psn       = ib.ctl.psn;
+            mine.rkey      = ib.ctl.recv_mr->rkey;
+            mine.recv_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ib.ctl.recv));
+        } else {
+            std::fprintf(stderr, "[stator] RoceCollective rank %d: RDMA control QP unavailable (%s); TCP control\n",
+                         rank, cs.message.c_str());
+            ib_ctl_destroy(ib.ctl);
+        }
+    }
+    Status st = tcp.sendrecv(kTagCtlQp, 0, &mine, sizeof(mine), &theirs, sizeof(theirs), tmo);
+    if (!st.ok()) return st;
+    uint32_t ok = 0;
+    if (mine.enabled != 0 && theirs.enabled != 0) {
+        IbWire rw = ib.remote[0];  // HCA 0's LID / GID / MTU; the control QP's own qpn / psn
+        rw.qpn    = theirs.qpn;
+        rw.psn    = theirs.psn;
+        const int mtu = std::min({h0.active_mtu, static_cast<int>(rw.mtu), static_cast<int>(IBV_MTU_4096)});
+        const Status cs = ib_connect_qp(h0, ib.ctl.qp, ib.ctl.psn, rw, mtu);
+        if (cs.ok()) {
+            ok                 = 1;
+            ib.ctl.remote_addr = theirs.recv_addr;
+            ib.ctl.remote_rkey = theirs.rkey;
+        } else {
+            std::fprintf(stderr, "[stator] RoceCollective rank %d: RDMA control QP connect failed (%s); TCP control\n",
+                         rank, cs.message.c_str());
+        }
+    }
+    uint32_t peer_ok = 0;
+    st = tcp.sendrecv(kTagCtlQp, 1, &ok, sizeof(ok), &peer_ok, sizeof(peer_ok), tmo);
+    if (!st.ok()) return st;
+    rdma_ctl = ok != 0 && peer_ok != 0;
+    if (!rdma_ctl) ib_ctl_destroy(ib.ctl);  // nothing was ever posted on it
+    return Status::Ok();
+}
+
+// Sticky failure of the RDMA control plane (caller holds ctl_mu): the TCP control connection is closed too, so every
+// later control call (any size) fails at once and the peer — spinning on RDMA, or blocked in TCP — sees the hang-up
+// instead of a timeout. fatal (completion error / timeout / peer left): the data plane is aborted as well.
+Status RoceCollective::Impl::rdma_ctl_error(Status st, bool fatal) {
+    rdma_ctl = false;
+    tcp.close();
+    if (fatal && !stop.load(std::memory_order_acquire)) fail("RDMA control: " + st.message);
+    return st;
+}
+
+// Wave G9b small control exchange over the control QP (caller holds ctl_mu; rdma_ctl and both payloads <=
+// kRoceCtlSmallMax — the same routing decision on both ranks). Slot-reuse proof: see RoceCtlSlot (header). Wait
+// policy: kIbCtlHotSpin of back-to-back polls, then 50 us sleeps (an idle TP worker waiting for the next command burns
+// ~1% of a core), checking stop / deadline / TCP peer liveness (while the peer's frame is missing) on every sleep.
+// The local send CQE is always reaped before returning (so the send slot and the SQ are free for the next call).
+Status RoceCollective::Impl::rdma_ctl_sendrecv(uint32_t tag, uint64_t aux, const void* s, uint64_t sn, void* r,
+                                               uint64_t rn) {
+    IbCtl&         c    = ib.ctl;
+    const uint64_t seq  = ++c.seq;
+    const uint32_t slot = static_cast<uint32_t>(seq & (roce::kRoceCtlSlots - 1u));
+
+    roce::RoceCtlSlot& out = c.send[slot];
+    out.head_seq = seq;
+    out.magic    = kFrameMagic;
+    out.tag      = tag;
+    out.aux      = aux;
+    out.bytes    = sn;
+    if (sn > 0) std::memcpy(out.payload, s, static_cast<size_t>(sn));
+    out.tail_seq = seq;
+
+    ibv_sge sge;
+    std::memset(&sge, 0, sizeof(sge));
+    sge.addr   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&out));
+    sge.length = static_cast<uint32_t>(roce::kRoceCtlWriteBytes);
+    sge.lkey   = c.send_mr->lkey;
+    ibv_send_wr wr;
+    std::memset(&wr, 0, sizeof(wr));
+    wr.wr_id               = seq;
+    wr.sg_list             = &sge;
+    wr.num_sge             = 1;
+    wr.opcode              = IBV_WR_RDMA_WRITE;
+    wr.send_flags          = IBV_SEND_SIGNALED;
+    wr.wr.rdma.remote_addr = c.remote_addr + static_cast<uint64_t>(slot) * sizeof(roce::RoceCtlSlot);
+    wr.wr.rdma.rkey        = c.remote_rkey;
+    ibv_send_wr* bad = nullptr;
+    const int    prc = ibv_post_send(c.qp, &wr, &bad);  // includes the store -> DMA barrier for `out`
+    if (prc != 0) return rdma_ctl_error(ib_err(ib.hcas[0], "ibv_post_send(ctl)", prc), true);
+
+    const roce::RoceCtlSlot& in       = c.recv[slot];
+    const auto               start    = Clock::now();
+    const auto               hot_end  = start + kIbCtlHotSpin;
+    const auto               deadline = start + std::chrono::milliseconds(ctl_timeout_ms());
+    bool                     sent     = false;
+    bool                     arrived  = false;
+    bool                     hot      = true;
+    uint32_t                 polls    = 0;
+    for (;;) {
+        if (!sent) {
+            ibv_wc    wc;
+            const int k = ibv_poll_cq(c.cq, 1, &wc);
+            if (k < 0) {
+                return rdma_ctl_error(Status::Err(ErrorCode::IoError, ib.hcas[0].name + ": ibv_poll_cq(ctl) failed"),
+                                      true);
+            }
+            if (k == 1) {
+                if (wc.status != IBV_WC_SUCCESS) {
+                    return rdma_ctl_error(
+                        Status::Err(ErrorCode::IoError, ib.hcas[0].name + ": control write completion error " +
+                                                            ibv_wc_status_str(wc.status) + " (vendor_err " +
+                                                            std::to_string(wc.vendor_err) + ") at ctl seq " +
+                                                            std::to_string(seq)),
+                        true);
+                }
+                if (wc.opcode != IBV_WC_RDMA_WRITE || wc.wr_id != seq) {
+                    return rdma_ctl_error(Status::Err(ErrorCode::IoError, ib.hcas[0].name +
+                                                                              ": unexpected control completion (wr_id " +
+                                                                              std::to_string(wc.wr_id) + ", ctl seq " +
+                                                                              std::to_string(seq) + ")"),
+                                          true);
+                }
+                sent = true;
+            }
+        }
+        if (!arrived) arrived = __atomic_load_n(&in.tail_seq, __ATOMIC_ACQUIRE) == seq;
+        if (sent && arrived) break;
+        if (hot) {
+            cpu_relax();
+            if ((++polls & 255u) != 0u) continue;
+            const auto now = Clock::now();
+            if (now < hot_end && now < deadline) continue;
+            hot = false;
+        }
+        if (stop.load(std::memory_order_acquire)) {
+            return rdma_ctl_error(Status::Err(ErrorCode::Cancelled, "RDMA control exchange: shutting down"), false);
+        }
+        if (Clock::now() >= deadline) {
+            return rdma_ctl_error(Status::Err(ErrorCode::IoError, "RDMA control exchange timed out at ctl seq " +
+                                                                      std::to_string(seq) + (sent ? "" : " (send)") +
+                                                                      (arrived ? "" : " (peer frame)")),
+                                  true);
+        }
+        // Peer liveness, only while its frame k is still missing: once frame k landed, the peer may legitimately have
+        // returned and moved on to a > 4 KiB (TCP) control frame or its teardown Bye. The peer sends no TCP byte after
+        // call k - 1 before its write k landed here, so TCP activity with tail_seq still old (re-read over a short
+        // grace window: the RC ACK may precede host visibility of the placement) means the peer really left.
+        if (!arrived && tcp.peer_signaled()) {
+            const auto grace_end = Clock::now() + kIbCtlPeerGrace;
+            while (!arrived && Clock::now() < grace_end) {
+                arrived = __atomic_load_n(&in.tail_seq, __ATOMIC_ACQUIRE) == seq;
+                cpu_relax();
+            }
+            if (!arrived) {
+                return rdma_ctl_error(Status::Err(ErrorCode::IoError, "RDMA control exchange: peer left (TCP control "
+                                                                      "connection closed / active) at ctl seq " +
+                                                                          std::to_string(seq)),
+                                      true);
+            }
+            continue;  // frame k is here: keep reaping the local send CQE (deadline-bounded)
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+
+    // tail_seq == seq: the whole 4136 B write landed (in-order placement of one RC write). head_seq is the first
+    // word of the same write — a mismatch means the platform reorders placement (relaxed ordering): fail loudly.
+    const uint64_t head = __atomic_load_n(&in.head_seq, __ATOMIC_ACQUIRE);
+    if (head != seq) {
+        return rdma_ctl_error(Status::Err(ErrorCode::IoError, "RDMA control slot torn at ctl seq " +
+                                                                  std::to_string(seq) + " (head_seq " +
+                                                                  std::to_string(head) + "); set "
+                                                                  "STATOR_NO_ROCE_RDMA_CTL=1"),
+                              true);
+    }
+    const FrameHeader theirs{in.magic, in.tag, in.aux, in.bytes};
+    const Status      st = roce::check_peer_header(theirs, tag, aux, rn);
+    if (!st.ok()) return rdma_ctl_error(st, false);  // peer out of step: like TCP (closes, no data-plane abort)
+    if (rn > 0) std::memcpy(r, in.payload, static_cast<size_t>(rn));
+    return Status::Ok();
 }
 
 // Polls HCA i once and accounts its completions against `seq` (got[i]: peer recv CQEs of seq). Recv CQEs of seq + 1
@@ -2019,8 +2337,9 @@ Status RoceCollective::create(const RoceConfig& cfg, const roce::RoceOptions& op
     if (!cfg.loopback) {
         impl->proxy_cpu = proxy_cpu_choice(cfg.rank);  // IB plane only (see proxy_main)
         impl->r3_pipe   = roce::roce_r3_pipe_enabled();  // Wave G5c, read once (STATOR_NO_ROCE_R3_PIPE=1: legacy R3)
-        std::fprintf(stderr, "[stator] RoceCollective rank %d: %zu HCA(s), proxy_cpu=%d, r3_pipe=%d\n", cfg.rank,
-                     impl->hca_names.size(), impl->proxy_cpu, impl->r3_pipe ? 1 : 0);
+        std::fprintf(stderr, "[stator] RoceCollective rank %d: %zu HCA(s), proxy_cpu=%d, r3_pipe=%d, rdma_ctl=%d\n",
+                     cfg.rank, impl->hca_names.size(), impl->proxy_cpu, impl->r3_pipe ? 1 : 0,
+                     impl->rdma_ctl ? 1 : 0);
     }
     try {
         Impl* raw   = impl.get();
