@@ -8,7 +8,9 @@
 //     N % 8 != 0, K 64 .. 9984, R 1 .. 64, T 1 / 2, edge rows: zero / BF16-subnormal / huge / non-finite).
 //   * mg_verify_mxf4_qkvg BITWISE == 4 x prefill GEMM (BF16), incl. segment n not multiples of 32 and the MG TP=2
 //     q / k / v / gate shape.
-//   * mg_verify_mxf4_gate_up_swiglu BITWISE == prefill GEMM(gate, BF16) + prefill GEMM(up, BF16) + mg_swiglu_exact.
+//   * mg_verify_mxf4_gate_up_swiglu BITWISE == prefill GEMM(gate, BF16) + prefill GEMM(up, BF16) + mg_swiglu_exact
+//     (BNW 32 / 16 columns per CTA; fixed shapes incl. the TP=2 9984 x 6656 one, plus a randomized sweep over R 1..64
+//     x T 1 / 2 with partial / odd N, partial last k-groups and odd / padded ldo).
 //   * mg_verify_mxf4_lm_head_argmax ids + value bits == prefill GEMM(F32) + mg_argmax_exact (vocab % 64 != 0,
 //     duplicated weight rows => exact ties, all-NaN row, zero row, negative scalar_scale (-0 logits), vocab_offset).
 //   * strict rows-exact: rows of R = 1 / 16 / 31 / 64 calls (each on its own quantized prefix) are memcmp-identical
@@ -16,7 +18,7 @@
 //   * argument guards (nothing written on rejection), kernel resource audit (27 distinct kernels, localSizeBytes == 0,
 //     static SMEM <= 48 KiB), occupancy report (every (op, BM, T) incl. qkvg's own BM 32 warp-ring kernel).
 //   * micro-benchmark (skip with --no-bench): every MG-1.5 TP=2 verify shape (qkvg, o_proj, gate_up_swiglu, mlp_down,
-//     lm_head + argmax) x T {1, 2} x R {1, 16, 31, 64}: verify launcher vs prefill MXF4 GEMM(s) on the same quantized
+//     lm_head + argmax) x T {1, 2} x R {1, 16, 31, 32, 64}: verify launcher vs prefill MXF4 GEMM(s) on the same quantized
 //     activations vs the W4A16 fused decode kernels (mg_decode_fused_mma.hpp); plus the activation quantizer. Weights
 //     are rotated over >= 64 MiB of copies so L2 never holds them. Each shape is also checked BITWISE at R = 31.
 //
@@ -200,9 +202,15 @@ void test_cpu() {
     const uint32_t oproj = mg_verify_mxf4_ctas(kMgHiddenSize, MgVerifyMxf4Op::Store);
     const uint32_t gu    = mg_verify_mxf4_ctas(kMgInterSize / 2u, MgVerifyMxf4Op::GateUpSwiglu);
     const uint32_t lm    = mg_verify_mxf4_ctas(kMgVocabSize / 2u, MgVerifyMxf4Op::LmHeadArgmax);
-    report(qkvg == 136u && oproj == 208u && gu == 312u && lm == 1579u,
-           "TP=2 CTA counts: qkvg %u (136), o_proj/down %u (208), gate_up %u (312), lm_head %u (1579)", qkvg, oproj,
-           gu, lm);
+    report(qkvg == 136u && oproj == 208u && gu == 624u && lm == 1579u,
+           "TP=2 CTA counts: qkvg %u (136), o_proj/down %u (208), gate_up %u (624 = 13 x 48), lm_head %u (1579)", qkvg,
+           oproj, gu, lm);
+    report(mg_verify_mxf4_bnw(MgVerifyMxf4Op::GateUpSwiglu) == 32u &&
+               mg_verify_mxf4_out_cols(MgVerifyMxf4Op::GateUpSwiglu) == 16u &&
+               mg_verify_mxf4_bnw(MgVerifyMxf4Op::Store) == 32u && mg_verify_mxf4_bnw(MgVerifyMxf4Op::Qkvg) == 32u &&
+               mg_verify_mxf4_bnw(MgVerifyMxf4Op::LmHeadArgmax) == 64u &&
+               mg_verify_mxf4_out_cols(MgVerifyMxf4Op::LmHeadArgmax) == 64u,
+           "tile widths: gate_up BNW 32 (16 gate + 16 up rows) / 16 columns, linear / qkvg 32, lm_head 64");
     bool resident = true;
     for (uint32_t bnw = 32; bnw <= 64; bnw *= 2) {
         const uint32_t smem = mg_verify_mxf4_smem_bytes(bnw);
@@ -213,28 +221,35 @@ void test_cpu() {
                     mg_verify_mxf4_warp_stage_bytes(bnw), mg_verify_mxf4_stages(bnw), smem, mc);
     }
     report(resident, "every warp-ring tile: static SMEM <= 48 KiB, min CTAs x (SMEM + 1 KiB) <= 100 KiB, >= 3 CTAs / SM");
-    // Schedule routing (Wave G3c / G4b): BM 16 warp ring, BM 64 CTA ring; BM 32: CTA ring for linear (T 1 / 2) only,
-    // warp ring for qkvg / gate_up / lm_head T 1 / lm_head T 2.
+    // Schedule routing (Wave G8b): BM 16 warp ring, BM 64 CTA ring; BM 32: CTA ring for linear and gate_up (T 1 / 2),
+    // warp ring for qkvg / lm_head (T 1 / 2).
     using Op = MgVerifyMxf4Op;
-    bool route = kMgVerifyMxf4Bm32CtaMask == 0x03u;
+    bool route = kMgVerifyMxf4Bm32CtaMask == 0x0Fu;
     for (Op op : {Op::Store, Op::GateUpSwiglu, Op::LmHeadArgmax, Op::Qkvg}) {
         for (uint32_t T = 1; T <= 2; ++T) {
-            const bool want32 = op == Op::Store;
+            const bool want32 = op == Op::Store || op == Op::GateUpSwiglu;
             route = route && !mg_verify_mxf4_cta_ring(op, 16u, T) && mg_verify_mxf4_cta_ring(op, 64u, T) &&
                     mg_verify_mxf4_cta_ring(op, 32u, T) == want32;
         }
     }
-    report(route, "schedule routing: BM 16 warp / BM 64 CTA ring; BM 32 CTA ring = linear T1+T2 only");
+    report(route, "schedule routing: BM 16 warp / BM 64 CTA ring; BM 32 CTA ring = linear + gate_up T1+T2");
     const uint32_t o32t1 = mg_verify_mxf4_min_ctas(Op::Store, 32u, 1u), o32t2 = mg_verify_mxf4_min_ctas(Op::Store, 32u, 2u);
+    const uint32_t g32t1 = mg_verify_mxf4_min_ctas(Op::GateUpSwiglu, 32u, 1u);
+    const uint32_t g32t2 = mg_verify_mxf4_min_ctas(Op::GateUpSwiglu, 32u, 2u);
     const uint32_t l32t1 = mg_verify_mxf4_min_ctas(Op::LmHeadArgmax, 32u, 1u);
     const uint32_t q32t2 = mg_verify_mxf4_min_ctas(Op::Qkvg, 32u, 2u);
-    report(o32t1 == 5u && o32t2 == 3u && l32t1 == 3u && q32t2 == 5u &&
+    report(o32t1 == 5u && o32t2 == 3u && g32t1 == 5u && g32t2 == 3u && l32t1 == 3u && q32t2 == 5u &&
                mg_verify_mxf4_smem_bytes(Op::Store, 32u, 1u) == 19456u &&
+               mg_verify_mxf4_smem_bytes(Op::GateUpSwiglu, 32u, 1u) == 19456u &&
+               mg_verify_mxf4_smem_bytes(Op::GateUpSwiglu, 32u, 2u) == 29696u &&
+               mg_verify_mxf4_smem_bytes(Op::GateUpSwiglu, 16u, 1u) == mg_verify_mxf4_smem_bytes(32u) &&
+               mg_verify_mxf4_min_ctas(Op::GateUpSwiglu, 16u, 2u) == 5u &&
                mg_verify_mxf4_smem_bytes(Op::LmHeadArgmax, 32u, 1u) == mg_verify_mxf4_smem_bytes(64u) &&
                mg_verify_mxf4_smem_bytes(Op::LmHeadArgmax, 32u, 2u) == mg_verify_mxf4_smem_bytes(64u) &&
                mg_verify_mxf4_smem_bytes(Op::Qkvg, 32u, 1u) == mg_verify_mxf4_smem_bytes(32u),
-           "BM 32 residency: linear T1 %u (5) / T2 %u (3) CTAs / SM, lm_head T1 %u (3), qkvg T2 %u (5)", o32t1, o32t2,
-           l32t1, q32t2);
+           "BM 32 residency: linear T1 %u (5) / T2 %u (3), gate_up T1 %u (5, 19456 B) / T2 %u (3, 29696 B) CTAs / SM, "
+           "lm_head T1 %u (3), qkvg T2 %u (5); gate_up BM 16 warp ring 18432 B / 5",
+           o32t1, o32t2, g32t1, g32t2, l32t1, q32t2);
     report(mg_verify_mxf4_groups(64) == 1u && mg_verify_mxf4_groups(256) == 1u && mg_verify_mxf4_groups(320) == 2u &&
                mg_verify_mxf4_groups(kMgHiddenSize) == 26u && mg_verify_mxf4_groups(kMgInterSize / 2u) == 39u,
            "weight groups (4 k-tiles = 128 B per row)");
@@ -304,12 +319,14 @@ void test_qkvg(uint32_t R, uint32_t nq, uint32_t nk, uint32_t nv, uint32_t ng, u
            "qkvg R %2u [%u|%u|%u|%u] K %u T%u == 4 x prefill gemm (bitwise)", R, nq, nk, nv, ng, K, T);
 }
 
-void test_gate_up(uint32_t R, uint32_t N, uint32_t K, uint32_t T, uint32_t ldo_pad, bool nonfinite) {
+// One gate_up case: false => a launcher / CUDA error (already reported); else *ok = bitwise == gemm + gemm +
+// mg_swiglu_exact on columns [0, N) AND the ldo gap [N, ldo) untouched.
+bool gate_up_case(uint32_t R, uint32_t N, uint32_t K, uint32_t T, uint32_t ldo_pad, bool nonfinite, bool* ok) {
     HW             wgt(N, K, 0.9f), wup(N, K, 0.6f);
     DBuf<uint16_t> x(size_t(R) * K);
     fill_x(x.p, R, K, true, nonfinite);
     QRows q(R, K);
-    if (!q.quant(x.p, R, K, T)) return;
+    if (!q.quant(x.p, R, K, T)) return false;
     const uint32_t ldo = N + ldo_pad;
     DBuf<uint16_t> gb(size_t(R) * N), ub(size_t(R) * N), ref(size_t(R) * N), out(size_t(R) * ldo);
     out.canary();
@@ -317,14 +334,54 @@ void test_gate_up(uint32_t R, uint32_t N, uint32_t K, uint32_t T, uint32_t ldo_p
                 st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, q.a, wup.v, ub.p, DType::BF16), "gemm up") &&
                 st_ok(mg_swiglu_exact(g_s, gb.p, ub.p, ref.p, R, N), "swiglu exact") &&
                 st_ok(mg_verify_mxf4_gate_up_swiglu(g_s, q.a, wgt.v, wup.v, out.p, ldo), "verify gate_up");
-    if (!good || !sync_ok("gate_up")) return;
+    if (!good || !sync_ok("gate_up")) return false;
     bool eq = true, gap = true;
     for (uint32_t r = 0; r < R; ++r) {
         eq = eq && same(ref.p + size_t(r) * N, out.p + size_t(r) * ldo, size_t(N) * 2u);
         for (uint32_t c = N; c < ldo; ++c) gap = gap && out.p[size_t(r) * ldo + c] == 0xA5A5u;
     }
-    report(eq && gap, "gate_up_swiglu R %2u N %u K %u T%u ldo+%u%s == gemm + gemm + mg_swiglu_exact (bitwise)", R, N, K,
-           T, ldo_pad, nonfinite ? " +nonfinite" : "");
+    *ok = eq && gap;
+    return true;
+}
+
+void test_gate_up(uint32_t R, uint32_t N, uint32_t K, uint32_t T, uint32_t ldo_pad, bool nonfinite) {
+    bool ok = false;
+    if (!gate_up_case(R, N, K, T, ldo_pad, nonfinite, &ok)) return;
+    report(ok, "gate_up_swiglu R %2u N %u K %u T%u ldo+%u%s == gemm + gemm + mg_swiglu_exact (bitwise)", R, N, K, T,
+           ldo_pad, nonfinite ? " +nonfinite" : "");
+}
+
+// Randomized gate_up property (Wave G8b BNW 32: 16 columns / CTA; BM 16 warp ring, BM 32 / 64 CTA ring): every
+// R = 1..64 once per T, each with a random N (partial last CTA: N % 16 != 0, mostly odd => N % 2 != 0 and a lone last
+// column; plus edge widths 1 / 2 / 7 / 8 / 15 / 16 / 17 / 24 / 31 / 33 / 1000 / 1001), random K = 64 nk with nk 1..11
+// (odd nk and nk % 4 != 0 => partial last group on both rings), random ldo pad 0 / 1 / 3 / 6 (odd ldo => out_pair 0:
+// scalar stores), edge rows (+ non-finite rows for 1 / 3 of the cases). Deterministic (g_rng).
+void test_gate_up_random(uint32_t T) {
+    static const uint32_t kEdgeN[] = {1u, 2u, 7u, 8u, 15u, 16u, 17u, 24u, 31u, 33u, 1000u, 1001u};
+    static const uint32_t kPad[]   = {0u, 1u, 3u, 6u};
+    constexpr uint32_t    kNEdge   = sizeof(kEdgeN) / sizeof(kEdgeN[0]);
+    uint32_t              ran = 0, pass = 0, odd_n = 0, odd_ldo = 0;
+    char                  first_fail[128] = "none";
+    for (uint32_t R = 1; R <= kMgVerifyMxf4MaxRows; ++R) {
+        const uint32_t N   = g_rng.below(3) == 0u ? kEdgeN[g_rng.below(kNEdge)] : 1u + 2u * g_rng.below(700u);
+        const uint32_t K   = 64u * (1u + g_rng.below(11u));
+        const uint32_t pad = kPad[g_rng.below(4u)];
+        const bool     nf  = g_rng.below(3) == 0u;
+        bool           ok  = false;
+        if (!gate_up_case(R, N, K, T, pad, nf, &ok)) return;
+        ++ran;
+        odd_n += (N & 1u) != 0u ? 1u : 0u;
+        odd_ldo += ((N + pad) & 1u) != 0u ? 1u : 0u;
+        if (ok) {
+            ++pass;
+        } else if (pass + 1u == ran) {  // first failure only
+            std::snprintf(first_fail, sizeof(first_fail), "R %u N %u K %u ldo+%u%s", R, N, K, pad, nf ? " +nonfinite" : "");
+        }
+    }
+    report(ran == kMgVerifyMxf4MaxRows && pass == ran,
+           "gate_up_swiglu randomized T%u: R 1..64 x random partial / odd N (%u odd), K 64..704, ldo pad 0/1/3/6 (%u odd "
+           "ldo): %u / %u bitwise == gemm + gemm + mg_swiglu_exact (first failure: %s)",
+           T, odd_n, odd_ldo, pass, ran, first_fail);
 }
 
 void test_lm_head(uint32_t R, uint32_t N, uint32_t K, uint32_t T, float ss, int32_t vocab_offset) {
@@ -582,7 +639,7 @@ void bench_shape(Shape sh, Timer& tm) {
     uint16_t* const rb[4] = {r16.p, r16.p + 64 * 2048, r16.p + 64 * (2048 + 128), r16.p + 64 * (2048 + 256)};
 
     for (uint32_t T = 1; T <= 2; ++T) {
-        for (uint32_t R : {1u, 16u, 31u, 64u}) {
+        for (uint32_t R : {1u, 16u, 31u, 32u, 64u}) {
             if (!q.quant(x.p, R, K, T) || !sync_ok("bench quant")) return;
             const MgMxf4Rows a = q.a;
             Status           st = Status::Ok();
@@ -731,7 +788,12 @@ int main(int argc, char** argv) {
     section("gate_up_swiglu == 2 x prefill GEMM + mg_swiglu_exact (bitwise)");
     for (uint32_t T = 1; T <= 2; ++T) {
         for (uint32_t R : {1u, 16u, 31u, 64u}) test_gate_up(R, 1000, 1024, T, R == 31u ? 6u : 0u, R >= 16u);
-        test_gate_up(17, 9984, 256, T, 0, false);  // TP=2 I_local columns
+        test_gate_up(17, 9984, 256, T, 0, false);   // TP=2 I_local columns (BM 32 CTA ring, 624 CTAs)
+        test_gate_up(32, 9984, 6656, T, 0, false);  // TP=2 gate_up shape at R 32 (BM 32 CTA ring, nk 104)
+        test_gate_up(20, 1001, 320, T, 1, true);    // BM 32 CTA ring: odd N, odd nk (partial group), odd ldo
+        test_gate_up(5, 1001, 320, T, 1, true);     // BM 16 warp ring: odd N, nk % 4 != 0, odd ldo
+        test_gate_up(40, 17, 64, T, 3, true);       // BM 64 CTA ring: 2 CTAs (16 + 1 column), nk 1
+        test_gate_up_random(T);
     }
 
     section("lm_head + argmax == prefill GEMM F32 + mg_argmax_exact (ids + value bits)");
