@@ -1280,6 +1280,9 @@ struct RoceCollective::Impl {
     // Device-memory word for the multi-CTA stage ticket (GPU-only atomics stay in device memory; never on mapped host
     // memory). nullptr -> the v24 pipeline is unavailable and every payload takes the single-CTA kernel.
     uint32_t*           ticket_dev  = nullptr;
+    // Compute-capability major of the current device, queried ONCE in alloc_staging (0: unknown / no device). Gates the
+    // fused MXF4 res_norm (sm_120+ E2M1 cvt) without any per-call device query.
+    int                 cc_major    = 0;
 
     roce::TcpControl                 tcp;      // control plane (IB path)
     std::shared_ptr<LoopbackSession> session;  // control + data plane (loopback)
@@ -1409,6 +1412,13 @@ Status RoceCollective::Impl::alloc_staging() {
             }
         }
         if (ticket_dev == nullptr) (void)cudaGetLastError();
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+            cc_major = major;
+        } else {
+            (void)cudaGetLastError();  // unknown CC: the fused MXF4 res_norm reports Unsupported
+        }
     }
 #endif
     return Status::Ok();
@@ -1801,7 +1811,8 @@ std::string RoceCollective::last_error() const {
 }
 
 Status RoceCollective::submit(uint32_t op, const BufferView& src, const BufferView& dst, size_t count,
-                              CudaStream& stream, const roce::RoceHcParams* hc, const roce::RoceResNormParams* rn) {
+                              CudaStream& stream, const roce::RoceHcParams* hc, const roce::RoceResNormParams* rn,
+                              const roce::RoceResNormMxf4Params* mx) {
     const char* what = (op == roce::kRoceOpSumF32)        ? "all_reduce_f32"
                        : (op == roce::kRoceOpSumBF16)     ? "all_reduce_bf16"
                        : (op == roce::kRoceOpHcWriteBF16) ? "all_reduce_bf16_hc_write"
@@ -1812,6 +1823,10 @@ Status RoceCollective::submit(uint32_t op, const BufferView& src, const BufferVi
     }
     if ((op == roce::kRoceOpResNormBF16) != (rn != nullptr)) {
         return Status::Err(ErrorCode::InvalidArgument, std::string(what) + ": res_norm parameters mismatch");
+    }
+    const bool mx_on = mx != nullptr && mx->terms != 0u;
+    if (mx_on && op != roce::kRoceOpResNormBF16) {
+        return Status::Err(ErrorCode::InvalidArgument, std::string(what) + ": mxf4 parameters mismatch");
     }
     const uint64_t elem     = roce::op_elem_bytes(op);
     const uint64_t out_mult = (op == roce::kRoceOpGatherBF16) ? 2 : 1;
@@ -1858,9 +1873,12 @@ Status RoceCollective::submit(uint32_t op, const BufferView& src, const BufferVi
     p.fast = (impl_->ticket_dev != nullptr && roce::roce_v24_fast_enabled()) ? 1u : 0u;
     if (hc != nullptr) p.hc = *hc;
 #if STATOR_HAS_CUDA
-    return roce::launch_roce_collective(p, stream.raw_stream(), rn);
+    return roce::launch_roce_collective(p, stream.raw_stream(), rn, mx_on ? mx : nullptr);
 #else
     (void)stream;
+    if (mx_on) {  // never reached through all_reduce_bf16_res_norm (Unsupported earlier); no host MXF4 emulation
+        return Status::Err(ErrorCode::Unsupported, std::string(what) + ": fused MXF4 needs a CUDA build");
+    }
     return host_collective(p, rn);
 #endif
 }
@@ -1879,6 +1897,13 @@ bool add_u64(uint64_t a, uint64_t b, uint64_t* out) noexcept {
 }
 
 bool ranges_overlap(uint64_t a, uint64_t an, uint64_t b, uint64_t bn) noexcept { return a < b + bn && b < a + an; }
+
+// a * b with overflow detection.
+bool mul_u64(uint64_t a, uint64_t b, uint64_t* out) noexcept {
+    if (a != 0 && b > UINT64_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
 
 } // namespace
 
@@ -1974,15 +1999,30 @@ Status RoceCollective::all_reduce_bf16_res_norm(const BufferView& y, const Colle
         return Status::Err(ErrorCode::Unsupported,
                            what + ": rows * d_model * 2 exceeds one staging slot (use the unfused pair)");
     }
-    const bool has_next = rn.next_w.valid();
+    // Pairing (Wave G2a): x_out => next_w; next_w => x_out or mxf4; mxf4 => next_w; x_discard => mxf4. Without mxf4
+    // this is exactly the legacy "next_w and x_out both set or both empty" rule. x_out is written iff it is valid and
+    // not discarded (an ignored x_out is not validated further).
+    const CollectiveMxf4Out& mo       = rn.mxf4;
+    const bool               mx_on    = mo.terms != 0;
+    const bool               has_next = rn.next_w.valid();
+    const bool               has_x    = rn.x_out.valid() && !(mx_on && rn.x_discard);
     if (!y.valid() || !rn.post_w.valid() || !rn.h_inout.valid()) {
         return Status::Err(ErrorCode::InvalidArgument, what + ": invalid buffer");
     }
-    if (has_next != rn.x_out.valid()) {
-        return Status::Err(ErrorCode::InvalidArgument, what + ": next_w and x_out must both be set or both be empty");
+    if (rn.x_discard && !mx_on) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": x_discard requires mxf4 (terms 1 or 2)");
+    }
+    if (rn.x_out.valid() && !has_next) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": x_out requires next_w");
+    }
+    if (has_next && !has_x && !mx_on) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": next_w requires x_out (or mxf4)");
+    }
+    if (mx_on && !has_next) {
+        return Status::Err(ErrorCode::InvalidArgument, what + ": mxf4 quantizes the next-norm output (needs next_w)");
     }
     if (y.dev_addr % 2 != 0 || rn.post_w.dev_addr % 2 != 0 || rn.h_inout.dev_addr % 2 != 0 ||
-        (has_next && (rn.next_w.dev_addr % 2 != 0 || rn.x_out.dev_addr % 2 != 0))) {
+        (has_next && rn.next_w.dev_addr % 2 != 0) || (has_x && rn.x_out.dev_addr % 2 != 0)) {
         return Status::Err(ErrorCode::InvalidArgument, what + ": buffer not BF16-aligned");
     }
     if (y.size < nbytes) return Status::Err(ErrorCode::InvalidArgument, what + ": y smaller than rows * d_model");
@@ -1993,7 +2033,7 @@ Status RoceCollective::all_reduce_bf16_res_norm(const BufferView& y, const Colle
     if (has_next && rn.next_w.size < wbytes) {
         return Status::Err(ErrorCode::InvalidArgument, what + ": next_w smaller than d_model");
     }
-    if (has_next && rn.x_out.size < nbytes) {
+    if (has_x && rn.x_out.size < nbytes) {
         return Status::Err(ErrorCode::InvalidArgument, what + ": x_out smaller than rows * d_model");
     }
     // h_inout is read-modify-written and x_out written row-wise while y (and the weights) are read: any aliasing would
@@ -2005,18 +2045,103 @@ Status RoceCollective::all_reduce_bf16_res_norm(const BufferView& y, const Colle
     bool           overlap   = ranges_overlap(ya, nbytes, ha, nbytes) || ranges_overlap(ha, nbytes, pa, wbytes) ||
                        (y_written && ranges_overlap(ya, nbytes, pa, wbytes));
     if (has_next) {
+        overlap = overlap || ranges_overlap(ha, nbytes, na, wbytes) ||
+                  (y_written && ranges_overlap(ya, nbytes, na, wbytes));
+    }
+    if (has_x) {
         overlap = overlap || ranges_overlap(ya, nbytes, xa, nbytes) || ranges_overlap(ha, nbytes, xa, nbytes) ||
-                  ranges_overlap(ha, nbytes, na, wbytes) || ranges_overlap(xa, nbytes, pa, wbytes) ||
-                  ranges_overlap(xa, nbytes, na, wbytes) || (y_written && ranges_overlap(ya, nbytes, na, wbytes));
+                  ranges_overlap(xa, nbytes, pa, wbytes) || (has_next && ranges_overlap(xa, nbytes, na, wbytes));
     }
     if (overlap) {
         return Status::Err(ErrorCode::InvalidArgument, what + ": y / h_inout / x_out / weight buffers overlap");
     }
+
+    // Optional fused MXF4 (Wave G2a): structural checks (InvalidArgument) first, then the capability gate
+    // (Unsupported: host-fallback build or CC < 12.0, so callers fall back to the unfused pair). One-sided safe.
+    roce::RoceResNormMxf4Params mp;
+    if (mx_on) {
+        const uint64_t T       = mo.terms;
+        const uint64_t rp_rows = mo.rows_padded;
+        if (mo.terms != 1 && mo.terms != 2) {
+            return Status::Err(ErrorCode::InvalidArgument, what + ": mxf4.terms must be 0 (off), 1 or 2");
+        }
+        if (dm % 64 != 0) {
+            return Status::Err(ErrorCode::InvalidArgument, what + ": mxf4 needs d_model % 64 == 0");
+        }
+        if (mo.q_out == nullptr || mo.s_out == nullptr || mo.row_scale_out == nullptr) {
+            return Status::Err(ErrorCode::InvalidArgument, what + ": mxf4 q_out / s_out / row_scale_out must be set");
+        }
+        const uint64_t qa = reinterpret_cast<uintptr_t>(mo.q_out);
+        const uint64_t sa = reinterpret_cast<uintptr_t>(mo.s_out);
+        const uint64_t ra = reinterpret_cast<uintptr_t>(mo.row_scale_out);
+        if (qa % 16 != 0 || sa % 4 != 0 || ra % 4 != 0) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               what + ": mxf4 q_out must be 16 B aligned, s_out / row_scale_out 4 B aligned");
+        }
+        if (rp_rows < rn.rows || rp_rows % 128 != 0) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               what + ": mxf4 rows_padded must be >= rows and a multiple of 128");
+        }
+        if (mo.q_row_bytes % 16 != 0 || mo.q_row_bytes < T * (dm / 2)) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               what + ": mxf4 q_row_bytes must be a multiple of 16 and >= terms * d_model / 2");
+        }
+        if (mo.s_term_bytes % 4 != 0 || mo.s_term_bytes < rp_rows * 4) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               what + ": mxf4 s_term_bytes must be a multiple of 4 and >= rows_padded * 4");
+        }
+        uint64_t s_kt_min = 0;
+        if (mo.s_kt_bytes % 4 != 0 || !mul_u64(T, mo.s_term_bytes, &s_kt_min) || mo.s_kt_bytes < s_kt_min) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               what + ": mxf4 s_kt_bytes must be a multiple of 4 and >= terms * s_term_bytes");
+        }
+        // Written extents: q rows_padded x q_row_bytes; s up to the last word of (kt = nkt - 1, t = T - 1, slot <
+        // rows_padded); row_scale rows_padded x 4. None may overlap each other or any res_norm buffer (y is read by
+        // other CTAs while these are written).
+        const uint64_t nkt   = dm / 64;
+        uint64_t       q_ext = 0, s_a = 0, s_b = 0, s_ext = 0;
+        if (!mul_u64(rp_rows, mo.q_row_bytes, &q_ext) || !mul_u64(nkt - 1, mo.s_kt_bytes, &s_a) ||
+            !mul_u64(T - 1, mo.s_term_bytes, &s_b) || !add_u64(s_a, s_b, &s_ext) ||
+            !add_u64(s_ext, rp_rows * 4, &s_ext) || qa > UINT64_MAX - q_ext || sa > UINT64_MAX - s_ext ||
+            ra > UINT64_MAX - rp_rows * 4) {
+            return Status::Err(ErrorCode::InvalidArgument, what + ": mxf4 extents overflow the address space");
+        }
+        const uint64_t r_ext = rp_rows * 4;
+        bool           mo_ov = ranges_overlap(qa, q_ext, sa, s_ext) || ranges_overlap(qa, q_ext, ra, r_ext) ||
+                     ranges_overlap(sa, s_ext, ra, r_ext);
+        const uint64_t outs[3][2] = {{qa, q_ext}, {sa, s_ext}, {ra, r_ext}};
+        for (const auto& o : outs) {
+            mo_ov = mo_ov || ranges_overlap(o[0], o[1], ya, nbytes) || ranges_overlap(o[0], o[1], ha, nbytes) ||
+                    ranges_overlap(o[0], o[1], pa, wbytes) || ranges_overlap(o[0], o[1], na, wbytes) ||
+                    (has_x && ranges_overlap(o[0], o[1], xa, nbytes));
+        }
+        if (mo_ov) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               what + ": mxf4 q_out / s_out / row_scale_out overlap each other or a res_norm buffer");
+        }
+#if STATOR_HAS_CUDA
+        if (impl_->cc_major < 12) {
+            return Status::Err(ErrorCode::Unsupported,
+                               what + ": fused MXF4 needs a CC >= 12.0 device (sm_120+ E2M1 cvt); use the pair");
+        }
+#else
+        return Status::Err(ErrorCode::Unsupported, what + ": fused MXF4 needs a CUDA build (use the unfused pair)");
+#endif
+        mp.q           = mo.q_out;
+        mp.s           = mo.s_out;
+        mp.row_scale   = mo.row_scale_out;
+        mp.q_row       = mo.q_row_bytes;
+        mp.s_term      = mo.s_term_bytes / 4;
+        mp.s_kt        = mo.s_kt_bytes / 4;
+        mp.rows_padded = mo.rows_padded;
+        mp.terms       = mo.terms;
+    }
+
     roce::RoceResNormParams rp;
     rp.post_w        = rn.post_w.dev_ptr<const uint16_t>();
     rp.h             = rn.h_inout.dev_ptr<uint16_t>();
     rp.next_w        = has_next ? rn.next_w.dev_ptr<const uint16_t>() : nullptr;
-    rp.x_out         = has_next ? rn.x_out.dev_ptr<uint16_t>() : nullptr;
+    rp.x_out         = has_x ? rn.x_out.dev_ptr<uint16_t>() : nullptr;
     rp.rows          = rn.rows;
     rp.d_model       = rn.d_model;
     rp.post_eps      = rn.post_eps;
@@ -2024,7 +2149,8 @@ Status RoceCollective::all_reduce_bf16_res_norm(const BufferView& y, const Colle
     rp.post_centered = rn.post_centered ? 1u : 0u;
     rp.next_centered = rn.next_centered ? 1u : 0u;
     rp.y_discard     = rn.y_discard ? 1u : 0u;
-    return submit(roce::kRoceOpResNormBF16, y, y, static_cast<size_t>(n), stream, nullptr, &rp);
+    return submit(roce::kRoceOpResNormBF16, y, y, static_cast<size_t>(n), stream, nullptr, &rp,
+                  mx_on ? &mp : nullptr);
 }
 
 Status RoceCollective::all_reduce_f32(const BufferView& buf, size_t count, CudaStream& stream) {
