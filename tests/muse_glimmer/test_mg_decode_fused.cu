@@ -520,8 +520,10 @@ void test_guards() {
                mg_nvfp4_lm_head_argmax_workspace_bytes(101024u, 16u) == 8ull * 16u * 1579u &&
                mg_nvfp4_lm_head_argmax_workspace_bytes(202048u, kMgW4fPassRows) == 8ull * 64u * 3157u &&
                mg_w4f_cfg_wn(9984u) == 4u && mg_w4f_cfg_wn(2048u) == 2u && mg_w4f_cfg_wn(128u) == 1u &&
-               mg_w4f_cfg_wn(12288u) == 8u && kMgW4fMaxRows == 32u && kMgW4fPassRows == 64u,
-           "tiling / workspace helpers (lm_head TP=2 1579 CTAs, TP=1 3157; 32-row default workspace, 64-row passes)");
+               mg_w4f_cfg_wn(12288u) == 8u && kMgW4fMaxRows == 32u && kMgW4fPassRows == 64u &&
+               mg_w4f_ctas(9984u) == 312u && mg_w4f_ctas(2048u) == 128u && mg_w4f_ctas(128u) == 16u,
+           "tiling / workspace helpers (lm_head TP=2 1579 CTAs, TP=1 3157; TP=2 gate_up 312 CTAs, qkvg 128 + 16; "
+           "32-row default workspace, 64-row passes)");
 }
 
 void test_attrs() {
@@ -530,8 +532,9 @@ void test_attrs() {
     const Status st = mg_decode_fused_kernel_attrs_for_test(&lb, &regs, &nk);
     report(st.ok() && lb == 0u && nk == 26u,
            "mg_decode_fused_kernel_attrs_for_test: %u kernels (want 26 = 14 fused + 4 fused quad-m16 + 4 r16 dual-m16 "
-           "+ 4 r16 quad-m16), max localSizeBytes %u (want 0), max regs %u%s%s",
-           nk, lb, regs, st.ok() ? "" : " -- ", st.ok() ? "" : st.message.c_str());
+           "+ 4 r16 quad-m16), max localSizeBytes %u (want 0), max regs %u [%s]%s%s",
+           nk, lb, regs, mg_decode_fused_load_config_for_test(), st.ok() ? "" : " -- ",
+           st.ok() ? "" : st.message.c_str());
 }
 
 // =====================================================================================================================

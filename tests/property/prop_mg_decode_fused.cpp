@@ -47,6 +47,12 @@ using namespace stator;
 using namespace stator::muse_glimmer::kernels;
 namespace prop = stator::prop;
 
+// Muse-Glimmer decode grids (48-SM GB10 wave math: mg_decode_fused_mma.cu "CTA waves"). TP = 2: gate_up I_l 9984,
+// qkvg q / gate 2048 + k / v 128; TP = 1: I 19968, q / gate 4096 + k / v 256.
+static_assert(mg_w4f_ctas(9984u) == 312u && mg_w4f_ctas(2048u) + mg_w4f_ctas(128u) == 144u &&
+                  mg_w4f_ctas(19968u) == 312u && mg_w4f_ctas(4096u) + mg_w4f_ctas(256u) == 160u,
+              "Muse-Glimmer fused decode CTA counts");
+
 int g_failures = 0;
 void tally(bool ok) {
     if (!ok) ++g_failures;
