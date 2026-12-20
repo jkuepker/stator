@@ -299,18 +299,36 @@ __device__ __forceinline__ bool st_roce_aligned16(const void* a, const void* b, 
 // Stage: src (device / any global memory) -> stage_send slot (mapped host memory, streaming st.global.cg; the caller
 // publishes with bar.sync + ONE tid-0 __threadfence_system() before the req_seq release). Bulk accesses avoid
 // .STRONG.SYS per 16 B.
-template <class T>
-__device__ __forceinline__ void st_roce_stage(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src,
-                                              uint64_t nbytes, uint64_t tid, uint64_t stride) {
-    uint64_t done = 0;
-    if (st_roce_aligned16(dst, src)) {
-        const uint64_t nv = nbytes >> 4;
-        const uint4*   s  = reinterpret_cast<const uint4*>(src);
-        uint4*         d  = reinterpret_cast<uint4*>(dst);
-#pragma unroll 4
-        for (uint64_t i = tid; i < nv; i += stride) st_roce_st_cg(d + i, s[i]);
-        done = nv << 4;
+// Wave G3a: st_roce_st_cg carries a "memory" clobber (a compiler barrier), so a plain `load; st_cg` grid-stride loop
+// (even under `#pragma unroll 4`) can never hoist the next load above the previous store: one full DRAM latency per
+// vector. The vector copy therefore runs in guarded batches of kRoceStageBatch vectors per thread-iteration (all loads
+// of a batch issued before its first store; one latency per batch). The batch loop itself stays rolled and fully
+// guarded (no remainder loop, no runtime trip-count division => no udiv64 / stack frame); same vector -> thread map.
+constexpr uint32_t kRoceStageBatch = 4u;
+
+__device__ __forceinline__ void st_roce_stage_vec(uint4* d, const uint4* s, uint64_t nv, uint64_t first,
+                                                  uint64_t stride) {
+#pragma unroll 1
+    for (uint64_t i = first; i < nv; i += kRoceStageBatch * stride) {
+        uint4 b[kRoceStageBatch];
+#pragma unroll
+        for (uint32_t u = 0u; u < kRoceStageBatch; ++u) {
+            const uint64_t j = i + u * stride;
+            b[u]             = make_uint4(0u, 0u, 0u, 0u);
+            if (j < nv) b[u] = s[j];
+        }
+#pragma unroll
+        for (uint32_t u = 0u; u < kRoceStageBatch; ++u) {
+            const uint64_t j = i + u * stride;
+            if (j < nv) st_roce_st_cg(d + j, b[u]);
+        }
     }
+}
+
+// Element tail [done, nbytes) of a stage (misaligned buffers: everything).
+template <class T>
+__device__ __forceinline__ void st_roce_stage_tail(uint8_t* dst, const uint8_t* src, uint64_t nbytes, uint64_t done,
+                                                   uint64_t tid, uint64_t stride) {
     const T*       s  = reinterpret_cast<const T*>(src + done);
     T*             d  = reinterpret_cast<T*>(dst + done);
     const uint64_t ne = (nbytes - done) / sizeof(T);
@@ -318,6 +336,18 @@ __device__ __forceinline__ void st_roce_stage(uint8_t* __restrict__ dst, const u
     // ceil((ne - tid) / stride) with a runtime stride => nvcc's udiv64 ABI subroutine => a stack frame.
 #pragma unroll 1
     for (uint64_t i = tid; i < ne; i += stride) st_roce_st_cg(d + i, s[i]);
+}
+
+template <class T>
+__device__ __forceinline__ void st_roce_stage(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src,
+                                              uint64_t nbytes, uint64_t tid, uint64_t stride) {
+    uint64_t done = 0;
+    if (st_roce_aligned16(dst, src)) {
+        const uint64_t nv = nbytes >> 4;
+        st_roce_stage_vec(reinterpret_cast<uint4*>(dst), reinterpret_cast<const uint4*>(src), nv, tid, stride);
+        done = nv << 4;
+    }
+    st_roce_stage_tail<T>(dst, src, nbytes, done, tid, stride);
 }
 
 // Copy with the source read through __ldcv (peer staging) or plain loads (local input). dst / src may be identical
@@ -511,12 +541,40 @@ __device__ __forceinline__ float st_roce_norm_apply(float x, float inv, uint16_t
     return centered != 0u ? __fmul_rn(y, __fadd_rn(1.0f, w)) : __fmul_rn(y, w);
 }
 
+// Wave G3a strided-ownership batches. Every per-row loop below keeps the EXACT element -> thread map and per-thread
+// order of mg_rmsnorm_res_add_kernel (thread t owns i = t + 256 k, ascending k), but handles kRoceRowBatch consecutive
+// k per thread-iteration: all loads of a batch (SMEM row + global h / post_w / next_w) are issued before the first use,
+// so a row costs ONE memory latency per batch instead of one per element (the old `unroll 1` loops paid ~26 dependent
+// L2 / DRAM round trips per phase at d = 6656). d <= 8192 => <= 32 k per thread => <= 2 batches. Absent elements
+// (i >= d) are neither loaded, accumulated nor stored, so the FMA chains are bit-identical to the rolled loops.
+// s_row stays: it is the uint4 (coalesced, step 1) -> strided (sum-of-squares order) ownership transpose; its u16
+// strided reads are conflict-free (lanes 2 m / 2 m + 1 share one 32-bit word = broadcast).
+constexpr uint32_t kRoceRowBatch  = 16u;
+constexpr uint32_t kRoceRowStride = kRoceRowBatch * kRoceResNormThreads;  // 4096 elements per batch
+static_assert(kRoceResNormMaxDim % kRoceRowStride == 0u && kRoceResNormMaxDim / kRoceRowStride == 2u,
+              "<= 2 strided batches per thread and row");
+constexpr uint32_t kRoceRowVecs = kRoceResNormMaxDim / (8u * kRoceResNormThreads);  // uint4 per thread in step 1
+static_assert(kRoceRowVecs == 4u, "step 1: <= 4 uint4 (8 BF16) vectors per thread and row");
+
 // Sum of squares of the staged BF16 row (thread-strided __fmaf_rn order + block_sum256).
 __device__ __forceinline__ float st_roce_row_sumsq(const uint16_t* s_row, uint32_t dim, float* red) {
     float acc = 0.0f;
-    for (uint32_t i = threadIdx.x; i < dim; i += kRoceResNormThreads) {
-        const float x = st_roce_bf2f(s_row[i]);
-        acc           = __fmaf_rn(x, x, acc);
+#pragma unroll 1
+    for (uint32_t base = threadIdx.x; base < dim; base += kRoceRowStride) {
+        uint16_t xb[kRoceRowBatch];
+#pragma unroll
+        for (uint32_t j = 0u; j < kRoceRowBatch; ++j) {
+            const uint32_t i = base + j * kRoceResNormThreads;
+            xb[j]            = 0u;
+            if (i < dim) xb[j] = s_row[i];
+        }
+#pragma unroll
+        for (uint32_t j = 0u; j < kRoceRowBatch; ++j) {
+            if (base + j * kRoceResNormThreads < dim) {
+                const float x = st_roce_bf2f(xb[j]);
+                acc           = __fmaf_rn(x, x, acc);
+            }
+        }
     }
     return st_roce_block_sum256(acc, red);
 }
@@ -793,6 +851,24 @@ __device__ __forceinline__ void st_roce_mx_zero_row(const RoceResNormMxf4Params&
     if (tid == 0u) mx.row_scale[row] = 0.0f;
 }
 
+// Wave G3a: the multi-CTA MXF4 combines zero-fill the padded rows [rows, rows_padded) with kRocePadRowsPerCta rows per
+// extra CTA (grid = rows + st_roce_pad_ctas) instead of one CTA per padded row (R = 31 / rows_padded = 128: 13 instead
+// of 97 extra CTAs, each of which paid its own launch slot + doorbell probe).
+constexpr uint32_t kRocePadRowsPerCta = 8u;
+constexpr uint32_t st_roce_pad_ctas(uint32_t rows, uint32_t rows_padded) {  // host only (rows <= rows_padded)
+    return (rows_padded - rows + kRocePadRowsPerCta - 1u) / kRocePadRowsPerCta;
+}
+
+// Padded-row CTA `pad_cta` (0-based among the extra CTAs): rows [rows + 8 pad_cta, min(+ 8, rows_padded)).
+template <uint32_t kTerms>
+__device__ __forceinline__ void st_roce_mx_zero_pad_rows(const RoceResNormMxf4Params& mx, uint32_t rows,
+                                                         uint32_t pad_cta, uint32_t dm) {
+    const uint32_t first = rows + pad_cta * kRocePadRowsPerCta;
+    const uint32_t end   = (mx.rows_padded - first < kRocePadRowsPerCta) ? mx.rows_padded : first + kRocePadRowsPerCta;
+#pragma unroll 1
+    for (uint32_t r = first; r < end; ++r) st_roce_mx_zero_row<kTerms>(mx, r, dm);
+}
+
 // Steps 2-4 (+ MXF4) of a row whose y_red is staged in s_row (shared by the BF16 and the FP8 wire rows; the caller
 // publishes s_row with bar.sync first). kTerms as in st_roce_res_norm_row below.
 template <uint32_t kTerms>
@@ -801,28 +877,74 @@ __device__ __forceinline__ void st_roce_res_norm_tail(const RoceResNormParams& r
                                                       uint32_t row, uint32_t* s_redm) {
     const uint32_t dm  = rn.d_model;
     const uint32_t tid = threadIdx.x;
-    // Post norm + residual add: n = rA(norm(y_red)); h = rA(h + n). Each thread owns i = t + 256 k from here on.
-    const float inv = st_roce_rms_inv(st_roce_row_sumsq(s_row, dm, s_red), dm, rn.post_eps);
+    // Post norm + residual add: n = rA(norm(y_red)); h = rA(h + n). Each thread owns i = t + 256 k from here on, in
+    // batches of kRoceRowBatch k (s_row + h + post_w loads of a batch in flight together). The next-norm sum of squares
+    // is fused here: acc2 = __fmaf_rn(h, h, acc2) over the same i in the same ascending order == st_roce_row_sumsq over
+    // the written-back s_row (bit-identical; saves one SMEM pass and its barrier). The write-back s_row[i] = h stays
+    // (step 4 re-reads its OWN elements from it, so no bar.sync is needed between the two phases).
+    const float inv  = st_roce_rms_inv(st_roce_row_sumsq(s_row, dm, s_red), dm, rn.post_eps);
+    float       acc2 = 0.0f;
 #pragma unroll 1
-    for (uint32_t i = tid; i < dm; i += kRoceResNormThreads) {
-        const float    n  = st_roce_bf2f(st_roce_f2bf_q(st_roce_norm_apply(st_roce_bf2f(s_row[i]), inv, rn.post_w[i],
-                                                                           rn.post_centered)));
-        const uint16_t hb = st_roce_f2bf_q(__fadd_rn(st_roce_bf2f(h_row[i]), n));
-        h_row[i]          = hb;
-        s_row[i]          = hb;
+    for (uint32_t base = tid; base < dm; base += kRoceRowStride) {
+        uint16_t xb[kRoceRowBatch];
+        uint16_t hb[kRoceRowBatch];
+        uint16_t wb[kRoceRowBatch];
+#pragma unroll
+        for (uint32_t j = 0u; j < kRoceRowBatch; ++j) {
+            const uint32_t i = base + j * kRoceResNormThreads;
+            xb[j]            = 0u;
+            hb[j]            = 0u;
+            wb[j]            = 0u;
+            if (i < dm) {
+                xb[j] = s_row[i];
+                hb[j] = h_row[i];
+                wb[j] = rn.post_w[i];
+            }
+        }
+#pragma unroll
+        for (uint32_t j = 0u; j < kRoceRowBatch; ++j) {
+            const uint32_t i = base + j * kRoceResNormThreads;
+            if (i < dm) {
+                const float    n = st_roce_bf2f(
+                    st_roce_f2bf_q(st_roce_norm_apply(st_roce_bf2f(xb[j]), inv, wb[j], rn.post_centered)));
+                const uint16_t h  = st_roce_f2bf_q(__fadd_rn(st_roce_bf2f(hb[j]), n));
+                const float    hf = st_roce_bf2f(h);
+                h_row[i]          = h;
+                s_row[i]          = h;
+                acc2              = __fmaf_rn(hf, hf, acc2);
+            }
+        }
     }
     if (rn.next_w == nullptr) return;  // block-uniform
-    __syncthreads();
-    const float inv2 = st_roce_rms_inv(st_roce_row_sumsq(s_row, dm, s_red), dm, rn.next_eps);
+    // block_sum256's leading bar.sync orders every thread's s_red reads of inv's sum before the new partials.
+    const float inv2 = st_roce_rms_inv(st_roce_block_sum256(acc2, s_red), dm, rn.next_eps);
 #pragma unroll 1
-    for (uint32_t i = tid; i < dm; i += kRoceResNormThreads) {
-        const uint16_t xb =
-            st_roce_f2bf_q(st_roce_norm_apply(st_roce_bf2f(s_row[i]), inv2, rn.next_w[i], rn.next_centered));
-        if constexpr (kTerms == 0u) {
-            x_row[i] = xb;
-        } else {
-            if (x_row != nullptr) x_row[i] = xb;  // block-uniform (x_out optional / x_discard)
-            s_row[i] = xb;
+    for (uint32_t base = tid; base < dm; base += kRoceRowStride) {
+        uint16_t hb[kRoceRowBatch];
+        uint16_t wb[kRoceRowBatch];
+#pragma unroll
+        for (uint32_t j = 0u; j < kRoceRowBatch; ++j) {
+            const uint32_t i = base + j * kRoceResNormThreads;
+            hb[j]            = 0u;
+            wb[j]            = 0u;
+            if (i < dm) {
+                hb[j] = s_row[i];  // own element, written above by this thread
+                wb[j] = rn.next_w[i];
+            }
+        }
+#pragma unroll
+        for (uint32_t j = 0u; j < kRoceRowBatch; ++j) {
+            const uint32_t i = base + j * kRoceResNormThreads;
+            if (i < dm) {
+                const uint16_t xo =
+                    st_roce_f2bf_q(st_roce_norm_apply(st_roce_bf2f(hb[j]), inv2, wb[j], rn.next_centered));
+                if constexpr (kTerms == 0u) {
+                    x_row[i] = xo;
+                } else {
+                    if (x_row != nullptr) x_row[i] = xo;  // block-uniform (x_out optional / x_discard)
+                    s_row[i] = xo;
+                }
+            }
         }
     }
     if constexpr (kTerms != 0u) {
@@ -851,16 +973,34 @@ __device__ __forceinline__ void st_roce_res_norm_row(const RoceResNormParams& rn
     const bool     write_y = rn.y_discard == 0u;
     uint32_t       done    = 0u;
     if ((dm & 7u) == 0u && st_roce_aligned16(y_row, local_row, peer_row)) {
+        // nv <= 1024 => v = t + 256 u, u < kRoceRowVecs (4): every local + peer (ld.cv) vector of this thread is in
+        // flight before the first sum (one latency instead of up to 4 serial round trips). All loads precede all
+        // stores and each vector is owned by one thread, so y_row == local_row (in place) stays safe.
         const uint32_t nv = dm >> 3;
         const uint4*   l4 = reinterpret_cast<const uint4*>(local_row);
         const uint4*   p4 = reinterpret_cast<const uint4*>(peer_row);
         uint4*         y4 = reinterpret_cast<uint4*>(y_row);
         uint4*         s4 = reinterpret_cast<uint4*>(s_row);
-#pragma unroll 1
-        for (uint32_t v = tid; v < nv; v += kRoceResNormThreads) {
-            const uint4 ys = st_roce_sum_vec<kRoceOpSumBF16>(l4[v], st_roce_ld_cv(p4 + v), rank0);
-            if (write_y) y4[v] = ys;
-            s4[v] = ys;
+        uint4          lv[kRoceRowVecs];
+        uint4          pv[kRoceRowVecs];
+#pragma unroll
+        for (uint32_t u = 0u; u < kRoceRowVecs; ++u) {
+            const uint32_t v = tid + u * kRoceResNormThreads;
+            lv[u]            = make_uint4(0u, 0u, 0u, 0u);
+            pv[u]            = make_uint4(0u, 0u, 0u, 0u);
+            if (v < nv) {
+                lv[u] = l4[v];
+                pv[u] = st_roce_ld_cv(p4 + v);
+            }
+        }
+#pragma unroll
+        for (uint32_t u = 0u; u < kRoceRowVecs; ++u) {
+            const uint32_t v = tid + u * kRoceResNormThreads;
+            if (v < nv) {
+                const uint4 ys = st_roce_sum_vec<kRoceOpSumBF16>(lv[u], pv[u], rank0);
+                if (write_y) y4[v] = ys;
+                s4[v] = ys;
+            }
         }
         done = nv << 3;
     }
@@ -944,10 +1084,10 @@ __device__ __forceinline__ uint32_t st_roce_fp8_special(uint32_t w, uint32_t b, 
 // Group g of the BF16 row `src` -> codes at wire[128 g + 4 lane ..] and (lane 0) the scale word at wire[d + 4 g].
 // All 32 lanes call it (shuffles / vote). amax = max |x| bits over the FINITE elements (order-free integer max);
 // s = amax == 0 ? +0 : div.rn(amax, 448) (>= 2^-142 > 0 for any nonzero BF16); scale word = bits(s) | (any NaN) << 31.
-__device__ __forceinline__ void st_roce_fp8_quant_group(const uint16_t* src, uint8_t* wire, uint32_t dm, uint32_t g,
+// x = the lane's 4 BF16 (st_roce_ld_bf16x4(src + 128 g + 4 lane)), loaded by the caller (st_roce_fp8_load_row).
+__device__ __forceinline__ void st_roce_fp8_quant_group(uint2 x, uint8_t* wire, uint32_t dm, uint32_t g,
                                                         uint32_t lane) {
     const uint32_t e0 = g * kRoceFp8Group + lane * 4u;
-    const uint2    x  = st_roce_ld_bf16x4(src + e0);
     const uint32_t b0 = x.x & 0xFFFFu, b1 = x.x >> 16, b2 = x.y & 0xFFFFu, b3 = x.y >> 16;
     const uint32_t a0 = b0 & 0x7FFFu, a1 = b1 & 0x7FFFu, a2 = b2 & 0x7FFFu, a3 = b3 & 0x7FFFu;
     uint32_t       am = 0u;
@@ -973,13 +1113,37 @@ __device__ __forceinline__ void st_roce_fp8_quant_group(const uint16_t* src, uin
     if (lane == 0u) st_roce_st_cg(reinterpret_cast<uint32_t*>(wire + dm + 4u * g), __float_as_uint(s) | (nan << 31));
 }
 
-// One BF16 row -> its FP8 wire row (all 256 threads; no barrier). The 0..12 pad bytes are zeroed (deterministic wire).
-__device__ __forceinline__ void st_roce_fp8_stage_row(const uint16_t* src, uint8_t* wire, uint32_t dm) {
+// Wave G3a: warp w owns groups g = w + 8 u, u < kRoceFp8GroupsPerWarp (ng = d / 128 <= 64). The row's inputs are
+// loaded for ALL owned groups first (st_roce_fp8_load_row: one latency per row instead of one per group — the group's
+// st.cg codes store is a compiler barrier, so the old rolled loop serialized ~7 DRAM round trips per warp at d = 6656),
+// then quantized group by group (st_roce_fp8_emit_row). The guard g < ng is warp-uniform (shuffles / vote stay legal).
+constexpr uint32_t kRoceFp8GroupsPerWarp = kRoceResNormMaxDim / kRoceFp8Group / (kRoceResNormThreads / 32u);
+static_assert(kRoceFp8GroupsPerWarp == 8u, "<= 8 groups of 128 per warp and row");
+
+__device__ __forceinline__ void st_roce_fp8_load_row(const uint16_t* src, uint32_t dm,
+                                                     uint2 (&x)[kRoceFp8GroupsPerWarp]) {
     const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
     const uint32_t ng   = dm / kRoceFp8Group;
-#pragma unroll 1
-    for (uint32_t g = threadIdx.x >> 5; g < ng; g += kRoceResNormThreads / 32u) {
-        st_roce_fp8_quant_group(src, wire, dm, g, lane);
+#pragma unroll
+    for (uint32_t u = 0u; u < kRoceFp8GroupsPerWarp; ++u) {
+        const uint32_t g = warp + u * (kRoceResNormThreads / 32u);
+        x[u]             = make_uint2(0u, 0u);
+        if (g < ng) x[u] = st_roce_ld_bf16x4(src + g * kRoceFp8Group + lane * 4u);
+    }
+}
+
+// One BF16 row (preloaded by st_roce_fp8_load_row) -> its FP8 wire row (all 256 threads; no barrier). The 0..12 pad
+// bytes are zeroed (deterministic wire).
+__device__ __forceinline__ void st_roce_fp8_emit_row(const uint2 (&x)[kRoceFp8GroupsPerWarp], uint8_t* wire,
+                                                     uint32_t dm) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t ng   = dm / kRoceFp8Group;
+#pragma unroll
+    for (uint32_t u = 0u; u < kRoceFp8GroupsPerWarp; ++u) {
+        const uint32_t g = warp + u * (kRoceResNormThreads / 32u);
+        if (g < ng) st_roce_fp8_quant_group(x[u], wire, dm, g, lane);  // warp-uniform
     }
     if (threadIdx.x == 0u) {
 #pragma unroll 1
@@ -987,6 +1151,12 @@ __device__ __forceinline__ void st_roce_fp8_stage_row(const uint16_t* src, uint8
             st_roce_st_cg(reinterpret_cast<uint32_t*>(wire + o), 0u);
         }
     }
+}
+
+__device__ __forceinline__ void st_roce_fp8_stage_row(const uint16_t* src, uint8_t* wire, uint32_t dm) {
+    uint2 x[kRoceFp8GroupsPerWarp];
+    st_roce_fp8_load_row(src, dm, x);
+    st_roce_fp8_emit_row(x, wire, dm);
 }
 
 // E4M3 code (not reserved) -> exact FP32: e != 0: (1 + m / 8) 2^(e - 7) by bits; e == 0: m * 2^-9 (exact cvt + mul).
@@ -1026,23 +1196,44 @@ __device__ __forceinline__ void st_roce_fp8_res_norm_row(const RoceResNormParams
                                                          uint32_t* s_redm) {
     const uint32_t dm      = rn.d_model;
     const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t warp    = threadIdx.x >> 5;
     const uint32_t ng      = dm / kRoceFp8Group;
     const bool     write_y = rn.y_discard == 0u;
     const uint8_t* w0      = rank0 ? local_w : peer_w;
     const uint8_t* w1      = rank0 ? peer_w : local_w;
-#pragma unroll 1
-    for (uint32_t g = threadIdx.x >> 5; g < ng; g += kRoceResNormThreads / 32u) {
+    // Wave G3a: every ld.cv (codes + scale words of both wire rows) of the warp's <= 8 groups is issued before the
+    // first decode — one mapped-memory latency per row instead of one per group (~7 at d = 6656).
+    uint32_t c0[kRoceFp8GroupsPerWarp];
+    uint32_t c1[kRoceFp8GroupsPerWarp];
+    uint32_t s0[kRoceFp8GroupsPerWarp];
+    uint32_t s1[kRoceFp8GroupsPerWarp];
+#pragma unroll
+    for (uint32_t u = 0u; u < kRoceFp8GroupsPerWarp; ++u) {
+        const uint32_t g  = warp + u * (kRoceResNormThreads / 32u);
         const uint32_t e0 = g * kRoceFp8Group + lane * 4u;
-        const uint32_t c0 = st_roce_ld_cv(reinterpret_cast<const uint32_t*>(w0 + e0));
-        const uint32_t c1 = st_roce_ld_cv(reinterpret_cast<const uint32_t*>(w1 + e0));
-        const uint32_t s0 = st_roce_ld_cv(reinterpret_cast<const uint32_t*>(w0 + dm + 4u * g));
-        const uint32_t s1 = st_roce_ld_cv(reinterpret_cast<const uint32_t*>(w1 + dm + 4u * g));
-        const uint2    ys = make_uint2(st_roce_fp8_sum_elem(c0, s0, c1, s1, 0u) |
-                                           (st_roce_fp8_sum_elem(c0, s0, c1, s1, 1u) << 16),
-                                       st_roce_fp8_sum_elem(c0, s0, c1, s1, 2u) |
-                                           (st_roce_fp8_sum_elem(c0, s0, c1, s1, 3u) << 16));
-        *reinterpret_cast<uint2*>(s_row + e0) = ys;
-        if (write_y) st_roce_st_bf16x4(y_row + e0, ys);
+        c0[u]             = 0u;
+        c1[u]             = 0u;
+        s0[u]             = 0u;
+        s1[u]             = 0u;
+        if (g < ng) {
+            c0[u] = st_roce_ld_cv(reinterpret_cast<const uint32_t*>(w0 + e0));
+            c1[u] = st_roce_ld_cv(reinterpret_cast<const uint32_t*>(w1 + e0));
+            s0[u] = st_roce_ld_cv(reinterpret_cast<const uint32_t*>(w0 + dm + 4u * g));
+            s1[u] = st_roce_ld_cv(reinterpret_cast<const uint32_t*>(w1 + dm + 4u * g));
+        }
+    }
+#pragma unroll
+    for (uint32_t u = 0u; u < kRoceFp8GroupsPerWarp; ++u) {
+        const uint32_t g  = warp + u * (kRoceResNormThreads / 32u);
+        const uint32_t e0 = g * kRoceFp8Group + lane * 4u;
+        if (g < ng) {
+            const uint2 ys = make_uint2(st_roce_fp8_sum_elem(c0[u], s0[u], c1[u], s1[u], 0u) |
+                                            (st_roce_fp8_sum_elem(c0[u], s0[u], c1[u], s1[u], 1u) << 16),
+                                        st_roce_fp8_sum_elem(c0[u], s0[u], c1[u], s1[u], 2u) |
+                                            (st_roce_fp8_sum_elem(c0[u], s0[u], c1[u], s1[u], 3u) << 16));
+            *reinterpret_cast<uint2*>(s_row + e0) = ys;
+            if (write_y) st_roce_st_bf16x4(y_row + e0, ys);
+        }
     }
     __syncthreads();
     st_roce_res_norm_tail<kTerms>(rn, h_row, x_row, s_row, s_red, mx, row, s_redm);
@@ -1252,8 +1443,25 @@ __global__ void st_roce_stage_multi_exact(RoceKernelParams p, uint64_t src_off, 
                                           uint32_t nchunks, uint32_t seq_ahead) {
     __shared__ uint32_t           s_go;
     __shared__ unsigned long long s_seq;
-    DoorbellCtrl*  ctrl = p.ctrl;
-    const uint32_t tid  = threadIdx.x;
+    DoorbellCtrl*  ctrl   = p.ctrl;
+    const uint32_t tid    = threadIdx.x;
+    const uint64_t gtid   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const uint8_t* src    = static_cast<const uint8_t*>(p.src) + src_off;
+    // Wave G3a: the thread's first batch of source vectors is loaded BEFORE the flag / dev_seq barrier, so its DRAM
+    // latency overlaps tid 0's .sys probes (pure reads of device memory; nothing is stored unless s_go). The slot
+    // offset is a multiple of 16 (slot_bytes % 16 == 0, host-validated), so dst's alignment == stage_send's and the
+    // uint4 / element split (== st_roce_stage's) is known before seq is.
+    const bool     vec = st_roce_aligned16(p.stage_send, src);
+    const uint64_t nv  = vec ? (nbytes >> 4) : 0u;
+    const uint4*   s4  = reinterpret_cast<const uint4*>(src);
+    uint4          b[kRoceStageBatch];
+#pragma unroll
+    for (uint32_t u = 0u; u < kRoceStageBatch; ++u) {
+        const uint64_t j = gtid + u * stride;
+        b[u]             = make_uint4(0u, 0u, 0u, 0u);
+        if (j < nv) b[u] = s4[j];
+    }
     if (tid == 0u) {
         s_go  = (st_roce_flags_bad(ctrl) == 0u) ? 1u : 0u;
         s_seq = static_cast<unsigned long long>(st_roce_ld_relaxed_sys_u64(&ctrl->dev_seq) + seq_ahead);
@@ -1261,10 +1469,15 @@ __global__ void st_roce_stage_multi_exact(RoceKernelParams p, uint64_t src_off, 
     __syncthreads();
     const uint64_t seq = static_cast<uint64_t>(s_seq);
     if (s_go != 0u) {
-        const uint64_t gtid   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid;
-        const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-        st_roce_stage<uint16_t>(p.stage_send + (seq & kRoceSlotMask) * p.slot_bytes,
-                                static_cast<const uint8_t*>(p.src) + src_off, nbytes, gtid, stride);
+        uint8_t* dst = p.stage_send + (seq & kRoceSlotMask) * p.slot_bytes;
+        uint4*   d4  = reinterpret_cast<uint4*>(dst);
+#pragma unroll
+        for (uint32_t u = 0u; u < kRoceStageBatch; ++u) {
+            const uint64_t j = gtid + u * stride;
+            if (j < nv) st_roce_st_cg(d4 + j, b[u]);
+        }
+        st_roce_stage_vec(d4, s4, nv, gtid + kRoceStageBatch * stride, stride);
+        st_roce_stage_tail<uint16_t>(dst, src, nbytes, nv << 4, gtid, stride);
     }
     __syncthreads();
     if (tid == 0u) st_roce_stage_ticket_ring(p, seq, nbytes, chunk_idx, nchunks, s_go != 0u);
