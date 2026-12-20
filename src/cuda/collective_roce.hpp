@@ -501,6 +501,10 @@ public:
 
 private:
     Status duplex(const uint8_t* sbuf, uint64_t sbytes, uint8_t* rbuf, uint64_t rbytes, uint32_t timeout_ms);
+    // send_bytes, recv_bytes <= 4096: ONE coalesced [header | payload] packet out, the peer's frame staged on the stack
+    // and validated as soon as its 24 B header arrived (same wire bytes / errors as the two-step path).
+    Status sendrecv_small(uint32_t tag, uint64_t aux, const void* send_buf, uint64_t send_bytes, void* recv_buf,
+                          uint64_t recv_bytes, uint32_t timeout_ms);
 
     int        fd_        = -1;
     int        listen_fd_ = -1;
@@ -542,6 +546,10 @@ public:
                            CudaStream& stream) override;
     Status broadcast_bytes(void* buf, size_t bytes) override;  // root = rank 0
     Status barrier() override;
+    // ONE control round trip (TCP / loopback bus, tag "EXCH"): send send_bytes, receive exactly recv_bytes (asymmetric
+    // sizes allowed; the frame aux = send_bytes + recv_bytes is symmetric, the peer's frame size is checked against
+    // recv_bytes => a disagreement fails on both ranks).
+    Status exchange_host_bytes(const void* send_buf, size_t send_bytes, void* recv_buf, size_t recv_bytes) override;
 
     // ---- Extensions (not part of the CollectiveBackend contract) ----
     // Out-of-place (or in-place when send == recv) sum all-reduce; dtype F32 or BF16.

@@ -1194,6 +1194,31 @@ void test_drafter() {
         bool prefix = p5.k <= 5u;
         for (uint32_t j = 0; j < p5.k; ++j) prefix = prefix && p5.ids[j] == props[graphs != 0 ? 0 : 3].ids[j];
         CHECK(prefix);
+        // Wave G8a: need_host_pack = false (TP = 2 rank 1) runs the same device step + kv_len clamp with NO read-back
+        // (no D2H / synchronize / host decode: k = k_req, everything else default). Unsynchronized proposals with
+        // varying params (more than the 8-slot pinned param ring) leave the drafter state intact: the next full
+        // propose reproduces the reference chain bit for bit.
+        {
+            const mg::MgDFlashProposal& ref = props[graphs != 0 ? 0 : 3];
+            mg::MgDFlashProposal        pn{};
+            pn.ids[0] = 12345;  // reset by propose
+            CHECK_OK(d->propose(*st, 0u, 7, 40u, 15u, &pn, /*need_host_pack=*/false));
+            CHECK(pn.k == 15u && !pn.from_suffix && pn.ids[0] == 0 && pn.alt_ids[0] == -1 && !pn.has_tree);
+            CHECK(d->slot_kv_len(0u) == 40u);
+            CHECK_OK(st->synchronize());
+            mg::MgDFlashProposal pf{};
+            CHECK_OK(d->propose(*st, 0u, 7, 40u, 15u, &pf));
+            CHECK(pf.k == ref.k && std::memcmp(pf.ids, ref.ids, sizeof(ref.ids)) == 0 &&
+                  std::memcmp(pf.probs, ref.probs, sizeof(ref.probs)) == 0);
+            for (uint32_t i = 0; i < 12u; ++i) {
+                CHECK_OK(d->propose(*st, 0u, int32_t(1u + i % 5u), 40u, 1u + i % 15u, &pn, /*need_host_pack=*/false));
+                CHECK(pn.k == 1u + i % 15u && d->slot_kv_len(0u) == 40u);
+            }
+            mg::MgDFlashProposal pg{};
+            CHECK_OK(d->propose(*st, 0u, 7, 40u, 15u, &pg));
+            CHECK(pg.k == ref.k && std::memcmp(pg.ids, ref.ids, sizeof(ref.ids)) == 0 &&
+                  std::memcmp(pg.probs, ref.probs, sizeof(ref.probs)) == 0);
+        }
         // Long-prompt skip: window rules (window 64).
         CHECK_OK(d->skip_to(1u, 100u));
         CHECK_OK(d->ingest_append(*st, 1u, 100u, 10u, 0u));

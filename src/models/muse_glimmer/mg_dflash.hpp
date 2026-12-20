@@ -581,8 +581,13 @@ public:
     Status   ingest_append(CudaStream& stream, uint32_t slot, uint32_t pos0, uint32_t n, uint32_t tap_row0 = 0);
     // Draft k_req (1..block_size - 1) tokens after `anchor_tok` at `anchor_pos` (requires slot_kv_len >= anchor_pos and
     // the window intact). Synchronises `stream` once. Afterwards kv_len is clamped to anchor_pos.
+    // need_host_pack == false (Wave G8a, TP = 2 rank 1, which adopts rank 0's proposal from the wire): the same device
+    // work (params upload, body / graph incl. its collectives) and the same kv_len clamp, but NO D2H of the selector
+    // pack / top-16 lists / tree pack, NO stream synchronize and NO host decode: out->k = k_req, out->from_suffix =
+    // false, every other field default (ids / probs / alt* / tree NOT populated). Device errors surface at the
+    // stream's next synchronize.
     Status   propose(CudaStream& stream, uint32_t slot, int32_t anchor_tok, uint32_t anchor_pos, uint32_t k_req,
-                     MgDFlashProposal* out);
+                     MgDFlashProposal* out, bool need_host_pack = true);
     // Gated suffix bypass over the accepted history (last token = anchor); false when disabled / no strong match.
     bool     try_suffix_propose(const std::vector<int32_t>& history, uint32_t k_max, MgDFlashProposal* out) const;
     // Same gate / k / ids as try_suffix_propose(history, min(k_max_ext, 15)), plus ext_k / ext_ids extended up to

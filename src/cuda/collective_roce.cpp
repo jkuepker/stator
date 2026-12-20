@@ -165,6 +165,10 @@ constexpr uint32_t kProtoVersion = 24u;  // v24: 4 slots, per-slot descriptors, 
 constexpr uint32_t kTagHello     = 0x48454C4Fu;
 constexpr uint32_t kTagBarrier   = 0x42415252u;
 constexpr uint32_t kTagBcast     = 0x42434153u;
+constexpr uint32_t kTagExchange  = 0x45584348u;  // "EXCH": exchange_host_bytes (asymmetric host payloads)
+// Frames whose payloads are both <= this go out as ONE coalesced [header | payload] packet (one send syscall) and are
+// received through a stack staging buffer; the bytes on the wire are identical to the two-step path.
+constexpr uint64_t kSmallFrameBytes = 4096;
 
 struct FrameHeader {
     uint32_t magic;
@@ -577,12 +581,110 @@ Status TcpControl::duplex(const uint8_t* sbuf, uint64_t sbytes, uint8_t* rbuf, u
     return Status::Ok();
 }
 
+// The peer's frame header against this side's (tag, aux, expected payload size); shared by both sendrecv paths.
+static Status check_peer_header(const FrameHeader& theirs, uint32_t tag, uint64_t aux, uint64_t recv_bytes) {
+    if (theirs.magic != kFrameMagic || theirs.tag != tag) {
+        return Status::Err(ErrorCode::FormatError, "TcpControl: control frame mismatch (peer out of step)");
+    }
+    if (theirs.aux != aux) {
+        return Status::Err(ErrorCode::InvalidArgument, "TcpControl: peer disagrees (aux " + std::to_string(aux) +
+                                                           " vs peer " + std::to_string(theirs.aux) + ")");
+    }
+    if (theirs.bytes != recv_bytes) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "TcpControl: peer payload " + std::to_string(theirs.bytes) + " B, expected " +
+                               std::to_string(recv_bytes) + " B");
+    }
+    return Status::Ok();
+}
+
+// Caller holds mu_ (and closes on error). One full-duplex loop: the coalesced outgoing packet is attempted once BEFORE
+// the first poll() (a <= 4120 B packet normally leaves in that single send), while the peer's header + payload are
+// read into a stack staging buffer (never more than this frame's 24 + recv_bytes, never into recv_buf before the header
+// validated). The header is checked as soon as its 24 B arrived (a short / mismatched peer frame fails at once instead
+// of waiting for payload bytes that never come). A header mismatch closes the connection exactly as the two-step path.
+Status TcpControl::sendrecv_small(uint32_t tag, uint64_t aux, const void* send_buf, uint64_t send_bytes,
+                                  void* recv_buf, uint64_t recv_bytes, uint32_t timeout_ms) {
+    if (fd_ < 0) return Status::Err(ErrorCode::IoError, "TcpControl: not connected");
+    constexpr uint64_t kHdr = sizeof(FrameHeader);
+    uint8_t            spkt[kHdr + kSmallFrameBytes];
+    uint8_t            rpkt[kHdr + kSmallFrameBytes];
+    const FrameHeader  mine{kFrameMagic, tag, aux, send_bytes};
+    std::memcpy(spkt, &mine, kHdr);
+    if (send_bytes > 0) std::memcpy(spkt + kHdr, send_buf, static_cast<size_t>(send_bytes));
+    const uint64_t stot = kHdr + send_bytes;
+    const uint64_t rtot = kHdr + recv_bytes;
+    uint64_t       sent = 0, got = 0;
+    bool           hdr_ok = false;
+    const auto try_send = [&]() -> Status {
+        const ssize_t n = ::send(fd_, spkt + sent, static_cast<size_t>(stot - sent), kSendFlags | MSG_DONTWAIT);
+        if (n > 0) {
+            sent += static_cast<uint64_t>(n);
+        } else if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+            return Status::Err(ErrorCode::IoError, errno_str("send", errno));
+        }
+        return Status::Ok();
+    };
+    Status st = try_send();
+    if (!st.ok()) return st;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (sent < stot || got < rtot) {
+        pollfd p{};
+        p.fd     = fd_;
+        p.events = 0;
+        if (sent < stot) p.events |= POLLOUT;
+        if (got < rtot) p.events |= POLLIN;
+        const int r = ::poll(&p, 1, remaining_ms(deadline));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return Status::Err(ErrorCode::IoError, errno_str("poll", errno));
+        }
+        if (r == 0) {
+            if (Clock::now() >= deadline) return Status::Err(ErrorCode::IoError, "TcpControl: exchange timed out");
+            continue;
+        }
+        if ((p.revents & (POLLERR | POLLNVAL)) != 0) {
+            return Status::Err(ErrorCode::IoError, "TcpControl: socket error");
+        }
+        if (got < rtot && (p.revents & (POLLIN | POLLHUP)) != 0) {
+            const ssize_t n = ::recv(fd_, rpkt + got, static_cast<size_t>(rtot - got), MSG_DONTWAIT);
+            if (n > 0) {
+                got += static_cast<uint64_t>(n);
+            } else if (n == 0) {
+                return Status::Err(ErrorCode::IoError, "TcpControl: peer closed the control connection");
+            } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                return Status::Err(ErrorCode::IoError, errno_str("recv", errno));
+            }
+            if (!hdr_ok && got >= kHdr) {
+                FrameHeader theirs{};
+                std::memcpy(&theirs, rpkt, kHdr);
+                st = check_peer_header(theirs, tag, aux, recv_bytes);
+                if (!st.ok()) return st;
+                hdr_ok = true;
+            }
+        } else if ((p.revents & POLLHUP) != 0) {
+            return Status::Err(ErrorCode::IoError, "TcpControl: peer hung up");
+        }
+        if (sent < stot && (p.revents & POLLOUT) != 0) {
+            st = try_send();
+            if (!st.ok()) return st;
+        }
+    }
+    if (recv_bytes > 0) std::memcpy(recv_buf, rpkt + kHdr, static_cast<size_t>(recv_bytes));
+    return Status::Ok();
+}
+
 Status TcpControl::sendrecv(uint32_t tag, uint64_t aux, const void* send_buf, uint64_t send_bytes, void* recv_buf,
                             uint64_t recv_bytes, uint32_t timeout_ms) {
     if ((send_bytes > 0 && send_buf == nullptr) || (recv_bytes > 0 && recv_buf == nullptr)) {
         return Status::Err(ErrorCode::InvalidArgument, "TcpControl::sendrecv: null buffer");
     }
     std::lock_guard<std::mutex> lk(mu_);
+    if (send_bytes <= kSmallFrameBytes && recv_bytes <= kSmallFrameBytes) {
+        const Status st = sendrecv_small(tag, aux, send_buf, send_bytes, recv_buf, recv_bytes, timeout_ms);
+        if (!st.ok()) close();
+        return st;
+    }
     FrameHeader mine{kFrameMagic, tag, aux, send_bytes};
     FrameHeader theirs{};
     Status st = duplex(reinterpret_cast<const uint8_t*>(&mine), sizeof(mine), reinterpret_cast<uint8_t*>(&theirs),
@@ -591,20 +693,10 @@ Status TcpControl::sendrecv(uint32_t tag, uint64_t aux, const void* send_buf, ui
         close();
         return st;
     }
-    if (theirs.magic != kFrameMagic || theirs.tag != tag) {
+    st = check_peer_header(theirs, tag, aux, recv_bytes);
+    if (!st.ok()) {
         close();
-        return Status::Err(ErrorCode::FormatError, "TcpControl: control frame mismatch (peer out of step)");
-    }
-    if (theirs.aux != aux) {
-        close();
-        return Status::Err(ErrorCode::InvalidArgument, "TcpControl: peer disagrees (aux " + std::to_string(aux) +
-                                                           " vs peer " + std::to_string(theirs.aux) + ")");
-    }
-    if (theirs.bytes != recv_bytes) {
-        close();
-        return Status::Err(ErrorCode::InvalidArgument,
-                           "TcpControl: peer payload " + std::to_string(theirs.bytes) + " B, expected " +
-                               std::to_string(recv_bytes) + " B");
+        return st;
     }
     st = duplex(static_cast<const uint8_t*>(send_buf), send_bytes, static_cast<uint8_t*>(recv_buf), recv_bytes,
                 timeout_ms);
@@ -2351,6 +2443,18 @@ Status RoceCollective::broadcast_bytes(void* buf, size_t bytes) { return broadca
 Status RoceCollective::barrier() {
     std::lock_guard<std::mutex> lk(impl_->ctl_mu);
     return impl_->ctl_sendrecv(kTagBarrier, 0, nullptr, 0, nullptr, 0);
+}
+
+// aux = send + recv is the same on both ranks for a matched asymmetric pair (N out / M in vs M out / N in); the frame
+// size check (peer bytes == recv_bytes) catches every other disagreement.
+Status RoceCollective::exchange_host_bytes(const void* send_buf, size_t send_bytes, void* recv_buf, size_t recv_bytes) {
+    if ((send_bytes > 0 && send_buf == nullptr) || (recv_bytes > 0 && recv_buf == nullptr)) {
+        return Status::Err(ErrorCode::InvalidArgument, "exchange_host_bytes: null buffer");
+    }
+    const uint64_t sn = static_cast<uint64_t>(send_bytes);
+    const uint64_t rn = static_cast<uint64_t>(recv_bytes);
+    std::lock_guard<std::mutex> lk(impl_->ctl_mu);
+    return impl_->ctl_sendrecv(kTagExchange, sn + rn, send_buf, sn, recv_buf, rn);
 }
 
 // =====================================================================================================================
