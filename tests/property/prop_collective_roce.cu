@@ -40,9 +40,12 @@
 //      zero rows; single launch and rows_padded pipeline paths. SKIPPED when the device reports Unsupported (CC < 12).
 //   9. Wave G2b FP8 E4M3 group-128 wire (CollectiveResNorm::fp8_ar, T = 0 / 1 / 2): (a) the raw hardware
 //      cvt.rn.satfinite.e4m3x2.f32 == the host RNE / satfinite encoder with a -> bits [15:8], b -> [7:0] (boundary,
-//      tie, saturation, signed-zero, fp32-subnormal, dense and random inputs); (b) y / h_inout / x_out / MXF4 images
-//      0-bit equal on both ranks to the BF16 fused res_norm fed (host FP8 replica y_red8, -0) for R {1,4,16,31,64} x
-//      d {256,512,1024,6656} + random d % 128 == 0 shapes, value modes 0..3 + heavy outliers (|x| ~1e-4 .. 1e3 in one
+//      tie, saturation, signed-zero, fp32-subnormal, dense and random inputs); (a') Wave G5c: the hardware decode
+//      cvt.rn.f16x2.e4m3x2 + cvt.f32.f16 == the exact decode for all 65536 x 2 codes (byte -> half order pinned,
+//      reserved -> NaN) and cvt.rn.bf16x2.f32 == 2 x RNE / canonical-NaN BF16; (b) y / h_inout / x_out / MXF4 images
+//      0-bit equal on both ranks to the BF16 fused res_norm fed (host FP8 replica y_red8, -0) for R {1,2,3,4,16,31,
+//      32,48,49,64} x d {128,256,512,1024,1152,2048,4096,6656,8192} (stage split 1 / 2) + random d % 128 == 0
+//      shapes, value modes 0..3 + heavy outliers (|x| ~1e-4 .. 1e3 in one
 //      row); y_red8 per-element error bound vs the exact sum, non-finite locality (NaN / Inf never leak to other
 //      elements, groups or rows), tensor cosine >= 0.999; each fused call advances seq by exactly 1.
 //
@@ -422,6 +425,52 @@ __global__ void st_test_e4m3x2_cvt(const float* in, uint16_t* out, uint32_t n_pa
     uint16_t d;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(d) : "f"(in[2u * i]), "f"(in[2u * i + 1u]));
     out[i] = d;
+#else
+    (void)in, (void)out, (void)n_pairs;
+#endif
+}
+
+// Wave G5c: the exact PTX sequence of the library's hardware FP8 decode (collective_roce_exact.cu
+// st_roce_fp8_cvt_f32x4: mov.b32 {lo, hi} -> cvt.rn.f16x2.e4m3x2 -> mov.b32 {h0, h1} -> cvt.f32.f16) applied to every
+// .b16 input c (out[2 c] = element of the LOW byte, out[2 c + 1] = HIGH byte), and the packed BF16 rounding
+// (st_roce_bf16x2_rn: cvt.rn.bf16x2.f32 d, hi, lo).
+__global__ void st_test_e4m3x2_dec(uint32_t* out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= 65536u) return;
+    float f0, f1, f2, f3;
+    asm("{\n"
+        "  .reg .b16 c01, c23, h0, h1, h2, h3;\n"
+        "  .reg .b32 p01, p23;\n"
+        "  mov.b32 {c01, c23}, %4;\n"
+        "  cvt.rn.f16x2.e4m3x2 p01, c01;\n"
+        "  cvt.rn.f16x2.e4m3x2 p23, c23;\n"
+        "  mov.b32 {h0, h1}, p01;\n"
+        "  mov.b32 {h2, h3}, p23;\n"
+        "  cvt.f32.f16 %0, h0;\n"
+        "  cvt.f32.f16 %1, h1;\n"
+        "  cvt.f32.f16 %2, h2;\n"
+        "  cvt.f32.f16 %3, h3;\n"
+        "}\n"
+        : "=f"(f0), "=f"(f1), "=f"(f2), "=f"(f3)
+        : "r"(c | (c << 16)));  // the high .b16 repeats c: both cvt instances checked
+    // Both instances see the same input, so their bits (NaN results included) must agree; flag a mismatch.
+    if (__float_as_uint(f0) != __float_as_uint(f2)) f0 = 12345.0f;
+    if (__float_as_uint(f1) != __float_as_uint(f3)) f1 = 12345.0f;
+    out[2u * c]      = __float_as_uint(f0);
+    out[2u * c + 1u] = __float_as_uint(f1);
+#else
+    (void)out;
+#endif
+}
+
+__global__ void st_test_bf16x2_rn(const float* in, uint32_t* out, uint32_t n_pairs) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_pairs) return;
+    uint32_t r;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(in[2u * i + 1u]), "f"(in[2u * i]));
+    out[i] = r;
 #else
     (void)in, (void)out, (void)n_pairs;
 #endif
@@ -2230,6 +2279,88 @@ bool prop_fp8_cvt(uint64_t seed) {
     return true;
 }
 
+// Property 9a' (Wave G5c): (1) the hardware decode sequence (st_test_e4m3x2_dec == the library's st_roce_fp8_cvt_f32x4)
+// gives, for EVERY .b16 input, bits == the exact host decode (f8_grid, signed, -0 for 0x80, subnormals m 2^-9) for
+// both the low byte (-> low f16 half) and the high byte (-> high half), and NaN for the reserved 0x7F / 0xFF (the
+// library replaces those); (2) cvt.rn.bf16x2.f32 d, hi, lo == (f8_f2bf_rn(lo) | f8_f2bf_rn(hi) << 16) (RNE ties, NaN
+// payloads -> canonical 0x7FFF, overflow, f32 subnormals, random bits) — the packed rounding of the FP8 combine.
+bool prop_fp8_decode(uint64_t seed) {
+    std::vector<uint32_t> got(2u * 65536u, 0);
+    uint32_t*             d_out = nullptr;
+    bool                  ok    = cudaMalloc(&d_out, got.size() * sizeof(uint32_t)) == cudaSuccess;
+    if (ok) {
+        st_test_e4m3x2_dec<<<256, 256>>>(d_out);
+        ok = cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess &&
+             cudaMemcpy(got.data(), d_out, got.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    (void)cudaFree(d_out);
+    if (!ok) {
+        std::fprintf(stderr, "[PROP FAIL] e4m3x2 decode kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
+        return false;
+    }
+    for (uint32_t c = 0; c < 65536u; ++c) {
+        for (uint32_t half = 0; half < 2u; ++half) {
+            const uint32_t b = half == 0u ? (c & 0xFFu) : (c >> 8);
+            const uint32_t g = got[2u * c + half];
+            if ((b & 0x7Fu) == 0x7Fu) {
+                if ((g & 0x7FFFFFFFu) <= 0x7F800000u) {
+                    std::fprintf(stderr, "[PROP FAIL] e4m3 decode of reserved 0x%02x (input 0x%04x) -> 0x%08x, not NaN\n",
+                                 b, c, g);
+                    return false;
+                }
+                continue;
+            }
+            const uint32_t want = f32_bits(f8_grid()[b & 0x7Fu]) | ((b & 0x80u) << 24);
+            if (g != want) {
+                std::fprintf(stderr,
+                             "[PROP FAIL] cvt.rn.f16x2.e4m3x2 + cvt.f32.f16: input 0x%04x %s byte 0x%02x -> 0x%08x, "
+                             "exact decode 0x%08x (low byte -> low half expected)\n",
+                             c, half == 0u ? "low" : "high", b, g, want);
+                return false;
+            }
+        }
+    }
+    std::vector<uint32_t> bits = {0x00000000u, 0x80000000u, 0x3F800000u, 0xBF800000u, 0x7F800000u, 0xFF800000u,
+                                  0x7FC00000u, 0xFFC00000u, 0x7FC00001u, 0xFFA00000u, 0x7F800001u, 0xFF800001u,
+                                  0x3F808000u, 0x3F818000u, 0x3F808001u, 0x3F807FFFu, 0xBF808000u, 0xBF818000u,
+                                  0x7F7FFFFFu, 0x7F7F8000u, 0x7F7F7FFFu, 0xFF7F8000u, 0x00000001u, 0x00008000u,
+                                  0x00018000u, 0x80018000u, 0x007F8000u, 0x007FFFFFu, 0x00800000u, 0x807FFFFFu};
+    prop::Rng rng(prop::trial_seed(seed, 0xBF16u));
+    for (uint32_t k = 0; k < 200000u; ++k) bits.push_back(rng.next_u32());
+    if (bits.size() % 2u != 0u) bits.push_back(0x3F800000u);
+    const uint32_t        pairs = static_cast<uint32_t>(bits.size() / 2u);
+    std::vector<uint32_t> packed(pairs, 0);
+    float*                d_in  = nullptr;
+    uint32_t*             d_pk  = nullptr;
+    ok = cudaMalloc(&d_in, bits.size() * sizeof(float)) == cudaSuccess &&
+         cudaMalloc(&d_pk, pairs * sizeof(uint32_t)) == cudaSuccess &&
+         cudaMemcpy(d_in, bits.data(), bits.size() * sizeof(uint32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+    if (ok) {
+        st_test_bf16x2_rn<<<(pairs + 255u) / 256u, 256>>>(d_in, d_pk, pairs);
+        ok = cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess &&
+             cudaMemcpy(packed.data(), d_pk, pairs * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    (void)cudaFree(d_in);
+    (void)cudaFree(d_pk);
+    if (!ok) {
+        std::fprintf(stderr, "[PROP FAIL] bf16x2 cvt kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
+        return false;
+    }
+    for (uint32_t i = 0; i < pairs; ++i) {
+        const uint32_t want = static_cast<uint32_t>(f8_f2bf_rn(bits_f32(bits[2u * i]))) |
+                              (static_cast<uint32_t>(f8_f2bf_rn(bits_f32(bits[2u * i + 1u]))) << 16);
+        if (packed[i] != want) {
+            std::fprintf(stderr,
+                         "[PROP FAIL] cvt.rn.bf16x2.f32 d, hi=0x%08x, lo=0x%08x -> 0x%08x, host (lo | hi << 16) 0x%08x\n",
+                         bits[2u * i + 1u], bits[2u * i], packed[i], want);
+            return false;
+        }
+    }
+    std::printf("[prop] PASS e4m3x2 hw decode == exact decode (65536 x 2 codes), bf16x2 rn == 2 x bf16 rn (%u pairs)\n",
+                pairs);
+    return true;
+}
+
 struct F8Trial {
     RnTrial  rn;                 // rows / d_model / flags / values (rn.mode 0..3 = gen_inputs modes)
     uint32_t terms       = 0;    // 0: no MXF4, 1 / 2
@@ -2261,8 +2392,8 @@ void fill_f8_values(prop::Rng& r, F8Trial* t) {
 // Rows clipped so the trial fits ONE slot as FP8 AND as BF16 (the reference is the BF16 fused res_norm) and the
 // scratch layout.
 F8Trial gen_f8(prop::Rng& r, uint64_t slot_bytes, uint64_t half_scratch) {
-    static const std::vector<uint64_t> dms       = {256, 512, 1024, 6656};
-    static const std::vector<uint64_t> rows_list = {1, 4, 16, 31, 64};
+    static const std::vector<uint64_t> dms       = {256, 512, 1024, 1152, 2048, 6656, 8192};
+    static const std::vector<uint64_t> rows_list = {1, 2, 3, 4, 16, 31, 47, 48, 49, 64};
     F8Trial                            t;
     t.rn.d_model            = static_cast<uint32_t>(r.chance(3, 4) ? r.pick(dms) : 128u * r.range(1, 64));
     const uint64_t row_b    = 2 * uint64_t(t.rn.d_model);
@@ -2536,8 +2667,11 @@ bool run_f8_trial(Fabric& f, MxBufs mb[2], const F8Trial& t, std::string* why, b
     return true;
 }
 
-// Deterministic sweep (R {1, 4, 16, 31, 64} x d {256, 512, 1024, 6656} x T {0, 1, 2}, rotating x mode / value mode /
-// outliers / flags; rows clipped to the fabric) then random trials. SKIPPED when the device reports Unsupported.
+// Deterministic sweep (R {1, 2, 3, 4, 16, 31, 32, 48, 49, 64} x d {128, 256, 512, 1024, 1152, 2048, 4096, 6656, 8192}
+// x T {0, 1, 2}, rotating x mode / value mode / outliers / flags; rows clipped to the fabric) then random trials.
+// Wave G5c: covers the multi-CTA stage with split 2 (d >= 1024, rows <= 48: incl. the asymmetric 4 / 5-group halves of
+// d = 1152 and R = 31 x 6656), split 1 (d < 1024, R = 49 / 64) and the single-CTA kernel (R = 1). SKIPPED when the
+// device reports Unsupported.
 bool prop_res_norm_fp8(CudaDevice& dev, Fabric& f, const prop::Config& cfg, const char* name) {
     const uint64_t slot = f.ep[0].comm->slot_bytes();
     const uint64_t half = f.scratch / 2;
@@ -2548,8 +2682,8 @@ bool prop_res_norm_fp8(CudaDevice& dev, Fabric& f, const prop::Config& cfg, cons
     uint32_t    idx         = 0;
     double      min_cos     = 1.0;
     std::string why;
-    const uint32_t rows_list[] = {1, 4, 16, 31, 64};
-    const uint32_t dms[]       = {256, 512, 1024, 6656};
+    const uint32_t rows_list[] = {1, 2, 3, 4, 16, 31, 32, 48, 49, 64};
+    const uint32_t dms[]       = {128, 256, 512, 1024, 1152, 2048, 4096, 6656, 8192};
     for (const uint32_t rows0 : rows_list) {
         for (const uint32_t dm : dms) {
             const uint64_t max_rows = std::min(slot, half) / (2u * uint64_t(dm));
@@ -2886,6 +3020,7 @@ int main(int argc, char** argv) {
         (void)cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0);
         if (major > 8 || (major == 8 && minor >= 9)) {
             ok = prop_fp8_cvt(cfg.seed) && ok;
+            ok = prop_fp8_decode(cfg.seed) && ok;  // Wave G5c hardware decode + packed BF16 rounding
         } else {
             std::printf("[prop] SKIP e4m3x2 cvt: CC %d.%d < 8.9\n", major, minor);
         }
