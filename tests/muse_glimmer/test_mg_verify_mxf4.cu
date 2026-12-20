@@ -15,7 +15,7 @@
 //     duplicated weight rows => exact ties, all-NaN row, zero row, negative scalar_scale (-0 logits), vocab_offset).
 //   * strict rows-exact: rows of R = 1 / 16 / 31 / 64 calls (each on its own quantized prefix) are memcmp-identical
 //     to the same rows of an R = 64 call, for every launcher and T.
-//   * argument guards (nothing written on rejection), kernel resource audit (27 distinct kernels, localSizeBytes == 0,
+//   * argument guards (nothing written on rejection), kernel resource audit (25 distinct kernels, localSizeBytes == 0,
 //     static SMEM <= 48 KiB), occupancy report (every (op, BM, T) incl. qkvg's own BM 32 warp-ring kernel).
 //   * micro-benchmark (skip with --no-bench): every MG-1.5 TP=2 verify shape (qkvg, o_proj, gate_up_swiglu, mlp_down,
 //     lm_head + argmax) x T {1, 2} x R {1, 16, 31, 32, 64}: verify launcher vs prefill MXF4 GEMM(s) on the same quantized
@@ -221,34 +221,32 @@ void test_cpu() {
                     mg_verify_mxf4_warp_stage_bytes(bnw), mg_verify_mxf4_stages(bnw), smem, mc);
     }
     report(resident, "every warp-ring tile: static SMEM <= 48 KiB, min CTAs x (SMEM + 1 KiB) <= 100 KiB, >= 3 CTAs / SM");
-    // Schedule routing (Wave G8b): BM 16 warp ring, BM 64 CTA ring; BM 32: CTA ring for linear and gate_up (T 1 / 2),
-    // warp ring for qkvg / lm_head (T 1 / 2).
+    // Schedule routing (Wave G9c): BM 16 warp ring, BM 64 CTA ring, BM 32 CTA ring for every op (128 B/row, GKt 4).
     using Op = MgVerifyMxf4Op;
-    bool route = kMgVerifyMxf4Bm32CtaMask == 0x0Fu;
+    bool route = kMgVerifyMxf4Bm32CtaMask == 0xFFu;
     for (Op op : {Op::Store, Op::GateUpSwiglu, Op::LmHeadArgmax, Op::Qkvg}) {
         for (uint32_t T = 1; T <= 2; ++T) {
-            const bool want32 = op == Op::Store || op == Op::GateUpSwiglu;
             route = route && !mg_verify_mxf4_cta_ring(op, 16u, T) && mg_verify_mxf4_cta_ring(op, 64u, T) &&
-                    mg_verify_mxf4_cta_ring(op, 32u, T) == want32;
+                    mg_verify_mxf4_cta_ring(op, 32u, T);
         }
     }
-    report(route, "schedule routing: BM 16 warp / BM 64 CTA ring; BM 32 CTA ring = linear + gate_up T1+T2");
+    report(route, "schedule routing: BM 16 warp / BM 32+64 CTA ring (Wave G9c 0xFF, GKt 4)");
     const uint32_t o32t1 = mg_verify_mxf4_min_ctas(Op::Store, 32u, 1u), o32t2 = mg_verify_mxf4_min_ctas(Op::Store, 32u, 2u);
     const uint32_t g32t1 = mg_verify_mxf4_min_ctas(Op::GateUpSwiglu, 32u, 1u);
     const uint32_t g32t2 = mg_verify_mxf4_min_ctas(Op::GateUpSwiglu, 32u, 2u);
     const uint32_t l32t1 = mg_verify_mxf4_min_ctas(Op::LmHeadArgmax, 32u, 1u);
     const uint32_t q32t2 = mg_verify_mxf4_min_ctas(Op::Qkvg, 32u, 2u);
-    report(o32t1 == 5u && o32t2 == 3u && g32t1 == 5u && g32t2 == 3u && l32t1 == 3u && q32t2 == 5u &&
-               mg_verify_mxf4_smem_bytes(Op::Store, 32u, 1u) == 19456u &&
-               mg_verify_mxf4_smem_bytes(Op::GateUpSwiglu, 32u, 1u) == 19456u &&
-               mg_verify_mxf4_smem_bytes(Op::GateUpSwiglu, 32u, 2u) == 29696u &&
+    report(o32t1 == 3u && o32t2 == 2u && g32t1 == 3u && g32t2 == 2u && l32t1 == 2u && q32t2 == 2u &&
+               mg_verify_mxf4_smem_bytes(Op::Store, 32u, 1u) == 29184u &&
+               mg_verify_mxf4_smem_bytes(Op::GateUpSwiglu, 32u, 1u) == 29184u &&
+               mg_verify_mxf4_smem_bytes(Op::GateUpSwiglu, 32u, 2u) == 44544u &&
                mg_verify_mxf4_smem_bytes(Op::GateUpSwiglu, 16u, 1u) == mg_verify_mxf4_smem_bytes(32u) &&
                mg_verify_mxf4_min_ctas(Op::GateUpSwiglu, 16u, 2u) == 5u &&
-               mg_verify_mxf4_smem_bytes(Op::LmHeadArgmax, 32u, 1u) == mg_verify_mxf4_smem_bytes(64u) &&
-               mg_verify_mxf4_smem_bytes(Op::LmHeadArgmax, 32u, 2u) == mg_verify_mxf4_smem_bytes(64u) &&
-               mg_verify_mxf4_smem_bytes(Op::Qkvg, 32u, 1u) == mg_verify_mxf4_smem_bytes(32u),
-           "BM 32 residency: linear T1 %u (5) / T2 %u (3), gate_up T1 %u (5, 19456 B) / T2 %u (3, 29696 B) CTAs / SM, "
-           "lm_head T1 %u (3), qkvg T2 %u (5); gate_up BM 16 warp ring 18432 B / 5",
+               mg_verify_mxf4_smem_bytes(Op::LmHeadArgmax, 32u, 1u) == 43008u &&
+               mg_verify_mxf4_smem_bytes(Op::LmHeadArgmax, 32u, 2u) == 38912u &&
+               mg_verify_mxf4_smem_bytes(Op::Qkvg, 32u, 1u) == 29184u,
+           "BM 32 residency: linear T1 %u (3) / T2 %u (2), gate_up T1 %u (3, 29184 B) / T2 %u (2, 44544 B) CTAs / SM, "
+           "lm_head T1 %u (2, 43008 B), qkvg T2 %u (2, 44544 B); gate_up BM 16 warp ring 18432 B / 5",
            o32t1, o32t2, g32t1, g32t2, l32t1, q32t2);
     report(mg_verify_mxf4_groups(64) == 1u && mg_verify_mxf4_groups(256) == 1u && mg_verify_mxf4_groups(320) == 2u &&
                mg_verify_mxf4_groups(kMgHiddenSize) == 26u && mg_verify_mxf4_groups(kMgInterSize / 2u) == 39u,

@@ -216,33 +216,47 @@ constexpr uint32_t mg_verify_mxf4_min_ctas(uint32_t bnw) noexcept {
     return mg_verify_mxf4_min_ctas_for_smem(mg_verify_mxf4_smem_bytes(bnw));
 }
 
-// CTA ring (A staged once per CTA; BM 32 / 64). One stage = kMgVerifyMxf4CtaGroupKt k-tiles:
-//   A E2M1 [bm][GKt T 32 B] + A scale slot blocks [GKt T][256 B] + weights [bnw][GKt 32 B] + weight scales [bnw][GKt 4 B]
-inline constexpr uint32_t kMgVerifyMxf4CtaGroupKt = 2;  // k-tiles per CTA-ring stage (64 B per weight row)
-constexpr uint32_t mg_verify_mxf4_cta_stage_bytes(uint32_t bnw, uint32_t bm, uint32_t terms) noexcept {
-    return kMgVerifyMxf4CtaGroupKt * (32u * bm * terms + 256u * terms + 36u * bnw);
+// CTA ring (A staged once per CTA; BM 32 / 64). Wave G9c: default kMgVerifyMxf4CtaGroupKt = 4 (128 B/row per stage,
+// matching the warp ring's full DRAM line width; clamped to 2 when 2 stages of GKt=4 exceed 48 KiB or 2 CTAs/SM),
+// 3 stages requested (clamped to 2 when 3 stages exceed 48 KiB or 2 CTAs/SM).
+inline constexpr uint32_t kMgVerifyMxf4CtaGroupKt = 4;  // requested k-tiles per CTA-ring stage (128 B per weight row)
+inline constexpr uint32_t kMgVerifyMxf4CtaStages  = 3;  // requested ring depth (stages), clamped per tile to >= 2
+constexpr bool mg_verify_mxf4_cta_fits(uint32_t bytes) noexcept {
+    return bytes <= kMgVerifyMxf4StaticSmemMax &&
+           kMgVerifyMxf4SmemPerSm / (bytes + kMgVerifyMxf4SmemReservedCta) >= 2u;
 }
-// Ring depth (stages): 4 for BNW 32, 3 for BNW 64.
-constexpr uint32_t mg_verify_mxf4_cta_stages(uint32_t bnw) noexcept { return bnw <= 32u ? 4u : 3u; }
+constexpr uint32_t mg_verify_mxf4_cta_gkt(uint32_t bnw, uint32_t bm, uint32_t terms) noexcept {
+    const uint32_t per_kt = 32u * bm * terms + 256u * terms + 36u * bnw;
+    return mg_verify_mxf4_cta_fits(2u * kMgVerifyMxf4CtaGroupKt * per_kt) ? kMgVerifyMxf4CtaGroupKt : 2u;
+}
+constexpr uint32_t mg_verify_mxf4_cta_stage_bytes(uint32_t bnw, uint32_t bm, uint32_t terms) noexcept {
+    return mg_verify_mxf4_cta_gkt(bnw, bm, terms) * (32u * bm * terms + 256u * terms + 36u * bnw);
+}
+// Ring depth (stages), clamped per tile so static SMEM <= 48 KiB and >= 2 CTAs/SM.
+constexpr uint32_t mg_verify_mxf4_cta_stages(uint32_t bnw, uint32_t bm = 32u, uint32_t terms = 1u) noexcept {
+    const uint32_t sb = mg_verify_mxf4_cta_stage_bytes(bnw, bm, terms);
+    uint32_t       s  = kMgVerifyMxf4CtaStages;
+    while (s > 2u && !mg_verify_mxf4_cta_fits(s * sb)) --s;
+    return s;
+}
 // CTA-ring groups for k: ceil((k / 64) / GKt).
 constexpr uint32_t mg_verify_mxf4_cta_groups(uint32_t k) noexcept {
     return (k / kMgMxf4KAlign + kMgVerifyMxf4CtaGroupKt - 1u) / kMgVerifyMxf4CtaGroupKt;
 }
 // Static SMEM / min CTAs of a CTA-ring kernel (bnw, bm, terms).
 constexpr uint32_t mg_verify_mxf4_cta_smem_bytes(uint32_t bnw, uint32_t bm, uint32_t terms) noexcept {
-    return mg_verify_mxf4_cta_stages(bnw) * mg_verify_mxf4_cta_stage_bytes(bnw, bm, terms);
+    return mg_verify_mxf4_cta_stages(bnw, bm, terms) * mg_verify_mxf4_cta_stage_bytes(bnw, bm, terms);
 }
 constexpr uint32_t mg_verify_mxf4_cta_min_ctas(uint32_t bnw, uint32_t bm, uint32_t terms) noexcept {
     return mg_verify_mxf4_min_ctas_for_smem(mg_verify_mxf4_cta_smem_bytes(bnw, bm, terms));
 }
 
 // Main-loop schedule of the kernel serving (op, bm, terms): true => CTA ring, false => warp ring. BM 16 => warp ring,
-// BM 64 => CTA ring; BM 32 => CTA ring iff bit (2 op + terms - 1) of kMgVerifyMxf4Bm32CtaMask is set (default 0x0F:
-// Store T 1 / T 2 [bits 0, 1] and GateUpSwiglu T 1 / T 2 [bits 2, 3] (Wave G8b, BNW 32); LmHeadArgmax [bits 4, 5]
-// stays on the faster warp ring at 204.2 GB/s, Qkvg [bits 6, 7] on its own warp-ring kernel). mg_verify_mxf4.cu's
-// MGV_BM32_CTA overrides the mask for Spark A/B bisects (-DMGV_BM32_CTA=0x00 == every BM 32 op on the warp ring,
-// 0x03 == Wave G7, 0xFF == every BM 32 op on the CTA ring); the .cu pins it to this default.
-inline constexpr uint32_t kMgVerifyMxf4Bm32CtaMask = 0x0Fu;
+// BM 64 => CTA ring; BM 32 => CTA ring iff bit (2 op + terms - 1) of kMgVerifyMxf4Bm32CtaMask is set (Wave G9c default
+// 0xFF: every BM 32 op on the 128 B/row CTA ring — measured GB10 T1 R 32: mlp_down 223-231 GB/s, gate_up 215 GB/s,
+// o_proj 214 GB/s, lm_head 202 GB/s, qkvg 195-209 GB/s). mg_verify_mxf4.cu's MGV_BM32_CTA overrides the mask for Spark
+// A/B bisects (-DMGV_BM32_CTA=0x00 == every BM 32 op on the warp ring, 0x0F == Wave G8b); the .cu pins it to 0xFF.
+inline constexpr uint32_t kMgVerifyMxf4Bm32CtaMask = 0xFFu;
 constexpr bool mg_verify_mxf4_cta_ring_mask(uint32_t mask, MgVerifyMxf4Op op, uint32_t bm, uint32_t terms) noexcept {
     if (bm <= 16u) return false;
     if (bm > 32u) return true;
@@ -362,10 +376,10 @@ Status mg_verify_mxf4_lm_head_argmax(cudaStream_t stream, const MgMxf4Rows& a, c
 // ---------------------------------------------------------------------------------------------------------------------
 // Resource audit over every DISTINCT kernel instantiated in mg_verify_mxf4.cu (cudaFuncGetAttributes): linear 3 BM x
 // 2 T x 2 out dtypes + gate_up 3 x 2 (BNW 32 like linear, but its own SwiGLU epilogue => distinct) + lm_head 3 x 2 +
-// qkvg's own BM 32 warp-ring kernels 2 T (its BM 16 / 64 kernels are linear's BF16 ones) + 1 final reduce = 27 (with
-// the default kMgVerifyMxf4Bm32CtaMask). max localSizeBytes (must be 0), max numRegs, max static SMEM bytes, number
-// of kernels inspected. Any pointer may be null.
-inline constexpr uint32_t kMgVerifyMxf4NumKernels = 27;
+// qkvg shares linear's BF16 kernels at every BM (BM 32 CTA ring too under Wave G9c 0xFF) + 1 final reduce = 25.
+// max localSizeBytes (must be 0), max numRegs, max static SMEM bytes, number of kernels inspected. Any pointer may be
+// null.
+inline constexpr uint32_t kMgVerifyMxf4NumKernels = 25;
 Status mg_verify_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels,
                                             uint32_t* max_static_smem = nullptr);
 

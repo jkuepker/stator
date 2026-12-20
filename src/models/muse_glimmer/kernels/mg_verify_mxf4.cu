@@ -96,10 +96,10 @@ static_assert(WCfg<32u>::kStage == 1152u && WCfg<32u>::kBytes == 18432u && WCfg<
 // BM 32 / 64 CTA ring (A staged once per CTA; see the header). MGV_CGKT / MGV_CS32 / MGV_CS64 are tuning overrides
 // (the header arithmetic is pinned to the defaults below; every override is re-checked by the static_asserts).
 #ifndef MGV_CGKT
-#define MGV_CGKT 2
+#define MGV_CGKT 4
 #endif
 #ifndef MGV_CS32
-#define MGV_CS32 4
+#define MGV_CS32 3
 #endif
 #ifndef MGV_CS64
 #define MGV_CS64 3
@@ -162,12 +162,13 @@ struct CCfg {
     static_assert(kBytes >= 8u * 4u * kMgVerifyMxf4MaxRows, "the argmax epilogue reuses the ring: [4 warps][64] x 2");
     static_assert(kBytes >= kMgVerifyMxf4MaxRows * 32u, "the SwiGLU epilogue reuses the ring: [2][64][4] BF16-pair words");
 };
-#if MGV_CGKT == 2 && MGV_CS32 == 4 && MGV_CS64 == 3
+#if MGV_CGKT == 4 && MGV_CS32 == 3 && MGV_CS64 == 3
 template <uint32_t kBM, uint32_t kBNW, uint32_t kTerms>
 constexpr bool ccfg_matches_header() {
     using C = CCfg<kBM, kBNW, kTerms>;
-    return C::kGKt == kMgVerifyMxf4CtaGroupKt && C::kStage == mg_verify_mxf4_cta_stage_bytes(kBNW, kBM, kTerms) &&
-           C::kStages == mg_verify_mxf4_cta_stages(kBNW) &&
+    return C::kGKt == mg_verify_mxf4_cta_gkt(kBNW, kBM, kTerms) &&
+           C::kStage == mg_verify_mxf4_cta_stage_bytes(kBNW, kBM, kTerms) &&
+           C::kStages == mg_verify_mxf4_cta_stages(kBNW, kBM, kTerms) &&
            C::kBytes == mg_verify_mxf4_cta_smem_bytes(kBNW, kBM, kTerms) &&
            C::kMinCtas == mg_verify_mxf4_cta_min_ctas(kBNW, kBM, kTerms);
 }
@@ -176,21 +177,21 @@ static_assert(ccfg_matches_header<32u, 32u, 1u>() && ccfg_matches_header<32u, 32
                   ccfg_matches_header<64u, 32u, 1u>() && ccfg_matches_header<64u, 32u, 2u>() &&
                   ccfg_matches_header<64u, 64u, 1u>() && ccfg_matches_header<64u, 64u, 2u>(),
               "CTA-ring tiles == mg_verify_mxf4.hpp arithmetic");
-// Audit: (BM, BNW, T): stage x stages = SMEM, min CTAs / SM.
-static_assert(CCfg<32u, 32u, 1u>::kStage == 4864u && CCfg<32u, 32u, 1u>::kBytes == 19456u &&
-                  CCfg<32u, 32u, 1u>::kMinCtas == 5u && CCfg<32u, 32u, 2u>::kStage == 7424u &&
-                  CCfg<32u, 32u, 2u>::kBytes == 29696u && CCfg<32u, 32u, 2u>::kMinCtas == 3u &&
-                  CCfg<32u, 64u, 1u>::kStage == 7168u && CCfg<32u, 64u, 1u>::kBytes == 21504u &&
-                  CCfg<32u, 64u, 1u>::kMinCtas == 4u && CCfg<32u, 64u, 2u>::kStage == 9728u &&
-                  CCfg<32u, 64u, 2u>::kBytes == 29184u && CCfg<32u, 64u, 2u>::kMinCtas == 3u,
+// Audit (Wave G9c: GKt 4, 3 stages requested, clamped per tile): (BM, BNW, T): stage x stages = SMEM, min CTAs / SM.
+static_assert(CCfg<32u, 32u, 1u>::kStage == 9728u && CCfg<32u, 32u, 1u>::kBytes == 29184u &&
+                  CCfg<32u, 32u, 1u>::kMinCtas == 3u && CCfg<32u, 32u, 2u>::kStage == 14848u &&
+                  CCfg<32u, 32u, 2u>::kBytes == 44544u && CCfg<32u, 32u, 2u>::kMinCtas == 2u &&
+                  CCfg<32u, 64u, 1u>::kStage == 14336u && CCfg<32u, 64u, 1u>::kBytes == 43008u &&
+                  CCfg<32u, 64u, 1u>::kMinCtas == 2u && CCfg<32u, 64u, 2u>::kStage == 19456u &&
+                  CCfg<32u, 64u, 2u>::kBytes == 38912u && CCfg<32u, 64u, 2u>::kMinCtas == 2u,
               "CTA-ring audit table (BM 32)");
-static_assert(CCfg<64u, 32u, 1u>::kStage == 6912u && CCfg<64u, 32u, 1u>::kBytes == 27648u &&
-                  CCfg<64u, 32u, 1u>::kMinCtas == 3u && CCfg<64u, 32u, 2u>::kStage == 11520u &&
+static_assert(CCfg<64u, 32u, 1u>::kStage == 13824u && CCfg<64u, 32u, 1u>::kBytes == 41472u &&
+                  CCfg<64u, 32u, 1u>::kMinCtas == 2u && CCfg<64u, 32u, 2u>::kStage == 23040u &&
                   CCfg<64u, 32u, 2u>::kBytes == 46080u && CCfg<64u, 32u, 2u>::kMinCtas == 2u &&
-                  CCfg<64u, 64u, 1u>::kStage == 9216u && CCfg<64u, 64u, 1u>::kBytes == 27648u &&
-                  CCfg<64u, 64u, 1u>::kMinCtas == 3u && CCfg<64u, 64u, 2u>::kStage == 13824u &&
+                  CCfg<64u, 64u, 1u>::kStage == 18432u && CCfg<64u, 64u, 1u>::kBytes == 36864u &&
+                  CCfg<64u, 64u, 1u>::kMinCtas == 2u && CCfg<64u, 64u, 2u>::kStage == 13824u &&
                   CCfg<64u, 64u, 2u>::kBytes == 41472u && CCfg<64u, 64u, 2u>::kMinCtas == 2u,
-              "CTA-ring audit table");
+              "CTA-ring audit table (BM 64)");
 #endif
 
 // The configuration serving (BM, BNW, T, schedule): kCta => CTA ring (CCfg), else warp ring (WCfg). std::conditional
@@ -203,10 +204,10 @@ using KCfg = std::conditional_t<kCta, CCfg<kBM, kBNW, kTerms>, WCfg<kBNW>>;
 // Wave G7 routing; 0xFF: all on the CTA ring); the header arithmetic (tests, occupancy expectations,
 // kMgVerifyMxf4NumKernels) is pinned to the default 0x0F (linear + gate_up T 1 / T 2).
 #ifndef MGV_BM32_CTA
-#define MGV_BM32_CTA 0x0F
+#define MGV_BM32_CTA 0xFF
 #endif
 constexpr uint32_t kBm32CtaMask = MGV_BM32_CTA;
-#if MGV_BM32_CTA == 0x0F
+#if MGV_BM32_CTA == 0xFF
 static_assert(kBm32CtaMask == kMgVerifyMxf4Bm32CtaMask, "default BM 32 routing == mg_verify_mxf4.hpp");
 #endif
 

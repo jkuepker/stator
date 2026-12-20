@@ -155,19 +155,18 @@ bool prop_smem() {
     };
     const Pin pins[24] = {
         {Op::Store, 16, 1, false, 18432, 5},        {Op::Store, 16, 2, false, 18432, 5},
-        {Op::Store, 32, 1, true, 19456, 5},         {Op::Store, 32, 2, true, 29696, 3},
-        {Op::Store, 64, 1, true, 27648, 3},         {Op::Store, 64, 2, true, 46080, 2},
+        {Op::Store, 32, 1, true, 29184, 3},         {Op::Store, 32, 2, true, 44544, 2},
+        {Op::Store, 64, 1, true, 41472, 2},         {Op::Store, 64, 2, true, 46080, 2},
         {Op::Qkvg, 16, 1, false, 18432, 5},         {Op::Qkvg, 16, 2, false, 18432, 5},
-        {Op::Qkvg, 32, 1, false, 18432, 5},         {Op::Qkvg, 32, 2, false, 18432, 5},
-        {Op::Qkvg, 64, 1, true, 27648, 3},          {Op::Qkvg, 64, 2, true, 46080, 2},
+        {Op::Qkvg, 32, 1, true, 29184, 3},          {Op::Qkvg, 32, 2, true, 44544, 2},
+        {Op::Qkvg, 64, 1, true, 41472, 2},          {Op::Qkvg, 64, 2, true, 46080, 2},
         {Op::GateUpSwiglu, 16, 1, false, 18432, 5}, {Op::GateUpSwiglu, 16, 2, false, 18432, 5},
-        {Op::GateUpSwiglu, 32, 1, true, 19456, 5},  {Op::GateUpSwiglu, 32, 2, true, 29696, 3},
-        {Op::GateUpSwiglu, 64, 1, true, 27648, 3},  {Op::GateUpSwiglu, 64, 2, true, 46080, 2},
+        {Op::GateUpSwiglu, 32, 1, true, 29184, 3},  {Op::GateUpSwiglu, 32, 2, true, 44544, 2},
+        {Op::GateUpSwiglu, 64, 1, true, 41472, 2},  {Op::GateUpSwiglu, 64, 2, true, 46080, 2},
         {Op::LmHeadArgmax, 16, 1, false, 27648, 3}, {Op::LmHeadArgmax, 16, 2, false, 27648, 3},
-        {Op::LmHeadArgmax, 32, 1, false, 27648, 3}, {Op::LmHeadArgmax, 32, 2, false, 27648, 3},
-        {Op::LmHeadArgmax, 64, 1, true, 27648, 3},  {Op::LmHeadArgmax, 64, 2, true, 41472, 2}};
-    const uint32_t gk = kMgVerifyMxf4CtaGroupKt;
-    ok = ok && kMgVerifyMxf4Bm32CtaMask == 0x0Fu;
+        {Op::LmHeadArgmax, 32, 1, true, 43008, 2},  {Op::LmHeadArgmax, 32, 2, true, 38912, 2},
+        {Op::LmHeadArgmax, 64, 1, true, 36864, 2},  {Op::LmHeadArgmax, 64, 2, true, 41472, 2}};
+    ok = ok && kMgVerifyMxf4Bm32CtaMask == 0xFFu;
     // Tile widths: BNW 32 for linear / qkvg / gate_up (16 gate + 16 up rows), 64 for lm_head; output columns 32 / 16 /
     // 64.
     ok = ok && mg_verify_mxf4_bnw(Op::Store) == 32u && mg_verify_mxf4_bnw(Op::Qkvg) == 32u &&
@@ -188,13 +187,14 @@ bool prop_smem() {
         if (!pn.cta) {
             t_ok = t_ok && pn.bm <= 32u && sm == mg_verify_mxf4_smem_bytes(bnw) && mc == mg_verify_mxf4_min_ctas(bnw);
         } else {
+            const uint32_t gkt   = mg_verify_mxf4_cta_gkt(bnw, pn.bm, pn.t);
             const uint32_t stage = mg_verify_mxf4_cta_stage_bytes(bnw, pn.bm, pn.t);
-            const uint32_t st    = mg_verify_mxf4_cta_stages(bnw);
-            const uint32_t aq = pn.bm * gk * pn.t * 32u, as = gk * pn.t * 256u, wq = bnw * gk * 32u, ws = bnw * gk * 4u;
-            t_ok = t_ok && pn.bm >= 32u && (gk == 2u || gk == 4u) && stage == aq + as + wq + ws && aq % 128u == 0u &&
+            const uint32_t st    = mg_verify_mxf4_cta_stages(bnw, pn.bm, pn.t);
+            const uint32_t aq = pn.bm * gkt * pn.t * 32u, as = gkt * pn.t * 256u, wq = bnw * gkt * 32u, ws = bnw * gkt * 4u;
+            t_ok = t_ok && pn.bm >= 32u && (gkt == 2u || gkt == 4u) && stage == aq + as + wq + ws && aq % 128u == 0u &&
                    as % 128u == 0u && wq % 128u == 0u && ws % 128u == 0u && st >= 2u && st <= 4u &&
                    sm == st * stage && sm == mg_verify_mxf4_cta_smem_bytes(bnw, pn.bm, pn.t) &&
-                   mc == mg_verify_mxf4_cta_min_ctas(bnw, pn.bm, pn.t) && gk * pn.t * 16u <= kMgVerifyMxf4Threads;
+                   mc == mg_verify_mxf4_cta_min_ctas(bnw, pn.bm, pn.t) && gkt * pn.t * 16u <= kMgVerifyMxf4Threads;
         }
         if (!t_ok)
             std::fprintf(stderr, "[PROP FAIL] P3 op %u BM %u BNW %u T %u: cta %d smem %u (want %u) min %u (want %u)\n",
