@@ -18,7 +18,8 @@
 //     exact ties (duplicated hot weight rows straddling CTA / n8 boundaries -> lowest id), NaN-scale rows (ignored),
 //     all-NaN rows (id vocab_offset, NaN), all-zero rows (+-0 ties), every tiling (K split 8 / 4 / 2 / 1),
 //     vocab_offset; R-row == 1-row
-//   * guards (rows 0 no-op, Unsupported / InvalidArgument codes, nothing enqueued), resource audit (LOCAL 0)
+//   * guards (rows 0 no-op, Unsupported / InvalidArgument codes, nothing enqueued), resource audit (LOCAL 0; per
+//     dual-m16 kernel regs / localSizeBytes / resident CTAs per SM vs its __launch_bounds__, [MG_W4F_M32_2CTA=v])
 //   * micro-benchmark (informational): fused vs unfused at R = 1, 16, 32, 46, 61 and 64 on TP = 1 and TP = 2 shapes
 //     (ms, GB/s), R = 32 single-pass vs two 16-row passes, R > 32 single kM64 pass vs a 32 + (R - 32) split, and the
 //     +ms cost of R = 46 / 61 / 64 over R = 32 for qkvg, o_proj, gate_up_swiglu, mlp_down and lm_head+argmax
@@ -500,13 +501,14 @@ void test_guards() {
     const Status s7 = mg_nvfp4_lm_head_argmax_w4a16_mma(g_s, x.p, W, ids.p, nullptr, 65, 0, ws.p, ws.bytes());
     const Status s8 = mg_nvfp4_lm_head_argmax_w4a16_mma(g_s, x.p, W, ids.p, nullptr, 1, 0, ws.p, 8);
     const Status s9 = mg_nvfp4_gate_up_swiglu_w4a16_mma(g_s, x.p, W, W, o.p, 2, 32);
+    const Status sA = mg_nvfp4_gate_up_swiglu_w4a16_mma(g_s, x.p, W, W, o.p, 17, 0, (1u << 30) + 8u);
     report(s0.ok() && s1.code == ErrorCode::Unsupported && s2.code == ErrorCode::Unsupported &&
                s3.code == ErrorCode::Unsupported && s4.code == ErrorCode::InvalidArgument &&
                s5.code == ErrorCode::Unsupported && s6.code == ErrorCode::Unsupported &&
                s7.code == ErrorCode::InvalidArgument && s8.code == ErrorCode::InvalidArgument &&
-               s9.code == ErrorCode::InvalidArgument && sync_ok("guards"),
-           "rows 0 no-op; K %% 32 / misaligned x / I32 out / q.n != gate.n / gate.n != up.n -> Unsupported; out "
-           "aliases x / lm_head rows 65 / short workspace / ldo < N -> InvalidArgument");
+               s9.code == ErrorCode::InvalidArgument && sA.code == ErrorCode::Unsupported && sync_ok("guards"),
+           "rows 0 no-op; K %% 32 / misaligned x / I32 out / q.n != gate.n / gate.n != up.n / ldx > 2^30 -> "
+           "Unsupported; out aliases x / lm_head rows 65 / short workspace / ldo < N -> InvalidArgument");
     // lm_head: a workspace sized for 16 rows serves R <= 16 but not R = 17 (the [rows][G] partial layout); the default
     // (32-row) workspace does not serve R = 33.
     DBuf<uint8_t> ws16(mg_nvfp4_lm_head_argmax_workspace_bytes(64u, 16u));
@@ -535,6 +537,29 @@ void test_attrs() {
            "+ 4 r16 quad-m16), max localSizeBytes %u (want 0), max regs %u [%s]%s%s",
            nk, lb, regs, mg_decode_fused_load_config_for_test(), st.ok() ? "" : " -- ",
            st.ok() ? "" : st.message.c_str());
+
+    // Dual-m16 (kM32, R = 17..32) kernels one by one: LOCAL 0, the __launch_bounds__ CTAs / SM actually resident
+    // (MG_W4F_M32_2CTA=1: 2 CTAs = 16 warps / SM => <= 128 registers on GB10's 65536-register SM; 0: 1 CTA / SM).
+    static const char* const kM32Names[kMgW4fM32Kernels] = {"single", "qkvg", "gate_up_swiglu", "lm_head_argmax"};
+    MgW4fM32Attrs            m{};
+    const Status             sm = mg_decode_fused_m32_attrs_for_test(&m);
+    bool                     ok = sm.ok() && (m.two_cta == 0u || m.two_cta == 1u);
+    for (uint32_t k = 0; k < kMgW4fM32Kernels && sm.ok(); ++k) {
+        const uint32_t reg_cap = m.min_ctas[k] >= 2u ? 128u : 255u;
+        const bool     kok     = m.local_bytes[k] == 0u && m.regs[k] <= reg_cap &&
+                         m.min_ctas[k] == (m.q_pipe[k] != 0u ? 2u : 1u) && m.ctas_per_sm[k] >= m.min_ctas[k] &&
+                         (m.two_cta != 0u || m.q_pipe[k] == 0u);
+        ok = ok && kok;
+        std::printf("    [MG_W4F_M32_2CTA=%u] kM32 %-15s q-pipe %u: regs %3u (cap %u), localSizeBytes %u, "
+                    "__launch_bounds__ min %u CTAs / SM, resident %u CTAs / SM%s\n",
+                    m.two_cta, kM32Names[k], m.q_pipe[k], m.regs[k], reg_cap, m.local_bytes[k], m.min_ctas[k],
+                    m.ctas_per_sm[k], kok ? "" : "  <-- FAIL");
+    }
+    report(ok,
+           "[MG_W4F_M32_2CTA=%u] kM32 (R 17..32) kernels: localSizeBytes == 0, regs within the launch-bounds cap, "
+           "resident CTAs / SM >= launch-bounds min (gate_up_swiglu: regs %u, localSizeBytes %u, %u CTAs / SM)%s%s",
+           m.two_cta, m.regs[2], m.local_bytes[2], m.ctas_per_sm[2], sm.ok() ? "" : " -- ",
+           sm.ok() ? "" : sm.message.c_str());
 }
 
 // =====================================================================================================================
