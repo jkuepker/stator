@@ -1438,7 +1438,7 @@ __global__ void st_roce_allreduce_bf16_hc_write_exact(RoceKernelParams p) {
 // ---- Kernels: v24 multi-CTA pipeline ---------------------------------------------------------------------------------
 // Stage chunk bytes [src_off, src_off + nbytes) of p.src into stage_send[slot(seq)], seq = dev_seq + seq_ahead; the
 // last CTA (device-memory atomic ticket) rings. p.ticket is 0 at entry and 0 again when the grid retires.
-__launch_bounds__(kRoceThreads)
+__launch_bounds__(kRoceThreads, 1)
 __global__ void st_roce_stage_multi_exact(RoceKernelParams p, uint64_t src_off, uint64_t nbytes, uint32_t chunk_idx,
                                           uint32_t nchunks, uint32_t seq_ahead) {
     __shared__ uint32_t           s_go;
