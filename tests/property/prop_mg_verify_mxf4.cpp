@@ -163,10 +163,10 @@ bool prop_smem() {
         {Op::GateUpSwiglu, 32, 1, false, 27648, 3}, {Op::GateUpSwiglu, 32, 2, false, 27648, 3},
         {Op::GateUpSwiglu, 64, 1, true, 27648, 3},  {Op::GateUpSwiglu, 64, 2, true, 41472, 2},
         {Op::LmHeadArgmax, 16, 1, false, 27648, 3}, {Op::LmHeadArgmax, 16, 2, false, 27648, 3},
-        {Op::LmHeadArgmax, 32, 1, true, 21504, 4},  {Op::LmHeadArgmax, 32, 2, false, 27648, 3},
+        {Op::LmHeadArgmax, 32, 1, false, 27648, 3}, {Op::LmHeadArgmax, 32, 2, false, 27648, 3},
         {Op::LmHeadArgmax, 64, 1, true, 27648, 3},  {Op::LmHeadArgmax, 64, 2, true, 41472, 2}};
     const uint32_t gk = kMgVerifyMxf4CtaGroupKt;
-    ok = ok && kMgVerifyMxf4Bm32CtaMask == 0x13u;
+    ok = ok && kMgVerifyMxf4Bm32CtaMask == 0x03u;
     for (const Pin& pn : pins) {
         const uint32_t bnw = mg_verify_mxf4_bnw(pn.op);
         const uint32_t sm  = mg_verify_mxf4_smem_bytes(pn.op, pn.bm, pn.t);

@@ -213,27 +213,27 @@ void test_cpu() {
                     mg_verify_mxf4_warp_stage_bytes(bnw), mg_verify_mxf4_stages(bnw), smem, mc);
     }
     report(resident, "every warp-ring tile: static SMEM <= 48 KiB, min CTAs x (SMEM + 1 KiB) <= 100 KiB, >= 3 CTAs / SM");
-    // Schedule routing (Wave G3c): BM 16 warp ring, BM 64 CTA ring; BM 32: CTA ring for linear (T 1 / 2) + lm_head
-    // T 1, warp ring for qkvg / gate_up / lm_head T 2.
+    // Schedule routing (Wave G3c / G4b): BM 16 warp ring, BM 64 CTA ring; BM 32: CTA ring for linear (T 1 / 2) only,
+    // warp ring for qkvg / gate_up / lm_head T 1 / lm_head T 2.
     using Op = MgVerifyMxf4Op;
-    bool route = kMgVerifyMxf4Bm32CtaMask == 0x13u;
+    bool route = kMgVerifyMxf4Bm32CtaMask == 0x03u;
     for (Op op : {Op::Store, Op::GateUpSwiglu, Op::LmHeadArgmax, Op::Qkvg}) {
         for (uint32_t T = 1; T <= 2; ++T) {
-            const bool want32 = op == Op::Store || (op == Op::LmHeadArgmax && T == 1u);
+            const bool want32 = op == Op::Store;
             route = route && !mg_verify_mxf4_cta_ring(op, 16u, T) && mg_verify_mxf4_cta_ring(op, 64u, T) &&
                     mg_verify_mxf4_cta_ring(op, 32u, T) == want32;
         }
     }
-    report(route, "schedule routing: BM 16 warp / BM 64 CTA ring; BM 32 CTA ring = linear T1+T2, lm_head T1 only");
+    report(route, "schedule routing: BM 16 warp / BM 64 CTA ring; BM 32 CTA ring = linear T1+T2 only");
     const uint32_t o32t1 = mg_verify_mxf4_min_ctas(Op::Store, 32u, 1u), o32t2 = mg_verify_mxf4_min_ctas(Op::Store, 32u, 2u);
     const uint32_t l32t1 = mg_verify_mxf4_min_ctas(Op::LmHeadArgmax, 32u, 1u);
     const uint32_t q32t2 = mg_verify_mxf4_min_ctas(Op::Qkvg, 32u, 2u);
-    report(o32t1 == 5u && o32t2 == 3u && l32t1 == 4u && q32t2 == 5u &&
+    report(o32t1 == 5u && o32t2 == 3u && l32t1 == 3u && q32t2 == 5u &&
                mg_verify_mxf4_smem_bytes(Op::Store, 32u, 1u) == 19456u &&
-               mg_verify_mxf4_smem_bytes(Op::LmHeadArgmax, 32u, 1u) == 21504u &&
+               mg_verify_mxf4_smem_bytes(Op::LmHeadArgmax, 32u, 1u) == mg_verify_mxf4_smem_bytes(64u) &&
                mg_verify_mxf4_smem_bytes(Op::LmHeadArgmax, 32u, 2u) == mg_verify_mxf4_smem_bytes(64u) &&
                mg_verify_mxf4_smem_bytes(Op::Qkvg, 32u, 1u) == mg_verify_mxf4_smem_bytes(32u),
-           "BM 32 residency: linear T1 %u (5) / T2 %u (3) CTAs / SM, lm_head T1 %u (4), qkvg T2 %u (5)", o32t1, o32t2,
+           "BM 32 residency: linear T1 %u (5) / T2 %u (3) CTAs / SM, lm_head T1 %u (3), qkvg T2 %u (5)", o32t1, o32t2,
            l32t1, q32t2);
     report(mg_verify_mxf4_groups(64) == 1u && mg_verify_mxf4_groups(256) == 1u && mg_verify_mxf4_groups(320) == 2u &&
                mg_verify_mxf4_groups(kMgHiddenSize) == 26u && mg_verify_mxf4_groups(kMgInterSize / 2u) == 39u,

@@ -199,10 +199,10 @@ using KCfg = std::conditional_t<kCta, CCfg<kBM, kBNW, kTerms>, WCfg<kBNW>>;
 // A/B override (e.g. -DMGV_BM32_CTA=0x00: every BM 32 op on the warp ring == Wave F; 0xFF: all on the CTA ring == Wave
 // G1); the header arithmetic (tests, occupancy expectations, kMgVerifyMxf4NumKernels) is pinned to the default.
 #ifndef MGV_BM32_CTA
-#define MGV_BM32_CTA 0x13
+#define MGV_BM32_CTA 0x03
 #endif
 constexpr uint32_t kBm32CtaMask = MGV_BM32_CTA;
-#if MGV_BM32_CTA == 0x13
+#if MGV_BM32_CTA == 0x03
 static_assert(kBm32CtaMask == kMgVerifyMxf4Bm32CtaMask, "default BM 32 routing == mg_verify_mxf4.hpp");
 #endif
 

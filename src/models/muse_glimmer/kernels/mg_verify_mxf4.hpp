@@ -218,10 +218,11 @@ constexpr uint32_t mg_verify_mxf4_cta_min_ctas(uint32_t bnw, uint32_t bm, uint32
 }
 
 // Main-loop schedule of the kernel serving (op, bm, terms): true => CTA ring, false => warp ring. BM 16 => warp ring,
-// BM 64 => CTA ring; BM 32 => CTA ring iff bit (2 op + terms - 1) of kMgVerifyMxf4Bm32CtaMask is set (default 0x13:
-// Store T 1 / T 2 and LmHeadArgmax T 1; see "Kernel shape" above). mg_verify_mxf4.cu's MGV_BM32_CTA overrides the mask
-// for Spark A/B bisects (-DMGV_BM32_CTA=0x00 == Wave F, 0xFF == Wave G1); the .cu pins it to this default.
-inline constexpr uint32_t kMgVerifyMxf4Bm32CtaMask = 0x13u;
+// BM 64 => CTA ring; BM 32 => CTA ring iff bit (2 op + terms - 1) of kMgVerifyMxf4Bm32CtaMask is set (default 0x03:
+// Store T 1 / T 2 only; LmHeadArgmax T 1 stays on the faster warp ring at 204.2 GB/s). mg_verify_mxf4.cu's
+// MGV_BM32_CTA overrides the mask for Spark A/B bisects (-DMGV_BM32_CTA=0x00 == Wave F, 0xFF == Wave G1); the .cu
+// pins it to this default.
+inline constexpr uint32_t kMgVerifyMxf4Bm32CtaMask = 0x03u;
 constexpr bool mg_verify_mxf4_cta_ring_mask(uint32_t mask, MgVerifyMxf4Op op, uint32_t bm, uint32_t terms) noexcept {
     if (bm <= 16u) return false;
     if (bm > 32u) return true;
