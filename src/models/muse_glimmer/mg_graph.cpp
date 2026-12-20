@@ -91,7 +91,8 @@
 //     verify anchor + chain (<= 63) with mg_tree_build_chain64 and exchange the outcome as TpOutcome64Wire.
 //   * F4 hybrid64 (hybrid_tree = tree_verify && !smart_tree && STATOR_MG_HYBRID_TREE=1, kill switch
 //     STATOR_NO_MG_HYBRID_TREE=1): rank 0 sends a TpHybridWire (chain probs, #2 probs, <= 4 suffix grafts) after the
-//     hedges record; both ranks build mg_tree_build_hybrid64 (fallback: comb64). Off when Wave G5b hybrid_v2 is on.
+//     hedges record; both ranks build mg_tree_build_hybrid64 (fallback: comb64). Off when Wave G5b hybrid_v2 or Wave G6b
+//     adaptive32 is on.
 //   * commit || ingest (commit_overlap = df_on && tree_verify && CUDA && !STATOR_NO_MG_COMMIT_OVERLAP): the tree KV
 //     commit runs on an aux stream (own graph pool) while the main stream compacts the taps and runs the drafter
 //     ingest (disjoint buffers); joined before spec_step returns.
@@ -127,6 +128,15 @@
 //     STATOR_NO_MG_HYBRID_TREE_V2=1; does NOT need STATOR_MG_HYBRID_TREE and supersedes it — hybrid_tree is forced off):
 //     the same TpHybridWire as F4; both ranks build mg_tree_build_hybrid_v2 = the comb31_v2 layout with <= 6 suffix-graft
 //     nodes after its core (no graft node => comb31_v2 bit for bit), depth <= 15 (fallback: comb64).
+//
+// Wave G6b routing (latched once in create(), cross-checked by tp_check_peer word 9 bit 25, logged in the startup line;
+// the step path never calls getenv):
+//   * adaptive32 (adaptive_tree32 = tree_verify && !smart_tree && STATOR_MG_ADAPTIVE_TREE32=1, kill switch
+//     STATOR_NO_MG_ADAPTIVE_TREE32=1; supersedes hybrid_v2 / hybrid64 — both are forced off): the same TpHybridWire as
+//     F4 (its chain / #2 probabilities drive the ranking); both ranks build mg_tree_build_adaptive32 = anchor + 4-token #1
+//     spine + ONE expected-gain queue over the deep #1 chain and every hedge / continuation tier + <= 6 suffix-graft
+//     nodes, depth <= 15, budget tree_nodes (fallback: comb64). tree.k may be < k (uncertain steps trade the deep chain
+//     for shallow branches): kd stays max(k, tree.k), the walk caps itself at tree.k + 1.
 
 #include "mg_graph.hpp"
 
@@ -400,10 +410,11 @@ struct TpOutcome64Wire {
 static_assert(std::is_trivially_copyable_v<TpOutcome64Wire> && sizeof(TpOutcome64Wire) == 528,
               "TpOutcome64Wire is a 528 B POD");
 
-// hybrid64 / hybrid_v2 record (Wave F4 / G5b, opt-in): rank 0 -> rank 1 right after the hedges record, sent iff
-// (hybrid_tree || hybrid_tree_v2) && T = 0 && drafter proposal (identical on both ranks; also when rank 0's propose
-// failed: n = UINT32_MAX, n_grafts = 0). probs / alt1_probs: the drafter's chain / #2 probabilities (rank-local otherwise
-// => broadcast so both ranks score the same candidates; hybrid_v2 ignores them). Grafts: <= kMgMaxSuffixGrafts suffix
+// hybrid64 / hybrid_v2 / adaptive32 record (Wave F4 / G5b / G6b, opt-in): rank 0 -> rank 1 right after the hedges
+// record, sent iff (hybrid_tree || hybrid_tree_v2 || adaptive_tree32) && T = 0 && drafter proposal (identical on both
+// ranks; also when rank 0's propose failed: n = UINT32_MAX, n_grafts = 0). probs / alt1_probs: the drafter's chain / #2
+// probabilities (rank-local otherwise => broadcast so both ranks score the same candidates; hybrid64 / adaptive32 rank
+// with them, hybrid_v2 ignores them). Grafts: <= kMgMaxSuffixGrafts suffix
 // continuations of graft_len[g] (<= 15) tokens below the anchor.
 struct TpHybridWire {
     uint32_t magic;
@@ -726,6 +737,8 @@ struct MuseGlimmerEngine::Impl {
     // Wave G5b routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bits 23 / 24):
     bool     comb31_v2           = false;  // tree_verify && mg_comb31_v2_latched() (=> MgTreeBuildOptions::comb31_v2)
     bool     hybrid_tree_v2      = false;  // tree_verify && !smart_tree && STATOR_MG_HYBRID_TREE_V2=1 (kill switch wins)
+    // Wave G6b routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bit 25):
+    bool     adaptive_tree32     = false;  // tree_verify && !smart_tree && STATOR_MG_ADAPTIVE_TREE32=1 (kill switch wins)
     uint32_t tree_nodes          = kTreeRows;  // tree node budget (STATOR_MG_TREE_NODES, [1, 64]; buffers keep kTreeRows)
     uint32_t xrows               = kRows;  // exact-pass row capacity: kTreeRows with tree_verify, else kRows
     uint64_t graph_captures = 0, graph_launches = 0;
@@ -2659,13 +2672,13 @@ struct MuseGlimmerEngine::Impl {
                 }
                 MGE_TRY(bcast_wire(&hw));
             }
-            // hybrid64 (F4, opt-in) / hybrid_v2 (G5b, opt-in): fixed 416 B TpHybridWire, sent iff (hybrid_tree ||
-            // hybrid_tree_v2) && T = 0 (drafter proposal) — identical on both ranks (both flags cross-checked at create),
-            // also when rank 0's propose failed (n = UINT32_MAX, no grafts). The drafter's probabilities are rank-local
-            // => broadcast, so both ranks score the same candidates (hybrid_v2 ignores them). Grafts: <= 4 distinct
-            // suffix continuations (<= min(15, remaining - 1) tokens) below the anchor (match_depth 0) => every graft
-            // node's depth + 1 <= 16 and <= remaining.
-            const bool want_hybrid = (hybrid_tree || hybrid_tree_v2) && greedy;
+            // hybrid64 (F4, opt-in) / hybrid_v2 (G5b, opt-in) / adaptive32 (G6b, opt-in): fixed 416 B TpHybridWire, sent
+            // iff (hybrid_tree || hybrid_tree_v2 || adaptive_tree32) && T = 0 (drafter proposal) — identical on both ranks
+            // (all three flags cross-checked at create), also when rank 0's propose failed (n = UINT32_MAX, no grafts).
+            // The drafter's probabilities are rank-local => broadcast, so both ranks score the same candidates (hybrid_v2
+            // ignores them). Grafts: <= 4 distinct suffix continuations (<= min(15, remaining - 1) tokens) below the
+            // anchor (match_depth 0) => every graft node's depth + 1 <= 16 and <= remaining.
+            const bool want_hybrid = (hybrid_tree || hybrid_tree_v2 || adaptive_tree32) && greedy;
             if (want_hybrid) {
                 hy.magic = kTpMagic;
                 hy.n     = pw.n;
@@ -2742,6 +2755,9 @@ struct MuseGlimmerEngine::Impl {
         // hybrid64 (F4, opt-in): value-ranked hedges + suffix grafts from the TpHybridWire; fallback comb64.
         // hybrid_v2 (G5b, opt-in, supersedes hybrid64): the comb31_v2 layout with <= 6 graft nodes after its core (no graft
         // node => comb31_v2 bit for bit), depth <= 15; same wire, same acceptance gate, fallback comb64.
+        // adaptive32 (G6b, opt-in, supersedes both): spine + expected-gain queue + <= 6 graft nodes from the same wire;
+        // its depth may be BELOW k (uncertain steps drop the deep chain), so its gate is tree.k in [1, 15] instead of
+        // tree.k >= k; fallback comb64.
         // comb31_v2 (G3b) is passed explicitly from the create()-time latch (bo.comb31_v2; read by comb64 only).
         MgSpecTree tree{};
         bool       use_tree   = false;
@@ -2776,13 +2792,22 @@ struct MuseGlimmerEngine::Impl {
                     gr[gi].ids         = hy.graft_ids[gi];
                     gr[gi].len         = hy.graft_len[gi];
                 }
-                MgSpecTree   ht{};
-                const Status hs = hybrid_tree_v2
-                                      ? mg_tree_build_hybrid_v2(anchor, draft, k, alts, alt2, alt3, gr, hy.n_grafts,
-                                                                static_cast<int32_t>(P), &ht, bo)
-                                      : mg_tree_build_hybrid64(anchor, draft, k, hy.probs, alts, hy.alt1_probs, alt2,
-                                                               alt3, gr, hy.n_grafts, static_cast<int32_t>(P), &ht, bo);
-                if (hs.ok() && ht.n_alt > 0u && ht.k >= k && ht.k <= kMgDfMaxK) {
+                MgSpecTree ht{};
+                Status     hs = Status::Ok();
+                if (adaptive_tree32) {
+                    hs = mg_tree_build_adaptive32(anchor, draft, k, hy.probs, alts, hy.alt1_probs, alt2, alt3, gr,
+                                                  hy.n_grafts, static_cast<int32_t>(P), &ht, bo);
+                } else if (hybrid_tree_v2) {
+                    hs = mg_tree_build_hybrid_v2(anchor, draft, k, alts, alt2, alt3, gr, hy.n_grafts,
+                                                 static_cast<int32_t>(P), &ht, bo);
+                } else {
+                    hs = mg_tree_build_hybrid64(anchor, draft, k, hy.probs, alts, hy.alt1_probs, alt2, alt3, gr,
+                                                hy.n_grafts, static_cast<int32_t>(P), &ht, bo);
+                }
+                // adaptive32: tree.k may be < k (the deep chain traded for shallow branches) => only 1 <= tree.k <= 15.
+                const bool depth_ok = adaptive_tree32 ? (ht.k >= 1u && ht.k <= kMgDfMaxK)
+                                                      : (ht.k >= k && ht.k <= kMgDfMaxK);
+                if (hs.ok() && ht.n_alt > 0u && depth_ok) {
                     tree       = ht;
                     use_tree   = true;
                     use_hybrid = true;
@@ -2797,8 +2822,10 @@ struct MuseGlimmerEngine::Impl {
 
         // ---- verify: ONE rows-exact pass of [anchor, d_0 .. d_{k-1}] (+ alternates: tree), cache commit deferred -----
         // kd = verify depth bound: k (linear / comb64 / smart: max_depth <= k / chain64: tree.k == k) or a hybrid64 /
-        // hybrid_v2 graft's depth (tree.k >= k, <= 15). It bounds the open positions, the acceptance walk and the outcome
-        // checks, and picks the outcome record type (`wide`: > 15) — broadcast data only => identical on both ranks.
+        // hybrid_v2 graft's depth (tree.k >= k, <= 15); adaptive32: max(k, tree.k) <= 15 (tree.k may be < k: the extra
+        // open positions are never committed, the walk caps itself at tree.k + 1 and only emitted rows are committed).
+        // It bounds the open positions, the acceptance walk and the outcome checks, and picks the outcome record type
+        // (`wide`: > 15) — broadcast data only => identical on both ranks.
         const uint32_t R    = use_tree ? tree.n_nodes : k + 1u;
         const uint32_t kd   = use_tree ? std::max(k, tree.k) : k;
         const bool     wide = kd > kMgDfMaxK;
@@ -2828,7 +2855,7 @@ struct MuseGlimmerEngine::Impl {
                 if (os.ok() && use_tree) {
                     // Pure argmax walk (no stop ids): emit_block below applies the request's stop / length rules
                     // exactly as on the linear path. max_emit = min(max_depth + 1, kd + 1) (smart tree: max_depth <= k;
-                    // chain64: <= 64; hybrid64 / hybrid_v2: <= 16).
+                    // chain64: <= 64; hybrid64 / hybrid_v2: <= 16; adaptive32: <= tree.k + 1 <= 16).
                     MgTreeAccept   tacc{};
                     const uint32_t ne = mg_tree_accept_greedy(tree, tgt, kd + 1u, &tacc, nullptr, 0u);
                     if (ne == 0u || ne > kd + 1u) {
@@ -3267,7 +3294,8 @@ struct MuseGlimmerEngine::Impl {
         // agree on the fused op's parameters) | Wave G2b fp8_ar 21 (FP8 vs BF16 wire: different sizes) |
         // hybrid_w4a16_guq 22 (replicated activations => both ranks must route alike) | Wave G5b comb31_v2 23 /
         // hybrid_tree_v2 24 (both ranks must build the same tree from the same wire data; hybrid_tree_v2 also adds the
-        // TpHybridWire broadcast). Bits [25, 32) are unused.
+        // TpHybridWire broadcast) | Wave G6b adaptive_tree32 25 (same tree from the same wire data on both ranks; also
+        // adds the TpHybridWire broadcast). Bits [26, 32) are unused.
         const bool     df_screen = df != nullptr && df->head_screen_enabled();
         const bool     df_fconv  = df != nullptr && df->fused_conv_enabled();
         const bool     df_mbody  = df != nullptr && df->mxf4_body_enabled();
@@ -3282,7 +3310,7 @@ struct MuseGlimmerEngine::Impl {
                                 (df_mhead ? 0x40000u : 0u) | (df_kpq ? 0x80000u : 0u) |
                                 (roce_quant_fuse ? 0x100000u : 0u) | (fp8_ar ? 0x200000u : 0u) |
                                 (hybrid_w4a16_guq ? 0x400000u : 0u) | (comb31_v2 ? 0x800000u : 0u) |
-                                (hybrid_tree_v2 ? 0x1000000u : 0u);
+                                (hybrid_tree_v2 ? 0x1000000u : 0u) | (adaptive_tree32 ? 0x2000000u : 0u);
         const uint32_t mine[kN] = {kTpMagic, V, D, L, mc.num_q_heads, Rmax, chunk_rows, cfg.max_model_len,
                                    static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u) |
                                        (df_graphs ? 0x20000u : 0u) | (w4a16_mma ? 0x40000u : 0u) |
@@ -3307,7 +3335,7 @@ struct MuseGlimmerEngine::Impl {
                                                "drafter head screen / fused conv / tree_attn_mma / verify_mxf4 / "
                                                "verify terms / tree node budget / hybrid_tree / commit_overlap / "
                                                "drafter W4A4 body / head / NVFP4 kp / roce_quant_fuse / fp8_ar / "
-                                               "hybrid_w4a16_guq / comb31_v2 / hybrid_tree_v2)",
+                                               "hybrid_w4a16_guq / comb31_v2 / hybrid_tree_v2 / adaptive_tree32)",
                                                "build fingerprint"};
         for (uint32_t i = 0; i < kN; ++i) {
             if (both[i] == both[kN + i]) continue;
@@ -3716,11 +3744,15 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
         I.df_suffix = I.cfg.spec.dflash_suffix_bypass && I.df->suffix_enabled();
         // Wave D2: smart tree iff the drafter latched its best-first selector (!STATOR_NO_MG_SMART_TREE).
         I.smart_tree = I.tree_verify && I.df->smart_tree_enabled();
+        // Wave G6b: adaptive32 builder (opt-in STATOR_MG_ADAPTIVE_TREE32=1, kill switch STATOR_NO_MG_ADAPTIVE_TREE32=1);
+        // supersedes hybrid_v2 / hybrid64 when set (same TpHybridWire broadcast).
+        I.adaptive_tree32 = I.tree_verify && !I.smart_tree && mg_adaptive_tree32_enabled();
         // Wave G5b: hybrid_v2 builder (opt-in STATOR_MG_HYBRID_TREE_V2=1, kill switch STATOR_NO_MG_HYBRID_TREE_V2=1);
         // independent of STATOR_MG_HYBRID_TREE and supersedes it when both are set (same TpHybridWire broadcast).
-        I.hybrid_tree_v2 = I.tree_verify && !I.smart_tree && mg_hybrid_tree_v2_enabled();
+        I.hybrid_tree_v2 = I.tree_verify && !I.smart_tree && !I.adaptive_tree32 && mg_hybrid_tree_v2_enabled();
         // Wave F4: hybrid64 builder (opt-in STATOR_MG_HYBRID_TREE=1, kill switch STATOR_NO_MG_HYBRID_TREE=1).
-        I.hybrid_tree = I.tree_verify && !I.smart_tree && !I.hybrid_tree_v2 && mg_hybrid_tree_enabled();
+        I.hybrid_tree = I.tree_verify && !I.smart_tree && !I.adaptive_tree32 && !I.hybrid_tree_v2 &&
+                        mg_hybrid_tree_enabled();
         // Wave G3b / G5b: comb64 v2 slot layout (STATOR_MG_COMB31_V2=1, kill switch STATOR_NO_MG_COMB31_V2=1), latched
         // here so the step path passes it explicitly (no lazy getenv on the first build) and tp_check_peer sees it.
         I.comb31_v2 = I.tree_verify && mg_comb31_v2_latched();
@@ -3770,14 +3802,16 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      "df=%d df_graphs=%d tree_verify=%d smart_tree=%d tree_nodes=%u roce_fuse=%d prefill_overlap=%d "
                      "df_head_screen=%d df_fused_conv=%d tree_attn_mma=%d verify_mxf4=%d verify_mxf4_terms=%u "
                      "hybrid_tree=%d commit_overlap=%d df_mxf4_body=%d df_mxf4_head=%d df_kp_nvfp4=%d "
-                     "roce_quant_fuse=%d fp8_ar=%d hybrid_w4a16_guq=%d comb31_v2=%d hybrid_tree_v2=%d\n",
+                     "roce_quant_fuse=%d fp8_ar=%d hybrid_w4a16_guq=%d comb31_v2=%d hybrid_tree_v2=%d "
+                     "adaptive_tree32=%d\n",
                      I.rank, I.W, int(I.w4a16_mma), int(I.decode_fused), int(I.fused_lmhead), int(I.lmhead_r1_gemv),
                      int(I.bf16_ar), int(I.mxf4_prefill), I.mxf4_terms, int(I.prefill_fused_quant),
                      int(I.gqa_prefill_attn), int(I.graphs_on), int(I.df_on), int(I.df_graphs), int(I.tree_verify),
                      int(I.smart_tree), I.tree_nodes, int(I.roce_fuse), int(I.prefill_overlap), int(df_screen),
                      int(df_fconv), int(I.tree_attn_mma), int(I.verify_mxf4), I.verify_mxf4_terms, int(I.hybrid_tree),
                      int(I.commit_overlap), int(df_mbody), int(df_mhead), int(df_kpq), int(I.roce_quant_fuse),
-                     int(I.fp8_ar), int(I.hybrid_w4a16_guq), int(I.comb31_v2), int(I.hybrid_tree_v2));
+                     int(I.fp8_ar), int(I.hybrid_w4a16_guq), int(I.comb31_v2), int(I.hybrid_tree_v2),
+                     int(I.adaptive_tree32));
     }
     *out = std::move(e);
     return Status::Ok();
