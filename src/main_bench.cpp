@@ -114,7 +114,7 @@ const char* family_name(ModelFamily f) {
     return "unknown";
 }
 
-const char* tokenizer_kind_name(TokenizerKind k) {
+const char* bench_tokenizer_kind_name(TokenizerKind k) {
     switch (k) {
         case TokenizerKind::Unknown:              return "unknown";
         case TokenizerKind::InklingTiktokenO200k: return "inkling_tiktoken_o200k";
@@ -598,7 +598,7 @@ int run_info_mode(const std::string& model_path) {
               << "  magic:          " << (binfo.is_stator_magic ? "STATOR01" : "DYNAMO01") << "  format: v"
               << binfo.format_version << "\n"
               << "  family:         " << family_name(binfo.family) << "  tokenizer: "
-              << tokenizer_kind_name(binfo.tokenizer_kind) << "\n"
+              << bench_tokenizer_kind_name(binfo.tokenizer_kind) << "\n"
               << "  weight_tier:    " << static_cast<unsigned>(hdr.weight_tier)
               << "  draft_tier: " << static_cast<unsigned>(hdr.draft_tier) << "  flags: 0x" << std::hex
               << hdr.flags << std::dec << "\n"

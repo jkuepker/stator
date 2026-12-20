@@ -832,7 +832,7 @@ Status bad_arg(const char* fn, const std::string& msg) {
 }
 
 Status cuda_fail(const char* fn, cudaError_t e) {
-    return Status::Err(ErrorCode::CudaError, std::string(fn) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(fn) + ": " + cudaGetErrorString(e));
 }
 
 #define DS41_EXL3_CUDA_TRY(fn, expr)                \

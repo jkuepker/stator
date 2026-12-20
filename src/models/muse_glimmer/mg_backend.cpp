@@ -19,6 +19,7 @@
 #include "stator/kv_cache.hpp"
 #include "stator/model_registry.hpp"
 #include "stator/tokenizer.hpp"
+#include "tokenizer/tokenizer_internal.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -27,18 +28,6 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
-
-namespace stator {
-
-// Tokenizer lane (`mg-tokenizer`): src/tokenizer/tokenizer_internal.hpp (which carries the default
-// `require_canonical_vocab = true`; it is NOT repeated here so both declarations may meet in one TU).
-Status load_muse_glimmer_tokenizer(const std::string& path, std::unique_ptr<Tokenizer>* out,
-                                   bool require_canonical_vocab);
-Status create_muse_glimmer_chat_template(const Tokenizer& tokenizer, std::unique_ptr<ChatTemplateRenderer>* out);
-std::unique_ptr<ReasoningStreamParser> create_muse_glimmer_reasoning_parser(const Tokenizer& tokenizer,
-                                                                            bool starts_in_reasoning);
-
-} // namespace stator
 
 namespace stator::muse_glimmer {
 

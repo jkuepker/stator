@@ -395,7 +395,7 @@ using BoxKernel = void (*)(Qw4TpBoxSet);
 Status bad(const std::string& msg) { return Status::Err(ErrorCode::InvalidArgument, "qwen4 tp: " + msg); }
 
 Status cuda_fail(cudaError_t e, const char* what) {
-    return Status::Err(ErrorCode::CudaError, std::string("qwen4 tp: ") + what + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string("qwen4 tp: ") + what + ": " + cudaGetErrorString(e));
 }
 
 cudaStream_t raw(CudaStream& s) noexcept { return static_cast<cudaStream_t>(s.raw_stream()); }

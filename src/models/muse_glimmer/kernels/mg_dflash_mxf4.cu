@@ -973,7 +973,7 @@ Status unsupported(const char* fn, const char* what) {
 Status launch_status(const char* fn) {
     const cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) return Status::Ok();
-    return Status::Err(ErrorCode::CudaError, std::string(fn) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(fn) + ": " + cudaGetErrorString(e));
 }
 bool aligned(const void* p, uintptr_t a) noexcept { return (reinterpret_cast<uintptr_t>(p) & (a - 1u)) == 0u; }
 bool overlap(const void* a, uint64_t an, const void* b, uint64_t bn) noexcept {
@@ -1420,7 +1420,7 @@ Status mg_df_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max
         const cudaError_t  e = cudaFuncGetAttributes(&at, f);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError,
+            return Status::Err(ErrorCode::BackendError,
                                std::string("mg_df_mxf4_kernel_attrs_for_test: ") + cudaGetErrorString(e));
         }
         mx_lb   = std::max(mx_lb, uint32_t(at.localSizeBytes));

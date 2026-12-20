@@ -3702,7 +3702,7 @@ bool w2_pass1(const W2Head& h, const Buf& ctrl, const Buf& x, uint64_t xoff, uin
         // Canary on the SAME stream (ordered before the pass whatever the stream's blocking flags).
         if (cudaMemsetAsync(h.st.batch_approx.view().dev_ptr<void>(), 0xA5, size_t(ab),
                             static_cast<cudaStream_t>(s.raw_stream())) != cudaSuccess) {
-            return Status::Err(ErrorCode::CudaError, "cudaMemsetAsync(batch_approx canary)");
+            return Status::Err(ErrorCode::BackendError, "cudaMemsetAsync(batch_approx canary)");
         }
         return head_screen_pass1_batch_for_test(s, h.st, ctrl.view().dev_ptr<const Qw4BatchCtrl>(),
                                                 x.at(xoff, uint64_t(bucket) * h.D * 2u), bucket, kernel);
@@ -4293,7 +4293,7 @@ bool v21_head_pass1(const W2Head& h, const Buf& x, uint32_t* kernel, std::vector
     const Status st = frame([&](CudaStream& s) {
         if (cudaMemsetAsync(h.st.approx.view().dev_ptr<void>(), 0xA5, size_t(h.V) * 4u,
                             static_cast<cudaStream_t>(s.raw_stream())) != cudaSuccess) {
-            return Status::Err(ErrorCode::CudaError, "cudaMemsetAsync(approx canary)");
+            return Status::Err(ErrorCode::BackendError, "cudaMemsetAsync(approx canary)");
         }
         return head_screen_pass1_c1_for_test(s, h.st, x.at(0, uint64_t(h.D) * 2u), kernel);
     });

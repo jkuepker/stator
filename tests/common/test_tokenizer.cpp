@@ -300,7 +300,7 @@ void test_bpe_core() {
 // ============================================================================
 void test_loader(const fs::path& fixture, const stator::Tokenizer& tok) {
     std::printf("[TEST] InklingTiktokenO200k loader: special split, golden ids, fallbacks, dispatch...\n");
-    CHECK(tok.kind() == stator::TokenizerKind::InklingTiktokenO200k);
+    CHECK(tok.kind() == stator::tokenizer_kind_name(stator::TokenizerKind::InklingTiktokenO200k));
     CHECK_EQ(tok.vocab_size_real(), kFixtureVocab);
     const int32_t eos = sid(tok, "<|content_model_end_sampling|>");
     const int32_t pad = sid(tok, "<|endoftext|>");
@@ -373,7 +373,7 @@ void test_loader(const fs::path& fixture, const stator::Tokenizer& tok) {
 
     // tokenizer.json fallback produces identical ids.
     std::unique_ptr<stator::Tokenizer> json_tok;
-    stator::Status st = stator::Tokenizer::load({stator::TokenizerKind::InklingTiktokenO200k,
+    stator::Status st = stator::Tokenizer::load({stator::tokenizer_kind_name(stator::TokenizerKind::InklingTiktokenO200k),
                                                  (fixture / "tokenizer.json").string()}, &json_tok);
     CHECK(st.ok());
     if (st.ok()) {
@@ -405,21 +405,21 @@ void test_loader(const fs::path& fixture, const stator::Tokenizer& tok) {
     // Kind dispatch. Qwen4 kinds forward to `load_qwen4_tokenizer`, which rejects the Inkling fixture cleanly: there is
     // no `tiktoken.model` (IoError), and its `tokenizer.json` has no `model.merges` (FormatError). Never Unsupported.
     std::unique_ptr<stator::Tokenizer> other;
-    stator::Status qst = stator::Tokenizer::load({stator::TokenizerKind::Qwen4Tiktoken, fixture.string()}, &other);
+    stator::Status qst = stator::Tokenizer::load({stator::tokenizer_kind_name(stator::TokenizerKind::Qwen4Tiktoken), fixture.string()}, &other);
     CHECK(qst.code == stator::ErrorCode::IoError);
     CHECK(!other);
-    qst = stator::Tokenizer::load({stator::TokenizerKind::Qwen4HfTokenizerJson, fixture.string()}, &other);
+    qst = stator::Tokenizer::load({stator::tokenizer_kind_name(stator::TokenizerKind::Qwen4HfTokenizerJson), fixture.string()}, &other);
     CHECK(qst.code == stator::ErrorCode::FormatError);
     CHECK(!other);
-    CHECK(stator::Tokenizer::load({stator::TokenizerKind::Qwen4Tiktoken, (fixture / "does-not-exist").string()},
+    CHECK(stator::Tokenizer::load({stator::tokenizer_kind_name(stator::TokenizerKind::Qwen4Tiktoken), (fixture / "does-not-exist").string()},
                                   &other).code == stator::ErrorCode::IoError);
-    CHECK(stator::Tokenizer::load({stator::TokenizerKind::Qwen4Tiktoken, fixture.string()}, nullptr).code ==
+    CHECK(stator::Tokenizer::load({stator::tokenizer_kind_name(stator::TokenizerKind::Qwen4Tiktoken), fixture.string()}, nullptr).code ==
           stator::ErrorCode::InvalidArgument);
-    CHECK(stator::Tokenizer::load({stator::TokenizerKind::Unknown, fixture.string()}, &other).code ==
+    CHECK(stator::Tokenizer::load({stator::tokenizer_kind_name(stator::TokenizerKind::Unknown), fixture.string()}, &other).code ==
           stator::ErrorCode::InvalidArgument);
-    CHECK(!stator::Tokenizer::load({stator::TokenizerKind::InklingTiktokenO200k,
+    CHECK(!stator::Tokenizer::load({stator::tokenizer_kind_name(stator::TokenizerKind::InklingTiktokenO200k),
                                     (fixture / "does-not-exist").string()}, &other).ok());
-    CHECK(!stator::Tokenizer::load({stator::TokenizerKind::InklingTiktokenO200k, fixture.string()}, nullptr).ok());
+    CHECK(!stator::Tokenizer::load({stator::tokenizer_kind_name(stator::TokenizerKind::InklingTiktokenO200k), fixture.string()}, nullptr).ok());
 }
 
 // ============================================================================
@@ -739,7 +739,7 @@ void test_real_checkpoint() {
     }
     std::printf("[TEST] Real Inkling-2-Mini tokenizer @ %s (v0.18.0 golden facts)...\n", dir.c_str());
     std::unique_ptr<stator::Tokenizer> tok;
-    stator::Status st = stator::Tokenizer::load({stator::TokenizerKind::InklingTiktokenO200k, dir}, &tok);
+    stator::Status st = stator::Tokenizer::load({stator::tokenizer_kind_name(stator::TokenizerKind::InklingTiktokenO200k), dir}, &tok);
     CHECK(st.ok());
     if (!st.ok()) return;
     CHECK_EQ(tok->vocab_size_real(), 200058u);
@@ -1280,7 +1280,7 @@ void test_qwen4_pretokenizer() {
 void test_qwen4_loaders(const fs::path& qdir, const stator::Tokenizer& tok) {
     std::printf("[TEST] Qwen4 loaders (synthetic): tiktoken.model / tokenizer.json / vocab.json+merges.txt...\n");
     using stator::TokenizerKind;
-    CHECK(tok.kind() == TokenizerKind::Qwen4Tiktoken);
+    CHECK(tok.kind() == stator::tokenizer_kind_name(TokenizerKind::Qwen4Tiktoken));
     CHECK_EQ(tok.vocab_size_real(), kQwenFixtureVocab);
     const int32_t eot = kQwenBase, im_start = kQwenBase + 1, im_end = kQwenBase + 2;
     const int32_t tc_b = kQwenBase + 14, tc_e = kQwenBase + 15, th_b = kQwenBase + 24, th_e = kQwenBase + 25;
@@ -1364,7 +1364,7 @@ void test_qwen4_loaders(const fs::path& qdir, const stator::Tokenizer& tok) {
             std::fprintf(stderr, "  hf load %s: %s\n", p.string().c_str(), st.message.c_str());
             continue;
         }
-        CHECK(hf->kind() == TokenizerKind::Qwen4HfTokenizerJson);
+        CHECK(hf->kind() == stator::tokenizer_kind_name(TokenizerKind::Qwen4HfTokenizerJson));
         CHECK_EQ(hf->vocab_size_real(), kQwenFixtureVocab);
         CHECK_EQ(hf->special_ids().stop_ids, sp.stop_ids);
         CHECK_EQ(sid(*hf, "<|reserved_token_400|>"), 400);
@@ -1392,7 +1392,7 @@ void test_qwen4_loaders(const fs::path& qdir, const stator::Tokenizer& tok) {
     // rejected with the loader's FormatError (vocab size), never Unsupported; success is checked on the real vocab.
     for (TokenizerKind k : {TokenizerKind::Qwen4Tiktoken, TokenizerKind::Qwen4HfTokenizerJson}) {
         std::unique_ptr<stator::Tokenizer> via_load;
-        const stator::Status st = stator::Tokenizer::load({k, qdir.string()}, &via_load);
+        const stator::Status st = stator::Tokenizer::load({stator::tokenizer_kind_name(k), qdir.string()}, &via_load);
         CHECK(st.code == stator::ErrorCode::FormatError);
         CHECK(st.message.find("vocabulary size 549") != std::string::npos);
         CHECK(!via_load);
@@ -1705,22 +1705,22 @@ void test_qwen4_real_checkpoint() {
     using stator::TokenizerKind;
     std::unique_ptr<stator::Tokenizer> tik, hf_json, hf_vocab;
     // Public `Tokenizer::load` dispatch for both Qwen4 kinds (directory and file entry points).
-    stator::Status st = stator::Tokenizer::load({TokenizerKind::Qwen4Tiktoken, dir}, &tik);
+    stator::Status st = stator::Tokenizer::load({stator::tokenizer_kind_name(TokenizerKind::Qwen4Tiktoken), dir}, &tik);
     CHECK(st.ok());
     if (!st.ok()) {
         std::fprintf(stderr, "  tiktoken load: %s\n", st.message.c_str());
         return;
     }
-    CHECK(stator::Tokenizer::load({TokenizerKind::Qwen4HfTokenizerJson, dir}, &hf_json).ok());
-    CHECK(stator::Tokenizer::load({TokenizerKind::Qwen4HfTokenizerJson, dir + "/tokenizer-compat/vocab.json"},
+    CHECK(stator::Tokenizer::load({stator::tokenizer_kind_name(TokenizerKind::Qwen4HfTokenizerJson), dir}, &hf_json).ok());
+    CHECK(stator::Tokenizer::load({stator::tokenizer_kind_name(TokenizerKind::Qwen4HfTokenizerJson), dir + "/tokenizer-compat/vocab.json"},
                                   &hf_vocab).ok());
     if (!hf_json || !hf_vocab) return;
-    CHECK(tik->kind() == TokenizerKind::Qwen4Tiktoken);
-    CHECK(hf_json->kind() == TokenizerKind::Qwen4HfTokenizerJson);
-    CHECK(hf_vocab->kind() == TokenizerKind::Qwen4HfTokenizerJson);
+    CHECK(tik->kind() == stator::tokenizer_kind_name(TokenizerKind::Qwen4Tiktoken));
+    CHECK(hf_json->kind() == stator::tokenizer_kind_name(TokenizerKind::Qwen4HfTokenizerJson));
+    CHECK(hf_vocab->kind() == stator::tokenizer_kind_name(TokenizerKind::Qwen4HfTokenizerJson));
     {
         std::unique_ptr<stator::Tokenizer> by_file;
-        CHECK(stator::Tokenizer::load({TokenizerKind::Qwen4Tiktoken, dir + "/tiktoken.model"}, &by_file).ok());
+        CHECK(stator::Tokenizer::load({stator::tokenizer_kind_name(TokenizerKind::Qwen4Tiktoken), dir + "/tiktoken.model"}, &by_file).ok());
         CHECK(by_file && by_file->vocab_size_real() == 248320u);
     }
 
@@ -1873,7 +1873,7 @@ int main(int argc, char** argv) {
     test_bpe_core();
 
     std::unique_ptr<stator::Tokenizer> tok;
-    stator::Status st = stator::Tokenizer::load({stator::TokenizerKind::InklingTiktokenO200k, fixture.string()}, &tok);
+    stator::Status st = stator::Tokenizer::load({stator::tokenizer_kind_name(stator::TokenizerKind::InklingTiktokenO200k), fixture.string()}, &tok);
     if (!st.ok()) {
         std::fprintf(stderr, "FATAL: synthetic fixture load failed: %s\n", st.message.c_str());
         return 1;

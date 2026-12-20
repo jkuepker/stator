@@ -399,7 +399,7 @@ std::string dec(const Tokenizer& tok, const std::vector<int32_t>& ids, bool skip
 
 void test_loader_and_codec(const fs::path& bin_dir, const Tokenizer& tok) {
     // Kind / sizes / specials by literal.
-    CHECK(tok.kind() == TokenizerKind::DeepSeekV41HfJson);
+    CHECK(tok.kind() == stator::tokenizer_kind_name(TokenizerKind::DeepSeekV41HfJson));
     CHECK_EQ(tok.vocab_size_real(), static_cast<uint32_t>(kFirstAddedId + kFixtureAdded.size() + 1));
     const SpecialTokenIds& sp = tok.special_ids();
     CHECK_EQ(sp.bos, 0);
@@ -512,7 +512,7 @@ void test_loader_and_codec(const fs::path& bin_dir, const Tokenizer& tok) {
         }
         // `Tokenizer::load` dispatches to the DeepSeek loader (strict canonical vocab size rejects the small fixture).
         std::unique_ptr<Tokenizer> t3;
-        st = Tokenizer::load({TokenizerKind::DeepSeekV41HfJson, d.string()}, &t3);
+        st = Tokenizer::load({stator::tokenizer_kind_name(TokenizerKind::DeepSeekV41HfJson), d.string()}, &t3);
         CHECK(!st.ok());
         CHECK(st.message.find("129280") != std::string::npos);
         CHECK(st.code == ErrorCode::FormatError);
@@ -1515,7 +1515,7 @@ void test_real_checkpoint() {
         return;
     }
     std::unique_ptr<Tokenizer> tok;
-    Status st = Tokenizer::load({TokenizerKind::DeepSeekV41HfJson, dir}, &tok);
+    Status st = Tokenizer::load({stator::tokenizer_kind_name(TokenizerKind::DeepSeekV41HfJson), dir}, &tok);
     CHECK(st.ok());
     if (!st.ok()) {
         std::fprintf(stderr, "real tokenizer load failed: %s\n", st.message.c_str());

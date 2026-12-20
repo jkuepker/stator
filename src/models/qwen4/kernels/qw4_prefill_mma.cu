@@ -579,7 +579,7 @@ inline cudaStream_t as_stream(void* s) noexcept {
 }
 
 Status cuda_status(cudaError_t e, const char* what) {
-    return Status::Err(ErrorCode::CudaError, std::string(what) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 Status last_launch(const char* what) {
@@ -643,7 +643,7 @@ const char* lt_status_name(cublasStatus_t st) noexcept {
 }
 
 Status lt_err(cublasStatus_t st, const char* what) {
-    return Status::Err(ErrorCode::CudaError, std::string(what) + ": " + lt_status_name(st));
+    return Status::Err(ErrorCode::BackendError, std::string(what) + ": " + lt_status_name(st));
 }
 
 // RAII for the per-call descriptors (cheap host objects).
@@ -875,7 +875,7 @@ static void probe_local_v15(F* fn, const char* name, uint32_t* mx, uint32_t* n, 
     const cudaError_t e = cudaFuncGetAttributes(&fa, fn);
     if (e != cudaSuccess) {
         (void)cudaGetLastError();
-        *st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        *st = Status::Err(ErrorCode::BackendError, std::string(name) + ": " + cudaGetErrorString(e));
         return;
     }
     const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);

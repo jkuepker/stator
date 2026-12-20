@@ -38,71 +38,7 @@ bool kv_device_alloc_enabled() noexcept {
 
 } // namespace
 
-// ============================================================================
-// 1. Geometry
-// ============================================================================
-namespace stator {
-
-Status KVPoolGeometry::compute(const KVGeometrySpec& spec, KVDtype kv_dtype, uint32_t page_tokens,
-                               KVPoolGeometry* out) {
-    if (out == nullptr) {
-        return Status::Err(ErrorCode::InvalidArgument, "KVPoolGeometry::compute: out is null");
-    }
-    if (spec.num_full_layers == 0 || spec.num_kv_heads == 0 || spec.head_dim == 0) {
-        return Status::Err(ErrorCode::InvalidArgument,
-                           "KVPoolGeometry::compute: num_full_layers, num_kv_heads and head_dim must be > 0");
-    }
-    if (page_tokens == 0) {
-        return Status::Err(ErrorCode::InvalidArgument, "KVPoolGeometry::compute: page_tokens must be > 0");
-    }
-    const uint64_t elems = static_cast<uint64_t>(spec.num_kv_heads) * spec.head_dim;
-    cache::KVRowBytes rb{};
-    if (!cache::kv_row_bytes(kv_dtype, elems, &rb)) {
-        return Status::Err(ErrorCode::InvalidArgument, "KVPoolGeometry::compute: unknown KVDtype");
-    }
-    if (kv_dtype != KVDtype::BF16 && (elems % 32ULL) != 0) {
-        return Status::Err(ErrorCode::InvalidArgument,
-                           "KVPoolGeometry::compute: quantized KV needs num_kv_heads * head_dim % 32 == 0");
-    }
-    if (cache::is_wht_kv_dtype(kv_dtype) && spec.head_dim != 128) {
-        return Status::Err(ErrorCode::Unsupported,
-                           "KVPoolGeometry::compute: WHT KV dtypes require head_dim == 128 (WHT-128)");
-    }
-
-    uint64_t index_tok_bytes = 0;
-    if (spec.index_key_dim > 0) {
-        if (spec.index_compress_ratio == 0) {
-            return Status::Err(ErrorCode::InvalidArgument,
-                               "KVPoolGeometry::compute: index_key_dim > 0 requires index_compress_ratio > 0");
-        }
-        if ((page_tokens % spec.index_compress_ratio) != 0) {
-            return Status::Err(ErrorCode::InvalidArgument,
-                               "KVPoolGeometry::compute: page_tokens must be a multiple of index_compress_ratio");
-        }
-        const uint64_t row_bytes = static_cast<uint64_t>(spec.index_key_dim) * 2ULL; // BF16
-        if ((row_bytes % spec.index_compress_ratio) != 0) {
-            return Status::Err(ErrorCode::InvalidArgument,
-                               "KVPoolGeometry::compute: index_key_dim * 2 must divide by index_compress_ratio");
-        }
-        index_tok_bytes = row_bytes / spec.index_compress_ratio;
-    } else if (spec.index_compress_ratio != 0) {
-        return Status::Err(ErrorCode::InvalidArgument,
-                           "KVPoolGeometry::compute: index_compress_ratio set without index_key_dim");
-    }
-
-    KVPoolGeometry g{};
-    g.spec              = spec;
-    g.kv_dtype          = kv_dtype;
-    g.page_tokens       = page_tokens;
-    g.layer_token_bytes = rb.total() + index_tok_bytes;
-    g.token_bytes       = g.layer_token_bytes * spec.num_full_layers;
-    g.page_bytes        = g.token_bytes * page_tokens;
-    g.page_disk_bytes   = cache::align_up(g.page_bytes, kSsdFileAlign);
-    *out = g;
-    return Status::Ok();
-}
-
-} // namespace stator
+// KVPoolGeometry::compute is provided by `armature::cache` (`armature_cache`).
 
 namespace stator::cache {
 

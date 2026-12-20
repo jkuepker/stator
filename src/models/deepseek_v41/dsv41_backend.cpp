@@ -27,16 +27,6 @@
 #include <system_error>
 #include <utility>
 
-namespace stator {
-
-// Tokenizer lane (`tok-dsml`): src/tokenizer/tokenizer_internal.hpp.
-Status create_deepseek_v41_chat_template(const Tokenizer& tokenizer,
-                                         std::unique_ptr<ChatTemplateRenderer>* out);
-std::unique_ptr<ReasoningStreamParser> create_deepseek_v41_reasoning_parser(
-    const Tokenizer& tokenizer, bool starts_in_reasoning);
-
-} // namespace stator
-
 namespace stator::deepseek_v41 {
 
 namespace {
@@ -178,7 +168,7 @@ public:
             dir = bd.empty() ? std::string(".") : bd.string();
         }
         TokenizerLoadSpec spec{};
-        spec.kind = TokenizerKind::DeepSeekV41HfJson;
+        spec.kind = tokenizer_kind_name(TokenizerKind::DeepSeekV41HfJson);
         spec.dir = dir;
         Status st = Tokenizer::load(spec, out);
         if (!st.ok() && st.code == ErrorCode::IoError && !tokenizer_dir.empty()) {

@@ -38,7 +38,7 @@ Status unsupported(const char* fn, const char* what) {
 Status launch_status(const char* fn) {
     const cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) return Status::Ok();
-    return Status::Err(ErrorCode::CudaError, std::string(fn) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(fn) + ": " + cudaGetErrorString(e));
 }
 bool aligned(const void* p, uintptr_t a) noexcept { return (reinterpret_cast<uintptr_t>(p) & (a - 1u)) == 0u; }
 
@@ -757,7 +757,7 @@ Status mg_tree_attn_mma_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_
         const cudaError_t  e = cudaFuncGetAttributes(&fa, fns[i]);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError,
+            return Status::Err(ErrorCode::BackendError,
                                std::string("mg_tree_attn_mma_kernel_attrs_for_test: ") + cudaGetErrorString(e));
         }
         const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);

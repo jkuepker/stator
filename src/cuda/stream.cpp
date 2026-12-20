@@ -215,9 +215,9 @@ public:
         try {
             fn_st = fn();
         } catch (const std::exception& ex) {
-            fn_st = Status::Err(ErrorCode::CudaError, std::string("graph capture function threw: ") + ex.what());
+            fn_st = Status::Err(ErrorCode::BackendError, std::string("graph capture function threw: ") + ex.what());
         } catch (...) {
-            fn_st = Status::Err(ErrorCode::CudaError, "graph capture function threw");
+            fn_st = Status::Err(ErrorCode::BackendError, "graph capture function threw");
         }
 
         cudaGraph_t graph = nullptr;
@@ -245,9 +245,9 @@ public:
         try {
             st = fn();
         } catch (const std::exception& ex) {
-            st = Status::Err(ErrorCode::CudaError, std::string("graph capture function threw: ") + ex.what());
+            st = Status::Err(ErrorCode::BackendError, std::string("graph capture function threw: ") + ex.what());
         } catch (...) {
-            st = Status::Err(ErrorCode::CudaError, "graph capture function threw");
+            st = Status::Err(ErrorCode::BackendError, "graph capture function threw");
         }
         if (!st.ok()) return st;
         set_host_duration(t0);

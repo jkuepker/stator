@@ -324,7 +324,7 @@ inline Status bad(const char* msg) {
 }
 
 inline Status cuda_err(cudaError_t e, const char* what) {
-    return Status::Err(ErrorCode::CudaError, std::string(what) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 inline bool has(const BufferView& v, uint64_t bytes) noexcept {

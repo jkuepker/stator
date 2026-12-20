@@ -964,7 +964,7 @@ struct Qwen4Engine::Impl {
 
     Status alloc_host(uint64_t bytes, CudaBuffer* out) {
         Q4_TRY(dev->alloc_pinned_mapped(std::max<uint64_t>(bytes, 256), out));
-        if (out->host_ptr == nullptr) return Status::Err(ErrorCode::CudaError, "qwen4: pinned scratch has no host pointer");
+        if (out->host_ptr == nullptr) return Status::Err(ErrorCode::BackendError, "qwen4: pinned scratch has no host pointer");
         std::memset(out->host_ptr, 0, static_cast<size_t>(out->size));
         scratch_bytes += out->size;
         w->track_buffer(out->view());
@@ -3800,7 +3800,7 @@ struct Qwen4Engine::Impl {
                 path_tok[d]  = plan.token_ids[nd];
             }
         }
-        if (!ok || v.tokens[m] != v.bonus_tok) return Status::Err(ErrorCode::CudaError, "qwen4: malformed tree verdict");
+        if (!ok || v.tokens[m] != v.bonus_tok) return Status::Err(ErrorCode::BackendError, "qwen4: malformed tree verdict");
         emitted->assign(v.tokens, v.tokens + m + 1u);
         bool on_chain = true;
         for (uint32_t d = 1; d <= m; ++d) on_chain = on_chain && path_node[d] == d;
@@ -4207,7 +4207,7 @@ struct Qwen4Engine::Impl {
             Q4_TRY(commit_wait());
             const auto* fb = static_cast<const TokenFeedbackSlot*>(sc.feedback.host_ptr);
             const uint32_t n = fb->num_emitted;
-            if (n == 0 || n > R_verify) return Status::Err(ErrorCode::CudaError, "qwen4: Mode B returned a bad emitted count");
+            if (n == 0 || n > R_verify) return Status::Err(ErrorCode::BackendError, "qwen4: Mode B returned a bad emitted count");
             for (uint32_t i = 0; i < n; ++i) emitted->push_back(fb->token_ids[i]);
             accepted = n - 1u;
         }
@@ -4505,7 +4505,7 @@ struct Qwen4Engine::Impl {
             const auto* fb = static_cast<const TokenFeedbackSlot*>(sc.feedback.host_ptr);
             const uint32_t n = fb->num_emitted;
             if (n == 0u || n > R_verify) {
-                return Status::Err(ErrorCode::CudaError, "qwen4 dflash: Mode B returned a bad emitted count");
+                return Status::Err(ErrorCode::BackendError, "qwen4 dflash: Mode B returned a bad emitted count");
             }
             for (uint32_t i = 0; i < n; ++i) emitted->push_back(fb->token_ids[i]);
             accepted = n - 1u;
@@ -4710,7 +4710,7 @@ struct Qwen4Engine::Impl {
                 }
                 if (prof) df_prof.mark(*stream, Prof::kMSelect);
                 if (step_st.ok() && st_words[4] == 0u) {
-                    step_st = Status::Err(ErrorCode::CudaError, "qwen4 tp dflash: rank 1 lm_head top-16 failed");
+                    step_st = Status::Err(ErrorCode::BackendError, "qwen4 tp dflash: rank 1 lm_head top-16 failed");
                 }
                 if (step_st.ok() && adaptive) dflash_adaptive_trim(a, k_req, &prop);
                 wire.magic = kTpReqMagic;
@@ -4728,7 +4728,7 @@ struct Qwen4Engine::Impl {
             if (prof) df_prof.add_wire_ms(ms_since(tw));
             if (!step_st.ok()) return step_st;
             if (wire.magic != kTpReqMagic || wire.k == UINT32_MAX || wire.k > k_req) {
-                return Status::Err(ErrorCode::CudaError,
+                return Status::Err(ErrorCode::BackendError,
                                    "qwen4 tp dflash: draft step failed or malformed wire proposal");
             }
             prop.k = wire.k;
@@ -5714,7 +5714,7 @@ struct Qwen4Engine::Impl {
         const int32_t mi = v.accepted_drafts;
         if (mi < 0 || mi >= static_cast<int32_t>(R_t) || v.emitted_count != mi + 1 || v.node_ids[0] != 0 ||
             v.win_end_node != v.node_ids[mi] || v.bonus_tok < 0 || static_cast<uint32_t>(v.bonus_tok) >= V) {
-            return Status::Err(ErrorCode::CudaError, "solospec: malformed TreeVerdict32");
+            return Status::Err(ErrorCode::BackendError, "solospec: malformed TreeVerdict32");
         }
         const uint32_t m        = static_cast<uint32_t>(mi);
         const uint32_t n_commit = m + 1u;

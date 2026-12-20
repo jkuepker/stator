@@ -62,7 +62,7 @@ Status CudaDeviceImpl::init(int device_id) {
     int count = 0;
     cudaError_t e = cudaGetDeviceCount(&count);
     if (e != cudaSuccess) return detail::cuda_err(e, "cudaGetDeviceCount");
-    if (count <= 0) return Status::Err(ErrorCode::CudaError, "no CUDA device found");
+    if (count <= 0) return Status::Err(ErrorCode::BackendError, "no CUDA device found");
     if (device_id < 0 || device_id >= count) {
         return Status::Err(ErrorCode::InvalidArgument,
                            "CUDA device_id " + std::to_string(device_id) + " out of range [0," +
@@ -107,7 +107,7 @@ Status CudaDeviceImpl::init(int device_id) {
 #  if STATOR_HAS_CUBLASLT
     cublasLtHandle_t lt = nullptr;
     if (cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS) {
-        return Status::Err(ErrorCode::CudaError, "cublasLtCreate failed");
+        return Status::Err(ErrorCode::BackendError, "cublasLtCreate failed");
     }
     cublaslt_ = lt;
 #  endif

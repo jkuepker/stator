@@ -425,7 +425,7 @@ Status mma_weight(const DenseWeight& w, uint32_t row0, uint32_t n, uint32_t K, b
 Status mma_launch_status(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) return Status::Ok();
-    return Status::Err(ErrorCode::CudaError, std::string(what) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 Status mma_check_x_out(BufferView x, BufferView out, uint32_t rows, uint32_t K, uint32_t N) {
@@ -542,7 +542,7 @@ Status qw4_dfm_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_re
         const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError, std::string("qw4_dfm_kernel_attrs_for_test: ") + cudaGetErrorString(e));
+            return Status::Err(ErrorCode::BackendError, std::string("qw4_dfm_kernel_attrs_for_test: ") + cudaGetErrorString(e));
         }
         const uint32_t lb   = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
         const uint32_t regs = fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u;

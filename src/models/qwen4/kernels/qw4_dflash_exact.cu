@@ -107,7 +107,7 @@ Status unsupported(const char* m) { return Status::Err(ErrorCode::Unsupported, m
 Status launch_status(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) return Status::Ok();
-    return Status::Err(ErrorCode::CudaError, std::string(what) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 cudaStream_t raw(const CudaStream& s) { return static_cast<cudaStream_t>(s.raw_stream()); }
@@ -1267,7 +1267,7 @@ Status qw4_df_quantize_nvfp4_weight_exact(const CudaStream& s, BufferView w_bf16
     const cudaStream_t st = raw(s);
     const cudaError_t  e  = cudaMemsetAsync(s_tensor_f32.dev_ptr(), 0, 4u, st);
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("quantize_nvfp4 memset: ") + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string("quantize_nvfp4 memset: ") + cudaGetErrorString(e));
     }
     const uint32_t g1 = uint32_t(std::min<uint64_t>((n + 255u) / 256u, 1024u));
     qw4_df_nvfp4_amax_kernel<<<g1, 256, 0, st>>>(w_bf16.dev_ptr<const uint16_t>(), n, s_tensor_f32.dev_ptr<uint32_t>());
@@ -1688,7 +1688,7 @@ Status qw4_df_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_reg
         const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError, std::string("qw4_df_kernel_attrs_for_test: ") + cudaGetErrorString(e));
+            return Status::Err(ErrorCode::BackendError, std::string("qw4_df_kernel_attrs_for_test: ") + cudaGetErrorString(e));
         }
         const uint32_t lb   = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
         const uint32_t regs = fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u;

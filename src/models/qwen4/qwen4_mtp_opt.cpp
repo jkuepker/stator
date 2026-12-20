@@ -419,12 +419,12 @@ Status Qwen4MtpOptimizer::decode_verdict(const int32_t* host_verdict, uint32_t k
     }
     const int32_t m = host_verdict[0];
     if (m < 0 || static_cast<uint32_t>(m) > k) {
-        return Status::Err(ErrorCode::CudaError, "qwen4 mtp: verdict accepted count out of range");
+        return Status::Err(ErrorCode::BackendError, "qwen4 mtp: verdict accepted count out of range");
     }
     const uint32_t mu = static_cast<uint32_t>(m);
     for (uint32_t i = mu + 2u; i <= k + 1u; ++i) {
         if (host_verdict[i] != kMtpVerdictPad) {
-            return Status::Err(ErrorCode::CudaError, "qwen4 mtp: verdict padding corrupt");
+            return Status::Err(ErrorCode::BackendError, "qwen4 mtp: verdict padding corrupt");
         }
     }
     MtpVerdict v;

@@ -29,7 +29,7 @@ Status unsupported(const char* fn, const char* what) {
 Status launch_status(const char* fn) {
     const cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) return Status::Ok();
-    return Status::Err(ErrorCode::CudaError, std::string(fn) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(fn) + ": " + cudaGetErrorString(e));
 }
 
 // =====================================================================================================================
@@ -466,7 +466,7 @@ Status gqa_launch(cudaStream_t stream, const GqaArgs& a, const char* fn) {
                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, int(C::kSmemBytes));
     if (ea != cudaSuccess) {
         (void)cudaGetLastError();
-        return Status::Err(ErrorCode::CudaError,
+        return Status::Err(ErrorCode::BackendError,
                            std::string(fn) + ": cudaFuncSetAttribute(MaxDynamicSharedMemorySize): " +
                                cudaGetErrorString(ea));
     }
@@ -604,7 +604,7 @@ Status mg_prefill_attn_gqa_kernel_attrs_for_test(uint32_t* max_local_bytes, uint
         const cudaError_t  e = cudaFuncGetAttributes(&at, f);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError,
+            return Status::Err(ErrorCode::BackendError,
                                std::string("mg_prefill_attn_gqa_kernel_attrs_for_test: ") + cudaGetErrorString(e));
         }
         if (uint32_t(at.localSizeBytes) > lb) lb = uint32_t(at.localSizeBytes);

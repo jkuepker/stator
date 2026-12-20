@@ -4335,7 +4335,7 @@ inline cudaStream_t as_stream(void* s) noexcept {
 }
 
 Status cuda_status(cudaError_t e, const char* what) {
-    return Status::Err(ErrorCode::CudaError, std::string(what) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 Status last_launch(const char* what) {

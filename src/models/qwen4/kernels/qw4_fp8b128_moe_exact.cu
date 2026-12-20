@@ -988,7 +988,7 @@ Status moe_combine_v21_probe_for_test(uint32_t* local_bytes, uint32_t* regs, uin
     const cudaError_t  e = cudaFuncGetAttributes(&fa, detail::qw4_moe_combine_vec8_v21);
     if (e != cudaSuccess) {
         (void)cudaGetLastError();
-        return Status::Err(ErrorCode::CudaError, std::string("qw4_moe_combine_vec8_v21: ") + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string("qw4_moe_combine_vec8_v21: ") + cudaGetErrorString(e));
     }
     if (local_bytes != nullptr) {
         *local_bytes = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
@@ -1005,7 +1005,7 @@ Status moe_combine_v21_probe_for_test(uint32_t* local_bytes, uint32_t* regs, uin
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, detail::qw4_moe_combine_vec8_v21, 256, 0);
         if (oe != cudaSuccess) {
             (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError,
+            return Status::Err(ErrorCode::BackendError,
                                std::string("qw4_moe_combine_vec8_v21 occupancy: ") + cudaGetErrorString(oe));
         }
         *blocks_per_sm = nb > 0 ? static_cast<uint32_t>(nb) : 0u;

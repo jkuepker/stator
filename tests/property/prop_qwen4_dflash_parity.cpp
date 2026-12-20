@@ -229,7 +229,7 @@ private:
 // =================================================================================================================
 class StubTokenizer final : public Tokenizer {
 public:
-    TokenizerKind          kind() const noexcept override { return TokenizerKind::Qwen4HfTokenizerJson; }
+    std::string            kind() const override { return tokenizer_kind_name(TokenizerKind::Qwen4HfTokenizerJson); }
     uint32_t               vocab_size_real() const noexcept override { return 248320u; }
     const SpecialTokenIds& special_ids() const noexcept override { return special_; }
     int32_t                eos_token_id() const noexcept override { return 248044; }

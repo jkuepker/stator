@@ -45,7 +45,7 @@ inline constexpr float kInvSqrt512  = 0.04419417382415922f;
 inline constexpr uint32_t kIdxScoreBlocks = 32u;
 
 inline Status cuda_err(cudaError_t e, const char* what) {
-    const ErrorCode code = (e == cudaErrorMemoryAllocation) ? ErrorCode::OutOfMemory : ErrorCode::CudaError;
+    const ErrorCode code = (e == cudaErrorMemoryAllocation) ? ErrorCode::OutOfMemory : ErrorCode::BackendError;
     return Status::Err(code, std::string(what) + ": " + cudaGetErrorString(e));
 }
 

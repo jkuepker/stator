@@ -1503,7 +1503,7 @@ namespace {
 Status bad(const char* msg) { return Status::Err(ErrorCode::InvalidArgument, std::string("qw4_batch: ") + msg); }
 
 Status cuda_fail(cudaError_t e, const char* what) {
-    return Status::Err(ErrorCode::CudaError, std::string(what) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 bool has(const BufferView& v, uint64_t bytes) { return v.valid() && v.size >= bytes; }

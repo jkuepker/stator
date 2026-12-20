@@ -699,7 +699,7 @@ template <typename F> void probe_local_bf16(F* fn, const char* name, uint32_t* m
     const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
     if (e != cudaSuccess) {
         (void)cudaGetLastError();
-        *st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        *st = Status::Err(ErrorCode::BackendError, std::string(name) + ": " + cudaGetErrorString(e));
         return;
     }
     const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);

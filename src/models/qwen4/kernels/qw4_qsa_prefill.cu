@@ -1888,7 +1888,7 @@ template <typename F> void probe_local_qsa(F* fn, const char* name, uint32_t* mx
     const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
     if (e != cudaSuccess) {
         (void)cudaGetLastError();
-        *st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        *st = Status::Err(ErrorCode::BackendError, std::string(name) + ": " + cudaGetErrorString(e));
         return;
     }
     const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
@@ -1944,7 +1944,7 @@ Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint1
             sel, sel_count, p.rows, p.pos0, p.sel_stride, union_stride, union_groups, union_mask, union_count);
         const cudaError_t be = cudaGetLastError();
         if (be != cudaSuccess) {
-            return Status::Err(ErrorCode::CudaError, std::string("qw4_qsa_build_union<2>: ") + cudaGetErrorString(be));
+            return Status::Err(ErrorCode::BackendError, std::string("qw4_qsa_build_union<2>: ") + cudaGetErrorString(be));
         }
         if (qsa_union_v21 && use_async && p.head_dim == q4::kQw4V21Hd && (p.page_tokens % QW4_QSA_RATIO) == 0u) {
             // v0.21.0 V3 (STATOR_NO_V21_QSA_BR2_V3 clear: decided per call by prefill_qsa_attn). Same grid as V1.
@@ -1981,7 +1981,7 @@ Status launch_qsa_attn_prefill(void* stream, const Qw4AttnParams& p, const uint1
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string(kernel_name) + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string(kernel_name) + cudaGetErrorString(e));
     }
     return Status::Ok();
 }
@@ -2031,7 +2031,7 @@ Status launch_qsa_score_tc(void* stream, const Qw4QsaScoreParams& p, const uint1
     q4::qw4_qsa_score_tc<<<grid, dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(q, pool, scores, p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("qw4_qsa_score_tc: ") + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string("qw4_qsa_score_tc: ") + cudaGetErrorString(e));
     }
     return Status::Ok();
 }
@@ -2043,7 +2043,7 @@ Status launch_qsa_topk_v20(void* stream, const Qw4QsaTopkParams& p, const uint32
                                                                                             p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("qw4_qsa_topk_v20: ") + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string("qw4_qsa_topk_v20: ") + cudaGetErrorString(e));
     }
     g_qsa_topk_v2_launches.fetch_add(1u, std::memory_order_relaxed);
     return Status::Ok();
@@ -2073,7 +2073,7 @@ Status qsa_v21_attrs_for_test(QsaV21Attrs* out) {
     }
     if (e != cudaSuccess) {
         (void)cudaGetLastError();
-        st = Status::Err(ErrorCode::CudaError,
+        st = Status::Err(ErrorCode::BackendError,
                          std::string("qw4_qsa_attn_prefill_sparse_union_br2_v21: ") + cudaGetErrorString(e));
     } else {
         a.max_local = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
@@ -2097,13 +2097,13 @@ Status qsa_v20_attrs_for_test(QsaV20Attrs* out) {
         cudaError_t        e = cudaFuncGetAttributes(&fa, fn);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+            return Status::Err(ErrorCode::BackendError, std::string(name) + ": " + cudaGetErrorString(e));
         }
         int nb = 0;
         e      = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fn, 256, 0);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError, std::string(name) + " occupancy: " + cudaGetErrorString(e));
+            return Status::Err(ErrorCode::BackendError, std::string(name) + " occupancy: " + cudaGetErrorString(e));
         }
         const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
         const uint32_t sb = fa.sharedSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.sharedSizeBytes);

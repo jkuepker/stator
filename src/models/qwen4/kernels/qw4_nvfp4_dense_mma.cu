@@ -916,7 +916,7 @@ inline bool ranges_overlap(uint64_t a, uint64_t a_bytes, uint64_t b, uint64_t b_
 }
 
 Status cuda_status(cudaError_t e, const char* what) {
-    return Status::Err(ErrorCode::CudaError, std::string(what) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 // Compute capability (major * 10 + minor) and SM count of the current device; hardware properties cached per device

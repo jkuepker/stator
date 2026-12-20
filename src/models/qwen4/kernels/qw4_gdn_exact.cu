@@ -1644,7 +1644,7 @@ Status launch_gdn_rmsnorm_gated_v20(void* stream, const Qw4GatedNormParams& p, c
                                     static_cast<cudaStream_t>(stream)>>>(x, z, w, y, p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("qw4_gdn_rmsnorm_gated_v20: ") + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string("qw4_gdn_rmsnorm_gated_v20: ") + cudaGetErrorString(e));
     }
     return Status::Ok();
 }
@@ -1657,7 +1657,7 @@ Status gdn_exact_v20_attrs_for_test(uint32_t* max_local, uint32_t* max_regs, uin
         const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+            return Status::Err(ErrorCode::BackendError, std::string(name) + ": " + cudaGetErrorString(e));
         }
         const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
         const uint32_t rg = fa.numRegs > 0 ? static_cast<uint32_t>(fa.numRegs) : 0u;
@@ -1817,7 +1817,7 @@ bool gdn_recurrent_norm_v21(CudaStream& s, const GdnRecurrentNormArgs& a, Status
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         return v21_fail(err,
-                        Status::Err(ErrorCode::CudaError,
+                        Status::Err(ErrorCode::BackendError,
                                     std::string("qw4_gdn_recurrent_norm_v21: ") + cudaGetErrorString(e)));
     }
     q4d::g_v21_gdn_rec_norm_launches.fetch_add(1u, std::memory_order_relaxed);
@@ -1896,7 +1896,7 @@ bool gdn_rmsnorm_gated_fp8_v21(CudaStream& s, const GdnNormQuantArgs& a, Status*
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         return v21_fail(err,
-                        Status::Err(ErrorCode::CudaError,
+                        Status::Err(ErrorCode::BackendError,
                                     std::string("qw4_gdn_rmsnorm_gated_fp8_v21: ") + cudaGetErrorString(e)));
     }
     q4d::g_v21_gdn_norm_quant_launches.fetch_add(1u, std::memory_order_relaxed);
@@ -1910,7 +1910,7 @@ Status gdn_v21_func_attrs_for_test(uint32_t* local_bytes, uint32_t* num_regs, ui
         const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+            return Status::Err(ErrorCode::BackendError, std::string(name) + ": " + cudaGetErrorString(e));
         }
         if (idx < cap) {
             if (local_bytes != nullptr) {

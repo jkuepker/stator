@@ -3,6 +3,8 @@
 // include/stator/types.hpp — Frozen family-agnostic fundamental enums & config structs.
 // Pure C++20 header — compiles cleanly in both .cpp and .cu translation units.
 
+#include "armature/types.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -15,8 +17,14 @@ namespace stator {
 // Maximum rows of one rows-exact decode / verify step (anchor + drafts).
 inline constexpr uint32_t kMaxTokensPerStep = 8;
 
-// BLAKE3 content-addressed key / fingerprint.
-using Hash256 = std::array<uint8_t, 32>;
+// Shared pure-C++20 core types provided by `armature`.
+using Hash256        = armature::Hash256;
+using KVDtype        = armature::KVDtype;
+using FinishReason   = armature::FinishReason;
+using ErrorCode      = armature::ErrorCode;
+using Status         = armature::Status;
+using SamplingParams = armature::SamplingParams;
+using RequestMetrics = armature::RequestMetrics;
 
 enum class ModelFamily : uint16_t {
     Unknown     = 0,  // auto-detect (EngineConfig) / invalid (bundle)
@@ -53,15 +61,6 @@ enum class DType : uint16_t {
     I16             = 14,  // signed 16-bit integer (e.g. EXL3 trellis words)
 };
 
-enum class KVDtype : uint8_t {
-    BF16              = 0,
-    Q8_B32            = 1,
-    WHT_KQ8B16_VQ8B32 = 2,
-    WHT_KQ8B16_VQ4B32 = 3,
-    FP8_E4M3          = 4,  // 1 byte/elem E4M3fn (e.g. DeepSeek-V4.1 MLA/CSA2 KV)
-    FP4_E2M1_G16      = 5,  // 0.5 byte/elem E2M1 + 1 E4M3 scale per 16 elems
-};
-
 enum class SpecMode : uint8_t {
     Off        = 0,
     SuffixOnly = 1,
@@ -71,51 +70,6 @@ enum class SpecMode : uint8_t {
     // Contract addition (v25): family-agnostic DFlash2 speculative mode (Qwen4 external drafter).
     DFlash     = 5,  // Qwen4 external DFlash2 block-diffusion drafter
     SoloSpec   = 6,  // Qwen4 self-speculative LoRA block-diffusion drafter + tree verify
-};
-
-enum class FinishReason : uint8_t {
-    None      = 0,
-    Stop      = 1,
-    Length    = 2,
-    ToolCalls = 3,
-    Cancelled = 4,
-    Error     = 5,
-};
-
-enum class ErrorCode : int32_t {
-    Ok              = 0,
-    InvalidArgument = 1,
-    IoError         = 2,
-    FormatError     = 3,
-    OutOfMemory     = 4,
-    CudaError       = 5,
-    ContextOverflow = 6,
-    Cancelled       = 7,
-    Unsupported     = 8,
-    Busy            = 9,
-};
-
-struct Status {
-    ErrorCode   code = ErrorCode::Ok;
-    std::string message;
-
-    bool ok() const noexcept { return code == ErrorCode::Ok; }
-    static Status Ok() { return {}; }
-    static Status Err(ErrorCode c, std::string msg) { return {c, std::move(msg)}; }
-};
-
-struct SamplingParams {
-    float    temperature = 0.0f;  // 0.0 = strictly deterministic greedy (lowest-id tie break)
-    float    top_p       = 1.0f;
-    int32_t  top_k       = 0;
-    float    min_p       = 0.0f;
-    uint64_t seed        = 0;     // Philox4x32-10 PRNG seed
-    bool     has_seed    = false;
-    uint32_t max_tokens  = 8192;
-    uint32_t min_tokens  = 0;
-    bool     ignore_eos  = false;
-    std::vector<int32_t>                   stop_token_ids;
-    std::vector<std::pair<int32_t, float>> logit_bias;
 };
 
 struct SpecConfig {
@@ -178,20 +132,6 @@ struct EngineConfig {
     std::string tp_hca_list            = "rocep1s0f0,roceP2p1s0f0";
     bool        tp_loopback            = false;
     std::string engram_path;           // Optional external local-NVMe unwired Engram dir/file (DeepSeek-V4.1)
-};
-
-struct RequestMetrics {
-    uint32_t prompt_tokens      = 0;
-    uint32_t cached_tokens      = 0;
-    uint32_t completion_tokens  = 0;
-    uint32_t reasoning_tokens   = 0;
-    double   prompt_ms          = 0.0;
-    double   decode_ms          = 0.0;
-    double   ssd_load_ms        = 0.0;
-    uint64_t ssd_read_bytes     = 0;
-    uint32_t spec_proposed      = 0;
-    uint32_t spec_accepted      = 0;
-    uint32_t spec_steps         = 0;
 };
 
 } // namespace stator

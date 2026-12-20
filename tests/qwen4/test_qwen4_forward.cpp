@@ -1096,7 +1096,7 @@ void test_backend(const fs::path& fx) {
     CHECK_OK(be.create_tokenizer((fx / "tok_hf").string(), info, &tok_hf)); // tiktoken.model absent -> tokenizer.json
     std::vector<int32_t> a;
     if (tok && tok_hf) {
-        CHECK(tok->kind() == TokenizerKind::Qwen4Tiktoken && tok_hf->kind() == TokenizerKind::Qwen4HfTokenizerJson);
+        CHECK(tok->kind() == stator::tokenizer_kind_name(TokenizerKind::Qwen4Tiktoken) && tok_hf->kind() == stator::tokenizer_kind_name(TokenizerKind::Qwen4HfTokenizerJson));
         std::vector<int32_t> b;
         CHECK_OK(tok->encode("hello world thinking", false, &a));
         CHECK_OK(tok_hf->encode("hello world thinking", false, &b));

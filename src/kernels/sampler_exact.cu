@@ -4,7 +4,7 @@
 //
 // Public entry points live in kernel_dispatch.cpp (validation); this TU defines the kernels and the internal host
 // launchers `stator::detail::st_launch_sample_greedy` / `st_launch_sample_mode_b` (no allocation, no sync: CUDA-graph
-// capturable; launch errors -> ErrorCode::CudaError via cudaGetLastError()).
+// capturable; launch errors -> ErrorCode::BackendError via cudaGetLastError()).
 //
 // ---- Common contract ----------------------------------------------------------------------------------------------
 //  * Inputs: logits F32 [R, vocab_stride]; only ids i < vocab_real are ever candidates (padding is never read).
@@ -691,7 +691,7 @@ StSamplerArgs st_make_args(const SamplerDispatchParams& p) {
 Status st_launch_status(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError,
+        return Status::Err(ErrorCode::BackendError,
                            std::string(what) + ": " + cudaGetErrorName(e) + " (" + cudaGetErrorString(e) + ")");
     }
     return Status::Ok();

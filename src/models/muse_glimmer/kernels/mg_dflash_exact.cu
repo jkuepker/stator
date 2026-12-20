@@ -37,7 +37,7 @@ Status unsupported(const char* fn, const char* what) {
 Status launch_status(const char* fn) {
     const cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) return Status::Ok();
-    return Status::Err(ErrorCode::CudaError, std::string(fn) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(fn) + ": " + cudaGetErrorString(e));
 }
 bool aligned(const void* p, uintptr_t a) noexcept { return (reinterpret_cast<uintptr_t>(p) & (a - 1u)) == 0u; }
 uint32_t grid_1d(uint64_t n, uint32_t threads) noexcept {
@@ -752,7 +752,7 @@ Status mg_df_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs
         const cudaError_t  e = cudaFuncGetAttributes(&fa, fns[i]);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError, std::string("mg_df_kernel_attrs_for_test: ") + cudaGetErrorString(e));
+            return Status::Err(ErrorCode::BackendError, std::string("mg_df_kernel_attrs_for_test: ") + cudaGetErrorString(e));
         }
         const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
         mx_lb             = std::max(mx_lb, lb);

@@ -915,7 +915,7 @@ Status unsupported(const char* fn, const char* what) {
 Status launch_status(const char* fn) {
     const cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) return Status::Ok();
-    return Status::Err(ErrorCode::CudaError, std::string(fn) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(fn) + ": " + cudaGetErrorString(e));
 }
 bool aligned(const void* p, uintptr_t a) noexcept { return (reinterpret_cast<uintptr_t>(p) & (a - 1u)) == 0u; }
 // True iff [a, a + a_bytes) and [b, b + b_bytes) intersect (empty ranges never overlap).
@@ -1208,7 +1208,7 @@ Status mg_verify_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t*
         const cudaError_t  e = cudaFuncGetAttributes(&fa, fns[i]);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
-            if (st.ok()) st = Status::Err(ErrorCode::CudaError, std::string(fn) + ": " + cudaGetErrorString(e));
+            if (st.ok()) st = Status::Err(ErrorCode::BackendError, std::string(fn) + ": " + cudaGetErrorString(e));
         } else {
             ml = std::max<uint32_t>(ml, static_cast<uint32_t>(fa.localSizeBytes));
             mr = std::max<uint32_t>(mr, static_cast<uint32_t>(fa.numRegs));
@@ -1238,7 +1238,7 @@ Status mg_verify_mxf4_occupancy_for_test(MgVerifyMxf4Op op, uint32_t rows, uint3
     if (cudaFuncGetAttributes(&fa, f) != cudaSuccess ||
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, f, int(kThreads), 0) != cudaSuccess) {
         const cudaError_t e = cudaGetLastError();
-        return Status::Err(ErrorCode::CudaError, std::string(fn) + ": " + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string(fn) + ": " + cudaGetErrorString(e));
     }
     if (ctas_per_sm != nullptr) *ctas_per_sm = static_cast<uint32_t>(blocks);
     if (regs != nullptr) *regs = static_cast<uint32_t>(fa.numRegs);

@@ -32,7 +32,7 @@
 //   * CUDA-Graph capture safe: no host heap allocation on success, no cudaMalloc, no synchronisation, no host read of
 //     device memory. Arguments are validated on the host BEFORE any launch; a rejected call returns
 //     InvalidArgument / Unsupported and enqueues NOTHING. `rows == 0` is a no-op returning Ok. Launch failures return
-//     ErrorCode::CudaError (cudaGetLastError message).
+//     ErrorCode::BackendError (cudaGetLastError message).
 //   * One call == ONE sequence (decode R = 1, verify R = 2..16). Row limits are stated per launcher: the GEMV and
 //     the decode attentions take R = 1..kMgMaxRows (16); launchers fed by MgStepMetaDev take R <= kMgMaxRows when
 //     d_meta != nullptr and up to kMgMaxPrefillRows on the host-fallback path; meta-free row-wise kernels (embed,

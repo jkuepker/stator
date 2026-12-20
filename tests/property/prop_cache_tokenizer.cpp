@@ -521,7 +521,7 @@ void prop_bpe_encode_decode_roundtrip(PropRng& rng) {
     }
 
     std::unique_ptr<Tokenizer> ink_tok, qw_tok;
-    PROP_ASSERT(Tokenizer::load({TokenizerKind::InklingTiktokenO200k, ink_dir.string()}, &ink_tok).ok(),
+    PROP_ASSERT(Tokenizer::load({stator::tokenizer_kind_name(TokenizerKind::InklingTiktokenO200k), ink_dir.string()}, &ink_tok).ok(),
                 "load synthetic Inkling tokenizer");
     PROP_ASSERT(load_qwen4_tokenizer(TokenizerKind::Qwen4Tiktoken, qw_dir.string(), &qw_tok,
                                      /*require_canonical_vocab=*/false).ok(),

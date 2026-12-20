@@ -1254,7 +1254,7 @@ struct PhiloxArgs {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Dispatchers. Every method validates its arguments (cheap integer checks, no allocation), then enqueues on
-// `static_cast<cudaStream_t>(s.raw_stream())`. Launch failures map to ErrorCode::CudaError.
+// `static_cast<cudaStream_t>(s.raw_stream())`. Launch failures map to ErrorCode::BackendError.
 // ---------------------------------------------------------------------------------------------------------------
 class Qwen4Kernels final {
 public:

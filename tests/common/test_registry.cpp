@@ -484,13 +484,13 @@ int main() {
                 const uint32_t kind_pick = static_cast<uint32_t>(next_u64() % 5u);
                 if (kind_pick == 0) {
                     CHECK(qbe->create_tokenizer(tk_dir.string(), qinfo, &tok).ok() && tok != nullptr);
-                    if (tok) CHECK(tok->kind() == TokenizerKind::Qwen4Tiktoken);
+                    if (tok) CHECK(tok->kind() == stator::tokenizer_kind_name(TokenizerKind::Qwen4Tiktoken));
                 } else if (kind_pick == 1) {
                     CHECK(qbe->create_tokenizer(hf_root.string(), qinfo, &tok).ok() && tok != nullptr);
-                    if (tok) CHECK(tok->kind() == TokenizerKind::Qwen4HfTokenizerJson);
+                    if (tok) CHECK(tok->kind() == stator::tokenizer_kind_name(TokenizerKind::Qwen4HfTokenizerJson));
                 } else if (kind_pick == 2) {
                     CHECK(qbe->create_tokenizer(hf_compat.string(), qinfo, &tok).ok() && tok != nullptr);
-                    if (tok) CHECK(tok->kind() == TokenizerKind::Qwen4HfTokenizerJson);
+                    if (tok) CHECK(tok->kind() == stator::tokenizer_kind_name(TokenizerKind::Qwen4HfTokenizerJson));
                 } else if (kind_pick == 3) {
                     const Status es = qbe->create_tokenizer(empty_dir.string(), qinfo, &tok);
                     CHECK(!es.ok() && es.code == ErrorCode::IoError && tok == nullptr);

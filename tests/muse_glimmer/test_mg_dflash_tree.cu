@@ -389,7 +389,7 @@ Status run_gpu(const Problem& P, const DevProblem& D, bool use_dp, MgDfTreePackD
                                                    use_dp ? dsp.p : nullptr);
     if (!s.ok()) return s;
     const cudaError_t e = cudaDeviceSynchronize();
-    if (e != cudaSuccess) return Status::Err(ErrorCode::CudaError, cudaGetErrorString(e));
+    if (e != cudaSuccess) return Status::Err(ErrorCode::BackendError, cudaGetErrorString(e));
     *out = dpk.down()[0];
     return Status::Ok();
 }

@@ -250,7 +250,7 @@ void test_loader() {
     const fs::path dir = write_fixture("plain", FixtureOpts{});
     auto tok = load_ok(dir, /*canonical=*/false);
     if (!tok) return;
-    CHECK(tok->kind() == TokenizerKind::MuseGlimmerHfJson);
+    CHECK(tok->kind() == stator::tokenizer_kind_name(TokenizerKind::MuseGlimmerHfJson));
     CHECK(dynamic_cast<const detail::VocabFastView*>(tok.get()) != nullptr);
     CHECK_EQ(tok->vocab_size_real(), 201819u);
 
@@ -344,10 +344,10 @@ void test_loader() {
     // `Tokenizer::load` dispatch (canonical by default).
     {
         std::unique_ptr<Tokenizer> t;
-        Status st = Tokenizer::load({TokenizerKind::MuseGlimmerHfJson, cdir.string()}, &t);
+        Status st = Tokenizer::load({stator::tokenizer_kind_name(TokenizerKind::MuseGlimmerHfJson), cdir.string()}, &t);
         CHECK(st.ok());
-        if (t) CHECK(t->kind() == TokenizerKind::MuseGlimmerHfJson);
-        CHECK(!Tokenizer::load({TokenizerKind::MuseGlimmerHfJson, dir.string()}, &t).ok());  // non-canonical vocab
+        if (t) CHECK(t->kind() == stator::tokenizer_kind_name(TokenizerKind::MuseGlimmerHfJson));
+        CHECK(!Tokenizer::load({stator::tokenizer_kind_name(TokenizerKind::MuseGlimmerHfJson), dir.string()}, &t).ok());  // non-canonical vocab
     }
 }
 
@@ -454,7 +454,10 @@ void test_template(const Tokenizer& t) {
         CHECK(render(*r, {msg("user", "x")}, e).find("Reasoning strength: 0.5<|eot|>") != std::string::npos);
         e.reasoning_effort_num.reset();
         e.enable_thinking = false;
-        CHECK(render(*r, {msg("user", "x")}, e).find("Reasoning strength: none<|eot|>") != std::string::npos);
+        const std::string no_think = render(*r, {msg("user", "x")}, e);
+        CHECK(no_think.find("Reasoning strength: none.") != std::string::npos);
+        CHECK(no_think.find("Do not use the \"self\" reasoning channel; respond directly to the user.") != std::string::npos);
+        CHECK(no_think.ends_with(S + "assistant to=user" + M));
         e.enable_thinking = true;
         CHECK(render(*r, {msg("user", "x")}, e).find("Reasoning strength") == std::string::npos);
         e.reasoning_effort_str = "low";

@@ -2403,12 +2403,12 @@ static Status launch_gdn_bf16_pair(cudaStream_t cs, const Qw4GdnChunkParams& p, 
     q4::qw4_gdn_chunk_prep_bf16_tc<kWa><<<dim3(p.n_chunks, p.hv), dim3(256), 0, cs>>>(qkv, beta, g, work, p);
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("qw4_gdn_chunk_prep_bf16_tc: ") + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string("qw4_gdn_chunk_prep_bf16_tc: ") + cudaGetErrorString(e));
     }
     q4::qw4_gdn_chunk_scan_bf16_tc<kWa><<<dim3(4u, p.hv), dim3(128), 0, cs>>>(work, state_in, state_out, out, p);
     e = cudaGetLastError();
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("qw4_gdn_chunk_scan_bf16_tc: ") + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string("qw4_gdn_chunk_scan_bf16_tc: ") + cudaGetErrorString(e));
     }
     return Status::Ok();
 }
@@ -2422,12 +2422,12 @@ static Status launch_gdn_v20_pair(cudaStream_t cs, const Qw4GdnChunkParams& p, c
     q4::qw4_gdn_chunk_prep_v20<kPackU><<<dim3(p.n_chunks, p.hv), dim3(256), 0, cs>>>(qkv, beta, g, work, p);
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("qw4_gdn_chunk_prep_v20: ") + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string("qw4_gdn_chunk_prep_v20: ") + cudaGetErrorString(e));
     }
     q4::qw4_gdn_chunk_scan_v20<kPackU><<<dim3(4u, p.hv), dim3(128), 0, cs>>>(work, state_in, state_out, out, p);
     e = cudaGetLastError();
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("qw4_gdn_chunk_scan_v20: ") + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string("qw4_gdn_chunk_scan_v20: ") + cudaGetErrorString(e));
     }
     return Status::Ok();
 }
@@ -2451,12 +2451,12 @@ Status launch_gdn_chunk_tc(void* stream, const Qw4GdnChunkParams& p, const uint1
     q4::qw4_gdn_chunk_prep_tc<<<dim3(p.n_chunks, p.hv), dim3(256), 0, cs>>>(qkv, beta, g, work, p);
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("qw4_gdn_chunk_prep_tc: ") + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string("qw4_gdn_chunk_prep_tc: ") + cudaGetErrorString(e));
     }
     q4::qw4_gdn_chunk_scan_tc<<<dim3(4u, p.hv), dim3(128), 0, cs>>>(work, state_in, state_out, out, p);
     e = cudaGetLastError();
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("qw4_gdn_chunk_scan_tc: ") + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string("qw4_gdn_chunk_scan_tc: ") + cudaGetErrorString(e));
     }
     return Status::Ok();
 }
@@ -2469,7 +2469,7 @@ Status gdn_v15_local_bytes_for_test(uint32_t* max_local, uint32_t* n_kernels) {
         const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+            return Status::Err(ErrorCode::BackendError, std::string(name) + ": " + cudaGetErrorString(e));
         }
         const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
         if (lb > mx) mx = lb;
@@ -2506,13 +2506,13 @@ Status gdn_v20_attrs_for_test(GdnV20Attrs* out) {
         cudaError_t        e = cudaFuncGetAttributes(&fa, fn);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+            return Status::Err(ErrorCode::BackendError, std::string(name) + ": " + cudaGetErrorString(e));
         }
         int nb = 0;
         e      = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fn, threads, 0);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError, std::string(name) + " occupancy: " + cudaGetErrorString(e));
+            return Status::Err(ErrorCode::BackendError, std::string(name) + " occupancy: " + cudaGetErrorString(e));
         }
         const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
         const uint32_t sb = fa.sharedSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.sharedSizeBytes);

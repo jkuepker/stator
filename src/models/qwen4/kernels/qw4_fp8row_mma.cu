@@ -151,7 +151,7 @@ inline bool ranges_overlap(uint64_t a, uint64_t a_bytes, uint64_t b, uint64_t b_
 }
 
 Status cuda_status(cudaError_t e, const char* what) {
-    return Status::Err(ErrorCode::CudaError, std::string(what) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 Status last_launch(const char* what) {
@@ -2179,7 +2179,7 @@ const char* lt_status_name(cublasStatus_t st) noexcept {
 }
 
 Status lt_err(cublasStatus_t st, const char* what) {
-    return Status::Err(ErrorCode::CudaError, std::string(what) + ": " + lt_status_name(st));
+    return Status::Err(ErrorCode::BackendError, std::string(what) + ": " + lt_status_name(st));
 }
 
 struct LtDescs {
@@ -4006,7 +4006,7 @@ bool fp8row_gemm_mma(CudaStream& s, const Fp8RowGemvArgs& a, Status* err) {
     }
     auto not_handled = [&](const char* what) -> bool {
         if (y_dirty) {
-            return fail(err, Status::Err(ErrorCode::CudaError, what));
+            return fail(err, Status::Err(ErrorCode::BackendError, what));
         }
         return false; // nothing caller-visible was written
     };
@@ -4119,7 +4119,7 @@ template <typename F> void probe_local_fp8row(F* fn, const char* name, uint32_t*
     const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
     if (e != cudaSuccess) {
         (void)cudaGetLastError();
-        *st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        *st = Status::Err(ErrorCode::BackendError, std::string(name) + ": " + cudaGetErrorString(e));
         return;
     }
     const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
@@ -4203,7 +4203,7 @@ void probe_attrs_fp8row(F* fn, const char* name, uint32_t* lb, uint32_t* nr, uin
     const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
     if (e != cudaSuccess) {
         (void)cudaGetLastError();
-        *st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        *st = Status::Err(ErrorCode::BackendError, std::string(name) + ": " + cudaGetErrorString(e));
         return;
     }
     if (*n < cap) {

@@ -39,16 +39,16 @@ Status unsupported(const char* fn, const char* what) {
     return Status::Err(ErrorCode::Unsupported, std::string(fn) + ": " + what);
 }
 Status cuda_err(const char* fn, const char* what, cudaError_t e) {
-    return Status::Err(ErrorCode::CudaError, std::string(fn) + ": " + what + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(fn) + ": " + what + ": " + cudaGetErrorString(e));
 }
 Status launch_status(const char* fn) {
     const cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) return Status::Ok();
-    return Status::Err(ErrorCode::CudaError, std::string(fn) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(fn) + ": " + cudaGetErrorString(e));
 }
 Status lt_status(cublasStatus_t s, const char* fn, const char* what) {
     if (s == CUBLAS_STATUS_SUCCESS) return Status::Ok();
-    return Status::Err(ErrorCode::CudaError,
+    return Status::Err(ErrorCode::BackendError,
                        std::string(fn) + ": " + what + " failed (cublasStatus " + std::to_string(int(s)) + ")");
 }
 bool aligned(const void* p, uintptr_t a) noexcept { return (reinterpret_cast<uintptr_t>(p) & (a - 1u)) == 0u; }

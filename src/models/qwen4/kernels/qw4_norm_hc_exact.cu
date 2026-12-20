@@ -953,7 +953,7 @@ Status hc_up_mix_v2(CudaStream& s, const HcReadArgs& act, const HcUpMixNvfp4Args
         up.s_block.dev_ptr<const uint8_t>(), up.s_tensor.valid() ? up.s_tensor.dev_ptr<const float>() : nullptr,
         up.normed.dev_ptr<const uint16_t>(), up.x_in.dev_ptr<uint16_t>());
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("hc_up_mix_v2: ") + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string("hc_up_mix_v2: ") + cudaGetErrorString(e));
     }
     return Status::Ok();
 }
@@ -971,7 +971,7 @@ Status hc_up_mix_v2_max_local_bytes(uint32_t* out) {
                                          : cudaFuncGetAttributes(&fa, detail::qw4_hc_up_mix_v2<8u, true>);
         if (e != cudaSuccess) {
             (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError, std::string("hc_up_mix_v2 attrs: ") + cudaGetErrorString(e));
+            return Status::Err(ErrorCode::BackendError, std::string("hc_up_mix_v2 attrs: ") + cudaGetErrorString(e));
         }
         const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
         mx                = lb > mx ? lb : mx;

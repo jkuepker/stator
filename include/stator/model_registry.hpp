@@ -2,7 +2,9 @@
 
 // include/stator/model_registry.hpp — ModelBackend & explicit-switch ModelRegistry contract.
 
+#include "armature/cache.hpp"
 #include "stator/format.hpp"
+#include "stator/tokenizer.hpp"
 #include "stator/types.hpp"
 
 #include <cstdint>
@@ -12,6 +14,9 @@
 #include <vector>
 
 namespace stator {
+
+using armature::KVGeometrySpec;
+using armature::KVPoolGeometry;
 
 struct ModelDefaults {
     std::string              served_model_name;
@@ -27,12 +32,7 @@ struct ModelDefaults {
     uint64_t                 per_slot_wired_state_bytes = 0;
 };
 
-class Tokenizer;
-class ChatTemplateRenderer;
-class ReasoningStreamParser;
 class Engine;
-struct KVPoolGeometry;
-struct KVGeometrySpec;
 
 class ModelBackend {
 public:

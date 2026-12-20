@@ -157,7 +157,7 @@ namespace stator::qwen4 {
 namespace {
 Status lora_bad(const char* msg) { return Status::Err(ErrorCode::InvalidArgument, msg); }
 Status lora_cuda(cudaError_t e, const char* what) {
-    return Status::Err(ErrorCode::CudaError, std::string(what) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(what) + ": " + cudaGetErrorString(e));
 }
 cudaStream_t lora_raw(CudaStream& s) noexcept { return static_cast<cudaStream_t>(s.raw_stream()); }
 } // namespace

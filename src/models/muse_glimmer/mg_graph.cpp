@@ -464,7 +464,7 @@ struct PrefillOverlap {
             const cudaError_t r = cudaEventCreateWithFlags(&x, cudaEventDisableTiming);
             if (r != cudaSuccess) {
                 release();
-                return Status::Err(ErrorCode::CudaError,
+                return Status::Err(ErrorCode::BackendError,
                                    std::string("muse_glimmer prefill overlap: cudaEventCreateWithFlags: ") +
                                        cudaGetErrorString(r));
             }
@@ -482,7 +482,7 @@ struct PrefillOverlap {
 #if STATOR_HAS_CUDA
         const cudaError_t r = cudaEventRecord(static_cast<cudaEvent_t>(ev[i]), static_cast<cudaStream_t>(on.raw_stream()));
         if (r == cudaSuccess) return Status::Ok();
-        return Status::Err(ErrorCode::CudaError,
+        return Status::Err(ErrorCode::BackendError,
                            std::string("muse_glimmer prefill overlap: cudaEventRecord: ") + cudaGetErrorString(r));
 #else
         (void)i;
@@ -495,7 +495,7 @@ struct PrefillOverlap {
         const cudaError_t r =
             cudaStreamWaitEvent(static_cast<cudaStream_t>(on.raw_stream()), static_cast<cudaEvent_t>(ev[i]), 0);
         if (r == cudaSuccess) return Status::Ok();
-        return Status::Err(ErrorCode::CudaError,
+        return Status::Err(ErrorCode::BackendError,
                            std::string("muse_glimmer prefill overlap: cudaStreamWaitEvent: ") + cudaGetErrorString(r));
 #else
         (void)i;
@@ -2359,7 +2359,7 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(a.req.sampling.temperature > 0.0f ? st_dispatch_sample_mode_b(s, p) : st_dispatch_sample_greedy(s, p));
         MGE_TRY(s.synchronize());
         if (so[0] < 0 || static_cast<uint32_t>(so[0]) >= V) {
-            return Status::Err(ErrorCode::CudaError, "muse_glimmer: sampler produced no token");
+            return Status::Err(ErrorCode::BackendError, "muse_glimmer: sampler produced no token");
         }
         *out = so[0];
         return Status::Ok();
@@ -2520,9 +2520,9 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(ws);
         uint32_t n = 0;
         while (n < R && so[n] >= 0) ++n;
-        if (n == 0u) return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: Mode B emitted no token");
+        if (n == 0u) return Status::Err(ErrorCode::BackendError, "muse_glimmer dflash: Mode B emitted no token");
         for (uint32_t i = 0; i < n; ++i) {
-            if (static_cast<uint32_t>(so[i]) >= V) return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: bad token");
+            if (static_cast<uint32_t>(so[i]) >= V) return Status::Err(ErrorCode::BackendError, "muse_glimmer dflash: bad token");
             out[i] = so[i];
         }
         *n_out = n;
@@ -2711,9 +2711,9 @@ struct MuseGlimmerEngine::Impl {
             bool all_ok = true;
             MGE_TRY(tp_all_ok(ps.ok(), &all_ok));
             if (!ps.ok()) return ps;
-            if (!all_ok) return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: peer rank's draft step failed");
+            if (!all_ok) return Status::Err(ErrorCode::BackendError, "muse_glimmer dflash: peer rank's draft step failed");
             if (pw.magic != kTpMagic || pw.n == UINT32_MAX || pw.n > plan.n) {
-                return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: rank 0 draft step failed");
+                return Status::Err(ErrorCode::BackendError, "muse_glimmer dflash: rank 0 draft step failed");
             }
             k = pw.n;
             // Hedges only from a well-formed record for THIS proposal (else -1 => comb without #3 / #4 hedges; the
@@ -2859,7 +2859,7 @@ struct MuseGlimmerEngine::Impl {
                     MgTreeAccept   tacc{};
                     const uint32_t ne = mg_tree_accept_greedy(tree, tgt, kd + 1u, &tacc, nullptr, 0u);
                     if (ne == 0u || ne > kd + 1u) {
-                        os = Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: tree acceptance emitted nothing");
+                        os = Status::Err(ErrorCode::BackendError, "muse_glimmer dflash: tree acceptance emitted nothing");
                     } else {
                         ow.n   = ne;
                         ow.aux = ne - 1u;
@@ -2889,7 +2889,7 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(bcast_outcome(&ow, wide));
         MGE_TRY(os);
         if (ow.magic != kTpMagic || ow.n == 0u || ow.n > kd + 1u || ow.n > kMgTreeMaxEmit || ow.aux + 1u != ow.n) {
-            return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: malformed verify outcome");
+            return Status::Err(ErrorCode::BackendError, "muse_glimmer dflash: malformed verify outcome");
         }
         // Linear: accepted tokens are the drafts. Tree: the path starts at the anchor, every node is a child of the
         // previous one and carries the previous verified token (alternates included).
@@ -2903,7 +2903,7 @@ struct MuseGlimmerEngine::Impl {
             const bool tok_ok  = ow.ids[i] >= 0 && static_cast<uint32_t>(ow.ids[i]) < V;
             const bool path_ok = use_tree ? tree_step_ok(i) : !(i < ow.aux && ow.ids[i] != draft[i]);
             if (!tok_ok || !path_ok) {
-                return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: inconsistent verify outcome");
+                return Status::Err(ErrorCode::BackendError, "muse_glimmer dflash: inconsistent verify outcome");
             }
         }
         MGE_TRY(lap(1u));

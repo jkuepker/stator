@@ -1001,7 +1001,7 @@ inline uint32_t or_def(uint32_t v, uint32_t d) noexcept { return v != 0u ? v : d
 inline Status bad(const char* msg) { return Status::Err(ErrorCode::InvalidArgument, msg); }
 
 inline Status cuda_fail(cudaError_t e, const char* what) {
-    return Status::Err(ErrorCode::CudaError, std::string(what) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 inline cudaStream_t raw_of(CudaStream& s) noexcept { return static_cast<cudaStream_t>(s.raw_stream()); }

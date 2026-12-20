@@ -3417,7 +3417,7 @@ Status last_launch(const char* what) {
     if (e == cudaSuccess) {
         return Status::Ok();
     }
-    return Status::Err(ErrorCode::CudaError, std::string(what) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 static_assert(q4::kQw4Nvfp4Gemv16Rows == kNvfp4GemvMaxRows, "16-row GEMV slice must match the dispatch slice");
@@ -4247,7 +4247,7 @@ template <typename F> void probe_local(F* fn, const char* name, uint32_t* mx, ui
     const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
     if (e != cudaSuccess) {
         (void)cudaGetLastError();
-        *st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        *st = Status::Err(ErrorCode::BackendError, std::string(name) + ": " + cudaGetErrorString(e));
         return;
     }
     const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);
@@ -4318,7 +4318,7 @@ template <typename F> void probe_local_regs(F* fn, const char* name, uint32_t* m
     const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
     if (e != cudaSuccess) {
         (void)cudaGetLastError();
-        *st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        *st = Status::Err(ErrorCode::BackendError, std::string(name) + ": " + cudaGetErrorString(e));
         return;
     }
     const uint32_t lb = fa.localSizeBytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fa.localSizeBytes);

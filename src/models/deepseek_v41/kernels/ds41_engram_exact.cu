@@ -18,7 +18,7 @@ inline constexpr unsigned kFullMask = 0xffffffffu;
 inline constexpr float kEngramGateClamp = 1e-6f;
 
 inline Status cuda_err(cudaError_t e, const char* what) {
-    const ErrorCode code = (e == cudaErrorMemoryAllocation) ? ErrorCode::OutOfMemory : ErrorCode::CudaError;
+    const ErrorCode code = (e == cudaErrorMemoryAllocation) ? ErrorCode::OutOfMemory : ErrorCode::BackendError;
     return Status::Err(code, std::string(what) + ": " + cudaGetErrorString(e));
 }
 

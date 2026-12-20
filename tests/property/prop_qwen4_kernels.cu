@@ -1367,7 +1367,7 @@ void prop_gdn_vec_vs_scalar() {
                             }
                             const cudaError_t ce = cudaGetLastError();
                             return ce == cudaSuccess ? Status::Ok()
-                                                     : Status::Err(stator::ErrorCode::CudaError, cudaGetErrorString(ce));
+                                                     : Status::Err(stator::ErrorCode::BackendError, cudaGetErrorString(ce));
                         })) {
                         ok = false;
                         break;
@@ -1429,7 +1429,7 @@ void prop_gdn_vec_vs_scalar() {
                                 const cudaError_t ce = cudaGetLastError();
                                 return ce == cudaSuccess
                                            ? Status::Ok()
-                                           : Status::Err(stator::ErrorCode::CudaError, cudaGetErrorString(ce));
+                                           : Status::Err(stator::ErrorCode::BackendError, cudaGetErrorString(ce));
                             })) {
                             ok = false;
                             break;
@@ -5161,7 +5161,7 @@ void p21_gdn_norm_quant() {
                         bs_ref.view().dev_ptr<float>(), W, ys);
                     const cudaError_t e = cudaGetLastError();
                     if (e != cudaSuccess) {
-                        return Status::Err(stator::ErrorCode::CudaError, cudaGetErrorString(e));
+                        return Status::Err(stator::ErrorCode::BackendError, cudaGetErrorString(e));
                     }
                     return f8r::quantize_bf16_to_fp8_row(cs, by_ref.at(0u, ybytes), bq_f8.view(), bs_f8.view(), R, W,
                                                          ys);
@@ -5768,7 +5768,7 @@ Status p22_ref(CudaStream& cs, const P22Data& d) {
     const uint32_t cols = c.mode == P22Mode::Mix ? d.D : c.n;
     prop_v22_fp8_ref_epi<<<dim3((cols + 127u) / 128u, c.m), dim3(128u), 0, st>>>(p);
     const cudaError_t e = cudaGetLastError();
-    return e == cudaSuccess ? Status::Ok() : Status::Err(stator::ErrorCode::CudaError, cudaGetErrorString(e));
+    return e == cudaSuccess ? Status::Ok() : Status::Err(stator::ErrorCode::BackendError, cudaGetErrorString(e));
 }
 
 // Compares the outputs under test (y / hc_x / hc_out of buffers y, hc, o laid out like d's) against `ref` buffers

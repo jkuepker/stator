@@ -942,7 +942,7 @@ void graph_rank(Fabric& f, int r, const GraphCase& gc, uint32_t replays, uint64_
     auto   cap_copy = [&](const BufferView& dst, const BufferView& src, uint64_t n) {
         if (!cst.ok() || n == 0) return;
         const cudaError_t ce = cudaMemcpyAsync(dst.dev_ptr(), src.dev_ptr(), n, cudaMemcpyDeviceToDevice, cs);
-        if (ce != cudaSuccess) cst = Status::Err(ErrorCode::CudaError, cudaGetErrorString(ce));
+        if (ce != cudaSuccess) cst = Status::Err(ErrorCode::BackendError, cudaGetErrorString(ce));
     };
     cap_copy(g_work, input, bytes);
     cap_copy(g_x, x_init, x_bytes);  // hc_write: X re-seeded inside the graph -> every replay is deterministic
@@ -1385,7 +1385,7 @@ bool run_hc_trial(Fabric& f, const HcTrial& t, std::string* why) {
                     e.inj.view().dev_ptr<const uint16_t>(), t.rows, t.d_model, t.hc_count,
                     static_cast<uint32_t>(hc_x_rs(t)), t.d_model, static_cast<uint32_t>(hc_inj_s(t)));
                 const cudaError_t ce = cudaGetLastError();
-                if (ce != cudaSuccess) s = Status::Err(ErrorCode::CudaError, cudaGetErrorString(ce));
+                if (ce != cudaSuccess) s = Status::Err(ErrorCode::BackendError, cudaGetErrorString(ce));
             }
             if (s.ok()) s = e.stream->copy_d2h_async(y_u[r].data(), e.b.view(), nb);
             if (s.ok()) s = e.stream->copy_d2h_async(x_u[r].data(), e.xr.view(), xb);
@@ -1617,7 +1617,7 @@ bool run_rn_trial(Fabric& f, const RnTrial& t, std::string* why) {
                 t.post_eps, t.post_centered ? 2 : 1, t.next ? nwv.dev_ptr<const uint16_t>() : nullptr,
                 t.next ? xu.dev_ptr<uint16_t>() : nullptr, t.next_eps, t.next_centered ? 2 : 1);
             const cudaError_t ce = cudaGetLastError();
-            if (ce != cudaSuccess) s = Status::Err(ErrorCode::CudaError, cudaGetErrorString(ce));
+            if (ce != cudaSuccess) s = Status::Err(ErrorCode::BackendError, cudaGetErrorString(ce));
         }
         if (s.ok()) s = e.stream->copy_d2h_async(y_f[r].data(), y, nb);
         if (s.ok()) s = e.stream->copy_d2h_async(h_f[r].data(), h, nb);
@@ -1983,7 +1983,7 @@ bool run_mx_trial(Fabric& f, MxBufs mb[2], const MxTrial& t, std::string* why, b
                 st_test_mxf4_quant_ref<2u><<<t.rows_padded, 256, 0, cs>>>(qp);
             }
             const cudaError_t ce = cudaGetLastError();
-            if (ce != cudaSuccess) s = Status::Err(ErrorCode::CudaError, cudaGetErrorString(ce));
+            if (ce != cudaSuccess) s = Status::Err(ErrorCode::BackendError, cudaGetErrorString(ce));
         }
         if (s.ok()) s = e.stream->copy_d2h_async(y_f[r].data(), y, nb);
         if (s.ok()) s = e.stream->copy_d2h_async(h_f[r].data(), h, nb);

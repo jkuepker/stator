@@ -1128,11 +1128,11 @@ Status unsupported(const char* fn, const char* what) {
 Status launch_status(const char* fn) {
     const cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) return Status::Ok();
-    return Status::Err(ErrorCode::CudaError, std::string(fn) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(fn) + ": " + cudaGetErrorString(e));
 }
 Status lt_status(cublasStatus_t s, const char* fn, const char* what) {
     if (s == CUBLAS_STATUS_SUCCESS) return Status::Ok();
-    return Status::Err(ErrorCode::CudaError,
+    return Status::Err(ErrorCode::BackendError,
                        std::string(fn) + ": " + what + " failed (cublasStatus " + std::to_string(int(s)) + ")");
 }
 bool aligned(const void* p, uintptr_t a) noexcept { return (reinterpret_cast<uintptr_t>(p) & (a - 1u)) == 0u; }
@@ -1616,7 +1616,7 @@ void probe(F* fn, const char* name, AttrAcc* acc) {
     const cudaError_t  e = cudaFuncGetAttributes(&fa, fn);
     if (e != cudaSuccess) {
         (void)cudaGetLastError();
-        if (acc->st.ok()) acc->st = Status::Err(ErrorCode::CudaError, std::string(name) + ": " + cudaGetErrorString(e));
+        if (acc->st.ok()) acc->st = Status::Err(ErrorCode::BackendError, std::string(name) + ": " + cudaGetErrorString(e));
     } else {
         acc->max_local = std::max<uint32_t>(acc->max_local, static_cast<uint32_t>(fa.localSizeBytes));
         acc->max_regs  = std::max<uint32_t>(acc->max_regs, static_cast<uint32_t>(fa.numRegs));
@@ -1882,7 +1882,7 @@ Status mg_nvfp4_prefill_cublaslt_cached(cudaStream_t stream, void* cublaslt_hand
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         (void)cudaGetLastError();
-        return Status::Err(ErrorCode::CudaError, std::string(fn) + ": cudaGetDevice failed");
+        return Status::Err(ErrorCode::BackendError, std::string(fn) + ": cudaGetDevice failed");
     }
     const auto     h    = static_cast<cublasLtHandle_t>(cublaslt_handle);
     const uint64_t ws_b = lt_workspace != nullptr ? lt_workspace_bytes : 0u;

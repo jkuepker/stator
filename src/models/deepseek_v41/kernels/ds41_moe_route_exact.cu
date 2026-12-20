@@ -20,7 +20,7 @@ inline constexpr uint32_t kRouteMaxSmemExperts = 1024u;
 inline constexpr uint32_t kRouteMaxSmemK = 5120u;
 
 inline Status cuda_err(cudaError_t e, const char* what) {
-    const ErrorCode code = (e == cudaErrorMemoryAllocation) ? ErrorCode::OutOfMemory : ErrorCode::CudaError;
+    const ErrorCode code = (e == cudaErrorMemoryAllocation) ? ErrorCode::OutOfMemory : ErrorCode::BackendError;
     return Status::Err(code, std::string(what) + ": " + cudaGetErrorString(e));
 }
 

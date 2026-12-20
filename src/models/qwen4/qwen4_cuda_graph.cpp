@@ -52,7 +52,7 @@ Status set_window(cudaStream_t cs, void* base, uint64_t num_bytes, float hit_rat
         if (benign_l2_error(e)) {
             return Status::Ok();
         }
-        return Status::Err(ErrorCode::CudaError, std::string("cudaStreamSetAttribute(accessPolicyWindow): ") +
+        return Status::Err(ErrorCode::BackendError, std::string("cudaStreamSetAttribute(accessPolicyWindow): ") +
                                                      cudaGetErrorString(e));
     }
     if (applied != nullptr) {
@@ -73,7 +73,7 @@ Status reset_l2_persistence(CudaStream& stream) {
     if (e != cudaSuccess) {
         (void)cudaGetLastError();
         if (!benign_l2_error(e) && st.ok()) {
-            st = Status::Err(ErrorCode::CudaError,
+            st = Status::Err(ErrorCode::BackendError,
                              std::string("cudaDeviceSetLimit(PersistingL2CacheSize, 0): ") + cudaGetErrorString(e));
         }
     }
@@ -122,7 +122,7 @@ Status configure_l2_for_device(int dev, CudaStream& stream, const void* ptr, uin
         if (benign_l2_error(e)) {
             return reset_l2_persistence(stream);
         }
-        return Status::Err(ErrorCode::CudaError,
+        return Status::Err(ErrorCode::BackendError,
                            std::string("cudaDeviceSetLimit(PersistingL2CacheSize): ") + cudaGetErrorString(e));
     }
     const float hit_ratio = std::min(1.0f, static_cast<float>(static_cast<double>(set_aside) / static_cast<double>(num_bytes)));

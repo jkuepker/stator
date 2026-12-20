@@ -2118,7 +2118,7 @@ Status preload_roce_kernels() {
     load(st_roce_combine_res_norm_fp8_multi_exact<1u>);
     load(st_roce_combine_res_norm_fp8_multi_exact<2u>);
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("st_roce kernel preload: ") + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string("st_roce kernel preload: ") + cudaGetErrorString(e));
     }
     return Status::Ok();
 }
@@ -2170,7 +2170,7 @@ Status roce_kernel_attrs_for_test(uint64_t* max_local_bytes, uint64_t* max_stati
     probe("st_roce_combine_res_norm_fp8_multi_exact<1>", st_roce_combine_res_norm_fp8_multi_exact<1u>);
     probe("st_roce_combine_res_norm_fp8_multi_exact<2>", st_roce_combine_res_norm_fp8_multi_exact<2u>);
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("st_roce kernel attributes: ") + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string("st_roce kernel attributes: ") + cudaGetErrorString(e));
     }
     return Status::Ok();
 }
@@ -2181,7 +2181,7 @@ namespace {
 Status st_roce_launch_status(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        return Status::Err(ErrorCode::CudaError, std::string("st_roce ") + what + " launch: " + cudaGetErrorString(e));
+        return Status::Err(ErrorCode::BackendError, std::string("st_roce ") + what + " launch: " + cudaGetErrorString(e));
     }
     return Status::Ok();
 }

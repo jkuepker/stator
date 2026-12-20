@@ -669,7 +669,7 @@ Status fp8row_gemv_exact(CudaStream& s, const Fp8RowGemvArgs& a) {
             st, p, xv.dev_ptr<const uint16_t>(), a.w.dev_ptr<const uint8_t>(), a.row_scale.dev_ptr<const float>(),
             yv.dev_ptr<void>(), hx, hi);
         if (ce != cudaSuccess) {
-            return Status::Err(ErrorCode::CudaError, std::string("fp8row_gemv_exact: ") + cudaGetErrorString(ce));
+            return Status::Err(ErrorCode::BackendError, std::string("fp8row_gemv_exact: ") + cudaGetErrorString(ce));
         }
     }
     return Status::Ok();

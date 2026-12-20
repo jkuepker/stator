@@ -116,7 +116,7 @@ Status mtp_bad(const char* msg) {
 }
 
 Status mtp_cuda(cudaError_t e, const char* what) {
-    return Status::Err(ErrorCode::CudaError, std::string(what) + ": " + cudaGetErrorString(e));
+    return Status::Err(ErrorCode::BackendError, std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 bool mtp_has(const BufferView& v, uint64_t bytes) noexcept {

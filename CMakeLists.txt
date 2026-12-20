@@ -19,6 +19,10 @@ option(STATOR_GPU_TESTS   "Register weight-dependent --gpu ctest variants" OFF)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CudaBlackwell)
 include(StatorDeps)
+set(ARMATURE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(ARMATURE_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(ARMATURE_WERROR ${STATOR_WERROR} CACHE BOOL "" FORCE)
+add_subdirectory(third_party/armature)
 include(StatorModules)
 include(CTest)
 
@@ -41,7 +45,7 @@ endif()
 
 add_library(stator_headers INTERFACE)
 target_include_directories(stator_headers INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(stator_headers INTERFACE stator_compile_opts)
+target_link_libraries(stator_headers INTERFACE stator_compile_opts armature::headers)
 
 add_library(stator_cuda_libs INTERFACE)
 target_link_libraries(stator_cuda_libs INTERFACE
@@ -79,9 +83,13 @@ stator_add_module(stator_format src/format
 
 stator_add_module(stator_kernels_common src/kernels DEPS stator_cuda)
 
-stator_add_module(stator_cache src/cache DEPS stator_cuda)
+stator_add_module(stator_cache src/cache DEPS stator_cuda armature::cache)
+target_include_directories(stator_cache PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature/src")
 
-stator_add_module(stator_tokenizer src/tokenizer RECURSE PRIVATE_DEPS stator::SIMDJSON)
+# Tokenizer module is provided directly by `armature::tokenizer` (third_party/armature).
+add_library(stator_tokenizer INTERFACE)
+target_link_libraries(stator_tokenizer INTERFACE stator_headers armature::tokenizer)
+target_include_directories(stator_tokenizer INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature/src")
 
 set(STATOR_MODEL_FAMILIES qwen4 inkling2 deepseek_v41 muse_glimmer)
 foreach(_fam IN LISTS STATOR_MODEL_FAMILIES)
@@ -93,9 +101,10 @@ endforeach()
 stator_add_module(stator_models src/models
     DEPS stator_model_qwen4 stator_model_inkling2 stator_model_deepseek_v41 stator_model_muse_glimmer)
 
-# Server depends only on tokenizer + public headers (never links model libraries)
+# Server delegates HTTP/SSE/OpenAI/Prometheus to `armature::server` via thin bridge.
 stator_add_module(stator_server src/server
-    DEPS stator_tokenizer stator::LLHTTP stator::FMT stator::SIMDJSON)
+    DEPS stator_tokenizer armature::server stator::LLHTTP stator::FMT stator::SIMDJSON)
+target_include_directories(stator_server PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature/src")
 
 # -----------------------------------------------------------------------------
 # Executables

@@ -2,6 +2,7 @@
 
 // include/stator/engine.hpp — Family-agnostic Engine, OpenAI/Prometheus & Suffix Automaton contracts.
 
+#include "armature/engine.hpp"
 #include "stator/types.hpp"
 
 #include <atomic>
@@ -13,35 +14,13 @@
 
 namespace stator {
 
-struct GenerationRequest {
-    uint64_t             request_id     = 0;
-    std::vector<int32_t> prompt_tokens;
-    SamplingParams       sampling;
-    std::string          json_schema;
-    bool                 stream         = true;
-    std::shared_ptr<std::atomic<bool>> cancel_flag;
-};
-
-struct TokenStreamEvent {
-    std::vector<int32_t> token_ids;
-    FinishReason         finish_reason = FinishReason::None;
-    RequestMetrics       metrics;
-    std::string          error_message;
-};
-
-using TokenCallback = std::function<void(const TokenStreamEvent&)>;
-
-struct LogprobEntry {
-    int32_t token_id = 0;
-    float   logprob  = 0.0f;
-    int32_t rank     = 0;
-};
-
-struct PromptLogprobsResult {
-    std::vector<int32_t>                  prompt_token_ids;
-    std::vector<std::vector<LogprobEntry>> rows;
-    double                                 eval_ms = 0.0;
-};
+using GenerationRequest   = armature::GenerationRequest;
+using TokenStreamEvent    = armature::TokenStreamEvent;
+using TokenCallback       = armature::TokenCallback;
+using LogprobEntry        = armature::LogprobEntry;
+using PromptLogprobsResult = armature::PromptLogprobsResult;
+using SlotStatus          = armature::SlotStatus;
+using SuffixAutomaton     = armature::SuffixAutomaton;
 
 struct PrometheusSnapshot {
     uint64_t requests_running         = 0;
@@ -68,15 +47,6 @@ struct PrometheusSnapshot {
     double   ple_gather_seconds       = -1.0;
 };
 
-struct SlotStatus {
-    uint32_t id             = 0;
-    bool     is_processing  = false;
-    uint32_t n_ctx          = 0;
-    uint32_t prompt_tokens  = 0;
-    uint32_t cached_tokens  = 0;
-    uint32_t decoded_tokens = 0;
-};
-
 struct ServerInfo {
     std::string model_id;
     std::string model_root;
@@ -97,21 +67,6 @@ struct ServerInfo {
     uint32_t    tp_size        = 1;
     bool        ssd_cache_on   = false;
     bool        cuda_graphs_on = true;
-};
-
-class SuffixAutomaton {
-public:
-    virtual ~SuffixAutomaton() = default;
-
-    static std::unique_ptr<SuffixAutomaton> create(uint32_t min_ngram = 6,
-                                                   uint32_t confident_match = 24,
-                                                   uint32_t max_copy_k = 16,
-                                                   uint32_t cooldown_steps = 16);
-
-    virtual void reset() = 0;
-    virtual void ingest(const int32_t* tokens, size_t count) = 0;
-    virtual uint32_t propose(int32_t* out_draft_ids, uint32_t max_k) const = 0;
-    virtual void record_outcome(uint32_t proposed, uint32_t accepted) = 0;
 };
 
 struct AdaptiveSpecState {
