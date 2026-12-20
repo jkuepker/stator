@@ -703,6 +703,16 @@ __global__ void mg_df_mxf4_gemm_kernel(DfxGemmParams p) {
 // Only when a lane of the warp holds a survivor: 4 rounds (tig = 0..3) in which each lane inserts its survivors into
 // rows gid / gid + 8 (distinct gid => distinct rows) with the full (key, id) order, then every lane refreshes its two
 // thresholds. End: ONE CTA barrier; warp w ranks the 64 entries of rows w, w + 4, ... over the 4 sorted warp lists.
+//
+// Wave G10c audit (T = 2 / ht2, TP = 2 shard [101024, 6656]): left UNCHANGED. The shard streams 336 MB E2M1 + 42 MB
+// scales = 378 MB per call; nsys_g9c's 1.90 ms/step is ~199 GB/s, already ~86 % of the 231 GB/s best GEMM ring on
+// GB10, so the kernel is weight-stream bound, not issue bound. Checked: (a) grid = mg_df_mxf4_head_ctas(101024) = 96 =
+// 2 CTAs x 48 SMs, the SMEM-limited maximum (45568 B / CTA) — more CTAs would need a smaller ring AND a different
+// kMgDfMxf4HeadCtas scratch formula (header-owned); (b) the per-k-tile dfx_ldg32 A loads (5 x kTerms per lane) hit the
+// 16-row activation scratch in L1 and are already fully unrolled inside dfx_group_mma (kGroupKt x kTerms constant
+// trip counts); (c) dfx_key / the fast-reject run once per subtile pair (8 values per lane per 2 x ng groups), < 1 %
+// of the MMA issue. No candidate was strictly bit-identical AND measurably faster without a GB10 run; the --bench
+// "W4A4 T2" head line (V_local 101024 == the TP = 2 shard) reports its GB/s for the next recalibration.
 // =====================================================================================================================
 template <uint32_t kTerms>
 __launch_bounds__(kThreads, HeadCfg::kMinCtas)
@@ -1124,43 +1134,6 @@ Status mg_df_quant_bf16_to_nvfp4(cudaStream_t stream, const uint16_t* w_bf16, ui
 // ---------------------------------------------------------------------------------------------------------------------
 bool mg_df_mxf4_device_ok() noexcept { return dev_info().ok; }
 
-namespace {
-// Resident CTAs per SM of every GEMM config ([paired][cfg][T - 1]; BF16-out variants). Queried once (host-only
-// occupancy API, no stream work).
-struct OccTable {
-    uint32_t occ[2][kMgDfMxf4NumCfgs][2] = {};
-};
-template <uint32_t kWN, uint32_t kT, uint32_t kMode>
-uint32_t occ_of() noexcept {
-    int n = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, mg_df_mxf4_gemm_kernel<kWN, kT, kMode>, int(kThreads), 0) !=
-        cudaSuccess) {
-        (void)cudaGetLastError();
-        return 4u;
-    }
-    return n > 0 ? uint32_t(n) : 1u;
-}
-const OccTable& occ_table() noexcept {
-    static const OccTable t = []() {
-        OccTable o{};
-        o.occ[0][0][0] = occ_of<4u, 1u, kModeBf16>();
-        o.occ[0][1][0] = occ_of<2u, 1u, kModeBf16>();
-        o.occ[0][2][0] = occ_of<1u, 1u, kModeBf16>();
-        o.occ[0][0][1] = occ_of<4u, 2u, kModeBf16>();
-        o.occ[0][1][1] = occ_of<2u, 2u, kModeBf16>();
-        o.occ[0][2][1] = occ_of<1u, 2u, kModeBf16>();
-        o.occ[1][0][0] = occ_of<4u, 1u, kModeSwiglu>();
-        o.occ[1][1][0] = occ_of<2u, 1u, kModeSwiglu>();
-        o.occ[1][2][0] = occ_of<1u, 1u, kModeSwiglu>();
-        o.occ[1][0][1] = occ_of<4u, 2u, kModeSwiglu>();
-        o.occ[1][1][1] = occ_of<2u, 2u, kModeSwiglu>();
-        o.occ[1][2][1] = occ_of<1u, 2u, kModeSwiglu>();
-        return o;
-    }();
-    return t;
-}
-} // namespace
-
 // Wave G3c recalibration (GB10, test_mg_dflash_mxf4 --bench cfg sweep, W4A4 T 1, 5 layers, ms):
 //   op (n_cols, k)              cfg 0    cfg 1    cfg 2    old model (cfg -1)   new pick vs old auto
 //   kp x2 (1664, 6656)          0.3533   0.3563   0.3587   2 (0.3584)           0: -1.4 %
@@ -1171,32 +1144,22 @@ const OccTable& occ_table() noexcept {
 // The makespan model (waves x per-CTA bytes) is inverted on GB10: every config of these shapes moves the same weight
 // bytes, and the time is set by how many independent per-warp weight streams keep the LPDDR5X queue full — cfg 2 (one
 // n8 strip per CTA, 4 warps splitting k => 4x the CTAs of cfg 0) wins every shape whose cfg 0 grid already gives each
-// SM >= 2 CTAs, while kp (52 cfg 0 CTAs on 48 SMs) is the one shape where cfg 0 leads. Rule (T = 1):
+// SM >= 2 CTAs, while kp (52 cfg 0 CTAs on 48 SMs) is the one shape where cfg 0 leads. Rule (T = 1 AND T = 2):
 //   cfg 2 iff ceil(n_cols / 32) >= 2 x SMs (n_cols >= 3072 on 48 SMs), else cfg 0.
-// The TP = 2 body shapes (q|k|v 3072 — exactly on the boundary, NOT measured —, o_proj / down 6656, gate/up 9984)
-// therefore take cfg 2 and kp (1664) cfg 0. T = 2 (the ingest chunks: fc, K|V) was not swept: it keeps the model.
+// The TP = 2 body shapes (q|k|v 3072 — exactly on the boundary —, o_proj / down 6656, gate/up 9984, fc 6656) therefore
+// take cfg 2 and kp (1664) cfg 0.
+// Wave G10c: T = 2 used to keep the occupancy-aware makespan model (and its occupancy table, now removed) — i.e. the
+// model the T = 1 sweep showed to be inverted on GB10 — although the live DFlash-2 config runs the drafter body (bt2)
+// and the fc / K|V ingest at T = 2. T = 2 doubles the per-k-tile A-fragment loads (L1 / L2 resident) but not the weight
+// bytes, so the same weight-stream-count argument holds. test_mg_dflash_mxf4 --bench prints "cfg sweep W4A4 T2 (TP = 2
+// shapes)" (kp, q|k|v, o_proj, gate/up, down, fc at cfg -1 / 0 / 1 / 2) to confirm on GB10. `k` / `paired` / `terms`
+// do not enter the rule (kept in the signature for future recalibration).
 uint32_t mg_df_mxf4_auto_cfg(uint32_t n_cols, uint32_t k, uint32_t terms, bool paired) noexcept {
-    const uint32_t T     = terms == 2u ? 2u : 1u;
-    if (T == 1u) {
-        const uint64_t tiles0 = (uint64_t(n_cols) + bn_of(0u) - 1u) / bn_of(0u);
-        return tiles0 >= 2ull * dev_info().sms ? 2u : 0u;
-    }
-    const uint64_t a_cta = uint64_t(kMgDfMxf4Rows) * T * (k / 2u) + uint64_t(k / 64u) * T * 64u;  // L2 re-read
-    uint32_t       best  = 0u;
-    double         bestc = 1e300;
-    for (uint32_t c = 0u; c < kMgDfMxf4NumCfgs; ++c) {
-        const uint64_t bn    = bn_of(c);
-        const uint64_t tiles = (uint64_t(n_cols) + bn - 1u) / bn;
-        const uint64_t slots = std::max<uint64_t>(1u, uint64_t(dev_info().sms) * occ_table().occ[paired ? 1 : 0][c][T - 1u]);
-        const uint64_t waves = (tiles + slots - 1u) / slots;
-        const uint64_t b_cta = bn * (paired ? 2u : 1u) * (uint64_t(k) / 2u + uint64_t(k) / 16u);
-        const double   cost  = double(waves) * (double(b_cta) + 0.25 * double(a_cta));
-        if (cost < bestc) {
-            bestc = cost;
-            best  = c;
-        }
-    }
-    return best;
+    (void)k;
+    (void)terms;
+    (void)paired;
+    const uint64_t tiles0 = (uint64_t(n_cols) + bn_of(0u) - 1u) / bn_of(0u);
+    return tiles0 >= 2ull * dev_info().sms ? 2u : 0u;
 }
 
 Status mg_df_mxf4_quant(cudaStream_t stream, const uint16_t* x_bf16, uint32_t rows, uint32_t k, uint32_t terms,

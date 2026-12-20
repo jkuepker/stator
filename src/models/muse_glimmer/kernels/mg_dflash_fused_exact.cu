@@ -5,7 +5,8 @@
 // rounding step is an explicit round-to-nearest intrinsic (never contracted / re-associated), copied operation for
 // operation from mg_dflash_exact.cu (mg_df_dyn_conv_kernel, mg_df_linear_bf16_kernel) and mg_exact.cu
 // (mg_rmsnorm_kernel: row_sumsq / block_sum256 / rms_inv / norm_apply mode 1). No tcgen05 / TMEM; every per-thread array
-// is indexed by compile-time-unrolled indices only => mg_df_fused_kernel_attrs_for_test expects localSizeBytes == 0.
+// is indexed by compile-time-unrolled indices only (incl. the Wave G10c conv1 load batches: 7 x 16 + 32 registers at
+// most) => mg_df_fused_kernel_attrs_for_test expects localSizeBytes == 0.
 
 #include "mg_dflash_fused_exact.hpp"
 
@@ -81,9 +82,10 @@ __device__ __forceinline__ float rms_inv(float ss, uint32_t dim, float eps) {
     return __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, float(dim)), eps)));
 }
 
-// x element i as the BF16 value the TP = 1 path would hold (== mg_dflash_exact.cu conv_x).
-__device__ __forceinline__ float conv_x(const void* x, int x_f32, uint64_t i) {
-    return x_f32 != 0 ? bf2f(f2bf(static_cast<const float*>(x)[i])) : bf2f(static_cast<const uint16_t*>(x)[i]);
+// x element as the BF16 value the TP = 1 path would hold (== mg_dflash_exact.cu conv_x), from its raw loaded bits
+// (F32 bits when x_f32, else the BF16 bits zero-extended).
+__device__ __forceinline__ float conv_xv(uint32_t raw, int x_f32) {
+    return x_f32 != 0 ? bf2f(f2bf(__uint_as_float(raw))) : bf2f(raw);
 }
 
 __device__ __forceinline__ void unpack8(uint4 u, float* f) {
@@ -100,37 +102,112 @@ __device__ __forceinline__ void unpack8(uint4 u, float* f) {
 // =====================================================================================================================
 // (1) side-1 dynamic conv (+ residual) + standard RMSNorm: grid rows, 256 threads
 // =====================================================================================================================
+// Wave G10c: latency-batched rewrite (nsys_g9c: 36.3 us / launch at grid 16 = 5.9 GB/s — a scalar loop paying one
+// full DRAM latency per element twice, plus a per-element `c / conv_g` divide). Thread tid still owns EXACTLY the
+// elements c = tid + 256 s (slot s = 0, 1, ...; s < nslot <= kConvSlots = 32 since H <= 8192) and processes them in
+// ascending s, so every per-element value and the per-thread sum-of-squares order are unchanged; the block reduction
+// is the same block_sum256. What changed (performance only, every rounding step copied verbatim):
+//   * ALL global loads of a kConvBatch (16)-slot batch (x row t, x row t - 1, both base taps, both kp group values,
+//     res) are issued before the first FP op of the batch => <= 2 batches (H = 6656: 26 slots) => ~2 DRAM round trips
+//     instead of 26; read-only operands (x, kp, base, nw) go through __ldg.
+//   * `two` (conv_k == 2 && t > 0) is CTA-uniform and hoisted; the group index uses a shift when conv_g is a power of
+//     two (Muse-Glimmer: conv_g 16) and the exact `/` otherwise.
+//   * the sum of squares is fused into the conv loop (fma(h, h, acc) on the same bf2f(hb) value in the same slot order
+//     as the old separate xs loop); xs (SMEM) is kept only for the norm-apply pass (bounded registers, LOCAL 0).
+//   * the norm weights of all slots are prefetched into registers before block_sum256 (latency hidden by its barriers).
+constexpr uint32_t kConvBatch = 16u;                       // slots whose loads are in flight together
+constexpr uint32_t kConvSlots = kMgMaxNormDim / kThreads;  // 32 slots per thread at H = 8192
+static_assert(kConvSlots * kThreads == kMgMaxNormDim && kConvSlots % kConvBatch == 0u, "slot batches tile 8192");
+
 __global__ void mg_df_conv1_rmsnorm_kernel(const void* __restrict__ x, int x_f32, const uint16_t* __restrict__ kp,
                                            const uint16_t* __restrict__ base, uint16_t* __restrict__ res,
                                            const uint16_t* __restrict__ nw, uint16_t* __restrict__ nout, uint32_t H,
                                            uint32_t conv_k, uint32_t G, uint32_t conv_g, float eps) {
     __shared__ float xs[kMgMaxNormDim];
     __shared__ float red[8];
-    const uint32_t   t      = blockIdx.x;
-    const uint64_t   rowo   = uint64_t(t) * H;
-    const uint16_t*  kr     = kp + uint64_t(t) * (2u * conv_k * G);
-    constexpr uint32_t side = 1u;
-    // conv (mg_df_dyn_conv_kernel, side 1, res path) — element i = rowo + c, thread-strided over c
-    for (uint32_t c = threadIdx.x; c < H; c += kThreads) {
-        const uint64_t i  = rowo + c;
-        const uint32_t g  = c / conv_g;
-        const float    w0 = __fadd_rn(bf2f(base[uint64_t(side * conv_k) * H + c]), bf2f(kr[(side * conv_k) * G + g]));
-        float          y  = __fmul_rn(w0, conv_x(x, x_f32, i));
-        if (conv_k == 2u && t > 0u) {
-            const float w1 = __fadd_rn(bf2f(base[uint64_t(side * conv_k + 1u) * H + c]),
-                                       bf2f(kr[(side * conv_k + 1u) * G + g]));
-            y = __fadd_rn(y, __fmul_rn(w1, conv_x(x, x_f32, i - H)));
+    const uint32_t   t     = blockIdx.x;
+    const uint32_t   tid   = threadIdx.x;
+    const uint64_t   rowo  = uint64_t(t) * H;
+    const uint32_t   nslot = tid < H ? (H - tid + kThreads - 1u) / kThreads : 0u;  // slot s live iff s < nslot
+    // side 1 (mg_df_dyn_conv_kernel, res path): tap 0 = kp / base row side * conv_k = conv_k (x row t), tap 1 =
+    // conv_k + 1 (x row t - 1, conv_k == 2 && t > 0 only). With conv_k == 1 the tap-1 pointers kr1 / b1 point past the
+    // kp row / base taps and are never dereferenced (`two` is false).
+    const uint16_t* const kr0  = kp + uint64_t(t) * (2u * conv_k * G) + uint64_t(conv_k) * G;
+    const uint16_t* const kr1  = kr0 + G;
+    const uint16_t* const b0   = base + uint64_t(conv_k) * H + tid;
+    const uint16_t* const b1   = b0 + H;
+    uint16_t* const       rrow = res + rowo + tid;
+    const bool            two  = conv_k == 2u && t > 0u;  // CTA-uniform
+    const bool            pow2 = (conv_g & (conv_g - 1u)) == 0u;
+    const uint32_t        gsh  = pow2 ? uint32_t(__ffs(int(conv_g)) - 1) : 0u;
+    // x rows t (cur) / t - 1 (prev, only formed when `two`, i.e. t >= 1) at column tid, in the dtype of x.
+    const float* const    xf   = x_f32 != 0 ? static_cast<const float*>(x) + rowo + tid : nullptr;
+    const uint16_t* const xb   = x_f32 != 0 ? nullptr : static_cast<const uint16_t*>(x) + rowo + tid;
+    const float* const    xfp  = (x_f32 != 0 && two) ? xf - H : nullptr;
+    const uint16_t* const xbp  = (x_f32 == 0 && two) ? xb - H : nullptr;
+
+    float acc = 0.0f;  // == the old `acc = fma(xs[c], xs[c], acc)` loop, same slot order
+#pragma unroll
+    for (uint32_t bs = 0u; bs < kConvSlots; bs += kConvBatch) {
+        if (bs < nslot) {  // CTA-divergent only in the last partial batch; predicated slots below
+            uint32_t xv0[kConvBatch], xv1[kConvBatch], bv0[kConvBatch], bv1[kConvBatch], kv0[kConvBatch],
+                kv1[kConvBatch], rv[kConvBatch];
+            // ---- issue every load of the batch ----------------------------------------------------------------------
+#pragma unroll
+            for (uint32_t j = 0u; j < kConvBatch; ++j) {
+                const uint32_t s = bs + j;
+                xv0[j] = xv1[j] = bv0[j] = bv1[j] = kv0[j] = kv1[j] = rv[j] = 0u;
+                if (s < nslot) {
+                    const uint32_t c = tid + s * kThreads;
+                    const uint32_t g = pow2 ? (c >> gsh) : (c / conv_g);
+                    const uint64_t o = uint64_t(s) * kThreads;
+                    if (x_f32 != 0) xv0[j] = __float_as_uint(__ldg(xf + o));
+                    else xv0[j] = __ldg(xb + o);
+                    bv0[j] = __ldg(b0 + o);
+                    kv0[j] = __ldg(kr0 + g);
+                    rv[j]  = rrow[o];
+                    if (two) {
+                        if (x_f32 != 0) xv1[j] = __float_as_uint(__ldg(xfp + o));
+                        else xv1[j] = __ldg(xbp + o);
+                        bv1[j] = __ldg(b1 + o);
+                        kv1[j] = __ldg(kr1 + g);
+                    }
+                }
+            }
+            // ---- conv + residual (+ sumsq): operation for operation == the scalar kernel ---------------------------
+#pragma unroll
+            for (uint32_t j = 0u; j < kConvBatch; ++j) {
+                const uint32_t s = bs + j;
+                if (s < nslot) {
+                    const float w0 = __fadd_rn(bf2f(bv0[j]), bf2f(kv0[j]));
+                    float       y  = __fmul_rn(w0, conv_xv(xv0[j], x_f32));
+                    if (two) {
+                        const float w1 = __fadd_rn(bf2f(bv1[j]), bf2f(kv1[j]));
+                        y              = __fadd_rn(y, __fmul_rn(w1, conv_xv(xv1[j], x_f32)));
+                    }
+                    const uint16_t hb = f2bf(__fadd_rn(bf2f(rv[j]), bf2f(f2bf(y))));
+                    const float    hf = bf2f(hb);  // == mg_rmsnorm_kernel's staged row (bf2f of the BF16 residual)
+                    rrow[uint64_t(s) * kThreads] = hb;
+                    xs[tid + s * kThreads]       = hf;
+                    acc                          = __fmaf_rn(hf, hf, acc);
+                }
+            }
         }
-        const uint16_t hb = f2bf(__fadd_rn(bf2f(res[i]), bf2f(f2bf(y))));
-        res[i]            = hb;
-        xs[c]             = bf2f(hb);  // == mg_rmsnorm_kernel's staged row (bf2f of the BF16 residual)
     }
-    // RMSNorm (mg_rmsnorm_kernel, mode 1): thread t reads exactly the xs entries it wrote above.
-    float acc = 0.0f;
-    for (uint32_t c = threadIdx.x; c < H; c += kThreads) acc = __fmaf_rn(xs[c], xs[c], acc);
+    // RMSNorm (mg_rmsnorm_kernel, mode 1): thread tid reads exactly the xs entries it wrote above (no barrier needed
+    // before the reads; block_sum256 synchronizes for `red`). nw (shared by every row CTA, L2 resident) is prefetched
+    // for all slots so its latency overlaps the reduction.
+    uint32_t nwv[kConvSlots];
+#pragma unroll
+    for (uint32_t s = 0u; s < kConvSlots; ++s) nwv[s] = s < nslot ? uint32_t(__ldg(nw + tid + s * kThreads)) : 0u;
     const float inv = rms_inv(block_sum256(acc, red), H, eps);
-    for (uint32_t c = threadIdx.x; c < H; c += kThreads)
-        nout[rowo + c] = f2bf(__fmul_rn(__fmul_rn(xs[c], inv), bf2f(nw[c])));
+#pragma unroll
+    for (uint32_t s = 0u; s < kConvSlots; ++s) {
+        if (s < nslot) {
+            const uint32_t c = tid + s * kThreads;
+            nout[rowo + c]   = f2bf(__fmul_rn(__fmul_rn(xs[c], inv), bf2f(nwv[s])));
+        }
+    }
 }
 
 // =====================================================================================================================
