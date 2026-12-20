@@ -27,7 +27,9 @@
 //
 // Flat comb trees (mg_tree_build_comb64, Wave E-C): anchor + main chain + #2 hedge at every depth + depth-2
 // parallel-block continuations below the #2 hedges + #3 / #4 hedges at every depth (contract at the builder below).
-// 1 + 15 + 15 + 14 + 15 = 60, + 4 #4 hedges = 64 = kMgTreeMaxNodes.
+// 1 + 15 + 15 + 14 + 15 = 60, + 4 #4 hedges = 64 = kMgTreeMaxNodes. Opt-in v2 slot layout for R in [17, 63]
+// (Wave G3b, STATOR_MG_COMB31_V2=1, kill switch STATOR_NO_MG_COMB31_V2=1 wins): same chain, shallow #2 hedges +
+// #2 -> #1 continuations + shallow #3 / #4 hedges BEFORE the deep #2 hedges (contract at the builder below).
 //
 // Depth-63 chains (mg_tree_build_chain64): anchor + a linear suffix-bypass chain of k <= 63 tokens (1 + k <= 64 nodes,
 // depth 0 .. 63, node i + 1 = chain[i], parent i). Depth 63 is the deepest an R <= 64 / u64-mask tree can go.
@@ -90,6 +92,16 @@ inline constexpr const char* kMgNoSmartTreeEnv  = "STATOR_NO_MG_SMART_TREE";  //
 inline constexpr const char* kMgHybridTreeEnv   = "STATOR_MG_HYBRID_TREE";     // hybrid64 opt-in (default off)
 inline constexpr const char* kMgNoHybridTreeEnv = "STATOR_NO_MG_HYBRID_TREE";  // hybrid64 kill switch
 inline constexpr const char* kMgTreeNodesEnv    = "STATOR_MG_TREE_NODES";  // smart-tree node budget (1 .. 64)
+inline constexpr const char* kMgComb31V2Env     = "STATOR_MG_COMB31_V2";     // comb64 v2 slot layout opt-in (default off)
+inline constexpr const char* kMgNoComb31V2Env   = "STATOR_NO_MG_COMB31_V2";  // comb64 v2 slot layout kill switch
+
+// comb64 v2 slot layout (Wave G3b, mg_tree_build_comb64): applies iff enabled AND max_nodes in [17, 63]; tier sizes.
+inline constexpr uint32_t kMgComb31V2MinNodes = 17;  // 1 + 15 + 1: below, k = 15 leaves no hedge slot to re-allocate
+inline constexpr uint32_t kMgComb31V2MaxNodes = 63;  // 64 = the full v1 comb (already holds every high-value slot)
+inline constexpr uint32_t kMgComb31V2ShallowH2 = 8;  // P1: #2 hedges at depths 1 .. 8
+inline constexpr uint32_t kMgComb31V2Cont      = 4;  // P2: #2 -> #1 continuations below the depth 1 .. 4 #2 hedges
+inline constexpr uint32_t kMgComb31V2H3        = 3;  // P3: #3 hedges at depths 1 .. 3
+inline constexpr uint32_t kMgComb31V2H4        = 1;  // P4: #4 hedge at depth 1
 
 static_assert(1u + 2u * kMgTreeMaxDraft <= kMgTreeMaxNodes, "anchor + full main chain + one alt per depth fits R");
 static_assert(1u + kMgTreeMaxDraft + kMgTreeMaxDraft + (kMgTreeMaxDraft - 1u) + kMgTreeMaxDraft <= kMgTreeMaxNodes,
@@ -107,6 +119,18 @@ bool mg_smart_tree_enabled() noexcept;
 // hybrid64 builder opt-in (coordinator A/B comb64 vs hybrid64; default OFF). True ONLY when STATOR_MG_HYBRID_TREE is set to
 // a value other than "" / "0" AND STATOR_NO_MG_HYBRID_TREE is NOT set to a value other than "" / "0" (kill switch wins).
 bool mg_hybrid_tree_enabled() noexcept;
+
+// comb64 v2 slot layout opt-in (Wave G3b; default OFF). True ONLY when STATOR_MG_COMB31_V2 is set to a value other than
+// "" / "0" AND STATOR_NO_MG_COMB31_V2 is NOT set to a value other than "" / "0" (kill switch wins). Reads the environment
+// on every call (tests); the builder uses mg_comb31_v2_latched().
+bool mg_comb31_v2_enabled() noexcept;
+
+// mg_comb31_v2_enabled() latched ONCE per process (thread-safe function-local static, first call) — what
+// mg_tree_build_comb64 consults for MgTreeBuildOptions::comb31_v2 < 0, so the decode hot path calls getenv only once
+// (on the first comb64 build of the process), never per step.
+// NOTE: unlike STATOR_MG_HYBRID_TREE this flag is NOT cross-checked by tp_check_peer (mg_graph.cpp) — TP = 2 ranks
+// must be launched with the same STATOR_MG_COMB31_V2 / STATOR_NO_MG_COMB31_V2 values or they build different trees.
+bool mg_comb31_v2_latched() noexcept;
 
 // Smart-tree / comb tree node budget: STATOR_MG_TREE_NODES as a plain decimal integer (optional sign, whole string
 // consumed), clamped to [1, kMgTreeMaxNodes]; unset / empty / non-numeric => kMgTreeDefaultNodes (31: flat #1 + #2
@@ -148,6 +172,7 @@ struct MgTreeBuildOptions {
     uint32_t max_nodes    = kMgTreeMaxNodes;  // R budget, in [1 + k, 64]; alternates beyond it are dropped
     uint32_t vocab        = vocab_size;       // ids must lie in [0, vocab)
     float    min_alt_prob = 0.0f;             // with alt_probs: alt i kept iff alt_probs[i] >= min_alt_prob (NaN drops)
+    int8_t   comb31_v2    = -1;  // mg_tree_build_comb64 only: < 0 => mg_comb31_v2_latched(), 0 => v1 layout, > 0 => v2
 };
 
 struct MgSpecTree {
@@ -207,6 +232,23 @@ Status mg_tree_build_general(int32_t anchor, uint32_t n_nodes, const int32_t* id
 // InvalidArgument (out untouched) on: out == nullptr, k > 15, draft == nullptr with k > 0, vocab == 0, anchor / draft
 // id outside [0, vocab), hist_pos < 0, hist_pos + k overflowing int32, max_nodes outside [1 + k, 64].
 // opt.min_alt_prob is ignored.
+//
+// v2 slot layout (Wave G3b, opt-in STATOR_MG_COMB31_V2=1 / opt.comb31_v2; ONLY when opt.max_nodes is in [17, 63] —
+// outside that range, or with the flag off, the v1 layout above is produced bit for bit). The anchor + full #1 chain
+// (nodes 0 .. k) are kept; the max_nodes - 1 - k remaining slots are filled in this fixed priority order (all hedge
+// tiers dedup'd against every existing child of their parent, invalid / duplicate candidates skipped WITHOUT burning a
+// slot, a continuation only exists below a #2 hedge that was actually placed):
+//   P1  #2 hedges              i = 0 .. min(k, 8) - 1          (depths 1 .. 8: nearly every reachable rejection)
+//   P2  #2 -> #1 continuations i = 0 .. min(k - 1, 4) - 1      (draft[i + 1] below the #2 hedge i, depth i + 2)
+//   P3  #3 hedges              i = 0 .. min(k, 3) - 1
+//   P4  #4 hedges              i = 0 .. min(k, 1) - 1
+//   P5  #2 hedges              i = 8 .. k - 1                  (v1's low-survival deep hedges, demoted)
+//   P6  #2 -> #1 continuations i = 4 .. k - 2
+//   P7  #3 hedges              i = 3 .. k - 1
+//   P8  #4 hedges              i = 1 .. k - 1
+// Nodes are numbered in that order (strictly topological: a continuation follows its hedge). R = 31, k = 15, every
+// candidate valid: nodes 16 .. 23 = #2 (i 0 .. 7), 24 .. 27 = continuations (parents 16 .. 19), 28 .. 30 = #3 (i 0 .. 2).
+// Same k / max_depth / n_alt / alt_of / prob conventions as v1.
 Status mg_tree_build_comb64(int32_t anchor, const int32_t* draft, uint32_t k, const int32_t* alt1, const int32_t* alt2,
                             const int32_t* alt3, int32_t hist_pos, MgSpecTree* out,
                             const MgTreeBuildOptions& opt = {});

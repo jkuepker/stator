@@ -80,6 +80,69 @@ bool has_child(const MgSpecTree& t, uint32_t n, int32_t parent, int32_t id) noex
     return false;
 }
 
+// ---- comb64 v2 slot layout (Wave G3b, contract: mg_tree_spec.hpp): fixed priority tiers over chain indices [lo, hi)
+// (clamped to the chain). The 8 tiers partition every (kind, i) candidate, so each is tried exactly once.
+enum CombV2Kind : uint8_t { kCombH2 = 0, kCombC21 = 1, kCombH3 = 2, kCombH4 = 3 };
+
+struct CombV2Tier {
+    CombV2Kind kind;
+    uint32_t   lo;
+    uint32_t   hi;
+};
+
+constexpr CombV2Tier kCombV2Tiers[] = {
+    {kCombH2, 0u, kMgComb31V2ShallowH2},              // P1 shallow #2 hedges
+    {kCombC21, 0u, kMgComb31V2Cont},                  // P2 #2 -> #1 continuations
+    {kCombH3, 0u, kMgComb31V2H3},                     // P3 shallow #3 hedges
+    {kCombH4, 0u, kMgComb31V2H4},                     // P4 shallow #4 hedges
+    {kCombH2, kMgComb31V2ShallowH2, kMgTreeMaxDraft},  // P5 deep #2 hedges
+    {kCombC21, kMgComb31V2Cont, kMgTreeMaxDraft},      // P6 remaining continuations
+    {kCombH3, kMgComb31V2H3, kMgTreeMaxDraft},         // P7 remaining #3 hedges
+    {kCombH4, kMgComb31V2H4, kMgTreeMaxDraft},         // P8 remaining #4 hedges
+};
+static_assert(kMgComb31V2ShallowH2 <= kMgTreeMaxDraft && kMgComb31V2Cont <= kMgTreeMaxDraft &&
+                  kMgComb31V2H3 <= kMgTreeMaxDraft && kMgComb31V2H4 <= kMgTreeMaxDraft,
+              "comb64 v2 tier bounds lie inside the DFlash-2 chain");
+static_assert(kMgComb31V2MinNodes == 2u + kMgTreeMaxDraft && kMgComb31V2MaxNodes + 1u == kMgTreeMaxNodes,
+              "comb64 v2 range: at least one hedge slot at k = 15, below the full 64-row comb");
+
+bool comb_v2_applies(int8_t sel, uint32_t cap) noexcept {
+    const bool on = sel < 0 ? mg_comb31_v2_latched() : sel > 0;
+    return on && cap >= kMgComb31V2MinNodes && cap <= kMgComb31V2MaxNodes;
+}
+
+// Fills nodes [n, cap) of a tree holding the anchor + k chain nodes; returns the new node count.
+uint32_t comb_v2_fill(MgSpecTree* t, uint32_t n, uint32_t cap, const int32_t* draft, uint32_t k, const int32_t* alt1,
+                      const int32_t* alt2, const int32_t* alt3, uint32_t vocab) noexcept {
+    int32_t h2_idx[kMgTreeMaxDraft];  // node index of the #2 hedge below chain node i, -1 = none
+    for (int32_t& x : h2_idx) x = -1;
+    const int32_t* const src[4] = {alt1, nullptr, alt2, alt3};  // indexed by CombV2Kind (continuations use draft)
+    for (const CombV2Tier& tier : kCombV2Tiers) {
+        const uint32_t hi = tier.hi < k ? tier.hi : k;
+        for (uint32_t i = tier.lo; i < hi && n < cap; ++i) {
+            int32_t parent = int32_t(i);
+            int32_t id     = -1;
+            int32_t alt_of = int32_t(i);
+            if (tier.kind == kCombC21) {
+                if (i + 1u >= k || h2_idx[i] < 0) continue;  // depth <= k; only below a placed #2 hedge
+                parent = h2_idx[i];
+                id     = draft[i + 1u];
+                alt_of = -1;
+            } else {
+                const int32_t* a = src[tier.kind];
+                if (a == nullptr) break;
+                id = a[i];
+                if (!in_vocab(id, vocab)) continue;
+            }
+            if (has_child(*t, n, parent, id)) continue;  // duplicate sibling: skipped, no slot burned
+            add_node(t, n, parent, id, alt_of, 1.0f);
+            if (tier.kind == kCombH2) h2_idx[i] = int32_t(n);
+            ++n;
+        }
+    }
+    return n;
+}
+
 } // namespace
 
 bool mg_tree_verify_enabled() noexcept { return env_flag_unset(kMgNoTreeVerifyEnv); }
@@ -89,6 +152,13 @@ bool mg_tree_verify_enabled() noexcept { return env_flag_unset(kMgNoTreeVerifyEn
 bool mg_smart_tree_enabled() noexcept { return !env_flag_unset(kMgSmartTreeEnv) && env_flag_unset(kMgNoSmartTreeEnv); }
 
 bool mg_hybrid_tree_enabled() noexcept { return !env_flag_unset(kMgHybridTreeEnv) && env_flag_unset(kMgNoHybridTreeEnv); }
+
+bool mg_comb31_v2_enabled() noexcept { return !env_flag_unset(kMgComb31V2Env) && env_flag_unset(kMgNoComb31V2Env); }
+
+bool mg_comb31_v2_latched() noexcept {
+    static const bool v = mg_comb31_v2_enabled();
+    return v;
+}
 
 uint32_t mg_tree_nodes_from_env() noexcept {
     const char* e = std::getenv(kMgTreeNodesEnv);
@@ -225,6 +295,16 @@ Status mg_tree_build_comb64(int32_t anchor, const int32_t* draft, uint32_t k, co
     for (uint32_t i = 0; i < k; ++i) add_node(&t, i + 1u, int32_t(i), draft[i], -1, 1.0f);
     uint32_t       n   = 1u + k;
     const uint32_t cap = opt.max_nodes;
+
+    // ---- Wave G3b v2 slot layout (opt-in, R in [17, 63]); otherwise the v1 tiers below, unchanged
+    if (comb_v2_applies(opt.comb31_v2, cap)) {
+        n           = comb_v2_fill(&t, n, cap, draft, k, alt1, alt2, alt3, opt.vocab);
+        t.n_alt     = n - 1u - k;
+        t.max_depth = k;  // continuations sit at depth i + 2 <= k
+        finish_tree(&t, n);
+        *out = t;
+        return Status::Ok();
+    }
 
     // ---- #2 hedges (sibling of draft[i] below node i); a1_idx[i] = node index of the depth i + 1 hedge, -1 = none
     int32_t a1_idx[kMgTreeMaxDraft];
