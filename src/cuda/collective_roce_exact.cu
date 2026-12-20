@@ -1498,7 +1498,7 @@ __global__ void st_roce_combine_res_norm_mxf4_multi_exact(RoceKernelParams p, Ro
 //   CTA 0      : quantize rows 0..R-1 into stage_send[slot] -> ring -> spin -> FP8 rows 0..R-1 (the ONLY spinning CTA).
 //   CTA b >= 1 : zero-fills padded row rows + b - 1 and exits (kTerms 1 / 2 only; never waits on the doorbell).
 template <uint32_t kTerms>
-__launch_bounds__(kRoceResNormThreads)
+__launch_bounds__(kRoceResNormThreads, 2)
 __global__ void st_roce_allreduce_fp8_res_norm_exact(RoceKernelParams p, RoceResNormParams rn,
                                                      RoceResNormMxf4Params mx) {
     static_assert(kTerms <= 2u, "0 (no MXF4), 1 or 2 activation terms");
