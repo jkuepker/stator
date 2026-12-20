@@ -57,9 +57,15 @@
 //      child before its parent), topological / unique siblings / masks / meta / padding, depth <= 15, spine at nodes
 //      1 .. min(k, 4), <= 6 non-candidate (graft) nodes, no graft node => the no-graft tree bit for bit with
 //      non-increasing prob, the R tree a node-for-node prefix of the R + 1 tree, deterministic; T20b T = 0 greedy
-//      equivalence (tree.k may be < k)
+//      equivalence (tree.k may be < k). Wave G7b: half of the T20 / T20b trials draw random knobs (min_spine 1 .. 15,
+//      graft_cap 0 .. 16, exact_chain_gain, sharp_cont; T20 also out-of-range => InvalidArgument), parent.score >=
+//      child.score on every no-graft edge, out_graft_nodes == the model's graft count, graft_cap 0 => no-graft tree
 //   T21 adaptive32 flags: default OFF, opt-in STATOR_MG_ADAPTIVE_TREE32, kill switch STATOR_NO_MG_ADAPTIVE_TREE32 wins,
 //      independent of STATOR_MG_HYBRID_TREE_V2
+//   T22 adaptive32 knob grid (Wave G7b): exact x sharp x min_spine 1 .. 15 x graft_cap 0 .. 16 on 12 fixed T20 seeds,
+//      every T20 check per combo; out-of-range knobs rejected with *out untouched
+//   T23 adaptive32 knob parsing: mg_adaptive_parse_knob (random integers clamped, garbage => default) and
+//      mg_adaptive_tree_params_from_env (STATOR_MG_ADAP_MIN_SPINE / GRAFT_CAP / EXACT_CHAIN / SHARP_CONT)
 // GPU properties (skipped with exit 77 when no CUDA device and every CPU property passed; min(trials, 24) each):
 //   G1 mg_swa_attn_tree_exact (random builder / comb64 / general trees up to 64 rows, padding rows, ring wrap at
 //      hist ~2048 / ~4096, window 2048 / small windows with ring_cap > window / window 0, split on / off, G 1..16) == BITWISE the
@@ -1345,6 +1351,12 @@ bool comb_greedy(const GreedyIn& in, std::string* why, CombMode mode) {
                 for (uint32_t i = 0; i < kMgTreeMaxDraft; ++i) {
                     pr[i] = rand_prob(r);
                     ap[i] = rand_prob(r);
+                }
+                if (r.chance(1, 2)) {  // Wave G7b knobs (valid range): T = 0 parity must hold for every setting
+                    opt.adaptive.min_spine        = uint32_t(r.range(1, kMgTreeMaxDraft));
+                    opt.adaptive.graft_cap        = uint32_t(r.range(0, mg::kMgAdaptiveMaxGraftCap));
+                    opt.adaptive.exact_chain_gain = r.chance(1, 2);
+                    opt.adaptive.sharp_cont       = r.chance(1, 2);
                 }
                 s = mg::mg_tree_build_adaptive32(sp.back(), draft, k, r.chance(1, 8) ? nullptr : pr, p1,
                                                  r.chance(1, 8) ? nullptr : ap, p2, p3, gp, ng, hist, &t, opt);
@@ -2680,10 +2692,12 @@ struct AdNode {
 // i asc) not-yet-taken candidate whose parent is resolved is taken (adopting an existing same-token sibling, else a new
 // node) until the budget is full. The builder instead walks ONE sorted list and skips children of unresolved parents;
 // both agree iff every parent ranks before its children — the property under test. Same scoring formulas (bitwise).
+// Wave G7b knobs P: spine min(k, P.min_spine), deep chain score sv[i] (exact_chain_gain: sv[i] * p[i]), continuation
+// factors 0.75 / 0.80 / 0.65 / 0.70 (sharp_cont: 0.90 / 0.90 / 0.80 / 0.85), graft budget min(cap - core, P.graft_cap).
 std::vector<AdNode> adaptive32_model(int32_t anchor, const int32_t* draft, uint32_t k, const float* probs,
                                      const int32_t* a1, const float* a1p, const int32_t* a2, const int32_t* a3,
                                      const MgSuffixGraft* grafts, uint32_t n_grafts, uint32_t vocab, uint32_t cap,
-                                     uint32_t* graft_nodes) {
+                                     const mg::MgAdaptiveTreeParams& P, uint32_t* graft_nodes) {
     // tiers: 0 deep #1, 1 #2, 2 #2->#1, 3 #2->#1->#1, 4 #2->#2, 5 #3, 6 #3->#1, 7 #4
     // parent ref: 0 chain(i) | 1 #2 node of i | 2 #2->#1 node of i | 3 #3 node of i
     struct Cand {
@@ -2707,7 +2721,11 @@ std::vector<AdNode> adaptive32_model(int32_t anchor, const int32_t* draft, uint3
         q3[i]            = 0.5 * rem;
         q4[i]            = 0.25 * rem;
     }
-    const uint32_t    s     = std::min<uint32_t>(k, 4u);
+    const uint32_t    s     = std::min<uint32_t>(k, P.min_spine);
+    const double      m21   = P.sharp_cont ? 0.90 : 0.75;
+    const double      m211  = P.sharp_cont ? 0.90 : 0.80;
+    const double      m22   = P.sharp_cont ? 0.80 : 0.65;
+    const double      m31   = P.sharp_cont ? 0.85 : 0.70;
     auto              valid = [&](int32_t id) { return id >= 0 && uint32_t(id) < vocab; };
     auto              hok   = [&](const int32_t* a, uint32_t i) { return a != nullptr && valid(a[i]) && a[i] != draft[i]; };
     std::vector<Cand> cs;
@@ -2715,21 +2733,21 @@ std::vector<AdNode> adaptive32_model(int32_t anchor, const int32_t* draft, uint3
         if (sc > 0.0) cs.push_back({sc, d, tier, i, id, pref});
     };
     for (uint32_t i = 0; i < k; ++i) {
-        if (i >= s) add(sv[i], i + 1u, 0u, i, draft[i], 0u);
+        if (i >= s) add(P.exact_chain_gain ? sv[i] * p[i] : sv[i], i + 1u, 0u, i, draft[i], 0u);
         if (hok(a1, i)) {
             const double s2 = sv[i] * q2[i];
             add(s2, i + 1u, 1u, i, a1[i], 0u);
             if (i + 1u < k) {
-                const double s21 = s2 * (p[i + 1u] * 0.75);
+                const double s21 = s2 * (p[i + 1u] * m21);
                 add(s21, i + 2u, 2u, i, draft[i + 1u], 1u);
-                if (i + 2u < k) add(s21 * (p[i + 2u] * 0.80), i + 3u, 3u, i, draft[i + 2u], 2u);
-                if (hok(a1, i + 1u)) add(s2 * (q2[i + 1u] * 0.65), i + 2u, 4u, i, a1[i + 1u], 1u);
+                if (i + 2u < k) add(s21 * (p[i + 2u] * m211), i + 3u, 3u, i, draft[i + 2u], 2u);
+                if (hok(a1, i + 1u)) add(s2 * (q2[i + 1u] * m22), i + 2u, 4u, i, a1[i + 1u], 1u);
             }
         }
         if (hok(a2, i)) {
             const double s3 = sv[i] * q3[i];
             add(s3, i + 1u, 5u, i, a2[i], 0u);
-            if (i + 1u < k) add(s3 * (p[i + 1u] * 0.70), i + 2u, 6u, i, draft[i + 1u], 3u);
+            if (i + 1u < k) add(s3 * (p[i + 1u] * m31), i + 2u, 6u, i, draft[i + 1u], 3u);
         }
         if (hok(a3, i)) add(sv[i] * q4[i], i + 1u, 7u, i, a3[i], 0u);
     }
@@ -2795,7 +2813,7 @@ std::vector<AdNode> adaptive32_model(int32_t anchor, const int32_t* draft, uint3
         *added = 0;
         if (graft_phase) {
             for (int64_t j = best(true); j >= 0; j = best(true)) take(size_t(j));
-            const uint32_t budget = std::min<uint32_t>(cap - uint32_t(v.size()), 6u);
+            const uint32_t budget = std::min<uint32_t>(cap - uint32_t(v.size()), P.graft_cap);
             for (uint32_t g = 0; g < n_grafts; ++g) {
                 const MgSuffixGraft& sg = grafts[g];
                 if (sg.ids == nullptr || sg.len == 0u || sg.match_depth < 0 || uint32_t(sg.match_depth) > k) continue;
@@ -2861,9 +2879,12 @@ bool is_adaptive_candidate(const MgSpecTree& t, uint32_t c, const int32_t* draft
 // Random adaptive32 builds: R 1 .. 65, k 0 .. 15, random probabilities (0 / 1 / NaN / out of [0, 1] / nullptr),
 // duplicate / out-of-vocab / null tiers, 0 .. 5 grafts => InvalidArgument with *out untouched exactly on the contract's
 // conditions, else == the best-first model (parent / id / alt_of / prob), every common invariant, depth <= 15, spine at
-// nodes 1 .. min(k, 4), <= 6 non-candidate nodes, no graft node => the no-graft tree bit for bit + queue order (prob
-// non-increasing) + the R tree a node-for-node prefix of the R + 1 tree, deterministic.
-bool t20_adaptive32(const BIn& in, std::string* why) {
+// nodes 1 .. min(k, min_spine), <= graft_cap non-candidate nodes, no graft node => the no-graft tree bit for bit + queue
+// order (prob non-increasing) + the R tree a node-for-node prefix of the R + 1 tree, deterministic. Wave G7b: half the
+// trials draw random knobs (min_spine 1 .. 15, graft_cap 0 .. 16, exact_chain_gain, sharp_cont; 1/40 out of range =>
+// InvalidArgument), `force` != nullptr pins them (T22 grid); parent.score >= child.score on every edge of the no-graft
+// tree; out_graft_nodes == the model's graft node count (untouched on error); graft_cap 0 => the no-graft tree.
+bool t20_adaptive32_impl(const BIn& in, const mg::MgAdaptiveTreeParams* force, std::string* why) {
     prop::Rng      r(in.seed);
     const uint32_t vocab = r.chance(1, 4) ? uint32_t(r.range(2, 8)) : uint32_t(r.range(8, 5000));
     const uint32_t k     = r.chance(1, 3) ? kMgTreeMaxDraft : uint32_t(r.range(0, kMgTreeMaxDraft));
@@ -2963,18 +2984,40 @@ bool t20_adaptive32(const BIn& in, std::string* why) {
     opt.vocab     = vocab;
     opt.max_nodes = cap;
     opt.comb31_v2 = int8_t(int(r.below(3)) - 1);  // ignored by adaptive32
+    // Wave G7b knobs (drawn last: the inputs above keep their pre-G7b streams per seed)
+    mg::MgAdaptiveTreeParams kp{};
+    if (force != nullptr) {
+        kp = *force;
+    } else if (r.chance(1, 2)) {
+        kp.min_spine        = uint32_t(r.range(1, kMgTreeMaxDraft));
+        kp.graft_cap        = uint32_t(r.range(0, mg::kMgAdaptiveMaxGraftCap));
+        kp.exact_chain_gain = r.chance(1, 2);
+        kp.sharp_cont       = r.chance(1, 2);
+        if (r.chance(1, 40)) {
+            switch (r.below(3)) {
+                case 0: kp.min_spine = 0u; break;
+                case 1: kp.min_spine = kMgTreeMaxDraft + 1u + uint32_t(r.below(100)); break;
+                default: kp.graft_cap = mg::kMgAdaptiveMaxGraftCap + 1u + uint32_t(r.below(100)); break;
+            }
+        }
+    }
+    opt.adaptive = kp;
+    if (kp.min_spine < 1u || kp.min_spine > kMgTreeMaxDraft || kp.graft_cap > mg::kMgAdaptiveMaxGraftCap) bad = true;
     MgSpecTree t{};
     t.n_nodes      = 0xABCDu;
-    const Status s = mg::mg_tree_build_adaptive32(anchor, draft, k, pp, p1, app, p2, p3, gp, ng, hist, &t, opt);
+    uint32_t gn    = 0xBEEFu;
+    const Status s = mg::mg_tree_build_adaptive32(anchor, draft, k, pp, p1, app, p2, p3, gp, ng, hist, &t, opt, &gn);
     if (bad) {
-        if (s.code != ErrorCode::InvalidArgument || t.n_nodes != 0xABCDu)
+        if (s.code != ErrorCode::InvalidArgument || t.n_nodes != 0xABCDu || gn != 0xBEEFu)
             return *why = "invalid input accepted / out touched", false;
         return true;
     }
     if (!s.ok()) return *why = "build failed: " + s.message, false;
 
     uint32_t   n_graft = 0;
-    const auto want    = adaptive32_model(anchor, draft, k, pp, p1, app, p2, p3, gp, ng, vocab, cap, &n_graft);
+    const auto want    = adaptive32_model(anchor, draft, k, pp, p1, app, p2, p3, gp, ng, vocab, cap, kp, &n_graft);
+    if (gn != n_graft)
+        return *why = "out_graft_nodes " + std::to_string(gn) + " != model " + std::to_string(n_graft), false;
     if (t.n_nodes != uint32_t(want.size()))
         return *why = "n " + std::to_string(t.n_nodes) + " != model " + std::to_string(want.size()), false;
     for (uint32_t c = 0; c < t.n_nodes; ++c)
@@ -2987,16 +3030,22 @@ bool t20_adaptive32(const BIn& in, std::string* why) {
         if (t.ids[c] != -1 || t.parent[c] != -1 || t.depth[c] != -1 || t.pos[c] != -1 || t.ancestor_mask[c] != 0ull ||
             t.alt_of[c] != -1 || t.prob[c] != 0.0f)
             return *why = "unused row " + std::to_string(c) + " not padded", false;
-    const uint32_t sp = std::min<uint32_t>(k, mg::kMgAdaptiveMinSpine);
+    const uint32_t sp = std::min<uint32_t>(k, kp.min_spine);
     for (uint32_t i = 0; i < sp; ++i)
-        if (t.ids[i + 1u] != draft[i] || t.parent[i + 1u] != int32_t(i)) return *why = "spine != draft", false;
+        if (t.ids[i + 1u] != draft[i] || t.parent[i + 1u] != int32_t(i) || t.prob[i + 1u] != 1.0f)
+            return *why = "spine != draft", false;
     uint32_t extra = 0;
     for (uint32_t c = 0; c < t.n_nodes; ++c) extra += is_adaptive_candidate(t, c, draft, k, p1, p2, p3) ? 0u : 1u;
-    if (extra > mg::kMgAdaptiveGraftCap || extra > n_graft) return *why = "non-candidate nodes beyond the grafts", false;
+    if (extra > kp.graft_cap || extra > n_graft) return *why = "non-candidate nodes beyond the grafts", false;
 
     MgSpecTree   z{};  // the no-graft tree
     const Status sz = mg::mg_tree_build_adaptive32(anchor, draft, k, pp, p1, app, p2, p3, nullptr, 0, hist, &z, opt);
     if (!sz.ok()) return *why = "no-graft build failed", false;
+    // expected-gain monotonicity: every child scores <= its parent (anchor / spine 1.0f) — with exact_chain_gain the
+    // chain child surv(i) * p(i) and every hedge below it surv(i + 1) * a share the bitwise-equal surv(i + 1).
+    for (uint32_t c = 1; c < z.n_nodes; ++c)
+        if (!(z.prob[z.parent[c]] >= z.prob[c]))
+            return *why = "child " + std::to_string(c) + " scores above its parent", false;
     if (n_graft == 0u) {
         if (!same_tree(t, z)) return *why = "no graft node landed but != the no-graft tree", false;
         for (uint32_t c = sp + 2u; c < t.n_nodes; ++c)
@@ -3018,7 +3067,62 @@ bool t20_adaptive32(const BIn& in, std::string* why) {
     if (!mg::mg_tree_build_adaptive32(anchor, draft, k, pp, p1, app, p2, p3, gp, ng, hist, &t2, opt).ok() ||
         !same_tree(t, t2))
         return *why = "non-deterministic", false;
+    if (kp.graft_cap == 0u && !same_tree(t, z)) return *why = "graft_cap 0 != the no-graft tree", false;
     return true;
+}
+
+bool t20_adaptive32(const BIn& in, std::string* why) { return t20_adaptive32_impl(in, nullptr, why); }
+
+// T22 (Wave G7b): the FULL knob grid — exact_chain_gain x sharp_cont x min_spine 1 .. 15 x graft_cap 0 .. 16 (1020
+// combos) — on 12 fixed seeds of the T20 generator (all T20 checks per combo, incl. the best-first model and
+// parent.score >= child.score); out-of-range knobs (min_spine 0 / 16, graft_cap 17) rejected.
+bool t22_adaptive32_knob_grid() {
+    bool        ok     = true;
+    uint64_t    combos = 0;
+    std::string why;
+    for (uint64_t si = 0; si < 12u && ok; ++si) {
+        BIn in;
+        in.seed = 0x67B0000ull + si * 0x9E3779B97F4A7C15ull;
+        for (uint32_t e = 0; e < 2u && ok; ++e)
+            for (uint32_t sh = 0; sh < 2u && ok; ++sh)
+                for (uint32_t ms = 1; ms <= kMgTreeMaxDraft && ok; ++ms)
+                    for (uint32_t gc = 0; gc <= mg::kMgAdaptiveMaxGraftCap && ok; ++gc) {
+                        mg::MgAdaptiveTreeParams P{};
+                        P.min_spine        = ms;
+                        P.graft_cap        = gc;
+                        P.exact_chain_gain = e != 0u;
+                        P.sharp_cont       = sh != 0u;
+                        ++combos;
+                        if (!t20_adaptive32_impl(in, &P, &why)) {
+                            ok = false;
+                            std::printf("  seed %llu spine %u graft %u exact %u sharp %u: %s\n",
+                                        static_cast<unsigned long long>(in.seed), ms, gc, e, sh, why.c_str());
+                        }
+                    }
+    }
+    {  // out of range => InvalidArgument with *out untouched (on a valid tree input)
+        int32_t draft[4] = {1, 2, 3, 4};
+        for (uint32_t bad = 0; bad < 3u; ++bad) {
+            mg::MgTreeBuildOptions o;
+            o.vocab     = 100u;
+            o.max_nodes = 31u;
+            if (bad == 0u) o.adaptive.min_spine = 0u;
+            if (bad == 1u) o.adaptive.min_spine = kMgTreeMaxDraft + 1u;
+            if (bad == 2u) o.adaptive.graft_cap = mg::kMgAdaptiveMaxGraftCap + 1u;
+            MgSpecTree t{};
+            t.n_nodes      = 0xABCDu;
+            const Status s = mg::mg_tree_build_adaptive32(0, draft, 4, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                          nullptr, 0, 0, &t, o);
+            if (s.code != ErrorCode::InvalidArgument || t.n_nodes != 0xABCDu) {
+                ok = false;
+                std::printf("  out-of-range knob %u accepted\n", bad);
+            }
+        }
+    }
+    std::printf("[prop] %s T22 adaptive32 knob grid (exact x sharp x spine 1..15 x graft 0..16, %llu builds) == "
+                "best-first model, parent.score >= child.score, out-of-range rejected\n",
+                ok ? "PASS" : "FAIL", static_cast<unsigned long long>(combos));
+    return ok;
 }
 
 bool t20_adaptive32_greedy(const GreedyIn& in, std::string* why) { return comb_greedy(in, why, CombMode::Adaptive32); }
@@ -3064,6 +3168,102 @@ bool t21_adaptive32_env() {
     for (uint32_t i = 0; i < 3u; ++i) set_env(names[i], had[i] ? saved[i].c_str() : nullptr);
     std::printf("[prop] %s T21 adaptive32 default OFF, opt-in %s, kill switch %s, independent of %s\n",
                 ok ? "PASS" : "FAIL", mg::kMgAdaptiveTree32Env, mg::kMgNoAdaptiveTree32Env, mg::kMgHybridTreeV2Env);
+    return ok;
+}
+
+// T23 (Wave G7b): adaptive32 knob parsing. mg_adaptive_parse_knob: random decimal integers (signs, leading zeros,
+// huge magnitudes) == clamp(v, lo, hi); garbage / empty / nullptr => dflt. mg_adaptive_tree_params_from_env: unset =>
+// 4 / 6 / off / off, set values parsed / clamped, flags "" / "0" off, anything else on.
+bool t23_adaptive32_knob_env() {
+    bool      ok = true;
+    prop::Rng r(0x67B23ull);
+    for (uint32_t it = 0; it < 4000u; ++it) {
+        const uint32_t lo   = uint32_t(r.range(0, 20));
+        const uint32_t hi   = lo + uint32_t(r.range(0, 20));
+        const uint32_t dflt = uint32_t(r.range(lo, hi));
+        std::string    s;
+        int64_t        want = 0;
+        bool           num  = true;
+        switch (r.below(6)) {
+            case 0: {  // huge magnitude (strtoll saturates)
+                const bool neg = r.chance(1, 2);
+                s              = std::string(neg ? "-" : "") + "123456789012345678901234567890";
+                want           = neg ? int64_t(lo) : int64_t(hi);
+                break;
+            }
+            case 1: {  // garbage / trailing junk / empty
+                static const char* const kBad[] = {"", "x", "1x", "1 ", " ", "+", "-", "0x10", "1.5", "--1"};
+                s   = kBad[r.below(10)];
+                num = false;
+                break;
+            }
+            default: {
+                const int64_t v = int64_t(r.range(0, 60)) - 20;
+                s               = (v >= 0 && r.chance(1, 4) ? "+" : "") + std::string(r.chance(1, 4) ? "00" : "");
+                if (v < 0) s = "-" + std::string(r.chance(1, 4) ? "00" : "") + std::to_string(-v);
+                else s += std::to_string(v);
+                want = std::min<int64_t>(std::max<int64_t>(v, int64_t(lo)), int64_t(hi));
+                break;
+            }
+        }
+        const uint32_t got = mg::mg_adaptive_parse_knob(s.c_str(), lo, hi, dflt);
+        const uint32_t exp = num ? uint32_t(want) : dflt;
+        if (got != exp) {
+            ok = false;
+            std::printf("  parse('%s', %u, %u, %u) = %u (want %u)\n", s.c_str(), lo, hi, dflt, got, exp);
+            break;
+        }
+    }
+    ok = ok && mg::mg_adaptive_parse_knob(nullptr, 1u, 15u, 4u) == 4u;
+
+    const char* const names[4] = {mg::kMgAdapMinSpineEnv, mg::kMgAdapGraftCapEnv, mg::kMgAdapExactChainEnv,
+                                  mg::kMgAdapSharpContEnv};
+    bool              had[4]   = {};
+    std::string       saved[4];
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const char* v = std::getenv(names[i]);
+        had[i]        = v != nullptr;
+        saved[i]      = had[i] ? v : "";
+    }
+    struct Case {
+        const char* spine;
+        const char* graft;
+        const char* exact;
+        const char* sharp;
+        uint32_t    w_spine, w_graft;
+        bool        w_exact, w_sharp;
+    };
+    static const Case kCases[] = {
+        {nullptr, nullptr, nullptr, nullptr, 4u, 6u, false, false}, {"", "", "", "", 4u, 6u, false, false},
+        {"2", "0", "1", "1", 2u, 0u, true, true},                   {"0", "-1", "0", "0", 1u, 0u, false, false},
+        {"15", "16", "yes", nullptr, 15u, 16u, true, false},        {"16", "17", nullptr, "on", 15u, 16u, false, true},
+        {"x", "6x", "", "0", 4u, 6u, false, false},                 {"+7", "003", "true", "false", 7u, 3u, true, true},
+    };
+    for (const Case& c : kCases) {
+        set_env(names[0], c.spine);
+        set_env(names[1], c.graft);
+        set_env(names[2], c.exact);
+        set_env(names[3], c.sharp);
+        const mg::MgAdaptiveTreeParams p = mg::mg_adaptive_tree_params_from_env();
+        if (p.min_spine != c.w_spine || p.graft_cap != c.w_graft || p.exact_chain_gain != c.w_exact ||
+            p.sharp_cont != c.w_sharp) {
+            ok = false;
+            std::printf("  env spine='%s' graft='%s' exact='%s' sharp='%s' -> %u %u %d %d\n",
+                        c.spine != nullptr ? c.spine : "<unset>", c.graft != nullptr ? c.graft : "<unset>",
+                        c.exact != nullptr ? c.exact : "<unset>", c.sharp != nullptr ? c.sharp : "<unset>", p.min_spine,
+                        p.graft_cap, int(p.exact_chain_gain), int(p.sharp_cont));
+        }
+    }
+    for (uint32_t i = 0; i < 4u; ++i) set_env(names[i], had[i] ? saved[i].c_str() : nullptr);
+    const mg::MgAdaptiveTreeParams d{};
+    ok = ok && d.min_spine == mg::kMgAdaptiveMinSpine && d.graft_cap == mg::kMgAdaptiveGraftCap && !d.exact_chain_gain &&
+         !d.sharp_cont && std::strcmp(mg::kMgAdapMinSpineEnv, "STATOR_MG_ADAP_MIN_SPINE") == 0 &&
+         std::strcmp(mg::kMgAdapGraftCapEnv, "STATOR_MG_ADAP_GRAFT_CAP") == 0 &&
+         std::strcmp(mg::kMgAdapExactChainEnv, "STATOR_MG_ADAP_EXACT_CHAIN") == 0 &&
+         std::strcmp(mg::kMgAdapSharpContEnv, "STATOR_MG_ADAP_SHARP_CONT") == 0;
+    std::printf("[prop] %s T23 adaptive32 knobs: parser clamp / garbage => default, %s / %s / %s / %s\n",
+                ok ? "PASS" : "FAIL", mg::kMgAdapMinSpineEnv, mg::kMgAdapGraftCapEnv, mg::kMgAdapExactChainEnv,
+                mg::kMgAdapSharpContEnv);
     return ok;
 }
 
@@ -3181,6 +3381,8 @@ bool cpu_props(const prop::Config& cfg) {
                   t20_adaptive32_greedy, [](const GreedyIn& in) { return fmt_u("seed", in.seed); }) &&
               all;
         all = t21_adaptive32_env() && all;
+        all = t22_adaptive32_knob_grid() && all;
+        all = t23_adaptive32_knob_env() && all;
     }
     return all;
 }

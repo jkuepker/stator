@@ -137,6 +137,14 @@
 //     spine + ONE expected-gain queue over the deep #1 chain and every hedge / continuation tier + <= 6 suffix-graft
 //     nodes, depth <= 15, budget tree_nodes (fallback: comb64). tree.k may be < k (uncertain steps trade the deep chain
 //     for shallow branches): kd stays max(k, tree.k), the walk caps itself at tree.k + 1.
+//
+// Wave G7b (latched once in create() iff adaptive_tree32, cross-checked by tp_check_peer word 10, logged in the startup
+// line as adap(spine=.. graft=.. exact=.. sharp=..); the step path never calls getenv):
+//   * adap = mg_adaptive_tree_params_from_env(): STATOR_MG_ADAP_MIN_SPINE (1 .. 15, default 4), STATOR_MG_ADAP_GRAFT_CAP
+//     (0 .. 16, default 6), STATOR_MG_ADAP_EXACT_CHAIN=1, STATOR_MG_ADAP_SHARP_CONT=1 => MgTreeBuildOptions::adaptive
+//     (defaults == the G6b tree bit for bit; adaptive_tree32 off => defaults, so the knobs never refuse other launches).
+//   * STATOR_MG_PROFILE=1: the [muse_glimmer prof] line appends "| avgR .. avgK .. gsteps .." = mean tree.n_nodes /
+//     tree.k over the non-chain64 tree steps and the adaptive32 steps whose tree holds >= 1 new graft node.
 
 #include "mg_graph.hpp"
 
@@ -739,6 +747,8 @@ struct MuseGlimmerEngine::Impl {
     bool     hybrid_tree_v2      = false;  // tree_verify && !smart_tree && STATOR_MG_HYBRID_TREE_V2=1 (kill switch wins)
     // Wave G6b routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bit 25):
     bool     adaptive_tree32     = false;  // tree_verify && !smart_tree && STATOR_MG_ADAPTIVE_TREE32=1 (kill switch wins)
+    // Wave G7b (latched ONCE in create() iff adaptive_tree32, else defaults; cross-checked by tp_check_peer word 10):
+    MgAdaptiveTreeParams adap{};  // => MgTreeBuildOptions::adaptive of every adaptive32 build
     uint32_t tree_nodes          = kTreeRows;  // tree node budget (STATOR_MG_TREE_NODES, [1, 64]; buffers keep kTreeRows)
     uint32_t xrows               = kRows;  // exact-pass row capacity: kTreeRows with tree_verify, else kRows
     uint64_t graph_captures = 0, graph_launches = 0;
@@ -746,6 +756,8 @@ struct MuseGlimmerEngine::Impl {
     struct Prof {
         uint64_t steps = 0, tree_steps = 0, smart_steps = 0, hybrid_steps = 0, chain_steps = 0, tokens = 0, drafts = 0,
                  accepted = 0;
+        // Wave G7b: non-chain64 tree steps: sums of tree.n_nodes / tree.k; adaptive32 steps with >= 1 graft node.
+        uint64_t tree_nodes_sum = 0, tree_k_sum = 0, graft_steps = 0;
         double   draft = 0.0, verify = 0.0, commit = 0.0, ingest = 0.0;
     } prof;
 
@@ -2080,16 +2092,21 @@ struct MuseGlimmerEngine::Impl {
     }
 
     void prof_report() {
-        const double n = prof.steps > 0u ? double(prof.steps) : 1.0;
+        const double   n  = prof.steps > 0u ? double(prof.steps) : 1.0;
+        const uint64_t tn = prof.tree_steps - prof.chain_steps;  // non-chain64 tree steps (tree_nodes_sum / tree_k_sum)
+        const double   nt = tn > 0u ? double(tn) : 1.0;
         std::fprintf(stderr,
                      "[muse_glimmer prof] rank %u: %llu spec steps (%llu tree, %llu smart, %llu hybrid, %llu chain64) "
-                     "draft %.3f verify %.3f commit %.3f ingest %.3f ms/step | %.2f tok/step, %.1f%% drafts accepted\n",
+                     "draft %.3f verify %.3f commit %.3f ingest %.3f ms/step | %.2f tok/step, %.1f%% drafts accepted "
+                     "| avgR %.1f avgK %.1f gsteps %llu\n",
                      rank, static_cast<unsigned long long>(prof.steps), static_cast<unsigned long long>(prof.tree_steps),
                      static_cast<unsigned long long>(prof.smart_steps),
                      static_cast<unsigned long long>(prof.hybrid_steps),
                      static_cast<unsigned long long>(prof.chain_steps),
                      prof.draft / n, prof.verify / n, prof.commit / n, prof.ingest / n, double(prof.tokens) / n,
-                     prof.drafts > 0u ? 100.0 * double(prof.accepted) / double(prof.drafts) : 0.0);
+                     prof.drafts > 0u ? 100.0 * double(prof.accepted) / double(prof.drafts) : 0.0,
+                     double(prof.tree_nodes_sum) / nt, double(prof.tree_k_sum) / nt,
+                     static_cast<unsigned long long>(prof.graft_steps));
         prof = Prof{};
     }
 
@@ -2763,6 +2780,7 @@ struct MuseGlimmerEngine::Impl {
         bool       use_tree   = false;
         bool       use_smart  = false;
         bool       use_hybrid = false;
+        uint32_t   graft_nodes = 0;  // adaptive32: new graft nodes in the built tree (STATOR_MG_PROFILE gsteps)
         if (from_suffix && ext_suffix) {
             MgTreeBuildOptions co{};
             co.max_nodes = kTreeRows;
@@ -2775,6 +2793,7 @@ struct MuseGlimmerEngine::Impl {
             bo.max_nodes = tree_nodes;  // STATOR_MG_TREE_NODES (<= kTreeRows; < 1 + k => comb64 rejects => linear)
             bo.vocab     = V;
             bo.comb31_v2 = comb31_v2 ? int8_t{1} : int8_t{0};  // create()-time latch (tp_check_peer word 9 bit 23)
+            bo.adaptive  = adap;  // Wave G7b create()-time latch (tp_check_peer word 10; read by adaptive32 only)
             if (smart_tree && tw.magic == kTpMagic && tw.n_nodes >= 2u && tw.n_nodes <= tree_nodes &&
                 tw.n_nodes <= kMgDfMaxTreeNodes && tw.max_depth >= 1u && tw.max_depth <= k) {
                 MgSpecTree gt{};
@@ -2796,7 +2815,7 @@ struct MuseGlimmerEngine::Impl {
                 Status     hs = Status::Ok();
                 if (adaptive_tree32) {
                     hs = mg_tree_build_adaptive32(anchor, draft, k, hy.probs, alts, hy.alt1_probs, alt2, alt3, gr,
-                                                  hy.n_grafts, static_cast<int32_t>(P), &ht, bo);
+                                                  hy.n_grafts, static_cast<int32_t>(P), &ht, bo, &graft_nodes);
                 } else if (hybrid_tree_v2) {
                     hs = mg_tree_build_hybrid_v2(anchor, draft, k, alts, alt2, alt3, gr, hy.n_grafts,
                                                  static_cast<int32_t>(P), &ht, bo);
@@ -2960,6 +2979,11 @@ struct MuseGlimmerEngine::Impl {
             prof.smart_steps += use_smart ? 1u : 0u;
             prof.hybrid_steps += use_hybrid ? 1u : 0u;
             prof.chain_steps += (use_tree && from_suffix) ? 1u : 0u;
+            if (use_tree && !from_suffix) {  // comb64 / smart / hybrid trees (chain64's depth-63 chains excluded)
+                prof.tree_nodes_sum += tree.n_nodes;
+                prof.tree_k_sum += tree.k;
+            }
+            prof.graft_steps += (use_hybrid && adaptive_tree32 && graft_nodes > 0u) ? 1u : 0u;
             prof.tokens += emitted;
             prof.drafts += k;
             prof.accepted += n_acc;
@@ -3276,7 +3300,7 @@ struct MuseGlimmerEngine::Impl {
 
     // Geometry / build cross-check of both ranks (one tiny all-gather after a barrier).
     Status tp_check_peer() {
-        constexpr uint32_t kN = 11;
+        constexpr uint32_t kN = 12;
         uint32_t fp32 = 0;
         std::memcpy(&fp32, build_fp.data(), sizeof(fp32));
         // Word 8: slots [0, 16) | graphs 16 | df graphs 17 | w4a16 18 | BF16 AR 19 (a mismatch would pair a BF16 with an
@@ -3296,6 +3320,14 @@ struct MuseGlimmerEngine::Impl {
         // hybrid_tree_v2 24 (both ranks must build the same tree from the same wire data; hybrid_tree_v2 also adds the
         // TpHybridWire broadcast) | Wave G6b adaptive_tree32 25 (same tree from the same wire data on both ranks; also
         // adds the TpHybridWire broadcast). Bits [26, 32) are unused.
+        // Word 10 (Wave G7b adaptive32 knobs; 11 bits do not fit word 9's 6 spare ones): min_spine [0, 5) | graft_cap
+        // [5, 10) | exact_chain_gain 10 | sharp_cont 11 — the same tree from the same wire data on both ranks. 0 when
+        // adaptive_tree32 is off (the knobs are unused => unrelated env differences never refuse a launch).
+        static_assert(kMgTreeMaxDraft <= 0x1Fu && kMgAdaptiveMaxGraftCap <= 0x1Fu, "adaptive32 knobs fit 5-bit fields");
+        const uint32_t adap_w    = !adaptive_tree32 ? 0u
+                                                    : (adap.min_spine & 0x1Fu) | ((adap.graft_cap & 0x1Fu) << 5) |
+                                                       (adap.exact_chain_gain ? 0x400u : 0u) |
+                                                       (adap.sharp_cont ? 0x800u : 0u);
         const bool     df_screen = df != nullptr && df->head_screen_enabled();
         const bool     df_fconv  = df != nullptr && df->fused_conv_enabled();
         const bool     df_mbody  = df != nullptr && df->mxf4_body_enabled();
@@ -3319,7 +3351,8 @@ struct MuseGlimmerEngine::Impl {
                                        (decode_fused ? 0x8000000u : 0u) | (fused_lmhead ? 0x10000000u : 0u) |
                                        (tree_verify ? 0x20000000u : 0u) | (lmhead_r1_gemv ? 0x40000000u : 0u),
                                    wave_d,
-                                   fp32};
+                                   adap_w,
+                                   fp32};  // the build fingerprint stays LAST (skipped below)
         uint32_t both[2 * kN] = {};
         static_assert(sizeof(mine) <= kRows * 8u, "fits the argmax record buffer");
         MGE_TRY(stream->copy_h2d_async(sc.am_send.view(0, sizeof(mine)), mine, sizeof(mine)));
@@ -3336,6 +3369,8 @@ struct MuseGlimmerEngine::Impl {
                                                "verify terms / tree node budget / hybrid_tree / commit_overlap / "
                                                "drafter W4A4 body / head / NVFP4 kp / roce_quant_fuse / fp8_ar / "
                                                "hybrid_w4a16_guq / comb31_v2 / hybrid_tree_v2 / adaptive_tree32)",
+                                               "adaptive32 knobs (STATOR_MG_ADAP_MIN_SPINE / GRAFT_CAP / EXACT_CHAIN / "
+                                               "SHARP_CONT)",
                                                "build fingerprint"};
         for (uint32_t i = 0; i < kN; ++i) {
             if (both[i] == both[kN + i]) continue;
@@ -3747,6 +3782,8 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
         // Wave G6b: adaptive32 builder (opt-in STATOR_MG_ADAPTIVE_TREE32=1, kill switch STATOR_NO_MG_ADAPTIVE_TREE32=1);
         // supersedes hybrid_v2 / hybrid64 when set (same TpHybridWire broadcast).
         I.adaptive_tree32 = I.tree_verify && !I.smart_tree && mg_adaptive_tree32_enabled();
+        // Wave G7b: adaptive32 knobs latched ONCE here (defaults when adaptive32 is off; tp_check_peer word 10).
+        I.adap = I.adaptive_tree32 ? mg_adaptive_tree_params_from_env() : MgAdaptiveTreeParams{};
         // Wave G5b: hybrid_v2 builder (opt-in STATOR_MG_HYBRID_TREE_V2=1, kill switch STATOR_NO_MG_HYBRID_TREE_V2=1);
         // independent of STATOR_MG_HYBRID_TREE and supersedes it when both are set (same TpHybridWire broadcast).
         I.hybrid_tree_v2 = I.tree_verify && !I.smart_tree && !I.adaptive_tree32 && mg_hybrid_tree_v2_enabled();
@@ -3796,6 +3833,10 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
         const bool df_mbody  = I.df != nullptr && I.df->mxf4_body_enabled();
         const bool df_mhead  = I.df != nullptr && I.df->mxf4_head_enabled();
         const bool df_kpq    = I.df != nullptr && I.df->kp_nvfp4_enabled();
+        char       adap_s[128] = "";  // Wave G7b knobs, only when adaptive32 is on (same single line)
+        if (I.adaptive_tree32)
+            std::snprintf(adap_s, sizeof(adap_s), " adap(spine=%u graft=%u exact=%d sharp=%d)", I.adap.min_spine,
+                          I.adap.graft_cap, int(I.adap.exact_chain_gain), int(I.adap.sharp_cont));
         std::fprintf(stderr,
                      "[muse_glimmer] rank %u/%u flags: w4a16=%d decode_fused=%d fused_lmhead=%d lmhead_r1_gemv=%d "
                      "bf16_ar=%d mxf4_prefill=%d mxf4_terms=%u prefill_fused_quant=%d gqa_prefill_attn=%d graphs=%d "
@@ -3803,7 +3844,7 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      "df_head_screen=%d df_fused_conv=%d tree_attn_mma=%d verify_mxf4=%d verify_mxf4_terms=%u "
                      "hybrid_tree=%d commit_overlap=%d df_mxf4_body=%d df_mxf4_head=%d df_kp_nvfp4=%d "
                      "roce_quant_fuse=%d fp8_ar=%d hybrid_w4a16_guq=%d comb31_v2=%d hybrid_tree_v2=%d "
-                     "adaptive_tree32=%d\n",
+                     "adaptive_tree32=%d%s\n",
                      I.rank, I.W, int(I.w4a16_mma), int(I.decode_fused), int(I.fused_lmhead), int(I.lmhead_r1_gemv),
                      int(I.bf16_ar), int(I.mxf4_prefill), I.mxf4_terms, int(I.prefill_fused_quant),
                      int(I.gqa_prefill_attn), int(I.graphs_on), int(I.df_on), int(I.df_graphs), int(I.tree_verify),
@@ -3811,7 +3852,7 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      int(df_fconv), int(I.tree_attn_mma), int(I.verify_mxf4), I.verify_mxf4_terms, int(I.hybrid_tree),
                      int(I.commit_overlap), int(df_mbody), int(df_mhead), int(df_kpq), int(I.roce_quant_fuse),
                      int(I.fp8_ar), int(I.hybrid_w4a16_guq), int(I.comb31_v2), int(I.hybrid_tree_v2),
-                     int(I.adaptive_tree32));
+                     int(I.adaptive_tree32), adap_s);
     }
     *out = std::move(e);
     return Status::Ok();

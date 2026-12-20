@@ -183,6 +183,28 @@ bool mg_adaptive_tree32_enabled() noexcept {
     return !env_flag_unset(kMgAdaptiveTree32Env) && env_flag_unset(kMgNoAdaptiveTree32Env);
 }
 
+uint32_t mg_adaptive_parse_knob(const char* s, uint32_t lo, uint32_t hi, uint32_t dflt) noexcept {
+    if (s == nullptr || s[0] == '\0') return dflt;
+    errno = 0;
+    char*           end = nullptr;
+    const long long v   = std::strtoll(s, &end, 10);
+    if (end == s || end == nullptr || *end != '\0') return dflt;  // empty digits / trailing garbage
+    if (errno == ERANGE) return v < 0 ? lo : hi;                  // saturated magnitude: clamp
+    if (v < static_cast<long long>(lo)) return lo;
+    if (v > static_cast<long long>(hi)) return hi;
+    return static_cast<uint32_t>(v);
+}
+
+MgAdaptiveTreeParams mg_adaptive_tree_params_from_env() noexcept {
+    MgAdaptiveTreeParams p{};
+    p.min_spine        = mg_adaptive_parse_knob(std::getenv(kMgAdapMinSpineEnv), 1u, kMgTreeMaxDraft, kMgAdaptiveMinSpine);
+    p.graft_cap        = mg_adaptive_parse_knob(std::getenv(kMgAdapGraftCapEnv), 0u, kMgAdaptiveMaxGraftCap,
+                                                kMgAdaptiveGraftCap);
+    p.exact_chain_gain = !env_flag_unset(kMgAdapExactChainEnv);
+    p.sharp_cont       = !env_flag_unset(kMgAdapSharpContEnv);
+    return p;
+}
+
 bool mg_comb31_v2_enabled() noexcept { return !env_flag_unset(kMgComb31V2Env) && env_flag_unset(kMgNoComb31V2Env); }
 
 bool mg_comb31_v2_latched() noexcept {
@@ -641,14 +663,27 @@ constexpr double   kAdaptiveC31      = 0.70;  // #3 -> #1:        S3 * p(i+1) * 
 static_assert(kAdaptiveC21 > 0.0 && kAdaptiveC21 <= 1.0 && kAdaptiveC211 > 0.0 && kAdaptiveC211 <= 1.0 &&
                   kAdaptiveC22 > 0.0 && kAdaptiveC22 <= 1.0 && kAdaptiveC31 > 0.0 && kAdaptiveC31 <= 1.0,
               "adaptive32 continuation factors in (0, 1] => child score <= parent score");
+// Wave G7b sharp_cont: the same tiers, continuations trusted more (DFlash-2 parallel block: after a #2 hit the next #1
+// token often still hits). #2 -> #1 -> #1 = 0.90 * 0.90 = 0.81 of S2.
+constexpr double kAdaptiveSharpC21  = 0.90;
+constexpr double kAdaptiveSharpC211 = 0.90;
+constexpr double kAdaptiveSharpC22  = 0.80;
+constexpr double kAdaptiveSharpC31  = 0.85;
+static_assert(kAdaptiveSharpC21 > 0.0 && kAdaptiveSharpC21 <= 1.0 && kAdaptiveSharpC211 > 0.0 &&
+                  kAdaptiveSharpC211 <= 1.0 && kAdaptiveSharpC22 > 0.0 && kAdaptiveSharpC22 <= 1.0 &&
+                  kAdaptiveSharpC31 > 0.0 && kAdaptiveSharpC31 <= 1.0,
+              "adaptive32 sharp continuation factors in (0, 1] => child score <= parent score");
 
 }  // namespace
 
 Status mg_tree_build_adaptive32(int32_t anchor, const int32_t* draft, uint32_t k, const float* probs, const int32_t* alt1,
                                 const float* alt1_probs, const int32_t* alt2, const int32_t* alt3,
                                 const MgSuffixGraft* grafts, uint32_t n_grafts, int32_t hist_pos, MgSpecTree* out,
-                                const MgTreeBuildOptions& opt) {
+                                const MgTreeBuildOptions& opt, uint32_t* out_graft_nodes) {
+    const MgAdaptiveTreeParams& P = opt.adaptive;
     if (out == nullptr) return bad("out == nullptr");
+    if (P.min_spine < 1u || P.min_spine > kMgTreeMaxDraft) return bad("adaptive.min_spine outside [1, 15]");
+    if (P.graft_cap > kMgAdaptiveMaxGraftCap) return bad("adaptive.graft_cap > 16");
     if (k > kMgTreeMaxDraft) return bad("k > 15");
     if (k > 0u && draft == nullptr) return bad("draft == nullptr with k > 0");
     if (opt.vocab == 0u) return bad("vocab == 0");
@@ -662,8 +697,12 @@ Status mg_tree_build_adaptive32(int32_t anchor, const int32_t* draft, uint32_t k
         return bad("hist_pos + depth overflows int32");
     if (opt.max_nodes < 1u + k || opt.max_nodes > kMgTreeMaxNodes) return bad("max_nodes outside [1 + k, 64]");
 
-    const uint32_t cap = opt.max_nodes;
-    const uint32_t s   = k < kMgAdaptiveMinSpine ? k : kMgAdaptiveMinSpine;
+    const uint32_t cap  = opt.max_nodes;
+    const uint32_t s    = k < P.min_spine ? k : P.min_spine;
+    const double   m21  = P.sharp_cont ? kAdaptiveSharpC21 : kAdaptiveC21;  // continuation factors (sharp_cont knob)
+    const double   m211 = P.sharp_cont ? kAdaptiveSharpC211 : kAdaptiveC211;
+    const double   m22  = P.sharp_cont ? kAdaptiveSharpC22 : kAdaptiveC22;
+    const double   m31  = P.sharp_cont ? kAdaptiveSharpC31 : kAdaptiveC31;
 
     // ---- per-depth probability model (== mg_tree_build_hybrid64)
     double p_main[kMgTreeMaxDraft] = {};
@@ -700,21 +739,24 @@ Status mg_tree_build_adaptive32(int32_t anchor, const int32_t* draft, uint32_t k
         return a != nullptr && in_vocab(a[i], opt.vocab) && a[i] != draft[i];
     };
     for (uint32_t i = 0; i < k; ++i) {
-        if (i >= s) push(surv[i], i + 1u, kAMain, i, draft[i]);
+        // exact_chain_gain: surv[i] * p_main[i] is computed exactly like the `run` that became surv[i + 1] (bitwise
+        // equal; NOT read from surv[i + 1], which does not exist for i = 14), so every hedge below this node
+        // (surv[i + 1] * a) still scores <= it. Without the knob: surv[i] (G6b).
+        if (i >= s) push(P.exact_chain_gain ? surv[i] * p_main[i] : surv[i], i + 1u, kAMain, i, draft[i]);
         if (hedge_ok(alt1, i)) {
             const double s2 = surv[i] * a2[i];
             push(s2, i + 1u, kAH2, i, alt1[i]);
             if (i + 1u < k) {
-                const double s21 = s2 * (p_main[i + 1u] * kAdaptiveC21);
+                const double s21 = s2 * (p_main[i + 1u] * m21);
                 push(s21, i + 2u, kAC21, i, draft[i + 1u]);
-                if (i + 2u < k) push(s21 * (p_main[i + 2u] * kAdaptiveC211), i + 3u, kAC211, i, draft[i + 2u]);
-                if (hedge_ok(alt1, i + 1u)) push(s2 * (a2[i + 1u] * kAdaptiveC22), i + 2u, kAC22, i, alt1[i + 1u]);
+                if (i + 2u < k) push(s21 * (p_main[i + 2u] * m211), i + 3u, kAC211, i, draft[i + 2u]);
+                if (hedge_ok(alt1, i + 1u)) push(s2 * (a2[i + 1u] * m22), i + 2u, kAC22, i, alt1[i + 1u]);
             }
         }
         if (hedge_ok(alt2, i)) {
             const double s3 = surv[i] * a3[i];
             push(s3, i + 1u, kAH3, i, alt2[i]);
-            if (i + 1u < k) push(s3 * (p_main[i + 1u] * kAdaptiveC31), i + 2u, kAC31, i, draft[i + 1u]);
+            if (i + 1u < k) push(s3 * (p_main[i + 1u] * m31), i + 2u, kAC31, i, draft[i + 1u]);
         }
         if (hedge_ok(alt3, i)) push(surv[i] * a4[i], i + 1u, kAH4, i, alt3[i]);
     }
@@ -769,7 +811,7 @@ Status mg_tree_build_adaptive32(int32_t anchor, const int32_t* draft, uint32_t k
             for (uint32_t c = 0; c < nc; ++c)
                 if (cand[c].kind == kAH2 && uint32_t(cand[c].i) < s) place(cand[c], cap);
             const uint32_t room = cap - n;
-            const uint32_t gcap = n + (room < kMgAdaptiveGraftCap ? room : kMgAdaptiveGraftCap);
+            const uint32_t gcap = n + (room < P.graft_cap ? room : P.graft_cap);
             for (uint32_t g = 0; g < n_grafts && n < gcap; ++g) {
                 const MgSuffixGraft& sg = grafts[g];
                 if (sg.ids == nullptr || sg.len == 0u || sg.match_depth < 0 || uint32_t(sg.match_depth) > k) continue;
@@ -793,8 +835,10 @@ Status mg_tree_build_adaptive32(int32_t anchor, const int32_t* draft, uint32_t k
         for (uint32_t c = 0; c < nc && n < cap; ++c) place(cand[c], cap);
         return n_graft;
     };
-    const bool want_grafts = n_grafts > 0u && cap >= kMgAdaptiveGraftMinNodes;
-    if (assemble(want_grafts) == 0u && want_grafts) assemble(false);  // no graft node landed => the no-graft tree
+    // graft_cap == 0 would land no graft node anyway (=> the no-graft tree): skip the graft pass outright.
+    const bool want_grafts = n_grafts > 0u && P.graft_cap > 0u && cap >= kMgAdaptiveGraftMinNodes;
+    const uint32_t n_graft = assemble(want_grafts);  // assemble(false) == 0
+    if (want_grafts && n_graft == 0u) assemble(false);  // no graft node landed => the no-graft tree
 
     uint32_t md = 0;
     for (uint32_t c = 0; c < n; ++c) md = std::max<uint32_t>(md, uint32_t(t.depth[c]));
@@ -803,6 +847,7 @@ Status mg_tree_build_adaptive32(int32_t anchor, const int32_t* draft, uint32_t k
     t.n_alt     = n - 1u - md;
     finish_tree(&t, n);
     *out = t;
+    if (out_graft_nodes != nullptr) *out_graft_nodes = n_graft;
     return Status::Ok();
 }
 

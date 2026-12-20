@@ -49,7 +49,8 @@
 // priority queue over the deep #1 chain AND every hedge / continuation tier (#2, #2 -> #1, #2 -> #1 -> #1, #2 -> #2, #3,
 // #3 -> #1, #4), so confident steps spend the budget on a depth-15 chain while uncertain steps trade the low-survival
 // deep chain for shallow branches (tree.k may be < k). <= 6 suffix-graft nodes. Opt-in STATOR_MG_ADAPTIVE_TREE32=1;
-// kill switch STATOR_NO_MG_ADAPTIVE_TREE32=1 wins (contract at the builder below).
+// kill switch STATOR_NO_MG_ADAPTIVE_TREE32=1 wins (contract at the builder below). Wave G7b init-time knobs
+// (MgAdaptiveTreeParams: spine length, graft cap, exact chain gain, sharp continuations; defaults == G6b).
 //
 // Verify pass (ONE target forward over the n_nodes tree rows):
 //   * every tree row r is a query at absolute position node_pos[r]; its keys are the committed history (SWA ring /
@@ -137,6 +138,25 @@ static_assert(1u + kMgAdaptiveMinSpine + kMgAdaptiveMinSpine + kMgAdaptiveGraftC
                   kMgAdaptiveMinSpine <= kMgTreeMaxDraft,
               "adaptive32: anchor + spine + core #2 hedges + every graft slot fit the smallest graft budget");
 
+// adaptive32 tuning knobs (Wave G7b; MgTreeBuildOptions::adaptive, read by mg_tree_build_adaptive32 only). The engine
+// latches them ONCE in create() (mg_adaptive_tree_params_from_env) and cross-checks them between the TP ranks; the
+// builder never reads the environment. Defaults == the Wave G6b tree bit for bit.
+inline constexpr uint32_t    kMgAdaptiveMaxGraftCap = 16;  // graft_cap range [0, 16]
+inline constexpr const char* kMgAdapMinSpineEnv     = "STATOR_MG_ADAP_MIN_SPINE";    // min_spine, [1, 15] (default 4)
+inline constexpr const char* kMgAdapGraftCapEnv     = "STATOR_MG_ADAP_GRAFT_CAP";    // graft_cap, [0, 16] (default 6)
+inline constexpr const char* kMgAdapExactChainEnv   = "STATOR_MG_ADAP_EXACT_CHAIN";  // exact_chain_gain (default off)
+inline constexpr const char* kMgAdapSharpContEnv    = "STATOR_MG_ADAP_SHARP_CONT";   // sharp_cont (default off)
+static_assert(kMgAdaptiveGraftCap <= kMgAdaptiveMaxGraftCap && kMgAdaptiveMinSpine >= 1u, "adaptive32 knob defaults");
+
+struct MgAdaptiveTreeParams {
+    uint32_t min_spine        = kMgAdaptiveMinSpine;  // #1 spine length (always placed), [1, 15]
+    uint32_t graft_cap        = kMgAdaptiveGraftCap;  // new graft nodes per tree, [0, 16] (0 => grafts off)
+    bool     exact_chain_gain = false;  // deep chain draft[i] scored surv(i) * p(i) (its OWN acceptance probability)
+                                        // instead of surv(i) (the probability of reaching it)
+    bool     sharp_cont       = false;  // continuation factors #2->#1 / #2->#1->#1 (vs S21) / #2->#2 / #3->#1:
+                                        // 0.90 / 0.90 / 0.80 / 0.85 instead of 0.75 / 0.80 / 0.65 / 0.70
+};
+
 static_assert(1u + 2u * kMgTreeMaxDraft <= kMgTreeMaxNodes, "anchor + full main chain + one alt per depth fits R");
 static_assert(1u + kMgTreeMaxDraft + kMgTreeMaxDraft + (kMgTreeMaxDraft - 1u) + kMgTreeMaxDraft <= kMgTreeMaxNodes,
               "comb64: anchor + chain + #2 hedges + depth-2 continuations + #3 hedges fits R");
@@ -177,6 +197,19 @@ bool mg_hybrid_tree_v2_enabled() noexcept;
 // environment on every call: the engine latches it ONCE in create() (tp_check_peer word 9 bit 25); the builder itself
 // never reads the environment.
 bool mg_adaptive_tree32_enabled() noexcept;
+
+// adaptive32 knob parser (pure, no environment): s as a plain decimal integer (optional sign, whole string consumed),
+// clamped to [lo, hi] (negative / underflow => lo, overflow => hi); s == nullptr / "" / non-numeric / trailing garbage
+// => dflt. Requires lo <= dflt <= hi.
+uint32_t mg_adaptive_parse_knob(const char* s, uint32_t lo, uint32_t hi, uint32_t dflt) noexcept;
+
+// adaptive32 knobs from the environment (Wave G7b; reads it on every call — the engine latches the result ONCE in
+// create() when adaptive_tree32 is on, tp_check_peer word 10):
+//   min_spine        = mg_adaptive_parse_knob(STATOR_MG_ADAP_MIN_SPINE, 1, 15, 4)
+//   graft_cap        = mg_adaptive_parse_knob(STATOR_MG_ADAP_GRAFT_CAP, 0, 16, 6)
+//   exact_chain_gain = STATOR_MG_ADAP_EXACT_CHAIN set to a value other than "" / "0"
+//   sharp_cont       = STATOR_MG_ADAP_SHARP_CONT set to a value other than "" / "0"
+MgAdaptiveTreeParams mg_adaptive_tree_params_from_env() noexcept;
 
 // Smart-tree / comb tree node budget: STATOR_MG_TREE_NODES as a plain decimal integer (optional sign, whole string
 // consumed), clamped to [1, kMgTreeMaxNodes]; unset / empty / non-numeric => kMgTreeDefaultNodes (31: flat #1 + #2
@@ -220,6 +253,7 @@ struct MgTreeBuildOptions {
     float    min_alt_prob = 0.0f;             // with alt_probs: alt i kept iff alt_probs[i] >= min_alt_prob (NaN drops)
     int8_t   comb31_v2    = -1;  // mg_tree_build_comb64 only (hybrid_v2 forces v2): < 0 => mg_comb31_v2_latched(),
                                  // 0 => v1 layout, > 0 => v2
+    MgAdaptiveTreeParams adaptive{};  // mg_tree_build_adaptive32 only (Wave G7b knobs; defaults == Wave G6b)
 };
 
 struct MgSpecTree {
@@ -373,37 +407,44 @@ Status mg_tree_build_hybrid_v2(int32_t anchor, const int32_t* draft, uint32_t k,
 // as mg_tree_build_hybrid64 ([k] each, nullptr / NaN => prior, clamped to [0, 1]), grafts as mg_tree_build_hybrid_v2.
 // Per-depth model (== hybrid64), i = 0 .. k - 1: p(i) = probs[i] (prior 0.78), surv(0) = 1, surv(i) = surv(i-1) * p(i-1),
 // miss = 1 - p(i), a2(i) = alt1_probs[i] (prior 0.5 * miss), rem = max(miss - a2(i), 0.25 * miss), a3(i) = 0.5 * rem,
-// a4(i) = 0.25 * rem. s = min(k, kMgAdaptiveMinSpine); chain(i) = the node of draft[i - 1] (chain(0) = the anchor).
+// a4(i) = 0.25 * rem. Knobs (Wave G7b) P = opt.adaptive (defaults == Wave G6b): s = min(k, P.min_spine); chain(i) =
+// the node of draft[i - 1] (chain(0) = the anchor); continuation factors (c21, c211, c22, c31) = (0.75, 0.80, 0.65, 0.70),
+// P.sharp_cont => (0.90, 0.90, 0.80, 0.85) (all <= 1; #2 -> #1 -> #1 = 0.60 / 0.81 of S2); gain(i) = surv(i), with
+// P.exact_chain_gain => surv(i) * p(i) (== surv(i + 1): the probability that draft[i] itself is accepted).
 //   1. node 0 = anchor, nodes 1 .. s = the #1 spine draft[0 .. s-1] (parent i, depth i + 1) — always placed.
 //   2. candidates (id in [0, vocab), hedges != draft[i], score > 0):
-//        #1 deep chain   draft[i]       i = s .. k-1   parent chain(i)        score surv(i)
+//        #1 deep chain   draft[i]       i = s .. k-1   parent chain(i)        score gain(i)
 //        #2 hedge        alt1[i]        i < k          parent chain(i)        S2 = surv(i) * a2(i)
-//        #2 -> #1        draft[i + 1]   i + 1 < k      parent #2 hedge i      S21 = S2 * p(i+1) * 0.75
-//        #2 -> #1 -> #1  draft[i + 2]   i + 2 < k      parent #2 -> #1 of i   S21 * p(i+2) * 0.8  (= ... * 0.60 vs S2)
-//        #2 -> #2        alt1[i + 1]    i + 1 < k      parent #2 hedge i      S2 * a2(i+1) * 0.65 (alt1[i+1] != draft[i+1])
+//        #2 -> #1        draft[i + 1]   i + 1 < k      parent #2 hedge i      S21 = S2 * p(i+1) * c21
+//        #2 -> #1 -> #1  draft[i + 2]   i + 2 < k      parent #2 -> #1 of i   S21 * p(i+2) * c211
+//        #2 -> #2        alt1[i + 1]    i + 1 < k      parent #2 hedge i      S2 * a2(i+1) * c22 (alt1[i+1] != draft[i+1])
 //        #3 hedge        alt2[i]        i < k          parent chain(i)        S3 = surv(i) * a3(i)
-//        #3 -> #1        draft[i + 1]   i + 1 < k      parent #3 hedge i      S3 * p(i+1) * 0.70
+//        #3 -> #1        draft[i + 1]   i + 1 < k      parent #3 hedge i      S3 * p(i+1) * c31
 //        #4 hedge        alt3[i]        i < k          parent chain(i)        surv(i) * a4(i)
 //      ranked by score (descending; ties: shallower depth, then the tier order above, then lower i). Every child's score
-//      is its parent's score times a factor in [0, 1] and it sits one level deeper => every parent ranks first.
-//   3. grafts (n_grafts > 0 AND opt.max_nodes >= kMgAdaptiveGraftMinNodes only): first the core = the #2 hedge
-//      candidates i < s in rank order; then grafts g = 0 .. n_grafts - 1 below chain(match_depth) (skipped: ids ==
-//      nullptr, len == 0, match_depth outside [0, k] or deeper than the spine): each id either follows the existing child
-//      with that token (no slot used) or becomes a new node (alt_of -1, prob 1.0f) while fewer than
-//      min(kMgAdaptiveGraftCap, max_nodes - n_core) new nodes were added and the current node's depth < 15; a graft stops
-//      at its first out-of-vocab id or when no new node may be added. No graft node added => the n_grafts == 0 tree, bit
-//      for bit.
+//      is its parent's score times a factor in [0, 1] and it sits one level deeper => every parent ranks first (also
+//      with exact_chain_gain: chain(i)'s own score is either 1 (anchor / spine) or gain(i - 1), and gain(i - 1) ==
+//      surv(i) bitwise, so a hedge surv(i) * a(i) <= it, and the chain child gain(i) = surv(i) * p(i) <= it).
+//   3. grafts (n_grafts > 0 AND P.graft_cap > 0 AND opt.max_nodes >= kMgAdaptiveGraftMinNodes only): first the core =
+//      the #2 hedge candidates i < s in rank order; then grafts g = 0 .. n_grafts - 1 below chain(match_depth) (skipped:
+//      ids == nullptr, len == 0, match_depth outside [0, k] or deeper than the spine): each id either follows the existing
+//      child with that token (no slot used) or becomes a new node (alt_of -1, prob 1.0f) while fewer than
+//      min(P.graft_cap, max_nodes - n_core) new nodes were added and the current node's depth < 15; a graft stops at its
+//      first out-of-vocab id or when no new node may be added. No graft node added => the n_grafts == 0 tree, bit for
+//      bit.
 //   4. the ranked candidates fill nodes up to opt.max_nodes. A candidate whose parent was never placed is skipped; one
 //      whose token already hangs below its parent (an earlier tier / a graft node) ADOPTS that node (no slot used, its
 //      continuations hang below it).
 // Output: strictly topological, unique siblings, depth <= 15, k == max_depth == the deepest node's depth (may be < k
 // when the queue prefers shallow branches, > k when a graft extends a short chain), n_alt == n_nodes - 1 - k, alt_of = i
 // for #2 / #3 / #4 hedges (-1 else), prob = the candidate score (1.0f for the anchor, spine and graft nodes).
-// InvalidArgument (out untouched) on the mg_tree_build_hybrid_v2 conditions.
+// out_graft_nodes (optional): the number of NEW graft nodes in the returned tree (0 when none landed); untouched on error.
+// InvalidArgument (out / out_graft_nodes untouched) on the mg_tree_build_hybrid_v2 conditions plus P.min_spine outside
+// [1, 15] and P.graft_cap > 16.
 Status mg_tree_build_adaptive32(int32_t anchor, const int32_t* draft, uint32_t k, const float* probs, const int32_t* alt1,
                                 const float* alt1_probs, const int32_t* alt2, const int32_t* alt3,
                                 const MgSuffixGraft* grafts, uint32_t n_grafts, int32_t hist_pos, MgSpecTree* out,
-                                const MgTreeBuildOptions& opt = {});
+                                const MgTreeBuildOptions& opt = {}, uint32_t* out_graft_nodes = nullptr);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Exact T = 0 greedy acceptance
