@@ -70,13 +70,13 @@
 //                           chain's step order are unchanged => bits unchanged. Per-launcher gate: w4f_m32_2cta().
 // ---------------------------------------------------------------------------------------------------------------------
 #ifndef MG_W4F_L2_EVICT_FIRST
-#define MG_W4F_L2_EVICT_FIRST 1
+#define MG_W4F_L2_EVICT_FIRST 0
 #endif
 #ifndef MG_W4F_L2_256B
-#define MG_W4F_L2_256B 1
+#define MG_W4F_L2_256B 0
 #endif
 #ifndef MG_W4F_VOLATILE
-#define MG_W4F_VOLATILE 0
+#define MG_W4F_VOLATILE 1
 #endif
 #ifndef MG_W4F_SCALE_STREAM
 #define MG_W4F_SCALE_STREAM 0
