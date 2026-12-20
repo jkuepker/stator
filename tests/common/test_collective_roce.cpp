@@ -31,7 +31,9 @@
 // 16 B wire unit written once, no un-gathered s_tail word reaches the wire) and the Wave G5c pipelined-R3
 // RoceSendTracker (out-of-order CQEs across HCAs / seqs, open-seq protection, window, 2^32 wrap, plus a randomized
 // proxy / NIC / GPU model check that no slot is re-staged while its previous seq's RDMA send is in flight, for lag
-// 0 / 1 / 2); STATOR_NO_ROCE_R3_PIPE parsing and r3_pipe() == false on loopback.
+// 0 / 1 / 2); STATOR_NO_ROCE_R3_PIPE parsing and r3_pipe() == false on loopback. Section 1d (host only): the Wave G9b
+// RDMA control slot ring (RoceCtlSlot layout, randomized two-rank slot-reuse model, write image), with
+// STATOR_NO_ROCE_RDMA_CTL parsing in section 1 and the TcpControl::peer_signaled liveness probe in section 3.
 
 #include "cuda/collective_roce.hpp"
 #include "cuda/cuda_internal.hpp"
@@ -98,6 +100,19 @@ static_assert(roce::kRoceMaxHcas == 4 && roce::kRoceMinStaging == 16 * kKiB && r
 static_assert(roce::kRoceDefaultStaging / roce::kRoceSlots == 4 * kMiB && roce::kRoceDefaultStaging <= 32 * kMiB,
               "default: 4 x 4 MiB slots, OOM-safe");
 static_assert(roce::kRoceFastMinBytes == 64 * kKiB && roce::kRoceMaxCtas == 48, "v24 thresholds");
+// Wave G9b RDMA control slot: 65 cache lines, head first / tail last 8 B of the 4136 B write, 2-slot ring.
+static_assert(sizeof(roce::RoceCtlSlot) == 4160 && alignof(roce::RoceCtlSlot) == 64 &&
+                  sizeof(roce::RoceCtlSlot) % 64 == 0, "RoceCtlSlot: whole cache lines");
+static_assert(offsetof(roce::RoceCtlSlot, head_seq) == 0 && offsetof(roce::RoceCtlSlot, payload) == 32 &&
+                  offsetof(roce::RoceCtlSlot, tail_seq) == 32 + roce::kRoceCtlSmallMax &&
+                  roce::kRoceCtlWriteBytes == offsetof(roce::RoceCtlSlot, tail_seq) + 8 &&
+                  roce::kRoceCtlWriteBytes == 4136 && roce::kRoceCtlWriteBytes <= sizeof(roce::RoceCtlSlot),
+              "RoceCtlSlot wire layout");
+static_assert(roce::kRoceCtlSlots == 2 && roce::kRoceCtlSmallMax == 4096, "Wave G9b control ring");
+static_assert(roce::rdma_ctl_eligible(0, 0) && roce::rdma_ctl_eligible(4096, 4096) &&
+                  roce::rdma_ctl_eligible(4096, 0) && !roce::rdma_ctl_eligible(4097, 0) &&
+                  !roce::rdma_ctl_eligible(0, 4097),
+              "RDMA control routing: both payloads <= 4 KiB");
 
 // Scoped environment override (restores the previous value).
 class EnvGuard {
@@ -417,6 +432,17 @@ void test_pure_helpers() {
         ::setenv("STATOR_NO_ROCE_R3_PIPE", "", 1);
         CHECK(roce::roce_r3_pipe_enabled());
     }
+    // Wave G9b STATOR_NO_ROCE_RDMA_CTL (read once at create; the helper itself reads the env on every call).
+    {
+        EnvGuard g("STATOR_NO_ROCE_RDMA_CTL", nullptr);
+        CHECK(roce::roce_rdma_ctl_enabled());
+        ::setenv("STATOR_NO_ROCE_RDMA_CTL", "1", 1);
+        CHECK(!roce::roce_rdma_ctl_enabled());
+        ::setenv("STATOR_NO_ROCE_RDMA_CTL", "0", 1);
+        CHECK(roce::roce_rdma_ctl_enabled());
+        ::setenv("STATOR_NO_ROCE_RDMA_CTL", "", 1);
+        CHECK(roce::roce_rdma_ctl_enabled());
+    }
     {
         EnvGuard a("STATOR_ROCE_STAGING_BYTES", "65536");
         EnvGuard b("STATOR_ROCE_TIMEOUT_MS", "1234");
@@ -661,6 +687,89 @@ void test_r3_send_tracker() {
     std::printf("  -> PASS\n");
 }
 
+// Wave G9b: the RDMA control QP's 2-slot ring. A randomized two-rank model of rdma_ctl_sendrecv (post the write of seq
+// k into the peer's slot k & 1 -> the write lands at any later point -> the call returns once its own write's CQE was
+// reaped (= landed) AND the peer's frame k is in the local slot) checks that a landing write only ever overwrites a slot
+// the peer has already consumed (k - 2) and that a rank never sees a frame newer than the one it waits for. Plus the
+// byte image of one slot write: kRoceCtlWriteBytes copies head .. tail and nothing past it.
+void test_rdma_ctl_slots() {
+    std::printf("[TEST 1d] Wave G9b RDMA control slot ring (2 slots, randomized two-rank model, write image)...\n");
+    uint32_t x = 0x9B9Bu;
+    const auto next = [&x]() {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        return x;
+    };
+    struct Rank {
+        uint64_t seq      = 0;      // current call
+        bool     posted   = false;  // inside call `seq`
+        bool     landed   = false;  // own write of `seq` landed at the peer (send CQE available)
+        uint64_t consumed = 0;      // last frame copied out of the local recv slots
+        uint64_t tail[roce::kRoceCtlSlots] = {};
+    };
+    constexpr uint64_t kCalls = 300;
+    for (int trial = 0; trial < 200; ++trial) {
+        Rank R[2];
+        for (;;) {
+            int acts[6];
+            int na = 0;
+            for (int r = 0; r < 2; ++r) {
+                const Rank& m = R[r];
+                if (!m.posted && m.seq < kCalls) acts[na++] = r * 3 + 0;                     // post the next seq
+                if (m.posted && !m.landed) acts[na++] = r * 3 + 1;                           // the write lands
+                if (m.posted && m.landed && m.tail[m.seq & 1u] == m.seq) acts[na++] = r * 3 + 2;  // return
+            }
+            if (na == 0) break;
+            const int a = acts[next() % static_cast<uint32_t>(na)];
+            Rank&     m = R[a / 3];
+            Rank&     p = R[1 - a / 3];
+            switch (a % 3) {
+            case 0:
+                ++m.seq;
+                m.posted = true;
+                m.landed = false;
+                break;
+            case 1: {
+                const uint32_t s = static_cast<uint32_t>(m.seq & 1u);
+                CHECK(p.tail[s] + 2 == m.seq || (m.seq <= 2 && p.tail[s] == 0));  // overwrites only frame k - 2
+                CHECK(p.consumed + 2 >= m.seq);                                    // ... which the peer consumed
+                p.tail[s] = m.seq;
+                m.landed  = true;
+                break;
+            }
+            default:
+                CHECK(m.consumed + 1 == m.seq);
+                m.consumed = m.seq;
+                m.posted   = false;
+                break;
+            }
+            for (const Rank& q : R) CHECK(q.tail[0] <= q.seq + 1 && q.tail[1] <= q.seq + 1);  // peer <= 1 call ahead
+        }
+        CHECK(R[0].seq == kCalls && R[1].seq == kCalls && R[0].consumed == kCalls && R[1].consumed == kCalls);
+    }
+    // Byte image: the write covers [head_seq, tail_seq] exactly; the padding past it is never transferred.
+    {
+        roce::RoceCtlSlot src{};  // stack (alignas(64) locals: no aligned operator new needed)
+        roce::RoceCtlSlot dst;
+        std::memset(static_cast<void*>(&dst), 0xEE, sizeof(dst));
+        src.head_seq   = 7;
+        src.magic      = 0x434F5253u;
+        src.tag        = 0x42415252u;
+        src.aux        = 3;
+        src.bytes      = 3;
+        src.payload[0] = 1;
+        src.payload[1] = 2;
+        src.payload[2] = 3;
+        src.tail_seq   = 7;
+        std::memcpy(static_cast<void*>(&dst), &src, static_cast<size_t>(roce::kRoceCtlWriteBytes));
+        CHECK(dst.head_seq == 7 && dst.tail_seq == 7 && dst.bytes == 3 && dst.payload[2] == 3);
+        const uint8_t* pad = reinterpret_cast<const uint8_t*>(&dst) + roce::kRoceCtlWriteBytes;
+        for (size_t i = 0; i < sizeof(roce::RoceCtlSlot) - roce::kRoceCtlWriteBytes; ++i) CHECK(pad[i] == 0xEE);
+    }
+    std::printf("  -> PASS\n");
+}
+
 // ================================================================================================
 // 2. Config validation + rollback + non-IB contract
 // ================================================================================================
@@ -785,6 +894,12 @@ void test_tcp_control() {
     CHECK_OK(rs[0]);
     CHECK_OK(rs[1]);
     CHECK(ctl[0].connected() && ctl[1].connected());
+    // Wave G9b liveness probe: nothing pending after a completed exchange; a closed socket always reports.
+    CHECK(!ctl[0].peer_signaled() && !ctl[1].peer_signaled());
+    {
+        roce::TcpControl idle;
+        CHECK(idle.peer_signaled());
+    }
 
     for (int i = 0; i < 5; ++i) {
         on_both([&](int r) { CHECK_OK(ctl[r].barrier(5000)); });
@@ -845,6 +960,7 @@ void test_tcp_control() {
             CHECK(in[0] == out[1] && in[1] == out[0]);
         }
         CHECK(ctl[0].connected() && ctl[1].connected());
+        CHECK(!ctl[0].peer_signaled() && !ctl[1].peer_signaled());  // staged reads never left bytes behind
     }
     // Small-frame error paths (each on a fresh connection: a mismatch drops it). Codes are those of the two-step path:
     // tag -> FormatError, aux / payload size -> InvalidArgument, on BOTH ranks, then both sides are disconnected.
@@ -907,8 +1023,33 @@ void test_tcp_control() {
         const uint16_t   p2 = free_tcp_port();
         roce::TcpControl c2[2];
         on_both([&](int r) { CHECK_OK(c2[r].rendezvous(r, "127.0.0.1", p2, 10000)); });
+        CHECK(!c2[0].peer_signaled());
         c2[1].close();
+        // Wave G9b: the peer's close is visible to the liveness probe (what an RDMA control wait polls) within a
+        // bounded time, without consuming anything.
+        const auto t0 = std::chrono::steady_clock::now();
+        while (!c2[0].peer_signaled()) {
+            CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(c2[0].connected());
         CHECK(!c2[0].barrier(5000).ok());
+    }
+    // A pending peer frame (the peer moved on / sent its Bye while this side waits elsewhere) is signaled as well.
+    {
+        const uint16_t   p3 = free_tcp_port();
+        roce::TcpControl c3[2];
+        on_both([&](int r) { CHECK_OK(c3[r].rendezvous(r, "127.0.0.1", p3, 10000)); });
+        Status     st1;
+        std::thread t([&] { st1 = c3[1].barrier(2000); });  // its frame reaches c3[0] unanswered
+        const auto t0 = std::chrono::steady_clock::now();
+        while (!c3[0].peer_signaled()) {
+            CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK_OK(c3[0].barrier(5000));  // the probe consumed nothing: the frame is still there to match
+        t.join();
+        CHECK_OK(st1);
     }
     std::printf("  -> PASS\n");
 }
@@ -3029,6 +3170,7 @@ int main() {
     test_pure_helpers();
     test_fp8_stage_ctas();
     test_r3_send_tracker();
+    test_rdma_ctl_slots();
     test_config_validation();
     test_tcp_control();
     test_loopback_control();
