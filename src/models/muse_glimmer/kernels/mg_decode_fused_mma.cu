@@ -64,13 +64,13 @@
 #define MG_W4F_L2_EVICT_FIRST 1
 #endif
 #ifndef MG_W4F_L2_256B
-#define MG_W4F_L2_256B 0
+#define MG_W4F_L2_256B 1
 #endif
 #ifndef MG_W4F_VOLATILE
 #define MG_W4F_VOLATILE 0
 #endif
 #ifndef MG_W4F_SCALE_STREAM
-#define MG_W4F_SCALE_STREAM 1
+#define MG_W4F_SCALE_STREAM 0
 #endif
 #ifndef MG_W4F_M32_P2_DEPTH
 #define MG_W4F_M32_P2_DEPTH 2
@@ -212,6 +212,7 @@ __device__ __forceinline__ void w4_decode8(uint32_t w, uint32_t s2, uint32_t* o)
 // L2 cache policy "evict first, whole access" (createpolicy: f32 immediate fraction). Plain asm with no inputs: a
 // warp-uniform constant the compiler may CSE / hoist; it should fold into the LDG's uniform-register memory
 // descriptor, but if ptxas keeps it in 2 GPRs instead, the 255-register kM32 kP = 2 kernels spill first (LOCAL audit).
+#if MG_W4F_L2_EVICT_FIRST
 __device__ __forceinline__ uint64_t w4_l2_evict_first() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint64_t pol;
@@ -221,6 +222,7 @@ __device__ __forceinline__ uint64_t w4_l2_evict_first() {
     return 0u;
 #endif
 }
+#endif
 
 // Streaming 16-byte weight load (read once: no L1 allocation, L1 stays with the re-read activations; L2 evict_first
 // so the stream does not flush x / KV from the shared L2). MG_W4F_L2_EVICT_FIRST=0 MG_W4F_L2_256B=0 MG_W4F_VOLATILE=1
