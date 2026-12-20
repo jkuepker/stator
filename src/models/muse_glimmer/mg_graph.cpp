@@ -301,6 +301,13 @@ struct TreeIn {
 };
 static_assert(std::is_trivially_copyable_v<TreeIn> && offsetof(TreeIn, tree) == 2u * sizeof(kn::MgStepMetaDev),
               "TreeIn is a POD");
+// Wave G10c: pinned TreeIn staging ring (md.tree = kTreePinSlots slots of kTreePinStride bytes). upload_tree takes the
+// next slot instead of synchronizing the stream before rewriting a single pinned block (see upload_tree for why 8 slots
+// can never alias an in-flight H2D).
+inline constexpr uint32_t kTreePinSlots  = 8u;
+inline constexpr uint64_t kTreePinStride = (uint64_t(sizeof(TreeIn)) + 63u) & ~uint64_t{63u};
+static_assert(kTreePinStride >= sizeof(TreeIn) && kTreePinStride % 64u == 0u && kTreePinStride % alignof(TreeIn) == 0u,
+              "64 B-aligned TreeIn slots");
 
 enum class Head : uint8_t { None = 0, Greedy = 1, Logits = 2 };
 
@@ -780,6 +787,7 @@ struct MuseGlimmerEngine::Impl {
     MgAdaptiveTreeParams adap{};  // => MgTreeBuildOptions::adaptive of every adaptive32 build
     uint32_t tree_nodes          = kTreeRows;  // tree node budget (STATOR_MG_TREE_NODES, [1, 64]; buffers keep kTreeRows)
     uint32_t xrows               = kRows;  // exact-pass row capacity: kTreeRows with tree_verify, else kRows
+    uint32_t tree_pin_slot       = 0u;     // next md.tree ring slot (upload_tree; wraps mod kTreePinSlots)
     uint64_t graph_captures = 0, graph_launches = 0;
     // STATOR_MG_PROFILE accumulators (ms; reset after every summary line).
     struct Prof {
@@ -815,7 +823,7 @@ struct MuseGlimmerEngine::Impl {
     } sc;
     struct Pinned {
         CudaBuffer step, pids, am, logits, sample_out;
-        CudaBuffer tree;      // TreeIn staging (tree_verify)
+        CudaBuffer tree;      // TreeIn staging ring: kTreePinSlots x kTreePinStride (tree_verify)
         CudaBuffer lin_tree;  // MgTreeMetaDev staging (tree_attn_mma)
         CudaBuffer dprobs;  // DFlash-2 Mode B one-hot draft distributions [kMaxTokensPerStep - 1][V] F32
     } md;
@@ -961,7 +969,7 @@ struct MuseGlimmerEngine::Impl {
             MGE_TRY(alloc(uint64_t(mc.num_full_layers) * kTreeRows * KDl * 2u, &sc.spec_fk));
             MGE_TRY(alloc(uint64_t(mc.num_full_layers) * kTreeRows * KDl * 2u, &sc.spec_fv));
             MGE_TRY(alloc(sizeof(TreeIn), &sc.tree));
-            MGE_TRY(alloc_pinned(sizeof(TreeIn), &md.tree));
+            MGE_TRY(alloc_pinned(uint64_t(kTreePinSlots) * kTreePinStride, &md.tree));  // ring (upload_tree)
         }
         if (tree_attn_mma) {  // 256 B-aligned device block (>= the 8 B MgTreeMetaDev alignment)
             MGE_TRY(alloc(sizeof(MgTreeMetaDev), &sc.lin_tree));
@@ -1920,26 +1928,28 @@ struct MuseGlimmerEngine::Impl {
     // single mg_tree_qk_norm_rope_exact (D3d) takes node_pos for all R <= 64 rows from the tree metadata.
     const MgTreeMetaDev* tree_meta() const noexcept { return dptr<const MgTreeMetaDev>(sc.tree, offsetof(TreeIn, tree)); }
 
-    // Stages the TreeIn block (acc != nullptr: the accepted path as n_commit / commit_nodes) and uploads it with ONE
-    // async H2D (fixed device address => graph replay == eager).
+    // Stages the tree metadata (acc != nullptr: the accepted path as n_commit / commit_nodes) and uploads it with ONE
+    // async H2D into sc.tree's `tree` member (fixed device address => graph replay == eager).
+    // Wave G10c: NO stream synchronize. Each call stages into the next of kTreePinSlots (8) pinned slots, so a slot is
+    // rewritten only 8 calls (= 4 spec steps: <= 1 verify + 1 commit upload per step) after its previous H2D was
+    // enqueued. Every rank host-blocks at least once per step on work stream-ordered AFTER that step's uploads:
+    //   * rank 0 / TP = 1: read_greedy (and, for drafter proposals, propose) synchronize the stream every step; the
+    //     sampling path synchronizes after verify;
+    //   * TP = 2 rank 1: bcast_outcome(step N) returns only once rank 0's read_greedy has seen the head all-gather that
+    //     rank 1's verify N feeds, i.e. rank 1's GPU has executed past verify N and therefore past every earlier H2D on
+    //     its main stream M (the commit_overlap aux stream A only reads the DEVICE sc.tree, after kEvCFork on M).
+    // So at most 2 uploads are ever un-retired => a slot is never rewritten while its H2D is in flight. Device-side
+    // ordering of sc.tree itself is unchanged (all H2Ds on M; join_tree_commit orders A's reads before the next H2D).
+    // TreeIn::half[] is neither staged nor uploaded any more: nothing reads sc.tree below offsetof(TreeIn, tree)
+    // (tree_meta() / enqueue_tree_verify's ids are the only device readers), which also shrinks the H2D.
     Status upload_tree(const MgSpecTree& t, const MgTreeAccept* acc) {
-        MGE_TRY(stream->synchronize());  // the pinned block is rewritten below
-        TreeIn* ti = host<TreeIn>(md.tree);
-        std::memset(ti, 0, sizeof(TreeIn));
-        for (uint32_t hf = 0; hf < 2u; ++hf) {
-            kn::MgStepMetaDev& sm = ti->half[hf];
-            sm.hist_len = t.hist_pos;
-            sm.n_commit = 0;
-            for (uint32_t r = 0; r < kRows; ++r) {
-                const uint32_t node = hf * kRows + r;
-                const bool     live = node < t.n_nodes;
-                sm.pos[r]    = live ? t.meta.node_pos[node] : -1;
-                sm.kv_len[r] = live ? t.meta.node_pos[node] + 1 : 0;
-            }
-        }
+        static_assert(kTreePinSlots >= 4u, "unsynchronized upload_tree needs >= 2 steps x 2 uploads of slots");
+        TreeIn* const ti = reinterpret_cast<TreeIn*>(static_cast<uint8_t*>(md.tree.host_ptr) +
+                                                     uint64_t(tree_pin_slot++ % kTreePinSlots) * kTreePinStride);
         ti->tree = t.meta;
         if (acc != nullptr) mg_tree_meta_set_commit(&ti->tree, *acc);
-        return stream->copy_h2d_async(sc.tree.view(0, sizeof(TreeIn)), ti, sizeof(TreeIn));
+        return stream->copy_h2d_async(sc.tree.view(offsetof(TreeIn, tree), sizeof(MgTreeMetaDev)), &ti->tree,
+                                      sizeof(MgTreeMetaDev));
     }
 
     // ONE target pass over the R tree rows (order: kernels/mg_tree_attn_exact.hpp):
@@ -2948,8 +2958,10 @@ struct MuseGlimmerEngine::Impl {
         }
         // Rank 1, T = 0 (Wave G8a): no host sync before adopting the outcome. Rank 0's read_greedy synchronizes on the
         // head all-gather this rank's verify feeds, and everything rank 1 enqueues next (tree commit / tap compaction /
-        // drafter ingest) is stream-ordered after its verify; upload_tree / upload_step synchronize before rewriting
-        // their pinned blocks. Device faults surface at this rank's next synchronize.
+        // drafter ingest) is stream-ordered after its verify; upload_step synchronizes before rewriting its pinned
+        // block, while upload_tree (Wave G10c) rotates an 8-slot pinned ring instead — this bcast returning bounds
+        // rank 1's un-retired TreeIn uploads to 2 (see upload_tree). Device faults surface at this rank's next
+        // synchronize.
         MGE_TRY(bcast_outcome(&ow, wide));
         MGE_TRY(os);
         if (ow.magic != kTpMagic || ow.n == 0u || ow.n > kd + 1u || ow.n > kMgTreeMaxEmit || ow.aux + 1u != ow.n) {

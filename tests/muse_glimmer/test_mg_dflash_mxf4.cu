@@ -8,7 +8,8 @@
 //     codes 0x00..0x7E, all-zero tensor, non-finite detection, row-split invariance (threads give identical bytes);
 //   * suffix: STATOR_MG_SUFFIX_MAX_K parsing; suffix_lookup_multi == an independent brute-force reference on random
 //     planted-repeat histories (order, distinctness, bounds); suffix_propose_ext keeps k / ids of suffix_propose and
-//     the ext prefix invariant.
+//     the ext prefix invariant; scan-window boundary (kSuffixScanWindow = 4096 default: an occurrence ending at
+//     N - 1 - window is found, one ending a token earlier is not — lookup, multi and ext alike).
 // GPU section (exit 77 when no CUDA device / device < sm_120, after the CPU section):
 //   * quantizer BITWISE == mg_nvfp4_prefill_mxf4_quant_rows per (row, k-tile, term) incl. edge rows; padded rows zero;
 //   * mg_df_mxf4_linear cfg 0 BITWISE == mg_nvfp4_prefill_mxf4_gemm (F32 + BF16); cfgs 1 / 2 == cfg 0 within the
@@ -21,12 +22,14 @@
 //     tied (fast-reject threshold), Inf row, vocab_offset, half-empty subtile pairs, idle warps, G <= 64 and two-level
 //     merge); overlap vs mg_df_lm_head_top16_mma;
 //   * device weight quantizer BITWISE == host; argument guards (nothing written); tile / launch-bounds audit (warp-ring
-//     SMEM -> CTAs / SM) and STACK:0 LOCAL:0 audit; auto tile config rule (T1: cfg 2 iff ceil(n / 32) >= 2 x SMs, else
-//     cfg 0; pinned on 48-SM GB10: kp 0, q|k|v / o_proj / gate-up-SwiGLU / down 2).
+//     SMEM -> CTAs / SM) and STACK:0 LOCAL:0 audit; auto tile config rule (T1 and T2 since Wave G10c: cfg 2 iff
+//     ceil(n / 32) >= 2 x SMs, else cfg 0; pinned on 48-SM GB10: kp 0, q|k|v / o_proj / gate-up-SwiGLU / down / fc 2).
 //   * GB10 micro-benchmark (default / --bench; skip with --no-bench): full 5-layer drafter projection chain (kp_a,
 //     q|k|v, o, kp_m, gate/up/SwiGLU, down at R = 16, TP = 1 shapes, CUDA-graph replay) for W4A16 + BF16 kp (current
 //     default), W4A16 + NVFP4 kp, W4A4 T1 / T2 + NVFP4 kp, W4A4 T1 + BF16 kp, in ms and weight GB/s per op; the
-//     activation quantizer alone; a forced-cfg sweep (+ the auto pick); and the lm_head top-16 at R = 16 (V_local
+//     activation quantizer alone; a forced-cfg sweep (+ the auto pick); a W4A4 T2 forced-cfg sweep on the TP = 2 live
+//     shapes (kp, q|k|v 3072, o_proj [6656, 2048], gate/up 9984, down [6656, 9984], fc [6656, 16640]); and the lm_head
+//     top-16 at R = 16 (V_local
 //     101024 = TP = 2 shard;
 //     --head-full: 202048) W4A16 fused vs W4A4 T1 / T2 (head kernel alone and with the quantizer).
 //
@@ -405,6 +408,39 @@ void test_suffix() {
                mg_df_detail::suffix_lookup_multi(std::span<const int32_t>(h), 48, 0, true, o) == 0u &&
                mg_df_detail::suffix_lookup_multi(std::span<const int32_t>(h), 48, 2, true, nullptr) == 0u,
            "multi: disabled / max_matches 0 / null out => 0");
+
+    // Wave G10c: scan-window bound of the DEFAULT arguments (== what MgDFlashDrafter::try_suffix_propose /
+    // try_suffix_propose_ext / suffix_candidates pass): the only earlier occurrence of the tail 6-gram ends at
+    // e = N - 1 - W (inside the 4096-token window: found) or e = N - 2 - W (one token too old: skipped, the scan stays
+    // O(window)); window = 0 (unbounded, explicit) still finds the older one.
+    {
+        constexpr size_t W = mg_df_detail::kSuffixScanWindow;
+        static_assert(W == 4096u, "default scan window");
+        const size_t N  = W + 106u;  // N > W + 6 => the window is binding
+        bool         wb = true;
+        for (size_t back = 1u; back <= 2u; ++back) {
+            std::vector<int32_t> hw(N);
+            for (size_t i = 0; i < N; ++i) hw[i] = int32_t(1000u + i);  // all distinct: no accidental matches
+            const size_t e = N - back - W;
+            for (size_t j = 0; j < 6u; ++j) hw[N - 6u + j] = hw[e - 5u + j] = int32_t(1u + j);  // tail 6-gram + copy
+            const std::span<const int32_t> sp(hw);
+            const bool                     want = back == 1u;
+            MgDFlashProposal               p{}, px{};
+            SuffixMultiMatch               mm[2];
+            const bool     rp = mg_df_detail::suffix_propose(sp, 15u, 16u, true, &p);
+            const bool     rx = mg_df_detail::suffix_propose_ext(sp, 48u, 48u, 16u, true, &px);
+            const uint32_t nm = mg_df_detail::suffix_lookup_multi(sp, 48u, 2u, true, mm);
+            wb = wb && rp == want && rx == want && nm == (want ? 1u : 0u);
+            if (want) {
+                wb = wb && p.k == 6u && p.ids[0] == hw[e + 1u] && mm[0].match_end == uint32_t(e) && px.ext_k == 6u;
+            }
+            SuffixMultiMatch mu[2];
+            wb = wb && mg_df_detail::suffix_lookup_multi(sp, 48u, 2u, true, mu, 0u) == 1u && mu[0].match_end == uint32_t(e);
+        }
+        report(wb, "suffix scan window (default %zu): occurrence ending at N - 1 - W found, at N - 2 - W skipped "
+                   "(propose / propose_ext / lookup_multi); window 0 finds both",
+               W);
+    }
 }
 
 // =====================================================================================================================
@@ -762,23 +798,26 @@ void test_attrs() {
            regs);
 }
 
-// Wave G3c auto tile config (T = 1, the drafter body): cfg 2 (BN 8, 4-way K split) iff the cfg 0 grid ceil(n / 32)
-// gives every SM >= 2 CTAs, else cfg 0 — GB10 sweep: kp (1664) cfg 0; q|k|v, o_proj, gate/up/SwiGLU, down cfg 2.
+// Wave G3c auto tile config: cfg 2 (BN 8, 4-way K split) iff the cfg 0 grid ceil(n / 32) gives every SM >= 2 CTAs,
+// else cfg 0 — GB10 sweep: kp (1664) cfg 0; q|k|v, o_proj, gate/up/SwiGLU, down cfg 2. Wave G10c: the same rule for
+// T = 2 (bt2 body / ht2 head / fc + K|V ingest), which previously fell back to the inverted makespan model.
 void test_auto_cfg() {
     int sms = 0;
     if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess || sms <= 0) {
         report(false, "auto cfg: cudaDevAttrMultiProcessorCount failed");
         return;
     }
-    bool rule = true;
-    for (uint32_t n : {1u, 8u, 1664u, 2048u, 3000u, 3072u, 4096u, 6144u, 6656u, 9984u, 19968u, 101024u}) {
-        const uint32_t want = (n + 31u) / 32u >= 2u * uint32_t(sms) ? 2u : 0u;
-        for (bool paired : {false, true}) rule = rule && mg_df_mxf4_auto_cfg(n, 6656u, 1u, paired) == want;
+    for (uint32_t T = 1u; T <= 2u; ++T) {
+        bool rule = true;
+        for (uint32_t n : {1u, 8u, 1664u, 2048u, 3000u, 3072u, 4096u, 6144u, 6656u, 9984u, 19968u, 101024u}) {
+            const uint32_t want = (n + 31u) / 32u >= 2u * uint32_t(sms) ? 2u : 0u;
+            for (uint32_t k : {256u, 2048u, 6656u, 9984u, 16640u, 33280u}) {
+                for (bool paired : {false, true}) rule = rule && mg_df_mxf4_auto_cfg(n, k, T, paired) == want;
+            }
+        }
+        report(rule, "auto cfg T%u: cfg 2 iff ceil(n / 32) >= 2 x %d SMs, else cfg 0 (linear and paired, any k)", T,
+               sms);
     }
-    report(rule, "auto cfg T1: cfg 2 iff ceil(n / 32) >= 2 x %d SMs, else cfg 0 (linear and paired)", sms);
-    bool t2 = true;  // T = 2 (ingest chunks) keeps the occupancy-aware makespan model: any valid config
-    for (uint32_t n : {1024u, 2048u, 6656u, 9984u}) t2 = t2 && mg_df_mxf4_auto_cfg(n, 33280u, 2u, false) < kMgDfMxf4NumCfgs;
-    report(t2, "auto cfg T2: a valid config (makespan model)");
     if (sms == 48) {  // GB10: the measured shapes (TP = 1 bench / TP = 2 live)
         const bool gb10 = mg_df_mxf4_auto_cfg(1664u, 6656u, 1u, false) == 0u &&   // kp x2
                           mg_df_mxf4_auto_cfg(6144u, 6656u, 1u, false) == 2u &&   // q|k|v TP 1
@@ -788,6 +827,14 @@ void test_auto_cfg() {
                           mg_df_mxf4_auto_cfg(9984u, 6656u, 1u, true) == 2u &&    // gate/up/SwiGLU TP 2
                           mg_df_mxf4_auto_cfg(6656u, 19968u, 1u, false) == 2u;    // down
         report(gb10, "auto cfg GB10 T1: kp cfg 0; q|k|v / o_proj / gate-up-SwiGLU / down cfg 2");
+        // TP = 2 live shapes at T = 2 (bt2 body + fc ingest).
+        const bool gb10_t2 = mg_df_mxf4_auto_cfg(1664u, 6656u, 2u, false) == 0u &&   // kp x2
+                             mg_df_mxf4_auto_cfg(3072u, 6656u, 2u, false) == 2u &&   // q|k|v (boundary)
+                             mg_df_mxf4_auto_cfg(6656u, 2048u, 2u, false) == 2u &&   // o_proj
+                             mg_df_mxf4_auto_cfg(9984u, 6656u, 2u, true) == 2u &&    // gate/up/SwiGLU
+                             mg_df_mxf4_auto_cfg(6656u, 9984u, 2u, false) == 2u &&   // down
+                             mg_df_mxf4_auto_cfg(6656u, 16640u, 2u, false) == 2u;    // fc (ingest)
+        report(gb10_t2, "auto cfg GB10 T2 (TP = 2): kp cfg 0; q|k|v / o_proj / gate-up-SwiGLU / down / fc cfg 2");
     }
 }
 
@@ -1020,6 +1067,86 @@ void bench(bool head_full) {
         }
         std::printf("\n");
     }
+    // Wave G10c: tile-config sweep W4A4 T2 on the TP = 2 LIVE shapes (bt2 body: 5 layers with distinct weights so no
+    // op is L2 resident; fc = the T = 2 ingest projection, one tensor). Confirms / recalibrates the T = 2 branch of
+    // mg_df_mxf4_auto_cfg (now the T = 1 rule). Each timed graph = activation quantizer + GEMM per tensor, as above.
+    {
+        constexpr uint32_t QD2 = QD / 2u, KVD2 = KVD / 2u, I2 = I / 2u, FCK = 16640u;
+        static_assert(FCK % 256u == 0u && FCK <= I, "fc k fits the xg activation / quant scratch");
+        struct Tp2Layer {
+            BW kpa{KP, H}, kpm{KP, H}, q{QD2, H}, k{KVD2, H}, v{KVD2, H}, o{H, QD2}, g{I2, H}, u{I2, H}, d{H, I2};
+            bool ok() const {
+                return kpa.ok() && kpm.ok() && q.ok() && k.ok() && v.ok() && o.ok() && g.ok() && u.ok() && d.ok();
+            }
+        };
+        std::vector<std::unique_ptr<Tp2Layer>> tl;
+        bool                                   ok2 = true;
+        for (uint32_t l = 0; l < L && ok2; ++l) {
+            tl.push_back(std::make_unique<Tp2Layer>());
+            ok2 = tl.back()->ok();
+        }
+        BW fcw(H, FCK);
+        ok2 = ok2 && fcw.ok();
+        if (!ok2) {
+            std::printf("  SKIP cfg sweep W4A4 T2: could not allocate the TP = 2 weights\n");
+        } else {
+            constexpr int  kOps2      = 6;
+            const char*    n2[kOps2]  = {"kp x2", "q|k|v", "o_proj", "gate/up/swiglu", "down", "fc (ingest)"};
+            const uint32_t sn[kOps2]  = {KP, QD2 + 2u * KVD2, H, I2, H, H};  // n_cols seen by auto_cfg (per weight)
+            const uint32_t sk[kOps2]  = {H, H, QD2, H, I2, FCK};
+            const double   cnt[kOps2] = {2.0 * L, 1.0 * L, 1.0 * L, 2.0 * L, 1.0 * L, 1.0};  // [sn, sk] tensors / graph
+            auto op2 = [&](int op, int c) {
+                return [&, op, c](cudaStream_t s) -> Status {
+                    const uint32_t T = 2u;
+                    if (op == 5) {
+                        MgDfMxf4Act a{};
+                        BT(mq(s, xg.p, FCK, T, &a));
+                        return mg_df_mxf4_linear(s, a, fcw.v, o.p, DType::BF16, 0, c);
+                    }
+                    for (uint32_t l = 0; l < L; ++l) {
+                        const Tp2Layer& y = *tl[l];
+                        MgDfMxf4Act     a{};
+                        switch (op) {
+                            case 0:
+                                BT(mq(s, xn.p, H, T, &a));
+                                BT(mg_df_mxf4_linear(s, a, y.kpa.v, kp.p, DType::BF16, 0, c));
+                                BT(mq(s, xn.p, H, T, &a));
+                                BT(mg_df_mxf4_linear(s, a, y.kpm.v, kp.p, DType::BF16, 0, c));
+                                break;
+                            case 1:
+                                BT(mq(s, xc.p, H, T, &a));
+                                BT(mg_df_mxf4_qkv(s, a, y.q.v, q.p, y.k.v, k.p, y.v.v, v.p, c));
+                                break;
+                            case 2:
+                                BT(mq(s, xa.p, QD2, T, &a));
+                                BT(mg_df_mxf4_linear(s, a, y.o.v, o.p, DType::BF16, 0, c));
+                                break;
+                            case 3:
+                                BT(mq(s, xc.p, H, T, &a));
+                                BT(mg_df_mxf4_gate_up_swiglu(s, a, y.g.v, y.u.v, g.p, c));
+                                break;
+                            default:
+                                BT(mq(s, xg.p, I2, T, &a));
+                                BT(mg_df_mxf4_linear(s, a, y.d.v, o.p, DType::BF16, 0, c));
+                                break;
+                        }
+                    }
+                    return Status::Ok();
+                };
+            };
+            std::printf("  cfg sweep W4A4 T2 (TP = 2 shapes; body ops 5 layers, fc 1 tensor; ms | GB/s):\n");
+            for (int op = 0; op < kOps2; ++op) {
+                const double bytes = cnt[op] * double(sn[op]) * double(sk[op]) * kNv;
+                std::printf("      %-15s [%5u, %5u] auto=%u", n2[op], sn[op], sk[op],
+                            mg_df_mxf4_auto_cfg(sn[op], sk[op], 2u, op == 3));
+                for (int c = -1; c < 3; ++c) {
+                    const float t = time_graph(op2(op, c), 20);
+                    std::printf(" cfg %2d %7.4f | %5.1f", c, double(t) / 1e3, gbs(bytes, t));
+                }
+                std::printf("\n");
+            }
+        }
+    }
     // Head: R = 16 drafter rows (one m16 tile), V_local = TP = 2 shard (--head-full: 202048).
     constexpr uint32_t HR = 16;
     const uint32_t     Vl = head_full ? 202048u : 101024u;
@@ -1038,8 +1165,10 @@ void bench(bool head_full) {
             return mg_df_lm_head_top16_mma(s, hd, lm.v, HR, 0, hs.p, mg_df_lm_head_top16_scratch_bytes(HR), ids.p, vals.p);
         },
         10);
-    std::printf("  lm_head top-16 R %u V_local %u (G %u): W4A16 fused %.4f ms (%.1f GB/s)\n", HR, Vl,
-                mg_df_mxf4_head_ctas(Vl), double(th) / 1e3, gbs(hbytes, th));
+    // Default V_local 101024 == the TP = 2 live shard: the "W4A4 T2" line below is the ht2 head of the winning config.
+    std::printf("  lm_head top-16 R %u V_local %u (%s, G %u): W4A16 fused %.4f ms (%.1f GB/s)\n", HR, Vl,
+                head_full ? "TP = 1 full vocab" : "TP = 2 shard", mg_df_mxf4_head_ctas(Vl), double(th) / 1e3,
+                gbs(hbytes, th));
     for (uint32_t T = 1; T <= 2; ++T) {
         MgDfMxf4Act ha{};
         if (!st_ok(mg_df_mxf4_quant(g_s, hd, HR, H, T, scr.p, mg_df_mxf4_scratch_bytes(I, 2), &ha), "head quant") ||

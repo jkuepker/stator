@@ -1825,24 +1825,30 @@ Status MgDFlashDrafter::propose(CudaStream& stream, uint32_t slot, int32_t ancho
     // Wave E-C comb64: alt2_ids[i] / alt3_ids[i] = the next valid entries distinct from ids[i], alt_ids[i] (and
     // alt2_ids[i]) — read from the same pinned lists (zero extra D2H / GPU work).
     static_assert(kPinTopBytes == uint64_t(kMgDfMaxK) * kMgDfTopK * sizeof(int32_t), "pinned top-16 slot");
+    // Wave G10c: F32 (std::tanh / std::exp float overloads) instead of F64 — this loop sits on the GPU-idle critical
+    // path between the drafter's selector and the target's tree-verify embed (up to 15 x 16 tanh + exp per step).
+    // alt_probs only ranks / thresholds alternates in mg_tree_build (and is rank-local, not used by comb64), so the
+    // ~1e-7 relative change never touches target T = 0 parity. Same zmax / isfinite / zsum structure as before; the only
+    // semantic difference is that with final_logit_softcap == 0 a |tval x mult| > FLT_MAX now overflows to inf and is
+    // dropped from the softmax like any other non-finite logit.
     const float mult = m.tgt.output_multiplier, capv = m.tgt.final_logit_softcap;
     for (uint32_t i = 0; i < kk && i < m.Hr; ++i) {
         int32_t tid[kMgDfTopK];
         float   tval[kMgDfTopK];
         std::memcpy(tid, pin_base + kPinTopIdsOff + uint64_t(i) * kMgDfTopK * 4u, sizeof(tid));
         std::memcpy(tval, pin_base + kPinTopValsOff + uint64_t(i) * kMgDfTopK * 4u, sizeof(tval));
-        double zv[kMgDfTopK] = {};
-        double zmax          = -INFINITY;
+        float zv[kMgDfTopK] = {};
+        float zmax          = -INFINITY;
         for (uint32_t j = 0; j < kMgDfTopK; ++j) {
-            const double x = double(tval[j]) * double(mult);
-            zv[j]          = capv > 0.0f ? double(capv) * std::tanh(x / double(capv)) : x;
+            const float x = tval[j] * mult;
+            zv[j]         = capv > 0.0f ? capv * std::tanh(x / capv) : x;
             if (tid[j] >= 0 && std::isfinite(zv[j]) && zv[j] > zmax) zmax = zv[j];
         }
         int32_t alt  = -1;
         int32_t alt2 = -1;
         int32_t alt3 = -1;
-        double  za   = 0.0;
-        double  zsum = 0.0;
+        float   za   = 0.0f;
+        float   zsum = 0.0f;
         for (uint32_t j = 0; j < kMgDfTopK; ++j) {
             if (tid[j] < 0 || uint32_t(tid[j]) >= m.V || !std::isfinite(zv[j])) continue;
             zsum += std::exp(zv[j] - zmax);
@@ -1861,7 +1867,7 @@ Status MgDFlashDrafter::propose(CudaStream& stream, uint32_t slot, int32_t ancho
         out->alt3_ids[i] = alt3;
         if (alt < 0) continue;
         out->alt_ids[i]   = alt;
-        out->alt_probs[i] = zsum > 0.0 ? static_cast<float>(std::exp(za - zmax) / zsum) : 0.0f;
+        out->alt_probs[i] = zsum > 0.0f ? std::exp(za - zmax) / zsum : 0.0f;
     }
     return Status::Ok();
 }

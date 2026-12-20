@@ -8,7 +8,9 @@
 //     * RECALL: top-1 / top-16 >= 99 % on low-rank and spiked-Gaussian synthetic NVFP4 heads
 //     * micro-benchmark (skip with --no-bench): screen top-16 vs mg_df_lm_head_top16_mma on [101024, 6656]
 //   (3b) kernels/mg_dflash_fused_exact.{hpp,cu}: fused conv / norm == the unfused launch pairs (0-bit diff), guards,
-//        resource audit.
+//        resource audit; Wave G10c: randomized conv1 sweep (rows 1..16, H incl. 6656 / 8192 / H % 256 != 0 / H < 256,
+//        power-of-two and other conv_g, conv_k 1 / 2, x BF16 / F32, +-0 / +-Inf / NaN / subnormal edge values) and a
+//        conv1 micro-benchmark at the live shape (skip with --no-bench).
 //
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device.
 
@@ -515,7 +517,28 @@ void fill_bf(uint16_t* p, size_t n, Rng& r, float sc) {
     for (size_t i = 0; i < n; ++i) p[i] = f2bf(r.gauss() * sc);
 }
 
-void fused_conv1_case(uint32_t rows, uint32_t H, uint32_t ck, uint32_t cg, bool x_f32, uint64_t seed) {
+// Wave G10c edge values: +-0, +-Inf, quiet / signalling NaN, BF16 / F32 subnormals (min, max, mid).
+uint16_t edge_bf(Rng& r) {
+    static const uint16_t v[] = {0x0000u, 0x8000u, 0x7F80u, 0xFF80u, 0x7FC0u, 0xFF81u, 0x0001u, 0x807Fu, 0x0040u};
+    return v[r.below(uint32_t(sizeof(v) / sizeof(v[0])))];
+}
+float edge_f32(Rng& r) {
+    static const uint32_t v[] = {0x00000000u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u,
+                                 0x7F800001u, 0x00000001u, 0x807FFFFFu, 0x00400000u};
+    const uint32_t        b   = v[r.below(uint32_t(sizeof(v) / sizeof(v[0])))];
+    float                 f;
+    std::memcpy(&f, &b, 4);
+    return f;
+}
+// Overwrite ~1 / 32 of the elements with edge values (edges == true only).
+void sprinkle_bf(uint16_t* p, size_t n, Rng& r, bool edges) {
+    if (!edges) return;
+    for (size_t i = 0; i < n; ++i)
+        if (r.below(32u) == 0u) p[i] = edge_bf(r);
+}
+
+void fused_conv1_case(uint32_t rows, uint32_t H, uint32_t ck, uint32_t cg, bool x_f32, uint64_t seed,
+                      bool edges = false, bool quiet = false) {
     Rng            r(seed);
     const uint32_t G = H / cg, kpn = 2u * ck * G;
     DBuf<float>    xf(size_t(rows) * H);
@@ -525,12 +548,17 @@ void fused_conv1_case(uint32_t rows, uint32_t H, uint32_t ck, uint32_t cg, bool 
         report(false, "conv1 alloc");
         return;
     }
-    for (size_t i = 0; i < xf.n; ++i) xf.p[i] = r.gauss() * 3.0f;
+    for (size_t i = 0; i < xf.n; ++i) xf.p[i] = (edges && r.below(32u) == 0u) ? edge_f32(r) : r.gauss() * 3.0f;
     fill_bf(xb.p, xb.n, r, 3.0f);
     fill_bf(kp.p, kp.n, r, 0.5f);
     fill_bf(base.p, base.n, r, 0.5f);
     fill_bf(res0.p, res0.n, r, 2.0f);
     fill_bf(nw.p, nw.n, r, 1.0f);
+    sprinkle_bf(xb.p, xb.n, r, edges);
+    sprinkle_bf(kp.p, kp.n, r, edges);
+    sprinkle_bf(base.p, base.n, r, edges);
+    sprinkle_bf(res0.p, res0.n, r, edges);
+    sprinkle_bf(nw.p, nw.n, r, edges);
     std::memcpy(res_a.p, res0.p, res0.bytes());
     std::memcpy(res_b.p, res0.p, res0.bytes());
     no_b.fill_byte(0x5Au);
@@ -545,9 +573,93 @@ void fused_conv1_case(uint32_t rows, uint32_t H, uint32_t ck, uint32_t cg, bool 
                     sync_ok("conv1");
     if (!ok) return;
     const bool same = std::memcmp(res_a.p, res_b.p, res_a.bytes()) == 0 && std::memcmp(no_a.p, no_b.p, no_a.bytes()) == 0;
-    report(same, "fused side-1 conv + RMSNorm (rows %u, H %u, conv_k %u, conv_g %u, x %s) == conv + mg_rmsnorm_exact "
+    if (quiet && same) {  // randomized sweep: count passes, print failures only
+        ++g_checks;
+        return;
+    }
+    report(same, "fused side-1 conv + RMSNorm (rows %u, H %u, conv_k %u, conv_g %u, x %s%s) == conv + mg_rmsnorm_exact "
                  "(res + norm_out bitwise)",
-           rows, H, ck, cg, x_f32 ? "F32" : "BF16");
+           rows, H, ck, cg, x_f32 ? "F32" : "BF16", edges ? ", edge values" : "");
+}
+
+// Wave G10c: randomized bit-exactness sweep of the latency-batched conv1 kernel vs the unfused pair. Shapes cover
+// rows 1..16, H = 6656 (live), 8192 (32 slots / thread = 2 full batches), H % 256 != 0 (partial last batch), H < 256
+// (idle threads), power-of-two (shift) and non-power-of-two (`/`) conv_g, conv_k 1 / 2, x BF16 / F32, and 1 / 3 of the
+// cases with edge values sprinkled into x, kp, base, res and the norm weight.
+void fused_conv1_random(uint64_t seed0, int cases) {
+    struct Shape {
+        uint32_t H, cg;
+    };
+    static const Shape shapes[] = {{6656u, 16u}, {6656u, 13u},  {6656u, 52u}, {6656u, 104u}, {6656u, 26u},
+                                   {8192u, 32u}, {8192u, 8192u}, {1000u, 40u}, {1000u, 8u},   {2000u, 16u},
+                                   {8000u, 125u}, {8000u, 32u}, {300u, 3u},   {24u, 8u},     {4352u, 17u}};
+    Rng      r(seed0);
+    int      fails0 = g_failures, checks0 = g_checks;
+    for (int i = 0; i < cases; ++i) {
+        const Shape&   s     = shapes[r.below(uint32_t(sizeof(shapes) / sizeof(shapes[0])))];
+        const uint32_t rows  = 1u + r.below(16u);
+        const uint32_t ck    = 1u + r.below(2u);
+        const bool     xf32  = r.below(2u) != 0u;
+        const bool     edges = r.below(3u) == 0u;
+        fused_conv1_case(rows, s.H, ck, s.cg, xf32, r.next(), edges, /*quiet=*/true);
+    }
+    // the individual cases already counted themselves; this summary line is one extra check
+    report(g_failures == fails0, "fused conv1 randomized sweep: %d cases (rows 1..16, 15 H / conv_g shapes, conv_k 1 / 2, "
+                                 "x BF16 / F32, ~1 / 3 with +-0 / +-Inf / NaN / subnormals) bitwise == unfused",
+           g_checks - checks0);
+}
+
+// Wave G10c: conv1 + RMSNorm micro-benchmark at the live drafter shape (rows 16, H 6656, conv_k 2, conv_g 16).
+// nsys_g9c baseline (scalar kernel): 36.3 us / launch.
+void bench_conv1() {
+    section("micro-benchmark: fused side-1 conv + RMSNorm (rows 16, H 6656, conv_k 2, conv_g 16)");
+    constexpr uint32_t rows = 16u, H = 6656u, ck = 2u, cg = 16u, G = H / cg;
+    Rng                r(77);
+    DBuf<float>        xf(size_t(rows) * H);
+    DBuf<uint16_t>     xb(size_t(rows) * H), kp(size_t(rows) * 2u * ck * G), base(size_t(2) * ck * H),
+        res(size_t(rows) * H), nw(H), no(size_t(rows) * H);
+    if (no.p == nullptr || xf.p == nullptr) {
+        report(false, "conv1 bench alloc");
+        return;
+    }
+    for (size_t i = 0; i < xf.n; ++i) xf.p[i] = r.gauss();
+    fill_bf(xb.p, xb.n, r, 1.0f);
+    fill_bf(kp.p, kp.n, r, 0.05f);
+    fill_bf(base.p, base.n, r, 0.05f);
+    fill_bf(res.p, res.n, r, 1.0f);
+    fill_bf(nw.p, nw.n, r, 1.0f);
+    bool ran = true;  // (managed buffers: the 5 warm-up launches per x dtype settle them on the device)
+    for (int xi = 0; xi < 2 && ran; ++xi) {
+        const bool  x_f32 = xi == 1;
+        const void* x     = x_f32 ? static_cast<const void*>(xf.p) : static_cast<const void*>(xb.p);
+        const DType dt    = x_f32 ? DType::F32 : DType::BF16;
+        auto        one   = [&]() {
+            return mg_df_dyn_conv_side1_rmsnorm_exact(g_s, x, dt, kp.p, base.p, res.p, nw.p, no.p, rows, H, ck, cg,
+                                                      kMgRmsEps);
+        };
+        for (int w = 0; w < 5 && ran; ++w) ran = st_ok(one(), "conv1 bench warm-up");
+        ran = ran && sync_ok("conv1 bench warm-up");
+        if (!ran) break;
+        cudaEvent_t a = nullptr, b = nullptr;
+        (void)cudaEventCreate(&a);
+        (void)cudaEventCreate(&b);
+        constexpr int iters = 200;
+        (void)cudaEventRecord(a, g_s);
+        for (int it = 0; it < iters && ran; ++it) ran = one().ok();
+        (void)cudaEventRecord(b, g_s);
+        ran = ran && cudaEventSynchronize(b) == cudaSuccess;
+        float ms = 0.0f;
+        (void)cudaEventElapsedTime(&ms, a, b);
+        (void)cudaEventDestroy(a);
+        (void)cudaEventDestroy(b);
+        const double us = double(ms) * 1e3 / iters;
+        // unique bytes: x, res (read + write), norm_out, side-1 base taps, kp, norm weight
+        const double bytes = double(rows) * H * ((x_f32 ? 4.0 : 2.0) + 2.0 + 2.0 + 2.0) + double(ck) * H * 2.0 +
+                             double(rows) * 2.0 * ck * G * 2.0 + double(H) * 2.0;
+        std::printf("  x %s: %.2f us / launch (%.1f GB/s unique bytes; scalar-kernel baseline 36.3 us)\n",
+                    x_f32 ? "F32 " : "BF16", us, bytes / (us * 1e3));
+    }
+    report(ran, "conv1 micro-benchmark ran");
 }
 
 void fused_kp_conv0_case(uint32_t rows, uint32_t H, uint32_t ck, uint32_t cg, uint64_t seed) {
@@ -637,6 +749,14 @@ int main(int argc, char** argv) {
         }
     }
     fused_conv1_case(40u, 2048u, 2u, 8u, true, seed++);  // > 16 rows (row-wise kernel)
+    // Wave G10c (latency-batched conv1): 2 full slot batches, partial last batch, `/` group index, edge values.
+    fused_conv1_case(16u, 8192u, 2u, 16u, false, seed++);
+    fused_conv1_case(16u, 8192u, 2u, 16u, true, seed++, /*edges=*/true);
+    fused_conv1_case(16u, 6656u, 2u, 13u, false, seed++);
+    fused_conv1_case(9u, 1000u, 2u, 40u, true, seed++);
+    fused_conv1_case(16u, 6656u, 2u, 16u, false, seed++, /*edges=*/true);
+    fused_conv1_case(16u, 6656u, 1u, 16u, true, seed++, /*edges=*/true);
+    fused_conv1_random(0xC0517u, 200);
     fused_kp_conv0_case(7u, 2048u, 2u, 8u, seed++);      // G = 256
     fused_kp_conv0_case(3u, 1000u, 1u, 40u, seed++);     // G = 25 (partial last CTA)
     test_fused_guards();
@@ -654,7 +774,10 @@ int main(int argc, char** argv) {
     recall_case(1, 8192u, 2048u, 256u, 256u, seed++);
 
     test_guards_screen();
-    if (do_bench) bench_screen();
+    if (do_bench) {
+        bench_screen();
+        bench_conv1();
+    }
 
     (void)cudaStreamDestroy(g_s);
     std::printf("\n=== test_mg_dflash_screen: %d checks, %d failures ===\n", g_checks, g_failures);
