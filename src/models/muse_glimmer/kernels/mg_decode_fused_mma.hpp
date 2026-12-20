@@ -164,4 +164,8 @@ Status mg_decode_fused_swiglu_epilogue_for_test(cudaStream_t stream, const uint1
 // (cudaFuncGetAttributes): max localSizeBytes (must be 0), max numRegs, number of kernels inspected (26).
 Status mg_decode_fused_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
 
+// The compile-time load-schedule switches this TU was built with ("MG_W4F_L2_EVICT_FIRST=1 MG_W4F_L2_256B=0 ...";
+// static string), so bench / attrs logs record which A/B variant ran. Never changes a bit of any output.
+const char* mg_decode_fused_load_config_for_test() noexcept;
+
 } // namespace stator::muse_glimmer::kernels

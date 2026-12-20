@@ -6,8 +6,9 @@
 //   * kP  (1 | 2)  : n8 weight tiles per warp. kP = 2 pairs two weights of identical (N, K) (q + gate, k + v,
 //                    mlp_gate + mlp_up): the warp loads ONE set of x fragments per chunk and feeds both tiles, each
 //                    with its own accumulator chain (x read once per pair, half the A-fragment traffic).
-//   * kD           : weight prefetch depth (register ring of kD chunks, ld.global.nc.L1::no_allocate.v4). x
-//                    fragments (L1 / L2 resident) are prefetched one chunk ahead. kD only reorders LOADS.
+//   * kD           : weight prefetch depth (register ring of kD chunks, ld.global.nc.L1::no_allocate[.L2::cache_hint
+//                    evict_first].v4 — see the MG_W4F_* load switches). x fragments (L1 / L2 resident) are prefetched
+//                    one chunk ahead. kD only reorders LOADS.
 //   * kR1          : R == 1 specialisation — the rows-8..15 A fragments are compile-time zero registers (no loads, 16
 //                    fewer live registers) which buys a deeper weight ring. The MMA operands are the very values the
 //                    generic kernel uses at R == 1 => same bits.
@@ -45,6 +46,54 @@
 #include <climits>
 #include <cstdint>
 #include <string>
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Load-schedule A/B switches (compile-time, each 0 | 1; -DMG_W4F_...=v). They change LOAD cache hints / ordering only,
+// never an operand or the arithmetic order => every combination stays BITWISE == mg_nvfp4_w4a16_r16_mma. Legacy
+// (pre-G5a) control build: MG_W4F_L2_EVICT_FIRST=0 MG_W4F_SCALE_STREAM=0 MG_W4F_VOLATILE=1 (MG_W4F_L2_256B=0).
+//   MG_W4F_L2_EVICT_FIRST : weight (and streamed scale) loads carry an L2::evict_first cache policy (sm_80+), so the
+//                           single-use 75 MB / layer gate_up stream stops evicting x / KV / activations from L2.
+//   MG_W4F_L2_256B        : weight loads add the .L2::256B prefetch-size hint.
+//   MG_W4F_VOLATILE       : 1 => weight / scale loads are `asm volatile` (legacy: pinned in program order behind the
+//                           also-volatile mma.sync asm); 0 => plain asm (the compiler may hoist / schedule them).
+//   MG_W4F_SCALE_STREAM   : coalesced (s8) uint2 block-scale loads use ld.global.nc.L1::no_allocate (+ the L2 policy)
+//                           instead of __ldg (the u16 fallback path keeps __ldg).
+//   MG_W4F_M32_P2_DEPTH   : weight ring depth of the kM32 kP = 2 kernels (gate_up_swiglu AND qkvg, R = 17..32); 1..4.
+// ---------------------------------------------------------------------------------------------------------------------
+#ifndef MG_W4F_L2_EVICT_FIRST
+#define MG_W4F_L2_EVICT_FIRST 1
+#endif
+#ifndef MG_W4F_L2_256B
+#define MG_W4F_L2_256B 0
+#endif
+#ifndef MG_W4F_VOLATILE
+#define MG_W4F_VOLATILE 0
+#endif
+#ifndef MG_W4F_SCALE_STREAM
+#define MG_W4F_SCALE_STREAM 1
+#endif
+#ifndef MG_W4F_M32_P2_DEPTH
+#define MG_W4F_M32_P2_DEPTH 2
+#endif
+#if !(MG_W4F_L2_EVICT_FIRST == 0 || MG_W4F_L2_EVICT_FIRST == 1) || !(MG_W4F_L2_256B == 0 || MG_W4F_L2_256B == 1) || \
+    !(MG_W4F_VOLATILE == 0 || MG_W4F_VOLATILE == 1) || !(MG_W4F_SCALE_STREAM == 0 || MG_W4F_SCALE_STREAM == 1)
+#error "MG_W4F_L2_EVICT_FIRST / MG_W4F_L2_256B / MG_W4F_VOLATILE / MG_W4F_SCALE_STREAM must be 0 or 1"
+#endif
+#if MG_W4F_M32_P2_DEPTH < 1 || MG_W4F_M32_P2_DEPTH > 4
+#error "MG_W4F_M32_P2_DEPTH must be 1..4"
+#endif
+#if MG_W4F_VOLATILE
+#define MG_W4F_LD_ASM asm volatile
+#else
+#define MG_W4F_LD_ASM asm
+#endif
+#if MG_W4F_L2_256B
+#define MG_W4F_LD_PF ".L2::256B"
+#else
+#define MG_W4F_LD_PF ""
+#endif
+#define MG_W4F_STR2(v) #v
+#define MG_W4F_STR(v) MG_W4F_STR2(v)
 
 // libdevice IEEE expf (<= 2 ulp; the same entry point strict TUs reach through `expf`). Declared here because the
 // fast-math headers map `expf` to `__expf`.
@@ -160,14 +209,64 @@ __device__ __forceinline__ void w4_decode8(uint32_t w, uint32_t s2, uint32_t* o)
     o[3]                  = w4_bf2_mul(m3, s2);
 }
 
-// Streaming 16-byte weight load (read once: no L1 allocation, L1 stays with the re-read activations).
+// L2 cache policy "evict first, whole access" (createpolicy: f32 immediate fraction). Plain asm with no inputs: a
+// warp-uniform constant the compiler may CSE / hoist; it should fold into the LDG's uniform-register memory
+// descriptor, but if ptxas keeps it in 2 GPRs instead, the 255-register kM32 kP = 2 kernels spill first (LOCAL audit).
+__device__ __forceinline__ uint64_t w4_l2_evict_first() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+#else
+    return 0u;
+#endif
+}
+
+// Streaming 16-byte weight load (read once: no L1 allocation, L1 stays with the re-read activations; L2 evict_first
+// so the stream does not flush x / KV from the shared L2). MG_W4F_L2_EVICT_FIRST=0 MG_W4F_L2_256B=0 MG_W4F_VOLATILE=1
+// emits exactly the legacy instruction.
 __device__ __forceinline__ uint4 w4_ld_stream(const uint4* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && MG_W4F_L2_EVICT_FIRST
     uint4          v;
     const uint64_t g = static_cast<uint64_t>(__cvta_generic_to_global(p));
-    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(g));
+    MG_W4F_LD_ASM("ld.global.nc.L1::no_allocate.L2::cache_hint" MG_W4F_LD_PF ".v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
+                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                  : "l"(g), "l"(w4_l2_evict_first()));
+    return v;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4          v;
+    const uint64_t g = static_cast<uint64_t>(__cvta_generic_to_global(p));
+    MG_W4F_LD_ASM("ld.global.nc.L1::no_allocate" MG_W4F_LD_PF ".v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                  : "l"(g));
+    return v;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint4          v;
+    const uint64_t g = static_cast<uint64_t>(__cvta_generic_to_global(p));
+    MG_W4F_LD_ASM("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                  : "l"(g));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
+// Streaming 8-byte block-scale load (coalesced s8 path; each scale byte is read once per CTA). MG_W4F_SCALE_STREAM=0
+// => __ldg (legacy). Note kWK = 2: warps wk = 0 / 1 read interleaved 8-byte slices of the same 32-byte sectors, which
+// __ldg could merge in L1 and no_allocate re-requests from L2 (A/B).
+__device__ __forceinline__ uint2 w4_ld_u2_stream(const uint2* p) {
+#if MG_W4F_SCALE_STREAM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && MG_W4F_L2_EVICT_FIRST
+    uint2          v;
+    const uint64_t g = static_cast<uint64_t>(__cvta_generic_to_global(p));
+    MG_W4F_LD_ASM("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;\n"
+                  : "=r"(v.x), "=r"(v.y)
+                  : "l"(g), "l"(w4_l2_evict_first()));
+    return v;
+#elif MG_W4F_SCALE_STREAM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint2          v;
+    const uint64_t g = static_cast<uint64_t>(__cvta_generic_to_global(p));
+    MG_W4F_LD_ASM("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(g));
     return v;
 #else
     return __ldg(p);
@@ -236,10 +335,19 @@ constexpr int kEpiArgmax = 2;
 
 // Weight prefetch depth (chunks in the register ring). Generic: x fragments of 16 rows take 64 registers (cur + next),
 // so the ring stays shallow; R == 1 frees 32 of them. M32 (32 rows: 128 x registers) runs one CTA per SM with up to
-// 255 registers. Starting points — tune with test_mg_decode_fused's bench.
+// 255 registers. Starting points — tune with test_mg_decode_fused's bench. kM32 kP = 2 (gate_up_swiglu + qkvg at
+// R = 17..32) = MG_W4F_M32_P2_DEPTH (default 2 = STACK 0 / LOCAL 0; each extra chunk holds 8 more live registers).
 constexpr uint32_t w4f_depth(uint32_t p, bool r1, bool m32) {
-    return r1 ? (p == 1u ? 6u : 4u) : (m32 ? (p == 1u ? 4u : 2u) : (p == 1u ? 3u : 2u));
+    return r1 ? (p == 1u ? 6u : 4u) : (m32 ? (p == 1u ? 4u : uint32_t(MG_W4F_M32_P2_DEPTH)) : (p == 1u ? 3u : 2u));
 }
+
+// CTA waves on GB10 (48 SMs; kM32 = 1 CTA / SM, others 2), TP = 2 decode shapes (K = 6656):
+//   gate_up_swiglu N = 9984 : kWN 4 -> 312 CTAs = 6.5 waves (kM32) / 3.25 (R <= 16): last kM32 wave half empty.
+//   qkvg q/g 2048 + k/v 128 : kWN 2 -> 128 + kWN 1 -> 16 = 144 CTAs = 3.0 waves (kM32) / 1.5 (R <= 16: last wave
+//                             half empty); the 16 k / v CTAs carry half the bytes (~2.83 q/g-equivalent kM32 waves).
+// kWN is NOT a free knob: kWK = 8 / kWN fixes the per-warp chunk set and the K-split reduction, so the only even split
+// (kWN 2 for N = 9984: 624 CTAs = 13 waves) would change bits vs mg_nvfp4_w4a16_r16_mma unless mg_mma.cu's
+// w4_cfg_wn changed in lockstep (shifting every r16 / G0 golden) — hence no override here.
 
 // One CTA group: kP weights of identical (N, K) and tiling, outputs with a common ldo.
 struct FSeg {
@@ -312,7 +420,7 @@ __device__ __forceinline__ void w4f_sload(uint2 (&sr)[kP], const WPtr<kP>& P, bo
         const bool     ok = n_ok && c < C;
 #pragma unroll
         for (uint32_t p = 0; p < kP; ++p)
-            sr[p] = ok ? __ldg(reinterpret_cast<const uint2*>(P.s[p]) + c) : make_uint2(0u, 0u);
+            sr[p] = ok ? w4_ld_u2_stream(reinterpret_cast<const uint2*>(P.s[p]) + c) : make_uint2(0u, 0u);
         return;
     }
 #pragma unroll
@@ -1150,6 +1258,14 @@ Status mg_decode_fused_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t
     *max_regs        = mx_regs;
     *num_kernels     = count;
     return Status::Ok();
+}
+
+const char* mg_decode_fused_load_config_for_test() noexcept {
+    return "MG_W4F_L2_EVICT_FIRST=" MG_W4F_STR(MG_W4F_L2_EVICT_FIRST)
+           " MG_W4F_L2_256B=" MG_W4F_STR(MG_W4F_L2_256B)
+           " MG_W4F_VOLATILE=" MG_W4F_STR(MG_W4F_VOLATILE)
+           " MG_W4F_SCALE_STREAM=" MG_W4F_STR(MG_W4F_SCALE_STREAM)
+           " MG_W4F_M32_P2_DEPTH=" MG_W4F_STR(MG_W4F_M32_P2_DEPTH);
 }
 
 } // namespace stator::muse_glimmer::kernels
