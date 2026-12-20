@@ -21,11 +21,13 @@
 //     tied (fast-reject threshold), Inf row, vocab_offset, half-empty subtile pairs, idle warps, G <= 64 and two-level
 //     merge); overlap vs mg_df_lm_head_top16_mma;
 //   * device weight quantizer BITWISE == host; argument guards (nothing written); tile / launch-bounds audit (warp-ring
-//     SMEM -> CTAs / SM) and STACK:0 LOCAL:0 audit.
+//     SMEM -> CTAs / SM) and STACK:0 LOCAL:0 audit; auto tile config rule (T1: cfg 2 iff ceil(n / 32) >= 2 x SMs, else
+//     cfg 0; pinned on 48-SM GB10: kp 0, q|k|v / o_proj / gate-up-SwiGLU / down 2).
 //   * GB10 micro-benchmark (default / --bench; skip with --no-bench): full 5-layer drafter projection chain (kp_a,
 //     q|k|v, o, kp_m, gate/up/SwiGLU, down at R = 16, TP = 1 shapes, CUDA-graph replay) for W4A16 + BF16 kp (current
 //     default), W4A16 + NVFP4 kp, W4A4 T1 / T2 + NVFP4 kp, W4A4 T1 + BF16 kp, in ms and weight GB/s per op; the
-//     activation quantizer alone; a forced-cfg sweep; and the lm_head top-16 at R = 16 (V_local 101024 = TP = 2 shard;
+//     activation quantizer alone; a forced-cfg sweep (+ the auto pick); and the lm_head top-16 at R = 16 (V_local
+//     101024 = TP = 2 shard;
 //     --head-full: 202048) W4A16 fused vs W4A4 T1 / T2 (head kernel alone and with the quantizer).
 //
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device / device < sm_120 (the CPU section still runs and can fail).
@@ -760,6 +762,35 @@ void test_attrs() {
            regs);
 }
 
+// Wave G3c auto tile config (T = 1, the drafter body): cfg 2 (BN 8, 4-way K split) iff the cfg 0 grid ceil(n / 32)
+// gives every SM >= 2 CTAs, else cfg 0 — GB10 sweep: kp (1664) cfg 0; q|k|v, o_proj, gate/up/SwiGLU, down cfg 2.
+void test_auto_cfg() {
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess || sms <= 0) {
+        report(false, "auto cfg: cudaDevAttrMultiProcessorCount failed");
+        return;
+    }
+    bool rule = true;
+    for (uint32_t n : {1u, 8u, 1664u, 2048u, 3000u, 3072u, 4096u, 6144u, 6656u, 9984u, 19968u, 101024u}) {
+        const uint32_t want = (n + 31u) / 32u >= 2u * uint32_t(sms) ? 2u : 0u;
+        for (bool paired : {false, true}) rule = rule && mg_df_mxf4_auto_cfg(n, 6656u, 1u, paired) == want;
+    }
+    report(rule, "auto cfg T1: cfg 2 iff ceil(n / 32) >= 2 x %d SMs, else cfg 0 (linear and paired)", sms);
+    bool t2 = true;  // T = 2 (ingest chunks) keeps the occupancy-aware makespan model: any valid config
+    for (uint32_t n : {1024u, 2048u, 6656u, 9984u}) t2 = t2 && mg_df_mxf4_auto_cfg(n, 33280u, 2u, false) < kMgDfMxf4NumCfgs;
+    report(t2, "auto cfg T2: a valid config (makespan model)");
+    if (sms == 48) {  // GB10: the measured shapes (TP = 1 bench / TP = 2 live)
+        const bool gb10 = mg_df_mxf4_auto_cfg(1664u, 6656u, 1u, false) == 0u &&   // kp x2
+                          mg_df_mxf4_auto_cfg(6144u, 6656u, 1u, false) == 2u &&   // q|k|v TP 1
+                          mg_df_mxf4_auto_cfg(3072u, 6656u, 1u, false) == 2u &&   // q|k|v TP 2 (boundary)
+                          mg_df_mxf4_auto_cfg(6656u, 4096u, 1u, false) == 2u &&   // o_proj
+                          mg_df_mxf4_auto_cfg(19968u, 6656u, 1u, true) == 2u &&   // gate/up/SwiGLU TP 1
+                          mg_df_mxf4_auto_cfg(9984u, 6656u, 1u, true) == 2u &&    // gate/up/SwiGLU TP 2
+                          mg_df_mxf4_auto_cfg(6656u, 19968u, 1u, false) == 2u;    // down
+        report(gb10, "auto cfg GB10 T1: kp cfg 0; q|k|v / o_proj / gate-up-SwiGLU / down cfg 2");
+    }
+}
+
 // =====================================================================================================================
 // Micro-benchmark (GB10): full 5-layer drafter projection chain at R = 16 (CUDA-graph replay)
 // =====================================================================================================================
@@ -980,6 +1011,9 @@ void bench(bool head_full) {
     std::printf("  cfg sweep W4A4 T1 (5 layers, ms | GB/s):\n");
     for (int op = 0; op < 5; ++op) {
         std::printf("      %-15s", names[op]);
+        const uint32_t sweep_n[5] = {KP, QD + 2u * KVD, H, I, H};
+        const uint32_t sweep_k[5] = {H, H, QD, H, I};
+        std::printf(" auto=%u", mg_df_mxf4_auto_cfg(sweep_n[op], sweep_k[op], 1u, op == 3));
         for (int c = -1; c < 3; ++c) {
             const float t = time_graph(chain(1, 1, op, c), 20);
             std::printf(" cfg %2d %7.4f | %5.1f", c, double(t) / 1e3, gbs(op_bytes(op, 1), t));
@@ -1095,6 +1129,7 @@ int main(int argc, char** argv) {
     test_wquant_device();
     test_guards();
     test_attrs();
+    test_auto_cfg();
     if (do_bench) bench(head_full);
 
     cudaStreamDestroy(g_s);
