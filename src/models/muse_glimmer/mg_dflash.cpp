@@ -28,6 +28,13 @@
 //   gate, up, swiglu              -> mg_df_gate_up_swiglu_w4a16_mma (~1 BF16 ulp; OPT-IN STATOR_MG_DFLASH_FUSED_MLP=1:
 //                                    GB10 microbench: unfused 739.8 us beat fused 756.8 us, so unfused by default)
 //   lm_head + top-16              -> mg_df_lm_head_top16_mma        (no logits buffer; STATOR_NO_MG_DF_FUSED_HEAD=1)
+// Wave G6a (latched once at load; kernels/mg_decode_fused_mma.hpp, BITWISE == the r16 W4A16 MMA calls they replace, so
+// proposals / scores, G0 / G1 and TP = 2 rank parity are unchanged; only when the W4A16 MMA itself runs):
+//   gate, up, swiglu (block body) -> mg_nvfp4_gate_up_swiglu_w4a16_mma (ONE launch, no gate / up BF16 round trip;
+//                                    default ON, rollback STATOR_NO_MG_DF_W4F=1 => r16 gate -> r16 up -> mg_swiglu_exact)
+//   o_proj, down, NVFP4 kp        -> mg_nvfp4_w4a16_single_mma (OPT-IN A/B STATOR_MG_DF_W4F_LINEAR=1; default stays
+//                                    on r16: GB10 R = 16 r16 beat single on [6656, 2048] 1.24x and [6656, 9984] 1.04x)
+//   q|k|v stays on mg_df_qkv_w4a16_mma (already one launch).
 // TP = 2: o_proj / down write BF16 partials reduced by comm->all_reduce_bf16 (STATOR_NO_MG_BF16_AR=1 => F32 + FP32 AR).
 // Wave D (each latched once at load, see mg_dflash.hpp rollback flags):
 //   D3a  local top-16 -> mg_df_head_screen_top16 (SVD screen built per rank at load; TP = 2 merge unchanged)
@@ -69,6 +76,7 @@
 #include "mg_dflash.hpp"
 
 #include "format/json_meta.hpp"
+#include "kernels/mg_decode_fused_mma.hpp"
 #include "kernels/mg_dflash_fused_exact.hpp"
 #include "kernels/mg_dflash_kernels.hpp"
 #include "kernels/mg_dflash_mxf4.hpp"
@@ -109,6 +117,12 @@ Status fmt_err(std::string m) { return err(ErrorCode::FormatError, std::move(m))
 // unfused gate GEMV -> up GEMV -> mg_swiglu_exact chain measured faster (739.8 us vs 756.8 us).
 constexpr const char* kMgDfFusedMlpEnv = "STATOR_MG_DFLASH_FUSED_MLP";
 bool env_flag_enables(const char* v) noexcept { return mg_df_detail::env_flag_disables(v); }  // same "set" rule
+
+// Wave G6a (cached at create(); BITWISE-transparent, so neither flag changes a proposal bit):
+//   rollback: set => body gate / up / SwiGLU back to r16 gate -> r16 up -> mg_swiglu_exact (also kills the A/B below).
+constexpr const char* kMgDfNoW4fEnv = "STATOR_NO_MG_DF_W4F";
+//   opt-in A/B: set => o_proj / down / NVFP4 kp on mg_nvfp4_w4a16_single_mma instead of mg_nvfp4_w4a16_r16_mma.
+constexpr const char* kMgDfW4fLinearEnv = "STATOR_MG_DF_W4F_LINEAR";
 
 // Prefill-ingest rollback flags (local to the drafter TU; cached at create()).
 constexpr const char* kMgDfNoMxf4IngestEnv = "STATOR_NO_MG_DF_MXF4_INGEST";  // batched MXF4 ingest -> 16-row chunks
@@ -672,6 +686,9 @@ struct MgDFlashDrafter::Impl {
     uint32_t        df_mxf4_terms  = 0;      // body activation terms (STATOR_MG_DF_MXF4_TERMS: 1 default, or 2)
     uint32_t        df_mxf4_head_terms = 0;  // head activation terms (STATOR_MG_DF_MXF4_HEAD_TERMS: 2 default, or 1)
     uint32_t        suffix_max_k   = kMgDfSuffixDefaultMaxK;  // STATOR_MG_SUFFIX_MAX_K (1..63)
+    // Wave G6a (latched ONCE at load; both need w4a16: they are bitwise == the r16 MMA, NOT the exact GEMV):
+    bool            df_w4f     = false;  // body gate + up + SwiGLU in ONE w4f launch (rollback STATOR_NO_MG_DF_W4F)
+    bool            df_w4f_lin = false;  // o_proj / down / NVFP4 kp via w4f single (OPT-IN STATOR_MG_DF_W4F_LINEAR=1)
     uint32_t        fc_col0 = 0;        // first taps column of this rank's fc K slice (0 unless shard_fc)
     uint32_t        ing_tile = 0;       // rows per batched ingest tile (0 while df_mxf4 is off)
     uint32_t        H = 0, Il = 0, Hql = 0, Hkvl = 0, QDl = 0, KVl = 0, G = 0, kp_n = 0, B = 0, T = 0, Hr = 0, V = 0;
@@ -858,6 +875,9 @@ struct MgDFlashDrafter::Impl {
         fused   = w4a16 && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoFusedEnv));
         fused_head = w4a16 && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoFusedHeadEnv));
         bf16_ar = opt.tp_size > 1u && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoBf16ArEnv));
+        // Wave G6a (gate / up eligibility re-checked once the weights are resident).
+        df_w4f     = w4a16 && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoW4fEnv));
+        df_w4f_lin = df_w4f && env_flag_enables(std::getenv(kMgDfW4fLinearEnv));
         // Wave F3 flags (eligibility re-checked once the weights are resident).
         // W4A4 body / head are OPT-IN and INDEPENDENT: STATOR_MG_DF_MXF4_{BODY,HEAD}=1 enables,
         // STATOR_NO_MG_DF_MXF4_{BODY,HEAD}=1 kill switch wins. The W4A4 body costs drafter acceptance (GB10 tok/upd
@@ -1070,6 +1090,16 @@ struct MgDFlashDrafter::Impl {
             }
         }
         fused_mlp = fused && env_flag_enables(std::getenv(kMgDfFusedMlpEnv));
+        // Wave G6a: the w4f gate / up / SwiGLU is bitwise == r16 gate -> r16 up -> mg_swiglu_exact only where lin()
+        // itself takes the r16 MMA (w4a16 && r16-eligible on the body input view cr) and gate / up share (N, K).
+        if (df_w4f) {
+            const uint16_t* const cx = dptr<const uint16_t>(cr);
+            for (const Layer& L : layers) {
+                df_w4f = df_w4f && L.gate.n == L.up.n && L.gate.k == L.up.k &&
+                         kn::mg_nvfp4_w4a16_r16_mma_eligible(cx, L.gate.w()) &&
+                         kn::mg_nvfp4_w4a16_r16_mma_eligible(cx, L.up.w());
+            }
+        }
         if (fused_head) fused_head = kn::mg_nvfp4_w4a16_r16_mma_eligible(dptr<const uint16_t>(hf, hb), lm_weight());
         // ---- Wave F3: native W4A4 body / head / ingest chunks (every weight checked ONCE; never re-decided) ----
         df_mxf4_body = want_mxf4_body;
@@ -1225,6 +1255,12 @@ struct MgDFlashDrafter::Impl {
     // silu(gate(x)) * up(x) -> out ([rows, Il] BF16); the unfused path uses `tmp` for up(x).
     Status gate_up(cudaStream_t s, const uint16_t* xin, const Layer& L, uint16_t* out, uint16_t* tmp, uint32_t rows) {
         if (fused_mlp) return kn::mg_df_gate_up_swiglu_w4a16_mma(s, xin, L.gate.w(), L.up.w(), out, rows);
+        // G6a: ONE launch, BITWISE == the three below (tmp untouched). Unsupported (host validation, nothing enqueued)
+        // => the unfused chain, which then takes the same per-weight kernel as before.
+        if (df_w4f) {
+            const Status st = kn::mg_nvfp4_gate_up_swiglu_w4a16_mma(s, xin, L.gate.w(), L.up.w(), out, rows);
+            if (st.code != ErrorCode::Unsupported) return st;
+        }
         MDF_TRY(lin(s, xin, L.gate.w(), out, DType::BF16, rows));
         MDF_TRY(lin(s, xin, L.up.w(), tmp, DType::BF16, rows));
         return kn::mg_swiglu_exact(s, out, tmp, out, rows, Il);
@@ -1272,6 +1308,12 @@ struct MgDFlashDrafter::Impl {
             kn::MgDfMxf4Act a{};
             Status          st = mq(s, xin, rows, w.k, df_mxf4_terms, &a);
             if (st.ok()) st = kn::mg_df_mxf4_linear(s, a, w, out, dt);
+            if (st.code != ErrorCode::Unsupported) return st;
+        }
+        // G6a opt-in A/B: BITWISE == lin()'s r16 MMA. Unsupported (r16-ineligible weight / view, nothing enqueued) =>
+        // lin(), which then takes the exact GEMV for that weight exactly as without the flag.
+        if (df_w4f_lin) {
+            const Status st = kn::mg_nvfp4_w4a16_single_mma(s, xin, w, out, dt, rows);
             if (st.code != ErrorCode::Unsupported) return st;
         }
         return lin(s, xin, w, out, dt, rows);

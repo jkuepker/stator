@@ -23,6 +23,8 @@
 //     two safetensors files): load, chunked ingest, propose (graphs on == off == repeated replays, bitwise), skip_to /
 //     ingest_append window rules, ingest refusals, suffix bypass; fused paths on by default, and a fused-off drafter
 //     (STATOR_NO_MG_DFLASH_FUSED=1 + STATOR_NO_MG_DF_FUSED_HEAD=1) still proposes in-vocab chains.
+//   * Wave G6a: w4f gate / up / SwiGLU on (default) == STATOR_NO_MG_DF_W4F=1 == + STATOR_MG_DF_W4F_LINEAR=1, every
+//     proposal field BITWISE (two slots, warm-up / capture / replay, k_req 15 and 5).
 //
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device (the CPU section still runs and can fail with 1).
 
@@ -1010,6 +1012,84 @@ bool write_fixture(const std::string& dir, const mg::MgDFlashConfig& c) {
     return true;
 }
 
+// Field-wise BITWISE equality of two proposals (memcmp per field: no struct padding compared).
+bool same_proposal(const mg::MgDFlashProposal& a, const mg::MgDFlashProposal& b) {
+    return a.k == b.k && a.from_suffix == b.from_suffix && std::memcmp(a.ids, b.ids, sizeof(a.ids)) == 0 &&
+           std::memcmp(a.probs, b.probs, sizeof(a.probs)) == 0 && std::memcmp(a.alt_ids, b.alt_ids, sizeof(a.alt_ids)) == 0 &&
+           std::memcmp(a.alt_probs, b.alt_probs, sizeof(a.alt_probs)) == 0 &&
+           std::memcmp(a.alt2_ids, b.alt2_ids, sizeof(a.alt2_ids)) == 0 &&
+           std::memcmp(a.alt3_ids, b.alt3_ids, sizeof(a.alt3_ids)) == 0 && a.has_tree == b.has_tree &&
+           a.tree_n_nodes == b.tree_n_nodes && a.tree_max_depth == b.tree_max_depth &&
+           std::memcmp(a.tree_ids, b.tree_ids, sizeof(a.tree_ids)) == 0 &&
+           std::memcmp(a.tree_parents, b.tree_parents, sizeof(a.tree_parents)) == 0;
+}
+
+// Sets (value != nullptr) or unsets env var `name` for the scope; restores the previous state on exit.
+struct ScopedEnv {
+    const char* name;
+    bool        had;
+    std::string prev;
+    ScopedEnv(const char* n, const char* value) : name(n), had(std::getenv(n) != nullptr) {
+        if (had) prev = std::getenv(n);
+        if (value != nullptr) setenv(n, value, 1);
+        else unsetenv(n);
+    }
+    ~ScopedEnv() {
+        if (had) setenv(name, prev.c_str(), 1);
+        else unsetenv(name);
+    }
+    ScopedEnv(const ScopedEnv&)            = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+};
+
+// Wave G6a: the w4f gate / up / SwiGLU fusion (default on; STATOR_NO_MG_DF_W4F=1 rollback) and the opt-in w4f single
+// linear (STATOR_MG_DF_W4F_LINEAR=1: o_proj / down / NVFP4 kp) are BITWISE == the r16 W4A16 path, so every proposal
+// field (ids, probs, alternates, tree) must be identical across the three drafters, eager warm-up / capture / replay.
+void test_drafter_w4f(stator::CudaDevice& dev, stator::CudaStream& st, const std::string& dir,
+                      const mg::MgDFlashTarget& t, uint32_t V) {
+    constexpr const char* kNoW4f     = "STATOR_NO_MG_DF_W4F";      // == mg_dflash.cpp kMgDfNoW4fEnv
+    constexpr const char* kW4fLinear = "STATOR_MG_DF_W4F_LINEAR";  // == mg_dflash.cpp kMgDfW4fLinearEnv
+    const bool w4 = !dd::env_flag_disables(std::getenv(kn::kMgNoW4a16MmaEnv)) &&
+                    !dd::env_flag_disables(std::getenv(mg::kMgDfNoMmaEnv));
+    if (!w4) std::printf("[mg_dflash] NOTE w4f bitwise check vacuous (W4A16 MMA rolled back: w4f latches off)\n");
+    constexpr int kProps = 5;  // slot 0: warm-up, capture, replay, k_req 5; slot 1: other anchor / window
+    // mode 0: w4f default (on), 1: STATOR_NO_MG_DF_W4F=1, 2: w4f + opt-in single linear.
+    mg::MgDFlashProposal res[3][kProps];
+    for (int mode = 0; mode < 3; ++mode) {
+        ScopedEnv no_w4f(kNoW4f, mode == 1 ? "1" : nullptr);
+        ScopedEnv w4f_lin(kW4fLinear, mode == 2 ? "1" : nullptr);
+        // Opt-ins that take gate / up off the W4A16 r16 path in every mode would make the check vacuous.
+        ScopedEnv no_fused_mlp("STATOR_MG_DFLASH_FUSED_MLP", nullptr);  // == mg_dflash.cpp kMgDfFusedMlpEnv
+        ScopedEnv no_mxf4_body(mg::kMgDfMxf4BodyEnv, nullptr);
+        mg::MgDFlashOptions o{};
+        o.num_slots          = 2;
+        o.enable_cuda_graphs = true;
+        std::unique_ptr<mg::MgDFlashDrafter> d;
+        CHECK_OK(mg::MgDFlashDrafter::create(dev, st, dir, o, t, &d));
+        if (!d) return;
+        CHECK_OK(d->ingest(st, 0u, 0u, 40u, 0u));
+        for (int i = 0; i < 3; ++i) CHECK_OK(d->propose(st, 0u, 7, 40u, 15u, &res[mode][i]));
+        CHECK_OK(d->propose(st, 0u, 7, 40u, 5u, &res[mode][3]));
+        CHECK_OK(d->ingest(st, 1u, 0u, 64u, 0u));
+        CHECK_OK(d->propose(st, 1u, 3, 64u, 15u, &res[mode][4]));
+        bool in_vocab = true;
+        for (int i = 0; i < kProps; ++i) {
+            in_vocab = in_vocab && res[mode][i].k <= 15u;
+            for (uint32_t j = 0; j < res[mode][i].k; ++j)
+                in_vocab = in_vocab && res[mode][i].ids[j] >= 0 && uint32_t(res[mode][i].ids[j]) < V;
+        }
+        CHECK(in_vocab);
+        CHECK(same_proposal(res[mode][1], res[mode][0]) && same_proposal(res[mode][2], res[mode][0]));
+    }
+    bool on_off = true, lin_on = true;
+    for (int i = 0; i < kProps; ++i) {
+        on_off = on_off && same_proposal(res[0][i], res[1][i]);
+        lin_on = lin_on && same_proposal(res[2][i], res[0][i]);
+    }
+    CHECK(on_off);  // w4f gate / up / SwiGLU on == STATOR_NO_MG_DF_W4F=1 (bitwise)
+    CHECK(lin_on);  // + STATOR_MG_DF_W4F_LINEAR=1 single linear == default (bitwise)
+}
+
 void test_drafter() {
     if (!stator::format::json_meta_backend_available()) {
         std::printf("[mg_dflash] SKIP drafter runtime (no simdjson backend)\n");
@@ -1169,6 +1249,8 @@ void test_drafter() {
         if (prev_h != nullptr) setenv(mg::kMgDfNoFusedHeadEnv, keep_h.c_str(), 1);
         else unsetenv(mg::kMgDfNoFusedHeadEnv);
     }
+
+    test_drafter_w4f(*dev, *st, dir, t, V);
 }
 
 } // namespace
