@@ -1036,9 +1036,9 @@ void cpu_helper_tests() {
     ::unsetenv(mg::kMgAdaptiveTree32Env);
     ::unsetenv(mg::kMgNoAdaptiveTree32Env);
     ::unsetenv(mg::kMgHybridTreeV2Env);
-    const bool a_def_off = !mg::mg_adaptive_tree32_enabled();
-    ::setenv(mg::kMgHybridTreeV2Env, "1", 1);  // hybrid_v2's opt-in does not enable adaptive32 (and vice versa)
-    const bool a_indep = !mg::mg_adaptive_tree32_enabled();
+    const bool a_def_on = mg::mg_adaptive_tree32_enabled();
+    ::setenv(mg::kMgHybridTreeV2Env, "1", 1);  // hybrid_v2's opt-in does not alter adaptive32 helper
+    const bool a_indep = mg::mg_adaptive_tree32_enabled();
     ::unsetenv(mg::kMgHybridTreeV2Env);
     ::setenv(mg::kMgAdaptiveTree32Env, "0", 1);
     const bool a_zero_off = !mg::mg_adaptive_tree32_enabled();
@@ -1051,10 +1051,10 @@ void cpu_helper_tests() {
     ::unsetenv(mg::kMgAdaptiveTree32Env);
     const bool a_kill_only = !mg::mg_adaptive_tree32_enabled();
     ::unsetenv(mg::kMgNoAdaptiveTree32Env);
-    report(a_def_off && a_indep && a_zero_off && a_opt_in && a_kill0 && a_killed && a_kill_only &&
+    report(a_def_on && a_indep && a_zero_off && a_opt_in && a_kill0 && a_killed && a_kill_only &&
                std::strcmp(mg::kMgAdaptiveTree32Env, "STATOR_MG_ADAPTIVE_TREE32") == 0 &&
                std::strcmp(mg::kMgNoAdaptiveTree32Env, "STATOR_NO_MG_ADAPTIVE_TREE32") == 0,
-           "adaptive32 default OFF, STATOR_MG_ADAPTIVE_TREE32=1 opt-in (independent of STATOR_MG_HYBRID_TREE_V2), "
+           "adaptive32 default ON (Wave G10), STATOR_MG_ADAPTIVE_TREE32=0 disables, "
            "STATOR_NO_MG_ADAPTIVE_TREE32=1 kill switch wins");
 
     // Wave G7b adaptive32 knobs: pure parser + environment reader (defaults == G6b).

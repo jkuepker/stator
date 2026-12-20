@@ -212,10 +212,10 @@ uint32_t mg_adaptive_parse_knob(const char* s, uint32_t lo, uint32_t hi, uint32_
 MgAdaptiveTreeParams mg_adaptive_tree_params_from_env() noexcept;
 
 // Smart-tree / comb tree node budget: STATOR_MG_TREE_NODES as a plain decimal integer (optional sign, whole string
-// consumed), clamped to [1, kMgTreeMaxNodes]; unset / empty / non-numeric => kMgTreeDefaultNodes (31: flat #1 + #2
-// comb, measured optimal on 2x DGX Spark GB10 vs 45/60/64 which turn compute-bound); out-of-range magnitudes clamp
+// consumed), clamped to [1, kMgTreeMaxNodes]; unset / empty / non-numeric => kMgTreeDefaultNodes (32: Wave G10 winner
+// with adaptive_tree32=1 on 2x DGX Spark GB10); out-of-range magnitudes clamp
 // (negative => 1, overflow => 64). Read ONCE at init (drafter create / engine create), cross-checked by tp_check_peer.
-inline constexpr uint32_t kMgTreeDefaultNodes = 31;
+inline constexpr uint32_t kMgTreeDefaultNodes = 32;
 uint32_t mg_tree_nodes_from_env() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------------

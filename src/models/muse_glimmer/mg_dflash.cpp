@@ -878,21 +878,23 @@ struct MgDFlashDrafter::Impl {
         // Wave G6a (gate / up eligibility re-checked once the weights are resident).
         df_w4f     = w4a16 && !mg_df_detail::env_flag_disables(std::getenv(kMgDfNoW4fEnv));
         df_w4f_lin = df_w4f && env_flag_enables(std::getenv(kMgDfW4fLinearEnv));
-        // Wave F3 flags (eligibility re-checked once the weights are resident).
-        // W4A4 body / head are OPT-IN and INDEPENDENT: STATOR_MG_DF_MXF4_{BODY,HEAD}=1 enables,
-        // STATOR_NO_MG_DF_MXF4_{BODY,HEAD}=1 kill switch wins. The W4A4 body costs drafter acceptance (GB10 tok/upd
-        // -12..-20 %) for ~0.4 ms; the W4A4 head alone (T = 2) beats the W4A16 fused head (2.016 vs 2.201 ms) at
-        // top-16 overlap 0.988, so W4A16 body + W4A4 head is a valid split.
-        const bool want_mxf4_body = use_mma && env_flag_enables(std::getenv(kMgDfMxf4BodyEnv)) &&
+        // Wave F3 / G10 flags (eligibility re-checked once the weights are resident).
+        // W4A4 body / head are default ON (Wave G10 verified 89.80 tok/s BetterBench with bt2/ht2);
+        // explicit STATOR_MG_DF_MXF4_{BODY,HEAD}=0 or kill switch STATOR_NO_MG_DF_MXF4_{BODY,HEAD}=1 disables them.
+        const char* be            = std::getenv(kMgDfMxf4BodyEnv);
+        const bool  body_off      = (be != nullptr && be[0] == '0' && be[1] == '\0');
+        const char* he            = std::getenv(kMgDfMxf4HeadEnv);
+        const bool  head_off      = (he != nullptr && he[0] == '0' && he[1] == '\0');
+        const bool want_mxf4_body = use_mma && !body_off &&
                                     !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfMxf4BodyEnv)) &&
                                     kn::mg_df_mxf4_device_ok();
-        const bool want_mxf4_head = use_mma && env_flag_enables(std::getenv(kMgDfMxf4HeadEnv)) &&
+        const bool want_mxf4_head = use_mma && !head_off &&
                                     !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfMxf4HeadEnv)) &&
                                     kn::mg_df_mxf4_device_ok();
         df_kp_nvfp4   = !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfKpNvfp4Env));
         {
             const char* tv = std::getenv(kn::kMgDfMxf4TermsEnv);
-            df_mxf4_terms  = (tv != nullptr && tv[0] == '2' && tv[1] == '\0') ? 2u : 1u;
+            df_mxf4_terms  = (tv != nullptr && tv[0] == '1' && tv[1] == '\0') ? 1u : 2u;
             const char* hv = std::getenv(kMgDfMxf4HeadTermsEnv);
             df_mxf4_head_terms = (hv != nullptr && hv[0] == '1' && hv[1] == '\0') ? 1u : 2u;
         }

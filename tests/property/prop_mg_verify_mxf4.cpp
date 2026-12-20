@@ -411,7 +411,7 @@ bool prop_env(const prop::Config& cfg) {
         [](const EnvIn& in, std::string* why) {
             const char* v       = in.null ? nullptr : in.s.c_str();
             const bool  want_f  = !in.null && !in.s.empty() && in.s != "0";
-            const uint32_t want_t = (!in.null && in.s == "1") ? 1u : 2u;
+            const uint32_t want_t = (!in.null && in.s == "2") ? 2u : 1u;
             const bool  got_f   = mg_verify_mxf4_flag_set(v);
             const uint32_t got_t = mg_verify_mxf4_parse_terms(v);
             if (got_f != want_f || got_t != want_t) {

@@ -3785,9 +3785,13 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                     kn::mg_nvfp4_prefill_mxf4_device_ok();
     I.verify_mxf4_terms = kn::mg_verify_mxf4_terms_from_env();
     //   G2a: MXF4 quant of the next-norm output fused into the D1 RoCE collective (needs both D1 and the W4A4 GEMMs).
-    //   Opt-in (R = 31 nsys: +4.65 ms/step from the padded CTAs' ld.acquire.sys polling); the kill switch wins.
-    I.roce_quant_fuse =
-        I.roce_fuse && I.verify_mxf4 && env_flag(kMgRoceQuantFuseEnv) && !env_flag(kMgNoRoceQuantFuseEnv);
+    //   Wave G10 default ON (verified 89.80 tok/s BetterBench with pad32 + rows_zero + fused absmax);
+    //   explicit STATOR_MG_ROCE_QUANT_FUSE=0 or kill switch STATOR_NO_MG_ROCE_QUANT_FUSE=1 disables it.
+    {
+        const char* qfe    = std::getenv(kMgRoceQuantFuseEnv);
+        const bool  qf_off = (qfe != nullptr && qfe[0] == '0' && qfe[1] == '\0');
+        I.roce_quant_fuse  = I.roce_fuse && I.verify_mxf4 && !qf_off && !env_flag(kMgNoRoceQuantFuseEnv);
+    }
     //   G2b: FP8 E4M3 group-128 RoCE AllReduce (opt-in until GSM8K n = 50 >= 48 / 50; the kill switch wins).
     I.fp8_ar = I.roce_fuse && env_flag(kMgFp8ArEnv) && !env_flag(kMgNoFp8ArEnv);
     //   G2b: hybrid W4A16 gate_up + qkvg / W4A4 o_proj + mlp_down + lm_head at R <= 32 (opt-in until benchmarked).
@@ -3846,20 +3850,26 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
         I.df_suffix = I.cfg.spec.dflash_suffix_bypass && I.df->suffix_enabled();
         // Wave D2: smart tree iff the drafter latched its best-first selector (!STATOR_NO_MG_SMART_TREE).
         I.smart_tree = I.tree_verify && I.df->smart_tree_enabled();
-        // Wave G6b: adaptive32 builder (opt-in STATOR_MG_ADAPTIVE_TREE32=1, kill switch STATOR_NO_MG_ADAPTIVE_TREE32=1);
-        // supersedes hybrid_v2 / hybrid64 when set (same bundle hybrid data).
-        I.adaptive_tree32 = I.tree_verify && !I.smart_tree && mg_adaptive_tree32_enabled();
+        // Wave G6b / G10: adaptive32 builder (default ON, STATOR_MG_ADAPTIVE_TREE32=0 or
+        // STATOR_NO_MG_ADAPTIVE_TREE32=1 disables); explicit comb31_v2 / hybrid_v2 / hybrid64 override the default
+        // unless STATOR_MG_ADAPTIVE_TREE32 is explicitly enabled.
+        const bool want_hybrid_v2 = mg_hybrid_tree_v2_enabled();
+        const bool want_hybrid64  = mg_hybrid_tree_enabled();
+        const bool want_comb31_v2 = mg_comb31_v2_latched();
+        const char* ae            = std::getenv(kMgAdaptiveTree32Env);
+        const bool adap_set_on    = (ae != nullptr && ae[0] != '\0' && !(ae[0] == '0' && ae[1] == '\0'));
+        I.adaptive_tree32 = I.tree_verify && !I.smart_tree && mg_adaptive_tree32_enabled() &&
+                            (adap_set_on || (!want_hybrid_v2 && !want_hybrid64 && !want_comb31_v2));
         // Wave G7b: adaptive32 knobs latched ONCE here (defaults when adaptive32 is off; tp_check_peer word 10).
         I.adap = I.adaptive_tree32 ? mg_adaptive_tree_params_from_env() : MgAdaptiveTreeParams{};
         // Wave G5b: hybrid_v2 builder (opt-in STATOR_MG_HYBRID_TREE_V2=1, kill switch STATOR_NO_MG_HYBRID_TREE_V2=1);
         // independent of STATOR_MG_HYBRID_TREE and supersedes it when both are set (same bundle hybrid data).
-        I.hybrid_tree_v2 = I.tree_verify && !I.smart_tree && !I.adaptive_tree32 && mg_hybrid_tree_v2_enabled();
+        I.hybrid_tree_v2 = I.tree_verify && !I.smart_tree && !I.adaptive_tree32 && want_hybrid_v2;
         // Wave F4: hybrid64 builder (opt-in STATOR_MG_HYBRID_TREE=1, kill switch STATOR_NO_MG_HYBRID_TREE=1).
-        I.hybrid_tree = I.tree_verify && !I.smart_tree && !I.adaptive_tree32 && !I.hybrid_tree_v2 &&
-                        mg_hybrid_tree_enabled();
+        I.hybrid_tree = I.tree_verify && !I.smart_tree && !I.adaptive_tree32 && !I.hybrid_tree_v2 && want_hybrid64;
         // Wave G3b / G5b: comb64 v2 slot layout (STATOR_MG_COMB31_V2=1, kill switch STATOR_NO_MG_COMB31_V2=1), latched
         // here so the step path passes it explicitly (no lazy getenv on the first build) and tp_check_peer sees it.
-        I.comb31_v2 = I.tree_verify && mg_comb31_v2_latched();
+        I.comb31_v2 = I.tree_verify && want_comb31_v2;
     }
 
     // Slots: SWA rings + this slot's full-attention pages, within the KV budget.

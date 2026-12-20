@@ -1060,7 +1060,7 @@ void test_drafter_w4f(stator::CudaDevice& dev, stator::CudaStream& st, const std
         ScopedEnv w4f_lin(kW4fLinear, mode == 2 ? "1" : nullptr);
         // Opt-ins that take gate / up off the W4A16 r16 path in every mode would make the check vacuous.
         ScopedEnv no_fused_mlp("STATOR_MG_DFLASH_FUSED_MLP", nullptr);  // == mg_dflash.cpp kMgDfFusedMlpEnv
-        ScopedEnv no_mxf4_body(mg::kMgDfMxf4BodyEnv, nullptr);
+        ScopedEnv no_mxf4_body(kn::kMgNoDfMxf4BodyEnv, "1");
         mg::MgDFlashOptions o{};
         o.num_slots          = 2;
         o.enable_cuda_graphs = true;

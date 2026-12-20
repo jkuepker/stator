@@ -941,7 +941,7 @@ bool t9_tree_nodes_env() {
         const char* v;  // nullptr => unset
         uint32_t    want;
     };
-    static const Case kCases[] = {{nullptr, 31u}, {"", 31u},   {"abc", 31u}, {"12x", 31u}, {"16 ", 31u},
+    static const Case kCases[] = {{nullptr, 32u}, {"", 32u},   {"abc", 32u}, {"12x", 32u}, {"16 ", 32u},
                                   {"16", 16u},    {"24", 24u}, {"32", 32u},  {"33", 33u},  {"48", 48u},
                                   {"64", 64u},    {"1", 1u},   {"+8", 8u},   {"0", 1u},    {"-3", 1u},
                                   {"65", 64u},    {"99999999999999999999", 64u},           {"-99999999999999999999", 1u}};
@@ -2300,7 +2300,7 @@ bool t15_hybrid_env() {
     chk("yes", "", true, "any value on");
     unsetenv(mg::kMgHybridTreeEnv);
     unsetenv(mg::kMgNoHybridTreeEnv);
-    if (mg::kMgTreeDefaultNodes != 31u) {
+    if (mg::kMgTreeDefaultNodes != 32u) {
         std::printf("[prop] FAIL T15 default nodes changed\n");
         ok = false;
     }
@@ -2652,10 +2652,10 @@ bool t19_hybrid_v2_env() {
         bool        want;
     };
     static const Case kCases[] = {
-        {nullptr, nullptr, nullptr, false}, {"", nullptr, nullptr, false},   {"0", nullptr, nullptr, false},
+        {nullptr, nullptr, nullptr, true},  {"", nullptr, nullptr, true},    {"0", nullptr, nullptr, false},
         {"1", nullptr, nullptr, true},      {"yes", nullptr, nullptr, true}, {"1", "", nullptr, true},
         {"1", "0", nullptr, true},          {"1", "1", nullptr, false},      {"yes", "yes", nullptr, false},
-        {nullptr, "1", nullptr, false},     {nullptr, nullptr, "1", false},  {"1", nullptr, "1", true},
+        {nullptr, "1", nullptr, false},     {nullptr, nullptr, "1", true},   {"1", nullptr, "1", true},
         {"1", "1", "1", false},             {"0", nullptr, "1", false},
     };
     bool ok = std::strcmp(mg::kMgHybridTreeV2Env, "STATOR_MG_HYBRID_TREE_V2") == 0 &&
@@ -3145,10 +3145,10 @@ bool t21_adaptive32_env() {
         bool        want;
     };
     static const Case kCases[] = {
-        {nullptr, nullptr, nullptr, false}, {"", nullptr, nullptr, false},   {"0", nullptr, nullptr, false},
+        {nullptr, nullptr, nullptr, true},  {"", nullptr, nullptr, true},    {"0", nullptr, nullptr, false},
         {"1", nullptr, nullptr, true},      {"yes", nullptr, nullptr, true}, {"1", "", nullptr, true},
         {"1", "0", nullptr, true},          {"1", "1", nullptr, false},      {"yes", "yes", nullptr, false},
-        {nullptr, "1", nullptr, false},     {nullptr, nullptr, "1", false},  {"1", nullptr, "1", true},
+        {nullptr, "1", nullptr, false},     {nullptr, nullptr, "1", true},   {"1", nullptr, "1", true},
         {"1", "1", "1", false},             {"0", nullptr, "1", false},
     };
     bool ok = std::strcmp(mg::kMgAdaptiveTree32Env, "STATOR_MG_ADAPTIVE_TREE32") == 0 &&
@@ -3166,7 +3166,7 @@ bool t21_adaptive32_env() {
         }
     }
     for (uint32_t i = 0; i < 3u; ++i) set_env(names[i], had[i] ? saved[i].c_str() : nullptr);
-    std::printf("[prop] %s T21 adaptive32 default OFF, opt-in %s, kill switch %s, independent of %s\n",
+    std::printf("[prop] %s T21 adaptive32 default ON (Wave G10), %s=0 disables, kill switch %s, independent of %s\n",
                 ok ? "PASS" : "FAIL", mg::kMgAdaptiveTree32Env, mg::kMgNoAdaptiveTree32Env, mg::kMgHybridTreeV2Env);
     return ok;
 }

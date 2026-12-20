@@ -180,7 +180,11 @@ bool mg_hybrid_tree_v2_enabled() noexcept {
 }
 
 bool mg_adaptive_tree32_enabled() noexcept {
-    return !env_flag_unset(kMgAdaptiveTree32Env) && env_flag_unset(kMgNoAdaptiveTree32Env);
+    // Wave G10 default ON (verified 89.80 tok/s BetterBench with bt2/ht2 + pure W4A4 + R=32);
+    // explicit STATOR_MG_ADAPTIVE_TREE32=0 or kill switch STATOR_NO_MG_ADAPTIVE_TREE32=1 disables it.
+    const char* e            = std::getenv(kMgAdaptiveTree32Env);
+    const bool  explicit_off = (e != nullptr && e[0] == '0' && e[1] == '\0');
+    return !explicit_off && env_flag_unset(kMgNoAdaptiveTree32Env);
 }
 
 uint32_t mg_adaptive_parse_knob(const char* s, uint32_t lo, uint32_t hi, uint32_t dflt) noexcept {

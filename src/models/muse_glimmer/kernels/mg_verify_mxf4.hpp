@@ -119,8 +119,8 @@
 namespace stator::muse_glimmer::kernels {
 
 inline constexpr const char* kMgNoVerifyMxf4Env    = "STATOR_NO_MG_VERIFY_MXF4";     // rollback flag
-inline constexpr const char* kMgVerifyMxf4TermsEnv = "STATOR_MG_VERIFY_MXF4_TERMS";  // 1 | 2 (default 2)
-inline constexpr uint32_t    kMgVerifyMxf4DefaultTerms = 2;
+inline constexpr const char* kMgVerifyMxf4TermsEnv = "STATOR_MG_VERIFY_MXF4_TERMS";  // 1 | 2 (default 1, Wave G10)
+inline constexpr uint32_t    kMgVerifyMxf4DefaultTerms = 1;
 
 inline constexpr uint32_t kMgVerifyMxf4MaxRows          = 64;          // R = 1..64 (one M tile)
 inline constexpr uint32_t kMgVerifyMxf4Threads          = 128;         // 4 warps along N

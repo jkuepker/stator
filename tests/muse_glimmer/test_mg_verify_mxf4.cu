@@ -265,9 +265,9 @@ void test_cpu() {
     report(!mg_verify_mxf4_flag_set(nullptr) && !mg_verify_mxf4_flag_set("") && !mg_verify_mxf4_flag_set("0") &&
                mg_verify_mxf4_flag_set("1") && mg_verify_mxf4_flag_set("00") && mg_verify_mxf4_flag_set("yes"),
            "STATOR_NO_MG_VERIFY_MXF4 value rule");
-    report(mg_verify_mxf4_parse_terms(nullptr) == 2u && mg_verify_mxf4_parse_terms("1") == 1u &&
-               mg_verify_mxf4_parse_terms("2") == 2u && mg_verify_mxf4_parse_terms("3") == 2u &&
-               mg_verify_mxf4_parse_terms("") == 2u && mg_verify_mxf4_parse_terms("12") == 2u,
+    report(mg_verify_mxf4_parse_terms(nullptr) == 1u && mg_verify_mxf4_parse_terms("1") == 1u &&
+               mg_verify_mxf4_parse_terms("2") == 2u && mg_verify_mxf4_parse_terms("3") == 1u &&
+               mg_verify_mxf4_parse_terms("") == 1u && mg_verify_mxf4_parse_terms("12") == 1u,
            "STATOR_MG_VERIFY_MXF4_TERMS value rule");
 }
 
