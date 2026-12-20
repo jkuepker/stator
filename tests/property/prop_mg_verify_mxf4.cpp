@@ -6,12 +6,13 @@
 //      n / k / pointer alignments
 //   P2 tile selection: BM(R) is the smallest of {16, 32, 64} >= R (0 outside 1..64), monotone in R; one M tile
 //   P3 SMEM / occupancy: for every (op, BM, T) (routing: BM 16 warp ring, BM 64 CTA ring, BM 32 CTA ring for linear
-//      T 1 / 2 + lm_head T 1, warp ring for qkvg / gate_up / lm_head T 2): pinned schedule, stage bytes == the section
+//      + gate_up (BNW 32) T 1 / 2, warp ring for qkvg / lm_head T 1 / 2): pinned schedule, stage bytes == the section
 //      sum, 128 B aligned; stages in {2, 3, 4}; static SMEM <= 48 KiB; min CTAs (>= 2) x (SMEM + 1 KiB) <= 100 KiB and
 //      maximal; pinned audit table; the argmax ring reuse fits; TP=2 projection grid counts
 //   P4 grid / segment mapping: for random segment widths n_s, the qkvg CTA ranges tile [0, total) exactly, every
 //      output column of every segment is written by exactly one (CTA, column) and no CTA writes past its segment;
-//      gate_up / lm_head grids cover [0, n) with `col < n` guarding the partial last CTA
+//      gate_up (16 columns / CTA) / lm_head grids cover [0, n) with `col < n` guarding the partial last CTA; the
+//      gate_up staged-row map (CTA ring == warp ring) is a bijection onto 16 columns x {gate, up}
 //   P5 MgMxf4Rows bounds at R = 1..64, T 1 / 2, random k: every A byte / scale word / s_row the kernel stages for
 //      rows [0, BM) and the 64-word slot block lies inside its scratch section; slot block covers all rows < BM
 //   P6 env parsing: rollback-flag and terms value rules over random strings (incl. embedded NUL / digits)
@@ -140,9 +141,9 @@ bool prop_smem() {
     // Pinned audit numbers (== the .cu static_asserts).
     ok = ok && mg_verify_mxf4_smem_bytes(32) == 18432u && mg_verify_mxf4_min_ctas(32) == 5u &&
          mg_verify_mxf4_smem_bytes(64) == 27648u && mg_verify_mxf4_min_ctas(64) == 3u;
-    // Per-kernel table over the 24 (op, BM, T) launch targets (Wave G3c routing, mg_verify_mxf4_cta_ring): BM 16 =>
-    // warp ring; BM 64 => CTA ring; BM 32 => CTA ring for linear (Store) T 1 / 2 and lm_head T 1, warp ring for qkvg,
-    // gate_up and lm_head T 2. Warp ring == the table above; CTA ring: stage = GKt x (A E2M1 BM T 32 B + A slot blocks
+    // Per-kernel table over the 24 (op, BM, T) launch targets (Wave G8b routing, mg_verify_mxf4_cta_ring): BM 16 =>
+    // warp ring; BM 64 => CTA ring; BM 32 => CTA ring for linear (Store) and gate_up (BNW 32) T 1 / 2, warp ring for
+    // qkvg and lm_head T 1 / 2. Warp ring == the table above; CTA ring: stage = GKt x (A E2M1 BM T 32 B + A slot blocks
     // T 256 B + weights BNW 36 B), 128 B aligned sections, 2..4 stages, <= 48 KiB static, >= 2 CTAs / SM, min CTAs
     // maximal, argmax ring reuse fits.
     using Op = MgVerifyMxf4Op;
@@ -159,14 +160,23 @@ bool prop_smem() {
         {Op::Qkvg, 16, 1, false, 18432, 5},         {Op::Qkvg, 16, 2, false, 18432, 5},
         {Op::Qkvg, 32, 1, false, 18432, 5},         {Op::Qkvg, 32, 2, false, 18432, 5},
         {Op::Qkvg, 64, 1, true, 27648, 3},          {Op::Qkvg, 64, 2, true, 46080, 2},
-        {Op::GateUpSwiglu, 16, 1, false, 27648, 3}, {Op::GateUpSwiglu, 16, 2, false, 27648, 3},
-        {Op::GateUpSwiglu, 32, 1, false, 27648, 3}, {Op::GateUpSwiglu, 32, 2, false, 27648, 3},
-        {Op::GateUpSwiglu, 64, 1, true, 27648, 3},  {Op::GateUpSwiglu, 64, 2, true, 41472, 2},
+        {Op::GateUpSwiglu, 16, 1, false, 18432, 5}, {Op::GateUpSwiglu, 16, 2, false, 18432, 5},
+        {Op::GateUpSwiglu, 32, 1, true, 19456, 5},  {Op::GateUpSwiglu, 32, 2, true, 29696, 3},
+        {Op::GateUpSwiglu, 64, 1, true, 27648, 3},  {Op::GateUpSwiglu, 64, 2, true, 46080, 2},
         {Op::LmHeadArgmax, 16, 1, false, 27648, 3}, {Op::LmHeadArgmax, 16, 2, false, 27648, 3},
         {Op::LmHeadArgmax, 32, 1, false, 27648, 3}, {Op::LmHeadArgmax, 32, 2, false, 27648, 3},
         {Op::LmHeadArgmax, 64, 1, true, 27648, 3},  {Op::LmHeadArgmax, 64, 2, true, 41472, 2}};
     const uint32_t gk = kMgVerifyMxf4CtaGroupKt;
-    ok = ok && kMgVerifyMxf4Bm32CtaMask == 0x03u;
+    ok = ok && kMgVerifyMxf4Bm32CtaMask == 0x0Fu;
+    // Tile widths: BNW 32 for linear / qkvg / gate_up (16 gate + 16 up rows), 64 for lm_head; output columns 32 / 16 /
+    // 64.
+    ok = ok && mg_verify_mxf4_bnw(Op::Store) == 32u && mg_verify_mxf4_bnw(Op::Qkvg) == 32u &&
+         mg_verify_mxf4_bnw(Op::GateUpSwiglu) == 32u && mg_verify_mxf4_bnw(Op::LmHeadArgmax) == 64u &&
+         mg_verify_mxf4_out_cols(Op::Store) == 32u && mg_verify_mxf4_out_cols(Op::Qkvg) == 32u &&
+         mg_verify_mxf4_out_cols(Op::GateUpSwiglu) == 16u && mg_verify_mxf4_out_cols(Op::LmHeadArgmax) == 64u &&
+         kMgVerifyMxf4GateUpBN * 2u == mg_verify_mxf4_bnw(Op::GateUpSwiglu);
+    // The SwiGLU epilogue hands bf16(y_up) pairs through the drained ring: [2 pairs][BM][4] words = 32 BM <= 32 x 64 B
+    // <= every tile's SMEM (the `sm >= 32 x kMgVerifyMxf4MaxRows` term below).
     for (const Pin& pn : pins) {
         const uint32_t bnw = mg_verify_mxf4_bnw(pn.op);
         const uint32_t sm  = mg_verify_mxf4_smem_bytes(pn.op, pn.bm, pn.t);
@@ -206,7 +216,7 @@ bool prop_smem() {
     const uint32_t op   = mg_verify_mxf4_ctas(kMgHiddenSize, MgVerifyMxf4Op::Store);
     const uint32_t gu   = mg_verify_mxf4_ctas(kMgInterSize / 2u, MgVerifyMxf4Op::GateUpSwiglu);
     const uint32_t lm   = mg_verify_mxf4_ctas(kMgVocabSize / 2u, MgVerifyMxf4Op::LmHeadArgmax);
-    ok = ok && qkvg == 136u && op == 208u && gu == 312u && lm == 1579u;
+    ok = ok && qkvg == 136u && op == 208u && gu == 624u && gu % 48u == 0u && lm == 1579u;  // gate_up: 13 x 48 SMs
     ok = ok && mg_verify_mxf4_lm_head_workspace_bytes(kMgVocabSize / 2u, 64) == 8ull * 64u * 1579u &&
          mg_verify_mxf4_lm_head_workspace_bytes(64, 1) == 8u;
     std::printf("[prop] %s P3 SMEM / occupancy table + TP=2 grids\n", ok ? "PASS" : "FAIL");
@@ -263,7 +273,7 @@ bool prop_segments(const prop::Config& cfg) {
                     }
                 }
             }
-            // gate_up (32 output columns / CTA over 64 staged rows) and lm_head (64 / CTA): cover [0, n), the last
+            // gate_up (16 output columns / CTA over 32 staged rows) and lm_head (64 / CTA): cover [0, n), the last
             // CTA is partial iff n % bn != 0, no CTA starts past n.
             for (uint32_t s = 0; s < 4; ++s) {
                 const uint32_t n = in.n[s];
@@ -274,14 +284,25 @@ bool prop_segments(const prop::Config& cfg) {
                         return false;
                     }
                 }
-                // Swiglu staged-row map: row br = (wn * 2 + kind) * 8 + i -> output column c0 + wn * 8 + i of gate
-                // (kind 0) / up (kind 1): a bijection between the 64 staged rows and (32 columns x {gate, up}).
-                std::vector<uint8_t> seen(64, 0u);
-                for (uint32_t br = 0; br < 64u; ++br) {
+                // Swiglu staged-row map (BNW 32): CTA-ring row br = wn * 8 + i -> output column c0 + (br >> 4) * 8 +
+                // (br & 7) of gate ((br & 8) == 0) / up ((br & 8) != 0); warp-ring warp wn row lr -> column c0 +
+                // (wn >> 1) * 8 + lr of gate (wn even) / up (wn odd). Both: a bijection between the 32 staged rows and
+                // (16 columns x {gate, up}), identical maps, and gate / up of one column sit at the same (warp pair,
+                // lane row) so lane (gid, tig) of warps 2 p / 2 p + 1 hold the same output elements.
+                const uint32_t bnw = mg_verify_mxf4_bnw(MgVerifyMxf4Op::GateUpSwiglu);
+                const uint32_t bnc = mg_verify_mxf4_out_cols(MgVerifyMxf4Op::GateUpSwiglu);
+                std::vector<uint8_t> seen(2u * bnc, 0u);
+                for (uint32_t br = 0; br < bnw; ++br) {
                     const uint32_t col = (br >> 4) * 8u + (br & 7u), kind = (br >> 3) & 1u;
+                    const uint32_t wn = br / 8u, lr = br % 8u;
+                    const uint32_t wcol = (wn >> 1) * 8u + lr, wkind = wn & 1u;
+                    if (col >= bnc || col != wcol || kind != wkind) {
+                        *why = "swiglu CTA-ring / warp-ring staged-row maps disagree at br " + std::to_string(br);
+                        return false;
+                    }
                     ++seen[col * 2u + kind];
                 }
-                if (std::count(seen.begin(), seen.end(), uint8_t(1)) != 64) {
+                if (bnw != 2u * bnc || std::count(seen.begin(), seen.end(), uint8_t(1)) != int(2u * bnc)) {
                     *why = "swiglu staged-row map is not a bijection";
                     return false;
                 }

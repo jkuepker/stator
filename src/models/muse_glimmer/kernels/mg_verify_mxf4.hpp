@@ -10,15 +10,17 @@
 // -------------------------------------------------------------------------------------------------------------------
 // Why a second MXF4 GEMM?  mg_nvfp4_prefill_mxf4_gemm tiles BN = 128 weight rows x BM >= 32 rows per CTA. At verify
 // sizes (R = 1..64) that is ONE M tile and N / 128 CTAs: TP=2 o_proj / mlp_down N = 6656 => 52 CTAs on 48 SMs (a 1.08
-// wave tail cliff), qkvg N = 4352 => 34 CTAs (14 SMs idle). The kernels below tile BN = 32 output columns (lm_head:
-// 64) and BM = 16 / 32 / 64 (the smallest that covers R), 128 threads (1 x 4 warps of BM x 8 | BM x 16), so every TP=2
-// projection grid is RESIDENT IN ONE WAVE on a 48-SM GB10 (the weight stream is DRAM-bound; with every CTA resident
-// the DRAM queue stays full until the very end instead of draining through a lone tail wave):
+// wave tail cliff), qkvg N = 4352 => 34 CTAs (14 SMs idle). The kernels below tile BN = 32 output columns (gate_up:
+// 16 = 16 gate + 16 up weight rows; lm_head: 64) and BM = 16 / 32 / 64 (the smallest that covers R), 128 threads
+// (1 x 4 warps of BM x 8 | BM x 16), so the TP=2 projection grids are (nearly) RESIDENT IN ONE WAVE on a 48-SM GB10
+// (the weight stream is DRAM-bound; with every CTA resident the DRAM queue stays full until the very end instead of
+// draining through a lone tail wave):
 //   qkvg (2048 + 128 + 128 + 2048 = 4352) -> 136 CTAs (<= 3 / SM)     o_proj / mlp_down N = 6656 -> 208 CTAs (<= 5 / SM)
-//   gate_up_swiglu N = 9984 (x 2 weights) -> 312 CTAs (<= 7 / SM)     lm_head + argmax N = 101024 -> 1579 CTAs
-//   (One wave holds on the warp ring (BM 16; qkvg / gate_up at BM 32) and for o_proj / mlp_down on the BM 32 T 1 CTA
-//   ring (5 / SM); the other CTA rings stage A in SMEM, so their residency is 2..4 CTAs / SM — e.g. o_proj at BM 32
-//   T 2 = 3 / SM => 2 waves, at BM 64 T 2 = 2 / SM => 3 waves; see the CTA-ring table below.)
+//   gate_up_swiglu N = 9984 (x 2 weights) -> 624 CTAs (= 13 x 48)     lm_head + argmax N = 101024 -> 1579 CTAs
+//   (One wave holds on the warp ring (BM 16; qkvg at BM 32) and for o_proj / mlp_down on the BM 32 T 1 CTA ring
+//   (5 / SM); the other CTA rings stage A in SMEM, so their residency is 2..4 CTAs / SM — e.g. o_proj at BM 32 T 2 =
+//   3 / SM => 2 waves, at BM 64 T 2 = 2 / SM => 3 waves; see the CTA-ring table below. gate_up (Wave G8b): BNW 32 on
+//   the BM 32 CTA ring — the o_proj / mlp_down engine — 624 CTAs = exactly 13 CTAs per SM on 48 SMs, no wave tail.)
 //
 // -------------------------------------------------------------------------------------------------------------------
 // Bit contract (G0 rows-exact; bit-compatible with the prefill MXF4 GEMM on the SAME quantized activations)
@@ -49,16 +51,19 @@
 // -------------------------------------------------------------------------------------------------------------------
 // Kernel shape (mg_verify_mxf4_kernel<BM, BNW, T, epilogue, F32 out, CTA ring>; BNW = weight rows streamed per CTA)
 // -------------------------------------------------------------------------------------------------------------------
-//   128 threads = 4 warps along N; warp wn owns BM x (8 kNT) outputs (kNT = BNW / 32 n8 subtiles: store 1, gate+up
-//   pair 2 (subtile 0 = gate rows, 1 = up rows of the SAME output columns), lm_head 2), kMT = BM / 16 m16 tiles.
+//   128 threads = 4 warps along N; warp wn owns BM x (8 kNT) accumulators (kNT = BNW / 32 n8 subtiles: store 1,
+//   lm_head 2, gate_up 1 — warp wn holds the 8 GATE (wn even) / UP (wn odd) weight rows of output columns
+//   c0 + (wn / 2) 8 .. + 7; the SwiGLU epilogue hands the up values of warp 2 p + 1 to the gate warp 2 p through
+//   2 KiB of the drained ring), kMT = BM / 16 m16 tiles.
 //   Two main-loop schedules (same per-element MMA chain => same bits), picked per (op, BM, T) by
 //   mg_verify_mxf4_cta_ring():
 //       BM 16: warp ring (every op)        BM 64: CTA ring (every op)
-//       BM 32: CTA ring for linear (o_proj / mlp_down: T 1 + T 2) and lm_head T 1; warp ring for qkvg, gate_up and
-//              lm_head T 2 (Wave G3c, GB10 TP = 2 R = 31 micro-benchmarks, warp ring -> CTA ring:
-//              o_proj T2 120 -> 209 GB/s, mlp_down T1 176 -> 195 / T2 133 -> 213 GB/s, lm_head T1 162 -> 181 GB/s;
-//              lm_head T2 191 vs 189 GB/s stays. Wave G1 put EVERY BM 32 op on the CTA ring and lost ~1-1.8 ms/step
-//              live; qkvg / gate_up — the only ops it changed without a measured isolated win — stay on the warp ring.)
+//       BM 32: CTA ring for linear (o_proj / mlp_down: T 1 + T 2) and gate_up (T 1 + T 2); warp ring for qkvg and
+//              lm_head (Wave G3c, GB10 TP = 2 R = 31 micro-benchmarks, warp ring -> CTA ring: o_proj T2 120 -> 209
+//              GB/s, mlp_down T1 176 -> 195 / T2 133 -> 213 GB/s; lm_head T1 stays on the warp ring at 204.2 GB/s,
+//              T2 191 vs 189 GB/s. Wave G1 put EVERY BM 32 op on the CTA ring and lost ~1-1.8 ms/step live with
+//              gate_up at BNW 64 (312 CTAs = 6.5 waves at 3 / SM); Wave G8b re-tiles gate_up to BNW 32 so its BM 32
+//              CTA ring is the o_proj / mlp_down kernel shape: 19456 B (T 1) / 29696 B (T 2), 5 / 3 CTAs per SM.)
 //
 //   Warp ring (BM 16 / 32) — 4 INDEPENDENT warps, NO CTA barrier in the main loop:
 //   * weights: each warp streams ITS OWN 8 kNT weight rows through a PRIVATE kStages-deep cp.async.cg ring, one
@@ -119,7 +124,8 @@ inline constexpr uint32_t    kMgVerifyMxf4DefaultTerms = 2;
 
 inline constexpr uint32_t kMgVerifyMxf4MaxRows          = 64;          // R = 1..64 (one M tile)
 inline constexpr uint32_t kMgVerifyMxf4Threads          = 128;         // 4 warps along N
-inline constexpr uint32_t kMgVerifyMxf4BN               = 32;          // output columns / CTA: linear, qkvg, gate_up
+inline constexpr uint32_t kMgVerifyMxf4BN               = 32;          // output columns / CTA: linear, qkvg
+inline constexpr uint32_t kMgVerifyMxf4GateUpBN         = 16;          // output columns / CTA: gate_up (16 + 16 rows)
 inline constexpr uint32_t kMgVerifyMxf4LmBN             = 64;          // vocab columns / CTA: lm_head + argmax
 inline constexpr uint32_t kMgVerifyMxf4MaxSegs          = 4;           // q | k | v | gate
 inline constexpr uint32_t kMgVerifyMxf4Warps            = 4;           // along N, independent (no CTA barrier)
@@ -135,7 +141,7 @@ static_assert(kMgVerifyMxf4MaxRows == 4u * kMgMaxRows, "BM 64 = 4 m16 tiles");
 // Epilogue / tiling family of a launch.
 enum class MgVerifyMxf4Op : uint32_t {
     Store        = 0,  // mg_verify_mxf4_linear                        (BNW 32 weight rows, 32 output columns)
-    GateUpSwiglu = 1,  // mg_verify_mxf4_gate_up_swiglu                (BNW 64 = 32 gate + 32 up rows, 32 columns)
+    GateUpSwiglu = 1,  // mg_verify_mxf4_gate_up_swiglu                (BNW 32 = 16 gate + 16 up rows, 16 columns)
     LmHeadArgmax = 2,  // mg_verify_mxf4_lm_head_argmax                (BNW 64 weight rows, 64 vocab columns)
     Qkvg         = 3,  // mg_verify_mxf4_qkvg (Store epilogue + tiles; its own BM 32 schedule)
 };
@@ -165,14 +171,27 @@ inline uint32_t mg_verify_mxf4_terms_from_env() noexcept {
 constexpr uint32_t mg_verify_mxf4_bm(uint32_t rows) noexcept {
     return (rows == 0u || rows > kMgVerifyMxf4MaxRows) ? 0u : (rows <= 16u ? 16u : (rows <= 32u ? 32u : 64u));
 }
-// Weight rows staged per CTA (BNW) and output columns per CTA.
+// Weight rows staged per CTA (BNW): 32 for linear / qkvg / gate_up (16 gate + 16 up rows), 64 for lm_head.
 constexpr uint32_t mg_verify_mxf4_bnw(MgVerifyMxf4Op op) noexcept {
-    return (op == MgVerifyMxf4Op::Store || op == MgVerifyMxf4Op::Qkvg) ? kMgVerifyMxf4BN : 2u * kMgVerifyMxf4BN;
+    return op == MgVerifyMxf4Op::LmHeadArgmax ? 2u * kMgVerifyMxf4BN : kMgVerifyMxf4BN;
 }
+// Output columns per CTA: 32 for linear / qkvg, 16 for gate_up, 64 for lm_head.
 constexpr uint32_t mg_verify_mxf4_out_cols(MgVerifyMxf4Op op) noexcept {
-    return op == MgVerifyMxf4Op::LmHeadArgmax ? kMgVerifyMxf4LmBN : kMgVerifyMxf4BN;
+    return op == MgVerifyMxf4Op::LmHeadArgmax   ? kMgVerifyMxf4LmBN
+           : op == MgVerifyMxf4Op::GateUpSwiglu ? kMgVerifyMxf4GateUpBN
+                                                : kMgVerifyMxf4BN;
 }
-static_assert(mg_verify_mxf4_bnw(MgVerifyMxf4Op::LmHeadArgmax) == kMgVerifyMxf4LmBN, "lm_head: BNW == vocab columns");
+static_assert(mg_verify_mxf4_bnw(MgVerifyMxf4Op::LmHeadArgmax) == kMgVerifyMxf4LmBN &&
+                  mg_verify_mxf4_out_cols(MgVerifyMxf4Op::LmHeadArgmax) == kMgVerifyMxf4LmBN,
+              "lm_head: BNW == vocab columns == 64");
+static_assert(mg_verify_mxf4_bnw(MgVerifyMxf4Op::Store) == 32u && mg_verify_mxf4_bnw(MgVerifyMxf4Op::Qkvg) == 32u &&
+                  mg_verify_mxf4_out_cols(MgVerifyMxf4Op::Store) == 32u &&
+                  mg_verify_mxf4_out_cols(MgVerifyMxf4Op::Qkvg) == 32u,
+              "linear / qkvg: BNW == output columns == 32");
+static_assert(mg_verify_mxf4_bnw(MgVerifyMxf4Op::GateUpSwiglu) == 32u &&
+                  mg_verify_mxf4_out_cols(MgVerifyMxf4Op::GateUpSwiglu) == kMgVerifyMxf4GateUpBN &&
+                  2u * kMgVerifyMxf4GateUpBN == mg_verify_mxf4_bnw(MgVerifyMxf4Op::GateUpSwiglu),
+              "gate_up: BNW 32 = 16 gate + 16 up weight rows of 16 output columns");
 // Weight rows streamed by ONE warp (8 kNT) and the bytes of one per-warp ring stage: E2M1 [rows][128 B] (4 k-tiles)
 // + UE4M3 block-scale words [rows][4 words].
 constexpr uint32_t mg_verify_mxf4_warp_rows(uint32_t bnw) noexcept { return bnw / kMgVerifyMxf4Warps; }
@@ -218,11 +237,12 @@ constexpr uint32_t mg_verify_mxf4_cta_min_ctas(uint32_t bnw, uint32_t bm, uint32
 }
 
 // Main-loop schedule of the kernel serving (op, bm, terms): true => CTA ring, false => warp ring. BM 16 => warp ring,
-// BM 64 => CTA ring; BM 32 => CTA ring iff bit (2 op + terms - 1) of kMgVerifyMxf4Bm32CtaMask is set (default 0x03:
-// Store T 1 / T 2 only; LmHeadArgmax T 1 stays on the faster warp ring at 204.2 GB/s). mg_verify_mxf4.cu's
-// MGV_BM32_CTA overrides the mask for Spark A/B bisects (-DMGV_BM32_CTA=0x00 == Wave F, 0xFF == Wave G1); the .cu
-// pins it to this default.
-inline constexpr uint32_t kMgVerifyMxf4Bm32CtaMask = 0x03u;
+// BM 64 => CTA ring; BM 32 => CTA ring iff bit (2 op + terms - 1) of kMgVerifyMxf4Bm32CtaMask is set (default 0x0F:
+// Store T 1 / T 2 [bits 0, 1] and GateUpSwiglu T 1 / T 2 [bits 2, 3] (Wave G8b, BNW 32); LmHeadArgmax [bits 4, 5]
+// stays on the faster warp ring at 204.2 GB/s, Qkvg [bits 6, 7] on its own warp-ring kernel). mg_verify_mxf4.cu's
+// MGV_BM32_CTA overrides the mask for Spark A/B bisects (-DMGV_BM32_CTA=0x00 == every BM 32 op on the warp ring,
+// 0x03 == Wave G7, 0xFF == every BM 32 op on the CTA ring); the .cu pins it to this default.
+inline constexpr uint32_t kMgVerifyMxf4Bm32CtaMask = 0x0Fu;
 constexpr bool mg_verify_mxf4_cta_ring_mask(uint32_t mask, MgVerifyMxf4Op op, uint32_t bm, uint32_t terms) noexcept {
     if (bm <= 16u) return false;
     if (bm > 32u) return true;
@@ -240,6 +260,24 @@ constexpr uint32_t mg_verify_mxf4_smem_bytes(MgVerifyMxf4Op op, uint32_t bm, uin
 constexpr uint32_t mg_verify_mxf4_min_ctas(MgVerifyMxf4Op op, uint32_t bm, uint32_t terms) noexcept {
     return mg_verify_mxf4_min_ctas_for_smem(mg_verify_mxf4_smem_bytes(op, bm, terms));
 }
+// Default BM 32 routing (Wave G8b): linear + gate_up on the CTA ring, lm_head + qkvg on the warp ring.
+static_assert(mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::Store, 32u, 1u) &&
+                  mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::Store, 32u, 2u) &&
+                  mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::GateUpSwiglu, 32u, 1u) &&
+                  mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::GateUpSwiglu, 32u, 2u) &&
+                  !mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::LmHeadArgmax, 32u, 1u) &&
+                  !mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::LmHeadArgmax, 32u, 2u) &&
+                  !mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::Qkvg, 32u, 1u) &&
+                  !mg_verify_mxf4_cta_ring(MgVerifyMxf4Op::Qkvg, 32u, 2u),
+              "BM 32 routing == kMgVerifyMxf4Bm32CtaMask 0x0F");
+// gate_up at BM 32 == the o_proj / mlp_down CTA-ring tile: 19456 B / 5 CTAs (T 1), 29696 B / 3 CTAs (T 2).
+static_assert(mg_verify_mxf4_smem_bytes(MgVerifyMxf4Op::GateUpSwiglu, 32u, 1u) == 19456u &&
+                  mg_verify_mxf4_min_ctas(MgVerifyMxf4Op::GateUpSwiglu, 32u, 1u) == 5u &&
+                  mg_verify_mxf4_smem_bytes(MgVerifyMxf4Op::GateUpSwiglu, 32u, 2u) == 29696u &&
+                  mg_verify_mxf4_min_ctas(MgVerifyMxf4Op::GateUpSwiglu, 32u, 2u) == 3u &&
+                  mg_verify_mxf4_smem_bytes(MgVerifyMxf4Op::GateUpSwiglu, 32u, 1u) ==
+                      mg_verify_mxf4_smem_bytes(MgVerifyMxf4Op::Store, 32u, 1u),
+              "gate_up BM 32 CTA-ring residency");
 // Weight groups (ring iterations) for k: ceil((k / 64) / 4); the last group is partial when (k / 64) % 4 != 0.
 constexpr uint32_t mg_verify_mxf4_groups(uint32_t k) noexcept {
     return (k / kMgMxf4KAlign + kMgVerifyMxf4GroupKt - 1u) / kMgVerifyMxf4GroupKt;
@@ -323,9 +361,10 @@ Status mg_verify_mxf4_lm_head_argmax(cudaStream_t stream, const MgMxf4Rows& a, c
 // Test / diagnostics hooks
 // ---------------------------------------------------------------------------------------------------------------------
 // Resource audit over every DISTINCT kernel instantiated in mg_verify_mxf4.cu (cudaFuncGetAttributes): linear 3 BM x
-// 2 T x 2 out dtypes + gate_up 3 x 2 + lm_head 3 x 2 + qkvg's own BM 32 warp-ring kernels 2 T (its BM 16 / 64 kernels
-// are linear's BF16 ones) + 1 final reduce = 27 (with the default kMgVerifyMxf4Bm32CtaMask). max localSizeBytes (must
-// be 0), max numRegs, max static SMEM bytes, number of kernels inspected. Any pointer may be null.
+// 2 T x 2 out dtypes + gate_up 3 x 2 (BNW 32 like linear, but its own SwiGLU epilogue => distinct) + lm_head 3 x 2 +
+// qkvg's own BM 32 warp-ring kernels 2 T (its BM 16 / 64 kernels are linear's BF16 ones) + 1 final reduce = 27 (with
+// the default kMgVerifyMxf4Bm32CtaMask). max localSizeBytes (must be 0), max numRegs, max static SMEM bytes, number
+// of kernels inspected. Any pointer may be null.
 inline constexpr uint32_t kMgVerifyMxf4NumKernels = 27;
 Status mg_verify_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels,
                                             uint32_t* max_static_smem = nullptr);
