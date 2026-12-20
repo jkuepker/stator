@@ -29,19 +29,33 @@
 //   (same (q, scale code, s_row) per (row, kt, t); only the byte layout differs: compact, natural-row scale words).
 //
 // -------------------------------------------------------------------------------------------------------------------
-// GEMM tile configs (128 threads = 4 warps, one m16 tile, k-stage = 4 k-tiles (256 k), 3-stage cp.async ring):
+// GEMM tile configs (Wave G2c: the mg_verify_mxf4 BM 16 pattern — 128 threads = 4 INDEPENDENT warps, one m16 tile):
 // -------------------------------------------------------------------------------------------------------------------
+//   Every warp streams its own 8 kNT weight rows (kNT = 1; paired gate + up: 2) through a PRIVATE cp.async ring of
+//   256-k groups (kMgDfMxf4GroupKt k-tiles = 128 B per row + one 16 B block-scale chunk; kMgDfMxf4BodyStages /
+//   kMgDfMxf4PairStages deep), synchronised by __syncwarp only (no CTA barrier in the main loop). The quantized
+//   activation fragments / scale words are read straight from global memory (ld.global.nc: L1 / L2 resident, shared
+//   by every warp of the SM) — no per-CTA activation staging.
 //   cfg 0: BN 32, 4 (N) x 1 (K) warps   (each warp: its n8 strip over the FULL K, ascending k-tiles)
-//   cfg 1: BN 16, 2 (N) x 2 (K) warps   (warp k-group wk takes k-tiles 2 j + wk; fixed (p0 + p1) add.rn reduction)
-//   cfg 2: BN  8, 1 (N) x 4 (K) warps   (k-tiles 4 j + wk; fixed ((p0 + p1) + p2) + p3 add.rn reduction)
+//   cfg 1: BN 16, 2 (N) x 2 (K) warps   (warp k-group wk takes the 256-k groups g == wk (mod 2), ascending; fixed
+//                                        (p0 + p1) add.rn reduction after ONE end-of-kernel CTA barrier)
+//   cfg 2: BN  8, 1 (N) x 4 (K) warps   (groups g == wk (mod 4); fixed ((p0 + p1) + p2) + p3 add.rn reduction)
+//   The paired gate + up kernel supports all three (BN = output columns per CTA; each warp streams gate AND up rows).
 //   Auto (-1): occupancy-aware makespan model per call shape (waves = ceil(CTAs / (SMs x resident CTAs per SM of the
 //   config, cudaOccupancyMaxActiveBlocksPerMultiprocessor, cached)); cost = waves x (weight bytes per CTA + activation
-//   bytes per CTA / 4) — the activation re-reads hit L2); the drafter's small-N projections (kp N = 1664, TP = 2 q|k|v
-//   N = 3072) get the K-split configs so all 48 SMs stream weights. The micro-benchmark of test_mg_dflash_mxf4 sweeps
-//   every config for recalibration. cfg 0 is BITWISE equal to
+//   bytes per CTA / 4) — the activation re-reads hit L1 / L2); the drafter's small-N projections (kp N = 1664, TP = 2
+//   q|k|v N = 3072) get the K-split configs so all 48 SMs stream weights. The micro-benchmark of test_mg_dflash_mxf4
+//   sweeps every config for recalibration. cfg 0 is BITWISE equal to
 //   mg_nvfp4_prefill_mxf4_gemm on the same quantized rows (same per-element k-tile-ascending, term 0 then term 1 MMA
 //   chain and the same epilogue); cfgs 1 / 2 differ only in the fixed K-split summation order (deterministic).
 //   Epilogue (all kernels): y[r, n] = mul.rn(mul.rn(acc, s_row[r]), w.scalar_scale) (acc * s_row exact: power of 2).
+//
+// lm_head top-16 (Wave G2c): persistent grid G = min(kMgDfMxf4HeadCtas, ceil(n / 64)); global warp gw = 4 b + w owns
+// the n8 column subtiles gw, gw + 4 G, gw + 8 G, ... (ascending ids), streamed two at a time (16 columns) through a
+// private kMgDfMxf4HeadStages-deep ring flattened over (subtile pair, k-group) so it never drains at pair boundaries.
+// Each warp keeps an exact per-row top-16 list in SMEM; a candidate is pushed only when its sanitized integer key
+// strictly beats the row's 16th-best key held in ONE register (ids ascend per warp => a key tie always loses, so the
+// key-only compare is exact; empty list => threshold 0 < every key). One CTA barrier at the end ranks the 4 warp lists.
 //
 // -------------------------------------------------------------------------------------------------------------------
 // Numerics: W4A4 is an APPROXIMATION of the drafter's W4A16 contract (activations quantized to NVFP4; T = 1 rel-Frob
@@ -76,10 +90,47 @@ inline constexpr uint32_t kMgDfMxf4MaxK      = 49152;  // drafter fc K = 5 x 665
 inline constexpr uint32_t kMgDfMxf4MaxTerms  = 2;
 inline constexpr uint32_t kMgDfMxf4NumCfgs   = 3;      // BN 32 | 16 | 8
 inline constexpr uint32_t kMgDfMxf4MaxSegs   = 3;      // Q | K | V
-inline constexpr uint32_t kMgDfMxf4HeadBN    = 64;     // lm_head columns per persistent-CTA tile
+inline constexpr uint32_t kMgDfMxf4HeadBN    = 64;     // lm_head columns per CTA round (4 warps x 2 n8 subtiles)
 inline constexpr uint32_t kMgDfMxf4HeadCtas  = 96;     // == kMgDfHeadCtas (2 x 48 GB10 SMs; same scratch formula)
-inline constexpr uint32_t kMgDfMxf4NumKernels = 21;    // 12 linear + 4 SwiGLU + 2 head + 2 quant + 1 weight quant
+inline constexpr uint32_t kMgDfMxf4NumKernels = 23;    // 12 linear + 6 SwiGLU + 2 head + 2 quant + 1 weight quant
 static_assert(kMgDfMxf4MaxK % kMgDfMxf4KAlign == 0u, "k-stage multiple");
+
+// Internal tiling constants of mg_dflash_mxf4.cu (pinned by its static_asserts; re-derived by prop_mg_dflash_mxf4).
+inline constexpr uint32_t kMgDfMxf4Threads      = 128;  // 4 independent warps
+inline constexpr uint32_t kMgDfMxf4Warps        = 4;
+inline constexpr uint32_t kMgDfMxf4GroupKt      = 4;    // k-tiles per weight group / warp-ring stage (128 B per row)
+inline constexpr uint32_t kMgDfMxf4BodyStages   = 4;    // ring depth, n8 warps (linear / Q|K|V)
+inline constexpr uint32_t kMgDfMxf4PairStages   = 3;    // ring depth, n8 gate + n8 up warps (SwiGLU)
+inline constexpr uint32_t kMgDfMxf4HeadStages   = 4;    // ring depth, 2 x n8 lm_head warps
+inline constexpr uint32_t kMgDfMxf4ListStride   = 17;   // per-warp top-16 list row stride (words; bank-conflict pad)
+inline constexpr uint32_t kMgDfMxf4SmemPerSm    = 100u * 1024u;  // sm_12x SMEM / SM
+inline constexpr uint32_t kMgDfMxf4SmemResCta   = 1024u;         // driver-reserved SMEM / CTA
+inline constexpr uint32_t kMgDfMxf4StaticSmemMax = 48u * 1024u;  // no dynamic-SMEM opt-in
+inline constexpr uint32_t kMgDfMxf4MaxMinCtas   = 8;
+static_assert(kMgDfMxf4KAlign == 64u * kMgDfMxf4GroupKt, "k % 256 == 0 => only full weight groups");
+// One warp-ring stage of `rows` weight rows: E2M1 [rows][128 B] + block-scale chunks [rows][16 B].
+constexpr uint32_t mg_df_mxf4_warp_stage_bytes(uint32_t rows) noexcept { return rows * kMgDfMxf4GroupKt * (32u + 4u); }
+// Static SMEM of a GEMM CTA (4 private warp rings; the K-split partials reuse it after the final barrier).
+constexpr uint32_t mg_df_mxf4_gemm_smem_bytes(bool paired) noexcept {
+    return kMgDfMxf4Warps * (paired ? kMgDfMxf4PairStages : kMgDfMxf4BodyStages) *
+           mg_df_mxf4_warp_stage_bytes(paired ? 16u : 8u);
+}
+// Static SMEM of an lm_head CTA: per warp a 16-row ring + top-16 lists (F32 values + I32 ids, [16][kMgDfMxf4ListStride]).
+constexpr uint32_t mg_df_mxf4_head_list_bytes() noexcept { return kMgDfMxf4Rows * kMgDfMxf4ListStride * 4u; }
+constexpr uint32_t mg_df_mxf4_head_warp_bytes() noexcept {
+    return kMgDfMxf4HeadStages * mg_df_mxf4_warp_stage_bytes(16u) + 2u * mg_df_mxf4_head_list_bytes();
+}
+constexpr uint32_t mg_df_mxf4_head_smem_bytes() noexcept { return kMgDfMxf4Warps * mg_df_mxf4_head_warp_bytes(); }
+// __launch_bounds__ minBlocksPerMultiprocessor for a static SMEM size (100 KiB / SM, 1 KiB reserved / CTA), [1, 8].
+constexpr uint32_t mg_df_mxf4_min_ctas_for_smem(uint32_t smem) noexcept {
+    const uint32_t by = kMgDfMxf4SmemPerSm / (smem + kMgDfMxf4SmemResCta);
+    return by < 1u ? 1u : (by < kMgDfMxf4MaxMinCtas ? by : kMgDfMxf4MaxMinCtas);
+}
+// lm_head grid: min(kMgDfMxf4HeadCtas, ceil(n / 64)) persistent CTAs (one scratch list each).
+constexpr uint32_t mg_df_mxf4_head_ctas(uint32_t n) noexcept {
+    const uint32_t t = (n + kMgDfMxf4HeadBN - 1u) / kMgDfMxf4HeadBN;
+    return t < kMgDfMxf4HeadCtas ? t : kMgDfMxf4HeadCtas;
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Activation layout (pure arithmetic)
@@ -260,14 +311,14 @@ Status mg_df_mxf4_qkv(cudaStream_t stream, const MgDfMxf4Act& a, const MgNvfp4We
 // Paired gate + up (each CTA streams the gate AND up rows of the same columns against the shared SMEM activation
 // stages) with the exact SwiGLU epilogue: g = bf16(y_gate), u = bf16(y_up) (== two mg_df_mxf4_linear(BF16) calls with
 // the same cfg), out[r * wg.n + n] = bf16(mul.rn(mul.rn(g, div.rn(1, add.rn(1, __nv_expf(-g)))), u)) (== mg_swiglu_exact
-// of those BF16 g / u, BITWISE). wg / wu share [N, K]. cfg: -1 auto, 1 (BN 16) or 2 (BN 8) (cfg 0 maps to 1).
+// of those BF16 g / u, BITWISE). wg / wu share [N, K]. cfg: -1 auto, 0 (BN 32), 1 (BN 16) or 2 (BN 8).
 Status mg_df_mxf4_gate_up_swiglu(cudaStream_t stream, const MgDfMxf4Act& a, const MgNvfp4Weight& wg,
                                  const MgNvfp4Weight& wu, uint16_t* out_bf16, int cfg = -1);
 
 // Target lm_head shard -> per-row top-16 of the W4A4 logits y[r, n] (the [rows, w.n] logits are NEVER materialised):
-// a persistent grid of min(kMgDfMxf4HeadCtas, ceil(w.n / 64)) CTAs streams 64-column tiles through the cp.async ring
-// (the next tile's weights load while the current tile merges), keeps a running per-row top-16 in SMEM (FTZ-proof
-// integer sort key: NaN -> -inf, -0 == +0, ties -> smaller id; == mg_df_top16_exact) and writes one list per CTA to the
+// a persistent grid of mg_df_mxf4_head_ctas(w.n) CTAs streams n8 subtile pairs through per-warp cp.async rings (see
+// "lm_head top-16" above), keeps exact per-warp running top-16 lists in SMEM (FTZ-proof integer sort key: NaN -> -inf,
+// -0 == +0, ties -> smaller id; == mg_df_top16_exact) and writes one list per CTA to the
 // scratch, merged by mg_df_top16_merge_exact (<= 64 lists per call, one extra level above 64). Output == mg_df_top16_exact
 // over the mg_df_mxf4_linear(F32, cfg 0) logits, BITWISE: out_ids [a.rows, 16] = vocab_offset + n, out_vals (sanitized),
 // descending, missing slots (-1, -inf). scratch >= mg_df_lm_head_top16_scratch_bytes(a.rows), 4-byte aligned.
