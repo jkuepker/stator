@@ -2,6 +2,7 @@
 
 #include "stator/collective.hpp"
 
+#include <cstring>
 #include <string>
 
 namespace stator {
@@ -49,6 +50,18 @@ public:
         return Status::Ok();
     }
     Status barrier() override { return Status::Ok(); }
+    // Exchange with oneself: the payload sent is the payload received (sizes must match; 0 / 0 is a no-op).
+    Status exchange_host_bytes(const void* send_buf, size_t send_bytes, void* recv_buf, size_t recv_bytes) override {
+        if ((send_bytes > 0 && send_buf == nullptr) || (recv_bytes > 0 && recv_buf == nullptr)) {
+            return Status::Err(ErrorCode::InvalidArgument, "exchange_host_bytes: null buffer");
+        }
+        if (send_bytes != recv_bytes) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               "exchange_host_bytes: single rank needs send_bytes == recv_bytes");
+        }
+        if (send_bytes > 0) std::memmove(recv_buf, send_buf, send_bytes);
+        return Status::Ok();
+    }
 };
 
 } // namespace

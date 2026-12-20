@@ -4,9 +4,12 @@
 // plan, v24 pipeline thresholds / grid sizing, DoorbellCtrl layout static_asserts, inline threshold, RoCEv2 GID
 // scoring, env rollback flags incl. live STATOR_NO_V24_ROCE_FAST toggling), RoceConfig / RoceOptions validation
 // (16 KiB staging quantum), the non-IB `Unsupported` contract, the TCP control plane on 127.0.0.1 (rendezvous,
-// barrier, broadcast, full-duplex exchange, mismatch and timeout handling), the in-process loopback bus (two threads:
-// barrier, broadcast_bytes root 0 / root 1 over 0 B .. 1 MiB, teardown, port reuse, duplicate-rank / timeout /
-// staging-mismatch errors) and the all_reduce_bf16_hc_write argument contract. Without a device the staging falls back
+// barrier, broadcast, full-duplex exchange, mismatch and timeout handling; Wave G8a coalesced <= 4 KiB frames across
+// the 4096 / 4097 boundary, asymmetric sizes, back-to-back random frames and their tag / aux / size / timeout errors),
+// the in-process loopback bus (two threads: barrier, broadcast_bytes root 0 / root 1 over 0 B .. 1 MiB, Wave G8a
+// exchange_host_bytes symmetric / asymmetric 0 B .. 64 KiB + size disagreement + NullCollective self exchange,
+// teardown, port reuse, duplicate-rank / timeout / staging-mismatch errors) and the all_reduce_bf16_hc_write argument
+// contract. Without a device the staging falls back
 // to plain host memory, so the loopback control plane is still exercised.
 // Section 7 runs GPU all_reduce / all_gather sanity (multi-chunk, in-place and out-of-place) and section 8 the v24
 // suite (fused hc_write bitwise == all_reduce_bf16 + qw4_hc_write reference for hc_count 1..4, odd / padded shapes,
@@ -806,6 +809,85 @@ void test_tcp_control() {
         on_both([&](int r) { CHECK_OK(ctl[r].sendrecv(0x1234u, 7, out[r].data(), n, in[r].data(), n, 10000)); });
         CHECK(in[0] == out[1] && in[1] == out[0]);
     }
+    // Wave G8a coalesced small frames: send and receive payloads <= 4096 B go out as ONE [header | payload] packet and
+    // come in through a staged exact-length read; anything larger keeps the two-step path. Every (rank 0 out, rank 1
+    // out) size pair across the boundary, both directions at once (asymmetric exchange: aux = n0 + n1 on both ranks).
+    {
+        const uint64_t sz[] = {0, 1, 7, 23, 24, 25, 676, 4095, 4096, 4097, 65536};
+        uint32_t       salt = 0x6A8u;
+        for (const uint64_t n0 : sz) {
+            for (const uint64_t n1 : sz) {
+                const std::vector<uint8_t> out[2] = {pattern(n0, salt), pattern(n1, salt + 1u)};
+                std::vector<uint8_t>       in[2]  = {std::vector<uint8_t>(n1, 0xEE), std::vector<uint8_t>(n0, 0xEE)};
+                salt += 2u;
+                on_both([&](int r) {
+                    const uint64_t sn = r == 0 ? n0 : n1;
+                    const uint64_t rn = r == 0 ? n1 : n0;
+                    CHECK_OK(ctl[r].sendrecv(0x45584348u, n0 + n1, out[r].data(), sn, in[r].data(), rn, 5000));
+                });
+                CHECK(in[0] == out[1] && in[1] == out[0]);
+            }
+        }
+        // Back-to-back frames of random small sizes (a staged read never consumes the next frame's bytes), mixed with
+        // the 0 / 0 barrier frame, the 4-byte verdict / 676-byte bundle shape and one-way broadcasts.
+        uint32_t x = 0xC0FFEEu;
+        for (int i = 0; i < 300; ++i) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            const uint64_t a = x % 4097u, b = (x >> 12) % 4097u;
+            const std::vector<uint8_t> out[2] = {pattern(a, x), pattern(b, ~x)};
+            std::vector<uint8_t>       in[2]  = {std::vector<uint8_t>(b), std::vector<uint8_t>(a)};
+            on_both([&](int r) {
+                CHECK_OK(ctl[r].sendrecv(0x77u, a + b, out[r].data(), r == 0 ? a : b, in[r].data(), r == 0 ? b : a, 5000));
+                if ((i % 7) == 0) CHECK_OK(ctl[r].barrier(5000));
+            });
+            CHECK(in[0] == out[1] && in[1] == out[0]);
+        }
+        CHECK(ctl[0].connected() && ctl[1].connected());
+    }
+    // Small-frame error paths (each on a fresh connection: a mismatch drops it). Codes are those of the two-step path:
+    // tag -> FormatError, aux / payload size -> InvalidArgument, on BOTH ranks, then both sides are disconnected.
+    {
+        struct Mis {
+            uint32_t tag[2];
+            uint64_t aux[2], sn[2], rn[2];
+            ErrorCode want;
+        };
+        const Mis cases[] = {
+            {{0x10u, 0x11u}, {8, 8}, {4, 4}, {4, 4}, ErrorCode::FormatError},          // tag (small frames)
+            {{0x10u, 0x10u}, {8, 9}, {4, 4}, {4, 4}, ErrorCode::InvalidArgument},      // aux
+            {{0x10u, 0x10u}, {24, 24}, {8, 12}, {16, 12}, ErrorCode::InvalidArgument}, // sizes, equal aux
+            {{0x10u, 0x10u}, {0, 0}, {0, 0}, {4, 4}, ErrorCode::InvalidArgument},      // header-only peer, 4 B expected
+            // Fast (<= 4096) vs two-step (> 4096) sides: the wire is identical, so the mismatch is still detected.
+            {{0x10u, 0x10u}, {4096, 4097}, {4096, 4097}, {0, 0}, ErrorCode::InvalidArgument},
+        };
+        for (const Mis& m : cases) {
+            const uint16_t       pm = free_tcp_port();
+            roce::TcpControl     c[2];
+            std::vector<uint8_t> so[2], ri[2];
+            on_both([&](int r) { CHECK_OK(c[r].rendezvous(r, "127.0.0.1", pm, 10000)); });
+            Status st[2];
+            on_both([&](int r) {
+                so[r].assign(m.sn[r], static_cast<uint8_t>(r + 1));
+                ri[r].assign(m.rn[r], 0);
+                st[r] = c[r].sendrecv(m.tag[r], m.aux[r], so[r].data(), m.sn[r], ri[r].data(), m.rn[r], 5000);
+            });
+            CHECK(st[0].code == m.want || (m.want == ErrorCode::InvalidArgument && st[0].code == ErrorCode::IoError));
+            CHECK(st[1].code == m.want || (m.want == ErrorCode::InvalidArgument && st[1].code == ErrorCode::IoError));
+            CHECK(st[0].code == m.want || st[1].code == m.want);  // at least one side names the real cause
+            CHECK(!c[0].connected() && !c[1].connected());
+        }
+        // Bounded wait when the peer never answers a small frame; the timed-out side drops the connection.
+        const uint16_t   pt = free_tcp_port();
+        roce::TcpControl c[2];
+        on_both([&](int r) { CHECK_OK(c[r].rendezvous(r, "127.0.0.1", pt, 10000)); });
+        uint32_t   v  = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(c[0].sendrecv(0x20u, 8, &v, 4, &v, 4, 200).code == ErrorCode::IoError);
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10));
+        CHECK(!c[0].connected());
+    }
     CHECK(ctl[0].broadcast(0, 2, nullptr, 0, 100).code == ErrorCode::InvalidArgument);
     CHECK(ctl[0].broadcast(0, 0, nullptr, 8, 100).code == ErrorCode::InvalidArgument);
     // Size disagreement: both sides fail cleanly and drop the (now desynchronized) connection.
@@ -881,6 +963,65 @@ void test_loopback_control() {
         on_both([&](int r) { st[r] = (r == 0) ? p.c[0]->broadcast_bytes(a.data(), 8) : p.c[1]->broadcast_bytes(b.data(), 16); });
         CHECK(st[0].code == ErrorCode::InvalidArgument && st[1].code == ErrorCode::InvalidArgument);
         on_both([&](int r) { CHECK_OK(p.c[r]->barrier()); });
+    }
+    // Wave G8a exchange_host_bytes (CollectiveBackend contract): symmetric and asymmetric sizes in ONE round trip,
+    // seeded payloads, interleaved with broadcasts / barriers on the same control channel.
+    {
+        const size_t xs[] = {0, 1, 4, 17, 676, 4095, 4096, 4097, 1 << 16};
+        uint32_t     salt = 0xE8C4u;
+        for (const size_t n0 : xs) {
+            for (const size_t n1 : xs) {
+                const std::vector<uint8_t> out[2] = {pattern(n0, salt), pattern(n1, salt ^ 0x5555u)};
+                std::vector<uint8_t>       in[2]  = {std::vector<uint8_t>(n1, 0x11), std::vector<uint8_t>(n0, 0x22)};
+                ++salt;
+                on_both([&](int r) {
+                    CollectiveBackend& cb = *p.c[r];
+                    CHECK_OK(cb.exchange_host_bytes(out[r].data(), r == 0 ? n0 : n1, in[r].data(), r == 0 ? n1 : n0));
+                });
+                CHECK(in[0] == out[1] && in[1] == out[0]);
+            }
+            on_both([&](int r) { CHECK_OK(p.c[r]->barrier()); });
+        }
+        // The spec_step shape: rank 0 sends a 676 B bundle and receives a 4 B verdict, rank 1 the reverse.
+        for (uint32_t step = 0; step < 50; ++step) {
+            const std::vector<uint8_t> bundle = pattern(676, step);
+            std::vector<uint8_t>       got(676, 0);
+            uint32_t                   ok0 = 0, ok1 = 1u + step;
+            on_both([&](int r) {
+                if (r == 0) {
+                    CHECK_OK(p.c[0]->exchange_host_bytes(bundle.data(), bundle.size(), &ok0, sizeof(ok0)));
+                } else {
+                    CHECK_OK(p.c[1]->exchange_host_bytes(&ok1, sizeof(ok1), got.data(), got.size()));
+                }
+            });
+            CHECK(got == bundle && ok0 == 1u + step);
+        }
+        uint32_t w = 0;
+        CHECK(p.c[0]->exchange_host_bytes(nullptr, 4, &w, 4).code == ErrorCode::InvalidArgument);
+        CHECK(p.c[0]->exchange_host_bytes(&w, 4, nullptr, 4).code == ErrorCode::InvalidArgument);
+        // Size disagreement (rank 0: 8 out / 8 in; rank 1: 8 out / 4 in => aux 16 vs 12) fails on BOTH ranks; the
+        // loopback session stays usable.
+        Status  st[2];
+        uint8_t sb[2][16] = {{1}, {2}}, rb[2][16] = {};
+        on_both([&](int r) { st[r] = p.c[r]->exchange_host_bytes(sb[r], 8, rb[r], r == 0 ? 8 : 4); });
+        CHECK(st[0].code == ErrorCode::InvalidArgument && st[1].code == ErrorCode::InvalidArgument);
+        // Same aux, mismatched split (rank 0: 8 / 8; rank 1: 4 / 12): the payload-size check catches it on both ranks.
+        on_both([&](int r) { st[r] = p.c[r]->exchange_host_bytes(sb[r], r == 0 ? 8 : 4, rb[r], r == 0 ? 8 : 12); });
+        CHECK(st[0].code == ErrorCode::InvalidArgument && st[1].code == ErrorCode::InvalidArgument);
+        on_both([&](int r) { CHECK_OK(p.c[r]->barrier()); });
+    }
+    // NullCollective (world size 1): a self exchange copies send -> recv; sizes must match; 0 / 0 is a no-op.
+    {
+        std::unique_ptr<CollectiveBackend> nc;
+        CHECK_OK(CollectiveBackend::create_null(&nc));
+        const std::vector<uint8_t> src = pattern(676, 0x4E554Cu);
+        std::vector<uint8_t>       dst(676, 0);
+        CHECK_OK(nc->exchange_host_bytes(src.data(), src.size(), dst.data(), dst.size()));
+        CHECK(dst == src);
+        CHECK_OK(nc->exchange_host_bytes(nullptr, 0, nullptr, 0));
+        CHECK(nc->exchange_host_bytes(src.data(), 8, dst.data(), 4).code == ErrorCode::InvalidArgument);
+        CHECK(nc->exchange_host_bytes(nullptr, 8, dst.data(), 8).code == ErrorCode::InvalidArgument);
+        CHECK(nc->exchange_host_bytes(src.data(), 8, nullptr, 8).code == ErrorCode::InvalidArgument);
     }
     std::printf("  -> PASS\n");
 }

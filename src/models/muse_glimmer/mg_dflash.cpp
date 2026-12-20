@@ -1725,7 +1725,7 @@ Status MgDFlashDrafter::ingest_append(CudaStream& stream, uint32_t slot, uint32_
 }
 
 Status MgDFlashDrafter::propose(CudaStream& stream, uint32_t slot, int32_t anchor_tok, uint32_t anchor_pos, uint32_t k_req,
-                                MgDFlashProposal* out) {
+                                MgDFlashProposal* out, bool need_host_pack) {
     Impl& m = *impl_;
     if (out == nullptr) return bad("propose: null out");
     *out = MgDFlashProposal{};
@@ -1773,6 +1773,17 @@ Status MgDFlashDrafter::propose(CudaStream& stream, uint32_t slot, int32_t ancho
         }
     }
     if (!ran) MDF_TRY(m.body(stream, slot));
+
+    // Wave G8a (TP = 2 rank 1): nothing is read back. Unsynchronized reuse is safe: upload_params cycles kPinParamSlots
+    // (8) pinned slots and is called once per propose, while the body's collectives keep this rank's GPU within one
+    // step of the peer's synchronized propose; the device `params` / pack buffers are stream-ordered.
+    static_assert(kPinParamSlots >= 2u, "unsynchronized propose needs a multi-slot param ring");
+    if (!need_host_pack) {
+        mg_df_detail::propose_commit(&st, anchor_pos, m.B);
+        out->k           = k_req;
+        out->from_suffix = false;
+        return Status::Ok();
+    }
 
     uint8_t* const host = static_cast<uint8_t*>(m.pin.host_ptr) + kPinOutOff;
     MDF_TRY(stream.copy_d2h_async(host, m.pack.view(0, uint64_t(kn::kMgDfPackInts) * 4u), uint64_t(kn::kMgDfPackInts) * 4u));

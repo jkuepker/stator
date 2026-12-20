@@ -131,6 +131,14 @@ public:
                                    size_t send_count, CudaStream& stream) = 0;
     virtual Status broadcast_bytes(void* buf, size_t bytes) = 0;
     virtual Status barrier() = 0;
+    // Host-memory point-to-point exchange (TP = 2 control plane): this rank sends send_bytes from send_buf and receives
+    // exactly recv_bytes into recv_buf in ONE control round trip. Sizes may be asymmetric (rank 0: N out / M in, rank
+    // 1: M out / N in); a peer size disagreement is an error on both ranks (no hang). World size 1: a self exchange
+    // (send_bytes == recv_bytes, copied). Unsupported => callers use broadcast_bytes instead.
+    virtual Status exchange_host_bytes(const void* /*send_buf*/, size_t /*send_bytes*/, void* /*recv_buf*/,
+                                       size_t /*recv_bytes*/) {
+        return Status::Err(ErrorCode::Unsupported, "CollectiveBackend: exchange_host_bytes unsupported");
+    }
 };
 
 } // namespace stator

@@ -90,9 +90,9 @@
 //     > 15 tokens, STATOR_MG_SUFFIX_MAX_K): rank 0 sends a TpSuffixWire after the plan (plan.flags bit 1); both ranks
 //     verify anchor + chain (<= 63) with mg_tree_build_chain64 and exchange the outcome as TpOutcome64Wire.
 //   * F4 hybrid64 (hybrid_tree = tree_verify && !smart_tree && STATOR_MG_HYBRID_TREE=1, kill switch
-//     STATOR_NO_MG_HYBRID_TREE=1): rank 0 sends a TpHybridWire (chain probs, #2 probs, <= 4 suffix grafts) after the
-//     hedges record; both ranks build mg_tree_build_hybrid64 (fallback: comb64). Off when Wave G5b hybrid_v2 or Wave G6b
-//     adaptive32 is on.
+//     STATOR_NO_MG_HYBRID_TREE=1): rank 0's proposal bundle carries chain probs, #2 probs and <= 4 suffix grafts (Wave
+//     G8a TpDraftBundleWire, hybrid bit); both ranks build mg_tree_build_hybrid64 (fallback: comb64). Off when Wave G5b
+//     hybrid_v2 or Wave G6b adaptive32 is on.
 //   * commit || ingest (commit_overlap = df_on && tree_verify && CUDA && !STATOR_NO_MG_COMMIT_OVERLAP): the tree KV
 //     commit runs on an aux stream (own graph pool) while the main stream compacts the taps and runs the drafter
 //     ingest (disjoint buffers); joined before spec_step returns.
@@ -126,14 +126,14 @@
 //     passed explicitly as MgTreeBuildOptions::comb31_v2 to every comb64 build (Wave G3b slot layout at R in [17, 63]).
 //   * hybrid_v2 (hybrid_tree_v2 = tree_verify && !smart_tree && STATOR_MG_HYBRID_TREE_V2=1, kill switch
 //     STATOR_NO_MG_HYBRID_TREE_V2=1; does NOT need STATOR_MG_HYBRID_TREE and supersedes it — hybrid_tree is forced off):
-//     the same TpHybridWire as F4; both ranks build mg_tree_build_hybrid_v2 = the comb31_v2 layout with <= 6 suffix-graft
-//     nodes after its core (no graft node => comb31_v2 bit for bit), depth <= 15 (fallback: comb64).
+//     the same hybrid wire data as F4; both ranks build mg_tree_build_hybrid_v2 = the comb31_v2 layout with <= 6
+//     suffix-graft nodes after its core (no graft node => comb31_v2 bit for bit), depth <= 15 (fallback: comb64).
 //
 // Wave G6b routing (latched once in create(), cross-checked by tp_check_peer word 9 bit 25, logged in the startup line;
 // the step path never calls getenv):
 //   * adaptive32 (adaptive_tree32 = tree_verify && !smart_tree && STATOR_MG_ADAPTIVE_TREE32=1, kill switch
-//     STATOR_NO_MG_ADAPTIVE_TREE32=1; supersedes hybrid_v2 / hybrid64 — both are forced off): the same TpHybridWire as
-//     F4 (its chain / #2 probabilities drive the ranking); both ranks build mg_tree_build_adaptive32 = anchor + 4-token #1
+//     STATOR_NO_MG_ADAPTIVE_TREE32=1; supersedes hybrid_v2 / hybrid64 — both are forced off): the same hybrid wire data
+//     as F4 (its chain / #2 probabilities drive the ranking); both ranks build mg_tree_build_adaptive32 = anchor + 4-token #1
 //     spine + ONE expected-gain queue over the deep #1 chain and every hedge / continuation tier + <= 6 suffix-graft
 //     nodes, depth <= 15, budget tree_nodes (fallback: comb64). tree.k may be < k (uncertain steps trade the deep chain
 //     for shallow branches): kd stays max(k, tree.k), the walk caps itself at tree.k + 1.
@@ -352,20 +352,19 @@ enum class TpKind : uint32_t {
     Debug     = 5,  // payload = MgDebugOptions + prompt ids
     Logprobs  = 6,  // payload = prompt ids
     Shutdown  = 7,
-    SpecStep  = 8,  // one DFlash-2 speculative step of seq_id (as Decode); the step itself exchanges TpSpecWire records
+    SpecStep  = 8,  // one DFlash-2 speculative step of seq_id (as Decode); TpCmd::plan = the step plan (Wave G8a), the
+                    // step itself exchanges the remaining records
 };
 inline constexpr uint32_t kTpMagic      = 0x4D474C31u;  // "MGL1"
 inline constexpr uint32_t kTpFlagCancel = 1u;
 
-// DFlash-2 step records (rank 0 -> rank 1 broadcast_bytes inside spec_step, so serving and debug share one protocol):
-//   plan     : n = k_req (0 => plain decode), flags bit0 = suffix proposal (aux = k, ids = drafts)
-//   proposal : n = drafted k (UINT32_MAX => rank 0's propose failed), ids = drafts, ext = runner-up alt ids (tree)
-//   hedges   : (Wave E-C comb64, iff tree_verify && !smart_tree && T = 0 && drafter proposal; right after the proposal)
-//              n = drafted k (UINT32_MAX => rank 0's propose failed), ids = #3 candidates (alt2_ids), ext = #4
-//              candidates (alt3_ids); -1 = none
+// DFlash-2 step records (rank 0 -> rank 1 inside spec_step, so serving and debug share one protocol):
+//   plan     : n = k_req (0 => plain decode), flags bit0 = suffix proposal (aux = k, ids = drafts). Serving (Wave G8a):
+//              embedded in the SpecStep TpCmd (ONE control message per step); debug: its own broadcast_bytes.
+//   proposal : (drafter proposals) ONE TpDraftBundleWire exchange (below): rank 0 sends the bundle, rank 1 its ok word.
 //   outcome  : n = emitted tokens (1..k + 1), aux = accepted drafts, ids = emitted tokens, ext = accepted tree path
 //              nodes (tree verify; path_nodes[0] = 0 = anchor; node indices < 64)
-// Both ranks build the tree from (anchor, P, proposal ids / ext, hedges ids / ext) => identical trees.
+// Both ranks build the tree from (anchor, P, bundle ids / alt1 / alt2 / alt3 / probs / grafts) => identical trees.
 struct TpSpecWire {
     uint32_t magic;
     uint32_t n;
@@ -376,7 +375,7 @@ struct TpSpecWire {
 };
 static_assert(std::is_trivially_copyable_v<TpSpecWire> && sizeof(TpSpecWire) == 144, "TpSpecWire is a 144 B POD");
 
-// Smart-tree record (Wave D2): rank 0 -> rank 1 right after the proposal TpSpecWire, sent iff smart_tree && T = 0 &&
+// Smart-tree record (Wave D2): rank 0 -> rank 1 right after the proposal bundle exchange, sent iff smart_tree && T = 0 &&
 // drafter proposal (identical conditions on both ranks). n_nodes < 2 => no general tree this step (Wave C tree / linear
 // verify). ids / parents: the drafter's best-first tree pruned to depth <= k (mg_tree_build_general contract; both
 // ranks build it from these bytes only => identical trees); unused slots -1. flags: reserved (0). Sized by the drafter's
@@ -418,23 +417,40 @@ struct TpOutcome64Wire {
 static_assert(std::is_trivially_copyable_v<TpOutcome64Wire> && sizeof(TpOutcome64Wire) == 528,
               "TpOutcome64Wire is a 528 B POD");
 
-// hybrid64 / hybrid_v2 / adaptive32 record (Wave F4 / G5b / G6b, opt-in): rank 0 -> rank 1 right after the hedges
-// record, sent iff (hybrid_tree || hybrid_tree_v2 || adaptive_tree32) && T = 0 && drafter proposal (identical on both
-// ranks; also when rank 0's propose failed: n = UINT32_MAX, n_grafts = 0). probs / alt1_probs: the drafter's chain / #2
-// probabilities (rank-local otherwise => broadcast so both ranks score the same candidates; hybrid64 / adaptive32 rank
-// with them, hybrid_v2 ignores them). Grafts: <= kMgMaxSuffixGrafts suffix
-// continuations of graft_len[g] (<= 15) tokens below the anchor.
-struct TpHybridWire {
+// Drafter proposal bundle (Wave G8a; replaces the proposal / hedges / hybrid broadcasts + the tp_all_ok all-gather):
+// ONE exchange_host_bytes per drafter step — rank 0 sends this record and receives rank 1's uint32 ok word, rank 1 the
+// reverse (TP = 1: filled identically, no exchange). Both ranks read ONLY these bytes after the exchange, so every
+// decision below (k, hedges, hybrid grafts, the tree) is identical on both ranks; either rank's propose failure is
+// seen by both before the verify's first collective (rank 0: peer ok word, rank 1: ok_flag).
+//   ok_flag    : 1 = rank 0's propose succeeded (else n = UINT32_MAX, all candidates -1, no grafts)
+//   n          : drafted k (<= plan.n)
+//   flags      : bit 0 = hedges (alt2 / alt3, Wave E-C comb64: tree_verify && !smart_tree && T = 0), bit 1 = hybrid
+//                (probs / alt1_probs / grafts: (hybrid_tree || hybrid_tree_v2 || adaptive_tree32) && T = 0), bit 2 =
+//                smart tree (smart_tree && T = 0: a TpTreeWire broadcast follows). Set from create()-time latches
+//                cross-checked by tp_check_peer => both ranks expect the same bits (a mismatch => well-formed fallback).
+//   ids / alt1 : drafts / runner-up (#2) per chain position; alt2 / alt3: #3 / #4 hedges (-1 = none / not sent)
+//   probs / alt1_probs : the drafter's chain / #2 probabilities (rank-local otherwise; hybrid64 / adaptive32 rank with
+//                them, hybrid_v2 ignores them). Grafts: <= kMgMaxSuffixGrafts suffix continuations of graft_len[g]
+//                (1 .. 15) tokens below the anchor.
+struct TpDraftBundleWire {
     uint32_t magic;
-    uint32_t n;         // == the proposal record's n
-    uint32_t n_grafts;  // 0 .. kMgMaxSuffixGrafts
-    uint32_t flags;     // reserved (0)
+    uint32_t ok_flag;
+    uint32_t n;
+    uint32_t flags;
+    int32_t  ids[kMgDfMaxBlock];
+    int32_t  alt1[kMgDfMaxBlock];
+    int32_t  alt2[kMgDfMaxBlock];
+    int32_t  alt3[kMgDfMaxBlock];
     float    probs[kMgDfMaxBlock];
     float    alt1_probs[kMgDfMaxBlock];
+    uint32_t n_grafts;  // 0 .. kMgMaxSuffixGrafts
     uint32_t graft_len[kMgMaxSuffixGrafts];
     int32_t  graft_ids[kMgMaxSuffixGrafts][kMgDfMaxBlock];
 };
-static_assert(std::is_trivially_copyable_v<TpHybridWire> && sizeof(TpHybridWire) == 416, "TpHybridWire is a 416 B POD");
+inline constexpr uint32_t kTpBundleHedges = 1u, kTpBundleHybrid = 2u, kTpBundleSmart = 4u;
+static_assert(kMgDfMaxBlock == 16u && kMgMaxSuffixGrafts == 4u, "TpDraftBundleWire geometry");
+static_assert(std::is_trivially_copyable_v<TpDraftBundleWire> && sizeof(TpDraftBundleWire) == 676,
+              "TpDraftBundleWire is a padding-free 676 B POD (one coalesced <= 4 KiB control frame)");
 
 // TP = 2 prefill microbatch overlap resources: the aux stream (AllReduces) and the cross-stream events. Event ids:
 // kEvO / kEvA / kEvF / kEvG + microbatch (0 / 1), fork, join. Destruction synchronizes the aux stream first (CudaStream
@@ -523,9 +539,13 @@ struct TpCmd {
     uint32_t arg1;
     uint32_t flags;
     uint64_t payload_bytes;
-    uint64_t checksum;
+    // Wave G8a: the SpecStep plan rides inside the command (ONE control round trip per step instead of command + plan
+    // broadcast); zero for every other kind. Covered by the checksum.
+    TpSpecWire plan;
+    uint64_t   checksum;
 };
-static_assert(std::is_trivially_copyable_v<TpCmd> && sizeof(TpCmd) == 48, "TpCmd is a padding-free 48 B POD");
+static_assert(offsetof(TpCmd, plan) == 40 && offsetof(TpCmd, checksum) == 184, "TpCmd layout");
+static_assert(std::is_trivially_copyable_v<TpCmd> && sizeof(TpCmd) == 192, "TpCmd is a padding-free 192 B POD");
 
 uint64_t fnv1a(const void* p, size_t n) noexcept {
     const auto* b = static_cast<const uint8_t*>(p);
@@ -2430,7 +2450,7 @@ struct MuseGlimmerEngine::Impl {
         if (!tp) return Status::Ok();
         return comm->broadcast_bytes(wire, sizeof(*wire));
     }
-    // Fixed-size Wave F records (TpSuffixWire / TpHybridWire / TpOutcome64Wire).
+    // Fixed-size Wave F records (TpSuffixWire / TpOutcome64Wire).
     template <typename T>
     Status bcast_pod(T* wire) {
         static_assert(std::is_trivially_copyable_v<T>, "wire records are PODs");
@@ -2476,27 +2496,6 @@ struct MuseGlimmerEngine::Impl {
         c.open      = true;
         c.open_pos0 = c.seq_len;
         c.open_rows = rows;
-        return Status::Ok();
-    }
-
-    // TP = 2 status agreement: every rank contributes {magic, ok} to ONE tiny all-gather and learns whether ALL ranks
-    // succeeded, so a failure on only one rank (e.g. rank 1's drafter step) can never leave the peer alone inside the
-    // next collective (run_exact's AllReduce / head all-gather). TP = 1: *all_ok = ok_local, no device work.
-    Status tp_all_ok(bool ok_local, bool* all_ok) {
-        *all_ok = ok_local;
-        if (!tp) return Status::Ok();
-        const uint32_t        mine[2] = {kTpMagic, ok_local ? 1u : 0u};
-        std::vector<uint32_t> all(size_t(W) * 2u, 0u);
-        const uint64_t        rb = uint64_t(W) * sizeof(mine);
-        static_assert(sizeof(mine) <= kRows * 8u, "fits the argmax record buffer");
-        MGE_TRY(stream->copy_h2d_async(sc.am_send.view(0, sizeof(mine)), mine, sizeof(mine)));
-        MGE_TRY(comm->all_gather_bf16(sc.am_send.view(0, sizeof(mine)), sc.am_recv.view(0, rb), sizeof(mine) / 2u,
-                                      *stream));
-        MGE_TRY(stream->copy_d2h_async(all.data(), sc.am_recv.view(0, rb), rb));
-        MGE_TRY(stream->synchronize());
-        for (uint32_t r = 0; r < W; ++r) {
-            if (all[size_t(r) * 2u] != kTpMagic || all[size_t(r) * 2u + 1u] != 1u) *all_ok = false;
-        }
         return Status::Ok();
     }
 
@@ -2546,7 +2545,52 @@ struct MuseGlimmerEngine::Impl {
         return Status::Ok();
     }
 
-    Status spec_step(Active& a) {
+    // ---- plan (rank 0): k_req = min(spec_k, remaining - 1) [T > 0: <= 7], gated suffix bypass ----------------------
+    // Pure host work on the accepted history (no device / collective work, no state change). Serving: lead_decode runs it
+    // BEFORE tp_send so the plan rides inside the SpecStep TpCmd (Wave G8a); debug: spec_step runs it itself.
+    // F3 / F4 extended suffix (chain64): plan.flags bit 1 => *sw holds the full continuation (broadcast by spec_step).
+    void build_spec_plan(const Active& a, TpSpecWire* plan, TpSuffixWire* sw) const {
+        *plan       = TpSpecWire{};
+        *sw         = TpSuffixWire{};
+        plan->magic = kTpMagic;
+        const SamplingParams& sp     = a.req.sampling;
+        const bool            greedy = !(sp.temperature > 0.0f);
+        const uint32_t        P      = slots[a.slot]->cursor.seq_len;
+        uint32_t              k      = 0u;
+        if (spec_rt.load(std::memory_order_relaxed) && sp.logit_bias.empty() && (greedy || cfg.spec.sampled_spec) &&
+            df->slot_kv_len(a.slot) == P) {
+            k = mg_df_detail::step_k_cap(df_k, remaining(a));
+            if (!greedy) k = std::min<uint32_t>(k, kMaxTokensPerStep - 1u);
+        }
+        plan->n = k;
+        MgDFlashProposal sprop{};
+        if (k > 0u && df_suffix && df->try_suffix_propose(a.toks, k, &sprop)) {
+            plan->flags = 1u;
+            plan->aux   = sprop.k;
+            for (uint32_t i = 0; i < sprop.k; ++i) plan->ids[i] = sprop.ids[i];
+            // Extension only when k == 15: try_suffix_propose_ext gates with min(k_max_ext, 15) == 15 == k, i.e. the
+            // SAME occurrence / k / ids as the call above (a smaller df_k would gate differently). The tail is used
+            // only if it really extends the accepted proposal (> 15 tokens, prefix identical) and fits
+            // min(STATOR_MG_SUFFIX_MAX_K, remaining - 1, 63).
+            const uint32_t kx = std::min<uint32_t>(df->suffix_max_k(), remaining(a) - 1u);
+            MgDFlashProposal eprop{};
+            if (tree_verify && greedy && k == kMgDfMaxK && kx > kMgDfMaxK &&
+                df->try_suffix_propose_ext(a.toks, kx, &eprop) && eprop.k == sprop.k && eprop.ext_k > kMgDfMaxK &&
+                eprop.ext_k <= std::min<uint32_t>(kx, kMgTreeMaxChain) &&
+                std::equal(sprop.ids, sprop.ids + sprop.k, eprop.ext_ids)) {
+                plan->flags |= 2u;
+                sw->magic = kTpMagic;
+                sw->n     = eprop.ext_k;
+                std::fill(std::begin(sw->ids), std::end(sw->ids), int32_t{-1});
+                for (uint32_t i = 0; i < eprop.ext_k; ++i) sw->ids[i] = eprop.ext_ids[i];
+            }
+        }
+    }
+
+    // pre_plan != nullptr (serving, Wave G8a): the step plan already travelled inside the SpecStep TpCmd (rank 0: its
+    // own plan + pre_sw; rank 1: the received command's plan, pre_sw == nullptr) => no plan broadcast here. nullptr
+    // (debug_body, both ranks): rank 0 builds the plan and broadcasts it exactly as before.
+    Status spec_step(Active& a, const TpSpecWire* pre_plan = nullptr, const TpSuffixWire* pre_sw = nullptr) {
         if (remaining(a) == 0u) {
             finish(a, FinishReason::Length, {});
             return Status::Ok();
@@ -2558,43 +2602,16 @@ struct MuseGlimmerEngine::Impl {
         const SamplingParams& sp     = a.req.sampling;
         const bool            greedy = !(sp.temperature > 0.0f);
 
-        // ---- plan (rank 0): k_req = min(spec_k, remaining - 1) [T > 0: <= 7], gated suffix bypass ----------------
-        TpSpecWire plan{};
-        plan.magic = kTpMagic;
-        // F3 / F4 extended suffix (chain64): plan.flags bit 1 => a TpSuffixWire with the full continuation follows.
+        TpSpecWire   plan{};
         TpSuffixWire sw{};
-        if (!tp_follower()) {
-            uint32_t k = 0u;
-            if (spec_rt.load(std::memory_order_relaxed) && sp.logit_bias.empty() && (greedy || cfg.spec.sampled_spec) &&
-                df->slot_kv_len(slot) == P) {
-                k = mg_df_detail::step_k_cap(df_k, remaining(a));
-                if (!greedy) k = std::min<uint32_t>(k, kMaxTokensPerStep - 1u);
-            }
-            plan.n = k;
-            MgDFlashProposal sprop{};
-            if (k > 0u && df_suffix && df->try_suffix_propose(a.toks, k, &sprop)) {
-                plan.flags = 1u;
-                plan.aux   = sprop.k;
-                for (uint32_t i = 0; i < sprop.k; ++i) plan.ids[i] = sprop.ids[i];
-                // Extension only when k == 15: try_suffix_propose_ext gates with min(k_max_ext, 15) == 15 == k, i.e. the
-                // SAME occurrence / k / ids as the call above (a smaller df_k would gate differently). The tail is used
-                // only if it really extends the accepted proposal (> 15 tokens, prefix identical) and fits
-                // min(STATOR_MG_SUFFIX_MAX_K, remaining - 1, 63).
-                const uint32_t kx = std::min<uint32_t>(df->suffix_max_k(), remaining(a) - 1u);
-                MgDFlashProposal eprop{};
-                if (tree_verify && greedy && k == kMgDfMaxK && kx > kMgDfMaxK &&
-                    df->try_suffix_propose_ext(a.toks, kx, &eprop) && eprop.k == sprop.k && eprop.ext_k > kMgDfMaxK &&
-                    eprop.ext_k <= std::min<uint32_t>(kx, kMgTreeMaxChain) &&
-                    std::equal(sprop.ids, sprop.ids + sprop.k, eprop.ext_ids)) {
-                    plan.flags |= 2u;
-                    sw.magic = kTpMagic;
-                    sw.n     = eprop.ext_k;
-                    std::fill(std::begin(sw.ids), std::end(sw.ids), int32_t{-1});
-                    for (uint32_t i = 0; i < eprop.ext_k; ++i) sw.ids[i] = eprop.ext_ids[i];
-                }
-            }
+        if (pre_plan != nullptr) {
+            plan = *pre_plan;
+            if (pre_sw != nullptr) sw = *pre_sw;
+        } else {
+            plan.magic = kTpMagic;
+            if (!tp_follower()) build_spec_plan(a, &plan, &sw);
+            MGE_TRY(bcast_wire(&plan));
         }
-        MGE_TRY(bcast_wire(&plan));
         if (plan.magic != kTpMagic || plan.n > kMgDfMaxK ||
             ((plan.flags & 1u) != 0u && (plan.aux == 0u || plan.aux > plan.n)) ||
             ((plan.flags & 2u) != 0u && ((plan.flags & 1u) == 0u || !tree_verify || !greedy))) {
@@ -2634,9 +2651,9 @@ struct MuseGlimmerEngine::Impl {
         std::fill(std::begin(alts), std::end(alts), int32_t{-1});
         std::fill(std::begin(alt2), std::end(alt2), int32_t{-1});
         std::fill(std::begin(alt3), std::end(alt3), int32_t{-1});
-        TpTreeWire   tw{};               // smart tree (D2): rank 0's drafter tree, adopted by both ranks
-        TpHybridWire hy{};               // hybrid64 (F4): rank 0's chain / #2 probabilities + suffix grafts
-        bool         hybrid_ok = false;  // hy is a well-formed record for THIS proposal (broadcast bytes only)
+        TpTreeWire        tw{};               // smart tree (D2): rank 0's drafter tree, adopted by both ranks
+        TpDraftBundleWire b{};                // drafter bundle (G8a): rank 0's proposal, read by BOTH ranks
+        bool              hybrid_ok = false;  // b holds well-formed hybrid data for THIS proposal (wire bytes only)
         if (from_suffix) {
             if (ext_suffix) {  // chain64: the validated extended continuation (prefix == plan.ids)
                 k = sw.n;
@@ -2647,19 +2664,67 @@ struct MuseGlimmerEngine::Impl {
             }
         } else {
             MgDFlashProposal prop{};
-            const Status     ps = df->propose(*stream, slot, anchor, P, plan.n, &prop);
-            TpSpecWire       pw{};
-            pw.magic = kTpMagic;
-            pw.n     = ps.ok() ? std::min(prop.k, plan.n) : UINT32_MAX;
-            for (uint32_t i = 0; i < kMgDfMaxBlock; ++i) {
-                pw.ids[i] = prop.ids[i];
-                pw.ext[i] = prop.alt_ids[i];
+            // Rank 1 adopts rank 0's bundle: its propose runs the device work only (no D2H / sync / host decode).
+            const Status ps = df->propose(*stream, slot, anchor, P, plan.n, &prop, /*need_host_pack=*/!tp_follower());
+            // Record contents (create()-time latches cross-checked by tp_check_peer + the shared request's sampling =>
+            // identical on both ranks): comb64 hedges (Wave E-C: tree_verify && !smart_tree && T = 0, zero extra drafter
+            // work: read from the pinned top-16 lists); hybrid64 (F4) / hybrid_v2 (G5b) / adaptive32 (G6b) data
+            // (probabilities are rank-local => carried so both ranks score the same candidates; hybrid_v2 ignores them;
+            // grafts: <= 4 distinct suffix continuations of <= min(15, remaining - 1) tokens below the anchor
+            // (match_depth 0) => every graft node's depth + 1 <= 16 and <= remaining).
+            const bool want_hedges = tree_verify && !smart_tree && greedy;
+            const bool want_hybrid = (hybrid_tree || hybrid_tree_v2 || adaptive_tree32) && greedy;
+            const bool want_smart  = smart_tree && greedy;
+            uint32_t   peer_ok     = 1u;  // rank 0: rank 1's propose verdict (TP = 1: always 1)
+            if (!tp_follower()) {
+                b.magic   = kTpMagic;
+                b.ok_flag = ps.ok() ? 1u : 0u;
+                b.n       = ps.ok() ? std::min(prop.k, plan.n) : UINT32_MAX;
+                b.flags   = (want_hedges ? kTpBundleHedges : 0u) | (want_hybrid ? kTpBundleHybrid : 0u) |
+                          (want_smart ? kTpBundleSmart : 0u);
+                std::fill(std::begin(b.alt2), std::end(b.alt2), int32_t{-1});
+                std::fill(std::begin(b.alt3), std::end(b.alt3), int32_t{-1});
+                for (auto& row : b.graft_ids) std::fill(std::begin(row), std::end(row), int32_t{-1});
+                for (uint32_t i = 0; i < kMgDfMaxBlock; ++i) {
+                    b.ids[i]  = prop.ids[i];
+                    b.alt1[i] = prop.alt_ids[i];
+                    if (want_hedges) {
+                        b.alt2[i] = prop.alt2_ids[i];
+                        b.alt3[i] = prop.alt3_ids[i];
+                    }
+                }
+                if (want_hybrid && ps.ok()) {
+                    for (uint32_t i = 0; i < kMgDfMaxBlock; ++i) {
+                        b.probs[i]      = prop.probs[i];
+                        b.alt1_probs[i] = prop.alt_probs[i];
+                    }
+                    const uint32_t gmax = std::min<uint32_t>(kMgDfMaxK, remaining(a) - 1u);
+                    if (df_suffix && gmax > 0u) {
+                        mg_df_detail::SuffixMultiMatch mm[kMgMaxSuffixGrafts];
+                        const uint32_t ng = df->suffix_candidates(a.toks, gmax, kMgMaxSuffixGrafts, mm);
+                        for (uint32_t gi = 0; gi < ng && gi < kMgMaxSuffixGrafts; ++gi) {
+                            const uint32_t gl = std::min(mm[gi].n, gmax);
+                            if (gl == 0u) continue;
+                            for (uint32_t j = 0; j < gl; ++j) b.graft_ids[b.n_grafts][j] = mm[gi].ids[j];
+                            b.graft_len[b.n_grafts] = gl;
+                            b.n_grafts += 1u;
+                        }
+                    }
+                }
+                // ONE control round trip carries the whole proposal to rank 1 and rank 1's verdict back (replaces the
+                // proposal / hedges / hybrid broadcasts and the tp_all_ok all-gather + H2D / D2H / sync). Sent also when
+                // this rank's propose failed, so the control sequence never diverges.
+                if (tp) MGE_TRY(comm->exchange_host_bytes(&b, sizeof(b), &peer_ok, sizeof(peer_ok)));
+            } else {
+                // NOT redundant: rank 1's propose can fail on its own (validation / a launch error) and without its
+                // verdict rank 0 would enter the verify's AllReduce alone (hang until the transport times out).
+                const uint32_t my_ok = ps.ok() ? 1u : 0u;
+                MGE_TRY(comm->exchange_host_bytes(&my_ok, sizeof(my_ok), &b, sizeof(b)));
             }
-            MGE_TRY(bcast_wire(&pw));
             // Smart tree (D2): fixed 272 B record, sent iff smart_tree && T = 0 (drafter proposal) — the same condition
             // on both ranks (smart_tree cross-checked at create, sampling from the shared request), also when rank 0's
             // propose failed (n_nodes 0), so the broadcast sequence never diverges.
-            if (smart_tree && greedy) {
+            if (want_smart) {
                 tw.magic = kTpMagic;
                 std::fill(std::begin(tw.ids), std::end(tw.ids), int32_t{-1});
                 std::fill(std::begin(tw.parents), std::end(tw.parents), int32_t{-1});
@@ -2674,78 +2739,27 @@ struct MuseGlimmerEngine::Impl {
                 }
                 MGE_TRY(bcast_tree(&tw));
             }
-            // Comb64 hedges (Wave E-C): fixed 144 B TpSpecWire (ids = #3, ext = #4 per depth), sent iff tree_verify &&
-            // !smart_tree && T = 0 (drafter proposal) — identical on both ranks (tree_verify / smart_tree cross-checked
-            // at create, sampling from the shared request), also when rank 0's propose failed (n = UINT32_MAX, all -1),
-            // so the broadcast sequence never diverges. Zero extra drafter work: read from the pinned top-16 lists.
-            TpSpecWire hw{};
-            const bool want_hedges = tree_verify && !smart_tree && greedy;
-            if (want_hedges) {
-                hw.magic = kTpMagic;
-                hw.n     = pw.n;
-                for (uint32_t i = 0; i < kMgDfMaxBlock; ++i) {
-                    hw.ids[i] = prop.alt2_ids[i];
-                    hw.ext[i] = prop.alt3_ids[i];
-                }
-                MGE_TRY(bcast_wire(&hw));
-            }
-            // hybrid64 (F4, opt-in) / hybrid_v2 (G5b, opt-in) / adaptive32 (G6b, opt-in): fixed 416 B TpHybridWire, sent
-            // iff (hybrid_tree || hybrid_tree_v2 || adaptive_tree32) && T = 0 (drafter proposal) — identical on both ranks
-            // (all three flags cross-checked at create), also when rank 0's propose failed (n = UINT32_MAX, no grafts).
-            // The drafter's probabilities are rank-local => broadcast, so both ranks score the same candidates (hybrid_v2
-            // ignores them). Grafts: <= 4 distinct suffix continuations (<= min(15, remaining - 1) tokens) below the
-            // anchor (match_depth 0) => every graft node's depth + 1 <= 16 and <= remaining.
-            const bool want_hybrid = (hybrid_tree || hybrid_tree_v2 || adaptive_tree32) && greedy;
-            if (want_hybrid) {
-                hy.magic = kTpMagic;
-                hy.n     = pw.n;
-                for (auto& row : hy.graft_ids) std::fill(std::begin(row), std::end(row), int32_t{-1});
-                if (!tp_follower() && ps.ok()) {
-                    for (uint32_t i = 0; i < kMgDfMaxBlock; ++i) {
-                        hy.probs[i]      = prop.probs[i];
-                        hy.alt1_probs[i] = prop.alt_probs[i];
-                    }
-                    const uint32_t gmax = std::min<uint32_t>(kMgDfMaxK, remaining(a) - 1u);
-                    if (df_suffix && gmax > 0u) {
-                        mg_df_detail::SuffixMultiMatch mm[kMgMaxSuffixGrafts];
-                        const uint32_t ng = df->suffix_candidates(a.toks, gmax, kMgMaxSuffixGrafts, mm);
-                        for (uint32_t gi = 0; gi < ng && gi < kMgMaxSuffixGrafts; ++gi) {
-                            const uint32_t gl = std::min(mm[gi].n, gmax);
-                            if (gl == 0u) continue;
-                            for (uint32_t j = 0; j < gl; ++j) hy.graft_ids[hy.n_grafts][j] = mm[gi].ids[j];
-                            hy.graft_len[hy.n_grafts] = gl;
-                            hy.n_grafts += 1u;
-                        }
-                    }
-                }
-                MGE_TRY(bcast_pod(&hy));
-            }
-            // NOT redundant (kept on purpose): the broadcast above only carries rank 0's status to rank 1. Rank 1's
-            // propose can fail on its own AFTER the drafter's collectives completed (its D2H / synchronize, a local
-            // launch error), and without this agreement rank 1 would return while rank 0 enters the verify's AllReduce
-            // alone (hang until the transport times out). ONE tiny all-gather (8 B per rank) gives both ranks the same
-            // verdict before either can diverge; at TP = 1 it is a no-op without device work.
-            bool all_ok = true;
-            MGE_TRY(tp_all_ok(ps.ok(), &all_ok));
+            // Both verdicts are known to both ranks here (rank 0: peer_ok, rank 1: b.ok_flag) => both abort together
+            // before the verify's first collective.
             if (!ps.ok()) return ps;
-            if (!all_ok) return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: peer rank's draft step failed");
-            if (pw.magic != kTpMagic || pw.n == UINT32_MAX || pw.n > plan.n) {
+            if (peer_ok != 1u) return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: peer rank's draft step failed");
+            if (b.magic != kTpMagic || b.ok_flag != 1u || b.n == UINT32_MAX || b.n > plan.n) {
                 return Status::Err(ErrorCode::CudaError, "muse_glimmer dflash: rank 0 draft step failed");
             }
-            k = pw.n;
-            // Hedges only from a well-formed record for THIS proposal (else -1 => comb without #3 / #4 hedges; the
-            // check reads broadcast bytes only, so both ranks decide identically).
-            const bool hedges_ok = want_hedges && hw.magic == kTpMagic && hw.n == pw.n;
-            hybrid_ok = want_hybrid && hy.magic == kTpMagic && hy.n == pw.n && hy.n_grafts <= kMgMaxSuffixGrafts;
-            for (uint32_t gi = 0; hybrid_ok && gi < hy.n_grafts; ++gi) {
-                hybrid_ok = hy.graft_len[gi] >= 1u && hy.graft_len[gi] <= kMgDfMaxK;
+            k = b.n;
+            // Hedges / hybrid data only from a well-formed record for THIS proposal (else -1 => comb without #3 / #4
+            // hedges / comb64 fallback; the checks read the bundle bytes only, so both ranks decide identically).
+            const bool hedges_ok = want_hedges && (b.flags & kTpBundleHedges) != 0u;
+            hybrid_ok = want_hybrid && (b.flags & kTpBundleHybrid) != 0u && b.n_grafts <= kMgMaxSuffixGrafts;
+            for (uint32_t gi = 0; hybrid_ok && gi < b.n_grafts; ++gi) {
+                hybrid_ok = b.graft_len[gi] >= 1u && b.graft_len[gi] <= kMgDfMaxK;
             }
             for (uint32_t i = 0; i < k; ++i) {
-                draft[i] = pw.ids[i];
-                alts[i]  = pw.ext[i];  // rank 0's record on BOTH ranks => identical trees
+                draft[i] = b.ids[i];
+                alts[i]  = b.alt1[i];  // rank 0's record on BOTH ranks => identical trees
                 if (hedges_ok) {
-                    alt2[i] = hw.ids[i];
-                    alt3[i] = hw.ext[i];
+                    alt2[i] = b.alt2[i];
+                    alt3[i] = b.alt3[i];
                 }
             }
         }
@@ -2769,7 +2783,7 @@ struct MuseGlimmerEngine::Impl {
         // chain64 (F3 / F4, extended suffix: k = 16 .. 63): anchor + the linear chain as ONE tree pass of k + 1 <= 64 rows
         // (the full kTreeRows budget: STATOR_MG_TREE_NODES bounds hedges, STATOR_MG_SUFFIX_MAX_K the chain). A build
         // rejection (deterministic, wire data only) falls back to the gated <= 15-token suffix on the linear verify.
-        // hybrid64 (F4, opt-in): value-ranked hedges + suffix grafts from the TpHybridWire; fallback comb64.
+        // hybrid64 (F4, opt-in): value-ranked hedges + suffix grafts from the bundle's hybrid data; fallback comb64.
         // hybrid_v2 (G5b, opt-in, supersedes hybrid64): the comb31_v2 layout with <= 6 graft nodes after its core (no graft
         // node => comb31_v2 bit for bit), depth <= 15; same wire, same acceptance gate, fallback comb64.
         // adaptive32 (G6b, opt-in, supersedes both): spine + expected-gain queue + <= 6 graft nodes from the same wire;
@@ -2806,22 +2820,22 @@ struct MuseGlimmerEngine::Impl {
             }
             if (!use_tree && hybrid_ok) {
                 MgSuffixGraft gr[kMgMaxSuffixGrafts] = {};
-                for (uint32_t gi = 0; gi < hy.n_grafts; ++gi) {
+                for (uint32_t gi = 0; gi < b.n_grafts; ++gi) {
                     gr[gi].match_depth = 0;  // continuations of the history ending in the anchor
-                    gr[gi].ids         = hy.graft_ids[gi];
-                    gr[gi].len         = hy.graft_len[gi];
+                    gr[gi].ids         = b.graft_ids[gi];
+                    gr[gi].len         = b.graft_len[gi];
                 }
                 MgSpecTree ht{};
                 Status     hs = Status::Ok();
                 if (adaptive_tree32) {
-                    hs = mg_tree_build_adaptive32(anchor, draft, k, hy.probs, alts, hy.alt1_probs, alt2, alt3, gr,
-                                                  hy.n_grafts, static_cast<int32_t>(P), &ht, bo, &graft_nodes);
+                    hs = mg_tree_build_adaptive32(anchor, draft, k, b.probs, alts, b.alt1_probs, alt2, alt3, gr,
+                                                  b.n_grafts, static_cast<int32_t>(P), &ht, bo, &graft_nodes);
                 } else if (hybrid_tree_v2) {
-                    hs = mg_tree_build_hybrid_v2(anchor, draft, k, alts, alt2, alt3, gr, hy.n_grafts,
+                    hs = mg_tree_build_hybrid_v2(anchor, draft, k, alts, alt2, alt3, gr, b.n_grafts,
                                                  static_cast<int32_t>(P), &ht, bo);
                 } else {
-                    hs = mg_tree_build_hybrid64(anchor, draft, k, hy.probs, alts, hy.alt1_probs, alt2, alt3, gr,
-                                                hy.n_grafts, static_cast<int32_t>(P), &ht, bo);
+                    hs = mg_tree_build_hybrid64(anchor, draft, k, b.probs, alts, b.alt1_probs, alt2, alt3, gr,
+                                                b.n_grafts, static_cast<int32_t>(P), &ht, bo);
                 }
                 // adaptive32: tree.k may be < k (the deep chain traded for shallow branches) => only 1 <= tree.k <= 15.
                 const bool depth_ok = adaptive_tree32 ? (ht.k >= 1u && ht.k <= kMgDfMaxK)
@@ -2902,9 +2916,13 @@ struct MuseGlimmerEngine::Impl {
                 }
             }
             if (!os.ok()) ow.n = UINT32_MAX;
-        } else {
+        } else if (!greedy) {
             os = stream->synchronize();
         }
+        // Rank 1, T = 0 (Wave G8a): no host sync before adopting the outcome. Rank 0's read_greedy synchronizes on the
+        // head all-gather this rank's verify feeds, and everything rank 1 enqueues next (tree commit / tap compaction /
+        // drafter ingest) is stream-ordered after its verify; upload_tree / upload_step synchronize before rewriting
+        // their pinned blocks. Device faults surface at this rank's next synchronize.
         MGE_TRY(bcast_outcome(&ow, wide));
         MGE_TRY(os);
         if (ow.magic != kTpMagic || ow.n == 0u || ow.n > kd + 1u || ow.n > kMgTreeMaxEmit || ow.aux + 1u != ow.n) {
@@ -3210,7 +3228,8 @@ struct MuseGlimmerEngine::Impl {
                 if (a->cancel_latched) {
                     finish(*a, FinishReason::Cancelled, {});
                 } else {
-                    const Status s = spec ? spec_step(*a) : decode_step(*a);
+                    // SpecStep: the plan travelled inside the command (Wave G8a; validated by spec_step).
+                    const Status s = spec ? spec_step(*a, &cmd.plan) : decode_step(*a);
                     if (!s.ok()) finish(*a, FinishReason::Error, {}, s.message);
                 }
                 break;
@@ -3312,14 +3331,14 @@ struct MuseGlimmerEngine::Impl {
         // Wave E-A tree node budget [8, 15) (tree_nodes 1 .. 64 needs 7 bits: 64 = 0x40 would wrap to 0 under a 6-bit
         // mask; the tree row count / builder budget must agree).
         // Wave F (spare bits of word 9): tree_attn_mma 5 | verify_mxf4 6 | verify_mxf4_terms == 1 7 (replicated
-        // activations => both ranks must quantize alike) | hybrid_tree 15 (extra TpHybridWire broadcast) |
+        // activations => both ranks must quantize alike) | hybrid_tree 15 (bundle hybrid data) |
         // commit_overlap 16 (stream-local only; checked for a uniform A/B set) | drafter W4A4 body 17 / head 18 / NVFP4
         // kp 19 (replicated drafter bits) | Wave G2a roce_quant_fuse 20 (RoCE res_norm mxf4 on vs off: both ranks must
         // agree on the fused op's parameters) | Wave G2b fp8_ar 21 (FP8 vs BF16 wire: different sizes) |
         // hybrid_w4a16_guq 22 (replicated activations => both ranks must route alike) | Wave G5b comb31_v2 23 /
         // hybrid_tree_v2 24 (both ranks must build the same tree from the same wire data; hybrid_tree_v2 also adds the
-        // TpHybridWire broadcast) | Wave G6b adaptive_tree32 25 (same tree from the same wire data on both ranks; also
-        // adds the TpHybridWire broadcast). Bits [26, 32) are unused.
+        // bundle hybrid data) | Wave G6b adaptive_tree32 25 (same tree from the same wire data on both ranks; also
+        // adds the bundle hybrid data). Bits [26, 32) are unused.
         // Word 10 (Wave G7b adaptive32 knobs; 11 bits do not fit word 9's 6 spare ones): min_spine [0, 5) | graft_cap
         // [5, 10) | exact_chain_gain 10 | sharp_cont 11 — the same tree from the same wire data on both ranks. 0 when
         // adaptive_tree32 is off (the knobs are unused => unrelated env differences never refuse a launch).
@@ -3413,19 +3432,22 @@ struct MuseGlimmerEngine::Impl {
     void lead_decode(Active& a) {
         a.cancel_latched = cancel_flag_set(a);
         const bool spec  = df != nullptr;  // spec_step itself falls back to a plain decode when k == 0
-        if (tp_leader()) {
-            const TpCmd c = make_cmd(spec ? TpKind::SpecStep : TpKind::Decode, a.seq_id, slots[a.slot]->cursor.seq_len,
-                                     a.cancel_latched ? kTpFlagCancel : 0u);
-            if (!tp_send(c).ok()) {
-                finish(a, FinishReason::Error, {}, "muse_glimmer tp: lockstep channel down");
-                return;
-            }
+        // Wave G8a: the step plan is built BEFORE the command so it rides inside the SpecStep TpCmd (one control
+        // message per step instead of command + plan broadcast); the chain64 TpSuffixWire (plan.flags bit 1) is still
+        // broadcast by spec_step.
+        TpCmd        c = make_cmd(spec ? TpKind::SpecStep : TpKind::Decode, a.seq_id, slots[a.slot]->cursor.seq_len,
+                                  a.cancel_latched ? kTpFlagCancel : 0u);
+        TpSuffixWire sw{};
+        if (spec && !a.cancel_latched) build_spec_plan(a, &c.plan, &sw);
+        if (tp_leader() && !tp_send(c).ok()) {
+            finish(a, FinishReason::Error, {}, "muse_glimmer tp: lockstep channel down");
+            return;
         }
         if (a.cancel_latched) {
             finish(a, FinishReason::Cancelled, {});
             return;
         }
-        const Status s = spec ? spec_step(a) : decode_step(a);
+        const Status s = spec ? spec_step(a, &c.plan, &sw) : decode_step(a);
         if (!s.ok()) lead_fail(a, s.message);
     }
 
@@ -3780,12 +3802,12 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
         // Wave D2: smart tree iff the drafter latched its best-first selector (!STATOR_NO_MG_SMART_TREE).
         I.smart_tree = I.tree_verify && I.df->smart_tree_enabled();
         // Wave G6b: adaptive32 builder (opt-in STATOR_MG_ADAPTIVE_TREE32=1, kill switch STATOR_NO_MG_ADAPTIVE_TREE32=1);
-        // supersedes hybrid_v2 / hybrid64 when set (same TpHybridWire broadcast).
+        // supersedes hybrid_v2 / hybrid64 when set (same bundle hybrid data).
         I.adaptive_tree32 = I.tree_verify && !I.smart_tree && mg_adaptive_tree32_enabled();
         // Wave G7b: adaptive32 knobs latched ONCE here (defaults when adaptive32 is off; tp_check_peer word 10).
         I.adap = I.adaptive_tree32 ? mg_adaptive_tree_params_from_env() : MgAdaptiveTreeParams{};
         // Wave G5b: hybrid_v2 builder (opt-in STATOR_MG_HYBRID_TREE_V2=1, kill switch STATOR_NO_MG_HYBRID_TREE_V2=1);
-        // independent of STATOR_MG_HYBRID_TREE and supersedes it when both are set (same TpHybridWire broadcast).
+        // independent of STATOR_MG_HYBRID_TREE and supersedes it when both are set (same bundle hybrid data).
         I.hybrid_tree_v2 = I.tree_verify && !I.smart_tree && !I.adaptive_tree32 && mg_hybrid_tree_v2_enabled();
         // Wave F4: hybrid64 builder (opt-in STATOR_MG_HYBRID_TREE=1, kill switch STATOR_NO_MG_HYBRID_TREE=1).
         I.hybrid_tree = I.tree_verify && !I.smart_tree && !I.adaptive_tree32 && !I.hybrid_tree_v2 &&
