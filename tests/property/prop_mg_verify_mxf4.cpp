@@ -5,7 +5,7 @@
 //   P1 eligibility: mg_verify_mxf4_eligible(rows, terms, w) == its documented definition for random rows / terms /
 //      n / k / pointer alignments
 //   P2 tile selection: BM(R) is the smallest of {16, 32, 64} >= R (0 outside 1..64), monotone in R; one M tile
-//   P3 SMEM / occupancy: for every (BM, BNW, T) (BM 16 warp ring, BM 32 / 64 CTA ring): stage bytes == the section
+//   P3 SMEM / occupancy: for every (BM, BNW, T) (BM 16 / 32 warp ring, BM 64 CTA ring): stage bytes == the section
 //      sum, 128 B aligned; stages in {2, 3, 4}; static SMEM <= 48 KiB; min CTAs (>= 2) x (SMEM + 1 KiB) <= 100 KiB and
 //      maximal; pinned audit table; the argmax ring reuse fits; TP=2 projection grid counts
 //   P4 grid / segment mapping: for random segment widths n_s, the qkvg CTA ranges tile [0, total) exactly, every
@@ -139,15 +139,15 @@ bool prop_smem() {
     // Pinned audit numbers (== the .cu static_asserts).
     ok = ok && mg_verify_mxf4_smem_bytes(32) == 18432u && mg_verify_mxf4_min_ctas(32) == 5u &&
          mg_verify_mxf4_smem_bytes(64) == 27648u && mg_verify_mxf4_min_ctas(64) == 3u;
-    // Per-kernel table over the 12 (BM, BNW, T) tiles: BM 16 == the warp ring above; BM 32 / 64 == the CTA ring
+    // Per-kernel table over the 12 (BM, BNW, T) tiles: BM 16 / 32 == the warp ring above; BM 64 == the CTA ring
     // (stage = GKt x (A E2M1 BM T 32 B + A slot blocks T 256 B + weights BNW 36 B), 128 B aligned sections, 2..4
     // stages, <= 48 KiB static, >= 2 CTAs / SM, min CTAs maximal, argmax ring reuse fits).
     struct Pin {
         uint32_t bm, bnw, t, smem, mc;
     };
     const Pin pins[12] = {{16, 32, 1, 18432, 5}, {16, 32, 2, 18432, 5}, {16, 64, 1, 27648, 3}, {16, 64, 2, 27648, 3},
-                          {32, 32, 1, 19456, 5}, {32, 32, 2, 29696, 3}, {64, 32, 1, 27648, 3}, {64, 32, 2, 46080, 2},
-                          {32, 64, 1, 21504, 4}, {32, 64, 2, 29184, 3}, {64, 64, 1, 27648, 3}, {64, 64, 2, 41472, 2}};
+                          {32, 32, 1, 18432, 5}, {32, 32, 2, 18432, 5}, {64, 32, 1, 27648, 3}, {64, 32, 2, 46080, 2},
+                          {32, 64, 1, 27648, 3}, {32, 64, 2, 27648, 3}, {64, 64, 1, 27648, 3}, {64, 64, 2, 41472, 2}};
     const uint32_t gk = kMgVerifyMxf4CtaGroupKt;
     for (const Pin& pn : pins) {
         const uint32_t sm = mg_verify_mxf4_smem_bytes(pn.bnw, pn.bm, pn.t);
@@ -156,7 +156,7 @@ bool prop_smem() {
                     mc <= kMgVerifyMxf4MaxMinCtas && mc * (sm + 1024u) <= 100u * 1024u &&
                     (mc == kMgVerifyMxf4MaxMinCtas || (mc + 1u) * (sm + 1024u) > 100u * 1024u) &&
                     sm >= 32u * kMgVerifyMxf4MaxRows;
-        if (pn.bm == 16u) {
+        if (pn.bm <= 32u) {
             t_ok = t_ok && sm == mg_verify_mxf4_smem_bytes(pn.bnw) && mc == mg_verify_mxf4_min_ctas(pn.bnw);
         } else {
             const uint32_t stage = mg_verify_mxf4_cta_stage_bytes(pn.bnw, pn.bm, pn.t);
