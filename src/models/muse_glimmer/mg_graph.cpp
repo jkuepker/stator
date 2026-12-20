@@ -95,6 +95,14 @@
 //   * commit || ingest (commit_overlap = df_on && tree_verify && CUDA && !STATOR_NO_MG_COMMIT_OVERLAP): the tree KV
 //     commit runs on an aux stream (own graph pool) while the main stream compacts the taps and runs the drafter
 //     ingest (disjoint buffers); joined before spec_step returns.
+//
+// Wave G2a routing (latched once in create() after verify_mxf4, cross-checked by tp_check_peer word 9 bit 20):
+//   * fused RoCE AR + residual + next norm + MXF4 quant (roce_quant_fuse = roce_fuse && verify_mxf4 &&
+//     !STATOR_NO_MG_ROCE_QUANT_FUSE): the exact / tree-verify o_proj AR (pre_ff norm) and the non-final mlp_down AR
+//     (next input norm) write the W4A4 activation rows (CollectiveResNorm::mxf4, sc.mxf4 in the
+//     mg_nvfp4_prefill_mxf4_layout) directly — bitwise == the D1 collective + mg_nvfp4_prefill_mxf4_quant_rows, one
+//     quantizer launch fewer per AR. x_discard (sc.x not written) only when every consumer weight is W4A4-eligible
+//     (shape / alignment => the W4A16 fallback over sc.x can never run). The final norm keeps the unfused head path.
 
 #include "mg_graph.hpp"
 
@@ -208,6 +216,8 @@ inline constexpr uint64_t kProfileEvery           = 64;  // spec steps per profi
 // Wave D rollback flags (latched once in create(); any value but "" / "0" disables).
 inline constexpr const char* kMgNoRoceFuseEnv       = "STATOR_NO_MG_ROCE_FUSE";
 inline constexpr const char* kMgNoPrefillOverlapEnv = "STATOR_NO_MG_PREFILL_OVERLAP";
+// Wave G2a rollback flag (latched once in create(); any value but "" / "0" disables): MXF4 quant fused into the RoCE AR.
+inline constexpr const char* kMgNoRoceQuantFuseEnv  = "STATOR_NO_MG_ROCE_QUANT_FUSE";
 inline constexpr uint32_t    kOverlapMinRows        = 1024;  // prefill chunks split into two microbatches from here
 inline constexpr uint32_t    kOverlapAlign          = 128;   // microbatch boundary granularity (rows)
 inline constexpr bool        kHasCudaRuntime        = STATOR_HAS_CUDA != 0;  // stream events available (overlap)
@@ -674,6 +684,8 @@ struct MuseGlimmerEngine::Impl {
     uint32_t verify_mxf4_terms   = kn::kMgVerifyMxf4DefaultTerms;  // STATOR_MG_VERIFY_MXF4_TERMS=1|2 (default 2)
     bool     hybrid_tree         = false;  // tree_verify && !smart_tree && STATOR_MG_HYBRID_TREE=1 (kill switch wins)
     bool     commit_overlap      = false;  // df_on && CUDA && !STATOR_NO_MG_COMMIT_OVERLAP (+ aux stream ok)
+    // Wave G2a routing (latched ONCE in create() after verify_mxf4; cross-checked by tp_check_peer word 9 bit 20):
+    bool     roce_quant_fuse     = false;  // roce_fuse && verify_mxf4 && !STATOR_NO_MG_ROCE_QUANT_FUSE
     uint32_t tree_nodes          = kTreeRows;  // tree node budget (STATOR_MG_TREE_NODES, [1, 64]; buffers keep kTreeRows)
     uint32_t xrows               = kRows;  // exact-pass row capacity: kTreeRows with tree_verify, else kRows
     uint64_t graph_captures = 0, graph_launches = 0;
@@ -1199,8 +1211,14 @@ struct MuseGlimmerEngine::Impl {
     // fused collective, bitwise == the unfused pair; y_discard is safe because nothing reads sc.o afterwards (the next
     // o_proj / down overwrites it). Unsupported (rollback / d_model / staging slot — decided identically on both ranks
     // before anything is rung) => allreduce_o + mg_centered_rmsnorm_res_add_exact.
+    // out_act != nullptr (Wave G2a): *out_act = verify_act(sc.x) of the next-norm output on EVERY path. roce_quant_fuse:
+    // the collective writes those MXF4 rows itself (sc.mxf4, layout == mg_nvfp4_prefill_mxf4_layout(R, D, T), which
+    // check_rows of the verify GEMMs re-derives) — bitwise == D1 + verify_act. x_discard (caller-proven: every consumer
+    // weight W4A4-eligible, see w4a4_sure) skips the sc.x write. Unsupported (CC < 12 / host build: identical on both
+    // ranks since verify_mxf4 is cross-checked; returned before anything is rung) => the plain D1 call + verify_act.
     Status allreduce_o_res_norm(uint32_t R, const BufferView& post_w, const BufferView& next_w, bool next_centered,
-                                bool y_discard = true) {
+                                bool y_discard = true, PAct* out_act = nullptr, bool x_discard = false) {
+        bool done = false;
         if (roce_fuse) {
             const uint64_t    nb = uint64_t(R) * D * 2u;
             CollectiveResNorm rn{};
@@ -1215,14 +1233,70 @@ struct MuseGlimmerEngine::Impl {
             rn.post_centered = true;
             rn.next_centered = next_centered;
             rn.y_discard     = y_discard;
-            const Status st  = comm->all_reduce_bf16_res_norm(sc.o.view(0, nb), rn, *stream);
-            if (!unsupported(st)) return st;
+            kn::MgMxf4Rows q{};
+            if (out_act != nullptr && roce_quant_fuse && fused_mxf4_out(R, &rn.mxf4, &q)) {
+                rn.x_discard    = x_discard;
+                const Status st = comm->all_reduce_bf16_res_norm(sc.o.view(0, nb), rn, *stream);
+                if (!unsupported(st)) {
+                    MGE_TRY(st);
+                    out_act->x = dptr<const uint16_t>(sc.x);
+                    out_act->R = R;
+                    out_act->q = q;
+                    return Status::Ok();
+                }
+                rn.mxf4      = CollectiveMxf4Out{};  // x_discard without mxf4 is InvalidArgument: clear both
+                rn.x_discard = false;
+            }
+            const Status st = comm->all_reduce_bf16_res_norm(sc.o.view(0, nb), rn, *stream);
+            if (!unsupported(st)) {
+                MGE_TRY(st);
+                done = true;
+            }
         }
-        MGE_TRY(allreduce_o(R));
-        return kn::mg_centered_rmsnorm_res_add_exact(cs(), dptr<const void>(sc.o), odt, post_w.dev_ptr<const uint16_t>(),
-                                                     dptr<uint16_t>(sc.h), R, D, mc.post_norm_eps,
-                                                     next_w.dev_ptr<const uint16_t>(), dptr<uint16_t>(sc.x),
-                                                     mc.rms_norm_eps, next_centered);
+        if (!done) {
+            MGE_TRY(allreduce_o(R));
+            MGE_TRY(kn::mg_centered_rmsnorm_res_add_exact(cs(), dptr<const void>(sc.o), odt,
+                                                          post_w.dev_ptr<const uint16_t>(), dptr<uint16_t>(sc.h), R, D,
+                                                          mc.post_norm_eps, next_w.dev_ptr<const uint16_t>(),
+                                                          dptr<uint16_t>(sc.x), mc.rms_norm_eps, next_centered));
+        }
+        if (out_act != nullptr) return verify_act(dptr<const uint16_t>(sc.x), D, R, out_act);
+        return Status::Ok();
+    }
+    // MXF4 output of the fused collective over sc.mxf4 in EXACTLY the verify quantizer's layout (*q: the matching
+    // MgMxf4Rows view). false (a function of R / D / T / buffer sizes only => identical on both ranks) => no fuse.
+    bool fused_mxf4_out(uint32_t R, CollectiveMxf4Out* mo, kn::MgMxf4Rows* q) const noexcept {
+        if (!verify_mxf4 || !sc.mxf4.valid() || R == 0u || R > kn::kMgVerifyMxf4MaxRows) return false;
+        const kn::MgMxf4Layout l = kn::mg_nvfp4_prefill_mxf4_layout(R, D, verify_mxf4_terms);
+        if (!kn::mg_mxf4_norm_quant_k_ok(D) || l.terms != verify_mxf4_terms || l.total > sc.mxf4.size ||
+            l.q_row_bytes % 16u != 0u || uint64_t(l.q_row_bytes) < uint64_t(l.terms) * (D / 2u) ||
+            l.s_term_bytes % 4u != 0u || l.s_kt_bytes < uint64_t(l.terms) * l.s_term_bytes ||
+            l.rows_padded % kn::kMgMxf4RowAlign != 0u || l.rows_padded < R)
+            return false;
+        uint8_t* const base = dptr<uint8_t>(sc.mxf4);
+        mo->q_out         = base + l.q_off;
+        mo->s_out         = reinterpret_cast<uint32_t*>(base + l.s_off);
+        mo->row_scale_out = reinterpret_cast<float*>(base + l.r_off);
+        mo->q_row_bytes   = l.q_row_bytes;
+        mo->s_term_bytes  = l.s_term_bytes;
+        mo->s_kt_bytes    = l.s_kt_bytes;
+        mo->rows_padded   = l.rows_padded;
+        mo->terms         = l.terms;
+        q->scratch        = base;
+        q->layout         = l;
+        return true;
+    }
+    // x_discard safety: the W4A4 verify GEMM of every weight consuming the fused-quantized x is certain to run (shape /
+    // alignment eligible, k == D == the activation's k), so its W4A16 fallback over sc.x never does.
+    bool w4a4_sure(const MgNvfp4View& wv) const noexcept {
+        const kn::MgNvfp4Weight wt = w4(wv);
+        return verify_mxf4 && wt.k == D && kn::mg_nvfp4_prefill_mxf4_eligible(wt);
+    }
+    bool gate_up_w4a4_sure(const MgLayerWeights& lw) const noexcept {
+        return w4a4_sure(lw.mlp_gate) && w4a4_sure(lw.mlp_up) && w4(lw.mlp_gate).n == w4(lw.mlp_up).n;
+    }
+    bool qkvg_w4a4_sure(const MgLayerWeights& lw) const noexcept {
+        return w4a4_sure(lw.q) && w4a4_sure(lw.k) && w4a4_sure(lw.v) && w4a4_sure(lw.gate);
     }
 
     // DFlash-2 tap export: post-layer residual h of the drafter's tap layers -> sc.taps[r, t * D + c] (the fc input
@@ -1495,20 +1569,20 @@ struct MuseGlimmerEngine::Impl {
             PAct aa;
             MGE_TRY(verify_act(at, QDl, R, &aa));
             MGE_TRY(verify_linear(aa, lw.o, o, odt));
-            // AR + post_attn residual + pre_ff norm (D1: one fused collective under roce_fuse), then quantize sc.x.
-            MGE_TRY(allreduce_o_res_norm(R, lw.post_attn_norm, lw.pre_ff_norm, true));
+            // AR + post_attn residual + pre_ff norm (D1: one fused collective under roce_fuse) + quantize sc.x into am
+            // (G2a: fused into the collective under roce_quant_fuse).
             PAct am;
-            MGE_TRY(verify_act(x, D, R, &am));
+            MGE_TRY(allreduce_o_res_norm(R, lw.post_attn_norm, lw.pre_ff_norm, true, true, &am, gate_up_w4a4_sure(lw)));
             MGE_TRY(verify_gate_up(am, lw, mgp, mup));
             PAct ad;
             MGE_TRY(verify_act(mgp, Il, R, &ad));
             MGE_TRY(verify_linear(ad, lw.mlp_down, o, odt));
-            // AR + post_ff residual + next layer's centered input_layernorm, or the final standard norm (x * w).
+            // AR + post_ff residual + next layer's centered input_layernorm (+ its q | k | v | gate operand ax), or the
+            // final standard norm (x * w; the head reads / quantizes the final-normed sc.x itself).
             const bool       last   = l + 1u == L;
             const BufferView next_w = last ? w->final_norm : w->layers[l + 1u].input_norm;
-            MGE_TRY(allreduce_o_res_norm(R, lw.post_ff_norm, next_w, !last));
-            // Next layer's q | k | v | gate operand (the head quantizes the final-normed sc.x itself).
-            if (!last) MGE_TRY(verify_act(x, D, R, &ax));
+            MGE_TRY(allreduce_o_res_norm(R, lw.post_ff_norm, next_w, !last, true, last ? nullptr : &ax,
+                                         !last && qkvg_w4a4_sure(w->layers[l + 1u])));
             MGE_TRY(tap_hook(l, R));
         }
         return Status::Ok();
@@ -1799,17 +1873,16 @@ struct MuseGlimmerEngine::Impl {
             PAct aa;
             MGE_TRY(verify_act(at, QDl, R, &aa));
             MGE_TRY(verify_linear(aa, lw.o, o, odt));
-            MGE_TRY(allreduce_o_res_norm(R, lw.post_attn_norm, lw.pre_ff_norm, true));
             PAct am;
-            MGE_TRY(verify_act(x, D, R, &am));
+            MGE_TRY(allreduce_o_res_norm(R, lw.post_attn_norm, lw.pre_ff_norm, true, true, &am, gate_up_w4a4_sure(lw)));
             MGE_TRY(verify_gate_up(am, lw, mgp, mup));
             PAct ad;
             MGE_TRY(verify_act(mgp, Il, R, &ad));
             MGE_TRY(verify_linear(ad, lw.mlp_down, o, odt));
             const bool       last   = l + 1u == L;
             const BufferView next_w = last ? w->final_norm : w->layers[l + 1u].input_norm;
-            MGE_TRY(allreduce_o_res_norm(R, lw.post_ff_norm, next_w, !last));
-            if (!last) MGE_TRY(verify_act(x, D, R, &ax));
+            MGE_TRY(allreduce_o_res_norm(R, lw.post_ff_norm, next_w, !last, true, last ? nullptr : &ax,
+                                         !last && qkvg_w4a4_sure(w->layers[l + 1u])));
             MGE_TRY(tap_hook(l, R));
         }
         return enqueue_head_greedy(0, R);
@@ -3108,7 +3181,8 @@ struct MuseGlimmerEngine::Impl {
         // Wave F (spare bits of word 9): tree_attn_mma 5 | verify_mxf4 6 | verify_mxf4_terms == 1 7 (replicated
         // activations => both ranks must quantize alike) | hybrid_tree 15 (extra TpHybridWire broadcast) |
         // commit_overlap 16 (stream-local only; checked for a uniform A/B set) | drafter W4A4 body 17 / head 18 / NVFP4
-        // kp 19 (replicated drafter bits). Bits [20, 32) are unused.
+        // kp 19 (replicated drafter bits) | Wave G2a roce_quant_fuse 20 (RoCE res_norm mxf4 on vs off: both ranks must
+        // agree on the fused op's parameters). Bits [21, 32) are unused.
         const bool     df_screen = df != nullptr && df->head_screen_enabled();
         const bool     df_fconv  = df != nullptr && df->fused_conv_enabled();
         const bool     df_mbody  = df != nullptr && df->mxf4_body_enabled();
@@ -3120,7 +3194,8 @@ struct MuseGlimmerEngine::Impl {
                                 (verify_mxf4 ? 0x40u : 0u) | (verify_mxf4_terms == 1u ? 0x80u : 0u) |
                                 ((tree_nodes & 0x7Fu) << 8) | (hybrid_tree ? 0x8000u : 0u) |
                                 (commit_overlap ? 0x10000u : 0u) | (df_mbody ? 0x20000u : 0u) |
-                                (df_mhead ? 0x40000u : 0u) | (df_kpq ? 0x80000u : 0u);
+                                (df_mhead ? 0x40000u : 0u) | (df_kpq ? 0x80000u : 0u) |
+                                (roce_quant_fuse ? 0x100000u : 0u);
         const uint32_t mine[kN] = {kTpMagic, V, D, L, mc.num_q_heads, Rmax, chunk_rows, cfg.max_model_len,
                                    static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u) |
                                        (df_graphs ? 0x20000u : 0u) | (w4a16_mma ? 0x40000u : 0u) |
@@ -3144,7 +3219,7 @@ struct MuseGlimmerEngine::Impl {
                                                "Wave D / F routing flags (roce_fuse / smart_tree / prefill_overlap / "
                                                "drafter head screen / fused conv / tree_attn_mma / verify_mxf4 / "
                                                "verify terms / tree node budget / hybrid_tree / commit_overlap / "
-                                               "drafter W4A4 body / head / NVFP4 kp)",
+                                               "drafter W4A4 body / head / NVFP4 kp / roce_quant_fuse)",
                                                "build fingerprint"};
         for (uint32_t i = 0; i < kN; ++i) {
             if (both[i] == both[kN + i]) continue;
@@ -3494,6 +3569,8 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     I.verify_mxf4       = !I.cfg.strict_rows_exact && kn::mg_verify_mxf4_enabled() &&
                     kn::mg_nvfp4_prefill_mxf4_device_ok();
     I.verify_mxf4_terms = kn::mg_verify_mxf4_terms_from_env();
+    //   G2a: MXF4 quant of the next-norm output fused into the D1 RoCE collective (needs both D1 and the W4A4 GEMMs).
+    I.roce_quant_fuse = I.roce_fuse && I.verify_mxf4 && !env_flag(kMgNoRoceQuantFuseEnv);
     //   The R = 1 GEMV head is not the W4A4 head: R = 1 decode must take the same lm_head + argmax as R = 2..64 verify.
     if (I.verify_mxf4) I.lmhead_r1_gemv = false;
     //   commit || ingest: only tree steps overlap (aux stream + events of `ovl`, created here when prefill_overlap did
@@ -3592,13 +3669,14 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      "bf16_ar=%d mxf4_prefill=%d mxf4_terms=%u prefill_fused_quant=%d gqa_prefill_attn=%d graphs=%d "
                      "df=%d df_graphs=%d tree_verify=%d smart_tree=%d tree_nodes=%u roce_fuse=%d prefill_overlap=%d "
                      "df_head_screen=%d df_fused_conv=%d tree_attn_mma=%d verify_mxf4=%d verify_mxf4_terms=%u "
-                     "hybrid_tree=%d commit_overlap=%d df_mxf4_body=%d df_mxf4_head=%d df_kp_nvfp4=%d\n",
+                     "hybrid_tree=%d commit_overlap=%d df_mxf4_body=%d df_mxf4_head=%d df_kp_nvfp4=%d "
+                     "roce_quant_fuse=%d\n",
                      I.rank, I.W, int(I.w4a16_mma), int(I.decode_fused), int(I.fused_lmhead), int(I.lmhead_r1_gemv),
                      int(I.bf16_ar), int(I.mxf4_prefill), I.mxf4_terms, int(I.prefill_fused_quant),
                      int(I.gqa_prefill_attn), int(I.graphs_on), int(I.df_on), int(I.df_graphs), int(I.tree_verify),
                      int(I.smart_tree), I.tree_nodes, int(I.roce_fuse), int(I.prefill_overlap), int(df_screen),
                      int(df_fconv), int(I.tree_attn_mma), int(I.verify_mxf4), I.verify_mxf4_terms, int(I.hybrid_tree),
-                     int(I.commit_overlap), int(df_mbody), int(df_mhead), int(df_kpq));
+                     int(I.commit_overlap), int(df_mbody), int(df_mhead), int(df_kpq), int(I.roce_quant_fuse));
     }
     *out = std::move(e);
     return Status::Ok();
