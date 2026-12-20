@@ -23,11 +23,12 @@
 // single CTA + pipeline, FP8-only slot fit, NaN / Inf / zero rows) bitwise against a host FP8 encode / decode replica
 // feeding the BF16 fused res_norm, plus per-element error bounds and tensor cosine >= 0.999 vs the exact sum; section 6
 // covers the fp8_ar argument / fit contract (d_model % 128, wire > slot -> Unsupported).
-// Sections 1b / 1c (Wave G5c, host only): the 2-CTA-per-row FP8 stage split geometry (every d % 128 == 0 up to 8192,
-// split 1 / 2: each 16 B wire unit written by exactly one CTA, no un-gathered s_tail word reaches the wire, one chunk per
-// thread) and the pipelined-R3 RoceSendTracker (out-of-order CQEs across HCAs / seqs, open-seq protection, window,
-// 2^32 wrap, plus a randomized proxy / NIC / GPU model check that no slot is re-staged while its previous seq's RDMA
-// send is in flight, for lag 0 / 1 / 2); STATOR_NO_ROCE_R3_PIPE parsing and r3_pipe() == false on loopback.
+// Sections 1b / 1c (host only): the Wave G7a few-CTA FP8 stage geometry (fp8_stage_ctas grid, strided whole-row map:
+// every row owned by exactly one CTA, every CTA >= 1 row; whole-row chunk map for every d % 128 == 0 up to 8192: each
+// 16 B wire unit written once, no un-gathered s_tail word reaches the wire) and the Wave G5c pipelined-R3
+// RoceSendTracker (out-of-order CQEs across HCAs / seqs, open-seq protection, window, 2^32 wrap, plus a randomized
+// proxy / NIC / GPU model check that no slot is re-staged while its previous seq's RDMA send is in flight, for lag
+// 0 / 1 / 2); STATOR_NO_ROCE_R3_PIPE parsing and r3_pipe() == false on loopback.
 
 #include "cuda/collective_roce.hpp"
 #include "cuda/cuda_internal.hpp"
@@ -433,88 +434,79 @@ void test_pure_helpers() {
 }
 
 // ------------------------------------------------------------------------------------------------
-// 1b. Wave G5c FP8 stage split geometry. Host replica of the device range map (collective_roce_exact.cu
-// st_roce_fp8_range / st_roce_fp8_load_chunks / st_roce_fp8_emit_chunks): every (CTA, thread, chunk iteration) is
-// walked exactly as the kernel does (incl. the warp-uniform skip), and the wire row's 16 B units must be written by
-// exactly one CTA, every gathered s_tail word must be produced by the same CTA before its uint4 store, and the 8-lane
-// group segments must stay aligned. Covers every d % 128 == 0 up to 8192, split 1 and 2.
+// 1b. Wave G7a few-CTA FP8 stage geometry. (a) fp8_stage_ctas(rows, cap) = min(rows, cap) clamped to [1, 48], and the
+// device's strided row map (CTA b owns rows b, b + grid, ...; collective_roce_exact.cu st_roce_stage_fp8_multi_exact)
+// assigns every row to exactly one CTA and >= 1 row to every CTA (so the pre-barrier first-row load is always in
+// range and every CTA takes exactly one ticket), balanced to ceil / floor(rows / grid). (b) Host replica of the
+// whole-row chunk map (st_roce_fp8_load_chunks / st_roce_fp8_emit_chunks): every (thread, chunk iteration) is walked
+// exactly as the kernel does (incl. the warp-uniform skip); every 16 B wire unit (codes + gathered tail) is written
+// exactly once per row, every s_tail word is produced before its uint4 store, 8-lane segments == groups. The same
+// unit set goes to stage_send and the device mirror. Covers every d % 128 == 0 up to 8192.
 // ------------------------------------------------------------------------------------------------
-struct Fp8Range {
-    uint32_t v0, v1, w0, w1;
-};
-
-Fp8Range host_fp8_range(uint32_t d, uint32_t split, uint32_t half) {
-    const uint32_t ng    = d / roce::kRoceFp8Group;
-    const uint32_t tailw = roce::fp8_tail_words(ng);
-    if (split != 2u) return Fp8Range{0u, d / 16u, 0u, tailw};
-    const uint32_t hg = roce::fp8_split_half_groups(ng);
-    return half == 0u ? Fp8Range{0u, hg * 8u, 0u, hg} : Fp8Range{hg * 8u, d / 16u, hg, tailw};
-}
-
-void test_fp8_stage_split() {
-    std::printf("[TEST 1b] Wave G5c FP8 stage split geometry (d 128..8192, split 1 / 2, rows 1..64)...\n");
-    constexpr uint32_t kT       = roce::kRoceResNormThreads;  // 256
-    constexpr uint32_t kChunks  = 2;                          // kRoceFp8Chunks: 8192 / (16 * 256)
-    uint32_t           n_split2 = 0;
+void test_fp8_stage_ctas() {
+    std::printf("[TEST 1b] Wave G7a FP8 stage geometry (fp8_stage_ctas, strided whole-row map, d 128..8192)...\n");
+    constexpr uint32_t kT      = roce::kRoceResNormThreads;  // 256
+    constexpr uint32_t kChunks = 2;                          // kRoceFp8Chunks: 8192 / (16 * 256)
+    // (a) grid + row ownership
+    const uint32_t caps[] = {0u, 1u, 2u, 7u, roce::kRoceFp8StageCtas, 12u, 16u, roce::kRoceMaxCtas, 64u};
+    for (const uint32_t cap : caps) {
+        const uint32_t eff = cap == 0u ? 1u : std::min(cap, roce::kRoceMaxCtas);
+        for (uint32_t rows = 1; rows <= 200; ++rows) {
+            const uint32_t g = roce::fp8_stage_ctas(rows, cap);
+            CHECK(g == std::min(rows, eff) && g >= 1u && g <= rows && g <= roce::kRoceMaxCtas);
+            std::vector<uint32_t> owner(rows, 0u), per_cta(g, 0u);
+            for (uint32_t b = 0; b < g; ++b) {
+                for (uint32_t row = b; row < rows; row += g) {
+                    CHECK(owner[row] == 0u);
+                    owner[row] = b + 1u;
+                    ++per_cta[b];
+                }
+            }
+            for (const uint32_t o : owner) CHECK(o != 0u);
+            for (const uint32_t n : per_cta) CHECK(n >= rows / g && n <= (rows + g - 1u) / g && n >= 1u);
+        }
+    }
+    CHECK(roce::fp8_stage_ctas(32) == 8u && roce::fp8_stage_ctas(31) == 8u && roce::fp8_stage_ctas(2) == 2u);
+    CHECK(roce::fp8_stage_ctas(1) == 1u && roce::fp8_stage_ctas(64) == roce::kRoceFp8StageCtas);
+    // The decode / verify shape: R = 32, d = 6656 -> 8 CTAs x 4 rows = 27 456 wire bytes per CTA (< the BF16 32 KiB).
+    CHECK(4u * roce::fp8_row_wire_bytes(6656) == 27456u && 27456u <= roce::kRoceBytesPerCta);
+    // (b) whole-row chunk map
     for (uint32_t d = 128; d <= roce::kRoceResNormMaxDim; d += 128) {
         const uint32_t ng    = d / 128u;
         const uint32_t nv    = d / 16u;
         const uint32_t tailw = roce::fp8_tail_words(ng);
         const uint64_t wrow  = roce::fp8_row_wire_bytes(d);
         CHECK(uint64_t(tailw) * 4u == wrow - d && tailw % 4u == 0u && tailw <= 64u && tailw >= ng && tailw - ng < 4u);
-        for (uint32_t rows = 1; rows <= 64; ++rows) {
-            const uint32_t split = roce::fp8_stage_split(rows, d);
-            CHECK(split == ((ng >= roce::kRoceFp8SplitMinGroups && rows <= roce::kRoceMaxCtas) ? 2u : 1u));
-        }
-        for (uint32_t split = 1; split <= 2; ++split) {
-            if (split == 2u && ng < roce::kRoceFp8SplitMinGroups) continue;
-            n_split2 += split == 2u ? 1u : 0u;
-            // 16 B wire units: codes [0, nv), tail [nv, nv + tailw / 4). owner = CTA index + 1 (0 = unwritten).
-            std::vector<uint32_t> unit_owner(nv + tailw / 4u, 0u);
-            for (uint32_t h = 0; h < split; ++h) {
-                const Fp8Range r = host_fp8_range(d, split, h);
-                CHECK(r.v0 % 32u == 0u && r.v0 < r.v1 && r.v1 <= nv);  // 8-lane segments == groups, warp aligned
-                CHECK(r.w0 % 4u == 0u && r.w1 % 4u == 0u && r.w0 < r.w1 && r.w1 - r.w0 <= 64u);  // s_tail[64], 16 B
-                CHECK(r.v0 == r.w0 * 8u);                                 // group g of chunk v lives in tail word g
-                if (split == 2u) CHECK(r.v1 - r.v0 <= kT);               // ONE chunk per thread
-                std::vector<int> s_tail(r.w1 - r.w0, 0);                 // 1 = written by this CTA
-                for (uint32_t tid = 0; tid < kT; ++tid) {
-                    for (uint32_t u = 0; u < kChunks; ++u) {
-                        const uint32_t v = r.v0 + tid + u * kT;
-                        if (r.v0 + (tid & ~31u) + u * kT >= r.v1) continue;  // warp-uniform skip
-                        if (split == 2u) CHECK(u == 0u);
-                        if (v >= r.v1) continue;  // dead lane of a live warp: computes, stores nothing
-                        CHECK(unit_owner[v] == 0u);
-                        unit_owner[v] = h + 1u;
-                        if ((tid & 7u) == 0u) {  // segment leader: scale word of group v / 8
-                            const uint32_t g = v >> 3;
-                            CHECK(g >= r.w0 && g < r.w1 && g < ng);
-                            CHECK(s_tail[g - r.w0] == 0);
-                            s_tail[g - r.w0] = 1;
-                        }
-                    }
-                    const uint32_t k = r.w0 + tid;
-                    if (k >= ng && k < r.w1) {  // pad word
-                        CHECK(s_tail[tid] == 0);
-                        s_tail[tid] = 1;
-                    }
-                }
-                for (size_t i = 0; i < s_tail.size(); ++i) CHECK(s_tail[i] == 1);  // no garbage reaches the wire
-                for (uint32_t tid = 0; tid < (r.w1 - r.w0) / 4u; ++tid) {
-                    const uint32_t unit = nv + r.w0 / 4u + tid;
-                    CHECK(unit < unit_owner.size() && unit_owner[unit] == 0u);
-                    unit_owner[unit] = h + 1u;
+        CHECK(nv <= kChunks * kT && wrow % 16u == 0u);  // <= 2 chunks per thread, rows stay 16 B aligned
+        // 16 B wire units: codes [0, nv), tail [nv, nv + tailw / 4). 1 = written.
+        std::vector<uint32_t> unit(nv + tailw / 4u, 0u);
+        std::vector<int>      s_tail(tailw, 0);
+        for (uint32_t tid = 0; tid < kT; ++tid) {
+            for (uint32_t u = 0; u < kChunks; ++u) {
+                const uint32_t v = tid + u * kT;
+                if ((tid & ~31u) + u * kT >= nv) continue;  // warp-uniform skip
+                if (v >= nv) continue;                      // dead lane of a live warp: computes, stores nothing
+                CHECK((v & ~7u) + 8u <= nv);                // the whole 8-lane segment (group) is live
+                CHECK(unit[v] == 0u);
+                unit[v] = 1u;
+                if ((tid & 7u) == 0u) {  // segment leader: scale word of group v / 8
+                    const uint32_t g = v >> 3;
+                    CHECK(g < ng && s_tail[g] == 0);
+                    s_tail[g] = 1;
                 }
             }
-            for (const uint32_t o : unit_owner) CHECK(o != 0u);  // the whole wire row, once
+            if (tid >= ng && tid < tailw) {  // pad word
+                CHECK(s_tail[tid] == 0);
+                s_tail[tid] = 1;
+            }
         }
+        for (size_t i = 0; i < s_tail.size(); ++i) CHECK(s_tail[i] == 1);  // no garbage reaches the wire
+        for (uint32_t tid = 0; tid < tailw / 4u; ++tid) {
+            CHECK(unit[nv + tid] == 0u);
+            unit[nv + tid] = 1u;
+        }
+        for (const uint32_t o : unit) CHECK(o == 1u);  // the whole wire row, once
     }
-    CHECK(n_split2 == 64u - 7u);  // d = 1024 .. 8192
-    // The decode / verify shape: R = 31, d = 6656 -> 62 CTAs; CTA 0: 28 groups (224 chunks), CTA 1: 24 (192).
-    CHECK(roce::fp8_stage_split(31, 6656) == 2 && roce::fp8_split_half_groups(52) == 28);
-    const Fp8Range a = host_fp8_range(6656, 2, 0), b = host_fp8_range(6656, 2, 1);
-    CHECK(a.v1 - a.v0 == 224u && b.v1 - b.v0 == 192u && a.w1 == 28u && b.w0 == 28u && b.w1 == 52u);
-    CHECK(roce::fp8_stage_split(31, 896) == 1 && roce::fp8_stage_split(49, 6656) == 1);
     std::printf("  -> PASS\n");
 }
 
@@ -851,6 +843,7 @@ void test_loopback_control() {
         CHECK(p.c[r]->slot_bytes() == 64 * kKiB / roce::kRoceSlots && p.c[r]->healthy() && p.c[r]->completed_seq() == 0);
         CHECK(p.c[r]->last_error().empty());
         CHECK(!p.c[r]->r3_pipe());  // Wave G5c: loopback has no send CQEs to pipeline (IB plane only)
+        CHECK(!p.c[r]->fp8_local_dev() || p.c[r]->gpu_ready());  // Wave G7a: the device mirror needs a CUDA device
     }
     for (int i = 0; i < 20; ++i) {
         on_both([&](int r) { CHECK_OK(p.c[r]->barrier()); });
@@ -2893,7 +2886,7 @@ int main() {
 #endif
     std::printf("=== test_collective_roce (STATOR_HAS_CUDA=%d, STATOR_HAS_IBVERBS=%d) ===\n", STATOR_HAS_CUDA, has_ib);
     test_pure_helpers();
-    test_fp8_stage_split();
+    test_fp8_stage_ctas();
     test_r3_send_tracker();
     test_config_validation();
     test_tcp_control();

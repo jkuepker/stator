@@ -43,8 +43,9 @@
 //      tie, saturation, signed-zero, fp32-subnormal, dense and random inputs); (a') Wave G5c: the hardware decode
 //      cvt.rn.f16x2.e4m3x2 + cvt.f32.f16 == the exact decode for all 65536 x 2 codes (byte -> half order pinned,
 //      reserved -> NaN) and cvt.rn.bf16x2.f32 == 2 x RNE / canonical-NaN BF16; (b) y / h_inout / x_out / MXF4 images
-//      0-bit equal on both ranks to the BF16 fused res_norm fed (host FP8 replica y_red8, -0) for R {1,2,3,4,16,31,
-//      32,48,49,64} x d {128,256,512,1024,1152,2048,4096,6656,8192} (stage split 1 / 2) + random d % 128 == 0
+//      0-bit equal on both ranks to the BF16 fused res_norm fed (host FP8 replica y_red8, -0) for R {1,2,3,4,9,16,
+//      31,32,48,49,64} x d {128,256,512,1024,1152,2048,4096,6656,8192} (Wave G7a few-CTA whole-row stage; device
+//      FP8 local-row mirror on both ranks / rank 0 only) + random d % 128 == 0
 //      shapes, value modes 0..3 + heavy outliers (|x| ~1e-4 .. 1e3 in one
 //      row); y_red8 per-element error bound vs the exact sum, non-finite locality (NaN / Inf never leak to other
 //      elements, groups or rows), tensor cosine >= 0.999; each fused call advances seq by exactly 1.
@@ -659,7 +660,9 @@ RoceConfig loop_cfg(int rank, const std::string& addr, uint16_t port) {
     return cfg;
 }
 
-bool make_fabric(CudaDevice& dev, uint16_t port, uint64_t staging, uint64_t scratch, Fabric* f) {
+// fp8_local_dev_mask: bit r = rank r allocates the Wave G7a device-memory FP8 local-row mirror (RoceOptions).
+bool make_fabric(CudaDevice& dev, uint16_t port, uint64_t staging, uint64_t scratch, Fabric* f,
+                 uint32_t fp8_local_dev_mask = 3u) {
     roce::RoceOptions o;
     o.staging_bytes      = staging;
     o.connect_timeout_ms = 30000;
@@ -671,8 +674,10 @@ bool make_fabric(CudaDevice& dev, uint16_t port, uint64_t staging, uint64_t scra
     f->scratch           = scratch;
     Status st[2];
     on_both([&](int r) {
-        Endpoint& e = f->ep[r];
-        st[r] = RoceCollective::create(loop_cfg(r, "prop-collective-roce", port), o, &e.comm);
+        Endpoint&         e  = f->ep[r];
+        roce::RoceOptions ro = o;  // per-rank copy (both ranks run concurrently)
+        ro.fp8_local_dev     = ((fp8_local_dev_mask >> r) & 1u) != 0u;
+        st[r] = RoceCollective::create(loop_cfg(r, "prop-collective-roce", port), ro, &e.comm);
         if (st[r].ok()) st[r] = CudaStream::create(dev, &e.stream);
         if (st[r].ok()) st[r] = dev.alloc_device(scratch, 256, &e.a);
         if (st[r].ok()) st[r] = dev.alloc_device(scratch, 256, &e.b);
@@ -693,6 +698,16 @@ bool make_fabric(CudaDevice& dev, uint16_t port, uint64_t staging, uint64_t scra
     if (!f->ep[0].comm->gpu_ready() || !f->ep[1].comm->gpu_ready()) {
         std::fprintf(stderr, "make_fabric: staging is not GPU-mapped\n");
         return false;
+    }
+    // Wave G7a: the requested mirror configuration must be the one under test (a silent cudaMalloc fallback would drop
+    // the coverage of one FP8 combine read path).
+    for (int r = 0; r < 2; ++r) {
+        const bool want = ((fp8_local_dev_mask >> r) & 1u) != 0u;
+        if (f->ep[r].comm->fp8_local_dev() != want) {
+            std::fprintf(stderr, "make_fabric(port %u, rank %d): fp8_local_dev %d, expected %d\n",
+                         static_cast<unsigned>(port), r, f->ep[r].comm->fp8_local_dev() ? 1 : 0, want ? 1 : 0);
+            return false;
+        }
     }
     return true;
 }
@@ -2669,9 +2684,11 @@ bool run_f8_trial(Fabric& f, MxBufs mb[2], const F8Trial& t, std::string* why, b
 
 // Deterministic sweep (R {1, 2, 3, 4, 16, 31, 32, 48, 49, 64} x d {128, 256, 512, 1024, 1152, 2048, 4096, 6656, 8192}
 // x T {0, 1, 2}, rotating x mode / value mode / outliers / flags; rows clipped to the fabric) then random trials.
-// Wave G5c: covers the multi-CTA stage with split 2 (d >= 1024, rows <= 48: incl. the asymmetric 4 / 5-group halves of
-// d = 1152 and R = 31 x 6656), split 1 (d < 1024, R = 49 / 64) and the single-CTA kernel (R = 1). SKIPPED when the
-// device reports Unsupported.
+// Wave G7a: covers the few-CTA multi-row stage (grid = min(R, 8): one row per CTA for R <= 8, uneven whole-row
+// strides for R = 9 (CTA 0: 2 rows), 31 (4 / 3 rows), 49; even for 16 / 32 / 48 / 64) and the single-CTA kernel (R =
+// 1); on the big fabric both ranks read their own row from the device mirror, on the small fabric rank 0 does and
+// rank 1 reads stage_send (cross-rank bitwise equality pins the two paths). SKIPPED when the device reports
+// Unsupported.
 bool prop_res_norm_fp8(CudaDevice& dev, Fabric& f, const prop::Config& cfg, const char* name) {
     const uint64_t slot = f.ep[0].comm->slot_bytes();
     const uint64_t half = f.scratch / 2;
@@ -2682,7 +2699,7 @@ bool prop_res_norm_fp8(CudaDevice& dev, Fabric& f, const prop::Config& cfg, cons
     uint32_t    idx         = 0;
     double      min_cos     = 1.0;
     std::string why;
-    const uint32_t rows_list[] = {1, 2, 3, 4, 16, 31, 32, 48, 49, 64};
+    const uint32_t rows_list[] = {1, 2, 3, 4, 9, 16, 31, 32, 48, 49, 64};
     const uint32_t dms[]       = {128, 256, 512, 1024, 1152, 2048, 4096, 6656, 8192};
     for (const uint32_t rows0 : rows_list) {
         for (const uint32_t dm : dms) {
@@ -3054,8 +3071,10 @@ int main(int argc, char** argv) {
     {
         // Small geometry: 64 KiB staging (4 x 16 KiB slots) -> many chunks per call: <= 64 KiB payloads loop inside
         // the single-CTA kernel, larger ones run the multi-CTA pipeline (up to 64 chunks, 16 laps of the slot ring).
+        // Wave G7a: rank 0 WITH the device FP8 local-row mirror, rank 1 WITHOUT (stage_send read path), so every FP8
+        // trial below also proves the two combine read paths bitwise equal (outputs are compared across ranks).
         Fabric small;
-        if (!make_fabric(*dev, 41002, 64 * kKiB, 2 * kMiB, &small)) return 1;
+        if (!make_fabric(*dev, 41002, 64 * kKiB, 2 * kMiB, &small, 1u)) return 1;
         const uint64_t              slot      = small.ep[0].comm->slot_bytes();
         const uint64_t              f32_chunk = slot / 4, bf_chunk = slot / 2;
         const std::vector<uint64_t> counts = {f32_chunk - 1,     f32_chunk,      f32_chunk + 1, 2 * f32_chunk + 1,

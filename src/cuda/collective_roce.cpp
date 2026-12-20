@@ -1328,6 +1328,10 @@ struct RoceCollective::Impl {
     // Device-memory word for the multi-CTA stage ticket (GPU-only atomics stay in device memory; never on mapped host
     // memory). nullptr -> the v24 pipeline is unavailable and every payload takes the single-CTA kernel.
     uint32_t*           ticket_dev  = nullptr;
+    // Wave G7a: device-memory mirror (slot_bytes) of this rank's own FP8 wire rows (RoceKernelParams::local_fp8), so
+    // the FP8 combine reads its own row from L2 instead of mapped stage_send. nullptr (opt.fp8_local_dev false, no
+    // ticket, or cudaMalloc failure) -> the kernels fall back to stage_send.
+    uint8_t*            local_fp8_dev = nullptr;
     // Compute-capability major of the current device, queried ONCE in alloc_staging (0: unknown / no device). Gates the
     // fused MXF4 res_norm (sm_120+ E2M1 cvt) without any per-call device query; cc_minor (same query) gates the FP8
     // res_norm wire (CC >= 8.9 E4M3 cvt).
@@ -1397,6 +1401,10 @@ RoceCollective::Impl::~Impl() {
     if (ticket_dev != nullptr) {
         (void)cudaFree(ticket_dev);
         ticket_dev = nullptr;
+    }
+    if (local_fp8_dev != nullptr) {
+        (void)cudaFree(local_fp8_dev);
+        local_fp8_dev = nullptr;
     }
 #endif
     if (block != nullptr) {
@@ -1473,6 +1481,16 @@ Status RoceCollective::Impl::alloc_staging() {
             }
         }
         if (ticket_dev == nullptr) (void)cudaGetLastError();
+        // Wave G7a FP8 local-row mirror: only the multi-CTA FP8 path (which needs the ticket) reads it. One slot of
+        // device memory (the FP8 res_norm is one chunk of <= slot_bytes, host-validated). Failure only disables it.
+        if (ticket_dev != nullptr && opt.fp8_local_dev) {
+            void* m = nullptr;
+            if (cudaMalloc(&m, static_cast<size_t>(slot_bytes)) == cudaSuccess && m != nullptr) {
+                local_fp8_dev = static_cast<uint8_t*>(m);
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
         int dev = 0, major = 0, minor = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -1928,6 +1946,7 @@ uint64_t RoceCollective::slot_bytes() const noexcept { return impl_->slot_bytes;
 bool     RoceCollective::gpu_ready() const noexcept { return impl_->gpu_mapped; }
 bool     RoceCollective::healthy() const noexcept { return impl_->health().ok(); }
 bool     RoceCollective::r3_pipe() const noexcept { return impl_->r3_pipe; }
+bool     RoceCollective::fp8_local_dev() const noexcept { return impl_->local_fp8_dev != nullptr; }
 uint64_t RoceCollective::completed_seq() const noexcept { return load_acquire_u64(&impl_->ctrl->ack_seq); }
 std::vector<std::string> RoceCollective::hca_names() const { return impl_->hca_names; }
 uint32_t RoceCollective::num_hcas() const noexcept { return static_cast<uint32_t>(impl_->hca_names.size()); }
@@ -1995,6 +2014,7 @@ Status RoceCollective::submit(uint32_t op, const BufferView& src, const BufferVi
     p.op         = op;
     p.rank       = impl_->rank;
     p.ticket     = impl_->ticket_dev;
+    p.local_fp8  = impl_->local_fp8_dev;
     // Live rollback, re-read on every call (a getenv per collective is noise next to the doorbell round trip; under
     // CUDA-graph capture it is read once at capture time). Both paths obey R1, so ranks may even disagree.
     p.fast = (impl_->ticket_dev != nullptr && roce::roce_v24_fast_enabled()) ? 1u : 0u;

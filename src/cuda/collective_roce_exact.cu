@@ -89,20 +89,25 @@
 // an all-zero group), inv = div.rn(1, s) once per group, codes cvt.rn.satfinite.e4m3x2(mul.rn(x, inv)) (div.rn(x, s)
 // only when 1 / s overflows, amax < ~448 * 2^-128), +-Inf / NaN elements -> reserved code 0x7F | sign, scale sign bit =
 // "group has a NaN"; scale words gathered in SMEM and stored as uint4. Combine: decode BOTH wire rows (our own staged
-// row from stage_send via ld.cg, the peer's from stage_recv via ld.cv) exactly (e4m3 -> f32, mul.rn by |s|; G5c: hw cvt)
-// and y_red = __float2bfloat16_rn(__fadd_rn(rank 0, rank 1)), so both ranks are bit-identical. Paths:
-//   rows > 1 or wire > 64 KiB: st_roce_stage_fp8_multi_exact<<<rows * split>>> -> st_roce_wait_ack_exact ->
+// row via ld.cg — from the G7a device mirror, else stage_send —, the peer's from stage_recv via ld.cv) exactly (e4m3 ->
+// f32, mul.rn by |s|; G5c: hw cvt) and y_red = __float2bfloat16_rn(__fadd_rn(rank 0, rank 1)), so both ranks are
+// bit-identical. Paths:
+//   rows > 1 or wire > 64 KiB: st_roce_stage_fp8_multi_exact<<<fp8_stage_ctas(rows)>>> -> st_roce_wait_ack_exact ->
 //              st_roce_combine_res_norm_fp8_multi_exact<T><<<rows | rows_padded>>> (never spins).
 //   else     : st_roce_allreduce_fp8_res_norm_exact<T><<<1 | 1 + rows_padded - rows>>> (CTA 0 spins).
 // The E4M3 cvt is sm_89+ PTX (guarded; traps below — the host returns Unsupported for CC < 8.9).
 //
-// ---- Wave G5c: FP8 stage split + hardware decode ----------------------------------------------------------------------
-//  * Stage: split = fp8_stage_split(rows, d) (2 for d >= 1024 and rows <= 48). CTA 2 r + h quantizes groups [0, hg) |
-//    [hg, d / 128) of row r (hg = fp8_split_half_groups, a multiple of 4: the two CTAs' gathered tail stores — scale
-//    words + pad — never share a 16 B word): ONE 16-element chunk per thread, half the per-CTA stores the .sys fence
-//    must drain, 2 R CTAs instead of R (R = 31: 62 CTAs on 48 SMs instead of 31). Same wire bytes as split 1 (every
-//    code / scale depends only on its own group). Chunk iterations whose whole warp is past the CTA's range are
-//    skipped (warp-uniform), on both the split and the one-CTA-per-row maps. The last of the rows * split CTAs rings.
+// ---- Wave G7a: few-CTA FP8 stage + device-memory local-row mirror ------------------------------------------------
+//  * Stage: grid = fp8_stage_ctas(rows) = min(rows, ST_ROCE_FP8_STAGE_MAX_CTAS = 8); CTA b owns the WHOLE rows b,
+//    b + grid, ... (Wave G4b one-CTA-per-row chunk map, chunk iterations whose whole warp is past d / 16 skipped
+//    warp-uniformly), bar.sync between rows (s_tail reuse), next row's BF16 loads issued before the current row is
+//    quantized. ONE fence.sc.sys + ticket per CTA (the G5c 2-CTAs-per-row map paid 2 * rows of them: 38.4 us at
+//    R = 32).
+//  * Mirror: with RoceKernelParams::local_fp8 the stage stores every code / tail uint4 to stage_send (for the NIC) AND
+//    to the device-memory mirror; the combine decodes its own row from the mirror (L2) instead of mapped stage_send.
+//    Same bytes -> same outputs, so a rank with and a rank without the mirror still agree bitwise.
+//
+// ---- Wave G5c: hardware decode -----------------------------------------------------------------------------------
 //  * Combine decode: cvt.rn.f16x2.e4m3x2 + cvt.f32.f16 (every finite e4m3fn value — subnormals and -0 included — is
 //    exact in f16, f16 -> f32 is exact, so the decoded FP32 bits equal the former integer decode), then mul.rn by |s|;
 //    reserved codes (0x7F / 0xFF) are detected per 32-bit word with one SWAR mask and replaced as before (qNaN when the
@@ -120,7 +125,22 @@
 #include <string>
 #include <type_traits>
 
+// Wave G7a compile-time A/B knobs (never environment variables):
+//   ST_ROCE_FP8_STAGE_MAX_CTAS : multi-CTA FP8 stage grid cap (grid = fp8_stage_ctas(rows, cap) = min(rows, cap)),
+//                                default kRoceFp8StageCtas = 8 (R = 32: 4 whole rows per CTA).
+//   ST_ROCE_FP8_LOCAL_DEV      : 1 (default) the FP8 stage mirrors its wire rows into RoceKernelParams::local_fp8 and
+//                                the FP8 combine reads its own row from there; 0 ignores local_fp8 (stage_send path).
+#ifndef ST_ROCE_FP8_STAGE_MAX_CTAS
+#  define ST_ROCE_FP8_STAGE_MAX_CTAS kRoceFp8StageCtas
+#endif
+#ifndef ST_ROCE_FP8_LOCAL_DEV
+#  define ST_ROCE_FP8_LOCAL_DEV 1
+#endif
+
 namespace stator::roce {
+
+static_assert(ST_ROCE_FP8_STAGE_MAX_CTAS >= 1u && ST_ROCE_FP8_STAGE_MAX_CTAS <= kRoceMaxCtas,
+              "ST_ROCE_FP8_STAGE_MAX_CTAS in [1, kRoceMaxCtas]");
 
 namespace {
 
@@ -1149,15 +1169,15 @@ __device__ __forceinline__ uint32_t st_roce_fp8_elem(const uint32_t (&w)[8], uin
     return (w[k >> 1] >> (16u * (k & 1u))) & 0xFFFFu;
 }
 
-// One 16-element chunk v (elements 16 v .. + 15 of the row, group g = v >> 3) -> its uint4 of codes at wire[16 v] and,
-// from the group's first lane, the scale word into s_tail[g - w0] (w0 = the first tail word this CTA gathers). ALL 32
-// lanes call it together (8-lane segment shuffles + ballot; callers only skip it warp-uniformly); `live`
-// (8-lane-segment uniform: d % 128 == 0 and every chunk range starts at a multiple of 8) only gates the stores, a dead
-// segment reduces zeros. amax = max |x| bits over the FINITE elements of the group (order-free integer max, xor 4 / 2 /
-// 1 stays inside the segment); s = amax == 0 ? +0 : div.rn(amax, 448) (>= 2^-142 > 0 for any nonzero BF16), inv =
-// div.rn(1, s) once per group; scale word = bits(s) | (group has a NaN) << 31 (segment-masked ballot).
-__device__ __forceinline__ void st_roce_fp8_quant_chunk(const uint32_t (&w)[8], bool live, uint8_t* wire, uint32_t v,
-                                                        uint32_t* s_tail, uint32_t w0) {
+// One 16-element chunk v (elements 16 v .. + 15 of the row, group g = v >> 3) -> its uint4 of codes at wire[16 v] (and
+// at mirror[16 v] when mirror != nullptr: Wave G7a device-memory copy, block-uniform) and, from the group's first lane,
+// the scale word into s_tail[g]. ALL 32 lanes call it together (8-lane segment shuffles + ballot; callers only skip it
+// warp-uniformly); `live` (8-lane-segment uniform: d % 128 == 0) only gates the stores, a dead segment reduces zeros.
+// amax = max |x| bits over the FINITE elements of the group (order-free integer max, xor 4 / 2 / 1 stays inside the
+// segment); s = amax == 0 ? +0 : div.rn(amax, 448) (>= 2^-142 > 0 for any nonzero BF16), inv = div.rn(1, s) once per
+// group; scale word = bits(s) | (group has a NaN) << 31 (segment-masked ballot).
+__device__ __forceinline__ void st_roce_fp8_quant_chunk(const uint32_t (&w)[8], bool live, uint8_t* wire,
+                                                        uint8_t* mirror, uint32_t v, uint32_t* s_tail) {
     const uint32_t lane = threadIdx.x & 31u;
     uint32_t       am   = 0u;
     bool           nan  = false;
@@ -1190,42 +1210,26 @@ __device__ __forceinline__ void st_roce_fp8_quant_chunk(const uint32_t (&w)[8], 
         c[j] = st_roce_fp8_special(q, b3, 3u);
     }
     if (live) {
-        st_roce_st_cg(reinterpret_cast<uint4*>(wire) + v, make_uint4(c[0], c[1], c[2], c[3]));
-        if ((lane & 7u) == 0u) s_tail[(v >> 3) - w0] = __float_as_uint(s) | (seg_nan << 31);
+        const uint4 q4 = make_uint4(c[0], c[1], c[2], c[3]);
+        st_roce_st_cg(reinterpret_cast<uint4*>(wire) + v, q4);
+        if (mirror != nullptr) st_roce_st_cg(reinterpret_cast<uint4*>(mirror) + v, q4);
+        if ((lane & 7u) == 0u) s_tail[v >> 3] = __float_as_uint(s) | (seg_nan << 31);
     }
 }
 
-// Device copy of fp8_split_half_groups (collective_roce.hpp; host constexpr helpers are not callable on the device).
-__device__ __forceinline__ uint32_t st_roce_fp8_half_groups(uint32_t ng) { return ((ng >> 1) + 3u) & ~3u; }
-
-// The chunk range [v0, v1) and tail-word range [w0, w1) a stage CTA owns in its wire row (Wave G5c, see the header and
-// collective_roce.hpp fp8_stage_split): split 1 -> the whole row; split 2 -> half h of hg = half_groups(d / 128) groups.
-// Every range start is a multiple of 32 chunks / 4 words, so 8-lane segments == groups and tail stores are 16 B units.
-// Host-validated (fp8_stage_split): split 2 only for 8 <= d / 128 <= 64, so both halves are non-empty, <= 256 chunks.
-struct RoceFp8Range {
-    uint32_t v0, v1, w0, w1;
-};
-__device__ __forceinline__ RoceFp8Range st_roce_fp8_range(uint32_t dm, uint32_t split, uint32_t half) {
-    const uint32_t ng    = dm / kRoceFp8Group;
-    const uint32_t tailw = (st_roce_fp8_wire_row(dm) - dm) >> 2;  // multiple of 4, <= kRoceFp8TailWords
-    if (split != 2u) return RoceFp8Range{0u, dm / kRoceFp8Chunk, 0u, tailw};
-    const uint32_t hg = st_roce_fp8_half_groups(ng);
-    const uint32_t vh = hg * (kRoceFp8Group / kRoceFp8Chunk);
-    return half == 0u ? RoceFp8Range{0u, vh, 0u, hg} : RoceFp8Range{vh, dm / kRoceFp8Chunk, hg, tailw};
-}
-
-// The BF16 inputs of the thread's owned chunks v = v0 + tid + 256 u (u < kRoceFp8Chunks, live iff v < v1) are loaded
-// first (one DRAM latency per row; the multi-CTA stage issues them before its tid-0 .sys probes, Wave G3a style), then
-// quantized (st_roce_fp8_emit_chunks). Absent chunks load zeros and store nothing. `src` is the row base.
-__device__ __forceinline__ void st_roce_fp8_load_chunks(const uint16_t* src, uint32_t v0, uint32_t v1,
+// The BF16 inputs of the thread's owned chunks v = tid + 256 u (u < kRoceFp8Chunks, live iff v < nv) of one row are
+// loaded first (one DRAM latency per row; the multi-CTA stage issues row b's before its tid-0 .sys probes, Wave G3a
+// style, and row r + grid's before quantizing row r), then quantized (st_roce_fp8_emit_chunks). Absent chunks (nv = 0:
+// no next row) load zeros and store nothing. `src` is the row base.
+__device__ __forceinline__ void st_roce_fp8_load_chunks(const uint16_t* src, uint32_t nv,
                                                         uint32_t (&x)[kRoceFp8Chunks][8]) {
     const bool a16 = (reinterpret_cast<uintptr_t>(src) & 15u) == 0u;
 #pragma unroll
     for (uint32_t u = 0u; u < kRoceFp8Chunks; ++u) {
-        const uint32_t v  = v0 + threadIdx.x + u * kRoceResNormThreads;
+        const uint32_t v  = threadIdx.x + u * kRoceResNormThreads;
         uint4          lo = make_uint4(0u, 0u, 0u, 0u);
         uint4          hi = make_uint4(0u, 0u, 0u, 0u);
-        if (v < v1) {
+        if (v < nv) {
             lo = st_roce_ld_bf16x8(src + v * kRoceFp8Chunk, a16);
             hi = st_roce_ld_bf16x8(src + v * kRoceFp8Chunk + 8u, a16);
         }
@@ -1240,40 +1244,42 @@ __device__ __forceinline__ void st_roce_fp8_load_chunks(const uint16_t* src, uin
     }
 }
 
-// The owned chunks [r.v0, r.v1) of one BF16 row (preloaded by st_roce_fp8_load_chunks) -> their FP8 wire codes, and
-// the tail words [r.w0, r.w1) of the wire row (the owned groups' scale words + the zero pad words >= d / 128). All 256
-// threads (bar.sync inside; s_tail is a __shared__ __align__(16) uint32_t[kRoceFp8TailWords], r.w1 - r.w0 <= 64): codes
-// as uint4 st.cg, the tail gathered in s_tail and written as (r.w1 - r.w0) / 4 coalesced uint4 st.cg (instead of
-// scattered 4 B stores to mapped memory). A chunk iteration is skipped when the WHOLE warp is past r.v1 (warp-uniform,
-// so the segment shuffles stay convergent): one chunk per thread on the split map, and warps 5..7 skip the second
-// chunk at d = 6656 on the one-CTA map. The caller separates consecutive rows (s_tail reuse) with bar.sync.
+// One whole BF16 row (preloaded by st_roce_fp8_load_chunks) -> its FP8 wire row: the codes of chunks [0, d / 16) and
+// the tail words [0, tail_words) (scale words + zero pad words >= d / 128), to `wire` and — when mirror != nullptr
+// (block-uniform, Wave G7a) — to the same offsets of the device-memory mirror. All 256 threads (bar.sync inside; s_tail
+// is a __shared__ __align__(16) uint32_t[kRoceFp8TailWords], tail_words <= 64): codes as uint4 st.cg, the tail gathered
+// in s_tail and written as tail_words / 4 coalesced uint4 st.cg (instead of scattered 4 B stores to mapped memory). A
+// chunk iteration is skipped when the WHOLE warp is past d / 16 (warp-uniform, so the segment shuffles stay convergent:
+// warps 5..7 skip the second chunk at d = 6656). The caller separates consecutive rows (s_tail reuse: the tail-store
+// threads still read s_tail after the internal bar.sync) with bar.sync.
 __device__ __forceinline__ void st_roce_fp8_emit_chunks(const uint32_t (&x)[kRoceFp8Chunks][8], uint8_t* wire,
-                                                        uint32_t dm, const RoceFp8Range& r, uint32_t* s_tail) {
-    const uint32_t tid = threadIdx.x;
-    const uint32_t ng  = dm / kRoceFp8Group;
+                                                        uint8_t* mirror, uint32_t dm, uint32_t* s_tail) {
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t ng    = dm / kRoceFp8Group;
+    const uint32_t nv    = dm / kRoceFp8Chunk;
+    const uint32_t tailw = (st_roce_fp8_wire_row(dm) - dm) >> 2;  // multiple of 4, <= kRoceFp8TailWords
 #pragma unroll
     for (uint32_t u = 0u; u < kRoceFp8Chunks; ++u) {
-        const uint32_t v = r.v0 + tid + u * kRoceResNormThreads;
-        if (r.v0 + (tid & ~31u) + u * kRoceResNormThreads < r.v1) {  // warp-uniform: some lane of this warp is live
-            st_roce_fp8_quant_chunk(x[u], v < r.v1, wire, v, s_tail, r.w0);
+        const uint32_t v = tid + u * kRoceResNormThreads;
+        if ((tid & ~31u) + u * kRoceResNormThreads < nv) {  // warp-uniform: some lane of this warp is live
+            st_roce_fp8_quant_chunk(x[u], v < nv, wire, mirror, v, s_tail);
         }
     }
-    const uint32_t k = r.w0 + tid;
-    if (k >= ng && k < r.w1) s_tail[tid] = 0u;  // pad words (disjoint from the scale words [w0, min(w1, ng)))
+    if (tid >= ng && tid < tailw) s_tail[tid] = 0u;  // pad words (disjoint from the scale words [0, ng))
     __syncthreads();
-    if (tid < ((r.w1 - r.w0) >> 2)) {
-        st_roce_st_cg(reinterpret_cast<uint4*>(wire + dm) + (r.w0 >> 2) + tid,
-                      reinterpret_cast<const uint4*>(s_tail)[tid]);
+    if (tid < (tailw >> 2)) {
+        const uint4 t4 = reinterpret_cast<const uint4*>(s_tail)[tid];
+        st_roce_st_cg(reinterpret_cast<uint4*>(wire + dm) + tid, t4);
+        if (mirror != nullptr) st_roce_st_cg(reinterpret_cast<uint4*>(mirror + dm) + tid, t4);
     }
 }
 
-// Whole row (single-CTA kernel): split 1 range.
+// Whole row (single-CTA kernel, no mirror).
 __device__ __forceinline__ void st_roce_fp8_stage_row(const uint16_t* src, uint8_t* wire, uint32_t dm,
                                                       uint32_t* s_tail) {
-    const RoceFp8Range r = st_roce_fp8_range(dm, 1u, 0u);
-    uint32_t           x[kRoceFp8Chunks][8];
-    st_roce_fp8_load_chunks(src, r.v0, r.v1, x);
-    st_roce_fp8_emit_chunks(x, wire, dm, r, s_tail);
+    uint32_t x[kRoceFp8Chunks][8];
+    st_roce_fp8_load_chunks(src, dm / kRoceFp8Chunk, x);
+    st_roce_fp8_emit_chunks(x, wire, nullptr, dm, s_tail);
 }
 
 // Wave G5c: 4 packed E4M3 codes (byte j = element j) -> their exact FP32 values through the hardware decode:
@@ -1362,9 +1368,10 @@ __device__ __forceinline__ void st_roce_fp8_sum_chunk(uint4 c0, uint32_t s0, uin
 // y_discard), then steps 2-4 (+ MXF4). All 256 threads (bar.sync inside). Wave G4b: thread t owns chunks
 // v = t + 256 u (16 codes = one uint4 per wire row; the group's scale word g = v >> 3 is shared by 8 lanes); every load
 // of both wire rows is issued before the first decode. The PEER row (written by the NIC) is read with ld.global.cv; the
-// LOCAL row (written only by this GPU's st.cg stage and untouched until this rank's next ring, invariant R3) with
-// ld.global.cg. The bytes are identical either way, so rank 0 and rank 1 still decode the same two wire rows. The
-// rank-0-first operand order is applied to the loaded values (the two rows use different load types).
+// LOCAL row (written only by this GPU's st.cg stage and untouched until this rank's next FP8 stage — stage_send by
+// invariant R3, the Wave G7a device mirror by stream order) with ld.global.cg. The bytes are identical either way, so
+// rank 0 and rank 1 still decode the same two wire rows. The rank-0-first operand order is applied to the loaded values
+// (the two rows use different load types).
 template <uint32_t kTerms>
 __device__ __forceinline__ void st_roce_fp8_res_norm_row(const RoceResNormParams& rn, uint16_t* y_row,
                                                          const uint8_t* local_w, const uint8_t* peer_w, uint16_t* h_row,
@@ -1958,24 +1965,28 @@ __global__ void st_roce_allreduce_fp8_res_norm_exact(RoceKernelParams p, RoceRes
     }
 }
 
-// Multi-CTA FP8 stage (rows > 1 or wire > 64 KiB): grid = rows * split (split = fp8_stage_split(rows, d), 1 or 2,
-// host-computed), CTA b quantizes part h = b % split of row r = b / split (st_roce_fp8_range: the whole row, or one of
-// two 16 B-aligned group halves) into stage_send[slot(seq)], seq = dev_seq + 1; the last of the rows * split CTAs
-// (device-memory ticket, st_roce_stage_ticket_ring compares against gridDim.x) rings rows * wire_row bytes.
-// Wave G4b: the BF16 source (device memory; nothing is stored unless s_go) is loaded BEFORE the flag / dev_seq barrier,
-// so its DRAM latency overlaps tid 0's .sys probes (as st_roce_stage_multi_exact does since Wave G3a). Wave G5c: 2 CTAs
-// per row with ONE chunk per thread (min 2 CTAs / SM so R = 31 -> 62 CTAs are all resident on 48 SMs).
-__launch_bounds__(kRoceResNormThreads, 2)
-__global__ void st_roce_stage_fp8_multi_exact(RoceKernelParams p, RoceResNormParams rn, uint32_t split) {
+// Multi-CTA FP8 stage (rows > 1 or wire > 64 KiB), Wave G7a: grid = fp8_stage_ctas(rows) <= rows (host-computed, <= 8
+// by default), CTA b quantizes the WHOLE rows b, b + grid, b + 2 grid, ... into stage_send[slot(seq)] (seq = dev_seq +
+// 1) and, when p.local_fp8 != nullptr, into the device-memory mirror (row r at local_fp8 + r * wire_row). Each CTA's
+// thread 0 fences + takes the device ticket ONCE after all its rows (st_roce_stage_ticket_ring compares against
+// gridDim.x); the last CTA rings rows * wire_row bytes. Few CTAs = few per-CTA fence.sc.sys drains (the G5c
+// 2-CTAs-per-row map paid 64 of them at R = 32). The BF16 source (device memory; nothing is stored unless s_go) of
+// the CTA's first row is loaded BEFORE the flag / dev_seq barrier (overlapping tid 0's .sys probes, Wave G3a / G4b),
+// and row r + grid's is loaded into a second register set before row r is quantized (one DRAM latency in flight behind
+// the quantization; both sets are compile-time indexed -> registers, 1 CTA / SM bound: no spill pressure).
+__launch_bounds__(kRoceResNormThreads, 1)
+__global__ void st_roce_stage_fp8_multi_exact(RoceKernelParams p, RoceResNormParams rn) {
     __shared__ __align__(16) uint32_t s_tail[kRoceFp8TailWords];
     __shared__ uint32_t               s_go;
     __shared__ unsigned long long     s_seq;
-    const uint32_t     tid = threadIdx.x;
-    const uint32_t     dm  = rn.d_model;
-    const uint32_t     row = split == 2u ? (blockIdx.x >> 1) : blockIdx.x;
-    const RoceFp8Range rg  = st_roce_fp8_range(dm, split, blockIdx.x & 1u);
-    uint32_t           x[kRoceFp8Chunks][8];
-    st_roce_fp8_load_chunks(static_cast<const uint16_t*>(p.src) + static_cast<uint64_t>(row) * dm, rg.v0, rg.v1, x);
+    const uint32_t  tid  = threadIdx.x;
+    const uint32_t  dm   = rn.d_model;
+    const uint32_t  rows = rn.rows;
+    const uint32_t  nv   = dm / kRoceFp8Chunk;
+    const uint16_t* src  = static_cast<const uint16_t*>(p.src);
+    uint32_t        row  = blockIdx.x;  // < rows: grid <= rows (fp8_stage_ctas)
+    uint32_t        x[kRoceFp8Chunks][8];
+    st_roce_fp8_load_chunks(src + static_cast<uint64_t>(row) * dm, nv, x);
     if (tid == 0u) {
         s_go  = (st_roce_flags_bad(p.ctrl) == 0u) ? 1u : 0u;
         s_seq = static_cast<unsigned long long>(st_roce_ld_relaxed_sys_u64(&p.ctrl->dev_seq) + 1u);
@@ -1984,10 +1995,26 @@ __global__ void st_roce_stage_fp8_multi_exact(RoceKernelParams p, RoceResNormPar
     const uint64_t seq  = static_cast<uint64_t>(s_seq);
     const uint64_t wrow = st_roce_fp8_wire_row(dm);
     if (s_go != 0u) {  // block-uniform (emit_chunks contains a bar.sync)
-        st_roce_fp8_emit_chunks(x, p.stage_send + (seq & kRoceSlotMask) * p.slot_bytes + row * wrow, dm, rg, s_tail);
+        uint8_t* ssend  = p.stage_send + (seq & kRoceSlotMask) * p.slot_bytes;
+        uint8_t* mirror = p.local_fp8;
+#pragma unroll 1
+        for (; row < rows; row += gridDim.x) {
+            const uint32_t nxt  = row + gridDim.x;
+            const bool     more = nxt < rows;  // block-uniform
+            uint32_t       xn[kRoceFp8Chunks][8];
+            st_roce_fp8_load_chunks(src + static_cast<uint64_t>(more ? nxt : row) * dm, more ? nv : 0u, xn);
+            st_roce_fp8_emit_chunks(x, ssend + row * wrow, mirror != nullptr ? mirror + row * wrow : nullptr, dm,
+                                    s_tail);
+            __syncthreads();  // the tail-store threads' s_tail reads of row r precede row r + grid's s_tail writes
+#pragma unroll
+            for (uint32_t u = 0u; u < kRoceFp8Chunks; ++u) {
+#pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) x[u][i] = xn[u][i];
+            }
+        }
     }
     __syncthreads();
-    if (tid == 0u) st_roce_stage_ticket_ring(p, seq, static_cast<uint64_t>(rn.rows) * wrow, 0u, 1u, s_go != 0u);
+    if (tid == 0u) st_roce_stage_ticket_ring(p, seq, static_cast<uint64_t>(rows) * wrow, 0u, 1u, s_go != 0u);
 }
 
 // Wave G5c: L2 prefetch (hint only, no register / ordering effect) of the device-memory operands the fused tail reads
@@ -2043,12 +2070,16 @@ __global__ void st_roce_combine_res_norm_fp8_multi_exact(RoceKernelParams p, Roc
         }
     }
     // tid 0's ld.acquire.sys of ack_seq + the bar.sync above order every thread's __ldcv stage_recv loads.
-    const uint64_t slot = static_cast<uint64_t>(s_seq) & kRoceSlotMask;
-    const uint64_t wofs = slot * p.slot_bytes + static_cast<uint64_t>(row) * st_roce_fp8_wire_row(rn.d_model);
-    const uint64_t off  = static_cast<uint64_t>(row) * rn.d_model;
-    st_roce_fp8_res_norm_row<kTerms>(rn, static_cast<uint16_t*>(p.dst) + off, p.stage_send + wofs,
-                                     p.stage_recv + wofs, rn.h + off, rn.x_out != nullptr ? rn.x_out + off : nullptr,
-                                     p.rank == 0, s_row, s_red, &mx, row, s_redm);
+    // Wave G7a: our own wire row from the device-memory mirror (written by this stream's stage kernel, L2-resident)
+    // when present, else from mapped stage_send; the bytes are identical, so both ranks still decode the same rows.
+    const uint64_t slot  = static_cast<uint64_t>(s_seq) & kRoceSlotMask;
+    const uint64_t rofs  = static_cast<uint64_t>(row) * st_roce_fp8_wire_row(rn.d_model);
+    const uint64_t wofs  = slot * p.slot_bytes + rofs;
+    const uint64_t off   = static_cast<uint64_t>(row) * rn.d_model;
+    const uint8_t* own_w = p.local_fp8 != nullptr ? p.local_fp8 + rofs : p.stage_send + wofs;
+    st_roce_fp8_res_norm_row<kTerms>(rn, static_cast<uint16_t*>(p.dst) + off, own_w, p.stage_recv + wofs, rn.h + off,
+                                     rn.x_out != nullptr ? rn.x_out + off : nullptr, p.rank == 0, s_row, s_red, &mx,
+                                     row, s_redm);
 }
 
 // ---- Eager kernel load -------------------------------------------------------------------------------------------
@@ -2229,9 +2260,10 @@ Status st_roce_launch_res_norm(const RoceKernelParams& p, const RoceResNormParam
 }
 
 // FP8 wire res_norm (Wave G2b, exactly one chunk of rows * wire_row bytes, host-validated): rows > 1 or wire > 64 KiB
-// with a device ticket -> stage_fp8_multi (grid rows * split) -> wait_ack -> combine_fp8_multi (grid rows |
-// rows_padded); else
-// the single launch (grid 1 | 1 + rows_padded - rows). seq = dev_seq + 1 on both paths. mx: nullptr or terms 1 / 2.
+// with a device ticket -> stage_fp8_multi (grid fp8_stage_ctas(rows)) -> wait_ack -> combine_fp8_multi (grid rows |
+// rows_padded); else the single launch (grid 1 | 1 + rows_padded - rows). seq = dev_seq + 1 on both paths. mx: nullptr
+// or terms 1 / 2. p.local_fp8 (the device mirror) is only used by the multi-CTA pair; launch_roce_collective clears it
+// under ST_ROCE_FP8_LOCAL_DEV=0.
 Status st_roce_launch_res_norm_fp8(const RoceKernelParams& p, const RoceResNormParams& rn,
                                    const RoceResNormMxf4Params* mx, cudaStream_t s) {
     const uint64_t              wire  = static_cast<uint64_t>(rn.rows) * fp8_row_wire_bytes(rn.d_model);
@@ -2239,8 +2271,9 @@ Status st_roce_launch_res_norm_fp8(const RoceKernelParams& p, const RoceResNormP
     const RoceResNormMxf4Params m     = mx != nullptr ? *mx : RoceResNormMxf4Params{};
     const uint32_t              rows  = rn.rows;
     if (p.fast != 0u && p.ticket != nullptr && (rows > 1u || wire > kRoceFastMinBytes)) {
-        const uint32_t split = fp8_stage_split(rows, rn.d_model);  // Wave G5c: 2 CTAs per row when it splits cleanly
-        st_roce_stage_fp8_multi_exact<<<rows * split, kRoceResNormThreads, 0, s>>>(p, rn, split);
+        // Wave G7a: few CTAs, whole rows each (one fence + ticket per CTA); grid <= rows, so every CTA owns a row.
+        st_roce_stage_fp8_multi_exact<<<fp8_stage_ctas(rows, ST_ROCE_FP8_STAGE_MAX_CTAS), kRoceResNormThreads, 0, s>>>(
+            p, rn);
         Status st = st_roce_launch_status("res_norm fp8 stage_multi");
         if (!st.ok()) return st;
         st_roce_wait_ack_exact<<<1, kRoceWaitThreads, 0, s>>>(p);
@@ -2294,6 +2327,9 @@ Status launch_roce_collective(const RoceKernelParams& p, void* stream, const Roc
     if (p.slot_bytes < 16 || p.slot_bytes % 16 != 0 || (p.rank != 0 && p.rank != 1)) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: bad slot size / rank");
     }
+    if ((reinterpret_cast<uintptr_t>(p.local_fp8) & 15u) != 0u) {  // uint4 mirror stores / loads
+        return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: local_fp8 not 16 B aligned");
+    }
     if (p.op != kRoceOpSumBF16 && p.op != kRoceOpSumF32 && p.op != kRoceOpGatherBF16 && p.op != kRoceOpHcWriteBF16 &&
         !is_res_norm_op(p.op)) {
         return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: unknown op");
@@ -2329,6 +2365,9 @@ Status launch_roce_collective(const RoceKernelParams& p, void* stream, const Roc
     if (nchunks > UINT32_MAX) return Status::Err(ErrorCode::InvalidArgument, "launch_roce_collective: too many chunks");
     RoceKernelParams q = p;
     q.nchunks          = static_cast<uint32_t>(nchunks);
+#if !ST_ROCE_FP8_LOCAL_DEV
+    q.local_fp8 = nullptr;  // Wave G7a rollback: FP8 combine reads its own row from mapped stage_send
+#endif
 
     const cudaStream_t s      = static_cast<cudaStream_t>(stream);
     const uint64_t     nbytes = q.count * elem;
