@@ -5,9 +5,9 @@
 //   P1 eligibility: mg_verify_mxf4_eligible(rows, terms, w) == its documented definition for random rows / terms /
 //      n / k / pointer alignments
 //   P2 tile selection: BM(R) is the smallest of {16, 32, 64} >= R (0 outside 1..64), monotone in R; one M tile
-//   P3 SMEM / occupancy: for every (BM, BNW, T): stage bytes == the section sum, 128 B aligned; stages in {2, 3, 4}
-//      and the deepest that keeps the 7-CTA target; static SMEM <= 48 KiB; min CTAs x (SMEM + 1 KiB) <= 100 KiB;
-//      the argmax ring reuse fits; TP=2 projection grids resident in one 48-SM wave
+//   P3 SMEM / occupancy: for every (BM, BNW, T) (BM 16 warp ring, BM 32 / 64 CTA ring): stage bytes == the section
+//      sum, 128 B aligned; stages in {2, 3, 4}; static SMEM <= 48 KiB; min CTAs (>= 2) x (SMEM + 1 KiB) <= 100 KiB and
+//      maximal; pinned audit table; the argmax ring reuse fits; TP=2 projection grid counts
 //   P4 grid / segment mapping: for random segment widths n_s, the qkvg CTA ranges tile [0, total) exactly, every
 //      output column of every segment is written by exactly one (CTA, column) and no CTA writes past its segment;
 //      gate_up / lm_head grids cover [0, n) with `col < n` guarding the partial last CTA
@@ -139,6 +139,44 @@ bool prop_smem() {
     // Pinned audit numbers (== the .cu static_asserts).
     ok = ok && mg_verify_mxf4_smem_bytes(32) == 18432u && mg_verify_mxf4_min_ctas(32) == 5u &&
          mg_verify_mxf4_smem_bytes(64) == 27648u && mg_verify_mxf4_min_ctas(64) == 3u;
+    // Per-kernel table over the 12 (BM, BNW, T) tiles: BM 16 == the warp ring above; BM 32 / 64 == the CTA ring
+    // (stage = GKt x (A E2M1 BM T 32 B + A slot blocks T 256 B + weights BNW 36 B), 128 B aligned sections, 2..4
+    // stages, <= 48 KiB static, >= 2 CTAs / SM, min CTAs maximal, argmax ring reuse fits).
+    struct Pin {
+        uint32_t bm, bnw, t, smem, mc;
+    };
+    const Pin pins[12] = {{16, 32, 1, 18432, 5}, {16, 32, 2, 18432, 5}, {16, 64, 1, 27648, 3}, {16, 64, 2, 27648, 3},
+                          {32, 32, 1, 19456, 5}, {32, 32, 2, 29696, 3}, {64, 32, 1, 27648, 3}, {64, 32, 2, 46080, 2},
+                          {32, 64, 1, 21504, 4}, {32, 64, 2, 29184, 3}, {64, 64, 1, 27648, 3}, {64, 64, 2, 41472, 2}};
+    const uint32_t gk = kMgVerifyMxf4CtaGroupKt;
+    for (const Pin& pn : pins) {
+        const uint32_t sm = mg_verify_mxf4_smem_bytes(pn.bnw, pn.bm, pn.t);
+        const uint32_t mc = mg_verify_mxf4_min_ctas(pn.bnw, pn.bm, pn.t);
+        bool           t_ok = sm == pn.smem && mc == pn.mc && sm <= 48u * 1024u && mc >= 2u &&
+                    mc <= kMgVerifyMxf4MaxMinCtas && mc * (sm + 1024u) <= 100u * 1024u &&
+                    (mc == kMgVerifyMxf4MaxMinCtas || (mc + 1u) * (sm + 1024u) > 100u * 1024u) &&
+                    sm >= 32u * kMgVerifyMxf4MaxRows;
+        if (pn.bm == 16u) {
+            t_ok = t_ok && sm == mg_verify_mxf4_smem_bytes(pn.bnw) && mc == mg_verify_mxf4_min_ctas(pn.bnw);
+        } else {
+            const uint32_t stage = mg_verify_mxf4_cta_stage_bytes(pn.bnw, pn.bm, pn.t);
+            const uint32_t st    = mg_verify_mxf4_cta_stages(pn.bnw);
+            const uint32_t aq = pn.bm * gk * pn.t * 32u, as = gk * pn.t * 256u, wq = pn.bnw * gk * 32u,
+                           ws = pn.bnw * gk * 4u;
+            t_ok = t_ok && (gk == 2u || gk == 4u) && stage == aq + as + wq + ws && aq % 128u == 0u &&
+                   as % 128u == 0u && wq % 128u == 0u && ws % 128u == 0u && st >= 2u && st <= 4u &&
+                   sm == st * stage && gk * pn.t * 16u <= kMgVerifyMxf4Threads;
+        }
+        if (!t_ok)
+            std::fprintf(stderr, "[PROP FAIL] P3 BM %u BNW %u T %u: smem %u (want %u) min %u (want %u)\n", pn.bm,
+                         pn.bnw, pn.t, sm, pn.smem, mc, pn.mc);
+        ok = ok && t_ok;
+    }
+    // CTA-ring groups: ceil(nk / GKt), the last group holds 1..GKt k-tiles.
+    for (uint32_t k = 64; k <= 64u * 800u; k += 64u) {
+        const uint32_t nk = k / 64u, g = mg_verify_mxf4_cta_groups(k);
+        ok = ok && g >= 1u && gk * g >= nk && gk * (g - 1u) < nk;
+    }
     // Weight groups: ceil(nk / 4), the last group holds 1..4 k-tiles.
     for (uint32_t k = 64; k <= 64u * 800u; k += 64u) {
         const uint32_t nk = k / 64u, g = mg_verify_mxf4_groups(k);

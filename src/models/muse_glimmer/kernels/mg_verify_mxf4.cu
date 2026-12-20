@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <type_traits>
 
 // libdevice IEEE expf: the entry point mg_exact.cu's `expf` lowers to (called directly, as mg_prefill_mxf4.cu and
 // mg_decode_fused_mma.cu do, so the SwiGLU epilogue never depends on the TU flags).
@@ -89,6 +90,108 @@ static_assert(WCfg<32u>::kStage == 1152u && WCfg<32u>::kBytes == 18432u && WCfg<
                   WCfg<64u>::kStage == 2304u && WCfg<64u>::kBytes == 27648u && WCfg<64u>::kMinCtas == 3u,
               "audit table");
 #endif
+
+// BM 32 / 64 CTA ring (A staged once per CTA; see the header). MGV_CGKT / MGV_CS32 / MGV_CS64 are tuning overrides
+// (the header arithmetic is pinned to the defaults below; every override is re-checked by the static_asserts).
+#ifndef MGV_CGKT
+#define MGV_CGKT 2
+#endif
+#ifndef MGV_CS32
+#define MGV_CS32 4
+#endif
+#ifndef MGV_CS64
+#define MGV_CS64 3
+#endif
+// The overrides are REQUESTS, clamped per (BM, BNW, T) so every tile keeps static SMEM <= 48 KiB and >= 2 CTAs / SM:
+// GKt falls back to 2 when the requested GKt does not fit with 2 stages; stages = the deepest <= the request that fits.
+__host__ __device__ constexpr bool mgv_ccfg_fits(uint32_t bytes) {
+    return bytes <= kMgVerifyMxf4StaticSmemMax &&
+           kMgVerifyMxf4SmemPerSm / (bytes + kMgVerifyMxf4SmemReservedCta) >= 2u;
+}
+__host__ __device__ constexpr uint32_t mgv_ccfg_gkt(uint32_t per_kt, uint32_t want) {
+    return mgv_ccfg_fits(2u * want * per_kt) ? want : 2u;
+}
+__host__ __device__ constexpr uint32_t mgv_ccfg_stages(uint32_t stage_bytes, uint32_t want) {
+    uint32_t s = want;
+    while (s > 2u && !mgv_ccfg_fits(s * stage_bytes)) --s;
+    return s;
+}
+template <uint32_t kBM, uint32_t kBNW, uint32_t kTerms>
+struct CCfg {
+    static_assert(kBM == 32u || kBM == 64u, "CTA ring serves BM 32 / 64");
+    static_assert(kBNW == 32u || kBNW == 64u, "BNW 32 / 64");
+    static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
+    static constexpr uint32_t kPerKt   = 32u * kBM * kTerms + 256u * kTerms + 36u * kBNW;  // stage bytes per k-tile
+    static constexpr uint32_t kGKt     = mgv_ccfg_gkt(kPerKt, MGV_CGKT);  // k-tiles per stage
+    static constexpr uint32_t kRows    = kBNW / kMgVerifyMxf4Warps;  // weight rows consumed by one warp (8 kNT)
+    static constexpr uint32_t kRBA     = kGKt * kTerms * 32u;     // A E2M1 bytes per row and stage
+    static constexpr uint32_t kCA      = kRBA / 16u;              // A 16 B chunks per row
+    static constexpr uint32_t kRBW     = kGKt * 32u;              // weight E2M1 bytes per row and stage
+    static constexpr uint32_t kCW      = kRBW / 16u;              // weight 16 B chunks per row
+    static constexpr uint32_t kASOff   = kBM * kRBA;              // A scale slot blocks [GKt T][256 B]
+    static constexpr uint32_t kASc     = kGKt * kTerms * 16u;     // A scale 16 B chunks per stage
+    static constexpr uint32_t kWQOff   = kASOff + kASc * 16u;     // weights E2M1 [BNW][kRBW]
+    static constexpr uint32_t kWSOff   = kWQOff + kBNW * kRBW;    // weight scale words [BNW][GKt]
+    static constexpr uint32_t kWSc     = kBNW * kGKt;             // weight scale words per stage
+    static constexpr uint32_t kStage   = kWSOff + kWSc * 4u;
+    static constexpr uint32_t kStages  = mgv_ccfg_stages(kStage, kBNW == 32u ? MGV_CS32 : MGV_CS64);
+    static constexpr uint32_t kBytes   = kStages * kStage;
+    static constexpr uint32_t kAQi     = kBM * kCA / kThreads;    // A chunks per thread
+    static constexpr uint32_t kARStep  = kThreads / kCA;          // A rows between a thread's chunks
+    static constexpr uint32_t kWQi     = kBNW * kCW / kThreads;   // weight chunks per thread
+    static constexpr uint32_t kWSi     = (kWSc + kThreads - 1u) / kThreads;  // weight scale words per thread
+    static constexpr uint32_t kBySmem  = kMgVerifyMxf4SmemPerSm / (kBytes + kMgVerifyMxf4SmemReservedCta);
+    static constexpr uint32_t kMinCtas =
+        kBySmem < 1u ? 1u : (kBySmem < kMgVerifyMxf4MaxMinCtas ? kBySmem : kMgVerifyMxf4MaxMinCtas);
+
+    static_assert(kGKt == 2u || kGKt == 4u, "2 or 4 k-tiles per stage");
+    static_assert(kStage == kGKt * kPerKt, "stage == the section sum");
+    static_assert(kCA >= 4u && kCA <= 16u && kThreads % kCA == 0u && kARStep % 8u == 0u,
+                  "A chunk column / swizzle phase (row & 7) constant across a thread's chunks");
+    static_assert(kCW == 4u || kCW == 8u, "weight row = 4 / 8 chunks (swizzle (row >> 1) & 3 / row & 7)");
+    static_assert(kAQi * kThreads == kBM * kCA && kWQi * kThreads == kBNW * kCW && kWQi >= 1u, "loader coverage");
+    static_assert(kASc <= kThreads && kThreads % kGKt == 0u, "A scale chunks: <= 1 per thread; weight scale j const");
+    static_assert(kASOff % 128u == 0u && kWQOff % 128u == 0u && kWSOff % 128u == 0u && kStage % 128u == 0u,
+                  "sections / stages stay 128 B aligned");
+    static_assert(kStages >= 2u && kBytes <= kMgVerifyMxf4StaticSmemMax, "static SMEM <= 48 KiB (no opt-in)");
+    static_assert(kMinCtas >= 2u, ">= 2 CTAs / SM");
+    static_assert(kMinCtas * (kBytes + kMgVerifyMxf4SmemReservedCta) <= kMgVerifyMxf4SmemPerSm,
+                  "minBlocksPerMultiprocessor CTAs (+ 1 KiB reserved each) fit 100 KiB SMEM / SM (sm_12x)");
+    static_assert(kBytes >= 8u * 4u * kMgVerifyMxf4MaxRows, "the argmax epilogue reuses the ring: [4 warps][64] x 2");
+};
+#if MGV_CGKT == 2 && MGV_CS32 == 4 && MGV_CS64 == 3
+template <uint32_t kBM, uint32_t kBNW, uint32_t kTerms>
+constexpr bool ccfg_matches_header() {
+    using C = CCfg<kBM, kBNW, kTerms>;
+    return C::kGKt == kMgVerifyMxf4CtaGroupKt && C::kStage == mg_verify_mxf4_cta_stage_bytes(kBNW, kBM, kTerms) &&
+           C::kStages == mg_verify_mxf4_cta_stages(kBNW) && C::kBytes == mg_verify_mxf4_smem_bytes(kBNW, kBM, kTerms) &&
+           C::kMinCtas == mg_verify_mxf4_min_ctas(kBNW, kBM, kTerms);
+}
+static_assert(ccfg_matches_header<32u, 32u, 1u>() && ccfg_matches_header<32u, 32u, 2u>() &&
+                  ccfg_matches_header<64u, 32u, 1u>() && ccfg_matches_header<64u, 32u, 2u>() &&
+                  ccfg_matches_header<32u, 64u, 1u>() && ccfg_matches_header<32u, 64u, 2u>() &&
+                  ccfg_matches_header<64u, 64u, 1u>() && ccfg_matches_header<64u, 64u, 2u>(),
+              "CTA-ring tiles == mg_verify_mxf4.hpp arithmetic");
+// Audit: (BM, BNW, T): stage x stages = SMEM, min CTAs / SM.
+static_assert(CCfg<32u, 32u, 1u>::kStage == 4864u && CCfg<32u, 32u, 1u>::kBytes == 19456u &&
+                  CCfg<32u, 32u, 1u>::kMinCtas == 5u && CCfg<32u, 32u, 2u>::kStage == 7424u &&
+                  CCfg<32u, 32u, 2u>::kBytes == 29696u && CCfg<32u, 32u, 2u>::kMinCtas == 3u &&
+                  CCfg<64u, 32u, 1u>::kStage == 6912u && CCfg<64u, 32u, 1u>::kBytes == 27648u &&
+                  CCfg<64u, 32u, 1u>::kMinCtas == 3u && CCfg<64u, 32u, 2u>::kStage == 11520u &&
+                  CCfg<64u, 32u, 2u>::kBytes == 46080u && CCfg<64u, 32u, 2u>::kMinCtas == 2u &&
+                  CCfg<32u, 64u, 1u>::kStage == 7168u && CCfg<32u, 64u, 1u>::kBytes == 21504u &&
+                  CCfg<32u, 64u, 1u>::kMinCtas == 4u && CCfg<32u, 64u, 2u>::kStage == 9728u &&
+                  CCfg<32u, 64u, 2u>::kBytes == 29184u && CCfg<32u, 64u, 2u>::kMinCtas == 3u &&
+                  CCfg<64u, 64u, 1u>::kStage == 9216u && CCfg<64u, 64u, 1u>::kBytes == 27648u &&
+                  CCfg<64u, 64u, 1u>::kMinCtas == 3u && CCfg<64u, 64u, 2u>::kStage == 13824u &&
+                  CCfg<64u, 64u, 2u>::kBytes == 41472u && CCfg<64u, 64u, 2u>::kMinCtas == 2u,
+              "CTA-ring audit table");
+#endif
+
+// The configuration serving (BM, BNW, T): BM 16 => warp ring (WCfg), BM 32 / 64 => CTA ring (CCfg). std::conditional
+// only names the unused alternative (never instantiates its body).
+template <uint32_t kBM, uint32_t kBNW, uint32_t kTerms>
+using KCfg = std::conditional_t<kBM == 16u, WCfg<kBNW>, CCfg<kBM, kBNW, kTerms>>;
 
 
 // One weight segment of a launch (Store: up to 4 back-to-back segments; Swiglu: seg 0 = gate, seg 1 = up; Argmax: 1).
@@ -189,6 +292,18 @@ __device__ __forceinline__ uint32_t mgv_lds32(uint32_t saddr) {
     asm volatile("ld.shared.b32 %0, [%1];\n" : "=r"(v) : "r"(saddr));
     return v;
 }
+// kN consecutive 32-bit SMEM words (kN = 2 | 4; saddr aligned to 4 kN bytes) into w[0 .. kN).
+template <uint32_t kN>
+__device__ __forceinline__ void mgv_lds_words(uint32_t saddr, uint32_t* w) {
+    if constexpr (kN == 4u) {
+        asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];\n"
+                     : "=r"(w[0]), "=r"(w[1]), "=r"(w[2]), "=r"(w[3])
+                     : "r"(saddr));
+    } else {
+        static_assert(kN == 2u, "2 or 4 words");
+        asm volatile("ld.shared.v2.b32 {%0, %1}, [%2];\n" : "=r"(w[0]), "=r"(w[1]) : "r"(saddr));
+    }
+}
 // Read-only global loads of the quantized activations (ld.global.nc: L1-allocating, the scratch is produced by an
 // earlier kernel on the stream).
 __device__ __forceinline__ uint32_t mgv_ldg32(const uint8_t* p) { return __ldg(reinterpret_cast<const uint32_t*>(p)); }
@@ -236,27 +351,24 @@ __device__ __forceinline__ void mgv_wait() {
 // row lr at chunk slot c ^ (lr & 7)) + scale words [8 kNT rows][4]. One commit group per ring slot (empty groups keep
 // the count uniform); iteration g waits for group g (wait_group kStages - 2), __syncwarp publishes it to the warp and
 // retires the warp's reads of stage (g - 1) % kStages, which is then refilled with group g + kStages - 1.
-// A fragments / A scale words come straight from global memory (L1). Per element the MMA chain is k-tile ascending,
-// term 0 then term 1 — exactly mg_prefill_mxf4.cu.
+// A fragments / A scale words come straight from global memory (L1). (BM 16 only.)
+// BM 32 / 64 — CTA ring (CCfg; group g = k-tiles GKt g .. GKt g + GKt - 1): the whole CTA stages A (E2M1 rows [0, BM)
+// + the 64-word scale slot blocks) and the BNW weight rows of group g into ONE shared stage; wait_group + __syncthreads
+// publish it and retire stage (g - 1) % kStages. A fragments: ldmatrix .x4 (mg_prefill_mxf4.cu's fragment map).
+// Per element the MMA chain is k-tile ascending, term 0 then term 1 — exactly mg_prefill_mxf4.cu.
 // =====================================================================================================================
 template <uint32_t kBM, uint32_t kBNW, uint32_t kTerms, int kEpi, bool kF32>
-__launch_bounds__(kThreads, WCfg<kBNW>::kMinCtas)
+__launch_bounds__(kThreads, KCfg<kBM, kBNW, kTerms>::kMinCtas)
 __global__ void mg_verify_mxf4_kernel(MgvParams p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    using W                    = WCfg<kBNW>;
     constexpr uint32_t kMT     = kBM / 16u;
-    constexpr uint32_t kNT     = W::kNT;
-    constexpr uint32_t kRows   = W::kRows;
-    constexpr uint32_t kStages = W::kStages;
-    constexpr uint32_t kQi     = kRows * 8u / 32u;  // 16 B E2M1 chunks per lane per group (2 kNT)
-    constexpr uint32_t kSi     = kRows * 4u / 32u;  // 4 B scale words per lane per group (kNT)
+    constexpr uint32_t kNT     = kBNW / 32u;
     static_assert(kBM == 16u || kBM == 32u || kBM == 64u, "BM 16 / 32 / 64");
     static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
     static_assert(kEpi == kEpiStore || kEpi == kEpiSwiglu || kEpi == kEpiArgmax, "epilogue");
     static_assert(kEpi != kEpiSwiglu || kNT == 2u, "gate + up pair = 2 subtiles per warp");
     static_assert(kEpi != kEpiArgmax || !kF32, "argmax has no output dtype");
-    static_assert(kQi * 32u == kRows * 8u && kSi * 32u == kRows * 4u, "loader coverage");
-    __shared__ __align__(128) uint8_t smem[W::kBytes];
+    __shared__ __align__(128) uint8_t smem[KCfg<kBM, kBNW, kTerms>::kBytes];
 
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31u;
@@ -275,9 +387,30 @@ __global__ void mg_verify_mxf4_kernel(MgvParams p) {
     const uint32_t n  = sg.n;  // Swiglu: gate.n == up.n (host-checked)
     const uint32_t c0 = (bid - sg.cta0) * (kEpi == kEpiSwiglu ? kBNW / 2u : kBNW);  // output column base
     const uint32_t nk = p.k >> 6;
-    const uint32_t ng = (nk + 3u) >> 2;
     const uint64_t kh = p.k >> 1;  // weight E2M1 bytes per row
     const uint64_t kb = p.k >> 4;  // block-scale bytes per weight row (% 4 == 0)
+
+    float acc[kMT][kNT][4];
+#pragma unroll
+    for (uint32_t mt = 0u; mt < kMT; ++mt) {
+#pragma unroll
+        for (uint32_t nt = 0u; nt < kNT; ++nt) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) acc[mt][nt][e] = 0.0f;
+        }
+    }
+
+    if constexpr (kBM == 16u) {
+    // =================================================================================================================
+    // BM 16: per-warp weight ring, A from global (L1), no CTA barrier
+    // =================================================================================================================
+    using W                    = WCfg<kBNW>;
+    constexpr uint32_t kRows   = W::kRows;
+    constexpr uint32_t kStages = W::kStages;
+    constexpr uint32_t kQi     = kRows * 8u / 32u;  // 16 B E2M1 chunks per lane per group (2 kNT)
+    constexpr uint32_t kSi     = kRows * 4u / 32u;  // 4 B scale words per lane per group (kNT)
+    static_assert(W::kNT == kNT && kQi * 32u == kRows * 8u && kSi * 32u == kRows * 4u, "loader coverage");
+    const uint32_t ng = (nk + 3u) >> 2;
 
     // ---- per-warp weight producers (row lr of this warp -> weight row / matrix)
     const uint8_t* q_src[kQi];
@@ -360,16 +493,6 @@ __global__ void mg_verify_mxf4_kernel(MgvParams p) {
     const uint64_t       as_kt   = p.as_kt;
     const uint64_t       as_term = p.as_term;
 
-    float acc[kMT][kNT][4];
-#pragma unroll
-    for (uint32_t mt = 0u; mt < kMT; ++mt) {
-#pragma unroll
-        for (uint32_t nt = 0u; nt < kNT; ++nt) {
-#pragma unroll
-            for (uint32_t e = 0u; e < 4u; ++e) acc[mt][nt][e] = 0.0f;
-        }
-    }
-
 #pragma unroll
     for (uint32_t s = 0u; s + 1u < kStages; ++s) {
         if (s < ng) issue(s, s);
@@ -425,6 +548,187 @@ __global__ void mg_verify_mxf4_kernel(MgvParams p) {
         }
     }
     mgv_wait<0>();  // drain the trailing (empty) groups: nothing may be in flight at exit / before the ring reuse
+    } else {
+    // =================================================================================================================
+    // BM 32 / 64: CTA ring. Stage layout (CCfg): [A E2M1 BM x kRBA][A scales GKt T x 256][W E2M1 BNW x kRBW][W scales
+    // BNW x GKt words]. SMEM weight row br (consumed by warp br / kRows, warp-local row lr = br % kRows) is weight row
+    //   Store / Argmax: c0 + br;   Swiglu: c0 + (br / 16) * 8 + (br & 7) of gate ((br & 8) == 0) / up ((br & 8) != 0)
+    // (== the BM 16 warp-local map). A row r chunk c of a stage = global bytes [r * aq_row + g * kRBA + 16 c, + 16):
+    // k-tile g GKt + c / (2 T), term (c / 2) % T, half c & 1.
+    // =================================================================================================================
+    using C                     = CCfg<kBM, kBNW, kTerms>;
+    constexpr uint32_t kGKt     = C::kGKt;
+    constexpr uint32_t kStages  = C::kStages;
+    constexpr uint32_t kRBA     = C::kRBA;
+    constexpr uint32_t kRBW     = C::kRBW;
+    constexpr uint32_t kCRows   = C::kRows;
+    static_assert(kCRows == 8u * kNT, "warp rows");
+    const uint32_t ng = (nk + kGKt - 1u) / kGKt;
+
+    // ---- A E2M1 producer: thread chunk column ach (constant), rows arow0 + i kARStep (row & 7 constant).
+    const uint32_t       ach    = tid % C::kCA;
+    const uint32_t       arow0  = tid / C::kCA;
+    const uint32_t       akt    = ach / (2u * kTerms);  // k-tile of the chunk within the group
+    const uint8_t* const a_src  = p.aq + uint64_t(arow0) * p.aq_row + ach * 16u;
+    const uint64_t       a_step = uint64_t(C::kARStep) * p.aq_row;
+    const uint32_t       a_swz  = C::kCA >= 8u ? (arow0 & 7u) : ((arow0 >> 1) & 3u);
+    const uint32_t       a_dst  = arow0 * kRBA + ((ach ^ a_swz) << 4);
+    // ---- A scale producer: thread tid < kASc copies 16 B chunk (tid & 15) of slot block jt = tid / 16 (k-tile
+    //      jt / T, term jt % T) — the whole 64-word slot block (rows_padded >= 64 => always inside the s section).
+    const bool           as_on  = tid < C::kASc;
+    const uint32_t       as_j   = as_on ? (tid >> 4) / kTerms : 0u;
+    const uint32_t       as_t   = as_on ? (tid >> 4) % kTerms : 0u;
+    const uint8_t* const as_src = p.as + uint64_t(as_j) * p.as_kt + uint64_t(as_t) * p.as_term + (tid & 15u) * 16u;
+    const uint64_t       as_g   = uint64_t(kGKt) * p.as_kt;
+    // ---- weight producers (the SMEM row -> weight row map above)
+    const uint8_t* wq_src[C::kWQi];
+    uint32_t       wq_dst[C::kWQi];
+    bool           wq_ok[C::kWQi];
+    const uint32_t wch = tid % C::kCW;  // chunk column (constant across i)
+    const uint32_t wkt = wch >> 1;      // k-tile of the chunk within the group
+#pragma unroll
+    for (uint32_t i = 0u; i < C::kWQi; ++i) {
+        const uint32_t br = (tid + kThreads * i) / C::kCW;
+        uint32_t       grow;
+        const uint8_t* wb;
+        if constexpr (kEpi == kEpiSwiglu) {
+            grow = c0 + (br >> 4) * 8u + (br & 7u);
+            wb   = (br & 8u) != 0u ? p.seg[1].w : sg.w;
+        } else {
+            grow = c0 + br;
+            wb   = sg.w;
+        }
+        const uint32_t swz = C::kCW == 8u ? (br & 7u) : ((br >> 1) & 3u);
+        wq_ok[i]           = grow < n;
+        wq_src[i]          = wb + (wq_ok[i] ? uint64_t(grow) * kh : 0u) + wch * 16u;
+        wq_dst[i]          = C::kWQOff + br * kRBW + ((wch ^ swz) << 4);
+    }
+    const uint8_t* ws_src[C::kWSi];
+    bool           ws_ok[C::kWSi];
+    const uint32_t wsj = tid % kGKt;  // scale word (k-tile) within the group (constant across i)
+#pragma unroll
+    for (uint32_t i = 0u; i < C::kWSi; ++i) {
+        const uint32_t idx = tid + kThreads * i;
+        const uint32_t br  = (idx < C::kWSc ? idx : 0u) / kGKt;
+        uint32_t       grow;
+        const uint8_t* sbp;
+        if constexpr (kEpi == kEpiSwiglu) {
+            grow = c0 + (br >> 4) * 8u + (br & 7u);
+            sbp  = (br & 8u) != 0u ? p.seg[1].sb : sg.sb;
+        } else {
+            grow = c0 + br;
+            sbp  = sg.sb;
+        }
+        ws_ok[i]  = idx < C::kWSc && grow < n;
+        ws_src[i] = sbp + (grow < n ? uint64_t(grow) * kb : 0u) + wsj * 4u;
+    }
+
+    const uint32_t s_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    // By-value captures only (LOCAL 0). Chunks past nk / past n are zero-filled from a valid base address.
+    auto issue = [=](uint32_t g, uint32_t stage) {
+        const uint32_t sb  = s_base + stage * C::kStage;
+        const uint32_t kt0 = g * kGKt;
+        {
+            const bool     live = kt0 + akt < nk;
+            const uint64_t go   = live ? uint64_t(g) * kRBA : 0u;
+#pragma unroll
+            for (uint32_t i = 0u; i < C::kAQi; ++i) {
+                mgv_cp16_cg(sb + a_dst + i * (C::kARStep * kRBA), a_src + uint64_t(i) * a_step + go, live ? 16u : 0u);
+            }
+        }
+        if (as_on) {
+            const bool live = kt0 + as_j < nk;
+            mgv_cp16_cg(sb + C::kASOff + tid * 16u, as_src + (live ? uint64_t(g) * as_g : 0u), live ? 16u : 0u);
+        }
+        {
+            const bool kt_live = kt0 + wkt < nk;
+#pragma unroll
+            for (uint32_t i = 0u; i < C::kWQi; ++i) {
+                const bool live = wq_ok[i] && kt_live;
+                mgv_cp16_cg(sb + wq_dst[i], wq_src[i] + (live ? uint64_t(g) * kRBW : 0u), live ? 16u : 0u);
+            }
+        }
+        {
+            const bool kt_live = kt0 + wsj < nk;
+#pragma unroll
+            for (uint32_t i = 0u; i < C::kWSi; ++i) {
+                const uint32_t idx = tid + kThreads * i;
+                if (idx < C::kWSc) {
+                    const bool live = ws_ok[i] && kt_live;
+                    mgv_cp4_ca(sb + C::kWSOff + idx * 4u, ws_src[i] + (live ? uint64_t(g) * (kGKt * 4u) : 0u),
+                               live ? 4u : 0u);
+                }
+            }
+        }
+    };
+
+    // ---- consumers (every 8-row group starts at a multiple of 8 => the swizzle of row base + r8 depends on r8 only).
+    const uint32_t q8  = lane >> 3;
+    const uint32_t r8  = lane & 7u;
+    // B: ldmatrix matrix q8 = subtile (kNT == 2 ? q8 >> 1 : 0) at half q8 & 1 (x2: lanes 16..31 unused); k-tile j of
+    // the stage = chunk 2 j + half at slot (2 j + half) ^ swz(r8) = (2 j) ^ (half ^ swz(r8)).
+    const uint32_t b_ld = C::kWQOff + (wn * kCRows + (kNT == 2u ? (q8 >> 1) * 8u : 0u) + r8) * kRBW;
+    const uint32_t b_x  = (q8 & 1u) ^ (C::kCW == 8u ? r8 : ((r8 >> 1) & 3u));
+    // B scales: word j of SMEM row wn kRows + nt * 8 + gid.
+    const uint32_t b_sc = C::kWSOff + (wn * kCRows + gid) * (kGKt * 4u);
+    // A (mg_prefill_mxf4.cu map): matrices 0 / 1 = rows +0..7 / +8..15 at half 0, 2 / 3 = same rows at half 1; the
+    // (k-tile j, term t) 32 B = chunks 2 (j T + t) + half at slot (2 (j T + t)) ^ (half ^ swz(r8)).
+    const uint32_t a_ld = (((q8 & 1u) << 3) + r8) * kRBA;
+    const uint32_t a_x  = (q8 >> 1) ^ (C::kCA >= 8u ? r8 : ((r8 >> 1) & 3u));
+    // A scales: rows gid + 8 (tig & 1) + 16 mt = slot words (2 gid + (tig & 1)) * 4 + mt of block (j T + t).
+    const uint32_t a_sc = C::kASOff + (((gid << 1) | (tig & 1u)) * 4u) * 4u;
+
+#pragma unroll
+    for (uint32_t s = 0u; s + 1u < kStages; ++s) {
+        if (s < ng) issue(s, s);
+        mgv_commit();
+    }
+    uint32_t rd = 0u;
+    uint32_t wr = kStages - 1u;
+#pragma unroll 1
+    for (uint32_t g = 0u; g < ng; ++g) {
+        mgv_wait<int(kStages) - 2>();  // group g landed (this thread's copies)
+        __syncthreads();               // ... and every thread's; slot wr (group g - 1) fully consumed by every warp
+        const uint32_t sb = s_base + rd * C::kStage;
+        rd                = (rd + 1u == kStages) ? 0u : rd + 1u;
+        if (g + kStages - 1u < ng) issue(g + kStages - 1u, wr);
+        mgv_commit();
+        wr = (wr + 1u == kStages) ? 0u : wr + 1u;
+
+#pragma unroll
+        for (uint32_t j = 0u; j < kGKt; ++j) {
+            const uint32_t kt = g * kGKt + j;
+            if (kt < nk) {
+                uint32_t       bf[2u * kNT];
+                const uint32_t baddr = sb + b_ld + (((2u * j) ^ b_x) << 4);
+                if constexpr (kNT == 2u) {
+                    mgv_ldsm4(baddr, bf);
+                } else {
+                    mgv_ldsm2(baddr, bf);
+                }
+                uint32_t sbw[kNT];
+#pragma unroll
+                for (uint32_t nt = 0u; nt < kNT; ++nt) sbw[nt] = mgv_lds32(sb + b_sc + nt * (8u * kGKt * 4u) + j * 4u);
+#pragma unroll
+                for (uint32_t t = 0u; t < kTerms; ++t) {
+                    const uint32_t jt = j * kTerms + t;
+                    uint32_t       saw[kMT];
+                    mgv_lds_words<kMT>(sb + a_sc + jt * 256u, saw);
+#pragma unroll
+                    for (uint32_t mt = 0u; mt < kMT; ++mt) {
+                        uint32_t af[4];
+                        mgv_ldsm4(sb + a_ld + mt * (16u * kRBA) + (((2u * jt) ^ a_x) << 4), af);
+#pragma unroll
+                        for (uint32_t nt = 0u; nt < kNT; ++nt) {
+                            mgv_mma(acc[mt][nt], af, bf[2u * nt], bf[2u * nt + 1u], saw[mt], sbw[nt]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    mgv_wait<0>();  // drain the trailing (empty) groups: nothing may be in flight at exit / before the ring reuse
+    }
 
 
     // ---- Epilogues: acc[mt][nt][2 h + e] = D[row mt * 16 + 8 h + gid][subtile wn * kNT + nt, col 2 tig + e].
