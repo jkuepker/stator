@@ -32,10 +32,8 @@ namespace stator {
 
 namespace format {
 
-// Overflow-safe `offset + bytes <= limit` (never forms offset + bytes).
-constexpr bool range_within(uint64_t offset, uint64_t bytes, uint64_t limit) noexcept {
-    return offset <= limit && bytes <= limit - offset;
-}
+// Overflow-safe `offset + bytes <= limit` (never forms offset + bytes); shared with armature::format.
+using armature::format::range_within;
 
 } // namespace format
 

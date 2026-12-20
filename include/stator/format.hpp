@@ -8,8 +8,14 @@
 //   [json_meta_offset .. +json_meta_bytes]   UTF-8 JSON metadata
 //   [data_offset .. +data_bytes]             WIRED slab   (16 KiB aligned; tensors 128 B aligned)
 //   [unwired_data_offset .. +unwired_bytes]  UNWIRED slab (v2 only; 16 KiB aligned; after wired slab)
+//
+// The frozen 4096 B header / 256 B tensor descriptor / 192 B dims block, wire constants, quant ids and
+// layout / tensor flag bits are defined ONCE in `armature::format` (third_party/armature) and re-exported
+// here under the historical stator:: names. Byte-layout proofs live in armature/format.hpp.
 
 #include "stator/types.hpp"
+
+#include "armature/format.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +25,7 @@ namespace stator {
 
 static_assert(sizeof(ModelFamily) == 2, "ModelFamily occupies header bytes 18..19");
 
+// STATOR01 numbering (DYNAMO01 differs for values >= 4): 4 = deepseek_v41, 5 = muse_glimmer.
 enum class TokenizerKind : uint8_t {
     Unknown              = 0,
     InklingTiktokenO200k = 1,
@@ -28,155 +35,58 @@ enum class TokenizerKind : uint8_t {
     MuseGlimmerHfJson    = 5,
 };
 
-inline constexpr char     kStatorMagic[8]        = {'S', 'T', 'A', 'T', 'O', 'R', '0', '1'};
-inline constexpr char     kDynamoMagic[8]        = {'D', 'Y', 'N', 'A', 'M', 'O', '0', '1'};
-inline constexpr uint32_t kFormatVersionV1       = 1;
-inline constexpr uint32_t kFormatVersionV2       = 2;
-inline constexpr uint64_t kHeaderBytes           = 4096;
-inline constexpr uint64_t kTensorDescBytes       = 256;
-inline constexpr uint64_t kPageAlign             = 16384; // 16 KiB page/O_DIRECT super-alignment
-inline constexpr uint64_t kTensorAlign           = 128;   // 128 B CUDA/MMA alignment
-inline constexpr size_t   kNameMax               = 128;
+using armature::format::kStatorMagic;
+using armature::format::kDynamoMagic;
+using armature::format::kFormatVersionV1;
+using armature::format::kFormatVersionV2;
+using armature::format::kHeaderBytes;
+using armature::format::kTensorDescBytes;
+using armature::format::kPageAlign;
+using armature::format::kTensorAlign;
+using armature::format::kNameMax;
 
-enum class QuantKind : uint16_t {
-    None           = 0,
-    NVFP4_G16      = 1,
-    MXFP8_G32      = 2,
-    P12_Lossless   = 3,
-    FP8_PerRow     = 4,
-    FP8_HeadScreen = 5,
-    NVFP4_AWQ_GPTQ = 6,
-    Affine4_G64    = 7,
-    Affine8_G64    = 8,
-    EXL3_MCG_K2    = 9,
-    EXL3_MCG_K3    = 10,
-    FP8_Block128   = 11,
-    FP8_Embedding  = 12,
-    EXL3_V3_MUL1   = 13,
-};
+// STATOR01 quant ids (raw u16 in StatorTensorDesc::quant_kind; 0..13).
+using QuantKind = armature::format::StatorQuantKind;
 
 enum TensorLayoutFlags : uint8_t {
-    kLayoutRowMajor                = 0,
-    kLayoutTransposed              = 1u << 0,
-    kLayoutDeinterleavedGU         = 1u << 1,
-    kLayoutP12PlaneAB              = 1u << 2,
-    kLayoutNaxTileSwizzled         = 1u << 3,
-    kLayoutCutlassNvfp4ScaleSwizzle = 1u << 4, // SM120/SM121 CUTLASS SfAtom block-16 scale layout
-    kLayoutFp8Block128ColMajorScale = 1u << 5, // Coalesced K-block scale_inv layout
+    kLayoutRowMajor                 = armature::format::kLayoutRowMajor,
+    kLayoutTransposed               = armature::format::kLayoutTransposed,
+    kLayoutDeinterleavedGU          = armature::format::kLayoutDeinterleavedGU,
+    kLayoutP12PlaneAB               = armature::format::kLayoutP12PlaneAB,
+    kLayoutNaxTileSwizzled          = armature::format::kLayoutNaxTileSwizzled,
+    kLayoutCutlassNvfp4ScaleSwizzle = armature::format::kLayoutStatorCutlassNvfp4Swizzle, // SM120/SM121 SfAtom block-16
+    kLayoutFp8Block128ColMajorScale = armature::format::kLayoutStatorFp8Block128ColMajor, // coalesced K-block scale_inv
 };
 
 enum TensorFlags : uint32_t {
-    kTensorNone      = 0,
-    kTensorUnwired   = 1u << 0,
-    kTensorMtpModule = 1u << 1,
+    kTensorNone      = armature::format::kTensorNone,
+    kTensorUnwired   = armature::format::kTensorUnwired,
+    kTensorMtpModule = armature::format::kTensorMtpModule,
 };
 
-#pragma pack(push, 1)
+using StatorModelDims  = armature::format::BundleModelDims;
+using StatorHeader     = armature::format::BundleHeader;
+using StatorTensorDesc = armature::format::BundleTensorDesc;
 
-struct StatorModelDims {
-    uint32_t vocab_size_padded;
-    uint32_t vocab_size_real;
-    uint32_t hidden_size;
-    uint32_t num_layers;
-    uint32_t core_start;
-    uint32_t core_end;
-    uint32_t num_passes;
-    uint32_t num_q_heads;
-    uint32_t num_kv_heads;
-    uint32_t head_dim;
-    uint32_t d_rel;
-    uint32_t rel_extent;
-    uint32_t sliding_window;
-    uint32_t sconv_kernel;
-    uint32_t attn_res_block_size;
-    uint32_t num_experts;
-    uint32_t top_k_experts;
-    uint32_t intermediate_size;
-    uint32_t gate_rank;
-    uint32_t local_layer_mask;
-    uint32_t nvfp4_layer_mask;
-    uint32_t mxfp8_layer_mask;
-    uint32_t dspark_num_layers;
-    uint32_t dspark_intermediate;
-    uint32_t dspark_markov_rank;
-    uint32_t dspark_local_mask;
-    uint32_t dspark_tap_visits[4];
-    float    rms_norm_eps;
-    float    qk_l2_clip;
-    float    rel_l2_clip;
-    float    log_scaling_n_floor;
-    float    log_scaling_alpha;
-    float    mlp_gate_softcap;
-    float    mlp_up_softcap;
-    float    route_scale;
-    float    final_logit_softcap;
-    float    dspark_rope_theta;
-    uint32_t reserved[8];
-};
-
-struct StatorHeader {
-    char            magic[8];            //   0 "STATOR01" or "DYNAMO01"
-    uint32_t        format_version;      //   8 1 | 2
-    uint32_t        header_size;         //  12 4096
-    uint8_t         weight_tier;         //  16
-    uint8_t         draft_tier;          //  17
-    uint16_t        model_family;        //  18 ModelFamily
-    uint32_t        flags;               //  20
-    uint32_t        num_tensors;         //  24
-    uint32_t        tensor_desc_size;    //  28 256
-    uint64_t        table_offset;        //  32
-    uint64_t        table_bytes;         //  40
-    uint64_t        json_meta_offset;    //  48
-    uint64_t        json_meta_bytes;     //  56
-    uint64_t        data_offset;         //  64
-    uint64_t        data_bytes;          //  72
-    uint64_t        total_file_bytes;    //  80
-    uint8_t         model_fp_blake3[32]; //  88
-    uint8_t         source_sha256[32];   // 120
-    StatorModelDims dims;                // 152..343
-    uint64_t        unwired_data_offset; // 344
-    uint64_t        unwired_data_bytes;  // 352
-    uint8_t         tokenizer_kind;      // 360
-    uint8_t         v2_reserved[7];      // 361
-    uint8_t         padding[4096 - 368]; // 368..4095
-};
-
-static_assert(sizeof(StatorModelDims) == 192,                     "dims frozen");
-static_assert(sizeof(StatorHeader) == 4096,                       "header frozen at 4096 B");
-static_assert(sizeof(StatorHeader) == kHeaderBytes,               "header frozen at 4096 B");
-static_assert(offsetof(StatorHeader, format_version)      ==   8, "layout check");
-static_assert(offsetof(StatorHeader, model_family)        ==  18, "layout check");
-static_assert(offsetof(StatorHeader, data_offset)         ==  64, "layout check");
-static_assert(offsetof(StatorHeader, dims)                == 152, "layout check");
-static_assert(offsetof(StatorHeader, unwired_data_offset) == 344, "layout check");
-static_assert(offsetof(StatorHeader, tokenizer_kind)      == 360, "layout check");
-static_assert(offsetof(StatorHeader, padding)             == 368, "layout check");
-
-struct StatorTensorDesc {
-    char     name[kNameMax]; //   0
-    uint16_t dtype;          // 128
-    uint16_t quant_kind;     // 130
-    uint8_t  ndim;           // 132
-    uint8_t  layout_flags;   // 133
-    uint16_t group_size;     // 134
-    uint64_t shape[4];       // 136
-    uint64_t data_offset;    // 168
-    uint64_t byte_length;    // 176
-    uint64_t aux_offset;     // 184
-    uint64_t aux_bytes;      // 192
-    float    scalar_scale;   // 200
-    uint32_t tensor_flags;   // 204
-    uint64_t checksum_xxh64; // 208
-    uint8_t  reserved[40];   // 216
-};
-static_assert(sizeof(StatorTensorDesc) == 256,                  "descriptor frozen");
-static_assert(sizeof(StatorTensorDesc) == kTensorDescBytes,     "descriptor frozen");
-static_assert(offsetof(StatorTensorDesc, dtype)        == 128,  "layout check");
-static_assert(offsetof(StatorTensorDesc, data_offset)  == 168,  "layout check");
-static_assert(offsetof(StatorTensorDesc, scalar_scale) == 200,  "layout check");
-static_assert(offsetof(StatorTensorDesc, tensor_flags) == 204,  "layout check");
-
-#pragma pack(pop)
+// Wire-compat proofs: numeric values that stator code and existing bundles depend on.
+static_assert(static_cast<uint16_t>(QuantKind::None) == 0 && static_cast<uint16_t>(QuantKind::NVFP4_G16) == 1 &&
+              static_cast<uint16_t>(QuantKind::MXFP8_G32) == 2 && static_cast<uint16_t>(QuantKind::P12_Lossless) == 3 &&
+              static_cast<uint16_t>(QuantKind::FP8_PerRow) == 4 && static_cast<uint16_t>(QuantKind::FP8_HeadScreen) == 5 &&
+              static_cast<uint16_t>(QuantKind::NVFP4_AWQ_GPTQ) == 6 && static_cast<uint16_t>(QuantKind::Affine4_G64) == 7 &&
+              static_cast<uint16_t>(QuantKind::Affine8_G64) == 8 && static_cast<uint16_t>(QuantKind::EXL3_MCG_K2) == 9 &&
+              static_cast<uint16_t>(QuantKind::EXL3_MCG_K3) == 10 && static_cast<uint16_t>(QuantKind::FP8_Block128) == 11 &&
+              static_cast<uint16_t>(QuantKind::FP8_Embedding) == 12 && static_cast<uint16_t>(QuantKind::EXL3_V3_MUL1) == 13,
+              "QuantKind wire values frozen");
+static_assert(kLayoutRowMajor == 0 && kLayoutTransposed == (1u << 0) && kLayoutDeinterleavedGU == (1u << 1) &&
+              kLayoutP12PlaneAB == (1u << 2) && kLayoutNaxTileSwizzled == (1u << 3) &&
+              kLayoutCutlassNvfp4ScaleSwizzle == (1u << 4) && kLayoutFp8Block128ColMajorScale == (1u << 5),
+              "layout flag bits frozen");
+static_assert(kTensorNone == 0 && kTensorUnwired == (1u << 0) && kTensorMtpModule == (1u << 1),
+              "tensor flag bits frozen");
+static_assert(sizeof(StatorModelDims) == 192, "dims frozen");
+static_assert(sizeof(StatorHeader) == 4096 && sizeof(StatorHeader) == kHeaderBytes, "header frozen at 4096 B");
+static_assert(sizeof(StatorTensorDesc) == 256 && sizeof(StatorTensorDesc) == kTensorDescBytes,
+              "descriptor frozen at 256 B");
 
 struct BundleInfo {
     std::string   path;

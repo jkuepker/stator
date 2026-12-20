@@ -78,7 +78,7 @@ endif()
 stator_add_module(stator_cuda src/cuda DEPS stator_cuda_libs)
 
 stator_add_module(stator_format src/format
-    DEPS stator_cuda
+    DEPS stator_cuda armature::format
     PRIVATE_DEPS stator::SIMDJSON)
 
 stator_add_module(stator_kernels_common src/kernels DEPS stator_cuda)

@@ -25,7 +25,7 @@ namespace {
 
 using format::range_within;
 
-constexpr uint64_t kMaxJsonMetaBytes   = 64ULL << 20;  // sanity cap on the metadata read (64 MiB)
+using armature::format::kMaxJsonMetaBytes;  // sanity cap on the metadata read (64 MiB)
 [[maybe_unused]] constexpr uint64_t kHostGuardThreshold = 256ULL << 20;  // host-resident wired slab OOM guard
 
 volatile uint8_t g_prefault_sink = 0;
