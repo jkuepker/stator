@@ -41,11 +41,17 @@
 //                                        (p0 + p1) add.rn reduction after ONE end-of-kernel CTA barrier)
 //   cfg 2: BN  8, 1 (N) x 4 (K) warps   (groups g == wk (mod 4); fixed ((p0 + p1) + p2) + p3 add.rn reduction)
 //   The paired gate + up kernel supports all three (BN = output columns per CTA; each warp streams gate AND up rows).
-//   Auto (-1): occupancy-aware makespan model per call shape (waves = ceil(CTAs / (SMs x resident CTAs per SM of the
-//   config, cudaOccupancyMaxActiveBlocksPerMultiprocessor, cached)); cost = waves x (weight bytes per CTA + activation
-//   bytes per CTA / 4) — the activation re-reads hit L1 / L2); the drafter's small-N projections (kp N = 1664, TP = 2
-//   q|k|v N = 3072) get the K-split configs so all 48 SMs stream weights. The micro-benchmark of test_mg_dflash_mxf4
-//   sweeps every config for recalibration. cfg 0 is BITWISE equal to
+//   Auto (-1, mg_df_mxf4_auto_cfg; Wave G3c GB10 recalibration):
+//     T = 1 (the drafter body): cfg 2 iff ceil(n_cols / 32) >= 2 x SMs (n_cols >= 3072 on 48 SMs), else cfg 0. On GB10
+//       the time is set by how many independent per-warp weight streams keep the LPDDR5X queue full, so cfg 2 (4x the
+//       CTAs of cfg 0) wins every shape whose cfg 0 grid already gives each SM >= 2 CTAs: q|k|v (TP = 2: 3072, on the
+//       boundary), o_proj / down (6656), gate/up (pair, TP = 2: 9984) take cfg 2; kp (1664: 52 cfg 0 CTAs on 48 SMs) is
+//       the one shape where cfg 0 leads (cfg 2 sweep: -0.9 .. -6.0 % vs the old model on the big shapes).
+//     T = 2 (the <= 16-row ingest chunks: fc, k|v; not re-swept): the occupancy-aware makespan model per call shape
+//       (waves = ceil(CTAs / (SMs x resident CTAs per SM of the config, cudaOccupancyMaxActiveBlocksPerMultiprocessor,
+//       cached)); cost = waves x (weight bytes per CTA + activation bytes per CTA / 4) — the activation re-reads hit
+//       L1 / L2).
+//   The micro-benchmark of test_mg_dflash_mxf4 sweeps every config for recalibration. cfg 0 is BITWISE equal to
 //   mg_nvfp4_prefill_mxf4_gemm on the same quantized rows (same per-element k-tile-ascending, term 0 then term 1 MMA
 //   chain and the same epilogue); cfgs 1 / 2 differ only in the fixed K-split summation order (deterministic).
 //   Epilogue (all kernels): y[r, n] = mul.rn(mul.rn(acc, s_row[r]), w.scalar_scale) (acc * s_row exact: power of 2).
@@ -282,7 +288,8 @@ inline bool mg_df_mxf4_x_eligible(const uint16_t* x_bf16, uint32_t k, uint32_t l
            lx % 8u == 0u && (reinterpret_cast<uintptr_t>(x_bf16) & 15u) == 0u;
 }
 // Tile config the automatic selection picks for `n_cols` output columns of width k with `terms` activation terms
-// (paired: columns per weight of gate / up; never 0 when paired).
+// (paired: columns per weight of gate / up). T = 1: 2 iff ceil(n_cols / 32) >= 2 x SMs, else 0 (Wave G3c rule; k / paired
+// unused); T = 2: the occupancy-aware makespan model (header comment above).
 uint32_t mg_df_mxf4_auto_cfg(uint32_t n_cols, uint32_t k, uint32_t terms, bool paired) noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------------

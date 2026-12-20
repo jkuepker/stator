@@ -8,6 +8,9 @@
 //     MgTreeMetaDev layout + image
 //   * comb64 v1 (R = 64 / 45) and the Wave G3b v2 slot layout (R = 31: #2 i0..7, continuations i0..3, #3 i0..2; accept
 //     through a continuation; v1 when off / at R = 16 / 64; duplicates re-allocated), STATOR_MG_COMB31_V2 flags
+//   * Wave G5b hybrid_v2 (R = 31: no / echo-only grafts == comb31_v2 bit for bit; graft => core #2 i0..5 +
+//     continuations i0..2 + 6 graft nodes, accept through the graft; depth cap 15 + tail refill; k = 10 chain extension;
+//     comb64 v1 at R = 16 / 64; invalid arguments), STATOR_MG_HYBRID_TREE_V2 flags
 //   * greedy acceptance: full main-chain hit (n_emit k + 1), reject -> alternate hit, reject -> alternate miss, stop
 //     token in the middle of the chain / on an alternate, remaining (max_tokens) truncation, remaining 0, commit image
 //   * mg_tree_key_range / mg_tree_ancestor_at spot checks, rollback flag
@@ -362,6 +365,133 @@ void cpu_build_tests() {
                "comb64 v2 duplicates skipped without burning a slot (#4 i0, deep #2 i8 / i9 fill in)");
     }
     {
+        // Wave G5b hybrid_v2 (comb31_v2 core + <= 6 graft nodes + comb31_v2 tail) at R = 31, k = 15.
+        int32_t draft[kMgTreeMaxDraft] = {};
+        int32_t a1[kMgTreeMaxDraft]    = {};
+        int32_t a2[kMgTreeMaxDraft]    = {};
+        int32_t a3[kMgTreeMaxDraft]    = {};
+        for (uint32_t i = 0; i < kMgTreeMaxDraft; ++i) {
+            draft[i] = int32_t(1000 + i);
+            a1[i]    = int32_t(2000 + i);
+            a2[i]    = int32_t(3000 + i);
+            a3[i]    = int32_t(4000 + i);
+        }
+        auto same = [](const MgSpecTree& x, const MgSpecTree& y) {
+            return x.n_nodes == y.n_nodes && x.k == y.k && x.n_alt == y.n_alt && x.max_depth == y.max_depth &&
+                   std::memcmp(&x.meta, &y.meta, sizeof(MgTreeMetaDev)) == 0 &&
+                   std::memcmp(x.parent, y.parent, sizeof(x.parent)) == 0 &&
+                   std::memcmp(x.alt_of, y.alt_of, sizeof(x.alt_of)) == 0 &&
+                   std::memcmp(x.prob, y.prob, sizeof(x.prob)) == 0;
+        };
+        auto topo_ok = [](const MgSpecTree& t) {
+            bool ok = true;
+            for (uint32_t c = 1; ok && c < t.n_nodes; ++c) {
+                ok = t.parent[c] >= 0 && t.parent[c] < int32_t(c) && t.depth[c] == t.depth[t.parent[c]] + 1 &&
+                     t.depth[c] <= 15 && t.ancestor_mask[c] == (t.ancestor_mask[t.parent[c]] | (1ull << c));
+                for (uint32_t d = 1; ok && d < c; ++d) ok = !(t.parent[d] == t.parent[c] && t.ids[d] == t.ids[c]);
+            }
+            return ok;
+        };
+        mg::MgTreeBuildOptions o;
+        o.max_nodes = 31u;
+        o.comb31_v2 = 1;
+        MgSpecTree ref{};
+        const bool ref_ok = mg::mg_tree_build_comb64(5, draft, kMgTreeMaxDraft, a1, a2, a3, 3000, &ref, o).ok();
+        mg::MgTreeBuildOptions oh = o;
+        oh.comb31_v2              = 0;  // ignored by hybrid_v2 (always the v2 layout)
+
+        // (a) no grafts / grafts that only echo existing nodes => comb31_v2 bit for bit
+        MgSpecTree   h0{}, he{};
+        const Status s0   = mg::mg_tree_build_hybrid_v2(5, draft, kMgTreeMaxDraft, a1, a2, a3, nullptr, 0, 3000, &h0, oh);
+        const int32_t echo[3] = {a1[0], draft[1], 999999};  // #2 i0 (16) -> its continuation (22) -> out of vocab: stop
+        const mg::MgSuffixGraft ge[3] = {{0, draft, 6}, {0, echo, 3}, {16, draft, 3}};  // 3rd: match_depth > k, skipped
+        const Status se = mg::mg_tree_build_hybrid_v2(5, draft, kMgTreeMaxDraft, a1, a2, a3, ge, 3, 3000, &he, oh);
+        report(ref_ok && s0.ok() && se.ok() && same(h0, ref) && same(he, ref),
+               "hybrid_v2 R = 31: n_grafts 0 / echo-only grafts == comb31_v2 bit for bit (opt.comb31_v2 ignored)");
+
+        // (b) graft below chain node 2 (shared prefix draft[0], draft[1]): core 16..24, 6 graft nodes 25..30
+        const int32_t gid[10] = {draft[0], draft[1], 5000, 5001, 5002, 5003, 5004, 5005, 5006, 5007};
+        const mg::MgSuffixGraft gb[1] = {{0, gid, 10}};
+        MgSpecTree   hb{};
+        const Status sb = mg::mg_tree_build_hybrid_v2(5, draft, kMgTreeMaxDraft, a1, a2, a3, gb, 1, 3000, &hb, o);
+        bool ok = sb.ok() && hb.n_nodes == 31u && hb.k == 15u && hb.max_depth == 15u && hb.n_alt == 15u && topo_ok(hb);
+        for (uint32_t i = 0; ok && i < kMgTreeMaxDraft; ++i) ok = hb.parent[i + 1u] == int32_t(i) && hb.ids[i + 1u] == draft[i];
+        for (uint32_t i = 0; ok && i < 6u; ++i)  // 16 .. 21: #2 hedges at depths 1 .. 6
+            ok = hb.parent[16u + i] == int32_t(i) && hb.ids[16u + i] == a1[i] && hb.alt_of[16u + i] == int32_t(i);
+        for (uint32_t i = 0; ok && i < 3u; ++i)  // 22 .. 24: draft[i + 1] below the #2 hedge i
+            ok = hb.parent[22u + i] == int32_t(16u + i) && hb.ids[22u + i] == draft[i + 1u] && hb.alt_of[22u + i] == -1;
+        for (uint32_t j = 0; ok && j < 6u; ++j)  // 25 .. 30: grafts 5000 .. 5005 (5006 / 5007 over the 6-node budget)
+            ok = hb.ids[25u + j] == 5000 + int32_t(j) && hb.parent[25u + j] == (j == 0u ? 2 : int32_t(24u + j)) &&
+                 hb.depth[25u + j] == int32_t(3u + j) && hb.alt_of[25u + j] == -1 && hb.prob[25u + j] == 1.0f;
+        report(ok, "hybrid_v2 R = 31 graft: chain, #2 i0..5 @16, continuations i0..2 @22, 6 graft nodes @25 (budget 6)");
+        int32_t tgt[kMgTreeMaxNodes] = {};
+        for (uint32_t c = 0; c < kMgTreeMaxNodes; ++c) tgt[c] = -9;
+        tgt[0] = draft[0];
+        tgt[1] = draft[1];
+        tgt[2] = 5000;
+        for (uint32_t j = 0; j < 5u; ++j) tgt[25u + j] = 5001 + int32_t(j);
+        tgt[30] = 77;
+        MgTreeAccept   acc;
+        const uint32_t ne = mg::mg_tree_accept_greedy(hb, tgt, 100, &acc, nullptr, 0);
+        report(ne == 9u && acc.path_nodes[3] == 25 && acc.path_nodes[8] == 30 && acc.out_ids[2] == 5000 &&
+                   acc.out_ids[8] == 77,
+               "hybrid_v2 accept: chain 2 -> graft 25 .. 30 -> bonus = 9 tokens (comb31_v2 stops after 3)");
+
+        // (c) depth cap 15 binds before the 6-node budget; the tail refills the 3 unused slots (#2 i6 / i7, cont i3)
+        const int32_t gd[10] = {7000, 7001, 7002, 7003, 7004, 7005, 7006, 7007, 7008, 7009};
+        const mg::MgSuffixGraft gc[1] = {{12, gd, 10}};
+        MgSpecTree   hc{};
+        const Status sc = mg::mg_tree_build_hybrid_v2(5, draft, kMgTreeMaxDraft, a1, a2, a3, gc, 1, 3000, &hc, o);
+        report(sc.ok() && hc.n_nodes == 31u && hc.k == 15u && topo_ok(hc) && hc.ids[25] == 7000 && hc.parent[25] == 12 &&
+                   hc.ids[27] == 7002 && hc.depth[27] == 15 && hc.ids[28] == a1[6] && hc.parent[28] == 6 &&
+                   hc.ids[29] == a1[7] && hc.ids[30] == draft[4] && hc.parent[30] == 19,
+               "hybrid_v2 graft depth <= 15 (3 nodes), tail #2 i6 / i7 + continuation below core #2 i3");
+        int32_t                  short_draft[10] = {};
+        for (uint32_t i = 0; i < 10u; ++i) short_draft[i] = draft[i];
+        mg::MgTreeBuildOptions o40 = o;
+        o40.max_nodes              = 40u;
+        const mg::MgSuffixGraft gs[1] = {{10, gd, 10}};  // past the end of a 10-token chain: depths 11 .. 15 only
+        MgSpecTree   hs{};
+        const Status ss = mg::mg_tree_build_hybrid_v2(5, short_draft, 10, a1, a2, a3, gs, 1, 3000, &hs, o40);
+        uint32_t     n_graft = 0;
+        for (uint32_t c = 1; c < hs.n_nodes; ++c) n_graft += (hs.ids[c] >= 7000 && hs.ids[c] < 7010) ? 1u : 0u;
+        report(ss.ok() && n_graft == 5u && hs.k == 15u && hs.max_depth == 15u && hs.n_alt == hs.n_nodes - 16u &&
+                   topo_ok(hs),
+               "hybrid_v2 k = 10: graft extends the chain to depth 15 (5 nodes), k == max_depth == 15");
+
+        // (d) outside [17, 63] => comb64 (v1) bit for bit, grafts ignored
+        bool edge = true;
+        for (uint32_t cap : {16u, 64u}) {
+            mg::MgTreeBuildOptions oc = o;
+            oc.max_nodes              = cap;
+            MgSpecTree x{}, y{};
+            edge = edge && mg::mg_tree_build_hybrid_v2(5, draft, kMgTreeMaxDraft, a1, a2, a3, gb, 1, 3000, &x, oc).ok() &&
+                   mg::mg_tree_build_comb64(5, draft, kMgTreeMaxDraft, a1, a2, a3, 3000, &y, oc).ok() && same(x, y);
+        }
+        report(edge, "hybrid_v2 at R = 16 / 64 == comb64 v1 (grafts ignored)");
+
+        // (e) invalid arguments => InvalidArgument, out untouched
+        MgSpecTree u{};
+        u.n_nodes = 77u;
+        const mg::MgSuffixGraft g5[5] = {gb[0], gb[0], gb[0], gb[0], gb[0]};
+        mg::MgTreeBuildOptions  o65 = o;
+        o65.max_nodes               = 65u;
+        auto inv = [&](const Status& s) { return s.code == ErrorCode::InvalidArgument; };
+        bool rej = inv(mg::mg_tree_build_hybrid_v2(5, draft, kMgTreeMaxDraft, a1, a2, a3, g5, 5, 3000, &u, o)) &&
+                   inv(mg::mg_tree_build_hybrid_v2(5, draft, kMgTreeMaxDraft, a1, a2, a3, nullptr, 1, 3000, &u, o)) &&
+                   inv(mg::mg_tree_build_hybrid_v2(5, draft, 16, a1, a2, a3, gb, 1, 3000, &u, o)) &&
+                   inv(mg::mg_tree_build_hybrid_v2(5, nullptr, 3, a1, a2, a3, gb, 1, 3000, &u, o)) &&
+                   inv(mg::mg_tree_build_hybrid_v2(5, draft, kMgTreeMaxDraft, a1, a2, a3, gb, 1, 3000, &u, o65)) &&
+                   inv(mg::mg_tree_build_hybrid_v2(-1, draft, kMgTreeMaxDraft, a1, a2, a3, gb, 1, 3000, &u, o)) &&
+                   inv(mg::mg_tree_build_hybrid_v2(5, draft, kMgTreeMaxDraft, a1, a2, a3, gb, 1, -1, &u, o)) &&
+                   inv(mg::mg_tree_build_hybrid_v2(5, draft, 3, a1, a2, a3, gb, 1, INT32_MAX - 14, &u, o)) &&
+                   inv(mg::mg_tree_build_hybrid_v2(5, draft, kMgTreeMaxDraft, a1, a2, a3, gb, 1, 3000, nullptr, o)) &&
+                   u.n_nodes == 77u;
+        rej = rej && mg::mg_tree_build_hybrid_v2(5, draft, 3, a1, a2, a3, gb, 1, INT32_MAX - 15, &u, o).ok() &&
+              mg::mg_tree_build_hybrid_v2(5, draft, 3, a1, a2, a3, nullptr, 0, INT32_MAX - 3, &u, o).ok();
+        report(rej, "hybrid_v2 invalid arguments rejected (out untouched); hist_pos + 15 fits with grafts");
+    }
+    {
         int32_t draft[6]  = {1, 2, 3, 4, 5, 6};
         int32_t none[6]   = {-1, -1, -1, -1, -1, -1};
         MgSpecTree   a{}, b{};
@@ -559,6 +689,29 @@ void cpu_helper_tests() {
     report(v2_def_off && v2_zero_off && v2_opt_in && v2_kill0 && v2_killed && mg::mg_comb31_v2_latched() == latched &&
                mg::MgTreeBuildOptions{}.comb31_v2 < 0,
            "comb64 v2 default OFF, STATOR_MG_COMB31_V2=1 opt-in, STATOR_NO_MG_COMB31_V2=1 kill switch wins, latched once");
+
+    ::unsetenv(mg::kMgHybridTreeV2Env);
+    ::unsetenv(mg::kMgNoHybridTreeV2Env);
+    ::unsetenv(mg::kMgHybridTreeEnv);
+    const bool h2_def_off = !mg::mg_hybrid_tree_v2_enabled();
+    ::setenv(mg::kMgHybridTreeEnv, "1", 1);  // hybrid64's opt-in does not enable hybrid_v2 (and vice versa)
+    const bool h2_indep = !mg::mg_hybrid_tree_v2_enabled();
+    ::unsetenv(mg::kMgHybridTreeEnv);
+    ::setenv(mg::kMgHybridTreeV2Env, "0", 1);
+    const bool h2_zero_off = !mg::mg_hybrid_tree_v2_enabled();
+    ::setenv(mg::kMgHybridTreeV2Env, "1", 1);
+    const bool h2_opt_in = mg::mg_hybrid_tree_v2_enabled() && !mg::mg_hybrid_tree_enabled();
+    ::setenv(mg::kMgNoHybridTreeV2Env, "0", 1);
+    const bool h2_kill0 = mg::mg_hybrid_tree_v2_enabled();
+    ::setenv(mg::kMgNoHybridTreeV2Env, "1", 1);
+    const bool h2_killed = !mg::mg_hybrid_tree_v2_enabled();
+    ::unsetenv(mg::kMgHybridTreeV2Env);
+    ::unsetenv(mg::kMgNoHybridTreeV2Env);
+    report(h2_def_off && h2_indep && h2_zero_off && h2_opt_in && h2_kill0 && h2_killed &&
+               std::strcmp(mg::kMgHybridTreeV2Env, "STATOR_MG_HYBRID_TREE_V2") == 0 &&
+               std::strcmp(mg::kMgNoHybridTreeV2Env, "STATOR_NO_MG_HYBRID_TREE_V2") == 0,
+           "hybrid_v2 default OFF, STATOR_MG_HYBRID_TREE_V2=1 opt-in (independent of STATOR_MG_HYBRID_TREE), "
+           "STATOR_NO_MG_HYBRID_TREE_V2=1 kill switch wins");
 }
 
 // =====================================================================================================================
