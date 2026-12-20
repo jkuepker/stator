@@ -6,6 +6,8 @@
 //     duplicate (== draft) / negative / out-of-vocab alternates dropped, probability filter + R budget (top
 //     probability kept, numbered by chain index), MgDFlashProposal overload, invalid arguments (out untouched),
 //     MgTreeMetaDev layout + image
+//   * comb64 v1 (R = 64 / 45) and the Wave G3b v2 slot layout (R = 31: #2 i0..7, continuations i0..3, #3 i0..2; accept
+//     through a continuation; v1 when off / at R = 16 / 64; duplicates re-allocated), STATOR_MG_COMB31_V2 flags
 //   * greedy acceptance: full main-chain hit (n_emit k + 1), reject -> alternate hit, reject -> alternate miss, stop
 //     token in the middle of the chain / on an alternate, remaining (max_tokens) truncation, remaining 0, commit image
 //   * mg_tree_key_range / mg_tree_ancestor_at spot checks, rollback flag
@@ -262,6 +264,7 @@ void cpu_build_tests() {
         report(ok, "comb64 k = 15: 64 nodes (chain, #2 @16, continuations @31, #3 @45, #4 @60..63), topological");
         mg::MgTreeBuildOptions o;
         o.max_nodes     = 45u;
+        o.comb31_v2     = 0;  // v1 layout regardless of STATOR_MG_COMB31_V2
         const Status s2 = mg::mg_tree_build_comb64(5, draft, kMgTreeMaxDraft, a1, a2, a3, 3000, &t, o);
         const bool   ok2 = s2.ok() && t.n_nodes == 45u && t.ids[44] == draft[14] && t.parent[44] == 29;
         o.max_nodes     = 65u;
@@ -273,6 +276,90 @@ void cpu_build_tests() {
                               ErrorCode::InvalidArgument &&
                           u.n_nodes == 77u;
         report(ok2 && rej, "comb64 R = 45 budget (no #3 / #4), max_nodes 65 / null draft rejected, out untouched");
+    }
+    {
+        // Wave G3b comb64 v2 slot layout (opt.comb31_v2 = 1) at R = 31, k = 15.
+        int32_t draft[kMgTreeMaxDraft] = {};
+        int32_t a1[kMgTreeMaxDraft]    = {};
+        int32_t a2[kMgTreeMaxDraft]    = {};
+        int32_t a3[kMgTreeMaxDraft]    = {};
+        for (uint32_t i = 0; i < kMgTreeMaxDraft; ++i) {
+            draft[i] = int32_t(1000 + i);
+            a1[i]    = int32_t(2000 + i);
+            a2[i]    = int32_t(3000 + i);
+            a3[i]    = int32_t(4000 + i);
+        }
+        mg::MgTreeBuildOptions o;
+        o.max_nodes = 31u;
+        o.comb31_v2 = 1;
+        MgSpecTree   t{};
+        const Status s  = mg::mg_tree_build_comb64(5, draft, kMgTreeMaxDraft, a1, a2, a3, 3000, &t, o);
+        bool         ok = s.ok() && t.n_nodes == 31u && t.k == 15u && t.max_depth == 15u && t.n_alt == 15u;
+        for (uint32_t i = 0; ok && i < kMgTreeMaxDraft; ++i)
+            ok = t.parent[i + 1u] == int32_t(i) && t.ids[i + 1u] == draft[i];
+        for (uint32_t i = 0; ok && i < 8u; ++i)  // nodes 16 .. 23: #2 hedges at depths 1 .. 8
+            ok = t.parent[16u + i] == int32_t(i) && t.ids[16u + i] == a1[i] && t.alt_of[16u + i] == int32_t(i) &&
+                 t.depth[16u + i] == int32_t(i + 1u) && t.pos[16u + i] == 3000 + int32_t(i + 1u);
+        for (uint32_t i = 0; ok && i < 4u; ++i)  // nodes 24 .. 27: draft[i + 1] below the #2 hedge i
+            ok = t.parent[24u + i] == int32_t(16u + i) && t.ids[24u + i] == draft[i + 1u] && t.alt_of[24u + i] == -1 &&
+                 t.depth[24u + i] == int32_t(i + 2u) &&
+                 t.ancestor_mask[24u + i] == (t.ancestor_mask[16u + i] | (1ull << (24u + i)));
+        for (uint32_t i = 0; ok && i < 3u; ++i)  // nodes 28 .. 30: #3 hedges at depths 1 .. 3
+            ok = t.parent[28u + i] == int32_t(i) && t.ids[28u + i] == a2[i] && t.alt_of[28u + i] == int32_t(i);
+        for (uint32_t c = 1; ok && c < t.n_nodes; ++c) {
+            ok = t.parent[c] >= 0 && t.parent[c] < int32_t(c) && t.depth[c] == t.depth[t.parent[c]] + 1 &&
+                 t.depth[c] <= 15;
+            for (uint32_t d = 1; ok && d < c; ++d) ok = !(t.parent[d] == t.parent[c] && t.ids[d] == t.ids[c]);
+        }
+        ok = ok && t.meta.n_nodes == 31 && t.meta.node_pos[31] == -1 && t.meta.ids[24] == draft[1];
+        report(ok, "comb64 v2 R = 31: chain, #2 i0..7 @16, #2 -> #1 continuations i0..3 @24, #3 i0..2 @28, topological");
+
+        // Reject at depth 1 -> #2 hit -> its continuation hits -> bonus: 3 tokens (v1 at R = 31 stops after 2).
+        int32_t tgt[kMgTreeMaxNodes] = {};
+        for (uint32_t c = 0; c < kMgTreeMaxNodes; ++c) tgt[c] = -9;
+        tgt[0]  = a1[0];
+        tgt[16] = draft[1];
+        tgt[24] = 77;
+        MgTreeAccept   acc;
+        const uint32_t ne = mg::mg_tree_accept_greedy(t, tgt, 100, &acc, nullptr, 0);
+        report(ne == 3u && acc.path_nodes[1] == 16 && acc.path_nodes[2] == 24 && acc.out_ids[0] == a1[0] &&
+                   acc.out_ids[1] == draft[1] && acc.out_ids[2] == 77,
+               "comb64 v2 accept: anchor -> #2 (16) -> continuation (24) -> bonus = 3 tokens");
+
+        // Flag off / out of range => v1 bit for bit.
+        mg::MgTreeBuildOptions off = o;
+        off.comb31_v2              = 0;
+        MgSpecTree v1{};
+        const bool v1_ok = mg::mg_tree_build_comb64(5, draft, kMgTreeMaxDraft, a1, a2, a3, 3000, &v1, off).ok() &&
+                           v1.n_nodes == 31u && v1.ids[16] == a1[0] && v1.ids[30] == a1[14] && v1.parent[30] == 14;
+        bool same64 = true, same16 = true;
+        for (uint32_t cap : {16u, 64u}) {
+            mg::MgTreeBuildOptions on = o, of = o;
+            on.max_nodes = of.max_nodes = cap;
+            of.comb31_v2                = 0;
+            MgSpecTree x{}, y{};
+            const bool b = mg::mg_tree_build_comb64(5, draft, kMgTreeMaxDraft, a1, a2, a3, 3000, &x, on).ok() &&
+                           mg::mg_tree_build_comb64(5, draft, kMgTreeMaxDraft, a1, a2, a3, 3000, &y, of).ok() &&
+                           x.n_nodes == y.n_nodes && std::memcmp(&x.meta, &y.meta, sizeof(MgTreeMetaDev)) == 0 &&
+                           std::memcmp(x.alt_of, y.alt_of, sizeof(x.alt_of)) == 0;
+            (cap == 64u ? same64 : same16) = b;
+        }
+        report(v1_ok && same64 && same16, "comb64 v2 off => v1 (#2 i0..14 @16..30); v2 on at R = 16 / 64 == v1");
+
+        // Duplicates: #2 == draft at i0 (no hedge, no continuation), #3 == #2 at i1 => slots go to the next candidates.
+        int32_t d1[kMgTreeMaxDraft] = {};
+        int32_t d2[kMgTreeMaxDraft] = {};
+        std::memcpy(d1, a1, sizeof(d1));
+        std::memcpy(d2, a2, sizeof(d2));
+        d1[0] = draft[0];
+        d2[1] = a1[1];
+        MgSpecTree   u{};
+        const Status su = mg::mg_tree_build_comb64(5, draft, kMgTreeMaxDraft, d1, d2, a3, 3000, &u, o);
+        // 16 .. 22 #2 i1..7, 23 .. 25 continuations i1..3, 26 #3 i0, 27 #3 i2, 28 #4 i0, 29 / 30 #2 i8 / i9
+        report(su.ok() && u.n_nodes == 31u && u.ids[16] == a1[1] && u.parent[23] == 16 && u.ids[23] == draft[2] &&
+                   u.ids[26] == a2[0] && u.ids[27] == a2[2] && u.ids[28] == a3[0] && u.parent[28] == 0 &&
+                   u.ids[29] == a1[8] && u.ids[30] == a1[9],
+               "comb64 v2 duplicates skipped without burning a slot (#4 i0, deep #2 i8 / i9 fill in)");
     }
     {
         int32_t draft[6]  = {1, 2, 3, 4, 5, 6};
@@ -454,6 +541,24 @@ void cpu_helper_tests() {
     ::unsetenv(mg::kMgNoSmartTreeEnv);
     report(def_off && opt_in && killed,
            "smart tree default OFF, STATOR_MG_SMART_TREE=1 opt-in, STATOR_NO_MG_SMART_TREE=1 kill switch wins");
+
+    const bool latched = mg::mg_comb31_v2_latched();
+    ::unsetenv(mg::kMgComb31V2Env);
+    ::unsetenv(mg::kMgNoComb31V2Env);
+    const bool v2_def_off = !mg::mg_comb31_v2_enabled();
+    ::setenv(mg::kMgComb31V2Env, "0", 1);
+    const bool v2_zero_off = !mg::mg_comb31_v2_enabled();
+    ::setenv(mg::kMgComb31V2Env, "1", 1);
+    const bool v2_opt_in = mg::mg_comb31_v2_enabled();
+    ::setenv(mg::kMgNoComb31V2Env, "0", 1);
+    const bool v2_kill0 = mg::mg_comb31_v2_enabled();
+    ::setenv(mg::kMgNoComb31V2Env, "1", 1);
+    const bool v2_killed = !mg::mg_comb31_v2_enabled();
+    ::unsetenv(mg::kMgComb31V2Env);
+    ::unsetenv(mg::kMgNoComb31V2Env);
+    report(v2_def_off && v2_zero_off && v2_opt_in && v2_kill0 && v2_killed && mg::mg_comb31_v2_latched() == latched &&
+               mg::MgTreeBuildOptions{}.comb31_v2 < 0,
+           "comb64 v2 default OFF, STATOR_MG_COMB31_V2=1 opt-in, STATOR_NO_MG_COMB31_V2=1 kill switch wins, latched once");
 }
 
 // =====================================================================================================================

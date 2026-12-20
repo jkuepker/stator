@@ -34,6 +34,12 @@
 //      comb == 64 nodes; invalid inputs rejected with *out untouched
 //   T11 T = 0 greedy equivalence on comb64 trees whose #2 hedges / depth-2 continuations / #3 / #4 hedges partially
 //      follow the prefix-hash oracle: emits EXACTLY the plain AR greedy sequence, path_nodes[j] >= j
+//   T12 .. T15 chain64 / hybrid64 builders, greedy equivalence, hybrid flags
+//   T16 comb64 v2 slot layout (Wave G3b, opt.comb31_v2 forced on): exact R = 31 layout (#2 i0..7, continuations i0..3,
+//      #3 i0..2), budgets 17 .. 63, random k 0..15 / R 17..64 / invalid / duplicate / null tiers == an independent
+//      priority model (P1 .. P8), every comb invariant, v1 bit for bit when forced off or R outside [17, 63], the tree at
+//      R is a prefix of the tree at 63, T = 0 greedy equivalence on v2 trees (T16b)
+//   T17 comb64 v2 flags: default OFF, opt-in STATOR_MG_COMB31_V2, kill switch STATOR_NO_MG_COMB31_V2 wins, latched once
 // GPU properties (skipped with exit 77 when no CUDA device and every CPU property passed; min(trials, 24) each):
 //   G1 mg_swa_attn_tree_exact (random builder / comb64 / general trees up to 64 rows, padding rows, ring wrap at
 //      hist ~2048 / ~4096, window 2048 / small windows with ring_cap > window / window 0, split on / off, G 1..16) == BITWISE the
@@ -1041,6 +1047,7 @@ bool t10_comb_shapes() {
         mg::MgTreeBuildOptions opt;
         opt.vocab     = 5000;
         opt.max_nodes = cap;
+        opt.comb31_v2 = 0;  // v1 layout regardless of STATOR_MG_COMB31_V2 (T16 covers v2)
         MgSpecTree   t{};
         const Status s    = mg::mg_tree_build_comb64(7, draft, k, p1, p2, p3, hst, &t, opt);
         const auto   want = comb_model(7, draft, k, p1, p2, p3, opt.vocab, cap);
@@ -1132,6 +1139,7 @@ bool t10_comb64(const BIn& in, std::string* why) {
     mg::MgTreeBuildOptions opt;
     opt.vocab     = vocab;
     opt.max_nodes = cap;
+    opt.comb31_v2 = 0;  // v1 layout regardless of STATOR_MG_COMB31_V2 (T16 covers v2)
     const int32_t anchor = int32_t(r.below(vocab));
 
     MgSpecTree   t{};
@@ -1171,8 +1179,9 @@ bool t10_comb64(const BIn& in, std::string* why) {
     return true;
 }
 
-// ---- T11: T = 0 greedy equivalence on comb64 trees (prefix-hash oracle of T3)
-bool t11_comb_greedy(const GreedyIn& in, std::string* why) {
+// ---- T11: T = 0 greedy equivalence on comb64 trees (prefix-hash oracle of T3); v2 => the Wave G3b slot layout at
+// R in [17, 63] (T16b), v1 otherwise.
+bool comb_greedy(const GreedyIn& in, std::string* why, bool v2) {
     prop::Rng r(in.seed);
     Oracle    o;
     o.salt                  = r.next_u64();
@@ -1246,10 +1255,12 @@ bool t11_comb_greedy(const GreedyIn& in, std::string* why) {
             }
             hd = o.step(hd, draft[i]);
         }
-        static const uint32_t kR[] = {64u, 60u, 45u, 31u, 16u};
+        static const uint32_t kR[]   = {64u, 60u, 45u, 31u, 16u};
+        static const uint32_t kRv2[] = {17u, 20u, 24u, 31u, 31u, 40u, 63u, 64u};
         mg::MgTreeBuildOptions opt;
         opt.vocab     = uint32_t(o.vocab);
-        opt.max_nodes = std::max<uint32_t>(1u + k, kR[r.below(5)]);
+        opt.max_nodes = std::max<uint32_t>(1u + k, v2 ? kRv2[r.below(8)] : kR[r.below(5)]);
+        opt.comb31_v2 = v2 ? int8_t(1) : int8_t(0);
         MgSpecTree   t{};
         const Status s = mg::mg_tree_build_comb64(sp.back(), draft, k, r.chance(1, 8) ? nullptr : a1,
                                                   r.chance(1, 8) ? nullptr : a2, r.chance(1, 8) ? nullptr : a3, hist,
@@ -1284,6 +1295,360 @@ bool t11_comb_greedy(const GreedyIn& in, std::string* why) {
         return *why = "comb64 decode diverges from AR greedy at token " + std::to_string(i), false;
     }
     return true;
+}
+
+bool t11_comb_greedy(const GreedyIn& in, std::string* why) { return comb_greedy(in, why, false); }
+
+bool check_tree_common(const MgSpecTree& t, int32_t hist, uint32_t max_nodes, std::string* why);  // T12 section
+
+// ---------------------------------------------------------------------------------------------------------------------
+// T16 comb64 v2 slot layout (Wave G3b, STATOR_MG_COMB31_V2) / T17 its flags
+// ---------------------------------------------------------------------------------------------------------------------
+// Independent priority model: the v2 candidate sequence written out tier by tier (P1 .. P8), each candidate tried once
+// in order, skipped when invalid / a duplicate sibling / (continuation) its #2 hedge was not placed, until cap.
+std::vector<CombNode> comb_v2_model(int32_t anchor, const int32_t* draft, uint32_t k, const int32_t* a1,
+                                    const int32_t* a2, const int32_t* a3, uint32_t vocab, uint32_t cap) {
+    if (cap < 17u || cap > 63u) return comb_model(anchor, draft, k, a1, a2, a3, vocab, cap);  // v1 outside [17, 63]
+    std::vector<CombNode> v;
+    v.push_back({-1, anchor, -1});
+    for (uint32_t i = 0; i < k; ++i) v.push_back({int32_t(i), draft[i], -1});
+    auto valid = [&](int32_t id) { return id >= 0 && uint32_t(id) < vocab; };
+    auto dup   = [&](int32_t p, int32_t id) {
+        for (size_t c = 1; c < v.size(); ++c)
+            if (v[c].parent == p && v[c].id == id) return true;
+        return false;
+    };
+    std::vector<int32_t> hedge2(kMgTreeMaxDraft, -1);
+    auto hedge = [&](const int32_t* a, uint32_t lo, uint32_t hi, bool is2) {
+        if (a == nullptr) return;
+        for (uint32_t i = lo; i < hi && i < k; ++i) {
+            if (v.size() >= cap || !valid(a[i]) || dup(int32_t(i), a[i])) continue;
+            if (is2) hedge2[i] = int32_t(v.size());
+            v.push_back({int32_t(i), a[i], int32_t(i)});
+        }
+    };
+    auto cont = [&](uint32_t lo, uint32_t hi) {
+        for (uint32_t i = lo; i < hi && i + 1u < k; ++i)
+            if (v.size() < cap && hedge2[i] >= 0) v.push_back({hedge2[i], draft[i + 1u], -1});
+    };
+    hedge(a1, 0u, 8u, true);    // P1
+    cont(0u, 4u);               // P2
+    hedge(a2, 0u, 3u, false);   // P3
+    hedge(a3, 0u, 1u, false);   // P4
+    hedge(a1, 8u, 15u, true);   // P5
+    cont(4u, 15u);              // P6
+    hedge(a2, 3u, 15u, false);  // P7
+    hedge(a3, 1u, 15u, false);  // P8
+    return v;
+}
+
+// Field-wise tree equality (no memcmp of the whole struct: padding bytes are unspecified).
+bool same_tree(const MgSpecTree& a, const MgSpecTree& b) {
+    return a.n_nodes == b.n_nodes && a.k == b.k && a.n_alt == b.n_alt && a.hist_pos == b.hist_pos &&
+           a.max_depth == b.max_depth && std::memcmp(a.ids, b.ids, sizeof(a.ids)) == 0 &&
+           std::memcmp(a.parent, b.parent, sizeof(a.parent)) == 0 && std::memcmp(a.depth, b.depth, sizeof(a.depth)) == 0 &&
+           std::memcmp(a.pos, b.pos, sizeof(a.pos)) == 0 &&
+           std::memcmp(a.ancestor_mask, b.ancestor_mask, sizeof(a.ancestor_mask)) == 0 &&
+           std::memcmp(a.alt_of, b.alt_of, sizeof(a.alt_of)) == 0 && std::memcmp(a.prob, b.prob, sizeof(a.prob)) == 0 &&
+           std::memcmp(&a.meta, &b.meta, sizeof(MgTreeMetaDev)) == 0;
+}
+
+// Deterministic v2 shapes: the exact R = 31 layout, R = 17 / 20 / 24 / 32 / 63, v1 fall-through at 16 / 64 and with the
+// flag forced off, duplicate / invalid candidates re-allocating their slot, acceptance through a continuation / #3.
+bool t16_comb_v2_shapes() {
+    int32_t draft[kMgTreeMaxDraft] = {};
+    int32_t a1[kMgTreeMaxDraft]    = {};
+    int32_t a2[kMgTreeMaxDraft]    = {};
+    int32_t a3[kMgTreeMaxDraft]    = {};
+    for (uint32_t i = 0; i < kMgTreeMaxDraft; ++i) {
+        draft[i] = int32_t(1000 + i);
+        a1[i]    = int32_t(2000 + i);
+        a2[i]    = int32_t(3000 + i);
+        a3[i]    = int32_t(4000 + i);
+    }
+    constexpr uint32_t k   = kMgTreeMaxDraft;
+    constexpr int32_t  hst = 555;
+    bool               ok  = true;
+    std::string        why;
+    auto build = [&](const int32_t* d, uint32_t kk, const int32_t* p1, const int32_t* p2, const int32_t* p3, uint32_t cap,
+                     int8_t v2) {
+        mg::MgTreeBuildOptions opt;
+        opt.vocab     = 5000;
+        opt.max_nodes = cap;
+        opt.comb31_v2 = v2;
+        MgSpecTree t{};
+        if (!mg::mg_tree_build_comb64(9, d, kk, p1, p2, p3, hst, &t, opt).ok()) t.n_nodes = 0u;
+        return t;
+    };
+    auto shape = [&](const char* name, const int32_t* p1, const int32_t* p2, const int32_t* p3, uint32_t cap,
+                     uint32_t want_n) {
+        const MgSpecTree t    = build(draft, k, p1, p2, p3, cap, 1);
+        const auto       want = comb_v2_model(9, draft, k, p1, p2, p3, 5000u, cap);
+        const bool       good = t.n_nodes == want_n && check_comb(t, want, k, hst, &why);
+        if (!good) std::printf("  comb v2 %s: n %u (want %u) %s\n", name, t.n_nodes, want_n, why.c_str());
+        ok = ok && good;
+        return t;
+    };
+
+    // ---- R = 31: 16 .. 23 #2 (i 0..7), 24 .. 27 continuations (parents 16..19), 28 .. 30 #3 (i 0..2)
+    const MgSpecTree t31 = shape("R=31", a1, a2, a3, 31u, 31u);
+    for (uint32_t i = 0; ok && i < 8u; ++i)
+        ok = t31.parent[16u + i] == int32_t(i) && t31.ids[16u + i] == a1[i] && t31.alt_of[16u + i] == int32_t(i) &&
+             t31.depth[16u + i] == int32_t(i + 1u);
+    for (uint32_t i = 0; ok && i < 4u; ++i)
+        ok = t31.parent[24u + i] == int32_t(16u + i) && t31.ids[24u + i] == draft[i + 1u] &&
+             t31.alt_of[24u + i] == -1 && t31.depth[24u + i] == int32_t(i + 2u);
+    for (uint32_t i = 0; ok && i < 3u; ++i)
+        ok = t31.parent[28u + i] == int32_t(i) && t31.ids[28u + i] == a2[i] && t31.alt_of[28u + i] == int32_t(i);
+    for (uint32_t c = 16u; ok && c < 31u; ++c) ok = t31.depth[c] <= 8;  // no deep #2 hedge (depth 9 .. 15) at R = 31
+    if (!ok) std::printf("  comb v2 R=31 exact layout\n");
+
+    // ---- smaller / larger budgets (k = 15): 17 => #2 i0; 20 => #2 i0..3; 24 => #2 i0..7; 28 => + continuations i0..3;
+    // 31 => + #3 i0..2; 32 => + #4 i0; 33 => + deep #2 i8; 63 => (below; #4 i3 .. 14 do not fit)
+    const MgSpecTree t17 = shape("R=17", a1, a2, a3, 17u, 17u);
+    ok = ok && t17.parent[16] == 0 && t17.ids[16] == a1[0];
+    const MgSpecTree t20 = shape("R=20", a1, a2, a3, 20u, 20u);
+    ok = ok && t20.ids[19] == a1[3] && t20.parent[19] == 3;
+    const MgSpecTree t24 = shape("R=24", a1, a2, a3, 24u, 24u);
+    ok = ok && t24.ids[23] == a1[7] && t24.parent[23] == 7;
+    const MgSpecTree t28 = shape("R=28", a1, a2, a3, 28u, 28u);
+    ok = ok && t28.ids[27] == draft[4] && t28.parent[27] == 19;
+    const MgSpecTree t32 = shape("R=32", a1, a2, a3, 32u, 32u);
+    ok = ok && t32.ids[31] == a3[0] && t32.parent[31] == 0 && t32.alt_of[31] == 0;
+    const MgSpecTree t33 = shape("R=33", a1, a2, a3, 33u, 33u);
+    ok = ok && t33.ids[32] == a1[8] && t33.parent[32] == 8;
+    const MgSpecTree t63 = shape("R=63", a1, a2, a3, 63u, 63u);
+    // R = 63: 16 .. 31 = P1 .. P4, 32 .. 38 = #2 i8..14, 39 .. 48 = continuations i4..13, 49 .. 60 = #3 i3..14,
+    // 61 / 62 = #4 i1 / i2
+    ok = ok && t63.ids[31] == a3[0] && t63.ids[32] == a1[8] && t63.parent[32] == 8 && t63.ids[38] == a1[14] &&
+         t63.parent[39] == 20 && t63.ids[39] == draft[5] && t63.parent[48] == 37 && t63.ids[48] == draft[14] &&
+         t63.ids[49] == a2[3] && t63.ids[60] == a2[14] && t63.ids[61] == a3[1] && t63.ids[62] == a3[2] &&
+         t63.parent[62] == 2;
+    if (!ok) std::printf("  comb v2 budgets 17 .. 63\n");
+
+    // ---- v1 fall-through: R = 16 / 64 with v2 on, and every R with v2 forced off == the v1 build (and its model)
+    static const uint32_t kCaps[] = {16u, 17u, 24u, 31u, 45u, 63u, 64u};
+    for (uint32_t cap : kCaps) {
+        const MgSpecTree off = build(draft, k, a1, a2, a3, cap, 0);
+        const bool       v1  = off.n_nodes == cap &&
+                        check_comb(off, comb_model(9, draft, k, a1, a2, a3, 5000u, cap), k, hst, &why);
+        const bool edge = (cap != 16u && cap != 64u) || same_tree(off, build(draft, k, a1, a2, a3, cap, 1));
+        if (!v1 || !edge) std::printf("  comb v2 off / out-of-range R=%u != v1 %s\n", cap, why.c_str());
+        ok = ok && v1 && edge;
+    }
+
+    // ---- null tiers / small k
+    shape("null #2 (no continuations)", nullptr, a2, a3, 31u, 31u);  // #3 i0..2, #4 i0, #3 i3..13 => 16 + 15 = 31
+    shape("null #3", a1, nullptr, a3, 31u, 31u);
+    shape("all tiers null", nullptr, nullptr, nullptr, 31u, 16u);
+    {
+        const MgSpecTree s3 = build(draft, 3u, a1, a2, a3, 31u, 1);  // k = 3: 3 + 2 + 3 + 3 = 11 off-chain nodes
+        const bool       g  = s3.n_nodes == 15u &&
+                       check_comb(s3, comb_v2_model(9, draft, 3u, a1, a2, a3, 5000u, 31u), 3u, hst, &why) &&
+                       s3.ids[7] == draft[1] && s3.parent[7] == 4 && s3.ids[9] == a2[0] && s3.ids[12] == a3[0] &&
+                       s3.ids[13] == a3[1] && s3.ids[14] == a3[2];
+        if (!g) std::printf("  comb v2 k = 3 %s\n", why.c_str());
+        ok = ok && g;
+        const MgSpecTree s0 = build(draft, 0u, a1, a2, a3, 17u, 1);  // k = 0: anchor only
+        ok                  = ok && s0.n_nodes == 1u && s0.k == 0u && s0.n_alt == 0u;
+    }
+
+    // ---- duplicates / invalid: #2 == draft at i0 (no hedge, no continuation), #3 == #2 at i1, #3 out of vocab at i2,
+    // #4 == draft at i0 => the freed slots go to the next tiers (#4 i0 skipped, deep #2 i8 .. i11 fill R = 31)
+    int32_t d1[kMgTreeMaxDraft] = {};
+    int32_t d2[kMgTreeMaxDraft] = {};
+    int32_t d3[kMgTreeMaxDraft] = {};
+    std::memcpy(d1, a1, sizeof(d1));
+    std::memcpy(d2, a2, sizeof(d2));
+    std::memcpy(d3, a3, sizeof(d3));
+    d1[0]                = draft[0];
+    d2[1]                = a1[1];
+    d2[2]                = 999999;
+    d3[0]                = draft[0];
+    const MgSpecTree dup = shape("duplicates / invalid ids", d1, d2, d3, 31u, 31u);
+    // P1: #2 i1..7 (16..22); P2: continuations i1..3 (23..25); P3: #3 i0 (26); P4: #4 i0 dup; P5: #2 i8..11 (27..30)
+    ok = ok && dup.ids[16] == a1[1] && dup.parent[23] == 16 && dup.ids[23] == draft[2] && dup.ids[26] == a2[0] &&
+         dup.parent[26] == 0 && dup.ids[27] == a1[8] && dup.ids[30] == a1[11];
+    for (uint32_t c = 1u; ok && c < dup.n_nodes; ++c) ok = !(dup.parent[c] == 0 && dup.ids[c] == draft[0] && c != 1u);
+    if (!ok) std::printf("  comb v2 duplicates layout\n");
+
+    // ---- acceptance through #2 i0 -> continuation (node 16 -> 24) and through #3 i0 (node 28), R = 31
+    int32_t tgt[kMgTreeMaxNodes] = {};
+    for (uint32_t c = 0; c < kMgTreeMaxNodes; ++c) tgt[c] = -9;
+    tgt[0]  = a1[0];
+    tgt[16] = draft[1];
+    tgt[24] = 77;
+    MgTreeAccept   acc;
+    const uint32_t ne = mg::mg_tree_accept_greedy(t31, tgt, 100, &acc, nullptr, 0);
+    ok = ok && ne == 3u && acc.path_nodes[1] == 16 && acc.path_nodes[2] == 24 && acc.out_ids[1] == draft[1] &&
+         acc.out_ids[2] == 77;
+    tgt[0]            = a2[0];
+    tgt[28]           = 88;
+    const uint32_t n3 = mg::mg_tree_accept_greedy(t31, tgt, 100, &acc, nullptr, 0);
+    ok = ok && n3 == 2u && acc.path_nodes[1] == 28 && acc.out_ids[1] == 88;
+    std::printf("[prop] %s T16 comb64 v2 shapes (R = 31 exact layout, R 17..63, v1 at 16 / 64 / off, dups, paths)\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// Random v2 builds: cap 17 .. 64 (and 1 + k .. 16), k 0 .. 15, invalid / duplicate / null tiers => == the priority model
+// (v1 model outside [17, 63]), invariants via check_comb, v2 forced off == v1 model, the v2 off-chain node set is a
+// prefix of the full-budget v2 order (priority monotone in the budget), and R = 31 holds no deep #2 hedge (depth > 8)
+// unless a shallower candidate was skipped.
+bool t16_comb_v2(const BIn& in, std::string* why) {
+    prop::Rng      r(in.seed);
+    const uint32_t vocab = r.chance(1, 4) ? uint32_t(r.range(2, 8)) : uint32_t(r.range(8, 5000));
+    const uint32_t k     = r.chance(1, 3) ? kMgTreeMaxDraft : uint32_t(r.range(0, kMgTreeMaxDraft));
+    int32_t        hist  = r.chance(1, 8) ? 0 : int32_t(r.below(1u << 20));
+    if (r.chance(1, 10)) hist = int32_t(INT32_MAX) - int32_t(k);
+    int32_t draft[kMgTreeMaxDraft] = {};
+    int32_t a1[kMgTreeMaxDraft]    = {};
+    int32_t a2[kMgTreeMaxDraft]    = {};
+    int32_t a3[kMgTreeMaxDraft]    = {};
+    auto    pick_alt = [&](int32_t d, int32_t prev1, int32_t prev2) -> int32_t {
+        switch (r.below(9)) {
+            case 0: return -1 - int32_t(r.below(3));
+            case 1: return int32_t(vocab) + int32_t(r.below(3));
+            case 2: return d;
+            case 3: return prev1;
+            case 4: return prev2;
+            default: return int32_t(r.below(vocab));
+        }
+    };
+    const bool clean = r.chance(1, 4);  // all-valid distinct candidates (exact budget fill)
+    for (uint32_t i = 0; i < k; ++i) {
+        if (clean && vocab >= 8u) {
+            draft[i] = int32_t(r.below(vocab / 4u) * 4u);
+            a1[i]    = draft[i] + 1;
+            a2[i]    = draft[i] + 2;
+            a3[i]    = draft[i] + 3;
+            continue;
+        }
+        draft[i] = int32_t(r.below(vocab));
+        a1[i]    = pick_alt(draft[i], draft[i], draft[i]);
+        a2[i]    = pick_alt(draft[i], a1[i], draft[i]);
+        a3[i]    = pick_alt(draft[i], a1[i], a2[i]);
+    }
+    const int32_t* p1 = r.chance(1, 6) ? nullptr : a1;
+    const int32_t* p2 = r.chance(1, 6) ? nullptr : a2;
+    const int32_t* p3 = r.chance(1, 6) ? nullptr : a3;
+    uint32_t       cap = r.chance(1, 4) ? 31u : uint32_t(r.range(17, kMgTreeMaxNodes));
+    if (r.chance(1, 10)) cap = uint32_t(r.range(1u + k, 16u > 1u + k ? 16u : 1u + k));
+    if (cap < 1u + k) cap = 1u + k;
+    mg::MgTreeBuildOptions opt;
+    opt.vocab     = vocab;
+    opt.max_nodes = cap;
+    opt.comb31_v2 = 1;
+    const int32_t anchor = int32_t(r.below(vocab));
+
+    MgSpecTree   t{};
+    const Status s = mg::mg_tree_build_comb64(anchor, draft, k, p1, p2, p3, hist, &t, opt);
+    if (!s.ok()) return *why = "v2 build failed: " + s.message, false;
+    if (t.n_nodes > cap) return *why = "R budget exceeded", false;
+    const auto want = comb_v2_model(anchor, draft, k, p1, p2, p3, vocab, cap);
+    if (!check_comb(t, want, k, hist, why)) return *why = "v2: " + *why, false;
+    if (!check_tree_common(t, hist, cap, why)) return *why = "v2 common: " + *why, false;
+
+    // ---- forced off == v1 (bit for bit vs the v1 model); in-range v2 differs from v1 only in layout, never in size
+    // when every tier is exhausted below cap
+    mg::MgTreeBuildOptions o0 = opt;
+    o0.comb31_v2              = 0;
+    MgSpecTree   t0{};
+    const Status s0 = mg::mg_tree_build_comb64(anchor, draft, k, p1, p2, p3, hist, &t0, o0);
+    if (!s0.ok() || !check_comb(t0, comb_model(anchor, draft, k, p1, p2, p3, vocab, cap), k, hist, why))
+        return *why = "v2 off != v1: " + *why, false;
+    if (cap < 17u || cap > 63u) {
+        if (!same_tree(t, t0)) return *why = "out-of-range cap: v2 != v1", false;
+    } else if (t.n_nodes < cap && t.n_nodes != t0.n_nodes) {
+        return *why = "unsaturated v2 / v1 node counts differ (same candidate set)", false;
+    }
+
+    // ---- budget monotonicity: the v2 tree at cap is the prefix of the v2 tree at 63 (same candidates, same order)
+    if (cap >= 17u && cap <= 63u) {
+        mg::MgTreeBuildOptions o63 = opt;
+        o63.max_nodes              = 63u;
+        MgSpecTree big{};
+        if (!mg::mg_tree_build_comb64(anchor, draft, k, p1, p2, p3, hist, &big, o63).ok())
+            return *why = "v2 R = 63 build failed", false;
+        for (uint32_t c = 0; c < t.n_nodes; ++c)
+            if (big.parent[c] != t.parent[c] || big.ids[c] != t.ids[c] || big.alt_of[c] != t.alt_of[c])
+                return *why = "v2 at cap is not a prefix of v2 at 63 (node " + std::to_string(c) + ")", false;
+    }
+
+    // ---- R = 31 (k = 15) with clean candidates: exactly the 15 slots P1 + P2 + P3, nothing deeper than depth 8
+    if (clean && vocab >= 8u && k == kMgTreeMaxDraft && cap == 31u && p1 != nullptr && p2 != nullptr) {
+        if (t.n_nodes != 31u) return *why = "clean R = 31 not full", false;
+        for (uint32_t c = 16u; c < 31u; ++c)
+            if (t.depth[c] > 8) return *why = "clean R = 31 holds a node deeper than 8", false;
+    }
+    return true;
+}
+
+bool t16_comb_v2_greedy(const GreedyIn& in, std::string* why) { return comb_greedy(in, why, true); }
+
+// Wave G3b: comb64 v2 default OFF; opt-in STATOR_MG_COMB31_V2, kill switch STATOR_NO_MG_COMB31_V2 wins; the latched value
+// never re-reads the environment.
+bool t17_comb_v2_env() {
+    const char*       old_on    = std::getenv(mg::kMgComb31V2Env);
+    const bool        had_on    = old_on != nullptr;
+    const std::string saved_on  = had_on ? old_on : "";
+    const char*       old_off   = std::getenv(mg::kMgNoComb31V2Env);
+    const bool        had_off   = old_off != nullptr;
+    const std::string saved_off = had_off ? old_off : "";
+    struct Case {
+        const char* on;   // STATOR_MG_COMB31_V2 (nullptr => unset)
+        const char* off;  // STATOR_NO_MG_COMB31_V2 (nullptr => unset)
+        bool        want;
+    };
+    static const Case kCases[] = {
+        {nullptr, nullptr, false}, {"", nullptr, false},  {"0", nullptr, false}, {"1", nullptr, true},
+        {"yes", nullptr, true},    {"1", "", true},       {"1", "0", true},      {"1", "1", false},
+        {"yes", "yes", false},     {nullptr, "1", false}, {"0", "0", false},     {nullptr, "0", false},
+        {"", "", false},
+    };
+    bool       ok      = std::strcmp(mg::kMgComb31V2Env, "STATOR_MG_COMB31_V2") == 0 &&
+                std::strcmp(mg::kMgNoComb31V2Env, "STATOR_NO_MG_COMB31_V2") == 0;
+    const bool latched = mg::mg_comb31_v2_latched();
+    for (const Case& c : kCases) {
+        set_env(mg::kMgComb31V2Env, c.on);
+        set_env(mg::kMgNoComb31V2Env, c.off);
+        const bool got = mg::mg_comb31_v2_enabled();
+        if (got != c.want) {
+            ok = false;
+            std::printf("  %s='%s' %s='%s' -> %d (want %d)\n", mg::kMgComb31V2Env, c.on != nullptr ? c.on : "<unset>",
+                        mg::kMgNoComb31V2Env, c.off != nullptr ? c.off : "<unset>", got ? 1 : 0, c.want ? 1 : 0);
+        }
+        if (mg::mg_comb31_v2_latched() != latched) {
+            ok = false;
+            std::printf("  mg_comb31_v2_latched() re-read the environment\n");
+        }
+    }
+    // The auto selector (comb31_v2 < 0) follows the latch: the default-options build equals the explicit-latch build.
+    {
+        int32_t draft[kMgTreeMaxDraft] = {};
+        int32_t a1[kMgTreeMaxDraft]    = {};
+        int32_t a2[kMgTreeMaxDraft]    = {};
+        for (uint32_t i = 0; i < kMgTreeMaxDraft; ++i) {
+            draft[i] = int32_t(10 + 3 * i);
+            a1[i]    = draft[i] + 1;
+            a2[i]    = draft[i] + 2;
+        }
+        set_env(mg::kMgComb31V2Env, latched ? nullptr : "1");  // the opposite of the latch: must be ignored
+        mg::MgTreeBuildOptions oa;
+        oa.vocab                  = 100;
+        oa.max_nodes              = 31;
+        mg::MgTreeBuildOptions ox = oa;
+        ox.comb31_v2              = latched ? int8_t(1) : int8_t(0);
+        MgSpecTree ta{}, tx{};
+        ok = ok && oa.comb31_v2 < 0 &&
+             mg::mg_tree_build_comb64(1, draft, kMgTreeMaxDraft, a1, a2, nullptr, 0, &ta, oa).ok() &&
+             mg::mg_tree_build_comb64(1, draft, kMgTreeMaxDraft, a1, a2, nullptr, 0, &tx, ox).ok() && same_tree(ta, tx);
+    }
+    set_env(mg::kMgComb31V2Env, had_on ? saved_on.c_str() : nullptr);
+    set_env(mg::kMgNoComb31V2Env, had_off ? saved_off.c_str() : nullptr);
+    std::printf("[prop] %s T17 comb64 v2 default OFF, opt-in %s, kill switch %s, latched once (%d)\n",
+                ok ? "PASS" : "FAIL", mg::kMgComb31V2Env, mg::kMgNoComb31V2Env, latched ? 1 : 0);
+    return ok;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1907,6 +2272,21 @@ bool cpu_props(const prop::Config& cfg) {
                   t14_hybrid_greedy, [](const GreedyIn& in) { return fmt_u("seed", in.seed); }) &&
               all;
         all = t15_hybrid_env() && all;
+        all = t16_comb_v2_shapes() && all;
+        all = prop::check<BIn>("T16 comb64 v2 (R 17..64, k 0..15) == priority model, invariants, v1 when off / out of "
+                               "range, budget prefix",
+                               c500, gen, t16_comb_v2, show_b) &&
+              all;
+        all = prop::check<GreedyIn>(
+                  "T16b T=0 comb64 v2 decode (R 17..64: shallow #2 / continuations / #3 / #4) == plain AR greedy", c500,
+                  [](prop::Rng& r) {
+                      GreedyIn in;
+                      in.seed = r.next_u64();
+                      return in;
+                  },
+                  t16_comb_v2_greedy, [](const GreedyIn& in) { return fmt_u("seed", in.seed); }) &&
+              all;
+        all = t17_comb_v2_env() && all;
     }
     return all;
 }
