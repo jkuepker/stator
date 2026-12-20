@@ -18,12 +18,10 @@
 //     exact ties (duplicated hot weight rows straddling CTA / n8 boundaries -> lowest id), NaN-scale rows (ignored),
 //     all-NaN rows (id vocab_offset, NaN), all-zero rows (+-0 ties), every tiling (K split 8 / 4 / 2 / 1),
 //     vocab_offset; R-row == 1-row
-//   * guards (rows 0 no-op, Unsupported / InvalidArgument codes, nothing enqueued), resource audit (LOCAL 0; dual-m16
-//     kernels >= kMgW4fM32MinCtasPerSm CTAs / SM)
-//   * micro-benchmark (informational): fused vs unfused at R = 1, 16, 31, 32, 46, 61 and 64 on TP = 1 and TP = 2
-//     shapes (ms, GB/s), R = 32 single-pass vs two 16-row passes, R > 32 single kM64 pass vs a 32 + (R - 32) split, the
-//     +ms cost of R = 46 / 61 / 64 over R = 32 for qkvg, o_proj, gate_up_swiglu, mlp_down and lm_head+argmax, and an
-//     R = 31 (live tree verify) headline for fused qkvg / gate_up_swiglu
+//   * guards (rows 0 no-op, Unsupported / InvalidArgument codes, nothing enqueued), resource audit (LOCAL 0)
+//   * micro-benchmark (informational): fused vs unfused at R = 1, 16, 32, 46, 61 and 64 on TP = 1 and TP = 2 shapes
+//     (ms, GB/s), R = 32 single-pass vs two 16-row passes, R > 32 single kM64 pass vs a 32 + (R - 32) split, and the
+//     +ms cost of R = 46 / 61 / 64 over R = 32 for qkvg, o_proj, gate_up_swiglu, mlp_down and lm_head+argmax
 //
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device.
 
@@ -534,12 +532,6 @@ void test_attrs() {
            "mg_decode_fused_kernel_attrs_for_test: %u kernels (want 26 = 14 fused + 4 fused quad-m16 + 4 r16 dual-m16 "
            "+ 4 r16 quad-m16), max localSizeBytes %u (want 0), max regs %u%s%s",
            nk, lb, regs, st.ok() ? "" : " -- ", st.ok() ? "" : st.message.c_str());
-    // Dual-m16 (R = 17..32) kernels: no x register ring => <= 128 registers => 2 CTAs (16 warps) per SM.
-    uint32_t     m32_ctas = 0, m32_regs = 0;
-    const Status so       = mg_decode_fused_m32_occupancy_for_test(&m32_ctas, &m32_regs);
-    report(so.ok() && m32_ctas >= kMgW4fM32MinCtasPerSm,
-           "dual-m16 (R 17..32) fused kernels: min %u CTAs / SM (want >= %u), max regs %u%s%s", m32_ctas,
-           kMgW4fM32MinCtasPerSm, m32_regs, so.ok() ? "" : " -- ", so.ok() ? "" : so.message.c_str());
 }
 
 // =====================================================================================================================
@@ -620,16 +612,7 @@ void bench() {
     };
     const Tp       tps[2] = {{"TP=1", 32u, 2u, kMgInterSize, kMgVocabSize}, {"TP=2", 16u, 1u, kMgInterSize / 2u,
                                                                          kMgVocabSize / 2u}};
-    const uint32_t Rs[7]  = {1u, 16u, 31u, 32u, 46u, 61u, 64u};  // 31 = the live tree-verify row count
-    // Headline: fused qkvg / gate_up_swiglu at R = 31 (one dual-m16 kM32 pass), printed again after the sweep.
-    struct Head {
-        std::string what;
-        double      ms, gbs;
-    };
-    std::vector<Head> r31;
-    auto head = [&](const char* tpn, const char* what, uint32_t R, double ms, double bytes) {
-        if (b.ok && R == 31u && ms > 0.0) r31.push_back({std::string(tpn) + " " + what, ms, bytes / (ms * 1e6)});
-    };
+    const uint32_t Rs[6]  = {1u, 16u, 32u, 46u, 61u, 64u};
     // +ms cost of R = 46 / 61 / 64 (one kM64 pass) over R = 32 (one dual-m16 pass), per (TP, op).
     std::vector<std::pair<std::string, double>> r32_ms;
     auto track = [&](const char* tpn, const char* what, uint32_t R, double ms) {
@@ -675,7 +658,6 @@ void bench() {
                     2.0 * wbytes(Nq, K) + 2.0 * wbytes(Nkv, K) + xb + double(R) * (2.0 * Nq + 2.0 * Nkv) * 2.0;
                 if (b.ok) bench_line(tp.name, "qkvg", R, "4 x r16", base, fused, bytes);
                 track(tp.name, "qkvg fused", R, fused);
-                head(tp.name, "qkvg", R, fused, bytes);
                 if (R > kR32) {  // one quad-m16 pass vs a dual-m16 pass + a (R - 32)-row pass
                     const double split = b.time_ms(
                         [&]() {
@@ -720,7 +702,6 @@ void bench() {
                 const double bytes = 2.0 * wbytes(I, K) + xb + double(R) * I * 2.0;
                 if (b.ok) bench_line(tp.name, "gate_up_swiglu", R, "2 x r16 + swiglu", base, fused, bytes);
                 track(tp.name, "gate_up_swiglu fused", R, fused);
-                head(tp.name, "gate_up_swiglu", R, fused, bytes);
                 if (R > kR32) {
                     const double split = b.time_ms(
                         [&]() {
@@ -887,11 +868,6 @@ void bench() {
             }
         }
     }
-    if (!r31.empty()) {
-        std::printf("  R 31 headline (fused, one dual-m16 pass; bytes = weights + scales + x + outputs):\n");
-        for (const Head& h : r31)
-            std::printf("    %-24s R 31: %8.4f ms (%6.1f GB/s)\n", h.what.c_str(), h.ms, h.gbs);
-    }
     const bool ran = b.ok;
     if (b.e0 != nullptr) (void)cudaEventDestroy(b.e0);
     if (b.e1 != nullptr) (void)cudaEventDestroy(b.e1);
@@ -899,7 +875,7 @@ void bench() {
     for (void* p : bufs)
         if (p != nullptr) (void)cudaFree(p);
     (void)cudaGetLastError();
-    if (have) report(ran, "fused decode micro-benchmark ran (TP=1 / TP=2 shapes, R in {1, 16, 31, 32, 46, 61, 64})");
+    if (have) report(ran, "fused decode micro-benchmark ran (TP=1 / TP=2 shapes, R in {1, 16, 32, 46, 61, 64})");
 }
 
 } // namespace

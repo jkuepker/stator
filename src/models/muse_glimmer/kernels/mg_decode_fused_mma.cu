@@ -14,12 +14,8 @@
 //   * kM32         : R = 17..32 dual-m16 pass — a second accumulator tile (rows 16..31, A rows g + 16 / g + 24) fed
 //                    by the SAME decoded B fragments, so the weights stream ONCE for 32 rows; tile 1 is reduced in the
 //                    same fixed order => rows 16..31 == a separate 16-row pass on x + 16 ldx (bitwise). kM32 = false
-//                    compiles exactly the single-tile kernel (no extra registers for R <= 16). kM32 = true keeps NO x
-//                    register ring: each q's 4 A-row fragments are loaded (L1 / L2) right before its MMAs and the q-th
-//                    B fragments of every weight are decoded once for both tiles (w4f_compute_m32) => <= 128 registers,
-//                    __launch_bounds__(256, kW4fM32MinCtas = 2) (16 warps / SM hide DRAM latency; STACK 0 / LOCAL 0),
-//                    and its weight loads carry an L2 evict_first policy (kW4fM32WeightL2Hint: the single-use weight
-//                    stream does not evict x, re-read by every CTA, from L2) + a 256 B L2 fill (kW4fM32WeightL2Fill).
+//                    compiles exactly the single-tile kernel (no extra registers for R <= 16); kM32 = true runs at
+//                    __launch_bounds__(256, 1) (cur + next x fragments of 32 rows = 128 registers; STACK 0 / LOCAL 0).
 //   * block scales : loaded per group of 4 own chunks — coalesced uint2 (8 bytes = one chunk of one row per lane; 4
 //                    lanes = 32 contiguous bytes when kWK == 1) + a quad 4 x 4 u16 transpose (2 shfl.xor), or the
 //                    original per-lane u16 loads when K % 128 != 0 / s_block is not 8-byte aligned. Same bytes to the
@@ -178,49 +174,6 @@ __device__ __forceinline__ uint4 w4_ld_stream(const uint4* p) {
 #endif
 }
 
-// L2 policy for single-use weight streams: evict_first on 100 % of the accessed lines (sm_80+ createpolicy).
-__device__ __forceinline__ uint64_t w4_l2_evict_first_policy() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
-    return pol;
-#else
-    return 0u;
-#endif
-}
-
-// w4_ld_stream + optional L2 cache_hint (kHint: pol = w4_l2_evict_first_policy) + optional 256 B L2 fill (k256: a
-// warp's chunk load is 8 rows x 64 B; the rest of each 256 B row segment is the other K-split warp's chunk and this
-// warp's next own chunk). Load schedule only (same bytes => same bits).
-template <bool kHint, bool k256>
-__device__ __forceinline__ uint4 w4_ld_stream_h(const uint4* p, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint4          v;
-    const uint64_t g = static_cast<uint64_t>(__cvta_generic_to_global(p));
-    if constexpr (kHint && k256) {
-        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
-                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                     : "l"(g), "l"(pol));
-    } else if constexpr (kHint) {
-        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
-                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                     : "l"(g), "l"(pol));
-    } else if constexpr (k256) {
-        (void)pol;
-        asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                     : "l"(g));
-    } else {
-        (void)pol;
-        v = w4_ld_stream(p);
-    }
-    return v;
-#else
-    (void)pol;
-    return w4_ld_stream(p);
-#endif
-}
-
 // IEEE RN FP32 ops WITHOUT .ftz (the fast-math TU would otherwise flush / approximate).
 __device__ __forceinline__ float w4_mul_rn(float a, float b) {
     float d;
@@ -281,28 +234,11 @@ constexpr int kEpiStore  = 0;
 constexpr int kEpiSwiglu = 1;
 constexpr int kEpiArgmax = 2;
 
-// kM32 (R = 17..32) knobs — load schedule / occupancy only, never a bit. Full rollback to the pre-G4b schedule:
-// kW4fM32XRing = true, kMgW4fM32MinCtasPerSm (header) = 1, L2Hint / L2Fill = false (the x ring needs 1 CTA / SM: at a
-// 128-register cap it would spill).
-//   kW4fM32XRing        : true => cur + next x register ring (w4f_compute, 128 x registers); false => x per q
-//                         (w4f_compute_m32).
-//   kW4fM32MinCtas      : __launch_bounds__ min CTAs per SM (2 => <= 128 registers; needs kW4fM32XRing = false; the
-//                         header constant is what test_mg_decode_fused's occupancy audit checks).
-//   kW4fM32WeightL2Hint : weight loads with an L2 evict_first cache policy (w4_ld_stream_h).
-//   kW4fM32WeightL2Fill : weight loads with the .L2::256B prefetch size (w4_ld_stream_h).
-//   kW4fM32DepthP{1,2}  : weight prefetch depth for kP = 1 / 2 (each +1 = +4 kP registers).
-constexpr bool     kW4fM32XRing        = false;
-constexpr uint32_t kW4fM32MinCtas      = kMgW4fM32MinCtasPerSm;
-constexpr bool     kW4fM32WeightL2Hint = true;
-constexpr bool     kW4fM32WeightL2Fill = true;
-constexpr uint32_t kW4fM32DepthP1      = 4;
-constexpr uint32_t kW4fM32DepthP2      = 2;
-
 // Weight prefetch depth (chunks in the register ring). Generic: x fragments of 16 rows take 64 registers (cur + next),
-// so the ring stays shallow; R == 1 frees 32 of them. M32 holds no x ring (16 x registers live per q) at 2 CTAs / SM.
-// Starting points — tune with test_mg_decode_fused's bench.
+// so the ring stays shallow; R == 1 frees 32 of them. M32 (32 rows: 128 x registers) runs one CTA per SM with up to
+// 255 registers. Starting points — tune with test_mg_decode_fused's bench.
 constexpr uint32_t w4f_depth(uint32_t p, bool r1, bool m32) {
-    return r1 ? (p == 1u ? 6u : 4u) : (m32 ? (p == 1u ? kW4fM32DepthP1 : kW4fM32DepthP2) : (p == 1u ? 3u : 2u));
+    return r1 ? (p == 1u ? 6u : 4u) : (m32 ? (p == 1u ? 4u : 2u) : (p == 1u ? 3u : 2u));
 }
 
 // One CTA group: kP weights of identical (N, K) and tiling, outputs with a common ldo.
@@ -363,20 +299,6 @@ __device__ __forceinline__ void w4f_wload(WSt<kP>& st, const WPtr<kP>& P, bool n
     const bool ok = n_ok && c < C && c * kChunk + 32u * t < K;  // this lane's 32 elements exist (K % 32 == 0)
 #pragma unroll
     for (uint32_t p = 0; p < kP; ++p) st.w[p] = ok ? w4_ld_stream(P.w[p] + 4u * c + t) : make_uint4(0u, 0u, 0u, 0u);
-}
-// w4f_wload through w4_ld_stream_h<kHint, k256> (kM32 kernels); <false, false> is exactly w4f_wload.
-template <bool kHint, bool k256, uint32_t kP>
-__device__ __forceinline__ void w4f_wload_h(WSt<kP>& st, const WPtr<kP>& P, bool n_ok, uint32_t c, uint32_t t,
-                                            uint32_t C, uint32_t K, uint64_t pol) {
-    if constexpr (kHint || k256) {
-        const bool ok = n_ok && c < C && c * kChunk + 32u * t < K;
-#pragma unroll
-        for (uint32_t p = 0; p < kP; ++p)
-            st.w[p] = ok ? w4_ld_stream_h<kHint, k256>(P.w[p] + 4u * c + t, pol) : make_uint4(0u, 0u, 0u, 0u);
-    } else {
-        (void)pol;
-        w4f_wload(st, P, n_ok, c, t, C, K);
-    }
 }
 
 // Raw block scales of the warp's own chunks i0 .. i0 + 3 (chunk wk + i kWK) — mg_mma.cu w4_sload. Coalesced (s8):
@@ -476,48 +398,9 @@ __device__ __forceinline__ void w4f_compute(float (&acc)[kM32 ? 2 : 1][kP][4], c
     }
 }
 
-// kM32 chunk c WITHOUT an x register ring: per q the 4 A-row fragments (rows g, g + 8, g + 16, g + 24: 16 registers)
-// are loaded right before their MMAs (the very values w4f_xload would have prefetched), the q-th B fragments of every
-// weight are decoded once and fed to both tiles. Every accumulator chain (tt, p) still receives steps 0..7 in order
-// with the operands of w4f_compute<kP, false, true> (only independent chains interleave) => same bits.
-template <uint32_t kP>
-__device__ __forceinline__ void w4f_compute_m32(float (&acc)[2][kP][4], const WSt<kP>& st, const XPtr<false, true>& X,
-                                                uint32_t c, uint32_t t, uint32_t C, uint32_t K,
-                                                const uint32_t (&s)[kP]) {
-    const uint4    z   = make_uint4(0u, 0u, 0u, 0u);
-    const bool     seg = c < C && c * kChunk + 32u * t < K;
-    const uint32_t xo  = 16u * c + 4u * t;
-    uint32_t       s0[kP], s1[kP];
-#pragma unroll
-    for (uint32_t p = 0; p < kP; ++p) {
-        const uint32_t e0 = w4_e4m3_bf16(s[p] & 0xFFu), e1 = w4_e4m3_bf16((s[p] >> 8) & 0xFFu);
-        s0[p]             = e0 | (e0 << 16);
-        s1[p]             = e1 | (e1 << 16);
-    }
-#pragma unroll
-    for (uint32_t q = 0; q < 4u; ++q) {
-        uint4 xr[4];  // A rows g + 8 j, elements 32 t + 8 q .. + 7 (== XFr<false, true>::x[j][q])
-#pragma unroll
-        for (uint32_t j = 0; j < 4u; ++j) xr[j] = (seg && X.ok[j]) ? __ldg(X.p[j] + xo + q) : z;
-#pragma unroll
-        for (uint32_t p = 0; p < kP; ++p) {
-            const uint32_t wq = q == 0u ? st.w[p].x : (q == 1u ? st.w[p].y : (q == 2u ? st.w[p].z : st.w[p].w));
-            uint32_t       bq[4];
-            w4_decode8(wq, q < 2u ? s0[p] : s1[p], bq);
-#pragma unroll
-            for (uint32_t tt = 0; tt < 2u; ++tt) {
-                const uint4& a = xr[2u * tt];       // A rows 16 tt + g
-                const uint4& b = xr[2u * tt + 1u];  // A rows 16 tt + g + 8
-                mma_bf16(acc[tt][p], a.x, b.x, a.y, b.y, bq[0], bq[1]);  // step 2q
-                mma_bf16(acc[tt][p], a.z, b.z, a.w, b.w, bq[2], bq[3]);  // step 2q + 1
-            }
-        }
-    }
-}
-
 // grid = sum of the segments' CTAs, 256 threads.
 template <int kEpi, uint32_t kP, uint32_t kD, bool kR1, bool kM32>
-__launch_bounds__(kThreads, kM32 ? kW4fM32MinCtas : 2)
+__launch_bounds__(kThreads, kM32 ? 1 : 2)
 __global__ void mg_w4f_kernel(const FArgs a) {
     static_assert(kP == 1u || kP == 2u, "1 or 2 tiles per warp");
     static_assert(kEpi != kEpiSwiglu || kP == 2u, "SwiGLU pairs gate + up");
@@ -573,20 +456,15 @@ __global__ void mg_w4f_kernel(const FArgs a) {
 
     // Chunks of this warp: c_i = wk + i * kWK, i < nmy (== mg_mma.cu's `for (c = wk; c < C; c += kWK)`).
     const uint32_t nmy = wk < C ? (C - wk + wk_cnt - 1u) / wk_cnt : 0u;
-    constexpr bool kHint = kM32 && kW4fM32WeightL2Hint;  // weight loads: L2 evict_first policy
-    constexpr bool kFill = kM32 && kW4fM32WeightL2Fill;  //               .L2::256B fill
-    uint64_t       pol   = 0u;
-    if constexpr (kHint) pol = w4_l2_evict_first_policy();
-    WSt<kP> ring[kD];
+    WSt<kP>        ring[kD];
 #pragma unroll
-    for (uint32_t d = 0; d < kD; ++d) w4f_wload_h<kHint, kFill>(ring[d], P, n_ok, wk + d * wk_cnt, t, C, K, pol);
+    for (uint32_t d = 0; d < kD; ++d) w4f_wload(ring[d], P, n_ok, wk + d * wk_cnt, t, C, K);
     uint2 sraw[kP], sgrp[kP];  // scales: next group (raw), current group (per-lane, chunks i & ~3 .. + 3)
     w4f_sload<kP>(sraw, P, n_ok, s8, wk, wk_cnt, 0u, t, C, K);
 #pragma unroll
     for (uint32_t p = 0; p < kP; ++p) sgrp[p] = make_uint2(0u, 0u);
-    constexpr bool kXPerQ = kM32 && !kW4fM32XRing;  // kM32: x loaded per q inside w4f_compute_m32 (no x ring)
-    [[maybe_unused]] XFr<kR1, kM32> xc;              // x ring: current chunk
-    if constexpr (!kXPerQ) w4f_xload(xc, X, wk, t, C, K);
+    XFr<kR1, kM32> xc;
+    w4f_xload(xc, X, wk, t, C, K);
     for (uint32_t i0 = 0; i0 < nmy; i0 += kD) {
 #pragma unroll
         for (uint32_t d = 0; d < kD; ++d) {
@@ -601,16 +479,11 @@ __global__ void mg_w4f_kernel(const FArgs a) {
                 uint32_t sc[kP];
 #pragma unroll
                 for (uint32_t p = 0; p < kP; ++p) sc[p] = w4_group_scale(sgrp[p], i & 3u);
-                if constexpr (kXPerQ) {
-                    w4f_compute_m32<kP>(acc, ring[d], X, c, t, C, K, sc);              // x loaded per q
-                    w4f_wload_h<kHint, kFill>(ring[d], P, n_ok, c + kD * wk_cnt, t, C, K, pol);  // refill: kD ahead
-                } else {
-                    XFr<kR1, kM32> xn;
-                    w4f_xload(xn, X, c + wk_cnt, t, C, K);                     // x one chunk ahead
-                    w4f_compute<kP, kR1, kM32>(acc, ring[d], xc, sc);
-                    w4f_wload_h<kHint, kFill>(ring[d], P, n_ok, c + kD * wk_cnt, t, C, K, pol);  // refill: kD ahead
-                    xc = xn;
-                }
+                XFr<kR1, kM32> xn;
+                w4f_xload(xn, X, c + wk_cnt, t, C, K);                     // x one chunk ahead
+                w4f_compute<kP, kR1, kM32>(acc, ring[d], xc, sc);
+                w4f_wload(ring[d], P, n_ok, c + kD * wk_cnt, t, C, K);   // refill: kD chunks ahead
+                xc = xn;
             }
         }
     }
@@ -1276,34 +1149,6 @@ Status mg_decode_fused_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t
     *max_local_bytes = mx_lb;
     *max_regs        = mx_regs;
     *num_kernels     = count;
-    return Status::Ok();
-}
-
-Status mg_decode_fused_m32_occupancy_for_test(uint32_t* min_ctas_per_sm, uint32_t* max_regs) {
-    constexpr const char* fn = "mg_decode_fused_m32_occupancy_for_test";
-    if (min_ctas_per_sm == nullptr || max_regs == nullptr) return bad(fn, "null out");
-    const void* fns[4] = {
-        reinterpret_cast<const void*>(&mg_w4f_kernel<kEpiStore, 1u, w4f_depth(1u, false, true), false, true>),
-        reinterpret_cast<const void*>(&mg_w4f_kernel<kEpiStore, 2u, w4f_depth(2u, false, true), false, true>),
-        reinterpret_cast<const void*>(&mg_w4f_kernel<kEpiSwiglu, 2u, w4f_depth(2u, false, true), false, true>),
-        reinterpret_cast<const void*>(&mg_w4f_kernel<kEpiArgmax, 1u, w4f_depth(1u, false, true), false, true>),
-    };
-    int      mn      = INT_MAX;
-    uint32_t mx_regs = 0u;
-    for (const void* f : fns) {
-        int                nb = 0;
-        cudaFuncAttributes fa{};
-        cudaError_t        e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, f, int(kThreads), 0);
-        if (e == cudaSuccess) e = cudaFuncGetAttributes(&fa, f);
-        if (e != cudaSuccess) {
-            (void)cudaGetLastError();
-            return Status::Err(ErrorCode::CudaError, std::string(fn) + ": " + cudaGetErrorString(e));
-        }
-        mn      = std::min(mn, nb);
-        mx_regs = std::max(mx_regs, static_cast<uint32_t>(fa.numRegs));
-    }
-    *min_ctas_per_sm = static_cast<uint32_t>(mn);
-    *max_regs        = mx_regs;
     return Status::Ok();
 }
 

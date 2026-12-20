@@ -30,8 +30,7 @@
 //   separate 16-row pass on x + 16 ldx, bitwise); R = 33..64 is ONE quad-m16 pass (kM64: four accumulator tiles, the
 //   weights decoded once per chunk and fed to every live tile, x fragments loaded tile by tile; rows 16 t .. 16 t + 15
 //   == a separate 16-row pass on x + 16 t ldx, bitwise). mg_nvfp4_w4a16_r16_mma (mg_mma.cu) uses the same 64-row
-//   passes. The dual-m16 pass holds no x register ring (x fragments loaded per MMA k-step from L1 / L2) so it runs
-//   kMgW4fM32MinCtasPerSm = 2 CTAs / SM, and streams its weights with an L2 evict_first policy (x stays L2 resident).
+//   passes.
 //   Block scales are loaded per group of 4 chunks as one uint2 per lane + a quad transpose when w.k % 128 == 0 and
 //   w.s_block is 8-byte aligned (else the per-lane u16 loads) — a load-schedule change only, never a bit.
 //
@@ -164,10 +163,5 @@ Status mg_decode_fused_swiglu_epilogue_for_test(cudaStream_t stream, const uint1
 // dual-m16 and 4 quad-m16 mg_nvfp4_w4a16_r16_mma kernels (kept out of mg_kernel_attrs_for_test's fixed count)
 // (cudaFuncGetAttributes): max localSizeBytes (must be 0), max numRegs, number of kernels inspected (26).
 Status mg_decode_fused_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
-
-// Occupancy audit of the 4 dual-m16 (R = 17..32) fused kernels (store kP 1 / 2, SwiGLU, argmax): min resident CTAs per
-// SM (cudaOccupancyMaxActiveBlocksPerMultiprocessor, 256 threads; want >= kMgW4fM32MinCtasPerSm) and their max numRegs.
-inline constexpr uint32_t kMgW4fM32MinCtasPerSm = 2u;
-Status mg_decode_fused_m32_occupancy_for_test(uint32_t* min_ctas_per_sm, uint32_t* max_regs);
 
 } // namespace stator::muse_glimmer::kernels
