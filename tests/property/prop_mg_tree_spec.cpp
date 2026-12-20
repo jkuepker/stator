@@ -40,6 +40,16 @@
 //      priority model (P1 .. P8), every comb invariant, v1 bit for bit when forced off or R outside [17, 63], the tree at
 //      R is a prefix of the tree at 63, T = 0 greedy equivalence on v2 trees (T16b)
 //   T17 comb64 v2 flags: default OFF, opt-in STATOR_MG_COMB31_V2, kill switch STATOR_NO_MG_COMB31_V2 wins, latched once
+//   T18 hybrid_v2 (Wave G5b, mg_tree_build_hybrid_v2): deterministic R 16 .. 64 sweep (== an independent model, echo-only
+//      / no grafts == comb31_v2 bit for bit, min(R - 25, 6) graft nodes, exact R = 31 / 34 layouts); random R 1 .. 65,
+//      k 0 .. 15, duplicate / out-of-vocab / null tiers, 0 .. 5 grafts (null records / ids, out-of-range match depths,
+//      out-of-vocab ids, chain / hedge echoes), hist_pos at the int32 edge => InvalidArgument with *out untouched exactly
+//      on the contract's conditions, else == the model, topological / unique siblings / masks / meta / depth <= 15,
+//      <= 6 non-comb nodes, comb64 v2 bit for bit without grafts or outside [17, 63], the core intact (and the first
+//      graft node right after it) whenever a graft landed, deterministic; T18b T = 0 greedy equivalence with
+//      oracle-following grafts
+//   T19 hybrid_v2 flags: default OFF, opt-in STATOR_MG_HYBRID_TREE_V2, kill switch STATOR_NO_MG_HYBRID_TREE_V2 wins,
+//      independent of STATOR_MG_HYBRID_TREE
 // GPU properties (skipped with exit 77 when no CUDA device and every CPU property passed; min(trials, 24) each):
 //   G1 mg_swa_attn_tree_exact (random builder / comb64 / general trees up to 64 rows, padding rows, ring wrap at
 //      hist ~2048 / ~4096, window 2048 / small windows with ring_cap > window / window 0, split on / off, G 1..16) == BITWISE the
@@ -1179,9 +1189,15 @@ bool t10_comb64(const BIn& in, std::string* why) {
     return true;
 }
 
-// ---- T11: T = 0 greedy equivalence on comb64 trees (prefix-hash oracle of T3); v2 => the Wave G3b slot layout at
-// R in [17, 63] (T16b), v1 otherwise.
-bool comb_greedy(const GreedyIn& in, std::string* why, bool v2) {
+// ---- T11: T = 0 greedy equivalence on comb64 trees (prefix-hash oracle of T3); V2 => the Wave G3b slot layout at
+// R in [17, 63] (T16b), V1 otherwise; HybridV2 => mg_tree_build_hybrid_v2 with <= 4 oracle-following suffix grafts (with
+// an occasional wrong token) below random chain nodes (T18b).
+enum class CombMode : uint8_t { V1, V2, HybridV2 };
+
+bool check_tree_common(const MgSpecTree& t, int32_t hist, uint32_t max_nodes, std::string* why);  // T12 section
+
+bool comb_greedy(const GreedyIn& in, std::string* why, CombMode mode) {
+    const bool v2 = mode != CombMode::V1;
     prop::Rng r(in.seed);
     Oracle    o;
     o.salt                  = r.next_u64();
@@ -1233,7 +1249,9 @@ bool comb_greedy(const GreedyIn& in, std::string* why, bool v2) {
         int32_t        a3[kMgTreeMaxDraft]    = {};
         bool           pre[kMgTreeMaxDraft]   = {};  // draft[i] already set as a parallel-block continuation
         uint64_t       hd                     = h;   // state after anchor + draft[0 .. i-1]
+        uint64_t       sh[kMgTreeMaxDraft + 1u] = {};  // sh[i] = state at chain node i (graft roots)
         for (uint32_t i = 0; i < k; ++i) {
+            sh[i]               = hd;
             const int32_t truth = o.next(hd);
             if (!pre[i]) draft[i] = i < correct ? truth : wrong(truth);
             auto alt = [&](int32_t dupl) -> int32_t {
@@ -1255,17 +1273,50 @@ bool comb_greedy(const GreedyIn& in, std::string* why, bool v2) {
             }
             hd = o.step(hd, draft[i]);
         }
+        sh[k] = hd;
         static const uint32_t kR[]   = {64u, 60u, 45u, 31u, 16u};
         static const uint32_t kRv2[] = {17u, 20u, 24u, 31u, 31u, 40u, 63u, 64u};
         mg::MgTreeBuildOptions opt;
         opt.vocab     = uint32_t(o.vocab);
         opt.max_nodes = std::max<uint32_t>(1u + k, v2 ? kRv2[r.below(8)] : kR[r.below(5)]);
         opt.comb31_v2 = v2 ? int8_t(1) : int8_t(0);
-        MgSpecTree   t{};
-        const Status s = mg::mg_tree_build_comb64(sp.back(), draft, k, r.chance(1, 8) ? nullptr : a1,
-                                                  r.chance(1, 8) ? nullptr : a2, r.chance(1, 8) ? nullptr : a3, hist,
-                                                  &t, opt);
-        if (!s.ok()) return *why = "build_comb64: " + s.message, false;
+        const int32_t* p1 = r.chance(1, 8) ? nullptr : a1;
+        const int32_t* p2 = r.chance(1, 8) ? nullptr : a2;
+        const int32_t* p3 = r.chance(1, 8) ? nullptr : a3;
+        MgSpecTree     t{};
+        Status         s = Status::Ok();
+        if (mode != CombMode::HybridV2) {
+            s = mg::mg_tree_build_comb64(sp.back(), draft, k, p1, p2, p3, hist, &t, opt);
+        } else {
+            std::vector<std::vector<int32_t>> gs;  // filled first: the graft records point into it
+            std::vector<mg::MgSuffixGraft>    gr;
+            const uint32_t                    ng = uint32_t(r.range(0, mg::kMgMaxSuffixGrafts));
+            for (uint32_t g = 0; g < ng; ++g) {
+                const uint32_t       m      = uint32_t(r.range(0, k));
+                const uint32_t       len    = uint32_t(r.range(1, 20));
+                const uint32_t       bad_at = uint32_t(r.below(30));
+                uint64_t             cur    = sh[m];
+                std::vector<int32_t> ids;
+                for (uint32_t j = 0; j < len; ++j) {
+                    const int32_t truth = o.next(cur);
+                    const int32_t tok   = j == bad_at ? wrong(truth) : truth;
+                    ids.push_back(tok);
+                    cur = o.step(cur, tok);
+                }
+                gs.push_back(ids);
+                gr.push_back(mg::MgSuffixGraft{int32_t(m), nullptr, 0u});
+            }
+            for (uint32_t g = 0; g < ng; ++g) {
+                gr[g].ids = gs[g].data();
+                gr[g].len = uint32_t(gs[g].size());
+            }
+            s = mg::mg_tree_build_hybrid_v2(sp.back(), draft, k, p1, p2, p3, gr.empty() ? nullptr : gr.data(), ng, hist,
+                                            &t, opt);
+            if (s.ok() && t.max_depth > kMgTreeMaxDraft) return *why = "hybrid_v2 deeper than 15", false;
+            if (s.ok() && !check_tree_common(t, hist, opt.max_nodes, why)) return *why = "hybrid_v2: " + *why, false;
+        }
+        if (!s.ok()) return *why = "build: " + s.message, false;
+        const uint32_t kd = mode == CombMode::HybridV2 ? t.max_depth : k;  // hybrid_v2 grafts may extend past k
         uint64_t st[kMgTreeMaxNodes]  = {};
         int32_t  tgt[kMgTreeMaxNodes] = {};
         for (uint32_t c = 0; c < t.n_nodes; ++c) {
@@ -1275,7 +1326,7 @@ bool comb_greedy(const GreedyIn& in, std::string* why, bool v2) {
         const uint32_t remaining = max_tokens - uint32_t(sp.size());
         MgTreeAccept   acc;
         const uint32_t ne = mg::mg_tree_accept_greedy(t, tgt, remaining, &acc, stop_ids, n_stop);
-        if (ne == 0u || ne != acc.n_emit || ne > std::min(k + 1u, remaining)) return *why = "n_emit bounds", false;
+        if (ne == 0u || ne != acc.n_emit || ne > std::min(kd + 1u, remaining)) return *why = "n_emit bounds", false;
         for (uint32_t j = 0; j < ne; ++j) {
             if (acc.path_nodes[j] < int32_t(j)) return *why = "path_nodes[j] < j", false;
             if (j > 0u && acc.path_nodes[j] <= acc.path_nodes[j - 1u]) return *why = "path not increasing", false;
@@ -1292,14 +1343,14 @@ bool comb_greedy(const GreedyIn& in, std::string* why, bool v2) {
     if (sp != ar) {
         size_t i = 0;
         while (i < sp.size() && i < ar.size() && sp[i] == ar[i]) ++i;
-        return *why = "comb64 decode diverges from AR greedy at token " + std::to_string(i), false;
+        return *why = std::string(mode == CombMode::HybridV2 ? "hybrid_v2" : "comb64") +
+                      " decode diverges from AR greedy at token " + std::to_string(i),
+               false;
     }
     return true;
 }
 
-bool t11_comb_greedy(const GreedyIn& in, std::string* why) { return comb_greedy(in, why, false); }
-
-bool check_tree_common(const MgSpecTree& t, int32_t hist, uint32_t max_nodes, std::string* why);  // T12 section
+bool t11_comb_greedy(const GreedyIn& in, std::string* why) { return comb_greedy(in, why, CombMode::V1); }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // T16 comb64 v2 slot layout (Wave G3b, STATOR_MG_COMB31_V2) / T17 its flags
@@ -1584,7 +1635,7 @@ bool t16_comb_v2(const BIn& in, std::string* why) {
     return true;
 }
 
-bool t16_comb_v2_greedy(const GreedyIn& in, std::string* why) { return comb_greedy(in, why, true); }
+bool t16_comb_v2_greedy(const GreedyIn& in, std::string* why) { return comb_greedy(in, why, CombMode::V2); }
 
 // Wave G3b: comb64 v2 default OFF; opt-in STATOR_MG_COMB31_V2, kill switch STATOR_NO_MG_COMB31_V2 wins; the latched value
 // never re-reads the environment.
@@ -2204,6 +2255,376 @@ bool t15_hybrid_env() {
     return ok;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// T18 hybrid_v2 (Wave G5b: comb31_v2 core + <= 6 graft nodes + comb31_v2 tail) / T18b T = 0 greedy / T19 its flags
+// ---------------------------------------------------------------------------------------------------------------------
+// Independent model of mg_tree_build_hybrid_v2: the node list in build order. comb_v2_model (== comb31_v2; v1 outside
+// [17, 63]) when there are no grafts, R is outside [17, 63] or no graft node lands.
+std::vector<CombNode> hybrid_v2_model(int32_t anchor, const int32_t* draft, uint32_t k, const int32_t* a1,
+                                      const int32_t* a2, const int32_t* a3, const MgSuffixGraft* grafts,
+                                      uint32_t n_grafts, uint32_t vocab, uint32_t cap) {
+    if (n_grafts == 0u || cap < 17u || cap > 63u) return comb_v2_model(anchor, draft, k, a1, a2, a3, vocab, cap);
+    std::vector<CombNode> v;
+    std::vector<int32_t>  dep;
+    auto push = [&](int32_t p, int32_t id, int32_t alt_of) {
+        v.push_back({p, id, alt_of});
+        dep.push_back(p < 0 ? 0 : dep[size_t(p)] + 1);
+    };
+    push(-1, anchor, -1);
+    for (uint32_t i = 0; i < k; ++i) push(int32_t(i), draft[i], -1);
+    auto valid = [&](int32_t id) { return id >= 0 && uint32_t(id) < vocab; };
+    auto child = [&](int32_t p, int32_t id) -> int32_t {
+        for (size_t c = 1; c < v.size(); ++c)
+            if (v[c].parent == p && v[c].id == id) return int32_t(c);
+        return -1;
+    };
+    std::vector<int32_t> hedge2(kMgTreeMaxDraft, -1);
+    auto hedge = [&](const int32_t* a, uint32_t lo, uint32_t hi, bool is2) {
+        if (a == nullptr) return;
+        for (uint32_t i = lo; i < hi && i < k; ++i) {
+            if (v.size() >= cap || !valid(a[i]) || child(int32_t(i), a[i]) >= 0) continue;
+            if (is2) hedge2[i] = int32_t(v.size());
+            push(int32_t(i), a[i], int32_t(i));
+        }
+    };
+    auto cont = [&](uint32_t lo, uint32_t hi) {
+        for (uint32_t i = lo; i < hi && i + 1u < k; ++i)
+            if (v.size() < cap && hedge2[i] >= 0 && child(hedge2[i], draft[i + 1u]) < 0)
+                push(hedge2[i], draft[i + 1u], -1);
+    };
+    hedge(a1, 0u, 6u, true);  // core: #2 hedges i 0..5, continuations i 0..2
+    cont(0u, 3u);
+    const uint32_t budget = std::min<uint32_t>(cap - uint32_t(v.size()), 6u);
+    uint32_t       added  = 0;
+    for (uint32_t g = 0; g < n_grafts; ++g) {
+        const MgSuffixGraft& sg = grafts[g];
+        if (sg.ids == nullptr || sg.len == 0u || sg.match_depth < 0 || uint32_t(sg.match_depth) > k) continue;
+        int32_t cur = sg.match_depth;
+        for (uint32_t j = 0; j < sg.len; ++j) {
+            if (!valid(sg.ids[j])) break;
+            const int32_t c = child(cur, sg.ids[j]);
+            if (c >= 0) {
+                cur = c;
+                continue;
+            }
+            if (added >= budget || dep[size_t(cur)] >= 15) break;
+            push(cur, sg.ids[j], -1);
+            cur = int32_t(v.size()) - 1;
+            ++added;
+        }
+    }
+    if (added == 0u) return comb_v2_model(anchor, draft, k, a1, a2, a3, vocab, cap);
+    hedge(a1, 6u, 8u, true);  // tail: rest of P1 / P2, then P3 .. P8 of comb31_v2
+    cont(3u, 4u);
+    hedge(a2, 0u, 3u, false);
+    hedge(a3, 0u, 1u, false);
+    hedge(a1, 8u, 15u, true);
+    cont(4u, 15u);
+    hedge(a2, 3u, 15u, false);
+    hedge(a3, 1u, 15u, false);
+    return v;
+}
+
+// Node list == model (parent / id / alt_of, prob 1.0f), every common invariant, depth <= 15, unused rows padded.
+bool check_hybrid_v2(const MgSpecTree& t, const std::vector<CombNode>& want, int32_t hist, uint32_t cap,
+                     std::string* why) {
+    if (t.n_nodes != uint32_t(want.size()))
+        return *why = "n " + std::to_string(t.n_nodes) + " != model " + std::to_string(want.size()), false;
+    for (uint32_t c = 0; c < t.n_nodes; ++c)
+        if (t.parent[c] != want[c].parent || t.ids[c] != want[c].id || t.alt_of[c] != want[c].alt_of ||
+            t.prob[c] != 1.0f)
+            return *why = "node " + std::to_string(c) + " != model", false;
+    if (!check_tree_common(t, hist, cap, why)) return false;
+    if (t.max_depth > kMgTreeMaxDraft) return *why = "depth > 15", false;
+    for (uint32_t c = t.n_nodes; c < kMgTreeMaxNodes; ++c)
+        if (t.ids[c] != -1 || t.parent[c] != -1 || t.depth[c] != -1 || t.pos[c] != -1 || t.ancestor_mask[c] != 0ull ||
+            t.alt_of[c] != -1 || t.prob[c] != 0.0f)
+            return *why = "unused row " + std::to_string(c) + " not padded", false;
+    return true;
+}
+
+// Deterministic: R = 31 / k = 15 exact core + graft + tail layouts, echo-only grafts == comb31_v2, R sweep 17 .. 63.
+bool t18_hybrid_v2_shapes() {
+    int32_t draft[kMgTreeMaxDraft] = {};
+    int32_t a1[kMgTreeMaxDraft]    = {};
+    int32_t a2[kMgTreeMaxDraft]    = {};
+    int32_t a3[kMgTreeMaxDraft]    = {};
+    for (uint32_t i = 0; i < kMgTreeMaxDraft; ++i) {
+        draft[i] = int32_t(1000 + i);
+        a1[i]    = int32_t(2000 + i);
+        a2[i]    = int32_t(3000 + i);
+        a3[i]    = int32_t(4000 + i);
+    }
+    constexpr uint32_t k   = kMgTreeMaxDraft;
+    constexpr int32_t  hst = 777;
+    bool               ok  = true;
+    std::string        why;
+    auto build = [&](const MgSuffixGraft* g, uint32_t ng, uint32_t cap) {
+        mg::MgTreeBuildOptions opt;
+        opt.vocab     = 9000;
+        opt.max_nodes = cap;
+        MgSpecTree t{};
+        if (!mg::mg_tree_build_hybrid_v2(9, draft, k, a1, a2, a3, g, ng, hst, &t, opt).ok()) t.n_nodes = 0u;
+        return t;
+    };
+    auto comb = [&](uint32_t cap) {
+        mg::MgTreeBuildOptions opt;
+        opt.vocab     = 9000;
+        opt.max_nodes = cap;
+        opt.comb31_v2 = 1;
+        MgSpecTree t{};
+        if (!mg::mg_tree_build_comb64(9, draft, k, a1, a2, a3, hst, &t, opt).ok()) t.n_nodes = 0u;
+        return t;
+    };
+    const int32_t g8[8]    = {draft[0], 5000, 5001, 5002, 5003, 5004, 5005, 5006};  // new from depth 2 on
+    const int32_t echo[3]  = {a1[0], draft[1], 9001};                             // 9001: out of vocab => stop
+    const MgSuffixGraft gn[1] = {{0, g8, 8}};
+    const MgSuffixGraft ge[2] = {{0, draft, 15}, {0, echo, 3}};
+    for (uint32_t cap = 16u; cap <= 64u; ++cap) {
+        const MgSpecTree t = build(gn, 1u, cap);
+        const MgSpecTree e = build(ge, 2u, cap);
+        const MgSpecTree z = build(nullptr, 0u, cap);
+        const MgSpecTree c = comb(cap);
+        const bool good = c.n_nodes == cap && check_hybrid_v2(t, hybrid_v2_model(9, draft, k, a1, a2, a3, gn, 1u, 9000u, cap),
+                                                              hst, cap, &why) &&
+                          same_tree(e, c) && same_tree(z, c);
+        if (!good) std::printf("  hybrid_v2 R=%u: %s\n", cap, why.c_str());
+        ok = ok && good;
+        // graft nodes land iff R in [17, 63] leaves room after the 9-node core: min(R - 25, 6) of 5000 .. 5005
+        uint32_t ng = 0;
+        for (uint32_t i = 0; i < t.n_nodes; ++i) ng += (t.ids[i] >= 5000 && t.ids[i] <= 5006) ? 1u : 0u;
+        const uint32_t want_g = (cap < 26u || cap > 63u) ? 0u : std::min<uint32_t>(cap - 25u, 6u);
+        if (ng != want_g) {
+            std::printf("  hybrid_v2 R=%u: %u graft nodes (want %u)\n", cap, ng, want_g);
+            ok = false;
+        }
+        if (want_g == 0u && !same_tree(t, c)) {
+            std::printf("  hybrid_v2 R=%u without graft room != comb31_v2\n", cap);
+            ok = false;
+        }
+    }
+    // R = 31 exact: 16 .. 21 #2 i0..5, 22 .. 24 continuations (parents 16 .. 18), 25 .. 30 graft 5000 .. 5005 below node 1
+    const MgSpecTree t31 = build(gn, 1u, 31u);
+    bool             e31 = t31.n_nodes == 31u && t31.k == 15u && t31.n_alt == 15u;
+    for (uint32_t i = 0; e31 && i < 6u; ++i) e31 = t31.parent[16u + i] == int32_t(i) && t31.ids[16u + i] == a1[i];
+    for (uint32_t i = 0; e31 && i < 3u; ++i)
+        e31 = t31.parent[22u + i] == int32_t(16u + i) && t31.ids[22u + i] == draft[i + 1u];
+    for (uint32_t j = 0; e31 && j < 6u; ++j)
+        e31 = t31.ids[25u + j] == 5000 + int32_t(j) && t31.parent[25u + j] == (j == 0u ? 1 : int32_t(24u + j)) &&
+              t31.depth[25u + j] == int32_t(2u + j);
+    // R = 34: + tail #2 i6 / i7 + continuation below #2 i3 (node 19)
+    const MgSpecTree t34 = build(gn, 1u, 34u);
+    e31 = e31 && t34.n_nodes == 34u && t34.ids[31] == a1[6] && t34.ids[32] == a1[7] && t34.ids[33] == draft[4] &&
+          t34.parent[33] == 19;
+    if (!e31) std::printf("  hybrid_v2 R = 31 / 34 exact layout\n");
+    ok = ok && e31;
+    std::printf("[prop] %s T18 hybrid_v2 shapes (R 16..64 == model, echo / no grafts == comb31_v2, R = 31 exact)\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// True iff node c of t is the anchor, a chain node, a hedge candidate of its chain parent or a #2 -> #1 continuation.
+bool is_comb_candidate(const MgSpecTree& t, uint32_t c, const int32_t* draft, uint32_t k, const int32_t* a1,
+                       const int32_t* a2, const int32_t* a3) {
+    if (c <= k) return true;
+    const int32_t p  = t.parent[c];
+    const int32_t id = t.ids[c];
+    if (p >= 0 && uint32_t(p) < k)
+        return (a1 != nullptr && a1[p] == id) || (a2 != nullptr && a2[p] == id) || (a3 != nullptr && a3[p] == id);
+    if (p > int32_t(k)) {
+        const int32_t i = t.parent[p];
+        return i >= 0 && uint32_t(i) + 1u < k && a1 != nullptr && t.ids[p] == a1[i] && id == draft[i + 1];
+    }
+    return false;
+}
+
+// Random hybrid_v2 builds: R 1 .. 64, k 0 .. 15, duplicate / out-of-vocab / null tiers, 0 .. 5 grafts (null records,
+// out-of-range match depths, out-of-vocab ids, chain / hedge echoes) => InvalidArgument with *out untouched exactly on
+// the contract's conditions, else == the independent model, every invariant, <= 6 non-comb nodes, comb64 bit for bit
+// without grafts / outside [17, 63], the core intact whenever a graft landed, deterministic.
+bool t18_hybrid_v2(const BIn& in, std::string* why) {
+    prop::Rng      r(in.seed);
+    const uint32_t vocab = r.chance(1, 4) ? uint32_t(r.range(2, 8)) : uint32_t(r.range(8, 5000));
+    const uint32_t k     = r.chance(1, 3) ? kMgTreeMaxDraft : uint32_t(r.range(0, kMgTreeMaxDraft));
+    int32_t        hist  = r.chance(1, 8) ? 0 : int32_t(r.below(1u << 20));
+    if (r.chance(1, 10)) hist = int32_t(INT32_MAX) - int32_t(r.range(10, 16));  // around the hist + 15 boundary
+    int32_t draft[kMgTreeMaxDraft] = {};
+    int32_t a1[kMgTreeMaxDraft]    = {};
+    int32_t a2[kMgTreeMaxDraft]    = {};
+    int32_t a3[kMgTreeMaxDraft]    = {};
+    auto    pick_alt = [&](int32_t d, int32_t prev1, int32_t prev2) -> int32_t {
+        switch (r.below(9)) {
+            case 0: return -1 - int32_t(r.below(3));
+            case 1: return int32_t(vocab) + int32_t(r.below(3));
+            case 2: return d;
+            case 3: return prev1;
+            case 4: return prev2;
+            default: return int32_t(r.below(vocab));
+        }
+    };
+    const bool clean = r.chance(1, 4) && vocab >= 8u;  // all-valid distinct candidates
+    for (uint32_t i = 0; i < k; ++i) {
+        if (clean) {
+            draft[i] = int32_t(r.below(vocab / 4u) * 4u);
+            a1[i]    = draft[i] + 1;
+            a2[i]    = draft[i] + 2;
+            a3[i]    = draft[i] + 3;
+            continue;
+        }
+        draft[i] = int32_t(r.below(vocab));
+        a1[i]    = pick_alt(draft[i], draft[i], draft[i]);
+        a2[i]    = pick_alt(draft[i], a1[i], draft[i]);
+        a3[i]    = pick_alt(draft[i], a1[i], a2[i]);
+    }
+    int32_t anchor = int32_t(r.below(vocab));
+    bool    bad    = false;
+    if (r.chance(1, 30)) {
+        anchor = int32_t(vocab);
+        bad    = true;
+    }
+    if (k > 0u && r.chance(1, 30)) {
+        draft[r.below(k)] = -1;
+        bad               = true;
+    }
+    const int32_t* p1 = r.chance(1, 6) ? nullptr : a1;
+    const int32_t* p2 = r.chance(1, 6) ? nullptr : a2;
+    const int32_t* p3 = r.chance(1, 6) ? nullptr : a3;
+
+    // grafts (storage filled first; records point into it)
+    uint32_t ng = uint32_t(r.range(0, mg::kMgMaxSuffixGrafts));
+    if (r.chance(1, 25)) ng = mg::kMgMaxSuffixGrafts + 1u;
+    std::vector<std::vector<int32_t>> gstore(ng);
+    std::vector<MgSuffixGraft>        gr(ng);
+    for (uint32_t g = 0; g < ng; ++g) {
+        int32_t md = int32_t(r.range(0, k));
+        if (r.chance(1, 15)) md = r.chance(1, 2) ? -1 : int32_t(k) + 1;
+        const uint32_t len    = uint32_t(r.range(0, 20));
+        const uint32_t follow = uint32_t(r.range(0, len));  // echo the chain first (find_child reuse)
+        for (uint32_t j = 0; j < len; ++j) {
+            const int64_t d = int64_t(md) + int64_t(j);
+            if (j < follow && d >= 0 && d < int64_t(k)) {
+                gstore[g].push_back(draft[d]);
+                continue;
+            }
+            switch (r.below(7)) {
+                case 0: gstore[g].push_back(int32_t(vocab) + int32_t(r.below(2))); break;  // out of vocab: stop
+                case 1: gstore[g].push_back(k > 0u ? a1[r.below(k)] : 0); break;            // hedge echo
+                case 2: gstore[g].push_back(k > 0u ? draft[r.below(k)] : 0); break;
+                default: gstore[g].push_back(int32_t(r.below(vocab))); break;
+            }
+        }
+        gr[g].match_depth = md;
+        gr[g].len         = len;
+    }
+    for (uint32_t g = 0; g < ng; ++g) gr[g].ids = r.chance(1, 20) ? nullptr : gstore[g].data();
+    const MgSuffixGraft* gp = (ng > 0u && r.chance(1, 25)) ? nullptr : (ng > 0u ? gr.data() : nullptr);
+    if (ng > 0u && gp == nullptr) bad = true;
+    if (ng > mg::kMgMaxSuffixGrafts) bad = true;
+
+    uint32_t cap = r.chance(1, 4) ? 31u : uint32_t(r.range(1, kMgTreeMaxNodes));
+    if (r.chance(1, 40)) cap = kMgTreeMaxNodes + 1u;
+    if (cap < 1u + k || cap > kMgTreeMaxNodes) bad = true;
+    if (int64_t(hist) + int64_t(ng > 0u ? kMgTreeMaxDraft : k) > int64_t(INT32_MAX)) bad = true;
+
+    mg::MgTreeBuildOptions opt;
+    opt.vocab     = vocab;
+    opt.max_nodes = cap;
+    opt.comb31_v2 = int8_t(int(r.below(3)) - 1);  // ignored: hybrid_v2 always uses the v2 layout
+    MgSpecTree t{};
+    t.n_nodes      = 0xABCDu;
+    const Status s = mg::mg_tree_build_hybrid_v2(anchor, draft, k, p1, p2, p3, gp, ng, hist, &t, opt);
+    if (bad) {
+        if (s.code != ErrorCode::InvalidArgument || t.n_nodes != 0xABCDu)
+            return *why = "invalid input accepted / out touched", false;
+        return true;
+    }
+    if (!s.ok()) return *why = "build failed: " + s.message, false;
+    const auto want = hybrid_v2_model(anchor, draft, k, p1, p2, p3, gp, ng, vocab, cap);
+    if (!check_hybrid_v2(t, want, hist, cap, why)) return false;
+    for (uint32_t i = 0; i < k; ++i)
+        if (t.ids[i + 1u] != draft[i] || t.parent[i + 1u] != int32_t(i)) return *why = "chain != draft", false;
+
+    // comb64 (v2 forced) bit for bit without grafts / outside [17, 63]; otherwise <= 6 non-comb (graft) nodes
+    mg::MgTreeBuildOptions oc = opt;
+    oc.comb31_v2              = 1;
+    MgSpecTree c{};
+    if (!mg::mg_tree_build_comb64(anchor, draft, k, p1, p2, p3, hist, &c, oc).ok()) return *why = "comb64 failed", false;
+    if ((ng == 0u || cap < 17u || cap > 63u) && !same_tree(t, c)) return *why = "!= comb31_v2 without grafts", false;
+    uint32_t extra = 0;
+    for (uint32_t i = 0; i < t.n_nodes; ++i) extra += is_comb_candidate(t, i, draft, k, p1, p2, p3) ? 0u : 1u;
+    if (extra > mg::kMgHybridV2GraftSlots) return *why = "more than 6 graft nodes", false;
+
+    // A graft landed (tree != comb31_v2) => the full core (#2 i < 6 valid, continuations i < 3) sits at 1 + k .. in order.
+    if (!same_tree(t, c)) {
+        uint32_t n     = 1u + k;
+        int32_t  h2[6] = {-1, -1, -1, -1, -1, -1};
+        for (uint32_t i = 0; p1 != nullptr && i < std::min<uint32_t>(k, 6u); ++i) {
+            if (p1[i] < 0 || uint32_t(p1[i]) >= vocab || p1[i] == draft[i]) continue;
+            if (t.parent[n] != int32_t(i) || t.ids[n] != p1[i]) return *why = "core #2 hedge missing", false;
+            h2[i] = int32_t(n++);
+        }
+        for (uint32_t i = 0; i < 3u && i + 1u < k; ++i) {
+            if (h2[i] < 0) continue;
+            if (t.parent[n] != h2[i] || t.ids[n] != draft[i + 1u]) return *why = "core continuation missing", false;
+            ++n;
+        }
+        // the first graft node directly follows the core (grafts are placed before any tail candidate)
+        if (n >= t.n_nodes || t.alt_of[n] != -1 || t.depth[n] < 1)
+            return *why = "first graft node does not follow the core", false;
+    }
+
+    MgSpecTree t2{};
+    if (!mg::mg_tree_build_hybrid_v2(anchor, draft, k, p1, p2, p3, gp, ng, hist, &t2, opt).ok() || !same_tree(t, t2))
+        return *why = "non-deterministic", false;
+    return true;
+}
+
+bool t18_hybrid_v2_greedy(const GreedyIn& in, std::string* why) { return comb_greedy(in, why, CombMode::HybridV2); }
+
+// Wave G5b: hybrid_v2 default OFF; opt-in STATOR_MG_HYBRID_TREE_V2, kill switch STATOR_NO_MG_HYBRID_TREE_V2 wins;
+// independent of STATOR_MG_HYBRID_TREE in both directions.
+bool t19_hybrid_v2_env() {
+    const char* const names[3] = {mg::kMgHybridTreeV2Env, mg::kMgNoHybridTreeV2Env, mg::kMgHybridTreeEnv};
+    bool              had[3]   = {};
+    std::string       saved[3];
+    for (uint32_t i = 0; i < 3u; ++i) {
+        const char* v = std::getenv(names[i]);
+        had[i]        = v != nullptr;
+        saved[i]      = had[i] ? v : "";
+    }
+    struct Case {
+        const char* on;   // STATOR_MG_HYBRID_TREE_V2 (nullptr => unset)
+        const char* off;  // STATOR_NO_MG_HYBRID_TREE_V2 (nullptr => unset)
+        const char* h1;   // STATOR_MG_HYBRID_TREE (nullptr => unset)
+        bool        want;
+    };
+    static const Case kCases[] = {
+        {nullptr, nullptr, nullptr, false}, {"", nullptr, nullptr, false},   {"0", nullptr, nullptr, false},
+        {"1", nullptr, nullptr, true},      {"yes", nullptr, nullptr, true}, {"1", "", nullptr, true},
+        {"1", "0", nullptr, true},          {"1", "1", nullptr, false},      {"yes", "yes", nullptr, false},
+        {nullptr, "1", nullptr, false},     {nullptr, nullptr, "1", false},  {"1", nullptr, "1", true},
+        {"1", "1", "1", false},             {"0", nullptr, "1", false},
+    };
+    bool ok = std::strcmp(mg::kMgHybridTreeV2Env, "STATOR_MG_HYBRID_TREE_V2") == 0 &&
+              std::strcmp(mg::kMgNoHybridTreeV2Env, "STATOR_NO_MG_HYBRID_TREE_V2") == 0;
+    for (const Case& c : kCases) {
+        set_env(mg::kMgHybridTreeV2Env, c.on);
+        set_env(mg::kMgNoHybridTreeV2Env, c.off);
+        set_env(mg::kMgHybridTreeEnv, c.h1);
+        const bool got = mg::mg_hybrid_tree_v2_enabled();
+        if (got != c.want || mg::mg_hybrid_tree_enabled() != (c.h1 != nullptr)) {
+            ok = false;
+            std::printf("  v2='%s' kill='%s' hybrid64='%s' -> %d (want %d)\n", c.on != nullptr ? c.on : "<unset>",
+                        c.off != nullptr ? c.off : "<unset>", c.h1 != nullptr ? c.h1 : "<unset>", got ? 1 : 0,
+                        c.want ? 1 : 0);
+        }
+    }
+    for (uint32_t i = 0; i < 3u; ++i) set_env(names[i], had[i] ? saved[i].c_str() : nullptr);
+    std::printf("[prop] %s T19 hybrid_v2 default OFF, opt-in %s, kill switch %s, independent of %s\n",
+                ok ? "PASS" : "FAIL", mg::kMgHybridTreeV2Env, mg::kMgNoHybridTreeV2Env, mg::kMgHybridTreeEnv);
+    return ok;
+}
+
 bool cpu_props(const prop::Config& cfg) {
     bool all = true;
     auto gen = [](prop::Rng& r) {
@@ -2287,6 +2708,21 @@ bool cpu_props(const prop::Config& cfg) {
                   t16_comb_v2_greedy, [](const GreedyIn& in) { return fmt_u("seed", in.seed); }) &&
               all;
         all = t17_comb_v2_env() && all;
+        all = t18_hybrid_v2_shapes() && all;
+        all = prop::check<BIn>("T18 hybrid_v2 (R 1..65, k 0..15, 0..5 grafts) == model, invariants, comb31_v2 without "
+                               "grafts, <= 6 graft nodes, core intact, rejections",
+                               c500, gen, t18_hybrid_v2, show_b) &&
+              all;
+        all = prop::check<GreedyIn>(
+                  "T18b T=0 hybrid_v2 decode (comb31_v2 core + oracle suffix grafts + tail) == plain AR greedy", c500,
+                  [](prop::Rng& r) {
+                      GreedyIn in;
+                      in.seed = r.next_u64();
+                      return in;
+                  },
+                  t18_hybrid_v2_greedy, [](const GreedyIn& in) { return fmt_u("seed", in.seed); }) &&
+              all;
+        all = t19_hybrid_v2_env() && all;
     }
     return all;
 }

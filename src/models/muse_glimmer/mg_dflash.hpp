@@ -70,8 +70,11 @@
 //                                 any weight is ineligible.
 //   STATOR_MG_DF_MXF4_HEAD=1      OPT-IN (default OFF): the target lm_head top-16 runs the W4A4 head instead of the W4A16
 //                                 fused head / GEMV. Enabled ONLY when STATOR_MG_DF_MXF4_HEAD is set AND the kill switch
-//                                 STATOR_NO_MG_DF_MXF4_HEAD is NOT set AND the W4A4 body is enabled (the head reuses the
-//                                 body's quantized activations / scratch).
+//                                 STATOR_NO_MG_DF_MXF4_HEAD is NOT set (also off on devices < sm_120, under
+//                                 STATOR_NO_MG_DFLASH_MMA=1, or with an ineligible lm_head / draft rows). INDEPENDENT of
+//                                 the W4A4 body since Wave G4a (W4A16 body + W4A4 head is a valid split): it quantizes the
+//                                 final-normed draft rows itself (T = STATOR_MG_DF_MXF4_HEAD_TERMS: exactly "1" => 1,
+//                                 else 2 = default) into the shared MXF4 scratch (sized max(body, head) layout).
 //   STATOR_NO_MG_DF_KP_NVFP4=1    rollback (default ON): a_kp / m_kp stay BF16 (221.5 MB / step); default: quantized ONCE
 //                                 at load to NVFP4_G16 (62.3 MB; the BF16 never reaches the device) and run as an NVFP4
 //                                 linear (W4A4 with the opt-in body, else W4A16 / exact GEMV) + mg_df_dyn_conv_exact side 0
@@ -558,7 +561,7 @@ public:
     bool     fused_conv_enabled() const noexcept;   // fused conv / norm launches in use (Wave D3b)
     bool     smart_tree_enabled() const noexcept;   // best-first general tree in every proposal (Wave D2)
     bool     mxf4_body_enabled() const noexcept;    // native W4A4 drafter body / ingest chunks (Wave F3; OPT-IN)
-    bool     mxf4_head_enabled() const noexcept;    // native W4A4 lm_head top-16 (Wave F3; OPT-IN, needs the body)
+    bool     mxf4_head_enabled() const noexcept;    // native W4A4 lm_head top-16 (Wave F3; OPT-IN, body-independent G4a)
     bool     kp_nvfp4_enabled() const noexcept;     // a_kp / m_kp quantized to NVFP4 at load (Wave F3; default ON)
     uint32_t mxf4_terms() const noexcept;           // body activation terms (1 | 2; 0 while the W4A4 body is off)
     uint32_t suffix_max_k() const noexcept;         // STATOR_MG_SUFFIX_MAX_K (latched at create(), 1..63)

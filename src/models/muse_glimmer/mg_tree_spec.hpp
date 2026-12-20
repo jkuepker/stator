@@ -40,6 +40,11 @@
 // existing nodes (shared prefixes extend existing nodes) in the remaining slots. Opt-in STATOR_MG_HYBRID_TREE=1;
 // kill switch STATOR_NO_MG_HYBRID_TREE=1 wins (contract at the builder below).
 //
+// hybrid_v2 trees (mg_tree_build_hybrid_v2, Wave G5b): the comb31_v2 layout with up to 6 suffix-graft nodes spliced in
+// after its high-yield core (anchor + chain + #2 depths 1 .. 6 + #2 -> #1 continuations 1 .. 3), the comb31_v2 tail in
+// the remaining slots; no graft node => comb31_v2 bit for bit. Depth <= 15. Opt-in STATOR_MG_HYBRID_TREE_V2=1; kill
+// switch STATOR_NO_MG_HYBRID_TREE_V2=1 wins (contract at the builder below).
+//
 // Verify pass (ONE target forward over the n_nodes tree rows):
 //   * every tree row r is a query at absolute position node_pos[r]; its keys are the committed history (SWA ring /
 //     paged pool, positions < hist_len) plus its own root-to-r path (rows of the step K / V buffer selected by
@@ -94,6 +99,8 @@ inline constexpr const char* kMgNoHybridTreeEnv = "STATOR_NO_MG_HYBRID_TREE";  /
 inline constexpr const char* kMgTreeNodesEnv    = "STATOR_MG_TREE_NODES";  // smart-tree node budget (1 .. 64)
 inline constexpr const char* kMgComb31V2Env     = "STATOR_MG_COMB31_V2";     // comb64 v2 slot layout opt-in (default off)
 inline constexpr const char* kMgNoComb31V2Env   = "STATOR_NO_MG_COMB31_V2";  // comb64 v2 slot layout kill switch
+inline constexpr const char* kMgHybridTreeV2Env   = "STATOR_MG_HYBRID_TREE_V2";     // hybrid_v2 opt-in (default off)
+inline constexpr const char* kMgNoHybridTreeV2Env = "STATOR_NO_MG_HYBRID_TREE_V2";  // hybrid_v2 kill switch
 
 // comb64 v2 slot layout (Wave G3b, mg_tree_build_comb64): applies iff enabled AND max_nodes in [17, 63]; tier sizes.
 inline constexpr uint32_t kMgComb31V2MinNodes = 17;  // 1 + 15 + 1: below, k = 15 leaves no hedge slot to re-allocate
@@ -102,6 +109,16 @@ inline constexpr uint32_t kMgComb31V2ShallowH2 = 8;  // P1: #2 hedges at depths 
 inline constexpr uint32_t kMgComb31V2Cont      = 4;  // P2: #2 -> #1 continuations below the depth 1 .. 4 #2 hedges
 inline constexpr uint32_t kMgComb31V2H3        = 3;  // P3: #3 hedges at depths 1 .. 3
 inline constexpr uint32_t kMgComb31V2H4        = 1;  // P4: #4 hedge at depth 1
+
+// hybrid_v2 (Wave G5b, mg_tree_build_hybrid_v2): comb31_v2 core + suffix grafts + the comb31_v2 tail; same R range.
+inline constexpr uint32_t kMgHybridV2CoreH2     = 6;                // core: #2 hedges at depths 1 .. 6
+inline constexpr uint32_t kMgHybridV2CoreCont   = 3;                // core: #2 -> #1 continuations below #2 depths 1 .. 3
+inline constexpr uint32_t kMgHybridV2GraftSlots = 6;                // new graft nodes per tree (R = 31: 31 - 25 = 6)
+inline constexpr uint32_t kMgHybridV2MaxDepth   = kMgTreeMaxDraft;  // graft depth cap: tree.k <= 15 (verify kd <= 15)
+static_assert(1u + kMgTreeMaxDraft + kMgHybridV2CoreH2 + kMgHybridV2CoreCont + kMgHybridV2GraftSlots == 31u &&
+                  kMgHybridV2CoreH2 <= kMgComb31V2ShallowH2 &&
+                  kMgHybridV2CoreCont <= kMgComb31V2Cont && kMgHybridV2CoreCont <= kMgHybridV2CoreH2,
+              "hybrid_v2 at R = 31, k = 15: 1 + 15 + 6 + 3 core nodes + 6 graft slots; core inside comb31_v2 P1 / P2");
 
 static_assert(1u + 2u * kMgTreeMaxDraft <= kMgTreeMaxNodes, "anchor + full main chain + one alt per depth fits R");
 static_assert(1u + kMgTreeMaxDraft + kMgTreeMaxDraft + (kMgTreeMaxDraft - 1u) + kMgTreeMaxDraft <= kMgTreeMaxNodes,
@@ -128,9 +145,15 @@ bool mg_comb31_v2_enabled() noexcept;
 // mg_comb31_v2_enabled() latched ONCE per process (thread-safe function-local static, first call) — what
 // mg_tree_build_comb64 consults for MgTreeBuildOptions::comb31_v2 < 0, so the decode hot path calls getenv only once
 // (on the first comb64 build of the process), never per step.
-// NOTE: unlike STATOR_MG_HYBRID_TREE this flag is NOT cross-checked by tp_check_peer (mg_graph.cpp) — TP = 2 ranks
-// must be launched with the same STATOR_MG_COMB31_V2 / STATOR_NO_MG_COMB31_V2 values or they build different trees.
+// The engine (mg_graph.cpp, Wave G5b) latches it ONCE in create(), passes it explicitly as MgTreeBuildOptions::comb31_v2
+// and cross-checks it between the TP = 2 ranks in tp_check_peer (word 9 bit 23) — mismatched launches are refused.
 bool mg_comb31_v2_latched() noexcept;
+
+// hybrid_v2 builder opt-in (Wave G5b; default OFF). True ONLY when STATOR_MG_HYBRID_TREE_V2 is set to a value other than
+// "" / "0" AND STATOR_NO_MG_HYBRID_TREE_V2 is NOT set to a value other than "" / "0" (kill switch wins). Reads the
+// environment on every call: the engine latches it ONCE in create() (tp_check_peer word 9 bit 24); the builder itself
+// never reads the environment.
+bool mg_hybrid_tree_v2_enabled() noexcept;
 
 // Smart-tree / comb tree node budget: STATOR_MG_TREE_NODES as a plain decimal integer (optional sign, whole string
 // consumed), clamped to [1, kMgTreeMaxNodes]; unset / empty / non-numeric => kMgTreeDefaultNodes (31: flat #1 + #2
@@ -172,7 +195,8 @@ struct MgTreeBuildOptions {
     uint32_t max_nodes    = kMgTreeMaxNodes;  // R budget, in [1 + k, 64]; alternates beyond it are dropped
     uint32_t vocab        = vocab_size;       // ids must lie in [0, vocab)
     float    min_alt_prob = 0.0f;             // with alt_probs: alt i kept iff alt_probs[i] >= min_alt_prob (NaN drops)
-    int8_t   comb31_v2    = -1;  // mg_tree_build_comb64 only: < 0 => mg_comb31_v2_latched(), 0 => v1 layout, > 0 => v2
+    int8_t   comb31_v2    = -1;  // mg_tree_build_comb64 only (hybrid_v2 forces v2): < 0 => mg_comb31_v2_latched(),
+                                 // 0 => v1 layout, > 0 => v2
 };
 
 struct MgSpecTree {
@@ -295,6 +319,32 @@ Status mg_tree_build_hybrid64(int32_t anchor, const int32_t* draft, uint32_t k, 
                               const float* alt1_probs, const int32_t* alt2, const int32_t* alt3,
                               const MgSuffixGraft* grafts, uint32_t n_grafts, int32_t hist_pos, MgSpecTree* out,
                               const MgTreeBuildOptions& opt = {});
+
+// hybrid_v2 tree (Wave G5b): comb31_v2 skeleton + suffix grafts. draft / alt1 / alt2 / alt3 exactly as
+// mg_tree_build_comb64 (k <= 15); grafts as MgSuffixGraft (<= kMgMaxSuffixGrafts, in priority order). The v2 slot layout
+// is always used (opt.comb31_v2 is ignored).
+//   * n_grafts == 0, or opt.max_nodes outside [17, 63] (grafts ignored): == mg_tree_build_comb64 with comb31_v2 = 1
+//     (the comb31_v2 layout in [17, 63], the v1 comb outside), bit for bit.
+//   * otherwise nodes are appended in this order until opt.max_nodes is reached:
+//       1. anchor + #1 chain (nodes 0 .. k);
+//       2. core: #2 hedges i = 0 .. kMgHybridV2CoreH2 - 1, then #2 -> #1 continuations i = 0 .. kMgHybridV2CoreCont - 1
+//          (the comb31_v2 P1 / P2 prefix; R = 31, k = 15, all valid: 1 + 15 + 6 + 3 = 25 nodes);
+//       3. grafts g = 0 .. n_grafts - 1 below chain node match_depth (skipped: ids == nullptr, len == 0, match_depth
+//          outside [0, k]): each id either follows the existing child with that token (no slot used) or becomes a new
+//          node (parent = the current node, alt_of -1, prob 1.0f) while fewer than min(max_nodes - n_core,
+//          kMgHybridV2GraftSlots) new nodes were added and the current node's depth < kMgHybridV2MaxDepth (15); a graft
+//          stops at its first out-of-vocab id or when no new node may be added;
+//       4. tail: the remaining comb31_v2 candidates in comb31_v2 priority order (#2 i = 6 .. 7, continuation i = 3, #3
+//          i = 0 .. 2, #4 i = 0, then P5 .. P8), dedup'd against every existing child (incl. graft nodes).
+//     If step 3 added no node the result is the comb31_v2 build (same node set; comb31_v2 numbering), bit for bit.
+// Output: strictly topological, unique siblings, depth <= 15, k == max_depth == the deepest node's depth (>= chain length:
+// a graft may extend past a short chain), n_alt == n_nodes - 1 - k, alt_of = i for hedges (-1 else), prob 1.0f.
+// InvalidArgument (out untouched) on the mg_tree_build_comb64 conditions plus n_grafts > 4, grafts == nullptr with
+// n_grafts > 0, and hist_pos + 15 overflowing int32 when n_grafts > 0.
+Status mg_tree_build_hybrid_v2(int32_t anchor, const int32_t* draft, uint32_t k, const int32_t* alt1,
+                               const int32_t* alt2, const int32_t* alt3, const MgSuffixGraft* grafts,
+                               uint32_t n_grafts, int32_t hist_pos, MgSpecTree* out,
+                               const MgTreeBuildOptions& opt = {});
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Exact T = 0 greedy acceptance

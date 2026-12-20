@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <string>
 
 namespace stator::muse_glimmer {
@@ -106,18 +107,39 @@ static_assert(kMgComb31V2ShallowH2 <= kMgTreeMaxDraft && kMgComb31V2Cont <= kMgT
 static_assert(kMgComb31V2MinNodes == 2u + kMgTreeMaxDraft && kMgComb31V2MaxNodes + 1u == kMgTreeMaxNodes,
               "comb64 v2 range: at least one hedge slot at k = 15, below the full 64-row comb");
 
+// hybrid_v2 (Wave G5b): the same 8 tiers split around the graft phase. Core = P1 / P2 cut at the hybrid_v2 core sizes;
+// tail = the rest of P1 / P2 followed by P3 .. P8 (the comb31_v2 order, minus the core). Core + tail partition exactly
+// the (kind, i) candidates of kCombV2Tiers, so with zero graft nodes the node SET equals comb31_v2's.
+constexpr CombV2Tier kHybridV2Core[] = {
+    {kCombH2, 0u, kMgHybridV2CoreH2},    // #2 hedges at depths 1 .. 6
+    {kCombC21, 0u, kMgHybridV2CoreCont},  // #2 -> #1 continuations below the depth 1 .. 3 #2 hedges
+};
+constexpr CombV2Tier kHybridV2Tail[] = {
+    {kCombH2, kMgHybridV2CoreH2, kMgComb31V2ShallowH2},  // rest of P1 (#2 depths 7 .. 8)
+    {kCombC21, kMgHybridV2CoreCont, kMgComb31V2Cont},    // rest of P2 (continuation below the depth 4 #2 hedge)
+    kCombV2Tiers[2], kCombV2Tiers[3], kCombV2Tiers[4], kCombV2Tiers[5], kCombV2Tiers[6], kCombV2Tiers[7],
+};
+static_assert(kMgHybridV2CoreH2 <= kMgComb31V2ShallowH2 && kMgHybridV2CoreCont <= kMgComb31V2Cont,
+              "hybrid_v2 core is a prefix of the comb31_v2 P1 / P2 tiers");
+static_assert(kCombV2Tiers[0].kind == kCombH2 && kCombV2Tiers[0].lo == 0u && kCombV2Tiers[0].hi == kMgComb31V2ShallowH2 &&
+                  kCombV2Tiers[1].kind == kCombC21 && kCombV2Tiers[1].lo == 0u &&
+                  kCombV2Tiers[1].hi == kMgComb31V2Cont,
+              "hybrid_v2 core + tail cover exactly the comb31_v2 tiers (P1 / P2 split, P3 .. P8 verbatim)");
+
 bool comb_v2_applies(int8_t sel, uint32_t cap) noexcept {
     const bool on = sel < 0 ? mg_comb31_v2_latched() : sel > 0;
     return on && cap >= kMgComb31V2MinNodes && cap <= kMgComb31V2MaxNodes;
 }
 
-// Fills nodes [n, cap) of a tree holding the anchor + k chain nodes; returns the new node count.
-uint32_t comb_v2_fill(MgSpecTree* t, uint32_t n, uint32_t cap, const int32_t* draft, uint32_t k, const int32_t* alt1,
+// Fills nodes [n, cap) with the candidates of tiers[0 .. n_tiers) (a tree holding at least the anchor + k chain nodes);
+// returns the new node count. h2_idx[i] (caller-owned, -1 = none) = node index of the #2 hedge below chain node i: set by
+// the #2 tiers, read by the continuation tiers, so the state carries across consecutive calls (hybrid_v2 core / tail).
+uint32_t comb_v2_fill(MgSpecTree* t, uint32_t n, uint32_t cap, const CombV2Tier* tiers, uint32_t n_tiers,
+                      int32_t (&h2_idx)[kMgTreeMaxDraft], const int32_t* draft, uint32_t k, const int32_t* alt1,
                       const int32_t* alt2, const int32_t* alt3, uint32_t vocab) noexcept {
-    int32_t h2_idx[kMgTreeMaxDraft];  // node index of the #2 hedge below chain node i, -1 = none
-    for (int32_t& x : h2_idx) x = -1;
     const int32_t* const src[4] = {alt1, nullptr, alt2, alt3};  // indexed by CombV2Kind (continuations use draft)
-    for (const CombV2Tier& tier : kCombV2Tiers) {
+    for (uint32_t ti = 0; ti < n_tiers; ++ti) {
+        const CombV2Tier& tier = tiers[ti];
         const uint32_t hi = tier.hi < k ? tier.hi : k;
         for (uint32_t i = tier.lo; i < hi && n < cap; ++i) {
             int32_t parent = int32_t(i);
@@ -152,6 +174,10 @@ bool mg_tree_verify_enabled() noexcept { return env_flag_unset(kMgNoTreeVerifyEn
 bool mg_smart_tree_enabled() noexcept { return !env_flag_unset(kMgSmartTreeEnv) && env_flag_unset(kMgNoSmartTreeEnv); }
 
 bool mg_hybrid_tree_enabled() noexcept { return !env_flag_unset(kMgHybridTreeEnv) && env_flag_unset(kMgNoHybridTreeEnv); }
+
+bool mg_hybrid_tree_v2_enabled() noexcept {
+    return !env_flag_unset(kMgHybridTreeV2Env) && env_flag_unset(kMgNoHybridTreeV2Env);
+}
 
 bool mg_comb31_v2_enabled() noexcept { return !env_flag_unset(kMgComb31V2Env) && env_flag_unset(kMgNoComb31V2Env); }
 
@@ -298,7 +324,10 @@ Status mg_tree_build_comb64(int32_t anchor, const int32_t* draft, uint32_t k, co
 
     // ---- Wave G3b v2 slot layout (opt-in, R in [17, 63]); otherwise the v1 tiers below, unchanged
     if (comb_v2_applies(opt.comb31_v2, cap)) {
-        n           = comb_v2_fill(&t, n, cap, draft, k, alt1, alt2, alt3, opt.vocab);
+        int32_t h2_idx[kMgTreeMaxDraft];
+        for (int32_t& x : h2_idx) x = -1;
+        n = comb_v2_fill(&t, n, cap, kCombV2Tiers, uint32_t(std::size(kCombV2Tiers)), h2_idx, draft, k, alt1, alt2,
+                         alt3, opt.vocab);
         t.n_alt     = n - 1u - k;
         t.max_depth = k;  // continuations sit at depth i + 2 <= k
         finish_tree(&t, n);
@@ -511,6 +540,79 @@ Status mg_tree_build_hybrid64(int32_t anchor, const int32_t* draft, uint32_t k, 
             ++n;
         }
     }
+
+    uint32_t md = 0;
+    for (uint32_t c = 0; c < n; ++c) md = std::max<uint32_t>(md, uint32_t(t.depth[c]));
+    t.k         = md;
+    t.max_depth = md;
+    t.n_alt     = n - 1u - md;
+    finish_tree(&t, n);
+    *out = t;
+    return Status::Ok();
+}
+
+Status mg_tree_build_hybrid_v2(int32_t anchor, const int32_t* draft, uint32_t k, const int32_t* alt1,
+                               const int32_t* alt2, const int32_t* alt3, const MgSuffixGraft* grafts,
+                               uint32_t n_grafts, int32_t hist_pos, MgSpecTree* out, const MgTreeBuildOptions& opt) {
+    if (out == nullptr) return bad("out == nullptr");
+    if (k > kMgTreeMaxDraft) return bad("k > 15");
+    if (k > 0u && draft == nullptr) return bad("draft == nullptr with k > 0");
+    if (opt.vocab == 0u) return bad("vocab == 0");
+    if (!in_vocab(anchor, opt.vocab)) return bad("anchor id outside [0, vocab)");
+    for (uint32_t i = 0; i < k; ++i)
+        if (!in_vocab(draft[i], opt.vocab)) return bad("draft id outside [0, vocab)");
+    if (n_grafts > kMgMaxSuffixGrafts) return bad("n_grafts > 4");
+    if (n_grafts > 0u && grafts == nullptr) return bad("grafts == nullptr with n_grafts > 0");
+    if (hist_pos < 0) return bad("hist_pos < 0");
+    if (int64_t(hist_pos) + int64_t(n_grafts > 0u ? kMgHybridV2MaxDepth : k) > int64_t(INT32_MAX))
+        return bad("hist_pos + depth overflows int32");
+    if (opt.max_nodes < 1u + k || opt.max_nodes > kMgTreeMaxNodes) return bad("max_nodes outside [1 + k, 64]");
+
+    // comb31_v2 forced on (v1 bit for bit outside [17, 63]): the result whenever no graft node is placed.
+    MgTreeBuildOptions co = opt;
+    co.comb31_v2          = 1;
+    const uint32_t cap    = opt.max_nodes;
+    if (n_grafts == 0u || cap < kMgComb31V2MinNodes || cap > kMgComb31V2MaxNodes)
+        return mg_tree_build_comb64(anchor, draft, k, alt1, alt2, alt3, hist_pos, out, co);
+
+    // ---- anchor + #1 chain, then the comb31_v2 high-yield core (#2 depths 1 .. 6, continuations below #2 1 .. 3)
+    MgSpecTree t{};
+    t.hist_pos = hist_pos;
+    add_node(&t, 0u, -1, anchor, -1, 1.0f);
+    for (uint32_t i = 0; i < k; ++i) add_node(&t, i + 1u, int32_t(i), draft[i], -1, 1.0f);
+    int32_t h2_idx[kMgTreeMaxDraft];  // shared by core and tail: tail continuations hang below core #2 hedges
+    for (int32_t& x : h2_idx) x = -1;
+    uint32_t n = comb_v2_fill(&t, 1u + k, cap, kHybridV2Core, uint32_t(std::size(kHybridV2Core)), h2_idx, draft, k,
+                              alt1, alt2, alt3, opt.vocab);
+
+    // ---- suffix grafts: <= kMgHybridV2GraftSlots NEW nodes (shared prefixes reuse existing nodes for free), depth <= 15
+    const uint32_t n_core = n;
+    const uint32_t room   = cap - n;
+    const uint32_t gcap   = n + (room < kMgHybridV2GraftSlots ? room : kMgHybridV2GraftSlots);
+    for (uint32_t g = 0; g < n_grafts && n < gcap; ++g) {
+        const MgSuffixGraft& sg = grafts[g];
+        if (sg.ids == nullptr || sg.len == 0u || sg.match_depth < 0 || uint32_t(sg.match_depth) > k) continue;
+        int32_t cur = sg.match_depth;  // chain node index == depth
+        for (uint32_t j = 0; j < sg.len; ++j) {
+            const int32_t id = sg.ids[j];
+            if (!in_vocab(id, opt.vocab)) break;
+            const int32_t existing = find_child(t, n, cur, id);
+            if (existing >= 0) {
+                cur = existing;
+                continue;
+            }
+            if (n >= gcap || t.depth[cur] >= int32_t(kMgHybridV2MaxDepth)) break;
+            add_node(&t, n, cur, id, -1, 1.0f);
+            cur = int32_t(n);
+            ++n;
+        }
+    }
+    // Every graft echoed existing nodes (or was skipped): the exact comb31_v2 layout (same node set, comb31_v2 order).
+    if (n == n_core) return mg_tree_build_comb64(anchor, draft, k, alt1, alt2, alt3, hist_pos, out, co);
+
+    // ---- the rest of comb31_v2 into the unused tail slots (dedup'd against graft nodes)
+    n = comb_v2_fill(&t, n, cap, kHybridV2Tail, uint32_t(std::size(kHybridV2Tail)), h2_idx, draft, k, alt1, alt2, alt3,
+                     opt.vocab);
 
     uint32_t md = 0;
     for (uint32_t c = 0; c < n; ++c) md = std::max<uint32_t>(md, uint32_t(t.depth[c]));
