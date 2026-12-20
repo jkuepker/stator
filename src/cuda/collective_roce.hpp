@@ -38,8 +38,9 @@
 //  CTAs >= 1 zero-fill one padded row each and never wait), else stage_multi -> wait_ack ->
 //  st_roce_combine_res_norm_mxf4_multi_exact<T><<<rows_padded, 256>>> (CTA r < rows: row r, r >= rows: zero row).
 //  FP8 wire (Wave G2b, kRoceOpResNormFP8, one chunk of rows * fp8_row_wire_bytes(d) <= slot_bytes, host-validated):
-//  rows > 1 or wire > 64 KiB (with a device ticket) -> st_roce_stage_fp8_multi_exact<<<rows, 256>>> (CTA r quantizes
-//  row r, the last CTA rings) -> wait_ack -> st_roce_combine_res_norm_fp8_multi_exact<T><<<rows | rows_padded, 256>>>;
+//  rows > 1 or wire > 64 KiB (with a device ticket) -> st_roce_stage_fp8_multi_exact<<<rows * split, 256>>> (split =
+//  fp8_stage_split(rows, d) CTAs quantize disjoint 16 B-aligned group ranges of each row, Wave G5c; the last CTA
+//  rings) -> wait_ack -> st_roce_combine_res_norm_fp8_multi_exact<T><<<rows | rows_padded, 256>>>;
 //  else st_roce_allreduce_fp8_res_norm_exact<T><<<1 (+ rows_padded - rows), 256>>> (T = 0: no MXF4).
 //
 // ---- Slot-reuse invariants (kRoceSlots = 4, lookahead 1 => kRoceMaxInFlight = 2) ---------------------------------------
@@ -48,14 +49,29 @@
 //  R2 (peer stage_recv): the peer's proxy RDMA-writes seq k into OUR stage_recv[k % 4] only after the peer rang k
 //                        => (R1) the peer finished wait_ack(k-2) => we delivered k-2 => we rang k-2 => (R1) our
 //                        combine(k-4), the previous reader of slot k % 4, has completed. No overwrite mid-combine.
-//  R3 (our stage_send) : the GPU overwrites stage_send[k % 4] (stage(k)) only after ack(k-2); the proxy acks a seq only
-//                        after every NON-inline send WR of that seq completed (inline payloads are copied into the WQE
-//                        at post time), and acks are in order => the NIC finished reading slot k % 4 (seq k-4).
+//  R3 (our stage_send) : the GPU overwrites stage_send[k % 4] (stage(k)) only after ack(k-2) (dev_seq <= ack_seq), so
+//                        the NIC must have finished reading slot k % 4 for seq k-4 before ack(k-2) is published, i.e.
+//                        ack(j) requires send_done >= j - (kRoceSlots - kRoceMaxInFlight) = j - 2, where send_done is
+//                        the highest seq s such that every NON-inline send WR of every seq <= s completed (inline
+//                        payloads are copied into the WQE at post time and never count).
+//                        Legacy (STATOR_NO_ROCE_R3_PIPE=1, and the loopback plane): ack(j) waits for send_done >= j,
+//                        i.e. the local send CQEs of j itself — a full local send-completion round trip (the peer's
+//                        RC ACK) on EVERY ack.
+//                        Pipelined (Wave G5c, IB plane default): ack(j) waits for send_done + kRoceR3PipeLag >= j
+//                        (lag 1: one seq of margin over the tight bound 2). The send CQEs of j are then reaped while
+//                        the GPU combines j and runs the next layer. RoceSendTracker (below) keeps a per-seq HCA mask
+//                        for the <= kRoceR3PipeLag + 1 seqs with outstanding sends (send wr_id carries seq's low 32
+//                        bits; a CQE is accepted only for an outstanding (seq, HCA)); every HCA with outstanding sends
+//                        is polled even when the current seq's stripe plan does not use it. Teardown drains them
+//                        (bounded) before the QPs are destroyed. barrier() / broadcast need no drain: they are
+//                        TCP-only, and the NIC only ever reads communicator-owned staging, never user buffers.
 //  R4 (descriptor)     : cmd[k % 4] is rewritten for seq k only after ack(k-2), i.e. after the proxy consumed cmd for
 //                        k-4. The proxy validates cmd.seq == k and req_seq - ack_seq <= kRoceMaxInFlight.
-//  R5 (proxy skew)     : the proxy is strictly sequential (post k, wait for the peer's k and our non-inline send CQEs,
+//  R5 (proxy skew)     : the proxy is strictly sequential (post k, wait for the peer's k and the R3 send condition,
 //                        ack k, then k+1), so a peer can be at most ONE seq ahead on the wire: per-HCA early-arrival
-//                        counters for seq k+1 absorb any cross-HCA interleaving (1..4 HCAs) deterministically.
+//                        counters for seq k+1 absorb any cross-HCA interleaving (1..4 HCAs) deterministically. The
+//                        skew depends only on the recv gate (a peer posts k+1 only after it received our k), so the
+//                        pipelined R3 leaves R5 unchanged.
 //
 // ---- Contract --------------------------------------------------------------------------------------------------------
 //  * Both ranks issue the same sequence of collectives with identical counts / ops (like NCCL). One communicator
@@ -126,6 +142,33 @@ constexpr uint64_t fp8_row_wire_bytes(uint32_t d_model) noexcept {
 }
 static_assert(fp8_row_wire_bytes(6656) == 6864 && fp8_row_wire_bytes(128) == 144 && fp8_row_wire_bytes(8192) == 8448,
               "FP8 wire row = d + 4 * d / 128 rounded up to 16 B");
+
+// Wave G5c: multi-CTA FP8 stage geometry. A wire row's tail [d, wire_row) is `fp8_tail_words(ng)` 32-bit words (ng =
+// d / 128 group scales + zero pad to 16 B). With split == 2 the row is quantized by TWO CTAs (grid = rows * 2, CTA
+// 2 r + h): h = 0 owns groups [0, hg) (codes [0, 128 hg), tail words [0, hg)), h = 1 owns groups [hg, ng) (codes
+// [128 hg, d), tail words [hg, tail_words) incl. the pad), hg = fp8_split_half_groups(ng). hg is a multiple of 4, so
+// the two CTAs' tail stores never share a 16 B word, and every group's scale word lives in its owner CTA's tail range.
+// Each half holds <= 32 groups = <= 256 chunks of 16 elements: ONE chunk per thread of a 256-thread CTA. split == 1
+// (ng < 8, rows > kRoceMaxCtas, or anything not host-valid) is the Wave G4b one-CTA-per-row map (2 chunks / thread).
+inline constexpr uint32_t kRoceFp8SplitMinGroups = 8;  // d >= 1024: both halves non-empty and 16 B aligned
+constexpr uint32_t fp8_tail_words(uint32_t ng) noexcept { return (ng + 3u) & ~3u; }
+constexpr uint32_t fp8_split_half_groups(uint32_t ng) noexcept { return ((ng >> 1) + 3u) & ~3u; }
+constexpr uint32_t fp8_stage_split(uint32_t rows, uint32_t d_model) noexcept {
+    return (rows >= 1u && rows <= kRoceMaxCtas && d_model % kRoceFp8Group == 0u && d_model <= kRoceResNormMaxDim &&
+            d_model / kRoceFp8Group >= kRoceFp8SplitMinGroups)
+               ? 2u
+               : 1u;
+}
+static_assert(fp8_tail_words(6656 / 128) * 4 == fp8_row_wire_bytes(6656) - 6656 &&
+                  fp8_tail_words(1) * 4 == fp8_row_wire_bytes(128) - 128 &&
+                  fp8_tail_words(64) * 4 == fp8_row_wire_bytes(8192) - 8192,
+              "tail words == (wire_row - d) / 4");
+static_assert(fp8_split_half_groups(52) == 28 && fp8_split_half_groups(8) == 4 && fp8_split_half_groups(9) == 4 &&
+                  fp8_split_half_groups(63) == 32 && fp8_split_half_groups(64) == 32,
+              "half split: 4-group (16 B) aligned, each half <= 32 groups");
+static_assert(fp8_stage_split(31, 6656) == 2 && fp8_stage_split(31, 896) == 1 && fp8_stage_split(49, 6656) == 1 &&
+                  fp8_stage_split(48, 1024) == 2,
+              "split only for d >= 1024 and rows <= kRoceMaxCtas");
 constexpr bool is_res_norm_op(uint32_t op) noexcept { return op == kRoceOpResNormBF16 || op == kRoceOpResNormFP8; }
 
 // DoorbellCtrl::fault_code values (set by the GPU together with the sticky fault_flag).
@@ -317,6 +360,9 @@ bool roce_v24_fast_enabled() noexcept;
 // Live rollback (re-read on every call): STATOR_NO_MG_ROCE_FUSE=1 makes all_reduce_bf16_res_norm return Unsupported
 // (callers fall back to all_reduce_bf16 + the unfused norm / res_add kernel). STATOR_NO_V24_ROCE_FAST=1 does too.
 bool roce_mg_fuse_enabled() noexcept;
+// Wave G5c rollback, read ONCE at create: STATOR_NO_ROCE_R3_PIPE=1 restores the legacy R3 ack gate (ack(j) waits for
+// the local send CQEs of j itself). Default: pipelined R3 on the IB plane (the loopback plane has no send CQEs).
+bool roce_r3_pipe_enabled() noexcept;
 // Defaults overridden by STATOR_ROCE_STAGING_BYTES, STATOR_ROCE_TIMEOUT_MS, STATOR_ROCE_CONNECT_TIMEOUT_MS,
 // STATOR_ROCE_GID_INDEX and STATOR_NO_V23_ROCE_STRIPE.
 RoceOptions options_from_env();
@@ -336,6 +382,81 @@ struct StripePlan {
 StripePlan plan_stripes(uint64_t nbytes, uint32_t num_hcas, bool stripe_enabled) noexcept;
 // IBV_SEND_INLINE iff nbytes <= 4 KiB and nbytes <= the QP's actual max_inline_data.
 bool use_inline(uint64_t nbytes, uint32_t max_inline_data) noexcept;
+
+// ---- Wave G5c: pipelined R3 (see "Slot-reuse invariants" above) ------------------------------------------------------
+// Pipelined ack gate: ack(j) once send_done + kRoceR3PipeLag >= j. The tight bound is kRoceSlots - kRoceMaxInFlight
+// (= 2: after ack(j) the GPU may stage j + 2 into the slot last sent as j - 2); lag 1 keeps one seq of margin.
+inline constexpr uint32_t kRoceR3PipeLag = 1;
+static_assert(kRoceR3PipeLag + kRoceMaxInFlight <= kRoceSlots, "R3 pipe: slot k % 4 send-complete before stage(k + 4)");
+static_assert(kRoceR3PipeLag + 1 <= kRoceSlots, "R3 pipe: outstanding send seqs fit the tracker ring");
+
+// Per-seq outstanding NON-inline send WRs, one bit per HCA (each seq posts at most one WR per HCA), for the seqs
+// (done, posted] (<= kRoceSlots of them, ring index seq % kRoceSlots). Proxy-thread only; pure (unit-tested). Usage per
+// seq: begin(seq) -> add(hca) after each non-inline post -> seal(); complete(wseq, hca) per signaled non-inline send CQE
+// (wseq = the low 32 bits carried in wr_id, unambiguous inside a <= 4-seq window across the 2^32 wrap). The open seq is
+// never retired before seal(), so a CQE that arrives between two of its posts cannot release it early.
+class RoceSendTracker {
+public:
+    // Every seq <= seq has no outstanding send (proxy start: seq = ack_seq).
+    void reset(uint64_t seq) noexcept {
+        posted_ = seq;
+        done_   = seq;
+        open_   = false;
+        for (uint32_t& m : mask_) m = 0;
+    }
+    // Opens seq (== posted + 1, nothing open, ring entry free: seq - kRoceSlots <= done). false: protocol error.
+    bool begin(uint64_t seq) noexcept {
+        if (open_ || seq != posted_ + 1 || seq - done_ > kRoceSlots) return false;
+        mask_[seq % kRoceSlots] = 0;
+        posted_                 = seq;
+        open_                   = true;
+        return true;
+    }
+    // A non-inline WR of the open seq was posted on `hca`. false: nothing open, bad HCA or a second WR on that HCA.
+    bool add(uint32_t hca) noexcept {
+        if (!open_ || hca >= kRoceMaxHcas) return false;
+        uint32_t& m = mask_[posted_ % kRoceSlots];
+        if ((m >> hca) & 1u) return false;
+        m |= 1u << hca;
+        return true;
+    }
+    // Every WR of the open seq is posted.
+    void seal() noexcept {
+        open_ = false;
+        advance();
+    }
+    // Signaled non-inline send CQE of the seq with low 32 bits `wseq` on `hca`. false: no such outstanding (seq, hca)
+    // (stale, duplicate or foreign completion).
+    bool complete(uint32_t wseq, uint32_t hca) noexcept {
+        const uint32_t d = wseq - static_cast<uint32_t>(done_);  // 1 .. posted - done for an outstanding seq
+        if (d == 0 || d > posted_ - done_ || hca >= kRoceMaxHcas) return false;
+        uint32_t& m = mask_[(done_ + d) % kRoceSlots];
+        if (((m >> hca) & 1u) == 0) return false;
+        m &= ~(1u << hca);
+        advance();
+        return true;
+    }
+    // R3 ack gate (lag 0: legacy, the seq's own sends; kRoceR3PipeLag: pipelined). Never underflows.
+    bool     ack_ready(uint64_t seq, uint32_t lag) const noexcept { return done_ + lag >= seq; }
+    bool     settled() const noexcept { return !open_ && done_ == posted_; }
+    uint64_t send_done() const noexcept { return done_; }
+    uint64_t posted() const noexcept { return posted_; }
+    // HCAs that still owe a send CQE (they must be polled even when the current seq's stripe plan skips them).
+    uint32_t busy_hcas() const noexcept {
+        uint32_t b = 0;
+        for (uint64_t s = done_ + 1; s <= posted_; ++s) b |= mask_[s % kRoceSlots];
+        return b;
+    }
+
+private:
+    void advance() noexcept {
+        while (done_ < posted_ && !(open_ && done_ + 1 == posted_) && mask_[(done_ + 1) % kRoceSlots] == 0) ++done_;
+    }
+    uint64_t posted_ = 0;
+    uint64_t done_   = 0;
+    uint32_t mask_[kRoceSlots] = {};
+    bool     open_   = false;
+};
 // IPv4-mapped GID (::ffff:a.b.c.d) -> host-order IPv4; false otherwise.
 bool gid_ipv4(const uint8_t raw[16], uint32_t* ipv4_host_order) noexcept;
 // GID preference: 3 = RoCEv2 IPv4 on the 10.100.154/155.x direct cable, 2 = RoCEv2 IPv4, 1 = RoCEv2 other,
@@ -428,6 +549,7 @@ public:
     uint64_t                 completed_seq() const noexcept;   // proxy ack_seq (chunks completed)
     bool                     gpu_ready() const noexcept;       // mapped staging available to the GPU
     bool                     healthy() const noexcept;         // no proxy / GPU fault recorded
+    bool                     r3_pipe() const noexcept;         // Wave G5c pipelined R3 active (IB plane, no rollback)
     std::string              last_error() const;
 
     struct Impl;

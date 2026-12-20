@@ -23,6 +23,11 @@
 // single CTA + pipeline, FP8-only slot fit, NaN / Inf / zero rows) bitwise against a host FP8 encode / decode replica
 // feeding the BF16 fused res_norm, plus per-element error bounds and tensor cosine >= 0.999 vs the exact sum; section 6
 // covers the fp8_ar argument / fit contract (d_model % 128, wire > slot -> Unsupported).
+// Sections 1b / 1c (Wave G5c, host only): the 2-CTA-per-row FP8 stage split geometry (every d % 128 == 0 up to 8192,
+// split 1 / 2: each 16 B wire unit written by exactly one CTA, no un-gathered s_tail word reaches the wire, one chunk per
+// thread) and the pipelined-R3 RoceSendTracker (out-of-order CQEs across HCAs / seqs, open-seq protection, window,
+// 2^32 wrap, plus a randomized proxy / NIC / GPU model check that no slot is re-staged while its previous seq's RDMA
+// send is in flight, for lag 0 / 1 / 2); STATOR_NO_ROCE_R3_PIPE parsing and r3_pipe() == false on loopback.
 
 #include "cuda/collective_roce.hpp"
 #include "cuda/cuda_internal.hpp"
@@ -397,6 +402,17 @@ void test_pure_helpers() {
         ::setenv("STATOR_NO_MG_ROCE_FUSE", "", 1);
         CHECK(roce::roce_mg_fuse_enabled());
     }
+    // Wave G5c STATOR_NO_ROCE_R3_PIPE (read once at create; the helper itself reads the env on every call).
+    {
+        EnvGuard g("STATOR_NO_ROCE_R3_PIPE", nullptr);
+        CHECK(roce::roce_r3_pipe_enabled());
+        ::setenv("STATOR_NO_ROCE_R3_PIPE", "1", 1);
+        CHECK(!roce::roce_r3_pipe_enabled());
+        ::setenv("STATOR_NO_ROCE_R3_PIPE", "0", 1);
+        CHECK(roce::roce_r3_pipe_enabled());
+        ::setenv("STATOR_NO_ROCE_R3_PIPE", "", 1);
+        CHECK(roce::roce_r3_pipe_enabled());
+    }
     {
         EnvGuard a("STATOR_ROCE_STAGING_BYTES", "65536");
         EnvGuard b("STATOR_ROCE_TIMEOUT_MS", "1234");
@@ -412,6 +428,240 @@ void test_pure_helpers() {
         EnvGuard b("STATOR_ROCE_GID_INDEX", "-1");
         const roce::RoceOptions o = roce::options_from_env();
         CHECK(o.staging_bytes == roce::kRoceDefaultStaging && o.gid_index == -1);
+    }
+    std::printf("  -> PASS\n");
+}
+
+// ------------------------------------------------------------------------------------------------
+// 1b. Wave G5c FP8 stage split geometry. Host replica of the device range map (collective_roce_exact.cu
+// st_roce_fp8_range / st_roce_fp8_load_chunks / st_roce_fp8_emit_chunks): every (CTA, thread, chunk iteration) is
+// walked exactly as the kernel does (incl. the warp-uniform skip), and the wire row's 16 B units must be written by
+// exactly one CTA, every gathered s_tail word must be produced by the same CTA before its uint4 store, and the 8-lane
+// group segments must stay aligned. Covers every d % 128 == 0 up to 8192, split 1 and 2.
+// ------------------------------------------------------------------------------------------------
+struct Fp8Range {
+    uint32_t v0, v1, w0, w1;
+};
+
+Fp8Range host_fp8_range(uint32_t d, uint32_t split, uint32_t half) {
+    const uint32_t ng    = d / roce::kRoceFp8Group;
+    const uint32_t tailw = roce::fp8_tail_words(ng);
+    if (split != 2u) return Fp8Range{0u, d / 16u, 0u, tailw};
+    const uint32_t hg = roce::fp8_split_half_groups(ng);
+    return half == 0u ? Fp8Range{0u, hg * 8u, 0u, hg} : Fp8Range{hg * 8u, d / 16u, hg, tailw};
+}
+
+void test_fp8_stage_split() {
+    std::printf("[TEST 1b] Wave G5c FP8 stage split geometry (d 128..8192, split 1 / 2, rows 1..64)...\n");
+    constexpr uint32_t kT       = roce::kRoceResNormThreads;  // 256
+    constexpr uint32_t kChunks  = 2;                          // kRoceFp8Chunks: 8192 / (16 * 256)
+    uint32_t           n_split2 = 0;
+    for (uint32_t d = 128; d <= roce::kRoceResNormMaxDim; d += 128) {
+        const uint32_t ng    = d / 128u;
+        const uint32_t nv    = d / 16u;
+        const uint32_t tailw = roce::fp8_tail_words(ng);
+        const uint64_t wrow  = roce::fp8_row_wire_bytes(d);
+        CHECK(uint64_t(tailw) * 4u == wrow - d && tailw % 4u == 0u && tailw <= 64u && tailw >= ng && tailw - ng < 4u);
+        for (uint32_t rows = 1; rows <= 64; ++rows) {
+            const uint32_t split = roce::fp8_stage_split(rows, d);
+            CHECK(split == ((ng >= roce::kRoceFp8SplitMinGroups && rows <= roce::kRoceMaxCtas) ? 2u : 1u));
+        }
+        for (uint32_t split = 1; split <= 2; ++split) {
+            if (split == 2u && ng < roce::kRoceFp8SplitMinGroups) continue;
+            n_split2 += split == 2u ? 1u : 0u;
+            // 16 B wire units: codes [0, nv), tail [nv, nv + tailw / 4). owner = CTA index + 1 (0 = unwritten).
+            std::vector<uint32_t> unit_owner(nv + tailw / 4u, 0u);
+            for (uint32_t h = 0; h < split; ++h) {
+                const Fp8Range r = host_fp8_range(d, split, h);
+                CHECK(r.v0 % 32u == 0u && r.v0 < r.v1 && r.v1 <= nv);  // 8-lane segments == groups, warp aligned
+                CHECK(r.w0 % 4u == 0u && r.w1 % 4u == 0u && r.w0 < r.w1 && r.w1 - r.w0 <= 64u);  // s_tail[64], 16 B
+                CHECK(r.v0 == r.w0 * 8u);                                 // group g of chunk v lives in tail word g
+                if (split == 2u) CHECK(r.v1 - r.v0 <= kT);               // ONE chunk per thread
+                std::vector<int> s_tail(r.w1 - r.w0, 0);                 // 1 = written by this CTA
+                for (uint32_t tid = 0; tid < kT; ++tid) {
+                    for (uint32_t u = 0; u < kChunks; ++u) {
+                        const uint32_t v = r.v0 + tid + u * kT;
+                        if (r.v0 + (tid & ~31u) + u * kT >= r.v1) continue;  // warp-uniform skip
+                        if (split == 2u) CHECK(u == 0u);
+                        if (v >= r.v1) continue;  // dead lane of a live warp: computes, stores nothing
+                        CHECK(unit_owner[v] == 0u);
+                        unit_owner[v] = h + 1u;
+                        if ((tid & 7u) == 0u) {  // segment leader: scale word of group v / 8
+                            const uint32_t g = v >> 3;
+                            CHECK(g >= r.w0 && g < r.w1 && g < ng);
+                            CHECK(s_tail[g - r.w0] == 0);
+                            s_tail[g - r.w0] = 1;
+                        }
+                    }
+                    const uint32_t k = r.w0 + tid;
+                    if (k >= ng && k < r.w1) {  // pad word
+                        CHECK(s_tail[tid] == 0);
+                        s_tail[tid] = 1;
+                    }
+                }
+                for (size_t i = 0; i < s_tail.size(); ++i) CHECK(s_tail[i] == 1);  // no garbage reaches the wire
+                for (uint32_t tid = 0; tid < (r.w1 - r.w0) / 4u; ++tid) {
+                    const uint32_t unit = nv + r.w0 / 4u + tid;
+                    CHECK(unit < unit_owner.size() && unit_owner[unit] == 0u);
+                    unit_owner[unit] = h + 1u;
+                }
+            }
+            for (const uint32_t o : unit_owner) CHECK(o != 0u);  // the whole wire row, once
+        }
+    }
+    CHECK(n_split2 == 64u - 7u);  // d = 1024 .. 8192
+    // The decode / verify shape: R = 31, d = 6656 -> 62 CTAs; CTA 0: 28 groups (224 chunks), CTA 1: 24 (192).
+    CHECK(roce::fp8_stage_split(31, 6656) == 2 && roce::fp8_split_half_groups(52) == 28);
+    const Fp8Range a = host_fp8_range(6656, 2, 0), b = host_fp8_range(6656, 2, 1);
+    CHECK(a.v1 - a.v0 == 224u && b.v1 - b.v0 == 192u && a.w1 == 28u && b.w0 == 28u && b.w1 == 52u);
+    CHECK(roce::fp8_stage_split(31, 896) == 1 && roce::fp8_stage_split(49, 6656) == 1);
+    std::printf("  -> PASS\n");
+}
+
+// ------------------------------------------------------------------------------------------------
+// 1c. Wave G5c pipelined R3: RoceSendTracker unit cases + a randomized proxy / NIC / GPU model check of the slot-reuse
+// invariant (the GPU never re-stages a slot whose previous seq still has a local RDMA send in flight).
+// ------------------------------------------------------------------------------------------------
+void test_r3_send_tracker() {
+    std::printf("[TEST 1c] Wave G5c R3 send tracker (out-of-order CQEs, window, wrap, lag 0 / 1 / 2 model check)...\n");
+    static_assert(roce::kRoceR3PipeLag == 1 && roce::kRoceR3PipeLag + roce::kRoceMaxInFlight <= roce::kRoceSlots,
+                  "lag 1, within the tight bound");
+    {
+        roce::RoceSendTracker t;
+        t.reset(0);
+        CHECK(t.settled() && t.send_done() == 0 && t.posted() == 0 && t.busy_hcas() == 0);
+        CHECK(!t.complete(0, 0) && !t.complete(1, 0));  // nothing outstanding
+        CHECK(!t.add(0));                               // nothing open
+        CHECK(!t.begin(2));                             // not sequential
+        CHECK(t.begin(1));
+        CHECK(!t.begin(2));                             // seq 1 still open
+        CHECK(t.add(0) && t.add(1) && !t.add(1) && !t.add(roce::kRoceMaxHcas));
+        CHECK(t.complete(1, 1));                        // a CQE between two posts: the open seq is NOT retired
+        CHECK(t.send_done() == 0 && !t.settled() && t.busy_hcas() == 0x1u);
+        t.seal();
+        CHECK(t.send_done() == 0 && !t.ack_ready(1, 0) && t.ack_ready(1, 1));  // lag 1 acks before the send CQE
+        CHECK(!t.complete(1, 1));                       // duplicate
+        CHECK(!t.complete(2, 0));                       // future seq
+        CHECK(t.complete(1, 0) && t.send_done() == 1 && t.settled() && t.ack_ready(1, 0));
+        CHECK(!t.complete(1, 0));                       // stale
+        // Inline-only seq: retired at seal.
+        CHECK(t.begin(2));
+        t.seal();
+        CHECK(t.send_done() == 2 && t.settled());
+        // Out-of-order across HCAs and seqs: seq 3 on HCAs 0..3, seq 4 on 0..1; seq 4's CQEs first on HCA 1.
+        CHECK(t.begin(3) && t.add(0) && t.add(1) && t.add(2) && t.add(3));
+        t.seal();
+        CHECK(t.begin(4) && t.add(0) && t.add(1));
+        t.seal();
+        CHECK(t.busy_hcas() == 0xFu && !t.ack_ready(4, 1) && !t.ack_ready(4, 0) && t.ack_ready(4, 2));
+        CHECK(t.complete(4, 1) && t.send_done() == 2);
+        CHECK(t.complete(3, 0) && t.complete(3, 2) && t.complete(3, 1) && t.send_done() == 2);
+        CHECK(t.busy_hcas() == 0x9u);  // HCA 3 (seq 3) and HCA 0 (seq 4)
+        CHECK(t.complete(3, 3) && t.send_done() == 3 && t.ack_ready(4, 1) && t.busy_hcas() == 0x1u);
+        CHECK(t.complete(4, 0) && t.send_done() == 4 && t.settled());
+    }
+    {
+        // Window: at most kRoceSlots seqs outstanding (ring entry seq % 4 must be free).
+        roce::RoceSendTracker t;
+        t.reset(10);
+        for (uint64_t s = 11; s <= 14; ++s) {
+            CHECK(t.begin(s) && t.add(0));
+            t.seal();
+        }
+        CHECK(t.send_done() == 10 && !t.begin(15));
+        CHECK(t.complete(11, 0) && t.send_done() == 11 && t.begin(15));
+        t.seal();
+        CHECK(t.send_done() == 11);
+        for (uint64_t s = 12; s <= 14; ++s) CHECK(t.complete(static_cast<uint32_t>(s), 0));
+        CHECK(t.send_done() == 15 && t.settled());
+    }
+    {
+        // 2^32 wrap of the wr_id seq field.
+        roce::RoceSendTracker t;
+        const uint64_t        s0 = 0xFFFFFFFEull;
+        t.reset(s0);
+        CHECK(t.begin(s0 + 1) && t.add(0));
+        t.seal();
+        CHECK(t.begin(s0 + 2) && t.add(1));
+        t.seal();
+        CHECK(t.begin(s0 + 3) && t.add(2));  // low 32 bits 1
+        t.seal();
+        CHECK(!t.complete(0xFFFFFFFEu, 0));  // == done
+        CHECK(t.complete(0u, 1) && t.send_done() == s0);  // seq 2^32 (low bits 0) before 2^32 - 1
+        CHECK(t.complete(0xFFFFFFFFu, 0) && t.send_done() == s0 + 2);
+        CHECK(t.complete(1u, 2) && t.send_done() == s0 + 3 && t.settled());
+    }
+    {
+        // Randomized model check. Proxy: begin(seq), parts on HCAs 0..parts-1 (random inline / non-inline), seal; CQEs
+        // are delivered FIFO per HCA, interleaved randomly across HCAs, also between two posts of one seq; the peer's
+        // recv of seq arrives at a random poll. ack(seq) once recv && ack_ready(seq, lag). GPU (R1, most aggressive):
+        // right after ack(seq) it re-stages slot (seq + 2) % 4, whose previous user is seq - 2: no WR of seq - 2 may
+        // still be in flight. Lags 0 .. 2 (the tight bound) must never violate it.
+        uint32_t rng      = 0x12345678u;
+        auto     next     = [&rng]() {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            return rng;
+        };
+        uint64_t acks_before_cqe = 0;
+        for (uint32_t lag = 0; lag <= roce::kRoceSlots - roce::kRoceMaxInFlight; ++lag) {
+            for (uint32_t n = 1; n <= roce::kRoceMaxHcas; ++n) {
+                roce::RoceSendTracker t;
+                std::vector<uint64_t> q[roce::kRoceMaxHcas];  // in-flight non-inline WRs (seq) per HCA, FIFO
+                size_t                head[roce::kRoceMaxHcas] = {};
+                t.reset(0);
+                auto deliver_one = [&]() {
+                    const uint32_t start = next() % n;
+                    for (uint32_t k = 0; k < n; ++k) {
+                        const uint32_t i = (start + k) % n;
+                        if (head[i] < q[i].size()) {
+                            CHECK(t.complete(static_cast<uint32_t>(q[i][head[i]]), i));
+                            ++head[i];
+                            return;
+                        }
+                    }
+                };
+                auto in_flight = [&](uint64_t s) {
+                    for (uint32_t i = 0; i < n; ++i) {
+                        for (size_t j = head[i]; j < q[i].size(); ++j) {
+                            if (q[i][j] == s) return true;
+                        }
+                    }
+                    return false;
+                };
+                for (uint64_t seq = 1; seq <= 4000; ++seq) {
+                    CHECK(t.begin(seq));
+                    const uint32_t parts = 1u + next() % n;
+                    for (uint32_t p = 0; p < parts; ++p) {
+                        if (next() % 3u != 0u) {  // non-inline
+                            q[p].push_back(seq);
+                            CHECK(t.add(p));
+                        }
+                        if (next() % 4u == 0u) deliver_one();  // SQ drain poll between posts
+                    }
+                    t.seal();
+                    bool recv = false;
+                    for (;;) {
+                        if (recv && t.ack_ready(seq, lag)) break;
+                        if (next() % 3u == 0u) recv = true;
+                        if (next() % 2u == 0u) deliver_one();
+                    }
+                    // ack(seq) published. Tracker == ground truth for HCA business and the gate.
+                    uint32_t busy = 0;
+                    for (uint32_t i = 0; i < n; ++i) busy |= head[i] < q[i].size() ? (1u << i) : 0u;
+                    CHECK(t.busy_hcas() == busy && t.send_done() + lag >= seq);
+                    if (in_flight(seq)) ++acks_before_cqe;
+                    // GPU may now stage seq + 2 into the slot last sent as seq - 2 (and seq + 1 over seq - 3).
+                    if (seq >= 2) CHECK(!in_flight(seq - 2));
+                    if (seq >= 3) CHECK(!in_flight(seq - 3));
+                    if (lag == 0) CHECK(!in_flight(seq) && t.settled());
+                }
+                while (t.busy_hcas() != 0u) deliver_one();  // teardown drain
+                CHECK(t.settled() && t.send_done() == 4000);
+            }
+        }
+        CHECK(acks_before_cqe > 0);  // the pipelined gate really acks ahead of the seq's own send CQEs
     }
     std::printf("  -> PASS\n");
 }
@@ -600,6 +850,7 @@ void test_loopback_control() {
         CHECK(p.c[r]->loopback() && p.c[r]->num_hcas() == 0 && p.c[r]->hca_names().empty());
         CHECK(p.c[r]->slot_bytes() == 64 * kKiB / roce::kRoceSlots && p.c[r]->healthy() && p.c[r]->completed_seq() == 0);
         CHECK(p.c[r]->last_error().empty());
+        CHECK(!p.c[r]->r3_pipe());  // Wave G5c: loopback has no send CQEs to pipeline (IB plane only)
     }
     for (int i = 0; i < 20; ++i) {
         on_both([&](int r) { CHECK_OK(p.c[r]->barrier()); });
@@ -2642,6 +2893,8 @@ int main() {
 #endif
     std::printf("=== test_collective_roce (STATOR_HAS_CUDA=%d, STATOR_HAS_IBVERBS=%d) ===\n", STATOR_HAS_CUDA, has_ib);
     test_pure_helpers();
+    test_fp8_stage_split();
+    test_r3_send_tracker();
     test_config_validation();
     test_tcp_control();
     test_loopback_control();

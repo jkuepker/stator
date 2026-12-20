@@ -17,9 +17,11 @@
 //                                     (imm = htonl(seq)), IBV_SEND_INLINE <= min(4 KiB, max_inline_data) with only every
 //                                     16th inline WR signaled (SQ occupancy tracked per QP, drained well before wrap),
 //                                     non-inline WRs always signaled; 1..4-way 64 B-aligned striping above 16 KiB; only
-//                                     the plan's HCAs are polled; ack once the peer's recv CQE(s) of the seq arrived
-//                                     and (non-inline only) the local send CQE(s) of the seq completed (R3). Recv
-//                                     CQEs of seq + 1 on any HCA are banked per HCA (R5: the peer is <= 1 seq ahead).
+//                                     the plan's HCAs (+ any HCA still owing a send CQE) are polled; ack once the
+//                                     peer's recv CQE(s) of the seq arrived and (R3, non-inline only) the local send
+//                                     CQE(s) of seq - kRoceR3PipeLag (pipelined, Wave G5c default) or of the seq
+//                                     itself (STATOR_NO_ROCE_R3_PIPE=1) completed (RoceSendTracker). Recv CQEs of
+//                                     seq + 1 on any HCA are banked per HCA (R5: the peer is <= 1 seq ahead).
 //   * CPU proxy thread .............. polls DoorbellCtrl::req_seq (hot spin 65536 polls [+ 50 ms by time on the IB
 //                                     plane, pinned to a big core: STATOR_ROCE_PROXY_CPU] -> yield -> 50 us sleep),
 //                                     processes seqs strictly in order from the per-slot descriptors cmd[seq % 4]
@@ -246,6 +248,7 @@ bool roce_v23_enabled() noexcept { return !env_flag_set("STATOR_NO_V23_ROCE"); }
 bool roce_stripe_enabled() noexcept { return !env_flag_set("STATOR_NO_V23_ROCE_STRIPE"); }
 bool roce_v24_fast_enabled() noexcept { return !env_flag_set("STATOR_NO_V24_ROCE_FAST"); }
 bool roce_mg_fuse_enabled() noexcept { return !env_flag_set("STATOR_NO_MG_ROCE_FUSE"); }
+bool roce_r3_pipe_enabled() noexcept { return !env_flag_set("STATOR_NO_ROCE_R3_PIPE"); }
 
 RoceOptions options_from_env() {
     RoceOptions o;
@@ -833,6 +836,7 @@ constexpr uint32_t kIbSqDrainMark   = kIbSendDepth - 8;
 static_assert(kIbSignalEvery < kIbSqSignalMark && kIbSqSignalMark < kIbSqDrainMark && kIbSqDrainMark < kIbSendDepth,
               "SQ watermarks");
 // Send wr_id layout: [63:32] seq (low 32 bits), [31] "counts for the ack" (non-inline), [30:0] per-QP post index.
+// The seq field is matched by RoceSendTracker::complete inside its <= kRoceSlots-seq window (wrap safe).
 constexpr uint64_t kIbWrAckBit      = 1ULL << 31;
 constexpr uint32_t kIbWrIdxMask     = 0x7FFFFFFFu;
 constexpr uint32_t kTagConfig       = 0x43464721u;
@@ -1339,6 +1343,12 @@ struct RoceCollective::Impl {
 
     std::thread        proxy;
     int                proxy_cpu = -1;  // IB plane only: CPU the proxy pins itself to (-1: none, proxy_cpu_choice)
+    // Wave G5c: pipelined R3 ack gate (IB plane, STATOR_NO_ROCE_R3_PIPE unset; read once at create). Loopback: false
+    // (its exchange is a synchronous memcpy, there are no send completions to pipeline).
+    bool               r3_pipe   = false;
+#if defined(STATOR_HAS_IBVERBS)
+    roce::RoceSendTracker r3;  // outstanding non-inline send WRs; proxy thread only (the destructor after the join)
+#endif
     std::atomic<bool>  stop{false};
     std::atomic<bool>  proxy_failed{false};
     mutable std::mutex err_mu;
@@ -1360,8 +1370,9 @@ struct RoceCollective::Impl {
     void     fail(const std::string& msg);
 #if defined(STATOR_HAS_IBVERBS)
     Status ib_connect();
-    Status ib_poll(uint32_t i, uint64_t seq, uint32_t* got, uint32_t* sends);
+    Status ib_poll(uint32_t i, uint64_t seq, uint32_t* got);
     Status ib_exchange(uint64_t seq, uint64_t offset, uint64_t nbytes);
+    void   ib_drain_sends(std::chrono::milliseconds budget);
 #endif
 };
 
@@ -1374,6 +1385,9 @@ RoceCollective::Impl::~Impl() {
         session.reset();
     }
 #if defined(STATOR_HAS_IBVERBS)
+    // Pipelined R3: the last acked seqs may still have local RDMA writes in flight (their CQEs were not required for
+    // the ack). Reap them (bounded) while the QPs are alive, before the Bye / ib_destroy.
+    if (!ib.hcas.empty() && !proxy_failed.load(std::memory_order_acquire)) ib_drain_sends(std::chrono::milliseconds(200));
     if (tcp.connected()) (void)tcp.sendrecv(kTagBye, 0, nullptr, 0, nullptr, 0, 2000);  // peer proxy stopped too
     for (IbHca& h : ib.hcas) ib_destroy(h);
     ib.hcas.clear();
@@ -1558,6 +1572,11 @@ void RoceCollective::Impl::proxy_main() {
     uint64_t done       = load_acquire_u64(&ctrl->ack_seq);
     uint32_t spins      = 0;
     auto     idle_start = Clock::now();
+#if defined(STATOR_HAS_IBVERBS)
+    r3.reset(done);
+    // Pipelined R3 (Wave G5c): no idle CQ polling is needed. Sends still outstanding after an ack are reaped by the
+    // next exchange (which polls every HCA owing a CQE before its ack can pass the R3 gate) or the teardown drain.
+#endif
     while (!stop.load(std::memory_order_acquire)) {
         const uint64_t req = load_acquire_u64(&ctrl->req_seq);
         if (req == done) {
@@ -1695,10 +1714,11 @@ Status RoceCollective::Impl::ib_connect() {
     return tcp.barrier(tmo);  // both sides at RTS (recv rings posted) before the first RDMA write
 }
 
-// Polls HCA i once and accounts its completions against `seq` (got[i]: peer recv CQEs of seq; *sends: completed
-// non-inline send WRs of seq). Recv CQEs of seq + 1 are banked in early_recv (R5); a signaled inline WR of an older
-// seq only retires SQ entries (no ack bit); any other seq / opcode is a protocol error.
-Status RoceCollective::Impl::ib_poll(uint32_t i, uint64_t seq, uint32_t* got, uint32_t* sends) {
+// Polls HCA i once and accounts its completions against `seq` (got[i]: peer recv CQEs of seq). Recv CQEs of seq + 1
+// are banked in early_recv (R5). got == nullptr (teardown drain, seq = the last acked seq): only seq + 1 is legal.
+// Signaled non-inline send CQEs (ack bit) retire their (seq, HCA) in the R3 tracker (any outstanding seq: pipelined R3
+// acks before them); a signaled inline WR only retires SQ entries; any other seq / opcode is a protocol error.
+Status RoceCollective::Impl::ib_poll(uint32_t i, uint64_t seq, uint32_t* got) {
     IbHca&    h = ib.hcas[i];
     ibv_wc    wc[kIbPollBatch];
     const int k = ibv_poll_cq(h.cq, kIbPollBatch, wc);
@@ -1713,16 +1733,16 @@ Status RoceCollective::Impl::ib_poll(uint32_t i, uint64_t seq, uint32_t* got, ui
             h.sq_done = static_cast<uint32_t>(w.wr_id) & kIbWrIdxMask;  // retires this WR and every earlier one
             if ((w.wr_id & kIbWrAckBit) != 0) {
                 const uint32_t wseq = static_cast<uint32_t>(w.wr_id >> 32);
-                if (wseq != static_cast<uint32_t>(seq)) {
-                    return Status::Err(ErrorCode::IoError, h.name + ": stale non-inline send completion (seq " +
-                                                               std::to_string(wseq) + " at seq " +
-                                                               std::to_string(seq) + ")");
+                if (!r3.complete(wseq, i)) {
+                    return Status::Err(ErrorCode::IoError, h.name + ": unexpected non-inline send completion (seq " +
+                                                               std::to_string(wseq) + ", outstanding (" +
+                                                               std::to_string(r3.send_done()) + ", " +
+                                                               std::to_string(r3.posted()) + "])");
                 }
-                ++*sends;
             }
         } else if (w.opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
             const uint32_t imm = ntohl(w.imm_data);
-            if (imm == static_cast<uint32_t>(seq)) {
+            if (got != nullptr && imm == static_cast<uint32_t>(seq)) {
                 ++got[i];
             } else if (imm == static_cast<uint32_t>(seq + 1)) {
                 ++h.early_recv;
@@ -1740,27 +1760,34 @@ Status RoceCollective::Impl::ib_poll(uint32_t i, uint64_t seq, uint32_t* got, ui
 }
 
 // One seq, strictly sequential (R5): post this rank's parts, then wait until the peer's parts of the same seq arrived
-// on every planned HCA and (R3) every NON-inline send WR of this seq completed. Inline WRs never delay the ack: their
-// payload was copied into the WQE by ibv_post_send. Only the plan's HCAs (i < plan.parts) are polled.
+// on every planned HCA and the R3 send condition holds (RoceSendTracker: every NON-inline send WR of seq itself, or of
+// seq - kRoceR3PipeLag when r3_pipe). Inline WRs never delay the ack: their payload was copied into the WQE by
+// ibv_post_send. The plan's HCAs (i < plan.parts) are polled, plus every HCA that still owes a send CQE of an earlier
+// seq (a previous seq may have been striped wider than this one).
 Status RoceCollective::Impl::ib_exchange(uint64_t seq, uint64_t offset, uint64_t nbytes) {
     const uint32_t         n    = static_cast<uint32_t>(ib.hcas.size());
     const roce::StripePlan plan = roce::plan_stripes(nbytes, n, opt.stripe);
+    const uint32_t         lag  = r3_pipe ? roce::kRoceR3PipeLag : 0u;
     uint32_t need[roce::kRoceMaxHcas] = {};
     uint32_t got[roce::kRoceMaxHcas]  = {};
     for (uint32_t i = 0; i < n; ++i) {
         got[i]                = ib.hcas[i].early_recv;
         ib.hcas[i].early_recv = 0;
     }
+    // Ring entry seq % 4 is free: after ack(seq - 1), send_done >= seq - 1 - lag, so <= lag + 1 seqs are outstanding.
+    if (!r3.begin(seq)) {
+        return Status::Err(ErrorCode::IoError, "R3 send tracker: cannot open seq " + std::to_string(seq) +
+                                                   " (send_done " + std::to_string(r3.send_done()) + ", posted " +
+                                                   std::to_string(r3.posted()) + ")");
+    }
     const auto deadline   = Clock::now() + std::chrono::milliseconds(opt.op_timeout_ms);
-    uint32_t   sends      = 0;
-    uint32_t   sends_need = 0;
     uint64_t   part_off   = offset;
     for (uint32_t p = 0; p < plan.parts; ++p) {
         IbHca& h = ib.hcas[p];
         // SQ never wraps: retire WRs through polled signaled completions before getting close to kIbSendDepth.
         uint32_t drain_polls = 0;
         while (ib_sq_outstanding(h) >= kIbSqDrainMark) {
-            Status r = ib_poll(p, seq, got, &sends);
+            Status r = ib_poll(p, seq, got);
             if (!r.ok()) return r;
             if ((++drain_polls & 1023u) == 0 && Clock::now() >= deadline) {
                 return Status::Err(ErrorCode::IoError, h.name + ": send queue drain timed out at seq " +
@@ -1795,13 +1822,17 @@ Status RoceCollective::Impl::ib_exchange(uint64_t seq, uint64_t offset, uint64_t
         if (rc != 0) return ib_err(h, "ibv_post_send", rc);
         h.sq_posted  = idx;
         h.unsignaled = signaled ? 0u : h.unsignaled + 1u;
-        if (!inl) ++sends_need;
+        if (!inl && !r3.add(p)) {
+            return Status::Err(ErrorCode::IoError, h.name + ": R3 send tracker rejected a WR of seq " +
+                                                       std::to_string(seq));
+        }
         need[p] = 1;  // the peer's plan for this seq is identical (same nbytes, same HCA count)
         part_off += plan.len[p];
     }
+    r3.seal();
     uint32_t polls = 0;
     for (;;) {
-        bool complete = sends == sends_need;
+        bool complete = r3.ack_ready(seq, lag);
         for (uint32_t i = 0; i < n; ++i) {
             if (got[i] > need[i]) {
                 return Status::Err(ErrorCode::IoError, ib.hcas[i].name + ": unexpected extra write for seq " +
@@ -1810,8 +1841,10 @@ Status RoceCollective::Impl::ib_exchange(uint64_t seq, uint64_t offset, uint64_t
             complete = complete && got[i] == need[i];
         }
         if (complete) return Status::Ok();
-        for (uint32_t i = 0; i < plan.parts; ++i) {
-            Status r = ib_poll(i, seq, got, &sends);
+        const uint32_t busy = r3.busy_hcas();
+        for (uint32_t i = 0; i < n; ++i) {
+            if (i >= plan.parts && ((busy >> i) & 1u) == 0u) continue;
+            Status r = ib_poll(i, seq, got);
             if (!r.ok()) return r;
         }
         if ((++polls & 1023u) == 0) {
@@ -1820,6 +1853,20 @@ Status RoceCollective::Impl::ib_exchange(uint64_t seq, uint64_t offset, uint64_t
                 return Status::Err(ErrorCode::IoError, "RDMA exchange timed out at seq " + std::to_string(seq));
             }
         }
+    }
+}
+
+// Teardown (proxy joined, single-threaded): polls every HCA that still owes a send CQE until none does, the budget runs
+// out or a poll fails. Recv CQEs of ack_seq + 1 (a peer one seq ahead) are banked as usual; nothing else is legal.
+void RoceCollective::Impl::ib_drain_sends(std::chrono::milliseconds budget) {
+    const auto     deadline = Clock::now() + budget;
+    const uint64_t acked    = load_relaxed_u64(&ctrl->ack_seq);
+    uint32_t       polls    = 0;
+    for (uint32_t busy = r3.busy_hcas(); busy != 0u; busy = r3.busy_hcas()) {
+        for (uint32_t i = 0; i < static_cast<uint32_t>(ib.hcas.size()); ++i) {
+            if (((busy >> i) & 1u) != 0u && !ib_poll(i, acked, nullptr).ok()) return;
+        }
+        if ((++polls & 255u) == 0u && Clock::now() >= deadline) return;
     }
 }
 #endif // STATOR_HAS_IBVERBS
@@ -1859,7 +1906,12 @@ Status RoceCollective::create(const RoceConfig& cfg, const roce::RoceOptions& op
 #endif
     st = impl->connect();
     if (!st.ok()) return st;
-    if (!cfg.loopback) impl->proxy_cpu = proxy_cpu_choice(cfg.rank);  // IB plane only (see proxy_main)
+    if (!cfg.loopback) {
+        impl->proxy_cpu = proxy_cpu_choice(cfg.rank);  // IB plane only (see proxy_main)
+        impl->r3_pipe   = roce::roce_r3_pipe_enabled();  // Wave G5c, read once (STATOR_NO_ROCE_R3_PIPE=1: legacy R3)
+        std::fprintf(stderr, "[stator] RoceCollective rank %d: %zu HCA(s), proxy_cpu=%d, r3_pipe=%d\n", cfg.rank,
+                     impl->hca_names.size(), impl->proxy_cpu, impl->r3_pipe ? 1 : 0);
+    }
     try {
         Impl* raw   = impl.get();
         impl->proxy = std::thread([raw] { raw->proxy_main(); });
@@ -1875,6 +1927,7 @@ bool     RoceCollective::loopback() const noexcept { return impl_->cfg.loopback;
 uint64_t RoceCollective::slot_bytes() const noexcept { return impl_->slot_bytes; }
 bool     RoceCollective::gpu_ready() const noexcept { return impl_->gpu_mapped; }
 bool     RoceCollective::healthy() const noexcept { return impl_->health().ok(); }
+bool     RoceCollective::r3_pipe() const noexcept { return impl_->r3_pipe; }
 uint64_t RoceCollective::completed_seq() const noexcept { return load_acquire_u64(&impl_->ctrl->ack_seq); }
 std::vector<std::string> RoceCollective::hca_names() const { return impl_->hca_names; }
 uint32_t RoceCollective::num_hcas() const noexcept { return static_cast<uint32_t>(impl_->hca_names.size()); }
