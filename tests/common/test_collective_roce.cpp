@@ -15,12 +15,17 @@
 // after the host sections passed. Section 10 (Wave D lane D1) checks the fused all_reduce_bf16_res_norm bitwise against
 // all_reduce_bf16 + a host replica of mg_rmsnorm_res_add_kernel (GPU; host-fallback builds run 10h over host memory),
 // and its STATOR_NO_MG_ROCE_FUSE / STATOR_NO_V24_ROCE_FAST rollbacks; section 6 covers its argument contract.
+// Section 10b (Wave G2a) checks the optional fused MXF4 quantization (T = 1 / 2, x_out written / empty / discarded,
+// padded rows [rows, rows_padded) zero, stride padding untouched, NaN / zero rows) bitwise against the unfused
+// res_norm + a host MXF4 quantizer replica (skipped when the device reports Unsupported, CC < 12.0); section 6 covers
+// the MXF4 argument contract (InvalidArgument before the Unsupported capability gate).
 
 #include "cuda/collective_roce.hpp"
 #include "cuda/cuda_internal.hpp"
 #include "stator/collective.hpp"
 #include "stator/cuda_ctx.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -725,6 +730,28 @@ public:
     double   last_gpu_duration_us() const noexcept override { return 0.0; }
 };
 
+// Structurally valid fused res_norm + MXF4 descriptor over the never-dereferenced `fake` view (dev_addr 0x100000):
+// rows 2, d_model 64, T 2 -> h [0, 256), post_w [256, 384), next_w [512, 640), x_out [1024, 1280) (y = [3072, 3328));
+// q / s / row_scale at fake device addresses 0x200000 / 0x300000 / 0x400000 (outside `fake`).
+CollectiveResNorm mx_contract_base(const BufferView& fake) {
+    CollectiveResNorm b;
+    b.post_w             = fake.slice(256, 128);
+    b.h_inout            = fake.slice(0, 256);
+    b.next_w             = fake.slice(512, 128);
+    b.x_out              = fake.slice(1024, 256);
+    b.rows               = 2;
+    b.d_model            = 64;
+    b.mxf4.q_out         = reinterpret_cast<uint8_t*>(uintptr_t{0x200000});
+    b.mxf4.s_out         = reinterpret_cast<uint32_t*>(uintptr_t{0x300000});
+    b.mxf4.row_scale_out = reinterpret_cast<float*>(uintptr_t{0x400000});
+    b.mxf4.q_row_bytes   = 64;    // T * d / 2
+    b.mxf4.s_term_bytes  = 512;   // rows_padded * 4
+    b.mxf4.s_kt_bytes    = 1024;  // T * s_term_bytes
+    b.mxf4.rows_padded   = 128;
+    b.mxf4.terms         = 2;
+    return b;
+}
+
 void test_no_gpu_contract() {
     std::printf("[TEST 6] one-sided argument checks + no-GPU contract...\n");
     Pair       p = make_pair(40300, test_opts());
@@ -889,6 +916,70 @@ void test_no_gpu_contract() {
             CHECK(rnc(y, rn).code == ErrorCode::Unsupported);
             CHECK(rnc(BufferView{}, rn_empty).code == ErrorCode::Unsupported);
         }
+
+        // Wave G2a: optional fused MXF4 argument contract. Structural checks return InvalidArgument BEFORE the
+        // capability gate (host-fallback build / CC < 12.0 -> Unsupported), so these hold in every build.
+        const CollectiveResNorm mxr = mx_contract_base(fake);
+        const BufferView        my  = fake.slice(3072, 256);
+        auto mx_code = [&](auto&& mutate) {
+            CollectiveResNorm b = mxr;
+            mutate(b);
+            return rnc(my, b).code;
+        };
+        auto mx_bad = [&](auto&& mutate) { return mx_code(mutate) == ErrorCode::InvalidArgument; };
+        auto fake_u8  = [](uintptr_t a) { return reinterpret_cast<uint8_t*>(a); };
+        auto fake_u32 = [](uintptr_t a) { return reinterpret_cast<uint32_t*>(a); };
+        auto fake_f32 = [](uintptr_t a) { return reinterpret_cast<float*>(a); };
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.terms = 3; }));
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.d_model = 32; }));                            // d % 64 != 0
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.q_out = nullptr; }));
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.s_out = nullptr; }));
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.row_scale_out = nullptr; }));
+        CHECK(mx_bad([&](CollectiveResNorm& b) { b.mxf4.q_out = fake_u8(0x200008); }));           // not 16 B aligned
+        CHECK(mx_bad([&](CollectiveResNorm& b) { b.mxf4.s_out = fake_u32(0x300002); }));          // not 4 B aligned
+        CHECK(mx_bad([&](CollectiveResNorm& b) { b.mxf4.row_scale_out = fake_f32(0x400001); }));
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.rows_padded = 0; }));                    // < rows
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.rows_padded = 64; }));                   // % 128 != 0
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.rows_padded = 130; }));
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.q_row_bytes = 48; }));                   // < T * d / 2
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.q_row_bytes = 72; }));                   // % 16 != 0
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.s_term_bytes = 508; }));                 // < rows_padded * 4
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.s_term_bytes = 514; }));                 // % 4 != 0
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.s_kt_bytes = 1020; }));                  // < T * s_term
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.s_kt_bytes = 1026; }));                  // % 4 != 0
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.mxf4.q_row_bytes = uint64_t{1} << 60; }));    // extent overflow
+        CHECK(mx_bad([](CollectiveResNorm& b) {                                                // mxf4 needs next_w
+                  b.next_w = BufferView{};
+                  b.x_out  = BufferView{};
+              }));
+        CHECK(mx_bad([](CollectiveResNorm& b) { b.next_w = BufferView{}; }));                  // x_out needs next_w
+        CHECK(mx_bad([](CollectiveResNorm& b) {                                                // x_discard needs mxf4
+                  b.mxf4.terms = 0;
+                  b.x_discard  = true;
+              }));
+        CHECK(mx_bad([](CollectiveResNorm& b) {                                                // next_w alone, no mxf4
+                  b.mxf4.terms = 0;
+                  b.x_out      = BufferView{};
+              }));
+        // Aliasing: outputs vs y / h / x_out / weights and vs each other (q extent = 128 rows x 64 B = 8 KiB).
+        CHECK(mx_bad([&](CollectiveResNorm& b) { b.mxf4.q_out = fake_u8(0x100000 + 3072); }));    // q in y
+        CHECK(mx_bad([&](CollectiveResNorm& b) { b.mxf4.s_out = fake_u32(0x100000); }));          // s in h
+        CHECK(mx_bad([&](CollectiveResNorm& b) { b.mxf4.row_scale_out = fake_f32(0x100000 + 1024); }));  // in x_out
+        CHECK(mx_bad([&](CollectiveResNorm& b) { b.mxf4.row_scale_out = fake_f32(0x100000 + 512); }));   // in next_w
+        CHECK(mx_bad([&](CollectiveResNorm& b) { b.mxf4.s_out = fake_u32(0x200000 + 4096); }));   // s in q
+        CHECK(mx_bad([&](CollectiveResNorm& b) { b.mxf4.row_scale_out = fake_f32(0x300000 + 64); }));  // rs in s
+#if !STATOR_HAS_CUDA
+        // Host-fallback build: structurally valid fused MXF4 -> Unsupported (no host emulation; callers use the pair).
+        // (Valid descriptors are only probed here: on a CUDA build with a CC >= 12 device they would launch on `fake`.)
+        CHECK(rnc(my, mxr).code == ErrorCode::Unsupported);
+        CHECK(mx_code([&](CollectiveResNorm& b) {  // a discarded x_out is ignored entirely (here: misaligned)
+                  b.x_discard = true;
+                  b.x_out     = fake.slice(1025, 256);
+              }) == ErrorCode::Unsupported);
+        CHECK(mx_code([](CollectiveResNorm& b) { b.x_out = BufferView{}; }) == ErrorCode::Unsupported);
+        CHECK(mx_code([](CollectiveResNorm& b) { b.x_discard = true; }) == ErrorCode::Unsupported);
+        CHECK(mx_code([](CollectiveResNorm& b) { b.mxf4.terms = 1; }) == ErrorCode::Unsupported);
+#endif
         CHECK(c.healthy() && c.completed_seq() == 0);
     }
     // The CollectiveBackend default (backends without a fused path) reports Unsupported.
@@ -923,6 +1014,9 @@ void test_no_gpu_contract() {
         rn.rows    = 2;
         rn.d_model = 8;
         CHECK(p.c[0]->all_reduce_bf16_res_norm(fake.slice(3072, 64), rn, ns).code == ErrorCode::Unsupported);
+        // Structurally valid fused MXF4 without a mapped device: Unsupported (CC unknown), never a launch.
+        CHECK(p.c[1]->all_reduce_bf16_res_norm(fake.slice(3072, 256), mx_contract_base(fake), ns).code ==
+              ErrorCode::Unsupported);
     }
     std::printf("  -> PASS (staging not GPU-mapped: collectives report Unsupported)\n");
 }
@@ -1629,6 +1723,318 @@ void test_loopback_gpu_res_norm(CudaDevice& dev) {
     std::printf("  -> PASS\n");
 }
 
+// ================================================================================================
+// 10b. Wave G2a: fused all_reduce_bf16_res_norm + MXF4 == unfused all_reduce_bf16_res_norm + host MXF4 quantizer
+// ================================================================================================
+// Host replica of the 1-pass T-term row quantizer (power-of-two row scale from the |BF16| max bits, UE4M3 block-16
+// codes, E2M1 nibbles, exact residual term). Every value-defining FP step is ONE IEEE single op (mul, div standalone;
+// the residual through an explicit std::fma), the rest is integer bit logic, so host FP contraction cannot change bits.
+// E2M1 (cvt.rn.satfinite.e2m1x2.f32): nearest point of {0, .5, 1, 1.5, 2, 3, 4, 6}, ties to the even code, |v| > 6
+// saturates to 6, sign kept (a negative value that rounds to zero gives code 8 = -0). The property suite cross-checks
+// the same outputs against a GPU replica that uses the hardware cvt.
+float h_f32(uint32_t u) {
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+uint32_t mx_slot(uint32_t r) { return (r & ~63u) | ((((r & 7u) << 1) | ((r >> 3) & 1u)) << 2) | ((r >> 4) & 3u); }
+
+constexpr float kE2m1Grid[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+
+uint32_t mx_e2m1_code(float v) {
+    const uint32_t sign = (h_f32_bits(v) >> 31) << 3;
+    const float    a    = std::fabs(v);
+    uint32_t       c    = 7u;
+    for (uint32_t i = 0; i < 7u; ++i) {
+        const float mid = 0.5f * (kE2m1Grid[i] + kE2m1Grid[i + 1]);  // exact (dyadic)
+        if (a < mid) {
+            c = i;
+            break;
+        }
+        if (a == mid) {
+            c = (i % 2u == 0u) ? i : i + 1u;  // tie -> even code (even mantissa bit)
+            break;
+        }
+    }
+    return sign | c;
+}
+
+float mx_e2m1_val(uint32_t c) {
+    const float m = kE2m1Grid[c & 7u];
+    return (c & 8u) != 0u ? -m : m;
+}
+
+uint32_t mx_block_code(uint32_t amb) {
+    if (amb == 0u) return 0u;
+    const uint32_t vb = h_f32_bits(h_f32(amb) / 6.0f);
+    if (vb <= 0x3C800000u) return 8u;
+    if (vb >= 0x43E00000u) return 126u;
+    const uint32_t c = ((vb + 0x000FFFFFu) >> 20) - 960u;
+    return c > 126u ? 126u : c;
+}
+
+float mx_ue4m3_val(uint32_t c) { return c == 0u ? 0.0f : h_f32((c + 960u) << 20); }
+
+struct MxLayout {
+    uint32_t terms = 1, rows_padded = 128;
+    uint64_t q_row = 0, s_term = 0, s_kt = 0;  // bytes
+    uint64_t q_bytes() const { return uint64_t(rows_padded) * q_row; }
+};
+
+// Quantizes BF16 row x[0..d) as row `row` into the host images of q / s / row_scale (padded rows: call with x null).
+void mx_quant_row_ref(const uint16_t* x, uint32_t d, uint32_t row, const MxLayout& L, std::vector<uint8_t>* q,
+                      std::vector<uint8_t>* s, std::vector<float>* rs) {
+    const uint32_t T    = L.terms;
+    const uint32_t slot = mx_slot(row);
+    uint8_t*       qrow = q->data() + uint64_t(row) * L.q_row;
+    auto s_byte = [&](uint32_t kt, uint32_t t, uint32_t j) -> uint8_t& {
+        return (*s)[uint64_t(kt) * L.s_kt + uint64_t(t) * L.s_term + uint64_t(slot) * 4u + j];  // little endian
+    };
+    if (x == nullptr) {  // padded row: exact zeros
+        std::memset(qrow, 0, uint64_t(T) * d / 2u);
+        for (uint32_t kt = 0; kt < d / 64u; ++kt)
+            for (uint32_t t = 0; t < T; ++t)
+                for (uint32_t j = 0; j < 4u; ++j) s_byte(kt, t, j) = 0;
+        (*rs)[row] = 0.0f;
+        return;
+    }
+    uint32_t am = 0;
+    for (uint32_t i = 0; i < d; ++i) am = std::max(am, std::min<uint32_t>(x[i] & 0x7FFFu, 0x7F80u));
+    float s_row = 0.0f, inv = 0.0f;
+    if (am >= 0x7F80u) {
+        s_row = h_f32(0x7FC00000u);
+    } else if (am != 0u) {
+        const uint32_t ab = am << 16;
+        int            e  = int(ab >> 23) - 127 + ((ab & 0x007FFFFFu) != 0u ? 1 : 0) - 10;
+        if (e < -126) e = -126;
+        s_row = h_f32(uint32_t(e + 127) << 23);
+        inv   = h_f32(uint32_t(127 - e) << 23);
+    }
+    const bool live = am != 0u && am < 0x7F80u;
+    for (uint32_t b = 0; b < d / 16u; ++b) {
+        float xs[16];
+        for (uint32_t j = 0; j < 16u; ++j) xs[j] = live ? h_bf2f(x[b * 16u + j]) * inv : 0.0f;
+        for (uint32_t t = 0; t < T; ++t) {
+            uint32_t amb = 0;
+            for (uint32_t j = 0; j < 16u; ++j) amb = std::max(amb, h_f32_bits(xs[j]) & 0x7FFFFFFFu);
+            const uint32_t c     = mx_block_code(amb);
+            const float    s_blk = mx_ue4m3_val(c);
+            uint32_t       codes[16];
+            for (uint32_t j = 0; j < 16u; ++j) codes[j] = c != 0u ? mx_e2m1_code(xs[j] / s_blk) : 0u;
+            if (t + 1u < T && c != 0u) {
+                for (uint32_t j = 0; j < 16u; ++j) xs[j] = std::fma(-mx_e2m1_val(codes[j]), s_blk, xs[j]);
+            }
+            uint8_t* dst = qrow + (uint64_t(b >> 2) * T + t) * 32u + (b & 3u) * 8u;
+            for (uint32_t j = 0; j < 8u; ++j) dst[j] = static_cast<uint8_t>(codes[2u * j] | (codes[2u * j + 1u] << 4));
+            s_byte(b >> 2, t, b & 3u) = static_cast<uint8_t>(c);
+        }
+    }
+    (*rs)[row] = s_row;
+}
+
+struct MxCase {
+    uint32_t rows;
+    uint32_t d_model;
+    uint32_t terms;
+    uint32_t rows_padded;
+    uint32_t x_mode;   // 0: x_out written, 1: x_out empty, 2: x_out valid + x_discard
+    uint32_t pad;      // extra q_row / s_term / s_kt bytes (layout strides beyond the minimum)
+    bool     post_centered, next_centered, y_discard;
+    bool     special;  // row 0 NaN (rows >= 1), row 1 all-zero (rows >= 2)
+};
+
+struct MxRank {
+    std::unique_ptr<CudaStream> s;
+    CudaBuffer                  y, y2, h, h2, x, x2, pw, nw, q, sc, rs;
+};
+
+constexpr uint8_t kMxPoison = 0xA5;  // q / s / row_scale poison (padding bytes must stay untouched)
+constexpr int     kXPoison  = 0x7B;  // x_out poison when it must not be written
+
+// Returns false (SKIP) when the fused MXF4 path reports Unsupported (CC < 12.0) on both ranks.
+bool run_mx_case(Pair& p, MxRank rk[2], const MxCase& c, uint32_t salt) {
+    const uint32_t d  = c.d_model;
+    const uint64_t n  = uint64_t(c.rows) * d;
+    const uint64_t nb = n * 2;
+    const uint64_t wb = uint64_t(d) * 2;
+    MxLayout       L;
+    L.terms       = c.terms;
+    L.rows_padded = c.rows_padded;
+    L.q_row       = uint64_t(c.terms) * d / 2u + uint64_t(c.pad) * 16u;
+    L.s_term      = uint64_t(c.rows_padded) * 4u + uint64_t(c.pad) * 4u;
+    L.s_kt        = uint64_t(c.terms) * L.s_term + uint64_t(c.pad) * 4u;
+    const uint64_t q_bytes = L.q_bytes();
+    const uint64_t s_bytes = uint64_t(d / 64u) * L.s_kt;
+    const uint64_t r_bytes = uint64_t(c.rows_padded) * 4u;
+    CHECK(nb <= rk[0].y.size && nb <= p.c[0]->slot_bytes() && q_bytes <= rk[0].q.size && s_bytes <= rk[0].sc.size &&
+          r_bytes <= rk[0].rs.size);
+    RnValues v = rn_values(RnCase{c.rows, d, c.post_centered, c.next_centered, true, c.y_discard}, salt);
+    if (c.special) {
+        v.y[0][3 % d] = 0x7FC1u;  // row 0: NaN -> non-finite next-norm row -> qNaN row scale, all-zero codes
+        if (c.rows >= 2) {
+            for (uint32_t i = 0; i < d; ++i) v.y[0][d + i] = v.y[1][d + i] = v.h0[d + i] = 0;  // row 1: exact zeros
+        }
+    }
+    std::vector<uint16_t> y_f[2], h_f[2], x_f[2], y_u[2], h_u[2], x_u[2];
+    std::vector<uint8_t>  q_f[2], s_f[2];
+    std::vector<float>    r_f[2];
+    Status                st[2];
+    uint64_t              seq0[2] = {0, 0}, seq_mid[2] = {0, 0}, seq1[2] = {0, 0};
+    on_both([&](int r) {
+        MxRank&         k  = rk[r];
+        RoceCollective& cm = *p.c[r];
+        for (auto* vec : {&y_f[r], &h_f[r], &x_f[r], &y_u[r], &h_u[r], &x_u[r]}) vec->assign(n, 0);
+        q_f[r].assign(q_bytes, 0);
+        s_f[r].assign(s_bytes, 0);
+        r_f[r].assign(c.rows_padded, 0.0f);
+        seq0[r] = cm.completed_seq();
+        CHECK_OK(k.s->copy_h2d_async(k.y.view(), v.y[r].data(), nb));
+        CHECK_OK(k.s->copy_h2d_async(k.h.view(), v.h0.data(), nb));
+        CHECK_OK(k.s->copy_h2d_async(k.pw.view(), v.pw.data(), wb));
+        CHECK_OK(k.s->copy_h2d_async(k.nw.view(), v.nw.data(), wb));
+        CHECK_OK(k.s->memset_async(k.x.view(), kXPoison, nb));
+        CHECK_OK(k.s->memset_async(k.q.view(), kMxPoison, q_bytes));
+        CHECK_OK(k.s->memset_async(k.sc.view(), kMxPoison, s_bytes));
+        CHECK_OK(k.s->memset_async(k.rs.view(), kMxPoison, r_bytes));
+        CollectiveResNorm f = rn_desc(RnCase{c.rows, d, c.post_centered, c.next_centered, true, c.y_discard}, v,
+                                      k.pw.view(0, wb), k.h.view(0, nb), k.nw.view(0, wb), k.x.view(0, nb));
+        if (c.x_mode == 1u) f.x_out = BufferView{};
+        f.x_discard          = c.x_mode == 2u;
+        f.mxf4.q_out         = k.q.view().dev_ptr<uint8_t>();
+        f.mxf4.s_out         = k.sc.view().dev_ptr<uint32_t>();
+        f.mxf4.row_scale_out = k.rs.view().dev_ptr<float>();
+        f.mxf4.q_row_bytes   = L.q_row;
+        f.mxf4.s_term_bytes  = L.s_term;
+        f.mxf4.s_kt_bytes    = L.s_kt;
+        f.mxf4.rows_padded   = c.rows_padded;
+        f.mxf4.terms         = c.terms;
+        st[r] = cm.all_reduce_bf16_res_norm(k.y.view(0, nb), f, *k.s);
+        if (st[r].code == ErrorCode::Unsupported) return;  // CC < 12.0: nothing rung (checked below)
+        CHECK_OK(st[r]);
+        CHECK_OK(k.s->synchronize());
+        CHECK_HEALTHY(cm);
+        seq_mid[r] = cm.completed_seq();
+        CHECK_OK(k.s->copy_d2h_async(y_f[r].data(), k.y.view(), nb));
+        CHECK_OK(k.s->copy_d2h_async(h_f[r].data(), k.h.view(), nb));
+        CHECK_OK(k.s->copy_d2h_async(x_f[r].data(), k.x.view(), nb));
+        CHECK_OK(k.s->copy_d2h_async(q_f[r].data(), k.q.view(), q_bytes));
+        CHECK_OK(k.s->copy_d2h_async(s_f[r].data(), k.sc.view(), s_bytes));
+        CHECK_OK(k.s->copy_d2h_async(r_f[r].data(), k.rs.view(), r_bytes));
+        // Unfused reference: the same res_norm without MXF4 (x_out always written) on identical inputs.
+        CHECK_OK(k.s->copy_h2d_async(k.y2.view(), v.y[r].data(), nb));
+        CHECK_OK(k.s->copy_h2d_async(k.h2.view(), v.h0.data(), nb));
+        CHECK_OK(k.s->memset_async(k.x2.view(), 0, nb));
+        const CollectiveResNorm u = rn_desc(RnCase{c.rows, d, c.post_centered, c.next_centered, true, c.y_discard},
+                                            v, k.pw.view(0, wb), k.h2.view(0, nb), k.nw.view(0, wb), k.x2.view(0, nb));
+        CHECK_OK(cm.all_reduce_bf16_res_norm(k.y2.view(0, nb), u, *k.s));
+        CHECK_OK(k.s->copy_d2h_async(y_u[r].data(), k.y2.view(), nb));
+        CHECK_OK(k.s->copy_d2h_async(h_u[r].data(), k.h2.view(), nb));
+        CHECK_OK(k.s->copy_d2h_async(x_u[r].data(), k.x2.view(), nb));
+        CHECK_OK(k.s->synchronize());
+        CHECK_HEALTHY(cm);
+        seq1[r] = cm.completed_seq();
+    });
+    if (st[0].code == ErrorCode::Unsupported || st[1].code == ErrorCode::Unsupported) {
+        CHECK(st[0].code == st[1].code);
+        CHECK(p.c[0]->completed_seq() == seq0[0] && p.c[1]->completed_seq() == seq0[1]);  // nothing rung
+        return false;
+    }
+    for (int r = 0; r < 2; ++r) CHECK(seq_mid[r] - seq0[r] == 1 && seq1[r] - seq_mid[r] == 1);  // one chunk each
+    CHECK(same_bits(x_u[0], x_u[1]) && same_bits(h_u[0], h_u[1]));
+    // Host MXF4 image of the unfused x_out over the poisoned layout (padded rows -> zeros).
+    std::vector<uint8_t> q_ref(q_bytes, kMxPoison), s_ref(s_bytes, kMxPoison);
+    std::vector<float>   r_ref(c.rows_padded);
+    {
+        std::vector<uint8_t> poison(r_bytes, kMxPoison);
+        std::memcpy(r_ref.data(), poison.data(), r_bytes);
+    }
+    for (uint32_t row = 0; row < c.rows_padded; ++row) {
+        mx_quant_row_ref(row < c.rows ? x_u[0].data() + uint64_t(row) * d : nullptr, d, row, L, &q_ref, &s_ref, &r_ref);
+    }
+    const std::vector<uint16_t> x_poison(n, static_cast<uint16_t>(kXPoison | (kXPoison << 8)));
+    for (int r = 0; r < 2; ++r) {
+        CHECK(same_bits(y_f[r], y_u[r]));
+        CHECK(same_bits(h_f[r], h_u[r]));
+        CHECK(same_bits(x_f[r], c.x_mode == 0u ? x_u[r] : x_poison));
+        if (!same_bits(q_f[r], q_ref)) {
+            for (uint64_t i = 0; i < q_bytes; ++i) {
+                if (q_f[r][i] != q_ref[i]) {
+                    std::fprintf(stderr, "MXF4 q MISMATCH rank %d rows=%u d=%u T=%u: byte %llu (row %llu) got 0x%02x "
+                                 "ref 0x%02x\n", r, c.rows, d, c.terms, static_cast<unsigned long long>(i),
+                                 static_cast<unsigned long long>(i / L.q_row), static_cast<unsigned>(q_f[r][i]),
+                                 static_cast<unsigned>(q_ref[i]));
+                    break;
+                }
+            }
+        }
+        CHECK(same_bits(q_f[r], q_ref));
+        CHECK(same_bits(s_f[r], s_ref));
+        CHECK(std::memcmp(r_f[r].data(), r_ref.data(), r_bytes) == 0);
+    }
+    std::printf("  res_norm+mxf4 rows=%u d=%u T=%u rows_padded=%u x_mode=%u pad=%u special=%d path=%s: OK\n", c.rows, d,
+                c.terms, c.rows_padded, c.x_mode, c.pad, c.special ? 1 : 0,
+                roce::use_pipeline(nb, true) ? "pipeline" : "single-CTA");
+    return true;
+}
+
+void test_loopback_gpu_res_norm_mxf4(CudaDevice& dev) {
+    std::printf("[TEST 10b] Wave G2a fused all_reduce_bf16_res_norm + MXF4 (T = 1 / 2, padded rows, x_out optional) "
+                "vs unfused res_norm + host quantizer...\n");
+    Pair   p = make_pair(40720, test_opts(roce::kRoceDefaultStaging));  // 4 MiB slots
+    MxRank rk[2];
+    on_both([&](int r) {
+        MxRank& k = rk[r];
+        CHECK_OK(CudaStream::create(dev, &k.s));
+        for (CudaBuffer* b : {&k.y, &k.y2, &k.h, &k.h2, &k.x, &k.x2}) CHECK_OK(dev.alloc_device(1 * kMiB, 256, b));
+        CHECK_OK(dev.alloc_device(64 * kKiB, 256, &k.pw));
+        CHECK_OK(dev.alloc_device(64 * kKiB, 256, &k.nw));
+        CHECK_OK(dev.alloc_device(4 * kMiB, 256, &k.q));
+        CHECK_OK(dev.alloc_device(512 * kKiB, 256, &k.sc));
+        CHECK_OK(dev.alloc_device(4 * kKiB, 256, &k.rs));
+        CHECK_OK(p.c[r]->barrier());  // both ranks allocated before either launches a spinning doorbell kernel
+    });
+    bool     ran  = true;
+    uint32_t salt = 1;
+    // rows x d sweep: <= 64 KiB -> single launch (CTA 0 spins, CTAs >= 1 zero-fill padded rows); larger -> pipeline
+    // combine over rows_padded CTAs. T, rows_padded, x mode, stride padding and the norm flags rotate with the salt.
+    const uint32_t rows_list[] = {1, 2, 4, 5, 8, 31, 32};
+    const uint32_t dms[]       = {64, 1024, 6656, 8192};
+    for (const uint32_t rows : rows_list) {
+        for (const uint32_t dm : dms) {
+            const MxCase c{rows,       dm,         1u + (salt & 1u), (salt & 8u) != 0u ? 256u : 128u,
+                           salt % 3u,  salt % 2u,  (salt & 2u) != 0u, (salt & 4u) != 0u, (salt & 16u) != 0u,
+                           (salt % 5u) == 0u};
+            ran = run_mx_case(p, rk, c, salt++) && ran;
+            if (!ran) break;
+        }
+        if (!ran) break;
+    }
+    if (ran) {
+        // Full T x x_mode cross product on one single-launch (R 4) and one pipeline (R 8) decode shape at d 6656,
+        // plus specials (NaN row / zero row) on both paths and the d = 8192 ceiling.
+        for (uint32_t T = 1; T <= 2u; ++T) {
+            for (uint32_t xm = 0; xm < 3u; ++xm) {
+                run_mx_case(p, rk, MxCase{4, 6656, T, 128, xm, 0, true, true, false, false}, 500 + T * 4 + xm);
+                run_mx_case(p, rk, MxCase{8, 6656, T, 128, xm, 1, true, false, xm == 1u, false}, 600 + T * 4 + xm);
+            }
+            run_mx_case(p, rk, MxCase{3, 6656, T, 128, 0, 0, true, true, false, true}, 700 + T);
+            run_mx_case(p, rk, MxCase{16, 6656, T, 256, 1, 1, false, true, true, true}, 710 + T);
+            run_mx_case(p, rk, MxCase{1, 8192, T, 128, 2, 0, true, true, false, false}, 720 + T);
+            run_mx_case(p, rk, MxCase{32, 8192, T, 128, 0, 1, true, true, false, true}, 730 + T);
+        }
+        // (Every case interleaves the fused MXF4 call with a legacy mxf4-off res_norm call on the same communicator.)
+    } else {
+        std::printf("  SKIP: fused MXF4 res_norm Unsupported on this device (CC < 12.0)\n");
+    }
+    on_both([&](int r) {
+        CHECK(p.c[r]->healthy());
+        CHECK_OK(rk[r].s->synchronize());
+        CHECK_OK(p.c[r]->barrier());  // both ranks idle before the CudaBuffer destructors run synchronous cudaFree
+    });
+    std::printf("  -> PASS\n");
+}
+
 #if !STATOR_HAS_CUDA
 // Host-fallback build: the "device" pointers are host pointers and RoceCollective emulates the kernels synchronously,
 // so the fused res_norm runs end to end over the loopback proxy without a GPU.
@@ -1672,6 +2078,39 @@ void test_host_res_norm() {
         rn_check(c, v, y_u, y_f, h_f, x_f);
         std::printf("  host res_norm rows=%u d=%u: OK\n", c.rows, c.d_model);
     }
+    // Wave G2a: fused MXF4 has no host emulation -> Unsupported on both ranks with nothing rung (callers use the pair).
+    {
+        const RnCase          c{2, 64, true, true, true, false};
+        const RnValues        v = rn_values(c, 99);
+        std::vector<uint16_t> y[2], h[2], x[2], pw[2], nw[2];
+        std::vector<uint8_t>  q(2 * 128 * 64);
+        std::vector<uint32_t> s(128 * 2);
+        std::vector<float>    rs(128);
+        uint64_t              seq0[2] = {0, 0}, seq1[2] = {0, 0};
+        Status                st[2];
+        on_both([&](int r) {
+            NullStream ns;
+            y[r] = v.y[r];
+            h[r] = v.h0;
+            x[r].assign(128, 0);
+            pw[r] = v.pw;
+            nw[r] = v.nw;
+            CollectiveResNorm d = rn_desc(c, v, host_view(pw[r]), host_view(h[r]), host_view(nw[r]), host_view(x[r]));
+            d.mxf4.q_out         = q.data();
+            d.mxf4.s_out         = s.data();
+            d.mxf4.row_scale_out = rs.data();
+            d.mxf4.q_row_bytes   = 64;
+            d.mxf4.s_term_bytes  = 512;
+            d.mxf4.s_kt_bytes    = 1024;
+            d.mxf4.rows_padded   = 128;
+            d.mxf4.terms         = 2;
+            seq0[r]              = p.c[r]->completed_seq();
+            st[r]                = p.c[r]->all_reduce_bf16_res_norm(host_view(y[r]), d, ns);
+            seq1[r]              = p.c[r]->completed_seq();
+        });
+        for (int r = 0; r < 2; ++r) CHECK(st[r].code == ErrorCode::Unsupported && seq1[r] == seq0[r]);
+        std::printf("  host res_norm + mxf4: Unsupported, nothing rung: OK\n");
+    }
     on_both([&](int r) { CHECK_OK(p.c[r]->barrier()); });
     std::printf("  -> PASS\n");
 }
@@ -1707,6 +2146,7 @@ int main() {
     test_loopback_gpu_v24(*dev);
     test_loopback_gpu_v24_wave3(*dev);
     test_loopback_gpu_res_norm(*dev);
+    test_loopback_gpu_res_norm_mxf4(*dev);
     std::printf("=== ALL test_collective_roce SUITES PASSED ===\n");
     return 0;
 }

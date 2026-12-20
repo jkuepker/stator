@@ -33,6 +33,11 @@
 //      (d 1..8192, odd / non-uint4 rows) with NaN payloads / inf / subnormals / cancellation; single-CTA (<= 64 KiB)
 //      and per-row pipeline (> 64 KiB) paths; each fused call advances seq by exactly 1. d_model > 8192, payloads
 //      above one slot, STATOR_NO_MG_ROCE_FUSE=1 and STATOR_NO_V24_ROCE_FAST=1 -> Unsupported with nothing rung.
+//   8. Wave G2a fused all_reduce_bf16_res_norm + MXF4 (T = 1 / 2): y / h_inout / x_out (or x_out untouched when empty /
+//      discarded) and the WHOLE poisoned q / s / row_scale images (padded rows zero, stride padding untouched) 0-bit
+//      equal to the unfused res_norm + st_test_mxf4_quant_ref (replica of the stand-alone 1-pass row quantizer with
+//      the hardware E2M1 cvt) on both ranks; d_model multiples of 64 up to 8192, rows_padded 128 / 256, NaN / inf /
+//      zero rows; single launch and rows_padded pipeline paths. SKIPPED when the device reports Unsupported (CC < 12).
 //
 // CLI benchmark (2 Sparks, one process per Spark; or both ranks in-process with hcas == "loopback" / --loopback):
 //   prop_collective_roce --bench-tp2 <rank> <master_ip> <port> <hcas> [--loopback] [--iters-small N]
@@ -159,6 +164,242 @@ __global__ void st_test_res_norm_ref(const uint16_t* x, const uint16_t* __restri
     for (uint32_t i = threadIdx.x; i < dim; i += 256u) {
         next_out[base + i] = st_test_f2bf(st_test_norm_apply(xs[i], inv2, next_w, i, next_mode));
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// GPU replica of the stand-alone 1-pass T-term MXF4 row quantizer (mg_nvfp4_mxf4_quant_kernel<T, 256, 2> of
+// src/models/muse_glimmer/kernels/mg_prefill_mxf4.cu; family headers are off limits here): the unfused reference the
+// fused all_reduce_bf16_res_norm + MXF4 must match bit for bit. Line-for-line copy (register-resident blocks, __ldcs
+// loads, __reduce_max_sync block max, hardware cvt.rn.satfinite.e2m1x2) — deliberately NOT the SMEM-loop structure of
+// the fused kernel, so the property also proves the two loop structures equivalent. Grid rows_padded x 256, sm_120+.
+// ---------------------------------------------------------------------------------------------------------------------
+struct StTestMxParams {
+    const uint16_t* x;
+    uint8_t*        q;          // (row, kt, t) at row * q_row + (kt * T + t) * 32
+    uint32_t*       s;          // (kt, t, row) at kt * s_kt + t * s_term + slot(row)   (words)
+    float*          row_scale;  // [rows_padded]
+    uint64_t        q_row;      // bytes
+    uint64_t        s_term;     // words
+    uint64_t        s_kt;       // words
+    uint32_t        ldx;
+    uint32_t        rows;
+    uint32_t        k;
+};
+
+namespace st_test_mx {  // external linkage, helpers only exist in sm_120+ device passes (no unused-function warnings)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+__device__ __forceinline__ uint32_t minu(uint32_t a, uint32_t b) { return a < b ? a : b; }
+__device__ __forceinline__ uint32_t slot(uint32_t r) {
+    return (r & ~63u) | ((((r & 7u) << 1) | ((r >> 3) & 1u)) << 2) | ((r >> 4) & 3u);
+}
+__device__ __forceinline__ float mul_rn(float a, float b) {
+    float d;
+    asm("mul.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+    return d;
+}
+__device__ __forceinline__ float div_rn(float a, float b) {
+    float d;
+    asm("div.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+    return d;
+}
+__device__ __forceinline__ float fma_rn(float a, float b, float c) {
+    float d;
+    asm("fma.rn.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c));
+    return d;
+}
+__device__ __forceinline__ float e2m1f(uint32_t c) {
+    const uint32_t mag  = c & 7u;
+    uint32_t       bits = mag < 2u ? (mag != 0u ? 0x3F000000u : 0u) : ((((mag >> 1) + 126u) << 23) | ((mag & 1u) << 22));
+    bits |= (c & 8u) << 28;
+    return __uint_as_float(bits);
+}
+__device__ __forceinline__ uint32_t absmax_pair(uint32_t acc, uint32_t w) {
+    const uint32_t lo = minu(w & 0x7FFFu, 0x7F80u);
+    const uint32_t hi = minu((w >> 16) & 0x7FFFu, 0x7F80u);
+    const uint32_t m  = lo > hi ? lo : hi;
+    return acc > m ? acc : m;
+}
+__device__ __forceinline__ void row_scale(uint32_t am16, float* s_row, float* inv_row) {
+    if (am16 >= 0x7F80u) {
+        *s_row   = __uint_as_float(0x7FC00000u);
+        *inv_row = 0.0f;
+        return;
+    }
+    if (am16 == 0u) {
+        *s_row   = 0.0f;
+        *inv_row = 0.0f;
+        return;
+    }
+    const uint32_t ab = am16 << 16;
+    int            e  = int(ab >> 23) - 127 + ((ab & 0x007FFFFFu) != 0u ? 1 : 0) - 10;
+    if (e < -126) e = -126;
+    *s_row   = __uint_as_float(uint32_t(e + 127) << 23);
+    *inv_row = __uint_as_float(uint32_t(127 - e) << 23);
+}
+__device__ __forceinline__ uint32_t block_code(uint32_t amb) {
+    if (amb == 0u) return 0u;
+    const uint32_t vb = __float_as_uint(div_rn(__uint_as_float(amb), 6.0f));
+    if (vb <= 0x3C800000u) return 8u;
+    if (vb >= 0x43E00000u) return 126u;
+    const uint32_t c = ((vb + 0x000FFFFFu) >> 20) - 960u;
+    return c > 126u ? 126u : c;
+}
+__device__ __forceinline__ float ue4m3_f32(uint32_t c) { return c == 0u ? 0.0f : __uint_as_float((c + 960u) << 20); }
+__device__ __forceinline__ uint32_t quant8(float* r, float s_blk, bool live, bool compute_res) {
+    float v[8];
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) v[j] = live ? div_rn(r[j], s_blk) : 0.0f;
+    uint32_t packed;
+    asm("{\n"
+        "  .reg .b8 q0, q1, q2, q3;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 q0, %2, %1;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 q1, %4, %3;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 q2, %6, %5;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 q3, %8, %7;\n"
+        "  mov.b32 %0, {q0, q1, q2, q3};\n"
+        "}\n"
+        : "=r"(packed)
+        : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
+    if (compute_res && live) {
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) r[j] = fma_rn(-e2m1f((packed >> (4u * j)) & 0xFu), s_blk, r[j]);
+    }
+    return packed;
+}
+template <uint32_t kTerms>
+__device__ __forceinline__ void quant_block(float (&xs)[16], uint32_t (&q)[kTerms][2], uint32_t (&sc)[kTerms]) {
+#pragma unroll
+    for (uint32_t t = 0u; t < kTerms; ++t) {
+        uint32_t amb = 0u;
+#pragma unroll
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const uint32_t a = __float_as_uint(xs[j]) & 0x7FFFFFFFu;
+            amb              = amb > a ? amb : a;
+        }
+        const uint32_t c      = block_code(amb);
+        const float    s_blk  = ue4m3_f32(c);
+        const bool     do_res = (t + 1u < kTerms);
+        q[t][0]               = quant8(&xs[0], s_blk, c != 0u, do_res);
+        q[t][1]               = quant8(&xs[8], s_blk, c != 0u, do_res);
+        sc[t]                 = c;
+    }
+}
+template <uint32_t kTerms>
+__device__ __forceinline__ void zero_row(const StTestMxParams& p, uint32_t row, uint32_t tid, uint32_t nthr) {
+    const uint32_t nblk = p.k >> 4;
+    const uint32_t nkt  = p.k >> 6;
+    const uint32_t sl   = slot(row);
+    uint8_t* const qrow = p.q + uint64_t(row) * p.q_row;
+    for (uint32_t b = tid; b < nblk; b += nthr) {
+#pragma unroll
+        for (uint32_t t = 0u; t < kTerms; ++t)
+            *reinterpret_cast<uint2*>(qrow + (uint64_t(b >> 2) * kTerms + t) * 32u + (b & 3u) * 8u) = make_uint2(0u, 0u);
+    }
+    for (uint32_t j = tid; j < nkt; j += nthr) {
+#pragma unroll
+        for (uint32_t t = 0u; t < kTerms; ++t) p.s[uint64_t(j) * p.s_kt + t * p.s_term + sl] = 0u;
+    }
+    if (tid == 0u) p.row_scale[row] = 0.0f;
+}
+__device__ __forceinline__ uint32_t absmax_block(uint32_t am, uint4 x0, uint4 x1) {
+    am = absmax_pair(am, x0.x);
+    am = absmax_pair(am, x0.y);
+    am = absmax_pair(am, x0.z);
+    am = absmax_pair(am, x0.w);
+    am = absmax_pair(am, x1.x);
+    am = absmax_pair(am, x1.y);
+    am = absmax_pair(am, x1.z);
+    return absmax_pair(am, x1.w);
+}
+template <uint32_t kThreads>
+__device__ __forceinline__ uint32_t block_max(uint32_t am, uint32_t* red) {
+    am = __reduce_max_sync(0xffffffffu, am);
+    if ((threadIdx.x & 31u) == 0u) red[threadIdx.x >> 5] = am;
+    __syncthreads();
+    uint32_t rmax = red[0];
+#pragma unroll
+    for (uint32_t w = 1u; w < kThreads / 32u; ++w) rmax = rmax > red[w] ? rmax : red[w];
+    return rmax;
+}
+template <uint32_t kTerms>
+__device__ __forceinline__ void quant_emit(const StTestMxParams& p, uint8_t* qrow, uint32_t sl, uint32_t b, bool act,
+                                           uint4 x0, uint4 x1, bool live, float inv_row, uint32_t sub) {
+    const uint32_t wv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+    float          xs[16];
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        xs[2u * j]      = live ? mul_rn(__uint_as_float(wv[j] << 16), inv_row) : 0.0f;
+        xs[2u * j + 1u] = live ? mul_rn(__uint_as_float(wv[j] & 0xFFFF0000u), inv_row) : 0.0f;
+    }
+    uint32_t q[kTerms][2];
+    uint32_t sc[kTerms];
+    quant_block<kTerms>(xs, q, sc);
+    const uint32_t kt = b >> 2;
+#pragma unroll
+    for (uint32_t t = 0u; t < kTerms; ++t) {
+        uint32_t w = (sc[t] & 0xFFu) << (8u * sub);
+        w |= __shfl_xor_sync(0xffffffffu, w, 1);
+        w |= __shfl_xor_sync(0xffffffffu, w, 2);
+        if (act) {
+            *reinterpret_cast<uint2*>(qrow + (uint64_t(kt) * kTerms + t) * 32u + (b & 3u) * 8u) =
+                make_uint2(q[t][0], q[t][1]);
+            if (sub == 0u) p.s[uint64_t(kt) * p.s_kt + t * p.s_term + sl] = w;
+        }
+    }
+}
+#endif
+} // namespace st_test_mx
+
+template <uint32_t kTerms>
+__launch_bounds__(256)
+__global__ void st_test_mxf4_quant_ref(StTestMxParams p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    using namespace st_test_mx;
+    constexpr uint32_t  kThreads = 256u;
+    constexpr uint32_t  kBPT     = 2u;
+    __shared__ uint32_t red[kThreads / 32u];
+    const uint32_t      tid  = threadIdx.x;
+    const uint32_t      row  = blockIdx.x;
+    const uint32_t      nblk = p.k >> 4;
+    if (row >= p.rows) {
+        zero_row<kTerms>(p, row, tid, kThreads);
+        return;
+    }
+    const uint16_t* const xrow = p.x + uint64_t(row) * p.ldx;
+    uint4                 xr[kBPT][2];
+    uint32_t              am = 0u;
+#pragma unroll
+    for (uint32_t i = 0u; i < kBPT; ++i) {
+        const uint32_t b = tid + i * kThreads;
+        if (b < nblk) {
+            xr[i][0] = __ldcs(reinterpret_cast<const uint4*>(xrow + uint64_t(b) * 16u));
+            xr[i][1] = __ldcs(reinterpret_cast<const uint4*>(xrow + uint64_t(b) * 16u + 8u));
+        } else {
+            xr[i][0] = make_uint4(0u, 0u, 0u, 0u);
+            xr[i][1] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        am = absmax_block(am, xr[i][0], xr[i][1]);
+    }
+    const uint32_t rmax    = block_max<kThreads>(am, red);
+    float          s_row   = 0.0f;
+    float          inv_row = 0.0f;
+    row_scale(rmax, &s_row, &inv_row);
+    const bool     live = rmax != 0u && rmax < 0x7F80u;
+    const uint32_t sl   = slot(row);
+    const uint32_t sub  = tid & 3u;
+    uint8_t* const qrow = p.q + uint64_t(row) * p.q_row;
+#pragma unroll
+    for (uint32_t i = 0u; i < kBPT; ++i) {
+        const uint32_t b = tid + i * kThreads;
+        quant_emit<kTerms>(p, qrow, sl, b, b < nblk, xr[i][0], xr[i][1], live, inv_row, sub);
+    }
+    if (tid == 0u) p.row_scale[row] = s_row;
+#else
+    (void)p;
+#  if defined(__CUDA_ARCH__)
+    __trap();  // sm_120+ only (the property is skipped when the fused path reports Unsupported)
+#  endif
+#endif
 }
 
 namespace {
@@ -1470,6 +1711,358 @@ bool prop_res_norm_unsupported(Fabric& f, uint64_t seed) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Property 8 (Wave G2a): fused all_reduce_bf16_res_norm + MXF4 (T = 1 / 2) == unfused all_reduce_bf16_res_norm (mxf4
+// off, x_out written) + st_test_mxf4_quant_ref over that x_out, 0-bit diff on y / h_inout / x_out (or x_out untouched
+// when empty / discarded) and on the WHOLE poisoned q / s / row_scale images (padded rows [rows, rows_padded) zero,
+// stride padding untouched), both ranks, single launch (<= 64 KiB: CTA 0 spins, CTAs >= 1 zero-fill) and pipeline
+// (> 64 KiB: rows_padded combine CTAs) paths, value modes 0..3 (NaN / inf rows -> qNaN row scale + zero codes,
+// subnormals, cancellation) plus forced all-zero rows; each fused call advances seq by exactly 1.
+// ---------------------------------------------------------------------------------------------------------------------
+struct MxTrial {
+    RnTrial  rn;                 // rows / d_model / norm flags / values (rn.next is always true)
+    uint32_t terms       = 2;
+    uint32_t rows_padded = 128;
+    uint32_t x_mode      = 0;    // 0: x_out written, 1: x_out empty, 2: x_out valid + x_discard
+    uint32_t pad         = 0;    // extra stride bytes (q_row + 16 pad, s_term / s_kt + 4 pad)
+    uint32_t zero_row    = ~0u;  // row forced to exact zeros (y on both ranks and h), ~0u: none
+    uint64_t q_row() const { return uint64_t(terms) * rn.d_model / 2u + uint64_t(pad) * 16u; }
+    uint64_t s_term() const { return uint64_t(rows_padded) * 4u + uint64_t(pad) * 4u; }
+    uint64_t s_kt() const { return uint64_t(terms) * s_term() + uint64_t(pad) * 4u; }
+    uint64_t q_bytes() const { return uint64_t(rows_padded) * q_row(); }
+    uint64_t s_bytes() const { return uint64_t(rn.d_model / 64u) * s_kt(); }
+    uint64_t r_bytes() const { return uint64_t(rows_padded) * 4u; }
+};
+
+constexpr uint64_t kMxQBytes = 2304 * kKiB;  // >= 256 rows x (2 x 8192 / 2 + 16) B
+constexpr uint64_t kMxSBytes = 512 * kKiB;   // >= 128 k-tiles x (2 x (256 x 4 + 4) + 4) B
+constexpr uint64_t kMxRBytes = 4 * kKiB;     // >= 256 x 4 B
+constexpr int      kMxPoison = 0xA5;
+constexpr int      kMxXPoison = 0x7B;
+
+struct MxBufs {
+    CudaBuffer q, s, r, qr, sr, rr;  // fused / reference images
+};
+
+std::string show_mx(const MxTrial& t) {
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), " terms=%u rows_padded=%u x_mode=%u pad=%u zero_row=%d", t.terms, t.rows_padded,
+                  t.x_mode, t.pad, t.zero_row == ~0u ? -1 : static_cast<int>(t.zero_row));
+    return show_rn(t.rn) + buf;
+}
+
+void mx_apply_zero_row(MxTrial* t) {
+    if (t->zero_row >= t->rn.rows) return;
+    const uint64_t d = t->rn.d_model, base = uint64_t(t->zero_row) * d;
+    for (uint64_t i = 0; i < d; ++i) {
+        t->rn.h[base + i] = 0;
+        for (int r = 0; r < 2; ++r) std::memset(t->rn.y[r].data() + (base + i) * 2, 0, 2);
+    }
+}
+
+MxTrial gen_mx(prop::Rng& r, uint64_t slot_bytes, uint64_t half_scratch) {
+    static const std::vector<uint64_t> dms       = {64, 128, 1024, 2048, 4096, 6656, 8192};
+    static const std::vector<uint64_t> rows_list = {1, 2, 3, 4, 5, 8, 16, 31, 32};
+    MxTrial                            t;
+    t.rn.d_model            = static_cast<uint32_t>(r.chance(2, 3) ? r.pick(dms) : 64u * r.range(1, 128));
+    const uint64_t row_b    = 2 * uint64_t(t.rn.d_model);
+    const uint64_t max_rows = std::min(slot_bytes / row_b, half_scratch / row_b);  // >= 1
+    t.rn.rows               = static_cast<uint32_t>(std::min<uint64_t>(r.pick(rows_list), max_rows));
+    t.rn.post_centered      = r.chance(1, 2);
+    t.rn.next_centered      = r.chance(1, 2);
+    t.rn.next               = true;
+    t.rn.y_discard          = r.chance(1, 3);
+    t.rn.mode               = static_cast<uint32_t>(r.below(4));
+    t.terms                 = r.chance(1, 2) ? 1u : 2u;
+    t.rows_padded           = r.chance(3, 4) ? 128u : 256u;
+    t.x_mode                = static_cast<uint32_t>(r.below(3));
+    t.pad                   = r.chance(1, 3) ? 1u : 0u;
+    t.zero_row              = r.chance(1, 4) ? static_cast<uint32_t>(r.below(t.rn.rows)) : ~0u;
+    fill_rn_values(r, &t.rn);
+    mx_apply_zero_row(&t);
+    return t;
+}
+
+// Buffers as run_rn_trial (fused y = a[0], h = x[0], x_out = c[0]; unfused y = b[0], h = xr[0], x_out = c[half];
+// post_w = inj[0], next_w = inj[half]) + MxBufs. *unsupported = true (and true returned) when the fused MXF4 call is
+// Unsupported on both ranks (CC < 12.0) with nothing rung.
+bool run_mx_trial(Fabric& f, MxBufs mb[2], const MxTrial& t, std::string* why, bool* unsupported) {
+    const RnTrial& rt   = t.rn;
+    const uint32_t d    = rt.d_model;
+    const uint64_t n    = uint64_t(rt.rows) * d;
+    const uint64_t nb   = n * 2;
+    const uint64_t wb   = uint64_t(d) * 2;
+    const uint64_t half = f.scratch / 2;
+    *unsupported        = false;
+    if (n == 0 || nb > half || wb > half || t.q_bytes() > kMxQBytes || t.s_bytes() > kMxSBytes ||
+        t.r_bytes() > kMxRBytes) {
+        *why = "mxf4 trial does not fit the scratch layout";
+        return false;
+    }
+    const uint64_t        qb = t.q_bytes(), sb = t.s_bytes(), rb = t.r_bytes();
+    std::vector<uint16_t> y_f[2], h_f[2], x_f[2], y_u[2], h_u[2], x_u[2];
+    std::vector<uint8_t>  q_f[2], s_f[2], r_f[2], q_u[2], s_u[2], r_u[2];
+    uint64_t              seq0[2] = {0, 0}, seq_mid[2] = {0, 0}, seq1[2] = {0, 0};
+    Status                st[2], fused[2];
+    on_both([&](int r) {
+        Endpoint&          e  = f.ep[r];
+        MxBufs&            m  = mb[r];
+        const cudaStream_t cs = static_cast<cudaStream_t>(e.stream->raw_stream());
+        for (auto* v : {&y_f[r], &h_f[r], &x_f[r], &y_u[r], &h_u[r], &x_u[r]}) v->assign(n, 0);
+        for (auto* v : {&q_f[r], &q_u[r]}) v->assign(qb, 0);
+        for (auto* v : {&s_f[r], &s_u[r]}) v->assign(sb, 0);
+        for (auto* v : {&r_f[r], &r_u[r]}) v->assign(rb, 0);
+        const BufferView y   = e.a.view(0, nb);
+        const BufferView h   = e.x.view(0, nb);
+        const BufferView xo  = e.c.view(0, nb);
+        const BufferView yu  = e.b.view(0, nb);
+        const BufferView hu  = e.xr.view(0, nb);
+        const BufferView xu  = e.c.view(half, nb);
+        const BufferView pwv = e.inj.view(0, wb);
+        const BufferView nwv = e.inj.view(half, wb);
+        CollectiveResNorm d0;
+        d0.post_w        = pwv;
+        d0.h_inout       = h;
+        d0.next_w        = nwv;
+        d0.x_out         = xo;
+        d0.rows          = rt.rows;
+        d0.d_model       = d;
+        d0.post_eps      = rt.post_eps;
+        d0.next_eps      = rt.next_eps;
+        d0.post_centered = rt.post_centered;
+        d0.next_centered = rt.next_centered;
+        d0.y_discard     = rt.y_discard;
+        CollectiveResNorm df = d0;
+        if (t.x_mode == 1u) df.x_out = BufferView{};
+        df.x_discard          = t.x_mode == 2u;
+        df.mxf4.q_out         = m.q.view().dev_ptr<uint8_t>();
+        df.mxf4.s_out         = m.s.view().dev_ptr<uint32_t>();
+        df.mxf4.row_scale_out = m.r.view().dev_ptr<float>();
+        df.mxf4.q_row_bytes   = t.q_row();
+        df.mxf4.s_term_bytes  = t.s_term();
+        df.mxf4.s_kt_bytes    = t.s_kt();
+        df.mxf4.rows_padded   = t.rows_padded;
+        df.mxf4.terms         = t.terms;
+        seq0[r]  = e.comm->completed_seq();
+        Status s = e.stream->copy_h2d_async(y, rt.y[r].data(), nb);
+        if (s.ok()) s = e.stream->copy_h2d_async(h, rt.h.data(), nb);
+        if (s.ok()) s = e.stream->copy_h2d_async(hu, rt.h.data(), nb);
+        if (s.ok()) s = e.stream->copy_h2d_async(pwv, rt.pw.data(), wb);
+        if (s.ok()) s = e.stream->copy_h2d_async(nwv, rt.nw.data(), wb);
+        if (s.ok()) s = e.stream->memset_async(xo, kMxXPoison, nb);
+        if (s.ok()) s = e.stream->memset_async(xu, 0, nb);
+        for (const CudaBuffer* b : {&m.q, &m.qr}) {
+            if (s.ok()) s = e.stream->memset_async(b->view(), kMxPoison, qb);
+        }
+        for (const CudaBuffer* b : {&m.s, &m.sr}) {
+            if (s.ok()) s = e.stream->memset_async(b->view(), kMxPoison, sb);
+        }
+        for (const CudaBuffer* b : {&m.r, &m.rr}) {
+            if (s.ok()) s = e.stream->memset_async(b->view(), kMxPoison, rb);
+        }
+        if (s.ok()) {
+            fused[r] = e.comm->all_reduce_bf16_res_norm(y, df, *e.stream);  // fused + MXF4
+            if (fused[r].code == ErrorCode::Unsupported) {
+                seq1[r] = e.comm->completed_seq();
+                st[r]   = e.stream->synchronize();
+                return;
+            }
+            s = fused[r];
+        }
+        if (s.ok()) s = e.stream->synchronize();
+        seq_mid[r] = e.comm->completed_seq();
+        // Unfused reference: res_norm without MXF4 (x_out written) + the stand-alone quantizer replica over x_out.
+        if (s.ok()) s = e.stream->copy_h2d_async(yu, rt.y[r].data(), nb);
+        CollectiveResNorm du = d0;  // mxf4 off, x_out always written
+        du.h_inout           = hu;
+        du.x_out             = xu;
+        if (s.ok()) s = e.comm->all_reduce_bf16_res_norm(yu, du, *e.stream);
+        if (s.ok()) {
+            StTestMxParams qp{};
+            qp.x         = xu.dev_ptr<const uint16_t>();
+            qp.q         = m.qr.view().dev_ptr<uint8_t>();
+            qp.s         = m.sr.view().dev_ptr<uint32_t>();
+            qp.row_scale = m.rr.view().dev_ptr<float>();
+            qp.q_row     = t.q_row();
+            qp.s_term    = t.s_term() / 4u;
+            qp.s_kt      = t.s_kt() / 4u;
+            qp.ldx       = d;
+            qp.rows      = rt.rows;
+            qp.k         = d;
+            if (t.terms == 1u) {
+                st_test_mxf4_quant_ref<1u><<<t.rows_padded, 256, 0, cs>>>(qp);
+            } else {
+                st_test_mxf4_quant_ref<2u><<<t.rows_padded, 256, 0, cs>>>(qp);
+            }
+            const cudaError_t ce = cudaGetLastError();
+            if (ce != cudaSuccess) s = Status::Err(ErrorCode::CudaError, cudaGetErrorString(ce));
+        }
+        if (s.ok()) s = e.stream->copy_d2h_async(y_f[r].data(), y, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(h_f[r].data(), h, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(x_f[r].data(), xo, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(y_u[r].data(), yu, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(h_u[r].data(), hu, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(x_u[r].data(), xu, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(q_f[r].data(), m.q.view(), qb);
+        if (s.ok()) s = e.stream->copy_d2h_async(s_f[r].data(), m.s.view(), sb);
+        if (s.ok()) s = e.stream->copy_d2h_async(r_f[r].data(), m.r.view(), rb);
+        if (s.ok()) s = e.stream->copy_d2h_async(q_u[r].data(), m.qr.view(), qb);
+        if (s.ok()) s = e.stream->copy_d2h_async(s_u[r].data(), m.sr.view(), sb);
+        if (s.ok()) s = e.stream->copy_d2h_async(r_u[r].data(), m.rr.view(), rb);
+        if (s.ok()) s = e.stream->synchronize();
+        seq1[r] = e.comm->completed_seq();
+        st[r]   = s;
+    });
+    if (fused[0].code == ErrorCode::Unsupported || fused[1].code == ErrorCode::Unsupported) {
+        if (fused[0].code != fused[1].code || seq1[0] != seq0[0] || seq1[1] != seq0[1]) {
+            *why = "fused MXF4 Unsupported on one rank only, or something was rung";
+            return false;
+        }
+        *unsupported = true;
+        return true;
+    }
+    for (int r = 0; r < 2; ++r) {
+        if (!st[r].ok()) {
+            *why = "rank " + std::to_string(r) + ": " + st[r].message;
+            return false;
+        }
+        if (!f.ep[r].comm->healthy()) {
+            *why = "rank " + std::to_string(r) + " unhealthy: " + f.ep[r].comm->last_error();
+            return false;
+        }
+        if (seq_mid[r] - seq0[r] != 1 || seq1[r] - seq_mid[r] != 1) {
+            *why = "rank " + std::to_string(r) + ": seq advanced by " + std::to_string(seq_mid[r] - seq0[r]) +
+                   " (fused) / " + std::to_string(seq1[r] - seq_mid[r]) + " (unfused), expected 1 / 1";
+            return false;
+        }
+    }
+    auto diff16 = [&](const char* what, int r, const std::vector<uint16_t>& got, const std::vector<uint16_t>& ref) {
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (got[i] != ref[i]) {
+                char buf[200];
+                std::snprintf(buf, sizeof(buf), "rank %d %s[%zu] (row %zu): fused %04x != unfused %04x", r, what, i,
+                              i / d, static_cast<unsigned>(got[i]), static_cast<unsigned>(ref[i]));
+                *why = buf;
+                return true;
+            }
+        }
+        return false;
+    };
+    auto diff8 = [&](const char* what, int r, const std::vector<uint8_t>& got, const std::vector<uint8_t>& ref,
+                     uint64_t row_bytes) {
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (got[i] != ref[i]) {
+                char                     buf[200];
+                const unsigned long long row = row_bytes != 0 ? static_cast<unsigned long long>(i / row_bytes) : 0ULL;
+                std::snprintf(buf, sizeof(buf), "rank %d %s byte %zu (row %llu): fused %02x != reference %02x", r, what,
+                              i, row, static_cast<unsigned>(got[i]), static_cast<unsigned>(ref[i]));
+                *why = buf;
+                return true;
+            }
+        }
+        return false;
+    };
+    const std::vector<uint16_t> x_poison(n, static_cast<uint16_t>(kMxXPoison | (kMxXPoison << 8)));
+    for (int r = 0; r < 2; ++r) {
+        if (diff16("y", r, y_f[r], y_u[r])) return false;
+        if (diff16("h_inout", r, h_f[r], h_u[r])) return false;
+        if (diff16(t.x_mode == 0u ? "x_out" : "x_out(untouched)", r, x_f[r], t.x_mode == 0u ? x_u[r] : x_poison)) {
+            return false;
+        }
+        if (diff8("q", r, q_f[r], q_u[r], t.q_row())) return false;
+        if (diff8("s", r, s_f[r], s_u[r], 0)) return false;
+        if (diff8("row_scale", r, r_f[r], r_u[r], 4)) return false;
+    }
+    if (q_f[0] != q_f[1] || s_f[0] != s_f[1] || r_f[0] != r_f[1]) {
+        *why = "fused MXF4 images differ across ranks";
+        return false;
+    }
+    return true;
+}
+
+bool alloc_mx_bufs(CudaDevice& dev, Fabric& f, MxBufs mb[2]) {
+    Status st[2];
+    on_both([&](int r) {
+        MxBufs& m = mb[r];
+        st[r]     = dev.alloc_device(kMxQBytes, 256, &m.q);
+        if (st[r].ok()) st[r] = dev.alloc_device(kMxQBytes, 256, &m.qr);
+        if (st[r].ok()) st[r] = dev.alloc_device(kMxSBytes, 256, &m.s);
+        if (st[r].ok()) st[r] = dev.alloc_device(kMxSBytes, 256, &m.sr);
+        if (st[r].ok()) st[r] = dev.alloc_device(kMxRBytes, 256, &m.r);
+        if (st[r].ok()) st[r] = dev.alloc_device(kMxRBytes, 256, &m.rr);
+        // Both ranks finish their synchronous allocations before either can launch a spinning doorbell kernel.
+        const Status b = f.ep[r].comm->barrier();
+        if (st[r].ok()) st[r] = b;
+    });
+    for (int r = 0; r < 2; ++r) {
+        if (!st[r].ok()) {
+            std::fprintf(stderr, "[PROP FAIL] mxf4 buffers rank %d: %s\n", r, st[r].message.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+// Deterministic sweep (rows x d x T x x_mode, rows_padded 128 / 256, single launch + pipeline) then random trials.
+// Buffers are allocated / released between barriers (synchronous cudaMalloc / cudaFree never overlap a spinning peer).
+bool prop_res_norm_mxf4(CudaDevice& dev, Fabric& f, const prop::Config& cfg, const char* name) {
+    const uint64_t slot = f.ep[0].comm->slot_bytes();
+    const uint64_t half = f.scratch / 2;
+    MxBufs         mb[2];
+    if (!alloc_mx_bufs(dev, f, mb)) return false;
+    bool        ok          = true;
+    bool        unsupported = false;
+    uint32_t    idx         = 0;
+    std::string why;
+    const uint32_t rows_list[] = {1, 2, 4, 5, 8, 31, 32};
+    const uint32_t dms[]       = {64, 1024, 6656, 8192};
+    for (const uint32_t rows : rows_list) {
+        for (const uint32_t dm : dms) {
+            if (uint64_t(rows) * dm * 2 > std::min(slot, half)) continue;
+            for (uint32_t combo = 0; combo < 6u && ok && !unsupported; ++combo, ++idx) {
+                prop::Rng rng(prop::trial_seed(cfg.seed ^ 0x6A2AULL, idx));
+                MxTrial   t;
+                t.rn.rows          = rows;
+                t.rn.d_model       = dm;
+                t.rn.post_centered = (idx & 1u) != 0u;
+                t.rn.next_centered = (idx & 2u) != 0u;
+                t.rn.next          = true;
+                t.rn.y_discard     = (idx & 4u) != 0u;
+                t.rn.mode          = idx % 4u;
+                t.terms            = 1u + (combo & 1u);
+                t.x_mode           = combo >> 1;
+                t.rows_padded      = (idx % 5u == 0u) ? 256u : 128u;
+                t.pad              = idx % 2u;
+                t.zero_row         = (idx % 3u == 0u) ? rows / 2u : ~0u;
+                fill_rn_values(rng, &t.rn);
+                mx_apply_zero_row(&t);
+                if (!run_mx_trial(f, mb, t, &why, &unsupported)) {
+                    std::fprintf(stderr, "[PROP FAIL] %s (sweep)\n  input  : %s\n  reason : %s\n", name,
+                                 show_mx(t).c_str(), why.c_str());
+                    ok = false;
+                }
+            }
+        }
+    }
+    if (ok && !unsupported) {
+        std::printf("[prop] PASS %s: %u fixed shapes\n", name, idx);
+        bool skip = false;
+        ok        = prop::check<MxTrial>(
+            name, cfg, [&](prop::Rng& r) { return gen_mx(r, slot, half); },
+            [&](const MxTrial& t, std::string* w) {
+                bool u = false;
+                if (!run_mx_trial(f, mb, t, w, &u)) return false;
+                skip = skip || u;
+                return true;
+            },
+            [](const MxTrial& t) { return show_mx(t); });
+        if (skip) unsupported = true;
+    }
+    if (unsupported) std::printf("[prop] SKIP %s: fused MXF4 Unsupported on this device (CC < 12.0)\n", name);
+    on_both([&](int r) { (void)f.ep[r].comm->barrier(); });  // both idle before the synchronous cudaFree
+    return ok;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // --bench-tp2
 // ---------------------------------------------------------------------------------------------------------------------
 struct LatStats {
@@ -1724,6 +2317,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "preload st_test_res_norm_ref: %s\n", cudaGetErrorString(le));
             return 1;
         }
+        le = cudaFuncGetAttributes(&attr, st_test_mxf4_quant_ref<1u>);  // Wave G2a replicas: same lazy-load rule
+        if (le == cudaSuccess) le = cudaFuncGetAttributes(&attr, st_test_mxf4_quant_ref<2u>);
+        if (le != cudaSuccess) {
+            std::fprintf(stderr, "preload st_test_mxf4_quant_ref: %s\n", cudaGetErrorString(le));
+            return 1;
+        }
     }
     // STACK:0 LOCAL:0 audit of EVERY st_roce kernel — BF16 / F32 / gather / hc_write / res_norm / stage / wait, no
     // exemptions (incl. the Wave D res_norm pair with its 16 KB static s_row). Offending kernels are named on stderr
@@ -1759,6 +2358,10 @@ int main(int argc, char** argv) {
                                  "single-CTA + per-row pipeline, 16 flag combos)") &&
              ok;
         ok = prop_res_norm(big, cfg, "fused res_norm random shapes / values (16 MiB staging)") && ok;
+        ok = prop_res_norm_mxf4(*dev, big, cfg,
+                                "fused res_norm + MXF4 == res_norm + stand-alone quantizer (16 MiB staging, T 1 / 2, "
+                                "single launch + rows_padded pipeline)") &&
+             ok;
         ok = prop_broadcast(big, cfg) && ok;
         ok = prop_slice_overlap(big, cfg) && ok;
     }
@@ -1789,6 +2392,9 @@ int main(int argc, char** argv) {
         ok = prop_res_norm(small, small_cfg, "fused res_norm random shapes (64 KiB staging, rows clipped to 1 slot)") &&
              ok;
         ok = prop_res_norm_unsupported(small, small_cfg.seed ^ 0xD1ULL) && ok;
+        ok = prop_res_norm_mxf4(*dev, small, small_cfg,
+                                "fused res_norm + MXF4 (64 KiB staging, single launch only, rows clipped to 1 slot)") &&
+             ok;
         for (int r = 0; r < 2; ++r) {
             if (!small.ep[r].comm->healthy()) {
                 std::fprintf(stderr, "[PROP FAIL] rank %d unhealthy after suite: %s\n", r,

@@ -33,6 +33,10 @@
 //  Fused res_norm (kRoceOpResNormBF16, Wave D lane D1) is always ONE chunk (host-validated: payload <= slot_bytes,
 //  d_model <= 8192): <= 64 KiB -> st_roce_allreduce_bf16_res_norm_exact (1 CTA x 256), else stage_multi ->
 //  wait_ack -> st_roce_combine_res_norm_multi_exact<<<rows, 256>>> (one CTA per row, never spins).
+//  With fused MXF4 quantization (Wave G2a, RoceResNormMxf4Params): <= 64 KiB ->
+//  st_roce_allreduce_bf16_res_norm_mxf4_exact<T><<<1 + rows_padded - rows, 256>>> (CTA 0 = the single spinning CTA,
+//  CTAs >= 1 zero-fill one padded row each and never wait), else stage_multi -> wait_ack ->
+//  st_roce_combine_res_norm_mxf4_multi_exact<T><<<rows_padded, 256>>> (CTA r < rows: row r, r >= rows: zero row).
 //
 // ---- Slot-reuse invariants (kRoceSlots = 4, lookahead 1 => kRoceMaxInFlight = 2) ---------------------------------------
 //  R1 (GPU ring rule)  : a rank rings seq k only after its stream completed wait_ack(k-2) AND combine(k-2) (pipeline)
@@ -200,6 +204,31 @@ struct RoceResNormParams {
     uint32_t        reserved      = 0;
 };
 
+// Optional fused MXF4 quantization of the next-norm output (Wave G2a), passed ALONGSIDE RoceResNormParams to the
+// dedicated st_roce_*_res_norm_mxf4_* kernels only (RoceKernelParams / RoceResNormParams and every legacy kernel are
+// unchanged; kRoceOpResNormBF16 wire format unchanged). terms == 0: disabled. Host-validated
+// (all_reduce_bf16_res_norm): terms in {1, 2}, next_w != nullptr (x_out may then be nullptr), d_model % 64 == 0,
+// rows <= rows_padded, rows_padded % 128 == 0, q 16 B / s / row_scale 4 B aligned, q_row % 16 == 0,
+// q_row >= T * d / 2, s_term >= rows_padded, s_kt >= T * s_term. Strides of s are in 32-bit WORDS (divided on the
+// host: no device division).
+// Per row r < rows (256-thread CTA, x = the BF16 next-norm row staged in SMEM), bitwise == a 1-pass T-term quantizer:
+//   amax  = max over the row of |x| BF16 bit patterns (non-finite saturates to 0x7F80)
+//   s_row = 2^e, e = max(-126, ceil(log2(amax)) - 10)    (0 for a zero row, qNaN + all-zero codes for a non-finite row)
+//   per 16-element block, term t: xs = mul.rn(x, 2^-e) (term 0) or the exact fma.rn residual (term 1);
+//     code = smallest UE4M3 >= div.rn(|xs| max, 6) in [2^-6, 448] (0 for an all-zero block); nibble =
+//     cvt.rn.satfinite.e2m1(div.rn(xs, code value))
+// Rows [rows, rows_padded) are exact zeros (q = 0, scale words 0, row_scale +0).
+struct RoceResNormMxf4Params {
+    uint8_t*  q           = nullptr;  // E2M1 [rows_padded][q_row]
+    uint32_t* s           = nullptr;  // UE4M3 words [d / 64][T][rows_padded] (slot-permuted rows)
+    float*    row_scale   = nullptr;  // F32 [rows_padded]
+    uint64_t  q_row       = 0;        // bytes
+    uint64_t  s_term      = 0;        // WORDS between the terms of one k-tile
+    uint64_t  s_kt        = 0;        // WORDS between k-tiles
+    uint32_t  rows_padded = 0;
+    uint32_t  terms       = 0;        // 0 (disabled), 1, 2
+};
+
 // Fixed kernel arguments (identical on every CUDA-graph replay; the sequence lives in DoorbellCtrl::dev_seq).
 struct RoceKernelParams {
     const void*    src        = nullptr;  // local input (count elements)
@@ -232,8 +261,10 @@ constexpr uint32_t pipeline_ctas(uint64_t nbytes) noexcept {
 
 // Launches the collective on `stream` (cudaStream_t): the single-CTA `st_roce_*_exact` kernel, or (p.fast and
 // payload > 64 KiB) the multi-CTA pipeline. No sync / copy / allocation: CUDA-graph capturable. Defined in
-// collective_roce_exact.cu (CUDA builds only).
-Status launch_roce_collective(const RoceKernelParams& p, void* stream, const RoceResNormParams* rn = nullptr);
+// collective_roce_exact.cu (CUDA builds only). `mx` (kRoceOpResNormBF16 only, nullptr or terms == 0: disabled) selects
+// the fused MXF4 res_norm kernels; the caller guarantees a CC >= 12.0 device (the kernels trap below sm_120).
+Status launch_roce_collective(const RoceKernelParams& p, void* stream, const RoceResNormParams* rn = nullptr,
+                              const RoceResNormMxf4Params* mx = nullptr);
 
 // Forces every (lazily loaded) st_roce_* kernel — v23 single-CTA and v24 pipeline — to load now
 // (cudaFuncGetAttributes). Called by RoceCollective::create before the rendezvous so no first-launch module load can
@@ -350,6 +381,8 @@ public:
     // mg_centered_rmsnorm_res_add_exact. One collective chunk (seq advances by exactly 1). Unsupported under
     // STATOR_NO_MG_ROCE_FUSE=1 / STATOR_NO_V24_ROCE_FAST=1, for d_model > 8192 or rows * d_model * 2 > slot_bytes()
     // (callers fall back to the unfused pair). rows == 0 or d_model == 0: no-op.
+    // Optional rn.mxf4 (Wave G2a): the next-norm output is also quantized to MXF4 (T = 1 / 2) in the same kernel (rows
+    // [rows, rows_padded) zero-filled), x_out optional; Unsupported on host-fallback builds and CC < 12.0 devices.
     Status all_reduce_bf16_res_norm(const BufferView& y, const CollectiveResNorm& rn, CudaStream& stream) override;
     Status all_reduce_f32(const BufferView& buf, size_t count, CudaStream& stream) override;
     Status all_gather_bf16(const BufferView& send_buf, const BufferView& recv_buf, size_t send_count,
@@ -378,7 +411,8 @@ public:
 private:
     explicit RoceCollective(std::unique_ptr<Impl> impl);
     Status submit(uint32_t op, const BufferView& src, const BufferView& dst, size_t count, CudaStream& stream,
-                  const roce::RoceHcParams* hc = nullptr, const roce::RoceResNormParams* rn = nullptr);
+                  const roce::RoceHcParams* hc = nullptr, const roce::RoceResNormParams* rn = nullptr,
+                  const roce::RoceResNormMxf4Params* mx = nullptr);
 
     std::unique_ptr<Impl> impl_;
 };
