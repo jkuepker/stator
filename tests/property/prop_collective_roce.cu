@@ -65,6 +65,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -2088,7 +2089,8 @@ bool prop_res_norm_mxf4(CudaDevice& dev, Fabric& f, const prop::Config& cfg, con
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Property 9 (Wave G2b): FP8 E4M3 group-128 wire (CollectiveResNorm::fp8_ar). Host replica of the wire (RNE +
-// satfinite e4m3fn encode == cvt.rn.satfinite.e4m3x2.f32, group scale div(amax, 448), reserved 0x7F code, NaN-flagged
+// satfinite e4m3fn encode == cvt.rn.satfinite.e4m3x2.f32, group scale div(amax, 448), codes of x * (1 / s) (Wave G4b;
+// x / s where 1 / s overflows), reserved 0x7F code, NaN-flagged
 // scale sign, exact decode, rank-0-first sum, __float2bfloat16_rn) -> y_red8. Each FP step is one IEEE single op in its
 // own statement (no host contraction).
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2151,7 +2153,9 @@ F8Ref f8_reduce(const std::vector<uint8_t> part[2], uint64_t n) {
                 if (a < 0x7F80u) am = std::max(am, a);
                 if (a > 0x7F80u) nan = 1;
             }
-            const float s = am == 0u ? 0.0f : bf2f(static_cast<uint16_t>(am)) / 448.0f;
+            const float s   = am == 0u ? 0.0f : bf2f(static_cast<uint16_t>(am)) / 448.0f;
+            const float inv = am == 0u ? 0.0f : 1.0f / s;  // Wave G4b: one reciprocal per group
+            const bool  rcp = std::isfinite(inv);          // 1 / s overflows below amax ~ 448 * 2^-128: x / s
             for (uint32_t i = 0; i < 128u; ++i) {
                 uint8_t& c = code[r][g * 128u + i];
                 if ((x[i] & 0x7FFFu) >= 0x7F80u) {
@@ -2159,7 +2163,7 @@ F8Ref f8_reduce(const std::vector<uint8_t> part[2], uint64_t n) {
                     continue;
                 }
                 const float xv = bf2f(x[i]);
-                const float q  = am == 0u ? xv : xv / s;
+                const float q  = am == 0u ? xv : (rcp ? xv * inv : xv / s);
                 c              = static_cast<uint8_t>(f8_rne(q));
             }
             ref.scale[r][g] = f32_bits(s) | (nan << 31);
