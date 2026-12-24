@@ -6,7 +6,7 @@
 //   3. BPE `encode` / `decode` lossless roundtrip, `allow_special=false` injection safety, and
 //      stack/heap `bpe_encode_piece` == naive oracle invariants (Inkling2 & Qwen4 loaders)
 //   4. `WHT-128` orthogonality / self-inversion & `SuffixAutomaton` stop-truncation / history invariants
-//   8-11. Global KV page pool accounting under eviction churn and colliding / concurrent prefix inserts
+//   8-12. Global KV page pool accounting under eviction churn and colliding / concurrent prefix inserts
 
 #include "cache/blake3.hpp"
 #include "cache/cache_internal.hpp"
@@ -1171,6 +1171,58 @@ void prop_kv_pool_concurrent_ssd_restore() {
     std::printf("  -> PASS (64 races, %u with both readers cold)\n", double_cold);
 }
 
+void prop_kv_pool_concurrent_prefill_evict() {
+    std::printf("[PROP 12] concurrent colliding/unique prefills under eviction + SSD writeback...\n");
+    const std::string dir = "prop_kv_pool_concurrent_ssd";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    PropCudaDevice dev;
+    auto mgr = make_pool_mgr(dev, 12, dir);
+    PROP_ASSERT(mgr != nullptr, "create mgr");
+
+    constexpr uint32_t kThreads = 3;   // < 4 so async SSD writeback stays active during concurrent churn
+    constexpr uint32_t kIters   = 40;  // 120 prefills x 2 pages = 20x pool capacity
+    std::atomic<uint32_t> failures{0};
+    std::atomic<uint32_t> ooms{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (uint32_t t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            PropCudaStream local;
+            for (uint32_t iter = 0; iter < kIters; ++iter) {
+                const uint32_t seq_id = t * 1000u + iter + 1u;
+                SequenceKVState* s = nullptr;
+                if (!mgr->acquire_slot(seq_id, &s).ok()) {
+                    failures.fetch_add(1);
+                    return;
+                }
+                // Alternate colliding shared prefixes (id 1..2) and unique evict-forcing prefixes.
+                const uint32_t prompt_id = (iter % 2u == 0u) ? (1u + ((iter / 2u) % 2u)) : (1000u + seq_id);
+                const std::vector<int32_t> toks = pool_prompt(prompt_id, 2);
+                const Status st = prefill_cold(*mgr, local, *s, toks);
+                if (!st.ok()) {
+                    if (st.code == ErrorCode::OutOfMemory) {
+                        ooms.fetch_add(1);
+                    } else {
+                        failures.fetch_add(1);
+                    }
+                }
+                if (mgr->pages_used() > mgr->pages_total()) {
+                    failures.fetch_add(1);
+                }
+                mgr->release_slot(seq_id);
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    flush_kv_cache_async_writes(*mgr);
+    PROP_ASSERT(failures.load() == 0u, "zero failures / bounds violations under concurrency");
+    PROP_ASSERT(pool_idle_consistent(*mgr), "idle pool accounting after concurrent prefill/evict");
+    PROP_ASSERT(pool_fully_allocatable(*mgr), "whole pool allocatable after concurrent prefill/evict");
+    std::filesystem::remove_all(dir, ec);
+    std::printf("  -> PASS (3 threads x 40 prefills, %u transient OOMs)\n", ooms.load());
+}
+
 } // namespace
 
 int main() {
@@ -1190,6 +1242,7 @@ int main() {
     prop_kv_pool_colliding_prefix(rng);
     prop_kv_pool_randomized_churn(rng);
     prop_kv_pool_concurrent_ssd_restore();
+    prop_kv_pool_concurrent_prefill_evict();
 
     if (g_failures == 0) {
         std::printf("=== ALL CACHE & TOKENIZER PROPERTY TESTS PASSED ===\n");

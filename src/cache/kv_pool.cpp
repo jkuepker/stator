@@ -1145,6 +1145,7 @@ private:
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 if (pid >= 0 && static_cast<size_t>(pid) < pages_.size() &&
+                    pages_[pid].in_radix && pages_[pid].radix_hash == ph &&
                     (full_pool_slab_.host_ptr != nullptr || full_pool_slab_.dev_addr != 0)) {
                     pages_[pid].ref_count += 1;
                     radix_.add_page_ref(ph);
