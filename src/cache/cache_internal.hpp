@@ -432,4 +432,18 @@ private:
 // Flush any pending async background SSD writeback jobs queued by KVCacheManager.
 void flush_kv_cache_async_writes(KVCacheManager& mgr);
 
+// Page accounting snapshot for tests / diagnostics (O(total_pages), takes the pool lock).
+// Invariants: pages_used + free_pages == total_pages; live_pages == pages_used;
+// radix_pages == radix_tree_ram_pages. With no slot held and no SSD write pending: pages_used == radix_pages.
+struct KVPoolPageStats {
+    uint32_t total_pages          = 0;
+    uint32_t free_pages           = 0;
+    uint32_t pages_used           = 0;
+    uint32_t radix_pages          = 0;  // pool pages flagged as resident prefix-cache pages
+    uint32_t referenced_pages     = 0;  // pool pages with ref_count > 0
+    uint32_t live_pages           = 0;  // referenced or radix-resident
+    uint32_t radix_tree_ram_pages = 0;  // RAM-resident nodes according to the radix tree
+};
+KVPoolPageStats kv_pool_page_stats(const KVCacheManager& mgr);
+
 } // namespace stator::cache
