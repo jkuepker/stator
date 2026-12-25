@@ -502,6 +502,134 @@ void test_attrs() {
            "mg_prefill_gqa_attn_kernel<{swa,paged} x {4,8} warps>: %u kernels (want 4), max localSizeBytes %u (want 0), "
            "max regs %u%s%s",
            nk, lb, regs, st.ok() ? "" : " -- ", st.ok() ? "" : st.message.c_str());
+
+    uint32_t     mlb = 0, mregs = 0, mnk = 0;
+    const Status mst = mg_prefill_attn_gqa_mma_kernel_attrs_for_test(&mlb, &mregs, &mnk);
+    report(mst.ok() && mlb == 0u && mnk == 8u && mregs <= 255u,
+           "mg_prefill_gqa_attn_mma_kernel<{swa,paged} x {4,8} warps x {ungated,gated}>: %u kernels (want 8), "
+           "max localSizeBytes %u (want 0), max regs %u%s%s",
+           mnk, mlb, mregs, mst.ok() ? "" : " -- ", mst.ok() ? "" : mst.message.c_str());
+}
+
+void run_swa_mma(uint32_t qh, uint32_t kvh, uint32_t hist, uint32_t T, uint32_t window, uint32_t cap, bool bench) {
+    const uint32_t W = kvh * kMgHeadDim, QW = qh * kMgHeadDim;
+    const uint32_t p_min = hist > cap ? hist - cap : 0u;
+    const size_t   n_pos = size_t(hist) + T - p_min;
+    std::vector<uint16_t> Kh(n_pos * W), Vh(n_pos * W);
+    fill_bf16(Kh.data(), Kh.size(), 1.0f);
+    fill_bf16(Vh.data(), Vh.size(), 1.0f);
+    DBuf<uint16_t> kr(size_t(cap) * W), vr(size_t(cap) * W), kc(size_t(T) * W), vc(size_t(T) * W), q(size_t(T) * QW),
+        g(size_t(T) * QW), o_ref(size_t(T) * QW), o_ref_g(size_t(T) * QW), o_mma(size_t(T) * QW),
+        o_mma_g(size_t(T) * QW);
+    for (uint32_t p = p_min; p < hist; ++p) {
+        std::memcpy(kr.p + size_t(p % cap) * W, &Kh[size_t(p - p_min) * W], W * 2u);
+        std::memcpy(vr.p + size_t(p % cap) * W, &Vh[size_t(p - p_min) * W], W * 2u);
+    }
+    std::memcpy(kc.p, &Kh[size_t(hist - p_min) * W], kc.bytes());
+    std::memcpy(vc.p, &Vh[size_t(hist - p_min) * W], vc.bytes());
+    fill_bf16(q.p, q.n, 2.0f);
+    fill_bf16(g.p, g.n, 1.5f);
+
+    auto ref_fn = [&]() {
+        return mg_prefill_swa_attn_gqa(g_s, q.p, kc.p, vc.p, kr.p, vr.p, o_ref.p, T, int32_t(hist), qh, kvh, kMgHeadDim,
+                                       cap, window);
+    };
+    auto mma_fn = [&]() {
+        return mg_prefill_swa_attn_gqa_mma(g_s, q.p, kc.p, vc.p, kr.p, vr.p, o_mma.p, T, int32_t(hist), qh, kvh,
+                                           kMgHeadDim, cap, window, kMgSoftmaxScale, nullptr);
+    };
+    auto mma_g_fn = [&]() {
+        return mg_prefill_swa_attn_gqa_mma(g_s, q.p, kc.p, vc.p, kr.p, vr.p, o_mma_g.p, T, int32_t(hist), qh, kvh,
+                                           kMgHeadDim, cap, window, kMgSoftmaxScale, g.p);
+    };
+    if (!st_ok(ref_fn(), "swa ref") ||
+        !st_ok(mg_attn_gate_exact(g_s, o_ref.p, g.p, o_ref_g.p, T, QW), "swa ref gate") ||
+        !st_ok(mma_fn(), "swa mma") || !st_ok(mma_g_fn(), "swa mma gated") || !sync_ok("swa mma"))
+        return;
+
+    Tally t_u, t_g;
+    for (size_t i = 0; i < o_mma.n; ++i) t_u.add(bf2f(o_mma.p[i]), bf2f(o_ref.p[i]), 1e-2, 2e-2);
+    for (size_t i = 0; i < o_mma_g.n; ++i) t_g.add(bf2f(o_mma_g.p[i]), bf2f(o_ref_g.p[i]), 1e-2, 2e-2);
+    report(t_u.bad == 0u && t_g.bad == 0u,
+           "swa_mma %2u/%u T %4u hist %5u: ungated %" PRIu64 "/%" PRIu64 " bad (worst %.3g), gated %" PRIu64
+           "/%" PRIu64 " bad (worst %.3g)",
+           qh, kvh, T, hist, t_u.bad, t_u.n, t_u.worst, t_g.bad, t_g.n, t_g.worst);
+    if (bench) {
+        const uint32_t keys = std::min<uint32_t>(window == 0u ? hist + T : window, hist + T);
+        const int      it   = bench_iters(T, keys);
+        const double   mr   = time_ms([&]() {
+            const Status s1 = ref_fn();
+            return s1.ok() ? mg_attn_gate_exact(g_s, o_ref.p, g.p, o_ref_g.p, T, QW) : s1;
+        }, it);
+        const double   mu   = time_ms(mma_fn, it);
+        const double   mg   = time_ms(mma_g_fn, it);
+        std::printf("  [BENCH] swa_mma  %2u/%u T %4u hist %5u: gqa+gate %7.3f ms  mma %7.3f ms  mma+gate %7.3f ms  "
+                    "speedup x%.2f\n",
+                    qh, kvh, T, hist, mr, mu, mg, mg > 0.0 ? mr / mg : 0.0);
+    }
+}
+
+void run_full_mma(uint32_t qh, uint32_t kvh, uint32_t pt, uint32_t pos0, uint32_t T, bool bench) {
+    const uint32_t W = kvh * kMgHeadDim, QW = qh * kMgHeadDim, L = pos0 + T;
+    const uint32_t nblk = (L + pt - 1u) / pt, pages = nblk + 2u;
+    std::vector<uint16_t> Kh(size_t(L) * W), Vh(size_t(L) * W);
+    fill_bf16(Kh.data(), Kh.size(), 1.0f);
+    fill_bf16(Vh.data(), Vh.size(), 1.0f);
+    DBuf<uint16_t> kp(size_t(pages) * pt * W), vp(size_t(pages) * pt * W), q(size_t(T) * QW), g(size_t(T) * QW),
+        o_ref(size_t(T) * QW), o_ref_g(size_t(T) * QW), o_mma(size_t(T) * QW), o_mma_g(size_t(T) * QW);
+    DBuf<int32_t> table(nblk);
+    for (uint32_t b = 0; b < nblk; ++b) table.p[b] = int32_t(b);
+    for (uint32_t p = 0; p < L; ++p) {
+        const size_t off = (size_t(table.p[p / pt]) * pt + p % pt) * W;
+        std::memcpy(kp.p + off, &Kh[size_t(p) * W], W * 2u);
+        std::memcpy(vp.p + off, &Vh[size_t(p) * W], W * 2u);
+    }
+    fill_bf16(q.p, q.n, 2.0f);
+    fill_bf16(g.p, g.n, 1.5f);
+    MgPagedKv kv{};
+    kv.k_pool      = kp.p;
+    kv.v_pool      = vp.p;
+    kv.block_table = table.p;
+    kv.page_tokens = pt;
+    kv.num_pages   = pages;
+    kv.max_blocks  = nblk;
+    kv.kv_dtype    = KVDtype::BF16;
+
+    auto ref_fn = [&]() {
+        return mg_prefill_full_attn_gqa(g_s, q.p, kv, o_ref.p, T, int32_t(pos0), qh, kvh, kMgHeadDim);
+    };
+    auto mma_fn = [&]() {
+        return mg_prefill_full_attn_gqa_mma(g_s, q.p, kv, o_mma.p, T, int32_t(pos0), qh, kvh, kMgHeadDim,
+                                            kMgSoftmaxScale, nullptr);
+    };
+    auto mma_g_fn = [&]() {
+        return mg_prefill_full_attn_gqa_mma(g_s, q.p, kv, o_mma_g.p, T, int32_t(pos0), qh, kvh, kMgHeadDim,
+                                            kMgSoftmaxScale, g.p);
+    };
+    if (!st_ok(ref_fn(), "full ref") ||
+        !st_ok(mg_attn_gate_exact(g_s, o_ref.p, g.p, o_ref_g.p, T, QW), "full ref gate") ||
+        !st_ok(mma_fn(), "full mma") || !st_ok(mma_g_fn(), "full mma gated") || !sync_ok("full mma"))
+        return;
+
+    Tally t_u, t_g;
+    for (size_t i = 0; i < o_mma.n; ++i) t_u.add(bf2f(o_mma.p[i]), bf2f(o_ref.p[i]), 1e-2, 2e-2);
+    for (size_t i = 0; i < o_mma_g.n; ++i) t_g.add(bf2f(o_mma_g.p[i]), bf2f(o_ref_g.p[i]), 1e-2, 2e-2);
+    report(t_u.bad == 0u && t_g.bad == 0u,
+           "full_mma %2u/%u T %4u pos0 %5u: ungated %" PRIu64 "/%" PRIu64 " bad (worst %.3g), gated %" PRIu64
+           "/%" PRIu64 " bad (worst %.3g)",
+           qh, kvh, T, pos0, t_u.bad, t_u.n, t_u.worst, t_g.bad, t_g.n, t_g.worst);
+    if (bench) {
+        const int    it = bench_iters(T, L);
+        const double mr = time_ms([&]() {
+            const Status s1 = ref_fn();
+            return s1.ok() ? mg_attn_gate_exact(g_s, o_ref.p, g.p, o_ref_g.p, T, QW) : s1;
+        }, it);
+        const double mu = time_ms(mma_fn, it);
+        const double mg = time_ms(mma_g_fn, it);
+        std::printf("  [BENCH] full_mma %2u/%u T %4u pos0 %5u: gqa+gate %7.3f ms  mma %7.3f ms  mma+gate %7.3f ms  "
+                    "speedup x%.2f\n",
+                    qh, kvh, T, pos0, mr, mu, mg, mg > 0.0 ? mr / mg : 0.0);
+    }
 }
 
 } // namespace
@@ -555,6 +683,18 @@ int main() {
             for (const uint32_t hist : kHist) {
                 run_swa(tp[0], tp[1], hist, T, kMgSlidingWindow, kMgSwaRingCap, true);
                 run_full(tp[0], tp[1], 64, hist, T, -1, 0, true);
+            }
+        }
+    }
+
+    section("Wave G12 Lane P2: fast-math mg_prefill_{swa,full}_attn_gqa_mma + fused gate bench");
+    const uint32_t kMmaT[2]    = {1024u, 2048u};
+    const uint32_t kMmaHist[3] = {0u, 2048u, 16384u};
+    for (const auto& tp : kTp) {
+        for (const uint32_t T : kMmaT) {
+            for (const uint32_t hist : kMmaHist) {
+                run_swa_mma(tp[0], tp[1], hist, T, kMgSlidingWindow, kMgSwaRingCap, true);
+                run_full_mma(tp[0], tp[1], 64, hist, T, true);
             }
         }
     }

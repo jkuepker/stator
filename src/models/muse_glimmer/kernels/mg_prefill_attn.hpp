@@ -122,4 +122,42 @@ Status mg_prefill_full_attn_or_gqa(cudaStream_t stream, const uint16_t* q_bf16, 
 Status mg_prefill_attn_gqa_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs,
                                                  uint32_t* num_kernels);
 
+// =====================================================================================================================
+// Wave G12 Lane P2: Fast-math GQA prefill attention + optional fused attn_gate (mg_prefill_attn_mma.cu)
+// =====================================================================================================================
+// Rollback environment flags (any value but "" / "0" disables).
+inline constexpr const char* kMgNoPrefillAttnFastEnv     = "STATOR_NO_MG_G12_PREFILL_ATTN_FAST";
+inline constexpr const char* kMgNoPrefillAttnGateFuseEnv = "STATOR_NO_MG_G12_PREFILL_ATTN_GATE_FUSE";
+
+// Engine-init helpers: read once at init, never per step.
+inline bool mg_prefill_attn_fast_enabled() noexcept {
+    const char* e = std::getenv(kMgNoPrefillAttnFastEnv);
+    return e == nullptr || e[0] == '\0' || (e[0] == '0' && e[1] == '\0');
+}
+inline bool mg_prefill_attn_gate_fuse_enabled() noexcept {
+    const char* e = std::getenv(kMgNoPrefillAttnGateFuseEnv);
+    return e == nullptr || e[0] == '\0' || (e[0] == '0' && e[1] == '\0');
+}
+
+// Fast-math GQA-grouped chunked prefill sliding-window attention with optional fused output gate (BF16).
+// Uses SM121 MUFU ex2.approx.ftz.f32 and rcp.approx.ftz.f32; gate_bf16 (if non-null) must be 16-byte aligned and
+// must not alias q_bf16.
+Status mg_prefill_swa_attn_gqa_mma(cudaStream_t stream, const uint16_t* q_bf16, const uint16_t* k_chunk_bf16,
+                                   const uint16_t* v_chunk_bf16, const uint16_t* k_ring_bf16,
+                                   const uint16_t* v_ring_bf16, uint16_t* out_bf16, uint32_t chunk_len,
+                                   int32_t hist_len, uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim,
+                                   uint32_t ring_cap, uint32_t window = kMgSlidingWindow,
+                                   float softmax_scale = kMgSoftmaxScale, const uint16_t* gate_bf16 = nullptr);
+
+// Fast-math GQA-grouped chunked prefill full causal attention over paged BF16 KV with optional fused output gate.
+Status mg_prefill_full_attn_gqa_mma(cudaStream_t stream, const uint16_t* q_bf16, const MgPagedKv& kv,
+                                    uint16_t* out_bf16, uint32_t chunk_len, int32_t pos0, uint32_t num_q_heads,
+                                    uint32_t num_kv_heads, uint32_t head_dim, float softmax_scale = kMgSoftmaxScale,
+                                    const uint16_t* gate_bf16 = nullptr);
+
+// Test-only resource audit over the 8 mg_prefill_gqa_attn_mma_kernel<kPaged, kWarps, kGated> instantiations
+// (cudaFuncGetAttributes): max localSizeBytes (must be 0), max numRegs, number of kernels inspected (8).
+Status mg_prefill_attn_gqa_mma_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs,
+                                                     uint32_t* num_kernels);
+
 } // namespace stator::muse_glimmer::kernels

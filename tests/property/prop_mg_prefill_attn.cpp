@@ -122,6 +122,8 @@ bool cpu_props(const prop::Config& cfg) {
                   kv.v_pool = const_cast<uint16_t*>(p);
                   if (mg_prefill_full_attn_gqa_eligible(base, kv, base) != al)
                       return *why = "full eligibility != 16-byte alignment", false;
+                  (void)mg_prefill_attn_fast_enabled();
+                  (void)mg_prefill_attn_gate_fuse_enabled();
                   return true;
               },
               [](const CIn& in) { return fmt_u("t", in.t) + fmt_u("qh", in.qh) + fmt_u("kh", in.kh) + fmt_u("addr", in.addr); }) &&
