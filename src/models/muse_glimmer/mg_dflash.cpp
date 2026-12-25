@@ -689,6 +689,8 @@ struct MgDFlashDrafter::Impl {
     // Wave G6a (latched ONCE at load; both need w4a16: they are bitwise == the r16 MMA, NOT the exact GEMV):
     bool            df_w4f     = false;  // body gate + up + SwiGLU in ONE w4f launch (rollback STATOR_NO_MG_DF_W4F)
     bool            df_w4f_lin = false;  // o_proj / down / NVFP4 kp via w4f single (OPT-IN STATOR_MG_DF_W4F_LINEAR=1)
+    // Wave G11 (latched ONCE at load; rollback STATOR_NO_MG_G11_DF_CONV0_QUANT=1): fuse side-0 conv + MXF4 quant.
+    bool            df_g11_conv0_quant = false;
     uint32_t        fc_col0 = 0;        // first taps column of this rank's fc K slice (0 unless shard_fc)
     uint32_t        ing_tile = 0;       // rows per batched ingest tile (0 while df_mxf4 is off)
     uint32_t        H = 0, Il = 0, Hql = 0, Hkvl = 0, QDl = 0, KVl = 0, G = 0, kp_n = 0, B = 0, T = 0, Hr = 0, V = 0;
@@ -892,6 +894,7 @@ struct MgDFlashDrafter::Impl {
                                     !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfMxf4HeadEnv)) &&
                                     kn::mg_df_mxf4_device_ok();
         df_kp_nvfp4   = !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfKpNvfp4Env));
+        const bool want_g11_conv0_quant = !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoG11DfConv0QuantEnv));
         {
             const char* tv = std::getenv(kn::kMgDfMxf4TermsEnv);
             df_mxf4_terms  = (tv != nullptr && tv[0] == '1' && tv[1] == '\0') ? 1u : 2u;
@@ -1120,6 +1123,10 @@ struct MgDFlashDrafter::Impl {
                         kn::mg_df_mxf4_x_eligible(tgt.taps + fc_col0, fc.k, TH);
         if (!df_mxf4_body) df_mxf4_terms = 0u;
         if (!df_mxf4_head) df_mxf4_head_terms = 0u;
+        df_g11_conv0_quant = want_g11_conv0_quant && df_mxf4_body && df_kp_nvfp4 && H >= kn::kMgDfMxf4KAlign &&
+                             H % kn::kMgDfMxf4KAlign == 0u && H <= kn::kMgDfMxf4ConvMaxH &&
+                             (cfg.conv_kernel_size == 1u || cfg.conv_kernel_size == 2u) &&
+                             cfg.conv_group_size != 0u && H % cfg.conv_group_size == 0u;
         // ONE scratch shared by every quant (stream-ordered): max(body layout, head layout).
         uint64_t mxf4_bytes = 0;
         if (df_mxf4_body) {
@@ -1348,6 +1355,43 @@ struct MgDFlashDrafter::Impl {
         return kn::mg_df_dyn_conv_exact(s, nin, DType::BF16, kp_out, dptr<const uint16_t>(base), conv_out, nullptr, rows, H,
                                         cfg.conv_kernel_size, cfg.conv_group_size, 0u);
     }
+    // Wave G11: when df_g11_conv0_quant (df_mxf4_body && df_kp_nvfp4 && !STATOR_NO_MG_G11_DF_CONV0_QUANT), compute kp
+    // into kp_out (still needed by side 1), then fuse side-0 conv + MXF4 quant directly into mxf4_scr (ZERO cp DRAM
+    // round-trip) and launch mg_df_mxf4_qkv / mg_df_mxf4_gate_up_swiglu. Clean fallback on Unsupported.
+    Status body_attn_kp_qkv(cudaStream_t s, const uint16_t* nin, const Layer& L, uint16_t* kp_out, uint16_t* conv_out,
+                            uint16_t* q_out, uint16_t* k_out, uint16_t* v_out, uint32_t rows) {
+        if (df_g11_conv0_quant) {
+            MDF_TRY(body_lin(s, nin, L.a_kpq.w(), kp_out, DType::BF16, rows));
+            kn::MgDfMxf4Act a{};
+            Status          st = kn::mg_df_dyn_conv_side0_mxf4_quant(
+                s, nin, kp_out, dptr<const uint16_t>(L.a_base), rows, H, cfg.conv_kernel_size, cfg.conv_group_size,
+                df_mxf4_terms, dptr<void>(mxf4_scr), mxf4_scr.size, &a);
+            if (st.ok()) st = kn::mg_df_mxf4_qkv(s, a, L.q.w(), q_out, L.k.w(), k_out, L.v.w(), v_out);
+            if (st.code != ErrorCode::Unsupported) return st;
+            MDF_TRY(kn::mg_df_dyn_conv_exact(s, nin, DType::BF16, kp_out, dptr<const uint16_t>(L.a_base), conv_out,
+                                             nullptr, rows, H, cfg.conv_kernel_size, cfg.conv_group_size, 0u));
+            return body_qkv(s, conv_out, L, q_out, k_out, v_out, rows);
+        }
+        MDF_TRY(kp_side0(s, nin, L.a_kp, L.a_kpq, L.a_base, kp_out, conv_out, rows));
+        return body_qkv(s, conv_out, L, q_out, k_out, v_out, rows);
+    }
+    Status body_mlp_kp_gate_up(cudaStream_t s, const uint16_t* nin, const Layer& L, uint16_t* kp_out,
+                               uint16_t* conv_out, uint16_t* out, uint16_t* tmp, uint32_t rows) {
+        if (df_g11_conv0_quant) {
+            MDF_TRY(body_lin(s, nin, L.m_kpq.w(), kp_out, DType::BF16, rows));
+            kn::MgDfMxf4Act a{};
+            Status          st = kn::mg_df_dyn_conv_side0_mxf4_quant(
+                s, nin, kp_out, dptr<const uint16_t>(L.m_base), rows, H, cfg.conv_kernel_size, cfg.conv_group_size,
+                df_mxf4_terms, dptr<void>(mxf4_scr), mxf4_scr.size, &a);
+            if (st.ok()) st = kn::mg_df_mxf4_gate_up_swiglu(s, a, L.gate.w(), L.up.w(), out);
+            if (st.code != ErrorCode::Unsupported) return st;
+            MDF_TRY(kn::mg_df_dyn_conv_exact(s, nin, DType::BF16, kp_out, dptr<const uint16_t>(L.m_base), conv_out,
+                                             nullptr, rows, H, cfg.conv_kernel_size, cfg.conv_group_size, 0u));
+            return body_gate_up(s, conv_out, L, out, tmp, rows);
+        }
+        MDF_TRY(kp_side0(s, nin, L.m_kp, L.m_kpq, L.m_base, kp_out, conv_out, rows));
+        return body_gate_up(s, conv_out, L, out, tmp, rows);
+    }
 
     // Block body + head + selector for `slot` (graph-capturable: every per-step scalar lives in `params`).
     Status body(CudaStream& stream, uint32_t slot) {
@@ -1383,8 +1427,7 @@ struct MgDFlashDrafter::Impl {
             const Layer& L    = layers[l];
             const bool   last = l + 1u == cfg.num_layers;
             // ---- attention ----
-            MDF_TRY(kp_side0(s, np, L.a_kp, L.a_kpq, L.a_base, dk, cp, R));
-            MDF_TRY(body_qkv(s, cp, L, qp, kp, vp, R));
+            MDF_TRY(body_attn_kp_qkv(s, np, L, dk, cp, qp, kp, vp, R));
             MDF_TRY(kn::mg_df_qk_norm_rope_ring_exact(s, qp, kp, vp, dptr<const uint16_t>(L.q_norm),
                                                       dptr<const uint16_t>(L.k_norm), dptr<const float>(inv_freq), qrp,
                                                       k_ring(slot, l), v_ring(slot, l), R, 0u, Hql, Hkvl, kMgDfRingCap,
@@ -1396,8 +1439,7 @@ struct MgDFlashDrafter::Impl {
             MDF_TRY(allreduce(stream, R));
             MDF_TRY(conv1_norm(s, op, dk, L.a_base, xp, dptr<const uint16_t>(L.ln2), np, R));
             // ---- MLP ----
-            MDF_TRY(kp_side0(s, np, L.m_kp, L.m_kpq, L.m_base, dk, cp, R));
-            MDF_TRY(body_gate_up(s, cp, L, gp, up, R));
+            MDF_TRY(body_mlp_kp_gate_up(s, np, L, dk, cp, gp, up, R));
             MDF_TRY(body_lin(s, gp, L.down.w(), op, odt, R));
             MDF_TRY(allreduce(stream, R));
             // Next layer's input norm into nrm, or (last layer) the final norm into hf (head input).

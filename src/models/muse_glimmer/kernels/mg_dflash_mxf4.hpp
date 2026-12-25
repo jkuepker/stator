@@ -89,17 +89,23 @@ inline constexpr const char* kMgNoDfMxf4BodyEnv = "STATOR_NO_MG_DF_MXF4_BODY";
 inline constexpr const char* kMgNoDfMxf4HeadEnv = "STATOR_NO_MG_DF_MXF4_HEAD";
 inline constexpr const char* kMgNoDfKpNvfp4Env  = "STATOR_NO_MG_DF_KP_NVFP4";
 inline constexpr const char* kMgDfMxf4TermsEnv  = "STATOR_MG_DF_MXF4_TERMS";
+inline constexpr const char* kMgNoG11DfConv0QuantEnv = "STATOR_NO_MG_G11_DF_CONV0_QUANT";
 
-inline constexpr uint32_t kMgDfMxf4Rows      = 16;     // rows of the single m16 tile
-inline constexpr uint32_t kMgDfMxf4KAlign    = 256;    // k % 256 == 0 (4 k-tiles per cp.async stage)
-inline constexpr uint32_t kMgDfMxf4MaxK      = 49152;  // drafter fc K = 5 x 6656 = 33280 fits
-inline constexpr uint32_t kMgDfMxf4MaxTerms  = 2;
-inline constexpr uint32_t kMgDfMxf4NumCfgs   = 3;      // BN 32 | 16 | 8
-inline constexpr uint32_t kMgDfMxf4MaxSegs   = 3;      // Q | K | V
-inline constexpr uint32_t kMgDfMxf4HeadBN    = 64;     // lm_head columns per CTA round (4 warps x 2 n8 subtiles)
-inline constexpr uint32_t kMgDfMxf4HeadCtas  = 96;     // == kMgDfHeadCtas (2 x 48 GB10 SMs; same scratch formula)
-inline constexpr uint32_t kMgDfMxf4NumKernels = 23;    // 12 linear + 6 SwiGLU + 2 head + 2 quant + 1 weight quant
+inline constexpr uint32_t kMgDfMxf4Rows       = 16;     // rows of the single m16 tile
+inline constexpr uint32_t kMgDfMxf4KAlign     = 256;    // k % 256 == 0 (4 k-tiles per cp.async stage)
+inline constexpr uint32_t kMgDfMxf4MaxRegK    = 12288;  // 1-pass register-resident quantizer: 256 thr x 3 x 16
+inline constexpr uint32_t kMgDfMxf4ConvMaxH   = 8192;   // fused side-0 conv + quantizer: 256 thr x 2 x 16
+inline constexpr uint32_t kMgDfMxf4MaxK       = 49152;  // drafter fc K = 5 x 6656 = 33280 fits
+inline constexpr uint32_t kMgDfMxf4MaxTerms   = 2;
+inline constexpr uint32_t kMgDfMxf4NumCfgs    = 3;      // BN 32 | 16 | 8
+inline constexpr uint32_t kMgDfMxf4MaxSegs    = 3;      // Q | K | V
+inline constexpr uint32_t kMgDfMxf4HeadBN     = 64;     // lm_head columns per CTA round (4 warps x 2 n8 subtiles)
+inline constexpr uint32_t kMgDfMxf4HeadCtas   = 96;     // == kMgDfHeadCtas (2 x 48 GB10 SMs; same scratch formula)
+inline constexpr uint32_t kMgDfMxf4NumKernels = 31;     // 12 linear + 6 SwiGLU + 2 head + 6 reg quant + 2 wide quant +
+                                                        // 2 conv0+quant + 1 weight quant
 static_assert(kMgDfMxf4MaxK % kMgDfMxf4KAlign == 0u, "k-stage multiple");
+static_assert(kMgDfMxf4MaxRegK % kMgDfMxf4KAlign == 0u && kMgDfMxf4ConvMaxH % kMgDfMxf4KAlign == 0u,
+              "reg quant / conv0 limits must be k-stage multiples");
 
 // Internal tiling constants of mg_dflash_mxf4.cu (pinned by its static_asserts; re-derived by prop_mg_dflash_mxf4).
 inline constexpr uint32_t kMgDfMxf4Threads      = 128;  // 4 independent warps
@@ -299,9 +305,29 @@ uint32_t mg_df_mxf4_auto_cfg(uint32_t n_cols, uint32_t k, uint32_t terms, bool p
 // device < sm_120.)
 // ---------------------------------------------------------------------------------------------------------------------
 // Quantize x BF16 [rows, ldx] (rows 1..16, ldx == 0 => k) with `terms` (1 | 2) into `scratch` (>= mg_df_mxf4_layout(k,
-// terms).total, 16-byte aligned, disjoint from x). ONE launch of 16 CTAs.
+// terms).total, 16-byte aligned, disjoint from x). ONE launch of 16 CTAs (1-pass register-resident for k <= 12288,
+// 2-pass wide fallback for k > 12288; BITWISE identical).
 Status mg_df_mxf4_quant(cudaStream_t stream, const uint16_t* x_bf16, uint32_t rows, uint32_t k, uint32_t terms,
                         void* scratch, uint64_t scratch_bytes, MgDfMxf4Act* out, uint32_t ldx = 0);
+
+// Test-only: force the 2-pass wide quantizer kernel for any eligible k (verifies 1-pass vs wide 0-bit parity).
+Status mg_df_mxf4_quant_wide_for_test(cudaStream_t stream, const uint16_t* x_bf16, uint32_t rows, uint32_t k,
+                                      uint32_t terms, void* scratch, uint64_t scratch_bytes, MgDfMxf4Act* out,
+                                      uint32_t ldx = 0);
+
+// Fused side-0 grouped dynamic conv + MXF4 activation quantizer (ZERO intermediate BF16 conv DRAM round-trip):
+//   c[t, col] = bf16(mul.rn(add.rn(bf(base[0, col]), bf(kp[t, col / conv_g])), bf(x[t, col]))
+//                    [+ mul.rn(add.rn(bf(base[1, col]), bf(kp[t, G + col / conv_g])), bf(x[t - 1, col])) if conv_k == 2 && t > 0])
+//   *out      = mg_df_mxf4_quant(c, rows, hidden, terms)   (100% BITWISE == mg_df_dyn_conv_exact(side=0) + mg_df_mxf4_quant)
+// 16 CTAs x 256 threads; register-resident (no SMEM row buffer, STACK:0 LOCAL:0).
+//   InvalidArgument: null pointers, rows not in 1..16, terms not 1 | 2, conv_g == 0 or hidden % conv_g != 0,
+//                    scratch too small / misaligned, kp misaligned, scratch overlaps x / kp / base.
+//   Unsupported    : hidden not a multiple of 256 in [256, kMgDfMxf4ConvMaxH], conv_k not 1 | 2,
+//                    x or base not 16-byte aligned, device < sm_120.
+Status mg_df_dyn_conv_side0_mxf4_quant(cudaStream_t stream, const uint16_t* x_bf16, const uint16_t* kp_bf16,
+                                       const uint16_t* base_bf16, uint32_t rows, uint32_t hidden, uint32_t conv_k,
+                                       uint32_t conv_g, uint32_t terms, void* scratch, uint64_t scratch_bytes,
+                                       MgDfMxf4Act* out);
 
 // out[r * ldo + n] = y[r, n] for r < a.rows, n < w.n (ldo == 0 => w.n; columns [w.n, ldo) untouched); out_dtype BF16
 // (RNE) or F32; out aligned to its element size. Used for o_proj, down_proj, a_kp / m_kp, fc. ONE launch.

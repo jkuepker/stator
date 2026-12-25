@@ -26,11 +26,17 @@
 #include "models/muse_glimmer/kernels/mg_dflash_mxf4.hpp"
 #include "models/muse_glimmer/kernels/mg_kernels.hpp"
 
+#include "stator/cuda_ctx.hpp"
+#include "stator/types.hpp"
+
 #include "prop_runner.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -87,7 +93,7 @@ bool prop_smem() {
     for (uint32_t rows = 1; rows <= kMgDfMxf4Rows; ++rows)
         ok = ok && mg_df_lm_head_top16_scratch_bytes(rows) >= 8ull * (kMgDfMxf4HeadCtas + 2u) * rows * kMgDfTopK;
     ok = ok && kMgDfMxf4HeadCtas <= 2u * kMgDfMaxMergeLists && kMgDfMxf4HeadBN == 16u * kMgDfMxf4Warps &&
-         kMgDfMxf4KAlign == 64u * kMgDfMxf4GroupKt && kMgDfMxf4NumKernels == 23u;
+         kMgDfMxf4KAlign == 64u * kMgDfMxf4GroupKt && kMgDfMxf4NumKernels == 31u;
     std::printf("[prop] %s P1 SMEM / occupancy / launch-bounds table\n", ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -386,6 +392,220 @@ bool prop_top16(const prop::Config& cfg) {
         [](const TopIn& in) { return fmt_u("n", in.v.size()) + fmt_u("off", uint64_t(in.off)); });
 }
 
+// =====================================================================================================================
+// GPU properties (Wave G11: fused side-0 dyn_conv + MXF4 quant, 1-pass vs wide quantizer, localSizeBytes == 0 audit)
+// =====================================================================================================================
+struct GpuCtx {
+    std::unique_ptr<CudaDevice> dev;
+    std::unique_ptr<CudaStream> s;
+};
+GpuCtx* g_gpu = nullptr;
+
+cudaStream_t gpu_st() { return static_cast<cudaStream_t>(g_gpu->s->raw_stream()); }
+
+struct GBuf {
+    CudaBuffer cb;
+    uint64_t   bytes = 0;
+    template <typename T> T* h() const { return static_cast<T*>(cb.host_ptr); }
+    template <typename T> T* d() const { return reinterpret_cast<T*>(static_cast<uintptr_t>(cb.dev_addr)); }
+};
+
+bool gpu_alloc(uint64_t bytes, GBuf* out) {
+    const uint64_t b = std::max<uint64_t>(bytes, 16u);
+    const Status   s = g_gpu->dev->alloc_managed((b + 255u) / 256u * 256u, 256, &out->cb);
+    if (!s.ok() || out->cb.host_ptr == nullptr || out->cb.dev_addr == 0u) return false;
+    out->bytes = b;
+    std::memset(out->cb.host_ptr, 0, size_t(out->cb.size));
+    return true;
+}
+bool gpu_sync(std::string* why) {
+    const Status s = g_gpu->s->synchronize();
+    if (!s.ok()) *why = "synchronize: " + s.message;
+    return s.ok();
+}
+bool gpu_ok(const Status& s, const char* what, std::string* why) {
+    if (!s.ok()) *why = std::string(what) + ": " + s.message;
+    return s.ok();
+}
+
+uint16_t f2bf_h(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return uint16_t((u >> 16) | 0x40u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+float gauss_h(prop::Rng& r) {
+    const double u1 = (double(r.next_u64() >> 11) + 1.0) / 9007199254740993.0;
+    const double u2 = double(r.next_u64() >> 11) / 9007199254740992.0;
+    return float(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+}
+void fill_bf16_rows(prop::Rng& r, uint16_t* dst, uint32_t rows, uint32_t cols, uint32_t ld, uint32_t edge, float scale) {
+    for (uint32_t m = 0u; m < rows; ++m) {
+        for (uint32_t c = 0u; c < ld; ++c) dst[size_t(m) * ld + c] = c < cols ? f2bf_h(gauss_h(r) * scale) : uint16_t(0x7FC0u);
+    }
+    if (edge == 0u) return;
+    for (uint32_t m = 0u; m < rows; ++m) {
+        if (!r.chance(1, 3)) continue;
+        uint16_t*      row  = dst + size_t(m) * ld;
+        const uint32_t kind = uint32_t(r.below(edge == 2u ? 7u : 5u));
+        switch (kind) {
+            case 0u:
+                for (uint32_t c = 0u; c < cols; ++c) row[c] = r.chance(1, 2) ? uint16_t(0x8000u) : uint16_t(0u);
+                break;
+            case 1u:
+                for (uint32_t c = 0u; c < cols; ++c) row[c] = uint16_t((r.next_u32() & 0x807Fu) | 1u);
+                break;
+            case 2u:
+                for (uint32_t c = 0u; c < cols; ++c) row[c] = f2bf_h(gauss_h(r) * 1e30f);
+                break;
+            case 3u:
+                for (uint32_t c = 0u; c < cols; ++c) row[c] = f2bf_h(gauss_h(r) * 1e-4f);
+                row[r.below(cols)] = f2bf_h(512.0f);
+                break;
+            case 4u:
+                for (uint32_t c = 0u; c < cols; ++c) row[c] = r.chance(1, 16) ? f2bf_h(gauss_h(r)) : uint16_t(0u);
+                break;
+            case 5u: row[r.below(cols)] = r.chance(1, 2) ? uint16_t(0x7F80u) : uint16_t(0xFF80u); break;
+            default: row[r.below(cols)] = uint16_t(0x7FC3u); break;
+        }
+    }
+}
+
+struct Conv0In {
+    uint64_t seed   = 0;
+    uint32_t rows   = 16;
+    uint32_t H      = 6656;
+    uint32_t conv_k = 2;
+    uint32_t conv_g = 16;
+    uint32_t T      = 2;
+    uint32_t edge   = 0;
+};
+bool g_conv0_quant(const Conv0In& in, std::string* why) {
+    prop::Rng      r(in.seed);
+    const uint32_t rows = in.rows, H = in.H, ck = in.conv_k, cg = in.conv_g, G = H / cg, T = in.T;
+    const uint32_t kp_n   = 2u * ck * G;
+    const uint64_t sbytes = mg_df_mxf4_scratch_bytes(H, T);
+    GBuf           x, kp, base, tmp, s_ref, s_fu;
+    if (!gpu_alloc(uint64_t(rows) * H * 2u, &x) || !gpu_alloc(uint64_t(rows) * kp_n * 2u, &kp) ||
+        !gpu_alloc(uint64_t(2u * ck) * H * 2u, &base) || !gpu_alloc(uint64_t(rows) * H * 2u, &tmp) ||
+        !gpu_alloc(sbytes, &s_ref) || !gpu_alloc(sbytes, &s_fu))
+        return *why = "alloc", false;
+    fill_bf16_rows(r, x.h<uint16_t>(), rows, H, H, in.edge, 1.2f);
+    fill_bf16_rows(r, kp.h<uint16_t>(), rows, kp_n, kp_n, in.edge == 2u ? 1u : 0u, 0.3f);
+    fill_bf16_rows(r, base.h<uint16_t>(), 2u * ck, H, H, 0u, 0.5f);
+    if (in.edge == 2u && r.chance(1, 3)) kp.h<uint16_t>()[r.below(rows * kp_n)] = 0x7FC1u;
+    std::memset(s_ref.h<uint8_t>(), 0xCD, size_t(sbytes));
+    std::memset(s_fu.h<uint8_t>(), 0xCD, size_t(sbytes));
+    MgDfMxf4Act a_ref{}, a_fu{};
+    if (!gpu_ok(mg_df_dyn_conv_exact(gpu_st(), x.d<const void>(), DType::BF16, kp.d<const uint16_t>(),
+                                     base.d<const uint16_t>(), tmp.d<uint16_t>(), nullptr, rows, H, ck, cg, 0u),
+                "unfused conv0", why) ||
+        !gpu_ok(mg_df_mxf4_quant(gpu_st(), tmp.d<const uint16_t>(), rows, H, T, s_ref.d<void>(), sbytes, &a_ref),
+                "unfused quant", why) ||
+        !gpu_ok(mg_df_dyn_conv_side0_mxf4_quant(gpu_st(), x.d<const uint16_t>(), kp.d<const uint16_t>(),
+                                                base.d<const uint16_t>(), rows, H, ck, cg, T, s_fu.d<void>(), sbytes,
+                                                &a_fu),
+                "fused conv0+quant", why) ||
+        !gpu_sync(why))
+        return false;
+    if (!(a_ref.layout == a_fu.layout) || a_ref.rows != a_fu.rows) return *why = "layout / rows mismatch", false;
+    if (std::memcmp(s_ref.h<uint8_t>(), s_fu.h<uint8_t>(), size_t(sbytes)) != 0)
+        return *why = "fused conv0+quant scratch != unfused (bitwise)", false;
+    return true;
+}
+
+struct Q1In {
+    uint64_t seed    = 0;
+    uint32_t rows    = 16;
+    uint32_t K       = 6656;
+    uint32_t T       = 2;
+    uint32_t ldx_pad = 0;
+    uint32_t edge    = 0;
+};
+bool g_quant_1pass_vs_wide(const Q1In& in, std::string* why) {
+    prop::Rng      r(in.seed);
+    const uint32_t rows = in.rows, K = in.K, T = in.T, ldx = K + in.ldx_pad;
+    const uint64_t sbytes = mg_df_mxf4_scratch_bytes(K, T);
+    GBuf           x, s_reg, s_wide;
+    if (!gpu_alloc(uint64_t(rows) * ldx * 2u, &x) || !gpu_alloc(sbytes, &s_reg) || !gpu_alloc(sbytes, &s_wide))
+        return *why = "alloc", false;
+    fill_bf16_rows(r, x.h<uint16_t>(), rows, K, ldx, in.edge, 1.5f);
+    std::memset(s_reg.h<uint8_t>(), 0xCD, size_t(sbytes));
+    std::memset(s_wide.h<uint8_t>(), 0xCD, size_t(sbytes));
+    MgDfMxf4Act a_reg{}, a_wide{};
+    if (!gpu_ok(mg_df_mxf4_quant(gpu_st(), x.d<const uint16_t>(), rows, K, T, s_reg.d<void>(), sbytes, &a_reg, ldx),
+                "1-pass quant", why) ||
+        !gpu_ok(mg_df_mxf4_quant_wide_for_test(gpu_st(), x.d<const uint16_t>(), rows, K, T, s_wide.d<void>(), sbytes,
+                                               &a_wide, ldx),
+                "wide quant", why) ||
+        !gpu_sync(why))
+        return false;
+    if (!(a_reg.layout == a_wide.layout) || a_reg.rows != a_wide.rows) return *why = "layout / rows mismatch", false;
+    if (std::memcmp(s_reg.h<uint8_t>(), s_wide.h<uint8_t>(), size_t(sbytes)) != 0)
+        return *why = "1-pass quant != 2-pass wide quant (bitwise)", false;
+    return true;
+}
+
+bool gpu_props(const prop::Config& base) {
+    prop::Config cfg = base;
+    cfg.trials       = std::min<uint32_t>(base.trials, 32u);
+    bool all         = true;
+    all = prop::check<Conv0In>(
+              "G1 mg_df_dyn_conv_side0_mxf4_quant 0-bit == mg_df_dyn_conv_exact(side=0) + mg_df_mxf4_quant", cfg,
+              [](prop::Rng& r) {
+                  static const uint32_t kHs[]  = {256u, 512u, 2048u, 4096u, 6656u, 8192u};
+                  static const uint32_t kCgs[] = {16u, 32u, 64u, 16u, 8u, 4u};
+                  Conv0In               in;
+                  in.seed   = r.next_u64();
+                  in.rows   = uint32_t(r.range(1, 16));
+                  in.H      = kHs[r.below(sizeof(kHs) / sizeof(kHs[0]))];
+                  in.conv_k = uint32_t(r.range(1, 2));
+                  in.conv_g = kCgs[r.below(sizeof(kCgs) / sizeof(kCgs[0]))];
+                  if (in.H % in.conv_g != 0u) in.conv_g = 16u;
+                  in.T    = uint32_t(r.range(1, 2));
+                  in.edge = uint32_t(r.below(3));
+                  return in;
+              },
+              g_conv0_quant,
+              [](const Conv0In& in) {
+                  return fmt_u("seed", in.seed) + fmt_u("rows", in.rows) + fmt_u("H", in.H) +
+                         fmt_u("conv_k", in.conv_k) + fmt_u("conv_g", in.conv_g) + fmt_u("T", in.T) +
+                         fmt_u("edge", in.edge);
+              }) &&
+          all;
+
+    all = prop::check<Q1In>(
+              "G2 1-pass mg_df_mxf4_quant (kBPT 1/2/3) 0-bit == 2-pass wide quantizer", cfg,
+              [](prop::Rng& r) {
+                  static const uint32_t kKs[] = {256u, 512u, 2048u, 4096u, 6656u, 8192u, 9984u, 12288u, 16640u};
+                  Q1In                  in;
+                  in.seed    = r.next_u64();
+                  in.rows    = uint32_t(r.range(1, 16));
+                  in.K       = kKs[r.below(sizeof(kKs) / sizeof(kKs[0]))];
+                  in.T       = uint32_t(r.range(1, 2));
+                  in.ldx_pad = r.chance(1, 2) ? 0u : 8u * uint32_t(r.range(1, 8));
+                  in.edge    = uint32_t(r.below(3));
+                  return in;
+              },
+              g_quant_1pass_vs_wide,
+              [](const Q1In& in) {
+                  return fmt_u("seed", in.seed) + fmt_u("rows", in.rows) + fmt_u("K", in.K) + fmt_u("T", in.T) +
+                         fmt_u("ldx_pad", in.ldx_pad) + fmt_u("edge", in.edge);
+              }) &&
+          all;
+
+    {
+        uint32_t     loc = 99u, regs = 0u, nk = 0u;
+        const Status st_a = mg_df_mxf4_kernel_attrs_for_test(&loc, &regs, &nk);
+        const bool   a_ok = st_a.ok() && loc == 0u && nk == kMgDfMxf4NumKernels && regs > 0u && regs <= 255u;
+        std::printf("[prop] %s G3 kernel audit: %u/%u kernels, localSizeBytes=%u, max_regs=%u\n",
+                    a_ok ? "PASS" : "FAIL", nk, kMgDfMxf4NumKernels, loc, regs);
+        all = all && a_ok;
+    }
+    return all;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -396,6 +616,27 @@ int main(int argc, char** argv) {
     tally(prop_head_map(cfg));
     tally(prop_addr(cfg));
     tally(prop_top16(cfg));
+
+    GpuCtx ctx;
+    Status s = CudaDevice::create(&ctx.dev, 0);
+    if (!s.ok() || ctx.dev == nullptr || ctx.dev->caps().sm_major < 12) {
+        std::printf("SKIP: no sm_120+ CUDA device (%s) -- GPU properties not run\n",
+                    s.ok() ? "sm < 12.0" : s.message.c_str());
+        std::printf("%s\n", g_failures == 0 ? "CPU PROPERTIES PASS" : "FAILED");
+        return g_failures != 0 ? 1 : 77;
+    }
+    s = CudaStream::create(*ctx.dev, &ctx.s);
+    if (!s.ok()) {
+        std::fprintf(stderr, "CudaStream::create failed: %s\n", s.message.c_str());
+        return 1;
+    }
+    std::printf("Device: %s (sm_%d%d)\n", ctx.dev->caps().name.c_str(), ctx.dev->caps().sm_major, ctx.dev->caps().sm_minor);
+    g_gpu = &ctx;
+    tally(gpu_props(cfg));
+    g_gpu = nullptr;
+    ctx.s.reset();
+    ctx.dev.reset();
+
     if (g_failures == 0) {
         std::printf("=== ALL MUSE-GLIMMER DFLASH MXF4 PROPERTIES PASSED ===\n");
         return 0;

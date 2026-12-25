@@ -112,6 +112,16 @@ struct DfxQuantParams {
     uint32_t        k;
 };
 
+struct DfxConv0QuantParams {
+    DfxQuantParams  q;       // q.q, q.s, q.rs, q.q_row, q.rows, q.k (= hidden)
+    const uint16_t* x;       // [rows, H] BF16, 16 B aligned
+    const uint16_t* kp;      // [rows, 2 * conv_k * G] BF16, 2 B aligned
+    const uint16_t* base;    // [2, conv_k, H] BF16, 16 B aligned (side 0 = [0..conv_k-1, H])
+    uint32_t        conv_k;  // 1 | 2
+    uint32_t        G;       // H / conv_g
+    uint32_t        conv_g;  // > 0, H % conv_g == 0
+};
+
 struct DfxSeg {
     const uint8_t* w;
     const uint8_t* sb;
@@ -393,26 +403,149 @@ __device__ __forceinline__ uint32_t dfx_list_rank(const float* lv, const int32_t
 }
 
 // =====================================================================================================================
-// (1) Activation quantizer: one CTA per row of the m16 tile (grid 16), 256 threads. Pass 1: |BF16| bit max over the
-// row (L1 / L2 resident: <= 96 KB). Pass 2: 16-element blocks b = base + tid (uniform trip count: the 4 lanes of a
-// k-tile OR-merge their scale bytes by shuffles). Rows >= rows: exact zeros.
+// (1) Activation quantizers: one CTA per row of the m16 tile (grid 16), 256 threads.
+//     * 1-pass register-resident (k <= kMgDfMxf4MaxRegK = 12288; kBPT = 1/2/3 for nblk <= 256/512/768): ONE DRAM read
+//       of x held in xr[kBPT][2] registers, block max -> s_row -> dfx_quant_emit.
+//     * 2-pass wide (k > 12288, e.g. fc_chunk / TP=1 down): pass 1 |BF16| max, pass 2 re-read from L2 + emit.
+//     * Fused side-0 dyn_conv + quant (H <= kMgDfMxf4ConvMaxH = 8192): computes side-0 conv with the EXACT IEEE-strict
+//       rounding of mg_df_dyn_conv_exact into xr[2][2] registers (ZERO SMEM row buffer, ZERO intermediate cp DRAM
+//       write/read), then dfx_quant_finish.
+//     Rows >= rows: exact zeros (vectorized uint4 E2M1 zero-fill).
 // =====================================================================================================================
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 template <uint32_t kTerms>
+__device__ __forceinline__ void dfx_quant_zero_row(const DfxQuantParams& p, uint32_t row, uint32_t tid) {
+    const uint32_t nq16 = (kTerms * p.k) >> 5;  // q_row = kTerms * k / 2, k % 256 == 0 => exact 16 B multiple
+    const uint32_t nkt  = p.k >> 6;
+    uint4* const   q16  = reinterpret_cast<uint4*>(p.q + uint64_t(row) * p.q_row);
+    const uint4    z4   = make_uint4(0u, 0u, 0u, 0u);
+    for (uint32_t i = tid; i < nq16; i += kQThreads) q16[i] = z4;
+    for (uint32_t i = tid; i < nkt * kTerms; i += kQThreads) p.s[uint64_t(i) * kMgDfMxf4Rows + row] = 0u;
+    if (tid == 0u) p.rs[row] = 0.0f;
+}
+
+template <uint32_t kTerms, uint32_t kBPT>
+__device__ __forceinline__ void dfx_quant_finish(const DfxQuantParams& p, uint32_t row, uint32_t am,
+                                                 const uint4 (&xr)[kBPT][2], uint32_t* red) {
+    const uint32_t tid = threadIdx.x;
+    am                 = __reduce_max_sync(kFull, am);
+    if ((tid & 31u) == 0u) red[tid >> 5] = am;
+    __syncthreads();
+    uint32_t rmax = red[0];
+#pragma unroll
+    for (uint32_t w = 1u; w < kQThreads / 32u; ++w) rmax = rmax > red[w] ? rmax : red[w];
+    float s_row = 0.0f, inv_row = 0.0f;
+    dfx_row_scale(rmax, &s_row, &inv_row);
+    const bool     live = rmax != 0u && rmax < 0x7F80u;
+    const uint32_t nblk = p.k >> 4;
+    const uint32_t sub  = tid & 3u;
+    uint8_t* const qrow = p.q + uint64_t(row) * p.q_row;
+#pragma unroll
+    for (uint32_t i = 0u; i < kBPT; ++i) {
+        const uint32_t b = tid + i * kQThreads;
+        dfx_quant_emit<kTerms>(p, qrow, row, b, b < nblk, xr[i][0], xr[i][1], live, inv_row, sub);
+    }
+    if (tid == 0u) p.rs[row] = s_row;
+}
+
+// One packed BF16 pair of side-0 dynamic conv (EXACT IEEE-strict rounding of mg_df_dyn_conv_exact):
+//   w0 = add.rn(base0, k0); y = mul.rn(w0, x[t]); if has_prev: y = add.rn(y, mul.rn(add.rn(base1, k1), x[t - 1])); f2bf(y)
+__device__ __forceinline__ uint32_t dfx_conv0_pair(uint32_t x0p, uint32_t b0p, float k0_lo, float k0_hi, bool has_prev,
+                                                   uint32_t x1p, uint32_t b1p, float k1_lo, float k1_hi) {
+    const float w0_lo = dfx_add_rn(__uint_as_float(b0p << 16), k0_lo);
+    float       y_lo  = dfx_mul_rn(w0_lo, __uint_as_float(x0p << 16));
+    const float w0_hi = dfx_add_rn(__uint_as_float(b0p & 0xFFFF0000u), k0_hi);
+    float       y_hi  = dfx_mul_rn(w0_hi, __uint_as_float(x0p & 0xFFFF0000u));
+    if (has_prev) {
+        const float w1_lo = dfx_add_rn(__uint_as_float(b1p << 16), k1_lo);
+        y_lo              = dfx_add_rn(y_lo, dfx_mul_rn(w1_lo, __uint_as_float(x1p << 16)));
+        const float w1_hi = dfx_add_rn(__uint_as_float(b1p & 0xFFFF0000u), k1_hi);
+        y_hi              = dfx_add_rn(y_hi, dfx_mul_rn(w1_hi, __uint_as_float(x1p & 0xFFFF0000u)));
+    }
+    return dfx_f2bf(y_lo) | (dfx_f2bf(y_hi) << 16);
+}
+
+__device__ __forceinline__ uint4 dfx_conv0_vec_uniform(uint4 xv, uint4 bv, float k0, bool has_prev, uint4 xpv,
+                                                       uint4 bpv, float k1) {
+    return make_uint4(dfx_conv0_pair(xv.x, bv.x, k0, k0, has_prev, xpv.x, bpv.x, k1, k1),
+                      dfx_conv0_pair(xv.y, bv.y, k0, k0, has_prev, xpv.y, bpv.y, k1, k1),
+                      dfx_conv0_pair(xv.z, bv.z, k0, k0, has_prev, xpv.z, bpv.z, k1, k1),
+                      dfx_conv0_pair(xv.w, bv.w, k0, k0, has_prev, xpv.w, bpv.w, k1, k1));
+}
+
+__device__ __forceinline__ uint32_t dfx_conv0_pair_gen(uint32_t x0p, uint32_t b0p, bool has_prev, uint32_t x1p,
+                                                       uint32_t b1p, const uint16_t* kr, uint32_t G, uint32_t conv_g,
+                                                       uint32_t col) {
+    const uint32_t g0  = col / conv_g;
+    const uint32_t g1  = (col + 1u) / conv_g;
+    const float    k0l = dfx_bf2f(__ldg(kr + g0));
+    const float    k0h = dfx_bf2f(__ldg(kr + g1));
+    const float    k1l = has_prev ? dfx_bf2f(__ldg(kr + G + g0)) : 0.0f;
+    const float    k1h = has_prev ? dfx_bf2f(__ldg(kr + G + g1)) : 0.0f;
+    return dfx_conv0_pair(x0p, b0p, k0l, k0h, has_prev, x1p, b1p, k1l, k1h);
+}
+
+__device__ __forceinline__ uint4 dfx_conv0_vec_gen(uint4 xv, uint4 bv, bool has_prev, uint4 xpv, uint4 bpv,
+                                                   const uint16_t* kr, uint32_t G, uint32_t conv_g, uint32_t c0) {
+    return make_uint4(dfx_conv0_pair_gen(xv.x, bv.x, has_prev, xpv.x, bpv.x, kr, G, conv_g, c0),
+                      dfx_conv0_pair_gen(xv.y, bv.y, has_prev, xpv.y, bpv.y, kr, G, conv_g, c0 + 2u),
+                      dfx_conv0_pair_gen(xv.z, bv.z, has_prev, xpv.z, bpv.z, kr, G, conv_g, c0 + 4u),
+                      dfx_conv0_pair_gen(xv.w, bv.w, has_prev, xpv.w, bpv.w, kr, G, conv_g, c0 + 6u));
+}
+#endif
+
+template <uint32_t kTerms, uint32_t kBPT>
 __launch_bounds__(kQThreads, 2)
 __global__ void mg_df_mxf4_quant_kernel(DfxQuantParams p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
+    static_assert(kBPT >= 1u && kBPT <= 3u, "1..3 register-resident blocks per thread (k <= 12288)");
+    static_assert(3u * 16u * kQThreads == kMgDfMxf4MaxRegK, "kBPT = 3 covers kMgDfMxf4MaxRegK");
     __shared__ uint32_t red[kQThreads / 32u];
-    const uint32_t row  = blockIdx.x;
-    const uint32_t tid  = threadIdx.x;
-    const uint32_t nblk = p.k >> 4;
-    const uint32_t nkt  = p.k >> 6;
-    uint8_t* const qrow = p.q + uint64_t(row) * p.q_row;
+    const uint32_t      row  = blockIdx.x;
+    const uint32_t      tid  = threadIdx.x;
+    const uint32_t      nblk = p.k >> 4;
+    if (row >= p.rows) {
+        dfx_quant_zero_row<kTerms>(p, row, tid);
+        return;
+    }
+    const uint4* const xr_in = reinterpret_cast<const uint4*>(p.x + uint64_t(row) * p.ldx);
+    const uint4        z4    = make_uint4(0u, 0u, 0u, 0u);
+    uint4              xr[kBPT][2];
+    uint32_t           am = 0u;
+#pragma unroll
+    for (uint32_t i = 0u; i < kBPT; ++i) {
+        const uint32_t b = tid + i * kQThreads;
+        if (b < nblk) {
+            xr[i][0] = __ldg(xr_in + 2u * b);
+            xr[i][1] = __ldg(xr_in + 2u * b + 1u);
+        } else {
+            xr[i][0] = z4;
+            xr[i][1] = z4;
+        }
+        am = dfx_absmax_block(am, xr[i][0], xr[i][1]);
+    }
+    dfx_quant_finish<kTerms, kBPT>(p, row, am, xr, red);
+#else
+    (void)p;
+#if defined(__CUDA_ARCH__)
+    __trap();
+#endif
+#endif
+}
+
+template <uint32_t kTerms>
+__launch_bounds__(kQThreads, 2)
+__global__ void mg_df_mxf4_quant_wide_kernel(DfxQuantParams p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
+    __shared__ uint32_t red[kQThreads / 32u];
+    const uint32_t      row  = blockIdx.x;
+    const uint32_t      tid  = threadIdx.x;
+    const uint32_t      nblk = p.k >> 4;
+    uint8_t* const      qrow = p.q + uint64_t(row) * p.q_row;
     if (row >= p.rows) {  // block-uniform: padded row of the m16 tile
-        for (uint32_t i = tid; i < nblk * kTerms; i += kQThreads)
-            *reinterpret_cast<uint2*>(qrow + uint64_t(i) * 8u) = make_uint2(0u, 0u);
-        for (uint32_t i = tid; i < nkt * kTerms; i += kQThreads) p.s[uint64_t(i) * kMgDfMxf4Rows + row] = 0u;
-        if (tid == 0u) p.rs[row] = 0.0f;
+        dfx_quant_zero_row<kTerms>(p, row, tid);
         return;
     }
     const uint4* const xr = reinterpret_cast<const uint4*>(p.x + uint64_t(row) * p.ldx);
@@ -441,6 +574,72 @@ __global__ void mg_df_mxf4_quant_kernel(DfxQuantParams p) {
         dfx_quant_emit<kTerms>(p, qrow, row, b, act, x0, x1, live, inv_row, sub);
     }
     if (tid == 0u) p.rs[row] = s_row;
+#else
+    (void)p;
+#if defined(__CUDA_ARCH__)
+    __trap();
+#endif
+#endif
+}
+
+template <uint32_t kTerms>
+__launch_bounds__(kQThreads, 2)
+__global__ void mg_df_dyn_conv_side0_mxf4_quant_kernel(DfxConv0QuantParams p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
+    static_assert(2u * 16u * kQThreads == kMgDfMxf4ConvMaxH, "2 blocks per thread cover H <= 8192");
+    __shared__ uint32_t red[kQThreads / 32u];
+    const uint32_t      row  = blockIdx.x;
+    const uint32_t      tid  = threadIdx.x;
+    const uint32_t      nblk = p.q.k >> 4;
+    if (row >= p.q.rows) {
+        dfx_quant_zero_row<kTerms>(p.q, row, tid);
+        return;
+    }
+    const bool            has_prev = (p.conv_k == 2u && row > 0u);
+    const uint4* const    xcur     = reinterpret_cast<const uint4*>(p.x + uint64_t(row) * p.q.k);
+    const uint4* const    xprev    = has_prev ? reinterpret_cast<const uint4*>(p.x + uint64_t(row - 1u) * p.q.k) : xcur;
+    const uint4* const    b0ptr    = reinterpret_cast<const uint4*>(p.base);
+    const uint4* const    b1ptr    = has_prev ? reinterpret_cast<const uint4*>(p.base + p.q.k) : b0ptr;
+    const uint16_t* const kr       = p.kp + uint64_t(row) * (2u * p.conv_k * p.G);
+    const bool            g_blk16  = (p.conv_g & 15u) == 0u;
+    const uint32_t        g_div16  = g_blk16 ? (p.conv_g >> 4) : 1u;
+    const uint4           z4       = make_uint4(0u, 0u, 0u, 0u);
+    uint4                 xr[2][2];
+    uint32_t              am = 0u;
+#pragma unroll
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        const uint32_t b = tid + i * kQThreads;
+        if (b < nblk) {
+            const uint4 x0 = __ldg(xcur + 2u * b);
+            const uint4 x1 = __ldg(xcur + 2u * b + 1u);
+            const uint4 b0 = __ldg(b0ptr + 2u * b);
+            const uint4 b1 = __ldg(b0ptr + 2u * b + 1u);
+            uint4       xp0 = z4, xp1 = z4, bp0 = z4, bp1 = z4;
+            if (has_prev) {
+                xp0 = __ldg(xprev + 2u * b);
+                xp1 = __ldg(xprev + 2u * b + 1u);
+                bp0 = __ldg(b1ptr + 2u * b);
+                bp1 = __ldg(b1ptr + 2u * b + 1u);
+            }
+            if (g_blk16) {
+                const uint32_t g  = (g_div16 == 1u) ? b : (b / g_div16);
+                const float    k0 = dfx_bf2f(__ldg(kr + g));
+                const float    k1 = has_prev ? dfx_bf2f(__ldg(kr + p.G + g)) : 0.0f;
+                xr[i][0]          = dfx_conv0_vec_uniform(x0, b0, k0, has_prev, xp0, bp0, k1);
+                xr[i][1]          = dfx_conv0_vec_uniform(x1, b1, k0, has_prev, xp1, bp1, k1);
+            } else {
+                const uint32_t c0 = b * 16u;
+                xr[i][0]          = dfx_conv0_vec_gen(x0, b0, has_prev, xp0, bp0, kr, p.G, p.conv_g, c0);
+                xr[i][1]          = dfx_conv0_vec_gen(x1, b1, has_prev, xp1, bp1, kr, p.G, p.conv_g, c0 + 8u);
+            }
+        } else {
+            xr[i][0] = z4;
+            xr[i][1] = z4;
+        }
+        am = dfx_absmax_block(am, xr[i][0], xr[i][1]);
+    }
+    dfx_quant_finish<kTerms, 2u>(p.q, row, am, xr, red);
 #else
     (void)p;
 #if defined(__CUDA_ARCH__)
@@ -1066,6 +1265,59 @@ void launch_gemm(uint32_t cfg, uint32_t terms, uint32_t grid, cudaStream_t s, co
     else launch_gemm_t<1u, kMode>(terms, grid, s, p);
 }
 
+template <uint32_t kTerms>
+void launch_quant_t(cudaStream_t stream, const DfxQuantParams& p, bool force_wide) {
+    if (!force_wide) {
+        const uint32_t nblk = p.k >> 4;
+        if (nblk <= 256u) {
+            mg_df_mxf4_quant_kernel<kTerms, 1u><<<kMgDfMxf4Rows, kQThreads, 0, stream>>>(p);
+            return;
+        }
+        if (nblk <= 512u) {
+            mg_df_mxf4_quant_kernel<kTerms, 2u><<<kMgDfMxf4Rows, kQThreads, 0, stream>>>(p);
+            return;
+        }
+        if (nblk <= 768u) {
+            mg_df_mxf4_quant_kernel<kTerms, 3u><<<kMgDfMxf4Rows, kQThreads, 0, stream>>>(p);
+            return;
+        }
+    }
+    mg_df_mxf4_quant_wide_kernel<kTerms><<<kMgDfMxf4Rows, kQThreads, 0, stream>>>(p);
+}
+
+Status quant_impl(const char* fn, cudaStream_t stream, const uint16_t* x_bf16, uint32_t rows, uint32_t k,
+                  uint32_t terms, void* scratch, uint64_t scratch_bytes, MgDfMxf4Act* out, uint32_t ldx,
+                  bool force_wide) {
+    if (out == nullptr || x_bf16 == nullptr || scratch == nullptr) return bad(fn, "null pointer");
+    if (rows == 0u || rows > kMgDfMxf4Rows) return bad(fn, "rows must be in 1..16");
+    if (terms != 1u && terms != 2u) return bad(fn, "terms must be 1 or 2");
+    if (!aligned(scratch, 16u)) return bad(fn, "scratch must be 16-byte aligned");
+    if (!mg_df_mxf4_x_eligible(x_bf16, k, ldx))
+        return unsupported(fn, "x must be 16-byte aligned, k % 256 == 0 in [256, 49152], ldx >= k and % 8 == 0");
+    const MgDfMxf4Layout l = mg_df_mxf4_layout(k, terms);
+    if (scratch_bytes < l.total) return bad(fn, "scratch too small");
+    const uint32_t lx = ldx == 0u ? k : ldx;
+    if (overlap(x_bf16, (uint64_t(rows - 1u) * lx + k) * 2u, scratch, l.total)) return bad(fn, "x overlaps the scratch");
+    if (!dev_info().ok) return unsupported(fn, "needs sm_120+ (mxf4nvf4)");
+    uint8_t* const base = static_cast<uint8_t*>(scratch);
+    DfxQuantParams p{};
+    p.x     = x_bf16;
+    p.q     = base + l.q_off;
+    p.s     = reinterpret_cast<uint32_t*>(base + l.s_off);
+    p.rs    = reinterpret_cast<float*>(base + l.r_off);
+    p.q_row = l.q_row;
+    p.ldx   = lx;
+    p.rows  = rows;
+    p.k     = k;
+    if (terms == 1u) launch_quant_t<1u>(stream, p, force_wide);
+    else launch_quant_t<2u>(stream, p, force_wide);
+    if (Status st = launch_status(fn); !st.ok()) return st;
+    out->scratch = base;
+    out->layout  = l;
+    out->rows    = rows;
+    return Status::Ok();
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1164,30 +1416,59 @@ uint32_t mg_df_mxf4_auto_cfg(uint32_t n_cols, uint32_t k, uint32_t terms, bool p
 
 Status mg_df_mxf4_quant(cudaStream_t stream, const uint16_t* x_bf16, uint32_t rows, uint32_t k, uint32_t terms,
                         void* scratch, uint64_t scratch_bytes, MgDfMxf4Act* out, uint32_t ldx) {
-    constexpr const char* fn = "mg_df_mxf4_quant";
-    if (out == nullptr || x_bf16 == nullptr || scratch == nullptr) return bad(fn, "null pointer");
+    return quant_impl("mg_df_mxf4_quant", stream, x_bf16, rows, k, terms, scratch, scratch_bytes, out, ldx, false);
+}
+
+Status mg_df_mxf4_quant_wide_for_test(cudaStream_t stream, const uint16_t* x_bf16, uint32_t rows, uint32_t k,
+                                      uint32_t terms, void* scratch, uint64_t scratch_bytes, MgDfMxf4Act* out,
+                                      uint32_t ldx) {
+    return quant_impl("mg_df_mxf4_quant_wide_for_test", stream, x_bf16, rows, k, terms, scratch, scratch_bytes, out,
+                      ldx, true);
+}
+
+Status mg_df_dyn_conv_side0_mxf4_quant(cudaStream_t stream, const uint16_t* x_bf16, const uint16_t* kp_bf16,
+                                       const uint16_t* base_bf16, uint32_t rows, uint32_t hidden, uint32_t conv_k,
+                                       uint32_t conv_g, uint32_t terms, void* scratch, uint64_t scratch_bytes,
+                                       MgDfMxf4Act* out) {
+    constexpr const char* fn = "mg_df_dyn_conv_side0_mxf4_quant";
+    if (out == nullptr || x_bf16 == nullptr || kp_bf16 == nullptr || base_bf16 == nullptr || scratch == nullptr)
+        return bad(fn, "null pointer");
     if (rows == 0u || rows > kMgDfMxf4Rows) return bad(fn, "rows must be in 1..16");
     if (terms != 1u && terms != 2u) return bad(fn, "terms must be 1 or 2");
+    if (conv_k != 1u && conv_k != 2u) return unsupported(fn, "conv_k must be 1 or 2");
+    if (hidden < kMgDfMxf4KAlign || hidden % kMgDfMxf4KAlign != 0u || hidden > kMgDfMxf4ConvMaxH)
+        return unsupported(fn, "hidden must be a multiple of 256 in [256, 8192]");
+    if (conv_g == 0u || (hidden % conv_g) != 0u) return bad(fn, "conv_g must divide hidden");
     if (!aligned(scratch, 16u)) return bad(fn, "scratch must be 16-byte aligned");
-    if (!mg_df_mxf4_x_eligible(x_bf16, k, ldx))
-        return unsupported(fn, "x must be 16-byte aligned, k % 256 == 0 in [256, 49152], ldx >= k and % 8 == 0");
-    const MgDfMxf4Layout l = mg_df_mxf4_layout(k, terms);
+    if (!aligned(kp_bf16, 2u)) return bad(fn, "kp must be 2-byte aligned");
+    if (!aligned(x_bf16, 16u) || !aligned(base_bf16, 16u))
+        return unsupported(fn, "x and base must be 16-byte aligned");
+    const MgDfMxf4Layout l = mg_df_mxf4_layout(hidden, terms);
     if (scratch_bytes < l.total) return bad(fn, "scratch too small");
-    const uint32_t lx = ldx == 0u ? k : ldx;
-    if (overlap(x_bf16, (uint64_t(rows - 1u) * lx + k) * 2u, scratch, l.total)) return bad(fn, "x overlaps the scratch");
+    const uint32_t G = hidden / conv_g;
+    if (overlap(x_bf16, uint64_t(rows) * hidden * 2u, scratch, l.total) ||
+        overlap(kp_bf16, uint64_t(rows) * (2u * conv_k * G) * 2u, scratch, l.total) ||
+        overlap(base_bf16, uint64_t(2u * conv_k) * hidden * 2u, scratch, l.total))
+        return bad(fn, "scratch overlaps x / kp / base");
     if (!dev_info().ok) return unsupported(fn, "needs sm_120+ (mxf4nvf4)");
-    uint8_t* const   base = static_cast<uint8_t*>(scratch);
-    DfxQuantParams p{};
-    p.x     = x_bf16;
-    p.q     = base + l.q_off;
-    p.s     = reinterpret_cast<uint32_t*>(base + l.s_off);
-    p.rs    = reinterpret_cast<float*>(base + l.r_off);
-    p.q_row = l.q_row;
-    p.ldx   = lx;
-    p.rows  = rows;
-    p.k     = k;
-    if (terms == 1u) mg_df_mxf4_quant_kernel<1u><<<kMgDfMxf4Rows, kQThreads, 0, stream>>>(p);
-    else mg_df_mxf4_quant_kernel<2u><<<kMgDfMxf4Rows, kQThreads, 0, stream>>>(p);
+    uint8_t* const      base = static_cast<uint8_t*>(scratch);
+    DfxConv0QuantParams p{};
+    p.q.x     = nullptr;
+    p.q.q     = base + l.q_off;
+    p.q.s     = reinterpret_cast<uint32_t*>(base + l.s_off);
+    p.q.rs    = reinterpret_cast<float*>(base + l.r_off);
+    p.q.q_row = l.q_row;
+    p.q.ldx   = hidden;
+    p.q.rows  = rows;
+    p.q.k     = hidden;
+    p.x       = x_bf16;
+    p.kp      = kp_bf16;
+    p.base    = base_bf16;
+    p.conv_k  = conv_k;
+    p.G       = G;
+    p.conv_g  = conv_g;
+    if (terms == 1u) mg_df_dyn_conv_side0_mxf4_quant_kernel<1u><<<kMgDfMxf4Rows, kQThreads, 0, stream>>>(p);
+    else mg_df_dyn_conv_side0_mxf4_quant_kernel<2u><<<kMgDfMxf4Rows, kQThreads, 0, stream>>>(p);
     if (Status st = launch_status(fn); !st.ok()) return st;
     out->scratch = base;
     out->layout  = l;
@@ -1372,8 +1653,16 @@ Status mg_df_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max
         reinterpret_cast<const void*>(&mg_df_mxf4_gemm_kernel<1u, 2u, kModeSwiglu>),
         reinterpret_cast<const void*>(&mg_df_mxf4_head_kernel<1u>),
         reinterpret_cast<const void*>(&mg_df_mxf4_head_kernel<2u>),
-        reinterpret_cast<const void*>(&mg_df_mxf4_quant_kernel<1u>),
-        reinterpret_cast<const void*>(&mg_df_mxf4_quant_kernel<2u>),
+        reinterpret_cast<const void*>(&mg_df_mxf4_quant_kernel<1u, 1u>),
+        reinterpret_cast<const void*>(&mg_df_mxf4_quant_kernel<1u, 2u>),
+        reinterpret_cast<const void*>(&mg_df_mxf4_quant_kernel<1u, 3u>),
+        reinterpret_cast<const void*>(&mg_df_mxf4_quant_kernel<2u, 1u>),
+        reinterpret_cast<const void*>(&mg_df_mxf4_quant_kernel<2u, 2u>),
+        reinterpret_cast<const void*>(&mg_df_mxf4_quant_kernel<2u, 3u>),
+        reinterpret_cast<const void*>(&mg_df_mxf4_quant_wide_kernel<1u>),
+        reinterpret_cast<const void*>(&mg_df_mxf4_quant_wide_kernel<2u>),
+        reinterpret_cast<const void*>(&mg_df_dyn_conv_side0_mxf4_quant_kernel<1u>),
+        reinterpret_cast<const void*>(&mg_df_dyn_conv_side0_mxf4_quant_kernel<2u>),
         reinterpret_cast<const void*>(&mg_df_nvfp4_wquant_kernel),
     };
     static_assert(sizeof(fns) / sizeof(fns[0]) == kMgDfMxf4NumKernels, "audit covers every instantiated kernel");

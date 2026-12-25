@@ -281,6 +281,11 @@ inline constexpr uint32_t    kOverlapAlign          = 128;   // microbatch bound
 inline constexpr bool        kHasCudaRuntime        = STATOR_HAS_CUDA != 0;  // stream events available (overlap)
 // Wave F rollback flag (latched once in create(); any value but "" / "0" disables): tree KV commit || drafter ingest.
 inline constexpr const char* kMgNoCommitOverlapEnv  = "STATOR_NO_MG_COMMIT_OVERLAP";
+// Wave G11 rollback flags (latched once in create(); any value but "" / "0" disables):
+//   STATOR_NO_MG_G11_QUANT_PAD=1       : pass rows_zero = 0 (full 128-row zero-fill) instead of round_up(R, 64)
+//   STATOR_NO_MG_G11_HEAD_QUANT_FUSE=1 : keep standalone verify_act before greedy lm_head instead of fusing into last AR
+inline constexpr const char* kMgNoG11QuantPadEnv      = "STATOR_NO_MG_G11_QUANT_PAD";
+inline constexpr const char* kMgNoG11HeadQuantFuseEnv = "STATOR_NO_MG_G11_HEAD_QUANT_FUSE";
 static_assert(kTreeRows <= kn::kMgVerifyMxf4MaxRows, "the W4A4 verify GEMMs cover a 64-row tree pass");
 static_assert(kTreeRows == 4u * kRows && kTreeRows == kn::kMgW4fPassRows, "tree pass = ONE kM64 quad-m16 W4A16 pass");
 static_assert(kMgDfMaxTreeNodes <= kTreeRows, "the drafter's smart tree fits the tree verify rows");
@@ -778,6 +783,9 @@ struct MuseGlimmerEngine::Impl {
     bool     hybrid_w4a16_guq    = false;  // verify_mxf4 && STATOR_MG_HYBRID_W4A16_GUQ=1 (kill switch wins)
     // Wave G8b routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bit 26):
     bool     hybrid_w4a16_q_only = false;  // verify_mxf4 && STATOR_MG_HYBRID_W4A16_Q_ONLY=1 (G2b kill switch wins)
+    // Wave G11 routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bits 27 / 28):
+    bool     g11_quant_pad       = false;  // verify_mxf4 && !STATOR_NO_MG_G11_QUANT_PAD: rows_zero = round_up(R, 64)
+    bool     g11_head_quant_fuse = false;  // verify_mxf4 && !STATOR_NO_MG_G11_HEAD_QUANT_FUSE: fuse last AR quant -> head
     // Wave G5b routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bits 23 / 24):
     bool     comb31_v2           = false;  // tree_verify && mg_comb31_v2_latched() (=> MgTreeBuildOptions::comb31_v2)
     bool     hybrid_tree_v2      = false;  // tree_verify && !smart_tree && STATOR_MG_HYBRID_TREE_V2=1 (kill switch wins)
@@ -1224,8 +1232,9 @@ struct MuseGlimmerEngine::Impl {
         a->R = R;
         a->q = kn::MgMxf4Rows{};
         if (!verify_mxf4 || !sc.mxf4.valid()) return Status::Ok();
+        const uint32_t rz = (g11_quant_pad && R <= kn::kMgVerifyMxf4MaxRows) ? ((R + 63u) & ~63u) : 0u;
         const Status st = kn::mg_nvfp4_prefill_mxf4_quant_rows(cs(), x, R, k, verify_mxf4_terms, dptr<void>(sc.mxf4),
-                                                               sc.mxf4.size, &a->q);
+                                                               sc.mxf4.size, &a->q, 0u, rz);
         if (unsupported(st)) {
             a->q = kn::MgMxf4Rows{};
             return Status::Ok();
@@ -1239,9 +1248,10 @@ struct MuseGlimmerEngine::Impl {
             a->x = x;
             a->R = R;
             a->q = kn::MgMxf4Rows{};
+            const uint32_t rz = (g11_quant_pad && R <= kn::kMgVerifyMxf4MaxRows) ? ((R + 63u) & ~63u) : 0u;
             const Status st = kn::mg_centered_rmsnorm_mxf4_quant_rows(cs(), h, w_norm, R, D, mc.rms_norm_eps,
                                                                       verify_mxf4_terms, dptr<void>(sc.mxf4),
-                                                                      sc.mxf4.size, &a->q, x);
+                                                                      sc.mxf4.size, &a->q, x, rz);
             if (!unsupported(st)) return st;
             a->q = kn::MgMxf4Rows{};
         }
@@ -1641,7 +1651,8 @@ struct MuseGlimmerEngine::Impl {
     // !exact: prefill chunk of R rows at host position pos0 (enqueue_prefill).
     // defer (DFlash-2 verify, exact only): SWA layers keep their step K / V in spec_kv(., si) and do NOT write the
     // rings; run_spec_commit writes the accepted rows afterwards (rows-exact: attention reads the same bits).
-    Status enqueue_layers(uint32_t slot, uint32_t R, bool exact, int32_t pos0, bool defer = false) {
+    Status enqueue_layers(uint32_t slot, uint32_t R, bool exact, int32_t pos0, bool defer = false,
+                          PAct* last_act = nullptr) {
         if (!exact) return enqueue_prefill(slot, R, pos0);
         const cudaStream_t s = cs();
         const kn::MgStepMetaDev* dm = dptr<const kn::MgStepMetaDev>(sc.step);
@@ -1732,11 +1743,13 @@ struct MuseGlimmerEngine::Impl {
             MGE_TRY(verify_act(mgp, Il, R, &ad));
             MGE_TRY(verify_linear(ad, lw.mlp_down, o, odt));
             // AR + post_ff residual + next layer's centered input_layernorm (+ its q | k | v | gate operand ax), or the
-            // final standard norm (x * w; the head reads / quantizes the final-normed sc.x itself).
+            // final standard norm (x * w; when last_act != nullptr on greedy passes, fuse the lm_head quant here).
             const bool       last   = l + 1u == L;
             const BufferView next_w = last ? w->final_norm : w->layers[l + 1u].input_norm;
-            MGE_TRY(allreduce_o_res_norm(R, lw.post_ff_norm, next_w, !last, true, last ? nullptr : &ax,
-                                         !last && qkvg_w4a4_sure(w->layers[l + 1u]), !last && use_w4a16_qkvg(R)));
+            MGE_TRY(allreduce_o_res_norm(R, lw.post_ff_norm, next_w, !last, true, last ? last_act : &ax,
+                                         last ? (last_act != nullptr && w4a4_sure(w->lm_head))
+                                              : qkvg_w4a4_sure(w->layers[l + 1u]),
+                                         !last && use_w4a16_qkvg(R)));
             MGE_TRY(tap_hook(l, R));
         }
         return Status::Ok();
@@ -1744,7 +1757,9 @@ struct MuseGlimmerEngine::Impl {
 
     // Greedy head over final-normed rows [r0, r0 + n) of sc.x (n <= xrows): per-rank argmax records -> sc.am_send
     // ([n] F32 values | [n] I32 global ids); TP = 2 gathers them rank-major into sc.am_recv.
-    Status enqueue_head_greedy(uint32_t r0, uint32_t n) {
+    // pre_q (optional, Wave G11): pre-quantized MXF4 rows produced by the final-layer allreduce_o_res_norm (r0 == 0,
+    // pre_q->R == n), avoiding a standalone verify_act launch before lm_head.
+    Status enqueue_head_greedy(uint32_t r0, uint32_t n, const PAct* pre_q = nullptr) {
         const cudaStream_t s = cs();
         const uint16_t* xr = dptr<const uint16_t>(sc.x, uint64_t(r0) * D * 2u);
         float* vals = dptr<float>(sc.am_send);                            // [n] F32 at byte 0
@@ -1754,14 +1769,18 @@ struct MuseGlimmerEngine::Impl {
         // (GB10 TP = 2: 1.7076 vs 2.0495 ms); NOT bitwise equal to the MMA head of the R > 1 verify rows (file header).
         // fused_lmhead: lm_head W4A16 MMA + argmax in ONE pass (no [n, Vl] F32 logits round trip; sc.logits is NOT
         // written — only Head::Logits passes read it). ids / value bits == mg_argmax_exact(r16 logits). Rows 1..64.
-        // verify_mxf4 (F1): sc.x rows hold the final standard-normed output (x * final_norm); quantize them ONCE and run the
-        // W4A4 lm_head + argmax for EVERY n (R = 1 decode and R = 2..64 verify: lmhead_r1_gemv is off under
-        // verify_mxf4) => rows-exact, G1 for the head. ids / value bits == mg_argmax_exact(W4A4 F32 logits).
-        // Unsupported (lm_head not MXF4-eligible) => the W4A16 paths below.
+        // verify_mxf4 (F1): sc.x rows hold the final standard-normed output (x * final_norm); quantize them ONCE (or
+        // reuse *pre_q fused into the final-layer AR) and run the W4A4 lm_head + argmax for EVERY n (R = 1 decode and
+        // R = 2..64 verify: lmhead_r1_gemv is off under verify_mxf4) => rows-exact, G1 for the head. ids / value bits
+        // == mg_argmax_exact(W4A4 F32 logits). Unsupported (lm_head not MXF4-eligible) => the W4A16 paths below.
         bool done = false;
         if (verify_mxf4 && n <= kTreeRows) {
             PAct ah;
-            MGE_TRY(verify_act(xr, D, n, &ah));
+            if (pre_q != nullptr && r0 == 0u && pre_q->R == n && verify_q_ok(*pre_q, w4(w->lm_head))) {
+                ah = *pre_q;
+            } else {
+                MGE_TRY(verify_act(xr, D, n, &ah));
+            }
             if (verify_q_ok(ah, w4(w->lm_head))) {
                 const Status st = kn::mg_verify_mxf4_lm_head_argmax(s, ah.q, w4(w->lm_head), ids, vals, vlo,
                                                                     dptr<void>(sc.lmhead_ws), sc.lmhead_ws.size);
@@ -1834,8 +1853,10 @@ struct MuseGlimmerEngine::Impl {
     }
 
     Status enqueue_exact(uint32_t slot, uint32_t R, Head head, bool defer = false) {
-        MGE_TRY(enqueue_layers(slot, R, true, 0, defer));
-        if (head == Head::Greedy) return enqueue_head_greedy(0, R);
+        PAct       ah{};
+        const bool fuse_head = (head == Head::Greedy) && g11_head_quant_fuse;
+        MGE_TRY(enqueue_layers(slot, R, true, 0, defer, fuse_head ? &ah : nullptr));
+        if (head == Head::Greedy) return enqueue_head_greedy(0, R, fuse_head ? &ah : nullptr);
         if (head == Head::Logits) return enqueue_head_logits(0, R);
         return Status::Ok();
     }
@@ -1980,6 +2001,7 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(kn::mg_embed_nvfp4_exact(s, ids, w4(w->embed), h, R, 0, true, eps));
         // Same activation / GEMM routing as enqueue_layers (verify_mxf4 => W4A4, rows-exact => tree row r == 1-row call).
         PAct ax;
+        PAct ah{};
         MGE_TRY(qkvg_act_from_norm(h, w->layers[0].input_norm.dev_ptr<const uint16_t>(), x, R, &ax));
         for (uint32_t l = 0; l < L; ++l) {
             const MgLayerWeights& lw   = w->layers[l];
@@ -2036,13 +2058,17 @@ struct MuseGlimmerEngine::Impl {
             PAct ad;
             MGE_TRY(verify_act(mgp, Il, R, &ad));
             MGE_TRY(verify_linear(ad, lw.mlp_down, o, odt));
-            const bool       last   = l + 1u == L;
-            const BufferView next_w = last ? w->final_norm : w->layers[l + 1u].input_norm;
-            MGE_TRY(allreduce_o_res_norm(R, lw.post_ff_norm, next_w, !last, true, last ? nullptr : &ax,
-                                         !last && qkvg_w4a4_sure(w->layers[l + 1u]), !last && use_w4a16_qkvg(R)));
+            const bool       last      = l + 1u == L;
+            const BufferView next_w    = last ? w->final_norm : w->layers[l + 1u].input_norm;
+            const bool       fuse_head = last && g11_head_quant_fuse;
+            MGE_TRY(allreduce_o_res_norm(R, lw.post_ff_norm, next_w, !last, true,
+                                         last ? (fuse_head ? &ah : nullptr) : &ax,
+                                         last ? (fuse_head && w4a4_sure(w->lm_head))
+                                              : qkvg_w4a4_sure(w->layers[l + 1u]),
+                                         !last && use_w4a16_qkvg(R)));
             MGE_TRY(tap_hook(l, R));
         }
-        return enqueue_head_greedy(0, R);
+        return enqueue_head_greedy(0, R, g11_head_quant_fuse ? &ah : nullptr);
     }
 
     // Accepted-path commit (after acceptance; TreeIn carries n_commit / commit_nodes): SWA rings via
@@ -3402,7 +3428,8 @@ struct MuseGlimmerEngine::Impl {
                                 (roce_quant_fuse ? 0x100000u : 0u) | (fp8_ar ? 0x200000u : 0u) |
                                 (hybrid_w4a16_guq ? 0x400000u : 0u) | (comb31_v2 ? 0x800000u : 0u) |
                                 (hybrid_tree_v2 ? 0x1000000u : 0u) | (adaptive_tree32 ? 0x2000000u : 0u) |
-                                (hybrid_w4a16_q_only ? 0x4000000u : 0u);
+                                (hybrid_w4a16_q_only ? 0x4000000u : 0u) | (g11_quant_pad ? 0x8000000u : 0u) |
+                                (g11_head_quant_fuse ? 0x10000000u : 0u);
         const uint32_t mine[kN] = {kTpMagic, V, D, L, mc.num_q_heads, Rmax, chunk_rows, cfg.max_model_len,
                                    static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u) |
                                        (df_graphs ? 0x20000u : 0u) | (w4a16_mma ? 0x40000u : 0u) |
@@ -3429,7 +3456,7 @@ struct MuseGlimmerEngine::Impl {
                                                "verify terms / tree node budget / hybrid_tree / commit_overlap / "
                                                "drafter W4A4 body / head / NVFP4 kp / roce_quant_fuse / fp8_ar / "
                                                "hybrid_w4a16_guq / comb31_v2 / hybrid_tree_v2 / adaptive_tree32 / "
-                                               "hybrid_w4a16_q_only)",
+                                               "hybrid_w4a16_q_only / g11_quant_pad / g11_head_quant_fuse)",
                                                "adaptive32 knobs (STATOR_MG_ADAP_MIN_SPINE / GRAFT_CAP / EXACT_CHAIN / "
                                                "SHARP_CONT)",
                                                "build fingerprint"};
@@ -3799,6 +3826,9 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     //   G8b: q-only hybrid (W4A16 q | k | v | gate, W4A4 BNW 32 gate_up; wins over guq for gate_up). The G2b kill switch
     //   STATOR_NO_MG_HYBRID_W4A16_GUQ disables it too.
     I.hybrid_w4a16_q_only = I.verify_mxf4 && env_flag(kMgHybridW4a16QOnlyEnv) && !env_flag(kMgNoHybridW4a16GuqEnv);
+    //   G11: verify quantizer rows_zero = round_up(R, 64) + last-layer AR quant fused into greedy lm_head.
+    I.g11_quant_pad       = I.verify_mxf4 && !env_flag(kMgNoG11QuantPadEnv);
+    I.g11_head_quant_fuse = I.verify_mxf4 && !env_flag(kMgNoG11HeadQuantFuseEnv);
     //   The R = 1 GEMV head is not the W4A4 head: R = 1 decode must take the same lm_head + argmax as R = 2..64 verify.
     if (I.verify_mxf4) I.lmhead_r1_gemv = false;
     //   commit || ingest: only tree steps overlap (aux stream + events of `ovl`, created here when prefill_overlap did
@@ -3921,7 +3951,7 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      "df_head_screen=%d df_fused_conv=%d tree_attn_mma=%d verify_mxf4=%d verify_mxf4_terms=%u "
                      "hybrid_tree=%d commit_overlap=%d df_mxf4_body=%d df_mxf4_head=%d df_kp_nvfp4=%d "
                      "roce_quant_fuse=%d fp8_ar=%d hybrid_w4a16_guq=%d hybrid_w4a16_q_only=%d comb31_v2=%d "
-                     "hybrid_tree_v2=%d adaptive_tree32=%d%s\n",
+                     "hybrid_tree_v2=%d adaptive_tree32=%d g11_quant_pad=%d g11_head_quant_fuse=%d%s\n",
                      I.rank, I.W, int(I.w4a16_mma), int(I.decode_fused), int(I.fused_lmhead), int(I.lmhead_r1_gemv),
                      int(I.bf16_ar), int(I.mxf4_prefill), I.mxf4_terms, int(I.prefill_fused_quant),
                      int(I.gqa_prefill_attn), int(I.graphs_on), int(I.df_on), int(I.df_graphs), int(I.tree_verify),
@@ -3929,8 +3959,8 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      int(df_fconv), int(I.tree_attn_mma), int(I.verify_mxf4), I.verify_mxf4_terms, int(I.hybrid_tree),
                      int(I.commit_overlap), int(df_mbody), int(df_mhead), int(df_kpq), int(I.roce_quant_fuse),
                      int(I.fp8_ar), int(I.hybrid_w4a16_guq), int(I.hybrid_w4a16_q_only), int(I.comb31_v2),
-                     int(I.hybrid_tree_v2),
-                     int(I.adaptive_tree32), adap_s);
+                     int(I.hybrid_tree_v2), int(I.adaptive_tree32), int(I.g11_quant_pad), int(I.g11_head_quant_fuse),
+                     adap_s);
     }
     *out = std::move(e);
     return Status::Ok();

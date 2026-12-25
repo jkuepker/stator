@@ -779,6 +779,115 @@ void test_guards() {
     report(ok && untouched, "launcher guards: misaligned / mismatched / bad cfg / dtype rejected, nothing written");
 }
 
+void test_quant_1pass_vs_wide() {
+    section("Wave G11: 1-pass mg_df_mxf4_quant (kBPT 1/2/3) vs 2-pass wide (0-bit)");
+    bool     all_ok = true;
+    uint32_t cases  = 0u;
+    for (uint32_t T = 1u; T <= 2u; ++T) {
+        for (uint32_t K : {256u, 2048u, 4096u, 6656u, 8192u, 9984u, 12288u, 16640u}) {
+            for (uint32_t rows : {1u, 7u, 15u, 16u}) {
+                DBuf<uint16_t> x(size_t(16) * K);
+                fill_x(x.p, size_t(rows) * K, 1.2);
+                inject_edge_rows(x.p, rows, K);
+                if (rows > 6u) x.p[size_t(6) * K + 13u] = (rows % 2u) ? 0x7F80u : 0x7FC3u;
+                const uint64_t sb = mg_df_mxf4_scratch_bytes(K, T);
+                DBuf<uint8_t>  sr(sb), sw(sb);
+                std::memset(sr.p, 0xCD, sb);
+                std::memset(sw.p, 0xCD, sb);
+                MgDfMxf4Act ar{}, aw{};
+                if (!st_ok(mg_df_mxf4_quant(g_s, x.p, rows, K, T, sr.p, sb, &ar), "1-pass quant") ||
+                    !st_ok(mg_df_mxf4_quant_wide_for_test(g_s, x.p, rows, K, T, sw.p, sb, &aw), "wide quant") ||
+                    !sync_ok("1-pass vs wide"))
+                    return;
+                all_ok = all_ok && ar.layout == aw.layout && ar.rows == aw.rows && bits_eq(sr.p, sw.p, sb);
+                ++cases;
+            }
+        }
+    }
+    report(all_ok, "1-pass vs 2-pass wide quantizer (%u cases, K 256..16640, rows 1..16, T 1/2, edge/nonfinite): 0-bit ==",
+           cases);
+}
+
+void test_conv0_mxf4_quant() {
+    section("Wave G11: fused mg_df_dyn_conv_side0_mxf4_quant vs unfused dyn_conv(side=0) + mg_df_mxf4_quant");
+    bool     all_ok = true;
+    uint32_t cases  = 0u;
+    for (uint32_t T = 1u; T <= 2u; ++T) {
+        for (uint32_t H : {256u, 2048u, 6656u, 8192u}) {
+            for (uint32_t ck : {1u, 2u}) {
+                for (uint32_t cg : {8u, 16u, 32u, 64u}) {
+                    if (H % cg != 0u) continue;
+                    const uint32_t rows = (cases % 3u == 0u) ? 16u : (cases % 3u == 1u ? 7u : 1u);
+                    const uint32_t G    = H / cg;
+                    const uint32_t kp_n = 2u * ck * G;
+                    DBuf<uint16_t> x(size_t(rows) * H), kp(size_t(rows) * kp_n), base(size_t(2u * ck) * H),
+                        tmp(size_t(rows) * H);
+                    fill_x(x.p, x.n, 1.2);
+                    inject_edge_rows(x.p, rows, H);
+                    if (rows > 6u) x.p[size_t(6) * H + 19u] = (T == 1u) ? 0x7F80u : 0x7FC3u;
+                    fill_x(kp.p, kp.n, 0.3);
+                    fill_x(base.p, base.n, 0.5);
+                    const uint64_t sb = mg_df_mxf4_scratch_bytes(H, T);
+                    DBuf<uint8_t>  s_ref(sb), s_fu(sb);
+                    std::memset(s_ref.p, 0xCD, sb);
+                    std::memset(s_fu.p, 0xCD, sb);
+                    MgDfMxf4Act ar{}, af{};
+                    if (!st_ok(mg_df_dyn_conv_exact(g_s, x.p, DType::BF16, kp.p, base.p, tmp.p, nullptr, rows, H, ck, cg,
+                                                    0u),
+                               "unfused conv0") ||
+                        !st_ok(mg_df_mxf4_quant(g_s, tmp.p, rows, H, T, s_ref.p, sb, &ar), "unfused quant") ||
+                        !st_ok(mg_df_dyn_conv_side0_mxf4_quant(g_s, x.p, kp.p, base.p, rows, H, ck, cg, T, s_fu.p, sb,
+                                                               &af),
+                               "fused conv0+quant") ||
+                        !sync_ok("conv0+quant"))
+                        return;
+                    all_ok = all_ok && ar.layout == af.layout && ar.rows == af.rows && bits_eq(s_ref.p, s_fu.p, sb);
+                    ++cases;
+                }
+            }
+        }
+    }
+    report(all_ok,
+           "mg_df_dyn_conv_side0_mxf4_quant (%u cases, H {256,2048,6656,8192}, ck {1,2}, cg {8,16,32,64}, T {1,2}): "
+           "0-bit == unfused",
+           cases);
+    // Guards (nothing written to scratch on rejection).
+    constexpr uint32_t H = 256u, ck = 2u, cg = 16u, G = H / cg;
+    DBuf<uint16_t>     x(16u * H + 16u), kp(16u * 2u * ck * G), base(2u * ck * H + 16u);
+    const uint64_t     sb = mg_df_mxf4_scratch_bytes(H, 2u);
+    DBuf<uint8_t>      scr(sb + 32u);
+    std::memset(scr.p, 0xA5, scr.bytes());
+    MgDfMxf4Act a{};
+    const bool  gok =
+        mg_df_dyn_conv_side0_mxf4_quant(g_s, x.p, kp.p, base.p, 0u, H, ck, cg, 1u, scr.p, sb, &a).code ==
+            ErrorCode::InvalidArgument &&
+        mg_df_dyn_conv_side0_mxf4_quant(g_s, x.p, kp.p, base.p, 17u, H, ck, cg, 1u, scr.p, sb, &a).code ==
+            ErrorCode::InvalidArgument &&
+        mg_df_dyn_conv_side0_mxf4_quant(g_s, x.p, kp.p, base.p, 4u, H, ck, cg, 3u, scr.p, sb, &a).code ==
+            ErrorCode::InvalidArgument &&
+        mg_df_dyn_conv_side0_mxf4_quant(g_s, x.p, kp.p, base.p, 4u, H, 3u, cg, 1u, scr.p, sb, &a).code ==
+            ErrorCode::Unsupported &&
+        mg_df_dyn_conv_side0_mxf4_quant(g_s, x.p, kp.p, base.p, 4u, 192u, ck, cg, 1u, scr.p, sb, &a).code ==
+            ErrorCode::Unsupported &&
+        mg_df_dyn_conv_side0_mxf4_quant(g_s, x.p, kp.p, base.p, 4u, kMgDfMxf4ConvMaxH + 256u, ck, cg, 1u, scr.p, sb, &a)
+                .code == ErrorCode::Unsupported &&
+        mg_df_dyn_conv_side0_mxf4_quant(g_s, x.p, kp.p, base.p, 4u, H, ck, 0u, 1u, scr.p, sb, &a).code ==
+            ErrorCode::InvalidArgument &&
+        mg_df_dyn_conv_side0_mxf4_quant(g_s, x.p, kp.p, base.p, 4u, H, ck, 12u, 1u, scr.p, sb, &a).code ==
+            ErrorCode::InvalidArgument &&
+        mg_df_dyn_conv_side0_mxf4_quant(g_s, x.p + 1, kp.p, base.p, 4u, H, ck, cg, 1u, scr.p, sb, &a).code ==
+            ErrorCode::Unsupported &&
+        mg_df_dyn_conv_side0_mxf4_quant(g_s, x.p, kp.p, base.p + 1, 4u, H, ck, cg, 1u, scr.p, sb, &a).code ==
+            ErrorCode::Unsupported &&
+        mg_df_dyn_conv_side0_mxf4_quant(g_s, x.p, kp.p, base.p, 4u, H, ck, cg, 2u, scr.p, 64u, &a).code ==
+            ErrorCode::InvalidArgument &&
+        mg_df_dyn_conv_side0_mxf4_quant(g_s, x.p, kp.p, base.p, 4u, H, ck, cg, 1u, scr.p + 8, sb, &a).code ==
+            ErrorCode::InvalidArgument &&
+        sync_ok("conv0 guards") &&
+        std::all_of(scr.p, scr.p + scr.n, [](uint8_t b) { return b == 0xA5u; });
+    report(gok, "mg_df_dyn_conv_side0_mxf4_quant guards: invalid/unsupported args rejected, scratch untouched");
+}
+
 void test_attrs() {
     // Tiling / launch-bounds arithmetic (Wave G2c warp rings; == the .cu static_asserts): n8 body 4 x 4 x 1152 B ->
     // 5 CTAs / SM, n8 pair (SwiGLU) 4 x 3 x 2304 B -> 3, head 4 x (4 x 2304 + 2 x 1088) B -> 2 (all 96 CTAs resident).
@@ -1054,6 +1163,39 @@ void bench(bool head_full) {
             20);
         std::printf("  activation quantizer T%u alone: %8.4f ms / step (30 launches)\n", T, double(tq) / 1e3);
     }
+    // Wave G11: fused side-0 dyn_conv + MXF4 quant vs unfused (10 calls/step: 5 layers x 2 sublayers, R=16, H=6656).
+    {
+        constexpr uint32_t CK = 2u, CG = 16u;
+        GBuf<uint16_t>     cbase(size_t(2u * CK) * H);
+        if (cbase.ok) {
+            dev_fill(cbase.p, cbase.n * 2u, 0x3C, 0x04);
+            for (uint32_t T = 1u; T <= 2u; ++T) {
+                const float tu = time_graph(
+                    [&, T](cudaStream_t s) -> Status {
+                        for (uint32_t i = 0u; i < 2u * L; ++i) {
+                            MgDfMxf4Act a{};
+                            BT(mg_df_dyn_conv_exact(s, xn.p, DType::BF16, kp.p, cbase.p, xc.p, nullptr, R, H, CK, CG, 0u));
+                            BT(mq(s, xc.p, H, T, &a));
+                        }
+                        return Status::Ok();
+                    },
+                    50);
+                const float tf = time_graph(
+                    [&, T](cudaStream_t s) -> Status {
+                        for (uint32_t i = 0u; i < 2u * L; ++i) {
+                            MgDfMxf4Act a{};
+                            BT(mg_df_dyn_conv_side0_mxf4_quant(s, xn.p, kp.p, cbase.p, R, H, CK, CG, T, scr.p,
+                                                               mg_df_mxf4_scratch_bytes(I, 2), &a));
+                        }
+                        return Status::Ok();
+                    },
+                    50);
+                std::printf("  Wave G11 conv0+quant T%u (10x/step, R=16 H=6656): unfused %7.4f ms | fused %7.4f ms "
+                            "(x%.2f, saved %.1f us/step)\n",
+                            T, double(tu) / 1e3, double(tf) / 1e3, double(tu / tf), double(tu - tf));
+            }
+        }
+    }
     // Tile-config sweep (W4A4 T1, forced cfg; recalibrates mg_df_mxf4_auto_cfg). Paired SwiGLU cfg 0 = BN 32.
     std::printf("  cfg sweep W4A4 T1 (5 layers, ms | GB/s):\n");
     for (int op = 0; op < 5; ++op) {
@@ -1256,6 +1398,8 @@ int main(int argc, char** argv) {
     }
     section("weight quantizer / guards / audit");
     test_wquant_device();
+    test_quant_1pass_vs_wide();
+    test_conv0_mxf4_quant();
     test_guards();
     test_attrs();
     test_auto_cfg();

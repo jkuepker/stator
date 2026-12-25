@@ -180,6 +180,51 @@ bool cpu_props(const prop::Config& cfg) {
                          fmt_u("sa", in.sa) + fmt_u("n", in.n);
               }) &&
           all;
+
+    struct PIn {
+        uint32_t rows = 1, rows_zero = 0;
+    };
+    all = prop::check<PIn>(
+              "C3 pad32 CTA packing covers [0, rows_zero) exactly once, leaves [rows_zero, rows_padded) untouched", cfg,
+              [](prop::Rng& r) {
+                  PIn in;
+                  in.rows = r.chance(1, 2) ? uint32_t(r.range(1, 64)) : uint32_t(r.range(1, 512));
+                  const uint32_t rp = mg_nvfp4_prefill_mxf4_layout(in.rows, 64u, 1u).rows_padded;
+                  switch (r.below(5)) {
+                      case 0: in.rows_zero = 0u; break;
+                      case 1: in.rows_zero = in.rows; break;
+                      case 2: in.rows_zero = std::min(rp, (in.rows + 63u) & ~63u); break;
+                      case 3: in.rows_zero = rp; break;
+                      default: in.rows_zero = uint32_t(r.range(in.rows, rp)); break;
+                  }
+                  return in;
+              },
+              [](const PIn& in, std::string* why) {
+                  const uint32_t rp   = mg_nvfp4_prefill_mxf4_layout(in.rows, 64u, 1u).rows_padded;
+                  const uint32_t rz   = in.rows_zero == 0u ? rp : in.rows_zero;
+                  const uint32_t grid = in.rows + (rz - in.rows + kMgMxf4PadRowsPerCta - 1u) / kMgMxf4PadRowsPerCta;
+                  std::vector<uint32_t> hits(rp, 0u);
+                  for (uint32_t cta = 0u; cta < grid; ++cta) {
+                      if (cta < in.rows) {
+                          ++hits[cta];
+                      } else {
+                          const uint32_t first = in.rows + (cta - in.rows) * kMgMxf4PadRowsPerCta;
+                          const uint32_t last  = std::min(first + kMgMxf4PadRowsPerCta, rz);
+                          if (first >= rz) return *why = "empty pad CTA launched", false;
+                          for (uint32_t r = first; r < last; ++r) ++hits[r];
+                      }
+                  }
+                  for (uint32_t r = 0u; r < rp; ++r) {
+                      const uint32_t want = r < rz ? 1u : 0u;
+                      if (hits[r] != want)
+                          return *why = "row " + std::to_string(r) + " hits=" + std::to_string(hits[r]) +
+                                        " want=" + std::to_string(want),
+                                 false;
+                  }
+                  return true;
+              },
+              [](const PIn& in) { return fmt_u("rows", in.rows) + fmt_u("rows_zero", in.rows_zero); }) &&
+          all;
     return all;
 }
 
@@ -757,6 +802,136 @@ bool g_guards(const GIn& in, std::string* why) {
     return true;
 }
 
+// =====================================================================================================================
+// G7 Wave G11: rows_zero + pad32 + 256x3 variant + uint4 zero-fill (0-bit live/padded parity + sentinel untouched)
+// =====================================================================================================================
+struct RzIn {
+    uint64_t seed      = 0;
+    uint32_t R         = 1;
+    uint32_t K         = 64;
+    uint32_t T         = 2;
+    uint32_t rows_zero = 64;
+    uint32_t kind      = 0;  // 0 quant_rows, 1 centered_rmsnorm+quant, 2 swiglu+quant, 3 attn_gate+quant
+};
+std::string show_rz(const RzIn& in) {
+    return fmt_u("seed", in.seed) + fmt_u("R", in.R) + fmt_u("K", in.K) + fmt_u("T", in.T) +
+           fmt_u("rows_zero", in.rows_zero) + fmt_u("kind", in.kind);
+}
+
+bool check_rz_scratch(const uint8_t* s_ref, const uint8_t* s_got, const MgMxf4Layout& l, uint32_t rz, uint8_t sent,
+                      std::string* why) {
+    const uint32_t q_live_bytes = l.terms * (l.k / 2u);
+    const uint32_t sent32       = uint32_t(sent) * 0x01010101u;
+    for (uint32_t r = 0u; r < l.rows_padded; ++r) {
+        const uint8_t* qr = s_ref + l.q_off + uint64_t(r) * l.q_row_bytes;
+        const uint8_t* qg = s_got + l.q_off + uint64_t(r) * l.q_row_bytes;
+        uint32_t       rr = 0u, rg = 0u;
+        std::memcpy(&rr, s_ref + mg_mxf4_r_offset(l, r), 4u);
+        std::memcpy(&rg, s_got + mg_mxf4_r_offset(l, r), 4u);
+        if (r < rz) {
+            if (std::memcmp(qr, qg, q_live_bytes) != 0)
+                return *why = "q mismatch at row " + std::to_string(r), false;
+            if (rr != rg) return *why = "row_scale mismatch at row " + std::to_string(r), false;
+            for (uint32_t kt = 0u; kt < l.nkt; ++kt) {
+                for (uint32_t t = 0u; t < l.terms; ++t) {
+                    uint32_t sr = 0u, sg = 0u;
+                    std::memcpy(&sr, s_ref + mg_mxf4_s_offset(l, r, kt, t), 4u);
+                    std::memcpy(&sg, s_got + mg_mxf4_s_offset(l, r, kt, t), 4u);
+                    if (sr != sg) return *why = "scale mismatch at row " + std::to_string(r), false;
+                }
+            }
+        } else {
+            for (uint32_t b = 0u; b < q_live_bytes; ++b) {
+                if (qg[b] != sent)
+                    return *why = "sentinel overwritten in q at row " + std::to_string(r), false;
+            }
+            if (rg != sent32) return *why = "sentinel overwritten in row_scale at row " + std::to_string(r), false;
+            for (uint32_t kt = 0u; kt < l.nkt; ++kt) {
+                for (uint32_t t = 0u; t < l.terms; ++t) {
+                    uint32_t sg = 0u;
+                    std::memcpy(&sg, s_got + mg_mxf4_s_offset(l, r, kt, t), 4u);
+                    if (sg != sent32)
+                        return *why = "sentinel overwritten in scale at row " + std::to_string(r), false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool g_rows_zero(const RzIn& in, std::string* why) {
+    prop::Rng          r(in.seed);
+    const uint32_t     R = in.R, K = in.K, T = in.T;
+    const MgMxf4Layout l      = mg_nvfp4_prefill_mxf4_layout(R, K, T);
+    const uint32_t     rz     = in.rows_zero == 0u ? l.rows_padded : in.rows_zero;
+    const uint64_t     sbytes = l.total;
+    constexpr uint8_t  kSent  = 0xA5u;
+    HBuf               x, y, w, s_ref, s_rz, s_bad;
+    if (!alloc(uint64_t(R) * K * 2u, &x) || !alloc(uint64_t(R) * K * 2u, &y) || !alloc(uint64_t(K) * 2u, &w) ||
+        !alloc(sbytes, &s_ref) || !alloc(sbytes, &s_rz) || !alloc(sbytes, &s_bad))
+        return *why = "alloc", false;
+    fill_x(r, x.h<uint16_t>(), R, K, K, 2u, 1.5f);
+    fill_x(r, y.h<uint16_t>(), R, K, K, 2u, 1.5f);
+    for (uint32_t i = 0u; i < K; ++i) w.h<uint16_t>()[i] = f2bf(gauss(r) * 0.25f);
+    std::memset(s_ref.h<uint8_t>(), kSent, size_t(sbytes));
+    std::memset(s_rz.h<uint8_t>(), kSent, size_t(sbytes));
+    std::memset(s_bad.h<uint8_t>(), kSent, size_t(sbytes));
+
+    MgMxf4Rows a_ref{}, a_rz{}, a_bad{};
+    if (in.kind == 0u) {
+        if (!ok_or(mg_nvfp4_prefill_mxf4_quant_rows(st(), x.d<const uint16_t>(), R, K, T, s_ref.d<void>(), sbytes,
+                                                    &a_ref, 0u, 0u),
+                   "quant ref", why) ||
+            !ok_or(mg_nvfp4_prefill_mxf4_quant_rows(st(), x.d<const uint16_t>(), R, K, T, s_rz.d<void>(), sbytes,
+                                                    &a_rz, 0u, in.rows_zero),
+                   "quant rz", why))
+            return false;
+        const uint32_t bad_rz = R > 1u ? (R - 1u) : (l.rows_padded + 1u);
+        if (mg_nvfp4_prefill_mxf4_quant_rows(st(), x.d<const uint16_t>(), R, K, T, s_bad.d<void>(), sbytes, &a_bad, 0u,
+                                             bad_rz)
+                .code != ErrorCode::InvalidArgument)
+            return *why = "invalid rows_zero accepted (quant_rows)", false;
+    } else if (in.kind == 1u) {
+        if (!ok_or(mg_centered_rmsnorm_mxf4_quant_rows(st(), x.d<const uint16_t>(), w.d<const uint16_t>(), R, K,
+                                                       kMgRmsEps, T, s_ref.d<void>(), sbytes, &a_ref, nullptr, 0u),
+                   "norm quant ref", why) ||
+            !ok_or(mg_centered_rmsnorm_mxf4_quant_rows(st(), x.d<const uint16_t>(), w.d<const uint16_t>(), R, K,
+                                                       kMgRmsEps, T, s_rz.d<void>(), sbytes, &a_rz, nullptr,
+                                                       in.rows_zero),
+                   "norm quant rz", why))
+            return false;
+        if (mg_centered_rmsnorm_mxf4_quant_rows(st(), x.d<const uint16_t>(), w.d<const uint16_t>(), R, K, kMgRmsEps, T,
+                                                s_bad.d<void>(), sbytes, &a_bad, nullptr, l.rows_padded + 1u)
+                .code != ErrorCode::InvalidArgument)
+            return *why = "invalid rows_zero accepted (norm_quant)", false;
+    } else if (in.kind == 2u) {
+        if (!ok_or(mg_swiglu_mxf4_quant_rows(st(), x.d<const uint16_t>(), y.d<const uint16_t>(), R, K, T,
+                                             s_ref.d<void>(), sbytes, &a_ref, nullptr, 0u),
+                   "swiglu quant ref", why) ||
+            !ok_or(mg_swiglu_mxf4_quant_rows(st(), x.d<const uint16_t>(), y.d<const uint16_t>(), R, K, T,
+                                             s_rz.d<void>(), sbytes, &a_rz, nullptr, in.rows_zero),
+                   "swiglu quant rz", why))
+            return false;
+        if (mg_swiglu_mxf4_quant_rows(st(), x.d<const uint16_t>(), y.d<const uint16_t>(), R, K, T, s_bad.d<void>(),
+                                      sbytes, &a_bad, nullptr, l.rows_padded + 1u)
+                .code != ErrorCode::InvalidArgument)
+            return *why = "invalid rows_zero accepted (swiglu_quant)", false;
+    } else {
+        if (!ok_or(mg_attn_gate_mxf4_quant_rows(st(), x.d<const uint16_t>(), y.d<const uint16_t>(), R, K, T,
+                                                s_ref.d<void>(), sbytes, &a_ref, nullptr, 0u),
+                   "attn_gate quant ref", why) ||
+            !ok_or(mg_attn_gate_mxf4_quant_rows(st(), x.d<const uint16_t>(), y.d<const uint16_t>(), R, K, T,
+                                                s_rz.d<void>(), sbytes, &a_rz, nullptr, in.rows_zero),
+                   "attn_gate quant rz", why))
+            return false;
+    }
+    if (!sync(why)) return false;
+    for (uint64_t b = 0u; b < sbytes; ++b) {
+        if (s_bad.h<uint8_t>()[b] != kSent) return *why = "rejected rows_zero wrote to scratch", false;
+    }
+    return check_rz_scratch(s_ref.h<uint8_t>(), s_rz.h<uint8_t>(), l, rz, kSent, why);
+}
+
 bool gpu_props(const prop::Config& base) {
     prop::Config cfg = base;
     cfg.trials       = std::min<uint32_t>(base.trials, 16u);
@@ -780,6 +955,41 @@ bool gpu_props(const prop::Config& base) {
     all = prop::check<GIn>("G6 guards: invalid argument => error, nothing written", cfg,
                            [](prop::Rng& r) { return gen_shape(r, 1024u); }, g_guards, show_g) &&
           all;
+    prop::Config rz_cfg = base;
+    rz_cfg.trials       = std::min<uint32_t>(base.trials, 32u);
+    all = prop::check<RzIn>(
+              "G7 rows_zero + pad32 + 256x3 variant: [0, rows_zero) 0-bit == ref, [rows_zero, rows_padded) untouched",
+              rz_cfg,
+              [](prop::Rng& r) {
+                  static const uint32_t kR[] = {1u, 2u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u};
+                  static const uint32_t kK[] = {64u, 256u, 2048u, 4096u, 6656u, 8192u, 9984u, 12288u, 16384u};
+                  RzIn in;
+                  in.seed = r.next_u64();
+                  in.R    = r.chance(2, 3) ? pick(r, kR) : uint32_t(r.range(1, 64));
+                  in.K    = pick(r, kK);
+                  in.T    = uint32_t(r.range(1, 2));
+                  in.kind = uint32_t(r.below(4));
+                  if (in.kind == 1u && in.K > kMgMxf4MaxNormK) in.kind = 0u;
+                  const uint32_t rp = mg_nvfp4_prefill_mxf4_layout(in.R, in.K, in.T).rows_padded;
+                  switch (r.below(5)) {
+                      case 0: in.rows_zero = 0u; break;
+                      case 1: in.rows_zero = in.R; break;
+                      case 2: in.rows_zero = std::min(rp, (in.R + 63u) & ~63u); break;
+                      case 3: in.rows_zero = rp; break;
+                      default: in.rows_zero = uint32_t(r.range(in.R, rp)); break;
+                  }
+                  return in;
+              },
+              g_rows_zero, show_rz) &&
+          all;
+    {
+        uint32_t     loc = 99u, regs = 0u, nk = 0u;
+        const Status st_a = mg_prefill_mxf4_kernel_attrs_for_test(&loc, &regs, &nk);
+        const bool   a_ok = st_a.ok() && loc == 0u && nk == kMgMxf4NumKernels && regs <= 128u;
+        std::printf("[prop] %s G8 kernel audit: %u/%u kernels, localSizeBytes=%u, max_regs=%u\n",
+                    a_ok ? "PASS" : "FAIL", nk, kMgMxf4NumKernels, loc, regs);
+        all = all && a_ok;
+    }
     return all;
 }
 

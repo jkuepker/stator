@@ -32,7 +32,7 @@
 //     zero / -0 / subnormal / +-100 / exp-overflow / +-Inf / NaN inputs, plus all 65536 BF16 gate bit patterns.
 //   * GEMM tile-selection audit: auto tile of the MG-1.5 TP=2 shapes x M {1024, 2048, 4096} x T (BM 128 for N >= 2048
 //     asserted on a 48-SM GB10).
-//   * argument guards (nothing written on rejection), kernel resource audit (53 kernels, localSizeBytes == 0).
+//   * argument guards (nothing written on rejection), kernel resource audit (59 kernels, localSizeBytes == 0).
 //   * micro-benchmark (skip with --no-bench): MXF4 T = 1 / T = 2 (quantizer + GEMM) vs mg_nvfp4_gemm_prefill
 //     (dequant + per-call-heuristic cuBLASLt) and mg_nvfp4_prefill_cublaslt_cached on the Muse-Glimmer TP=1 / TP=2
 //     shapes [N, K] = [4096, 6656], [19968, 6656], [9984, 6656], [6656, 19968], [6656, 9984], [6656, 2048] x
@@ -1220,6 +1220,150 @@ void test_guards() {
            touched);
 }
 
+void test_rows_zero_and_256x3() {
+    section("Wave G11: rows_zero + pad32 + 256x3 variant + uint4 zero-fill");
+    constexpr uint8_t  kSent   = 0xA5u;
+    constexpr uint32_t kSent32 = 0xA5A5A5A5u;
+    auto               check_rz = [&](const uint8_t* sr_buf, const uint8_t* sz_buf, const MgMxf4Layout& l, uint32_t rz) {
+        const uint32_t qb = l.terms * (l.k / 2u);
+        for (uint32_t r = 0u; r < l.rows_padded; ++r) {
+            const uint8_t* qr = sr_buf + l.q_off + uint64_t(r) * l.q_row_bytes;
+            const uint8_t* qz = sz_buf + l.q_off + uint64_t(r) * l.q_row_bytes;
+            uint32_t       rr = 0u, rz_s = 0u;
+            std::memcpy(&rr, sr_buf + mg_mxf4_r_offset(l, r), 4u);
+            std::memcpy(&rz_s, sz_buf + mg_mxf4_r_offset(l, r), 4u);
+            if (r < rz) {
+                if (std::memcmp(qr, qz, qb) != 0 || rr != rz_s) return false;
+            } else {
+                for (uint32_t b = 0u; b < qb; ++b)
+                    if (qz[b] != kSent) return false;
+                if (rz_s != kSent32) return false;
+            }
+            for (uint32_t kt = 0u; kt < l.nkt; ++kt) {
+                for (uint32_t t = 0u; t < l.terms; ++t) {
+                    uint32_t sr = 0u, sz = 0u;
+                    std::memcpy(&sr, sr_buf + mg_mxf4_s_offset(l, r, kt, t), 4u);
+                    std::memcpy(&sz, sz_buf + mg_mxf4_s_offset(l, r, kt, t), 4u);
+                    if (r < rz ? (sr != sz) : (sz != kSent32)) return false;
+                }
+            }
+        }
+        return true;
+    };
+    bool     all_ok = true;
+    uint32_t cases  = 0u;
+    for (uint32_t T : {1u, 2u}) {
+        for (uint32_t K : {2048u, 6656u, 9984u, 12288u}) {
+            for (uint32_t R : {1u, 16u, 31u, 32u, 64u}) {
+                const uint32_t     rz = (R + 63u) & ~63u;
+                const MgMxf4Layout l  = mg_nvfp4_prefill_mxf4_layout(R, K, T);
+                DBuf<uint16_t>     x(size_t(R) * K), y(size_t(R) * K), w(K);
+                fill_x(x.p, x.n, 1.5);
+                fill_x(y.p, y.n, 1.5);
+                fill_x(w.p, w.n, 0.25);
+                inject_edge_rows(x.p, R, K, K, true);
+                DBuf<uint8_t> s_ref(l.total), s_rz(l.total);
+                MgMxf4Rows    ar{}, az{};
+                // 1) Plain quant_rows
+                std::memset(s_ref.p, kSent, l.total);
+                std::memset(s_rz.p, kSent, l.total);
+                if (!st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, R, K, T, s_ref.p, l.total, &ar, 0u, 0u),
+                           "quant ref") ||
+                    !st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, R, K, T, s_rz.p, l.total, &az, 0u, rz),
+                           "quant rz") ||
+                    !sync_ok("rows_zero quant"))
+                    return;
+                all_ok = all_ok && check_rz(s_ref.p, s_rz.p, l, rz);
+                // 2) Fused centered_rmsnorm + quant (K <= 8192)
+                if (K <= kMgMxf4MaxNormK) {
+                    std::memset(s_ref.p, kSent, l.total);
+                    std::memset(s_rz.p, kSent, l.total);
+                    if (!st_ok(mg_centered_rmsnorm_mxf4_quant_rows(g_s, x.p, w.p, R, K, kMgRmsEps, T, s_ref.p, l.total,
+                                                                   &ar, nullptr, 0u),
+                               "norm quant ref") ||
+                        !st_ok(mg_centered_rmsnorm_mxf4_quant_rows(g_s, x.p, w.p, R, K, kMgRmsEps, T, s_rz.p, l.total,
+                                                                   &az, nullptr, rz),
+                               "norm quant rz") ||
+                        !sync_ok("rows_zero norm quant"))
+                        return;
+                    all_ok = all_ok && check_rz(s_ref.p, s_rz.p, l, rz);
+                }
+                // 3) Fused SwiGLU + quant (covers 256x3 at K = 9984 / 12288)
+                std::memset(s_ref.p, kSent, l.total);
+                std::memset(s_rz.p, kSent, l.total);
+                if (!st_ok(mg_swiglu_mxf4_quant_rows(g_s, x.p, y.p, R, K, T, s_ref.p, l.total, &ar, nullptr, 0u),
+                           "swiglu quant ref") ||
+                    !st_ok(mg_swiglu_mxf4_quant_rows(g_s, x.p, y.p, R, K, T, s_rz.p, l.total, &az, nullptr, rz),
+                           "swiglu quant rz") ||
+                    !sync_ok("rows_zero swiglu quant"))
+                    return;
+                all_ok = all_ok && check_rz(s_ref.p, s_rz.p, l, rz);
+                ++cases;
+            }
+        }
+    }
+    report(all_ok,
+           "rows_zero=round_up(R, 64) + pad32 + 256x3 (%u cases, quant / norm+quant / swiglu+quant, K "
+           "{2048,6656,9984,12288} x R {1,16,31,32,64} x T {1,2}): [0, 64) 0-bit == ref, [64, 128) sentinel untouched",
+           cases);
+}
+
+void bench_verify_quant_pad() {
+    section("micro-benchmark: verify quantizer rows_zero = 64 vs 128 (R = 32, TP=2 shapes)");
+    constexpr uint32_t R = 32u, Kmax = 9984u;
+    uint16_t*          x   = nullptr;
+    uint8_t*           scr = nullptr;
+    cudaEvent_t        e0 = nullptr, e1 = nullptr;
+    const uint64_t     sb   = mg_nvfp4_prefill_mxf4_scratch_bytes(R, Kmax, 2u);
+    const bool         have = cudaMalloc(reinterpret_cast<void**>(&x), size_t(R) * Kmax * 2u) == cudaSuccess &&
+                      cudaMalloc(reinterpret_cast<void**>(&scr), sb) == cudaSuccess &&
+                      cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess;
+    bool ok = have;
+    if (!have) {
+        std::printf("  SKIP: could not allocate verify quant benchmark buffers\n");
+        return;
+    }
+    std::vector<uint16_t> hx(size_t(R) * Kmax);
+    for (auto& v : hx) v = f2bf(float(g_rng.normal()));
+    ok = cudaMemcpyAsync(x, hx.data(), hx.size() * 2u, cudaMemcpyHostToDevice, g_s) == cudaSuccess &&
+         cudaStreamSynchronize(g_s) == cudaSuccess;
+    auto time_us = [&](int iters, auto&& fn) -> float {
+        for (int i = 0; i < 5 && ok; ++i) ok = fn().ok();
+        float ms = 0.0f;
+        ok       = ok && cudaEventRecord(e0, g_s) == cudaSuccess;
+        for (int i = 0; i < iters && ok; ++i) ok = fn().ok();
+        ok = ok && cudaEventRecord(e1, g_s) == cudaSuccess && cudaEventSynchronize(e1) == cudaSuccess &&
+             cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess;
+        return ok ? ms * 1000.0f / float(iters) : 0.0f;
+    };
+    std::printf("  %-22s %3s %5s %2s | %10s %10s | %7s\n", "shape", "R", "K", "T", "rz=128 us", "rz=64 us", "speedup");
+    struct QCase {
+        uint32_t    K;
+        const char* what;
+    };
+    const QCase qcs[] = {{2048u, "at (QDl, 128x1)"}, {6656u, "x (D, 128x4)"}, {9984u, "mgp (Il, 256x3)"}};
+    for (const QCase& qc : qcs) {
+        for (uint32_t T = 1u; T <= 2u && ok; ++T) {
+            MgMxf4Rows  a{};
+            const float t128 = time_us(200, [&] {
+                return mg_nvfp4_prefill_mxf4_quant_rows(g_s, x, R, qc.K, T, scr, sb, &a, 0u, 128u);
+            });
+            const float t64  = time_us(200, [&] {
+                return mg_nvfp4_prefill_mxf4_quant_rows(g_s, x, R, qc.K, T, scr, sb, &a, 0u, 64u);
+            });
+            if (!ok) break;
+            std::printf("  %-22s %3u %5u %2u | %10.3f %10.3f | %6.2fx\n", qc.what, R, qc.K, T, double(t128),
+                        double(t64), double(t128) / double(t64));
+        }
+    }
+    if (e0 != nullptr) (void)cudaEventDestroy(e0);
+    if (e1 != nullptr) (void)cudaEventDestroy(e1);
+    if (x != nullptr) (void)cudaFree(x);
+    if (scr != nullptr) (void)cudaFree(scr);
+    (void)cudaGetLastError();
+    report(ok, "verify quantizer rows_zero=64 vs 128 micro-benchmark ran");
+}
+
 void test_attrs() {
     uint32_t     loc = 0, regs = 0, n = 0;
     const Status st  = mg_prefill_mxf4_kernel_attrs_for_test(&loc, &regs, &n);
@@ -1468,10 +1612,12 @@ int main(int argc, char** argv) {
     if (lt != nullptr) test_cublaslt_cached(lt);
 
     test_guards();
+    test_rows_zero_and_256x3();
     section("resource audit");
     test_attrs();
     if (do_bench && lt != nullptr) bench(lt);
     if (do_bench) bench_glu();
+    if (do_bench) bench_verify_quant_pad();
     if (lt != nullptr) (void)cublasLtDestroy(lt);
 
     (void)cudaStreamDestroy(g_s);

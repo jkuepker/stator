@@ -114,6 +114,7 @@ struct MgxQuantParams {
     uint64_t        s_kt;       // words (= T * rows_padded)
     uint32_t        ldx;
     uint32_t        rows;
+    uint32_t        rows_zero;  // padded rows [rows, rows_zero) are zero-filled
     uint32_t        k;
 };
 
@@ -357,22 +358,28 @@ __device__ __forceinline__ void mgx_wait() {
 // =====================================================================================================================
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 // Padded row (row >= rows; block-uniform caller branch, no barrier): exact zeros (q = 0, scale words 0, s_row +0).
+// Vectorized to 16 B uint4 stores (q is 16 B aligned, q_row % 16 == 0, k % 64 == 0 => exact (kTerms * k) >> 5 uint4s).
 template <uint32_t kTerms>
 __device__ __forceinline__ void mgx_quant_zero_row(MgxQuantParams p, uint32_t row, uint32_t tid, uint32_t nthr) {
-    const uint32_t nblk = p.k >> 4;  // multiple of 4
+    const uint32_t nq16 = (kTerms * p.k) >> 5;
     const uint32_t nkt  = p.k >> 6;
     const uint32_t slot = mgx_slot(row);
-    uint8_t* const qrow = p.q + uint64_t(row) * p.q_row;
-    for (uint32_t b = tid; b < nblk; b += nthr) {
-#pragma unroll
-        for (uint32_t t = 0u; t < kTerms; ++t)
-            *reinterpret_cast<uint2*>(qrow + (uint64_t(b >> 2) * kTerms + t) * 32u + (b & 3u) * 8u) = make_uint2(0u, 0u);
-    }
+    uint4* const   q16  = reinterpret_cast<uint4*>(p.q + uint64_t(row) * p.q_row);
+    const uint4    z4   = make_uint4(0u, 0u, 0u, 0u);
+    for (uint32_t i = tid; i < nq16; i += nthr) q16[i] = z4;
     for (uint32_t j = tid; j < nkt; j += nthr) {
 #pragma unroll
         for (uint32_t t = 0u; t < kTerms; ++t) p.s[uint64_t(j) * p.s_kt + t * p.s_term + slot] = 0u;
     }
     if (tid == 0u) p.row_scale[row] = 0.0f;
+}
+
+// Packed padded-row CTA (cta_row >= p.rows): zero-fills up to kMgMxf4PadRowsPerCta (32) padded rows in [p.rows, p.rows_zero).
+template <uint32_t kTerms>
+__device__ __forceinline__ void mgx_quant_zero_rows(MgxQuantParams p, uint32_t cta_row, uint32_t tid, uint32_t nthr) {
+    const uint32_t first = p.rows + (cta_row - p.rows) * kMgMxf4PadRowsPerCta;
+    const uint32_t last  = mgx_minu(first + kMgMxf4PadRowsPerCta, p.rows_zero);
+    for (uint32_t r = first; r < last; ++r) mgx_quant_zero_row<kTerms>(p, r, tid, nthr);
 }
 
 // |BF16| max bits of one 16-element block held as 8 packed BF16 pairs.
@@ -466,7 +473,7 @@ __global__ void mg_nvfp4_mxf4_quant_kernel(MgxQuantParams p) {
     const uint32_t row  = blockIdx.x;
     const uint32_t nblk = p.k >> 4;  // multiple of 4
     if (row >= p.rows) {
-        mgx_quant_zero_row<kTerms>(p, row, tid, kThreads);  // padded row: block-uniform branch, no barrier below
+        mgx_quant_zero_rows<kTerms>(p, row, tid, kThreads);  // padded rows: block-uniform branch, no barrier below
         return;
     }
 
@@ -512,7 +519,7 @@ __global__ void mg_nvfp4_mxf4_quant_wide_kernel(MgxQuantParams p) {
     const uint32_t row  = blockIdx.x;
     const uint32_t nblk = p.k >> 4;  // multiple of 4
     if (row >= p.rows) {
-        mgx_quant_zero_row<kTerms>(p, row, tid, kThreads);
+        mgx_quant_zero_rows<kTerms>(p, row, tid, kThreads);
         return;
     }
     const uint16_t* const xrow = p.x + uint64_t(row) * p.ldx;
@@ -644,7 +651,7 @@ __global__ void mg_nvfp4_mxf4_norm_quant_kernel(MgxNormQuantParams p) {
     const uint32_t dim  = p.q.k;
     const uint32_t nblk = dim >> 4;
     if (row >= p.q.rows) {
-        mgx_quant_zero_row<kTerms>(p.q, row, tid, kThreads);  // block-uniform, before any barrier
+        mgx_quant_zero_rows<kTerms>(p.q, row, tid, kThreads);  // block-uniform, before any barrier
         return;
     }
     const uint64_t base = uint64_t(row) * dim;
@@ -687,7 +694,7 @@ __global__ void mg_nvfp4_mxf4_res_norm_quant_kernel(MgxNormQuantParams p) {
     const uint32_t dim  = p.q.k;
     const uint32_t nblk = dim >> 4;
     if (row >= p.q.rows) {
-        mgx_quant_zero_row<kTerms>(p.q, row, tid, kThreads);  // never touches h / x_out
+        mgx_quant_zero_rows<kTerms>(p.q, row, tid, kThreads);  // never touches h / x_out
         return;
     }
     const uint64_t base = uint64_t(row) * dim;
@@ -773,7 +780,7 @@ __global__ void mg_nvfp4_mxf4_glu_quant_kernel(MgxGluQuantParams p) {
     const uint32_t row  = blockIdx.x;
     const uint32_t nblk = p.q.k >> 4;  // multiple of 4
     if (row >= p.q.rows) {
-        mgx_quant_zero_row<kTerms>(p.q, row, tid, kThreads);  // padded row: never touches out; no barrier below
+        mgx_quant_zero_rows<kTerms>(p.q, row, tid, kThreads);  // padded rows: never touches out; no barrier below
         return;
     }
 
@@ -1189,12 +1196,19 @@ bool device_info(int* cc, int* sms, int* dev_out) noexcept {
 }
 
 // ---- Quantizer ------------------------------------------------------------------------------------------------------
-// Variant by block count: 0 (128, 1) <= 128 blocks, 1 (128, 2) <= 256, 2 (128, 4) <= 512, 3 (256, 4) <= 1024,
-// 4 (512, 3) <= 1536 (k <= kMgMxf4MaxRegK), 5 = the looping wide kernel (k <= kMgMxf4MaxK).
+// Variant by block count: 0 (128, 1) <= 128 blocks, 1 (128, 2) <= 256, 2 (128, 4) <= 512, 3 (256, 3) <= 768
+// (Il = 9984 => 624 blocks: zero dead 4th block, 24 regs instead of 32), 4 (256, 4) <= 1024, 5 (512, 3) <= 1536
+// (k <= kMgMxf4MaxRegK), 6 = the looping wide kernel (k <= kMgMxf4MaxK).
 static_assert(512u * 3u * 16u == kMgMxf4MaxRegK, "largest register-resident quantizer variant covers kMgMxf4MaxRegK");
 uint32_t quant_variant(uint32_t k) noexcept {
     const uint32_t nblk = k / 16u;
-    return nblk <= 128u ? 0u : nblk <= 256u ? 1u : nblk <= 512u ? 2u : nblk <= 1024u ? 3u : nblk <= 1536u ? 4u : 5u;
+    return nblk <= 128u ? 0u : nblk <= 256u ? 1u : nblk <= 512u ? 2u : nblk <= 768u ? 3u : nblk <= 1024u ? 4u
+                                                                                         : nblk <= 1536u ? 5u
+                                                                                                         : 6u;
+}
+
+uint32_t quant_grid(uint32_t rows, uint32_t rz) noexcept {
+    return rows + (rz - rows + kMgMxf4PadRowsPerCta - 1u) / kMgMxf4PadRowsPerCta;
 }
 
 template <uint32_t kTerms>
@@ -1204,8 +1218,9 @@ void enqueue_quant_t(cudaStream_t st, const MgxQuantParams& p, uint32_t variant,
         case 0u: mg_nvfp4_mxf4_quant_kernel<kTerms, 128u, 1u><<<g, dim3(128u), 0, st>>>(p); break;
         case 1u: mg_nvfp4_mxf4_quant_kernel<kTerms, 128u, 2u><<<g, dim3(128u), 0, st>>>(p); break;
         case 2u: mg_nvfp4_mxf4_quant_kernel<kTerms, 128u, 4u><<<g, dim3(128u), 0, st>>>(p); break;
-        case 3u: mg_nvfp4_mxf4_quant_kernel<kTerms, 256u, 4u><<<g, dim3(256u), 0, st>>>(p); break;
-        case 4u: mg_nvfp4_mxf4_quant_kernel<kTerms, 512u, 3u><<<g, dim3(512u), 0, st>>>(p); break;
+        case 3u: mg_nvfp4_mxf4_quant_kernel<kTerms, 256u, 3u><<<g, dim3(256u), 0, st>>>(p); break;
+        case 4u: mg_nvfp4_mxf4_quant_kernel<kTerms, 256u, 4u><<<g, dim3(256u), 0, st>>>(p); break;
+        case 5u: mg_nvfp4_mxf4_quant_kernel<kTerms, 512u, 3u><<<g, dim3(512u), 0, st>>>(p); break;
         default: mg_nvfp4_mxf4_quant_wide_kernel<kTerms><<<g, dim3(256u), 0, st>>>(p); break;
     }
 }
@@ -1229,10 +1244,11 @@ void enqueue_norm_quant_t(cudaStream_t st, const MgxNormQuantParams& p, bool res
 Status launch_norm_quant(const char* fn, cudaStream_t stream, bool res, const void* x, DType x_dtype,
                          const uint16_t* w, uint16_t* h, const uint16_t* next_w, float eps, float next_eps,
                          bool centered, uint32_t rows, uint32_t k, uint32_t terms, void* scratch,
-                         uint64_t scratch_bytes, MgMxf4Rows* out, uint16_t* x_out) {
+                         uint64_t scratch_bytes, MgMxf4Rows* out, uint16_t* x_out, uint32_t rows_zero) {
     if (out == nullptr) return bad(fn, "null out");
     if (terms != 1u && terms != 2u) return bad(fn, "terms must be 1 or 2");
     if (rows == 0u) {
+        if (rows_zero != 0u) return bad(fn, "rows_zero must be 0 when rows == 0");
         *out = MgMxf4Rows{static_cast<const uint8_t*>(scratch), mg_nvfp4_prefill_mxf4_layout(0u, k, terms)};
         return Status::Ok();
     }
@@ -1243,6 +1259,9 @@ Status launch_norm_quant(const char* fn, cudaStream_t stream, bool res, const vo
     if (!mg_mxf4_norm_quant_k_ok(k)) return unsupported(fn, "needs 64 <= k <= kMgMxf4MaxNormK (8192), k % 64 == 0");
     const uint32_t     xes = x_dtype == DType::F32 ? 4u : 2u;
     const MgMxf4Layout l   = mg_nvfp4_prefill_mxf4_layout(rows, k, terms);
+    if (rows_zero != 0u && (rows_zero < rows || rows_zero > l.rows_padded))
+        return bad(fn, "rows_zero must be 0 or in [rows, rows_padded]");
+    const uint32_t rz = rows_zero == 0u ? l.rows_padded : rows_zero;
     if (!aligned(scratch, 16u)) return bad(fn, "scratch must be 16-byte aligned");
     if (scratch_bytes < l.total) return bad(fn, "scratch_bytes < mg_nvfp4_prefill_mxf4_layout(rows, k, terms).total");
     if (!aligned(x, 4u) || (h != nullptr && !aligned(h, 4u))) return bad(fn, "x / h_inout must be 4-byte aligned");
@@ -1265,6 +1284,7 @@ Status launch_norm_quant(const char* fn, cudaStream_t stream, bool res, const vo
     p.q.s_kt      = l.s_kt_bytes / 4u;
     p.q.ldx       = k;
     p.q.rows      = rows;
+    p.q.rows_zero = rz;
     p.q.k         = k;
     p.x           = x;
     p.w           = w;
@@ -1275,15 +1295,16 @@ Status launch_norm_quant(const char* fn, cudaStream_t stream, bool res, const vo
     p.next_eps    = next_eps;
     p.x_f32       = x_dtype == DType::F32 ? 1u : 0u;
     p.centered    = centered ? 1u : 0u;
-    if (terms == 1u) enqueue_norm_quant_t<1u>(stream, p, res, l.rows_padded);
-    else enqueue_norm_quant_t<2u>(stream, p, res, l.rows_padded);
+    const uint32_t grid = quant_grid(rows, rz);
+    if (terms == 1u) enqueue_norm_quant_t<1u>(stream, p, res, grid);
+    else enqueue_norm_quant_t<2u>(stream, p, res, grid);
     if (Status st = launch_status(fn); !st.ok()) return st;
     *out = MgMxf4Rows{base, l};
     return Status::Ok();
 }
 
 // Fused gate + quant (A''): the SAME (threads, blocks / thread) variant quant_variant(k) picks for the plain quantizer
-// (0..4; k <= kMgMxf4MaxRegK is validated before, so the looping wide variant 5 never applies).
+// (0..5; k <= kMgMxf4MaxRegK is validated before, so the looping wide variant 6 never applies).
 template <uint32_t kOp, uint32_t kTerms>
 void enqueue_glu_quant_t(cudaStream_t st, const MgxGluQuantParams& p, uint32_t variant, uint32_t grid) {
     const dim3 g(grid);
@@ -1291,7 +1312,8 @@ void enqueue_glu_quant_t(cudaStream_t st, const MgxGluQuantParams& p, uint32_t v
         case 0u: mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 128u, 1u><<<g, dim3(128u), 0, st>>>(p); break;
         case 1u: mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 128u, 2u><<<g, dim3(128u), 0, st>>>(p); break;
         case 2u: mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 128u, 4u><<<g, dim3(128u), 0, st>>>(p); break;
-        case 3u: mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 256u, 4u><<<g, dim3(256u), 0, st>>>(p); break;
+        case 3u: mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 256u, 3u><<<g, dim3(256u), 0, st>>>(p); break;
+        case 4u: mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 256u, 4u><<<g, dim3(256u), 0, st>>>(p); break;
         default: mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 512u, 3u><<<g, dim3(512u), 0, st>>>(p); break;
     }
 }
@@ -1299,10 +1321,11 @@ void enqueue_glu_quant_t(cudaStream_t st, const MgxGluQuantParams& p, uint32_t v
 // Shared host validation + launch of (A''). Nothing is enqueued on rejection.
 Status launch_glu_quant(const char* fn, uint32_t op, cudaStream_t stream, const uint16_t* a, const uint16_t* b,
                         uint32_t rows, uint32_t k, uint32_t terms, void* scratch, uint64_t scratch_bytes,
-                        MgMxf4Rows* out, uint16_t* bf16_out) {
+                        MgMxf4Rows* out, uint16_t* bf16_out, uint32_t rows_zero) {
     if (out == nullptr) return bad(fn, "null out");
     if (terms != 1u && terms != 2u) return bad(fn, "terms must be 1 or 2");
     if (rows == 0u) {
+        if (rows_zero != 0u) return bad(fn, "rows_zero must be 0 when rows == 0");
         *out = MgMxf4Rows{static_cast<const uint8_t*>(scratch), mg_nvfp4_prefill_mxf4_layout(0u, k, terms)};
         return Status::Ok();
     }
@@ -1311,6 +1334,9 @@ Status launch_glu_quant(const char* fn, uint32_t op, cudaStream_t stream, const 
     if (!mg_mxf4_glu_quant_k_ok(k)) return unsupported(fn, "needs 64 <= k <= kMgMxf4MaxRegK (24576), k % 64 == 0");
     if (!aligned(a, 16u) || !aligned(b, 16u)) return unsupported(fn, "inputs must be 16-byte aligned");
     const MgMxf4Layout l = mg_nvfp4_prefill_mxf4_layout(rows, k, terms);
+    if (rows_zero != 0u && (rows_zero < rows || rows_zero > l.rows_padded))
+        return bad(fn, "rows_zero must be 0 or in [rows, rows_padded]");
+    const uint32_t rz = rows_zero == 0u ? l.rows_padded : rows_zero;
     if (!aligned(scratch, 16u)) return bad(fn, "scratch must be 16-byte aligned");
     if (scratch_bytes < l.total) return bad(fn, "scratch_bytes < mg_nvfp4_prefill_mxf4_layout(rows, k, terms).total");
     if (bf16_out != nullptr && !aligned(bf16_out, 16u)) return bad(fn, "bf16_out must be 16-byte aligned");
@@ -1333,17 +1359,19 @@ Status launch_glu_quant(const char* fn, uint32_t op, cudaStream_t stream, const 
     p.q.s_kt      = l.s_kt_bytes / 4u;
     p.q.ldx       = k;
     p.q.rows      = rows;
+    p.q.rows_zero = rz;
     p.q.k         = k;
     p.a           = a;
     p.b           = b;
     p.out         = bf16_out;
     const uint32_t variant = quant_variant(k);
+    const uint32_t grid    = quant_grid(rows, rz);
     if (op == kGluSwiglu) {
-        if (terms == 1u) enqueue_glu_quant_t<kGluSwiglu, 1u>(stream, p, variant, l.rows_padded);
-        else enqueue_glu_quant_t<kGluSwiglu, 2u>(stream, p, variant, l.rows_padded);
+        if (terms == 1u) enqueue_glu_quant_t<kGluSwiglu, 1u>(stream, p, variant, grid);
+        else enqueue_glu_quant_t<kGluSwiglu, 2u>(stream, p, variant, grid);
     } else {
-        if (terms == 1u) enqueue_glu_quant_t<kGluAttnGate, 1u>(stream, p, variant, l.rows_padded);
-        else enqueue_glu_quant_t<kGluAttnGate, 2u>(stream, p, variant, l.rows_padded);
+        if (terms == 1u) enqueue_glu_quant_t<kGluAttnGate, 1u>(stream, p, variant, grid);
+        else enqueue_glu_quant_t<kGluAttnGate, 2u>(stream, p, variant, grid);
     }
     if (Status st = launch_status(fn); !st.ok()) return st;
     *out = MgMxf4Rows{base, l};
@@ -1628,6 +1656,7 @@ void probe_quant(AttrAcc* a) {
     probe(mg_nvfp4_mxf4_quant_kernel<kTerms, 128u, 1u>, "mg_nvfp4_mxf4_quant_kernel<128x1>", a);
     probe(mg_nvfp4_mxf4_quant_kernel<kTerms, 128u, 2u>, "mg_nvfp4_mxf4_quant_kernel<128x2>", a);
     probe(mg_nvfp4_mxf4_quant_kernel<kTerms, 128u, 4u>, "mg_nvfp4_mxf4_quant_kernel<128x4>", a);
+    probe(mg_nvfp4_mxf4_quant_kernel<kTerms, 256u, 3u>, "mg_nvfp4_mxf4_quant_kernel<256x3>", a);
     probe(mg_nvfp4_mxf4_quant_kernel<kTerms, 256u, 4u>, "mg_nvfp4_mxf4_quant_kernel<256x4>", a);
     probe(mg_nvfp4_mxf4_quant_kernel<kTerms, 512u, 3u>, "mg_nvfp4_mxf4_quant_kernel<512x3>", a);
     probe(mg_nvfp4_mxf4_quant_wide_kernel<kTerms>, "mg_nvfp4_mxf4_quant_wide_kernel", a);
@@ -1641,6 +1670,7 @@ void probe_glu(AttrAcc* a) {
     probe(mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 128u, 1u>, "mg_nvfp4_mxf4_glu_quant_kernel<128x1>", a);
     probe(mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 128u, 2u>, "mg_nvfp4_mxf4_glu_quant_kernel<128x2>", a);
     probe(mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 128u, 4u>, "mg_nvfp4_mxf4_glu_quant_kernel<128x4>", a);
+    probe(mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 256u, 3u>, "mg_nvfp4_mxf4_glu_quant_kernel<256x3>", a);
     probe(mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 256u, 4u>, "mg_nvfp4_mxf4_glu_quant_kernel<256x4>", a);
     probe(mg_nvfp4_mxf4_glu_quant_kernel<kOp, kTerms, 512u, 3u>, "mg_nvfp4_mxf4_glu_quant_kernel<512x3>", a);
 }
@@ -1674,12 +1704,13 @@ bool mg_nvfp4_prefill_mxf4_device_ok() noexcept {
 
 Status mg_nvfp4_prefill_mxf4_quant_rows(cudaStream_t stream, const uint16_t* x_bf16, uint32_t rows, uint32_t k,
                                         uint32_t terms, void* scratch, uint64_t scratch_bytes, MgMxf4Rows* out,
-                                        uint32_t ldx) {
+                                        uint32_t ldx, uint32_t rows_zero) {
     using namespace mxf4_impl;
     constexpr const char* fn = "mg_nvfp4_prefill_mxf4_quant_rows";
     if (out == nullptr) return bad(fn, "null out");
     if (terms != 1u && terms != 2u) return bad(fn, "terms must be 1 or 2");
     if (rows == 0u) {
+        if (rows_zero != 0u) return bad(fn, "rows_zero must be 0 when rows == 0");
         *out = MgMxf4Rows{static_cast<const uint8_t*>(scratch), mg_nvfp4_prefill_mxf4_layout(0u, k, terms)};
         return Status::Ok();
     }
@@ -1689,6 +1720,9 @@ Status mg_nvfp4_prefill_mxf4_quant_rows(cudaStream_t stream, const uint16_t* x_b
         return unsupported(fn, "needs 64 <= k <= kMgMxf4MaxK, k % 64 == 0, 16-byte aligned x, ldx >= k, ldx % 8 == 0");
     const uint32_t     lx = ldx == 0u ? k : ldx;
     const MgMxf4Layout l  = mg_nvfp4_prefill_mxf4_layout(rows, k, terms);
+    if (rows_zero != 0u && (rows_zero < rows || rows_zero > l.rows_padded))
+        return bad(fn, "rows_zero must be 0 or in [rows, rows_padded]");
+    const uint32_t rz = rows_zero == 0u ? l.rows_padded : rows_zero;
     if (!aligned(scratch, 16u)) return bad(fn, "scratch must be 16-byte aligned");
     if (scratch_bytes < l.total) return bad(fn, "scratch_bytes < mg_nvfp4_prefill_mxf4_layout(rows, k, terms).total");
     if (overlap(x_bf16, span_bytes(rows, lx, k, 2u), scratch, l.total)) return bad(fn, "x overlaps scratch");
@@ -1705,10 +1739,12 @@ Status mg_nvfp4_prefill_mxf4_quant_rows(cudaStream_t stream, const uint16_t* x_b
     p.s_kt      = l.s_kt_bytes / 4u;
     p.ldx       = lx;
     p.rows      = rows;
+    p.rows_zero = rz;
     p.k         = k;
     const uint32_t variant = quant_variant(k);
-    if (terms == 1u) enqueue_quant_t<1u>(stream, p, variant, l.rows_padded);
-    else enqueue_quant_t<2u>(stream, p, variant, l.rows_padded);
+    const uint32_t grid    = quant_grid(rows, rz);
+    if (terms == 1u) enqueue_quant_t<1u>(stream, p, variant, grid);
+    else enqueue_quant_t<2u>(stream, p, variant, grid);
     if (Status st = launch_status(fn); !st.ok()) return st;
     *out = MgMxf4Rows{base, l};
     return Status::Ok();
@@ -1716,34 +1752,35 @@ Status mg_nvfp4_prefill_mxf4_quant_rows(cudaStream_t stream, const uint16_t* x_b
 
 Status mg_rmsnorm_mxf4_quant_rows(cudaStream_t stream, const void* x, DType x_dtype, const uint16_t* w_bf16, float eps,
                                   bool centered, uint32_t rows, uint32_t k, uint32_t terms, void* scratch,
-                                  uint64_t scratch_bytes, MgMxf4Rows* out, uint16_t* x_bf16_out) {
+                                  uint64_t scratch_bytes, MgMxf4Rows* out, uint16_t* x_bf16_out, uint32_t rows_zero) {
     return mxf4_impl::launch_norm_quant("mg_rmsnorm_mxf4_quant_rows", stream, false, x, x_dtype, w_bf16, nullptr,
                                         nullptr, eps, eps, centered, rows, k, terms, scratch, scratch_bytes, out,
-                                        x_bf16_out);
+                                        x_bf16_out, rows_zero);
 }
 
 Status mg_post_norm_res_add_norm_mxf4_quant_rows(cudaStream_t stream, const void* o, DType o_dtype,
                                                  const uint16_t* post_w_bf16, uint16_t* h_inout_bf16,
                                                  const uint16_t* next_w_bf16, uint32_t rows, uint32_t k, float post_eps,
                                                  float next_eps, bool next_centered, uint32_t terms, void* scratch,
-                                                 uint64_t scratch_bytes, MgMxf4Rows* out, uint16_t* x_bf16_out) {
+                                                 uint64_t scratch_bytes, MgMxf4Rows* out, uint16_t* x_bf16_out,
+                                                 uint32_t rows_zero) {
     return mxf4_impl::launch_norm_quant("mg_post_norm_res_add_norm_mxf4_quant_rows", stream, true, o, o_dtype,
                                         post_w_bf16, h_inout_bf16, next_w_bf16, post_eps, next_eps, next_centered, rows,
-                                        k, terms, scratch, scratch_bytes, out, x_bf16_out);
+                                        k, terms, scratch, scratch_bytes, out, x_bf16_out, rows_zero);
 }
 
 Status mg_swiglu_mxf4_quant_rows(cudaStream_t stream, const uint16_t* gate_bf16, const uint16_t* up_bf16, uint32_t rows,
                                  uint32_t k, uint32_t terms, void* scratch, uint64_t scratch_bytes, MgMxf4Rows* out,
-                                 uint16_t* bf16_out) {
+                                 uint16_t* bf16_out, uint32_t rows_zero) {
     return mxf4_impl::launch_glu_quant("mg_swiglu_mxf4_quant_rows", mxf4_impl::kGluSwiglu, stream, gate_bf16, up_bf16,
-                                       rows, k, terms, scratch, scratch_bytes, out, bf16_out);
+                                       rows, k, terms, scratch, scratch_bytes, out, bf16_out, rows_zero);
 }
 
 Status mg_attn_gate_mxf4_quant_rows(cudaStream_t stream, const uint16_t* attn_bf16, const uint16_t* g_bf16,
                                     uint32_t rows, uint32_t k, uint32_t terms, void* scratch, uint64_t scratch_bytes,
-                                    MgMxf4Rows* out, uint16_t* bf16_out) {
+                                    MgMxf4Rows* out, uint16_t* bf16_out, uint32_t rows_zero) {
     return mxf4_impl::launch_glu_quant("mg_attn_gate_mxf4_quant_rows", mxf4_impl::kGluAttnGate, stream, attn_bf16,
-                                       g_bf16, rows, k, terms, scratch, scratch_bytes, out, bf16_out);
+                                       g_bf16, rows, k, terms, scratch, scratch_bytes, out, bf16_out, rows_zero);
 }
 
 Status mg_nvfp4_prefill_mxf4_gemm(cudaStream_t stream, const MgMxf4Rows& a, const MgNvfp4Weight& w, void* out,
