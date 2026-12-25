@@ -480,12 +480,12 @@ void test_pure_helpers() {
 
         ::setenv("STATOR_NO_ROCE_G11_STAGE_CAP", "1", 1);
         CHECK(roce::roce_bf16_stage_max_ctas_from_env() == roce::kRoceMaxCtas);
-        ::setenv("STATOR_ROCE_BF16_STAGE_MAX_CTAS", "4", 1);
+        ::setenv("STATOR_ROCE_BF16_STAGE_MAX_CTAS", "6", 1);
         CHECK(roce::roce_bf16_stage_max_ctas_from_env() == roce::kRoceMaxCtas);  // rollback takes precedence
         ::setenv("STATOR_NO_ROCE_G11_STAGE_CAP", "0", 1);
-        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == 4u);
+        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == 6u);
         ::setenv("STATOR_NO_ROCE_G11_STAGE_CAP", "", 1);
-        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == 4u);
+        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == 6u);
 
         const uint32_t valid_caps[] = {1u, 2u, 4u, 6u, 8u, 13u, 48u};
         for (const uint32_t c : valid_caps) {
