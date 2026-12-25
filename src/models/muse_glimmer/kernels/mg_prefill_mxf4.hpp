@@ -413,10 +413,10 @@ Status mg_nvfp4_prefill_cublaslt_cached(cudaStream_t stream, void* cublaslt_hand
 void mg_nvfp4_prefill_cublaslt_cache_stats(uint64_t* hits, uint64_t* misses, uint64_t* entries) noexcept;
 
 // Test-only resource audit over every instantiated kernel of mg_prefill_mxf4.cu (2 x 6 register-resident quantizers +
-// 2 wide quantizers + 3 x 2 x 2 GEMMs (kGKt=1) + 4 x 2 GEMMs (kGKt=2) + 3 x 2 qkvg + 3 x 2 gate_up_swiglu +
-// 1 dequant + 2 x 2 x 2 fused norm + quant + 2 ops x 2 T x 6 fused gate + quant = 79):
+// 2 wide quantizers + 3 x 2 x 2 GEMMs (kGKt=1) + 4 x 2 GEMMs (kGKt=2) + 3 x 2 qkvg + 2 x 2 gate_up_swiglu +
+// 1 dequant + 2 x 2 x 2 fused norm + quant + 2 ops x 2 T x 6 fused gate + quant = 77):
 // max localSizeBytes (must be 0), max numRegs, number of kernels inspected.
-inline constexpr uint32_t kMgMxf4NumKernels = 79;
+inline constexpr uint32_t kMgMxf4NumKernels = 77;
 Status mg_prefill_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
 
 }  // namespace stator::muse_glimmer::kernels

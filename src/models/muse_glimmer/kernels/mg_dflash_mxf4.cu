@@ -700,7 +700,7 @@ __global__ void mg_df_dyn_conv_side1_rmsnorm_mxf4_quant_kernel(DfxConv1QuantPara
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
     static_assert(2u * 16u * kQThreads == kMgDfMxf4ConvMaxH, "2 blocks per thread cover H <= 8192");
-    constexpr uint32_t kConvBatch = 16u;
+    constexpr uint32_t kConvBatch = 8u;
     constexpr uint32_t kConvSlots = kMgDfMxf4ConvMaxH / kQThreads;  // 32
     __shared__ uint16_t sm_bf16[kMgDfMxf4ConvMaxH];                 // 16 KiB: hb then norm_out
     __shared__ uint32_t red[kQThreads / 32u];
@@ -773,15 +773,13 @@ __global__ void mg_df_dyn_conv_side1_rmsnorm_mxf4_quant_kernel(DfxConv1QuantPara
             }
         }
     }
-    uint32_t nwv[kConvSlots];
-#pragma unroll
-    for (uint32_t s = 0u; s < kConvSlots; ++s) nwv[s] = s < nslot ? uint32_t(__ldg(p.nw + tid + s * kQThreads)) : 0u;
     const float inv = dfx_rms_inv_rn(dfx_block_sum256_rn(acc, reinterpret_cast<float*>(red)), H, p.eps);
 #pragma unroll
     for (uint32_t s = 0u; s < kConvSlots; ++s) {
         if (s < nslot) {
             const uint32_t c  = tid + s * kQThreads;
-            const uint16_t nb = uint16_t(dfx_f2bf(__fmul_rn(__fmul_rn(dfx_bf2f(sm_bf16[c]), inv), dfx_bf2f(nwv[s]))));
+            const uint32_t nw = uint32_t(__ldg(p.nw + c));
+            const uint16_t nb = uint16_t(dfx_f2bf(__fmul_rn(__fmul_rn(dfx_bf2f(sm_bf16[c]), inv), dfx_bf2f(nw))));
             p.nout[rowo + c]  = nb;
             sm_bf16[c]        = nb;
         }

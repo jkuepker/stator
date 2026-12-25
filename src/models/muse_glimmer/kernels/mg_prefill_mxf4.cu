@@ -2038,9 +2038,9 @@ void enqueue_qkvg_t(cudaStream_t st, const MgxQkvgParams& p, uint32_t cfg, dim3 
 
 template <uint32_t kTerms>
 void enqueue_gate_up_t(cudaStream_t st, const MgxGateUpParams& p, uint32_t cfg, dim3 grid) {
-    if (cfg == kCfg128)
-        mg_nvfp4_mxf4_gate_up_swiglu_kernel<kCfg128, kTerms><<<grid, dim3(Tile<kCfg128>::kThreads), 0, st>>>(p);
-    else if (cfg == kCfg64)
+    // kCfg128 (kMT = 4) holds 2 x 64 FP32 accumulators (128 regs alone -> STACK spill under REG <= 128), so fused
+    // gate_up_swiglu runs on kCfg64 (BM=64, kMT=2) or kCfg32 (BM=32, kMT=2) with STACK:0 LOCAL:0.
+    if (cfg == kCfg64)
         mg_nvfp4_mxf4_gate_up_swiglu_kernel<kCfg64, kTerms><<<grid, dim3(Tile<kCfg64>::kThreads), 0, st>>>(p);
     else mg_nvfp4_mxf4_gate_up_swiglu_kernel<kCfg32, kTerms><<<grid, dim3(Tile<kCfg32>::kThreads), 0, st>>>(p);
 }
@@ -2261,8 +2261,10 @@ void probe_gemm(AttrAcc* a) {
     }
     probe(mg_nvfp4_mxf4_qkvg_kernel<kCfg, 1u>, "mg_nvfp4_mxf4_qkvg_kernel<T1>", a);
     probe(mg_nvfp4_mxf4_qkvg_kernel<kCfg, 2u>, "mg_nvfp4_mxf4_qkvg_kernel<T2>", a);
-    probe(mg_nvfp4_mxf4_gate_up_swiglu_kernel<kCfg, 1u>, "mg_nvfp4_mxf4_gate_up_swiglu_kernel<T1>", a);
-    probe(mg_nvfp4_mxf4_gate_up_swiglu_kernel<kCfg, 2u>, "mg_nvfp4_mxf4_gate_up_swiglu_kernel<T2>", a);
+    if constexpr (kCfg != kCfg128) {
+        probe(mg_nvfp4_mxf4_gate_up_swiglu_kernel<kCfg, 1u>, "mg_nvfp4_mxf4_gate_up_swiglu_kernel<T1>", a);
+        probe(mg_nvfp4_mxf4_gate_up_swiglu_kernel<kCfg, 2u>, "mg_nvfp4_mxf4_gate_up_swiglu_kernel<T2>", a);
+    }
 }
 
 }  // namespace mxf4_impl
@@ -2562,9 +2564,10 @@ Status mg_nvfp4_prefill_mxf4_gate_up_swiglu(cudaStream_t stream, const MgMxf4Row
     p.n        = w_gate.n;
     p.k        = l.k;
     p.out_pair = (aligned(out_bf16, 4u) && (w_gate.n % 2u) == 0u) ? 1u : 0u;
-    const uint32_t gx  = mgx_ceil_div(w_gate.n, kBN);
-    const uint32_t cfg = choose_cfg(l.terms, false, gx, l.rows, dev, sms);
-    const uint32_t bm  = cfg == kCfg128 ? 128u : (cfg == kCfg64 ? 64u : 32u);
+    const uint32_t gx   = mgx_ceil_div(w_gate.n, kBN);
+    const uint32_t raw  = choose_cfg(l.terms, false, gx, l.rows, dev, sms);
+    const uint32_t cfg  = raw == kCfg128 ? kCfg64 : raw;
+    const uint32_t bm   = cfg == kCfg64 ? 64u : 32u;
     const dim3     grid(gx, mgx_ceil_div(l.rows, bm));
     if (l.terms == 1u) enqueue_gate_up_t<1u>(stream, p, cfg, grid);
     else enqueue_gate_up_t<2u>(stream, p, cfg, grid);

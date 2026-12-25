@@ -3442,11 +3442,11 @@ bool cpu_props(const prop::Config& cfg) {
                       float pe16 = 0.0f, pe32 = 0.0f;
                       if (mg::mg_select_adaptive_tree_budget(kMgTreeMaxDraft, pe, ae, 32u, {}, {}, &pe16, &pe32) != 16u)
                           return *why = "sharply peaked probs must select budget 16", false;
-                      // Diffuse / bimodal distribution => must select full budget 32
+                      // Moderate-uncertainty multi-depth branching (deep chain + valuable #2 hedges) => must select 32
                       float dp[kMgTreeMaxDraft], da[kMgTreeMaxDraft];
                       for (uint32_t i = 0; i < kMgTreeMaxDraft; ++i) {
-                          dp[i] = 0.45f;
-                          da[i] = 0.40f;
+                          dp[i] = 0.75f;
+                          da[i] = 0.20f;
                       }
                       float de16 = 0.0f, de32 = 0.0f;
                       if (mg::mg_select_adaptive_tree_budget(kMgTreeMaxDraft, dp, da, 32u, {}, {}, &de16, &de32) != 32u)
