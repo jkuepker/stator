@@ -90,6 +90,8 @@ inline constexpr const char* kMgNoDfMxf4HeadEnv = "STATOR_NO_MG_DF_MXF4_HEAD";
 inline constexpr const char* kMgNoDfKpNvfp4Env  = "STATOR_NO_MG_DF_KP_NVFP4";
 inline constexpr const char* kMgDfMxf4TermsEnv  = "STATOR_MG_DF_MXF4_TERMS";
 inline constexpr const char* kMgNoG11DfConv0QuantEnv = "STATOR_NO_MG_G11_DF_CONV0_QUANT";
+inline constexpr const char* kMgNoG13DfT2CfgEnv      = "STATOR_NO_MG_G13_DF_T2_CFG";
+inline constexpr const char* kMgNoG13DfConv1QuantEnv = "STATOR_NO_MG_G13_DF_CONV1_QUANT";
 
 inline constexpr uint32_t kMgDfMxf4Rows       = 16;     // rows of the single m16 tile
 inline constexpr uint32_t kMgDfMxf4KAlign     = 256;    // k % 256 == 0 (4 k-tiles per cp.async stage)
@@ -101,8 +103,8 @@ inline constexpr uint32_t kMgDfMxf4NumCfgs    = 3;      // BN 32 | 16 | 8
 inline constexpr uint32_t kMgDfMxf4MaxSegs    = 3;      // Q | K | V
 inline constexpr uint32_t kMgDfMxf4HeadBN     = 64;     // lm_head columns per CTA round (4 warps x 2 n8 subtiles)
 inline constexpr uint32_t kMgDfMxf4HeadCtas   = 96;     // == kMgDfHeadCtas (2 x 48 GB10 SMs; same scratch formula)
-inline constexpr uint32_t kMgDfMxf4NumKernels = 31;     // 12 linear + 6 SwiGLU + 2 head + 6 reg quant + 2 wide quant +
-                                                        // 2 conv0+quant + 1 weight quant
+inline constexpr uint32_t kMgDfMxf4NumKernels = 33;     // 12 linear + 6 SwiGLU + 2 head + 6 reg quant + 2 wide quant +
+                                                        // 2 conv0+quant + 2 conv1+rmsnorm+quant + 1 weight quant
 static_assert(kMgDfMxf4MaxK % kMgDfMxf4KAlign == 0u, "k-stage multiple");
 static_assert(kMgDfMxf4MaxRegK % kMgDfMxf4KAlign == 0u && kMgDfMxf4ConvMaxH % kMgDfMxf4KAlign == 0u,
               "reg quant / conv0 limits must be k-stage multiples");
@@ -294,8 +296,10 @@ inline bool mg_df_mxf4_x_eligible(const uint16_t* x_bf16, uint32_t k, uint32_t l
            lx % 8u == 0u && (reinterpret_cast<uintptr_t>(x_bf16) & 15u) == 0u;
 }
 // Tile config the automatic selection picks for `n_cols` output columns of width k with `terms` activation terms
-// (paired: columns per weight of gate / up). T = 1: 2 iff ceil(n_cols / 32) >= 2 x SMs, else 0 (Wave G3c rule; k / paired
-// unused); T = 2: the occupancy-aware makespan model (header comment above).
+// (paired: columns per weight of gate / up).
+//   T = 1: 2 iff ceil(n_cols / 32) >= 2 x SMs, else 0 (Wave G3c rule).
+//   T = 2: Wave G13 GB10 recalibration (#20751): cfg 1 beats cfg 2 on non-paired shapes with (n_cols <= 3072 || k <= 2048)
+//          (q|k|v n=3072 +5.7%, o_proj n=6656 k=2048 +3.3%) when tiles0 >= 2 x SMs; cfg 2 wins gate/up, down, fc.
 uint32_t mg_df_mxf4_auto_cfg(uint32_t n_cols, uint32_t k, uint32_t terms, bool paired) noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -328,6 +332,21 @@ Status mg_df_dyn_conv_side0_mxf4_quant(cudaStream_t stream, const uint16_t* x_bf
                                        const uint16_t* base_bf16, uint32_t rows, uint32_t hidden, uint32_t conv_k,
                                        uint32_t conv_g, uint32_t terms, void* scratch, uint64_t scratch_bytes,
                                        MgDfMxf4Act* out);
+
+// Fused side-1 grouped dynamic conv (+ residual) + RMSNorm + MXF4 activation quantizer (Wave G13):
+//   Updates res_inout_bf16 and writes norm_out_bf16 BITWISE == mg_df_dyn_conv_side1_rmsnorm_exact, and directly
+//   quantizes rows [quant_row_offset, rows) into quantized rows [0, rows - quant_row_offset) in `scratch` (rows
+//   [rows - quant_row_offset, 16) zero-filled) BITWISE == mg_df_mxf4_quant(norm_out_bf16 + quant_row_offset * hidden,
+//   rows - quant_row_offset, hidden, terms).
+//   quant_row_offset must be 0 (body rows) or 1 (final_norm feeding lm_head_top16 on rows 1..R-1).
+//   16 CTAs x 256 threads; static SMEM <= 16 KiB + red[8]; STACK:0 LOCAL:0.
+Status mg_df_dyn_conv_side1_rmsnorm_mxf4_quant(cudaStream_t stream, const void* x_in, DType x_dtype,
+                                               const uint16_t* kp_bf16, const uint16_t* base_bf16,
+                                               uint16_t* res_inout_bf16, const uint16_t* norm_w_bf16,
+                                               uint16_t* norm_out_bf16, uint32_t rows, uint32_t hidden,
+                                               uint32_t conv_k, uint32_t conv_g, float eps, uint32_t terms,
+                                               uint32_t quant_row_offset, void* scratch, uint64_t scratch_bytes,
+                                               MgDfMxf4Act* out);
 
 // out[r * ldo + n] = y[r, n] for r < a.rows, n < w.n (ldo == 0 => w.n; columns [w.n, ldo) untouched); out_dtype BF16
 // (RNE) or F32; out aligned to its element size. Used for o_proj, down_proj, a_kp / m_kp, fc. ONE launch.

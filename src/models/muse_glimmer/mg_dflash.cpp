@@ -691,6 +691,9 @@ struct MgDFlashDrafter::Impl {
     bool            df_w4f_lin = false;  // o_proj / down / NVFP4 kp via w4f single (OPT-IN STATOR_MG_DF_W4F_LINEAR=1)
     // Wave G11 (latched ONCE at load; rollback STATOR_NO_MG_G11_DF_CONV0_QUANT=1): fuse side-0 conv + MXF4 quant.
     bool            df_g11_conv0_quant = false;
+    // Wave G13 (latched ONCE at load; rollbacks STATOR_NO_MG_G13_DF_T2_CFG=1 / STATOR_NO_MG_G13_DF_CONV1_QUANT=1).
+    bool            df_g13_t2_cfg      = true;
+    bool            df_g13_conv1_quant = false;
     uint32_t        fc_col0 = 0;        // first taps column of this rank's fc K slice (0 unless shard_fc)
     uint32_t        ing_tile = 0;       // rows per batched ingest tile (0 while df_mxf4 is off)
     uint32_t        H = 0, Il = 0, Hql = 0, Hkvl = 0, QDl = 0, KVl = 0, G = 0, kp_n = 0, B = 0, T = 0, Hr = 0, V = 0;
@@ -895,6 +898,8 @@ struct MgDFlashDrafter::Impl {
                                     kn::mg_df_mxf4_device_ok();
         df_kp_nvfp4   = !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoDfKpNvfp4Env));
         const bool want_g11_conv0_quant = !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoG11DfConv0QuantEnv));
+        df_g13_t2_cfg = !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoG13DfT2CfgEnv));
+        const bool want_g13_conv1_quant = !mg_df_detail::env_flag_disables(std::getenv(kn::kMgNoG13DfConv1QuantEnv));
         {
             const char* tv = std::getenv(kn::kMgDfMxf4TermsEnv);
             df_mxf4_terms  = (tv != nullptr && tv[0] == '1' && tv[1] == '\0') ? 1u : 2u;
@@ -1127,6 +1132,10 @@ struct MgDFlashDrafter::Impl {
                              H % kn::kMgDfMxf4KAlign == 0u && H <= kn::kMgDfMxf4ConvMaxH &&
                              (cfg.conv_kernel_size == 1u || cfg.conv_kernel_size == 2u) &&
                              cfg.conv_group_size != 0u && H % cfg.conv_group_size == 0u;
+        df_g13_conv1_quant = want_g13_conv1_quant && df_mxf4_body && H >= kn::kMgDfMxf4KAlign &&
+                             H % kn::kMgDfMxf4KAlign == 0u && H <= kn::kMgDfMxf4ConvMaxH &&
+                             (cfg.conv_kernel_size == 1u || cfg.conv_kernel_size == 2u) &&
+                             cfg.conv_group_size != 0u && H % cfg.conv_group_size == 0u;
         // ONE scratch shared by every quant (stream-ordered): max(body layout, head layout).
         uint64_t mxf4_bytes = 0;
         if (df_mxf4_body) {
@@ -1327,12 +1336,20 @@ struct MgDFlashDrafter::Impl {
         }
         return lin(s, xin, w, out, dt, rows);
     }
+    int body_cfg(uint32_t n_cols, uint32_t k, uint32_t terms, bool paired) const noexcept {
+        if (!df_g13_t2_cfg && terms == 2u && !paired && (n_cols <= 3072u || k <= 2048u)) {
+            return kn::mg_df_mxf4_auto_cfg(n_cols, k, 1u, paired);
+        }
+        return -1;
+    }
     Status body_qkv(cudaStream_t s, const uint16_t* xin, const Layer& L, uint16_t* q_out, uint16_t* k_out,
                     uint16_t* v_out, uint32_t rows) {
         if (df_mxf4_body) {
             kn::MgDfMxf4Act a{};
             Status          st = mq(s, xin, rows, H, df_mxf4_terms, &a);
-            if (st.ok()) st = kn::mg_df_mxf4_qkv(s, a, L.q.w(), q_out, L.k.w(), k_out, L.v.w(), v_out);
+            if (st.ok())
+                st = kn::mg_df_mxf4_qkv(s, a, L.q.w(), q_out, L.k.w(), k_out, L.v.w(), v_out,
+                                        body_cfg(L.q.n + L.k.n + L.v.n, H, df_mxf4_terms, false));
             if (st.code != ErrorCode::Unsupported) return st;
         }
         return qkv(s, xin, L, q_out, k_out, v_out, rows);
@@ -1349,8 +1366,17 @@ struct MgDFlashDrafter::Impl {
     // kp projection + side-0 conv: BF16 kp => kp_conv0 (fused / unfused, unchanged); NVFP4 kp => NVFP4 linear (W4A4 or
     // W4A16 / exact GEMV) -> kp_out [rows, kp_n] BF16 (side 1 reads it later) -> mg_df_dyn_conv_exact side 0.
     Status kp_side0(cudaStream_t s, const uint16_t* nin, const CudaBuffer& kp_w, const Lin& kpq, const CudaBuffer& base,
-                    uint16_t* kp_out, uint16_t* conv_out, uint32_t rows) {
+                    uint16_t* kp_out, uint16_t* conv_out, uint32_t rows, const kn::MgDfMxf4Act* pre_act = nullptr) {
         if (!df_kp_nvfp4) return kp_conv0(s, nin, kp_w, base, kp_out, conv_out, rows);
+        if (pre_act != nullptr) {
+            const Status st = kn::mg_df_mxf4_linear(s, *pre_act, kpq.w(), kp_out, DType::BF16, 0u,
+                                                    body_cfg(kpq.n, kpq.k, pre_act->layout.terms, false));
+            if (st.code != ErrorCode::Unsupported) {
+                MDF_TRY(st);
+                return kn::mg_df_dyn_conv_exact(s, nin, DType::BF16, kp_out, dptr<const uint16_t>(base), conv_out,
+                                                nullptr, rows, H, cfg.conv_kernel_size, cfg.conv_group_size, 0u);
+            }
+        }
         MDF_TRY(body_lin(s, nin, kpq.w(), kp_out, DType::BF16, rows));
         return kn::mg_df_dyn_conv_exact(s, nin, DType::BF16, kp_out, dptr<const uint16_t>(base), conv_out, nullptr, rows, H,
                                         cfg.conv_kernel_size, cfg.conv_group_size, 0u);
@@ -1359,26 +1385,44 @@ struct MgDFlashDrafter::Impl {
     // into kp_out (still needed by side 1), then fuse side-0 conv + MXF4 quant directly into mxf4_scr (ZERO cp DRAM
     // round-trip) and launch mg_df_mxf4_qkv / mg_df_mxf4_gate_up_swiglu. Clean fallback on Unsupported.
     Status body_attn_kp_qkv(cudaStream_t s, const uint16_t* nin, const Layer& L, uint16_t* kp_out, uint16_t* conv_out,
-                            uint16_t* q_out, uint16_t* k_out, uint16_t* v_out, uint32_t rows) {
+                            uint16_t* q_out, uint16_t* k_out, uint16_t* v_out, uint32_t rows,
+                            const kn::MgDfMxf4Act* pre_act = nullptr) {
         if (df_g11_conv0_quant) {
-            MDF_TRY(body_lin(s, nin, L.a_kpq.w(), kp_out, DType::BF16, rows));
+            if (pre_act != nullptr) {
+                Status st = kn::mg_df_mxf4_linear(s, *pre_act, L.a_kpq.w(), kp_out, DType::BF16, 0u,
+                                                  body_cfg(L.a_kpq.n, L.a_kpq.k, pre_act->layout.terms, false));
+                if (st.code == ErrorCode::Unsupported) st = body_lin(s, nin, L.a_kpq.w(), kp_out, DType::BF16, rows);
+                MDF_TRY(st);
+            } else {
+                MDF_TRY(body_lin(s, nin, L.a_kpq.w(), kp_out, DType::BF16, rows));
+            }
             kn::MgDfMxf4Act a{};
             Status          st = kn::mg_df_dyn_conv_side0_mxf4_quant(
                 s, nin, kp_out, dptr<const uint16_t>(L.a_base), rows, H, cfg.conv_kernel_size, cfg.conv_group_size,
                 df_mxf4_terms, dptr<void>(mxf4_scr), mxf4_scr.size, &a);
-            if (st.ok()) st = kn::mg_df_mxf4_qkv(s, a, L.q.w(), q_out, L.k.w(), k_out, L.v.w(), v_out);
+            if (st.ok())
+                st = kn::mg_df_mxf4_qkv(s, a, L.q.w(), q_out, L.k.w(), k_out, L.v.w(), v_out,
+                                        body_cfg(L.q.n + L.k.n + L.v.n, H, df_mxf4_terms, false));
             if (st.code != ErrorCode::Unsupported) return st;
             MDF_TRY(kn::mg_df_dyn_conv_exact(s, nin, DType::BF16, kp_out, dptr<const uint16_t>(L.a_base), conv_out,
                                              nullptr, rows, H, cfg.conv_kernel_size, cfg.conv_group_size, 0u));
             return body_qkv(s, conv_out, L, q_out, k_out, v_out, rows);
         }
-        MDF_TRY(kp_side0(s, nin, L.a_kp, L.a_kpq, L.a_base, kp_out, conv_out, rows));
+        MDF_TRY(kp_side0(s, nin, L.a_kp, L.a_kpq, L.a_base, kp_out, conv_out, rows, pre_act));
         return body_qkv(s, conv_out, L, q_out, k_out, v_out, rows);
     }
     Status body_mlp_kp_gate_up(cudaStream_t s, const uint16_t* nin, const Layer& L, uint16_t* kp_out,
-                               uint16_t* conv_out, uint16_t* out, uint16_t* tmp, uint32_t rows) {
+                               uint16_t* conv_out, uint16_t* out, uint16_t* tmp, uint32_t rows,
+                               const kn::MgDfMxf4Act* pre_act = nullptr) {
         if (df_g11_conv0_quant) {
-            MDF_TRY(body_lin(s, nin, L.m_kpq.w(), kp_out, DType::BF16, rows));
+            if (pre_act != nullptr) {
+                Status st = kn::mg_df_mxf4_linear(s, *pre_act, L.m_kpq.w(), kp_out, DType::BF16, 0u,
+                                                  body_cfg(L.m_kpq.n, L.m_kpq.k, pre_act->layout.terms, false));
+                if (st.code == ErrorCode::Unsupported) st = body_lin(s, nin, L.m_kpq.w(), kp_out, DType::BF16, rows);
+                MDF_TRY(st);
+            } else {
+                MDF_TRY(body_lin(s, nin, L.m_kpq.w(), kp_out, DType::BF16, rows));
+            }
             kn::MgDfMxf4Act a{};
             Status          st = kn::mg_df_dyn_conv_side0_mxf4_quant(
                 s, nin, kp_out, dptr<const uint16_t>(L.m_base), rows, H, cfg.conv_kernel_size, cfg.conv_group_size,
@@ -1389,7 +1433,7 @@ struct MgDFlashDrafter::Impl {
                                              nullptr, rows, H, cfg.conv_kernel_size, cfg.conv_group_size, 0u));
             return body_gate_up(s, conv_out, L, out, tmp, rows);
         }
-        MDF_TRY(kp_side0(s, nin, L.m_kp, L.m_kpq, L.m_base, kp_out, conv_out, rows));
+        MDF_TRY(kp_side0(s, nin, L.m_kp, L.m_kpq, L.m_base, kp_out, conv_out, rows, pre_act));
         return body_gate_up(s, conv_out, L, out, tmp, rows);
     }
 
@@ -1423,11 +1467,16 @@ struct MgDFlashDrafter::Impl {
                                                               offsetof(kn::MgDfStepParamsDev, ids));
         MDF_TRY(kn::mg_embed_nvfp4_exact(s, ids, emb, xp, R, 0, /*apply_embed_norm=*/false, eps));
         MDF_TRY(kn::mg_rmsnorm_exact(s, xp, dptr<const uint16_t>(layers[0].ln1), np, R, H, eps));
+        kn::MgDfMxf4Act next_act{};
+        bool            has_next_act = false;
+        kn::MgDfMxf4Act head_act{};
+        bool            has_head_act = false;
         for (uint32_t l = 0; l < cfg.num_layers; ++l) {
             const Layer& L    = layers[l];
             const bool   last = l + 1u == cfg.num_layers;
             // ---- attention ----
-            MDF_TRY(body_attn_kp_qkv(s, np, L, dk, cp, qp, kp, vp, R));
+            MDF_TRY(body_attn_kp_qkv(s, np, L, dk, cp, qp, kp, vp, R, has_next_act ? &next_act : nullptr));
+            has_next_act = false;
             MDF_TRY(kn::mg_df_qk_norm_rope_ring_exact(s, qp, kp, vp, dptr<const uint16_t>(L.q_norm),
                                                       dptr<const uint16_t>(L.k_norm), dptr<const float>(inv_freq), qrp,
                                                       k_ring(slot, l), v_ring(slot, l), R, 0u, Hql, Hkvl, kMgDfRingCap,
@@ -1437,14 +1486,46 @@ struct MgDFlashDrafter::Impl {
                                                cfg.is_causal, dp, 0, sm_scale));
             MDF_TRY(body_lin(s, ap, L.o.w(), op, odt, R));
             MDF_TRY(allreduce(stream, R));
-            MDF_TRY(conv1_norm(s, op, dk, L.a_base, xp, dptr<const uint16_t>(L.ln2), np, R));
+            if (df_g13_conv1_quant) {
+                const Status st = kn::mg_df_dyn_conv_side1_rmsnorm_mxf4_quant(
+                    s, op, odt, dk, dptr<const uint16_t>(L.a_base), xp, dptr<const uint16_t>(L.ln2), np, R, H,
+                    cfg.conv_kernel_size, cfg.conv_group_size, eps, df_mxf4_terms, 0u, dptr<void>(mxf4_scr),
+                    mxf4_scr.size, &next_act);
+                if (st.ok()) {
+                    has_next_act = true;
+                } else if (st.code == ErrorCode::Unsupported) {
+                    MDF_TRY(conv1_norm(s, op, dk, L.a_base, xp, dptr<const uint16_t>(L.ln2), np, R));
+                } else {
+                    return st;
+                }
+            } else {
+                MDF_TRY(conv1_norm(s, op, dk, L.a_base, xp, dptr<const uint16_t>(L.ln2), np, R));
+            }
             // ---- MLP ----
-            MDF_TRY(body_mlp_kp_gate_up(s, np, L, dk, cp, gp, up, R));
+            MDF_TRY(body_mlp_kp_gate_up(s, np, L, dk, cp, gp, up, R, has_next_act ? &next_act : nullptr));
+            has_next_act = false;
             MDF_TRY(body_lin(s, gp, L.down.w(), op, odt, R));
             MDF_TRY(allreduce(stream, R));
             // Next layer's input norm into nrm, or (last layer) the final norm into hf (head input).
             const uint16_t* const next_w = last ? dptr<const uint16_t>(final_norm) : dptr<const uint16_t>(layers[l + 1u].ln1);
-            MDF_TRY(conv1_norm(s, op, dk, L.m_base, xp, next_w, last ? hp_ : np, R));
+            if (df_g13_conv1_quant && (!last || (df_mxf4_head && !df_head_screen && df_mxf4_head_terms == df_mxf4_terms))) {
+                kn::MgDfMxf4Act* const dst_act = last ? &head_act : &next_act;
+                const uint32_t         qoff    = last ? 1u : 0u;
+                const Status           st      = kn::mg_df_dyn_conv_side1_rmsnorm_mxf4_quant(
+                    s, op, odt, dk, dptr<const uint16_t>(L.m_base), xp, next_w, last ? hp_ : np, R, H,
+                    cfg.conv_kernel_size, cfg.conv_group_size, eps, df_mxf4_terms, qoff, dptr<void>(mxf4_scr),
+                    mxf4_scr.size, dst_act);
+                if (st.ok()) {
+                    if (last) has_head_act = true;
+                    else has_next_act = true;
+                } else if (st.code == ErrorCode::Unsupported) {
+                    MDF_TRY(conv1_norm(s, op, dk, L.m_base, xp, next_w, last ? hp_ : np, R));
+                } else {
+                    return st;
+                }
+            } else {
+                MDF_TRY(conv1_norm(s, op, dk, L.m_base, xp, next_w, last ? hp_ : np, R));
+            }
         }
         // ---- head over the draft rows 1 .. B - 1 ----
         const uint16_t*         hd = hp_ + H;  // row 1
@@ -1469,7 +1550,8 @@ struct MgDFlashDrafter::Impl {
             // buffer), T = df_mxf4_head_terms, independent of the body path (W4A16 or W4A4).
             if (df_mxf4_head) {
                 kn::MgDfMxf4Act a{};
-                Status          st = mq(s, hd, Hr, H, df_mxf4_head_terms, &a);
+                Status          st = has_head_act ? Status::Ok() : mq(s, hd, Hr, H, df_mxf4_head_terms, &a);
+                if (has_head_act) a = head_act;
                 if (st.ok())
                     st = kn::mg_df_mxf4_lm_head_top16(s, a, lm, off, dptr<void>(top_scr), top_scr.size, ids_out, vals_out);
                 if (st.code != ErrorCode::Unsupported) return st;

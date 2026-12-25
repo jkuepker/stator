@@ -919,13 +919,16 @@ void test_auto_cfg() {
     for (uint32_t T = 1u; T <= 2u; ++T) {
         bool rule = true;
         for (uint32_t n : {1u, 8u, 1664u, 2048u, 3000u, 3072u, 4096u, 6144u, 6656u, 9984u, 19968u, 101024u}) {
-            const uint32_t want = (n + 31u) / 32u >= 2u * uint32_t(sms) ? 2u : 0u;
+            const bool ge2 = (n + 31u) / 32u >= 2u * uint32_t(sms);
             for (uint32_t k : {256u, 2048u, 6656u, 9984u, 16640u, 33280u}) {
-                for (bool paired : {false, true}) rule = rule && mg_df_mxf4_auto_cfg(n, k, T, paired) == want;
+                for (bool paired : {false, true}) {
+                    const uint32_t want = !ge2 ? 0u
+                                               : ((T == 2u && !paired && (n <= 3072u || k <= 2048u)) ? 1u : 2u);
+                    rule = rule && mg_df_mxf4_auto_cfg(n, k, T, paired) == want;
+                }
             }
         }
-        report(rule, "auto cfg T%u: cfg 2 iff ceil(n / 32) >= 2 x %d SMs, else cfg 0 (linear and paired, any k)", T,
-               sms);
+        report(rule, "auto cfg T%u: Wave G13 rule (%d SMs, linear and paired, any k)", T, sms);
     }
     if (sms == 48) {  // GB10: the measured shapes (TP = 1 bench / TP = 2 live)
         const bool gb10 = mg_df_mxf4_auto_cfg(1664u, 6656u, 1u, false) == 0u &&   // kp x2
@@ -936,14 +939,14 @@ void test_auto_cfg() {
                           mg_df_mxf4_auto_cfg(9984u, 6656u, 1u, true) == 2u &&    // gate/up/SwiGLU TP 2
                           mg_df_mxf4_auto_cfg(6656u, 19968u, 1u, false) == 2u;    // down
         report(gb10, "auto cfg GB10 T1: kp cfg 0; q|k|v / o_proj / gate-up-SwiGLU / down cfg 2");
-        // TP = 2 live shapes at T = 2 (bt2 body + fc ingest).
+        // Wave G13 #20751: TP = 2 live shapes at T = 2 (bt2 body + fc ingest).
         const bool gb10_t2 = mg_df_mxf4_auto_cfg(1664u, 6656u, 2u, false) == 0u &&   // kp x2
-                             mg_df_mxf4_auto_cfg(3072u, 6656u, 2u, false) == 2u &&   // q|k|v (boundary)
-                             mg_df_mxf4_auto_cfg(6656u, 2048u, 2u, false) == 2u &&   // o_proj
+                             mg_df_mxf4_auto_cfg(3072u, 6656u, 2u, false) == 1u &&   // q|k|v (cfg 1 +5.7%)
+                             mg_df_mxf4_auto_cfg(6656u, 2048u, 2u, false) == 1u &&   // o_proj (cfg 1 +3.3%)
                              mg_df_mxf4_auto_cfg(9984u, 6656u, 2u, true) == 2u &&    // gate/up/SwiGLU
                              mg_df_mxf4_auto_cfg(6656u, 9984u, 2u, false) == 2u &&   // down
                              mg_df_mxf4_auto_cfg(6656u, 16640u, 2u, false) == 2u;    // fc (ingest)
-        report(gb10_t2, "auto cfg GB10 T2 (TP = 2): kp cfg 0; q|k|v / o_proj / gate-up-SwiGLU / down / fc cfg 2");
+        report(gb10_t2, "auto cfg GB10 T2 (TP = 2): kp cfg 0; q|k|v / o_proj cfg 1; gate-up-SwiGLU / down / fc cfg 2");
     }
 }
 

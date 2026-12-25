@@ -93,7 +93,7 @@ bool prop_smem() {
     for (uint32_t rows = 1; rows <= kMgDfMxf4Rows; ++rows)
         ok = ok && mg_df_lm_head_top16_scratch_bytes(rows) >= 8ull * (kMgDfMxf4HeadCtas + 2u) * rows * kMgDfTopK;
     ok = ok && kMgDfMxf4HeadCtas <= 2u * kMgDfMaxMergeLists && kMgDfMxf4HeadBN == 16u * kMgDfMxf4Warps &&
-         kMgDfMxf4KAlign == 64u * kMgDfMxf4GroupKt && kMgDfMxf4NumKernels == 31u;
+         kMgDfMxf4KAlign == 64u * kMgDfMxf4GroupKt && kMgDfMxf4NumKernels == 33u;
     std::printf("[prop] %s P1 SMEM / occupancy / launch-bounds table\n", ok ? "PASS" : "FAIL");
     return ok;
 }
