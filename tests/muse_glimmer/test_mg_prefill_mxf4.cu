@@ -1526,6 +1526,81 @@ void bench_glu() {
     if (have) report(ok, "fused gate + quant micro-benchmark ran (SwiGLU M 2048 K 9984, attn gate M 2048 K 2048, T 1 / 2)");
 }
 
+void test_qkvg_and_gate_up_swiglu(bool do_bench) {
+    section("Wave G12 P1: fused qkvg & gate_up_swiglu (0-bit parity + M=1024/2048 microbench)");
+    const uint32_t D = 6656u, QDl = 2048u, Il = 9984u;
+    const uint32_t Nq = QDl, Nk = 128u, Nv = 128u, Ng = QDl;
+    for (uint32_t M : {37u, 129u}) {
+        DBuf<uint16_t> x(size_t(M) * D);
+        fill_x(x.p, x.n, 0.8);
+        const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, D, 2u);
+        DBuf<uint8_t>  scr(sbytes);
+        MgMxf4Rows     a{};
+        if (!st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, D, 2u, scr.p, sbytes, &a), "p1 quant")) return;
+        DBuf<uint8_t> wq(size_t(Nq) * D / 2u), sbq(size_t(Nq) * D / 16u), wk(size_t(Nk) * D / 2u),
+            sbk(size_t(Nk) * D / 16u), wv(size_t(Nv) * D / 2u), sbv(size_t(Nv) * D / 16u), wg(size_t(Ng) * D / 2u),
+            sbg(size_t(Ng) * D / 16u);
+        fill_w(wq.p, sbq.p, Nq, D, false);
+        fill_w(wk.p, sbk.p, Nk, D, false);
+        fill_w(wv.p, sbv.p, Nv, D, false);
+        fill_w(wg.p, sbg.p, Ng, D, false);
+        DBuf<uint16_t> oq(size_t(M) * Nq), ok(size_t(M) * Nk), ov(size_t(M) * Nv), og(size_t(M) * Ng);
+        DBuf<uint16_t> rq(size_t(M) * Nq), rk(size_t(M) * Nk), rv(size_t(M) * Nv), rg(size_t(M) * Ng);
+        const MgNvfp4Weight Wq{wq.p, sbq.p, 0.5f, Nq, D}, Wk{wk.p, sbk.p, 0.6f, Nk, D},
+            Wv{wv.p, sbv.p, 0.7f, Nv, D}, Wg{wg.p, sbg.p, 0.8f, Ng, D};
+        if (!st_ok(mg_nvfp4_prefill_mxf4_qkvg(g_s, a, Wq, Wk, Wv, Wg, oq.p, ok.p, ov.p, og.p), "qkvg") ||
+            !st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wq, rq.p, DType::BF16), "q ref") ||
+            !st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wk, rk.p, DType::BF16), "k ref") ||
+            !st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wv, rv.p, DType::BF16), "v ref") ||
+            !st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wg, rg.p, DType::BF16), "g ref") || !sync_ok("qkvg"))
+            return;
+        const bool same = std::memcmp(oq.p, rq.p, oq.bytes()) == 0 && std::memcmp(ok.p, rk.p, ok.bytes()) == 0 &&
+                          std::memcmp(ov.p, rv.p, ov.bytes()) == 0 && std::memcmp(og.p, rg.p, og.bytes()) == 0;
+        report(same, "qkvg M %u (QDl=%u, K=%u) 0-bit identical to 4x gemm", M, QDl, D);
+    }
+    if (do_bench) {
+        cudaEvent_t e0 = nullptr, e1 = nullptr;
+        if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+            for (uint32_t M : {1024u, 2048u}) {
+                DBuf<uint16_t> x(size_t(M) * D);
+                fill_x(x.p, x.n, 0.8);
+                const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, D, 2u);
+                DBuf<uint8_t>  scr(sbytes);
+                MgMxf4Rows     a{};
+                if (!st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, D, 2u, scr.p, sbytes, &a), "bench quant"))
+                    break;
+                DBuf<uint8_t> wq(size_t(QDl) * D / 2u), sbq(size_t(QDl) * D / 16u), wk(size_t(128u) * D / 2u),
+                    sbk(size_t(128u) * D / 16u), wv(size_t(128u) * D / 2u), sbv(size_t(128u) * D / 16u),
+                    wg(size_t(QDl) * D / 2u), sbg(size_t(QDl) * D / 16u);
+                DBuf<uint16_t> oq(size_t(M) * QDl), ok(size_t(M) * 128u), ov(size_t(M) * 128u), og(size_t(M) * QDl);
+                const MgNvfp4Weight Wq{wq.p, sbq.p, 0.5f, QDl, D}, Wk{wk.p, sbk.p, 0.6f, 128u, D},
+                    Wv{wv.p, sbv.p, 0.7f, 128u, D}, Wg{wg.p, sbg.p, 0.8f, QDl, D};
+                float ms4 = 0.0f, ms1 = 0.0f;
+                (void)cudaEventRecord(e0, g_s);
+                for (int i = 0; i < 5; ++i) {
+                    (void)mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wq, oq.p, DType::BF16);
+                    (void)mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wk, ok.p, DType::BF16);
+                    (void)mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wv, ov.p, DType::BF16);
+                    (void)mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wg, og.p, DType::BF16);
+                }
+                (void)cudaEventRecord(e1, g_s);
+                (void)cudaEventSynchronize(e1);
+                (void)cudaEventElapsedTime(&ms4, e0, e1);
+                (void)cudaEventRecord(e0, g_s);
+                for (int i = 0; i < 5; ++i) (void)mg_nvfp4_prefill_mxf4_qkvg(g_s, a, Wq, Wk, Wv, Wg, oq.p, ok.p, ov.p, og.p);
+                (void)cudaEventRecord(e1, g_s);
+                (void)cudaEventSynchronize(e1);
+                (void)cudaEventElapsedTime(&ms1, e0, e1);
+                std::printf("  bench qkvg M=%u D=%u QDl=%u: 4x gemm %.4f ms vs fused %.4f ms (%.2fx)\n", M, D, QDl,
+                            double(ms4) / 5.0, double(ms1) / 5.0, double(ms4) / double(ms1));
+                (void)Il;
+            }
+            (void)cudaEventDestroy(e0);
+            (void)cudaEventDestroy(e1);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1613,6 +1688,7 @@ int main(int argc, char** argv) {
 
     test_guards();
     test_rows_zero_and_256x3();
+    test_qkvg_and_gate_up_swiglu(do_bench);
     section("resource audit");
     test_attrs();
     if (do_bench && lt != nullptr) bench(lt);

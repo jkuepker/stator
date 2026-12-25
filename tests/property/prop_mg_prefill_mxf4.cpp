@@ -939,6 +939,105 @@ bool g_rows_zero(const RzIn& in, std::string* why) {
     return check_rz_scratch(s_ref.h<uint8_t>(), s_rz.h<uint8_t>(), l, R, rz, kSent, why);
 }
 
+// =====================================================================================================================
+// G9 Wave G12 P1: fused qkvg (0-bit == 4 GEMMs), fused gate_up_swiglu (0-bit == 2 GEMMs + mg_swiglu_exact), kGKt=2
+// =====================================================================================================================
+struct P1In {
+    uint64_t seed = 0;
+    uint32_t M    = 1;
+    uint32_t K    = 128;
+    uint32_t T    = 1;
+    uint32_t edge = 0;
+};
+std::string show_p1(const P1In& in) {
+    return fmt_u("seed", in.seed) + fmt_u("M", in.M) + fmt_u("K", in.K) + fmt_u("T", in.T) + fmt_u("edge", in.edge);
+}
+
+bool g_qkvg_parity(const P1In& in, std::string* why) {
+    prop::Rng      r(in.seed);
+    const uint32_t M = in.M, K = in.K, T = in.T;
+    const uint32_t Nq = 256u, Nk = 128u, Nv = 128u, Ng = 256u;
+    const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, K, T);
+    HBuf           x, scr, wq, sbq, wk, sbk, wv, sbv, wg, sbg, oq, ok, ov, og, rq, rk, rv, rg;
+    if (!alloc(uint64_t(M) * K * 2u, &x) || !alloc(sbytes, &scr) ||
+        !alloc(uint64_t(Nq) * K / 2u, &wq) || !alloc(uint64_t(Nq) * K / 16u, &sbq) ||
+        !alloc(uint64_t(Nk) * K / 2u, &wk) || !alloc(uint64_t(Nk) * K / 16u, &sbk) ||
+        !alloc(uint64_t(Nv) * K / 2u, &wv) || !alloc(uint64_t(Nv) * K / 16u, &sbv) ||
+        !alloc(uint64_t(Ng) * K / 2u, &wg) || !alloc(uint64_t(Ng) * K / 16u, &sbg) ||
+        !alloc(uint64_t(M) * Nq * 2u, &oq) || !alloc(uint64_t(M) * Nk * 2u, &ok) ||
+        !alloc(uint64_t(M) * Nv * 2u, &ov) || !alloc(uint64_t(M) * Ng * 2u, &og) ||
+        !alloc(uint64_t(M) * Nq * 2u, &rq) || !alloc(uint64_t(M) * Nk * 2u, &rk) ||
+        !alloc(uint64_t(M) * Nv * 2u, &rv) || !alloc(uint64_t(M) * Ng * 2u, &rg))
+        return *why = "alloc", false;
+    fill_x(r, x.h<uint16_t>(), M, K, K, in.edge, 1.0f);
+    fill_weights(r, wq.h<uint8_t>(), sbq.h<uint8_t>(), Nq, K, 0u);
+    fill_weights(r, wk.h<uint8_t>(), sbk.h<uint8_t>(), Nk, K, 0u);
+    fill_weights(r, wv.h<uint8_t>(), sbv.h<uint8_t>(), Nv, K, 0u);
+    fill_weights(r, wg.h<uint8_t>(), sbg.h<uint8_t>(), Ng, K, 0u);
+    const MgNvfp4Weight Wq{wq.d<const uint8_t>(), sbq.d<const uint8_t>(), 0.37f, Nq, K};
+    const MgNvfp4Weight Wk{wk.d<const uint8_t>(), sbk.d<const uint8_t>(), 0.51f, Nk, K};
+    const MgNvfp4Weight Wv{wv.d<const uint8_t>(), sbv.d<const uint8_t>(), 0.73f, Nv, K};
+    const MgNvfp4Weight Wg{wg.d<const uint8_t>(), sbg.d<const uint8_t>(), 0.19f, Ng, K};
+    MgMxf4Rows          a{};
+    if (!ok_or(mg_nvfp4_prefill_mxf4_quant_rows(st(), x.d<const uint16_t>(), M, K, T, scr.d<void>(), sbytes, &a),
+               "quant", why) ||
+        !ok_or(mg_nvfp4_prefill_mxf4_qkvg(st(), a, Wq, Wk, Wv, Wg, oq.d<uint16_t>(), ok.d<uint16_t>(),
+                                          ov.d<uint16_t>(), og.d<uint16_t>()),
+               "qkvg", why) ||
+        !ok_or(mg_nvfp4_prefill_mxf4_gemm(st(), a, Wq, rq.d<void>(), DType::BF16), "gemm q", why) ||
+        !ok_or(mg_nvfp4_prefill_mxf4_gemm(st(), a, Wk, rk.d<void>(), DType::BF16), "gemm k", why) ||
+        !ok_or(mg_nvfp4_prefill_mxf4_gemm(st(), a, Wv, rv.d<void>(), DType::BF16), "gemm v", why) ||
+        !ok_or(mg_nvfp4_prefill_mxf4_gemm(st(), a, Wg, rg.d<void>(), DType::BF16), "gemm g", why) ||
+        !sync(why))
+        return false;
+    auto eq_bf16 = [](const uint16_t* u, const uint16_t* v, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            if (u[i] != v[i] && !(std::isnan(bf2f(u[i])) && std::isnan(bf2f(v[i])))) return false;
+        }
+        return true;
+    };
+    if (!eq_bf16(oq.h<uint16_t>(), rq.h<uint16_t>(), size_t(M) * Nq)) return *why = "q mismatch", false;
+    if (!eq_bf16(ok.h<uint16_t>(), rk.h<uint16_t>(), size_t(M) * Nk)) return *why = "k mismatch", false;
+    if (!eq_bf16(ov.h<uint16_t>(), rv.h<uint16_t>(), size_t(M) * Nv)) return *why = "v mismatch", false;
+    if (!eq_bf16(og.h<uint16_t>(), rg.h<uint16_t>(), size_t(M) * Ng)) return *why = "g mismatch", false;
+    return true;
+}
+
+bool g_gate_up_swiglu_parity(const P1In& in, std::string* why) {
+    prop::Rng      r(in.seed);
+    const uint32_t M = in.M, K = in.K, T = in.T, N = 256u;
+    const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, K, T);
+    HBuf           x, scr, wg, sbg, wu, sbu, go, uo, ref, fused;
+    if (!alloc(uint64_t(M) * K * 2u, &x) || !alloc(sbytes, &scr) ||
+        !alloc(uint64_t(N) * K / 2u, &wg) || !alloc(uint64_t(N) * K / 16u, &sbg) ||
+        !alloc(uint64_t(N) * K / 2u, &wu) || !alloc(uint64_t(N) * K / 16u, &sbu) ||
+        !alloc(uint64_t(M) * N * 2u, &go) || !alloc(uint64_t(M) * N * 2u, &uo) ||
+        !alloc(uint64_t(M) * N * 2u, &ref) || !alloc(uint64_t(M) * N * 2u, &fused))
+        return *why = "alloc", false;
+    fill_x(r, x.h<uint16_t>(), M, K, K, in.edge, 1.0f);
+    fill_weights(r, wg.h<uint8_t>(), sbg.h<uint8_t>(), N, K, 0u);
+    fill_weights(r, wu.h<uint8_t>(), sbu.h<uint8_t>(), N, K, 0u);
+    const MgNvfp4Weight Wg{wg.d<const uint8_t>(), sbg.d<const uint8_t>(), 0.29f, N, K};
+    const MgNvfp4Weight Wu{wu.d<const uint8_t>(), sbu.d<const uint8_t>(), 0.43f, N, K};
+    MgMxf4Rows          a{};
+    if (!ok_or(mg_nvfp4_prefill_mxf4_quant_rows(st(), x.d<const uint16_t>(), M, K, T, scr.d<void>(), sbytes, &a),
+               "quant", why) ||
+        !ok_or(mg_nvfp4_prefill_mxf4_gate_up_swiglu(st(), a, Wg, Wu, fused.d<uint16_t>()), "gate_up_swiglu", why) ||
+        !ok_or(mg_nvfp4_prefill_mxf4_gemm(st(), a, Wg, go.d<void>(), DType::BF16), "gemm gate", why) ||
+        !ok_or(mg_nvfp4_prefill_mxf4_gemm(st(), a, Wu, uo.d<void>(), DType::BF16), "gemm up", why) ||
+        !ok_or(mg_swiglu_exact(st(), go.d<const uint16_t>(), uo.d<const uint16_t>(), ref.d<uint16_t>(), M, N),
+               "swiglu_exact", why) ||
+        !sync(why))
+        return false;
+    const uint16_t* got = fused.h<uint16_t>();
+    const uint16_t* want = ref.h<uint16_t>();
+    for (size_t i = 0; i < size_t(M) * N; ++i) {
+        if (got[i] != want[i] && !(std::isnan(bf2f(got[i])) && std::isnan(bf2f(want[i]))))
+            return *why = "gate_up_swiglu mismatch at " + std::to_string(i), false;
+    }
+    return true;
+}
+
 bool gpu_props(const prop::Config& base) {
     prop::Config cfg = base;
     cfg.trials       = std::min<uint32_t>(base.trials, 16u);
@@ -997,6 +1096,23 @@ bool gpu_props(const prop::Config& base) {
                     a_ok ? "PASS" : "FAIL", nk, kMgMxf4NumKernels, loc, regs);
         all = all && a_ok;
     }
+    auto gen_p1 = [](prop::Rng& r) {
+        static const uint32_t kM[] = {1u, 17u, 64u, 128u, 129u, 512u, 1024u, 2048u};
+        static const uint32_t kK[] = {64u, 128u, 2048u, 6656u, 9984u};
+        P1In in;
+        in.seed = r.next_u64();
+        in.M    = pick(r, kM);
+        in.K    = pick(r, kK);
+        in.T    = uint32_t(r.range(1, 2));
+        in.edge = uint32_t(r.below(3));
+        return in;
+    };
+    all = prop::check<P1In>("G9a qkvg 0-bit parity vs 4x mg_nvfp4_prefill_mxf4_gemm", cfg, gen_p1, g_qkvg_parity,
+                            show_p1) &&
+          all;
+    all = prop::check<P1In>("G9b gate_up_swiglu 0-bit parity vs 2x gemm + mg_swiglu_exact", cfg, gen_p1,
+                            g_gate_up_swiglu_parity, show_p1) &&
+          all;
     return all;
 }
 
