@@ -495,10 +495,150 @@ uint32_t gen_G(prop::Rng& r) {
     return pick(r, kG);
 }
 
+bool compare_mma(const HBuf& mma, const HBuf& ref, const char* label, std::string* why) {
+    const uint16_t* a = mma.h<uint16_t>();
+    const uint16_t* b = ref.h<uint16_t>();
+    for (uint64_t i = 0; i < mma.bytes / 2u; ++i) {
+        const float fa = bf2f(a[i]), fb = bf2f(b[i]);
+        if (!std::isfinite(fa) || !std::isfinite(fb))
+            return *why = std::string(label) + ": non-finite elem " + std::to_string(i), false;
+        const double diff = std::fabs(double(fa) - double(fb));
+        if (!(diff <= 1e-2 + 2e-2 * std::fabs(double(fb))))
+            return *why = std::string(label) + ": elem " + std::to_string(i) + " mma " + std::to_string(fa) +
+                          " ref " + std::to_string(fb) + " diff " + std::to_string(diff),
+                   false;
+    }
+    return true;
+}
+
+bool g_swa_mma(const GIn& in, std::string* why) {
+    prop::Rng      r(in.seed);
+    const uint32_t kh = in.kh, G = in.G, qh = kh * G, T = in.T, hist = in.hist, window = in.window, cap = in.cap;
+    const uint32_t width = kh * kMgHeadDim;
+    const uint64_t sq = uint64_t(qh) * kMgHeadDim, nq = uint64_t(T) * sq, nring = uint64_t(cap) * width;
+    const uint64_t P  = uint64_t(hist) + T;
+    HBuf           khs, vhs, q, g, kr, vr, o_ref, o_ref_g, o_mma, o_mma_g;
+    if (!alloc(P * width * 2u, &khs) || !alloc(P * width * 2u, &vhs) || !alloc(nq * 2u, &q) ||
+        !alloc(nq * 2u, &g) || !alloc(nring * 2u, &kr) || !alloc(nring * 2u, &vr) ||
+        !alloc(nq * 2u, &o_ref) || !alloc(nq * 2u, &o_ref_g) || !alloc(nq * 2u, &o_mma) || !alloc(nq * 2u, &o_mma_g))
+        return *why = "alloc", false;
+    const uint64_t p_lo = hist > cap ? uint64_t(hist) - cap : 0u;
+    fill_bf16(khs.h<uint16_t>() + p_lo * width, (P - p_lo) * width, r, 1.0f);
+    fill_bf16(vhs.h<uint16_t>() + p_lo * width, (P - p_lo) * width, r, 1.0f);
+    fill_bf16(q.h<uint16_t>(), nq, r, 2.0f);
+    fill_bf16(g.h<uint16_t>(), nq, r, 1.5f);
+    std::vector<uint16_t> ek(nring), ev(nring);
+    for (uint64_t i = 0; i < nring; ++i) {
+        ek[i] = f2bf(unit(r) * 50.0f);
+        ev[i] = f2bf(unit(r) * 1000.0f);
+    }
+    for (uint64_t p = p_lo; p < hist; ++p) {
+        std::memcpy(ek.data() + (p % cap) * width, khs.h<uint16_t>() + p * width, size_t(width) * 2u);
+        std::memcpy(ev.data() + (p % cap) * width, vhs.h<uint16_t>() + p * width, size_t(width) * 2u);
+    }
+    std::memcpy(kr.h<uint8_t>(), ek.data(), size_t(nring * 2u));
+    std::memcpy(vr.h<uint8_t>(), ev.data(), size_t(nring * 2u));
+    const uint16_t* kc = khs.d<const uint16_t>() + uint64_t(hist) * width;
+    const uint16_t* vc = vhs.d<const uint16_t>() + uint64_t(hist) * width;
+    if (!ok_or(mg_prefill_swa_attn_gqa(st(), q.d<const uint16_t>(), kc, vc, kr.d<const uint16_t>(),
+                                       vr.d<const uint16_t>(), o_ref.d<uint16_t>(), T, int32_t(hist), qh, kh,
+                                       kMgHeadDim, cap, window),
+               why) ||
+        !ok_or(mg_attn_gate_exact(st(), o_ref.d<const uint16_t>(), g.d<const uint16_t>(), o_ref_g.d<uint16_t>(), T,
+                                  qh * kMgHeadDim),
+               why) ||
+        !ok_or(mg_prefill_swa_attn_gqa_mma(st(), q.d<const uint16_t>(), kc, vc, kr.d<const uint16_t>(),
+                                           vr.d<const uint16_t>(), o_mma.d<uint16_t>(), T, int32_t(hist), qh, kh,
+                                           kMgHeadDim, cap, window, kMgSoftmaxScale, nullptr),
+               why) ||
+        !ok_or(mg_prefill_swa_attn_gqa_mma(st(), q.d<const uint16_t>(), kc, vc, kr.d<const uint16_t>(),
+                                           vr.d<const uint16_t>(), o_mma_g.d<uint16_t>(), T, int32_t(hist), qh, kh,
+                                           kMgHeadDim, cap, window, kMgSoftmaxScale, g.d<const uint16_t>()),
+               why) ||
+        !sync(why))
+        return false;
+    return compare_mma(o_mma, o_ref, "swa_mma ungated", why) &&
+           compare_mma(o_mma_g, o_ref_g, "swa_mma gated", why);
+}
+
+bool g_full_mma(const GIn& in, std::string* why) {
+    prop::Rng      r(in.seed);
+    const uint32_t kh = in.kh, G = in.G, qh = kh * G, T = in.T, pos0 = in.hist, pt = in.pt;
+    const uint32_t width = kh * kMgHeadDim, L = pos0 + T;
+    const uint64_t sq = uint64_t(qh) * kMgHeadDim, nq = uint64_t(T) * sq;
+    const uint32_t nblk  = (L + pt - 1u) / pt;
+    const uint32_t trunc = (in.flags & 2u) != 0u ? std::min<uint32_t>(nblk - 1u, 1u + uint32_t(r.below(2))) : 0u;
+    const uint32_t max_blocks = nblk - trunc, pages = nblk + uint32_t(r.below(4));
+    const uint64_t npool      = uint64_t(pages) * pt * width;
+    HBuf           kh_, vh_, kp, vp, table, q, g, o_ref, o_ref_g, o_mma, o_mma_g;
+    if (!alloc(uint64_t(L) * width * 2u, &kh_) || !alloc(uint64_t(L) * width * 2u, &vh_) || !alloc(npool * 2u, &kp) ||
+        !alloc(npool * 2u, &vp) || !alloc(uint64_t(max_blocks) * 4u, &table) || !alloc(nq * 2u, &q) ||
+        !alloc(nq * 2u, &g) || !alloc(nq * 2u, &o_ref) || !alloc(nq * 2u, &o_ref_g) || !alloc(nq * 2u, &o_mma) ||
+        !alloc(nq * 2u, &o_mma_g))
+        return *why = "alloc", false;
+    fill_bf16(kh_.h<uint16_t>(), uint64_t(L) * width, r, 1.0f);
+    fill_bf16(vh_.h<uint16_t>(), uint64_t(L) * width, r, 1.0f);
+    fill_bf16(kp.h<uint16_t>(), npool, r, 50.0f);
+    fill_bf16(vp.h<uint16_t>(), npool, r, 1000.0f);
+    fill_bf16(q.h<uint16_t>(), nq, r, 2.0f);
+    fill_bf16(g.h<uint16_t>(), nq, r, 1.5f);
+    std::vector<int32_t> perm(pages);
+    for (uint32_t i = 0; i < pages; ++i) perm[i] = int32_t(i);
+    for (uint32_t i = pages; i > 1u; --i) std::swap(perm[i - 1u], perm[r.below(i)]);
+    int32_t* tb = table.h<int32_t>();
+    for (uint32_t b = 0; b < max_blocks; ++b) {
+        tb[b] = perm[b];
+        if ((in.flags & 1u) != 0u && b > 0u && r.chance(1, 5))
+            tb[b] = r.chance(1, 2) ? -1 : int32_t(pages + uint32_t(r.below(3)));
+    }
+    for (uint32_t p = 0; p < L; ++p) {
+        const uint32_t b = p / pt;
+        if (b >= max_blocks || tb[b] < 0 || uint32_t(tb[b]) >= pages) continue;
+        const uint64_t off = (uint64_t(tb[b]) * pt + p % pt) * width;
+        std::memcpy(kp.h<uint16_t>() + off, kh_.h<uint16_t>() + uint64_t(p) * width, size_t(width) * 2u);
+        std::memcpy(vp.h<uint16_t>() + off, vh_.h<uint16_t>() + uint64_t(p) * width, size_t(width) * 2u);
+    }
+    MgPagedKv kv{};
+    kv.k_pool      = kp.d<void>();
+    kv.v_pool      = vp.d<void>();
+    kv.block_table = table.d<const int32_t>();
+    kv.page_tokens = pt;
+    kv.num_pages   = pages;
+    kv.max_blocks  = max_blocks;
+    kv.kv_dtype    = KVDtype::BF16;
+    if (!ok_or(mg_prefill_full_attn_gqa(st(), q.d<const uint16_t>(), kv, o_ref.d<uint16_t>(), T, int32_t(pos0), qh, kh,
+                                        kMgHeadDim),
+               why) ||
+        !ok_or(mg_attn_gate_exact(st(), o_ref.d<const uint16_t>(), g.d<const uint16_t>(), o_ref_g.d<uint16_t>(), T,
+                                  qh * kMgHeadDim),
+               why) ||
+        !ok_or(mg_prefill_full_attn_gqa_mma(st(), q.d<const uint16_t>(), kv, o_mma.d<uint16_t>(), T, int32_t(pos0), qh,
+                                            kh, kMgHeadDim, kMgSoftmaxScale, nullptr),
+               why) ||
+        !ok_or(mg_prefill_full_attn_gqa_mma(st(), q.d<const uint16_t>(), kv, o_mma_g.d<uint16_t>(), T, int32_t(pos0), qh,
+                                            kh, kMgHeadDim, kMgSoftmaxScale, g.d<const uint16_t>()),
+               why) ||
+        !sync(why))
+        return false;
+    return compare_mma(o_mma, o_ref, "full_mma ungated", why) &&
+           compare_mma(o_mma_g, o_ref_g, "full_mma gated", why);
+}
+
 bool gpu_props(const prop::Config& base) {
     prop::Config cfg = base;
     cfg.trials       = std::min<uint32_t>(cfg.trials, 16u);
     bool all         = true;
+    {
+        uint32_t     lb = 0u, regs = 0u, nk = 0u;
+        const Status st_a = mg_prefill_attn_gqa_mma_kernel_attrs_for_test(&lb, &regs, &nk);
+        const bool   ok_a = st_a.ok() && lb == 0u && nk == 8u && regs <= 255u;
+        if (!ok_a)
+            std::fprintf(stderr, "FAIL G0 attrs: ok=%d lb=%u nk=%u regs=%u %s\n", ok_a, lb, nk, regs,
+                         st_a.message.c_str());
+        else
+            std::printf("PASS G0 mg_prefill_attn_gqa_mma_kernel_attrs (nk=8, localSizeBytes=0, maxRegs=%u)\n", regs);
+        all = ok_a && all;
+    }
     all = prop::check<GIn>(
               "G1 prefill_swa_attn_gqa vs mg_swa_attn_exact (ring wrap) + legacy", cfg,
               [](prop::Rng& r) {
@@ -542,6 +682,40 @@ bool gpu_props(const prop::Config& base) {
                   return in;
               },
               g_full, show_g) &&
+          all;
+
+    all = prop::check<GIn>(
+              "G3 prefill_swa_attn_gqa_mma (ungated + fused gate) vs IEEE-strict gqa (+ mg_attn_gate_exact)", cfg,
+              [](prop::Rng& r) {
+                  GIn in;
+                  in.seed   = r.next_u64();
+                  in.kh     = uint32_t(r.range(1, 2));
+                  in.G      = 16u;
+                  in.T      = gen_T(r);
+                  in.window = r.chance(5, 10) ? kMgSlidingWindow : uint32_t(r.range(16, 300));
+                  in.cap    = in.window + uint32_t(r.below(32));
+                  in.hist   = r.chance(1, 3) ? uint32_t(r.below(40)) : uint32_t(r.range(in.cap, 3u * in.cap + 64u));
+                  return in;
+              },
+              g_swa_mma, show_g) &&
+          all;
+
+    all = prop::check<GIn>(
+              "G4 prefill_full_attn_gqa_mma (ungated + fused gate, paged) vs IEEE-strict gqa (+ mg_attn_gate_exact)",
+              cfg,
+              [](prop::Rng& r) {
+                  static const uint32_t kPt[] = {16u, 64u, 256u};
+                  GIn                   in;
+                  in.seed  = r.next_u64();
+                  in.kh    = uint32_t(r.range(1, 2));
+                  in.G     = 16u;
+                  in.T     = gen_T(r);
+                  in.pt    = pick(r, kPt);
+                  in.hist  = r.chance(1, 3) ? uint32_t(r.below(50)) : uint32_t(r.range(200, 4000));
+                  in.flags = uint32_t(r.below(4));
+                  return in;
+              },
+              g_full_mma, show_g) &&
           all;
     return all;
 }
