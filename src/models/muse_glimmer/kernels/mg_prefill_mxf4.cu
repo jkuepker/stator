@@ -81,20 +81,30 @@ static_assert(Tile<kCfg128>::kBM == 128u && Tile<kCfg64>::kBM == 64u && Tile<kCf
 //   2 x (55296 + 1024) = 112640 B > 102400 B => 1 CTA / SM (8 warps: the occupancy cliff the 3-stage ring avoids).
 //   => kept at 3 stages (asserted below). BM 32, T = 2 with 4 stages would also drop 4 -> 3 CTAs / SM; BM 64 could
 //   hold 4 stages but its residency is register-bound — no change without a GB10 measurement.
-template <uint32_t kTileCfg, uint32_t kTerms>
-inline constexpr uint32_t kStagesOf = (kTileCfg == kCfg128 && kTerms == 1u) ? 4u : 3u;
+template <uint32_t kTileCfg, uint32_t kTerms, uint32_t kGKt = 1u>
+inline constexpr uint32_t kStagesOf =
+    (kGKt == 1u) ? ((kTileCfg == kCfg128 && kTerms == 1u) ? 4u : 3u)
+                 : ((kTileCfg == kCfg64 && kTerms == 1u) ? 3u : 2u);
 
-// Per-stage SMEM: A E2M1 [T][BM][32 B] | B E2M1 [BN][32 B] | A scales [T][kSAW] words | B scales [BN] words.
+// Whether (kTileCfg, kTerms) is eligible for kGKt = 2 multi-k-tile cp.async staging (static SMEM <= 48 KiB and
+// kMinCtas * (kBytes + 1024) <= 100 KiB on sm_121a).
 template <uint32_t kTileCfg, uint32_t kTerms>
+inline constexpr bool kGKt2Eligible =
+    (kTileCfg == kCfg128 && kTerms == 1u) || (kTileCfg == kCfg64) || (kTileCfg == kCfg32 && kTerms == 1u);
+
+// Per-stage SMEM (one k-tile): A E2M1 [T][BM][32 B] | B E2M1 [BN][32 B] | A scales [T][kSAW] words | B scales [BN] words.
+// For kGKt > 1, kGKt k-tiles are packed sequentially inside each stage (kStage = kGKt * kSubStage).
+template <uint32_t kTileCfg, uint32_t kTerms, uint32_t kGKt = 1u>
 struct Smem {
-    static constexpr uint32_t kBM     = Tile<kTileCfg>::kBM;
-    static constexpr uint32_t kSAW    = Tile<kTileCfg>::kSAW;
-    static constexpr uint32_t kBQOff  = kTerms * kBM * 32u;
-    static constexpr uint32_t kASOff  = kBQOff + kBN * 32u;
-    static constexpr uint32_t kBSOff  = kASOff + kTerms * kSAW * 4u;
-    static constexpr uint32_t kStage  = kBSOff + kBN * 4u;
-    static constexpr uint32_t kStages = kStagesOf<kTileCfg, kTerms>;
-    static constexpr uint32_t kBytes  = kStages * kStage;
+    static constexpr uint32_t kBM       = Tile<kTileCfg>::kBM;
+    static constexpr uint32_t kSAW      = Tile<kTileCfg>::kSAW;
+    static constexpr uint32_t kBQOff    = kTerms * kBM * 32u;
+    static constexpr uint32_t kASOff    = kBQOff + kBN * 32u;
+    static constexpr uint32_t kBSOff    = kASOff + kTerms * kSAW * 4u;
+    static constexpr uint32_t kSubStage = kBSOff + kBN * 4u;
+    static constexpr uint32_t kStage    = kGKt * kSubStage;
+    static constexpr uint32_t kStages   = kStagesOf<kTileCfg, kTerms, kGKt>;
+    static constexpr uint32_t kBytes    = kStages * kStage;
 };
 static_assert(Smem<kCfg128, 1u>::kStage == 9216u && Smem<kCfg128, 2u>::kStage == 13824u, "audit table (BM 128)");
 static_assert(Smem<kCfg64, 1u>::kStage == 6912u && Smem<kCfg64, 2u>::kStage == 9216u, "audit table (BM 64)");
@@ -103,6 +113,9 @@ static_assert(4u * Smem<kCfg128, 2u>::kStage > 48u * 1024u &&
                   2u * (4u * Smem<kCfg128, 2u>::kStage + 1024u) > 100u * 1024u,
               "T = 2, BM 128: a 4-stage ring cannot keep 2 CTAs / SM on sm_12x => 3 stages");
 static_assert(Smem<kCfg128, 1u>::kStages == 4u && Smem<kCfg128, 2u>::kStages == 3u, "audited ring depths");
+static_assert(Smem<kCfg128, 1u, 2u>::kBytes == 36864u && Smem<kCfg64, 1u, 2u>::kBytes == 41472u &&
+                  Smem<kCfg64, 2u, 2u>::kBytes == 36864u && Smem<kCfg32, 1u, 2u>::kBytes == 23552u,
+              "audited kGKt=2 ring bytes");
 
 struct MgxQuantParams {
     const uint16_t* x;
@@ -134,6 +147,52 @@ struct MgxGemmParams {
     uint32_t       k;
     uint32_t       ldo;
     uint32_t       out_pair;  // 1 => out + r * ldo + c (c even) is aligned for a 2-element store
+};
+
+// Segment descriptor for fused 4-segment Q / K / V / Gate projection (select-chain, no dynamic indexing => LOCAL:0).
+struct MgxQkvgSeg {
+    const uint8_t* w;
+    const uint8_t* sb;
+    uint16_t*      out;
+    float          scalar_scale;
+    uint32_t       n;
+    uint32_t       gx_end;  // exclusive prefix sum of ceil_div(w_i.n, kBN)
+    uint32_t       out_pair;
+};
+struct MgxQkvgParams {
+    const uint8_t* aq;
+    const uint8_t* as;
+    const float*   a_row;
+    uint64_t       aq_row;
+    uint64_t       as_term;
+    uint64_t       as_kt;
+    uint32_t       rows;
+    uint32_t       k;
+    MgxQkvgSeg     s0;
+    MgxQkvgSeg     s1;
+    MgxQkvgSeg     s2;
+    MgxQkvgSeg     s3;
+};
+
+// Params for fused Gate + Up + SwiGLU projection (BF16 out, single launch over shared quantized `a`).
+struct MgxGateUpParams {
+    const uint8_t* aq;
+    const uint8_t* as;
+    const float*   a_row;
+    const uint8_t* wg;
+    const uint8_t* sbg;
+    const uint8_t* wu;
+    const uint8_t* sbu;
+    uint16_t*      out;
+    uint64_t       aq_row;
+    uint64_t       as_term;
+    uint64_t       as_kt;
+    float          ss_g;
+    float          ss_u;
+    uint32_t       rows;
+    uint32_t       n;
+    uint32_t       k;
+    uint32_t       out_pair;
 };
 
 // Fused norm + quant (A'). q.x / q.ldx are unused (the activation is produced in SMEM); q.k == row width == norm dim.
@@ -840,22 +899,23 @@ __global__ void mg_nvfp4_mxf4_glu_quant_kernel(MgxGluQuantParams p) {
 // 2 ldmatrix.x4 (B, 4 subtiles) + 1 ld.shared.v4 (B scales) once, then per term 1 ld.shared.v4 / .v2 (A scales of
 // all kMT m16 tiles) and per (m16, term) 1 ldmatrix.x4 (A) + 4 MMAs into the SAME accumulators.
 // =====================================================================================================================
-template <uint32_t kTileCfg, uint32_t kTerms, bool kF32>
+template <uint32_t kTileCfg, uint32_t kTerms, bool kF32, uint32_t kGKt = 1u>
 __launch_bounds__(Tile<kTileCfg>::kThreads, Tile<kTileCfg>::kMinCtas)
 __global__ void mg_nvfp4_mxf4_gemm_kernel(MgxGemmParams p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     using TC = Tile<kTileCfg>;
-    using SM = Smem<kTileCfg, kTerms>;
+    using SM = Smem<kTileCfg, kTerms, kGKt>;
     constexpr uint32_t kThreads = TC::kThreads;
     constexpr uint32_t kBM      = TC::kBM;
     constexpr uint32_t kMT      = TC::kMT;
     constexpr uint32_t kSAW     = TC::kSAW;
     constexpr uint32_t kStages  = SM::kStages;
-    constexpr uint32_t kAQc     = kTerms * kBM * 2u;  // 16 B A E2M1 chunks / stage
+    constexpr uint32_t kAQc     = kTerms * kBM * 2u;  // 16 B A E2M1 chunks / sub-stage
     constexpr uint32_t kAQi     = (kAQc + kThreads - 1u) / kThreads;
-    constexpr uint32_t kASc     = kTerms * kSAW / 4u;  // 16 B A scale chunks / stage
+    constexpr uint32_t kASc     = kTerms * kSAW / 4u;  // 16 B A scale chunks / sub-stage
     constexpr uint32_t kBQi     = (kBN * 2u) / kThreads;  // 16 B B E2M1 chunks / thread
     static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
+    static_assert(kGKt == 1u || kGKt == 2u, "1 or 2 k-tiles per stage");
     static_assert(kMT == 2u || kMT == 4u, "2 or 4 m16 tiles per warp");
     static_assert(kASc <= kThreads && kBN <= kThreads && (kBN * 2u) % kThreads == 0u, "loader coverage");
     static_assert(SM::kStage % 128u == 0u, "stages stay 128 B aligned");
@@ -884,13 +944,12 @@ __global__ void mg_nvfp4_mxf4_gemm_kernel(MgxGemmParams p) {
     const uint32_t m0        = (first_m + in_group % group_m) * kBM;  // m0 < rows, m0 + kBM <= rows_padded
     const uint32_t c0        = (in_group / group_m) * kBN;            // weight row base
 
-    const uint32_t nk = p.k >> 6;
-    const uint64_t kh = p.k >> 1;  // weight E2M1 bytes per row
-    const uint64_t kb = p.k >> 4;  // block-scale bytes per weight row (% 4 == 0)
+    const uint32_t nk  = p.k >> 6;
+    const uint32_t nst = (kGKt == 2u) ? (nk >> 1) : nk;
+    const uint64_t kh  = p.k >> 1;  // weight E2M1 bytes per row
+    const uint64_t kb  = p.k >> 4;  // block-scale bytes per weight row (% 4 == 0)
 
     // ---- cp.async producers. A rows m0 .. m0 + kBM - 1 < rows_padded always exist (zero-padded by the quantizer).
-    // Thread mapping term-outer (chunk idx -> term idx / 2 BM, row, half): every 8-thread cp.async phase writes 128
-    // distinct-bank SMEM bytes.
     const uint8_t* aq_src[kAQi];
     uint32_t       aq_dst[kAQi];
     bool           aq_on[kAQi];
@@ -906,8 +965,6 @@ __global__ void mg_nvfp4_mxf4_gemm_kernel(MgxGemmParams p) {
         aq_src[i]           = p.aq + uint64_t(m0 + row) * p.aq_row + t * 32u + half * 16u;
         aq_dst[i]           = t * (kBM * 32u) + row * 32u + ((half ^ ((row >> 2) & 1u)) << 4);
     }
-    // A scales: the kSAW (>= 64) slot-permuted words of the 64-row block(s) starting at m0 & ~63 (BM 32 stages its whole
-    // 64-row block; rows_padded % 128 == 0 so it always exists), copied verbatim in 16 B chunks.
     const uint32_t       ma     = m0 & ~63u;
     const bool           as_on  = tid < kASc;
     const uint32_t       as_t   = as_on ? tid / (kSAW / 4u) : 0u;
@@ -916,7 +973,6 @@ __global__ void mg_nvfp4_mxf4_gemm_kernel(MgxGemmParams p) {
     const uint32_t       as_dst = SM::kASOff + as_t * (kSAW * 4u) + as_j * 16u;
     const uint64_t       as_kt  = p.as_kt;
 
-    // B (raw weight rows): SMEM row br <- weight row c0 + br (zero-filled beyond n).
     const uint8_t* bq_src[kBQi];
     uint32_t       bq_dst[kBQi];
     uint32_t       bq_bytes[kBQi];
@@ -931,8 +987,6 @@ __global__ void mg_nvfp4_mxf4_gemm_kernel(MgxGemmParams p) {
         bq_dst[i]           = SM::kBQOff + br * 32u + ((half ^ ((br >> 2) & 1u)) << 4);
         bq_bytes[i]         = ok ? 16u : 0u;
     }
-    // B block scales: thread tid < kBN copies the word of SMEM row br = tid into slot (br % 8) * 16 + (wn of br) * 4 +
-    // (subtile of br), so lane gid of warp column wn reads its 4 subtile words with ONE ld.shared.v4.
     const bool           bs_on    = tid < kBN;
     const uint32_t       bs_br    = tid & (kBN - 1u);
     const uint32_t       bs_grow  = c0 + bs_br;
@@ -943,11 +997,9 @@ __global__ void mg_nvfp4_mxf4_gemm_kernel(MgxGemmParams p) {
     const uint32_t       bs_bytes = bs_ok ? 4u : 0u;
 
     const uint32_t s_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
-    // By-value captures only (no address of the kernel parameter / register arrays escapes => LOCAL 0).
-    auto issue = [=](uint32_t kt, uint32_t stage) {
-        const uint32_t sb = s_base + stage * SM::kStage;
-        const uint64_t ko = uint64_t(kt) * 32u;             // B: 32 B per row and k-tile
-        const uint64_t ka = uint64_t(kt) * (kTerms * 32u);  // A: T x 32 B per row and k-tile (term-interleaved)
+    auto issue_sub = [=](uint32_t kt, uint32_t sb) {
+        const uint64_t ko = uint64_t(kt) * 32u;
+        const uint64_t ka = uint64_t(kt) * (kTerms * 32u);
 #pragma unroll
         for (uint32_t i = 0u; i < kAQi; ++i) {
             if (aq_on[i]) mgx_cp16(sb + aq_dst[i], aq_src[i] + ka, 16u);
@@ -957,21 +1009,21 @@ __global__ void mg_nvfp4_mxf4_gemm_kernel(MgxGemmParams p) {
         for (uint32_t i = 0u; i < kBQi; ++i) mgx_cp16(sb + bq_dst[i], bq_src[i] + ko, bq_bytes[i]);
         if (bs_on) mgx_cp4(sb + bs_dst, bs_src + uint64_t(kt) * 4u, bs_bytes);
     };
+    auto issue = [=](uint32_t st_idx, uint32_t stage) {
+        const uint32_t sb = s_base + stage * SM::kStage;
+#pragma unroll
+        for (uint32_t g = 0u; g < kGKt; ++g) issue_sub(st_idx * kGKt + g, sb + g * SM::kSubStage);
+    };
 
-    // ---- ldmatrix / ld.shared consumer addressing (every 8-row group starts at a multiple of 8, so the swizzle bit of
-    // row base + r8 is (r8 >> 2) & 1).
     const uint32_t q8  = lane >> 3;
     const uint32_t r8  = lane & 7u;
     const uint32_t swz = (r8 >> 2) & 1u;
-    // A fragment of m16 tile mt: matrices 0 / 1 = rows +0..7 / +8..15 at half 0, matrices 2 / 3 = same rows at half 1.
     const uint32_t a_ld = (wm * (16u * kMT) + ((q8 & 1u) << 3) + r8) * 32u + (((q8 >> 1) ^ swz) << 4);
-    // A scales: this lane's rows are rb + gid + 8 (tig & 1) + 16 mt, rb = the warp's first row relative to m0 & ~63.
     const uint32_t a_rb = (m0 & 63u) + wm * (16u * kMT);
     const uint32_t a_sc = SM::kASOff + ((a_rb >> 6) * 64u + ((gid << 1) | (tig & 1u)) * 4u + ((a_rb & 63u) >> 4)) * 4u;
     uint32_t       b_ld[2];
 #pragma unroll
     for (uint32_t pp = 0u; pp < 2u; ++pp) {
-        // matrices 0 / 1: subtile 2 pp at half 0 / 1; matrices 2 / 3: subtile 2 pp + 1 at half 0 / 1.
         const uint32_t j    = 2u * pp + (q8 >> 1);
         const uint32_t base = wn * 32u + j * 8u;
         b_ld[pp]            = SM::kBQOff + (base + r8) * 32u + (((q8 & 1u) ^ swz) << 4);
@@ -990,76 +1042,90 @@ __global__ void mg_nvfp4_mxf4_gemm_kernel(MgxGemmParams p) {
 
 #pragma unroll
     for (uint32_t s = 0u; s + 1u < kStages; ++s) {
-        if (s < nk) issue(s, s);
+        if (s < nst) issue(s, s);
         mgx_commit();
     }
     uint32_t rd = 0u;
     uint32_t wr = kStages - 1u;
 #pragma unroll 1
-    for (uint32_t kt = 0u; kt < nk; ++kt) {
-        mgx_wait<int(kStages) - 2>();  // k-tile kt landed (this thread's copies)
-        __syncthreads();               // ... and every thread's; stage wr (k-tile kt - 1) fully consumed
-        const uint32_t sb = s_base + rd * SM::kStage;
-        rd                = (rd + 1u == kStages) ? 0u : rd + 1u;
+    for (uint32_t st_idx = 0u; st_idx < nst; ++st_idx) {
+        mgx_wait<int(kStages) - 2>();
+        __syncthreads();
+        const uint32_t sb_stage = s_base + rd * SM::kStage;
+        rd                      = (rd + 1u == kStages) ? 0u : rd + 1u;
 
-        // B fragments, B scales and term-0 A scales in flight FIRST (latency hidden behind the next issue()).
-        uint32_t bf[2][4];
-        mgx_ldsm4(sb + b_ld[0], bf[0]);
-        mgx_ldsm4(sb + b_ld[1], bf[1]);
-        const uint4 sbv = mgx_lds128(sb + b_sc);
+        // First sub-stage B fragments, B scales and term-0 A scales in flight BEFORE next issue().
+        uint32_t bf0[2][4];
+        mgx_ldsm4(sb_stage + b_ld[0], bf0[0]);
+        mgx_ldsm4(sb_stage + b_ld[1], bf0[1]);
+        const uint4 sbv0 = mgx_lds128(sb_stage + b_sc);
         uint32_t    saw0[kMT];
         if constexpr (kMT == 4u) {
-            const uint4 v = mgx_lds128(sb + a_sc);
+            const uint4 v = mgx_lds128(sb_stage + a_sc);
             saw0[0]       = v.x;
             saw0[1]       = v.y;
             saw0[2]       = v.z;
             saw0[3]       = v.w;
         } else {
-            const uint2 v = mgx_lds64(sb + a_sc);
+            const uint2 v = mgx_lds64(sb_stage + a_sc);
             saw0[0]       = v.x;
             saw0[1]       = v.y;
         }
 
-        if (kt + kStages - 1u < nk) issue(kt + kStages - 1u, wr);
+        if (st_idx + kStages - 1u < nst) issue(st_idx + kStages - 1u, wr);
         mgx_commit();
         wr = (wr + 1u == kStages) ? 0u : wr + 1u;
 
-        const uint32_t sbw[4] = {sbv.x, sbv.y, sbv.z, sbv.w};
         // Per element the accumulation order is fixed: k-tile ascending, term 0 then term 1.
 #pragma unroll
-        for (uint32_t t = 0u; t < kTerms; ++t) {
-            uint32_t saw[kMT];
-            if (t == 0u) {
+        for (uint32_t g = 0u; g < kGKt; ++g) {
+            const uint32_t sb = sb_stage + g * SM::kSubStage;
+            uint32_t       bf[2][4];
+            uint4          sbv;
+            if (g == 0u) {
 #pragma unroll
-                for (uint32_t mt = 0u; mt < kMT; ++mt) saw[mt] = saw0[mt];
-            } else if constexpr (kMT == 4u) {
-                const uint4 v = mgx_lds128(sb + a_sc + t * (kSAW * 4u));
-                saw[0]        = v.x;
-                saw[1]        = v.y;
-                saw[2]        = v.z;
-                saw[3]        = v.w;
+                for (uint32_t pp = 0u; pp < 2u; ++pp)
+#pragma unroll
+                    for (uint32_t e = 0u; e < 4u; ++e) bf[pp][e] = bf0[pp][e];
+                sbv = sbv0;
             } else {
-                const uint2 v = mgx_lds64(sb + a_sc + t * (kSAW * 4u));
-                saw[0]        = v.x;
-                saw[1]        = v.y;
+                mgx_ldsm4(sb + b_ld[0], bf[0]);
+                mgx_ldsm4(sb + b_ld[1], bf[1]);
+                sbv = mgx_lds128(sb + b_sc);
             }
+            const uint32_t sbw[4] = {sbv.x, sbv.y, sbv.z, sbv.w};
 #pragma unroll
-            for (uint32_t mt = 0u; mt < kMT; ++mt) {
-                uint32_t af[4];
-                mgx_ldsm4(sb + t * (kBM * 32u) + a_ld + mt * 512u, af);
+            for (uint32_t t = 0u; t < kTerms; ++t) {
+                uint32_t saw[kMT];
+                if (g == 0u && t == 0u) {
 #pragma unroll
-                for (uint32_t nt = 0u; nt < 4u; ++nt) {
-                    mgx_mma(acc[mt][nt], af, bf[nt >> 1][(nt & 1u) * 2u], bf[nt >> 1][(nt & 1u) * 2u + 1u], saw[mt],
-                            sbw[nt]);
+                    for (uint32_t mt = 0u; mt < kMT; ++mt) saw[mt] = saw0[mt];
+                } else if constexpr (kMT == 4u) {
+                    const uint4 v = mgx_lds128(sb + a_sc + t * (kSAW * 4u));
+                    saw[0]        = v.x;
+                    saw[1]        = v.y;
+                    saw[2]        = v.z;
+                    saw[3]        = v.w;
+                } else {
+                    const uint2 v = mgx_lds64(sb + a_sc + t * (kSAW * 4u));
+                    saw[0]        = v.x;
+                    saw[1]        = v.y;
+                }
+#pragma unroll
+                for (uint32_t mt = 0u; mt < kMT; ++mt) {
+                    uint32_t af[4];
+                    mgx_ldsm4(sb + t * (kBM * 32u) + a_ld + mt * 512u, af);
+#pragma unroll
+                    for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                        mgx_mma(acc[mt][nt], af, bf[nt >> 1][(nt & 1u) * 2u], bf[nt >> 1][(nt & 1u) * 2u + 1u], saw[mt],
+                                sbw[nt]);
+                    }
                 }
             }
         }
     }
-    mgx_wait<0>();  // drain the trailing (empty) groups: nothing may be in flight at exit
+    mgx_wait<0>();
 
-    // ---- Epilogue: acc[mt][j][2 h + e] = D[row m0 + wm * 16 kMT + mt * 16 + 8 h + gid][subtile j, col 2 tig + e].
-    //      y = mul.rn(mul.rn(acc, s_row), scalar_scale): acc * s_row is exact (power of 2) => ONE rounding at the
-    //      scalar scale, the same rounding point as the exact GEMV's acc * scalar_scale.
     const float ss = p.scalar_scale;
 #pragma unroll
     for (uint32_t mt = 0u; mt < kMT; ++mt) {
@@ -1070,7 +1136,7 @@ __global__ void mg_nvfp4_mxf4_gemm_kernel(MgxGemmParams p) {
             const float srow = __ldg(&p.a_row[r]);
 #pragma unroll
             for (uint32_t j = 0u; j < 4u; ++j) {
-                const uint32_t c = c0 + wn * 32u + j * 8u + 2u * tig;  // even
+                const uint32_t c = c0 + wn * 32u + j * 8u + 2u * tig;
                 if (c >= p.n) continue;
                 const bool     two  = c + 1u < p.n;
                 const float    y0   = mgx_mul_rn(mgx_mul_rn(acc[mt][j][2u * h], srow), ss);
@@ -1101,7 +1167,479 @@ __global__ void mg_nvfp4_mxf4_gemm_kernel(MgxGemmParams p) {
 #else
     (void)p;
 #if defined(__CUDA_ARCH__)
-    __trap();  // unreachable: the host dispatch is gated on mg_nvfp4_prefill_mxf4_device_ok() (sm_120+)
+    __trap();
+#endif
+#endif
+}
+
+// =====================================================================================================================
+// (B') Fused 4-segment Q / K / V / Gate GEMM (BF16 out, select-chain => LOCAL:0, 0-bit == 4 separate GEMMs).
+// =====================================================================================================================
+template <uint32_t kTileCfg, uint32_t kTerms>
+__launch_bounds__(Tile<kTileCfg>::kThreads, Tile<kTileCfg>::kMinCtas)
+__global__ void mg_nvfp4_mxf4_qkvg_kernel(MgxQkvgParams p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    using TC = Tile<kTileCfg>;
+    using SM = Smem<kTileCfg, kTerms, 1u>;
+    constexpr uint32_t kThreads = TC::kThreads;
+    constexpr uint32_t kBM      = TC::kBM;
+    constexpr uint32_t kMT      = TC::kMT;
+    constexpr uint32_t kSAW     = TC::kSAW;
+    constexpr uint32_t kStages  = SM::kStages;
+    constexpr uint32_t kAQc     = kTerms * kBM * 2u;
+    constexpr uint32_t kAQi     = (kAQc + kThreads - 1u) / kThreads;
+    constexpr uint32_t kASc     = kTerms * kSAW / 4u;
+    constexpr uint32_t kBQi     = (kBN * 2u) / kThreads;
+    __shared__ __align__(128) uint8_t smem[SM::kBytes];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t wn   = warp & 3u;
+    const uint32_t wm   = warp >> 2;
+    const uint32_t gid  = lane >> 2;
+    const uint32_t tig  = lane & 3u;
+
+    const uint32_t bx = blockIdx.x;
+    // Select-chain over 4 segments (zero dynamic indexing => LOCAL:0).
+    MgxQkvgSeg seg = p.s3;
+    uint32_t   gx0 = p.s2.gx_end;
+    if (bx < p.s0.gx_end) {
+        seg = p.s0;
+        gx0 = 0u;
+    } else if (bx < p.s1.gx_end) {
+        seg = p.s1;
+        gx0 = p.s0.gx_end;
+    } else if (bx < p.s2.gx_end) {
+        seg = p.s2;
+        gx0 = p.s1.gx_end;
+    }
+    const uint32_t m0 = blockIdx.y * kBM;
+    const uint32_t c0 = (bx - gx0) * kBN;
+
+    const uint32_t nk = p.k >> 6;
+    const uint64_t kh = p.k >> 1;
+    const uint64_t kb = p.k >> 4;
+
+    const uint8_t* aq_src[kAQi];
+    uint32_t       aq_dst[kAQi];
+    bool           aq_on[kAQi];
+#pragma unroll
+    for (uint32_t i = 0u; i < kAQi; ++i) {
+        const uint32_t idx  = tid + i * kThreads;
+        aq_on[i]            = idx < kAQc;
+        const uint32_t ii   = aq_on[i] ? idx : 0u;
+        const uint32_t t    = ii / (kBM * 2u);
+        const uint32_t rem  = ii % (kBM * 2u);
+        const uint32_t row  = rem >> 1;
+        const uint32_t half = rem & 1u;
+        aq_src[i]           = p.aq + uint64_t(m0 + row) * p.aq_row + t * 32u + half * 16u;
+        aq_dst[i]           = t * (kBM * 32u) + row * 32u + ((half ^ ((row >> 2) & 1u)) << 4);
+    }
+    const uint32_t       ma     = m0 & ~63u;
+    const bool           as_on  = tid < kASc;
+    const uint32_t       as_t   = as_on ? tid / (kSAW / 4u) : 0u;
+    const uint32_t       as_j   = as_on ? tid % (kSAW / 4u) : 0u;
+    const uint8_t* const as_src = p.as + as_t * p.as_term + uint64_t(ma + 4u * as_j) * 4u;
+    const uint32_t       as_dst = SM::kASOff + as_t * (kSAW * 4u) + as_j * 16u;
+    const uint64_t       as_kt  = p.as_kt;
+
+    const uint8_t* bq_src[kBQi];
+    uint32_t       bq_dst[kBQi];
+    uint32_t       bq_bytes[kBQi];
+#pragma unroll
+    for (uint32_t i = 0u; i < kBQi; ++i) {
+        const uint32_t idx  = tid + i * kThreads;
+        const uint32_t br   = idx >> 1;
+        const uint32_t half = idx & 1u;
+        const uint32_t grow = c0 + br;
+        const bool     ok   = grow < seg.n;
+        bq_src[i]           = seg.w + (ok ? uint64_t(grow) * kh : 0u) + half * 16u;
+        bq_dst[i]           = SM::kBQOff + br * 32u + ((half ^ ((br >> 2) & 1u)) << 4);
+        bq_bytes[i]         = ok ? 16u : 0u;
+    }
+    const bool           bs_on    = tid < kBN;
+    const uint32_t       bs_br    = tid & (kBN - 1u);
+    const uint32_t       bs_grow  = c0 + bs_br;
+    const bool           bs_ok    = bs_grow < seg.n;
+    const uint32_t       bs_slot  = (bs_br & 7u) * 16u + ((bs_br >> 3) & 3u) + (bs_br >> 5) * 4u;
+    const uint8_t* const bs_src   = seg.sb + (bs_ok ? uint64_t(bs_grow) * kb : 0u);
+    const uint32_t       bs_dst   = SM::kBSOff + bs_slot * 4u;
+    const uint32_t       bs_bytes = bs_ok ? 4u : 0u;
+
+    const uint32_t s_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    auto issue = [=](uint32_t kt, uint32_t stage) {
+        const uint32_t sb = s_base + stage * SM::kStage;
+        const uint64_t ko = uint64_t(kt) * 32u;
+        const uint64_t ka = uint64_t(kt) * (kTerms * 32u);
+#pragma unroll
+        for (uint32_t i = 0u; i < kAQi; ++i) {
+            if (aq_on[i]) mgx_cp16(sb + aq_dst[i], aq_src[i] + ka, 16u);
+        }
+        if (as_on) mgx_cp16(sb + as_dst, as_src + uint64_t(kt) * as_kt, 16u);
+#pragma unroll
+        for (uint32_t i = 0u; i < kBQi; ++i) mgx_cp16(sb + bq_dst[i], bq_src[i] + ko, bq_bytes[i]);
+        if (bs_on) mgx_cp4(sb + bs_dst, bs_src + uint64_t(kt) * 4u, bs_bytes);
+    };
+
+    const uint32_t q8   = lane >> 3;
+    const uint32_t r8   = lane & 7u;
+    const uint32_t swz  = (r8 >> 2) & 1u;
+    const uint32_t a_ld = (wm * (16u * kMT) + ((q8 & 1u) << 3) + r8) * 32u + (((q8 >> 1) ^ swz) << 4);
+    const uint32_t a_rb = (m0 & 63u) + wm * (16u * kMT);
+    const uint32_t a_sc = SM::kASOff + ((a_rb >> 6) * 64u + ((gid << 1) | (tig & 1u)) * 4u + ((a_rb & 63u) >> 4)) * 4u;
+    uint32_t       b_ld[2];
+#pragma unroll
+    for (uint32_t pp = 0u; pp < 2u; ++pp) {
+        const uint32_t j    = 2u * pp + (q8 >> 1);
+        const uint32_t base = wn * 32u + j * 8u;
+        b_ld[pp]            = SM::kBQOff + (base + r8) * 32u + (((q8 & 1u) ^ swz) << 4);
+    }
+    const uint32_t b_sc = SM::kBSOff + (gid * 16u + wn * 4u) * 4u;
+
+    float acc[kMT][4][4];
+#pragma unroll
+    for (uint32_t mt = 0u; mt < kMT; ++mt)
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j)
+#pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) acc[mt][j][e] = 0.0f;
+
+#pragma unroll
+    for (uint32_t s = 0u; s + 1u < kStages; ++s) {
+        if (s < nk) issue(s, s);
+        mgx_commit();
+    }
+    uint32_t rd = 0u, wr = kStages - 1u;
+#pragma unroll 1
+    for (uint32_t kt = 0u; kt < nk; ++kt) {
+        mgx_wait<int(kStages) - 2>();
+        __syncthreads();
+        const uint32_t sb = s_base + rd * SM::kStage;
+        rd                = (rd + 1u == kStages) ? 0u : rd + 1u;
+
+        uint32_t bf[2][4];
+        mgx_ldsm4(sb + b_ld[0], bf[0]);
+        mgx_ldsm4(sb + b_ld[1], bf[1]);
+        const uint4 sbv = mgx_lds128(sb + b_sc);
+        uint32_t    saw0[kMT];
+        if constexpr (kMT == 4u) {
+            const uint4 v = mgx_lds128(sb + a_sc);
+            saw0[0]       = v.x;
+            saw0[1]       = v.y;
+            saw0[2]       = v.z;
+            saw0[3]       = v.w;
+        } else {
+            const uint2 v = mgx_lds64(sb + a_sc);
+            saw0[0]       = v.x;
+            saw0[1]       = v.y;
+        }
+
+        if (kt + kStages - 1u < nk) issue(kt + kStages - 1u, wr);
+        mgx_commit();
+        wr = (wr + 1u == kStages) ? 0u : wr + 1u;
+
+        const uint32_t sbw[4] = {sbv.x, sbv.y, sbv.z, sbv.w};
+#pragma unroll
+        for (uint32_t t = 0u; t < kTerms; ++t) {
+            uint32_t saw[kMT];
+            if (t == 0u) {
+#pragma unroll
+                for (uint32_t mt = 0u; mt < kMT; ++mt) saw[mt] = saw0[mt];
+            } else if constexpr (kMT == 4u) {
+                const uint4 v = mgx_lds128(sb + a_sc + t * (kSAW * 4u));
+                saw[0]        = v.x;
+                saw[1]        = v.y;
+                saw[2]        = v.z;
+                saw[3]        = v.w;
+            } else {
+                const uint2 v = mgx_lds64(sb + a_sc + t * (kSAW * 4u));
+                saw[0]        = v.x;
+                saw[1]        = v.y;
+            }
+#pragma unroll
+            for (uint32_t mt = 0u; mt < kMT; ++mt) {
+                uint32_t af[4];
+                mgx_ldsm4(sb + t * (kBM * 32u) + a_ld + mt * 512u, af);
+#pragma unroll
+                for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                    mgx_mma(acc[mt][nt], af, bf[nt >> 1][(nt & 1u) * 2u], bf[nt >> 1][(nt & 1u) * 2u + 1u], saw[mt],
+                            sbw[nt]);
+                }
+            }
+        }
+    }
+    mgx_wait<0>();
+
+    const float ss = seg.scalar_scale;
+#pragma unroll
+    for (uint32_t mt = 0u; mt < kMT; ++mt) {
+#pragma unroll
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            const uint32_t r = m0 + wm * (16u * kMT) + mt * 16u + h * 8u + gid;
+            if (r >= p.rows) continue;
+            const float srow = __ldg(&p.a_row[r]);
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t c = c0 + wn * 32u + j * 8u + 2u * tig;
+                if (c >= seg.n) continue;
+                const bool     two = c + 1u < seg.n;
+                const float    y0  = mgx_mul_rn(mgx_mul_rn(acc[mt][j][2u * h], srow), ss);
+                const float    y1  = mgx_mul_rn(mgx_mul_rn(acc[mt][j][2u * h + 1u], srow), ss);
+                uint16_t*      o   = seg.out + uint64_t(r) * seg.n + c;
+                const uint32_t b0  = mgx_f2bf(y0);
+                const uint32_t b1  = mgx_f2bf(y1);
+                if (two && seg.out_pair != 0u) {
+                    *reinterpret_cast<uint32_t*>(o) = b0 | (b1 << 16);
+                } else {
+                    o[0] = static_cast<uint16_t>(b0);
+                    if (two) o[1] = static_cast<uint16_t>(b1);
+                }
+            }
+        }
+    }
+#else
+    (void)p;
+#if defined(__CUDA_ARCH__)
+    __trap();
+#endif
+#endif
+}
+
+// =====================================================================================================================
+// (B'') Fused Gate + Up + SwiGLU GEMM (BF16 out, single launch over shared `a`, 0-bit == 2 GEMMs + mg_swiglu_exact).
+// =====================================================================================================================
+template <uint32_t kTileCfg, uint32_t kTerms>
+__launch_bounds__(Tile<kTileCfg>::kThreads, Tile<kTileCfg>::kMinCtas)
+__global__ void mg_nvfp4_mxf4_gate_up_swiglu_kernel(MgxGateUpParams p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    using TC = Tile<kTileCfg>;
+    using SM = Smem<kTileCfg, kTerms, 1u>;
+    constexpr uint32_t kThreads = TC::kThreads;
+    constexpr uint32_t kBM      = TC::kBM;
+    constexpr uint32_t kMT      = TC::kMT;
+    constexpr uint32_t kSAW     = TC::kSAW;
+    constexpr uint32_t kStages  = SM::kStages;
+    constexpr uint32_t kAQc     = kTerms * kBM * 2u;
+    constexpr uint32_t kAQi     = (kAQc + kThreads - 1u) / kThreads;
+    constexpr uint32_t kASc     = kTerms * kSAW / 4u;
+    constexpr uint32_t kBQi     = (kBN * 2u) / kThreads;
+    __shared__ __align__(128) uint8_t smem[SM::kBytes];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t wn   = warp & 3u;
+    const uint32_t wm   = warp >> 2;
+    const uint32_t gid  = lane >> 2;
+    const uint32_t tig  = lane & 3u;
+
+    const uint32_t num_n     = gridDim.x;
+    const uint32_t num_m     = gridDim.y;
+    const uint32_t pid       = blockIdx.y * num_n + blockIdx.x;
+    const uint32_t per_group = kGroupM * num_n;
+    const uint32_t group_id  = pid / per_group;
+    const uint32_t first_m   = group_id * kGroupM;
+    const uint32_t group_m   = mgx_minu(num_m - first_m, kGroupM);
+    const uint32_t in_group  = pid - group_id * per_group;
+    const uint32_t m0        = (first_m + in_group % group_m) * kBM;
+    const uint32_t c0        = (in_group / group_m) * kBN;
+
+    const uint32_t nk = p.k >> 6;
+    const uint64_t kh = p.k >> 1;
+    const uint64_t kb = p.k >> 4;
+
+    const uint8_t* aq_src[kAQi];
+    uint32_t       aq_dst[kAQi];
+    bool           aq_on[kAQi];
+#pragma unroll
+    for (uint32_t i = 0u; i < kAQi; ++i) {
+        const uint32_t idx  = tid + i * kThreads;
+        aq_on[i]            = idx < kAQc;
+        const uint32_t ii   = aq_on[i] ? idx : 0u;
+        const uint32_t t    = ii / (kBM * 2u);
+        const uint32_t rem  = ii % (kBM * 2u);
+        const uint32_t row  = rem >> 1;
+        const uint32_t half = rem & 1u;
+        aq_src[i]           = p.aq + uint64_t(m0 + row) * p.aq_row + t * 32u + half * 16u;
+        aq_dst[i]           = t * (kBM * 32u) + row * 32u + ((half ^ ((row >> 2) & 1u)) << 4);
+    }
+    const uint32_t       ma     = m0 & ~63u;
+    const bool           as_on  = tid < kASc;
+    const uint32_t       as_t   = as_on ? tid / (kSAW / 4u) : 0u;
+    const uint32_t       as_j   = as_on ? tid % (kSAW / 4u) : 0u;
+    const uint8_t* const as_src = p.as + as_t * p.as_term + uint64_t(ma + 4u * as_j) * 4u;
+    const uint32_t       as_dst = SM::kASOff + as_t * (kSAW * 4u) + as_j * 16u;
+    const uint64_t       as_kt  = p.as_kt;
+
+    const uint32_t s_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    const uint32_t q8     = lane >> 3;
+    const uint32_t r8     = lane & 7u;
+    const uint32_t swz    = (r8 >> 2) & 1u;
+    const uint32_t a_ld   = (wm * (16u * kMT) + ((q8 & 1u) << 3) + r8) * 32u + (((q8 >> 1) ^ swz) << 4);
+    const uint32_t a_rb   = (m0 & 63u) + wm * (16u * kMT);
+    const uint32_t a_sc   = SM::kASOff + ((a_rb >> 6) * 64u + ((gid << 1) | (tig & 1u)) * 4u + ((a_rb & 63u) >> 4)) * 4u;
+    uint32_t       b_ld[2];
+#pragma unroll
+    for (uint32_t pp = 0u; pp < 2u; ++pp) {
+        const uint32_t j    = 2u * pp + (q8 >> 1);
+        const uint32_t base = wn * 32u + j * 8u;
+        b_ld[pp]            = SM::kBQOff + (base + r8) * 32u + (((q8 & 1u) ^ swz) << 4);
+    }
+    const uint32_t b_sc = SM::kBSOff + (gid * 16u + wn * 4u) * 4u;
+
+    auto run_proj = [&](const uint8_t* w_ptr, const uint8_t* sb_ptr, float (&acc)[kMT][4][4]) {
+        const uint8_t* bq_src[kBQi];
+        uint32_t       bq_dst[kBQi];
+        uint32_t       bq_bytes[kBQi];
+#pragma unroll
+        for (uint32_t i = 0u; i < kBQi; ++i) {
+            const uint32_t idx  = tid + i * kThreads;
+            const uint32_t br   = idx >> 1;
+            const uint32_t half = idx & 1u;
+            const uint32_t grow = c0 + br;
+            const bool     ok   = grow < p.n;
+            bq_src[i]           = w_ptr + (ok ? uint64_t(grow) * kh : 0u) + half * 16u;
+            bq_dst[i]           = SM::kBQOff + br * 32u + ((half ^ ((br >> 2) & 1u)) << 4);
+            bq_bytes[i]         = ok ? 16u : 0u;
+        }
+        const bool           bs_on    = tid < kBN;
+        const uint32_t       bs_br    = tid & (kBN - 1u);
+        const uint32_t       bs_grow  = c0 + bs_br;
+        const bool           bs_ok    = bs_grow < p.n;
+        const uint32_t       bs_slot  = (bs_br & 7u) * 16u + ((bs_br >> 3) & 3u) + (bs_br >> 5) * 4u;
+        const uint8_t* const bs_src   = sb_ptr + (bs_ok ? uint64_t(bs_grow) * kb : 0u);
+        const uint32_t       bs_dst   = SM::kBSOff + bs_slot * 4u;
+        const uint32_t       bs_bytes = bs_ok ? 4u : 0u;
+
+        auto issue = [=](uint32_t kt, uint32_t stage) {
+            const uint32_t sb = s_base + stage * SM::kStage;
+            const uint64_t ko = uint64_t(kt) * 32u;
+            const uint64_t ka = uint64_t(kt) * (kTerms * 32u);
+#pragma unroll
+            for (uint32_t i = 0u; i < kAQi; ++i) {
+                if (aq_on[i]) mgx_cp16(sb + aq_dst[i], aq_src[i] + ka, 16u);
+            }
+            if (as_on) mgx_cp16(sb + as_dst, as_src + uint64_t(kt) * as_kt, 16u);
+#pragma unroll
+            for (uint32_t i = 0u; i < kBQi; ++i) mgx_cp16(sb + bq_dst[i], bq_src[i] + ko, bq_bytes[i]);
+            if (bs_on) mgx_cp4(sb + bs_dst, bs_src + uint64_t(kt) * 4u, bs_bytes);
+        };
+
+#pragma unroll
+        for (uint32_t mt = 0u; mt < kMT; ++mt)
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j)
+#pragma unroll
+                for (uint32_t e = 0u; e < 4u; ++e) acc[mt][j][e] = 0.0f;
+
+#pragma unroll
+        for (uint32_t s = 0u; s + 1u < kStages; ++s) {
+            if (s < nk) issue(s, s);
+            mgx_commit();
+        }
+        uint32_t rd = 0u, wr = kStages - 1u;
+#pragma unroll 1
+        for (uint32_t kt = 0u; kt < nk; ++kt) {
+            mgx_wait<int(kStages) - 2>();
+            __syncthreads();
+            const uint32_t sb = s_base + rd * SM::kStage;
+            rd                = (rd + 1u == kStages) ? 0u : rd + 1u;
+
+            uint32_t bf[2][4];
+            mgx_ldsm4(sb + b_ld[0], bf[0]);
+            mgx_ldsm4(sb + b_ld[1], bf[1]);
+            const uint4 sbv = mgx_lds128(sb + b_sc);
+            uint32_t    saw0[kMT];
+            if constexpr (kMT == 4u) {
+                const uint4 v = mgx_lds128(sb + a_sc);
+                saw0[0]       = v.x;
+                saw0[1]       = v.y;
+                saw0[2]       = v.z;
+                saw0[3]       = v.w;
+            } else {
+                const uint2 v = mgx_lds64(sb + a_sc);
+                saw0[0]       = v.x;
+                saw0[1]       = v.y;
+            }
+
+            if (kt + kStages - 1u < nk) issue(kt + kStages - 1u, wr);
+            mgx_commit();
+            wr = (wr + 1u == kStages) ? 0u : wr + 1u;
+
+            const uint32_t sbw[4] = {sbv.x, sbv.y, sbv.z, sbv.w};
+#pragma unroll
+            for (uint32_t t = 0u; t < kTerms; ++t) {
+                uint32_t saw[kMT];
+                if (t == 0u) {
+#pragma unroll
+                    for (uint32_t mt = 0u; mt < kMT; ++mt) saw[mt] = saw0[mt];
+                } else if constexpr (kMT == 4u) {
+                    const uint4 v = mgx_lds128(sb + a_sc + t * (kSAW * 4u));
+                    saw[0]        = v.x;
+                    saw[1]        = v.y;
+                    saw[2]        = v.z;
+                    saw[3]        = v.w;
+                } else {
+                    const uint2 v = mgx_lds64(sb + a_sc + t * (kSAW * 4u));
+                    saw[0]        = v.x;
+                    saw[1]        = v.y;
+                }
+#pragma unroll
+                for (uint32_t mt = 0u; mt < kMT; ++mt) {
+                    uint32_t af[4];
+                    mgx_ldsm4(sb + t * (kBM * 32u) + a_ld + mt * 512u, af);
+#pragma unroll
+                    for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                        mgx_mma(acc[mt][nt], af, bf[nt >> 1][(nt & 1u) * 2u], bf[nt >> 1][(nt & 1u) * 2u + 1u], saw[mt],
+                                sbw[nt]);
+                    }
+                }
+            }
+        }
+        mgx_wait<0>();
+    };
+
+    float acc_g[kMT][4][4];
+    float acc_u[kMT][4][4];
+    run_proj(p.wg, p.sbg, acc_g);
+    __syncthreads();
+    run_proj(p.wu, p.sbu, acc_u);
+
+    const float ssg = p.ss_g;
+    const float ssu = p.ss_u;
+#pragma unroll
+    for (uint32_t mt = 0u; mt < kMT; ++mt) {
+#pragma unroll
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            const uint32_t r = m0 + wm * (16u * kMT) + mt * 16u + h * 8u + gid;
+            if (r >= p.rows) continue;
+            const float srow = __ldg(&p.a_row[r]);
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t c = c0 + wn * 32u + j * 8u + 2u * tig;
+                if (c >= p.n) continue;
+                const bool     two = c + 1u < p.n;
+                const float    g0  = mgx_bf2f(mgx_f2bf(mgx_mul_rn(mgx_mul_rn(acc_g[mt][j][2u * h], srow), ssg)));
+                const float    u0  = mgx_bf2f(mgx_f2bf(mgx_mul_rn(mgx_mul_rn(acc_u[mt][j][2u * h], srow), ssu)));
+                const float    g1  = mgx_bf2f(mgx_f2bf(mgx_mul_rn(mgx_mul_rn(acc_g[mt][j][2u * h + 1u], srow), ssg)));
+                const float    u1  = mgx_bf2f(mgx_f2bf(mgx_mul_rn(mgx_mul_rn(acc_u[mt][j][2u * h + 1u], srow), ssu)));
+                const uint32_t b0  = mgx_glu1<kGluSwiglu>(g0, u0);
+                const uint32_t b1  = mgx_glu1<kGluSwiglu>(g1, u1);
+                uint16_t*      o   = p.out + uint64_t(r) * p.n + c;
+                if (two && p.out_pair != 0u) {
+                    *reinterpret_cast<uint32_t*>(o) = b0 | (b1 << 16);
+                } else {
+                    o[0] = static_cast<uint16_t>(b0);
+                    if (two) o[1] = static_cast<uint16_t>(b1);
+                }
+            }
+        }
+    }
+#else
+    (void)p;
+#if defined(__CUDA_ARCH__)
+    __trap();
 #endif
 #endif
 }
@@ -1465,13 +2003,46 @@ uint32_t choose_cfg(uint32_t terms, bool f32, uint32_t gx, uint32_t rows, int de
 
 template <uint32_t kTerms, bool kF32>
 void enqueue_gemm_tf(cudaStream_t st, const MgxGemmParams& p, uint32_t cfg, dim3 grid) {
+    const bool g2 = (p.k % 128u == 0u);
     if (cfg == kCfg128) {
-        mg_nvfp4_mxf4_gemm_kernel<kCfg128, kTerms, kF32><<<grid, dim3(Tile<kCfg128>::kThreads), 0, st>>>(p);
+        if constexpr (kGKt2Eligible<kCfg128, kTerms>) {
+            if (g2) {
+                mg_nvfp4_mxf4_gemm_kernel<kCfg128, kTerms, kF32, 2u><<<grid, dim3(Tile<kCfg128>::kThreads), 0, st>>>(p);
+                return;
+            }
+        }
+        mg_nvfp4_mxf4_gemm_kernel<kCfg128, kTerms, kF32, 1u><<<grid, dim3(Tile<kCfg128>::kThreads), 0, st>>>(p);
     } else if (cfg == kCfg64) {
-        mg_nvfp4_mxf4_gemm_kernel<kCfg64, kTerms, kF32><<<grid, dim3(Tile<kCfg64>::kThreads), 0, st>>>(p);
+        if (g2) {
+            mg_nvfp4_mxf4_gemm_kernel<kCfg64, kTerms, kF32, 2u><<<grid, dim3(Tile<kCfg64>::kThreads), 0, st>>>(p);
+            return;
+        }
+        mg_nvfp4_mxf4_gemm_kernel<kCfg64, kTerms, kF32, 1u><<<grid, dim3(Tile<kCfg64>::kThreads), 0, st>>>(p);
     } else {
-        mg_nvfp4_mxf4_gemm_kernel<kCfg32, kTerms, kF32><<<grid, dim3(Tile<kCfg32>::kThreads), 0, st>>>(p);
+        if constexpr (kGKt2Eligible<kCfg32, kTerms>) {
+            if (g2) {
+                mg_nvfp4_mxf4_gemm_kernel<kCfg32, kTerms, kF32, 2u><<<grid, dim3(Tile<kCfg32>::kThreads), 0, st>>>(p);
+                return;
+            }
+        }
+        mg_nvfp4_mxf4_gemm_kernel<kCfg32, kTerms, kF32, 1u><<<grid, dim3(Tile<kCfg32>::kThreads), 0, st>>>(p);
     }
+}
+
+template <uint32_t kTerms>
+void enqueue_qkvg_t(cudaStream_t st, const MgxQkvgParams& p, uint32_t cfg, dim3 grid) {
+    if (cfg == kCfg128) mg_nvfp4_mxf4_qkvg_kernel<kCfg128, kTerms><<<grid, dim3(Tile<kCfg128>::kThreads), 0, st>>>(p);
+    else if (cfg == kCfg64) mg_nvfp4_mxf4_qkvg_kernel<kCfg64, kTerms><<<grid, dim3(Tile<kCfg64>::kThreads), 0, st>>>(p);
+    else mg_nvfp4_mxf4_qkvg_kernel<kCfg32, kTerms><<<grid, dim3(Tile<kCfg32>::kThreads), 0, st>>>(p);
+}
+
+template <uint32_t kTerms>
+void enqueue_gate_up_t(cudaStream_t st, const MgxGateUpParams& p, uint32_t cfg, dim3 grid) {
+    if (cfg == kCfg128)
+        mg_nvfp4_mxf4_gate_up_swiglu_kernel<kCfg128, kTerms><<<grid, dim3(Tile<kCfg128>::kThreads), 0, st>>>(p);
+    else if (cfg == kCfg64)
+        mg_nvfp4_mxf4_gate_up_swiglu_kernel<kCfg64, kTerms><<<grid, dim3(Tile<kCfg64>::kThreads), 0, st>>>(p);
+    else mg_nvfp4_mxf4_gate_up_swiglu_kernel<kCfg32, kTerms><<<grid, dim3(Tile<kCfg32>::kThreads), 0, st>>>(p);
 }
 
 // ---- cuBLASLt plan cache --------------------------------------------------------------------------------------------
@@ -1676,10 +2247,22 @@ void probe_glu(AttrAcc* a) {
 }
 template <uint32_t kCfg>
 void probe_gemm(AttrAcc* a) {
-    probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 1u, false>, "mg_nvfp4_mxf4_gemm_kernel<T1,bf16>", a);
-    probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 1u, true>, "mg_nvfp4_mxf4_gemm_kernel<T1,f32>", a);
-    probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 2u, false>, "mg_nvfp4_mxf4_gemm_kernel<T2,bf16>", a);
-    probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 2u, true>, "mg_nvfp4_mxf4_gemm_kernel<T2,f32>", a);
+    probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 1u, false, 1u>, "mg_nvfp4_mxf4_gemm_kernel<T1,bf16,g1>", a);
+    probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 1u, true, 1u>, "mg_nvfp4_mxf4_gemm_kernel<T1,f32,g1>", a);
+    probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 2u, false, 1u>, "mg_nvfp4_mxf4_gemm_kernel<T2,bf16,g1>", a);
+    probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 2u, true, 1u>, "mg_nvfp4_mxf4_gemm_kernel<T2,f32,g1>", a);
+    if constexpr (kGKt2Eligible<kCfg, 1u>) {
+        probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 1u, false, 2u>, "mg_nvfp4_mxf4_gemm_kernel<T1,bf16,g2>", a);
+        probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 1u, true, 2u>, "mg_nvfp4_mxf4_gemm_kernel<T1,f32,g2>", a);
+    }
+    if constexpr (kGKt2Eligible<kCfg, 2u>) {
+        probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 2u, false, 2u>, "mg_nvfp4_mxf4_gemm_kernel<T2,bf16,g2>", a);
+        probe(mg_nvfp4_mxf4_gemm_kernel<kCfg, 2u, true, 2u>, "mg_nvfp4_mxf4_gemm_kernel<T2,f32,g2>", a);
+    }
+    probe(mg_nvfp4_mxf4_qkvg_kernel<kCfg, 1u>, "mg_nvfp4_mxf4_qkvg_kernel<T1>", a);
+    probe(mg_nvfp4_mxf4_qkvg_kernel<kCfg, 2u>, "mg_nvfp4_mxf4_qkvg_kernel<T2>", a);
+    probe(mg_nvfp4_mxf4_gate_up_swiglu_kernel<kCfg, 1u>, "mg_nvfp4_mxf4_gate_up_swiglu_kernel<T1>", a);
+    probe(mg_nvfp4_mxf4_gate_up_swiglu_kernel<kCfg, 2u>, "mg_nvfp4_mxf4_gate_up_swiglu_kernel<T2>", a);
 }
 
 }  // namespace mxf4_impl
@@ -1871,6 +2454,121 @@ Status mg_nvfp4_prefill_mxf4(cudaStream_t stream, const uint16_t* x_bf16, const 
         !st.ok())
         return st;
     return mg_nvfp4_prefill_mxf4_gemm(stream, a, w, out, out_dtype, ldo, -1);
+}
+
+Status mg_nvfp4_prefill_mxf4_qkvg(cudaStream_t stream, const MgMxf4Rows& a, const MgNvfp4Weight& wq,
+                                  const MgNvfp4Weight& wk, const MgNvfp4Weight& wv, const MgNvfp4Weight& wg,
+                                  uint16_t* q_out, uint16_t* k_out, uint16_t* v_out, uint16_t* g_out) {
+    using namespace mxf4_impl;
+    constexpr const char* fn = "mg_nvfp4_prefill_mxf4_qkvg";
+    const MgMxf4Layout&   l  = a.layout;
+    if (l.rows == 0u) return Status::Ok();
+    if (l.rows > kMgMaxPrefillRows) return bad(fn, "rows > kMgMaxPrefillRows");
+    if (a.scratch == nullptr || !q_out || !k_out || !v_out || !g_out) return bad(fn, "null pointer");
+    if (!aligned(a.scratch, 16u)) return bad(fn, "scratch must be 16-byte aligned");
+    {
+        const MgMxf4Layout r = mg_nvfp4_prefill_mxf4_layout(l.rows, l.k, l.terms);
+        if ((l.terms != 1u && l.terms != 2u) || r.rows_padded != l.rows_padded || r.q_row_bytes != l.q_row_bytes ||
+            r.s_off != l.s_off || r.r_off != l.r_off || r.total != l.total || r.nkt != l.nkt ||
+            r.s_kt_bytes != l.s_kt_bytes || r.s_term_bytes != l.s_term_bytes)
+            return bad(fn, "MgMxf4Rows layout is inconsistent");
+    }
+    const MgNvfp4Weight* ws[4]   = {&wq, &wk, &wv, &wg};
+    uint16_t*            outs[4] = {q_out, k_out, v_out, g_out};
+    for (int i = 0; i < 4; ++i) {
+        const MgNvfp4Weight& w = *ws[i];
+        if (!w.w || !w.s_block) return bad(fn, "null weight pointer");
+        if (w.k != l.k) return bad(fn, "w.k != quantized activation k");
+        if (!mg_nvfp4_prefill_mxf4_eligible(w)) return unsupported(fn, "weight not MXF4-eligible");
+        if (!aligned(outs[i], 2u)) return bad(fn, "out must be 2-byte aligned");
+        const uint64_t ob = span_bytes(l.rows, w.n, w.n, 2u);
+        if (overlap(outs[i], ob, a.scratch, l.total) || overlap(outs[i], ob, w.w, uint64_t(w.n) * (w.k / 2u)) ||
+            overlap(outs[i], ob, w.s_block, uint64_t(w.n) * (w.k / 16u)))
+            return bad(fn, "out overlaps scratch or weights");
+    }
+    int cc = 0, sms = 0, dev = 0;
+    if (!device_info(&cc, &sms, &dev) || cc < 120) return unsupported(fn, "device lacks mxf4nvf4 mma.sync (needs sm_120+)");
+
+    const uint32_t g0 = mgx_ceil_div(wq.n, kBN);
+    const uint32_t g1 = g0 + mgx_ceil_div(wk.n, kBN);
+    const uint32_t g2 = g1 + mgx_ceil_div(wv.n, kBN);
+    const uint32_t g3 = g2 + mgx_ceil_div(wg.n, kBN);
+    MgxQkvgParams  p{};
+    p.aq      = a.scratch + l.q_off;
+    p.as      = a.scratch + l.s_off;
+    p.a_row   = reinterpret_cast<const float*>(a.scratch + l.r_off);
+    p.aq_row  = l.q_row_bytes;
+    p.as_term = l.s_term_bytes;
+    p.as_kt   = l.s_kt_bytes;
+    p.rows    = l.rows;
+    p.k       = l.k;
+    p.s0      = {wq.w, wq.s_block, q_out, wq.scalar_scale, wq.n, g0, (aligned(q_out, 4u) && (wq.n % 2u) == 0u) ? 1u : 0u};
+    p.s1      = {wk.w, wk.s_block, k_out, wk.scalar_scale, wk.n, g1, (aligned(k_out, 4u) && (wk.n % 2u) == 0u) ? 1u : 0u};
+    p.s2      = {wv.w, wv.s_block, v_out, wv.scalar_scale, wv.n, g2, (aligned(v_out, 4u) && (wv.n % 2u) == 0u) ? 1u : 0u};
+    p.s3      = {wg.w, wg.s_block, g_out, wg.scalar_scale, wg.n, g3, (aligned(g_out, 4u) && (wg.n % 2u) == 0u) ? 1u : 0u};
+    const uint32_t cfg = choose_cfg(l.terms, false, g3, l.rows, dev, sms);
+    const uint32_t bm  = cfg == kCfg128 ? 128u : (cfg == kCfg64 ? 64u : 32u);
+    const dim3     grid(g3, mgx_ceil_div(l.rows, bm));
+    if (l.terms == 1u) enqueue_qkvg_t<1u>(stream, p, cfg, grid);
+    else enqueue_qkvg_t<2u>(stream, p, cfg, grid);
+    return launch_status(fn);
+}
+
+Status mg_nvfp4_prefill_mxf4_gate_up_swiglu(cudaStream_t stream, const MgMxf4Rows& a, const MgNvfp4Weight& w_gate,
+                                            const MgNvfp4Weight& w_up, uint16_t* out_bf16) {
+    using namespace mxf4_impl;
+    constexpr const char* fn = "mg_nvfp4_prefill_mxf4_gate_up_swiglu";
+    const MgMxf4Layout&   l  = a.layout;
+    if (l.rows == 0u) return Status::Ok();
+    if (l.rows > kMgMaxPrefillRows) return bad(fn, "rows > kMgMaxPrefillRows");
+    if (a.scratch == nullptr || !out_bf16 || !w_gate.w || !w_gate.s_block || !w_up.w || !w_up.s_block)
+        return bad(fn, "null pointer");
+    if (!aligned(a.scratch, 16u)) return bad(fn, "scratch must be 16-byte aligned");
+    {
+        const MgMxf4Layout r = mg_nvfp4_prefill_mxf4_layout(l.rows, l.k, l.terms);
+        if ((l.terms != 1u && l.terms != 2u) || r.rows_padded != l.rows_padded || r.q_row_bytes != l.q_row_bytes ||
+            r.s_off != l.s_off || r.r_off != l.r_off || r.total != l.total || r.nkt != l.nkt ||
+            r.s_kt_bytes != l.s_kt_bytes || r.s_term_bytes != l.s_term_bytes)
+            return bad(fn, "MgMxf4Rows layout is inconsistent");
+    }
+    if (w_gate.n != w_up.n || w_gate.k != l.k || w_up.k != l.k)
+        return bad(fn, "w_gate / w_up shape mismatch with quantized activation");
+    if (!mg_nvfp4_prefill_mxf4_eligible(w_gate) || !mg_nvfp4_prefill_mxf4_eligible(w_up))
+        return unsupported(fn, "weight not MXF4-eligible");
+    if (!aligned(out_bf16, 2u)) return bad(fn, "out_bf16 must be 2-byte aligned");
+    const uint64_t ob = span_bytes(l.rows, w_gate.n, w_gate.n, 2u);
+    if (overlap(out_bf16, ob, a.scratch, l.total) ||
+        overlap(out_bf16, ob, w_gate.w, uint64_t(w_gate.n) * (w_gate.k / 2u)) ||
+        overlap(out_bf16, ob, w_up.w, uint64_t(w_up.n) * (w_up.k / 2u)))
+        return bad(fn, "out_bf16 overlaps scratch or weights");
+    int cc = 0, sms = 0, dev = 0;
+    if (!device_info(&cc, &sms, &dev) || cc < 120) return unsupported(fn, "device lacks mxf4nvf4 mma.sync (needs sm_120+)");
+
+    MgxGateUpParams p{};
+    p.aq       = a.scratch + l.q_off;
+    p.as       = a.scratch + l.s_off;
+    p.a_row    = reinterpret_cast<const float*>(a.scratch + l.r_off);
+    p.wg       = w_gate.w;
+    p.sbg      = w_gate.s_block;
+    p.wu       = w_up.w;
+    p.sbu      = w_up.s_block;
+    p.out      = out_bf16;
+    p.aq_row   = l.q_row_bytes;
+    p.as_term  = l.s_term_bytes;
+    p.as_kt    = l.s_kt_bytes;
+    p.ss_g     = w_gate.scalar_scale;
+    p.ss_u     = w_up.scalar_scale;
+    p.rows     = l.rows;
+    p.n        = w_gate.n;
+    p.k        = l.k;
+    p.out_pair = (aligned(out_bf16, 4u) && (w_gate.n % 2u) == 0u) ? 1u : 0u;
+    const uint32_t gx  = mgx_ceil_div(w_gate.n, kBN);
+    const uint32_t cfg = choose_cfg(l.terms, false, gx, l.rows, dev, sms);
+    const uint32_t bm  = cfg == kCfg128 ? 128u : (cfg == kCfg64 ? 64u : 32u);
+    const dim3     grid(gx, mgx_ceil_div(l.rows, bm));
+    if (l.terms == 1u) enqueue_gate_up_t<1u>(stream, p, cfg, grid);
+    else enqueue_gate_up_t<2u>(stream, p, cfg, grid);
+    return launch_status(fn);
 }
 
 uint32_t mg_nvfp4_prefill_mxf4_auto_tile(uint32_t rows, uint32_t n, uint32_t terms, DType out_dtype) noexcept {
