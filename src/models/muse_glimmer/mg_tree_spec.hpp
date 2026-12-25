@@ -142,11 +142,21 @@ static_assert(1u + kMgAdaptiveMinSpine + kMgAdaptiveMinSpine + kMgAdaptiveGraftC
 // latches them ONCE in create() (mg_adaptive_tree_params_from_env) and cross-checks them between the TP ranks; the
 // builder never reads the environment. Defaults == the Wave G6b tree bit for bit.
 inline constexpr uint32_t    kMgAdaptiveMaxGraftCap = 16;  // graft_cap range [0, 16]
+inline constexpr uint32_t    kMgAdaptiveFastBudget  = 16;  // Wave G13 fast verify budget (BM=16 warp-ring)
 inline constexpr const char* kMgAdapMinSpineEnv     = "STATOR_MG_ADAP_MIN_SPINE";    // min_spine, [1, 15] (default 4)
 inline constexpr const char* kMgAdapGraftCapEnv     = "STATOR_MG_ADAP_GRAFT_CAP";    // graft_cap, [0, 16] (default 6)
 inline constexpr const char* kMgAdapExactChainEnv   = "STATOR_MG_ADAP_EXACT_CHAIN";  // exact_chain_gain (default off)
 inline constexpr const char* kMgAdapSharpContEnv    = "STATOR_MG_ADAP_SHARP_CONT";   // sharp_cont (default off)
+inline constexpr const char* kMgNoAdaptiveR16Env    = "STATOR_NO_MG_G13_ADAPTIVE_R16";  // kill switch (default ON)
+inline constexpr const char* kMgAdaptiveR16MsEnv    = "STATOR_MG_G13_R16_MS";        // optional step-time override
+inline constexpr const char* kMgAdaptiveR32MsEnv    = "STATOR_MG_G13_R32_MS";        // optional step-time override
 static_assert(kMgAdaptiveGraftCap <= kMgAdaptiveMaxGraftCap && kMgAdaptiveMinSpine >= 1u, "adaptive32 knob defaults");
+
+// Calibrated GB10 step times (ms) for Wave G13 entropy-adaptive R=16 vs R=32 verify budget selection.
+struct MgAdaptiveBudgetCfg {
+    float t16_ms = 49.0f;  // R=16 step time (BM=16 warp-ring, half RoCE payload ~213 KB)
+    float t32_ms = 54.0f;  // R=32 step time (~426 KB RoCE payload)
+};
 
 struct MgAdaptiveTreeParams {
     uint32_t min_spine        = kMgAdaptiveMinSpine;  // #1 spine length (always placed), [1, 15]
@@ -209,6 +219,25 @@ uint32_t mg_adaptive_parse_knob(const char* s, uint32_t lo, uint32_t hi, uint32_
 //   exact_chain_gain = STATOR_MG_ADAP_EXACT_CHAIN set to a value other than "" / "0"
 //   sharp_cont       = STATOR_MG_ADAP_SHARP_CONT set to a value other than "" / "0"
 MgAdaptiveTreeParams mg_adaptive_tree_params_from_env() noexcept;
+
+// Wave G13 entropy-adaptive R=16/R=32 budget kill switch (default ON; disabled when STATOR_NO_MG_G13_ADAPTIVE_R16 is
+// set to a value other than "" / "0").
+bool mg_adaptive_r16_enabled() noexcept;
+
+// Wave G13 calibrated step-time overrides from STATOR_MG_G13_R16_MS / STATOR_MG_G13_R32_MS (finite positive floats;
+// unset / empty / invalid values keep the calibrated defaults 49.0f / 54.0f).
+MgAdaptiveBudgetCfg mg_adaptive_budget_cfg_from_env() noexcept;
+
+// Wave G13 deterministic entropy-adaptive verify tree budget selector.
+// Computes expected accepted tokens E_16 and E_max using the EXACT same per-depth probability model and priority queue
+// scoring as mg_tree_build_adaptive32 (no duplication), and selects kMgAdaptiveFastBudget (16) iff
+//   E_16 / t16_ms >= E_max / t32_ms
+// (otherwise max_budget). Always returns max_budget when max_budget <= 16.
+// Pure deterministic host function: identical inputs yield identical budget on both TP=2 ranks.
+// Guarantees E_max >= E_16 monotonically whenever max_budget >= 16.
+uint32_t mg_select_adaptive_tree_budget(uint32_t k, const float* probs, const float* alt1_probs, uint32_t max_budget,
+                                        const MgAdaptiveTreeParams& params = {}, const MgAdaptiveBudgetCfg& cfg = {},
+                                        float* out_e16 = nullptr, float* out_e32 = nullptr) noexcept;
 
 // Smart-tree / comb tree node budget: STATOR_MG_TREE_NODES as a plain decimal integer (optional sign, whole string
 // consumed), clamped to [1, kMgTreeMaxNodes]; unset / empty / non-numeric => kMgTreeDefaultNodes (32: Wave G10 winner
@@ -438,12 +467,15 @@ Status mg_tree_build_hybrid_v2(int32_t anchor, const int32_t* draft, uint32_t k,
 // when the queue prefers shallow branches, > k when a graft extends a short chain), n_alt == n_nodes - 1 - k, alt_of = i
 // for #2 / #3 / #4 hedges (-1 else), prob = the candidate score (1.0f for the anchor, spine and graft nodes).
 // out_graft_nodes (optional): the number of NEW graft nodes in the returned tree (0 when none landed); untouched on error.
-// InvalidArgument (out / out_graft_nodes untouched) on the mg_tree_build_hybrid_v2 conditions plus P.min_spine outside
-// [1, 15] and P.graft_cap > 16.
+// out_expected_gain (optional): sum of expected accepted tokens for the returned tree (anchor 1.0 + spine + placed
+// candidates); untouched on error.
+// InvalidArgument (out / out_graft_nodes / out_expected_gain untouched) on the mg_tree_build_hybrid_v2 conditions plus
+// P.min_spine outside [1, 15] and P.graft_cap > 16.
 Status mg_tree_build_adaptive32(int32_t anchor, const int32_t* draft, uint32_t k, const float* probs, const int32_t* alt1,
                                 const float* alt1_probs, const int32_t* alt2, const int32_t* alt3,
                                 const MgSuffixGraft* grafts, uint32_t n_grafts, int32_t hist_pos, MgSpecTree* out,
-                                const MgTreeBuildOptions& opt = {}, uint32_t* out_graft_nodes = nullptr);
+                                const MgTreeBuildOptions& opt = {}, uint32_t* out_graft_nodes = nullptr,
+                                float* out_expected_gain = nullptr);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Exact T = 0 greedy acceptance

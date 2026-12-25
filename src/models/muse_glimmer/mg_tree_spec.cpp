@@ -209,6 +209,25 @@ MgAdaptiveTreeParams mg_adaptive_tree_params_from_env() noexcept {
     return p;
 }
 
+bool mg_adaptive_r16_enabled() noexcept { return env_flag_unset(kMgNoAdaptiveR16Env); }
+
+static float parse_positive_float_env(const char* name, float dflt) noexcept {
+    const char* s = std::getenv(name);
+    if (s == nullptr || s[0] == '\0') return dflt;
+    errno     = 0;
+    char* end = nullptr;
+    const float v = std::strtof(s, &end);
+    if (end == s || end == nullptr || *end != '\0' || errno == ERANGE || !std::isfinite(v) || !(v > 0.0f)) return dflt;
+    return v;
+}
+
+MgAdaptiveBudgetCfg mg_adaptive_budget_cfg_from_env() noexcept {
+    MgAdaptiveBudgetCfg cfg{};
+    cfg.t16_ms = parse_positive_float_env(kMgAdaptiveR16MsEnv, cfg.t16_ms);
+    cfg.t32_ms = parse_positive_float_env(kMgAdaptiveR32MsEnv, cfg.t32_ms);
+    return cfg;
+}
+
 bool mg_comb31_v2_enabled() noexcept { return !env_flag_unset(kMgComb31V2Env) && env_flag_unset(kMgNoComb31V2Env); }
 
 bool mg_comb31_v2_latched() noexcept {
@@ -678,12 +697,114 @@ static_assert(kAdaptiveSharpC21 > 0.0 && kAdaptiveSharpC21 <= 1.0 && kAdaptiveSh
                   kAdaptiveSharpC31 > 0.0 && kAdaptiveSharpC31 <= 1.0,
               "adaptive32 sharp continuation factors in (0, 1] => child score <= parent score");
 
+// Shared Wave G6b/G13 expected-gain model: fills per-depth surv/a2/a3/a4 arrays and returns the base spine gain
+// (anchor 1.0 + sum_{i < s} surv[i] * p_main[i]).
+struct AdaptiveProbModel {
+    double p_main[kMgTreeMaxDraft] = {};
+    double surv[kMgTreeMaxDraft]   = {};
+    double a2[kMgTreeMaxDraft]     = {};
+    double a3[kMgTreeMaxDraft]     = {};
+    double a4[kMgTreeMaxDraft]     = {};
+};
+
+AdaptiveProbModel build_adaptive_prob_model(uint32_t k, const float* probs, const float* alt1_probs) noexcept {
+    AdaptiveProbModel m{};
+    double            run = 1.0;
+    for (uint32_t i = 0; i < k; ++i) {
+        double p = kHybridPriorMain;
+        if (probs != nullptr && !std::isnan(probs[i])) p = clamp01(double(probs[i]));
+        m.p_main[i] = p;
+        m.surv[i]   = run;
+        run *= p;
+        const double miss = 1.0 - p;
+        double       q2   = 0.5 * miss;
+        if (alt1_probs != nullptr && !std::isnan(alt1_probs[i])) q2 = clamp01(double(alt1_probs[i]));
+        const double rem = std::max(miss - q2, 0.25 * miss);
+        m.a2[i]          = q2;
+        m.a3[i]          = 0.5 * rem;
+        m.a4[i]          = 0.25 * rem;
+    }
+    return m;
+}
+
 }  // namespace
+
+uint32_t mg_select_adaptive_tree_budget(uint32_t k, const float* probs, const float* alt1_probs, uint32_t max_budget,
+                                        const MgAdaptiveTreeParams& params, const MgAdaptiveBudgetCfg& cfg,
+                                        float* out_e16, float* out_e32) noexcept {
+    const uint32_t cap_hi = max_budget <= kMgTreeMaxNodes ? max_budget : kMgTreeMaxNodes;
+    if (cap_hi <= kMgAdaptiveFastBudget) {
+        if (out_e16 != nullptr) *out_e16 = 1.0f;
+        if (out_e32 != nullptr) *out_e32 = 1.0f;
+        return cap_hi;
+    }
+    const uint32_t kc = k <= kMgTreeMaxDraft ? k : kMgTreeMaxDraft;
+    if (kc == 0u) {
+        if (out_e16 != nullptr) *out_e16 = 1.0f;
+        if (out_e32 != nullptr) *out_e32 = 1.0f;
+        return kMgAdaptiveFastBudget;
+    }
+    const uint32_t min_sp = params.min_spine < 1u
+                                ? 1u
+                                : (params.min_spine > kMgTreeMaxDraft ? kMgTreeMaxDraft : params.min_spine);
+    const uint32_t s      = kc < min_sp ? kc : min_sp;
+    const double   m21    = params.sharp_cont ? kAdaptiveSharpC21 : kAdaptiveC21;
+    const double   m211   = params.sharp_cont ? kAdaptiveSharpC211 : kAdaptiveC211;
+    const double   m22    = params.sharp_cont ? kAdaptiveSharpC22 : kAdaptiveC22;
+    const double   m31    = params.sharp_cont ? kAdaptiveSharpC31 : kAdaptiveC31;
+
+    const AdaptiveProbModel m = build_adaptive_prob_model(kc, probs, alt1_probs);
+    double                  e_spine = 1.0;  // bonus token always emitted at depth 0
+    for (uint32_t i = 0; i < s; ++i) e_spine += m.surv[i] * m.p_main[i];
+
+    // Generate the exact same ranked candidate scores as mg_tree_build_adaptive32 (all valid token slots assumed).
+    HybridCand cand[kAdaptiveKinds * kMgTreeMaxDraft];
+    uint32_t   nc   = 0;
+    auto       push = [&](double score, uint32_t depth, AdaptiveKind kind, uint32_t i) {
+        if (!(score > 0.0)) return;
+        cand[nc++] = HybridCand{score, depth, uint8_t(kind), uint8_t(i), int32_t(i)};
+    };
+    for (uint32_t i = 0; i < kc; ++i) {
+        if (i >= s) push(params.exact_chain_gain ? m.surv[i] * m.p_main[i] : m.surv[i], i + 1u, kAMain, i);
+        const double s2 = m.surv[i] * m.a2[i];
+        push(s2, i + 1u, kAH2, i);
+        if (i + 1u < kc) {
+            const double s21 = s2 * (m.p_main[i + 1u] * m21);
+            push(s21, i + 2u, kAC21, i);
+            if (i + 2u < kc) push(s21 * (m.p_main[i + 2u] * m211), i + 3u, kAC211, i);
+            push(s2 * (m.a2[i + 1u] * m22), i + 2u, kAC22, i);
+        }
+        const double s3 = m.surv[i] * m.a3[i];
+        push(s3, i + 1u, kAH3, i);
+        if (i + 1u < kc) push(s3 * (m.p_main[i + 1u] * m31), i + 2u, kAC31, i);
+        push(m.surv[i] * m.a4[i], i + 1u, kAH4, i);
+    }
+    std::sort(cand, cand + nc, hybrid_before);
+
+    // Monotonic prefix sums: E_cap_hi >= E_16 is guaranteed because cap_hi > 16 and every score > 0.
+    const uint32_t fixed = 1u + s;
+    const uint32_t n16   = kMgAdaptiveFastBudget > fixed ? (kMgAdaptiveFastBudget - fixed) : 0u;
+    const uint32_t nhi   = cap_hi > fixed ? (cap_hi - fixed) : 0u;
+    double         e16   = e_spine;
+    double         ehi   = e_spine;
+    for (uint32_t c = 0; c < nc; ++c) {
+        if (c < n16) e16 += cand[c].score;
+        if (c < nhi) ehi += cand[c].score;
+        else break;
+    }
+    if (out_e16 != nullptr) *out_e16 = float(e16);
+    if (out_e32 != nullptr) *out_e32 = float(ehi);
+
+    const float t16 = (std::isfinite(cfg.t16_ms) && cfg.t16_ms > 0.0f) ? cfg.t16_ms : 49.0f;
+    const float t32 = (std::isfinite(cfg.t32_ms) && cfg.t32_ms > 0.0f) ? cfg.t32_ms : 54.0f;
+    return (e16 / double(t16)) >= (ehi / double(t32)) ? kMgAdaptiveFastBudget : cap_hi;
+}
 
 Status mg_tree_build_adaptive32(int32_t anchor, const int32_t* draft, uint32_t k, const float* probs, const int32_t* alt1,
                                 const float* alt1_probs, const int32_t* alt2, const int32_t* alt3,
                                 const MgSuffixGraft* grafts, uint32_t n_grafts, int32_t hist_pos, MgSpecTree* out,
-                                const MgTreeBuildOptions& opt, uint32_t* out_graft_nodes) {
+                                const MgTreeBuildOptions& opt, uint32_t* out_graft_nodes,
+                                float* out_expected_gain) {
     const MgAdaptiveTreeParams& P = opt.adaptive;
     if (out == nullptr) return bad("out == nullptr");
     if (P.min_spine < 1u || P.min_spine > kMgTreeMaxDraft) return bad("adaptive.min_spine outside [1, 15]");
@@ -708,27 +829,13 @@ Status mg_tree_build_adaptive32(int32_t anchor, const int32_t* draft, uint32_t k
     const double   m22  = P.sharp_cont ? kAdaptiveSharpC22 : kAdaptiveC22;
     const double   m31  = P.sharp_cont ? kAdaptiveSharpC31 : kAdaptiveC31;
 
-    // ---- per-depth probability model (== mg_tree_build_hybrid64)
-    double p_main[kMgTreeMaxDraft] = {};
-    double surv[kMgTreeMaxDraft]   = {};
-    double a2[kMgTreeMaxDraft]     = {};
-    double a3[kMgTreeMaxDraft]     = {};
-    double a4[kMgTreeMaxDraft]     = {};
-    double run                     = 1.0;
-    for (uint32_t i = 0; i < k; ++i) {
-        double p = kHybridPriorMain;
-        if (probs != nullptr && !std::isnan(probs[i])) p = clamp01(double(probs[i]));
-        p_main[i] = p;
-        surv[i]   = run;
-        run *= p;
-        const double miss = 1.0 - p;
-        double       q2   = 0.5 * miss;
-        if (alt1_probs != nullptr && !std::isnan(alt1_probs[i])) q2 = clamp01(double(alt1_probs[i]));
-        const double rem = std::max(miss - q2, 0.25 * miss);
-        a2[i]            = q2;
-        a3[i]            = 0.5 * rem;
-        a4[i]            = 0.25 * rem;
-    }
+    // ---- per-depth probability model (shared with mg_select_adaptive_tree_budget)
+    const AdaptiveProbModel pm = build_adaptive_prob_model(k, probs, alt1_probs);
+    const auto& p_main         = pm.p_main;
+    const auto& surv           = pm.surv;
+    const auto& a2             = pm.a2;
+    const auto& a3             = pm.a3;
+    const auto& a4             = pm.a4;
 
     // ---- ranked candidates. A child's score is its parent's (computed) score times a factor in [0, 1] — float
     // rounding is monotone, so child <= parent exactly — and it is one level deeper => the order places every parent
@@ -852,6 +959,12 @@ Status mg_tree_build_adaptive32(int32_t anchor, const int32_t* draft, uint32_t k
     finish_tree(&t, n);
     *out = t;
     if (out_graft_nodes != nullptr) *out_graft_nodes = n_graft;
+    if (out_expected_gain != nullptr) {
+        double eg = 1.0;
+        for (uint32_t i = 0; i < s; ++i) eg += surv[i] * p_main[i];
+        for (uint32_t c = 1u + s; c < n; ++c) eg += double(t.prob[c]);
+        *out_expected_gain = float(eg);
+    }
     return Status::Ok();
 }
 

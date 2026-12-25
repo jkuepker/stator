@@ -3383,6 +3383,111 @@ bool cpu_props(const prop::Config& cfg) {
         all = t21_adaptive32_env() && all;
         all = t22_adaptive32_knob_grid() && all;
         all = t23_adaptive32_knob_env() && all;
+        // Wave G13 Lane D2: entropy-adaptive R=16/R=32 budget selector.
+        all = prop::check<BIn>(
+                  "T24 adaptive R=16/32 budget selector (monotonicity, peaked->16, diffuse->32, determinism, NaN)",
+                  c500,
+                  [](prop::Rng& r) {
+                      BIn in;
+                      in.seed = r.next_u64();
+                      return in;
+                  },
+                  [](const BIn& in, std::string* why) {
+                      prop::Rng r(in.seed);
+                      float     p[kMgTreeMaxDraft]  = {};
+                      float     a2[kMgTreeMaxDraft] = {};
+                      const bool use_p  = r.chance(4, 5);
+                      const bool use_a2 = r.chance(4, 5);
+                      const uint32_t k  = uint32_t(r.range(0, kMgTreeMaxDraft));
+                      for (uint32_t i = 0; i < k; ++i) {
+                          const uint32_t kind = uint32_t(r.below(10));
+                          if (kind == 0u) p[i] = NAN;
+                          else if (kind == 1u) p[i] = -0.25f;
+                          else if (kind == 2u) p[i] = 1.5f;
+                          else p[i] = float(r.below(1001)) / 1000.0f;
+                          const uint32_t ak = uint32_t(r.below(10));
+                          if (ak == 0u) a2[i] = NAN;
+                          else if (ak == 1u) a2[i] = -0.1f;
+                          else if (ak == 2u) a2[i] = 1.2f;
+                          else a2[i] = float(r.below(1001)) / 1000.0f;
+                      }
+                      mg::MgAdaptiveTreeParams params{};
+                      params.min_spine        = uint32_t(r.range(1, kMgTreeMaxDraft));
+                      params.exact_chain_gain = r.chance(1, 2);
+                      params.sharp_cont       = r.chance(1, 2);
+                      mg::MgAdaptiveBudgetCfg cfg{};
+                      cfg.t16_ms = r.chance(1, 10) ? NAN : 49.0f;
+                      cfg.t32_ms = r.chance(1, 10) ? -1.0f : 54.0f;
+                      float e16 = -1.0f, e32 = -1.0f, e16b = -1.0f, e32b = -1.0f;
+                      const uint32_t b1 = mg::mg_select_adaptive_tree_budget(
+                          k, use_p ? p : nullptr, use_a2 ? a2 : nullptr, 32u, params, cfg, &e16, &e32);
+                      const uint32_t b2 = mg::mg_select_adaptive_tree_budget(
+                          k, use_p ? p : nullptr, use_a2 ? a2 : nullptr, 32u, params, cfg, &e16b, &e32b);
+                      if (b1 != b2 || std::memcmp(&e16, &e16b, 4) != 0 || std::memcmp(&e32, &e32b, 4) != 0)
+                          return *why = "non-deterministic budget or expected gain", false;
+                      if (b1 != 16u && b1 != 32u) return *why = "budget must be 16 or 32", false;
+                      if (!std::isfinite(e16) || !std::isfinite(e32))
+                          return *why = "non-finite expected gain", false;
+                      if (e32 + 1e-6f < e16)
+                          return *why = "monotonicity violated: E_32 < E_16", false;
+                      // max_budget <= 16 returns max_budget verbatim
+                      if (mg::mg_select_adaptive_tree_budget(k, p, a2, 16u, params, cfg) != 16u)
+                          return *why = "max_budget 16 must return 16", false;
+                      // Sharply peaked distribution => must select fast budget 16
+                      float pe[kMgTreeMaxDraft], ae[kMgTreeMaxDraft];
+                      for (uint32_t i = 0; i < kMgTreeMaxDraft; ++i) {
+                          pe[i] = 0.98f;
+                          ae[i] = 0.01f;
+                      }
+                      float pe16 = 0.0f, pe32 = 0.0f;
+                      if (mg::mg_select_adaptive_tree_budget(kMgTreeMaxDraft, pe, ae, 32u, {}, {}, &pe16, &pe32) != 16u)
+                          return *why = "sharply peaked probs must select budget 16", false;
+                      // Diffuse / bimodal distribution => must select full budget 32
+                      float dp[kMgTreeMaxDraft], da[kMgTreeMaxDraft];
+                      for (uint32_t i = 0; i < kMgTreeMaxDraft; ++i) {
+                          dp[i] = 0.45f;
+                          da[i] = 0.40f;
+                      }
+                      float de16 = 0.0f, de32 = 0.0f;
+                      if (mg::mg_select_adaptive_tree_budget(kMgTreeMaxDraft, dp, da, 32u, {}, {}, &de16, &de32) != 32u)
+                          return *why = "diffuse probs must select budget 32", false;
+                      if (!(de32 > de16)) return *why = "diffuse E_32 must exceed E_16", false;
+                      return true;
+                  },
+                  show_b) &&
+              all;
+        {
+            const char* old_no  = std::getenv(mg::kMgNoAdaptiveR16Env);
+            const char* old_r16 = std::getenv(mg::kMgAdaptiveR16MsEnv);
+            const char* old_r32 = std::getenv(mg::kMgAdaptiveR32MsEnv);
+            std::string s_no  = old_no ? old_no : "";
+            std::string s_r16 = old_r16 ? old_r16 : "";
+            std::string s_r32 = old_r32 ? old_r32 : "";
+            ::unsetenv(mg::kMgNoAdaptiveR16Env);
+            ::unsetenv(mg::kMgAdaptiveR16MsEnv);
+            ::unsetenv(mg::kMgAdaptiveR32MsEnv);
+            bool ok = mg::mg_adaptive_r16_enabled();
+            auto c0 = mg::mg_adaptive_budget_cfg_from_env();
+            ok = ok && c0.t16_ms == 49.0f && c0.t32_ms == 54.0f;
+            ::setenv(mg::kMgNoAdaptiveR16Env, "1", 1);
+            ok = ok && !mg::mg_adaptive_r16_enabled();
+            ::setenv(mg::kMgAdaptiveR16MsEnv, "47.5", 1);
+            ::setenv(mg::kMgAdaptiveR32MsEnv, "55.25", 1);
+            auto c1 = mg::mg_adaptive_budget_cfg_from_env();
+            ok = ok && c1.t16_ms == 47.5f && c1.t32_ms == 55.25f;
+            ::setenv(mg::kMgAdaptiveR16MsEnv, "bad", 1);
+            ::setenv(mg::kMgAdaptiveR32MsEnv, "-3.0", 1);
+            auto c2 = mg::mg_adaptive_budget_cfg_from_env();
+            ok = ok && c2.t16_ms == 49.0f && c2.t32_ms == 54.0f;
+            if (old_no) ::setenv(mg::kMgNoAdaptiveR16Env, s_no.c_str(), 1);
+            else ::unsetenv(mg::kMgNoAdaptiveR16Env);
+            if (old_r16) ::setenv(mg::kMgAdaptiveR16MsEnv, s_r16.c_str(), 1);
+            else ::unsetenv(mg::kMgAdaptiveR16MsEnv);
+            if (old_r32) ::setenv(mg::kMgAdaptiveR32MsEnv, s_r32.c_str(), 1);
+            else ::unsetenv(mg::kMgAdaptiveR32MsEnv);
+            std::printf("[prop] %s T25 adaptive R=16/32 env flags & step-time overrides\n", ok ? "PASS" : "FAIL");
+            all = ok && all;
+        }
     }
     return all;
 }
