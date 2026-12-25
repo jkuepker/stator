@@ -1,9 +1,20 @@
 # `stator` — Working State
 
-**Updated:** 2026-12-20 (`Muse-Glimmer-1.5-30B-NVFP4` Wave G1–G10 complete & defaults promoted on `main @ 7e22283`)
+**Updated:** 2026-12-24 (`Muse-Glimmer-1.5-30B-NVFP4` Wave G11 landed & GB10-verified on `main @ 08a58b6`)
 
 ## Current Focus
-- **`Muse-Glimmer-1.5-30B-NVFP4` (`ModelFamily::MuseGlimmer`, `mg_*`) Wave G1–G10 complete & defaults promoted** on `main @ 7e22283` (`spark1` Rank 0 + `spark2` Rank 1, `2× GB10 TP=2` 4-HCA RoCEv2, `rdma_ctl=1`, `r3_pipe=1`):
+- **`Muse-Glimmer-1.5-30B-NVFP4` (`ModelFamily::MuseGlimmer`, `mg_*`) Wave G11 landed & GB10-verified on `main @ 08a58b6`** (building on Wave G1–G10 `81.65–89.80 tok/s`, `gap p50 ~54.0 ms`, `GPU BUSY 99.84%` on `2× GB10 TP=2` 4-HCA RoCEv2):
+  - **Wave G11 Changes (`ff51638` + `5ce10b8` + `08a58b6`):**
+    1. **Verify quantizer `rows_zero` + `pad32` + `256x3` + `uint4` zero-fill (`mg_prefill_mxf4.{hpp,cu}`, `mg_graph.cpp`):** Cuts `R=32` quantizer grids from `128 → 33` CTAs (`<1` wave on 48 SMs), vectorizes E2M1 zero-fill to 16 B `uint4`, and adds a `<T, 256, 3>` bucket (`REG:62/66`) for `Il=9984` (`nblk=624`). GB10 measured (`fleetq #20751`, `2392 MHz, 42°C`): `mgp (R=32, K=9984, 52×/step)` **`15.72 → 10.21 µs` (`1.54×`, `-0.287 ms/step`) at `T=1`** and **`26.64 → 14.35 µs` (`1.86×`, `-0.639 ms/step`) at `T=2`**; `x (R=32, K=6656)` `10.24 → 8.19 µs` (`1.25×` `T=1`) / `18.44 → 12.29 µs` (`1.50×` `T=2`).
+    2. **Last-layer `final_norm` MXF4 quant fusion (`mg_graph.cpp`):** Fuses the final layer's `final_norm` MXF4 quantization directly into layer 51's `allreduce_o_res_norm` (with `x_discard = w4a4_sure(w->lm_head)`) and reuses it in `enqueue_head_greedy`, eliminating 1 standalone `mg_nvfp4_mxf4_quant_kernel` launch + `[R, 6656]` BF16 round-trip per step.
+    3. **DFlash-2 side-0 conv + MXF4 quant fusion & 1-pass `mg_df_mxf4_quant_kernel` (`mg_dflash_mxf4.{hpp,cu}`, `mg_dflash.cpp`):** Eliminates 10 standalone `mg_df_mxf4_quant_kernel` launches + 10 `[16, 6656]` BF16 DRAM round-trips per step (`REG:108 STACK:0 LOCAL:0`) and upgrades `mg_df_mxf4_quant_kernel` (`k <= 12288`) to 1-pass register-resident (`kBPT=1/2/3`, `REG:40–72`). GB10 measured: `10×/step` conv0+quant **`47.6 → 35.0 µs` (`1.36×` `T=1`)** and **`55.2 → 43.0 µs` (`1.28×` `T=2`)**.
+    4. **RoCE BF16 stage CTA cap (`default=4`) + combine latency hiding (`collective_roce.{hpp,cpp}`, `collective_roce_exact.cu`):** Runtime-cached `STATOR_ROCE_BF16_STAGE_MAX_CTAS=<1..48>` (default `ST_ROCE_BF16_STAGE_MAX_CTAS=4u`), plus preloading `local` (`p.src`) before `tid==0` `.sys` probes in `st_roce_combine_res_norm*_multi_exact` and `__ldg` / batch-0 `next_w` prefetch across `block_sum256` (`REG:77 STACK:0 LOCAL:0`). GB10 loopback sweep (`res_norm_bf16_R32_d6656_T1_rz64` graph, `104×/step`): `cap=48: 325.7 µs` | `cap=13: 312.3 µs` | `cap=8: 300.5 µs` | `cap=6: 293.5 µs` | **`cap=4: 290.4 µs`** (`-35.2 µs` vs uncapped, `-10.1 µs` vs `cap=8`) | `cap=2: 292.3 µs` | `cap=1: 309.4 µs`.
+  - **Wave G11 Gates (`spark1` `fleetq #20750 / #20751 / #20752`, `-DSTATOR_WERROR=ON -j4`, `earlyoom active`, `83 GiB` avail):**
+    - `0` host / `0` `nvcc` warnings; `./scripts/check_kernel_prefixes.sh` OK; `cuobjdump` **`tcgen05_count=0`**, **`bad_stack_local=0`** across ALL `mg_*` and `st_roce_*` kernels.
+    - **`25/25 ctest -R "mg_|collective_roce"` PASS** (default G11 ON) + **`9/9` PASS** with all G11 rollback flags OFF (`STATOR_NO_MG_G11_QUANT_PAD=1 STATOR_NO_MG_G11_HEAD_QUANT_FUSE=1 STATOR_NO_MG_G11_DF_CONV0_QUANT=1 STATOR_NO_ROCE_G11_STAGE_CAP=1`).
+    - Cross-model review (`sonnet`) **APPROVE** (`0` P0/P1; all P2s resolved in `08a58b6`).
+  - **Wave G11 Rollback Flags (all latched once at init):** `STATOR_NO_MG_G11_QUANT_PAD=1` (restores `rows_zero=rows_padded`), `STATOR_NO_MG_G11_HEAD_QUANT_FUSE=1`, `STATOR_NO_MG_G11_DF_CONV0_QUANT=1`, `STATOR_NO_ROCE_G11_STAGE_CAP=1` (restores `48` uncapped), `STATOR_ROCE_BF16_STAGE_MAX_CTAS=<1..48>`. *(Note: 0-bit identical internal kernel improvements — `pad32` CTA packing, `256x3` quant bucket, `uint4` zero-fill, 1-pass `mg_df_mxf4_quant_kernel`, and RoCE combine `local`/`__ldg`/`next_w` preloads — are always active without separate flags.)*
+- **`Muse-Glimmer-1.5-30B-NVFP4` Wave G1–G10 verified baseline (`main @ 7e22283`):**
   - **Headline Progression (`TP=2`, Standalone BetterBench `5 passes/cat`, greedy, cold nonce, `--decode`):**
     - Wave 3 baseline: **`57.1 tok/s`** | upd p99 `69.2 ms` | TTFT p50 `424 ms`
     - Wave A+B (`BF16 AR`, fused `qkvg`/`gate_up_swiglu`/`lm_head`): **`61.1 tok/s`** | upd p99 `66.7 ms` | TTFT p50 `219 ms`
@@ -40,7 +51,7 @@
     - `spark2` `/mnt/models` NFS mount (`10.100.152.9`) remains wedged; `spark2` uses `.worktrees/mg-models` (15 GB local copy).
     - `/server_info` accurately emits `"tp_size":2` (`73a81da`).
     - `enable_thinking=false` is still ignored by `Muse-Glimmer-1.5` (`muse_glimmer_template.cpp`).
-    - **Next steps:** 20-pass `--passes 20` BetterBench to tighten acceptance CI; fusing `mg_nvfp4_mxf4_quant_kernel` (`0.376 ms/st`) or sweeping `ST_ROCE_BF16_STAGE_MAX_CTAS` if chasing the last `~0.5–1.0 ms/st`.
+    - **Next steps:** Sync `main @ Wave G11` to `spark1` + `spark2` (via `fleetq`) and run paired 20-pass `--passes 20` BetterBench + `T=0` greedy parity (default vs `STATOR_NO_MG_G11_*=1`) + `prop_collective_roce --bench-tp2 --res-norm` over real 4-HCA RoCEv2 to measure live end-to-end `tok/s` and verify `cap=4` vs `6/8/13` on 2-node ConnectX-7.
 
 ## Prior Milestone: `v0.25.0` Stage 1 `Qwen4-35B-A3B-DFlash2` (`spark1` + `spark2`, `2× GB10 TP=2` RoCEv2):
   - **Clean Standalone Zero-Override BetterBench (`--spec dflash --dflash-prec nvfp4 --spec-k 7`, `5 passes/cat`, greedy, cold nonce):**
