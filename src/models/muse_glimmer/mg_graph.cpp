@@ -286,11 +286,15 @@ inline constexpr const char* kMgNoCommitOverlapEnv  = "STATOR_NO_MG_COMMIT_OVERL
 //   STATOR_NO_MG_G11_HEAD_QUANT_FUSE=1 : keep standalone verify_act before greedy lm_head instead of fusing into last AR
 inline constexpr const char* kMgNoG11QuantPadEnv      = "STATOR_NO_MG_G11_QUANT_PAD";
 inline constexpr const char* kMgNoG11HeadQuantFuseEnv = "STATOR_NO_MG_G11_HEAD_QUANT_FUSE";
-// Wave G12 / G13 rollback & tuning flags (latched once in create(); any value but "" / "0" disables):
-//   STATOR_NO_MG_G12_PREFILL_QKVG=1    : keep 4 separate prefill q / k / v / gate GEMMs instead of fused qkvg
-//   STATOR_NO_MG_G12_PREFILL_GATE_UP=1 : keep 2 separate gate / up GEMMs + SwiGLU instead of fused gate_up_swiglu
+// Wave G12 / G13 opt-in, rollback & tuning flags (latched once in create(); kill switches win):
+//   STATOR_MG_G12_PREFILL_QKVG=1       : opt-in fused qkvg (kGKt=1; default OFF because kGKt=2 4x gemm is 1.15x faster)
+//   STATOR_NO_MG_G12_PREFILL_QKVG=1    : kill switch for fused qkvg
+//   STATOR_MG_G12_PREFILL_GATE_UP=1    : opt-in fused gate_up_swiglu (kGKt=1; default OFF until upgraded to kGKt=2)
+//   STATOR_NO_MG_G12_PREFILL_GATE_UP=1 : kill switch for fused gate_up_swiglu
 //   STATOR_MG_G12_PREFILL_CHUNK=N      : override prefill chunk rows (clamped to [16, 4096]; e.g. 4096 => mb 2048)
+inline constexpr const char* kMgG12PrefillQkvgEnv     = "STATOR_MG_G12_PREFILL_QKVG";
 inline constexpr const char* kMgNoG12PrefillQkvgEnv   = "STATOR_NO_MG_G12_PREFILL_QKVG";
+inline constexpr const char* kMgG12PrefillGateUpEnv   = "STATOR_MG_G12_PREFILL_GATE_UP";
 inline constexpr const char* kMgNoG12PrefillGateUpEnv = "STATOR_NO_MG_G12_PREFILL_GATE_UP";
 inline constexpr const char* kMgG12PrefillChunkEnv    = "STATOR_MG_G12_PREFILL_CHUNK";
 static_assert(kTreeRows <= kn::kMgVerifyMxf4MaxRows, "the W4A4 verify GEMMs cover a 64-row tree pass");
@@ -794,8 +798,8 @@ struct MuseGlimmerEngine::Impl {
     bool     g11_quant_pad       = false;  // verify_mxf4 && !STATOR_NO_MG_G11_QUANT_PAD: rows_zero = round_up(R, 64)
     bool     g11_head_quant_fuse = false;  // verify_mxf4 && !STATOR_NO_MG_G11_HEAD_QUANT_FUSE: fuse last AR quant -> head
     // Wave G12 / G13 routing (latched ONCE in create(); cross-checked by tp_check_peer word 10 bits 12..16):
-    bool                g12_prefill_qkvg           = false;  // mxf4_prefill && !STATOR_NO_MG_G12_PREFILL_QKVG
-    bool                g12_prefill_gate_up        = false;  // mxf4_prefill && !STATOR_NO_MG_G12_PREFILL_GATE_UP
+    bool                g12_prefill_qkvg           = false;  // mxf4_prefill && STATOR_MG_G12_PREFILL_QKVG && !NO_
+    bool                g12_prefill_gate_up        = false;  // mxf4_prefill && STATOR_MG_G12_PREFILL_GATE_UP && !NO_
     bool                g12_prefill_attn_fast      = false;  // !strict && gqa_prefill_attn && !STATOR_NO_MG_G12_PREFILL_ATTN_FAST
     bool                g12_prefill_attn_gate_fuse = false;  // g12_prefill_attn_fast && !STATOR_NO_MG_G12_PREFILL_ATTN_GATE_FUSE
     bool                g13_adaptive_r16           = false;  // adaptive_tree32 && !STATOR_NO_MG_G13_ADAPTIVE_R16
@@ -3916,9 +3920,10 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     //   G11: verify quantizer rows_zero = round_up(R, 64) + last-layer AR quant fused into greedy lm_head.
     I.g11_quant_pad       = I.verify_mxf4 && !env_flag(kMgNoG11QuantPadEnv);
     I.g11_head_quant_fuse = I.verify_mxf4 && !env_flag(kMgNoG11HeadQuantFuseEnv);
-    //   G12: prefill fused qkvg, fused gate_up_swiglu, fast-math MUFU GQA prefill attn (+ optional fused gate).
-    I.g12_prefill_qkvg           = I.mxf4_prefill && !env_flag(kMgNoG12PrefillQkvgEnv);
-    I.g12_prefill_gate_up        = I.mxf4_prefill && !env_flag(kMgNoG12PrefillGateUpEnv);
+    //   G12: opt-in fused qkvg / gate_up_swiglu (default OFF until kGKt=2; separate kGKt=2 gemm hits 175-191 TFLOPS),
+    //   plus default-ON fast-math MUFU GQA prefill attn + fused attn_gate.
+    I.g12_prefill_qkvg           = I.mxf4_prefill && env_flag(kMgG12PrefillQkvgEnv) && !env_flag(kMgNoG12PrefillQkvgEnv);
+    I.g12_prefill_gate_up        = I.mxf4_prefill && env_flag(kMgG12PrefillGateUpEnv) && !env_flag(kMgNoG12PrefillGateUpEnv);
     I.g12_prefill_attn_fast      = !I.cfg.strict_rows_exact && I.gqa_prefill_attn && kn::mg_prefill_attn_fast_enabled();
     I.g12_prefill_attn_gate_fuse = I.g12_prefill_attn_fast && kn::mg_prefill_attn_gate_fuse_enabled();
     //   The R = 1 GEMV head is not the W4A4 head: R = 1 decode must take the same lm_head + argmax as R = 2..64 verify.
