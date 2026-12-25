@@ -462,6 +462,56 @@ void test_pure_helpers() {
         const roce::RoceOptions o = roce::options_from_env();
         CHECK(o.staging_bytes == roce::kRoceDefaultStaging && o.gid_index == -1);
     }
+    // Wave G11: BF16 res_norm stage CTA cap (bf16_stage_ctas + STATOR_ROCE_BF16_STAGE_MAX_CTAS /
+    // STATOR_NO_ROCE_G11_STAGE_CAP=1 env parsing and clamping).
+    {
+        CHECK(roce::kRoceBf16StageMaxCtas >= 1u && roce::kRoceBf16StageMaxCtas <= roce::kRoceMaxCtas);
+        CHECK(roce::bf16_stage_ctas(425984, 0) == std::min(13u, roce::kRoceBf16StageMaxCtas));
+        CHECK(roce::bf16_stage_ctas(425984, 1) == 1 && roce::bf16_stage_ctas(425984, 2) == 2 &&
+              roce::bf16_stage_ctas(425984, 4) == 4 && roce::bf16_stage_ctas(425984, 6) == 6 &&
+              roce::bf16_stage_ctas(425984, 8) == 8 && roce::bf16_stage_ctas(425984, 13) == 13 &&
+              roce::bf16_stage_ctas(425984, 48) == 13 && roce::bf16_stage_ctas(425984, 99) == 13);
+        CHECK(roce::bf16_stage_ctas(65538, 8) == 3 && roce::bf16_stage_ctas(4 * kMiB, 8) == 8 &&
+              roce::bf16_stage_ctas(4 * kMiB, 48) == 48 && roce::bf16_stage_ctas(4 * kMiB, 999) == 48);
+
+        EnvGuard rb("STATOR_NO_ROCE_G11_STAGE_CAP", nullptr);
+        EnvGuard tu("STATOR_ROCE_BF16_STAGE_MAX_CTAS", nullptr);
+        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == roce::kRoceBf16StageMaxCtas);
+
+        ::setenv("STATOR_NO_ROCE_G11_STAGE_CAP", "1", 1);
+        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == roce::kRoceMaxCtas);
+        ::setenv("STATOR_ROCE_BF16_STAGE_MAX_CTAS", "4", 1);
+        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == roce::kRoceMaxCtas);  // rollback takes precedence
+        ::setenv("STATOR_NO_ROCE_G11_STAGE_CAP", "0", 1);
+        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == 4u);
+        ::setenv("STATOR_NO_ROCE_G11_STAGE_CAP", "", 1);
+        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == 4u);
+
+        const uint32_t valid_caps[] = {1u, 2u, 4u, 6u, 8u, 13u, 48u};
+        for (const uint32_t c : valid_caps) {
+            const std::string s = std::to_string(c);
+            ::setenv("STATOR_ROCE_BF16_STAGE_MAX_CTAS", s.c_str(), 1);
+            CHECK(roce::roce_bf16_stage_max_ctas_from_env() == c);
+        }
+        // Out-of-range clamping to [1, kRoceMaxCtas].
+        ::setenv("STATOR_ROCE_BF16_STAGE_MAX_CTAS", "0", 1);
+        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == 1u);
+        ::setenv("STATOR_ROCE_BF16_STAGE_MAX_CTAS", "-5", 1);
+        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == 1u);
+        ::setenv("STATOR_ROCE_BF16_STAGE_MAX_CTAS", "-999999999999999999999", 1);
+        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == 1u);
+        ::setenv("STATOR_ROCE_BF16_STAGE_MAX_CTAS", "49", 1);
+        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == roce::kRoceMaxCtas);
+        ::setenv("STATOR_ROCE_BF16_STAGE_MAX_CTAS", "999999999999999999999", 1);
+        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == roce::kRoceMaxCtas);
+        // Empty / malformed falls back to compile-time default.
+        ::setenv("STATOR_ROCE_BF16_STAGE_MAX_CTAS", "", 1);
+        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == roce::kRoceBf16StageMaxCtas);
+        ::setenv("STATOR_ROCE_BF16_STAGE_MAX_CTAS", "garbage", 1);
+        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == roce::kRoceBf16StageMaxCtas);
+        ::setenv("STATOR_ROCE_BF16_STAGE_MAX_CTAS", "8abc", 1);
+        CHECK(roce::roce_bf16_stage_max_ctas_from_env() == roce::kRoceBf16StageMaxCtas);
+    }
     std::printf("  -> PASS\n");
 }
 
@@ -1070,6 +1120,20 @@ void test_loopback_control() {
         CHECK(p.c[r]->last_error().empty());
         CHECK(!p.c[r]->r3_pipe());  // Wave G5c: loopback has no send CQEs to pipeline (IB plane only)
         CHECK(!p.c[r]->fp8_local_dev() || p.c[r]->gpu_ready());  // Wave G7a: the device mirror needs a CUDA device
+        CHECK(p.c[r]->bf16_stage_max_ctas() >= 1u && p.c[r]->bf16_stage_max_ctas() <= roce::kRoceMaxCtas);
+    }
+    // Wave G11: bf16_stage_max_ctas is read ONCE at create() and cached (later env changes do not affect live comms).
+    {
+        EnvGuard rb("STATOR_NO_ROCE_G11_STAGE_CAP", nullptr);
+        EnvGuard tu("STATOR_ROCE_BF16_STAGE_MAX_CTAS", "6");
+        Pair     p6 = make_pair(40101, test_opts());
+        CHECK(p6.c[0]->bf16_stage_max_ctas() == 6u && p6.c[1]->bf16_stage_max_ctas() == 6u);
+        ::setenv("STATOR_ROCE_BF16_STAGE_MAX_CTAS", "2", 1);
+        ::setenv("STATOR_NO_ROCE_G11_STAGE_CAP", "1", 1);
+        CHECK(p6.c[0]->bf16_stage_max_ctas() == 6u && p6.c[1]->bf16_stage_max_ctas() == 6u);
+        Pair p48 = make_pair(40102, test_opts());
+        CHECK(p48.c[0]->bf16_stage_max_ctas() == roce::kRoceMaxCtas &&
+              p48.c[1]->bf16_stage_max_ctas() == roce::kRoceMaxCtas);
     }
     for (int i = 0; i < 20; ++i) {
         on_both([&](int r) { CHECK_OK(p.c[r]->barrier()); });

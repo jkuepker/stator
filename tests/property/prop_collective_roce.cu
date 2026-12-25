@@ -86,6 +86,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -2935,13 +2936,21 @@ double now_us() {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-void print_line(int rank, const char* mode, const char* label, uint64_t bytes, uint32_t iters, const LatStats& s) {
+void print_line(int rank, const char* mode, const char* label, uint64_t bytes, uint32_t iters, const LatStats& s,
+                uint32_t bf16_stage_max_ctas = 0u) {
     const double algbw = (s.median_us > 0) ? static_cast<double>(bytes) / (s.median_us * 1e-6) / 1e9 : 0.0;
     const double busbw = algbw * 2.0 * (2 - 1) / 2;  // n = 2 ranks: busbw == algbw
-    std::printf("BENCH_TP2 rank=%d mode=%s size=%s bytes=%llu iters=%u median_us=%.2f mean_us=%.2f p99_us=%.2f "
-                "min_us=%.2f algbw_GBps=%.3f busbw_GBps=%.3f\n",
-                rank, mode, label, static_cast<unsigned long long>(bytes), iters, s.median_us, s.mean_us, s.p99_us,
-                s.min_us, algbw, busbw);
+    if (bf16_stage_max_ctas != 0u) {
+        std::printf("BENCH_TP2 rank=%d mode=%s size=%s bytes=%llu iters=%u median_us=%.2f mean_us=%.2f p99_us=%.2f "
+                    "min_us=%.2f algbw_GBps=%.3f busbw_GBps=%.3f bf16_stage_max_ctas=%u\n",
+                    rank, mode, label, static_cast<unsigned long long>(bytes), iters, s.median_us, s.mean_us, s.p99_us,
+                    s.min_us, algbw, busbw, bf16_stage_max_ctas);
+    } else {
+        std::printf("BENCH_TP2 rank=%d mode=%s size=%s bytes=%llu iters=%u median_us=%.2f mean_us=%.2f p99_us=%.2f "
+                    "min_us=%.2f algbw_GBps=%.3f busbw_GBps=%.3f\n",
+                    rank, mode, label, static_cast<unsigned long long>(bytes), iters, s.median_us, s.mean_us, s.p99_us,
+                    s.min_us, algbw, busbw);
+    }
 }
 
 bool bench_rank(CudaDevice& dev, const BenchArgs& a, int rank) {
@@ -2963,9 +2972,10 @@ bool bench_rank(CudaDevice& dev, const BenchArgs& a, int rank) {
     }
     std::string names;
     for (const std::string& n : c->hca_names()) names += (names.empty() ? "" : ",") + n;
-    std::printf("BENCH_TP2_CONFIG rank=%d loopback=%d hcas=%s active_hcas=%u slot_bytes=%llu stripe=%d\n", rank,
-                a.loopback ? 1 : 0, names.empty() ? "-" : names.c_str(), c->num_hcas(),
-                static_cast<unsigned long long>(c->slot_bytes()), opt.stripe ? 1 : 0);
+    std::printf("BENCH_TP2_CONFIG rank=%d loopback=%d hcas=%s active_hcas=%u slot_bytes=%llu stripe=%d "
+                "bf16_stage_max_ctas=%u\n",
+                rank, a.loopback ? 1 : 0, names.empty() ? "-" : names.c_str(), c->num_hcas(),
+                static_cast<unsigned long long>(c->slot_bytes()), opt.stripe ? 1 : 0, c->bf16_stage_max_ctas());
 
     std::unique_ptr<CudaStream> s;
     st = CudaStream::create(dev, &s);
@@ -3112,7 +3122,7 @@ bool bench_rank(CudaDevice& dev, const BenchArgs& a, int rank) {
                              c->last_error().c_str());
                 return false;
             }
-            print_line(rank, mode ? "graph" : "eager", label, bytes, iters, summarize(us));
+            print_line(rank, mode ? "graph" : "eager", label, bytes, iters, summarize(us), c->bf16_stage_max_ctas());
         }
         return true;
     };
@@ -3237,6 +3247,667 @@ int run_bench(int argc, char** argv, int at) {
     return ok ? 0 : 1;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Property 10 (Wave G11): bf16_stage_max_ctas invariance across cap in {1, 2, 4, 6, 8, 13, 48} and rollback
+// STATOR_NO_ROCE_G11_STAGE_CAP=1, plus preloaded local combine + __ldg / prefetched next_w alignment parity and
+// sticky-fault / abort safety.
+// ---------------------------------------------------------------------------------------------------------------------
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const char* val) : name_(name) {
+        const char* old = std::getenv(name);
+        had_            = old != nullptr;
+        if (had_) old_ = old;
+        if (val != nullptr) {
+            ::setenv(name, val, 1);
+        } else {
+            ::unsetenv(name);
+        }
+    }
+    ~ScopedEnv() {
+        if (had_) {
+            ::setenv(name_.c_str(), old_.c_str(), 1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    std::string name_;
+    std::string old_;
+    bool        had_ = false;
+};
+
+struct CapCase {
+    MxTrial  mx;
+    bool     use_mx = false;
+};
+
+struct CapOut {
+    std::vector<uint16_t> y[2], h[2], x[2];
+    std::vector<uint8_t>  q[2], s[2], r[2];
+};
+
+bool run_cap_case(Fabric& f, MxBufs mb[2], const CapCase& tc, CapOut* out, bool* mx_unsupported, std::string* why) {
+    const RnTrial& rt   = tc.mx.rn;
+    const uint32_t d    = rt.d_model;
+    const uint64_t n    = uint64_t(rt.rows) * d;
+    const uint64_t nb   = n * 2;
+    const uint64_t wb   = uint64_t(d) * 2;
+    const uint64_t half = f.scratch / 2;
+    const bool     mx   = tc.use_mx;
+    const uint64_t qb   = mx ? tc.mx.q_bytes() : 0;
+    const uint64_t sb   = mx ? tc.mx.s_bytes() : 0;
+    const uint64_t rb   = mx ? tc.mx.r_bytes() : 0;
+    *mx_unsupported     = false;
+    Status st[2], call_st[2];
+    on_both([&](int r) {
+        Endpoint& e = f.ep[r];
+        MxBufs&   m = mb[r];
+        out->y[r].assign(n, 0);
+        out->h[r].assign(n, 0);
+        out->x[r].assign(n, 0);
+        out->q[r].assign(qb, 0);
+        out->s[r].assign(sb, 0);
+        out->r[r].assign(rb, 0);
+        const BufferView y   = e.a.view(0, nb);
+        const BufferView h   = e.x.view(0, nb);
+        const BufferView xo  = e.c.view(0, nb);
+        const BufferView pwv = e.inj.view(0, wb);
+        const BufferView nwv = e.inj.view(half, wb);
+        CollectiveResNorm rn;
+        rn.post_w        = pwv;
+        rn.h_inout       = h;
+        rn.next_w        = rt.next ? nwv : BufferView{};
+        rn.x_out         = rt.next && (!mx || tc.mx.x_mode != 1u) ? xo : BufferView{};
+        rn.rows          = rt.rows;
+        rn.d_model       = d;
+        rn.post_eps      = rt.post_eps;
+        rn.next_eps      = rt.next_eps;
+        rn.post_centered = rt.post_centered;
+        rn.next_centered = rt.next_centered;
+        rn.y_discard     = rt.y_discard;
+        if (mx) {
+            rn.x_discard          = tc.mx.x_mode == 2u;
+            rn.mxf4.q_out         = m.q.view().dev_ptr<uint8_t>();
+            rn.mxf4.s_out         = m.s.view().dev_ptr<uint32_t>();
+            rn.mxf4.row_scale_out = m.r.view().dev_ptr<float>();
+            rn.mxf4.q_row_bytes   = tc.mx.q_row();
+            rn.mxf4.s_term_bytes  = tc.mx.s_term();
+            rn.mxf4.s_kt_bytes    = tc.mx.s_kt();
+            rn.mxf4.rows_padded   = tc.mx.rows_padded;
+            rn.mxf4.terms         = tc.mx.terms;
+            rn.mxf4.rows_zero     = tc.mx.rows_zero;
+        }
+        Status s = e.stream->copy_h2d_async(y, rt.y[r].data(), nb);
+        if (s.ok()) s = e.stream->copy_h2d_async(h, rt.h.data(), nb);
+        if (s.ok()) s = e.stream->copy_h2d_async(pwv, rt.pw.data(), wb);
+        if (s.ok()) s = e.stream->copy_h2d_async(nwv, rt.nw.data(), wb);
+        if (s.ok()) s = e.stream->memset_async(xo, kMxXPoison, nb);
+        if (mx) {
+            if (s.ok()) s = e.stream->memset_async(m.q.view(), kMxPoison, qb);
+            if (s.ok()) s = e.stream->memset_async(m.s.view(), kMxPoison, sb);
+            if (s.ok()) s = e.stream->memset_async(m.r.view(), kMxPoison, rb);
+        }
+        if (s.ok()) {
+            call_st[r] = e.comm->all_reduce_bf16_res_norm(y, rn, *e.stream);
+            if (call_st[r].code == ErrorCode::Unsupported) {
+                st[r] = e.stream->synchronize();
+                return;
+            }
+            s = call_st[r];
+        }
+        if (s.ok()) s = e.stream->copy_d2h_async(out->y[r].data(), y, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(out->h[r].data(), h, nb);
+        if (s.ok()) s = e.stream->copy_d2h_async(out->x[r].data(), xo, nb);
+        if (mx) {
+            if (s.ok()) s = e.stream->copy_d2h_async(out->q[r].data(), m.q.view(), qb);
+            if (s.ok()) s = e.stream->copy_d2h_async(out->s[r].data(), m.s.view(), sb);
+            if (s.ok()) s = e.stream->copy_d2h_async(out->r[r].data(), m.r.view(), rb);
+        }
+        if (s.ok()) s = e.stream->synchronize();
+        st[r] = s;
+    });
+    if (mx && (call_st[0].code == ErrorCode::Unsupported || call_st[1].code == ErrorCode::Unsupported)) {
+        if (call_st[0].code != call_st[1].code) {
+            *why = "MXF4 Unsupported on one rank only";
+            return false;
+        }
+        *mx_unsupported = true;
+        return true;
+    }
+    for (int r = 0; r < 2; ++r) {
+        if (!st[r].ok()) {
+            *why = "rank " + std::to_string(r) + ": " + st[r].message;
+            return false;
+        }
+        if (!f.ep[r].comm->healthy()) {
+            *why = "rank " + std::to_string(r) + " unhealthy: " + f.ep[r].comm->last_error();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool prop_bf16_stage_cap_invariance(CudaDevice& dev, const prop::Config& cfg) {
+    // 2 MiB staging -> 512 KiB slots (fits R=32 x d=6656 = 426 KiB and R=32 x d=8192 = 524 KiB -> wait: 32*8192*2 =
+    // 524288 == 512 KiB exactly!). Use 4 MiB staging (1 MiB slots) so even R=64 x d=8192 fits comfortably.
+    constexpr uint64_t kCapStaging = 4 * kMiB;
+    constexpr uint64_t kCapScratch = 2 * kMiB + 4096;
+    prop::Rng          rng(prop::trial_seed(cfg.seed ^ 0x611CA9ULL, 0));
+
+    std::vector<CapCase> cases;
+    auto add_fixed = [&](uint32_t rows, uint32_t d, uint32_t terms, uint32_t rp, uint32_t rz, uint32_t x_mode,
+                         bool next, bool y_disc, uint32_t mode) {
+        CapCase c;
+        c.use_mx              = terms != 0u;
+        c.mx.rn.rows          = rows;
+        c.mx.rn.d_model       = d;
+        c.mx.rn.post_centered = rng.chance(1, 2);
+        c.mx.rn.next_centered = rng.chance(1, 2);
+        c.mx.rn.next          = c.use_mx ? true : next;
+        c.mx.rn.y_discard     = y_disc;
+        c.mx.rn.mode          = mode;
+        c.mx.terms            = terms;
+        c.mx.rows_padded      = rp;
+        c.mx.rows_zero        = rz;
+        c.mx.x_mode           = x_mode;
+        c.mx.pad              = rng.chance(1, 2) ? 1u : 0u;
+        fill_rn_values(rng, &c.mx.rn);
+        cases.push_back(std::move(c));
+    };
+    // Exact Muse-Glimmer verify shape + edge cases (all > 64 KiB -> stage_multi + combine_multi).
+    add_fixed(32, 6656, 2, 128, 64, 2, true, true, 0);
+    add_fixed(32, 6656, 1, 128, 128, 0, true, false, 1);  // edge NaN/Inf/-0
+    add_fixed(32, 6656, 0, 128, 0, 0, true, false, 1);    // non-MXF4 edge NaN/Inf/-0
+    add_fixed(16, 8192, 2, 128, 64, 1, true, true, 2);    // max dim 8192, 2 batches of next_w
+    add_fixed(24, 4160, 0, 128, 0, 0, false, false, 3);   // next_w == nullptr, > 64 KiB
+
+    const uint32_t n_rand = std::min<uint32_t>(cfg.trials, 16u);
+    static const std::vector<uint64_t> kCapDims = {2048, 4096, 4160, 6656, 8192};
+    for (uint32_t i = 0; i < n_rand; ++i) {
+        const uint32_t d        = static_cast<uint32_t>(rng.chance(2, 3) ? rng.pick(kCapDims) : 64u * rng.range(16, 128));
+        const uint32_t min_rows = static_cast<uint32_t>((roce::kRoceFastMinBytes / (2u * uint64_t(d))) + 1u);
+        const uint32_t max_rows = static_cast<uint32_t>(std::min<uint64_t>(48u, (kCapStaging / 4u) / (2u * uint64_t(d))));
+        const uint32_t rows =
+            min_rows <= max_rows ? static_cast<uint32_t>(rng.range(min_rows, max_rows)) : max_rows;
+        const uint32_t terms = static_cast<uint32_t>(rng.below(3));  // 0, 1, 2
+        const uint32_t rp    = rng.chance(3, 4) ? 128u : 256u;
+        const uint32_t rz    = terms != 0u ? pick_rows_zero(rng, rows, rp) : 0u;
+        add_fixed(rows, d, terms, rp, rz, static_cast<uint32_t>(rng.below(3)), rng.chance(3, 4), rng.chance(1, 2),
+                  static_cast<uint32_t>(rng.below(4)));
+    }
+
+    // 1. Baseline via rollback STATOR_NO_ROCE_G11_STAGE_CAP=1 (uncapped = 48).
+    std::vector<CapOut> baseline(cases.size());
+    std::vector<bool>   skipped(cases.size(), false);
+    {
+        ScopedEnv rb("STATOR_NO_ROCE_G11_STAGE_CAP", "1");
+        ScopedEnv tu("STATOR_ROCE_BF16_STAGE_MAX_CTAS", nullptr);
+        Fabric    fb;
+        if (!make_fabric(dev, 41010, kCapStaging, kCapScratch, &fb)) return false;
+        for (int r = 0; r < 2; ++r) {
+            if (fb.ep[r].comm->bf16_stage_max_ctas() != roce::kRoceMaxCtas) {
+                std::fprintf(stderr, "[PROP FAIL] G11 rollback cap rank %d: got %u, expected %u\n", r,
+                             fb.ep[r].comm->bf16_stage_max_ctas(), roce::kRoceMaxCtas);
+                return false;
+            }
+        }
+        MxBufs mb[2];
+        if (!alloc_mx_bufs(dev, fb, mb)) return false;
+        for (size_t i = 0; i < cases.size(); ++i) {
+            bool        unsup = false;
+            std::string why;
+            if (!run_cap_case(fb, mb, cases[i], &baseline[i], &unsup, &why)) {
+                std::fprintf(stderr, "[PROP FAIL] G11 stage-cap baseline case %zu (%s): %s\n", i,
+                             show_mx(cases[i].mx).c_str(), why.c_str());
+                return false;
+            }
+            skipped[i] = unsup;
+        }
+        on_both([&](int r) { (void)fb.ep[r].comm->barrier(); });
+    }
+
+    // 2. Sweep cap in {1, 2, 4, 6, 8, 13, 48} via STATOR_ROCE_BF16_STAGE_MAX_CTAS; require 0-bit identity vs baseline.
+    const uint32_t caps[] = {1u, 2u, 4u, 6u, 8u, 13u, 48u};
+    for (size_t ci = 0; ci < sizeof(caps) / sizeof(caps[0]); ++ci) {
+        const uint32_t    cap = caps[ci];
+        const std::string val = std::to_string(cap);
+        ScopedEnv         rb("STATOR_NO_ROCE_G11_STAGE_CAP", nullptr);
+        ScopedEnv         tu("STATOR_ROCE_BF16_STAGE_MAX_CTAS", val.c_str());
+        Fabric            fc;
+        if (!make_fabric(dev, static_cast<uint16_t>(41011u + ci), kCapStaging, kCapScratch, &fc)) return false;
+        for (int r = 0; r < 2; ++r) {
+            if (fc.ep[r].comm->bf16_stage_max_ctas() != cap) {
+                std::fprintf(stderr, "[PROP FAIL] G11 stage cap=%u rank %d: accessor returned %u\n", cap, r,
+                             fc.ep[r].comm->bf16_stage_max_ctas());
+                return false;
+            }
+        }
+        MxBufs mb[2];
+        if (!alloc_mx_bufs(dev, fc, mb)) return false;
+        for (size_t i = 0; i < cases.size(); ++i) {
+            CapOut      got;
+            bool        unsup = false;
+            std::string why;
+            if (!run_cap_case(fc, mb, cases[i], &got, &unsup, &why)) {
+                std::fprintf(stderr, "[PROP FAIL] G11 stage cap=%u case %zu (%s): %s\n", cap, i,
+                             show_mx(cases[i].mx).c_str(), why.c_str());
+                return false;
+            }
+            if (unsup != skipped[i]) {
+                std::fprintf(stderr, "[PROP FAIL] G11 stage cap=%u case %zu: Unsupported mismatch\n", cap, i);
+                return false;
+            }
+            if (unsup) continue;
+            for (int r = 0; r < 2; ++r) {
+                if (got.y[r] != baseline[i].y[r] || got.h[r] != baseline[i].h[r] || got.x[r] != baseline[i].x[r] ||
+                    got.q[r] != baseline[i].q[r] || got.s[r] != baseline[i].s[r] || got.r[r] != baseline[i].r[r]) {
+                    std::fprintf(stderr,
+                                 "[PROP FAIL] G11 stage cap=%u vs rollback(48) case %zu rank %d (%s): bitwise diff\n",
+                                 cap, i, r, show_mx(cases[i].mx).c_str());
+                    return false;
+                }
+            }
+        }
+        on_both([&](int r) { (void)fc.ep[r].comm->barrier(); });
+    }
+    std::printf("[prop] PASS G11 bf16_stage_max_ctas invariance ({1,2,4,6,8,13,48} == STATOR_NO_ROCE_G11_STAGE_CAP=1, "
+                "%zu cases)\n",
+                cases.size());
+    return true;
+}
+
+// Preloaded local combine + __ldg / prefetched next_w parity for BOTH 16 B aligned and misaligned BF16 pointers
+// (off in {0, 2, 4, 6, 8, 10, 12, 14} B) across d <= 4096 (1 batch) and d > 4096 (2 batches, incl. 4094/4096/4098/6656/8192).
+bool prop_res_norm_preload_align(CudaDevice& dev, Fabric& f, const prop::Config& cfg) {
+    const uint64_t slot = f.ep[0].comm->slot_bytes();
+    const uint64_t half = f.scratch / 2;
+    MxBufs         mb[2];
+    if (!alloc_mx_bufs(dev, f, mb)) return false;
+
+    prop::Rng          rng(prop::trial_seed(cfg.seed ^ 0x611A116ULL, 0));
+    const uint32_t     dms[]     = {2048, 4094, 4096, 4098, 4100, 6656, 8192};
+    const uint64_t     offsets[] = {0, 2, 4, 6, 8, 10, 12, 14};
+    bool               ok        = true;
+    uint32_t           checked   = 0;
+    uint32_t           mx_checked = 0;
+
+    for (uint32_t idx = 0; idx < 32u && ok; ++idx) {
+        const uint32_t d        = idx < 14u ? dms[idx % 7u] : static_cast<uint32_t>(rng.chance(1, 2) ? dms[rng.below(7)]
+                                                                                                     : rng.range(1024, 8192));
+        const uint64_t off_y    = (idx & 1u) == 0u ? 0u : offsets[1u + (idx / 2u) % 7u];  // alternate aligned / misaligned
+        const uint64_t off_h    = offsets[rng.below(8)];
+        const uint64_t off_x    = offsets[rng.below(8)];
+        const uint64_t off_pw   = offsets[rng.below(8)];
+        const uint64_t off_nw   = offsets[rng.below(8)];
+        const uint32_t min_rows = static_cast<uint32_t>((roce::kRoceFastMinBytes / (2u * uint64_t(d))) + 1u);
+        const uint32_t max_rows = static_cast<uint32_t>(std::min<uint64_t>(32u, (std::min(slot, half) - 64u) / (2u * d)));
+        const uint32_t rows     = min_rows <= max_rows ? static_cast<uint32_t>(rng.range(min_rows, max_rows)) : max_rows;
+        const bool     want_mx  = (d % 64u == 0u) && ((idx % 3u) != 0u);
+        const uint32_t terms    = want_mx ? (1u + (idx & 1u)) : 0u;
+
+        RnTrial t;
+        t.rows          = rows;
+        t.d_model       = d;
+        t.post_centered = (idx & 1u) != 0u;
+        t.next_centered = (idx & 2u) != 0u;
+        t.next          = want_mx ? true : ((idx & 4u) != 0u);
+        t.y_discard     = (idx & 8u) != 0u;
+        t.mode          = idx % 4u;
+        fill_rn_values(rng, &t);
+
+        const uint64_t n      = uint64_t(rows) * d;
+        const uint64_t nb     = n * 2;
+        const uint64_t wb     = uint64_t(d) * 2;
+        const uint32_t rp     = 128u;
+        const uint32_t rz     = want_mx ? pick_rows_zero(rng, rows, rp) : 0u;
+        const uint64_t q_row  = want_mx ? uint64_t(terms) * d / 2u : 0u;
+        const uint64_t s_term = uint64_t(rp) * 4u;
+        const uint64_t s_kt   = uint64_t(terms) * s_term;
+        const uint64_t qb     = want_mx ? uint64_t(rp) * q_row : 0u;
+        const uint64_t sb     = want_mx ? uint64_t(d / 64u) * s_kt : 0u;
+        const uint64_t rb     = want_mx ? uint64_t(rp) * 4u : 0u;
+
+        std::vector<uint16_t> y_f[2], h_f[2], x_f[2], y_u[2], h_u[2], x_u[2];
+        std::vector<uint8_t>  q_f[2], s_f[2], r_f[2], q_u[2], s_u[2], r_u[2];
+        Status                st[2], fused_st[2];
+        bool                  ran_mx[2] = {false, false};
+        on_both([&](int r) {
+            Endpoint&          e  = f.ep[r];
+            MxBufs&            m  = mb[r];
+            const cudaStream_t cs = static_cast<cudaStream_t>(e.stream->raw_stream());
+            for (auto* v : {&y_f[r], &h_f[r], &x_f[r], &y_u[r], &h_u[r], &x_u[r]}) v->assign(n, 0);
+            for (auto* v : {&q_f[r], &q_u[r]}) v->assign(qb, 0);
+            for (auto* v : {&s_f[r], &s_u[r]}) v->assign(sb, 0);
+            for (auto* v : {&r_f[r], &r_u[r]}) v->assign(rb, 0);
+            const BufferView y   = e.a.view(off_y, nb);
+            const BufferView h   = e.x.view(off_h, nb);
+            const BufferView xo  = e.c.view(off_x, nb);
+            const BufferView yu  = e.b.view(0, nb);
+            const BufferView hu  = e.xr.view(0, nb);
+            const BufferView xu  = e.c.view(half, nb);
+            const BufferView pwv = e.inj.view(off_pw, wb);
+            const BufferView nwv = e.inj.view(half + off_nw, wb);
+
+            CollectiveResNorm df;
+            df.post_w        = pwv;
+            df.h_inout       = h;
+            df.next_w        = t.next ? nwv : BufferView{};
+            df.x_out         = t.next ? xo : BufferView{};
+            df.rows          = rows;
+            df.d_model       = d;
+            df.post_eps      = t.post_eps;
+            df.next_eps      = t.next_eps;
+            df.post_centered = t.post_centered;
+            df.next_centered = t.next_centered;
+            df.y_discard     = t.y_discard;
+            if (want_mx) {
+                df.mxf4.q_out         = m.q.view().dev_ptr<uint8_t>();
+                df.mxf4.s_out         = m.s.view().dev_ptr<uint32_t>();
+                df.mxf4.row_scale_out = m.r.view().dev_ptr<float>();
+                df.mxf4.q_row_bytes   = q_row;
+                df.mxf4.s_term_bytes  = s_term;
+                df.mxf4.s_kt_bytes    = s_kt;
+                df.mxf4.rows_padded   = rp;
+                df.mxf4.terms         = terms;
+                df.mxf4.rows_zero     = rz;
+            }
+            Status s = e.stream->copy_h2d_async(y, t.y[r].data(), nb);
+            if (s.ok()) s = e.stream->copy_h2d_async(h, t.h.data(), nb);
+            if (s.ok()) s = e.stream->copy_h2d_async(hu, t.h.data(), nb);
+            if (s.ok()) s = e.stream->copy_h2d_async(pwv, t.pw.data(), wb);
+            if (s.ok()) s = e.stream->copy_h2d_async(nwv, t.nw.data(), wb);
+            if (s.ok()) s = e.stream->memset_async(xo, kMxXPoison, nb);
+            if (s.ok()) s = e.stream->memset_async(xu, 0, nb);
+            if (want_mx) {
+                for (const CudaBuffer* b : {&m.q, &m.qr}) {
+                    if (s.ok()) s = e.stream->memset_async(b->view(), kMxPoison, qb);
+                }
+                for (const CudaBuffer* b : {&m.s, &m.sr}) {
+                    if (s.ok()) s = e.stream->memset_async(b->view(), kMxPoison, sb);
+                }
+                for (const CudaBuffer* b : {&m.r, &m.rr}) {
+                    if (s.ok()) s = e.stream->memset_async(b->view(), kMxPoison, rb);
+                }
+            }
+            if (s.ok()) {
+                fused_st[r] = e.comm->all_reduce_bf16_res_norm(y, df, *e.stream);
+                if (want_mx && fused_st[r].code == ErrorCode::Unsupported) {
+                    // Fall back to non-MXF4 on CC < 12.0 so alignment parity still runs.
+                    df.mxf4     = CollectiveMxf4Out{};
+                    fused_st[r] = e.comm->all_reduce_bf16_res_norm(y, df, *e.stream);
+                }
+                s = fused_st[r];
+            }
+            ran_mx[r] = df.mxf4.terms != 0u;
+            if (s.ok()) s = e.stream->synchronize();
+            // Unfused reference: all_reduce_bf16 + st_test_res_norm_ref (+ st_test_mxf4_quant_ref).
+            if (s.ok()) s = e.stream->copy_h2d_async(yu, t.y[r].data(), nb);
+            if (s.ok()) s = e.comm->all_reduce_bf16(yu, static_cast<size_t>(n), *e.stream);
+            if (s.ok()) {
+                st_test_res_norm_ref<<<rows, 256, 0, cs>>>(
+                    yu.dev_ptr<const uint16_t>(), pwv.dev_ptr<const uint16_t>(), hu.dev_ptr<uint16_t>(), d, t.post_eps,
+                    t.post_centered ? 2 : 1, t.next ? nwv.dev_ptr<const uint16_t>() : nullptr,
+                    t.next ? xu.dev_ptr<uint16_t>() : nullptr, t.next_eps, t.next_centered ? 2 : 1);
+                const cudaError_t ce = cudaGetLastError();
+                if (ce != cudaSuccess) s = Status::Err(ErrorCode::BackendError, cudaGetErrorString(ce));
+            }
+            if (s.ok() && df.mxf4.terms != 0u) {
+                StTestMxParams qp{};
+                qp.x         = xu.dev_ptr<const uint16_t>();
+                qp.q         = m.qr.view().dev_ptr<uint8_t>();
+                qp.s         = m.sr.view().dev_ptr<uint32_t>();
+                qp.row_scale = m.rr.view().dev_ptr<float>();
+                qp.q_row     = q_row;
+                qp.s_term    = s_term / 4u;
+                qp.s_kt      = s_kt / 4u;
+                qp.ldx       = d;
+                qp.rows      = rows;
+                qp.k         = d;
+                if (terms == 1u) {
+                    st_test_mxf4_quant_ref<1u><<<rp, 256, 0, cs>>>(qp);
+                } else {
+                    st_test_mxf4_quant_ref<2u><<<rp, 256, 0, cs>>>(qp);
+                }
+                const cudaError_t ce = cudaGetLastError();
+                if (ce != cudaSuccess) s = Status::Err(ErrorCode::BackendError, cudaGetErrorString(ce));
+            }
+            if (s.ok()) s = e.stream->copy_d2h_async(y_f[r].data(), y, nb);
+            if (s.ok()) s = e.stream->copy_d2h_async(h_f[r].data(), h, nb);
+            if (s.ok()) s = e.stream->copy_d2h_async(x_f[r].data(), xo, nb);
+            if (s.ok()) s = e.stream->copy_d2h_async(y_u[r].data(), yu, nb);
+            if (s.ok()) s = e.stream->copy_d2h_async(h_u[r].data(), hu, nb);
+            if (s.ok()) s = e.stream->copy_d2h_async(x_u[r].data(), xu, nb);
+            if (df.mxf4.terms != 0u) {
+                if (s.ok()) s = e.stream->copy_d2h_async(q_f[r].data(), m.q.view(), qb);
+                if (s.ok()) s = e.stream->copy_d2h_async(s_f[r].data(), m.s.view(), sb);
+                if (s.ok()) s = e.stream->copy_d2h_async(r_f[r].data(), m.r.view(), rb);
+                if (s.ok()) s = e.stream->copy_d2h_async(q_u[r].data(), m.qr.view(), qb);
+                if (s.ok()) s = e.stream->copy_d2h_async(s_u[r].data(), m.sr.view(), sb);
+                if (s.ok()) s = e.stream->copy_d2h_async(r_u[r].data(), m.rr.view(), rb);
+            }
+            if (s.ok()) s = e.stream->synchronize();
+            st[r] = s;
+        });
+        for (int r = 0; r < 2 && ok; ++r) {
+            if (!st[r].ok() || !f.ep[r].comm->healthy()) {
+                std::fprintf(stderr, "[PROP FAIL] G11 preload/align idx=%u rank %d: %s\n", idx, r,
+                             st[r].ok() ? f.ep[r].comm->last_error().c_str() : st[r].message.c_str());
+                ok = false;
+                break;
+            }
+            std::vector<uint16_t> y_expect(n);
+            if (t.y_discard) {
+                std::memcpy(y_expect.data(), t.y[r].data(), nb);
+            } else {
+                y_expect = y_u[r];
+            }
+            const std::vector<uint16_t> x_poison(n, static_cast<uint16_t>(kMxXPoison | (kMxXPoison << 8)));
+            if (y_f[r] != y_expect || h_f[r] != h_u[r] || x_f[r] != (t.next ? x_u[r] : x_poison)) {
+                std::fprintf(stderr,
+                             "[PROP FAIL] G11 preload/align idx=%u rank %d (rows=%u d=%u off_y=%llu): BF16 mismatch\n",
+                             idx, r, rows, d, static_cast<unsigned long long>(off_y));
+                ok = false;
+                break;
+            }
+            if (ran_mx[r]) {
+                const uint32_t eff_rz = rz == 0u ? rp : rz;
+                mx_repoison_rows(&q_u[r], &s_u[r], &r_u[r], terms, d, q_row, s_term, s_kt, eff_rz, rp);
+                if (q_f[r] != q_u[r] || s_f[r] != s_u[r] || r_f[r] != r_u[r]) {
+                    std::fprintf(stderr,
+                                 "[PROP FAIL] G11 preload/align idx=%u rank %d (rows=%u d=%u off_y=%llu T=%u): MXF4 "
+                                 "mismatch\n",
+                                 idx, r, rows, d, static_cast<unsigned long long>(off_y), terms);
+                    ok = false;
+                    break;
+                }
+                if (r == 0) ++mx_checked;
+            }
+        }
+        if (ok && (h_f[0] != h_f[1] || (t.next && x_f[0] != x_f[1]))) {
+            std::fprintf(stderr, "[PROP FAIL] G11 preload/align idx=%u: outputs differ across ranks\n", idx);
+            ok = false;
+        }
+        ++checked;
+    }
+    on_both([&](int r) { (void)f.ep[r].comm->barrier(); });
+    if (ok) {
+        std::printf("[prop] PASS G11 preloaded combine + __ldg / prefetched next_w (aligned & misaligned, %u cases, %u "
+                    "MXF4)\n",
+                    checked, mx_checked);
+    }
+    return ok;
+}
+
+// Sticky-fault / abort safety: when fault_flag is set before launch, the preloaded combine
+// (st_roce_combine_res_norm_multi_exact & st_roce_combine_res_norm_mxf4_multi_exact<1/2>) reads p.src purely and leaves
+// dst, h, x_out, and MXF4 (q, s, row_scale) 100% untouched, for both aligned and misaligned pointers.
+bool prop_res_norm_fault_untouched(CudaDevice& dev, uint64_t seed) {
+    (void)seed;
+    int major = 0;
+    (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
+    const bool has_mxf4 = major >= 12;
+
+    std::unique_ptr<CudaStream> stream;
+    if (!CudaStream::create(dev, &stream).ok()) {
+        std::fprintf(stderr, "[PROP FAIL] G11 fault test: CudaStream::create failed\n");
+        return false;
+    }
+    constexpr uint32_t kRows    = 32;
+    constexpr uint32_t kDim     = 6656;
+    constexpr uint32_t kPad     = 128;
+    constexpr uint64_t kSlot    = 512 * kKiB;
+    constexpr uint64_t kRowB    = uint64_t(kRows) * kDim * 2;
+    constexpr uint64_t kWb      = uint64_t(kDim) * 2;
+    constexpr uint64_t kBlockB  = roce::kRoceCtrlBytes + 2 * roce::kRoceSlots * kSlot;
+    void*              host_blk = nullptr;
+    void*              dev_blk  = nullptr;
+    if (cudaHostAlloc(&host_blk, static_cast<size_t>(kBlockB), cudaHostAllocMapped | cudaHostAllocPortable) !=
+            cudaSuccess ||
+        cudaHostGetDevicePointer(&dev_blk, host_blk, 0) != cudaSuccess) {
+        if (host_blk != nullptr) (void)cudaFreeHost(host_blk);
+        std::fprintf(stderr, "[PROP FAIL] G11 fault test: cudaHostAlloc mapped failed\n");
+        return false;
+    }
+    std::memset(host_blk, 0, static_cast<size_t>(kBlockB));
+    auto* ctrl      = new (host_blk) roce::DoorbellCtrl();
+    auto* ctrl_dev  = static_cast<roce::DoorbellCtrl*>(dev_blk);
+    auto* send_dev  = static_cast<uint8_t*>(dev_blk) + roce::kRoceCtrlBytes;
+    auto* recv_dev  = send_dev + roce::kRoceSlots * kSlot;
+
+    CudaBuffer ticket_buf, y_src_buf, y_dst_buf, h_buf, x_buf, w_buf, q_buf, s_buf, r_buf;
+    Status     st = dev.alloc_device(128, 128, &ticket_buf);
+    if (st.ok()) st = dev.alloc_device(kRowB + 64, 256, &y_src_buf);
+    if (st.ok()) st = dev.alloc_device(kRowB + 64, 256, &y_dst_buf);
+    if (st.ok()) st = dev.alloc_device(kRowB + 64, 256, &h_buf);
+    if (st.ok()) st = dev.alloc_device(kRowB + 64, 256, &x_buf);
+    if (st.ok()) st = dev.alloc_device(2 * kWb + 64, 256, &w_buf);
+    if (st.ok()) st = dev.alloc_device(kMxQBytes, 256, &q_buf);
+    if (st.ok()) st = dev.alloc_device(kMxSBytes, 256, &s_buf);
+    if (st.ok()) st = dev.alloc_device(kMxRBytes, 256, &r_buf);
+    if (!st.ok()) {
+        (void)cudaFreeHost(host_blk);
+        std::fprintf(stderr, "[PROP FAIL] G11 fault test alloc: %s\n", st.message.c_str());
+        return false;
+    }
+
+    bool ok = true;
+    for (const uint64_t off : {uint64_t{0}, uint64_t{2}}) {  // aligned (vec_pre=true) and misaligned (vec_pre=false)
+        for (uint32_t T = 0; T <= (has_mxf4 ? 2u : 0u) && ok; ++T) {
+            for (const uint32_t rz : {uint32_t{64}, uint32_t{128}}) {
+                if (T == 0u && rz != 64u) continue;
+                const uint64_t q_row  = T != 0u ? uint64_t(T) * kDim / 2u : 0u;
+                const uint64_t s_term = uint64_t(kPad) * 4u;
+                const uint64_t s_kt   = uint64_t(T) * s_term;
+                const uint64_t qb     = T != 0u ? uint64_t(kPad) * q_row : 0u;
+                const uint64_t sb     = T != 0u ? uint64_t(kDim / 64u) * s_kt : 0u;
+                const uint64_t rb     = T != 0u ? uint64_t(kPad) * 4u : 0u;
+
+                // Sticky fault ALREADY set before launch; dev_seq / ack_seq valid so ONLY fault_flag aborts.
+                *ctrl            = roce::DoorbellCtrl{};
+                ctrl->dev_seq    = 1;
+                ctrl->ack_seq    = 1;
+                ctrl->fault_flag = 1;
+                ctrl->fault_code = roce::kRoceFaultAborted;
+                ctrl->fault_seq  = 1;
+
+                Status s = stream->memset_async(ticket_buf.view(), 0, 128);
+                if (s.ok()) s = stream->memset_async(y_src_buf.view(), 0x11, kRowB + 64);
+                if (s.ok()) s = stream->memset_async(y_dst_buf.view(), 0xB1, kRowB + 64);
+                if (s.ok()) s = stream->memset_async(h_buf.view(), 0xB2, kRowB + 64);
+                if (s.ok()) s = stream->memset_async(x_buf.view(), 0xB3, kRowB + 64);
+                if (s.ok()) s = stream->memset_async(w_buf.view(), 0x22, 2 * kWb + 64);
+                if (T != 0u) {
+                    if (s.ok()) s = stream->memset_async(q_buf.view(), 0xB4, qb);
+                    if (s.ok()) s = stream->memset_async(s_buf.view(), 0xB5, sb);
+                    if (s.ok()) s = stream->memset_async(r_buf.view(), 0xB6, rb);
+                }
+                if (s.ok()) {
+                    roce::RoceKernelParams p{};
+                    p.src                 = y_src_buf.view(off, kRowB).dev_ptr<const void>();
+                    p.dst                 = y_dst_buf.view(off, kRowB).dev_ptr<void>();
+                    p.count               = uint64_t(kRows) * kDim;
+                    p.stage_send          = send_dev;
+                    p.stage_recv          = recv_dev;
+                    p.ctrl                = ctrl_dev;
+                    p.ticket              = ticket_buf.view().dev_ptr<uint32_t>();
+                    p.slot_bytes          = kSlot;
+                    p.timeout_ns          = 1000000000ULL;
+                    p.op                  = roce::kRoceOpResNormBF16;
+                    p.rank                = 0;
+                    p.fast                = 1u;
+                    p.bf16_stage_max_ctas = 8u;
+
+                    roce::RoceResNormParams rn{};
+                    rn.post_w        = w_buf.view(0, kWb).dev_ptr<const uint16_t>();
+                    rn.h             = h_buf.view(off, kRowB).dev_ptr<uint16_t>();
+                    rn.next_w        = w_buf.view(kWb, kWb).dev_ptr<const uint16_t>();
+                    rn.x_out         = x_buf.view(off, kRowB).dev_ptr<uint16_t>();
+                    rn.rows          = kRows;
+                    rn.d_model       = kDim;
+                    rn.post_eps      = 1e-6f;
+                    rn.next_eps      = 1e-6f;
+                    rn.post_centered = 1u;
+                    rn.next_centered = 1u;
+                    rn.y_discard     = 0u;
+
+                    roce::RoceResNormMxf4Params mx{};
+                    if (T != 0u) {
+                        mx.q           = q_buf.view().dev_ptr<uint8_t>();
+                        mx.s           = s_buf.view().dev_ptr<uint32_t>();
+                        mx.row_scale   = r_buf.view().dev_ptr<float>();
+                        mx.q_row       = q_row;
+                        mx.s_term      = s_term / 4u;
+                        mx.s_kt        = s_kt / 4u;
+                        mx.rows_padded = kPad;
+                        mx.terms       = T;
+                        mx.rows_zero   = rz;
+                    }
+                    s = roce::launch_roce_collective(p, stream->raw_stream(), &rn, T != 0u ? &mx : nullptr);
+                }
+                std::vector<uint8_t> d_y(kRowB), d_h(kRowB), d_x(kRowB), d_q(qb), d_s(sb), d_r(rb);
+                uint32_t             ticket_after = 0xDEADu;
+                if (s.ok()) s = stream->copy_d2h_async(d_y.data(), y_dst_buf.view(off, kRowB), kRowB);
+                if (s.ok()) s = stream->copy_d2h_async(d_h.data(), h_buf.view(off, kRowB), kRowB);
+                if (s.ok()) s = stream->copy_d2h_async(d_x.data(), x_buf.view(off, kRowB), kRowB);
+                if (s.ok()) s = stream->copy_d2h_async(&ticket_after, ticket_buf.view(0, 4), 4);
+                if (T != 0u) {
+                    if (s.ok()) s = stream->copy_d2h_async(d_q.data(), q_buf.view(0, qb), qb);
+                    if (s.ok()) s = stream->copy_d2h_async(d_s.data(), s_buf.view(0, sb), sb);
+                    if (s.ok()) s = stream->copy_d2h_async(d_r.data(), r_buf.view(0, rb), rb);
+                }
+                if (s.ok()) s = stream->synchronize();
+                auto all_byte = [](const std::vector<uint8_t>& v, uint8_t b) {
+                    for (uint8_t x : v) {
+                        if (x != b) return false;
+                    }
+                    return true;
+                };
+                if (!s.ok() || ctrl->req_seq != 0u || ticket_after != 0u || !all_byte(d_y, 0xB1) ||
+                    !all_byte(d_h, 0xB2) || !all_byte(d_x, 0xB3) || (T != 0u && (!all_byte(d_q, 0xB4) ||
+                                                                                  !all_byte(d_s, 0xB5) ||
+                                                                                  !all_byte(d_r, 0xB6)))) {
+                    std::fprintf(stderr,
+                                 "[PROP FAIL] G11 fault untouched (off=%llu T=%u rz=%u): st=%s req_seq=%llu ticket=%u\n",
+                                 static_cast<unsigned long long>(off), T, rz, s.ok() ? "OK" : s.message.c_str(),
+                                 static_cast<unsigned long long>(ctrl->req_seq), ticket_after);
+                    ok = false;
+                }
+            }
+        }
+    }
+    (void)cudaFreeHost(host_blk);
+    if (ok) {
+        std::printf("[prop] PASS G11 sticky-fault / abort safety (preloaded combine leaves dst/h/x_out%s 100%% "
+                    "untouched)\n",
+                    has_mxf4 ? "/MXF4" : "");
+    }
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3340,9 +4011,12 @@ int main(int argc, char** argv) {
                                "fused res_norm over the FP8 E4M3 group-128 wire == host FP8 replica + BF16 fused "
                                "res_norm (16 MiB staging, R <= 64, T 0 / 1 / 2)") &&
              ok;
+        ok = prop_res_norm_preload_align(*dev, big, cfg) && ok;
         ok = prop_broadcast(big, cfg) && ok;
         ok = prop_slice_overlap(big, cfg) && ok;
     }
+    ok = prop_bf16_stage_cap_invariance(*dev, cfg) && ok;
+    ok = prop_res_norm_fault_untouched(*dev, cfg.seed) && ok;
     {
         // Small geometry: 64 KiB staging (4 x 16 KiB slots) -> many chunks per call: <= 64 KiB payloads loop inside
         // the single-CTA kernel, larger ones run the multi-CTA pipeline (up to 64 chunks, 16 laps of the slot ring).

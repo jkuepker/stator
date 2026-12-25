@@ -114,6 +114,15 @@ inline constexpr uint32_t kRoceMaxHcas         = 4;
 inline constexpr uint64_t kRoceFastMinBytes    = 64ULL << 10;          // > 64 KiB: v24 multi-CTA pipeline
 inline constexpr uint32_t kRoceMaxCtas         = 48;                   // GB10 SM count: multi-CTA grid cap
 inline constexpr uint64_t kRoceBytesPerCta     = 32ULL << 10;          // multi-CTA work granule (512 thr x 64 B)
+// Wave G11: default CTA cap for the BF16 res_norm stage_multi launch (426 KiB across 8 CTAs x 512 thr = 7 uint4/thr =
+// 2 batches of kRoceStageBatch = 4, cutting per-CTA fence.sc.sys C2C drains from 13 to 8). Overridable at compile time
+// via -DST_ROCE_BF16_STAGE_MAX_CTAS=N and at runtime via STATOR_ROCE_BF16_STAGE_MAX_CTAS / STATOR_NO_ROCE_G11_STAGE_CAP.
+#ifndef ST_ROCE_BF16_STAGE_MAX_CTAS
+#  define ST_ROCE_BF16_STAGE_MAX_CTAS 8u
+#endif
+inline constexpr uint32_t kRoceBf16StageMaxCtas = ST_ROCE_BF16_STAGE_MAX_CTAS;
+static_assert(kRoceBf16StageMaxCtas >= 1u && kRoceBf16StageMaxCtas <= kRoceMaxCtas,
+              "ST_ROCE_BF16_STAGE_MAX_CTAS in [1, kRoceMaxCtas]");
 
 static_assert((kRoceSlots & (kRoceSlots - 1)) == 0, "kRoceSlots must be a power of two (slot = seq & mask)");
 static_assert(kRoceSlots >= 2 * kRoceMaxInFlight, "R2: slot reuse distance must cover the peer's ring lag");
@@ -316,6 +325,9 @@ struct RoceKernelParams {
     uint32_t       nchunks    = 0;        // ceil(count / chunk_elems): filled by launch_roce_collective on the host
                                           // (device code never performs a runtime 64-bit division: those compile to
                                           // an ABI subroutine call that forces a stack frame -> STACK != 0)
+    // Wave G11: runtime CTA cap for the BF16 res_norm stage_multi launch (0 -> compile-time ST_ROCE_BF16_STAGE_MAX_CTAS,
+    // clamped to [1, kRoceMaxCtas]). Cached once on RoceCollective::create() — never read from env on the hot path.
+    uint32_t       bf16_stage_max_ctas = 0u;
     RoceHcParams   hc{};                  // kRoceOpHcWriteBF16 only (count = rows * d_model must be < 2^32)
 };
 
@@ -329,6 +341,18 @@ constexpr uint32_t pipeline_ctas(uint64_t nbytes) noexcept {
     const uint64_t g = (nbytes + kRoceBytesPerCta - 1) / kRoceBytesPerCta;
     return g == 0 ? 1u : (g > kRoceMaxCtas ? kRoceMaxCtas : static_cast<uint32_t>(g));
 }
+// Wave G11: grid size of the BF16 res_norm stage_multi launch: pipeline_ctas(nbytes) capped to max_ctas
+// (0 -> kRoceBf16StageMaxCtas, clamped to [1, kRoceMaxCtas]).
+constexpr uint32_t bf16_stage_ctas(uint64_t nbytes, uint32_t max_ctas = 0u) noexcept {
+    const uint32_t raw = max_ctas == 0u ? kRoceBf16StageMaxCtas : max_ctas;
+    const uint32_t cap = raw > kRoceMaxCtas ? kRoceMaxCtas : raw;
+    const uint32_t g   = pipeline_ctas(nbytes);
+    return g < cap ? g : cap;
+}
+static_assert(bf16_stage_ctas(425984, 48) == 13 && bf16_stage_ctas(425984, 8) == 8 &&
+                  bf16_stage_ctas(425984, 1) == 1 && bf16_stage_ctas(425984, 99) == 13 &&
+                  bf16_stage_ctas(65538, 8) == 3,
+              "bf16_stage_ctas = min(pipeline_ctas(nbytes), clamp(max_ctas, 1, kRoceMaxCtas))");
 
 // Launches the collective on `stream` (cudaStream_t): the single-CTA `st_roce_*_exact` kernel, or (p.fast and
 // payload > 64 KiB) the multi-CTA pipeline. No sync / copy / allocation: CUDA-graph capturable. Defined in
@@ -380,6 +404,11 @@ bool roce_r3_pipe_enabled() noexcept;
 // broadcast_bytes, exchange_host_bytes with both payloads <= kRoceCtlSmallMax) on TCP instead of the dedicated RC
 // control QP on HCA 0. Either rank opting out (or failing to build / connect its control QP) keeps BOTH on TCP.
 bool roce_rdma_ctl_enabled() noexcept;
+// Wave G11, read ONCE at create and cached on RoceCollective:
+//   STATOR_NO_ROCE_G11_STAGE_CAP=1     -> kRoceMaxCtas (48, uncapped baseline rollback)
+//   STATOR_ROCE_BF16_STAGE_MAX_CTAS=N  -> N clamped to [1, kRoceMaxCtas] (zero-rebuild A/B sweep knob)
+//   otherwise                          -> kRoceBf16StageMaxCtas (compile-time ST_ROCE_BF16_STAGE_MAX_CTAS, default 8)
+uint32_t roce_bf16_stage_max_ctas_from_env() noexcept;
 // Defaults overridden by STATOR_ROCE_STAGING_BYTES, STATOR_ROCE_TIMEOUT_MS, STATOR_ROCE_CONNECT_TIMEOUT_MS,
 // STATOR_ROCE_GID_INDEX and STATOR_NO_V23_ROCE_STRIPE.
 RoceOptions options_from_env();
@@ -620,6 +649,7 @@ public:
     bool                     healthy() const noexcept;         // no proxy / GPU fault recorded
     bool                     r3_pipe() const noexcept;         // Wave G5c pipelined R3 active (IB plane, no rollback)
     bool                     fp8_local_dev() const noexcept;   // Wave G7a device FP8 local-row mirror allocated
+    uint32_t                 bf16_stage_max_ctas() const noexcept;  // Wave G11 cached BF16 res_norm stage CTA cap
     std::string              last_error() const;
 
     struct Impl;
