@@ -818,8 +818,8 @@ std::string show_rz(const RzIn& in) {
            fmt_u("rows_zero", in.rows_zero) + fmt_u("kind", in.kind);
 }
 
-bool check_rz_scratch(const uint8_t* s_ref, const uint8_t* s_got, const MgMxf4Layout& l, uint32_t rz, uint8_t sent,
-                      std::string* why) {
+bool check_rz_scratch(const uint8_t* s_ref, const uint8_t* s_got, const MgMxf4Layout& l, uint32_t R, uint32_t rz,
+                      uint8_t sent, std::string* why) {
     const uint32_t q_live_bytes = l.terms * (l.k / 2u);
     const uint32_t sent32       = uint32_t(sent) * 0x01010101u;
     for (uint32_t r = 0u; r < l.rows_padded; ++r) {
@@ -832,12 +832,19 @@ bool check_rz_scratch(const uint8_t* s_ref, const uint8_t* s_got, const MgMxf4La
             if (std::memcmp(qr, qg, q_live_bytes) != 0)
                 return *why = "q mismatch at row " + std::to_string(r), false;
             if (rr != rg) return *why = "row_scale mismatch at row " + std::to_string(r), false;
+            if (r >= R) {
+                for (uint32_t b = 0u; b < q_live_bytes; ++b) {
+                    if (qg[b] != 0u) return *why = "padded q non-zero at row " + std::to_string(r), false;
+                }
+                if (rg != 0u) return *why = "padded row_scale non-zero at row " + std::to_string(r), false;
+            }
             for (uint32_t kt = 0u; kt < l.nkt; ++kt) {
                 for (uint32_t t = 0u; t < l.terms; ++t) {
                     uint32_t sr = 0u, sg = 0u;
                     std::memcpy(&sr, s_ref + mg_mxf4_s_offset(l, r, kt, t), 4u);
                     std::memcpy(&sg, s_got + mg_mxf4_s_offset(l, r, kt, t), 4u);
                     if (sr != sg) return *why = "scale mismatch at row " + std::to_string(r), false;
+                    if (r >= R && sg != 0u) return *why = "padded scale non-zero at row " + std::to_string(r), false;
                 }
             }
         } else {
@@ -929,7 +936,7 @@ bool g_rows_zero(const RzIn& in, std::string* why) {
     for (uint64_t b = 0u; b < sbytes; ++b) {
         if (s_bad.h<uint8_t>()[b] != kSent) return *why = "rejected rows_zero wrote to scratch", false;
     }
-    return check_rz_scratch(s_ref.h<uint8_t>(), s_rz.h<uint8_t>(), l, rz, kSent, why);
+    return check_rz_scratch(s_ref.h<uint8_t>(), s_rz.h<uint8_t>(), l, R, rz, kSent, why);
 }
 
 bool gpu_props(const prop::Config& base) {

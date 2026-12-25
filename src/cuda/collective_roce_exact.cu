@@ -91,7 +91,8 @@
 //    same d elements); the FP8 combine (st_roce_fp8_res_norm_row) shares the tail and gets it too.
 //  * BF16 multi-CTA combines prefetch h / post_w / next_w to L2 at entry (as the FP8 combine since G5c).
 //  * Padded rows: 32 per extra CTA, padded CTAs probe fault_flag only, optional rows_zero bound.
-//  * ST_ROCE_BF16_STAGE_MAX_CTAS: compile-time grid cap of the BF16 res_norm stage_multi (default: no cap).
+//  * ST_ROCE_BF16_STAGE_MAX_CTAS: grid cap of the BF16 res_norm stage_multi (Wave G11 default 4u; runtime env
+//    STATOR_ROCE_BF16_STAGE_MAX_CTAS=<1..48> / rollback STATOR_NO_ROCE_G11_STAGE_CAP=1).
 //
 // ---- Wave G2b: FP8 E4M3 group-128 wire (kRoceOpResNormFP8, CollectiveResNorm::fp8_ar) -------------------------------
 // Same fused tail (st_roce_res_norm_tail<kTerms>, kTerms 0 / 1 / 2), different step 1. Wire row = [e4m3 codes, d | f32
@@ -147,10 +148,10 @@
 #ifndef ST_ROCE_FP8_LOCAL_DEV
 #  define ST_ROCE_FP8_LOCAL_DEV 1
 #endif
-// Wave G11: ST_ROCE_BF16_STAGE_MAX_CTAS (default 8u, compile-time overridable) lives in collective_roce.hpp and is
+// Wave G11: ST_ROCE_BF16_STAGE_MAX_CTAS (default 4u, compile-time overridable) lives in collective_roce.hpp and is
 // overridden at runtime via RoceKernelParams::bf16_stage_max_ctas (cached once on RoceCollective::create from
 // STATOR_ROCE_BF16_STAGE_MAX_CTAS / STATOR_NO_ROCE_G11_STAGE_CAP=1). Fewer CTAs = fewer per-CTA fence.sc.sys C2C
-// drains before the ring (426 KB at 8 CTAs x 512 thr: 7 uint4/thr, 2 batches of kRoceStageBatch).
+// drains before the ring (GB10 R=32 d=6656 graph sweep: cap=48 325.7 us -> cap=4 290.4 us).
 
 namespace stator::roce {
 
@@ -2355,7 +2356,7 @@ Status st_roce_launch_pipeline(const RoceKernelParams& p, cudaStream_t s) {
 // With mx (terms 1 / 2, Wave G2a; rows_zero already resolved by launch_roce_collective): the same two paths with the
 // MXF4 kernels — pipeline combine grid = rows + st_roce_pad_ctas(rows, rows_zero), single launch grid = 1 +
 // (rows_zero - rows) (CTA 0 is the single spinning CTA). Wave G11: the stage grid is capped at
-// p.bf16_stage_max_ctas (0 -> ST_ROCE_BF16_STAGE_MAX_CTAS, default 8; clamped to [1, kRoceMaxCtas]).
+// p.bf16_stage_max_ctas (0 -> ST_ROCE_BF16_STAGE_MAX_CTAS, default 4; clamped to [1, kRoceMaxCtas]).
 Status st_roce_launch_res_norm(const RoceKernelParams& p, const RoceResNormParams& rn,
                                const RoceResNormMxf4Params* mx, cudaStream_t s) {
     const uint64_t nbytes = p.count * 2u;

@@ -114,11 +114,13 @@ inline constexpr uint32_t kRoceMaxHcas         = 4;
 inline constexpr uint64_t kRoceFastMinBytes    = 64ULL << 10;          // > 64 KiB: v24 multi-CTA pipeline
 inline constexpr uint32_t kRoceMaxCtas         = 48;                   // GB10 SM count: multi-CTA grid cap
 inline constexpr uint64_t kRoceBytesPerCta     = 32ULL << 10;          // multi-CTA work granule (512 thr x 64 B)
-// Wave G11: default CTA cap for the BF16 res_norm stage_multi launch (426 KiB across 8 CTAs x 512 thr = 7 uint4/thr =
-// 2 batches of kRoceStageBatch = 4, cutting per-CTA fence.sc.sys C2C drains from 13 to 8). Overridable at compile time
-// via -DST_ROCE_BF16_STAGE_MAX_CTAS=N and at runtime via STATOR_ROCE_BF16_STAGE_MAX_CTAS / STATOR_NO_ROCE_G11_STAGE_CAP.
+// Wave G11: default CTA cap for the BF16 res_norm stage_multi launch (426 KiB across 4 CTAs x 512 thr = 13 uint4/thr,
+// cutting per-CTA fence.sc.sys C2C drains from 13 to 4; GB10 sweep res_norm_bf16_R32_d6656_T1_rz64 graph: cap=48
+// 325.7 us -> cap=8 300.5 us -> cap=4 290.4 us). Overridable at compile time via -DST_ROCE_BF16_STAGE_MAX_CTAS=N
+// (define for both CXX and CUDA if overriding the host accessor too; CUDA-only overrides are also honored when no
+// runtime env is set) and at runtime via STATOR_ROCE_BF16_STAGE_MAX_CTAS / STATOR_NO_ROCE_G11_STAGE_CAP=1.
 #ifndef ST_ROCE_BF16_STAGE_MAX_CTAS
-#  define ST_ROCE_BF16_STAGE_MAX_CTAS 8u
+#  define ST_ROCE_BF16_STAGE_MAX_CTAS 4u
 #endif
 inline constexpr uint32_t kRoceBf16StageMaxCtas = ST_ROCE_BF16_STAGE_MAX_CTAS;
 static_assert(kRoceBf16StageMaxCtas >= 1u && kRoceBf16StageMaxCtas <= kRoceMaxCtas,
@@ -407,7 +409,7 @@ bool roce_rdma_ctl_enabled() noexcept;
 // Wave G11, read ONCE at create and cached on RoceCollective:
 //   STATOR_NO_ROCE_G11_STAGE_CAP=1     -> kRoceMaxCtas (48, uncapped baseline rollback)
 //   STATOR_ROCE_BF16_STAGE_MAX_CTAS=N  -> N clamped to [1, kRoceMaxCtas] (zero-rebuild A/B sweep knob)
-//   otherwise                          -> kRoceBf16StageMaxCtas (compile-time ST_ROCE_BF16_STAGE_MAX_CTAS, default 8)
+//   otherwise                          -> kRoceBf16StageMaxCtas (compile-time ST_ROCE_BF16_STAGE_MAX_CTAS, default 4)
 uint32_t roce_bf16_stage_max_ctas_from_env() noexcept;
 // Defaults overridden by STATOR_ROCE_STAGING_BYTES, STATOR_ROCE_TIMEOUT_MS, STATOR_ROCE_CONNECT_TIMEOUT_MS,
 // STATOR_ROCE_GID_INDEX and STATOR_NO_V23_ROCE_STRIPE.

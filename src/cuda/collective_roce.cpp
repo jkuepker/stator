@@ -260,7 +260,7 @@ bool roce_mg_fuse_enabled() noexcept { return !env_flag_set("STATOR_NO_MG_ROCE_F
 bool roce_r3_pipe_enabled() noexcept { return !env_flag_set("STATOR_NO_ROCE_R3_PIPE"); }
 bool roce_rdma_ctl_enabled() noexcept { return !env_flag_set("STATOR_NO_ROCE_RDMA_CTL"); }
 
-uint32_t roce_bf16_stage_max_ctas_from_env() noexcept {
+uint32_t roce_bf16_stage_max_ctas_override_from_env() noexcept {
     if (env_flag_set("STATOR_NO_ROCE_G11_STAGE_CAP")) return kRoceMaxCtas;
     const char* v = std::getenv("STATOR_ROCE_BF16_STAGE_MAX_CTAS");
     if (v != nullptr && v[0] != '\0') {
@@ -274,7 +274,12 @@ uint32_t roce_bf16_stage_max_ctas_from_env() noexcept {
             return static_cast<uint32_t>(x);
         }
     }
-    return kRoceBf16StageMaxCtas;
+    return 0u;
+}
+
+uint32_t roce_bf16_stage_max_ctas_from_env() noexcept {
+    const uint32_t ov = roce_bf16_stage_max_ctas_override_from_env();
+    return ov != 0u ? ov : kRoceBf16StageMaxCtas;
 }
 
 RoceOptions options_from_env() {
@@ -1580,7 +1585,8 @@ struct RoceCollective::Impl {
     // later control call fails like a closed TCP control plane would — a rank never falls back to TCP on its own.
     bool               rdma_ctl  = false;
     // Wave G11: cached CTA cap for the BF16 res_norm stage_multi launch (parsed ONCE in create(), never per-call).
-    uint32_t           bf16_stage_max_ctas = roce::kRoceBf16StageMaxCtas;
+    uint32_t           bf16_stage_max_ctas          = roce::kRoceBf16StageMaxCtas;
+    uint32_t           bf16_stage_max_ctas_override = 0u;  // 0 -> let CUDA's ST_ROCE_BF16_STAGE_MAX_CTAS apply
 #if defined(STATOR_HAS_IBVERBS)
     roce::RoceSendTracker r3;  // outstanding non-inline send WRs; proxy thread only (the destructor after the join)
 #endif
@@ -2353,7 +2359,9 @@ Status RoceCollective::create(const RoceConfig& cfg, const roce::RoceOptions& op
 #endif
     st = impl->connect();
     if (!st.ok()) return st;
-    impl->bf16_stage_max_ctas = roce::roce_bf16_stage_max_ctas_from_env();  // Wave G11: parsed ONCE, cached
+    impl->bf16_stage_max_ctas_override = roce::roce_bf16_stage_max_ctas_override_from_env();  // Wave G11: parsed ONCE
+    impl->bf16_stage_max_ctas =
+        impl->bf16_stage_max_ctas_override != 0u ? impl->bf16_stage_max_ctas_override : roce::kRoceBf16StageMaxCtas;
     if (!cfg.loopback) {
         impl->proxy_cpu = proxy_cpu_choice(cfg.rank);  // IB plane only (see proxy_main)
         impl->r3_pipe   = roce::roce_r3_pipe_enabled();  // Wave G5c, read once (STATOR_NO_ROCE_R3_PIPE=1: legacy R3)
@@ -2449,7 +2457,7 @@ Status RoceCollective::submit(uint32_t op, const BufferView& src, const BufferVi
     p.rank       = impl_->rank;
     p.ticket              = impl_->ticket_dev;
     p.local_fp8           = impl_->local_fp8_dev;
-    p.bf16_stage_max_ctas = impl_->bf16_stage_max_ctas;
+    p.bf16_stage_max_ctas = impl_->bf16_stage_max_ctas_override;
     // Live rollback, re-read on every call (a getenv per collective is noise next to the doorbell round trip; under
     // CUDA-graph capture it is read once at capture time). Both paths obey R1, so ranks may even disagree.
     p.fast = (impl_->ticket_dev != nullptr && roce::roce_v24_fast_enabled()) ? 1u : 0u;

@@ -3078,7 +3078,7 @@ bool bench_rank(CudaDevice& dev, const BenchArgs& a, int rank) {
     // Wave G10b --res-norm: fused all_reduce_bf16_res_norm at R 32 x d 6656 (BF16 wire: stage_multi -> wait_ack ->
     // combine; FP8 wire: stage_fp8_multi -> wait_ack -> combine) x MXF4 T 0 / 1 / 2 x rows_zero rows_padded / 64,
     // eager + CUDA graph, timed per call (host sync). Sweep the stage grids by rebuilding with
-    // -DST_ROCE_BF16_STAGE_MAX_CTAS=4|6|8|13 (default 48 = uncapped) or -DST_ROCE_FP8_STAGE_MAX_CTAS=N. A shape the
+    // STATOR_ROCE_BF16_STAGE_MAX_CTAS=1|2|4|6|8|13|48 (Wave G11 default 4) or -DST_ROCE_FP8_STAGE_MAX_CTAS=N. A shape the
     // device rejects (Unsupported: CC < 12.0 for MXF4, < 8.9 for FP8) prints a SKIP line on both ranks.
     auto time_call = [&](const char* label, uint64_t bytes, uint32_t iters, auto&& call) -> bool {
         const Status w0 = call();
