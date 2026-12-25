@@ -286,6 +286,13 @@ inline constexpr const char* kMgNoCommitOverlapEnv  = "STATOR_NO_MG_COMMIT_OVERL
 //   STATOR_NO_MG_G11_HEAD_QUANT_FUSE=1 : keep standalone verify_act before greedy lm_head instead of fusing into last AR
 inline constexpr const char* kMgNoG11QuantPadEnv      = "STATOR_NO_MG_G11_QUANT_PAD";
 inline constexpr const char* kMgNoG11HeadQuantFuseEnv = "STATOR_NO_MG_G11_HEAD_QUANT_FUSE";
+// Wave G12 / G13 rollback & tuning flags (latched once in create(); any value but "" / "0" disables):
+//   STATOR_NO_MG_G12_PREFILL_QKVG=1    : keep 4 separate prefill q / k / v / gate GEMMs instead of fused qkvg
+//   STATOR_NO_MG_G12_PREFILL_GATE_UP=1 : keep 2 separate gate / up GEMMs + SwiGLU instead of fused gate_up_swiglu
+//   STATOR_MG_G12_PREFILL_CHUNK=N      : override prefill chunk rows (clamped to [16, 4096]; e.g. 4096 => mb 2048)
+inline constexpr const char* kMgNoG12PrefillQkvgEnv   = "STATOR_NO_MG_G12_PREFILL_QKVG";
+inline constexpr const char* kMgNoG12PrefillGateUpEnv = "STATOR_NO_MG_G12_PREFILL_GATE_UP";
+inline constexpr const char* kMgG12PrefillChunkEnv    = "STATOR_MG_G12_PREFILL_CHUNK";
 static_assert(kTreeRows <= kn::kMgVerifyMxf4MaxRows, "the W4A4 verify GEMMs cover a 64-row tree pass");
 static_assert(kTreeRows == 4u * kRows && kTreeRows == kn::kMgW4fPassRows, "tree pass = ONE kM64 quad-m16 W4A16 pass");
 static_assert(kMgDfMaxTreeNodes <= kTreeRows, "the drafter's smart tree fits the tree verify rows");
@@ -786,6 +793,13 @@ struct MuseGlimmerEngine::Impl {
     // Wave G11 routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bits 27 / 28):
     bool     g11_quant_pad       = false;  // verify_mxf4 && !STATOR_NO_MG_G11_QUANT_PAD: rows_zero = round_up(R, 64)
     bool     g11_head_quant_fuse = false;  // verify_mxf4 && !STATOR_NO_MG_G11_HEAD_QUANT_FUSE: fuse last AR quant -> head
+    // Wave G12 / G13 routing (latched ONCE in create(); cross-checked by tp_check_peer word 10 bits 12..16):
+    bool                g12_prefill_qkvg           = false;  // mxf4_prefill && !STATOR_NO_MG_G12_PREFILL_QKVG
+    bool                g12_prefill_gate_up        = false;  // mxf4_prefill && !STATOR_NO_MG_G12_PREFILL_GATE_UP
+    bool                g12_prefill_attn_fast      = false;  // !strict && gqa_prefill_attn && !STATOR_NO_MG_G12_PREFILL_ATTN_FAST
+    bool                g12_prefill_attn_gate_fuse = false;  // g12_prefill_attn_fast && !STATOR_NO_MG_G12_PREFILL_ATTN_GATE_FUSE
+    bool                g13_adaptive_r16           = false;  // adaptive_tree32 && !STATOR_NO_MG_G13_ADAPTIVE_R16
+    MgAdaptiveBudgetCfg adap_budget_cfg{};                   // STATOR_MG_G13_R16_MS / STATOR_MG_G13_R32_MS (defaults 49/54)
     // Wave G5b routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bits 23 / 24):
     bool     comb31_v2           = false;  // tree_verify && mg_comb31_v2_latched() (=> MgTreeBuildOptions::comb31_v2)
     bool     hybrid_tree_v2      = false;  // tree_verify && !smart_tree && STATOR_MG_HYBRID_TREE_V2=1 (kill switch wins)
@@ -1492,31 +1506,74 @@ struct MuseGlimmerEngine::Impl {
         uint16_t* const       g   = dptr<uint16_t>(sc.g);
         uint16_t* const       at  = dptr<uint16_t>(sc.attn);
         const float*          inv = rope_any ? dptr<const float>(sc.inv_freq) : nullptr;
-        MGE_TRY(prefill_linear(ax, lw.q, q, DType::BF16));
-        MGE_TRY(prefill_linear(ax, lw.k, k, DType::BF16));
-        MGE_TRY(prefill_linear(ax, lw.v, v, DType::BF16));
-        MGE_TRY(prefill_linear(ax, lw.gate, g, DType::BF16));
+        bool qkvg_done = false;
+        if (g12_prefill_qkvg && ax.q.scratch != nullptr && ax.q.layout.k == D) {
+            const Status qst = kn::mg_nvfp4_prefill_mxf4_qkvg(s, ax.q, w4(lw.q), w4(lw.k), w4(lw.v), w4(lw.gate), q, k,
+                                                              v, g);
+            if (!unsupported(qst)) {
+                MGE_TRY(qst);
+                qkvg_done = true;
+            }
+        }
+        if (!qkvg_done) {
+            MGE_TRY(prefill_linear(ax, lw.q, q, DType::BF16));
+            MGE_TRY(prefill_linear(ax, lw.k, k, DType::BF16));
+            MGE_TRY(prefill_linear(ax, lw.v, v, DType::BF16));
+            MGE_TRY(prefill_linear(ax, lw.gate, g, DType::BF16));
+        }
         const bool rope = mc.uses_rope(l);
         MGE_TRY(kn::mg_qk_norm_rope_exact(s, q, k, q, k, rope ? inv : nullptr, n, Hql, Hkvl, head_dim, nullptr, p0, rope,
                                           mc.qk_scale_factor, 1.0f, mc.rms_norm_eps));
+        bool attn_gated = false;
         if (mc.is_full(l)) {
             const kn::MgPagedKv kv = paged(static_cast<uint32_t>(mc.full_index[l]), slot);
             MGE_TRY(kn::mg_paged_kv_write_exact(s, k, v, kv, n, Hkvl, head_dim, nullptr, p0));
-            MGE_TRY(kn::mg_prefill_full_attn_or_gqa(s, q, kv, at, n, p0, Hql, Hkvl, head_dim, gqa_prefill_attn, sm_scale));
+            bool attn_done = false;
+            if (g12_prefill_attn_fast) {
+                const uint16_t* gp  = g12_prefill_attn_gate_fuse ? g : nullptr;
+                const Status    ast = kn::mg_prefill_full_attn_gqa_mma(s, q, kv, at, n, p0, Hql, Hkvl, head_dim,
+                                                                       sm_scale, gp);
+                if (!unsupported(ast)) {
+                    MGE_TRY(ast);
+                    attn_done  = true;
+                    attn_gated = gp != nullptr;
+                }
+            }
+            if (!attn_done) {
+                MGE_TRY(kn::mg_prefill_full_attn_or_gqa(s, q, kv, at, n, p0, Hql, Hkvl, head_dim, gqa_prefill_attn,
+                                                        sm_scale));
+            }
         } else {
             const MgSlotState& st = *slots[slot];
             const uint32_t     si = static_cast<uint32_t>(mc.swa_index[l]);
             uint16_t*          kr = st.plane(si, 0).dev_ptr<uint16_t>();
             uint16_t*          vr = st.plane(si, 1).dev_ptr<uint16_t>();
-            // NOTE argument order: use_gqa comes BEFORE window / softmax_scale.
-            MGE_TRY(kn::mg_prefill_swa_attn_or_gqa(s, q, k, v, kr, vr, at, n, p0, Hql, Hkvl, head_dim, cap,
-                                                   gqa_prefill_attn, win, sm_scale));
+            bool attn_done = false;
+            if (g12_prefill_attn_fast) {
+                const uint16_t* gp  = g12_prefill_attn_gate_fuse ? g : nullptr;
+                const Status    ast = kn::mg_prefill_swa_attn_gqa_mma(s, q, k, v, kr, vr, at, n, p0, Hql, Hkvl,
+                                                                      head_dim, cap, win, sm_scale, gp);
+                if (!unsupported(ast)) {
+                    MGE_TRY(ast);
+                    attn_done  = true;
+                    attn_gated = gp != nullptr;
+                }
+            }
+            if (!attn_done) {
+                // NOTE argument order: use_gqa comes BEFORE window / softmax_scale.
+                MGE_TRY(kn::mg_prefill_swa_attn_or_gqa(s, q, k, v, kr, vr, at, n, p0, Hql, Hkvl, head_dim, cap,
+                                                       gqa_prefill_attn, win, sm_scale));
+            }
             // Commit AFTER attention (SWA ring protocol).
             MGE_TRY(kn::mg_swa_kv_write_exact(s, k, v, kr, vr, n, Hkvl, head_dim, cap, nullptr, p0));
         }
         PAct aa;
-        const bool need_o_bf16 = prefill_legacy || !kn::mg_nvfp4_prefill_mxf4_eligible(w4(lw.o));
-        MGE_TRY(prefill_glu_act(Glu::AttnGate, at, g, QDl, n, &aa, need_o_bf16));
+        if (attn_gated) {
+            MGE_TRY(prefill_act(at, QDl, n, &aa));
+        } else {
+            const bool need_o_bf16 = prefill_legacy || !kn::mg_nvfp4_prefill_mxf4_eligible(w4(lw.o));
+            MGE_TRY(prefill_glu_act(Glu::AttnGate, at, g, QDl, n, &aa, need_o_bf16));
+        }
         return prefill_linear(aa, lw.o, o_rows(r0), odt);
     }
     // MLP block (after the attention AllReduce of rows r0..): post_attn residual + pre_ff norm + quant -> mlp gate / up
@@ -1528,11 +1585,23 @@ struct MuseGlimmerEngine::Impl {
         PAct                  am;  // x quantized ONCE for mlp gate / up (fused with the post_attn residual + pre_ff norm)
         MGE_TRY(prefill_res_norm_act(lw.post_attn_norm.dev_ptr<const uint16_t>(), lw.pre_ff_norm.dev_ptr<const uint16_t>(),
                                      r0, n, &am));
-        MGE_TRY(prefill_linear(am, lw.mlp_gate, mgp, DType::BF16));
-        MGE_TRY(prefill_linear(am, lw.mlp_up, mup, DType::BF16));
         PAct ad;
-        const bool need_d_bf16 = prefill_legacy || !kn::mg_nvfp4_prefill_mxf4_eligible(w4(lw.mlp_down));
-        MGE_TRY(prefill_glu_act(Glu::SwiGlu, mgp, mup, Il, n, &ad, need_d_bf16));
+        bool gu_fused = false;
+        if (g12_prefill_gate_up && am.q.scratch != nullptr && am.q.layout.k == D) {
+            const Status gst = kn::mg_nvfp4_prefill_mxf4_gate_up_swiglu(cs(), am.q, w4(lw.mlp_gate), w4(lw.mlp_up), mgp);
+            if (!unsupported(gst)) {
+                MGE_TRY(gst);
+                gu_fused = true;
+            }
+        }
+        if (gu_fused) {
+            MGE_TRY(prefill_act(mgp, Il, n, &ad));
+        } else {
+            MGE_TRY(prefill_linear(am, lw.mlp_gate, mgp, DType::BF16));
+            MGE_TRY(prefill_linear(am, lw.mlp_up, mup, DType::BF16));
+            const bool need_d_bf16 = prefill_legacy || !kn::mg_nvfp4_prefill_mxf4_eligible(w4(lw.mlp_down));
+            MGE_TRY(prefill_glu_act(Glu::SwiGlu, mgp, mup, Il, n, &ad, need_d_bf16));
+        }
         return prefill_linear(ad, lw.mlp_down, o_rows(r0), odt);
     }
     // Layer tail (after the mlp AllReduce): post_ff residual + next input_layernorm + quant into *ax (non-final layer)
@@ -2891,6 +2960,10 @@ struct MuseGlimmerEngine::Impl {
                 MgSpecTree ht{};
                 Status     hs = Status::Ok();
                 if (adaptive_tree32) {
+                    if (g13_adaptive_r16 && bo.max_nodes > kMgAdaptiveFastBudget) {
+                        bo.max_nodes = mg_select_adaptive_tree_budget(k, b.probs, b.alt1_probs, bo.max_nodes, adap,
+                                                                      adap_budget_cfg);
+                    }
                     hs = mg_tree_build_adaptive32(anchor, draft, k, b.probs, alts, b.alt1_probs, alt2, alt3, gr,
                                                   b.n_grafts, static_cast<int32_t>(P), &ht, bo, &graft_nodes);
                 } else if (hybrid_tree_v2) {
@@ -3409,10 +3482,20 @@ struct MuseGlimmerEngine::Impl {
         // [5, 10) | exact_chain_gain 10 | sharp_cont 11 — the same tree from the same wire data on both ranks. 0 when
         // adaptive_tree32 is off (the knobs are unused => unrelated env differences never refuse a launch).
         static_assert(kMgTreeMaxDraft <= 0x1Fu && kMgAdaptiveMaxGraftCap <= 0x1Fu, "adaptive32 knobs fit 5-bit fields");
-        const uint32_t adap_w    = !adaptive_tree32 ? 0u
-                                                    : (adap.min_spine & 0x1Fu) | ((adap.graft_cap & 0x1Fu) << 5) |
-                                                       (adap.exact_chain_gain ? 0x400u : 0u) |
-                                                       (adap.sharp_cont ? 0x800u : 0u);
+        uint32_t budget_hash = 0u;
+        if (g13_adaptive_r16) {
+            uint32_t b16 = 0u, b32 = 0u;
+            std::memcpy(&b16, &adap_budget_cfg.t16_ms, 4u);
+            std::memcpy(&b32, &adap_budget_cfg.t32_ms, 4u);
+            budget_hash = ((b16 ^ (b32 * 2654435761u)) >> 17) & 0x7FFFu;
+        }
+        const uint32_t adap_w =
+            (!adaptive_tree32 ? 0u
+                              : (adap.min_spine & 0x1Fu) | ((adap.graft_cap & 0x1Fu) << 5) |
+                                    (adap.exact_chain_gain ? 0x400u : 0u) | (adap.sharp_cont ? 0x800u : 0u)) |
+            (g12_prefill_qkvg ? 0x1000u : 0u) | (g12_prefill_gate_up ? 0x2000u : 0u) |
+            (g12_prefill_attn_fast ? 0x4000u : 0u) | (g12_prefill_attn_gate_fuse ? 0x8000u : 0u) |
+            (g13_adaptive_r16 ? 0x10000u : 0u) | (budget_hash << 17);
         const bool     df_screen = df != nullptr && df->head_screen_enabled();
         const bool     df_fconv  = df != nullptr && df->fused_conv_enabled();
         const bool     df_mbody  = df != nullptr && df->mxf4_body_enabled();
@@ -3683,6 +3766,10 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     }
     I.max_blocks = (I.cfg.max_model_len + I.pt - 1u) / I.pt;
     I.chunk_rows = std::clamp<uint32_t>(I.cfg.prefill_chunk, kRows, kMaxChunk);
+    if (const char* ec = std::getenv(kMgG12PrefillChunkEnv); ec != nullptr && ec[0] != '\0') {
+        const uint32_t v = mg_adaptive_parse_knob(ec, kRows, kMaxChunk, I.chunk_rows);
+        I.chunk_rows     = v;
+    }
     I.Rmax = std::max<uint32_t>(I.chunk_rows, kRows);
     I.taps_on = false;
     I.df_on   = cfg_in.spec.mode == SpecMode::DFlash;
@@ -3829,6 +3916,11 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     //   G11: verify quantizer rows_zero = round_up(R, 64) + last-layer AR quant fused into greedy lm_head.
     I.g11_quant_pad       = I.verify_mxf4 && !env_flag(kMgNoG11QuantPadEnv);
     I.g11_head_quant_fuse = I.verify_mxf4 && !env_flag(kMgNoG11HeadQuantFuseEnv);
+    //   G12: prefill fused qkvg, fused gate_up_swiglu, fast-math MUFU GQA prefill attn (+ optional fused gate).
+    I.g12_prefill_qkvg           = I.mxf4_prefill && !env_flag(kMgNoG12PrefillQkvgEnv);
+    I.g12_prefill_gate_up        = I.mxf4_prefill && !env_flag(kMgNoG12PrefillGateUpEnv);
+    I.g12_prefill_attn_fast      = !I.cfg.strict_rows_exact && I.gqa_prefill_attn && kn::mg_prefill_attn_fast_enabled();
+    I.g12_prefill_attn_gate_fuse = I.g12_prefill_attn_fast && kn::mg_prefill_attn_gate_fuse_enabled();
     //   The R = 1 GEMV head is not the W4A4 head: R = 1 decode must take the same lm_head + argmax as R = 2..64 verify.
     if (I.verify_mxf4) I.lmhead_r1_gemv = false;
     //   commit || ingest: only tree steps overlap (aux stream + events of `ovl`, created here when prefill_overlap did
@@ -3892,6 +3984,9 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                             (adap_set_on || (!want_hybrid_v2 && !want_hybrid64 && !want_comb31_v2));
         // Wave G7b: adaptive32 knobs latched ONCE here (defaults when adaptive32 is off; tp_check_peer word 10).
         I.adap = I.adaptive_tree32 ? mg_adaptive_tree_params_from_env() : MgAdaptiveTreeParams{};
+        // Wave G13: entropy-adaptive R=16/32 budget selector (latched ONCE here; tp_check_peer word 10).
+        I.g13_adaptive_r16 = I.adaptive_tree32 && mg_adaptive_r16_enabled();
+        I.adap_budget_cfg  = I.g13_adaptive_r16 ? mg_adaptive_budget_cfg_from_env() : MgAdaptiveBudgetCfg{};
         // Wave G5b: hybrid_v2 builder (opt-in STATOR_MG_HYBRID_TREE_V2=1, kill switch STATOR_NO_MG_HYBRID_TREE_V2=1);
         // independent of STATOR_MG_HYBRID_TREE and supersedes it when both are set (same bundle hybrid data).
         I.hybrid_tree_v2 = I.tree_verify && !I.smart_tree && !I.adaptive_tree32 && want_hybrid_v2;
@@ -3951,7 +4046,8 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      "df_head_screen=%d df_fused_conv=%d tree_attn_mma=%d verify_mxf4=%d verify_mxf4_terms=%u "
                      "hybrid_tree=%d commit_overlap=%d df_mxf4_body=%d df_mxf4_head=%d df_kp_nvfp4=%d "
                      "roce_quant_fuse=%d fp8_ar=%d hybrid_w4a16_guq=%d hybrid_w4a16_q_only=%d comb31_v2=%d "
-                     "hybrid_tree_v2=%d adaptive_tree32=%d g11_quant_pad=%d g11_head_quant_fuse=%d%s\n",
+                     "hybrid_tree_v2=%d adaptive_tree32=%d g11_quant_pad=%d g11_head_quant_fuse=%d "
+                     "g12_qkvg=%d g12_gate_up=%d g12_attn_fast=%d g12_attn_gate=%d g13_adap_r16=%d chunk=%u%s\n",
                      I.rank, I.W, int(I.w4a16_mma), int(I.decode_fused), int(I.fused_lmhead), int(I.lmhead_r1_gemv),
                      int(I.bf16_ar), int(I.mxf4_prefill), I.mxf4_terms, int(I.prefill_fused_quant),
                      int(I.gqa_prefill_attn), int(I.graphs_on), int(I.df_on), int(I.df_graphs), int(I.tree_verify),
@@ -3960,7 +4056,8 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      int(I.commit_overlap), int(df_mbody), int(df_mhead), int(df_kpq), int(I.roce_quant_fuse),
                      int(I.fp8_ar), int(I.hybrid_w4a16_guq), int(I.hybrid_w4a16_q_only), int(I.comb31_v2),
                      int(I.hybrid_tree_v2), int(I.adaptive_tree32), int(I.g11_quant_pad), int(I.g11_head_quant_fuse),
-                     adap_s);
+                     int(I.g12_prefill_qkvg), int(I.g12_prefill_gate_up), int(I.g12_prefill_attn_fast),
+                     int(I.g12_prefill_attn_gate_fuse), int(I.g13_adaptive_r16), I.chunk_rows, adap_s);
     }
     *out = std::move(e);
     return Status::Ok();
