@@ -94,6 +94,8 @@ class ModelFamily(IntEnum):
     DeepSeekV41 = 3
     MUSE_GLIMMER = 4
     MuseGlimmer = 4
+    NEMO_CHONK = 5
+    NemoChonk = 5
 
 
 class TokenizerKind(IntEnum):
@@ -105,6 +107,8 @@ class TokenizerKind(IntEnum):
     DeepSeekV41HfJson = 4
     MUSE_GLIMMER_HF_JSON = 5
     MuseGlimmerHfJson = 5
+    NEMOCHONK_TEKKEN = 6
+    NemoChonkTekken = 6
 
 
 class DTypeId(IntEnum):
