@@ -46,7 +46,7 @@ Blueprints & contracts:
 ## 2. DGX Spark (`spark1` / `spark2`) Fleet & OOM Safety Rules (STRICT)
 
 1. **Always use `fleetq`:**
-   - Fleet Spark boxes are `spark1` (`spark-4e77`, standing `spark1-vllm` ~34 GB: `flight, guidance, capcom`) and `spark2` (`spark-fa00`, standing `spark2-vllm` ~38 GB: `retro`).
+   - Fleet Spark boxes are `spark1` (`spark-4e77`, standing `spark1-architect` ~34 GB: `architect, reviewer`) and `spark2` (`spark-fa00`, standing `spark2-coder` ~48 GB: `coder`).
    - Every build, test, server launch, or benchmark on `spark1`/`spark2` MUST run under `fleetq run --host <h> --expect <MIN> [--mem <PEAK_GB>] [--load ...|--quiet ...] [--takes-down <role>] --label "..." -- <cmd>`.
    - Multi-Spark `TP=2` is ONE job (`--host spark1,spark2 --mem spark1=...,spark2=... --each`).
    - **Never** use `--no-queue` or `--force`. Only use `--takes-down <role>` when memory requires it, and always restore the standing service before releasing.
