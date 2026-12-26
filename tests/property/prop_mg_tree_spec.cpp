@@ -3457,20 +3457,25 @@ bool cpu_props(const prop::Config& cfg) {
                   show_b) &&
               all;
         {
+            const char* old_on  = std::getenv(mg::kMgAdaptiveR16Env);
             const char* old_no  = std::getenv(mg::kMgNoAdaptiveR16Env);
             const char* old_r16 = std::getenv(mg::kMgAdaptiveR16MsEnv);
             const char* old_r32 = std::getenv(mg::kMgAdaptiveR32MsEnv);
+            std::string s_on  = old_on ? old_on : "";
             std::string s_no  = old_no ? old_no : "";
             std::string s_r16 = old_r16 ? old_r16 : "";
             std::string s_r32 = old_r32 ? old_r32 : "";
+            ::unsetenv(mg::kMgAdaptiveR16Env);
             ::unsetenv(mg::kMgNoAdaptiveR16Env);
             ::unsetenv(mg::kMgAdaptiveR16MsEnv);
             ::unsetenv(mg::kMgAdaptiveR32MsEnv);
-            bool ok = mg::mg_adaptive_r16_enabled();
+            bool ok = !mg::mg_adaptive_r16_enabled();  // default OFF (opt-in)
             auto c0 = mg::mg_adaptive_budget_cfg_from_env();
-            ok = ok && c0.t16_ms == 49.0f && c0.t32_ms == 54.0f;
+            ok = ok && c0.t16_ms == 50.6f && c0.t32_ms == 52.0f;
+            ::setenv(mg::kMgAdaptiveR16Env, "1", 1);
+            ok = ok && mg::mg_adaptive_r16_enabled();
             ::setenv(mg::kMgNoAdaptiveR16Env, "1", 1);
-            ok = ok && !mg::mg_adaptive_r16_enabled();
+            ok = ok && !mg::mg_adaptive_r16_enabled();  // kill switch wins over opt-in
             ::setenv(mg::kMgAdaptiveR16MsEnv, "47.5", 1);
             ::setenv(mg::kMgAdaptiveR32MsEnv, "55.25", 1);
             auto c1 = mg::mg_adaptive_budget_cfg_from_env();
@@ -3478,7 +3483,9 @@ bool cpu_props(const prop::Config& cfg) {
             ::setenv(mg::kMgAdaptiveR16MsEnv, "bad", 1);
             ::setenv(mg::kMgAdaptiveR32MsEnv, "-3.0", 1);
             auto c2 = mg::mg_adaptive_budget_cfg_from_env();
-            ok = ok && c2.t16_ms == 49.0f && c2.t32_ms == 54.0f;
+            ok = ok && c2.t16_ms == 50.6f && c2.t32_ms == 52.0f;
+            if (old_on) ::setenv(mg::kMgAdaptiveR16Env, s_on.c_str(), 1);
+            else ::unsetenv(mg::kMgAdaptiveR16Env);
             if (old_no) ::setenv(mg::kMgNoAdaptiveR16Env, s_no.c_str(), 1);
             else ::unsetenv(mg::kMgNoAdaptiveR16Env);
             if (old_r16) ::setenv(mg::kMgAdaptiveR16MsEnv, s_r16.c_str(), 1);

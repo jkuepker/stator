@@ -1,9 +1,18 @@
 # `stator` — Working State
 
-**Updated:** 2026-12-25 (`Muse-Glimmer-1.5-30B-NVFP4` Wave G12 + G13 landed & GB10-verified on `main @ 9e71e3d`)
+**Updated:** 2026-12-25 (`Muse-Glimmer-1.5-30B-NVFP4` Wave G11–G13 live 2-node `TP=2` verified on `main`)
 
 ## Current Focus
-- **`Muse-Glimmer-1.5-30B-NVFP4` (`ModelFamily::MuseGlimmer`, `mg_*`) Wave G12 + G13 landed & GB10-verified on `main @ 9e71e3d`** (plan: [docs/plans/2026-12-25-mg15-max-prefill-decode-local-models.md](docs/plans/2026-12-25-mg15-max-prefill-decode-local-models.md); building on Wave G11 `cada739` and Wave G1–G10 `81.65–89.80 tok/s`, `gap p50 ~54.0 ms`, `GPU BUSY 99.84%`, `3,724 tok/s` prefill):
+- **`Muse-Glimmer-1.5-30B-NVFP4` (`ModelFamily::MuseGlimmer`, `mg_*`) Wave G11 + G12 + G13 live 2-node `TP=2` verified (`spark1` + `spark2`, 4-HCA RoCEv2, `fleetq #20847 / #20848`):**
+  - **Live 2-Node `TP=2` Results (`4-HCA`, `earlyoom active`, `67 / 40 GiB` avail during run, `2392–2450 MHz, 41–64°C`):**
+    1. **Real 4-HCA ConnectX-7 RoCEv2 CTA-Cap Sweep (`#20847`, `res_norm_bf16_R32_d6656_T1_rz64` graph):** **`cap=4: 65.81 µs`** (`6.473 GB/s`, `4 KB 12.34 µs`, `16 MB 21.70 GB/s`, `verify=PASS`) | `cap=6: 66.45 µs` | `cap=8: 67.46 µs` | `cap=48: 69.02 µs` — confirms `ST_ROCE_BF16_STAGE_MAX_CTAS=4` saves **`-3.21 µs/AR` (`-0.334 ms/step` across `104` ARs)** over real ConnectX-7 hardware.
+    2. **Live `T=0` Greedy Parity (`#20848`, 3 prompts × 128 tok, `STATOR_NO_MG_TREE_ATTN_MMA=1`):** `--spec dflash` (all Wave G11+G12+G13 ON) vs `--spec off` (`22.2 tok/s → 53.5/72.4/99.6 tok/s`): **`3/3` exact 0-bit match**. (`g12_attn_fast=1` vs strict `g12_attn_fast=0`: `0/3`, expected 1-ulp BF16 tiebreak from fast-math `ex2.approx`.)
+    3. **Live `TP=2` Prefill (`localeval speed`, `1K–32K`, `reps=2`):**
+       - **Default (`chunk=2048`, unanimis `6a0ee0bd-41a5-42a9-8c9d-41e623421425`, vs Wave G10 `d81e2754`):** `1K 3,070` (`+1.5%`, TTFT `0.33s`) | `4K 3,699` (**`+3.2%`**, marg `3,969`, `+4.1%`) | `8K 3,733` (`+0.2%`, peak `3,819`) | **`16K 3,799`** (**`+2.0%`**, marg `3,870`, `+3.9%`, TTFT `4.30s`) | **`32K 3,683`** (**`+3.0%`**, marg `3,578`, `+3.9%`, TTFT **`9.03s` vs `9.31s`**, `-0.28s`). *(Note: `< 10%` flagged noise by `localeval compare`, though 4K–32K rep spread is `< 0.5%`.)*
+       - **Opt-in `STATOR_MG_G12_PREFILL_CHUNK=4096` (unanimis `e1946da1-47f0-470b-ac15-62fc70f98666`):** `4K 3,703` (marg **`4,136`**, `+8.5%`), `8K 3,795`, `16K 3,775`, `32K 3,603` (`1K 2,828` slower) — kept opt-in.
+    4. **Live `TP=2` BetterBench (`--decode --greedy --passes 10`, cold nonce, `80` runs each):**
+       - **Promoted default (`g13_adap_r16=0`, fixed `R=32`):** **`84.0 tok/s`** combined | **`update p50 51.8–52.0 ms`** (**`-2.1 ms/step` = `4.0%` faster step cadence vs Wave G10's `54.0–54.1 ms`!**) | **TTFT p50 `203 ms`** (vs Wave G10 `219–226 ms`). Categories: `file_edit 113.9 (5.82)`, `json 100.4 (5.00)`, `summarization 97.7 (5.17)`, `math 92.0 (4.89)`, `code 82.4 (4.17)`, `chat 70.7 (3.74)`, `prose 70.5 (3.66)`, `reasoning 62.6 (3.25)`.
+       - **Demoted to opt-in (`g13_adap_r16=1`):** `79.6 tok/s` (`-4.4 tok/s`, update p50 `50.3–50.7 ms` only `-1.4 ms` faster while losing `-0.4 to -0.68 tok/upd`). Flipped `STATOR_MG_G13_ADAPTIVE_R16=1` to opt-in (default OFF) with calibrated `50.6/52.0 ms` defaults.
   - **Wave G12 (Prefill Speed — `ab4de2d`, `154651b`, `f744cb1`, `d725c95`, `25506ab`, `4b34aaa`, `9e71e3d`):**
     1. **`kGKt=2` multi-k-tile `cp.async` MXF4 GEMM (`mg_prefill_mxf4.{hpp,cu}`):** Double-buffered `kGKt=2` K-tile staging in `mg_nvfp4_mxf4_gemm_kernel` (0-bit identical). GB10 measured (`fleetq #20796`, quiet GPU `2398 MHz, 52°C`): `q/gate_proj TP1 M=2048` **`190.5 TFLOPS`** (`0.586 ms`, `2.17×` vs cuBLASLt), `mlp gate/up TP2 M=2048` **`175.3 TFLOPS`** (`1.553 ms`, `2.41×`), `down_proj TP2 M=2048` **`170.0 TFLOPS`** (`1.601 ms`, `2.13×`), `o_proj TP2 M=512` **`148.2 TFLOPS`** (`0.094 ms`, `3.54×`).
     2. **Fast-math MUFU GQA Prefill Attention + Fused `attn_gate` (`mg_prefill_attn.hpp`, NEW `mg_prefill_attn_mma.cu`, `mg_graph.cpp`):** Separate `_mma.cu` compilation unit (`--use_fast_math`, keeping `mg_prefill_attn.cu` IEEE-strict) using SM121 `ex2.approx.ftz.f32` + `rcp.approx.ftz.f32` and optional fused `gate_bf16` sigmoid epilogue. GB10 measured (`#20796`): `swa_mma` `T=1024 hist=0` **`0.326 → 0.256 ms` (`1.27×`)**, `T=2048 hist=2048` **`1.439 → 1.145 ms` (`1.26×`)**; `full_mma` `T=2048 pos0=0` **`0.945 → 0.750 ms` (`1.26×`)**; `0` bad elements / `8.39M`, max diff `0.00391` ungated / `0.00781` gated.
@@ -11,14 +20,14 @@
     4. **Prefill chunk tuning (`mg_graph.cpp`):** `STATOR_MG_G12_PREFILL_CHUNK=N` (clamped `[16, 4096]`, e.g., `4096` for `mb=2048` microbatches).
   - **Wave G13 (Decode Speed — `5c3bfc0`, `33ba870`, `25506ab`, `4b34aaa`):**
     1. **DFlash-2 `T=2` `auto_cfg` recalibration + fused `conv1_rmsnorm+mxf4_quant` (`mg_dflash_mxf4.{hpp,cu}`, `mg_dflash.cpp`):** Recalibrated `mg_df_mxf4_auto_cfg` at `T=2` (`cfg 1` for `q|k|v` and `o_proj`; GB10 `#20796`/`#20815`: `q|k|v` `0.3006` vs `0.3088 ms` / `0.2994` vs `0.3289 ms`, `o_proj` `0.2025` vs `0.2085 ms`), plus fused `mg_df_dyn_conv_side1_rmsnorm_mxf4_quant` (`kConvBatch=8`, inline `__ldg(p.nw+c)`, `kMgDfMxf4NumKernels=33`, max regs `115`, `STACK:0 LOCAL:0`, `105/105` checks).
-    2. **Deterministic entropy-adaptive `R=16/32` tree budget selector (`mg_tree_spec.{hpp,cpp}`, `mg_graph.cpp`):** `mg_select_adaptive_tree_budget` switches between `R=16` (`49 ms`) and `R=32` (`54 ms`) using expected-tokens/ms ratio on confident draft distributions (`T24`/`T25` property tests pass).
-  - **Wave G12 + G13 Gates (`spark1` `fleetq #20796 / #20805 / #20815`, `-DSTATOR_WERROR=ON -j4`, `earlyoom active`, `85 GiB` avail, `2392–2398 MHz, 39–43°C`):**
+    2. **Deterministic entropy-adaptive `R=16/32` tree budget selector (`mg_tree_spec.{hpp,cpp}`, `mg_graph.cpp`) — OPT-IN (default OFF):** `mg_select_adaptive_tree_budget` (`STATOR_MG_G13_ADAPTIVE_R16=1`, measured defaults `50.6/52.0 ms`, `T24`/`T25` pass) demoted to opt-in after live 10-pass BetterBench showed `-4.4 tok/s` (`79.6` vs `84.0 tok/s`) because `R=16` saves only `~1.4 ms` vs `R=32` while cutting acceptance.
+  - **Wave G12 + G13 Gates (`spark1` + `spark2`, `-DSTATOR_WERROR=ON -j4`, `earlyoom active`, `85 GiB` avail):**
     - `0` host / `0` `nvcc` warnings across all 284 targets; `./scripts/check_kernel_prefixes.sh` OK; `cuobjdump` **`tcgen05_count=0`**, **`bad_stack_local=0`** (`STACK:0 LOCAL:0` across ALL `mg_*` and `st_roce_*` kernels).
-    - **`25/25 ctest -R "mg_|collective_roce"` PASS** (default G12+G13 ON) + **`11/11` PASS** with all G12+G13 rollback flags OFF (`STATOR_NO_MG_G12_PREFILL_ATTN_FAST=1 STATOR_NO_MG_G12_PREFILL_ATTN_GATE_FUSE=1 STATOR_NO_MG_G13_DF_T2_CFG=1 STATOR_NO_MG_G13_DF_CONV1_QUANT=1 STATOR_NO_MG_G13_ADAPTIVE_R16=1`).
-    - Cross-model review (`local-reviewer` on `spark1-architect` / `gemini-helium-low`) **APPROVE** (`0` P0/P1).
+    - **`25/25 ctest -R "mg_|collective_roce"` PASS** (default G12+G13 ON) + **`11/11` PASS** with all G12+G13 rollback flags OFF.
+    - Cross-model review (`local-reviewer`) **APPROVE** (`0` P0/P1).
   - **Wave G12 + G13 Flags (latched once at init, cross-checked in `tp_check_peer` word 10 bits 12..16):**
-    - Default ON (rollbacks): `STATOR_NO_MG_G12_PREFILL_ATTN_FAST=1`, `STATOR_NO_MG_G12_PREFILL_ATTN_GATE_FUSE=1`, `STATOR_NO_MG_G13_DF_T2_CFG=1`, `STATOR_NO_MG_G13_DF_CONV1_QUANT=1`, `STATOR_NO_MG_G13_ADAPTIVE_R16=1`.
-    - Opt-in / tuning: `STATOR_MG_G12_PREFILL_CHUNK=<16..4096>`, `STATOR_MG_G12_PREFILL_QKVG=1`, `STATOR_MG_G12_PREFILL_GATE_UP=1`, `STATOR_MG_G13_R16_MS`, `STATOR_MG_G13_R32_MS`.
+    - Default ON (rollbacks): `STATOR_NO_MG_G12_PREFILL_ATTN_FAST=1`, `STATOR_NO_MG_G12_PREFILL_ATTN_GATE_FUSE=1`, `STATOR_NO_MG_G13_DF_T2_CFG=1`, `STATOR_NO_MG_G13_DF_CONV1_QUANT=1`.
+    - Opt-in / tuning (default OFF): `STATOR_MG_G12_PREFILL_CHUNK=<16..4096>`, `STATOR_MG_G12_PREFILL_QKVG=1`, `STATOR_MG_G12_PREFILL_GATE_UP=1`, `STATOR_MG_G13_ADAPTIVE_R16=1` (kill switch `STATOR_NO_MG_G13_ADAPTIVE_R16=1`), `STATOR_MG_G13_R16_MS`, `STATOR_MG_G13_R32_MS`.
   - **Wave G11 Changes (`ff51638` + `5ce10b8` + `08a58b6` + `cada739`):**
     1. **Verify quantizer `rows_zero` + `pad32` + `256x3` + `uint4` zero-fill (`mg_prefill_mxf4.{hpp,cu}`, `mg_graph.cpp`):** Cuts `R=32` quantizer grids from `128 → 33` CTAs (`<1` wave on 48 SMs), vectorizes E2M1 zero-fill to 16 B `uint4`, and adds a `<T, 256, 3>` bucket (`REG:62/66`) for `Il=9984` (`nblk=624`). GB10 measured (`fleetq #20751`, `2392 MHz, 42°C`): `mgp (R=32, K=9984, 52×/step)` **`15.72 → 10.21 µs` (`1.54×`, `-0.287 ms/step`) at `T=1`** and **`26.64 → 14.35 µs` (`1.86×`, `-0.639 ms/step`) at `T=2`**; `x (R=32, K=6656)` `10.24 → 8.19 µs` (`1.25×` `T=1`) / `18.44 → 12.29 µs` (`1.50×` `T=2`).
     2. **Last-layer `final_norm` MXF4 quant fusion (`mg_graph.cpp`):** Fuses the final layer's `final_norm` MXF4 quantization directly into layer 51's `allreduce_o_res_norm` (with `x_discard = w4a4_sure(w->lm_head)`) and reuses it in `enqueue_head_greedy`, eliminating 1 standalone `mg_nvfp4_mxf4_quant_kernel` launch + `[R, 6656]` BF16 round-trip per step.
@@ -61,18 +70,16 @@
     - **`STATOR_MG_FP8_AR=1` (G10a):** `80.86 tok/s` at `R=32` (`55.33 ms`) / `76.44 tok/s` at `R=64` (`60.88 ms`) — `+0.76–1.15 ms/st` slower than BF16 AR post-`rdma_ctl`.
     - **`STATOR_MG_COMB31_V2=1` vs `adaptive_tree32=1` (G10a):** `79.22 tok/s` (`wtok/upd 4.20`) vs `87.79–89.80 tok/s` (`4.60–4.63`).
     - **`MG_W4F_M32_2CTA` / `SCALE_STREAM=1`:** no net gain / regressed.
+    - **Wave G13 `STATOR_MG_G13_ADAPTIVE_R16=1` (entropy-adaptive `R=16/32`):** Live `TP=2` 10-pass BetterBench regressed `84.0 → 79.6 tok/s` (`-4.4 tok/s`) because `R=16` saved only `~1.4 ms` (`52.0 → 50.6 ms`) while dropping `tok/update` by `0.4–0.68`. Kept in tree as **opt-in (default OFF)** with calibrated `50.6/52.0 ms` defaults.
     - **Wave G12 `kGKt=1` `mg_nvfp4_prefill_mxf4_qkvg` / `gate_up_swiglu`:** `0.87×` slower at `M=2048` (`1.262 ms` vs `1.095 ms` for `4×` `kGKt=2` `mg_nvfp4_prefill_mxf4_gemm`). Kept in tree as **opt-in (default OFF)** behind `STATOR_MG_G12_PREFILL_{QKVG,GATE_UP}=1` until upgraded to `kGKt=2`.
     - **D3c `kM32` `MIN_BLOCKS=2` (`c7571c4`), D2/E1 `smart_tree` (`cd1e50a`), `R=45..64` default (`7c4fa52`):** reverted / opt-in.
   - **Known operational / minor notes:**
     - `spark2` `/mnt/models` NFS mount (`10.100.152.9`) remains wedged; `spark2` uses `.worktrees/mg-models` (15 GB local copy).
     - `/server_info` accurately emits `"tp_size":2` (`73a81da`).
     - `enable_thinking=false` is still ignored by `Muse-Glimmer-1.5` (`muse_glimmer_template.cpp`).
-    - **Next steps:**
-      1. Sync `main @ Wave G12+G13` (`9e71e3d+`) to `spark1` + `spark2` via `fleetq` (`--host spark1,spark2 --quiet gpu,cpu --takes-down architect,coder`), rebuild `spark2`, and run live 2-node `TP=2`:
-         - `localeval speed` (`1K–32K` prefill, comparing default chunk vs `STATOR_MG_G12_PREFILL_CHUNK=4096`) to measure live prefill speedup over `3,724 tok/s`.
-         - `T=0` greedy parity (Wave G11+G12+G13 default ON vs rollback OFF, and `--spec off` vs `--spec on`).
-         - Paired `--passes 20` BetterBench (`default` vs `STATOR_NO_MG_G13_ADAPTIVE_R16=1`, plus `STATOR_ROCE_BF16_STAGE_MAX_CTAS=4` vs `8` over real 4-HCA RoCEv2).
-      2. **Phase 3 (Wave G14):** Offline `2.5–3 bpw EXL3` DFlash-2 drafter compression (`-3.0 to -4.5 ms/step`, targeting `93–102+ tok/s`) + upgrade `mg_nvfp4_prefill_mxf4_{qkvg,gate_up_swiglu}` to `kGKt=2`.
+    - **Next steps (Phase 3 — Wave G14):**
+      1. Offline `2.5–3 bpw EXL3` DFlash-2 drafter compression (`-3.0 to -4.5 ms/step`, targeting `~47–48 ms/step` / `93–102+ tok/s`) + upgrade `mg_nvfp4_prefill_mxf4_{qkvg,gate_up_swiglu}` to `kGKt=2`.
+      2. Profile `chunk=2048` prefill on GB10 (RoCE AR overlap vs GEMM/attention share) to unlock further `4K–32K` prefill headroom beyond `3,800 tok/s`.
 
 ## Prior Milestone: `v0.25.0` Stage 1 `Qwen4-35B-A3B-DFlash2` (`spark1` + `spark2`, `2× GB10 TP=2` RoCEv2):
   - **Clean Standalone Zero-Override BetterBench (`--spec dflash --dflash-prec nvfp4 --spec-k 7`, `5 passes/cat`, greedy, cold nonce):**

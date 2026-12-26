@@ -209,7 +209,9 @@ MgAdaptiveTreeParams mg_adaptive_tree_params_from_env() noexcept {
     return p;
 }
 
-bool mg_adaptive_r16_enabled() noexcept { return env_flag_unset(kMgNoAdaptiveR16Env); }
+bool mg_adaptive_r16_enabled() noexcept {
+    return !env_flag_unset(kMgAdaptiveR16Env) && env_flag_unset(kMgNoAdaptiveR16Env);
+}
 
 static float parse_positive_float_env(const char* name, float dflt) noexcept {
     const char* s = std::getenv(name);

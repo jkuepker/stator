@@ -147,15 +147,16 @@ inline constexpr const char* kMgAdapMinSpineEnv     = "STATOR_MG_ADAP_MIN_SPINE"
 inline constexpr const char* kMgAdapGraftCapEnv     = "STATOR_MG_ADAP_GRAFT_CAP";    // graft_cap, [0, 16] (default 6)
 inline constexpr const char* kMgAdapExactChainEnv   = "STATOR_MG_ADAP_EXACT_CHAIN";  // exact_chain_gain (default off)
 inline constexpr const char* kMgAdapSharpContEnv    = "STATOR_MG_ADAP_SHARP_CONT";   // sharp_cont (default off)
-inline constexpr const char* kMgNoAdaptiveR16Env    = "STATOR_NO_MG_G13_ADAPTIVE_R16";  // kill switch (default ON)
+inline constexpr const char* kMgAdaptiveR16Env      = "STATOR_MG_G13_ADAPTIVE_R16";     // opt-in (default OFF: -4.4 tok/s on live TP=2)
+inline constexpr const char* kMgNoAdaptiveR16Env    = "STATOR_NO_MG_G13_ADAPTIVE_R16";  // kill switch (wins over opt-in)
 inline constexpr const char* kMgAdaptiveR16MsEnv    = "STATOR_MG_G13_R16_MS";        // optional step-time override
 inline constexpr const char* kMgAdaptiveR32MsEnv    = "STATOR_MG_G13_R32_MS";        // optional step-time override
 static_assert(kMgAdaptiveGraftCap <= kMgAdaptiveMaxGraftCap && kMgAdaptiveMinSpine >= 1u, "adaptive32 knob defaults");
 
-// Calibrated GB10 step times (ms) for Wave G13 entropy-adaptive R=16 vs R=32 verify budget selection.
+// Calibrated GB10 step times (ms) for Wave G13 entropy-adaptive R=16 vs R=32 verify budget selection (measured TP=2).
 struct MgAdaptiveBudgetCfg {
-    float t16_ms = 49.0f;  // R=16 step time (BM=16 warp-ring, half RoCE payload ~213 KB)
-    float t32_ms = 54.0f;  // R=32 step time (~426 KB RoCE payload)
+    float t16_ms = 50.6f;  // R=16 step time (measured TP=2 BetterBench p50 ~50.6 ms)
+    float t32_ms = 52.0f;  // R=32 step time (measured TP=2 BetterBench p50 ~52.0 ms)
 };
 
 struct MgAdaptiveTreeParams {
@@ -220,12 +221,13 @@ uint32_t mg_adaptive_parse_knob(const char* s, uint32_t lo, uint32_t hi, uint32_
 //   sharp_cont       = STATOR_MG_ADAP_SHARP_CONT set to a value other than "" / "0"
 MgAdaptiveTreeParams mg_adaptive_tree_params_from_env() noexcept;
 
-// Wave G13 entropy-adaptive R=16/R=32 budget kill switch (default ON; disabled when STATOR_NO_MG_G13_ADAPTIVE_R16 is
-// set to a value other than "" / "0").
+// Wave G13 entropy-adaptive R=16/R=32 budget opt-in (default OFF: live TP=2 BetterBench p10 regressed 84.0 -> 79.6
+// tok/s because R=16 saves only ~1.4 ms vs R=32 while losing acceptance). Enabled only when STATOR_MG_G13_ADAPTIVE_R16
+// is set to a value other than "" / "0" AND STATOR_NO_MG_G13_ADAPTIVE_R16 is unset / "0" (kill switch wins).
 bool mg_adaptive_r16_enabled() noexcept;
 
 // Wave G13 calibrated step-time overrides from STATOR_MG_G13_R16_MS / STATOR_MG_G13_R32_MS (finite positive floats;
-// unset / empty / invalid values keep the calibrated defaults 49.0f / 54.0f).
+// unset / empty / invalid values keep the measured GB10 defaults 50.6f / 52.0f).
 MgAdaptiveBudgetCfg mg_adaptive_budget_cfg_from_env() noexcept;
 
 // Wave G13 deterministic entropy-adaptive verify tree budget selector.

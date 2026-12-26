@@ -802,7 +802,7 @@ struct MuseGlimmerEngine::Impl {
     bool                g12_prefill_gate_up        = false;  // mxf4_prefill && STATOR_MG_G12_PREFILL_GATE_UP && !NO_
     bool                g12_prefill_attn_fast      = false;  // !strict && gqa_prefill_attn && !STATOR_NO_MG_G12_PREFILL_ATTN_FAST
     bool                g12_prefill_attn_gate_fuse = false;  // g12_prefill_attn_fast && !STATOR_NO_MG_G12_PREFILL_ATTN_GATE_FUSE
-    bool                g13_adaptive_r16           = false;  // adaptive_tree32 && !STATOR_NO_MG_G13_ADAPTIVE_R16
+    bool                g13_adaptive_r16           = false;  // adaptive_tree32 && STATOR_MG_G13_ADAPTIVE_R16 && !NO_
     MgAdaptiveBudgetCfg adap_budget_cfg{};                   // STATOR_MG_G13_R16_MS / STATOR_MG_G13_R32_MS (defaults 49/54)
     // Wave G5b routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bits 23 / 24):
     bool     comb31_v2           = false;  // tree_verify && mg_comb31_v2_latched() (=> MgTreeBuildOptions::comb31_v2)
