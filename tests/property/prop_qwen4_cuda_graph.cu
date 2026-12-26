@@ -1412,14 +1412,15 @@ bool prop_batch_allow_graphs_flag(CudaDevice& dev, const stator::prop::Config& c
             ok = false;
             break;
         }
+        const uint32_t bbit = 1u << static_cast<uint32_t>(key.batch_bucket);
         if (!allow_graphs || env_off) {
             ++expected_eager;
             if (rec != 1u) ok = false;
-        } else if ((seen_mask & (1u << bi)) != 0u) {
+        } else if ((seen_mask & bbit) != 0u) {
             ++expected_replays;
             if (rec != 0u) ok = false;
         } else {
-            seen_mask |= (1u << bi);
+            seen_mask |= bbit;
             ++expected_captures;
             if (rec != 1u) ok = false;
         }
