@@ -293,12 +293,13 @@ public:
     //   STATOR_NO_V03_BATCH_DECODE set : rollback_eager_fn() if supplied (the caller runs B sequential single-sequence
     //                                    steps itself), else update_ctrl_async + record_step_fn() eagerly. Counts
     //                                    eager_steps and rollback_steps; never captures or replays.
-    //   STATOR_NO_V02_GRAPHS set       : update_ctrl_async + record_step_fn() eagerly (eager_steps).
+    //   !allow_graphs or STATOR_NO_V02_GRAPHS set : update_ctrl_async + record_step_fn() eagerly (eager_steps).
     //   otherwise                      : update_ctrl_async (outside capture), then replay the graph of `key`, capturing
     //                                    record_step_fn() the first time (graph_captures / graph_replays).
     Status run_step(CudaStream& stream, const GraphKey& key, const Qw4BatchCtrl& ctrl,
                     const std::function<Status()>& record_step_fn,
-                    const std::function<Status()>& rollback_eager_fn = {});
+                    const std::function<Status()>& rollback_eager_fn = {},
+                    bool allow_graphs = true);
 
     void invalidate(CudaStream& stream) noexcept;
 

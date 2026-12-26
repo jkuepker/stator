@@ -28,6 +28,7 @@
 
 #include "models/qwen4/qwen4_config.hpp"
 #include "models/qwen4/qwen4_constants.hpp"
+#include "models/qwen4/qwen4_cuda_graph.hpp"
 #include "models/qwen4/qwen4_graph.hpp"
 #include "models/qwen4/qwen4_state_codec.hpp"
 
@@ -1237,8 +1238,32 @@ void test_backend(const fs::path& fx) {
     CHECK(m.generation_tokens_total >= 8 + 10 + 10 + 10 && m.requests_running == 0);
     const ServerInfo si = eng->server_info();
     CHECK(si.model_family == "qwen4" && si.bundle_format_version == 2 && si.spec_mode == "off");
+    CHECK(si.cuda_graphs_on == Qwen4CudaGraphRunner::graphs_enabled());
     eng->stop();
     CHECK(!eng->is_ready());
+
+    // Verify --no-cuda-graphs (cfg.enable_cuda_graphs = false) is reflected in /server_info
+    // and produces bit-identical greedy tokens across env combinations.
+    {
+        EngineConfig no_g = cfg;
+        no_g.enable_cuda_graphs = false;
+        std::unique_ptr<Engine> eng_ng;
+        CHECK_OK(be.create_engine(no_g, info, &eng_ng));
+        if (eng_ng) {
+            for (const char* env_v : {static_cast<const char*>(nullptr), "0", "1"}) {
+                if (env_v) setenv("STATOR_NO_V02_GRAPHS", env_v, 1);
+                else unsetenv("STATOR_NO_V02_GRAPHS");
+                CHECK(!eng_ng->server_info().cuda_graphs_on);
+            }
+            unsetenv("STATOR_NO_V02_GRAPHS");
+            CHECK_OK(eng_ng->start());
+            Collector g_ng;
+            run_request(*eng_ng, chat, greedy, 10, &g_ng);
+            CHECK(g_ng.fr == FinishReason::Length && g_ng.toks == g1.toks);
+            CHECK(!eng_ng->server_info().cuda_graphs_on);
+            eng_ng->stop();
+        }
+    }
 }
 
 } // namespace

@@ -1680,9 +1680,11 @@ struct Qwen4Engine::Impl {
     // =========================================================================================================
     // v23 TP = 2 primitives (never reached when tp_size == 1: the layer bodies select them at compile time)
     // =========================================================================================================
-    // CUDA-graph decision of every step kind: STATOR_NO_V02_GRAPHS (all TP sizes) or, on TP = 2 only,
-    // STATOR_NO_V23_TP2_GRAPHS (both live env reads). == Qwen4CudaGraphRunner::graphs_enabled() when tp_size == 1.
-    bool graphs_on() const noexcept { return Qwen4CudaGraphRunner::graphs_enabled() && !(tp && tp2_graphs_disabled()); }
+    // CUDA-graph decision of every step kind: cfg.enable_cuda_graphs (--no-cuda-graphs), STATOR_NO_V02_GRAPHS
+    // (all TP sizes) or, on TP = 2 only, STATOR_NO_V23_TP2_GRAPHS (both live env reads).
+    bool graphs_on() const noexcept {
+        return cfg.enable_cuda_graphs && Qwen4CudaGraphRunner::graphs_enabled() && !(tp && tp2_graphs_disabled());
+    }
 
     // Row-parallel projection epilogue: the projection wrote THIS rank's partial y [rows, D] (no fused HcWrite). The
     // in-place AllReduce sums the ranks in a fixed rank-0-first order (bit-identical on both ranks, graph-capturable),
@@ -2229,8 +2231,8 @@ struct Qwen4Engine::Impl {
         ta.q_row_stride = Hq * hd; ta.q_head_stride = hd; ta.g_row_stride = 2u * Hq * hd; ta.g_head_stride = 2u * hd;
         ta.o_row_stride = Hq * hd; ta.o_head_stride = hd; ta.sparse = sparse; ta.sel_stride = bg;
         // The R = 1 decode this must match: the captured graph runs qw4_attn_decode_ctrl{,_vec256,_v2} (== Auto), the
-        // eager rollback (STATOR_NO_V02_GRAPHS) qw4_attn_decode (== Streams8).
-        ta.variant = Qwen4CudaGraphRunner::graphs_enabled() ? TreeAttnVariant::Auto : TreeAttnVariant::Streams8;
+        // eager rollback (--no-cuda-graphs / STATOR_NO_V02_GRAPHS) qw4_attn_decode (== Streams8).
+        ta.variant = graphs_on() ? TreeAttnVariant::Auto : TreeAttnVariant::Streams8;
         return dispatch_qsa_tree_attn(*stream, ta);
     }
 
@@ -5497,7 +5499,7 @@ struct Qwen4Engine::Impl {
                 ta.q_row_stride = Hq * hd; ta.q_head_stride = hd; ta.g_row_stride = 2u * Hq * hd;
                 ta.g_head_stride = 2u * hd; ta.o_row_stride = Hq * hd; ta.o_head_stride = hd;
                 ta.sparse = sparse; ta.sel_stride = bg;
-                ta.variant = Qwen4CudaGraphRunner::graphs_enabled() ? TreeAttnVariant::Auto : TreeAttnVariant::Streams8;
+                ta.variant = graphs_on() ? TreeAttnVariant::Auto : TreeAttnVariant::Streams8;
                 Q4_TRY(dispatch_solospec_tree32_attn_exact(*stream, ta));
                 Q4_TRY(out_proj<TP>(sc.attn_out.view(), A.o, R_t, Hq * hd, false, false, false));
             } else {
@@ -6289,7 +6291,7 @@ struct Qwen4Engine::Impl {
             if (need_fp8) batch_fp8_warmed[bkt] = true;
             return Status::Ok();
         };
-        if (Qwen4BatchDecodeRunner::batch_decode_enabled() && Qwen4BatchDecodeRunner::graphs_enabled()) {
+        if (Qwen4BatchDecodeRunner::batch_decode_enabled() && graphs_on()) {
             const Status pws = prewarm_batch_lt(bucket);
             if (!pws.ok()) {
                 fail_all(pws);
@@ -6482,13 +6484,13 @@ struct Qwen4Engine::Impl {
 
         const auto tg = Clock::now();
         if (tp) {
-            const Status bs = tp_before_capture(key, Qwen4BatchDecodeRunner::graphs_enabled());
+            const Status bs = tp_before_capture(key, Qwen4BatchDecodeRunner::batch_decode_enabled() && graphs_on());
             if (!bs.ok()) {
                 fail_all(bs);
                 return;
             }
         }
-        const Status st = batch_runner.run_step(*stream, key, ctrl, record_batch, rollback_seq);
+        const Status st = batch_runner.run_step(*stream, key, ctrl, record_batch, rollback_seq, /*allow_graphs=*/graphs_on());
         if (!st.ok()) {
             fail_all(st);
             return;

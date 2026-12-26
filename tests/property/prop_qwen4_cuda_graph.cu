@@ -1357,6 +1357,91 @@ bool prop_l2_persistence_reset(CudaDevice& dev, const stator::prop::Config& cfg)
     return ok;
 }
 
+bool prop_batch_allow_graphs_flag(CudaDevice& dev, const stator::prop::Config& cfg) {
+    std::unique_ptr<CudaStream> stream;
+    if (!CudaStream::create(dev, &stream).ok() || !stream) {
+        std::printf("[prop] batch allow_graphs flag: FAIL (CudaStream::create)\n");
+        return false;
+    }
+    Qwen4BatchDecodeRunner runner;
+    if (!runner.init(dev).ok()) {
+        std::printf("[prop] batch allow_graphs flag: FAIL (runner.init)\n");
+        return false;
+    }
+    CudaBuffer scratch;
+    if (!dev.alloc_device(256, 256, &scratch).ok()) {
+        std::printf("[prop] batch allow_graphs flag: FAIL (alloc_device)\n");
+        return false;
+    }
+    Rng            rng(cfg.seed ^ 0x4E4F4752415048ULL);
+    const uint32_t trials = std::max<uint32_t>(24u, std::min<uint32_t>(cfg.trials, 64u));
+    const uint32_t buckets[] = {1u, 2u, 4u, 8u, 16u};
+    bool           ok = true;
+    unsetenv("STATOR_NO_V03_BATCH_DECODE");
+    unsetenv("STATOR_NO_V02_GRAPHS");
+
+    uint64_t expected_captures = 0;
+    uint64_t expected_replays  = 0;
+    uint64_t expected_eager    = 0;
+    uint32_t seen_mask         = 0; // bit per bucket index that has been captured
+
+    for (uint32_t t = 0; t < trials && ok; ++t) {
+        const uint32_t bi           = static_cast<uint32_t>(rng.below(5u));
+        const uint32_t bucket       = buckets[bi];
+        const bool     allow_graphs = (t == 0u) ? false : ((t == 1u) ? true : ((rng.next() & 1ULL) != 0ULL));
+        const bool     env_off      = (t < 2u) ? false : ((rng.next() & 3ULL) == 0ULL);
+        if (env_off) {
+            setenv("STATOR_NO_V02_GRAPHS", "1", 1);
+        } else {
+            unsetenv("STATOR_NO_V02_GRAPHS");
+        }
+        Qw4BatchCtrl c{};
+        c.active_count    = 1u + static_cast<uint32_t>(rng.below(bucket));
+        c.num_full_layers = 1u;
+        const GraphKey key = Qwen4BatchDecodeRunner::make_key(c.active_count, 0u, 0u);
+        uint32_t       rec = 0;
+        const Status   st  = runner.run_step(
+            *stream, key, c,
+            [&]() {
+                ++rec;
+                return stream->memset_async(scratch.view(0, 16), 0, 16);
+            },
+            {}, allow_graphs);
+        if (!st.ok()) {
+            std::printf("  FAIL batch allow_graphs trial=%u st=%s\n", t, st.message.c_str());
+            ok = false;
+            break;
+        }
+        if (!allow_graphs || env_off) {
+            ++expected_eager;
+            if (rec != 1u) ok = false;
+        } else if ((seen_mask & (1u << bi)) != 0u) {
+            ++expected_replays;
+            if (rec != 0u) ok = false;
+        } else {
+            seen_mask |= (1u << bi);
+            ++expected_captures;
+            if (rec != 1u) ok = false;
+        }
+        if (runner.graph_captures() != expected_captures || runner.graph_replays() != expected_replays ||
+            runner.eager_steps() != expected_eager) {
+            std::printf("  FAIL batch allow_graphs trial=%u allow=%d env_off=%d cap=%llu/%llu rep=%llu/%llu eag=%llu/%llu\n",
+                        t, int(allow_graphs), int(env_off),
+                        static_cast<unsigned long long>(runner.graph_captures()),
+                        static_cast<unsigned long long>(expected_captures),
+                        static_cast<unsigned long long>(runner.graph_replays()),
+                        static_cast<unsigned long long>(expected_replays),
+                        static_cast<unsigned long long>(runner.eager_steps()),
+                        static_cast<unsigned long long>(expected_eager));
+            ok = false;
+        }
+    }
+    unsetenv("STATOR_NO_V02_GRAPHS");
+    (void)stream->synchronize();
+    std::printf("[prop] batch allow_graphs (--no-cuda-graphs) property: %u trials -> %s\n", trials, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1389,6 +1474,7 @@ int main(int argc, char** argv) {
     ok = prop_head_screen_tier1_4096(*dev, cfg) && ok;
     ok = prop_draft_shortlist(*dev, cfg) && ok;
     ok = prop_l2_persistence_reset(*dev, cfg) && ok;
+    ok = prop_batch_allow_graphs_flag(*dev, cfg) && ok;
     std::printf("\n%s\n", ok ? "ALL PROPERTIES PASS" : "PROPERTY FAILURES");
     return ok ? 0 : 1;
 }

@@ -76,7 +76,7 @@
   - **Known operational / minor notes:**
     - `spark2` `/mnt/models` NFS mount (`10.100.152.9`) remains wedged; `spark2` uses `.worktrees/mg-models` (15 GB local copy).
     - `/server_info` accurately emits `"tp_size":2` (`73a81da`).
-    - `enable_thinking=false` is still ignored by `Muse-Glimmer-1.5` (`muse_glimmer_template.cpp`).
+    - `enable_thinking=false` is fixed and verified in `armature` (`muse_glimmer_template.cpp`, live `fleetq #20488` + Track 1 8/8 pass).
     - **Next steps (Phase 3 — Wave G14):**
       1. Offline `2.5–3 bpw EXL3` DFlash-2 drafter compression (`-3.0 to -4.5 ms/step`, targeting `~47–48 ms/step` / `93–102+ tok/s`) + upgrade `mg_nvfp4_prefill_mxf4_{qkvg,gate_up_swiglu}` to `kGKt=2`.
       2. Profile `chunk=2048` prefill on GB10 (RoCE AR overlap vs GEMM/attention share) to unlock further `4K–32K` prefill headroom beyond `3,800 tok/s`.

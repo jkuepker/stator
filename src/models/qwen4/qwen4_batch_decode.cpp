@@ -105,7 +105,8 @@ Status Qwen4BatchDecodeRunner::update_ctrl_async(CudaStream& stream, const Qw4Ba
 
 Status Qwen4BatchDecodeRunner::run_step(CudaStream& stream, const GraphKey& key, const Qw4BatchCtrl& ctrl,
                                         const std::function<Status()>& record_step_fn,
-                                        const std::function<Status()>& rollback_eager_fn) {
+                                        const std::function<Status()>& rollback_eager_fn,
+                                        bool allow_graphs) {
     if (!record_step_fn) return Status::Err(ErrorCode::InvalidArgument, "run_step: empty record function");
     if (key.step_kind != kBatchDecodeStepKind || key.rows != 1) {
         return Status::Err(ErrorCode::InvalidArgument, "run_step: key must be step_kind 3, rows 1");
@@ -137,7 +138,7 @@ Status Qwen4BatchDecodeRunner::run_step(CudaStream& stream, const GraphKey& key,
     }
     st = update_ctrl_async(stream, ctrl); // always OUTSIDE capture
     if (!st.ok()) return st;
-    if (qw4_batch_env_flag_set("STATOR_NO_V02_GRAPHS")) {
+    if (!allow_graphs || qw4_batch_env_flag_set("STATOR_NO_V02_GRAPHS")) {
         st = record_step_fn();
         if (st.ok()) ++eager_steps_;
         return st;
