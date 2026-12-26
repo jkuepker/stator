@@ -1388,8 +1388,8 @@ bool prop_batch_allow_graphs_flag(CudaDevice& dev, const stator::prop::Config& c
     for (uint32_t t = 0; t < trials && ok; ++t) {
         const uint32_t bi           = static_cast<uint32_t>(rng.below(5u));
         const uint32_t bucket       = buckets[bi];
-        const bool     allow_graphs = (t == 0u) ? false : ((t == 1u) ? true : ((rng.next() & 1ULL) != 0ULL));
-        const bool     env_off      = (t < 2u) ? false : ((rng.next() & 3ULL) == 0ULL);
+        const bool     allow_graphs = (t == 0u) ? false : ((t == 1u) ? true : (rng.below(2u) != 0u));
+        const bool     env_off      = (t < 2u) ? false : (rng.below(4u) == 0u);
         if (env_off) {
             setenv("STATOR_NO_V02_GRAPHS", "1", 1);
         } else {
